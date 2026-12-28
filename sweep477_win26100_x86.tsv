@@ -1,0 +1,138 @@
+#oracle v2 suite=q1440rest30 ptr=4 groups=7
+q1440.zero.byte.data.writer_open	OK	0x00000000	-	write=1/kept | 1/kept bytes=0 1/kept bytes=0 1/kept bytes=0 | left=3
+q1440.zero.byte.data.writer_closed	OK	0x00000000	-	write=1/kept | 1/kept bytes=0 1/kept bytes=0 1/kept bytes=0 | left=3
+q1440.zero.byte.empty.writer_open	OK	0x00000000	-	waits
+q1440.zero.byte.empty.writer_closed	OK	0x00000000	-	0/109 bytes=0 0/109 bytes=0 0/109 bytes=0 | peek/109
+q1440.zero.byte.a_message_of_0_bytes.writer_open	OK	0x00000000	-	write=1/kept | waits
+q1440.zero.byte.two_messages.writer_open	OK	0x00000000	-	write=1/kept write=1 | 1/kept bytes=0 1/kept bytes=0 1/kept bytes=0 | left=6
+q1440.zero.byte.one_byte_read_before.writer_open	OK	0x00000000	-	write=1/kept | read_1=1,1 | 1/kept bytes=0 1/kept bytes=0 1/kept bytes=0 | left=2
+q1440.zero.message.data.writer_open	OK	0x00000000	-	write=1/kept | 0/234 bytes=0 0/234 bytes=0 0/234 bytes=0 | left=3
+q1440.zero.message.data.writer_closed	OK	0x00000000	-	write=1/kept | 0/234 bytes=0 0/234 bytes=0 0/234 bytes=0 | left=3
+q1440.zero.message.empty.writer_open	OK	0x00000000	-	waits
+q1440.zero.message.empty.writer_closed	OK	0x00000000	-	0/109 bytes=0 0/109 bytes=0 0/109 bytes=0 | peek/109
+q1440.zero.message.a_message_of_0_bytes.writer_open	OK	0x00000000	-	write=1/kept | 1/kept bytes=0 waits
+q1440.zero.message.two_messages.writer_open	OK	0x00000000	-	write=1/kept write=1 | 0/234 bytes=0 0/234 bytes=0 0/234 bytes=0 | left=6
+q1440.zero.message.one_byte_read_before.writer_open	OK	0x00000000	-	write=1/kept | read_1=0,1 | 0/234 bytes=0 0/234 bytes=0 0/234 bytes=0 | left=2
+q1440.zero.message_read_as_bytes.data.writer_open	OK	0x00000000	-	write=1/kept | 1/kept bytes=0 1/kept bytes=0 1/kept bytes=0 | left=3
+q1440.zero.message_read_as_bytes.data.writer_closed	OK	0x00000000	-	write=1/kept | 1/kept bytes=0 1/kept bytes=0 1/kept bytes=0 | left=3
+q1440.zero.message_read_as_bytes.empty.writer_open	OK	0x00000000	-	waits
+q1440.zero.message_read_as_bytes.empty.writer_closed	OK	0x00000000	-	0/109 bytes=0 0/109 bytes=0 0/109 bytes=0 | peek/109
+q1440.zero.message_read_as_bytes.a_message_of_0_bytes.writer_open	OK	0x00000000	-	write=1/kept | 1/kept bytes=0 waits
+q1440.zero.message_read_as_bytes.two_messages.writer_open	OK	0x00000000	-	write=1/kept write=1 | 1/kept bytes=0 1/kept bytes=0 1/kept bytes=0 | left=6
+q1440.zero.message_read_as_bytes.one_byte_read_before.writer_open	OK	0x00000000	-	write=1/kept | read_1=1,1 | 1/kept bytes=0 1/kept bytes=0 1/kept bytes=0 | left=2
+q1440.zero.end	INFO	-	-	starts=7
+q1440.alpc.connection_port.read_only_port	OK	0x00000000	-	class1=C0000004 class2=C0000022
+q1440.alpc.connection_port.NULL_port	OK	0x00000000	-	class2=C000000D
+q1440.alpc.connection_port.NULL_port_after_a_good_one	OK	0x00000000	-	class2=0 NULL=C000000D again=C0000048
+q1440.alpc.connection_port.a_good_port	OK	0x00000000	-	class2=0
+q1440.alpc.connection_port.bad_handle	OK	0x00000000	-	class2=C0000008
+q1440.alpc.connection_port.class8	OK	0x00000000	-	 0:C000000D 4:C000000D 8:C000000D 12:C000000D 16:C000000D 24:C000000D 32:C000000D 64:C000000D
+q1440.alpc.connection_port.class10	OK	0x00000000	-	 0:C000000D 4:C000000D 8:C000000D 12:C000000D 16:C000000D 24:C000000D 32:C000000D 64:C000000D
+q1440.alpc.connection_port.class11	OK	0x00000000	-	 0:C0000003 4:C0000003 8:C0000003 12:C0000003 16:C0000003 24:C0000003 32:C0000003 64:C0000003
+q1440.alpc.server_side.read_only_port	OK	0x00000000	-	client=0 class1=C0000004 class2=C0000022
+q1440.alpc.server_side.NULL_port	OK	0x00000000	-	client=0 class2=C000000D
+q1440.alpc.server_side.NULL_port_after_a_good_one	OK	0x00000000	-	client=0 class2=0 NULL=C000000D again=C0000048
+q1440.alpc.server_side.a_good_port	OK	0x00000000	-	client=0 class2=0
+q1440.alpc.server_side.bad_handle	OK	0x00000000	-	client=0 class2=C0000008
+q1440.alpc.server_side.class8	OK	0x00000000	-	client=0  0:C000000D 4:C000000D 8:C000000D 12:C000000D 16:C000000D 24:C000000D 32:C000000D 64:C000000D
+q1440.alpc.server_side.class10	OK	0x00000000	-	client=0  0:C000000D 4:C000000D 8:C000000D 12:C000000D 16:C000000D 24:C000000D 32:C000000D 64:C000000D
+q1440.alpc.server_side.class11	OK	0x00000000	-	client=0  0:C0000003 4:C0000003 8:C0000003 12:C0000003 16:C0000003 24:C0000003 32:C0000003 64:C0000003
+q1440.alpc.client_side.read_only_port	OK	0x00000000	-	client=0 class1=C0000004 class2=C0000022
+q1440.alpc.client_side.NULL_port	OK	0x00000000	-	client=0 class2=C000000D
+q1440.alpc.client_side.NULL_port_after_a_good_one	OK	0x00000000	-	client=0 class2=0 NULL=C000000D again=C0000048
+q1440.alpc.client_side.a_good_port	OK	0x00000000	-	client=0 class2=0
+q1440.alpc.client_side.bad_handle	OK	0x00000000	-	client=0 class2=C0000008
+q1440.alpc.client_side.class8	OK	0x00000000	-	client=0  0:C000000D 4:C000000D 8:C000000D 12:C000000D 16:C000000D 24:C000000D 32:C000000D 64:C000000D
+q1440.alpc.client_side.class10	OK	0x00000000	-	client=0  0:C000000D 4:C000000D 8:C000000D 12:C000000D 16:C000000D 24:C000000D 32:C000000D 64:C000000D
+q1440.alpc.client_side.class11	OK	0x00000000	-	client=0  0:C0000003 4:C0000003 8:C0000003 12:C0000003 16:C0000003 24:C0000003 32:C0000003 64:C0000003
+q1440.alpc.end	INFO	-	-	starts=1
+q1440.bcp.14400001h.DB_IN.no_file_named	CRASH:C0000005	-	-	-
+q1440.bcp.14400001h.DB_IN.file_named	CRASH:C0000005	-	-	-
+q1440.bcp.14400001h.DB_OUT.no_file_named	CRASH:C0000005	-	-	-
+q1440.bcp.14400001h.DB_OUT.file_named	CRASH:C0000005	-	-	-
+q1440.bcp.NULL.DB_IN.no_file_named	OK	0x00000000	-	W=0 columns=0 A=0 file=3
+q1440.bcp.NULL.DB_IN.file_named	OK	0x00000000	-	W=0 columns=0 A=0 file=3
+q1440.bcp.NULL.DB_OUT.no_file_named	OK	0x00000000	-	W=0 columns=0 A=0 file=3
+q1440.bcp.NULL.DB_OUT.file_named	OK	0x00000000	-	W=0 columns=0 A=0 file=3
+q1440.bcp.minus_1.DB_IN.no_file_named	CRASH:C0000005	-	-	-
+q1440.bcp.minus_1.DB_IN.file_named	CRASH:C0000005	-	-	-
+q1440.bcp.minus_1.DB_OUT.no_file_named	CRASH:C0000005	-	-	-
+q1440.bcp.minus_1.DB_OUT.file_named	CRASH:C0000005	-	-	-
+q1440.bcp.an_environment.DB_IN.no_file_named	OK	0x00000000	-	W=0 columns=0 A=0 file=3
+q1440.bcp.an_environment.DB_IN.file_named	OK	0x00000000	-	W=0 columns=0 A=0 file=3
+q1440.bcp.an_environment.DB_OUT.no_file_named	OK	0x00000000	-	W=0 columns=0 A=0 file=3
+q1440.bcp.an_environment.DB_OUT.file_named	OK	0x00000000	-	W=0 columns=0 A=0 file=3
+q1440.bcp.a_connection_not_connected.DB_IN.no_file_named	OK	0x00000000	-	W=0 columns=0 A=0 file=3
+q1440.bcp.a_connection_not_connected.DB_IN.file_named	OK	0x00000000	-	W=0 columns=0 A=0 file=3
+q1440.bcp.a_connection_not_connected.DB_OUT.no_file_named	OK	0x00000000	-	W=0 columns=0 A=0 file=3
+q1440.bcp.a_connection_not_connected.DB_OUT.file_named	OK	0x00000000	-	W=0 columns=0 A=0 file=3
+q1440.bcp.end	INFO	-	-	starts=9
+q1440.write.XmlDocument.SaveToFileAsync.normal	OK	0x00000000	-	SaveToFileAsync=0 ends=0 | attributes=20 created=2001 new content
+q1440.write.XmlDocument.SaveToFileAsync.hidden	OK	0x00000000	-	status=3 GetFileFromPathAsync=80070005 | attributes=22 created=2001 content is the old one
+q1440.write.XmlDocument.SaveToFileAsync.system	OK	0x00000000	-	status=3 GetFileFromPathAsync=80070005 | attributes=24 created=2001 content is the old one
+q1440.write.XmlDocument.SaveToFileAsync.hidden_system	OK	0x00000000	-	status=3 GetFileFromPathAsync=80070005 | attributes=26 created=2001 content is the old one
+q1440.write.XmlDocument.SaveToFileAsync.read_only	OK	0x00000000	-	SaveToFileAsync=0 ends=80070005 | attributes=21 created=2001 content is the old one
+q1440.write.XmlDocument.SaveToFileAsync.not_there	OK	0x00000000	-	status=3 GetFileFromPathAsync=80070002 | file: none/2
+q1440.write.XmlDocument.SaveToFileAsync.open_share_0	OK	0x00000000	-	SaveToFileAsync=0 ends=80070005 | attributes=20 created=2001 content is the old one
+q1440.write.XmlDocument.SaveToFileAsync.open_share_all	OK	0x00000000	-	SaveToFileAsync=0 ends=0 | attributes=20 created=2001 new content
+q1440.write.ASFWriteHeaderToFile.normal	CRASH:C0000409	-	-	-
+q1440.write.ASFWriteHeaderToFile.hidden	CRASH:C0000409	-	-	-
+q1440.write.ASFWriteHeaderToFile.system	CRASH:C0000409	-	-	-
+q1440.write.ASFWriteHeaderToFile.hidden_system	CRASH:C0000409	-	-	-
+q1440.write.ASFWriteHeaderToFile.read_only	CRASH:C0000409	-	-	-
+q1440.write.ASFWriteHeaderToFile.not_there	CRASH:C0000409	-	-	-
+q1440.write.ASFWriteHeaderToFile.open_share_0	CRASH:C0000409	-	-	-
+q1440.write.ASFWriteHeaderToFile.open_share_all	CRASH:C0000409	-	-	-
+q1440.write.ATMMakePFM.normal	CRASH:C0000005	-	-	-
+q1440.write.ATMMakePFM.hidden	CRASH:C0000005	-	-	-
+q1440.write.ATMMakePFM.system	CRASH:C0000005	-	-	-
+q1440.write.ATMMakePFM.hidden_system	CRASH:C0000005	-	-	-
+q1440.write.ATMMakePFM.read_only	CRASH:C0000005	-	-	-
+q1440.write.ATMMakePFM.not_there	CRASH:C0000005	-	-	-
+q1440.write.ATMMakePFM.open_share_0	CRASH:C0000005	-	-	-
+q1440.write.ATMMakePFM.open_share_all	CRASH:C0000005	-	-	-
+q1440.write.end	INFO	-	-	starts=17
+q1440.noseh.program_with_NXCOMPAT.RaiseException.first_record.the_same_without_NO_SEH	OK	0x00000000	-	 exit=5; class34=D flags=140; good(E0001440,0) filter(E0001440)
+q1440.noseh.program_with_NXCOMPAT.RaiseException.first_record.NO_SEH	OK	0x00000000	-	 exit=E0001440; class34=D flags=540;
+q1440.noseh.program_with_NXCOMPAT.RaiseException.second_record.the_same_without_NO_SEH	OK	0x00000000	-	 exit=5; class34=D flags=140; good(E0001440,0) filter(E0001440)
+q1440.noseh.program_with_NXCOMPAT.RaiseException.second_record.NO_SEH	OK	0x00000000	-	 exit=E0001440; class34=D flags=540; good(E0001440,0)
+q1440.noseh.program_with_NXCOMPAT.access_violation.first_record.the_same_without_NO_SEH	OK	0x00000000	-	 exit=5; class34=D flags=140; good(C0000005,0) filter(C0000005)
+q1440.noseh.program_with_NXCOMPAT.access_violation.first_record.NO_SEH	OK	0x00000000	-	 exit=C0000005; class34=D flags=540;
+q1440.noseh.program_with_NXCOMPAT.access_violation.second_record.the_same_without_NO_SEH	OK	0x00000000	-	 exit=5; class34=D flags=140; good(C0000005,0) filter(C0000005)
+q1440.noseh.program_with_NXCOMPAT.access_violation.second_record.NO_SEH	OK	0x00000000	-	 exit=C0000005; class34=D flags=540; good(C0000005,0)
+q1440.noseh.program_with_NXCOMPAT.int3.first_record.the_same_without_NO_SEH	OK	0x00000000	-	 exit=5; class34=D flags=140; good(80000003,0) filter(80000003)
+q1440.noseh.program_with_NXCOMPAT.int3.first_record.NO_SEH	OK	0x00000000	-	 exit=4000001F; class34=D flags=540;
+q1440.noseh.program_with_NXCOMPAT.int3.second_record.the_same_without_NO_SEH	OK	0x00000000	-	 exit=5; class34=D flags=140; good(80000003,0) filter(80000003)
+q1440.noseh.program_with_NXCOMPAT.int3.second_record.NO_SEH	OK	0x00000000	-	 exit=4000001F; class34=D flags=540; good(80000003,0)
+q1440.noseh.program_without_NXCOMPAT.RaiseException.first_record.the_same_without_NO_SEH	OK	0x00000000	-	 exit=5; class34=0 flags=40; good(E0001440,0) filter(E0001440)
+q1440.noseh.program_without_NXCOMPAT.RaiseException.first_record.NO_SEH	OK	0x00000000	-	 exit=E0001440; class34=0 flags=440;
+q1440.noseh.program_without_NXCOMPAT.RaiseException.second_record.the_same_without_NO_SEH	OK	0x00000000	-	 exit=5; class34=0 flags=40; good(E0001440,0) filter(E0001440)
+q1440.noseh.program_without_NXCOMPAT.RaiseException.second_record.NO_SEH	OK	0x00000000	-	 exit=E0001440; class34=0 flags=440; good(E0001440,0)
+q1440.noseh.program_without_NXCOMPAT.access_violation.first_record.the_same_without_NO_SEH	OK	0x00000000	-	 exit=5; class34=0 flags=40; good(C0000005,0) filter(C0000005)
+q1440.noseh.program_without_NXCOMPAT.access_violation.first_record.NO_SEH	OK	0x00000000	-	 exit=C0000005; class34=0 flags=440;
+q1440.noseh.program_without_NXCOMPAT.access_violation.second_record.the_same_without_NO_SEH	OK	0x00000000	-	 exit=5; class34=0 flags=40; good(C0000005,0) filter(C0000005)
+q1440.noseh.program_without_NXCOMPAT.access_violation.second_record.NO_SEH	OK	0x00000000	-	 exit=C0000005; class34=0 flags=440; good(C0000005,0)
+q1440.noseh.program_without_NXCOMPAT.int3.first_record.the_same_without_NO_SEH	OK	0x00000000	-	 exit=5; class34=0 flags=40; good(80000003,0) filter(80000003)
+q1440.noseh.program_without_NXCOMPAT.int3.first_record.NO_SEH	OK	0x00000000	-	 exit=4000001F; class34=0 flags=440;
+q1440.noseh.program_without_NXCOMPAT.int3.second_record.the_same_without_NO_SEH	OK	0x00000000	-	 exit=5; class34=0 flags=40; good(80000003,0) filter(80000003)
+q1440.noseh.program_without_NXCOMPAT.int3.second_record.NO_SEH	OK	0x00000000	-	 exit=4000001F; class34=0 flags=440; good(80000003,0)
+q1440.noseh.end	INFO	-	-	starts=1
+q1440.leave.RTWQ_standard.returns	OK	0x00000000	-	 exit=7; item1 item2 item3 | the queue goes on
+q1440.leave.RTWQ_standard.ExitThread	OK	0x00000000	-	 exit=C000071C; item1
+q1440.leave.RTWQ_standard.TerminateThread	OK	0x00000000	-	 exit=C000071C; item1
+q1440.leave.RTWQ_multithreaded.returns	OK	0x00000000	-	 exit=7; item1 item2 item3 | the queue goes on
+q1440.leave.RTWQ_multithreaded.ExitThread	OK	0x00000000	-	 exit=7; item1 item2 item3 | the queue goes on
+q1440.leave.RTWQ_multithreaded.TerminateThread	OK	0x00000000	-	 exit=7; item1 item2 item3 | the queue goes on
+q1440.leave.RTWQ_serial.returns	OK	0x00000000	-	 exit=7; item1 item2 item3 | the queue goes on
+q1440.leave.RTWQ_serial.ExitThread	OK	0x00000000	-	 exit=C000071C; item1
+q1440.leave.RTWQ_serial.TerminateThread	OK	0x00000000	-	 exit=C000071C; item1
+q1440.leave.RTWQ_periodic.returns	OK	0x00000000	-	 exit=7; add=0 call1 call2 call3 | the queue goes on
+q1440.leave.RTWQ_periodic.ExitThread	OK	0x00000000	-	 exit=C000071C; add=0 call1
+q1440.leave.RTWQ_periodic.TerminateThread	OK	0x00000000	-	 exit=C000071C; add=0 call1
+q1440.leave.CM_Register_Notification.returns	OK	0x00000000	-	 exit=7; register=0 SwDeviceCreate=0 created=0 interface=80070032 | no notification | lives
+q1440.leave.CM_Register_Notification.ExitThread	OK	0x00000000	-	 exit=7; register=0 SwDeviceCreate=0 created=0 interface=80070032 | no notification | lives
+q1440.leave.CM_Register_Notification.TerminateThread	OK	0x00000000	-	 exit=7; register=0 SwDeviceCreate=0 created=0 interface=80070032 | no notification | lives
+q1440.leave.end	INFO	-	-	starts=1
+q1440.pool.idle	OK	0x00000000	-	 exit=7; ran=0
+q1440.pool.busy	OK	0x00000000	-	 exit=7; while_busy=0 ran=0
+q1440.pool.end	INFO	-	-	starts=1

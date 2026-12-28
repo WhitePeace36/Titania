@@ -1,0 +1,20 @@
+#oracle v2 suite=q1440left ptr=8 groups=1
+q1440.pool.default_pool.work.ExitThread	OK	0xC000071C	-	raised=C000071C(worker),small 
+q1440.pool.default_pool.work.TerminateThread_itself	OK	0xC000071C	-	raised=C000071C(worker),pointer 
+q1440.pool.default_pool.work.TerminateThread_from_outside	OK	0xC000071C	-	raised=C000071C,small 
+q1440.pool.default_pool.work.idle.TerminateThread	OK	0xC000071C	-	raised=C000071C,small 
+q1440.pool.default_pool.work.idle.QueueUserAPC	OK	0xC000071C	-	QueueUserAPC=1 raised=C000071C(worker),small 
+q1440.pool.default_pool.work.idle.QueueUserAPC2_special	OK	0xC000071C	-	QueueUserAPC2_special=1 raised=C000071C(worker),small 
+q1440.pool.default_pool.timer.ExitThread	OK	0xC000071C	-	raised=C000071C(worker),small 
+q1440.pool.default_pool.timer.TerminateThread_itself	OK	0xC000071C	-	raised=C000071C(worker),pointer 
+q1440.pool.default_pool.timer.TerminateThread_from_outside	OK	0xC000071C	-	raised=C000071C,small 
+q1440.pool.default_pool.wait.ExitThread	OK	0xC000071C	-	raised=C000071C(worker),small 
+q1440.pool.default_pool.wait.TerminateThread_itself	OK	0xC000071C	-	raised=C000071C(worker),pointer 
+q1440.pool.default_pool.wait.TerminateThread_from_outside	OK	0xC000071C	-	raised=C000071C,small 
+q1440.pool.default_pool.QueueUserWorkItem.ExitThread	OK	0xC000071C	-	raised=C000071C(worker),small 
+q1440.pool.default_pool.QueueUserWorkItem.TerminateThread_itself	OK	0xC000071C	-	raised=C000071C(worker),pointer 
+q1440.pool.default_pool.QueueUserWorkItem.TerminateThread_from_outside	OK	0xC000071C	-	raised=C000071C,small 
+q1440.pool.default_pool.QueueUserWorkItem.idle.TerminateThread	OK	0xC000071C	-	raised=C000071C,small 
+q1440.pool.default_pool.QueueUserWorkItem.idle.QueueUserAPC	OK	0xC000071C	-	QueueUserAPC=1 raised=C000071C(worker),small 
+q1440.pool.default_pool.QueueUserWorkItem.idle.QueueUserAPC2_special	OK	0xC000071C	-	QueueUserAPC2_special=1 raised=C000071C(worker),small 
+q1440.pool.end	INFO	-	-	starts=1

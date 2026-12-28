@@ -1,0 +1,21 @@
+1	q1440.stack.4_KB_committed_in_the_header.CreateThread_0K.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:R1008K,G12K,C4K overflow_1=C00000FD,vectored=0 then:R4K,C1020K
+2	q1440.stack.4_KB_committed_in_the_header.CreateThread_0K.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:R1004K,G12K,C8K overflow_1=C00000FD,vectored=0 then:R4K,C1020K
+3	q1440.stack.4_KB_committed_in_the_header.CreateThread_0K.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:R1008K,G12K,C4K overflow_1=C00000FD,vectored=0 then:R4K,C1020K
+1	q1440.stack.4_KB_committed_in_the_header.CreateThread_0K.vectored_handler.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:R1008K,G12K,C4K overflow_1=C00000FD,vectored=1 then:R4K,C1020K
+2	q1440.stack.4_KB_committed_in_the_header.CreateThread_0K.vectored_handler.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:R1004K,G12K,C8K overflow_1=C00000FD,vectored=1 then:R4K,C1020K
+3	q1440.stack.4_KB_committed_in_the_header.CreateThread_0K.vectored_handler.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:R1008K,G12K,C4K overflow_1=C00000FD,vectored=1 then:R4K,C1020K
+1	q1440.stack.4_KB_committed_in_the_header.CreateThread_0K.vectored_handler.resetstkoflw	OK	0x00000000	-	 exit=4D; new:R1008K,G12K,C4K overflow_1=C00000FD,vectored=1 then:R4K,C1020K reset=1 overflow_2=C00000FD,vectored=1 then:R4K,C1020K reset=1 overflow_3=C00000FD,vectored=1 then:R4K,C1020K reset=1 end
+2	q1440.stack.4_KB_committed_in_the_header.CreateThread_0K.vectored_handler.resetstkoflw	OK	0x00000000	-	 exit=4D; new:R1004K,G12K,C8K overflow_1=C00000FD,vectored=1 then:R4K,C1020K reset=1 overflow_2=C00000FD,vectored=1 then:R4K,C1020K reset=1 overflow_3=C00000FD,vectored=1 then:R4K,C1020K reset=1 end
+3	q1440.stack.4_KB_committed_in_the_header.CreateThread_0K.vectored_handler.resetstkoflw	OK	0x00000000	-	 exit=4D; new:R1004K,G12K,C8K overflow_1=C00000FD,vectored=1 then:R4K,C1020K reset=1 overflow_2=C00000FD,vectored=1 then:R4K,C1020K reset=1 overflow_3=C00000FD,vectored=1 then:R4K,C1020K reset=1 end
+1	q1440.stack.4_KB_committed_in_the_header.CreateThread_1024K.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C1024K
+2	q1440.stack.4_KB_committed_in_the_header.CreateThread_1024K.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C1024K
+3	q1440.stack.4_KB_committed_in_the_header.CreateThread_1024K.no_resetstkoflw	OK	0x00000000	-	 exit=80000001; new:C1024K
+1	q1440.stack.4_KB_committed_in_the_header.CreateThread_1024K.vectored_handler.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C1024K
+2	q1440.stack.4_KB_committed_in_the_header.CreateThread_1024K.vectored_handler.no_resetstkoflw	OK	0x00000000	-	 exit=80000001; new:C1024K
+3	q1440.stack.4_KB_committed_in_the_header.CreateThread_1024K.vectored_handler.no_resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C1024K
+1	q1440.stack.4_KB_committed_in_the_header.CreateThread_2048K.resetstkoflw	OK	0x00000000	-	 exit=80000001; new:C2048K
+2	q1440.stack.4_KB_committed_in_the_header.CreateThread_2048K.resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C2048K
+3	q1440.stack.4_KB_committed_in_the_header.CreateThread_2048K.resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C2048K
+1	q1440.stack.4_KB_committed_in_the_header.CreateThread_2048K.vectored_handler.resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C2048K
+2	q1440.stack.4_KB_committed_in_the_header.CreateThread_2048K.vectored_handler.resetstkoflw	OK	0x00000000	-	 exit=80000001; new:C2048K
+3	q1440.stack.4_KB_committed_in_the_header.CreateThread_2048K.vectored_handler.resetstkoflw	OK	0x00000000	-	 exit=C0000005; new:C2048K

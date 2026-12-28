@@ -1,0 +1,255 @@
+#oracle v2 suite=q1440rest ptr=8 groups=10
+q1440.sys.processors	INFO	-	-	GetNativeSystemInfo=4 active=4
+q1440.sys.class_23	OK	0x00000000	-	length_0=C0000004 needs=96; 0=C0000004/96 1=C0000004/96 4=C0000004/96 8=C0000004/96 16=C0000004/96 24=C0000004/96 48=C0000004/96; 65536=00000000/96 written=96 each=24 nonzero dwords: 0 4 8 C; one byte less=C0000004/96 one more=00000000/96
+q1440.sys.class_42	OK	0x00000000	-	length_0=C0000004 needs=192; 0=C0000004/192 1=C0000004/192 4=C0000004/192 8=C0000004/192 16=C0000004/192 24=C0000004/192 48=C0000004/192; 65536=00000000/192 written=192 each=48 nonzero dwords: 0 8 20; one byte less=C0000004/192 one more=00000000/192
+q1440.sys.class_61	OK	0x00000000	-	length_0=C0000004 needs=320; 0=C0000004/320 1=C0000004/320 4=C0000004/320 8=C0000004/320 16=C0000004/320 24=C0000004/320 48=C0000004/320; 65536=00000000/320 written=320 each=80 nonzero dwords: 28 30; one byte less=C0000004/320 one more=00000000/320
+q1440.sys.class_83	OK	0x00000000	-	length_0=C0000023 needs=32; 0=C0000023/32 1=C0000023/32 4=C0000023/32 8=C0000004/32 16=C0000004/32 24=C0000004/32 48=00000000/32; 65536=00000000/32 written=32 each=8 nonzero dwords: 0 4; one byte less=C0000004/32 one more=00000000/32
+q1440.sys.class_100	OK	0x00000000	-	length_0=C0000004 needs=184; 0=C0000004/184 1=C0000004/184 4=C0000004/184 8=C0000004/184 16=C0000004/184 24=C0000004/184 48=C0000004/184; 65536=00000000/184 written=184 each=46 nonzero dwords: 0 4 8 C 10 14 18 1C 20 24 28; one byte less=C0000004/184 one more=00000000/184
+q1440.sys.class_108	OK	0x00000000	-	length_0=C0000023 needs=32; 0=C0000023/32 1=C0000023/32 4=C0000023/32 8=C0000004/32 16=C0000004/32 24=C0000004/32 48=00000000/32; 65536=00000000/32 written=32 each=8 nonzero dwords: 0 4; one byte less=C0000004/32 one more=00000000/32
+q1440.sys.class_141	OK	0x00000000	-	length_0=C0000004 needs=288; 0=C0000004/288 1=C0000004/288 4=C0000004/288 8=C0000004/288 16=C0000004/288 24=C0000004/288 48=C0000004/288; 65536=C0000004/288 written=0 each=0 nonzero dwords:
+q1440.sys.class_8	OK	0x00000000	-	length_0=C0000004 needs=192; 0=C0000004/192 1=C0000004/192 4=C0000004/192 8=C0000004/192 16=C0000004/192 24=C0000004/192 48=00000000/48; 65536=C0000004/192 written=0 each=0 nonzero dwords:
+q1440.sys.end	INFO	-	-	starts=1
+q1440.alert.SleepEx	OK	0x00000000	-	NtAlertThread=00000000 result=0 after the whole time first event set=0 NtTestAlert afterwards=0
+q1440.alert.SignalObjectAndWait	OK	0x00000000	-	NtAlertThread=00000000 result=102 after the whole time first event set=1 NtTestAlert afterwards=0
+q1440.alert.WaitForSingleObjectEx	OK	0x00000000	-	NtAlertThread=00000000 result=102 after the whole time first event set=0 NtTestAlert afterwards=0
+q1440.alert.NtDelayExecution	OK	0x00000000	-	NtAlertThread=00000000 result=101 at once first event set=0 NtTestAlert afterwards=0
+q1440.alert.NtWaitForSingleObject	OK	0x00000000	-	NtAlertThread=00000000 result=101 at once first event set=0 NtTestAlert afterwards=0
+q1440.alert.NtSignalAndWaitForSingleObject	OK	0x00000000	-	NtAlertThread=00000000 result=101 at once first event set=1 NtTestAlert afterwards=0
+q1440.alert.NtTestAlert	OK	0x00000000	-	NtAlertThread=00000000 result=101 at once first event set=0 NtTestAlert afterwards=0
+q1440.alert.SleepEx_not_alertable	OK	0x00000000	-	NtAlertThread=00000000 result=0 after the whole time first event set=0 NtTestAlert afterwards=101
+q1440.alert.WaitForMultipleObjectsEx	OK	0x00000000	-	NtAlertThread=00000000 result=102 after the whole time first event set=0 NtTestAlert afterwards=0
+q1440.alert.MsgWaitForMultipleObjectsEx	OK	0x00000000	-	NtAlertThread=00000000 result=102 after the whole time first event set=0 NtTestAlert afterwards=0
+q1440.alert.SignalObjectAndWait.signaled	OK	0x00000000	-	NtAlertThread=00000000 result=0 at once first event set=1 NtTestAlert afterwards=0
+q1440.alert.end	INFO	-	-	starts=1
+q1440.signal.SignalObjectAndWait.APC_pending.timeout_0	OK	0x00000000	-	 result=C0 at once APC ran=1 first event set=1 second still signaled=1 APC after SleepEx(0)=1
+q1440.signal.WaitForSingleObjectEx.APC_pending.timeout_0	OK	0x00000000	-	 result=C0 at once APC ran=1 first event set=0 second still signaled=1 APC after SleepEx(0)=1
+q1440.signal.WaitForMultipleObjectsEx.APC_pending.timeout_0	OK	0x00000000	-	 result=C0 at once APC ran=1 first event set=0 second still signaled=1 APC after SleepEx(0)=1
+q1440.signal.SignalObjectAndWait.not_signaled.APC_pending.timeout_0	OK	0x00000000	-	 result=C0 at once APC ran=1 first event set=1 second still signaled=0 APC after SleepEx(0)=1
+q1440.signal.SignalObjectAndWait.APC_pending.timeout_100	OK	0x00000000	-	 result=C0 at once APC ran=1 first event set=1 second still signaled=1 APC after SleepEx(0)=1
+q1440.signal.WaitForSingleObjectEx.APC_pending.timeout_100	OK	0x00000000	-	 result=C0 at once APC ran=1 first event set=0 second still signaled=1 APC after SleepEx(0)=1
+q1440.signal.WaitForMultipleObjectsEx.APC_pending.timeout_100	OK	0x00000000	-	 result=C0 at once APC ran=1 first event set=0 second still signaled=1 APC after SleepEx(0)=1
+q1440.signal.SignalObjectAndWait.not_signaled.APC_pending.timeout_100	OK	0x00000000	-	 result=C0 at once APC ran=1 first event set=1 second still signaled=0 APC after SleepEx(0)=1
+q1440.signal.SignalObjectAndWait.APC_pending.timeout_-1	OK	0x00000000	-	 result=C0 at once APC ran=1 first event set=1 second still signaled=1 APC after SleepEx(0)=1
+q1440.signal.WaitForSingleObjectEx.APC_pending.timeout_-1	OK	0x00000000	-	 result=C0 at once APC ran=1 first event set=0 second still signaled=1 APC after SleepEx(0)=1
+q1440.signal.WaitForMultipleObjectsEx.APC_pending.timeout_-1	OK	0x00000000	-	 result=C0 at once APC ran=1 first event set=0 second still signaled=1 APC after SleepEx(0)=1
+q1440.signal.SignalObjectAndWait.not_signaled.APC_pending.timeout_-1	OK	0x00000000	-	 result=C0 at once APC ran=1 first event set=1 second still signaled=0 APC after SleepEx(0)=1
+q1440.signal.end	INFO	-	-	starts=1
+q1440.special.flags_0	OK	0x00000000	-	 QueueUserAPC2=yes ran inside the call=0 after Sleep=0 after SleepEx=1 argument=as given
+q1440.special.flags_1	OK	0x00000000	-	 QueueUserAPC2=yes ran inside the call=1 after Sleep=1 after SleepEx=1 argument=as given
+q1440.special.flags_2	OK	0x00000000	-	 QueueUserAPC2=no/87 ran inside the call=0 after Sleep=0 after SleepEx=0
+q1440.special.flags_3	OK	0x00000000	-	 QueueUserAPC2=no/87 ran inside the call=0 after Sleep=0 after SleepEx=0
+q1440.special.flags_4	OK	0x00000000	-	 QueueUserAPC2=no/87 ran inside the call=0 after Sleep=0 after SleepEx=0
+q1440.special.flags_8	OK	0x00000000	-	 QueueUserAPC2=no/87 ran inside the call=0 after Sleep=0 after SleepEx=0
+q1440.special.flags_100	OK	0x00000000	-	 QueueUserAPC2=no/87 ran inside the call=0 after Sleep=0 after SleepEx=0
+q1440.special.flags_10000	OK	0x00000000	-	 QueueUserAPC2=yes ran inside the call=0 after Sleep=0 after SleepEx=1 argument=a structure (1 parameter, 2 context, 4, 8 reserved)=3
+q1440.special.flags_10001	OK	0x00000000	-	 QueueUserAPC2=yes ran inside the call=1 after Sleep=1 after SleepEx=1 argument=a structure (1 parameter, 2 context, 4, 8 reserved)=3
+q1440.special.flags_10002	OK	0x00000000	-	 QueueUserAPC2=no/87 ran inside the call=0 after Sleep=0 after SleepEx=0
+q1440.special.flags_20000	OK	0x00000000	-	 QueueUserAPC2=no/87 ran inside the call=0 after Sleep=0 after SleepEx=0
+q1440.special.flags_80000000	OK	0x00000000	-	 QueueUserAPC2=no/87 ran inside the call=0 after Sleep=0 after SleepEx=0
+q1440.special.special.Sleep	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=0 wait lasted to its end; APC in the end=1
+q1440.special.special.SleepEx_not_alertable	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=0 wait lasted to its end; APC in the end=1
+q1440.special.special.SleepEx_alertable	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=1 at once waiting still=0 result=C0 wait lasted SHORTER; APC in the end=1
+q1440.special.special.WaitForSingleObject	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=102 wait lasted to its end; APC in the end=1
+q1440.special.special.WaitOnAddress	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=0 wait lasted to its end; APC in the end=1
+q1440.special.special.AcquireSRWLockExclusive	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=0 wait lasted to its end; APC in the end=1
+q1440.special.special.EnterCriticalSection	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=0 wait lasted to its end; APC in the end=1
+q1440.special.special.ReadFile_of_a_pipe	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=31 wait lasted to its end; APC in the end=1
+q1440.special.special.computing	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=1 at once waiting still=1 result=0 wait lasted to its end; APC in the end=1
+q1440.special.special.NtDelayExecution	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=0 wait lasted to its end; APC in the end=1
+q1440.special.special.NtWaitForSingleObject	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=102 wait lasted to its end; APC in the end=1
+q1440.special.normal.Sleep	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=0 wait lasted to its end; APC in the end=0
+q1440.special.normal.SleepEx_not_alertable	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=0 wait lasted to its end; APC in the end=0
+q1440.special.normal.SleepEx_alertable	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=1 at once waiting still=0 result=C0 wait lasted SHORTER; APC in the end=1
+q1440.special.normal.WaitForSingleObject	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=102 wait lasted to its end; APC in the end=0
+q1440.special.normal.WaitOnAddress	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=0 wait lasted to its end; APC in the end=0
+q1440.special.normal.AcquireSRWLockExclusive	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=0 wait lasted to its end; APC in the end=0
+q1440.special.normal.EnterCriticalSection	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=0 wait lasted to its end; APC in the end=0
+q1440.special.normal.ReadFile_of_a_pipe	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=31 wait lasted to its end; APC in the end=0
+q1440.special.normal.computing	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=0 wait lasted to its end; APC in the end=0
+q1440.special.normal.NtDelayExecution	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=0 wait lasted to its end; APC in the end=0
+q1440.special.normal.NtWaitForSingleObject	OK	0x00000000	-	QueueUserAPC2=1 ran while it waits=0 waiting still=1 result=102 wait lasted to its end; APC in the end=0
+q1440.special.end	INFO	-	-	starts=1
+q1440.path.names	INFO	-	-	volume name found=1 device=HarddiskVolumeN
+q1440.path.Volume_guid.nothing	OK	0x00000000	-	 GetVolumePathName=yes "\\?\Volume{G}\" short=no/87 long=no/87 full="\\?\Volume{G}" GetDriveType=1 attributes=none/87 GetDiskFreeSpace=no/1 GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=no/123
+q1440.path.Volume_guid.\	OK	0x00000000	-	 GetVolumePathName=yes "\\?\Volume{G}\" short=yes "\\?\Volume{G}\" long=yes "\\?\Volume{G}\" full="\\?\Volume{G}\" GetDriveType=3 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=yes NTFS PathIsDirectory by FindFirstFile=no/2
+q1440.path.Volume_guid.\windows	OK	0x00000000	-	 GetVolumePathName=yes "\\?\Volume{G}\" short=yes "\\?\Volume{G}\windows" long=yes "\\?\Volume{G}\Windows" full="\\?\Volume{G}\windows" GetDriveType=1 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=yes
+q1440.path.Volume_guid.\Windows\System32\	OK	0x00000000	-	 GetVolumePathName=yes "\\?\Volume{G}\" short=yes "\\?\Volume{G}\Windows\System32\" long=yes "\\?\Volume{G}\Windows\System32\" full="\\?\Volume{G}\Windows\System32\" GetDriveType=3/4390 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=no/144 PathIsDirectory by FindFirstFile=no/2
+q1440.path.Volume_guid.\windows\q1440_not_there	OK	0x00000000	-	 GetVolumePathName=yes "\\?\Volume{G}\" short=no/2 long=no/2 full="\\?\Volume{G}\windows\q1440_not_there" GetDriveType=1 attributes=none/2 GetDiskFreeSpace=no/2 GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=no/2
+q1440.path.Volume_guid.\Program Files\Common Files	OK	0x00000000	-	 GetVolumePathName=yes "\\?\Volume{G}\" short=yes "\\?\Volume{G}\PROGRA~1\COMMON~1" long=yes "\\?\Volume{G}\Program Files\Common Files" full="\\?\Volume{G}\Program Files\Common Files" GetDriveType=1 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=yes
+q1440.path.GLOBALROOT_HarddiskVolumeN.nothing	OK	0x00000000	-	 GetVolumePathName=yes "\\?\GLOBALROOT\Device\HarddiskVolumeN\" short=no/87 long=no/87 full="\\?\GLOBALROOT\Device\HarddiskVolumeN" GetDriveType=1 attributes=none/87 GetDiskFreeSpace=no/1 GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=no/123
+q1440.path.GLOBALROOT_HarddiskVolumeN.\	OK	0x00000000	-	 GetVolumePathName=yes "\\?\GLOBALROOT\Device\HarddiskVolumeN\" short=no/123 long=no/123 full="\\?\GLOBALROOT\Device\HarddiskVolumeN\" GetDriveType=3 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=yes NTFS PathIsDirectory by FindFirstFile=no/2
+q1440.path.GLOBALROOT_HarddiskVolumeN.\windows	OK	0x00000000	-	 GetVolumePathName=yes "\\?\GLOBALROOT\Device\HarddiskVolumeN\" short=no/123 long=no/123 full="\\?\GLOBALROOT\Device\HarddiskVolumeN\windows" GetDriveType=1 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=yes
+q1440.path.GLOBALROOT_HarddiskVolumeN.\Windows\System32\	OK	0x00000000	-	 GetVolumePathName=yes "\\?\GLOBALROOT\Device\HarddiskVolumeN\" short=no/123 long=no/123 full="\\?\GLOBALROOT\Device\HarddiskVolumeN\Windows\System32\" GetDriveType=3/4390 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=no/144 PathIsDirectory by FindFirstFile=no/2
+q1440.path.GLOBALROOT_HarddiskVolumeN.\windows\q1440_not_there	OK	0x00000000	-	 GetVolumePathName=yes "\\?\GLOBALROOT\Device\HarddiskVolumeN\" short=no/2 long=no/2 full="\\?\GLOBALROOT\Device\HarddiskVolumeN\windows\q1440_not_there" GetDriveType=1 attributes=none/2 GetDiskFreeSpace=no/2 GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=no/2
+q1440.path.GLOBALROOT_HarddiskVolumeN.\Program Files\Common Files	OK	0x00000000	-	 GetVolumePathName=yes "\\?\GLOBALROOT\Device\HarddiskVolumeN\" short=no/123 long=no/123 full="\\?\GLOBALROOT\Device\HarddiskVolumeN\Program Files\Common Files" GetDriveType=1 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=yes
+q1440.path.GLOBALROOT_with_a_dot.nothing	OK	0x00000000	-	 GetVolumePathName=yes "\\.\GLOBALROOT\Device\HarddiskVolumeN\" short=no/87 long=no/87 full="\\.\GLOBALROOT\Device\HarddiskVolumeN" GetDriveType=1 attributes=none/87 GetDiskFreeSpace=no/1 GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=no/123
+q1440.path.GLOBALROOT_with_a_dot.\	OK	0x00000000	-	 GetVolumePathName=yes "\\.\GLOBALROOT\Device\HarddiskVolumeN\" short=no/123 long=no/123 full="\\.\GLOBALROOT\Device\HarddiskVolumeN\" GetDriveType=3 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=yes NTFS PathIsDirectory by FindFirstFile=no/2
+q1440.path.GLOBALROOT_with_a_dot.\windows	OK	0x00000000	-	 GetVolumePathName=yes "\\.\GLOBALROOT\Device\HarddiskVolumeN\" short=no/123 long=no/123 full="\\.\GLOBALROOT\Device\HarddiskVolumeN\windows" GetDriveType=1 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=yes
+q1440.path.GLOBALROOT_with_a_dot.\Windows\System32\	OK	0x00000000	-	 GetVolumePathName=yes "\\.\GLOBALROOT\Device\HarddiskVolumeN\" short=no/123 long=no/123 full="\\.\GLOBALROOT\Device\HarddiskVolumeN\Windows\System32\" GetDriveType=3/4390 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=no/144 PathIsDirectory by FindFirstFile=no/2
+q1440.path.GLOBALROOT_with_a_dot.\windows\q1440_not_there	OK	0x00000000	-	 GetVolumePathName=yes "\\.\GLOBALROOT\Device\HarddiskVolumeN\" short=no/2 long=no/2 full="\\.\GLOBALROOT\Device\HarddiskVolumeN\windows\q1440_not_there" GetDriveType=1 attributes=none/2 GetDiskFreeSpace=no/2 GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=no/2
+q1440.path.GLOBALROOT_with_a_dot.\Program Files\Common Files	OK	0x00000000	-	 GetVolumePathName=yes "\\.\GLOBALROOT\Device\HarddiskVolumeN\" short=no/123 long=no/123 full="\\.\GLOBALROOT\Device\HarddiskVolumeN\Program Files\Common Files" GetDriveType=1 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=yes
+q1440.path.drive_with_prefix.nothing	OK	0x00000000	-	 GetVolumePathName=yes "\\?\C:\" short=no/87 long=no/87 full="\\?\C:" GetDriveType=1 attributes=none/87 GetDiskFreeSpace=no/1 GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=no/123
+q1440.path.drive_with_prefix.\	OK	0x00000000	-	 GetVolumePathName=yes "\\?\C:\" short=yes "\\?\C:\" long=yes "\\?\C:\" full="\\?\C:\" GetDriveType=3 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=yes NTFS PathIsDirectory by FindFirstFile=no/2
+q1440.path.drive_with_prefix.\windows	OK	0x00000000	-	 GetVolumePathName=yes "\\?\C:\" short=yes "\\?\C:\windows" long=yes "\\?\C:\Windows" full="\\?\C:\windows" GetDriveType=1 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=yes
+q1440.path.drive_with_prefix.\Windows\System32\	OK	0x00000000	-	 GetVolumePathName=yes "\\?\C:\" short=yes "\\?\C:\Windows\System32\" long=yes "\\?\C:\Windows\System32\" full="\\?\C:\Windows\System32\" GetDriveType=3/4390 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=no/144 PathIsDirectory by FindFirstFile=no/2
+q1440.path.drive_with_prefix.\windows\q1440_not_there	OK	0x00000000	-	 GetVolumePathName=yes "\\?\C:\" short=no/2 long=no/2 full="\\?\C:\windows\q1440_not_there" GetDriveType=1 attributes=none/2 GetDiskFreeSpace=no/2 GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=no/2
+q1440.path.drive_with_prefix.\Program Files\Common Files	OK	0x00000000	-	 GetVolumePathName=yes "\\?\C:\" short=yes "\\?\C:\PROGRA~1\COMMON~1" long=yes "\\?\C:\Program Files\Common Files" full="\\?\C:\Program Files\Common Files" GetDriveType=1 attributes=folder GetDiskFreeSpace=yes GetVolumeInformation=no/123 PathIsDirectory by FindFirstFile=yes
+q1440.path.end	INFO	-	-	starts=1
+q1440.format.%1!*s!.width_10	OK	0x00000000	-	 20 characters=10 [       abc] 70000=10 [       abc] ALLOCATE=10 [       abc]
+q1440.format.%1!*s!.width_-10	OK	0x00000000	-	 20 characters=10 [abc       ] 70000=10 [abc       ] ALLOCATE=10 [abc       ]
+q1440.format.%1!*s!.width_0	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!*s!.width_1000	OK	0x00000000	-	 20 characters=0/122 70000=1000 ALLOCATE=1000
+q1440.format.%1!*s!.width_32767	OK	0x00000000	-	 20 characters=0/122 70000=32767 ALLOCATE=32767
+q1440.format.%1!*s!.width_32768	OK	0x00000000	-	 20 characters=0/122 70000=32768 ALLOCATE=32768
+q1440.format.%1!*s!.width_65534	OK	0x00000000	-	 20 characters=0/122 70000=65534 ALLOCATE=65534
+q1440.format.%1!*s!.width_65535	OK	0x00000000	-	 20 characters=0/122 70000=65535 ALLOCATE=65535
+q1440.format.%1!*s!.width_65536	OK	0x00000000	-	 20 characters=0/122 70000=65536 ALLOCATE=0/234
+q1440.format.%1!*s!.width_65537	OK	0x00000000	-	 20 characters=0/122 70000=65537 ALLOCATE=0/234
+q1440.format.%1!*s!.width_100000	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.%1!*s!.width_-65536	OK	0x00000000	-	 20 characters=0/122 70000=65536 ALLOCATE=0/234
+q1440.format.%1!*s!.width_2000000000	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.%1!*s!.width_-2000000000	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.%1!*s!.width_-2147483648	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.%1!*.*s!.width_10	OK	0x00000000	-	 20 characters=10 [       abc] 70000=10 [       abc] ALLOCATE=10 [       abc]
+q1440.format.%1!*.*s!.width_-10	OK	0x00000000	-	 20 characters=10 [abc       ] 70000=10 [abc       ] ALLOCATE=10 [abc       ]
+q1440.format.%1!*.*s!.width_0	OK	0x00000000	-	 20 characters=0/235 70000=0/235 ALLOCATE=0/235
+q1440.format.%1!*.*s!.width_1000	OK	0x00000000	-	 20 characters=0/122 70000=1000 ALLOCATE=1000
+q1440.format.%1!*.*s!.width_32767	OK	0x00000000	-	 20 characters=0/122 70000=32767 ALLOCATE=32767
+q1440.format.%1!*.*s!.width_32768	OK	0x00000000	-	 20 characters=0/122 70000=32768 ALLOCATE=32768
+q1440.format.%1!*.*s!.width_65534	OK	0x00000000	-	 20 characters=0/122 70000=65534 ALLOCATE=65534
+q1440.format.%1!*.*s!.width_65535	OK	0x00000000	-	 20 characters=0/122 70000=65535 ALLOCATE=65535
+q1440.format.%1!*.*s!.width_65536	OK	0x00000000	-	 20 characters=0/122 70000=65536 ALLOCATE=0/234
+q1440.format.%1!*.*s!.width_65537	OK	0x00000000	-	 20 characters=0/122 70000=65537 ALLOCATE=0/234
+q1440.format.%1!*.*s!.width_100000	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.%1!*.*s!.width_-65536	OK	0x00000000	-	 20 characters=0/122 70000=65536 ALLOCATE=0/234
+q1440.format.%1!*.*s!.width_2000000000	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.%1!*.*s!.width_-2000000000	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.%1!*.*s!.width_-2147483648	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.%1!.*s!.width_10	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!.*s!.width_-10	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!.*s!.width_0	OK	0x00000000	-	 20 characters=0/235 70000=0/235 ALLOCATE=0/235
+q1440.format.%1!.*s!.width_1000	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!.*s!.width_32767	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!.*s!.width_32768	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!.*s!.width_65534	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!.*s!.width_65535	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!.*s!.width_65536	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!.*s!.width_65537	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!.*s!.width_100000	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!.*s!.width_-65536	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!.*s!.width_2000000000	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!.*s!.width_-2000000000	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!.*s!.width_-2147483648	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!-*s!.width_10	OK	0x00000000	-	 20 characters=10 [abc       ] 70000=10 [abc       ] ALLOCATE=10 [abc       ]
+q1440.format.%1!-*s!.width_-10	OK	0x00000000	-	 20 characters=10 [abc       ] 70000=10 [abc       ] ALLOCATE=10 [abc       ]
+q1440.format.%1!-*s!.width_0	OK	0x00000000	-	 20 characters=3 [abc] 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.%1!-*s!.width_1000	OK	0x00000000	-	 20 characters=0/122 70000=1000 ALLOCATE=1000
+q1440.format.%1!-*s!.width_32767	OK	0x00000000	-	 20 characters=0/122 70000=32767 ALLOCATE=32767
+q1440.format.%1!-*s!.width_32768	OK	0x00000000	-	 20 characters=0/122 70000=32768 ALLOCATE=32768
+q1440.format.%1!-*s!.width_65534	OK	0x00000000	-	 20 characters=0/122 70000=65534 ALLOCATE=65534
+q1440.format.%1!-*s!.width_65535	OK	0x00000000	-	 20 characters=0/122 70000=65535 ALLOCATE=65535
+q1440.format.%1!-*s!.width_65536	OK	0x00000000	-	 20 characters=0/122 70000=65536 ALLOCATE=0/234
+q1440.format.%1!-*s!.width_65537	OK	0x00000000	-	 20 characters=0/122 70000=65537 ALLOCATE=0/234
+q1440.format.%1!-*s!.width_100000	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.%1!-*s!.width_-65536	OK	0x00000000	-	 20 characters=0/122 70000=65536 ALLOCATE=0/234
+q1440.format.%1!-*s!.width_2000000000	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.%1!-*s!.width_-2000000000	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.%1!-*s!.width_-2147483648	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.%1!*d!.width_10	OK	0x00000000	-	 20 characters=10 [      1440] 70000=10 [      1440] ALLOCATE=10 [      1440]
+q1440.format.%1!*d!.width_-10	OK	0x00000000	-	 20 characters=10 [1440      ] 70000=10 [1440      ] ALLOCATE=10 [1440      ]
+q1440.format.%1!*d!.width_0	OK	0x00000000	-	 20 characters=4 [1440] 70000=4 [1440] ALLOCATE=4 [1440]
+q1440.format.%1!*d!.width_1000	OK	0x00000000	-	 20 characters=0/122 70000=1000 ALLOCATE=1000
+q1440.format.%1!*d!.width_32767	OK	0x00000000	-	 20 characters=0/122 70000=32767 ALLOCATE=32767
+q1440.format.%1!*d!.width_32768	OK	0x00000000	-	 20 characters=0/122 70000=32768 ALLOCATE=32768
+q1440.format.%1!*d!.width_65534	OK	0x00000000	-	 20 characters=0/122 70000=65534 ALLOCATE=65534
+q1440.format.%1!*d!.width_65535	OK	0x00000000	-	 20 characters=0/122 70000=65535 ALLOCATE=65535
+q1440.format.%1!*d!.width_65536	OK	0x00000000	-	 20 characters=0/122 70000=65536 ALLOCATE=0/234
+q1440.format.%1!*d!.width_65537	OK	0x00000000	-	 20 characters=0/122 70000=65537 ALLOCATE=0/234
+q1440.format.%1!*d!.width_100000	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.%1!*d!.width_-65536	OK	0x00000000	-	 20 characters=0/122 70000=65536 ALLOCATE=0/234
+q1440.format.%1!*d!.width_2000000000	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.%1!*d!.width_-2000000000	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.%1!*d!.width_-2147483648	OK	0x00000000	-	 20 characters=0/122 70000=0/122 ALLOCATE=0/234
+q1440.format.literal.%1!10s!	OK	0x00000000	-	 70000=10 [       abc] ALLOCATE=10 [       abc]
+q1440.format.literal.%1!32767s!	OK	0x00000000	-	 70000=32767 ALLOCATE=32767
+q1440.format.literal.%1!32768s!	OK	0x00000000	-	 70000=32768 ALLOCATE=32768
+q1440.format.literal.%1!65535s!	OK	0x00000000	-	 70000=65535 ALLOCATE=65535
+q1440.format.literal.%1!65536s!	OK	0x00000000	-	 70000=65536 ALLOCATE=0/234
+q1440.format.literal.%1!100000s!	OK	0x00000000	-	 70000=0/122 ALLOCATE=0/234
+q1440.format.literal.%1!2000000000s!	OK	0x00000000	-	 70000=0/122 ALLOCATE=0/234
+q1440.format.literal.%1!99999999999s!	OK	0x00000000	-	 70000=0/122 ALLOCATE=0/234
+q1440.format.literal.%1!.65536s!	OK	0x00000000	-	 70000=3 [abc] ALLOCATE=3 [abc]
+q1440.format.literal.%1!08d!	OK	0x00000000	-	 70000=8 [00001440] ALLOCATE=8 [00001440]
+q1440.format.end	INFO	-	-	starts=1
+q1440.env2.value.W.32765	OK	0x00000000	-	 Set=yes GetW needs=32766/0 GetA needs=32766/0 longest in the block=32772
+q1440.env2.value.W.32766	OK	0x00000000	-	 Set=yes GetW needs=32767/0 GetA needs=32767/0 longest in the block=32773
+q1440.env2.value.W.32767	OK	0x00000000	-	 Set=yes GetW needs=32768/0 GetA needs=0/8 longest in the block=32774
+q1440.env2.value.W.32768	OK	0x00000000	-	 Set=yes GetW needs=32769/0 GetA needs=0/8 longest in the block=32775
+q1440.env2.value.W.40000	OK	0x00000000	-	 Set=yes GetW needs=40001/0 GetA needs=0/8 longest in the block=40007
+q1440.env2.value.W.65535	OK	0x00000000	-	 Set=yes GetW needs=65536/0 GetA needs=0/8 longest in the block=65542
+q1440.env2.value.W.65536	OK	0x00000000	-	 Set=yes GetW needs=65537/0 GetA needs=0/8 longest in the block=65543
+q1440.env2.value.W.1000000	OK	0x00000000	-	 Set=yes GetW needs=1000001/0 GetA needs=0/8 longest in the block=1000007
+q1440.env2.value.A.32765	OK	0x00000000	-	 Set=yes GetW needs=32766/0 GetA needs=32766/0 longest in the block=32772
+q1440.env2.value.A.32766	OK	0x00000000	-	 Set=yes GetW needs=32767/0 GetA needs=32767/0 longest in the block=32773
+q1440.env2.value.A.32767	OK	0x00000000	-	 Set=no/87 GetW needs=0/203 GetA needs=0/203 longest in the block=2675
+q1440.env2.value.A.32768	OK	0x00000000	-	 Set=no/87 GetW needs=0/203 GetA needs=0/203 longest in the block=2675
+q1440.env2.value.A.40000	OK	0x00000000	-	 Set=no/87 GetW needs=0/203 GetA needs=0/203 longest in the block=2675
+q1440.env2.value.A.65535	OK	0x00000000	-	 Set=no/206 GetW needs=0/203 GetA needs=0/203 longest in the block=2675
+q1440.env2.value.A.65536	OK	0x00000000	-	 Set=no/206 GetW needs=0/203 GetA needs=0/203 longest in the block=2675
+q1440.env2.value.A.1000000	OK	0x00000000	-	 Set=no/206 GetW needs=0/203 GetA needs=0/203 longest in the block=2675
+q1440.env2.HeapSetInformation.own_heap.class_0	OK	0x00000000	-	 size_0=no/122 Rtl=C0000023 size_4=yes Rtl=0 size_8=yes Rtl=0 size_16=yes Rtl=0 ; Query=yes value=2 needs=4
+q1440.env2.HeapSetInformation.own_heap.class_1	OK	0x00000000	-	 size_0=yes Rtl=0 size_4=yes Rtl=0 size_8=yes Rtl=0 size_16=yes Rtl=0 ; Query=yes value=1 needs=4
+q1440.env2.HeapSetInformation.own_heap.class_2	OK	0x00000000	-	 size_0=yes Rtl=0 size_4=yes Rtl=0 size_8=yes Rtl=0 size_16=yes Rtl=0 ; Query=no/87 value=55 needs=77
+q1440.env2.HeapSetInformation.own_heap.class_3	OK	0x00000000	-	 size_0=no/87 Rtl=C000000D size_4=no/87 Rtl=C000000D size_8=yes Rtl=0 size_16=no/87 Rtl=C000000D ; Query=no/87 value=55 needs=77
+q1440.env2.HeapSetInformation.own_heap.class_4	OK	0x00000000	-	 size_0=no/87 Rtl=C000000D size_4=no/87 Rtl=C000000D size_8=no/87 Rtl=C000000D size_16=no/87 Rtl=C000000D ; Query=no/87 value=55 needs=77
+q1440.env2.HeapSetInformation.own_heap.class_5	OK	0x00000000	-	 size_0=no/87 Rtl=C000000D size_4=no/87 Rtl=C000000D size_8=no/87 Rtl=C000000D size_16=no/87 Rtl=C000000D ; Query=no/87 value=55 needs=77
+q1440.env2.HeapSetInformation.own_heap.class_99	OK	0x00000000	-	 size_0=yes Rtl=0 size_4=yes Rtl=0 size_8=yes Rtl=0 size_16=yes Rtl=0 ; Query=no/87 value=55 needs=77
+q1440.env2.HeapSetInformation.own_heap.class_-1	OK	0x00000000	-	 size_0=yes Rtl=0 size_4=yes Rtl=0 size_8=yes Rtl=0 size_16=yes Rtl=0 ; Query=no/87 value=55 needs=77
+q1440.env2.HeapSetInformation.NULL_heap.class_0	OK	0x00000000	-	 size_0=no/122 Rtl=C0000023 size_4=EXC:C0000005 Rtl=EXC:C0000005 size_8=EXC:C0000005 Rtl=EXC:C0000005 size_16=EXC:C0000005 Rtl=EXC:C0000005 ; Query=no/998 value=55 needs=77
+q1440.env2.HeapSetInformation.NULL_heap.class_1	OK	0x00000000	-	 size_0=yes Rtl=0 size_4=yes Rtl=0 size_8=yes Rtl=0 size_16=yes Rtl=0 ; Query=yes value=1 needs=4
+q1440.env2.HeapSetInformation.NULL_heap.class_2	OK	0x00000000	-	 size_0=yes Rtl=0 size_4=yes Rtl=0 size_8=yes Rtl=0 size_16=yes Rtl=0 ; Query=no/87 value=55 needs=77
+q1440.env2.HeapSetInformation.NULL_heap.class_3	OK	0x00000000	-	 size_0=no/87 Rtl=C000000D size_4=no/87 Rtl=C000000D size_8=yes Rtl=0 size_16=no/87 Rtl=C000000D ; Query=no/87 value=55 needs=77
+q1440.env2.HeapSetInformation.NULL_heap.class_4	OK	0x00000000	-	 size_0=no/87 Rtl=C000000D size_4=no/87 Rtl=C000000D size_8=no/87 Rtl=C000000D size_16=no/87 Rtl=C000000D ; Query=no/87 value=55 needs=77
+q1440.env2.HeapSetInformation.NULL_heap.class_5	OK	0x00000000	-	 size_0=no/87 Rtl=C000000D size_4=no/87 Rtl=C000000D size_8=no/87 Rtl=C000000D size_16=no/87 Rtl=C000000D ; Query=no/87 value=55 needs=77
+q1440.env2.HeapSetInformation.NULL_heap.class_99	OK	0x00000000	-	 size_0=yes Rtl=0 size_4=yes Rtl=0 size_8=yes Rtl=0 size_16=yes Rtl=0 ; Query=no/87 value=55 needs=77
+q1440.env2.HeapSetInformation.NULL_heap.class_-1	OK	0x00000000	-	 size_0=yes Rtl=0 size_4=yes Rtl=0 size_8=yes Rtl=0 size_16=yes Rtl=0 ; Query=no/87 value=55 needs=77
+q1440.env2.end	INFO	-	-	starts=1
+q1440.dup.event	OK	0x00000000	-	duplicated more than 100 times, refused at times with 6; the new handle is there and the name is gone: HAPPENS (2220 of 315997)
+q1440.dup.section	OK	0x00000000	-	duplicated more than 100 times, refused at times with 6; the new handle is there and the name is gone: HAPPENS (9 of 206201)
+q1440.dup.mutex	OK	0x00000000	-	duplicated more than 100 times, refused at times with 6; the new handle is there and the name is gone: HAPPENS (1834 of 337658)
+q1440.dup.end	INFO	-	-	starts=1
+q1440.ui.nothing_set	OK	0x00000000	-	 8=2:en-US,en 18=2:en-US,en 28=2:en-US,en 38=2:en-US,en 34=2:0409,0009 20=2:en-US,en 10=2:en-US,en 30=2:en-US,en 0=2:en-US,en 78=no/87
+q1440.ui.zh-TW	OK	0x00000000	-	 Set=yes count=1; 8=3:zh-TW,en-US,en 18=5:zh-TW,zh-Hant,zh,en-US,en 28=3:zh-TW,en-US,en 38=5:zh-TW,zh-Hant,zh,en-US,en 34=5:0404,7C04,7804,0409,0009 20=3:zh-TW,en-US,en 24=3:0404,0409,0009 30=5:zh-TW,zh-Hant,zh,en-US,en
+q1440.ui.zh-HK	OK	0x00000000	-	 Set=yes count=1; 8=3:zh-HK,en-US,en 18=5:zh-HK,zh-Hant,zh,en-US,en 28=3:zh-HK,en-US,en 38=5:zh-HK,zh-Hant,zh,en-US,en 34=5:0C04,7C04,7804,0409,0009 20=3:zh-HK,en-US,en 24=3:0C04,0409,0009 30=5:zh-HK,zh-Hant,zh,en-US,en
+q1440.ui.zh-MO	OK	0x00000000	-	 Set=yes count=1; 8=3:zh-MO,en-US,en 18=5:zh-MO,zh-Hant,zh,en-US,en 28=3:zh-MO,en-US,en 38=5:zh-MO,zh-Hant,zh,en-US,en 34=5:1404,7C04,7804,0409,0009 20=3:zh-MO,en-US,en 24=3:1404,0409,0009 30=5:zh-MO,zh-Hant,zh,en-US,en
+q1440.ui.zh-CN	OK	0x00000000	-	 Set=yes count=1; 8=3:zh-CN,en-US,en 18=5:zh-CN,zh-Hans,zh,en-US,en 28=3:zh-CN,en-US,en 38=5:zh-CN,zh-Hans,zh,en-US,en 34=5:0804,0004,7804,0409,0009 20=3:zh-CN,en-US,en 24=3:0804,0409,0009 30=5:zh-CN,zh-Hans,zh,en-US,en
+q1440.ui.zh-SG	OK	0x00000000	-	 Set=yes count=1; 8=3:zh-SG,en-US,en 18=5:zh-SG,zh-Hans,zh,en-US,en 28=3:zh-SG,en-US,en 38=5:zh-SG,zh-Hans,zh,en-US,en 34=5:1004,0004,7804,0409,0009 20=3:zh-SG,en-US,en 24=3:1004,0409,0009 30=5:zh-SG,zh-Hans,zh,en-US,en
+q1440.ui.nb-NO	OK	0x00000000	-	 Set=yes count=1; 8=3:nb-NO,en-US,en 18=5:nb-NO,nb,no,en-US,en 28=3:nb-NO,en-US,en 38=5:nb-NO,nb,no,en-US,en 34=5:0414,7C14,0014,0409,0009 20=3:nb-NO,en-US,en 24=3:0414,0409,0009 30=5:nb-NO,nb,no,en-US,en
+q1440.ui.nn-NO	OK	0x00000000	-	 Set=yes count=1; 8=3:nn-NO,en-US,en 18=5:nn-NO,nn,no,en-US,en 28=3:nn-NO,en-US,en 38=5:nn-NO,nn,no,en-US,en 34=5:0814,7814,0014,0409,0009 20=3:nn-NO,en-US,en 24=3:0814,0409,0009 30=5:nn-NO,nn,no,en-US,en
+q1440.ui.sr-Latn-RS	OK	0x00000000	-	 Set=yes count=1; 8=3:sr-Latn-RS,en-US,en 18=5:sr-Latn-RS,sr-Latn,sr,en-US,en 28=3:sr-Latn-RS,en-US,en 38=5:sr-Latn-RS,sr-Latn,sr,en-US,en 34=5:241A,701A,7C1A,0409,0009 20=3:sr-Latn-RS,en-US,en 24=3:241A,0409,0009 30=5:sr-Latn-RS,sr-Latn,sr,en-US,en
+q1440.ui.sr-Cyrl-RS	OK	0x00000000	-	 Set=yes count=1; 8=3:sr-Cyrl-RS,en-US,en 18=5:sr-Cyrl-RS,sr-Cyrl,sr,en-US,en 28=3:sr-Cyrl-RS,en-US,en 38=5:sr-Cyrl-RS,sr-Cyrl,sr,en-US,en 34=5:281A,6C1A,7C1A,0409,0009 20=3:sr-Cyrl-RS,en-US,en 24=3:281A,0409,0009 30=5:sr-Cyrl-RS,sr-Cyrl,sr,en-US,en
+q1440.ui.sr-Latn-ME	OK	0x00000000	-	 Set=yes count=1; 8=3:sr-Latn-ME,en-US,en 18=5:sr-Latn-ME,sr-Latn,sr,en-US,en 28=3:sr-Latn-ME,en-US,en 38=5:sr-Latn-ME,sr-Latn,sr,en-US,en 34=5:2C1A,701A,7C1A,0409,0009 20=3:sr-Latn-ME,en-US,en 24=3:2C1A,0409,0009 30=5:sr-Latn-ME,sr-Latn,sr,en-US,en
+q1440.ui.bs-Latn-BA	OK	0x00000000	-	 Set=yes count=1; 8=3:bs-Latn-BA,en-US,en 18=5:bs-Latn-BA,bs-Latn,bs,en-US,en 28=3:bs-Latn-BA,en-US,en 38=5:bs-Latn-BA,bs-Latn,bs,en-US,en 34=5:141A,681A,781A,0409,0009 20=3:bs-Latn-BA,en-US,en 24=3:141A,0409,0009 30=5:bs-Latn-BA,bs-Latn,bs,en-US,en
+q1440.ui.uz-Latn-UZ	OK	0x00000000	-	 Set=yes count=1; 8=3:uz-Latn-UZ,en-US,en 18=5:uz-Latn-UZ,uz-Latn,uz,en-US,en 28=3:uz-Latn-UZ,en-US,en 38=5:uz-Latn-UZ,uz-Latn,uz,en-US,en 34=5:0443,7C43,0043,0409,0009 20=3:uz-Latn-UZ,en-US,en 24=3:0443,0409,0009 30=5:uz-Latn-UZ,uz-Latn,uz,en-US,en
+q1440.ui.az-Latn-AZ	OK	0x00000000	-	 Set=yes count=1; 8=3:az-Latn-AZ,en-US,en 18=5:az-Latn-AZ,az-Latn,az,en-US,en 28=3:az-Latn-AZ,en-US,en 38=5:az-Latn-AZ,az-Latn,az,en-US,en 34=5:042C,782C,002C,0409,0009 20=3:az-Latn-AZ,en-US,en 24=3:042C,0409,0009 30=5:az-Latn-AZ,az-Latn,az,en-US,en
+q1440.ui.es-419	OK	0x00000000	-	 Set=yes count=1; 8=3:es-419,en-US,en 18=4:es-419,es,en-US,en 28=3:es-419,en-US,en 38=4:es-419,es,en-US,en 34=4:580A,000A,0409,0009 20=3:es-419,en-US,en 24=3:580A,0409,0009 30=4:es-419,es,en-US,en
+q1440.ui.pt-BR	OK	0x00000000	-	 Set=yes count=1; 8=3:pt-BR,en-US,en 18=4:pt-BR,pt,en-US,en 28=3:pt-BR,en-US,en 38=4:pt-BR,pt,en-US,en 34=4:0416,0016,0409,0009 20=3:pt-BR,en-US,en 24=3:0416,0409,0009 30=4:pt-BR,pt,en-US,en
+q1440.ui.en-GB	OK	0x00000000	-	 Set=yes count=1; 8=3:en-GB,en-US,en 18=3:en-GB,en,en-US 28=3:en-GB,en-US,en 38=3:en-GB,en,en-US 34=3:0809,0009,0409 20=3:en-GB,en-US,en 24=3:0809,0409,0009 30=3:en-GB,en,en-US
+q1440.ui.de	OK	0x00000000	-	 Set=yes count=1; 8=3:de,en-US,en 18=3:de,en-US,en 28=3:de,en-US,en 38=3:de,en-US,en 34=3:0007,0409,0009 20=3:de,en-US,en 24=3:0007,0409,0009 30=3:de,en-US,en
+q1440.ui.zh-Hant	OK	0x00000000	-	 Set=yes count=1; 8=3:zh-Hant,en-US,en 18=4:zh-Hant,zh,en-US,en 28=3:zh-Hant,en-US,en 38=4:zh-Hant,zh,en-US,en 34=4:7C04,7804,0409,0009 20=3:zh-Hant,en-US,en 24=3:7C04,0409,0009 30=4:zh-Hant,zh,en-US,en
+q1440.ui.zh-Hans	OK	0x00000000	-	 Set=yes count=1; 8=3:zh-Hans,en-US,en 18=4:zh-Hans,zh,en-US,en 28=3:zh-Hans,en-US,en 38=4:zh-Hans,zh,en-US,en 34=4:0004,7804,0409,0009 20=3:zh-Hans,en-US,en 24=3:0004,0409,0009 30=4:zh-Hans,zh,en-US,en
+q1440.ui.no	OK	0x00000000	-	 Set=yes count=1; 8=3:no,en-US,en 18=3:no,en-US,en 28=3:no,en-US,en 38=3:no,en-US,en 34=3:0014,0409,0009 20=3:no,en-US,en 24=3:0014,0409,0009 30=3:no,en-US,en
+q1440.ui.ca-ES-valencia	OK	0x00000000	-	 Set=yes count=1; 8=3:ca-ES-valencia,en-US,en 18=5:ca-ES-valencia,ca-ES,ca,en-US,en 28=3:ca-ES-valencia,en-US,en 38=5:ca-ES-valencia,ca-ES,ca,en-US,en 34=5:0803,0403,0003,0409,0009 20=3:ca-ES-valencia,en-US,en 24=3:0803,0409,0009 30=5:ca-ES-valencia,ca-ES,ca,en-US,en
+q1440.ui.iu-Latn-CA	OK	0x00000000	-	 Set=yes count=1; 8=3:iu-Latn-CA,en-US,en 18=5:iu-Latn-CA,iu-Latn,iu,en-US,en 28=3:iu-Latn-CA,en-US,en 38=5:iu-Latn-CA,iu-Latn,iu,en-US,en 34=5:085D,7C5D,005D,0409,0009 20=3:iu-Latn-CA,en-US,en 24=3:085D,0409,0009 30=5:iu-Latn-CA,iu-Latn,iu,en-US,en
+q1440.ui.mn-MN	OK	0x00000000	-	 Set=yes count=1; 8=3:mn-MN,en-US,en 18=5:mn-MN,mn-Cyrl,mn,en-US,en 28=3:mn-MN,en-US,en 38=5:mn-MN,mn-Cyrl,mn,en-US,en 34=5:0450,7850,0050,0409,0009 20=3:mn-MN,en-US,en 24=3:0450,0409,0009 30=5:mn-MN,mn-Cyrl,mn,en-US,en
+q1440.ui.fr-FR+1	OK	0x00000000	-	 Set=yes count=2; 8=4:fr-FR,de-DE,en-US,en 18=6:fr-FR,fr,de-DE,de,en-US,en 28=4:fr-FR,de-DE,en-US,en 38=6:fr-FR,fr,de-DE,de,en-US,en 34=6:040C,000C,0407,0007,0409,0009 20=4:fr-FR,de-DE,en-US,en 24=4:040C,0407,0409,0009 30=6:fr-FR,fr,de-DE,de,en-US,en
+q1440.ui.zh-TW+1	OK	0x00000000	-	 Set=yes count=2; 8=4:zh-TW,zh-CN,en-US,en 18=7:zh-TW,zh-Hant,zh,zh-CN,zh-Hans,en-US,en 28=4:zh-TW,zh-CN,en-US,en 38=7:zh-TW,zh-Hant,zh,zh-CN,zh-Hans,en-US,en 34=7:0404,7C04,7804,0804,0004,0409,0009 20=4:zh-TW,zh-CN,en-US,en 24=4:0404,0804,0409,0009 30=7:zh-TW,zh-Hant,zh,zh-CN,zh-Hans,en-US,en
+q1440.ui.fr-FR,de-DE.then_SetThreadUILanguage(0407)	OK	0x00000000	-	 Set=yes SetThreadUILanguage=407/0 8=3:de-DE,en-US,en 38=4:de-DE,de,en-US,en GetThreadUILanguage=407
+q1440.ui.fr-FR,de-DE.then_SetThreadUILanguage(0)	OK	0x00000000	-	 Set=yes SetThreadUILanguage=40C/0 8=4:fr-FR,de-DE,en-US,en 38=6:fr-FR,fr,de-DE,de,en-US,en GetThreadUILanguage=40C
+q1440.ui.fr-FR,de-DE.then_SetThreadUILanguage(0411)	OK	0x00000000	-	 Set=yes SetThreadUILanguage=411/0 8=2:en-US,en 38=2:en-US,en GetThreadUILanguage=409
+q1440.ui.end	INFO	-	-	starts=1
+q1440.memory.high.handle	OK	0x00000000	-	access=100001 type=Event name=\KernelObjects\HighMemoryCondition NtQueryEvent=0 kind=0 state=1 SetEvent=no/5 ResetEvent=no/5 PulseEvent=no/5 state afterwards=1 two are the same object=yes more rights=1/0 Query(event)=yes Query(NULL)=no/87 Query(state NULL)=no/87 Create(2)=0/87
+q1440.memory.low.handle	OK	0x00000000	-	access=100001 type=Event name=\KernelObjects\LowMemoryCondition NtQueryEvent=0 kind=0 state=0 SetEvent=no/5 ResetEvent=no/5 PulseEvent=no/5 state afterwards=0 two are the same object=yes more rights=1/0 Query(event)=yes Query(NULL)=no/87 Query(state NULL)=no/87 Create(2)=0/87
+q1440.memory.thresholds	OK	0x00000000	-	registry low=0 high=0 [13500 MB free of 16378: high=1 wait=0 low=0 wait=258]
+q1440.memory.filling	OK	0x00000000	-	 [13500 MB free of 16378: high=1 wait=0 low=0 wait=258] [9800 MB free of 16378: high=1 wait=0 low=0 wait=258] [7300 MB free of 16378: high=1 wait=0 low=0 wait=258] [5700 MB free of 16378: high=1 wait=0 low=0 wait=258] [4000 MB free of 16378: high=1 wait=0 low=0 wait=258] [2400 MB free of 16378: high=1 wait=0 low=0 wait=258] [1600 MB free of 16378: high=1 wait=0 low=0 wait=258] [1100 MB free of 16378: high=0 wait=258 low=0 wait=258] [800 MB free of 16378: high=0 wait=258 low=0 wait=258] [600 MB free of 16378: high=0 wait=258 low=0 wait=258] [400 MB free of 16378: high=0 wait=258 low=1 wait=0] freed: [13700 MB free of 16378: high=1 wait=0 low=0 wait=258]
+q1440.memory.end	INFO	-	-	starts=1

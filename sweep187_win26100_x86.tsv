@@ -1,0 +1,70 @@
+#oracle v2 suite=q1440mmio ptr=4 groups=2
+q1440.mmio.another_thread.slow_300_ms.in_READ.mmioClose	OK	1	kept	mmioClose=0 order_until_then= <read' <close' close>'; the other thread's call=16; then mmioClose=-; closed again=5; whole order= <read' <close' close>' read>'
+q1440.mmio.another_thread.slow_300_ms.in_READ.mmioRead	OK	1	kept	mmioRead=8 order_until_then= <read' <read' read>'; the other thread's call=16; then mmioClose=0; closed again=-; whole order= <read' <read' read>' read>' <close' close>'
+q1440.mmio.another_thread.slow_300_ms.in_READ.mmioSeek	OK	1	kept	mmioSeek=1 order_until_then= <read'; the other thread's call=16; then mmioClose=0; closed again=-; whole order= <read' read>' <close' close>'
+q1440.mmio.another_thread.slow_300_ms.in_READ.mmioGetInfo	OK	1	kept	mmioGetInfo=0 order_until_then= <read'; the other thread's call=16; then mmioClose=0; closed again=-; whole order= <read' read>' <close' close>'
+q1440.mmio.another_thread.slow_300_ms.in_READ.mmioSendMessage	OK	1	kept	mmioSendMessage=0 order_until_then= <read' <user' user>'; the other thread's call=16; then mmioClose=0; closed again=-; whole order= <read' <user' user>' read>' <close' close>'
+q1440.mmio.another_thread.slow_300_ms.in_READ.mmioFlush	OK	1	kept	mmioFlush=0 order_until_then= <read'; the other thread's call=16; then mmioClose=0; closed again=-; whole order= <read' read>' <close' close>'
+q1440.mmio.another_thread.slow_300_ms.in_WRITE.mmioClose	OK	1	kept	mmioClose=0 order_until_then= <write' <close' close>'; the other thread's call=16; then mmioClose=-; closed again=5; whole order= <write' <close' close>' write>'
+q1440.mmio.another_thread.slow_300_ms.in_SEEK.mmioClose	OK	0	kept	mmioClose=0 order_until_then= <close' close>'; the other thread's call=5; then mmioClose=-; closed again=5; whole order= <close' close>'
+q1440.mmio.another_thread.TerminateThread.in_READ.mmioClose	OK	1	kept	mmioClose=0 order_until_then= <read' <close' close>'; the other thread's call=-99; then mmioClose=-; closed again=5; whole order= <read' <close' close>'
+q1440.mmio.another_thread.TerminateThread.in_READ.mmioRead	OK	1	kept	mmioRead=8 order_until_then= <read' <read' read>'; the other thread's call=-99; then mmioClose=0; closed again=-; whole order= <read' <read' read>' <close' close>'
+q1440.mmio.another_thread.TerminateThread.in_WRITE.mmioClose	OK	1	kept	mmioClose=0 order_until_then= <write' <close' close>'; the other thread's call=-99; then mmioClose=-; closed again=5; whole order= <write' <close' close>'
+q1440.mmio.another_thread.TerminateThread.in_SEEK.mmioClose	OK	0	kept	mmioClose=0 order_until_then= <close' close>'; the other thread's call=5; then mmioClose=-; closed again=5; whole order= <close' close>'
+q1440.mmio.another_thread.ExitThread.in_READ.mmioClose	OK	1	kept	mmioClose=0 order_until_then= <read' <close' close>'; the other thread's call=-99; then mmioClose=-; closed again=5; whole order= <read' <close' close>'
+q1440.mmio.another_thread.ExitThread.in_READ.mmioRead	OK	1	kept	mmioRead=8 order_until_then= <read' <read' read>'; the other thread's call=-99; then mmioClose=0; closed again=-; whole order= <read' <read' read>' <close' close>'
+q1440.mmio.another_thread.ExitThread.in_WRITE.mmioClose	OK	1	kept	mmioClose=0 order_until_then= <write' <close' close>'; the other thread's call=-99; then mmioClose=-; closed again=5; whole order= <write' <close' close>'
+q1440.mmio.another_thread.ExitThread.in_SEEK.mmioClose	OK	0	kept	mmioClose=0 order_until_then= <close' close>'; the other thread's call=5; then mmioClose=-; closed again=5; whole order= <close' close>'
+q1440.mmio.another_thread.longjmp.in_READ.mmioClose	OK	1	kept	mmioClose=0 order_until_then= <read' <close' close>'; the other thread's call=-77(jumped); then mmioClose=-; closed again=5; whole order= <read' <close' close>'
+q1440.mmio.another_thread.longjmp.in_READ.mmioRead	OK	1	kept	mmioRead=8 order_until_then= <read' <read' read>'; the other thread's call=-77(jumped); then mmioClose=0; closed again=-; whole order= <read' <read' read>' <close' close>'
+q1440.mmio.another_thread.longjmp.in_WRITE.mmioClose	OK	1	kept	mmioClose=0 order_until_then= <write' <close' close>'; the other thread's call=-77(jumped); then mmioClose=-; closed again=5; whole order= <write' <close' close>'
+q1440.mmio.another_thread.longjmp.in_SEEK.mmioClose	OK	0	kept	mmioClose=0 order_until_then= <close' close>'; the other thread's call=5; then mmioClose=-; closed again=5; whole order= <close' close>'
+q1440.mmio.another_thread.exception.in_READ.mmioClose	OK	1	kept	mmioClose=0 order_until_then= <read' <close' close>'; the other thread's call=-77; then mmioClose=-; closed again=5; whole order= <read' <close' close>'
+q1440.mmio.another_thread.exception.in_READ.mmioRead	OK	1	kept	mmioRead=8 order_until_then= <read' <read' read>'; the other thread's call=-77; then mmioClose=0; closed again=-; whole order= <read' <read' read>' <close' close>'
+q1440.mmio.another_thread.exception.in_WRITE.mmioClose	OK	1	kept	mmioClose=0 order_until_then= <write' <close' close>'; the other thread's call=-77; then mmioClose=-; closed again=5; whole order= <write' <close' close>'
+q1440.mmio.another_thread.exception.in_SEEK.mmioClose	OK	0	kept	mmioClose=0 order_until_then= <close' close>'; the other thread's call=5; then mmioClose=-; closed again=5; whole order= <close' close>'
+q1440.mmio.own_thread.longjmp.in_READ.mmioClose_from_another_thread	OK	1	kept	the read=-77 mmioClose=0 order= <read <close' close>'
+q1440.mmio.own_thread.exception.in_READ.mmioClose_from_another_thread	OK	1	kept	the read=-77 mmioClose=0 order= <read <close' close>'
+q1440.mmio.own_thread.longjmp.in_READ.mmioClose_from_the_same_thread	OK	1	kept	the read=-77 mmioClose=0 order= <read <close close>
+q1440.mmio.own_thread.exception.in_READ.mmioClose_from_the_same_thread	OK	1	kept	the read=-77 mmioClose=0 order= <read <close close>
+q1440.mmio.mmioClose_inside_the_own_READ.of_the_same_thread	OK	1	kept	same_thread=1 mmioClose=0 the read=16; closed again=5 order= <read' <close' close>' read>'
+q1440.mmio.mmioClose_inside_the_own_READ.of_a_fiber_moved_to_another_thread	OK	1	kept	same_thread=0 mmioClose=0 the read=16; closed again=5 order= <read' <close' close>' read>'
+q1440.mmio.end	INFO	-	-	starts=31
+q1440.mark.export	INFO	-	-	GdiIsPlayMetafileDC=1
+q1440.mark.PlayMetaFile.memory_DC.simple	OK	1	kept	mark: before=0 during=-1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=2
+q1440.mark.PlayMetaFile.memory_DC.SaveDC_left_open	OK	1	kept	mark: before=0 during=-1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=2, once more=4
+q1440.mark.PlayMetaFile.memory_DC.RestoreDC_without_SaveDC	OK	1	kept	mark: before=0 during=-1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=1
+q1440.mark.PlayMetaFile.memory_DC.empty	OK	1	kept	mark: before=0 during=-1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=2
+q1440.mark.PlayMetaFile.window_DC.simple	OK	1	kept	mark: before=0 during=-1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=2
+q1440.mark.PlayMetaFile.window_DC.SaveDC_left_open	OK	1	kept	mark: before=0 during=-1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=2, once more=4
+q1440.mark.PlayMetaFile.window_DC.RestoreDC_without_SaveDC	OK	1	kept	mark: before=0 during=-1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=1
+q1440.mark.PlayMetaFile.window_DC.empty	OK	1	kept	mark: before=0 during=-1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=2
+q1440.mark.PlayMetaFile.metafile_DC.simple	OK	1	kept	mark: before=0 during=-1 after=0 after a second PlayMetaFile=0; SaveDC: before=1 after=1, once more=1
+q1440.mark.PlayMetaFile.metafile_DC.SaveDC_left_open	OK	1	kept	mark: before=0 during=-1 after=0 after a second PlayMetaFile=0; SaveDC: before=1 after=1, once more=1
+q1440.mark.PlayMetaFile.metafile_DC.RestoreDC_without_SaveDC	OK	1	kept	mark: before=0 during=-1 after=0 after a second PlayMetaFile=0; SaveDC: before=1 after=1, once more=1
+q1440.mark.PlayMetaFile.metafile_DC.empty	OK	1	kept	mark: before=0 during=-1 after=0 after a second PlayMetaFile=0; SaveDC: before=1 after=1, once more=1
+q1440.mark.PlayMetaFile.enhanced_metafile_DC.simple	OK	1	kept	mark: before=0 during=-1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=2
+q1440.mark.PlayMetaFile.enhanced_metafile_DC.SaveDC_left_open	OK	1	kept	mark: before=0 during=-1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=2, once more=4
+q1440.mark.PlayMetaFile.enhanced_metafile_DC.RestoreDC_without_SaveDC	OK	1	kept	mark: before=0 during=-1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=1
+q1440.mark.PlayMetaFile.enhanced_metafile_DC.empty	OK	1	kept	mark: before=0 during=-1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=2
+q1440.mark.EnumMetaFile.memory_DC.simple	OK	1	kept	mark: before=0 during=1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=2
+q1440.mark.EnumMetaFile.memory_DC.SaveDC_left_open	OK	1	kept	mark: before=0 during=1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=2, once more=4
+q1440.mark.EnumMetaFile.memory_DC.RestoreDC_without_SaveDC	OK	1	kept	mark: before=0 during=1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=1
+q1440.mark.EnumMetaFile.memory_DC.empty	OK	1	kept	mark: before=0 during=-1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=2
+q1440.mark.EnumMetaFile.memory_DC.stopped_by_the_callback	OK	0	kept	mark: before=0 during=1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=2
+q1440.mark.EnumMetaFile.window_DC.simple	OK	1	kept	mark: before=0 during=1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=2
+q1440.mark.EnumMetaFile.window_DC.SaveDC_left_open	OK	1	kept	mark: before=0 during=1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=2, once more=4
+q1440.mark.EnumMetaFile.window_DC.RestoreDC_without_SaveDC	OK	1	kept	mark: before=0 during=1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=1
+q1440.mark.EnumMetaFile.window_DC.empty	OK	1	kept	mark: before=0 during=-1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=2
+q1440.mark.EnumMetaFile.window_DC.stopped_by_the_callback	OK	0	kept	mark: before=0 during=1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=2
+q1440.mark.EnumMetaFile.metafile_DC.simple	OK	1	kept	mark: before=0 during=0 after=0 after a second PlayMetaFile=0; SaveDC: before=1 after=1, once more=1
+q1440.mark.EnumMetaFile.metafile_DC.SaveDC_left_open	OK	1	kept	mark: before=0 during=0 after=0 after a second PlayMetaFile=0; SaveDC: before=1 after=1, once more=1
+q1440.mark.EnumMetaFile.metafile_DC.RestoreDC_without_SaveDC	OK	1	kept	mark: before=0 during=0 after=0 after a second PlayMetaFile=0; SaveDC: before=1 after=1, once more=1
+q1440.mark.EnumMetaFile.metafile_DC.empty	OK	1	kept	mark: before=0 during=-1 after=0 after a second PlayMetaFile=0; SaveDC: before=1 after=1, once more=1
+q1440.mark.EnumMetaFile.metafile_DC.stopped_by_the_callback	OK	0	kept	mark: before=0 during=0 after=0 after a second PlayMetaFile=0; SaveDC: before=1 after=1, once more=1
+q1440.mark.EnumMetaFile.enhanced_metafile_DC.simple	OK	1	kept	mark: before=0 during=1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=2
+q1440.mark.EnumMetaFile.enhanced_metafile_DC.SaveDC_left_open	OK	1	kept	mark: before=0 during=1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=2, once more=4
+q1440.mark.EnumMetaFile.enhanced_metafile_DC.RestoreDC_without_SaveDC	OK	1	kept	mark: before=0 during=1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=1
+q1440.mark.EnumMetaFile.enhanced_metafile_DC.empty	OK	1	kept	mark: before=0 during=-1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=2
+q1440.mark.EnumMetaFile.enhanced_metafile_DC.stopped_by_the_callback	OK	0	kept	mark: before=0 during=1 after=1 after a second PlayMetaFile=1; SaveDC: before=1 after=1, once more=2
+q1440.mark.end	INFO	-	-	starts=1

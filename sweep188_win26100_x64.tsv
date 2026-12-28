@@ -1,0 +1,162 @@
+#oracle v2 suite=q1440set ptr=8 groups=1
+q1440.dates.folder	INFO	-	-	00000000 summer time in this zone=0
+q1440.dates.GetRunTimes.task_enabled.daily.start_NULL.end_NULL.count_5	OK	0x00000001	-	count=5 2020-01-01T12:00 2020-01-02T12:00 2020-01-03T12:00 2020-01-04T12:00 2020-01-05T12:00
+q1440.dates.GetRunTimes.task_enabled.daily.start_2030.end_NULL.count_5	OK	0x00000001	-	count=5 2030-01-01T12:00 2030-01-02T12:00 2030-01-03T12:00 2030-01-04T12:00 2030-01-05T12:00
+q1440.dates.GetRunTimes.task_enabled.daily.start_2030.end_2031.count_0	OK	0x00000000	-	count=365 2030-01-01T12:00 2030-01-02T12:00 2030-01-03T12:00 2030-01-04T12:00 2030-01-05T12:00
+q1440.dates.GetRunTimes.task_enabled.daily.start_2096.end_NULL.count_5	OK	0x00000001	-	count=5 2096-01-01T12:00 2096-01-02T12:00 2096-01-03T12:00 2096-01-04T12:00 2096-01-05T12:00
+q1440.dates.GetRunTimes.task_enabled.daily.start_30827.end_NULL.count_5	OK	0x00000001	-	count=5 30827-12-01T12:00 30827-12-02T12:00 30827-12-03T12:00 30827-12-04T12:00 30827-12-05T12:00
+q1440.dates.GetRunTimes.task_enabled.daily.start_30828.end_NULL.count_5	OK	0x80070057	-	count=0
+q1440.dates.GetRunTimes.task_enabled.daily.start_1601.end_NULL.count_5	OK	0x00000001	-	count=5 2020-01-01T12:00 2020-01-02T12:00 2020-01-03T12:00 2020-01-04T12:00 2020-01-05T12:00
+q1440.dates.NextRunTime.task_enabled.daily	OK	0x00000000	-	 the_next_one_from_now
+q1440.dates.schtasks_query.task_enabled.daily	OK	0	kept	(exit code) next run time: a date; status Ready
+q1440.dates.GetRunTimes.task_disabled.daily.start_NULL.end_NULL.count_5	OK	0x00000001	-	count=5 2020-01-01T12:00 2020-01-02T12:00 2020-01-03T12:00 2020-01-04T12:00 2020-01-05T12:00
+q1440.dates.GetRunTimes.task_disabled.daily.start_2030.end_NULL.count_5	OK	0x00000001	-	count=5 2030-01-01T12:00 2030-01-02T12:00 2030-01-03T12:00 2030-01-04T12:00 2030-01-05T12:00
+q1440.dates.GetRunTimes.task_disabled.daily.start_2030.end_2031.count_0	OK	0x00000000	-	count=365 2030-01-01T12:00 2030-01-02T12:00 2030-01-03T12:00 2030-01-04T12:00 2030-01-05T12:00
+q1440.dates.GetRunTimes.task_disabled.daily.start_2096.end_NULL.count_5	OK	0x00000001	-	count=5 2096-01-01T12:00 2096-01-02T12:00 2096-01-03T12:00 2096-01-04T12:00 2096-01-05T12:00
+q1440.dates.GetRunTimes.task_disabled.daily.start_30827.end_NULL.count_5	OK	0x00000001	-	count=5 30827-12-01T12:00 30827-12-02T12:00 30827-12-03T12:00 30827-12-04T12:00 30827-12-05T12:00
+q1440.dates.GetRunTimes.task_disabled.daily.start_30828.end_NULL.count_5	OK	0x80070057	-	count=0
+q1440.dates.GetRunTimes.task_disabled.daily.start_1601.end_NULL.count_5	OK	0x00000001	-	count=5 2020-01-01T12:00 2020-01-02T12:00 2020-01-03T12:00 2020-01-04T12:00 2020-01-05T12:00
+q1440.dates.NextRunTime.task_disabled.daily	OK	0x00000000	-	 the_next_one_from_now
+q1440.dates.schtasks_query.task_disabled.daily	OK	0	kept	(exit code) next run time: N/A; status Disabled
+q1440.dates.GetRunTimes.task_disabled.no_trigger.start_NULL.end_NULL.count_5	OK	0x00041305	-	count=0
+q1440.dates.GetRunTimes.task_disabled.no_trigger.start_2030.end_NULL.count_5	OK	0x00041305	-	count=0
+q1440.dates.GetRunTimes.task_disabled.no_trigger.start_2030.end_2031.count_0	OK	0x00041305	-	count=0
+q1440.dates.GetRunTimes.task_disabled.no_trigger.start_2096.end_NULL.count_5	OK	0x00041305	-	count=0
+q1440.dates.GetRunTimes.task_disabled.no_trigger.start_30827.end_NULL.count_5	OK	0x00041305	-	count=0
+q1440.dates.GetRunTimes.task_disabled.no_trigger.start_30828.end_NULL.count_5	OK	0x80070057	-	count=0
+q1440.dates.GetRunTimes.task_disabled.no_trigger.start_1601.end_NULL.count_5	OK	0x00041305	-	count=0
+q1440.dates.NextRunTime.task_disabled.no_trigger	OK	0x00041305	-	 value 0.0
+q1440.dates.schtasks_query.task_disabled.no_trigger	OK	0	kept	(exit code) next run time: N/A; status Disabled
+q1440.dates.GetRunTimes.task_disabled.logon.start_NULL.end_NULL.count_5	OK	0x00041305	-	count=0
+q1440.dates.GetRunTimes.task_disabled.logon.start_2030.end_NULL.count_5	OK	0x00041305	-	count=0
+q1440.dates.GetRunTimes.task_disabled.logon.start_2030.end_2031.count_0	OK	0x00041305	-	count=0
+q1440.dates.GetRunTimes.task_disabled.logon.start_2096.end_NULL.count_5	OK	0x00041305	-	count=0
+q1440.dates.GetRunTimes.task_disabled.logon.start_30827.end_NULL.count_5	OK	0x00041305	-	count=0
+q1440.dates.GetRunTimes.task_disabled.logon.start_30828.end_NULL.count_5	OK	0x80070057	-	count=0
+q1440.dates.GetRunTimes.task_disabled.logon.start_1601.end_NULL.count_5	OK	0x00041305	-	count=0
+q1440.dates.NextRunTime.task_disabled.logon	OK	0x00041305	-	 value 0.0
+q1440.dates.schtasks_query.task_disabled.logon	OK	0	kept	(exit code) next run time: N/A; status Disabled
+q1440.dates.GetRunTimes.trigger_disabled.daily.start_NULL.end_NULL.count_5	OK	0x00000001	-	count=5 2020-01-01T12:00 2020-01-02T12:00 2020-01-03T12:00 2020-01-04T12:00 2020-01-05T12:00
+q1440.dates.GetRunTimes.trigger_disabled.daily.start_2030.end_NULL.count_5	OK	0x00000001	-	count=5 2030-01-01T12:00 2030-01-02T12:00 2030-01-03T12:00 2030-01-04T12:00 2030-01-05T12:00
+q1440.dates.GetRunTimes.trigger_disabled.daily.start_2030.end_2031.count_0	OK	0x00000000	-	count=365 2030-01-01T12:00 2030-01-02T12:00 2030-01-03T12:00 2030-01-04T12:00 2030-01-05T12:00
+q1440.dates.GetRunTimes.trigger_disabled.daily.start_2096.end_NULL.count_5	OK	0x00000001	-	count=5 2096-01-01T12:00 2096-01-02T12:00 2096-01-03T12:00 2096-01-04T12:00 2096-01-05T12:00
+q1440.dates.GetRunTimes.trigger_disabled.daily.start_30827.end_NULL.count_5	OK	0x00000001	-	count=5 30827-12-01T12:00 30827-12-02T12:00 30827-12-03T12:00 30827-12-04T12:00 30827-12-05T12:00
+q1440.dates.GetRunTimes.trigger_disabled.daily.start_30828.end_NULL.count_5	OK	0x80070057	-	count=0
+q1440.dates.GetRunTimes.trigger_disabled.daily.start_1601.end_NULL.count_5	OK	0x00000001	-	count=5 2020-01-01T12:00 2020-01-02T12:00 2020-01-03T12:00 2020-01-04T12:00 2020-01-05T12:00
+q1440.dates.NextRunTime.trigger_disabled.daily	OK	0x00000000	-	 the_next_one_from_now
+q1440.dates.schtasks_query.trigger_disabled.daily	OK	0	kept	(exit code) next run time: a date; status Ready
+q1440.dates.GetRunTimes.daily_from_9999-12-30.start_NULL.end_NULL.count_5	OK	0x00000001	-	count=5 9999-12-30T12:00 9999-12-31T12:00 10000-01-01T12:00 10000-01-02T12:00 10000-01-03T12:00
+q1440.dates.GetRunTimes.daily_from_9999-12-30.start_2030.end_NULL.count_5	OK	0x00000001	-	count=5 9999-12-30T12:00 9999-12-31T12:00 10000-01-01T12:00 10000-01-02T12:00 10000-01-03T12:00
+q1440.dates.GetRunTimes.daily_from_9999-12-30.start_2030.end_2031.count_0	OK	0x00041304	-	count=0
+q1440.dates.GetRunTimes.daily_from_9999-12-30.start_2096.end_NULL.count_5	OK	0x00000001	-	count=5 9999-12-30T12:00 9999-12-31T12:00 10000-01-01T12:00 10000-01-02T12:00 10000-01-03T12:00
+q1440.dates.GetRunTimes.daily_from_9999-12-30.start_30827.end_NULL.count_5	OK	0x00000001	-	count=5 30827-12-01T12:00 30827-12-02T12:00 30827-12-03T12:00 30827-12-04T12:00 30827-12-05T12:00
+q1440.dates.GetRunTimes.daily_from_9999-12-30.start_30828.end_NULL.count_5	OK	0x80070057	-	count=0
+q1440.dates.GetRunTimes.daily_from_9999-12-30.start_1601.end_NULL.count_5	OK	0x00000001	-	count=5 9999-12-30T12:00 9999-12-31T12:00 10000-01-01T12:00 10000-01-02T12:00 10000-01-03T12:00
+q1440.dates.NextRunTime.daily_from_9999-12-30	OK	0x00000000	-	 9999-12-30T12:00
+q1440.dates.schtasks_query.daily_from_9999-12-30	OK	0	kept	(exit code) next run time: a date; status Ready
+q1440.dates.GetRunTimes.daily_from_1601.start_NULL.end_NULL.count_5	OK	0x00000001	-	count=5 1601-01-02T12:00 1601-01-03T12:00 1601-01-04T12:00 1601-01-05T12:00 1601-01-06T12:00
+q1440.dates.GetRunTimes.daily_from_1601.start_2030.end_NULL.count_5	OK	0x00000001	-	count=5 2030-01-01T12:00 2030-01-02T12:00 2030-01-03T12:00 2030-01-04T12:00 2030-01-05T12:00
+q1440.dates.GetRunTimes.daily_from_1601.start_2030.end_2031.count_0	OK	0x00000000	-	count=365 2030-01-01T12:00 2030-01-02T12:00 2030-01-03T12:00 2030-01-04T12:00 2030-01-05T12:00
+q1440.dates.GetRunTimes.daily_from_1601.start_2096.end_NULL.count_5	OK	0x00000001	-	count=5 2096-01-01T12:00 2096-01-02T12:00 2096-01-03T12:00 2096-01-04T12:00 2096-01-05T12:00
+q1440.dates.GetRunTimes.daily_from_1601.start_30827.end_NULL.count_5	OK	0x00000001	-	count=5 30827-12-01T12:00 30827-12-02T12:00 30827-12-03T12:00 30827-12-04T12:00 30827-12-05T12:00
+q1440.dates.GetRunTimes.daily_from_1601.start_30828.end_NULL.count_5	OK	0x80070057	-	count=0
+q1440.dates.GetRunTimes.daily_from_1601.start_1601.end_NULL.count_5	OK	0x00000001	-	count=5 1601-01-02T12:00 1601-01-03T12:00 1601-01-04T12:00 1601-01-05T12:00 1601-01-06T12:00
+q1440.dates.NextRunTime.daily_from_1601	OK	0x00000000	-	 the_next_one_from_now
+q1440.dates.schtasks_query.daily_from_1601	OK	0	kept	(exit code) next run time: a date; status Ready
+q1440.dates.GetRunTimes.daily_from_1600.start_NULL.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_1600.start_2030.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_1600.start_2030.end_2031.count_0	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_1600.start_2096.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_1600.start_30827.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_1600.start_30828.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_1600.start_1601.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.NextRunTime.daily_from_1600	SKIP:not_registered_80041318	-	-	-
+q1440.dates.schtasks_query.daily_from_1600	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_1500.start_NULL.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_1500.start_2030.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_1500.start_2030.end_2031.count_0	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_1500.start_2096.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_1500.start_30827.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_1500.start_30828.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_1500.start_1601.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.NextRunTime.daily_from_1500	SKIP:not_registered_80041318	-	-	-
+q1440.dates.schtasks_query.daily_from_1500	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_0001.start_NULL.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_0001.start_2030.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_0001.start_2030.end_2031.count_0	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_0001.start_2096.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_0001.start_30827.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_0001.start_30828.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_0001.start_1601.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.NextRunTime.daily_from_0001	SKIP:not_registered_80041318	-	-	-
+q1440.dates.schtasks_query.daily_from_0001	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.once_in_1600.start_NULL.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.once_in_1600.start_2030.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.once_in_1600.start_2030.end_2031.count_0	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.once_in_1600.start_2096.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.once_in_1600.start_30827.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.once_in_1600.start_30828.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.once_in_1600.start_1601.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.NextRunTime.once_in_1600	SKIP:not_registered_80041318	-	-	-
+q1440.dates.schtasks_query.once_in_1600	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.two_triggers_at_the_same_moment.start_NULL.end_NULL.count_5	OK	0x00000001	-	count=5 2030-06-01T12:00 2030-06-01T12:00 2030-06-02T12:00 2030-06-02T12:00 2030-06-03T12:00
+q1440.dates.GetRunTimes.two_triggers_at_the_same_moment.start_2030.end_NULL.count_5	OK	0x00000001	-	count=5 2030-06-01T12:00 2030-06-01T12:00 2030-06-02T12:00 2030-06-02T12:00 2030-06-03T12:00
+q1440.dates.GetRunTimes.two_triggers_at_the_same_moment.start_2030.end_2031.count_0	OK	0x00000000	-	count=428 2030-06-01T12:00 2030-06-01T12:00 2030-06-02T12:00 2030-06-02T12:00 2030-06-03T12:00
+q1440.dates.GetRunTimes.two_triggers_at_the_same_moment.start_2096.end_NULL.count_5	OK	0x00000001	-	count=5 2096-01-01T12:00 2096-01-01T12:00 2096-01-02T12:00 2096-01-02T12:00 2096-01-03T12:00
+q1440.dates.GetRunTimes.two_triggers_at_the_same_moment.start_30827.end_NULL.count_5	OK	0x00000001	-	count=5 30827-12-01T12:00 30827-12-01T12:00 30827-12-02T12:00 30827-12-02T12:00 30827-12-03T12:00
+q1440.dates.GetRunTimes.two_triggers_at_the_same_moment.start_30828.end_NULL.count_5	OK	0x80070057	-	count=0
+q1440.dates.GetRunTimes.two_triggers_at_the_same_moment.start_1601.end_NULL.count_5	OK	0x00000001	-	count=5 2030-06-01T12:00 2030-06-01T12:00 2030-06-02T12:00 2030-06-02T12:00 2030-06-03T12:00
+q1440.dates.NextRunTime.two_triggers_at_the_same_moment	OK	0x00000000	-	 2030-06-01T12:00
+q1440.dates.schtasks_query.two_triggers_at_the_same_moment	OK	0	kept	(exit code) next run time: a date; status Ready
+q1440.dates.GetRunTimes.two_series_meet.start_NULL.end_NULL.count_5	OK	0x00000001	-	count=5 2030-06-01T12:00 2030-06-01T12:00 2030-06-01T13:00 2030-06-01T14:00 2030-06-01T14:00
+q1440.dates.GetRunTimes.two_series_meet.start_2030.end_NULL.count_5	OK	0x00000001	-	count=5 2030-06-01T12:00 2030-06-01T12:00 2030-06-01T13:00 2030-06-01T14:00 2030-06-01T14:00
+q1440.dates.GetRunTimes.two_series_meet.start_2030.end_2031.count_0	OK	0x00000001	-	count=4062 2030-06-01T12:00 2030-06-01T12:00 2030-06-01T13:00 2030-06-01T14:00 2030-06-01T14:00
+q1440.dates.GetRunTimes.two_series_meet.start_2096.end_NULL.count_5	OK	0x00000001	-	count=5 2096-01-01T01:00 2096-01-01T02:00 2096-01-01T02:00 2096-01-01T03:00 2096-01-01T04:00
+q1440.dates.GetRunTimes.two_series_meet.start_30827.end_NULL.count_5	OK	0x00041304	-	count=0
+q1440.dates.GetRunTimes.two_series_meet.start_30828.end_NULL.count_5	OK	0x80070057	-	count=0
+q1440.dates.GetRunTimes.two_series_meet.start_1601.end_NULL.count_5	OK	0x00000001	-	count=5 2030-06-01T12:00 2030-06-01T12:00 2030-06-01T13:00 2030-06-01T14:00 2030-06-01T14:00
+q1440.dates.NextRunTime.two_series_meet	OK	0x00000000	-	 2030-06-01T12:00
+q1440.dates.schtasks_query.two_series_meet	OK	0	kept	(exit code) next run time: a date; status Ready
+q1440.dates.GetRunTimes.one_trigger_whose_days_overlap.start_NULL.end_NULL.count_5	OK	0x00000001	-	count=5 2030-06-01T12:00 2030-06-02T00:00 2030-06-02T12:00 2030-06-03T00:00 2030-06-03T12:00
+q1440.dates.GetRunTimes.one_trigger_whose_days_overlap.start_2030.end_NULL.count_5	OK	0x00000001	-	count=5 2030-06-01T12:00 2030-06-02T00:00 2030-06-02T12:00 2030-06-03T00:00 2030-06-03T12:00
+q1440.dates.GetRunTimes.one_trigger_whose_days_overlap.start_2030.end_2031.count_0	OK	0x00000000	-	count=1064 2030-06-01T12:00 2030-06-02T00:00 2030-06-02T12:00 2030-06-02T12:00 2030-06-03T00:00
+q1440.dates.GetRunTimes.one_trigger_whose_days_overlap.start_2096.end_NULL.count_5	OK	0x00000001	-	count=5 2096-01-01T12:00 2096-01-01T12:00 2096-01-02T00:00 2096-01-02T00:00 2096-01-02T12:00
+q1440.dates.GetRunTimes.one_trigger_whose_days_overlap.start_30827.end_NULL.count_5	OK	0x00000001	-	count=5 30827-12-01T12:00 30827-12-01T12:00 30827-12-02T00:00 30827-12-02T00:00 30827-12-02T12:00
+q1440.dates.GetRunTimes.one_trigger_whose_days_overlap.start_30828.end_NULL.count_5	OK	0x80070057	-	count=0
+q1440.dates.GetRunTimes.one_trigger_whose_days_overlap.start_1601.end_NULL.count_5	OK	0x00000001	-	count=5 2030-06-01T12:00 2030-06-02T00:00 2030-06-02T12:00 2030-06-03T00:00 2030-06-03T12:00
+q1440.dates.NextRunTime.one_trigger_whose_days_overlap	OK	0x00000000	-	 2030-06-01T12:00
+q1440.dates.schtasks_query.one_trigger_whose_days_overlap	OK	0	kept	(exit code) next run time: a date; status Ready
+q1440.dates.GetRunTimes.29_February.start_NULL.end_NULL.count_5	OK	0x00000001	-	count=5 2099-02-01T12:00 2104-02-29T12:00 2108-02-29T12:00 2112-02-29T12:00 2116-02-29T12:00
+q1440.dates.GetRunTimes.29_February.start_2030.end_NULL.count_5	OK	0x00000001	-	count=5 2099-02-01T12:00 2104-02-29T12:00 2108-02-29T12:00 2112-02-29T12:00 2116-02-29T12:00
+q1440.dates.GetRunTimes.29_February.start_2030.end_2031.count_0	OK	0x00041304	-	count=0
+q1440.dates.GetRunTimes.29_February.start_2096.end_NULL.count_5	OK	0x00000001	-	count=5 2099-02-01T12:00 2104-02-29T12:00 2108-02-29T12:00 2112-02-29T12:00 2116-02-29T12:00
+q1440.dates.GetRunTimes.29_February.start_30827.end_NULL.count_5	OK	0x00041304	-	count=0
+q1440.dates.GetRunTimes.29_February.start_30828.end_NULL.count_5	OK	0x80070057	-	count=0
+q1440.dates.GetRunTimes.29_February.start_1601.end_NULL.count_5	OK	0x00000001	-	count=5 2099-02-01T12:00 2104-02-29T12:00 2108-02-29T12:00 2112-02-29T12:00 2116-02-29T12:00
+q1440.dates.NextRunTime.29_February	OK	0x00000000	-	 2099-02-01T12:00
+q1440.dates.schtasks_query.29_February	OK	0	kept	(exit code) next run time: a date; status Ready
+q1440.dates.GetRunTimes.daily_from_30827-12-30.start_NULL.end_NULL.count_5	OK	0x00000001	-	count=5 30827-12-30T12:00 30827-12-31T12:00 30827-12-31T23:59 30827-12-31T23:59 30827-12-31T23:59
+q1440.dates.GetRunTimes.daily_from_30827-12-30.start_2030.end_NULL.count_5	OK	0x00000001	-	count=5 30827-12-30T12:00 30827-12-31T12:00 30827-12-31T23:59 30827-12-31T23:59 30827-12-31T23:59
+q1440.dates.GetRunTimes.daily_from_30827-12-30.start_2030.end_2031.count_0	OK	0x00041304	-	count=0
+q1440.dates.GetRunTimes.daily_from_30827-12-30.start_2096.end_NULL.count_5	OK	0x00000001	-	count=5 30827-12-30T12:00 30827-12-31T12:00 30827-12-31T23:59 30827-12-31T23:59 30827-12-31T23:59
+q1440.dates.GetRunTimes.daily_from_30827-12-30.start_30827.end_NULL.count_5	OK	0x00000001	-	count=5 30827-12-30T12:00 30827-12-31T12:00 30827-12-31T23:59 30827-12-31T23:59 30827-12-31T23:59
+q1440.dates.GetRunTimes.daily_from_30827-12-30.start_30828.end_NULL.count_5	OK	0x80070057	-	count=0
+q1440.dates.GetRunTimes.daily_from_30827-12-30.start_1601.end_NULL.count_5	OK	0x00000001	-	count=5 30827-12-30T12:00 30827-12-31T12:00 30827-12-31T23:59 30827-12-31T23:59 30827-12-31T23:59
+q1440.dates.NextRunTime.daily_from_30827-12-30	OK	0x00000000	-	 value 0.0
+q1440.dates.schtasks_query.daily_from_30827-12-30	OK	0	kept	(exit code) next run time: N/A; status Ready
+q1440.dates.GetRunTimes.daily_from_30828.start_NULL.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_30828.start_2030.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_30828.start_2030.end_2031.count_0	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_30828.start_2096.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_30828.start_30827.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_30828.start_30828.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.daily_from_30828.start_1601.end_NULL.count_5	SKIP:not_registered_80041318	-	-	-
+q1440.dates.NextRunTime.daily_from_30828	SKIP:not_registered_80041318	-	-	-
+q1440.dates.schtasks_query.daily_from_30828	SKIP:not_registered_80041318	-	-	-
+q1440.dates.GetRunTimes.yearly_from_30825.start_NULL.end_NULL.count_5	OK	0x00000001	-	count=5 1601-12-31T12:00 1602-12-31T12:00 30825-12-31T12:00 30826-12-31T12:00 30827-12-31T12:00
+q1440.dates.GetRunTimes.yearly_from_30825.start_2030.end_NULL.count_5	OK	0x00000001	-	count=5 2030-12-31T12:00 2031-12-31T12:00 30825-12-31T12:00 30826-12-31T12:00 30827-12-31T12:00
+q1440.dates.GetRunTimes.yearly_from_30825.start_2030.end_2031.count_0	OK	0x00041304	-	count=0
+q1440.dates.GetRunTimes.yearly_from_30825.start_2096.end_NULL.count_5	OK	0x00000001	-	count=5 2096-12-31T12:00 2097-12-31T12:00 30825-12-31T12:00 30826-12-31T12:00 30827-12-31T12:00
+q1440.dates.GetRunTimes.yearly_from_30825.start_30827.end_NULL.count_5	TIMEOUT	-	-	-
+q1440.dates.GetRunTimes.yearly_from_30825.start_30828.end_NULL.count_5	TIMEOUT	-	-	-
+q1440.dates.end	TIMEOUT	-	-	no case started

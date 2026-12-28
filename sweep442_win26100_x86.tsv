@@ -1,0 +1,115 @@
+#oracle v2 suite=q1440act28 ptr=4 groups=4
+q1440.nested.B_nowhere	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.B_beside_the_root	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \n1\root1.manifest] [Q28.A1,type="win32",version="1 1.0.0.0" \n1\Q28.A1\Q28.A1.MANIFEST] [Q28.B1,type="win32",version="1 1.0.0.0" \n1\Q28.B1.MANIFEST] LoadLibrary(a28_1.dll)=\n1\Q28.A1\a28_1.dll LoadLibrary(b28_1.dll)=\n1\b28_1.dll
+q1440.nested.B_in_its_folder_below_the_root	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \n2\root2.manifest] [Q28.A2,type="win32",version="1 1.0.0.0" \n2\Q28.A2\Q28.A2.MANIFEST] [Q28.B2,type="win32",version="1 1.0.0.0" \n2\Q28.B2\Q28.B2.MANIFEST] LoadLibrary(a28_2.dll)=\n2\Q28.A2\a28_2.dll LoadLibrary(b28_2.dll)=\n2\Q28.B2\b28_2.dll
+q1440.nested.B_only_in_As_folder	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.B_only_in_As_folder_in_a_folder_of_its_own	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.B_in_As_folder_version_2	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.B_beside_the_root_version_2	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.B_beside_the_root_version_2_and_in_As_folder_version_1	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.B_beside_the_root_and_in_As_folder	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \n8\root8.manifest] [Q28.A8,type="win32",version="1 1.0.0.0" \n8\Q28.A8\Q28.A8.MANIFEST] [Q28.B8,type="win32",version="1 1.0.0.0" \n8\Q28.B8.MANIFEST] LoadLibrary(a28_8.dll)=\n8\Q28.A8\a28_8.dll LoadLibrary(b28_8.dll)=\n8\b28_8.dll
+q1440.nested.A_beside_the_root_B_in_a_folder_A	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.B_in_As_folder_with_another_name_inside	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.root_1_A_2.there_1	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.root_1_A_2.there_2	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.root_1_A_2.there_1_and_2_in_B_folder	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.root_1_A_2.there_2_and_1_in_B_folder	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.root_1_A_2.B_first.there_1	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.root_1_A_2.B_first.there_2	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.root_1_A_1.there_1	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \n17\root17.manifest] [Q28.A17,type="win32",version=" 1.0.0.0" \n17\Q28.A17\Q28.A17.MANIFEST] [Q28.B17,type="win32",version=" 1.0.0.0" \n17\Q28.B17.MANIFEST] LoadLibrary(a28_17.dll)=\n17\Q28.A17\a28_17.dll LoadLibrary(b28_17.dll)=\n17\b28_17.dll
+q1440.nested.root_1_A_2.2_in_As_folder_1_beside_the_root	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.root_1_A_2.B_first.2_in_As_folder_1_beside_the_root	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.nested.end	INFO	-	-	starts=21
+q1440.nested_program.B_nowhere	OK	0x00000000	-	 not started 14001
+q1440.nested_program.B_beside_the_root	OK	0x00000000	-	 exit=27; full_path=\n101\Q28.A101\a28_101.dll name=\n101\b28_101.dll
+q1440.nested_program.B_in_its_folder_below_the_root	OK	0x00000000	-	 exit=27; full_path=\n102\Q28.A102\a28_102.dll name=\n102\Q28.B102\b28_102.dll
+q1440.nested_program.B_only_in_As_folder	OK	0x00000000	-	 not started 14001
+q1440.nested_program.B_only_in_As_folder_in_a_folder_of_its_own	OK	0x00000000	-	 not started 14001
+q1440.nested_program.B_in_As_folder_version_2	OK	0x00000000	-	 not started 14001
+q1440.nested_program.B_beside_the_root_version_2	OK	0x00000000	-	 not started 14001
+q1440.nested_program.B_beside_the_root_version_2_and_in_As_folder_version_1	OK	0x00000000	-	 not started 14001
+q1440.nested_program.B_beside_the_root_and_in_As_folder	OK	0x00000000	-	 exit=27; full_path=\n108\Q28.A108\a28_108.dll name=\n108\b28_108.dll
+q1440.nested_program.A_beside_the_root_B_in_a_folder_A	OK	0x00000000	-	 not started 14001
+q1440.nested_program.B_in_As_folder_with_another_name_inside	OK	0x00000000	-	 not started 14001
+q1440.nested_program.root_1_A_2.there_1	OK	0x00000000	-	 not started 14001
+q1440.nested_program.root_1_A_2.there_2	OK	0x00000000	-	 not started 14001
+q1440.nested_program.root_1_A_2.there_1_and_2_in_B_folder	OK	0x00000000	-	 not started 14001
+q1440.nested_program.root_1_A_2.there_2_and_1_in_B_folder	OK	0x00000000	-	 not started 14001
+q1440.nested_program.root_1_A_2.B_first.there_1	OK	0x00000000	-	 not started 14001
+q1440.nested_program.root_1_A_2.B_first.there_2	OK	0x00000000	-	 not started 14001
+q1440.nested_program.root_1_A_1.there_1	OK	0x00000000	-	 exit=27; full_path=\n117\Q28.A117\a28_117.dll name=\n117\b28_117.dll
+q1440.nested_program.root_1_A_2.2_in_As_folder_1_beside_the_root	OK	0x00000000	-	 not started 14001
+q1440.nested_program.root_1_A_2.B_first.2_in_As_folder_1_beside_the_root	OK	0x00000000	-	 not started 14001
+q1440.nested_program.end	INFO	-	-	starts=1
+q1440.lang.DLL_en-us.manifest_without.asked_without	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_en-us.manifest_without.asked_en-us	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_en-us.manifest_without.asked_neutral	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_en-us.manifest_without.asked_star	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_en-us.manifest_without.asked_fr-fr	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_without.manifest_en-us.asked_without	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \l10\root10.manifest] [Q28.L10,type="win32",version=" 1.0.0.0" \l10\Q28.L10.DLL] the_DLLs_manifest=yes the_file_manifest=no/14007
+q1440.lang.DLL_without.manifest_en-us.asked_en-us	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_without.manifest_en-us.asked_neutral	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \l12\root12.manifest] [Q28.L12,type="win32",version=" 1.0.0.0" \l12\Q28.L12.DLL] the_DLLs_manifest=yes the_file_manifest=no/14007
+q1440.lang.DLL_without.manifest_en-us.asked_star	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \l13\root13.manifest] [Q28.L13,type="win32",version=" 1.0.0.0" \l13\Q28.L13.DLL] the_DLLs_manifest=yes the_file_manifest=no/14007
+q1440.lang.DLL_without.manifest_en-us.asked_fr-fr	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_en-us.no_manifest.asked_without	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_en-us.no_manifest.asked_en-us	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_en-us.no_manifest.asked_neutral	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_en-us.no_manifest.asked_star	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_en-us.no_manifest.asked_fr-fr	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_without_a_resource.manifest_without.asked_without	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \l30\root30.manifest] [Q28.L30,type="win32",version=" 1.0.0.0" \l30\Q28.L30.MANIFEST] the_DLLs_manifest=no/14007 the_file_manifest=yes
+q1440.lang.DLL_without_a_resource.manifest_without.asked_en-us	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_without_a_resource.manifest_without.asked_neutral	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \l32\root32.manifest] [Q28.L32,type="win32",version=" 1.0.0.0" \l32\Q28.L32.MANIFEST] the_DLLs_manifest=no/14007 the_file_manifest=yes
+q1440.lang.DLL_without_a_resource.manifest_without.asked_star	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \l33\root33.manifest] [Q28.L33,type="win32",version=" 1.0.0.0" \l33\Q28.L33.MANIFEST] the_DLLs_manifest=no/14007 the_file_manifest=yes
+q1440.lang.DLL_without_a_resource.manifest_without.asked_fr-fr	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.no_DLL.manifest_without.asked_without	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \l40\root40.manifest] [Q28.L40,type="win32",version=" 1.0.0.0" \l40\Q28.L40.MANIFEST] the_DLLs_manifest=no/14007 the_file_manifest=yes
+q1440.lang.no_DLL.manifest_without.asked_en-us	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.no_DLL.manifest_without.asked_neutral	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \l42\root42.manifest] [Q28.L42,type="win32",version=" 1.0.0.0" \l42\Q28.L42.MANIFEST] the_DLLs_manifest=no/14007 the_file_manifest=yes
+q1440.lang.no_DLL.manifest_without.asked_star	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \l43\root43.manifest] [Q28.L43,type="win32",version=" 1.0.0.0" \l43\Q28.L43.MANIFEST] the_DLLs_manifest=no/14007 the_file_manifest=yes
+q1440.lang.no_DLL.manifest_without.asked_fr-fr	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_neutral.manifest_without.asked_without	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \l50\root50.manifest] [Q28.L50,type="win32",version=" 1.0.0.0" \l50\Q28.L50.DLL] the_DLLs_manifest=yes the_file_manifest=no/14007
+q1440.lang.DLL_neutral.manifest_without.asked_en-us	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_neutral.manifest_without.asked_neutral	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \l52\root52.manifest] [Q28.L52,type="win32",version=" 1.0.0.0" \l52\Q28.L52.DLL] the_DLLs_manifest=yes the_file_manifest=no/14007
+q1440.lang.DLL_neutral.manifest_without.asked_star	OK	0x00000000	-	CreateActCtx=yes [Q28.Root,type="win32",version= 1.0.0.0" \l53\root53.manifest] [Q28.L53,type="win32",version=" 1.0.0.0" \l53\Q28.L53.DLL] the_DLLs_manifest=yes the_file_manifest=no/14007
+q1440.lang.DLL_neutral.manifest_without.asked_fr-fr	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_version_2.manifest_version_1.asked_without	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_version_2.manifest_version_1.asked_en-us	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_version_2.manifest_version_1.asked_neutral	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_version_2.manifest_version_1.asked_star	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.DLL_version_2.manifest_version_1.asked_fr-fr	OK	0x00000000	-	CreateActCtx=no/14001
+q1440.lang.end	INFO	-	-	starts=36
+q1440.res.HMODULE_and_number_2.q_beside_the_DLL	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r0\q28_0.dll GetModuleHandle=\r0\q28_0.dll not_active:GetModuleHandle=no/126
+q1440.res.HMODULE_and_number_2.q_beside_the_DLL.another_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r1\q28_1.dll GetModuleHandle=\r1\q28_1.dll not_active:GetModuleHandle=\else1\q28_1.dll
+q1440.res.HMODULE_and_number_2.no_q_beside_the_DLL.another_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=no/126 GetModuleHandle=no/126 not_active:GetModuleHandle=\else2\q28_2.dll
+q1440.res.HMODULE_and_number_2.q_beside_the_DLL.that_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=\r3\q28_3.dll LoadLibrary=\r3\q28_3.dll GetModuleHandle=\r3\q28_3.dll not_active:GetModuleHandle=\r3\q28_3.dll
+q1440.res.HMODULE_and_number_2.q_beside_the_DLL_and_beside_the_program	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r4\q28_4.dll GetModuleHandle=\r4\q28_4.dll not_active:GetModuleHandle=no/126
+q1440.res.HMODULE_and_number_2.q_of_a_dependent_assembly_beside_the_DLL	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r5\q28_5.dll GetModuleHandle=\r5\q28_5.dll not_active:GetModuleHandle=no/126
+q1440.res.HMODULE_and_number_2.q_of_a_dependent_assembly.another_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r6\q28_6.dll GetModuleHandle=\r6\q28_6.dll not_active:GetModuleHandle=\else6\q28_6.dll
+q1440.res.path_and_number_2.q_beside_the_DLL	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r10\q28_10.dll GetModuleHandle=\r10\q28_10.dll not_active:GetModuleHandle=no/126
+q1440.res.path_and_number_2.q_beside_the_DLL.another_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r11\q28_11.dll GetModuleHandle=\r11\q28_11.dll not_active:GetModuleHandle=\else11\q28_11.dll
+q1440.res.path_and_number_2.no_q_beside_the_DLL.another_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=no/126 GetModuleHandle=no/126 not_active:GetModuleHandle=\else12\q28_12.dll
+q1440.res.path_and_number_2.q_beside_the_DLL.that_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=\r13\q28_13.dll LoadLibrary=\r13\q28_13.dll GetModuleHandle=\r13\q28_13.dll not_active:GetModuleHandle=\r13\q28_13.dll
+q1440.res.path_and_number_2.q_beside_the_DLL_and_beside_the_program	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r14\q28_14.dll GetModuleHandle=\r14\q28_14.dll not_active:GetModuleHandle=no/126
+q1440.res.path_and_number_2.q_of_a_dependent_assembly_beside_the_DLL	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r15\q28_15.dll GetModuleHandle=\r15\q28_15.dll not_active:GetModuleHandle=no/126
+q1440.res.path_and_number_2.q_of_a_dependent_assembly.another_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r16\q28_16.dll GetModuleHandle=\r16\q28_16.dll not_active:GetModuleHandle=\else16\q28_16.dll
+q1440.res.path_and_number_1.q_beside_the_DLL	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r20\q28_20.dll GetModuleHandle=\r20\q28_20.dll not_active:GetModuleHandle=no/126
+q1440.res.path_and_number_1.q_beside_the_DLL.another_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r21\q28_21.dll GetModuleHandle=\r21\q28_21.dll not_active:GetModuleHandle=\else21\q28_21.dll
+q1440.res.path_and_number_1.no_q_beside_the_DLL.another_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=no/126 GetModuleHandle=no/126 not_active:GetModuleHandle=\else22\q28_22.dll
+q1440.res.path_and_number_1.q_beside_the_DLL.that_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=\r23\q28_23.dll LoadLibrary=\r23\q28_23.dll GetModuleHandle=\r23\q28_23.dll not_active:GetModuleHandle=\r23\q28_23.dll
+q1440.res.path_and_number_1.q_beside_the_DLL_and_beside_the_program	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r24\q28_24.dll GetModuleHandle=\r24\q28_24.dll not_active:GetModuleHandle=no/126
+q1440.res.path_and_number_1.q_of_a_dependent_assembly_beside_the_DLL	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r25\q28_25.dll GetModuleHandle=\r25\q28_25.dll not_active:GetModuleHandle=no/126
+q1440.res.path_and_number_1.q_of_a_dependent_assembly.another_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r26\q28_26.dll GetModuleHandle=\r26\q28_26.dll not_active:GetModuleHandle=\else26\q28_26.dll
+q1440.res.HMODULE_and_number_1.q_beside_the_DLL	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r30\q28_30.dll GetModuleHandle=\r30\q28_30.dll not_active:GetModuleHandle=no/126
+q1440.res.HMODULE_and_number_1.q_beside_the_DLL.another_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r31\q28_31.dll GetModuleHandle=\r31\q28_31.dll not_active:GetModuleHandle=\else31\q28_31.dll
+q1440.res.HMODULE_and_number_1.no_q_beside_the_DLL.another_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=no/126 GetModuleHandle=no/126 not_active:GetModuleHandle=\else32\q28_32.dll
+q1440.res.HMODULE_and_number_1.q_beside_the_DLL.that_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=\r33\q28_33.dll LoadLibrary=\r33\q28_33.dll GetModuleHandle=\r33\q28_33.dll not_active:GetModuleHandle=\r33\q28_33.dll
+q1440.res.HMODULE_and_number_1.q_beside_the_DLL_and_beside_the_program	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r34\q28_34.dll GetModuleHandle=\r34\q28_34.dll not_active:GetModuleHandle=no/126
+q1440.res.HMODULE_and_number_1.q_of_a_dependent_assembly_beside_the_DLL	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r35\q28_35.dll GetModuleHandle=\r35\q28_35.dll not_active:GetModuleHandle=no/126
+q1440.res.HMODULE_and_number_1.q_of_a_dependent_assembly.another_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r36\q28_36.dll GetModuleHandle=\r36\q28_36.dll not_active:GetModuleHandle=\else36\q28_36.dll
+q1440.res.manifest_file_beside_the_DLL.q_beside_the_DLL	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r40\q28_40.dll GetModuleHandle=\r40\q28_40.dll not_active:GetModuleHandle=no/126
+q1440.res.manifest_file_beside_the_DLL.q_beside_the_DLL.another_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r41\q28_41.dll GetModuleHandle=\r41\q28_41.dll not_active:GetModuleHandle=\else41\q28_41.dll
+q1440.res.manifest_file_beside_the_DLL.no_q_beside_the_DLL.another_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=no/126 GetModuleHandle=no/126 not_active:GetModuleHandle=\else42\q28_42.dll
+q1440.res.manifest_file_beside_the_DLL.q_beside_the_DLL.that_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=\r43\q28_43.dll LoadLibrary=\r43\q28_43.dll GetModuleHandle=\r43\q28_43.dll not_active:GetModuleHandle=\r43\q28_43.dll
+q1440.res.manifest_file_beside_the_DLL.q_beside_the_DLL_and_beside_the_program	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r44\q28_44.dll GetModuleHandle=\r44\q28_44.dll not_active:GetModuleHandle=no/126
+q1440.res.manifest_file_beside_the_DLL.q_of_a_dependent_assembly_beside_the_DLL	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r45\q28_45.dll GetModuleHandle=\r45\q28_45.dll not_active:GetModuleHandle=no/126
+q1440.res.manifest_file_beside_the_DLL.q_of_a_dependent_assembly.another_q_loaded_before	OK	0x00000000	-	CreateActCtx=yes in_the_section=yes flags=2 GetModuleHandle=no/126 LoadLibrary=\r46\q28_46.dll GetModuleHandle=\r46\q28_46.dll not_active:GetModuleHandle=\else46\q28_46.dll
+q1440.res.end	INFO	-	-	starts=36

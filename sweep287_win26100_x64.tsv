@@ -1,0 +1,541 @@
+quit.Peek_REMOVE.NULL.0_0.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.NULL.0_0.PostQuit_and_posted_WM_USER	1/0 400(own,0) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.NULL.0_0.PostQuit_and_thread_WM_USER	1/0 400(null,0) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.NULL.0_0.posted_WM_QUIT	1/0 12(own,2) second: 0 wait: 258 left:
+quit.Peek_REMOVE.NULL.0_0.thread_WM_QUIT	1/0 12(null,3) second: 0 wait: 258 left:
+quit.Peek_REMOVE.NULL.0_0.PostQuit_and_posted_WM_QUIT	1/0 12(own,2) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.NULL.0_0.PostQuit_and_thread_WM_QUIT	1/0 12(null,3) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.NULL.0_0.PostQuit_and_timer	1/0 12(null,1) second: 1 113(own,5) wait: 258 left:
+quit.Peek_REMOVE.NULL.0_0.PostQuit_and_paint	1/0 12(null,1) second: 1 f(own,0) wait: 0 left: 60(other,-2147483647) f(own,0)
+quit.Peek_REMOVE.NULL.0_0.posted_DDE_then_PostQuit	1/0 3e0(own,0) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.NULL.0_0.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_REMOVE.NULL.DDE_FIRST_only.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.NULL.DDE_FIRST_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_REMOVE.NULL.DDE_FIRST_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_REMOVE.NULL.DDE_FIRST_only.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_REMOVE.NULL.DDE_FIRST_only.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_REMOVE.NULL.DDE_FIRST_only.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_REMOVE.NULL.DDE_FIRST_only.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_REMOVE.NULL.DDE_FIRST_only.PostQuit_and_timer	1/0 12(null,1) second: 0 wait: 0 left: 113(own,5)
+quit.Peek_REMOVE.NULL.DDE_FIRST_only.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 0 left: f(own,0)
+quit.Peek_REMOVE.NULL.DDE_FIRST_only.posted_DDE_then_PostQuit	1/0 3e0(own,0) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.NULL.DDE_FIRST_only.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_REMOVE.NULL.KEYFIRST_KEYLAST.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.NULL.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_REMOVE.NULL.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_REMOVE.NULL.KEYFIRST_KEYLAST.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_REMOVE.NULL.KEYFIRST_KEYLAST.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_REMOVE.NULL.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_REMOVE.NULL.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_REMOVE.NULL.KEYFIRST_KEYLAST.PostQuit_and_timer	1/0 12(null,1) second: 0 wait: 0 left: 113(own,5)
+quit.Peek_REMOVE.NULL.KEYFIRST_KEYLAST.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 0 left: f(own,0)
+quit.Peek_REMOVE.NULL.KEYFIRST_KEYLAST.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_REMOVE.NULL.KEYFIRST_KEYLAST.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_REMOVE.NULL.QUIT_only.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.NULL.QUIT_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_REMOVE.NULL.QUIT_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_REMOVE.NULL.QUIT_only.posted_WM_QUIT	1/0 12(own,2) second: 0 wait: 258 left:
+quit.Peek_REMOVE.NULL.QUIT_only.thread_WM_QUIT	1/0 12(null,3) second: 0 wait: 258 left:
+quit.Peek_REMOVE.NULL.QUIT_only.PostQuit_and_posted_WM_QUIT	1/0 12(own,2) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.NULL.QUIT_only.PostQuit_and_thread_WM_QUIT	1/0 12(null,3) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.NULL.QUIT_only.PostQuit_and_timer	1/0 12(null,1) second: 0 wait: 0 left: 113(own,5)
+quit.Peek_REMOVE.NULL.QUIT_only.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 0 left: f(own,0)
+quit.Peek_REMOVE.NULL.QUIT_only.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_REMOVE.NULL.QUIT_only.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_REMOVE.own_window.0_0.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.own_window.0_0.PostQuit_and_posted_WM_USER	1/0 400(own,0) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.own_window.0_0.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_REMOVE.own_window.0_0.posted_WM_QUIT	1/0 12(own,2) second: 0 wait: 258 left:
+quit.Peek_REMOVE.own_window.0_0.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_REMOVE.own_window.0_0.PostQuit_and_posted_WM_QUIT	1/0 12(own,2) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.own_window.0_0.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_REMOVE.own_window.0_0.PostQuit_and_timer	1/0 12(null,1) second: 1 113(own,5) wait: 258 left:
+quit.Peek_REMOVE.own_window.0_0.PostQuit_and_paint	1/0 12(null,1) second: 1 f(own,0) wait: 258 left: f(own,0)
+quit.Peek_REMOVE.own_window.0_0.posted_DDE_then_PostQuit	1/0 3e0(own,0) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.own_window.0_0.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_REMOVE.own_window.DDE_FIRST_only.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.own_window.DDE_FIRST_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_REMOVE.own_window.DDE_FIRST_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_REMOVE.own_window.DDE_FIRST_only.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_REMOVE.own_window.DDE_FIRST_only.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_REMOVE.own_window.DDE_FIRST_only.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_REMOVE.own_window.DDE_FIRST_only.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_REMOVE.own_window.DDE_FIRST_only.PostQuit_and_timer	1/0 12(null,1) second: 0 wait: 0 left: 113(own,5)
+quit.Peek_REMOVE.own_window.DDE_FIRST_only.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 0 left: f(own,0)
+quit.Peek_REMOVE.own_window.DDE_FIRST_only.posted_DDE_then_PostQuit	1/0 3e0(own,0) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.own_window.DDE_FIRST_only.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_REMOVE.own_window.KEYFIRST_KEYLAST.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.own_window.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_REMOVE.own_window.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_REMOVE.own_window.KEYFIRST_KEYLAST.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_REMOVE.own_window.KEYFIRST_KEYLAST.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_REMOVE.own_window.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_REMOVE.own_window.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_REMOVE.own_window.KEYFIRST_KEYLAST.PostQuit_and_timer	1/0 12(null,1) second: 0 wait: 0 left: 113(own,5)
+quit.Peek_REMOVE.own_window.KEYFIRST_KEYLAST.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 0 left: f(own,0)
+quit.Peek_REMOVE.own_window.KEYFIRST_KEYLAST.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_REMOVE.own_window.KEYFIRST_KEYLAST.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_REMOVE.own_window.QUIT_only.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.own_window.QUIT_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_REMOVE.own_window.QUIT_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_REMOVE.own_window.QUIT_only.posted_WM_QUIT	1/0 12(own,2) second: 0 wait: 258 left:
+quit.Peek_REMOVE.own_window.QUIT_only.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_REMOVE.own_window.QUIT_only.PostQuit_and_posted_WM_QUIT	1/0 12(own,2) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.own_window.QUIT_only.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_REMOVE.own_window.QUIT_only.PostQuit_and_timer	1/0 12(null,1) second: 0 wait: 0 left: 113(own,5)
+quit.Peek_REMOVE.own_window.QUIT_only.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 0 left: f(own,0)
+quit.Peek_REMOVE.own_window.QUIT_only.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_REMOVE.own_window.QUIT_only.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_REMOVE.minus_1.0_0.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.minus_1.0_0.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_REMOVE.minus_1.0_0.PostQuit_and_thread_WM_USER	1/0 400(null,0) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.minus_1.0_0.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_REMOVE.minus_1.0_0.thread_WM_QUIT	1/0 12(null,3) second: 0 wait: 258 left:
+quit.Peek_REMOVE.minus_1.0_0.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_REMOVE.minus_1.0_0.PostQuit_and_thread_WM_QUIT	1/0 12(null,3) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.minus_1.0_0.PostQuit_and_timer	1/0 12(null,1) second: 0 wait: 258 left: 113(own,5)
+quit.Peek_REMOVE.minus_1.0_0.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 258 left: f(own,0)
+quit.Peek_REMOVE.minus_1.0_0.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_REMOVE.minus_1.0_0.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_REMOVE.minus_1.DDE_FIRST_only.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.minus_1.DDE_FIRST_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_REMOVE.minus_1.DDE_FIRST_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_REMOVE.minus_1.DDE_FIRST_only.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_REMOVE.minus_1.DDE_FIRST_only.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_REMOVE.minus_1.DDE_FIRST_only.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_REMOVE.minus_1.DDE_FIRST_only.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_REMOVE.minus_1.DDE_FIRST_only.PostQuit_and_timer	1/0 12(null,1) second: 0 wait: 0 left: 113(own,5)
+quit.Peek_REMOVE.minus_1.DDE_FIRST_only.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 0 left: f(own,0)
+quit.Peek_REMOVE.minus_1.DDE_FIRST_only.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_REMOVE.minus_1.DDE_FIRST_only.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_REMOVE.minus_1.KEYFIRST_KEYLAST.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.minus_1.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_REMOVE.minus_1.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_REMOVE.minus_1.KEYFIRST_KEYLAST.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_REMOVE.minus_1.KEYFIRST_KEYLAST.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_REMOVE.minus_1.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_REMOVE.minus_1.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_REMOVE.minus_1.KEYFIRST_KEYLAST.PostQuit_and_timer	1/0 12(null,1) second: 0 wait: 0 left: 113(own,5)
+quit.Peek_REMOVE.minus_1.KEYFIRST_KEYLAST.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 0 left: f(own,0)
+quit.Peek_REMOVE.minus_1.KEYFIRST_KEYLAST.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_REMOVE.minus_1.KEYFIRST_KEYLAST.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_REMOVE.minus_1.QUIT_only.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.minus_1.QUIT_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_REMOVE.minus_1.QUIT_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_REMOVE.minus_1.QUIT_only.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_REMOVE.minus_1.QUIT_only.thread_WM_QUIT	1/0 12(null,3) second: 0 wait: 258 left:
+quit.Peek_REMOVE.minus_1.QUIT_only.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_REMOVE.minus_1.QUIT_only.PostQuit_and_thread_WM_QUIT	1/0 12(null,3) second: 1 12(null,1) wait: 258 left:
+quit.Peek_REMOVE.minus_1.QUIT_only.PostQuit_and_timer	1/0 12(null,1) second: 0 wait: 0 left: 113(own,5)
+quit.Peek_REMOVE.minus_1.QUIT_only.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 0 left: f(own,0)
+quit.Peek_REMOVE.minus_1.QUIT_only.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_REMOVE.minus_1.QUIT_only.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_REMOVE.other_threads_window.0_0.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.other_threads_window.0_0.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.0_0.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.0_0.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_REMOVE.other_threads_window.0_0.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_REMOVE.other_threads_window.0_0.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.0_0.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.0_0.PostQuit_and_timer	1/0 12(null,1) second: 0 wait: 258 left: 113(own,5)
+quit.Peek_REMOVE.other_threads_window.0_0.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 258 left: f(own,0)
+quit.Peek_REMOVE.other_threads_window.0_0.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.0_0.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_REMOVE.other_threads_window.DDE_FIRST_only.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.other_threads_window.DDE_FIRST_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.DDE_FIRST_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.DDE_FIRST_only.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_REMOVE.other_threads_window.DDE_FIRST_only.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_REMOVE.other_threads_window.DDE_FIRST_only.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.DDE_FIRST_only.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.DDE_FIRST_only.PostQuit_and_timer	1/0 12(null,1) second: 0 wait: 0 left: 113(own,5)
+quit.Peek_REMOVE.other_threads_window.DDE_FIRST_only.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 0 left: f(own,0)
+quit.Peek_REMOVE.other_threads_window.DDE_FIRST_only.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.DDE_FIRST_only.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_REMOVE.other_threads_window.KEYFIRST_KEYLAST.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.KEYFIRST_KEYLAST.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_REMOVE.other_threads_window.KEYFIRST_KEYLAST.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_REMOVE.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_timer	1/0 12(null,1) second: 0 wait: 0 left: 113(own,5)
+quit.Peek_REMOVE.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 0 left: f(own,0)
+quit.Peek_REMOVE.other_threads_window.KEYFIRST_KEYLAST.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.KEYFIRST_KEYLAST.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_REMOVE.other_threads_window.QUIT_only.PostQuit	1/0 12(null,1) second: 0 wait: 258 left:
+quit.Peek_REMOVE.other_threads_window.QUIT_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.QUIT_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.QUIT_only.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_REMOVE.other_threads_window.QUIT_only.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_REMOVE.other_threads_window.QUIT_only.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.QUIT_only.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.QUIT_only.PostQuit_and_timer	1/0 12(null,1) second: 0 wait: 0 left: 113(own,5)
+quit.Peek_REMOVE.other_threads_window.QUIT_only.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 0 left: f(own,0)
+quit.Peek_REMOVE.other_threads_window.QUIT_only.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_REMOVE.other_threads_window.QUIT_only.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.NULL.0_0.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.NULL.0_0.PostQuit_and_posted_WM_USER	1/0 400(own,0) second: 1 400(own,0) wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.NULL.0_0.PostQuit_and_thread_WM_USER	1/0 400(null,0) second: 1 400(null,0) wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.NULL.0_0.posted_WM_QUIT	1/0 12(own,2) second: 1 12(own,2) wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.NULL.0_0.thread_WM_QUIT	1/0 12(null,3) second: 1 12(null,3) wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.NULL.0_0.PostQuit_and_posted_WM_QUIT	1/0 12(own,2) second: 1 12(own,2) wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.NULL.0_0.PostQuit_and_thread_WM_QUIT	1/0 12(null,3) second: 1 12(null,3) wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.NULL.0_0.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.NULL.0_0.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.NULL.0_0.posted_DDE_then_PostQuit	1/0 3e0(own,0) second: 1 3e0(own,0) wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.NULL.0_0.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.NULL.DDE_FIRST_only.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.NULL.DDE_FIRST_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.NULL.DDE_FIRST_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.NULL.DDE_FIRST_only.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.NULL.DDE_FIRST_only.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.NULL.DDE_FIRST_only.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.NULL.DDE_FIRST_only.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.NULL.DDE_FIRST_only.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.NULL.DDE_FIRST_only.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.NULL.DDE_FIRST_only.posted_DDE_then_PostQuit	1/0 3e0(own,0) second: 1 3e0(own,0) wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.NULL.DDE_FIRST_only.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.NULL.KEYFIRST_KEYLAST.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.NULL.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.NULL.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.NULL.KEYFIRST_KEYLAST.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.NULL.KEYFIRST_KEYLAST.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.NULL.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.NULL.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.NULL.KEYFIRST_KEYLAST.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.NULL.KEYFIRST_KEYLAST.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.NULL.KEYFIRST_KEYLAST.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.NULL.KEYFIRST_KEYLAST.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.NULL.QUIT_only.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.NULL.QUIT_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.NULL.QUIT_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.NULL.QUIT_only.posted_WM_QUIT	1/0 12(own,2) second: 1 12(own,2) wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.NULL.QUIT_only.thread_WM_QUIT	1/0 12(null,3) second: 1 12(null,3) wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.NULL.QUIT_only.PostQuit_and_posted_WM_QUIT	1/0 12(own,2) second: 1 12(own,2) wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.NULL.QUIT_only.PostQuit_and_thread_WM_QUIT	1/0 12(null,3) second: 1 12(null,3) wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.NULL.QUIT_only.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.NULL.QUIT_only.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.NULL.QUIT_only.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.NULL.QUIT_only.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.own_window.0_0.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.own_window.0_0.PostQuit_and_posted_WM_USER	1/0 400(own,0) second: 1 400(own,0) wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.own_window.0_0.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.own_window.0_0.posted_WM_QUIT	1/0 12(own,2) second: 1 12(own,2) wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.own_window.0_0.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.own_window.0_0.PostQuit_and_posted_WM_QUIT	1/0 12(own,2) second: 1 12(own,2) wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.own_window.0_0.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.own_window.0_0.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.own_window.0_0.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.own_window.0_0.posted_DDE_then_PostQuit	1/0 3e0(own,0) second: 1 3e0(own,0) wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.own_window.0_0.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.own_window.DDE_FIRST_only.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.own_window.DDE_FIRST_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.own_window.DDE_FIRST_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.own_window.DDE_FIRST_only.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.own_window.DDE_FIRST_only.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.own_window.DDE_FIRST_only.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.own_window.DDE_FIRST_only.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.own_window.DDE_FIRST_only.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.own_window.DDE_FIRST_only.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.own_window.DDE_FIRST_only.posted_DDE_then_PostQuit	1/0 3e0(own,0) second: 1 3e0(own,0) wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.own_window.DDE_FIRST_only.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.own_window.KEYFIRST_KEYLAST.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.own_window.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.own_window.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.own_window.KEYFIRST_KEYLAST.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.own_window.KEYFIRST_KEYLAST.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.own_window.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.own_window.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.own_window.KEYFIRST_KEYLAST.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.own_window.KEYFIRST_KEYLAST.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.own_window.KEYFIRST_KEYLAST.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.own_window.KEYFIRST_KEYLAST.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.own_window.QUIT_only.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.own_window.QUIT_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.own_window.QUIT_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.own_window.QUIT_only.posted_WM_QUIT	1/0 12(own,2) second: 1 12(own,2) wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.own_window.QUIT_only.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.own_window.QUIT_only.PostQuit_and_posted_WM_QUIT	1/0 12(own,2) second: 1 12(own,2) wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.own_window.QUIT_only.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.own_window.QUIT_only.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.own_window.QUIT_only.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.own_window.QUIT_only.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.own_window.QUIT_only.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.minus_1.0_0.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.minus_1.0_0.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.0_0.PostQuit_and_thread_WM_USER	1/0 400(null,0) second: 1 400(null,0) wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.0_0.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.minus_1.0_0.thread_WM_QUIT	1/0 12(null,3) second: 1 12(null,3) wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.minus_1.0_0.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.0_0.PostQuit_and_thread_WM_QUIT	1/0 12(null,3) second: 1 12(null,3) wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.0_0.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.minus_1.0_0.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.minus_1.0_0.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.0_0.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.minus_1.DDE_FIRST_only.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.minus_1.DDE_FIRST_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.DDE_FIRST_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.DDE_FIRST_only.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.minus_1.DDE_FIRST_only.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.minus_1.DDE_FIRST_only.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.DDE_FIRST_only.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.DDE_FIRST_only.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.minus_1.DDE_FIRST_only.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.minus_1.DDE_FIRST_only.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.DDE_FIRST_only.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.minus_1.KEYFIRST_KEYLAST.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.minus_1.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.KEYFIRST_KEYLAST.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.minus_1.KEYFIRST_KEYLAST.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.minus_1.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.KEYFIRST_KEYLAST.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.minus_1.KEYFIRST_KEYLAST.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.minus_1.KEYFIRST_KEYLAST.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.KEYFIRST_KEYLAST.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.minus_1.QUIT_only.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.minus_1.QUIT_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.QUIT_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.QUIT_only.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.minus_1.QUIT_only.thread_WM_QUIT	1/0 12(null,3) second: 1 12(null,3) wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.minus_1.QUIT_only.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.QUIT_only.PostQuit_and_thread_WM_QUIT	1/0 12(null,3) second: 1 12(null,3) wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.QUIT_only.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.minus_1.QUIT_only.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.minus_1.QUIT_only.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.minus_1.QUIT_only.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.other_threads_window.0_0.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.0_0.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.0_0.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.0_0.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.other_threads_window.0_0.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.other_threads_window.0_0.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.0_0.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.0_0.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.other_threads_window.0_0.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.other_threads_window.0_0.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.0_0.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.other_threads_window.DDE_FIRST_only.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.DDE_FIRST_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.DDE_FIRST_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.DDE_FIRST_only.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.other_threads_window.DDE_FIRST_only.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.other_threads_window.DDE_FIRST_only.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.DDE_FIRST_only.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.DDE_FIRST_only.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.other_threads_window.DDE_FIRST_only.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.other_threads_window.DDE_FIRST_only.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.DDE_FIRST_only.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.other_threads_window.KEYFIRST_KEYLAST.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.KEYFIRST_KEYLAST.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.other_threads_window.KEYFIRST_KEYLAST.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.other_threads_window.KEYFIRST_KEYLAST.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.KEYFIRST_KEYLAST.nothing	0/0 second: 0 wait: 258 left:
+quit.Peek_NOREMOVE.other_threads_window.QUIT_only.PostQuit	1/0 12(null,1) second: 1 12(null,1) wait: 258 left: 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.QUIT_only.PostQuit_and_posted_WM_USER	0/0 second: 0 wait: 258 left: 400(own,0) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.QUIT_only.PostQuit_and_thread_WM_USER	0/0 second: 0 wait: 258 left: 400(null,0) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.QUIT_only.posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2)
+quit.Peek_NOREMOVE.other_threads_window.QUIT_only.thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3)
+quit.Peek_NOREMOVE.other_threads_window.QUIT_only.PostQuit_and_posted_WM_QUIT	0/0 second: 0 wait: 258 left: 12(own,2) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.QUIT_only.PostQuit_and_thread_WM_QUIT	0/0 second: 0 wait: 258 left: 12(null,3) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.QUIT_only.PostQuit_and_timer	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) 113(own,5)
+quit.Peek_NOREMOVE.other_threads_window.QUIT_only.PostQuit_and_paint	1/0 12(null,1) second: 1 12(null,1) wait: 0 left: 12(null,1) f(own,0)
+quit.Peek_NOREMOVE.other_threads_window.QUIT_only.posted_DDE_then_PostQuit	0/0 second: 0 wait: 258 left: 3e0(own,0) 12(null,1)
+quit.Peek_NOREMOVE.other_threads_window.QUIT_only.nothing	0/0 second: 0 wait: 258 left:
+quit.GetMessage.NULL.0_0.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.NULL.0_0.PostQuit_and_posted_WM_USER	1/0 400(own,0) wait: 258 left: 12(null,1)
+quit.GetMessage.NULL.0_0.PostQuit_and_thread_WM_USER	1/0 400(null,0) wait: 258 left: 12(null,1)
+quit.GetMessage.NULL.0_0.posted_WM_QUIT	0/0 12(own,2) wait: 258 left:
+quit.GetMessage.NULL.0_0.thread_WM_QUIT	0/0 12(null,3) wait: 258 left:
+quit.GetMessage.NULL.0_0.PostQuit_and_posted_WM_QUIT	0/0 12(own,2) wait: 258 left: 12(null,1)
+quit.GetMessage.NULL.0_0.PostQuit_and_thread_WM_QUIT	0/0 12(null,3) wait: 258 left: 12(null,1)
+quit.GetMessage.NULL.0_0.PostQuit_and_timer	0/0 12(null,1) wait: 258 left: 113(own,5)
+quit.GetMessage.NULL.0_0.PostQuit_and_paint	0/0 12(null,1) wait: 258 left: f(own,0)
+quit.GetMessage.NULL.0_0.posted_DDE_then_PostQuit	1/0 3e0(own,0) wait: 258 left: 12(null,1)
+quit.GetMessage.NULL.0_0.nothing	TIMEOUT
+quit.GetMessage.NULL.DDE_FIRST_only.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.NULL.DDE_FIRST_only.PostQuit_and_posted_WM_USER	TIMEOUT
+quit.GetMessage.NULL.DDE_FIRST_only.PostQuit_and_thread_WM_USER	TIMEOUT
+quit.GetMessage.NULL.DDE_FIRST_only.posted_WM_QUIT	TIMEOUT
+quit.GetMessage.NULL.DDE_FIRST_only.thread_WM_QUIT	TIMEOUT
+quit.GetMessage.NULL.DDE_FIRST_only.PostQuit_and_posted_WM_QUIT	TIMEOUT
+quit.GetMessage.NULL.DDE_FIRST_only.PostQuit_and_thread_WM_QUIT	TIMEOUT
+quit.GetMessage.NULL.DDE_FIRST_only.PostQuit_and_timer	0/0 12(null,1) wait: 0 left: 113(own,5)
+quit.GetMessage.NULL.DDE_FIRST_only.PostQuit_and_paint	0/0 12(null,1) wait: 0 left: f(own,0)
+quit.GetMessage.NULL.DDE_FIRST_only.posted_DDE_then_PostQuit	1/0 3e0(own,0) wait: 258 left: 12(null,1)
+quit.GetMessage.NULL.DDE_FIRST_only.nothing	TIMEOUT
+quit.GetMessage.NULL.KEYFIRST_KEYLAST.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.NULL.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_USER	TIMEOUT
+quit.GetMessage.NULL.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_USER	TIMEOUT
+quit.GetMessage.NULL.KEYFIRST_KEYLAST.posted_WM_QUIT	TIMEOUT
+quit.GetMessage.NULL.KEYFIRST_KEYLAST.thread_WM_QUIT	TIMEOUT
+quit.GetMessage.NULL.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_QUIT	TIMEOUT
+quit.GetMessage.NULL.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_QUIT	TIMEOUT
+quit.GetMessage.NULL.KEYFIRST_KEYLAST.PostQuit_and_timer	0/0 12(null,1) wait: 0 left: 113(own,5)
+quit.GetMessage.NULL.KEYFIRST_KEYLAST.PostQuit_and_paint	0/0 12(null,1) wait: 0 left: f(own,0)
+quit.GetMessage.NULL.KEYFIRST_KEYLAST.posted_DDE_then_PostQuit	TIMEOUT
+quit.GetMessage.NULL.KEYFIRST_KEYLAST.nothing	TIMEOUT
+quit.GetMessage.NULL.QUIT_only.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.NULL.QUIT_only.PostQuit_and_posted_WM_USER	TIMEOUT
+quit.GetMessage.NULL.QUIT_only.PostQuit_and_thread_WM_USER	TIMEOUT
+quit.GetMessage.NULL.QUIT_only.posted_WM_QUIT	0/0 12(own,2) wait: 258 left:
+quit.GetMessage.NULL.QUIT_only.thread_WM_QUIT	0/0 12(null,3) wait: 258 left:
+quit.GetMessage.NULL.QUIT_only.PostQuit_and_posted_WM_QUIT	0/0 12(own,2) wait: 258 left: 12(null,1)
+quit.GetMessage.NULL.QUIT_only.PostQuit_and_thread_WM_QUIT	0/0 12(null,3) wait: 258 left: 12(null,1)
+quit.GetMessage.NULL.QUIT_only.PostQuit_and_timer	0/0 12(null,1) wait: 0 left: 113(own,5)
+quit.GetMessage.NULL.QUIT_only.PostQuit_and_paint	0/0 12(null,1) wait: 0 left: f(own,0)
+quit.GetMessage.NULL.QUIT_only.posted_DDE_then_PostQuit	TIMEOUT
+quit.GetMessage.NULL.QUIT_only.nothing	TIMEOUT
+quit.GetMessage.own_window.0_0.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.own_window.0_0.PostQuit_and_posted_WM_USER	1/0 400(own,0) wait: 258 left: 12(null,1)
+quit.GetMessage.own_window.0_0.PostQuit_and_thread_WM_USER	TIMEOUT
+quit.GetMessage.own_window.0_0.posted_WM_QUIT	0/0 12(own,2) wait: 258 left:
+quit.GetMessage.own_window.0_0.thread_WM_QUIT	TIMEOUT
+quit.GetMessage.own_window.0_0.PostQuit_and_posted_WM_QUIT	0/0 12(own,2) wait: 258 left: 12(null,1)
+quit.GetMessage.own_window.0_0.PostQuit_and_thread_WM_QUIT	TIMEOUT
+quit.GetMessage.own_window.0_0.PostQuit_and_timer	0/0 12(null,1) wait: 258 left: 113(own,5)
+quit.GetMessage.own_window.0_0.PostQuit_and_paint	0/0 12(null,1) wait: 258 left: f(own,0)
+quit.GetMessage.own_window.0_0.posted_DDE_then_PostQuit	1/0 3e0(own,0) wait: 258 left: 12(null,1)
+quit.GetMessage.own_window.0_0.nothing	TIMEOUT
+quit.GetMessage.own_window.DDE_FIRST_only.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.own_window.DDE_FIRST_only.PostQuit_and_posted_WM_USER	TIMEOUT
+quit.GetMessage.own_window.DDE_FIRST_only.PostQuit_and_thread_WM_USER	TIMEOUT
+quit.GetMessage.own_window.DDE_FIRST_only.posted_WM_QUIT	TIMEOUT
+quit.GetMessage.own_window.DDE_FIRST_only.thread_WM_QUIT	TIMEOUT
+quit.GetMessage.own_window.DDE_FIRST_only.PostQuit_and_posted_WM_QUIT	TIMEOUT
+quit.GetMessage.own_window.DDE_FIRST_only.PostQuit_and_thread_WM_QUIT	TIMEOUT
+quit.GetMessage.own_window.DDE_FIRST_only.PostQuit_and_timer	0/0 12(null,1) wait: 0 left: 113(own,5)
+quit.GetMessage.own_window.DDE_FIRST_only.PostQuit_and_paint	0/0 12(null,1) wait: 0 left: f(own,0)
+quit.GetMessage.own_window.DDE_FIRST_only.posted_DDE_then_PostQuit	1/0 3e0(own,0) wait: 258 left: 12(null,1)
+quit.GetMessage.own_window.DDE_FIRST_only.nothing	TIMEOUT
+quit.GetMessage.own_window.KEYFIRST_KEYLAST.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.own_window.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_USER	TIMEOUT
+quit.GetMessage.own_window.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_USER	TIMEOUT
+quit.GetMessage.own_window.KEYFIRST_KEYLAST.posted_WM_QUIT	TIMEOUT
+quit.GetMessage.own_window.KEYFIRST_KEYLAST.thread_WM_QUIT	TIMEOUT
+quit.GetMessage.own_window.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_QUIT	TIMEOUT
+quit.GetMessage.own_window.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_QUIT	TIMEOUT
+quit.GetMessage.own_window.KEYFIRST_KEYLAST.PostQuit_and_timer	0/0 12(null,1) wait: 0 left: 113(own,5)
+quit.GetMessage.own_window.KEYFIRST_KEYLAST.PostQuit_and_paint	0/0 12(null,1) wait: 0 left: f(own,0)
+quit.GetMessage.own_window.KEYFIRST_KEYLAST.posted_DDE_then_PostQuit	TIMEOUT
+quit.GetMessage.own_window.KEYFIRST_KEYLAST.nothing	TIMEOUT
+quit.GetMessage.own_window.QUIT_only.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.own_window.QUIT_only.PostQuit_and_posted_WM_USER	TIMEOUT
+quit.GetMessage.own_window.QUIT_only.PostQuit_and_thread_WM_USER	TIMEOUT
+quit.GetMessage.own_window.QUIT_only.posted_WM_QUIT	0/0 12(own,2) wait: 258 left:
+quit.GetMessage.own_window.QUIT_only.thread_WM_QUIT	TIMEOUT
+quit.GetMessage.own_window.QUIT_only.PostQuit_and_posted_WM_QUIT	0/0 12(own,2) wait: 258 left: 12(null,1)
+quit.GetMessage.own_window.QUIT_only.PostQuit_and_thread_WM_QUIT	TIMEOUT
+quit.GetMessage.own_window.QUIT_only.PostQuit_and_timer	0/0 12(null,1) wait: 0 left: 113(own,5)
+quit.GetMessage.own_window.QUIT_only.PostQuit_and_paint	0/0 12(null,1) wait: 0 left: f(own,0)
+quit.GetMessage.own_window.QUIT_only.posted_DDE_then_PostQuit	TIMEOUT
+quit.GetMessage.own_window.QUIT_only.nothing	TIMEOUT
+quit.GetMessage.minus_1.0_0.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.minus_1.0_0.PostQuit_and_posted_WM_USER	TIMEOUT
+quit.GetMessage.minus_1.0_0.PostQuit_and_thread_WM_USER	1/0 400(null,0) wait: 258 left: 12(null,1)
+quit.GetMessage.minus_1.0_0.posted_WM_QUIT	TIMEOUT
+quit.GetMessage.minus_1.0_0.thread_WM_QUIT	0/0 12(null,3) wait: 258 left:
+quit.GetMessage.minus_1.0_0.PostQuit_and_posted_WM_QUIT	TIMEOUT
+quit.GetMessage.minus_1.0_0.PostQuit_and_thread_WM_QUIT	0/0 12(null,3) wait: 258 left: 12(null,1)
+quit.GetMessage.minus_1.0_0.PostQuit_and_timer	0/0 12(null,1) wait: 258 left: 113(own,5)
+quit.GetMessage.minus_1.0_0.PostQuit_and_paint	0/0 12(null,1) wait: 258 left: f(own,0)
+quit.GetMessage.minus_1.0_0.posted_DDE_then_PostQuit	TIMEOUT
+quit.GetMessage.minus_1.0_0.nothing	TIMEOUT
+quit.GetMessage.minus_1.DDE_FIRST_only.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.minus_1.DDE_FIRST_only.PostQuit_and_posted_WM_USER	TIMEOUT
+quit.GetMessage.minus_1.DDE_FIRST_only.PostQuit_and_thread_WM_USER	TIMEOUT
+quit.GetMessage.minus_1.DDE_FIRST_only.posted_WM_QUIT	TIMEOUT
+quit.GetMessage.minus_1.DDE_FIRST_only.thread_WM_QUIT	TIMEOUT
+quit.GetMessage.minus_1.DDE_FIRST_only.PostQuit_and_posted_WM_QUIT	TIMEOUT
+quit.GetMessage.minus_1.DDE_FIRST_only.PostQuit_and_thread_WM_QUIT	TIMEOUT
+quit.GetMessage.minus_1.DDE_FIRST_only.PostQuit_and_timer	0/0 12(null,1) wait: 0 left: 113(own,5)
+quit.GetMessage.minus_1.DDE_FIRST_only.PostQuit_and_paint	0/0 12(null,1) wait: 0 left: f(own,0)
+quit.GetMessage.minus_1.DDE_FIRST_only.posted_DDE_then_PostQuit	TIMEOUT
+quit.GetMessage.minus_1.DDE_FIRST_only.nothing	TIMEOUT
+quit.GetMessage.minus_1.KEYFIRST_KEYLAST.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.minus_1.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_USER	TIMEOUT
+quit.GetMessage.minus_1.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_USER	TIMEOUT
+quit.GetMessage.minus_1.KEYFIRST_KEYLAST.posted_WM_QUIT	TIMEOUT
+quit.GetMessage.minus_1.KEYFIRST_KEYLAST.thread_WM_QUIT	TIMEOUT
+quit.GetMessage.minus_1.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_QUIT	TIMEOUT
+quit.GetMessage.minus_1.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_QUIT	TIMEOUT
+quit.GetMessage.minus_1.KEYFIRST_KEYLAST.PostQuit_and_timer	0/0 12(null,1) wait: 0 left: 113(own,5)
+quit.GetMessage.minus_1.KEYFIRST_KEYLAST.PostQuit_and_paint	0/0 12(null,1) wait: 0 left: f(own,0)
+quit.GetMessage.minus_1.KEYFIRST_KEYLAST.posted_DDE_then_PostQuit	TIMEOUT
+quit.GetMessage.minus_1.KEYFIRST_KEYLAST.nothing	TIMEOUT
+quit.GetMessage.minus_1.QUIT_only.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.minus_1.QUIT_only.PostQuit_and_posted_WM_USER	TIMEOUT
+quit.GetMessage.minus_1.QUIT_only.PostQuit_and_thread_WM_USER	TIMEOUT
+quit.GetMessage.minus_1.QUIT_only.posted_WM_QUIT	TIMEOUT
+quit.GetMessage.minus_1.QUIT_only.thread_WM_QUIT	0/0 12(null,3) wait: 258 left:
+quit.GetMessage.minus_1.QUIT_only.PostQuit_and_posted_WM_QUIT	TIMEOUT
+quit.GetMessage.minus_1.QUIT_only.PostQuit_and_thread_WM_QUIT	0/0 12(null,3) wait: 258 left: 12(null,1)
+quit.GetMessage.minus_1.QUIT_only.PostQuit_and_timer	0/0 12(null,1) wait: 0 left: 113(own,5)
+quit.GetMessage.minus_1.QUIT_only.PostQuit_and_paint	0/0 12(null,1) wait: 0 left: f(own,0)
+quit.GetMessage.minus_1.QUIT_only.posted_DDE_then_PostQuit	TIMEOUT
+quit.GetMessage.minus_1.QUIT_only.nothing	TIMEOUT
+quit.GetMessage.other_threads_window.0_0.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.other_threads_window.0_0.PostQuit_and_posted_WM_USER	TIMEOUT
+quit.GetMessage.other_threads_window.0_0.PostQuit_and_thread_WM_USER	TIMEOUT
+quit.GetMessage.other_threads_window.0_0.posted_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.0_0.thread_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.0_0.PostQuit_and_posted_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.0_0.PostQuit_and_thread_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.0_0.PostQuit_and_timer	0/0 12(null,1) wait: 258 left: 113(own,5)
+quit.GetMessage.other_threads_window.0_0.PostQuit_and_paint	0/0 12(null,1) wait: 258 left: f(own,0)
+quit.GetMessage.other_threads_window.0_0.posted_DDE_then_PostQuit	TIMEOUT
+quit.GetMessage.other_threads_window.0_0.nothing	TIMEOUT
+quit.GetMessage.other_threads_window.DDE_FIRST_only.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.other_threads_window.DDE_FIRST_only.PostQuit_and_posted_WM_USER	TIMEOUT
+quit.GetMessage.other_threads_window.DDE_FIRST_only.PostQuit_and_thread_WM_USER	TIMEOUT
+quit.GetMessage.other_threads_window.DDE_FIRST_only.posted_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.DDE_FIRST_only.thread_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.DDE_FIRST_only.PostQuit_and_posted_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.DDE_FIRST_only.PostQuit_and_thread_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.DDE_FIRST_only.PostQuit_and_timer	0/0 12(null,1) wait: 0 left: 113(own,5)
+quit.GetMessage.other_threads_window.DDE_FIRST_only.PostQuit_and_paint	0/0 12(null,1) wait: 0 left: f(own,0)
+quit.GetMessage.other_threads_window.DDE_FIRST_only.posted_DDE_then_PostQuit	TIMEOUT
+quit.GetMessage.other_threads_window.DDE_FIRST_only.nothing	TIMEOUT
+quit.GetMessage.other_threads_window.KEYFIRST_KEYLAST.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_USER	TIMEOUT
+quit.GetMessage.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_USER	TIMEOUT
+quit.GetMessage.other_threads_window.KEYFIRST_KEYLAST.posted_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.KEYFIRST_KEYLAST.thread_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_posted_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_thread_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_timer	0/0 12(null,1) wait: 0 left: 113(own,5)
+quit.GetMessage.other_threads_window.KEYFIRST_KEYLAST.PostQuit_and_paint	0/0 12(null,1) wait: 0 left: f(own,0)
+quit.GetMessage.other_threads_window.KEYFIRST_KEYLAST.posted_DDE_then_PostQuit	TIMEOUT
+quit.GetMessage.other_threads_window.KEYFIRST_KEYLAST.nothing	TIMEOUT
+quit.GetMessage.other_threads_window.QUIT_only.PostQuit	0/0 12(null,1) wait: 258 left:
+quit.GetMessage.other_threads_window.QUIT_only.PostQuit_and_posted_WM_USER	TIMEOUT
+quit.GetMessage.other_threads_window.QUIT_only.PostQuit_and_thread_WM_USER	TIMEOUT
+quit.GetMessage.other_threads_window.QUIT_only.posted_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.QUIT_only.thread_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.QUIT_only.PostQuit_and_posted_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.QUIT_only.PostQuit_and_thread_WM_QUIT	TIMEOUT
+quit.GetMessage.other_threads_window.QUIT_only.PostQuit_and_timer	0/0 12(null,1) wait: 0 left: 113(own,5)
+quit.GetMessage.other_threads_window.QUIT_only.PostQuit_and_paint	0/0 12(null,1) wait: 0 left: f(own,0)
+quit.GetMessage.other_threads_window.QUIT_only.posted_DDE_then_PostQuit	TIMEOUT
+quit.GetMessage.other_threads_window.QUIT_only.nothing	TIMEOUT
+compobj.41_posted_QUIT_thread_posts.at_once	80010115 index=99 handled: 3e0 3e0 peek_DDE: none peek_DDE: none peek_QUIT: 12(own,41) left:
+compobj.42_posted_QUIT_thread_sends.at_once	80010115 index=99 handled: 3e0 peek_DDE: none peek_DDE: none peek_QUIT: 12(own,42) left:
+compobj.44_PostQuit_thread_posts.at_once	80010115 index=99 handled: 3e0 3e0 peek_DDE: 12(null,44) peek_DDE: none peek_QUIT: none left:
+compobj.45_PostQuit_thread_sends.at_once	80010115 index=99 handled: 3e0 peek_DDE: 12(null,45) peek_DDE: none peek_QUIT: none left:
+cowait.WM_USER_2C7.0	80010115 handled: left: 6c7(own,0) 6c7(null,0)
+compobj.41_posted_QUIT_thread_posts.during_the_wait	80010115 index=99 handled: 3e0 3e0 peek_DDE: 12(null,41) peek_DDE: none peek_QUIT: none left:
+compobj.42_posted_QUIT_thread_sends.during_the_wait	80010115 index=99 handled: 3e0 peek_DDE: none peek_DDE: none peek_QUIT: 12(own,42) left:
+compobj.44_PostQuit_thread_posts.during_the_wait	80010115 index=99 handled: 3e0 3e0 peek_DDE: 12(null,44) peek_DDE: none peek_QUIT: none left:
+compobj.45_PostQuit_thread_sends.during_the_wait	80010115 index=99 handled: 3e0 peek_DDE: 12(null,45) peek_DDE: none peek_QUIT: none left:
+cowait.WM_USER_2C7.30	80010115 handled: left: 6c7(own,0) 6c7(null,0)
+security.marshal_first	00000000 80010119
+security.again_after_the_last_CoUninitialize	00000000 00000000
+security.only_another_thread_is_an_STA_then_own_MTA	800401F0 00000000

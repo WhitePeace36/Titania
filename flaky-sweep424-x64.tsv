@@ -1,0 +1,24 @@
+1	q1440.nt.another_parent.flags_0.in_both	OK	0x00000000	-	 in_the_caller=0 in_the_parent=0 NtCreateUserProcess=C000000D exit=0
+2	q1440.nt.another_parent.flags_0.in_both	OK	0x00000000	-	 in_the_caller=1 in_the_parent=1 NtCreateUserProcess=C000000D exit=0
+3	q1440.nt.another_parent.flags_0.in_both	OK	0x00000000	-	 in_the_caller=1 in_the_parent=1 NtCreateUserProcess=C000000D exit=0
+1	q1440.nt.another_parent.flags_0.no_list	OK	0x00000000	-	 NtCreateUserProcess=0 exit=6B
+2	q1440.nt.another_parent.flags_0.no_list	OK	0x00000000	-	 NtCreateUserProcess=0 exit=DEAD
+3	q1440.nt.another_parent.flags_0.no_list	OK	0x00000000	-	 NtCreateUserProcess=0 exit=DEAD
+1	q1440.nt.another_parent.INHERIT_HANDLES.in_both	OK	0x00000000	-	 in_the_caller=1 in_the_parent=1 NtCreateUserProcess=0 exit=6B
+2	q1440.nt.another_parent.INHERIT_HANDLES.in_both	OK	0x00000000	-	 in_the_caller=1 in_the_parent=1 NtCreateUserProcess=0 exit=DEAD
+3	q1440.nt.another_parent.INHERIT_HANDLES.in_both	OK	0x00000000	-	 in_the_caller=1 in_the_parent=1 NtCreateUserProcess=0 exit=DEAD
+1	q1440.nt.another_parent.INHERIT_HANDLES.no_list	OK	0x00000000	-	 NtCreateUserProcess=0 exit=6B
+2	q1440.nt.another_parent.INHERIT_HANDLES.no_list	OK	0x00000000	-	 NtCreateUserProcess=0 exit=DEAD
+3	q1440.nt.another_parent.INHERIT_HANDLES.no_list	OK	0x00000000	-	 NtCreateUserProcess=0 exit=DEAD
+1	q1440.nt.another_parent.INHERIT_HANDLES.only_in_the_parent	OK	0x00000000	-	 in_the_caller=0 in_the_parent=1 NtCreateUserProcess=0 exit=6B
+2	q1440.nt.another_parent.INHERIT_HANDLES.only_in_the_parent	OK	0x00000000	-	 in_the_caller=0 in_the_parent=1 NtCreateUserProcess=0 exit=DEAD
+3	q1440.nt.another_parent.INHERIT_HANDLES.only_in_the_parent	OK	0x00000000	-	 in_the_caller=0 in_the_parent=1 NtCreateUserProcess=0 exit=DEAD
+1	q1440.nt.no_parent_named.INHERIT_HANDLES.in_both	OK	0x00000000	-	 in_the_caller=1 in_the_parent=1 NtCreateUserProcess=0 exit=6B
+2	q1440.nt.no_parent_named.INHERIT_HANDLES.in_both	OK	0x00000000	-	 in_the_caller=1 in_the_parent=1 NtCreateUserProcess=0 exit=DEAD
+3	q1440.nt.no_parent_named.INHERIT_HANDLES.in_both	OK	0x00000000	-	 in_the_caller=1 in_the_parent=1 NtCreateUserProcess=0 exit=DEAD
+1	q1440.nt.no_parent_named.INHERIT_HANDLES.no_list	OK	0x00000000	-	 NtCreateUserProcess=0 exit=6B
+2	q1440.nt.no_parent_named.INHERIT_HANDLES.no_list	OK	0x00000000	-	 NtCreateUserProcess=0 exit=DEAD
+3	q1440.nt.no_parent_named.INHERIT_HANDLES.no_list	OK	0x00000000	-	 NtCreateUserProcess=0 exit=DEAD
+1	q1440.nt.no_parent_named.INHERIT_HANDLES.only_in_the_caller	OK	0x00000000	-	 in_the_caller=1 in_the_parent=0 NtCreateUserProcess=0 exit=6B
+2	q1440.nt.no_parent_named.INHERIT_HANDLES.only_in_the_caller	OK	0x00000000	-	 in_the_caller=1 in_the_parent=0 NtCreateUserProcess=0 exit=DEAD
+3	q1440.nt.no_parent_named.INHERIT_HANDLES.only_in_the_caller	OK	0x00000000	-	 in_the_caller=1 in_the_parent=0 NtCreateUserProcess=0 exit=DEAD

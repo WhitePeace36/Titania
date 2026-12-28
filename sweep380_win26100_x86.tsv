@@ -1,0 +1,14 @@
+#oracle v2 suite=q1440env2 ptr=4 groups=1
+q1440.env.msvcrt.environ[0]_is_NULL	OK	0x00000000	-	 PATH=a long text PATH=NULL Q=NULL | _putenv_s=0 Q=6 PATH=NULL my table=0 first=Q=6 PATH of the process=1
+q1440.env.msvcrt.environ_is_another_table	OK	0x00000000	-	 PATH=a long text PATH=mine Q=5 | my table=1 first=PATH=mine PATH of the process=1
+q1440.env.msvcrt.environ_is_another_table.then__putenv_s	CRASH:C0000374	-	-	-
+q1440.env.msvcrt.environ_is_NULL	OK	0x00000000	-	 PATH=a long text PATH=NULL Q=NULL | _putenv_s=0 Q=6 PATH=NULL my table=0 first=Q=6 PATH of the process=1
+q1440.env.msvcrt._spawnve.without_SystemRoot	OK	0x00000000	-	result=44 errno=77 the child has=[A=1 SystemRoot ]
+q1440.env.msvcrt._spawnve.environment_NULL	OK	0x00000000	-	result=44 errno=77 the child has a full environment
+q1440.env.msvcrt._spawnv	OK	0x00000000	-	result=44 errno=77 the child has a full environment
+q1440.env.msvcrt._execve	OK	0x00000000	-	 exit code=0 says=[FLS-callback A=1 SystemRoot ] stderr=[]
+q1440.env.ucrtbase.environ[0]_is_NULL	OK	0x00000000	-	 PATH=a long text PATH=NULL Q=NULL | _putenv_s=0 Q=6 PATH=NULL my table=0 first=Q=6 PATH of the process=1
+q1440.env.ucrtbase.environ_is_another_table	OK	0x00000000	-	 PATH=a long text PATH=mine Q=5 | my table=1 first=PATH=mine PATH of the process=1
+q1440.env.ucrtbase.environ_is_another_table.then__putenv_s	CRASH:C0000374	-	-	-
+q1440.env.ucrtbase.environ_is_NULL	OK	0x00000000	-	 PATH=a long text PATH=NULL Q=NULL | _putenv_s=0 Q=NULL PATH=NULL my table=0 first=NULL PATH of the process=1
+q1440.env.end	INFO	-	-	starts=9

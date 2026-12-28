@@ -1,0 +1,5 @@
+q1440.ended.end
+q1440.ended.transacted.ended_in_Write.CreateStorage
+q1440.ended.transacted.ended_in_Write.DestroyElement_of_a_later_stream
+q1440.ended.transacted.ended_in_Write.DestroyElement_of_the_stream_being_copied
+q1440.ended.transacted.ended_in_Write.SetClass

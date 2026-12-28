@@ -1,0 +1,94 @@
+#oracle v2 suite=q1440crt9 ptr=8 groups=6
+q1440.recalloc._recalloc.p.0x5	OK	0x00000000	-	NULL errno 77
+q1440.recalloc._recalloc.p.5x0	OK	0x00000000	-	NULL errno 77
+q1440.recalloc._recalloc.p.0x0	OK	0x00000000	-	NULL errno 77
+q1440.recalloc._recalloc.p.3x100	OK	0x00000000	-	a block errno 77 size 300 old bytes 50 zero bytes 250
+q1440.recalloc._recalloc.p.1x8	OK	0x00000000	-	a block errno 77 size 8 old bytes 8 zero bytes 0
+q1440.recalloc._recalloc.p.1x50	OK	0x00000000	-	a block errno 77 size 50 old bytes 50 zero bytes 0
+q1440.recalloc._recalloc.p.100x1000	OK	0x00000000	-	a block errno 77 size 100000 old bytes 50 zero bytes 99950
+q1440.recalloc._recalloc.NULL.0x0	OK	0x00000000	-	a block errno 77 size 1 old bytes 0 zero bytes 0
+q1440.recalloc._recalloc.NULL.5x0	OK	0x00000000	-	a block errno 77 size 1 old bytes 0 zero bytes 0
+q1440.recalloc._recalloc.NULL.4x8	OK	0x00000000	-	a block errno 77 size 32 old bytes 0 zero bytes 32
+q1440.recalloc.realloc.p.0x5	OK	0x00000000	-	NULL errno 77
+q1440.recalloc.realloc.p.5x0	OK	0x00000000	-	NULL errno 77
+q1440.recalloc.realloc.p.0x0	OK	0x00000000	-	NULL errno 77
+q1440.recalloc.realloc.p.3x100	OK	0x00000000	-	a block errno 77 size 300 old bytes 50 zero bytes 250
+q1440.recalloc.realloc.p.1x8	OK	0x00000000	-	a block errno 77 size 8 old bytes 8 zero bytes 0
+q1440.recalloc.realloc.p.1x50	OK	0x00000000	-	a block errno 77 size 50 old bytes 50 zero bytes 0
+q1440.recalloc.realloc.p.100x1000	OK	0x00000000	-	a block errno 77 size 100000 old bytes 50 zero bytes 99920
+q1440.recalloc.realloc.NULL.0x0	OK	0x00000000	-	a block errno 77 size 1 old bytes 0 zero bytes 0
+q1440.recalloc.realloc.NULL.5x0	OK	0x00000000	-	a block errno 77 size 1 old bytes 0 zero bytes 0
+q1440.recalloc.realloc.NULL.4x8	OK	0x00000000	-	a block errno 77 size 32 old bytes 0 zero bytes 0
+q1440.recalloc.end	INFO	-	-	starts=1
+q1440.errno.msvcrt.1.5	OK	0x00000000	-	 strtod 0 wcstod 0 _strtod_l 0 strtof - atof 77 _wtof 77 strtol 0 strtoul 0 wcstol 0 _strtoi64 77 atoi 0 _atoi64 77
+q1440.errno.msvcrt.7	OK	0x00000000	-	 strtod 0 wcstod 0 _strtod_l 0 strtof - atof 77 _wtof 77 strtol 0 strtoul 0 wcstol 0 _strtoi64 77 atoi 0 _atoi64 77
+q1440.errno.msvcrt.x	OK	0x00000000	-	 strtod 0 wcstod 0 _strtod_l 0 strtof - atof 77 _wtof 77 strtol 0 strtoul 0 wcstol 0 _strtoi64 77 atoi 0 _atoi64 77
+q1440.errno.msvcrt.1e400	OK	0x00000000	-	 strtod 34 wcstod 34 _strtod_l 34 strtof - atof 77 _wtof 77 strtol 0 strtoul 0 wcstol 0 _strtoi64 77 atoi 0 _atoi64 77
+q1440.errno.ucrtbase.1.5	OK	0x00000000	-	 strtod 77 wcstod 77 _strtod_l 77 strtof 77 atof 77 _wtof 77 strtol 77 strtoul 77 wcstol 77 _strtoi64 77 atoi 77 _atoi64 77
+q1440.errno.ucrtbase.7	OK	0x00000000	-	 strtod 77 wcstod 77 _strtod_l 77 strtof 77 atof 77 _wtof 77 strtol 77 strtoul 77 wcstol 77 _strtoi64 77 atoi 77 _atoi64 77
+q1440.errno.ucrtbase.x	OK	0x00000000	-	 strtod 77 wcstod 77 _strtod_l 77 strtof 77 atof 77 _wtof 77 strtol 77 strtoul 77 wcstol 77 _strtoi64 77 atoi 77 _atoi64 77
+q1440.errno.ucrtbase.1e400	OK	0x00000000	-	 strtod 34 wcstod 34 _strtod_l 34 strtof 34 atof 77 _wtof 77 strtol 77 strtoul 77 wcstol 77 _strtoi64 77 atoi 77 _atoi64 77
+q1440.errno.end	INFO	-	-	starts=1
+q1440.table.msvcrt.table_from_its_malloc.change	OK	0x00000000	-	start: _environ set _wenviron NULL getenv Q1=mine _putenv_s=0/77 table still mine | then: _environ 2 entries [Q1=changed] [Q9=nine] getenv Q1=changed Q8=NULL Q9=nine GetEnvironmentVariable Q1=changed handler 0
+q1440.table.msvcrt.table_from_its_malloc.add	OK	0x00000000	-	start: _environ set _wenviron NULL getenv Q1=mine _putenv_s=0/77 table another | then: _environ 3 entries [Q1=mine] [Q9=nine] [Q8=changed] getenv Q1=mine Q8=changed Q9=nine GetEnvironmentVariable Q1=one handler 0
+q1440.table.msvcrt.table_from_its_malloc.remove	OK	0x00000000	-	start: _environ set _wenviron NULL getenv Q1=mine _putenv_s=0/77 table still mine | then: _environ 1 entries [Q9=nine] getenv Q1=NULL Q8=NULL Q9=nine GetEnvironmentVariable Q1=none handler 0
+q1440.table.msvcrt.table_from_its_malloc.wide_there.change	OK	0x00000000	-	start: _environ set _wenviron set getenv Q1=mine _putenv_s=0/77 table still mine | then: _environ 2 entries [Q1=changed] [Q9=nine] getenv Q1=changed Q8=NULL Q9=nine GetEnvironmentVariable Q1=changed handler 0
+q1440.table.msvcrt.environ_NULL.wide_there	OK	0x00000000	-	start: _environ set _wenviron set getenv Q1=one _wgetenv Q1=one getenv Q8=NULL _wgetenv Q8=NULL errno 77 | then _environ set _wenviron set handler 0
+q1440.table.msvcrt.wenviron_NULL.narrow_there	OK	0x00000000	-	start: _environ set _wenviron set _wgetenv Q1=one getenv Q1=one getenv Q8=NULL _wgetenv Q8=NULL errno 77 | then _environ set _wenviron set handler 0
+q1440.table.msvcrt.both_NULL	OK	0x00000000	-	start: _environ set _wenviron set getenv Q1=NULL _wgetenv Q1=NULL getenv Q8=NULL _wgetenv Q8=NULL errno 77 | then _environ NULL _wenviron NULL handler 0
+q1440.table.msvcrt.environ_NULL.wide_there.putenv	OK	0x00000000	-	start: _environ set _wenviron set _putenv_s=0 getenv Q1=one _wgetenv Q1=one getenv Q8=eight _wgetenv Q8=eight errno 77 | then _environ set _wenviron set handler 0
+q1440.table.msvcrt.wenviron_NULL.narrow_there.wputenv	OK	0x00000000	-	start: _environ set _wenviron set _wputenv_s=0 _wgetenv Q1=one getenv Q1=one getenv Q8=eight _wgetenv Q8=eight errno 77 | then _environ set _wenviron set handler 0
+q1440.table.msvcrt.wenviron_never_made	OK	0x00000000	-	start: _environ set _wenviron NULL _wgetenv Q1=one getenv Q1=one getenv Q8=NULL _wgetenv Q8=NULL errno 77 | then _environ set _wenviron set handler 0
+q1440.table.msvcrt.environ_empty_table	OK	0x00000000	-	start: _environ set _wenviron set getenv Q1=NULL _putenv_s=0/77 table still mine | then: _environ 1 entries [Q7=seven] getenv Q1=NULL Q8=NULL Q9=NULL GetEnvironmentVariable Q1=one handler 0
+q1440.table.ucrtbase.table_from_its_malloc.change	OK	0x00000000	-	start: _environ set _wenviron NULL getenv Q1=mine _putenv_s=0/77 table still mine | then: _environ 2 entries [Q1=changed] [Q9=nine] getenv Q1=changed Q8=NULL Q9=nine GetEnvironmentVariable Q1=changed handler 0
+q1440.table.ucrtbase.table_from_its_malloc.add	OK	0x00000000	-	start: _environ set _wenviron NULL getenv Q1=mine _putenv_s=0/77 table another | then: _environ 3 entries [Q1=mine] [Q9=nine] [Q8=changed] getenv Q1=mine Q8=changed Q9=nine GetEnvironmentVariable Q1=one handler 0
+q1440.table.ucrtbase.table_from_its_malloc.remove	OK	0x00000000	-	start: _environ set _wenviron NULL getenv Q1=mine _putenv_s=0/77 table another | then: _environ 1 entries [Q9=nine] getenv Q1=NULL Q8=NULL Q9=nine GetEnvironmentVariable Q1=none handler 0
+q1440.table.ucrtbase.table_from_its_malloc.wide_there.change	OK	0x00000000	-	start: _environ set _wenviron set getenv Q1=mine _putenv_s=0/77 table still mine | then: _environ 2 entries [Q1=changed] [Q9=nine] getenv Q1=changed Q8=NULL Q9=nine GetEnvironmentVariable Q1=changed handler 0
+q1440.table.ucrtbase.environ_NULL.wide_there	OK	0x00000000	-	start: _environ set _wenviron set getenv Q1=one _wgetenv Q1=one getenv Q8=NULL _wgetenv Q8=NULL errno 77 | then _environ set _wenviron set handler 0
+q1440.table.ucrtbase.wenviron_NULL.narrow_there	OK	0x00000000	-	start: _environ set _wenviron set _wgetenv Q1=one getenv Q1=one getenv Q8=NULL _wgetenv Q8=NULL errno 77 | then _environ set _wenviron set handler 0
+q1440.table.ucrtbase.both_NULL	OK	0x00000000	-	start: _environ set _wenviron set getenv Q1=NULL _wgetenv Q1=NULL getenv Q8=NULL _wgetenv Q8=NULL errno 77 | then _environ NULL _wenviron NULL handler 0
+q1440.table.ucrtbase.environ_NULL.wide_there.putenv	OK	0x00000000	-	start: _environ set _wenviron set _putenv_s=0 getenv Q1=one _wgetenv Q1=one getenv Q8=eight _wgetenv Q8=eight errno 77 | then _environ set _wenviron set handler 0
+q1440.table.ucrtbase.wenviron_NULL.narrow_there.wputenv	OK	0x00000000	-	start: _environ set _wenviron set _wputenv_s=0 _wgetenv Q1=one getenv Q1=one getenv Q8=eight _wgetenv Q8=eight errno 77 | then _environ set _wenviron set handler 0
+q1440.table.ucrtbase.wenviron_never_made	OK	0x00000000	-	start: _environ set _wenviron NULL _wgetenv Q1=one getenv Q1=one getenv Q8=NULL _wgetenv Q8=NULL errno 77 | then _environ set _wenviron set handler 0
+q1440.table.ucrtbase.environ_empty_table	OK	0x00000000	-	start: _environ set _wenviron set getenv Q1=NULL _putenv_s=0/77 table another | then: _environ 1 entries [Q7=seven] getenv Q1=NULL Q8=NULL Q9=NULL GetEnvironmentVariable Q1=one handler 0
+q1440.table.end	INFO	-	-	starts=23
+q1440.data.msvcrt._pctype	OK	0x00000000	-	 a: isalpha 1 isdigit 0 isalnum 1 _isctype(103h) 1 toupper A islower 1 iswalpha 1 1: isalpha 0 isdigit 1 isalnum 1 _isctype(103h) 0 toupper 1 islower 0 iswalpha 0 atoi("1") 1
+q1440.data.msvcrt._acmdln	OK	0x00000000	-	__getmainargs: 4 [mine] __wgetmainargs: 3 [mine]
+q1440.data.ucrtbase.__p__acmdln	OK	0x00000000	-	argc 4 [mine]
+q1440.data.end	INFO	-	-	starts=3
+q1440.locale.msvcrt.LC_NUMERIC_and_LC_TIME	OK	0x00000000	-	over 500 rounds; both yes, only the first 11, only the second 4970, none 0, decimal point other than the category 0
+q1440.locale.msvcrt.the_same_category	OK	0x00000000	-	over 500 rounds; both no, only the first 2471, only the second 2529, none 0, decimal point other than the category 0
+q1440.locale.ucrtbase.LC_NUMERIC_and_LC_TIME	OK	0x00000000	-	over 500 rounds; both yes, only the first 0, only the second 0, none 0, decimal point other than the category 0
+q1440.locale.ucrtbase.the_same_category	OK	0x00000000	-	over 500 rounds; both no, only the first 1392, only the second 3608, none 0, decimal point other than the category 0
+q1440.locale.end	INFO	-	-	starts=5
+q1440.child.child_of_the_same_bitness.SystemRoot_only	OK	0x00000000	-	-
+q1440.child.child_of_the_same_bitness.PROCESSOR_ARCHITECTURE=mine	OK	0x00000000	-	 [PROCESSOR_ARCHITECTURE=mine]
+q1440.child.child_of_the_same_bitness.PROCESSOR_ARCHITECTURE=AMD64	OK	0x00000000	-	 [PROCESSOR_ARCHITECTURE=AMD64]
+q1440.child.child_of_the_same_bitness.PROCESSOR_ARCHITECTURE=x86	OK	0x00000000	-	 [PROCESSOR_ARCHITECTURE=x86]
+q1440.child.child_of_the_same_bitness.both_mine	OK	0x00000000	-	 [PROCESSOR_ARCHITECTURE=other]
+q1440.child.child_of_the_same_bitness.PROCESSOR_ARCHITEW6432=other	OK	0x00000000	-	 [PROCESSOR_ARCHITECTURE=other]
+q1440.child.child_of_the_same_bitness.ProgramFiles=C:\mine	OK	0x00000000	-	 [ProgramFiles=C:\mine]
+q1440.child.child_of_the_same_bitness.ProgramFiles(x86)=C:\mine86	OK	0x00000000	-	 [ProgramFiles(x86)=C:\mine86]
+q1440.child.child_of_the_same_bitness.ProgramW6432=C:\mine64	OK	0x00000000	-	 [ProgramFiles=C:\mine64] [ProgramW6432=C:\mine64]
+q1440.child.child_of_the_same_bitness.all_three	OK	0x00000000	-	 [ProgramFiles=C:\mine64] [ProgramFiles(x86)=C:\mine86] [ProgramW6432=C:\mine64]
+q1440.child.child_of_the_same_bitness.CommonProgramFiles=C:\mine	OK	0x00000000	-	 [CommonProgramFiles=C:\mine]
+q1440.child.child_of_the_same_bitness.CommonProgramW6432=C:\mine64	OK	0x00000000	-	 [CommonProgramFiles=C:\mine64] [CommonProgramW6432=C:\mine64]
+q1440.child.child_of_the_same_bitness.NULL_block	OK	0x00000000	-	 [CommonProgramFiles=C:\Program Files\Common Files] [CommonProgramFiles(x86)=C:\Program Files (x86)\Common Files] [CommonProgramW6432=C:\Program Files\Common Files] [PROCESSOR_ARCHITECTURE=AMD64] [ProgramFiles=C:\Program Files] [ProgramFiles(x86)=C:\Program Files (x86)] [ProgramW6432=C:\Program Fil]
+q1440.child.child_of_the_other_bitness.SystemRoot_only	OK	0x00000000	-	-
+q1440.child.child_of_the_other_bitness.PROCESSOR_ARCHITECTURE=mine	OK	0x00000000	-	 [PROCESSOR_ARCHITECTURE=x86] [PROCESSOR_ARCHITEW6432=mine]
+q1440.child.child_of_the_other_bitness.PROCESSOR_ARCHITECTURE=AMD64	OK	0x00000000	-	 [PROCESSOR_ARCHITECTURE=x86] [PROCESSOR_ARCHITEW6432=AMD64]
+q1440.child.child_of_the_other_bitness.PROCESSOR_ARCHITECTURE=x86	OK	0x00000000	-	 [PROCESSOR_ARCHITECTURE=x86] [PROCESSOR_ARCHITEW6432=x86]
+q1440.child.child_of_the_other_bitness.both_mine	OK	0x00000000	-	 [PROCESSOR_ARCHITECTURE=x86] [PROCESSOR_ARCHITEW6432=other]
+q1440.child.child_of_the_other_bitness.PROCESSOR_ARCHITEW6432=other	OK	0x00000000	-	 [PROCESSOR_ARCHITEW6432=other]
+q1440.child.child_of_the_other_bitness.ProgramFiles=C:\mine	OK	0x00000000	-	 [ProgramFiles=C:\mine]
+q1440.child.child_of_the_other_bitness.ProgramFiles(x86)=C:\mine86	OK	0x00000000	-	 [ProgramFiles=C:\mine86] [ProgramFiles(x86)=C:\mine86]
+q1440.child.child_of_the_other_bitness.ProgramW6432=C:\mine64	OK	0x00000000	-	 [ProgramW6432=C:\mine64]
+q1440.child.child_of_the_other_bitness.all_three	OK	0x00000000	-	 [ProgramFiles=C:\mine86] [ProgramFiles(x86)=C:\mine86] [ProgramW6432=C:\mine64]
+q1440.child.child_of_the_other_bitness.CommonProgramFiles=C:\mine	OK	0x00000000	-	 [CommonProgramFiles=C:\mine]
+q1440.child.child_of_the_other_bitness.CommonProgramW6432=C:\mine64	OK	0x00000000	-	 [CommonProgramW6432=C:\mine64]
+q1440.child.child_of_the_other_bitness.NULL_block	OK	0x00000000	-	 [CommonProgramFiles=C:\Program Files (x86)\Common Files] [CommonProgramFiles(x86)=C:\Program Files (x86)\Common Files] [CommonProgramW6432=C:\Program Files\Common Files] [PROCESSOR_ARCHITECTURE=x86] [PROCESSOR_ARCHITEW6432=AMD64] [ProgramFiles=C:\Program Files (x86)] [ProgramFiles(x86)=C:\Program ]
+q1440.child.msvcrt._spawnve.folders_of_other_drives	OK	0x00000000	-	result 0 errno 77 child has: [=D:=D:\] [=X:=X:\folder]
+q1440.child.ucrtbase._spawnve.folders_of_other_drives	OK	0x00000000	-	result 0 errno 77 child has: [=D:=D:\] [=X:=X:\folder]
+q1440.child.msvcrt._spawnv.folders_of_other_drives	OK	0x00000000	-	result 0 errno 77 child has: [=D:=D:\] [=X:=X:\folder]
+q1440.child.ucrtbase._spawnv.folders_of_other_drives	OK	0x00000000	-	result 0 errno 77 child has: [=D:=D:\] [=X:=X:\folder]
+q1440.child.end	INFO	-	-	starts=5

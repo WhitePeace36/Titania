@@ -1,0 +1,4 @@
+sweep240_x86 rc=0 elapsed=9s
+sweep240_x86_run2 rc=0 elapsed=8s
+sweep240_x86_run3 rc=0 elapsed=8s
+sweep240_x86 flaky=2

@@ -1,0 +1,4 @@
+q1440.memory.until_100_percent_are_free
+q1440.memory.until_5_percent_are_free
+q1440.memory.until_60_percent_are_free
+q1440.memory.until_8_percent_are_free

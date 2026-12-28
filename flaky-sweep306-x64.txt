@@ -1,0 +1,9 @@
+q1440.objects.descriptor_Everyone_all.not_restricted_by_CreateRestrictedToken
+q1440.objects.descriptor_Everyone_all.the_process
+q1440.objects.descriptor_Everyone_all.write_restricted.no_SID
+q1440.objects.descriptor_none_given.not_restricted_by_CreateRestrictedToken
+q1440.objects.descriptor_none_given.restricted.Everyone
+q1440.objects.descriptor_none_given.restricted.S-1-5-12
+q1440.objects.descriptor_none_given.the_process
+q1440.objects.descriptor_none_given.write_restricted.Everyone
+q1440.objects.descriptor_none_given.write_restricted.no_SID

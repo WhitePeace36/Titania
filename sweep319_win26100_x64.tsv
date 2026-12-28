@@ -1,0 +1,175 @@
+#oracle v2 suite=q1440gui3 ptr=8 groups=6
+q1440.bad.DrawStateA.TEXT.length_0	OK	0x00000000	-	 call=EXC:C0000005 NULL=0
+q1440.bad.DrawStateA.TEXT.length_5	OK	0x00000000	-	 call=EXC:C0000005 NULL=0
+q1440.bad.DrawStateA.PREFIXTEXT.length_0	OK	0x00000000	-	 call=EXC:C0000005 NULL=0
+q1440.bad.DrawStateA.PREFIXTEXT.length_5	OK	0x00000000	-	 call=EXC:C0000005 NULL=0
+q1440.bad.DrawStateA.TEXT.length_0.no_size	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.DrawStateA.COMPLEX	OK	0x00000000	-	 callback(3,10,10) call=1
+q1440.bad.GrayStringA.length_0	OK	0x00000000	-	 call=0
+q1440.bad.GrayStringA.length_5	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.GrayStringA.callback	OK	0x00000000	-	 callback(5) call=1
+q1440.bad.GetKeyNameTextA.buffer_1000h	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.GetKeyNameTextA.buffer_NULL	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.GetKeyNameTextA.size_0	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.GetKeyNameTextA.unknown_key.buffer_1000h	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.GetKeyNameTextA.read_only	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.GetTabbedTextExtentA.length_5	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.GetTabbedTextExtentA.length_-1	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.GetTabbedTextExtentA.length_0	OK	0x00000000	-	 call=0
+q1440.bad.GetTabbedTextExtentA.bad_tabs	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.TabbedTextOutA.length_5	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.DrawTextA.length_-1	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.DrawTextA.length_5	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.DrawTextA.bad_rect	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.DrawTextExA.bad_params	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.CharUpperA	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.CharNextA	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.GetClassInfoA.bad_name	OK	0x00000000	-	 call=EXC:C0000005 bad info=EXC:C0000005
+q1440.bad.RegisterWindowMessageA	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.GetWindowTextA.buffer_1000h	OK	0x00000000	-	 call=0/1400 GetClassName=0
+q1440.bad.SetWindowTextA.1000h	OK	0x00000000	-	 call=1
+q1440.bad.LoadStringA.buffer_1000h	OK	0x00000000	-	a text found=1 call=EXC:C0000005
+q1440.bad.wsprintfA.buffer_1000h	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.wvsprintfA.format_1000h	OK	0x00000000	-	 call=EXC:C0000005 %s of 1000h=EXC:C0000005
+q1440.bad.ToAscii.bad_state	OK	0x00000000	-	 call=0/998
+q1440.bad.ToAscii.bad_buffer	OK	0x00000000	-	 call=EXC:C0000005 ToUnicode=EXC:C0000005
+q1440.bad.GetKeyboardLayoutNameA	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.LoadKeyboardLayoutA.1000h	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.DrawStateW.TEXT.length_0	OK	0x00000000	-	 call=EXC:C0000005 NULL=EXC:C0000005
+q1440.bad.DrawStateW.TEXT.length_5	OK	0x00000000	-	 call=EXC:C0000005 NULL=0/87
+q1440.bad.DrawStateW.PREFIXTEXT.length_0	OK	0x00000000	-	 call=EXC:C0000005 NULL=0
+q1440.bad.DrawStateW.PREFIXTEXT.length_5	OK	0x00000000	-	 call=EXC:C0000005 NULL=0
+q1440.bad.DrawStateW.TEXT.length_0.no_size	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.DrawStateW.COMPLEX	OK	0x00000000	-	 callback(3,10,10) call=1
+q1440.bad.GrayStringW.length_0	OK	0x00000000	-	 call=0
+q1440.bad.GrayStringW.length_5	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.GrayStringW.callback	OK	0x00000000	-	 callback(5) call=1
+q1440.bad.GetKeyNameTextW.buffer_1000h	OK	0x00000000	-	 call=0/998
+q1440.bad.GetKeyNameTextW.buffer_NULL	OK	0x00000000	-	 call=0/998
+q1440.bad.GetKeyNameTextW.size_0	OK	0x00000000	-	 call=0
+q1440.bad.GetKeyNameTextW.unknown_key.buffer_1000h	OK	0x00000000	-	 call=0/998
+q1440.bad.GetKeyNameTextW.read_only	OK	0x00000000	-	 call=0/998
+q1440.bad.GetTabbedTextExtentW.length_5	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.GetTabbedTextExtentW.length_-1	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.GetTabbedTextExtentW.length_0	OK	0x00000000	-	 call=100000
+q1440.bad.GetTabbedTextExtentW.bad_tabs	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.TabbedTextOutW.length_5	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.DrawTextW.length_-1	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.DrawTextW.length_5	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.DrawTextW.bad_rect	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.DrawTextExW.bad_params	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.CharUpperW	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.CharNextW	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.GetClassInfoW.bad_name	OK	0x00000000	-	 call=EXC:C0000005 bad info=EXC:C0000005
+q1440.bad.RegisterWindowMessageW	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.GetWindowTextW.buffer_1000h	OK	0x00000000	-	 call=0/1400 GetClassName=0/998
+q1440.bad.SetWindowTextW.1000h	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.LoadStringW.buffer_1000h	OK	0x00000000	-	a text found=1 call=EXC:C0000005
+q1440.bad.wsprintfW.buffer_1000h	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.wvsprintfW.format_1000h	OK	0x00000000	-	 call=EXC:C0000005 %s of 1000h=EXC:C0000005
+q1440.bad.GetKeyboardLayoutNameW	OK	0x00000000	-	 call=0/998
+q1440.bad.LoadKeyboardLayoutW.1000h	OK	0x00000000	-	 call=EXC:C0000005
+q1440.bad.end	INFO	-	-	starts=71
+q1440.procs.BUTTON.made_by_A	OK	0x00000000	-	unicode=0 GetWindowLongPtrW=ntdll.dll* GetWindowLongPtrA=ntdll.dll* GetClassLongPtrW=#0 GetClassLongPtrA=#1 GetClassInfoExW=#0 GetClassInfoExA=#1 CallWindowProcA(#0,SETTEXT "drei")=1 text=003F003F CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:78FC00000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=0 SetWindowLongPtrW gives=#0
+q1440.procs.BUTTON.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=ntdll.dll* GetWindowLongPtrA=ntdll.dll* GetClassLongPtrW=#0 GetClassLongPtrA=#1 GetClassInfoExW=#0 GetClassInfoExA=#1 CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:78FC00000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=0 SetWindowLongPtrW gives=#0
+q1440.procs.STATIC.made_by_A	OK	0x00000000	-	unicode=0 GetWindowLongPtrW=ntdll.dll* GetWindowLongPtrA=ntdll.dll* GetClassLongPtrW=#0 GetClassLongPtrA=#1 GetClassInfoExW=#0 GetClassInfoExA=#1 CallWindowProcA(#0,SETTEXT "drei")=1 text=003F003F CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:78FC00000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=0 SetWindowLongPtrW gives=#0
+q1440.procs.STATIC.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=ntdll.dll* GetWindowLongPtrA=ntdll.dll* GetClassLongPtrW=#0 GetClassLongPtrA=#1 GetClassInfoExW=#0 GetClassInfoExA=#1 CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:78FC00000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=0 SetWindowLongPtrW gives=#0
+q1440.procs.EDIT.made_by_A	OK	0x00000000	-	unicode=0 GetWindowLongPtrW=a handle GetWindowLongPtrA=ntdll.dll* GetClassLongPtrW=ntdll.dll* GetClassLongPtrA=#1 GetClassInfoExW=#2 GetClassInfoExA=#1 CallWindowProcA(#0,SETTEXT "drei")=1 text=0064007200650069 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076 A(#0,GETTEXT)=2:FC780000 W(#1,GETTEXT)=2:78FC00000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=0 SetWindowLongPtrW gives=#0
+q1440.procs.EDIT.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=ntdll.dll* GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=ntdll.dll* GetClassInfoExW=#0 GetClassInfoExA=#3 CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.LISTBOX.made_by_A	OK	0x00000000	-	unicode=0 GetWindowLongPtrW=ntdll.dll* GetWindowLongPtrA=ntdll.dll* GetClassLongPtrW=#0 GetClassLongPtrA=#1 GetClassInfoExW=#0 GetClassInfoExA=#1 CallWindowProcA(#0,SETTEXT "drei")=1 text=003F003F CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:78FC00000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=0 SetWindowLongPtrW gives=#0
+q1440.procs.LISTBOX.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=ntdll.dll* GetWindowLongPtrA=ntdll.dll* GetClassLongPtrW=#0 GetClassLongPtrA=#1 GetClassInfoExW=#0 GetClassInfoExA=#1 CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:78FC00000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=0 SetWindowLongPtrW gives=#0
+q1440.procs.COMBOBOX.made_by_A	OK	0x00000000	-	unicode=0 GetWindowLongPtrW=ntdll.dll* GetWindowLongPtrA=ntdll.dll* GetClassLongPtrW=#0 GetClassLongPtrA=#1 GetClassInfoExW=#0 GetClassInfoExA=#1 CallWindowProcA(#0,SETTEXT "drei")=1 text=003F003F CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:78FC00000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=0 SetWindowLongPtrW gives=#0
+q1440.procs.COMBOBOX.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=ntdll.dll* GetWindowLongPtrA=ntdll.dll* GetClassLongPtrW=#0 GetClassLongPtrA=#1 GetClassInfoExW=#0 GetClassInfoExA=#1 CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:78FC00000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=0 SetWindowLongPtrW gives=#0
+q1440.procs.SCROLLBAR.made_by_A	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=ntdll.dll* GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=ntdll.dll* GetClassInfoExW=#0 GetClassInfoExA=#3 CallWindowProcA(#0,SETTEXT "drei")=1 text=3F3F CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076 A(#0,GETTEXT)=1:FC000000 W(#1,GETTEXT)=1:00FC00000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.SCROLLBAR.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=ntdll.dll* GetWindowLongPtrA=ntdll.dll* GetClassLongPtrW=#0 GetClassLongPtrA=#1 GetClassInfoExW=#0 GetClassInfoExA=#1 CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:78FC00000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=0 SetWindowLongPtrW gives=#0
+q1440.procs.SysListView32.made_by_A	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.SysListView32.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.SysTreeView32.made_by_A	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.SysTreeView32.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.ToolbarWindow32.made_by_A	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.ToolbarWindow32.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.msctls_statusbar32.made_by_A	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.msctls_statusbar32.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.ReBarWindow32.made_by_A	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.ReBarWindow32.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.SysHeader32.made_by_A	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.SysHeader32.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.msctls_progress32.made_by_A	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.msctls_progress32.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.tooltips_class32.made_by_A	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text= CallWindowProcW(#1,SETTEXT L"vier")=1 text= A(#0,GETTEXT)=0:00000000 W(#1,GETTEXT)=0:000000000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.tooltips_class32.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text= CallWindowProcW(#1,SETTEXT L"vier")=1 text= A(#0,GETTEXT)=0:00000000 W(#1,GETTEXT)=0:000000000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.ComboBoxEx32.made_by_A	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=-1 text= CallWindowProcW(#1,SETTEXT L"vier")=-1 text= A(#0,GETTEXT)=0:00000000 W(#1,GETTEXT)=0:000000000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.ComboBoxEx32.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=comctl32.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=-1 text= CallWindowProcW(#1,SETTEXT L"vier")=-1 text= A(#0,GETTEXT)=0:00000000 W(#1,GETTEXT)=0:000000000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.RICHEDIT.made_by_A	OK	0x00000000	-	unicode=0 GetWindowLongPtrW=a handle GetWindowLongPtrA=RICHED20.dll* GetClassLongPtrW=a handle GetClassLongPtrA=#1 GetClassInfoExW=a handle GetClassInfoExA=#1 CallWindowProcA(#0,SETTEXT "drei")=1 text=0064007200650069 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076 A(#0,GETTEXT)=2:FC780000 W(#1,GETTEXT)=2:78FC00000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=0 SetWindowLongPtrW gives=#0
+q1440.procs.RICHEDIT.made_by_W	OK	0x00000000	-	unicode=0 GetWindowLongPtrW=a handle GetWindowLongPtrA=RICHED20.dll* GetClassLongPtrW=a handle GetClassLongPtrA=#1 GetClassInfoExW=a handle GetClassInfoExA=#1 CallWindowProcA(#0,SETTEXT "drei")=1 text=0064007200650069 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076 A(#0,GETTEXT)=2:FC780000 W(#1,GETTEXT)=2:78FC00000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=0 SetWindowLongPtrW gives=#0
+q1440.procs.RichEdit20A.made_by_A	OK	0x00000000	-	unicode=0 GetWindowLongPtrW=a handle GetWindowLongPtrA=riched20.dll GetClassLongPtrW=a handle GetClassLongPtrA=#1 GetClassInfoExW=a handle GetClassInfoExA=#1 CallWindowProcA(#0,SETTEXT "drei")=1 text=0064007200650069 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076 A(#0,GETTEXT)=2:FC780000 W(#1,GETTEXT)=2:78FC00000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=0 SetWindowLongPtrW gives=#0
+q1440.procs.RichEdit20A.made_by_W	OK	0x00000000	-	unicode=0 GetWindowLongPtrW=a handle GetWindowLongPtrA=riched20.dll GetClassLongPtrW=a handle GetClassLongPtrA=#1 GetClassInfoExW=a handle GetClassInfoExA=#1 CallWindowProcA(#0,SETTEXT "drei")=1 text=0064007200650069 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076 A(#0,GETTEXT)=2:FC780000 W(#1,GETTEXT)=2:78FC00000000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=0 SetWindowLongPtrW gives=#0
+q1440.procs.RichEdit20W.made_by_A	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=riched20.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.RichEdit20W.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=riched20.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.RICHEDIT50W.made_by_A	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=msftedit.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.RICHEDIT50W.made_by_W	OK	0x00000000	-	unicode=1 GetWindowLongPtrW=msftedit.dll GetWindowLongPtrA=a handle GetClassLongPtrW=#0 GetClassLongPtrA=a handle GetClassInfoExW=#0 GetClassInfoExA=a handle CallWindowProcA(#0,SETTEXT "drei")=1 text=72646965 CallWindowProcW(#1,SETTEXT L"vier")=1 text=0076006900650072 A(#0,GETTEXT)=2:FC007800 W(#1,GETTEXT)=2:00FC00780000 SetWindowLongPtrA gives=#1 unicode=0 back: the program's unicode=1 SetWindowLongPtrW gives=#0
+q1440.procs.end	INFO	-	-	starts=39
+q1440.gl.CS_OWNDC.held.nothing_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes DestroyWindow=yes wglMakeCurrent=no/2004 current then=no GetPixelFormat=no/2000 SwapBuffers=no/6 wglCreateContext=no/2000 WindowFromDC=NULL
+q1440.gl.CS_OWNDC.released_before.nothing_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes ReleaseDC=1 DestroyWindow=yes wglMakeCurrent=no/2004 current then=no GetPixelFormat=no/2000 SwapBuffers=no/6 wglCreateContext=no/2000 WindowFromDC=NULL
+q1440.gl.CS_OWNDC.window_lives.nothing_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes wglMakeCurrent=yes current then=yes GetPixelFormat=yes SwapBuffers=yes wglCreateContext=yes WindowFromDC=a window
+q1440.gl.CS_OWNDC.released_window_lives.nothing_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes ReleaseDC=1 wglMakeCurrent=yes current then=yes GetPixelFormat=yes SwapBuffers=yes wglCreateContext=yes WindowFromDC=a window
+q1440.gl.cached.held.nothing_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes DestroyWindow=yes wglMakeCurrent=no/6 current then=no GetPixelFormat=no/2000 SwapBuffers=no/6 wglCreateContext=no/6 WindowFromDC=NULL
+q1440.gl.cached.released_before.nothing_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes ReleaseDC=1 DestroyWindow=yes wglMakeCurrent=no/6 current then=no GetPixelFormat=no/2000 SwapBuffers=no/6 wglCreateContext=no/6 WindowFromDC=NULL
+q1440.gl.cached.window_lives.nothing_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes wglMakeCurrent=yes current then=yes GetPixelFormat=yes SwapBuffers=yes wglCreateContext=yes WindowFromDC=a window
+q1440.gl.cached.released_window_lives.nothing_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes ReleaseDC=1 wglMakeCurrent=no/6 current then=no GetPixelFormat=no/2000 SwapBuffers=no/6 wglCreateContext=no/6 WindowFromDC=NULL
+q1440.gl.CS_CLASSDC.held.nothing_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes DestroyWindow=yes wglMakeCurrent=no/2000 current then=no GetPixelFormat=no/2000 SwapBuffers=no/6 wglCreateContext=no/2000 WindowFromDC=NULL
+q1440.gl.CS_CLASSDC.released_before.nothing_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes ReleaseDC=1 DestroyWindow=yes wglMakeCurrent=no/2000 current then=no GetPixelFormat=no/2000 SwapBuffers=no/6 wglCreateContext=no/2000 WindowFromDC=NULL
+q1440.gl.CS_CLASSDC.window_lives.nothing_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes wglMakeCurrent=yes current then=yes GetPixelFormat=yes SwapBuffers=yes wglCreateContext=yes WindowFromDC=a window
+q1440.gl.CS_CLASSDC.released_window_lives.nothing_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes ReleaseDC=1 wglMakeCurrent=yes current then=yes GetPixelFormat=yes SwapBuffers=yes wglCreateContext=yes WindowFromDC=a window
+q1440.gl.CS_OWNDC.held.a_context_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes current=yes DestroyWindow=yes wglMakeCurrent=no/2004 current then=yes GetPixelFormat=no/2000 SwapBuffers=no/6 wglCreateContext=no/2000 WindowFromDC=NULL
+q1440.gl.CS_OWNDC.released_before.a_context_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes current=yes ReleaseDC=1 DestroyWindow=yes wglMakeCurrent=no/2004 current then=yes GetPixelFormat=no/2000 SwapBuffers=no/6 wglCreateContext=no/2000 WindowFromDC=NULL
+q1440.gl.CS_OWNDC.window_lives.a_context_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes current=yes wglMakeCurrent=yes current then=yes GetPixelFormat=yes SwapBuffers=yes wglCreateContext=yes WindowFromDC=a window
+q1440.gl.CS_OWNDC.released_window_lives.a_context_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes current=yes ReleaseDC=1 wglMakeCurrent=yes current then=yes GetPixelFormat=yes SwapBuffers=yes wglCreateContext=yes WindowFromDC=a window
+q1440.gl.cached.held.a_context_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes current=yes DestroyWindow=yes wglMakeCurrent=no/6 current then=yes GetPixelFormat=no/2000 SwapBuffers=no/6 wglCreateContext=no/6 WindowFromDC=NULL
+q1440.gl.cached.released_before.a_context_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes current=yes ReleaseDC=1 DestroyWindow=yes wglMakeCurrent=no/6 current then=yes GetPixelFormat=no/2000 SwapBuffers=no/6 wglCreateContext=no/6 WindowFromDC=NULL
+q1440.gl.cached.window_lives.a_context_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes current=yes wglMakeCurrent=yes current then=yes GetPixelFormat=yes SwapBuffers=yes wglCreateContext=yes WindowFromDC=a window
+q1440.gl.cached.released_window_lives.a_context_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes current=yes ReleaseDC=1 wglMakeCurrent=no/6 current then=yes GetPixelFormat=no/2000 SwapBuffers=no/6 wglCreateContext=no/6 WindowFromDC=NULL
+q1440.gl.CS_CLASSDC.held.a_context_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes current=yes DestroyWindow=yes wglMakeCurrent=no/2000 current then=yes GetPixelFormat=no/2000 SwapBuffers=no/6 wglCreateContext=no/2000 WindowFromDC=NULL
+q1440.gl.CS_CLASSDC.released_before.a_context_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes current=yes ReleaseDC=1 DestroyWindow=yes wglMakeCurrent=no/2000 current then=yes GetPixelFormat=no/2000 SwapBuffers=no/6 wglCreateContext=no/2000 WindowFromDC=NULL
+q1440.gl.CS_CLASSDC.window_lives.a_context_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes current=yes wglMakeCurrent=yes current then=yes GetPixelFormat=yes SwapBuffers=yes wglCreateContext=yes WindowFromDC=a window
+q1440.gl.CS_CLASSDC.released_window_lives.a_context_is_current	OK	0x00000000	-	SetPixelFormat=1,1 context=yes current=yes ReleaseDC=1 wglMakeCurrent=yes current then=yes GetPixelFormat=yes SwapBuffers=yes wglCreateContext=yes WindowFromDC=a window
+q1440.gl.end	INFO	-	-	starts=25
+q1440.ink.Hello	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 36.461 with space 36.461 height 18.398
+q1440.ink.Hello_LF_Hi	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -166.594 metrics: width 36.461 with space 36.461 height 36.797
+q1440.ink.Hello_tab	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 64.000 with space 64.000 height 18.398
+q1440.ink.Hello_LRM	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 36.461 with space 36.461 height 18.398
+q1440.ink.Hello_space	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 36.461 with space 40.906 height 18.398
+q1440.ink.xx_LF	OK	0x00000000	-	overhang=00000000 left -0.117 top -6.711 right -484.117 bottom -184.992 metrics: width 16.000 with space 16.000 height 36.797
+q1440.ink.xx	OK	0x00000000	-	overhang=00000000 left -0.117 top -6.711 right -484.117 bottom -184.992 metrics: width 16.000 with space 16.000 height 18.398
+q1440.ink.Hello_CRLF	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 36.461 with space 36.461 height 36.797
+q1440.ink.LF_only	OK	0x00000000	-	overhang=00000000 left 0.000 top -0.000 right -500.000 bottom -200.000 metrics: width 0.000 with space 0.000 height 36.797
+q1440.ink.empty	OK	0x00000000	-	overhang=00000000 left 0.000 top -0.000 right -500.000 bottom -200.000 metrics: width 0.000 with space 0.000 height 18.398
+q1440.ink.space_only	OK	0x00000000	-	overhang=00000000 left 0.000 top -0.000 right -500.000 bottom -200.000 metrics: width 0.000 with space 4.445 height 18.398
+q1440.ink.Hello_ZWJ	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 36.461 with space 36.461 height 18.398
+q1440.ink.Hello_softhyphen	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 36.461 with space 36.461 height 18.398
+q1440.ink.Hello_U+2028_Hi	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -166.594 metrics: width 36.461 with space 36.461 height 36.797
+q1440.ink.Hi	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -485.977 bottom -184.992 metrics: width 15.109 with space 15.109 height 18.398
+q1440.ink.tab_Hello	OK	0x00000000	-	overhang=00000000 left -65.281 top -3.555 right -400.133 bottom -184.805 metrics: width 100.461 with space 100.461 height 18.398
+q1440.ink.Hello_NBSP	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 36.461 with space 40.906 height 18.398
+q1440.ink.Hello_unknown	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -453.539 bottom -184.805 metrics: width 48.461 with space 48.461 height 18.398
+q1440.ink.Hello_unknown	CRASH:C0000409	-	-	-
+q1440.ink.end	INFO	-	-	starts=2
+q1440.redirect.COPY_CONTENTS.new_folder	CRASH:C0000005	-	-	-
+q1440.redirect.COPY_CONTENTS.a_file_of_the_same_name	CRASH:C0000005	-	-	-
+q1440.redirect.COPY_CONTENTS.the_same_file_newer	CRASH:C0000005	-	-	-
+q1440.redirect.COPY_CONTENTS.a_folder_where_a_file_is	CRASH:C0000005	-	-	-
+q1440.redirect.COPY_CONTENTS.target_is_the_parent	CRASH:C0000005	-	-	-
+q1440.redirect.COPY_CONTENTS.target_is_a_child	CRASH:C0000005	-	-	-
+q1440.redirect.COPY_CONTENTS.target_is_the_same	CRASH:C0000005	-	-	-
+q1440.redirect.COPY_and_DELETE.a_file_of_the_same_name	CRASH:C0000005	-	-	-
+q1440.redirect.COPY_and_DELETE.target_is_the_parent	CRASH:C0000005	-	-	-
+q1440.redirect.COPY_and_DELETE.target_is_a_child	CRASH:C0000005	-	-	-
+q1440.redirect.no_flags.target_does_not_exist	CRASH:C0000005	-	-	-
+q1440.redirect.CHECK_ONLY	CRASH:C0000005	-	-	-
+q1440.redirect.relative_path	CRASH:C0000005	-	-	-
+q1440.redirect.COPY_CONTENTS.target_does_not_exist	CRASH:C0000005	-	-	-
+q1440.redirect.DELETE_only	CRASH:C0000005	-	-	-
+q1440.redirect.end	INFO	-	-	starts=16
+q1440.shell.EjectPC	OK	0x00000000	-	name=00000000 call=00000000 result type 0 dialog windows=0
+q1440.shell.SetTime	OK	0x00000000	-	name=00000000 call=00000000 result type 0 dialog windows=0
+q1440.shell.end	INFO	-	-	starts=3

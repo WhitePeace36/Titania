@@ -1,0 +1,4 @@
+sweep386_x86 rc=0 elapsed=30s
+sweep386_x86_run2 rc=0 elapsed=29s
+sweep386_x86_run3 rc=0 elapsed=29s
+sweep386_x86 flaky=11

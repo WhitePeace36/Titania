@@ -1,0 +1,215 @@
+#oracle v2 suite=q1440shell ptr=4 groups=4
+q1440.start.ShellExecuteExW.scr.no_parameters	OK	1	0	hInstApp=33 image=<dir>\t.scr command_line=["<dir>\t.scr" /S] directory=C:\
+q1440.start.ShellExecuteExW.scr.empty_parameters	OK	1	0	hInstApp=33 image=<dir>\t.scr command_line=["<dir>\t.scr" /S] directory=C:\
+q1440.start.ShellExecuteExW.scr.one_two	OK	1	0	hInstApp=33 image=<dir>\t.scr command_line=["<dir>\t.scr" /S] directory=C:\
+q1440.start.ShellExecuteExW.scr.slash_S	OK	1	0	hInstApp=33 image=<dir>\t.scr command_line=["<dir>\t.scr" /S] directory=C:\
+q1440.start.ShellExecuteExW.scr.slash_p	OK	1	0	hInstApp=33 image=<dir>\t.scr command_line=["<dir>\t.scr" /S] directory=C:\
+q1440.start.ShellExecuteExW.scr.verb_open	OK	1	0	hInstApp=33 image=<dir>\t.scr command_line=["<dir>\t.scr" /S] directory=C:\
+q1440.start.ShellExecuteExW.scr.verb_open.one_two	OK	1	0	hInstApp=33 image=<dir>\t.scr command_line=["<dir>\t.scr" /S] directory=C:\
+q1440.start.ShellExecuteExW.scr.verb_config	OK	1	0	hInstApp=33 image=<dir>\t.scr command_line=["<dir>\t.scr"] directory=C:\
+q1440.start.ShellExecuteExW.scr.without_extension	OK	0	2	hInstApp=2 nothing started
+q1440.start.ShellExecuteExW.scr.without_extension.one_two	OK	0	2	hInstApp=2 nothing started
+q1440.start.ShellExecuteExW.scr.bare_name.lpDirectory	OK	1	0	hInstApp=33 image=<dir>\t.scr command_line=["<dir>\t.scr" /S] directory=<dir>
+q1440.start.ShellExecuteExW.scr.name_with_space	OK	1	0	hInstApp=33 image=<dir>\a b.scr command_line=["<dir>\a b.scr" /S] directory=C:\
+q1440.start.ShellExecuteExW.exe.no_parameters	OK	1	0	hInstApp=33 image=<dir>\app.exe command_line=["<dir>\app.exe" ] directory=C:\
+q1440.start.ShellExecuteExW.exe.empty_parameters	OK	1	0	hInstApp=33 image=<dir>\app.exe command_line=["<dir>\app.exe" ] directory=C:\
+q1440.start.ShellExecuteExW.exe.one_two	OK	1	0	hInstApp=33 image=<dir>\app.exe command_line=["<dir>\app.exe" one two] directory=C:\
+q1440.start.ShellExecuteExW.exe.name_with_space	OK	1	0	hInstApp=33 image=<dir>\a c.exe command_line=["<dir>\a c.exe" one] directory=C:\
+q1440.start.ShellExecuteExW.exe.quoted_file	OK	1	0	hInstApp=33 image=<dir>\a c.exe command_line=["<dir>\a c.exe" one] directory=C:\
+q1440.start.ShellExecuteExW.cmd.lpDirectory_has_cmd.exe	OK	1	0	hInstApp=33 image=<dir>\own\cmd.exe command_line=["<dir>\own\cmd.exe" /c echo %CD%>nul] directory=<dir>\own
+q1440.start.ShellExecuteExW.cmd.exe.lpDirectory_has_cmd.exe	OK	1	0	hInstApp=33 image=<dir>\own\cmd.exe command_line=["<dir>\own\cmd.exe" /c echo 1>nul] directory=<dir>\own
+q1440.start.ShellExecuteExW.where.lpDirectory_has_where.exe	OK	1	0	hInstApp=33 image=<dir>\own\where.exe command_line=["<dir>\own\where.exe" /?] directory=<dir>\own
+q1440.start.ShellExecuteExW.where.exe.lpDirectory_has_where.exe	OK	1	0	hInstApp=33 image=<dir>\own\where.exe command_line=["<dir>\own\where.exe" /?] directory=<dir>\own
+q1440.start.ShellExecuteExW.where.current_directory_has_it	OK	1	0	hInstApp=33 image=<dir>\own\where.exe command_line=["<dir>\own\where.exe" /?] directory=<dir>\own
+q1440.start.ShellExecuteExW.where.lpDirectory_does_not	OK	1	0	hInstApp=33 nothing told; image=
+q1440.start.ShellExecuteExW.only_there.lpDirectory	OK	1	0	hInstApp=33 image=<dir>\own\q1440only.exe command_line=["<dir>\own\q1440only.exe" x] directory=<dir>\own
+q1440.start.ShellExecuteExW.only_there.exe.lpDirectory	OK	1	0	hInstApp=33 image=<dir>\own\q1440only.exe command_line=["<dir>\own\q1440only.exe" x] directory=<dir>\own
+q1440.start.ShellExecuteExW.only_there.no_lpDirectory	OK	0	2	hInstApp=2 nothing started
+q1440.start.ShellExecuteExW.only_there.current_directory	OK	1	0	hInstApp=33 image=<dir>\own\q1440only.exe command_line=["<dir>\own\q1440only.exe" x] directory=<dir>\own
+q1440.start.ShellExecuteExW.relative.dot_backslash.lpDirectory	OK	1	0	hInstApp=33 image=<dir>\own\q1440only.exe command_line=["<dir>\own\q1440only.exe" x] directory=<dir>\own
+q1440.start.ShellExecuteExW.relative.own_backslash.lpDirectory	OK	1	0	hInstApp=33 image=<dir>\own\q1440only.exe command_line=["<dir>\own\q1440only.exe" x] directory=<dir>
+q1440.start.ShellExecuteExW.relative.own_backslash.exe.lpDirectory	OK	1	0	hInstApp=33 image=<dir>\own\q1440only.exe command_line=["<dir>\own\q1440only.exe" x] directory=<dir>
+q1440.start.ShellExecuteExW.dot.app_dot.with_app.exe	OK	1	0	hInstApp=33 image=<dir>\app.exe command_line=["<dir>\app.exe" ] directory=C:\
+q1440.start.ShellExecuteExW.dot.app_dot.parameters	OK	1	0	hInstApp=33 image=<dir>\app.exe command_line=["<dir>\app.exe" one] directory=C:\
+q1440.start.ShellExecuteExW.dot.missing_dot	OK	0	2	hInstApp=2 nothing started
+q1440.start.ShellExecuteExW.dot.app.exe_dot	OK	1	0	hInstApp=33 image=<dir>\app.exe command_line=["<dir>\app.exe" ] directory=C:\
+q1440.start.ShellExecuteExW.dot.t_dot.with_t.scr	OK	0	2	hInstApp=2 nothing started
+q1440.start.ShellExecuteExW.space.app.exe_space	OK	1	0	hInstApp=33 image=<dir>\app.exe command_line=["<dir>\app.exe" ] directory=C:\
+q1440.start.ShellExecuteExW.noext.plain_and_plain.exe	OK	1	0	hInstApp=33 image=<dir>\plain.exe command_line=["<dir>\plain.exe" ] directory=C:\
+q1440.start.ShellExecuteExW.noext.plain_dot	OK	1	0	hInstApp=33 image=<dir>\plain.exe command_line=["<dir>\plain.exe" ] directory=C:\
+q1440.start.ShellExecuteExW.noext.only_a_file	OK	1	0	hInstApp=33 nothing started
+q1440.start.ShellExecuteExW.bat.with_extension	OK	1	0	hInstApp=33 bat ["<dir>\b.bat"] [one two]  
+q1440.start.ShellExecuteExW.bat.without	OK	1	0	hInstApp=33 bat ["<dir>\b.bat"] [one two]  
+q1440.start.ShellExecuteExW.cmdfile.without	OK	1	0	hInstApp=33 cmdfile ["<dir>\c.cmd"] [one two]  
+q1440.start.ShellExecuteExW.lnk.with_extension	OK	1	0	hInstApp=33 image=<dir>\app.exe command_line=["<dir>\app.exe" from the link one two] directory=C:\
+q1440.start.ShellExecuteExW.lnk.without	OK	1	0	hInstApp=33 image=<dir>\app.exe command_line=["<dir>\app.exe" from the link one two] directory=C:\
+q1440.start.ShellExecuteExW.pif.without	OK	1	0	hInstApp=33 image=<dir>\p.pif command_line=["<dir>\p.pif" one] directory=C:\
+q1440.start.ShellExecuteExW.com.and_exe.without	OK	1	0	hInstApp=33 image=<dir>\two.com command_line=["<dir>\two.com" one] directory=C:\
+q1440.start.ShellExecuteExW.bat_and_exe.without	OK	1	0	hInstApp=33 image=<dir>\m.exe command_line=["<dir>\m.exe" one] directory=C:\
+q1440.start.ShellExecuteExW.missing	OK	0	2	hInstApp=2 nothing started
+q1440.start.ShellExecuteExW.missing.exe	OK	0	2	hInstApp=2 nothing started
+q1440.start.ShellExecuteExW.empty_name	OK	1	0	hInstApp=33 nothing started
+q1440.start.ShellExecuteExW.exe.class_name_exefile	OK	0	87	hInstApp=5 nothing started
+q1440.start.end	INFO	-	-	starts=1
+q1440.contexts.STA.BackgroundCopyManager.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager.INPROC	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager1_5.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager1_5.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager1_5.INPROC	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager2_0.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager2_0.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager2_0.INPROC	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager2_5.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager2_5.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager2_5.INPROC	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager3_0.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager3_0.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager3_0.INPROC	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager4_0.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager4_0.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.BackgroundCopyManager4_0.INPROC	OK	0x80040154	-	-
+q1440.contexts.STA.InternetExplorer.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.STA.InternetExplorer.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.InternetExplorer.INPROC	OK	0x80040154	-	-
+q1440.contexts.STA.ShellBrowserWindow.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.STA.ShellBrowserWindow.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.ShellBrowserWindow.INPROC	OK	0x80040154	-	-
+q1440.contexts.STA.WiaDevMgr.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.STA.WiaDevMgr.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.WiaDevMgr.INPROC	OK	0x80040154	-	-
+q1440.contexts.STA.WiaDevMgr2.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.STA.WiaDevMgr2.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.WiaDevMgr2.INPROC	OK	0x80040154	-	-
+q1440.contexts.STA.FileOperation.INPROC_SERVER	OK	0x00000000	-	-
+q1440.contexts.STA.FileOperation.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.FileOperation.INPROC	OK	0x00000000	-	-
+q1440.contexts.STA.ShellLink.INPROC_SERVER	OK	0x00000000	-	-
+q1440.contexts.STA.ShellLink.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.ShellLink.INPROC	OK	0x00000000	-	-
+q1440.contexts.STA.ApplicationActivationManager.INPROC_SERVER	OK	0x00000000	-	-
+q1440.contexts.STA.ApplicationActivationManager.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.ApplicationActivationManager.INPROC	OK	0x00000000	-	-
+q1440.contexts.STA.TaskScheduler.INPROC_SERVER	OK	0x00000000	-	-
+q1440.contexts.STA.TaskScheduler.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.TaskScheduler.INPROC	OK	0x00000000	-	-
+q1440.contexts.STA.WebBrowser.INPROC_SERVER	OK	0x00000000	-	-
+q1440.contexts.STA.WebBrowser.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.WebBrowser.INPROC	OK	0x00000000	-	-
+q1440.contexts.STA.VirtualDesktopManager.INPROC_SERVER	OK	0x00000000	-	-
+q1440.contexts.STA.VirtualDesktopManager.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.VirtualDesktopManager.INPROC	OK	0x00000000	-	-
+q1440.contexts.STA.a_class_that_nobody_has.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.STA.a_class_that_nobody_has.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.STA.a_class_that_nobody_has.INPROC	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager.INPROC	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager1_5.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager1_5.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager1_5.INPROC	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager2_0.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager2_0.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager2_0.INPROC	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager2_5.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager2_5.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager2_5.INPROC	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager3_0.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager3_0.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager3_0.INPROC	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager4_0.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager4_0.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.BackgroundCopyManager4_0.INPROC	OK	0x80040154	-	-
+q1440.contexts.MTA.InternetExplorer.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.MTA.InternetExplorer.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.InternetExplorer.INPROC	OK	0x80040154	-	-
+q1440.contexts.MTA.ShellBrowserWindow.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.MTA.ShellBrowserWindow.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.ShellBrowserWindow.INPROC	OK	0x80040154	-	-
+q1440.contexts.MTA.WiaDevMgr.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.MTA.WiaDevMgr.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.WiaDevMgr.INPROC	OK	0x80040154	-	-
+q1440.contexts.MTA.WiaDevMgr2.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.MTA.WiaDevMgr2.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.WiaDevMgr2.INPROC	OK	0x80040154	-	-
+q1440.contexts.MTA.FileOperation.INPROC_SERVER	OK	0x00000000	-	-
+q1440.contexts.MTA.FileOperation.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.FileOperation.INPROC	OK	0x00000000	-	-
+q1440.contexts.MTA.ShellLink.INPROC_SERVER	OK	0x00000000	-	-
+q1440.contexts.MTA.ShellLink.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.ShellLink.INPROC	OK	0x00000000	-	-
+q1440.contexts.MTA.ApplicationActivationManager.INPROC_SERVER	OK	0x00000000	-	-
+q1440.contexts.MTA.ApplicationActivationManager.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.ApplicationActivationManager.INPROC	OK	0x00000000	-	-
+q1440.contexts.MTA.TaskScheduler.INPROC_SERVER	OK	0x00000000	-	-
+q1440.contexts.MTA.TaskScheduler.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.TaskScheduler.INPROC	OK	0x00000000	-	-
+q1440.contexts.MTA.WebBrowser.INPROC_SERVER	OK	0x00000000	-	-
+q1440.contexts.MTA.WebBrowser.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.WebBrowser.INPROC	OK	0x00000000	-	-
+q1440.contexts.MTA.VirtualDesktopManager.INPROC_SERVER	OK	0x00000000	-	-
+q1440.contexts.MTA.VirtualDesktopManager.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.VirtualDesktopManager.INPROC	OK	0x00000000	-	-
+q1440.contexts.MTA.a_class_that_nobody_has.INPROC_SERVER	OK	0x80040154	-	-
+q1440.contexts.MTA.a_class_that_nobody_has.INPROC_HANDLER	OK	0x80040154	-	-
+q1440.contexts.MTA.a_class_that_nobody_has.INPROC	OK	0x80040154	-	-
+q1440.contexts.ole32_00000000_to_00000FFF.INPROC_SERVER	OK	0x00000000	-	every other one 80040154; 2F-2F:00000000 300-340:00000000 342-355:00000000 357-360:00000000
+q1440.contexts.ole32_00000000_to_00000FFF.INPROC_HANDLER	OK	0x00000000	-	every other one 80040154; 300-340:00000000 342-355:00000000 357-360:00000000
+q1440.contexts.ole32_00000000_to_00000FFF.INPROC	OK	0x00000000	-	every other one 80040154; 2F-2F:00000000 300-340:00000000 342-355:00000000 357-360:00000000
+q1440.contexts.TreatAs_names_ShellLink.INPROC_SERVER	OK	0x00000000	-	setup=0
+q1440.contexts.TreatAs_names_ShellLink.INPROC_HANDLER	OK	0x80040154	-	setup=0
+q1440.contexts.TreatAs_names_ShellLink.LOCAL_SERVER	OK	0x00000000	-	setup=0
+q1440.contexts.TreatAs_names_ShellLink.INPROC_and_LOCAL	OK	0x00000000	-	setup=0
+q1440.contexts.end	INFO	-	-	starts=1
+q1440.small.MoveFileExW.to_NUL.DELAY_UNTIL_REBOOT	OK	0	183	r=1 s=1
+q1440.small.MoveFileExW.to_NUL.0	OK	0	183	r=1 s=1
+q1440.small.MoveFileExW.to_NUL.REPLACE_EXISTING	OK	0	183	r=1 s=1
+q1440.small.MoveFileExW.to_NUL.DELAY_and_REPLACE	OK	0	183	r=1 s=1
+q1440.small.ReplaceFileW.replacement_is_the_backup	OK	0	1175	r=1 s=1
+q1440.small.ReplaceFileW.replaced_is_the_backup	OK	0	1176	r=1 s=1
+q1440.small.ReplaceFileW.replaced_is_the_replacement	OK	0	32	r=1 s=1
+q1440.small.ReplaceFileW.backup_dot_backslash_replaced	OK	0	1176	r=1 s=1
+q1440.small.FindNextFileW.the_next_one_deleted	OK	1	18	after a: b(size 5, attributes 20) c(size 5, attributes 20)
+q1440.small.FindNextFileW.a_new_one_made	OK	1	18	after a: b(size 5, attributes 20) c(size 5, attributes 20)
+q1440.small.FindNextFileW.the_next_one_grown	OK	1	18	after a: b(size 5, attributes 20) c(size 5, attributes 20)
+q1440.small.DebugBreakProcess.PROCESS_ALL_ACCESS	OK	1	kept	handle=1 ended=0 exit_code=00000103
+q1440.small.DebugBreakProcess.ALL_but_CREATE_THREAD	OK	0	5	handle=1 ended=0 exit_code=00000103
+q1440.small.DebugBreakProcess.CREATE_THREAD_alone	OK	0	5	handle=1 ended=0 exit_code=00000103
+q1440.small.DebugBreakProcess.own_process.handle_without_CREATE_THREAD	OK	0	5	handle=1 ended=0 exit_code=00000000
+q1440.small.DebugBreakProcess.QUERY_LIMITED_INFORMATION	OK	0	5	handle=1 ended=0 exit_code=00000103
+q1440.small.PrivateUsage.64_MB_committed	OK	1	kept	untouched: PrivateUsage +64 MB, PagefileUsage +64 MB; touched: +0, +0; equal=1
+q1440.small.end	INFO	-	-	starts=1
+q1440.dssenh.CPAcquireContext.table_with_functions.VERIFYCONTEXT	OK	1	0	error=00000000 handle=1
+q1440.dssenh.CPAcquireContext.table_with_functions.NEWKEYSET	OK	1	0	error=00000000 handle=1
+q1440.dssenh.CPAcquireContext.table_with_functions.0.after_it_was_made	OK	1	0	error=00000000 handle=1
+q1440.dssenh.CPAcquireContext.table_with_functions.NEWKEYSET.again	OK	0	2148073487	error=8009000F handle=0
+q1440.dssenh.CPAcquireContext.table_with_functions.DELETEKEYSET	OK	1	18	error=00000012 handle=0
+q1440.dssenh.CPAcquireContext.table_with_functions.0.missing	OK	0	2148073494	error=80090016 handle=0
+q1440.dssenh.CPAcquireContext.table_with_functions.NEWKEYSET_and_DELETEKEYSET	OK	0	2148073494	error=80090016 handle=0
+q1440.dssenh.CPAcquireContext.table_with_functions.DEFAULT_CONTAINER_OPTIONAL	OK	0	2148073481	error=80090009 handle=0
+q1440.dssenh.CPAcquireContext.table_with_functions.DEFAULT_CONTAINER_OPTIONAL.with_name	OK	0	2148073481	error=80090009 handle=0
+q1440.dssenh.CPAcquireContext.table_with_functions.VERIFYCONTEXT.with_name	OK	0	2148073481	error=80090009 handle=0
+q1440.dssenh.CPAcquireContext.table_with_functions.unknown_flag_400	OK	0	2148073481	error=80090009 handle=0
+q1440.dssenh.CPAcquireContext.table_without_functions.VERIFYCONTEXT	OK	1	0	error=00000000 handle=1
+q1440.dssenh.CPAcquireContext.table_without_functions.NEWKEYSET	OK	1	0	error=00000000 handle=1
+q1440.dssenh.CPAcquireContext.table_without_functions.0.after_it_was_made	OK	1	0	error=00000000 handle=1
+q1440.dssenh.CPAcquireContext.table_without_functions.NEWKEYSET.again	OK	0	2148073487	error=8009000F handle=0
+q1440.dssenh.CPAcquireContext.table_without_functions.DELETEKEYSET	OK	1	18	error=00000012 handle=0
+q1440.dssenh.CPAcquireContext.table_without_functions.0.missing	OK	0	2148073494	error=80090016 handle=0
+q1440.dssenh.CPAcquireContext.table_without_functions.NEWKEYSET_and_DELETEKEYSET	OK	0	2148073494	error=80090016 handle=0
+q1440.dssenh.CPAcquireContext.table_without_functions.DEFAULT_CONTAINER_OPTIONAL	OK	0	2148073481	error=80090009 handle=0
+q1440.dssenh.CPAcquireContext.table_without_functions.DEFAULT_CONTAINER_OPTIONAL.with_name	OK	0	2148073481	error=80090009 handle=0
+q1440.dssenh.CPAcquireContext.table_without_functions.VERIFYCONTEXT.with_name	OK	0	2148073481	error=80090009 handle=0
+q1440.dssenh.CPAcquireContext.table_without_functions.unknown_flag_400	OK	0	2148073481	error=80090009 handle=0
+q1440.dssenh.CPAcquireContext.no_table.VERIFYCONTEXT	EXC:C0000005	-	-	error=DEADBEEF handle=0
+q1440.dssenh.CPAcquireContext.no_table.NEWKEYSET	EXC:C0000005	-	-	error=DEADBEEF handle=0
+q1440.dssenh.CPAcquireContext.no_table.0.after_it_was_made	EXC:C0000005	-	-	error=DEADBEEF handle=0
+q1440.dssenh.CPAcquireContext.no_table.NEWKEYSET.again	EXC:C0000005	-	-	error=DEADBEEF handle=0
+q1440.dssenh.CPAcquireContext.no_table.DELETEKEYSET	EXC:C0000005	-	-	error=DEADBEEF handle=0
+q1440.dssenh.CPAcquireContext.no_table.0.missing	EXC:C0000005	-	-	error=DEADBEEF handle=0
+q1440.dssenh.CPAcquireContext.no_table.NEWKEYSET_and_DELETEKEYSET	EXC:C0000005	-	-	error=DEADBEEF handle=0
+q1440.dssenh.CPAcquireContext.no_table.DEFAULT_CONTAINER_OPTIONAL	OK	0	2148073481	error=80090009 handle=0
+q1440.dssenh.CPAcquireContext.no_table.DEFAULT_CONTAINER_OPTIONAL.with_name	OK	0	2148073481	error=80090009 handle=0
+q1440.dssenh.CPAcquireContext.no_table.VERIFYCONTEXT.with_name	OK	0	2148073481	error=80090009 handle=0
+q1440.dssenh.CPAcquireContext.no_table.unknown_flag_400	OK	0	2148073481	error=80090009 handle=0
+q1440.dssenh.end	INFO	-	-	starts=1

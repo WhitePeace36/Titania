@@ -1,0 +1,346 @@
+#oracle v2 suite=q1440lossb ptr=4 groups=4
+q1440.res.EndUpdateResourceW.nobody.held_before_Begin	OK	1	0	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=1, bytes as before=0, files more in the folder=0
+q1440.res.EndUpdateResourceW.read_share_all.held_before_Begin	OK	0	110	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.read_share_read_write.held_before_Begin	OK	0	110	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.read_share_read_delete.held_before_Begin	OK	0	110	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.read_share_read.held_before_Begin	OK	0	110	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.read_share_0.held_before_Begin	OK	0	87	holder=0 BeginUpdateResourceW=NULL UpdateResourceW=0; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.write_share_all.held_before_Begin	OK	0	87	holder=0 BeginUpdateResourceW=NULL UpdateResourceW=0; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.write_share_read.held_before_Begin	OK	0	87	holder=0 BeginUpdateResourceW=NULL UpdateResourceW=0; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.LoadLibraryEx_DATAFILE.held_before_Begin	OK	1	0	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=1, bytes as before=0, files more in the folder=0
+q1440.res.EndUpdateResourceW.LoadLibraryEx_IMAGE_RESOURCE.held_before_Begin	OK	0	5	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.mapped_view.held_before_Begin	OK	1	0	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=1, bytes as before=0, files more in the folder=0
+q1440.res.EndUpdateResourceW.read_only_attribute.held_before_Begin	OK	0	87	holder=0 BeginUpdateResourceW=NULL UpdateResourceW=0; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW_discard.nobody.held_before_Begin	OK	1	0	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW_discard.read_share_read.held_before_Begin	OK	1	0	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.read_share_all.held_after_Begin	OK	0	110	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.read_share_read_write.held_after_Begin	OK	0	110	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.read_share_read_delete.held_after_Begin	OK	0	110	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.read_share_read.held_after_Begin	OK	0	110	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.read_share_0.held_after_Begin	OK	0	110	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.write_share_all.held_after_Begin	OK	0	110	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.write_share_read.held_after_Begin	OK	0	110	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.LoadLibraryEx_DATAFILE.held_after_Begin	OK	1	0	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=1, bytes as before=0, files more in the folder=0
+q1440.res.EndUpdateResourceW.LoadLibraryEx_IMAGE_RESOURCE.held_after_Begin	OK	0	5	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.mapped_view.held_after_Begin	OK	1	0	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=1, bytes as before=0, files more in the folder=0
+q1440.res.EndUpdateResourceW.read_only_attribute.held_after_Begin	OK	0	5	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.EndUpdateResourceW.deleted.held_after_Begin	OK	0	110	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=0, files more in the folder=-1
+q1440.res.EndUpdateResourceW_discard.read_share_read.held_after_Begin	OK	1	0	holder=0 BeginUpdateResourceW=handle UpdateResourceW=1; afterwards the resource is there=0, bytes as before=1, files more in the folder=0
+q1440.res.end	INFO	-	-	starts=1
+q1440.ini.GetPrivateProfileStringW.another_handle.nothing	OK	3	0	lock=1 at_once value=old
+q1440.ini.GetPrivateProfileStringW.another_handle.whole_file.exclusive	OK	3	0	lock=1 waits_until_the_holder_is_gone value=old
+q1440.ini.GetPrivateProfileStringW.another_handle.whole_file.shared	OK	3	0	lock=1 at_once value=old
+q1440.ini.GetPrivateProfileStringW.another_handle.first_byte.exclusive	OK	3	0	lock=1 waits_until_the_holder_is_gone value=old
+q1440.ini.GetPrivateProfileStringW.another_handle.last_byte.exclusive	OK	3	0	lock=1 waits_until_the_holder_is_gone value=old
+q1440.ini.GetPrivateProfileStringW.another_handle.beyond_the_end.exclusive	OK	3	0	lock=1 waits_until_the_holder_is_gone value=old
+q1440.ini.GetPrivateProfileStringW.another_handle.open_share_0	OK	6	32	lock=1 at_once value=(none)
+q1440.ini.GetPrivateProfileStringW.another_handle.open_share_read	OK	3	0	lock=1 at_once value=old
+q1440.ini.GetPrivateProfileStringW.another_handle.open_for_writing_share_all	OK	3	0	lock=1 at_once value=old
+q1440.ini.GetPrivateProfileStringW.another_handle.open_for_writing_share_read	OK	3	0	lock=1 at_once value=old
+q1440.ini.GetPrivateProfileIntW.another_handle.nothing	OK	5	0	lock=1 at_once value=
+q1440.ini.GetPrivateProfileIntW.another_handle.whole_file.exclusive	OK	5	0	lock=1 waits_until_the_holder_is_gone value=
+q1440.ini.GetPrivateProfileIntW.another_handle.whole_file.shared	OK	5	0	lock=1 at_once value=
+q1440.ini.GetPrivateProfileIntW.another_handle.first_byte.exclusive	OK	5	0	lock=1 waits_until_the_holder_is_gone value=
+q1440.ini.GetPrivateProfileIntW.another_handle.last_byte.exclusive	OK	5	0	lock=1 waits_until_the_holder_is_gone value=
+q1440.ini.GetPrivateProfileIntW.another_handle.beyond_the_end.exclusive	OK	5	0	lock=1 waits_until_the_holder_is_gone value=
+q1440.ini.GetPrivateProfileIntW.another_handle.open_share_0	OK	4294967295	32	lock=1 at_once value=
+q1440.ini.GetPrivateProfileIntW.another_handle.open_share_read	OK	5	0	lock=1 at_once value=
+q1440.ini.GetPrivateProfileIntW.another_handle.open_for_writing_share_all	OK	5	0	lock=1 at_once value=
+q1440.ini.GetPrivateProfileIntW.another_handle.open_for_writing_share_read	OK	5	0	lock=1 at_once value=
+q1440.ini.GetPrivateProfileSectionW.another_handle.nothing	OK	10	0	lock=1 at_once value=k=old|n=5
+q1440.ini.GetPrivateProfileSectionW.another_handle.whole_file.exclusive	OK	10	0	lock=1 waits_until_the_holder_is_gone value=k=old|n=5
+q1440.ini.GetPrivateProfileSectionW.another_handle.whole_file.shared	OK	10	0	lock=1 at_once value=k=old|n=5
+q1440.ini.GetPrivateProfileSectionW.another_handle.first_byte.exclusive	OK	10	0	lock=1 waits_until_the_holder_is_gone value=k=old|n=5
+q1440.ini.GetPrivateProfileSectionW.another_handle.last_byte.exclusive	OK	10	0	lock=1 waits_until_the_holder_is_gone value=k=old|n=5
+q1440.ini.GetPrivateProfileSectionW.another_handle.beyond_the_end.exclusive	OK	10	0	lock=1 waits_until_the_holder_is_gone value=k=old|n=5
+q1440.ini.GetPrivateProfileSectionW.another_handle.open_share_0	OK	0	32	lock=1 at_once value=
+q1440.ini.GetPrivateProfileSectionW.another_handle.open_share_read	OK	10	0	lock=1 at_once value=k=old|n=5
+q1440.ini.GetPrivateProfileSectionW.another_handle.open_for_writing_share_all	OK	10	0	lock=1 at_once value=k=old|n=5
+q1440.ini.GetPrivateProfileSectionW.another_handle.open_for_writing_share_read	OK	10	0	lock=1 at_once value=k=old|n=5
+q1440.ini.GetPrivateProfileSectionNamesW.another_handle.nothing	OK	2	0	lock=1 at_once value=s
+q1440.ini.GetPrivateProfileSectionNamesW.another_handle.whole_file.exclusive	OK	2	0	lock=1 waits_until_the_holder_is_gone value=s
+q1440.ini.GetPrivateProfileSectionNamesW.another_handle.whole_file.shared	OK	2	0	lock=1 at_once value=s
+q1440.ini.GetPrivateProfileSectionNamesW.another_handle.first_byte.exclusive	OK	2	0	lock=1 waits_until_the_holder_is_gone value=s
+q1440.ini.GetPrivateProfileSectionNamesW.another_handle.last_byte.exclusive	OK	2	0	lock=1 waits_until_the_holder_is_gone value=s
+q1440.ini.GetPrivateProfileSectionNamesW.another_handle.beyond_the_end.exclusive	OK	2	0	lock=1 waits_until_the_holder_is_gone value=s
+q1440.ini.GetPrivateProfileSectionNamesW.another_handle.open_share_0	OK	0	32	lock=1 at_once value=
+q1440.ini.GetPrivateProfileSectionNamesW.another_handle.open_share_read	OK	2	0	lock=1 at_once value=s
+q1440.ini.GetPrivateProfileSectionNamesW.another_handle.open_for_writing_share_all	OK	2	0	lock=1 at_once value=s
+q1440.ini.GetPrivateProfileSectionNamesW.another_handle.open_for_writing_share_read	OK	2	0	lock=1 at_once value=s
+q1440.ini.end	INFO	-	-	starts=1
+q1440.mf.MFCreateFile.READ.file_held_by_nobody	OK	0x00000000	-	holder=0/00000000; others while it is open (access/share): read/1=0 read/3=0 read/7=0 read/0=32 write/1=32 write/2=32 write/3=32 write/7=32 delete/7=0 delete/3=0
+q1440.mf.MFCreateFile.READ.file_held_by_read_share_all	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.file_held_by_read_share_read	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.file_held_by_read_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.file_held_by_write_share_all	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.file_held_by_write_share_read_write	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.file_held_by_write_share_read	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.file_held_by_write_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.file_held_by_MFCreateFile_READ	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.file_held_by_MFCreateFile_READ_ALLOW	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.file_held_by_MFCreateFile_WRITE	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.file_held_by_MFCreateFile_WRITE_ALLOW	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.file_held_by_read_only_file	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.ALLOW_WRITE_SHARING.file_held_by_nobody	OK	0x00000000	-	holder=0/00000000; others while it is open (access/share): read/1=0 read/3=0 read/7=0 read/0=32 write/1=32 write/2=32 write/3=32 write/7=32 delete/7=0 delete/3=0
+q1440.mf.MFCreateFile.READ.ALLOW_WRITE_SHARING.file_held_by_read_share_all	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.ALLOW_WRITE_SHARING.file_held_by_read_share_read	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.ALLOW_WRITE_SHARING.file_held_by_read_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.ALLOW_WRITE_SHARING.file_held_by_write_share_all	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.ALLOW_WRITE_SHARING.file_held_by_write_share_read_write	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.ALLOW_WRITE_SHARING.file_held_by_write_share_read	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.ALLOW_WRITE_SHARING.file_held_by_write_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.ALLOW_WRITE_SHARING.file_held_by_MFCreateFile_READ	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.ALLOW_WRITE_SHARING.file_held_by_MFCreateFile_READ_ALLOW	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.ALLOW_WRITE_SHARING.file_held_by_MFCreateFile_WRITE	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.ALLOW_WRITE_SHARING.file_held_by_MFCreateFile_WRITE_ALLOW	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.READ.ALLOW_WRITE_SHARING.file_held_by_read_only_file	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.file_held_by_nobody	OK	0x00000000	-	holder=0/00000000; others while it is open (access/share): read/1=32 read/3=0 read/7=0 read/0=32 write/1=32 write/2=32 write/3=32 write/7=32 delete/7=0 delete/3=0
+q1440.mf.MFCreateFile.WRITE.file_held_by_read_share_all	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.file_held_by_read_share_read	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.file_held_by_read_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.file_held_by_write_share_all	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.file_held_by_write_share_read_write	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.file_held_by_write_share_read	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.file_held_by_write_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.file_held_by_MFCreateFile_READ	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.file_held_by_MFCreateFile_READ_ALLOW	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.file_held_by_MFCreateFile_WRITE	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.file_held_by_MFCreateFile_WRITE_ALLOW	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.file_held_by_read_only_file	OK	0x80070005	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.ALLOW_WRITE_SHARING.file_held_by_nobody	OK	0x00000000	-	holder=0/00000000; others while it is open (access/share): read/1=32 read/3=0 read/7=0 read/0=32 write/1=32 write/2=32 write/3=32 write/7=32 delete/7=0 delete/3=0
+q1440.mf.MFCreateFile.WRITE.ALLOW_WRITE_SHARING.file_held_by_read_share_all	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.ALLOW_WRITE_SHARING.file_held_by_read_share_read	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.ALLOW_WRITE_SHARING.file_held_by_read_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.ALLOW_WRITE_SHARING.file_held_by_write_share_all	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.ALLOW_WRITE_SHARING.file_held_by_write_share_read_write	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.ALLOW_WRITE_SHARING.file_held_by_write_share_read	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.ALLOW_WRITE_SHARING.file_held_by_write_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.ALLOW_WRITE_SHARING.file_held_by_MFCreateFile_READ	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.ALLOW_WRITE_SHARING.file_held_by_MFCreateFile_READ_ALLOW	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.ALLOW_WRITE_SHARING.file_held_by_MFCreateFile_WRITE	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.ALLOW_WRITE_SHARING.file_held_by_MFCreateFile_WRITE_ALLOW	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.WRITE.ALLOW_WRITE_SHARING.file_held_by_read_only_file	OK	0x80070005	-	holder=0/00000000
+q1440.mf.MFCreateFile.READWRITE.file_held_by_nobody	OK	0x00000000	-	holder=0/00000000; others while it is open (access/share): read/1=32 read/3=0 read/7=0 read/0=32 write/1=32 write/2=32 write/3=32 write/7=32 delete/7=0 delete/3=0
+q1440.mf.MFCreateFile.READWRITE.file_held_by_read_share_all	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateFile.READWRITE.file_held_by_read_share_read	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READWRITE.file_held_by_read_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READWRITE.file_held_by_write_share_all	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READWRITE.file_held_by_write_share_read_write	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READWRITE.file_held_by_write_share_read	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READWRITE.file_held_by_write_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READWRITE.file_held_by_MFCreateFile_READ	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READWRITE.file_held_by_MFCreateFile_READ_ALLOW	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READWRITE.file_held_by_MFCreateFile_WRITE	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READWRITE.file_held_by_MFCreateFile_WRITE_ALLOW	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateFile.READWRITE.file_held_by_read_only_file	OK	0x80070005	-	holder=0/00000000
+q1440.mf.MFCreateSourceReaderFromURL.file_held_by_nobody	OK	0x00000000	-	holder=0/00000000; others while it is open (access/share): read/1=0 read/3=0 read/7=0 read/0=32 write/1=32 write/2=32 write/3=32 write/7=32 delete/7=0 delete/3=0
+q1440.mf.MFCreateSourceReaderFromURL.file_held_by_read_share_all	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateSourceReaderFromURL.file_held_by_read_share_read	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateSourceReaderFromURL.file_held_by_read_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateSourceReaderFromURL.file_held_by_write_share_all	OK	0xC00D36C4	-	holder=0/00000000
+q1440.mf.MFCreateSourceReaderFromURL.file_held_by_write_share_read_write	OK	0xC00D36C4	-	holder=0/00000000
+q1440.mf.MFCreateSourceReaderFromURL.file_held_by_write_share_read	OK	0xC00D36C4	-	holder=0/00000000
+q1440.mf.MFCreateSourceReaderFromURL.file_held_by_write_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.MFCreateSourceReaderFromURL.file_held_by_MFCreateFile_READ	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateSourceReaderFromURL.file_held_by_MFCreateFile_READ_ALLOW	OK	0x00000000	-	holder=0/00000000
+q1440.mf.MFCreateSourceReaderFromURL.file_held_by_MFCreateFile_WRITE	OK	0xC00D36C4	-	holder=0/00000000
+q1440.mf.MFCreateSourceReaderFromURL.file_held_by_MFCreateFile_WRITE_ALLOW	OK	0xC00D36C4	-	holder=0/00000000
+q1440.mf.MFCreateSourceReaderFromURL.file_held_by_read_only_file	OK	0x00000000	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.MEDIASOURCE.file_held_by_nobody	OK	0x00000000	-	holder=0/00000000; others while it is open (access/share): read/1=0 read/3=0 read/7=0 read/0=32 write/1=32 write/2=32 write/3=32 write/7=32 delete/7=0 delete/3=0
+q1440.mf.CreateObjectFromURL.MEDIASOURCE.file_held_by_read_share_all	OK	0x00000000	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.MEDIASOURCE.file_held_by_read_share_read	OK	0x00000000	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.MEDIASOURCE.file_held_by_read_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.MEDIASOURCE.file_held_by_write_share_all	OK	0xC00D36C4	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.MEDIASOURCE.file_held_by_write_share_read_write	OK	0xC00D36C4	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.MEDIASOURCE.file_held_by_write_share_read	OK	0xC00D36C4	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.MEDIASOURCE.file_held_by_write_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.MEDIASOURCE.file_held_by_MFCreateFile_READ	OK	0x00000000	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.MEDIASOURCE.file_held_by_MFCreateFile_READ_ALLOW	OK	0x00000000	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.MEDIASOURCE.file_held_by_MFCreateFile_WRITE	OK	0xC00D36C4	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.MEDIASOURCE.file_held_by_MFCreateFile_WRITE_ALLOW	OK	0xC00D36C4	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.MEDIASOURCE.file_held_by_read_only_file	OK	0x00000000	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.BYTESTREAM.file_held_by_nobody	OK	0x00000000	-	holder=0/00000000; others while it is open (access/share): read/1=0 read/3=0 read/7=0 read/0=32 write/1=32 write/2=32 write/3=32 write/7=32 delete/7=0 delete/3=0
+q1440.mf.CreateObjectFromURL.BYTESTREAM.file_held_by_read_share_all	OK	0x00000000	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.BYTESTREAM.file_held_by_read_share_read	OK	0x00000000	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.BYTESTREAM.file_held_by_read_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.BYTESTREAM.file_held_by_write_share_all	OK	0x00000000	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.BYTESTREAM.file_held_by_write_share_read_write	OK	0x00000000	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.BYTESTREAM.file_held_by_write_share_read	OK	0x00000000	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.BYTESTREAM.file_held_by_write_share_0	OK	0x80070020	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.BYTESTREAM.file_held_by_MFCreateFile_READ	OK	0x00000000	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.BYTESTREAM.file_held_by_MFCreateFile_READ_ALLOW	OK	0x00000000	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.BYTESTREAM.file_held_by_MFCreateFile_WRITE	OK	0x00000000	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.BYTESTREAM.file_held_by_MFCreateFile_WRITE_ALLOW	OK	0x00000000	-	holder=0/00000000
+q1440.mf.CreateObjectFromURL.BYTESTREAM.file_held_by_read_only_file	OK	0x00000000	-	holder=0/00000000
+q1440.mf.end	INFO	-	-	starts=1
+q1440.multi.setup	INFO	-	-	MsiInstallProductW=0 uninstall=0
+q1440.multi.[~]n.over_no_value	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~].over_no_value	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.[~]n[~].over_no_value	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~]m.over_no_value	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~].over_no_value	OK	0	kept	installed: type 7, 2 bytes: |; uninstalled: error 2
+q1440.multi.[~][~].over_no_value	OK	0	kept	installed: type 7, 4 bytes: ||; uninstalled: error 2
+q1440.multi.[~]n[~]m.over_no_value	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]n[~][~]m.over_no_value	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.n[~][~]m.over_no_value	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.[~][~]n.over_no_value	OK	0	kept	installed: type 7, 8 bytes: |n||; uninstalled: error 2
+q1440.multi.n[~][~].over_no_value	OK	0	kept	installed: type 7, 8 bytes: n|||; uninstalled: error 2
+q1440.multi.[~]n[~]m[~].over_no_value	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]b.over_no_value	OK	0	kept	installed: type 7, 6 bytes: b||; uninstalled: error 2
+q1440.multi.[~]n.over_a|b||	OK	0	kept	installed: type 7, 14 bytes: a|b|n||; uninstalled: type 7, 10 bytes: a|b||
+q1440.multi.n[~].over_a|b||	OK	0	kept	installed: type 7, 14 bytes: n|a|b||; uninstalled: type 7, 10 bytes: a|b||
+q1440.multi.[~]n[~].over_a|b||	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~]m.over_a|b||	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~].over_a|b||	OK	0	kept	installed: type 7, 2 bytes: |; uninstalled: error 2
+q1440.multi.[~][~].over_a|b||	OK	0	kept	installed: type 7, 4 bytes: ||; uninstalled: error 2
+q1440.multi.[~]n[~]m.over_a|b||	OK	0	kept	installed: type 7, 18 bytes: a|b|n|m||; uninstalled: type 7, 10 bytes: a|b||
+q1440.multi.[~]n[~][~]m.over_a|b||	OK	0	kept	installed: type 7, 20 bytes: a|b|n||m||; uninstalled: type 7, 10 bytes: a|b||
+q1440.multi.n[~][~]m.over_a|b||	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.[~][~]n.over_a|b||	OK	0	kept	installed: type 7, 16 bytes: a|b||n||; uninstalled: type 7, 10 bytes: a|b||
+q1440.multi.n[~][~].over_a|b||	OK	0	kept	installed: type 7, 16 bytes: n||a|b||; uninstalled: error 2
+q1440.multi.[~]n[~]m[~].over_a|b||	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]b.over_a|b||	OK	0	kept	installed: type 7, 10 bytes: a|b||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.[~]n.over_a||b||	OK	0	kept	installed: type 7, 10 bytes: a|n||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.n[~].over_a||b||	OK	0	kept	installed: type 7, 10 bytes: n|a||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.[~]n[~].over_a||b||	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~]m.over_a||b||	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~].over_a||b||	OK	0	kept	installed: type 7, 2 bytes: |; uninstalled: error 2
+q1440.multi.[~][~].over_a||b||	OK	0	kept	installed: type 7, 4 bytes: ||; uninstalled: error 2
+q1440.multi.[~]n[~]m.over_a||b||	OK	0	kept	installed: type 7, 14 bytes: a|n|m||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.[~]n[~][~]m.over_a||b||	OK	0	kept	installed: type 7, 16 bytes: a|n||m||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.n[~][~]m.over_a||b||	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.[~][~]n.over_a||b||	OK	0	kept	installed: type 7, 12 bytes: a||n||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.n[~][~].over_a||b||	OK	0	kept	installed: type 7, 12 bytes: n||a||; uninstalled: error 2
+q1440.multi.[~]n[~]m[~].over_a||b||	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]b.over_a||b||	OK	0	kept	installed: type 7, 10 bytes: a|b||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.[~]n.over_|a||	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~].over_|a||	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.[~]n[~].over_|a||	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~]m.over_|a||	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~].over_|a||	OK	0	kept	installed: type 7, 2 bytes: |; uninstalled: error 2
+q1440.multi.[~][~].over_|a||	OK	0	kept	installed: type 7, 4 bytes: ||; uninstalled: error 2
+q1440.multi.[~]n[~]m.over_|a||	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]n[~][~]m.over_|a||	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.n[~][~]m.over_|a||	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.[~][~]n.over_|a||	OK	0	kept	installed: type 7, 8 bytes: |n||; uninstalled: error 2
+q1440.multi.n[~][~].over_|a||	OK	0	kept	installed: type 7, 8 bytes: n|||; uninstalled: error 2
+q1440.multi.[~]n[~]m[~].over_|a||	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]b.over_|a||	OK	0	kept	installed: type 7, 6 bytes: b||; uninstalled: error 2
+q1440.multi.[~]n.over_|	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~].over_|	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.[~]n[~].over_|	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~]m.over_|	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~].over_|	OK	0	kept	installed: type 7, 2 bytes: |; uninstalled: error 2
+q1440.multi.[~][~].over_|	OK	0	kept	installed: type 7, 4 bytes: ||; uninstalled: error 2
+q1440.multi.[~]n[~]m.over_|	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]n[~][~]m.over_|	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.n[~][~]m.over_|	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.[~][~]n.over_|	OK	0	kept	installed: type 7, 8 bytes: |n||; uninstalled: error 2
+q1440.multi.n[~][~].over_|	OK	0	kept	installed: type 7, 8 bytes: n|||; uninstalled: error 2
+q1440.multi.[~]n[~]m[~].over_|	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]b.over_|	OK	0	kept	installed: type 7, 6 bytes: b||; uninstalled: error 2
+q1440.multi.[~]n.over_||	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~].over_||	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.[~]n[~].over_||	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~]m.over_||	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~].over_||	OK	0	kept	installed: type 7, 2 bytes: |; uninstalled: error 2
+q1440.multi.[~][~].over_||	OK	0	kept	installed: type 7, 4 bytes: ||; uninstalled: error 2
+q1440.multi.[~]n[~]m.over_||	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]n[~][~]m.over_||	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.n[~][~]m.over_||	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.[~][~]n.over_||	OK	0	kept	installed: type 7, 8 bytes: |n||; uninstalled: error 2
+q1440.multi.n[~][~].over_||	OK	0	kept	installed: type 7, 8 bytes: n|||; uninstalled: error 2
+q1440.multi.[~]n[~]m[~].over_||	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]b.over_||	OK	0	kept	installed: type 7, 6 bytes: b||; uninstalled: error 2
+q1440.multi.[~]n.over_0_bytes	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~].over_0_bytes	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.[~]n[~].over_0_bytes	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~]m.over_0_bytes	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~].over_0_bytes	OK	0	kept	installed: type 7, 2 bytes: |; uninstalled: error 2
+q1440.multi.[~][~].over_0_bytes	OK	0	kept	installed: type 7, 4 bytes: ||; uninstalled: error 2
+q1440.multi.[~]n[~]m.over_0_bytes	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]n[~][~]m.over_0_bytes	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.n[~][~]m.over_0_bytes	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.[~][~]n.over_0_bytes	OK	0	kept	installed: type 7, 8 bytes: |n||; uninstalled: error 2
+q1440.multi.n[~][~].over_0_bytes	OK	0	kept	installed: type 7, 8 bytes: n|||; uninstalled: error 2
+q1440.multi.[~]n[~]m[~].over_0_bytes	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]b.over_0_bytes	OK	0	kept	installed: type 7, 6 bytes: b||; uninstalled: error 2
+q1440.multi.[~]n.over_a|b|_one_end	OK	0	kept	installed: type 7, 14 bytes: a|b|n||; uninstalled: type 7, 10 bytes: a|b||
+q1440.multi.n[~].over_a|b|_one_end	OK	0	kept	installed: type 7, 14 bytes: n|a|b||; uninstalled: type 7, 10 bytes: a|b||
+q1440.multi.[~]n[~].over_a|b|_one_end	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~]m.over_a|b|_one_end	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~].over_a|b|_one_end	OK	0	kept	installed: type 7, 2 bytes: |; uninstalled: error 2
+q1440.multi.[~][~].over_a|b|_one_end	OK	0	kept	installed: type 7, 4 bytes: ||; uninstalled: error 2
+q1440.multi.[~]n[~]m.over_a|b|_one_end	OK	0	kept	installed: type 7, 18 bytes: a|b|n|m||; uninstalled: type 7, 10 bytes: a|b||
+q1440.multi.[~]n[~][~]m.over_a|b|_one_end	OK	0	kept	installed: type 7, 20 bytes: a|b|n||m||; uninstalled: type 7, 10 bytes: a|b||
+q1440.multi.n[~][~]m.over_a|b|_one_end	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.[~][~]n.over_a|b|_one_end	OK	0	kept	installed: type 7, 16 bytes: a|b||n||; uninstalled: type 7, 10 bytes: a|b||
+q1440.multi.n[~][~].over_a|b|_one_end	OK	0	kept	installed: type 7, 16 bytes: n||a|b||; uninstalled: error 2
+q1440.multi.[~]n[~]m[~].over_a|b|_one_end	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]b.over_a|b|_one_end	OK	0	kept	installed: type 7, 10 bytes: a|b||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.[~]n.over_a|b_no_end	OK	0	kept	installed: type 7, 14 bytes: a|b|n||; uninstalled: type 7, 10 bytes: a|b||
+q1440.multi.n[~].over_a|b_no_end	OK	0	kept	installed: type 7, 14 bytes: n|a|b||; uninstalled: type 7, 10 bytes: a|b||
+q1440.multi.[~]n[~].over_a|b_no_end	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~]m.over_a|b_no_end	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~].over_a|b_no_end	OK	0	kept	installed: type 7, 2 bytes: |; uninstalled: error 2
+q1440.multi.[~][~].over_a|b_no_end	OK	0	kept	installed: type 7, 4 bytes: ||; uninstalled: error 2
+q1440.multi.[~]n[~]m.over_a|b_no_end	OK	0	kept	installed: type 7, 18 bytes: a|b|n|m||; uninstalled: type 7, 10 bytes: a|b||
+q1440.multi.[~]n[~][~]m.over_a|b_no_end	OK	0	kept	installed: type 7, 20 bytes: a|b|n||m||; uninstalled: type 7, 10 bytes: a|b||
+q1440.multi.n[~][~]m.over_a|b_no_end	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.[~][~]n.over_a|b_no_end	OK	0	kept	installed: type 7, 16 bytes: a|b||n||; uninstalled: type 7, 10 bytes: a|b||
+q1440.multi.n[~][~].over_a|b_no_end	OK	0	kept	installed: type 7, 16 bytes: n||a|b||; uninstalled: error 2
+q1440.multi.[~]n[~]m[~].over_a|b_no_end	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]b.over_a|b_no_end	OK	0	kept	installed: type 7, 10 bytes: a|b||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.[~]n.over_a|n||	OK	0	kept	installed: type 7, 10 bytes: a|n||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.n[~].over_a|n||	OK	0	kept	installed: type 7, 10 bytes: n|a||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.[~]n[~].over_a|n||	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~]m.over_a|n||	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~].over_a|n||	OK	0	kept	installed: type 7, 2 bytes: |; uninstalled: error 2
+q1440.multi.[~][~].over_a|n||	OK	0	kept	installed: type 7, 4 bytes: ||; uninstalled: error 2
+q1440.multi.[~]n[~]m.over_a|n||	OK	0	kept	installed: type 7, 14 bytes: a|n|m||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.[~]n[~][~]m.over_a|n||	OK	0	kept	installed: type 7, 16 bytes: a|n||m||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.n[~][~]m.over_a|n||	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.[~][~]n.over_a|n||	OK	0	kept	installed: type 7, 16 bytes: a|n||n||; uninstalled: type 7, 10 bytes: a|n||
+q1440.multi.n[~][~].over_a|n||	OK	0	kept	installed: type 7, 12 bytes: n||a||; uninstalled: error 2
+q1440.multi.[~]n[~]m[~].over_a|n||	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]b.over_a|n||	OK	0	kept	installed: type 7, 14 bytes: a|n|b||; uninstalled: type 7, 10 bytes: a|n||
+q1440.multi.[~]n.over_a|||b||	OK	0	kept	installed: type 7, 10 bytes: a|n||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.n[~].over_a|||b||	OK	0	kept	installed: type 7, 10 bytes: n|a||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.[~]n[~].over_a|||b||	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~]m.over_a|||b||	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~].over_a|||b||	OK	0	kept	installed: type 7, 2 bytes: |; uninstalled: error 2
+q1440.multi.[~][~].over_a|||b||	OK	0	kept	installed: type 7, 4 bytes: ||; uninstalled: error 2
+q1440.multi.[~]n[~]m.over_a|||b||	OK	0	kept	installed: type 7, 14 bytes: a|n|m||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.[~]n[~][~]m.over_a|||b||	OK	0	kept	installed: type 7, 16 bytes: a|n||m||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.n[~][~]m.over_a|||b||	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.[~][~]n.over_a|||b||	OK	0	kept	installed: type 7, 12 bytes: a||n||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.n[~][~].over_a|||b||	OK	0	kept	installed: type 7, 12 bytes: n||a||; uninstalled: error 2
+q1440.multi.[~]n[~]m[~].over_a|||b||	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]b.over_a|||b||	OK	0	kept	installed: type 7, 10 bytes: a|b||; uninstalled: type 7, 6 bytes: a||
+q1440.multi.[~]n.over_REG_SZ_x	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~].over_REG_SZ_x	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.[~]n[~].over_REG_SZ_x	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~]m.over_REG_SZ_x	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~].over_REG_SZ_x	OK	0	kept	installed: type 7, 2 bytes: |; uninstalled: error 2
+q1440.multi.[~][~].over_REG_SZ_x	OK	0	kept	installed: type 7, 4 bytes: ||; uninstalled: error 2
+q1440.multi.[~]n[~]m.over_REG_SZ_x	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]n[~][~]m.over_REG_SZ_x	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.n[~][~]m.over_REG_SZ_x	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.[~][~]n.over_REG_SZ_x	OK	0	kept	installed: type 7, 8 bytes: |n||; uninstalled: error 2
+q1440.multi.n[~][~].over_REG_SZ_x	OK	0	kept	installed: type 7, 8 bytes: n|||; uninstalled: error 2
+q1440.multi.[~]n[~]m[~].over_REG_SZ_x	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]b.over_REG_SZ_x	OK	0	kept	installed: type 7, 6 bytes: b||; uninstalled: error 2
+q1440.multi.[~]n.over_REG_DWORD	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~].over_REG_DWORD	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.[~]n[~].over_REG_DWORD	OK	0	kept	installed: type 7, 6 bytes: n||; uninstalled: error 2
+q1440.multi.n[~]m.over_REG_DWORD	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~].over_REG_DWORD	OK	0	kept	installed: type 7, 2 bytes: |; uninstalled: error 2
+q1440.multi.[~][~].over_REG_DWORD	OK	0	kept	installed: type 7, 4 bytes: ||; uninstalled: error 2
+q1440.multi.[~]n[~]m.over_REG_DWORD	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]n[~][~]m.over_REG_DWORD	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.n[~][~]m.over_REG_DWORD	OK	0	kept	installed: type 7, 12 bytes: n||m||; uninstalled: error 2
+q1440.multi.[~][~]n.over_REG_DWORD	OK	0	kept	installed: type 7, 8 bytes: |n||; uninstalled: error 2
+q1440.multi.n[~][~].over_REG_DWORD	OK	0	kept	installed: type 7, 8 bytes: n|||; uninstalled: error 2
+q1440.multi.[~]n[~]m[~].over_REG_DWORD	OK	0	kept	installed: type 7, 10 bytes: n|m||; uninstalled: error 2
+q1440.multi.[~]b.over_REG_DWORD	OK	0	kept	installed: type 7, 6 bytes: b||; uninstalled: error 2
+q1440.multi.end	INFO	-	-	starts=1

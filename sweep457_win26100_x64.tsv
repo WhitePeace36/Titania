@@ -1,0 +1,21 @@
+cmd.break.prompt.program.x.ended_within_1_s	no
+cmd.break.prompt.program.x.1_s_after_the_event	runs	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>"D:\a\Titania\Titania\out\bin\sweep457\x64\sweep457_oracle.exe" wait 1|TTL|^C|C:\>|
+cmd.break.prompt.program.x.after_exit_5	5	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>"D:\a\Titania\Titania\out\bin\sweep457\x64\sweep457_oracle.exe" wait 1|TTL|^C|C:\>echo [%errorlevel%]|[-1073741510]||C:\>exit 5||
+cmd.c.batch.input_is_NUL.x.ended_within_1_s	at once
+cmd.c.batch.input_is_NUL.x.1_s_after_the_event	3	TTL|^CTerminate batch job (Y/N)?|[after] [-1073741510]||
+cmd.break.commands_from_a_pipe.x.ended_within_1_s	at once
+cmd.break.commands_from_a_pipe.x.1_s_after_the_event	5	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>"D:\a\Titania\Titania\out\bin\sweep457\x64\sweep457_oracle.exe" wait 1|TTL|^C|C:\>echo after|after||C:\>exit 5||
+cmd.c.cmd_c.program_handles_it_ends_7_after_2_s.input_is_NUL.x.ended_within_1_s	no
+cmd.c.cmd_c.program_handles_it_ends_7_after_2_s.input_is_NUL.x.1_s_after_the_event	runs	ready||
+cmd.c.cmd_c.program_handles_it_ends_7_after_2_s.input_is_NUL.x.end	7	ready|handled||
+cmd.c.cmd_c.program.x.ended_within_1_s	at once
+cmd.c.cmd_c.program.x.1_s_after_the_event	C000013A	TTL|^C|
+cmd.no_event.batch.program_ends_C000013A.n.x.ended_within_1_s	no
+cmd.no_event.batch.program_ends_C000013A.n.x.1_s_after_the_event	runs	^CTerminate batch job (Y/N)?|
+cmd.no_event.batch.program_ends_C000013A.n.x.after_the_answer	3	^CTerminate batch job (Y/N)? n|[after] [-1073741510]||
+cmd.no_event.batch.program_ends_C000013A.n.x.end	3	^CTerminate batch job (Y/N)? n|[after] [-1073741510]||
+cmd.c.prompt.program_and_echo.x.ended_within_1_s	no
+cmd.c.prompt.program_and_echo.x.1_s_after_the_event	runs	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>"D:\a\Titania\Titania\out\bin\sweep457\x64\sweep457_oracle.exe" wait 1 & echo second|TTL|^Csecond||C:\>|
+cmd.c.prompt.program_and_echo.x.after_exit_5	5	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>"D:\a\Titania\Titania\out\bin\sweep457\x64\sweep457_oracle.exe" wait 1 & echo second|TTL|^Csecond||C:\>echo [%errorlevel%]|[-1073741510]||C:\>exit 5||
+cmd.c.cmd_c.pause.x.ended_within_1_s	at once
+cmd.c.cmd_c.pause.x.1_s_after_the_event	0	Press any key to continue . . .||

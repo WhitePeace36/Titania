@@ -1,0 +1,11 @@
+q1440.order.ReleaseSemaphore_1.in_a_row
+q1440.order.SetEvent.auto_reset.in_a_row
+q1440.order.SetEvent.auto_reset.WaitForMultipleObjects.in_a_row
+q1440.order.WakeByAddressSingle.in_a_row
+q1440.order.WakeConditionVariable.CS.in_a_row
+q1440.order.WakeConditionVariable.SRW_shared.in_a_row
+q1440.order.WakeConditionVariable.SRW.in_a_row
+q1440.suspended.critical_section.spin_4000.released.suspended_at_the_same_moment
+q1440.suspended.SRW.held_exclusive.reader_waits.released.suspended_at_the_same_moment
+q1440.suspended.SRW.held_exclusive.writer_waits.released.suspended_at_the_same_moment
+q1440.suspended.SRW.held_shared.writer_waits.released.suspended_at_the_same_moment

@@ -1,0 +1,15 @@
+1	q1440.locale.msvcrt.LC_NUMERIC_and_LC_TIME	OK	0x00000000	-	over 500 rounds; both yes, only the first 12, only the second 4960, none 0, decimal point other than the category 0
+2	q1440.locale.msvcrt.LC_NUMERIC_and_LC_TIME	OK	0x00000000	-	over 500 rounds; both yes, only the first 12, only the second 4955, none 0, decimal point other than the category 0
+3	q1440.locale.msvcrt.LC_NUMERIC_and_LC_TIME	OK	0x00000000	-	over 500 rounds; both yes, only the first 6, only the second 4956, none 0, decimal point other than the category 0
+1	q1440.locale.msvcrt.the_same_category	OK	0x00000000	-	over 500 rounds; both no, only the first 1790, only the second 3210, none 0, decimal point other than the category 0
+2	q1440.locale.msvcrt.the_same_category	OK	0x00000000	-	over 500 rounds; both no, only the first 4077, only the second 923, none 0, decimal point other than the category 0
+3	q1440.locale.msvcrt.the_same_category	OK	0x00000000	-	over 500 rounds; both no, only the first 3570, only the second 1430, none 0, decimal point other than the category 0
+1	q1440.locale.ucrtbase.the_same_category	OK	0x00000000	-	over 500 rounds; both no, only the first 2192, only the second 2808, none 0, decimal point other than the category 0
+2	q1440.locale.ucrtbase.the_same_category	OK	0x00000000	-	over 500 rounds; both no, only the first 2539, only the second 2461, none 0, decimal point other than the category 0
+3	q1440.locale.ucrtbase.the_same_category	OK	0x00000000	-	over 500 rounds; both no, only the first 2879, only the second 2121, none 0, decimal point other than the category 0
+1	q1440.recalloc.realloc.NULL.4x8	OK	0x00000000	-	a block errno 77 size 32 old bytes 0 zero bytes 17
+2	q1440.recalloc.realloc.NULL.4x8	OK	0x00000000	-	a block errno 77 size 32 old bytes 0 zero bytes 16
+3	q1440.recalloc.realloc.NULL.4x8	OK	0x00000000	-	a block errno 77 size 32 old bytes 0 zero bytes 16
+1	q1440.recalloc.realloc.p.100x1000	OK	0x00000000	-	a block errno 77 size 100000 old bytes 50 zero bytes 99930
+2	q1440.recalloc.realloc.p.100x1000	OK	0x00000000	-	a block errno 77 size 100000 old bytes 50 zero bytes 99930
+3	q1440.recalloc.realloc.p.100x1000	OK	0x00000000	-	a block errno 77 size 100000 old bytes 50 zero bytes 99935

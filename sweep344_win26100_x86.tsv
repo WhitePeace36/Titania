@@ -1,0 +1,397 @@
+#oracle v2 suite=q1440crtr ptr=4 groups=6
+q1440.grow.msvcrt.fgets.r.plain	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=1 cd\0A feof=1 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.msvcrt.fgets.r.clearerr	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.msvcrt.fgets.r.fseek_0_CUR	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.msvcrt.fgets.rb.plain	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=1 cd\0A feof=1 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.msvcrt.fgets.rb.clearerr	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.msvcrt.fgets.rb.fseek_0_CUR	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.msvcrt.fgets.r+.plain	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=1 cd\0A feof=1 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.msvcrt.fgets.r+.clearerr	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.msvcrt.fgets.r+.fseek_0_CUR	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.msvcrt.fgets.a+.plain	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=1 cd\0A feof=1 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.msvcrt.fgets.a+.clearerr	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.msvcrt.fgets.a+.fseek_0_CUR	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.msvcrt.fread.r.plain	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=1 3: cd\0A feof=1 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.msvcrt.fread.r.clearerr	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.msvcrt.fread.r.fseek_0_CUR	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.msvcrt.fread.rb.plain	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=1 3: cd\0A feof=1 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.msvcrt.fread.rb.clearerr	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.msvcrt.fread.rb.fseek_0_CUR	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.msvcrt.fread.r+.plain	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=1 3: cd\0A feof=1 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.msvcrt.fread.r+.clearerr	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.msvcrt.fread.r+.fseek_0_CUR	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.msvcrt.fread.a+.plain	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=1 3: cd\0A feof=1 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.msvcrt.fread.a+.clearerr	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.msvcrt.fread.a+.fseek_0_CUR	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.msvcrt.fgetc.r.plain	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=1 99 feof=1 100 feof=1 | appended again: 10 feof=1
+q1440.grow.msvcrt.fgetc.r.clearerr	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.msvcrt.fgetc.r.fseek_0_CUR	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.msvcrt.fgetc.rb.plain	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=1 99 feof=1 100 feof=1 | appended again: 10 feof=1
+q1440.grow.msvcrt.fgetc.rb.clearerr	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.msvcrt.fgetc.rb.fseek_0_CUR	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.msvcrt.fgetc.r+.plain	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=1 99 feof=1 100 feof=1 | appended again: 10 feof=1
+q1440.grow.msvcrt.fgetc.r+.clearerr	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.msvcrt.fgetc.r+.fseek_0_CUR	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.msvcrt.fgetc.a+.plain	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=1 99 feof=1 100 feof=1 | appended again: 10 feof=1
+q1440.grow.msvcrt.fgetc.a+.clearerr	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.msvcrt.fgetc.a+.fseek_0_CUR	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.msvcrt.fgetws.r.plain	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=1 3:c feof=1 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.msvcrt.fgetws.r.clearerr	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=0 3:c feof=0 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.msvcrt.fgetws.r.fseek_0_CUR	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=0 3:c feof=0 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.msvcrt.fgetws.rb.plain	OK	0x00000000	-	 1:a feof=1 NULL feof=1 | appended: feof=1 1:c feof=1 NULL feof=1 | appended again: 1:e feof=1
+q1440.grow.msvcrt.fgetws.rb.clearerr	OK	0x00000000	-	 1:a feof=1 NULL feof=1 | appended: feof=0 1:c feof=1 NULL feof=1 | appended again: 1:e feof=1
+q1440.grow.msvcrt.fgetws.rb.fseek_0_CUR	OK	0x00000000	-	 1:a feof=1 NULL feof=1 | appended: feof=0 1:c feof=1 NULL feof=1 | appended again: 1:e feof=1
+q1440.grow.msvcrt.fgetws.r+.plain	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=1 3:c feof=1 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.msvcrt.fgetws.r+.clearerr	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=0 3:c feof=0 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.msvcrt.fgetws.r+.fseek_0_CUR	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=0 3:c feof=0 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.msvcrt.fgetws.a+.plain	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=1 3:c feof=1 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.msvcrt.fgetws.a+.clearerr	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=0 3:c feof=0 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.msvcrt.fgetws.a+.fseek_0_CUR	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=0 3:c feof=0 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.msvcrt._read.text	OK	0x00000000	-	 eof=0 read=3: ab\0A eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.msvcrt._read.text.Ctrl-Z_at_the_end	OK	0x00000000	-	 eof=0 read=2: ab eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.msvcrt._read.text.asked_for_more_than_there_is	OK	0x00000000	-	 eof=0 read=3: ab\0A eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.msvcrt._read.binary	OK	0x00000000	-	 eof=0 read=3: ab\0A eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.msvcrt._read.binary.Ctrl-Z_at_the_end	OK	0x00000000	-	 eof=0 read=3: ab\1A eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.msvcrt._read.binary.asked_for_more_than_there_is	OK	0x00000000	-	 eof=0 read=3: ab\0A eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.msvcrt._read.text_read_write	OK	0x00000000	-	 eof=0 read=3: ab\0A eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.msvcrt._read.text_read_write.Ctrl-Z_at_the_end	OK	0x00000000	-	 eof=0 read=2: ab eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.msvcrt._read.text_read_write.asked_for_more_than_there_is	OK	0x00000000	-	 eof=0 read=3: ab\0A eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.ucrtbase.fgets.r.plain	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=1 cd\0A feof=1 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.ucrtbase.fgets.r.clearerr	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.ucrtbase.fgets.r.fseek_0_CUR	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.ucrtbase.fgets.rb.plain	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=1 cd\0A feof=1 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.ucrtbase.fgets.rb.clearerr	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.ucrtbase.fgets.rb.fseek_0_CUR	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.ucrtbase.fgets.r+.plain	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=1 cd\0A feof=1 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.ucrtbase.fgets.r+.clearerr	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.ucrtbase.fgets.r+.fseek_0_CUR	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.ucrtbase.fgets.a+.plain	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=1 cd\0A feof=1 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.ucrtbase.fgets.a+.clearerr	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.ucrtbase.fgets.a+.fseek_0_CUR	OK	0x00000000	-	 ab\0A feof=0 NULL feof=1 | appended: feof=0 cd\0A feof=0 NULL feof=1 | appended again: ef\0A feof=1
+q1440.grow.ucrtbase.fread.r.plain	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=1 3: cd\0A feof=1 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.ucrtbase.fread.r.clearerr	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.ucrtbase.fread.r.fseek_0_CUR	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.ucrtbase.fread.rb.plain	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=1 3: cd\0A feof=1 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.ucrtbase.fread.rb.clearerr	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.ucrtbase.fread.rb.fseek_0_CUR	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.ucrtbase.fread.r+.plain	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=1 3: cd\0A feof=1 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.ucrtbase.fread.r+.clearerr	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.ucrtbase.fread.r+.fseek_0_CUR	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.ucrtbase.fread.a+.plain	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=1 3: cd\0A feof=1 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.ucrtbase.fread.a+.clearerr	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.ucrtbase.fread.a+.fseek_0_CUR	OK	0x00000000	-	 3: ab\0A feof=0 0:  feof=1 | appended: feof=0 3: cd\0A feof=0 0:  feof=1 | appended again: 3: ef\0A feof=1
+q1440.grow.ucrtbase.fgetc.r.plain	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=1 99 feof=1 100 feof=1 | appended again: 10 feof=1
+q1440.grow.ucrtbase.fgetc.r.clearerr	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.ucrtbase.fgetc.r.fseek_0_CUR	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.ucrtbase.fgetc.rb.plain	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=1 99 feof=1 100 feof=1 | appended again: 10 feof=1
+q1440.grow.ucrtbase.fgetc.rb.clearerr	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.ucrtbase.fgetc.rb.fseek_0_CUR	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.ucrtbase.fgetc.r+.plain	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=1 99 feof=1 100 feof=1 | appended again: 10 feof=1
+q1440.grow.ucrtbase.fgetc.r+.clearerr	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.ucrtbase.fgetc.r+.fseek_0_CUR	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.ucrtbase.fgetc.a+.plain	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=1 99 feof=1 100 feof=1 | appended again: 10 feof=1
+q1440.grow.ucrtbase.fgetc.a+.clearerr	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.ucrtbase.fgetc.a+.fseek_0_CUR	OK	0x00000000	-	 97 feof=0 98 feof=0 10 feof=0 -1 feof=1 | appended: feof=0 99 feof=0 100 feof=0 | appended again: 10 feof=0
+q1440.grow.ucrtbase.fgetws.r.plain	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=1 3:c feof=1 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.ucrtbase.fgetws.r.clearerr	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=0 3:c feof=0 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.ucrtbase.fgetws.r.fseek_0_CUR	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=0 3:c feof=0 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.ucrtbase.fgetws.rb.plain	OK	0x00000000	-	 1:a feof=1 NULL feof=1 | appended: feof=1 1:c feof=1 NULL feof=1 | appended again: 1:e feof=1
+q1440.grow.ucrtbase.fgetws.rb.clearerr	OK	0x00000000	-	 1:a feof=1 NULL feof=1 | appended: feof=0 1:c feof=1 NULL feof=1 | appended again: 1:e feof=1
+q1440.grow.ucrtbase.fgetws.rb.fseek_0_CUR	OK	0x00000000	-	 1:a feof=1 NULL feof=1 | appended: feof=0 1:c feof=1 NULL feof=1 | appended again: 1:e feof=1
+q1440.grow.ucrtbase.fgetws.r+.plain	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=1 3:c feof=1 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.ucrtbase.fgetws.r+.clearerr	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=0 3:c feof=0 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.ucrtbase.fgetws.r+.fseek_0_CUR	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=0 3:c feof=0 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.ucrtbase.fgetws.a+.plain	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=1 3:c feof=1 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.ucrtbase.fgetws.a+.clearerr	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=0 3:c feof=0 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.ucrtbase.fgetws.a+.fseek_0_CUR	OK	0x00000000	-	 3:a feof=0 NULL feof=1 | appended: feof=0 3:c feof=0 NULL feof=1 | appended again: 3:e feof=1
+q1440.grow.ucrtbase._read.text	OK	0x00000000	-	 eof=0 read=3: ab\0A eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.ucrtbase._read.text.Ctrl-Z_at_the_end	OK	0x00000000	-	 eof=0 read=2: ab eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.ucrtbase._read.text.asked_for_more_than_there_is	OK	0x00000000	-	 eof=0 read=3: ab\0A eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.ucrtbase._read.binary	OK	0x00000000	-	 eof=0 read=3: ab\0A eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.ucrtbase._read.binary.Ctrl-Z_at_the_end	OK	0x00000000	-	 eof=0 read=3: ab\1A eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.ucrtbase._read.binary.asked_for_more_than_there_is	OK	0x00000000	-	 eof=0 read=3: ab\0A eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.ucrtbase._read.text_read_write	OK	0x00000000	-	 eof=0 read=3: ab\0A eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.ucrtbase._read.text_read_write.Ctrl-Z_at_the_end	OK	0x00000000	-	 eof=0 read=2: ab eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.ucrtbase._read.text_read_write.asked_for_more_than_there_is	OK	0x00000000	-	 eof=0 read=3: ab\0A eof=1 read=0:  | appended: eof=0 read=3: cd\0A eof=1 read=0:  | appended: eof=0 read=3: ef\0A
+q1440.grow.end	INFO	-	-	starts=1
+q1440.state.msvcrt.setlocale	OK	0x00000000	-	set: German_Germany.1252; other: C atof(1,5) own=1.5 other=1 toupper(E4) own=C4 other=E4 decimal point own=, other=.
+q1440.state.msvcrt.rand	OK	0x00000000	-	own after srand(1): 41 18467, other after srand(99): 361
+q1440.state.msvcrt.strtok	OK	0x00000000	-	own=a EXC C0000005
+q1440.state.msvcrt.errno	OK	0x00000000	-	own=11 other=12 same address=0
+q1440.state.msvcrt._set_fmode	OK	0x00000000	-	 own=8000 other=4000
+q1440.state.msvcrt.signal	OK	0x00000000	-	own before=SIG_DFL, other before=SIG_DFL
+q1440.state.msvcrt._umask	OK	0x00000000	-	other=0
+q1440.state.msvcrt._putenv	OK	0x00000000	-	other=NULL own=5 process=5
+q1440.state.msvcrt.descriptor	CRASH:C0000409	-	-	-
+q1440.state.msvcrt.next	OK	0x00000000	-	-
+q1440.state.ucrtbase.setlocale	OK	0x00000000	-	set: German_Germany.1252; other: C atof(1,5) own=1.5 other=1 toupper(E4) own=C4 other=E4 decimal point own=, other=.
+q1440.state.ucrtbase.rand	OK	0x00000000	-	own after srand(1): 41 18467, other after srand(99): 361
+q1440.state.ucrtbase.strtok	OK	0x00000000	-	own=a EXC C0000005
+q1440.state.ucrtbase.errno	OK	0x00000000	-	own=11 other=12 same address=0
+q1440.state.ucrtbase._set_fmode	OK	0x00000000	-	 own=8000 other=0 variable of the other=0
+q1440.state.ucrtbase.signal	OK	0x00000000	-	own before=SIG_DFL, other before=SIG_DFL
+q1440.state.ucrtbase._umask	OK	0x00000000	-	other=0
+q1440.state.ucrtbase._putenv	OK	0x00000000	-	other=NULL own=5 process=5
+q1440.state.ucrtbase.descriptor	OK	0x00000000	-	own=3 other knows it=0
+q1440.state.ucrtbase.next	OK	0x00000000	-	-
+q1440.state.end	INFO	-	-	starts=4
+q1440.calls.msvcrt._wcsicmp(C4,E4).locale_C	OK	0x00000000	-	-32 errno=77 handler=0
+q1440.calls.msvcrt._wcsnicmp(C4,E4).locale_C	OK	0x00000000	-	-32 errno=77 handler=0
+q1440.calls.msvcrt._wcsicmp_l(C4,E4,German).locale_C	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.msvcrt._wcsnicmp_l(C4,E4,German).locale_C	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.msvcrt._wcsicmp(0416,0436).locale_C	OK	0x00000000	-	-32 errno=77 handler=0
+q1440.calls.msvcrt._stricmp(C4,E4).locale_C	OK	0x00000000	-	-1 errno=77 handler=0
+q1440.calls.msvcrt._stricmp_l(C4,E4,German).locale_C	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.msvcrt.towupper(E4).locale_C	OK	0x00000000	-	228 errno=77 handler=0
+q1440.calls.msvcrt.towupper(0436).locale_C	OK	0x00000000	-	1078 errno=77 handler=0
+q1440.calls.msvcrt.iswalpha(E4).locale_C	OK	0x00000000	-	1 errno=77 handler=0
+q1440.calls.msvcrt.toupper(E4).locale_C	OK	0x00000000	-	228 errno=77 handler=0
+q1440.calls.msvcrt._wcsicmp(C4,E4).locale_German	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.msvcrt._wcsnicmp(C4,E4).locale_German	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.msvcrt._wcsicmp_l(C4,E4,German).locale_German	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.msvcrt._wcsnicmp_l(C4,E4,German).locale_German	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.msvcrt._wcsicmp(0416,0436).locale_German	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.msvcrt._stricmp(C4,E4).locale_German	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.msvcrt._stricmp_l(C4,E4,German).locale_German	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.msvcrt.towupper(E4).locale_German	OK	0x00000000	-	196 errno=77 handler=0
+q1440.calls.msvcrt.towupper(0436).locale_German	OK	0x00000000	-	1046 errno=77 handler=0
+q1440.calls.msvcrt.iswalpha(E4).locale_German	OK	0x00000000	-	1 errno=77 handler=0
+q1440.calls.msvcrt.toupper(E4).locale_German	OK	0x00000000	-	196 errno=77 handler=0
+q1440.calls.msvcrt.signal.01_(15,h)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.msvcrt.signal.02_(15,2)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.msvcrt.signal.03_(15,2.again)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.msvcrt.signal.04_(15,3)	OK	0x00000000	-	SIG_ERR errno=77 handler=0
+q1440.calls.msvcrt.signal.05_(15,4)	OK	0x00000000	-	SIG_ERR errno=77 handler=0
+q1440.calls.msvcrt.signal.06_(15,2.after_3_and_4)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.msvcrt.signal.07_(15,5)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.msvcrt.signal.08_(15,0)	OK	0x00000000	-	a number errno=77 handler=0
+q1440.calls.msvcrt.signal.09_(3,h)	OK	0x00000000	-	SIG_ERR errno=77 handler=0
+q1440.calls.msvcrt.signal.10_(22,h)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.msvcrt.signal.11_(6,0)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.msvcrt.signal.12_(22,0)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.msvcrt.signal.13_(6,h)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.msvcrt.signal.14_(22,0.after_6,h)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.msvcrt.signal.15_(8,h)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.msvcrt.signal.16_(8,2)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.msvcrt.signal.17_(8,0)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.msvcrt.signal.18_(11,h)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.msvcrt.signal.19_(11,3)	OK	0x00000000	-	SIG_ERR errno=77 handler=0
+q1440.calls.msvcrt.signal.20_(11,0)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.msvcrt.signal.21_(2,h)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.msvcrt.signal.22_(2,4)	OK	0x00000000	-	SIG_ERR errno=77 handler=0
+q1440.calls.msvcrt.signal.23_(2,0)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.msvcrt.signal.24_(21,h)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.msvcrt.signal.25_(21,2)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.msvcrt.signal.26_(21,0)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.msvcrt.signal.27_(0,h)	OK	0x00000000	-	SIG_ERR errno=77 handler=0
+q1440.calls.msvcrt.raise(99)	OK	0x00000000	-	-1 errno=22 handler=0
+q1440.calls.msvcrt.raise(15).ignored	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.msvcrt._commit.read_only	OK	0x00000000	-	-1 errno=9 handler=0
+q1440.calls.msvcrt._commit.writable	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.msvcrt._commit.bad	OK	0x00000000	-	-1 errno=9 handler=0
+q1440.calls.msvcrt._open.folder	OK	0x00000000	-	plain=0 errno=13 _O_OBTAIN_DIR=0 errno=13 handler=0
+q1440.calls.msvcrt.wcstombs..utf8.20AC.n_2	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=1 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..utf8.20AC.n_3	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=1 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..utf8.20AC.n_9	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=1 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..utf8.61_20AC.n_2	OK	0x00000000	-	locale=0 -1 [615555555555] errno 42 length only=2 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..utf8.61_20AC.n_3	OK	0x00000000	-	locale=0 -1 [615555555555] errno 42 length only=2 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..utf8.D800.n_9	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=1 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..utf8.DC00_61.n_9	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=2 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..utf8.D83D_DE00.n_3	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=2 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..utf8.D83D_DE00.n_4	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=2 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..utf8.D83D_DE00.n_9	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=2 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..utf8.0416.n_9	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=1 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs.German_Germany.65001.20AC.n_2	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=1 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs.German_Germany.65001.20AC.n_3	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=1 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs.German_Germany.65001.20AC.n_9	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=1 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs.German_Germany.65001.61_20AC.n_2	OK	0x00000000	-	locale=0 -1 [615555555555] errno 42 length only=2 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs.German_Germany.65001.61_20AC.n_3	OK	0x00000000	-	locale=0 -1 [615555555555] errno 42 length only=2 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs.German_Germany.65001.D800.n_9	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=1 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs.German_Germany.65001.DC00_61.n_9	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=2 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs.German_Germany.65001.D83D_DE00.n_3	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=2 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs.German_Germany.65001.D83D_DE00.n_4	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=2 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs.German_Germany.65001.D83D_DE00.n_9	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=2 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs.German_Germany.65001.0416.n_9	OK	0x00000000	-	locale=0 -1 [555555555555] errno 42 length only=1 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..1252.20AC.n_2	OK	0x00000000	-	locale=1 1 [800055555555] errno 77 length only=1 errno=77 handler=0
+q1440.calls.msvcrt.wcstombs..1252.20AC.n_3	OK	0x00000000	-	locale=1 1 [800055555555] errno 77 length only=1 errno=77 handler=0
+q1440.calls.msvcrt.wcstombs..1252.20AC.n_9	OK	0x00000000	-	locale=1 1 [800055555555] errno 77 length only=1 errno=77 handler=0
+q1440.calls.msvcrt.wcstombs..1252.61_20AC.n_2	OK	0x00000000	-	locale=1 2 [618055555555] errno 77 length only=2 errno=77 handler=0
+q1440.calls.msvcrt.wcstombs..1252.61_20AC.n_3	OK	0x00000000	-	locale=1 2 [618000555555] errno 77 length only=2 errno=77 handler=0
+q1440.calls.msvcrt.wcstombs..1252.D800.n_9	OK	0x00000000	-	locale=1 -1 [3F0055555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..1252.DC00_61.n_9	OK	0x00000000	-	locale=1 -1 [3F6100555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..1252.D83D_DE00.n_3	OK	0x00000000	-	locale=1 -1 [3F3F00555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..1252.D83D_DE00.n_4	OK	0x00000000	-	locale=1 -1 [3F3F00555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..1252.D83D_DE00.n_9	OK	0x00000000	-	locale=1 -1 [3F3F00555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.msvcrt.wcstombs..1252.0416.n_9	OK	0x00000000	-	locale=1 -1 [3F0055555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.msvcrt.mb.1251._mbsicmp(C0,E0)	OK	0x00000000	-	_setmbcp=0 _mbsicmp=-1 _ismbcupper(C0)=1 _ismbclower(E0)=1 errno=77 handler=0
+q1440.calls.msvcrt.mb.1250.upper_of_80_to_FF	OK	0x00000000	-	_setmbcp=0 9A>8A 9C>8C 9D>8D 9E>8E 9F>8F B3>A3 B9>A5 BA>AA BE>BC BF>AF E0>C0 E1>C1 E2>C2 E3>C3 E4>C4 E5>C5 E6>C6 E7>C7 E8>C8 E9>C9 EA>CA EB>CB EC>CC ED>CD EE>CE EF>CF F0>D0 F1>D1 F2>D2 F3>D3 F4>D4 F5>D5 F6>D6 F8>D8 F9>D9 FA>DA FB>DB FC>DC FD>DD FE>DE changed=40 errno=77 handler=0
+q1440.calls.msvcrt.mb.1251.upper_of_80_to_FF	OK	0x00000000	-	_setmbcp=0 83>81 90>80 9A>8A 9C>8C 9D>8D 9E>8E 9F>8F A2>A1 B3>B2 B4>A5 B8>A8 BA>AA BC>A3 BE>BD BF>AF E0>C0 E1>C1 E2>C2 E3>C3 E4>C4 E5>C5 E6>C6 E7>C7 E8>C8 E9>C9 EA>CA EB>CB EC>CC ED>CD EE>CE EF>CF F0>D0 F1>D1 F2>D2 F3>D3 F4>D4 F5>D5 F6>D6 F7>D7 F8>D8 F9>D9 FA>DA FB>DB FC>DC FD>DD FE>DE FF>DF changed=47 errno=77 handler=0
+q1440.calls.msvcrt.mb.1252.upper_of_80_to_FF	OK	0x00000000	-	_setmbcp=0 9A>8A 9C>8C 9E>8E E0>C0 E1>C1 E2>C2 E3>C3 E4>C4 E5>C5 E6>C6 E7>C7 E8>C8 E9>C9 EA>CA EB>CB EC>CC ED>CD EE>CE EF>CF F0>D0 F1>D1 F2>D2 F3>D3 F4>D4 F5>D5 F6>D6 F8>D8 F9>D9 FA>DA FB>DB FC>DC FD>DD FE>DE FF>9F changed=34 errno=77 handler=0
+q1440.calls.msvcrt.mb.1253.upper_of_80_to_FF	OK	0x00000000	-	_setmbcp=0 DC>A2 DD>B8 DE>B9 DF>BA E1>C1 E2>C2 E3>C3 E4>C4 E5>C5 E6>C6 E7>C7 E8>C8 E9>C9 EA>CA EB>CB EC>CC ED>CD EE>CE EF>CF F0>D0 F1>D1 F3>D3 F4>D4 F5>D5 F6>D6 F7>D7 F8>D8 F9>D9 FA>DA FB>DB FC>BC FD>BE FE>BF changed=33 errno=77 handler=0
+q1440.calls.msvcrt.mb.1254.upper_of_80_to_FF	OK	0x00000000	-	_setmbcp=0 9A>8A 9C>8C E0>C0 E1>C1 E2>C2 E3>C3 E4>C4 E5>C5 E6>C6 E7>C7 E8>C8 E9>C9 EA>CA EB>CB EC>CC ED>CD EE>CE EF>CF F0>D0 F1>D1 F2>D2 F3>D3 F4>D4 F5>D5 F6>D6 F8>D8 F9>D9 FA>DA FB>DB FC>DC FE>DE FF>9F changed=32 errno=77 handler=0
+q1440.calls.msvcrt.mb.1257.upper_of_80_to_FF	OK	0x00000000	-	_setmbcp=0 B8>A8 BA>AA BF>AF E0>C0 E1>C1 E2>C2 E3>C3 E4>C4 E5>C5 E6>C6 E7>C7 E8>C8 E9>C9 EA>CA EB>CB EC>CC ED>CD EE>CE EF>CF F0>D0 F1>D1 F2>D2 F3>D3 F4>D4 F5>D5 F6>D6 F8>D8 F9>D9 FA>DA FB>DB FC>DC FD>DD FE>DE changed=33 errno=77 handler=0
+q1440.calls.msvcrt.mb.28591.upper_of_80_to_FF	OK	0x00000000	-	_setmbcp=0 E0>C0 E1>C1 E2>C2 E3>C3 E4>C4 E5>C5 E6>C6 E7>C7 E8>C8 E9>C9 EA>CA EB>CB EC>CC ED>CD EE>CE EF>CF F0>D0 F1>D1 F2>D2 F3>D3 F4>D4 F5>D5 F6>D6 F8>D8 F9>D9 FA>DA FB>DB FC>DC FD>DD FE>DE FF>59 changed=31 errno=77 handler=0
+q1440.calls.msvcrt.mb._ismbblead_l(81,.932)	OK	0x00000000	-	locale=1 own=0 with the locale=1 _mbslen_l=1 errno=0 handler=0
+q1440.calls.msvcrt.mb._setmbcp(-4).after_.932	OK	0x00000000	-	locale=1 before=0 _setmbcp(-4)=0 after=932 after setlocale C=932 _setmbcp(-4)=0 after=0 errno=77 handler=0
+q1440.calls.msvcrt.mb._mbscoll.German	OK	0x00000000	-	E4,b=-1 _mbsicoll(C4,E4)=0 errno=0 handler=0
+q1440.calls.ucrtbase._wcsicmp(C4,E4).locale_C	OK	0x00000000	-	-32 errno=77 handler=0
+q1440.calls.ucrtbase._wcsnicmp(C4,E4).locale_C	OK	0x00000000	-	-32 errno=77 handler=0
+q1440.calls.ucrtbase._wcsicmp_l(C4,E4,German).locale_C	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.ucrtbase._wcsnicmp_l(C4,E4,German).locale_C	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.ucrtbase._wcsicmp(0416,0436).locale_C	OK	0x00000000	-	-32 errno=77 handler=0
+q1440.calls.ucrtbase._stricmp(C4,E4).locale_C	OK	0x00000000	-	-32 errno=77 handler=0
+q1440.calls.ucrtbase._stricmp_l(C4,E4,German).locale_C	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.ucrtbase.towupper(E4).locale_C	OK	0x00000000	-	228 errno=77 handler=0
+q1440.calls.ucrtbase.towupper(0436).locale_C	OK	0x00000000	-	1078 errno=77 handler=0
+q1440.calls.ucrtbase.iswalpha(E4).locale_C	OK	0x00000000	-	1 errno=77 handler=0
+q1440.calls.ucrtbase.toupper(E4).locale_C	OK	0x00000000	-	228 errno=77 handler=0
+q1440.calls.ucrtbase._wcsicmp(C4,E4).locale_German	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.ucrtbase._wcsnicmp(C4,E4).locale_German	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.ucrtbase._wcsicmp_l(C4,E4,German).locale_German	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.ucrtbase._wcsnicmp_l(C4,E4,German).locale_German	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.ucrtbase._wcsicmp(0416,0436).locale_German	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.ucrtbase._stricmp(C4,E4).locale_German	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.ucrtbase._stricmp_l(C4,E4,German).locale_German	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.ucrtbase.towupper(E4).locale_German	OK	0x00000000	-	196 errno=77 handler=0
+q1440.calls.ucrtbase.towupper(0436).locale_German	OK	0x00000000	-	1046 errno=77 handler=0
+q1440.calls.ucrtbase.iswalpha(E4).locale_German	OK	0x00000000	-	1 errno=77 handler=0
+q1440.calls.ucrtbase.toupper(E4).locale_German	OK	0x00000000	-	196 errno=77 handler=0
+q1440.calls.ucrtbase.signal.01_(15,h)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.ucrtbase.signal.02_(15,2)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.ucrtbase.signal.03_(15,2.again)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.ucrtbase.signal.04_(15,3)	OK	0x00000000	-	SIG_ERR errno=22 handler=0
+q1440.calls.ucrtbase.signal.05_(15,4)	OK	0x00000000	-	SIG_ERR errno=22 handler=0
+q1440.calls.ucrtbase.signal.06_(15,2.after_3_and_4)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.ucrtbase.signal.07_(15,5)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.ucrtbase.signal.08_(15,0)	OK	0x00000000	-	a number errno=77 handler=0
+q1440.calls.ucrtbase.signal.09_(3,h)	OK	0x00000000	-	SIG_ERR errno=77 handler=0
+q1440.calls.ucrtbase.signal.10_(22,h)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.ucrtbase.signal.11_(6,0)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.ucrtbase.signal.12_(22,0)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.ucrtbase.signal.13_(6,h)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.ucrtbase.signal.14_(22,0.after_6,h)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.ucrtbase.signal.15_(8,h)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.ucrtbase.signal.16_(8,2)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.ucrtbase.signal.17_(8,0)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.ucrtbase.signal.18_(11,h)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.ucrtbase.signal.19_(11,3)	OK	0x00000000	-	SIG_ERR errno=22 handler=0
+q1440.calls.ucrtbase.signal.20_(11,0)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.ucrtbase.signal.21_(2,h)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.ucrtbase.signal.22_(2,4)	OK	0x00000000	-	SIG_ERR errno=22 handler=0
+q1440.calls.ucrtbase.signal.23_(2,0)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.ucrtbase.signal.24_(21,h)	OK	0x00000000	-	SIG_DFL errno=77 handler=0
+q1440.calls.ucrtbase.signal.25_(21,2)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.ucrtbase.signal.26_(21,0)	OK	0x00000000	-	my handler errno=77 handler=0
+q1440.calls.ucrtbase.signal.27_(0,h)	OK	0x00000000	-	SIG_ERR errno=22 handler=0
+q1440.calls.ucrtbase.raise(99)	OK	0x00000000	-	-1 errno=22 handler=1
+q1440.calls.ucrtbase.raise(15).ignored	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.ucrtbase._commit.read_only	OK	0x00000000	-	-1 errno=9 handler=0
+q1440.calls.ucrtbase._commit.writable	OK	0x00000000	-	0 errno=77 handler=0
+q1440.calls.ucrtbase._commit.bad	OK	0x00000000	-	-1 errno=9 handler=1
+q1440.calls.ucrtbase._open.folder	OK	0x00000000	-	plain=0 errno=13 _O_OBTAIN_DIR=1 errno=13 handler=0
+q1440.calls.ucrtbase.strtoimax(0b101)	OK	0x00000000	-	0 end=1 errno=77 handler=0
+q1440.calls.ucrtbase.strtoumax(12)	OK	0x00000000	-	12 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs..utf8.20AC.n_2	OK	0x00000000	-	locale=1 0 [555555555555] errno 77 length only=3 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs..utf8.20AC.n_3	OK	0x00000000	-	locale=1 3 [E282AC555555] errno 77 length only=3 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs..utf8.20AC.n_9	OK	0x00000000	-	locale=1 3 [E282AC005555] errno 77 length only=3 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs..utf8.61_20AC.n_2	OK	0x00000000	-	locale=1 1 [615555555555] errno 77 length only=4 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs..utf8.61_20AC.n_3	OK	0x00000000	-	locale=1 1 [615555555555] errno 77 length only=4 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs..utf8.D800.n_9	OK	0x00000000	-	locale=1 -1 [555555555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.ucrtbase.wcstombs..utf8.DC00_61.n_9	OK	0x00000000	-	locale=1 -1 [555555555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.ucrtbase.wcstombs..utf8.D83D_DE00.n_3	OK	0x00000000	-	locale=1 0 [555555555555] errno 77 length only=4 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs..utf8.D83D_DE00.n_4	OK	0x00000000	-	locale=1 4 [F09F98805555] errno 77 length only=4 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs..utf8.D83D_DE00.n_9	OK	0x00000000	-	locale=1 4 [F09F98800055] errno 77 length only=4 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs..utf8.0416.n_9	OK	0x00000000	-	locale=1 2 [D09600555555] errno 77 length only=2 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs.German_Germany.65001.20AC.n_2	OK	0x00000000	-	locale=1 0 [555555555555] errno 77 length only=3 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs.German_Germany.65001.20AC.n_3	OK	0x00000000	-	locale=1 3 [E282AC555555] errno 77 length only=3 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs.German_Germany.65001.20AC.n_9	OK	0x00000000	-	locale=1 3 [E282AC005555] errno 77 length only=3 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs.German_Germany.65001.61_20AC.n_2	OK	0x00000000	-	locale=1 1 [615555555555] errno 77 length only=4 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs.German_Germany.65001.61_20AC.n_3	OK	0x00000000	-	locale=1 1 [615555555555] errno 77 length only=4 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs.German_Germany.65001.D800.n_9	OK	0x00000000	-	locale=1 -1 [555555555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.ucrtbase.wcstombs.German_Germany.65001.DC00_61.n_9	OK	0x00000000	-	locale=1 -1 [555555555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.ucrtbase.wcstombs.German_Germany.65001.D83D_DE00.n_3	OK	0x00000000	-	locale=1 0 [555555555555] errno 77 length only=4 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs.German_Germany.65001.D83D_DE00.n_4	OK	0x00000000	-	locale=1 4 [F09F98805555] errno 77 length only=4 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs.German_Germany.65001.D83D_DE00.n_9	OK	0x00000000	-	locale=1 4 [F09F98800055] errno 77 length only=4 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs.German_Germany.65001.0416.n_9	OK	0x00000000	-	locale=1 2 [D09600555555] errno 77 length only=2 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs..1252.20AC.n_2	OK	0x00000000	-	locale=1 1 [800055555555] errno 77 length only=1 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs..1252.20AC.n_3	OK	0x00000000	-	locale=1 1 [800055555555] errno 77 length only=1 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs..1252.20AC.n_9	OK	0x00000000	-	locale=1 1 [800055555555] errno 77 length only=1 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs..1252.61_20AC.n_2	OK	0x00000000	-	locale=1 2 [618055555555] errno 77 length only=2 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs..1252.61_20AC.n_3	OK	0x00000000	-	locale=1 2 [618000555555] errno 77 length only=2 errno=77 handler=0
+q1440.calls.ucrtbase.wcstombs..1252.D800.n_9	OK	0x00000000	-	locale=1 -1 [3F0055555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.ucrtbase.wcstombs..1252.DC00_61.n_9	OK	0x00000000	-	locale=1 -1 [3F6100555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.ucrtbase.wcstombs..1252.D83D_DE00.n_3	OK	0x00000000	-	locale=1 -1 [3F3F00555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.ucrtbase.wcstombs..1252.D83D_DE00.n_4	OK	0x00000000	-	locale=1 -1 [3F3F00555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.ucrtbase.wcstombs..1252.D83D_DE00.n_9	OK	0x00000000	-	locale=1 -1 [3F3F00555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.ucrtbase.wcstombs..1252.0416.n_9	OK	0x00000000	-	locale=1 -1 [3F0055555555] errno 42 length only=-1 errno=42 handler=0
+q1440.calls.ucrtbase.mb.1251._mbsicmp(C0,E0)	OK	0x00000000	-	_setmbcp=0 _mbsicmp=-32 _ismbcupper(C0)=1 _ismbclower(E0)=1 errno=77 handler=0
+q1440.calls.ucrtbase.mb.1250.upper_of_80_to_FF	OK	0x00000000	-	_setmbcp=0 9A>8A 9C>8C 9D>8D 9E>8E 9F>8F B3>A3 B9>A5 BA>AA BE>BC BF>AF E0>C0 E1>C1 E2>C2 E3>C3 E4>C4 E5>C5 E6>C6 E7>C7 E8>C8 E9>C9 EA>CA EB>CB EC>CC ED>CD EE>CE EF>CF F0>D0 F1>D1 F2>D2 F3>D3 F4>D4 F5>D5 F6>D6 F8>D8 F9>D9 FA>DA FB>DB FC>DC FD>DD FE>DE changed=40 errno=77 handler=0
+q1440.calls.ucrtbase.mb.1251.upper_of_80_to_FF	OK	0x00000000	-	_setmbcp=0 83>81 90>80 9A>8A 9C>8C 9D>8D 9E>8E 9F>8F A2>A1 B3>B2 B4>A5 B8>A8 BA>AA BC>A3 BE>BD BF>AF E0>C0 E1>C1 E2>C2 E3>C3 E4>C4 E5>C5 E6>C6 E7>C7 E8>C8 E9>C9 EA>CA EB>CB EC>CC ED>CD EE>CE EF>CF F0>D0 F1>D1 F2>D2 F3>D3 F4>D4 F5>D5 F6>D6 F7>D7 F8>D8 F9>D9 FA>DA FB>DB FC>DC FD>DD FE>DE FF>DF changed=47 errno=77 handler=0
+q1440.calls.ucrtbase.mb.1252.upper_of_80_to_FF	OK	0x00000000	-	_setmbcp=0 9A>8A 9C>8C 9E>8E E0>C0 E1>C1 E2>C2 E3>C3 E4>C4 E5>C5 E6>C6 E7>C7 E8>C8 E9>C9 EA>CA EB>CB EC>CC ED>CD EE>CE EF>CF F0>D0 F1>D1 F2>D2 F3>D3 F4>D4 F5>D5 F6>D6 F8>D8 F9>D9 FA>DA FB>DB FC>DC FD>DD FE>DE FF>9F changed=34 errno=77 handler=0
+q1440.calls.ucrtbase.mb.1253.upper_of_80_to_FF	OK	0x00000000	-	_setmbcp=0 DC>A2 DD>B8 DE>B9 DF>BA E1>C1 E2>C2 E3>C3 E4>C4 E5>C5 E6>C6 E7>C7 E8>C8 E9>C9 EA>CA EB>CB EC>CC ED>CD EE>CE EF>CF F0>D0 F1>D1 F3>D3 F4>D4 F5>D5 F6>D6 F7>D7 F8>D8 F9>D9 FA>DA FB>DB FC>BC FD>BE FE>BF changed=33 errno=77 handler=0
+q1440.calls.ucrtbase.mb.1254.upper_of_80_to_FF	OK	0x00000000	-	_setmbcp=0 9A>8A 9C>8C E0>C0 E1>C1 E2>C2 E3>C3 E4>C4 E5>C5 E6>C6 E7>C7 E8>C8 E9>C9 EA>CA EB>CB EC>CC ED>CD EE>CE EF>CF F0>D0 F1>D1 F2>D2 F3>D3 F4>D4 F5>D5 F6>D6 F8>D8 F9>D9 FA>DA FB>DB FC>DC FE>DE FF>9F changed=32 errno=77 handler=0
+q1440.calls.ucrtbase.mb.1257.upper_of_80_to_FF	OK	0x00000000	-	_setmbcp=0 B8>A8 BA>AA BF>AF E0>C0 E1>C1 E2>C2 E3>C3 E4>C4 E5>C5 E6>C6 E7>C7 E8>C8 E9>C9 EA>CA EB>CB EC>CC ED>CD EE>CE EF>CF F0>D0 F1>D1 F2>D2 F3>D3 F4>D4 F5>D5 F6>D6 F8>D8 F9>D9 FA>DA FB>DB FC>DC FD>DD FE>DE changed=33 errno=77 handler=0
+q1440.calls.ucrtbase.mb.28591.upper_of_80_to_FF	OK	0x00000000	-	_setmbcp=0 E0>C0 E1>C1 E2>C2 E3>C3 E4>C4 E5>C5 E6>C6 E7>C7 E8>C8 E9>C9 EA>CA EB>CB EC>CC ED>CD EE>CE EF>CF F0>D0 F1>D1 F2>D2 F3>D3 F4>D4 F5>D5 F6>D6 F8>D8 F9>D9 FA>DA FB>DB FC>DC FD>DD FE>DE FF>59 changed=31 errno=77 handler=0
+q1440.calls.ucrtbase.mb._ismbblead_l(81,.932)	OK	0x00000000	-	locale=1 own=0 with the locale=1 _mbslen_l=1 errno=77 handler=0
+q1440.calls.ucrtbase.mb._setmbcp(-4).after_.932	OK	0x00000000	-	locale=1 before=0 _setmbcp(-4)=0 after=932 after setlocale C=932 _setmbcp(-4)=0 after=0 errno=77 handler=0
+q1440.calls.ucrtbase.mb._mbscoll.German	OK	0x00000000	-	E4,b=-1 _mbsicoll(C4,E4)=0 errno=77 handler=0
+q1440.calls.end	INFO	-	-	starts=1
+q1440.exit.msvcrt.exit(3)_and_exit(7)	OK	0x00000000	-	 exit code=3 says=[A(second )A B()B ] stderr=[]
+q1440.exit.msvcrt.exit(3)_and__exit(7)	OK	0x00000000	-	 exit code=3 says=[A(second )A B()B ] stderr=[]
+q1440.exit.msvcrt.exit(3)_and_ExitProcess(7)	OK	0x00000000	-	 exit code=7 says=[A(second ] stderr=[]
+q1440.exit.msvcrt.exit(3)_and__cexit	OK	0x00000000	-	 exit code=3 says=[A(second )A B()B came back ] stderr=[]
+q1440.exit.msvcrt.exit(3).a_function_calls_exit(9)	OK	0x00000000	-	 exit code=9 says=[A(B(second )B ] stderr=[]
+q1440.exit.msvcrt.exit(3).a_function_calls__exit(9)	OK	0x00000000	-	 exit code=9 says=[A(] stderr=[]
+q1440.exit.msvcrt.main_thread_ended_and_exit(7)	OK	0x00000000	-	 exit code=7 says=[second A()A B()B ] stderr=[]
+q1440.exit.msvcrt.end_by_exit	OK	0x00000000	-	 exit code=3 says=[FLS-callback ] stderr=[]
+q1440.exit.msvcrt.end_by__exit	OK	0x00000000	-	 exit code=3 says=[FLS-callback ] stderr=[]
+q1440.exit.ucrtbase.exit(3)_and_exit(7)	OK	0x00000000	-	 exit code=3 says=[A(second )A B()B ] stderr=[]
+q1440.exit.ucrtbase.exit(3)_and__exit(7)	OK	0x00000000	-	 exit code=3 says=[A(second )A B()B ] stderr=[]
+q1440.exit.ucrtbase.exit(3)_and_ExitProcess(7)	OK	0x00000000	-	 exit code=7 says=[A(second ] stderr=[]
+q1440.exit.ucrtbase.exit(3)_and__cexit	OK	0x00000000	-	 exit code=3 says=[A(second )A B()B came back ] stderr=[]
+q1440.exit.ucrtbase.exit(3).a_function_calls_exit(9)	OK	0x00000000	-	 exit code=9 says=[A(B(second )B ] stderr=[]
+q1440.exit.ucrtbase.exit(3)_and_quick_exit(7)	OK	0x00000000	-	 exit code=3 says=[A(second )A B()B ] stderr=[]
+q1440.exit.ucrtbase.exit(3).a_function_calls__exit(9)	OK	0x00000000	-	 exit code=9 says=[A(] stderr=[]
+q1440.exit.ucrtbase.main_thread_ended_and_exit(7)	OK	0x00000000	-	 exit code=7 says=[second A()A B()B ] stderr=[]
+q1440.exit.ucrtbase.end_by_exit	OK	0x00000000	-	 exit code=3 says=[FLS-callback ] stderr=[]
+q1440.exit.ucrtbase.end_by__exit	OK	0x00000000	-	 exit code=3 says=[FLS-callback ] stderr=[]
+q1440.exit.ucrtbase.end_by_quick_exit	OK	0x00000000	-	 exit code=3 says=[FLS-callback ] stderr=[]
+q1440.exit.end	INFO	-	-	starts=1
+q1440.assert.msvcrt.app_type_0.handler	OK	0x00000000	-	 exit code=3 says=[handler(22) ] stderr=[Assertion failed: a == b, file f.c, line 1~~]
+q1440.assert.msvcrt.app_type_1_console.handler	OK	0x00000000	-	 exit code=3 says=[handler(22) ] stderr=[Assertion failed: a == b, file f.c, line 1~~]
+q1440.assert.msvcrt.app_type_2_gui.handler	OK	0x00000000	-	 exit code=3 says=[handler(22) ] stderr=[Assertion failed: a == b, file f.c, line 1~~]
+q1440.assert.msvcrt.error_mode_1_stderr.handler	OK	0x00000000	-	 exit code=3 says=[handler(22) ] stderr=[Assertion failed: a == b, file f.c, line 1~~]
+q1440.assert.msvcrt.error_mode_2_box.handler	OK	0x00000000	-	 BOX title=Microsoft Visual C++ Runtime Library <Button: &Abort> <Button: &Retry> <Button: &Ignore> <Static: Assertion failed!~~Program: ~File: f.c~Line: 1~~Expression: a == b~~For information on how your program can cause an assertion~failure, see the Visual C++ documentation on asserts~~(Press Retry to debug the application - JIT must be enabled)> exit code=3 says=[handler(22) ] stderr=[]
+q1440.assert.msvcrt.app_type_1_console.no_handler	OK	0x00000000	-	 exit code=3 says=[] stderr=[Assertion failed: a == b, file f.c, line 1~~]
+q1440.assert.msvcrt.app_type_2_gui.no_handler	OK	0x00000000	-	 exit code=3 says=[] stderr=[Assertion failed: a == b, file f.c, line 1~~]
+q1440.assert.msvcrt.abort.app_type_1	OK	0x00000000	-	 exit code=3 says=[] stderr=[]
+q1440.assert.msvcrt.abort.app_type_2	OK	0x00000000	-	 exit code=3 says=[] stderr=[]
+q1440.assert.msvcrt.app_type_not_set.handler	OK	0x00000000	-	 exit code=3 says=[handler(22) ] stderr=[Assertion failed: a == b, file f.c, line 1~~]
+q1440.assert.msvcrt.app_type_2_gui.handler.gui_program	OK	0x00000000	-	 BOX title=Microsoft Visual C++ Runtime Library <Button: &Abort> <Button: &Retry> <Button: &Ignore> <Static: Assertion failed!~~Program: ~File: f.c~Line: 1~~Expression: a == b~~For information on how your program can cause an assertion~failure, see the Visual C++ documentation on asserts~~(Press Retry to debug the application - JIT must be enabled)> exit code=3 says=[handler(22) ] stderr=[]
+q1440.assert.msvcrt.app_type_not_set.handler.gui_program	OK	0x00000000	-	 BOX title=Microsoft Visual C++ Runtime Library <Button: &Abort> <Button: &Retry> <Button: &Ignore> <Static: Assertion failed!~~Program: ~File: f.c~Line: 1~~Expression: a == b~~For information on how your program can cause an assertion~failure, see the Visual C++ documentation on asserts~~(Press Retry to debug the application - JIT must be enabled)> exit code=3 says=[handler(22) ] stderr=[]
+q1440.assert.ucrtbase.app_type_0.handler	OK	0x00000000	-	 BOX title=Microsoft Visual C++ Runtime Library <Button: &Abort> <Button: &Retry> <Button: &Ignore> <Static: Assertion failed!~~Program: ~File: f.c~Line: 1~~Expression: a == b~~For information on how your program can cause an assertion~failure, see the Visual C++ documentation on asserts~~(Press Retry to debug the application - JIT must be enabled)> exit code=3 says=[handler(22) ] stderr=[]
+q1440.assert.ucrtbase.app_type_1_console.handler	OK	0x00000000	-	 exit code=C0000409 says=[handler(22) ] stderr=[Assertion failed: a == b, file f.c, line 1~~]
+q1440.assert.ucrtbase.app_type_2_gui.handler	OK	0x00000000	-	 BOX title=Microsoft Visual C++ Runtime Library <Button: &Abort> <Button: &Retry> <Button: &Ignore> <Static: Assertion failed!~~Program: ~File: f.c~Line: 1~~Expression: a == b~~For information on how your program can cause an assertion~failure, see the Visual C++ documentation on asserts~~(Press Retry to debug the application - JIT must be enabled)> exit code=3 says=[handler(22) ] stderr=[]
+q1440.assert.ucrtbase.error_mode_1_stderr.handler	OK	0x00000000	-	 exit code=C0000409 says=[handler(22) ] stderr=[Assertion failed: a == b, file f.c, line 1~~]
+q1440.assert.ucrtbase.error_mode_2_box.handler	OK	0x00000000	-	 BOX title=Microsoft Visual C++ Runtime Library <Button: &Abort> <Button: &Retry> <Button: &Ignore> <Static: Assertion failed!~~Program: ~File: f.c~Line: 1~~Expression: a == b~~For information on how your program can cause an assertion~failure, see the Visual C++ documentation on asserts~~(Press Retry to debug the application - JIT must be enabled)> exit code=3 says=[handler(22) ] stderr=[]
+q1440.assert.ucrtbase.app_type_1_console.no_handler	OK	0x00000000	-	 exit code=C0000409 says=[] stderr=[Assertion failed: a == b, file f.c, line 1~~]
+q1440.assert.ucrtbase.app_type_2_gui.no_handler	OK	0x00000000	-	 BOX title=Microsoft Visual C++ Runtime Library <Button: &Abort> <Button: &Retry> <Button: &Ignore> <Static: Assertion failed!~~Program: ~File: f.c~Line: 1~~Expression: a == b~~For information on how your program can cause an assertion~failure, see the Visual C++ documentation on asserts~~(Press Retry to debug the application - JIT must be enabled)> exit code=3 says=[] stderr=[]
+q1440.assert.ucrtbase.abort.app_type_1	OK	0x00000000	-	 exit code=C0000409 says=[] stderr=[]
+q1440.assert.ucrtbase.abort.app_type_2	OK	0x00000000	-	 exit code=C0000409 says=[] stderr=[]
+q1440.assert.ucrtbase.app_type_not_set.handler	OK	0x00000000	-	 BOX title=Microsoft Visual C++ Runtime Library <Button: &Abort> <Button: &Retry> <Button: &Ignore> <Static: Assertion failed!~~Program: ~File: f.c~Line: 1~~Expression: a == b~~For information on how your program can cause an assertion~failure, see the Visual C++ documentation on asserts~~(Press Retry to debug the application - JIT must be enabled)> exit code=3 says=[handler(22) ] stderr=[]
+q1440.assert.ucrtbase.app_type_2_gui.handler.gui_program	OK	0x00000000	-	 BOX title=Microsoft Visual C++ Runtime Library <Button: &Abort> <Button: &Retry> <Button: &Ignore> <Static: Assertion failed!~~Program: ~1\AppData\Local\Temp\q1440_5276_216953\xgui.exe~File: f.c~Line: 1~~Expression: a == b~~For information on how your program can cause an assertion~failure, see the Visual C++ documentation on asserts~~(Press Retry to debug the application - JIT must be enabled)> exit code=3 says=[handler(22) ] stderr=[]
+q1440.assert.ucrtbase.app_type_not_set.handler.gui_program	OK	0x00000000	-	 BOX title=Microsoft Visual C++ Runtime Library <Button: &Abort> <Button: &Retry> <Button: &Ignore> <Static: Assertion failed!~~Program: ~1\AppData\Local\Temp\q1440_5276_216953\xgui.exe~File: f.c~Line: 1~~Expression: a == b~~For information on how your program can cause an assertion~failure, see the Visual C++ documentation on asserts~~(Press Retry to debug the application - JIT must be enabled)> exit code=3 says=[handler(22) ] stderr=[]
+q1440.assert.end	INFO	-	-	starts=1
+q1440.env.msvcrt.environ[0]_is_NULL	OK	0x00000000	-	 PATH=a long text PATH=NULL Q=NULL | _putenv_s=0 Q=6 PATH=NULL my table=0 first=Q=6 PATH of the process=1
+q1440.env.msvcrt.environ_is_another_table	OK	0x00000000	-	 PATH=a long text PATH=mine Q=5 | my table=1 first=PATH=mine PATH of the process=1
+q1440.env.msvcrt.environ_is_another_table.then__putenv_s	CRASH:C0000374	-	-	-
+q1440.env.msvcrt.environ_is_NULL	OK	0x00000000	-	 PATH=a long text PATH=NULL Q=NULL | _putenv_s=0 Q=6 PATH=NULL my table=0 first=Q=6 PATH of the process=1
+q1440.env.msvcrt._spawnve.without_SystemRoot	OK	0x00000000	-	result=44 errno=77 the child has=[A=1 SystemRoot ]
+q1440.env.msvcrt._spawnve.environment_NULL	OK	0x00000000	-	result=44 errno=77 the child has a full environment
+q1440.env.msvcrt._spawnv	OK	0x00000000	-	result=44 errno=77 the child has a full environment
+q1440.env.msvcrt._execve	OK	0x00000000	-	 exit code=0 says=[FLS-callback A=1 SystemRoot ] stderr=[]
+q1440.env.ucrtbase.environ[0]_is_NULL	OK	0x00000000	-	 PATH=a long text PATH=NULL Q=NULL | _putenv_s=0 Q=6 PATH=NULL my table=0 first=Q=6 PATH of the process=1
+q1440.env.ucrtbase.environ_is_another_table	OK	0x00000000	-	 PATH=a long text PATH=mine Q=5 | my table=1 first=PATH=mine PATH of the process=1
+q1440.env.ucrtbase.environ_is_another_table.then__putenv_s	CRASH:C0000374	-	-	-
+q1440.env.ucrtbase.environ_is_NULL	OK	0x00000000	-	 PATH=a long text PATH=NULL Q=NULL | _putenv_s=0 Q=NULL PATH=NULL my table=0 first=NULL PATH of the process=1
+q1440.env.end	INFO	-	-	starts=9

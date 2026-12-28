@@ -1,0 +1,104 @@
+#oracle v2 suite=q1440lst ptr=8 groups=9
+q1440.lst_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.lst_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.lst_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.lst_env.end	INFO	-	-	starts=1
+q1440.tool.one_denied_subkey.export	OK	0	kept	(exit code) output=[The operation completed successfully.|] file_bytes=315 file_has k0=1 k1=0 k2=1; copy_has k0=0 k1=0 k2=0 values=0; source_has k0=1 k1=1 k2=1 values=2
+q1440.tool.one_denied_subkey.query_s	OK	0	kept	(exit code) output=[|HKEY_CURRENT_USER\Software\q1440t|    v0    REG_SZ    x|    v1    REG_SZ    x|HKEY_CURRENT_USER\Software\q1440t\k0|    v0    REG_SZ    x|HKEY_CURRENT_USER\Software\q1440t\k0\in|    v0    REG_SZ    x|HKEY_CURRENT_USER\Software\q1440t\k1|HKEY_CURRENT_USER\Software\q1440t\k2|    v0    REG_SZ    x|HKEY_CURRENT_USER\Software\q1440t\k2\in|    v0    REG_SZ    x|] file_bytes=0 file_has k0=0 k1=0 k2=0; copy_has k0=0 k1=0 k2=0 values=0; source_has k0=1 k1=1 k2=1 values=2
+q1440.tool.one_denied_subkey.copy_s	OK	1	kept	(exit code) output=[ERROR: Access is denied.|] file_bytes=0 file_has k0=0 k1=0 k2=0; copy_has k0=1 k1=0 k2=0 values=2; source_has k0=1 k1=1 k2=1 values=2
+q1440.tool.one_denied_subkey.delete_va.with_a_denied_subkey	OK	0	kept	(exit code) output=[The operation completed successfully.|] file_bytes=0 file_has k0=0 k1=0 k2=0; copy_has k0=0 k1=0 k2=0 values=0; source_has k0=1 k1=1 k2=1 values=0
+q1440.tool.one_denied_subkey.delete_va.on_the_denied_key	OK	1	kept	(exit code) output=[ERROR: Access is denied.|] file_bytes=0 file_has k0=0 k1=0 k2=0; copy_has k0=0 k1=0 k2=0 values=0; source_has k0=1 k1=1 k2=1 values=2
+q1440.tool.one_denied_subkey.delete_f.with_a_denied_subkey	OK	1	kept	(exit code) output=[ERROR: Delete request is partially completed.|] file_bytes=0 file_has k0=0 k1=0 k2=0; copy_has k0=0 k1=0 k2=0 values=0; source_has k0=0 k1=1 k2=0 values=2
+q1440.tool.one_denied_subkey.query.the_denied_key	OK	1	kept	(exit code) output=[ERROR: Access is denied.|] file_bytes=0 file_has k0=0 k1=0 k2=0; copy_has k0=0 k1=0 k2=0 values=0; source_has k0=1 k1=1 k2=1 values=2
+q1440.tool.one_denied_subkey.export.the_denied_key	OK	1	kept	(exit code) output=[ERROR: Access is denied.|] file_bytes=0 file_has k0=0 k1=0 k2=0; copy_has k0=0 k1=0 k2=0 values=0; source_has k0=1 k1=1 k2=1 values=2
+q1440.tool.export.HKLM_SECURITY	OK	1	kept	(exit code) output=[ERROR: Access is denied.|] file=none
+q1440.tool.query_s.HKLM_SECURITY	OK	1	kept	(exit code) output=[ERROR: Access is denied.|] file=none
+q1440.tool.export.HKLM_SAM	OK	0	kept	(exit code) output=[The operation completed successfully.|] file=there
+q1440.tool.query_s.HKLM_SAM	OK	0	kept	(exit code) output=[|HKEY_LOCAL_MACHINE\SAM\SAM|] file=none
+q1440.tool.query.HKLM_SECURITY	OK	1	kept	(exit code) output=[ERROR: Access is denied.|] file=none
+q1440.tool.end	INFO	-	-	starts=1
+q1440.zone.MapUrlToZone.normal	OK	0x00000000	-	(create) impersonation=1 deny=0; result/zone (1440: not written): http://zone1440b.example/=00000000/2 http://other1440.example/=00000000/3 http://localhost/=00000000/1 file:///C:/x.htm=00000000/0
+q1440.zone.MapUrlToZone.domain_key_denied	OK	0x00000000	-	(create) impersonation=1 deny=0; result/zone (1440: not written): http://zone1440b.example/=00000000/3 http://other1440.example/=00000000/3 http://localhost/=00000000/1 file:///C:/x.htm=00000000/0
+q1440.zone.MapUrlToZone.Domains_denied	OK	0x00000000	-	(create) impersonation=1 deny=0; result/zone (1440: not written): http://zone1440b.example/=00000000/3 http://other1440.example/=00000000/3 http://localhost/=00000000/1 file:///C:/x.htm=00000000/0
+q1440.zone.MapUrlToZone.ZoneMap_denied	OK	0x00000000	-	(create) impersonation=1 deny=0; result/zone (1440: not written): http://zone1440b.example/=00000000/3 http://other1440.example/=00000000/3 http://localhost/=00000000/3 file:///C:/x.htm=00000000/0
+q1440.zone.MapUrlToZone.anonymous	OK	0x00000000	-	(create) impersonation=1 deny=0; result/zone (1440: not written): http://zone1440b.example/=8000FFFF/FFFFFFFF http://other1440.example/=00000000/FFFFFFFF http://localhost/=00000000/FFFFFFFF file:///C:/x.htm=00000000/0
+q1440.zone.MapUrlToZone.restricted_token	OK	0x00000000	-	(create) impersonation=1 deny=0; result/zone (1440: not written): http://zone1440b.example/=00000000/3 http://other1440.example/=00000000/3 http://localhost/=00000000/3 file:///C:/x.htm=00000000/0
+q1440.zone.MapUrlToZone.identification_level	OK	0x00000000	-	(create) impersonation=1 deny=0; result/zone (1440: not written): http://zone1440b.example/=8000FFFF/FFFFFFFF http://other1440.example/=00000000/FFFFFFFF http://localhost/=00000000/FFFFFFFF file:///C:/x.htm=00000000/0
+q1440.zone.MapUrlToZone.Zones_denied	OK	0x00000000	-	(create) impersonation=1 deny=0; result/zone (1440: not written): http://zone1440b.example/=8000FFFF/FFFFFFFF http://other1440.example/=00000000/3 http://localhost/=00000000/1 file:///C:/x.htm=00000000/0
+q1440.zone.end	INFO	-	-	starts=9
+q1440.tree.TreeSetNamedSecurityInfoW.ProgressInvokeOnError.normal	OK	0	1008	new_entry_in k0=1 k1=1 k2=1 (-1: no such key); progress name=status/set/setting:
+q1440.tree.TreeSetNamedSecurityInfoW.ProgressInvokeOnError.one_subkey_denied	OK	0	1008	new_entry_in k0=1 k1=1 k2=1 (-1: no such key); progress name=status/set/setting: q1440t\k1=5/1/3
+q1440.tree.TreeSetNamedSecurityInfoW.ProgressInvokeOnError.a_subkey_vanishes	OK	0	1008	new_entry_in k0=1 k1=1 k2=1 (-1: no such key); progress name=status/set/setting:
+q1440.tree.TreeSetNamedSecurityInfoW.ProgressInvokeOnError.root_denied	OK	0	1008	new_entry_in k0=1 k1=1 k2=1 (-1: no such key); progress name=status/set/setting:
+q1440.tree.TreeSetNamedSecurityInfoW.ProgressInvokeOnError.missing	OK	2	kept	new_entry_in k0=0 k1=0 k2=0 (-1: no such key); progress name=status/set/setting: q1440t_none=2/0/3
+q1440.tree.TreeSetNamedSecurityInfoW.ProgressInvokeEveryObject.normal	OK	0	1008	new_entry_in k0=1 k1=1 k2=1 (-1: no such key); progress name=status/set/setting: q1440t\k0\in=0/1/2 q1440t\k0=0/1/2 q1440t\k1=0/0/2 q1440t\k1\in=0/1/2 q1440t\k1=0/1/2 q1440t\k2=0/0/2 q1440t\k2\in=0/1/2 q1440t\k2=0/1/2 q1440t=0/1/2
+q1440.tree.TreeSetNamedSecurityInfoW.ProgressInvokeEveryObject.one_subkey_denied	OK	0	1008	new_entry_in k0=1 k1=1 k2=1 (-1: no such key); progress name=status/set/setting: q1440t\k0\in=0/1/2 q1440t\k0=0/1/2 q1440t\k1=0/0/2 q1440t\k1=5/1/2 q1440t\k2=0/0/2 q1440t\k2\in=0/1/2 q1440t\k2=0/1/2 q1440t=0/1/2
+q1440.tree.TreeSetNamedSecurityInfoW.ProgressInvokeEveryObject.a_subkey_vanishes	OK	0	1008	new_entry_in k0=1 k1=-1 k2=1 (-1: no such key); progress name=status/set/setting: q1440t\k0\in=0/1/2 q1440t\k0=0/1/2 q1440t\k1=0/0/2 q1440t\k1\in=0/1/2 q1440t\k1=0/1/2 q1440t\k2=0/0/2 q1440t\k2\in=0/1/2 q1440t\k2=0/1/2 q1440t=0/1/2
+q1440.tree.TreeSetNamedSecurityInfoW.ProgressInvokeEveryObject.root_denied	OK	0	1008	new_entry_in k0=1 k1=1 k2=1 (-1: no such key); progress name=status/set/setting: q1440t\k0\in=0/1/2 q1440t\k0=0/1/2 q1440t\k1=0/0/2 q1440t\k1\in=0/1/2 q1440t\k1=0/1/2 q1440t\k2=0/0/2 q1440t\k2\in=0/1/2 q1440t\k2=0/1/2 q1440t=0/1/2
+q1440.tree.TreeSetNamedSecurityInfoW.ProgressInvokeEveryObject.missing	OK	2	kept	new_entry_in k0=0 k1=0 k2=0 (-1: no such key); progress name=status/set/setting: q1440t_none=2/0/2
+q1440.tree.TreeResetNamedSecurityInfoW.ProgressInvokeOnError.normal	OK	0	1008	new_entry_in k0=1 k1=1 k2=1 (-1: no such key); progress name=status/set/setting:
+q1440.tree.TreeResetNamedSecurityInfoW.ProgressInvokeOnError.one_subkey_denied	OK	0	1008	new_entry_in k0=1 k1=1 k2=1 (-1: no such key); progress name=status/set/setting:
+q1440.tree.TreeResetNamedSecurityInfoW.ProgressInvokeOnError.a_subkey_vanishes	OK	0	1008	new_entry_in k0=1 k1=1 k2=1 (-1: no such key); progress name=status/set/setting:
+q1440.tree.TreeResetNamedSecurityInfoW.ProgressInvokeOnError.root_denied	OK	0	1008	new_entry_in k0=1 k1=1 k2=1 (-1: no such key); progress name=status/set/setting:
+q1440.tree.TreeResetNamedSecurityInfoW.ProgressInvokeOnError.missing	OK	2	kept	new_entry_in k0=0 k1=0 k2=0 (-1: no such key); progress name=status/set/setting: q1440t_none=2/0/3
+q1440.tree.TreeResetNamedSecurityInfoW.ProgressInvokeEveryObject.normal	OK	0	1008	new_entry_in k0=1 k1=1 k2=1 (-1: no such key); progress name=status/set/setting: q1440t\k0\in=0/1/2 q1440t\k0=0/1/2 q1440t\k1=0/0/2 q1440t\k1\in=0/1/2 q1440t\k1=0/1/2 q1440t\k2=0/0/2 q1440t\k2\in=0/1/2 q1440t\k2=0/1/2 q1440t=0/1/2
+q1440.tree.TreeResetNamedSecurityInfoW.ProgressInvokeEveryObject.one_subkey_denied	OK	0	1008	new_entry_in k0=1 k1=1 k2=1 (-1: no such key); progress name=status/set/setting: q1440t\k0\in=0/1/2 q1440t\k0=0/1/2 q1440t\k1=0/0/2 q1440t\k1\in=0/1/2 q1440t\k1=0/1/2 q1440t\k2=0/0/2 q1440t\k2\in=0/1/2 q1440t\k2=0/1/2 q1440t=0/1/2
+q1440.tree.TreeResetNamedSecurityInfoW.ProgressInvokeEveryObject.a_subkey_vanishes	OK	0	1008	new_entry_in k0=1 k1=-1 k2=1 (-1: no such key); progress name=status/set/setting: q1440t\k0\in=0/1/2 q1440t\k0=0/1/2 q1440t\k1=0/0/2 q1440t\k1\in=0/1/2 q1440t\k1=0/1/2 q1440t\k2=0/0/2 q1440t\k2\in=0/1/2 q1440t\k2=0/1/2 q1440t=0/1/2
+q1440.tree.TreeResetNamedSecurityInfoW.ProgressInvokeEveryObject.root_denied	OK	0	1008	new_entry_in k0=1 k1=1 k2=1 (-1: no such key); progress name=status/set/setting: q1440t\k0\in=0/1/2 q1440t\k0=0/1/2 q1440t\k1=0/0/2 q1440t\k1\in=0/1/2 q1440t\k1=0/1/2 q1440t\k2=0/0/2 q1440t\k2\in=0/1/2 q1440t\k2=0/1/2 q1440t=0/1/2
+q1440.tree.TreeResetNamedSecurityInfoW.ProgressInvokeEveryObject.missing	OK	2	kept	new_entry_in k0=0 k1=0 k2=0 (-1: no such key); progress name=status/set/setting: q1440t_none=2/0/2
+q1440.tree.end	INFO	-	-	starts=1
+q1440.enum.CertEnumSystemStore.CurrentUser.normal	OK	1	0	deny=0 some_stores=1
+q1440.enum.CertEnumSystemStore.LocalMachine.normal	OK	1	0	deny=0 some_stores=1
+q1440.enum.CertEnumSystemStore.CurrentUser.key_denied	OK	0	5	deny=0 some_stores=0
+q1440.enum.CertEnumSystemStore.CurrentUser.identification_level	OK	0	5	deny=0 some_stores=0
+q1440.enum.CertEnumSystemStore.LocalMachine.identification_level	OK	0	5	deny=0 some_stores=0
+q1440.enum.CertEnumSystemStore.CurrentUser.anonymous	OK	0	5	deny=0 some_stores=0
+q1440.enum.CertEnumSystemStore.LocalMachine.anonymous	OK	0	5	deny=0 some_stores=0
+q1440.enum.ICatInformation_EnumCategories.normal	OK	0x00000000	-	enumerator=1 some_categories=1 last_Next=00000001
+q1440.enum.ICatInformation_EnumCategories.identification_level	OK	0x00000000	-	enumerator=1 some_categories=0 last_Next=00000001
+q1440.enum.ICatInformation_EnumCategories.anonymous	OK	0x00000000	-	enumerator=1 some_categories=0 last_Next=00000001
+q1440.enum.end	INFO	-	-	starts=11
+q1440.runs.task	INFO	-	-	00000000 SUCCESS: The scheduled task "q1440run_1460" has successfully been created.|
+q1440.runs.GetRunTimes.normal	OK	0x00000000	-	count=3 times=1 2030-03-01T12:00 2030-03-02T12:00 2030-03-03T12:00
+q1440.runs.GetRunTimes.start_is_a_run	OK	0x00000000	-	count=1 times=1 2030-03-02T12:00
+q1440.runs.GetRunTimes.start_1_s_after_a_run	OK	0x00000000	-	count=1 times=1 2030-03-02T12:00
+q1440.runs.GetRunTimes.end_is_a_run	OK	0x00000000	-	count=2 times=1 2030-03-02T12:00 2030-03-03T12:00
+q1440.runs.GetRunTimes.start_month_13	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.start_30_February	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.start_24:00	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.end_month_13	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.end_30_February	OK	0x80070057	-	count=0 times=0
+q1440.runs.GetRunTimes.end_before_start	OK	0x00041304	-	count=0 times=0
+q1440.runs.GetRunTimes.no_end.count_0	OK	0x00000001	-	count=4062 times=1 2030-03-01T12:00 2030-03-02T12:00 2030-03-03T12:00 2030-03-04T12:00 2030-03-05T12:00
+q1440.runs.GetRunTimes.no_end.count_3	OK	0x00000001	-	count=3 times=1 2030-03-01T12:00 2030-03-02T12:00 2030-03-03T12:00
+q1440.runs.GetRunTimes.end.count_1	OK	0x00000001	-	count=1 times=1 2030-03-01T12:00
+q1440.runs.GetRunTimes.end.count_0.10_years	OK	0x00000000	-	count=3653 times=1 2030-03-01T12:00 2030-03-02T12:00 2030-03-03T12:00 2030-03-04T12:00 2030-03-05T12:00
+q1440.runs.GetRunTimes.null_start	OK	0x00000001	-	count=3 times=1
+q1440.runs.GetRunTimes.zero_start	OK	0x00000001	-	count=3 times=1
+q1440.runs.GetRunTimes.weekday_wrong	OK	0x00000000	-	count=3 times=1 2030-03-01T12:00 2030-03-02T12:00 2030-03-03T12:00
+q1440.runs.PowerDuplicateScheme.unknown_source.new_guid	OK	2	kept	destination=null
+q1440.runs.PowerDuplicateScheme.unknown_source.own_guid	OK	2	kept	destination=own
+q1440.runs.PowerDuplicateScheme.good.new_guid	OK	0	0	destination=allocated
+q1440.runs.PowerDuplicateScheme.good.own_guid	OK	0	0	destination=own
+q1440.runs.PowerDuplicateScheme.good.own_guid_exists	OK	183	87	destination=own
+q1440.runs.PowerDuplicateScheme.good.destination_is_the_source	OK	183	87	destination=own
+q1440.runs.PowerDuplicateScheme.good.null_destination	OK	87	kept	destination=own
+q1440.runs.PowerDuplicateScheme.null_source	OK	87	kept	destination=own
+q1440.runs.end	INFO	-	-	starts=1
+q1440.modules.normal	OK	1	kept	(snapshot made) error=0 tries=1 modules=several walk_end=18; EnumProcessModules=1/0 modules=several; GetModuleBaseNameW(null)=1/0
+q1440.modules.second_entry_points_to_nothing	OK	0	kept	(snapshot made) error=299 tries=20 modules=0 walk_end=0; EnumProcessModules=1/0 modules=several; GetModuleBaseNameW(null)=1/0
+q1440.modules.list_head_points_to_nothing	OK	0	kept	(snapshot made) error=299 tries=20 modules=0 walk_end=0; EnumProcessModules=1/0 modules=several; GetModuleBaseNameW(null)=1/0
+q1440.modules.loop_without_the_head	OK	0	kept	(snapshot made) error=87 tries=20 modules=0 walk_end=0; EnumProcessModules=1/0 modules=several; GetModuleBaseNameW(null)=1/0
+q1440.modules.Ldr_null	OK	0	kept	(snapshot made) error=299 tries=20 modules=0 walk_end=0; EnumProcessModules=0/299 modules=0; GetModuleBaseNameW(null)=0/6
+q1440.modules.Ldr_bad	OK	0	kept	(snapshot made) error=299 tries=20 modules=0 walk_end=0; EnumProcessModules=0/299 modules=0; GetModuleBaseNameW(null)=0/299
+q1440.modules.suspended_before_the_start	OK	0	kept	(snapshot made) error=299 tries=20 modules=0 walk_end=0; EnumProcessModules=0/299 modules=0; GetModuleBaseNameW(null)=0/6
+q1440.modules.end	INFO	-	-	starts=1
+q1440.tcp.GetExtendedTcpTable.connection_not_accepted	OK	0	0	(sorted by nothing) listener:state=2,owner=me server_side:state=5,owner=me client:state=5,owner=me
+q1440.tcp.GetExtendedTcpTable.storm	OK	1	kept	a_listener_missing=never twice=never errors=never
+q1440.tcp.end	INFO	-	-	starts=1
+q1440.dll.LoadLibraryW.copy_beside_the_program.ucrtbase.dll	OK	1	kept	(1 the system's, 2 the one beside the program) copied=1
+q1440.dll.LoadLibraryW.copy_beside_the_program.msvcrt.dll	OK	1	kept	(1 the system's, 2 the one beside the program) copied=1
+q1440.dll.LoadLibraryW.copy_beside_the_program.cabinet.dll	OK	2	kept	(1 the system's, 2 the one beside the program) copied=1
+q1440.dll.LoadLibraryW.copy_beside_the_program.version.dll	OK	2	kept	(1 the system's, 2 the one beside the program) copied=1
+q1440.dll.LoadLibraryW.copy_beside_the_program.kernel32.dll	OK	1	kept	(1 the system's, 2 the one beside the program) copied=1
+q1440.dll.end	INFO	-	-	starts=1

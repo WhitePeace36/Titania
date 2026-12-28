@@ -1,0 +1,474 @@
+#oracle v2 suite=q1440seg ptr=8 groups=6
+q1440.cpu.cpu	INFO	-	-	vendor=GenuineIntel family=6 null_selector_clears_base=0; PF_RDWRFSGSBASE_AVAILABLE=1
+q1440.cpu.end	INFO	-	-	starts=1
+q1440.fs.nothing.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.nothing.syscall	OK	0x00000000	-	w=ok at_once:sel=53,base=0 after:sel=53,base=0 after2:sel=53,base=0 END
+q1440.fs.nothing.Sleep50	OK	0x00000000	-	w=ok at_once:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.nothing.api	OK	0x00000000	-	w=ok at_once:sel=53,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=53,base=0 END
+q1440.fs.nothing.memory	OK	0x00000000	-	w=ok at_once:sel=53,base=0 [&var]=the_variable [0]=c0000005 [teb.Self]=c0000005 after:sel=53,base=0 END
+q1440.fs.nothing.try_av	OK	0x00000000	-	w=ok at_once:sel=53,base=0 caught=c0000005 info0=0 info1=0 after:sel=53,base=0 END
+q1440.fs.nothing.try_write	OK	0x00000000	-	 caught=0 after:sel=53,base=0 END
+q1440.fs.nothing.veh	OK	0x00000000	-	w=ok at_once:sel=53,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.nothing.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.nothing.new_thread	OK	0x00000000	-	w=ok at_once:sel=53,base=0 new_thread:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.nothing.veh_sets.0	OK	0x00000000	-	w=ok at_once:sel=53,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.veh_sets.3	OK	0x00000000	-	w=ok at_once:sel=53,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.veh_sets.2b	OK	0x00000000	-	w=ok at_once:sel=53,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.veh_sets.53	OK	0x00000000	-	w=ok at_once:sel=53,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.veh_sets.33	OK	0x00000000	-	w=ok at_once:sel=53,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.veh_sets.1234	OK	0x00000000	-	w=ok at_once:sel=53,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.SetThreadContext.0	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.nothing.SetThreadContext.3	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.nothing.SetThreadContext.2b	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.nothing.SetThreadContext.53	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.nothing.SetThreadContext.33	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.nothing.SetThreadContext.1234	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.nothing.RtlRestoreContext.0	OK	0x00000000	-	w=ok at_once:sel=53,base=0 captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.RtlRestoreContext.3	OK	0x00000000	-	w=ok at_once:sel=53,base=0 captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.RtlRestoreContext.2b	OK	0x00000000	-	w=ok at_once:sel=53,base=0 captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.RtlRestoreContext.53	OK	0x00000000	-	w=ok at_once:sel=53,base=0 captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.RtlRestoreContext.33	OK	0x00000000	-	w=ok at_once:sel=53,base=0 captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.RtlRestoreContext.1234	OK	0x00000000	-	w=ok at_once:sel=53,base=0 captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.NtContinue.0	OK	0x00000000	-	w=ok at_once:sel=53,base=0 captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.NtContinue.3	OK	0x00000000	-	w=ok at_once:sel=53,base=0 captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.NtContinue.2b	OK	0x00000000	-	w=ok at_once:sel=53,base=0 captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.NtContinue.53	OK	0x00000000	-	w=ok at_once:sel=53,base=0 captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.NtContinue.33	OK	0x00000000	-	w=ok at_once:sel=53,base=0 captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.nothing.NtContinue.1234	OK	0x00000000	-	w=ok at_once:sel=53,base=0 captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.push_pop.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.push_pop.syscall	OK	0x00000000	-	w=ok at_once:sel=53,base=0 after:sel=53,base=0 after2:sel=53,base=0 END
+q1440.fs.push_pop.Sleep50	OK	0x00000000	-	w=ok at_once:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.push_pop.api	OK	0x00000000	-	w=ok at_once:sel=53,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=53,base=0 END
+q1440.fs.push_pop.memory	OK	0x00000000	-	w=ok at_once:sel=53,base=0 [&var]=the_variable [0]=c0000005 [teb.Self]=c0000005 after:sel=53,base=0 END
+q1440.fs.push_pop.try_av	OK	0x00000000	-	w=ok at_once:sel=53,base=0 caught=c0000005 info0=0 info1=0 after:sel=53,base=0 END
+q1440.fs.push_pop.try_write	OK	0x00000000	-	 caught=0 after:sel=53,base=0 END
+q1440.fs.push_pop.veh	OK	0x00000000	-	w=ok at_once:sel=53,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.push_pop.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.push_pop.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.push_pop.new_thread	OK	0x00000000	-	w=ok at_once:sel=53,base=0 new_thread:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0,base=0 after:sel=53,base=0 END
+q1440.fs.mov_0.syscall	OK	0x00000000	-	w=ok at_once:sel=0,base=0 after:sel=0,base=0 after2:sel=0,base=0 END
+q1440.fs.mov_0.Sleep50	OK	0x00000000	-	w=ok at_once:sel=0,base=0 after:sel=53,base=0 END
+q1440.fs.mov_0.api	OK	0x00000000	-	w=ok at_once:sel=0,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=0,base=0 END
+q1440.fs.mov_0.memory	OK	0x00000000	-	w=ok at_once:sel=0,base=0 [&var]=the_variable [0]=c0000005 [teb.Self]=c0000005 after:sel=0,base=0 END
+q1440.fs.mov_0.try_av	OK	0x00000000	-	w=ok at_once:sel=0,base=0 caught=c0000005 info0=0 info1=0 after:sel=0,base=0 END
+q1440.fs.mov_0.try_write	OK	0x00000000	-	 caught=0 after:sel=0,base=0 END
+q1440.fs.mov_0.veh	OK	0x00000000	-	w=ok at_once:sel=0,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=0,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=0,2b,2b,2b,33,2b after:sel=0,base=0 END
+q1440.fs.mov_0.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=0,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.mov_0.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=0,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.mov_0.new_thread	OK	0x00000000	-	w=ok at_once:sel=0,base=0 new_thread:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.mov_3.spin40ms	OK	0x00000000	-	w=ok at_once:sel=3,base=0 after:sel=53,base=0 END
+q1440.fs.mov_3.syscall	OK	0x00000000	-	w=ok at_once:sel=3,base=0 after:sel=0,base=0 after2:sel=0,base=0 END
+q1440.fs.mov_3.Sleep50	OK	0x00000000	-	w=ok at_once:sel=3,base=0 after:sel=53,base=0 END
+q1440.fs.mov_3.api	OK	0x00000000	-	w=ok at_once:sel=3,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=0,base=0 END
+q1440.fs.mov_3.memory	OK	0x00000000	-	w=ok at_once:sel=3,base=0 [&var]=the_variable [0]=c0000005 [teb.Self]=c0000005 after:sel=0,base=0 END
+q1440.fs.mov_3.try_av	OK	0x00000000	-	w=ok at_once:sel=3,base=0 caught=c0000005 info0=0 info1=0 after:sel=0,base=0 END
+q1440.fs.mov_3.try_write	OK	0x00000000	-	 caught=0 after:sel=0,base=0 END
+q1440.fs.mov_3.veh	OK	0x00000000	-	w=ok at_once:sel=3,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=0,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=0,2b,2b,2b,33,2b after:sel=0,base=0 END
+q1440.fs.mov_3.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=3,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.mov_3.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=3,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.mov_3.new_thread	OK	0x00000000	-	w=ok at_once:sel=3,base=0 new_thread:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.mov_2b.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=0 END
+q1440.fs.mov_2b.syscall	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=0 after2:sel=2b,base=0 END
+q1440.fs.mov_2b.Sleep50	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=53,base=0 END
+q1440.fs.mov_2b.api	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=2b,base=0 END
+q1440.fs.mov_2b.memory	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 [&var]=the_variable [0]=c0000005 [teb.Self]=c0000005 after:sel=2b,base=0 END
+q1440.fs.mov_2b.try_av	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 caught=c0000005 info0=0 info1=0 after:sel=2b,base=0 END
+q1440.fs.mov_2b.try_write	OK	0x00000000	-	 caught=0 after:sel=2b,base=0 END
+q1440.fs.mov_2b.veh	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=2b,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=2b,2b,2b,2b,33,2b after:sel=2b,base=0 END
+q1440.fs.mov_2b.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.mov_2b.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.mov_2b.new_thread	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 new_thread:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.mov_53.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.mov_53.syscall	OK	0x00000000	-	w=ok at_once:sel=53,base=0 after:sel=53,base=0 after2:sel=53,base=0 END
+q1440.fs.mov_53.Sleep50	OK	0x00000000	-	w=ok at_once:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.mov_53.api	OK	0x00000000	-	w=ok at_once:sel=53,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=53,base=0 END
+q1440.fs.mov_53.memory	OK	0x00000000	-	w=ok at_once:sel=53,base=0 [&var]=the_variable [0]=c0000005 [teb.Self]=c0000005 after:sel=53,base=0 END
+q1440.fs.mov_53.try_av	OK	0x00000000	-	w=ok at_once:sel=53,base=0 caught=c0000005 info0=0 info1=0 after:sel=53,base=0 END
+q1440.fs.mov_53.try_write	OK	0x00000000	-	 caught=0 after:sel=53,base=0 END
+q1440.fs.mov_53.veh	OK	0x00000000	-	w=ok at_once:sel=53,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.mov_53.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.mov_53.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.mov_53.new_thread	OK	0x00000000	-	w=ok at_once:sel=53,base=0 new_thread:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.mov_33.spin40ms	OK	0x00000000	-	w=ok at_once:sel=33,base=0 after:sel=33,base=0 END
+q1440.fs.mov_33.syscall	OK	0x00000000	-	w=ok at_once:sel=33,base=0 after:sel=33,base=0 after2:sel=33,base=0 END
+q1440.fs.mov_33.Sleep50	OK	0x00000000	-	w=ok at_once:sel=33,base=0 after:sel=53,base=0 END
+q1440.fs.mov_33.api	OK	0x00000000	-	w=ok at_once:sel=33,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=33,base=0 END
+q1440.fs.mov_33.memory	OK	0x00000000	-	w=ok at_once:sel=33,base=0 [&var]=the_variable [0]=c0000005 [teb.Self]=c0000005 after:sel=33,base=0 END
+q1440.fs.mov_33.try_av	OK	0x00000000	-	w=ok at_once:sel=33,base=0 caught=c0000005 info0=0 info1=0 after:sel=33,base=0 END
+q1440.fs.mov_33.try_write	OK	0x00000000	-	 caught=0 after:sel=33,base=0 END
+q1440.fs.mov_33.veh	OK	0x00000000	-	w=ok at_once:sel=33,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=33,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=33,2b,2b,2b,33,2b after:sel=33,base=0 END
+q1440.fs.mov_33.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=33,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.mov_33.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=33,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.mov_33.new_thread	OK	0x00000000	-	w=ok at_once:sel=33,base=0 new_thread:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.mov_23.spin40ms	OK	0x00000000	-	w=ok at_once:sel=23,base=0 after:sel=23,base=0 END
+q1440.fs.mov_23.syscall	OK	0x00000000	-	w=ok at_once:sel=23,base=0 after:sel=23,base=0 after2:sel=23,base=0 END
+q1440.fs.mov_23.Sleep50	OK	0x00000000	-	w=ok at_once:sel=23,base=0 after:sel=53,base=0 END
+q1440.fs.mov_23.api	OK	0x00000000	-	w=ok at_once:sel=23,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=23,base=0 END
+q1440.fs.mov_23.memory	OK	0x00000000	-	w=ok at_once:sel=23,base=0 [&var]=the_variable [0]=c0000005 [teb.Self]=c0000005 after:sel=23,base=0 END
+q1440.fs.mov_23.try_av	OK	0x00000000	-	w=ok at_once:sel=23,base=0 caught=c0000005 info0=0 info1=0 after:sel=23,base=0 END
+q1440.fs.mov_23.try_write	OK	0x00000000	-	 caught=0 after:sel=23,base=0 END
+q1440.fs.mov_23.veh	OK	0x00000000	-	w=ok at_once:sel=23,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=23,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=23,2b,2b,2b,33,2b after:sel=23,base=0 END
+q1440.fs.mov_23.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=23,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.mov_23.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=23,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.mov_23.new_thread	OK	0x00000000	-	w=ok at_once:sel=23,base=0 new_thread:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.mov_1234.spin40ms	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.mov_1234.syscall	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 after:sel=53,base=0 after2:sel=53,base=0 END
+q1440.fs.mov_1234.Sleep50	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.mov_1234.api	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=53,base=0 END
+q1440.fs.mov_1234.memory	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 [&var]=the_variable [0]=c0000005 [teb.Self]=c0000005 after:sel=53,base=0 END
+q1440.fs.mov_1234.try_av	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 caught=c0000005 info0=0 info1=0 after:sel=53,base=0 END
+q1440.fs.mov_1234.try_write	OK	0x00000000	-	 caught=c0000005 params=2 info0=0 info1=ffffffffffffffff after:sel=53,base=0 END
+q1440.fs.mov_1234.veh	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.mov_1234.GetThreadContext.running	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.mov_1234.GetThreadContext.waiting	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.mov_1234.new_thread	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 new_thread:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.wrbase_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.wrbase_0.syscall	OK	0x00000000	-	w=ok at_once:sel=53,base=0 after:sel=53,base=0 after2:sel=53,base=0 END
+q1440.fs.wrbase_0.Sleep50	OK	0x00000000	-	w=ok at_once:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.wrbase_0.api	OK	0x00000000	-	w=ok at_once:sel=53,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=53,base=0 END
+q1440.fs.wrbase_0.memory	OK	0x00000000	-	w=ok at_once:sel=53,base=0 [&var]=the_variable [0]=c0000005 [teb.Self]=c0000005 after:sel=53,base=0 END
+q1440.fs.wrbase_0.try_av	OK	0x00000000	-	w=ok at_once:sel=53,base=0 caught=c0000005 info0=0 info1=0 after:sel=53,base=0 END
+q1440.fs.wrbase_0.try_write	OK	0x00000000	-	 caught=0 after:sel=53,base=0 END
+q1440.fs.wrbase_0.veh	OK	0x00000000	-	w=ok at_once:sel=53,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.wrbase_0.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.wrbase_0.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.wrbase_0.new_thread	OK	0x00000000	-	w=ok at_once:sel=53,base=0 new_thread:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.wrbase_own.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53,base=own after:sel=53,base=own END
+q1440.fs.wrbase_own.syscall	OK	0x00000000	-	w=ok at_once:sel=53,base=own after:sel=53,base=own after2:sel=53,base=own END
+q1440.fs.wrbase_own.Sleep50	OK	0x00000000	-	w=ok at_once:sel=53,base=own after:sel=53,base=0 END
+q1440.fs.wrbase_own.api	OK	0x00000000	-	w=ok at_once:sel=53,base=own lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=53,base=own END
+q1440.fs.wrbase_own.memory	OK	0x00000000	-	w=ok at_once:sel=53,base=own [&var]=c0000005 [0]=own_buffer [teb.Self]=other after:sel=53,base=own END
+q1440.fs.wrbase_own.try_av	OK	0x00000000	-	w=ok at_once:sel=53,base=own caught=c0000005 info0=0 info1=0 after:sel=53,base=own END
+q1440.fs.wrbase_own.try_write	OK	0x00000000	-	 caught=0 after:sel=53,base=own END
+q1440.fs.wrbase_own.veh	OK	0x00000000	-	w=ok at_once:sel=53,base=own code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=53,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.wrbase_own.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=53,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.wrbase_own.new_thread	OK	0x00000000	-	w=ok at_once:sel=53,base=own new_thread:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.wrbase_own.veh_sets.0	OK	0x00000000	-	w=ok at_once:sel=53,base=own code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.veh_sets.3	OK	0x00000000	-	w=ok at_once:sel=53,base=own code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.veh_sets.2b	OK	0x00000000	-	w=ok at_once:sel=53,base=own code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.veh_sets.53	OK	0x00000000	-	w=ok at_once:sel=53,base=own code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.veh_sets.33	OK	0x00000000	-	w=ok at_once:sel=53,base=own code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.veh_sets.1234	OK	0x00000000	-	w=ok at_once:sel=53,base=own code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.SetThreadContext.0	OK	0x00000000	-	w=ok at_once:sel=53,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.wrbase_own.SetThreadContext.3	OK	0x00000000	-	w=ok at_once:sel=53,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.wrbase_own.SetThreadContext.2b	OK	0x00000000	-	w=ok at_once:sel=53,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.wrbase_own.SetThreadContext.53	OK	0x00000000	-	w=ok at_once:sel=53,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.wrbase_own.SetThreadContext.33	OK	0x00000000	-	w=ok at_once:sel=53,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.wrbase_own.SetThreadContext.1234	OK	0x00000000	-	w=ok at_once:sel=53,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.wrbase_own.RtlRestoreContext.0	OK	0x00000000	-	w=ok at_once:sel=53,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.RtlRestoreContext.3	OK	0x00000000	-	w=ok at_once:sel=53,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.RtlRestoreContext.2b	OK	0x00000000	-	w=ok at_once:sel=53,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.RtlRestoreContext.53	OK	0x00000000	-	w=ok at_once:sel=53,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.RtlRestoreContext.33	OK	0x00000000	-	w=ok at_once:sel=53,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.RtlRestoreContext.1234	OK	0x00000000	-	w=ok at_once:sel=53,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.NtContinue.0	OK	0x00000000	-	w=ok at_once:sel=53,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.NtContinue.3	OK	0x00000000	-	w=ok at_once:sel=53,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.NtContinue.2b	OK	0x00000000	-	w=ok at_once:sel=53,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.NtContinue.53	OK	0x00000000	-	w=ok at_once:sel=53,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.NtContinue.33	OK	0x00000000	-	w=ok at_once:sel=53,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_own.NtContinue.1234	OK	0x00000000	-	w=ok at_once:sel=53,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=own END
+q1440.fs.wrbase_noncanonical.spin40ms	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.wrbase_noncanonical.syscall	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 after:sel=53,base=0 after2:sel=53,base=0 END
+q1440.fs.wrbase_noncanonical.Sleep50	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.wrbase_noncanonical.api	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=53,base=0 END
+q1440.fs.wrbase_noncanonical.memory	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 [&var]=the_variable [0]=c0000005 [teb.Self]=c0000005 after:sel=53,base=0 END
+q1440.fs.wrbase_noncanonical.try_av	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 caught=c0000005 info0=0 info1=0 after:sel=53,base=0 END
+q1440.fs.wrbase_noncanonical.try_write	OK	0x00000000	-	 caught=c0000005 params=2 info0=0 info1=ffffffffffffffff after:sel=53,base=0 END
+q1440.fs.wrbase_noncanonical.veh	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=53,base=0 END
+q1440.fs.wrbase_noncanonical.GetThreadContext.running	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.wrbase_noncanonical.GetThreadContext.waiting	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=53,base=0 ended=1 END
+q1440.fs.wrbase_noncanonical.new_thread	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=53,base=0 new_thread:sel=53,base=0 after:sel=53,base=0 END
+q1440.fs.end	INFO	-	-	starts=1
+q1440.handles.class64.no_debug_privilege	OK	0x00000000	-	processes_in_answer=about_equal_to_class5 handles=equal_to_the_sum_of_HandleCount class16=00000000(equal) System_has_handles=1 own_handle_found=1 object_pointers=none sorted_by_pid=0 length=exact
+q1440.handles.class64.no_debug_privilege.numbers	INFO	-	-	handles=50386 processes=142 of 145, own=80, System=2791
+q1440.handles.class64.debug_privilege	OK	0x00000000	-	processes_in_answer=about_equal_to_class5 handles=equal_to_the_sum_of_HandleCount class16=00000000(equal) System_has_handles=1 own_handle_found=1 object_pointers=all sorted_by_pid=0 length=exact
+q1440.handles.class64.debug_privilege.numbers	INFO	-	-	handles=50386 processes=142 of 145, own=80, System=2791
+q1440.handles.class64.restricted_token	OK	0x00000000	-	processes_in_answer=about_equal_to_class5 handles=equal_to_the_sum_of_HandleCount class16=00000000(equal) System_has_handles=1 own_handle_found=1 object_pointers=none sorted_by_pid=0 length=exact
+q1440.handles.class64.restricted_token.numbers	INFO	-	-	handles=50389 processes=142 of 145, own=83, System=2791
+q1440.handles.class64.low_integrity	OK	0xC0000022	-	processes_in_answer=equal_to_class5 handles=equal_to_the_sum_of_HandleCount class16=C0000022(-) System_has_handles=0 own_handle_found=0 object_pointers=- sorted_by_pid=1 length=less
+q1440.handles.class64.low_integrity.numbers	INFO	-	-	handles=0 processes=0 of 1, own=0, System=0
+q1440.handles.class64.identification	OK	0xC0000022	-	processes_in_answer=equal_to_class5 handles=equal_to_the_sum_of_HandleCount class16=C0000022(-) System_has_handles=0 own_handle_found=0 object_pointers=- sorted_by_pid=1 length=less
+q1440.handles.class64.identification.numbers	INFO	-	-	handles=0 processes=0 of 1, own=0, System=0
+q1440.handles.end	INFO	-	-	starts=1
+q1440.ds.nothing.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b after:sel=2b END
+q1440.ds.nothing.syscall	OK	0x00000000	-	w=ok at_once:sel=2b after:sel=2b after2:sel=2b END
+q1440.ds.nothing.Sleep50	OK	0x00000000	-	w=ok at_once:sel=2b after:sel=2b END
+q1440.ds.nothing.api	OK	0x00000000	-	w=ok at_once:sel=2b lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=2b END
+q1440.ds.nothing.try_write	OK	0x00000000	-	 caught=0 after:sel=2b END
+q1440.ds.nothing.veh	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.ds.nothing.veh_sets.0	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.veh_sets.3	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.veh_sets.2b	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.veh_sets.53	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.veh_sets.33	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.veh_sets.1234	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.SetThreadContext.0	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.ds.nothing.SetThreadContext.3	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.ds.nothing.SetThreadContext.2b	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.ds.nothing.SetThreadContext.53	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.ds.nothing.SetThreadContext.33	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.ds.nothing.SetThreadContext.1234	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.ds.nothing.RtlRestoreContext.0	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.RtlRestoreContext.3	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.RtlRestoreContext.2b	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.RtlRestoreContext.53	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.RtlRestoreContext.33	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.RtlRestoreContext.1234	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.NtContinue.0	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.NtContinue.3	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.NtContinue.2b	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.NtContinue.53	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.NtContinue.33	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.nothing.NtContinue.1234	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=2b END
+q1440.ds.mov_0.syscall	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=0 after2:sel=0 END
+q1440.ds.mov_0.Sleep50	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=2b END
+q1440.ds.mov_0.api	OK	0x00000000	-	w=ok at_once:sel=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=0 END
+q1440.ds.mov_0.try_write	OK	0x00000000	-	 caught=0 after:sel=0 END
+q1440.ds.mov_0.veh	OK	0x00000000	-	w=ok at_once:sel=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,0,2b,33,2b continued[fs gs ds es cs ss]=53,2b,0,2b,33,2b after:sel=0 END
+q1440.ds.mov_0.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=0 ended=1 END
+q1440.ds.mov_2b.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b after:sel=2b END
+q1440.ds.mov_2b.syscall	OK	0x00000000	-	w=ok at_once:sel=2b after:sel=2b after2:sel=2b END
+q1440.ds.mov_2b.Sleep50	OK	0x00000000	-	w=ok at_once:sel=2b after:sel=2b END
+q1440.ds.mov_2b.api	OK	0x00000000	-	w=ok at_once:sel=2b lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=2b END
+q1440.ds.mov_2b.try_write	OK	0x00000000	-	 caught=0 after:sel=2b END
+q1440.ds.mov_2b.veh	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.mov_2b.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.ds.mov_53.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53 after:sel=2b END
+q1440.ds.mov_53.syscall	OK	0x00000000	-	w=ok at_once:sel=53 after:sel=53 after2:sel=53 END
+q1440.ds.mov_53.Sleep50	OK	0x00000000	-	w=ok at_once:sel=53 after:sel=2b END
+q1440.ds.mov_53.api	OK	0x00000000	-	w=ok at_once:sel=53 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=53 END
+q1440.ds.mov_53.try_write	OK	0x00000000	-	 caught=0 after:sel=53 END
+q1440.ds.mov_53.veh	OK	0x00000000	-	w=ok at_once:sel=53 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,53,2b,33,2b continued[fs gs ds es cs ss]=53,2b,53,2b,33,2b after:sel=53 END
+q1440.ds.mov_53.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=53 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.ds.mov_1234.spin40ms	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b after:sel=2b END
+q1440.ds.mov_1234.syscall	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b after:sel=2b after2:sel=2b END
+q1440.ds.mov_1234.Sleep50	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b after:sel=2b END
+q1440.ds.mov_1234.api	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=2b END
+q1440.ds.mov_1234.try_write	OK	0x00000000	-	 caught=c0000005 params=2 info0=0 info1=ffffffffffffffff after:sel=2b END
+q1440.ds.mov_1234.veh	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.ds.mov_1234.GetThreadContext.running	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.ds.end	INFO	-	-	starts=1
+q1440.es.nothing.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b after:sel=2b END
+q1440.es.nothing.syscall	OK	0x00000000	-	w=ok at_once:sel=2b after:sel=2b after2:sel=2b END
+q1440.es.nothing.Sleep50	OK	0x00000000	-	w=ok at_once:sel=2b after:sel=2b END
+q1440.es.nothing.api	OK	0x00000000	-	w=ok at_once:sel=2b lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=2b END
+q1440.es.nothing.try_write	OK	0x00000000	-	 caught=0 after:sel=2b END
+q1440.es.nothing.veh	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.es.nothing.veh_sets.0	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.veh_sets.3	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.veh_sets.2b	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.veh_sets.53	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.veh_sets.33	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.veh_sets.1234	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.SetThreadContext.0	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.es.nothing.SetThreadContext.3	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.es.nothing.SetThreadContext.2b	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.es.nothing.SetThreadContext.53	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.es.nothing.SetThreadContext.33	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.es.nothing.SetThreadContext.1234	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.es.nothing.RtlRestoreContext.0	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.RtlRestoreContext.3	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.RtlRestoreContext.2b	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.RtlRestoreContext.53	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.RtlRestoreContext.33	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.RtlRestoreContext.1234	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.NtContinue.0	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.NtContinue.3	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.NtContinue.2b	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.NtContinue.53	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.NtContinue.33	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.nothing.NtContinue.1234	OK	0x00000000	-	w=ok at_once:sel=2b captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=2b END
+q1440.es.mov_0.syscall	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=0 after2:sel=0 END
+q1440.es.mov_0.Sleep50	OK	0x00000000	-	w=ok at_once:sel=0 after:sel=2b END
+q1440.es.mov_0.api	OK	0x00000000	-	w=ok at_once:sel=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=0 END
+q1440.es.mov_0.try_write	OK	0x00000000	-	 caught=0 after:sel=0 END
+q1440.es.mov_0.veh	OK	0x00000000	-	w=ok at_once:sel=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,0,33,2b continued[fs gs ds es cs ss]=53,2b,2b,0,33,2b after:sel=0 END
+q1440.es.mov_0.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.es.mov_2b.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b after:sel=2b END
+q1440.es.mov_2b.syscall	OK	0x00000000	-	w=ok at_once:sel=2b after:sel=2b after2:sel=2b END
+q1440.es.mov_2b.Sleep50	OK	0x00000000	-	w=ok at_once:sel=2b after:sel=2b END
+q1440.es.mov_2b.api	OK	0x00000000	-	w=ok at_once:sel=2b lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=2b END
+q1440.es.mov_2b.try_write	OK	0x00000000	-	 caught=0 after:sel=2b END
+q1440.es.mov_2b.veh	OK	0x00000000	-	w=ok at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.mov_2b.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.es.mov_53.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53 after:sel=2b END
+q1440.es.mov_53.syscall	OK	0x00000000	-	w=ok at_once:sel=53 after:sel=53 after2:sel=53 END
+q1440.es.mov_53.Sleep50	OK	0x00000000	-	w=ok at_once:sel=53 after:sel=2b END
+q1440.es.mov_53.api	OK	0x00000000	-	w=ok at_once:sel=53 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=53 END
+q1440.es.mov_53.try_write	OK	0x00000000	-	 caught=0 after:sel=53 END
+q1440.es.mov_53.veh	OK	0x00000000	-	w=ok at_once:sel=53 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,53,33,2b continued[fs gs ds es cs ss]=53,2b,2b,53,33,2b after:sel=53 END
+q1440.es.mov_53.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=53 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.es.mov_1234.spin40ms	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b after:sel=2b END
+q1440.es.mov_1234.syscall	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b after:sel=2b after2:sel=2b END
+q1440.es.mov_1234.Sleep50	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b after:sel=2b END
+q1440.es.mov_1234.api	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=2b END
+q1440.es.mov_1234.try_write	OK	0x00000000	-	 caught=c0000005 params=2 info0=0 info1=ffffffffffffffff after:sel=2b END
+q1440.es.mov_1234.veh	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b END
+q1440.es.mov_1234.GetThreadContext.running	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b ended=1 END
+q1440.es.end	INFO	-	-	starts=1
+q1440.gs.nothing.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb after:sel=2b,base=teb END
+q1440.gs.nothing.syscall	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb after:sel=2b,base=teb after2:sel=2b,base=teb END
+q1440.gs.nothing.Sleep50	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb after:sel=2b,base=teb END
+q1440.gs.nothing.api	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=2b,base=teb END
+q1440.gs.nothing.memory	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb [&var]=c0000005 [0]=other [teb.Self]=teb after:sel=2b,base=teb END
+q1440.gs.nothing.try_av	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb caught=c0000005 info0=0 info1=0 after:sel=2b,base=teb END
+q1440.gs.nothing.try_write	OK	0x00000000	-	 caught=0 after:sel=2b,base=teb END
+q1440.gs.nothing.veh	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb+6000 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.nothing.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb+6000 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.nothing.new_thread	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb new_thread:sel=2b,base=teb after:sel=2b,base=teb END
+q1440.gs.nothing.veh_sets.0	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.veh_sets.3	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.veh_sets.2b	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.veh_sets.53	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.veh_sets.33	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.veh_sets.1234	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.SetThreadContext.0	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb+6000 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.nothing.SetThreadContext.3	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb+6000 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.nothing.SetThreadContext.2b	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb+6000 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.nothing.SetThreadContext.53	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb+6000 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.nothing.SetThreadContext.33	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb+6000 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.nothing.SetThreadContext.1234	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb+6000 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.nothing.RtlRestoreContext.0	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.RtlRestoreContext.3	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.RtlRestoreContext.2b	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.RtlRestoreContext.53	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.RtlRestoreContext.33	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.RtlRestoreContext.1234	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.NtContinue.0	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.NtContinue.3	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.NtContinue.2b	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.NtContinue.53	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.NtContinue.33	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.nothing.NtContinue.1234	OK	0x00000000	-	w=ok at_once:sel=2b,base=teb captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.push_pop.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=0 END
+q1440.gs.push_pop.syscall	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=0 after2:sel=2b,base=0 END
+q1440.gs.push_pop.Sleep50	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=teb END
+q1440.gs.push_pop.api	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=2b,base=teb END
+q1440.gs.push_pop.memory	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 [&var]=the_variable [0]=other [teb.Self]=teb after:sel=2b,base=teb END
+q1440.gs.push_pop.try_av	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 caught=c0000005 info0=0 info1=0 after:sel=2b,base=teb END
+q1440.gs.push_pop.try_write	OK	0x00000000	-	 caught=0 after:sel=2b,base=0 END
+q1440.gs.push_pop.veh	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.push_pop.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.push_pop.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.push_pop.new_thread	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 new_thread:sel=2b,base=teb after:sel=2b,base=teb END
+q1440.gs.mov_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=0,base=0 after:sel=0,base=0 END
+q1440.gs.mov_0.syscall	OK	0x00000000	-	w=ok at_once:sel=0,base=0 after:sel=0,base=0 after2:sel=0,base=0 END
+q1440.gs.mov_0.Sleep50	OK	0x00000000	-	w=ok at_once:sel=0,base=0 after:sel=2b,base=teb END
+q1440.gs.mov_0.api	OK	0x00000000	-	w=ok at_once:sel=0,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=0,base=teb END
+q1440.gs.mov_0.memory	OK	0x00000000	-	w=ok at_once:sel=0,base=0 [&var]=the_variable [0]=other [teb.Self]=teb after:sel=0,base=teb END
+q1440.gs.mov_0.try_av	OK	0x00000000	-	w=ok at_once:sel=0,base=0 caught=c0000005 info0=0 info1=0 after:sel=0,base=teb END
+q1440.gs.mov_0.try_write	OK	0x00000000	-	 caught=0 after:sel=0,base=0 END
+q1440.gs.mov_0.veh	OK	0x00000000	-	w=ok at_once:sel=0,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,0,2b,2b,33,2b continued[fs gs ds es cs ss]=53,0,2b,2b,33,2b after:sel=0,base=teb END
+q1440.gs.mov_0.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=0,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.mov_0.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=0,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.mov_0.new_thread	OK	0x00000000	-	w=ok at_once:sel=0,base=0 new_thread:sel=2b,base=teb after:sel=2b,base=teb END
+q1440.gs.mov_3.spin40ms	OK	0x00000000	-	w=ok at_once:sel=3,base=0 after:sel=0,base=0 END
+q1440.gs.mov_3.syscall	OK	0x00000000	-	w=ok at_once:sel=3,base=0 after:sel=0,base=0 after2:sel=0,base=0 END
+q1440.gs.mov_3.Sleep50	OK	0x00000000	-	w=ok at_once:sel=3,base=0 after:sel=2b,base=teb END
+q1440.gs.mov_3.api	OK	0x00000000	-	w=ok at_once:sel=3,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=0,base=teb END
+q1440.gs.mov_3.memory	OK	0x00000000	-	w=ok at_once:sel=3,base=0 [&var]=the_variable [0]=other [teb.Self]=teb after:sel=0,base=teb END
+q1440.gs.mov_3.try_av	OK	0x00000000	-	w=ok at_once:sel=3,base=0 caught=c0000005 info0=0 info1=0 after:sel=0,base=teb END
+q1440.gs.mov_3.try_write	OK	0x00000000	-	 caught=0 after:sel=0,base=0 END
+q1440.gs.mov_3.veh	OK	0x00000000	-	w=ok at_once:sel=3,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,0,2b,2b,33,2b continued[fs gs ds es cs ss]=53,0,2b,2b,33,2b after:sel=0,base=teb END
+q1440.gs.mov_3.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=3,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.mov_3.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=3,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.mov_3.new_thread	OK	0x00000000	-	w=ok at_once:sel=3,base=0 new_thread:sel=2b,base=teb after:sel=2b,base=teb END
+q1440.gs.mov_2b.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=teb END
+q1440.gs.mov_2b.syscall	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=0 after2:sel=2b,base=0 END
+q1440.gs.mov_2b.Sleep50	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=teb END
+q1440.gs.mov_2b.api	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=2b,base=teb END
+q1440.gs.mov_2b.memory	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 [&var]=the_variable [0]=other [teb.Self]=teb after:sel=2b,base=teb END
+q1440.gs.mov_2b.try_av	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 caught=c0000005 info0=0 info1=0 after:sel=2b,base=teb END
+q1440.gs.mov_2b.try_write	OK	0x00000000	-	 caught=0 after:sel=2b,base=0 END
+q1440.gs.mov_2b.veh	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.mov_2b.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.mov_2b.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.mov_2b.new_thread	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 new_thread:sel=2b,base=teb after:sel=2b,base=teb END
+q1440.gs.mov_53.spin40ms	OK	0x00000000	-	w=ok at_once:sel=53,base=0 after:sel=53,base=0 END
+q1440.gs.mov_53.syscall	OK	0x00000000	-	w=ok at_once:sel=53,base=0 after:sel=53,base=0 after2:sel=53,base=0 END
+q1440.gs.mov_53.Sleep50	OK	0x00000000	-	w=ok at_once:sel=53,base=0 after:sel=2b,base=teb END
+q1440.gs.mov_53.api	OK	0x00000000	-	w=ok at_once:sel=53,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=53,base=teb END
+q1440.gs.mov_53.memory	OK	0x00000000	-	w=ok at_once:sel=53,base=0 [&var]=the_variable [0]=other [teb.Self]=teb after:sel=53,base=teb END
+q1440.gs.mov_53.try_av	OK	0x00000000	-	w=ok at_once:sel=53,base=0 caught=c0000005 info0=0 info1=0 after:sel=53,base=teb END
+q1440.gs.mov_53.try_write	OK	0x00000000	-	 caught=0 after:sel=53,base=0 END
+q1440.gs.mov_53.veh	OK	0x00000000	-	w=ok at_once:sel=53,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,53,2b,2b,33,2b continued[fs gs ds es cs ss]=53,53,2b,2b,33,2b after:sel=53,base=teb END
+q1440.gs.mov_53.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.mov_53.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=53,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.mov_53.new_thread	OK	0x00000000	-	w=ok at_once:sel=53,base=0 new_thread:sel=2b,base=teb after:sel=2b,base=teb END
+q1440.gs.mov_23.spin40ms	OK	0x00000000	-	w=ok at_once:sel=23,base=0 after:sel=23,base=0 END
+q1440.gs.mov_23.syscall	OK	0x00000000	-	w=ok at_once:sel=23,base=0 after:sel=23,base=0 after2:sel=23,base=0 END
+q1440.gs.mov_23.Sleep50	OK	0x00000000	-	w=ok at_once:sel=23,base=0 after:sel=2b,base=teb END
+q1440.gs.mov_23.api	OK	0x00000000	-	w=ok at_once:sel=23,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=23,base=teb END
+q1440.gs.mov_23.memory	OK	0x00000000	-	w=ok at_once:sel=23,base=0 [&var]=the_variable [0]=other [teb.Self]=teb after:sel=23,base=teb END
+q1440.gs.mov_23.try_av	OK	0x00000000	-	w=ok at_once:sel=23,base=0 caught=c0000005 info0=0 info1=0 after:sel=23,base=teb END
+q1440.gs.mov_23.try_write	OK	0x00000000	-	 caught=0 after:sel=23,base=0 END
+q1440.gs.mov_23.veh	OK	0x00000000	-	w=ok at_once:sel=23,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,23,2b,2b,33,2b continued[fs gs ds es cs ss]=53,23,2b,2b,33,2b after:sel=23,base=teb END
+q1440.gs.mov_23.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=23,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.mov_23.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=23,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.mov_23.new_thread	OK	0x00000000	-	w=ok at_once:sel=23,base=0 new_thread:sel=2b,base=teb after:sel=2b,base=teb END
+q1440.gs.mov_1234.spin40ms	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b,base=teb after:sel=2b,base=teb END
+q1440.gs.mov_1234.syscall	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b,base=teb after:sel=2b,base=teb after2:sel=2b,base=teb END
+q1440.gs.mov_1234.Sleep50	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b,base=teb after:sel=2b,base=teb END
+q1440.gs.mov_1234.api	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b,base=teb lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=2b,base=teb END
+q1440.gs.mov_1234.memory	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b,base=teb [&var]=c0000005 [0]=other [teb.Self]=teb after:sel=2b,base=teb END
+q1440.gs.mov_1234.try_av	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b,base=teb caught=c0000005 info0=0 info1=0 after:sel=2b,base=teb END
+q1440.gs.mov_1234.try_write	OK	0x00000000	-	 caught=c0000005 params=2 info0=0 info1=ffffffffffffffff after:sel=2b,base=teb END
+q1440.gs.mov_1234.veh	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b,base=teb code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.mov_1234.GetThreadContext.running	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b,base=teb+6000 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.mov_1234.GetThreadContext.waiting	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b,base=teb+6000 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.mov_1234.new_thread	OK	0x00000000	-	w=c0000005(0,ffffffffffffffff) at_once:sel=2b,base=teb new_thread:sel=2b,base=teb after:sel=2b,base=teb END
+q1440.gs.wrbase_0.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=teb END
+q1440.gs.wrbase_0.syscall	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=0 after2:sel=2b,base=0 END
+q1440.gs.wrbase_0.Sleep50	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 after:sel=2b,base=teb END
+q1440.gs.wrbase_0.api	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 lasterror_kept=1 HeapAlloc=1 CreateFileW=1 CreateFileW_missing_error=3 LoadLibraryW=1 snprintf=1 after:sel=2b,base=teb END
+q1440.gs.wrbase_0.memory	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 [&var]=the_variable [0]=other [teb.Self]=teb after:sel=2b,base=teb END
+q1440.gs.wrbase_0.try_av	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 caught=c0000005 info0=0 info1=0 after:sel=2b,base=teb END
+q1440.gs.wrbase_0.try_write	OK	0x00000000	-	 caught=0 after:sel=2b,base=0 END
+q1440.gs.wrbase_0.veh	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.wrbase_0.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.wrbase_0.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.wrbase_0.new_thread	OK	0x00000000	-	w=ok at_once:sel=2b,base=0 new_thread:sel=2b,base=teb after:sel=2b,base=teb END
+q1440.gs.wrbase_own.spin40ms	OK	0x00000000	-	w=ok at_once:sel=2b,base=own after:sel=2b,base=teb END
+q1440.gs.wrbase_own.syscall	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own after:sel=2b,base=own after2:sel=2b,base=own END
+q1440.gs.wrbase_own.Sleep50	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own
+q1440.gs.wrbase_own.api	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own
+q1440.gs.wrbase_own.memory	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own
+q1440.gs.wrbase_own.try_av	OK	0x00000000	-	w=ok at_once:sel=2b,base=own caught=c0000005 info0=0 info1=0 after:sel=2b,base=teb END
+q1440.gs.wrbase_own.try_write	OK	0xC0000005	-	 caught=0 after:sel=2b,base=own END
+q1440.gs.wrbase_own.veh	OK	0x00000000	-	w=ok at_once:sel=2b,base=own code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.wrbase_own.GetThreadContext.running	OK	0x00000000	-	w=ok at_once:sel=2b,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.wrbase_own.GetThreadContext.waiting	OK	0x00000000	-	w=ok at_once:sel=2b,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.wrbase_own.new_thread	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own
+q1440.gs.wrbase_own.veh_sets.0	OK	0x00000000	-	w=ok at_once:sel=2b,base=own code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.wrbase_own.veh_sets.3	OK	0x00000000	-	w=ok at_once:sel=2b,base=own code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.wrbase_own.veh_sets.2b	OK	0x00000000	-	w=ok at_once:sel=2b,base=own code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.wrbase_own.veh_sets.53	OK	0x00000000	-	w=ok at_once:sel=2b,base=own code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.wrbase_own.veh_sets.33	OK	0x00000000	-	w=ok at_once:sel=2b,base=own code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.wrbase_own.veh_sets.1234	OK	0x00000000	-	w=ok at_once:sel=2b,base=own code=c0000005 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b live_in_handler[fs gs ds es cs ss]=53,2b,2b,2b,33,2b continued[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=teb END
+q1440.gs.wrbase_own.SetThreadContext.0	OK	0x00000000	-	w=ok at_once:sel=2b,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.wrbase_own.SetThreadContext.3	OK	0x00000000	-	w=ok at_once:sel=2b,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.wrbase_own.SetThreadContext.2b	OK	0x00000000	-	w=ok at_once:sel=2b,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.wrbase_own.SetThreadContext.53	OK	0x00000000	-	w=ok at_once:sel=2b,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.wrbase_own.SetThreadContext.33	OK	0x00000000	-	w=ok at_once:sel=2b,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.wrbase_own.SetThreadContext.1234	OK	0x00000000	-	w=ok at_once:sel=2b,base=own SuspendThread=0 Get=1 context[fs gs ds es cs ss]=53,2b,2b,2b,33,2b Set=1 error=0 then[fs gs ds es cs ss]=53,2b,2b,2b,33,2b ResumeThread=1 after:sel=2b,base=teb+6000 ended=1 END
+q1440.gs.wrbase_own.RtlRestoreContext.0	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=own END
+q1440.gs.wrbase_own.RtlRestoreContext.3	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=own END
+q1440.gs.wrbase_own.RtlRestoreContext.2b	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=own END
+q1440.gs.wrbase_own.RtlRestoreContext.53	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=own END
+q1440.gs.wrbase_own.RtlRestoreContext.33	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=own END
+q1440.gs.wrbase_own.RtlRestoreContext.1234	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=own END
+q1440.gs.wrbase_own.NtContinue.0	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=own END
+q1440.gs.wrbase_own.NtContinue.3	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=own END
+q1440.gs.wrbase_own.NtContinue.2b	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=own END
+q1440.gs.wrbase_own.NtContinue.53	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=own END
+q1440.gs.wrbase_own.NtContinue.33	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=own END
+q1440.gs.wrbase_own.NtContinue.1234	OK	0xC0000005	-	w=ok at_once:sel=2b,base=own captured[fs gs ds es cs ss]=53,2b,2b,2b,33,2b now[fs gs ds es cs ss]=53,2b,2b,2b,33,2b after:sel=2b,base=own END
+q1440.gs.end	INFO	-	-	starts=1

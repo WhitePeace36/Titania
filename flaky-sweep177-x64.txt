@@ -1,0 +1,4 @@
+q1440.ldap.StartTLS_then_bind.bound_before.yes_then_closed
+q1440.ldap.StartTLS_then_bind.StartTLS_twice.refused_first
+q1440.ldap.StartTLS_then_bind.StartTLS_twice.yes_then_closed_first
+q1440.ldap.StartTLS_then_bind.yes_after_3_s

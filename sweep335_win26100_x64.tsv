@@ -1,0 +1,639 @@
+#oracle v2 suite=q1440conf ptr=8 groups=7
+q1440.stub.bytes.NtQueryInformationProcess	OK	0x00000000	-	align16=0 4C8BD1B8 19000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtClose	OK	0x00000000	-	align16=0 4C8BD1B8 0F000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtCreateFile	OK	0x00000000	-	align16=0 4C8BD1B8 55000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtReadFile	OK	0x00000000	-	align16=0 4C8BD1B8 06000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtDelayExecution	OK	0x00000000	-	align16=0 4C8BD1B8 34000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtTerminateProcess	OK	0x00000000	-	align16=0 4C8BD1B8 2C000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtQuerySystemTime	OK	0x00000000	-	align16=0 E93BB9F8 FF666666 0F1F8400 00000000 4C8BD1B8 5B000000 F6042508 03FE7F01 file image: the same
+q1440.stub.bytes.NtTestAlert	OK	0x00000000	-	align16=0 4C8BD1B8 D3010000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtContinue	OK	0x00000000	-	align16=0 4C8BD1B8 43000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtSetContextThread	OK	0x00000000	-	align16=0 4C8BD1B8 9A010000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtAllocateVirtualMemory	OK	0x00000000	-	align16=0 4C8BD1B8 18000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtProtectVirtualMemory	OK	0x00000000	-	align16=0 4C8BD1B8 50000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtCreateThreadEx	OK	0x00000000	-	align16=0 4C8BD1B8 C9000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtWaitForSingleObject	OK	0x00000000	-	align16=0 4C8BD1B8 04000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtQueryPerformanceCounter	OK	0x00000000	-	align16=0 4C8BD1B8 31000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtQueryInformationThread	OK	0x00000000	-	align16=0 4C8BD1B8 25000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtSetInformationProcess	OK	0x00000000	-	align16=0 4C8BD1B8 1C000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtQuerySystemInformation	OK	0x00000000	-	align16=0 4C8BD1B8 36000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtRaiseException	OK	0x00000000	-	align16=0 4C8BD1B8 74010000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtCallbackReturn	OK	0x00000000	-	align16=0 4C8BD1B8 05000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtMapViewOfSection	OK	0x00000000	-	align16=0 4C8BD1B8 28000000 F6042508 03FE7F01 75030F05 C3CD2EC3 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.NtGetTickCount	OK	0x00000000	-	align16=0 E9FBDAFD FFCCCCCC CCCCCCCC CCCCCCCC CCCCCCCC CCCC6666 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.KiUserApcDispatcher	OK	0x00000000	-	align16=0 488B4C24 18488BC1 4C8BCC48 C1F90248 8B542408 48F7D94C 8B442410 480FA4C9 file image: the same
+q1440.stub.bytes.KiUserExceptionDispatcher	OK	0x00000000	-	align16=0 FC488B05 20D00700 4885C074 0F488BCC 4881C1F0 04000048 8BD4FFD0 488BCC48 file image: the same
+q1440.stub.bytes.KiUserCallbackDispatcher	OK	0x00000000	-	align16=0 488B4C24 208B5424 28448B44 242C6548 8B042560 0000004C 8B48584B 8B04C1E8 file image: the same
+q1440.stub.bytes.LdrInitializeThunk	OK	0x00000000	-	align16=0 40534883 EC20488B D9E81A00 0000B201 488BCBE8 089F0700 8BC8E8B1 57F2FFCC file image: the same
+q1440.stub.bytes.RtlUserThreadStart	OK	0x00000000	-	align16=0 4883EC48 4C8BC948 8B058204 19004885 C0742448 8D0DC6EC FCFF4C8B C2498BD1 file image: the same
+q1440.stub.bytes.DbgBreakPoint	OK	0x00000000	-	align16=0 CCC3CCCC CCCCCCCC 0F1F8400 00000000 CCC3CCCC CCCCCCCC 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.DbgUserBreakPoint	OK	0x00000000	-	align16=0 CCC3CCCC CCCCCCCC 0F1F8400 00000000 CCC3CCCC CCCCCCCC 0F1F8400 00000000 file image: the same
+q1440.stub.bytes.RtlGetCurrentPeb	OK	0x00000000	-	align16=0 65488B04 25300000 00488B40 60C3CCCC CCCCCCCC CCCCCCCC CCCCCCCC CCCCCCCC file image: the same
+q1440.stub.bytes.NtCurrentTeb	OK	0x00000000	-	not exported
+q1440.stub.a_copy_is_called	OK	0x00000000	-	 copy=0 own id=1
+q1440.stub.end	INFO	-	-	starts=1
+q1440.close.plain.NtClose(0)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtClose(-1)	OK	-	-	0/0 handler=0
+q1440.close.plain.NtClose(-2)	OK	-	-	0/0 handler=0
+q1440.close.plain.NtClose(-3)	OK	-	-	0/0 handler=0
+q1440.close.plain.NtClose(-4)	OK	-	-	0/0 handler=0
+q1440.close.plain.NtClose(-5)	OK	-	-	0/0 handler=0
+q1440.close.plain.NtClose(-6)	OK	-	-	0/0 handler=0
+q1440.close.plain.NtClose(-7)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtClose(1)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtClose(3)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtClose(DEADBEEF)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtClose(7FFFFFFC)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtClose(FFF0)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtClose(closed_before)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtClose(protected)	OK	-	-	C0000235/0 handler=0
+q1440.close.plain.CloseHandle(0)	OK	-	-	0/6 handler=0
+q1440.close.plain.CloseHandle(-1)	OK	-	-	1/0 handler=0
+q1440.close.plain.CloseHandle(-2)	OK	-	-	1/0 handler=0
+q1440.close.plain.CloseHandle(-3)	OK	-	-	1/0 handler=0
+q1440.close.plain.CloseHandle(-4)	OK	-	-	1/0 handler=0
+q1440.close.plain.CloseHandle(-5)	OK	-	-	1/0 handler=0
+q1440.close.plain.CloseHandle(-6)	OK	-	-	1/0 handler=0
+q1440.close.plain.CloseHandle(-7)	OK	-	-	0/6 handler=0
+q1440.close.plain.CloseHandle(1)	OK	-	-	0/6 handler=0
+q1440.close.plain.CloseHandle(3)	OK	-	-	0/6 handler=0
+q1440.close.plain.CloseHandle(DEADBEEF)	OK	-	-	0/6 handler=0
+q1440.close.plain.CloseHandle(7FFFFFFC)	OK	-	-	0/6 handler=0
+q1440.close.plain.CloseHandle(FFF0)	OK	-	-	0/6 handler=0
+q1440.close.plain.CloseHandle(closed_before)	OK	-	-	0/6 handler=0
+q1440.close.plain.CloseHandle(protected)	OK	-	-	0/6 handler=0
+q1440.close.plain.WaitForSingleObject(0)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.plain.WaitForSingleObject(-1)	OK	-	-	102/0 handler=0
+q1440.close.plain.WaitForSingleObject(-2)	OK	-	-	102/0 handler=0
+q1440.close.plain.WaitForSingleObject(-3)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.plain.WaitForSingleObject(-4)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.plain.WaitForSingleObject(-5)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.plain.WaitForSingleObject(-6)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.plain.WaitForSingleObject(-7)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.plain.WaitForSingleObject(1)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.plain.WaitForSingleObject(3)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.plain.WaitForSingleObject(DEADBEEF)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.plain.WaitForSingleObject(7FFFFFFC)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.plain.WaitForSingleObject(FFF0)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.plain.WaitForSingleObject(closed_before)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.plain.WaitForSingleObject(protected)	OK	-	-	102/0 handler=0
+q1440.close.plain.NtDuplicateObject(0)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject(-1)	OK	-	-	0/0 handler=0
+q1440.close.plain.NtDuplicateObject(-2)	OK	-	-	0/0 handler=0
+q1440.close.plain.NtDuplicateObject(-3)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject(-4)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject(-5)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject(-6)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject(-7)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject(1)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject(3)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject(DEADBEEF)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject(7FFFFFFC)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject(FFF0)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject(closed_before)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject(protected)	OK	-	-	0/0 handler=0
+q1440.close.plain.SetEvent(0)	OK	-	-	0/6 handler=0
+q1440.close.plain.SetEvent(-1)	OK	-	-	0/6 handler=0
+q1440.close.plain.SetEvent(-2)	OK	-	-	0/6 handler=0
+q1440.close.plain.SetEvent(-3)	OK	-	-	0/6 handler=0
+q1440.close.plain.SetEvent(-4)	OK	-	-	0/6 handler=0
+q1440.close.plain.SetEvent(-5)	OK	-	-	0/6 handler=0
+q1440.close.plain.SetEvent(-6)	OK	-	-	0/6 handler=0
+q1440.close.plain.SetEvent(-7)	OK	-	-	0/6 handler=0
+q1440.close.plain.SetEvent(1)	OK	-	-	0/6 handler=0
+q1440.close.plain.SetEvent(3)	OK	-	-	0/6 handler=0
+q1440.close.plain.SetEvent(DEADBEEF)	OK	-	-	0/6 handler=0
+q1440.close.plain.SetEvent(7FFFFFFC)	OK	-	-	0/6 handler=0
+q1440.close.plain.SetEvent(FFF0)	OK	-	-	0/6 handler=0
+q1440.close.plain.SetEvent(closed_before)	OK	-	-	0/6 handler=0
+q1440.close.plain.SetEvent(protected)	OK	-	-	1/0 handler=0
+q1440.close.plain.NtDuplicateObject_close_source(0)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject_close_source(-1)	OK	-	-	0/0 handler=0
+q1440.close.plain.NtDuplicateObject_close_source(-2)	OK	-	-	0/0 handler=0
+q1440.close.plain.NtDuplicateObject_close_source(-3)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject_close_source(-4)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject_close_source(-5)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject_close_source(-6)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject_close_source(-7)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject_close_source(1)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject_close_source(3)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject_close_source(DEADBEEF)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject_close_source(7FFFFFFC)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject_close_source(FFF0)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject_close_source(closed_before)	OK	-	-	C0000008/0 handler=0
+q1440.close.plain.NtDuplicateObject_close_source(protected)	OK	-	-	0/0 handler=0
+q1440.close.plain.GetHandleInformation(0)	OK	-	-	0/6 handler=0
+q1440.close.plain.GetHandleInformation(-1)	OK	-	-	1/0 handler=0
+q1440.close.plain.GetHandleInformation(-2)	OK	-	-	1/0 handler=0
+q1440.close.plain.GetHandleInformation(-3)	OK	-	-	0/6 handler=0
+q1440.close.plain.GetHandleInformation(-4)	OK	-	-	0/6 handler=0
+q1440.close.plain.GetHandleInformation(-5)	OK	-	-	0/6 handler=0
+q1440.close.plain.GetHandleInformation(-6)	OK	-	-	0/6 handler=0
+q1440.close.plain.GetHandleInformation(-7)	OK	-	-	0/6 handler=0
+q1440.close.plain.GetHandleInformation(1)	OK	-	-	0/6 handler=0
+q1440.close.plain.GetHandleInformation(3)	OK	-	-	0/6 handler=0
+q1440.close.plain.GetHandleInformation(DEADBEEF)	OK	-	-	0/6 handler=0
+q1440.close.plain.GetHandleInformation(7FFFFFFC)	OK	-	-	0/6 handler=0
+q1440.close.plain.GetHandleInformation(FFF0)	OK	-	-	0/6 handler=0
+q1440.close.plain.GetHandleInformation(closed_before)	OK	-	-	0/6 handler=0
+q1440.close.plain.GetHandleInformation(protected)	OK	-	-	1/0 handler=0
+q1440.close.plain.run	OK	0x00000000	-	lines=105
+q1440.close.strict.policy	OK	-	-	1
+q1440.close.strict.NtClose(0)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtClose(-1)	OK	-	-	0/0 handler=0
+q1440.close.strict.NtClose(-2)	OK	-	-	0/0 handler=0
+q1440.close.strict.NtClose(-3)	OK	-	-	0/0 handler=0
+q1440.close.strict.NtClose(-4)	OK	-	-	0/0 handler=0
+q1440.close.strict.NtClose(-5)	OK	-	-	0/0 handler=0
+q1440.close.strict.NtClose(-6)	OK	-	-	0/0 handler=0
+q1440.close.strict.NtClose(-7)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtClose(1)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtClose(3)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtClose(DEADBEEF)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtClose(7FFFFFFC)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtClose(FFF0)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtClose(closed_before)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtClose(protected)	OK	-	-	C0000235/0 handler=0
+q1440.close.strict.CloseHandle(0)	OK	-	-	0/6 handler=0
+q1440.close.strict.CloseHandle(-1)	OK	-	-	1/0 handler=0
+q1440.close.strict.CloseHandle(-2)	OK	-	-	1/0 handler=0
+q1440.close.strict.CloseHandle(-3)	OK	-	-	1/0 handler=0
+q1440.close.strict.CloseHandle(-4)	OK	-	-	1/0 handler=0
+q1440.close.strict.CloseHandle(-5)	OK	-	-	1/0 handler=0
+q1440.close.strict.CloseHandle(-6)	OK	-	-	1/0 handler=0
+q1440.close.strict.CloseHandle(-7)	OK	-	-	0/6 handler=0
+q1440.close.strict.CloseHandle(1)	OK	-	-	0/6 handler=0
+q1440.close.strict.CloseHandle(3)	OK	-	-	0/6 handler=0
+q1440.close.strict.CloseHandle(DEADBEEF)	OK	-	-	0/6 handler=0
+q1440.close.strict.CloseHandle(7FFFFFFC)	OK	-	-	0/6 handler=0
+q1440.close.strict.CloseHandle(FFF0)	OK	-	-	0/6 handler=0
+q1440.close.strict.CloseHandle(closed_before)	OK	-	-	0/6 handler=0
+q1440.close.strict.CloseHandle(protected)	OK	-	-	0/6 handler=0
+q1440.close.strict.WaitForSingleObject(0)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.strict.WaitForSingleObject(-1)	OK	-	-	102/0 handler=0
+q1440.close.strict.WaitForSingleObject(-2)	OK	-	-	102/0 handler=0
+q1440.close.strict.WaitForSingleObject(-3)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.strict.WaitForSingleObject(-4)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.strict.WaitForSingleObject(-5)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.strict.WaitForSingleObject(-6)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.strict.WaitForSingleObject(-7)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.strict.WaitForSingleObject(1)	OK	-	-	FFFFFFFF/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict.WaitForSingleObject(3)	OK	-	-	FFFFFFFF/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict.WaitForSingleObject(DEADBEEF)	OK	-	-	FFFFFFFF/6 handler=0
+q1440.close.strict.WaitForSingleObject(7FFFFFFC)	OK	-	-	FFFFFFFF/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict.WaitForSingleObject(FFF0)	OK	-	-	FFFFFFFF/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict.WaitForSingleObject(closed_before)	OK	-	-	FFFFFFFF/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict.WaitForSingleObject(protected)	OK	-	-	102/0 handler=0
+q1440.close.strict.NtDuplicateObject(0)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject(-1)	OK	-	-	0/0 handler=0
+q1440.close.strict.NtDuplicateObject(-2)	OK	-	-	0/0 handler=0
+q1440.close.strict.NtDuplicateObject(-3)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject(-4)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject(-5)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject(-6)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject(-7)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject(1)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject(3)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject(DEADBEEF)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject(7FFFFFFC)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject(FFF0)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject(closed_before)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject(protected)	OK	-	-	0/0 handler=0
+q1440.close.strict.SetEvent(0)	OK	-	-	0/6 handler=0
+q1440.close.strict.SetEvent(-1)	OK	-	-	0/6 handler=0
+q1440.close.strict.SetEvent(-2)	OK	-	-	0/6 handler=0
+q1440.close.strict.SetEvent(-3)	OK	-	-	0/6 handler=0
+q1440.close.strict.SetEvent(-4)	OK	-	-	0/6 handler=0
+q1440.close.strict.SetEvent(-5)	OK	-	-	0/6 handler=0
+q1440.close.strict.SetEvent(-6)	OK	-	-	0/6 handler=0
+q1440.close.strict.SetEvent(-7)	OK	-	-	0/6 handler=0
+q1440.close.strict.SetEvent(1)	OK	-	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict.SetEvent(3)	OK	-	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict.SetEvent(DEADBEEF)	OK	-	-	0/6 handler=0
+q1440.close.strict.SetEvent(7FFFFFFC)	OK	-	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict.SetEvent(FFF0)	OK	-	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict.SetEvent(closed_before)	OK	-	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict.SetEvent(protected)	OK	-	-	1/0 handler=0
+q1440.close.strict.NtDuplicateObject_close_source(0)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject_close_source(-1)	OK	-	-	0/0 handler=0
+q1440.close.strict.NtDuplicateObject_close_source(-2)	OK	-	-	0/0 handler=0
+q1440.close.strict.NtDuplicateObject_close_source(-3)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject_close_source(-4)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject_close_source(-5)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject_close_source(-6)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject_close_source(-7)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject_close_source(1)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject_close_source(3)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject_close_source(DEADBEEF)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject_close_source(7FFFFFFC)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject_close_source(FFF0)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject_close_source(closed_before)	OK	-	-	C0000008/0 handler=0
+q1440.close.strict.NtDuplicateObject_close_source(protected)	OK	-	-	0/0 handler=0
+q1440.close.strict.GetHandleInformation(0)	OK	-	-	0/6 handler=0
+q1440.close.strict.GetHandleInformation(-1)	OK	-	-	1/0 handler=0
+q1440.close.strict.GetHandleInformation(-2)	OK	-	-	1/0 handler=0
+q1440.close.strict.GetHandleInformation(-3)	OK	-	-	0/6 handler=0
+q1440.close.strict.GetHandleInformation(-4)	OK	-	-	0/6 handler=0
+q1440.close.strict.GetHandleInformation(-5)	OK	-	-	0/6 handler=0
+q1440.close.strict.GetHandleInformation(-6)	OK	-	-	0/6 handler=0
+q1440.close.strict.GetHandleInformation(-7)	OK	-	-	0/6 handler=0
+q1440.close.strict.GetHandleInformation(1)	OK	-	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict.GetHandleInformation(3)	OK	-	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict.GetHandleInformation(DEADBEEF)	OK	-	-	0/6 handler=0
+q1440.close.strict.GetHandleInformation(7FFFFFFC)	OK	-	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict.GetHandleInformation(FFF0)	OK	-	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict.GetHandleInformation(closed_before)	OK	-	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict.GetHandleInformation(protected)	OK	-	-	1/0 handler=0
+q1440.close.strict.run	OK	0x00000000	-	lines=106
+q1440.close.under_a_debugger.run	OK	0x00000000	-	exit code=0
+q1440.close.under_a_debugger.NtClose(0)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtClose(-1)	OK	0x00000000	-	0/0 handler=0
+q1440.close.under_a_debugger.NtClose(-2)	OK	0x00000000	-	0/0 handler=0
+q1440.close.under_a_debugger.NtClose(-3)	OK	0x00000000	-	0/0 handler=0
+q1440.close.under_a_debugger.NtClose(-4)	OK	0x00000000	-	0/0 handler=0
+q1440.close.under_a_debugger.NtClose(-5)	OK	0x00000000	-	0/0 handler=0
+q1440.close.under_a_debugger.NtClose(-6)	OK	0x00000000	-	0/0 handler=0
+q1440.close.under_a_debugger.NtClose(-7)	OK	0x00000000	-	C0000008/0 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.NtClose(1)	OK	0x00000000	-	C0000008/0 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.NtClose(3)	OK	0x00000000	-	C0000008/0 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.NtClose(DEADBEEF)	OK	0x00000000	-	C0000008/0 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.NtClose(7FFFFFFC)	OK	0x00000000	-	C0000008/0 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.NtClose(FFF0)	OK	0x00000000	-	C0000008/0 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.NtClose(closed_before)	OK	0x00000000	-	C0000008/0 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.NtClose(protected)	OK	0x00000000	-	C0000235/0 handler=1 {C0000235 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.CloseHandle(0)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.CloseHandle(-1)	OK	0x00000000	-	1/0 handler=0
+q1440.close.under_a_debugger.CloseHandle(-2)	OK	0x00000000	-	1/0 handler=0
+q1440.close.under_a_debugger.CloseHandle(-3)	OK	0x00000000	-	1/0 handler=0
+q1440.close.under_a_debugger.CloseHandle(-4)	OK	0x00000000	-	1/0 handler=0
+q1440.close.under_a_debugger.CloseHandle(-5)	OK	0x00000000	-	1/0 handler=0
+q1440.close.under_a_debugger.CloseHandle(-6)	OK	0x00000000	-	1/0 handler=0
+q1440.close.under_a_debugger.CloseHandle(-7)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.CloseHandle(1)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.CloseHandle(3)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.CloseHandle(DEADBEEF)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.CloseHandle(7FFFFFFC)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.CloseHandle(FFF0)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.CloseHandle(closed_before)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.CloseHandle(protected)	OK	0x00000000	-	0/6 handler=1 {C0000235 flags=80 in ntdll n=0}
+q1440.close.under_a_debugger.WaitForSingleObject(0)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.under_a_debugger.WaitForSingleObject(-1)	OK	0x00000000	-	102/0 handler=0
+q1440.close.under_a_debugger.WaitForSingleObject(-2)	OK	0x00000000	-	102/0 handler=0
+q1440.close.under_a_debugger.WaitForSingleObject(-3)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.under_a_debugger.WaitForSingleObject(-4)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.under_a_debugger.WaitForSingleObject(-5)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.under_a_debugger.WaitForSingleObject(-6)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.under_a_debugger.WaitForSingleObject(-7)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.under_a_debugger.WaitForSingleObject(1)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.under_a_debugger.WaitForSingleObject(3)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.under_a_debugger.WaitForSingleObject(DEADBEEF)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.under_a_debugger.WaitForSingleObject(7FFFFFFC)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.under_a_debugger.WaitForSingleObject(FFF0)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.under_a_debugger.WaitForSingleObject(closed_before)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.under_a_debugger.WaitForSingleObject(protected)	OK	0x00000000	-	102/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject(0)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject(-1)	OK	0x00000000	-	0/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject(-2)	OK	0x00000000	-	0/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject(-3)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject(-4)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject(-5)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject(-6)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject(-7)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject(1)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject(3)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject(DEADBEEF)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject(7FFFFFFC)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject(FFF0)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject(closed_before)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject(protected)	OK	0x00000000	-	0/0 handler=0
+q1440.close.under_a_debugger.SetEvent(0)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.SetEvent(-1)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.SetEvent(-2)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.SetEvent(-3)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.SetEvent(-4)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.SetEvent(-5)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.SetEvent(-6)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.SetEvent(-7)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.SetEvent(1)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.SetEvent(3)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.SetEvent(DEADBEEF)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.SetEvent(7FFFFFFC)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.SetEvent(FFF0)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.SetEvent(closed_before)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.SetEvent(protected)	OK	0x00000000	-	1/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject_close_source(0)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject_close_source(-1)	OK	0x00000000	-	0/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject_close_source(-2)	OK	0x00000000	-	0/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject_close_source(-3)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject_close_source(-4)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject_close_source(-5)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject_close_source(-6)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject_close_source(-7)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject_close_source(1)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject_close_source(3)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject_close_source(DEADBEEF)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject_close_source(7FFFFFFC)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject_close_source(FFF0)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject_close_source(closed_before)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.under_a_debugger.NtDuplicateObject_close_source(protected)	OK	0x00000000	-	0/0 handler=0
+q1440.close.under_a_debugger.GetHandleInformation(0)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.GetHandleInformation(-1)	OK	0x00000000	-	1/0 handler=0
+q1440.close.under_a_debugger.GetHandleInformation(-2)	OK	0x00000000	-	1/0 handler=0
+q1440.close.under_a_debugger.GetHandleInformation(-3)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.GetHandleInformation(-4)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.GetHandleInformation(-5)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.GetHandleInformation(-6)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.GetHandleInformation(-7)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.GetHandleInformation(1)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.GetHandleInformation(3)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.GetHandleInformation(DEADBEEF)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.GetHandleInformation(7FFFFFFC)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.GetHandleInformation(FFF0)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.GetHandleInformation(closed_before)	OK	0x00000000	-	0/6 handler=0
+q1440.close.under_a_debugger.GetHandleInformation(protected)	OK	0x00000000	-	1/0 handler=0
+q1440.close.strict_under_a_debugger.run	OK	0x00000000	-	exit code=0
+q1440.close.strict_under_a_debugger.policy	OK	0x00000000	-	1
+q1440.close.strict_under_a_debugger.NtClose(0)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtClose(-1)	OK	0x00000000	-	0/0 handler=0
+q1440.close.strict_under_a_debugger.NtClose(-2)	OK	0x00000000	-	0/0 handler=0
+q1440.close.strict_under_a_debugger.NtClose(-3)	OK	0x00000000	-	0/0 handler=0
+q1440.close.strict_under_a_debugger.NtClose(-4)	OK	0x00000000	-	0/0 handler=0
+q1440.close.strict_under_a_debugger.NtClose(-5)	OK	0x00000000	-	0/0 handler=0
+q1440.close.strict_under_a_debugger.NtClose(-6)	OK	0x00000000	-	0/0 handler=0
+q1440.close.strict_under_a_debugger.NtClose(-7)	OK	0x00000000	-	C0000008/0 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.NtClose(1)	OK	0x00000000	-	C0000008/0 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.NtClose(3)	OK	0x00000000	-	C0000008/0 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.NtClose(DEADBEEF)	OK	0x00000000	-	C0000008/0 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.NtClose(7FFFFFFC)	OK	0x00000000	-	C0000008/0 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.NtClose(FFF0)	OK	0x00000000	-	C0000008/0 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.NtClose(closed_before)	OK	0x00000000	-	C0000008/0 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.NtClose(protected)	OK	0x00000000	-	C0000235/0 handler=1 {C0000235 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.CloseHandle(0)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.CloseHandle(-1)	OK	0x00000000	-	1/0 handler=0
+q1440.close.strict_under_a_debugger.CloseHandle(-2)	OK	0x00000000	-	1/0 handler=0
+q1440.close.strict_under_a_debugger.CloseHandle(-3)	OK	0x00000000	-	1/0 handler=0
+q1440.close.strict_under_a_debugger.CloseHandle(-4)	OK	0x00000000	-	1/0 handler=0
+q1440.close.strict_under_a_debugger.CloseHandle(-5)	OK	0x00000000	-	1/0 handler=0
+q1440.close.strict_under_a_debugger.CloseHandle(-6)	OK	0x00000000	-	1/0 handler=0
+q1440.close.strict_under_a_debugger.CloseHandle(-7)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.CloseHandle(1)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.CloseHandle(3)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.CloseHandle(DEADBEEF)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.CloseHandle(7FFFFFFC)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.CloseHandle(FFF0)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.CloseHandle(closed_before)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.CloseHandle(protected)	OK	0x00000000	-	0/6 handler=1 {C0000235 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.WaitForSingleObject(0)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.strict_under_a_debugger.WaitForSingleObject(-1)	OK	0x00000000	-	102/0 handler=0
+q1440.close.strict_under_a_debugger.WaitForSingleObject(-2)	OK	0x00000000	-	102/0 handler=0
+q1440.close.strict_under_a_debugger.WaitForSingleObject(-3)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.strict_under_a_debugger.WaitForSingleObject(-4)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.strict_under_a_debugger.WaitForSingleObject(-5)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.strict_under_a_debugger.WaitForSingleObject(-6)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.strict_under_a_debugger.WaitForSingleObject(-7)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.strict_under_a_debugger.WaitForSingleObject(1)	OK	0x00000000	-	FFFFFFFF/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.WaitForSingleObject(3)	OK	0x00000000	-	FFFFFFFF/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.WaitForSingleObject(DEADBEEF)	OK	0x00000000	-	FFFFFFFF/6 handler=0
+q1440.close.strict_under_a_debugger.WaitForSingleObject(7FFFFFFC)	OK	0x00000000	-	FFFFFFFF/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.WaitForSingleObject(FFF0)	OK	0x00000000	-	FFFFFFFF/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.WaitForSingleObject(closed_before)	OK	0x00000000	-	FFFFFFFF/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.WaitForSingleObject(protected)	OK	0x00000000	-	102/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject(0)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject(-1)	OK	0x00000000	-	0/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject(-2)	OK	0x00000000	-	0/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject(-3)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject(-4)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject(-5)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject(-6)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject(-7)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject(1)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject(3)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject(DEADBEEF)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject(7FFFFFFC)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject(FFF0)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject(closed_before)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject(protected)	OK	0x00000000	-	0/0 handler=0
+q1440.close.strict_under_a_debugger.SetEvent(0)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.SetEvent(-1)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.SetEvent(-2)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.SetEvent(-3)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.SetEvent(-4)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.SetEvent(-5)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.SetEvent(-6)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.SetEvent(-7)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.SetEvent(1)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.SetEvent(3)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.SetEvent(DEADBEEF)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.SetEvent(7FFFFFFC)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.SetEvent(FFF0)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.SetEvent(closed_before)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.SetEvent(protected)	OK	0x00000000	-	1/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject_close_source(0)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject_close_source(-1)	OK	0x00000000	-	0/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject_close_source(-2)	OK	0x00000000	-	0/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject_close_source(-3)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject_close_source(-4)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject_close_source(-5)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject_close_source(-6)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject_close_source(-7)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject_close_source(1)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject_close_source(3)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject_close_source(DEADBEEF)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject_close_source(7FFFFFFC)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject_close_source(FFF0)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject_close_source(closed_before)	OK	0x00000000	-	C0000008/0 handler=0
+q1440.close.strict_under_a_debugger.NtDuplicateObject_close_source(protected)	OK	0x00000000	-	0/0 handler=0
+q1440.close.strict_under_a_debugger.GetHandleInformation(0)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.GetHandleInformation(-1)	OK	0x00000000	-	1/0 handler=0
+q1440.close.strict_under_a_debugger.GetHandleInformation(-2)	OK	0x00000000	-	1/0 handler=0
+q1440.close.strict_under_a_debugger.GetHandleInformation(-3)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.GetHandleInformation(-4)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.GetHandleInformation(-5)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.GetHandleInformation(-6)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.GetHandleInformation(-7)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.GetHandleInformation(1)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.GetHandleInformation(3)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.GetHandleInformation(DEADBEEF)	OK	0x00000000	-	0/6 handler=0
+q1440.close.strict_under_a_debugger.GetHandleInformation(7FFFFFFC)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.GetHandleInformation(FFF0)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.GetHandleInformation(closed_before)	OK	0x00000000	-	0/6 handler=1 {C0000008 flags=80 in ntdll n=0}
+q1440.close.strict_under_a_debugger.GetHandleInformation(protected)	OK	0x00000000	-	1/0 handler=0
+q1440.close.end	INFO	-	-	starts=1
+q1440.ods.no_debugger.OutputDebugStringA	OK	-	-	last error=77 handler=1 {40010006 flags=80 in another module n=2 8 address text=hello A}
+q1440.ods.no_debugger.OutputDebugStringW	OK	-	-	last error=77 handler=1 {4001000A flags=80 in another module n=4 8 address 8 address text=hello W}
+q1440.ods.no_debugger.OutputDebugStringA(empty)	OK	-	-	last error=77 handler=1 {40010006 flags=80 in another module n=2 1 address text=}
+q1440.ods.no_debugger.OutputDebugStringW(empty)	OK	-	-	last error=77 handler=1 {4001000A flags=80 in another module n=4 1 address 1 address text=}
+q1440.ods.no_debugger.OutputDebugStringA(NULL)	OK	-	-	last error=77 handler=1 {40010006 flags=80 in another module n=2 1 address text=}
+q1440.ods.no_debugger.OutputDebugStringW(NULL)	OK	-	-	last error=77 handler=1 {4001000A flags=80 in another module n=4 1 address 1 address text=}
+q1440.ods.no_debugger.DbgPrint	OK	-	-	last error=77 handler=0
+q1440.ods.no_debugger.RaiseException(40010007,0 parameters)	OK	-	-	handler=1 {40010007 flags=80 in another module n=0}
+q1440.ods.no_debugger.RaiseException(40010007,2 parameters)	OK	-	-	handler=1 {40010007 flags=80 in another module n=2 5 7}
+q1440.ods.no_debugger.RaiseException(40010007,4 parameters)	OK	-	-	handler=1 {40010007 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.no_debugger.RaiseException(40010005,0 parameters)	OK	-	-	handler=1 {40010005 flags=80 in another module n=0}
+q1440.ods.no_debugger.RaiseException(40010005,2 parameters)	OK	-	-	handler=1 {40010005 flags=80 in another module n=2 5 7}
+q1440.ods.no_debugger.RaiseException(40010005,4 parameters)	OK	-	-	handler=1 {40010005 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.no_debugger.RaiseException(40010008,0 parameters)	OK	-	-	handler=1 {40010008 flags=80 in another module n=0}
+q1440.ods.no_debugger.RaiseException(40010008,2 parameters)	OK	-	-	handler=1 {40010008 flags=80 in another module n=2 5 7}
+q1440.ods.no_debugger.RaiseException(40010008,4 parameters)	OK	-	-	handler=1 {40010008 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.no_debugger.RaiseException(40010009,0 parameters)	OK	-	-	handler=1 {40010009 flags=80 in another module n=0}
+q1440.ods.no_debugger.RaiseException(40010009,2 parameters)	OK	-	-	handler=1 {40010009 flags=80 in another module n=2 5 7}
+q1440.ods.no_debugger.RaiseException(40010009,4 parameters)	OK	-	-	handler=1 {40010009 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.no_debugger.RaiseException(4001000A,0 parameters)	OK	-	-	handler=1 {4001000A flags=80 in another module n=0}
+q1440.ods.no_debugger.RaiseException(4001000A,2 parameters)	OK	-	-	handler=1 {4001000A flags=80 in another module n=2 3 address text=ab}
+q1440.ods.no_debugger.RaiseException(4001000A,4 parameters)	OK	-	-	handler=1 {4001000A flags=80 in another module n=4 3 address 3 address text=ab}
+q1440.ods.no_debugger.RaiseException(40010006,0 parameters)	OK	-	-	handler=1 {40010006 flags=80 in another module n=0}
+q1440.ods.no_debugger.RaiseException(40010006,2 parameters)	OK	-	-	handler=1 {40010006 flags=80 in another module n=2 3 address text=ab}
+q1440.ods.no_debugger.RaiseException(40010006,4 parameters)	OK	-	-	handler=1 {40010006 flags=80 in another module n=4 3 address 3 address text=ab}
+q1440.ods.no_debugger.RaiseException(4000001F,0 parameters)	OK	-	-	handler=1 {4000001F flags=80 in another module n=0}
+q1440.ods.no_debugger.RaiseException(4000001F,2 parameters)	OK	-	-	handler=1 {4000001F flags=80 in another module n=2 5 7}
+q1440.ods.no_debugger.RaiseException(4000001F,4 parameters)	OK	-	-	handler=1 {4000001F flags=80 in another module n=4 5 7 9 B}
+q1440.ods.no_debugger.RaiseException(406D1388,0 parameters)	OK	-	-	handler=1 {406D1388 flags=80 in another module n=0}
+q1440.ods.no_debugger.RaiseException(406D1388,2 parameters)	OK	-	-	handler=1 {406D1388 flags=80 in another module n=2 5 7}
+q1440.ods.no_debugger.RaiseException(406D1388,4 parameters)	OK	-	-	handler=1 {406D1388 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.no_debugger.RaiseException(E0000001,0 parameters)	OK	-	-	handler=1 {E0000001 flags=80 in another module n=0}
+q1440.ods.no_debugger.RaiseException(E0000001,2 parameters)	OK	-	-	handler=1 {E0000001 flags=80 in another module n=2 5 7}
+q1440.ods.no_debugger.RaiseException(E0000001,4 parameters)	OK	-	-	handler=1 {E0000001 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.no_debugger.RaiseException(40010003,0 parameters)	OK	-	-	handler=1 {40010003 flags=80 in another module n=0}
+q1440.ods.no_debugger.RaiseException(40010003,2 parameters)	OK	-	-	handler=1 {40010003 flags=80 in another module n=2 5 7}
+q1440.ods.no_debugger.RaiseException(40010003,4 parameters)	OK	-	-	handler=1 {40010003 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.no_debugger.RaiseException(40010004,0 parameters)	OK	-	-	handler=1 {40010004 flags=80 in another module n=0}
+q1440.ods.no_debugger.RaiseException(40010004,2 parameters)	OK	-	-	handler=1 {40010004 flags=80 in another module n=2 5 7}
+q1440.ods.no_debugger.RaiseException(40010004,4 parameters)	OK	-	-	handler=1 {40010004 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.no_debugger.run	OK	0x00000000	-	lines=40
+q1440.ods.debugger_continues.run	OK	0x00000000	-	exit code=0 the debugger saw: ODS unicode=0 length=8; ODS unicode=0 length=8; ODS unicode=0 length=1; ODS unicode=0 length=1; ODS unicode=0 length=1; ODS unicode=0 length=1; ODS unicode=0 length=7; RIP error=0 type=0; RIP error=5 type=7; RIP error=5 type=7; EXC 40010005 flags=80 n=0 chance=1; EXC 40010005 flags=80 n=2 chance=1; EXC 40010005 flags=80 n=4 chance=1; EXC 40010008 flags=80 n=0 chance=1; EXC 40010008 flags=80 n=2 chance=1; EXC 40010008 flags=80 n=4 chance=1; EXC 40010009 flags=80 n=0 chance=1; EXC 40010009 flags=80 n=2 chance=1; EXC 40010009 flags=80 n=4 chance=1; ODS unicode=0 length=0; ODS unicode=0 length=0; ODS unicode=0 length=3; ODS unicode=0 length=0; ODS unicode=0 length=3; ODS unicode=0 length=3; EXC 4000001F flags=80 n=0 chance=1; EXC 4000001F flags=80 n=2 chance=1; EXC 4000001F flags=80 n=4 chance=1; EXC 406D1388 flags=80 n=0 chance=1; EXC 406D1388 flags=80 n=2 chance=1; EXC 406D1388 flags=80 n=4 chance=1; EXC E0000001 flags=80 n=0 chance=1; EXC E0000001 flags=80 n=2 chance=1; EXC E0000001 flags=80 n=4 chance=1; EXC 40010003 flags=80 n=0 chance=1; EXC 40010003 flags=80 n=2 chance=1; EXC 40010003 flags=80 n=4 chance=1; EXC 40010004 flags=80 n=0 chance=1; EXC 40010004 flags=80 n=2 chance=1; EXC 40010004 flags=80 n=4 chance=1;
+q1440.ods.debugger_continues.OutputDebugStringA	OK	0x00000000	-	last error=77 handler=0
+q1440.ods.debugger_continues.OutputDebugStringW	OK	0x00000000	-	last error=77 handler=0
+q1440.ods.debugger_continues.OutputDebugStringA(empty)	OK	0x00000000	-	last error=77 handler=0
+q1440.ods.debugger_continues.OutputDebugStringW(empty)	OK	0x00000000	-	last error=77 handler=0
+q1440.ods.debugger_continues.OutputDebugStringA(NULL)	OK	0x00000000	-	last error=77 handler=0
+q1440.ods.debugger_continues.OutputDebugStringW(NULL)	OK	0x00000000	-	last error=77 handler=0
+q1440.ods.debugger_continues.DbgPrint	OK	0x00000000	-	last error=77 handler=0
+q1440.ods.debugger_continues.RaiseException(40010007,0 parameters)	OK	0x00000000	-	handler=0
+q1440.ods.debugger_continues.RaiseException(40010007,2 parameters)	OK	0x00000000	-	handler=0
+q1440.ods.debugger_continues.RaiseException(40010007,4 parameters)	OK	0x00000000	-	handler=0
+q1440.ods.debugger_continues.RaiseException(40010005,0 parameters)	OK	0x00000000	-	handler=1 {40010005 flags=80 in another module n=0}
+q1440.ods.debugger_continues.RaiseException(40010005,2 parameters)	OK	0x00000000	-	handler=1 {40010005 flags=80 in another module n=2 5 7}
+q1440.ods.debugger_continues.RaiseException(40010005,4 parameters)	OK	0x00000000	-	handler=1 {40010005 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_continues.RaiseException(40010008,0 parameters)	OK	0x00000000	-	handler=1 {40010008 flags=80 in another module n=0}
+q1440.ods.debugger_continues.RaiseException(40010008,2 parameters)	OK	0x00000000	-	handler=1 {40010008 flags=80 in another module n=2 5 7}
+q1440.ods.debugger_continues.RaiseException(40010008,4 parameters)	OK	0x00000000	-	handler=1 {40010008 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_continues.RaiseException(40010009,0 parameters)	OK	0x00000000	-	handler=1 {40010009 flags=80 in another module n=0}
+q1440.ods.debugger_continues.RaiseException(40010009,2 parameters)	OK	0x00000000	-	handler=1 {40010009 flags=80 in another module n=2 5 7}
+q1440.ods.debugger_continues.RaiseException(40010009,4 parameters)	OK	0x00000000	-	handler=1 {40010009 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_continues.RaiseException(4001000A,0 parameters)	OK	0x00000000	-	handler=0
+q1440.ods.debugger_continues.RaiseException(4001000A,2 parameters)	OK	0x00000000	-	handler=0
+q1440.ods.debugger_continues.RaiseException(4001000A,4 parameters)	OK	0x00000000	-	handler=0
+q1440.ods.debugger_continues.RaiseException(40010006,0 parameters)	OK	0x00000000	-	handler=0
+q1440.ods.debugger_continues.RaiseException(40010006,2 parameters)	OK	0x00000000	-	handler=0
+q1440.ods.debugger_continues.RaiseException(40010006,4 parameters)	OK	0x00000000	-	handler=0
+q1440.ods.debugger_continues.RaiseException(4000001F,0 parameters)	OK	0x00000000	-	handler=1 {4000001F flags=80 in another module n=0}
+q1440.ods.debugger_continues.RaiseException(4000001F,2 parameters)	OK	0x00000000	-	handler=1 {4000001F flags=80 in another module n=2 5 7}
+q1440.ods.debugger_continues.RaiseException(4000001F,4 parameters)	OK	0x00000000	-	handler=1 {4000001F flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_continues.RaiseException(406D1388,0 parameters)	OK	0x00000000	-	handler=1 {406D1388 flags=80 in another module n=0}
+q1440.ods.debugger_continues.RaiseException(406D1388,2 parameters)	OK	0x00000000	-	handler=1 {406D1388 flags=80 in another module n=2 5 7}
+q1440.ods.debugger_continues.RaiseException(406D1388,4 parameters)	OK	0x00000000	-	handler=1 {406D1388 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_continues.RaiseException(E0000001,0 parameters)	OK	0x00000000	-	handler=1 {E0000001 flags=80 in another module n=0}
+q1440.ods.debugger_continues.RaiseException(E0000001,2 parameters)	OK	0x00000000	-	handler=1 {E0000001 flags=80 in another module n=2 5 7}
+q1440.ods.debugger_continues.RaiseException(E0000001,4 parameters)	OK	0x00000000	-	handler=1 {E0000001 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_continues.RaiseException(40010003,0 parameters)	OK	0x00000000	-	handler=1 {40010003 flags=80 in another module n=0}
+q1440.ods.debugger_continues.RaiseException(40010003,2 parameters)	OK	0x00000000	-	handler=1 {40010003 flags=80 in another module n=2 5 7}
+q1440.ods.debugger_continues.RaiseException(40010003,4 parameters)	OK	0x00000000	-	handler=1 {40010003 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_continues.RaiseException(40010004,0 parameters)	OK	0x00000000	-	handler=1 {40010004 flags=80 in another module n=0}
+q1440.ods.debugger_continues.RaiseException(40010004,2 parameters)	OK	0x00000000	-	handler=1 {40010004 flags=80 in another module n=2 5 7}
+q1440.ods.debugger_continues.RaiseException(40010004,4 parameters)	OK	0x00000000	-	handler=1 {40010004 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_refuses.run	OK	0x00000000	-	exit code=0 the debugger saw: ODS unicode=0 length=8; ODS unicode=0 length=8; ODS unicode=0 length=1; ODS unicode=0 length=1; ODS unicode=0 length=1; ODS unicode=0 length=1; ODS unicode=0 length=7; RIP error=0 type=0; RIP error=5 type=7; RIP error=5 type=7; EXC 40010005 flags=80 n=0 chance=1; EXC 40010005 flags=80 n=2 chance=1; EXC 40010005 flags=80 n=4 chance=1; EXC 40010008 flags=80 n=0 chance=1; EXC 40010008 flags=80 n=2 chance=1; EXC 40010008 flags=80 n=4 chance=1; EXC 40010009 flags=80 n=0 chance=1; EXC 40010009 flags=80 n=2 chance=1; EXC 40010009 flags=80 n=4 chance=1; ODS unicode=0 length=0; ODS unicode=0 length=0; ODS unicode=0 length=3; ODS unicode=0 length=0; ODS unicode=0 length=3; ODS unicode=0 length=3; EXC 4000001F flags=80 n=0 chance=1; EXC 4000001F flags=80 n=2 chance=1; EXC 4000001F flags=80 n=4 chance=1; EXC 406D1388 flags=80 n=0 chance=1; EXC 406D1388 flags=80 n=2 chance=1; EXC 406D1388 flags=80 n=4 chance=1; EXC E0000001 flags=80 n=0 chance=1; EXC E0000001 flags=80 n=2 chance=1; EXC E0000001 flags=80 n=4 chance=1; EXC 40010003 flags=80 n=0 chance=1; EXC 40010003 flags=80 n=2 chance=1; EXC 40010003 flags=80 n=4 chance=1; EXC 40010004 flags=80 n=0 chance=1; EXC 40010004 flags=80 n=2 chance=1; EXC 40010004 flags=80 n=4 chance=1;
+q1440.ods.debugger_refuses.OutputDebugStringA	OK	0x00000000	-	last error=77 handler=1 {40010006 flags=80 in another module n=2 8 address text=hello A}
+q1440.ods.debugger_refuses.OutputDebugStringW	OK	0x00000000	-	last error=77 handler=1 {4001000A flags=80 in another module n=4 8 address 8 address text=hello W}
+q1440.ods.debugger_refuses.OutputDebugStringA(empty)	OK	0x00000000	-	last error=77 handler=1 {40010006 flags=80 in another module n=2 1 address text=}
+q1440.ods.debugger_refuses.OutputDebugStringW(empty)	OK	0x00000000	-	last error=77 handler=1 {4001000A flags=80 in another module n=4 1 address 1 address text=}
+q1440.ods.debugger_refuses.OutputDebugStringA(NULL)	OK	0x00000000	-	last error=77 handler=1 {40010006 flags=80 in another module n=2 1 address text=}
+q1440.ods.debugger_refuses.OutputDebugStringW(NULL)	OK	0x00000000	-	last error=77 handler=1 {4001000A flags=80 in another module n=4 1 address 1 address text=}
+q1440.ods.debugger_refuses.DbgPrint	OK	0x00000000	-	last error=77 handler=1 {40010006 flags=80 in ntdll n=2 7 address text=dbg 5
+q1440.ods.debugger_refuses.RaiseException(40010007,0 parameters)	OK	0x00000000	-	handler=1 {40010007 flags=80 in another module n=0}
+q1440.ods.debugger_refuses.RaiseException(40010007,2 parameters)	OK	0x00000000	-	handler=1 {40010007 flags=80 in another module n=2 5 7}
+q1440.ods.debugger_refuses.RaiseException(40010007,4 parameters)	OK	0x00000000	-	handler=1 {40010007 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_refuses.RaiseException(40010005,0 parameters)	OK	0x00000000	-	handler=1 {40010005 flags=80 in another module n=0}
+q1440.ods.debugger_refuses.RaiseException(40010005,2 parameters)	OK	0x00000000	-	handler=1 {40010005 flags=80 in another module n=2 5 7}
+q1440.ods.debugger_refuses.RaiseException(40010005,4 parameters)	OK	0x00000000	-	handler=1 {40010005 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_refuses.RaiseException(40010008,0 parameters)	OK	0x00000000	-	handler=1 {40010008 flags=80 in another module n=0}
+q1440.ods.debugger_refuses.RaiseException(40010008,2 parameters)	OK	0x00000000	-	handler=1 {40010008 flags=80 in another module n=2 5 7}
+q1440.ods.debugger_refuses.RaiseException(40010008,4 parameters)	OK	0x00000000	-	handler=1 {40010008 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_refuses.RaiseException(40010009,0 parameters)	OK	0x00000000	-	handler=1 {40010009 flags=80 in another module n=0}
+q1440.ods.debugger_refuses.RaiseException(40010009,2 parameters)	OK	0x00000000	-	handler=1 {40010009 flags=80 in another module n=2 5 7}
+q1440.ods.debugger_refuses.RaiseException(40010009,4 parameters)	OK	0x00000000	-	handler=1 {40010009 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_refuses.RaiseException(4001000A,0 parameters)	OK	0x00000000	-	handler=1 {4001000A flags=80 in another module n=0}
+q1440.ods.debugger_refuses.RaiseException(4001000A,2 parameters)	OK	0x00000000	-	handler=1 {4001000A flags=80 in another module n=2 3 address text=ab}
+q1440.ods.debugger_refuses.RaiseException(4001000A,4 parameters)	OK	0x00000000	-	handler=1 {4001000A flags=80 in another module n=4 3 address 3 address text=ab}
+q1440.ods.debugger_refuses.RaiseException(40010006,0 parameters)	OK	0x00000000	-	handler=1 {40010006 flags=80 in another module n=0}
+q1440.ods.debugger_refuses.RaiseException(40010006,2 parameters)	OK	0x00000000	-	handler=1 {40010006 flags=80 in another module n=2 3 address text=ab}
+q1440.ods.debugger_refuses.RaiseException(40010006,4 parameters)	OK	0x00000000	-	handler=1 {40010006 flags=80 in another module n=4 3 address 3 address text=ab}
+q1440.ods.debugger_refuses.RaiseException(4000001F,0 parameters)	OK	0x00000000	-	handler=1 {4000001F flags=80 in another module n=0}
+q1440.ods.debugger_refuses.RaiseException(4000001F,2 parameters)	OK	0x00000000	-	handler=1 {4000001F flags=80 in another module n=2 5 7}
+q1440.ods.debugger_refuses.RaiseException(4000001F,4 parameters)	OK	0x00000000	-	handler=1 {4000001F flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_refuses.RaiseException(406D1388,0 parameters)	OK	0x00000000	-	handler=1 {406D1388 flags=80 in another module n=0}
+q1440.ods.debugger_refuses.RaiseException(406D1388,2 parameters)	OK	0x00000000	-	handler=1 {406D1388 flags=80 in another module n=2 5 7}
+q1440.ods.debugger_refuses.RaiseException(406D1388,4 parameters)	OK	0x00000000	-	handler=1 {406D1388 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_refuses.RaiseException(E0000001,0 parameters)	OK	0x00000000	-	handler=1 {E0000001 flags=80 in another module n=0}
+q1440.ods.debugger_refuses.RaiseException(E0000001,2 parameters)	OK	0x00000000	-	handler=1 {E0000001 flags=80 in another module n=2 5 7}
+q1440.ods.debugger_refuses.RaiseException(E0000001,4 parameters)	OK	0x00000000	-	handler=1 {E0000001 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_refuses.RaiseException(40010003,0 parameters)	OK	0x00000000	-	handler=1 {40010003 flags=80 in another module n=0}
+q1440.ods.debugger_refuses.RaiseException(40010003,2 parameters)	OK	0x00000000	-	handler=1 {40010003 flags=80 in another module n=2 5 7}
+q1440.ods.debugger_refuses.RaiseException(40010003,4 parameters)	OK	0x00000000	-	handler=1 {40010003 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.debugger_refuses.RaiseException(40010004,0 parameters)	OK	0x00000000	-	handler=1 {40010004 flags=80 in another module n=0}
+q1440.ods.debugger_refuses.RaiseException(40010004,2 parameters)	OK	0x00000000	-	handler=1 {40010004 flags=80 in another module n=2 5 7}
+q1440.ods.debugger_refuses.RaiseException(40010004,4 parameters)	OK	0x00000000	-	handler=1 {40010004 flags=80 in another module n=4 5 7 9 B}
+q1440.ods.end	INFO	-	-	starts=1
+q1440.resume.nothing_registered	OK	0x00000000	-	 resume=0 again=0 suspend=0 resume=0
+q1440.resume.INPROC.suspended	OK	0x00000000	-	 register=0/14007 CoGetClassObject(INPROC)=80040154/0 resume=800706C6/0 again=800706C6 suspend=0 resume=800706C6 CoGetClassObject(INPROC)=80040154/14007
+q1440.resume.INPROC.not_suspended	OK	0x00000000	-	 register=0/14007 CoGetClassObject(INPROC)=0/14007 resume=800706C6/0 again=800706C6 suspend=0 resume=800706C6 CoGetClassObject(INPROC)=0/14007
+q1440.resume.INPROC_HANDLER.suspended	OK	0x00000000	-	 register=80070057/0 resume=0 again=0 suspend=0 resume=0
+q1440.resume.LOCAL.suspended	OK	0x00000000	-	 register=0/14007 resume=0 again=800706C6 suspend=0 resume=800706C6
+q1440.resume.LOCAL.not_suspended	OK	0x00000000	-	 register=0/14007 resume=800706C6 again=800706C6 suspend=0 resume=800706C6
+q1440.resume.LOCAL_and_INPROC.suspended	OK	0x00000000	-	 register=0/14007 CoGetClassObject(INPROC)=80040154/0 resume=0 again=800706C6 suspend=0 resume=800706C6 CoGetClassObject(INPROC)=0/14007
+q1440.resume.LOCAL_and_INPROC.not_suspended	OK	0x00000000	-	 register=0/14007 CoGetClassObject(INPROC)=0/14007 resume=800706C6 again=800706C6 suspend=0 resume=800706C6 CoGetClassObject(INPROC)=0/14007
+q1440.resume.LOCAL.suspended.revoked	OK	0x00000000	-	 register=0/14007 revoke=0 resume=800706C6 again=800706C6 suspend=0 resume=800706C6
+q1440.resume.LOCAL.not_suspended.revoked	OK	0x00000000	-	 register=0/14007 revoke=0 resume=800706C6 again=800706C6 suspend=0 resume=800706C6
+q1440.resume.INPROC.suspended.revoked	OK	0x00000000	-	 register=0/14007 revoke=0 resume=800706C6/0 again=800706C6 suspend=0 resume=800706C6
+q1440.resume.not_initialized	OK	0x00000000	-	 resume=0 again=0 suspend=0 resume=0
+q1440.resume.MTA.nothing_registered	OK	0x00000000	-	 resume=0 again=0 suspend=0 resume=0
+q1440.resume.end	INFO	-	-	starts=14
+q1440.rawname.count	OK	0x00000000	-	mice=1 keyboards=1 others=0
+q1440.rawname.mouse_0	OK	0x00000000	-	\\?\HID#{cfa8b69e-5b4a-4.. access 80=ok/0 access C0000000=no/5 access 40000000=ok/0 access 80000000=no/5 access 0=ok/0 HidD_GetAttributes=yes HidD_GetProductString=no/50 HidD_GetManufacturerString=no/50 HidD_GetSerialNumberString=no/50 HidD_GetPreparsedData=yes HidD_GetNumInputBuffers=yes ReadFile=no/5 type=0
+q1440.rawname.keyboard_1	OK	0x00000000	-	\\?\VMBUS#{f912ad6d-2b17.. access 80=ok/0 access C0000000=no/5 access 40000000=ok/0 access 80000000=no/5 access 0=ok/0 HidD_GetAttributes=no/1 HidD_GetProductString=no/1 HidD_GetManufacturerString=no/1 HidD_GetSerialNumberString=no/1 HidD_GetPreparsedData=no/1 HidD_GetNumInputBuffers=no/1 ReadFile=no/5 type=0
+q1440.rawname.end	INFO	-	-	starts=1
+q1440.mouse.before	OK	0x00000000	-	SPI_GETMOUSE=6 10 1 speed=10 screen=1024x768
+q1440.mouse.precision_on.speed_10	OK	0x00000000	-	 set=yes speed=yes right: 0 1 2 3 4 6 7 8 9 11 11 14 14 16 20 21 25 27 30 33 35 38 41 43 46 49 51 54 57 60 62 65 67 71 72 76 78 81 84 86; left: 0 0 -3 -3 -4 -5 -7 -8 -9 -11 -12 -13 -14 -16 -20 -22 -24 -27 -30 -33 -35 -38 -41 -43 -46 -49 -51 -55 -56 -60 -62 -65 -67 -71 -73 -75 -79 -80 -84 -87; up: 0 -1 -2 -3 -4 -6 -7 -8 -9 -11 -11 -14 -14 -16 -20 -21 -25 -27 -30 -33 -35 -38 -41 -43 -46 -49 -51 -54 -57 -60 -62 -65 -67 -71 -72 -76 -78 -81 -84 -86; 100 times -1: -56; 100 times 1, 3 ms apart: 56; 10 times (7,3): (69,29)
+q1440.mouse.precision_on.speed_1	OK	0x00000000	-	 set=yes speed=yes right: 0 1 0 0 0 1 1 0 1 1 2 1 1 2 2 2 3 2 3 4 3 4 4 4 5 5 5 5 6 6 6 7 6 7 8 7 8 8 9 8; left: 0 0 0 0 0 0 -1 -1 -1 -1 -1 -1 -2 -1 -2 -3 -2 -3 -3 -3 -4 -3 -4 -5 -4 -5 -5 -6 -5 -6 -7 -6 -7 -7 -7 -8 -8 -8 -8 -9; 100 times -1: -5; 100 times 1, 3 ms apart: 4; 10 times (7,3): (7,3)
+q1440.mouse.precision_on.speed_4	OK	0x00000000	-	 set=yes speed=yes right: 1 0 1 1 2 2 3 3 3 5 5 5 6 6 8 9 9 11 12 13 14 16 16 17 19 19 21 21 23 24 25 26 27 28 29 30 31 33 33 35; left: 0 0 -1 -1 -1 -3 -2 -4 -3 -5 -4 -6 -5 -7 -8 -8 -10 -11 -12 -13 -14 -15 -17 -17 -18 -20 -20 -22 -23 -24 -24 -26 -27 -29 -29 -30 -31 -33 -33 -35; 100 times -1: -22; 100 times 1, 3 ms apart: 21; 10 times (7,3): (28,12)
+q1440.mouse.precision_on.speed_6	OK	0x00000000	-	 set=yes speed=yes right: 1 0 2 1 3 3 4 5 6 6 7 8 9 9 12 13 15 16 18 20 21 23 24 26 28 29 31 32 34 36 37 39 41 42 44 45 47 49 50 52; left: 0 0 -2 -2 -2 -3 -4 -5 -6 -6 -7 -8 -9 -10 -11 -13 -15 -16 -18 -20 -21 -23 -24 -26 -28 -29 -31 -32 -34 -36 -37 -39 -41 -42 -44 -45 -47 -49 -50 -52; 100 times -1: -34; 100 times 1, 3 ms apart: 33; 10 times (7,3): (42,17)
+q1440.mouse.precision_on.speed_14	OK	0x00000000	-	 set=yes speed=yes right: 1 2 3 4 5 8 9 12 13 15 16 19 20 23 27 30 35 38 42 45 50 53 57 61 64 68 72 76 80 83 87 91 94 99 102 106 109 114 117 121; left: 0 -2 -3 -4 -6 -7 -10 -11 -13 -15 -16 -19 -20 -23 -27 -30 -35 -38 -42 -46 -49 -53 -57 -61 -64 -69 -72 -75 -80 -83 -87 -91 -95 -98 -102 -106 -109 -114 -117 -121; 100 times -1: -79; 100 times 1, 3 ms apart: 78; 10 times (7,3): (98,42)
+q1440.mouse.precision_on.speed_20	OK	0x00000000	-	 set=yes speed=yes right: 1 3 4 6 8 11 13 16 19 21 24 26 29 33 38 44 49 54 60 66 70 76 82 86 92 98 103 108 114 119 124 130 135 140 146 151 157 162 167 173; left: 0 -3 -4 -6 -8 -11 -13 -16 -19 -21 -24 -27 -29 -32 -38 -44 -49 -55 -60 -65 -70 -76 -82 -87 -92 -97 -103 -108 -114 -119 -124 -130 -135 -140 -146 -151 -157 -162 -167 -173; 100 times -1: -114; 100 times 1, 3 ms apart: 113; 10 times (7,3): (140,60)
+q1440.mouse.precision_off.speed_10	OK	0x00000000	-	 set=yes speed=yes right: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; left: -1 -2 -3 -4 -5 -6 -7 -8 -9 -10 -11 -12 -13 -14 -15 -16 -17 -18 -19 -20 -21 -22 -23 -24 -25 -26 -27 -28 -29 -30 -31 -32 -33 -34 -35 -36 -37 -38 -39 -40; up: -1 -2 -3 -4 -5 -6 -7 -8 -9 -10 -11 -12 -13 -14 -15 -16 -17 -18 -19 -20 -21 -22 -23 -24 -25 -26 -27 -28 -29 -30 -31 -32 -33 -34 -35 -36 -37 -38 -39 -40; 100 times -1: -100; 100 times 1, 3 ms apart: 100; 10 times (7,3): (70,30)
+q1440.mouse.precision_off.speed_1	OK	0x00000000	-	 set=yes speed=yes right: 0 0 0 0 0 0 0 1 0 0 1 0 0 1 0 1 0 1 0 1 1 0 1 1 1 0 1 1 1 1 1 1 1 1 1 1 1 2 1 1; left: 0 0 0 0 0 0 0 0 0 -1 0 0 -1 0 -1 0 -1 0 -1 0 -1 -1 -1 0 -1 -1 -1 -1 0 -1 -1 -1 -1 -1 -2 -1 -1 -1 -1 -2; 100 times -1: -3; 100 times 1, 3 ms apart: 3; 10 times (7,3): (2,0)
+q1440.mouse.precision_off.speed_4	TIMEOUT	-	-	-
+q1440.mouse.end	TIMEOUT	-	-	the group's time is over
+q1440.crc.base	OK	0x00000000	-	 keyboard=00000000 crc=96217D0F how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.dwNumActions_1	OK	0x00000000	-	 keyboard=00000000 crc=1B05BD76 how=20/0 obj=1D04/0 time=0 mouse=00000001 crc=9E1A80E8 how=0/0 obj=0/0 time=0
+q1440.crc.guidActionMap_byte0	OK	0x00000000	-	 keyboard=00000000 crc=D1328BF4 how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=9203329D how=0/0 obj=0/0 time=0
+q1440.crc.guidActionMap_byte15	OK	0x00000000	-	 keyboard=00000000 crc=B90555B7 how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=18FDFA7E how=0/0 obj=0/0 time=0
+q1440.crc.dwGenre	OK	0x00000000	-	 keyboard=00000000 crc=977C5BDE how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=4AAD4FC1 how=0/0 obj=0/0 time=0
+q1440.crc.dwBufferSize	OK	0x00000000	-	 keyboard=00000000 crc=C69217D3 how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=7ADE8195 how=0/0 obj=0/0 time=0
+q1440.crc.lAxisMin	OK	0x00000000	-	 keyboard=00000000 crc=96217D0F how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.lAxisMax	OK	0x00000000	-	 keyboard=00000000 crc=96217D0F how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.hInstString	OK	0x00000000	-	 keyboard=00000000 crc=96217D0F how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.tszActionMap	OK	0x00000000	-	 keyboard=00000000 crc=96217D0F how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.action0.uAppData	OK	0x00000000	-	 keyboard=00000000 crc=96217D0F how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.action1.uAppData	OK	0x00000000	-	 keyboard=00000000 crc=96217D0F how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.action0.dwSemantic	OK	0x00000000	-	 keyboard=00000000 crc=45BA61F4 how=20/20 obj=1E04/2004 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.action1.dwSemantic	OK	0x00000000	-	 keyboard=00000000 crc=7973CBEE how=20/20 obj=1D04/2104 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.action0.dwFlags	OK	0x00000000	-	 keyboard=00000000 crc=A3701DC6 how=0/20 obj=0/2004 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.action0.lptszActionName	OK	0x00000000	-	 keyboard=00000000 crc=96217D0F how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.dwCRC_before	OK	0x00000000	-	 keyboard=00000000 crc=96217D0F how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.ftTimeStamp	OK	0x00000000	-	 keyboard=00000000 crc=96217D0F how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.actions_swapped	OK	0x00000000	-	 keyboard=00000000 crc=F4B3D331 how=20/20 obj=2004/1D04 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.base_flag_INITIALIZE	OK	0x00000000	-	 keyboard=00000000 crc=96217D0F how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.base_flag_HWDEFAULTS	OK	0x00000000	-	 keyboard=00000000 crc=96217D0F how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=E504020B how=0/0 obj=0/0 time=0
+q1440.crc.three_actions	OK	0x00000000	-	 keyboard=00000000 crc=09FFD68E how=20/20 obj=1D04/2004 time=0 mouse=00000001 crc=7ADE8195 how=0/0 obj=0/0 time=0
+q1440.crc.guid_zero_genre_same	OK	0x00000000	-	 keyboard=80070057 crc=00000000 how=0/0 obj=0/0 time=0 mouse=80070057 crc=00000000 how=0/0 obj=0/0 time=0
+q1440.crc.A_version	OK	0x00000000	-	 keyboard=00000000 crc=96217D0F mouse=00000001 crc=E504020B
+q1440.crc.end	INFO	-	-	starts=1

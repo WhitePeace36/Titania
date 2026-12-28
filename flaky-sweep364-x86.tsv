@@ -1,0 +1,96 @@
+1	
+2	
+3	q1440.u.dll.free_in_attach.dll#2	OK	-	-	ATTACH
+1	
+2	
+3	q1440.u.dll.free_in_attach.dll#3	OK	-	-	DETACH
+1	q1440.u.dll.free_in_attach.run	OK	0xC0000409	-	lines=4
+2	q1440.u.dll.free_in_attach.run	OK	0xC0000409	-	lines=4
+3	q1440.u.dll.free_in_attach.run	OK	0xC0000005	-	lines=13
+1	
+2	
+3	q1440.u.dll.free_in_attach.then.fn	OK	-	-	1440
+1	
+2	
+3	q1440.u.dll.free_in_attach.then.FreeLibrary	OK	-	-	yes error kept
+1	
+2	
+3	q1440.u.dll.free_in_attach.then.GetModuleHandle.2	OK	-	-	no error=126
+1	
+2	
+3	q1440.u.dll.free_in_attach.then.GetProcAddress	OK	-	-	yes error kept
+1	
+2	
+3	q1440.u.dll.free_in_attach.then.LoadLibrary	OK	-	-	yes error kept
+1	
+2	
+3	q1440.u.dll.free_in_attach.then.LoadLibrary.version.dll	OK	-	-	yes error kept
+1	
+2	
+3	q1440.u.dll.free_in_attach.vectored_handler	OK	-	-	C0000005 in no module touches no module
+1	
+2	q1440.u.dll.free_in_notification.dll#2	OK	-	-	ATTACH
+3	q1440.u.dll.free_in_notification.dll#2	OK	-	-	ATTACH
+1	
+2	q1440.u.dll.free_in_notification.dll#3	OK	-	-	DETACH
+3	q1440.u.dll.free_in_notification.dll#3	OK	-	-	DETACH
+1	
+2	q1440.u.dll.free_in_notification.notification#3	OK	-	-	UNLOADED
+3	q1440.u.dll.free_in_notification.notification#3	OK	-	-	UNLOADED
+1	
+2	q1440.u.dll.free_in_notification.notification#4	OK	-	-	LOADED
+3	q1440.u.dll.free_in_notification.notification#4	OK	-	-	LOADED
+1	q1440.u.dll.free_in_notification.run	OK	0xC0000409	-	lines=6
+2	q1440.u.dll.free_in_notification.run	OK	0xC0000005	-	lines=17
+3	q1440.u.dll.free_in_notification.run	OK	0xC0000005	-	lines=17
+1	
+2	q1440.u.dll.free_in_notification.then.fn	OK	-	-	1440
+3	q1440.u.dll.free_in_notification.then.fn	OK	-	-	1440
+1	
+2	q1440.u.dll.free_in_notification.then.FreeLibrary	OK	-	-	yes error kept
+3	q1440.u.dll.free_in_notification.then.FreeLibrary	OK	-	-	yes error kept
+1	
+2	q1440.u.dll.free_in_notification.then.GetModuleHandle.2	OK	-	-	no error=126
+3	q1440.u.dll.free_in_notification.then.GetModuleHandle.2	OK	-	-	no error=126
+1	
+2	q1440.u.dll.free_in_notification.then.GetProcAddress	OK	-	-	yes error kept
+3	q1440.u.dll.free_in_notification.then.GetProcAddress	OK	-	-	yes error kept
+1	
+2	q1440.u.dll.free_in_notification.then.LoadLibrary	OK	-	-	yes error kept
+3	q1440.u.dll.free_in_notification.then.LoadLibrary	OK	-	-	yes error kept
+1	
+2	q1440.u.dll.free_in_notification.then.LoadLibrary.version.dll	OK	-	-	yes error kept
+3	q1440.u.dll.free_in_notification.then.LoadLibrary.version.dll	OK	-	-	yes error kept
+1	
+2	q1440.u.dll.free_in_notification.vectored_handler	OK	-	-	C0000005 in no module touches no module
+3	q1440.u.dll.free_in_notification.vectored_handler	OK	-	-	C0000005 in no module touches no module
+1	q1440.u.stack.closed.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000
+2	q1440.u.stack.closed.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000
+3	q1440.u.stack.closed.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000 ; reserve 800000 commit 2000
+1	q1440.u.stack.guard.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000 ; reserve 800000 commit 2000
+2	q1440.u.stack.guard.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000
+3	q1440.u.stack.guard.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000 ; reserve 800000 commit 2000
+1	q1440.u.stack.reserve_2MB.CreateThread.stack	OK	-	-	reserve 200000 commit 2000
+2	q1440.u.stack.reserve_2MB.CreateThread.stack	OK	-	-	reserve 200000 commit 1000
+3	q1440.u.stack.reserve_2MB.CreateThread.stack	OK	-	-	reserve 200000 commit 1000
+1	q1440.u.stack.reserve_2MB.CreateTimerQueueTimer.stack	OK	-	-	reserve 800000 commit 2000
+2	q1440.u.stack.reserve_2MB.CreateTimerQueueTimer.stack	OK	-	-	reserve 800000 commit 1000
+3	q1440.u.stack.reserve_2MB.CreateTimerQueueTimer.stack	OK	-	-	reserve 800000 commit 1000
+1	q1440.u.stack.reserve_2MB.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000 ; reserve 800000 commit 2000
+2	q1440.u.stack.reserve_2MB.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000
+3	q1440.u.stack.reserve_2MB.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000
+1	q1440.u.stack.untouched.CreateRemoteThread.stack	OK	-	-	reserve 800000 commit 1000
+2	q1440.u.stack.untouched.CreateRemoteThread.stack	OK	-	-	reserve 800000 commit 1000
+3	q1440.u.stack.untouched.CreateRemoteThread.stack	OK	-	-	reserve 800000 commit 2000
+1	q1440.u.stack.untouched.CreateThread.stack	OK	-	-	reserve 800000 commit 1000
+2	q1440.u.stack.untouched.CreateThread.stack	OK	-	-	reserve 800000 commit 2000
+3	q1440.u.stack.untouched.CreateThread.stack	OK	-	-	reserve 800000 commit 1000
+1	q1440.u.stack.untouched.CreateThreadpool.stack	OK	-	-	reserve 800000 commit 1000
+2	q1440.u.stack.untouched.CreateThreadpool.stack	OK	-	-	reserve 800000 commit 1000
+3	q1440.u.stack.untouched.CreateThreadpool.stack	OK	-	-	reserve 800000 commit 2000 ; reserve 800000 commit 1000
+1	q1440.u.stack.untouched.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000
+2	q1440.u.stack.untouched.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000 ; reserve 800000 commit 2000
+3	q1440.u.stack.untouched.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000 ; reserve 800000 commit 2000
+1	q1440.u.stack.zeroed.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000
+2	q1440.u.stack.zeroed.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000 ; reserve 800000 commit 2000
+3	q1440.u.stack.zeroed.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000 ; reserve 800000 commit 2000

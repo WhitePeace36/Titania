@@ -1,0 +1,8 @@
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x86'
+sweep240_oracle.c
+D:\a\Titania\Titania\tools\win_probe\sweep240_oracle.c(38) : warning C4733: Inline asm assigning to 'FS:0': handler not registered as safe handler
+D:\a\Titania\Titania\tools\win_probe\sweep240_oracle.c(41) : warning C4733: Inline asm assigning to 'FS:0': handler not registered as safe handler

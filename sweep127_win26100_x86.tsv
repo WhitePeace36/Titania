@@ -1,0 +1,96 @@
+#oracle v2 suite=s127 ptr=4 groups=12
+q1440.env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.env.end	INFO	-	-	starts=1
+q1440.rp_s126.S127-RP-01.loadlib_search_and_dll_dir	CRASH:C0000409	-	-	-
+q1440.rp_s126.S127-RP-02.findres_and_endupdateres_safe	OK	1	0	neut=1 en=1 de=0/1815 sz0=0/87 lk0=0 upm=0/3 up0=0/87/00000000 upb=1/0/00000000
+q1440.rp_s126.end	INFO	-	-	starts=2
+q1440.wo_comctl32.S127-WO-01.comctl_header_control	OK	1	0	hh=1 ins=0/1/-9:C0000005 cnt=2/1 get=1/Col1/0 ord=1/1:1,0 lay=1 del=0/1
+q1440.wo_comctl32.S127-WO-02.comctl_statusbar_parts_simple	OK	1	0	hs=1 p=1/3:80,160,-1 p260=0 p0=0 st=1/0/1 simp=0/1/0 gt=5/Part0/0 rc=1/0
+q1440.wo_comctl32.S127-WO-03.comctl_updown_range_pos_buddy	OK	1	0	hu=1 bud=1 rng=10,50 pos=50/0,10/1 ed=10 inv=75 eq=7 base=10/0/16 bad=7/1
+q1440.wo_comctl32.S127-WO-04.comctl_tooltip_lifecycle	OK	1	0	ht=1 add=1/1/0 cnt=2/2 gti=0/ dly=777 mw=-1/240
+q1440.wo_comctl32.S127-WO-05.comctl_listview_deep_edges	OK	1	0	cw=100 get=1/0/1 sel=3/0/1 find=-1/2/0/-1 dc=1 vo=1000
+q1440.wo_comctl32.S127-WO-06.comctl_treeview_deep_edges	OK	1	0	htv=1 cnt=3/0 ord=1 par=1 m0=1 car0=1 delall=1
+q1440.wo_comctl32.S127-WO-07.comctl_tab_deep_edges	OK	1	0	htc=1 rc=0/1/0 ext=1/0 sel=0/1/-1 rows=1 adj=1
+q1440.wo_comctl32.S127-WO-08.comctl_progress_trackbar_deep	OK	1	0	pb:eq=50 step=3/8 st=0/0 tb:cl=10/50 ls=1/3 rc=1/1
+q1440.wo_comctl32.S127-WO-09.comctl_imagelist_deep_edges	OK	1	0	cr0=0 sz=16,16 ri=0/1/-1 cp=1/0 dup=2 sic=5 rem=1/0
+q1440.wo_comctl32.S127-WO-10.comctl_toolbar_rebar	OK	1	0	tb:add=1 cnt=2/1 idx=1/-1 en=0 chk=1 doob=0 rb:1/1/2
+q1440.wo_comctl32.S127-WO-11.comctl_comboex_dtp	OK	1	0	ce:ins=0/1 get=1/Second/0 sub=1/1 del=1 dt:s=1 g=0/2026 none=1/1
+q1440.wo_comctl32.S127-WO-12.comctl_subclass_lifo_selfrem	OK	1	0	set=1/1/1 get=1/0/0 m1=2:220,115 m2=1:220 rem=0/1
+q1440.wo_comctl32.end	INFO	-	-	starts=1
+q1440.wo_richedit.S127-WO-13.richedit_streamin_line_endings	OK	1	0	hre=1 crlf=6/5/6/5/6 lf=6 cr=6 rtf=6/Hi??Yo
+q1440.wo_richedit.S127-WO-14.richedit_exsetsel_getline	OK	1	0	all=0,12 inv=2,5 end=0,12 gl=0/1/5:Hello/oob=0 ln=1/6/5
+q1440.wo_richedit.S127-WO-15.richedit_charformat_paraformat	OK	1	0	cf:bad=0 all=1 sel=1 b1=1 mix=0 pf:1/3
+q1440.wo_richedit.S127-WO-16.richedit_findtextex_undo	OK	1	0	find:emp=-1 ci=0 cs=15 ww=15 bk=4 undo=0/1/1
+q1440.wo_richedit.S127-WO-17.richedit20_limit_readonly_modify	OK	1	0	h20=1 lim=32767/65536 mod=0/1 ro=1 len=6
+q1440.wo_richedit.end	INFO	-	-	starts=1
+q1440.wo_shell_shlwapi.S127-WO-18.shell_shgetfileinfo_usefileattr	OK	1	0	txt=1/1/0 zzz=1/1 dir=1/1 sp=1 miss=0 exem=0 exes=00004550 badcb=1
+q1440.wo_shell_shlwapi.S127-WO-19.shlwapi_assoc_query_deep	OK	1	0	null=80070057 unk=00000001 q=00000001/1 nt=8007007A/1 tr=8007007A/1 ac=00000000
+q1440.wo_shell_shlwapi.S127-WO-20.shell_pidl_null_empty_root	OK	1	0	sz=0/2 cl=0/2 rl=0/0 eq=1/1/0 fl=1 cr=0/1/1/1
+q1440.wo_shell_shlwapi.S127-WO-21.shell_shcreatedirectoryex	OK	1	0	ex=183 rel=161 nest=0/183 fwd=3 blk=183 null=161
+q1440.wo_shell_shlwapi.S127-WO-22.shlwapi_path_ext_strip_matchspec	OK	1	0	ext=[]/[.]/[.c] rem=C:\a.b\foo.bar sp=file.txt rn=1/C:\dir\foo.log ms=1/1/1/1/1/0
+q1440.wo_shell_shlwapi.S127-WO-23.shlwapi_reg_helpers	OK	1	0	set=0/0 sz=0/1/34 gv=0/0 srgv=0/2/1 del=0/2
+q1440.wo_shell_shlwapi.S127-WO-24.shell_exec_err_diskfree_unique	OK	1	0	see:cb=0/5 miss=0/2/2 df=1,0/3 uniq=1/1/1
+q1440.wo_shell_shlwapi.end	INFO	-	-	starts=1
+q1440.wo_crypto_sec.S127-WO-25.bcrypt_alg_prop_matrix	OK	1	0	unk=C0000225 ha=00000000 bf=C000000D q=00000000/4,C0000023/4,C0000023/4 hl=32 qu=C00000BB ro=C0000008
+q1440.wo_crypto_sec.S127-WO-26.bcrypt_hash_reuse_and_zero	OK	1	0	ch=00000000 hd0=00000000/00000000 fhb=C000000D fh=00000000/1 nr=C0000008 re=00000000/00000000/00000000/1
+q1440.wo_crypto_sec.S127-WO-27.bcrypt_ecdsa_sign_export	OK	1	0	g=00000000 f=00000000 sg=00000000/64 v=00000000/C000A000 exp=00000000/72/00000000 imp=00000000/00000000
+q1440.wo_crypto_sec.S127-WO-28.bcrypt_derive_key_capi	OK	1	0	ok=00000000/D74FF0EE z0=C000000D big=C000000D
+q1440.wo_crypto_sec.S127-WO-29.dpapi_zero_descr_entropy_corrupt	OK	1	0	z1=1/1/0 zn=0/87 we=0/13 cor=0/13 no=0/87
+q1440.wo_crypto_sec.S127-WO-30.crypt32_certstore_nametostr_prop	OK	1	0	oss:emp=0/2147942487 root=1 nts:q=19 r1=1 r5=5/CN=S rf=19/CN=S127Cert, O=Org sha=1/20/1
+q1440.wo_crypto_sec.S127-WO-31.crypt32_asn1_and_cmsg_data	OK	1	0	enc=1 sh=0/234 dec=1/123456 bad=0/2148086018 cmsg=0
+q1440.wo_crypto_sec.S127-WO-32.ncrypt_provider_prop_ephemeral	OK	1	0	unk=C0000225 ok=00000000 qn=00000000/1 q2=80090028 k=00000000 fk=00000000
+q1440.wo_crypto_sec.S127-WO-33.schannel_acquire_creds_edges	OK	1	0	unk=80090305 u0=8009030E bv=8009030D ok=00000000 qbad=80090302
+q1440.wo_crypto_sec.end	INFO	-	-	starts=1
+q1440.wo_winmm_msacm.S127-WO-34.winmm_time_period_mismatch	OK	1	0	b0=97 big=0 b1=0 mis=97 e1=0 uf=97 mono=1
+q1440.wo_winmm_msacm.S127-WO-35.winmm_wave_mixer_midi_caps	OK	1	0	n=1/1/1/1 wbad=2 wnull=11 wsh=2 mbad=2 mibad=2 wfq=2/2
+q1440.wo_winmm_msacm.S127-WO-36.winmm_playsound_joy_fourccw	OK	1	0	ps=1/0 sps=1 joy=6/165 fcc=20206261/20204241/20202057
+q1440.wo_winmm_msacm.S127-WO-37.winmm_mci_and_mmio_chunk	OK	1	0	mci=267/292/0 miss=0 pad=12
+q1440.wo_winmm_msacm.S127-WO-38.msacm_metrics_suggest_stream	OK	1	0	v=1 met=0/1 sug=0/512 so=0/0/0
+q1440.wo_winmm_msacm.end	INFO	-	-	starts=1
+q1440.wo_msi_ver_setup.S127-WO-39.msi_database_keys_summary	OK	1	0	miss=110 badm=87 cr=0 pers=2/1 pk=0/1 si=0/0/0/0:0/
+q1440.wo_msi_ver_setup.S127-WO-40.msi_record_string_int_edges	OK	1	0	s0=0 oob=87 dsz=5 q0=234/5 ex=234/5 ok=0/5/Hello nul=1 gi=123/1
+q1440.wo_msi_ver_setup.S127-WO-41.msi_product_queries_and_rec0	OK	1	0	qps=-2/-1 gpi=1605 rec0=1/0 rec64k=0
+q1440.wo_msi_ver_setup.S127-WO-42.version_langname_and_stringinfo	OK	1	0	miss=0/2 ln=1/4:Engl/1 q=1/1/1/0
+q1440.wo_msi_ver_setup.S127-WO-43.setupapi_devinfolist_and_class	OK	1	0	dinv=0/6 dnull=0/6 emp=0/259 cnunk=0/3758096902 cnsh=0/122
+q1440.wo_msi_ver_setup.end	INFO	-	-	starts=1
+q1440.wo_k32_core.S127-WO-44.k32_heap_zero_realloc_zeromem	OK	1	0	p0=1/1 z64=1 z128=1 sh0=1/1 fnull=1/kept huge=1
+q1440.wo_k32_core.S127-WO-45.k32_virtualquery_null_reserve_guard	OK	1	0	null=1/10000 sh=0/24 res=1/2000/1/0 stk=1 guard=0
+q1440.wo_k32_core.S127-WO-46.k32_mailslot_lifecycle	OK	1	0	bad=0/123 ms=1 i0=0/FFFFFFFF/0/FFFFFFFF i1=2/2 rd=1 to=0/121
+q1440.wo_k32_core.S127-WO-47.k32_namedpipe_byte_vs_msg_peek	OK	1	0	byte=1/7/0 msg=1/7/2 r1=0/234/1/l2=1
+q1440.wo_k32_core.S127-WO-48.k32_jobobject_len_flags_term	OK	1	0	sh=0/24 lg=0/24 bf=0/87 ok=1 q=1/1 term=1
+q1440.wo_k32_core.S127-WO-49.k32_srwlock_try_and_initonce_retry	OK	1	0	srw=1/0/0/1/1/0/1 io:chk=0/1 r=0/1/1 calls=2 ctx=40
+q1440.wo_k32_core.S127-WO-50.k32_capture_stack_backtrace_edges	OK	1	0	ok=1 nh=1 h=1 c0=0 sk=0
+q1440.wo_k32_core.S127-WO-51.k32_threadpool_work_and_whenreturns	OK	1	0	runs=2 long=1 ev=0
+q1440.wo_k32_core.S127-WO-52.k32_sync_ex_flags_and_access	OK	1	0	bf=0/87 se=0/5 s1=0/87 s2=0/87
+q1440.wo_k32_core.end	INFO	-	-	starts=1
+q1440.wo_url_net_parse.S127-WO-53.wininet_crackurl_lenient	OK	1	0	part=1//ab nosch=0/12006 p0=1/0/0 eh=0/12005 dec=1//a b%ZZ esc=1//a b
+q1440.wo_url_net_parse.S127-WO-54.wininet_canon_combine_lenient	OK	1	0	sp=1/http://h/a%20b#f dot=1/http://h/a/c?x=1/../2#f sh=0/122/24 cmb=1/http://h/a/d?q=1
+q1440.wo_url_net_parse.S127-WO-55.shlwapi_url_path_unc_roundtrip	OK	1	0	rt1=00000000/00000000/1 unc=00000000/file://srv/sh/my%20file.txt/00000000/1 alr=00000001 nonf=80070057
+q1440.wo_url_net_parse.S127-WO-56.urlmon_cointernetparseurl_matrix	OK	1	0	can=00000000 sch=00000000/https dom=00000000/ex.com un=00000000/http://ex.com/a b sh=80004003/29 cmp=00000001/00000001
+q1440.wo_url_net_parse.S127-WO-57.winhttp_crack_create_lenient	OK	1	0	part=1/443//xy up=1/bob p0=1/0 nos=0/12006 cr=1/http://ex.com/pa=1
+q1440.wo_url_net_parse.end	INFO	-	-	starts=1
+q1440.wo_gdip_wic_dw.S127-WO-58.gdip_bitmap_scan0_lenient	OK	1	0	w0=2 h0=2 nw=2 s0=0/2 ns=0/0 ua=2 pf=0 oob=2/2 px=1
+q1440.wo_gdip_wic_dw.S127-WO-59.gdip_matrix_invert_and_order	OK	1	0	id=1/1 sing=0/2 zero=0/2 ord=20/10
+q1440.wo_gdip_wic_dw.S127-WO-60.gdip_region_empty_infinite_vis	OK	1	0	inf=1 e0=1 en=1 vis=1/0 ex=1
+q1440.wo_gdip_wic_dw.S127-WO-61.gdip_measurestring_empty_0x0	OK	1	0	e0=0/0/0/w0=1 em1=0/0/0 hi=0/5/1/wh=1 ts=1
+q1440.wo_gdip_wic_dw.S127-WO-62.gdip_path_empty_flatten_bezier	OK	1	0	c0=0 fl0=0 gb0=0/1 ln=2 rst=0 bz=4/1 r0=0
+q1440.wo_gdip_wic_dw.S127-WO-63.gdip_brush_pen_degenerate	OK	1	0	lb=3/0 hb=2 da=2/2/0
+q1440.wo_gdip_wic_dw.S127-WO-64.wic_component_stream_palette_cc	OK	1	0	ci=88982F50 s0=00000000 pal=00000000/16 cc=00000000
+q1440.wo_gdip_wic_dw.S127-WO-65.dwrite_arial_layout_typo	OK	1	0	ar=1/1 mw=00000000/80070057 ty=00000000/0 ns=00000000
+q1440.wo_gdip_wic_dw.end	INFO	-	-	starts=1
+q1440.wo_misc_subsys.S127-WO-66.u32_lb_cb_static_btn_edges	OK	1	0	lb=0/-1/-1/-1 cb=1/-1/0 st=1
+q1440.wo_misc_subsys.S127-WO-67.u32_monitor_from_pt_rect_info	OK	1	0	pt=0/1/1 rc=1/1 mi=0/1/1 ed=0/1
+q1440.wo_misc_subsys.S127-WO-68.u32_vis_enabled_ancestor_popup	OK	1	0	vis=0 en=0/1/1 anc=0/1/1 pop0=0
+q1440.wo_misc_subsys.S127-WO-69.gdi_bitmap_dccolor_emptyrgn	OK	1	0	b0=1:1,1 bn=0 nc=FFFFFFFF dc=FFFFFF/1E140A rgn=0/0/1
+q1440.wo_misc_subsys.S127-WO-70.k32_dir_queries_shortbuf	OK	1	0	tp=1 sd=1 cd=1 emp=0/123
+q1440.wo_misc_subsys.S127-WO-71.k32_cp_mbwc_edges	OK	1	0	cb0=0/87 badcp=0/87 u8def=3/kept cp1252=1/1/?
+q1440.wo_misc_subsys.S127-WO-72.k32_fileattr_dosdatetime_systime	OK	1	0	emp=FFFFFFFF/3 nul=FFFFFFFF/3 cmp=0/-1/1 dos=0/1:0021,0002 st=0/0
+q1440.wo_misc_subsys.S127-WO-73.ole32_taskmem_iid_advise	OK	1	0	tm=1/1/1 iid0=00000000 oah=00000000 dah=00000000
+q1440.wo_misc_subsys.S127-WO-74.oleaut_sa_null_parsenum_date	OK	1	0	null=0/0/0/0 sa0=00000000 np=00000000/0/0 emp=80020005 dt=80020005
+q1440.wo_misc_subsys.S127-WO-75.advapi_sid_prefix_wellknown_sd	OK	1	0	bad=0/1337 pfx=1 wkq=0/122/64 ok=1/1 wku=0/87 sd=0/1305
+q1440.wo_misc_subsys.S127-WO-76.ntdll_rtl_string_int_conv	OK	1	0	sh=80000005 uc=00DF/00C9/00E9 b3=C000000D u2i=00000000:26,00000000:5,00000000:-42
+q1440.wo_misc_subsys.S127-WO-77.ws2_enumproto_serv_strtoaddr	OK	1	0	ep=-1/10055/1 proto=6/0 serv=80/0 s2a=1/0 gs=10038
+q1440.wo_misc_subsys.S127-WO-78.crt_splitpath_wcsncpy_s_wcstoll	OK	1	0	sp=34 tr=80/ABC sc=1/123/3 ovf=1/34
+q1440.wo_misc_subsys.end	INFO	-	-	starts=1

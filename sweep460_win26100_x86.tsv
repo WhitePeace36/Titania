@@ -1,0 +1,59 @@
+#oracle v2 suite=q1440four29 ptr=4 groups=7
+q1440.iorate.set_then_query.NULL	OK	0x00000000	-	set=1/0 | NULL=0/24 n=77 block=untouched | C:=0/24 n=1 block=untouched | \\?\C:=0/24 n=1 block=untouched | \\.\C:=0/24 n=1 block=untouched | C:\=0/24 n=1 block=untouched | \\?\Volume{}=0/24 n=1 block=untouched | \Device\=0/24 n=1 block=untouched | missing_Q:=0/24 n=1 block=untouched
+q1440.iorate.set_then_query.C:	OK	0x00000000	-	set=0/161 | NULL=0/24 n=77 block=untouched | C:=0/24 n=1 block=untouched | \\?\C:=0/24 n=1 block=untouched | \\.\C:=0/24 n=1 block=untouched | C:\=0/24 n=1 block=untouched | \\?\Volume{}=0/24 n=1 block=untouched | \Device\=0/24 n=1 block=untouched | missing_Q:=0/24 n=1 block=untouched
+q1440.iorate.set_then_query.\\?\C:	OK	0x00000000	-	set=0/123 | NULL=0/24 n=77 block=untouched | C:=0/24 n=1 block=untouched | \\?\C:=0/24 n=1 block=untouched | \\.\C:=0/24 n=1 block=untouched | C:\=0/24 n=1 block=untouched | \\?\Volume{}=0/24 n=1 block=untouched | \Device\=0/24 n=1 block=untouched | missing_Q:=0/24 n=1 block=untouched
+q1440.iorate.set_then_query.\\.\C:	OK	0x00000000	-	set=0/123 | NULL=0/24 n=77 block=untouched | C:=0/24 n=1 block=untouched | \\?\C:=0/24 n=1 block=untouched | \\.\C:=0/24 n=1 block=untouched | C:\=0/24 n=1 block=untouched | \\?\Volume{}=0/24 n=1 block=untouched | \Device\=0/24 n=1 block=untouched | missing_Q:=0/24 n=1 block=untouched
+q1440.iorate.set_then_query.C:\	OK	0x00000000	-	set=0/161 | NULL=0/24 n=77 block=untouched | C:=0/24 n=1 block=untouched | \\?\C:=0/24 n=1 block=untouched | \\.\C:=0/24 n=1 block=untouched | C:\=0/24 n=1 block=untouched | \\?\Volume{}=0/24 n=1 block=untouched | \Device\=0/24 n=1 block=untouched | missing_Q:=0/24 n=1 block=untouched
+q1440.iorate.set_then_query.\\?\Volume{}	OK	0x00000000	-	set=0/123 | NULL=0/24 n=77 block=untouched | C:=0/24 n=1 block=untouched | \\?\C:=0/24 n=1 block=untouched | \\.\C:=0/24 n=1 block=untouched | C:\=0/24 n=1 block=untouched | \\?\Volume{}=0/24 n=1 block=untouched | \Device\=0/24 n=1 block=untouched | missing_Q:=0/24 n=1 block=untouched
+q1440.iorate.set_then_query.\Device\	OK	0x00000000	-	set=1/0 | NULL=0/24 n=77 block=untouched | C:=0/24 n=1 block=untouched | \\?\C:=0/24 n=1 block=untouched | \\.\C:=0/24 n=1 block=untouched | C:\=0/24 n=1 block=untouched | \\?\Volume{}=0/24 n=1 block=untouched | \Device\=0/24 n=1 block=untouched | missing_Q:=0/24 n=1 block=untouched
+q1440.iorate.set_then_query.missing_Q:	OK	0x00000000	-	set=0/161 | NULL=0/24 n=77 block=untouched | C:=0/24 n=1 block=untouched | \\?\C:=0/24 n=1 block=untouched | \\.\C:=0/24 n=1 block=untouched | C:\=0/24 n=1 block=untouched | \\?\Volume{}=0/24 n=1 block=untouched | \Device\=0/24 n=1 block=untouched | missing_Q:=0/24 n=1 block=untouched
+q1440.iorate.job_NULL.query.NULL	OK	0x00000000	-	0/24 n=77 block=untouched
+q1440.iorate.job_NULL.query.C:	OK	0x00000000	-	0/24 n=1 block=untouched
+q1440.iorate.job_NULL.query.\\?\C:	OK	0x00000000	-	0/24 n=1 block=untouched
+q1440.iorate.end	INFO	-	-	starts=1
+q1440.jobtime.after_0.time_0	OK	0x00000000	-	44h=0/87 query=1 flags=0 job_time=0 | 40h=1/kept flags=0 job_time=0
+q1440.jobtime.after_0.time_200000000	OK	0x00000000	-	44h=1/kept query=1 flags=4 job_time=200000000 | 40h=1/kept flags=4 job_time=200000000
+q1440.jobtime.after_0.time_-1	OK	0x00000000	-	44h=1/kept query=1 flags=4 job_time=-1 | 40h=1/kept flags=4 job_time=-1
+q1440.jobtime.after_0.time_1	OK	0x00000000	-	44h=1/kept query=1 flags=4 job_time=1 | 40h=1/kept flags=4 job_time=1
+q1440.jobtime.after_4.time_0	OK	0x00000000	-	first=1/kept 44h=0/87 query=1 flags=4 job_time=700000000 | 40h=1/kept flags=4 job_time=700000000
+q1440.jobtime.after_4.time_200000000	OK	0x00000000	-	first=1/kept 44h=1/kept query=1 flags=4 job_time=200000000 | 40h=1/kept flags=4 job_time=200000000
+q1440.jobtime.after_4.time_-1	OK	0x00000000	-	first=1/kept 44h=1/kept query=1 flags=4 job_time=-1 | 40h=1/kept flags=4 job_time=-1
+q1440.jobtime.after_4.time_1	OK	0x00000000	-	first=1/kept 44h=1/kept query=1 flags=4 job_time=1 | 40h=1/kept flags=4 job_time=1
+q1440.jobtime.after_44.time_0	OK	0x00000000	-	first=1/kept 44h=0/87 query=1 flags=4 job_time=700000000 | 40h=1/kept flags=4 job_time=700000000
+q1440.jobtime.after_44.time_200000000	OK	0x00000000	-	first=1/kept 44h=1/kept query=1 flags=4 job_time=200000000 | 40h=1/kept flags=4 job_time=200000000
+q1440.jobtime.after_44.time_-1	OK	0x00000000	-	first=1/kept 44h=1/kept query=1 flags=4 job_time=-1 | 40h=1/kept flags=4 job_time=-1
+q1440.jobtime.after_44.time_1	OK	0x00000000	-	first=1/kept 44h=1/kept query=1 flags=4 job_time=1 | 40h=1/kept flags=4 job_time=1
+q1440.jobtime.end	INFO	-	-	starts=1
+q1440.creator.at_NtResumeThread.in_a_job	OK	0x00000000	-	stands inside child=1 | creator ended: child ran within 1 s=0 child=ended code=C000010A in the job=1 active=0 total=2 | the job is ended: child=ended
+q1440.creator.at_NtResumeThread.no_job	OK	0x00000000	-	stands inside child=1 | creator ended: child ran within 1 s=0 child=ended code=C000010A
+q1440.creator.after_a_suspended_start.in_a_job	OK	0x00000000	-	CreateProcess came back child=1 | creator ended: child ran within 1 s=0 child=lives code=103 in the job=1 active=1 total=2 | the job is ended: child=ended
+q1440.creator.at_NtResumeThread.breakaway	OK	0x00000000	-	stands inside child=1 | creator ended: child ran within 1 s=0 child=ended code=C000010A in the job=0 active=0 total=1 | the job is ended: child=ended
+q1440.creator.at_NtResumeThread.kill_on_close	OK	0x00000000	-	stands inside child=1 | creator ended: child ran within 1 s=0 child=ended code=C000010A in the job=1 active=0 total=2 | the job is ended: child=ended
+q1440.creator.end	INFO	-	-	starts=1
+q1440.context.NtWaitForSingleObject.function_of_ntdll.set_once	OK	0x00000000	-	get=1 set=1 | after 0.2 s at the new place=0 | the wait is over: at the new place=1 ended=1 the event is still set=0
+q1440.context.NtWaitForSingleObject.function_of_ntdll.set_twice	OK	0x00000000	-	get=1 set=1 | after 0.2 s at the new place=0 get=1 eip is the new one=1 set=1 | after 0.2 s at the new place=0 | the wait is over: at the new place=1 ended=1 the event is still set=0
+q1440.context.NtRemoveIoCompletion.function_of_ntdll.set_once	OK	0x00000000	-	get=1 set=1 | after 0.2 s at the new place=0 | the wait is over: at the new place=1 ended=1 the packet is still there=0
+q1440.context.NtRemoveIoCompletion.function_of_ntdll.set_twice	OK	0x00000000	-	get=1 set=1 | after 0.2 s at the new place=0 get=1 eip is the new one=1 set=1 | after 0.2 s at the new place=0 | the wait is over: at the new place=1 ended=1 the packet is still there=0
+q1440.context.end	INFO	-	-	starts=1
+q1440.pipe.anonymous.read_0	OK	0x00000000	-	0/109 bytes=0 | 0/109 bytes=0 | 0/109 bytes=0
+q1440.pipe.anonymous.read_1	OK	0x00000000	-	0/109 bytes=0 | 0/109 bytes=0 | 0/109 bytes=0
+q1440.pipe.named_byte.read_0	OK	0x00000000	-	0/109 bytes=0 | 0/109 bytes=0 | 0/109 bytes=0
+q1440.pipe.named_byte.read_1	OK	0x00000000	-	0/109 bytes=0 | 0/109 bytes=0 | 0/109 bytes=0
+q1440.pipe.named_message.read_0	OK	0x00000000	-	0/109 bytes=0 | 0/109 bytes=0 | 0/109 bytes=0
+q1440.pipe.named_message.read_1	OK	0x00000000	-	0/109 bytes=0 | 0/109 bytes=0 | 0/109 bytes=0
+q1440.pipe.anonymous.data_left.read_0	OK	0x00000000	-	1/kept bytes=0 | 1/kept bytes=0 | 1/kept bytes=0
+q1440.pipe.anonymous.data_left.read_1	OK	0x00000000	-	1/kept bytes=1 | 0/109 bytes=0 | 0/109 bytes=0
+q1440.pipe.named_byte.data_left.read_0	TIMEOUT	-	-	-
+q1440.pipe.end	TIMEOUT	-	-	the group's time is over
+q1440.screen.ShellExecuteExW.text_file	OK	0x00000000	-	waits after 4 s: [own process class=Shell_Dialog title=This app can’t run on your PC] [own process class=Shell_Dim title=] | 0 error=1223 hInstApp=5
+q1440.screen.ShellExecuteExW.empty_file	OK	0x00000000	-	waits after 4 s: [own process class=Shell_Dialog title=This app can’t run on your PC] [own process class=Shell_Dim title=] | 0 error=1223 hInstApp=5
+q1440.screen.end	INFO	-	-	starts=1
+q1440.oopen._o__open.third_0x180	CRASH:C0000005	-	-	-
+q1440.oopen._o__open.third_is_a_list_of_arguments	CRASH:C0000005	-	-	-
+q1440.oopen._o__open.O_CREAT.third_0x180	CRASH:C0000005	-	-	-
+q1440.oopen._o__open.O_CREAT.third_is_a_list_of_arguments	CRASH:C0000005	-	-	-
+q1440.oopen._o__wopen.third_0x180	CRASH:C0000005	-	-	-
+q1440.oopen._o__wopen.third_is_a_list_of_arguments	CRASH:C0000005	-	-	-
+q1440.oopen._o__wopen.O_CREAT.third_0x180	CRASH:C0000005	-	-	-
+q1440.oopen._o__wopen.O_CREAT.third_is_a_list_of_arguments	CRASH:C0000005	-	-	-
+q1440.oopen.end	INFO	-	-	starts=9

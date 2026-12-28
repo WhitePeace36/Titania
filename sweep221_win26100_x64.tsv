@@ -1,0 +1,845 @@
+#oracle v2 suite=q1440crtn ptr=8 groups=9
+q1440.crtn_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.crtn_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.crtn_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.crtn_env.end	INFO	-	-	starts=1
+q1440.point.WideCharToMultiByte.1256.U_066B	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.1256.U_066C	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.1256.U_060C	OK	1	kept	bytes=A1 used_default=0
+q1440.point.WideCharToMultiByte.1256.U_20AC	OK	1	kept	bytes=80 used_default=0
+q1440.point.WideCharToMultiByte.1256.WC_NO_BEST_FIT_CHARS.U_066B	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.1256.WC_NO_BEST_FIT_CHARS.U_066C	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.1256.WC_NO_BEST_FIT_CHARS.U_060C	OK	1	kept	bytes=A1 used_default=0
+q1440.point.WideCharToMultiByte.1256.WC_NO_BEST_FIT_CHARS.U_20AC	OK	1	kept	bytes=80 used_default=0
+q1440.point.WideCharToMultiByte.1252.U_066B	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.1252.U_066C	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.1252.U_060C	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.1252.U_20AC	OK	1	kept	bytes=80 used_default=0
+q1440.point.WideCharToMultiByte.65001.U_066B	OK	2	kept	bytes=D9 AB used_default=85
+q1440.point.WideCharToMultiByte.65001.U_066C	OK	2	kept	bytes=D9 AC used_default=85
+q1440.point.WideCharToMultiByte.65001.U_060C	OK	2	kept	bytes=D8 8C used_default=85
+q1440.point.WideCharToMultiByte.65001.U_20AC	OK	3	kept	bytes=E2 82 AC used_default=85
+q1440.point.WideCharToMultiByte.720.U_066B	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.720.U_066C	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.720.U_060C	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.720.U_20AC	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.864.U_066B	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.864.U_066C	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.864.U_060C	OK	1	kept	bytes=AC used_default=0
+q1440.point.WideCharToMultiByte.864.U_20AC	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.28596.U_066B	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.28596.U_066C	OK	1	kept	bytes=3F used_default=1
+q1440.point.WideCharToMultiByte.28596.U_060C	OK	1	kept	bytes=AC used_default=0
+q1440.point.WideCharToMultiByte.28596.U_20AC	OK	1	kept	bytes=3F used_default=1
+q1440.point.localeconv.ucrtbase.C	OK	1	kept	decimal_point=2E thousands_sep=empty grouping=empty _W_decimal_point=002E _W_thousands_sep=empty LOCALE_SDECIMAL=empty
+q1440.point.localeconv.ucrtbase.ar-EG	OK	1	kept	decimal_point=2E thousands_sep=2C grouping=03 _W_decimal_point=002E _W_thousands_sep=002C LOCALE_SDECIMAL=002E
+q1440.point.localeconv.ucrtbase.fa-IR.1256	SKIP:setlocale_refuses	-	-	-
+q1440.point.localeconv.ucrtbase.fa-IR.UTF-8	OK	1	kept	decimal_point=2F thousands_sep=2C grouping=03 _W_decimal_point=002F _W_thousands_sep=002C LOCALE_SDECIMAL=002F
+q1440.point.localeconv.ucrtbase.ar-EG.UTF-8	OK	1	kept	decimal_point=2E thousands_sep=2C grouping=03 _W_decimal_point=002E _W_thousands_sep=002C LOCALE_SDECIMAL=002E
+q1440.point.localeconv.ucrtbase.de-DE	OK	1	kept	decimal_point=2C thousands_sep=2E grouping=03 _W_decimal_point=002C _W_thousands_sep=002E LOCALE_SDECIMAL=002C
+q1440.point.localeconv.ucrtbase.de-DE.UTF-8	OK	1	kept	decimal_point=2C thousands_sep=2E grouping=03 _W_decimal_point=002C _W_thousands_sep=002E LOCALE_SDECIMAL=002C
+q1440.point.localeconv.msvcrt.C	OK	1	kept	decimal_point=2E thousands_sep=empty grouping=empty LOCALE_SDECIMAL=empty
+q1440.point.localeconv.msvcrt.Arabic_Egypt.1256	OK	1	kept	decimal_point=2E thousands_sep=2C grouping=03 LOCALE_SDECIMAL=empty
+q1440.point.localeconv.msvcrt.Persian_Iran.1256	OK	1	kept	decimal_point=2F thousands_sep=2C grouping=03 LOCALE_SDECIMAL=empty
+q1440.point.localeconv.msvcrt.German_Germany.1252	OK	1	kept	decimal_point=2C thousands_sep=2E grouping=03 LOCALE_SDECIMAL=empty
+q1440.point.end	INFO	-	-	starts=1
+q1440.print.ucrtbase.C._l.narrow	OK	1	kept	%.1f=3:31 2E 35; %e=12:31 2E 35 30 30 30 30 30 65 2B 30 30; %6.1f=6:20 20 20 31 2E 35; %#.0f=2:32 2E; %g=3:31 2E 35; %-7.1f|=8:31 2E 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2E 35
+q1440.print.ucrtbase.C._l.wide	OK	1	kept	%.1f=3:0031 002E 0035; %e=12:0031 002E 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030; %6.1f=6:0020 0020 0020 0031 002E 0035; %#.0f=2:0032 002E; %g=3:0031 002E 0035; %-7.1f|=8:0031 002E 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002E 0035
+q1440.print.ucrtbase.C.setlocale.narrow	OK	1	kept	%.1f=3:31 2E 35; %e=12:31 2E 35 30 30 30 30 30 65 2B 30 30; %6.1f=6:20 20 20 31 2E 35; %#.0f=2:32 2E; %g=3:31 2E 35; %-7.1f|=8:31 2E 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2E 35
+q1440.print.ucrtbase.C.setlocale.wide	OK	1	kept	%.1f=3:0031 002E 0035; %e=12:0031 002E 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030; %6.1f=6:0020 0020 0020 0031 002E 0035; %#.0f=2:0032 002E; %g=3:0031 002E 0035; %-7.1f|=8:0031 002E 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002E 0035
+q1440.print.ucrtbase.ar-EG._l.narrow	OK	1	kept	%.1f=3:31 2E 35; %e=12:31 2E 35 30 30 30 30 30 65 2B 30 30; %6.1f=6:20 20 20 31 2E 35; %#.0f=2:32 2E; %g=3:31 2E 35; %-7.1f|=8:31 2E 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2E 35
+q1440.print.ucrtbase.ar-EG._l.wide	OK	1	kept	%.1f=3:0031 002E 0035; %e=12:0031 002E 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030; %6.1f=6:0020 0020 0020 0031 002E 0035; %#.0f=2:0032 002E; %g=3:0031 002E 0035; %-7.1f|=8:0031 002E 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002E 0035
+q1440.print.ucrtbase.ar-EG.setlocale.narrow	OK	1	kept	%.1f=3:31 2E 35; %e=12:31 2E 35 30 30 30 30 30 65 2B 30 30; %6.1f=6:20 20 20 31 2E 35; %#.0f=2:32 2E; %g=3:31 2E 35; %-7.1f|=8:31 2E 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2E 35
+q1440.print.ucrtbase.ar-EG.setlocale.wide	OK	1	kept	%.1f=3:0031 002E 0035; %e=12:0031 002E 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030; %6.1f=6:0020 0020 0020 0031 002E 0035; %#.0f=2:0032 002E; %g=3:0031 002E 0035; %-7.1f|=8:0031 002E 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002E 0035
+q1440.print.ucrtbase.fa-IR.1256._l.narrow	SKIP:no_such_locale	-	-	-
+q1440.print.ucrtbase.fa-IR.1256._l.wide	SKIP:no_such_locale	-	-	-
+q1440.print.ucrtbase.fa-IR.1256.setlocale.narrow	SKIP:no_such_locale	-	-	-
+q1440.print.ucrtbase.fa-IR.1256.setlocale.wide	SKIP:no_such_locale	-	-	-
+q1440.print.ucrtbase.fa-IR.UTF-8._l.narrow	OK	1	kept	%.1f=3:31 2F 35; %e=12:31 2F 35 30 30 30 30 30 65 2B 30 30; %6.1f=6:20 20 20 31 2F 35; %#.0f=2:32 2F; %g=3:31 2F 35; %-7.1f|=8:31 2F 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2F 35
+q1440.print.ucrtbase.fa-IR.UTF-8._l.wide	OK	1	kept	%.1f=3:0031 002F 0035; %e=12:0031 002F 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030; %6.1f=6:0020 0020 0020 0031 002F 0035; %#.0f=2:0032 002F; %g=3:0031 002F 0035; %-7.1f|=8:0031 002F 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002F 0035
+q1440.print.ucrtbase.fa-IR.UTF-8.setlocale.narrow	OK	1	kept	%.1f=3:31 2F 35; %e=12:31 2F 35 30 30 30 30 30 65 2B 30 30; %6.1f=6:20 20 20 31 2F 35; %#.0f=2:32 2F; %g=3:31 2F 35; %-7.1f|=8:31 2F 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2F 35
+q1440.print.ucrtbase.fa-IR.UTF-8.setlocale.wide	OK	1	kept	%.1f=3:0031 002F 0035; %e=12:0031 002F 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030; %6.1f=6:0020 0020 0020 0031 002F 0035; %#.0f=2:0032 002F; %g=3:0031 002F 0035; %-7.1f|=8:0031 002F 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002F 0035
+q1440.print.ucrtbase.ar-EG.UTF-8._l.narrow	OK	1	kept	%.1f=3:31 2E 35; %e=12:31 2E 35 30 30 30 30 30 65 2B 30 30; %6.1f=6:20 20 20 31 2E 35; %#.0f=2:32 2E; %g=3:31 2E 35; %-7.1f|=8:31 2E 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2E 35
+q1440.print.ucrtbase.ar-EG.UTF-8._l.wide	OK	1	kept	%.1f=3:0031 002E 0035; %e=12:0031 002E 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030; %6.1f=6:0020 0020 0020 0031 002E 0035; %#.0f=2:0032 002E; %g=3:0031 002E 0035; %-7.1f|=8:0031 002E 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002E 0035
+q1440.print.ucrtbase.ar-EG.UTF-8.setlocale.narrow	OK	1	kept	%.1f=3:31 2E 35; %e=12:31 2E 35 30 30 30 30 30 65 2B 30 30; %6.1f=6:20 20 20 31 2E 35; %#.0f=2:32 2E; %g=3:31 2E 35; %-7.1f|=8:31 2E 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2E 35
+q1440.print.ucrtbase.ar-EG.UTF-8.setlocale.wide	OK	1	kept	%.1f=3:0031 002E 0035; %e=12:0031 002E 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030; %6.1f=6:0020 0020 0020 0031 002E 0035; %#.0f=2:0032 002E; %g=3:0031 002E 0035; %-7.1f|=8:0031 002E 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002E 0035
+q1440.print.ucrtbase.de-DE._l.narrow	OK	1	kept	%.1f=3:31 2C 35; %e=12:31 2C 35 30 30 30 30 30 65 2B 30 30; %6.1f=6:20 20 20 31 2C 35; %#.0f=2:32 2C; %g=3:31 2C 35; %-7.1f|=8:31 2C 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2C 35
+q1440.print.ucrtbase.de-DE._l.wide	OK	1	kept	%.1f=3:0031 002C 0035; %e=12:0031 002C 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030; %6.1f=6:0020 0020 0020 0031 002C 0035; %#.0f=2:0032 002C; %g=3:0031 002C 0035; %-7.1f|=8:0031 002C 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002C 0035
+q1440.print.ucrtbase.de-DE.setlocale.narrow	OK	1	kept	%.1f=3:31 2C 35; %e=12:31 2C 35 30 30 30 30 30 65 2B 30 30; %6.1f=6:20 20 20 31 2C 35; %#.0f=2:32 2C; %g=3:31 2C 35; %-7.1f|=8:31 2C 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2C 35
+q1440.print.ucrtbase.de-DE.setlocale.wide	OK	1	kept	%.1f=3:0031 002C 0035; %e=12:0031 002C 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030; %6.1f=6:0020 0020 0020 0031 002C 0035; %#.0f=2:0032 002C; %g=3:0031 002C 0035; %-7.1f|=8:0031 002C 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002C 0035
+q1440.print.ucrtbase.de-DE.UTF-8._l.narrow	OK	1	kept	%.1f=3:31 2C 35; %e=12:31 2C 35 30 30 30 30 30 65 2B 30 30; %6.1f=6:20 20 20 31 2C 35; %#.0f=2:32 2C; %g=3:31 2C 35; %-7.1f|=8:31 2C 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2C 35
+q1440.print.ucrtbase.de-DE.UTF-8._l.wide	OK	1	kept	%.1f=3:0031 002C 0035; %e=12:0031 002C 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030; %6.1f=6:0020 0020 0020 0031 002C 0035; %#.0f=2:0032 002C; %g=3:0031 002C 0035; %-7.1f|=8:0031 002C 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002C 0035
+q1440.print.ucrtbase.de-DE.UTF-8.setlocale.narrow	OK	1	kept	%.1f=3:31 2C 35; %e=12:31 2C 35 30 30 30 30 30 65 2B 30 30; %6.1f=6:20 20 20 31 2C 35; %#.0f=2:32 2C; %g=3:31 2C 35; %-7.1f|=8:31 2C 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2C 35
+q1440.print.ucrtbase.de-DE.UTF-8.setlocale.wide	OK	1	kept	%.1f=3:0031 002C 0035; %e=12:0031 002C 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030; %6.1f=6:0020 0020 0020 0031 002C 0035; %#.0f=2:0032 002C; %g=3:0031 002C 0035; %-7.1f|=8:0031 002C 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002C 0035
+q1440.print.msvcrt.C._l.narrow	OK	1	kept	%.1f=3:31 2E 35; %e=13:31 2E 35 30 30 30 30 30 65 2B 30 30 30; %6.1f=6:20 20 20 31 2E 35; %#.0f=2:32 2E; %g=3:31 2E 35; %-7.1f|=8:31 2E 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2E 35
+q1440.print.msvcrt.C._l.wide	OK	1	kept	%.1f=3:0031 002E 0035; %e=13:0031 002E 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030 0030; %6.1f=6:0020 0020 0020 0031 002E 0035; %#.0f=2:0032 002E; %g=3:0031 002E 0035; %-7.1f|=8:0031 002E 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002E 0035
+q1440.print.msvcrt.C.setlocale.narrow	OK	1	kept	%.1f=3:31 2E 35; %e=13:31 2E 35 30 30 30 30 30 65 2B 30 30 30; %6.1f=6:20 20 20 31 2E 35; %#.0f=2:32 2E; %g=3:31 2E 35; %-7.1f|=8:31 2E 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2E 35
+q1440.print.msvcrt.C.setlocale.wide	OK	1	kept	%.1f=3:0031 002E 0035; %e=13:0031 002E 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030 0030; %6.1f=6:0020 0020 0020 0031 002E 0035; %#.0f=2:0032 002E; %g=3:0031 002E 0035; %-7.1f|=8:0031 002E 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002E 0035
+q1440.print.msvcrt.Arabic_Egypt.1256._l.narrow	OK	1	kept	%.1f=3:31 2E 35; %e=13:31 2E 35 30 30 30 30 30 65 2B 30 30 30; %6.1f=6:20 20 20 31 2E 35; %#.0f=2:32 2E; %g=3:31 2E 35; %-7.1f|=8:31 2E 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2E 35
+q1440.print.msvcrt.Arabic_Egypt.1256._l.wide	OK	1	kept	%.1f=3:0031 002E 0035; %e=13:0031 002E 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030 0030; %6.1f=6:0020 0020 0020 0031 002E 0035; %#.0f=2:0032 002E; %g=3:0031 002E 0035; %-7.1f|=8:0031 002E 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002E 0035
+q1440.print.msvcrt.Arabic_Egypt.1256.setlocale.narrow	OK	1	kept	%.1f=3:31 2E 35; %e=13:31 2E 35 30 30 30 30 30 65 2B 30 30 30; %6.1f=6:20 20 20 31 2E 35; %#.0f=2:32 2E; %g=3:31 2E 35; %-7.1f|=8:31 2E 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2E 35
+q1440.print.msvcrt.Arabic_Egypt.1256.setlocale.wide	OK	1	kept	%.1f=3:0031 002E 0035; %e=13:0031 002E 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030 0030; %6.1f=6:0020 0020 0020 0031 002E 0035; %#.0f=2:0032 002E; %g=3:0031 002E 0035; %-7.1f|=8:0031 002E 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002E 0035
+q1440.print.msvcrt.Persian_Iran.1256._l.narrow	OK	1	kept	%.1f=3:31 2F 35; %e=13:31 2F 35 30 30 30 30 30 65 2B 30 30 30; %6.1f=6:20 20 20 31 2F 35; %#.0f=2:32 2F; %g=3:31 2F 35; %-7.1f|=8:31 2F 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2F 35
+q1440.print.msvcrt.Persian_Iran.1256._l.wide	OK	1	kept	%.1f=3:0031 002F 0035; %e=13:0031 002F 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030 0030; %6.1f=6:0020 0020 0020 0031 002F 0035; %#.0f=2:0032 002F; %g=3:0031 002F 0035; %-7.1f|=8:0031 002F 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002F 0035
+q1440.print.msvcrt.Persian_Iran.1256.setlocale.narrow	OK	1	kept	%.1f=3:31 2F 35; %e=13:31 2F 35 30 30 30 30 30 65 2B 30 30 30; %6.1f=6:20 20 20 31 2F 35; %#.0f=2:32 2F; %g=3:31 2F 35; %-7.1f|=8:31 2F 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2F 35
+q1440.print.msvcrt.Persian_Iran.1256.setlocale.wide	OK	1	kept	%.1f=3:0031 002F 0035; %e=13:0031 002F 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030 0030; %6.1f=6:0020 0020 0020 0031 002F 0035; %#.0f=2:0032 002F; %g=3:0031 002F 0035; %-7.1f|=8:0031 002F 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002F 0035
+q1440.print.msvcrt.German_Germany.1252._l.narrow	OK	1	kept	%.1f=3:31 2C 35; %e=13:31 2C 35 30 30 30 30 30 65 2B 30 30 30; %6.1f=6:20 20 20 31 2C 35; %#.0f=2:32 2C; %g=3:31 2C 35; %-7.1f|=8:31 2C 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2C 35
+q1440.print.msvcrt.German_Germany.1252._l.wide	OK	1	kept	%.1f=3:0031 002C 0035; %e=13:0031 002C 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030 0030; %6.1f=6:0020 0020 0020 0031 002C 0035; %#.0f=2:0032 002C; %g=3:0031 002C 0035; %-7.1f|=8:0031 002C 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002C 0035
+q1440.print.msvcrt.German_Germany.1252.setlocale.narrow	OK	1	kept	%.1f=3:31 2C 35; %e=13:31 2C 35 30 30 30 30 30 65 2B 30 30 30; %6.1f=6:20 20 20 31 2C 35; %#.0f=2:32 2C; %g=3:31 2C 35; %-7.1f|=8:31 2C 35 20 20 20 20 7C; %07.1f=7:30 30 30 30 31 2C 35
+q1440.print.msvcrt.German_Germany.1252.setlocale.wide	OK	1	kept	%.1f=3:0031 002C 0035; %e=13:0031 002C 0035 0030 0030 0030 0030 0030 0065 002B 0030 0030 0030; %6.1f=6:0020 0020 0020 0031 002C 0035; %#.0f=2:0032 002C; %g=3:0031 002C 0035; %-7.1f|=8:0031 002C 0035 0020 0020 0020 0020 007C; %07.1f=7:0030 0030 0030 0030 0031 002C 0035
+q1440.print._gcvt.C.5_digits	OK	1	kept	buffer=31 2E 35 00 30 30 00 55 55 55
+q1440.print._gcvt_s.C.size_3	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.C.size_4	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.C.size_5	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.C.size_6	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.C.size_9	OK	0	kept	buffer=31 2E 35 00 30 30 00 55 55 55
+q1440.print._gcvt.ar-EG.5_digits	OK	1	kept	buffer=31 2E 35 00 30 30 00 55 55 55
+q1440.print._gcvt_s.ar-EG.size_3	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.ar-EG.size_4	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.ar-EG.size_5	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.ar-EG.size_6	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.ar-EG.size_9	OK	0	kept	buffer=31 2E 35 00 30 30 00 55 55 55
+q1440.print._gcvt.fa-IR.1256.5_digits	SKIP:no_such_locale	-	-	-
+q1440.print._gcvt_s.fa-IR.1256.size_3	SKIP:no_such_locale	-	-	-
+q1440.print._gcvt_s.fa-IR.1256.size_4	SKIP:no_such_locale	-	-	-
+q1440.print._gcvt_s.fa-IR.1256.size_5	SKIP:no_such_locale	-	-	-
+q1440.print._gcvt_s.fa-IR.1256.size_6	SKIP:no_such_locale	-	-	-
+q1440.print._gcvt_s.fa-IR.1256.size_9	SKIP:no_such_locale	-	-	-
+q1440.print._gcvt.fa-IR.UTF-8.5_digits	OK	1	kept	buffer=31 2F 35 00 30 30 00 55 55 55
+q1440.print._gcvt_s.fa-IR.UTF-8.size_3	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.fa-IR.UTF-8.size_4	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.fa-IR.UTF-8.size_5	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.fa-IR.UTF-8.size_6	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.fa-IR.UTF-8.size_9	OK	0	kept	buffer=31 2F 35 00 30 30 00 55 55 55
+q1440.print._gcvt.ar-EG.UTF-8.5_digits	OK	1	kept	buffer=31 2E 35 00 30 30 00 55 55 55
+q1440.print._gcvt_s.ar-EG.UTF-8.size_3	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.ar-EG.UTF-8.size_4	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.ar-EG.UTF-8.size_5	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.ar-EG.UTF-8.size_6	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.ar-EG.UTF-8.size_9	OK	0	kept	buffer=31 2E 35 00 30 30 00 55 55 55
+q1440.print._gcvt.de-DE.5_digits	OK	1	kept	buffer=31 2C 35 00 30 30 00 55 55 55
+q1440.print._gcvt_s.de-DE.size_3	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.de-DE.size_4	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.de-DE.size_5	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.de-DE.size_6	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.de-DE.size_9	OK	0	kept	buffer=31 2C 35 00 30 30 00 55 55 55
+q1440.print._gcvt.de-DE.UTF-8.5_digits	OK	1	kept	buffer=31 2C 35 00 30 30 00 55 55 55
+q1440.print._gcvt_s.de-DE.UTF-8.size_3	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.de-DE.UTF-8.size_4	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.de-DE.UTF-8.size_5	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.de-DE.UTF-8.size_6	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.de-DE.UTF-8.size_9	OK	0	kept	buffer=31 2C 35 00 30 30 00 55 55 55
+q1440.print._gcvt.C.5_digits	OK	1	kept	buffer=31 2E 35 00 30 30 00 55 55 55
+q1440.print._gcvt_s.C.size_3	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.C.size_4	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.C.size_5	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.C.size_6	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.C.size_9	OK	0	kept	buffer=31 2E 35 00 30 30 00 55 55 55
+q1440.print._gcvt.Arabic_Egypt.1256.5_digits	OK	1	kept	buffer=31 2E 35 00 30 30 00 55 55 55
+q1440.print._gcvt_s.Arabic_Egypt.1256.size_3	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.Arabic_Egypt.1256.size_4	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.Arabic_Egypt.1256.size_5	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.Arabic_Egypt.1256.size_6	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.Arabic_Egypt.1256.size_9	OK	0	kept	buffer=31 2E 35 00 30 30 00 55 55 55
+q1440.print._gcvt.Persian_Iran.1256.5_digits	OK	1	kept	buffer=31 2F 35 00 30 30 00 55 55 55
+q1440.print._gcvt_s.Persian_Iran.1256.size_3	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.Persian_Iran.1256.size_4	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.Persian_Iran.1256.size_5	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.Persian_Iran.1256.size_6	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.Persian_Iran.1256.size_9	OK	0	kept	buffer=31 2F 35 00 30 30 00 55 55 55
+q1440.print._gcvt.German_Germany.1252.5_digits	OK	1	kept	buffer=31 2C 35 00 30 30 00 55 55 55
+q1440.print._gcvt_s.German_Germany.1252.size_3	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.German_Germany.1252.size_4	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.German_Germany.1252.size_5	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.German_Germany.1252.size_6	OK	34	kept	buffer=00 55 55 55 55 55 55 55 55 55
+q1440.print._gcvt_s.German_Germany.1252.size_9	OK	0	kept	buffer=31 2C 35 00 30 30 00 55 55 55
+q1440.print.end	INFO	-	-	starts=1
+q1440.scan.ucrtbase.C._l.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.ucrtbase.C._l.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.ucrtbase.C._l.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.ucrtbase.C._l.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.ucrtbase.C._l.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.C._l.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.C._l.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.C.setlocale.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.ucrtbase.C.setlocale.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.ucrtbase.C.setlocale.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.ucrtbase.C.setlocale.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.ucrtbase.C.setlocale.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.C.setlocale.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.C.setlocale.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.ar-EG._l.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.ucrtbase.ar-EG._l.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.ucrtbase.ar-EG._l.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.ucrtbase.ar-EG._l.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.ucrtbase.ar-EG._l.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.ar-EG._l.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.ar-EG._l.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.ar-EG.setlocale.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.ucrtbase.ar-EG.setlocale.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.ucrtbase.ar-EG.setlocale.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.ucrtbase.ar-EG.setlocale.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.ucrtbase.ar-EG.setlocale.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.ar-EG.setlocale.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.ar-EG.setlocale.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.fa-IR.1256._l.strtod	SKIP:no_such_locale	-	-	-
+q1440.scan.ucrtbase.fa-IR.1256._l.wcstod	SKIP:no_such_locale	-	-	-
+q1440.scan.ucrtbase.fa-IR.1256._l.atof	SKIP:no_such_locale	-	-	-
+q1440.scan.ucrtbase.fa-IR.1256._l.wtof	SKIP:no_such_locale	-	-	-
+q1440.scan.ucrtbase.fa-IR.1256._l.sscanf	SKIP:no_such_locale	-	-	-
+q1440.scan.ucrtbase.fa-IR.1256._l.swscanf	SKIP:no_such_locale	-	-	-
+q1440.scan.ucrtbase.fa-IR.1256._l.fscanf	SKIP:no_such_locale	-	-	-
+q1440.scan.ucrtbase.fa-IR.1256.setlocale.strtod	SKIP:no_such_locale	-	-	-
+q1440.scan.ucrtbase.fa-IR.1256.setlocale.wcstod	SKIP:no_such_locale	-	-	-
+q1440.scan.ucrtbase.fa-IR.1256.setlocale.atof	SKIP:no_such_locale	-	-	-
+q1440.scan.ucrtbase.fa-IR.1256.setlocale.wtof	SKIP:no_such_locale	-	-	-
+q1440.scan.ucrtbase.fa-IR.1256.setlocale.sscanf	SKIP:no_such_locale	-	-	-
+q1440.scan.ucrtbase.fa-IR.1256.setlocale.swscanf	SKIP:no_such_locale	-	-	-
+q1440.scan.ucrtbase.fa-IR.1256.setlocale.fscanf	SKIP:no_such_locale	-	-	-
+q1440.scan.ucrtbase.fa-IR.UTF-8._l.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.ucrtbase.fa-IR.UTF-8._l.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.ucrtbase.fa-IR.UTF-8._l.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.ucrtbase.fa-IR.UTF-8._l.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.ucrtbase.fa-IR.UTF-8._l.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.fa-IR.UTF-8._l.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.fa-IR.UTF-8._l.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.fa-IR.UTF-8.setlocale.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.ucrtbase.fa-IR.UTF-8.setlocale.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.ucrtbase.fa-IR.UTF-8.setlocale.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.ucrtbase.fa-IR.UTF-8.setlocale.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.ucrtbase.fa-IR.UTF-8.setlocale.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.fa-IR.UTF-8.setlocale.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.fa-IR.UTF-8.setlocale.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.ar-EG.UTF-8._l.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.ucrtbase.ar-EG.UTF-8._l.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.ucrtbase.ar-EG.UTF-8._l.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.ucrtbase.ar-EG.UTF-8._l.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.ucrtbase.ar-EG.UTF-8._l.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.ar-EG.UTF-8._l.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.ar-EG.UTF-8._l.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.ar-EG.UTF-8.setlocale.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.ucrtbase.ar-EG.UTF-8.setlocale.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.ucrtbase.ar-EG.UTF-8.setlocale.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.ucrtbase.ar-EG.UTF-8.setlocale.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.ucrtbase.ar-EG.UTF-8.setlocale.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.ar-EG.UTF-8.setlocale.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.ar-EG.UTF-8.setlocale.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.de-DE._l.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.ucrtbase.de-DE._l.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.ucrtbase.de-DE._l.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1500/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.ucrtbase.de-DE._l.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1500/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.ucrtbase.de-DE._l.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.de-DE._l.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.de-DE._l.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.de-DE.setlocale.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.ucrtbase.de-DE.setlocale.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.ucrtbase.de-DE.setlocale.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1500/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.ucrtbase.de-DE.setlocale.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1500/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.ucrtbase.de-DE.setlocale.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.de-DE.setlocale.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.de-DE.setlocale.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.de-DE.UTF-8._l.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.ucrtbase.de-DE.UTF-8._l.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.ucrtbase.de-DE.UTF-8._l.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1500/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.ucrtbase.de-DE.UTF-8._l.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1500/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.ucrtbase.de-DE.UTF-8._l.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.de-DE.UTF-8._l.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.de-DE.UTF-8._l.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.de-DE.UTF-8.setlocale.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.ucrtbase.de-DE.UTF-8.setlocale.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.ucrtbase.de-DE.UTF-8.setlocale.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1500/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.ucrtbase.de-DE.UTF-8.setlocale.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1500/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.ucrtbase.de-DE.UTF-8.setlocale.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.de-DE.UTF-8.setlocale.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.ucrtbase.de-DE.UTF-8.setlocale.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/12 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.C._l.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.msvcrt.C._l.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.msvcrt.C._l.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.msvcrt.C._l.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.msvcrt.C._l.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.C._l.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.C._l.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.C.setlocale.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.msvcrt.C.setlocale.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.msvcrt.C.setlocale.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.msvcrt.C.setlocale.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.msvcrt.C.setlocale.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.C.setlocale.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.C.setlocale.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.Arabic_Egypt.1256._l.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.msvcrt.Arabic_Egypt.1256._l.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.msvcrt.Arabic_Egypt.1256._l.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.msvcrt.Arabic_Egypt.1256._l.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.msvcrt.Arabic_Egypt.1256._l.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.Arabic_Egypt.1256._l.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.Arabic_Egypt.1256._l.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.Arabic_Egypt.1256.setlocale.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.msvcrt.Arabic_Egypt.1256.setlocale.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.msvcrt.Arabic_Egypt.1256.setlocale.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.msvcrt.Arabic_Egypt.1256.setlocale.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1500/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.msvcrt.Arabic_Egypt.1256.setlocale.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.Arabic_Egypt.1256.setlocale.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.Arabic_Egypt.1256.setlocale.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1500/3 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.Persian_Iran.1256._l.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.msvcrt.Persian_Iran.1256._l.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.msvcrt.Persian_Iran.1256._l.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.msvcrt.Persian_Iran.1256._l.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.msvcrt.Persian_Iran.1256._l.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.Persian_Iran.1256._l.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.Persian_Iran.1256._l.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.Persian_Iran.1256.setlocale.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.msvcrt.Persian_Iran.1256.setlocale.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.msvcrt.Persian_Iran.1256.setlocale.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.msvcrt.Persian_Iran.1256.setlocale.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1000/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.msvcrt.Persian_Iran.1256.setlocale.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.Persian_Iran.1256.setlocale.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.Persian_Iran.1256.setlocale.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1000/1 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1000/2 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.German_Germany.1252._l.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.msvcrt.German_Germany.1252._l.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.msvcrt.German_Germany.1252._l.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1500/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.msvcrt.German_Germany.1252._l.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1500/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.msvcrt.German_Germany.1252._l.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.German_Germany.1252._l.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.German_Germany.1252._l.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.German_Germany.1252.setlocale.strtod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 
+q1440.scan.msvcrt.German_Germany.1252.setlocale.wcstod	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 
+q1440.scan.msvcrt.German_Germany.1252.setlocale.atof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1500/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 
+q1440.scan.msvcrt.German_Germany.1252.setlocale.wtof	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/-1 own_%e=1:1500/-1 1,5=1:1500/-1 1.5=1:1000/-1 1_D9AB_5=1:1000/-1 1_D9_5=1:1000/-1 1?5=1:1000/-1 1_066B_5=1:1000/-1 
+q1440.scan.msvcrt.German_Germany.1252.setlocale.sscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.German_Germany.1252.setlocale.swscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 1_066B_5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.msvcrt.German_Germany.1252.setlocale.fscanf	OK	1	kept	result:value_x1000/characters_read own_%.1f=1:1500/3 own_%e=1:1500/13 1,5=1:1500/3 1.5=1:1000/1 1_D9AB_5=1:1000/1 1_D9_5=1:1000/1 1?5=1:1000/1 %4lf_of_-1,57e1=1:-1500/4 %4lf_of_its_own_-1.57e1=1:-1500/4
+q1440.scan.end	INFO	-	-	starts=1
+q1440.chars.ucrtbase.de-DE._l.sscanf_%ls_of_80	OK	1	kept	units=FF80 characters_read=1
+q1440.chars.ucrtbase.de-DE._l.swscanf_%hs_of_20AC	OK	1	kept	bytes=00 00 00 00 00 55 characters_read=1
+q1440.chars.ucrtbase.de-DE._l.sscanf_%ls_of_E9	OK	1	kept	units=FFE9 characters_read=1
+q1440.chars.ucrtbase.de-DE._l.sscanf_%S_of_80	OK	1	kept	units=FF80 characters_read=1
+q1440.chars.ucrtbase.de-DE.setlocale.sscanf_%ls_of_80	OK	1	kept	units=FF80 characters_read=1
+q1440.chars.ucrtbase.de-DE.setlocale.swscanf_%hs_of_20AC	OK	1	kept	bytes=80 00 55 55 55 55 characters_read=1
+q1440.chars.ucrtbase.de-DE.setlocale.sscanf_%ls_of_E9	OK	1	kept	units=FFE9 characters_read=1
+q1440.chars.ucrtbase.de-DE.setlocale.sscanf_%S_of_80	OK	1	kept	units=FF80 characters_read=1
+q1440.chars.ucrtbase.de-DE.the_C_locale_as_control.sscanf_%ls_of_80	OK	1	kept	units=FF80 characters_read=1
+q1440.chars.ucrtbase.de-DE.the_C_locale_as_control.swscanf_%hs_of_20AC	OK	1	kept	bytes=00 00 00 00 00 55 characters_read=1
+q1440.chars.ucrtbase.de-DE.the_C_locale_as_control.sscanf_%ls_of_E9	OK	1	kept	units=FFE9 characters_read=1
+q1440.chars.ucrtbase.de-DE.the_C_locale_as_control.sscanf_%S_of_80	OK	1	kept	units=FF80 characters_read=1
+q1440.chars.msvcrt.German_Germany.1252._l.sscanf_%ls_of_80	OK	1	kept	units=20AC characters_read=1
+q1440.chars.msvcrt.German_Germany.1252._l.swscanf_%hs_of_20AC	OK	0	kept	bytes=00 00 00 00 00 55 characters_read=-1
+q1440.chars.msvcrt.German_Germany.1252._l.sscanf_%ls_of_E9	OK	1	kept	units=00E9 characters_read=1
+q1440.chars.msvcrt.German_Germany.1252._l.sscanf_%S_of_80	OK	1	kept	units=20AC characters_read=1
+q1440.chars.msvcrt.German_Germany.1252.setlocale.sscanf_%ls_of_80	OK	1	kept	units=20AC characters_read=1
+q1440.chars.msvcrt.German_Germany.1252.setlocale.swscanf_%hs_of_20AC	OK	1	kept	bytes=80 00 55 55 55 55 characters_read=1
+q1440.chars.msvcrt.German_Germany.1252.setlocale.sscanf_%ls_of_E9	OK	1	kept	units=00E9 characters_read=1
+q1440.chars.msvcrt.German_Germany.1252.setlocale.sscanf_%S_of_80	OK	1	kept	units=20AC characters_read=1
+q1440.chars.msvcrt.German_Germany.1252.the_C_locale_as_control.sscanf_%ls_of_80	OK	1	kept	units=0080 characters_read=1
+q1440.chars.msvcrt.German_Germany.1252.the_C_locale_as_control.swscanf_%hs_of_20AC	OK	0	kept	bytes=00 00 00 00 00 55 characters_read=-1
+q1440.chars.msvcrt.German_Germany.1252.the_C_locale_as_control.sscanf_%ls_of_E9	OK	1	kept	units=00E9 characters_read=1
+q1440.chars.msvcrt.German_Germany.1252.the_C_locale_as_control.sscanf_%S_of_80	OK	1	kept	units=0080 characters_read=1
+q1440.chars.ucrtbase.fa-IR.1256._l.sscanf_%ls_of_80	SKIP:no_such_locale	-	-	-
+q1440.chars.ucrtbase.fa-IR.1256._l.swscanf_%hs_of_20AC	SKIP:no_such_locale	-	-	-
+q1440.chars.ucrtbase.fa-IR.1256._l.sscanf_%ls_of_E9	SKIP:no_such_locale	-	-	-
+q1440.chars.ucrtbase.fa-IR.1256._l.sscanf_%S_of_80	SKIP:no_such_locale	-	-	-
+q1440.chars.ucrtbase.fa-IR.1256.setlocale.sscanf_%ls_of_80	SKIP:no_such_locale	-	-	-
+q1440.chars.ucrtbase.fa-IR.1256.setlocale.swscanf_%hs_of_20AC	SKIP:no_such_locale	-	-	-
+q1440.chars.ucrtbase.fa-IR.1256.setlocale.sscanf_%ls_of_E9	SKIP:no_such_locale	-	-	-
+q1440.chars.ucrtbase.fa-IR.1256.setlocale.sscanf_%S_of_80	SKIP:no_such_locale	-	-	-
+q1440.chars.ucrtbase.fa-IR.1256.the_C_locale_as_control.sscanf_%ls_of_80	OK	1	kept	units=FF80 characters_read=1
+q1440.chars.ucrtbase.fa-IR.1256.the_C_locale_as_control.swscanf_%hs_of_20AC	OK	1	kept	bytes=00 00 00 00 00 55 characters_read=1
+q1440.chars.ucrtbase.fa-IR.1256.the_C_locale_as_control.sscanf_%ls_of_E9	OK	1	kept	units=FFE9 characters_read=1
+q1440.chars.ucrtbase.fa-IR.1256.the_C_locale_as_control.sscanf_%S_of_80	OK	1	kept	units=FF80 characters_read=1
+q1440.chars.msvcrt.Persian_Iran.1256._l.sscanf_%ls_of_80	OK	1	kept	units=20AC characters_read=1
+q1440.chars.msvcrt.Persian_Iran.1256._l.swscanf_%hs_of_20AC	OK	0	kept	bytes=00 00 00 00 00 55 characters_read=-1
+q1440.chars.msvcrt.Persian_Iran.1256._l.sscanf_%ls_of_E9	OK	1	kept	units=00E9 characters_read=1
+q1440.chars.msvcrt.Persian_Iran.1256._l.sscanf_%S_of_80	OK	1	kept	units=20AC characters_read=1
+q1440.chars.msvcrt.Persian_Iran.1256.setlocale.sscanf_%ls_of_80	OK	1	kept	units=20AC characters_read=1
+q1440.chars.msvcrt.Persian_Iran.1256.setlocale.swscanf_%hs_of_20AC	OK	1	kept	bytes=80 00 55 55 55 55 characters_read=1
+q1440.chars.msvcrt.Persian_Iran.1256.setlocale.sscanf_%ls_of_E9	OK	1	kept	units=00E9 characters_read=1
+q1440.chars.msvcrt.Persian_Iran.1256.setlocale.sscanf_%S_of_80	OK	1	kept	units=20AC characters_read=1
+q1440.chars.msvcrt.Persian_Iran.1256.the_C_locale_as_control.sscanf_%ls_of_80	OK	1	kept	units=0080 characters_read=1
+q1440.chars.msvcrt.Persian_Iran.1256.the_C_locale_as_control.swscanf_%hs_of_20AC	OK	0	kept	bytes=00 00 00 00 00 55 characters_read=-1
+q1440.chars.msvcrt.Persian_Iran.1256.the_C_locale_as_control.sscanf_%ls_of_E9	OK	1	kept	units=00E9 characters_read=1
+q1440.chars.msvcrt.Persian_Iran.1256.the_C_locale_as_control.sscanf_%S_of_80	OK	1	kept	units=0080 characters_read=1
+q1440.chars.ucrtbase.ar-EG.UTF-8._l.sscanf_%ls_of_80	OK	1	kept	units=FF80 characters_read=1
+q1440.chars.ucrtbase.ar-EG.UTF-8._l.swscanf_%hs_of_20AC	OK	1	kept	bytes=00 00 00 00 00 55 characters_read=1
+q1440.chars.ucrtbase.ar-EG.UTF-8._l.sscanf_%ls_of_E9	OK	1	kept	units=FFE9 characters_read=1
+q1440.chars.ucrtbase.ar-EG.UTF-8._l.sscanf_%S_of_80	OK	1	kept	units=FF80 characters_read=1
+q1440.chars.ucrtbase.ar-EG.UTF-8.setlocale.sscanf_%ls_of_80	OK	1	kept	units=FF80 characters_read=1
+q1440.chars.ucrtbase.ar-EG.UTF-8.setlocale.swscanf_%hs_of_20AC	OK	1	kept	bytes=E2 82 AC 00 55 55 characters_read=1
+q1440.chars.ucrtbase.ar-EG.UTF-8.setlocale.sscanf_%ls_of_E9	OK	1	kept	units=FFE9 0037 characters_read=3
+q1440.chars.ucrtbase.ar-EG.UTF-8.setlocale.sscanf_%S_of_80	OK	1	kept	units=FF80 characters_read=1
+q1440.chars.ucrtbase.ar-EG.UTF-8.the_C_locale_as_control.sscanf_%ls_of_80	OK	1	kept	units=FF80 characters_read=1
+q1440.chars.ucrtbase.ar-EG.UTF-8.the_C_locale_as_control.swscanf_%hs_of_20AC	OK	1	kept	bytes=00 00 00 00 00 55 characters_read=1
+q1440.chars.ucrtbase.ar-EG.UTF-8.the_C_locale_as_control.sscanf_%ls_of_E9	OK	1	kept	units=FFE9 characters_read=1
+q1440.chars.ucrtbase.ar-EG.UTF-8.the_C_locale_as_control.sscanf_%S_of_80	OK	1	kept	units=FF80 characters_read=1
+q1440.chars.end	INFO	-	-	starts=1
+q1440.small.ucrtbase.sscanf.%f.1.00000017881393432617187499	OK	1	kept	bits=55555555_3F800001 errno=0
+q1440.small.ucrtbase.sscanf.%f.1.0000000596046447753906249	OK	1	kept	bits=55555555_3F800000 errno=0
+q1440.small.ucrtbase.sscanf.%f.1.0000000596046447753906251	OK	1	kept	bits=55555555_3F800001 errno=0
+q1440.small.ucrtbase.sscanf.%f.1e300	OK	1	kept	bits=55555555_7F800000 errno=0
+q1440.small.ucrtbase.sscanf.%f.1e400	OK	1	kept	bits=55555555_7F800000 errno=0
+q1440.small.ucrtbase.sscanf.%f.1e-60	OK	1	kept	bits=55555555_00000000 errno=0
+q1440.small.ucrtbase.sscanf.%f.1e-400	OK	1	kept	bits=55555555_00000000 errno=0
+q1440.small.ucrtbase.sscanf.%f.1e-310	OK	1	kept	bits=55555555_00000000 errno=0
+q1440.small.ucrtbase.sscanf.%f.1e39	OK	1	kept	bits=55555555_7F800000 errno=0
+q1440.small.ucrtbase.sscanf.%f.1e-40	OK	1	kept	bits=55555555_000116C2 errno=0
+q1440.small.ucrtbase.sscanf.%f.1.5	OK	1	kept	bits=55555555_3FC00000 errno=0
+q1440.small.ucrtbase.sscanf.%lf.1.00000017881393432617187499	OK	1	kept	bits=3FF00000_30000000 errno=0
+q1440.small.ucrtbase.sscanf.%lf.1.0000000596046447753906249	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.ucrtbase.sscanf.%lf.1.0000000596046447753906251	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.ucrtbase.sscanf.%lf.1e300	OK	1	kept	bits=7E37E43C_8800759C errno=0
+q1440.small.ucrtbase.sscanf.%lf.1e400	OK	1	kept	bits=7FF00000_00000000 errno=0
+q1440.small.ucrtbase.sscanf.%lf.1e-60	OK	1	kept	bits=3379B604_AAACA626 errno=0
+q1440.small.ucrtbase.sscanf.%lf.1e-400	OK	1	kept	bits=00000000_00000000 errno=0
+q1440.small.ucrtbase.sscanf.%lf.1e-310	OK	1	kept	bits=00001268_8B70E62B errno=0
+q1440.small.ucrtbase.sscanf.%lf.1e39	OK	1	kept	bits=48078287_F49C4A1D errno=0
+q1440.small.ucrtbase.sscanf.%lf.1e-40	OK	1	kept	bits=37A16C26_2777579C errno=0
+q1440.small.ucrtbase.sscanf.%lf.1.5	OK	1	kept	bits=3FF80000_00000000 errno=0
+q1440.small.ucrtbase.swscanf.%f.1.00000017881393432617187499	OK	1	kept	bits=55555555_3F800001 errno=0
+q1440.small.ucrtbase.swscanf.%f.1.0000000596046447753906249	OK	1	kept	bits=55555555_3F800000 errno=0
+q1440.small.ucrtbase.swscanf.%f.1.0000000596046447753906251	OK	1	kept	bits=55555555_3F800001 errno=0
+q1440.small.ucrtbase.swscanf.%f.1e300	OK	1	kept	bits=55555555_7F800000 errno=0
+q1440.small.ucrtbase.swscanf.%f.1e400	OK	1	kept	bits=55555555_7F800000 errno=0
+q1440.small.ucrtbase.swscanf.%f.1e-60	OK	1	kept	bits=55555555_00000000 errno=0
+q1440.small.ucrtbase.swscanf.%f.1e-400	OK	1	kept	bits=55555555_00000000 errno=0
+q1440.small.ucrtbase.swscanf.%f.1e-310	OK	1	kept	bits=55555555_00000000 errno=0
+q1440.small.ucrtbase.swscanf.%f.1e39	OK	1	kept	bits=55555555_7F800000 errno=0
+q1440.small.ucrtbase.swscanf.%f.1e-40	OK	1	kept	bits=55555555_000116C2 errno=0
+q1440.small.ucrtbase.swscanf.%f.1.5	OK	1	kept	bits=55555555_3FC00000 errno=0
+q1440.small.ucrtbase.swscanf.%lf.1.00000017881393432617187499	OK	1	kept	bits=3FF00000_30000000 errno=0
+q1440.small.ucrtbase.swscanf.%lf.1.0000000596046447753906249	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.ucrtbase.swscanf.%lf.1.0000000596046447753906251	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.ucrtbase.swscanf.%lf.1e300	OK	1	kept	bits=7E37E43C_8800759C errno=0
+q1440.small.ucrtbase.swscanf.%lf.1e400	OK	1	kept	bits=7FF00000_00000000 errno=0
+q1440.small.ucrtbase.swscanf.%lf.1e-60	OK	1	kept	bits=3379B604_AAACA626 errno=0
+q1440.small.ucrtbase.swscanf.%lf.1e-400	OK	1	kept	bits=00000000_00000000 errno=0
+q1440.small.ucrtbase.swscanf.%lf.1e-310	OK	1	kept	bits=00001268_8B70E62B errno=0
+q1440.small.ucrtbase.swscanf.%lf.1e39	OK	1	kept	bits=48078287_F49C4A1D errno=0
+q1440.small.ucrtbase.swscanf.%lf.1e-40	OK	1	kept	bits=37A16C26_2777579C errno=0
+q1440.small.ucrtbase.swscanf.%lf.1.5	OK	1	kept	bits=3FF80000_00000000 errno=0
+q1440.small.ucrtbase.strtod.1.00000017881393432617187499	OK	1	kept	bits=3FF00000_30000000 errno=0
+q1440.small.ucrtbase.strtod.1.0000000596046447753906249	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.ucrtbase.strtod.1.0000000596046447753906251	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.ucrtbase.strtod.1e300	OK	1	kept	bits=7E37E43C_8800759C errno=0
+q1440.small.ucrtbase.strtod.1e400	OK	1	kept	bits=7FF00000_00000000 errno=34
+q1440.small.ucrtbase.strtod.1e-60	OK	1	kept	bits=3379B604_AAACA626 errno=0
+q1440.small.ucrtbase.strtod.1e-400	OK	1	kept	bits=00000000_00000000 errno=34
+q1440.small.ucrtbase.strtod.1e-310	OK	1	kept	bits=00001268_8B70E62B errno=0
+q1440.small.ucrtbase.strtod.1e39	OK	1	kept	bits=48078287_F49C4A1D errno=0
+q1440.small.ucrtbase.strtod.1e-40	OK	1	kept	bits=37A16C26_2777579C errno=0
+q1440.small.ucrtbase.strtod.1.5	OK	1	kept	bits=3FF80000_00000000 errno=0
+q1440.small.ucrtbase.strtof.1.00000017881393432617187499	OK	1	kept	bits=55555555_3F800001 errno=0
+q1440.small.ucrtbase.strtof.1.0000000596046447753906249	OK	1	kept	bits=55555555_3F800000 errno=0
+q1440.small.ucrtbase.strtof.1.0000000596046447753906251	OK	1	kept	bits=55555555_3F800001 errno=0
+q1440.small.ucrtbase.strtof.1e300	OK	1	kept	bits=55555555_7F800000 errno=34
+q1440.small.ucrtbase.strtof.1e400	OK	1	kept	bits=55555555_7F800000 errno=34
+q1440.small.ucrtbase.strtof.1e-60	OK	1	kept	bits=55555555_00000000 errno=34
+q1440.small.ucrtbase.strtof.1e-400	OK	1	kept	bits=55555555_00000000 errno=34
+q1440.small.ucrtbase.strtof.1e-310	OK	1	kept	bits=55555555_00000000 errno=34
+q1440.small.ucrtbase.strtof.1e39	OK	1	kept	bits=55555555_7F800000 errno=34
+q1440.small.ucrtbase.strtof.1e-40	OK	1	kept	bits=55555555_000116C2 errno=0
+q1440.small.ucrtbase.strtof.1.5	OK	1	kept	bits=55555555_3FC00000 errno=0
+q1440.small.ucrtbase.wcstod.1.00000017881393432617187499	OK	1	kept	bits=3FF00000_30000000 errno=0
+q1440.small.ucrtbase.wcstod.1.0000000596046447753906249	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.ucrtbase.wcstod.1.0000000596046447753906251	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.ucrtbase.wcstod.1e300	OK	1	kept	bits=7E37E43C_8800759C errno=0
+q1440.small.ucrtbase.wcstod.1e400	OK	1	kept	bits=7FF00000_00000000 errno=34
+q1440.small.ucrtbase.wcstod.1e-60	OK	1	kept	bits=3379B604_AAACA626 errno=0
+q1440.small.ucrtbase.wcstod.1e-400	OK	1	kept	bits=00000000_00000000 errno=34
+q1440.small.ucrtbase.wcstod.1e-310	OK	1	kept	bits=00001268_8B70E62B errno=0
+q1440.small.ucrtbase.wcstod.1e39	OK	1	kept	bits=48078287_F49C4A1D errno=0
+q1440.small.ucrtbase.wcstod.1e-40	OK	1	kept	bits=37A16C26_2777579C errno=0
+q1440.small.ucrtbase.wcstod.1.5	OK	1	kept	bits=3FF80000_00000000 errno=0
+q1440.small.ucrtbase.atof.1.00000017881393432617187499	OK	1	kept	bits=3FF00000_30000000 errno=0
+q1440.small.ucrtbase.atof.1.0000000596046447753906249	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.ucrtbase.atof.1.0000000596046447753906251	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.ucrtbase.atof.1e300	OK	1	kept	bits=7E37E43C_8800759C errno=0
+q1440.small.ucrtbase.atof.1e400	OK	1	kept	bits=7FF00000_00000000 errno=0
+q1440.small.ucrtbase.atof.1e-60	OK	1	kept	bits=3379B604_AAACA626 errno=0
+q1440.small.ucrtbase.atof.1e-400	OK	1	kept	bits=00000000_00000000 errno=0
+q1440.small.ucrtbase.atof.1e-310	OK	1	kept	bits=00001268_8B70E62B errno=0
+q1440.small.ucrtbase.atof.1e39	OK	1	kept	bits=48078287_F49C4A1D errno=0
+q1440.small.ucrtbase.atof.1e-40	OK	1	kept	bits=37A16C26_2777579C errno=0
+q1440.small.ucrtbase.atof.1.5	OK	1	kept	bits=3FF80000_00000000 errno=0
+q1440.small.msvcrt.sscanf.%f.1.00000017881393432617187499	OK	1	kept	bits=55555555_3F800001 errno=0
+q1440.small.msvcrt.sscanf.%f.1.0000000596046447753906249	OK	1	kept	bits=55555555_3F800000 errno=0
+q1440.small.msvcrt.sscanf.%f.1.0000000596046447753906251	OK	1	kept	bits=55555555_3F800000 errno=0
+q1440.small.msvcrt.sscanf.%f.1e300	OK	1	kept	bits=55555555_7F800000 errno=0
+q1440.small.msvcrt.sscanf.%f.1e400	OK	1	kept	bits=55555555_7F800000 errno=0
+q1440.small.msvcrt.sscanf.%f.1e-60	OK	1	kept	bits=55555555_00000000 errno=0
+q1440.small.msvcrt.sscanf.%f.1e-400	OK	1	kept	bits=55555555_00000000 errno=0
+q1440.small.msvcrt.sscanf.%f.1e-310	OK	1	kept	bits=55555555_00000000 errno=0
+q1440.small.msvcrt.sscanf.%f.1e39	OK	1	kept	bits=55555555_7F800000 errno=0
+q1440.small.msvcrt.sscanf.%f.1e-40	OK	1	kept	bits=55555555_000116C2 errno=0
+q1440.small.msvcrt.sscanf.%f.1.5	OK	1	kept	bits=55555555_3FC00000 errno=0
+q1440.small.msvcrt.sscanf.%lf.1.00000017881393432617187499	OK	1	kept	bits=3FF00000_30000000 errno=0
+q1440.small.msvcrt.sscanf.%lf.1.0000000596046447753906249	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.msvcrt.sscanf.%lf.1.0000000596046447753906251	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.msvcrt.sscanf.%lf.1e300	OK	1	kept	bits=7E37E43C_8800759C errno=0
+q1440.small.msvcrt.sscanf.%lf.1e400	OK	1	kept	bits=7FF00000_00000000 errno=0
+q1440.small.msvcrt.sscanf.%lf.1e-60	OK	1	kept	bits=3379B604_AAACA626 errno=0
+q1440.small.msvcrt.sscanf.%lf.1e-400	OK	1	kept	bits=00000000_00000000 errno=0
+q1440.small.msvcrt.sscanf.%lf.1e-310	OK	1	kept	bits=00001268_8B70E62B errno=0
+q1440.small.msvcrt.sscanf.%lf.1e39	OK	1	kept	bits=48078287_F49C4A1D errno=0
+q1440.small.msvcrt.sscanf.%lf.1e-40	OK	1	kept	bits=37A16C26_2777579C errno=0
+q1440.small.msvcrt.sscanf.%lf.1.5	OK	1	kept	bits=3FF80000_00000000 errno=0
+q1440.small.msvcrt.swscanf.%f.1.00000017881393432617187499	OK	1	kept	bits=55555555_3F800001 errno=0
+q1440.small.msvcrt.swscanf.%f.1.0000000596046447753906249	OK	1	kept	bits=55555555_3F800000 errno=0
+q1440.small.msvcrt.swscanf.%f.1.0000000596046447753906251	OK	1	kept	bits=55555555_3F800000 errno=0
+q1440.small.msvcrt.swscanf.%f.1e300	OK	1	kept	bits=55555555_7F800000 errno=0
+q1440.small.msvcrt.swscanf.%f.1e400	OK	1	kept	bits=55555555_7F800000 errno=0
+q1440.small.msvcrt.swscanf.%f.1e-60	OK	1	kept	bits=55555555_00000000 errno=0
+q1440.small.msvcrt.swscanf.%f.1e-400	OK	1	kept	bits=55555555_00000000 errno=0
+q1440.small.msvcrt.swscanf.%f.1e-310	OK	1	kept	bits=55555555_00000000 errno=0
+q1440.small.msvcrt.swscanf.%f.1e39	OK	1	kept	bits=55555555_7F800000 errno=0
+q1440.small.msvcrt.swscanf.%f.1e-40	OK	1	kept	bits=55555555_000116C2 errno=0
+q1440.small.msvcrt.swscanf.%f.1.5	OK	1	kept	bits=55555555_3FC00000 errno=0
+q1440.small.msvcrt.swscanf.%lf.1.00000017881393432617187499	OK	1	kept	bits=3FF00000_30000000 errno=0
+q1440.small.msvcrt.swscanf.%lf.1.0000000596046447753906249	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.msvcrt.swscanf.%lf.1.0000000596046447753906251	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.msvcrt.swscanf.%lf.1e300	OK	1	kept	bits=7E37E43C_8800759C errno=0
+q1440.small.msvcrt.swscanf.%lf.1e400	OK	1	kept	bits=7FF00000_00000000 errno=0
+q1440.small.msvcrt.swscanf.%lf.1e-60	OK	1	kept	bits=3379B604_AAACA626 errno=0
+q1440.small.msvcrt.swscanf.%lf.1e-400	OK	1	kept	bits=00000000_00000000 errno=0
+q1440.small.msvcrt.swscanf.%lf.1e-310	OK	1	kept	bits=00001268_8B70E62B errno=0
+q1440.small.msvcrt.swscanf.%lf.1e39	OK	1	kept	bits=48078287_F49C4A1D errno=0
+q1440.small.msvcrt.swscanf.%lf.1e-40	OK	1	kept	bits=37A16C26_2777579C errno=0
+q1440.small.msvcrt.swscanf.%lf.1.5	OK	1	kept	bits=3FF80000_00000000 errno=0
+q1440.small.msvcrt.strtod.1.00000017881393432617187499	OK	1	kept	bits=3FF00000_30000000 errno=0
+q1440.small.msvcrt.strtod.1.0000000596046447753906249	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.msvcrt.strtod.1.0000000596046447753906251	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.msvcrt.strtod.1e300	OK	1	kept	bits=7E37E43C_8800759C errno=0
+q1440.small.msvcrt.strtod.1e400	OK	1	kept	bits=7FF00000_00000000 errno=34
+q1440.small.msvcrt.strtod.1e-60	OK	1	kept	bits=3379B604_AAACA626 errno=0
+q1440.small.msvcrt.strtod.1e-400	OK	1	kept	bits=00000000_00000000 errno=34
+q1440.small.msvcrt.strtod.1e-310	OK	1	kept	bits=00001268_8B70E62B errno=0
+q1440.small.msvcrt.strtod.1e39	OK	1	kept	bits=48078287_F49C4A1D errno=0
+q1440.small.msvcrt.strtod.1e-40	OK	1	kept	bits=37A16C26_2777579C errno=0
+q1440.small.msvcrt.strtod.1.5	OK	1	kept	bits=3FF80000_00000000 errno=0
+q1440.small.msvcrt.strtof.1.00000017881393432617187499	SKIP:no_export	-	-	-
+q1440.small.msvcrt.strtof.1.0000000596046447753906249	SKIP:no_export	-	-	-
+q1440.small.msvcrt.strtof.1.0000000596046447753906251	SKIP:no_export	-	-	-
+q1440.small.msvcrt.strtof.1e300	SKIP:no_export	-	-	-
+q1440.small.msvcrt.strtof.1e400	SKIP:no_export	-	-	-
+q1440.small.msvcrt.strtof.1e-60	SKIP:no_export	-	-	-
+q1440.small.msvcrt.strtof.1e-400	SKIP:no_export	-	-	-
+q1440.small.msvcrt.strtof.1e-310	SKIP:no_export	-	-	-
+q1440.small.msvcrt.strtof.1e39	SKIP:no_export	-	-	-
+q1440.small.msvcrt.strtof.1e-40	SKIP:no_export	-	-	-
+q1440.small.msvcrt.strtof.1.5	SKIP:no_export	-	-	-
+q1440.small.msvcrt.wcstod.1.00000017881393432617187499	OK	1	kept	bits=3FF00000_30000000 errno=0
+q1440.small.msvcrt.wcstod.1.0000000596046447753906249	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.msvcrt.wcstod.1.0000000596046447753906251	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.msvcrt.wcstod.1e300	OK	1	kept	bits=7E37E43C_8800759C errno=0
+q1440.small.msvcrt.wcstod.1e400	OK	1	kept	bits=7FF00000_00000000 errno=34
+q1440.small.msvcrt.wcstod.1e-60	OK	1	kept	bits=3379B604_AAACA626 errno=0
+q1440.small.msvcrt.wcstod.1e-400	OK	1	kept	bits=00000000_00000000 errno=34
+q1440.small.msvcrt.wcstod.1e-310	OK	1	kept	bits=00001268_8B70E62B errno=0
+q1440.small.msvcrt.wcstod.1e39	OK	1	kept	bits=48078287_F49C4A1D errno=0
+q1440.small.msvcrt.wcstod.1e-40	OK	1	kept	bits=37A16C26_2777579C errno=0
+q1440.small.msvcrt.wcstod.1.5	OK	1	kept	bits=3FF80000_00000000 errno=0
+q1440.small.msvcrt.atof.1.00000017881393432617187499	OK	1	kept	bits=3FF00000_30000000 errno=0
+q1440.small.msvcrt.atof.1.0000000596046447753906249	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.msvcrt.atof.1.0000000596046447753906251	OK	1	kept	bits=3FF00000_10000000 errno=0
+q1440.small.msvcrt.atof.1e300	OK	1	kept	bits=7E37E43C_8800759C errno=0
+q1440.small.msvcrt.atof.1e400	OK	1	kept	bits=7FF00000_00000000 errno=0
+q1440.small.msvcrt.atof.1e-60	OK	1	kept	bits=3379B604_AAACA626 errno=0
+q1440.small.msvcrt.atof.1e-400	OK	1	kept	bits=00000000_00000000 errno=0
+q1440.small.msvcrt.atof.1e-310	OK	1	kept	bits=00001268_8B70E62B errno=0
+q1440.small.msvcrt.atof.1e39	OK	1	kept	bits=48078287_F49C4A1D errno=0
+q1440.small.msvcrt.atof.1e-40	OK	1	kept	bits=37A16C26_2777579C errno=0
+q1440.small.msvcrt.atof.1.5	OK	1	kept	bits=3FF80000_00000000 errno=0
+q1440.small.end	INFO	-	-	starts=1
+q1440.zeros.ucrtbase.C._strtod_l.100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.C._strtod_l.700_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.C._strtod_l.766_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.C._strtod_l.800_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.C._strtod_l.1100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.C._strtod_l.4095_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.C._strtod_l.4096_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.C._strtod_l.5000_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.C._wcstod_l.100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.C._wcstod_l.700_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.C._wcstod_l.766_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.C._wcstod_l.800_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.C._wcstod_l.1100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.C._wcstod_l.4095_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.C._wcstod_l.4096_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.C._wcstod_l.5000_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._strtod_l.100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._strtod_l.700_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._strtod_l.766_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._strtod_l.800_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._strtod_l.1100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._strtod_l.4095_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._strtod_l.4096_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._strtod_l.5000_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._wcstod_l.100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._wcstod_l.700_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._wcstod_l.766_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._wcstod_l.800_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._wcstod_l.1100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._wcstod_l.4095_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._wcstod_l.4096_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.ucrtbase.de-DE._wcstod_l.5000_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._strtod_l.100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._strtod_l.700_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._strtod_l.766_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._strtod_l.800_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._strtod_l.1100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._strtod_l.4095_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._strtod_l.4096_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._strtod_l.5000_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._wcstod_l.100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._wcstod_l.700_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._wcstod_l.766_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._wcstod_l.800_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._wcstod_l.1100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._wcstod_l.4095_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._wcstod_l.4096_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.C._wcstod_l.5000_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._strtod_l.100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._strtod_l.700_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._strtod_l.766_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._strtod_l.800_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._strtod_l.1100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._strtod_l.4095_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._strtod_l.4096_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._strtod_l.5000_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._wcstod_l.100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._wcstod_l.700_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._wcstod_l.766_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._wcstod_l.800_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._wcstod_l.1100_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._wcstod_l.4095_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._wcstod_l.4096_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.msvcrt.German_Germany.1252._wcstod_l.5000_zeros	OK	1	kept	then_1=1000 read_all(0); then_1_point_5=1500 read_all(0); 1_zeros_e-n=1000 read_all(0)
+q1440.zeros.end	INFO	-	-	starts=1
+q1440.status.ucrtbase.floor.denormal	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.floor.-denormal	OK	1	kept	_statusfp=00000 result=BFF00000_00000000
+q1440.status.ucrtbase.floor.1.5	OK	1	kept	_statusfp=00000 result=3FF00000_00000000
+q1440.status.ucrtbase.floor.2	OK	1	kept	_statusfp=00000 result=40000000_00000000
+q1440.status.ucrtbase.floor.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.floor.SNaN	OK	1	kept	_statusfp=00010 result=7FF80000_00000001
+q1440.status.ucrtbase.floorf.denormal	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.floorf.-denormal	OK	1	kept	_statusfp=00000 result=00000000_BF800000
+q1440.status.ucrtbase.floorf.1.5	OK	1	kept	_statusfp=00000 result=00000000_3F800000
+q1440.status.ucrtbase.floorf.2	OK	1	kept	_statusfp=00000 result=00000000_40000000
+q1440.status.ucrtbase.floorf.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.floorf.SNaN	OK	1	kept	_statusfp=00010 result=00000000_7FC00001
+q1440.status.ucrtbase.ceil.denormal	OK	1	kept	_statusfp=00000 result=3FF00000_00000000
+q1440.status.ucrtbase.ceil.-denormal	OK	1	kept	_statusfp=00000 result=80000000_00000000
+q1440.status.ucrtbase.ceil.1.5	OK	1	kept	_statusfp=00000 result=40000000_00000000
+q1440.status.ucrtbase.ceil.2	OK	1	kept	_statusfp=00000 result=40000000_00000000
+q1440.status.ucrtbase.ceil.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.ceil.SNaN	OK	1	kept	_statusfp=00010 result=7FF80000_00000001
+q1440.status.ucrtbase.ceilf.denormal	OK	1	kept	_statusfp=00000 result=00000000_3F800000
+q1440.status.ucrtbase.ceilf.-denormal	OK	1	kept	_statusfp=00000 result=00000000_80000000
+q1440.status.ucrtbase.ceilf.1.5	OK	1	kept	_statusfp=00000 result=00000000_40000000
+q1440.status.ucrtbase.ceilf.2	OK	1	kept	_statusfp=00000 result=00000000_40000000
+q1440.status.ucrtbase.ceilf.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.ceilf.SNaN	OK	1	kept	_statusfp=00010 result=00000000_7FC00001
+q1440.status.ucrtbase.trunc.denormal	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.trunc.-denormal	OK	1	kept	_statusfp=00000 result=80000000_00000000
+q1440.status.ucrtbase.trunc.1.5	OK	1	kept	_statusfp=00000 result=3FF00000_00000000
+q1440.status.ucrtbase.trunc.2	OK	1	kept	_statusfp=00000 result=40000000_00000000
+q1440.status.ucrtbase.trunc.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.trunc.SNaN	OK	1	kept	_statusfp=00010 result=7FF80000_00000001
+q1440.status.ucrtbase.truncf.denormal	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.truncf.-denormal	OK	1	kept	_statusfp=00000 result=00000000_80000000
+q1440.status.ucrtbase.truncf.1.5	OK	1	kept	_statusfp=00000 result=00000000_3F800000
+q1440.status.ucrtbase.truncf.2	OK	1	kept	_statusfp=00000 result=00000000_40000000
+q1440.status.ucrtbase.truncf.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.truncf.SNaN	OK	1	kept	_statusfp=00010 result=00000000_7FC00001
+q1440.status.ucrtbase.round.denormal	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.round.-denormal	OK	1	kept	_statusfp=00000 result=80000000_00000000
+q1440.status.ucrtbase.round.1.5	OK	1	kept	_statusfp=00000 result=40000000_00000000
+q1440.status.ucrtbase.round.2	OK	1	kept	_statusfp=00000 result=40000000_00000000
+q1440.status.ucrtbase.round.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.round.SNaN	OK	1	kept	_statusfp=00000 result=7FF00000_00000001
+q1440.status.ucrtbase.roundf.denormal	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.roundf.-denormal	OK	1	kept	_statusfp=00000 result=00000000_80000000
+q1440.status.ucrtbase.roundf.1.5	OK	1	kept	_statusfp=00000 result=00000000_40000000
+q1440.status.ucrtbase.roundf.2	OK	1	kept	_statusfp=00000 result=00000000_40000000
+q1440.status.ucrtbase.roundf.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.roundf.SNaN	OK	1	kept	_statusfp=00000 result=00000000_7F800001
+q1440.status.ucrtbase.nearbyint.denormal	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.nearbyint.-denormal	OK	1	kept	_statusfp=00000 result=80000000_00000000
+q1440.status.ucrtbase.nearbyint.1.5	OK	1	kept	_statusfp=00000 result=40000000_00000000
+q1440.status.ucrtbase.nearbyint.2	OK	1	kept	_statusfp=00000 result=40000000_00000000
+q1440.status.ucrtbase.nearbyint.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.nearbyint.SNaN	OK	1	kept	_statusfp=00010 result=7FF80000_00000001
+q1440.status.ucrtbase.nearbyintf.denormal	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.nearbyintf.-denormal	OK	1	kept	_statusfp=00000 result=00000000_80000000
+q1440.status.ucrtbase.nearbyintf.1.5	OK	1	kept	_statusfp=00000 result=00000000_40000000
+q1440.status.ucrtbase.nearbyintf.2	OK	1	kept	_statusfp=00000 result=00000000_40000000
+q1440.status.ucrtbase.nearbyintf.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.nearbyintf.SNaN	OK	1	kept	_statusfp=00010 result=00000000_7FC00001
+q1440.status.ucrtbase.rint.denormal	OK	1	kept	_statusfp=00001 result=00000000_00000000
+q1440.status.ucrtbase.rint.-denormal	OK	1	kept	_statusfp=00001 result=80000000_00000000
+q1440.status.ucrtbase.rint.1.5	OK	1	kept	_statusfp=00001 result=40000000_00000000
+q1440.status.ucrtbase.rint.2	OK	1	kept	_statusfp=00000 result=40000000_00000000
+q1440.status.ucrtbase.rint.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.rint.SNaN	OK	1	kept	_statusfp=00010 result=7FF80000_00000001
+q1440.status.ucrtbase.rintf.denormal	OK	1	kept	_statusfp=00001 result=00000000_00000000
+q1440.status.ucrtbase.rintf.-denormal	OK	1	kept	_statusfp=00001 result=00000000_80000000
+q1440.status.ucrtbase.rintf.1.5	OK	1	kept	_statusfp=00001 result=00000000_40000000
+q1440.status.ucrtbase.rintf.2	OK	1	kept	_statusfp=00000 result=00000000_40000000
+q1440.status.ucrtbase.rintf.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.rintf.SNaN	OK	1	kept	_statusfp=00010 result=00000000_7FC00001
+q1440.status.ucrtbase.lrint.denormal	OK	1	kept	_statusfp=00001
+q1440.status.ucrtbase.lrint.-denormal	OK	1	kept	_statusfp=00001
+q1440.status.ucrtbase.lrint.1.5	OK	1	kept	_statusfp=00001
+q1440.status.ucrtbase.lrint.2	OK	1	kept	_statusfp=00000
+q1440.status.ucrtbase.lrint.0	OK	1	kept	_statusfp=00000
+q1440.status.ucrtbase.lrint.SNaN	OK	1	kept	_statusfp=00010
+q1440.status.ucrtbase.lrintf.denormal	OK	1	kept	_statusfp=00001
+q1440.status.ucrtbase.lrintf.-denormal	OK	1	kept	_statusfp=00001
+q1440.status.ucrtbase.lrintf.1.5	OK	1	kept	_statusfp=00001
+q1440.status.ucrtbase.lrintf.2	OK	1	kept	_statusfp=00000
+q1440.status.ucrtbase.lrintf.0	OK	1	kept	_statusfp=00000
+q1440.status.ucrtbase.lrintf.SNaN	OK	1	kept	_statusfp=00010
+q1440.status.ucrtbase.fabs.denormal	OK	1	kept	_statusfp=00000 result=00000000_00000001
+q1440.status.ucrtbase.fabs.-denormal	OK	1	kept	_statusfp=00000 result=00000000_00000001
+q1440.status.ucrtbase.fabs.1.5	OK	1	kept	_statusfp=00000 result=3FF80000_00000000
+q1440.status.ucrtbase.fabs.2	OK	1	kept	_statusfp=00000 result=40000000_00000000
+q1440.status.ucrtbase.fabs.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.fabs.SNaN	OK	1	kept	_statusfp=00000 result=7FF00000_00000001
+q1440.status.ucrtbase.fabsf.denormal	SKIP:no_export	-	-	-
+q1440.status.ucrtbase.fabsf.-denormal	SKIP:no_export	-	-	-
+q1440.status.ucrtbase.fabsf.1.5	SKIP:no_export	-	-	-
+q1440.status.ucrtbase.fabsf.2	SKIP:no_export	-	-	-
+q1440.status.ucrtbase.fabsf.0	SKIP:no_export	-	-	-
+q1440.status.ucrtbase.fabsf.SNaN	SKIP:no_export	-	-	-
+q1440.status.ucrtbase.sqrt.denormal	OK	1	kept	_statusfp=80000 result=1E600000_00000000
+q1440.status.ucrtbase.sqrt.-denormal	OK	1	kept	_statusfp=00010 result=FFF80000_00000000
+q1440.status.ucrtbase.sqrt.1.5	OK	1	kept	_statusfp=00001 result=3FF3988E_1409212E
+q1440.status.ucrtbase.sqrt.2	OK	1	kept	_statusfp=00001 result=3FF6A09E_667F3BCD
+q1440.status.ucrtbase.sqrt.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.sqrt.SNaN	OK	1	kept	_statusfp=00000 result=7FF80000_00000001
+q1440.status.ucrtbase.sqrtf.denormal	OK	1	kept	_statusfp=80001 result=00000000_1A3504F3
+q1440.status.ucrtbase.sqrtf.-denormal	OK	1	kept	_statusfp=00010 result=00000000_FFC00000
+q1440.status.ucrtbase.sqrtf.1.5	OK	1	kept	_statusfp=00001 result=00000000_3F9CC471
+q1440.status.ucrtbase.sqrtf.2	OK	1	kept	_statusfp=00001 result=00000000_3FB504F3
+q1440.status.ucrtbase.sqrtf.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.ucrtbase.sqrtf.SNaN	OK	1	kept	_statusfp=00000 result=00000000_7FC00001
+q1440.status.msvcrt.floor.denormal	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.msvcrt.floor.-denormal	OK	1	kept	_statusfp=00000 result=BFF00000_00000000
+q1440.status.msvcrt.floor.1.5	OK	1	kept	_statusfp=00000 result=3FF00000_00000000
+q1440.status.msvcrt.floor.2	OK	1	kept	_statusfp=00000 result=40000000_00000000
+q1440.status.msvcrt.floor.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.msvcrt.floor.SNaN	OK	1	kept	_statusfp=00000 result=7FF80000_00000001
+q1440.status.msvcrt.floorf.denormal	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.msvcrt.floorf.-denormal	OK	1	kept	_statusfp=00000 result=00000000_BF800000
+q1440.status.msvcrt.floorf.1.5	OK	1	kept	_statusfp=00000 result=00000000_3F800000
+q1440.status.msvcrt.floorf.2	OK	1	kept	_statusfp=00000 result=00000000_40000000
+q1440.status.msvcrt.floorf.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.msvcrt.floorf.SNaN	OK	1	kept	_statusfp=00000 result=00000000_7FC00001
+q1440.status.msvcrt.ceil.denormal	OK	1	kept	_statusfp=00000 result=3FF00000_00000000
+q1440.status.msvcrt.ceil.-denormal	OK	1	kept	_statusfp=00000 result=80000000_00000000
+q1440.status.msvcrt.ceil.1.5	OK	1	kept	_statusfp=00000 result=40000000_00000000
+q1440.status.msvcrt.ceil.2	OK	1	kept	_statusfp=00000 result=40000000_00000000
+q1440.status.msvcrt.ceil.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.msvcrt.ceil.SNaN	OK	1	kept	_statusfp=00000 result=7FF80000_00000001
+q1440.status.msvcrt.ceilf.denormal	OK	1	kept	_statusfp=00000 result=00000000_3F800000
+q1440.status.msvcrt.ceilf.-denormal	OK	1	kept	_statusfp=00000 result=00000000_80000000
+q1440.status.msvcrt.ceilf.1.5	OK	1	kept	_statusfp=00000 result=00000000_40000000
+q1440.status.msvcrt.ceilf.2	OK	1	kept	_statusfp=00000 result=00000000_40000000
+q1440.status.msvcrt.ceilf.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.msvcrt.ceilf.SNaN	OK	1	kept	_statusfp=00000 result=00000000_7F800001
+q1440.status.msvcrt.trunc.denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.trunc.-denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.trunc.1.5	SKIP:no_export	-	-	-
+q1440.status.msvcrt.trunc.2	SKIP:no_export	-	-	-
+q1440.status.msvcrt.trunc.0	SKIP:no_export	-	-	-
+q1440.status.msvcrt.trunc.SNaN	SKIP:no_export	-	-	-
+q1440.status.msvcrt.truncf.denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.truncf.-denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.truncf.1.5	SKIP:no_export	-	-	-
+q1440.status.msvcrt.truncf.2	SKIP:no_export	-	-	-
+q1440.status.msvcrt.truncf.0	SKIP:no_export	-	-	-
+q1440.status.msvcrt.truncf.SNaN	SKIP:no_export	-	-	-
+q1440.status.msvcrt.round.denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.round.-denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.round.1.5	SKIP:no_export	-	-	-
+q1440.status.msvcrt.round.2	SKIP:no_export	-	-	-
+q1440.status.msvcrt.round.0	SKIP:no_export	-	-	-
+q1440.status.msvcrt.round.SNaN	SKIP:no_export	-	-	-
+q1440.status.msvcrt.roundf.denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.roundf.-denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.roundf.1.5	SKIP:no_export	-	-	-
+q1440.status.msvcrt.roundf.2	SKIP:no_export	-	-	-
+q1440.status.msvcrt.roundf.0	SKIP:no_export	-	-	-
+q1440.status.msvcrt.roundf.SNaN	SKIP:no_export	-	-	-
+q1440.status.msvcrt.nearbyint.denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.nearbyint.-denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.nearbyint.1.5	SKIP:no_export	-	-	-
+q1440.status.msvcrt.nearbyint.2	SKIP:no_export	-	-	-
+q1440.status.msvcrt.nearbyint.0	SKIP:no_export	-	-	-
+q1440.status.msvcrt.nearbyint.SNaN	SKIP:no_export	-	-	-
+q1440.status.msvcrt.nearbyintf.denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.nearbyintf.-denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.nearbyintf.1.5	SKIP:no_export	-	-	-
+q1440.status.msvcrt.nearbyintf.2	SKIP:no_export	-	-	-
+q1440.status.msvcrt.nearbyintf.0	SKIP:no_export	-	-	-
+q1440.status.msvcrt.nearbyintf.SNaN	SKIP:no_export	-	-	-
+q1440.status.msvcrt.rint.denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.rint.-denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.rint.1.5	SKIP:no_export	-	-	-
+q1440.status.msvcrt.rint.2	SKIP:no_export	-	-	-
+q1440.status.msvcrt.rint.0	SKIP:no_export	-	-	-
+q1440.status.msvcrt.rint.SNaN	SKIP:no_export	-	-	-
+q1440.status.msvcrt.rintf.denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.rintf.-denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.rintf.1.5	SKIP:no_export	-	-	-
+q1440.status.msvcrt.rintf.2	SKIP:no_export	-	-	-
+q1440.status.msvcrt.rintf.0	SKIP:no_export	-	-	-
+q1440.status.msvcrt.rintf.SNaN	SKIP:no_export	-	-	-
+q1440.status.msvcrt.lrint.denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.lrint.-denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.lrint.1.5	SKIP:no_export	-	-	-
+q1440.status.msvcrt.lrint.2	SKIP:no_export	-	-	-
+q1440.status.msvcrt.lrint.0	SKIP:no_export	-	-	-
+q1440.status.msvcrt.lrint.SNaN	SKIP:no_export	-	-	-
+q1440.status.msvcrt.lrintf.denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.lrintf.-denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.lrintf.1.5	SKIP:no_export	-	-	-
+q1440.status.msvcrt.lrintf.2	SKIP:no_export	-	-	-
+q1440.status.msvcrt.lrintf.0	SKIP:no_export	-	-	-
+q1440.status.msvcrt.lrintf.SNaN	SKIP:no_export	-	-	-
+q1440.status.msvcrt.fabs.denormal	OK	1	kept	_statusfp=00000 result=00000000_00000001
+q1440.status.msvcrt.fabs.-denormal	OK	1	kept	_statusfp=00000 result=00000000_00000001
+q1440.status.msvcrt.fabs.1.5	OK	1	kept	_statusfp=00000 result=3FF80000_00000000
+q1440.status.msvcrt.fabs.2	OK	1	kept	_statusfp=00000 result=40000000_00000000
+q1440.status.msvcrt.fabs.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.msvcrt.fabs.SNaN	OK	1	kept	_statusfp=00010 result=7FF00000_00000001
+q1440.status.msvcrt.fabsf.denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.fabsf.-denormal	SKIP:no_export	-	-	-
+q1440.status.msvcrt.fabsf.1.5	SKIP:no_export	-	-	-
+q1440.status.msvcrt.fabsf.2	SKIP:no_export	-	-	-
+q1440.status.msvcrt.fabsf.0	SKIP:no_export	-	-	-
+q1440.status.msvcrt.fabsf.SNaN	SKIP:no_export	-	-	-
+q1440.status.msvcrt.sqrt.denormal	OK	1	kept	_statusfp=80000 result=1E600000_00000000
+q1440.status.msvcrt.sqrt.-denormal	OK	1	kept	_statusfp=00010 result=FFF80000_00000000
+q1440.status.msvcrt.sqrt.1.5	OK	1	kept	_statusfp=00001 result=3FF3988E_1409212E
+q1440.status.msvcrt.sqrt.2	OK	1	kept	_statusfp=00001 result=3FF6A09E_667F3BCD
+q1440.status.msvcrt.sqrt.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.msvcrt.sqrt.SNaN	OK	1	kept	_statusfp=00000 result=7FF80000_00000001
+q1440.status.msvcrt.sqrtf.denormal	OK	1	kept	_statusfp=80001 result=00000000_1A3504F3
+q1440.status.msvcrt.sqrtf.-denormal	OK	1	kept	_statusfp=00010 result=00000000_FFC00000
+q1440.status.msvcrt.sqrtf.1.5	OK	1	kept	_statusfp=00001 result=00000000_3F9CC471
+q1440.status.msvcrt.sqrtf.2	OK	1	kept	_statusfp=00001 result=00000000_3FB504F3
+q1440.status.msvcrt.sqrtf.0	OK	1	kept	_statusfp=00000 result=00000000_00000000
+q1440.status.msvcrt.sqrtf.SNaN	OK	1	kept	_statusfp=00000 result=00000000_7FC00001
+q1440.status.end	INFO	-	-	starts=1
+q1440.streams.exports	INFO	-	-	module=1 istrstream=1 ostrstream=1 istream>>double=1 ostream<<double=1
+q1440.streams.C.istream>>1,5	OK	1	kept	locale_set=1 value_x1000=1000
+q1440.streams.C.istream>>1.5	OK	1	kept	locale_set=1 value_x1000=1500
+q1440.streams.C.istream>>2	OK	1	kept	locale_set=1 value_x1000=2000
+q1440.streams.C.ostream<<1.5	OK	1	kept	locale_set=1 bytes=31 2E 35
+q1440.streams.German.istream>>1,5	OK	1	kept	locale_set=1 value_x1000=1000
+q1440.streams.German.istream>>1.5	OK	1	kept	locale_set=1 value_x1000=1000
+q1440.streams.German.istream>>2	OK	1	kept	locale_set=1 value_x1000=2000
+q1440.streams.German.ostream<<1.5	OK	1	kept	locale_set=1 bytes=31 2C 35
+q1440.streams.German_Germany.1252.istream>>1,5	OK	1	kept	locale_set=1 value_x1000=1000
+q1440.streams.German_Germany.1252.istream>>1.5	OK	1	kept	locale_set=1 value_x1000=1000
+q1440.streams.German_Germany.1252.istream>>2	OK	1	kept	locale_set=1 value_x1000=2000
+q1440.streams.German_Germany.1252.ostream<<1.5	OK	1	kept	locale_set=1 bytes=31 2C 35
+q1440.streams.end	INFO	-	-	starts=13

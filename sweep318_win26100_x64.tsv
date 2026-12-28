@@ -1,0 +1,108 @@
+#oracle v2 suite=q1440com2 ptr=8 groups=8
+q1440.ftm.MTA.NORMAL.unmarshal_unmarshal_release	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 2) CoUnmarshalInterface=00000000(the object)(refs 2) CoUnmarshalInterface=00000000(the object)(refs 2) CoReleaseMarshalData=00000000(refs 1)
+q1440.ftm.MTA.NORMAL.release_unmarshal_release	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 2) CoReleaseMarshalData=00000000(refs 1) CoUnmarshalInterface=00000000(the object)(refs 1) CoReleaseMarshalData=00000000(refs 0)
+q1440.ftm.MTA.NORMAL.unmarshal_release_unmarshal	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 2) CoUnmarshalInterface=00000000(the object)(refs 2) CoReleaseMarshalData=00000000(refs 1) CoUnmarshalInterface=00000000(the object)(refs 1)
+q1440.ftm.MTA.TABLESTRONG.unmarshal_unmarshal_release	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 2) CoUnmarshalInterface=00000000(the object)(refs 3) CoUnmarshalInterface=00000000(the object)(refs 4) CoReleaseMarshalData=00000000(refs 3)
+q1440.ftm.MTA.TABLESTRONG.release_unmarshal_release	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 2) CoReleaseMarshalData=00000000(refs 1) CoUnmarshalInterface=00000000(the object)(refs 2) CoReleaseMarshalData=00000000(refs 1)
+q1440.ftm.MTA.TABLESTRONG.unmarshal_release_unmarshal	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 2) CoUnmarshalInterface=00000000(the object)(refs 3) CoReleaseMarshalData=00000000(refs 2) CoUnmarshalInterface=00000000(the object)(refs 3)
+q1440.ftm.MTA.TABLEWEAK.unmarshal_unmarshal_release	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 1) CoUnmarshalInterface=00000000(the object)(refs 2) CoUnmarshalInterface=00000000(the object)(refs 3) CoReleaseMarshalData=00000000(refs 3)
+q1440.ftm.MTA.TABLEWEAK.release_unmarshal_release	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 1) CoReleaseMarshalData=00000000(refs 1) CoUnmarshalInterface=00000000(the object)(refs 2) CoReleaseMarshalData=00000000(refs 2)
+q1440.ftm.MTA.TABLEWEAK.unmarshal_release_unmarshal	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 1) CoUnmarshalInterface=00000000(the object)(refs 2) CoReleaseMarshalData=00000000(refs 2) CoUnmarshalInterface=00000000(the object)(refs 3)
+q1440.ftm.STA.NORMAL.unmarshal_unmarshal_release	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 2) CoUnmarshalInterface=00000000(the object)(refs 2) CoUnmarshalInterface=00000000(the object)(refs 2) CoReleaseMarshalData=00000000(refs 1)
+q1440.ftm.STA.NORMAL.release_unmarshal_release	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 2) CoReleaseMarshalData=00000000(refs 1) CoUnmarshalInterface=00000000(the object)(refs 1) CoReleaseMarshalData=00000000(refs 0)
+q1440.ftm.STA.NORMAL.unmarshal_release_unmarshal	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 2) CoUnmarshalInterface=00000000(the object)(refs 2) CoReleaseMarshalData=00000000(refs 1) CoUnmarshalInterface=00000000(the object)(refs 1)
+q1440.ftm.STA.TABLESTRONG.unmarshal_unmarshal_release	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 2) CoUnmarshalInterface=00000000(the object)(refs 3) CoUnmarshalInterface=00000000(the object)(refs 4) CoReleaseMarshalData=00000000(refs 3)
+q1440.ftm.STA.TABLESTRONG.release_unmarshal_release	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 2) CoReleaseMarshalData=00000000(refs 1) CoUnmarshalInterface=00000000(the object)(refs 2) CoReleaseMarshalData=00000000(refs 1)
+q1440.ftm.STA.TABLESTRONG.unmarshal_release_unmarshal	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 2) CoUnmarshalInterface=00000000(the object)(refs 3) CoReleaseMarshalData=00000000(refs 2) CoUnmarshalInterface=00000000(the object)(refs 3)
+q1440.ftm.STA.TABLEWEAK.unmarshal_unmarshal_release	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 1) CoUnmarshalInterface=00000000(the object)(refs 2) CoUnmarshalInterface=00000000(the object)(refs 3) CoReleaseMarshalData=00000000(refs 3)
+q1440.ftm.STA.TABLEWEAK.release_unmarshal_release	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 1) CoReleaseMarshalData=00000000(refs 1) CoUnmarshalInterface=00000000(the object)(refs 2) CoReleaseMarshalData=00000000(refs 2)
+q1440.ftm.STA.TABLEWEAK.unmarshal_release_unmarshal	OK	0x00000000	-	 ftm=00000000 marshal=00000000(refs 1) CoUnmarshalInterface=00000000(the object)(refs 2) CoReleaseMarshalData=00000000(refs 2) CoUnmarshalInterface=00000000(the object)(refs 3)
+q1440.ftm.end	INFO	-	-	starts=19
+q1440.after.STA_and_MTA.CoDisconnectObject_none	OK	0x00000000	-	disconnect=00000000 CreateInstance: 80041440(NULL) 80041440(NULL) CreateInstance: 80041440(NULL) 80041440(NULL) QueryInterface(IMarshal): 00000000 00000000 refs 7
+q1440.after.STA_and_MTA.CoDisconnectObject_in_the_first_apartment	OK	0x00000000	-	disconnect=00000000 CreateInstance: 80010108(NULL) 80041440(NULL) CreateInstance: 80010108(NULL) 80041440(NULL) QueryInterface(IMarshal): 00000000 00000000 refs 4
+q1440.after.STA_and_MTA.CoDisconnectObject_in_the_second_apartment	OK	0x00000000	-	disconnect=00000000 CreateInstance: 80041440(NULL) 80010108(NULL) CreateInstance: 80041440(NULL) 80010108(NULL) QueryInterface(IMarshal): 00000000 00000000 refs 4
+q1440.after.STA_and_STA.CoDisconnectObject_none	OK	0x00000000	-	disconnect=00000000 CreateInstance: 80041440(NULL) 80041440(NULL) CreateInstance: 80041440(NULL) 80041440(NULL) QueryInterface(IMarshal): 00000000 00000000 refs 7
+q1440.after.STA_and_STA.CoDisconnectObject_in_the_first_apartment	OK	0x00000000	-	disconnect=00000000 CreateInstance: 80010108(NULL) 80041440(NULL) CreateInstance: 80010108(NULL) 80041440(NULL) QueryInterface(IMarshal): 00000000 00000000 refs 4
+q1440.after.STA_and_STA.CoDisconnectObject_in_the_second_apartment	OK	0x00000000	-	disconnect=00000000 CreateInstance: 80041440(NULL) 80010108(NULL) CreateInstance: 80041440(NULL) 80010108(NULL) QueryInterface(IMarshal): 00000000 00000000 refs 4
+q1440.after.end	INFO	-	-	starts=7
+q1440.webauth.MTA.factory	OK	0x00000000	-	 IActivationFactory=00000000 ActivateInstance=80004001 GetIids=00000000 {00000035-0000-0000} {6ACA7C92-A581-4479} {54E633FE-96E0-41E8} {D07C1DED-270F-4554} {E5844FD4-69C4-4FAF} {F584184A-8B57-4820} {2404EEB2-8924-4D93} GetRuntimeClassName=8000000E[] IInspectable=00000000 IUnknown=00000000 statics=00000000
+q1440.webauth.MTA.FindAccountProviderAsync(https://login.microsoft.com)	OK	0x00000000	-	 statics=00000000 call=00000000 IAsyncInfo=00000000 status=1 error=00000000 GetResults=00000000 id=https://login.microsoft.com name=Microsoft account
+q1440.webauth.MTA.FindAccountProviderAsync(https://login.windows.local)	OK	0x00000000	-	 statics=00000000 call=00000000 IAsyncInfo=00000000 status=1 error=00000000 GetResults=00000000 NULL
+q1440.webauth.MTA.FindAccountProviderAsync(https://q1440.invalid)	OK	0x00000000	-	 statics=00000000 call=00000000 IAsyncInfo=00000000 status=1 error=00000000 GetResults=00000000 NULL
+q1440.webauth.MTA.FindAccountProviderAsync(empty)	OK	0x00000000	-	 statics=00000000 call=80070057
+q1440.webauth.MTA.FindAccountProviderAsync(xbox)	OK	0x00000000	-	 statics=00000000 call=00000000 IAsyncInfo=00000000 status=1 error=00000000 GetResults=00000000 NULL
+q1440.webauth.STA.factory	OK	0x00000000	-	 IActivationFactory=00000000 ActivateInstance=80004001 GetIids=00000000 {00000035-0000-0000} {6ACA7C92-A581-4479} {54E633FE-96E0-41E8} {D07C1DED-270F-4554} {E5844FD4-69C4-4FAF} {F584184A-8B57-4820} {2404EEB2-8924-4D93} GetRuntimeClassName=8000000E[] IInspectable=00000000 IUnknown=00000000 statics=00000000
+q1440.webauth.STA.FindAccountProviderAsync(https://login.microsoft.com)	OK	0x00000000	-	 statics=00000000 call=00000000 IAsyncInfo=00000000 status=1 error=00000000 GetResults=00000000 id=https://login.microsoft.com name=Microsoft account
+q1440.webauth.STA.FindAccountProviderAsync(https://login.windows.local)	OK	0x00000000	-	 statics=00000000 call=00000000 IAsyncInfo=00000000 status=1 error=00000000 GetResults=00000000 NULL
+q1440.webauth.STA.FindAccountProviderAsync(https://q1440.invalid)	OK	0x00000000	-	 statics=00000000 call=00000000 IAsyncInfo=00000000 status=1 error=00000000 GetResults=00000000 NULL
+q1440.webauth.STA.FindAccountProviderAsync(empty)	OK	0x00000000	-	 statics=00000000 call=80070057
+q1440.webauth.STA.FindAccountProviderAsync(xbox)	OK	0x00000000	-	 statics=00000000 call=00000000 IAsyncInfo=00000000 status=1 error=00000000 GetResults=00000000 NULL
+q1440.webauth.end	INFO	-	-	starts=13
+q1440.classes.{6962a8a2-bf55-4246-ad5d-9d26e0c1e1ce}	OK	0x00000000	-	 CoCreateInstance(17h)=80040154 CoCreateInstance(1)=80040154 key=2[] key\InprocServer32=2[] key\LocalServer32=2[] key\ProgID=2[] key\TreatAs=2[] AppID=
+q1440.classes.{71663b86-cc70-44a6-bb3a-40b95b74ebdf}	OK	0x00000000	-	 CoCreateInstance(17h)=80040154 CoCreateInstance(1)=80040154 key=2[] key\InprocServer32=2[] key\LocalServer32=2[] key\ProgID=2[] key\TreatAs=2[] AppID=
+q1440.classes.end	INFO	-	-	starts=3
+q1440.render.VideoRenderer.RGB8	OK	0x00000000	-	 16_bits=0 16_bits,full=0 8_bits=0 8_bits,full=0 24_bits=0 24_bits,full=0 32_bits=0 32_bits,full=0
+q1440.render.VideoRenderer.RGB565	OK	0x00000000	-	 16_bits=0 16_bits,full=0 8_bits=0 8_bits,full=0 24_bits=0 24_bits,full=0 32_bits=0 32_bits,full=0
+q1440.render.VideoRenderer.RGB555	OK	0x00000000	-	 16_bits=0 16_bits,full=0 8_bits=0 8_bits,full=0 24_bits=0 24_bits,full=0 32_bits=0 32_bits,full=0
+q1440.render.VideoRenderer.RGB24	OK	0x00000000	-	 16_bits=0 16_bits,full=0 8_bits=0 8_bits,full=0 24_bits=0 24_bits,full=0 32_bits=0 32_bits,full=0
+q1440.render.VideoRenderer.RGB32	OK	0x00000000	-	 16_bits=0 16_bits,full=0 8_bits=0 8_bits,full=0 24_bits=0 24_bits,full=0 32_bits=0 32_bits,full=0
+q1440.render.VideoRenderer.YUY2	OK	0x00000000	-	 16_bits=1 16_bits,full=1 8_bits=1 8_bits,full=1 24_bits=1 24_bits,full=1 32_bits=1 32_bits,full=1
+q1440.render.VideoRendererDefault.RGB8	OK	0x00000000	-	 16_bits=1 16_bits,full=1 8_bits=1 8_bits,full=1 24_bits=1 24_bits,full=1 32_bits=1 32_bits,full=1
+q1440.render.VideoRendererDefault.RGB565	OK	0x00000000	-	 16_bits=1 16_bits,full=1 8_bits=1 8_bits,full=1 24_bits=1 24_bits,full=1 32_bits=0 32_bits,full=0
+q1440.render.VideoRendererDefault.RGB555	OK	0x00000000	-	 16_bits=1 16_bits,full=1 8_bits=1 8_bits,full=1 24_bits=1 24_bits,full=1 32_bits=0 32_bits,full=0
+q1440.render.VideoRendererDefault.RGB24	OK	0x00000000	-	 16_bits=1 16_bits,full=1 8_bits=1 8_bits,full=1 24_bits=1 24_bits,full=1 32_bits=0 32_bits,full=0
+q1440.render.VideoRendererDefault.RGB32	OK	0x00000000	-	 16_bits=1 16_bits,full=1 8_bits=1 8_bits,full=1 24_bits=1 24_bits,full=1 32_bits=0 32_bits,full=0
+q1440.render.VideoRendererDefault.YUY2	OK	0x00000000	-	 16_bits=1 16_bits,full=1 8_bits=1 8_bits,full=1 24_bits=1 24_bits,full=1 32_bits=0 32_bits,full=0
+q1440.render.VMR7.RGB8	OK	0x00000000	-	 16_bits=1 16_bits,full=1 8_bits=1 8_bits,full=1 24_bits=1 24_bits,full=1 32_bits=1 32_bits,full=1
+q1440.render.VMR7.RGB565	OK	0x00000000	-	 16_bits=1 16_bits,full=1 8_bits=1 8_bits,full=1 24_bits=1 24_bits,full=1 32_bits=1 32_bits,full=1
+q1440.render.VMR7.RGB555	OK	0x00000000	-	 16_bits=1 16_bits,full=1 8_bits=1 8_bits,full=1 24_bits=1 24_bits,full=1 32_bits=1 32_bits,full=1
+q1440.render.VMR7.RGB24	OK	0x00000000	-	 16_bits=1 16_bits,full=1 8_bits=1 8_bits,full=1 24_bits=1 24_bits,full=1 32_bits=1 32_bits,full=1
+q1440.render.VMR7.RGB32	OK	0x00000000	-	 16_bits=1 16_bits,full=1 8_bits=1 8_bits,full=1 24_bits=1 24_bits,full=1 32_bits=1 32_bits,full=1
+q1440.render.VMR7.YUY2	OK	0x00000000	-	 16_bits=1 16_bits,full=1 8_bits=1 8_bits,full=1 24_bits=1 24_bits,full=1 32_bits=1 32_bits,full=1
+q1440.render.VMR9.RGB8	OK	0x00000000	-	 16_bits=1 16_bits,full=1 8_bits=1 8_bits,full=1 24_bits=1 24_bits,full=1 32_bits=1 32_bits,full=1
+q1440.render.VMR9.RGB565	OK	0x00000000	-	 16_bits=0 16_bits,full=0 8_bits=0 8_bits,full=0 24_bits=0 24_bits,full=0 32_bits=0 32_bits,full=0
+q1440.render.VMR9.RGB555	OK	0x00000000	-	 16_bits=0 16_bits,full=0 8_bits=0 8_bits,full=0 24_bits=0 24_bits,full=0 32_bits=0 32_bits,full=0
+q1440.render.VMR9.RGB24	OK	0x00000000	-	 16_bits=0 16_bits,full=0 8_bits=0 8_bits,full=0 24_bits=0 24_bits,full=0 32_bits=0 32_bits,full=0
+q1440.render.VMR9.RGB32	OK	0x00000000	-	 16_bits=0 16_bits,full=0 8_bits=0 8_bits,full=0 24_bits=0 24_bits,full=0 32_bits=0 32_bits,full=0
+q1440.render.VMR9.YUY2	OK	0x00000000	-	 16_bits=0 16_bits,full=0 8_bits=0 8_bits,full=0 24_bits=0 24_bits,full=0 32_bits=0 32_bits,full=0
+q1440.render.end	INFO	-	-	starts=25
+q1440.audio.AudioRender.bag_NULL	OK	0x00000000	-	 create=80040256 calls:
+q1440.audio.AudioRender.bag_without_the_property	OK	0x00000000	-	 create=80040256 calls:
+q1440.audio.AudioRender.bag_no_GUID	OK	0x00000000	-	 create=80040256 calls:
+q1440.audio.AudioRender.bag_VT_I4	OK	0x00000000	-	 create=80040256 calls:
+q1440.audio.AudioRender.bag_BSTR_NULL	OK	0x00000000	-	 create=80040256 calls:
+q1440.audio.AudioRender.bag_VT_EMPTY	OK	0x00000000	-	 create=80040256 calls:
+q1440.audio.AudioRender.bag_unknown_GUID	OK	0x00000000	-	 create=80040256 calls:
+q1440.audio.DSoundRender.bag_NULL	OK	0x00000000	-	 create=80040256 calls:
+q1440.audio.DSoundRender.bag_without_the_property	OK	0x00000000	-	 create=80040256 calls:
+q1440.audio.DSoundRender.bag_no_GUID	OK	0x00000000	-	 create=80040256 calls:
+q1440.audio.DSoundRender.bag_VT_I4	OK	0x00000000	-	 create=80040256 calls:
+q1440.audio.DSoundRender.bag_BSTR_NULL	OK	0x00000000	-	 create=80040256 calls:
+q1440.audio.DSoundRender.bag_VT_EMPTY	OK	0x00000000	-	 create=80040256 calls:
+q1440.audio.DSoundRender.bag_unknown_GUID	OK	0x00000000	-	 create=80040256 calls:
+q1440.audio.moniker.empty_stream	OK	0x00000000	-	 create=00000000 Load=80070057 GetDisplayName=80004005[NULL] BindToStorage=80004002 BindToObject=800401E4 IsDirty=00000001 GetSizeMax=8000FFFF(119) Save=8000FFFF
+q1440.audio.moniker.text_that_is_no_device	OK	0x00000000	-	 create=00000000 Load=800401E4 GetDisplayName=00000000[q1440] BindToStorage=80004002 BindToObject=800401E4 IsDirty=00000001 GetSizeMax=00000000(16) Save=00000000
+q1440.audio.moniker.loaded_twice	OK	0x00000000	-	 create=00000000 Load=00000000 Load=00000000 GetDisplayName=00000000[@device:cm:{E0F158E1-CB04-11D0-BD4E-00A0C911CE86}\q1440] BindToStorage=80004002 BindToObject=80070002 IsDirty=00000001 GetSizeMax=00000000(116) Save=00000000
+q1440.audio.moniker.length_beyond_the_stream	OK	0x00000000	-	 create=00000000 Load=80070057 GetDisplayName=80004005[NULL] BindToStorage=80004002 BindToObject=800401E4 IsDirty=00000001 GetSizeMax=8000FFFF(119) Save=8000FFFF
+q1440.audio.moniker.length_0	OK	0x00000000	-	 create=00000000 Load=80070057 GetDisplayName=80004005[NULL] BindToStorage=80004002 BindToObject=800401E4 IsDirty=00000001 GetSizeMax=8000FFFF(119) Save=8000FFFF
+q1440.audio.moniker.not_loaded	OK	0x00000000	-	 create=00000000 GetDisplayName=80004005[NULL] BindToStorage=80004002 BindToObject=800401E4 IsDirty=00000001 GetSizeMax=8000FFFF(119) Save=8000FFFF
+q1440.audio.end	INFO	-	-	starts=21
+q1440.dns.GetInterfaceDnsSettings.loopback	OK	0x00000000	-	GetAdaptersAddresses lists 3 servers; call=00000000 (asked flags 0) flags=0 NameServer=NULL(0) Domain=NULL SearchList=NULL ProfileNameServer=NULL reg=1,0,1,1 call=00000002 call=00000002
+q1440.dns.GetInterfaceDnsSettings.adapter_with_DHCP	OK	0x00000000	-	GetAdaptersAddresses lists 1 servers; call=00000000 (asked flags 0) flags=0 NameServer=empty(0) Domain=empty SearchList=NULL ProfileNameServer=NULL reg=1,0,1,1 call=00000000 (asked flags 1) flags=1 NameServer=NULL(0) Domain=empty SearchList=NULL ProfileNameServer=NULL reg=1,0,1,1 call=00000000 (asked flags FFFF) flags=FFFF NameServer=NULL(0) Domain=empty SearchList=NULL ProfileNameServer=NULL reg=1,0,1,1
+q1440.dns.GetInterfaceDnsSettings.adapter_with_fixed_addresses	OK	0x00000000	-	GetAdaptersAddresses lists 3 servers; call=00000000 (asked flags 0) flags=0 NameServer=empty(0) Domain=empty SearchList=NULL ProfileNameServer=NULL reg=0,0,0,1 call=00000000 (asked flags 1) flags=1 NameServer=NULL(0) Domain=empty SearchList=NULL ProfileNameServer=NULL reg=0,0,0,1 call=00000000 (asked flags FFFF) flags=FFFF NameServer=NULL(0) Domain=empty SearchList=NULL ProfileNameServer=NULL reg=0,0,0,1
+q1440.dns.GetInterfaceDnsSettings.unknown_GUID	OK	0x00000000	-	 call=00000002 call=00000002 call=00000002
+q1440.dns.GetInterfaceDnsSettings.GUID_0	OK	0x00000000	-	 call=00000002 call=00000002 call=00000002
+q1440.dns.GetInterfaceDnsSettings.settings_NULL_or_version	OK	0x00000000	-	 NULL=00000057 1000h=EXC:C0000005 version_0=00000057 version_1=00000000 =00000000 =00000000 =00000000 version_5=00000057
+q1440.dns.SetDnsSettings.administrator	OK	0x00000000	-	 GetDnsSettings=00000000 flags=0 SearchList=NULL Domain=empty set the search list=00000000 registry: not the new list read back: not back=00000000 flags 0=00000000 version 0=00000057 NULL=00000057
+q1440.dns.SetDnsSettings.restricted_token	OK	0x00000000	-	 GetDnsSettings=00000000 flags=0 SearchList=NULL Domain=empty impersonated=1 set the search list=00000005 registry: not the new list read back: not back=00000005 flags 0=00000005 version 0=00000057 NULL=00000057
+q1440.dns.GetNetworkConnectivityHint	OK	0x00000000	-	 index 0=00000002(level 0 cost 0 0 0 0) index 1 (loopback)=00000002(level 0 cost 0 0 0 0) index 999999=00000002(level 0 cost 0 0 0 0) index FFFFFFFF=00000002(level 0 cost 0 0 0 0) index of an adapter that is up=00000000(level 3 cost 1 0 0 0) whole=00000000(level 3 cost 1 0 0 0) index 1, NULL=EXC:C0000005 index 999999, NULL=EXC:C0000005
+q1440.dns.end	INFO	-	-	starts=3
+q1440.item.RtwqScheduleWorkItem(NULL,0)	OK	0x00000000	-	 RtwqStartup=00000000 call=80004003 key kept lives on
+q1440.item.RtwqScheduleWorkItem(NULL,-10)	OK	0x00000000	-	 RtwqStartup=00000000 call=80004003 key kept lives on
+q1440.item.RtwqScheduleWorkItem(NULL).not_started	OK	0x00000000	-	 call=C00D3E85 key kept lives on
+q1440.item.MFScheduleWorkItemEx(NULL,-10)	OK	0x00000000	-	 MFStartup=00000000 call=80004003 key kept lives on
+q1440.item.MFScheduleWorkItemEx(NULL).not_started	OK	0x00000000	-	 call=C00D3E85 key kept lives on
+q1440.item.MFScheduleWorkItem(NULL,NULL,-10)	OK	0x00000000	-	 MFStartup=00000000 call=EXC:C0000005 key kept lives on
+q1440.item.RtwqPutWorkItem(NULL)	OK	0x00000000	-	 RtwqStartup=00000000 call=EXC:C0000005 key kept lives on
+q1440.item.MFPutWorkItemEx(NULL)	OK	0x00000000	-	 MFStartup=00000000 call=EXC:C0000005 key kept lives on
+q1440.item.end	INFO	-	-	starts=9

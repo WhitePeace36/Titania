@@ -1,0 +1,172 @@
+#oracle v2 suite=q1440shell2 ptr=4 groups=4
+q1440.op.COPY.subfolder_denied_and_empty	OK	0x00000000	-	78 aborted=0; source: a.txt m y.txt z z\in.txt; target: gone
+q1440.op.COPY.subfolder_denied_with_a_file	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: gone
+q1440.op.COPY.top_folder_denied_and_empty	OK	0x00000000	-	78 aborted=0; source: an empty folder; target: gone
+q1440.op.COPY.top_folder_denied_with_files	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: gone
+q1440.op.COPY.nothing_denied	OK	0x00000000	-	0 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.COPY.only_a_denied_empty_subfolder	OK	0x00000000	-	78 aborted=0; source: m; target: gone
+q1440.op.COPY.star.subfolder_denied_and_empty	OK	0x00000000	-	78 aborted=0; source: a.txt m y.txt z z\in.txt; target: an empty folder
+q1440.op.COPY.star.subfolder_denied_with_a_file	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: an empty folder
+q1440.op.COPY.star.top_folder_denied_and_empty	OK	0x00000000	-	5 aborted=0; source: an empty folder; target: an empty folder
+q1440.op.COPY.star.top_folder_denied_with_files	OK	0x00000000	-	5 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: an empty folder
+q1440.op.COPY.star.nothing_denied	OK	0x00000000	-	0 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.COPY.star.only_a_denied_empty_subfolder	OK	0x00000000	-	78 aborted=0; source: m; target: an empty folder
+q1440.op.DELETE.subfolder_denied_and_empty	OK	0x00000000	-	78 aborted=0; source: a.txt m y.txt z z\in.txt
+q1440.op.DELETE.subfolder_denied_with_a_file	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.DELETE.top_folder_denied_and_empty	OK	0x00000000	-	78 aborted=0; source: an empty folder
+q1440.op.DELETE.top_folder_denied_with_files	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.DELETE.nothing_denied	OK	0x00000000	-	0 aborted=0; source: gone
+q1440.op.DELETE.only_a_denied_empty_subfolder	OK	0x00000000	-	78 aborted=0; source: m
+q1440.op.DELETE.star.subfolder_denied_and_empty	OK	0x00000000	-	78 aborted=0; source: a.txt m y.txt z z\in.txt
+q1440.op.DELETE.star.subfolder_denied_with_a_file	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.DELETE.star.top_folder_denied_and_empty	OK	0x00000000	-	5 aborted=0; source: an empty folder
+q1440.op.DELETE.star.top_folder_denied_with_files	OK	0x00000000	-	5 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.DELETE.star.nothing_denied	OK	0x00000000	-	0 aborted=0; source: an empty folder
+q1440.op.DELETE.star.only_a_denied_empty_subfolder	OK	0x00000000	-	78 aborted=0; source: m
+q1440.op.MOVE.subfolder_denied_and_empty	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m y.txt z z\in.txt
+q1440.op.MOVE.subfolder_denied_with_a_file	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.MOVE.top_folder_denied_and_empty	OK	0x00000000	-	0 aborted=0; source: gone; target: an empty folder
+q1440.op.MOVE.top_folder_denied_with_files	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.MOVE.nothing_denied	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.MOVE.only_a_denied_empty_subfolder	OK	0x00000000	-	0 aborted=0; source: gone; target: m
+q1440.op.MOVE.other_drive.subfolder_denied_and_empty	OK	0x00000000	-	78 aborted=0; source: a.txt m y.txt z z\in.txt; target: gone
+q1440.op.MOVE.other_drive.subfolder_denied_with_a_file	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: gone
+q1440.op.MOVE.other_drive.top_folder_denied_and_empty	OK	0x00000000	-	78 aborted=0; source: an empty folder; target: gone
+q1440.op.MOVE.other_drive.top_folder_denied_with_files	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: gone
+q1440.op.MOVE.other_drive.nothing_denied	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.MOVE.other_drive.only_a_denied_empty_subfolder	OK	0x00000000	-	78 aborted=0; source: m; target: gone
+q1440.op.RENAME.subfolder_denied_and_empty	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m y.txt z z\in.txt
+q1440.op.RENAME.subfolder_denied_with_a_file	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.RENAME.top_folder_denied_and_empty	OK	0x00000000	-	0 aborted=0; source: gone; target: an empty folder
+q1440.op.RENAME.top_folder_denied_with_files	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.RENAME.nothing_denied	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.RENAME.only_a_denied_empty_subfolder	OK	0x00000000	-	0 aborted=0; source: gone; target: m
+q1440.op.COPY.subfolder_denied_and_empty.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: a.txt m y.txt z z\in.txt; target: gone
+q1440.op.COPY.subfolder_denied_with_a_file.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: gone
+q1440.op.COPY.top_folder_denied_and_empty.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: an empty folder; target: gone
+q1440.op.COPY.top_folder_denied_with_files.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: gone
+q1440.op.COPY.nothing_denied.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.COPY.only_a_denied_empty_subfolder.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: m; target: gone
+q1440.op.COPY.star.subfolder_denied_and_empty.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: a.txt m y.txt z z\in.txt; target: an empty folder
+q1440.op.COPY.star.subfolder_denied_with_a_file.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: an empty folder
+q1440.op.COPY.star.top_folder_denied_and_empty.error_windows_allowed	OK	0x00000000	-	5 aborted=0; source: an empty folder; target: an empty folder
+q1440.op.COPY.star.top_folder_denied_with_files.error_windows_allowed	OK	0x00000000	-	5 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: an empty folder
+q1440.op.COPY.star.nothing_denied.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.COPY.star.only_a_denied_empty_subfolder.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: m; target: an empty folder
+q1440.op.DELETE.subfolder_denied_and_empty.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: a.txt m y.txt z z\in.txt
+q1440.op.DELETE.subfolder_denied_with_a_file.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.DELETE.top_folder_denied_and_empty.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: an empty folder
+q1440.op.DELETE.top_folder_denied_with_files.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.DELETE.nothing_denied.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: gone
+q1440.op.DELETE.only_a_denied_empty_subfolder.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: m
+q1440.op.DELETE.star.subfolder_denied_and_empty.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: a.txt m y.txt z z\in.txt
+q1440.op.DELETE.star.subfolder_denied_with_a_file.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.DELETE.star.top_folder_denied_and_empty.error_windows_allowed	OK	0x00000000	-	5 aborted=0; source: an empty folder
+q1440.op.DELETE.star.top_folder_denied_with_files.error_windows_allowed	OK	0x00000000	-	5 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.DELETE.star.nothing_denied.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: an empty folder
+q1440.op.DELETE.star.only_a_denied_empty_subfolder.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: m
+q1440.op.MOVE.subfolder_denied_and_empty.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m y.txt z z\in.txt
+q1440.op.MOVE.subfolder_denied_with_a_file.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.MOVE.top_folder_denied_and_empty.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: gone; target: an empty folder
+q1440.op.MOVE.top_folder_denied_with_files.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.MOVE.nothing_denied.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.MOVE.only_a_denied_empty_subfolder.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: gone; target: m
+q1440.op.MOVE.other_drive.subfolder_denied_and_empty.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: a.txt m y.txt z z\in.txt; target: gone
+q1440.op.MOVE.other_drive.subfolder_denied_with_a_file.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: gone
+q1440.op.MOVE.other_drive.top_folder_denied_and_empty.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: an empty folder; target: gone
+q1440.op.MOVE.other_drive.top_folder_denied_with_files.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: a.txt m m\in.txt y.txt z z\in.txt; target: gone
+q1440.op.MOVE.other_drive.nothing_denied.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.MOVE.other_drive.only_a_denied_empty_subfolder.error_windows_allowed	OK	0x00000000	-	78 aborted=0; source: m; target: gone
+q1440.op.RENAME.subfolder_denied_and_empty.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m y.txt z z\in.txt
+q1440.op.RENAME.subfolder_denied_with_a_file.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.RENAME.top_folder_denied_and_empty.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: gone; target: an empty folder
+q1440.op.RENAME.top_folder_denied_with_files.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.RENAME.nothing_denied.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.op.RENAME.only_a_denied_empty_subfolder.error_windows_allowed	OK	0x00000000	-	0 aborted=0; source: gone; target: m
+q1440.op.end	INFO	-	-	starts=1
+q1440.ifo.CopyItem.subfolder_denied_and_empty	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/1; source: a.txt m y.txt z z\in.txt; target: a.txt y.txt z z\in.txt
+q1440.ifo.CopyItem.subfolder_denied_with_a_file	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/1; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt y.txt z z\in.txt
+q1440.ifo.CopyItem.top_folder_denied_and_empty	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/1; source: an empty folder; target: gone
+q1440.ifo.CopyItem.top_folder_denied_with_files	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/1; source: a.txt m m\in.txt y.txt z z\in.txt; target: gone
+q1440.ifo.CopyItem.nothing_denied	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/0; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.ifo.CopyItem.only_a_denied_empty_subfolder	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/1; source: m; target: an empty folder
+q1440.ifo.DeleteItem.subfolder_denied_and_empty	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/1; source: gone
+q1440.ifo.DeleteItem.subfolder_denied_with_a_file	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/1; source: m m\in.txt
+q1440.ifo.DeleteItem.top_folder_denied_and_empty	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/1; source: gone
+q1440.ifo.DeleteItem.top_folder_denied_with_files	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/1; source: a.txt m m\in.txt y.txt z z\in.txt
+q1440.ifo.DeleteItem.nothing_denied	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/0; source: gone
+q1440.ifo.DeleteItem.only_a_denied_empty_subfolder	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/1; source: gone
+q1440.ifo.MoveItem.subfolder_denied_and_empty	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/0; source: gone; target: a.txt m y.txt z z\in.txt
+q1440.ifo.MoveItem.subfolder_denied_with_a_file	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.ifo.MoveItem.top_folder_denied_and_empty	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/0; source: gone; target: an empty folder
+q1440.ifo.MoveItem.top_folder_denied_with_files	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.ifo.MoveItem.nothing_denied	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.ifo.MoveItem.only_a_denied_empty_subfolder	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/0; source: gone; target: m
+q1440.ifo.MoveItem.other_drive.subfolder_denied_and_empty	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/1; source: m; target: a.txt y.txt z z\in.txt
+q1440.ifo.MoveItem.other_drive.subfolder_denied_with_a_file	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/1; source: m m\in.txt; target: a.txt y.txt z z\in.txt
+q1440.ifo.MoveItem.other_drive.top_folder_denied_and_empty	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/1; source: an empty folder; target: gone
+q1440.ifo.MoveItem.other_drive.top_folder_denied_with_files	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/1; source: a.txt m m\in.txt y.txt z z\in.txt; target: gone
+q1440.ifo.MoveItem.other_drive.nothing_denied	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/0; source: gone; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.ifo.MoveItem.other_drive.only_a_denied_empty_subfolder	OK	0x00000000	-	item=00000000 perform=00000000 aborted=00000000/1; source: m; target: an empty folder
+q1440.ifo.end	INFO	-	-	starts=1
+q1440.prog.xcopy_E_I.subfolder_denied_and_empty	OK	0x00000000	-	exit code=4 output:Access denied  Unable to create directory - p00_t\m  2 File(s) copied  ; source: a.txt m y.txt z z\in.txt; target: a.txt y.txt
+q1440.prog.xcopy_E_I.subfolder_denied_with_a_file	OK	0x00000000	-	exit code=4 output:Access denied  Unable to create directory - p01_t\m  2 File(s) copied  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt y.txt
+q1440.prog.xcopy_E_I.top_folder_denied_and_empty	OK	0x00000000	-	exit code=4 output:Access denied  Unable to create directory - p02_t  0 File(s) copied  ; source: an empty folder; target: gone
+q1440.prog.xcopy_E_I.top_folder_denied_with_files	OK	0x00000000	-	exit code=4 output:Access denied  Unable to create directory - p03_t  0 File(s) copied  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: gone
+q1440.prog.xcopy_E_I.nothing_denied	OK	0x00000000	-	exit code=0 output:4 File(s) copied  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.prog.xcopy_E_I.only_a_denied_empty_subfolder	OK	0x00000000	-	exit code=4 output:Access denied  Unable to create directory - p05_t\m  0 File(s) copied  ; source: m; target: an empty folder
+q1440.prog.xcopy_E_I_C.subfolder_denied_and_empty	OK	0x00000000	-	exit code=0 output:Access denied  Unable to create directory - p10_t\m  3 File(s) copied  ; source: a.txt m y.txt z z\in.txt; target: a.txt y.txt z z\in.txt
+q1440.prog.xcopy_E_I_C.subfolder_denied_with_a_file	OK	0x00000000	-	exit code=0 output:Access denied  Unable to create directory - p11_t\m  3 File(s) copied  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt y.txt z z\in.txt
+q1440.prog.xcopy_E_I_C.top_folder_denied_and_empty	OK	0x00000000	-	exit code=0 output:Access denied  Unable to create directory - p12_t  File not found - *.*  0 File(s) copied  ; source: an empty folder; target: gone
+q1440.prog.xcopy_E_I_C.top_folder_denied_with_files	OK	0x00000000	-	exit code=0 output:Access denied  Unable to create directory - p13_t  File not found - *.*  0 File(s) copied  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: gone
+q1440.prog.xcopy_E_I_C.nothing_denied	OK	0x00000000	-	exit code=0 output:4 File(s) copied  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.prog.xcopy_E_I_C.only_a_denied_empty_subfolder	OK	0x00000000	-	exit code=0 output:Access denied  Unable to create directory - p15_t\m  0 File(s) copied  ; source: m; target: an empty folder
+q1440.prog.xcopy_S_I.subfolder_denied_and_empty	OK	0x00000000	-	exit code=0 output:3 File(s) copied  ; source: a.txt m y.txt z z\in.txt; target: a.txt y.txt z z\in.txt
+q1440.prog.xcopy_S_I.subfolder_denied_with_a_file	OK	0x00000000	-	exit code=0 output:3 File(s) copied  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt y.txt z z\in.txt
+q1440.prog.xcopy_S_I.top_folder_denied_and_empty	OK	0x00000000	-	exit code=0 output:File not found - *.*  0 File(s) copied  ; source: an empty folder; target: gone
+q1440.prog.xcopy_S_I.top_folder_denied_with_files	OK	0x00000000	-	exit code=0 output:File not found - *.*  0 File(s) copied  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: gone
+q1440.prog.xcopy_S_I.nothing_denied	OK	0x00000000	-	exit code=0 output:4 File(s) copied  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.prog.xcopy_S_I.only_a_denied_empty_subfolder	OK	0x00000000	-	exit code=0 output:0 File(s) copied  ; source: m; target: gone
+q1440.prog.xcopy_E_I_star.subfolder_denied_and_empty	OK	0x00000000	-	exit code=4 output:Access denied  Unable to create directory - p30_t\m  2 File(s) copied  ; source: a.txt m y.txt z z\in.txt; target: a.txt y.txt
+q1440.prog.xcopy_E_I_star.subfolder_denied_with_a_file	OK	0x00000000	-	exit code=4 output:Access denied  Unable to create directory - p31_t\m  2 File(s) copied  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt y.txt
+q1440.prog.xcopy_E_I_star.top_folder_denied_and_empty	OK	0x00000000	-	exit code=5 output:Access is denied.   ; source: an empty folder; target: an empty folder
+q1440.prog.xcopy_E_I_star.top_folder_denied_with_files	OK	0x00000000	-	exit code=5 output:Access is denied.   ; source: a.txt m m\in.txt y.txt z z\in.txt; target: an empty folder
+q1440.prog.xcopy_E_I_star.nothing_denied	OK	0x00000000	-	exit code=0 output:4 File(s) copied  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.prog.xcopy_E_I_star.only_a_denied_empty_subfolder	OK	0x00000000	-	exit code=4 output:Access denied  Unable to create directory - p35_t\m  0 File(s) copied  ; source: m; target: an empty folder
+q1440.prog.robocopy_E.subfolder_denied_and_empty	OK	0x00000000	-	exit code=1 output:  ; source: a.txt m y.txt z z\in.txt; target: a.txt m y.txt z z\in.txt
+q1440.prog.robocopy_E.subfolder_denied_with_a_file	OK	0x00000000	-	exit code=1 output:  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.prog.robocopy_E.top_folder_denied_and_empty	OK	0x00000000	-	exit code=0 output:  ; source: an empty folder; target: an empty folder
+q1440.prog.robocopy_E.top_folder_denied_with_files	OK	0x00000000	-	exit code=1 output:  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.prog.robocopy_E.nothing_denied	OK	0x00000000	-	exit code=1 output:  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: a.txt m m\in.txt y.txt z z\in.txt
+q1440.prog.robocopy_E.only_a_denied_empty_subfolder	OK	0x00000000	-	exit code=0 output:  ; source: m; target: m
+q1440.prog.copy.subfolder_denied_and_empty	OK	0x00000000	-	exit code=0 output:p50\a.txt  p50\y.txt          1 file(s) copied.  ; source: a.txt m y.txt z z\in.txt; target: an empty folder
+q1440.prog.copy.subfolder_denied_with_a_file	OK	0x00000000	-	exit code=0 output:p51\a.txt  p51\y.txt          1 file(s) copied.  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: an empty folder
+q1440.prog.copy.top_folder_denied_and_empty	OK	0x00000000	-	exit code=1 output:p52\*   Access is denied.          0 file(s) copied.  ; source: an empty folder; target: gone
+q1440.prog.copy.top_folder_denied_with_files	OK	0x00000000	-	exit code=1 output:p53\*   Access is denied.          0 file(s) copied.  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: gone
+q1440.prog.copy.nothing_denied	OK	0x00000000	-	exit code=0 output:p54\a.txt  p54\y.txt          1 file(s) copied.  ; source: a.txt m m\in.txt y.txt z z\in.txt; target: an empty folder
+q1440.prog.copy.only_a_denied_empty_subfolder	OK	0x00000000	-	exit code=1 output:p55\*   The system cannot find the file specified.          0 file(s) copied.  ; source: m; target: gone
+q1440.prog.rmdir_s_q.subfolder_denied_and_empty	OK	0x00000000	-	exit code=0 output:; source: gone
+q1440.prog.rmdir_s_q.subfolder_denied_with_a_file	OK	0x00000000	-	exit code=0 output:p61\m - The directory is not empty.  ; source: m m\in.txt
+q1440.prog.rmdir_s_q.top_folder_denied_and_empty	OK	0x00000000	-	exit code=0 output:; source: gone
+q1440.prog.rmdir_s_q.top_folder_denied_with_files	OK	0x00000000	-	exit code=145 output:The directory is not empty.  ; source: a.txt m m\in.txt y.txt z z\in.txt
+q1440.prog.rmdir_s_q.nothing_denied	OK	0x00000000	-	exit code=0 output:; source: gone
+q1440.prog.rmdir_s_q.only_a_denied_empty_subfolder	OK	0x00000000	-	exit code=0 output:; source: gone
+q1440.prog.del_s_q.subfolder_denied_and_empty	OK	0x00000000	-	exit code=0 output:Deleted file - p70\a.txt  Deleted file - p70\y.txt  Deleted file - p70\z\in.txt  ; source: m z
+q1440.prog.del_s_q.subfolder_denied_with_a_file	OK	0x00000000	-	exit code=0 output:Deleted file - p71\a.txt  Deleted file - p71\y.txt  Deleted file - p71\z\in.txt  ; source: m m\in.txt z
+q1440.prog.del_s_q.top_folder_denied_and_empty	OK	0x00000000	-	exit code=0 output:Could Not Find p72\*  ; source: an empty folder
+q1440.prog.del_s_q.top_folder_denied_with_files	OK	0x00000000	-	exit code=0 output:Could Not Find p73\*  ; source: a.txt m m\in.txt y.txt z z\in.txt
+q1440.prog.del_s_q.nothing_denied	OK	0x00000000	-	exit code=0 output:Deleted file - p74\a.txt  Deleted file - p74\y.txt  Deleted file - p74\m\in.txt  Deleted file - p74\z\in.txt  ; source: m z
+q1440.prog.del_s_q.only_a_denied_empty_subfolder	OK	0x00000000	-	exit code=0 output:; source: m
+q1440.prog.dir_s_b.subfolder_denied_and_empty	OK	0x00000000	-	exit code=0 output:p80\a.txt  p80\m  p80\y.txt  p80\z  p80\z\in.txt  ; source: a.txt m y.txt z z\in.txt
+q1440.prog.dir_s_b.subfolder_denied_with_a_file	OK	0x00000000	-	exit code=0 output:p81\a.txt  p81\m  p81\y.txt  p81\z  p81\z\in.txt  ; source: a.txt m m\in.txt y.txt z z\in.txt
+q1440.prog.dir_s_b.top_folder_denied_and_empty	OK	0x00000000	-	exit code=1 output:File Not Found  ; source: an empty folder
+q1440.prog.dir_s_b.top_folder_denied_with_files	OK	0x00000000	-	exit code=1 output:File Not Found  ; source: a.txt m m\in.txt y.txt z z\in.txt
+q1440.prog.dir_s_b.nothing_denied	OK	0x00000000	-	exit code=0 output:p84\a.txt  p84\m  p84\y.txt  p84\z  p84\m\in.txt  p84\z\in.txt  ; source: a.txt m m\in.txt y.txt z z\in.txt
+q1440.prog.dir_s_b.only_a_denied_empty_subfolder	OK	0x00000000	-	exit code=0 output:p85\m  ; source: m
+q1440.prog.end	INFO	-	-	starts=1
+q1440.bin.as_it_is	OK	0x00000000	-	C:=00000000 size=0 items=0  all=00000000 size=0 items=0  own folder=00000000 size=0 items=0 
+q1440.bin.with_one_file_in_it	OK	0x00000000	-	deleted=0 C:=00000000 size=1 items=1  all=00000000 size=1 items=1  own folder=00000000 size=1 items=1 
+q1440.bin.own_bin_not_listable	OK	0x00000000	-	set=1 C:=00000000 size=0 items=0  all=00000000 size=0 items=0  own folder=00000000 size=0 items=0 
+q1440.bin.bin_of_the_drive_not_listable	OK	0x00000000	-	set=1 C:=00000000 size=1 items=1  all=00000000 size=1 items=1  own folder=00000000 size=1 items=1 
+q1440.bin.allowed_again	OK	0x00000000	-	set=1 C:=00000000 size=1 items=1  all=00000000 size=1 items=1  own folder=00000000 size=1 items=1 
+q1440.bin.end	INFO	-	-	starts=1

@@ -1,0 +1,12 @@
+1	q1440.memory.until_100_percent_are_free	OK	0x00000000	-	 total_GB=16 free_percent=82 free_MB=13400 old:low=0,high=1,wait_low=102,wait_high=0 new:low=0,high=1
+2	q1440.memory.until_100_percent_are_free	OK	0x00000000	-	 total_GB=16 free_percent=84 free_MB=13800 old:low=0,high=1,wait_low=102,wait_high=0 new:low=0,high=1
+3	q1440.memory.until_100_percent_are_free	OK	0x00000000	-	 total_GB=16 free_percent=84 free_MB=13800 old:low=0,high=1,wait_low=102,wait_high=0 new:low=0,high=1
+1	q1440.memory.until_5_percent_are_free	OK	0x00000000	-	 total_GB=16 free_percent=5 free_MB=800 old:low=0,high=0,wait_low=102,wait_high=102 new:low=0,high=0
+2	q1440.memory.until_5_percent_are_free	OK	0x00000000	-	 total_GB=16 free_percent=4 free_MB=700 old:low=0,high=0,wait_low=102,wait_high=102 new:low=0,high=0
+3	q1440.memory.until_5_percent_are_free	OK	0x00000000	-	 total_GB=16 free_percent=5 free_MB=800 old:low=0,high=0,wait_low=102,wait_high=102 new:low=0,high=0
+1	q1440.memory.until_60_percent_are_free	OK	0x00000000	-	 total_GB=16 free_percent=59 free_MB=9700 old:low=0,high=1,wait_low=102,wait_high=0 new:low=0,high=1
+2	q1440.memory.until_60_percent_are_free	OK	0x00000000	-	 total_GB=16 free_percent=59 free_MB=9800 old:low=0,high=1,wait_low=102,wait_high=0 new:low=0,high=1
+3	q1440.memory.until_60_percent_are_free	OK	0x00000000	-	 total_GB=16 free_percent=59 free_MB=9700 old:low=0,high=1,wait_low=102,wait_high=0 new:low=0,high=1
+1	q1440.memory.until_8_percent_are_free	OK	0x00000000	-	 total_GB=16 free_percent=8 free_MB=1300 old:low=0,high=1,wait_low=102,wait_high=0 new:low=0,high=1
+2	q1440.memory.until_8_percent_are_free	OK	0x00000000	-	 total_GB=16 free_percent=7 free_MB=1200 old:low=0,high=0,wait_low=102,wait_high=102 new:low=0,high=0
+3	q1440.memory.until_8_percent_are_free	OK	0x00000000	-	 total_GB=16 free_percent=7 free_MB=1200 old:low=0,high=0,wait_low=102,wait_high=102 new:low=0,high=0

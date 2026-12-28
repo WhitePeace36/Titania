@@ -1,0 +1,24 @@
+cmd.prompt.program_handles_it_ends_7.event.after_ctrl_c	runs	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>"D:\a\Titania\Titania\out\bin\sweep303\x86\sweep303_oracle.exe" own 7|ready|handled||C:\>|
+cmd.prompt.program_handles_it_ends_7.event.end	5	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>"D:\a\Titania\Titania\out\bin\sweep303\x86\sweep303_oracle.exe" own 7|ready|handled||C:\>echo [%errorlevel%]|[7]||C:\>exit 5||
+cmd.prompt.program_handles_it_ends_7.key.after_ctrl_c	runs	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>"D:\a\Titania\Titania\out\bin\sweep303\x86\sweep303_oracle.exe" own 7|ready||
+cmd.prompt.program_handles_it_ends_7.key.end	runs	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>"D:\a\Titania\Titania\out\bin\sweep303\x86\sweep303_oracle.exe" own 7|ready||
+cmd.batch.program.other_answer.event.after_ctrl_c	runs	|Pinging 127.0.0.1 with 32 bytes of data:|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128||Ping statistics for 127.0.0.1:|    Packets: Sent = 1, Received = 1, Lost = 0 (0% loss),|Approximate round trip times in milli-seconds:|    Minimum = 0ms, Maximum = 0ms, Average = 0ms|Control-C|^CTerminate batch job (Y/N)?|
+cmd.batch.program.other_answer.event.after_the_answer	runs	|Pinging 127.0.0.1 with 32 bytes of data:|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128||Ping statistics for 127.0.0.1:|    Packets: Sent = 1, Received = 1, Lost = 0 (0% loss),|Approximate round trip times in milli-seconds:|    Minimum = 0ms, Maximum = 0ms, Average = 0ms|Control-C|^CTerminate batch job (Y/N)? x|Terminate batch job (Y/N)?|
+cmd.batch.program.other_answer.event.killed	runs	|Pinging 127.0.0.1 with 32 bytes of data:|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128||Ping statistics for 127.0.0.1:|    Packets: Sent = 1, Received = 1, Lost = 0 (0% loss),|Approximate round trip times in milli-seconds:|    Minimum = 0ms, Maximum = 0ms, Average = 0ms|Control-C|^CTerminate batch job (Y/N)? x|Terminate batch job (Y/N)?|
+cmd.batch.program.other_answer.key.after_ctrl_c	runs	|Pinging 127.0.0.1 with 32 bytes of data:|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128||
+cmd.batch.program.other_answer.key.after_the_answer	runs	|Pinging 127.0.0.1 with 32 bytes of data:|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128||
+cmd.batch.program.other_answer.key.killed	runs	|Pinging 127.0.0.1 with 32 bytes of data:|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128||
+cmd.batch.program_handles_it_ends_7.event.after_ctrl_c	runs	ready|handled|Terminate batch job (Y/N)?|
+cmd.batch.program_handles_it_ends_7.event.killed	runs	ready|handled|Terminate batch job (Y/N)?|
+cmd.batch.program_handles_it_ends_7.key.after_ctrl_c	runs	ready||
+cmd.batch.program_handles_it_ends_7.key.killed	runs	ready||
+cmd.batch.pause.n.event.after_ctrl_c	runs	Press any key to continue . . . no event|^C|Terminate batch job (Y/N)?|
+cmd.batch.pause.n.event.after_the_answer	runs	Press any key to continue . . . no event|^C|Terminate batch job (Y/N)?|Terminate batch job (Y/N)?|
+cmd.batch.pause.n.event.killed	runs	Press any key to continue . . . no event|^C|Terminate batch job (Y/N)?|Terminate batch job (Y/N)?|
+cmd.batch.pause.n.key.after_ctrl_c	runs	Press any key to continue . . .|Terminate batch job (Y/N)?|
+cmd.batch.pause.n.key.after_the_answer	3	Press any key to continue . . .|Terminate batch job (Y/N)? n|[after] [0]||
+cmd.batch.for_l_one_number.y.event.after_ctrl_c	runs	ready|^CTerminate batch job (Y/N)?|
+cmd.batch.for_l_one_number.y.event.after_the_answer	FF	ready|^CTerminate batch job (Y/N)? y||
+cmd.batch.for_l_one_number.y.key.after_ctrl_c	runs	ready||
+cmd.batch.for_l_one_number.y.key.after_the_answer	runs	ready||
+cmd.batch.for_l_one_number.y.key.killed	runs	ready||

@@ -1,0 +1,37 @@
+#oracle v2 suite=q1440waitb ptr=4 groups=2
+q1440.wait.IMFSinkWriter_WriteSample.WAVE.slow_stream.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=other waited=yes
+q1440.wait.IMFSinkWriter_WriteSample.WAVE.slow_stream.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=other waited=yes
+q1440.wait.IMFSinkWriter_WriteSample.ASF.slow_stream.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=none waited=no
+q1440.wait.IMFSinkWriter_WriteSample.ASF.slow_stream.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=none waited=no
+q1440.wait.IMFSinkWriter_WriteSample.MPEG4.slow_stream.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=none waited=no
+q1440.wait.IMFSinkWriter_WriteSample.MPEG4.slow_stream.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=other waited=yes
+q1440.wait.IMFSinkWriter_Finalize.WAVE.slow_stream.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=other waited=yes
+q1440.wait.IMFSinkWriter_Finalize.WAVE.slow_stream.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=other waited=yes
+q1440.wait.IMFSinkWriter_Finalize.ASF.slow_stream.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=other waited=yes
+q1440.wait.IMFSinkWriter_Finalize.ASF.slow_stream.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=other waited=yes
+q1440.wait.IMFSinkWriter_Finalize.MPEG4.slow_stream.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=other waited=yes
+q1440.wait.IMFSinkWriter_Finalize.MPEG4.slow_stream.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=other waited=yes
+q1440.wait.IMFMediaSink_Shutdown.WAVE.while_the_stream_writes.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=none waited=no
+q1440.wait.IMFMediaSink_Shutdown.WAVE.while_the_stream_writes.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=none waited=no
+q1440.wait.IMFMediaSink_Shutdown.ASF.while_the_stream_writes.STA	OK	0x000D4A42	-	sent=0 com=0 posted=0 slow_part=none waited=no
+q1440.wait.IMFMediaSink_Shutdown.ASF.while_the_stream_writes.MTA	OK	0x000D4A42	-	sent=0 posted=0 slow_part=none waited=no
+q1440.wait.IMFMediaSink_Shutdown.MPEG4.while_the_stream_writes.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=none waited=no
+q1440.wait.IMFMediaSink_Shutdown.MPEG4.while_the_stream_writes.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=none waited=no
+q1440.wait.end	INFO	-	-	starts=19
+q1440.wait.IMediaEvent_GetEvent.900.STA	OK	0x80004004	-	sent=0 com=0 posted=0 slow_part=none waited=yes
+q1440.wait.IMediaEvent_GetEvent.900.MTA	OK	0x80004004	-	sent=0 posted=0 slow_part=none waited=yes
+q1440.wait.IMediaEvent_WaitForCompletion.900.STA	OK	0x80040227	-	sent=0 com=0 posted=0 slow_part=none waited=no
+q1440.wait.IMediaEvent_WaitForCompletion.900.MTA	OK	0x80040227	-	sent=0 posted=0 slow_part=none waited=no
+q1440.wait.IMediaControl_Run.slow_filter.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=own waited=yes
+q1440.wait.IMediaControl_Run.slow_filter.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=own waited=yes
+q1440.wait.IMediaControl_Pause.slow_filter.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=own waited=yes
+q1440.wait.IMediaControl_Pause.slow_filter.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=own waited=yes
+q1440.wait.IMediaControl_Stop.slow_filter.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=own waited=yes
+q1440.wait.IMediaControl_Stop.slow_filter.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=own waited=yes
+q1440.wait.IMediaControl_GetState_900.filter_is_never_ready.STA	OK	0x00040237	-	sent=1 com=0 posted=0 slow_part=none waited=yes
+q1440.wait.IMediaControl_GetState_900.filter_is_never_ready.MTA	OK	0x00040237	-	sent=1 posted=0 slow_part=none waited=yes
+q1440.wait.IMediaControl_GetState_900.filter_waits_itself.STA	OK	0x00040237	-	sent=1 com=0 posted=0 slow_part=own_and_other waited=yes
+q1440.wait.IMediaControl_GetState_900.filter_waits_itself.MTA	OK	0x00040237	-	sent=1 posted=0 slow_part=own_and_other waited=yes
+q1440.wait.IMediaControl_StopWhenReady.slow_filter.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=own waited=yes
+q1440.wait.IMediaControl_StopWhenReady.slow_filter.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=own waited=yes
+q1440.wait.end	INFO	-	-	starts=17

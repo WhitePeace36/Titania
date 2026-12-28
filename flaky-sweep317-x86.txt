@@ -1,0 +1,2 @@
+q1440.winhttp.WinHttpOpen.bypass_[127.0.0.1]
+q1440.winhttp.WinHttpOpen.bypass_[localhost]

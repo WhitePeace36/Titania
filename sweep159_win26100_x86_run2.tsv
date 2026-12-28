@@ -1,0 +1,7 @@
+#oracle v2 suite=q1440reg3 ptr=4 groups=1
+q1440.whole.reg_export_HKLM	OK	9998	kept	(exit code) STOPPED output_bytes=0 end_of_output=[] file=none; in the file: SOFTWARE=-1 SYSTEM=-1 HARDWARE=-1 SAM=-1 SAM\SAM=-1 SECURITY=-1
+q1440.whole.reg_export_HKLM_SOFTWARE	OK	0	kept	(exit code) output_bytes=few end_of_output=[The operation completed successfully.|] file=large; in the file: SOFTWARE=1 SYSTEM=0 HARDWARE=0 SAM=0 SAM\SAM=0 SECURITY=0
+q1440.whole.reg_query_HKLM_s	TIMEOUT	-	-	-
+q1440.whole.regedit_e_whole	TIMEOUT	-	-	-
+q1440.whole.regedit_e_HKLM	TIMEOUT	-	-	-
+q1440.whole.end	TIMEOUT	-	-	the group's time is over

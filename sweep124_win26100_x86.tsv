@@ -1,0 +1,134 @@
+#oracle v2 suite=s124 ptr=4 groups=13
+q1440.csr_crt1.S124-CSR-01.snprintf_narrow	OK	1	0	mcnt=5 mex=5/111/170/34 mtr=-1/108/170/34 ustd=5/0/7 uleg=5/170/-1/170 udef=-2/0
+q1440.csr_crt1.S124-CSR-02.snwprintf_wide	OK	1	0	wcnt=5 wex=5/111/21845/34 wtr=-1/108/21845/34 wc=-1/111 ustd=5/0 udef=-2/0/-1
+q1440.csr_crt1.S124-CSR-03.printf_specifiers	OK	1	0	m_ok=1 plen=8 pup=1 mw=W|A|L|H uw0=A|W uw4=W|A altp=0000001A
+q1440.csr_crt1.S124-CSR-04.strtod_wcstod	OK	1	0	uinf=1/6 unan=7FFFFFFFFFFFFFFF/FFF8000000000000/7FF8000000000001 uhex=24/16/1 ud=1.5/3 ue=1.5/3 ovf=1/34 udf=1/34 nab=3 minf=0 mhex=1 md=150.0/5
+q1440.csr_crt1.S124-CSR-05.strtoi64_wcstoui64	OK	1	0	mb0=8/0/1/16 m0x=0/0 u0x=0/0 b36=35/1295 sovf=1/1 uneg=1/18446744073709551615/7 badb=22/22 keep=7/7
+q1440.csr_crt1.S124-CSR-06.splitpath_s	OK	1	0	full=0/C:/\dir/sub\/file.tar/.gz dot=0/-/.gitignore part=0 mm=22/22/0 ovf=34/1/34
+q1440.csr_crt1.S124-CSR-07.makepath_s	OK	1	0	n1=0/1 n2=0/1 ex3=0/1 ov2=34/1 ov5=34/1 ovl=34/0
+q1440.csr_crt1.S124-CSR-08.access_wstat64	OK	1	0	mdir=0/0 udir=0/0/1 mdir_sl=0/0 udir_sl=0/0 f_sl=-1/-1 croot=0/0/2 cd=-1/-1 nul=0/0x81B6 acc=0/-1/-1/0/0/-1
+q1440.csr_crt1.end	INFO	-	-	starts=1
+q1440.csr_crt2.S124-CSR-09.osfhandle	OK	1	0	invh=-1/9/-1/9/-1/9 invfd=-1/9/-1/9/-1/9 eq=1 wlen=3 closed=-1/9
+q1440.csr_crt2.S124-CSR-10.putenv_wputenv_s	OK	1	0	set=0/1/1 rem=0/1/1 rem_miss=0 noeq=-1/22 emp=-1/22 name_eq=0/1
+q1440.csr_crt2.S124-CSR-11.set_get_errno	OK	1	0	rt=0/0/1234 null_g=22/1234 neg=0/-5 dos=0/0/5678/22/-5
+q1440.csr_crt2.S124-CSR-12.qsort_s_bsearch_s	OK	1	0	qs=1/1 bs_idx=2 q0=0/22 b_zsz=22 b_nk=0 b_nb=0
+q1440.csr_crt2.S124-CSR-13.gmtime64_mkgmtime64	OK	1	0	m1=0/69/23/4 cut=0/22/1 max=0/22/0/22 lt=22/0 mk=0/-1/0/-1/32535215999
+q1440.csr_crt2.S124-CSR-14.setlocale	OK	1	0	init=C u_utf8=1/1 u_utf8d=1 u_65001=1 u_cutf8=0/- u_posix=0 u_bad=0/7 u_cat=0/22 m_utf8=0/0
+q1440.csr_crt2.S124-CSR-15.gmtime32_mkgmtime32	OK	1	0	g_m1=0/70/1/0/0/-1 g_43200=0/-12 g_43201=22/1 g_max=0/138 mk=0/2147483647/-1/2678400
+q1440.csr_crt2.S124-CSR-16.getenv_s_dupenv_s	OK	1	0	sz=0/6 sm=34/6/1 ok=0/6/1 miss=0/0 mm=22/22 dup=0/6/1/0/1
+q1440.csr_crt2.end	INFO	-	-	starts=1
+q1440.csr_sec1.S124-CSR-17.dpapi_roundtrip	OK	1	0	p1=1/0/1 u1=1/0/1/1 nd=1/0/1 lm=1
+q1440.csr_sec1.S124-CSR-18.dpapi_errors_entropy	OK	1	0	emp=1/1/0/1 np=0/87 ent=0/13/0/13/1 tam=0/13 garb=0/87 z=0/87
+q1440.csr_sec1.S124-CSR-19.crypt_protect_memory	OK	1	0	b16=1/1/1/1 sc=1/1 b8=1/kept badn=0/87/0/87/0/87 badf=0/87/1/kept
+q1440.csr_sec1.S124-CSR-20.enum_sec_pkgs	OK	1	0	st=00000000 cnt_ok=1 v1=1 has=1/1/1/1 f1=00000000 fn=00000000 nc=C0000005
+q1440.csr_sec1.S124-CSR-21.query_sec_pkg_info	OK	1	0	neg=00000000/9 ntlm=00000000/10 sch=00000000/14 muspp=00000000/14 lo=00000000 miss=80090305 null=80090305 a=00000000
+q1440.csr_sec1.S124-CSR-22.get_user_name	CRASH:C0000005	-	-	-
+q1440.csr_sec1.S124-CSR-23.get_user_name_ex	CRASH:C0000005	-	-	-
+q1440.csr_sec1.end	INFO	-	-	starts=3
+q1440.csr_sec2.S124-CSR-24.lookup_account_sid	OK	1	0	ev0=0/122/9/1 ev=1/1/1/8/0/5 sys=1/1/1/5 adm=1/1/1/4 unm=0/1332 nu=0/EXC/1 nn=0/EXC/1
+q1440.csr_sec2.S124-CSR-25.lookup_account_name	OK	1	0	q=0/122/12/1/1 ev=1/1/64/0/5 sys=1/0 adm=1/4 miss=0/1332 nu=0/EXC/1
+q1440.csr_sec2.S124-CSR-26.sid_string_aliases	OK	1	0	s0=1/S-1-0/0 shi=1/S-1-0x100000002-5 al=1/1/1/1/1 bad=0/1337/87/87/87
+q1440.csr_sec2.S124-CSR-27.sddl_roundtrip	OK	1	0	d1=1/0/D:(A;;GA;;;WD)/15 d2=1/D:P(A;OICI;GXGR;;;AU)/22 nac=1/1/1 lo=0/87 emp=1/0/20 rev=1305 bad=87/87
+q1440.csr_sec2.S124-CSR-28.credman	OK	1	0	w=1/0 r=1/1/1 en=1/0 allf=0/1004 d=1/0/1168/0/1168
+q1440.csr_sec2.S124-CSR-29.lookup_edge_cases	OK	1	0	emp=1/kept/3/1 nul=1/kept sys=1/1/997 bsid=0/87
+q1440.csr_sec2.end	INFO	-	-	starts=1
+q1440.csr_psapi_pdh.S124-CSR-30.tlhelp32_process	OK	1	0	f0=1/kept dz=0/24 dsm=0/24 dbig=0/24 walk=1/18 ih=0/6
+q1440.csr_psapi_pdh.S124-CSR-31.tlhelp32_mod_thread	OK	1	0	sm=1/1/1/18 wr=0/18 m32=1/kept/0/18 th=0/24/1/18
+q1440.csr_psapi_pdh.S124-CSR-32.enum_process_modules	OK	1	0	e0=1/1/1 e1=1/1/1 f0=1/1 f1=1/1 f2=1/1 f3=1/1 f10=1/kept badp=0/6
+q1440.csr_psapi_pdh.S124-CSR-33.get_module_info	OK	1	0	k32=1/1/1 hnull=1/kept/0 sm=0/122 big=1 bm=0/6 bp_sm=0/122
+q1440.csr_psapi_pdh.S124-CSR-34.get_module_base_name	OK	1	0	full=12/1/kept tr4=4/1/kept l1=1/0/kept l0=0/kept/0/6 hnull=1 a4=4/1/kept
+q1440.csr_psapi_pdh.S124-CSR-35.get_module_filename_ex	OK	1	0	full=1/kept tr5=5/1/kept l1=1/1/kept l0=0/122/0/122 bm=0/6 a=5/1/kept/1/1
+q1440.csr_psapi_pdh.S124-CSR-36.get_mapped_filename	OK	1	0	full=1/1/0 tr8=8/1/122 l0=0/122 anon=0/59 unmap=0/59
+q1440.csr_psapi_pdh.S124-CSR-37.get_process_memory_info	OK	1	0	pmc=1/1/1 ex=1/1/1 mid=1/kept/4 sm=0/122 big=1/56 nul=0/87
+q1440.csr_psapi_pdh.S124-CSR-38.pdh_open_close	OK	1	0	q1=00000000/1 q2=C0000BBD/0 no=C0000BBD log=C0000BD1 c1=00000000/C0000BBC c2=FFFFFFFF cn=C0000BBC cb=C0000BBC
+q1440.csr_psapi_pdh.S124-CSR-39.pdh_validate_path	OK	1	0	mem=00000000 cpu=00000000 syn=C0000BC0 emp=C0000BBD nul=C0000BBD nobj=C0000BB8 nctr=C0000BB9 inst=800007D1 ex=00000000
+q1440.csr_psapi_pdh.S124-CSR-40.pdh_make_counter_path	OK	1	0	q0=800007D2/24 min=00000000/1 mach=00000000/1 idx0=1/1 par=00000000/1 pno=00000000/\Thread\ID Thread err=C0000BBD/00000000
+q1440.csr_psapi_pdh.S124-CSR-41.pdh_parse_counter_path	OK	1	0	q0=800007D2/1 q1=C0000BBD/0 p1=00000000/1/1/1/FFFFFFFF p2=00000000/1/3 err=C0000BC4/C0000BBD/00000000
+q1440.csr_psapi_pdh.end	INFO	-	-	starts=1
+q1440.csr_rpc_dns.S124-CSR-42.uuid_from_string	OK	1	0	lo=0/1 up=0/1 nul=0/1 emp=1705 br=1705 sp=1705 hy=1705 an=0
+q1440.csr_rpc_dns.S124-CSR-43.uuid_to_string_free	CRASH:C0000005	-	-	-
+q1440.csr_rpc_dns.S124-CSR-44.uuid_ops	CRASH:C0000005	-	-	-
+q1440.csr_rpc_dns.S124-CSR-45.uuid_create_v4_v1	OK	1	0	v4=0/0/4/2/1 v1=1/1/1/2/1/1
+q1440.csr_rpc_dns.S124-CSR-46.rpc_binding_compose	OK	1	0	full=0/1 nil=0/1 alln=0/: bad=1705 outn=0/1705
+q1440.csr_rpc_dns.S124-CSR-47.rpc_binding_parse	OK	1	0	p1=0/1 p2=0/1/1 err=1700/1706/1705 nul=87/1700
+q1440.csr_rpc_dns.S124-CSR-48.rpc_exception_filter	OK	1	0	av=0 so=0 bp=0 ill=0 gs=0 rpc=1 div0=1 cpp=1
+q1440.csr_rpc_dns.S124-CSR-49.dns_validate_name_basic	OK	1	0	dom=0/0/0/123/123/9556/9560/123/123 hl=0/123/0/9556/0/0 hf=0/0/9556
+q1440.csr_rpc_dns.S124-CSR-50.dns_validate_lengths_srv_wc	OK	1	0	len=0/123/0/123/123/123 srv=0/123/9556/9560 wc=0/9560/123 cmp=1/1/0
+q1440.csr_rpc_dns.end	INFO	-	-	starts=3
+q1440.csr_cab_lz_svc.S124-CSR-51.cabinet_fdi_errors	CRASH:C0000005	-	-	-
+q1440.csr_cab_lz_svc.S124-CSR-52.cabinet_fci_fdi_roundtrip	OK	1	0	fci=1/1/0/2/1/1 is=1/2/2/0 cp=1/1/1
+q1440.csr_cab_lz_svc.S124-CSR-53.lz32_plain_seek	OK	1	0	ex=0 op=1 rd=4/1/8/2/1 past=50/0 neg=-1 miss=-1/2
+q1440.csr_cab_lz_svc.S124-CSR-54.lz32_szdd_expanded_name	OK	1	0	fb=1/5/1 gw=0/foo.txT/0/0/0 ga=1/1/-7
+q1440.csr_cab_lz_svc.S124-CSR-55.scm_open_close	OK	1	0	s1=1/1/0/6 s2=1 edb=0/123 sf=0/1065 bg=0/123 cn=0/6
+q1440.csr_cab_lz_svc.S124-CSR-56.open_service	OK	1	0	miss=0/1060 emp=0/123 sl=123/123 nh=0/6 ev=1 svch=0/6 eva=1
+q1440.csr_cab_lz_svc.S124-CSR-57.query_service_status_ex	OK	1	0	q1=1/1/1 badh=6/6 noacc=5 lvl=124 sm=122/36 nh0=0/122 ex=1/36/0
+q1440.csr_cab_lz_svc.S124-CSR-58.query_service_config_names	OK	1	0	cfg0=0/122/1 cfg=1/1/1 dn0=0/122/1 dn=1/1 kn=1/1 miss=0/1060
+q1440.csr_cab_lz_svc.S124-CSR-59.register_event_source	OK	1	0	r1=1/1/0/6 r2=1/1 es=0/87 ns=0/87 dn=0/6 a=1/1
+q1440.csr_cab_lz_svc.S124-CSR-60.eventlog_readonly	OK	1	0	op=1 rec=1/1 badh=6/6 rpt=0/87/0/6 cl=1/0/6
+q1440.csr_cab_lz_svc.end	INFO	-	-	starts=2
+q1440.ghd_dxgi_d3d11a.S124-GHD-01.dxgi_enum_warp	OK	1	0	a0=00000000 a99=887A0002 an=887A0001 cur=1 warp=00000000/1/1
+q1440.ghd_dxgi_d3d11a.S124-GHD-02.dxgi_tearing_mwa	OK	1	0	tear=00000000/1 ts=887A0001 tb=887A0001 tn=C0000005 mwa=00000000/00000000/0 mn=00000000 mf=887A0001
+q1440.ghd_dxgi_d3d11a.S124-GHD-03.d3d11_create_matrix	OK	1	0	asc=00000000/9100 desc=00000000/B000 null=80070057/0 n1=80070057 z0=887A0004 sdk=80070057 st=00000000/1
+q1440.ghd_dxgi_d3d11a.S124-GHD-04.d3d11_format_support	CRASH:C0000005	-	-	-
+q1440.ghd_dxgi_d3d11a.S124-GHD-05.d3d11_msaa_features	OK	1	0	ms=00000000/1,00000000/1,80004005/0,00000000/1,80070057 fs=00000000/80070057/C0000005/80070057/00000000
+q1440.ghd_dxgi_d3d11a.S124-GHD-06.d3d11_create_buffer	OK	1	0	nd=80070057 w0=80070057 cb=80070057/00000000 imm=80070057 stgb=80070057 dyn0=80070057 probe=00000001
+q1440.ghd_dxgi_d3d11a.S124-GHD-07.d3d11_create_tex2d	OK	1	0	nd=80070057 ok=00000000/5 probe=00000001 w0=80070057 a0=80070057 s0=80070057 bc5=80070057 stgb=80070057
+q1440.ghd_dxgi_d3d11a.S124-GHD-08.d3d11_map_unmap	OK	1	0	def=80070057 stg=80070057/00000000/00000000/1 dyn=80070057/00000000 nullms=80070057
+q1440.ghd_dxgi_d3d11a.end	INFO	-	-	starts=2
+q1440.ghd_d3d11b_d3d9.S124-GHD-09.d3d11_state_dedup	OK	1	0	null=80070057/80070057/80070057/80070057 probe=00000001/00000001/00000001/00000001 dedup=1/1/1/1
+q1440.ghd_d3d11b_d3d9.S124-GHD-10.d3d11_deferred_context	OK	1	0	imm=1/0 dc=00000000/1/00000000 cf=80070057 immfin=887A0001 stdc=887A0001
+q1440.ghd_d3d11b_d3d9.S124-GHD-11.d3d11_dxgi_latency_priority	OK	1	0	d1=00000000 x1=00000000 lat=00000000/00000000/2/00000000/887A0001 pri=00000000/0/80070057/80070057
+q1440.ghd_d3d11b_d3d9.S124-GHD-12.d3d11_copy_roundtrip	OK	1	0	buf=1 tex=1
+q1440.ghd_d3d11b_d3d9.S124-GHD-13.d3d11_views	OK	1	0	rn=80070057 srv=00000000/1 probe=00000001 rtvb=80070057 uavb=80070057
+q1440.ghd_d3d11b_d3d9.S124-GHD-14.d3d11_private_data	OK	1	0	miss=887A0002 set=00000000 q=00000000/8 sm=887A0003/8 ok=00000000/8/1 del=00000000/887A0002
+q1440.ghd_d3d11b_d3d9.S124-GHD-15.d3d9_nullref_vb_surf	CRASH:C0000005	-	-	-
+q1440.ghd_d3d11b_d3d9.S124-GHD-16.d3d9_caps_rs	CRASH:C0000005	-	-	-
+q1440.ghd_d3d11b_d3d9.end	INFO	-	-	starts=3
+q1440.ghd_hid_raw.S124-GHD-17.hidp_invalid_pp	OK	1	0	null=C0110001 mag=C0110001 csz=00110000 nn=C0110001 ver=00110000/2
+q1440.ghd_hid_raw.S124-GHD-18.hidp_caps_lcn_bv	OK	1	0	caps=00110000/1/5/8/1/2/10/1 lcn=C0110007/1,00110000/1 bc=00110000/1/1/8/1 vc1=C0110007/2 vc2=00110000/2
+q1440.ghd_hid_raw.S124-GHD-19.hidp_specific_caps	OK	1	0	bok=00110000/1 bmiss=C0110004/0 vhat=00110000/1 badt=C0110002 feat=C0110004
+q1440.ghd_hid_raw.S124-GHD-20.hidp_max_lengths	CRASH:C0000005	-	-	-
+q1440.ghd_hid_raw.S124-GHD-21.hidp_usages_rep_id	OK	1	0	set=00110000/3 g1=C0110007/3 g8=00110000/3/1 ex=00110000/3 id2=C011000A id0=00110000 un=00110000/C011000F
+q1440.ghd_hid_raw.S124-GHD-22.hidp_scaled_hat_null	OK	1	0	axis=00110000/FF00,00110000/-8 hat3=00110000/90 hat0=80110001/0 hat15=80110001 blen=C0110003 bt0=C0110002
+q1440.ghd_hid_raw.S124-GHD-23.hidp_init_set_get_data	OK	1	0	init=00110000/1 noid=C0110010 sd0=C0110010 sd=C011000A/0 gd1=00110000/0 gd=00110000/0/0
+q1440.ghd_hid_raw.S124-GHD-24.hidp_usage_list_diff	OK	1	0	d1=00110000/1,3,0/4,0 d2=00110000/1,0/2,0 z0=00110000
+q1440.ghd_hid_raw.S124-GHD-25.hidp_i8042_scancodes	OK	1	0	a=00110000/1E,00110000/9E sh=00110000/0/2A pause=00110000/3/0 unk=C0110009
+q1440.ghd_hid_raw.S124-GHD-26.rawinput_device_list	OK	1	0	nn=-1/998 sz=-1/87 both=-1/87 q=0/1 sm=-1/122/1 full=1
+q1440.ghd_hid_raw.S124-GHD-27.rawinput_device_info	OK	1	0	bh=-1/6 ns=-1/998 bc=-1/87 dn=0/-1/122/1/0 di0=32/kept di4=32/kept diok=32/1
+q1440.ghd_hid_raw.S124-GHD-28.rawinput_data_buf_reg	OK	1	0	data=-1/87,-1/6 buf=0/0,-1/87,-1/87 reg=-1/87,-1/998,0/kept def=0/-1
+q1440.ghd_hid_raw.end	INFO	-	-	starts=2
+q1440.ghd_odbc.S124-GHD-29.odbc_alloc_handle	OK	1	0	in=-2 no=-1 t=-2/-1/HY092 dbc0=-1/HY010/1 std=0/0
+q1440.ghd_odbc.S124-GHD-30.odbc_env_attr	OK	1	0	g0=-1/99/-1/HY010 cp0=-1/HY011 badv=-1/HY024 v3=0/0/3/-1 v380=0 nts0=-1/HYC00 bada=-1/HY092 gp=0/0
+q1440.ghd_odbc.S124-GHD-31.odbc_free_order	OK	1	0	fe1=-1/HY010 svopen=-1/HY010 fd=0 svaft=0/- fe2=0 fnull=-2
+q1440.ghd_odbc.S124-GHD-32.odbc_connect_attr	OK	1	0	st=-1/08003 ds=-1/08003 to=0/0/15 ac=0/1 dead=0/- cat=0/1/12,0/12/1 unk=0/-
+q1440.ghd_odbc.S124-GHD-33.odbc_diag_rec_pop	OK	1	0	r0=-1 r2=100 neg=-1 null=0/1 sm=1/1/1 rep=0/0 pop=0/0
+q1440.ghd_odbc.S124-GHD-34.odbc_diag_field	OK	1	0	num=0/1 retc=0/-1 rowenv=-1 ssw=0/10/HY010 ssa=0/5/HY010 org=0/1 bad=-1
+q1440.ghd_odbc.S124-GHD-35.odbc_datasources	OK	1	0	pre=-1/HY010 dir=-1/HY103 neg=-1/HY090 ok=1 dira=-1/HY103
+q1440.ghd_odbc.S124-GHD-36.odbc_drivers	OK	1	0	pre=-1/HY010 dir=-1/HY103 q=0/1/1/- sm=1/01004 ok=0/1/1
+q1440.ghd_odbc.S124-GHD-37.odbc_legacy_v2	OK	1	0	ae=0 gv=0/2 ac=0 dc=-1/08003 free=0/0
+q1440.ghd_odbc.S124-GHD-38.odbc_connect_validdsn	OK	1	0	conn=-1/IM002 dconn=-1/IM002 valid=1/0/0/0/0
+q1440.ghd_odbc.end	INFO	-	-	starts=1
+q1440.ghd_ui_shell.S124-GHD-39.imm_open_conv	OK	1	0	op42=1/42 op0=1/0 opn=0/kept sn=0/6 conv=1/1/1/1/1 scn=0/6
+q1440.ghd_ui_shell.S124-GHD-40.imm_comp_notify_wnd	OK	1	0	gcs=0/-2/0 notify=1/1/0 imew=1/1/1 ace=1/0
+q1440.ghd_ui_shell.S124-GHD-41.uxtheme_open_dpi_close	OK	1	0	at=1 nbtn=1/00000000/80070006 cl=80070006/80070006 nullc=1/2147500035 miss=1/2147943568 dpi=1/1/0 swt=00000000/1
+q1440.ghd_ui_shell.S124-GHD-42.uxtheme_part_color	OK	1	0	part=1/0/0/0 clr=00000000/80004003/80070006/80070490 sysc=1
+q1440.ghd_ui_shell.S124-GHD-43.dwm_window_attr	OK	1	0	d20=00000000/00000000/1 c33=00000000/00000000/2/80070057 clk=00000000/00000000/1 bad=80070057/80070057/80070057/80070057/80070057 ch9=80070006
+q1440.ghd_ui_shell.S124-GHD-44.dwm_extend_timing_color	CRASH:C0000005	-	-	-
+q1440.ghd_ui_shell.S124-GHD-45.shcore_process_dpi	CRASH:C0000005	-	-	-
+q1440.ghd_ui_shell.S124-GHD-46.shcore_monitor_dpi	CRASH:C0000005	-	-	-
+q1440.ghd_ui_shell.S124-GHD-47.comdlg_get_file_title	OK	1	0	w=16/16/16/1/0/1 bad=0/0/0/-10/-10 a=16/0/0
+q1440.ghd_ui_shell.S124-GHD-48.comdlg_structsize_errors	OK	1	0	save=0/1 clr=0/1 prn=0/1 ps=0/1 find=1/1 nohi=0/2
+q1440.ghd_ui_shell.end	INFO	-	-	starts=4
+q1440.ghd_sys_drv.S124-GHD-49.userenv_env_block	CRASH:C0000005	-	-	-
+q1440.ghd_sys_drv.S124-GHD-50.userenv_profile_dir	OK	1	0	w=0/122,0/122/1,1/1 a0=0/87/0 a3=0/122/21 err=0/6,0/87 all=0/122/1
+q1440.ghd_sys_drv.S124-GHD-51.userenv_expand_appcontainer	CRASH:C0000005	-	-	-
+q1440.ghd_sys_drv.S124-GHD-52.winspool_default_printer	OK	1	0	wn=0/87 an=0/87 w0=0/122/1 w1=0/122/1 wf=1/1 a=1
+q1440.ghd_sys_drv.S124-GHD-53.winspool_enum_printers	OK	1	0	l99=0/124 l3=0/124 nn=0/87 nr=0/87 nb=0/1784 l4=0/122/1/1 la99=0/124
+q1440.ghd_sys_drv.S124-GHD-54.winspool_open_get_printer	OK	1	0	miss=0/1801 nh=0/87 cl=0/6,0/6 gp=0/124,0/87,0/122,1/1
+q1440.ghd_sys_drv.S124-GHD-55.wts_query_session	OK	1	0	id=1/4/1 sz=4/2/1/216/144 b99=1/99999,0/7022 err=0/87,0/1784,0/1784 fnull=kept
+q1440.ghd_sys_drv.S124-GHD-56.wts_enum_sessions	OK	1	0	ok=1/0 res=0/87 ver=0/87 np=0/1784 fx=0/87,0
+q1440.ghd_sys_drv.S124-GHD-57.powrprof_scheme_role	CRASH:C0000005	-	-	-
+q1440.ghd_sys_drv.S124-GHD-58.powrprof_nt_power_info	OK	1	0	l4=00000000/C0000023/C000000D/C000000D l11=C0000023/C000000D/00000000/1 l5=00000000/C0000023 l12=00000000/C0000023 l16=00000000/C0000023 l999=C000000D
+q1440.ghd_sys_drv.S124-GHD-59.mscms_color_dir_srgb	OK	1	0	w=0/122,0/122/1,1/1 wn=0/87 wm=0/123 a=0/122/1/1 srgb=0/122/1 sbad=0/2
+q1440.ghd_sys_drv.S124-GHD-60.mscms_open_icc_profile	CRASH:C0000005	-	-	-
+q1440.ghd_sys_drv.end	INFO	-	-	starts=5

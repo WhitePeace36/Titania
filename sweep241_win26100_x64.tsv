@@ -1,0 +1,1473 @@
+#oracle v2 suite=q1440crtn ptr=8 groups=6
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.C3A978.%ls	OK	1	kept	setlocale=ok n=3 errno=0 units:FFC3 0078 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.C3A978.%lc	OK	1	kept	setlocale=ok n=2 errno=0 units:FFC3 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.C3A978.%l[	OK	1	kept	setlocale=ok n=3 errno=0 units:FFC3 0078 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.C3A978.%2ls	OK	1	kept	setlocale=ok n=3 errno=0 units:FFC3 0078 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.E282AC78.%ls	OK	1	kept	setlocale=ok n=4 errno=42 units:FFE2 FFAC 0078 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.E282AC78.%lc	OK	1	kept	setlocale=ok n=2 errno=42 units:FFE2 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.E282AC78.%l[	OK	1	kept	setlocale=ok n=4 errno=42 units:FFE2 FFAC 0078 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.E282AC78.%2ls	OK	1	kept	setlocale=ok n=3 errno=42 units:FFE2 FFAC 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.F09F988078.%ls	OK	1	kept	setlocale=ok n=5 errno=42 units:FFF0 FF98 FF80 0078 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.F09F988078.%lc	OK	1	kept	setlocale=ok n=2 errno=42 units:FFF0 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.F09F988078.%l[	OK	1	kept	setlocale=ok n=5 errno=42 units:FFF0 FF98 FF80 0078 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.F09F988078.%2ls	OK	1	kept	setlocale=ok n=3 errno=42 units:FFF0 FF98 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.C32078.%ls	OK	1	kept	setlocale=ok n=3 errno=42 units:FFC3 0078 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.C32078.%lc	OK	1	kept	setlocale=ok n=2 errno=42 units:FFC3 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.C32078.%l[	OK	1	kept	setlocale=ok n=3 errno=42 units:FFC3 0078 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.C32078.%2ls	OK	1	kept	setlocale=ok n=3 errno=42 units:FFC3 0078 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.C3.%ls	OK	1	kept	setlocale=ok n=1 errno=42 units:FFC3 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.C3.%lc	OK	1	kept	setlocale=ok n=1 errno=42 units:FFC3 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.C3.%l[	OK	1	kept	setlocale=ok n=1 errno=42 units:FFC3 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.C3.%2ls	OK	1	kept	setlocale=ok n=1 errno=42 units:FFC3 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.FF78.%ls	OK	1	kept	setlocale=ok n=2 errno=42 units:FFFF 0078 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.FF78.%lc	OK	1	kept	setlocale=ok n=1 errno=42 units:FFFF 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.FF78.%l[	OK	1	kept	setlocale=ok n=2 errno=42 units:FFFF 0078 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.FF78.%2ls	OK	1	kept	setlocale=ok n=2 errno=42 units:FFFF 0078 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.EDA08078.%ls	OK	1	kept	setlocale=ok n=4 errno=42 units:FFED FF80 0078 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.EDA08078.%lc	OK	1	kept	setlocale=ok n=2 errno=42 units:FFED 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.EDA08078.%l[	OK	1	kept	setlocale=ok n=4 errno=42 units:FFED FF80 0078 0000 
+q1440.conv.sscanf.ucrtbase.ar-EG.UTF-8.EDA08078.%2ls	OK	1	kept	setlocale=ok n=3 errno=42 units:FFED FF80 0000 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.834178.%ls	OK	1	kept	setlocale=ok n=3 errno=0 units:FF83 0078 0000 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.834178.%lc	OK	1	kept	setlocale=ok n=2 errno=0 units:FF83 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.834178.%l[	OK	1	kept	setlocale=ok n=3 errno=0 units:FF83 0078 0000 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.834178.%2ls	OK	1	kept	setlocale=ok n=3 errno=0 units:FF83 0078 0000 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.B178.%ls	OK	1	kept	setlocale=ok n=2 errno=0 units:FFB1 0078 0000 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.B178.%lc	OK	1	kept	setlocale=ok n=1 errno=0 units:FFB1 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.B178.%l[	OK	1	kept	setlocale=ok n=2 errno=0 units:FFB1 0078 0000 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.B178.%2ls	OK	1	kept	setlocale=ok n=2 errno=0 units:FFB1 0078 0000 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.832078.%ls	OK	1	kept	setlocale=ok n=3 errno=0 units:FF83 0078 0000 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.832078.%lc	OK	1	kept	setlocale=ok n=2 errno=0 units:FF83 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.832078.%l[	OK	1	kept	setlocale=ok n=3 errno=0 units:FF83 0078 0000 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.832078.%2ls	OK	1	kept	setlocale=ok n=3 errno=0 units:FF83 0078 0000 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.83.%ls	OK	1	kept	setlocale=ok n=1 errno=0 units:FF83 0000 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.83.%lc	OK	1	kept	setlocale=ok n=1 errno=0 units:FF83 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.83.%l[	OK	1	kept	setlocale=ok n=1 errno=0 units:FF83 0000 
+q1440.conv.sscanf.ucrtbase.Japanese_Japan.932.83.%2ls	OK	1	kept	setlocale=ok n=1 errno=0 units:FF83 0000 
+q1440.conv.sscanf.ucrtbase.C.C3A978.%ls	OK	1	kept	setlocale=ok n=3 errno=0 units:FFC3 FFA9 0078 0000 
+q1440.conv.sscanf.ucrtbase.C.C3A978.%lc	OK	1	kept	setlocale=ok n=1 errno=0 units:FFC3 
+q1440.conv.sscanf.ucrtbase.C.C3A978.%l[	OK	1	kept	setlocale=ok n=3 errno=0 units:FFC3 FFA9 0078 0000 
+q1440.conv.sscanf.ucrtbase.C.C3A978.%2ls	OK	1	kept	setlocale=ok n=2 errno=0 units:FFC3 FFA9 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.C3A978.%ls	OK	1	kept	setlocale=NULL n=3 errno=0 units:00C3 00A9 0078 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.C3A978.%lc	OK	1	kept	setlocale=NULL n=1 errno=0 units:00C3 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.C3A978.%l[	OK	1	kept	setlocale=NULL n=3 errno=0 units:00C3 00A9 0078 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.C3A978.%2ls	OK	1	kept	setlocale=NULL n=2 errno=0 units:00C3 00A9 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.E282AC78.%ls	OK	1	kept	setlocale=NULL n=4 errno=0 units:00E2 0082 00AC 0078 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.E282AC78.%lc	OK	1	kept	setlocale=NULL n=1 errno=0 units:00E2 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.E282AC78.%l[	OK	1	kept	setlocale=NULL n=4 errno=0 units:00E2 0082 00AC 0078 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.E282AC78.%2ls	OK	1	kept	setlocale=NULL n=2 errno=0 units:00E2 0082 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.F09F988078.%ls	OK	1	kept	setlocale=NULL n=5 errno=0 units:00F0 009F 0098 0080 0078 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.F09F988078.%lc	OK	1	kept	setlocale=NULL n=1 errno=0 units:00F0 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.F09F988078.%l[	OK	1	kept	setlocale=NULL n=5 errno=0 units:00F0 009F 0098 0080 0078 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.F09F988078.%2ls	OK	1	kept	setlocale=NULL n=2 errno=0 units:00F0 009F 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.C32078.%ls	OK	1	kept	setlocale=NULL n=1 errno=0 units:00C3 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.C32078.%lc	OK	1	kept	setlocale=NULL n=1 errno=0 units:00C3 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.C32078.%l[	OK	1	kept	setlocale=NULL n=3 errno=0 units:00C3 0020 0078 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.C32078.%2ls	OK	1	kept	setlocale=NULL n=1 errno=0 units:00C3 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.C3.%ls	OK	1	kept	setlocale=NULL n=1 errno=0 units:00C3 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.C3.%lc	OK	1	kept	setlocale=NULL n=1 errno=0 units:00C3 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.C3.%l[	OK	1	kept	setlocale=NULL n=1 errno=0 units:00C3 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.C3.%2ls	OK	1	kept	setlocale=NULL n=1 errno=0 units:00C3 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.FF78.%ls	OK	1	kept	setlocale=NULL n=2 errno=0 units:00FF 0078 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.FF78.%lc	OK	1	kept	setlocale=NULL n=1 errno=0 units:00FF 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.FF78.%l[	OK	1	kept	setlocale=NULL n=2 errno=0 units:00FF 0078 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.FF78.%2ls	OK	1	kept	setlocale=NULL n=2 errno=0 units:00FF 0078 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.EDA08078.%ls	OK	1	kept	setlocale=NULL n=4 errno=0 units:00ED 00A0 0080 0078 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.EDA08078.%lc	OK	1	kept	setlocale=NULL n=1 errno=0 units:00ED 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.EDA08078.%l[	OK	1	kept	setlocale=NULL n=4 errno=0 units:00ED 00A0 0080 0078 0000 
+q1440.conv.sscanf.msvcrt.ar-EG.UTF-8.EDA08078.%2ls	OK	1	kept	setlocale=NULL n=2 errno=0 units:00ED 00A0 0000 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.834178.%ls	OK	1	kept	setlocale=ok n=3 errno=0 units:30A2 0078 0000 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.834178.%lc	OK	1	kept	setlocale=ok n=2 errno=0 units:30A2 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.834178.%l[	OK	1	kept	setlocale=ok n=3 errno=0 units:30A2 0078 0000 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.834178.%2ls	OK	1	kept	setlocale=ok n=3 errno=0 units:30A2 0078 0000 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.B178.%ls	OK	1	kept	setlocale=ok n=2 errno=0 units:FF71 0078 0000 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.B178.%lc	OK	1	kept	setlocale=ok n=1 errno=0 units:FF71 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.B178.%l[	OK	1	kept	setlocale=ok n=2 errno=0 units:FF71 0078 0000 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.B178.%2ls	OK	1	kept	setlocale=ok n=2 errno=0 units:FF71 0078 0000 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.832078.%ls	OK	1	kept	setlocale=ok n=3 errno=0 units:30FB 0078 0000 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.832078.%lc	OK	1	kept	setlocale=ok n=2 errno=0 units:30FB 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.832078.%l[	OK	1	kept	setlocale=ok n=3 errno=0 units:30FB 0078 0000 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.832078.%2ls	OK	1	kept	setlocale=ok n=3 errno=0 units:30FB 0078 0000 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.83.%ls	OK	1	kept	setlocale=ok n=2 errno=0 units:30FB 0000 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.83.%lc	OK	1	kept	setlocale=ok n=2 errno=0 units:30FB 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.83.%l[	OK	1	kept	setlocale=ok n=2 errno=0 units:30FB 0000 
+q1440.conv.sscanf.msvcrt.Japanese_Japan.932.83.%2ls	OK	1	kept	setlocale=ok n=2 errno=0 units:30FB 0000 
+q1440.conv.sscanf.msvcrt.C.C3A978.%ls	OK	1	kept	setlocale=ok n=3 errno=0 units:00C3 00A9 0078 0000 
+q1440.conv.sscanf.msvcrt.C.C3A978.%lc	OK	1	kept	setlocale=ok n=1 errno=0 units:00C3 
+q1440.conv.sscanf.msvcrt.C.C3A978.%l[	OK	1	kept	setlocale=ok n=3 errno=0 units:00C3 00A9 0078 0000 
+q1440.conv.sscanf.msvcrt.C.C3A978.%2ls	OK	1	kept	setlocale=ok n=2 errno=0 units:00C3 00A9 0000 
+q1440.conv.swscanf.ucrtbase.C.a20ACb.%hs	OK	1	kept	n=3 errno=42 bytes:616200000000555555555555
+q1440.conv.swscanf.ucrtbase.C.a20ACb.%hc	OK	1	kept	n=1 errno=0 bytes:615555555555555555555555
+q1440.conv.swscanf.ucrtbase.C.a20ACb.%h[	OK	0	kept	n=-1 errno=0 bytes:555555555555555555555555
+q1440.conv.swscanf.ucrtbase.C.20ACab.%hs	OK	1	kept	n=3 errno=42 bytes:616200000055555555555555
+q1440.conv.swscanf.ucrtbase.C.20ACab.%hc	OK	1	kept	n=1 errno=42 bytes:000000000055555555555555
+q1440.conv.swscanf.ucrtbase.C.20ACab.%h[	OK	0	kept	n=-1 errno=0 bytes:555555555555555555555555
+q1440.conv.swscanf.ucrtbase.C.aE9b.%hs	OK	1	kept	n=3 errno=0 bytes:61E962005555555555555555
+q1440.conv.swscanf.ucrtbase.C.aE9b.%hc	OK	1	kept	n=1 errno=0 bytes:615555555555555555555555
+q1440.conv.swscanf.ucrtbase.C.aE9b.%h[	OK	0	kept	n=-1 errno=0 bytes:555555555555555555555555
+q1440.conv.swscanf.ucrtbase.C.a0100b.%hs	OK	1	kept	n=3 errno=42 bytes:616200000000555555555555
+q1440.conv.swscanf.ucrtbase.C.a0100b.%hc	OK	1	kept	n=1 errno=0 bytes:615555555555555555555555
+q1440.conv.swscanf.ucrtbase.C.a0100b.%h[	OK	0	kept	n=-1 errno=0 bytes:555555555555555555555555
+q1440.conv.swscanf_s_room_8.ucrtbase.C.a20ACb.%hs	OK	1	kept	n=3 errno=42 bytes:616200000000005555555555
+q1440.conv.swscanf_s_room_8.ucrtbase.C.a20ACb.%hc	OK	1	kept	n=1 errno=0 bytes:615555555555555555555555
+q1440.conv.swscanf_s_room_8.ucrtbase.C.a20ACb.%h[	CRASH:C0000409	-	-	-
+q1440.conv.swscanf_s_room_8.ucrtbase.C.20ACab.%hs	OK	1	kept	n=3 errno=42 bytes:616200000000005555555555
+q1440.conv.swscanf_s_room_8.ucrtbase.C.20ACab.%hc	OK	1	kept	n=1 errno=42 bytes:000000000000000055555555
+q1440.conv.swscanf_s_room_8.ucrtbase.C.20ACab.%h[	CRASH:C0000409	-	-	-
+q1440.conv.swscanf_s_room_8.ucrtbase.C.aE9b.%hs	OK	1	kept	n=3 errno=0 bytes:61E962005555555555555555
+q1440.conv.swscanf_s_room_8.ucrtbase.C.aE9b.%hc	OK	1	kept	n=1 errno=0 bytes:615555555555555555555555
+q1440.conv.swscanf_s_room_8.ucrtbase.C.aE9b.%h[	CRASH:C0000409	-	-	-
+q1440.conv.swscanf_s_room_8.ucrtbase.C.a0100b.%hs	OK	1	kept	n=3 errno=42 bytes:616200000000005555555555
+q1440.conv.swscanf_s_room_8.ucrtbase.C.a0100b.%hc	OK	1	kept	n=1 errno=0 bytes:615555555555555555555555
+q1440.conv.swscanf_s_room_8.ucrtbase.C.a0100b.%h[	CRASH:C0000409	-	-	-
+q1440.conv.swscanf.msvcrt.C.a20ACb.%hs	OK	1	kept	n=3 errno=42 bytes:616200000000555555555555
+q1440.conv.swscanf.msvcrt.C.a20ACb.%hc	OK	1	kept	n=1 errno=0 bytes:615555555555555555555555
+q1440.conv.swscanf.msvcrt.C.a20ACb.%h[	OK	1	kept	n=3 errno=42 bytes:616200000000555555555555
+q1440.conv.swscanf.msvcrt.C.20ACab.%hs	OK	1	kept	n=3 errno=42 bytes:616200000055555555555555
+q1440.conv.swscanf.msvcrt.C.20ACab.%hc	OK	0	kept	n=-1 errno=42 bytes:000000000055555555555555
+q1440.conv.swscanf.msvcrt.C.20ACab.%h[	OK	1	kept	n=3 errno=42 bytes:616200000055555555555555
+q1440.conv.swscanf.msvcrt.C.aE9b.%hs	OK	1	kept	n=3 errno=0 bytes:61E962005555555555555555
+q1440.conv.swscanf.msvcrt.C.aE9b.%hc	OK	1	kept	n=1 errno=0 bytes:615555555555555555555555
+q1440.conv.swscanf.msvcrt.C.aE9b.%h[	OK	1	kept	n=3 errno=0 bytes:61E962005555555555555555
+q1440.conv.swscanf.msvcrt.C.a0100b.%hs	OK	1	kept	n=3 errno=42 bytes:616200000000555555555555
+q1440.conv.swscanf.msvcrt.C.a0100b.%hc	OK	1	kept	n=1 errno=0 bytes:615555555555555555555555
+q1440.conv.swscanf.msvcrt.C.a0100b.%h[	OK	1	kept	n=3 errno=42 bytes:616200000000555555555555
+q1440.conv.swscanf_s_room_8.msvcrt.C.a20ACb.%hs	OK	1	kept	n=3 errno=42 bytes:616200555555555555555555
+q1440.conv.swscanf_s_room_8.msvcrt.C.a20ACb.%hc	OK	1	kept	n=1 errno=0 bytes:615555555555555555555555
+q1440.conv.swscanf_s_room_8.msvcrt.C.a20ACb.%h[	OK	1	kept	n=3 errno=42 bytes:616200555555555555555555
+q1440.conv.swscanf_s_room_8.msvcrt.C.20ACab.%hs	OK	1	kept	n=3 errno=42 bytes:616200555555555555555555
+q1440.conv.swscanf_s_room_8.msvcrt.C.20ACab.%hc	OK	0	kept	n=-1 errno=42 bytes:005555555555555555555555
+q1440.conv.swscanf_s_room_8.msvcrt.C.20ACab.%h[	OK	1	kept	n=3 errno=42 bytes:616200555555555555555555
+q1440.conv.swscanf_s_room_8.msvcrt.C.aE9b.%hs	OK	1	kept	n=3 errno=0 bytes:61E962005555555555555555
+q1440.conv.swscanf_s_room_8.msvcrt.C.aE9b.%hc	OK	1	kept	n=1 errno=0 bytes:615555555555555555555555
+q1440.conv.swscanf_s_room_8.msvcrt.C.aE9b.%h[	OK	1	kept	n=3 errno=0 bytes:61E962005555555555555555
+q1440.conv.swscanf_s_room_8.msvcrt.C.a0100b.%hs	OK	1	kept	n=3 errno=42 bytes:616200555555555555555555
+q1440.conv.swscanf_s_room_8.msvcrt.C.a0100b.%hc	OK	1	kept	n=1 errno=0 bytes:615555555555555555555555
+q1440.conv.swscanf_s_room_8.msvcrt.C.a0100b.%h[	OK	1	kept	n=3 errno=42 bytes:616200555555555555555555
+q1440.conv.end	INFO	-	-	starts=5
+q1440.errno.errno.ucrtbase._wtof.1e400	OK	0	kept	value=7FF0000000000000 errno=0
+q1440.errno.errno.ucrtbase._wtof.1e-400	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.ucrtbase._wtof.-1e400	OK	0	kept	value=FFF0000000000000 errno=0
+q1440.errno.errno.ucrtbase._wtof.1.5	OK	0	kept	value=3FF8000000000000 errno=0
+q1440.errno.errno.ucrtbase._wtof.x	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.ucrtbase._wtof.NULL	CRASH:C0000409	-	-	-
+q1440.errno.errno.ucrtbase._atof_l.1e400	OK	0	kept	value=7FF0000000000000 errno=0
+q1440.errno.errno.ucrtbase._atof_l.1e-400	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.ucrtbase._atof_l.-1e400	OK	0	kept	value=FFF0000000000000 errno=0
+q1440.errno.errno.ucrtbase._atof_l.1.5	OK	0	kept	value=3FF8000000000000 errno=0
+q1440.errno.errno.ucrtbase._atof_l.x	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.ucrtbase._atof_l.NULL	CRASH:C0000409	-	-	-
+q1440.errno.errno.ucrtbase._wtof_l.1e400	OK	0	kept	value=7FF0000000000000 errno=0
+q1440.errno.errno.ucrtbase._wtof_l.1e-400	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.ucrtbase._wtof_l.-1e400	OK	0	kept	value=FFF0000000000000 errno=0
+q1440.errno.errno.ucrtbase._wtof_l.1.5	OK	0	kept	value=3FF8000000000000 errno=0
+q1440.errno.errno.ucrtbase._wtof_l.x	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.ucrtbase._wtof_l.NULL	CRASH:C0000409	-	-	-
+q1440.errno.errno.ucrtbase.atof.1e400	OK	0	kept	value=7FF0000000000000 errno=0
+q1440.errno.errno.ucrtbase.atof.1e-400	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.ucrtbase.atof.-1e400	OK	0	kept	value=FFF0000000000000 errno=0
+q1440.errno.errno.ucrtbase.atof.1.5	OK	0	kept	value=3FF8000000000000 errno=0
+q1440.errno.errno.ucrtbase.atof.x	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.ucrtbase.atof.NULL	CRASH:C0000409	-	-	-
+q1440.errno.errno.ucrtbase.strtod.1e400	OK	0	kept	value=7FF0000000000000 errno=34
+q1440.errno.errno.ucrtbase.strtod.1e-400	OK	0	kept	value=0000000000000000 errno=34
+q1440.errno.errno.ucrtbase.strtod.-1e400	OK	0	kept	value=FFF0000000000000 errno=34
+q1440.errno.errno.ucrtbase.strtod.1.5	OK	0	kept	value=3FF8000000000000 errno=0
+q1440.errno.errno.ucrtbase.strtod.x	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.ucrtbase.strtod.NULL	CRASH:C0000409	-	-	-
+q1440.errno.errno.ucrtbase.wcstod.1e400	OK	0	kept	value=7FF0000000000000 errno=34
+q1440.errno.errno.ucrtbase.wcstod.1e-400	OK	0	kept	value=0000000000000000 errno=34
+q1440.errno.errno.ucrtbase.wcstod.-1e400	OK	0	kept	value=FFF0000000000000 errno=34
+q1440.errno.errno.ucrtbase.wcstod.1.5	OK	0	kept	value=3FF8000000000000 errno=0
+q1440.errno.errno.ucrtbase.wcstod.x	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.ucrtbase.wcstod.NULL	CRASH:C0000409	-	-	-
+q1440.errno.errno.msvcrt._wtof.1e400	OK	0	kept	value=7FF0000000000000 errno=0
+q1440.errno.errno.msvcrt._wtof.1e-400	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.msvcrt._wtof.-1e400	OK	0	kept	value=FFF0000000000000 errno=0
+q1440.errno.errno.msvcrt._wtof.1.5	OK	0	kept	value=3FF8000000000000 errno=0
+q1440.errno.errno.msvcrt._wtof.x	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.msvcrt._wtof.NULL	OK	0	kept	value=0000000000000000 errno=22
+q1440.errno.errno.msvcrt._atof_l.1e400	OK	0	kept	value=7FF0000000000000 errno=0
+q1440.errno.errno.msvcrt._atof_l.1e-400	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.msvcrt._atof_l.-1e400	OK	0	kept	value=FFF0000000000000 errno=0
+q1440.errno.errno.msvcrt._atof_l.1.5	OK	0	kept	value=3FF8000000000000 errno=0
+q1440.errno.errno.msvcrt._atof_l.x	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.msvcrt._atof_l.NULL	OK	0	kept	value=0000000000000000 errno=22
+q1440.errno.errno.msvcrt._wtof_l.1e400	OK	0	kept	value=7FF0000000000000 errno=0
+q1440.errno.errno.msvcrt._wtof_l.1e-400	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.msvcrt._wtof_l.-1e400	OK	0	kept	value=FFF0000000000000 errno=0
+q1440.errno.errno.msvcrt._wtof_l.1.5	OK	0	kept	value=3FF8000000000000 errno=0
+q1440.errno.errno.msvcrt._wtof_l.x	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.msvcrt._wtof_l.NULL	OK	0	kept	value=0000000000000000 errno=22
+q1440.errno.errno.msvcrt.atof.1e400	OK	0	kept	value=7FF0000000000000 errno=0
+q1440.errno.errno.msvcrt.atof.1e-400	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.msvcrt.atof.-1e400	OK	0	kept	value=FFF0000000000000 errno=0
+q1440.errno.errno.msvcrt.atof.1.5	OK	0	kept	value=3FF8000000000000 errno=0
+q1440.errno.errno.msvcrt.atof.x	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.msvcrt.atof.NULL	OK	0	kept	value=0000000000000000 errno=22
+q1440.errno.errno.msvcrt.strtod.1e400	OK	0	kept	value=7FF0000000000000 errno=34
+q1440.errno.errno.msvcrt.strtod.1e-400	OK	0	kept	value=0000000000000000 errno=34
+q1440.errno.errno.msvcrt.strtod.-1e400	OK	0	kept	value=FFF0000000000000 errno=34
+q1440.errno.errno.msvcrt.strtod.1.5	OK	0	kept	value=3FF8000000000000 errno=0
+q1440.errno.errno.msvcrt.strtod.x	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.msvcrt.strtod.NULL	OK	0	kept	value=0000000000000000 errno=22
+q1440.errno.errno.msvcrt.wcstod.1e400	OK	0	kept	value=7FF0000000000000 errno=34
+q1440.errno.errno.msvcrt.wcstod.1e-400	OK	0	kept	value=0000000000000000 errno=34
+q1440.errno.errno.msvcrt.wcstod.-1e400	OK	0	kept	value=FFF0000000000000 errno=34
+q1440.errno.errno.msvcrt.wcstod.1.5	OK	0	kept	value=3FF8000000000000 errno=0
+q1440.errno.errno.msvcrt.wcstod.x	OK	0	kept	value=0000000000000000 errno=0
+q1440.errno.errno.msvcrt.wcstod.NULL	OK	0	kept	value=0000000000000000 errno=22
+q1440.errno.end	INFO	-	-	starts=7
+q1440.digits.digits.ucrtbase.sscanf_%f.1.000000059604644775390625	OK	0	kept	3F800000
+q1440.digits.digits.ucrtbase.sscanf_%f.1.0000000596046447753906251	OK	0	kept	3F800001
+q1440.digits.digits.ucrtbase.sscanf_%f.1.00000005960464477539062501	OK	0	kept	3F800001
+q1440.digits.digits.ucrtbase.sscanf_%f.1.00000017881393432617187500	OK	0	kept	3F800002
+q1440.digits.digits.ucrtbase.sscanf_%f.1.000000178813934326171875001	OK	0	kept	3F800002
+q1440.digits.digits.ucrtbase.sscanf_%f.1.0000001788139343261718749999	OK	0	kept	3F800001
+q1440.digits.digits.ucrtbase.sscanf_%f.1.00000000000000011102230	OK	0	kept	3F800000
+q1440.digits.digits.ucrtbase.sscanf_%f.1.000000000000000111022302	OK	0	kept	3F800000
+q1440.digits.digits.ucrtbase.sscanf_%f.1.0000000000000001110223024	OK	0	kept	3F800000
+q1440.digits.digits.ucrtbase.sscanf_%f.1.000000000000000111022302462515654042363	OK	0	kept	3F800000
+q1440.digits.digits.ucrtbase.sscanf_%f.1.00000000000000011102230246251565404236316680908203125	OK	0	kept	3F800000
+q1440.digits.digits.ucrtbase.sscanf_%f.1.000000000000000111022302462515654042363166809082031251	OK	0	kept	3F800000
+q1440.digits.digits.ucrtbase.sscanf_%f.1.000000000000000111022302462515654042363166809082031250001	OK	0	kept	3F800000
+q1440.digits.digits.ucrtbase.sscanf_%f.9007199254740993	OK	0	kept	5A000000
+q1440.digits.digits.ucrtbase.sscanf_%f.9007199254740993.00000000000000000001	OK	0	kept	5A000000
+q1440.digits.digits.ucrtbase.sscanf_%f.2.2250738585072011e-308	OK	0	kept	00000000
+q1440.digits.digits.ucrtbase.sscanf_%f.123456789012345678901234567890e-10	OK	0	kept	5F2B54AA
+q1440.digits.digits.ucrtbase.sscanf_%lf.1.000000059604644775390625	OK	0	kept	3FF0000010000000
+q1440.digits.digits.ucrtbase.sscanf_%lf.1.0000000596046447753906251	OK	0	kept	3FF0000010000000
+q1440.digits.digits.ucrtbase.sscanf_%lf.1.00000005960464477539062501	OK	0	kept	3FF0000010000000
+q1440.digits.digits.ucrtbase.sscanf_%lf.1.00000017881393432617187500	OK	0	kept	3FF0000030000000
+q1440.digits.digits.ucrtbase.sscanf_%lf.1.000000178813934326171875001	OK	0	kept	3FF0000030000000
+q1440.digits.digits.ucrtbase.sscanf_%lf.1.0000001788139343261718749999	OK	0	kept	3FF0000030000000
+q1440.digits.digits.ucrtbase.sscanf_%lf.1.00000000000000011102230	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.sscanf_%lf.1.000000000000000111022302	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.sscanf_%lf.1.0000000000000001110223024	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.sscanf_%lf.1.000000000000000111022302462515654042363	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.sscanf_%lf.1.00000000000000011102230246251565404236316680908203125	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.sscanf_%lf.1.000000000000000111022302462515654042363166809082031251	OK	0	kept	3FF0000000000001
+q1440.digits.digits.ucrtbase.sscanf_%lf.1.000000000000000111022302462515654042363166809082031250001	OK	0	kept	3FF0000000000001
+q1440.digits.digits.ucrtbase.sscanf_%lf.9007199254740993	OK	0	kept	4340000000000000
+q1440.digits.digits.ucrtbase.sscanf_%lf.9007199254740993.00000000000000000001	OK	0	kept	4340000000000001
+q1440.digits.digits.ucrtbase.sscanf_%lf.2.2250738585072011e-308	OK	0	kept	000FFFFFFFFFFFFF
+q1440.digits.digits.ucrtbase.sscanf_%lf.123456789012345678901234567890e-10	OK	0	kept	43E56A95319D63E1
+q1440.digits.digits.ucrtbase.strtod.1.000000059604644775390625	OK	0	kept	3FF0000010000000
+q1440.digits.digits.ucrtbase.strtod.1.0000000596046447753906251	OK	0	kept	3FF0000010000000
+q1440.digits.digits.ucrtbase.strtod.1.00000005960464477539062501	OK	0	kept	3FF0000010000000
+q1440.digits.digits.ucrtbase.strtod.1.00000017881393432617187500	OK	0	kept	3FF0000030000000
+q1440.digits.digits.ucrtbase.strtod.1.000000178813934326171875001	OK	0	kept	3FF0000030000000
+q1440.digits.digits.ucrtbase.strtod.1.0000001788139343261718749999	OK	0	kept	3FF0000030000000
+q1440.digits.digits.ucrtbase.strtod.1.00000000000000011102230	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.strtod.1.000000000000000111022302	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.strtod.1.0000000000000001110223024	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.strtod.1.000000000000000111022302462515654042363	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.strtod.1.00000000000000011102230246251565404236316680908203125	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.strtod.1.000000000000000111022302462515654042363166809082031251	OK	0	kept	3FF0000000000001
+q1440.digits.digits.ucrtbase.strtod.1.000000000000000111022302462515654042363166809082031250001	OK	0	kept	3FF0000000000001
+q1440.digits.digits.ucrtbase.strtod.9007199254740993	OK	0	kept	4340000000000000
+q1440.digits.digits.ucrtbase.strtod.9007199254740993.00000000000000000001	OK	0	kept	4340000000000001
+q1440.digits.digits.ucrtbase.strtod.2.2250738585072011e-308	OK	0	kept	000FFFFFFFFFFFFF
+q1440.digits.digits.ucrtbase.strtod.123456789012345678901234567890e-10	OK	0	kept	43E56A95319D63E1
+q1440.digits.digits.ucrtbase.wcstod.1.000000059604644775390625	OK	0	kept	3FF0000010000000
+q1440.digits.digits.ucrtbase.wcstod.1.0000000596046447753906251	OK	0	kept	3FF0000010000000
+q1440.digits.digits.ucrtbase.wcstod.1.00000005960464477539062501	OK	0	kept	3FF0000010000000
+q1440.digits.digits.ucrtbase.wcstod.1.00000017881393432617187500	OK	0	kept	3FF0000030000000
+q1440.digits.digits.ucrtbase.wcstod.1.000000178813934326171875001	OK	0	kept	3FF0000030000000
+q1440.digits.digits.ucrtbase.wcstod.1.0000001788139343261718749999	OK	0	kept	3FF0000030000000
+q1440.digits.digits.ucrtbase.wcstod.1.00000000000000011102230	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.wcstod.1.000000000000000111022302	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.wcstod.1.0000000000000001110223024	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.wcstod.1.000000000000000111022302462515654042363	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.wcstod.1.00000000000000011102230246251565404236316680908203125	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.wcstod.1.000000000000000111022302462515654042363166809082031251	OK	0	kept	3FF0000000000001
+q1440.digits.digits.ucrtbase.wcstod.1.000000000000000111022302462515654042363166809082031250001	OK	0	kept	3FF0000000000001
+q1440.digits.digits.ucrtbase.wcstod.9007199254740993	OK	0	kept	4340000000000000
+q1440.digits.digits.ucrtbase.wcstod.9007199254740993.00000000000000000001	OK	0	kept	4340000000000001
+q1440.digits.digits.ucrtbase.wcstod.2.2250738585072011e-308	OK	0	kept	000FFFFFFFFFFFFF
+q1440.digits.digits.ucrtbase.wcstod.123456789012345678901234567890e-10	OK	0	kept	43E56A95319D63E1
+q1440.digits.digits.ucrtbase.atof.1.000000059604644775390625	OK	0	kept	3FF0000010000000
+q1440.digits.digits.ucrtbase.atof.1.0000000596046447753906251	OK	0	kept	3FF0000010000000
+q1440.digits.digits.ucrtbase.atof.1.00000005960464477539062501	OK	0	kept	3FF0000010000000
+q1440.digits.digits.ucrtbase.atof.1.00000017881393432617187500	OK	0	kept	3FF0000030000000
+q1440.digits.digits.ucrtbase.atof.1.000000178813934326171875001	OK	0	kept	3FF0000030000000
+q1440.digits.digits.ucrtbase.atof.1.0000001788139343261718749999	OK	0	kept	3FF0000030000000
+q1440.digits.digits.ucrtbase.atof.1.00000000000000011102230	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.atof.1.000000000000000111022302	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.atof.1.0000000000000001110223024	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.atof.1.000000000000000111022302462515654042363	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.atof.1.00000000000000011102230246251565404236316680908203125	OK	0	kept	3FF0000000000000
+q1440.digits.digits.ucrtbase.atof.1.000000000000000111022302462515654042363166809082031251	OK	0	kept	3FF0000000000001
+q1440.digits.digits.ucrtbase.atof.1.000000000000000111022302462515654042363166809082031250001	OK	0	kept	3FF0000000000001
+q1440.digits.digits.ucrtbase.atof.9007199254740993	OK	0	kept	4340000000000000
+q1440.digits.digits.ucrtbase.atof.9007199254740993.00000000000000000001	OK	0	kept	4340000000000001
+q1440.digits.digits.ucrtbase.atof.2.2250738585072011e-308	OK	0	kept	000FFFFFFFFFFFFF
+q1440.digits.digits.ucrtbase.atof.123456789012345678901234567890e-10	OK	0	kept	43E56A95319D63E1
+q1440.digits.digits.msvcrt.sscanf_%f.1.000000059604644775390625	OK	0	kept	3F800000
+q1440.digits.digits.msvcrt.sscanf_%f.1.0000000596046447753906251	OK	0	kept	3F800000
+q1440.digits.digits.msvcrt.sscanf_%f.1.00000005960464477539062501	OK	0	kept	3F800000
+q1440.digits.digits.msvcrt.sscanf_%f.1.00000017881393432617187500	OK	0	kept	3F800001
+q1440.digits.digits.msvcrt.sscanf_%f.1.000000178813934326171875001	OK	0	kept	3F800001
+q1440.digits.digits.msvcrt.sscanf_%f.1.0000001788139343261718749999	OK	0	kept	3F800001
+q1440.digits.digits.msvcrt.sscanf_%f.1.00000000000000011102230	OK	0	kept	3F800000
+q1440.digits.digits.msvcrt.sscanf_%f.1.000000000000000111022302	OK	0	kept	3F800000
+q1440.digits.digits.msvcrt.sscanf_%f.1.0000000000000001110223024	OK	0	kept	3F800000
+q1440.digits.digits.msvcrt.sscanf_%f.1.000000000000000111022302462515654042363	OK	0	kept	3F800000
+q1440.digits.digits.msvcrt.sscanf_%f.1.00000000000000011102230246251565404236316680908203125	OK	0	kept	3F800000
+q1440.digits.digits.msvcrt.sscanf_%f.1.000000000000000111022302462515654042363166809082031251	OK	0	kept	3F800000
+q1440.digits.digits.msvcrt.sscanf_%f.1.000000000000000111022302462515654042363166809082031250001	OK	0	kept	3F800000
+q1440.digits.digits.msvcrt.sscanf_%f.9007199254740993	OK	0	kept	5A000000
+q1440.digits.digits.msvcrt.sscanf_%f.9007199254740993.00000000000000000001	OK	0	kept	5A000000
+q1440.digits.digits.msvcrt.sscanf_%f.2.2250738585072011e-308	OK	0	kept	00000000
+q1440.digits.digits.msvcrt.sscanf_%f.123456789012345678901234567890e-10	OK	0	kept	5F2B54AA
+q1440.digits.digits.msvcrt.sscanf_%lf.1.000000059604644775390625	OK	0	kept	3FF0000010000000
+q1440.digits.digits.msvcrt.sscanf_%lf.1.0000000596046447753906251	OK	0	kept	3FF0000010000000
+q1440.digits.digits.msvcrt.sscanf_%lf.1.00000005960464477539062501	OK	0	kept	3FF0000010000000
+q1440.digits.digits.msvcrt.sscanf_%lf.1.00000017881393432617187500	OK	0	kept	3FF0000030000000
+q1440.digits.digits.msvcrt.sscanf_%lf.1.000000178813934326171875001	OK	0	kept	3FF0000030000000
+q1440.digits.digits.msvcrt.sscanf_%lf.1.0000001788139343261718749999	OK	0	kept	3FF0000030000000
+q1440.digits.digits.msvcrt.sscanf_%lf.1.00000000000000011102230	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.sscanf_%lf.1.000000000000000111022302	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.sscanf_%lf.1.0000000000000001110223024	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.sscanf_%lf.1.000000000000000111022302462515654042363	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.sscanf_%lf.1.00000000000000011102230246251565404236316680908203125	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.sscanf_%lf.1.000000000000000111022302462515654042363166809082031251	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.sscanf_%lf.1.000000000000000111022302462515654042363166809082031250001	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.sscanf_%lf.9007199254740993	OK	0	kept	4340000000000000
+q1440.digits.digits.msvcrt.sscanf_%lf.9007199254740993.00000000000000000001	OK	0	kept	4340000000000000
+q1440.digits.digits.msvcrt.sscanf_%lf.2.2250738585072011e-308	OK	0	kept	000FFFFFFFFFFFFF
+q1440.digits.digits.msvcrt.sscanf_%lf.123456789012345678901234567890e-10	OK	0	kept	43E56A95319D63E1
+q1440.digits.digits.msvcrt.strtod.1.000000059604644775390625	OK	0	kept	3FF0000010000000
+q1440.digits.digits.msvcrt.strtod.1.0000000596046447753906251	OK	0	kept	3FF0000010000000
+q1440.digits.digits.msvcrt.strtod.1.00000005960464477539062501	OK	0	kept	3FF0000010000000
+q1440.digits.digits.msvcrt.strtod.1.00000017881393432617187500	OK	0	kept	3FF0000030000000
+q1440.digits.digits.msvcrt.strtod.1.000000178813934326171875001	OK	0	kept	3FF0000030000000
+q1440.digits.digits.msvcrt.strtod.1.0000001788139343261718749999	OK	0	kept	3FF0000030000000
+q1440.digits.digits.msvcrt.strtod.1.00000000000000011102230	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.strtod.1.000000000000000111022302	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.strtod.1.0000000000000001110223024	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.strtod.1.000000000000000111022302462515654042363	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.strtod.1.00000000000000011102230246251565404236316680908203125	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.strtod.1.000000000000000111022302462515654042363166809082031251	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.strtod.1.000000000000000111022302462515654042363166809082031250001	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.strtod.9007199254740993	OK	0	kept	4340000000000000
+q1440.digits.digits.msvcrt.strtod.9007199254740993.00000000000000000001	OK	0	kept	4340000000000000
+q1440.digits.digits.msvcrt.strtod.2.2250738585072011e-308	OK	0	kept	000FFFFFFFFFFFFF
+q1440.digits.digits.msvcrt.strtod.123456789012345678901234567890e-10	OK	0	kept	43E56A95319D63E1
+q1440.digits.digits.msvcrt.wcstod.1.000000059604644775390625	OK	0	kept	3FF0000010000000
+q1440.digits.digits.msvcrt.wcstod.1.0000000596046447753906251	OK	0	kept	3FF0000010000000
+q1440.digits.digits.msvcrt.wcstod.1.00000005960464477539062501	OK	0	kept	3FF0000010000000
+q1440.digits.digits.msvcrt.wcstod.1.00000017881393432617187500	OK	0	kept	3FF0000030000000
+q1440.digits.digits.msvcrt.wcstod.1.000000178813934326171875001	OK	0	kept	3FF0000030000000
+q1440.digits.digits.msvcrt.wcstod.1.0000001788139343261718749999	OK	0	kept	3FF0000030000000
+q1440.digits.digits.msvcrt.wcstod.1.00000000000000011102230	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.wcstod.1.000000000000000111022302	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.wcstod.1.0000000000000001110223024	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.wcstod.1.000000000000000111022302462515654042363	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.wcstod.1.00000000000000011102230246251565404236316680908203125	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.wcstod.1.000000000000000111022302462515654042363166809082031251	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.wcstod.1.000000000000000111022302462515654042363166809082031250001	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.wcstod.9007199254740993	OK	0	kept	4340000000000000
+q1440.digits.digits.msvcrt.wcstod.9007199254740993.00000000000000000001	OK	0	kept	4340000000000000
+q1440.digits.digits.msvcrt.wcstod.2.2250738585072011e-308	OK	0	kept	000FFFFFFFFFFFFF
+q1440.digits.digits.msvcrt.wcstod.123456789012345678901234567890e-10	OK	0	kept	43E56A95319D63E1
+q1440.digits.digits.msvcrt.atof.1.000000059604644775390625	OK	0	kept	3FF0000010000000
+q1440.digits.digits.msvcrt.atof.1.0000000596046447753906251	OK	0	kept	3FF0000010000000
+q1440.digits.digits.msvcrt.atof.1.00000005960464477539062501	OK	0	kept	3FF0000010000000
+q1440.digits.digits.msvcrt.atof.1.00000017881393432617187500	OK	0	kept	3FF0000030000000
+q1440.digits.digits.msvcrt.atof.1.000000178813934326171875001	OK	0	kept	3FF0000030000000
+q1440.digits.digits.msvcrt.atof.1.0000001788139343261718749999	OK	0	kept	3FF0000030000000
+q1440.digits.digits.msvcrt.atof.1.00000000000000011102230	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.atof.1.000000000000000111022302	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.atof.1.0000000000000001110223024	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.atof.1.000000000000000111022302462515654042363	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.atof.1.00000000000000011102230246251565404236316680908203125	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.atof.1.000000000000000111022302462515654042363166809082031251	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.atof.1.000000000000000111022302462515654042363166809082031250001	OK	0	kept	3FF0000000000000
+q1440.digits.digits.msvcrt.atof.9007199254740993	OK	0	kept	4340000000000000
+q1440.digits.digits.msvcrt.atof.9007199254740993.00000000000000000001	OK	0	kept	4340000000000000
+q1440.digits.digits.msvcrt.atof.2.2250738585072011e-308	OK	0	kept	000FFFFFFFFFFFFF
+q1440.digits.digits.msvcrt.atof.123456789012345678901234567890e-10	OK	0	kept	43E56A95319D63E1
+q1440.digits.end	INFO	-	-	starts=1
+q1440.names.setlocale.ucrtbase."en-US.1252"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.ucrtbase."en-US.ACP"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.ucrtbase."en-US.OCP"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.ucrtbase."en-US.65001"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.ucrtbase."en_US.1252"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.ucrtbase."en-US.437"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.ucrtbase."en-US"	OK	1	kept	en-US errno=0
+q1440.names.setlocale.ucrtbase."en-US.UTF-8"	OK	1	kept	en-US.UTF-8 errno=0
+q1440.names.setlocale.ucrtbase."en-US.utf8"	OK	1	kept	en-US.utf8 errno=0
+q1440.names.setlocale.ucrtbase."en_US.UTF-8"	OK	1	kept	en_US.UTF-8 errno=0
+q1440.names.setlocale.ucrtbase."de-DE.1252"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.ucrtbase."de-DE"	OK	1	kept	de-DE errno=0
+q1440.names.setlocale.ucrtbase."en-US.1"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.ucrtbase."en-US."	OK	1	kept	en-US. errno=0
+q1440.names.setlocale.ucrtbase.".1252"	OK	1	kept	English_United States.1252 errno=0
+q1440.names.setlocale.ucrtbase.".ACP"	OK	1	kept	English_United States.1252 errno=0
+q1440.names.setlocale.ucrtbase.".OCP"	OK	1	kept	English_United States.437 errno=0
+q1440.names.setlocale.ucrtbase.".65001"	OK	1	kept	English_United States.utf8 errno=0
+q1440.names.setlocale.ucrtbase.".UTF-8"	OK	1	kept	English_United States.utf8 errno=0
+q1440.names.setlocale.ucrtbase."English_United States.1252"	OK	1	kept	English_United States.1252 errno=0
+q1440.names.setlocale.ucrtbase."english"	OK	1	kept	English_United States.1252 errno=0
+q1440.names.setlocale.ucrtbase."sr-Latn-RS.1250"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.ucrtbase."zz-ZZ"	OK	1	kept	zz-ZZ errno=0
+q1440.names.setlocale.ucrtbase.""	OK	1	kept	English_United States.1252 errno=0
+q1440.names.setlocale.msvcrt."en-US.1252"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt."en-US.ACP"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt."en-US.OCP"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt."en-US.65001"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt."en_US.1252"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt."en-US.437"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt."en-US"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt."en-US.UTF-8"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt."en-US.utf8"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt."en_US.UTF-8"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt."de-DE.1252"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt."de-DE"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt."en-US.1"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt."en-US."	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt.".1252"	OK	1	kept	English_United States.1252 errno=0
+q1440.names.setlocale.msvcrt.".ACP"	OK	1	kept	English_United States.1252 errno=0
+q1440.names.setlocale.msvcrt.".OCP"	OK	1	kept	English_United States.437 errno=0
+q1440.names.setlocale.msvcrt.".65001"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt.".UTF-8"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt."English_United States.1252"	OK	1	kept	English_United States.1252 errno=0
+q1440.names.setlocale.msvcrt."english"	OK	1	kept	English_United States.1252 errno=0
+q1440.names.setlocale.msvcrt."sr-Latn-RS.1250"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt."zz-ZZ"	OK	0	kept	NULL errno=0
+q1440.names.setlocale.msvcrt.""	OK	1	kept	English_United States.1252 errno=0
+q1440.names.end	INFO	-	-	starts=1
+q1440.gcvt.ucrtbase._gcvt.1.5.5_digits	OK	1	kept	"1.5" errno=0 bytes:312E3500303000555555555555555555
+q1440.gcvt.ucrtbase._gcvt.-1.5.5_digits	OK	1	kept	"-1.5" errno=0 bytes:2D312E35003030005555555555555555
+q1440.gcvt.ucrtbase._gcvt.0.5_digits	OK	1	kept	"0." errno=0 bytes:302E0030303030005555555555555555
+q1440.gcvt.ucrtbase._gcvt.0.1.5_digits	OK	1	kept	"0.1" errno=0 bytes:302E3100303030005555555555555555
+q1440.gcvt.ucrtbase._gcvt.0.01.5_digits	OK	1	kept	"1.e-002" errno=0 bytes:312E652D303032003030320055555555
+q1440.gcvt.ucrtbase._gcvt.0.001.5_digits	OK	1	kept	"1.e-003" errno=0 bytes:312E652D303033003030330055555555
+q1440.gcvt.ucrtbase._gcvt.0.0001.5_digits	OK	1	kept	"1.e-004" errno=0 bytes:312E652D303034003030340055555555
+q1440.gcvt.ucrtbase._gcvt.100000.5_digits	OK	1	kept	"1.e+005" errno=0 bytes:312E652B303035003030350055555555
+q1440.gcvt.ucrtbase._gcvt.1e+10.5_digits	OK	1	kept	"1.e+010" errno=0 bytes:312E652B303130003031300055555555
+q1440.gcvt.ucrtbase._gcvt.123457.5_digits	OK	1	kept	"1.2346e+005" errno=0 bytes:312E32333436652B3030350055555555
+q1440.gcvt.ucrtbase._gcvt.99999.5.5_digits	OK	1	kept	"100000" errno=0 bytes:31303030303000555555555555555555
+q1440.gcvt.ucrtbase._gcvt.1e+100.5_digits	OK	1	kept	"1.e+100" errno=0 bytes:312E652B313030003130300055555555
+q1440.gcvt.ucrtbase._gcvt.1e-100.5_digits	OK	1	kept	"1.e-100" errno=0 bytes:312E652D313030003130300055555555
+q1440.gcvt.ucrtbase._gcvt_s.size_7.1.5.5_digits	OK	0	kept	"1.5" errno=0 bytes:312E3500303000555555555555555555
+q1440.gcvt.ucrtbase._gcvt_s.size_7.-1.5.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_7.0.5_digits	OK	0	kept	"0." errno=0 bytes:302E0030303030005555555555555555
+q1440.gcvt.ucrtbase._gcvt_s.size_7.0.1.5_digits	OK	0	kept	"0.1" errno=0 bytes:302E3100303030005555555555555555
+q1440.gcvt.ucrtbase._gcvt_s.size_7.0.01.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_7.0.001.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_7.0.0001.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_7.100000.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_7.1e+10.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_7.123457.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_7.99999.5.5_digits	OK	0	kept	"100000" errno=0 bytes:31303030303000555555555555555555
+q1440.gcvt.ucrtbase._gcvt_s.size_7.1e+100.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_7.1e-100.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_8.1.5.5_digits	OK	0	kept	"1.5" errno=0 bytes:312E3500303000555555555555555555
+q1440.gcvt.ucrtbase._gcvt_s.size_8.-1.5.5_digits	OK	0	kept	"-1.5" errno=0 bytes:2D312E35003030005555555555555555
+q1440.gcvt.ucrtbase._gcvt_s.size_8.0.5_digits	OK	0	kept	"0." errno=0 bytes:302E0030303030005555555555555555
+q1440.gcvt.ucrtbase._gcvt_s.size_8.0.1.5_digits	OK	0	kept	"0.1" errno=0 bytes:302E3100303030005555555555555555
+q1440.gcvt.ucrtbase._gcvt_s.size_8.0.01.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_8.0.001.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_8.0.0001.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_8.100000.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_8.1e+10.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_8.123457.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_8.99999.5.5_digits	OK	0	kept	"100000" errno=0 bytes:31303030303000555555555555555555
+q1440.gcvt.ucrtbase._gcvt_s.size_8.1e+100.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_8.1e-100.5_digits	CRASH:C0000409	-	-	-
+q1440.gcvt.ucrtbase._gcvt_s.size_24.1.5.5_digits	OK	0	kept	"1.5" errno=0 bytes:312E3500303000555555555555555555
+q1440.gcvt.ucrtbase._gcvt_s.size_24.-1.5.5_digits	OK	0	kept	"-1.5" errno=0 bytes:2D312E35003030005555555555555555
+q1440.gcvt.ucrtbase._gcvt_s.size_24.0.5_digits	OK	0	kept	"0." errno=0 bytes:302E0030303030005555555555555555
+q1440.gcvt.ucrtbase._gcvt_s.size_24.0.1.5_digits	OK	0	kept	"0.1" errno=0 bytes:302E3100303030005555555555555555
+q1440.gcvt.ucrtbase._gcvt_s.size_24.0.01.5_digits	OK	0	kept	"1.e-002" errno=0 bytes:312E652D303032003030320055555555
+q1440.gcvt.ucrtbase._gcvt_s.size_24.0.001.5_digits	OK	0	kept	"1.e-003" errno=0 bytes:312E652D303033003030330055555555
+q1440.gcvt.ucrtbase._gcvt_s.size_24.0.0001.5_digits	OK	0	kept	"1.e-004" errno=0 bytes:312E652D303034003030340055555555
+q1440.gcvt.ucrtbase._gcvt_s.size_24.100000.5_digits	OK	0	kept	"1.e+005" errno=0 bytes:312E652B303035003030350055555555
+q1440.gcvt.ucrtbase._gcvt_s.size_24.1e+10.5_digits	OK	0	kept	"1.e+010" errno=0 bytes:312E652B303130003031300055555555
+q1440.gcvt.ucrtbase._gcvt_s.size_24.123457.5_digits	OK	0	kept	"1.2346e+005" errno=0 bytes:312E32333436652B3030350055555555
+q1440.gcvt.ucrtbase._gcvt_s.size_24.99999.5.5_digits	OK	0	kept	"100000" errno=0 bytes:31303030303000555555555555555555
+q1440.gcvt.ucrtbase._gcvt_s.size_24.1e+100.5_digits	OK	0	kept	"1.e+100" errno=0 bytes:312E652B313030003130300055555555
+q1440.gcvt.ucrtbase._gcvt_s.size_24.1e-100.5_digits	OK	0	kept	"1.e-100" errno=0 bytes:312E652D313030003130300055555555
+q1440.gcvt.msvcrt._gcvt.1.5.5_digits	OK	1	kept	"1.5" errno=0 bytes:312E3500303000555555555555555555
+q1440.gcvt.msvcrt._gcvt.-1.5.5_digits	OK	1	kept	"-1.5" errno=0 bytes:2D312E35003030005555555555555555
+q1440.gcvt.msvcrt._gcvt.0.5_digits	OK	1	kept	"0." errno=0 bytes:302E0030303030005555555555555555
+q1440.gcvt.msvcrt._gcvt.0.1.5_digits	OK	1	kept	"0.1" errno=0 bytes:302E3100303030005555555555555555
+q1440.gcvt.msvcrt._gcvt.0.01.5_digits	OK	1	kept	"1.e-002" errno=0 bytes:312E652D303032003030320055555555
+q1440.gcvt.msvcrt._gcvt.0.001.5_digits	OK	1	kept	"1.e-003" errno=0 bytes:312E652D303033003030330055555555
+q1440.gcvt.msvcrt._gcvt.0.0001.5_digits	OK	1	kept	"1.e-004" errno=0 bytes:312E652D303034003030340055555555
+q1440.gcvt.msvcrt._gcvt.100000.5_digits	OK	1	kept	"1.e+005" errno=0 bytes:312E652B303035003030350055555555
+q1440.gcvt.msvcrt._gcvt.1e+10.5_digits	OK	1	kept	"1.e+010" errno=0 bytes:312E652B303130003031300055555555
+q1440.gcvt.msvcrt._gcvt.123457.5_digits	OK	1	kept	"1.2346e+005" errno=0 bytes:312E32333436652B3030350055555555
+q1440.gcvt.msvcrt._gcvt.99999.5.5_digits	OK	1	kept	"100000" errno=0 bytes:31303030303000555555555555555555
+q1440.gcvt.msvcrt._gcvt.1e+100.5_digits	OK	1	kept	"1.e+100" errno=0 bytes:312E652B313030003130300055555555
+q1440.gcvt.msvcrt._gcvt.1e-100.5_digits	OK	1	kept	"1.e-100" errno=0 bytes:312E652D313030003130300055555555
+q1440.gcvt.msvcrt._gcvt_s.size_7.1.5.5_digits	OK	0	kept	"1.5" errno=0 bytes:312E3500303000555555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_7.-1.5.5_digits	OK	34	kept	"" errno=34 bytes:00005555555555555555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_7.0.5_digits	OK	0	kept	"0." errno=0 bytes:302E0030303030005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_7.0.1.5_digits	OK	0	kept	"0.1" errno=0 bytes:302E3100303030005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_7.0.01.5_digits	OK	34	kept	"" errno=34 bytes:00005555555555555555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_7.0.001.5_digits	OK	34	kept	"" errno=34 bytes:00005555555555555555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_7.0.0001.5_digits	OK	34	kept	"" errno=34 bytes:00005555555555555555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_7.100000.5_digits	OK	34	kept	"" errno=34 bytes:00005555555555555555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_7.1e+10.5_digits	OK	34	kept	"" errno=34 bytes:00005555555555555555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_7.123457.5_digits	OK	34	kept	"" errno=34 bytes:00005555555555555555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_7.99999.5.5_digits	OK	0	kept	"100000" errno=0 bytes:31303030303000555555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_7.1e+100.5_digits	OK	34	kept	"" errno=34 bytes:00005555555555555555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_7.1e-100.5_digits	OK	34	kept	"" errno=34 bytes:00005555555555555555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_8.1.5.5_digits	OK	0	kept	"1.5" errno=0 bytes:312E3500303000555555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_8.-1.5.5_digits	OK	0	kept	"-1.5" errno=0 bytes:2D312E35003030005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_8.0.5_digits	OK	0	kept	"0." errno=0 bytes:302E0030303030005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_8.0.1.5_digits	OK	0	kept	"0.1" errno=0 bytes:302E3100303030005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_8.0.01.5_digits	OK	34	kept	"" errno=34 bytes:00313030303000005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_8.0.001.5_digits	OK	34	kept	"" errno=34 bytes:00313030303000005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_8.0.0001.5_digits	OK	34	kept	"" errno=34 bytes:00313030303000005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_8.100000.5_digits	OK	34	kept	"" errno=34 bytes:00313030303000005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_8.1e+10.5_digits	OK	34	kept	"" errno=34 bytes:00313030303000005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_8.123457.5_digits	OK	34	kept	"" errno=34 bytes:00313233343600005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_8.99999.5.5_digits	OK	0	kept	"100000" errno=0 bytes:31303030303000555555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_8.1e+100.5_digits	OK	34	kept	"" errno=34 bytes:00313030303000005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_8.1e-100.5_digits	OK	34	kept	"" errno=34 bytes:00313030303000005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_24.1.5.5_digits	OK	0	kept	"1.5" errno=0 bytes:312E3500303000555555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_24.-1.5.5_digits	OK	0	kept	"-1.5" errno=0 bytes:2D312E35003030005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_24.0.5_digits	OK	0	kept	"0." errno=0 bytes:302E0030303030005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_24.0.1.5_digits	OK	0	kept	"0.1" errno=0 bytes:302E3100303030005555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_24.0.01.5_digits	OK	0	kept	"1.e-002" errno=0 bytes:312E652D303032003030320055555555
+q1440.gcvt.msvcrt._gcvt_s.size_24.0.001.5_digits	OK	0	kept	"1.e-003" errno=0 bytes:312E652D303033003030330055555555
+q1440.gcvt.msvcrt._gcvt_s.size_24.0.0001.5_digits	OK	0	kept	"1.e-004" errno=0 bytes:312E652D303034003030340055555555
+q1440.gcvt.msvcrt._gcvt_s.size_24.100000.5_digits	OK	0	kept	"1.e+005" errno=0 bytes:312E652B303035003030350055555555
+q1440.gcvt.msvcrt._gcvt_s.size_24.1e+10.5_digits	OK	0	kept	"1.e+010" errno=0 bytes:312E652B303130003031300055555555
+q1440.gcvt.msvcrt._gcvt_s.size_24.123457.5_digits	OK	0	kept	"1.2346e+005" errno=0 bytes:312E32333436652B3030350055555555
+q1440.gcvt.msvcrt._gcvt_s.size_24.99999.5.5_digits	OK	0	kept	"100000" errno=0 bytes:31303030303000555555555555555555
+q1440.gcvt.msvcrt._gcvt_s.size_24.1e+100.5_digits	OK	0	kept	"1.e+100" errno=0 bytes:312E652B313030003130300055555555
+q1440.gcvt.msvcrt._gcvt_s.size_24.1e-100.5_digits	OK	0	kept	"1.e-100" errno=0 bytes:312E652D313030003130300055555555
+q1440.gcvt.end	INFO	-	-	starts=18
+q1440.loc.invariant	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos=+ percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.aa	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.aa-DJ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.aa-ER	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.aa-ET	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.af	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.af-NA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.af-ZA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.agq	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.agq-CM	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ak	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ak-GH	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.am	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.am-ET	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ar	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-001	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-AE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-BH	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-DJ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-DZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ar-EG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-ER	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-IL	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-IQ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-JO	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-KM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-KW	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-LB	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-LY	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ar-MA	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ar-MR	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-OM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-PS	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-QA	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-SA	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-SD	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-SO	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=\066A permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-SS	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-SY	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-TD	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ar-TN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ar-YE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.arn	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.arn-CL	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.as	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\09E6\09E7\09E8\09E9\09EA\09EB\09EC\09ED\09EE\09EF digits=1 paper=9 
+q1440.loc.as-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\09E6\09E7\09E8\09E9\09EA\09EB\09EC\09ED\09EE\09EF digits=1 paper=9 
+q1440.loc.asa	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.asa-TZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ast	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ast-ES	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.az	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.az-Cyrl	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.az-Cyrl-AZ	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.az-Latn	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.az-Latn-AZ	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ba	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ba-RU	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bas	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bas-CM	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.be	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.be-BY	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bem	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bem-ZM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bez	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bez-TZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bg	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bg-BG	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bgc	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.bgc-Deva	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.bgc-Deva-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.bho	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.bho-Deva	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.bho-Deva-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.bin	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bin-NG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bm	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bm-Latn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bm-Latn-ML	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\09E6\09E7\09E8\09E9\09EA\09EB\09EC\09ED\09EE\09EF digits=2 paper=9 
+q1440.loc.bn-BD	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\09E6\09E7\09E8\09E9\09EA\09EB\09EC\09ED\09EE\09EF digits=2 paper=9 
+q1440.loc.bn-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\09E6\09E7\09E8\09E9\09EA\09EB\09EC\09ED\09EE\09EF digits=1 paper=9 
+q1440.loc.bo	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0F20\0F21\0F22\0F23\0F24\0F25\0F26\0F27\0F28\0F29 digits=1 paper=9 
+q1440.loc.bo-CN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0F20\0F21\0F22\0F23\0F24\0F25\0F26\0F27\0F28\0F29 digits=1 paper=9 
+q1440.loc.bo-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0F20\0F21\0F22\0F23\0F24\0F25\0F26\0F27\0F28\0F29 digits=1 paper=9 
+q1440.loc.br	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.br-FR	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.brx	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.brx-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.bs	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bs-Cyrl	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bs-Cyrl-BA	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bs-Latn	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.bs-Latn-BA	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.byn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.byn-ER	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ca	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ca-AD	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ca-ES	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ca-ES-valencia	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ca-FR	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ca-IT	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ccp	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ccp-Cakm	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ccp-Cakm-BD	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ccp-Cakm-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ce	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ce-RU	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ceb	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.ceb-Latn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.ceb-Latn-PH	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.cgg	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.cgg-UG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.chr	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.chr-Cher	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.chr-Cher-US	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.co	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.co-FR	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.cs	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.cs-CZ	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.cu	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.cu-RU	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.cv	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.cv-Cyrl	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.cv-Cyrl-RU	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.cy	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.cy-GB	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.da	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.da-DK	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.da-GL	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.dav	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.dav-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.de	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.de-AT	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.de-BE	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.de-CH	OK	0	kept	dec=. thou=\2019 mondec=. monthou=\2019 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.de-DE	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.de-DE_phoneb	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.de-IT	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.de-LI	OK	0	kept	dec=. thou=\2019 mondec=. monthou=\2019 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.de-LU	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.dje	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.dje-NE	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.doi	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.doi-Deva	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.doi-Deva-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.dsb	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.dsb-DE	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.dua	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.dua-CM	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.dv	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=\060C native=0123456789 digits=1 paper=9 
+q1440.loc.dv-MV	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=\060C native=0123456789 digits=1 paper=9 
+q1440.loc.dyo	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.dyo-SN	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.dz	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0F20\0F21\0F22\0F23\0F24\0F25\0F26\0F27\0F28\0F29 digits=2 paper=9 
+q1440.loc.dz-BT	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0F20\0F21\0F22\0F23\0F24\0F25\0F26\0F27\0F28\0F29 digits=2 paper=9 
+q1440.loc.ebu	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ebu-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ee	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ee-GH	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ee-TG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.el	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.el-CY	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.el-GR	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.en	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.en-001	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-029	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.en-150	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-AE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-AG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-AI	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-AS	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-AT	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-AU	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-BB	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-BE	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-BI	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-BM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-BS	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-BW	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-BZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.en-CA	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.en-CC	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-CH	OK	0	kept	dec=. thou=\2019 mondec=. monthou=\2019 neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-CK	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-CM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-CX	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-CY	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-DE	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-DK	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-DM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-ER	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-FI	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-FJ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-FK	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-FM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-GB	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-GD	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-GG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-GH	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-GI	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-GM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-GU	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-GY	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-HK	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-ID	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.en-IE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-IL	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-IM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-IO	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-JE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-JM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-KI	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-KN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-KY	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-LC	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-LR	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-LS	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-MG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-MH	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-MO	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-MP	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-MS	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-MT	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-MU	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-MV	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-MW	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-MY	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-NA	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-NF	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-NG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-NL	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-NR	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-NU	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-NZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-PG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-PH	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.en-PK	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-PN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-PR	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.en-PW	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-RW	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-SB	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-SC	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-SD	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-SE	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-SG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-SH	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-SI	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-SL	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-SS	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-SX	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-SZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-TC	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-TK	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-TO	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-TT	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-TV	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-TZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-UG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-UM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-US	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.en-VC	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-VG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-VI	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-VU	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-WS	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-ZA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-ZM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.en-ZW	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.eo	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.eo-001	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es-419	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es-AR	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es-BO	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es-BR	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es-BZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.es-CL	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.es-CO	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.es-CR	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.es-CU	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es-DO	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es-EC	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es-ES	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es-ES_tradnl	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es-GQ	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es-GT	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.es-HN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es-MX	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.es-NI	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.es-PA	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.es-PE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es-PH	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.es-PR	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.es-PY	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es-SV	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.es-US	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.es-UY	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.es-VE	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.et	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.et-EE	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.eu	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.eu-ES	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ewo	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ewo-CM	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fa	OK	0	kept	dec=/ thou=, mondec=/ monthou=, neg=- pos= percent=% permille=\2030 list=\061B native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=0 paper=9 
+q1440.loc.fa-AF	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.fa-IR	OK	0	kept	dec=/ thou=, mondec=/ monthou=, neg=- pos= percent=% permille=\2030 list=\061B native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=0 paper=9 
+q1440.loc.ff	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ff-Adlm	OK	0	kept	dec=. thou=\2E41 mondec=. monthou=\2E41 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ff-Adlm-BF	OK	0	kept	dec=. thou=\2E41 mondec=. monthou=\2E41 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ff-Adlm-CM	OK	0	kept	dec=. thou=\2E41 mondec=. monthou=\2E41 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ff-Adlm-GH	OK	0	kept	dec=. thou=\2E41 mondec=. monthou=\2E41 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ff-Adlm-GM	OK	0	kept	dec=. thou=\2E41 mondec=. monthou=\2E41 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ff-Adlm-GN	OK	0	kept	dec=. thou=\2E41 mondec=. monthou=\2E41 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ff-Adlm-GW	OK	0	kept	dec=. thou=\2E41 mondec=. monthou=\2E41 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ff-Adlm-LR	OK	0	kept	dec=. thou=\2E41 mondec=. monthou=\2E41 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ff-Adlm-MR	OK	0	kept	dec=. thou=\2E41 mondec=. monthou=\2E41 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ff-Adlm-NE	OK	0	kept	dec=. thou=\2E41 mondec=. monthou=\2E41 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ff-Adlm-NG	OK	0	kept	dec=. thou=\2E41 mondec=. monthou=\2E41 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ff-Adlm-SL	OK	0	kept	dec=. thou=\2E41 mondec=. monthou=\2E41 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ff-Adlm-SN	OK	0	kept	dec=. thou=\2E41 mondec=. monthou=\2E41 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.ff-Latn	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ff-Latn-BF	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ff-Latn-CM	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ff-Latn-GH	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ff-Latn-GM	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ff-Latn-GN	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ff-Latn-GW	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ff-Latn-LR	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ff-Latn-MR	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ff-Latn-NE	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ff-Latn-NG	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ff-Latn-SL	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ff-Latn-SN	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fi	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fi-FI	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fil	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.fil-PH	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.fo	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fo-DK	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fo-FO	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-029	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.fr-BE	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-BF	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-BI	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-BJ	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-BL	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-CA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.fr-CD	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-CF	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-CG	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-CH	OK	0	kept	dec=, thou=\202F mondec=. monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-CI	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-CM	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-DJ	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-DZ	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-FR	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-GA	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-GF	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-GN	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-GP	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-GQ	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-HT	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-KM	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-LU	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-MA	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-MC	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-MF	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-MG	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-ML	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-MQ	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-MR	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-MU	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-NC	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-NE	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-PF	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-PM	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-RE	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-RW	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-SC	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-SN	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-SY	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-TD	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-TG	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-TN	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-VU	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-WF	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fr-YT	OK	0	kept	dec=, thou=\202F mondec=, monthou=\202F neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fur	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fur-IT	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fy	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.fy-NL	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ga	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ga-GB	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ga-IE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.gd	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.gd-GB	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.gl	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.gl-ES	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.gn	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.gn-PY	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.gsw	OK	0	kept	dec=. thou=\2019 mondec=. monthou=\2019 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.gsw-CH	OK	0	kept	dec=. thou=\2019 mondec=. monthou=\2019 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.gsw-FR	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.gsw-LI	OK	0	kept	dec=. thou=\2019 mondec=. monthou=\2019 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.gu	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0AE6\0AE7\0AE8\0AE9\0AEA\0AEB\0AEC\0AED\0AEE\0AEF digits=1 paper=9 
+q1440.loc.gu-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0AE6\0AE7\0AE8\0AE9\0AEA\0AEB\0AEC\0AED\0AEE\0AEF digits=1 paper=9 
+q1440.loc.guz	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.guz-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.gv	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.gv-IM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ha	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ha-Latn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ha-Latn-GH	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ha-Latn-NE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ha-Latn-NG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.haw	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.haw-US	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.he	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.he-IL	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.hi	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.hi-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.hi-Latn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.hi-Latn-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.hr	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.hr-BA	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.hr-HR	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.hsb	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.hsb-DE	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.hu	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.hu-HU	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.hu-HU_technl	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.hy	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.hy-AM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.ia	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ia-001	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ibb	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ibb-NG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.id	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.id-ID	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ig	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ig-NG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ii	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ii-CN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.is	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.is-IS	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.it	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.it-CH	OK	0	kept	dec=. thou=\2019 mondec=. monthou=\2019 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.it-IT	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.it-SM	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.it-VA	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.iu	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.iu-Cans	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.iu-Cans-CA	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.iu-Latn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.iu-Latn-CA	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.ja	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.ja-JP	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.ja-JP_radstr	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.jgo	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.jgo-CM	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.jmc	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.jmc-TZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.jv	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.jv-Java	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=\A9D0\A9D1\A9D2\A9D3\A9D4\A9D5\A9D6\A9D7\A9D8\A9D9 digits=1 paper=9 
+q1440.loc.jv-Java-ID	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=\A9D0\A9D1\A9D2\A9D3\A9D4\A9D5\A9D6\A9D7\A9D8\A9D9 digits=1 paper=9 
+q1440.loc.jv-Latn	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.jv-Latn-ID	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ka	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ka-GE	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ka-GE_modern	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kab	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kab-DZ	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kam	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kam-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kde	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kde-TZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kea	OK	0	kept	dec=, thou=\00A0 mondec=$ monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kea-CV	OK	0	kept	dec=, thou=\00A0 mondec=$ monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kgp	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kgp-Latn	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kgp-Latn-BR	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.khq	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.khq-ML	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ki	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ki-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kk	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kk-KZ	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kkj	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kkj-CM	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kl	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kl-GL	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kln	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kln-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.km	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\17E0\17E1\17E2\17E3\17E4\17E5\17E6\17E7\17E8\17E9 digits=2 paper=9 
+q1440.loc.km-KH	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\17E0\17E1\17E2\17E3\17E4\17E5\17E6\17E7\17E8\17E9 digits=2 paper=9 
+q1440.loc.kn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0CE6\0CE7\0CE8\0CE9\0CEA\0CEB\0CEC\0CED\0CEE\0CEF digits=1 paper=9 
+q1440.loc.kn-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0CE6\0CE7\0CE8\0CE9\0CEA\0CEB\0CEC\0CED\0CEE\0CEF digits=1 paper=9 
+q1440.loc.ko	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.ko-KP	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ko-KR	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.kok	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.kok-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.kr	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kr-Latn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kr-Latn-NG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ks	OK	0	kept	dec=. thou=\060C mondec=. monthou=\060C neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.ks-Arab	OK	0	kept	dec=. thou=\060C mondec=. monthou=\060C neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.ks-Arab-IN	OK	0	kept	dec=. thou=\060C mondec=. monthou=\060C neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.ks-Deva	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.ks-Deva-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.ksb	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ksb-TZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ksf	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ksf-CM	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ksh	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ksh-DE	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ku	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=\066A permille=\2030 list=\061B native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ku-Arab	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=\066A permille=\2030 list=\061B native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ku-Arab-IQ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=\066A permille=\2030 list=\061B native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.ku-Arab-IR	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.kw	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.kw-GB	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ky	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ky-KG	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.la	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.la-VA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.lag	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.lag-TZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.lb	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.lb-LU	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.lg	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.lg-UG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.lkt	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.lkt-US	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.ln	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ln-AO	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ln-CD	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ln-CF	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ln-CG	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.lo	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=\0ED0\0ED1\0ED2\0ED3\0ED4\0ED5\0ED6\0ED7\0ED8\0ED9 digits=1 paper=9 
+q1440.loc.lo-LA	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=\0ED0\0ED1\0ED2\0ED3\0ED4\0ED5\0ED6\0ED7\0ED8\0ED9 digits=1 paper=9 
+q1440.loc.lrc	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.lrc-IQ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.lrc-IR	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.lt	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.lt-LT	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.lu	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.lu-CD	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.luo	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.luo-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.luy	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.luy-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.lv	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.lv-LV	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mai	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.mai-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.mas	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mas-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mas-TZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mer	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mer-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mfe	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mfe-MU	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mg	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mg-MG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mgh	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mgh-MZ	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mgo	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mgo-CM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mi	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.mi-NZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.mk	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mk-MK	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ml	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0D66\0D67\0D68\0D69\0D6A\0D6B\0D6C\0D6D\0D6E\0D6F digits=1 paper=9 
+q1440.loc.ml-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0D66\0D67\0D68\0D69\0D6A\0D6B\0D6C\0D6D\0D6E\0D6F digits=1 paper=9 
+q1440.loc.mn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mn-Cyrl	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mn-MN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mn-Mong	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.mn-Mong-CN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.mn-Mong-MN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.mni	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=2 paper=9 
+q1440.loc.mni-Beng	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=2 paper=9 
+q1440.loc.mni-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=2 paper=9 
+q1440.loc.moh	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.moh-CA	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.mr	OK	0	kept	dec=. thou=, mondec=` monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.mr-IN	OK	0	kept	dec=. thou=, mondec=` monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.ms	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ms-BN	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ms-ID	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ms-MY	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ms-SG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mt	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mt-MT	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mua	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.mua-CM	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.my	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\1040\1041\1042\1043\1044\1045\1046\1047\1048\1049 digits=2 paper=9 
+q1440.loc.my-MM	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\1040\1041\1042\1043\1044\1045\1046\1047\1048\1049 digits=2 paper=9 
+q1440.loc.mzn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.mzn-IR	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.naq	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.naq-NA	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nb	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nb-NO	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nb-SJ	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nd	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nd-ZW	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nds	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nds-DE	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nds-NL	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ne	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.ne-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=2 paper=9 
+q1440.loc.ne-NP	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=1 paper=9 
+q1440.loc.nl	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nl-AW	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nl-BE	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nl-BQ	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nl-CW	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nl-NL	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nl-SR	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nl-SX	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nmg	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nmg-CM	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nn	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nn-NO	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nnh	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nnh-CM	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.no	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nqo	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=\060C native=\07C0\07C1\07C2\07C3\07C4\07C5\07C6\07C7\07C8\07C9 digits=2 paper=9 
+q1440.loc.nqo-GN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=\060C native=\07C0\07C1\07C2\07C3\07C4\07C5\07C6\07C7\07C8\07C9 digits=2 paper=9 
+q1440.loc.nr	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nr-ZA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nso	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nso-ZA	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nus	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nus-SS	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nyn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.nyn-UG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.oc	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.oc-ES	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.oc-FR	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.om	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.om-ET	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.om-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.or	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0B66\0B67\0B68\0B69\0B6A\0B6B\0B6C\0B6D\0B6E\0B6F digits=1 paper=9 
+q1440.loc.or-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0B66\0B67\0B68\0B69\0B6A\0B6B\0B6C\0B6D\0B6E\0B6F digits=1 paper=9 
+q1440.loc.os	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.os-GE	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.os-RU	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pa	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0A66\0A67\0A68\0A69\0A6A\0A6B\0A6C\0A6D\0A6E\0A6F digits=1 paper=9 
+q1440.loc.pa-Arab	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.pa-Arab-PK	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.pa-Guru	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0A66\0A67\0A68\0A69\0A6A\0A6B\0A6C\0A6D\0A6E\0A6F digits=1 paper=9 
+q1440.loc.pa-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0A66\0A67\0A68\0A69\0A6A\0A6B\0A6C\0A6D\0A6E\0A6F digits=1 paper=9 
+q1440.loc.pap	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.pap-029	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.pcm	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pcm-Latn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pcm-Latn-NG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pl	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pl-PL	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.prg	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.prg-001	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ps	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.ps-AF	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.ps-PK	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.pt	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pt-AO	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pt-BR	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pt-CH	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pt-CV	OK	0	kept	dec=, thou=\00A0 mondec=$ monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pt-GQ	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pt-GW	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pt-LU	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pt-MO	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pt-MZ	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pt-PT	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pt-ST	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.pt-TL	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.quc	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.quc-Latn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.quc-Latn-GT	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.quz	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.quz-BO	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.quz-EC	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=1 
+q1440.loc.quz-PE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.raj	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.raj-Deva	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.raj-Deva-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.rm	OK	0	kept	dec=. thou=\2019 mondec=. monthou=\2019 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.rm-CH	OK	0	kept	dec=. thou=\2019 mondec=. monthou=\2019 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.rn	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.rn-BI	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ro	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ro-MD	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ro-RO	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.rof	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.rof-TZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ru	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ru-BY	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ru-KG	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ru-KZ	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ru-MD	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ru-RU	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ru-UA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.rw	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.rw-RW	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.rwk	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.rwk-TZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sa	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=2 paper=9 
+q1440.loc.sa-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0966\0967\0968\0969\096A\096B\096C\096D\096E\096F digits=2 paper=9 
+q1440.loc.sah	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sah-RU	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.saq	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.saq-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sat	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.sat-Olck	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.sat-Olck-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=2 paper=9 
+q1440.loc.sbp	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sbp-TZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sc	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sc-Latn	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sc-Latn-IT	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sd	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.sd-Arab	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.sd-Arab-PK	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.sd-Deva	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.sd-Deva-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.se	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.se-FI	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.se-NO	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.se-SE	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.seh	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.seh-MZ	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ses	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ses-ML	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sg	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sg-CF	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.shi	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.shi-Latn	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.shi-Latn-MA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.shi-Tfng	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.shi-Tfng-MA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.si	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.si-LK	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sk	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sk-SK	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sl	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sl-SI	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sma	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sma-NO	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sma-SE	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.smj	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.smj-NO	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.smj-SE	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.smn	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.smn-FI	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sms	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sms-FI	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sn-Latn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sn-Latn-ZW	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.so	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.so-DJ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.so-ET	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.so-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.so-SO	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sq	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sq-AL	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sq-MK	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sq-XK	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sr	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sr-Cyrl	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sr-Cyrl-BA	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sr-Cyrl-ME	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sr-Cyrl-RS	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sr-Cyrl-XK	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sr-Latn	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sr-Latn-BA	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sr-Latn-ME	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sr-Latn-RS	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sr-Latn-XK	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ss	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ss-SZ	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ss-ZA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ssy	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ssy-ER	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.st	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.st-LS	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.st-ZA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.su	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.su-Latn	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.su-Latn-ID	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sv	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sv-AX	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sv-FI	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sv-SE	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sw	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sw-CD	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sw-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sw-TZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.sw-UG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.syr	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.syr-SY	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.ta	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0BE6\0BE7\0BE8\0BE9\0BEA\0BEB\0BEC\0BED\0BEE\0BEF digits=1 paper=9 
+q1440.loc.ta-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0BE6\0BE7\0BE8\0BE9\0BEA\0BEB\0BEC\0BED\0BEE\0BEF digits=1 paper=9 
+q1440.loc.ta-LK	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0BE6\0BE7\0BE8\0BE9\0BEA\0BEB\0BEC\0BED\0BEE\0BEF digits=1 paper=9 
+q1440.loc.ta-MY	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0BE6\0BE7\0BE8\0BE9\0BEA\0BEB\0BEC\0BED\0BEE\0BEF digits=1 paper=9 
+q1440.loc.ta-SG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0BE6\0BE7\0BE8\0BE9\0BEA\0BEB\0BEC\0BED\0BEE\0BEF digits=1 paper=9 
+q1440.loc.te	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0C66\0C67\0C68\0C69\0C6A\0C6B\0C6C\0C6D\0C6E\0C6F digits=1 paper=9 
+q1440.loc.te-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0C66\0C67\0C68\0C69\0C6A\0C6B\0C6C\0C6D\0C6E\0C6F digits=1 paper=9 
+q1440.loc.teo	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.teo-KE	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.teo-UG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tg	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tg-Cyrl	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tg-Cyrl-TJ	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.th	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0E50\0E51\0E52\0E53\0E54\0E55\0E56\0E57\0E58\0E59 digits=1 paper=9 
+q1440.loc.th-TH	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=\0E50\0E51\0E52\0E53\0E54\0E55\0E56\0E57\0E58\0E59 digits=1 paper=9 
+q1440.loc.ti	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ti-ER	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ti-ET	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tig	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tig-ER	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tk	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tk-TM	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tn	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tn-BW	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tn-ZA	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.to	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.to-TO	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tr	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tr-CY	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tr-TR	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ts	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ts-ZA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tt	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tt-RU	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.twq	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.twq-NE	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tzm	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tzm-Arab	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.tzm-Arab-MA	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\0660\0661\0662\0663\0664\0665\0666\0667\0668\0669 digits=0 paper=9 
+q1440.loc.tzm-Latn	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tzm-Latn-DZ	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tzm-Latn-MA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tzm-Tfng	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.tzm-Tfng-MA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ug	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.ug-CN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.uk	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.uk-UA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ur	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=1 paper=9 
+q1440.loc.ur-IN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=\066A permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.ur-PK	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=1 paper=9 
+q1440.loc.uz	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.uz-Arab	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.uz-Arab-AF	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=\06F0\06F1\06F2\06F3\06F4\06F5\06F6\06F7\06F8\06F9 digits=2 paper=9 
+q1440.loc.uz-Cyrl	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.uz-Cyrl-UZ	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.uz-Latn	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.uz-Latn-UZ	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.vai	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\A620\A621\A622\A623\A624\A625\A626\A627\A628\A629 digits=1 paper=9 
+q1440.loc.vai-Latn	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\A620\A621\A622\A623\A624\A625\A626\A627\A628\A629 digits=1 paper=9 
+q1440.loc.vai-Latn-LR	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\A620\A621\A622\A623\A624\A625\A626\A627\A628\A629 digits=1 paper=9 
+q1440.loc.vai-Vaii	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\A620\A621\A622\A623\A624\A625\A626\A627\A628\A629 digits=1 paper=9 
+q1440.loc.vai-Vaii-LR	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\A620\A621\A622\A623\A624\A625\A626\A627\A628\A629 digits=1 paper=9 
+q1440.loc.ve	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.ve-ZA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.vi	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.vi-VN	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.vo	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.vo-001	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.vun	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.vun-TZ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.wae	OK	0	kept	dec=, thou=\2019 mondec=, monthou=\2019 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.wae-CH	OK	0	kept	dec=, thou=\2019 mondec=, monthou=\2019 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.wal	OK	0	kept	dec=. thou=\2019 mondec=. monthou=\2019 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.wal-ET	OK	0	kept	dec=. thou=\2019 mondec=. monthou=\2019 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.wo	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.wo-SN	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.x-IV_mathan	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos=+ percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.xh	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.xh-ZA	OK	0	kept	dec=. thou=\00A0 mondec=. monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.xog	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.xog-UG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.yav	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.yav-CM	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.yi	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.yi-001	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.yo	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.yo-BJ	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.yo-NG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.yrl	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.yrl-Latn	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.yrl-Latn-BR	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.yrl-Latn-CO	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.yrl-Latn-VE	OK	0	kept	dec=, thou=. mondec=, monthou=. neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=1 
+q1440.loc.zgh	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.zgh-Tfng	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.zgh-Tfng-MA	OK	0	kept	dec=, thou=\00A0 mondec=, monthou=\00A0 neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.zh	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-CN	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-CN_phoneb	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-CN_stroke	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-Hans	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-Hans-HK	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\3007\4E00\4E8C\4E09\56DB\4E94\516D\4E03\516B\4E5D digits=1 paper=9 
+q1440.loc.zh-Hans-MO	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=\3007\4E00\4E8C\4E09\56DB\4E94\516D\4E03\516B\4E5D digits=1 paper=9 
+q1440.loc.zh-Hant	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-HK	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-HK_radstr	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-MO	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-MO_radstr	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-MO_stroke	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-SG	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-SG_phoneb	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-SG_stroke	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-TW	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-TW_pronun	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zh-TW_radstr	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=, native=0123456789 digits=1 paper=9 
+q1440.loc.zu	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.zu-ZA	OK	0	kept	dec=. thou=, mondec=. monthou=, neg=- pos= percent=% permille=\2030 list=; native=0123456789 digits=1 paper=9 
+q1440.loc.end	INFO	-	-	starts=1

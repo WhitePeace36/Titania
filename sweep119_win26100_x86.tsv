@@ -1,0 +1,111 @@
+#oracle v2 suite=q1440imp ptr=4 groups=7
+q1440.imp_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.imp_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.imp_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.imp_env.end	INFO	-	-	starts=1
+q1440.mta_holds.xaudio2_9	OK	0x00000000	-	mv=80070490 before=800401F0/-1/0/800401F0 create=800401F0/-1/0/800401F0 mv_snap=800401F0/-1/0/800401F0 after=800401F0/-1/0/800401F0
+q1440.mta_holds.dsound8	OK	0x88780078	-	before=800401F0/-1/0/800401F0 during=800401F0/-1/0/800401F0 after=800401F0/-1/0/800401F0
+q1440.mta_holds.dsound_capture8	OK	0x88780078	-	before=800401F0/-1/0/800401F0 during=800401F0/-1/0/800401F0 after=800401F0/-1/0/800401F0
+q1440.mta_holds.mmdev_audioclient	OK	0x00000000	-	ep=80070490 act=80004001 init=80004001 before=800401F0/-1/0/800401F0 enum=800401F0/-1/0/800401F0 init_snap=800401F0/-1/0/800401F0 after=800401F0/-1/0/800401F0
+q1440.mta_holds.mf_startup_full	OK	0x00000000	-	before=800401F0/-1/0/800401F0 during=00000000/1/1/00000000 after=800401F0/-1/0/800401F0
+q1440.mta_holds.mf_startup_lite	OK	0x00000000	-	before=800401F0/-1/0/800401F0 during=00000000/1/1/00000000 after=800401F0/-1/0/800401F0
+q1440.mta_holds.filter_graph	OK	0x00000000	-	before=800401F0/-1/0/800401F0 during=00000000/1/1/00000000 after=800401F0/-1/0/800401F0
+q1440.mta_holds.filter_graph_nothread	OK	0x00000000	-	before=800401F0/-1/0/800401F0 during=800401F0/-1/0/800401F0 after=800401F0/-1/0/800401F0
+q1440.mta_holds.wbem_locator	OK	0x00000000	-	before=800401F0/-1/0/800401F0 during=800401F0/-1/0/800401F0 after=800401F0/-1/0/800401F0
+q1440.mta_holds.bits_mgr	OK	0x00000000	-	before=800401F0/-1/0/800401F0 during=800401F0/-1/0/800401F0 after=800401F0/-1/0/800401F0
+q1440.mta_holds.net_list_mgr	OK	0x00000000	-	before=800401F0/-1/0/800401F0 during=800401F0/-1/0/800401F0 after=800401F0/-1/0/800401F0
+q1440.mta_holds.uiautomation	OK	0x00000000	-	before=800401F0/-1/0/800401F0 during=00000000/1/1/00000000 after=00000000/1/1/00000000
+q1440.mta_holds.sp_voice	OK	0x00000000	-	before=800401F0/-1/0/800401F0 during=800401F0/-1/0/800401F0 after=800401F0/-1/0/800401F0
+q1440.mta_holds.net_list_mgr_advise	OK	0x00000000	-	adv=00000000 before=800401F0/-1/0/800401F0 during=800401F0/-1/0/800401F0 after=800401F0/-1/0/800401F0
+q1440.mta_holds.ro_init_mta	OK	0x00000000	-	before=800401F0/-1/0/800401F0 during=00000000/1/1/00000000 after=800401F0/-1/0/800401F0
+q1440.mta_holds.dinput8	OK	0x00000000	-	before=800401F0/-1/0/800401F0 during=800401F0/-1/0/800401F0 after=800401F0/-1/0/800401F0
+q1440.mta_holds.gdiplus	OK	0	0	before=800401F0/-1/0/800401F0 during=800401F0/-1/0/800401F0 after=800401F0/-1/0/800401F0
+q1440.mta_holds.d3d11	OK	0x00000000	-	drv=hw before=800401F0/-1/0/800401F0 during=800401F0/-1/0/800401F0 after=800401F0/-1/0/800401F0
+q1440.mta_holds.dxgi_factory1	OK	0x00000000	-	before=800401F0/-1/0/800401F0 during=800401F0/-1/0/800401F0 after=800401F0/-1/0/800401F0
+q1440.mta_holds.ro_implicit_mta_leak	OK	0x00000000	-	inc=00000000 during=00000000/1/1/00000000 after=00000000/1/1/00000000
+q1440.mta_holds.end	INFO	-	-	starts=21
+q1440.cb_apts.shcreatethread.none	OK	1	0	ran=1 snap=800401F0/-1/0/800401F0 ole_get=00000000 ole_set=800401F0 gui=1
+q1440.cb_apts.shcreatethread.coinit_sta	OK	1	0	ran=1 snap=00000000/3/0/00000000 ole_get=00000000 ole_set=800401F0 gui=1
+q1440.cb_apts.shcreatethread.coinit_mta	OK	1	0	ran=1 snap=00000000/1/0/00000000 ole_get=00000000 ole_set=800401F0 gui=1
+q1440.cb_apts.shcreatethread.oleinitialize	OK	1	0	ran=1 snap=00000000/3/0/00000000 ole_get=00000000 ole_set=00000000 gui=1
+q1440.cb_apts.shcreatethread.freelibandexit	OK	1	0	ran=1 snap=800401F0/-1/0/800401F0 ole_get=00000000 ole_set=800401F0 gui=1
+q1440.cb_apts.tp_work.no_mta	OK	1	kept	snap=800401F0/-1/0/800401F0
+q1440.cb_apts.tp_work.with_mta	OK	0x00000000	-	during=00000000/1/1/00000000 after=800401F0/-1/0/800401F0
+q1440.cb_apts.mf_workitem.standard	OK	0x00000000	-	up=00000000 alloc=00000000 ran=1 snap=00000000/1/0/00000000 gui=0
+q1440.cb_apts.mf_workitem.multithreaded	OK	0x00000000	-	up=00000000 alloc=00000000 ran=1 snap=00000000/1/0/00000000 gui=0
+q1440.cb_apts.mf_workitem.window_wq	OK	0x00000000	-	up=00000000 alloc=00000000 ran=1 snap=00000000/1/0/00000000 gui=1
+q1440.cb_apts.timesetevent.no_mta	OK	1	0	ran=1 snap=800401F0/-1/0/800401F0
+q1440.cb_apts.timesetevent.with_mta	OK	1	0	ran=1 snap=00000000/1/1/00000000
+q1440.cb_apts.dispatcher_queue.current.none	OK	0x00000000	-	ctrl=1
+q1440.cb_apts.dispatcher_queue.current.asta	OK	0x00000000	-	ctrl=1
+q1440.cb_apts.dispatcher_queue.current.sta	OK	0x00000000	-	ctrl=1
+q1440.cb_apts.dispatcher_queue.current.sta_on_sta_thread	OK	0x00000000	-	ctrl=1
+q1440.cb_apts.dispatcher_queue.current.invalid3	OK	0x00000000	-	ctrl=1
+q1440.cb_apts.dispatcher_queue.dedicated.none	OK	0x80070057	-	getq=80004001 enq=80004001/0 ran=0 snap=00000000/0/0/00000000 gui=0
+q1440.cb_apts.dispatcher_queue.dedicated.asta	OK	0x00000000	-	getq=00000000 enq=00000000/1 ran=1 snap=00000000/3/0/00000000 gui=1
+q1440.cb_apts.dispatcher_queue.dedicated.sta	OK	0x00000000	-	getq=00000000 enq=00000000/1 ran=1 snap=00000000/3/0/00000000 gui=1
+q1440.cb_apts.end	INFO	-	-	starts=21
+q1440.com_sidefx.mf_wsa.full	OK	0x00000000	-	before=0/10093 during=0/10093 after=0/10093
+q1440.com_sidefx.mf_wsa.lite	OK	0x00000000	-	before=0/10093 during=0/10093 after=0/10093
+q1440.com_sidefx.coinitsec.before_com	OK	0x800401F0	-	-
+q1440.com_sidefx.coinitsec.explicit_twice	OK	0x80010119	-	first=00000000
+q1440.com_sidefx.coinitsec.after_marshal	OK	0x80010119	-	marshal=00000000
+q1440.com_sidefx.coinitsec.reset_after_sta_exit	OK	0x00000000	-	first=00000000
+q1440.com_sidefx.coinitsec.reset_after_mta_cookie	OK	0x00000000	-	first=00000000
+q1440.com_sidefx.ole_clip.uninit	OK	0x00000000	-	set_null=800401F0
+q1440.com_sidefx.ole_clip.mta	OK	0x00000000	-	set_null=800401F0
+q1440.com_sidefx.ole_clip.sta_only	OK	0x00000000	-	set_null=800401F0
+q1440.com_sidefx.ole_clip.outer_coinit_uninit	OK	0x00000000	-	co=00000000 ole=00000000 cur1=00000000 cur2=00000001 refs=2/2/2
+q1440.com_sidefx.gdip_shutdown.zero	OK	0	kept	up=0/-1 brush_mid=18 brush_after_all=18
+q1440.com_sidefx.gdip_shutdown.bogus	OK	0	kept	up=0/-1 brush_mid=18 brush_after_all=18
+q1440.com_sidefx.gdip_shutdown.double_with_second	OK	0	kept	up=0/0 brush_mid=18 brush_after_all=18
+q1440.com_sidefx.mf_session.before_startup	OK	0xC00D3E85	-	clock=C00D3E85
+q1440.com_sidefx.mf_session.after_startup	OK	0x00000000	-	clock=00000000
+q1440.com_sidefx.mta_cookie.null	EXC:C0000005	-	-	-
+q1440.com_sidefx.mta_cookie.forged_magic	CRASH:C0000374	-	-	-
+q1440.com_sidefx.mta_cookie.double_dec	CRASH:C0000374	-	-	-
+q1440.com_sidefx.end	INFO	-	-	starts=20
+q1440.core_loader.sock_iocp.socket_default	OK	1	kept	iocp_ok=1 tpio_ok=1 tpio_err=-1
+q1440.core_loader.sock_iocp.wsasocket_sync	OK	0	87	iocp_ok=0 tpio_ok=0 tpio_err=87
+q1440.core_loader.sock_iocp.wsasocket_overlapped	OK	1	kept	iocp_ok=1 tpio_ok=1 tpio_err=-1
+q1440.core_loader.sock_iocp.so_opentype_sync	OK	0	87	iocp_ok=0 tpio_ok=0 tpio_err=87
+q1440.core_loader.actctx.inheritance	OK	1	kept	ct=1 quwi=1 tp_both=1 tp_create_only=1 tp_submit_only=0
+q1440.core_loader.lasterr.tls_get_value_null	OK	0	0	-
+q1440.core_loader.lasterr.tls_get_value_nonnull	OK	4660	0	-
+q1440.core_loader.lasterr.tls_get_value2	OK	4660	kept	-
+q1440.core_loader.lasterr.heap_alloc_ok	OK	1	kept	-
+q1440.core_loader.lasterr.reg_open_key_ok	OK	0	kept	-
+q1440.core_loader.lasterr.reg_open_key_missing	OK	2	kept	-
+q1440.core_loader.lasterr.create_event_new_and_existing	OK	1	183	first_ok=1 first_err=0
+q1440.core_loader.lasterr.get_module_handle_ok	OK	1	kept	-
+q1440.core_loader.lasterr.get_module_handle_missing	OK	0	126	-
+q1440.core_loader.dll_class.riched20	OK	1	0	before=0/0 after=1/1 unload=0/0
+q1440.core_loader.dll_class.msftedit	OK	1	203	before=0 after=1 unload=0
+q1440.core_loader.dll_class.comctl32	OK	1	kept	pre_mod=0 before=1/1/1/1 after=1/1/1/1 icc_dt=1
+q1440.core_loader.end	INFO	-	-	starts=4
+q1440.ui_gdi.isguithread.gdi_compatdc	OK	1	kept	before=0 after=1
+q1440.ui_gdi.isguithread.gdi_brush	OK	1	kept	before=0 after=1
+q1440.ui_gdi.isguithread.user_peekmsg	OK	1	kept	before=0 after=1
+q1440.ui_gdi.isguithread.isgui_true	OK	1	kept	before=0 after=1
+q1440.ui_gdi.postthreadmsg.non_gui	OK	0	1444	gui_after_fail=0 post2_ok=1 got_msg=1
+q1440.ui_gdi.enablewindow.focused_child	OK	0	kept	focus_before=1 focus_null_after_dis=0 killfocus=0 child_en_dis=1 focus_restored=1 child_en_en=1
+q1440.ui_gdi.caret.paint_and_destroy	OK	1	kept	create=1 show=1 hwnd=1/1/1/0 blink=1/0/1/0
+q1440.ui_gdi.dialogbox.owner_order	OK	42	0	en_init=0 child_focus_init=1 en_destroy=1 en_after=1
+q1440.ui_gdi.wm_print.prf_nonclient	OK	1	0	nc_drawn=1 green_nc_only=0 green_both=1 client_offset_y=31 top_green_y=31
+q1440.ui_gdi.end	INFO	-	-	starts=1
+q1440.shell_net_crypto.knownfolder.system	OK	0x00000000	-	dv=00000000 ex_before=1 ex_after0=1 create=80004001 ex_after_cr=-1
+q1440.shell_net_crypto.knownfolder.desktop	OK	0x00000000	-	dv=00000000 ex_before=1 ex_after0=1 create=80004001 ex_after_cr=-1
+q1440.shell_net_crypto.knownfolder.saved_games	OK	0x00000000	-	dv=00000000 ex_before=1 ex_after0=1 create=80004001 ex_after_cr=-1
+q1440.shell_net_crypto.knownfolder.playlists	OK	0x80070002	-	dv=00000000 ex_before=0 ex_after0=0 create=00000000 ex_after_cr=1
+q1440.shell_net_crypto.knownfolder.game_tasks	OK	0x00000000	-	dv=00000000 ex_before=1 ex_after0=1 create=80004001 ex_after_cr=-1
+q1440.shell_net_crypto.shellexec.app_paths_with_ext	OK	0	2	child=missing
+q1440.shell_net_crypto.shellexec.app_paths_no_ext	OK	0	2	child=missing
+q1440.shell_net_crypto.winhttp_decomp.invalid_flag	OK	0	87	-
+q1440.shell_net_crypto.winhttp_decomp.gzip_only	OK	1	0	ae=gzip decoded=1 ce=0/12150 cl=0/12150
+q1440.shell_net_crypto.winhttp_decomp.deflate_only	OK	1	0	ae=deflate decoded=0 ce=0/12150 cl=0/12150
+q1440.shell_net_crypto.winhttp_decomp.both	OK	1	0	ae=gzip, deflate decoded=1 ce=0/12150 cl=0/12150
+q1440.shell_net_crypto.winhttp_decomp.override_manual_ae	OK	1	0	ae=br, identity, gzip decoded=1 ce=0/12150 cl=0/12150
+q1440.shell_net_crypto.wininet_decoding.no_manual_ae	OK	1	0	ae=<none> decoded=0 ce=1/0 cl=1/0 raw_ce=1
+q1440.shell_net_crypto.wininet_decoding.with_manual_ae	OK	1	0	ae=gzip decoded=1 ce=0/12150 cl=0/12150 raw_ce=0
+q1440.shell_net_crypto.crypto.default_provider_override	OK	1	0	set=0/0 acq=1/1 enh=Microsoft Strong Cryptographic Provider base=Microsoft Strong Cryptographic Provider
+q1440.shell_net_crypto.end	INFO	-	-	starts=1

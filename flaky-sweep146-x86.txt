@@ -1,0 +1,2 @@
+q1440.s146_com_net_crt.S146-WO-61.wininet_crackurl_createurl_combine_time
+q1440.s146_rp_a.S146-RP-10.atl_axwininit_and_comdlg32_ord101_loadalterbitmap

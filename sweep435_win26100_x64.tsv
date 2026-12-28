@@ -1,0 +1,140 @@
+#oracle v2 suite=q1440icb ptr=8 groups=5
+q1440.exact.x64	INFO	-	-	nothing to ask
+q1440.exact.end	INFO	-	-	starts=1
+q1440.cb.NtClose_bad_handle	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=0 APCs=0 entries=1 they: NtClose+ ax=C0000008 sp%16=8;
+q1440.cb.RaiseException	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=1 APCs=0 entries=0 they:
+q1440.cb.int3	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=1 APCs=0 entries=1 they: KiUserExceptionDispatcher ax=0 sp%16=0;
+q1440.cb.user_APC	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=0 APCs=1 entries=2 they: NtQueueApcThreadEx2+ ax=0 sp%16=8; KiUserApcDispatcher ax=C0 sp%16=0;
+q1440.cb.new_thread	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=0 APCs=0 entries=11 they: NtCreateThreadEx+ ax=0 sp%16=8; (other thread)NtSetEvent+ ax=0 sp%16=8; (other thread)NtTestAlert+ ax=0 sp%16=8; (other thread)LdrInitializeThunk ax=0 sp%16=8; (other thread)NtSetInformationThread+ ax=0 sp%16=8; (other thread)NtDeviceIoControlFile+ ax=C00700BB sp%16=8; (other thread)NtSetEvent+ ax=0 sp%16=8; (other thread)NtTestAlert+ ax=0 sp%16=8; (other thread)NtQueryInformationThread+ ax=0 sp%16=8; (other thread)NtSetEvent+ ax=0 sp%16=8; NtWaitForSingleObject+ ax=0 sp%16=8;
+q1440.cb.window_procedure	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=0 APCs=0 entries=6 they: NtUserMessageCall+ ax=1 sp%16=8; KiUserCallbackDispatcher ax=0 sp%16=0; KiUserCallbackDispatcher ax=0 sp%16=0; NtUserMessageCall+ ax=0 sp%16=8; KiUserCallbackDispatcher ax=0 sp%16=0; NtUserSetWindowPos+ ax=1 sp%16=8;
+q1440.cb.Sleep	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=0 APCs=0 entries=3 they: (other thread)NtSetEvent+ ax=0 sp%16=8; (other thread)NtTestAlert+ ax=0 sp%16=8; NtDelayExecution+ ax=0 sp%16=8;
+q1440.cb.set_to_NULL	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=0 APCs=0 entries=0 they:
+q1440.cb.end	INFO	-	-	starts=9
+q1440.other.SeDebugPrivilege_enabled.all_access	OK	0x00000000	-	privilege_call=1 open=yes status=00000000 child_exit=27 calls_there=5 or more
+q1440.other.SeDebugPrivilege_disabled.all_access	OK	0x00000000	-	privilege_call=1 open=yes status=C0000061 child_exit=27 calls_there=0
+q1440.other.SeDebugPrivilege_removed.all_access	OK	0x00000000	-	privilege_call=1 open=yes status=C0000061 child_exit=27 calls_there=0
+q1440.other.SeDebugPrivilege_enabled.PROCESS_SET_INFORMATION	OK	0x00000000	-	privilege_call=1 open=yes status=00000000 child_exit=27 calls_there=5 or more
+q1440.other.SeDebugPrivilege_disabled.PROCESS_SET_INFORMATION	OK	0x00000000	-	privilege_call=1 open=yes status=C0000061 child_exit=27 calls_there=0
+q1440.other.SeDebugPrivilege_enabled.QUERY_only	OK	0x00000000	-	privilege_call=1 open=yes status=C0000022 child_exit=27 calls_there=0
+q1440.other.SeDebugPrivilege_disabled.own_process_by_a_real_handle	OK	0x00000000	-	privilege_call=1 status=00000000 off=00000000 called=yes
+q1440.other.SeDebugPrivilege_disabled.NULL_callback	OK	0x00000000	-	privilege_call=1 open=yes status=C0000061 child_exit=27 calls_there=0
+q1440.other.end	INFO	-	-	starts=9
+q1440.boot.RtlLockBootStatusData	OK	0x00000000	-	status=C00000BB
+q1440.boot.RtlGetSystemBootStatus.item_0	OK	0x00000000	-	(returned=77 written=0) 0-3:C0000023 (returned=4 written=4) 4-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=0
+q1440.boot.RtlGetSystemBootStatus.item_1	OK	0x00000000	-	(returned=77 written=0) 0-3:C0000023 (returned=4 written=4) 4-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=0
+q1440.boot.RtlGetSystemBootStatus.item_2	OK	0x00000000	-	(returned=77 written=0) 0-0:C0000023 (returned=1 written=1) 1-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=0
+q1440.boot.RtlGetSystemBootStatus.item_3	OK	0x00000000	-	(returned=77 written=0) 0-0:C0000023 (returned=1 written=1) 1-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=0
+q1440.boot.RtlGetSystemBootStatus.item_4	OK	0x00000000	-	(returned=77 written=0) 0-0:C0000023 (returned=1 written=1) 1-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=0
+q1440.boot.RtlGetSystemBootStatus.item_5	OK	0x00000000	-	(returned=77 written=0) 0-0:C0000023 (returned=1 written=1) 1-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=0
+q1440.boot.RtlGetSystemBootStatus.item_6	OK	0x00000000	-	(returned=77 written=0) 0-0:C0000023 (returned=1 written=1) 1-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=0
+q1440.boot.RtlGetSystemBootStatus.item_7	OK	0x00000000	-	(returned=77 written=0) 0-31:C0000023 (returned=32 written=32) 32-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=C0000023
+q1440.boot.RtlGetSystemBootStatus.item_8	OK	0x00000000	-	(returned=77 written=0) 0-0:C0000023 (returned=1 written=1) 1-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=0
+q1440.boot.RtlGetSystemBootStatus.item_9	OK	0x00000000	-	(returned=77 written=0) 0-0:C0000023 (returned=1 written=1) 1-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=0
+q1440.boot.RtlGetSystemBootStatus.item_10	OK	0x00000000	-	(returned=77 written=0) 0-3:C0000023 (returned=4 written=4) 4-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=0
+q1440.boot.RtlGetSystemBootStatus.item_11	OK	0x00000000	-	(returned=77 written=0) 0-3:C0000023 (returned=4 written=4) 4-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=0
+q1440.boot.RtlGetSystemBootStatus.item_12	OK	0x00000000	-	(returned=77 written=0) 0-3:C0000023 (returned=4 written=4) 4-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=0
+q1440.boot.RtlGetSystemBootStatus.item_13	OK	0x00000000	-	(returned=77 written=0) 0-19:C0000023 (returned=20 written=20) 20-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=C0000023
+q1440.boot.RtlGetSystemBootStatus.item_14	OK	0x00000000	-	(returned=77 written=0) 0-40:C0000023  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=C0000023
+q1440.boot.RtlGetSystemBootStatus.item_15	OK	0x00000000	-	(returned=77 written=0) 0-0:C0000023 (returned=1 written=1) 1-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=0
+q1440.boot.RtlGetSystemBootStatus.item_16	OK	0x00000000	-	(returned=77 written=0) 0-31:C0000023 (returned=32 written=32) 32-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=C0000023
+q1440.boot.RtlGetSystemBootStatus.item_17	OK	0x00000000	-	(returned=77 written=0) 0-3:C0000023 (returned=4 written=4) 4-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=0
+q1440.boot.RtlGetSystemBootStatus.item_18	OK	0x00000000	-	(returned=77 written=0) 0-11:C0000023 (returned=12 written=12) 12-40:0  NULL.0=C0000023(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=C0000023
+q1440.boot.RtlGetSystemBootStatus.item_19	OK	0x00000000	-	(returned=77 written=0) 0-40:C000000D  NULL.0=C000000D(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=C000000D
+q1440.boot.RtlGetSystemBootStatus.item_20	OK	0x00000000	-	(returned=77 written=0) 0-40:C000000D  NULL.0=C000000D(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=C000000D
+q1440.boot.RtlGetSystemBootStatus.item_21	OK	0x00000000	-	(returned=77 written=0) 0-40:C000000D  NULL.0=C000000D(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=C000000D
+q1440.boot.RtlGetSystemBootStatus.item_22	OK	0x00000000	-	(returned=77 written=0) 0-40:C000000D  NULL.0=C000000D(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=C000000D
+q1440.boot.RtlGetSystemBootStatus.item_23	OK	0x00000000	-	(returned=77 written=0) 0-40:C000000D  NULL.0=C000000D(returned=77) NULL.4=C0000005(returned=77) NULL.8=C0000005(returned=77) no_returned.4=C000000D
+q1440.boot.RtlGetSystemBootStatusEx.item_0	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_1	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_2	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_3	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_4	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_5	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_6	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_7	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_8	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_9	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_10	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_11	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_12	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_13	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_14	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_15	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_16	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_17	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_18	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_19	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_20	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_21	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_22	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSystemBootStatusEx.item_23	OK	0x00000000	-	(returned=77 written=0) 0-0:C000009A (returned=77 written=0) 1-40:C0000095  NULL.0=C000000D(returned=77) NULL.4=C000000D(returned=77) NULL.8=C000000D(returned=77)
+q1440.boot.RtlGetSetBootStatusData.item_0	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_1	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_2	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_3	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_4	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_5	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_6	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_7	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_8	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_9	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_10	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_11	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_12	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_13	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_14	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_15	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_16	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_17	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_18	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_19	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_20	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_21	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_22	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.RtlGetSetBootStatusData.item_23	OK	0x00000000	-	lock=C00000BB (returned=77 written=0) 0-40:C0000008  NULL.0=C0000008(returned=77) NULL.4=C0000008(returned=77) NULL.8=C0000008(returned=77) no_returned.4=C0000008
+q1440.boot.end	INFO	-	-	starts=2
+q1440.rtl.RtlRegisterAvailableCpusChangeNotification.all_0	OK	0x00000000	-	EXC:C0000005
+q1440.rtl.RtlRegisterAvailableCpusChangeNotification.plain	OK	0x00000000	-	result=00000000 written[3]=0..7
+q1440.rtl.RtlRegisterAvailableCpusChangeNotification.plain_2	OK	0x00000000	-	result=00000000 written[3]=0..7
+q1440.rtl.RtlRegisterAvailableCpusChangeNotification.all_addresses_of_buffers	OK	0x00000000	-	result=00000000 written[3]=0..7
+q1440.rtl.RtlWaitForWnfMetaNotification.all_0	OK	0x00000000	-	EXC:C0000005
+q1440.rtl.RtlWaitForWnfMetaNotification.plain	OK	0x00000000	-	EXC:C0000005
+q1440.rtl.RtlWaitForWnfMetaNotification.plain_2	OK	0x00000000	-	EXC:C0000005
+q1440.rtl.RtlWaitForWnfMetaNotification.all_addresses_of_buffers	OK	0x00000000	-	result=C000000D written[4]=0..3
+q1440.rtl.RtlSetImageMitigationPolicy.all_0	OK	0x00000000	-	result=C000000D
+q1440.rtl.RtlSetImageMitigationPolicy.plain	OK	0x00000000	-	result=00000000 key_afterwards=2
+q1440.rtl.RtlSetImageMitigationPolicy.plain_2	OK	0x00000000	-	result=C000000D key_afterwards=2
+q1440.rtl.RtlSetImageMitigationPolicy.all_addresses_of_buffers	OK	0x00000000	-	result=C000000D key_afterwards=2
+q1440.rtl.RtlQueryImageMitigationPolicy.all_0	OK	0x00000000	-	result=C0000034
+q1440.rtl.RtlQueryImageMitigationPolicy.plain	OK	0x00000000	-	result=00000000
+q1440.rtl.RtlQueryImageMitigationPolicy.plain_2	OK	0x00000000	-	result=C000000D
+q1440.rtl.RtlQueryImageMitigationPolicy.all_addresses_of_buffers	OK	0x00000000	-	result=C000000D
+q1440.rtl.RtlSetFeatureConfigurations.all_0	OK	0x00000000	-	result=C000000D
+q1440.rtl.RtlSetFeatureConfigurations.plain	OK	0x00000000	-	result=00000000
+q1440.rtl.RtlSetFeatureConfigurations.plain_2	OK	0x00000000	-	result=C000000D
+q1440.rtl.RtlSetFeatureConfigurations.all_addresses_of_buffers	OK	0x00000000	-	result=C000000D
+q1440.rtl.RtlReportExceptionEx.all_0	OK	0x00000000	-	result=C00000EF
+q1440.rtl.RtlReportExceptionEx.plain	OK	0x00000000	-	result=C00000EF
+q1440.rtl.RtlReportExceptionEx.plain_2	OK	0x00000000	-	result=C0000008
+q1440.rtl.RtlReportExceptionEx.all_addresses_of_buffers	OK	0x00000000	-	result=C0000008
+q1440.rtl.RtlReportException.all_0	OK	0x00000000	-	EXC:C0000005
+q1440.rtl.RtlReportException.plain	OK	0x00000000	-	result=00000000
+q1440.rtl.RtlReportException.plain_2	OK	0x00000000	-	result=00000000
+q1440.rtl.RtlReportException.all_addresses_of_buffers	OK	0x00000000	-	result=C000000D
+q1440.rtl.RtlWerpReportException.all_0	OK	0x00000000	-	EXC:C0000005
+q1440.rtl.RtlWerpReportException.plain	OK	0x00000000	-	EXC:C0000005
+q1440.rtl.RtlWerpReportException.plain_2	OK	0x00000000	-	EXC:C0000005
+q1440.rtl.RtlWerpReportException.all_addresses_of_buffers	OK	0x00000000	-	result=C000042B written[5]=0..7
+q1440.rtl.RtlGetSystemBootStatusEx.all_0	OK	0x00000000	-	result=C000000D
+q1440.rtl.RtlGetSystemBootStatusEx.plain	OK	0x00000000	-	result=C0000095
+q1440.rtl.RtlGetSystemBootStatusEx.plain_2	OK	0x00000000	-	result=C0000095
+q1440.rtl.RtlGetSystemBootStatusEx.all_addresses_of_buffers	OK	0x00000000	-	result=C0000095
+q1440.rtl.RtlReportSilentProcessExit.all_0	OK	0x00000000	-	result=C000000D
+q1440.rtl.RtlReportSilentProcessExit.plain	OK	0x00000000	-	result=00000000
+q1440.rtl.RtlReportSilentProcessExit.plain_2	OK	0x00000000	-	result=00000000
+q1440.rtl.RtlReportSilentProcessExit.all_addresses_of_buffers	OK	0x00000000	-	result=C0000008
+q1440.rtl.RtlQueryFeatureConfiguration.all_0	OK	0x00000000	-	EXC:C0000005
+q1440.rtl.RtlQueryFeatureConfiguration.plain	OK	0x00000000	-	result=C0000225 written[2]=0..7
+q1440.rtl.RtlQueryFeatureConfiguration.plain_2	OK	0x00000000	-	result=C0000225 written[2]=0..7
+q1440.rtl.RtlQueryFeatureConfiguration.all_addresses_of_buffers	OK	0x00000000	-	result=C000000D
+q1440.rtl.end	INFO	-	-	starts=45

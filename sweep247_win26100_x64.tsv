@@ -1,0 +1,46 @@
+#oracle v2 suite=q1440revoke ptr=8 groups=2
+q1440.encoder.X509_CERT_TO_BE_SIGNED.Parameters_empty	OK	1	0	algorithm_1=NULL algorithm_2=NULL 
+q1440.encoder.X509_CERT_CRL_TO_BE_SIGNED.Parameters_empty	OK	1	0	algorithm_1=NULL 
+q1440.encoder.X509_CERT_TO_BE_SIGNED.Parameters_05_00	OK	1	0	algorithm_1=NULL algorithm_2=NULL 
+q1440.encoder.X509_CERT_CRL_TO_BE_SIGNED.Parameters_05_00	OK	1	0	algorithm_1=NULL 
+q1440.encoder.end	INFO	-	-	starts=1
+q1440.revoke.list_without_it.WinHTTP.nothing_set	OK	0x00000000	-	send=1 receive=1 | send=1 receive=1 ; the_server: request |second| request; the_list_was_fetched=0 time=short
+q1440.revoke.list_without_it.WinHTTP.option_79_1_on_the_request	OK	0x00000000	-	option_79=1 send=1 receive=1 | option_79=1 send=1 receive=1 ; the_server: request |second| request; the_list_was_fetched=1 time=short
+q1440.revoke.list_without_it.WinHTTP.option_79_1_on_the_session	OK	0x00000000	-	option_79=0/87 send=1 receive=1 | option_79=0/87 send=1 receive=1 ; the_server: request |second| request; the_list_was_fetched=0 time=short
+q1440.revoke.list_without_it.WinHTTP.option_79_1_on_the_connection	OK	0x00000000	-	option_79=0/12018 send=1 receive=1 | option_79=0/12018 send=1 receive=1 ; the_server: request |second| request; the_list_was_fetched=0 time=short
+q1440.revoke.list_without_it.WinHTTP.option_79_0_on_the_request	OK	0x00000000	-	option_79=1 send=1 receive=1 | option_79=1 send=1 receive=1 ; the_server: request |second| request; the_list_was_fetched=0 time=short
+q1440.revoke.list_without_it.WinHTTP.option_79_3_on_the_request	OK	0x00000000	-	option_79=0/87 send=1 receive=1 | option_79=0/87 send=1 receive=1 ; the_server: request |second| request; the_list_was_fetched=0 time=short
+q1440.revoke.list_without_it.WinHttpRequest.nothing_set	OK	0x00000000	-	Open=00000000 Send=00000000 Status=200 text=done | Open=00000000 Send=00000000 Status=200 text=done ; the_server: request |second| request; the_list_was_fetched=0 time=short
+q1440.revoke.list_without_it.WinHttpRequest.Option_18_TRUE	OK	0x00000000	-	Option18=00000000 Open=00000000 Send=00000000 Status=200 text=done | Option18=00000000 Open=00000000 Send=00000000 Status=200 text=done ; the_server: request |second| request; the_list_was_fetched=1 time=short
+q1440.revoke.list_without_it.WinINet.nothing_set	OK	0x00000000	-	send=1 security_flags=20000001 | send=1 security_flags=20000001 ; the_server: request |second| request; the_list_was_fetched=1 time=short
+q1440.revoke.list_without_it.webservices.nothing_set	OK	0x00000000	-	WsSendMessage=00000000 | WsSendMessage=00000000 ; the_server: request |second| request; the_list_was_fetched=1 time=short
+q1440.revoke.list_without_it.webservices.property_21_TRUE	OK	0x00000000	-	WsSendMessage=00000000 | WsSendMessage=00000000 ; the_server: request |second| request; the_list_was_fetched=0 time=short
+q1440.revoke.list_without_it.webservices.ignore_10(REVOCATION_OFFLINE)	OK	0x00000000	-	WsSendMessage=00000000 | WsSendMessage=00000000 ; the_server: request |second| request; the_list_was_fetched=1 time=short
+q1440.revoke.list_without_it.webservices.ignore_0	OK	0x00000000	-	WsSendMessage=00000000 | WsSendMessage=00000000 ; the_server: request |second| request; the_list_was_fetched=1 time=short
+q1440.revoke.list_without_it.webservices.ignore_8	OK	0x00000000	-	WsSendMessage=00000000 | WsSendMessage=00000000 ; the_server: request |second| request; the_list_was_fetched=1 time=short
+q1440.revoke.list_without_it.Schannel.CHECK_CHAIN	OK	0x00000000	-	InitializeSecurityContext=00000000 | InitializeSecurityContext=00000000 ; the_server: handshake_done_but_no_request |second| handshake_done_but_no_request; the_list_was_fetched=1 time=short
+q1440.revoke.list_without_it.Schannel.CHECK_CHAIN_EXCLUDE_ROOT	OK	0x00000000	-	InitializeSecurityContext=00000000 | InitializeSecurityContext=00000000 ; the_server: handshake_done_but_no_request |second| handshake_done_but_no_request; the_list_was_fetched=1 time=short
+q1440.revoke.list_without_it.Schannel.CHECK_CHAIN.ignore_NO_CHECK_and_OFFLINE	OK	0x00000000	-	InitializeSecurityContext=00000000 | InitializeSecurityContext=00000000 ; the_server: handshake_done_but_no_request |second| handshake_done_but_no_request; the_list_was_fetched=1 time=short
+q1440.revoke.list_without_it.Schannel.CHECK_END_CERT	OK	0x00000000	-	InitializeSecurityContext=00000000 | InitializeSecurityContext=00000000 ; the_server: handshake_done_but_no_request |second| handshake_done_but_no_request; the_list_was_fetched=1 time=short
+q1440.revoke.list_with_it.WinHTTP.nothing_set	OK	0x00000000	-	send=1 receive=1 | send=1 receive=1 ; the_server: request |second| request; the_list_was_fetched=0 time=short
+q1440.revoke.list_with_it.WinHTTP.option_79_1_on_the_request	OK	0x00000000	-	option_79=1 send=0/12175 secure_failure=4 | option_79=1 send=0/12175 secure_failure=4 ; the_server: handshake_done_but_no_request |second| handshake_done_but_no_request; the_list_was_fetched=1 time=short
+q1440.revoke.list_with_it.WinHTTP.option_79_1_on_the_session	OK	0x00000000	-	option_79=0/87 send=1 receive=1 | option_79=0/87 send=1 receive=1 ; the_server: request |second| request; the_list_was_fetched=0 time=short
+q1440.revoke.list_with_it.WinHTTP.option_79_1_on_the_connection	OK	0x00000000	-	option_79=0/12018 send=1 receive=1 | option_79=0/12018 send=1 receive=1 ; the_server: request |second| request; the_list_was_fetched=0 time=short
+q1440.revoke.list_with_it.WinHTTP.option_79_0_on_the_request	OK	0x00000000	-	option_79=1 send=1 receive=1 | option_79=1 send=1 receive=1 ; the_server: request |second| request; the_list_was_fetched=0 time=short
+q1440.revoke.list_with_it.WinHTTP.option_79_3_on_the_request	OK	0x00000000	-	option_79=0/87 send=1 receive=1 | option_79=0/87 send=1 receive=1 ; the_server: request |second| request; the_list_was_fetched=0 time=short
+q1440.revoke.list_with_it.WinHttpRequest.nothing_set	OK	0x00000000	-	Open=00000000 Send=00000000 Status=200 text=done | Open=00000000 Send=00000000 Status=200 text=done ; the_server: request |second| request; the_list_was_fetched=0 time=short
+q1440.revoke.list_with_it.WinHttpRequest.Option_18_TRUE	OK	0x00000000	-	Option18=00000000 Open=00000000 Send=exception_80072F8A | Option18=00000000 Open=00000000 Send=exception_80072F8A ; the_server: handshake_done_but_no_request |second| handshake_done_but_no_request; the_list_was_fetched=1 time=short
+q1440.revoke.list_with_it.WinINet.nothing_set	OK	0x00000000	-	send=0/12170 security_flags=0 | send=0/12170 security_flags=0 ; the_server: handshake_fails |second| handshake_fails; the_list_was_fetched=1 time=short
+q1440.revoke.list_with_it.webservices.nothing_set	OK	0x00000000	-	WsSendMessage=803D000A | WsSendMessage=803D000A ; the_server: handshake_fails |second| handshake_fails; the_list_was_fetched=1 time=short
+q1440.revoke.list_with_it.webservices.property_21_TRUE	OK	0x00000000	-	WsSendMessage=00000000 | WsSendMessage=00000000 ; the_server: request |second| request; the_list_was_fetched=0 time=short
+q1440.revoke.list_with_it.webservices.ignore_10(REVOCATION_OFFLINE)	OK	0x00000000	-	WsSendMessage=803D000A | WsSendMessage=803D000A ; the_server: handshake_fails |second| handshake_fails; the_list_was_fetched=1 time=short
+q1440.revoke.list_with_it.webservices.ignore_0	OK	0x00000000	-	WsSendMessage=803D000A | WsSendMessage=803D000A ; the_server: handshake_fails |second| handshake_fails; the_list_was_fetched=1 time=short
+q1440.revoke.list_with_it.webservices.ignore_8	OK	0x00000000	-	WsSendMessage=803D000A | WsSendMessage=803D000A ; the_server: handshake_fails |second| handshake_fails; the_list_was_fetched=1 time=short
+q1440.revoke.list_with_it.Schannel.CHECK_CHAIN	OK	0x00000000	-	InitializeSecurityContext=80092010 | InitializeSecurityContext=80092010 ; the_server: handshake_fails |second| handshake_fails; the_list_was_fetched=1 time=short
+q1440.revoke.list_with_it.Schannel.CHECK_CHAIN_EXCLUDE_ROOT	OK	0x00000000	-	InitializeSecurityContext=80092010 | InitializeSecurityContext=80092010 ; the_server: handshake_fails |second| handshake_fails; the_list_was_fetched=1 time=short
+q1440.revoke.list_with_it.Schannel.CHECK_CHAIN.ignore_NO_CHECK_and_OFFLINE	OK	0x00000000	-	InitializeSecurityContext=80092010 | InitializeSecurityContext=80092010 ; the_server: handshake_fails |second| handshake_fails; the_list_was_fetched=1 time=short
+q1440.revoke.list_with_it.Schannel.CHECK_END_CERT	OK	0x00000000	-	InitializeSecurityContext=80092010 | InitializeSecurityContext=80092010 ; the_server: handshake_fails |second| handshake_fails; the_list_was_fetched=1 time=short
+q1440.revoke.list_is_404.webservices.nothing_set	OK	0x00000000	-	WsSendMessage=00000000 | WsSendMessage=00000000 ; the_server: handshake_fails request |second| handshake_fails request; the_list_was_fetched=1 time=short
+q1440.revoke.list_is_404.webservices.ignore_0	OK	0x00000000	-	WsSendMessage=80092013 | WsSendMessage=80092013 ; the_server: handshake_fails |second| handshake_fails; the_list_was_fetched=1 time=short
+q1440.revoke.list_is_404.webservices.ignore_8	OK	0x00000000	-	WsSendMessage=80092013 | WsSendMessage=80092013 ; the_server: handshake_fails |second| handshake_fails; the_list_was_fetched=1 time=short
+q1440.revoke.end	INFO	-	-	starts=1

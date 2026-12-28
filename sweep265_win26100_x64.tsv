@@ -1,0 +1,58 @@
+#oracle v2 suite=q1440media ptr=8 groups=4
+q1440.overlay.CLSID_VideoRenderer.color_key	OK	0x00000000	-	CoCreateInstance=00000000 FindPin(In)=00000000 QueryInterface(IOverlay)=00000000 | GetDefaultColorKey=00000000/type3,0,100010,100010 GetColorKey=8004021A/type0,0,100010,100010 SetColorKey=80040209 GetColorKey=8004021A/type0,0,100010,100010 
+q1440.overlay.CLSID_VideoRenderer.Advise	CRASH:C0000005	-	-	-
+q1440.overlay.CLSID_VideoRenderer.others	CRASH:C0000005	-	-	-
+q1440.overlay.CLSID_VideoRendererDefault.color_key	OK	0x00000000	-	CoCreateInstance=00000000 FindPin(In)=80040216 first_pin=00000000 QueryInterface(IOverlay)=00000000 | GetDefaultColorKey=80004001/type0,0,0,0 GetColorKey=80004001/type0,0,0,0 SetColorKey=80004001 GetColorKey=80004001/type0,0,0,0 
+q1440.overlay.CLSID_VideoRendererDefault.Advise	OK	0x00000000	-	CoCreateInstance=00000000 FindPin(In)=80040216 first_pin=00000000 QueryInterface(IOverlay)=00000000 | Unadvise=80004001 Advise(1)=80004001 Advise(1)_again=80004001 Unadvise=80004001 Unadvise_again=80004001 Advise(0)=80004001 Advise(F)=80004001 Unadvise=80004001 Advise(10h)=80004001 Unadvise=80004001 
+q1440.overlay.CLSID_VideoRendererDefault.others	OK	0x00000000	-	CoCreateInstance=00000000 FindPin(In)=80040216 first_pin=00000000 QueryInterface(IOverlay)=00000000 | SetPalette=80004001 GetPalette=80004001/0 GetWindowHandle=00000000/a_window GetVideoPosition=80004001/1,2,3,4/1,2,3,4 GetClipList=80004001/-1_rectangles 
+q1440.overlay.end	INFO	-	-	starts=7
+q1440.mf.MFLoadSignedLibrary(mfplat.dll)	OK	0x00000000	-	result=80070002 object=0 
+q1440.mf.MFLoadSignedLibrary(mf.dll)	OK	0x00000000	-	result=80070002 object=0 
+q1440.mf.MFLoadSignedLibrary(q264_none.dll)	OK	0x00000000	-	result=80070002 object=0 
+q1440.mf.MFLoadSignedLibrary(kernel32.dll)	OK	0x00000000	-	result=80070002 object=0 
+q1440.mf.MFLoadSignedLibrary()	OK	0x00000000	-	result=80070003 object=0 
+q1440.mf.end	INFO	-	-	starts=6
+q1440.color.CreateMultiProfileTransform.2_to_2	OK	0x00000000	-	transform=1 ok=1 error=0
+q1440.color.CreateMultiProfileTransform.209_to_2	OK	0x00000000	-	transform=1 ok=0 error=2021
+q1440.color.CreateMultiProfileTransform.505_to_2	OK	0x00000000	-	transform=1 ok=0 error=2021
+q1440.color.CreateMultiProfileTransform.506_to_2	OK	0x00000000	-	transform=1 ok=0 error=87
+q1440.color.CreateMultiProfileTransform.601_to_2	OK	0x00000000	-	transform=1 ok=0 error=50
+q1440.color.CreateMultiProfileTransform.50A_to_2	OK	0x00000000	-	transform=1 ok=0 error=87
+q1440.color.CreateMultiProfileTransform.3_to_2	OK	0x00000000	-	transform=1 ok=0 error=87
+q1440.color.CreateMultiProfileTransform.2_to_209	OK	0x00000000	-	transform=1 ok=0 error=2021
+q1440.color.CreateMultiProfileTransform.2_to_505	OK	0x00000000	-	transform=1 ok=0 error=2021
+q1440.color.CreateMultiProfileTransform.2_to_506	OK	0x00000000	-	transform=1 ok=0 error=87
+q1440.color.CreateColorTransformW.target_the_same.2_to_2	OK	0x00000000	-	transform=1 ok=1 error=0
+q1440.color.CreateColorTransformW.target_the_same.209_to_2	OK	0x00000000	-	transform=1 ok=0 error=2021
+q1440.color.CreateColorTransformW.target_the_same.505_to_2	OK	0x00000000	-	transform=1 ok=0 error=2021
+q1440.color.CreateColorTransformW.target_the_same.506_to_2	OK	0x00000000	-	transform=1 ok=0 error=87
+q1440.color.CreateColorTransformW.target_the_same.601_to_2	OK	0x00000000	-	transform=1 ok=0 error=50
+q1440.color.CreateColorTransformW.target_the_same.50A_to_2	OK	0x00000000	-	transform=1 ok=0 error=87
+q1440.color.CreateColorTransformW.target_the_same.3_to_2	OK	0x00000000	-	transform=1 ok=0 error=87
+q1440.color.CreateColorTransformW.target_the_same.2_to_209	OK	0x00000000	-	transform=1 ok=0 error=2021
+q1440.color.CreateColorTransformW.target_the_same.2_to_505	OK	0x00000000	-	transform=1 ok=0 error=2021
+q1440.color.CreateColorTransformW.target_the_same.2_to_506	OK	0x00000000	-	transform=1 ok=0 error=87
+q1440.color.CreateColorTransformW.no_target.2_to_2	OK	0x00000000	-	transform=1 ok=1 error=0
+q1440.color.CreateColorTransformW.no_target.209_to_2	OK	0x00000000	-	transform=1 ok=0 error=2021
+q1440.color.CreateColorTransformW.no_target.505_to_2	OK	0x00000000	-	transform=1 ok=0 error=2021
+q1440.color.CreateColorTransformW.no_target.506_to_2	OK	0x00000000	-	transform=1 ok=0 error=87
+q1440.color.CreateColorTransformW.no_target.601_to_2	OK	0x00000000	-	transform=1 ok=0 error=50
+q1440.color.CreateColorTransformW.no_target.50A_to_2	OK	0x00000000	-	transform=1 ok=0 error=87
+q1440.color.CreateColorTransformW.no_target.3_to_2	OK	0x00000000	-	transform=1 ok=0 error=87
+q1440.color.CreateColorTransformW.no_target.2_to_209	OK	0x00000000	-	transform=1 ok=0 error=2021
+q1440.color.CreateColorTransformW.no_target.2_to_505	OK	0x00000000	-	transform=1 ok=0 error=2021
+q1440.color.CreateColorTransformW.no_target.2_to_506	OK	0x00000000	-	transform=1 ok=0 error=87
+q1440.color.end	INFO	-	-	starts=1
+q1440.ctl.CertVerifyCTLUsage.listed	OK	0x00000000	-	result=1 error=00000000 dwError=00000000 dwFlags=0 list=1 entry=0 signer=1 signer_index=0
+q1440.ctl.CertVerifyCTLUsage.not_listed	OK	0x00000000	-	result=0 error=8009202A dwError=8009202A dwFlags=0 list=0 entry=0 signer=0 signer_index=0
+q1440.ctl.CertVerifyCTLUsage.not_listed.usage_of_no_list	OK	0x00000000	-	result=0 error=80092028 dwError=80092028 dwFlags=0 list=0 entry=0 signer=0 signer_index=0
+q1440.ctl.CertVerifyCTLUsage.not_listed.store_without_a_list	OK	0x00000000	-	result=0 error=80092028 dwError=80092028 dwFlags=0 list=0 entry=0 signer=0 signer_index=0
+q1440.ctl.CertVerifyCTLUsage.not_listed.no_store	OK	0x00000000	-	result=0 error=80092028 dwError=80092028 dwFlags=0 list=0 entry=0 signer=0 signer_index=0
+q1440.ctl.CertVerifyCTLUsage.not_listed.VERIFY_TRUSTED_SIGNERS	OK	0x00000000	-	result=0 error=8009202B dwError=8009202B dwFlags=0 list=0 entry=0 signer=0 signer_index=0
+q1440.ctl.CertVerifyCTLUsage.listed.VERIFY_TRUSTED_SIGNERS	OK	0x00000000	-	result=0 error=8009202B dwError=8009202B dwFlags=0 list=0 entry=0 signer=0 signer_index=0
+q1440.ctl.CertVerifyCTLUsage.SubjectType_1.listed_hash	OK	0x00000000	-	result=1 error=00000000 dwError=00000000 dwFlags=0 list=1 entry=0 signer=1 signer_index=0
+q1440.ctl.CertVerifyCTLUsage.SubjectType_1.other_hash	OK	0x00000000	-	result=0 error=8009202A dwError=8009202A dwFlags=0 list=0 entry=0 signer=0 signer_index=0
+q1440.ctl.CertVerifyCTLUsage.SubjectType_3	OK	0x00000000	-	result=0 error=8009202A dwError=8009202A dwFlags=0 list=0 entry=0 signer=0 signer_index=0
+q1440.ctl.CertVerifyCTLUsage.SubjectType_0	OK	0x00000000	-	result=0 error=8009202A dwError=8009202A dwFlags=0 list=0 entry=0 signer=0 signer_index=0
+q1440.ctl.CertVerifyCTLUsage.listed.usage_of_no_list	OK	0x00000000	-	result=0 error=80092028 dwError=80092028 dwFlags=0 list=0 entry=0 signer=0 signer_index=0
+q1440.ctl.end	INFO	-	-	starts=1

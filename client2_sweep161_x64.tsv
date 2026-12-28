@@ -1,0 +1,130 @@
+#oracle v2 suite=q1440game ptr=8 groups=6
+q1440.game_env.version	INFO	-	-	10.0.26200.10251 product_type=1 (1 client, 3 server) suite=0x100 edition=Enterprise install=Client
+q1440.game_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16374 commit_mib=19318
+q1440.game_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=121
+q1440.game_env.end	INFO	-	-	starts=1
+q1440.thread.setup	INFO	-	-	ready=1 set_in_the_other_process=10000000 get_there=10000000
+q1440.thread.Get.other.main.handle_of_CreateProcess	OK	0x10000000	-	text=[main name] LocalSize=146 last_error=kept
+q1440.thread.Get.other.suspended_before_start.handle_of_CreateProcess	OK	0x10000000	-	text=[] LocalSize=146 last_error=kept
+q1440.thread.Get.other.named.OpenThread_ALL	OK	0x10000000	-	text=[q1440 worker] LocalSize=146 last_error=kept
+q1440.thread.Get.other.named.OpenThread_QUERY_LIMITED	OK	0x10000000	-	text=[q1440 worker] LocalSize=146 last_error=kept
+q1440.thread.Get.other.named.OpenThread_QUERY	OK	0x10000000	-	text=[q1440 worker] LocalSize=146 last_error=kept
+q1440.thread.Get.other.named.OpenThread_SYNCHRONIZE	OK	0xD0000022	-	pointer=NULL last_error=kept
+q1440.thread.Get.other.named.OpenThread_SET_LIMITED	OK	0xD0000022	-	pointer=NULL last_error=kept
+q1440.thread.Get.other.named.OpenThread_SET	OK	0xD0000022	-	pointer=NULL last_error=kept
+q1440.thread.Get.other.named.OpenThread_SET_LIMITED_and_QUERY_LIMITED	OK	0x10000000	-	text=[q1440 worker] LocalSize=146 last_error=kept
+q1440.thread.Get.other.never_named.OpenThread_ALL	OK	0x10000000	-	text=[] LocalSize=146 last_error=kept
+q1440.thread.Get.other.never_named.OpenThread_QUERY_LIMITED	OK	0x10000000	-	text=[] LocalSize=146 last_error=kept
+q1440.thread.Get.other.never_named.OpenThread_QUERY	OK	0x10000000	-	text=[] LocalSize=146 last_error=kept
+q1440.thread.Get.other.never_named.OpenThread_SYNCHRONIZE	OK	0xD0000022	-	pointer=NULL last_error=kept
+q1440.thread.Get.other.never_named.OpenThread_SET_LIMITED	OK	0xD0000022	-	pointer=NULL last_error=kept
+q1440.thread.Get.other.never_named.OpenThread_SET	OK	0xD0000022	-	pointer=NULL last_error=kept
+q1440.thread.Get.other.never_named.OpenThread_SET_LIMITED_and_QUERY_LIMITED	OK	0x10000000	-	text=[] LocalSize=146 last_error=kept
+q1440.thread.Get.other.main.OpenThread_ALL	OK	0x10000000	-	text=[main name] LocalSize=146 last_error=kept
+q1440.thread.Get.other.main.OpenThread_QUERY_LIMITED	OK	0x10000000	-	text=[main name] LocalSize=146 last_error=kept
+q1440.thread.Get.other.main.OpenThread_QUERY	OK	0x10000000	-	text=[main name] LocalSize=146 last_error=kept
+q1440.thread.Get.other.main.OpenThread_SYNCHRONIZE	OK	0xD0000022	-	pointer=NULL last_error=kept
+q1440.thread.Get.other.main.OpenThread_SET_LIMITED	OK	0xD0000022	-	pointer=NULL last_error=kept
+q1440.thread.Get.other.main.OpenThread_SET	OK	0xD0000022	-	pointer=NULL last_error=kept
+q1440.thread.Get.other.main.OpenThread_SET_LIMITED_and_QUERY_LIMITED	OK	0x10000000	-	text=[main name] LocalSize=146 last_error=kept
+q1440.thread.Get.other.ended_thread	OK	0x10000000	-	text=[gone] LocalSize=146 last_error=kept
+q1440.thread.Set.other.never_named.OpenThread_ALL	OK	0x10000000	-	read_back=[set0]
+q1440.thread.Set.other.never_named.OpenThread_QUERY_LIMITED	OK	0xD0000022	-	read_back=[set0]
+q1440.thread.Set.other.never_named.OpenThread_QUERY	OK	0xD0000022	-	read_back=[set0]
+q1440.thread.Set.other.never_named.OpenThread_SYNCHRONIZE	OK	0xD0000022	-	read_back=[set0]
+q1440.thread.Set.other.never_named.OpenThread_SET_LIMITED	OK	0x10000000	-	read_back=[set4]
+q1440.thread.Set.other.never_named.OpenThread_SET	OK	0x10000000	-	read_back=[set5]
+q1440.thread.Set.other.never_named.OpenThread_SET_LIMITED_and_QUERY_LIMITED	OK	0x10000000	-	read_back=[set6]
+q1440.thread.Set.other.named.seen_by_the_other_process	OK	0x10000000	-	it reads 10000000 [from outside]
+q1440.thread.Set.other.NULL_name	OK	0x10000000	-	-
+q1440.thread.Get.other.after_NULL_name	OK	0x10000000	-	text=[] LocalSize=146 last_error=kept
+q1440.thread.Get.other.after_empty_name	OK	0x10000000	-	text=[] LocalSize=146 last_error=kept
+q1440.thread.Get.other.process_ended.main	OK	0x10000000	-	text=[main name] LocalSize=146 last_error=kept
+q1440.thread.Set.other.process_ended.main	OK	0x10000000	-	-
+q1440.thread.Get.other.process_ended.main.after_Set	OK	0x10000000	-	text=[late] LocalSize=146 last_error=kept
+q1440.thread.Get.own.ended_thread	OK	0x10000000	-	text=[mine] LocalSize=146 last_error=kept
+q1440.thread.Set.own.ended_thread	OK	0x10000000	-	-
+q1440.thread.Get.own.ended_thread.after_Set	OK	0x10000000	-	text=[later] LocalSize=146 last_error=kept
+q1440.thread.Get.own.never_named	OK	0x10000000	-	text=[] LocalSize=146 last_error=kept
+q1440.thread.Get.bad_handle	OK	0xD0000008	-	pointer=NULL last_error=kept
+q1440.thread.Get.NULL_handle	OK	0xD0000008	-	pointer=NULL last_error=kept
+q1440.thread.Get.process_handle	OK	0xD0000024	-	pointer=NULL last_error=kept
+q1440.thread.Get.NULL_pointer	EXC:C0000005	-	-	-
+q1440.thread.end	INFO	-	-	starts=1
+q1440.files.dll.msvproc.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.gamemode.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.msmpeg2adec.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.msmpeg2vdec.dll	OK	1	0	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.mfperfhelper.dll	OK	0	126	(LoadLibraryW) System32=0 (no version) SysWOW64=1 (6.2.26100) loaded_from=-
+q1440.files.dll.MDMRegistration.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.drvstore.dll	OK	1	0	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.mfplat.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.mf.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.msmpeg2enc.dll	OK	1	0	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.mfh264enc.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.mfaacenc.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.MP3DMOD.DLL	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.wmvdecod.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.colorcnv.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.resampledmo.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.mfsvr.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.mfh265enc.dll	OK	0	126	(LoadLibraryW) System32=0 (no version) SysWOW64=0 (no version) loaded_from=-
+q1440.files.dll.MSAudDecMFT.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.mfmp4srcsnk.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.dxva2.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.d3d9.dll	OK	1	0	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.xinput1_4.dll	OK	1	0	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.xinput9_1_0.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.XInputUap.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.GameInput.dll	OK	1	0	(LoadLibraryW) System32=1 (0.2309.26100) SysWOW64=1 (0.2309.26100) loaded_from=System32
+q1440.files.dll.gameux.dll	OK	1	0	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.xgameruntime.dll	OK	0	126	(LoadLibraryW) System32=0 (no version) SysWOW64=0 (no version) loaded_from=-
+q1440.files.dll.GamePanel.exe	OK	0	193	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=-
+q1440.files.dll.gamingtcui.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.wmvcore.dll	OK	1	kept	(LoadLibraryW) System32=1 (12.0.26100) SysWOW64=1 (12.0.26100) loaded_from=System32
+q1440.files.dll.wmasf.dll	OK	1	kept	(LoadLibraryW) System32=1 (12.0.26100) SysWOW64=1 (12.0.26100) loaded_from=System32
+q1440.files.dll.quartz.dll	OK	1	0	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.d3dcompiler_47.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.X3DAudio1_7.dll	OK	0	126	(LoadLibraryW) System32=0 (no version) SysWOW64=0 (no version) loaded_from=-
+q1440.files.dll.XAudio2_9.dll	OK	1	0	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.XAudio2_8.dll	OK	1	kept	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.dsound.dll	OK	1	0	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.dinput8.dll	OK	1	0	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.dinput.dll	OK	1	2	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.d3d11.dll	OK	1	0	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.d3d12.dll	OK	1	0	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.D3D12Core.dll	OK	1	0	(LoadLibraryW) System32=1 (6.2.26100) SysWOW64=1 (6.2.26100) loaded_from=System32
+q1440.files.dll.DirectML.dll	OK	1	kept	(LoadLibraryW) System32=1 (5.0.1) SysWOW64=1 (1.15.6) loaded_from=System32
+q1440.files.dll.vulkan-1.dll	OK	1	0	(LoadLibraryW) System32=1 (1.3.300) SysWOW64=1 (1.3.300) loaded_from=System32
+q1440.files.dll.OpenCL.dll	OK	1	kept	(LoadLibraryW) System32=1 (3.0.6) SysWOW64=1 (3.0.6) loaded_from=System32
+q1440.files.exports.msvproc.dll	OK	3	kept	(functions) base=1 names=3 listed=3: DllCanUnloadNow@1 DllGetActivationFactory@3 DllGetClassObject@2 
+q1440.files.exports.gamemode.dll	OK	14	kept	(functions) base=1 names=14 listed=14: CanSetGamingFullScreenExperience@1 GetExpandedResourceExclusiveCpuCount@2 HasExpandedResources@3 IsGamingFullScreenExperienceActive@4 IsGamingFullScreenExperienceSupported@5 MsixvcAddGameToGCS@6 MsixvcAddPackageAsync@7 MsixvcRemediateMutablePackagesForVolumeAsync@8 MsixvcUpdatePolicyString@9 MsixvcUpdatePolicyUInt64@10 RegisterGamingFullScreenExperienceChangeNotification@11 ReleaseExclusiveCpuSets@12 SetGamingFullScreenExperience@13 UnregisterGamingFullScreenExperienceChangeNotification@14 
+q1440.files.exports.msmpeg2adec.dll	OK	4	kept	(functions) base=1 names=4 listed=4: DllCanUnloadNow@1 DllGetClassObject@2 DllRegisterServer@3 DllUnregisterServer@4 
+q1440.files.exports.msmpeg2vdec.dll	OK	8	kept	(functions) base=1 names=8 listed=8: ?GetSurface@CVIDEOfilter@@QEAAJHPEAEJ@Z@6 ?GetSurfaceSize@CVIDEOfilter@@QEAAJHPEAJ@Z@7 ?LoadSurface@CVIDEOfilter@@QEAAJHPEAEK@Z@8 DllCanUnloadNow@1 DllGetClassObject@2 DllRegisterServer@3 DllUnregisterServer@4 GetH264DecoderFunctionTable@5 
+q1440.files.exports.mfperfhelper.dll	SKIP:not_there	-	-	-
+q1440.files.exports.MDMRegistration.dll	OK	16	kept	(functions) base=2 names=16 listed=16: DiscoverManagementService@3 DiscoverManagementServiceEx@4 FindDiscoveryService@2 GetDeviceManagementConfigInfo@5 GetDeviceRegistrationInfo@6 GetManagementAppHyperlink@7 IsDeviceRegisteredWithManagement@8 IsManagementRegistrationAllowed@9 IsMdmUxWithoutAadAllowed@10 RegisterDeviceWithManagement@11 RegisterDeviceWithManagementUsingAADCredentials@12 RegisterDeviceWithManagementUsingAADDeviceCredentials@13 RegisterDeviceWithManagementUsingAADDeviceCredentials2@14 SetDeviceManagementConfigInfo@15 SetManagedExternally@16 UnregisterDeviceWithManagement@17 
+q1440.files.exports.drvstore.dll	OK	62	kept	(functions) base=1 names=62 listed=62: DriverPackageClose@1 DriverPackageEnumClassesW@2 DriverPackageEnumComponentsW@3 DriverPackageEnumConfigurationsW@4 DriverPackageEnumDevicesW@5 DriverPackageEnumDriversW@6 DriverPackageEnumEventAutoLoggersW@7 DriverPackageEnumEventProvidersW@8 DriverPackageEnumFileSignatureAttributesW@9 DriverPackageEnumFilesW@10 DriverPackageEnumFiltersW@11 DriverPackageEnumInterfacesW@12 DriverPackageEnumOsVersionsW@13 DriverPackageEnumPropertiesW@14 DriverPackageEnumRegKeysW@15 DriverPackageEnumServicesW@16 DriverPackageEnumSoftwareW@17 DriverPackageGetPropertyW@18 DriverPackageGetVersionInfoW@19 DriverPackageOpenW@20 DriverStoreClose@21 DriverStoreConfigureW@22 DriverStoreCopyW@23 DriverStoreDeleteW@24 DriverStoreDriverPackageResolveCallbackW@25 DriverStoreEnumDeviceDriversW@26 DriverStoreEnumNodesW@27 DriverStoreEnumObjectsW@28 DriverStoreEnumRelatedDriversW@29 DriverStoreEnumW@30 DriverStoreFindW@31 DriverStoreGetObjectPropertyKeysW@32 DriverStoreGetObjectPropertyW@33 DriverStoreGetParameter@34 DriverStoreImportW@35 DriverStoreMountNodeW@36 DriverStoreOfflineAddDriverPackageA@37 DriverStoreOfflineAddDriverPackageW@38 DriverStoreOfflineDeleteDriverPackageA@39 DriverStoreOfflineDeleteDriverPackageW@40 DriverStoreOfflineEnumDriverPackageA@41 DriverStoreOfflineEnumDriverPackageW@42 DriverStoreOfflineFindDriverPackageA@43 DriverStoreOfflineFindDriverPackageW@44 DriverStoreOpenW@45 DriverStorePublishW@46 DriverStoreReflectCriticalW@47 DriverStoreReflectW@48 DriverStoreRunDllW@49 DriverStoreSelectNodeW@50 DriverStoreSetLogContext@51 DriverStoreSetObjectPropertyW@52 DriverStoreSetParameter@53 DriverStoreUnconfigureW@54 DriverStoreUnmountNodeW@55 DriverStoreUnpublishW@56 DriverStoreUnreflectCriticalW@57 DriverStoreUnreflectW@58 DriverStoreUpdateDevicesW@59 DriverStoreVerifyIntegrityW@60 pServerDeleteDriverPackage@61 pServerImportDriverPackage@62 
+q1440.files.end	INFO	-	-	starts=1
+q1440.com.class.registry_view_64	OK	2	kept	(error of the key) name=(no key, 2) InprocServer32=(no key, 2) ThreadingModel=(no key, 2) LocalServer32=(no key, 2) AppID=(no key, 2) ProgID=(no key, 2)
+q1440.com.class.registry_view_32	OK	2	kept	(error of the key) name=(no key, 2) InprocServer32=(no key, 2) ThreadingModel=(no key, 2) LocalServer32=(no key, 2) AppID=(no key, 2) ProgID=(no key, 2)
+q1440.com.class.other_places	OK	0	kept	Interface=(no key, 2) AppID=(no key, 2) PackagedCom=(no key, 2) WindowsRuntime=(no key, 2)
+q1440.com.class.CoCreateInstance.INPROC_SERVER	OK	0x80040154	-	object=0
+q1440.com.class.CoCreateInstance.ALL	OK	0x80040154	-	object=0
+q1440.com.end	INFO	-	-	starts=1
+q1440.audio.topology.enumerator	OK	0x00000000	-	-
+q1440.audio.topology.render.active_devices	OK	0x00000000	-	count=0
+q1440.audio.topology.render.default_endpoint	OK	0x80070490	-	device=0
+q1440.audio.topology.render.Activate_IDeviceTopology	SKIP:no_audio_device	-	-	-
+q1440.audio.topology.capture.active_devices	OK	0x00000000	-	count=0
+q1440.audio.topology.capture.default_endpoint	OK	0x80070490	-	device=0
+q1440.audio.topology.capture.Activate_IDeviceTopology	SKIP:no_audio_device	-	-	-
+q1440.audio.end	INFO	-	-	starts=1
+q1440.wmi.wmi.connect	OK	0x00000000	-	-
+q1440.wmi.wmi.GetObject.Win32_Bus	OK	0x00000000	-	object=1
+q1440.wmi.wmi.select_all.Win32_Bus	OK	0x00000000	-	rows=5 last_Next=00000001
+q1440.wmi.wmi.first_row.Win32_Bus	INFO	-	-	Availability:18=vt1 BusNum:19=0 BusType:19=17 Caption:8=[Bus] ConfigManagerErrorCode:19=vt1 ConfigManagerUserConfig:11=vt1 CreationClassName:8=[Win32_Bus] Description:8=[Bus] DeviceID:8=[ACPIBus_BUS_0] ErrorCleared:11=vt1 ErrorDescription:8=vt1 InstallDate:101=vt1 LastErrorCode:19=vt1 Name:8=[Bus] PNPDeviceID:8=vt1 PowerManagementCapabilities:8210=vt1 PowerManagementSupported:11=vt1 Status:8=vt1 StatusInfo:18=vt1 SystemCreationClassName:8=[Win32_ComputerSystem] SystemName:8=(left out) 
+q1440.wmi.wmi.GetObject.Win32_PnPEntity	OK	0x00000000	-	object=1
+q1440.wmi.wmi.select_all.Win32_PnPEntity	OK	0x00000000	-	rows=many last_Next=00000001
+q1440.wmi.wmi.GetObject.Win32_NoSuchClass	OK	0x80041002	-	object=0
+q1440.wmi.wmi.select_all.Win32_NoSuchClass	OK	0x00000000	-	rows=0 last_Next=80041010
+q1440.wmi.end	INFO	-	-	starts=1

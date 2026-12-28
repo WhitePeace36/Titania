@@ -1,0 +1,101 @@
+#oracle v2 suite=s149 ptr=8 groups=7
+q1440.env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.env.end	INFO	-	-	starts=1
+q1440.s149_rp_a.S149-RP-01.webservices_namedpipe_listener_channel_and_rst_edges	OK	1	0	ch=[ds:80070057,dp:80070057,rq:80070057,nl:80070057] lst=[ds:80070057,dp:80070057,rp:80070057,nl:80070057] rst=[nc:80070057,nt:80004005,un:80004005]
+q1440.s149_rp_a.S149-RP-02.adodb_connection_and_recordset_60_closed_open_edges	OK	1	0	cn=[cr:00000000,em:80004005,bp:800A0E7A] rs=[cr:00000000,q15:00000000,bof:800A0E78,eof:800A0E78,rc:800A0E78,op:800A0BB9]
+q1440.s149_rp_a.S149-RP-03.adodb_disconnected_field_chunks_getrows_and_record_delete	OK	1	0	rs=[cr:00000000,ap:00000000,op:00000000,an:00000000,ac:00000000,gc:00000000/00000000:0,del:00000000,cb:00000000,rc:1/1,gr0:800A0C93,gr1:00000000:1] rec=[cr:00000000,dr:800A0E78,ms:800A0E78]
+q1440.s149_rp_a.S149-RP-04.sapi_spvoice_event_queue_pause_resume_and_spstream_clone	OK	1	0	v=[cr:00000000,ev:00000000:1,in:80070057,g0:00000000:0,cb:00000000:0,wt:80045002,pr:00000000/00000000] st=[cr:00000000,bf:00000000,wr:00000000,cl:80004001,rd:80004005:0]
+q1440.s149_rp_a.S149-RP-05.mshtml_doc_dom_form_anchor_tablerow_and_pi_edges	OK	1	0	cr=00000000 pi=80700009 rst=00000000:1 href=1 mr=00000000:1 rat=00000000:1
+q1440.s149_rp_a.S149-RP-06.mshtml_window_history_clipboard_selection_and_event_dt	OK	1	0	cr=00000000 pw=00000000 scr=00000000 mv=00000001 rsz=00000001 cb=00000000:1 sel=80004005:0 ev=[cr:00000000,c:00000000:1,d:00000000:0]
+q1440.s149_rp_a.S149-RP-07.mshtml_markup_services_imgctx_showhtmldialog_iertutil	OK	1	0	mk=[nl:80070057,ok:00000000,ce:00000000,cl:00000000] img=[cr:00000000,ld:00000000,st:00000000] shd=80070057 ie_ex=0xf
+q1440.s149_rp_a.S149-RP-08.ntdll_alpc_completion_list_and_tp_timer_outstanding	EXC:C000000D	-	-	alpc=[cp:00000000,zb:C000000D,rc:00000000,r2:C0000018,uc:00000000,out:0,gm0:1] tp=[nl:EXC:C000000D,0:0,arm:0,dis:0]
+q1440.s149_rp_a.S149-RP-09.ntdll_nls_section_ptr_norm_types_12_and_14	OK	1	0	c1=00000000:0xE000:0 c2=00000000:0xD000:0 c5=00000000:0x14000 c6=00000000:0x12000 c13=00000000:0x14000 t14=00000000:0x3000:0 bd=C0000034 v=1 diff=0
+q1440.s149_rp_a.S149-RP-10.rpcrt4_ndrp_varvt_proc_fmt_mes_proc3_and_default_sd	OK	1	0	vv=[i4:00000000:0,ptr:00000000:0x4003,sa:00000000:0x2008,nl:EXC:C0000005] pf=[ok:00000000:1,nl:80070057] sd=[nl:EXC:C0000005,ok:0:1] mes3=1
+q1440.s149_rp_a.S149-RP-11.dcomp_create_device2_3_iids_and_effect_description	OK	1	0	d2=[u:80004002,dk:00000000,d1:00000000,d2:80004002,bg:80004002,nl:80070057] d3=[u:80004002,d3:80004002] eff=0x0
+q1440.s149_rp_a.S149-RP-12.dwmapi_dx_get_window_shared_surface_and_update	OK	1	0	ex=1,1,0 gs=[nl:00000000,bg:00000000,no:00000000,ok:00000000:f0] us_nl=00000000
+q1440.s149_rp_a.S149-RP-13.wsdapi_device_host_host2_proxy_and_transports	OK	1	0	h=[nl:80004003,em:80004005,ok:00000000] h2=00000000 pr=80004005 ht=[nl:80070057,ha:EXC:C0000005] ut=00000000 oa=[cr:00000000,qa:00000000,qi:80004002]
+q1440.s149_rp_a.S149-RP-14.wsdapi_generate_fault_ex_and_query_loadifilter	OK	1	0	gfe=[ok:80070057,no:80070057,nc:80070057] lif=[em:80004005,ms:00000000,no:80004003] ci=00000000
+q1440.s149_rp_a.S149-RP-15.virtdisk_create_open_and_get_info_edge_args	OK	1	0	cvd=[v99:87,np:87,z0:5] ovd=[ms:2,np:87] gvi_ih=6
+q1440.s149_rp_a.S149-RP-16.cldapi_open_file_with_oplock_and_placeholder_info	OK	1	0	op=[nl:8007007B,em:8007007B,ms:80070002,ok:00000000] gi=[ih:80070006,reg:80070001,bc:80070001]
+q1440.s149_rp_a.S149-RP-17.wofutil_wim_entries_and_set_file_data_location	OK	1	0	ext=[em:80070003,reg:00000000:0] add=80070002 rem=80070002 set=[ih:80070006,ov:80070158]
+q1440.s149_rp_a.S149-RP-18.drvstore_open_close_find_and_offline_edges	CRASH:C0000005	-	-	-
+q1440.s149_rp_a.end	INFO	-	-	starts=2
+q1440.s149_rp_b.S149-RP-19.feclient_efs_open_file_raw_and_edp_upgrade_pin	OK	1	0	ex=1,1 ofr=[nl:87,no:87,ms:5,bf:5] pin=[nl:80070032,ok:80070032]
+q1440.s149_rp_b.S149-RP-20.wdscore_wds_log_create_and_destroy_edges	OK	1	0	cr=[no:00000000,ok:00000000] ds=[ok:00000000,nl:00000000]
+q1440.s149_rp_b.S149-RP-21.davclnt_dav_get_disk_space_usage_edges	SKIP:no_davclnt	-	-	-
+q1440.s149_rp_b.S149-RP-22.msv1_0_lsa_ap_call_package_untrusted_edges	EXC:C0000005	-	-	ex=1 nl=C000000D/00000000 bad=C000000D/00000000 r0=EXC:C0000005/00000000:0
+q1440.s149_rp_b.S149-RP-23.tdh_enumerate_and_query_provider_field_info_edges	OK	1	0	un=[ef:1168,ft:50,nl:87,qf:1168] ld=1465 esz=0 qok=0:0 qms=0
+q1440.s149_rp_b.S149-RP-24.winscard_get_reader_device_instance_id_and_control	OK	1	0	est=[bs:80100011,u0:8010001D] dev=[z0:00000006,un:00000000] ctl=[z0:00000006,nr:00000006]
+q1440.s149_rp_b.S149-RP-25.wlanapi_hosted_network_and_query_interface_opcodes	OK	1	0	op=[nl:87,ok:1062] qs=[nl:87,ok:0] qp_bo=0 sk_sh=0 qi_bg=6
+q1440.s149_rp_b.S149-RP-26.cryptui_wiz_cert_request_nods_and_local_enroll	OK	1	0	ex=0x0 cr=[nl:0/0,z0:0/0] qr_nl=0/0 fr_nl=0/0
+q1440.s149_rp_b.S149-RP-27.mpr_wnet_get_property_text_and_directory_notify	OK	1	0	pt=[b1:50,b2:50,sh:50] dn=[nl:50,op0:50,op1:50]
+q1440.s149_rp_b.S149-RP-28.powrprof_device_power_set_state_and_adaptive_standby	OK	1	0	ss=[nl:1168,un:EXC:00000207,f0:1168] ad=[nl:87,q0:50:4117349184,ok:50:4117350432]
+q1440.s149_rp_b.S149-RP-29.mfplay_media_player_set_rate_negative_and_bounds	OK	1	0	cr=00000000 gsr=C00D36D0:neg0 s1=00000000 sm1=00000000 sm9=00000000 s0=C00D3702 gr=00000000
+q1440.s149_rp_b.S149-RP-30.explorer_shell_windows_browser_and_shell_view	OK	1	0	sw=[cr:00000000,fw:00000000] sh=[cr:00000000,ns:00000000,it:00000000,fl:00000000,cnt:2->1]
+q1440.s149_rp_b.S149-RP-31.rasapi32_register_entry_change_notification_edges	EXC:C0000005	-	-	ex=1,1 rn=[nl:87,ok:EXC:C0000005] un=[ok:EXC:C0000005,db:EXC:C0000005]
+q1440.s149_rp_b.S149-RP-32.dmo_mft_tearoff_attributes_and_process_io	OK	1	0	cr=00000000 ga=80004001:0 pi_bad=80004003 po_bad=80070057
+q1440.s149_rp_b.S149-RP-33.shcore_stream_over_ras_lock_commit_revert_clone	OK	1	0	ms=80070002 ok=00000000 wr=00000000 rd=1 cm=80004001 rv=80004001 lk=80004001 ul=80004001 cl=80004001
+q1440.s149_rp_b.S149-RP-34.tbs_submit_command_and_get_tcg_log_edges	OK	1	0	tbs=[nl:80284004,bg:80284004,log:80284011] mp=1 gm=1
+q1440.s149_rp_b.S149-RP-35.mshtml_dom_stylesheet_imports_and_doc_edit_services	OK	1	0	me=00000000:0 dt=[00000000,q:00000000:1] es=[qs:00000000,ss:00000000:1]
+q1440.s149_rp_b.end	INFO	-	-	starts=1
+q1440.s149_wo_core.S149-WO-01.k32_timer_queue_create_change_delete_ex_edges	OK	1	0	tq=1 ct=1 ch=1 wf=0 dt=1 dn=0/6 dq=1
+q1440.s149_wo_core.S149-WO-02.k32_threadpool_work_wait_io_cleanup_group	OK	1	0	wc=2 wtc=1
+q1440.s149_wo_core.S149-WO-03.k32_srwlock_and_condvar_wake_all_and_timeout	OK	1	0	ex=1,0,0 sl1=0/1460 sh=1,1,0 sl2=0/1460 sl3=0/1460
+q1440.s149_wo_core.S149-WO-04.k32_init_once_sync_and_async_begin_complete	OK	1	0	ex=[r1:0/21,r2:1,r3:1,c:2,ctx:0x4240] as=[c0:0/31,b1:1,cf:1/kept,b2:1,cu:0/87,c2:1/kept,c1:1:p0:0x7770]
+q1440.s149_wo_core.S149-WO-05.k32_register_wait_for_single_object_once_and_unreg	OK	1	0	to=[r:1,w:0,s:2,u:1] sig=[r:1,w:0,s:1,u:1] unl=0/6
+q1440.s149_wo_core.S149-WO-06.k32_scatter_gather_readfile_writefile_overlapped_eof	OK	1	0	wr=1:4 fsz=20 zf=1 eof=0/38:0 cio=0/1168
+q1440.s149_wo_core.S149-WO-07.k32_searchpathw_needcurrentdir_and_getfullpathname_edges	OK	1	0	ncd=1,1 sp=[ok:1:fp1,sh:1/kept,ms:0/2] lp=[ms:0/2,sh:1]
+q1440.s149_wo_core.S149-WO-08.k32_getsystemtimeasfiletime_tz_and_systemtime_to_tz	OK	1	0	tz=[1:1:6/16 2:15,2:1:6/15 22:45,bd:0/87] dos=[old:0/87,ok:1,bk:1:56]
+q1440.s149_wo_core.S149-WO-09.k32_nls_foldstringw_and_getstringtypew_edges	OK	1	0	fs=[d:4:1,c:4:1,p:2:0xE9,m:3:1,bd:0/1004] ct1=1:381,284 ct2=1:1,2 ct3=1:3
+q1440.s149_wo_core.S149-WO-10.k32_nls_lcmapstringex_sortkey_and_casing	OK	1	0	sz=2:DF,0 tr=2:0x130 tc=12:Hello World sk=1,1:1 bd=0/87
+q1440.s149_wo_core.S149-WO-11.k32_module_handle_ex_pin_from_address_and_enum	OK	1	0	fa=1:1 stk=0/126:n1 cf=0/87 mf=8/122:nul1
+q1440.s149_wo_core.S149-WO-12.ntdll_rtl_unicode_hash_prefix_equal_case	OK	1	0	hu=[00000000,00000000:eq1,cs:00000000:ne1,bd:C000000D] pr=1,0,1 eq=0,1 uc=0xC9,0xE9
+q1440.s149_wo_core.S149-WO-13.ntdll_rtl_ipv4_ipv6_string_to_address_ex_edges	OK	1	0	s4=[00000000:8080,00000000:0,ov:C000000D] s6=[00000000:80,00000000:sc5:80] f4=[sh:C000000D,ok:00000000:127.0.0.1:8080] f6sh=C000000D
+q1440.s149_wo_core.S149-WO-14.ntdll_ntqueryvirtualmemory_basic_and_mapped_filename	OK	1	0	b=00000000:t0x20000 mp=C0000141 bc=C0000003 mf=00000000:1
+q1440.s149_wo_core.end	INFO	-	-	starts=1
+q1440.s149_wo_sec.S149-WO-15.advapi32_reg_create_link_and_open_link_options	OK	1	0	ct=0 qk=00000000 cl=0 sv=0 op=0 qv=0:0x149 ol=0
+q1440.s149_wo_sec.S149-WO-16.advapi32_reg_query_info_and_enum_more_data_edges	OK	1	0	qi=0:cMyClass149:s1/11:v1/11/22 ek=[sh:234,ok:0,end:259] ev=[nsh:234,dsh:234,end:259]
+q1440.s149_wo_sec.S149-WO-17.advapi32_reg_set_get_key_security_dacl_roundtrip	OK	1	0	set=0 q0=122:cb1 q1=0:v1 cl=6
+q1440.s149_wo_sec.S149-WO-18.advapi32_access_check_generic_mapping_and_sd_build	OK	1	0	mgm=0x3 len=1 abs=1 rel=1 ac1=1:1:0x1 ac2=1:0/5
+q1440.s149_wo_sec.S149-WO-19.advapi32_token_duplicate_restricted_and_groups	OK	1	0	op=1 r0=0 cr=1 r1=0 gs=1:ty1:sz56
+q1440.s149_wo_sec.S149-WO-20.advapi32_sid_build_trustee_get_effective_rights_from_acl	OK	1	0	sa=0 ef=0:0x5 g1=1:c2 g2=1:r2
+q1440.s149_wo_sec.S149-WO-21.bcrypt_aes_cbc_pkcs7_padding_and_bad_pad_reject	OK	1	0	op=00000000 cm=00000000 gk=00000000 c=[00000000:16,00000000:16,00000000:32] d16=00000000:1 bad=C000003E
+q1440.s149_wo_sec.S149-WO-22.bcrypt_rsa_oaep_sha256_and_pss_sign_verify	OK	1	0	kf=00000000 oaep=[00000000,00000000:1] pss=[00000000,00000000,tmp:C000A000]
+q1440.s149_wo_sec.S149-WO-23.bcrypt_ecdh_p256_secret_agreement_and_derive_key	OK	1	0	ag=00000000,00000000 dk=00000000,00000000 eq=1
+q1440.s149_wo_sec.S149-WO-24.bcrypt_sha512_streaming_and_duplicate_hash_edges	OK	1	0	c=00000000 d=00000000 f=00000000,00000000 d1=C099 d2=AD05 diff=1
+q1440.s149_wo_sec.S149-WO-25.crypt32_cert_name_str_format_and_parse_edges	OK	1	0	p1=1 bd=0/0x80092023 sim=22:Test149, "Acme, Inc." x5=27:O="Acme, Inc.", CN=Test149 cmp=1
+q1440.s149_wo_sec.S149-WO-26.crypt32_find_oid_info_and_encode_decode_constraints	OK	1	0	oi=1:alg0xFFFFFFFF,un=1 enc=1:8 dec=1:1 bad=0/0x80093102
+q1440.s149_wo_sec.S149-WO-27.crypt32_pfx_export_import_roundtrip_and_wrong_pwd	OK	1	0	ex=1 is=1,0 vp=1,0 im=1,bd=0/86
+q1440.s149_wo_sec.S149-WO-28.ncrypt_ephemeral_ecdsa_sign_verify_and_key_props	OK	1	0	op=00000000 cr=00000000 fn=00000000 gp=00000000:256 sn=00000000:64 vf=00000000 vt=80090006
+q1440.s149_wo_sec.end	INFO	-	-	starts=1
+q1440.s149_wo_ui.S149-WO-29.user32_clipboard_formats_enum_priority_and_seq	OK	1	0	reg=[eq:1,em:0/kept] gn=[ok:1,pre:0/87] op=1 prio=1 cnt=1 seq_inc=1
+q1440.s149_wo_ui.S149-WO-30.user32_scrollinfo_set_get_clamp_and_scrollwindow	OK	1	0	p1=81 g1=1:[10..100:pg20:pos81] p2=10 gbad=1/kept
+q1440.s149_wo_ui.S149-WO-31.user32_rect_ops_union_intersect_subtract_inflate	OK	1	0	i1=1:5,5,10,10 i2=0 u1=1:10,10 u2=0 s1=1:orig1 s2=1:0,4,10,10 pt=1,0 inf=-2,1,12,9
+q1440.s149_wo_ui.S149-WO-32.user32_sendmessagetimeout_postthreadmsg_and_queuestatus	OK	1	0	sm=[ok:1:0x0,bd:0/1400] ptm=1 qs=1 pk=1:0x11,0x22
+q1440.s149_wo_ui.S149-WO-33.user32_window_long_ptr_extra_bytes_and_class_long	OK	1	0	w=[0x11223344,0x55667788,ob:0/1413] c=[0xAABBCCDD,ob:0/1413]
+q1440.s149_wo_ui.S149-WO-34.user32_monitor_from_point_rect_window_and_getinfo	OK	1	0	far_nl=1 far_pr=1 er_nl=0 mi=[ok:1:p1:in1,bad:0]
+q1440.s149_wo_ui.S149-WO-35.gdi32_world_transform_gm_advanced_and_dp_lp	OK	1	0	cmp=0 gm=1 adv=1 lp2dp=1:20,41 dp2lp=1:5,7 id=1:1,0
+q1440.s149_wo_ui.S149-WO-36.gdi32_path_begin_end_flatten_widen_and_pathtoregion	OK	1	0	ep0=0 bp=1 ep=1 n=4 fl=1 rg=2:10,20,49,79 ab=1 n2=-1
+q1440.s149_wo_ui.S149-WO-37.gdi32_savedc_restoredc_nested_state_stack	OK	1	0	s=1,2,3 bad=0 z0=0 m1=1:r6 to1=1:bk2:r13 emp=0
+q1440.s149_wo_ui.S149-WO-38.gdi32_set_get_dibits_to_device_stretchdibits_and_rop	OK	1	0	sd=2 p1=0x302010 pb=1 p2=0xCFDFEF
+q1440.s149_wo_ui.S149-WO-39.gdi32_bitmap_getobject_getbitmapbits_and_compatible	OK	1	0	go=32:wb2:bp1 sb=16 gb=16:1 cb0=1
+q1440.s149_wo_ui.S149-WO-40.shell32_shgetknownfolderpath_and_shgetfolderpath_edges	CRASH:C0000005	-	-	-
+q1440.s149_wo_ui.S149-WO-41.shell32_shparse_display_name_and_il_combine_find_last	OK	1	0	d=00000000 f=00000000 m=80070002 par=1 rem_eq=1 path_eq=0
+q1440.s149_wo_ui.S149-WO-42.shlwapi_path_match_spec_ex_and_str_format_bytesize	OK	1	0	pm=00000000,00000001 sz=[512 bytes,1.00 KB,1.00 MB] si=[1:26,1:-42,0]
+q1440.s149_wo_ui.end	INFO	-	-	starts=2
+q1440.s149_wo_comnet.S149-WO-43.ole32_create_item_file_pointer_moniker_compose_display	OK	1	0	mk=[00000000,00000000,00000000] dn=00000000:C:\test\doc.xlsx!Sheet1 eq=00000000 hs=00000000:1 inv=00000000 pm=[00000000,bo:00000000:1]
+q1440.s149_wo_comnet.S149-WO-44.ole32_ro_running_object_table_register_get_revoke	OK	1	0	g=00000000 rg=00000000 ir1=00000000 go=00000000:1 nc=00000000 gt=00000000:1 rv=00000000 ir2=00000001
+q1440.s149_wo_comnet.S149-WO-45.ole32_com_marshaling_co_marshal_interthread_in_stream	OK	1	0	m=00000000 u=00000000 eq=1
+q1440.s149_wo_comnet.S149-WO-46.oleaut32_variant_format_and_varparse_num_from_str	OK	1	0	us=[00000000,00000000:1234.50] de=[00000000,00000000:1234.50] bd=80020005 fmt=00000000:(1,234.50)
+q1440.s149_wo_comnet.S149-WO-47.oleaut32_safearray_bstr_vector_access_data_and_lock	OK	1	0	vt=00000000:8 esz=1 put=00000000 acc=00000000:1 dlk=8002000D un=00000000 dok=00000000
+q1440.s149_wo_comnet.S149-WO-48.oleaut32_ole_load_picture_and_create_picture_indirect	OK	1	0	none=00000000:t0 ld=00000000:t1:wh1,1
+q1440.s149_wo_comnet.S149-WO-49.ws2_so_reuseaddr_and_ephemeral_ipv6_loopback_tcp	OK	1	0	v6o=0:1 bd=0 cn=0 rw=1 s2a=0:12345 a2s=0:[::1]:12345
+q1440.s149_wo_comnet.S149-WO-50.ws2_ioctlsocket_fionbio_connect_wouldblock_select	OK	1	0	io=0 cn=1:w1 sel=1 soe=0 pk=1
+q1440.s149_wo_comnet.S149-WO-51.ws2_getservbyname_getprotobyname_and_wsapoll_edges	OK	1	0	pr=6,6,6 sv=80 bd=0/11004 poll=-1:0x4
+q1440.s149_wo_comnet.S149-WO-52.winhttp_query_option_defaults_and_proxy_config_edges	OK	1	0	ht=[1:1,1:2,1:3] cto=1:60000 sh=0/122:4 bo=0/87
+q1440.s149_wo_comnet.S149-WO-53.wininet_internet_query_option_and_time_to_systemtime	OK	1	0	tf=1:Mon, 15 Jun 2026 12:30:45 GMT tt=1:2026/15 12:30:45 tb=0/87 qo=[1:1,ih:0/6]
+q1440.s149_wo_comnet.S149-WO-54.ucrt_printf_hexfloat_truncation_and_sscanf_scanset	OK	1	0	n0=10 n1=8:abcde hf=0x1.80p+0 wl=7 sc=1:hello:5
+q1440.s149_wo_comnet.S149-WO-55.ucrt_mbstowcs_wcstombs_utf8_locale_and_strerror_s	OK	1	0	loc=1 m2w=0:1 w2m=0:1 bad=42 se=[0:1,0:Inv] cmp=0,-1
+q1440.s149_wo_comnet.end	INFO	-	-	starts=1

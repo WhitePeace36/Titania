@@ -1,0 +1,94 @@
+#oracle v2 suite=q1440over29 ptr=4 groups=2
+q1440.over.HlinkCreateShortcutFromString.normal	OK	0x00000000	-	0 name=o0_0 | attributes=20 created=2001 content is the old one
+q1440.over.HlinkCreateShortcutFromString.hidden	OK	0x00000000	-	0 name=o0_1 | attributes=22 created=2001 content is the old one
+q1440.over.HlinkCreateShortcutFromString.system	OK	0x00000000	-	0 name=o0_2 | attributes=24 created=2001 content is the old one
+q1440.over.HlinkCreateShortcutFromString.hidden_system	OK	0x00000000	-	0 name=o0_3 | attributes=26 created=2001 content is the old one
+q1440.over.HlinkCreateShortcutFromString.read_only	OK	0x00000000	-	0 name=o0_4 | attributes=21 created=2001 content is the old one
+q1440.over.HlinkCreateShortcutFromString.not_there	OK	0x00000000	-	0 name=o0_5 | file: none/2
+q1440.over.HlinkCreateShortcutFromString.open_share_0	OK	0x00000000	-	0 name=o0_6 | attributes=20 created=2001 content is the old one
+q1440.over.HlinkCreateShortcutFromString.open_share_all	OK	0x00000000	-	0 name=o0_7 | attributes=20 created=2001 content is the old one
+q1440.over.SdbCreateDatabase.normal	OK	0x00000000	-	a database | attributes=20 created=2001 new content
+q1440.over.SdbCreateDatabase.hidden	OK	0x00000000	-	NULL error=5 | attributes=22 created=2001 content is the old one
+q1440.over.SdbCreateDatabase.system	OK	0x00000000	-	NULL error=5 | attributes=24 created=2001 content is the old one
+q1440.over.SdbCreateDatabase.hidden_system	OK	0x00000000	-	NULL error=5 | attributes=26 created=2001 content is the old one
+q1440.over.SdbCreateDatabase.read_only	OK	0x00000000	-	NULL error=5 | attributes=21 created=2001 content is the old one
+q1440.over.SdbCreateDatabase.not_there	OK	0x00000000	-	a database | attributes=20 created=now new content
+q1440.over.SdbCreateDatabase.open_share_0	OK	0x00000000	-	NULL error=32 | attributes=20 created=2001 content is the old one
+q1440.over.SdbCreateDatabase.open_share_all	OK	0x00000000	-	NULL error=32 | attributes=20 created=2001 content is the old one
+q1440.over.ITextDocument_Save.tomCreateAlways.normal	OK	0x00000000	-	0 | attributes=20 created=2001 new content
+q1440.over.ITextDocument_Save.tomCreateAlways.hidden	OK	0x00000000	-	80070005 | attributes=22 created=2001 content is the old one
+q1440.over.ITextDocument_Save.tomCreateAlways.system	OK	0x00000000	-	80070005 | attributes=24 created=2001 content is the old one
+q1440.over.ITextDocument_Save.tomCreateAlways.hidden_system	OK	0x00000000	-	80070005 | attributes=26 created=2001 content is the old one
+q1440.over.ITextDocument_Save.tomCreateAlways.read_only	OK	0x00000000	-	80070005 | attributes=21 created=2001 content is the old one
+q1440.over.ITextDocument_Save.tomCreateAlways.not_there	OK	0x00000000	-	0 | attributes=20 created=now new content
+q1440.over.ITextDocument_Save.tomCreateAlways.open_share_0	OK	0x00000000	-	80070020 | attributes=20 created=2001 content is the old one
+q1440.over.ITextDocument_Save.tomCreateAlways.open_share_all	OK	0x00000000	-	0 | attributes=20 created=2001 new content
+q1440.over.ITextDocument_Save.tomCreateNew.normal	OK	0x00000000	-	80070050 | attributes=20 created=2001 content is the old one
+q1440.over.ITextDocument_Save.tomCreateNew.hidden	OK	0x00000000	-	80070050 | attributes=22 created=2001 content is the old one
+q1440.over.ITextDocument_Save.tomCreateNew.system	OK	0x00000000	-	80070050 | attributes=24 created=2001 content is the old one
+q1440.over.ITextDocument_Save.tomCreateNew.hidden_system	OK	0x00000000	-	80070050 | attributes=26 created=2001 content is the old one
+q1440.over.ITextDocument_Save.tomCreateNew.read_only	OK	0x00000000	-	80070050 | attributes=21 created=2001 content is the old one
+q1440.over.ITextDocument_Save.tomCreateNew.not_there	OK	0x00000000	-	0 | attributes=20 created=now new content
+q1440.over.ITextDocument_Save.tomCreateNew.open_share_0	OK	0x00000000	-	80070050 | attributes=20 created=2001 content is the old one
+q1440.over.ITextDocument_Save.tomCreateNew.open_share_all	OK	0x00000000	-	80070050 | attributes=20 created=2001 content is the old one
+q1440.over.D3DWriteBlobToFile.TRUE.normal	OK	0x00000000	-	0 | attributes=20 created=2001 new content
+q1440.over.D3DWriteBlobToFile.TRUE.hidden	OK	0x00000000	-	80070005 | attributes=22 created=2001 content is the old one
+q1440.over.D3DWriteBlobToFile.TRUE.system	OK	0x00000000	-	80070005 | attributes=24 created=2001 content is the old one
+q1440.over.D3DWriteBlobToFile.TRUE.hidden_system	OK	0x00000000	-	80070005 | attributes=26 created=2001 content is the old one
+q1440.over.D3DWriteBlobToFile.TRUE.read_only	OK	0x00000000	-	80070005 | attributes=21 created=2001 content is the old one
+q1440.over.D3DWriteBlobToFile.TRUE.not_there	OK	0x00000000	-	0 | attributes=20 created=now new content
+q1440.over.D3DWriteBlobToFile.TRUE.open_share_0	OK	0x00000000	-	80070020 | attributes=20 created=2001 content is the old one
+q1440.over.D3DWriteBlobToFile.TRUE.open_share_all	OK	0x00000000	-	0 | attributes=20 created=2001 new content
+q1440.over.D3DWriteBlobToFile.FALSE.normal	OK	0x00000000	-	80070050 | attributes=20 created=2001 content is the old one
+q1440.over.D3DWriteBlobToFile.FALSE.hidden	OK	0x00000000	-	80070050 | attributes=22 created=2001 content is the old one
+q1440.over.D3DWriteBlobToFile.FALSE.system	OK	0x00000000	-	80070050 | attributes=24 created=2001 content is the old one
+q1440.over.D3DWriteBlobToFile.FALSE.hidden_system	OK	0x00000000	-	80070050 | attributes=26 created=2001 content is the old one
+q1440.over.D3DWriteBlobToFile.FALSE.read_only	OK	0x00000000	-	80070050 | attributes=21 created=2001 content is the old one
+q1440.over.D3DWriteBlobToFile.FALSE.not_there	OK	0x00000000	-	0 | attributes=20 created=now new content
+q1440.over.D3DWriteBlobToFile.FALSE.open_share_0	OK	0x00000000	-	80070050 | attributes=20 created=2001 content is the old one
+q1440.over.D3DWriteBlobToFile.FALSE.open_share_all	OK	0x00000000	-	80070050 | attributes=20 created=2001 content is the old one
+q1440.over.wininet_111.normal	OK	0x00000000	-	W:1/183 | attributes=20 created=2001 new content
+q1440.over.wininet_111.hidden	OK	0x00000000	-	W:0/5 | attributes=22 created=2001 content is the old one
+q1440.over.wininet_111.system	OK	0x00000000	-	W:0/5 | attributes=24 created=2001 content is the old one
+q1440.over.wininet_111.hidden_system	OK	0x00000000	-	W:0/5 | attributes=26 created=2001 content is the old one
+q1440.over.wininet_111.read_only	OK	0x00000000	-	W:0/5 | attributes=21 created=2001 content is the old one
+q1440.over.wininet_111.not_there	OK	0x00000000	-	W:1/0 | attributes=20 created=now new content
+q1440.over.wininet_111.open_share_0	OK	0x00000000	-	W:0/32 | attributes=20 created=2001 content is the old one
+q1440.over.wininet_111.open_share_all	OK	0x00000000	-	W:0/32 | attributes=20 created=2001 content is the old one
+q1440.over.IXMLDOMDocument_save.normal	OK	0x00000000	-	0 | attributes=20 created=2001 new content
+q1440.over.IXMLDOMDocument_save.hidden	OK	0x00000000	-	0 | attributes=22 created=2001 new content
+q1440.over.IXMLDOMDocument_save.system	OK	0x00000000	-	0 | attributes=24 created=2001 new content
+q1440.over.IXMLDOMDocument_save.hidden_system	OK	0x00000000	-	0 | attributes=26 created=2001 new content
+q1440.over.IXMLDOMDocument_save.read_only	OK	0x00000000	-	80070005 | attributes=21 created=2001 content is the old one
+q1440.over.IXMLDOMDocument_save.not_there	OK	0x00000000	-	0 | attributes=20 created=now new content
+q1440.over.IXMLDOMDocument_save.open_share_0	OK	0x00000000	-	80070020 | attributes=20 created=2001 content is the old one
+q1440.over.IXMLDOMDocument_save.open_share_all	OK	0x00000000	-	0 | attributes=20 created=2001 new content
+q1440.over.OleSavePictureFile.normal	OK	0x00000000	-	0 | attributes=20 created=2001 new content
+q1440.over.OleSavePictureFile.hidden	OK	0x00000000	-	800A004B | attributes=22 created=2001 content is the old one
+q1440.over.OleSavePictureFile.system	OK	0x00000000	-	800A004B | attributes=24 created=2001 content is the old one
+q1440.over.OleSavePictureFile.hidden_system	OK	0x00000000	-	800A004B | attributes=26 created=2001 content is the old one
+q1440.over.OleSavePictureFile.read_only	OK	0x00000000	-	800A004B | attributes=21 created=2001 content is the old one
+q1440.over.OleSavePictureFile.not_there	OK	0x00000000	-	0 | attributes=20 created=now new content
+q1440.over.OleSavePictureFile.open_share_0	OK	0x00000000	-	800A0046 | attributes=20 created=2001 content is the old one
+q1440.over.OleSavePictureFile.open_share_all	OK	0x00000000	-	0 | attributes=20 created=2001 new content
+q1440.over.CreateTypeLib2.SaveAllChanges.normal	OK	0x00000000	-	create=0 save=0 | attributes=20 created=2001 new content
+q1440.over.CreateTypeLib2.SaveAllChanges.hidden	OK	0x00000000	-	create=0 save=80070005 | attributes=22 created=2001 content is the old one
+q1440.over.CreateTypeLib2.SaveAllChanges.system	OK	0x00000000	-	create=0 save=80070005 | attributes=24 created=2001 content is the old one
+q1440.over.CreateTypeLib2.SaveAllChanges.hidden_system	OK	0x00000000	-	create=0 save=80070005 | attributes=26 created=2001 content is the old one
+q1440.over.CreateTypeLib2.SaveAllChanges.read_only	OK	0x00000000	-	create=0 save=80070005 | attributes=21 created=2001 content is the old one
+q1440.over.CreateTypeLib2.SaveAllChanges.not_there	OK	0x00000000	-	create=0 save=0 | attributes=20 created=now new content
+q1440.over.CreateTypeLib2.SaveAllChanges.open_share_0	OK	0x00000000	-	create=0 save=80070005 | attributes=20 created=2001 content is the old one
+q1440.over.CreateTypeLib2.SaveAllChanges.open_share_all	OK	0x00000000	-	create=0 save=80070005 | attributes=20 created=2001 content is the old one
+q1440.over.CopyEnhMetaFileW.normal	OK	0x00000000	-	a handle | attributes=20 created=2001 new content
+q1440.over.CopyEnhMetaFileW.hidden	OK	0x00000000	-	NULL error=5 | attributes=22 created=2001 content is the old one
+q1440.over.CopyEnhMetaFileW.system	OK	0x00000000	-	NULL error=5 | attributes=24 created=2001 content is the old one
+q1440.over.CopyEnhMetaFileW.hidden_system	OK	0x00000000	-	NULL error=5 | attributes=26 created=2001 content is the old one
+q1440.over.CopyEnhMetaFileW.read_only	OK	0x00000000	-	NULL error=5 | attributes=21 created=2001 content is the old one
+q1440.over.CopyEnhMetaFileW.not_there	OK	0x00000000	-	a handle | attributes=20 created=now new content
+q1440.over.CopyEnhMetaFileW.open_share_0	OK	0x00000000	-	NULL error=32 | attributes=20 created=2001 content is the old one
+q1440.over.CopyEnhMetaFileW.open_share_all	OK	0x00000000	-	NULL error=32 | attributes=20 created=2001 content is the old one
+q1440.over.end	INFO	-	-	starts=1
+q1440.bcp.not_connected.missing_file	OK	0x00000000	-	dbc=0 enable_bcp=0 init=0 file=none exec=0 rows=77 file=none done=-1
+q1440.bcp.not_connected.existing_file	OK	0x00000000	-	dbc=0 enable_bcp=0 init=0 file=3 exec=0 rows=77 file=3 done=-1
+q1440.bcp.not_a_handle.missing_file	OK	0x00000000	-	dbc=0 enable_bcp=0 init=0 file=none exec=0 rows=77 file=none done=-1
+q1440.bcp.end	INFO	-	-	starts=1

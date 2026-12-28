@@ -1,0 +1,5 @@
+q1440.lock.ucrtbase.fscanf_s("%h[",size_-1)
+q1440.lock.ucrtbase.fscanf_s("%h[",size_0)
+q1440.lock.ucrtbase.fscanf_s("%h[",size_20)
+q1440.lock.ucrtbase.fscanf_s("%h[a-z]",size_-1)
+q1440.lock.ucrtbase.fscanf_s("%y",size_2)

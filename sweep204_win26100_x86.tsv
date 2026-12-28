@@ -1,0 +1,212 @@
+#oracle v2 suite=q1440last ptr=4 groups=8
+q1440.queue.own_thread.PostThreadMessageW	OK	0x00002710	-	accepted=10000; last error of the first failing call=1816, of the next=1816; after one is taken 1 more fit; taken out again=10000
+q1440.queue.own_thread.PostMessageW	OK	0x00002710	-	accepted=10000; last error of the first failing call=1816, of the next=1816; after one is taken 1 more fit; taken out again=10000
+q1440.queue.own_thread.both_in_turn	OK	0x00002710	-	accepted=10000; last error of the first failing call=1816, of the next=1816; after one is taken 1 more fit; taken out again=10000
+q1440.queue.another_thread.PostThreadMessageW	OK	0x00002710	-	accepted=10000; last error of the first failing call=1816, of the next=1816; after one is taken -1 more fit; taken out again=0
+q1440.queue.another_thread.PostMessageW	OK	0x00002710	-	accepted=10000; last error of the first failing call=1816, of the next=1816; after one is taken -1 more fit; taken out again=0
+q1440.queue.another_thread.both_in_turn	OK	0x00002710	-	accepted=10000; last error of the first failing call=1816, of the next=1816; after one is taken -1 more fit; taken out again=0
+q1440.queue.SendInput_key.empty_queue	OK	0x00000001	-	last error=3735928559 foreground=1; GetAsyncKeyState=8001; QS_KEY=1; key messages=2
+q1440.queue.SendInput_key.full_queue	OK	0x00000001	-	last error=3735928559 foreground=1; GetAsyncKeyState=8001; QS_KEY=1; key messages=2
+q1440.queue.end	INFO	-	-	starts=1
+q1440.suspend.SuspendThread.read_twice	OK	0x00000000	-	counter moves between two reads right after the return: never; within the next 20000 turns of a loop: never; within the millisecond after that: never
+q1440.suspend.counts	INFO	-	-	read_twice: 0, 0, 0 of 300
+q1440.suspend.SuspendThread.GetThreadContext_first	OK	0x00000000	-	counter moves between two reads right after the return: never; within the next 20000 turns of a loop: never; within the millisecond after that: never
+q1440.suspend.counts	INFO	-	-	GetThreadContext_first: 0, 0, 0 of 300
+q1440.suspend.SuspendThread.same_processor	OK	0x00000000	-	counter moves between two reads right after the return: never; within the next 20000 turns of a loop: never; within the millisecond after that: never
+q1440.suspend.counts	INFO	-	-	same_processor: 0, 0, 0 of 300
+q1440.suspend.end	INFO	-	-	starts=1
+q1440.defproc.shims	INFO	-	-	loaded: none; PEB.pShimData=1; api set host=1
+q1440.defproc.DefWindowProcW	OK	0x00000000	-	GetProcAddress(user32)=ntdll.dll LdrGetProcedureAddress=ntdll.dll(the same) api_set=ntdll.dll(the same); ntdll's=ntdll.dll(the same as GetProcAddress); user32's table: code; linked=as GetProcAddress
+q1440.defproc.DefWindowProcA	OK	0x00000000	-	GetProcAddress(user32)=ntdll.dll LdrGetProcedureAddress=ntdll.dll(the same) api_set=ntdll.dll(the same); ntdll's=ntdll.dll(the same as GetProcAddress); user32's table: code; linked=-
+q1440.defproc.DefDlgProcW	OK	0x00000000	-	GetProcAddress(user32)=ntdll.dll LdrGetProcedureAddress=ntdll.dll(the same) api_set=ntdll.dll(the same); ntdll's=ntdll.dll(the same as GetProcAddress); user32's table: code; linked=-
+q1440.defproc.GetWindowLongW	OK	0x00000000	-	GetProcAddress(user32)=user32.dll LdrGetProcedureAddress=user32.dll(the same) api_set=user32.dll(the same); ntdll's=NULL; user32's table: code; linked=-
+q1440.defproc.end	INFO	-	-	starts=1
+q1440.jobui.SetInformationJobObject.FF	OK	1	kept	read back=FF
+q1440.jobui.SetInformationJobObject.100	OK	1	kept	read back=100
+q1440.jobui.SetInformationJobObject.1FF	OK	1	kept	read back=1FF
+q1440.jobui.SetInformationJobObject.200	OK	1	kept	read back=200 (1FF was set before)
+q1440.jobui.SetInformationJobObject.3FF	OK	1	kept	read back=3FF
+q1440.jobui.SetInformationJobObject.400	OK	0	87	read back=0
+q1440.jobui.SetInformationJobObject.7FF	OK	0	87	read back=0
+q1440.jobui.SetInformationJobObject.800	OK	0	87	read back=0
+q1440.jobui.SetInformationJobObject.80000000	OK	0	87	read back=0
+q1440.jobui.SetInformationJobObject.FFFFFFFF	OK	0	87	read back=0
+q1440.jobui.SetInformationJobObject.0	OK	1	kept	read back=0
+q1440.jobui.end	INFO	-	-	starts=1
+q1440.locale.setup	INFO	-	-	IDWriteFactory6=1
+q1440.locale.CreateTextFormat.0_characters	OK	0x00000000	-	object=1; read back=00000000 length=0 the same text
+q1440.locale.CreateTextFormat.1_characters	OK	0x00000000	-	object=1; read back=00000000 length=1 the same text
+q1440.locale.CreateTextFormat.2_characters	OK	0x00000000	-	object=1; read back=00000000 length=2 the same text
+q1440.locale.CreateTextFormat.3_characters	OK	0x00000000	-	object=1; read back=00000000 length=3 the same text
+q1440.locale.CreateTextFormat.4_characters	OK	0x00000000	-	object=1; read back=00000000 length=4 the same text
+q1440.locale.CreateTextFormat.5_characters	OK	0x00000000	-	object=1; read back=00000000 length=5 the same text
+q1440.locale.CreateTextFormat.8_characters	OK	0x00000000	-	object=1; read back=00000000 length=8 the same text
+q1440.locale.CreateTextFormat.9_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.CreateTextFormat.10_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.CreateTextFormat.11_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.CreateTextFormat.15_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.CreateTextFormat.16_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.CreateTextFormat.17_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.CreateTextFormat.20_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.CreateTextFormat.29_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.CreateTextFormat.30_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.CreateTextFormat.31_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.CreateTextFormat.32_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.CreateTextFormat.84_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.CreateTextFormat.85_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.CreateTextFormat.100_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.CreateTextFormat.name_0	OK	0x00000000	-	object=1; read back=00000000 length=2 the same text
+q1440.locale.CreateTextFormat.name_1	OK	0x00000000	-	object=1; read back=00000000 length=5 the same text
+q1440.locale.CreateTextFormat.name_2	OK	0x00000000	-	object=1; read back=00000000 length=5 other case
+q1440.locale.CreateTextFormat.name_3	OK	0x00000000	-	object=1; read back=00000000 length=5 the same text
+q1440.locale.CreateTextFormat.name_4	OK	0x00000000	-	object=1; read back=00000000 length=10 the same text
+q1440.locale.CreateTextFormat.name_5	OK	0x00000000	-	object=1; read back=00000000 length=15 other case
+q1440.locale.CreateTextFormat.name_6	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.CreateTextFormat.name_7	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.SetLocaleName.0_characters	OK	0x00000000	-	object=1; read back=00000000 length=0 the same text
+q1440.locale.SetLocaleName.1_characters	OK	0x00000000	-	object=1; read back=00000000 length=1 the same text
+q1440.locale.SetLocaleName.2_characters	OK	0x00000000	-	object=1; read back=00000000 length=2 the same text
+q1440.locale.SetLocaleName.3_characters	OK	0x00000000	-	object=1; read back=00000000 length=3 the same text
+q1440.locale.SetLocaleName.4_characters	OK	0x00000000	-	object=1; read back=00000000 length=4 the same text
+q1440.locale.SetLocaleName.5_characters	OK	0x00000000	-	object=1; read back=00000000 length=5 the same text
+q1440.locale.SetLocaleName.8_characters	OK	0x00000000	-	object=1; read back=00000000 length=8 the same text
+q1440.locale.SetLocaleName.9_characters	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.SetLocaleName.10_characters	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.SetLocaleName.11_characters	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.SetLocaleName.15_characters	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.SetLocaleName.16_characters	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.SetLocaleName.17_characters	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.SetLocaleName.20_characters	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.SetLocaleName.29_characters	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.SetLocaleName.30_characters	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.SetLocaleName.31_characters	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.SetLocaleName.32_characters	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.SetLocaleName.84_characters	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.SetLocaleName.85_characters	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.SetLocaleName.100_characters	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.SetLocaleName.name_0	OK	0x00000000	-	object=1; read back=00000000 length=2 the same text
+q1440.locale.SetLocaleName.name_1	OK	0x00000000	-	object=1; read back=00000000 length=5 the same text
+q1440.locale.SetLocaleName.name_2	OK	0x00000000	-	object=1; read back=00000000 length=5 other case
+q1440.locale.SetLocaleName.name_3	OK	0x00000000	-	object=1; read back=00000000 length=5 the same text
+q1440.locale.SetLocaleName.name_4	OK	0x00000000	-	object=1; read back=00000000 length=10 the same text
+q1440.locale.SetLocaleName.name_5	OK	0x00000000	-	object=1; read back=00000000 length=15 other case
+q1440.locale.SetLocaleName.name_6	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.SetLocaleName.name_7	OK	0x80070057	-	object=1; read back=00000000 length=5 another text
+q1440.locale.IDWriteFactory6.CreateTextFormat.0_characters	OK	0x00000000	-	object=1; read back=00000000 length=0 the same text
+q1440.locale.IDWriteFactory6.CreateTextFormat.1_characters	OK	0x00000000	-	object=1; read back=00000000 length=1 the same text
+q1440.locale.IDWriteFactory6.CreateTextFormat.2_characters	OK	0x00000000	-	object=1; read back=00000000 length=2 the same text
+q1440.locale.IDWriteFactory6.CreateTextFormat.3_characters	OK	0x00000000	-	object=1; read back=00000000 length=3 the same text
+q1440.locale.IDWriteFactory6.CreateTextFormat.4_characters	OK	0x00000000	-	object=1; read back=00000000 length=4 the same text
+q1440.locale.IDWriteFactory6.CreateTextFormat.5_characters	OK	0x00000000	-	object=1; read back=00000000 length=5 the same text
+q1440.locale.IDWriteFactory6.CreateTextFormat.8_characters	OK	0x00000000	-	object=1; read back=00000000 length=8 the same text
+q1440.locale.IDWriteFactory6.CreateTextFormat.9_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.IDWriteFactory6.CreateTextFormat.10_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.IDWriteFactory6.CreateTextFormat.11_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.IDWriteFactory6.CreateTextFormat.15_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.IDWriteFactory6.CreateTextFormat.16_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.IDWriteFactory6.CreateTextFormat.17_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.IDWriteFactory6.CreateTextFormat.20_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.IDWriteFactory6.CreateTextFormat.29_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.IDWriteFactory6.CreateTextFormat.30_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.IDWriteFactory6.CreateTextFormat.31_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.IDWriteFactory6.CreateTextFormat.32_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.IDWriteFactory6.CreateTextFormat.84_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.IDWriteFactory6.CreateTextFormat.85_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.IDWriteFactory6.CreateTextFormat.100_characters	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.IDWriteFactory6.CreateTextFormat.name_0	OK	0x00000000	-	object=1; read back=00000000 length=2 the same text
+q1440.locale.IDWriteFactory6.CreateTextFormat.name_1	OK	0x00000000	-	object=1; read back=00000000 length=5 the same text
+q1440.locale.IDWriteFactory6.CreateTextFormat.name_2	OK	0x00000000	-	object=1; read back=00000000 length=5 other case
+q1440.locale.IDWriteFactory6.CreateTextFormat.name_3	OK	0x00000000	-	object=1; read back=00000000 length=5 the same text
+q1440.locale.IDWriteFactory6.CreateTextFormat.name_4	OK	0x00000000	-	object=1; read back=00000000 length=10 the same text
+q1440.locale.IDWriteFactory6.CreateTextFormat.name_5	OK	0x00000000	-	object=1; read back=00000000 length=15 other case
+q1440.locale.IDWriteFactory6.CreateTextFormat.name_6	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.IDWriteFactory6.CreateTextFormat.name_7	OK	0x80070057	-	object=0; read back=00000000 length=99 
+q1440.locale.end	INFO	-	-	starts=1
+q1440.lastrel.Draw.nobody_releases	EXC:C0000005	-	-	DrawGlyphRun calls=0 inline calls=0, the last Release returned 0; references of object=1 effect=1
+q1440.lastrel.Draw.DrawGlyphRun_releases	EXC:C0000005	-	-	DrawGlyphRun calls=0 inline calls=0, the last Release returned 99; references of object=3 effect=1
+q1440.lastrel.Draw.the_inline_object_releases	EXC:C0000005	-	-	DrawGlyphRun calls=0 inline calls=0, the last Release returned 99; references of object=3 effect=1
+q1440.lastrel.Draw.nobody_releases.with_an_effect	EXC:C0000005	-	-	DrawGlyphRun calls=0 inline calls=0, the last Release returned 0; references of object=1 effect=1
+q1440.lastrel.Draw.DrawGlyphRun_releases.with_an_effect	EXC:C0000005	-	-	DrawGlyphRun calls=0 inline calls=0, the last Release returned 99; references of object=3 effect=8
+q1440.lastrel.Draw.the_inline_object_releases.with_an_effect	EXC:C0000005	-	-	DrawGlyphRun calls=0 inline calls=0, the last Release returned 99; references of object=3 effect=8
+q1440.lastrel.end	INFO	-	-	starts=7
+q1440.find.GetMetrics.FindFamilyName.does_nothing	OK	0x00000000	-	calls=1 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.find.GetMetrics.FindFamilyName.SetFontSize_40	OK	0x00000000	-	calls=2 nested=00000000; result from before; asked again 00000000 from before
+q1440.find.GetMetrics.FindFamilyName.SetMaxWidth_60	OK	0x00000000	-	calls=1 nested=00000000; result from after; asked again 00000000 from after
+q1440.find.GetMetrics.FindFamilyName.GetMetrics	OK	0x00000000	-	calls=2 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.find.GetMetrics.FindFamilyName.HitTestPoint	OK	0x00000000	-	calls=2 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.find.GetMetrics.FindFamilyName.SetFontFamilyName	OK	0x00000000	-	calls=2 nested=00000000; result neither; asked again 00000000 neither
+q1440.find.GetOverhangMetrics.FindFamilyName.does_nothing	OK	0x00000000	-	calls=1 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.find.GetOverhangMetrics.FindFamilyName.SetFontSize_40	OK	0x00000000	-	calls=2 nested=00000000; result from before; asked again 00000000 from before
+q1440.find.GetOverhangMetrics.FindFamilyName.SetMaxWidth_60	OK	0x00000000	-	calls=1 nested=00000000; result neither; asked again 00000000 neither
+q1440.find.GetOverhangMetrics.FindFamilyName.GetMetrics	OK	0x00000000	-	calls=2 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.find.GetOverhangMetrics.FindFamilyName.HitTestPoint	OK	0x00000000	-	calls=2 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.find.GetOverhangMetrics.FindFamilyName.SetFontFamilyName	OK	0x00000000	-	calls=2 nested=00000000; result neither; asked again 00000000 neither
+q1440.find.HitTestPoint.FindFamilyName.does_nothing	OK	0x00000000	-	calls=1 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.find.HitTestPoint.FindFamilyName.SetFontSize_40	OK	0x00000000	-	calls=2 nested=00000000; result from before; asked again 00000000 from before
+q1440.find.HitTestPoint.FindFamilyName.SetMaxWidth_60	OK	0x00000000	-	calls=1 nested=00000000; result from after; asked again 00000000 from after
+q1440.find.HitTestPoint.FindFamilyName.GetMetrics	OK	0x00000000	-	calls=2 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.find.HitTestPoint.FindFamilyName.HitTestPoint	OK	0x00000000	-	calls=2 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.find.HitTestPoint.FindFamilyName.SetFontFamilyName	OK	0x00000000	-	calls=2 nested=00000000; result neither; asked again 00000000 neither
+q1440.find.HitTestTextPosition.FindFamilyName.SetFontSize_40	OK	0x00000000	-	calls=2 nested=00000000; result from before; asked again 00000000 from before
+q1440.find.HitTestTextPosition.FindFamilyName.GetMetrics	OK	0x00000000	-	calls=2 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.find.HitTestTextRange.FindFamilyName.SetFontSize_40	OK	0x00000000	-	calls=2 nested=00000000; result from before; asked again 00000000 from before
+q1440.find.HitTestTextRange.FindFamilyName.GetMetrics	OK	0x00000000	-	calls=2 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.find.GetLineMetrics.FindFamilyName.SetFontSize_40	OK	0x00000000	-	calls=2 nested=00000000; result from before; asked again 00000000 from before
+q1440.find.GetLineMetrics.FindFamilyName.GetMetrics	OK	0x00000000	-	calls=2 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.find.GetClusterMetrics.FindFamilyName.SetFontSize_40	OK	0x00000000	-	calls=2 nested=00000000; result from before; asked again 00000000 from before
+q1440.find.GetClusterMetrics.FindFamilyName.GetMetrics	OK	0x00000000	-	calls=2 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.find.DetermineMinWidth.FindFamilyName.SetFontSize_40	OK	0x00000000	-	calls=2 nested=00000000; result from before; asked again 00000000 from before
+q1440.find.DetermineMinWidth.FindFamilyName.GetMetrics	OK	0x00000000	-	calls=2 nested=00000000; result same either way; asked again 00000000 same either way
+q1440.find.Draw.FindFamilyName.SetFontSize_40	CRASH:C0000005	-	-	-
+q1440.find.Draw.FindFamilyName.GetMetrics	CRASH:C0000005	-	-	-
+q1440.find.end	INFO	-	-	starts=3
+q1440.sign.sign.GetMetrics.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=2; result -: width 864 height 184 lines 1; asked again 00000000 -: width 864 height 184 lines 1
+q1440.sign.sign.GetMetrics.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=2; result from before: width 864 height 184 lines 1; asked again 00000000 from before: width 864 height 184 lines 1
+q1440.sign.sign.GetMetrics.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=2; result from after: width 597 height 184 lines 1; asked again 00000000 from after: width 597 height 184 lines 1
+q1440.sign.sign.GetMetrics.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=2; result same either way: width 864 height 184 lines 1; asked again 00000000 same either way: width 864 height 184 lines 1
+q1440.sign.sign.GetMetrics.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=2; result same either way: width 864 height 184 lines 1; asked again 00000000 same either way: width 864 height 184 lines 1
+q1440.sign.sign.GetMetrics.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=2; result same either way: width 864 height 184 lines 1; asked again 00000000 same either way: width 864 height 184 lines 1
+q1440.sign.sign.GetOverhangMetrics.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=3; result -: -6 80 -6 -1720; asked again 00000000 -: -6 80 -6 -1720
+q1440.sign.sign.GetOverhangMetrics.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=3; result from before: -6 80 -6 -1720; asked again 00000000 from before: -6 80 -6 -1720
+q1440.sign.sign.GetOverhangMetrics.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=3; result neither: -6 80 -273 -1720; asked again 00000000 neither: -6 80 -273 -1720
+q1440.sign.sign.GetOverhangMetrics.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=3; result same either way: -6 80 -6 -1720; asked again 00000000 same either way: -6 80 -6 -1720
+q1440.sign.sign.GetOverhangMetrics.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=3; result same either way: -6 80 -6 -1720; asked again 00000000 same either way: -6 80 -6 -1720
+q1440.sign.sign.GetOverhangMetrics.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=3; result same either way: -6 80 -6 -1720; asked again 00000000 same either way: -6 80 -6 -1720
+q1440.sign.sign.HitTestPoint.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=2; result -: pos 6 left 480 top 0 width 44 height 184; asked again 00000000 -: pos 6 left 480 top 0 width 44 height 184
+q1440.sign.sign.HitTestPoint.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=2; result from before: pos 6 left 480 top 0 width 44 height 184; asked again 00000000 from before: pos 6 left 480 top 0 width 44 height 184
+q1440.sign.sign.HitTestPoint.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=2; result from after: pos 4 left 347 top -50 width 250 height 300; asked again 00000000 from after: pos 4 left 347 top -50 width 250 height 300
+q1440.sign.sign.HitTestPoint.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=2; result same either way: pos 6 left 480 top 0 width 44 height 184; asked again 00000000 same either way: pos 6 left 480 top 0 width 44 height 184
+q1440.sign.sign.HitTestPoint.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=2; result same either way: pos 6 left 480 top 0 width 44 height 184; asked again 00000000 same either way: pos 6 left 480 top 0 width 44 height 184
+q1440.sign.sign.HitTestPoint.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=2; result same either way: pos 6 left 480 top 0 width 44 height 184; asked again 00000000 same either way: pos 6 left 480 top 0 width 44 height 184
+q1440.sign.sign.HitTestTextPosition.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=2; result -: x 614 y 0 left 614 top 0 width 250 height 184; asked again 00000000 -: x 614 y 0 left 614 top 0 width 250 height 184
+q1440.sign.sign.HitTestTextPosition.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=2; result from before: x 614 y 0 left 614 top 0 width 250 height 184; asked again 00000000 from before: x 614 y 0 left 614 top 0 width 250 height 184
+q1440.sign.sign.HitTestTextPosition.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=2; result from after: x 347 y 0 left 347 top 0 width 250 height 184; asked again 00000000 from after: x 347 y 0 left 347 top 0 width 250 height 184
+q1440.sign.sign.HitTestTextPosition.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=2; result same either way: x 614 y 0 left 614 top 0 width 250 height 184; asked again 00000000 same either way: x 614 y 0 left 614 top 0 width 250 height 184
+q1440.sign.sign.HitTestTextPosition.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=2; result same either way: x 614 y 0 left 614 top 0 width 250 height 184; asked again 00000000 same either way: x 614 y 0 left 614 top 0 width 250 height 184
+q1440.sign.sign.HitTestTextPosition.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=2; result same either way: x 614 y 0 left 614 top 0 width 250 height 184; asked again 00000000 same either way: x 614 y 0 left 614 top 0 width 250 height 184
+q1440.sign.sign.HitTestTextRange.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=2; result -: n 3 left 0 width 614 height 184; asked again 00000000 -: n 3 left 0 width 614 height 184
+q1440.sign.sign.HitTestTextRange.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=2; result from before: n 3 left 0 width 614 height 184; asked again 00000000 from before: n 3 left 0 width 614 height 184
+q1440.sign.sign.HitTestTextRange.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=2; result from after: n 3 left 0 width 347 height 184; asked again 00000000 from after: n 3 left 0 width 347 height 184
+q1440.sign.sign.HitTestTextRange.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 3 left 0 width 614 height 184; asked again 00000000 same either way: n 3 left 0 width 614 height 184
+q1440.sign.sign.HitTestTextRange.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 3 left 0 width 614 height 184; asked again 00000000 same either way: n 3 left 0 width 614 height 184
+q1440.sign.sign.HitTestTextRange.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 3 left 0 width 614 height 184; asked again 00000000 same either way: n 3 left 0 width 614 height 184
+q1440.sign.sign.GetLineMetrics.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=2; result -: n 1 height 184 baseline 150; asked again 00000000 -: n 1 height 184 baseline 150
+q1440.sign.sign.GetLineMetrics.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=2; result from before: n 1 height 184 baseline 150; asked again 00000000 from before: n 1 height 184 baseline 150
+q1440.sign.sign.GetLineMetrics.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 1 height 184 baseline 150; asked again 00000000 same either way: n 1 height 184 baseline 150
+q1440.sign.sign.GetLineMetrics.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 1 height 184 baseline 150; asked again 00000000 same either way: n 1 height 184 baseline 150
+q1440.sign.sign.GetLineMetrics.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 1 height 184 baseline 150; asked again 00000000 same either way: n 1 height 184 baseline 150
+q1440.sign.sign.GetLineMetrics.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 1 height 184 baseline 150; asked again 00000000 same either way: n 1 height 184 baseline 150
+q1440.sign.sign.GetClusterMetrics.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=2; result -: n 19 sum 1378; asked again 00000000 -: n 19 sum 1378
+q1440.sign.sign.GetClusterMetrics.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=2; result from before: n 19 sum 1378; asked again 00000000 from before: n 19 sum 1378
+q1440.sign.sign.GetClusterMetrics.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 19 sum 1378; asked again 00000000 same either way: n 19 sum 1378
+q1440.sign.sign.GetClusterMetrics.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 19 sum 1378; asked again 00000000 same either way: n 19 sum 1378
+q1440.sign.sign.GetClusterMetrics.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 19 sum 1378; asked again 00000000 same either way: n 19 sum 1378
+q1440.sign.sign.GetClusterMetrics.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 19 sum 1378; asked again 00000000 same either way: n 19 sum 1378
+q1440.sign.sign.DetermineMinWidth.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=2; result -: 400; asked again 00000000 -: 400
+q1440.sign.sign.DetermineMinWidth.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=2; result from before: 400; asked again 00000000 from before: 400
+q1440.sign.sign.DetermineMinWidth.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=2; result same either way: 400; asked again 00000000 same either way: 400
+q1440.sign.sign.DetermineMinWidth.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=2; result same either way: 400; asked again 00000000 same either way: 400
+q1440.sign.sign.DetermineMinWidth.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=2; result same either way: 400; asked again 00000000 same either way: 400
+q1440.sign.sign.DetermineMinWidth.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=2; result same either way: 400; asked again 00000000 same either way: 400
+q1440.sign.sign.DetermineMinWidth.GetMetrics.HitTestPoint	CRASH:C0000005	-	-	-
+q1440.sign.end	CRASH:C0000005	-	-	no case started

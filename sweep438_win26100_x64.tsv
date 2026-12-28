@@ -1,0 +1,194 @@
+#oracle v2 suite=q1440known2 ptr=8 groups=7
+q1440.dep.win32.1.0.0.0	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=yes start=yes; v3: ctx=14001 start=14001; v1_optional_yes: ctx=yes start=yes; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.no_type	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=yes start=yes; v3: ctx=14001 start=14001; v1_optional_yes: ctx=yes start=yes; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.type_other	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=yes start=yes; v3: ctx=14001 start=14001; v1_optional_yes: ctx=yes start=yes; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.version_1.0	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=14001 start=14001; v3: ctx=14001 start=14001; v1_optional_yes: ctx=14001 start=14001; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.version_1	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=14001 start=14001; v3: ctx=14001 start=14001; v1_optional_yes: ctx=14001 start=14001; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.no_version	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=14001 start=14001; v3: ctx=14001 start=14001; v1_optional_yes: ctx=14001 start=14001; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.version_x	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=14001 start=14001; v3: ctx=14001 start=14001; v1_optional_yes: ctx=14001 start=14001; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.version_70000	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=14001 start=14001; v3: ctx=14001 start=14001; v1_optional_yes: ctx=14001 start=14001; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.arch_x86	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=yes start=yes; v3: ctx=14001 start=14001; v1_optional_yes: ctx=yes start=yes; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.arch_amd64	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=yes start=yes; v3: ctx=14001 start=14001; v1_optional_yes: ctx=yes start=yes; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.arch_star	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=yes start=yes; v3: ctx=14001 start=14001; v1_optional_yes: ctx=yes start=yes; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.arch_msil	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=yes start=yes; v3: ctx=14001 start=14001; v1_optional_yes: ctx=yes start=yes; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.language_neutral	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=yes start=yes; v3: ctx=14001 start=14001; v1_optional_yes: ctx=yes start=yes; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.language_star	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=yes start=yes; v3: ctx=14001 start=14001; v1_optional_yes: ctx=yes start=yes; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.language_en-us	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=yes start=yes; v3: ctx=14001 start=14001; v1_optional_yes: ctx=yes start=yes; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.public_key_token	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=yes start=yes; v3: ctx=14001 start=14001; v1_optional_yes: ctx=yes start=yes; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.no_name	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=14001 start=14001; v3: ctx=14001 start=14001; v1_optional_yes: ctx=14001 start=14001; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.common_controls_9.0.0.0	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v2_allowDelayedBinding: ctx=yes start=yes; v3: ctx=14001 start=14001; v1_optional_yes: ctx=yes start=yes; v1_with_v2:allowDelayedBinding: ctx=14001 start=14001; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.VC90.CRT	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v2_allowDelayedBinding: ctx=yes start=yes; v3: ctx=yes start=yes; v1_optional_yes: ctx=yes start=yes; v1_with_v2:allowDelayedBinding: ctx=yes start=yes; v1_identity_in_v2: ctx=14001 start=14001;
+q1440.dep.end	INFO	-	-	starts=1
+q1440.list_assembly.assembly.assemblyIdentity	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.dependency	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_assembly.assembly.noInheritable	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.noInherit	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.comInterfaceExternalProxyStub	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.clrClass	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.clrSurrogate	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.description	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_assembly.assembly.file	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.application	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_assembly.assembly.trustInfo	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_assembly.assembly.compatibility	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_assembly.assembly.Signature	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.deployment	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_assembly.assembly.entryPoint	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_assembly.assembly.publisherIdentity	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_assembly.assembly.compatibleFrameworks	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.customHostSpecified	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.useManifestForTrust	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.fileAssociation	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.instrumentation	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.registryKeys	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_assembly.assembly.memberships	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_assembly.assembly.configuration	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_assembly.assembly.localization	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_assembly.assembly.directories	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.migration	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_assembly.assembly.mof	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.taskScheduler	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.sysprepInformation	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.genericCommands	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.shortCut	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.firewallRule	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.networking	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.driver	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.deconstructionTool	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.categoryDefinitions	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.unattendActions	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.rescache	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.package	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.feature	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_assembly.assembly.bindingRedirect	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.publisherPolicy	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.policy	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.windowsSettings	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.winmd	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.Description	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.FILE	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.assembly.trustinfo	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_assembly.end	INFO	-	-	starts=1
+q1440.list_file.file.comClass	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_file.file.comInterfaceProxyStub	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_file.file.typelib	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_file.file.windowClass	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_file.file.activatableClass	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_file.file.hash	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_file.file.progid	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_file.file.clrClass	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_file.file.securityDescriptor	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_file.file.signatureInfo	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_file.file.infFile	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_file.file.systemProtection	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_file.file.link	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_file.file.assemblyIdentity	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_file.file.asmIdentity	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_file.end	INFO	-	-	starts=1
+q1440.list_dependency.dependency.dependentAssembly	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_dependency.dependency.dependentOS	OK	0x00000000	-	 v1: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes;
+q1440.list_dependency.dependency.assemblyIdentity	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_dependency.dependency.bindingRedirect	OK	0x00000000	-	 v1: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_dependency.end	INFO	-	-	starts=1
+q1440.list_security.security.requestedPrivileges	OK	0x00000000	-	 v3: ctx=yes start=yes; v2: ctx=yes start=yes;
+q1440.list_security.security.applicationRequestMinimum	OK	0x00000000	-	 v3: ctx=yes start=yes; v2: ctx=yes start=yes;
+q1440.list_security.security.accessControl	OK	0x00000000	-	 v3: ctx=14001 start=14001; v2: ctx=14001 start=14001;
+q1440.list_security.security.authorization	OK	0x00000000	-	 v3: ctx=14001 start=14001; v2: ctx=14001 start=14001;
+q1440.list_security.end	INFO	-	-	starts=1
+q1440.list_settings.windowsSettings.autoElevate	OK	0x00000000	-	 SMI2005: ctx=yes start=yes; SMI2016: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_settings.windowsSettings.disableTheming	OK	0x00000000	-	 SMI2005: ctx=yes start=yes; SMI2016: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_settings.windowsSettings.disableWindowFiltering	OK	0x00000000	-	 SMI2005: ctx=14001 start=14001; SMI2016: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_settings.windowsSettings.dpiAware	OK	0x00000000	-	 SMI2005: ctx=yes start=yes; SMI2016: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_settings.windowsSettings.dpiAwareness	OK	0x00000000	-	 SMI2005: ctx=14001 start=14001; SMI2016: ctx=yes start=yes; v3: ctx=14001 start=14001;
+q1440.list_settings.windowsSettings.gdiScaling	OK	0x00000000	-	 SMI2005: ctx=14001 start=14001; SMI2016: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_settings.windowsSettings.highResolutionScrollingAware	OK	0x00000000	-	 SMI2005: ctx=14001 start=14001; SMI2016: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_settings.windowsSettings.ultraHighResolutionScrollingAware	OK	0x00000000	-	 SMI2005: ctx=14001 start=14001; SMI2016: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_settings.windowsSettings.longPathAware	OK	0x00000000	-	 SMI2005: ctx=14001 start=14001; SMI2016: ctx=yes start=yes; v3: ctx=14001 start=14001;
+q1440.list_settings.windowsSettings.printerDriverIsolation	OK	0x00000000	-	 SMI2005: ctx=14001 start=14001; SMI2016: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_settings.windowsSettings.activeCodePage	OK	0x00000000	-	 SMI2005: ctx=14001 start=14001; SMI2016: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_settings.windowsSettings.heapType	OK	0x00000000	-	 SMI2005: ctx=14001 start=14001; SMI2016: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_settings.windowsSettings.supportedArchitectures	OK	0x00000000	-	 SMI2005: ctx=14001 start=14001; SMI2016: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_settings.windowsSettings.consoleAllocationPolicy	OK	0x00000000	-	 SMI2005: ctx=14001 start=14001; SMI2016: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_settings.windowsSettings.magicFutureSetting	OK	0x00000000	-	 SMI2005: ctx=14001 start=14001; SMI2016: ctx=14001 start=14001; v3: ctx=14001 start=14001;
+q1440.list_settings.end	INFO	-	-	starts=1
+q1440.list_attribute.file.@hash=0123456789012345678901234567890123456789	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.file.@hashalg=SHA1	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.file.@loadFrom=%windir%\a.dll	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.file.@size=1	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.file.@group=g	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.file.@optional=yes	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.file.@writeableType=applicationData	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.file.@destinationPath=$(runtime.system32)	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.file.@destinationName=b.dll	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.file.@sourceName=b.dll	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.file.@sourcePath=.\	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.file.@importPath=$(build.nttree)\	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.file.@attributes=1	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.file.@buildType=release	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.file.@compress=true	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.file.@copyright=me	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assemblyIdentity.@processorArchitecture=x86	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.assemblyIdentity.@processorArchitecture=amd64	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.assemblyIdentity.@processorArchitecture=*	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.assemblyIdentity.@processorArchitecture=neutral	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.assemblyIdentity.@processorArchitecture=zebra	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.assemblyIdentity.@publicKeyToken=6595b64144ccf1df	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.assemblyIdentity.@publicKeyToken=zebra	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.assemblyIdentity.@language=en-us	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.assemblyIdentity.@language=neutral	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.assemblyIdentity.@language=*	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.assemblyIdentity.@language=zebra	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.assemblyIdentity.@buildType=release	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.assemblyIdentity.@versionScope=nonSxS	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.the_dependencys_identity.@processorArchitecture=x86	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.the_dependencys_identity.@processorArchitecture=amd64	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.the_dependencys_identity.@processorArchitecture=*	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.the_dependencys_identity.@processorArchitecture=neutral	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.the_dependencys_identity.@processorArchitecture=zebra	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.the_dependencys_identity.@publicKeyToken=6595b64144ccf1df	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.the_dependencys_identity.@publicKeyToken=zebra	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.the_dependencys_identity.@language=en-us	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.the_dependencys_identity.@language=neutral	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.the_dependencys_identity.@language=*	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.the_dependencys_identity.@language=zebra	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.the_dependencys_identity.@buildType=release	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.the_dependencys_identity.@versionScope=nonSxS	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=14001 start=14001; v3: ctx=14001 start=14001
+q1440.list_attribute.assembly.@copyright=me	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly.@company=c	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly.@displayName=d	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly.@supportInformation=s	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly.@creationTimeStamp=2020-01-01T00:00:00.0000000Z	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly.@lastUpdateTimeStamp=2020-01-01T00:00:00.0000000Z	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly.@authors=a	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly.@owners=a	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly.@testers=a	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly.@supportUrl=a	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly.@description=a	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly_in_v3.@copyright=me	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly_in_v3.@company=c	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly_in_v3.@displayName=d	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly_in_v3.@supportInformation=s	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly_in_v3.@creationTimeStamp=2020-01-01T00:00:00.0000000Z	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly_in_v3.@lastUpdateTimeStamp=2020-01-01T00:00:00.0000000Z	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly_in_v3.@authors=a	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly_in_v3.@owners=a	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly_in_v3.@testers=a	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly_in_v3.@supportUrl=a	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.assembly_in_v3.@description=a	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.description.@publisher=p	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.description.@product=p	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.description.@supportUrl=p	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.description.@iconFile=p	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.dependency.@optional=yes	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.dependency.@discoverable=no	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.dependency.@resourceType=Resources	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.dependentAssembly.@dependencyType=install	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.dependentAssembly.@allowDelayedBinding=true	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.dependentAssembly.@codebase=a.dll	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.dependentAssembly.@size=1	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.dependentAssembly.@group=g	OK	0x00000000	-	 plain: ctx=yes start=yes; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.requestedExecutionLevel.@level=asInvoker	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.requestedExecutionLevel.@uiAccess=false	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.requestedExecutionLevel.@Level=asInvoker	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.requestedExecutionLevel.@UIAccess=false	OK	0x00000000	-	 plain: ctx=14001 start=14001; v2: ctx=yes start=yes; v3: ctx=yes start=yes
+q1440.list_attribute.end	INFO	-	-	starts=1

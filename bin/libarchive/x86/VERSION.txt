@@ -1,0 +1,20 @@
+libarchive v3.7.7 (b439d586f53911c84be5e380445a8a259e19114c), CMake Release, MSVC /MT, -A Win32, no external libraries, CNG
+
+Dump of file out\bin\libarchive\x86\libarchive_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    bcrypt.dll
+    KERNEL32.dll
+
+  Summary
+
+     40BE000 .data
+        1000 .fptable
+       51000 .rdata
+       24000 .reloc
+        1000 .rsrc
+      194000 .text
+

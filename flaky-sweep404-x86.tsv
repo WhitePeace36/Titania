@@ -1,0 +1,27 @@
+1	q1440.cancel.numbers.both_cancel.one_shot	INFO	-	-	both=0 none=0 first=98904 second=1096 still set=0 again=0
+2	q1440.cancel.numbers.both_cancel.one_shot	INFO	-	-	both=0 none=0 first=99832 second=168 still set=0 again=0
+3	q1440.cancel.numbers.both_cancel.one_shot	INFO	-	-	both=0 none=0 first=99529 second=471 still set=0 again=0
+1	q1440.cancel.numbers.both_cancel.periodic	INFO	-	-	both=0 none=0 first=99368 second=632 still set=0 again=0
+2	q1440.cancel.numbers.both_cancel.periodic	INFO	-	-	both=0 none=0 first=99801 second=199 still set=0 again=0
+3	q1440.cancel.numbers.both_cancel.periodic	INFO	-	-	both=0 none=0 first=99028 second=972 still set=0 again=0
+1	q1440.cancel.numbers.one_cancels_one_sets_anew.one_shot	INFO	-	-	both=104 none=0 first=99896 second=0 still set=99896 again=99896
+2	q1440.cancel.numbers.one_cancels_one_sets_anew.one_shot	INFO	-	-	both=24 none=0 first=99976 second=0 still set=99976 again=99976
+3	q1440.cancel.numbers.one_cancels_one_sets_anew.one_shot	INFO	-	-	both=28 none=0 first=99972 second=0 still set=99972 again=99972
+1	q1440.cancel.numbers.one_cancels_one_sets_anew.periodic	INFO	-	-	both=177 none=0 first=99823 second=0 still set=99823 again=99823
+2	q1440.cancel.numbers.one_cancels_one_sets_anew.periodic	INFO	-	-	both=23 none=0 first=99977 second=0 still set=99977 again=99977
+3	q1440.cancel.numbers.one_cancels_one_sets_anew.periodic	INFO	-	-	both=53 none=0 first=99947 second=0 still set=99947 again=99947
+1	q1440.fired.queued_behind_a_busy_pool.Wait_with_cancel.periodic_50_ms	OK	0x00000000	-	 the first set=0; [the pool was let go, then Wait(cancel)] due 75 ms ago, not started: set=0 cancel=0 again=0 set=0; callbacks in all: 1
+2	q1440.fired.queued_behind_a_busy_pool.Wait_with_cancel.periodic_50_ms	OK	0x00000000	-	 the first set=0; [the pool was let go, then Wait(cancel)] due 75 ms ago, not started: set=0 cancel=0 again=0 set=0; callbacks in all: 0
+3	q1440.fired.queued_behind_a_busy_pool.Wait_with_cancel.periodic_50_ms	OK	0x00000000	-	 the first set=0; [the pool was let go, then Wait(cancel)] due 75 ms ago, not started: set=0 cancel=0 again=0 set=0; callbacks in all: 0
+1	q1440.race.numbers.0	INFO	-	-	n=2840 TRUE+run=0 FALSE+none=3 TRUE+none=2689 FALSE+run=148
+2	q1440.race.numbers.0	INFO	-	-	n=2852 TRUE+run=0 FALSE+none=1 TRUE+none=2692 FALSE+run=159
+3	q1440.race.numbers.0	INFO	-	-	n=2858 TRUE+run=0 FALSE+none=2 TRUE+none=2699 FALSE+run=157
+1	q1440.race.numbers.1	INFO	-	-	n=111475 TRUE+run=0 FALSE+none=1 TRUE+none=111300 FALSE+run=174
+2	q1440.race.numbers.1	INFO	-	-	n=114194 TRUE+run=0 FALSE+none=2 TRUE+none=114018 FALSE+run=174
+3	q1440.race.numbers.1	INFO	-	-	n=115025 TRUE+run=0 FALSE+none=3 TRUE+none=114849 FALSE+run=173
+1	q1440.race.numbers.2	INFO	-	-	n=2861 TRUE+run=0 FALSE+none=0 TRUE+none=2702 FALSE+run=159
+2	q1440.race.numbers.2	INFO	-	-	n=2860 TRUE+run=0 FALSE+none=2 TRUE+none=2700 FALSE+run=158
+3	q1440.race.numbers.2	INFO	-	-	n=2859 TRUE+run=0 FALSE+none=1 TRUE+none=2696 FALSE+run=162
+1	q1440.race.one_shot_1_ms.Wait_with_cancel_after.cancelled_when_due	OK	0x00000000	-	TRUE and the callback ran: never; FALSE and no callback: never; TRUE without a callback: seen; FALSE with a callback: seen
+2	q1440.race.one_shot_1_ms.Wait_with_cancel_after.cancelled_when_due	OK	0x00000000	-	TRUE and the callback ran: never; FALSE and no callback: seen; TRUE without a callback: seen; FALSE with a callback: seen
+3	q1440.race.one_shot_1_ms.Wait_with_cancel_after.cancelled_when_due	OK	0x00000000	-	TRUE and the callback ran: never; FALSE and no callback: seen; TRUE without a callback: seen; FALSE with a callback: seen

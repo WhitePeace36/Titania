@@ -1,0 +1,18 @@
+1	q1440.once.InitOnceExecuteOnce.access_violation.then_again	OK	0x00000000	-	 first=EXC:C0000005 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=1A8F901
+2	q1440.once.InitOnceExecuteOnce.access_violation.then_again	OK	0x00000000	-	 first=EXC:C0000005 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=19BF801
+3	q1440.once.InitOnceExecuteOnce.access_violation.then_again	OK	0x00000000	-	 first=EXC:C0000005 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=E3F7E1
+1	q1440.once.InitOnceExecuteOnce.longjmp.then_again	OK	0x00000000	-	left by longjmp value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=133FCE1
+2	q1440.once.InitOnceExecuteOnce.longjmp.then_again	OK	0x00000000	-	left by longjmp value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=E8F711
+3	q1440.once.InitOnceExecuteOnce.longjmp.then_again	OK	0x00000000	-	left by longjmp value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=11EFD41
+1	q1440.once.InitOnceExecuteOnce.RaiseException.then_again	OK	0x00000000	-	 first=EXC:E0001440 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=1B9F741
+2	q1440.once.InitOnceExecuteOnce.RaiseException.then_again	OK	0x00000000	-	 first=EXC:E0001440 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=133FCE1
+3	q1440.once.InitOnceExecuteOnce.RaiseException.then_again	OK	0x00000000	-	 first=EXC:E0001440 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=15DF9B1
+1	q1440.once.RtlRunOnceExecuteOnce.access_violation.then_again	OK	0x00000000	-	 first=EXC:C0000005 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=14DF9D1
+2	q1440.once.RtlRunOnceExecuteOnce.access_violation.then_again	OK	0x00000000	-	 first=EXC:C0000005 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=185F7A1
+3	q1440.once.RtlRunOnceExecuteOnce.access_violation.then_again	OK	0x00000000	-	 first=EXC:C0000005 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=1BCFDD1
+1	q1440.once.RtlRunOnceExecuteOnce.longjmp.then_again	OK	0x00000000	-	left by longjmp value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=10CFB71
+2	q1440.once.RtlRunOnceExecuteOnce.longjmp.then_again	OK	0x00000000	-	left by longjmp value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=14BFD21
+3	q1440.once.RtlRunOnceExecuteOnce.longjmp.then_again	OK	0x00000000	-	left by longjmp value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=F2FBA1
+1	q1440.once.RtlRunOnceExecuteOnce.RaiseException.then_again	OK	0x00000000	-	 first=EXC:E0001440 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=1BBFCF1
+2	q1440.once.RtlRunOnceExecuteOnce.RaiseException.then_again	OK	0x00000000	-	 first=EXC:E0001440 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=139FC51
+3	q1440.once.RtlRunOnceExecuteOnce.RaiseException.then_again	OK	0x00000000	-	 first=EXC:E0001440 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=17EF981

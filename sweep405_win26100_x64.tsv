@@ -1,0 +1,52 @@
+#oracle v2 suite=q1440exitwait ptr=8 groups=3
+q1440.a.DETACH.AcquireSRWLockExclusive.held_exclusive	OK	0x00000000	-	exit code=2A after less than 130 ms; order: last.dll wait.dll wait
+q1440.a.FlsCallback.AcquireSRWLockExclusive.held_exclusive	OK	0x00000000	-	exit code=2A after less than 130 ms; order: fls wait
+q1440.a.DETACH.EnterCriticalSection.held	OK	0x00000000	-	exit code=2A after less than 130 ms; order: last.dll wait.dll wait
+q1440.a.FlsCallback.EnterCriticalSection.held	OK	0x00000000	-	exit code=2A after less than 130 ms; order: fls wait
+q1440.a.DETACH.WaitOnAddress.INFINITE	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: last.dll wait.dll wait
+q1440.a.DETACH.WaitOnAddress.200_ms	OK	0x00000000	-	exit code=2A after 130 to 600 ms; the wait gave 0/1460 order: last.dll wait.dll wait back wait.dll_ends first.dll
+q1440.a.FlsCallback.WaitOnAddress.INFINITE	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: fls wait
+q1440.a.DETACH.InitOnceExecuteOnce.pending	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: last.dll wait.dll wait
+q1440.a.FlsCallback.InitOnceExecuteOnce.pending	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: fls wait
+q1440.a.DETACH.WaitForSingleObject.the_ended_thread.INFINITE	OK	0x00000000	-	exit code=2A after less than 130 ms; the wait gave 0 order: last.dll wait.dll wait back wait.dll_ends first.dll
+q1440.a.DETACH.WaitForSingleObject.the_ended_thread.200_ms	OK	0x00000000	-	exit code=2A after less than 130 ms; the wait gave 0 order: last.dll wait.dll wait back wait.dll_ends first.dll
+q1440.a.FlsCallback.WaitForSingleObject.the_ended_thread.INFINITE	OK	0x00000000	-	exit code=2A after less than 130 ms; the wait gave 0 order: fls wait back fls_ends last.dll first.dll
+q1440.a.DETACH.RtlAcquireResourceExclusive.held	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: last.dll wait.dll wait
+q1440.a.FlsCallback.RtlAcquireResourceExclusive.held	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: fls wait
+q1440.a.DETACH.SleepConditionVariableSRW_60_ms_then_AcquireSRWLock	OK	0x00000000	-	exit code=2A after less than 130 ms; order: last.dll wait.dll wait sleep=0
+q1440.a.DETACH.EnterSynchronizationBarrier.of_two	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: last.dll wait.dll wait
+q1440.a.end	INFO	-	-	starts=17
+q1440.b.DETACH.AcquireSRWLockShared.held_exclusive	OK	0x00000000	-	exit code=2A after less than 130 ms; order: last.dll wait.dll wait
+q1440.b.FlsCallback.AcquireSRWLockShared.held_exclusive	OK	0x00000000	-	exit code=2A after less than 130 ms; order: fls wait
+q1440.b.DETACH.SleepConditionVariableSRW.INFINITE	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: last.dll wait.dll wait
+q1440.b.DETACH.SleepConditionVariableSRW.200_ms	OK	0x00000000	-	exit code=2A after 130 to 600 ms; the wait gave 0/1460 order: last.dll wait.dll wait back wait.dll_ends first.dll
+q1440.b.FlsCallback.SleepConditionVariableSRW.INFINITE	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: fls wait
+q1440.b.DETACH.NtWaitForAlertByThreadId.INFINITE	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: last.dll wait.dll wait
+q1440.b.DETACH.NtWaitForAlertByThreadId.200_ms	OK	0x00000000	-	exit code=2A after 130 to 600 ms; the wait gave 102 order: last.dll wait.dll wait back wait.dll_ends first.dll
+q1440.b.FlsCallback.NtWaitForAlertByThreadId.INFINITE	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: fls wait
+q1440.b.DETACH.WaitForSingleObject.event.INFINITE	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: last.dll wait.dll wait
+q1440.b.DETACH.WaitForSingleObject.event.200_ms	OK	0x00000000	-	exit code=2A after 130 to 600 ms; the wait gave 102 order: last.dll wait.dll wait back wait.dll_ends first.dll
+q1440.b.FlsCallback.WaitForSingleObject.event.INFINITE	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: fls wait
+q1440.b.DETACH.WaitForThreadpoolWorkCallbacks.ended_in_the_callback	OK	0x00000000	-	exit code=2A after less than 130 ms; the wait gave 1 order: last.dll wait.dll wait back wait.dll_ends first.dll
+q1440.b.FlsCallback.WaitForThreadpoolWorkCallbacks.ended_in_the_callback	OK	0x00000000	-	exit code=2A after less than 130 ms; the wait gave 1 order: fls wait back fls_ends last.dll first.dll
+q1440.b.DETACH.TryAcquireSRWLockExclusive.held	OK	0x00000000	-	exit code=2A after less than 130 ms; the wait gave 0 order: last.dll wait.dll wait back wait.dll_ends first.dll
+q1440.b.DETACH.NtWaitForKeyedEvent.INFINITE	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: last.dll wait.dll wait
+q1440.b.DETACH.NtWaitForKeyedEvent.200_ms	OK	0x00000000	-	exit code=2A after 130 to 600 ms; the wait gave 102 order: last.dll wait.dll wait back wait.dll_ends first.dll
+q1440.b.DETACH.SleepConditionVariableCS.the_section_is_held_by_the_ended_thread.INFINITE	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: last.dll wait.dll wait
+q1440.b.DETACH.SleepConditionVariableCS.the_section_is_held_by_the_ended_thread.200_ms	OK	0x00000000	-	exit code=2A after 130 to 600 ms; the wait gave 0/1460 order: last.dll wait.dll wait back wait.dll_ends first.dll
+q1440.b.end	INFO	-	-	starts=19
+q1440.c.DETACH.AcquireSRWLockExclusive.held_shared	OK	0x00000000	-	exit code=2A after less than 130 ms; order: last.dll wait.dll wait
+q1440.c.FlsCallback.AcquireSRWLockExclusive.held_shared	OK	0x00000000	-	exit code=2A after less than 130 ms; order: fls wait
+q1440.c.DETACH.SleepConditionVariableCS.INFINITE	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: last.dll wait.dll wait
+q1440.c.DETACH.SleepConditionVariableCS.200_ms	OK	0x00000000	-	exit code=2A after 130 to 600 ms; the wait gave 0/1460 order: last.dll wait.dll wait back wait.dll_ends first.dll
+q1440.c.FlsCallback.SleepConditionVariableCS.INFINITE	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: fls wait
+q1440.c.DETACH.InitOnceBeginInitialize.pending	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: last.dll wait.dll wait
+q1440.c.FlsCallback.InitOnceBeginInitialize.pending	OK	0x00000000	-	THE PROCESS STANDS (over 2 s); order: fls wait
+q1440.c.DETACH.WaitForSingleObject.mutex_of_the_ended_thread.INFINITE	OK	0x00000000	-	exit code=2A after less than 130 ms; the wait gave 80 order: last.dll wait.dll wait back wait.dll_ends first.dll
+q1440.c.DETACH.WaitForSingleObject.mutex_of_the_ended_thread.200_ms	OK	0x00000000	-	exit code=2A after less than 130 ms; the wait gave 80 order: last.dll wait.dll wait back wait.dll_ends first.dll
+q1440.c.FlsCallback.WaitForSingleObject.mutex_of_the_ended_thread.INFINITE	OK	0x00000000	-	exit code=2A after less than 130 ms; the wait gave 80 order: fls wait back fls_ends last.dll first.dll
+q1440.c.DETACH.WaitForThreadpoolTimerCallbacks.ended_in_the_callback	OK	0x00000000	-	exit code=2A after less than 130 ms; the wait gave 1 order: last.dll wait.dll wait back wait.dll_ends first.dll
+q1440.c.FlsCallback.WaitForThreadpoolTimerCallbacks.ended_in_the_callback	OK	0x00000000	-	exit code=2A after less than 130 ms; the wait gave 1 order: fls wait back fls_ends last.dll first.dll
+q1440.c.DETACH.AcquireSRWLockExclusive.free	OK	0x00000000	-	exit code=2A after less than 130 ms; the wait gave 1 order: last.dll wait.dll wait back wait.dll_ends first.dll
+q1440.c.DETACH.two_waits.SRW_after_critical_section	OK	0x00000000	-	exit code=2A after less than 130 ms; order: last.dll wait.dll wait
+q1440.c.end	INFO	-	-	starts=15

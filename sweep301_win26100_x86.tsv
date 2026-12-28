@@ -1,0 +1,22 @@
+cmd.prompt.text_typed.event.after_ctrl_c	runs	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>echo lost|
+cmd.prompt.text_typed.event.end	5	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>echo lostecho [%errorlevel%]|lostecho [0]||C:\>exit 5||
+cmd.prompt.text_typed.key.after_ctrl_c	runs	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>echo lost^C|
+cmd.prompt.text_typed.key.end	5	Microsoft Windows [Version 10.0.26100.34034]|(c) Microsoft Corporation. All rights reserved.||C:\>echo lost^Cecho [%errorlevel%]|lostecho [0]||C:\>exit 5||
+cmd.batch.program.n.event.after_ctrl_c	runs	|Pinging 127.0.0.1 with 32 bytes of data:|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128||Ping statistics for 127.0.0.1:|    Packets: Sent = 1, Received = 1, Lost = 0 (0% loss),|Approximate round trip times in milli-seconds:|    Minimum = 0ms, Maximum = 0ms, Average = 0ms|Control-C|^CTerminate batch job (Y/N)?|
+cmd.batch.program.n.event.after_the_answer	3	|Pinging 127.0.0.1 with 32 bytes of data:|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128||Ping statistics for 127.0.0.1:|    Packets: Sent = 1, Received = 1, Lost = 0 (0% loss),|Approximate round trip times in milli-seconds:|    Minimum = 0ms, Maximum = 0ms, Average = 0ms|Control-C|^CTerminate batch job (Y/N)? n|[after] [-1073741510]||
+cmd.batch.program.n.key.after_ctrl_c	runs	|Pinging 127.0.0.1 with 32 bytes of data:|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128||
+cmd.batch.program.n.key.after_the_answer	runs	|Pinging 127.0.0.1 with 32 bytes of data:|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128||
+cmd.batch.program.n.key.killed	runs	|Pinging 127.0.0.1 with 32 bytes of data:|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128||
+cmd.batch.program.input_is_NUL.event.after_ctrl_c	3	|Pinging 127.0.0.1 with 32 bytes of data:|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128||Ping statistics for 127.0.0.1:|    Packets: Sent = 1, Received = 1, Lost = 0 (0% loss),|Approximate round trip times in milli-seconds:|    Minimum = 0ms, Maximum = 0ms, Average = 0ms|Control-C|^CTerminate batch job (Y/N)?|[after] [-1073741510]||
+cmd.batch.program.input_is_NUL.key.after_ctrl_c	runs	|Pinging 127.0.0.1 with 32 bytes of data:|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128||
+cmd.batch.program.input_is_NUL.key.killed	runs	|Pinging 127.0.0.1 with 32 bytes of data:|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128|Reply from 127.0.0.1: bytes=32 time<1ms TTL=128||
+cmd.batch.program_ends_C000013A_by_itself.event.after_ctrl_c	runs	ready|^CTerminate batch job (Y/N)? ^C|
+cmd.batch.program_ends_C000013A_by_itself.event.after_the_answer	3	ready|^CTerminate batch job (Y/N)? ^Cn|[after] [-1073741510]||
+cmd.batch.program_ends_C000013A_by_itself.key.after_ctrl_c	runs	ready|^CTerminate batch job (Y/N)? ^C|
+cmd.batch.program_ends_C000013A_by_itself.key.after_the_answer	runs	ready|^CTerminate batch job (Y/N)? ^Cn|Terminate batch job (Y/N)?|
+cmd.batch.program_ends_C000013A_by_itself.key.killed	runs	ready|^CTerminate batch job (Y/N)? ^Cn|Terminate batch job (Y/N)?|
+cmd.batch.for_l.y.event.after_ctrl_c	runs	ready|^CTerminate batch job (Y/N)?|
+cmd.batch.for_l.y.event.after_the_answer	FF	ready|^CTerminate batch job (Y/N)? y||
+cmd.batch.for_l.y.key.after_ctrl_c	runs	ready||
+cmd.batch.for_l.y.key.after_the_answer	runs	ready||
+cmd.batch.for_l.y.key.killed	runs	ready||

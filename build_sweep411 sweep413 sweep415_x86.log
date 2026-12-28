@@ -1,0 +1,13 @@
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x86'
+cl : Command line warning D9024 : unrecognized source file type 'sweep413', object file assumed
+cl : Command line warning D9024 : unrecognized source file type 'sweep415\x86\sweep411', object file assumed
+cl : Command line warning D9024 : unrecognized source file type 'sweep413', object file assumed
+cl : Command line warning D9024 : unrecognized source file type 'sweep415_oracle.exe', object file assumed
+cl : Command line warning D9024 : unrecognized source file type 'tools\win_probe\sweep411', object file assumed
+cl : Command line warning D9024 : unrecognized source file type 'sweep413', object file assumed
+sweep415_oracle.c
+c1: fatal error C1083: Cannot open source file: 'sweep415_oracle.c': No such file or directory

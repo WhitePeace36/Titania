@@ -1,0 +1,5 @@
+q1440.procs.ClipCursor.after_ExitProcess
+q1440.queue.peek_keys.MsgWait_ALLINPUT.nothing
+q1440.queue.peek_PM_QS_INPUT.MsgWait_ALLINPUT.nothing
+q1440.threads.capture.B_attached_to_A
+q1440.threads.capture.two_threads

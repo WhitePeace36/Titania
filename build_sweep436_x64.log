@@ -1,0 +1,25 @@
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x64'
+sweep436_oracle.c
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x64'
+
+D:\a\Titania\Titania>rem once per machine, before the three rounds: go through the files (x64 only, at most 310 s) 
+
+D:\a\Titania\Titania>if not "x64" == "x64" exit /b 0 
+
+D:\a\Titania\Titania>cl /nologo /O2 /std:c11 /Fe:C:\Users\RUNNER~1\AppData\Local\Temp\q28names.exe /Fo:C:\Users\RUNNER~1\AppData\Local\Temp\q28names.obj tools\win_probe\run28\names.c 
+names.c
+
+D:\a\Titania\Titania>C:\Users\RUNNER~1\AppData\Local\Temp\q28names.exe C:\Users\RUNNER~1\AppData\Local\Temp\q28names.txt 
+
+D:\a\Titania\Titania>echo names.exe ended with 0 
+names.exe ended with 0
+
+D:\a\Titania\Titania>exit /b 0 

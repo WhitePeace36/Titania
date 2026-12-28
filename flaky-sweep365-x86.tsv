@@ -1,0 +1,3 @@
+1	q1440.fiber.linked_with_8MB.CreateThread(reservation 20000)	OK	-	-	reserve 20000 commit 2000
+2	q1440.fiber.linked_with_8MB.CreateThread(reservation 20000)	OK	-	-	reserve 20000 commit 1000
+3	q1440.fiber.linked_with_8MB.CreateThread(reservation 20000)	OK	-	-	reserve 20000 commit 1000

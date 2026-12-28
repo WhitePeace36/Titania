@@ -1,0 +1,9 @@
+#oracle v2 suite=q1440svc7 ptr=8 groups=1
+q1440.late.begin
+q1440.late.end
+q1440.late.never_calls_the_dispatcher
+q1440.late.STOPPED.ServiceMain_returns.main_sleeps
+q1440.late.STOPPED.ServiceMain_sleeps
+q1440.late.wait_0
+q1440.late.wait_1
+q1440.late.wait_2

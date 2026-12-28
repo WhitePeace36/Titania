@@ -1,0 +1,170 @@
+#oracle v2 suite=q1440copy28 ptr=4 groups=5
+q1440.xcopy.source_20.Y_only.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20.Y_only.target_1	OK	0x00000000	-	 exit=4 attributes=1 contents=old says:Access denied  
+q1440.xcopy.source_20.Y_only.target_2	OK	0x00000000	-	 exit=4 attributes=2 contents=old says:Access denied  
+q1440.xcopy.source_20.Y_only.target_4	OK	0x00000000	-	 exit=4 attributes=4 contents=old says:Access denied  
+q1440.xcopy.source_20.Y_only.target_6	OK	0x00000000	-	 exit=4 attributes=6 contents=old says:Access denied  
+q1440.xcopy.source_20.Y_only.target_22	OK	0x00000000	-	 exit=4 attributes=22 contents=old says:Access denied  
+q1440.xcopy.source_20.Y_only.target_0	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H.target_1	OK	0x00000000	-	 exit=4 attributes=1 contents=old says:Access denied  
+q1440.xcopy.source_20./H.target_2	OK	0x00000000	-	 exit=4 attributes=2 contents=old says:Access denied  
+q1440.xcopy.source_20./H.target_4	OK	0x00000000	-	 exit=4 attributes=4 contents=old says:Access denied  
+q1440.xcopy.source_20./H.target_6	OK	0x00000000	-	 exit=4 attributes=6 contents=old says:Access denied  
+q1440.xcopy.source_20./H.target_22	OK	0x00000000	-	 exit=4 attributes=22 contents=old says:Access denied  
+q1440.xcopy.source_20./H.target_0	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./R.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./R.target_1	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./R.target_2	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./R.target_4	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./R.target_6	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./R.target_22	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./R.target_0	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./K.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./K.target_1	OK	0x00000000	-	 exit=4 attributes=1 contents=old says:Access denied  
+q1440.xcopy.source_20./K.target_2	OK	0x00000000	-	 exit=4 attributes=2 contents=old says:Access denied  
+q1440.xcopy.source_20./K.target_4	OK	0x00000000	-	 exit=4 attributes=4 contents=old says:Access denied  
+q1440.xcopy.source_20./K.target_6	OK	0x00000000	-	 exit=4 attributes=6 contents=old says:Access denied  
+q1440.xcopy.source_20./K.target_22	OK	0x00000000	-	 exit=4 attributes=22 contents=old says:Access denied  
+q1440.xcopy.source_20./K.target_0	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H /R.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H /R.target_1	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H /R.target_2	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H /R.target_4	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H /R.target_6	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H /R.target_22	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H /R.target_0	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H /R /K.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H /R /K.target_1	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H /R /K.target_2	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H /R /K.target_4	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H /R /K.target_6	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H /R /K.target_22	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./H /R /K.target_0	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./U.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./U.target_1	OK	0x00000000	-	 exit=4 attributes=1 contents=old says:Access denied  
+q1440.xcopy.source_20./U.target_2	OK	0x00000000	-	 exit=0 attributes=2 contents=old says:0 File(s) copied  
+q1440.xcopy.source_20./U.target_4	OK	0x00000000	-	 exit=0 attributes=4 contents=old says:0 File(s) copied  
+q1440.xcopy.source_20./U.target_6	OK	0x00000000	-	 exit=0 attributes=6 contents=old says:0 File(s) copied  
+q1440.xcopy.source_20./U.target_22	OK	0x00000000	-	 exit=0 attributes=22 contents=old says:0 File(s) copied  
+q1440.xcopy.source_20./U.target_0	OK	0x00000000	-	 exit=0 attributes=FFFFFFFF contents= says:0 File(s) copied  
+q1440.xcopy.source_20./C.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_20./C.target_1	OK	0x00000000	-	 exit=0 attributes=1 contents=old says:Access denied  0 File(s) copied  
+q1440.xcopy.source_20./C.target_2	OK	0x00000000	-	 exit=0 attributes=2 contents=old says:Access denied  0 File(s) copied  
+q1440.xcopy.source_20./C.target_4	OK	0x00000000	-	 exit=0 attributes=4 contents=old says:Access denied  0 File(s) copied  
+q1440.xcopy.source_20./C.target_6	OK	0x00000000	-	 exit=0 attributes=6 contents=old says:Access denied  0 File(s) copied  
+q1440.xcopy.source_20./C.target_22	OK	0x00000000	-	 exit=0 attributes=22 contents=old says:Access denied  0 File(s) copied  
+q1440.xcopy.source_20./C.target_0	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21.Y_only.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21.Y_only.target_1	OK	0x00000000	-	 exit=4 attributes=1 contents=old says:Access denied  
+q1440.xcopy.source_21.Y_only.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21.Y_only.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21.Y_only.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21.Y_only.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21.Y_only.target_0	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./H.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./H.target_1	OK	0x00000000	-	 exit=4 attributes=1 contents=old says:Access denied  
+q1440.xcopy.source_21./H.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./H.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./H.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./H.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./H.target_0	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./R.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./R.target_1	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./R.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./R.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./R.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./R.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./R.target_0	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./K.target_20	OK	0x00000000	-	 exit=0 attributes=21 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./K.target_1	OK	0x00000000	-	 exit=4 attributes=1 contents=old says:Access denied  
+q1440.xcopy.source_21./K.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./K.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./K.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./K.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./K.target_0	OK	0x00000000	-	 exit=0 attributes=21 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./H /R.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./H /R.target_1	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./H /R.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./H /R.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./H /R.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./H /R.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./H /R.target_0	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./H /R /K.target_20	OK	0x00000000	-	 exit=0 attributes=21 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./H /R /K.target_1	OK	0x00000000	-	 exit=0 attributes=21 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./H /R /K.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./H /R /K.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./H /R /K.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./H /R /K.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./H /R /K.target_0	OK	0x00000000	-	 exit=0 attributes=21 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./U.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./U.target_1	OK	0x00000000	-	 exit=4 attributes=1 contents=old says:Access denied  
+q1440.xcopy.source_21./U.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./U.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./U.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./U.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./U.target_0	OK	0x00000000	-	 exit=0 attributes=FFFFFFFF contents= says:0 File(s) copied  
+q1440.xcopy.source_21./C.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_21./C.target_1	OK	0x00000000	-	 exit=0 attributes=1 contents=old says:Access denied  0 File(s) copied  
+q1440.xcopy.source_21./C.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./C.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./C.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./C.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_21./C.target_0	OK	0x00000000	-	 exit=0 attributes=20 contents=new says:1 File(s) copied  
+q1440.xcopy.source_22.Y_only.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=old says:0 File(s) copied  
+q1440.xcopy.source_22.Y_only.target_1	OK	0x00000000	-	 exit=0 attributes=1 contents=old says:0 File(s) copied  
+q1440.xcopy.source_22.Y_only.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22.Y_only.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22.Y_only.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22.Y_only.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22.Y_only.target_0	OK	0x00000000	-	 exit=0 attributes=FFFFFFFF contents= says:0 File(s) copied  
+q1440.xcopy.source_22./H.target_20	OK	0x00000000	-	 exit=0 attributes=22 contents=new says:1 File(s) copied  
+q1440.xcopy.source_22./H.target_1	OK	0x00000000	-	 exit=4 attributes=1 contents=old says:Access denied  
+q1440.xcopy.source_22./H.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./H.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./H.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./H.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./H.target_0	OK	0x00000000	-	 exit=0 attributes=22 contents=new says:1 File(s) copied  
+q1440.xcopy.source_22./R.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=old says:0 File(s) copied  
+q1440.xcopy.source_22./R.target_1	OK	0x00000000	-	 exit=0 attributes=1 contents=old says:0 File(s) copied  
+q1440.xcopy.source_22./R.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./R.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./R.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./R.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./R.target_0	OK	0x00000000	-	 exit=0 attributes=FFFFFFFF contents= says:0 File(s) copied  
+q1440.xcopy.source_22./K.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=old says:0 File(s) copied  
+q1440.xcopy.source_22./K.target_1	OK	0x00000000	-	 exit=0 attributes=1 contents=old says:0 File(s) copied  
+q1440.xcopy.source_22./K.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./K.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./K.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./K.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./K.target_0	OK	0x00000000	-	 exit=0 attributes=FFFFFFFF contents= says:0 File(s) copied  
+q1440.xcopy.source_22./H /R.target_20	OK	0x00000000	-	 exit=0 attributes=22 contents=new says:1 File(s) copied  
+q1440.xcopy.source_22./H /R.target_1	OK	0x00000000	-	 exit=0 attributes=22 contents=new says:1 File(s) copied  
+q1440.xcopy.source_22./H /R.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./H /R.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./H /R.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./H /R.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./H /R.target_0	OK	0x00000000	-	 exit=0 attributes=22 contents=new says:1 File(s) copied  
+q1440.xcopy.source_22./H /R /K.target_20	OK	0x00000000	-	 exit=0 attributes=22 contents=new says:1 File(s) copied  
+q1440.xcopy.source_22./H /R /K.target_1	OK	0x00000000	-	 exit=0 attributes=22 contents=new says:1 File(s) copied  
+q1440.xcopy.source_22./H /R /K.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./H /R /K.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./H /R /K.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./H /R /K.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./H /R /K.target_0	OK	0x00000000	-	 exit=0 attributes=22 contents=new says:1 File(s) copied  
+q1440.xcopy.source_22./U.target_20	OK	0x00000000	-	 exit=0 attributes=22 contents=new says:1 File(s) copied  
+q1440.xcopy.source_22./U.target_1	OK	0x00000000	-	 exit=4 attributes=1 contents=old says:Access denied  
+q1440.xcopy.source_22./U.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./U.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./U.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./U.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./U.target_0	OK	0x00000000	-	 exit=0 attributes=FFFFFFFF contents= says:0 File(s) copied  
+q1440.xcopy.source_22./C.target_20	OK	0x00000000	-	 exit=0 attributes=20 contents=old says:0 File(s) copied  
+q1440.xcopy.source_22./C.target_1	OK	0x00000000	-	 exit=0 attributes=1 contents=old says:0 File(s) copied  
+q1440.xcopy.source_22./C.target_2	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./C.target_4	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./C.target_6	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./C.target_22	OK	0x00000000	-	 not asked
+q1440.xcopy.source_22./C.target_0	OK	0x00000000	-	 exit=0 attributes=FFFFFFFF contents= says:0 File(s) copied  
+q1440.xcopy.end	INFO	-	-	starts=1

@@ -1,0 +1,4 @@
+q1440.s149_rp_a.end
+q1440.s149_rp_a.S149-RP-13.wsdapi_device_host_host2_proxy_and_transports
+q1440.s149_rp_a.S149-RP-18.drvstore_open_close_find_and_offline_edges
+q1440.s149_rp_b.S149-RP-28.powrprof_device_power_set_state_and_adaptive_standby

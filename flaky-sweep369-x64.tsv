@@ -1,0 +1,15 @@
+1	q1440.lock.ucrtbase.fscanf_s("%h[",size_-1)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+2	q1440.lock.ucrtbase.fscanf_s("%h[",size_-1)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=0 errno=22 handler=1
+3	q1440.lock.ucrtbase.fscanf_s("%h[",size_-1)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+1	q1440.lock.ucrtbase.fscanf_s("%h[",size_0)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=0 errno=22 handler=1
+2	q1440.lock.ucrtbase.fscanf_s("%h[",size_0)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+3	q1440.lock.ucrtbase.fscanf_s("%h[",size_0)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+1	q1440.lock.ucrtbase.fscanf_s("%h[",size_20)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+2	q1440.lock.ucrtbase.fscanf_s("%h[",size_20)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=0 errno=22 handler=1
+3	q1440.lock.ucrtbase.fscanf_s("%h[",size_20)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+1	q1440.lock.ucrtbase.fscanf_s("%h[a-z]",size_-1)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+2	q1440.lock.ucrtbase.fscanf_s("%h[a-z]",size_-1)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+3	q1440.lock.ucrtbase.fscanf_s("%h[a-z]",size_-1)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=0 errno=22 handler=1
+1	q1440.lock.ucrtbase.fscanf_s("%y",size_2)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+2	q1440.lock.ucrtbase.fscanf_s("%y",size_2)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+3	q1440.lock.ucrtbase.fscanf_s("%y",size_2)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=0 errno=22 handler=1

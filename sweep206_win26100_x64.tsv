@@ -1,0 +1,246 @@
+#oracle v2 suite=q1440held ptr=8 groups=11
+q1440.held_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.held_env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.held_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.held_env.end	INFO	-	-	starts=1
+q1440.fill.exports	INFO	-	-	StgGetIFillLockBytesOnILockBytes=1 StgOpenAsyncDocfileOnIFillLockBytes=1
+q1440.fill.StgGetIFillLockBytesOnILockBytes.NULL_array	OK	0x800300FE	-	output=untouched references_of_the_array=1->1 size_afterwards=0
+q1440.fill.StgGetIFillLockBytesOnILockBytes.NULL_output	OK	0x800300FE	-	output=untouched references_of_the_array=1->1 size_afterwards=0
+q1440.fill.StgGetIFillLockBytesOnILockBytes.both_NULL	OK	0x800300FE	-	output=untouched references_of_the_array=1->1 size_afterwards=0
+q1440.fill.StgGetIFillLockBytesOnILockBytes.new_array	OK	0x800300FE	-	output=untouched references_of_the_array=1->1 size_afterwards=0
+q1440.fill.StgGetIFillLockBytesOnILockBytes.array_with_16_bytes	OK	0x800300FE	-	output=untouched references_of_the_array=1->1 size_afterwards=16 bytes=0123456789abcdef
+q1440.fill.StgGetIFillLockBytesOnILockBytes.array_with_a_docfile	OK	0x800300FE	-	output=untouched references_of_the_array=1->1 size_afterwards=2560
+q1440.fill.StgOpenAsyncDocfileOnIFillLockBytes.NULL_object.READ_SHARE_EXCLUSIVE	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill.StgOpenAsyncDocfileOnIFillLockBytes.NULL_object.READWRITE_SHARE_EXCLUSIVE.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill.StgOpenAsyncDocfileOnIFillLockBytes.NULL_output.READ_SHARE_EXCLUSIVE	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill.StgOpenAsyncDocfileOnIFillLockBytes.NULL_output.READWRITE_SHARE_EXCLUSIVE.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill.StgOpenAsyncDocfileOnIFillLockBytes.both_NULL.READ_SHARE_EXCLUSIVE	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill.StgOpenAsyncDocfileOnIFillLockBytes.both_NULL.READWRITE_SHARE_EXCLUSIVE.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill.StgOpenAsyncDocfileOnIFillLockBytes.object_without_ILockBytes.READ_SHARE_EXCLUSIVE	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill.StgOpenAsyncDocfileOnIFillLockBytes.object_without_ILockBytes.READWRITE_SHARE_EXCLUSIVE.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill.StgOpenAsyncDocfileOnIFillLockBytes.object_with_ILockBytes.READ_SHARE_EXCLUSIVE	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill.StgOpenAsyncDocfileOnIFillLockBytes.object_with_ILockBytes.READWRITE_SHARE_EXCLUSIVE.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill.StgOpenAsyncDocfileOnIFillLockBytes.object_says_S_OK_to_everything.READ_SHARE_EXCLUSIVE	OK	0x800300FE	-	output=untouched QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill.StgOpenAsyncDocfileOnIFillLockBytes.object_says_S_OK_to_everything.READWRITE_SHARE_EXCLUSIVE.output_NULL_before	OK	0x800300FE	-	output=NULL QueryInterface_calls=0 references_of_the_object=1->1
+q1440.fill.end	INFO	-	-	starts=1
+q1440.rpc755.line_755.after.nothing	OK	0	5	before: -; RpcServerInqBindings afterwards=1718 (1718: no endpoint)
+q1440.rpc755.line_755.after.its_dbghelp_calls	OK	0	5	before: SymInitialize=1 dbghelp=0 ; RpcServerInqBindings afterwards=1718 (1718: no endpoint)
+q1440.rpc755.line_755.after.its_pdh_calls	OK	1764	kept	before: PdhVbCreateCounterPathList=0(dialog=1) PdhVbGetCounterPathElements=c0000bbd ; RpcServerInqBindings afterwards=1718 (1718: no endpoint)
+q1440.rpc755.line_755.after.its_esent_calls	OK	1764	kept	before: Jet(CreateInstance Init BeginSession CreateDatabase CreateTable BackupInstance BeginExternalBackup EndExternalBackup OSSnapshotPrepare Freeze Compact Term)=0 0 0 0 0 -1023 0 0 0 0 -1202 0 ; RpcServerInqBindings afterwards=1718 (1718: no endpoint)
+q1440.rpc755.line_755.after.all_three_in_its_order	OK	1764	kept	before: SymInitialize=1 dbghelp=0 PdhVbCreateCounterPathList=0(dialog=1) PdhVbGetCounterPathElements=c0000bbd Jet(CreateInstance Init BeginSession CreateDatabase CreateTable BackupInstance BeginExternalBackup EndExternalBackup OSSnapshotPrepare Freeze Compact Term)=0 0 0 -1201 -1010 -1023 0 0 0 0 -1203 0 ; RpcServerInqBindings afterwards=1718 (1718: no endpoint)
+q1440.rpc755.end	INFO	-	-	starts=6
+q1440.env583.test_env.line_139	OK	1	-	holds: pRtlCreateEnvironment != NULL
+q1440.env583.test_env.line_140	OK	1	-	holds: pRtlDestroyEnvironment != NULL
+q1440.env583.test_env.line_141	OK	1	-	holds: pRtlSetCurrentEnvironment != NULL
+q1440.env583.test_env.line_143	OK	1	-	holds: pRtlCreateEnvironment(TRUE, &env) == 0 && env
+q1440.env583.test_env.line_146	OK	1	-	holds: size != (SIZE_T)-1 && size >= 4
+q1440.env583.test_env.line_148	OK	1	-	holds: pRtlSetCurrentEnvironment(env, &old) == 0 && old
+q1440.env583.test_env.line_149	OK	1	-	holds: HeapSize(GetProcessHeap(), 0, env) == size && env[0] == first
+q1440.env583.test_env.line_151	OK	1	-	holds: pRtlSetCurrentEnvironment(old, &back) == 0
+q1440.env583.test_env.line_152	OK	1	-	holds: pRtlDestroyEnvironment(back) == 0
+q1440.env583.test_env.line_154	OK	1	-	holds: pRtlCreateEnvironment(FALSE, &env) == 0 && env && !env[0] && pRtlDestroyEnvironment(env) == 0
+q1440.env583.test_env.line_164	OK	1	-	holds: HeapSize(GetProcessHeap(), 0, start) != (SIZE_T)-1
+q1440.env583.test_env.line_167	OK	1	-	holds: pRtlCreateEnvironment(TRUE, &a) == 0 && a
+q1440.env583.test_env.line_169	OK	1	-	holds: pRtlSetCurrentEnvironment(a, &orig) == 0 && orig && orig != a
+q1440.env583.test_env.line_171	OK	1	-	holds: pRtlSetCurrentEnvironment(orig, &x) == 0 && x == a
+q1440.env583.test_env.line_174	OK	1	-	holds: !wcscmp(v, L"TT583=two")
+q1440.env583.test_env.line_175	OK	1	-	holds: pRtlSetCurrentEnvironment(a, &x) == 0 && x == orig && pRtlDestroyEnvironment(orig) == 0
+q1440.env583.test_env.line_179	OK	1	-	holds: moved && moved != a
+q1440.env583.test_env.line_182	EXC:C0000005	-	-	WRONG: pRtlSetCurrentEnvironment(moved, &x) == 0 && x && x != moved && HeapSize(GetProcessHeap(), 0, x) != (SIZE_T)-1
+q1440.env583.test_env.line_185	OK	1	-	holds: sizeof(void *) == 8 || (ULONG_PTR)x == was
+q1440.env583.test_env.line_186	EXC:C0000005	-	-	WRONG: pRtlDestroyEnvironment(x) == 0 && HeapSize(GetProcessHeap(), 0, moved) != (SIZE_T)-1
+q1440.env583.test_env.line_187	OK	1	-	holds: pRtlSetCurrentEnvironment(moved, &x) == 0 && x == moved
+q1440.env583.test_env.line_188	EXC:C0000005	-	-	WRONG: pRtlSetCurrentEnvironment(moved, NULL) == 0 && HeapSize(GetProcessHeap(), 0, moved) != (SIZE_T)-1
+q1440.env583.test_env.line_190	OK	0	-	WRONG: GetEnvironmentVariableW(L"TT583", NULL, 0) == 4 && HeapValidate(GetProcessHeap(), 0, NULL)
+q1440.env583.test_env.after_line_190	CRASH:C0000005	-	-	-
+q1440.env583.end	INFO	-	-	starts=2
+q1440.freed.HeapSize.HeapFree.size_16	CRASH:C0000374	-	-	-
+q1440.freed.HeapValidate_of_the_block.HeapFree.size_16	OK	0	kept	freed=1 memory=committed
+q1440.freed.HeapValidate_of_the_heap.HeapFree.size_16	OK	1	kept	freed=1 memory=committed
+q1440.freed.HeapSize.HeapFree.size_200	CRASH:C0000374	-	-	-
+q1440.freed.HeapValidate_of_the_block.HeapFree.size_200	OK	0	kept	freed=1 memory=committed
+q1440.freed.HeapValidate_of_the_heap.HeapFree.size_200	OK	1	kept	freed=1 memory=committed
+q1440.freed.HeapSize.HeapFree.size_3000	CRASH:C0000374	-	-	-
+q1440.freed.HeapValidate_of_the_block.HeapFree.size_3000	OK	0	kept	freed=1 memory=committed
+q1440.freed.HeapValidate_of_the_heap.HeapFree.size_3000	OK	1	kept	freed=1 memory=committed
+q1440.freed.HeapSize.HeapFree.size_20000	CRASH:C0000374	-	-	-
+q1440.freed.HeapValidate_of_the_block.HeapFree.size_20000	OK	0	kept	freed=1 memory=committed
+q1440.freed.HeapValidate_of_the_heap.HeapFree.size_20000	OK	1	kept	freed=1 memory=committed
+q1440.freed.HeapSize.HeapFree.size_600000	CRASH:C0000374	-	-	-
+q1440.freed.HeapValidate_of_the_block.HeapFree.size_600000	OK	0	kept	freed=1 memory=committed
+q1440.freed.HeapValidate_of_the_heap.HeapFree.size_600000	OK	1	kept	freed=1 memory=committed
+q1440.freed.HeapSize.HeapFree.size_2000000	EXC:C0000005	-	-	raised; freed=1 size_before=2000000 memory=free
+q1440.freed.HeapValidate_of_the_block.HeapFree.size_2000000	OK	0	998	freed=1 memory=free
+q1440.freed.HeapValidate_of_the_heap.HeapFree.size_2000000	OK	1	kept	freed=1 memory=free
+q1440.freed.HeapSize.moved_by_HeapReAlloc.size_16	CRASH:C0000374	-	-	-
+q1440.freed.HeapValidate_of_the_block.moved_by_HeapReAlloc.size_16	OK	0	kept	freed=1 memory=committed
+q1440.freed.HeapValidate_of_the_heap.moved_by_HeapReAlloc.size_16	OK	1	kept	freed=1 memory=committed
+q1440.freed.HeapSize.moved_by_HeapReAlloc.size_200	CRASH:C0000374	-	-	-
+q1440.freed.HeapValidate_of_the_block.moved_by_HeapReAlloc.size_200	OK	0	kept	freed=1 memory=committed
+q1440.freed.HeapValidate_of_the_heap.moved_by_HeapReAlloc.size_200	OK	1	kept	freed=1 memory=committed
+q1440.freed.HeapSize.moved_by_HeapReAlloc.size_3000	CRASH:C0000374	-	-	-
+q1440.freed.HeapValidate_of_the_block.moved_by_HeapReAlloc.size_3000	OK	0	kept	freed=1 memory=committed
+q1440.freed.HeapValidate_of_the_heap.moved_by_HeapReAlloc.size_3000	OK	1	kept	freed=1 memory=committed
+q1440.freed.HeapSize.moved_by_HeapReAlloc.size_20000	CRASH:C0000374	-	-	-
+q1440.freed.HeapValidate_of_the_block.moved_by_HeapReAlloc.size_20000	OK	0	kept	freed=1 memory=committed
+q1440.freed.HeapValidate_of_the_heap.moved_by_HeapReAlloc.size_20000	OK	1	kept	freed=1 memory=committed
+q1440.freed.HeapSize.moved_by_HeapReAlloc.size_600000	CRASH:C0000374	-	-	-
+q1440.freed.HeapValidate_of_the_block.moved_by_HeapReAlloc.size_600000	OK	0	kept	freed=1 memory=committed
+q1440.freed.HeapValidate_of_the_heap.moved_by_HeapReAlloc.size_600000	OK	1	kept	freed=1 memory=committed
+q1440.freed.HeapSize.moved_by_HeapReAlloc.size_2000000	EXC:C0000005	-	-	raised; freed=1 size_before=2000000 memory=free
+q1440.freed.HeapValidate_of_the_block.moved_by_HeapReAlloc.size_2000000	OK	0	998	freed=1 memory=free
+q1440.freed.HeapValidate_of_the_heap.moved_by_HeapReAlloc.size_2000000	OK	1	kept	freed=1 memory=free
+q1440.freed.end	INFO	-	-	starts=37
+q1440.dss.exports	INFO	-	-	CPAcquireContext=1 CPAcquireContextW=0
+q1440.dss.CPAcquireContext.table_of_the_test.line_728.flag_1000	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_of_the_test.line_731.NEWKEYSET_DELETEKEYSET	EXC:C0000005	-	-	error_in_hex=kept provider=untouched
+q1440.dss.CPAcquireContext.table_of_the_test.line_734.VERIFYCONTEXT_and_a_name	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_of_the_test.line_737.DELETEKEYSET	OK	0	87	error_in_hex=00000057 provider=-
+q1440.dss.CPAcquireContext.table_of_the_test.line_739.flags_0	EXC:C0000005	-	-	error_in_hex=kept provider=untouched
+q1440.dss.CPAcquireContext.table_of_the_test.line_741.DEFAULT_CONTAINER_OPTIONAL	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_of_the_test.VERIFYCONTEXT	EXC:C0000005	-	-	error_in_hex=kept provider=untouched
+q1440.dss.CPAcquireContext.table_of_the_test.VERIFYCONTEXT_DEFAULT_CONTAINER_OPTIONAL	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_of_the_test.SILENT_DEFAULT_CONTAINER_OPTIONAL	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_of_the_test.DEFAULT_CONTAINER_OPTIONAL_and_a_name	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions.line_728.flag_1000	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions.line_731.NEWKEYSET_DELETEKEYSET	EXC:C0000005	-	-	error_in_hex=kept provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions.line_734.VERIFYCONTEXT_and_a_name	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions.line_737.DELETEKEYSET	OK	0	87	error_in_hex=00000057 provider=-
+q1440.dss.CPAcquireContext.table_with_functions.line_739.flags_0	EXC:C0000005	-	-	error_in_hex=kept provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions.line_741.DEFAULT_CONTAINER_OPTIONAL	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions.VERIFYCONTEXT	EXC:C0000005	-	-	error_in_hex=kept provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions.VERIFYCONTEXT_DEFAULT_CONTAINER_OPTIONAL	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions.SILENT_DEFAULT_CONTAINER_OPTIONAL	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions.DEFAULT_CONTAINER_OPTIONAL_and_a_name	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions_and_the_provider's_name.line_728.flag_1000	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions_and_the_provider's_name.line_731.NEWKEYSET_DELETEKEYSET	OK	0	2148073494	error_in_hex=80090016 provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions_and_the_provider's_name.line_734.VERIFYCONTEXT_and_a_name	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions_and_the_provider's_name.line_737.DELETEKEYSET	OK	0	87	error_in_hex=00000057 provider=-
+q1440.dss.CPAcquireContext.table_with_functions_and_the_provider's_name.line_739.flags_0	OK	0	2148073494	error_in_hex=80090016 provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions_and_the_provider's_name.line_741.DEFAULT_CONTAINER_OPTIONAL	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions_and_the_provider's_name.VERIFYCONTEXT	OK	1	0	error_in_hex=00000000 provider=set
+q1440.dss.CPAcquireContext.table_with_functions_and_the_provider's_name.VERIFYCONTEXT_DEFAULT_CONTAINER_OPTIONAL	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions_and_the_provider's_name.SILENT_DEFAULT_CONTAINER_OPTIONAL	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.CPAcquireContext.table_with_functions_and_the_provider's_name.DEFAULT_CONTAINER_OPTIONAL_and_a_name	OK	0	2148073481	error_in_hex=80090009 provider=untouched
+q1440.dss.end	INFO	-	-	starts=31
+q1440.cb40.NtSetInformationProcess_40.self.32_zero_bytes.length_0	OK	0xC0000004	-	instrcb.c:1292 1293, test_p2_i386_core_burn_1440.c:587
+q1440.cb40.NtSetInformationProcess_40.self.32_zero_bytes.length_2	OK	0xC0000004	-	instrcb.c:1292 1293, test_p2_i386_core_burn_1440.c:587
+q1440.cb40.NtSetInformationProcess_40.self.32_zero_bytes.length_4	OK	0xC0000004	-	instrcb.c:1292 1293, test_p2_i386_core_burn_1440.c:587
+q1440.cb40.NtSetInformationProcess_40.self.32_zero_bytes.length_8	OK	0x00000000	-	instrcb.c:1292 1293, test_p2_i386_core_burn_1440.c:587
+q1440.cb40.NtSetInformationProcess_40.self.32_zero_bytes.length_12	OK	0xC0000004	-	instrcb.c:1292 1293, test_p2_i386_core_burn_1440.c:587
+q1440.cb40.NtSetInformationProcess_40.self.32_zero_bytes.length_16	OK	0x00000000	-	instrcb.c:1292 1293, test_p2_i386_core_burn_1440.c:587
+q1440.cb40.NtSetInformationProcess_40.self.32_zero_bytes.length_24	OK	0xC0000004	-	instrcb.c:1292 1293, test_p2_i386_core_burn_1440.c:587
+q1440.cb40.NtSetInformationProcess_40.self.32_zero_bytes.length_32	OK	0xC0000004	-	instrcb.c:1292 1293, test_p2_i386_core_burn_1440.c:587
+q1440.cb40.instrcb_1296.NULL.length_4	OK	0xC0000004	-	-
+q1440.cb40.NULL.length_of_a_pointer	OK	0xC0000005	-	-
+q1440.cb40.instrcb_1297.bad_handle.pointer	OK	0xC0000008	-	-
+q1440.cb40.instrcb_1299.NtQueryInformationProcess	OK	0xC0000003	-	returned_length=77
+q1440.cb40.end	INFO	-	-	starts=1
+q1440.serial.connect	OK	0x00000000	-	-
+q1440.serial.Win32_BIOS.SerialNumber	OK	0x00000000	-	has a text; same as: Win32_ComputerSystemProduct.IdentifyingNumber SMBIOS_type_1
+q1440.serial.Win32_ComputerSystemProduct.IdentifyingNumber	OK	0x00000000	-	has a text; same as: Win32_BIOS.SerialNumber SMBIOS_type_1
+q1440.serial.Win32_SystemEnclosure.SerialNumber	OK	0x00000000	-	has a text; same as: SMBIOS_type_3
+q1440.serial.Win32_BaseBoard.SerialNumber	OK	0x00000000	-	has a text; same as: SMBIOS_type_2
+q1440.serial.SMBIOS_type_1	OK	0x00000000	-	has a text; same as: Win32_BIOS.SerialNumber Win32_ComputerSystemProduct.IdentifyingNumber
+q1440.serial.SMBIOS_type_2	OK	0x00000000	-	has a text; same as: Win32_BaseBoard.SerialNumber
+q1440.serial.SMBIOS_type_3	OK	0x00000000	-	has a text; same as: Win32_SystemEnclosure.SerialNumber
+q1440.serial.end	INFO	-	-	starts=1
+q1440.script.ScriptControl.QuickActivate.NULL_NULL	OK	0x80040154	-	NOT_REACHED: no ScriptControl
+q1440.script.ScriptControl.QuickActivate.NULL_result	OK	0x80040154	-	NOT_REACHED: no ScriptControl
+q1440.script.ScriptControl.QuickActivate.container_NULL	OK	0x80040154	-	NOT_REACHED: no ScriptControl
+q1440.script.ScriptControl.QuickActivate.empty_structures	OK	0x80040154	-	NOT_REACHED: no ScriptControl
+q1440.script.ScriptControl.SetContentExtent.NULL	OK	0x80040154	-	NOT_REACHED: no ScriptControl
+q1440.script.ScriptControl.GetContentExtent.NULL	OK	0x80040154	-	NOT_REACHED: no ScriptControl
+q1440.script.ScriptControl.GetContentExtent.valid	OK	0x80040154	-	NOT_REACHED: no ScriptControl
+q1440.script.end	INFO	-	-	starts=8
+q1440.mp4sink.setup	INFO	-	-	MFStartup=00000000 functions=111
+q1440.mp4sink.MFCreateMPEG4MediaSink.NULL_stream	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreateMPEG4MediaSink.NULL_stream_and_types	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreateMPEG4MediaSink.NULL_output	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreateMPEG4MediaSink.no_types	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreateMPEG4MediaSink.video_and_audio	OK	0xC00D36B4	-	output=untouched
+q1440.mp4sink.MFCreateMPEG4MediaSink.only_video	OK	0xC00D36B4	-	output=untouched
+q1440.mp4sink.MFCreateMPEG4MediaSink.only_audio	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreateMPEG4MediaSink.whole_types.video_and_audio	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreateMPEG4MediaSink.whole_types.only_video	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreateMPEG4MediaSink.whole_types.only_audio	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreateMPEG4MediaSink.whole_types.NULL_stream	OK	0x80004003	-	output=untouched
+q1440.mp4sink.life_of_MFCreateMPEG4MediaSink	OK	0	kept	checks=0 wrong=0 whole types, 
+q1440.mp4sink.MFCreateFMPEG4MediaSink.NULL_stream	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreateFMPEG4MediaSink.NULL_stream_and_types	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreateFMPEG4MediaSink.NULL_output	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreateFMPEG4MediaSink.no_types	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreateFMPEG4MediaSink.video_and_audio	OK	0xC00D36B4	-	output=untouched
+q1440.mp4sink.MFCreateFMPEG4MediaSink.only_video	OK	0xC00D36B4	-	output=untouched
+q1440.mp4sink.MFCreateFMPEG4MediaSink.only_audio	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreateFMPEG4MediaSink.whole_types.video_and_audio	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreateFMPEG4MediaSink.whole_types.only_video	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreateFMPEG4MediaSink.whole_types.only_audio	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreateFMPEG4MediaSink.whole_types.NULL_stream	OK	0x80004003	-	output=untouched
+q1440.mp4sink.life_of_MFCreateFMPEG4MediaSink	OK	0	kept	checks=0 wrong=0 whole types, 
+q1440.mp4sink.MFCreate3GPMediaSink.NULL_stream	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreate3GPMediaSink.NULL_stream_and_types	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreate3GPMediaSink.NULL_output	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreate3GPMediaSink.no_types	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreate3GPMediaSink.video_and_audio	OK	0xC00D36B4	-	output=untouched
+q1440.mp4sink.MFCreate3GPMediaSink.only_video	OK	0xC00D36B4	-	output=untouched
+q1440.mp4sink.MFCreate3GPMediaSink.only_audio	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreate3GPMediaSink.whole_types.video_and_audio	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreate3GPMediaSink.whole_types.only_video	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreate3GPMediaSink.whole_types.only_audio	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreate3GPMediaSink.whole_types.NULL_stream	OK	0x80004003	-	output=untouched
+q1440.mp4sink.life_of_MFCreate3GPMediaSink	OK	0	kept	checks=0 wrong=0 whole types, 
+q1440.mp4sink.MFCreateMPEG4MediaSink.NULL_stream_and_no_type	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreateMPEG4MediaSink.a_wrong_type	OK	0xC00D36B4	-	output=untouched
+q1440.mp4sink.MFCreateMPEG4MediaSink.no_type	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreateMPEG4MediaSink.stream_and_type_but_NULL_output	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreateFMPEG4MediaSink.NULL_stream_and_no_type	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreateFMPEG4MediaSink.a_wrong_type	OK	0xC00D36B4	-	output=untouched
+q1440.mp4sink.MFCreateFMPEG4MediaSink.no_type	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreateFMPEG4MediaSink.stream_and_type_but_NULL_output	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreate3GPMediaSink.NULL_stream_and_no_type	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreate3GPMediaSink.a_wrong_type	OK	0xC00D36B4	-	output=untouched
+q1440.mp4sink.MFCreate3GPMediaSink.no_type	OK	0x80070057	-	output=untouched
+q1440.mp4sink.MFCreate3GPMediaSink.stream_and_type_but_NULL_output	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreateMP3MediaSink.NULL_stream_and_no_type	EXC:C0000005	-	-	output=NULL
+q1440.mp4sink.MFCreateMP3MediaSink.a_wrong_type	OK	0x00000000	-	output=object
+q1440.mp4sink.MFCreateMP3MediaSink.no_type	OK	0x00000000	-	output=object
+q1440.mp4sink.MFCreateMP3MediaSink.stream_and_type_but_NULL_output	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreateAC3MediaSink.NULL_stream_and_no_type	OK	0x80004003	-	output=NULL
+q1440.mp4sink.MFCreateAC3MediaSink.a_wrong_type	OK	0xC00D36B4	-	output=NULL
+q1440.mp4sink.MFCreateAC3MediaSink.no_type	OK	0x80004003	-	output=NULL
+q1440.mp4sink.MFCreateAC3MediaSink.stream_and_type_but_NULL_output	OK	0x80004003	-	output=untouched
+q1440.mp4sink.MFCreateADTSMediaSink.NULL_stream_and_no_type	OK	0x80070057	-	output=NULL
+q1440.mp4sink.MFCreateADTSMediaSink.a_wrong_type	OK	0xC00D36B4	-	output=NULL
+q1440.mp4sink.MFCreateADTSMediaSink.no_type	OK	0x80070057	-	output=NULL
+q1440.mp4sink.MFCreateADTSMediaSink.stream_and_type_but_NULL_output	OK	0x80004003	-	output=untouched
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3058	OK	1	-	holds: hmf != NULL
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3071	OK	1	-	holds: pMPEG4 && pFMPEG4 && p3GP && pMP3 && pAC3 && pADTS
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3076	OK	1	-	holds: bs != NULL
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3088	OK	1	-	holds: pMPEG4(bs, h264, aac, NULL) == E_POINTER
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3089	OK	0	-	WRONG: pMPEG4(NULL, h264, aac, &sink) == E_INVALIDARG && !sink
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3092	OK	0	-	WRONG: pMPEG4(bs, NULL, NULL, &sink) == S_OK && sink
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3095	OK	0	-	WRONG: pMPEG4(bs, rgb, NULL, &sink) == MF_E_INVALIDMEDIATYPE && !sink
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3096	OK	1	-	holds: pFMPEG4(bs, h264, NULL, NULL) == E_POINTER
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3097	OK	0	-	WRONG: p3GP(NULL, h264, aac, &sink) == E_INVALIDARG && !sink
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3098	OK	1	-	holds: pMP3(bs, NULL) == E_POINTER
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3099	EXC:C0000005	-	-	WRONG: pMP3(NULL, &sink) == E_INVALIDARG && !sink
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3100	OK	1	-	holds: pAC3(bs, ac3, NULL) == E_POINTER
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3101	OK	0	-	WRONG: pAC3(bs, NULL, &sink) == E_INVALIDARG && !sink
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3102	OK	1	-	holds: pAC3(bs, pcm, &sink) == MF_E_INVALIDMEDIATYPE && !sink
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3103	OK	1	-	holds: pADTS(bs, aac, NULL) == E_POINTER
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3104	OK	1	-	holds: pADTS(bs, NULL, &sink) == E_INVALIDARG && !sink
+q1440.mp4sink.test_archive_sinks_basic_arguments.line_3105	OK	1	-	holds: pADTS(bs, pcm, &sink) == MF_E_INVALIDMEDIATYPE && !sink
+q1440.mp4sink.test_archive_sinks_basic_arguments	OK	6	kept	checks=17 wrong=6 3089 3092 3095 3097 3099(C0000005) 3101 
+q1440.mp4sink.end	INFO	-	-	starts=62
+q1440.voice.LoadLibrary.dplayx.dll	OK	0	126	in_System32=0 in_SysWOW64=1
+q1440.voice.LoadLibrary.dpnet.dll	OK	1	0	in_System32=1 in_SysWOW64=1
+q1440.voice.LoadLibrary.dpnhpast.dll	OK	1	kept	in_System32=1 in_SysWOW64=1
+q1440.voice.LoadLibrary.dpwsockx.dll	OK	0	126	in_System32=0 in_SysWOW64=1
+q1440.voice.LoadLibrary.dpvoice.dll	OK	0	126	in_System32=0 in_SysWOW64=0
+q1440.voice.LoadLibrary.dpvacm.dll	OK	0	126	in_System32=0 in_SysWOW64=0
+q1440.voice.LoadLibrary.dpvvox.dll	OK	0	126	in_System32=0 in_SysWOW64=0
+q1440.voice.CoCreateInstance.DirectPlayVoiceTest	OK	0x80040154	-	object=0
+q1440.voice.CheckAudioSetup.NULL_NULL_NULL_0	SKIP:no_DirectPlayVoiceTest_class	-	-	-
+q1440.voice.CheckAudioSetup.QUERYONLY	SKIP:no_DirectPlayVoiceTest_class	-	-	-
+q1440.voice.end	INFO	-	-	starts=1

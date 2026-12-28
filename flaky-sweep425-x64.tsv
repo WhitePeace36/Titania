@@ -1,0 +1,6 @@
+1	q1440.gone.MTA_to_server_program	OK	0x00000000	-	 exit=0; call=0 last_Release_before:no after_CoUninitialize:last_Release_was old_pointer_without_COM=800401FD old_pointer_after_a_new_CoInitialize=800401FD Release=0
+2	q1440.gone.MTA_to_server_program	OK	0x00000000	-	 exit=0; call=0 last_Release_before:yes after_CoUninitialize:last_Release_was old_pointer_without_COM=800401FD old_pointer_after_a_new_CoInitialize=800401FD Release=0
+3	q1440.gone.MTA_to_server_program	OK	0x00000000	-	 exit=0; call=0 last_Release_before:yes after_CoUninitialize:last_Release_was old_pointer_without_COM=800401FD old_pointer_after_a_new_CoInitialize=800401FD Release=0
+1	q1440.gone.STA_to_server_program	OK	0x00000000	-	 exit=0; call=0 last_Release_before:no after_CoUninitialize:last_Release_was old_pointer_without_COM=800401FD old_pointer_after_a_new_CoInitialize=800401FD Release=0
+2	q1440.gone.STA_to_server_program	OK	0x00000000	-	 exit=0; call=0 last_Release_before:yes after_CoUninitialize:last_Release_was old_pointer_without_COM=800401FD old_pointer_after_a_new_CoInitialize=800401FD Release=0
+3	q1440.gone.STA_to_server_program	OK	0x00000000	-	 exit=0; call=0 last_Release_before:yes after_CoUninitialize:last_Release_was old_pointer_without_COM=800401FD old_pointer_after_a_new_CoInitialize=800401FD Release=0

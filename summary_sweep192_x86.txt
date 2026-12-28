@@ -1,0 +1,4 @@
+sweep192_x86 rc=0 elapsed=20s
+sweep192_x86_run2 rc=0 elapsed=19s
+sweep192_x86_run3 rc=0 elapsed=19s
+sweep192_x86 flaky=1

@@ -1,0 +1,9 @@
+1	q1440.locale.msvcrt.LC_NUMERIC_and_LC_TIME	OK	0x00000000	-	over 500 rounds; both yes, only the first 11, only the second 4970, none 0, decimal point other than the category 0
+2	q1440.locale.msvcrt.LC_NUMERIC_and_LC_TIME	OK	0x00000000	-	over 500 rounds; both yes, only the first 18, only the second 4950, none 0, decimal point other than the category 0
+3	q1440.locale.msvcrt.LC_NUMERIC_and_LC_TIME	OK	0x00000000	-	over 500 rounds; both yes, only the first 6, only the second 4977, none 0, decimal point other than the category 0
+1	q1440.locale.msvcrt.the_same_category	OK	0x00000000	-	over 500 rounds; both no, only the first 2471, only the second 2529, none 0, decimal point other than the category 0
+2	q1440.locale.msvcrt.the_same_category	OK	0x00000000	-	over 500 rounds; both no, only the first 1901, only the second 3099, none 0, decimal point other than the category 0
+3	q1440.locale.msvcrt.the_same_category	OK	0x00000000	-	over 500 rounds; both no, only the first 2189, only the second 2811, none 0, decimal point other than the category 0
+1	q1440.locale.ucrtbase.the_same_category	OK	0x00000000	-	over 500 rounds; both no, only the first 1392, only the second 3608, none 0, decimal point other than the category 0
+2	q1440.locale.ucrtbase.the_same_category	OK	0x00000000	-	over 500 rounds; both no, only the first 1866, only the second 3134, none 0, decimal point other than the category 0
+3	q1440.locale.ucrtbase.the_same_category	OK	0x00000000	-	over 500 rounds; both no, only the first 1306, only the second 3694, none 0, decimal point other than the category 0

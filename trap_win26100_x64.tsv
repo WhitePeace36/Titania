@@ -1,0 +1,477 @@
+#oracle v2 suite=trap arch=x64 flavor=md os=10.0.26100 product=3 wow64=0 seed=0
+trap.av_read.veh	EXC:C0000005	n=1	-	fl=0x0 ea=lbl+0x0 np=2 i=0,pg+0x10 nest=0 cf=0x10005f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.av_read.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.av_read.seh	EXC:C0000005	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.av_write.veh	EXC:C0000005	n=1	-	fl=0x0 ea=lbl+0x0 np=2 i=0x1,pg+0x18 nest=0 cf=0x10005f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.av_write.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.av_write.seh	EXC:C0000005	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.av_exec.veh	EXC:C0000005	n=1	-	fl=0x0 ea=pg+0x0 np=2 i=0x8,pg+0x0 nest=0 cf=0x10005f pc=pg+0x0 sp=-0x8 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.av_exec.cont	OK	reached	-	sp=-0x8 ef=0x91 mx=1f80 gpr== xmm==
+trap.av_exec.seh	EXC:C0000005	filter	-	pc=pg+0x0 sp=-0x8 same=1
+trap.guard_read.veh	EXC:80000001	n=1	-	fl=0x0 ea=lbl+0x0 np=2 i=0,pg+0x20 nest=0 cf=0x10005f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.guard_read.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm== mem=page
+trap.guard_read.query	OK	-	-	prot=0x4
+trap.guard_read.second	OK	n=0	-	-
+trap.guard_read.second_cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm== mem=page
+trap.guard_read.rearm	OK	1	-	old=0x4 prot=0x104
+trap.guard_read.third	EXC:80000001	n=1	-	fl=0x0 ea=lbl+0x0 np=2 i=0,pg+0x20 nest=0 cf=0x10005f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.guard_read.seh	EXC:80000001	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.guard_write.veh	EXC:80000001	n=1	-	fl=0x0 ea=lbl+0x0 np=2 i=0x1,pg+0x28 nest=0 cf=0x10005f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.guard_write.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm== mem=0x8000a5a55a5a0000
+trap.guard_write.query	OK	-	-	prot=0x4
+trap.guard_write.second	OK	n=0	-	-
+trap.guard_write.second_cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm== mem=0x8000a5a55a5a0000
+trap.guard_write.rearm	OK	1	-	old=0x4 prot=0x104
+trap.guard_write.third	EXC:80000001	n=1	-	fl=0x0 ea=lbl+0x0 np=2 i=0x1,pg+0x28 nest=0 cf=0x10005f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.guard_write.seh	EXC:80000001	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.ud2.veh	EXC:C000001D	n=1	-	fl=0x0 ea=lbl+0x0 np=0 nest=0 cf=0x10005f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.ud2.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.ud2.seh	EXC:C000001D	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.int3.veh	EXC:80000003	n=1	-	fl=0x0 ea=lbl+0x0 np=1 i=0 nest=0 cf=0x10005f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.int3.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.int3.seh	EXC:80000003	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.int3_cd.veh	EXC:80000003	n=1	-	fl=0x0 ea=lbl+0x1 np=1 i=0 nest=0 cf=0x10005f pc=lbl+0x1 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.int3_cd.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.int3_cd.seh	EXC:80000003	filter	-	pc=lbl+0x1 sp=+0x0 same=1
+trap.div0.veh	EXC:C0000094	n=1	-	fl=0x0 ea=lbl+0x0 np=0 nest=0 cf=0x10005f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.div0.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.div0.seh	EXC:C0000094	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.int_min_div.veh	EXC:C0000095	n=1	-	fl=0x0 ea=lbl+0x0 np=0 nest=0 cf=0x10005f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.int_min_div.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.int_min_div.seh	EXC:C0000095	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.hlt.veh	EXC:C0000096	n=1	-	fl=0x0 ea=lbl+0x0 np=0 nest=0 cf=0x10005f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.hlt.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.hlt.seh	EXC:C0000096	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.cli.veh	EXC:C0000096	n=1	-	fl=0x0 ea=lbl+0x0 np=0 nest=0 cf=0x10005f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.cli.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.cli.seh	EXC:C0000096	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.sse_xm.veh	EXC:C000008E	n=1	-	fl=0x0 ea=lbl+0x0 np=2 i=0,0x1d84 nest=0 cf=0x10005f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1d84/1d84 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.sse_xm.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1d84 gpr== xmm==
+trap.sse_xm.seh	EXC:C000008E	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.tf_step.veh	EXC:80000004	n=2	-	fl=0x0 ea=lbl+0xb np=0 nest=0 cf=0x10005f pc=lbl+0xb sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.tf_step.veh2	EXC:80000004	-	-	fl=0x0 ea=lbl+0xc np=0 nest=0 cf=0x10005f pc=lbl+0xc sp=-0x8 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.tf_step.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm== img=0x191
+trap.ctx_restore.veh	EXC:C000001D	n=1	-	fl=0x0 ea=lbl+0x0 np=0 nest=0 cf=0x10005f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.ctx_restore.cont	OK	reached	-	sp=+0x0 ef=0x844 mx=7fa0 gpr== xmm==
+trap.capture.veh	OK	n=0	-	-
+trap.capture.cont	OK	reached	-	sp=+0x0 ef=0x0 mx=1f80 gpr== xmm==
+trap.capture.ctx	OK	-	-	cf=0x10000f pc=lbl+0x6 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=na seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.unwlive.veh	EXC:80000004	n=56	-	fl=0x0 ea=lbl+0x193 np=0 nest=0 cf=0x10005f pc=lbl+0x193 sp=-0x8 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.unwlive.veh2	EXC:80000004	-	-	fl=0x0 ea=lbl+0x194 np=0 nest=0 cf=0x10005f pc=lbl+0x194 sp=-0x10 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.unwlive.veh3	EXC:80000004	-	-	fl=0x0 ea=lbl+0x198 np=0 nest=0 cf=0x10005f pc=lbl+0x198 sp=-0x30 ef=0x0 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+trap.unwlive.veh4	EXC:80000004	-	-	fl=0x0 ea=lbl+0x1a2 np=0 nest=0 cf=0x10005f pc=lbl+0x1a2 sp=-0x30 ef=0x0 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr=rbx:0xb0b0b0b0b0b0b001 xmm==
+trap.unwlive.cont	OK	reached	-	sp=+0x0 ef=0x4 mx=1f80 gpr== xmm==
+unwlive.small.00	OK	ok	-	rip=lbl+0xf rsp=+0x0 est=-0x8 nv== h=0 nvp=0/0
+unwlive.small.01	OK	ok	-	rip=lbl+0xf rsp=+0x0 est=-0x10 nv== h=0 nvp=8/0
+unwlive.small.05	OK	ok	-	rip=lbl+0xf rsp=+0x0 est=-0x30 nv== h=0 nvp=8/0
+unwlive.small.0f	OK	ok	-	rip=lbl+0xf rsp=+0x0 est=-0x30 nv== h=0 nvp=8/0
+unwlive.small.13	OK	ok	-	rip=lbl+0xf rsp=+0x0 est=-0x30 nv== h=0 nvp=8/0
+unwlive.small.17	OK	ok	-	rip=lbl+0xf rsp=+0x0 est=-0x10 nv== h=0 nvp=8/0
+unwlive.small.18	OK	ok	-	rip=lbl+0xf rsp=+0x0 est=-0x8 nv== h=0 nvp=0/0
+unwlive.large.00	OK	ok	-	rip=lbl+0x14 rsp=+0x0 est=-0x8 nv== h=0 nvp=0/0
+unwlive.large.01	OK	ok	-	rip=lbl+0x14 rsp=+0x0 est=-0x10 nv== h=0 nvp=40/0
+unwlive.large.02	OK	ok	-	rip=lbl+0x14 rsp=+0x0 est=-0x18 nv== h=0 nvp=c0/0
+unwlive.large.09	OK	ok	-	rip=lbl+0x14 rsp=+0x0 est=-0x230 nv== h=0 nvp=c0/0
+unwlive.large.11	OK	ok	-	rip=lbl+0x14 rsp=+0x0 est=-0x230 nv== h=0 nvp=10c0/0
+unwlive.large.1b	OK	ok	-	rip=lbl+0x14 rsp=+0x0 est=-0x230 nv== h=0 nvp=10c0/0
+unwlive.large.25	OK	ok	-	rip=lbl+0x14 rsp=+0x0 est=-0x230 nv== h=0 nvp=10c0/0
+unwlive.large.2f	OK	ok	-	rip=lbl+0x14 rsp=+0x0 est=-0x230 nv== h=0 nvp=10c0/0
+unwlive.large.37	OK	ok	-	rip=lbl+0x14 rsp=+0x0 est=-0x230 nv== h=0 nvp=10c0/0
+unwlive.large.3f	OK	ok	-	rip=lbl+0x14 rsp=+0x0 est=-0x230 nv== h=0 nvp=c0/0
+unwlive.large.46	OK	ok	-	rip=lbl+0x14 rsp=+0x0 est=-0x18 nv== h=0 nvp=c0/0
+unwlive.large.47	OK	ok	-	rip=lbl+0x14 rsp=+0x0 est=-0x10 nv== h=0 nvp=40/0
+unwlive.large.48	OK	ok	-	rip=lbl+0x14 rsp=+0x0 est=-0x8 nv== h=0 nvp=0/0
+unwlive.frame.00	OK	ok	-	rip=lbl+0x19 rsp=+0x0 est=-0x8 nv== h=0 nvp=0/0
+unwlive.frame.01	OK	ok	-	rip=lbl+0x19 rsp=+0x0 est=-0x10 nv== h=0 nvp=20/0
+unwlive.frame.03	OK	ok	-	rip=lbl+0x19 rsp=+0x0 est=-0x18 nv== h=0 nvp=2020/0
+unwlive.frame.07	OK	ok	-	rip=lbl+0x19 rsp=+0x0 est=-0x50 nv== h=0 nvp=2020/0
+unwlive.frame.0c	OK	ok	-	rip=lbl+0x19 rsp=+0x0 est=-0x50 nv== h=unw_handler nvp=2020/0
+unwlive.frame.16	OK	ok	-	rip=lbl+0x19 rsp=+0x0 est=-0x50 nv== h=unw_handler nvp=2020/0
+unwlive.frame.1a	OK	ok	-	rip=lbl+0x19 rsp=+0x0 est=-0x50 nv== h=unw_handler nvp=2020/0
+unwlive.frame.1e	OK	ok	-	rip=lbl+0x19 rsp=+0x0 est=-0x8 nv== h=0 nvp=2020/0
+unwlive.frame.22	OK	ok	-	rip=lbl+0x19 rsp=+0x0 est=-0x8 nv== h=0 nvp=2020/0
+unwlive.frame.24	OK	ok	-	rip=lbl+0x19 rsp=+0x0 est=-0x8 nv== h=0 nvp=20/0
+unwlive.frame.25	OK	ok	-	rip=lbl+0x19 rsp=+0x0 est=-0x8 nv== h=0 nvp=0/0
+unwlive.xmm.00	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x8 nv== h=0 nvp=0/0
+unwlive.xmm.01	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x10 nv== h=0 nvp=8/0
+unwlive.xmm.03	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x18 nv== h=0 nvp=4008/0
+unwlive.xmm.05	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x20 nv== h=0 nvp=c008/0
+unwlive.xmm.09	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x80 nv== h=0 nvp=c008/0
+unwlive.xmm.0e	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x80 nv== h=0 nvp=c008/40
+unwlive.xmm.13	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x80 nv== h=0 nvp=c008/c0
+unwlive.xmm.18	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x80 nv== h=0 nvp=d008/c0
+unwlive.xmm.22	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x80 nv== h=0 nvp=d008/c0
+unwlive.xmm.2c	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x80 nv== h=0 nvp=d008/c0
+unwlive.xmm.36	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x80 nv== h=0 nvp=d008/c0
+unwlive.xmm.40	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x80 nv== h=0 nvp=d008/c0
+unwlive.xmm.44	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x80 nv== h=0 nvp=d008/c0
+unwlive.xmm.47	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x80 nv== h=0 nvp=d008/c0
+unwlive.xmm.4c	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x80 nv== h=0 nvp=d008/c0
+unwlive.xmm.51	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x80 nv== h=0 nvp=d008/c0
+unwlive.xmm.56	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x80 nv== h=0 nvp=c008/0
+unwlive.xmm.5a	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x20 nv== h=0 nvp=c008/0
+unwlive.xmm.5c	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x18 nv== h=0 nvp=4008/0
+unwlive.xmm.5e	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x10 nv== h=0 nvp=8/0
+unwlive.xmm.5f	OK	ok	-	rip=lbl+0x1e rsp=+0x0 est=-0x8 nv== h=0 nvp=0/0
+unwlive.count	INFO	-	-	steps=52
+raise.n0	EXC:E0007001	returned	-	fl=0x80 np=0 ea=kernelbase.dll! info=ok nest=0 cf=0x10004f pc=kernelbase.dll!
+raise.n1	EXC:E0007001	returned	-	fl=0x80 np=1 ea=kernelbase.dll! info=ok nest=0 cf=0x10004f pc=kernelbase.dll!
+raise.n15	EXC:E0007001	returned	-	fl=0x80 np=15 ea=kernelbase.dll! info=ok nest=0 cf=0x10004f pc=kernelbase.dll!
+raise.n16	EXC:E0007001	returned	-	fl=0x80 np=15 ea=kernelbase.dll! info=ok nest=0 cf=0x10004f pc=kernelbase.dll!
+raise.nullargs	EXC:E0007001	returned	-	fl=0x80 np=0 ea=kernelbase.dll! info=ok nest=0 cf=0x10004f pc=kernelbase.dll!
+raise.flags6	EXC:E0007001	returned	-	fl=0x80 np=2 ea=kernelbase.dll! info=ok nest=0 cf=0x10004f pc=kernelbase.dll!
+veh.order.basic	OK	CAByx	-	-
+veh.remove	OK	-	-	veh=1/0 vch=1/0
+veh.order.a_cont	OK	CAyx	-	-
+veh.order.vch_cont	OK	CABy	-	-
+veh.order.seh_vch	OK	fyx	-	-
+seh.noncont.1	EXC:E0007004	-	-	fl=0x81 nest=00000000
+seh.noncont.2	EXC:C0000025	-	-	fl=0x81 nest=00000000
+unw.small.lookup	OK	fe	-	base=exe begin=+0x0 len=0x19
+unw.small.00	OK	0	-	fe=+0x0/+0x19 rip=s+0 rsp=S+0x8 est=S+0x0 chg=0 nvp=0/0
+unw.small.01	OK	0	-	fe=+0x0/+0x19 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.small.02	OK	0	-	fe=+0x0/+0x19 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.small.03	OK	0	-	fe=+0x0/+0x19 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.small.04	OK	0	-	fe=+0x0/+0x19 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.small.05	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.06	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.07	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.08	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.09	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.0a	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.0b	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.0c	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.0d	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.0e	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.0f	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.10	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.11	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.12	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.13	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.14	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.15	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.16	OK	0	-	fe=+0x0/+0x19 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.small.17	OK	0	-	fe=+0x0/+0x19 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.small.18	OK	0	-	fe=+0x0/+0x19 rip=s+0 rsp=S+0x8 est=S+0x0 chg=0 nvp=0/0
+unw.large.lookup	OK	fe	-	base=exe begin=+0x0 len=0x49
+unw.large.00	OK	0	-	fe=+0x0/+0x49 rip=s+0 rsp=S+0x8 est=S+0x0 chg=0 nvp=0/0
+unw.large.01	OK	0	-	fe=+0x0/+0x49 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rsi:s+0 nvp=40/0
+unw.large.02	OK	0	-	fe=+0x0/+0x49 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rsi:s+1,rdi:s+0 nvp=c0/0
+unw.large.03	OK	0	-	fe=+0x0/+0x49 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rsi:s+1,rdi:s+0 nvp=c0/0
+unw.large.04	OK	0	-	fe=+0x0/+0x49 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rsi:s+1,rdi:s+0 nvp=c0/0
+unw.large.05	OK	0	-	fe=+0x0/+0x49 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rsi:s+1,rdi:s+0 nvp=c0/0
+unw.large.06	OK	0	-	fe=+0x0/+0x49 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rsi:s+1,rdi:s+0 nvp=c0/0
+unw.large.07	OK	0	-	fe=+0x0/+0x49 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rsi:s+1,rdi:s+0 nvp=c0/0
+unw.large.08	OK	0	-	fe=+0x0/+0x49 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rsi:s+1,rdi:s+0 nvp=c0/0
+unw.large.09	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67 nvp=c0/0
+unw.large.0a	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67 nvp=c0/0
+unw.large.0b	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67 nvp=c0/0
+unw.large.0c	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67 nvp=c0/0
+unw.large.0d	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67 nvp=c0/0
+unw.large.0e	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67 nvp=c0/0
+unw.large.0f	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67 nvp=c0/0
+unw.large.10	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67 nvp=c0/0
+unw.large.11	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.12	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.13	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.14	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.15	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.16	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.17	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.18	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.19	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.1a	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.1b	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.1c	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.1d	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.1e	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.1f	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.20	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.21	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.22	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.23	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.24	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.25	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.26	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.27	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.28	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.29	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.2a	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.2b	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.2c	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.2d	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.2e	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.2f	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.30	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.31	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.32	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.33	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.34	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.35	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.36	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.37	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.38	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.39	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.3a	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.3b	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.3c	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.3d	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.3e	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.3f	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67 nvp=c0/0
+unw.large.40	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.41	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.42	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.43	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.44	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.45	OK	0	-	fe=+0x0/+0x49 rip=s+69 rsp=S+0x230 est=S+0x0 chg=rsi:s+68,rdi:s+67,r12:s+64 nvp=10c0/0
+unw.large.46	OK	0	-	fe=+0x0/+0x49 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rsi:s+1,rdi:s+0 nvp=c0/0
+unw.large.47	OK	0	-	fe=+0x0/+0x49 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rsi:s+0 nvp=40/0
+unw.large.48	OK	0	-	fe=+0x0/+0x49 rip=s+0 rsp=S+0x8 est=S+0x0 chg=0 nvp=0/0
+unw.frame.lookup	OK	fe	-	base=exe begin=+0x0 len=0x26
+unw.frame.00	OK	0	-	fe=+0x0/+0x26 rip=s+0 rsp=S+0x8 est=S+0x0 chg=0 nvp=0/0
+unw.frame.01	OK	0	-	fe=+0x0/+0x26 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbp:s+0 nvp=20/0
+unw.frame.02	OK	0	-	fe=+0x0/+0x26 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbp:s+0 nvp=20/0
+unw.frame.03	OK	0	-	fe=+0x0/+0x26 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rbp:s+1,r13:s+0 nvp=2020/0
+unw.frame.04	OK	0	-	fe=+0x0/+0x26 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rbp:s+1,r13:s+0 nvp=2020/0
+unw.frame.05	OK	0	-	fe=+0x0/+0x26 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rbp:s+1,r13:s+0 nvp=2020/0
+unw.frame.06	OK	0	-	fe=+0x0/+0x26 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rbp:s+1,r13:s+0 nvp=2020/0
+unw.frame.07	OK	0	-	fe=+0x0/+0x26 rip=s+9 rsp=S+0x50 est=S+0x0 chg=rbp:s+8,r13:s+7 nvp=2020/0
+unw.frame.08	OK	0	-	fe=+0x0/+0x26 rip=s+9 rsp=S+0x50 est=S+0x0 chg=rbp:s+8,r13:s+7 nvp=2020/0
+unw.frame.09	OK	0	-	fe=+0x0/+0x26 rip=s+9 rsp=S+0x50 est=S+0x0 chg=rbp:s+8,r13:s+7 nvp=2020/0
+unw.frame.0a	OK	0	-	fe=+0x0/+0x26 rip=s+9 rsp=S+0x50 est=S+0x0 chg=rbp:s+8,r13:s+7 nvp=2020/0
+unw.frame.0b	OK	0	-	fe=+0x0/+0x26 rip=s+9 rsp=S+0x50 est=S+0x0 chg=rbp:s+8,r13:s+7 nvp=2020/0
+unw.frame.0c	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.0d	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.0e	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.0f	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.10	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.11	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.12	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.13	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.14	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.15	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.16	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.17	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.18	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.19	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.1a	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.1b	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.1c	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.1d	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.1e	OK	0	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0x128 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.1f	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.20	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.21	OK	unw_handler	-	fe=+0x0/+0x26 rip=s+37 rsp=S+0x130 est=S+0xe0 hd=ui+0x10 chg=rbp:s+36,r13:s+35 nvp=2020/0
+unw.frame.22	OK	0	-	fe=+0x0/+0x26 rip=s+2 rsp=S+0x18 est=S+0x10 chg=rbp:s+1,r13:s+0 nvp=2020/0
+unw.frame.23	OK	0	-	fe=+0x0/+0x26 rip=s+2 rsp=S+0x18 est=S+0x10 chg=rbp:s+1 nvp=20/0
+unw.frame.24	OK	0	-	fe=+0x0/+0x26 rip=s+1 rsp=S+0x10 est=S+0x8 chg=rbp:s+0 nvp=20/0
+unw.frame.25	OK	0	-	fe=+0x0/+0x26 rip=s+0 rsp=S+0x8 est=S+0x0 chg=0 nvp=0/0
+unw.xmm.lookup	OK	fe	-	base=exe begin=+0x0 len=0x60
+unw.xmm.00	OK	0	-	fe=+0x0/+0x60 rip=s+0 rsp=S+0x8 est=S+0x0 chg=0 nvp=0/0
+unw.xmm.01	OK	0	-	fe=+0x0/+0x60 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.xmm.02	OK	0	-	fe=+0x0/+0x60 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.xmm.03	OK	0	-	fe=+0x0/+0x60 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rbx:s+1,r14:s+0 nvp=4008/0
+unw.xmm.04	OK	0	-	fe=+0x0/+0x60 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rbx:s+1,r14:s+0 nvp=4008/0
+unw.xmm.05	OK	0	-	fe=+0x0/+0x60 rip=s+3 rsp=S+0x20 est=S+0x0 chg=rbx:s+2,r14:s+1,r15:s+0 nvp=c008/0
+unw.xmm.06	OK	0	-	fe=+0x0/+0x60 rip=s+3 rsp=S+0x20 est=S+0x0 chg=rbx:s+2,r14:s+1,r15:s+0 nvp=c008/0
+unw.xmm.07	OK	0	-	fe=+0x0/+0x60 rip=s+3 rsp=S+0x20 est=S+0x0 chg=rbx:s+2,r14:s+1,r15:s+0 nvp=c008/0
+unw.xmm.08	OK	0	-	fe=+0x0/+0x60 rip=s+3 rsp=S+0x20 est=S+0x0 chg=rbx:s+2,r14:s+1,r15:s+0 nvp=c008/0
+unw.xmm.09	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12 nvp=c008/0
+unw.xmm.0a	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12 nvp=c008/0
+unw.xmm.0b	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12 nvp=c008/0
+unw.xmm.0c	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12 nvp=c008/0
+unw.xmm.0d	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12 nvp=c008/0
+unw.xmm.0e	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12,x6:s+4/s+5 nvp=c008/40
+unw.xmm.0f	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12,x6:s+4/s+5 nvp=c008/40
+unw.xmm.10	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12,x6:s+4/s+5 nvp=c008/40
+unw.xmm.11	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12,x6:s+4/s+5 nvp=c008/40
+unw.xmm.12	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12,x6:s+4/s+5 nvp=c008/40
+unw.xmm.13	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=c008/c0
+unw.xmm.14	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=c008/c0
+unw.xmm.15	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=c008/c0
+unw.xmm.16	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=c008/c0
+unw.xmm.17	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=c008/c0
+unw.xmm.18	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.19	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.1a	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.1b	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.1c	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.1d	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.1e	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.1f	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.20	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.21	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.22	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.23	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.24	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.25	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.26	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.27	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.28	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.29	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.2a	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.2b	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.2c	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.2d	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.2e	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.2f	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.30	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.31	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.32	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.33	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.34	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.35	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.36	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.37	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.38	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.39	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.3a	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.3b	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.3c	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.3d	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.3e	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.3f	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.40	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.41	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.42	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.43	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.44	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.45	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.46	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.47	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.48	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.49	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.4a	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.4b	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.4c	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.4d	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.4e	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.4f	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.50	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.51	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.52	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.53	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.54	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.55	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.56	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r14:s+13,r15:s+12 nvp=c008/0
+unw.xmm.57	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.58	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.59	OK	0	-	fe=+0x0/+0x60 rip=s+15 rsp=S+0x80 est=S+0x0 chg=rbx:s+14,r12:s+8,r14:s+13,r15:s+12,x6:s+4/s+5,x7:s+6/s+7 nvp=d008/c0
+unw.xmm.5a	OK	0	-	fe=+0x0/+0x60 rip=s+3 rsp=S+0x20 est=S+0x0 chg=rbx:s+2,r14:s+1,r15:s+0 nvp=c008/0
+unw.xmm.5b	OK	0	-	fe=+0x0/+0x60 rip=s+3 rsp=S+0x20 est=S+0x0 chg=rbx:s+2,rdi:s+0,r14:s+1 nvp=4088/0
+unw.xmm.5c	OK	0	-	fe=+0x0/+0x60 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rbx:s+1,r14:s+0 nvp=4008/0
+unw.xmm.5d	OK	0	-	fe=+0x0/+0x60 rip=s+2 rsp=S+0x18 est=S+0x0 chg=rbx:s+1,rsi:s+0 nvp=48/0
+unw.xmm.5e	OK	0	-	fe=+0x0/+0x60 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.xmm.5f	OK	0	-	fe=+0x0/+0x60 rip=s+0 rsp=S+0x8 est=S+0x0 chg=0 nvp=0/0
+unw.huge.lookup	OK	fe	-	base=exe begin=+0x0 len=0x34
+unw.huge.00	OK	0	-	fe=+0x0/+0x34 rip=s+0 rsp=S+0x8 est=S+0x0 chg=0 nvp=0/0
+unw.huge.01	OK	0	-	fe=+0x0/+0x34 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.huge.02	OK	0	-	fe=+0x0/+0x34 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.huge.03	OK	0	-	fe=+0x0/+0x34 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.huge.04	OK	0	-	fe=+0x0/+0x34 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.huge.05	OK	0	-	fe=+0x0/+0x34 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.huge.06	OK	0	-	fe=+0x0/+0x34 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.huge.07	OK	0	-	fe=+0x0/+0x34 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.huge.08	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075 nvp=8/0
+unw.huge.09	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075 nvp=8/0
+unw.huge.0a	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075 nvp=8/0
+unw.huge.0b	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075 nvp=8/0
+unw.huge.0c	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075 nvp=8/0
+unw.huge.0d	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075 nvp=8/0
+unw.huge.0e	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075 nvp=8/0
+unw.huge.0f	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075 nvp=8/0
+unw.huge.10	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536 nvp=8/0
+unw.huge.11	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536 nvp=8/0
+unw.huge.12	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536 nvp=8/0
+unw.huge.13	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536 nvp=8/0
+unw.huge.14	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536 nvp=8/0
+unw.huge.15	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536 nvp=8/0
+unw.huge.16	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536 nvp=8/0
+unw.huge.17	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536 nvp=8/0
+unw.huge.18	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536 nvp=8/0
+unw.huge.19	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.1a	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.1b	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.1c	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.1d	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.1e	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.1f	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.20	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.21	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.22	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.23	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.24	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.25	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.26	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.27	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.28	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.29	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.2a	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.2b	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075 nvp=8/0
+unw.huge.2c	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.2d	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.2e	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.2f	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.30	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.31	OK	0	-	fe=+0x0/+0x34 rip=s+131076 rsp=S+0x100028 est=S+0x0 chg=rbx:s+131075,rsi:s+65536,x8:s+131072/s+131073 nvp=8/100
+unw.huge.32	OK	0	-	fe=+0x0/+0x34 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.huge.33	OK	0	-	fe=+0x0/+0x34 rip=s+0 rsp=S+0x8 est=S+0x0 chg=0 nvp=0/0
+unw.mframe.lookup	OK	fe	-	base=exe begin=+0x0 len=0x3
+unw.mframe.00	OK	0	-	fe=+0x0/+0x3 rip=s+0 rsp=s+3 est=S+0x0 chg=0 nvp=0/0
+unw.mframe.01	OK	0	-	fe=+0x0/+0x3 rip=s+0 rsp=s+3 est=S+0x0 chg=0 nvp=0/0
+unw.mframe.02	OK	0	-	fe=+0x0/+0x3 rip=s+0 rsp=s+3 est=S+0x0 chg=0 nvp=0/0
+unw.mframe_code.lookup	OK	fe	-	base=exe begin=+0x0 len=0x3
+unw.mframe_code.00	OK	0	-	fe=+0x0/+0x3 rip=s+1 rsp=s+4 est=S+0x0 chg=0 nvp=0/0
+unw.mframe_code.01	OK	0	-	fe=+0x0/+0x3 rip=s+1 rsp=s+4 est=S+0x0 chg=0 nvp=0/0
+unw.mframe_code.02	OK	0	-	fe=+0x0/+0x3 rip=s+1 rsp=s+4 est=S+0x0 chg=0 nvp=0/0
+ftab.lookup_before	OK	0	-	base=0x1
+ftab.add	OK	1	-	-
+ftab.lookup.0ff	OK	0	-	base=0x1
+ftab.lookup.100	OK	tbl0	-	base=m
+ftab.lookup.10f	OK	tbl0	-	base=m
+ftab.lookup.110	OK	tbl1	-	base=m
+ftab.lookup.120	OK	tbl1	-	base=m
+ftab.lookup.121	OK	0	-	base=0x1
+unw.dyn.00	OK	0	-	fe=+0x0/+0x10 rip=s+0 rsp=S+0x8 est=S+0x0 chg=0 nvp=0/0
+unw.dyn.01	OK	0	-	fe=+0x0/+0x10 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.dyn.02	OK	0	-	fe=+0x0/+0x10 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.dyn.03	OK	0	-	fe=+0x0/+0x10 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.dyn.04	OK	0	-	fe=+0x0/+0x10 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.dyn.05	OK	0	-	fe=+0x0/+0x10 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.dyn.06	OK	0	-	fe=+0x0/+0x10 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.dyn.07	OK	0	-	fe=+0x0/+0x10 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.dyn.08	OK	0	-	fe=+0x0/+0x10 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.dyn.09	OK	0	-	fe=+0x0/+0x10 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.dyn.0a	OK	0	-	fe=+0x0/+0x10 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.dyn.0b	OK	0	-	fe=+0x0/+0x10 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.dyn.0c	OK	0	-	fe=+0x0/+0x10 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.dyn.0d	OK	0	-	fe=+0x0/+0x10 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.dyn.0e	OK	0	-	fe=+0x0/+0x10 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.dyn.0f	OK	0	-	fe=+0x0/+0x10 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.dyn.10	OK	0	-	fe=+0x10/+0x21 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.dyn.11	OK	0	-	fe=+0x10/+0x21 rip=s+6 rsp=S+0x38 est=S+0x0 chg=rbx:s+5,rsi:s+0 nvp=48/0
+unw.dyn.12	OK	0	-	fe=+0x10/+0x21 rip=s+6 rsp=S+0x38 est=S+0x0 chg=rbx:s+5,rsi:s+0 nvp=48/0
+unw.dyn.13	OK	0	-	fe=+0x10/+0x21 rip=s+6 rsp=S+0x38 est=S+0x0 chg=rbx:s+5,rsi:s+0 nvp=48/0
+unw.dyn.14	OK	0	-	fe=+0x10/+0x21 rip=s+6 rsp=S+0x38 est=S+0x0 chg=rbx:s+5,rsi:s+0 nvp=48/0
+unw.dyn.15	OK	0	-	fe=+0x10/+0x21 rip=s+6 rsp=S+0x38 est=S+0x0 chg=rbx:s+5,rsi:s+0 nvp=48/0
+unw.dyn.16	OK	0	-	fe=+0x10/+0x21 rip=s+6 rsp=S+0x38 est=S+0x0 chg=rbx:s+5,rsi:s+0 nvp=48/0
+unw.dyn.17	OK	0	-	fe=+0x10/+0x21 rip=s+6 rsp=S+0x38 est=S+0x0 chg=rbx:s+5,rsi:s+0 nvp=48/0
+unw.dyn.18	OK	0	-	fe=+0x10/+0x21 rip=s+6 rsp=S+0x38 est=S+0x0 chg=rbx:s+5,rsi:s+0 nvp=48/0
+unw.dyn.19	OK	0	-	fe=+0x10/+0x21 rip=s+6 rsp=S+0x38 est=S+0x0 chg=rbx:s+5,rsi:s+0 nvp=48/0
+unw.dyn.1a	OK	0	-	fe=+0x10/+0x21 rip=s+6 rsp=S+0x38 est=S+0x0 chg=rbx:s+5,rsi:s+0 nvp=48/0
+unw.dyn.1b	OK	0	-	fe=+0x10/+0x21 rip=s+5 rsp=S+0x30 est=S+0x0 chg=rbx:s+4 nvp=8/0
+unw.dyn.1c	OK	0	-	fe=+0x10/+0x21 rip=s+6 rsp=S+0x38 est=S+0x0 chg=rbx:s+5,rsi:s+0 nvp=48/0
+unw.dyn.1d	OK	0	-	fe=+0x10/+0x21 rip=s+6 rsp=S+0x38 est=S+0x0 chg=rbx:s+5,rsi:s+0 nvp=48/0
+unw.dyn.1e	OK	0	-	fe=+0x10/+0x21 rip=s+6 rsp=S+0x38 est=S+0x0 chg=rbx:s+5,rsi:s+0 nvp=48/0
+unw.dyn.1f	OK	0	-	fe=+0x10/+0x21 rip=s+1 rsp=S+0x10 est=S+0x0 chg=rbx:s+0 nvp=8/0
+unw.dyn.20	OK	0	-	fe=+0x10/+0x21 rip=s+0 rsp=S+0x8 est=S+0x0 chg=0 nvp=0/0
+ftab.delete	OK	1	-	again=0
+ftab.lookup_after	OK	0	-	-
+child.fastfail.exit	OK	exit=C0000409	-	-
+child.unhand_av.exit	OK	exit=C0000005	-	-
+child.unhand_ud2.exit	OK	exit=C000001D	-	-
+child.uef_av.filter	EXC:C0000005	-	-	fl=0x0 ea=lbl+0x0 np=2 i=0,pg+0x10 nest=0 cf=0x10005f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80/1f80 dr=0/0 seg=33/2b/2b/2b/53/2b gpr== xmm==
+child.uef_av.exit	OK	exit=C0000005	-	-
+child.noncont_veh.1	EXC:E0007003	-	-	fl=0x81 ea=kernelbase.dll! np=1 i=0x1000 nest=0
+child.noncont_veh.returned	OK	-	-	-
+child.noncont_veh.exit	OK	exit=00000000	-	-

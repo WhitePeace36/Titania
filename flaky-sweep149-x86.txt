@@ -1,0 +1,1 @@
+q1440.s149_rp_b.S149-RP-28.powrprof_device_power_set_state_and_adaptive_standby

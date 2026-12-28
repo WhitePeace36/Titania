@@ -1,0 +1,3 @@
+1	q1440.address.url_12	OK	0x00000000	-	"http://127.0.0.1:/" WsOpenServiceProxy=00000000 WsCall=803D0000 WsOpenChannel=00000000 WsSendMessage=00000000 time=some_seconds
+2	q1440.address.url_12	OK	0x00000000	-	"http://127.0.0.1:/" WsOpenServiceProxy=00000000 WsCall=803D0000 WsOpenChannel=00000000 WsSendMessage=00000000 time=short
+3	q1440.address.url_12	OK	0x00000000	-	"http://127.0.0.1:/" WsOpenServiceProxy=00000000 WsCall=803D0000 WsOpenChannel=00000000 WsSendMessage=00000000 time=short

@@ -1,0 +1,120 @@
+=== dumpbin ===
+=== ros_ntdll
+
+Dump of file out\reactos\bin\x64\ros_ntdll.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    KERNEL32.dll
+
+  Summary
+
+        8000 .data
+        1000 .fptable
+        2000 .pdata
+        C000 .rdata
+        1000 .reloc
+       21000 .text
+=== ros_kernel32
+
+Dump of file out\reactos\bin\x64\ros_kernel32.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    KERNEL32.dll
+    SHLWAPI.dll
+
+  Summary
+
+       14000 .data
+        1000 .fptable
+        2000 .pdata
+        F000 .rdata
+        1000 .reloc
+       32000 .text
+=== ros_user32
+
+Dump of file out\reactos\bin\x64\ros_user32.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    USER32.dll
+    GDI32.dll
+
+  Summary
+
+        7000 .data
+        1000 .fptable
+        2000 .pdata
+        C000 .rdata
+        1000 .reloc
+       23000 .text
+=== ros_gdi32
+
+Dump of file out\reactos\bin\x64\ros_gdi32.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    USER32.dll
+    GDI32.dll
+
+  Summary
+
+       18000 .data
+        1000 .fptable
+        2000 .pdata
+        C000 .rdata
+        1000 .reloc
+       37000 .text
+=== ros_advapi32
+
+Dump of file out\reactos\bin\x64\ros_advapi32.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    ADVAPI32.dll
+
+  Summary
+
+        7000 .data
+        1000 .fptable
+        2000 .pdata
+        B000 .rdata
+        1000 .reloc
+       1D000 .text
+=== ros_ws2_32
+
+Dump of file out\reactos\bin\x64\ros_ws2_32.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    KERNEL32.dll
+    WS2_32.dll
+
+  Summary
+
+        9000 .data
+        1000 .fptable
+        2000 .pdata
+        C000 .rdata
+        1000 .reloc
+       22000 .text
+

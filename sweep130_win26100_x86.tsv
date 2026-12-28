@@ -1,0 +1,97 @@
+#oracle v2 suite=s130 ptr=4 groups=8
+q1440.env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.env.end	INFO	-	-	starts=1
+q1440.s130_reprobe.S130-RP-01.nt_rtl_set_current_dir_u_empty_ustr	OK	1	0	ebuf=C0000033 enul=C0000033 nul=FFFFFFFF/C0000005 nonex=C0000034 ok=00000000 kept=1
+q1440.s130_reprobe.S130-RP-02.oleaut_variant_copyind_valid_byref_and_badvt	OK	1	0	clr=80020008:1234 cpb=80020008:0003 i4=00000000:0003:55 bs=00000000:0008:1 bs0=00000000:0008 vv1=00000000:0003:88 vv2=00000000:0003 scp=00000000:1 sind=00000000:1
+q1440.s130_reprobe.S130-RP-03.crypt32_decode_encode_int_struct_id_and_trunc	OK	1	0	tr=0/2148086018 unk=0/2 e0=0/2 eunk=0/2 enul=0/3221225477/00000000 int=1 rt=1
+q1440.s130_reprobe.end	INFO	-	-	starts=1
+q1440.s130_memsync.S130-WO-01.k32_global_alloc_fixed_vs_moveable_flags_lock	OK	1	0	fix=0:1:1:1/kept mov=0:1:2:1:1:1:0/0 z=1:4000:0:0 mod=1 dis=1:4000:0
+q1440.s130_memsync.S130-WO-02.k32_local_alloc_flags_lock_discard_realloc	OK	1	0	fix=0:1:1:0 mov=0:1:1:0:0/158 re=1:1:1 dis=4000:0 z=1:4000:0
+q1440.s130_memsync.S130-WO-03.k32_global_local_atom_int_case_len_refcount	OK	1	0	int=1234:5:#1234 z=0/87 hi=0/87 hex=1 eq=1:1:14 ref=0:1:0:1 d0=0/kept l255=1 l256=0/87
+q1440.s130_memsync.S130-WO-04.k32_virtualprotect_noaccess_guard_null_old	OK	1	0	nul=0/998 nag=0/87 rwg=1/kept un=1:2 res=0/487 sz0=0/87
+q1440.s130_memsync.S130-WO-05.k32_virtualalloc_unaligned_commit_and_reset	OK	1	0	c1=1 c2=1 st=1000,1000,2000 rst=1 und=1 rsz=0/87 roff=0/487 dec=1 ok=1
+q1440.s130_memsync.S130-WO-06.nt_query_virtual_memory_high_kernel_addr	OK	1	0	m1=C000000D hi=C000000D cls=C0000003 sml=C0000004 fn=C0000141
+q1440.s130_memsync.S130-WO-07.k32_getoverlappedresult_manual_event_and_internal	OK	1	0	pend=0/996 ex0=0/996 ok=1/0:42 eof=0/38:7
+q1440.s130_memsync.S130-WO-08.k32_iocp_post_get_timeout_and_invalid	OK	1	0	bad=0/87 sync=0/87 pg=1,1:123:85:1 t0=0/258:1 exz=0/87 ex0=0/258
+q1440.s130_memsync.S130-WO-09.k32_heap_walk_compact_size_and_flags	OK	1	0	p0=1:0 p1=1:128:1 sh=1:32 gr=0/8 lk=1,1,1,1 val=1,1 cmp=1
+q1440.s130_memsync.S130-WO-10.k32_rtl_slist_interlocked_depth_flush	OK	1	0	d=0,1,3,2,0 pop0=1 id1=3 fl=2:2
+q1440.s130_memsync.S130-WO-11.k32_waitable_timer_manual_vs_sync_and_period	OK	1	0	neg=0/87 nul=0/87 man=1:0,0,1,0 syn=1:0,258
+q1440.s130_memsync.S130-WO-12.k32_semaphore_mutex_event_reset_pulse_edges	OK	1	0	pul=1:258 rmx=0/6 sev=0/6 rmu=0/6 rsm=0/6 sb1=0/87 sb2=0/87
+q1440.s130_memsync.S130-WO-13.k32_section_view_protect_and_extend_edges	OK	1	0	cow=1 rw=0/87 wc=1/kept unint=1 un0=0/487
+q1440.s130_memsync.S130-WO-14.nt_create_directory_symbolic_link_object	OK	1	0	dir=00000000 sym=00000000 qsml=C0000023:26 qok=00000000:26:1 miss=C0000034
+q1440.s130_memsync.end	INFO	-	-	starts=1
+q1440.s130_fileenv.S130-WO-15.k32_filetime_zero_ffffffff_and_compare	OK	1	0	s=1,1,1,1 kept=1 ro=0/5 cmp=-1,0,1 lft=1
+q1440.s130_fileenv.S130-WO-16.k32_setendoffile_and_flushfilebuffers_handles	OK	1	0	eof=ro:0/5,dir:0/5,p:0/87 fl=ro:0/5,w:1,dir:0/5,pr:0/5,pw:1/kept,inv:0/6
+q1440.s130_fileenv.S130-WO-17.k32_getfilesizeex_and_setfilepointerex_nonseek	OK	1	0	sz=p:1/kept,n:1/kept,d:1/kept,i:0/6 sk=p:1/kept,bad:0/87
+q1440.s130_fileenv.S130-WO-18.k32_short_long_pathname_nonexist_and_shortbuf	OK	1	0	s=ok:1,sm:1/kept,z:1,m:0/2,e:0/3 l=ok:1,sm:1/kept,z:1,m:0/2,e:0/3
+q1440.s130_fileenv.S130-WO-19.k32_temppath2_vs_temppath_env_precedence	OK	1	0	p1=1 sm=1 z=1 tp2=1 p2=0 p3=1
+q1440.s130_fileenv.S130-WO-20.k32_private_profile_delete_key_section_and_enum	OK	1	0	w=1,1,1 enum=10,6 tr=3,4 dk=1:3:DEF ds=1:4 fl=0
+q1440.s130_fileenv.S130-WO-21.k32_expandenv_nsize0_nsize1_unmatched_pct	OK	1	0	w=5,5:0,m1:5,ex:5:aXYb,emp:1,um:20 a=6,6:0
+q1440.s130_fileenv.S130-WO-22.k32_file_attributes_readonly_overwrite_and_del	OK	1	0	ca=0/5 tr=0/5 dro=0/5 ddir=0/5 rne=0/145 rf=0/267 dok=1
+q1440.s130_fileenv.S130-WO-23.k32_copyfileex_movefileex_replace_flags	OK	1	0	cex=0/80 mex=0/183 mdir=0/5 mmiss=0/2 cro=0/5 mrep=1
+q1440.s130_fileenv.S130-WO-24.k32_findfirstfile_empty_dot_wildcards_and_next	OK	1	0	emp=0/3 tr=0/2 noext=1 nxt=18 fc=0/6
+q1440.s130_fileenv.S130-WO-25.k32_readfile_writefile_eof_and_validdata	OK	1	0	eof=1/kept:0 rwo=0/5 wro=0/5 w0ro=0/5 lk=1,0/33 ulk=0/158
+q1440.s130_fileenv.S130-WO-26.k32_getdiskfreespace_and_volinfo_root_forms	OK	1	0	df=1,1,1,0/3 vi=1 vp=0/206 dt=3,3,3,3
+q1440.s130_fileenv.S130-WO-27.k32_setenvironmentstrings_and_getenvvar_edge	OK	1	0	n=4,4,3 emp=0/203 eq=0/87
+q1440.s130_fileenv.S130-WO-28.k32_createfile_share_conflict_and_append	OK	1	0	conf=0/32 acc0=1 app=1 doc=1
+q1440.s130_fileenv.end	INFO	-	-	starts=1
+q1440.s130_regsec.S130-WO-29.advapi_reg_open_empty_subkey_and_null	OK	1	0	emp=0:1 nul=0:1 bad=6 clnul=6 clhkcu=0
+q1440.s130_regsec.S130-WO-30.advapi_reg_queryinfokey_all_null_and_counts	OK	1	0	nul=0 cnt=0:2,9,2,8,12 bad=6
+q1440.s130_regsec.S130-WO-31.advapi_reg_deletetree_nonexist_and_copytree_self	OK	1	0	miss=2 delne=5 cps=0 cpd=87 dtnul=0:0
+q1440.s130_regsec.S130-WO-32.advapi_reg_set_query_sz_nul_and_expand	OK	1	0	s=0,0,0 q=0:3,0:8,0:0 gv=0:8 ex=0:28:OK dm=2
+q1440.s130_regsec.S130-WO-33.advapi_reg_enumkey_enumvalue_bounds	OK	1	0	ek=0,sm:234:4,eof:259 ev=sz:0:3:7,sm:234,eof:259
+q1440.s130_regsec.S130-WO-34.advapi_lookup_account_name_sid_wellknown	OK	1	0	sz=0/122:1 ev=1:5 sy=1:5 nts=1:5 miss=0/1332 lsz=0/122:1 lok=1:5:Everyone
+q1440.s130_regsec.S130-WO-35.advapi_equal_prefix_sid_and_subauth	OK	1	0	eq=1,0,0 cnt=2,1 cp=sm:0/122,ok:1
+q1440.s130_regsec.S130-WO-36.advapi_sd_valid_len_selfrel_zero_buf	OK	1	0	rev=0/1305 init=1 v=1,0 len=20 sr0=0/122:128 sr1=1 ab0=0/122:1 ab1=1
+q1440.s130_regsec.S130-WO-37.advapi_scm_open_invalid_machine_and_db	OK	1	0	db=0/123 scm=1 miss=0/1060 sbad=0/123 cl0=0/6
+q1440.s130_regsec.S130-WO-38.advapi_eventlog_register_deregister_null	OK	1	0	reg=1 dereg=1 dnul=0/6 open=1 cnul=0/6
+q1440.s130_regsec.S130-WO-39.advapi_open_process_token_and_priv_lookup	OK	1	0	t0=0/5 tq=1 dbg=1 miss=0/1313 nsm=0/122:17 nok=1:SeDebugPrivilege
+q1440.s130_regsec.S130-WO-40.advapi_reg_flush_notify_and_disable_refl	OK	1	0	fl=0,6 c=0:1,0:2 kv=0,0,2
+q1440.s130_regsec.end	INFO	-	-	starts=1
+q1440.s130_user32.S130-WO-41.u32_getclassname_nmax0_1_and_invalid	OK	1	0	w=0:0/122,1:0/122:81,4:3:S13,m1:0,inv:0/1400 a=0,0,3
+q1440.s130_user32.S130-WO-42.u32_getclasslongptr_invalid_index_and_hwnd	OK	1	0	hi=0/1413 lo=0/1413 ex=8 inv=0/1400 sbad=0/1413 ok=0:5A5A
+q1440.s130_user32.S130-WO-43.u32_windowlongptr_lasterr_zero_idiom	OK	1	0	inv=0/1400 s1=0/0 s2=1234/kept oob=0/1413
+q1440.s130_user32.S130-WO-44.u32_showwindow_and_enablewindow_prev_state	OK	1	0	sw=0,0,1,1 inv=0/1400 en=0,1,1,0 inv=0/1400
+q1440.s130_user32.S130-WO-45.u32_setfocus_setactive_null_and_disabled	OK	1	0	fnul=0 fget=0 fdis=0 finv=0/1400 anul=0 ainv=0/1400
+q1440.s130_user32.S130-WO-46.u32_childwindowfrompointex_and_windowfrompoint	OK	1	0	all=1 ski=1 skid=1 emp=1 out=1
+q1440.s130_user32.S130-WO-47.u32_windowrect_clientrect_0x0_min_invalid	OK	1	0	z=1:0x0,1:0x0 min=0,0,0,0 inv=0/1400,0/1400 adj=1:0,0,100,100
+q1440.s130_user32.S130-WO-48.u32_send_post_wmnull_and_postthread_badtid	OK	1	0	s=0 p=1 inv=s:0/1400,p:0/1400 ptb=0/1444 pts=1:1
+q1440.s130_user32.S130-WO-49.u32_registerwindowmessage_empty_case_and_atom	OK	1	0	emp=0/kept nul=0/87 rng=1 eq=1,1
+q1440.s130_user32.S130-WO-50.u32_char_lower_upper_buff_cch0_and_ischar	OK	1	0	z=0,0 lo=5:abc12 up=5:ABC12 is=9,3,1,1
+q1440.s130_user32.S130-WO-51.u32_drawtext_calcrect_empty_zero_neg1	OK	1	0	em1=1:0 em0=1:0 hi=1:1 ml=1:1 n0=0 exbad=0
+q1440.s130_user32.S130-WO-52.u32_getmessage_peekmessage_filter_and_qs	OK	1	0	qs=1 nr=1 rm=1:20 invrng=0 badh=0/1400 dr=2
+q1440.s130_user32.S130-WO-53.u32_clipboard_format_count_empty_and_bad_owner	OK	1	0	bad=0/1400 op=1 emp=1 own=1 c0=0 av=1,0
+q1440.s130_user32.S130-WO-54.u32_getwindow_gw_navigation_and_zorder	OK	1	0	ch=1 nxt=1 prv=1 fst=1 lst=1 top=1,1 inv=0/1400 cmd=0/1443
+q1440.s130_user32.end	INFO	-	-	starts=1
+q1440.s130_gdi.S130-WO-55.gdi_compatdc_default_objects_and_stock	OK	1	0	bm=1x1/1/1 stk=1,1,1,1 typ=7,6,1,2,5
+q1440.s130_gdi.S130-WO-56.gdi_deleteobject_stock_and_getstockobject_bad	OK	1	0	stk=1:2,1:1,1:6 bad=0,0 d0=0 dbl=1,0:0
+q1440.s130_gdi.S130-WO-57.gdi_set_attrs_invalid_and_return_prev	OK	1	0	bm=2,1 col=FFFFFF,1,000000,1 r2=13,7,0 mm=1,0,0 pf=1,2,0 sb=1,4,0
+q1440.s130_gdi.S130-WO-58.gdi_gettextextentpoint32_empty_and_metrics	OK	1	0	tm=1:1:1 s0=1:0:0 sa=1:1:1 neg=0 face=1
+q1440.s130_gdi.S130-WO-59.gdi_lptodp_dptolp_c0_and_anisotropic	OK	1	0	z=1,1 neg=1,1 inv=0 aniso=1:60,60->1:25,10
+q1440.s130_gdi.S130-WO-60.gdi_region_empty_inverted_offset_setrect	OK	1	0	inv=2:5,5,10,10 e1=1 pt=1 rc=1 pte=0 eq=1 off=1,2 sr=1,1
+q1440.s130_gdi.S130-WO-61.gdi_region_combine_diff_xor_and_getbox	OK	1	0	and=2,1 bx0=1:0,0,0,0 or=3 xor=1 diff=1 bad=0
+q1440.s130_gdi.S130-WO-62.gdi_pen_brush_extpen_and_getobject	OK	1	0	p=1,1,bad=1:0 szp=1,1 lp=0:0 szb=1,1 lb=0 hbad=0
+q1440.s130_gdi.S130-WO-63.gdi_font_create_indirect_and_getobject	OK	1	0	hf=1 sz=1 cs=1 cw=1:1,0
+q1440.s130_gdi.S130-WO-64.gdi_dc_savedc_restoredc_bounds_and_state	OK	1	0	s=1,2,3 r=0,0,1,1,0 st=2,030201,1
+q1440.s130_gdi.S130-WO-65.gdi_dib_setdibits_getdibits_null_bits	OK	1	0	gd=1:8x6/1 px=1 oob=1,1
+q1440.s130_gdi.S130-WO-66.gdip_graphics_measure_and_brush_edges	OK	1	0	s=0 sm=0:4 im=2 br=FF445566 px=0,0:FF112233 oob=2,2
+q1440.s130_gdi.S130-WO-67.wic_bitmap_lock_stride_and_format_info	OK	1	0	f=00000000 oob=80070057 ok=00000000:8x6:1 cci=00000000:32/4
+q1440.s130_gdi.S130-WO-68.dwrite_factory_font_family_and_metrics	OK	1	0	f=00000000 fc=00000000:1 ff=00000000:0:FFFFFFFF bad=80070057,80070057,80070057 m=00000000:1:1
+q1440.s130_gdi.end	INFO	-	-	starts=1
+q1440.s130_comnet.S130-WO-69.ole32_cotaskmem_alloc0_realloc_null_and_0	OK	1	0	p0=1 pn16=1 gs=1 pf0=1 pn0=1
+q1440.s130_comnet.S130-WO-70.oleaut_bstr_alloclen_null_and_bytelen	OK	1	0	b10=1:10/20:1 b0=1:0 bn=1 be=1:0 n=0/0 bo=1:2/5
+q1440.s130_comnet.S130-WO-71.oleaut_varbstr_vari4_hex_ws_and_locale	OK	1	0	b=00000000:-42 hex=00000000:16 0x=80020005 ws=00000000:-42 pl=00000000:123 emp=80020005 ov=8002000A bool=00000000:-1,00000000:0
+q1440.s130_comnet.S130-WO-72.shlwapi_path_isdir_exists_backslash_edges	OK	1	0	d=0,0 f=0,0 add=e:1,a:0:C:\a\,as:0:C:\a\ rem=rt:1:C:\,ra:0:C:\a,e:1
+q1440.s130_comnet.S130-WO-73.shlwapi_url_escape_unescape_inplace_edges	OK	1	0	esm=80004003:19 eok=00000000:18:http://a/b%20c%25d uip=00000000:a b/c%ZZ usm=80004003:12
+q1440.s130_comnet.S130-WO-74.ws2_startup_version_negotiation_and_byteorder	OK	1	0	11=0:0101 22=0:0202/0202 99=0:0202 01=0 02=0 20=10092:0000 bo=1
+q1440.s130_comnet.S130-WO-75.ws2_gethostname_undersized_and_null	OK	1	0	a=0:-1/10014,1:-1/10014,m1:-1/10014,ok:0:1 w=0:-1/10014,1:-1/10014,ok:0:1
+q1440.s130_comnet.S130-WO-76.crypt32_acquire_verifyctx_and_genrandom0	OK	1	0	bad=0/80090017 acq=1 r0=0 r16=1 sha=1
+q1440.s130_comnet.S130-WO-77.bcrypt_genrandom_system_preferred_and_0len	OK	1	0	ok=00000000 z=C000000D nofl=C0000008 badfl=C000000D
+q1440.s130_comnet.S130-WO-78.winhttp_open_connect_invalid_args	OK	1	0	chk=1 bad=0/87 ok=1 cnul=0/6 cemp=0/12005 cnh=0/87 cl0=0/6
+q1440.s130_comnet.S130-WO-79.ole32_stg_isstoragefile_nonexist_and_empty	OK	1	0	miss=80030002 z=00000001 txt=00000001 nul=800300FC dir=80030005 stg=00000000
+q1440.s130_comnet.S130-WO-80.shell_commandlinetoargvw_empty_and_quotes	OK	1	0	emp=1:1 ws=1 q=4:[a][b c][d"e][f\g]
+q1440.s130_comnet.S130-WO-81.crt_wcsicmp_strnicmp_swprintf_s_trunc	OK	1	0	w=0,-1 s=0,-1 wn=0 ok=3 tr=-1/34:1 z=-1/22
+q1440.s130_comnet.S130-WO-82.nt_rtl_compare_memory_and_crc32_and_hash	OK	1	0	cm=5,2,0 crc=CBF43926,12345678 h=00000000,00000000:1,00000000:1,b:C000000D
+q1440.s130_comnet.end	INFO	-	-	starts=1

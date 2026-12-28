@@ -1,0 +1,884 @@
+#oracle v2 suite=q1440img ptr=8 groups=2
+q1440.images.p.about.windows	OK	-	-	10.0.26100 bits 64
+q1440.images.p.exe.before_anything	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-17 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [18-18 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [19-19 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [20-21 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [22-23 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [24-25 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [26-26 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [27-43 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [44-44 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [45-46 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [47-63 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [64-64 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [65-67 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [68-68 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [69-69 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [70-70 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [71-71 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [72-72 valid0 count0 prot0 shared1 node0 locked1 large0 prio1 r0 orig1 bad0 hi0]
+q1440.images.p.exe.iat.region	OK	-	-	ret1 err0 at 45000 size 2000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.exe.iat.ws	OK	-	-	st 0 [0-0 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0]
+q1440.images.p.exe.region00	OK	-	-	ret1 err0 at 0 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.exe.region01	OK	-	-	ret1 err0 at 1000 size 19000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.exe.region02	OK	-	-	ret1 err0 at 1A000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.exe.region03	OK	-	-	ret1 err0 at 1B000 size 12000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.exe.region04	OK	-	-	ret1 err0 at 2D000 size 14000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.exe.region05	OK	-	-	ret1 err0 at 41000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.exe.region06	OK	-	-	ret1 err0 at 42000 size 2000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.exe.region07	OK	-	-	ret1 err0 at 44000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.exe.region08	OK	-	-	ret1 err0 at 45000 size 2000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.exe.region09	OK	-	-	ret1 err0 at 47000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.exe.region10	OK	-	-	ret1 err0 at 48000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.exe.regions_end	OK	-	-	at the end of the image
+q1440.images.p.exe.class3	OK	-	-	st 0 ret 48 alloc base aprot 80 type 1000000 size 49000 commit 17000 partition 0 node FFFFFFFF
+q1440.images.p.exe.class6	OK	-	-	st 0 ret 24 image base size 49000 flags 0
+q1440.images.p.exe.class5	OK	-	-	st 0 ret 8 pages 535
+q1440.images.p.exe.class2	OK	-	-	st 0 ret-length 18 max-length 2 device \Device\HarddiskVolume rest \pi\probe_images.exe
+q1440.images.p.exe.GetModuleFileName	OK	-	-	1 err 0 C:\pi\probe_images.exe
+q1440.images.p.exe.GetModuleFileNameEx	OK	-	-	1 err 0 C:\pi\probe_images.exe
+q1440.images.p.exe.GetModuleBaseName	OK	-	-	1 err 0 probe_images.exe
+q1440.images.p.exe.GetModuleInformation	OK	-	-	1 err 0 base+0 size 49000 entry base+1440
+q1440.images.p.exe.GetModuleHandleEx.address	OK	-	-	1 err 0 base+0
+q1440.images.p.exe.RtlPcToFileHeader	OK	-	-	base+0 base+0
+q1440.images.p.exe.RtlImageNtHeader	OK	-	-	base+80
+q1440.images.p.exe.LdrGetDllHandle	OK	-	-	0 base+0
+q1440.images.p.exe.LdrGetDllHandleEx	OK	-	-	0 base+0
+q1440.images.p.exe.FindResource.version	OK	-	-	0
+q1440.images.p.exe.FindResource.err	OK	-	-	1812
+q1440.images.p.exe.ldr	OK	-	-	C:\pi\probe_images.exe | probe_images.exe | max-len 2 2 size 49000 entry base+1440
+q1440.images.p.exe.ldr.flags	OK	-	-	2ACC count -1 tls -1 reason 4 stamp header checksum header original base signing 0 refcount 2 depflags 0 pathopt 0 hotpatch 0
+q1440.images.p.exe.ldr.hash	OK	-	-	of the name links chained ddag 1 loadtime 1
+q1440.images.p.exe.ldr.parent	OK	-	-	0 switchback 1 tree 001 map 111
+q1440.images.p.exe.toolhelp	OK	-	-	place first size 49000 probe_images.exe | C:\pi\probe_images.exe count 65535/65535 id 1
+q1440.images.p.exe.EnumProcessModules	OK	-	-	first
+q1440.images.p.exe.class1	OK	-	-	st 0 [prot1 count0 shared0 node0: 1] [prot4 count0 shared0 node0: 2] [prot1 count1 shared1 node0: 5] [prot3 count1 shared1 node0: 7] [prot5 count1 shared1 node0: 2]
+q1440.images.p.exe.header	OK	-	-	machine 8664 stamp same sizeofimage 49000 headers 400 align 1000/200 chars 22E dllchars 160 subsystem 3 imagebase_in_memory base imagebase_in_file other checksum same
+q1440.images.p.exe.bytes0.headers	OK	-	-	va 0 vs 400 raw 400 differ 0 runs 0 tail: zero 3072, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.exe.bytes1..text	OK	-	-	va 1000 vs 18890 raw 18A00 differ 0 runs 0 tail: zero 1904, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.exe.bytes2..data	OK	-	-	va 1A000 vs 120B0 raw 12200 {1A000+6 -} differ 6 runs 1 tail: zero 3920, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.exe.bytes3..rdata	OK	-	-	va 2D000 vs 13A18 raw 13C00 differ 0 runs 0 tail: zero 1512, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.exe.bytes4..eh_fram	OK	-	-	va 41000 vs 4 raw 200 differ 0 runs 0 tail: zero 4092, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.exe.bytes5..pdata	OK	-	-	va 42000 vs 24C raw 400 differ 0 runs 0 tail: zero 3508, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.exe.bytes6..xdata	OK	-	-	va 43000 vs 1D8 raw 200 differ 0 runs 0 tail: zero 3624, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.exe.bytes7..bss	OK	-	-	va 44000 vs 3C0 raw 0 differ 0 runs 0 tail: zero 3136, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 185
+q1440.images.p.exe.bytes8..idata	OK	-	-	va 45000 vs 121C raw 1400 {45480+1DE iat} {45668+6 iat} {45678+1E iat} {456A0+6 iat} {456B0+6 iat} {456C0+1E iat} differ 617 runs 11 tail: zero 3556, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.exe.bytes9..tls	OK	-	-	va 47000 vs 18 raw 200 differ 0 runs 0 tail: zero 4072, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.exe.bytes10..reloc	OK	-	-	va 48000 vs F8 raw 200 differ 0 runs 0 tail: zero 3848, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.exe.after_reading	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-25 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [26-26 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [27-44 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [45-64 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [65-65 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [66-67 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [68-68 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [69-69 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [70-70 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [71-71 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [72-72 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.section.image.information	OK	-	-	st 0 entry in the module subsystem 3.50002 os 4 chars 160022E machine 4018664 loader 0 size 40C00 checksum 1
+q1440.images.p.exe.section.image	OK	-	-	section 0 map 40000003 size 49000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 185 .idata 617 .tls 0 .reloc 0
+q1440.images.p.exe.section.image.region1	OK	-	-	ret1 err0 at 1000 size 19000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.exe.section.image.ws	OK	-	-	st 0 [0-0 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-2 valid1 count2 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.section.image_again.information	OK	-	-	st 0 entry in the module subsystem 3.50002 os 4 chars 160022E machine 4018664 loader 0 size 40C00 checksum 1
+q1440.images.p.exe.section.image_again	OK	-	-	section 0 map 40000003 size 49000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 185 .idata 617 .tls 0 .reloc 0
+q1440.images.p.exe.section.image_again.region1	OK	-	-	ret1 err0 at 1000 size 19000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.exe.section.image_again.ws	OK	-	-	st 0 [0-0 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-2 valid1 count2 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.section.no_execute.information	OK	-	-	st 0 entry in the module subsystem 3.50002 os 4 chars 160022E machine 4018664 loader 0 size 40C00 checksum 1
+q1440.images.p.exe.section.no_execute	OK	-	-	section 0 map 40000003 size 49000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 185 .idata 617 .tls 0 .reloc 0
+q1440.images.p.exe.section.no_execute.region1	OK	-	-	ret1 err0 at 1000 size 48000 alloc base aprot 2 state 1000 prot 2 type 1000000
+q1440.images.p.exe.section.no_execute.ws	OK	-	-	st 0 [0-2 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.section.flat	OK	-	-	same as ReadFile 1 beyond the end zero 1 region 41000 file 40C00 aprot 2 type 40000
+q1440.images.p.exe.process.class27	OK	-	-	st 0 ret-length 18 max-length 2 \Device\HarddiskVolume3\pi\probe_images.exe
+q1440.images.p.exe.process.class43	OK	-	-	st 0 ret-length 18 max-length 2 C:\pi\probe_images.exe
+q1440.images.p.exe.process.class37	OK	-	-	st 0 ret 64 entry base+1440 zerobits 0 stack 200000/1000 subsystem 3.50002 os 4 chars 160022E machine/flags 4018664 loader 0 size 40C00 checksum 1
+q1440.images.p.exe.process.QueryFullProcessImageName0	OK	-	-	C:\pi\probe_images.exe
+q1440.images.p.exe.process.QueryFullProcessImageName1	OK	-	-	\Device\HarddiskVolume3\pi\probe_images.exe
+q1440.images.p.exe.process.GetProcessImageFileName	OK	-	-	\Device\HarddiskVolume3\pi\probe_images.exe
+q1440.images.p.exe.process.peb	OK	-	-	C:\pi\probe_images.exe image base
+q1440.images.p.exe.untouched.code	OK	-	-	st 0 [0-11 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.untouched.rdata	OK	-	-	st 0 [0-11 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.untouched.data	OK	-	-	st 0 [0-11 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.code_rwx.0_untouched.region	OK	-	-	ret1 err0 at 4000 size 16000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.exe.code_rwx.0_untouched.ws	OK	-	-	st 0 [0-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.code_rwx.1_read.region	OK	-	-	ret1 err0 at 4000 size 16000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.exe.code_rwx.1_read.ws	OK	-	-	st 0 [0-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.code_rwx.protect	OK	-	-	1 old 20
+q1440.images.p.exe.code_rwx.2_protected.region	OK	-	-	ret1 err0 at 4000 size 1000 alloc base aprot 80 state 1000 prot 80 type 1000000
+q1440.images.p.exe.code_rwx.2_protected.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count1 prot80 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.code_rwx.3_same_byte_written.region	OK	-	-	ret1 err0 at 4000 size 1000 alloc base aprot 80 state 1000 prot 40 type 1000000
+q1440.images.p.exe.code_rwx.3_same_byte_written.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot40 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.code_rwx.back	OK	-	-	1 old 40
+q1440.images.p.exe.code_rwx.4_protected_back.region	OK	-	-	ret1 err0 at 4000 size 16000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.exe.code_rwx.4_protected_back.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot20 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.code_wcx.0_untouched.region	OK	-	-	ret1 err0 at 7000 size 13000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.exe.code_wcx.0_untouched.ws	OK	-	-	st 0 [0-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.code_wcx.1_read.region	OK	-	-	ret1 err0 at 7000 size 13000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.exe.code_wcx.1_read.ws	OK	-	-	st 0 [0-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.code_wcx.protect	OK	-	-	1 old 20
+q1440.images.p.exe.code_wcx.2_protected.region	OK	-	-	ret1 err0 at 7000 size 1000 alloc base aprot 80 state 1000 prot 80 type 1000000
+q1440.images.p.exe.code_wcx.2_protected.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count1 prot80 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.code_wcx.3_same_byte_written.region	OK	-	-	ret1 err0 at 7000 size 1000 alloc base aprot 80 state 1000 prot 40 type 1000000
+q1440.images.p.exe.code_wcx.3_same_byte_written.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot40 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.code_wcx.back	OK	-	-	1 old 40
+q1440.images.p.exe.code_wcx.4_protected_back.region	OK	-	-	ret1 err0 at 7000 size 13000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.exe.code_wcx.4_protected_back.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot20 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.rdata_rw.0_untouched.region	OK	-	-	ret1 err0 at 32000 size F000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.exe.rdata_rw.0_untouched.ws	OK	-	-	st 0 [0-2 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.rdata_rw.1_read.region	OK	-	-	ret1 err0 at 32000 size F000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.exe.rdata_rw.1_read.ws	OK	-	-	st 0 [0-2 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.rdata_rw.protect	OK	-	-	1 old 2
+q1440.images.p.exe.rdata_rw.2_protected.region	OK	-	-	ret1 err0 at 32000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.exe.rdata_rw.2_protected.ws	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-2 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.rdata_rw.3_same_byte_written.region	OK	-	-	ret1 err0 at 32000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.exe.rdata_rw.3_same_byte_written.ws	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.rdata_rw.back	OK	-	-	1 old 4
+q1440.images.p.exe.rdata_rw.4_protected_back.region	OK	-	-	ret1 err0 at 32000 size F000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.exe.rdata_rw.4_protected_back.ws	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.data.0_untouched.region	OK	-	-	ret1 err0 at 1E000 size F000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.exe.data.0_untouched.ws	OK	-	-	st 0 [0-2 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.data.1_read.region	OK	-	-	ret1 err0 at 1E000 size F000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.exe.data.1_read.ws	OK	-	-	st 0 [0-2 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.data.2_same_byte_written.region	OK	-	-	ret1 err0 at 1E000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.exe.data.2_same_byte_written.ws	OK	-	-	st 0 [0-0 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.code_wpm.result	OK	-	-	1 err 0 bytes 1
+q1440.images.p.exe.code_wpm.after.region	OK	-	-	ret1 err0 at A000 size 10000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.exe.code_wpm.after.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot20 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.noaccess	OK	-	-	1 old 20 prot 1
+q1440.images.p.exe.noaccess.back	OK	-	-	1 old 1
+q1440.images.p.exe.noaccess.ws	OK	-	-	st 0 [0-0 valid0 count0 prot0 shared1 node0 locked1 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.exe.region00#2	OK	-	-	ret1 err0 at 0 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.exe.region01#2	OK	-	-	ret1 err0 at 1000 size 19000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.exe.region02#2	OK	-	-	ret1 err0 at 1A000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.exe.region03#2	OK	-	-	ret1 err0 at 1B000 size 3000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.exe.region04#2	OK	-	-	ret1 err0 at 1E000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.exe.region05#2	OK	-	-	ret1 err0 at 1F000 size E000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.exe.region06#2	OK	-	-	ret1 err0 at 2D000 size 14000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.exe.region07#2	OK	-	-	ret1 err0 at 41000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.exe.region08#2	OK	-	-	ret1 err0 at 42000 size 2000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.exe.region09#2	OK	-	-	ret1 err0 at 44000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.exe.region10#2	OK	-	-	ret1 err0 at 45000 size 2000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.exe.region11	OK	-	-	ret1 err0 at 47000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.exe.region12	OK	-	-	ret1 err0 at 48000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.exe.regions_end#2	OK	-	-	at the end of the image
+q1440.images.p.exe.open.0	OK	-	-	share 0..7: 0 0 0 0 0 0 0 0
+q1440.images.p.exe.open.read_attributes	OK	-	-	share 0..7: 0 0 0 0 0 0 0 0
+q1440.images.p.exe.open.read	OK	-	-	share 0..7: 0 0 0 0 0 0 0 0
+q1440.images.p.exe.open.execute	OK	-	-	share 0..7: 0 0 0 0 0 0 0 0
+q1440.images.p.exe.open.write	OK	-	-	share 0..7: 32 32 32 32 32 32 32 32
+q1440.images.p.exe.open.append	OK	-	-	share 0..7: 0 0 0 0 0 0 0 0
+q1440.images.p.exe.open.write_attributes	OK	-	-	share 0..7: 0 0 0 0 0 0 0 0
+q1440.images.p.exe.open.delete	OK	-	-	share 0..7: 0 0 0 0 0 0 0 0
+q1440.images.p.exe.open.all	OK	-	-	share 0..7: 32 32 32 32 32 32 32 32
+q1440.images.p.exe.file.class4	OK	-	-	st 0 length 40
+q1440.images.p.exe.file.class5	OK	-	-	st 0 length 24
+q1440.images.p.exe.file.class6	OK	-	-	st 0 length 8
+q1440.images.p.exe.file.class7	OK	-	-	st 0 length 4
+q1440.images.p.exe.file.class8	OK	-	-	st 0 length 4
+q1440.images.p.exe.file.class9	OK	-	-	st 0 length 44
+q1440.images.p.exe.file.class14	OK	-	-	st 0 length 8
+q1440.images.p.exe.file.class16	OK	-	-	st 0 length 4
+q1440.images.p.exe.file.class17	OK	-	-	st 0 length 4
+q1440.images.p.exe.file.class18	OK	-	-	st 0 length 140
+q1440.images.p.exe.file.class22	OK	-	-	st 0 length 38
+q1440.images.p.exe.file.class28	OK	-	-	st 0 length 16
+q1440.images.p.exe.file.class34	OK	-	-	st 0 length 56
+q1440.images.p.exe.file.class35	OK	-	-	st 0 length 8
+q1440.images.p.exe.file.class48	OK	-	-	st 0 length 44
+q1440.images.p.exe.file.class55	OK	-	-	st C000000D length -1
+q1440.images.p.exe.file.class59	OK	-	-	st 0 length 24
+q1440.images.p.exe.file.class68	OK	-	-	st 0 length 72
+q1440.images.p.exe.file.class70	OK	-	-	st 0 length 96
+q1440.images.p.exe.file.class71	OK	-	-	st 0 length 4
+q1440.images.p.exe.file.class77	OK	-	-	st 0 length 104
+q1440.images.p.exe.file.class78	OK	-	-	st C0000003 length -1
+q1440.images.p.exe.file.standard	OK	-	-	end size alloc>=end 1 multiple of 4096 1 links 1 pending 0 dir 0
+q1440.images.p.exe.file.attributes	OK	-	-	handle 20 path 20 find 20
+q1440.images.p.exe.file.agree	OK	-	-	write time handle=path 1 =find 1 creation 1 1 access 1 size 1 1 creation<=write 1 compressed size index 1 volume 1
+q1440.images.p.exe.file.id	OK	-	-	1 err 0 low 8 bytes = index 1 high 8 bytes zero 1 serial low = volume 1
+q1440.images.p.exe.file.final0	OK	-	-	err 0 \\?\C:\pi\probe_images.exe
+q1440.images.p.exe.file.final1	OK	-	-	err 0 \\?\Volume{...}
+q1440.images.p.exe.file.final2	OK	-	-	err 0 \Device\HarddiskVolume3\pi\probe_images.exe
+q1440.images.p.exe.file.final4	OK	-	-	err 0 \pi\probe_images.exe
+q1440.images.p.exe.file.final_opened	OK	-	-	\\?\C:\pi\probe_images.exe
+q1440.images.p.exe.nobuf.alignment	OK	-	-	3 sector 512 physical 4096
+q1440.images.p.exe.nobuf.512	OK	-	-	1 err 0 read 512 same 1
+q1440.images.p.exe.nobuf.4096	OK	-	-	1 err 0 read 4096 same 1
+q1440.images.p.exe.nobuf.100_bytes	OK	-	-	0 err 87 read 0 same 0
+q1440.images.p.exe.nobuf.buffer+1	OK	-	-	0 err 87 read 0 same 0
+q1440.images.p.exe.nobuf.buffer+2	OK	-	-	0 err 87 read 0 same 0
+q1440.images.p.exe.nobuf.buffer+16	OK	-	-	1 err 0 read 512 same 1
+q1440.images.p.exe.nobuf.at_100	OK	-	-	0 err 87 read 77 same 0
+q1440.images.p.exe.nobuf.at_512	OK	-	-	1 err 0 read 512 same 1
+q1440.images.p.exe.nobuf.over_the_end	OK	-	-	1 err 0 read-rest 0 same 1
+q1440.images.p.exe.nobuf.after_the_end	OK	-	-	1 err 0 read 0
+q1440.images.p.exe.overlapped.start	OK	-	-	first started result err 0 bytes 8192 status 0 event 0
+q1440.images.p.exe.overlapped.over_the_end	OK	-	-	first started result err 0 bytes rest+0 status 0 event 0
+q1440.images.p.exe.overlapped.at_the_end	OK	-	-	first started result err 38 bytes 0 status C0000011 event 0
+q1440.images.p.exe.overlapped.far_beyond	OK	-	-	first started result err 38 bytes 0 status C0000011 event 0
+q1440.images.p.exe.overlapped_nobuf.start	OK	-	-	first started result err 0 bytes 8192 status 0 event 0
+q1440.images.p.exe.overlapped_nobuf.over_the_end	OK	-	-	first started result err 0 bytes rest+0 status 0 event 0
+q1440.images.p.exe.overlapped_nobuf.at_the_end	OK	-	-	first started result err 38 bytes 0 status C0000011 event 0
+q1440.images.p.exe.overlapped_nobuf.far_beyond	OK	-	-	first started result err 38 bytes 0 status C0000011 event 0
+q1440.images.p.exe.form.device	OK	-	-	\Device\HarddiskVolume
+q1440.images.p.exe.form.plain	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.upper	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.lower	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.slashes	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.\\?\	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.\\.\	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.\??\	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.\\?\GLOBALROOT\Device	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.\\?\GLOBALROOT\??\	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.\\.\GLOBALROOT\Device	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.\\?\ upper	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.\\?\ slashes	OK	-	-	err 2 same file 0 attributes -1
+q1440.images.p.exe.form.dot at the end	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.blank at the end	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.\\?\ dot at the end	OK	-	-	err 2 same file 0 attributes -1
+q1440.images.p.exe.form.::$DATA	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.\.\ inside	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.//?/	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.drive:relative	OK	-	-	err 0 same file 1 attributes 32
+q1440.images.p.exe.form.nt0.exact	OK	-	-	st 0
+q1440.images.p.exe.form.nt0.caseless	OK	-	-	st 0
+q1440.images.p.exe.form.nt1.exact	OK	-	-	st 0
+q1440.images.p.exe.form.nt1.caseless	OK	-	-	st 0
+q1440.images.p.exe.form.nt2.exact	OK	-	-	st 0
+q1440.images.p.exe.form.nt2.caseless	OK	-	-	st 0
+q1440.images.p.about.place_taken	OK	-	-	1
+q1440.images.p.pi_moved.dll.before_anything	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-17 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [18-19 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [20-20 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [21-37 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [38-38 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [39-39 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [40-55 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [56-56 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [57-59 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [60-60 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [61-61 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [62-62 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [63-63 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [64-64 valid0 count0 prot0 shared1 node0 locked1 large0 prio1 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.iat.region	OK	-	-	ret1 err0 at 3E000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_moved.dll.iat.ws	OK	-	-	st 0 [0-0 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0]
+q1440.images.p.pi_moved.dll.region00	OK	-	-	ret1 err0 at 0 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_moved.dll.region01	OK	-	-	ret1 err0 at 1000 size 13000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_moved.dll.region02	OK	-	-	ret1 err0 at 14000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_moved.dll.region03	OK	-	-	ret1 err0 at 15000 size 11000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_moved.dll.region04	OK	-	-	ret1 err0 at 26000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_moved.dll.region05	OK	-	-	ret1 err0 at 27000 size 12000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_moved.dll.region06	OK	-	-	ret1 err0 at 39000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_moved.dll.region07	OK	-	-	ret1 err0 at 3A000 size 2000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_moved.dll.region08	OK	-	-	ret1 err0 at 3C000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_moved.dll.region09	OK	-	-	ret1 err0 at 3D000 size 2000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_moved.dll.region10	OK	-	-	ret1 err0 at 3F000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_moved.dll.region11	OK	-	-	ret1 err0 at 40000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_moved.dll.regions_end	OK	-	-	at the end of the image
+q1440.images.p.pi_moved.dll.class3	OK	-	-	st 0 ret 48 alloc base aprot 80 type 1000000 size 41000 commit 17000 partition 0 node FFFFFFFF
+q1440.images.p.pi_moved.dll.class6	OK	-	-	st 0 ret 24 image base size 41000 flags 0
+q1440.images.p.pi_moved.dll.class5	OK	-	-	st 0 ret 8 pages 535
+q1440.images.p.pi_moved.dll.class2	OK	-	-	st 0 ret-length 18 max-length 2 device \Device\HarddiskVolume rest \pi\pi_moved.dll
+q1440.images.p.pi_moved.dll.GetModuleFileName	OK	-	-	1 err 0 C:\pi\pi_moved.dll
+q1440.images.p.pi_moved.dll.GetModuleFileNameEx	OK	-	-	1 err 0 C:\pi\pi_moved.dll
+q1440.images.p.pi_moved.dll.GetModuleBaseName	OK	-	-	1 err 0 pi_moved.dll
+q1440.images.p.pi_moved.dll.GetModuleInformation	OK	-	-	1 err 0 base+0 size 41000 entry base+11F0
+q1440.images.p.pi_moved.dll.GetModuleHandleEx.address	OK	-	-	1 err 0 base+0
+q1440.images.p.pi_moved.dll.RtlPcToFileHeader	OK	-	-	base+0 base+0
+q1440.images.p.pi_moved.dll.RtlImageNtHeader	OK	-	-	base+80
+q1440.images.p.pi_moved.dll.LdrGetDllHandle	OK	-	-	0 base+0
+q1440.images.p.pi_moved.dll.LdrGetDllHandleEx	OK	-	-	0 base+0
+q1440.images.p.pi_moved.dll.FindResource.version	OK	-	-	0
+q1440.images.p.pi_moved.dll.FindResource.err	OK	-	-	1812
+q1440.images.p.pi_moved.dll.ldr	OK	-	-	C:\pi\pi_moved.dll | pi_moved.dll | max-len 2 2 size 41000 entry base+11F0
+q1440.images.p.pi_moved.dll.ldr.flags	OK	-	-	822CC count 6 tls -1 reason 4 stamp header checksum header original base signing 0 refcount 1 depflags 0 pathopt 0 hotpatch 0
+q1440.images.p.pi_moved.dll.ldr.hash	OK	-	-	of the name links chained ddag 1 loadtime 1
+q1440.images.p.pi_moved.dll.ldr.parent	OK	-	-	0 switchback 1 tree 001 map 001
+q1440.images.p.pi_moved.dll.toolhelp	OK	-	-	place later size 41000 pi_moved.dll | C:\pi\pi_moved.dll count 1/1 id 1
+q1440.images.p.pi_moved.dll.EnumProcessModules	OK	-	-	later
+q1440.images.p.pi_moved.dll.class1	OK	-	-	st 0 [prot1 count0 shared0 node0: 1] [prot4 count0 shared0 node0: 3] [prot1 count1 shared1 node0: 3] [prot3 count1 shared1 node0: 3] [prot5 count1 shared1 node0: 1]
+q1440.images.p.pi_moved.dll.header	OK	-	-	machine 8664 stamp same sizeofimage 41000 headers 400 align 1000/200 chars 222E dllchars 160 subsystem 3 imagebase_in_memory base imagebase_in_file other checksum same
+q1440.images.p.pi_moved.dll.bytes0.headers	OK	-	-	va 0 vs 400 raw 400 differ 0 runs 0 tail: zero 3072, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_moved.dll.bytes1..text	OK	-	-	va 1000 vs 12FB0 raw 13000 differ 0 runs 0 tail: zero 80, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_moved.dll.bytes2..data	OK	-	-	va 14000 vs 12050 raw 12200 {14010+6 -} differ 6 runs 1 tail: zero 4016, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_moved.dll.bytes3..rdata	OK	-	-	va 27000 vs 115C8 raw 11600 differ 0 runs 0 tail: zero 2616, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_moved.dll.bytes4..eh_fram	OK	-	-	va 39000 vs 4 raw 200 differ 0 runs 0 tail: zero 4092, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_moved.dll.bytes5..pdata	OK	-	-	va 3A000 vs 1A4 raw 200 differ 0 runs 0 tail: zero 3676, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_moved.dll.bytes6..xdata	OK	-	-	va 3B000 vs 120 raw 200 differ 0 runs 0 tail: zero 3808, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_moved.dll.bytes7..bss	OK	-	-	va 3C000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 47
+q1440.images.p.pi_moved.dll.bytes8..edata	OK	-	-	va 3D000 vs 46 raw 200 differ 0 runs 0 tail: zero 4026, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_moved.dll.bytes9..idata	OK	-	-	va 3E000 vs 590 raw 600 {3E198+66 iat} {3E208+E iat} {3E220+6 iat} {3E230+36 iat} {3E270+E iat} {3E288+E iat} differ 162 runs 6 tail: zero 2672, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_moved.dll.bytes10..tls	OK	-	-	va 3F000 vs 18 raw 200 differ 0 runs 0 tail: zero 4072, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_moved.dll.bytes11..reloc	OK	-	-	va 40000 vs 54 raw 200 differ 0 runs 0 tail: zero 4012, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_moved.dll.after_reading	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-19 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [20-20 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [21-37 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [38-38 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [39-56 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [57-57 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [58-59 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [60-60 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [61-61 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [62-62 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [63-63 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [64-64 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.section.image.information	OK	-	-	st 0 entry in the module subsystem 3.50002 os 4 chars 160222E machine 4018664 loader 0 size 37E00 checksum 1
+q1440.images.p.pi_moved.dll.section.image	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+q1440.images.p.pi_moved.dll.section.image.region1	OK	-	-	ret1 err0 at 1000 size 13000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_moved.dll.section.image.ws	OK	-	-	st 0 [0-0 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-2 valid1 count2 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.section.image_again.information	OK	-	-	st 0 entry in the module subsystem 3.50002 os 4 chars 160222E machine 4018664 loader 0 size 37E00 checksum 1
+q1440.images.p.pi_moved.dll.section.image_again	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+q1440.images.p.pi_moved.dll.section.image_again.region1	OK	-	-	ret1 err0 at 1000 size 13000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_moved.dll.section.image_again.ws	OK	-	-	st 0 [0-0 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-2 valid1 count2 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.section.no_execute.information	OK	-	-	st 0 entry in the module subsystem 3.50002 os 4 chars 160222E machine 4018664 loader 0 size 37E00 checksum 1
+q1440.images.p.pi_moved.dll.section.no_execute	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+q1440.images.p.pi_moved.dll.section.no_execute.region1	OK	-	-	ret1 err0 at 1000 size 40000 alloc base aprot 2 state 1000 prot 2 type 1000000
+q1440.images.p.pi_moved.dll.section.no_execute.ws	OK	-	-	st 0 [0-2 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.section.flat	OK	-	-	same as ReadFile 1 beyond the end zero 1 region 38000 file 37E00 aprot 2 type 40000
+q1440.images.p.pi_moved.dll.untouched.code	OK	-	-	st 0 [0-11 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.untouched.rdata	OK	-	-	st 0 [0-11 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.untouched.data	OK	-	-	st 0 [0-11 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.code_rwx.0_untouched.region	OK	-	-	ret1 err0 at 4000 size 10000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_moved.dll.code_rwx.0_untouched.ws	OK	-	-	st 0 [0-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.code_rwx.1_read.region	OK	-	-	ret1 err0 at 4000 size 10000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_moved.dll.code_rwx.1_read.ws	OK	-	-	st 0 [0-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.code_rwx.protect	OK	-	-	1 old 20
+q1440.images.p.pi_moved.dll.code_rwx.2_protected.region	OK	-	-	ret1 err0 at 4000 size 1000 alloc base aprot 80 state 1000 prot 80 type 1000000
+q1440.images.p.pi_moved.dll.code_rwx.2_protected.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count1 prot80 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.code_rwx.3_same_byte_written.region	OK	-	-	ret1 err0 at 4000 size 1000 alloc base aprot 80 state 1000 prot 40 type 1000000
+q1440.images.p.pi_moved.dll.code_rwx.3_same_byte_written.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot40 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.code_rwx.back	OK	-	-	1 old 40
+q1440.images.p.pi_moved.dll.code_rwx.4_protected_back.region	OK	-	-	ret1 err0 at 4000 size 10000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_moved.dll.code_rwx.4_protected_back.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot20 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.code_wcx.0_untouched.region	OK	-	-	ret1 err0 at 7000 size D000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_moved.dll.code_wcx.0_untouched.ws	OK	-	-	st 0 [0-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.code_wcx.1_read.region	OK	-	-	ret1 err0 at 7000 size D000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_moved.dll.code_wcx.1_read.ws	OK	-	-	st 0 [0-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.code_wcx.protect	OK	-	-	1 old 20
+q1440.images.p.pi_moved.dll.code_wcx.2_protected.region	OK	-	-	ret1 err0 at 7000 size 1000 alloc base aprot 80 state 1000 prot 80 type 1000000
+q1440.images.p.pi_moved.dll.code_wcx.2_protected.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count1 prot80 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.code_wcx.3_same_byte_written.region	OK	-	-	ret1 err0 at 7000 size 1000 alloc base aprot 80 state 1000 prot 40 type 1000000
+q1440.images.p.pi_moved.dll.code_wcx.3_same_byte_written.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot40 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.code_wcx.back	OK	-	-	1 old 40
+q1440.images.p.pi_moved.dll.code_wcx.4_protected_back.region	OK	-	-	ret1 err0 at 7000 size D000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_moved.dll.code_wcx.4_protected_back.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot20 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.rdata_rw.0_untouched.region	OK	-	-	ret1 err0 at 2A000 size F000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_moved.dll.rdata_rw.0_untouched.ws	OK	-	-	st 0 [0-2 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.rdata_rw.1_read.region	OK	-	-	ret1 err0 at 2A000 size F000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_moved.dll.rdata_rw.1_read.ws	OK	-	-	st 0 [0-2 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.rdata_rw.protect	OK	-	-	1 old 2
+q1440.images.p.pi_moved.dll.rdata_rw.2_protected.region	OK	-	-	ret1 err0 at 2A000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_moved.dll.rdata_rw.2_protected.ws	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-2 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.rdata_rw.3_same_byte_written.region	OK	-	-	ret1 err0 at 2A000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_moved.dll.rdata_rw.3_same_byte_written.ws	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.rdata_rw.back	OK	-	-	1 old 4
+q1440.images.p.pi_moved.dll.rdata_rw.4_protected_back.region	OK	-	-	ret1 err0 at 2A000 size F000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_moved.dll.rdata_rw.4_protected_back.ws	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.data.0_untouched.region	OK	-	-	ret1 err0 at 18000 size E000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_moved.dll.data.0_untouched.ws	OK	-	-	st 0 [0-2 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.data.1_read.region	OK	-	-	ret1 err0 at 18000 size E000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_moved.dll.data.1_read.ws	OK	-	-	st 0 [0-2 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.data.2_same_byte_written.region	OK	-	-	ret1 err0 at 18000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_moved.dll.data.2_same_byte_written.ws	OK	-	-	st 0 [0-0 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.code_wpm.result	OK	-	-	1 err 0 bytes 1
+q1440.images.p.pi_moved.dll.code_wpm.after.region	OK	-	-	ret1 err0 at A000 size A000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_moved.dll.code_wpm.after.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot20 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.noaccess	OK	-	-	1 old 20 prot 1
+q1440.images.p.pi_moved.dll.noaccess.back	OK	-	-	1 old 1
+q1440.images.p.pi_moved.dll.noaccess.ws	OK	-	-	st 0 [0-0 valid0 count0 prot0 shared1 node0 locked1 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_moved.dll.region00#2	OK	-	-	ret1 err0 at 0 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_moved.dll.region01#2	OK	-	-	ret1 err0 at 1000 size 13000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_moved.dll.region02#2	OK	-	-	ret1 err0 at 14000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_moved.dll.region03#2	OK	-	-	ret1 err0 at 15000 size 3000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_moved.dll.region04#2	OK	-	-	ret1 err0 at 18000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_moved.dll.region05#2	OK	-	-	ret1 err0 at 19000 size D000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_moved.dll.region06#2	OK	-	-	ret1 err0 at 26000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_moved.dll.region07#2	OK	-	-	ret1 err0 at 27000 size 12000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_moved.dll.region08#2	OK	-	-	ret1 err0 at 39000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_moved.dll.region09#2	OK	-	-	ret1 err0 at 3A000 size 2000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_moved.dll.region10#2	OK	-	-	ret1 err0 at 3C000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_moved.dll.region11#2	OK	-	-	ret1 err0 at 3D000 size 2000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_moved.dll.region12	OK	-	-	ret1 err0 at 3F000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_moved.dll.region13	OK	-	-	ret1 err0 at 40000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_moved.dll.regions_end#2	OK	-	-	at the end of the image
+q1440.images.p.pi_moved.dll.open.0	OK	-	-	share 0..7: 0 0 0 0 0 0 0 0
+q1440.images.p.pi_moved.dll.open.read_attributes	OK	-	-	share 0..7: 0 0 0 0 0 0 0 0
+q1440.images.p.pi_moved.dll.open.read	OK	-	-	share 0..7: 0 0 0 0 0 0 0 0
+q1440.images.p.pi_moved.dll.open.execute	OK	-	-	share 0..7: 0 0 0 0 0 0 0 0
+q1440.images.p.pi_moved.dll.open.write	OK	-	-	share 0..7: 32 32 32 32 32 32 32 32
+q1440.images.p.pi_moved.dll.open.append	OK	-	-	share 0..7: 0 0 0 0 0 0 0 0
+q1440.images.p.pi_moved.dll.open.write_attributes	OK	-	-	share 0..7: 0 0 0 0 0 0 0 0
+q1440.images.p.pi_moved.dll.open.delete	OK	-	-	share 0..7: 0 0 0 0 0 0 0 0
+q1440.images.p.pi_moved.dll.open.all	OK	-	-	share 0..7: 32 32 32 32 32 32 32 32
+q1440.images.p.pi_fixed.dll.before_anything	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-17 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [18-19 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [20-20 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [21-37 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [38-38 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [39-39 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [40-55 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [56-56 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [57-59 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [60-60 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [61-61 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [62-62 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [63-63 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [64-64 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.iat.region	OK	-	-	ret1 err0 at 3E000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_fixed.dll.iat.ws	OK	-	-	st 0 [0-0 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0]
+q1440.images.p.pi_fixed.dll.region00	OK	-	-	ret1 err0 at 0 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_fixed.dll.region01	OK	-	-	ret1 err0 at 1000 size 13000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_fixed.dll.region02	OK	-	-	ret1 err0 at 14000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_fixed.dll.region03	OK	-	-	ret1 err0 at 15000 size 11000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_fixed.dll.region04	OK	-	-	ret1 err0 at 26000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_fixed.dll.region05	OK	-	-	ret1 err0 at 27000 size 12000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_fixed.dll.region06	OK	-	-	ret1 err0 at 39000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_fixed.dll.region07	OK	-	-	ret1 err0 at 3A000 size 2000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_fixed.dll.region08	OK	-	-	ret1 err0 at 3C000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_fixed.dll.region09	OK	-	-	ret1 err0 at 3D000 size 2000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_fixed.dll.region10	OK	-	-	ret1 err0 at 3F000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_fixed.dll.region11	OK	-	-	ret1 err0 at 40000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_fixed.dll.regions_end	OK	-	-	at the end of the image
+q1440.images.p.pi_fixed.dll.class3	OK	-	-	st 0 ret 48 alloc base aprot 80 type 1000000 size 41000 commit 17000 partition 0 node FFFFFFFF
+q1440.images.p.pi_fixed.dll.class6	OK	-	-	st 0 ret 24 image base size 41000 flags 0
+q1440.images.p.pi_fixed.dll.class5	OK	-	-	st 0 ret 8 pages 535
+q1440.images.p.pi_fixed.dll.class2	OK	-	-	st 0 ret-length 18 max-length 2 device \Device\HarddiskVolume rest \pi\pi_fixed.dll
+q1440.images.p.pi_fixed.dll.GetModuleFileName	OK	-	-	1 err 0 C:\pi\pi_fixed.dll
+q1440.images.p.pi_fixed.dll.GetModuleFileNameEx	OK	-	-	1 err 0 C:\pi\pi_fixed.dll
+q1440.images.p.pi_fixed.dll.GetModuleBaseName	OK	-	-	1 err 0 pi_fixed.dll
+q1440.images.p.pi_fixed.dll.GetModuleInformation	OK	-	-	1 err 0 base+0 size 41000 entry base+11F0
+q1440.images.p.pi_fixed.dll.GetModuleHandleEx.address	OK	-	-	1 err 0 base+0
+q1440.images.p.pi_fixed.dll.RtlPcToFileHeader	OK	-	-	base+0 base+0
+q1440.images.p.pi_fixed.dll.RtlImageNtHeader	OK	-	-	base+80
+q1440.images.p.pi_fixed.dll.LdrGetDllHandle	OK	-	-	0 base+0
+q1440.images.p.pi_fixed.dll.LdrGetDllHandleEx	OK	-	-	0 base+0
+q1440.images.p.pi_fixed.dll.FindResource.version	OK	-	-	0
+q1440.images.p.pi_fixed.dll.FindResource.err	OK	-	-	1812
+q1440.images.p.pi_fixed.dll.ldr	OK	-	-	C:\pi\pi_fixed.dll | pi_fixed.dll | max-len 2 2 size 41000 entry base+11F0
+q1440.images.p.pi_fixed.dll.ldr.flags	OK	-	-	822CC count 6 tls -1 reason 4 stamp header checksum header original base signing 0 refcount 1 depflags 0 pathopt 0 hotpatch 0
+q1440.images.p.pi_fixed.dll.ldr.hash	OK	-	-	of the name links chained ddag 1 loadtime 1
+q1440.images.p.pi_fixed.dll.ldr.parent	OK	-	-	0 switchback 1 tree 001 map 111
+q1440.images.p.pi_fixed.dll.toolhelp	OK	-	-	place later size 41000 pi_fixed.dll | C:\pi\pi_fixed.dll count 1/1 id 1
+q1440.images.p.pi_fixed.dll.EnumProcessModules	OK	-	-	later
+q1440.images.p.pi_fixed.dll.class1	OK	-	-	st 0 [prot1 count0 shared0 node0: 1] [prot4 count0 shared0 node0: 3] [prot1 count1 shared1 node0: 3] [prot3 count1 shared1 node0: 3] [prot5 count1 shared1 node0: 1]
+q1440.images.p.pi_fixed.dll.header	OK	-	-	machine 8664 stamp same sizeofimage 41000 headers 400 align 1000/200 chars 222E dllchars 100 subsystem 3 imagebase_in_memory base imagebase_in_file base checksum same
+q1440.images.p.pi_fixed.dll.bytes0.headers	OK	-	-	va 0 vs 400 raw 400 differ 0 runs 0 tail: zero 3072, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_fixed.dll.bytes1..text	OK	-	-	va 1000 vs 12FB0 raw 13000 differ 0 runs 0 tail: zero 80, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_fixed.dll.bytes2..data	OK	-	-	va 14000 vs 12050 raw 12200 {14010+5 -} differ 4 runs 1 tail: zero 4016, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_fixed.dll.bytes3..rdata	OK	-	-	va 27000 vs 115C8 raw 11600 differ 0 runs 0 tail: zero 2616, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_fixed.dll.bytes4..eh_fram	OK	-	-	va 39000 vs 4 raw 200 differ 0 runs 0 tail: zero 4092, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_fixed.dll.bytes5..pdata	OK	-	-	va 3A000 vs 1A4 raw 200 differ 0 runs 0 tail: zero 3676, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_fixed.dll.bytes6..xdata	OK	-	-	va 3B000 vs 120 raw 200 differ 0 runs 0 tail: zero 3808, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_fixed.dll.bytes7..bss	OK	-	-	va 3C000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 47
+q1440.images.p.pi_fixed.dll.bytes8..edata	OK	-	-	va 3D000 vs 46 raw 200 differ 0 runs 0 tail: zero 4026, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_fixed.dll.bytes9..idata	OK	-	-	va 3E000 vs 590 raw 600 {3E198+66 iat} {3E208+E iat} {3E220+6 iat} {3E230+36 iat} {3E270+E iat} {3E288+E iat} differ 162 runs 6 tail: zero 2672, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_fixed.dll.bytes10..tls	OK	-	-	va 3F000 vs 18 raw 200 differ 0 runs 0 tail: zero 4072, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_fixed.dll.bytes11..reloc	OK	-	-	va 40000 vs 54 raw 200 differ 0 runs 0 tail: zero 4012, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_fixed.dll.after_reading	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-19 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [20-20 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [21-37 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [38-38 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [39-56 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [57-57 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [58-59 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [60-60 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [61-61 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [62-62 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [63-63 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [64-64 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.section.image.information	OK	-	-	st 0 entry in the module subsystem 3.50002 os 4 chars 100222E machine 18664 loader 0 size 37E00 checksum 1
+q1440.images.p.pi_fixed.dll.section.image	OK	-	-	section 0 map 40000003 size 41000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 4 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+q1440.images.p.pi_fixed.dll.section.image.region1	OK	-	-	ret1 err0 at 1000 size 13000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_fixed.dll.section.image.ws	OK	-	-	st 0 [0-0 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-2 valid1 count2 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.section.image_again.information	OK	-	-	st 0 entry in the module subsystem 3.50002 os 4 chars 100222E machine 18664 loader 0 size 37E00 checksum 1
+q1440.images.p.pi_fixed.dll.section.image_again	OK	-	-	section 0 map 40000003 size 41000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 4 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+q1440.images.p.pi_fixed.dll.section.image_again.region1	OK	-	-	ret1 err0 at 1000 size 13000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_fixed.dll.section.image_again.ws	OK	-	-	st 0 [0-0 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-2 valid1 count2 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.section.no_execute.information	OK	-	-	st 0 entry in the module subsystem 3.50002 os 4 chars 100222E machine 18664 loader 0 size 37E00 checksum 1
+q1440.images.p.pi_fixed.dll.section.no_execute	OK	-	-	section 0 map 40000003 size 41000 header_base base=file aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 4 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+q1440.images.p.pi_fixed.dll.section.no_execute.region1	OK	-	-	ret1 err0 at 1000 size 40000 alloc base aprot 2 state 1000 prot 2 type 1000000
+q1440.images.p.pi_fixed.dll.section.no_execute.ws	OK	-	-	st 0 [0-2 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.section.flat	OK	-	-	same as ReadFile 1 beyond the end zero 1 region 38000 file 37E00 aprot 2 type 40000
+q1440.images.p.pi_fixed.dll.untouched.code	OK	-	-	st 0 [0-11 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.untouched.rdata	OK	-	-	st 0 [0-11 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.untouched.data	OK	-	-	st 0 [0-11 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.code_rwx.0_untouched.region	OK	-	-	ret1 err0 at 4000 size 10000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_fixed.dll.code_rwx.0_untouched.ws	OK	-	-	st 0 [0-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.code_rwx.1_read.region	OK	-	-	ret1 err0 at 4000 size 10000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_fixed.dll.code_rwx.1_read.ws	OK	-	-	st 0 [0-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.code_rwx.protect	OK	-	-	1 old 20
+q1440.images.p.pi_fixed.dll.code_rwx.2_protected.region	OK	-	-	ret1 err0 at 4000 size 1000 alloc base aprot 80 state 1000 prot 80 type 1000000
+q1440.images.p.pi_fixed.dll.code_rwx.2_protected.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count1 prot80 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.code_rwx.3_same_byte_written.region	OK	-	-	ret1 err0 at 4000 size 1000 alloc base aprot 80 state 1000 prot 40 type 1000000
+q1440.images.p.pi_fixed.dll.code_rwx.3_same_byte_written.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot40 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.code_rwx.back	OK	-	-	1 old 40
+q1440.images.p.pi_fixed.dll.code_rwx.4_protected_back.region	OK	-	-	ret1 err0 at 4000 size 10000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_fixed.dll.code_rwx.4_protected_back.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot20 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.code_wcx.0_untouched.region	OK	-	-	ret1 err0 at 7000 size D000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_fixed.dll.code_wcx.0_untouched.ws	OK	-	-	st 0 [0-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.code_wcx.1_read.region	OK	-	-	ret1 err0 at 7000 size D000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_fixed.dll.code_wcx.1_read.ws	OK	-	-	st 0 [0-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.code_wcx.protect	OK	-	-	1 old 20
+q1440.images.p.pi_fixed.dll.code_wcx.2_protected.region	OK	-	-	ret1 err0 at 7000 size 1000 alloc base aprot 80 state 1000 prot 80 type 1000000
+q1440.images.p.pi_fixed.dll.code_wcx.2_protected.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count1 prot80 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.code_wcx.3_same_byte_written.region	OK	-	-	ret1 err0 at 7000 size 1000 alloc base aprot 80 state 1000 prot 40 type 1000000
+q1440.images.p.pi_fixed.dll.code_wcx.3_same_byte_written.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot40 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.code_wcx.back	OK	-	-	1 old 40
+q1440.images.p.pi_fixed.dll.code_wcx.4_protected_back.region	OK	-	-	ret1 err0 at 7000 size D000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_fixed.dll.code_wcx.4_protected_back.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot20 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.rdata_rw.0_untouched.region	OK	-	-	ret1 err0 at 2A000 size F000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_fixed.dll.rdata_rw.0_untouched.ws	OK	-	-	st 0 [0-2 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.rdata_rw.1_read.region	OK	-	-	ret1 err0 at 2A000 size F000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_fixed.dll.rdata_rw.1_read.ws	OK	-	-	st 0 [0-2 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.rdata_rw.protect	OK	-	-	1 old 2
+q1440.images.p.pi_fixed.dll.rdata_rw.2_protected.region	OK	-	-	ret1 err0 at 2A000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_fixed.dll.rdata_rw.2_protected.ws	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-2 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.rdata_rw.3_same_byte_written.region	OK	-	-	ret1 err0 at 2A000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_fixed.dll.rdata_rw.3_same_byte_written.ws	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.rdata_rw.back	OK	-	-	1 old 4
+q1440.images.p.pi_fixed.dll.rdata_rw.4_protected_back.region	OK	-	-	ret1 err0 at 2A000 size F000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_fixed.dll.rdata_rw.4_protected_back.ws	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.data.0_untouched.region	OK	-	-	ret1 err0 at 18000 size E000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_fixed.dll.data.0_untouched.ws	OK	-	-	st 0 [0-2 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.data.1_read.region	OK	-	-	ret1 err0 at 18000 size E000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_fixed.dll.data.1_read.ws	OK	-	-	st 0 [0-2 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.data.2_same_byte_written.region	OK	-	-	ret1 err0 at 18000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_fixed.dll.data.2_same_byte_written.ws	OK	-	-	st 0 [0-0 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.code_wpm.result	OK	-	-	1 err 0 bytes 1
+q1440.images.p.pi_fixed.dll.code_wpm.after.region	OK	-	-	ret1 err0 at A000 size A000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_fixed.dll.code_wpm.after.ws	OK	-	-	st 0 [0-0 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-1 valid1 count0 prot20 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [2-2 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.noaccess	OK	-	-	1 old 20 prot 1
+q1440.images.p.pi_fixed.dll.noaccess.back	OK	-	-	1 old 1
+q1440.images.p.pi_fixed.dll.noaccess.ws	OK	-	-	st 0 [0-0 valid0 count0 prot0 shared1 node0 locked1 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_fixed.dll.region00#2	OK	-	-	ret1 err0 at 0 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_fixed.dll.region01#2	OK	-	-	ret1 err0 at 1000 size 13000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_fixed.dll.region02#2	OK	-	-	ret1 err0 at 14000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_fixed.dll.region03#2	OK	-	-	ret1 err0 at 15000 size 3000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_fixed.dll.region04#2	OK	-	-	ret1 err0 at 18000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_fixed.dll.region05#2	OK	-	-	ret1 err0 at 19000 size D000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_fixed.dll.region06#2	OK	-	-	ret1 err0 at 26000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_fixed.dll.region07#2	OK	-	-	ret1 err0 at 27000 size 12000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_fixed.dll.region08#2	OK	-	-	ret1 err0 at 39000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_fixed.dll.region09#2	OK	-	-	ret1 err0 at 3A000 size 2000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_fixed.dll.region10#2	OK	-	-	ret1 err0 at 3C000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_fixed.dll.region11#2	OK	-	-	ret1 err0 at 3D000 size 2000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_fixed.dll.region12	OK	-	-	ret1 err0 at 3F000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_fixed.dll.region13	OK	-	-	ret1 err0 at 40000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_fixed.dll.regions_end#2	OK	-	-	at the end of the image
+q1440.images.p.pi_gaps.dll.before_anything	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-15 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [16-16 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [17-32 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [33-34 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [35-47 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [48-48 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [49-65 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [66-66 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [67-79 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [80-80 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [81-96 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [97-97 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [98-111 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [112-112 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [113-127 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [128-128 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [129-143 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [144-144 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [145-159 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [160-160 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [161-175 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [176-176 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [177-191 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [192-192 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [193-207 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [208-208 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [209-223 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [224-224 valid0 count0 prot0 shared1 node0 locked0 large0 prio0 r0 orig1 bad0 hi0] [225-239 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0]
+q1440.images.p.pi_gaps.dll.iat.region	OK	-	-	ret1 err0 at C0000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_gaps.dll.iat.ws	OK	-	-	st 0 [0-0 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0]
+q1440.images.p.pi_gaps.dll.region00	OK	-	-	ret1 err0 at 0 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_gaps.dll.region01	OK	-	-	ret1 err0 at 1000 size F000 alloc base aprot 80 state 2000 prot 0 type 1000000
+q1440.images.p.pi_gaps.dll.region02	OK	-	-	ret1 err0 at 10000 size 13000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_gaps.dll.region03	OK	-	-	ret1 err0 at 23000 size D000 alloc base aprot 80 state 2000 prot 0 type 1000000
+q1440.images.p.pi_gaps.dll.region04	OK	-	-	ret1 err0 at 30000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_gaps.dll.region05	OK	-	-	ret1 err0 at 31000 size 11000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_gaps.dll.region06	OK	-	-	ret1 err0 at 42000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_gaps.dll.region07	OK	-	-	ret1 err0 at 43000 size D000 alloc base aprot 80 state 2000 prot 0 type 1000000
+q1440.images.p.pi_gaps.dll.region08	OK	-	-	ret1 err0 at 50000 size 12000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_gaps.dll.region09	OK	-	-	ret1 err0 at 62000 size E000 alloc base aprot 80 state 2000 prot 0 type 1000000
+q1440.images.p.pi_gaps.dll.region10	OK	-	-	ret1 err0 at 70000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_gaps.dll.region11	OK	-	-	ret1 err0 at 71000 size F000 alloc base aprot 80 state 2000 prot 0 type 1000000
+q1440.images.p.pi_gaps.dll.region12	OK	-	-	ret1 err0 at 80000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_gaps.dll.region13	OK	-	-	ret1 err0 at 81000 size F000 alloc base aprot 80 state 2000 prot 0 type 1000000
+q1440.images.p.pi_gaps.dll.region14	OK	-	-	ret1 err0 at 90000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_gaps.dll.region15	OK	-	-	ret1 err0 at 91000 size F000 alloc base aprot 80 state 2000 prot 0 type 1000000
+q1440.images.p.pi_gaps.dll.region16	OK	-	-	ret1 err0 at A0000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_gaps.dll.region17	OK	-	-	ret1 err0 at A1000 size F000 alloc base aprot 80 state 2000 prot 0 type 1000000
+q1440.images.p.pi_gaps.dll.region18	OK	-	-	ret1 err0 at B0000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_gaps.dll.region19	OK	-	-	ret1 err0 at B1000 size F000 alloc base aprot 80 state 2000 prot 0 type 1000000
+q1440.images.p.pi_gaps.dll.region20	OK	-	-	ret1 err0 at C0000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_gaps.dll.region21	OK	-	-	ret1 err0 at C1000 size F000 alloc base aprot 80 state 2000 prot 0 type 1000000
+q1440.images.p.pi_gaps.dll.region22	OK	-	-	ret1 err0 at D0000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_gaps.dll.region23	OK	-	-	ret1 err0 at D1000 size F000 alloc base aprot 80 state 2000 prot 0 type 1000000
+q1440.images.p.pi_gaps.dll.region24	OK	-	-	ret1 err0 at E0000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_gaps.dll.region25	OK	-	-	ret1 err0 at E1000 size F000 alloc base aprot 80 state 2000 prot 0 type 1000000
+q1440.images.p.pi_gaps.dll.regions_end	OK	-	-	at the end of the image
+q1440.images.p.pi_gaps.dll.class3	OK	-	-	st 0 ret 48 alloc base aprot 80 type 1000000 size F0000 commit 17000 partition 0 node FFFFFFFF
+q1440.images.p.pi_gaps.dll.class6	OK	-	-	st 0 ret 24 image base size F0000 flags 0
+q1440.images.p.pi_gaps.dll.class5	OK	-	-	st 0 ret 8 pages 535
+q1440.images.p.pi_gaps.dll.class2	OK	-	-	st 0 ret-length 18 max-length 2 device \Device\HarddiskVolume rest \pi\pi_gaps.dll
+q1440.images.p.pi_gaps.dll.GetModuleFileName	OK	-	-	1 err 0 C:\pi\pi_gaps.dll
+q1440.images.p.pi_gaps.dll.GetModuleFileNameEx	OK	-	-	1 err 0 C:\pi\pi_gaps.dll
+q1440.images.p.pi_gaps.dll.GetModuleBaseName	OK	-	-	1 err 0 pi_gaps.dll
+q1440.images.p.pi_gaps.dll.GetModuleInformation	OK	-	-	1 err 0 base+0 size F0000 entry base+101F0
+q1440.images.p.pi_gaps.dll.GetModuleHandleEx.address	OK	-	-	1 err 0 base+0
+q1440.images.p.pi_gaps.dll.RtlPcToFileHeader	OK	-	-	base+0 base+0
+q1440.images.p.pi_gaps.dll.RtlImageNtHeader	OK	-	-	base+80
+q1440.images.p.pi_gaps.dll.LdrGetDllHandle	OK	-	-	0 base+0
+q1440.images.p.pi_gaps.dll.LdrGetDllHandleEx	OK	-	-	0 base+0
+q1440.images.p.pi_gaps.dll.FindResource.version	OK	-	-	0
+q1440.images.p.pi_gaps.dll.FindResource.err	OK	-	-	1812
+q1440.images.p.pi_gaps.dll.ldr	OK	-	-	C:\pi\pi_gaps.dll | pi_gaps.dll | max-len 2 2 size F0000 entry base+101F0
+q1440.images.p.pi_gaps.dll.ldr.flags	OK	-	-	822CC count 6 tls -1 reason 4 stamp header checksum header original base signing 0 refcount 1 depflags 0 pathopt 0 hotpatch 0
+q1440.images.p.pi_gaps.dll.ldr.hash	OK	-	-	of the name links chained ddag 1 loadtime 1
+q1440.images.p.pi_gaps.dll.ldr.parent	OK	-	-	0 switchback 1 tree 001 map 001
+q1440.images.p.pi_gaps.dll.toolhelp	OK	-	-	place later size F0000 pi_gaps.dll | C:\pi\pi_gaps.dll count 1/1 id 1
+q1440.images.p.pi_gaps.dll.EnumProcessModules	OK	-	-	later
+q1440.images.p.pi_gaps.dll.class1	OK	-	-	st 0 [prot1 count0 shared0 node0: 1] [prot4 count0 shared0 node0: 3] [prot1 count1 shared1 node0: 3] [prot3 count1 shared1 node0: 3] [prot5 count1 shared1 node0: 1]
+q1440.images.p.pi_gaps.dll.header	OK	-	-	machine 8664 stamp same sizeofimage F0000 headers 400 align 10000/200 chars 222E dllchars 100 subsystem 3 imagebase_in_memory base imagebase_in_file base checksum same
+q1440.images.p.pi_gaps.dll.bytes0.headers	OK	-	-	va 0 vs 400 raw 400 differ 0 runs 0 tail: zero 3072, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_gaps.dll.bytes1..text	OK	-	-	va 10000 vs 12FB0 raw 13000 differ 0 runs 0 tail: zero 80, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_gaps.dll.bytes2..data	OK	-	-	va 30000 vs 12050 raw 12200 {30010+5 -} differ 5 runs 1 tail: zero 4016, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_gaps.dll.bytes3..rdata	OK	-	-	va 50000 vs 115C8 raw 11600 differ 0 runs 0 tail: zero 2616, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_gaps.dll.bytes4..eh_fram	OK	-	-	va 70000 vs 4 raw 200 differ 0 runs 0 tail: zero 4092, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_gaps.dll.bytes5..pdata	OK	-	-	va 80000 vs 1A4 raw 200 differ 0 runs 0 tail: zero 3676, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_gaps.dll.bytes6..xdata	OK	-	-	va 90000 vs 120 raw 200 differ 0 runs 0 tail: zero 3808, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_gaps.dll.bytes7..bss	OK	-	-	va A0000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 47
+q1440.images.p.pi_gaps.dll.bytes8..edata	OK	-	-	va B0000 vs 45 raw 200 differ 0 runs 0 tail: zero 4027, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_gaps.dll.bytes9..idata	OK	-	-	va C0000 vs 590 raw 600 {C0198+66 iat} {C0208+E iat} {C0220+6 iat} {C0230+36 iat} {C0270+E iat} {C0288+E iat} differ 162 runs 6 tail: zero 2672, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_gaps.dll.bytes10..tls	OK	-	-	va D0000 vs 18 raw 200 differ 0 runs 0 tail: zero 4072, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_gaps.dll.bytes11..reloc	OK	-	-	va E0000 vs 54 raw 200 differ 0 runs 0 tail: zero 4012, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_gaps.dll.after_reading	OK	-	-	st 0 [0-0 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-15 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [16-34 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [35-47 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [48-48 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [49-65 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [66-66 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [67-79 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [80-97 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [98-111 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [112-112 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [113-127 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [128-128 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [129-143 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [144-144 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [145-159 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [160-160 valid1 count0 prot4 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [161-175 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [176-176 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [177-191 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [192-192 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0] [193-207 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [208-208 valid1 count1 prot8 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [209-223 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0] [224-224 valid1 count1 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [225-239 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0]
+q1440.images.p.pi_gaps.dll.section.image.information	OK	-	-	st 0 entry in the module subsystem 3.50002 os 4 chars 100222E machine 18664 loader 0 size 37E00 checksum 1
+q1440.images.p.pi_gaps.dll.section.image	OK	-	-	section 0 map 40000003 size F0000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 5 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+q1440.images.p.pi_gaps.dll.section.image.region1	OK	-	-	ret1 err0 at 1000 size F000 alloc base aprot 80 state 2000 prot 0 type 1000000
+q1440.images.p.pi_gaps.dll.section.image.ws	OK	-	-	st 0 [0-0 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-2 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0]
+q1440.images.p.pi_gaps.dll.section.image_again.information	OK	-	-	st 0 entry in the module subsystem 3.50002 os 4 chars 100222E machine 18664 loader 0 size 37E00 checksum 1
+q1440.images.p.pi_gaps.dll.section.image_again	OK	-	-	section 0 map 40000003 size F0000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 5 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+q1440.images.p.pi_gaps.dll.section.image_again.region1	OK	-	-	ret1 err0 at 1000 size F000 alloc base aprot 80 state 2000 prot 0 type 1000000
+q1440.images.p.pi_gaps.dll.section.image_again.ws	OK	-	-	st 0 [0-0 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-2 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0]
+q1440.images.p.pi_gaps.dll.section.no_execute.information	OK	-	-	st 0 entry in the module subsystem 3.50002 os 4 chars 100222E machine 18664 loader 0 size 37E00 checksum 1
+q1440.images.p.pi_gaps.dll.section.no_execute	OK	-	-	section 0 map 40000003 size F0000 header_base base=file aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 5 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+q1440.images.p.pi_gaps.dll.section.no_execute.region1	OK	-	-	ret1 err0 at 1000 size F000 alloc base aprot 2 state 2000 prot 0 type 1000000
+q1440.images.p.pi_gaps.dll.section.no_execute.ws	OK	-	-	st 0 [0-0 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-2 valid0 count0 prot0 shared0 node0 locked0 large0 prio0 r0 orig0 bad0 hi0]
+q1440.images.p.pi_gaps.dll.section.flat	OK	-	-	same as ReadFile 1 beyond the end zero 1 region 38000 file 37E00 aprot 2 type 40000
+q1440.images.p.renamed.move	OK	-	-	1 err 0
+q1440.images.p.renamed.class3	OK	-	-	st 0 ret 48 alloc base aprot 80 type 1000000 size 41000 commit 1B000 partition 0 node FFFFFFFF
+q1440.images.p.renamed.class6	OK	-	-	st 0 ret 24 image base size 41000 flags 0
+q1440.images.p.renamed.class5	OK	-	-	st 0 ret 8 pages 535
+q1440.images.p.renamed.class2	OK	-	-	st 0 ret-length 18 max-length 2 device \Device\HarddiskVolume rest \pi\pi_other.dll
+q1440.images.p.renamed.GetModuleFileName	OK	-	-	pi_fixed.dll
+q1440.images.p.renamed.back	OK	-	-	1
+q1440.images.p.renamed.delete	OK	-	-	0 err 0
+q1440.images.p.pi_slack.dll.filled	OK	-	-	2862
+q1440.images.p.pi_slack.dll.iat.region	OK	-	-	ret1 err0 at 3E000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_slack.dll.iat.ws	OK	-	-	st 0 [0-0 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0]
+q1440.images.p.pi_slack.dll.region00	OK	-	-	ret1 err0 at 0 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_slack.dll.region01	OK	-	-	ret1 err0 at 1000 size 13000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_slack.dll.region02	OK	-	-	ret1 err0 at 14000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_slack.dll.region03	OK	-	-	ret1 err0 at 15000 size 11000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_slack.dll.region04	OK	-	-	ret1 err0 at 26000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_slack.dll.region05	OK	-	-	ret1 err0 at 27000 size 12000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_slack.dll.region06	OK	-	-	ret1 err0 at 39000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_slack.dll.region07	OK	-	-	ret1 err0 at 3A000 size 2000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_slack.dll.region08	OK	-	-	ret1 err0 at 3C000 size 1000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.pi_slack.dll.region09	OK	-	-	ret1 err0 at 3D000 size 2000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_slack.dll.region10	OK	-	-	ret1 err0 at 3F000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.pi_slack.dll.region11	OK	-	-	ret1 err0 at 40000 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.pi_slack.dll.regions_end	OK	-	-	at the end of the image
+q1440.images.p.pi_slack.dll.header	OK	-	-	machine 8664 stamp same sizeofimage 41000 headers 400 align 1000/200 chars 222E dllchars 140 subsystem 3 imagebase_in_memory base imagebase_in_file other checksum same
+q1440.images.p.pi_slack.dll.bytes0.headers	OK	-	-	va 0 vs 400 raw 400 differ 0 runs 0 tail: zero 3072, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_slack.dll.bytes1..text	OK	-	-	va 1000 vs 12FB0 raw 13000 differ 0 runs 0 tail: zero 0, the file's non-zero bytes 80, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_slack.dll.bytes2..data	OK	-	-	va 14000 vs 12050 raw 12200 {14010+6 -} differ 6 runs 1 tail: zero 3584, the file's non-zero bytes 432, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_slack.dll.bytes3..rdata	OK	-	-	va 27000 vs 115C8 raw 11600 differ 0 runs 0 tail: zero 2560, the file's non-zero bytes 56, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_slack.dll.bytes4..eh_fram	OK	-	-	va 39000 vs 4 raw 200 differ 0 runs 0 tail: zero 3584, the file's non-zero bytes 508, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_slack.dll.bytes5..pdata	OK	-	-	va 3A000 vs 1A4 raw 200 differ 0 runs 0 tail: zero 3584, the file's non-zero bytes 92, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_slack.dll.bytes6..xdata	OK	-	-	va 3B000 vs 120 raw 200 differ 0 runs 0 tail: zero 3584, the file's non-zero bytes 224, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_slack.dll.bytes7..bss	OK	-	-	va 3C000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 46
+q1440.images.p.pi_slack.dll.bytes8..edata	OK	-	-	va 3D000 vs 46 raw 200 differ 0 runs 0 tail: zero 3584, the file's non-zero bytes 442, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_slack.dll.bytes9..idata	OK	-	-	va 3E000 vs 590 raw 600 {3E198+66 iat} {3E208+E iat} {3E220+6 iat} {3E230+36 iat} {3E270+E iat} {3E288+E iat} differ 162 runs 6 tail: zero 2560, the file's non-zero bytes 112, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_slack.dll.bytes10..tls	OK	-	-	va 3F000 vs 18 raw 200 differ 0 runs 0 tail: zero 3584, the file's non-zero bytes 488, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_slack.dll.bytes11..reloc	OK	-	-	va 40000 vs 54 raw 200 differ 0 runs 0 tail: zero 3584, the file's non-zero bytes 428, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.pi_slack.dll.section.image.information	OK	-	-	st 0 entry in the module subsystem 3.50002 os 4 chars 140222E machine 4018664 loader 0 size 37E00 checksum 1
+q1440.images.p.pi_slack.dll.section.image	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 46 .edata 0 .idata 162 .tls 0 .reloc 0
+q1440.images.p.pi_slack.dll.section.image.region1	OK	-	-	ret1 err0 at 1000 size 13000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_slack.dll.section.image.ws	OK	-	-	st 0 [0-0 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-2 valid1 count2 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_slack.dll.section.image_again.information	OK	-	-	st 0 entry in the module subsystem 3.50002 os 4 chars 140222E machine 4018664 loader 0 size 37E00 checksum 1
+q1440.images.p.pi_slack.dll.section.image_again	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 46 .edata 0 .idata 162 .tls 0 .reloc 0
+q1440.images.p.pi_slack.dll.section.image_again.region1	OK	-	-	ret1 err0 at 1000 size 13000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.pi_slack.dll.section.image_again.ws	OK	-	-	st 0 [0-0 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [1-2 valid1 count2 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_slack.dll.section.no_execute.information	OK	-	-	st 0 entry in the module subsystem 3.50002 os 4 chars 140222E machine 4018664 loader 0 size 37E00 checksum 1
+q1440.images.p.pi_slack.dll.section.no_execute	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 46 .edata 0 .idata 162 .tls 0 .reloc 0
+q1440.images.p.pi_slack.dll.section.no_execute.region1	OK	-	-	ret1 err0 at 1000 size 40000 alloc base aprot 2 state 1000 prot 2 type 1000000
+q1440.images.p.pi_slack.dll.section.no_execute.ws	OK	-	-	st 0 [0-2 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0]
+q1440.images.p.pi_slack.dll.section.flat	OK	-	-	same as ReadFile 1 beyond the end zero 1 region 38000 file 37E00 aprot 2 type 40000
+q1440.images.p.pi_slack.dll.removed	OK	-	-	1
+q1440.images.p.as_datafile.low_bits	OK	-	-	1
+q1440.images.p.as_datafile.region00	OK	-	-	ret1 err0 at 0 size 38000 alloc base aprot 2 state 1000 prot 2 type 40000
+q1440.images.p.as_datafile.regions_end	OK	-	-	elsewhere
+q1440.images.p.as_datafile.class3	OK	-	-	st 0 ret 48 alloc base aprot 2 type 40000 size 38000 commit 0 partition 0 node FFFFFFFF
+q1440.images.p.as_datafile.class6	OK	-	-	st 0 ret 24 image 0 size 0 flags 0
+q1440.images.p.as_datafile.class5	OK	-	-	st 0 ret 8 pages 535
+q1440.images.p.as_datafile.class2	OK	-	-	st 0 ret-length 18 max-length 2 device \Device\HarddiskVolume rest \pi\pi_gaps.dll
+q1440.images.p.as_datafile.GetModuleFileName	OK	-	-	0 err 126
+q1440.images.p.as_datafile.entry	OK	-	-	0
+q1440.images.p.as_datafile.handle_by_name	OK	-	-	0
+q1440.images.p.as_datafile.header_base	OK	-	-	other
+q1440.images.p.as_datafile.free	OK	-	-	1
+q1440.images.p.as_image_resource.low_bits	OK	-	-	2
+q1440.images.p.as_image_resource.region00	OK	-	-	ret1 err0 at 0 size 1000 alloc base aprot 2 state 1000 prot 2 type 1000000
+q1440.images.p.as_image_resource.regions_end	OK	-	-	at the end of the image
+q1440.images.p.as_image_resource.class3	OK	-	-	st 0 ret 48 alloc base aprot 2 type 1000000 size F0000 commit 0 partition 0 node FFFFFFFF
+q1440.images.p.as_image_resource.class6	OK	-	-	st 0 ret 24 image base size F0000 flags 2
+q1440.images.p.as_image_resource.class5	OK	-	-	st 0 ret 8 pages 535
+q1440.images.p.as_image_resource.class2	OK	-	-	st 0 ret-length 18 max-length 2 device \Device\HarddiskVolume rest \pi\pi_gaps.dll
+q1440.images.p.as_image_resource.GetModuleFileName	OK	-	-	0 err 126
+q1440.images.p.as_image_resource.entry	OK	-	-	0
+q1440.images.p.as_image_resource.handle_by_name	OK	-	-	0
+q1440.images.p.as_image_resource.header_base	OK	-	-	other
+q1440.images.p.as_image_resource.free	OK	-	-	1
+q1440.images.p.as_both.low_bits	OK	-	-	2
+q1440.images.p.as_both.region00	OK	-	-	ret1 err0 at 0 size 1000 alloc base aprot 2 state 1000 prot 2 type 1000000
+q1440.images.p.as_both.regions_end	OK	-	-	at the end of the image
+q1440.images.p.as_both.class3	OK	-	-	st 0 ret 48 alloc base aprot 2 type 1000000 size F0000 commit 0 partition 0 node FFFFFFFF
+q1440.images.p.as_both.class6	OK	-	-	st 0 ret 24 image base size F0000 flags 2
+q1440.images.p.as_both.class5	OK	-	-	st 0 ret 8 pages 535
+q1440.images.p.as_both.class2	OK	-	-	st 0 ret-length 18 max-length 2 device \Device\HarddiskVolume rest \pi\pi_gaps.dll
+q1440.images.p.as_both.GetModuleFileName	OK	-	-	0 err 126
+q1440.images.p.as_both.entry	OK	-	-	0
+q1440.images.p.as_both.handle_by_name	OK	-	-	0
+q1440.images.p.as_both.header_base	OK	-	-	other
+q1440.images.p.as_both.free	OK	-	-	1
+q1440.images.p.as_exclusive.low_bits	OK	-	-	1
+q1440.images.p.as_exclusive.region00	OK	-	-	ret1 err0 at 0 size 38000 alloc base aprot 2 state 1000 prot 2 type 40000
+q1440.images.p.as_exclusive.regions_end	OK	-	-	elsewhere
+q1440.images.p.as_exclusive.class3	OK	-	-	st 0 ret 48 alloc base aprot 2 type 40000 size 38000 commit 0 partition 0 node FFFFFFFF
+q1440.images.p.as_exclusive.class6	OK	-	-	st 0 ret 24 image 0 size 0 flags 0
+q1440.images.p.as_exclusive.class5	OK	-	-	st 0 ret 8 pages 535
+q1440.images.p.as_exclusive.class2	OK	-	-	st 0 ret-length 18 max-length 2 device \Device\HarddiskVolume rest \pi\pi_gaps.dll
+q1440.images.p.as_exclusive.GetModuleFileName	OK	-	-	0 err 126
+q1440.images.p.as_exclusive.entry	OK	-	-	0
+q1440.images.p.as_exclusive.handle_by_name	OK	-	-	0
+q1440.images.p.as_exclusive.header_base	OK	-	-	other
+q1440.images.p.as_exclusive.free	OK	-	-	1
+q1440.images.p.as_no_references.low_bits	OK	-	-	0
+q1440.images.p.as_no_references.region00	OK	-	-	ret1 err0 at 0 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.as_no_references.regions_end	OK	-	-	at the end of the image
+q1440.images.p.as_no_references.class3	OK	-	-	st 0 ret 48 alloc base aprot 80 type 1000000 size F0000 commit 16000 partition 0 node FFFFFFFF
+q1440.images.p.as_no_references.class6	OK	-	-	st 0 ret 24 image base size F0000 flags 0
+q1440.images.p.as_no_references.class5	OK	-	-	st 0 ret 8 pages 535
+q1440.images.p.as_no_references.class2	OK	-	-	st 0 ret-length 18 max-length 2 device \Device\HarddiskVolume rest \pi\pi_gaps.dll
+q1440.images.p.as_no_references.GetModuleFileName	OK	-	-	1 err 0
+q1440.images.p.as_no_references.entry	OK	-	-	1
+q1440.images.p.as_no_references.handle_by_name	OK	-	-	1
+q1440.images.p.as_no_references.header_base	OK	-	-	base
+q1440.images.p.as_no_references.free	OK	-	-	1
+q1440.images.p.ntdll.iat	OK	-	-	none
+q1440.images.p.ntdll.region00	OK	-	-	ret1 err0 at 0 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.ntdll.region01	OK	-	-	ret1 err0 at 1000 size 173000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.ntdll.region02	OK	-	-	ret1 err0 at 174000 size 55000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.ntdll.region03	OK	-	-	ret1 err0 at 1C9000 size 9000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.ntdll.region04	OK	-	-	ret1 err0 at 1D2000 size 92000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.ntdll.regions_end	OK	-	-	at the end of the image
+q1440.images.p.ntdll.class3	OK	-	-	st 0 ret 48 alloc base aprot 80 type 1000000 size 269000 commit D000 partition 0 node FFFFFFFF
+q1440.images.p.ntdll.class6	OK	-	-	st 0 ret 24 image base size 264000 flags 70
+q1440.images.p.ntdll.class5	OK	-	-	st 0 ret 8 pages 535
+q1440.images.p.ntdll.class2	OK	-	-	st 0 ret-length 18 max-length 2 device \Device\HarddiskVolume rest \Windows\System32\ntdll.dll
+q1440.images.p.ntdll.GetModuleFileName	OK	-	-	1 err 0 C:\Windows\SYSTEM32\ntdll.dll
+q1440.images.p.ntdll.GetModuleFileNameEx	OK	-	-	1 err 0 C:\Windows\SYSTEM32\ntdll.dll
+q1440.images.p.ntdll.GetModuleBaseName	OK	-	-	1 err 0 ntdll.dll
+q1440.images.p.ntdll.GetModuleInformation	OK	-	-	1 err 0 base+0 size 264000 entry 0
+q1440.images.p.ntdll.GetModuleHandleEx.address	OK	-	-	1 err 0 base+0
+q1440.images.p.ntdll.RtlPcToFileHeader	OK	-	-	base+0 base+0
+q1440.images.p.ntdll.RtlImageNtHeader	OK	-	-	base+E8
+q1440.images.p.ntdll.LdrGetDllHandle	OK	-	-	0 base+0
+q1440.images.p.ntdll.LdrGetDllHandleEx	OK	-	-	0 base+0
+q1440.images.p.ntdll.FindResource.version	OK	-	-	1
+q1440.images.p.ntdll.FindResource.err	OK	-	-	0
+q1440.images.p.ntdll.ldr	OK	-	-	C:\Windows\SYSTEM32\ntdll.dll | ntdll.dll | max-len 2 2 size 264000 entry 0
+q1440.images.p.ntdll.ldr.flags	OK	-	-	20AAC4 count -1 tls 0 reason 0 stamp header checksum header original base signing 0 refcount 2 depflags 800 pathopt 0 hotpatch 0
+q1440.images.p.ntdll.ldr.hash	OK	-	-	of the name links chained ddag 1 loadtime 1
+q1440.images.p.ntdll.ldr.parent	OK	-	-	0 switchback 0 tree 001 map 011
+q1440.images.p.ntdll.toolhelp	OK	-	-	place second size 264000 ntdll.dll | C:\Windows\SYSTEM32\ntdll.dll count 65535/65535 id 1
+q1440.images.p.ntdll.EnumProcessModules	OK	-	-	second
+q1440.images.p.ntdll.class1	OK	-	-	st 0 [prot1 count0 shared0 node0: 4] [prot4 count0 shared0 node0: 9] [prot1 count7 shared1 node0: 82] [prot3 count7 shared1 node0: 322]
+q1440.images.p.ntdll.header	OK	-	-	machine 8664 stamp same sizeofimage 264000 headers 1000 align 1000/1000 chars 2022 dllchars 4160 subsystem 3 imagebase_in_memory base imagebase_in_file other checksum same
+q1440.images.p.ntdll.bytes0.headers	OK	-	-	va 0 vs 1000 raw 1000 differ 0 runs 0 tail: zero 0, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.ntdll.bytes1..text	OK	-	-	va 1000 vs 16B55C raw 16C000 differ 0 runs 0 tail: zero 2724, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.ntdll.bytes2.SCPCFG	OK	-	-	va 16D000 vs 2B0 raw 1000 differ 0 runs 0 tail: zero 3408, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.ntdll.bytes3.SCPCFGFP	OK	-	-	va 16E000 vs 2B0 raw 1000 differ 0 runs 0 tail: zero 3408, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.ntdll.bytes4.SCPCFGNP	OK	-	-	va 16F000 vs 2B0 raw 1000 differ 0 runs 0 tail: zero 3408, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.ntdll.bytes5.SCPCFGES	OK	-	-	va 170000 vs 2B0 raw 1000 differ 0 runs 0 tail: zero 3408, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.ntdll.bytes6.RT	OK	-	-	va 171000 vs 1BC raw 1000 differ 0 runs 0 tail: zero 3652, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.ntdll.bytes7.PAGE	OK	-	-	va 172000 vs 8C3 raw 1000 differ 0 runs 0 tail: zero 1853, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.ntdll.bytes8.fothk	OK	-	-	va 173000 vs 1000 raw 1000 {173011+4 -} {173021+4 -} {173032+1 -} differ 9 runs 3 tail: zero 0, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.ntdll.bytes9..rdata	OK	-	-	va 174000 vs 542E8 raw 55000 differ 0 runs 0 tail: zero 3352, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.ntdll.bytes10..data	OK	-	-	va 1C9000 vs 8F68 raw 2000 {1C9208+B -} {1C9710+5 -} {1C9728+E -} {1C98C0+B -} {1C9938+E -} {1C9A80+1 -} differ 260 runs 23 tail: zero 152, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 2547
+q1440.images.p.ntdll.bytes11..pdata	OK	-	-	va 1D2000 vs 10A88 raw 11000 differ 0 runs 0 tail: zero 1400, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.ntdll.bytes12..mrdata	OK	-	-	va 1E3000 vs 35A8 raw 4000 {1E3000+211 -} {1E3228+2 -} {1E3239+12 -} {1E3270+2D -} {1E32B0+38 -} {1E3300+20 -} differ 670 runs 14 tail: zero 2648, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.ntdll.bytes13..00cfg	OK	-	-	va 1E7000 vs 28 raw 1000 differ 0 runs 0 tail: zero 4056, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.ntdll.bytes14..rsrc	OK	-	-	va 1E8000 vs 7A6E8 raw 7B000 differ 0 runs 0 tail: zero 2328, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.ntdll.bytes15..reloc	OK	-	-	va 263000 vs 7D4 raw 1000 differ 0 runs 0 tail: zero 2092, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.ntdll.after_reading	OK	-	-	st 0 [0-0 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [1-3 valid1 count7 prot20 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0]
+q1440.images.p.ntdll.section.image.information	OK	-	-	st 0 entry in the module subsystem 3.A0000 os A chars 41602022 machine 4018664 loader 0 size 26C8C0 checksum 1
+q1440.images.p.ntdll.section.image	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2807 .pdata 0 .mrdata 670 .00cfg 0 .rsrc 0 .reloc 0
+q1440.images.p.ntdll.section.image.region1	OK	-	-	ret1 err0 at 1000 size 173000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.ntdll.section.image.ws	OK	-	-	st 0 [0-0 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [1-2 valid1 count7 prot20 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0]
+q1440.images.p.ntdll.section.image_again.information	OK	-	-	st 0 entry in the module subsystem 3.A0000 os A chars 41602022 machine 4018664 loader 0 size 26C8C0 checksum 1
+q1440.images.p.ntdll.section.image_again	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2807 .pdata 0 .mrdata 670 .00cfg 0 .rsrc 0 .reloc 0
+q1440.images.p.ntdll.section.image_again.region1	OK	-	-	ret1 err0 at 1000 size 173000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.ntdll.section.image_again.ws	OK	-	-	st 0 [0-0 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [1-2 valid1 count7 prot20 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0]
+q1440.images.p.ntdll.section.no_execute.information	OK	-	-	st 0 entry in the module subsystem 3.A0000 os A chars 41602022 machine 4018664 loader 0 size 26C8C0 checksum 1
+q1440.images.p.ntdll.section.no_execute	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2807 .pdata 0 .mrdata 670 .00cfg 0 .rsrc 0 .reloc 0
+q1440.images.p.ntdll.section.no_execute.region1	OK	-	-	ret1 err0 at 1000 size 263000 alloc base aprot 2 state 1000 prot 2 type 1000000
+q1440.images.p.ntdll.section.no_execute.ws	OK	-	-	st 0 [0-2 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0]
+q1440.images.p.ntdll.section.flat	OK	-	-	same as ReadFile 1 beyond the end zero 1 region 26D000 file 26C8C0 aprot 2 type 40000
+q1440.images.p.ntdll.section.known.information	OK	-	-	st 0 entry in the module subsystem 3.A0000 os A chars 41602022 machine 4018664 loader 0 size 26C8C0 checksum 1
+q1440.images.p.ntdll.section.known	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2807 .pdata 0 .mrdata 670 .00cfg 0 .rsrc 0 .reloc 0
+q1440.images.p.ntdll.section.known.region1	OK	-	-	ret1 err0 at 1000 size 173000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.ntdll.section.known.ws	OK	-	-	st 0 [0-0 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [1-2 valid1 count7 prot20 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0]
+q1440.images.p.kernel32.iat.region	OK	-	-	ret1 err0 at 89000 size 37000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.kernel32.iat.ws	OK	-	-	st 0 [0-0 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0]
+q1440.images.p.kernel32.region00	OK	-	-	ret1 err0 at 0 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.kernel32.region01	OK	-	-	ret1 err0 at 1000 size 87000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.kernel32.region02	OK	-	-	ret1 err0 at 88000 size 38000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.kernel32.region03	OK	-	-	ret1 err0 at C0000 size 2000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.kernel32.region04	OK	-	-	ret1 err0 at C2000 size 8000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.kernel32.regions_end	OK	-	-	at the end of the image
+q1440.images.p.kernel32.class3	OK	-	-	st 0 ret 48 alloc base aprot 80 type 1000000 size CF000 commit 7000 partition 0 node FFFFFFFF
+q1440.images.p.kernel32.class6	OK	-	-	st 0 ret 24 image base size CA000 flags 70
+q1440.images.p.kernel32.class5	OK	-	-	st 0 ret 8 pages 535
+q1440.images.p.kernel32.class2	OK	-	-	st 0 ret-length 18 max-length 2 device \Device\HarddiskVolume rest \Windows\System32\kernel32.dll
+q1440.images.p.kernel32.GetModuleFileName	OK	-	-	1 err 0 C:\Windows\System32\KERNEL32.DLL
+q1440.images.p.kernel32.GetModuleFileNameEx	OK	-	-	1 err 0 C:\Windows\System32\KERNEL32.DLL
+q1440.images.p.kernel32.GetModuleBaseName	OK	-	-	1 err 0 KERNEL32.DLL
+q1440.images.p.kernel32.GetModuleInformation	OK	-	-	1 err 0 base+0 size CA000 entry base+2D580
+q1440.images.p.kernel32.GetModuleHandleEx.address	OK	-	-	1 err 0 base+0
+q1440.images.p.kernel32.RtlPcToFileHeader	OK	-	-	base+0 base+0
+q1440.images.p.kernel32.RtlImageNtHeader	OK	-	-	base+F0
+q1440.images.p.kernel32.LdrGetDllHandle	OK	-	-	0 base+0
+q1440.images.p.kernel32.LdrGetDllHandleEx	OK	-	-	0 base+0
+q1440.images.p.kernel32.FindResource.version	OK	-	-	1
+q1440.images.p.kernel32.FindResource.err	OK	-	-	0
+q1440.images.p.kernel32.ldr	OK	-	-	C:\Windows\System32\KERNEL32.DLL | KERNEL32.DLL | max-len 2 2 size CA000 entry base+2D580
+q1440.images.p.kernel32.ldr.flags	OK	-	-	2CAACC count -1 tls 0 reason 4 stamp header checksum header original base signing 0 refcount 2 depflags 0 pathopt 4000 hotpatch 0
+q1440.images.p.kernel32.ldr.hash	OK	-	-	of the name links chained ddag 1 loadtime 1
+q1440.images.p.kernel32.ldr.parent	OK	-	-	0 switchback 1 tree 111 map 111
+q1440.images.p.kernel32.toolhelp	OK	-	-	place later size CA000 KERNEL32.DLL | C:\Windows\System32\KERNEL32.DLL count 65535/65535 id 1
+q1440.images.p.kernel32.EnumProcessModules	OK	-	-	later
+q1440.images.p.kernel32.class1	OK	-	-	st 0 [prot1 count0 shared0 node0: 5] [prot4 count0 shared0 node0: 2] [prot1 count1 shared1 node0: 1] [prot1 count7 shared1 node0: 33] [prot3 count7 shared1 node0: 36]
+q1440.images.p.kernel32.header	OK	-	-	machine 8664 stamp same sizeofimage CA000 headers 1000 align 1000/1000 chars 2022 dllchars 4160 subsystem 3 imagebase_in_memory base imagebase_in_file other checksum same
+q1440.images.p.kernel32.bytes0.headers	OK	-	-	va 0 vs 1000 raw 1000 differ 0 runs 0 tail: zero 0, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.kernel32.bytes1..text	OK	-	-	va 1000 vs 85063 raw 86000 differ 0 runs 0 tail: zero 3997, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.kernel32.bytes2.fothk	OK	-	-	va 87000 vs 1000 raw 1000 {87011+4 -} differ 4 runs 1 tail: zero 0, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.kernel32.bytes3..rdata	OK	-	-	va 88000 vs 37A40 raw 38000 {89F38+2E6 iat} {8A228+6 iat} {8A238+36 iat} {8A278+E iat} {8A290+8E iat} {8A328+66 iat} differ 7620 runs 104 tail: zero 1472, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.kernel32.bytes4..data	OK	-	-	va C0000 vs 1710 raw 1000 {C0230+E cookie} {C0B78+6 -} {C0BA2+4 -} {C0C30+1 -} {C0CC8+6 -} {C0D38+6 -} differ 35 runs 6 tail: zero 2288, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 60
+q1440.images.p.kernel32.bytes5..pdata	OK	-	-	va C2000 vs 4764 raw 5000 differ 0 runs 0 tail: zero 2204, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.kernel32.bytes6..didat	OK	-	-	va C7000 vs A8 raw 1000 differ 0 runs 0 tail: zero 3928, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.kernel32.bytes7..rsrc	OK	-	-	va C8000 vs 520 raw 1000 differ 0 runs 0 tail: zero 2784, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.kernel32.bytes8..reloc	OK	-	-	va C9000 vs 644 raw 1000 differ 0 runs 0 tail: zero 2492, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.kernel32.after_reading	OK	-	-	st 0 [0-0 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [1-1 valid1 count3 prot20 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [2-2 valid1 count7 prot20 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [3-3 valid1 count5 prot20 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0]
+q1440.images.p.kernel32.section.image.information	OK	-	-	st 0 entry in the module subsystem 3.A0000 os A chars 41602022 machine 4018664 loader 0 size D1700 checksum 1
+q1440.images.p.kernel32.section.image	OK	-	-	section 0 map 40000003 size CA000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 7620 .data 95 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+q1440.images.p.kernel32.section.image.region1	OK	-	-	ret1 err0 at 1000 size 87000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.kernel32.section.image.ws	OK	-	-	st 0 [0-0 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [1-1 valid1 count4 prot20 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [2-2 valid1 count7 prot20 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0]
+q1440.images.p.kernel32.section.image_again.information	OK	-	-	st 0 entry in the module subsystem 3.A0000 os A chars 41602022 machine 4018664 loader 0 size D1700 checksum 1
+q1440.images.p.kernel32.section.image_again	OK	-	-	section 0 map 40000003 size CA000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 7620 .data 95 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+q1440.images.p.kernel32.section.image_again.region1	OK	-	-	ret1 err0 at 1000 size 87000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.kernel32.section.image_again.ws	OK	-	-	st 0 [0-0 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [1-1 valid1 count4 prot20 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [2-2 valid1 count7 prot20 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0]
+q1440.images.p.kernel32.section.no_execute.information	OK	-	-	st 0 entry in the module subsystem 3.A0000 os A chars 41602022 machine 4018664 loader 0 size D1700 checksum 1
+q1440.images.p.kernel32.section.no_execute	OK	-	-	section 0 map 40000003 size CA000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 7620 .data 95 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+q1440.images.p.kernel32.section.no_execute.region1	OK	-	-	ret1 err0 at 1000 size C9000 alloc base aprot 2 state 1000 prot 2 type 1000000
+q1440.images.p.kernel32.section.no_execute.ws	OK	-	-	st 0 [0-0 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [1-1 valid1 count4 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [2-2 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0]
+q1440.images.p.kernel32.section.flat	OK	-	-	same as ReadFile 1 beyond the end zero 1 region D2000 file D1700 aprot 2 type 40000
+q1440.images.p.kernel32.section.known.information	OK	-	-	st 0 entry in the module subsystem 3.A0000 os A chars 41602022 machine 4018664 loader 0 size D1700 checksum 1
+q1440.images.p.kernel32.section.known	OK	-	-	section 0 map 40000003 size CA000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 7620 .data 95 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+q1440.images.p.kernel32.section.known.region1	OK	-	-	ret1 err0 at 1000 size 87000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.kernel32.section.known.ws	OK	-	-	st 0 [0-0 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [1-1 valid1 count4 prot20 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [2-2 valid1 count7 prot20 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0]
+q1440.images.p.user32.iat.region	OK	-	-	ret1 err0 at AA000 size 25000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.user32.iat.ws	OK	-	-	st 0 [0-0 valid1 count0 prot2 shared0 node0 locked0 large0 prio2 r0 orig0 bad0 hi0]
+q1440.images.p.user32.region00	OK	-	-	ret1 err0 at 0 size 1000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.user32.region01	OK	-	-	ret1 err0 at 1000 size A9000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.user32.region02	OK	-	-	ret1 err0 at AA000 size 25000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.user32.region03	OK	-	-	ret1 err0 at CF000 size 2000 alloc base aprot 80 state 1000 prot 4 type 1000000
+q1440.images.p.user32.region04	OK	-	-	ret1 err0 at D1000 size 1000 alloc base aprot 80 state 1000 prot 8 type 1000000
+q1440.images.p.user32.region05	OK	-	-	ret1 err0 at D2000 size F3000 alloc base aprot 80 state 1000 prot 2 type 1000000
+q1440.images.p.user32.regions_end	OK	-	-	at the end of the image
+q1440.images.p.user32.class3	OK	-	-	st 0 ret 48 alloc base aprot 80 type 1000000 size 1CA000 commit 8000 partition 0 node FFFFFFFF
+q1440.images.p.user32.class6	OK	-	-	st 0 ret 24 image base size 1C5000 flags 70
+q1440.images.p.user32.class5	OK	-	-	st 0 ret 8 pages 535
+q1440.images.p.user32.class2	OK	-	-	st 0 ret-length 18 max-length 2 device \Device\HarddiskVolume rest \Windows\System32\user32.dll
+q1440.images.p.user32.GetModuleFileName	OK	-	-	1 err 0 C:\Windows\System32\USER32.dll
+q1440.images.p.user32.GetModuleFileNameEx	OK	-	-	1 err 0 C:\Windows\System32\USER32.dll
+q1440.images.p.user32.GetModuleBaseName	OK	-	-	1 err 0 USER32.dll
+q1440.images.p.user32.GetModuleInformation	OK	-	-	1 err 0 base+0 size 1C5000 entry base+532E0
+q1440.images.p.user32.GetModuleHandleEx.address	OK	-	-	1 err 0 base+0
+q1440.images.p.user32.RtlPcToFileHeader	OK	-	-	base+0 base+0
+q1440.images.p.user32.RtlImageNtHeader	OK	-	-	base+F8
+q1440.images.p.user32.LdrGetDllHandle	OK	-	-	0 base+0
+q1440.images.p.user32.LdrGetDllHandleEx	OK	-	-	0 base+0
+q1440.images.p.user32.FindResource.version	OK	-	-	1
+q1440.images.p.user32.FindResource.err	OK	-	-	0
+q1440.images.p.user32.ldr	OK	-	-	C:\Windows\System32\USER32.dll | USER32.dll | max-len 2 2 size 1C5000 entry base+532E0
+q1440.images.p.user32.ldr.flags	OK	-	-	2CAAEC count 6 tls 0 reason 0 stamp header checksum header original base signing 0 refcount 2 depflags 0 pathopt 0 hotpatch 0
+q1440.images.p.user32.ldr.hash	OK	-	-	of the name links chained ddag 1 loadtime 1
+q1440.images.p.user32.ldr.parent	OK	-	-	program switchback 1 tree 111 map 111
+q1440.images.p.user32.toolhelp	OK	-	-	place later size 1C5000 USER32.dll | C:\Windows\System32\USER32.dll count 3/3 id 1
+q1440.images.p.user32.EnumProcessModules	OK	-	-	later
+q1440.images.p.user32.class1	OK	-	-	st 0 [prot1 count0 shared0 node0: 5] [prot4 count0 shared0 node0: 2] [prot1 count5 shared1 node0: 6] [prot1 count7 shared1 node0: 32] [prot3 count7 shared1 node0: 28]
+q1440.images.p.user32.header	OK	-	-	machine 8664 stamp same sizeofimage 1C5000 headers 1000 align 1000/1000 chars 2022 dllchars 4160 subsystem 2 imagebase_in_memory base imagebase_in_file other checksum same
+q1440.images.p.user32.bytes0.headers	OK	-	-	va 0 vs 1000 raw 1000 differ 0 runs 0 tail: zero 0, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.user32.bytes1..text	OK	-	-	va 1000 vs A7F58 raw A8000 differ 0 runs 0 tail: zero 168, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.user32.bytes2.fothk	OK	-	-	va A9000 vs 1000 raw 1000 {A9011+4 -} differ 4 runs 1 tail: zero 0, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.user32.bytes3..rdata	OK	-	-	va AA000 vs 24ABC raw 25000 {AAE78+3DE iat} {AB260+E iat} {AB278+6 iat} {AB288+6 iat} {AB298+5E iat} {AB300+16 iat} differ 6559 runs 44 tail: zero 1348, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.user32.bytes4..data	OK	-	-	va CF000 vs 2198 raw 1000 {CF138+D -} {CF158+6 -} {CF198+6 -} {CF1D8+6 -} {CF219+5 -} {CF258+6 -} differ 385 runs 25 tail: zero 3688, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 477
+q1440.images.p.user32.bytes5..pdata	OK	-	-	va D2000 vs 76B0 raw 8000 differ 0 runs 0 tail: zero 2384, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.user32.bytes6..didat	OK	-	-	va DA000 vs 110 raw 1000 differ 0 runs 0 tail: zero 3824, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.user32.bytes7..rsrc	OK	-	-	va DB000 vs E8E50 raw E9000 differ 0 runs 0 tail: zero 432, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.user32.bytes8..reloc	OK	-	-	va 1C4000 vs 5E8 raw 1000 differ 0 runs 0 tail: zero 2584, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+q1440.images.p.user32.after_reading	OK	-	-	st 0 [0-0 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [1-1 valid1 count1 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-3 valid1 count1 prot20 shared1 node0 locked0 large0 prio4 r0 orig1 bad0 hi0]
+q1440.images.p.user32.section.image.information	OK	-	-	st 0 entry in the module subsystem 2.A0000 os A chars 41602022 machine 4018664 loader 0 size 1CFD20 checksum 1
+q1440.images.p.user32.section.image	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 862 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+q1440.images.p.user32.section.image.region1	OK	-	-	ret1 err0 at 1000 size A9000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.user32.section.image.ws	OK	-	-	st 0 [0-0 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [1-1 valid1 count2 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-2 valid1 count2 prot20 shared1 node0 locked0 large0 prio4 r0 orig1 bad0 hi0]
+q1440.images.p.user32.section.image_again.information	OK	-	-	st 0 entry in the module subsystem 2.A0000 os A chars 41602022 machine 4018664 loader 0 size 1CFD20 checksum 1
+q1440.images.p.user32.section.image_again	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 862 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+q1440.images.p.user32.section.image_again.region1	OK	-	-	ret1 err0 at 1000 size A9000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.user32.section.image_again.ws	OK	-	-	st 0 [0-0 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [1-1 valid1 count2 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-2 valid1 count2 prot20 shared1 node0 locked0 large0 prio4 r0 orig1 bad0 hi0]
+q1440.images.p.user32.section.no_execute.information	OK	-	-	st 0 entry in the module subsystem 2.A0000 os A chars 41602022 machine 4018664 loader 0 size 1CFD20 checksum 1
+q1440.images.p.user32.section.no_execute	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 862 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+q1440.images.p.user32.section.no_execute.region1	OK	-	-	ret1 err0 at 1000 size 1C4000 alloc base aprot 2 state 1000 prot 2 type 1000000
+q1440.images.p.user32.section.no_execute.ws	OK	-	-	st 0 [0-0 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [1-1 valid1 count2 prot2 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-2 valid1 count2 prot2 shared1 node0 locked0 large0 prio4 r0 orig1 bad0 hi0]
+q1440.images.p.user32.section.flat	OK	-	-	same as ReadFile 1 beyond the end zero 1 region 1D0000 file 1CFD20 aprot 2 type 40000
+q1440.images.p.user32.section.known.information	OK	-	-	st 0 entry in the module subsystem 2.A0000 os A chars 41602022 machine 4018664 loader 0 size 1CFD20 checksum 1
+q1440.images.p.user32.section.known	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 862 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+q1440.images.p.user32.section.known.region1	OK	-	-	ret1 err0 at 1000 size A9000 alloc base aprot 80 state 1000 prot 20 type 1000000
+q1440.images.p.user32.section.known.ws	OK	-	-	st 0 [0-0 valid1 count7 prot2 shared1 node0 locked0 large0 prio5 r0 orig1 bad0 hi0] [1-1 valid1 count2 prot20 shared1 node0 locked0 large0 prio2 r0 orig1 bad0 hi0] [2-2 valid1 count2 prot20 shared1 node0 locked0 large0 prio4 r0 orig1 bad0 hi0]
+q1440.images.p.about.end	OK	-	-	1
+q1440.images.p.run	OK	0x00000000	-	lines=865
+q1440.images.end	INFO	-	-	starts=1
+q1440.place.setup	OK	0	0	file's DllCharacteristics 160, ImageBase 140000000
+q1440.place.file.first	OK	0	0	at the file's ImageBase 0, same as first 1, header in memory says its place, above 4 GiB 1, modulo 64K 0
+q1440.place.file.again	OK	0	0	at the file's ImageBase 0, same as first 1, header in memory says its place, above 4 GiB 1, modulo 64K 0
+q1440.place.copy1	OK	0	0	at the file's ImageBase 0, same as first 0, header in memory says its place, above 4 GiB 1, modulo 64K 0
+q1440.place.copy2	OK	0	0	at the file's ImageBase 0, same as first 0, header in memory says its place, above 4 GiB 1, modulo 64K 0
+q1440.place.copy3	OK	0	0	at the file's ImageBase 0, same as first 0, header in memory says its place, above 4 GiB 1, modulo 64K 0
+q1440.place.not_dynamic	OK	0	0	at the file's ImageBase 1, same as first 0, header in memory says its place, above 4 GiB 1, modulo 64K 0
+q1440.place.no_high_entropy	OK	0	0	at the file's ImageBase 0, same as first 0, header in memory says its place, above 4 GiB 1, modulo 64K 0
+q1440.place.address0	OK	0	0	7FF7BC630000
+q1440.place.address1	OK	0	0	7FF7BC630000
+q1440.place.address2	OK	0	0	7FF6281A0000
+q1440.place.address3	OK	0	0	7FF769EA0000
+q1440.place.address4	OK	0	0	7FF7B25A0000
+q1440.place.address5	OK	0	0	140000000
+q1440.place.address6	OK	0	0	7FF62B7B0000
+q1440.place.end	INFO	-	-	starts=1

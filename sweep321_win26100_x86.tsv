@@ -1,0 +1,191 @@
+#oracle v2 suite=q1440mix ptr=4 groups=3
+q1440.recv.waiting.WSARecv.PAGE_NOACCESS	OK	0x00000000	-	start=-1/997 event=set result=1/0 bytes=10 Internal=00000000 memory=0123456789 the next recv=-1/10035 after one more byte=1/0
+q1440.recv.waiting.WSARecv.PAGE_READONLY	OK	0x00000000	-	start=-1/997 event=set result=1/0 bytes=10 Internal=00000000 memory=0123456789 the next recv=-1/10035 after one more byte=1/0
+q1440.recv.waiting.WSARecv.VirtualFree	OK	0x00000000	-	start=-1/997 VirtualFree=1 event=set result=1/0 bytes=10 Internal=00000000 the next recv=-1/10035 after one more byte=1/0
+q1440.recv.waiting.WSARecv.left_alone	OK	0x00000000	-	start=-1/997 event=set result=1/0 bytes=10 Internal=00000000 memory=0123456789 the next recv=-1/10035 after one more byte=1/0
+q1440.recv.waiting.WSARecv_17_buffers.PAGE_NOACCESS	OK	0x00000000	-	start=-1/997 event=set result=1/0 bytes=10 Internal=00000000 memory=0123456789 the next recv=-1/10035 after one more byte=1/0
+q1440.recv.waiting.WSARecv_17_buffers.PAGE_READONLY	OK	0x00000000	-	start=-1/997 event=set result=1/0 bytes=10 Internal=00000000 memory=0123456789 the next recv=-1/10035 after one more byte=1/0
+q1440.recv.waiting.WSARecv_17_buffers.VirtualFree	OK	0x00000000	-	start=-1/997 VirtualFree=1 event=set result=1/0 bytes=10 Internal=00000000 the next recv=-1/10035 after one more byte=1/0
+q1440.recv.waiting.WSARecv_17_buffers.left_alone	OK	0x00000000	-	start=-1/997 event=set result=1/0 bytes=10 Internal=00000000 memory=0123456789 the next recv=-1/10035 after one more byte=1/0
+q1440.recv.waiting.ReadFile.PAGE_NOACCESS	OK	0x00000000	-	start=-1/997 event=set result=1/0 bytes=10 Internal=00000000 memory=0123456789 the next recv=-1/10035 after one more byte=1/0
+q1440.recv.waiting.ReadFile.PAGE_READONLY	OK	0x00000000	-	start=-1/997 event=set result=1/0 bytes=10 Internal=00000000 memory=0123456789 the next recv=-1/10035 after one more byte=1/0
+q1440.recv.waiting.ReadFile.VirtualFree	OK	0x00000000	-	start=-1/997 VirtualFree=1 event=set result=1/0 bytes=10 Internal=00000000 the next recv=-1/10035 after one more byte=1/0
+q1440.recv.waiting.ReadFile.left_alone	OK	0x00000000	-	start=-1/997 event=set result=1/0 bytes=10 Internal=00000000 memory=0123456789 the next recv=-1/10035 after one more byte=1/0
+q1440.recv.data_waits.recv	OK	0x00000000	-	result=-1/10053 bytes=0 the next recv=-1/10053 the other side sends=-1/10054
+q1440.recv.data_waits.recv.MSG_WAITALL	OK	0x00000000	-	result=-1/10014 bytes=0 the next recv=10/0 the other side sends=1/0
+q1440.recv.data_waits.WSARecv.1_buffer	OK	0x00000000	-	result=-1/10053 bytes=0 the next recv=-1/10053 the other side sends=-1/10054
+q1440.recv.data_waits.WSARecv.2_buffers	OK	0x00000000	-	result=-1/10053 bytes=0 the next recv=-1/10053 the other side sends=-1/10054
+q1440.recv.data_waits.WSARecv.16_buffers	OK	0x00000000	-	result=-1/10053 bytes=0 the next recv=-1/10053 the other side sends=-1/10054
+q1440.recv.data_waits.WSARecv.17_buffers	OK	0x00000000	-	result=-1/10053 bytes=0 the next recv=-1/10053 the other side sends=-1/10054
+q1440.recv.data_waits.WSARecv.20_buffers.the_last_bad	OK	0x00000000	-	result=0/0 bytes=10 the next recv=-1/10035 the other side sends=1/0
+q1440.recv.data_waits.WSARecv.overlapped.1_buffer	OK	0x00000000	-	result=-1/10053 bytes=0 the next recv=-1/10053 the other side sends=-1/10054
+q1440.recv.data_waits.WSARecv.overlapped.17_buffers	OK	0x00000000	-	result=-1/10053 bytes=0 the next recv=-1/10053 the other side sends=-1/10054
+q1440.recv.data_waits.WSARecv.MSG_WAITALL.overlapped	OK	0x00000000	-	result=-1/10014 bytes=0 the next recv=10/0 the other side sends=1/0
+q1440.recv.data_waits.recvfrom	OK	0x00000000	-	result=-1/10053 bytes=0 the next recv=-1/10053 the other side sends=-1/10054
+q1440.recv.data_waits.recv.MSG_PEEK	OK	0x00000000	-	result=-1/10014 bytes=0 the next recv=10/0 the other side sends=1/0
+q1440.recv.no_data_yet.recv	OK	0x00000000	-	result=-1/10014 bytes=0 the next recv=10/0 the other side sends=1/0
+q1440.recv.no_data_yet.recv.MSG_WAITALL	OK	0x00000000	-	result=-1/10014 bytes=0 the next recv=10/0 the other side sends=1/0
+q1440.recv.no_data_yet.WSARecv.1_buffer	OK	0x00000000	-	result=-1/10014 bytes=0 the next recv=10/0 the other side sends=1/0
+q1440.recv.no_data_yet.WSARecv.2_buffers	OK	0x00000000	-	result=-1/10014 bytes=0 the next recv=10/0 the other side sends=1/0
+q1440.recv.no_data_yet.WSARecv.16_buffers	OK	0x00000000	-	result=-1/10014 bytes=0 the next recv=10/0 the other side sends=1/0
+q1440.recv.no_data_yet.WSARecv.17_buffers	OK	0x00000000	-	result=-1/10014 bytes=0 the next recv=10/0 the other side sends=1/0
+q1440.recv.no_data_yet.WSARecv.20_buffers.the_last_bad	OK	0x00000000	-	result=-1/10014 bytes=0 the next recv=10/0 the other side sends=1/0
+q1440.recv.no_data_yet.WSARecv.overlapped.1_buffer	OK	0x00000000	-	result=-1/10014 bytes=0 the next recv=10/0 the other side sends=1/0
+q1440.recv.no_data_yet.WSARecv.overlapped.17_buffers	OK	0x00000000	-	result=-1/10014 bytes=0 the next recv=10/0 the other side sends=1/0
+q1440.recv.no_data_yet.WSARecv.MSG_WAITALL.overlapped	OK	0x00000000	-	result=-1/10014 bytes=0 the next recv=10/0 the other side sends=1/0
+q1440.recv.no_data_yet.recvfrom	OK	0x00000000	-	result=-1/10014 bytes=0 the next recv=10/0 the other side sends=1/0
+q1440.recv.no_data_yet.recv.MSG_PEEK	OK	0x00000000	-	result=-1/10014 bytes=0 the next recv=10/0 the other side sends=1/0
+q1440.recv.end	INFO	-	-	starts=37
+q1440.resolve.ncalrpc.bad_interface.no_endpoint	OK	0x00000000	-	binding=0 EXC:C0000005 then "ncalrpc:"
+q1440.resolve.ncalrpc.bad_interface.with_endpoint	OK	0x00000000	-	binding=0 RpcEpResolveBinding=0 then "ncalrpc:[q1440ep]"
+q1440.resolve.ncalrpc.NULL_interface.no_endpoint	OK	0x00000000	-	binding=0 EXC:C0000005 then "ncalrpc:"
+q1440.resolve.ncalrpc.table_with_a_bad_string.no_endpoint	OK	0x00000000	-	binding=0 EXC:C0000005 then "ncalrpc:"
+q1440.resolve.ncalrpc.table_with_a_bad_string.with_endpoint	OK	0x00000000	-	binding=0 RpcEpResolveBinding=0 then "ncalrpc:[q1440ep]"
+q1440.resolve.ncalrpc.table_names_the_endpoint	OK	0x00000000	-	binding=0 RpcEpResolveBinding=0 then "ncalrpc:[q1440tab]"
+q1440.resolve.ncalrpc.table_of_another_protocol	OK	0x00000000	-	binding=0 RpcEpResolveBinding=1753 then "ncalrpc:"
+q1440.resolve.ncalrpc.empty_table.nobody_registered	OK	0x00000000	-	binding=0 RpcEpResolveBinding=1753 then "ncalrpc:"
+q1440.resolve.ncalrpc.length_0	OK	0x00000000	-	binding=0 RpcEpResolveBinding=1753 then "ncalrpc:"
+q1440.resolve.ncacn_ip_tcp.bad_interface.no_endpoint	OK	0x00000000	-	binding=0 EXC:C0000005 then "ncacn_ip_tcp:127.0.0.1"
+q1440.resolve.ncacn_ip_tcp.bad_interface.with_endpoint	OK	0x00000000	-	binding=0 RpcEpResolveBinding=0 then "ncacn_ip_tcp:127.0.0.1[49999]"
+q1440.resolve.ncacn_ip_tcp.NULL_interface.no_endpoint	OK	0x00000000	-	binding=0 EXC:C0000005 then "ncacn_ip_tcp:127.0.0.1"
+q1440.resolve.ncacn_ip_tcp.table_with_a_bad_string.no_endpoint	OK	0x00000000	-	binding=0 EXC:C0000005 then "ncacn_ip_tcp:127.0.0.1"
+q1440.resolve.ncacn_ip_tcp.table_with_a_bad_string.with_endpoint	OK	0x00000000	-	binding=0 RpcEpResolveBinding=0 then "ncacn_ip_tcp:127.0.0.1[49999]"
+q1440.resolve.ncacn_ip_tcp.table_names_the_endpoint	OK	0x00000000	-	binding=0 RpcEpResolveBinding=0 then "ncacn_ip_tcp:127.0.0.1[49998]"
+q1440.resolve.ncacn_ip_tcp.table_of_another_protocol	OK	0x00000000	-	binding=0 RpcEpResolveBinding=1753 then "ncacn_ip_tcp:127.0.0.1"
+q1440.resolve.ncacn_ip_tcp.empty_table.nobody_registered	OK	0x00000000	-	binding=0 RpcEpResolveBinding=1753 then "ncacn_ip_tcp:127.0.0.1"
+q1440.resolve.ncacn_ip_tcp.length_0	OK	0x00000000	-	binding=0 RpcEpResolveBinding=1753 then "ncacn_ip_tcp:127.0.0.1"
+q1440.resolve.ncacn_np.bad_interface.no_endpoint	OK	0x00000000	-	binding=0 EXC:C0000005 then "ncacn_np:"
+q1440.resolve.ncacn_np.bad_interface.with_endpoint	OK	0x00000000	-	binding=0 RpcEpResolveBinding=0 then "ncacn_np:[\\pipe\\q1440ep]"
+q1440.resolve.ncacn_np.NULL_interface.no_endpoint	OK	0x00000000	-	binding=0 EXC:C0000005 then "ncacn_np:"
+q1440.resolve.ncacn_np.table_with_a_bad_string.no_endpoint	OK	0x00000000	-	binding=0 EXC:C0000005 then "ncacn_np:"
+q1440.resolve.ncacn_np.table_with_a_bad_string.with_endpoint	OK	0x00000000	-	binding=0 RpcEpResolveBinding=0 then "ncacn_np:[\\pipe\\q1440ep]"
+q1440.resolve.ncacn_np.table_names_the_endpoint	OK	0x00000000	-	binding=0 RpcEpResolveBinding=0 then "ncacn_np:[\\pipe\\q1440tab]"
+q1440.resolve.ncacn_np.table_of_another_protocol	OK	0x00000000	-	binding=0 RpcEpResolveBinding=1753 then "ncacn_np:"
+q1440.resolve.ncacn_np.empty_table.nobody_registered	OK	0x00000000	-	binding=0 RpcEpResolveBinding=1753 then "ncacn_np:"
+q1440.resolve.ncacn_np.length_0	OK	0x00000000	-	binding=0 RpcEpResolveBinding=1753 then "ncacn_np:"
+q1440.resolve.end	INFO	-	-	starts=28
+q1440.lines.msxml3.LF	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[x\Ay] </(2,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.CR	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[x\A] text(2,1)[y] </(2,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.CRLF	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[x\A] text(1,7)[y] </(2,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.LF_LF	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[x\A\Ay] </(3,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.CR_CR	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[x\A] text(1,6)[\A] text(3,1)[y] </(3,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.LF_CR	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[x\A\A] text(3,1)[y] </(3,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.CR_LF_CRLF	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[x\A] text(2,1)[y\Az\A] text(2,6)[w] </(3,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.LF_first	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[\Ax] </(2,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.CR_first	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[\A] text(2,1)[x] </(2,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.LF_only	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[\A] </(2,3)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.CR_only	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[\A] </(2,3)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.LF_between	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[\A] <(2,5)[b] </(2,5)[b] text(2,5)[\A] </(3,3)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.CR_between	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[\A] <(2,5)[b] </(2,5)[b] text(2,5)[\A] </(3,3)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.CR_in_the_tag	OK	0x00000000	-	 start(0,0) <(2,7)[a] text(2,7)[x] </(2,10)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.LF_in_the_tag	OK	0x00000000	-	 start(0,0) <(2,7)[a] text(2,7)[x] </(2,10)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.CR_in_the_value	OK	0x00000000	-	 start(0,0) <(2,4)[a] text(2,4)[x] </(2,7)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.two_units	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[\D83D\DE00y] </(1,9)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.e_acute	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[\E9y] </(1,8)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.amp	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[L1 ] text(1,8)[&] text(1,12)[ L2] </(1,17)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.amp_CRLF	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[L1 ] text(1,8)[&] text(1,12)[ L2\A] text(1,17)[L3] </(2,5)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.amp_first	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,5)[&] text(1,9)[x] </(1,12)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.char_reference	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[x] text(1,7)[A] text(1,10)[y] </(1,13)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.comment	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[x] text(2,6)[y] </(2,9)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.CDATA	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[x] text(1,14)[q\Ar] text(2,5)[y] </(2,8)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.pi	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[x] pi(1,9)[p] text(2,4)[y] </(2,7)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.tab	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[\9x] </(1,8)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.NEL	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[x\85y] </(1,9)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.U+2028	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[x\2028y] </(1,9)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.CR_CRLF	OK	0x00000000	-	 start(0,0) <(1,4)[a] text(1,4)[x\A] text(1,6)[\A] text(1,8)[y] </(3,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.LF_before_the_root	OK	0x00000000	-	 start(0,0) <(2,4)[a] text(2,4)[x] </(2,7)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.CR_before_the_root	OK	0x00000000	-	 start(0,0) <(2,4)[a] text(2,4)[x] </(2,7)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.LF	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[x\Ay] </(2,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.CR	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[x\Dy] </(2,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.CRLF	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[x\D\Ay] </(2,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.LF_LF	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[x\A\Ay] </(3,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.CR_CR	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[x\D\Dy] </(3,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.LF_CR	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[x\A\Dy] </(3,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.CR_LF_CRLF	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[x\Dy\Az\D\Aw] </(3,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.LF_first	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[\Ax] </(2,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.CR_first	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[\Dx] </(2,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.LF_only	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[\A] </(2,3)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.CR_only	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[\D] </(2,3)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.LF_between	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[\A] <(2,5)[b] </(2,5)[b] text(2,5)[\A] </(3,3)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.CR_between	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[\D] <(2,5)[b] </(2,5)[b] text(2,5)[\D] </(3,3)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.CR_in_the_tag	OK	0x00000000	-	feature=00000000 start(0,0) <(2,7)[a] text(2,7)[x] </(2,10)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.LF_in_the_tag	OK	0x00000000	-	feature=00000000 start(0,0) <(2,7)[a] text(2,7)[x] </(2,10)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.CR_in_the_value	OK	0x00000000	-	feature=00000000 start(0,0) <(2,4)[a] text(2,4)[x] </(2,7)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.two_units	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[\D83D\DE00y] </(1,9)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.e_acute	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[\E9y] </(1,8)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.amp	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[L1 ] text(1,8)[&] text(1,12)[ L2] </(1,17)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.amp_CRLF	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[L1 ] text(1,8)[&] text(1,12)[ L2\D\AL3] </(2,5)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.amp_first	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,5)[&] text(1,9)[x] </(1,12)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.char_reference	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[x] text(1,7)[A] text(1,10)[y] </(1,13)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.comment	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[x] text(2,6)[y] </(2,9)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.CDATA	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[x] text(1,14)[q\Ar] text(2,5)[y] </(2,8)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.pi	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[x] pi(1,9)[p] text(2,4)[y] </(2,7)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.tab	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[\9x] </(1,8)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.NEL	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[x\85y] </(1,9)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.U+2028	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[x\2028y] </(1,9)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.CR_CRLF	OK	0x00000000	-	feature=00000000 start(0,0) <(1,4)[a] text(1,4)[x\D\D\Ay] </(3,4)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.LF_before_the_root	OK	0x00000000	-	feature=00000000 start(0,0) <(2,4)[a] text(2,4)[x] </(2,7)[a] end(0,0) parse=00000000
+q1440.lines.msxml3.normalize-line-breaks_off.CR_before_the_root	OK	0x00000000	-	feature=00000000 start(0,0) <(2,4)[a] text(2,4)[x] </(2,7)[a] end(0,0) parse=00000000
+q1440.lines.msxml6.LF	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(2,2)[x\Ay] </(2,5)[a] end(2,5) parse=00000000
+q1440.lines.msxml6.CR	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,5)[x] text(2,0)[\A] text(2,2)[y] </(2,5)[a] end(2,5) parse=00000000
+q1440.lines.msxml6.CRLF	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,5)[x] text(2,0)[\A] text(2,2)[y] </(2,5)[a] end(2,5) parse=00000000
+q1440.lines.msxml6.LF_LF	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(3,2)[x\A\Ay] </(3,5)[a] end(3,5) parse=00000000
+q1440.lines.msxml6.CR_CR	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,5)[x] text(2,0)[\A] text(3,0)[\A] text(3,2)[y] </(3,5)[a] end(3,5) parse=00000000
+q1440.lines.msxml6.LF_CR	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(2,1)[x\A] text(3,0)[\A] text(3,2)[y] </(3,5)[a] end(3,5) parse=00000000
+q1440.lines.msxml6.CR_LF_CRLF	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,5)[x] text(2,0)[\A] text(3,2)[y\Az] text(4,0)[\A] text(4,2)[w] </(4,5)[a] end(4,5) parse=00000000
+q1440.lines.msxml6.LF_first	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(2,2)[\Ax] </(2,5)[a] end(2,5) parse=00000000
+q1440.lines.msxml6.CR_first	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(2,0)[\A] text(2,2)[x] </(2,5)[a] end(2,5) parse=00000000
+q1440.lines.msxml6.LF_only	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(2,1)[\A] </(2,4)[a] end(2,4) parse=00000000
+q1440.lines.msxml6.CR_only	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(2,0)[\A] </(2,4)[a] end(2,4) parse=00000000
+q1440.lines.msxml6.LF_between	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(2,1)[\A] <(2,4)[b] </(2,4)[b] text(3,1)[\A] </(3,4)[a] end(3,4) parse=00000000
+q1440.lines.msxml6.CR_between	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(2,0)[\A] <(2,4)[b] </(2,4)[b] text(3,0)[\A] </(3,4)[a] end(3,4) parse=00000000
+q1440.lines.msxml6.CR_in_the_tag	OK	0x00000000	-	 start(1,0) <(2,6)[a] text(2,8)[x] </(2,11)[a] end(2,11) parse=00000000
+q1440.lines.msxml6.LF_in_the_tag	OK	0x00000000	-	 start(1,0) <(2,6)[a] text(2,8)[x] </(2,11)[a] end(2,11) parse=00000000
+q1440.lines.msxml6.CR_in_the_value	OK	0x00000000	-	 start(1,0) <(2,3)[a] text(2,5)[x] </(2,8)[a] end(2,8) parse=00000000
+q1440.lines.msxml6.two_units	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,6)[\D83D\DE00y] </(1,9)[a] end(1,9) parse=00000000
+q1440.lines.msxml6.e_acute	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,6)[\E9y] </(1,9)[a] end(1,9) parse=00000000
+q1440.lines.msxml6.amp	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,7)[L1 ] text(1,11)[&] text(1,15)[ L2] </(1,18)[a] end(1,18) parse=00000000
+q1440.lines.msxml6.amp_CRLF	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,7)[L1 ] text(1,11)[&] text(1,15)[ L2] text(2,0)[\A] text(2,3)[L3] </(2,6)[a] end(2,6) parse=00000000
+q1440.lines.msxml6.amp_first	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,8)[&] text(1,10)[x] </(1,13)[a] end(1,13) parse=00000000
+q1440.lines.msxml6.char_reference	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,5)[x] text(1,9)[A] text(1,11)[y] </(1,14)[a] end(1,14) parse=00000000
+q1440.lines.msxml6.comment	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,5)[x] text(2,7)[y] </(2,10)[a] end(2,10) parse=00000000
+q1440.lines.msxml6.CDATA	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,5)[x] text(2,4)[q\Ar] text(2,6)[y] </(2,9)[a] end(2,9) parse=00000000
+q1440.lines.msxml6.pi	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,5)[x] pi(2,3)[p] text(2,5)[y] </(2,8)[a] end(2,8) parse=00000000
+q1440.lines.msxml6.tab	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,6)[\9x] </(1,9)[a] end(1,9) parse=00000000
+q1440.lines.msxml6.NEL	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,7)[x\85y] </(1,10)[a] end(1,10) parse=00000000
+q1440.lines.msxml6.U+2028	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,7)[x\2028y] </(1,10)[a] end(1,10) parse=00000000
+q1440.lines.msxml6.CR_CRLF	OK	0x00000000	-	 start(1,0) <(1,3)[a] text(1,5)[x] text(2,0)[\A] text(3,0)[\A] text(3,2)[y] </(3,5)[a] end(3,5) parse=00000000
+q1440.lines.msxml6.LF_before_the_root	OK	0x00000000	-	 start(1,0) <(2,3)[a] text(2,5)[x] </(2,8)[a] end(2,8) parse=00000000
+q1440.lines.msxml6.CR_before_the_root	OK	0x00000000	-	 start(1,0) <(2,3)[a] text(2,5)[x] </(2,8)[a] end(2,8) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.LF	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(2,2)[x\Ay] </(2,5)[a] end(2,5) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.CR	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,5)[x] text(2,0)[\A] text(2,2)[y] </(2,5)[a] end(2,5) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.CRLF	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,5)[x] text(2,0)[\A] text(2,2)[y] </(2,5)[a] end(2,5) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.LF_LF	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(3,2)[x\A\Ay] </(3,5)[a] end(3,5) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.CR_CR	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,5)[x] text(2,0)[\A] text(3,0)[\A] text(3,2)[y] </(3,5)[a] end(3,5) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.LF_CR	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(2,1)[x\A] text(3,0)[\A] text(3,2)[y] </(3,5)[a] end(3,5) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.CR_LF_CRLF	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,5)[x] text(2,0)[\A] text(3,2)[y\Az] text(4,0)[\A] text(4,2)[w] </(4,5)[a] end(4,5) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.LF_first	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(2,2)[\Ax] </(2,5)[a] end(2,5) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.CR_first	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(2,0)[\A] text(2,2)[x] </(2,5)[a] end(2,5) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.LF_only	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(2,1)[\A] </(2,4)[a] end(2,4) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.CR_only	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(2,0)[\A] </(2,4)[a] end(2,4) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.LF_between	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(2,1)[\A] <(2,4)[b] </(2,4)[b] text(3,1)[\A] </(3,4)[a] end(3,4) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.CR_between	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(2,0)[\A] <(2,4)[b] </(2,4)[b] text(3,0)[\A] </(3,4)[a] end(3,4) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.CR_in_the_tag	OK	0x00000000	-	feature=80070057 start(1,0) <(2,6)[a] text(2,8)[x] </(2,11)[a] end(2,11) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.LF_in_the_tag	OK	0x00000000	-	feature=80070057 start(1,0) <(2,6)[a] text(2,8)[x] </(2,11)[a] end(2,11) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.CR_in_the_value	OK	0x00000000	-	feature=80070057 start(1,0) <(2,3)[a] text(2,5)[x] </(2,8)[a] end(2,8) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.two_units	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,6)[\D83D\DE00y] </(1,9)[a] end(1,9) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.e_acute	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,6)[\E9y] </(1,9)[a] end(1,9) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.amp	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,7)[L1 ] text(1,11)[&] text(1,15)[ L2] </(1,18)[a] end(1,18) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.amp_CRLF	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,7)[L1 ] text(1,11)[&] text(1,15)[ L2] text(2,0)[\A] text(2,3)[L3] </(2,6)[a] end(2,6) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.amp_first	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,8)[&] text(1,10)[x] </(1,13)[a] end(1,13) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.char_reference	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,5)[x] text(1,9)[A] text(1,11)[y] </(1,14)[a] end(1,14) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.comment	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,5)[x] text(2,7)[y] </(2,10)[a] end(2,10) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.CDATA	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,5)[x] text(2,4)[q\Ar] text(2,6)[y] </(2,9)[a] end(2,9) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.pi	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,5)[x] pi(2,3)[p] text(2,5)[y] </(2,8)[a] end(2,8) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.tab	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,6)[\9x] </(1,9)[a] end(1,9) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.NEL	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,7)[x\85y] </(1,10)[a] end(1,10) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.U+2028	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,7)[x\2028y] </(1,10)[a] end(1,10) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.CR_CRLF	OK	0x00000000	-	feature=80070057 start(1,0) <(1,3)[a] text(1,5)[x] text(2,0)[\A] text(3,0)[\A] text(3,2)[y] </(3,5)[a] end(3,5) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.LF_before_the_root	OK	0x00000000	-	feature=80070057 start(1,0) <(2,3)[a] text(2,5)[x] </(2,8)[a] end(2,8) parse=00000000
+q1440.lines.msxml6.normalize-line-breaks_off.CR_before_the_root	OK	0x00000000	-	feature=80070057 start(1,0) <(2,3)[a] text(2,5)[x] </(2,8)[a] end(2,8) parse=00000000
+q1440.lines.end	INFO	-	-	starts=1

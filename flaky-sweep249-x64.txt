@@ -1,0 +1,16 @@
+q1440.filter.timer_due.100_posted
+q1440.lost.12000_events_of_A_then_Z
+q1440.lost.a_move_then_9998_key_events
+q1440.lost.B_held_while_A_goes_down_and_up_4000_times
+q1440.raw.10001_moves_of_1.one_call
+q1440.raw.12000_moves_of_1.a_call_for_each
+q1440.raw.25000_moves_of_1.one_call
+q1440.repeat.2_downs.another_key.3_downs
+q1440.repeat.3_downs_with_ups
+q1440.repeat.5_downs_and_an_up
+q1440.repeat.5_downs_of_an_extended_key
+q1440.repeat.5_downs.one_call
+q1440.repeat.5_downs.scan_code_set
+q1440.repeat.5_downs.WM_INPUT_asked_for
+q1440.wheel.120,-120
+q1440.wheel.horizontal,horizontal

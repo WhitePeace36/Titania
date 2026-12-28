@@ -1,0 +1,96 @@
+#oracle v2 suite=s136 ptr=4 groups=7
+q1440.env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.env.end	INFO	-	-	starts=1
+q1440.s136_reprobe.S136-RP-01.ole32_file_moniker_common_prefix_char_backtrack	OK	1	0	0:00000000:C:\alpha\beta\ 1:00000000:C:\alpha\beta 2:00000000:C:\alpha\beta 3:00000000:C:\dir 4:00000000:C:\ 5:00000000:C:\ 6:00000000:rel 7:00000000:\\srv\sh\ 8:00000000:C:\a 9:00000000:C:\alpha\beta
+q1440.s136_reprobe.S136-RP-02.ntmarta_acc_rewrite_and_entries_edges	OK	1	0	gee=n:0:0,e:0:0,1:0:1 set=0,0 nr=0,2 hr=0,6 fi=0 caps=1
+q1440.s136_reprobe.S136-RP-03.crypt32_export_pubkey_from_bcrypt_handle	OK	1	0	nul=0/3221225480 enc0=0/2 rsa=q:1:1,sm:0/234:1,ok:1[1.2.840.113549.1.1.1]:1 ec=q:1:1,ok:1[1.2.840.10045.2.1]:1
+q1440.s136_reprobe.S136-RP-04.gdi_plgblt_rotated_sheared_degenerate_mask	OK	1	0	aa=1 rot=1:1122EE shr=1 deg=1 w0=1 neg=1 m1=1:1122EE,555555 m32=0 inv=0
+q1440.s136_reprobe.S136-RP-05.richedit_displayband_formatrange_and_txgetdroptarget	OK	1	0	db=1,1,1 fr=1,1,14 cts=00000000,00000000 dt=n:80070057,ok:00000000:1,qi:00000000,dl:00000000
+q1440.s136_reprobe.S136-RP-06.wmi_create_class_enum_and_exec_notif_query	OK	1	0	co=00000000,00000000 ce=nul:800706F4,ok:00000000,nx:00000000:1,mis:80041010 nq=nul:800706F4,bl:80041008,bq:80041008,ok:80041003
+q1440.s136_reprobe.end	INFO	-	-	starts=1
+q1440.s136_nt_k32.S136-WO-01.k32_temp_filename_unique_prefix_and_missing_dir	OK	1	0	u0=1:1 u1=1234:0[XY1234.tmp] u2=0055[LON55.tmp] u3=000A[A.tmp] mis=0/267
+q1440.s136_nt_k32.S136-WO-02.k32_searchpath_ext_dot_null_and_shortbuf	OK	1	0	nd=0/2 dot=1:1 he=1 semi=1 sh=1 ex=1
+q1440.s136_nt_k32.S136-WO-03.k32_need_curdir_and_get_short_path_nonexist	OK	1	0	ncd=u:1,1 e:0,1 s:0,0 sp=mis:0/2 wc:0/123 z:1/kept
+q1440.s136_nt_k32.S136-WO-04.k32_file_attrs_ex_and_setfileinfo_by_handle	OK	1	0	lvl=0/87 mis=0/2 eof=1:123 bas=1 ren=0 disp=1 gone=1
+q1440.s136_nt_k32.S136-WO-05.nt_create_section_and_map_view_error_precedence	OK	1	0	cs=z:C00000F2,cf:C00000F4,p0:C0000045,a0:C00000F4,ok:00000000 mv=ua:C0000220,ih:C000000D,pr:C0000022,ok:00000000:4096
+q1440.s136_nt_k32.S136-WO-06.k32_wow64_dir2_and_iswow64process2	OK	1	0	d2=386:1,0:1,sm:1,64:0/160,unk:0/160 w2=ok:1:014C,8664 nn:1:014C bad:0/6
+q1440.s136_nt_k32.S136-WO-07.k32_thread_info_and_ideal_processor_ex	OK	1	0	ti=g:1:2,s:1:3,bc:0/87,bs:0/24 ip=g:1,s:1,bg:0/87,bn:0/87
+q1440.s136_nt_k32.S136-WO-08.k32_process_mitigation_policies_matrix	OK	1	0	ok=1,1,1,1 bp=0/87 l0=0/87 l2=0/87 l8=0/87 bh=0/6
+q1440.s136_nt_k32.S136-WO-09.nt_rtl_compress_buffer_xpress_and_chunk_edges	OK	1	0	ws=n:C000000D,d:C000000D,b:C000025F,x:00000000,xh:00000000 x=c:00000000,sm:C0000023,d:00000000:1
+q1440.s136_nt_k32.S136-WO-10.k32_heap_create_alloc_realloc_size_validate_edges	OK	1	0	p0=1:0 p2=1:128:1 ip=1 v=1,1 lk=1,1 hi=1/kept
+q1440.s136_nt_k32.S136-WO-11.k32_virtual_alloc_protect_query_lock_edges	OK	1	0	va=f0:0/87,s0:0/87 vp=n:0/998,g:1:104 vf=r:0/87,c:0/87,dc:1:2000,rel:1
+q1440.s136_nt_k32.S136-WO-12.k32_file_lock_unlock_ex_overlap_and_zero_len	OK	1	0	sh=1,1 cf=0/33 z=1,1 eof=1 ub=0/158 u=1,1
+q1440.s136_nt_k32.S136-WO-13.k32_waitable_timer_manual_sync_cancel_and_apc	OK	1	0	bf=0/87 mis=0/2 np=0/87 ok=1 w=0,can:1,w2:0 apc=1:1
+q1440.s136_nt_k32.S136-WO-14.k32_srwlock_condvar_initonce_and_waitonaddress	OK	1	0	srw=1,0,1,1 cv=0/1460 io=c0:0,1:0/5,2:1:1,c1:1:1 woa=ne:1/kept,eq:0/1460
+q1440.s136_nt_k32.S136-WO-15.k32_file_streams_and_hardlink_edges	OK	1	0	fs=1[::$DATA],lvl:0/87,fl:0/87 hl=1:2,ex:0/183,mis:0/2
+q1440.s136_nt_k32.S136-WO-16.k32_module_handle_ex_pin_from_addr_and_path_edge	OK	1	0	fa=1:1 cf=0/87 bad=0/126 stk=0/126 nul=1:1 pm=0/87
+q1440.s136_nt_k32.S136-WO-17.k32_tls_fls_limits_and_callback_order	OK	1	0	fls=thr:1,free:2,bad:0/87 tls=ok:1/0,bg:1/87,bs:0/87
+q1440.s136_nt_k32.end	INFO	-	-	starts=1
+q1440.s136_sec_crypto_nls_crt.S136-WO-18.advapi_sddl_quirks_owner_group_dacl_flags	OK	1	0	emp=1 ed=1:1,1 nac=1:1,1 prot=1:1[D:P(A;;GA;;;WD)] r0=0/1305 r2=0/1305 bad=0/1336
+q1440.s136_sec_crypto_nls_crt.S136-WO-19.advapi_sid_equal_domain_prefix_and_acl_info_sizes	OK	1	0	ed=1:1,1:0,nd:0/1258 pf=1,0 dom=1:64,nd:0/1257 ace=1,br:0/1306 gi=r:1:2,s:1:1,sm:0/122,bc:0/87
+q1440.s136_sec_crypto_nls_crt.S136-WO-20.bcrypt_encrypt_decrypt_padding_iv_edge_buffers	OK	1	0	p0=00000000:16 q=00000000:32 sm=C0000023 p16=00000000:32:iv=1 np=C0000206 biv=C0000206 dec=00000000:1 bpad=C000003E
+q1440.s136_sec_crypto_nls_crt.S136-WO-21.bcrypt_create_hash_reusable_dup_and_zero_len	OK	1	0	reuse=00000000,00000000:1 z=00000000 dup=00000000:1 sm=C000000D big=C000000D post=C0000008
+q1440.s136_sec_crypto_nls_crt.S136-WO-22.crypt32_binary_to_string_nocrlf_lf_and_decode_strict	OK	1	0	b64=1:8[3q2+7w==] lf=1:9:1 hx=1:8[deadbeef] sm=0/234:3 z=0/87:64 odd=0/13 hxs=0/13
+q1440.s136_sec_crypto_nls_crt.S136-WO-23.crypt32_cert_create_context_and_name_to_str_flags	OK	1	0	cc=e0:0/2147942487,tr:0/2148086018 s2n=1 q=23 x500=23[CN=Test; O="Acme, Inc"] rev=18["Acme, Inc", Test] tr=5[CN=T]
+q1440.s136_sec_crypto_nls_crt.S136-WO-24.crypt32_decode_object_ex_flags_and_structs	OK	1	0	oct=1:1 utf=1:13[Hello] bit=1:2:4 enc0=0/2
+q1440.s136_sec_crypto_nls_crt.S136-WO-25.crypt32_cert_store_add_dup_find_and_props	OK	1	0	add=0,dup:0/2148086027,use:0 prop=s1:0:20,s2:0:32,fn:0,0[-],del:0 find=0,0
+q1440.s136_sec_crypto_nls_crt.S136-WO-26.advapi_reg_enum_more_data_query_info_and_volatile	OK	1	0	cr=0:1,0:1 qi=0:1,10,1,11,22 ek=234:3,0:10,259 ev=234:3,234:22,0:11,22
+q1440.s136_sec_crypto_nls_crt.S136-WO-27.nls_lcmapstringex_case_sortkey_and_halfwidth	OK	1	0	tr=2:0130 hw=3[A1] tc=12[Hello WORLD] sk=1 sm=0/122 cf=4/kept
+q1440.s136_sec_crypto_nls_crt.S136-WO-28.nls_idn_to_ascii_and_unicode_punycode_edges	OK	1	0	a=18[xn--mnchen-3ya.de] u=11:1 std=1,0/123 emp=0/123 sm=0/122
+q1440.s136_sec_crypto_nls_crt.S136-WO-29.nls_foldstringw_and_normalize_string_nfc_nfd	OK	1	0	fold=l:5[fiae],d:4[123],p:2:0065,b:0/1004 norm=ic:0,1,c:2:00E9,d:3,b:0/87
+q1440.s136_sec_crypto_nls_crt.S136-WO-30.ucrt_wprintf_percent_s_S_c_C_and_errno_edges	OK	1	0	fmt=[-] b36=1295 b37=0:22 td=1,1,1
+q1440.s136_sec_crypto_nls_crt.S136-WO-31.ucrt_time_gmtime64_bounds_and_wcsftime_edges	OK	1	0	gm=n:0,z:0,ok:0,ov:22 wf=32[2025-3-5 12:45:05 j=064 u=3 V=10]
+q1440.s136_sec_crypto_nls_crt.S136-WO-32.ucrt_file_fseeki64_ungetc_and_chsize_s	OK	1	0	crlf=6 skn=-1 ug=66 chs=0 end=10
+q1440.s136_sec_crypto_nls_crt.S136-WO-33.k32_compare_string_ex_flags_and_sort_version	OK	1	0	cmp=ws:3,ss:1,d0:3,d1:1,bf:0/1004 ver=1:1,bad:0/1004
+q1440.s136_sec_crypto_nls_crt.S136-WO-34.advapi_cred_marshal_unmarshal_and_missing	OK	1	0	m=1 is=1,0 u=1:2:1 ub=0/87 rm=0/1168 dm=0/1168
+q1440.s136_sec_crypto_nls_crt.end	INFO	-	-	starts=1
+q1440.s136_ui_gdi_comctl_shell.S136-WO-35.u32_rawinput_device_list_and_register_flags	OK	1	0	list=q:0,cb:4294967295/87,sm:4294967295/122 reg=rm:0/87,is:0/87,cb:0/87,ok:1:1,un:1
+q1440.s136_ui_gdi_comctl_shell.S136-WO-36.u32_createwindowex_exstyle_style_interactions	OK	1	0	ex=ov:1,pop:0 chbad=0/1406 anc=c:1,1,1 o:1,1 adj=1:1,1:1
+q1440.s136_ui_gdi_comctl_shell.S136-WO-37.u32_scrollwindowex_invalidate_validate_updatergn	OK	1	0	g1=1 t1=2 t2=3 g2=0 t3=1 sw=2:1
+q1440.s136_ui_gdi_comctl_shell.S136-WO-38.u32_window_props_and_real_get_class_name	OK	1	0	p=1,1,mis:0/2 en=1 rm=1,0 cls=6[Button],9[S136_PROP],tr:3[S13]
+q1440.s136_ui_gdi_comctl_shell.S136-WO-39.u32_caret_enable_unicode_and_capture_edges	OK	1	0	car=1,1,1:7,9 en=0,1,1:0 uni=1,0,0
+q1440.s136_ui_gdi_comctl_shell.S136-WO-40.u32_char_lower_upper_next_prev_and_ischar	OK	1	0	ch=007A,0041 buf=3[abc12] np=1,0,0,1 is=1,1,0,1,0
+q1440.s136_ui_gdi_comctl_shell.S136-WO-41.gdi_createfontindirect_metrics_abc_widths_edges	OK	1	0	tf=1,1,1 tm=1:1:1 abc=1,0 cw=1,0
+q1440.s136_ui_gdi_comctl_shell.S136-WO-42.gdi_hatch_pattern_brush_and_setdibitstodevice	OK	1	0	hb=1:2,4,1E140A,0,1 pb=1:3,0 sdib=td:4:000000,000000 bu:4:000000 bad:0
+q1440.s136_ui_gdi_comctl_shell.S136-WO-43.gdi_stretchdibits_and_getdibits_formats_edges	OK	1	0	str=4:000000,000000 gdib=q:1:1,24:4,bad:0
+q1440.s136_ui_gdi_comctl_shell.S136-WO-44.gdi_rgn_combine_offset_equal_pt_rect_in_region	OK	1	0	cmb=2,3,3,3,2,n2:0,b:0 off=1,2 eq=1 pt=1,0 rc=0,1,1
+q1440.s136_ui_gdi_comctl_shell.S136-WO-45.gdi_palette_create_entries_nearest_and_realize	OK	1	0	cr=v0:0,c0:0,ok:1 ge=q:4,oob:0 near=1 rz=1:6:1 set=1
+q1440.s136_ui_gdi_comctl_shell.S136-WO-46.gdi_dc_clip_exclude_offset_and_meta_rgn	OK	1	0	o0=2 s1=2 ex1=3 sm=3 gc=0 gm=1 ex2=1
+q1440.s136_ui_gdi_comctl_shell.S136-WO-47.comctl_rebar_bands_count_height_and_delete	OK	1	0	ins=1,1,bad:1 cnt=3 id=2,-1 mv=1 sh=1 del=1,0 cnt2=2
+q1440.s136_ui_gdi_comctl_shell.S136-WO-48.comctl_comboboxex_items_indent_delete_and_edit	OK	1	0	ins=0,0 cnt=2 gi=1[Alpha]:2,77 ctl=1,1,1,0 del=1,-1
+q1440.s136_ui_gdi_comctl_shell.S136-WO-49.comctl_ipaddress_and_syslink_messages	OK	1	0	ip=b:1,0,1 g:4:C0A8012A lk=ex:0,g:-1[-|-],h:0
+q1440.s136_ui_gdi_comctl_shell.S136-WO-50.comctl_listview_checkboxes_header_and_subitem_rect	OK	1	0	st=1000,2000 hdr=1 sr=1:1,1
+q1440.s136_ui_gdi_comctl_shell.S136-WO-51.comctl_treeview_checkbox_state_and_rect_edges	OK	1	0	cnt=2 st=1000,2000 gr=0,1:1
+q1440.s136_ui_gdi_comctl_shell.S136-WO-52.comctl_toolbar_check_enable_string_and_rect	OK	1	0	cnt=2 idx=1,-1 en=1,0 chk=0,1 str=0 gr=1,0 delb=0
+q1440.s136_ui_gdi_comctl_shell.S136-WO-53.comctl_tab_cursel_oob_focus_rect_and_rows	OK	1	0	sel=0,oob:-1,aft:1 foc=2 gr=1,0 rows=1 cnt2=0
+q1440.s136_ui_gdi_comctl_shell.S136-WO-54.shell_shfileoperation_rename_multi_and_badfunc	OK	1	0	ren=0:1 cp=0:1,1 bf=1
+q1440.s136_ui_gdi_comctl_shell.S136-WO-55.shell_shgetfileinfo_pidl_dir_icon_and_null	OK	1	0	pidl=1:1 dir=1:1 ico=1:1 nul=0
+q1440.s136_ui_gdi_comctl_shell.S136-WO-56.shlwapi_assoc_query_key_and_url_apply_scheme_edges	OK	1	0	ak=00000000,00000000,80070057 u1=00000000[http://www.example.com] u2=00000000[ftp://ftp.example.com] u3=00000001[] u4=00000000[http://plainhost] u5=80004003
+q1440.s136_ui_gdi_comctl_shell.S136-WO-57.shlwapi_path_url_from_to_percent_and_unc_edges	OK	1	0	p=00000000[C:\a b\c#d.txt],00000000[\\server\share\x.txt],00000000[C:\dir\f.txt],80070057 u=00000000[file:///C:/a%20b/c%23d.txt],00000000[file://server/share/a%20b],00000001,sm:80004003
+q1440.s136_ui_gdi_comctl_shell.S136-WO-58.dwrite_font_face_metrics_glyph_indices_and_haschar	OK	1	0	f=00000000,00000000 hc=00000000:1,00000000:0 ff=00000000 m=1,1 gi=00000000:1,1
+q1440.s136_ui_gdi_comctl_shell.end	INFO	-	-	starts=1
+q1440.s136_com_ole_variant.S136-WO-59.ole32_co_get_treat_as_and_register_class_object	OK	1	0	ta=00000001:1,n:80070057 reg=b:00000000,ok:00000000 gco=00000000 ci=00000000:1 rev=00000000,00000000
+q1440.s136_com_ole_variant.S136-WO-60.oleaut_variant_copyind_byref_inplace_and_badclear	CRASH:C0000005	-	-	-
+q1440.s136_com_ole_variant.S136-WO-61.oleaut_vardec_from_str_and_bstr_roundtrip	OK	1	0	d1=00000000/00000000[1.5] d2=00000000/00000000[-12.5] grp=00000000 sci=00000000 bad=80020005 emp=80020005 ov=8002000A
+q1440.s136_com_ole_variant.S136-WO-62.oleaut_vardate_from_str_and_bstr_from_date	OK	1	0	h=00000000,00000000:1,00000000,80020005,00000000:1 b1=00000000[03/15/2025] b2=00000000[14:30:00]
+q1440.s136_com_ole_variant.S136-WO-63.oleaut_varformat_number_percent_currency	OK	1	0	n1=00000000[(0.50)] n2=00000000[12,345.68] pct=00000000[12.50%] cur=00000000[($12.50)]
+q1440.s136_com_ole_variant.S136-WO-64.oleaut_safearray_access_locks_ptr_and_copydata	OK	1	0	bnd=-5..-2 acc=00000000,00000000:2 dl=8002000D un=00000000,00000000,8000FFFF ptr=00000000,8002000B cd=80070057
+q1440.s136_com_ole_variant.S136-WO-65.oleaut_bstr_alloc_byte_len_and_realloc_null	OK	1	0	n=0 e=1:0,0 l=1:5 b=1:1,3 ra=1:6:1,1:1 nl=0,0
+q1440.s136_com_ole_variant.S136-WO-66.oleaut_var_math_div_idiv_mod_pow_neg_and_cmp	OK	1	0	div=00000000:5:2.5,d0:8002000A,00:8002000A id=00000000:3 mod=00000000:3,m0:80020012 pow=00000000:1024 neg=00000000:5 cmp=00000003,00000001
+q1440.s136_com_ole_variant.S136-WO-67.ole32_item_pointer_class_moniker_ops	OK	1	0	sys=4,5,7 eq=00000000,00000001 hash=1 dn=00000000[clsid:11223344-5566-7788-99AA-BBCCDDEEFF00:]
+q1440.s136_com_ole_variant.S136-WO-68.ole32_release_stgmedium_and_ole_clipboard	OK	1	0	m1=0 m2=0:rel=1,alive=1 m3=0 cb=00000001
+q1440.s136_com_ole_variant.S136-WO-69.ole32_propvariant_clear_badvt_and_ilockbytes	OK	1	0	pvc=80030057 lb=00000000 w=00000000:4 r=00000000:6:00,41 ss=00000000 st=00000000:12
+q1440.s136_com_ole_variant.S136-WO-70.propsys_propvariant_coercions_bool_int64_guid	OK	1	0	b=00000000:1,80020005 i64=00000000:-1234567890123,ov:80070216 dbl=00000000:3.25 g=00000000,00000000:1
+q1440.s136_com_ole_variant.S136-WO-71.ole32_marshal_interface_and_empty_stream_edges	OK	1	0	cp=1 msz=00000000:1 mar=00000000 unm=00000000:0 emp=8003001E
+q1440.s136_com_ole_variant.S136-WO-72.ole32_string_clsid_progid_and_dosdatetime	OK	1	0	s=00000000[{01020304-0506-0708-090A-0B0C0D0E0F10}] nb=800401F3 pm=800401F3 pe=800401F3 dt=1,1:5A6F,63C5,z:0
+q1440.s136_com_ole_variant.end	INFO	-	-	starts=2
+q1440.s136_net_media_misc.S136-WO-73.wininet_combine_url_and_add_headers_flags	OK	1	0	cmb=1[http://host:8080/a/x?q=1#f],sm:0/122 hdr=1:1,dup:0/12155,rm:1/0,cs:1,q1:1[one; two],del:1,q2:0/12150
+q1440.s136_net_media_misc.S136-WO-74.winhttp_crack_create_url_ipv6_port_userinfo_edges	OK	1	0	v6=1[[::1]|bob|pw:8443] p0=1/0:0 big=0/12005 abc=0/12005 ftp=1/0 mk=1[http://example.com/x],1[https://[::1]/y]
+q1440.s136_net_media_misc.S136-WO-75.ws2_getsockopt_setsockopt_and_ioctlsocket_edges	OK	1	0	ty=0:1 nd=0,0:1 lg=-1/10014 bc=-1/10042 io=0:0 sn=-1/10022 pn=-1/10057
+q1440.s136_net_media_misc.S136-WO-76.winmm_mmio_fourcc_and_wave_bad_handle_edges	OK	1	0	fcc=20202061,20204241,64636261,20202020 wo=2,5,5 wi=0:1
+q1440.s136_net_media_misc.S136-WO-77.msacm32_format_suggest_flags_and_driver_enum	OK	1	0	ver=1 fs=ok:0,bf:10,sm:11,unk:6 de=0:1
+q1440.s136_net_media_misc.S136-WO-78.version_verqueryvalue_and_file_version_info_edges	OK	1	0	mis=0/2 ok=1,g:1,rt:1:1,tr:1:1,vq:0/1813
+q1440.s136_net_media_misc.S136-WO-79.rpcrt4_uuid_nil_null_equal_tostring_and_bad	OK	1	0	in=1:0,n:1:0 eq=1:0 cmp=0:0 s=0[00000000-0000-0000-0000-000000000000] bad=1705
+q1440.s136_net_media_misc.end	INFO	-	-	starts=1

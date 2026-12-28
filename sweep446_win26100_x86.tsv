@@ -1,0 +1,21 @@
+#oracle v2 suite=q1440rest28 ptr=4 groups=2
+q1440.third.TerminateThread.the_third_thread_waits	OK	0x00000000	-	 of 30: the third thread first sees: stack_there=0 read_pending=0 event_not_set=0; until all is done at most: stack=1_ms read=1_ms event=1_ms; the caller, right after the call: handle_not_signaled=30 stack_there=30 read_pending=30 event_not_set=30; Internal at the end: C0000120
+q1440.third.TerminateThread.the_third_thread_asks_again_and_again	OK	0x00000000	-	 of 30: the third thread first sees: stack_there=0 read_pending=0 event_not_set=0; until all is done at most: stack=1_ms read=1_ms event=1_ms; the caller, right after the call: handle_not_signaled=30 stack_there=30 read_pending=30 event_not_set=30; Internal at the end: C0000120
+q1440.third.ExitThread.the_third_thread_waits	OK	0x00000000	-	 of 30: the third thread first sees: stack_there=0 read_pending=0 event_not_set=0; until all is done at most: stack=1_ms read=1_ms event=1_ms; the caller, right after the call: handle_not_signaled=0 stack_there=0 read_pending=0 event_not_set=0; Internal at the end: C0000120
+q1440.third.ExitThread.the_third_thread_asks_again_and_again	OK	0x00000000	-	 of 30: the third thread first sees: stack_there=0 read_pending=0 event_not_set=0; until all is done at most: stack=1_ms read=1_ms event=1_ms; the caller, right after the call: handle_not_signaled=0 stack_there=0 read_pending=0 event_not_set=0; Internal at the end: C0000120
+q1440.third.end	INFO	-	-	starts=1
+q1440.stub.NtCreatePartition	OK	0x00000000	-	 B8 BD 00 00 00 BA D0 54 7D 77 FF D2 C2 10 00 90 B8 BE 00 00 00 BA D0 54
+q1440.stub.NtOpenPartition	OK	0x00000000	-	 B8 31 01 00 00 BA D0 54 7D 77 FF D2 C2 0C 00 90 B8 32 01 00 00 BA D0 54
+q1440.stub.NtManagePartition	OK	0x00000000	-	 B8 1B 01 00 00 BA D0 54 7D 77 FF D2 C2 14 00 90 B8 1C 01 00 00 BA D0 54
+q1440.stub.NtCreateTransactionManager	OK	0x00000000	-	 B8 D0 00 00 00 BA D0 54 7D 77 FF D2 C2 18 00 90 B8 D1 00 00 00 BA D0 54
+q1440.stub.NtCreateWorkerFactory	OK	0x00000000	-	 B8 D5 00 00 00 BA D0 54 7D 77 FF D2 C2 28 00 90 B8 D6 00 08 00 BA D0 54
+q1440.stub.NtCreateEvent	OK	0x00000000	-	 B8 48 00 00 00 BA D0 54 7D 77 FF D2 C2 14 00 90 B8 49 00 00 00 BA D0 54
+q1440.stub.NtCreatePartition.empty_attributes.preferred_node_0.privilege_off	OK	0x00000000	-	 status=C0000061
+q1440.stub.NtCreatePartition.NULL_attributes.preferred_node_0.privilege_off	OK	0x00000000	-	 status=C0000061
+q1440.stub.NtCreatePartition.empty_attributes.preferred_node_-1.privilege_off	OK	0x00000000	-	 status=C0000061
+q1440.stub.NtCreatePartition.NULL_attributes.preferred_node_-1.privilege_off	OK	0x00000000	-	 status=C0000061
+q1440.stub.NtCreatePartition.empty_attributes.preferred_node_0.privilege_on	OK	0x00000000	-	 status=C0000061
+q1440.stub.NtCreatePartition.NULL_attributes.preferred_node_0.privilege_on	OK	0x00000000	-	 status=C0000061
+q1440.stub.NtCreatePartition.empty_attributes.preferred_node_-1.privilege_on	OK	0x00000000	-	 status=C0000061
+q1440.stub.NtCreatePartition.NULL_attributes.preferred_node_-1.privilege_on	OK	0x00000000	-	 status=C0000061
+q1440.stub.end	INFO	-	-	starts=1

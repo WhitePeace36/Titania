@@ -1,0 +1,9 @@
+q1440.range.MapViewOfFile3.no_flag.only_high
+q1440.range.MapViewOfFile3.no_flag.only_low
+q1440.range.MapViewOfFile3.TOP_DOWN.only_low
+q1440.range.NtMapViewOfSectionEx.no_flag.only_high
+q1440.range.NtMapViewOfSectionEx.no_flag.only_low
+q1440.range.NtMapViewOfSectionEx.TOP_DOWN.only_low
+q1440.range.VirtualAlloc2.no_flag.only_high
+q1440.range.VirtualAlloc2.no_flag.only_low
+q1440.range.VirtualAlloc2.TOP_DOWN.only_low

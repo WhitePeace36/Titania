@@ -1,0 +1,42 @@
+1	q1440.u.stack.guard.CreateTimerQueueTimer.stack	OK	-	-	reserve 800000 commit 2000
+2	q1440.u.stack.guard.CreateTimerQueueTimer.stack	OK	-	-	reserve 800000 commit 1000
+3	q1440.u.stack.guard.CreateTimerQueueTimer.stack	OK	-	-	reserve 800000 commit 2000
+1	q1440.u.stack.guard.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 2000 ; reserve 800000 commit 1000
+2	q1440.u.stack.guard.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000 ; reserve 800000 commit 2000
+3	q1440.u.stack.guard.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 2000 ; reserve 800000 commit 1000
+1	q1440.u.stack.reserve_2MB._beginthreadex.stack	OK	-	-	reserve 200000 commit 2000
+2	q1440.u.stack.reserve_2MB._beginthreadex.stack	OK	-	-	reserve 200000 commit 3000
+3	q1440.u.stack.reserve_2MB._beginthreadex.stack	OK	-	-	reserve 200000 commit 2000
+1	q1440.u.stack.reserve_2MB.CreateThread.stack	OK	-	-	reserve 200000 commit 1000
+2	q1440.u.stack.reserve_2MB.CreateThread.stack	OK	-	-	reserve 200000 commit 1000
+3	q1440.u.stack.reserve_2MB.CreateThread.stack	OK	-	-	reserve 200000 commit 2000
+1	q1440.u.stack.reserve_2MB.CreateThreadpool.stack	OK	-	-	reserve 200000 commit 1000 ; reserve 200000 commit 2000
+2	q1440.u.stack.reserve_2MB.CreateThreadpool.stack	OK	-	-	reserve 200000 commit 2000
+3	q1440.u.stack.reserve_2MB.CreateThreadpool.stack	OK	-	-	reserve 200000 commit 1000 ; reserve 200000 commit 2000
+1	q1440.u.stack.reserve_2MB.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000 ; reserve 800000 commit 2000
+2	q1440.u.stack.reserve_2MB.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 2000 ; reserve 800000 commit 1000
+3	q1440.u.stack.reserve_2MB.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 2000 ; reserve 800000 commit 1000
+1	q1440.u.stack.untouched._beginthreadex.stack	OK	-	-	reserve 800000 commit 2000
+2	q1440.u.stack.untouched._beginthreadex.stack	OK	-	-	reserve 800000 commit 2000
+3	q1440.u.stack.untouched._beginthreadex.stack	OK	-	-	reserve 800000 commit 3000
+1	q1440.u.stack.untouched.CreateRemoteThread.stack	OK	-	-	reserve 800000 commit 1000
+2	q1440.u.stack.untouched.CreateRemoteThread.stack	OK	-	-	reserve 800000 commit 2000
+3	q1440.u.stack.untouched.CreateRemoteThread.stack	OK	-	-	reserve 800000 commit 2000
+1	q1440.u.stack.untouched.CreateThread.stack	OK	-	-	reserve 800000 commit 1000
+2	q1440.u.stack.untouched.CreateThread.stack	OK	-	-	reserve 800000 commit 2000
+3	q1440.u.stack.untouched.CreateThread.stack	OK	-	-	reserve 800000 commit 2000
+1	q1440.u.stack.untouched.CreateThreadpool.stack	OK	-	-	reserve 800000 commit 2000 ; reserve 800000 commit 1000
+2	q1440.u.stack.untouched.CreateThreadpool.stack	OK	-	-	reserve 800000 commit 2000
+3	q1440.u.stack.untouched.CreateThreadpool.stack	OK	-	-	reserve 800000 commit 2000 ; reserve 800000 commit 1000
+1	q1440.u.stack.untouched.NtCreateThreadEx.stack	OK	-	-	reserve 800000 commit 2000
+2	q1440.u.stack.untouched.NtCreateThreadEx.stack	OK	-	-	reserve 800000 commit 1000
+3	q1440.u.stack.untouched.NtCreateThreadEx.stack	OK	-	-	reserve 800000 commit 1000
+1	q1440.u.stack.untouched.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 2000 ; reserve 800000 commit 1000
+2	q1440.u.stack.untouched.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 2000
+3	q1440.u.stack.untouched.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 1000 ; reserve 800000 commit 2000
+1	q1440.u.stack.untouched.RtlCreateUserThread.stack	OK	-	-	reserve 800000 commit 1000
+2	q1440.u.stack.untouched.RtlCreateUserThread.stack	OK	-	-	reserve 800000 commit 2000
+3	q1440.u.stack.untouched.RtlCreateUserThread.stack	OK	-	-	reserve 800000 commit 1000
+1	q1440.u.stack.zeroed.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 2000
+2	q1440.u.stack.zeroed.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 2000 ; reserve 800000 commit 1000
+3	q1440.u.stack.zeroed.QueueUserWorkItem.stack	OK	-	-	reserve 800000 commit 2000 ; reserve 800000 commit 1000

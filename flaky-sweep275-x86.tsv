@@ -1,0 +1,51 @@
+1	q1440.calls.C0000001h.error_mode_0.1_parameter_that_is_NULL	OK	0xC00000F0	-	no box; status=C00000F0 came back at once response=-1
+2	q1440.calls.C0000001h.error_mode_0.1_parameter_that_is_NULL	OK	0xC00000F0	-	[1 older box(es) on the screen] no box; status=C00000F0 came back at once response=-1
+3	q1440.calls.C0000001h.error_mode_0.1_parameter_that_is_NULL	OK	0xC00000F0	-	[1 older box(es) on the screen] no box; status=C00000F0 came back at once response=-1
+1	q1440.calls.C0000001h.error_mode_0.1_string_at_100h	OK	0xC0000005	-	no box; status=C0000005 came back at once response=-1
+2	q1440.calls.C0000001h.error_mode_0.1_string_at_100h	OK	0xC0000005	-	[1 older box(es) on the screen] no box; status=C0000005 came back at once response=-1
+3	q1440.calls.C0000001h.error_mode_0.1_string_at_100h	OK	0xC0000005	-	[1 older box(es) on the screen] no box; status=C0000005 came back at once response=-1
+1	q1440.calls.C0000001h.error_mode_0.5_parameters_that_are_NULL	OK	0xC00000F0	-	no box; status=C00000F0 came back at once response=-1
+2	q1440.calls.C0000001h.error_mode_0.5_parameters_that_are_NULL	OK	0xC00000F0	-	[1 older box(es) on the screen] no box; status=C00000F0 came back at once response=-1
+3	q1440.calls.C0000001h.error_mode_0.5_parameters_that_are_NULL	OK	0xC00000F0	-	[1 older box(es) on the screen] no box; status=C00000F0 came back at once response=-1
+1	q1440.calls.C0000001h.error_mode_0.nothing.option_0	OK	0x00000000	-	box: caption="sweep275_oracle.exe - Operation Failed" Button:"&Abort" Button:"&Retry" Button:"&Ignore" Static:"" Static:"The requested operation was unsuccessful. "; the box is still there; not back after 4 s; WM_CLOSE posted=1/0; after TerminateThread the box is still there response=0
+2	q1440.calls.C0000001h.error_mode_0.nothing.option_0	OK	0x00000000	-	[1 older box(es) on the screen] no box; not back after 4 s; after TerminateThread the box is gone response=0
+3	q1440.calls.C0000001h.error_mode_0.nothing.option_0	OK	0x00000000	-	[1 older box(es) on the screen] no box; not back after 4 s; after TerminateThread the box is gone response=0
+1	q1440.calls.C0000001h.error_mode_0.nothing.option_7	OK	0x00000000	-	no box; status=00000000 came back at once response=6
+2	q1440.calls.C0000001h.error_mode_0.nothing.option_7	OK	0x00000000	-	[1 older box(es) on the screen] no box; status=00000000 came back at once response=6
+3	q1440.calls.C0000001h.error_mode_0.nothing.option_7	OK	0x00000000	-	[1 older box(es) on the screen] no box; status=00000000 came back at once response=6
+1	q1440.calls.C0000001h.error_mode_0.option_9	OK	0xC00000F2	-	no box; status=C00000F2 came back at once response=-1
+2	q1440.calls.C0000001h.error_mode_0.option_9	OK	0xC00000F2	-	[1 older box(es) on the screen] no box; status=C00000F2 came back at once response=-1
+3	q1440.calls.C0000001h.error_mode_0.option_9	OK	0xC00000F2	-	[1 older box(es) on the screen] no box; status=C00000F2 came back at once response=-1
+1	q1440.calls.C0000001h.error_mode_0.response_at_the_end_of_the_address_space	OK	0xC0000005	-	no box; status=C0000005 came back at once
+2	q1440.calls.C0000001h.error_mode_0.response_at_the_end_of_the_address_space	OK	0xC0000005	-	[1 older box(es) on the screen] no box; status=C0000005 came back at once
+3	q1440.calls.C0000001h.error_mode_0.response_at_the_end_of_the_address_space	OK	0xC0000005	-	[1 older box(es) on the screen] no box; status=C0000005 came back at once
+1	q1440.calls.C0000001h.error_mode_0.response_NULL	OK	0xC0000005	-	no box; status=C0000005 came back at once
+2	q1440.calls.C0000001h.error_mode_0.response_NULL	OK	0xC0000005	-	[1 older box(es) on the screen] no box; status=C0000005 came back at once
+3	q1440.calls.C0000001h.error_mode_0.response_NULL	OK	0xC0000005	-	[1 older box(es) on the screen] no box; status=C0000005 came back at once
+1	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.1_parameter_that_is_NULL	OK	0xC00000F0	-	no box; status=C00000F0 came back at once response=-1
+2	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.1_parameter_that_is_NULL	OK	0xC00000F0	-	[1 older box(es) on the screen] no box; status=C00000F0 came back at once response=-1
+3	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.1_parameter_that_is_NULL	OK	0xC00000F0	-	[1 older box(es) on the screen] no box; status=C00000F0 came back at once response=-1
+1	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.1_string_at_100h	OK	0xC0000005	-	no box; status=C0000005 came back at once response=-1
+2	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.1_string_at_100h	OK	0xC0000005	-	[1 older box(es) on the screen] no box; status=C0000005 came back at once response=-1
+3	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.1_string_at_100h	OK	0xC0000005	-	[1 older box(es) on the screen] no box; status=C0000005 came back at once response=-1
+1	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.5_parameters_that_are_NULL	OK	0xC00000F0	-	no box; status=C00000F0 came back at once response=-1
+2	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.5_parameters_that_are_NULL	OK	0xC00000F0	-	[1 older box(es) on the screen] no box; status=C00000F0 came back at once response=-1
+3	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.5_parameters_that_are_NULL	OK	0xC00000F0	-	[1 older box(es) on the screen] no box; status=C00000F0 came back at once response=-1
+1	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.nothing.option_0	OK	0x00000000	-	no box; status=00000000 came back at once response=0
+2	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.nothing.option_0	OK	0x00000000	-	[1 older box(es) on the screen] no box; status=00000000 came back at once response=0
+3	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.nothing.option_0	OK	0x00000000	-	[1 older box(es) on the screen] no box; status=00000000 came back at once response=0
+1	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.nothing.option_1	OK	0x00000000	-	no box; status=00000000 came back at once response=0
+2	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.nothing.option_1	OK	0x00000000	-	[1 older box(es) on the screen] no box; status=00000000 came back at once response=0
+3	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.nothing.option_1	OK	0x00000000	-	[1 older box(es) on the screen] no box; status=00000000 came back at once response=0
+1	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.nothing.option_7	OK	0x00000000	-	no box; status=00000000 came back at once response=0
+2	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.nothing.option_7	OK	0x00000000	-	[1 older box(es) on the screen] no box; status=00000000 came back at once response=0
+3	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.nothing.option_7	OK	0x00000000	-	[1 older box(es) on the screen] no box; status=00000000 came back at once response=0
+1	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.option_9	OK	0xC00000F2	-	no box; status=C00000F2 came back at once response=-1
+2	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.option_9	OK	0xC00000F2	-	[1 older box(es) on the screen] no box; status=C00000F2 came back at once response=-1
+3	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.option_9	OK	0xC00000F2	-	[1 older box(es) on the screen] no box; status=C00000F2 came back at once response=-1
+1	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.response_at_the_end_of_the_address_space	OK	0xC0000005	-	no box; status=C0000005 came back at once
+2	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.response_at_the_end_of_the_address_space	OK	0xC0000005	-	[1 older box(es) on the screen] no box; status=C0000005 came back at once
+3	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.response_at_the_end_of_the_address_space	OK	0xC0000005	-	[1 older box(es) on the screen] no box; status=C0000005 came back at once
+1	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.response_NULL	OK	0xC0000005	-	no box; status=C0000005 came back at once
+2	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.response_NULL	OK	0xC0000005	-	[1 older box(es) on the screen] no box; status=C0000005 came back at once
+3	q1440.calls.C0000001h.error_mode_FAILCRITICALERRORS.response_NULL	OK	0xC0000005	-	[1 older box(es) on the screen] no box; status=C0000005 came back at once

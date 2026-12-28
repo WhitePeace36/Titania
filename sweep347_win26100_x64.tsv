@@ -1,0 +1,164 @@
+#oracle v2 suite=q1440files2 ptr=8 groups=8
+q1440.ren.rename.new.plain	OK	0x00000000	-	0 [in]dir0 [in/new]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.new_dot.plain	OK	0x00000000	-	0 [in]dir0 [in/new.]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.new_blank.plain	OK	0x00000000	-	0 [in]dir0 [in/new ]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.there_backslash.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.sub_backslash_y.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.dotdot_y.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.a_slash_b.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.sub_slash_y.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.dot.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.dotdot.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.dot_backslash_y.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.NUL.plain	OK	0x00000000	-	0 [in]dir0 [in/NUL]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.backslash_y.plain	OK	0x00000000	-	C0000034 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.empty.plain	OK	0x00000000	-	C000000D [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.a_star.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.C_colon_y.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.sub.plain	OK	0x00000000	-	C0000035 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.case_of_itself.plain	OK	0x00000000	-	0 [in]dir0 [in/OLD]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.itself.plain	OK	0x00000000	-	0 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.new.REPLACE	OK	0x00000000	-	0 [in]dir0 [in/new]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.new_dot.REPLACE	OK	0x00000000	-	0 [in]dir0 [in/new.]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.new_blank.REPLACE	OK	0x00000000	-	0 [in]dir0 [in/new ]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.there_backslash.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.sub_backslash_y.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.dotdot_y.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.a_slash_b.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.sub_slash_y.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.dot.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.dotdot.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.dot_backslash_y.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.NUL.REPLACE	OK	0x00000000	-	0 [in]dir0 [in/NUL]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.backslash_y.REPLACE	OK	0x00000000	-	C0000034 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.empty.REPLACE	OK	0x00000000	-	C000000D [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.a_star.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.C_colon_y.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.sub.REPLACE	OK	0x00000000	-	C0000022 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.case_of_itself.REPLACE	OK	0x00000000	-	0 [in]dir0 [in/OLD]5 [in/sub]dir0 [in/there]3
+q1440.ren.rename.itself.REPLACE	OK	0x00000000	-	0 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.new.plain	OK	0x00000000	-	0 [in]dir0 [in/new]0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.new_dot.plain	OK	0x00000000	-	0 [in]dir0 [in/new.]0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.new_blank.plain	OK	0x00000000	-	0 [in]dir0 [in/new ]0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.there_backslash.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.sub_backslash_y.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.dotdot_y.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.a_slash_b.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.sub_slash_y.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.dot.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.dotdot.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.dot_backslash_y.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.NUL.plain	OK	0x00000000	-	0 [in]dir0 [in/NUL]0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.backslash_y.plain	OK	0x00000000	-	C0000034 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.empty.plain	OK	0x00000000	-	C000000D [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.a_star.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.C_colon_y.plain	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.sub.plain	OK	0x00000000	-	C0000035 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.case_of_itself.plain	OK	0x00000000	-	C0000035 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.itself.plain	OK	0x00000000	-	C0000035 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.new.REPLACE	OK	0x00000000	-	0 [in]dir0 [in/new]0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.new_dot.REPLACE	OK	0x00000000	-	0 [in]dir0 [in/new.]0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.new_blank.REPLACE	OK	0x00000000	-	0 [in]dir0 [in/new ]0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.there_backslash.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.sub_backslash_y.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.dotdot_y.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.a_slash_b.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.sub_slash_y.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.dot.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.dotdot.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.dot_backslash_y.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.NUL.REPLACE	OK	0x00000000	-	0 [in]dir0 [in/NUL]0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.backslash_y.REPLACE	OK	0x00000000	-	C0000034 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.empty.REPLACE	OK	0x00000000	-	C000000D [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.a_star.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.C_colon_y.REPLACE	OK	0x00000000	-	C0000033 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.sub.REPLACE	OK	0x00000000	-	C0000022 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.case_of_itself.REPLACE	OK	0x00000000	-	0 [in]dir0 [in/OLD]5 [in/sub]dir0 [in/there]3
+q1440.ren.link.itself.REPLACE	OK	0x00000000	-	0 [in]dir0 [in/old]5 [in/sub]dir0 [in/there]3
+q1440.ren.end	INFO	-	-	starts=1
+q1440.alloc.class_19_allocation.NUL	OK	0x00000000	-	 | 0: C0000010 alloc=0 eof=0 | 1: C0000010 alloc=0 eof=0 | 4096: C0000010 alloc=0 eof=0 | 8000: C0000010 alloc=0 eof=0 | 8192: C0000010 alloc=0 eof=0 | 100000: C0000010 alloc=0 eof=0 | 70368744177664: C0000010 alloc=0 eof=0 | -1: C000000D alloc=0 eof=0
+q1440.alloc.class_19_allocation.pipe_write_end	OK	0x00000000	-	 | 0: C000000D alloc=8192 eof=0 | 1: C000000D alloc=8192 eof=0 | 4096: C000000D alloc=8192 eof=0 | 8000: C000000D alloc=8192 eof=0 | 8192: C000000D alloc=8192 eof=0 | 100000: C000000D alloc=8192 eof=0 | 70368744177664: C000000D alloc=8192 eof=0 | -1: C000000D alloc=8192 eof=0
+q1440.alloc.class_19_allocation.pipe_read_end	OK	0x00000000	-	 | 0: C0000022 alloc=8192 eof=0 | 1: C0000022 alloc=8192 eof=0 | 4096: C0000022 alloc=8192 eof=0 | 8000: C0000022 alloc=8192 eof=0 | 8192: C0000022 alloc=8192 eof=0 | 100000: C0000022 alloc=8192 eof=0 | 70368744177664: C0000022 alloc=8192 eof=0 | -1: C0000022 alloc=8192 eof=0
+q1440.alloc.class_19_allocation.sparse	OK	0x00000000	-	 | 0: 0 alloc=0 eof=0 | 1: 0 alloc=65536 eof=4096 | 4096: 0 alloc=65536 eof=4096 | 8000: 0 alloc=65536 eof=8192 | 8192: 0 alloc=65536 eof=8192 | 100000: 0 alloc=65536 eof=8192 | 70368744177664: C000000D alloc=65536 eof=8192 | -1: C000000D alloc=65536 eof=8192
+q1440.alloc.class_19_allocation.sparse_with_a_hole	OK	0x00000000	-	 | 0: 0 alloc=0 eof=0 | 1: 0 alloc=0 eof=4096 | 4096: 0 alloc=0 eof=4096 | 8000: 0 alloc=0 eof=8192 | 8192: 0 alloc=0 eof=8192 | 100000: 0 alloc=0 eof=102400 | 70368744177664: C000000D alloc=65536 eof=1056768 | -1: C000000D alloc=65536 eof=1056768
+q1440.alloc.class_19_allocation.mapped_section_open	OK	0x00000000	-	 | 0: C0000243 alloc=8192 eof=8192 | 1: C0000243 alloc=8192 eof=8192 | 4096: C0000243 alloc=8192 eof=8192 | 8000: C0000243 alloc=8192 eof=8192 | 8192: 0 alloc=8192 eof=8192 | 100000: 0 alloc=102400 eof=8192 | 70368744177664: C000000D alloc=8192 eof=8192 | -1: C000000D alloc=8192 eof=8192
+q1440.alloc.class_19_allocation.mapped_view_open	OK	0x00000000	-	 | 0: C0000243 alloc=8192 eof=8192 | 1: C0000243 alloc=8192 eof=8192 | 4096: C0000243 alloc=8192 eof=8192 | 8000: C0000243 alloc=8192 eof=8192 | 8192: 0 alloc=8192 eof=8192 | 100000: 0 alloc=102400 eof=8192 | 70368744177664: C000000D alloc=8192 eof=8192 | -1: C000000D alloc=8192 eof=8192
+q1440.alloc.class_19_allocation.mapped_view_only	OK	0x00000000	-	 | 0: C0000243 alloc=8192 eof=8192 | 1: C0000243 alloc=8192 eof=8192 | 4096: C0000243 alloc=8192 eof=8192 | 8000: C0000243 alloc=8192 eof=8192 | 8192: 0 alloc=8192 eof=8192 | 100000: 0 alloc=102400 eof=8192 | 70368744177664: C000000D alloc=8192 eof=8192 | -1: C000000D alloc=8192 eof=8192
+q1440.alloc.class_19_allocation.plain	OK	0x00000000	-	 | 0: 0 alloc=0 eof=0 | 1: 0 alloc=4096 eof=4096 | 4096: 0 alloc=4096 eof=4096 | 8000: 0 alloc=8192 eof=8192 | 8192: 0 alloc=8192 eof=8192 | 100000: 0 alloc=102400 eof=8192 | 70368744177664: C000000D alloc=8192 eof=8192 | -1: C000000D alloc=8192 eof=8192
+q1440.alloc.class_19_allocation.opened_with_FILE_WRITE_ATTRIBUTES	OK	0x00000000	-	 | 0: C0000022 alloc=8192 eof=8192 | 1: C0000022 alloc=8192 eof=8192 | 4096: C0000022 alloc=8192 eof=8192 | 8000: C0000022 alloc=8192 eof=8192 | 8192: C0000022 alloc=8192 eof=8192 | 100000: C0000022 alloc=8192 eof=8192 | 70368744177664: C0000022 alloc=8192 eof=8192 | -1: C0000022 alloc=8192 eof=8192
+q1440.alloc.class_20_end_of_file.NUL	OK	0x00000000	-	 | 0: C0000010 alloc=0 eof=0 | 1: C0000010 alloc=0 eof=0 | 4096: C0000010 alloc=0 eof=0 | 8000: C0000010 alloc=0 eof=0 | 8192: C0000010 alloc=0 eof=0 | 100000: C0000010 alloc=0 eof=0 | 70368744177664: C0000010 alloc=0 eof=0 | -1: C000000D alloc=0 eof=0
+q1440.alloc.class_20_end_of_file.pipe_write_end	OK	0x00000000	-	 | 0: C000000D alloc=8192 eof=0 | 1: C000000D alloc=8192 eof=0 | 4096: C000000D alloc=8192 eof=0 | 8000: C000000D alloc=8192 eof=0 | 8192: C000000D alloc=8192 eof=0 | 100000: C000000D alloc=8192 eof=0 | 70368744177664: C000000D alloc=8192 eof=0 | -1: C000000D alloc=8192 eof=0
+q1440.alloc.class_20_end_of_file.pipe_read_end	OK	0x00000000	-	 | 0: C0000022 alloc=8192 eof=0 | 1: C0000022 alloc=8192 eof=0 | 4096: C0000022 alloc=8192 eof=0 | 8000: C0000022 alloc=8192 eof=0 | 8192: C0000022 alloc=8192 eof=0 | 100000: C0000022 alloc=8192 eof=0 | 70368744177664: C0000022 alloc=8192 eof=0 | -1: C0000022 alloc=8192 eof=0
+q1440.alloc.class_20_end_of_file.sparse	OK	0x00000000	-	 | 0: 0 alloc=0 eof=0 | 1: 0 alloc=65536 eof=1 | 4096: 0 alloc=65536 eof=4096 | 8000: 0 alloc=65536 eof=8000 | 8192: 0 alloc=65536 eof=8192 | 100000: 0 alloc=65536 eof=100000 | 70368744177664: C000000D alloc=65536 eof=8192 | -1: C000000D alloc=65536 eof=8192
+q1440.alloc.class_20_end_of_file.sparse_with_a_hole	OK	0x00000000	-	 | 0: 0 alloc=0 eof=0 | 1: 0 alloc=0 eof=1 | 4096: 0 alloc=0 eof=4096 | 8000: 0 alloc=0 eof=8000 | 8192: 0 alloc=0 eof=8192 | 100000: 0 alloc=0 eof=100000 | 70368744177664: C000000D alloc=65536 eof=1056768 | -1: C000000D alloc=65536 eof=1056768
+q1440.alloc.class_20_end_of_file.mapped_section_open	OK	0x00000000	-	 | 0: C0000243 alloc=8192 eof=8192 | 1: C0000243 alloc=8192 eof=8192 | 4096: C0000243 alloc=8192 eof=8192 | 8000: C0000243 alloc=8192 eof=8192 | 8192: 0 alloc=8192 eof=8192 | 100000: 0 alloc=102400 eof=100000 | 70368744177664: C000000D alloc=8192 eof=8192 | -1: C000000D alloc=8192 eof=8192
+q1440.alloc.class_20_end_of_file.mapped_view_open	OK	0x00000000	-	 | 0: C0000243 alloc=8192 eof=8192 | 1: C0000243 alloc=8192 eof=8192 | 4096: C0000243 alloc=8192 eof=8192 | 8000: C0000243 alloc=8192 eof=8192 | 8192: 0 alloc=8192 eof=8192 | 100000: 0 alloc=102400 eof=100000 | 70368744177664: C000000D alloc=8192 eof=8192 | -1: C000000D alloc=8192 eof=8192
+q1440.alloc.class_20_end_of_file.mapped_view_only	OK	0x00000000	-	 | 0: C0000243 alloc=8192 eof=8192 | 1: C0000243 alloc=8192 eof=8192 | 4096: C0000243 alloc=8192 eof=8192 | 8000: C0000243 alloc=8192 eof=8192 | 8192: 0 alloc=8192 eof=8192 | 100000: 0 alloc=102400 eof=100000 | 70368744177664: C000000D alloc=8192 eof=8192 | -1: C000000D alloc=8192 eof=8192
+q1440.alloc.class_20_end_of_file.plain	OK	0x00000000	-	 | 0: 0 alloc=8192 eof=0 | 1: 0 alloc=8192 eof=1 | 4096: 0 alloc=8192 eof=4096 | 8000: 0 alloc=8192 eof=8000 | 8192: 0 alloc=8192 eof=8192 | 100000: 0 alloc=102400 eof=100000 | 70368744177664: C000000D alloc=8192 eof=8192 | -1: C000000D alloc=8192 eof=8192
+q1440.alloc.class_20_end_of_file.opened_with_FILE_WRITE_ATTRIBUTES	OK	0x00000000	-	 | 0: C0000022 alloc=8192 eof=8192 | 1: C0000022 alloc=8192 eof=8192 | 4096: C0000022 alloc=8192 eof=8192 | 8000: C0000022 alloc=8192 eof=8192 | 8192: C0000022 alloc=8192 eof=8192 | 100000: C0000022 alloc=8192 eof=8192 | 70368744177664: C0000022 alloc=8192 eof=8192 | -1: C0000022 alloc=8192 eof=8192
+q1440.alloc.end	INFO	-	-	starts=1
+q1440.attr.SUPERSEDE.file_NORMAL	OK	0x00000000	-	 | NORMAL: 0 info=0 size=0 attributes=20 | HIDDEN: 0 info=0 size=0 attributes=22 | SYSTEM: 0 info=0 size=0 attributes=24 | HIDDEN_SYSTEM: 0 info=0 size=0 attributes=26 | READONLY: 0 info=0 size=0 attributes=21 | ARCHIVE: 0 info=0 size=0 attributes=20
+q1440.attr.SUPERSEDE.file_HIDDEN	OK	0x00000000	-	 | NORMAL: C0000022 info=0 size=5 attributes=2 | HIDDEN: 0 info=0 size=0 attributes=22 | SYSTEM: C0000022 info=0 size=5 attributes=2 | HIDDEN_SYSTEM: 0 info=0 size=0 attributes=26 | READONLY: C0000022 info=0 size=5 attributes=2 | ARCHIVE: C0000022 info=0 size=5 attributes=2
+q1440.attr.SUPERSEDE.file_SYSTEM	OK	0x00000000	-	 | NORMAL: C0000022 info=0 size=5 attributes=4 | HIDDEN: C0000022 info=0 size=5 attributes=4 | SYSTEM: 0 info=0 size=0 attributes=24 | HIDDEN_SYSTEM: 0 info=0 size=0 attributes=26 | READONLY: C0000022 info=0 size=5 attributes=4 | ARCHIVE: C0000022 info=0 size=5 attributes=4
+q1440.attr.SUPERSEDE.file_HIDDEN_SYSTEM	OK	0x00000000	-	 | NORMAL: C0000022 info=0 size=5 attributes=6 | HIDDEN: C0000022 info=0 size=5 attributes=6 | SYSTEM: C0000022 info=0 size=5 attributes=6 | HIDDEN_SYSTEM: 0 info=0 size=0 attributes=26 | READONLY: C0000022 info=0 size=5 attributes=6 | ARCHIVE: C0000022 info=0 size=5 attributes=6
+q1440.attr.SUPERSEDE.file_READONLY	OK	0x00000000	-	 | NORMAL: C0000022 info=0 size=5 attributes=1 | HIDDEN: C0000022 info=0 size=5 attributes=1 | SYSTEM: C0000022 info=0 size=5 attributes=1 | HIDDEN_SYSTEM: C0000022 info=0 size=5 attributes=1 | READONLY: C0000022 info=0 size=5 attributes=1 | ARCHIVE: C0000022 info=0 size=5 attributes=1
+q1440.attr.SUPERSEDE.file_ARCHIVE	OK	0x00000000	-	 | NORMAL: 0 info=0 size=0 attributes=20 | HIDDEN: 0 info=0 size=0 attributes=22 | SYSTEM: 0 info=0 size=0 attributes=24 | HIDDEN_SYSTEM: 0 info=0 size=0 attributes=26 | READONLY: 0 info=0 size=0 attributes=21 | ARCHIVE: 0 info=0 size=0 attributes=20
+q1440.attr.OVERWRITE.file_NORMAL	OK	0x00000000	-	 | NORMAL: 0 info=3 size=0 attributes=20 | HIDDEN: 0 info=3 size=0 attributes=22 | SYSTEM: 0 info=3 size=0 attributes=24 | HIDDEN_SYSTEM: 0 info=3 size=0 attributes=26 | READONLY: 0 info=3 size=0 attributes=21 | ARCHIVE: 0 info=3 size=0 attributes=20
+q1440.attr.OVERWRITE.file_HIDDEN	OK	0x00000000	-	 | NORMAL: C0000022 info=0 size=5 attributes=2 | HIDDEN: 0 info=3 size=0 attributes=22 | SYSTEM: C0000022 info=0 size=5 attributes=2 | HIDDEN_SYSTEM: 0 info=3 size=0 attributes=26 | READONLY: C0000022 info=0 size=5 attributes=2 | ARCHIVE: C0000022 info=0 size=5 attributes=2
+q1440.attr.OVERWRITE.file_SYSTEM	OK	0x00000000	-	 | NORMAL: C0000022 info=0 size=5 attributes=4 | HIDDEN: C0000022 info=0 size=5 attributes=4 | SYSTEM: 0 info=3 size=0 attributes=24 | HIDDEN_SYSTEM: 0 info=3 size=0 attributes=26 | READONLY: C0000022 info=0 size=5 attributes=4 | ARCHIVE: C0000022 info=0 size=5 attributes=4
+q1440.attr.OVERWRITE.file_HIDDEN_SYSTEM	OK	0x00000000	-	 | NORMAL: C0000022 info=0 size=5 attributes=6 | HIDDEN: C0000022 info=0 size=5 attributes=6 | SYSTEM: C0000022 info=0 size=5 attributes=6 | HIDDEN_SYSTEM: 0 info=3 size=0 attributes=26 | READONLY: C0000022 info=0 size=5 attributes=6 | ARCHIVE: C0000022 info=0 size=5 attributes=6
+q1440.attr.OVERWRITE.file_READONLY	OK	0x00000000	-	 | NORMAL: C0000022 info=0 size=5 attributes=1 | HIDDEN: C0000022 info=0 size=5 attributes=1 | SYSTEM: C0000022 info=0 size=5 attributes=1 | HIDDEN_SYSTEM: C0000022 info=0 size=5 attributes=1 | READONLY: C0000022 info=0 size=5 attributes=1 | ARCHIVE: C0000022 info=0 size=5 attributes=1
+q1440.attr.OVERWRITE.file_ARCHIVE	OK	0x00000000	-	 | NORMAL: 0 info=3 size=0 attributes=20 | HIDDEN: 0 info=3 size=0 attributes=22 | SYSTEM: 0 info=3 size=0 attributes=24 | HIDDEN_SYSTEM: 0 info=3 size=0 attributes=26 | READONLY: 0 info=3 size=0 attributes=21 | ARCHIVE: 0 info=3 size=0 attributes=20
+q1440.attr.OVERWRITE_IF.file_NORMAL	OK	0x00000000	-	 | NORMAL: 0 info=3 size=0 attributes=20 | HIDDEN: 0 info=3 size=0 attributes=22 | SYSTEM: 0 info=3 size=0 attributes=24 | HIDDEN_SYSTEM: 0 info=3 size=0 attributes=26 | READONLY: 0 info=3 size=0 attributes=21 | ARCHIVE: 0 info=3 size=0 attributes=20
+q1440.attr.OVERWRITE_IF.file_HIDDEN	OK	0x00000000	-	 | NORMAL: C0000022 info=0 size=5 attributes=2 | HIDDEN: 0 info=3 size=0 attributes=22 | SYSTEM: C0000022 info=0 size=5 attributes=2 | HIDDEN_SYSTEM: 0 info=3 size=0 attributes=26 | READONLY: C0000022 info=0 size=5 attributes=2 | ARCHIVE: C0000022 info=0 size=5 attributes=2
+q1440.attr.OVERWRITE_IF.file_SYSTEM	OK	0x00000000	-	 | NORMAL: C0000022 info=0 size=5 attributes=4 | HIDDEN: C0000022 info=0 size=5 attributes=4 | SYSTEM: 0 info=3 size=0 attributes=24 | HIDDEN_SYSTEM: 0 info=3 size=0 attributes=26 | READONLY: C0000022 info=0 size=5 attributes=4 | ARCHIVE: C0000022 info=0 size=5 attributes=4
+q1440.attr.OVERWRITE_IF.file_HIDDEN_SYSTEM	OK	0x00000000	-	 | NORMAL: C0000022 info=0 size=5 attributes=6 | HIDDEN: C0000022 info=0 size=5 attributes=6 | SYSTEM: C0000022 info=0 size=5 attributes=6 | HIDDEN_SYSTEM: 0 info=3 size=0 attributes=26 | READONLY: C0000022 info=0 size=5 attributes=6 | ARCHIVE: C0000022 info=0 size=5 attributes=6
+q1440.attr.OVERWRITE_IF.file_READONLY	OK	0x00000000	-	 | NORMAL: C0000022 info=0 size=5 attributes=1 | HIDDEN: C0000022 info=0 size=5 attributes=1 | SYSTEM: C0000022 info=0 size=5 attributes=1 | HIDDEN_SYSTEM: C0000022 info=0 size=5 attributes=1 | READONLY: C0000022 info=0 size=5 attributes=1 | ARCHIVE: C0000022 info=0 size=5 attributes=1
+q1440.attr.OVERWRITE_IF.file_ARCHIVE	OK	0x00000000	-	 | NORMAL: 0 info=3 size=0 attributes=20 | HIDDEN: 0 info=3 size=0 attributes=22 | SYSTEM: 0 info=3 size=0 attributes=24 | HIDDEN_SYSTEM: 0 info=3 size=0 attributes=26 | READONLY: 0 info=3 size=0 attributes=21 | ARCHIVE: 0 info=3 size=0 attributes=20
+q1440.attr.end	INFO	-	-	starts=1
+q1440.leaf.MoveFileEx.long_path	OK	0x00000000	-	 254: 1/0 255: 1/0 256: 0/123 257: 0/123 300: 0/123 600: 0/123
+q1440.leaf.MoveFileEx.plain	OK	0x00000000	-	 254: 0/3 255: 0/3 256: 0/3 257: 0/3 300: 0/3 600: 0/3
+q1440.leaf.CreateFile.long_path	OK	0x00000000	-	 254: 1/0 255: 1/0 256: 0/123 257: 0/123 300: 0/123 600: 0/123
+q1440.leaf.CreateDirectory.long_path	OK	0x00000000	-	 254: 1/0 255: 1/0 256: 0/123 257: 0/123 300: 0/123 600: 0/123
+q1440.leaf.CreateHardLink.long_path	OK	0x00000000	-	 254: 1/0 255: 1/0 256: 0/123 257: 0/123 300: 0/123 600: 0/123
+q1440.leaf.MoveFileEx.long_path.COPY_ALLOWED	OK	0x00000000	-	 254: 1/0 255: 1/0 256: 0/123 257: 0/123 300: 0/123 600: 0/123
+q1440.leaf.end	INFO	-	-	starts=1
+q1440.load.advapi32.dll	OK	0x00000000	-	register=0 loaded before=0 load: +msvcrt.dll +sechost.dll +RPCRT4.dll +advapi32.dll | load order: sweep347_oracle.exe ntdll.dll KERNEL32.DLL KERNELBASE.dll USER32.dll win32u.dll GDI32.dll gdi32full.dll msvcp_win.dll ucrtbase.dll IMM32.DLL advapi32.dll msvcrt.dll sechost.dll RPCRT4.dll | initialization order: ntdll.dll KERNELBASE.dll KERNEL32.DLL win32u.dll ucrtbase.dll msvcp_win.dll gdi32full.dll GDI32.dll USER32.dll IMM32.DLL msvcrt.dll sechost.dll RPCRT4.dll advapi32.dll | free: -advapi32.dll -msvcrt.dll -sechost.dll -RPCRT4.dll | again: +msvcrt.dll +sechost.dll +RPCRT4.dll +advapi32.dll
+q1440.load.shell32.dll	OK	0x00000000	-	register=0 loaded before=0 load: +RPCRT4.dll +combase.dll +wintypes.dll +shell32.dll | load order: sweep347_oracle.exe ntdll.dll KERNEL32.DLL KERNELBASE.dll USER32.dll win32u.dll GDI32.dll gdi32full.dll msvcp_win.dll ucrtbase.dll IMM32.DLL shell32.dll wintypes.dll combase.dll RPCRT4.dll | initialization order: ntdll.dll KERNELBASE.dll KERNEL32.DLL win32u.dll ucrtbase.dll msvcp_win.dll gdi32full.dll GDI32.dll USER32.dll IMM32.DLL RPCRT4.dll combase.dll wintypes.dll shell32.dll | free: +SHLWAPI.dll -shell32.dll -wintypes.dll -combase.dll -RPCRT4.dll -SHLWAPI.dll | again: +RPCRT4.dll +combase.dll +wintypes.dll +shell32.dll
+q1440.load.version.dll	OK	0x00000000	-	register=0 loaded before=0 load: +msvcrt.dll +version.dll | load order: sweep347_oracle.exe ntdll.dll KERNEL32.DLL KERNELBASE.dll USER32.dll win32u.dll GDI32.dll gdi32full.dll msvcp_win.dll ucrtbase.dll IMM32.DLL version.dll msvcrt.dll | initialization order: ntdll.dll KERNELBASE.dll KERNEL32.DLL win32u.dll ucrtbase.dll msvcp_win.dll gdi32full.dll GDI32.dll USER32.dll IMM32.DLL msvcrt.dll version.dll | free: -version.dll -msvcrt.dll | again: +msvcrt.dll +version.dll
+q1440.load.ole32.dll	OK	0x00000000	-	register=0 loaded before=0 load: +RPCRT4.dll +combase.dll +ole32.dll | load order: sweep347_oracle.exe ntdll.dll KERNEL32.DLL KERNELBASE.dll USER32.dll win32u.dll GDI32.dll gdi32full.dll msvcp_win.dll ucrtbase.dll IMM32.DLL ole32.dll combase.dll RPCRT4.dll | initialization order: ntdll.dll KERNELBASE.dll KERNEL32.DLL win32u.dll ucrtbase.dll msvcp_win.dll gdi32full.dll GDI32.dll USER32.dll IMM32.DLL RPCRT4.dll combase.dll ole32.dll | free: -ole32.dll -combase.dll -RPCRT4.dll | again: +RPCRT4.dll +combase.dll +ole32.dll
+q1440.load.user32.dll	OK	0x00000000	-	register=0 loaded before=1 load: | load order: sweep347_oracle.exe ntdll.dll KERNEL32.DLL KERNELBASE.dll USER32.dll win32u.dll GDI32.dll gdi32full.dll msvcp_win.dll ucrtbase.dll IMM32.DLL | initialization order: ntdll.dll KERNELBASE.dll KERNEL32.DLL win32u.dll ucrtbase.dll msvcp_win.dll gdi32full.dll GDI32.dll USER32.dll IMM32.DLL | free: | again:
+q1440.load.winhttp.dll	OK	0x00000000	-	register=0 loaded before=0 load: +sechost.dll +winhttp.dll | load order: sweep347_oracle.exe ntdll.dll KERNEL32.DLL KERNELBASE.dll USER32.dll win32u.dll GDI32.dll gdi32full.dll msvcp_win.dll ucrtbase.dll IMM32.DLL winhttp.dll sechost.dll | initialization order: ntdll.dll KERNELBASE.dll KERNEL32.DLL win32u.dll ucrtbase.dll msvcp_win.dll gdi32full.dll GDI32.dll USER32.dll IMM32.DLL sechost.dll winhttp.dll | free: -winhttp.dll -sechost.dll | again: +sechost.dll +winhttp.dll
+q1440.load.comctl32.dll	OK	0x00000000	-	register=0 loaded before=0 load: +msvcrt.dll +sechost.dll +RPCRT4.dll +ADVAPI32.dll +comctl32.dll | load order: sweep347_oracle.exe ntdll.dll KERNEL32.DLL KERNELBASE.dll USER32.dll win32u.dll GDI32.dll gdi32full.dll msvcp_win.dll ucrtbase.dll IMM32.DLL comctl32.dll ADVAPI32.dll msvcrt.dll sechost.dll RPCRT4.dll | initialization order: ntdll.dll KERNELBASE.dll KERNEL32.DLL win32u.dll ucrtbase.dll msvcp_win.dll gdi32full.dll GDI32.dll USER32.dll IMM32.DLL msvcrt.dll sechost.dll RPCRT4.dll ADVAPI32.dll comctl32.dll | free: -comctl32.dll -ADVAPI32.dll -msvcrt.dll -sechost.dll -RPCRT4.dll | again: +msvcrt.dll +sechost.dll +RPCRT4.dll +ADVAPI32.dll +comctl32.dll
+q1440.load.wininet.dll	OK	0x00000000	-	register=0 loaded before=0 load: +wininet.dll | load order: sweep347_oracle.exe ntdll.dll KERNEL32.DLL KERNELBASE.dll USER32.dll win32u.dll GDI32.dll gdi32full.dll msvcp_win.dll ucrtbase.dll IMM32.DLL wininet.dll | initialization order: ntdll.dll KERNELBASE.dll KERNEL32.DLL win32u.dll ucrtbase.dll msvcp_win.dll gdi32full.dll GDI32.dll USER32.dll IMM32.DLL wininet.dll | free: +msvcrt.dll +sechost.dll +RPCRT4.dll +advapi32.dll +srvcli.dll +netutils.dll +iertutil.dll -wininet.dll -iertutil.dll -advapi32.dll -msvcrt.dll -sechost.dll -srvcli.dll -RPCRT4.dll -netutils.dll | again: +wininet.dll
+q1440.load.end	INFO	-	-	starts=9
+q1440.port.last_waiter_suspended	OK	0x00000000	-	one packet, while suspended: thread 0=0 1=1 2=0 packet still in the port=0 after ResumeThread: 0=0 1=1 2=0
+q1440.port.first_waiter_suspended	OK	0x00000000	-	one packet, while suspended: thread 0=0 1=0 2=1 packet still in the port=0 after ResumeThread: 0=0 1=0 2=1
+q1440.port.all_suspended	OK	0x00000000	-	one packet, while suspended: thread 0=0 1=0 2=0 packet still in the port=1 after ResumeThread: 0=0 1=0 2=0
+q1440.port.only_one_and_suspended	OK	0x00000000	-	one packet, while suspended: thread 0=0 1=0 2=0 packet still in the port=1 after ResumeThread: 0=0 1=0 2=0
+q1440.port.end	INFO	-	-	starts=5
+q1440.suffix.PathFindSuffixArrayW.bar	OK	0x00000000	-	path + 4
+q1440.suffix.PathFindSuffixArrayW..bar	OK	0x00000000	-	path + 3
+q1440.suffix.PathFindSuffixArrayW..BAR	OK	0x00000000	-	NULL
+q1440.suffix.PathFindSuffixArrayW.foo.bar	OK	0x00000000	-	path + 0
+q1440.suffix.PathFindSuffixArrayW.xfoo.bar	OK	0x00000000	-	NULL
+q1440.suffix.PathFindSuffixArrayW.empty	OK	0x00000000	-	path + 7
+q1440.suffix.PathFindSuffixArrayW.o.bar	OK	0x00000000	-	path + 2
+q1440.suffix.end	INFO	-	-	starts=1
+q1440.timer.synchronization_timer.special_apc.then_user_apc	OK	0x00000000	-	queue=00000000 wait=C0 busy=1 user_apcs=1 timer afterwards signaled
+q1440.timer.synchronization_timer.special_apc.then_alert	OK	0x00000000	-	queue=00000000 wait=C0 busy=1 user_apcs=0 timer afterwards signaled
+q1440.timer.synchronization_timer.special_apc.then_nothing	OK	0x00000000	-	queue=00000000 wait=C0 busy=1 user_apcs=0 timer afterwards signaled
+q1440.timer.synchronization_timer.special_apc.user_apc_before_the_timer	OK	0x00000000	-	queue=00000000 wait=C0 busy=1 user_apcs=1 timer afterwards signaled
+q1440.timer.synchronization_timer.sent_message.QS_POSTMESSAGE.then_post	OK	0x00000000	-	queue=00000000 wait=0 busy=0 user_apcs=0 timer afterwards not signaled
+q1440.timer.synchronization_timer.sent_message.QS_POSTMESSAGE.then_user_apc	OK	0x00000000	-	queue=00000000 wait=0 busy=0 user_apcs=0 timer afterwards not signaled
+q1440.timer.synchronization_timer.sent_message.QS_POSTMESSAGE.then_nothing	OK	0x00000000	-	queue=00000000 wait=0 busy=0 user_apcs=0 timer afterwards not signaled
+q1440.timer.synchronization_timer.sent_message.QS_ALLINPUT.then_post	OK	0x00000000	-	queue=00000000 wait=1 busy=0 user_apcs=0 timer afterwards not signaled
+q1440.timer.notification_timer.special_apc.then_user_apc	OK	0x00000000	-	queue=00000000 wait=C0 busy=1 user_apcs=1 timer afterwards signaled
+q1440.timer.notification_timer.special_apc.then_alert	OK	0x00000000	-	queue=00000000 wait=C0 busy=1 user_apcs=0 timer afterwards signaled
+q1440.timer.notification_timer.special_apc.then_nothing	OK	0x00000000	-	queue=00000000 wait=C0 busy=1 user_apcs=0 timer afterwards signaled
+q1440.timer.notification_timer.special_apc.user_apc_before_the_timer	OK	0x00000000	-	queue=00000000 wait=C0 busy=1 user_apcs=1 timer afterwards signaled
+q1440.timer.notification_timer.sent_message.QS_POSTMESSAGE.then_post	OK	0x00000000	-	queue=00000000 wait=0 busy=0 user_apcs=0 timer afterwards signaled
+q1440.timer.notification_timer.sent_message.QS_POSTMESSAGE.then_user_apc	OK	0x00000000	-	queue=00000000 wait=0 busy=0 user_apcs=0 timer afterwards signaled
+q1440.timer.notification_timer.sent_message.QS_POSTMESSAGE.then_nothing	OK	0x00000000	-	queue=00000000 wait=0 busy=0 user_apcs=0 timer afterwards signaled
+q1440.timer.notification_timer.sent_message.QS_ALLINPUT.then_post	OK	0x00000000	-	queue=00000000 wait=1 busy=0 user_apcs=0 timer afterwards not signaled
+q1440.timer.end	INFO	-	-	starts=17

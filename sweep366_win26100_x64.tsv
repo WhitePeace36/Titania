@@ -1,0 +1,110 @@
+#oracle v2 suite=q1440sock4 ptr=8 groups=5
+q1440.rest.reader_slow.closesocket.ExitProcess	OK	0x00000000	-	arrived=all end=clean/0 sender is gone when reading began; sender: first send=8388608/0 taken=8388608 closesocket=0/0 at once
+q1440.rest.reader_slow.closesocket.TerminateProcess	OK	0x00000000	-	arrived=all end=clean/0 sender is gone when reading began; sender: first send=8388608/0 taken=8388608 closesocket=0/0 at once
+q1440.rest.reader_slow.ExitProcess_alone	OK	0x00000000	-	arrived=nothing end=error/10054 sender is gone when reading began; sender: first send=8388608/0 taken=8388608 closesocket=9/0 at once
+q1440.rest.reader_slow.TerminateProcess_alone	OK	0x00000000	-	arrived=nothing end=error/10054 sender is gone when reading began; sender: first send=8388608/0 taken=8388608 closesocket=9/0 at once
+q1440.rest.reader_slow.closesocket.lives_on	OK	0x00000000	-	arrived=all end=clean/0 sender lives when reading began; sender: first send=8388608/0 taken=8388608 closesocket=0/0 at once
+q1440.rest.reader_slow.linger_0.closesocket.ExitProcess	OK	0x00000000	-	arrived=nothing end=error/10054 sender is gone when reading began; sender: first send=8388608/0 taken=8388608 closesocket=0/0 at once
+q1440.rest.reader_slow.linger_5s.closesocket.ExitProcess	OK	0x00000000	-	arrived=nothing end=error/10054 sender is gone when reading began; sender: first send=8388608/0 taken=8388608 closesocket=-1/10035 at once
+q1440.rest.reader_slow.linger_off.closesocket.ExitProcess	OK	0x00000000	-	arrived=all end=clean/0 sender is gone when reading began; sender: first send=8388608/0 taken=8388608 closesocket=0/0 at once
+q1440.rest.reader_slow.shutdown.closesocket.ExitProcess	OK	0x00000000	-	arrived=all end=clean/0 sender is gone when reading began; sender: first send=8388608/0 taken=8388608 closesocket=0/0 at once
+q1440.rest.reader_slow.blocking_send.closesocket.ExitProcess	OK	0x00000000	-	arrived=all end=clean/0 sender is gone when reading began; sender: first send=8388608/0 taken=8388608 closesocket=0/0 at once
+q1440.rest.reader_slow.overlapped_WSASend.closesocket.ExitProcess	OK	0x00000000	-	arrived=all end=clean/0 sender is gone when reading began; sender: first send=0/0 taken=8388608 closesocket=0/0 at once
+q1440.rest.reader_slow.overlapped_WSASend.ExitProcess_alone	OK	0x00000000	-	arrived=nothing end=error/10054 sender is gone when reading began; sender: first send=0/0 taken=8388608 closesocket=9/0 at once
+q1440.rest.end	INFO	-	-	starts=1
+q1440.udp.rcvbuf_-1.size_0	OK	0x00000000	-	SO_RCVBUF=131072 kept=1261 of 120000, 0 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_-1.size_1	OK	0x00000000	-	SO_RCVBUF=131072 kept=120000 of 120000, 120000 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_-1.size_100	OK	0x00000000	-	SO_RCVBUF=131072 kept=1311 of 4130, 131100 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_-1.size_1200	OK	0x00000000	-	SO_RCVBUF=131072 kept=110 of 527, 132000 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_8192.size_0	OK	0x00000000	-	SO_RCVBUF=8192 kept=79 of 16384, 0 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_8192.size_1	OK	0x00000000	-	SO_RCVBUF=8192 kept=8192 of 24776, 8192 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_8192.size_100	OK	0x00000000	-	SO_RCVBUF=8192 kept=82 of 443, 8200 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_8192.size_1200	OK	0x00000000	-	SO_RCVBUF=8192 kept=7 of 218, 8400 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_65536.size_0	OK	0x00000000	-	SO_RCVBUF=65536 kept=631 of 120000, 0 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_65536.size_1	OK	0x00000000	-	SO_RCVBUF=65536 kept=65536 of 120000, 65536 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_65536.size_100	OK	0x00000000	-	SO_RCVBUF=65536 kept=656 of 2165, 65600 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_65536.size_1200	OK	0x00000000	-	SO_RCVBUF=65536 kept=55 of 362, 66000 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_262144.size_0	OK	0x00000000	-	SO_RCVBUF=262144 kept=2521 of 120000, 0 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_262144.size_1	OK	0x00000000	-	SO_RCVBUF=262144 kept=120000 of 120000, 120000 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_262144.size_100	OK	0x00000000	-	SO_RCVBUF=262144 kept=2622 of 8063, 262200 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_262144.size_1200	OK	0x00000000	-	SO_RCVBUF=262144 kept=219 of 854, 262800 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_1048576.size_0	OK	0x00000000	-	SO_RCVBUF=1048576 kept=10083 of 120000, 0 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_1048576.size_1	OK	0x00000000	-	SO_RCVBUF=1048576 kept=120000 of 120000, 120000 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_1048576.size_100	OK	0x00000000	-	SO_RCVBUF=1048576 kept=10486 of 31655, 1048600 bytes; the end 10035, sendto 0
+q1440.udp.rcvbuf_1048576.size_1200	OK	0x00000000	-	SO_RCVBUF=1048576 kept=874 of 2819, 1048800 bytes; the end 10035, sendto 0
+q1440.udp.end	INFO	-	-	starts=1
+q1440.notify.level_persistent.in.room_1	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.level_persistent.in.room_8	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.level_persistent.out.room_1	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.level_persistent.out.room_8	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.level_persistent.in_out_hangup.room_1	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.level_persistent.in_out_hangup.room_8	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.level_oneshot.in.room_1	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.level_oneshot.in.room_8	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.level_oneshot.out.room_1	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.level_oneshot.out.room_8	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.level_oneshot.in_out_hangup.room_1	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.level_oneshot.in_out_hangup.room_8	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.edge_persistent.in.room_1	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.edge_persistent.in.room_8	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.edge_persistent.out.room_1	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.edge_persistent.out.room_8	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.edge_persistent.in_out_hangup.room_1	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.edge_persistent.in_out_hangup.room_8	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.edge_oneshot.in.room_1	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.edge_oneshot.in.room_8	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.edge_oneshot.out.room_1	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.edge_oneshot.out.room_8	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.edge_oneshot.in_out_hangup.room_1	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.edge_oneshot.in_out_hangup.room_8	OK	0x00000000	-	 register:10022,0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.notify.end	INFO	-	-	starts=1
+q1440.select.reset_by_the_peer.read	OK	0x00000000	-	 select=1/0 readable at once; again=1/0 readable at once;
+q1440.select.reset_by_the_peer.write	OK	0x00000000	-	 select=1/0 writable at once; again=1/0 writable at once;
+q1440.select.reset_by_the_peer.except	OK	0x00000000	-	 select=0/0 after the whole time; again=0/0 after the whole time;
+q1440.select.reset_by_the_peer.readwriteexcept	OK	0x00000000	-	 select=2/0 readable writable at once; again=2/0 readable writable at once;
+q1440.select.reset_by_the_peer.then_recv.read	OK	0x00000000	-	 recv=-1/10054 select=1/0 readable at once; again=1/0 readable at once;
+q1440.select.reset_by_the_peer.then_recv.write	OK	0x00000000	-	 recv=-1/10054 select=1/0 writable at once; again=1/0 writable at once;
+q1440.select.reset_by_the_peer.then_recv.except	OK	0x00000000	-	 recv=-1/10054 select=0/0 after the whole time; again=0/0 after the whole time;
+q1440.select.reset_by_the_peer.then_recv.readwriteexcept	OK	0x00000000	-	 recv=-1/10054 select=2/0 readable writable at once; again=2/0 readable writable at once;
+q1440.select.both_shut_down.read	OK	0x00000000	-	 select=1/0 readable at once; again=1/0 readable at once;
+q1440.select.both_shut_down.write	OK	0x00000000	-	 select=1/0 writable at once; again=1/0 writable at once;
+q1440.select.both_shut_down.except	OK	0x00000000	-	 select=0/0 after the whole time; again=0/0 after the whole time;
+q1440.select.both_shut_down.readwriteexcept	OK	0x00000000	-	 select=2/0 readable writable at once; again=2/0 readable writable at once;
+q1440.select.peer_shut_down.read	OK	0x00000000	-	 select=1/0 readable at once; again=1/0 readable at once;
+q1440.select.peer_shut_down.write	OK	0x00000000	-	 select=1/0 writable at once; again=1/0 writable at once;
+q1440.select.peer_shut_down.except	OK	0x00000000	-	 select=0/0 after the whole time; again=0/0 after the whole time;
+q1440.select.peer_shut_down.readwriteexcept	OK	0x00000000	-	 select=2/0 readable writable at once; again=2/0 readable writable at once;
+q1440.select.own_shutdown.read	OK	0x00000000	-	 select=0/0 after the whole time; again=0/0 after the whole time;
+q1440.select.own_shutdown.write	OK	0x00000000	-	 select=1/0 writable at once; again=1/0 writable at once;
+q1440.select.own_shutdown.except	OK	0x00000000	-	 select=0/0 after the whole time; again=0/0 after the whole time;
+q1440.select.own_shutdown.readwriteexcept	OK	0x00000000	-	 select=1/0 writable at once; again=1/0 writable at once;
+q1440.select.peer_closed.read	OK	0x00000000	-	 select=1/0 readable at once; again=1/0 readable at once;
+q1440.select.peer_closed.write	OK	0x00000000	-	 select=1/0 writable at once; again=1/0 writable at once;
+q1440.select.peer_closed.except	OK	0x00000000	-	 select=0/0 after the whole time; again=0/0 after the whole time;
+q1440.select.peer_closed.readwriteexcept	OK	0x00000000	-	 select=2/0 readable writable at once; again=2/0 readable writable at once;
+q1440.select.own_shutdown_both.read	OK	0x00000000	-	 select=0/0 after the whole time; again=0/0 after the whole time;
+q1440.select.own_shutdown_both.write	OK	0x00000000	-	 select=1/0 writable at once; again=1/0 writable at once;
+q1440.select.own_shutdown_both.except	OK	0x00000000	-	 select=0/0 after the whole time; again=0/0 after the whole time;
+q1440.select.own_shutdown_both.readwriteexcept	OK	0x00000000	-	 select=1/0 writable at once; again=1/0 writable at once;
+q1440.select.refused_connect.read	OK	0x00000000	-	connect=-1/10035 select=0/0 after the whole time; again=0/0 after the whole time; SO_ERROR=10061 then 10061
+q1440.select.refused_connect.write	OK	0x00000000	-	connect=-1/10035 select=0/0 after the whole time; again=0/0 after the whole time; SO_ERROR=10061 then 10061
+q1440.select.refused_connect.readwrite	OK	0x00000000	-	connect=-1/10035 select=0/0 after the whole time; again=0/0 after the whole time; SO_ERROR=10061 then 10061
+q1440.select.refused_connect.except	OK	0x00000000	-	connect=-1/10035 select=1/0 except after 2000 ms; again=1/0 except at once; SO_ERROR=10061 then 10061
+q1440.select.refused_connect.readexcept	TIMEOUT	-	-	-
+q1440.select.end	TIMEOUT	-	-	the group's time is over
+q1440.host.gethostbyname.NULL	OK	0x00000000	-	name=the own name type=2 length=4 addresses=2 loopback=0; gethostbyname(own name) has 2, 2 of them here
+q1440.host.gethostbyname.empty	OK	0x00000000	-	name=the own name type=2 length=4 addresses=2 loopback=0; gethostbyname(own name) has 2, 2 of them here
+q1440.host.gethostbyname.localhost	OK	0x00000000	-	name=the own name type=2 length=4 addresses=1 loopback=1; gethostbyname(own name) has 2, 0 of them here
+q1440.host.gethostbyname.127.0.0.1	OK	0x00000000	-	name=127.0.0.1 type=2 length=4 addresses=1 loopback=1; gethostbyname(own name) has 2, 0 of them here
+q1440.host.gethostbyname.blank	OK	0x00000000	-	NULL/11001
+q1440.host.WSAAsyncGetHostByName.NULL	OK	0x00000000	-	EXC C0000005
+q1440.host.WSAAsyncGetHostByName.empty	OK	0x00000000	-	handle=1/0 name=the own name type=2 length=4 addresses=2 loopback=0; gethostbyname(own name) has 2, 2 of them here
+q1440.host.WSAAsyncGetHostByName.localhost	OK	0x00000000	-	handle=1/0 name=the own name type=2 length=4 addresses=1 loopback=1; gethostbyname(own name) has 2, 0 of them here
+q1440.host.WSAAsyncGetHostByName.127.0.0.1	OK	0x00000000	-	handle=1/0 name=127.0.0.1 type=2 length=4 addresses=1 loopback=1; gethostbyname(own name) has 2, 0 of them here
+q1440.host.getaddrinfo.empty,port	OK	0x00000000	-	0 addresses=2 loopback=0 any=0
+q1440.host.getaddrinfo.NULL,port	OK	0x00000000	-	0 addresses=1 loopback=1 any=0
+q1440.host.getaddrinfo.empty,NULL	OK	0x00000000	-	0 addresses=2 loopback=0 any=0
+q1440.host.getaddrinfo.NULL,NULL	OK	0x00000000	-	11001 addresses=0 loopback=0 any=0
+q1440.host.getaddrinfo.NULL,port,PASSIVE	OK	0x00000000	-	0 addresses=1 loopback=0 any=1
+q1440.host.getaddrinfo.empty,port,PASSIVE	OK	0x00000000	-	0 addresses=2 loopback=0 any=0
+q1440.host.end	INFO	-	-	starts=1

@@ -1,0 +1,8 @@
+q1440.cancel.numbers.both_cancel.one_shot
+q1440.cancel.numbers.both_cancel.periodic
+q1440.cancel.numbers.one_cancels_one_sets_anew.one_shot
+q1440.cancel.numbers.one_cancels_one_sets_anew.periodic
+q1440.race.numbers.0
+q1440.race.numbers.1
+q1440.race.numbers.2
+q1440.race.one_shot_1_ms.Wait_with_cancel_after.cancelled_when_due

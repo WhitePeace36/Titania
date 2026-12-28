@@ -1,0 +1,200 @@
+#oracle v2 suite=q1440own2 ptr=4 groups=5
+q1440.backlog.backlog_0.connect	OK	1	kept	5 connected, then 10055; this one: returned -1/10055
+q1440.backlog.backlog_0.connect.non_blocking	OK	1	kept	5 connected, then 10055; this one: returned -1/10055; after one accept: select=1 writable=0 failed=1
+q1440.backlog.backlog_0.ConnectEx	OK	0	10055	5 connected, then 10055; bind=0; waits; after one accept: waits
+q1440.backlog.backlog_0.ConnectEx.not_bound	OK	0	10022	5 connected, then 10055; bind=0; waits; after one accept: waits
+q1440.backlog.backlog_1.connect	OK	1	kept	5 connected, then 10055; this one: returned -1/10055
+q1440.backlog.backlog_1.connect.non_blocking	OK	1	kept	5 connected, then 10055; this one: returned -1/10055; after one accept: select=1 writable=0 failed=1
+q1440.backlog.backlog_1.ConnectEx	OK	0	10055	5 connected, then 10055; bind=0; waits; after one accept: waits
+q1440.backlog.backlog_1.ConnectEx.not_bound	OK	0	10022	5 connected, then 10055; bind=0; waits; after one accept: waits
+q1440.backlog.backlog_2.connect	OK	1	kept	10 connected, then 10055; this one: returned -1/10055
+q1440.backlog.backlog_2.connect.non_blocking	OK	1	kept	10 connected, then 10055; this one: returned -1/10055; after one accept: select=1 writable=0 failed=1
+q1440.backlog.backlog_2.ConnectEx	OK	0	10055	10 connected, then 10055; bind=0; waits; after one accept: waits
+q1440.backlog.backlog_2.ConnectEx.not_bound	OK	0	10022	10 connected, then 10055; bind=0; waits; after one accept: waits
+q1440.backlog.backlog_5.connect	OK	1	kept	25 connected, then 10055; this one: returned -1/10055
+q1440.backlog.backlog_5.connect.non_blocking	OK	1	kept	25 connected, then 10055; this one: returned -1/10055; after one accept: select=1 writable=0 failed=1
+q1440.backlog.backlog_5.ConnectEx	OK	0	10055	25 connected, then 10055; bind=0; waits; after one accept: waits
+q1440.backlog.backlog_5.ConnectEx.not_bound	OK	0	10022	25 connected, then 10055; bind=0; waits; after one accept: waits
+q1440.backlog.backlog_c8.connect	OK	1	kept	255 connected, then 0; this one: returned 0/0
+q1440.backlog.backlog_c8.connect.non_blocking	OK	1	kept	255 connected, then 0; this one: returned -1/10035; after one accept: select=1 writable=1 failed=0
+q1440.backlog.backlog_c8.ConnectEx	OK	0	997	255 connected, then 0; bind=0; completes 1/997; after one accept: 1/0
+q1440.backlog.backlog_c8.ConnectEx.not_bound	OK	0	10022	255 connected, then 0; bind=0; waits; after one accept: waits
+q1440.backlog.backlog_7fffffff.connect	OK	1	kept	255 connected, then 0; this one: returned 0/0
+q1440.backlog.backlog_7fffffff.connect.non_blocking	OK	1	kept	255 connected, then 0; this one: returned -1/10035; after one accept: select=1 writable=1 failed=0
+q1440.backlog.backlog_7fffffff.ConnectEx	OK	0	997	255 connected, then 0; bind=0; completes 1/997; after one accept: 1/0
+q1440.backlog.backlog_7fffffff.ConnectEx.not_bound	OK	0	10022	255 connected, then 0; bind=0; waits; after one accept: waits
+q1440.backlog.end	INFO	-	-	starts=1
+q1440.wininet.HttpAddRequestHeadersW.none	OK	1	kept	send=1/0 HttpQueryInfo_before=[-] wire=[GET /p HTTP/1.1\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.plain	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.one_blank	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.three_blanks	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.tab	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.blank_CRLF	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.CRLF	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.LF	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.CR	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.blank_between_two	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nX-B: c\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.LF_between_two	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nX-B: c\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.leading_blanks	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.leading_tab	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.no_blank_after_colon	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.blank_before_colon	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.leading_blank_of_name	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.empty_value	OK	0	12150	send=1/0 HttpQueryInfo_before=[-] wire=[GET /p HTTP/1.1\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.blank_value	OK	0	12150	send=1/0 HttpQueryInfo_before=[-] wire=[GET /p HTTP/1.1\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.no_colon	OK	0	12150	send=1/0 HttpQueryInfo_before=[-] wire=[GET /p HTTP/1.1\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.folded	OK	0	12150	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.Host	OK	1	0	send=1/0 HttpQueryInfo_before=[-] wire=[GET /p HTTP/1.1\r\nHost: other\r\nUser-Agent: agent\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.User_Agent	OK	1	0	send=1/0 HttpQueryInfo_before=[-] wire=[GET /p HTTP/1.1\r\nUser-Agent: q\r\nAccept: z\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.Cookie	OK	1	0	send=1/0 HttpQueryInfo_before=[-] wire=[GET /p HTTP/1.1\r\nCookie: a=b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.empty_line_between	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nX-B: c\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.colon_only	OK	0	12150	send=1/0 HttpQueryInfo_before=[-] wire=[GET /p HTTP/1.1\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.umlaut	OK	1	0	send=1/0 HttpQueryInfo_before=[~~] wire=[GET /p HTTP/1.1\r\nX-A: ä\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.above_ff	OK	1	0	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: あ\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.plain	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.one_blank	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.three_blanks	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.tab	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.blank_CRLF	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.CRLF	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.LF	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.CR	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.blank_between_two	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nX-B: c\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.LF_between_two	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nX-B: c\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.leading_blanks	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.leading_tab	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.no_blank_after_colon	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.blank_before_colon	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.leading_blank_of_name	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.empty_value	OK	0	12150	send=1/0 HttpQueryInfo_before=[-] wire=[GET /p HTTP/1.1\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.blank_value	OK	0	12150	send=1/0 HttpQueryInfo_before=[-] wire=[GET /p HTTP/1.1\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.no_colon	OK	0	12150	send=1/0 HttpQueryInfo_before=[-] wire=[GET /p HTTP/1.1\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.folded	OK	0	12150	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.Host	OK	1	0	send=1/0 HttpQueryInfo_before=[-] wire=[GET /p HTTP/1.1\r\nHost: other\r\nUser-Agent: agent\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.User_Agent	OK	1	0	send=1/0 HttpQueryInfo_before=[-] wire=[GET /p HTTP/1.1\r\nUser-Agent: q\r\nAccept: z\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.Cookie	OK	1	0	send=1/0 HttpQueryInfo_before=[-] wire=[GET /p HTTP/1.1\r\nCookie: a=b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.empty_line_between	OK	1	0	send=1/0 HttpQueryInfo_before=[b] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nX-B: c\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersA.umlaut	OK	1	0	send=1/0 HttpQueryInfo_before=[~] wire=[GET /p HTTP/1.1\r\nX-A: �\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.plain	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.one_blank	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.three_blanks	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.tab	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.blank_CRLF	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.CRLF	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.LF	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.CR	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.blank_between_two	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nX-B: c\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.LF_between_two	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nX-B: c\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.leading_blanks	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.leading_tab	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.no_blank_after_colon	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.blank_before_colon	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.leading_blank_of_name	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.empty_value	OK	1	kept	send=0/12150 HttpQueryInfo_before=[] wire=[]
+q1440.wininet.HttpSendRequestW.blank_value	OK	1	kept	send=0/12150 HttpQueryInfo_before=[] wire=[]
+q1440.wininet.HttpSendRequestW.no_colon	OK	1	kept	send=0/12150 HttpQueryInfo_before=[] wire=[]
+q1440.wininet.HttpSendRequestW.folded	OK	1	kept	send=0/12150 HttpQueryInfo_before=[] wire=[]
+q1440.wininet.HttpSendRequestW.Host	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nHost: other\r\nUser-Agent: agent\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.User_Agent	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nUser-Agent: q\r\nAccept: z\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.Cookie	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nCookie: a=b\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.empty_line_between	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: b\r\nX-B: c\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpSendRequestW.umlaut	OK	1	kept	send=1/0 HttpQueryInfo_before=[] wire=[GET /p HTTP/1.1\r\nX-A: ä\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.ADD_REPLACE.header_is_new	OK	1	0	wire=[GET /p HTTP/1.1\r\nX-A: new\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.ADD_REPLACE.header_is_there	OK	1	0	wire=[GET /p HTTP/1.1\r\nX-A: new\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.ADD.header_is_new	OK	1	0	wire=[GET /p HTTP/1.1\r\nX-A: new\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.ADD.header_is_there	OK	1	0	wire=[GET /p HTTP/1.1\r\nX-A: old\r\nX-A: new\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.ADD_IF_NEW.header_is_new	OK	1	0	wire=[GET /p HTTP/1.1\r\nX-A: new\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.ADD_IF_NEW.header_is_there	OK	0	12155	wire=[GET /p HTTP/1.1\r\nX-A: old\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.COALESCE_COMMA.header_is_new	OK	1	0	wire=[GET /p HTTP/1.1\r\nX-A: new\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.COALESCE_COMMA.header_is_there	OK	1	0	wire=[GET /p HTTP/1.1\r\nX-A: old, new\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.COALESCE_SEMICOLON.header_is_new	OK	1	0	wire=[GET /p HTTP/1.1\r\nX-A: new\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.COALESCE_SEMICOLON.header_is_there	OK	1	0	wire=[GET /p HTTP/1.1\r\nX-A: old; new\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.REPLACE.header_is_new	OK	1	0	wire=[GET /p HTTP/1.1\r\nX-A: new\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.HttpAddRequestHeadersW.REPLACE.header_is_there	OK	1	0	wire=[GET /p HTTP/1.1\r\nX-A: new\r\nUser-Agent: agent\r\nHost: 127.0.0.1\r\nCache-Control: no-cache\r\n\r\n]
+q1440.wininet.end	INFO	-	-	starts=1
+q1440.sddl.text_length.00_[D:(A;;0x1;;;WD)]	OK	1	0	A: length=16 strlen=14; W: length=15 wcslen=14; more than needed: A 1 W 0; text=[D:(A;;CC;;;WD)]
+q1440.sddl.text_length.01_[D:(A;;0x2;;;WD)]	OK	1	0	A: length=16 strlen=14; W: length=15 wcslen=14; more than needed: A 1 W 0; text=[D:(A;;DC;;;WD)]
+q1440.sddl.text_length.02_[D:(A;;0x10;;;WD)]	OK	1	0	A: length=16 strlen=14; W: length=15 wcslen=14; more than needed: A 1 W 0; text=[D:(A;;RP;;;WD)]
+q1440.sddl.text_length.03_[D:(A;;0x100;;;WD)]	OK	1	0	A: length=16 strlen=14; W: length=15 wcslen=14; more than needed: A 1 W 0; text=[D:(A;;CR;;;WD)]
+q1440.sddl.text_length.04_[D:(A;;0x1000;;;WD)]	OK	1	0	A: length=24 strlen=18; W: length=23 wcslen=18; more than needed: A 5 W 4; text=[D:(A;;0x1000;;;WD)]
+q1440.sddl.text_length.05_[D:(A;;0x8000;;;WD)]	OK	1	0	A: length=24 strlen=18; W: length=23 wcslen=18; more than needed: A 5 W 4; text=[D:(A;;0x8000;;;WD)]
+q1440.sddl.text_length.06_[D:(A;;0x100000;;;WD)]	OK	1	0	A: length=24 strlen=20; W: length=23 wcslen=20; more than needed: A 3 W 2; text=[D:(A;;0x100000;;;WD)]
+q1440.sddl.text_length.07_[D:(A;;0x1f0001;;;WD)]	OK	1	0	A: length=24 strlen=20; W: length=23 wcslen=20; more than needed: A 3 W 2; text=[D:(A;;0x1f0001;;;WD)]
+q1440.sddl.text_length.08_[D:(A;;0x120089;;;WD)]	OK	1	0	A: length=16 strlen=14; W: length=15 wcslen=14; more than needed: A 1 W 0; text=[D:(A;;FR;;;WD)]
+q1440.sddl.text_length.09_[D:(A;;0x1200a9;;;WD)]	OK	1	0	A: length=24 strlen=20; W: length=23 wcslen=20; more than needed: A 3 W 2; text=[D:(A;;0x1200a9;;;WD)]
+q1440.sddl.text_length.10_[D:(A;;0x1f01fe;;;WD)]	OK	1	0	A: length=24 strlen=20; W: length=23 wcslen=20; more than needed: A 3 W 2; text=[D:(A;;0x1f01fe;;;WD)]
+q1440.sddl.text_length.11_[D:(A;;0x2000000;;;WD)]	OK	1	0	A: length=24 strlen=21; W: length=23 wcslen=21; more than needed: A 2 W 1; text=[D:(A;;0x2000000;;;WD)]
+q1440.sddl.text_length.12_[D:(A;;0x90000000;;;WD)]	OK	1	0	A: length=18 strlen=16; W: length=17 wcslen=16; more than needed: A 1 W 0; text=[D:(A;;GAGR;;;WD)]
+q1440.sddl.text_length.13_[D:(A;;0xffffffff;;;WD)]	OK	1	0	A: length=24 strlen=22; W: length=23 wcslen=22; more than needed: A 1 W 0; text=[D:(A;;0xffffffff;;;WD)]
+q1440.sddl.text_length.14_[D:(A;;0;;;WD)]	OK	1	0	A: length=14 strlen=12; W: length=13 wcslen=12; more than needed: A 1 W 0; text=[D:(A;;;;;WD)]
+q1440.sddl.text_length.15_[D:(A;;0x120100;;;WD)(A;;0x120100;;;BA)]	OK	1	0	A: length=45 strlen=38; W: length=44 wcslen=38; more than needed: A 6 W 5; text=[D:(A;;0x120100;;;WD)(A;;0x120100;;;BA)]
+q1440.sddl.text_length.16_[D:(A;;0x120100;;;WD)(A;;0x120100;;;BA)(A;;0x120100;;;SY)]	OK	1	0	A: length=66 strlen=56; W: length=65 wcslen=56; more than needed: A 9 W 8; text=[D:(A;;0x120100;;;WD)(A;;0x120100;;;BA)(A;;0x120100;;;SY)]
+q1440.sddl.text_length.17_[D:(A;;0x120100;;;WD)(A;;GA;;;BA)]	OK	1	0	A: length=37 strlen=32; W: length=36 wcslen=32; more than needed: A 4 W 3; text=[D:(A;;0x120100;;;WD)(A;;GA;;;BA)]
+q1440.sddl.text_length.18_[D:(A;OICI;0x120100;;;WD)]	OK	1	0	A: length=28 strlen=24; W: length=27 wcslen=24; more than needed: A 3 W 2; text=[D:(A;OICI;0x120100;;;WD)]
+q1440.sddl.text_length.19_[D:P(A;;0x120100;;;WD)]	OK	1	0	A: length=25 strlen=21; W: length=24 wcslen=21; more than needed: A 3 W 2; text=[D:P(A;;0x120100;;;WD)]
+q1440.sddl.text_length.20_[O:BAG:SYD:(A;;0x120100;;;WD)]	OK	1	0	A: length=32 strlen=28; W: length=31 wcslen=28; more than needed: A 3 W 2; text=[O:BAG:SYD:(A;;0x120100;;;WD)]
+q1440.sddl.text_length.21_[D:(A;;0x120100;;;S-1-5-21-1-2-3-1001)]	OK	1	0	A: length=41 strlen=37; W: length=40 wcslen=37; more than needed: A 3 W 2; text=[D:(A;;0x120100;;;S-1-5-21-1-2-3-1001)]
+q1440.sddl.text_length.22_[S:(AU;SAFA;0x120100;;;WD)]	OK	1	0	A: length=29 strlen=25; W: length=28 wcslen=25; more than needed: A 3 W 2; text=[S:(AU;SAFA;0x120100;;;WD)]
+q1440.sddl.text_length.23_[S:(ML;;0x1;;;LW)]	OK	1	0	A: length=17 strlen=15; W: length=16 wcslen=15; more than needed: A 1 W 0; text=[S:(ML;;NW;;;LW)]
+q1440.sddl.text_length.24_[S:(ML;;NW;;;LW)]	OK	1	0	A: length=17 strlen=15; W: length=16 wcslen=15; more than needed: A 1 W 0; text=[S:(ML;;NW;;;LW)]
+q1440.sddl.text_length.25_[D:(A;;0x120100;;;WD)S:(AU;SAFA;0x120100;;;WD)]	OK	1	0	A: length=52 strlen=45; W: length=51 wcslen=45; more than needed: A 6 W 5; text=[D:(A;;0x120100;;;WD)S:(AU;SAFA;0x120100;;;WD)]
+q1440.sddl.text_length.26_[D:(OA;;0x120100;00000001-0002-0003-0400-000000000000;;WD)]	OK	1	0	A: length=61 strlen=57; W: length=60 wcslen=57; more than needed: A 3 W 2; text=[D:(OA;;0x120100;00000001-0002-0003-0400-000000000000;;WD)]
+q1440.sddl.text_length.27_[D:(OA;;0x120100;00000001-0002-0003-0400-000000000000;00000002-0002-0003-0400-000000000000;WD)]	OK	1	0	A: length=97 strlen=93; W: length=96 wcslen=93; more than needed: A 3 W 2; text=[D:(OA;;0x120100;00000001-0002-0003-0400-000000000000;00000002-0002-0003-0400-000000000000;WD)]
+q1440.sddl.text_length.28_[D:(XA;;0x120100;;;WD;(Member_of {BA}))]	SKIP:not_accepted	-	-	-
+q1440.sddl.text_length.29_[D:(XA;;GA;;;WD;(Member_of {BA}))]	SKIP:not_accepted	-	-	-
+q1440.sddl.text_length.30_[O:BAG:SYD:PAI(A;OICI;0x1200a9;;;WD)(A;;0x1f01ff;;;BA)(A;;0x116;;;SY)]	OK	1	0	A: length=71 strlen=65; W: length=70 wcslen=65; more than needed: A 5 W 4; text=[O:BAG:SYD:PAI(A;OICI;0x1200a9;;;WD)(A;;FA;;;BA)(A;;DCLCRPCR;;;SY)]
+q1440.sddl.end	INFO	-	-	starts=1
+q1440.port.WSARecv.waiting_as_soon_as_it_is_started	OK	1	kept	(1: the packet was in the port every time the event was seen) always there; came later=-; no event=0
+q1440.port.WSARecv.waiting_before_the_operation_ends	OK	1	kept	(1: the packet was in the port every time the event was seen) always there; came later=-; no event=0
+q1440.port.ReadFile_from_a_pipe.waiting_as_soon_as_it_is_started	OK	1	kept	(1: the packet was in the port every time the event was seen) always there; came later=-; no event=0
+q1440.port.ReadFile_from_a_pipe.waiting_before_the_operation_ends	OK	1	kept	(1: the packet was in the port every time the event was seen) always there; came later=-; no event=0
+q1440.port.ReadDirectoryChangesW.waiting_as_soon_as_it_is_started	OK	1	kept	(1: the packet was in the port every time the event was seen) always there; came later=-; no event=0
+q1440.port.ReadDirectoryChangesW.waiting_before_the_operation_ends	OK	1	kept	(1: the packet was in the port every time the event was seen) always there; came later=-; no event=0
+q1440.port.ReadFile_from_a_file_NO_BUFFERING.waiting_as_soon_as_it_is_started	OK	1	kept	(1: the packet was in the port every time the event was seen) always there; came later=-; no event=0
+q1440.port.ReadFile_from_a_file_NO_BUFFERING.waiting_before_the_operation_ends	SKIP:same	-	-	-
+q1440.port.ConnectNamedPipe.waiting_as_soon_as_it_is_started	OK	1	kept	(1: the packet was in the port every time the event was seen) always there; came later=-; no event=0
+q1440.port.ConnectNamedPipe.waiting_before_the_operation_ends	OK	1	kept	(1: the packet was in the port every time the event was seen) always there; came later=-; no event=0
+q1440.port.end	INFO	-	-	starts=1
+q1440.class.WSAGetServiceClassInfoA.before_WSAStartup.good	OK	-1	10093	length=2000
+q1440.class.WSAGetServiceClassInfoA.before_WSAStartup.provider_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoA.before_WSAStartup.class_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoA.before_WSAStartup.length_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoA.before_WSAStartup.buffer_NULL_size_0	OK	-1	10022	length=0
+q1440.class.WSAGetServiceClassInfoA.before_WSAStartup.all_unreadable	EXC:C0000005	-	-	length=2000
+q1440.class.WSAGetServiceClassInfoA.before_WSAStartup.provider_unknown	OK	-1	10093	length=2000
+q1440.class.WSAGetServiceClassInfoW.before_WSAStartup.good	OK	-1	10093	length=2000
+q1440.class.WSAGetServiceClassInfoW.before_WSAStartup.provider_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoW.before_WSAStartup.class_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoW.before_WSAStartup.length_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoW.before_WSAStartup.buffer_NULL_size_0	OK	-1	10022	length=0
+q1440.class.WSAGetServiceClassInfoW.before_WSAStartup.all_unreadable	OK	-1	10093	length=2000
+q1440.class.WSAGetServiceClassInfoW.before_WSAStartup.provider_unknown	OK	-1	10093	length=2000
+q1440.class.WSAGetServiceClassInfoA.after_WSAStartup.good	OK	-1	10045	length=2000
+q1440.class.WSAGetServiceClassInfoA.after_WSAStartup.provider_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoA.after_WSAStartup.class_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoA.after_WSAStartup.length_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoA.after_WSAStartup.buffer_NULL_size_0	OK	-1	10022	length=0
+q1440.class.WSAGetServiceClassInfoA.after_WSAStartup.all_unreadable	EXC:C0000005	-	-	length=2000
+q1440.class.WSAGetServiceClassInfoA.after_WSAStartup.provider_unknown	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoW.after_WSAStartup.good	OK	-1	10045	length=2000
+q1440.class.WSAGetServiceClassInfoW.after_WSAStartup.provider_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoW.after_WSAStartup.class_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoW.after_WSAStartup.length_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoW.after_WSAStartup.buffer_NULL_size_0	OK	-1	10022	length=0
+q1440.class.WSAGetServiceClassInfoW.after_WSAStartup.all_unreadable	EXC:C0000005	-	-	length=2000
+q1440.class.WSAGetServiceClassInfoW.after_WSAStartup.provider_unknown	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoA.after_WSACleanup.good	OK	-1	10093	length=2000
+q1440.class.WSAGetServiceClassInfoA.after_WSACleanup.provider_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoA.after_WSACleanup.class_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoA.after_WSACleanup.length_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoA.after_WSACleanup.buffer_NULL_size_0	OK	-1	10022	length=0
+q1440.class.WSAGetServiceClassInfoA.after_WSACleanup.all_unreadable	EXC:C0000005	-	-	length=2000
+q1440.class.WSAGetServiceClassInfoA.after_WSACleanup.provider_unknown	OK	-1	10093	length=2000
+q1440.class.WSAGetServiceClassInfoW.after_WSACleanup.good	OK	-1	10093	length=2000
+q1440.class.WSAGetServiceClassInfoW.after_WSACleanup.provider_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoW.after_WSACleanup.class_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoW.after_WSACleanup.length_NULL	OK	-1	10022	length=2000
+q1440.class.WSAGetServiceClassInfoW.after_WSACleanup.buffer_NULL_size_0	OK	-1	10022	length=0
+q1440.class.WSAGetServiceClassInfoW.after_WSACleanup.all_unreadable	OK	-1	10093	length=2000
+q1440.class.WSAGetServiceClassInfoW.after_WSACleanup.provider_unknown	OK	-1	10093	length=2000
+q1440.class.end	INFO	-	-	starts=1

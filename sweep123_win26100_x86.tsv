@@ -1,0 +1,133 @@
+#oracle v2 suite=s123 ptr=4 groups=12
+q1440.nfp_ntfile.S123-NFP-01.ntcreatefile_prefixes_dispositions	OK	1	0	c1=00000000/2 dup=C0000035 dos=00000000/1 glb=00000000/3 rel=00000000/1 badrel=C000000D
+q1440.nfp_ntfile.S123-NFP-02.file_disposition_undelete_vs_delete_on_close	OK	1	0	d=00000000/0/1/0 u=00000000/0/1/1 doc=0/00000000/0/0 noacc=C0000022
+q1440.nfp_ntfile.S123-NFP-03.ntsetinfo_filebasic_freeze_unfreeze	OK	1	0	set=00000000/1 m1=00000000/1 m2=00000000/1 m3=C000000D z=00000000/1
+q1440.nfp_ntfile.S123-NFP-04.ntsetinfo_filerename_replace_self_root	OK	1	0	nr=C0000035 rp=00000000/1 self=00000000 case=00000000 root=00000000/1 odd=C000000D
+q1440.nfp_ntfile.S123-NFP-05.ntsetinfo_eof_alloc_position	OK	1	0	ext=00000000/8192/1 acut=00000000/4096 aup=00000000/4096 neg=C000000D/C000000D pos=00000000/B/C000000D
+q1440.nfp_ntfile.S123-NFP-06.ntqueryinfo_fileall_filename_overflow	OK	1	0	fn2=C0000004 fn4=C0000004/0 fn8=80000005/8/1/1 fnf=00000000/1 all96=C0000004 all104=80000005/104/1 b39=C0000004 s23=C0000004
+q1440.nfp_ntfile.S123-NFP-07.ntqueryattributes_byname_ntdeletefile	OK	1	0	qa=00000000/1 qatr=C0000103 qam=C0000034 qfa=00000000/1/00000000/1 qbn=00000000/72/C0000004 dp=C0000056 del=00000000/1/C0000034/C0000043
+q1440.nfp_ntfile.S123-NFP-08.ntquerydir_sticky_mask_dos_wildcards	OK	1	0	s1=00000000/1 s2=80000006 rmask=00000000/0/1 w=2/0/0/1 ovf=80000005/16
+q1440.nfp_ntfile.S123-NFP-09.ntquerydirex_no_cursor_update_flags	OK	1	0	ncu=00000000/00000000/1/00000000/1 badfl=00000000 regf=C000000D
+q1440.nfp_ntfile.S123-NFP-10.rtlisnameinexpression_and_volume_info	OK	1	0	expr=1/0/1/1/0 wc=1110 dev=7/17 fsa=C0000004/0/00000000/1 fsv=C0000004/00000000
+q1440.nfp_ntfile.end	INFO	-	-	starts=1
+q1440.nfp_proc.S123-NFP-11.ntqsi_0byte_undersized_matrix	OK	1	0	c0=C0000004/44/C0000004 c1=C0000004/C0000004 c2=C0000004/C0000004 c3=00000000/00000000 c5=C0000004/1/C0000004 c8=C0000004/C0000004 c35=C0000004/2/00000000 c103=C0000004/00000000/C0000004
+q1440.nfp_proc.S123-NFP-12.ntqsi_sysproc_and_extended_self_walk	OK	1	0	c5=00000000/1/1/1/1/1 c57=00000000/1/1/1
+q1440.nfp_proc.S123-NFP-13.ntqip_fixed_size_matrix	OK	1	0	pbi=C0000004/C0000004/C0000004/00000000/0/1 dp=C0000004/00000000/1 wow=00000000/1 df=00000000/1 ses=00000000 hem=00000000
+q1440.nfp_proc.S123-NFP-14.ntqip_string_classes_27_43_60	OK	1	0	c27=C0000004/C0000004/C0000004/00000000/2/1 c43=C0000004/C0000004/C0000004/00000000/2/1 c60=C0000004/C0000004/C0000004/00000000/2/1
+q1440.nfp_proc.S123-NFP-15.process_handle_count_times_devmap	OK	1	0	gphc=1/1 c20_4=00000000/4 c20_8=00000000/4/1/1 c20_12=C0000004 pt=00000000/1/1 dm=00000000/36/1
+q1440.nfp_proc.S123-NFP-16.queryfullprocessimagename_and_k32get	OK	1	0	q0=1/1 q1=1/1 q2=0/87 qn=0/122/0/122 qsm=0/122/1 k=1/1 k0=0/122 k5=0/122/0 kex=0/122
+q1440.nfp_proc.S123-NFP-17.ntqit_classes_live_and_exited_worker	OK	1	0	tbi=C000000D/C0000004/00000000/1/1/1 s9=00000000/1 s17=00000000/0 s20=00000000/0/1 s35=00000000/0/1 ex=42/1
+q1440.nfp_proc.S123-NFP-18.ntsit_zerotls_priority_ideal_startaddr	OK	1	0	ztls=00000000/1 bp=C000000D/00000000 pp=C000000D/C000000D ip=1 s9l=C0000004
+q1440.nfp_proc.S123-NFP-19.thread_description_and_cls38	OK	1	0	emp=C0000023/8/00000000/0/0/0 api=10000000/10000000/1/138 hdr=C0000023/30 full=00000000/30/22/0/0 emb=00000000/6 clr=10000000/1/10000000 lng=10000000/1
+q1440.nfp_proc.S123-NFP-20.ntqueryobject_and_setinfoobject	OK	1	0	un=C0000004/8/00000000/8/1 nm=C0000004/00000000/1 fl=80000005/00000000/1 tp=C0000004/00000000/1 flg=00/00000000/10
+q1440.nfp_proc.end	INFO	-	-	starts=1
+q1440.nfp_reg.S123-NFP-21.reggetvalue_type_filter_noexpand	OK	1	0	exp_sz=0/1/1 noexp=1630/2 bad_exp=1630/0 ok_exp=0/2/1 any=0/1/1 dw=0/0/3/1629 qw=0/0 mix=0 f0=87
+q1440.nfp_reg.S123-NFP-22.reggetvalue_zeroonfailure_multisz	OK	1	0	z=1/1/1/1 m0=0/4/0/4 m1=0/10/0/8/1 m2=0/8/0 m3=0/6/1 m1_6=234/8
+q1440.nfp_reg.S123-NFP-23.regqueryvalueex_w_a_validation	OK	1	0	qn=0/2/14 sm=234/14 ex=0/14/1 z=0/0/0 miss=2/99/2/0 val=87/87/0 a=0/7/234/7
+q1440.nfp_reg.S123-NFP-24.regcreatekeyex_slashes_queryinfokey_class	OK	1	0	tr=0/2 dup=0/2 dbl=0/1 lead=161 qiw=0/0/234/5/122/4/0/5/1 qia5=234/4/1
+q1440.nfp_reg.S123-NFP-25.regqueryvalue_setvalue_setkeyvalue	OK	1	0	emp=0/2/1 sm=0/2 miss=2 sv=0/1/87 kv=0/0/2
+q1440.nfp_reg.S123-NFP-26.regdelete_copytree_rename_keydeleted	OK	1	0	ne=5 cp=0/1 rn=5/0/1 dead=0/1018/1018 dt=0/2
+q1440.nfp_reg.S123-NFP-27.regquerymultiplevalues_alignment_size	OK	1	0	qn=234/14 sm=234/14 ok=0/14/4/8/1 z=0/0 miss=2
+q1440.nfp_reg.S123-NFP-28.ntcreatekey_openkey_deletekey_setvalue	OK	1	0	c=00000000/1/00000000/2 acc0=C0000022/C0000034 opt=C00000F2 sv=00000000 del=C0000121/00000000/00000000/00000000
+q1440.nfp_reg.S123-NFP-29.ntqueryvaluekey_4classes_querykey_enum	OK	1	0	p=C0000023/26/C0000023/80000005/1/00000000 f=80000005/00000000/40 b=80000005/00000000 p64=80000005/00000000 kn=00000000/1 en=00000000/8000001A/00000000/8000001A
+q1440.nfp_reg.S123-NFP-30.regopenuserclassesroot_and_reflection	OK	1	0	uc=0/87/87/0 clp=0 ref=0/1/0/0/0
+q1440.nfp_reg.end	INFO	-	-	starts=1
+q1440.nfp_pipe.S123-NFP-31.pipe_message_partial_read_peek	OK	1	0	pk1=1/3/12/5 rd1=0/234/3/1 pk2=9/5 rd2=1/5/1 rd3=1/4/1
+q1440.nfp_pipe.S123-NFP-32.setnamedpipehandlestate_transitions	OK	1	0	init=0 bm=1/2 sw=1/1/4/1 b2m=0/87 mc=0/87 bad=0/87 an=1/kept f=0/87
+q1440.nfp_pipe.S123-NFP-33.transactnamedpipe_and_callnamedpipe	OK	1	0	bm=0/230 tr=0/234/4/1 rest=1/9 call=1/3/1 miss=0/2
+q1440.nfp_pipe.S123-NFP-34.getnamedpipeinfo_and_handlestate	OK	1	0	info=1/5/3/1/4 hs=0/2/1/0 u1=0/1368 cu=0/1 an=1/kept anon=1/0 file=0/87
+q1440.nfp_pipe.S123-NFP-35.waitnamedpipe_state_matrix	OK	1	0	bad=0/161 miss=0/2 list=1 busy=0/121 def=0/121 gone=0/2
+q1440.nfp_pipe.S123-NFP-36.createpipe_0byte_eof_direction_seek	OK	1	0	w0=1/0 dir=0/5/0/5 fp=0/0 eof=1/2/0/109/0/0/109 wbrk=0/232/0/232
+q1440.nfp_pipe.S123-NFP-37.pipe_disconnect_reconnect_0byte_msg_ov	OK	1	0	m0=1/1/0 ovp=0/234/0 disc=1/0/233 reconn=1
+q1440.nfp_pipe.S123-NFP-38.duplicatehandle_pseudo_closesrc_options	OK	1	0	ph=1/1/1/1 pcs=1 cso=1/1 ro=1/0/5 opts=1/0/1/0
+q1440.nfp_pipe.S123-NFP-39.sethandleinformation_protect_from_close_seh	OK	1	0	h0=1/0/1 unk=1/0/0 ps=1/0/0/5/0/5 prot=0/6/00000000 dup=1/0/1/0
+q1440.nfp_pipe.S123-NFP-40.compareobjecthandles_and_getfiletype	OK	1	0	cmp=11001 inv=1/kept/C00001AC gft=d:1/kept p:3/kept ev:0/6 bad:0/6/0/6
+q1440.nfp_pipe.end	INFO	-	-	starts=1
+q1440.nfp_path.S123-NFP-41.commandlinetoargvw_quoting_edge_matrix	OK	1	0	emp=1/1 sp=3/1/1 tb=2/1 a0=2/a"b/2/1 bs=1/1/1 dq=3/1/1 tq=2/"a b q4=2/1 unc=2/1 np=1/87
+q1440.nfp_path.S123-NFP-42.getfullpathname_drive_rel_win11_devices	OK	1	0	drv=0/1/1 dev=111111 w11=0/1/0/1/1 err=0/123/0/123 sm=14/1
+q1440.nfp_path.S123-NFP-43.rtl_path_type_dosdev_dos2nt_fulluex	OK	1	0	pt=1234567 dev=6/0/160006/0/0 d2n=00000000/1/00000000/1/00000000/1/00000000/1/C0000033 uex=00000000/28
+q1440.nfp_path.S123-NFP-44.searchpath_ext_empty_dir_matrix	OK	1	0	ok=1/1 sm=1/kept nodot=1/0 eext=1/0 dir=1/0 ep=0/2 np=1 sp=0/87 ml=1
+q1440.nfp_path.S123-NFP-45.needcurrentdirectoryforexepath	OK	1	0	unset=1/kept set1=0/1/0 setemp=0 a=1
+q1440.nfp_path.S123-NFP-46.formatmessage_escapes_percent_b_width	OK	1	0	pb=3/1/0 pbi=3/1 esc=1 z0=1 mw=1 arr=1 ign=1/1 uncl=0/87
+q1440.nfp_path.S123-NFP-47.formatmessage_sys_alloc_shortbuf	OK	1	0	sys=1/1/0/317 aln=w:0/87,a:0/8 al64=2/1 sm=w:0/122/1,a:0/122/0 nosrc=0/87
+q1440.nfp_path.S123-NFP-48.getfileversioninfosizeex_flags_verquery	OK	1	0	sz=1/1 ex=1 badfl=1/0 fl0=1/0 vq=1/1/52/1/1/1 bog=0/1813/1/1
+q1440.nfp_path.S123-NFP-49.getfileversioninfo_trunc_wlength_nonpe	OK	1	0	miss=0/2 txt=0/1812 t92=0/13/0/0 t64=0/122 raw=1/0 fe2x=1 va=1/52
+q1440.nfp_path.S123-NFP-50.loadlibraryex_datafile_getmodulehandleex	OK	1	0	fa=1/1 conf=0/87 badfl=0/87 unm=0/126 df=1/0/1/0 ir=1/0
+q1440.nfp_path.end	INFO	-	-	starts=1
+q1440.nfp_fs.S123-NFP-51.lockfileex_shared_excl_partial_autoclose	OK	1	0	sh=1/1 exc=0/33 pu=0/158 un=0/158 inv=0/87/1/0 acl=1
+q1440.nfp_fs.S123-NFP-52.ntlockfile_key_isolation	OK	1	0	l1=00000000 l2=C0000055 ub=C000007E uo=00000000 h2=00000000
+q1440.nfp_fs.S123-NFP-53.createfilemapping_grow_case_alignment	OK	1	0	grow=1/8192 ci=0 esc=1/5 rd=1/1/1 mis=1/1132
+q1440.nfp_fs.S123-NFP-54.sec_reserve_lazy_commit_unmapex	OK	1	0	sec=1/1 q1=00002000/00040000 cm=1/00001000/1 uex=0/87/1
+q1440.nfp_fs.S123-NFP-55.getfileinformationbyhandle_hardlink_types	OK	1	0	f=1/1/5 hl=1/2/1 del=1/1 dir=1/1/1 p=1/0 inv=0/6
+q1440.nfp_fs.S123-NFP-56.getfileinfobyhandleex_metadata_matrix	OK	1	0	b=1/1/1 st=1/1/0/234/0/38 ext=1/1/1/1/1/1 rem=0/87 err=0/87/0/24
+q1440.nfp_fs.S123-NFP-57.setfiletime_freeze_and_filebasicinfo	OK	1	0	past=1/1 frz=1/1 ro=1/1/1 norm=1/1 noa=0/5
+q1440.nfp_fs.S123-NFP-58.setfileinfobyhandle_rename_rootdir_prio	OK	1	0	disp=1/1 sz=1/1/1/0 prio=1/1/0/87 rn=0/183/1 rroot=0/87 c99=0/87
+q1440.nfp_fs.S123-NFP-59.getfileinfobyhandleex_dir_enum_classes	OK	1	0	f14=1/18 rst=1 idb=1/1 ide=1/1 sm=0/234 reg=0/87
+q1440.nfp_fs.S123-NFP-60.sparse_fsctl_and_createhardlink_errors	OK	1	0	sp=1/1 zd=1/1/0/87 qr=1/1/0/234/16 unsp=1/0 hl=0/2/0/5/0/183
+q1440.nfp_fs.end	INFO	-	-	starts=1
+q1440.cms_shell.S123-CMS-01.shgetknownfolderpath_and_shgetfolderpath	OK	1	0	ok=00000000/1/0 virt=80004005/1 bogus=80070002/1 fp=00000000/00000000/1/0 bad=80070057
+q1440.cms_shell.S123-CMS-02.shcreateitemfromparsingname_getdisplayname_parent	OK	1	0	f=00000000 dn=0/0/1/00000000 par=00000000/0 miss=80070002 deskp=800401E5
+q1440.cms_shell.S123-CMS-03.ishellitem_compare_and_getattributes	CRASH:C0000005	-	-	-
+q1440.cms_shell.S123-CMS-04.pidl_apis_and_shgetpathfromidlistex	OK	1	0	cr=1/1/1/1/22 sz0=0 eq=1/1/0 comb=1/1/1 par=1/0/1 gp=1/0/0/4
+q1440.cms_shell.S123-CMS-05.shfileoperation_copy_move_rename_delete	OK	1	0	miss=2/0/2 multi=0/1/1 ren=0/1 diff=115 mv=0/0 badf=87
+q1440.cms_shell.S123-CMS-06.assocquerystring_executable_ignoreunknown	OK	1	0	q=00000001/1 s=8007007A/1 ok=00000000/1 unk=00000000/80070483 null=80070057
+q1440.cms_shell.S123-CMS-07.pathmatchspec_and_pathmatchspecex	OK	1	0	w=1,1,0,0,1,0,0,0 ex=00000001/00000000/00000001/00000001/00000001
+q1440.cms_shell.S123-CMS-08.urlcreatefrompath_and_pathcreatefromurl	OK	1	0	rt=00000000/file:///C:/a%20b%231%3F2.txt/00000000/1 unc=00000000/file://srv/share/f.txt/00000000/1 dup=00000001 http=80070057 err=80070057/80004003/13
+q1440.cms_shell.S123-CMS-09.urlcanonicalize_combine_cointernetparseurl	OK	1	0	can=00000000/http://h/x/a%20b?c d#e f cmb=80004003/17/00000000/http://h/a/d?q=1 dom=00000000/Example.COM root=00000001/https://Example.COM:8443/p?q=1#top anc=80004005/99 sh=80004003/13
+q1440.cms_shell.S123-CMS-10.propsys_memorystore_propvariant_helpers	OK	1	0	cr=00000000 c=1/1 oob=80070057 emp=00000000/0 nul=00000000/0 vec=00000000/one; two sh=8007007A/he
+q1440.cms_shell.end	INFO	-	-	starts=2
+q1440.cms_com.S123-CMS-11.coinitializeex_nested_and_apartmenttype	OK	1	0	un=800401F0/-1/0 sta=00000000/3/0/00000001/80010106 mta=00000000/1/0 end=800401F0
+q1440.cms_com.S123-CMS-12.cogetobjectcontext_threadinginfo_token	CRASH:C0000005	-	-	-
+q1440.cms_com.S123-CMS-13.cotaskmemrealloc_and_cogetmalloc	OK	1	0	gm=80070057/00000000 rnull=1/1/1/-1/0 r0=1
+q1440.cms_com.S123-CMS-14.clsidfromstring_iidfromstring_progid	OK	1	0	lo=00000000 up=00000000 nobr=800401F3/80070057 badh=800401F3 prog=00000000/00000000/80070057/1/00000000 miss=800401F3
+q1440.cms_com.S123-CMS-15.createstreamonhglobal_seek_setsize_clone	OK	1	0	eof=00000000/10/11/1/1 neg=80030019/80030019 hi=00000000/5 cl=00000000/5 hg=00000000/1
+q1440.cms_com.S123-CMS-16.shcreatememstream_null16_seek_revert_stat	OK	1	0	s0=0/2/2 s16=0 eof=00000000/11 sk=80030001/80030057 rev=80004001 hg=80070057
+q1440.cms_com.S123-CMS-17.createbindctx_opts_objectparam_enum	OK	1	0	cr=00000000/00000000/80070057 opts=00000000/00000000/00000000/2 param=00000000/00000000/1/80004005/80004001/00000000/80004005 rot=00000000
+q1440.cms_com.S123-CMS-18.file_item_anti_monikers	OK	1	0	fm=800401E4/00000000/0/00000000/2/C:\dir\file.txt cp=00000000/C:\dir\ rp=00000000/..\other.txt im=00000000/4/!Sheet1/00000000/00000000 am=00000000/3/\..
+q1440.cms_com.S123-CMS-19.pointer_moniker_and_generic_composite	OK	1	0	pm0=00000000/00000000/8000FFFF pm1=00000000/00000000/1/80004001/5 gc=00000000/1/00000000/1/00000000/1/2/1
+q1440.cms_com.S123-CMS-20.running_object_table_lifecycle	OK	1	0	grot=00000000/00000000/00000000 reg=00000000/1/000401E7/80004015 run=00000000/00000000/1/00000000 rev=00000000/80070057/00000001
+q1440.cms_com.end	INFO	-	-	starts=2
+q1440.cms_oleaut.S123-CMS-21.safearray_vector_2d_colmajor_vartype	OK	1	0	v0=1/4/0/-1/3 vn=-5/-3/8 d2=0..3,0..2/9
+q1440.cms_oleaut.S123-CMS-22.safearray_lock_nesting_redim	OK	1	0	u0=8000FFFF lk=8002000D/8002000D/8002000D redim=00000000/10,30,0/00000000/1/20 fin=00000000
+q1440.cms_oleaut.S123-CMS-23.safearray_copy_and_copydata	OK	1	0	cn=00000000/1 dlb=00000000/1,3 mis=80070057/00000000 self=00000000/1 bstr=00000000/1
+q1440.cms_oleaut.S123-CMS-24.safearray_put_get_bstr_variant_unknown	OK	1	0	bstr=00000000/1/0/1/1 var=00000000/00000000/1 unk=2,3,2,1 oob=8002000B
+q1440.cms_oleaut.S123-CMS-25.vctex_ui8_decimal_64bit_precision	OK	1	0	u2d=00000000/0/FFFFFFFFFFFFFFFF/0 u2s=00000000/18446744073709551615 u2i=00000000 d2u=00000000/FFFFFFFFFFFFFFFF d2i=00000000/7FFFFFFFFFFFFFFF n2u=00000000
+q1440.cms_oleaut.S123-CMS-26.vctex_vtbool_alphabool_localbool_hash	OK	1	0	t=-1/FFFFFFFF/00000000/FFFFFFFF/-1/True/Wahr b1=1/1/True s2b=00000000/-1,00000000/0,80020005,00000000,00000000,00000000
+q1440.cms_oleaut.S123-CMS-27.vctex_vtdate_and_vtcy_coercions	OK	1	0	dstr=00000000/45351,80020005,00000000/1,00000000/45296 d2s=00000000/1 cy=1/12.3456/4/123456 i2cy=00000000/8002000A cy2i=00000000/922337203685478
+q1440.cms_oleaut.S123-CMS-28.vardecfromstr_varcyfromstr_vbhex_rounding	OK	1	0	d1=00000000/1/12/1.2 cy=00000000/12345600/00000000/-502500 hex=00000000/255/80020005 bad=80070057/80070057 rnd=2,4/8002000A
+q1440.cms_oleaut.S123-CMS-29.vctex_array_bstr_null_empty_error_byref	OK	1	0	arr=00000000/4/41,42/00000000/1 nul=00000000/80020005/80020005/80020005 emp=00000000/00000000/00000000/00000000/1 err=80020005/80020005 ref=00000000/77
+q1440.cms_oleaut.S123-CMS-30.bstr_odd_byte_overlapping_realloc_cat	OK	1	0	ln=5/10/1 odd=3/1/1 ovl=1/BCD/3 shr=1/BC/2 cat=00000000/1/0,00000000/BC,00000000/BC
+q1440.cms_oleaut.end	INFO	-	-	starts=1
+q1440.cms_media.S123-CMS-31.mmio_mem_read_write_seek_fourcc	OK	1	0	rd=4/0123 sk=6/12/-1/0 wr=2/1/0 fcc=20206261/20204241
+q1440.cms_media.S123-CMS-32.mmio_riff_wav_build_and_parse	OK	1	0	mk=0/0/0/0/0/0 ps=0/42/0/5/1/265
+q1440.cms_media.S123-CMS-33.mmio_getinfo_advance_doubleclose_missing	OK	1	0	info=0/0/264 cl=0/5/5 miss=1/257
+q1440.cms_media.S123-CMS-34.timegetdevcaps_timebeginendperiod	OK	1	0	caps=0/1/1/97/97 per=97/0/97 nest=0,0,0,0,97
+q1440.cms_media.S123-CMS-35.waveout_wavein_midiout_caps_query	OK	1	0	wo=0/11/2 map=0/2 wi=2 mo=2 q=11/2
+q1440.cms_media.S123-CMS-36.mfstartup_mfshutdown_validation_refcount	OK	1	0	v0=00000000 v3=C00D36E3 badf=00000000 pair=00000000/00000000/00000000/00000000/00000000
+q1440.cms_media.S123-CMS-37.mfcreateattributes_crud_null_shortbuf	CRASH:C0000005	-	-	-
+q1440.cms_media.S123-CMS-38.imfattributes_compare_and_copyallitems	OK	1	0	ab=1,0,0,1,1 disj=1 bad=80070057 cp=00000000/1/1/C00D36E6
+q1440.cms_media.S123-CMS-39.mfcreatemediatype_size_ratio_compressed_isequal	OK	1	0	pre=C00D36E6/80070057/80070057 sz=1920x1080/60000/1001 cmp=1,0 eq=00000000/0000000F
+q1440.cms_media.S123-CMS-40.mfcreatememorybuffer_and_mfcreatesample	OK	1	0	buf=00000000/00000000/16,0/80070057 ts=C00D36C8/80070057/80070057/123456 s0=0/80070057/8000FFFF s1=00000000 s2=7/00000000/1/1
+q1440.cms_media.end	INFO	-	-	starts=2
+q1440.cms_compdbg.S123-CMS-41.d3dcreateblob_zero_init_null_qi	OK	1	0	b0=00000000/1/0 b64=00000000/64/0 null=8876086C qi=00000000/00000000/80004002
+q1440.cms_compdbg.S123-CMS-42.d3dcompile_vs_ps_macro_error_null	OK	1	0	vs=00000000/1/1 ps=00000000/1 err=80004005/1/1 null=80004005/8876086C
+q1440.cms_compdbg.S123-CMS-43.d3dreflect_disassemble_blobpart	OK	1	0	rf=00000000/1/1/1 bad=80070057/8876086C dis=00000000/1 priv=8876086C/FFFFFFFF/0
+q1440.cms_compdbg.S123-CMS-44.undecoratesymbolname_flags_and_edge	OK	1	0	f=20/int __cdecl foo(int)|3/foo|12/int foo(int) m=37/public: bool __thiscall Cls::bar(int)|8/Cls::bar pl=11/plain_c_sym emp=4/ ??  tr=10/ ?? lonely
+q1440.cms_compdbg.S123-CMS-45.undecoratesymbolname_tiny_and_null	OK	1	0	a=0/87,0/87,0/87/-,4/kept/int  an=0/87,0/87 w=20/87,0/8,0/87
+q1440.cms_compdbg.S123-CMS-46.imagentheader_and_imagervatova	CRASH:C0000005	-	-	-
+q1440.cms_compdbg.S123-CMS-47.checksummappedfile_pe_raw_odd_zero	OK	1	0	pe=1/0/0000DC1F/12345678/1 raw=1/0/00000608/kept odd=1/0000060E z=1/87
+q1440.cms_compdbg.S123-CMS-48.cryptbinarytostring_formats_cb0	OK	1	0	b64=11/10 nc=9/8/3q2+7w== ncr=10/9/1 hraw=9/8/deadbeef hex=12/11/de ad be ef bin=4/4 z=0/87
+q1440.cms_compdbg.S123-CMS-49.cryptbinarytostring_shortbuf_pcch_matrix	OK	1	0	z0=0/87/0 b1=0/234/9 b2=0/234/7 h1=0/234/8 bin=0/234/3
+q1440.cms_compdbg.S123-CMS-50.cryptstringtobinary_w_vs_a_skip_flags	OK	1	0	pem=1/4/6/0/1 b64=1/0/1 hex=1/4/4 any=0/1784,1/2 err=0/87,0/234
+q1440.cms_compdbg.end	INFO	-	-	starts=2
+q1440.cms_gdiatom.S123-CMS-51.emf_create_header_description	OK	1	0	emp=1/1/2/0 drw=1/1/1/11/1
+q1440.cms_gdiatom.S123-CMS-52.emf_bits_roundtrip_play_validation	OK	1	0	rt=1/1/1/1 bad=1/13,1/0 play=0/87,0/87
+q1440.cms_gdiatom.S123-CMS-53.emf_short_buffer_and_zero_len	OK	1	0	bits=0/122,0/122 hdr=0/122,0/122 desc=3/kept inv=0/6,0/6,FFFFFFFF/6
+q1440.cms_gdiatom.S123-CMS-54.enumenhmetafile_order_stop_validation	OK	1	0	all=1/1/14/1 stop=0/1 err=0/87,0/87
+q1440.cms_gdiatom.S123-CMS-55.getfontdata_sfnt_tables_magic_eof	OK	1	0	all=1 head=54/1 tbl=1/1/1 err=FFFFFFFF/FFFFFFFF
+q1440.cms_gdiatom.S123-CMS-56.getfontdata_cb0_nonnull_and_system_font	OK	1	0	tt=54/54 sys=FFFFFFFF/kept ndc=FFFFFFFF/6
+q1440.cms_gdiatom.S123-CMS-57.getoutlinetextmetrics_cb0_16_exact_full	OK	1	0	q=1 z=326 s16=16 st=1/1/1 full=1/1 sys=248
+q1440.cms_gdiatom.S123-CMS-58.registerclipboardformat_case_empty_len_int	CRASH:C0000005	-	-	-
+q1440.cms_gdiatom.S123-CMS-59.getclipboardformatname_cf_unk_n0_n1_n4_null	OK	1	0	ok=13/1 cf=0/87 un=0/6 n0=0/122 n1=0/122/88 n4=3/kept/S12 nb=0/998
+q1440.cms_gdiatom.S123-CMS-60.globalatom_hash_int_boundary_wraparound	OK	1	0	z=0/87 i42=42/42/42/3:#42 bnd=49151/0/87 wrap=0/87 del=0/42
+q1440.cms_gdiatom.end	INFO	-	-	starts=2

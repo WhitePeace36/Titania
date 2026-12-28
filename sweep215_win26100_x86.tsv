@@ -1,0 +1,1589 @@
+#oracle v2 suite=q1440streams ptr=4 groups=10
+q1440.cb32.instrcb_1296.NULL.length_4	OK	0xC0000005	-	-
+q1440.cb32.NULL.length_of_a_pointer	OK	0xC0000005	-	-
+q1440.cb32.NULL.length_2	OK	0xC0000004	-	-
+q1440.cb32.instrcb_1297.bad_handle	OK	0xC0000008	-	-
+q1440.cb32.bad_handle.length_2	OK	0xC0000004	-	-
+q1440.cb32.instrcb_1299.NtQueryInformationProcess	OK	0xC0000003	-	returned_length=77
+q1440.cb32.callback.instrcb_1290.pointer.length_4	OK	0x00000103	-	exit_code=C0000005 callback_ran=7_times_or_more first_in_the_call_itself=no finished=0 off=00000000 first: TEB_1B0=0 TEB_1B4=0 TEB_1B8=0 eax=0 ecx=ntdll.dll edx=0
+q1440.cb32.callback.instrcb_1291.0_0_pointer.length_12	OK	0x00000000	-	exit_code=0 callback_ran=never first_in_the_call_itself=no finished=1 off=00000000 first: TEB_1B0=0 TEB_1B4=esp TEB_1B8=0 eax=0 ecx=0 edx=0
+q1440.cb32.callback.pointer_0_0.length_12	OK	0x00000103	-	exit_code=C0000005 callback_ran=7_times_or_more first_in_the_call_itself=no finished=0 off=00000000 first: TEB_1B0=0 TEB_1B4=0 TEB_1B8=0 eax=0 ecx=ntdll.dll edx=0
+q1440.cb32.callback.instrcb_1293.0_0_pointer_0.length_16	OK	0x00000000	-	exit_code=0 callback_ran=never first_in_the_call_itself=no finished=1 off=00000000 first: TEB_1B0=0 TEB_1B4=esp TEB_1B8=0 eax=0 ecx=0 edx=0
+q1440.cb32.callback.instrcb_1292.pointer_0.length_8	OK	0x00000103	-	exit_code=C0000005 callback_ran=7_times_or_more first_in_the_call_itself=no finished=0 off=00000000 first: TEB_1B0=0 TEB_1B4=0 TEB_1B8=0 eax=0 ecx=ntdll.dll edx=0
+q1440.cb32.callback.1_0_pointer.length_12	OK	0x00000103	-	exit_code=C0000005 callback_ran=never first_in_the_call_itself=no finished=0 off=00000000 first: TEB_1B0=0 TEB_1B4=esp TEB_1B8=0 eax=0 ecx=0 edx=0
+q1440.cb32.end	INFO	-	-	starts=1
+q1440.selfdel.a_file.FileRenameInfo.FileDispositionInfo	OK	1	kept	rename=1(0) open=1 
+q1440.selfdel.a_file.FileRenameInfo.FileDispositionInfoEx.DELETE	OK	1	kept	rename=1(0) open=1 
+q1440.selfdel.a_file.FileRenameInfo.FileDispositionInfoEx.DELETE_POSIX	OK	1	kept	rename=1(0) open=1 
+q1440.selfdel.a_file.FileRenameInfoEx.REPLACE.FileDispositionInfo	OK	1	kept	rename=1(0) open=1 
+q1440.selfdel.a_file.FileRenameInfoEx.REPLACE.FileDispositionInfoEx.DELETE	OK	1	kept	rename=1(0) open=1 
+q1440.selfdel.a_file.FileRenameInfoEx.REPLACE.FileDispositionInfoEx.DELETE_POSIX	OK	1	kept	rename=1(0) open=1 
+q1440.selfdel.a_file.FileRenameInfoEx.REPLACE_POSIX.FileDispositionInfo	OK	1	kept	rename=1(0) open=1 
+q1440.selfdel.a_file.FileRenameInfoEx.REPLACE_POSIX.FileDispositionInfoEx.DELETE	OK	1	kept	rename=1(0) open=1 
+q1440.selfdel.a_file.FileRenameInfoEx.REPLACE_POSIX.FileDispositionInfoEx.DELETE_POSIX	OK	1	kept	rename=1(0) open=1 
+q1440.selfdel.a_file.no_rename.FileDispositionInfo	OK	1	kept	open=1 
+q1440.selfdel.a_file.no_rename.FileDispositionInfoEx.DELETE	OK	1	kept	open=1 
+q1440.selfdel.a_file.no_rename.FileDispositionInfoEx.DELETE_POSIX	OK	1	kept	open=1 
+q1440.selfdel.a_running_program.FileRenameInfo.FileDispositionInfo	OK	0	5	start=1 rename=1(0) open=1 self.exe=(empty)[:x:$DATA=MZê] | after the end of the program: self.exe=(empty)[:x:$DATA=MZê] 
+q1440.selfdel.a_running_program.FileRenameInfo.FileDispositionInfoEx.DELETE	OK	0	5	start=1 rename=1(0) open=1 self.exe=(empty)[:x:$DATA=MZê] | after the end of the program: self.exe=(empty)[:x:$DATA=MZê] 
+q1440.selfdel.a_running_program.FileRenameInfo.FileDispositionInfoEx.DELETE_POSIX	OK	1	kept	start=1 rename=1(0) open=1 | after the end of the program: 
+q1440.selfdel.a_running_program.FileRenameInfoEx.REPLACE.FileDispositionInfo	OK	0	5	start=1 rename=1(0) open=1 self.exe=(empty)[:x:$DATA=MZê] | after the end of the program: self.exe=(empty)[:x:$DATA=MZê] 
+q1440.selfdel.a_running_program.FileRenameInfoEx.REPLACE.FileDispositionInfoEx.DELETE	OK	0	5	start=1 rename=1(0) open=1 self.exe=(empty)[:x:$DATA=MZê] | after the end of the program: self.exe=(empty)[:x:$DATA=MZê] 
+q1440.selfdel.a_running_program.FileRenameInfoEx.REPLACE.FileDispositionInfoEx.DELETE_POSIX	OK	1	kept	start=1 rename=1(0) open=1 | after the end of the program: 
+q1440.selfdel.a_running_program.FileRenameInfoEx.REPLACE_POSIX.FileDispositionInfo	OK	0	5	start=1 rename=1(0) open=1 self.exe=(empty)[:x:$DATA=MZê] | after the end of the program: self.exe=(empty)[:x:$DATA=MZê] 
+q1440.selfdel.a_running_program.FileRenameInfoEx.REPLACE_POSIX.FileDispositionInfoEx.DELETE	OK	0	5	start=1 rename=1(0) open=1 self.exe=(empty)[:x:$DATA=MZê] | after the end of the program: self.exe=(empty)[:x:$DATA=MZê] 
+q1440.selfdel.a_running_program.FileRenameInfoEx.REPLACE_POSIX.FileDispositionInfoEx.DELETE_POSIX	OK	1	kept	start=1 rename=1(0) open=1 | after the end of the program: 
+q1440.selfdel.a_running_program.no_rename.FileDispositionInfo	OK	0	5	start=1 open=1 self.exe=long | after the end of the program: self.exe=long 
+q1440.selfdel.a_running_program.no_rename.FileDispositionInfoEx.DELETE	OK	0	5	start=1 open=1 self.exe=long | after the end of the program: self.exe=long 
+q1440.selfdel.a_running_program.no_rename.FileDispositionInfoEx.DELETE_POSIX	OK	0	5	start=1 open=1 self.exe=long | after the end of the program: self.exe=long 
+q1440.selfdel.end	INFO	-	-	starts=1
+q1440.letters.OLD.alone_in_D.FileRenameInfo	OK	1	kept	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.full_path.FileRenameInfo	OK	1	kept	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.alone_in_D.FileRenameInfo.REPLACE	OK	1	kept	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.full_path.FileRenameInfo.REPLACE	OK	1	kept	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.alone_in_D.FileRenameInfoEx.0	OK	1	kept	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.full_path.FileRenameInfoEx.0	OK	1	kept	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.alone_in_D.FileRenameInfoEx.REPLACE	OK	1	kept	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.full_path.FileRenameInfoEx.REPLACE	OK	1	kept	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.alone_in_D.Nt10	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.full_path.Nt10	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.alone_in_D.Nt10.REPLACE	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.full_path.Nt10.REPLACE	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.alone_in_D.Nt65.0	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.full_path.Nt65.0	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.alone_in_D.Nt65.REPLACE	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.full_path.Nt65.REPLACE	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.alone_in_D.Nt65.REPLACE_POSIX	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.full_path.Nt65.REPLACE_POSIX	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.alone_in_D.Nt11	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.OLD.full_path.Nt11	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.OLD.alone_in_D.Nt11.REPLACE	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.full_path.Nt11.REPLACE	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.alone_in_D.Nt72.0	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.OLD.full_path.Nt72.0	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.OLD.alone_in_D.Nt72.REPLACE	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.full_path.Nt72.REPLACE	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.alone_in_D.Nt72.REPLACE_POSIX	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.OLD.full_path.Nt72.REPLACE_POSIX	OK	0x00000000	-	name_of_the_handle=OLD in_D: OLD=OLD there=THERE 
+q1440.letters.oLd.alone_in_D.FileRenameInfo	OK	1	kept	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.full_path.FileRenameInfo	OK	1	kept	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.alone_in_D.FileRenameInfo.REPLACE	OK	1	kept	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.full_path.FileRenameInfo.REPLACE	OK	1	kept	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.alone_in_D.FileRenameInfoEx.0	OK	1	kept	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.full_path.FileRenameInfoEx.0	OK	1	kept	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.alone_in_D.FileRenameInfoEx.REPLACE	OK	1	kept	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.full_path.FileRenameInfoEx.REPLACE	OK	1	kept	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.alone_in_D.Nt10	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.full_path.Nt10	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.alone_in_D.Nt10.REPLACE	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.full_path.Nt10.REPLACE	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.alone_in_D.Nt65.0	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.full_path.Nt65.0	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.alone_in_D.Nt65.REPLACE	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.full_path.Nt65.REPLACE	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.alone_in_D.Nt65.REPLACE_POSIX	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.full_path.Nt65.REPLACE_POSIX	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.alone_in_D.Nt11	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.oLd.full_path.Nt11	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.oLd.alone_in_D.Nt11.REPLACE	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.full_path.Nt11.REPLACE	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.alone_in_D.Nt72.0	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.oLd.full_path.Nt72.0	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.oLd.alone_in_D.Nt72.REPLACE	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.full_path.Nt72.REPLACE	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.alone_in_D.Nt72.REPLACE_POSIX	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.oLd.full_path.Nt72.REPLACE_POSIX	OK	0x00000000	-	name_of_the_handle=oLd in_D: oLd=OLD there=THERE 
+q1440.letters.THERE_while_there_exists.alone_in_D.FileRenameInfo	OK	0	183	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.THERE_while_there_exists.full_path.FileRenameInfo	OK	0	183	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.THERE_while_there_exists.alone_in_D.FileRenameInfo.REPLACE	OK	1	kept	name_of_the_handle=THERE in_D: THERE=OLD 
+q1440.letters.THERE_while_there_exists.full_path.FileRenameInfo.REPLACE	OK	1	kept	name_of_the_handle=THERE in_D: THERE=OLD 
+q1440.letters.THERE_while_there_exists.alone_in_D.FileRenameInfoEx.0	OK	0	183	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.THERE_while_there_exists.full_path.FileRenameInfoEx.0	OK	0	183	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.THERE_while_there_exists.alone_in_D.FileRenameInfoEx.REPLACE	OK	1	kept	name_of_the_handle=THERE in_D: THERE=OLD 
+q1440.letters.THERE_while_there_exists.full_path.FileRenameInfoEx.REPLACE	OK	1	kept	name_of_the_handle=THERE in_D: THERE=OLD 
+q1440.letters.THERE_while_there_exists.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	name_of_the_handle=THERE in_D: THERE=OLD 
+q1440.letters.THERE_while_there_exists.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	name_of_the_handle=THERE in_D: THERE=OLD 
+q1440.letters.THERE_while_there_exists.alone_in_D.Nt10	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.THERE_while_there_exists.full_path.Nt10	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.THERE_while_there_exists.alone_in_D.Nt10.REPLACE	OK	0x00000000	-	name_of_the_handle=THERE in_D: THERE=OLD 
+q1440.letters.THERE_while_there_exists.full_path.Nt10.REPLACE	OK	0x00000000	-	name_of_the_handle=THERE in_D: THERE=OLD 
+q1440.letters.THERE_while_there_exists.alone_in_D.Nt65.0	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.THERE_while_there_exists.full_path.Nt65.0	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.THERE_while_there_exists.alone_in_D.Nt65.REPLACE	OK	0x00000000	-	name_of_the_handle=THERE in_D: THERE=OLD 
+q1440.letters.THERE_while_there_exists.full_path.Nt65.REPLACE	OK	0x00000000	-	name_of_the_handle=THERE in_D: THERE=OLD 
+q1440.letters.THERE_while_there_exists.alone_in_D.Nt65.REPLACE_POSIX	OK	0x00000000	-	name_of_the_handle=THERE in_D: THERE=OLD 
+q1440.letters.THERE_while_there_exists.full_path.Nt65.REPLACE_POSIX	OK	0x00000000	-	name_of_the_handle=THERE in_D: THERE=OLD 
+q1440.letters.THERE_while_there_exists.alone_in_D.Nt11	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.THERE_while_there_exists.full_path.Nt11	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.THERE_while_there_exists.alone_in_D.Nt11.REPLACE	OK	0x00000000	-	name_of_the_handle=old in_D: old=OLD THERE=OLD 
+q1440.letters.THERE_while_there_exists.full_path.Nt11.REPLACE	OK	0x00000000	-	name_of_the_handle=old in_D: old=OLD THERE=OLD 
+q1440.letters.THERE_while_there_exists.alone_in_D.Nt72.0	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.THERE_while_there_exists.full_path.Nt72.0	OK	0xC0000035	-	name_of_the_handle=old in_D: old=OLD there=THERE 
+q1440.letters.THERE_while_there_exists.alone_in_D.Nt72.REPLACE	OK	0x00000000	-	name_of_the_handle=old in_D: old=OLD THERE=OLD 
+q1440.letters.THERE_while_there_exists.full_path.Nt72.REPLACE	OK	0x00000000	-	name_of_the_handle=old in_D: old=OLD THERE=OLD 
+q1440.letters.THERE_while_there_exists.alone_in_D.Nt72.REPLACE_POSIX	OK	0x00000000	-	name_of_the_handle=old in_D: old=OLD THERE=OLD 
+q1440.letters.THERE_while_there_exists.full_path.Nt72.REPLACE_POSIX	OK	0x00000000	-	name_of_the_handle=old in_D: old=OLD THERE=OLD 
+q1440.letters.end	INFO	-	-	starts=1
+q1440.devname.CreateSymbolicLinkW.2.D-NUL	OK	0	1	last_error=1 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.2.NUL	OK	0	1	last_error=1 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.2.D-nul.txt	OK	1	0	last_error=0 in_D: nul.txt=link(empty) old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.2.D-com7	OK	1	0	last_error=0 in_D: com7=link(empty) old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.2.D-aux	OK	1	0	last_error=0 in_D: aux=link(empty) old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.2.com7	OK	0	2	last_error=2 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.2.con	OK	0	5	last_error=5 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.2.conin	OK	0	5	last_error=5 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.2.conout	OK	0	5	last_error=5 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.2.D-missing-NUL	OK	0	3	last_error=3 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.2.D-NUL-backslash	OK	0	267	last_error=267 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.2.D-NUL-sub	OK	0	3	last_error=3 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.2.D-conout	OK	1	0	last_error=0 in_D: conout$=link(empty) old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.2.nul.txt	OK	1	0	last_error=0 in_D: nul.txt=link(empty) old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.2.D-NUL-colon	OK	0	1	last_error=1 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.3.D-NUL	OK	0	1	last_error=1 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.3.NUL	OK	0	1	last_error=1 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.3.D-nul.txt	OK	1	0	last_error=0 in_D: nul.txt=directory old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.3.D-com7	OK	1	0	last_error=0 in_D: com7=directory old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.3.D-aux	OK	1	0	last_error=0 in_D: aux=directory old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.3.com7	OK	0	2	last_error=2 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.3.con	OK	0	5	last_error=5 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.3.conin	OK	0	5	last_error=5 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.3.conout	OK	0	5	last_error=5 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.3.D-missing-NUL	OK	0	3	last_error=3 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.3.D-NUL-backslash	OK	1	0	last_error=0 in_D: NUL=directory old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.3.D-NUL-sub	OK	0	3	last_error=3 in_D: old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.3.D-conout	OK	1	0	last_error=0 in_D: conout$=directory old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.3.nul.txt	OK	1	0	last_error=0 in_D: nul.txt=directory old=OLD there=THERE 
+q1440.devname.CreateSymbolicLinkW.3.D-NUL-colon	OK	0	1	last_error=1 in_D: old=OLD there=THERE 
+q1440.devname.SHCreateDirectoryExW.D-NUL	OK	0	0	last_error=0 in_D: old=OLD there=THERE 
+q1440.devname.SHCreateDirectoryExW.D-nul.txt	OK	0	0	last_error=0 in_D: nul.txt=directory old=OLD there=THERE 
+q1440.devname.SHCreateDirectoryExW.D-com7	OK	0	0	last_error=0 in_D: com7=directory old=OLD there=THERE 
+q1440.devname.SHCreateDirectoryExW.D-aux	OK	0	0	last_error=0 in_D: aux=directory old=OLD there=THERE 
+q1440.devname.SHCreateDirectoryExW.D-missing-NUL	OK	0	0	last_error=0 in_D: missing=directory old=OLD there=THERE 
+q1440.devname.SHCreateDirectoryExW.D-NUL-backslash	OK	0	0	last_error=0 in_D: NUL=directory old=OLD there=THERE 
+q1440.devname.SHCreateDirectoryExW.D-NUL-sub	OK	3	3	last_error=3 in_D: old=OLD there=THERE 
+q1440.devname.SHCreateDirectoryExW.D-conout	OK	0	0	last_error=0 in_D: conout$=directory old=OLD there=THERE 
+q1440.devname.SHCreateDirectoryExW.D-NUL-colon	OK	0	0	last_error=0 in_D: old=OLD there=THERE 
+q1440.devname.CreateDirectoryW.D-NUL	OK	1	0	last_error=0 in_D: old=OLD there=THERE 
+q1440.devname.CreateDirectoryW.NUL	OK	1	0	last_error=0 in_D: old=OLD there=THERE 
+q1440.devname.CreateDirectoryW.D-nul.txt	OK	1	0	last_error=0 in_D: nul.txt=directory old=OLD there=THERE 
+q1440.devname.CreateDirectoryW.D-com7	OK	1	0	last_error=0 in_D: com7=directory old=OLD there=THERE 
+q1440.devname.CreateDirectoryW.D-aux	OK	1	0	last_error=0 in_D: aux=directory old=OLD there=THERE 
+q1440.devname.CreateDirectoryW.com7	OK	0	267	last_error=267 in_D: old=OLD there=THERE 
+q1440.devname.CreateDirectoryW.con	OK	0	267	last_error=267 in_D: old=OLD there=THERE 
+q1440.devname.CreateDirectoryW.conin	OK	1	0	last_error=0 in_D: old=OLD there=THERE 
+q1440.devname.CreateDirectoryW.conout	OK	1	0	last_error=0 in_D: old=OLD there=THERE 
+q1440.devname.CreateDirectoryW.D-missing-NUL	OK	0	3	last_error=3 in_D: old=OLD there=THERE 
+q1440.devname.CreateDirectoryW.D-NUL-backslash	OK	1	0	last_error=0 in_D: NUL=directory old=OLD there=THERE 
+q1440.devname.CreateDirectoryW.D-NUL-sub	OK	0	3	last_error=3 in_D: old=OLD there=THERE 
+q1440.devname.CreateDirectoryW.D-conout	OK	1	0	last_error=0 in_D: conout$=directory old=OLD there=THERE 
+q1440.devname.CreateDirectoryW.nul.txt	OK	1	0	last_error=0 in_D: nul.txt=directory old=OLD there=THERE 
+q1440.devname.CreateDirectoryW.D-NUL-colon	OK	1	0	last_error=0 in_D: old=OLD there=THERE 
+q1440.devname.ReplaceFileW.backup.D-NUL	OK	0	1175	last_error=1175 in_D: old=OLD there=THERE 
+q1440.devname.ReplaceFileW.backup.NUL	OK	0	1175	last_error=1175 in_D: old=OLD there=THERE 
+q1440.devname.ReplaceFileW.backup.D-nul.txt	OK	1	203	last_error=203 in_D: nul.txt=THERE there=OLD 
+q1440.devname.ReplaceFileW.backup.D-com7	OK	1	203	last_error=203 in_D: com7=THERE there=OLD 
+q1440.devname.ReplaceFileW.backup.D-aux	OK	1	203	last_error=203 in_D: aux=THERE there=OLD 
+q1440.devname.ReplaceFileW.backup.com7	OK	0	1175	last_error=1175 in_D: old=OLD there=THERE 
+q1440.devname.ReplaceFileW.backup.con	OK	0	1175	last_error=1175 in_D: old=OLD there=THERE 
+q1440.devname.ReplaceFileW.backup.conin	OK	0	1175	last_error=1175 in_D: old=OLD there=THERE 
+q1440.devname.ReplaceFileW.backup.conout	OK	0	1175	last_error=1175 in_D: old=OLD there=THERE 
+q1440.devname.ReplaceFileW.backup.D-missing-NUL	OK	0	3	last_error=3 in_D: old=OLD there=THERE 
+q1440.devname.ReplaceFileW.backup.D-NUL-backslash	OK	1	203	last_error=203 in_D: NUL= there=OLD 
+q1440.devname.ReplaceFileW.backup.D-NUL-sub	OK	0	1175	last_error=1175 in_D: old=OLD there=THERE 
+q1440.devname.ReplaceFileW.backup.D-conout	OK	1	203	last_error=203 in_D: conout$=THERE there=OLD 
+q1440.devname.ReplaceFileW.backup.nul.txt	OK	1	203	last_error=203 in_D: nul.txt=THERE there=OLD 
+q1440.devname.ReplaceFileW.backup.D-NUL-colon	OK	0	1175	last_error=1175 in_D: old=OLD there=THERE 
+q1440.devname.ReplaceFileW.backup.replaced_is_missing.D-NUL	OK	0	2	last_error=2 in_D: old=OLD 
+q1440.devname.ReplaceFileW.backup.replaced_is_missing.NUL	OK	0	2	last_error=2 in_D: old=OLD 
+q1440.devname.ReplaceFileW.backup.replaced_is_missing.D-nul.txt	OK	0	2	last_error=2 in_D: old=OLD 
+q1440.devname.ReplaceFileW.backup.replaced_is_missing.D-com7	OK	0	2	last_error=2 in_D: old=OLD 
+q1440.devname.ReplaceFileW.backup.replaced_is_missing.D-aux	OK	0	2	last_error=2 in_D: old=OLD 
+q1440.devname.ReplaceFileW.backup.replaced_is_missing.com7	OK	0	2	last_error=2 in_D: old=OLD 
+q1440.devname.ReplaceFileW.backup.replaced_is_missing.con	OK	0	2	last_error=2 in_D: old=OLD 
+q1440.devname.ReplaceFileW.backup.replaced_is_missing.conin	OK	0	2	last_error=2 in_D: old=OLD 
+q1440.devname.ReplaceFileW.backup.replaced_is_missing.conout	OK	0	2	last_error=2 in_D: old=OLD 
+q1440.devname.ReplaceFileW.backup.replaced_is_missing.D-missing-NUL	OK	0	2	last_error=2 in_D: old=OLD 
+q1440.devname.ReplaceFileW.backup.replaced_is_missing.D-NUL-backslash	OK	0	2	last_error=2 in_D: old=OLD 
+q1440.devname.ReplaceFileW.backup.replaced_is_missing.D-NUL-sub	OK	0	2	last_error=2 in_D: old=OLD 
+q1440.devname.ReplaceFileW.backup.replaced_is_missing.D-conout	OK	0	2	last_error=2 in_D: old=OLD 
+q1440.devname.ReplaceFileW.backup.replaced_is_missing.nul.txt	OK	0	2	last_error=2 in_D: old=OLD 
+q1440.devname.ReplaceFileW.backup.replaced_is_missing.D-NUL-colon	OK	0	2	last_error=2 in_D: old=OLD 
+q1440.devname.ReplaceFileW.backup.replacement_is_missing.D-NUL	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.ReplaceFileW.backup.replacement_is_missing.NUL	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.ReplaceFileW.backup.replacement_is_missing.D-nul.txt	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.ReplaceFileW.backup.replacement_is_missing.D-com7	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.ReplaceFileW.backup.replacement_is_missing.D-aux	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.ReplaceFileW.backup.replacement_is_missing.com7	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.ReplaceFileW.backup.replacement_is_missing.con	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.ReplaceFileW.backup.replacement_is_missing.conin	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.ReplaceFileW.backup.replacement_is_missing.conout	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.ReplaceFileW.backup.replacement_is_missing.D-missing-NUL	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.ReplaceFileW.backup.replacement_is_missing.D-NUL-backslash	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.ReplaceFileW.backup.replacement_is_missing.D-NUL-sub	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.ReplaceFileW.backup.replacement_is_missing.D-conout	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.ReplaceFileW.backup.replacement_is_missing.nul.txt	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.ReplaceFileW.backup.replacement_is_missing.D-NUL-colon	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.CreateHardLinkW.D-NUL	OK	0	17	last_error=17 in_D: old=OLD there=THERE 
+q1440.devname.CreateHardLinkW.NUL	OK	0	17	last_error=17 in_D: old=OLD there=THERE 
+q1440.devname.CreateHardLinkW.D-nul.txt	OK	1	0	last_error=0 in_D: nul.txt=OLD old=OLD there=THERE 
+q1440.devname.CreateHardLinkW.D-com7	OK	1	0	last_error=0 in_D: com7=OLD old=OLD there=THERE 
+q1440.devname.CreateHardLinkW.D-aux	OK	1	0	last_error=0 in_D: aux=OLD old=OLD there=THERE 
+q1440.devname.CreateHardLinkW.com7	OK	0	2	last_error=2 in_D: old=OLD there=THERE 
+q1440.devname.CreateHardLinkW.con	OK	0	87	last_error=87 in_D: old=OLD there=THERE 
+q1440.devname.CreateHardLinkW.conin	OK	0	17	last_error=17 in_D: old=OLD there=THERE 
+q1440.devname.CreateHardLinkW.conout	OK	0	17	last_error=17 in_D: old=OLD there=THERE 
+q1440.devname.CreateHardLinkW.D-missing-NUL	OK	0	3	last_error=3 in_D: old=OLD there=THERE 
+q1440.devname.CreateHardLinkW.D-NUL-backslash	OK	1	0	last_error=0 in_D: NUL= old=OLD there=THERE 
+q1440.devname.CreateHardLinkW.D-NUL-sub	OK	0	3	last_error=3 in_D: old=OLD there=THERE 
+q1440.devname.CreateHardLinkW.D-conout	OK	1	0	last_error=0 in_D: conout$=OLD old=OLD there=THERE 
+q1440.devname.CreateHardLinkW.nul.txt	OK	1	0	last_error=0 in_D: nul.txt=OLD old=OLD there=THERE 
+q1440.devname.CreateHardLinkW.D-NUL-colon	OK	0	17	last_error=17 in_D: old=OLD there=THERE 
+q1440.devname.CreateHardLinkW.existing_is_missing.D-NUL	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.CreateHardLinkW.existing_is_missing.NUL	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.CreateHardLinkW.existing_is_missing.D-nul.txt	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.CreateHardLinkW.existing_is_missing.D-com7	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.CreateHardLinkW.existing_is_missing.D-aux	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.CreateHardLinkW.existing_is_missing.com7	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.CreateHardLinkW.existing_is_missing.con	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.CreateHardLinkW.existing_is_missing.conin	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.CreateHardLinkW.existing_is_missing.conout	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.CreateHardLinkW.existing_is_missing.D-missing-NUL	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.CreateHardLinkW.existing_is_missing.D-NUL-backslash	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.CreateHardLinkW.existing_is_missing.D-NUL-sub	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.CreateHardLinkW.existing_is_missing.D-conout	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.CreateHardLinkW.existing_is_missing.nul.txt	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.CreateHardLinkW.existing_is_missing.D-NUL-colon	OK	0	2	last_error=2 in_D: there=THERE 
+q1440.devname.end	INFO	-	-	starts=1
+q1440.lzopen.LZOpenFileA.only_the_packed_name.OF_READ	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.only_the_packed_name.OF_WRITE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.only_the_packed_name.OF_READWRITE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.only_the_packed_name.OF_CREATE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: x.txt=(empty) x.tx_=PACKED 
+q1440.lzopen.LZOpenFileA.only_the_packed_name.OF_DELETE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.tx_ in_D: 
+q1440.lzopen.LZOpenFileA.only_the_packed_name.OF_EXIST	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.x.txt_held_without_sharing.OF_READ	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.x.txt_held_without_sharing.OF_WRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.x.txt_held_without_sharing.OF_READWRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.x.txt_held_without_sharing.OF_CREATE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.x.txt_held_without_sharing.OF_DELETE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.x.txt_held_without_sharing.OF_EXIST	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.both.x.txt_held_without_sharing.OF_READ	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.both.x.txt_held_without_sharing.OF_WRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.both.x.txt_held_without_sharing.OF_READWRITE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.both.x.txt_held_without_sharing.OF_CREATE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.both.x.txt_held_without_sharing.OF_DELETE	OK	-1	32	cBytes=85 nErrCode=32 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.both.x.txt_held_without_sharing.OF_EXIST	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.both.OF_READ	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.both.OF_WRITE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.both.OF_READWRITE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.both.OF_CREATE	OK	0	183	cBytes=136 nErrCode=183 szPathName=x.txt in_D: x.txt=(empty) x.tx_=PACKED 
+q1440.lzopen.LZOpenFileA.both.OF_DELETE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: x.tx_=PACKED 
+q1440.lzopen.LZOpenFileA.both.OF_EXIST	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.none.OF_READ	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.none.OF_WRITE	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.none.OF_READWRITE	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.none.OF_CREATE	OK	0	0	cBytes=136 nErrCode=0 szPathName=x.txt in_D: x.txt=(empty) 
+q1440.lzopen.LZOpenFileA.none.OF_DELETE	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopen.LZOpenFileA.none.OF_EXIST	OK	-1	2	cBytes=85 nErrCode=2 szPathName=x.tx_ in_D: nothing_changed
+q1440.lzopen.end	INFO	-	-	starts=1
+q1440.overlap.SafeArrayCopyData.BSTR.target_one_cell_above	OK	0x00000000	-	cells: aa aa aa aa aa ff 
+q1440.overlap.SafeArrayCopyData.BSTR.target_two_cells_above	OK	0x00000000	-	cells: aa bb aa bb aa bb 
+q1440.overlap.SafeArrayCopyData.BSTR.target_one_cell_below	OK	0x00000000	-	cells: bb cc dd ee ee ff 
+q1440.overlap.SafeArrayCopyData.BSTR.target_two_cells_below	OK	0x00000000	-	cells: cc dd ee ff ee ff 
+q1440.overlap.SafeArrayCopyData.BSTR.the_same_cells	OK	0x00000000	-	cells: aa bb cc dd ee ff 
+q1440.overlap.SafeArrayCopyData.VARIANT_of_BSTR.target_one_cell_above	OK	0x00000000	-	cells: aa aa aa aa aa ff 
+q1440.overlap.SafeArrayCopyData.VARIANT_of_BSTR.target_two_cells_above	OK	0x00000000	-	cells: aa bb aa bb aa bb 
+q1440.overlap.SafeArrayCopyData.VARIANT_of_BSTR.target_one_cell_below	OK	0x00000000	-	cells: bb cc dd ee ee ff 
+q1440.overlap.SafeArrayCopyData.VARIANT_of_BSTR.target_two_cells_below	OK	0x00000000	-	cells: cc dd ee ff ee ff 
+q1440.overlap.SafeArrayCopyData.VARIANT_of_BSTR.the_same_cells	OK	0x00000000	-	cells: aa bb cc dd ee ff 
+q1440.overlap.SafeArrayCopyData.IUnknown.target_one_cell_above	OK	0x00000000	-	cells: 0 0 0 0 0 5 calls: +0 -1 +0 -2 +0 -3 +0 -4 
+q1440.overlap.SafeArrayCopyData.IUnknown.target_two_cells_above	OK	0x00000000	-	cells: 0 1 0 1 0 1 calls: +0 -2 +1 -3 +0 -4 +1 -5 
+q1440.overlap.SafeArrayCopyData.IUnknown.target_one_cell_below	OK	0x00000000	-	cells: 1 2 3 4 4 5 calls: +1 -0 +2 -1 +3 -2 +4 -3 
+q1440.overlap.SafeArrayCopyData.IUnknown.target_two_cells_below	OK	0x00000000	-	cells: 2 3 4 5 4 5 calls: +2 -0 +3 -1 +4 -2 +5 -3 
+q1440.overlap.SafeArrayCopyData.IUnknown.the_same_cells	OK	0x00000000	-	cells: 0 1 2 3 4 5 calls: +0 -0 +1 -1 +2 -2 +3 -3 
+q1440.overlap.SafeArrayCopyData.VARIANT_of_IUnknown.target_one_cell_above	OK	0x00000000	-	cells: 0 0 0 0 0 5 calls: -1 +0 -2 +0 -3 +0 -4 +0 
+q1440.overlap.SafeArrayCopyData.VARIANT_of_IUnknown.target_two_cells_above	OK	0x00000000	-	cells: 0 1 0 1 0 1 calls: -2 +0 -3 +1 -4 +0 -5 +1 
+q1440.overlap.SafeArrayCopyData.VARIANT_of_IUnknown.target_one_cell_below	OK	0x00000000	-	cells: 1 2 3 4 4 5 calls: -0 +1 -1 +2 -2 +3 -3 +4 
+q1440.overlap.SafeArrayCopyData.VARIANT_of_IUnknown.target_two_cells_below	OK	0x00000000	-	cells: 2 3 4 5 4 5 calls: -0 +2 -1 +3 -2 +4 -3 +5 
+q1440.overlap.SafeArrayCopyData.VARIANT_of_IUnknown.the_same_cells	OK	0x00000000	-	cells: 0 1 2 3 4 5 
+q1440.overlap.end	INFO	-	-	starts=21
+q1440.decode.CryptDecodeObject.type_1.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_1.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_2.NULL.length_1	OK	0	kept	last_error=C0000005 size=0
+q1440.decode.CryptDecodeObject.type_2.NULL.length_8	OK	0	kept	last_error=C0000005 size=0
+q1440.decode.CryptDecodeObject.type_3.NULL.length_1	OK	0	kept	last_error=C0000005 size=0
+q1440.decode.CryptDecodeObject.type_3.NULL.length_8	OK	0	kept	last_error=C0000005 size=0
+q1440.decode.CryptDecodeObject.type_4.NULL.length_1	OK	0	kept	last_error=C0000005 size=0
+q1440.decode.CryptDecodeObject.type_4.NULL.length_8	OK	0	kept	last_error=C0000005 size=0
+q1440.decode.CryptDecodeObject.type_5.NULL.length_1	OK	0	kept	last_error=C0000005 size=0
+q1440.decode.CryptDecodeObject.type_5.NULL.length_8	OK	0	kept	last_error=C0000005 size=0
+q1440.decode.CryptDecodeObject.type_6.NULL.length_1	OK	0	kept	last_error=00000000 size=0
+q1440.decode.CryptDecodeObject.type_6.NULL.length_8	OK	0	kept	last_error=00000000 size=0
+q1440.decode.CryptDecodeObject.type_7.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_7.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_8.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_8.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_9.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_9.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_10.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_10.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_11.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_11.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_12.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_12.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_13.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_13.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_14.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_14.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_15.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_15.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_16.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_16.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_17.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_17.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_18.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_18.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_19.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_19.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_20.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_20.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_21.NULL.length_1	OK	0	kept	last_error=C0000005 size=0
+q1440.decode.CryptDecodeObject.type_21.NULL.length_8	OK	0	kept	last_error=C0000005 size=0
+q1440.decode.CryptDecodeObject.type_22.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_22.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_23.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_23.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_24.NULL.length_1	OK	0	kept	last_error=00000000 size=0
+q1440.decode.CryptDecodeObject.type_24.NULL.length_8	OK	0	kept	last_error=00000000 size=0
+q1440.decode.CryptDecodeObject.type_25.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_25.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_26.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_26.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_27.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_27.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_28.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_28.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_29.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_29.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_30.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_30.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_31.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_31.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_32.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_32.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_33.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_33.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_34.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_34.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_35.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_35.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_36.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_36.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_37.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_37.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_38.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_38.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_39.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_39.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_40.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_40.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_41.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_41.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_42.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_42.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_43.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_43.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_44.NULL.length_1	OK	0	kept	last_error=80092002 size=0
+q1440.decode.CryptDecodeObject.type_44.NULL.length_8	OK	0	kept	last_error=80092002 size=0
+q1440.decode.CryptDecodeObject.type_45.NULL.length_1	OK	0	kept	last_error=80092002 size=0
+q1440.decode.CryptDecodeObject.type_45.NULL.length_8	OK	0	kept	last_error=80092002 size=0
+q1440.decode.CryptDecodeObject.type_46.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_46.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_47.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_47.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_48.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_48.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_49.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_49.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_50.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_50.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_51.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_51.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_52.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_52.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_53.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_53.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_54.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_54.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_55.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_55.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_56.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_56.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_57.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_57.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_58.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_58.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_59.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_59.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_60.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_60.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_61.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_61.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_62.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_62.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_63.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_63.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_64.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_64.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_65.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_65.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_66.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_66.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_67.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_67.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_68.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_68.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_69.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_69.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_70.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_70.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_71.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_71.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_72.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_72.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_73.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_73.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_74.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_74.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_75.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_75.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_76.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_76.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_77.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_77.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_78.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_78.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_79.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_79.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_80.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_80.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_81.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_81.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_82.NULL.length_1	OK	0	kept	last_error=80092002 size=0
+q1440.decode.CryptDecodeObject.type_82.NULL.length_8	OK	0	kept	last_error=80092002 size=0
+q1440.decode.CryptDecodeObject.type_83.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_83.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_84.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_84.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_85.NULL.length_1	OK	0	kept	last_error=DEADBEEF size=7
+q1440.decode.CryptDecodeObject.type_85.NULL.length_8	OK	0	kept	last_error=DEADBEEF size=7
+q1440.decode.CryptDecodeObject.type_86.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_86.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_87.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_87.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_88.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_88.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_89.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_89.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_90.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_90.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_91.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_91.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_92.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_92.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_93.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_93.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_94.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_94.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_95.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_95.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_96.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_96.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_97.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_97.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_98.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_98.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_99.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_99.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_100.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_100.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_101.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_101.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_102.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_102.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_103.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_103.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_104.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_104.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_105.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_105.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_106.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_106.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_499.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_499.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_500.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_500.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_501.NULL.length_1	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_501.NULL.length_8	OK	0	kept	last_error=80093102 size=0
+q1440.decode.CryptDecodeObject.type_502.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_502.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_503.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_503.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_504.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_504.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_505.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_505.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_506.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_506.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_507.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_507.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_508.NULL.length_1	OK	0	kept	last_error=00000002 size=0
+q1440.decode.CryptDecodeObject.type_508.NULL.length_8	OK	0	kept	last_error=00000002 size=0
+q1440.decode.DhcpRequestParams.adapter_0.FriendlyName	OK	87	kept	if_type=6 up=1 name_begins_with_Ethernet=1
+q1440.decode.DhcpRequestParams.adapter_0.AdapterName	OK	87	kept	if_type=6 up=1 name_begins_with_Ethernet=1
+q1440.decode.DhcpRequestParams.adapter_0.a_name_that_does_not_exist	OK	87	kept	if_type=6 up=1 name_begins_with_Ethernet=1
+q1440.decode.DhcpRequestParams.adapter_1.FriendlyName	OK	87	kept	if_type=24 up=1 name_begins_with_Ethernet=0
+q1440.decode.DhcpRequestParams.adapter_1.AdapterName	OK	87	kept	if_type=24 up=1 name_begins_with_Ethernet=0
+q1440.decode.DhcpRequestParams.adapter_1.a_name_that_does_not_exist	OK	87	kept	if_type=24 up=1 name_begins_with_Ethernet=0
+q1440.decode.DhcpRequestParams.adapter_2.FriendlyName	OK	87	kept	if_type=6 up=1 name_begins_with_Ethernet=0
+q1440.decode.DhcpRequestParams.adapter_2.AdapterName	OK	87	kept	if_type=6 up=1 name_begins_with_Ethernet=0
+q1440.decode.DhcpRequestParams.adapter_2.a_name_that_does_not_exist	OK	87	kept	if_type=6 up=1 name_begins_with_Ethernet=0
+q1440.decode.end	INFO	-	-	starts=1
+q1440.names.there-x.alone_in_D.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.old-x.alone_in_D.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.new-x.alone_in_D.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.alone_in_D.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.there--DATA.alone_in_D.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.new--DATA.alone_in_D.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.n-question-w.alone_in_D.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.-x.alone_in_D.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.-x-DATA.alone_in_D.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.--DATA.alone_in_D.MoveFileExW.0	OK	0	3	nothing_changed
+q1440.names.there-x.full_path.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.old-x.full_path.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.new-x.full_path.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.full_path.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.there--DATA.full_path.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.new--DATA.full_path.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.n-question-w.full_path.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.-x.full_path.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.-x-DATA.full_path.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.--DATA.full_path.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.-x.full_path_without_a_file.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.-x-DATA.full_path_without_a_file.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.--DATA.full_path_without_a_file.MoveFileExW.0	OK	0	123	nothing_changed
+q1440.names.there-x.alone_in_D.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.old-x.alone_in_D.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.new-x.alone_in_D.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.alone_in_D.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.there--DATA.alone_in_D.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.new--DATA.alone_in_D.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.n-question-w.alone_in_D.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.-x.alone_in_D.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.-x-DATA.alone_in_D.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.--DATA.alone_in_D.MoveFileExW.REPLACE	OK	0	3	nothing_changed
+q1440.names.there-x.full_path.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.old-x.full_path.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.new-x.full_path.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.full_path.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.there--DATA.full_path.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.new--DATA.full_path.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.n-question-w.full_path.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.-x.full_path.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.-x-DATA.full_path.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.--DATA.full_path.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.-x.full_path_without_a_file.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.-x-DATA.full_path_without_a_file.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.--DATA.full_path_without_a_file.MoveFileExW.REPLACE	OK	0	123	nothing_changed
+q1440.names.there-x.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.old-x.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.new-x.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.there--DATA.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.new--DATA.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.n-question-w.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.-x.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.-x-DATA.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.--DATA.alone_in_D.MoveFileExW.COPY_ALLOWED	OK	0	3	nothing_changed
+q1440.names.there-x.full_path.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.old-x.full_path.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.new-x.full_path.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.full_path.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.there--DATA.full_path.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.new--DATA.full_path.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.n-question-w.full_path.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.-x.full_path.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.-x-DATA.full_path.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.--DATA.full_path.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.-x.full_path_without_a_file.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.-x-DATA.full_path_without_a_file.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.--DATA.full_path_without_a_file.MoveFileExW.COPY_ALLOWED	OK	0	123	nothing_changed
+q1440.names.there-x.alone_in_D.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.old-x.alone_in_D.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.new-x.alone_in_D.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.alone_in_D.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.there--DATA.alone_in_D.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.new--DATA.alone_in_D.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.n-question-w.alone_in_D.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.-x.alone_in_D.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.-x-DATA.alone_in_D.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.--DATA.alone_in_D.CreateHardLinkW	OK	0	3	nothing_changed
+q1440.names.there-x.full_path.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.old-x.full_path.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.new-x.full_path.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.full_path.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.there--DATA.full_path.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.new--DATA.full_path.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.n-question-w.full_path.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.-x.full_path.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.-x-DATA.full_path.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.--DATA.full_path.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.-x.full_path_without_a_file.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.-x-DATA.full_path_without_a_file.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.--DATA.full_path_without_a_file.CreateHardLinkW	OK	0	123	nothing_changed
+q1440.names.there-x.alone_in_D.ReplaceFileW.replaced	OK	0	2	nothing_changed
+q1440.names.old-x.alone_in_D.ReplaceFileW.replaced	OK	0	2	nothing_changed
+q1440.names.new-x.alone_in_D.ReplaceFileW.replaced	OK	0	2	nothing_changed
+q1440.names.there-x-DATA.alone_in_D.ReplaceFileW.replaced	OK	0	2	nothing_changed
+q1440.names.there--DATA.alone_in_D.ReplaceFileW.replaced	OK	0	1177	3155e=THERE old=OLD 
+q1440.names.new--DATA.alone_in_D.ReplaceFileW.replaced	OK	0	2	nothing_changed
+q1440.names.n-question-w.alone_in_D.ReplaceFileW.replaced	OK	0	123	nothing_changed
+q1440.names.-x.alone_in_D.ReplaceFileW.replaced	OK	0	123	nothing_changed
+q1440.names.-x-DATA.alone_in_D.ReplaceFileW.replaced	OK	0	123	nothing_changed
+q1440.names.--DATA.alone_in_D.ReplaceFileW.replaced	OK	0	3	nothing_changed
+q1440.names.there-x.full_path.ReplaceFileW.replaced	OK	0	2	nothing_changed
+q1440.names.old-x.full_path.ReplaceFileW.replaced	OK	0	2	nothing_changed
+q1440.names.new-x.full_path.ReplaceFileW.replaced	OK	0	2	nothing_changed
+q1440.names.there-x-DATA.full_path.ReplaceFileW.replaced	OK	0	2	nothing_changed
+q1440.names.there--DATA.full_path.ReplaceFileW.replaced	OK	0	1177	3157d=THERE old=OLD 
+q1440.names.new--DATA.full_path.ReplaceFileW.replaced	OK	0	2	nothing_changed
+q1440.names.n-question-w.full_path.ReplaceFileW.replaced	OK	0	123	nothing_changed
+q1440.names.-x.full_path.ReplaceFileW.replaced	OK	0	2	nothing_changed
+q1440.names.-x-DATA.full_path.ReplaceFileW.replaced	OK	0	2	nothing_changed
+q1440.names.--DATA.full_path.ReplaceFileW.replaced	OK	0	32	nothing_changed
+q1440.names.-x.full_path_without_a_file.ReplaceFileW.replaced	OK	0	123	nothing_changed
+q1440.names.-x-DATA.full_path_without_a_file.ReplaceFileW.replaced	OK	0	123	nothing_changed
+q1440.names.--DATA.full_path_without_a_file.ReplaceFileW.replaced	OK	0	123	nothing_changed
+q1440.names.there-x.alone_in_D.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.old-x.alone_in_D.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.new-x.alone_in_D.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.there-x-DATA.alone_in_D.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.there--DATA.alone_in_D.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.new--DATA.alone_in_D.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.n-question-w.alone_in_D.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.-x.alone_in_D.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.-x-DATA.alone_in_D.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.--DATA.alone_in_D.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.there-x.full_path.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.old-x.full_path.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.new-x.full_path.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.there-x-DATA.full_path.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.there--DATA.full_path.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.new--DATA.full_path.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.n-question-w.full_path.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.-x.full_path.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.-x-DATA.full_path.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.--DATA.full_path.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.-x.full_path_without_a_file.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.-x-DATA.full_path_without_a_file.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.--DATA.full_path_without_a_file.ReplaceFileW.backup	OK	0	1175	nothing_changed
+q1440.names.there-x.alone_in_D.MoveFileExW.0.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.alone_in_D.MoveFileExW.0.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x.full_path.MoveFileExW.0.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.full_path.MoveFileExW.0.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x.alone_in_D.MoveFileExW.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.alone_in_D.MoveFileExW.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x.full_path.MoveFileExW.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.full_path.MoveFileExW.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x.alone_in_D.MoveFileExW.COPY_ALLOWED.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.alone_in_D.MoveFileExW.COPY_ALLOWED.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x.full_path.MoveFileExW.COPY_ALLOWED.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.full_path.MoveFileExW.COPY_ALLOWED.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x.alone_in_D.CreateHardLinkW.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.alone_in_D.CreateHardLinkW.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x.full_path.CreateHardLinkW.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x-DATA.full_path.CreateHardLinkW.there-x_exists	OK	0	123	nothing_changed
+q1440.names.there-x.alone_in_D.ReplaceFileW.replaced.there-x_exists	OK	0	87	nothing_changed
+q1440.names.there-x-DATA.alone_in_D.ReplaceFileW.replaced.there-x_exists	OK	0	87	nothing_changed
+q1440.names.there-x.full_path.ReplaceFileW.replaced.there-x_exists	OK	0	87	nothing_changed
+q1440.names.there-x-DATA.full_path.ReplaceFileW.replaced.there-x_exists	OK	0	87	nothing_changed
+q1440.names.there-x.alone_in_D.ReplaceFileW.backup.there-x_exists	OK	0	1175	old=OLD[:x:$DATA=XX] there=THERE[:x:$DATA=XX] 
+q1440.names.there-x-DATA.alone_in_D.ReplaceFileW.backup.there-x_exists	OK	0	1175	old=OLD[:x:$DATA=XX] there=THERE[:x:$DATA=XX] 
+q1440.names.there-x.full_path.ReplaceFileW.backup.there-x_exists	OK	0	1175	old=OLD[:x:$DATA=XX] there=THERE[:x:$DATA=XX] 
+q1440.names.there-x-DATA.full_path.ReplaceFileW.backup.there-x_exists	OK	0	1175	old=OLD[:x:$DATA=XX] there=THERE[:x:$DATA=XX] 
+q1440.names.end	INFO	-	-	starts=1
+q1440.stream.-t.alone_in_D.FileRenameInfo	OK	1	kept	old=OLD[:t:$DATA=SS] there=THERE 
+q1440.stream.old-t.alone_in_D.FileRenameInfo	OK	0	87	nothing_changed
+q1440.stream.there-t.alone_in_D.FileRenameInfo	OK	0	87	nothing_changed
+q1440.stream.new.alone_in_D.FileRenameInfo	OK	0	87	nothing_changed
+q1440.stream.--DATA.alone_in_D.FileRenameInfo	OK	0	183	nothing_changed
+q1440.stream.-s.alone_in_D.FileRenameInfo	OK	1	kept	nothing_changed
+q1440.stream.-t.full_path.FileRenameInfo	OK	0	87	nothing_changed
+q1440.stream.old-t.full_path.FileRenameInfo	OK	0	87	nothing_changed
+q1440.stream.there-t.full_path.FileRenameInfo	OK	0	87	nothing_changed
+q1440.stream.new.full_path.FileRenameInfo	OK	0	87	nothing_changed
+q1440.stream.--DATA.full_path.FileRenameInfo	OK	0	87	nothing_changed
+q1440.stream.-s.full_path.FileRenameInfo	OK	0	87	nothing_changed
+q1440.stream.-t.full_path_without_a_file.FileRenameInfo	OK	0	87	nothing_changed
+q1440.stream.--DATA.full_path_without_a_file.FileRenameInfo	OK	0	87	nothing_changed
+q1440.stream.-s.full_path_without_a_file.FileRenameInfo	OK	0	87	nothing_changed
+q1440.stream.-t.alone_in_D.FileRenameInfo.REPLACE	OK	1	kept	old=OLD[:t:$DATA=SS] there=THERE 
+q1440.stream.old-t.alone_in_D.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.stream.there-t.alone_in_D.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.stream.new.alone_in_D.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.stream.--DATA.alone_in_D.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.stream.-s.alone_in_D.FileRenameInfo.REPLACE	OK	1	kept	nothing_changed
+q1440.stream.-t.full_path.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.stream.old-t.full_path.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.stream.there-t.full_path.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.stream.new.full_path.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.stream.--DATA.full_path.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.stream.-s.full_path.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.stream.-t.full_path_without_a_file.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.stream.--DATA.full_path_without_a_file.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.stream.-s.full_path_without_a_file.FileRenameInfo.REPLACE	OK	0	87	nothing_changed
+q1440.stream.-t.alone_in_D.FileRenameInfoEx.0	OK	1	kept	old=OLD[:t:$DATA=SS] there=THERE 
+q1440.stream.old-t.alone_in_D.FileRenameInfoEx.0	OK	0	87	nothing_changed
+q1440.stream.there-t.alone_in_D.FileRenameInfoEx.0	OK	0	87	nothing_changed
+q1440.stream.new.alone_in_D.FileRenameInfoEx.0	OK	0	87	nothing_changed
+q1440.stream.--DATA.alone_in_D.FileRenameInfoEx.0	OK	0	183	nothing_changed
+q1440.stream.-s.alone_in_D.FileRenameInfoEx.0	OK	1	kept	nothing_changed
+q1440.stream.-t.full_path.FileRenameInfoEx.0	OK	0	87	nothing_changed
+q1440.stream.old-t.full_path.FileRenameInfoEx.0	OK	0	87	nothing_changed
+q1440.stream.there-t.full_path.FileRenameInfoEx.0	OK	0	87	nothing_changed
+q1440.stream.new.full_path.FileRenameInfoEx.0	OK	0	87	nothing_changed
+q1440.stream.--DATA.full_path.FileRenameInfoEx.0	OK	0	87	nothing_changed
+q1440.stream.-s.full_path.FileRenameInfoEx.0	OK	0	87	nothing_changed
+q1440.stream.-t.full_path_without_a_file.FileRenameInfoEx.0	OK	0	87	nothing_changed
+q1440.stream.--DATA.full_path_without_a_file.FileRenameInfoEx.0	OK	0	87	nothing_changed
+q1440.stream.-s.full_path_without_a_file.FileRenameInfoEx.0	OK	0	87	nothing_changed
+q1440.stream.-t.alone_in_D.FileRenameInfoEx.REPLACE	OK	1	kept	old=OLD[:t:$DATA=SS] there=THERE 
+q1440.stream.old-t.alone_in_D.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.stream.there-t.alone_in_D.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.stream.new.alone_in_D.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.stream.--DATA.alone_in_D.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.stream.-s.alone_in_D.FileRenameInfoEx.REPLACE	OK	1	kept	nothing_changed
+q1440.stream.-t.full_path.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.stream.old-t.full_path.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.stream.there-t.full_path.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.stream.new.full_path.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.stream.--DATA.full_path.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.stream.-s.full_path.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.stream.-t.full_path_without_a_file.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.stream.--DATA.full_path_without_a_file.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.stream.-s.full_path_without_a_file.FileRenameInfoEx.REPLACE	OK	0	87	nothing_changed
+q1440.stream.-t.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	old=OLD[:t:$DATA=SS] there=THERE 
+q1440.stream.old-t.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.stream.there-t.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.stream.new.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.stream.--DATA.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.stream.-s.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	nothing_changed
+q1440.stream.-t.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.stream.old-t.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.stream.there-t.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.stream.new.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.stream.--DATA.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.stream.-s.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.stream.-t.full_path_without_a_file.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.stream.--DATA.full_path_without_a_file.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.stream.-s.full_path_without_a_file.FileRenameInfoEx.REPLACE_POSIX	OK	0	87	nothing_changed
+q1440.stream.-t.alone.Nt10	OK	0x00000000	-	old=OLD[:t:$DATA=SS] there=THERE 
+q1440.stream.old-t.alone.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.alone.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.alone.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.alone.Nt10	OK	0xC0000035	-	nothing_changed
+q1440.stream.-s.alone.Nt10	OK	0x00000000	-	nothing_changed
+q1440.stream.-t.RootDirectory.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.RootDirectory.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.RootDirectory.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.RootDirectory.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.RootDirectory.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.RootDirectory.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.full_path.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.full_path.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.full_path.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path_without_a_file.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path_without_a_file.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path_without_a_file.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.alone.Nt10.REPLACE	OK	0x00000000	-	old=OLD[:t:$DATA=SS] there=THERE 
+q1440.stream.old-t.alone.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.alone.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.alone.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.alone.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.alone.Nt10.REPLACE	OK	0x00000000	-	nothing_changed
+q1440.stream.-t.RootDirectory.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.RootDirectory.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.RootDirectory.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.RootDirectory.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.RootDirectory.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.RootDirectory.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.full_path.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.full_path.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.full_path.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path_without_a_file.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path_without_a_file.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path_without_a_file.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.alone.Nt65.0	OK	0x00000000	-	old=OLD[:t:$DATA=SS] there=THERE 
+q1440.stream.old-t.alone.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.alone.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.alone.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.alone.Nt65.0	OK	0xC0000035	-	nothing_changed
+q1440.stream.-s.alone.Nt65.0	OK	0x00000000	-	nothing_changed
+q1440.stream.-t.RootDirectory.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.RootDirectory.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.RootDirectory.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.RootDirectory.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.RootDirectory.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.RootDirectory.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.full_path.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.full_path.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.full_path.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path_without_a_file.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path_without_a_file.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path_without_a_file.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.alone.Nt65.REPLACE	OK	0x00000000	-	old=OLD[:t:$DATA=SS] there=THERE 
+q1440.stream.old-t.alone.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.alone.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.alone.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.alone.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.alone.Nt65.REPLACE	OK	0x00000000	-	nothing_changed
+q1440.stream.-t.RootDirectory.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.RootDirectory.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.RootDirectory.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.RootDirectory.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.RootDirectory.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.RootDirectory.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.full_path.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.full_path.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.full_path.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path_without_a_file.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path_without_a_file.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path_without_a_file.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.alone.Nt65.REPLACE_POSIX	OK	0x00000000	-	old=OLD[:t:$DATA=SS] there=THERE 
+q1440.stream.old-t.alone.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.alone.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.alone.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.alone.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.alone.Nt65.REPLACE_POSIX	OK	0x00000000	-	nothing_changed
+q1440.stream.-t.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.full_path.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.full_path.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.full_path.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path_without_a_file.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path_without_a_file.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path_without_a_file.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.alone.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.alone.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.alone.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.alone.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.alone.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.alone.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.RootDirectory.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.RootDirectory.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.RootDirectory.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.RootDirectory.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.RootDirectory.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.RootDirectory.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.full_path.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.full_path.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.full_path.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path_without_a_file.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path_without_a_file.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path_without_a_file.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.alone.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.alone.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.alone.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.alone.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.alone.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.alone.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.RootDirectory.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.RootDirectory.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.RootDirectory.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.RootDirectory.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.RootDirectory.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.RootDirectory.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.full_path.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.full_path.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.full_path.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path_without_a_file.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path_without_a_file.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path_without_a_file.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.alone.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.alone.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.alone.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.alone.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.alone.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.alone.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.RootDirectory.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.RootDirectory.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.RootDirectory.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.RootDirectory.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.RootDirectory.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.RootDirectory.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.full_path.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.full_path.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.full_path.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path_without_a_file.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path_without_a_file.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path_without_a_file.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.alone.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.alone.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.alone.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.alone.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.alone.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.alone.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.RootDirectory.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.RootDirectory.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.RootDirectory.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.RootDirectory.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.RootDirectory.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.RootDirectory.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.full_path.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.full_path.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.full_path.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path_without_a_file.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path_without_a_file.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path_without_a_file.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.alone.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.alone.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.alone.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.alone.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.alone.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.alone.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.old-t.full_path.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.there-t.full_path.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.new.full_path.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.-t.full_path_without_a_file.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.--DATA.full_path_without_a_file.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.-s.full_path_without_a_file.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.stream.end	INFO	-	-	starts=1
+q1440.setname.there-x.alone_in_D.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.old-x.alone_in_D.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.new-x.alone_in_D.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_in_D.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.there--DATA.alone_in_D.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.new--DATA.alone_in_D.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.n-question-w.alone_in_D.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.-x.alone_in_D.FileRenameInfo	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.-x-DATA.alone_in_D.FileRenameInfo	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.--DATA.alone_in_D.FileRenameInfo	OK	1	kept	nothing_changed
+q1440.setname.there-x.alone_elsewhere.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.old-x.alone_elsewhere.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.new-x.alone_elsewhere.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_elsewhere.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.there--DATA.alone_elsewhere.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.new--DATA.alone_elsewhere.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.n-question-w.alone_elsewhere.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.-x.alone_elsewhere.FileRenameInfo	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.-x-DATA.alone_elsewhere.FileRenameInfo	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.--DATA.alone_elsewhere.FileRenameInfo	OK	1	kept	nothing_changed
+q1440.setname.there-x.full_path.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.old-x.full_path.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.new-x.full_path.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.full_path.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.there--DATA.full_path.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.new--DATA.full_path.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.n-question-w.full_path.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.-x.full_path.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.-x-DATA.full_path.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.--DATA.full_path.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.-x.full_path_without_a_file.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.-x-DATA.full_path_without_a_file.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.--DATA.full_path_without_a_file.FileRenameInfo	OK	0	123	nothing_changed
+q1440.setname.there-x.alone_in_D.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.old-x.alone_in_D.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.new-x.alone_in_D.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_in_D.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.there--DATA.alone_in_D.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.new--DATA.alone_in_D.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.n-question-w.alone_in_D.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.-x.alone_in_D.FileRenameInfo.REPLACE	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.-x-DATA.alone_in_D.FileRenameInfo.REPLACE	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.--DATA.alone_in_D.FileRenameInfo.REPLACE	OK	1	kept	nothing_changed
+q1440.setname.there-x.alone_elsewhere.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.old-x.alone_elsewhere.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.new-x.alone_elsewhere.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_elsewhere.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.there--DATA.alone_elsewhere.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.new--DATA.alone_elsewhere.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.n-question-w.alone_elsewhere.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.-x.alone_elsewhere.FileRenameInfo.REPLACE	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.-x-DATA.alone_elsewhere.FileRenameInfo.REPLACE	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.--DATA.alone_elsewhere.FileRenameInfo.REPLACE	OK	1	kept	nothing_changed
+q1440.setname.there-x.full_path.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.old-x.full_path.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.new-x.full_path.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.full_path.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.there--DATA.full_path.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.new--DATA.full_path.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.n-question-w.full_path.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.-x.full_path.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.-x-DATA.full_path.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.--DATA.full_path.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.-x.full_path_without_a_file.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.-x-DATA.full_path_without_a_file.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.--DATA.full_path_without_a_file.FileRenameInfo.REPLACE	OK	0	123	nothing_changed
+q1440.setname.there-x.alone_in_D.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.old-x.alone_in_D.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.new-x.alone_in_D.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_in_D.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.there--DATA.alone_in_D.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.new--DATA.alone_in_D.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.n-question-w.alone_in_D.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.-x.alone_in_D.FileRenameInfoEx.0	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.-x-DATA.alone_in_D.FileRenameInfoEx.0	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.--DATA.alone_in_D.FileRenameInfoEx.0	OK	1	kept	nothing_changed
+q1440.setname.there-x.alone_elsewhere.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.old-x.alone_elsewhere.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.new-x.alone_elsewhere.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_elsewhere.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.there--DATA.alone_elsewhere.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.new--DATA.alone_elsewhere.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.n-question-w.alone_elsewhere.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.-x.alone_elsewhere.FileRenameInfoEx.0	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.-x-DATA.alone_elsewhere.FileRenameInfoEx.0	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.--DATA.alone_elsewhere.FileRenameInfoEx.0	OK	1	kept	nothing_changed
+q1440.setname.there-x.full_path.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.old-x.full_path.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.new-x.full_path.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.full_path.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.there--DATA.full_path.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.new--DATA.full_path.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.n-question-w.full_path.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.-x.full_path.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.-x-DATA.full_path.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.--DATA.full_path.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.-x.full_path_without_a_file.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.-x-DATA.full_path_without_a_file.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.--DATA.full_path_without_a_file.FileRenameInfoEx.0	OK	0	123	nothing_changed
+q1440.setname.there-x.alone_in_D.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.old-x.alone_in_D.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.new-x.alone_in_D.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_in_D.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.there--DATA.alone_in_D.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.new--DATA.alone_in_D.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.n-question-w.alone_in_D.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.-x.alone_in_D.FileRenameInfoEx.REPLACE	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.-x-DATA.alone_in_D.FileRenameInfoEx.REPLACE	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.--DATA.alone_in_D.FileRenameInfoEx.REPLACE	OK	1	kept	nothing_changed
+q1440.setname.there-x.alone_elsewhere.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.old-x.alone_elsewhere.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.new-x.alone_elsewhere.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_elsewhere.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.there--DATA.alone_elsewhere.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.new--DATA.alone_elsewhere.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.n-question-w.alone_elsewhere.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.-x.alone_elsewhere.FileRenameInfoEx.REPLACE	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.-x-DATA.alone_elsewhere.FileRenameInfoEx.REPLACE	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.--DATA.alone_elsewhere.FileRenameInfoEx.REPLACE	OK	1	kept	nothing_changed
+q1440.setname.there-x.full_path.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.old-x.full_path.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.new-x.full_path.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.full_path.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.there--DATA.full_path.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.new--DATA.full_path.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.n-question-w.full_path.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.-x.full_path.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.-x-DATA.full_path.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.--DATA.full_path.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.-x.full_path_without_a_file.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.-x-DATA.full_path_without_a_file.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.--DATA.full_path_without_a_file.FileRenameInfoEx.REPLACE	OK	0	123	nothing_changed
+q1440.setname.there-x.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.old-x.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.new-x.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.there--DATA.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.new--DATA.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.n-question-w.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.-x.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.-x-DATA.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.--DATA.alone_in_D.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	nothing_changed
+q1440.setname.there-x.alone_elsewhere.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.old-x.alone_elsewhere.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.new-x.alone_elsewhere.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_elsewhere.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.there--DATA.alone_elsewhere.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.new--DATA.alone_elsewhere.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.n-question-w.alone_elsewhere.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.-x.alone_elsewhere.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.-x-DATA.alone_elsewhere.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.--DATA.alone_elsewhere.FileRenameInfoEx.REPLACE_POSIX	OK	1	kept	nothing_changed
+q1440.setname.there-x.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.old-x.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.new-x.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.there--DATA.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.new--DATA.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.n-question-w.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.-x.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.-x-DATA.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.--DATA.full_path.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.-x.full_path_without_a_file.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.-x-DATA.full_path_without_a_file.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.--DATA.full_path_without_a_file.FileRenameInfoEx.REPLACE_POSIX	OK	0	123	nothing_changed
+q1440.setname.there-x.alone.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.alone.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.alone.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.alone.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.alone.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.alone.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.alone.Nt10	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.-x-DATA.alone.Nt10	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.--DATA.alone.Nt10	OK	0x00000000	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.RootDirectory.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.RootDirectory.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.RootDirectory.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.RootDirectory.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.RootDirectory.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.RootDirectory.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.setname.-x-DATA.RootDirectory.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.setname.--DATA.RootDirectory.Nt10	OK	0xC000000D	-	nothing_changed
+q1440.setname.there-x.full_path.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.full_path.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.full_path.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.full_path.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.full_path.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.full_path.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path_without_a_file.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path_without_a_file.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path_without_a_file.Nt10	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.alone.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.alone.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.alone.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.alone.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.alone.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.alone.Nt10.REPLACE	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.-x-DATA.alone.Nt10.REPLACE	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.--DATA.alone.Nt10.REPLACE	OK	0x00000000	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.RootDirectory.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.RootDirectory.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.RootDirectory.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.RootDirectory.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.RootDirectory.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.RootDirectory.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.setname.-x-DATA.RootDirectory.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.setname.--DATA.RootDirectory.Nt10.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.setname.there-x.full_path.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.full_path.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.full_path.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.full_path.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.full_path.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.full_path.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path_without_a_file.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path_without_a_file.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path_without_a_file.Nt10.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.alone.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.alone.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.alone.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.alone.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.alone.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.alone.Nt65.0	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.-x-DATA.alone.Nt65.0	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.--DATA.alone.Nt65.0	OK	0x00000000	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.RootDirectory.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.RootDirectory.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.RootDirectory.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.RootDirectory.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.RootDirectory.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.RootDirectory.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.setname.-x-DATA.RootDirectory.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.setname.--DATA.RootDirectory.Nt65.0	OK	0xC000000D	-	nothing_changed
+q1440.setname.there-x.full_path.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.full_path.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.full_path.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.full_path.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.full_path.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.full_path.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path_without_a_file.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path_without_a_file.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path_without_a_file.Nt65.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.alone.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.alone.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.alone.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.alone.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.alone.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.alone.Nt65.REPLACE	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.-x-DATA.alone.Nt65.REPLACE	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.--DATA.alone.Nt65.REPLACE	OK	0x00000000	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.RootDirectory.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.RootDirectory.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.RootDirectory.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.RootDirectory.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.RootDirectory.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.RootDirectory.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.setname.-x-DATA.RootDirectory.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.setname.--DATA.RootDirectory.Nt65.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.setname.there-x.full_path.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.full_path.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.full_path.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.full_path.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.full_path.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.full_path.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path_without_a_file.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path_without_a_file.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path_without_a_file.Nt65.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.alone.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.alone.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.alone.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.alone.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.alone.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.alone.Nt65.REPLACE_POSIX	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.-x-DATA.alone.Nt65.REPLACE_POSIX	OK	0x00000000	-	old=(empty)[:x:$DATA=OLD] there=THERE 
+q1440.setname.--DATA.alone.Nt65.REPLACE_POSIX	OK	0x00000000	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.setname.-x-DATA.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.setname.--DATA.RootDirectory.Nt65.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.setname.there-x.full_path.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.full_path.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.full_path.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.full_path.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.full_path.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.full_path.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path_without_a_file.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path_without_a_file.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path_without_a_file.Nt65.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.alone.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.alone.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.alone.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.alone.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.alone.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.alone.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.alone.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.alone.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.RootDirectory.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.RootDirectory.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.RootDirectory.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.RootDirectory.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.RootDirectory.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.RootDirectory.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.setname.-x-DATA.RootDirectory.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.setname.--DATA.RootDirectory.Nt11	OK	0xC000000D	-	nothing_changed
+q1440.setname.there-x.full_path.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.full_path.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.full_path.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.full_path.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.full_path.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.full_path.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path_without_a_file.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path_without_a_file.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path_without_a_file.Nt11	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.alone.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.alone.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.alone.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.alone.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.alone.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.alone.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.alone.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.alone.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.RootDirectory.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.RootDirectory.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.RootDirectory.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.RootDirectory.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.RootDirectory.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.RootDirectory.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.setname.-x-DATA.RootDirectory.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.setname.--DATA.RootDirectory.Nt11.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.setname.there-x.full_path.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.full_path.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.full_path.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.full_path.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.full_path.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.full_path.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path_without_a_file.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path_without_a_file.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path_without_a_file.Nt11.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.alone.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.alone.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.alone.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.alone.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.alone.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.alone.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.alone.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.alone.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.RootDirectory.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.RootDirectory.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.RootDirectory.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.RootDirectory.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.RootDirectory.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.RootDirectory.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.setname.-x-DATA.RootDirectory.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.setname.--DATA.RootDirectory.Nt72.0	OK	0xC000000D	-	nothing_changed
+q1440.setname.there-x.full_path.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.full_path.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.full_path.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.full_path.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.full_path.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.full_path.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path_without_a_file.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path_without_a_file.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path_without_a_file.Nt72.0	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.alone.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.alone.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.alone.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.alone.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.alone.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.alone.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.alone.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.alone.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.RootDirectory.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.RootDirectory.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.RootDirectory.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.RootDirectory.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.RootDirectory.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.RootDirectory.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.setname.-x-DATA.RootDirectory.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.setname.--DATA.RootDirectory.Nt72.REPLACE	OK	0xC000000D	-	nothing_changed
+q1440.setname.there-x.full_path.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.full_path.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.full_path.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.full_path.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.full_path.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.full_path.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path_without_a_file.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path_without_a_file.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path_without_a_file.Nt72.REPLACE	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.alone.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.alone.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.alone.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.alone.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.alone.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.alone.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.alone.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.alone.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.setname.-x-DATA.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.setname.--DATA.RootDirectory.Nt72.REPLACE_POSIX	OK	0xC000000D	-	nothing_changed
+q1440.setname.there-x.full_path.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.old-x.full_path.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.new-x.full_path.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.there--DATA.full_path.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.new--DATA.full_path.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.n-question-w.full_path.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x.full_path_without_a_file.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.-x-DATA.full_path_without_a_file.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.--DATA.full_path_without_a_file.Nt72.REPLACE_POSIX	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone_in_D.FileRenameInfo.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_in_D.FileRenameInfo.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x.alone_elsewhere.FileRenameInfo.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_elsewhere.FileRenameInfo.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x.full_path.FileRenameInfo.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.full_path.FileRenameInfo.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x.alone_in_D.FileRenameInfo.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_in_D.FileRenameInfo.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x.alone_elsewhere.FileRenameInfo.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_elsewhere.FileRenameInfo.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x.full_path.FileRenameInfo.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.full_path.FileRenameInfo.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x.alone_in_D.FileRenameInfoEx.0.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_in_D.FileRenameInfoEx.0.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x.alone_elsewhere.FileRenameInfoEx.0.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_elsewhere.FileRenameInfoEx.0.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x.full_path.FileRenameInfoEx.0.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.full_path.FileRenameInfoEx.0.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x.alone_in_D.FileRenameInfoEx.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_in_D.FileRenameInfoEx.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x.alone_elsewhere.FileRenameInfoEx.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_elsewhere.FileRenameInfoEx.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x.full_path.FileRenameInfoEx.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.full_path.FileRenameInfoEx.REPLACE.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x.alone_in_D.FileRenameInfoEx.REPLACE_POSIX.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_in_D.FileRenameInfoEx.REPLACE_POSIX.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x.alone_elsewhere.FileRenameInfoEx.REPLACE_POSIX.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.alone_elsewhere.FileRenameInfoEx.REPLACE_POSIX.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x.full_path.FileRenameInfoEx.REPLACE_POSIX.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x-DATA.full_path.FileRenameInfoEx.REPLACE_POSIX.there-x_exists	OK	0	123	nothing_changed
+q1440.setname.there-x.alone.Nt10.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt10.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt10.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt10.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.full_path.Nt10.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt10.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt10.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt10.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt10.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt10.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.full_path.Nt10.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt10.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt65.0.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt65.0.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt65.0.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt65.0.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.full_path.Nt65.0.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt65.0.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt65.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt65.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt65.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt65.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.full_path.Nt65.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt65.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt65.REPLACE_POSIX.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt65.REPLACE_POSIX.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt65.REPLACE_POSIX.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt65.REPLACE_POSIX.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.full_path.Nt65.REPLACE_POSIX.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt65.REPLACE_POSIX.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt11.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt11.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt11.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt11.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.full_path.Nt11.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt11.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt11.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt11.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt11.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt11.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.full_path.Nt11.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt11.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt72.0.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt72.0.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt72.0.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt72.0.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.full_path.Nt72.0.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt72.0.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt72.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt72.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt72.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt72.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.full_path.Nt72.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt72.REPLACE.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.alone.Nt72.REPLACE_POSIX.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.alone.Nt72.REPLACE_POSIX.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.RootDirectory.Nt72.REPLACE_POSIX.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.RootDirectory.Nt72.REPLACE_POSIX.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x.full_path.Nt72.REPLACE_POSIX.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.there-x-DATA.full_path.Nt72.REPLACE_POSIX.there-x_exists	OK	0xC0000033	-	nothing_changed
+q1440.setname.end	INFO	-	-	starts=1

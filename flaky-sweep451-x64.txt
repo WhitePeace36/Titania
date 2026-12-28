@@ -1,0 +1,8 @@
+q1440.exec.missing_folder.ShellExecuteExW
+q1440.exec.missing_text_file.ShellExecuteExW
+q1440.exec.missing.ShellExecuteExW
+q1440.exec.no_right_to_execute.ShellExecuteExW
+q1440.exec.open_for_writing.ShellExecuteExW
+q1440.exec.open_without_sharing.ShellExecuteExW
+q1440.exec.unknown_subsystem.ShellExecuteExW
+q1440.exec.zeros.ShellExecuteExW

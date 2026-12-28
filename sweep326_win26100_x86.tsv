@@ -1,0 +1,898 @@
+#oracle v2 suite=q1440vers ptr=4 groups=3
+q1440.m.no_manifest.made	OK	0x00000000	-	1
+q1440.m.no_manifest.GetVersion	OK	-	-	6.2.9200 platform bit 0
+q1440.m.no_manifest.GetVersionExW	OK	-	-	1 6.2.9200 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.m.no_manifest.GetVersionExA	OK	-	-	1 6.2.9200 platform 2 csd ""
+q1440.m.no_manifest.RtlGetVersion	OK	-	-	10.0.26100
+q1440.m.no_manifest.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.m.no_manifest.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.m.no_manifest.KUSER	OK	-	-	10.0.26100
+q1440.m.no_manifest.actctx	OK	-	-	1/0 elements 0
+q1440.m.no_manifest.verify.build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.no_manifest.verify.build_eq_9200	OK	-	-	1/0 Rtl C0000059
+q1440.m.no_manifest.verify.build_eq_26100	OK	-	-	0/1150 Rtl 00000000
+q1440.m.no_manifest.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.m.no_manifest.verify.major_ge_10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.no_manifest.verify.major_eq_6	OK	-	-	1/0 Rtl C0000059
+q1440.m.no_manifest.verify.6_2_eq	OK	-	-	1/0 Rtl C0000059
+q1440.m.no_manifest.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.no_manifest.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.no_manifest.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.m.no_manifest.verify.IsWindows8Point1	OK	-	-	0/1150 Rtl 00000000
+q1440.m.no_manifest.verify.IsWindows10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.no_manifest.verify.10_0_build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.no_manifest.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.explorer.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.explorer.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.no_manifest.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.m.no_manifest.run	OK	0x00000000	-	lines=40
+q1440.m.only_assembly.made	OK	0x00000000	-	1
+q1440.m.only_assembly.GetVersion	OK	-	-	6.2.9200 platform bit 0
+q1440.m.only_assembly.GetVersionExW	OK	-	-	1 6.2.9200 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.m.only_assembly.GetVersionExA	OK	-	-	1 6.2.9200 platform 2 csd ""
+q1440.m.only_assembly.RtlGetVersion	OK	-	-	10.0.26100
+q1440.m.only_assembly.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.m.only_assembly.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.m.only_assembly.KUSER	OK	-	-	10.0.26100
+q1440.m.only_assembly.actctx	OK	-	-	1/0 elements 0
+q1440.m.only_assembly.verify.build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.only_assembly.verify.build_eq_9200	OK	-	-	1/0 Rtl C0000059
+q1440.m.only_assembly.verify.build_eq_26100	OK	-	-	0/1150 Rtl 00000000
+q1440.m.only_assembly.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.m.only_assembly.verify.major_ge_10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.only_assembly.verify.major_eq_6	OK	-	-	1/0 Rtl C0000059
+q1440.m.only_assembly.verify.6_2_eq	OK	-	-	1/0 Rtl C0000059
+q1440.m.only_assembly.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.only_assembly.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.only_assembly.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.m.only_assembly.verify.IsWindows8Point1	OK	-	-	0/1150 Rtl 00000000
+q1440.m.only_assembly.verify.IsWindows10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.only_assembly.verify.10_0_build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.only_assembly.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.explorer.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.explorer.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_assembly.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.m.only_assembly.run	OK	0x00000000	-	lines=40
+q1440.m.only_trustInfo.made	OK	0x00000000	-	1
+q1440.m.only_trustInfo.GetVersion	OK	-	-	6.2.9200 platform bit 0
+q1440.m.only_trustInfo.GetVersionExW	OK	-	-	1 6.2.9200 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.m.only_trustInfo.GetVersionExA	OK	-	-	1 6.2.9200 platform 2 csd ""
+q1440.m.only_trustInfo.RtlGetVersion	OK	-	-	10.0.26100
+q1440.m.only_trustInfo.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.m.only_trustInfo.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.m.only_trustInfo.KUSER	OK	-	-	10.0.26100
+q1440.m.only_trustInfo.actctx	OK	-	-	1/0 elements 0
+q1440.m.only_trustInfo.verify.build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.only_trustInfo.verify.build_eq_9200	OK	-	-	1/0 Rtl C0000059
+q1440.m.only_trustInfo.verify.build_eq_26100	OK	-	-	0/1150 Rtl 00000000
+q1440.m.only_trustInfo.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.m.only_trustInfo.verify.major_ge_10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.only_trustInfo.verify.major_eq_6	OK	-	-	1/0 Rtl C0000059
+q1440.m.only_trustInfo.verify.6_2_eq	OK	-	-	1/0 Rtl C0000059
+q1440.m.only_trustInfo.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.only_trustInfo.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.only_trustInfo.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.m.only_trustInfo.verify.IsWindows8Point1	OK	-	-	0/1150 Rtl 00000000
+q1440.m.only_trustInfo.verify.IsWindows10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.only_trustInfo.verify.10_0_build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.only_trustInfo.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.explorer.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.explorer.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.only_trustInfo.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.m.only_trustInfo.run	OK	0x00000000	-	lines=40
+q1440.m.empty_compatibility.made	OK	0x00000000	-	1
+q1440.m.empty_compatibility.GetVersion	OK	-	-	6.2.9200 platform bit 0
+q1440.m.empty_compatibility.GetVersionExW	OK	-	-	1 6.2.9200 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.m.empty_compatibility.GetVersionExA	OK	-	-	1 6.2.9200 platform 2 csd ""
+q1440.m.empty_compatibility.RtlGetVersion	OK	-	-	10.0.26100
+q1440.m.empty_compatibility.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.m.empty_compatibility.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.m.empty_compatibility.KUSER	OK	-	-	10.0.26100
+q1440.m.empty_compatibility.actctx	OK	-	-	1/0 elements 0
+q1440.m.empty_compatibility.verify.build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.empty_compatibility.verify.build_eq_9200	OK	-	-	1/0 Rtl C0000059
+q1440.m.empty_compatibility.verify.build_eq_26100	OK	-	-	0/1150 Rtl 00000000
+q1440.m.empty_compatibility.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.m.empty_compatibility.verify.major_ge_10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.empty_compatibility.verify.major_eq_6	OK	-	-	1/0 Rtl C0000059
+q1440.m.empty_compatibility.verify.6_2_eq	OK	-	-	1/0 Rtl C0000059
+q1440.m.empty_compatibility.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.empty_compatibility.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.empty_compatibility.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.m.empty_compatibility.verify.IsWindows8Point1	OK	-	-	0/1150 Rtl 00000000
+q1440.m.empty_compatibility.verify.IsWindows10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.empty_compatibility.verify.10_0_build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.empty_compatibility.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.explorer.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.explorer.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.empty_compatibility.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.m.empty_compatibility.run	OK	0x00000000	-	lines=40
+q1440.m.vista.made	OK	0x00000000	-	1
+q1440.m.vista.GetVersion	OK	-	-	6.2.9200 platform bit 0
+q1440.m.vista.GetVersionExW	OK	-	-	1 6.2.9200 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.m.vista.GetVersionExA	OK	-	-	1 6.2.9200 platform 2 csd ""
+q1440.m.vista.RtlGetVersion	OK	-	-	10.0.26100
+q1440.m.vista.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.m.vista.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.m.vista.KUSER	OK	-	-	10.0.26100
+q1440.m.vista.actctx	OK	-	-	1/0 elements 1 {00000000 type 4040418286}
+q1440.m.vista.verify.build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.vista.verify.build_eq_9200	OK	-	-	1/0 Rtl C0000059
+q1440.m.vista.verify.build_eq_26100	OK	-	-	0/1150 Rtl 00000000
+q1440.m.vista.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.m.vista.verify.major_ge_10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.vista.verify.major_eq_6	OK	-	-	1/0 Rtl C0000059
+q1440.m.vista.verify.6_2_eq	OK	-	-	1/0 Rtl C0000059
+q1440.m.vista.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.vista.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.vista.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.m.vista.verify.IsWindows8Point1	OK	-	-	0/1150 Rtl 00000000
+q1440.m.vista.verify.IsWindows10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.vista.verify.10_0_build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.vista.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.explorer.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.explorer.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.m.vista.run	OK	0x00000000	-	lines=40
+q1440.m.win7.made	OK	0x00000000	-	1
+q1440.m.win7.GetVersion	OK	-	-	6.2.9200 platform bit 0
+q1440.m.win7.GetVersionExW	OK	-	-	1 6.2.9200 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.m.win7.GetVersionExA	OK	-	-	1 6.2.9200 platform 2 csd ""
+q1440.m.win7.RtlGetVersion	OK	-	-	10.0.26100
+q1440.m.win7.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.m.win7.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.m.win7.KUSER	OK	-	-	10.0.26100
+q1440.m.win7.actctx	OK	-	-	1/0 elements 1 {00000000 type 989406466}
+q1440.m.win7.verify.build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win7.verify.build_eq_9200	OK	-	-	1/0 Rtl C0000059
+q1440.m.win7.verify.build_eq_26100	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win7.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win7.verify.major_ge_10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win7.verify.major_eq_6	OK	-	-	1/0 Rtl C0000059
+q1440.m.win7.verify.6_2_eq	OK	-	-	1/0 Rtl C0000059
+q1440.m.win7.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win7.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win7.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.m.win7.verify.IsWindows8Point1	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win7.verify.IsWindows10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win7.verify.10_0_build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win7.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.explorer.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.explorer.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.m.win7.run	OK	0x00000000	-	lines=40
+q1440.m.win8.made	OK	0x00000000	-	1
+q1440.m.win8.GetVersion	OK	-	-	6.2.9200 platform bit 0
+q1440.m.win8.GetVersionExW	OK	-	-	1 6.2.9200 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.m.win8.GetVersionExA	OK	-	-	1 6.2.9200 platform 2 csd ""
+q1440.m.win8.RtlGetVersion	OK	-	-	10.0.26100
+q1440.m.win8.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.m.win8.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.m.win8.KUSER	OK	-	-	10.0.26100
+q1440.m.win8.actctx	OK	-	-	1/0 elements 1 {00000000 type 946752074}
+q1440.m.win8.verify.build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win8.verify.build_eq_9200	OK	-	-	1/0 Rtl C0000059
+q1440.m.win8.verify.build_eq_26100	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win8.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win8.verify.major_ge_10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win8.verify.major_eq_6	OK	-	-	1/0 Rtl C0000059
+q1440.m.win8.verify.6_2_eq	OK	-	-	1/0 Rtl C0000059
+q1440.m.win8.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win8.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win8.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.m.win8.verify.IsWindows8Point1	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win8.verify.IsWindows10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win8.verify.10_0_build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win8.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.explorer.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.explorer.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win8.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.m.win8.run	OK	0x00000000	-	lines=40
+q1440.m.win81.made	OK	0x00000000	-	1
+q1440.m.win81.GetVersion	OK	-	-	6.3.9600 platform bit 0
+q1440.m.win81.GetVersionExW	OK	-	-	1 6.3.9600 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.m.win81.GetVersionExA	OK	-	-	1 6.3.9600 platform 2 csd ""
+q1440.m.win81.RtlGetVersion	OK	-	-	10.0.26100
+q1440.m.win81.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.m.win81.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.m.win81.KUSER	OK	-	-	10.0.26100
+q1440.m.win81.actctx	OK	-	-	1/0 elements 1 {00000000 type 2027606262}
+q1440.m.win81.verify.build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win81.verify.build_eq_9200	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win81.verify.build_eq_26100	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win81.verify.build_eq_9600	OK	-	-	1/0 Rtl C0000059
+q1440.m.win81.verify.major_ge_10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win81.verify.major_eq_6	OK	-	-	1/0 Rtl C0000059
+q1440.m.win81.verify.6_2_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win81.verify.6_3_eq	OK	-	-	1/0 Rtl C0000059
+q1440.m.win81.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win81.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.m.win81.verify.IsWindows8Point1	OK	-	-	1/0 Rtl 00000000
+q1440.m.win81.verify.IsWindows10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win81.verify.10_0_build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.win81.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.explorer.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.explorer.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win81.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.m.win81.run	OK	0x00000000	-	lines=40
+q1440.m.win10.made	OK	0x00000000	-	1
+q1440.m.win10.GetVersion	OK	-	-	10.0.26100 platform bit 0
+q1440.m.win10.GetVersionExW	OK	-	-	1 10.0.26100 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.m.win10.GetVersionExA	OK	-	-	1 10.0.26100 platform 2 csd ""
+q1440.m.win10.RtlGetVersion	OK	-	-	10.0.26100
+q1440.m.win10.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.m.win10.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.m.win10.KUSER	OK	-	-	10.0.26100
+q1440.m.win10.actctx	OK	-	-	1/0 elements 1 {00000000 type 2589630800}
+q1440.m.win10.verify.build_ge_22000	OK	-	-	1/0 Rtl 00000000
+q1440.m.win10.verify.build_eq_9200	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win10.verify.build_eq_26100	OK	-	-	1/0 Rtl 00000000
+q1440.m.win10.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win10.verify.major_ge_10	OK	-	-	1/0 Rtl 00000000
+q1440.m.win10.verify.major_eq_6	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win10.verify.6_2_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win10.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win10.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win10.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.m.win10.verify.IsWindows8Point1	OK	-	-	1/0 Rtl 00000000
+q1440.m.win10.verify.IsWindows10	OK	-	-	1/0 Rtl 00000000
+q1440.m.win10.verify.10_0_build_ge_22000	OK	-	-	1/0 Rtl 00000000
+q1440.m.win10.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win10.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.m.win10.run	OK	0x00000000	-	lines=40
+q1440.m.vista_to_win81.made	OK	0x00000000	-	1
+q1440.m.vista_to_win81.GetVersion	OK	-	-	6.3.9600 platform bit 0
+q1440.m.vista_to_win81.GetVersionExW	OK	-	-	1 6.3.9600 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.m.vista_to_win81.GetVersionExA	OK	-	-	1 6.3.9600 platform 2 csd ""
+q1440.m.vista_to_win81.RtlGetVersion	OK	-	-	10.0.26100
+q1440.m.vista_to_win81.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.m.vista_to_win81.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.m.vista_to_win81.KUSER	OK	-	-	10.0.26100
+q1440.m.vista_to_win81.actctx	OK	-	-	1/0 elements 4 {00000000 type 4040418286} {00000000 type 1337810326} {3AF92502 type 0} {444153B9 type 0}
+q1440.m.vista_to_win81.verify.build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.vista_to_win81.verify.build_eq_9200	OK	-	-	0/1150 Rtl C0000059
+q1440.m.vista_to_win81.verify.build_eq_26100	OK	-	-	0/1150 Rtl 00000000
+q1440.m.vista_to_win81.verify.build_eq_9600	OK	-	-	1/0 Rtl C0000059
+q1440.m.vista_to_win81.verify.major_ge_10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.vista_to_win81.verify.major_eq_6	OK	-	-	1/0 Rtl C0000059
+q1440.m.vista_to_win81.verify.6_2_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.vista_to_win81.verify.6_3_eq	OK	-	-	1/0 Rtl C0000059
+q1440.m.vista_to_win81.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.vista_to_win81.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.m.vista_to_win81.verify.IsWindows8Point1	OK	-	-	1/0 Rtl 00000000
+q1440.m.vista_to_win81.verify.IsWindows10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.vista_to_win81.verify.10_0_build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.vista_to_win81.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.explorer.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.explorer.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.vista_to_win81.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.m.vista_to_win81.run	OK	0x00000000	-	lines=40
+q1440.m.win7_win10.made	OK	0x00000000	-	1
+q1440.m.win7_win10.GetVersion	OK	-	-	10.0.26100 platform bit 0
+q1440.m.win7_win10.GetVersionExW	OK	-	-	1 10.0.26100 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.m.win7_win10.GetVersionExA	OK	-	-	1 10.0.26100 platform 2 csd ""
+q1440.m.win7_win10.RtlGetVersion	OK	-	-	10.0.26100
+q1440.m.win7_win10.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.m.win7_win10.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.m.win7_win10.KUSER	OK	-	-	10.0.26100
+q1440.m.win7_win10.actctx	OK	-	-	1/0 elements 2 {00000000 type 989406466} {00000000 type 1340653491}
+q1440.m.win7_win10.verify.build_ge_22000	OK	-	-	1/0 Rtl 00000000
+q1440.m.win7_win10.verify.build_eq_9200	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win7_win10.verify.build_eq_26100	OK	-	-	1/0 Rtl 00000000
+q1440.m.win7_win10.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win7_win10.verify.major_ge_10	OK	-	-	1/0 Rtl 00000000
+q1440.m.win7_win10.verify.major_eq_6	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win7_win10.verify.6_2_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win7_win10.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win7_win10.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.win7_win10.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.m.win7_win10.verify.IsWindows8Point1	OK	-	-	1/0 Rtl 00000000
+q1440.m.win7_win10.verify.IsWindows10	OK	-	-	1/0 Rtl 00000000
+q1440.m.win7_win10.verify.10_0_build_ge_22000	OK	-	-	1/0 Rtl 00000000
+q1440.m.win7_win10.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.win7_win10.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.m.win7_win10.run	OK	0x00000000	-	lines=40
+q1440.m.unknown_guid.made	OK	0x00000000	-	1
+q1440.m.unknown_guid.GetVersion	OK	-	-	6.2.9200 platform bit 0
+q1440.m.unknown_guid.GetVersionExW	OK	-	-	1 6.2.9200 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.m.unknown_guid.GetVersionExA	OK	-	-	1 6.2.9200 platform 2 csd ""
+q1440.m.unknown_guid.RtlGetVersion	OK	-	-	10.0.26100
+q1440.m.unknown_guid.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.m.unknown_guid.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.m.unknown_guid.KUSER	OK	-	-	10.0.26100
+q1440.m.unknown_guid.actctx	OK	-	-	1/0 elements 1 {00000000 type 1431655765}
+q1440.m.unknown_guid.verify.build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.unknown_guid.verify.build_eq_9200	OK	-	-	1/0 Rtl C0000059
+q1440.m.unknown_guid.verify.build_eq_26100	OK	-	-	0/1150 Rtl 00000000
+q1440.m.unknown_guid.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.m.unknown_guid.verify.major_ge_10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.unknown_guid.verify.major_eq_6	OK	-	-	1/0 Rtl C0000059
+q1440.m.unknown_guid.verify.6_2_eq	OK	-	-	1/0 Rtl C0000059
+q1440.m.unknown_guid.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.unknown_guid.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.m.unknown_guid.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.m.unknown_guid.verify.IsWindows8Point1	OK	-	-	0/1150 Rtl 00000000
+q1440.m.unknown_guid.verify.IsWindows10	OK	-	-	0/1150 Rtl 00000000
+q1440.m.unknown_guid.verify.10_0_build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.m.unknown_guid.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.explorer.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.explorer.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.m.unknown_guid.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.m.unknown_guid.run	OK	0x00000000	-	lines=40
+q1440.m.end	INFO	-	-	starts=1
+q1440.h.os_6_3.made	OK	0x00000000	-	1
+q1440.h.os_6_3.GetVersion	OK	-	-	6.3.9600 platform bit 0
+q1440.h.os_6_3.GetVersionExW	OK	-	-	1 6.3.9600 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.h.os_6_3.GetVersionExA	OK	-	-	1 6.3.9600 platform 2 csd ""
+q1440.h.os_6_3.RtlGetVersion	OK	-	-	10.0.26100
+q1440.h.os_6_3.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.h.os_6_3.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.h.os_6_3.KUSER	OK	-	-	10.0.26100
+q1440.h.os_6_3.actctx	OK	-	-	1/0 elements 0
+q1440.h.os_6_3.verify.build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.h.os_6_3.verify.build_eq_9200	OK	-	-	0/1150 Rtl C0000059
+q1440.h.os_6_3.verify.build_eq_26100	OK	-	-	0/1150 Rtl 00000000
+q1440.h.os_6_3.verify.build_eq_9600	OK	-	-	1/0 Rtl C0000059
+q1440.h.os_6_3.verify.major_ge_10	OK	-	-	0/1150 Rtl 00000000
+q1440.h.os_6_3.verify.major_eq_6	OK	-	-	1/0 Rtl C0000059
+q1440.h.os_6_3.verify.6_2_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.h.os_6_3.verify.6_3_eq	OK	-	-	1/0 Rtl C0000059
+q1440.h.os_6_3.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.h.os_6_3.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.h.os_6_3.verify.IsWindows8Point1	OK	-	-	1/0 Rtl 00000000
+q1440.h.os_6_3.verify.IsWindows10	OK	-	-	0/1150 Rtl 00000000
+q1440.h.os_6_3.verify.10_0_build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.h.os_6_3.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.explorer.plain	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.explorer.neutral	OK	-	-	1/0 size yes file 6.3.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_6_3.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.h.os_6_3.run	OK	0x00000000	-	lines=40
+q1440.h.os_10_0.made	OK	0x00000000	-	1
+q1440.h.os_10_0.GetVersion	OK	-	-	10.0.26100 platform bit 0
+q1440.h.os_10_0.GetVersionExW	OK	-	-	1 10.0.26100 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.h.os_10_0.GetVersionExA	OK	-	-	1 10.0.26100 platform 2 csd ""
+q1440.h.os_10_0.RtlGetVersion	OK	-	-	10.0.26100
+q1440.h.os_10_0.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.h.os_10_0.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.h.os_10_0.KUSER	OK	-	-	10.0.26100
+q1440.h.os_10_0.actctx	OK	-	-	1/0 elements 0
+q1440.h.os_10_0.verify.build_ge_22000	OK	-	-	1/0 Rtl 00000000
+q1440.h.os_10_0.verify.build_eq_9200	OK	-	-	0/1150 Rtl C0000059
+q1440.h.os_10_0.verify.build_eq_26100	OK	-	-	1/0 Rtl 00000000
+q1440.h.os_10_0.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.h.os_10_0.verify.major_ge_10	OK	-	-	1/0 Rtl 00000000
+q1440.h.os_10_0.verify.major_eq_6	OK	-	-	0/1150 Rtl C0000059
+q1440.h.os_10_0.verify.6_2_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.h.os_10_0.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.h.os_10_0.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.h.os_10_0.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.h.os_10_0.verify.IsWindows8Point1	OK	-	-	1/0 Rtl 00000000
+q1440.h.os_10_0.verify.IsWindows10	OK	-	-	1/0 Rtl 00000000
+q1440.h.os_10_0.verify.10_0_build_ge_22000	OK	-	-	1/0 Rtl 00000000
+q1440.h.os_10_0.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_10_0.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.h.os_10_0.run	OK	0x00000000	-	lines=40
+q1440.h.subsystem_10_0.made	OK	0x00000000	-	1
+q1440.h.subsystem_10_0.run	OK	0xC000007B	-	lines=0
+q1440.h.os_and_subsystem_10_0.made	OK	0x00000000	-	1
+q1440.h.os_and_subsystem_10_0.run	OK	0xC000007B	-	lines=0
+q1440.h.os_and_subsystem_6_3.made	OK	0x00000000	-	1
+q1440.h.os_and_subsystem_6_3.run	OK	0xC000007B	-	lines=0
+q1440.h.os_4_0_subsystem_5_2.made	OK	0x00000000	-	1
+q1440.h.os_4_0_subsystem_5_2.GetVersion	OK	-	-	6.2.9200 platform bit 0
+q1440.h.os_4_0_subsystem_5_2.GetVersionExW	OK	-	-	1 6.2.9200 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.h.os_4_0_subsystem_5_2.GetVersionExA	OK	-	-	1 6.2.9200 platform 2 csd ""
+q1440.h.os_4_0_subsystem_5_2.RtlGetVersion	OK	-	-	10.0.26100
+q1440.h.os_4_0_subsystem_5_2.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.h.os_4_0_subsystem_5_2.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 5.2
+q1440.h.os_4_0_subsystem_5_2.KUSER	OK	-	-	10.0.26100
+q1440.h.os_4_0_subsystem_5_2.actctx	OK	-	-	1/0 elements 0
+q1440.h.os_4_0_subsystem_5_2.verify.build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.h.os_4_0_subsystem_5_2.verify.build_eq_9200	OK	-	-	1/0 Rtl C0000059
+q1440.h.os_4_0_subsystem_5_2.verify.build_eq_26100	OK	-	-	0/1150 Rtl 00000000
+q1440.h.os_4_0_subsystem_5_2.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.h.os_4_0_subsystem_5_2.verify.major_ge_10	OK	-	-	0/1150 Rtl 00000000
+q1440.h.os_4_0_subsystem_5_2.verify.major_eq_6	OK	-	-	1/0 Rtl C0000059
+q1440.h.os_4_0_subsystem_5_2.verify.6_2_eq	OK	-	-	1/0 Rtl C0000059
+q1440.h.os_4_0_subsystem_5_2.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.h.os_4_0_subsystem_5_2.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.h.os_4_0_subsystem_5_2.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.h.os_4_0_subsystem_5_2.verify.IsWindows8Point1	OK	-	-	0/1150 Rtl 00000000
+q1440.h.os_4_0_subsystem_5_2.verify.IsWindows10	OK	-	-	0/1150 Rtl 00000000
+q1440.h.os_4_0_subsystem_5_2.verify.10_0_build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.h.os_4_0_subsystem_5_2.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.explorer.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.explorer.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.h.os_4_0_subsystem_5_2.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.h.os_4_0_subsystem_5_2.run	OK	0x00000000	-	lines=40
+q1440.h.win81.os_and_subsystem_10_0.made	OK	0x00000000	-	1
+q1440.h.win81.os_and_subsystem_10_0.run	OK	0xC000007B	-	lines=0
+q1440.h.only_assembly.os_and_subsystem_10_0.made	OK	0x00000000	-	1
+q1440.h.only_assembly.os_and_subsystem_10_0.run	OK	0xC000007B	-	lines=0
+q1440.h.end	INFO	-	-	starts=1
+q1440.d.exe_none.dll_none.made	OK	0x00000000	-	11
+q1440.d.exe_none.dll_none.GetVersion	OK	-	-	6.2.9200 platform bit 0
+q1440.d.exe_none.dll_none.GetVersionExW	OK	-	-	1 6.2.9200 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.d.exe_none.dll_none.GetVersionExA	OK	-	-	1 6.2.9200 platform 2 csd ""
+q1440.d.exe_none.dll_none.RtlGetVersion	OK	-	-	10.0.26100
+q1440.d.exe_none.dll_none.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.d.exe_none.dll_none.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.d.exe_none.dll_none.KUSER	OK	-	-	10.0.26100
+q1440.d.exe_none.dll_none.actctx	OK	-	-	1/0 elements 0
+q1440.d.exe_none.dll_none.verify.build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_none.verify.build_eq_9200	OK	-	-	1/0 Rtl C0000059
+q1440.d.exe_none.dll_none.verify.build_eq_26100	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_none.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_none.dll_none.verify.major_ge_10	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_none.verify.major_eq_6	OK	-	-	1/0 Rtl C0000059
+q1440.d.exe_none.dll_none.verify.6_2_eq	OK	-	-	1/0 Rtl C0000059
+q1440.d.exe_none.dll_none.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_none.dll_none.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_none.dll_none.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_none.dll_none.verify.IsWindows8Point1	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_none.verify.IsWindows10	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_none.verify.10_0_build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_none.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.explorer.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.explorer.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_none.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.d.exe_none.dll_none.run	OK	0x00000000	-	lines=40
+q1440.d.exe_none.dll_win10.made	OK	0x00000000	-	11
+q1440.d.exe_none.dll_win10.GetVersion	OK	-	-	6.2.9200 platform bit 0
+q1440.d.exe_none.dll_win10.GetVersionExW	OK	-	-	1 6.2.9200 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.d.exe_none.dll_win10.GetVersionExA	OK	-	-	1 6.2.9200 platform 2 csd ""
+q1440.d.exe_none.dll_win10.RtlGetVersion	OK	-	-	10.0.26100
+q1440.d.exe_none.dll_win10.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.d.exe_none.dll_win10.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.d.exe_none.dll_win10.KUSER	OK	-	-	10.0.26100
+q1440.d.exe_none.dll_win10.actctx	OK	-	-	1/0 elements 0
+q1440.d.exe_none.dll_win10.verify.build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_win10.verify.build_eq_9200	OK	-	-	1/0 Rtl C0000059
+q1440.d.exe_none.dll_win10.verify.build_eq_26100	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_win10.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_none.dll_win10.verify.major_ge_10	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_win10.verify.major_eq_6	OK	-	-	1/0 Rtl C0000059
+q1440.d.exe_none.dll_win10.verify.6_2_eq	OK	-	-	1/0 Rtl C0000059
+q1440.d.exe_none.dll_win10.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_none.dll_win10.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_none.dll_win10.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_none.dll_win10.verify.IsWindows8Point1	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_win10.verify.IsWindows10	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_win10.verify.10_0_build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_win10.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.explorer.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.explorer.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.d.exe_none.dll_win10.run	OK	0x00000000	-	lines=40
+q1440.d.exe_none.dll_win10.context_active.made	OK	0x00000000	-	11
+q1440.d.exe_none.dll_win10.context_active.CreateActCtx	OK	-	-	1/0 activated 1
+q1440.d.exe_none.dll_win10.context_active.GetVersion	OK	-	-	6.2.9200 platform bit 0
+q1440.d.exe_none.dll_win10.context_active.GetVersionExW	OK	-	-	1 6.2.9200 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.d.exe_none.dll_win10.context_active.GetVersionExA	OK	-	-	1 6.2.9200 platform 2 csd ""
+q1440.d.exe_none.dll_win10.context_active.RtlGetVersion	OK	-	-	10.0.26100
+q1440.d.exe_none.dll_win10.context_active.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.d.exe_none.dll_win10.context_active.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.d.exe_none.dll_win10.context_active.KUSER	OK	-	-	10.0.26100
+q1440.d.exe_none.dll_win10.context_active.actctx	OK	-	-	1/0 elements 0
+q1440.d.exe_none.dll_win10.context_active.verify.build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_win10.context_active.verify.build_eq_9200	OK	-	-	1/0 Rtl C0000059
+q1440.d.exe_none.dll_win10.context_active.verify.build_eq_26100	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_win10.context_active.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_none.dll_win10.context_active.verify.major_ge_10	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_win10.context_active.verify.major_eq_6	OK	-	-	1/0 Rtl C0000059
+q1440.d.exe_none.dll_win10.context_active.verify.6_2_eq	OK	-	-	1/0 Rtl C0000059
+q1440.d.exe_none.dll_win10.context_active.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_none.dll_win10.context_active.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_none.dll_win10.context_active.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_none.dll_win10.context_active.verify.IsWindows8Point1	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_win10.context_active.verify.IsWindows10	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_win10.context_active.verify.10_0_build_ge_22000	OK	-	-	0/1150 Rtl 00000000
+q1440.d.exe_none.dll_win10.context_active.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.explorer.plain	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.explorer.neutral	OK	-	-	1/0 size yes file 6.2.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_none.dll_win10.context_active.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.d.exe_none.dll_win10.context_active.run	OK	0x00000000	-	lines=41
+q1440.d.exe_win10.dll_win7.made	OK	0x00000000	-	11
+q1440.d.exe_win10.dll_win7.GetVersion	OK	-	-	10.0.26100 platform bit 0
+q1440.d.exe_win10.dll_win7.GetVersionExW	OK	-	-	1 10.0.26100 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.d.exe_win10.dll_win7.GetVersionExA	OK	-	-	1 10.0.26100 platform 2 csd ""
+q1440.d.exe_win10.dll_win7.RtlGetVersion	OK	-	-	10.0.26100
+q1440.d.exe_win10.dll_win7.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.d.exe_win10.dll_win7.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.d.exe_win10.dll_win7.KUSER	OK	-	-	10.0.26100
+q1440.d.exe_win10.dll_win7.actctx	OK	-	-	1/0 elements 1 {00000000 type 2589630800}
+q1440.d.exe_win10.dll_win7.verify.build_ge_22000	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_win7.verify.build_eq_9200	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_win7.verify.build_eq_26100	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_win7.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_win7.verify.major_ge_10	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_win7.verify.major_eq_6	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_win7.verify.6_2_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_win7.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_win7.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_win7.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_win7.verify.IsWindows8Point1	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_win7.verify.IsWindows10	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_win7.verify.10_0_build_ge_22000	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_win7.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.d.exe_win10.dll_win7.run	OK	0x00000000	-	lines=40
+q1440.d.exe_win10.dll_win7.context_active.made	OK	0x00000000	-	11
+q1440.d.exe_win10.dll_win7.context_active.CreateActCtx	OK	-	-	1/0 activated 1
+q1440.d.exe_win10.dll_win7.context_active.GetVersion	OK	-	-	10.0.26100 platform bit 0
+q1440.d.exe_win10.dll_win7.context_active.GetVersionExW	OK	-	-	1 10.0.26100 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.d.exe_win10.dll_win7.context_active.GetVersionExA	OK	-	-	1 10.0.26100 platform 2 csd ""
+q1440.d.exe_win10.dll_win7.context_active.RtlGetVersion	OK	-	-	10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.d.exe_win10.dll_win7.context_active.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.d.exe_win10.dll_win7.context_active.KUSER	OK	-	-	10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.actctx	OK	-	-	1/0 elements 1 {00000000 type 2589630800}
+q1440.d.exe_win10.dll_win7.context_active.verify.build_ge_22000	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_win7.context_active.verify.build_eq_9200	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_win7.context_active.verify.build_eq_26100	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_win7.context_active.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_win7.context_active.verify.major_ge_10	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_win7.context_active.verify.major_eq_6	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_win7.context_active.verify.6_2_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_win7.context_active.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_win7.context_active.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_win7.context_active.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_win7.context_active.verify.IsWindows8Point1	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_win7.context_active.verify.IsWindows10	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_win7.context_active.verify.10_0_build_ge_22000	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_win7.context_active.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_win7.context_active.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.d.exe_win10.dll_win7.context_active.run	OK	0x00000000	-	lines=41
+q1440.d.exe_win10.dll_none.made	OK	0x00000000	-	11
+q1440.d.exe_win10.dll_none.GetVersion	OK	-	-	10.0.26100 platform bit 0
+q1440.d.exe_win10.dll_none.GetVersionExW	OK	-	-	1 10.0.26100 platform 2 csd "" sp 0.0 suite 190 type 3
+q1440.d.exe_win10.dll_none.GetVersionExA	OK	-	-	1 10.0.26100 platform 2 csd ""
+q1440.d.exe_win10.dll_none.RtlGetVersion	OK	-	-	10.0.26100
+q1440.d.exe_win10.dll_none.RtlGetNtVersionNumbers	OK	-	-	10.0.26100 F
+q1440.d.exe_win10.dll_none.PEB	OK	-	-	10.0.26100 csd 0 platform 2 subsystem 3 6.0
+q1440.d.exe_win10.dll_none.KUSER	OK	-	-	10.0.26100
+q1440.d.exe_win10.dll_none.actctx	OK	-	-	1/0 elements 1 {00000000 type 2589630800}
+q1440.d.exe_win10.dll_none.verify.build_ge_22000	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_none.verify.build_eq_9200	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_none.verify.build_eq_26100	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_none.verify.build_eq_9600	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_none.verify.major_ge_10	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_none.verify.major_eq_6	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_none.verify.6_2_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_none.verify.6_3_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_none.verify.6_1_eq	OK	-	-	0/1150 Rtl C0000059
+q1440.d.exe_win10.dll_none.verify.IsWindows8	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_none.verify.IsWindows8Point1	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_none.verify.IsWindows10	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_none.verify.10_0_build_ge_22000	OK	-	-	1/0 Rtl 00000000
+q1440.d.exe_win10.dll_none.kernel32.by_name.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.kernel32.by_name.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.kernel32.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.kernel32.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.ntdll.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.ntdll.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.user32.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.user32.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.kernelbase.dll.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.kernelbase.dll.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.notepad.exe.full_path.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.notepad.exe.full_path.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.copy_of_kernel32.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.copy_of_kernel32.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.copy_of_explorer.plain	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.copy_of_explorer.neutral	OK	-	-	1/0 size yes file 10.0.26100 product 10.0.26100 text 10.0.26100 / 10.0.26100
+q1440.d.exe_win10.dll_none.registry	OK	-	-	CurrentVersion 6.3 build 26100
+q1440.d.exe_win10.dll_none.run	OK	0x00000000	-	lines=40
+q1440.d.end	INFO	-	-	starts=1

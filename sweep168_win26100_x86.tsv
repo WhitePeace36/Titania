@@ -1,0 +1,307 @@
+#oracle v2 suite=q1440p5 ptr=4 groups=4
+q1440.regdel.reg_delete.no_link	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}}}
+q1440.regdel.reg_delete_va.no_link	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=0v{ a=0v{ x=1v{}} z=1v{}}}
+q1440.regdel.RegDeleteTreeW_by_name.no_link	OK	0	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_handle.no_link	OK	0	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=0v{}}
+q1440.regdel.SHDeleteKeyW.no_link	OK	0	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}}}
+q1440.regdel.RegDeleteKeyW.no_link	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} z=1v{}}}
+q1440.regdel.RegDeleteKeyExW.no_link	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} z=1v{}}}
+q1440.regdel.reg_copy.no_link	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ copy=1v{ a=0v{ x=1v{}} z=1v{}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} z=1v{}}}
+q1440.regdel.reg_query_s.no_link	OK	0	0	link_error=0 output=[4 keys listed] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} z=1v{}}}
+q1440.regdel.RegCopyTreeW.no_link	OK	0	kept	link_error=0 output=[] afterwards 0v{ copy=1v{ a=0v{ x=1v{}} z=1v{}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} z=1v{}}}
+q1440.regdel.reg_delete.link_to_a_key_outside	OK	1	0	link_error=0 output=[ERROR: Access is denied.|] afterwards 0v{ t=1v{ m=LINK}}
+q1440.regdel.reg_delete_va.link_to_a_key_outside	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=0v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteTreeW_by_name.link_to_a_key_outside	OK	2	kept	link_error=0 output=[] afterwards 0v{ t=1v{ m=LINK z=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_handle.link_to_a_key_outside	OK	2	kept	link_error=0 output=[] afterwards 0v{ t=1v{ m=LINK z=1v{}}}
+q1440.regdel.SHDeleteKeyW.link_to_a_key_outside	OK	5	kept	link_error=0 output=[] afterwards 0v{ t=1v{ m=LINK}}
+q1440.regdel.RegDeleteKeyW.link_to_a_key_outside	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteKeyExW.link_to_a_key_outside	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_delete_of_the_link.link_to_a_key_outside	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_delete_va_of_the_link.link_to_a_key_outside	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=0v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_link.link_to_a_key_outside	OK	0	kept	link_error=0 output=[] afterwards 0v{ t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteKeyW_of_the_link.link_to_a_key_outside	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_copy.link_to_a_key_outside	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ copy=1v{ a=0v{ x=1v{}} m=2v{ s1=0v{ deep=1v{}} s2=1v{}} z=1v{}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_query_s.link_to_a_key_outside	OK	0	0	link_error=0 output=[8 keys listed] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegCopyTreeW.link_to_a_key_outside	OK	87	kept	link_error=0 output=[] afterwards 0v{ copy=1v{ a=0v{ x=1v{}}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_delete.link_to_the_tree_itself	OK	3221225725	0	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ m=LINK z=1v{}}}
+q1440.regdel.reg_delete_va.link_to_the_tree_itself	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=0v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteTreeW_by_name.link_to_the_tree_itself	OK	8	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ m=LINK z=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_handle.link_to_the_tree_itself	OK	8	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ m=LINK z=1v{}}}
+q1440.regdel.SHDeleteKeyW.link_to_the_tree_itself	EXC:C00000FD	-	-	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK}}
+q1440.regdel.RegDeleteKeyW.link_to_the_tree_itself	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteKeyExW.link_to_the_tree_itself	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_delete_of_the_link.link_to_the_tree_itself	OK	3221225725	0	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ m=LINK z=1v{}}}
+q1440.regdel.reg_delete_va_of_the_link.link_to_the_tree_itself	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=0v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_link.link_to_the_tree_itself	OK	8	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ m=LINK z=1v{}}}
+q1440.regdel.RegDeleteKeyW_of_the_link.link_to_the_tree_itself	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_copy.link_to_the_tree_itself	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ copy=1v{ a=0v{ x=1v{}} m=1v{ a=0v{ x=1v{}} m=1v{ a=0v{ x=} m=1v{ a= m= z=} z=1v{}} z=1v{}} z=1v{}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_query_s.link_to_the_tree_itself	OK	9998	0	link_error=0 output=[336 keys listed] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegCopyTreeW.link_to_the_tree_itself	OK	7777	kept	link_error=0 output=[] afterwards 0v{ copy=0v{} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_delete.link_to_the_parent	OK	3221225725	0	link_error=0 output=[] afterwards 0v{ t=1v{ m=LINK z=1v{}}}
+q1440.regdel.reg_delete_va.link_to_the_parent	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=0v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteTreeW_by_name.link_to_the_parent	OK	8	kept	link_error=0 output=[] afterwards 0v{ t=1v{ m=LINK z=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_handle.link_to_the_parent	OK	8	kept	link_error=0 output=[] afterwards 0v{ t=1v{ m=LINK z=1v{}}}
+q1440.regdel.SHDeleteKeyW.link_to_the_parent	CRASH:C0000005	-	-	-
+q1440.regdel.RegDeleteKeyW.link_to_the_parent	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteKeyExW.link_to_the_parent	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_delete_of_the_link.link_to_the_parent	OK	3221225725	0	link_error=0 output=[] afterwards 0v{ t=1v{ m=LINK z=1v{}}}
+q1440.regdel.reg_delete_va_of_the_link.link_to_the_parent	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_link.link_to_the_parent	OK	8	kept	link_error=0 output=[] afterwards 0v{ t=1v{ m=LINK z=1v{}}}
+q1440.regdel.RegDeleteKeyW_of_the_link.link_to_the_parent	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_copy.link_to_the_parent	OK	9998	0	link_error=0 output=[] afterwards 0v{ copy=1v{ a=0v{ x=1v{}} m=0v{ copy=1v{ a=0v{ x=} m=0v{ copy=}} out=2v{ s1=0v{ deep=} s2=1v{}} t=1v{ a=0v{ x=} m=0v{ copy=}}}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_query_s.link_to_the_parent	OK	9998	0	link_error=0 output=[367 keys listed] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegCopyTreeW.link_to_the_parent	OK	7777	kept	link_error=0 output=[] afterwards 0v{ copy=0v{} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_delete.link_to_nothing	OK	1	0	link_error=0 output=[ERROR: Delete request is partially completed.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ m=LINK}}
+q1440.regdel.reg_delete_va.link_to_nothing	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=0v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteTreeW_by_name.link_to_nothing	OK	2	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ m=LINK z=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_handle.link_to_nothing	OK	2	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ m=LINK z=1v{}}}
+q1440.regdel.SHDeleteKeyW.link_to_nothing	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ m=LINK}}
+q1440.regdel.RegDeleteKeyW.link_to_nothing	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteKeyExW.link_to_nothing	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_delete_of_the_link.link_to_nothing	OK	1	0	link_error=0 output=[ERROR: The system was unable to find the specified registry key or value.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_delete_va_of_the_link.link_to_nothing	OK	1	0	link_error=0 output=[ERROR: The system was unable to find the specified registry key or value.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_link.link_to_nothing	OK	2	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteKeyW_of_the_link.link_to_nothing	OK	2	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_copy.link_to_nothing	OK	1	0	link_error=0 output=[ERROR: The system was unable to find the specified registry key or value.|] afterwards 0v{ copy=1v{ a=0v{ x=1v{}}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_query_s.link_to_nothing	OK	0	0	link_error=0 output=[5 keys listed] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegCopyTreeW.link_to_nothing	OK	87	kept	link_error=0 output=[] afterwards 0v{ copy=1v{ a=0v{ x=1v{}}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_delete.link_two_levels_down	OK	1	0	link_error=0 output=[ERROR: Delete request is partially completed.|] afterwards 0v{ t=1v{ a=0v{ m=LINK}}}
+q1440.regdel.reg_delete_va.link_two_levels_down	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=0v{ a=0v{ m=LINK x=1v{}} z=1v{}}}
+q1440.regdel.RegDeleteTreeW_by_name.link_two_levels_down	OK	2	kept	link_error=0 output=[] afterwards 0v{ t=1v{ a=0v{ m=LINK x=1v{}} z=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_handle.link_two_levels_down	OK	2	kept	link_error=0 output=[] afterwards 0v{ t=1v{ a=0v{ m=LINK x=1v{}} z=1v{}}}
+q1440.regdel.SHDeleteKeyW.link_two_levels_down	OK	5	kept	link_error=0 output=[] afterwards 0v{ t=1v{ a=0v{ m=LINK}}}
+q1440.regdel.RegDeleteKeyW.link_two_levels_down	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ m=LINK x=1v{}} z=1v{}}}
+q1440.regdel.RegDeleteKeyExW.link_two_levels_down	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ m=LINK x=1v{}} z=1v{}}}
+q1440.regdel.reg_delete_of_the_link.link_two_levels_down	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ t=1v{ a=0v{ m=LINK x=1v{}} z=1v{}}}
+q1440.regdel.reg_delete_va_of_the_link.link_two_levels_down	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=0v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ m=LINK x=1v{}} z=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_link.link_two_levels_down	OK	0	kept	link_error=0 output=[] afterwards 0v{ t=1v{ a=0v{ m=LINK x=1v{}} z=1v{}}}
+q1440.regdel.RegDeleteKeyW_of_the_link.link_two_levels_down	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ m=LINK x=1v{}} z=1v{}}}
+q1440.regdel.reg_copy.link_two_levels_down	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ copy=1v{ a=0v{ m=2v{ s1=0v{ deep=} s2=1v{}} x=1v{}} z=1v{}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ m=LINK x=1v{}} z=1v{}}}
+q1440.regdel.reg_query_s.link_two_levels_down	OK	0	0	link_error=0 output=[8 keys listed] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ m=LINK x=1v{}} z=1v{}}}
+q1440.regdel.RegCopyTreeW.link_two_levels_down	OK	87	kept	link_error=0 output=[] afterwards 0v{ copy=1v{ a=0v{}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ m=LINK x=1v{}} z=1v{}}}
+q1440.regdel.reg_delete.the_named_key_is_a_link	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ t=LINK}
+q1440.regdel.reg_delete_va.the_named_key_is_a_link	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=0v{ s1=0v{ deep=1v{}} s2=1v{}} t=LINK}
+q1440.regdel.RegDeleteTreeW_by_name.the_named_key_is_a_link	OK	0	kept	link_error=0 output=[] afterwards 0v{ t=LINK}
+q1440.regdel.RegDeleteTreeW_of_the_handle.the_named_key_is_a_link	OK	0	kept	link_error=0 output=[] afterwards 0v{ out=0v{} t=LINK}
+q1440.regdel.SHDeleteKeyW.the_named_key_is_a_link	OK	0	kept	link_error=0 output=[] afterwards 0v{ t=LINK}
+q1440.regdel.RegDeleteKeyW.the_named_key_is_a_link	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=LINK}
+q1440.regdel.RegDeleteKeyExW.the_named_key_is_a_link	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=LINK}
+q1440.regdel.reg_copy.the_named_key_is_a_link	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ copy=2v{ s1=0v{ deep=1v{}} s2=1v{}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=LINK}
+q1440.regdel.reg_query_s.the_named_key_is_a_link	OK	0	0	link_error=0 output=[4 keys listed] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=LINK}
+q1440.regdel.RegCopyTreeW.the_named_key_is_a_link	OK	0	kept	link_error=0 output=[] afterwards 0v{ copy=2v{ s1=0v{ deep=1v{}} s2=1v{}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=LINK}
+q1440.regdel.reg_delete.link_and_a_refused_subkey	OK	1	0	link_error=0 output=[ERROR: Delete request is partially completed.|] afterwards 0v{ t=1v{ m=LINK n=0v{ in=1v{}}}}
+q1440.regdel.reg_delete_va.link_and_a_refused_subkey	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=0v{ a=0v{ x=1v{}} m=LINK n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.RegDeleteTreeW_by_name.link_and_a_refused_subkey	OK	2	kept	link_error=0 output=[] afterwards 0v{ t=1v{ m=LINK n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_handle.link_and_a_refused_subkey	OK	2	kept	link_error=0 output=[] afterwards 0v{ t=1v{ m=LINK n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.SHDeleteKeyW.link_and_a_refused_subkey	OK	5	kept	link_error=0 output=[] afterwards 0v{ t=1v{ m=LINK n=0v{ in=1v{}}}}
+q1440.regdel.RegDeleteKeyW.link_and_a_refused_subkey	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.RegDeleteKeyExW.link_and_a_refused_subkey	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.reg_delete_of_the_link.link_and_a_refused_subkey	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ t=1v{ a=0v{ x=1v{}} m=LINK n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.reg_delete_va_of_the_link.link_and_a_refused_subkey	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=0v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_link.link_and_a_refused_subkey	OK	0	kept	link_error=0 output=[] afterwards 0v{ t=1v{ a=0v{ x=1v{}} m=LINK n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.RegDeleteKeyW_of_the_link.link_and_a_refused_subkey	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.reg_copy.link_and_a_refused_subkey	OK	1	0	link_error=0 output=[ERROR: Access is denied.|] afterwards 0v{ copy=1v{ a=0v{ x=1v{}} m=2v{ s1=0v{ deep=1v{}} s2=1v{}}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.reg_query_s.link_and_a_refused_subkey	OK	0	0	link_error=0 output=[9 keys listed] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.RegCopyTreeW.link_and_a_refused_subkey	OK	87	kept	link_error=0 output=[] afterwards 0v{ copy=1v{ a=0v{ x=1v{}}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.reg_delete.refused_subkey	OK	1	0	link_error=0 output=[ERROR: Delete request is partially completed.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ n=0v{ in=1v{}}}}
+q1440.regdel.reg_delete_va.refused_subkey	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=0v{ a=0v{ x=1v{}} n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.RegDeleteTreeW_by_name.refused_subkey	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_handle.refused_subkey	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.SHDeleteKeyW.refused_subkey	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ n=0v{ in=1v{}}}}
+q1440.regdel.RegDeleteKeyW.refused_subkey	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.RegDeleteKeyExW.refused_subkey	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.reg_copy.refused_subkey	OK	1	0	link_error=0 output=[ERROR: Access is denied.|] afterwards 0v{ copy=1v{ a=0v{ x=1v{}}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.reg_query_s.refused_subkey	OK	0	0	link_error=0 output=[5 keys listed] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.RegCopyTreeW.refused_subkey	OK	5	kept	link_error=0 output=[] afterwards 0v{ copy=1v{ a=0v{ x=1v{}}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} n=0v{ in=1v{}} z=1v{}}}
+q1440.regdel.reg_delete.refused_key_outside_behind_the_link	OK	1	0	link_error=0 output=[ERROR: Delete request is partially completed.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}}} t=1v{ m=LINK}}
+q1440.regdel.reg_delete_va.refused_key_outside_behind_the_link	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=0v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteTreeW_by_name.refused_key_outside_behind_the_link	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ m=LINK z=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_handle.refused_key_outside_behind_the_link	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ m=LINK z=1v{}}}
+q1440.regdel.SHDeleteKeyW.refused_key_outside_behind_the_link	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}}} t=1v{ m=LINK}}
+q1440.regdel.RegDeleteKeyW.refused_key_outside_behind_the_link	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteKeyExW.refused_key_outside_behind_the_link	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_delete_of_the_link.refused_key_outside_behind_the_link	OK	1	0	link_error=0 output=[ERROR: Delete request is partially completed.|] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_delete_va_of_the_link.refused_key_outside_behind_the_link	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ out=0v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteTreeW_of_the_link.refused_key_outside_behind_the_link	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegDeleteKeyW_of_the_link.refused_key_outside_behind_the_link	OK	5	kept	link_error=0 output=[] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_copy.refused_key_outside_behind_the_link	OK	0	0	link_error=0 output=[The operation completed successfully.|] afterwards 0v{ copy=1v{ a=0v{ x=1v{}} m=2v{} z=1v{}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.reg_query_s.refused_key_outside_behind_the_link	OK	0	0	link_error=0 output=[7 keys listed] afterwards 0v{ out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.RegCopyTreeW.refused_key_outside_behind_the_link	OK	87	kept	link_error=0 output=[] afterwards 0v{ copy=1v{ a=0v{ x=1v{}}} out=2v{ s1=0v{ deep=1v{}} s2=1v{}} t=1v{ a=0v{ x=1v{}} m=LINK z=1v{}}}
+q1440.regdel.end	INFO	-	-	starts=2
+q1440.hkcr.reg_delete.HKCU_only	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=GONE HKLM=GONE
+q1440.hkcr.reg_delete.both.HKCU_only	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=2v{ uonly=0v{ u=1v{}}} HKLM=GONE
+q1440.hkcr.reg_delete.monly.HKCU_only	OK	1	0	output=[ERROR: The system was unable to find the specified registry key or value.|] afterwards HKCU=2v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=GONE
+q1440.hkcr.reg_delete.uonly.HKCU_only	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=2v{ both=0v{ ub=1v{}}} HKLM=GONE
+q1440.hkcr.reg_delete_va.HKCU_only	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=0v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=GONE
+q1440.hkcr.reg_delete_v_m0.HKCU_only	OK	1	0	output=[ERROR: The system was unable to find the specified registry key or value.|] afterwards HKCU=2v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=GONE
+q1440.hkcr.reg_delete_v_u0.HKCU_only	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=1v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=GONE
+q1440.hkcr.reg_delete_v_v0.HKCU_only	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=1v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=GONE
+q1440.hkcr.RegDeleteTreeW_by_name.HKCU_only	OK	0	kept	output=[] afterwards HKCU=GONE HKLM=GONE
+q1440.hkcr.RegDeleteTreeW_of_the_handle.HKCU_only	OK	0	kept	output=[] afterwards HKCU=0v{} HKLM=GONE
+q1440.hkcr.SHDeleteKeyW.HKCU_only	OK	0	kept	output=[] afterwards HKCU=GONE HKLM=GONE
+q1440.hkcr.RegDeleteKeyW.both.HKCU_only	OK	5	kept	output=[] afterwards HKCU=2v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=GONE
+q1440.hkcr.RegDeleteKeyW.monly.HKCU_only	OK	2	kept	output=[] afterwards HKCU=2v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=GONE
+q1440.hkcr.RegDeleteKeyExW.both.HKCU_only	OK	5	kept	output=[] afterwards HKCU=2v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=GONE
+q1440.hkcr.RegDeleteValueW.m0.HKCU_only	OK	2	kept	output=[] afterwards HKCU=2v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=GONE
+q1440.hkcr.RegDeleteValueW.v0.HKCU_only	OK	0	kept	output=[] afterwards HKCU=1v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=GONE
+q1440.hkcr.reg_delete_twice.HKCU_only	OK	1	0	output=[ERROR: The system was unable to find the specified registry key or value.|] afterwards HKCU=GONE HKLM=GONE
+q1440.hkcr.RegDeleteTreeW_twice.HKCU_only	OK	2	kept	output=[] afterwards HKCU=GONE HKLM=GONE
+q1440.hkcr.reg_delete.HKLM_only	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=GONE HKLM=GONE
+q1440.hkcr.reg_delete.both.HKLM_only	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=GONE HKLM=2v{ monly=0v{ m=1v{}}}
+q1440.hkcr.reg_delete.monly.HKLM_only	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=GONE HKLM=2v{ both=0v{ mb=1v{}}}
+q1440.hkcr.reg_delete.uonly.HKLM_only	OK	1	0	output=[ERROR: The system was unable to find the specified registry key or value.|] afterwards HKCU=GONE HKLM=2v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.reg_delete_va.HKLM_only	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=GONE HKLM=0v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.reg_delete_v_m0.HKLM_only	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=GONE HKLM=1v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.reg_delete_v_u0.HKLM_only	OK	1	0	output=[ERROR: The system was unable to find the specified registry key or value.|] afterwards HKCU=GONE HKLM=2v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.reg_delete_v_v0.HKLM_only	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=GONE HKLM=1v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.RegDeleteTreeW_by_name.HKLM_only	OK	0	kept	output=[] afterwards HKCU=GONE HKLM=GONE
+q1440.hkcr.RegDeleteTreeW_of_the_handle.HKLM_only	OK	0	kept	output=[] afterwards HKCU=GONE HKLM=0v{}
+q1440.hkcr.SHDeleteKeyW.HKLM_only	OK	0	kept	output=[] afterwards HKCU=GONE HKLM=GONE
+q1440.hkcr.RegDeleteKeyW.both.HKLM_only	OK	5	kept	output=[] afterwards HKCU=GONE HKLM=2v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.RegDeleteKeyW.monly.HKLM_only	OK	5	kept	output=[] afterwards HKCU=GONE HKLM=2v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.RegDeleteKeyExW.both.HKLM_only	OK	5	kept	output=[] afterwards HKCU=GONE HKLM=2v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.RegDeleteValueW.m0.HKLM_only	OK	0	kept	output=[] afterwards HKCU=GONE HKLM=1v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.RegDeleteValueW.v0.HKLM_only	OK	0	kept	output=[] afterwards HKCU=GONE HKLM=1v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.reg_delete_twice.HKLM_only	OK	1	0	output=[ERROR: The system was unable to find the specified registry key or value.|] afterwards HKCU=GONE HKLM=GONE
+q1440.hkcr.RegDeleteTreeW_twice.HKLM_only	OK	2	kept	output=[] afterwards HKCU=GONE HKLM=GONE
+q1440.hkcr.reg_delete.both	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=GONE HKLM=2v{ both=0v{}}
+q1440.hkcr.reg_delete.both.both	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=2v{ uonly=0v{ u=1v{}}} HKLM=2v{ both=0v{} monly=0v{ m=1v{}}}
+q1440.hkcr.reg_delete.monly.both	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=2v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=2v{ both=0v{ mb=1v{}}}
+q1440.hkcr.reg_delete.uonly.both	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=2v{ both=0v{ ub=1v{}}} HKLM=2v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.reg_delete_va.both	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=0v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=1v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.reg_delete_v_m0.both	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=2v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=1v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.reg_delete_v_u0.both	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=1v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=2v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.reg_delete_v_v0.both	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=1v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=2v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.RegDeleteTreeW_by_name.both	OK	0	kept	output=[] afterwards HKCU=GONE HKLM=2v{}
+q1440.hkcr.RegDeleteTreeW_of_the_handle.both	OK	0	kept	output=[] afterwards HKCU=0v{} HKLM=0v{}
+q1440.hkcr.SHDeleteKeyW.both	OK	0	kept	output=[] afterwards HKCU=GONE HKLM=2v{ both=0v{}}
+q1440.hkcr.RegDeleteKeyW.both.both	OK	5	kept	output=[] afterwards HKCU=2v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=2v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.RegDeleteKeyW.monly.both	OK	5	kept	output=[] afterwards HKCU=2v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=2v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.RegDeleteKeyExW.both.both	OK	5	kept	output=[] afterwards HKCU=2v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=2v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.RegDeleteValueW.m0.both	OK	0	kept	output=[] afterwards HKCU=2v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=1v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.RegDeleteValueW.v0.both	OK	0	kept	output=[] afterwards HKCU=1v{ both=0v{ ub=1v{}} uonly=0v{ u=1v{}}} HKLM=2v{ both=0v{ mb=1v{}} monly=0v{ m=1v{}}}
+q1440.hkcr.reg_delete_twice.both	OK	0	0	output=[The operation completed successfully.|] afterwards HKCU=GONE HKLM=GONE
+q1440.hkcr.RegDeleteTreeW_twice.both	OK	0	kept	output=[] afterwards HKCU=GONE HKLM=GONE
+q1440.hkcr.reg_delete.both.HKCU_subkey_refused	OK	1	0	output=[ERROR: Delete request is partially completed.|] afterwards HKCU=2v{ uonly=0v{ u=1v{}}} HKLM=2v{ both=0v{}}
+q1440.hkcr.RegDeleteTreeW_by_name.both.HKCU_subkey_refused	OK	5	kept	output=[] afterwards HKCU=2v{ uonly=0v{ u=1v{}}} HKLM=2v{}
+q1440.hkcr.RegDeleteTreeW_of_the_handle.both.HKCU_subkey_refused	OK	5	kept	output=[] afterwards HKCU=2v{ uonly=0v{ u=1v{}}} HKLM=2v{}
+q1440.hkcr.SHDeleteKeyW.both.HKCU_subkey_refused	OK	5	kept	output=[] afterwards HKCU=2v{ uonly=0v{ u=1v{}}} HKLM=2v{ both=0v{}}
+q1440.hkcr.reg_delete.both.HKLM_subkey_refused	OK	1	0	output=[ERROR: Delete request is partially completed.|] afterwards HKCU=2v{} HKLM=2v{ both=0v{} monly=0v{ m=1v{}}}
+q1440.hkcr.RegDeleteTreeW_by_name.both.HKLM_subkey_refused	OK	5	kept	output=[] afterwards HKCU=2v{ uonly=0v{ u=1v{}}} HKLM=2v{ monly=0v{ m=1v{}}}
+q1440.hkcr.RegDeleteTreeW_of_the_handle.both.HKLM_subkey_refused	OK	5	kept	output=[] afterwards HKCU=2v{ uonly=0v{ u=1v{}}} HKLM=2v{ monly=0v{ m=1v{}}}
+q1440.hkcr.SHDeleteKeyW.both.HKLM_subkey_refused	OK	0	kept	output=[] afterwards HKCU=GONE HKLM=2v{ both=0v{} monly=0v{ m=1v{}}}
+q1440.hkcr.end	INFO	-	-	starts=1
+q1440.zone.MapUrlToZone.normal	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/2 not_in_the_map=00000000/3 localhost=00000000/1 file=00000000/0
+q1440.zone.MapUrlToZone.domain_key_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/3 not_in_the_map=00000000/3 localhost=00000000/1 file=00000000/0
+q1440.zone.MapUrlToZone.Domains_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/3 not_in_the_map=00000000/3 localhost=00000000/1 file=00000000/0
+q1440.zone.MapUrlToZone.ZoneMap_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/3 not_in_the_map=00000000/3 localhost=00000000/3 file=00000000/0
+q1440.zone.MapUrlToZone.anonymous	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=8000FFFF/FFFFFFFF not_in_the_map=00000000/FFFFFFFF localhost=00000000/FFFFFFFF file=00000000/0
+q1440.zone.MapUrlToZone.write_restricted_token	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/3 not_in_the_map=00000000/3 localhost=00000000/3 file=00000000/0
+q1440.zone.MapUrlToZone.identification_level	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=8000FFFF/FFFFFFFF not_in_the_map=00000000/FFFFFFFF localhost=00000000/FFFFFFFF file=00000000/0
+q1440.zone.MapUrlToZone.Zones_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=8000FFFF/FFFFFFFF not_in_the_map=00000000/3 localhost=00000000/1 file=00000000/0
+q1440.zone.MapUrlToZone.ZoneMap_write_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/3 not_in_the_map=00000000/3 localhost=00000000/3 file=00000000/0
+q1440.zone.MapUrlToZone.low_integrity	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/3 not_in_the_map=00000000/3 localhost=00000000/3 file=00000000/0
+q1440.zone.ProcessUrlAction_1400.normal	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/0 not_in_the_map=00000000/0 localhost=00000000/0 file=00000000/0
+q1440.zone.ProcessUrlAction_1400.domain_key_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/0 not_in_the_map=00000000/0 localhost=00000000/0 file=00000000/0
+q1440.zone.ProcessUrlAction_1400.Domains_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/0 not_in_the_map=00000000/0 localhost=00000000/0 file=00000000/0
+q1440.zone.ProcessUrlAction_1400.ZoneMap_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/0 not_in_the_map=00000000/0 localhost=00000000/0 file=00000000/0
+q1440.zone.ProcessUrlAction_1400.anonymous	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=8000FFFF/3 not_in_the_map=80070057/3 localhost=80070057/3 file=80070057/3
+q1440.zone.ProcessUrlAction_1400.write_restricted_token	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/0 not_in_the_map=00000000/0 localhost=00000000/0 file=00000000/0
+q1440.zone.ProcessUrlAction_1400.identification_level	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=8000FFFF/3 not_in_the_map=80070057/3 localhost=80070057/3 file=80070057/3
+q1440.zone.ProcessUrlAction_1400.Zones_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=8000FFFF/3 not_in_the_map=80070057/3 localhost=80070057/3 file=80070057/3
+q1440.zone.ProcessUrlAction_1400.ZoneMap_write_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/0 not_in_the_map=00000000/0 localhost=00000000/0 file=00000000/0
+q1440.zone.ProcessUrlAction_1400.low_integrity	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/0 not_in_the_map=00000000/0 localhost=00000000/0 file=00000000/0
+q1440.zone.GetSecurityId.normal	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/size 26 [http:zone1440c.example] zone 2 not_in_the_map=00000000/size 26 [http:other1440.example] zone 3 localhost=00000000/size 18 [http:localhost] zone 1 file=00000000/size 9 [file:] zone 0
+q1440.zone.GetSecurityId.domain_key_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/size 26 [http:zone1440c.example] zone 3 not_in_the_map=00000000/size 26 [http:other1440.example] zone 3 localhost=00000000/size 18 [http:localhost] zone 1 file=00000000/size 9 [file:] zone 0
+q1440.zone.GetSecurityId.Domains_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/size 26 [http:zone1440c.example] zone 3 not_in_the_map=00000000/size 26 [http:other1440.example] zone 3 localhost=00000000/size 18 [http:localhost] zone 1 file=00000000/size 9 [file:] zone 0
+q1440.zone.GetSecurityId.ZoneMap_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/size 26 [http:zone1440c.example] zone 3 not_in_the_map=00000000/size 26 [http:other1440.example] zone 3 localhost=00000000/size 18 [http:localhost] zone 3 file=00000000/size 9 [file:] zone 0
+q1440.zone.GetSecurityId.anonymous	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=80070057/size 200 [] zone 0 not_in_the_map=80070057/size 200 [] zone 0 localhost=80070057/size 200 [] zone 0 file=8000FFFF/size 200 [] zone 0
+q1440.zone.GetSecurityId.write_restricted_token	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/size 26 [http:zone1440c.example] zone 3 not_in_the_map=00000000/size 26 [http:other1440.example] zone 3 localhost=00000000/size 18 [http:localhost] zone 3 file=00000000/size 9 [file:] zone 0
+q1440.zone.GetSecurityId.identification_level	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=80070057/size 200 [] zone 0 not_in_the_map=80070057/size 200 [] zone 0 localhost=80070057/size 200 [] zone 0 file=8000FFFF/size 200 [] zone 0
+q1440.zone.GetSecurityId.Zones_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=8000FFFF/size 200 [] zone 0 not_in_the_map=00000000/size 26 [http:other1440.example] zone 3 localhost=00000000/size 18 [http:localhost] zone 1 file=00000000/size 9 [file:] zone 0
+q1440.zone.GetSecurityId.ZoneMap_write_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/size 26 [http:zone1440c.example] zone 3 not_in_the_map=00000000/size 26 [http:other1440.example] zone 3 localhost=00000000/size 18 [http:localhost] zone 3 file=00000000/size 9 [file:] zone 0
+q1440.zone.GetSecurityId.low_integrity	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/size 26 [http:zone1440c.example] zone 3 not_in_the_map=00000000/size 26 [http:other1440.example] zone 3 localhost=00000000/size 18 [http:localhost] zone 3 file=00000000/size 9 [file:] zone 0
+q1440.zone.MapUrlToZoneEx2.normal	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/2 mapped=NULL flags=80000000 not_in_the_map=00000000/3 mapped=NULL flags=80000000 localhost=00000000/1 mapped=NULL flags=80000000 file=00000000/0 mapped=NULL flags=80000000
+q1440.zone.MapUrlToZoneEx2.domain_key_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/3 mapped=NULL flags=80000000 not_in_the_map=00000000/3 mapped=NULL flags=80000000 localhost=00000000/1 mapped=NULL flags=80000000 file=00000000/0 mapped=NULL flags=80000000
+q1440.zone.MapUrlToZoneEx2.Domains_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/3 mapped=NULL flags=80000000 not_in_the_map=00000000/3 mapped=NULL flags=80000000 localhost=00000000/1 mapped=NULL flags=80000000 file=00000000/0 mapped=NULL flags=80000000
+q1440.zone.MapUrlToZoneEx2.ZoneMap_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/3 mapped=NULL flags=80000000 not_in_the_map=00000000/3 mapped=NULL flags=80000000 localhost=00000000/3 mapped=NULL flags=80000000 file=00000000/0 mapped=NULL flags=80000000
+q1440.zone.MapUrlToZoneEx2.anonymous	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=8000FFFF/FFFFFFFF mapped=NULL flags=0 not_in_the_map=00000000/FFFFFFFF mapped=NULL flags=0 localhost=00000000/FFFFFFFF mapped=NULL flags=0 file=00000000/0 mapped=NULL flags=80000000
+q1440.zone.MapUrlToZoneEx2.write_restricted_token	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/3 mapped=NULL flags=80000000 not_in_the_map=00000000/3 mapped=NULL flags=80000000 localhost=00000000/3 mapped=NULL flags=80000000 file=00000000/0 mapped=NULL flags=80000000
+q1440.zone.MapUrlToZoneEx2.identification_level	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=8000FFFF/FFFFFFFF mapped=NULL flags=0 not_in_the_map=00000000/FFFFFFFF mapped=NULL flags=0 localhost=00000000/FFFFFFFF mapped=NULL flags=0 file=00000000/0 mapped=NULL flags=80000000
+q1440.zone.MapUrlToZoneEx2.Zones_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=8000FFFF/FFFFFFFF mapped=NULL flags=0 not_in_the_map=00000000/3 mapped=NULL flags=80000000 localhost=00000000/1 mapped=NULL flags=80000000 file=00000000/0 mapped=NULL flags=80000000
+q1440.zone.MapUrlToZoneEx2.ZoneMap_write_denied	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/3 mapped=NULL flags=80000000 not_in_the_map=00000000/3 mapped=NULL flags=80000000 localhost=00000000/3 mapped=NULL flags=80000000 file=00000000/0 mapped=NULL flags=80000000
+q1440.zone.MapUrlToZoneEx2.low_integrity	OK	0x00000000	-	(create) state=1 deny=0 in_the_map=00000000/3 mapped=NULL flags=80000000 not_in_the_map=00000000/3 mapped=NULL flags=80000000 localhost=00000000/3 mapped=NULL flags=80000000 file=00000000/0 mapped=NULL flags=80000000
+q1440.zone.change.written_by_this_process	OK	0x00000000	-	change=00000000 before=3 at_once=3 new_manager=3 after_1.2_s=3/3
+q1440.zone.change.written_by_reg_exe	OK	0x00000000	-	change=00000000 before=3 at_once=3 new_manager=3 after_1.2_s=3/3
+q1440.zone.change.SetZoneMapping	OK	0x00000000	-	change=80070005 before=3 at_once=3 new_manager=3 after_1.2_s=3/3
+q1440.zone.change.value_changed_by_reg_exe	OK	0x00000000	-	change=00000000 before=2 at_once=2 new_manager=2 after_1.2_s=2/2
+q1440.zone.change.removed_by_reg_exe	OK	0x00000000	-	change=00000000 before=2 at_once=2 new_manager=2 after_1.2_s=2/2
+q1440.zone.end	INFO	-	-	starts=46
+q1440.refused.token.not_restricted.object_Everyone	OK	0	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=0; read set delete create_or_append WRITE_DAC maximum: key 0 0 0 0 0 0; file 0 0 0 0 0 0
+q1440.refused.token.not_restricted.object_Everyone_and_WR	OK	0	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=0; read set delete create_or_append WRITE_DAC maximum: key 0 0 0 0 0 0; file 0 0 0 0 0 0
+q1440.refused.token.not_restricted.object_WR_only	OK	0	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=0; read set delete create_or_append WRITE_DAC maximum: key 5 5 5 5 0 0; file 5 5 5 5 5 5
+q1440.refused.token.not_restricted.object_Administrators	OK	0	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=0; read set delete create_or_append WRITE_DAC maximum: key 0 0 0 0 0 0; file 0 0 0 0 0 0
+q1440.refused.token.not_restricted.object_Everyone_read_WR_all	OK	0	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=0; read set delete create_or_append WRITE_DAC maximum: key 0 5 5 5 0 0; file 0 5 0 5 0 0
+q1440.refused.token.write_restricted.no_SID.object_Everyone	OK	0	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 5 5 5 0 0; file 0 5 0 5 0 0
+q1440.refused.token.write_restricted.no_SID.object_Everyone_and_WR	OK	0	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 5 5 5 0 0; file 0 5 0 5 0 0
+q1440.refused.token.write_restricted.no_SID.object_WR_only	OK	0	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 5 5 5 5 0 0; file 5 5 5 5 5 5
+q1440.refused.token.write_restricted.no_SID.object_Administrators	OK	0	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 5 5 5 0 0; file 0 5 0 5 0 0
+q1440.refused.token.write_restricted.no_SID.object_Everyone_read_WR_all	OK	0	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 5 5 5 0 0; file 0 5 0 5 0 0
+q1440.refused.token.write_restricted.WR.object_Everyone	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 5 5 5 5 0; file 0 5 0 5 5 0
+q1440.refused.token.write_restricted.WR.object_Everyone_and_WR	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 0 0 0 0 0; file 0 0 0 0 0 0
+q1440.refused.token.write_restricted.WR.object_WR_only	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 5 5 5 5 5 5; file 5 5 5 5 5 5
+q1440.refused.token.write_restricted.WR.object_Administrators	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 5 5 5 5 0; file 0 5 0 5 5 0
+q1440.refused.token.write_restricted.WR.object_Everyone_read_WR_all	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 5 5 5 5 0; file 0 5 0 5 5 0
+q1440.refused.token.write_restricted.Everyone.object_Everyone	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 0 0 0 0 0; file 0 0 0 0 0 0
+q1440.refused.token.write_restricted.Everyone.object_Everyone_and_WR	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 0 0 0 0 0; file 0 0 0 0 0 0
+q1440.refused.token.write_restricted.Everyone.object_WR_only	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 5 5 5 5 5 5; file 5 5 5 5 5 5
+q1440.refused.token.write_restricted.Everyone.object_Administrators	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 5 5 5 5 0; file 0 5 0 5 5 0
+q1440.refused.token.write_restricted.Everyone.object_Everyone_read_WR_all	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 5 5 5 5 0; file 0 5 0 5 5 0
+q1440.refused.token.restricted.no_SID.object_Everyone	OK	0	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=0; read set delete create_or_append WRITE_DAC maximum: key 0 0 0 0 0 0; file 0 0 0 0 0 0
+q1440.refused.token.restricted.no_SID.object_Everyone_and_WR	OK	0	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=0; read set delete create_or_append WRITE_DAC maximum: key 0 0 0 0 0 0; file 0 0 0 0 0 0
+q1440.refused.token.restricted.no_SID.object_WR_only	OK	0	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=0; read set delete create_or_append WRITE_DAC maximum: key 5 5 5 5 0 0; file 5 5 5 5 5 5
+q1440.refused.token.restricted.no_SID.object_Administrators	OK	0	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=0; read set delete create_or_append WRITE_DAC maximum: key 0 0 0 0 0 0; file 0 0 0 0 0 0
+q1440.refused.token.restricted.no_SID.object_Everyone_read_WR_all	OK	0	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=0; read set delete create_or_append WRITE_DAC maximum: key 0 5 5 5 0 0; file 0 5 0 5 0 0
+q1440.refused.token.restricted.Everyone.object_Everyone	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 0 0 0 0 0; file 0 0 0 0 0 0
+q1440.refused.token.restricted.Everyone.object_Everyone_and_WR	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 0 0 0 0 0; file 0 0 0 0 0 0
+q1440.refused.token.restricted.Everyone.object_WR_only	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 5 5 5 5 5 5; file 5 5 5 5 5 5
+q1440.refused.token.restricted.Everyone.object_Administrators	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 5 5 5 5 5 5; file 5 5 5 5 5 5
+q1440.refused.token.restricted.Everyone.object_Everyone_read_WR_all	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 5 5 5 5 0; file 0 5 5 5 5 0
+q1440.refused.token.write_restricted.Everyone_and_WR.object_Everyone	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 0 0 0 0 0; file 0 0 0 0 0 0
+q1440.refused.token.write_restricted.Everyone_and_WR.object_Everyone_and_WR	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 0 0 0 0 0; file 0 0 0 0 0 0
+q1440.refused.token.write_restricted.Everyone_and_WR.object_WR_only	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 5 5 5 5 5 5; file 5 5 5 5 5 5
+q1440.refused.token.write_restricted.Everyone_and_WR.object_Administrators	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 5 5 5 5 0; file 0 5 0 5 5 0
+q1440.refused.token.write_restricted.Everyone_and_WR.object_Everyone_read_WR_all	OK	1	kept	(IsTokenRestricted) CreateRestrictedToken=0 TokenHasRestrictions=1; read set delete create_or_append WRITE_DAC maximum: key 0 5 5 5 5 0; file 0 5 0 5 5 0
+q1440.refused.CertEnumPhysicalStore.CurrentUser_My.normal	OK	1	0	deny=0 stores=1 .Default:SystemRegi:1
+q1440.refused.CertEnumPhysicalStore.CurrentUser_Root.normal	OK	1	2	deny=0 stores=3 .Default:SystemRegi:1 .LocalMachine:System:0 .SmartCard:SystemRegi:0
+q1440.refused.CertEnumPhysicalStore.CurrentUser_unknown.normal	OK	1	0	deny=0 stores=3 .Default:SystemRegi:1 .GroupPolicy:System:0 .LocalMachine:System:0
+q1440.refused.CertEnumPhysicalStore.LocalMachine_My.normal	OK	1	0	deny=0 stores=1 .Default:SystemRegi:1
+q1440.refused.CertEnumPhysicalStore.CurrentUser_My.key_denied	OK	0	5	deny=0 stores=0
+q1440.refused.CertEnumPhysicalStore.CurrentUser_Root.key_denied	OK	0	5	deny=0 stores=0
+q1440.refused.CertEnumPhysicalStore.CurrentUser_My.identification_level	OK	0	5	deny=0 stores=0
+q1440.refused.CertEnumPhysicalStore.CurrentUser_Root.identification_level	OK	0	5	deny=0 stores=0
+q1440.refused.CertEnumPhysicalStore.CurrentUser_unknown.identification_level	OK	0	5	deny=0 stores=0
+q1440.refused.CertEnumPhysicalStore.LocalMachine_My.identification_level	OK	0	5	deny=0 stores=0
+q1440.refused.CertEnumPhysicalStore.CurrentUser_My.anonymous	OK	0	5	deny=0 stores=0
+q1440.refused.CertEnumPhysicalStore.CurrentUser_Root.anonymous	OK	0	5	deny=0 stores=0
+q1440.refused.CertEnumPhysicalStore.CurrentUser_unknown.anonymous	OK	0	5	deny=0 stores=0
+q1440.refused.CertEnumPhysicalStore.LocalMachine_My.anonymous	OK	0	5	deny=0 stores=0
+q1440.refused.ICatInformation.EnumClassesOfCategories.normal	OK	0x00000000	-	enumerator=1 some=1 last_Next=00000001
+q1440.refused.ICatInformation.EnumClassesOfCategories_unknown.normal	OK	0x00000000	-	enumerator=1 some=0 last_Next=00000001
+q1440.refused.ICatInformation.IsClassOfCategories.normal	OK	0x00000001	-	enumerator=0 some=0 last_Next=7FFFFFFF
+q1440.refused.ICatInformation.EnumClassesOfCategories.identification_level	OK	0x80070005	-	enumerator=0 some=0 last_Next=7FFFFFFF
+q1440.refused.ICatInformation.EnumClassesOfCategories_unknown.identification_level	OK	0x80070005	-	enumerator=0 some=0 last_Next=7FFFFFFF
+q1440.refused.ICatInformation.IsClassOfCategories.identification_level	OK	0x00000001	-	enumerator=0 some=0 last_Next=7FFFFFFF
+q1440.refused.ICatInformation.EnumClassesOfCategories.anonymous	OK	0x80070005	-	enumerator=0 some=0 last_Next=7FFFFFFF
+q1440.refused.ICatInformation.EnumClassesOfCategories_unknown.anonymous	OK	0x80070005	-	enumerator=0 some=0 last_Next=7FFFFFFF
+q1440.refused.ICatInformation.IsClassOfCategories.anonymous	OK	0x00000001	-	enumerator=0 some=0 last_Next=7FFFFFFF
+q1440.refused.GetPackagesByPackageFamily.SecHealthUI.normal	OK	122	0	count=1 length=59
+q1440.refused.GetPackagesByPackageFamily.unknown.normal	OK	0	kept	count=0 length=0
+q1440.refused.GetPackagesByPackageFamily.malformed.normal	OK	87	0	count=0 length=0
+q1440.refused.GetPackagesByPackageFamily.SecHealthUI.identification_level	OK	127	1346	count=0 length=0
+q1440.refused.GetPackagesByPackageFamily.unknown.identification_level	OK	127	1346	count=0 length=0
+q1440.refused.GetPackagesByPackageFamily.malformed.identification_level	OK	127	1346	count=0 length=0
+q1440.refused.GetPackagesByPackageFamily.SecHealthUI.anonymous	OK	127	15105	count=0 length=0
+q1440.refused.GetPackagesByPackageFamily.unknown.anonymous	OK	127	15105	count=0 length=0
+q1440.refused.GetPackagesByPackageFamily.malformed.anonymous	OK	127	15105	count=0 length=0
+q1440.refused.end	INFO	-	-	starts=33

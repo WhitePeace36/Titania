@@ -1,0 +1,471 @@
+#oracle v2 suite=q1440pairs3 ptr=4 groups=4
+q1440.p4.a.run	OK	0xC000070A	-	lines=0
+q1440.p4.end	INFO	-	-	starts=1
+q1440.p5.a.[par:created	OK	-	-	GetPriorityClass=80 PPC=0:0,3 base=0:14745600 aff=f gam=f/f boost=0 nt=0:0 hem=0:5 dep=0:0 io=0:1 page=0:2 gpi.mem=1:2 gpi.pt=1/1812:0,0 ws=32000,159000,a quota=0:32000,159000 mit0=1 mit15=100 mit18=1 bot=0:0 hc=0
+q1440.p5.a.line	OK	-	-	foreign0: setprio 1/-1 get 1/-1 aff 3/-1 desc 268435456/-1 ctx 1/-1 times 1/-1 susp 1/-1 2/-1
+q1440.p5.a.line#2	OK	-	-	foreign1: setprio 1/-1 get 1/-1 aff 2/-1 desc 268435456/-1 ctx 1/-1 times 1/-1 susp 1/-1 2/-1
+q1440.p5.a.[child:self	OK	-	-	GetPriorityClass=8000 PPC=0:0,6 base=0:916892194 aff=3 gam=3/f boost=1 nt=0:1 hem=0:5 dep=0:d io=0:1 page=0:2 gpi.mem=1:2 gpi.pt=1/126:1,1 ws=100000,800000,a quota=0:100000,800000 shut=280,0 mit0=3 mit15=100 mit18=1 bot=0:0 hc=0
+q1440.p5.a.[child:real	OK	-	-	GetPriorityClass=8000 PPC=0:0,6 base=0:916892194 aff=3 gam=3/f boost=1 nt=0:1 hem=0:5 dep=0:d io=0:1 page=0:2 gpi.mem=1:2 gpi.pt=1/87:1,1 ws=100000,800000,a quota=0:100000,800000 mit0=3 mit15=100 mit18=1 bot=0:0 hc=0
+q1440.p5.a.line#3	OK	-	-	child main thread prio 1 errmode 4
+q1440.p5.a.line#4	OK	-	-	desc par
+q1440.p5.a.[child:set 	OK	-	-	GetPriorityClass=40 PPC=0:0,1 base=0:1973518394 aff=4 gam=4/f boost=0 nt=0:0 hem=0:4 dep=0:d io=0:1 page=0:1 gpi.mem=1:1 gpi.pt=1/87:1,1 ws=200000,900000,a quota=0:200000,900000 shut=111,0 mit0=3 mit15=100 mit18=1 bot=0:0 hc=0
+q1440.p5.a.line#5	OK	-	-	wait 0
+q1440.p5.a.[par:after 	OK	-	-	GetPriorityClass=40 PPC=0:0,1 base=0:24576 aff=4 gam=4/f boost=0 nt=0:0 hem=0:4 dep=0:d io=0:1 page=0:1 gpi.mem=1:1 gpi.pt=1/57005:1,1 ws=200000,900000,a quota=0:200000,900000 mit0=3 mit15=100 mit18=1 bot=0:0 hc=0
+q1440.p5.a.line#6	OK	-	-	par: foreign running: get -1/-1 aff 0/87 desc ch
+q1440.p5.a.[par:dead  	OK	-	-	GetPriorityClass=40 PPC=0:0,1 base=0:1843846902 aff=4 gam=4/f boost=0 nt=0:0 hem=0:4 dep=0:d io=0:1 page=0:1 gpi.mem=1:1 gpi.pt=1/57005:0,0 ws=200000,900000,a quota=0:200000,900000 mit0=3 mit15=100 mit18=1 bot=0:0 hc=0
+q1440.p5.a.run	OK	0x00000000	-	lines=12
+q1440.p5.end	INFO	-	-	starts=1
+q1440.p6.a.line	OK	-	-	ok   pagesize 1000 1000
+q1440.p6.a.line#2	OK	-	-	ok   gran 10000 10000
+q1440.p6.a.line#3	OK	-	-	ok   minapp 10000 10000
+q1440.p6.a.line#4	OK	-	-	DIFF maxapp fffffffffffeffff 7ffeffff
+q1440.p6.a.line#5	OK	-	-	ok   aff f f
+q1440.p6.a.line#6	OK	-	-	ok   ncpu 4 4
+q1440.p6.a.line#7	OK	-	-	ok   ncpu peb 4 4
+q1440.p6.a.line#8	OK	-	-	ok   ncpu kusd 4 4
+q1440.p6.a.line#9	OK	-	-	DIFF arch 9 0
+q1440.p6.a.line#10	OK	-	-	ok   level 19 19
+q1440.p6.a.line#11	OK	-	-	ok   rev 101 101
+q1440.p6.a.line#12	OK	-	-	ok   phys total nt 3ffabf 3ffabf
+q1440.p6.a.line#13	OK	-	-	ok   phys total perf 3ffabf 3ffabf
+q1440.p6.a.line#14	OK	-	-	ok   phys kusd 3ffabf 3ffabf
+q1440.p6.a.line#15	OK	-	-	ok   avail ~ 34a 34a
+q1440.p6.a.line#16	OK	-	-	ok   commit lim 4b7abf 4b7abf
+q1440.p6.a.line#17	OK	-	-	ok   installed>=total 1 1
+q1440.p6.a.line#18	OK	-	-	ok   build rtl/peb 65f4 65f4
+q1440.p6.a.line#19	OK	-	-	ok   build kusd 65f4 65f4
+q1440.p6.a.line#20	OK	-	-	ok   major a a
+q1440.p6.a.line#21	OK	-	-	ok   prodtype 3 3
+q1440.p6.a.line#22	OK	-	-	ok   suite 190 190
+q1440.p6.a.line#23	OK	-	-	ok   product 8 8
+q1440.p6.a.line#24	OK	-	-	     GetVersion 23f00206 ex 6.2.9200
+q1440.p6.a.line#25	OK	-	-	ok   build reg 65f4 65f4
+q1440.p6.a.line#26	OK	-	-	     UBR 34034
+q1440.p6.a.line#27	OK	-	-	ok   tick be1 be1
+q1440.p6.a.line#28	OK	-	-	ok   qpf 989680 989680
+q1440.p6.a.line#29	OK	-	-	ok   timeinc 2625a 2625a
+q1440.p6.a.line#30	OK	-	-	ok   ws 6 6
+q1440.p6.a.line#31	OK	-	-	ok   pagefile 5a 5a
+q1440.p6.a.line#32	OK	-	-	ok   io readops 0 0
+q1440.p6.a.line#33	OK	-	-	ok   io readbytes 0 0
+q1440.p6.a.line#34	OK	-	-	ok   io other ab ab
+q1440.p6.a.line#35	OK	-	-	ok   ptime create 1dd934366edad03 1dd934366edad03
+q1440.p6.a.line#36	OK	-	-	ok   spi create 1dd934366edad03 1dd934366edad03
+q1440.p6.a.line#37	OK	-	-	ok   spi handles 66 66
+q1440.p6.a.line#38	OK	-	-	DIFF spi basepri 6 8
+q1440.p6.a.line#39	OK	-	-	ok   th threads 4 4
+q1440.p6.a.line#40	OK	-	-	ok   th parent 1868 1868
+q1440.p6.a.line#41	OK	-	-	DIFF th pri 6 8
+q1440.p6.a.line#42	OK	-	-	ok   pbi peb d96000 d96000
+q1440.p6.a.line#43	OK	-	-	ok   pbi pid 4dc 4dc
+q1440.p6.a.line#44	OK	-	-	ok   session peb 2 2
+q1440.p6.a.line#45	OK	-	-	ok   session active 2 2
+q1440.p6.a.line#46	OK	-	-	ok   image peb C:\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe | C:\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe
+q1440.p6.a.line#47	OK	-	-	ok   cmdline ptr 129b300 129b300
+q1440.p6.a.line#48	OK	-	-	ok   cmdline
+q1440.p6.a.line#49	OK	-	-	     cwd C:\windows | peb C:\windows\
+q1440.p6.a.line#50	OK	-	-	     qfpin C:\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe; native \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe; gpifn \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe; nt27 \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe; nt43 C:\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe; mapped \Device\HarddiskVolume3\Users\RUNNER~1\AppData\Local\Temp\q1440_6180_193421\p6.exe
+q1440.p6.a.line#51	OK	-	-	DIFF heaps 3 1
+q1440.p6.a.line#52	OK	-	-	ok   heap0 1290000 1290000
+q1440.p6.a.line#53	OK	-	-	DIFF acp peb 4e4 0
+q1440.p6.a.line#54	OK	-	-	ok   lcid thr 409 409
+q1440.p6.a.line#55	OK	-	-	ok   uilang 409 409
+q1440.p6.a.line#56	OK	-	-	ok   userlcid 409 409
+q1440.p6.a.line#57	OK	-	-	ok   syslcid 409 409
+q1440.p6.a.line#58	OK	-	-	ok   localename 409 409
+q1440.p6.a.line#59	OK	-	-	ok   f attr 22 22
+q1440.p6.a.line#60	OK	-	-	ok   f create 1d0000012345678 1d0000012345678
+q1440.p6.a.line#61	OK	-	-	ok   f write 1d0000012345678 1d0000012345678
+q1440.p6.a.line#62	OK	-	-	ok   f write=set 1d0000012345678 1d0000012345678
+q1440.p6.a.line#63	OK	-	-	ok   f create=set 1d0000012345678 1d0000012345678
+q1440.p6.a.line#64	OK	-	-	ok   f nt write 1d0000012345678 1d0000012345678
+q1440.p6.a.line#65	OK	-	-	ok   f nt change 1dd934366f21ffd 1dd934366f21ffd
+q1440.p6.a.line#66	OK	-	-	ok   f nt access 1d0000012345678 1d0000012345678
+q1440.p6.a.line#67	OK	-	-	ok   f links 1 1
+q1440.p6.a.line#68	OK	-	-	ok   f id 4000000009362 4000000009362
+q1440.p6.a.line#69	OK	-	-	ok   f volserial 7091f5dd 7091f5dd
+q1440.p6.a.line#70	OK	-	-	ok   f volid lo 7091f5dd 7091f5dd
+q1440.p6.a.line#71	OK	-	-	ok   vol byhandle 7091f5dd 7091f5dd
+q1440.p6.a.line#72	OK	-	-	ok   volflags 3e72eff 3e72eff
+q1440.p6.a.line#73	OK	-	-	ok   vol nt 7091f5dd 7091f5dd
+q1440.p6.a.line#74	OK	-	-	ok   volflags nt 3e72eff 3e72eff
+q1440.p6.a.line#75	OK	-	-	ok   find attr 22 22
+q1440.p6.a.line#76	OK	-	-	ok   find write 1d0000012345678 1d0000012345678
+q1440.p6.a.line#77	OK	-	-	ok   find create 1d0000012345678 1d0000012345678
+q1440.p6.a.line#78	OK	-	-	ok   find size 3 3
+q1440.p6.a.line#79	OK	-	-	     short find ZZPAIR~1.TXT gspn C:\windows\ZZPAIR~1.TXT nt21 0 ZZPAIR~1.TXT
+q1440.p6.a.line#80	OK	-	-	ok   gfaex attr 22 22
+q1440.p6.a.line#81	OK	-	-	ok   gfaex write 1d0000012345678 1d0000012345678
+q1440.p6.a.line#82	OK	-	-	ok   dir attr 22 22
+q1440.p6.a.line#83	OK	-	-	ok   dir write 1d0000012345678 1d0000012345678
+q1440.p6.a.line#84	OK	-	-	ok   dir id 4000000009362 4000000009362
+q1440.p6.a.line#85	OK	-	-	ok   dir change 1dd934366f21ffd 1dd934366f21ffd
+q1440.p6.a.line#86	OK	-	-	ok   dir ea 0 0
+q1440.p6.a.line#87	OK	-	-	ok   dir hit 1 1
+q1440.p6.a.line#88	OK	-	-	     final \\?\C:\Windows\zz pair test.txt; nt \Device\HarddiskVolume3\Windows\zz pair test.txt; obj \Device\HarddiskVolume3\Windows\zz pair test.txt; fni \Windows\zz pair test.txt
+q1440.p6.a.line#89	OK	-	-	ok   hflags 0 0
+q1440.p6.a.line#90	OK	-	-	ok   hflags set 3 3
+q1440.p6.a.line#91	OK	-	-	ok   disk total 2578b 2578b
+q1440.p6.a.line#92	OK	-	-	     elev type 1 elev 1 il 3000 admin 1
+q1440.p6.a.line#93	OK	-	-	ok   cores 2 2
+q1440.p6.a.line#94	OK	-	-	ok   caches 7 7
+q1440.p6.a.line#95	OK	-	-	ok   pkgs 1 1
+q1440.p6.a.line#96	OK	-	-	ok   lp bits 4 4
+q1440.p6.a.line#97	OK	-	-	ok   cpusets 4 4
+q1440.p6.a.line#98	OK	-	-	ok   active procs 4 4
+q1440.p6.a.line#99	OK	-	-	ok   env ncpu 4 4
+q1440.p6.a.line#100	OK	-	-	ok   dm w 400 400
+q1440.p6.a.line#101	OK	-	-	ok   dm hz 40 40
+q1440.p6.a.line#102	OK	-	-	ok   dm scr 400 400
+q1440.p6.a.line#103	OK	-	-	ok   hz dc 40 40
+q1440.p6.a.line#104	OK	-	-	ok   desk dc 400 400
+q1440.p6.a.line#105	OK	-	-	ok   bpp 20 20
+q1440.p6.a.line#106	OK	-	-	ok   workarea 2d0 2d0
+q1440.p6.a.line#107	OK	-	-	ok   ncm h fffffffffffffff4 fffffffffffffff4
+q1440.p6.a.line#108	OK	-	-	ok   ncm cap 16 16
+q1440.p6.a.line#109	OK	-	-	ok   ncm menu 13 13
+q1440.p6.a.line#110	OK	-	-	ok   ncm vs 11 11
+q1440.p6.a.line#111	OK	-	-	ok   dpi 60 60
+q1440.p6.a.line#112	OK	-	-	ok   su flags 100 100
+q1440.p6.a.run	OK	0x00000000	-	lines=112
+q1440.p6.end	INFO	-	-	starts=1
+q1440.p7.a.ok   StringToAddress(1.2.3.4,2)	OK	-	-	A 0/0 l16 p0 | W 0/0 l16 p0
+q1440.p7.a.ok   InetPton(1.2.3.4,2)	OK	-	-	A 1/-1 | W 1/-1
+q1440.p7.a.ok   StringToAddress(1.2.3.4,23)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.DIFF InetPton(1.2.3.4,23)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(1.2.3.4,99)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.ok   InetPton(1.2.3.4,99)	OK	-	-	A -1/10047 | W -1/10047
+q1440.p7.a.ok   StringToAddress(::1,2)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.DIFF InetPton(::1,2)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(::1,23)	OK	-	-	A 0/0 l28 p0 | W 0/0 l28 p0
+q1440.p7.a.ok   InetPton(::1,23)	OK	-	-	A 1/-1 | W 1/-1
+q1440.p7.a.ok   StringToAddress(::1,99)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.ok   StringToAddress(1.2.3.4:80,2)	OK	-	-	A 0/0 l16 p20480 | W 0/0 l16 p20480
+q1440.p7.a.DIFF InetPton(1.2.3.4:80,2)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(1.2.3.4:80,23)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.DIFF InetPton(1.2.3.4:80,23)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(1.2.3.4:80,99)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.ok   StringToAddress([::1]:80,2)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.DIFF InetPton([::1]:80,2)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress([::1]:80,23)	OK	-	-	A 0/0 l28 p20480 | W 0/0 l28 p20480
+q1440.p7.a.DIFF InetPton([::1]:80,23)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress([::1]:80,99)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.ok   StringToAddress(,2)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.DIFF InetPton(,2)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(,23)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.DIFF InetPton(,23)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(,99)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.ok   StringToAddress(x,2)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.DIFF InetPton(x,2)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(x,23)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.DIFF InetPton(x,23)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(x,99)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.ok   StringToAddress(1.2.3,2)	OK	-	-	A 0/0 l16 p0 | W 0/0 l16 p0
+q1440.p7.a.DIFF InetPton(1.2.3,2)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(1.2.3,23)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.DIFF InetPton(1.2.3,23)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(1.2.3,99)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.ok   StringToAddress(256.1.1.1,2)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.DIFF InetPton(256.1.1.1,2)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(256.1.1.1,23)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.DIFF InetPton(256.1.1.1,23)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(256.1.1.1,99)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.ok   StringToAddress(1.2.3.4 ,2)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.DIFF InetPton(1.2.3.4 ,2)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(1.2.3.4 ,23)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.DIFF InetPton(1.2.3.4 ,23)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(1.2.3.4 ,99)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.ok   StringToAddress(fe80::1%3,2)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.DIFF InetPton(fe80::1%3,2)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(fe80::1%3,23)	OK	-	-	A 0/0 l28 p0 | W 0/0 l28 p0
+q1440.p7.a.DIFF InetPton(fe80::1%3,23)	OK	-	-	A 0/-1 | W 0/10022
+q1440.p7.a.ok   StringToAddress(fe80::1%3,99)	OK	-	-	A -1/10022 l128 p0 | W -1/10022 l128 p0
+q1440.p7.a.ok   AddressToString(0)	OK	-	-	A -1/10014 n11 | W -1/10014 n11
+q1440.p7.a.ok   InetNtop(0)	OK	-	-	A 0/10022 | W 0/10022
+q1440.p7.a.ok   AddressToString(1)	OK	-	-	A -1/10014 n11 | W -1/10014 n11
+q1440.p7.a.ok   InetNtop(1)	OK	-	-	A 0/10022 | W 0/10022
+q1440.p7.a.ok   AddressToString(10)	OK	-	-	A -1/10014 n11 | W -1/10014 n11
+q1440.p7.a.ok   InetNtop(10)	OK	-	-	A 1/-1 | W 1/-1
+q1440.p7.a.ok   AddressToString(11)	OK	-	-	A 0/0 n11 | W 0/0 n11
+q1440.p7.a.ok   InetNtop(11)	OK	-	-	A 1/-1 | W 1/-1
+q1440.p7.a.ok   AddressToString(300)	OK	-	-	A 0/0 n11 | W 0/0 n11
+q1440.p7.a.ok   InetNtop(300)	OK	-	-	A 1/-1 | W 1/-1
+q1440.p7.a.DIFF getnameinfo(host 0)	OK	-	-	A 0/0 | W 10014/10014
+q1440.p7.a.ok   getnameinfo(serv 0)	OK	-	-	A 0/0 | W 0/0
+q1440.p7.a.ok   gethostname(0)	OK	-	-	A -1/10014 | W -1/10014
+q1440.p7.a.DIFF getnameinfo(host 1)	OK	-	-	A 122/122 | W 10014/10014
+q1440.p7.a.ok   getnameinfo(serv 1)	OK	-	-	A 122/122 | W 122/122
+q1440.p7.a.ok   gethostname(1)	OK	-	-	A -1/10014 | W -1/10014
+q1440.p7.a.DIFF getnameinfo(host 3)	OK	-	-	A 122/122 | W 10014/10014
+q1440.p7.a.ok   getnameinfo(serv 3)	OK	-	-	A 0/0 | W 0/0
+q1440.p7.a.ok   gethostname(3)	OK	-	-	A -1/10014 | W -1/10014
+q1440.p7.a.DIFF getnameinfo(host 4)	OK	-	-	A 122/122 | W 10014/10014
+q1440.p7.a.ok   getnameinfo(serv 4)	OK	-	-	A 0/0 | W 0/0
+q1440.p7.a.ok   gethostname(4)	OK	-	-	A -1/10014 | W -1/10014
+q1440.p7.a.ok   getnameinfo(host 300)	OK	-	-	A 0/0 | W 0/0
+q1440.p7.a.ok   getnameinfo(serv 300)	OK	-	-	A 0/0 | W 0/0
+q1440.p7.a.ok   gethostname(300)	OK	-	-	A 0/0 | W 0/0
+q1440.p7.a.ok   getaddrinfo(localhost,80)	OK	-	-	A 0/0 c2 p20480 | W 0/0 c2 p20480
+q1440.p7.a.ok   getaddrinfo(localhost,http)	OK	-	-	A 0/0 c2 p20480 | W 0/0 c2 p20480
+q1440.p7.a.ok   getaddrinfo(localhost,nono)	OK	-	-	A 10109/10109 c0 p0 | W 10109/10109 c0 p0
+q1440.p7.a.ok   getaddrinfo(localhost,99999)	OK	-	-	A 0/0 c2 p40838 | W 0/0 c2 p40838
+q1440.p7.a.ok   getaddrinfo(localhost,)	OK	-	-	A 0/0 c2 p0 | W 0/0 c2 p0
+q1440.p7.a.ok   getaddrinfo(localhost,NULL)	OK	-	-	A 0/0 c2 p0 | W 0/0 c2 p0
+q1440.p7.a.ok   getaddrinfo(localhost,-1)	OK	-	-	A 0/0 c2 p65535 | W 0/0 c2 p65535
+q1440.p7.a.ok   getaddrinfo(,80)	OK	-	-	A 0/0 c4 p20480 | W 0/0 c4 p20480
+q1440.p7.a.ok   getaddrinfo(,http)	OK	-	-	A 0/0 c4 p20480 | W 0/0 c4 p20480
+q1440.p7.a.ok   getaddrinfo(,nono)	OK	-	-	A 10109/10109 c0 p0 | W 10109/10109 c0 p0
+q1440.p7.a.ok   getaddrinfo(,99999)	OK	-	-	A 0/0 c4 p40838 | W 0/0 c4 p40838
+q1440.p7.a.ok   getaddrinfo(,)	OK	-	-	A 0/0 c4 p0 | W 0/0 c4 p0
+q1440.p7.a.ok   getaddrinfo(,NULL)	OK	-	-	A 0/0 c4 p0 | W 0/0 c4 p0
+q1440.p7.a.ok   getaddrinfo(,-1)	OK	-	-	A 0/0 c4 p65535 | W 0/0 c4 p65535
+q1440.p7.a.ok   getaddrinfo(1.2.3.4,80)	OK	-	-	A 0/0 c1 p20480 | W 0/0 c1 p20480
+q1440.p7.a.ok   getaddrinfo(1.2.3.4,http)	OK	-	-	A 0/0 c1 p20480 | W 0/0 c1 p20480
+q1440.p7.a.ok   getaddrinfo(1.2.3.4,nono)	OK	-	-	A 10109/10109 c0 p0 | W 10109/10109 c0 p0
+q1440.p7.a.ok   getaddrinfo(1.2.3.4,99999)	OK	-	-	A 0/0 c1 p40838 | W 0/0 c1 p40838
+q1440.p7.a.ok   getaddrinfo(1.2.3.4,)	OK	-	-	A 0/0 c1 p0 | W 0/0 c1 p0
+q1440.p7.a.ok   getaddrinfo(1.2.3.4,NULL)	OK	-	-	A 0/0 c1 p0 | W 0/0 c1 p0
+q1440.p7.a.ok   getaddrinfo(1.2.3.4,-1)	OK	-	-	A 0/0 c1 p65535 | W 0/0 c1 p65535
+q1440.p7.a.ok   getaddrinfo(nono.invalid,80)	OK	-	-	A 11001/11001 c0 p0 | W 11001/11001 c0 p0
+q1440.p7.a.ok   getaddrinfo(nono.invalid,http)	OK	-	-	A 11001/11001 c0 p0 | W 11001/11001 c0 p0
+q1440.p7.a.ok   getaddrinfo(nono.invalid,nono)	OK	-	-	A 10109/10109 c0 p0 | W 10109/10109 c0 p0
+q1440.p7.a.ok   getaddrinfo(nono.invalid,99999)	OK	-	-	A 11001/11001 c0 p0 | W 11001/11001 c0 p0
+q1440.p7.a.ok   getaddrinfo(nono.invalid,)	OK	-	-	A 11001/11001 c0 p0 | W 11001/11001 c0 p0
+q1440.p7.a.ok   getaddrinfo(nono.invalid,NULL)	OK	-	-	A 11001/11001 c0 p0 | W 11001/11001 c0 p0
+q1440.p7.a.ok   getaddrinfo(nono.invalid,-1)	OK	-	-	A 11001/11001 c0 p0 | W 11001/11001 c0 p0
+q1440.p7.a.ok   getaddrinfo(..localmachine,80)	OK	-	-	A 0/0 c4 p20480 | W 0/0 c4 p20480
+q1440.p7.a.ok   getaddrinfo(..localmachine,http)	OK	-	-	A 0/0 c4 p20480 | W 0/0 c4 p20480
+q1440.p7.a.ok   getaddrinfo(..localmachine,nono)	OK	-	-	A 10109/10109 c0 p0 | W 10109/10109 c0 p0
+q1440.p7.a.ok   getaddrinfo(..localmachine,99999)	OK	-	-	A 0/0 c4 p40838 | W 0/0 c4 p40838
+q1440.p7.a.ok   getaddrinfo(..localmachine,)	OK	-	-	A 0/0 c4 p0 | W 0/0 c4 p0
+q1440.p7.a.ok   getaddrinfo(..localmachine,NULL)	OK	-	-	A 0/0 c4 p0 | W 0/0 c4 p0
+q1440.p7.a.ok   getaddrinfo(..localmachine,-1)	OK	-	-	A 0/0 c4 p65535 | W 0/0 c4 p65535
+q1440.p7.a.ok   getaddrinfo(::1,80)	OK	-	-	A 0/0 c1 p20480 | W 0/0 c1 p20480
+q1440.p7.a.ok   getaddrinfo(::1,http)	OK	-	-	A 0/0 c1 p20480 | W 0/0 c1 p20480
+q1440.p7.a.ok   getaddrinfo(::1,nono)	OK	-	-	A 10109/10109 c0 p0 | W 10109/10109 c0 p0
+q1440.p7.a.ok   getaddrinfo(::1,99999)	OK	-	-	A 0/0 c1 p40838 | W 0/0 c1 p40838
+q1440.p7.a.ok   getaddrinfo(::1,)	OK	-	-	A 0/0 c1 p0 | W 0/0 c1 p0
+q1440.p7.a.ok   getaddrinfo(::1,NULL)	OK	-	-	A 0/0 c1 p0 | W 0/0 c1 p0
+q1440.p7.a.ok   getaddrinfo(::1,-1)	OK	-	-	A 0/0 c1 p65535 | W 0/0 c1 p65535
+q1440.p7.a.ok   getaddrinfo(NULL,80)	OK	-	-	A 0/0 c2 p20480 | W 0/0 c2 p20480
+q1440.p7.a.ok   getaddrinfo(NULL,http)	OK	-	-	A 0/0 c2 p20480 | W 0/0 c2 p20480
+q1440.p7.a.ok   getaddrinfo(NULL,nono)	OK	-	-	A 10109/10109 c0 p0 | W 10109/10109 c0 p0
+q1440.p7.a.ok   getaddrinfo(NULL,99999)	OK	-	-	A 0/0 c2 p40838 | W 0/0 c2 p40838
+q1440.p7.a.ok   getaddrinfo(NULL,)	OK	-	-	A 0/0 c2 p0 | W 0/0 c2 p0
+q1440.p7.a.ok   getaddrinfo(NULL,NULL)	OK	-	-	A 11001/11001 c0 p0 | W 11001/11001 c0 p0
+q1440.p7.a.ok   getaddrinfo(NULL,-1)	OK	-	-	A 0/0 c2 p65535 | W 0/0 c2 p65535
+q1440.p7.a.line	OK	-	-	     StaticA unicode 0
+q1440.p7.a.ok   StaticA GETTEXT(0)	OK	-	-	A 0 ~~~~~~ | W 0 ~~~~~~
+q1440.p7.a.ok   StaticA GetWindowText(0)	OK	-	-	A 0 ~~~~~~ | W 0 ~~~~~~
+q1440.p7.a.DIFF StaticA GETTEXT(1)	OK	-	-	A 0 $~~~~~ | W 1 a~~~~~
+q1440.p7.a.DIFF StaticA GetWindowText(1)	OK	-	-	A 0 $~~~~~ | W 1 a~~~~~
+q1440.p7.a.DIFF StaticA GETTEXT(2)	OK	-	-	A 1 a$~~~~ | W 3 ab~~~~
+q1440.p7.a.DIFF StaticA GetWindowText(2)	OK	-	-	A 1 a$~~~~ | W 3 ab~~~~
+q1440.p7.a.DIFF StaticA GETTEXT(3)	OK	-	-	A 2 ab$~~~ | W 3 abc~~~
+q1440.p7.a.DIFF StaticA GetWindowText(3)	OK	-	-	A 2 ab$~~~ | W 3 abc~~~
+q1440.p7.a.ok   StaticA GETTEXT(4)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   StaticA GetWindowText(4)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   StaticA GETTEXT(9)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   StaticA GetWindowText(9)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   StaticA GETTEXTLENGTH	OK	-	-	A 3 | W 3
+q1440.p7.a.ok   StaticA GetWindowTextLength	OK	-	-	A 3/-1 | W 3/-1
+q1440.p7.a.ok   StaticA InternalGetWindowText	OK	-	-	A 3 abc | W 3 abc
+q1440.p7.a.line#2	OK	-	-	     StaticW unicode 1
+q1440.p7.a.ok   StaticW GETTEXT(0)	OK	-	-	A 0 ~~~~~~ | W 0 ~~~~~~
+q1440.p7.a.ok   StaticW GetWindowText(0)	OK	-	-	A 0 ~~~~~~ | W 0 ~~~~~~
+q1440.p7.a.ok   StaticW GETTEXT(1)	OK	-	-	A 0 $~~~~~ | W 0 $~~~~~
+q1440.p7.a.ok   StaticW GetWindowText(1)	OK	-	-	A 0 $~~~~~ | W 0 $~~~~~
+q1440.p7.a.ok   StaticW GETTEXT(2)	OK	-	-	A 1 a$~~~~ | W 1 a$~~~~
+q1440.p7.a.ok   StaticW GetWindowText(2)	OK	-	-	A 1 a$~~~~ | W 1 a$~~~~
+q1440.p7.a.ok   StaticW GETTEXT(3)	OK	-	-	A 2 ab$~~~ | W 2 ab$~~~
+q1440.p7.a.ok   StaticW GetWindowText(3)	OK	-	-	A 2 ab$~~~ | W 2 ab$~~~
+q1440.p7.a.ok   StaticW GETTEXT(4)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   StaticW GetWindowText(4)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   StaticW GETTEXT(9)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   StaticW GetWindowText(9)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   StaticW GETTEXTLENGTH	OK	-	-	A 3 | W 3
+q1440.p7.a.ok   StaticW GetWindowTextLength	OK	-	-	A 3/-1 | W 3/-1
+q1440.p7.a.ok   StaticW InternalGetWindowText	OK	-	-	A 3 abc | W 3 abc
+q1440.p7.a.line#3	OK	-	-	     ownA unicode 0
+q1440.p7.a.ok   ownA GETTEXT(0)	OK	-	-	A 0 ~~~~~~ | W 0 ~~~~~~
+q1440.p7.a.ok   ownA GetWindowText(0)	OK	-	-	A 0 ~~~~~~ | W 0 ~~~~~~
+q1440.p7.a.DIFF ownA GETTEXT(1)	OK	-	-	A 0 $~~~~~ | W 1 a~~~~~
+q1440.p7.a.DIFF ownA GetWindowText(1)	OK	-	-	A 0 $~~~~~ | W 1 a~~~~~
+q1440.p7.a.DIFF ownA GETTEXT(2)	OK	-	-	A 1 a$~~~~ | W 3 ab~~~~
+q1440.p7.a.DIFF ownA GetWindowText(2)	OK	-	-	A 1 a$~~~~ | W 3 ab~~~~
+q1440.p7.a.DIFF ownA GETTEXT(3)	OK	-	-	A 2 ab$~~~ | W 3 abc~~~
+q1440.p7.a.DIFF ownA GetWindowText(3)	OK	-	-	A 2 ab$~~~ | W 3 abc~~~
+q1440.p7.a.ok   ownA GETTEXT(4)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   ownA GetWindowText(4)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   ownA GETTEXT(9)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   ownA GetWindowText(9)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   ownA GETTEXTLENGTH	OK	-	-	A 3 | W 3
+q1440.p7.a.ok   ownA GetWindowTextLength	OK	-	-	A 3/-1 | W 3/-1
+q1440.p7.a.ok   ownA InternalGetWindowText	OK	-	-	A 3 abc | W 3 abc
+q1440.p7.a.line#4	OK	-	-	     ownW unicode 1
+q1440.p7.a.ok   ownW GETTEXT(0)	OK	-	-	A 0 ~~~~~~ | W 0 ~~~~~~
+q1440.p7.a.ok   ownW GetWindowText(0)	OK	-	-	A 0 ~~~~~~ | W 0 ~~~~~~
+q1440.p7.a.ok   ownW GETTEXT(1)	OK	-	-	A 0 $~~~~~ | W 0 $~~~~~
+q1440.p7.a.ok   ownW GetWindowText(1)	OK	-	-	A 0 $~~~~~ | W 0 $~~~~~
+q1440.p7.a.ok   ownW GETTEXT(2)	OK	-	-	A 1 a$~~~~ | W 1 a$~~~~
+q1440.p7.a.ok   ownW GetWindowText(2)	OK	-	-	A 1 a$~~~~ | W 1 a$~~~~
+q1440.p7.a.ok   ownW GETTEXT(3)	OK	-	-	A 2 ab$~~~ | W 2 ab$~~~
+q1440.p7.a.ok   ownW GetWindowText(3)	OK	-	-	A 2 ab$~~~ | W 2 ab$~~~
+q1440.p7.a.ok   ownW GETTEXT(4)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   ownW GetWindowText(4)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   ownW GETTEXT(9)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   ownW GetWindowText(9)	OK	-	-	A 3 abc$~~ | W 3 abc$~~
+q1440.p7.a.ok   ownW GETTEXTLENGTH	OK	-	-	A 3 | W 3
+q1440.p7.a.ok   ownW GetWindowTextLength	OK	-	-	A 3/-1 | W 3/-1
+q1440.p7.a.ok   ownW InternalGetWindowText	OK	-	-	A 3 abc | W 3 abc
+q1440.p7.a.ok   LB_GETTEXTLEN	OK	-	-	A 4 | W 4
+q1440.p7.a.ok   LB_GETTEXT	OK	-	-	A 4 | W 4
+q1440.p7.a.ok   LB_FINDSTRING	OK	-	-	A 0 | W 0
+q1440.p7.a.ok   GetMenuItemInfo(0)	OK	-	-	A 1/-1 cch4 z-1 | W 1/-1 cch4 z-1
+q1440.p7.a.ok   GetMenuItemInfo(1)	OK	-	-	A 1/-1 cch0 z0 | W 1/-1 cch0 z0
+q1440.p7.a.ok   GetMenuItemInfo(3)	OK	-	-	A 1/-1 cch2 z2 | W 1/-1 cch2 z2
+q1440.p7.a.ok   GetMenuItemInfo(5)	OK	-	-	A 1/-1 cch4 z4 | W 1/-1 cch4 z4
+q1440.p7.a.ok   GetMenuItemInfo(9)	OK	-	-	A 1/-1 cch4 z4 | W 1/-1 cch4 z4
+q1440.p7.a.ok   GetMenuItemInfo NULL	OK	-	-	A 1/-1 cch4 | W 1/-1 cch4
+q1440.p7.a.ok   GetUserObjectInformation(1,1)	OK	-	-	A 0/122 | W 0/122
+q1440.p7.a.ok   GetUserObjectInformation(2,1)	OK	-	-	A 0/122 | W 0/122
+q1440.p7.a.ok   GetUserObjectInformation(3,1)	OK	-	-	A 0/122 | W 0/122
+q1440.p7.a.ok   GetUserObjectInformation(4,1)	OK	-	-	A 0/122 | W 0/122
+q1440.p7.a.ok   GetUserObjectInformation(5,1)	OK	-	-	A 0/1 | W 0/1
+q1440.p7.a.ok   GetUserObjectInformation(6,1)	OK	-	-	A 0/1 | W 0/1
+q1440.p7.a.ok   GetTextExtent	OK	-	-	A 1 33 19 | W 1 33 19
+q1440.p7.a.ok   GetTextExtent0	OK	-	-	A 1/-1 0 0 | W 1/-1 0 0
+q1440.p7.a.ok   GetTextExtent-1	OK	-	-	A 0/87 9 | W 0/87 9
+q1440.p7.a.ok   TextMetrics	OK	-	-	A 19 15 8 45 400 27 0 | W 19 15 8 45 400 27 0
+q1440.p7.a.ok   CharWidth	OK	-	-	A 1 9 9 | W 1 9 9
+q1440.p7.a.ok   CharWidthRev	OK	-	-	A 0/87 7 | W 0/87 7
+q1440.p7.a.ok   CharABCRev	OK	-	-	A 0/87 | W 0/87
+q1440.p7.a.ok   GlyphOutline	OK	-	-	A 48/-1 7 | W 48/-1 7
+q1440.p7.a.ok   GlyphIndices	OK	-	-	A 2 68 112 | W 2 68 112
+q1440.p7.a.ok   OTM size	OK	-	-	A 0 | W 0
+q1440.p7.a.ok   OTM small	OK	-	-	A 20/-1 | W 20/-1
+q1440.p7.a.ok   EnumFonts	OK	-	-	A 974 | W 974
+q1440.p7.a.ok   EnumFontsArial	OK	-	-	A 4 | W 4
+q1440.p7.a.ok   DrawText	OK	-	-	A 38 47 38 | W 38 47 38
+q1440.p7.a.ok   TabbedExt	OK	-	-	A 130051 | W 130051
+q1440.p7.a.ok   ExtentEx	OK	-	-	A 1 2 33 | W 1 2 33
+q1440.p7.a.ok   EnumDisplayDevices	OK	-	-	A 1 \\.\DISPLAY1|Microsoft Hyper-V Video|5 | W 1 \\.\DISPLAY1|Microsoft Hyper-V Video|5
+q1440.p7.a.ok   EnumDisplayDevices9	OK	-	-	A 0/-1 | W 0/-1
+q1440.p7.a.ok   EnumDisplaySettings9999	OK	-	-	A 0/-1 | W 0/-1
+q1440.p7.a.ok   EnumDisplaySettingsBad	OK	-	-	A 0/-1 | W 0/-1
+q1440.p7.a.ok   SPI NCM bad	OK	-	-	A 0/-1 | W 0/-1
+q1440.p7.a.ok   SPI wallpaper0	OK	-	-	A 0/-1 | W 0/-1
+q1440.p7.a.ok   SPI none	OK	-	-	A 0/120 | W 0/120
+q1440.p7.a.ok   GetMonitorInfo bad	OK	-	-	A 0/87 | W 0/87
+q1440.p7.a.ok   VkKeyScan	OK	-	-	A 41 141 ffff | W 41 141 ffff
+q1440.p7.a.ok   MapVirtualKey	OK	-	-	A 41 0 | W 41 0
+q1440.p7.a.ok   KLName	OK	-	-	A 1 00000409 | W 1 00000409
+q1440.p7.a.ok   GetClassInfoEx	OK	-	-	A 0/1411 | W 0/1411
+q1440.p7.a.ok   PostMessage bad	OK	-	-	A 0/1400 | W 0/1400
+q1440.p7.a.ok   SendMessage bad	OK	-	-	A 0/1400 | W 0/1400
+q1440.p7.a.ok   PostThreadMessage	OK	-	-	A 0/1444 | W 0/1444
+q1440.p7.a.ok   Post string	OK	-	-	A 0/1159 | W 0/1159
+q1440.p7.a.ok   GetProp	OK	-	-	A 0/2 | W 0/2
+q1440.p7.a.ok   RemoveProp	OK	-	-	A 0/2 | W 0/2
+q1440.p7.a.ok   GetDlgItemText	OK	-	-	A 0/1421 | W 0/1421
+q1440.p7.a.ok   wsprintf	OK	-	-	A 9 a|b|c|d|e | W 9 a|b|c|d|e
+q1440.p7.a.ok   RegQueryValueEx(ve,0)	OK	-	-	A 234 n5 ty1 | W 234 n5 ty1
+q1440.p7.a.ok   RegGetValue(ve,0)	OK	-	-	A 234 n6 ty1 | W 234 n6 ty1
+q1440.p7.a.ok   RegQueryValueEx(ve,1)	OK	-	-	A 234 n5 ty1 | W 234 n5 ty1
+q1440.p7.a.ok   RegGetValue(ve,1)	OK	-	-	A 234 n6 ty1 | W 234 n6 ty1
+q1440.p7.a.ok   RegQueryValueEx(ve,3)	OK	-	-	A 234 n5 ty1 | W 234 n5 ty1
+q1440.p7.a.ok   RegGetValue(ve,3)	OK	-	-	A 234 n6 ty1 | W 234 n6 ty1
+q1440.p7.a.ok   RegQueryValueEx(ve,4)	OK	-	-	A 234 n5 ty1 | W 234 n5 ty1
+q1440.p7.a.ok   RegGetValue(ve,4)	OK	-	-	A 234 n6 ty1 | W 234 n6 ty1
+q1440.p7.a.ok   RegQueryValueEx(ve,5)	OK	-	-	A 0 n5 ty1 | W 0 n5 ty1
+q1440.p7.a.ok   RegGetValue(ve,5)	OK	-	-	A 0 n5 ty1 | W 0 n5 ty1
+q1440.p7.a.ok   RegQueryValueEx(ve,8)	OK	-	-	A 0 n5 ty1 | W 0 n5 ty1
+q1440.p7.a.ok   RegGetValue(ve,8)	OK	-	-	A 0 n5 ty1 | W 0 n5 ty1
+q1440.p7.a.ok   RegQueryValueEx(ve,99)	OK	-	-	A 0 n5 ty1 | W 0 n5 ty1
+q1440.p7.a.ok   RegGetValue(ve,99)	OK	-	-	A 0 n5 ty1 | W 0 n5 ty1
+q1440.p7.a.ok   RegQueryValueEx(n,0)	OK	-	-	A 234 n4 ty1 | W 234 n4 ty1
+q1440.p7.a.ok   RegGetValue(n,0)	OK	-	-	A 234 n5 ty1 | W 234 n5 ty1
+q1440.p7.a.ok   RegQueryValueEx(n,1)	OK	-	-	A 234 n4 ty1 | W 234 n4 ty1
+q1440.p7.a.ok   RegGetValue(n,1)	OK	-	-	A 234 n5 ty1 | W 234 n5 ty1
+q1440.p7.a.ok   RegQueryValueEx(n,3)	OK	-	-	A 234 n4 ty1 | W 234 n4 ty1
+q1440.p7.a.ok   RegGetValue(n,3)	OK	-	-	A 234 n5 ty1 | W 234 n5 ty1
+q1440.p7.a.ok   RegQueryValueEx(n,4)	OK	-	-	A 0 n4 ty1 | W 0 n4 ty1
+q1440.p7.a.ok   RegGetValue(n,4)	OK	-	-	A 0 n4 ty1 | W 0 n4 ty1
+q1440.p7.a.ok   RegQueryValueEx(n,5)	OK	-	-	A 0 n4 ty1 | W 0 n4 ty1
+q1440.p7.a.ok   RegGetValue(n,5)	OK	-	-	A 0 n4 ty1 | W 0 n4 ty1
+q1440.p7.a.ok   RegQueryValueEx(n,8)	OK	-	-	A 0 n4 ty1 | W 0 n4 ty1
+q1440.p7.a.ok   RegGetValue(n,8)	OK	-	-	A 0 n4 ty1 | W 0 n4 ty1
+q1440.p7.a.ok   RegQueryValueEx(n,99)	OK	-	-	A 0 n4 ty1 | W 0 n4 ty1
+q1440.p7.a.ok   RegGetValue(n,99)	OK	-	-	A 0 n4 ty1 | W 0 n4 ty1
+q1440.p7.a.ok   RegQueryValueEx(o,0)	OK	-	-	A 234 n3 ty1 | W 234 n3 ty1
+q1440.p7.a.ok   RegGetValue(o,0)	OK	-	-	A 234 n4 ty1 | W 234 n4 ty1
+q1440.p7.a.ok   RegQueryValueEx(o,1)	OK	-	-	A 234 n3 ty1 | W 234 n3 ty1
+q1440.p7.a.ok   RegGetValue(o,1)	OK	-	-	A 234 n4 ty1 | W 234 n4 ty1
+q1440.p7.a.DIFF RegQueryValueEx(o,3)	OK	-	-	A 0 n3 ty1 | W 234 n3 ty1
+q1440.p7.a.ok   RegGetValue(o,3)	OK	-	-	A 234 n4 ty1 | W 234 n4 ty1
+q1440.p7.a.ok   RegQueryValueEx(o,4)	OK	-	-	A 0 n3 ty1 | W 0 n3 ty1
+q1440.p7.a.ok   RegGetValue(o,4)	OK	-	-	A 0 n4 ty1 | W 0 n4 ty1
+q1440.p7.a.ok   RegQueryValueEx(o,5)	OK	-	-	A 0 n3 ty1 | W 0 n3 ty1
+q1440.p7.a.ok   RegGetValue(o,5)	OK	-	-	A 0 n4 ty1 | W 0 n4 ty1
+q1440.p7.a.ok   RegQueryValueEx(o,8)	OK	-	-	A 0 n3 ty1 | W 0 n3 ty1
+q1440.p7.a.ok   RegGetValue(o,8)	OK	-	-	A 0 n4 ty1 | W 0 n4 ty1
+q1440.p7.a.ok   RegQueryValueEx(o,99)	OK	-	-	A 0 n3 ty1 | W 0 n3 ty1
+q1440.p7.a.ok   RegGetValue(o,99)	OK	-	-	A 0 n4 ty1 | W 0 n4 ty1
+q1440.p7.a.ok   RegQueryValueEx(dw,0)	OK	-	-	A 234 n4 ty4 | W 234 n4 ty4
+q1440.p7.a.ok   RegGetValue(dw,0)	OK	-	-	A 234 n4 ty4 | W 234 n4 ty4
+q1440.p7.a.ok   RegQueryValueEx(dw,1)	OK	-	-	A 234 n4 ty4 | W 234 n4 ty4
+q1440.p7.a.ok   RegGetValue(dw,1)	OK	-	-	A 234 n4 ty4 | W 234 n4 ty4
+q1440.p7.a.ok   RegQueryValueEx(dw,3)	OK	-	-	A 234 n4 ty4 | W 234 n4 ty4
+q1440.p7.a.ok   RegGetValue(dw,3)	OK	-	-	A 234 n4 ty4 | W 234 n4 ty4
+q1440.p7.a.ok   RegQueryValueEx(dw,4)	OK	-	-	A 0 n4 ty4 | W 0 n4 ty4
+q1440.p7.a.ok   RegGetValue(dw,4)	OK	-	-	A 0 n4 ty4 | W 0 n4 ty4
+q1440.p7.a.ok   RegQueryValueEx(dw,5)	OK	-	-	A 0 n4 ty4 | W 0 n4 ty4
+q1440.p7.a.ok   RegGetValue(dw,5)	OK	-	-	A 0 n4 ty4 | W 0 n4 ty4
+q1440.p7.a.ok   RegQueryValueEx(dw,8)	OK	-	-	A 0 n4 ty4 | W 0 n4 ty4
+q1440.p7.a.ok   RegGetValue(dw,8)	OK	-	-	A 0 n4 ty4 | W 0 n4 ty4
+q1440.p7.a.ok   RegQueryValueEx(dw,99)	OK	-	-	A 0 n4 ty4 | W 0 n4 ty4
+q1440.p7.a.ok   RegGetValue(dw,99)	OK	-	-	A 0 n4 ty4 | W 0 n4 ty4
+q1440.p7.a.ok   RegQueryValueEx(m,0)	OK	-	-	A 234 n5 ty7 | W 234 n5 ty7
+q1440.p7.a.ok   RegGetValue(m,0)	OK	-	-	A 234 n7 ty7 | W 234 n7 ty7
+q1440.p7.a.ok   RegQueryValueEx(m,1)	OK	-	-	A 234 n5 ty7 | W 234 n5 ty7
+q1440.p7.a.ok   RegGetValue(m,1)	OK	-	-	A 234 n7 ty7 | W 234 n7 ty7
+q1440.p7.a.ok   RegQueryValueEx(m,3)	OK	-	-	A 234 n5 ty7 | W 234 n5 ty7
+q1440.p7.a.ok   RegGetValue(m,3)	OK	-	-	A 234 n7 ty7 | W 234 n7 ty7
+q1440.p7.a.ok   RegQueryValueEx(m,4)	OK	-	-	A 234 n5 ty7 | W 234 n5 ty7
+q1440.p7.a.ok   RegGetValue(m,4)	OK	-	-	A 234 n7 ty7 | W 234 n7 ty7
+q1440.p7.a.ok   RegQueryValueEx(m,5)	OK	-	-	A 0 n5 ty7 | W 0 n5 ty7
+q1440.p7.a.ok   RegGetValue(m,5)	OK	-	-	A 0 n5 ty7 | W 0 n5 ty7
+q1440.p7.a.ok   RegQueryValueEx(m,8)	OK	-	-	A 0 n5 ty7 | W 0 n5 ty7
+q1440.p7.a.ok   RegGetValue(m,8)	OK	-	-	A 0 n5 ty7 | W 0 n5 ty7
+q1440.p7.a.ok   RegQueryValueEx(m,99)	OK	-	-	A 0 n5 ty7 | W 0 n5 ty7
+q1440.p7.a.ok   RegGetValue(m,99)	OK	-	-	A 0 n5 ty7 | W 0 n5 ty7
+q1440.p7.a.ok   RegQueryValueEx(nono,0)	OK	-	-	A 2 n0 ty0 | W 2 n0 ty0
+q1440.p7.a.ok   RegGetValue(nono,0)	OK	-	-	A 2 n0 ty0 | W 2 n0 ty0
+q1440.p7.a.ok   RegQueryValueEx(nono,1)	OK	-	-	A 2 n1 ty0 | W 2 n1 ty0
+q1440.p7.a.ok   RegGetValue(nono,1)	OK	-	-	A 2 n1 ty0 | W 2 n1 ty0
+q1440.p7.a.ok   RegQueryValueEx(nono,3)	OK	-	-	A 2 n3 ty0 | W 2 n3 ty0
+q1440.p7.a.ok   RegGetValue(nono,3)	OK	-	-	A 2 n3 ty0 | W 2 n3 ty0
+q1440.p7.a.ok   RegQueryValueEx(nono,4)	OK	-	-	A 2 n4 ty0 | W 2 n4 ty0
+q1440.p7.a.ok   RegGetValue(nono,4)	OK	-	-	A 2 n4 ty0 | W 2 n4 ty0
+q1440.p7.a.ok   RegQueryValueEx(nono,5)	OK	-	-	A 2 n5 ty0 | W 2 n5 ty0
+q1440.p7.a.ok   RegGetValue(nono,5)	OK	-	-	A 2 n5 ty0 | W 2 n5 ty0
+q1440.p7.a.ok   RegQueryValueEx(nono,8)	OK	-	-	A 2 n8 ty0 | W 2 n8 ty0
+q1440.p7.a.ok   RegGetValue(nono,8)	OK	-	-	A 2 n8 ty0 | W 2 n8 ty0
+q1440.p7.a.ok   RegQueryValueEx(nono,99)	OK	-	-	A 2 n99 ty0 | W 2 n99 ty0
+q1440.p7.a.ok   RegGetValue(nono,99)	OK	-	-	A 2 n99 ty0 | W 2 n99 ty0
+q1440.p7.a.ok   RegQueryInfoKey	OK	-	-	A 0 0 0 5 2 10 | W 0 0 0 5 2 10
+q1440.p7.a.ok   RegEnumValue(n=0)	OK	-	-	A 234 n0 | W 234 n0
+q1440.p7.a.ok   RegEnumValue(n=1)	OK	-	-	A 234 n1 | W 234 n1
+q1440.p7.a.ok   RegEnumValue(n=2)	OK	-	-	A 234 n2 | W 234 n2
+q1440.p7.a.ok   RegEnumValue(n=3)	OK	-	-	A 0 n2 | W 0 n2
+q1440.p7.a.ok   RegQueryValue	OK	-	-	A 0 1 | W 0 1
+q1440.p7.a.ok   RegSetValue	OK	-	-	A 0 | W 0
+q1440.p7.a.ok   RegSetValueT	OK	-	-	A 87 | W 87
+q1440.p7.a.ok   EnumServices0	OK	-	-	A 0/234 c0 | W 0/234 c0
+q1440.p7.a.ok   QueryServiceConfig0	OK	-	-	A 0/122 | W 0/122
+q1440.p7.a.DIFF GetServiceDisplayName(0)	OK	-	-	A 0/122 n34 | W 0/122 n17
+q1440.p7.a.DIFF GetServiceDisplayName(1)	OK	-	-	A 0/122 n34 | W 0/122 n17
+q1440.p7.a.DIFF GetServiceDisplayName(9)	OK	-	-	A 0/122 n34 | W 0/122 n17
+q1440.p7.a.DIFF GetServiceDisplayName(60)	OK	-	-	A 1/-1 n60 | W 1/-1 n17
+q1440.p7.a.run	OK	0x00000000	-	lines=338
+q1440.p7.end	INFO	-	-	starts=1

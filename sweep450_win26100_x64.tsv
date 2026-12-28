@@ -1,0 +1,317 @@
+#oracle v2 suite=q1440crt29 ptr=8 groups=12
+q1440.dos.set_plain_77_then_o_5	OK	0x00000000	-	 after the plain set: __doserrno=77 no _o___doserrno; _get_doserrno=77 _o__get_doserrno=0 | after the _o_ set: __doserrno=77 no _o___doserrno; _get_doserrno=77 _o__get_doserrno=5 | plain again: __doserrno=66 no _o___doserrno; _get_doserrno=66 _o__get_doserrno=5 | same_address=0
+q1440.dos._o__write(77,a,1)	OK	0x00000000	-	 -1 then: __doserrno=77 no _o___doserrno; _get_doserrno=77 _o__get_doserrno=0 | errno=0 o_errno=9 handlers=0/1
+q1440.dos._o__open(missing)	CRASH:C0000005	-	-	-
+q1440.dos._write(77,a,1)	OK	0x00000000	-	 -1 then: __doserrno=0 no _o___doserrno; _get_doserrno=0 _o__get_doserrno=88 |
+q1440.dos._open(missing)	OK	0x00000000	-	 -1 then: __doserrno=3 no _o___doserrno; _get_doserrno=3 _o__get_doserrno=88 |
+q1440.dos._o__wopen(missing)	CRASH:C0000005	-	-	-
+q1440.dos.end	INFO	-	-	starts=3
+q1440.inner._o_qsort.errno	OK	0x00000000	-	 in the comparison: *_errno()=77 *_o__errno()=88 | afterwards *_errno()=77 *_o__errno()=88
+q1440.inner._o_bsearch_s.errno	OK	0x00000000	-	 in the comparison: *_errno()=77 *_o__errno()=88 | afterwards *_errno()=77 *_o__errno()=88
+q1440.inner._o_bsearch.errno	OK	0x00000000	-	 in the comparison: *_errno()=77 *_o__errno()=88 | afterwards *_errno()=77 *_o__errno()=88
+q1440.inner._o_qsort_s.errno	OK	0x00000000	-	 in the comparison: *_errno()=77 *_o__errno()=88 | afterwards *_errno()=77 *_o__errno()=88
+q1440.inner.qsort.errno	OK	0x00000000	-	 in the comparison: *_errno()=77 *_o__errno()=88 | afterwards *_errno()=77 *_o__errno()=88
+q1440.inner.bsearch_s.errno	OK	0x00000000	-	 in the comparison: *_errno()=77 *_o__errno()=88 | afterwards *_errno()=77 *_o__errno()=88
+q1440.inner._o_qsort.refused_call_inside	OK	0x00000000	-	 in the comparison: *_errno()=77 *_o__errno()=88 strcat_s(NULL)=22 calls the handler plain then *_errno()=22 *_o__errno()=88 _o_strcat_s(NULL)=22 calls the handler _o_ | afterwards *_errno()=22 *_o__errno()=22
+q1440.inner._o_bsearch_s.refused_call_inside	OK	0x00000000	-	 in the comparison: *_errno()=77 *_o__errno()=88 strcat_s(NULL)=22 calls the handler plain then *_errno()=22 *_o__errno()=88 _o_strcat_s(NULL)=22 calls the handler _o_ | afterwards *_errno()=22 *_o__errno()=22
+q1440.inner._o_bsearch.refused_call_inside	OK	0x00000000	-	 in the comparison: *_errno()=77 *_o__errno()=88 strcat_s(NULL)=22 calls the handler plain then *_errno()=22 *_o__errno()=88 _o_strcat_s(NULL)=22 calls the handler _o_ | afterwards *_errno()=22 *_o__errno()=22
+q1440.inner._o_qsort_s.refused_call_inside	OK	0x00000000	-	 in the comparison: *_errno()=77 *_o__errno()=88 strcat_s(NULL)=22 calls the handler plain then *_errno()=22 *_o__errno()=88 _o_strcat_s(NULL)=22 calls the handler _o_ | afterwards *_errno()=22 *_o__errno()=22
+q1440.inner.qsort.refused_call_inside	OK	0x00000000	-	 in the comparison: *_errno()=77 *_o__errno()=88 strcat_s(NULL)=22 calls the handler plain then *_errno()=22 *_o__errno()=88 _o_strcat_s(NULL)=22 calls the handler _o_ | afterwards *_errno()=22 *_o__errno()=22
+q1440.inner.bsearch_s.refused_call_inside	OK	0x00000000	-	 in the comparison: *_errno()=77 *_o__errno()=88 strcat_s(NULL)=22 calls the handler plain then *_errno()=22 *_o__errno()=88 _o_strcat_s(NULL)=22 calls the handler _o_ | afterwards *_errno()=22 *_o__errno()=22
+q1440.inner.handler_of_an_o_call.errno	OK	0x00000000	-	 in the handler: *_errno()=77 *_o__errno()=22 | _o_wcscat_s=22 *_errno()=77 *_o__errno()=22 plain=0 o=1
+q1440.inner.handler_of_an_o_call.refused_call_inside	OK	0x00000000	-	 in the handler: *_errno()=77 *_o__errno()=22 strcat_s(NULL)=22 calls the handler plain then *_errno()=22 *_o__errno()=22 _o_strcat_s(NULL)=22 calls the handler _o_ | _o_wcscat_s=22 *_errno()=22 *_o__errno()=22 plain=1 o=2
+q1440.inner.end	INFO	-	-	starts=1
+q1440.forms.none.mbstowcs_s(&r,NULL,1,NULL,0)	CRASH:C0000409	-	-	-
+q1440.forms.none.mbstowcs_s(&r,NULL,5,a,1)	CRASH:C0000409	-	-	-
+q1440.forms.none.mbstowcs_s(&r,b,1,ab,2)	CRASH:C0000409	-	-	-
+q1440.forms.none._o_mbstowcs_s(&r,NULL,1,NULL,0)	OK	0x00000000	-	22 r=5 errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o_mbstowcs_s(&r,NULL,5,a,1)	OK	0x00000000	-	22 r=5 errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o_mbstowcs_s(&r,b,1,ab,2)	OK	0x00000000	-	34 r=0 b=0 errno=77 o_errno=34 handlers=0/0
+q1440.forms.none._wmkdir(NULL)	OK	0x00000000	-	-1 errno=2 o_errno=88 handlers=0/0
+q1440.forms.none._wrmdir(NULL)	OK	0x00000000	-	-1 errno=2 o_errno=88 handlers=0/0
+q1440.forms.none._wunlink(NULL)	OK	0x00000000	-	-1 errno=2 o_errno=88 handlers=0/0
+q1440.forms.none._wrename(NULL,a)	OK	0x00000000	-	-1 errno=2 o_errno=88 handlers=0/0
+q1440.forms.none._wrename(a,NULL)	OK	0x00000000	-	-1 errno=2 o_errno=88 handlers=0/0
+q1440.forms.none.fgetc.after__setmode(U8TEXT)	CRASH:C0000409	-	-	-
+q1440.forms.none.fputc.after__setmode(U8TEXT)	CRASH:C0000409	-	-	-
+q1440.forms.none.fgetwc.after__setmode(U8TEXT)	OK	0x00000000	-	_setmode=4000 97 errno=77 o_errno=88 handlers=0/0
+q1440.forms.none.fputwc.after__setmode(U8TEXT)	OK	0x00000000	-	_setmode=4000 120 errno=77 o_errno=88 handlers=0/0
+q1440.forms.none.fopen.ww	CRASH:C0000409	-	-	-
+q1440.forms.none.fopen.rU	CRASH:C0000409	-	-	-
+q1440.forms.none.fopen.rnn	CRASH:C0000409	-	-	-
+q1440.forms.none.fopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.none._fsopen.ww	CRASH:C0000409	-	-	-
+q1440.forms.none._fsopen.rU	CRASH:C0000409	-	-	-
+q1440.forms.none._fsopen.rnn	CRASH:C0000409	-	-	-
+q1440.forms.none._fsopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.none._wfopen.ww	CRASH:C0000409	-	-	-
+q1440.forms.none._wfopen.rU	CRASH:C0000409	-	-	-
+q1440.forms.none._wfopen.rnn	CRASH:C0000409	-	-	-
+q1440.forms.none._wfopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.none._wfsopen.ww	CRASH:C0000409	-	-	-
+q1440.forms.none._wfsopen.rU	CRASH:C0000409	-	-	-
+q1440.forms.none._wfsopen.rnn	CRASH:C0000409	-	-	-
+q1440.forms.none._wfsopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.none._o__wmkdir(NULL)	OK	0x00000000	-	-1 errno=77 o_errno=2 handlers=0/0
+q1440.forms.none._o__wrmdir(NULL)	OK	0x00000000	-	-1 errno=77 o_errno=2 handlers=0/0
+q1440.forms.none._o__wunlink(NULL)	OK	0x00000000	-	-1 errno=77 o_errno=2 handlers=0/0
+q1440.forms.none._o__wrename(NULL,a)	OK	0x00000000	-	-1 errno=77 o_errno=2 handlers=0/0
+q1440.forms.none._o__wrename(a,NULL)	OK	0x00000000	-	-1 errno=77 o_errno=2 handlers=0/0
+q1440.forms.none._o_fgetc.after__setmode(U8TEXT)	OK	0x00000000	-	_setmode=4000 -1 errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o_fputc.after__setmode(U8TEXT)	OK	0x00000000	-	_setmode=4000 -1 errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o_fgetwc.after__setmode(U8TEXT)	OK	0x00000000	-	_setmode=4000 97 errno=77 o_errno=88 handlers=0/0
+q1440.forms.none._o_fputwc.after__setmode(U8TEXT)	OK	0x00000000	-	_setmode=4000 120 errno=77 o_errno=88 handlers=0/0
+q1440.forms.none._o_fopen.ww	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o_fopen.rU	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o_fopen.rnn	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o_fopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.none._o__fsopen.ww	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o__fsopen.rU	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o__fsopen.rnn	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o__fsopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.none._o__wfopen.ww	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o__wfopen.rU	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o__wfopen.rnn	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o__wfopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.none._o__wfsopen.ww	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o__wfsopen.rU	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o__wfsopen.rnn	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/0
+q1440.forms.none._o__wfsopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.none.end	INFO	-	-	starts=18
+q1440.forms.handler.mbstowcs_s(&r,NULL,1,NULL,0)	OK	0x00000000	-	22 r=5 errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler.mbstowcs_s(&r,NULL,5,a,1)	OK	0x00000000	-	22 r=5 errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler.mbstowcs_s(&r,b,1,ab,2)	OK	0x00000000	-	34 r=0 b=0 errno=34 o_errno=88 handlers=1/0
+q1440.forms.handler._o_mbstowcs_s(&r,NULL,1,NULL,0)	OK	0x00000000	-	22 r=5 errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o_mbstowcs_s(&r,NULL,5,a,1)	OK	0x00000000	-	22 r=5 errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o_mbstowcs_s(&r,b,1,ab,2)	OK	0x00000000	-	34 r=0 b=0 errno=77 o_errno=34 handlers=0/1
+q1440.forms.handler._wmkdir(NULL)	OK	0x00000000	-	-1 errno=2 o_errno=88 handlers=0/0
+q1440.forms.handler._wrmdir(NULL)	OK	0x00000000	-	-1 errno=2 o_errno=88 handlers=0/0
+q1440.forms.handler._wunlink(NULL)	OK	0x00000000	-	-1 errno=2 o_errno=88 handlers=0/0
+q1440.forms.handler._wrename(NULL,a)	OK	0x00000000	-	-1 errno=2 o_errno=88 handlers=0/0
+q1440.forms.handler._wrename(a,NULL)	OK	0x00000000	-	-1 errno=2 o_errno=88 handlers=0/0
+q1440.forms.handler.fgetc.after__setmode(U8TEXT)	OK	0x00000000	-	_setmode=4000 -1 errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler.fputc.after__setmode(U8TEXT)	OK	0x00000000	-	_setmode=4000 -1 errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler.fgetwc.after__setmode(U8TEXT)	OK	0x00000000	-	_setmode=4000 97 errno=77 o_errno=88 handlers=0/0
+q1440.forms.handler.fputwc.after__setmode(U8TEXT)	OK	0x00000000	-	_setmode=4000 120 errno=77 o_errno=88 handlers=0/0
+q1440.forms.handler.fopen.ww	OK	0x00000000	-	NULL errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler.fopen.rU	OK	0x00000000	-	NULL errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler.fopen.rnn	OK	0x00000000	-	NULL errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler.fopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.handler._fsopen.ww	OK	0x00000000	-	NULL errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler._fsopen.rU	OK	0x00000000	-	NULL errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler._fsopen.rnn	OK	0x00000000	-	NULL errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler._fsopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.handler._wfopen.ww	OK	0x00000000	-	NULL errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler._wfopen.rU	OK	0x00000000	-	NULL errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler._wfopen.rnn	OK	0x00000000	-	NULL errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler._wfopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.handler._wfsopen.ww	OK	0x00000000	-	NULL errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler._wfsopen.rU	OK	0x00000000	-	NULL errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler._wfsopen.rnn	OK	0x00000000	-	NULL errno=22 o_errno=88 handlers=1/0
+q1440.forms.handler._wfsopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.handler._o__wmkdir(NULL)	OK	0x00000000	-	-1 errno=77 o_errno=2 handlers=0/0
+q1440.forms.handler._o__wrmdir(NULL)	OK	0x00000000	-	-1 errno=77 o_errno=2 handlers=0/0
+q1440.forms.handler._o__wunlink(NULL)	OK	0x00000000	-	-1 errno=77 o_errno=2 handlers=0/0
+q1440.forms.handler._o__wrename(NULL,a)	OK	0x00000000	-	-1 errno=77 o_errno=2 handlers=0/0
+q1440.forms.handler._o__wrename(a,NULL)	OK	0x00000000	-	-1 errno=77 o_errno=2 handlers=0/0
+q1440.forms.handler._o_fgetc.after__setmode(U8TEXT)	OK	0x00000000	-	_setmode=4000 -1 errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o_fputc.after__setmode(U8TEXT)	OK	0x00000000	-	_setmode=4000 -1 errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o_fgetwc.after__setmode(U8TEXT)	OK	0x00000000	-	_setmode=4000 97 errno=77 o_errno=88 handlers=0/0
+q1440.forms.handler._o_fputwc.after__setmode(U8TEXT)	OK	0x00000000	-	_setmode=4000 120 errno=77 o_errno=88 handlers=0/0
+q1440.forms.handler._o_fopen.ww	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o_fopen.rU	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o_fopen.rnn	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o_fopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.handler._o__fsopen.ww	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o__fsopen.rU	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o__fsopen.rnn	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o__fsopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.handler._o__wfopen.ww	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o__wfopen.rU	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o__wfopen.rnn	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o__wfopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.handler._o__wfsopen.ww	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o__wfsopen.rU	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o__wfsopen.rnn	OK	0x00000000	-	NULL errno=77 o_errno=22 handlers=0/1
+q1440.forms.handler._o__wfsopen.r	OK	0x00000000	-	opened errno=77 o_errno=88 handlers=0/0
+q1440.forms.handler.end	INFO	-	-	starts=1
+q1440.year.msvcrt.strftime.%y	OK	0x00000000	-	 -1:"0/" -100:"00" -1899:"''" -1900:"00" -1901:"0/" -1902:"0." -3000:"00" -2147483648:",(" 0:"00" 8099:"99" 8100:"00" 100000:"00"
+q1440.year.msvcrt.strftime.%Y	OK	0x00000000	-	 -1:"1899" -100:"1800" -1899:"0001" -1900:"0000" -1901:0(errno 22) -1902:0(errno 22) -3000:0(errno 22) -2147483648:0(errno 22) 0:"1900" 8099:"9999" 8100:0(errno 22) 100000:0(errno 22)
+q1440.year.msvcrt.strftime.%C	OK	0x00000000	-	 -1:0(errno 22) -100:0(errno 22) -1899:0(errno 22) -1900:0(errno 22) -1901:0(errno 22) -1902:0(errno 22) -3000:0(errno 22) -2147483648:0(errno 22) 0:0(errno 22) 8099:0(errno 22) 8100:0(errno 22) 100000:0(errno 22)
+q1440.year.msvcrt.strftime.%g	OK	0x00000000	-	 -1:0(errno 22) -100:0(errno 22) -1899:0(errno 22) -1900:0(errno 22) -1901:0(errno 22) -1902:0(errno 22) -3000:0(errno 22) -2147483648:0(errno 22) 0:0(errno 22) 8099:0(errno 22) 8100:0(errno 22) 100000:0(errno 22)
+q1440.year.msvcrt.strftime.%#y	OK	0x00000000	-	 -1:"/" -100:"0" -1899:"'" -1900:"0" -1901:"/" -1902:"." -3000:"0" -2147483648:"(" 0:"0" 8099:"99" 8100:"0" 100000:"0"
+q1440.year.msvcrt.strftime.%D	OK	0x00000000	-	 -1:0(errno 22) -100:0(errno 22) -1899:0(errno 22) -1900:0(errno 22) -1901:0(errno 22) -1902:0(errno 22) -3000:0(errno 22) -2147483648:0(errno 22) 0:0(errno 22) 8099:0(errno 22) 8100:0(errno 22) 100000:0(errno 22)
+q1440.year.msvcrt.end	INFO	-	-	starts=1
+q1440.year.ucrtbase.strftime.%y	OK	0x00000000	-	 -1:"99" -100:"00" -1899:"01" -1900:"00" -1901:0(errno 22)(handler) -1902:0(errno 22)(handler) -3000:0(errno 22)(handler) -2147483648:0(errno 22)(handler) 0:"00" 8099:"99" 8100:0(errno 22)(handler) 100000:0(errno 22)(handler)
+q1440.year.ucrtbase.strftime.%Y	OK	0x00000000	-	 -1:"1899" -100:"1800" -1899:"0001" -1900:"0000" -1901:0(errno 22)(handler) -1902:0(errno 22)(handler) -3000:0(errno 22)(handler) -2147483648:0(errno 22)(handler) 0:"1900" 8099:"9999" 8100:0(errno 22)(handler) 100000:0(errno 22)(handler)
+q1440.year.ucrtbase.strftime.%C	OK	0x00000000	-	 -1:"18" -100:"18" -1899:"00" -1900:"00" -1901:0(errno 22)(handler) -1902:0(errno 22)(handler) -3000:0(errno 22)(handler) -2147483648:0(errno 22)(handler) 0:"19" 8099:"99" 8100:0(errno 22)(handler) 100000:0(errno 22)(handler)
+q1440.year.ucrtbase.strftime.%g	OK	0x00000000	-	 -1:"98" -100:"99" -1899:"00" -1900:"0/" -1901:0(errno 22)(handler) -1902:0(errno 22)(handler) -3000:0(errno 22)(handler) -2147483648:0(errno 22)(handler) 0:"99" 8099:"98" 8100:0(errno 22)(handler) 100000:0(errno 22)(handler)
+q1440.year.ucrtbase.strftime.%#y	OK	0x00000000	-	 -1:"99" -100:"0" -1899:"1" -1900:"0" -1901:0(errno 22)(handler) -1902:0(errno 22)(handler) -3000:0(errno 22)(handler) -2147483648:0(errno 22)(handler) 0:"0" 8099:"99" 8100:0(errno 22)(handler) 100000:0(errno 22)(handler)
+q1440.year.ucrtbase.strftime.%D	OK	0x00000000	-	 -1:"01/03/99" -100:"01/03/00" -1899:"01/03/01" -1900:"01/03/00" -1901:0(errno 22)(handler) -1902:0(errno 22)(handler) -3000:0(errno 22)(handler) -2147483648:0(errno 22)(handler) 0:"01/03/00" 8099:"01/03/99" 8100:0(errno 22)(handler) 100000:0(errno 22)(handler)
+q1440.year.ucrtbase.end	INFO	-	-	starts=1
+q1440.smode.ucrtbase.ascii.r,ccs=UTF-8	OK	0x00000000	-	 to_8000:40000,then_TEXT:8000 to_40000:40000,then_TEXT:40000 to_20000:40000,then_TEXT:10000 to_10000:40000,then_TEXT:10000 to_4000:40000,then_TEXT:4000
+q1440.smode.ucrtbase.ascii.r,ccs=UNICODE	OK	0x00000000	-	 to_8000:4000,then_TEXT:8000 to_40000:4000,then_TEXT:40000 to_20000:4000,then_TEXT:10000 to_10000:4000,then_TEXT:10000 to_4000:4000,then_TEXT:4000
+q1440.smode.ucrtbase.ascii.r,ccs=UTF-16LE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:40000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.ucrtbase.ascii.w,ccs=UTF-8	OK	0x00000000	-	 to_8000:40000,then_TEXT:8000 to_40000:40000,then_TEXT:40000 to_20000:40000,then_TEXT:10000 to_10000:40000,then_TEXT:10000 to_4000:40000,then_TEXT:4000
+q1440.smode.ucrtbase.ascii.w,ccs=UNICODE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:40000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.ucrtbase.ascii.w,ccs=UTF-16LE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:40000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.ucrtbase.ascii.rb,ccs=UTF-8	OK	0x00000000	-	 to_8000:8000,then_TEXT:8000 to_40000:8000,then_TEXT:40000 to_20000:8000,then_TEXT:10000 to_10000:8000,then_TEXT:10000 to_4000:8000,then_TEXT:4000
+q1440.smode.ucrtbase.ascii.r+,ccs=UTF-8	OK	0x00000000	-	 to_8000:40000,then_TEXT:8000 to_40000:40000,then_TEXT:40000 to_20000:40000,then_TEXT:10000 to_10000:40000,then_TEXT:10000 to_4000:40000,then_TEXT:4000
+q1440.smode.ucrtbase.ascii.a,ccs=UTF-8	OK	0x00000000	-	 to_8000:40000,then_TEXT:8000 to_40000:40000,then_TEXT:40000 to_20000:40000,then_TEXT:10000 to_10000:40000,then_TEXT:10000 to_4000:40000,then_TEXT:4000
+q1440.smode.ucrtbase.ascii.r	OK	0x00000000	-	 to_8000:4000,then_TEXT:8000 to_40000:4000,then_TEXT:40000 to_20000:4000,then_TEXT:10000 to_10000:4000,then_TEXT:10000 to_4000:4000,then_TEXT:4000
+q1440.smode.ucrtbase.ascii.rb	OK	0x00000000	-	 to_8000:8000,then_TEXT:8000 to_40000:8000,then_TEXT:40000 to_20000:8000,then_TEXT:10000 to_10000:8000,then_TEXT:10000 to_4000:8000,then_TEXT:4000
+q1440.smode.ucrtbase.utf8_bom.r,ccs=UTF-8	OK	0x00000000	-	 to_8000:40000,then_TEXT:8000 to_40000:40000,then_TEXT:40000 to_20000:40000,then_TEXT:10000 to_10000:40000,then_TEXT:10000 to_4000:40000,then_TEXT:4000
+q1440.smode.ucrtbase.utf8_bom.r,ccs=UNICODE	OK	0x00000000	-	 to_8000:40000,then_TEXT:8000 to_40000:40000,then_TEXT:40000 to_20000:40000,then_TEXT:10000 to_10000:40000,then_TEXT:10000 to_4000:40000,then_TEXT:4000
+q1440.smode.ucrtbase.utf8_bom.r,ccs=UTF-16LE	OK	0x00000000	-	 to_8000:40000,then_TEXT:8000 to_40000:40000,then_TEXT:40000 to_20000:40000,then_TEXT:10000 to_10000:40000,then_TEXT:10000 to_4000:40000,then_TEXT:4000
+q1440.smode.ucrtbase.utf8_bom.w,ccs=UTF-8	OK	0x00000000	-	 to_8000:40000,then_TEXT:8000 to_40000:40000,then_TEXT:40000 to_20000:40000,then_TEXT:10000 to_10000:40000,then_TEXT:10000 to_4000:40000,then_TEXT:4000
+q1440.smode.ucrtbase.utf8_bom.w,ccs=UNICODE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:40000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.ucrtbase.utf8_bom.w,ccs=UTF-16LE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:40000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.ucrtbase.utf8_bom.rb,ccs=UTF-8	OK	0x00000000	-	 to_8000:8000,then_TEXT:8000 to_40000:8000,then_TEXT:40000 to_20000:8000,then_TEXT:10000 to_10000:8000,then_TEXT:10000 to_4000:8000,then_TEXT:4000
+q1440.smode.ucrtbase.utf8_bom.r+,ccs=UTF-8	OK	0x00000000	-	 to_8000:40000,then_TEXT:8000 to_40000:40000,then_TEXT:40000 to_20000:40000,then_TEXT:10000 to_10000:40000,then_TEXT:10000 to_4000:40000,then_TEXT:4000
+q1440.smode.ucrtbase.utf8_bom.a,ccs=UTF-8	OK	0x00000000	-	 to_8000:40000,then_TEXT:8000 to_40000:40000,then_TEXT:40000 to_20000:40000,then_TEXT:10000 to_10000:40000,then_TEXT:10000 to_4000:40000,then_TEXT:4000
+q1440.smode.ucrtbase.utf8_bom.r	OK	0x00000000	-	 to_8000:4000,then_TEXT:8000 to_40000:4000,then_TEXT:40000 to_20000:4000,then_TEXT:10000 to_10000:4000,then_TEXT:10000 to_4000:4000,then_TEXT:4000
+q1440.smode.ucrtbase.utf8_bom.rb	OK	0x00000000	-	 to_8000:8000,then_TEXT:8000 to_40000:8000,then_TEXT:40000 to_20000:8000,then_TEXT:10000 to_10000:8000,then_TEXT:10000 to_4000:8000,then_TEXT:4000
+q1440.smode.ucrtbase.utf16_bom.r,ccs=UTF-8	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:40000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.ucrtbase.utf16_bom.r,ccs=UNICODE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:40000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.ucrtbase.utf16_bom.r,ccs=UTF-16LE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:40000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.ucrtbase.utf16_bom.w,ccs=UTF-8	OK	0x00000000	-	 to_8000:40000,then_TEXT:8000 to_40000:40000,then_TEXT:40000 to_20000:40000,then_TEXT:10000 to_10000:40000,then_TEXT:10000 to_4000:40000,then_TEXT:4000
+q1440.smode.ucrtbase.utf16_bom.w,ccs=UNICODE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:40000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.ucrtbase.utf16_bom.w,ccs=UTF-16LE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:40000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.ucrtbase.utf16_bom.rb,ccs=UTF-8	OK	0x00000000	-	 to_8000:8000,then_TEXT:8000 to_40000:8000,then_TEXT:40000 to_20000:8000,then_TEXT:10000 to_10000:8000,then_TEXT:10000 to_4000:8000,then_TEXT:4000
+q1440.smode.ucrtbase.utf16_bom.r+,ccs=UTF-8	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:40000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.ucrtbase.utf16_bom.a,ccs=UTF-8	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:40000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.ucrtbase.utf16_bom.r	OK	0x00000000	-	 to_8000:4000,then_TEXT:8000 to_40000:4000,then_TEXT:40000 to_20000:4000,then_TEXT:10000 to_10000:4000,then_TEXT:10000 to_4000:4000,then_TEXT:4000
+q1440.smode.ucrtbase.utf16_bom.rb	OK	0x00000000	-	 to_8000:8000,then_TEXT:8000 to_40000:8000,then_TEXT:40000 to_20000:8000,then_TEXT:10000 to_10000:8000,then_TEXT:10000 to_4000:8000,then_TEXT:4000
+q1440.smode.ucrtbase.end	INFO	-	-	starts=1
+q1440.smode.msvcrt.ascii.r,ccs=UTF-8	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.ascii.r,ccs=UNICODE	OK	0x00000000	-	 to_8000:4000,then_TEXT:8000 to_40000:4000,then_TEXT:10000 to_20000:4000,then_TEXT:10000 to_10000:4000,then_TEXT:10000 to_4000:4000,then_TEXT:4000
+q1440.smode.msvcrt.ascii.r,ccs=UTF-16LE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.ascii.w,ccs=UTF-8	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.ascii.w,ccs=UNICODE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.ascii.w,ccs=UTF-16LE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.ascii.rb,ccs=UTF-8	OK	0x00000000	-	 to_8000:8000,then_TEXT:8000 to_40000:8000,then_TEXT:10000 to_20000:8000,then_TEXT:10000 to_10000:8000,then_TEXT:10000 to_4000:8000,then_TEXT:4000
+q1440.smode.msvcrt.ascii.r+,ccs=UTF-8	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.ascii.a,ccs=UTF-8	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.ascii.r	OK	0x00000000	-	 to_8000:4000,then_TEXT:8000 to_40000:4000,then_TEXT:10000 to_20000:4000,then_TEXT:10000 to_10000:4000,then_TEXT:10000 to_4000:4000,then_TEXT:4000
+q1440.smode.msvcrt.ascii.rb	OK	0x00000000	-	 to_8000:8000,then_TEXT:8000 to_40000:8000,then_TEXT:10000 to_20000:8000,then_TEXT:10000 to_10000:8000,then_TEXT:10000 to_4000:8000,then_TEXT:4000
+q1440.smode.msvcrt.utf8_bom.r,ccs=UTF-8	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf8_bom.r,ccs=UNICODE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf8_bom.r,ccs=UTF-16LE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf8_bom.w,ccs=UTF-8	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf8_bom.w,ccs=UNICODE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf8_bom.w,ccs=UTF-16LE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf8_bom.rb,ccs=UTF-8	OK	0x00000000	-	 to_8000:8000,then_TEXT:8000 to_40000:8000,then_TEXT:10000 to_20000:8000,then_TEXT:10000 to_10000:8000,then_TEXT:10000 to_4000:8000,then_TEXT:4000
+q1440.smode.msvcrt.utf8_bom.r+,ccs=UTF-8	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf8_bom.a,ccs=UTF-8	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf8_bom.r	OK	0x00000000	-	 to_8000:4000,then_TEXT:8000 to_40000:4000,then_TEXT:10000 to_20000:4000,then_TEXT:10000 to_10000:4000,then_TEXT:10000 to_4000:4000,then_TEXT:4000
+q1440.smode.msvcrt.utf8_bom.rb	OK	0x00000000	-	 to_8000:8000,then_TEXT:8000 to_40000:8000,then_TEXT:10000 to_20000:8000,then_TEXT:10000 to_10000:8000,then_TEXT:10000 to_4000:8000,then_TEXT:4000
+q1440.smode.msvcrt.utf16_bom.r,ccs=UTF-8	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf16_bom.r,ccs=UNICODE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf16_bom.r,ccs=UTF-16LE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf16_bom.w,ccs=UTF-8	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf16_bom.w,ccs=UNICODE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf16_bom.w,ccs=UTF-16LE	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf16_bom.rb,ccs=UTF-8	OK	0x00000000	-	 to_8000:8000,then_TEXT:8000 to_40000:8000,then_TEXT:10000 to_20000:8000,then_TEXT:10000 to_10000:8000,then_TEXT:10000 to_4000:8000,then_TEXT:4000
+q1440.smode.msvcrt.utf16_bom.r+,ccs=UTF-8	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf16_bom.a,ccs=UTF-8	OK	0x00000000	-	 to_8000:10000,then_TEXT:8000 to_40000:10000,then_TEXT:10000 to_20000:10000,then_TEXT:10000 to_10000:10000,then_TEXT:10000 to_4000:10000,then_TEXT:4000
+q1440.smode.msvcrt.utf16_bom.r	OK	0x00000000	-	 to_8000:4000,then_TEXT:8000 to_40000:4000,then_TEXT:10000 to_20000:4000,then_TEXT:10000 to_10000:4000,then_TEXT:10000 to_4000:4000,then_TEXT:4000
+q1440.smode.msvcrt.utf16_bom.rb	OK	0x00000000	-	 to_8000:8000,then_TEXT:8000 to_40000:8000,then_TEXT:10000 to_20000:8000,then_TEXT:10000 to_10000:8000,then_TEXT:10000 to_4000:8000,then_TEXT:4000
+q1440.smode.msvcrt.end	INFO	-	-	starts=1
+q1440.keeps.ucrtbase.malloc_50M	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.realloc_50M_90M	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.realloc_90M_40M	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.free_40M	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.realloc_1M_3M	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.realloc_100_200	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.calloc_10M	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.rename	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.remove	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase._unlink	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase._wunlink	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase._wremove	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.fopen_fread_fclose	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.fopen_w_fwrite_fclose	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.fopen_w+	OK	0x00000000	-	ok=1 errno=22 doserrno=131 o_errno=5
+q1440.keeps.ucrtbase.tmpfile	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase._stat64	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase._getcwd	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase._chdir	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase._access	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase._mkdir_rmdir	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.setlocale	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.setlocale_C	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.system_exit_0	OK	0x00000000	-	ok=1 errno=5 doserrno=0 o_errno=5
+q1440.keeps.ucrtbase._beginthreadex	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.localtime_first	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase._flushall	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase._strdup_getenv	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.Sleep(1)	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.SleepEx(2,TRUE)	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.WaitForSingleObject_times_out	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.MsgWaitForMultipleObjects_times_out	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.LoadLibrary(version.dll)	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.LoadLibrary(cabinet.dll)	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.LoadLibrary(missing)	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.DeleteFile	OK	0x00000000	-	ok=0 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.DeleteFile(missing)	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.FindFirstFile	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.CreateFile	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.CreateFile(missing)	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.CopyFile	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.CreateProcess	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.CreateThread	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.RegOpenKey	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.CreateWindow_DestroyWindow	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.PeekMessage	OK	0x00000000	-	ok=1 errno=5 doserrno=6 o_errno=5
+q1440.keeps.ucrtbase.end	INFO	-	-	starts=1
+q1440.keeps.msvcrt.malloc_50M	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.realloc_50M_90M	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.realloc_90M_40M	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.free_40M	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.realloc_1M_3M	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.realloc_100_200	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.calloc_10M	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.rename	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.remove	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt._unlink	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt._wunlink	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt._wremove	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.fopen_fread_fclose	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.fopen_w_fwrite_fclose	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.fopen_w+	OK	0x00000000	-	ok=1 errno=22 doserrno=131
+q1440.keeps.msvcrt.tmpfile	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt._stat64	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt._getcwd	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt._chdir	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt._access	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt._mkdir_rmdir	OK	0x00000000	-	ok=0 errno=17 doserrno=183
+q1440.keeps.msvcrt.setlocale	OK	0x00000000	-	ok=1 errno=0 doserrno=6
+q1440.keeps.msvcrt.setlocale_C	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.system_exit_0	OK	0x00000000	-	ok=1 errno=5 doserrno=0
+q1440.keeps.msvcrt._beginthreadex	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.localtime_first	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt._flushall	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt._strdup_getenv	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.Sleep(1)	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.SleepEx(2,TRUE)	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.WaitForSingleObject_times_out	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.MsgWaitForMultipleObjects_times_out	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.LoadLibrary(version.dll)	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.LoadLibrary(cabinet.dll)	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.LoadLibrary(missing)	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.DeleteFile	OK	0x00000000	-	ok=0 errno=5 doserrno=6
+q1440.keeps.msvcrt.DeleteFile(missing)	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.FindFirstFile	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.CreateFile	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.CreateFile(missing)	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.CopyFile	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.CreateProcess	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.CreateThread	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.RegOpenKey	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.CreateWindow_DestroyWindow	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.PeekMessage	OK	0x00000000	-	ok=1 errno=5 doserrno=6
+q1440.keeps.msvcrt.end	INFO	-	-	starts=1
+q1440.popen.ucrtbase._popen_fgets_pclose	OK	0x00000000	-	after _popen errno=5 after fgets errno=5 text=[hi] _pclose=0 ok=1 errno=5 doserrno=6 o_errno=5
+q1440.popen.ucrtbase.end	INFO	-	-	starts=1
+q1440.popen.msvcrt._popen_fgets_pclose	OK	0x00000000	-	after _popen errno=0 after fgets errno=0 text=[hi] _pclose=0 ok=1 errno=0 doserrno=6
+q1440.popen.msvcrt.end	INFO	-	-	starts=1

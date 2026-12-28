@@ -1,0 +1,18 @@
+#oracle v2 suite=q1440sock3 ptr=4 groups=1
+q1440.again.the_same_listener.accepted_socket_got_the_end_and_is_open.no_bind.after_0_ms	OK	10022	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,still_waits other_side_recv=0 | ConnectEx=0/10022 once_more_after_100_ms=0/10022 
+q1440.again.the_same_listener.accepted_socket_got_the_end_and_is_open.no_bind.after_20_ms	OK	10022	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,still_waits other_side_recv=0 | ConnectEx=0/10022 once_more_after_100_ms=0/10022 
+q1440.again.the_same_listener.accepted_socket_got_the_end_and_is_open.bind_again.after_0_ms	OK	10022	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,still_waits other_side_recv=0 bind=-1/10022 | ConnectEx=0/10022 once_more_after_100_ms=0/10022 
+q1440.again.the_same_listener.accepted_socket_got_the_end_and_is_open.bind_again.after_20_ms	OK	10022	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,still_waits other_side_recv=0 bind=-1/10022 | ConnectEx=0/10022 once_more_after_100_ms=0/10022 
+q1440.again.another_listener.accepted_socket_closed_before.no_bind.after_0_ms	OK	0	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,then_1/0 | ConnectEx=0/997,then_1/0 local_port=same the_new_side_gets=5 
+q1440.again.another_listener.accepted_socket_closed_before.no_bind.after_20_ms	OK	0	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,then_1/0 | ConnectEx=0/997,then_1/0 local_port=same the_new_side_gets=5 
+q1440.again.another_listener.accepted_socket_closed_before.bind_again.after_0_ms	OK	0	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,then_1/0 bind=-1/10022 | ConnectEx=0/997,then_1/0 local_port=same the_new_side_gets=5 
+q1440.again.another_listener.accepted_socket_closed_before.bind_again.after_20_ms	OK	0	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,then_1/0 bind=-1/10022 | ConnectEx=0/997,then_1/0 local_port=same the_new_side_gets=5 
+q1440.again.another_listener.accepted_socket_open.no_bind.after_0_ms	OK	10022	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,still_waits | ConnectEx=0/10022 once_more_after_100_ms=0/10022 
+q1440.again.another_listener.accepted_socket_open.no_bind.after_20_ms	OK	10022	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,still_waits | ConnectEx=0/10022 once_more_after_100_ms=0/10022 
+q1440.again.another_listener.accepted_socket_open.bind_again.after_0_ms	OK	10022	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,still_waits bind=-1/10022 | ConnectEx=0/10022 once_more_after_100_ms=0/10022 
+q1440.again.another_listener.accepted_socket_open.bind_again.after_20_ms	OK	10022	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,still_waits bind=-1/10022 | ConnectEx=0/10022 once_more_after_100_ms=0/10022 
+q1440.again.another_listener.accepted_socket_got_the_end_and_is_open.no_bind.after_0_ms	OK	10022	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,still_waits other_side_recv=0 | ConnectEx=0/10022 once_more_after_100_ms=0/10022 
+q1440.again.another_listener.accepted_socket_got_the_end_and_is_open.no_bind.after_20_ms	OK	10022	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,still_waits other_side_recv=0 | ConnectEx=0/10022 once_more_after_100_ms=0/10022 
+q1440.again.another_listener.accepted_socket_got_the_end_and_is_open.bind_again.after_0_ms	OK	10022	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,still_waits other_side_recv=0 bind=-1/10022 | ConnectEx=0/10022 once_more_after_100_ms=0/10022 
+q1440.again.another_listener.accepted_socket_got_the_end_and_is_open.bind_again.after_20_ms	OK	10022	kept	ConnectEx=0/997,then_1/0 DisconnectEx=0/997,still_waits other_side_recv=0 bind=-1/10022 | ConnectEx=0/10022 once_more_after_100_ms=0/10022 
+q1440.again.end	INFO	-	-	starts=1

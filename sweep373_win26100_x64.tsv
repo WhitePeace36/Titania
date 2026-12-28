@@ -1,0 +1,54 @@
+#oracle v2 suite=q1440sock6 ptr=8 groups=3
+q1440.reg.as_documented	OK	0x00000000	-	0, registrationResult 0; then dequeue 0,1{1 key 1440}
+q1440.reg.with_count	OK	0x00000000	-	10022, registrationResult 119, count 85; then dequeue 258,0{0 key 0}
+q1440.reg.with_time	OK	0x00000000	-	10022, registrationResult 119; then dequeue 258,0{0 key 0}
+q1440.reg.with_time_and_count	OK	0x00000000	-	10022, registrationResult 119, count 85; then dequeue 258,0{0 key 0}
+q1440.reg.with_8_entries	OK	0x00000000	-	0, registrationResult 0, count 1; then dequeue 0,1{1 key 1440}
+q1440.reg.with_8_entries_time_0	OK	0x00000000	-	0, registrationResult 0, count 1; then dequeue 0,1{1 key 1440}
+q1440.reg.with_8_entries_no_count	OK	0x00000000	-	10022, registrationResult 119; then dequeue 258,0{0 key 0}
+q1440.reg.key_NULL	OK	0x00000000	-	0, registrationResult 0; then dequeue 0,1{1 key 0}
+q1440.reg.op_0	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.reg.op_0.trigger_0	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.reg.op_2	OK	0x00000000	-	0, registrationResult 0; then dequeue 258,0{0 key 0}
+q1440.reg.op_3	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.reg.op_4	OK	0x00000000	-	0, registrationResult 0; then dequeue 0,1{80 key 1440}
+q1440.reg.op_4.trigger_0	OK	0x00000000	-	0, registrationResult 0; then dequeue 0,1{80 key 1440}
+q1440.reg.op_8	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.reg.trigger_0	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.reg.trigger_level_only	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.reg.trigger_persistent_only	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.reg.trigger_level_edge	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.reg.trigger_oneshot_persistent	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.reg.trigger_10	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.reg.filter_0	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.reg.filter_2	OK	0x00000000	-	0, registrationResult 0; then dequeue 0,1{2 key 1440}
+q1440.reg.filter_4	OK	0x00000000	-	0, registrationResult 0; then dequeue 258,0{0 key 0}
+q1440.reg.filter_7	OK	0x00000000	-	0, registrationResult 0; then dequeue 0,1{3 key 1440}
+q1440.reg.filter_8	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.reg.filter_40	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.reg.filter_80	OK	0x00000000	-	0, registrationResult 10022; then dequeue 258,0{0 key 0}
+q1440.reg.no_socket	OK	0x00000000	-	10038, registrationResult 119; then dequeue 258,0{0 key 0}
+q1440.reg.twice	OK	0x00000000	-	0, registrationResult 0;0, registrationResult 0; then dequeue 0,1{1 key 1440}
+q1440.reg.no_registration_no_entries	OK	0x00000000	-	87, registrationResult 119; then dequeue 258,0{0 key 0}
+q1440.reg.end	INFO	-	-	starts=1
+q1440.again.level_persistent.in.room_1	OK	0x00000000	-	 register:0(reg 0) empty:258,0 10_unread:0,1{1} again:0,1{1} again:0,1{1} 7_unread:0,1{1} again:0,1{1} 3_more:0,1{1} again:0,1{1} all_read:258,0 again:258,0 1_more:0,1{1} again:0,1{1} peer_closed:0,1{1} again:0,1{1} closed:258,0 again:258,0
+q1440.again.level_persistent.in.room_8	OK	0x00000000	-	 register:0(reg 0) empty:258,0 10_unread:0,1{1} again:0,1{1} again:0,1{1} 7_unread:0,1{1} again:0,1{1} 3_more:0,1{1} again:0,1{1} all_read:258,0 again:258,0 1_more:0,1{1} again:0,1{1} peer_closed:0,1{1} again:0,1{1} closed:258,0 again:258,0
+q1440.again.level_persistent.out.room_8	OK	0x00000000	-	 register:0(reg 0) empty:0,1{2} 10_unread:0,1{2} again:0,1{2} again:0,1{2} 7_unread:0,1{2} again:0,1{2} 3_more:0,1{2} again:0,1{2} all_read:0,1{2} again:0,1{2} 1_more:0,1{2} again:0,1{2} peer_closed:0,1{2} again:0,1{2} closed:258,0 again:258,0
+q1440.again.level_persistent.in_out_hangup.room_8	OK	0x00000000	-	 register:0(reg 0) empty:0,1{2} 10_unread:0,1{2} again:0,1{3} again:0,1{3} 7_unread:0,1{3} again:0,1{3} 3_more:0,1{3} again:0,1{3} all_read:0,1{3} again:0,1{2} 1_more:0,1{2} again:0,1{3} peer_closed:0,1{3} again:0,1{7} closed:258,0 again:258,0
+q1440.again.level_oneshot.in.room_1	OK	0x00000000	-	 register:0(reg 0) empty:258,0 10_unread:0,1{1} again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 register_again:0 then:0,1{1} again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.again.level_oneshot.in.room_8	OK	0x00000000	-	 register:0(reg 0) empty:258,0 10_unread:0,1{1} again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 register_again:0 then:0,1{1} again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.again.level_oneshot.out.room_8	OK	0x00000000	-	 register:0(reg 0) empty:0,1{2} 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 register_again:0 then:0,1{2} again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.again.level_oneshot.in_out_hangup.room_8	OK	0x00000000	-	 register:0(reg 0) empty:0,1{2} 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 register_again:0 then:0,1{3} again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.again.edge_persistent.in.room_1	OK	0x00000000	-	 register:0(reg 0) empty:258,0 10_unread:0,1{1} again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:0,1{1} again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.again.edge_persistent.in.room_8	OK	0x00000000	-	 register:0(reg 0) empty:258,0 10_unread:0,1{1} again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:0,1{1} again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.again.edge_persistent.out.room_8	OK	0x00000000	-	 register:0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.again.edge_persistent.in_out_hangup.room_8	OK	0x00000000	-	 register:0(reg 0) empty:258,0 10_unread:0,1{1} again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:0,1{1} again:258,0 peer_closed:0,1{4} again:258,0 closed:258,0 again:258,0
+q1440.again.edge_oneshot.in.room_1	OK	0x00000000	-	 register:0(reg 0) empty:258,0 10_unread:0,1{1} again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 register_again:0 then:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.again.edge_oneshot.in.room_8	OK	0x00000000	-	 register:0(reg 0) empty:258,0 10_unread:0,1{1} again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 register_again:0 then:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.again.edge_oneshot.out.room_8	OK	0x00000000	-	 register:0(reg 0) empty:258,0 10_unread:258,0 again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 register_again:0 then:258,0 again:258,0 peer_closed:258,0 again:258,0 closed:258,0 again:258,0
+q1440.again.edge_oneshot.in_out_hangup.room_8	OK	0x00000000	-	 register:0(reg 0) empty:258,0 10_unread:0,1{1} again:258,0 again:258,0 7_unread:258,0 again:258,0 3_more:258,0 again:258,0 all_read:258,0 again:258,0 1_more:258,0 again:258,0 register_again:0 then:258,0 again:258,0 peer_closed:0,1{4} again:258,0 closed:258,0 again:258,0
+q1440.again.end	INFO	-	-	starts=1
+q1440.select.refused_connect.readexcept	OK	0x00000000	-	connect=-1/10035 select=1/0 except after 2000 ms; again=1/0 except at once; SO_ERROR=10061
+q1440.select.refused_connect.writeexcept	OK	0x00000000	-	connect=-1/10035 select=1/0 except after 2000 ms; again=1/0 except at once; SO_ERROR=10061
+q1440.select.refused_connect.readwriteexcept	OK	0x00000000	-	connect=-1/10035 select=1/0 except after 2000 ms; again=1/0 except at once; SO_ERROR=10061
+q1440.select.end	INFO	-	-	starts=1

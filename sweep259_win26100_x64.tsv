@@ -1,0 +1,7 @@
+#oracle v2 suite=q1440revoke5 ptr=8 groups=1
+q1440.silent.WsAbortChannel_after_1_s	OK	0x00000000	-	WsOpenChannel=00000000_after_0_s WsSendMessage=803D0004_after_1_s WsAbortChannel=00000000_after_0_s ; the_server: handshake_fails; the_list_was_asked_for=1
+q1440.silent.async	OK	0x00000000	-	WsOpenChannel=003D0000_after_0_s callback=00000000_after_0_s_on_another_thread WsSendMessage=003D0000_after_0_s callback=00000000_after_15_s_on_another_thread ; the_server: handshake_fails request; the_list_was_asked_for=1
+q1440.silent.async.WsAbortChannel_after_1_s	OK	0x00000000	-	WsOpenChannel=003D0000_after_0_s callback=00000000_after_0_s_on_another_thread WsSendMessage=003D0000_after_0_s callback=803D0004_after_1_s_on_another_thread WsAbortChannel=00000000_after_0_s ; the_server: handshake_fails; the_list_was_asked_for=1
+q1440.silent.all_timeouts_2000	OK	0x00000000	-	WsOpenChannel=00000000_after_0_s WsSendMessage=00000000_after_15_s ; the_server: handshake_fails request; the_list_was_asked_for=1
+q1440.silent.ignore_10	OK	0x00000000	-	WsOpenChannel=00000000_after_0_s WsSendMessage=00000000_after_15_s ; the_server: handshake_fails request; the_list_was_asked_for=1
+q1440.silent.end	INFO	-	-	starts=1

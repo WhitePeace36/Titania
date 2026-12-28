@@ -1,0 +1,1 @@
+q1440.s134_ui_gdi.S134-WO-52.gdi_bitmap_zero_dim_and_dibsection_getobject

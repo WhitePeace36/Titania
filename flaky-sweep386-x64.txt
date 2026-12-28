@@ -1,0 +1,11 @@
+q1440.pace11c.D3D11.composition_without_a_target.alone
+q1440.pace12.D3D12.FLIP_DISCARD.client_area_0x0
+q1440.pace12.D3D12.FLIP_DISCARD.cloaked
+q1440.pace12.D3D12.FLIP_DISCARD.covered
+q1440.pace12.D3D12.FLIP_DISCARD.hidden
+q1440.pace12.D3D12.FLIP_DISCARD.minimized
+q1440.pace12.D3D12.FLIP_DISCARD.minimized_before_the_swapchain
+q1440.pace12.D3D12.FLIP_DISCARD.never_shown
+q1440.pace12.D3D12.FLIP_DISCARD.off_the_screen
+q1440.pace12.D3D12.FLIP_DISCARD.shown
+q1440.pace12c.D3D12.composition_without_a_target.alone

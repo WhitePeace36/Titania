@@ -1,0 +1,79 @@
+#oracle v2 suite=q1440ldr4 ptr=4 groups=8
+q1440.once.InitOnceExecuteOnce.RaiseException.then_again	OK	0x00000000	-	 first=EXC:E0001440 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=1B9F741
+q1440.once.InitOnceExecuteOnce.RaiseException.then_BeginInitialize	OK	0x00000000	-	 first=EXC:E0001440 value=1 CHECK_ONLY=0/31 pending=7 ASYNC=0/87 pending=7 value=1
+q1440.once.InitOnceExecuteOnce.RaiseException.then_Complete_and_again	OK	0x00000000	-	 first=EXC:E0001440 value=1 CHECK_ONLY=0/31 pending=7 Complete(INIT_FAILED)=1 value=0 the next call=1/-1 callbacks=2 value=1442
+q1440.once.InitOnceExecuteOnce.access_violation.then_again	OK	0x00000000	-	 first=EXC:C0000005 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=1A8F901
+q1440.once.InitOnceExecuteOnce.access_violation.then_BeginInitialize	OK	0x00000000	-	 first=EXC:C0000005 value=1 CHECK_ONLY=0/31 pending=7 ASYNC=0/87 pending=7 value=1
+q1440.once.InitOnceExecuteOnce.access_violation.then_Complete_and_again	OK	0x00000000	-	 first=EXC:C0000005 value=1 CHECK_ONLY=0/31 pending=7 Complete(INIT_FAILED)=1 value=0 the next call=1/-1 callbacks=2 value=1442
+q1440.once.InitOnceExecuteOnce.longjmp.then_again	OK	0x00000000	-	left by longjmp value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=133FCE1
+q1440.once.InitOnceExecuteOnce.longjmp.then_BeginInitialize	OK	0x00000000	-	left by longjmp value=1 CHECK_ONLY=0/31 pending=7 ASYNC=0/87 pending=7 value=1
+q1440.once.InitOnceExecuteOnce.longjmp.then_Complete_and_again	OK	0x00000000	-	left by longjmp value=1 CHECK_ONLY=0/31 pending=7 Complete(INIT_FAILED)=1 value=0 the next call=1/-1 callbacks=2 value=1442
+q1440.once.InitOnceExecuteOnce.returns_FALSE.then_again	OK	0x00000000	-	 first=0/1234 value=0 CHECK_ONLY=0/31 pending=7 the next call=1/-1 callbacks=2 value=1442
+q1440.once.InitOnceExecuteOnce.returns_FALSE.then_BeginInitialize	OK	0x00000000	-	 first=0/1234 value=0 CHECK_ONLY=0/31 pending=7 ASYNC=1 pending=1 value=3
+q1440.once.InitOnceExecuteOnce.returns_FALSE.then_Complete_and_again	OK	0x00000000	-	 first=0/1234 value=0 CHECK_ONLY=0/31 pending=7 Complete(INIT_FAILED)=0/31 value=0 the next call=1/-1 callbacks=2 value=1442
+q1440.once.InitOnceExecuteOnce.returns_TRUE.then_again	OK	0x00000000	-	 first=1 value=2 CHECK_ONLY=1 pending=0 the next call=1/-1 callbacks=1 value=2
+q1440.once.InitOnceExecuteOnce.returns_TRUE.then_BeginInitialize	OK	0x00000000	-	 first=1 value=2 CHECK_ONLY=1 pending=0 ASYNC=1 pending=0 value=2
+q1440.once.InitOnceExecuteOnce.returns_TRUE.then_Complete_and_again	OK	0x00000000	-	 first=1 value=2 CHECK_ONLY=1 pending=0 Complete(INIT_FAILED)=0/31 value=2 the next call=1/-1 callbacks=1 value=2
+q1440.once.RtlRunOnceExecuteOnce.RaiseException.then_again	OK	0x00000000	-	 first=EXC:E0001440 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=1BBFCF1
+q1440.once.RtlRunOnceExecuteOnce.RaiseException.then_BeginInitialize	OK	0x00000000	-	 first=EXC:E0001440 value=1 CHECK_ONLY=0/31 pending=7 ASYNC=0/87 pending=7 value=1
+q1440.once.RtlRunOnceExecuteOnce.RaiseException.then_Complete_and_again	OK	0x00000000	-	 first=EXC:E0001440 value=1 CHECK_ONLY=0/31 pending=7 Complete(INIT_FAILED)=1 value=0 the next call=0/-1 callbacks=2 value=1442
+q1440.once.RtlRunOnceExecuteOnce.access_violation.then_again	OK	0x00000000	-	 first=EXC:C0000005 value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=14DF9D1
+q1440.once.RtlRunOnceExecuteOnce.access_violation.then_BeginInitialize	OK	0x00000000	-	 first=EXC:C0000005 value=1 CHECK_ONLY=0/31 pending=7 ASYNC=0/87 pending=7 value=1
+q1440.once.RtlRunOnceExecuteOnce.access_violation.then_Complete_and_again	OK	0x00000000	-	 first=EXC:C0000005 value=1 CHECK_ONLY=0/31 pending=7 Complete(INIT_FAILED)=1 value=0 the next call=0/-1 callbacks=2 value=1442
+q1440.once.RtlRunOnceExecuteOnce.longjmp.then_again	OK	0x00000000	-	left by longjmp value=1 CHECK_ONLY=0/31 pending=7 the next call of another thread WAITS callbacks=1 value=10CFB71
+q1440.once.RtlRunOnceExecuteOnce.longjmp.then_BeginInitialize	OK	0x00000000	-	left by longjmp value=1 CHECK_ONLY=0/31 pending=7 ASYNC=0/87 pending=7 value=1
+q1440.once.RtlRunOnceExecuteOnce.longjmp.then_Complete_and_again	OK	0x00000000	-	left by longjmp value=1 CHECK_ONLY=0/31 pending=7 Complete(INIT_FAILED)=1 value=0 the next call=0/-1 callbacks=2 value=1442
+q1440.once.RtlRunOnceExecuteOnce.returns_FALSE.then_again	OK	0x00000000	-	 first=C0000001/1234 value=0 CHECK_ONLY=0/31 pending=7 the next call=0/-1 callbacks=2 value=1442
+q1440.once.RtlRunOnceExecuteOnce.returns_FALSE.then_BeginInitialize	OK	0x00000000	-	 first=C0000001/1234 value=0 CHECK_ONLY=0/31 pending=7 ASYNC=1 pending=1 value=3
+q1440.once.RtlRunOnceExecuteOnce.returns_FALSE.then_Complete_and_again	OK	0x00000000	-	 first=C0000001/1234 value=0 CHECK_ONLY=0/31 pending=7 Complete(INIT_FAILED)=0/31 value=0 the next call=0/-1 callbacks=2 value=1442
+q1440.once.RtlRunOnceExecuteOnce.returns_TRUE.then_again	OK	0x00000000	-	 first=0 value=2 CHECK_ONLY=1 pending=0 the next call=0/-1 callbacks=1 value=2
+q1440.once.RtlRunOnceExecuteOnce.returns_TRUE.then_BeginInitialize	OK	0x00000000	-	 first=0 value=2 CHECK_ONLY=1 pending=0 ASYNC=1 pending=0 value=2
+q1440.once.RtlRunOnceExecuteOnce.returns_TRUE.then_Complete_and_again	OK	0x00000000	-	 first=0 value=2 CHECK_ONLY=1 pending=0 Complete(INIT_FAILED)=0/31 value=2 the next call=0/-1 callbacks=1 value=2
+q1440.once.end	INFO	-	-	starts=31
+q1440.icu.as_it_is	OK	0x00000000	-	GetUserDefaultLocaleName=en-US GetUserDefaultLCID=409 system=en-US UI language=409 thread=409; uloc_getDefault=en_US@calendar=gregorian;currency=usd;fw=sun;hours=h12;measure=ussystem; after SetThreadLocale(fr-FR)=en_US@calendar=gregorian;currency=usd;fw=sun;hours=h12;measure=ussystem; after SetThreadUILanguage(fr-FR)=en_US@calendar=gregorian;currency=usd;fw=sun;hours=h12;measure=ussystem; after uloc_setDefault(ja_JP)=ja_JP; after uloc_setDefault(NULL)=en_US@calendar=gregorian;currency=usd;fw=sun;hours=h12;measure=ussystem error 0
+q1440.icu.user_de-DE	OK	0x00000000	-	GetUserDefaultLocaleName=de-DE GetUserDefaultLCID=407 system=en-US UI language=409 thread=409; uloc_getDefault=de_DE@calendar=gregorian;currency=eur;fw=sun;hours=h12;measure=ussystem; after SetThreadLocale(fr-FR)=de_DE@calendar=gregorian;currency=eur;fw=sun;hours=h12;measure=ussystem; after SetThreadUILanguage(fr-FR)=de_DE@calendar=gregorian;currency=eur;fw=sun;hours=h12;measure=ussystem; after uloc_setDefault(ja_JP)=ja_JP; after uloc_setDefault(NULL)=de_DE@calendar=gregorian;currency=eur;fw=sun;hours=h12;measure=ussystem error 0
+q1440.icu.user_tr-TR	OK	0x00000000	-	GetUserDefaultLocaleName=tr-TR GetUserDefaultLCID=41F system=en-US UI language=409 thread=409; uloc_getDefault=tr_TR@calendar=gregorian;currency=try;fw=sun;hours=h12;measure=ussystem; after SetThreadLocale(fr-FR)=tr_TR@calendar=gregorian;currency=try;fw=sun;hours=h12;measure=ussystem; after SetThreadUILanguage(fr-FR)=tr_TR@calendar=gregorian;currency=try;fw=sun;hours=h12;measure=ussystem; after uloc_setDefault(ja_JP)=ja_JP; after uloc_setDefault(NULL)=tr_TR@calendar=gregorian;currency=try;fw=sun;hours=h12;measure=ussystem error 0
+q1440.icu.user_zh-Hant-TW	OK	0x00000000	-	GetUserDefaultLocaleName=zh-TW GetUserDefaultLCID=404 system=en-US UI language=409 thread=409; uloc_getDefault=zh_TW@calendar=gregorian;currency=twd;fw=sun;hours=h12;measure=ussystem; after SetThreadLocale(fr-FR)=zh_TW@calendar=gregorian;currency=twd;fw=sun;hours=h12;measure=ussystem; after SetThreadUILanguage(fr-FR)=zh_TW@calendar=gregorian;currency=twd;fw=sun;hours=h12;measure=ussystem; after uloc_setDefault(ja_JP)=ja_JP; after uloc_setDefault(NULL)=zh_TW@calendar=gregorian;currency=twd;fw=sun;hours=h12;measure=ussystem error 0
+q1440.icu.user_sr-Latn-RS	OK	0x00000000	-	GetUserDefaultLocaleName=sr-Latn-RS GetUserDefaultLCID=241A system=en-US UI language=409 thread=409; uloc_getDefault=sr_Latn_RS@calendar=gregorian;currency=rsd;fw=sun;hours=h12;measure=ussystem; after SetThreadLocale(fr-FR)=sr_Latn_RS@calendar=gregorian;currency=rsd;fw=sun;hours=h12;measure=ussystem; after SetThreadUILanguage(fr-FR)=sr_Latn_RS@calendar=gregorian;currency=rsd;fw=sun;hours=h12;measure=ussystem; after uloc_setDefault(ja_JP)=ja_JP; after uloc_setDefault(NULL)=sr_Latn_RS@calendar=gregorian;currency=rsd;fw=sun;hours=h12;measure=ussystem error 0
+q1440.icu.user_de-DE_phoneb	OK	0x00000000	-	GetUserDefaultLocaleName=de-DE_phoneb GetUserDefaultLCID=10407 system=en-US UI language=409 thread=409; uloc_getDefault=de_DE@calendar=gregorian;collation=phonebook;currency=eur;fw=sun;hours=h12;measure=ussystem; after SetThreadLocale(fr-FR)=de_DE@calendar=gregorian;collation=phonebook;currency=eur;fw=sun;hours=h12;measure=ussystem; after SetThreadUILanguage(fr-FR)=de_DE@calendar=gregorian;collation=phonebook;currency=eur;fw=sun;hours=h12;measure=ussystem; after uloc_setDefault(ja_JP)=ja_JP; after uloc_setDefault(NULL)=de_DE@calendar=gregorian;collation=phonebook;currency=eur;fw=sun;hours=h12;measure=ussystem error 0
+q1440.icu.end	INFO	-	-	starts=1
+q1440.res.kernel32.dll	OK	0x00000000	-	 #1 EnumResourceNamesW(RT_VERSION)=yes #1 ; ExW(LN)=yes #1 ; ExW(MUI)=yes; FindResource(1,RT_VERSION)=found "MUI" #11 #16 ; EnumResourceTypesW=yes (3 types) ; RT_MANIFEST=no/1813
+q1440.res.kernelbase.dll	OK	0x00000000	-	 #1 EnumResourceNamesW(RT_VERSION)=yes #1 ; ExW(LN)=yes #1 ; ExW(MUI)=yes; FindResource(1,RT_VERSION)=found "MOFDATA" "MUI" #11 #16 ; EnumResourceTypesW=yes (4 types) ; RT_MANIFEST=no/1813
+q1440.res.ntdll.dll	OK	0x00000000	-	 #1 EnumResourceNamesW(RT_VERSION)=yes #1 ; ExW(LN)=yes #1 ; ExW(MUI)=yes; FindResource(1,RT_VERSION)=found "MUI" #11 #16 ; EnumResourceTypesW=yes (3 types) ; RT_MANIFEST=no/1813
+q1440.res.user32.dll	OK	0x00000000	-	 #1 EnumResourceNamesW(RT_VERSION)=yes #1 ; ExW(LN)=yes #1 ; ExW(MUI)=yes; FindResource(1,RT_VERSION)=found "MUI" "WEVT_TEMPLATE" #1 #2 #3 #4 #5 #6 #11 #12 #14 #16 ; EnumResourceTypesW=yes (13 types) ; RT_MANIFEST=no/1813
+q1440.res.advapi32.dll	OK	0x00000000	-	 #1 EnumResourceNamesW(RT_VERSION)=yes #1 ; ExW(LN)=yes #1 ; ExW(MUI)=yes; FindResource(1,RT_VERSION)=found "MUI" #6 #10 #16 ; EnumResourceTypesW=yes (4 types) ; RT_MANIFEST=no/1813
+q1440.res.msvcrt.dll	OK	0x00000000	-	 #1 EnumResourceNamesW(RT_VERSION)=yes #1 ; ExW(LN)=yes ; ExW(MUI)=no/15100; FindResource(1,RT_VERSION)=found #16 ; EnumResourceTypesW=yes (1 types) ; RT_MANIFEST=no/1813
+q1440.res.ucrtbase.dll	OK	0x00000000	-	 #1 EnumResourceNamesW(RT_VERSION)=yes #1 ; ExW(LN)=yes ; ExW(MUI)=no/15100; FindResource(1,RT_VERSION)=found #16 ; EnumResourceTypesW=yes (1 types) ; RT_MANIFEST=no/1813
+q1440.res.shell32.dll	OK	0x00000000	-	 #1 EnumResourceNamesW(RT_VERSION)=yes #1 ; ExW(LN)=yes #1 ; ExW(MUI)=yes; FindResource(1,RT_VERSION)=found "AVI" "LIBRARY" "MUI" "ORDERSTREAM" "TYPELIB" "UIFILE" "XML" "XSD" #1 #2 #3 #4 ; EnumResourceTypesW=yes (19 types) #124 #127 ; RT_MANIFEST=yes
+q1440.res.version.dll	OK	0x00000000	-	 #1 EnumResourceNamesW(RT_VERSION)=yes #1 ; ExW(LN)=yes ; ExW(MUI)=no/15100; FindResource(1,RT_VERSION)=found #16 ; EnumResourceTypesW=yes (1 types) ; RT_MANIFEST=no/1813
+q1440.res.d3d11.dll	OK	0x00000000	-	 #1 EnumResourceNamesW(RT_VERSION)=yes #1 ; ExW(LN)=yes ; ExW(MUI)=no/15100; FindResource(1,RT_VERSION)=found "WEVT_TEMPLATE" #11 #16 ; EnumResourceTypesW=yes (3 types) ; RT_MANIFEST=no/1813
+q1440.res.end	INFO	-	-	starts=1
+q1440.dtlc.no_TLS_directory.DisableThreadLibraryCalls	OK	0x00000000	-	DONT_CALL_FOR_THREADS before=0 call=yes after=1; a thread then: no call; FreeLibrary=yes DllMain:PROCESS_DETACH
+q1440.dtlc.no_TLS_directory.LdrDisableThreadCalloutsForDll	OK	0x00000000	-	DONT_CALL_FOR_THREADS before=0 call=0 after=1; a thread then: no call; FreeLibrary=yes DllMain:PROCESS_DETACH
+q1440.dtlc.TLS_directory_without_callbacks.DisableThreadLibraryCalls	OK	0x00000000	-	DONT_CALL_FOR_THREADS before=0 call=yes after=1; a thread then: no call; FreeLibrary=yes DllMain:PROCESS_DETACH
+q1440.dtlc.TLS_directory_without_callbacks.LdrDisableThreadCalloutsForDll	OK	0x00000000	-	DONT_CALL_FOR_THREADS before=0 call=0 after=1; a thread then: no call; FreeLibrary=yes DllMain:PROCESS_DETACH
+q1440.dtlc.TLS_directory_with_a_callback.DisableThreadLibraryCalls	OK	0x00000000	-	DONT_CALL_FOR_THREADS before=0 call=yes after=1; a thread then: no call; FreeLibrary=yes DllMain:PROCESS_DETACH
+q1440.dtlc.TLS_directory_with_a_callback.LdrDisableThreadCalloutsForDll	OK	0x00000000	-	DONT_CALL_FOR_THREADS before=0 call=0 after=1; a thread then: no call; FreeLibrary=yes DllMain:PROCESS_DETACH
+q1440.dtlc.frees_itself_in_ATTACH	OK	0x00000000	-	LoadLibrary=a handle: DllMain:PROCESS_ATTACH FreeLibrary(self)=1; loaded=0 ; FreeLibrary=no/126:; loaded=0
+q1440.dtlc.frees_itself_twice_in_ATTACH	OK	0x00000000	-	LoadLibrary=a handle: DllMain:PROCESS_ATTACH FreeLibrary(self)=1 FreeLibrary(self)=0; loaded=0 ; FreeLibrary=no/126:; loaded=0
+q1440.dtlc.frees_itself_in_ATTACH_and_returns_FALSE	OK	0x00000000	-	LoadLibrary=NULL/1114: DllMain:PROCESS_ATTACH FreeLibrary(self)=1; loaded=0
+q1440.dtlc.end	INFO	-	-	starts=10
+q1440.race.io.DLL_gone	OK	0x00000000	-	CreateThreadpoolIo=1 FreeLibrary=yes: DllMain:PROCESS_DETACH loaded=0 callbacks=0 the read is done
+q1440.race.io.DLL_there	OK	0x00000000	-	CreateThreadpoolIo=1 callbacks=1 the read is done
+q1440.race.timer.DLL_gone	OK	0x00000000	-	 FreeLibrary=yes: DllMain:PROCESS_DETACH loaded=0 callbacks=0
+q1440.race.timer.DLL_there	OK	0x00000000	-	 callbacks=1
+q1440.race.wait.DLL_gone	OK	0x00000000	-	 FreeLibrary=yes: DllMain:PROCESS_DETACH loaded=0 callbacks=0
+q1440.race.wait.DLL_there	OK	0x00000000	-	 callbacks=1
+q1440.race.TrySubmitThreadpoolCallback.DLL_gone	OK	0x00000000	-	 FreeLibrary=yes: DllMain:PROCESS_DETACH loaded=0 TrySubmit=yes callbacks=0
+q1440.race.TrySubmitThreadpoolCallback.DLL_there	OK	0x00000000	-	 TrySubmit=yes callbacks=1
+q1440.race.end	INFO	-	-	starts=9
+q1440.unwind.end	INFO	-	-	starts=1
+q1440.view.end	INFO	-	-	starts=1
+q1440.args.RtlGetFeatureToggleConfiguration	OK	0x00000000	-	first return at +292: ret n, 16 bytes
+q1440.args.RtlGetFeatureTogglesChangeToken	OK	0x00000000	-	first return at +5: ret, 0 bytes; called with one pointer: result small, the pointer's place written
+q1440.args.RtlNotifyFeatureToggleUsage	OK	0x00000000	-	first return at +199: ret n, 16 bytes
+q1440.args.RtlQueryFeatureConfiguration	OK	0x00000000	-	first return at +277: ret n, 16 bytes
+q1440.args.RtlQueryFeatureConfigurationChangeStamp	OK	0x00000000	-	first return at +35: ret, 0 bytes
+q1440.args.RtlNotifyFeatureUsage	OK	0x00000000	-	first return at +91: ret n, 4 bytes
+q1440.args.RtlQueryAllFeatureConfigurations	OK	0x00000000	-	first return at +100: ret n, 16 bytes
+q1440.args.end	INFO	-	-	starts=2

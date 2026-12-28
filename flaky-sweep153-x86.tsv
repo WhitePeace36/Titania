@@ -1,0 +1,18 @@
+1	q1440.chain.certificate_not_distrusted.identification_level.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=not_asked; CertOpenStore(Disallowed)=NULL/00000005; chain=FALSE/00000005
+2	q1440.chain.certificate_not_distrusted.identification_level.first_chain	OK	1	kept	(impersonation) deny=0 key_reads=0; first_chain=not_asked; CertOpenStore(Disallowed)=NULL/00000005; chain=FALSE/00000005
+3	q1440.chain.certificate_not_distrusted.identification_level.first_chain	SKIP:no_certificate	-	-	-
+1	q1440.chain.certificate_not_distrusted.SystemCertificates_denied.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=TRUE status=00000020 policy=800B0109; CertOpenStore(Disallowed)=opened,it_is_missing; chain=TRUE status=00000020 policy=800B0109
+2	q1440.chain.certificate_not_distrusted.SystemCertificates_denied.second_chain_in_the_process	OK	1	kept	(impersonation) deny=0 key_reads=5; first_chain=TRUE status=00000020 policy=800B0109; CertOpenStore(Disallowed)=opened,it_is_missing; chain=TRUE status=00000020 policy=800B0109
+3	q1440.chain.certificate_not_distrusted.SystemCertificates_denied.second_chain_in_the_process	SKIP:no_certificate	-	-	-
+1	q1440.store.CERT_STORE_CTRL_RESYNC.Certificates_denied	OK	0	5	certificates: before=3 after=3; the_held_one: new_pointer; another_one: same_pointer; new_property_visible=0
+2	q1440.store.CERT_STORE_CTRL_RESYNC.Certificates_denied	OK	0	5	certificates: before=3 after=3; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+3	q1440.store.CERT_STORE_CTRL_RESYNC.Certificates_denied	OK	0	5	certificates: before=3 after=3; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+1	q1440.store.CERT_STORE_CTRL_RESYNC.key_denied	OK	1	2148081668	certificates: before=3 after=3; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+2	q1440.store.CERT_STORE_CTRL_RESYNC.key_denied	OK	1	2148081668	certificates: before=3 after=3; the_held_one: new_pointer; another_one: same_pointer; new_property_visible=0
+3	q1440.store.CERT_STORE_CTRL_RESYNC.key_denied	OK	1	2148081668	certificates: before=3 after=3; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+1	q1440.store.CERT_STORE_CTRL_RESYNC.one_added	OK	1	2148081668	certificates: before=3 after=4; the_held_one: new_pointer; another_one: same_pointer; new_property_visible=0
+2	q1440.store.CERT_STORE_CTRL_RESYNC.one_added	OK	1	2148081668	certificates: before=3 after=4; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+3	q1440.store.CERT_STORE_CTRL_RESYNC.one_added	OK	1	2148081668	certificates: before=3 after=4; the_held_one: new_pointer; another_one: new_pointer; new_property_visible=0
+1	q1440.store.CERT_STORE_CTRL_RESYNC.one_deleted_that_is_held	OK	1	2148081668	certificates: before=3 after=2; the_held_one: gone; another_one: same_pointer; new_property_visible=0
+2	q1440.store.CERT_STORE_CTRL_RESYNC.one_deleted_that_is_held	OK	1	2148081668	certificates: before=3 after=2; the_held_one: gone; another_one: new_pointer; new_property_visible=0
+3	q1440.store.CERT_STORE_CTRL_RESYNC.one_deleted_that_is_held	OK	1	2148081668	certificates: before=3 after=2; the_held_one: gone; another_one: new_pointer; new_property_visible=0

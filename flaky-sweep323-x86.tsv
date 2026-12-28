@@ -1,0 +1,1011 @@
+1	q1440.p1.ExpandEnvironmentStrings n=-1 L=7	OK	0x00000000	-	A r=8 e=-1 o=-1 wr=8 nul=7 | W r=8 e=-1 o=-1 wr=8 nul=7
+2	q1440.p1.ExpandEnvironmentStrings n=-1 L=7	OK	0x00000000	-	A EXC c0000005 | W r=8 e=-1 o=-1 wr=8 nul=7
+3	q1440.p1.ExpandEnvironmentStrings n=-1 L=7	OK	0x00000000	-	A EXC c0000005 | W r=8 e=-1 o=-1 wr=8 nul=7
+1	q1440.p1.ExpandEnvironmentStrings n=300 L=7	OK	0x00000000	-	A r=8 e=-1 o=-1 wr=8 nul=7 | W r=8 e=-1 o=-1 wr=8 nul=7
+2	q1440.p1.ExpandEnvironmentStrings n=300 L=7	OK	0x00000000	-	A EXC c0000005 | W r=8 e=-1 o=-1 wr=8 nul=7
+3	q1440.p1.ExpandEnvironmentStrings n=300 L=7	OK	0x00000000	-	A EXC c0000005 | W r=8 e=-1 o=-1 wr=8 nul=7
+1	q1440.p1.ExpandEnvironmentStrings n=40000 L=7	OK	0x00000000	-	A r=8 e=-1 o=-1 wr=8 nul=7 | W r=8 e=-1 o=-1 wr=8 nul=7
+2	q1440.p1.ExpandEnvironmentStrings n=40000 L=7	OK	0x00000000	-	A EXC c0000005 | W r=8 e=-1 o=-1 wr=8 nul=7
+3	q1440.p1.ExpandEnvironmentStrings n=40000 L=7	OK	0x00000000	-	A EXC c0000005 | W r=8 e=-1 o=-1 wr=8 nul=7
+1	q1440.p1.FinalPathBadF length	OK	0x00000000	-	0
+2	q1440.p1.FinalPathBadF length	OK	0x00000000	-	0
+3	q1440.p1.FinalPathBadF length	OK	0x00000000	-	13
+1	q1440.p1.FinalPathBadF n=-1 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.FinalPathBadF n=-1 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.FinalPathBadF n=-1 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=14 nul=13 | W r=13 e=0 o=-1 wr=1 nul=0
+1	q1440.p1.FinalPathBadF n=0 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.FinalPathBadF n=0 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.FinalPathBadF n=0 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=0 nul=-1 | W r=14 e=8 o=-1 wr=0 nul=-1
+1	q1440.p1.FinalPathBadF n=1 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.FinalPathBadF n=1 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.FinalPathBadF n=1 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=0 nul=-1 | W r=14 e=8 o=-1 wr=0 nul=-1
+1	
+2	
+3	q1440.p1.FinalPathBadF n=12 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=0 nul=-1 | W r=14 e=8 o=-1 wr=0 nul=-1
+1	
+2	
+3	q1440.p1.FinalPathBadF n=13 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=0 nul=-1 | W r=14 e=8 o=-1 wr=0 nul=-1
+1	
+2	
+3	q1440.p1.FinalPathBadF n=14 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=14 nul=13 | W r=13 e=0 o=-1 wr=14 nul=13
+1	
+2	
+3	q1440.p1.FinalPathBadF n=15 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=14 nul=13 | W r=13 e=0 o=-1 wr=14 nul=13
+1	q1440.p1.FinalPathBadF n=2 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.FinalPathBadF n=2 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.FinalPathBadF n=2 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=0 nul=-1 | W r=14 e=8 o=-1 wr=0 nul=-1
+1	q1440.p1.FinalPathBadF n=300 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.FinalPathBadF n=300 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.FinalPathBadF n=300 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=14 nul=13 | W r=13 e=0 o=-1 wr=14 nul=13
+1	q1440.p1.FinalPathBadF n=40000 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.FinalPathBadF n=40000 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.FinalPathBadF n=40000 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=14 nul=13 | W r=13 e=0 o=-1 wr=14 nul=13
+1	q1440.p1.FinalPathBadF n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.FinalPathBadF n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.FinalPathBadF n=NULL,0 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=0 nul=-1 | W r=14 e=8 o=-1 wr=0 nul=-1
+1	q1440.p1.FinalPathBadF n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.FinalPathBadF n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.FinalPathBadF n=NULL,300 L=13	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetClassName n=-1 L=6	OK	0x00000000	-	A EXC c0000005 | W r=0 e=1400 o=-1 wr=0 nul=-1
+2	q1440.p1.GetClassName n=-1 L=6	OK	0x00000000	-	A EXC c0000005 | W r=0 e=1400 o=-1 wr=0 nul=-1
+3	q1440.p1.GetClassName n=-1 L=6	OK	0x00000000	-	A EXC c0000005 | W r=6 e=-1 o=-1 wr=7 nul=6
+1	q1440.p1.GetComputerName length	OK	0x00000000	-	0
+2	q1440.p1.GetComputerName length	OK	0x00000000	-	13
+3	q1440.p1.GetComputerName length	OK	0x00000000	-	13
+1	q1440.p1.GetComputerName n=-1 L=0	OK	0x00000000	-	A r=1 e=203 o=0 wr=1 nul=0 | W r=1 e=203 o=13 wr=14 nul=0
+2	
+3	
+1	
+2	q1440.p1.GetComputerName n=-1 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+3	q1440.p1.GetComputerName n=-1 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+1	q1440.p1.GetComputerName n=0 L=0	OK	0x00000000	-	A r=0 e=111 o=1 wr=0 nul=-1 | W r=0 e=111 o=14 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.GetComputerName n=0 L=13	OK	0x00000000	-	A r=0 e=111 o=14 wr=0 nul=-1 | W r=0 e=111 o=14 wr=0 nul=-1
+3	q1440.p1.GetComputerName n=0 L=13	OK	0x00000000	-	A r=0 e=111 o=14 wr=0 nul=-1 | W r=0 e=111 o=14 wr=0 nul=-1
+1	q1440.p1.GetComputerName n=1 L=0	OK	0x00000000	-	A r=1 e=203 o=0 wr=1 nul=0 | W r=0 e=111 o=14 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.GetComputerName n=1 L=13	OK	0x00000000	-	A r=0 e=111 o=14 wr=0 nul=-1 | W r=0 e=111 o=14 wr=0 nul=-1
+3	q1440.p1.GetComputerName n=1 L=13	OK	0x00000000	-	A r=0 e=111 o=14 wr=0 nul=-1 | W r=0 e=111 o=14 wr=0 nul=-1
+1	
+2	q1440.p1.GetComputerName n=12 L=13	OK	0x00000000	-	A r=0 e=111 o=14 wr=0 nul=-1 | W r=0 e=111 o=14 wr=0 nul=-1
+3	q1440.p1.GetComputerName n=12 L=13	OK	0x00000000	-	A r=0 e=111 o=14 wr=0 nul=-1 | W r=0 e=111 o=14 wr=0 nul=-1
+1	
+2	q1440.p1.GetComputerName n=13 L=13	OK	0x00000000	-	A r=0 e=111 o=14 wr=0 nul=-1 | W r=0 e=111 o=14 wr=0 nul=-1
+3	q1440.p1.GetComputerName n=13 L=13	OK	0x00000000	-	A r=0 e=111 o=14 wr=0 nul=-1 | W r=0 e=111 o=14 wr=0 nul=-1
+1	
+2	q1440.p1.GetComputerName n=14 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+3	q1440.p1.GetComputerName n=14 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+1	
+2	q1440.p1.GetComputerName n=15 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+3	q1440.p1.GetComputerName n=15 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+1	q1440.p1.GetComputerName n=2 L=0	OK	0x00000000	-	A r=1 e=203 o=0 wr=1 nul=0 | W r=0 e=111 o=14 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.GetComputerName n=2 L=13	OK	0x00000000	-	A r=0 e=111 o=14 wr=0 nul=-1 | W r=0 e=111 o=14 wr=0 nul=-1
+3	q1440.p1.GetComputerName n=2 L=13	OK	0x00000000	-	A r=0 e=111 o=14 wr=0 nul=-1 | W r=0 e=111 o=14 wr=0 nul=-1
+1	q1440.p1.GetComputerName n=300 L=0	OK	0x00000000	-	A r=1 e=203 o=0 wr=1 nul=0 | W r=1 e=203 o=13 wr=14 nul=0
+2	
+3	
+1	
+2	q1440.p1.GetComputerName n=300 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+3	q1440.p1.GetComputerName n=300 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+1	q1440.p1.GetComputerName n=40000 L=0	OK	0x00000000	-	A r=1 e=203 o=0 wr=1 nul=0 | W r=1 e=203 o=13 wr=14 nul=0
+2	
+3	
+1	
+2	q1440.p1.GetComputerName n=40000 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+3	q1440.p1.GetComputerName n=40000 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+1	q1440.p1.GetComputerName n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=111 o=1 wr=0 nul=-1 | W r=0 e=111 o=14 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.GetComputerName n=NULL,0 L=13	OK	0x00000000	-	A r=0 e=111 o=14 wr=0 nul=-1 | W r=0 e=111 o=14 wr=0 nul=-1
+3	q1440.p1.GetComputerName n=NULL,0 L=13	OK	0x00000000	-	A r=0 e=111 o=14 wr=0 nul=-1 | W r=0 e=111 o=14 wr=0 nul=-1
+1	q1440.p1.GetComputerName n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+2	
+3	
+1	
+2	q1440.p1.GetComputerName n=NULL,300 L=13	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetComputerName n=NULL,300 L=13	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetComputerNameEx0 length	OK	0x00000000	-	0
+2	q1440.p1.GetComputerNameEx0 length	OK	0x00000000	-	13
+3	q1440.p1.GetComputerNameEx0 length	OK	0x00000000	-	13
+1	q1440.p1.GetComputerNameEx0 n=-1 L=0	OK	0x00000000	-	A r=1 e=203 o=0 wr=1 nul=0 | W r=1 e=203 o=13 wr=14 nul=0
+2	
+3	
+1	
+2	q1440.p1.GetComputerNameEx0 n=-1 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+3	q1440.p1.GetComputerNameEx0 n=-1 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+1	q1440.p1.GetComputerNameEx0 n=0 L=0	OK	0x00000000	-	A r=0 e=234 o=1 wr=0 nul=-1 | W r=0 e=234 o=14 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.GetComputerNameEx0 n=0 L=13	OK	0x00000000	-	A r=0 e=234 o=14 wr=0 nul=-1 | W r=0 e=234 o=14 wr=0 nul=-1
+3	q1440.p1.GetComputerNameEx0 n=0 L=13	OK	0x00000000	-	A r=0 e=234 o=14 wr=0 nul=-1 | W r=0 e=234 o=14 wr=0 nul=-1
+1	q1440.p1.GetComputerNameEx0 n=1 L=0	OK	0x00000000	-	A r=1 e=203 o=0 wr=1 nul=0 | W r=0 e=234 o=14 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.GetComputerNameEx0 n=1 L=13	OK	0x00000000	-	A r=0 e=234 o=14 wr=0 nul=-1 | W r=0 e=234 o=14 wr=0 nul=-1
+3	q1440.p1.GetComputerNameEx0 n=1 L=13	OK	0x00000000	-	A r=0 e=234 o=14 wr=0 nul=-1 | W r=0 e=234 o=14 wr=0 nul=-1
+1	
+2	q1440.p1.GetComputerNameEx0 n=12 L=13	OK	0x00000000	-	A r=0 e=234 o=14 wr=0 nul=-1 | W r=0 e=234 o=14 wr=0 nul=-1
+3	q1440.p1.GetComputerNameEx0 n=12 L=13	OK	0x00000000	-	A r=0 e=234 o=14 wr=0 nul=-1 | W r=0 e=234 o=14 wr=0 nul=-1
+1	
+2	q1440.p1.GetComputerNameEx0 n=13 L=13	OK	0x00000000	-	A r=0 e=234 o=14 wr=0 nul=-1 | W r=0 e=234 o=14 wr=0 nul=-1
+3	q1440.p1.GetComputerNameEx0 n=13 L=13	OK	0x00000000	-	A r=0 e=234 o=14 wr=0 nul=-1 | W r=0 e=234 o=14 wr=0 nul=-1
+1	
+2	q1440.p1.GetComputerNameEx0 n=14 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+3	q1440.p1.GetComputerNameEx0 n=14 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+1	
+2	q1440.p1.GetComputerNameEx0 n=15 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+3	q1440.p1.GetComputerNameEx0 n=15 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+1	q1440.p1.GetComputerNameEx0 n=2 L=0	OK	0x00000000	-	A r=1 e=203 o=0 wr=1 nul=0 | W r=0 e=234 o=14 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.GetComputerNameEx0 n=2 L=13	OK	0x00000000	-	A r=0 e=234 o=14 wr=0 nul=-1 | W r=0 e=234 o=14 wr=0 nul=-1
+3	q1440.p1.GetComputerNameEx0 n=2 L=13	OK	0x00000000	-	A r=0 e=234 o=14 wr=0 nul=-1 | W r=0 e=234 o=14 wr=0 nul=-1
+1	q1440.p1.GetComputerNameEx0 n=300 L=0	OK	0x00000000	-	A r=1 e=203 o=0 wr=1 nul=0 | W r=1 e=203 o=13 wr=14 nul=0
+2	
+3	
+1	
+2	q1440.p1.GetComputerNameEx0 n=300 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+3	q1440.p1.GetComputerNameEx0 n=300 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+1	q1440.p1.GetComputerNameEx0 n=40000 L=0	OK	0x00000000	-	A r=1 e=203 o=0 wr=1 nul=0 | W r=1 e=203 o=13 wr=14 nul=0
+2	
+3	
+1	
+2	q1440.p1.GetComputerNameEx0 n=40000 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+3	q1440.p1.GetComputerNameEx0 n=40000 L=13	OK	0x00000000	-	A r=1 e=203 o=13 wr=14 nul=13 | W r=1 e=203 o=13 wr=14 nul=13
+1	q1440.p1.GetComputerNameEx0 n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=234 o=1 wr=0 nul=-1 | W r=0 e=234 o=14 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.GetComputerNameEx0 n=NULL,0 L=13	OK	0x00000000	-	A r=0 e=234 o=14 wr=0 nul=-1 | W r=0 e=234 o=14 wr=0 nul=-1
+3	q1440.p1.GetComputerNameEx0 n=NULL,0 L=13	OK	0x00000000	-	A r=0 e=234 o=14 wr=0 nul=-1 | W r=0 e=234 o=14 wr=0 nul=-1
+1	q1440.p1.GetComputerNameEx0 n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=87 o=300 wr=0 nul=-1 | W r=0 e=87 o=300 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.GetComputerNameEx0 n=NULL,300 L=13	OK	0x00000000	-	A r=0 e=87 o=300 wr=0 nul=-1 | W r=0 e=87 o=300 wr=0 nul=-1
+3	q1440.p1.GetComputerNameEx0 n=NULL,300 L=13	OK	0x00000000	-	A r=0 e=87 o=300 wr=0 nul=-1 | W r=0 e=87 o=300 wr=0 nul=-1
+1	q1440.p1.GetDllDirectory length	OK	0x00000000	-	10
+2	q1440.p1.GetDllDirectory length	OK	0x0000DEAD	-	STANDS STILL
+3	q1440.p1.GetDllDirectory length	OK	0x0000DEAD	-	STANDS STILL
+1	q1440.p1.GetDllDirectory n=-1 L=10	OK	0x00000000	-	A r=9 e=-1 o=-1 wr=11 nul=10 | W r=10 e=0 o=-1 wr=11 nul=10
+2	
+3	
+1	q1440.p1.GetDllDirectory n=0 L=10	OK	0x0000DEAD	-	STANDS STILL
+2	
+3	
+1	q1440.p1.GetDllDirectory n=1 L=10	OK	0x00000000	-	A r=11 e=-1 o=-1 wr=1 nul=0 | W r=11 e=0 o=-1 wr=1 nul=0
+2	
+3	
+1	q1440.p1.GetDllDirectory n=10 L=10	OK	0x00000000	-	A r=11 e=-1 o=-1 wr=10 nul=0 | W r=11 e=0 o=-1 wr=1 nul=0
+2	
+3	
+1	q1440.p1.GetDllDirectory n=11 L=10	OK	0x00000000	-	A r=9 e=-1 o=-1 wr=11 nul=10 | W r=10 e=0 o=-1 wr=11 nul=10
+2	
+3	
+1	q1440.p1.GetDllDirectory n=12 L=10	OK	0x00000000	-	A r=9 e=-1 o=-1 wr=11 nul=10 | W r=10 e=0 o=-1 wr=11 nul=10
+2	
+3	
+1	q1440.p1.GetDllDirectory n=2 L=10	OK	0x00000000	-	A r=11 e=-1 o=-1 wr=2 nul=0 | W r=11 e=0 o=-1 wr=1 nul=0
+2	
+3	
+1	q1440.p1.GetDllDirectory n=300 L=10	OK	0x00000000	-	A r=9 e=-1 o=-1 wr=11 nul=10 | W r=10 e=0 o=-1 wr=11 nul=10
+2	
+3	
+1	q1440.p1.GetDllDirectory n=40000 L=10	OK	0x00000000	-	A r=9 e=-1 o=-1 wr=11 nul=10 | W r=10 e=0 o=-1 wr=11 nul=10
+2	
+3	
+1	q1440.p1.GetDllDirectory n=9 L=10	OK	0x00000000	-	A r=11 e=-1 o=-1 wr=9 nul=0 | W r=11 e=0 o=-1 wr=1 nul=0
+2	
+3	
+1	q1440.p1.GetDllDirectory n=NULL,0 L=10	OK	0x00000000	-	A r=11 e=-1 o=-1 wr=0 nul=-1 | W r=11 e=0 o=-1 wr=0 nul=-1
+2	
+3	
+1	q1440.p1.GetDllDirectory n=NULL,300 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+2	
+3	
+1	q1440.p1.GetEnvironmentVariable n=-1 L=0	OK	0x00000000	-	A r=0 e=203 o=-1 wr=0 nul=-1 | W r=0 e=203 o=-1 wr=0 nul=-1
+2	q1440.p1.GetEnvironmentVariable n=-1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=203 o=-1 wr=0 nul=-1
+3	q1440.p1.GetEnvironmentVariable n=-1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=203 o=-1 wr=0 nul=-1
+1	q1440.p1.GetEnvironmentVariable n=-1 L=5	OK	0x00000000	-	A r=5 e=-1 o=-1 wr=6 nul=5 | W r=5 e=-1 o=-1 wr=6 nul=5
+2	q1440.p1.GetEnvironmentVariable n=-1 L=5	OK	0x00000000	-	A EXC c0000005 | W r=5 e=-1 o=-1 wr=6 nul=5
+3	q1440.p1.GetEnvironmentVariable n=-1 L=5	OK	0x00000000	-	A EXC c0000005 | W r=5 e=-1 o=-1 wr=6 nul=5
+1	q1440.p1.GetEnvironmentVariable n=300 L=0	OK	0x00000000	-	A r=0 e=203 o=-1 wr=0 nul=-1 | W r=0 e=203 o=-1 wr=0 nul=-1
+2	q1440.p1.GetEnvironmentVariable n=300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=203 o=-1 wr=0 nul=-1
+3	q1440.p1.GetEnvironmentVariable n=300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=203 o=-1 wr=0 nul=-1
+1	q1440.p1.GetEnvironmentVariable n=300 L=5	OK	0x00000000	-	A r=5 e=-1 o=-1 wr=6 nul=5 | W r=5 e=-1 o=-1 wr=6 nul=5
+2	q1440.p1.GetEnvironmentVariable n=300 L=5	OK	0x00000000	-	A EXC c0000005 | W r=5 e=-1 o=-1 wr=6 nul=5
+3	q1440.p1.GetEnvironmentVariable n=300 L=5	OK	0x00000000	-	A EXC c0000005 | W r=5 e=-1 o=-1 wr=6 nul=5
+1	q1440.p1.GetEnvironmentVariable n=40000 L=0	OK	0x00000000	-	A r=0 e=203 o=-1 wr=0 nul=-1 | W r=0 e=203 o=-1 wr=0 nul=-1
+2	q1440.p1.GetEnvironmentVariable n=40000 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=203 o=-1 wr=0 nul=-1
+3	q1440.p1.GetEnvironmentVariable n=40000 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=203 o=-1 wr=0 nul=-1
+1	q1440.p1.GetEnvironmentVariable n=40000 L=5	OK	0x00000000	-	A r=5 e=-1 o=-1 wr=6 nul=5 | W r=5 e=-1 o=-1 wr=6 nul=5
+2	q1440.p1.GetEnvironmentVariable n=40000 L=5	OK	0x00000000	-	A EXC c0000005 | W r=5 e=-1 o=-1 wr=6 nul=5
+3	q1440.p1.GetEnvironmentVariable n=40000 L=5	OK	0x00000000	-	A EXC c0000005 | W r=5 e=-1 o=-1 wr=6 nul=5
+1	q1440.p1.GetEnvironmentVariable n=NULL,0 L=5	OK	0x00000000	-	A EXC c0000005 | W r=6 e=-1 o=-1 wr=0 nul=-1
+2	q1440.p1.GetEnvironmentVariable n=NULL,0 L=5	OK	0x00000000	-	A r=6 e=-1 o=-1 wr=0 nul=-1 | W r=6 e=-1 o=-1 wr=0 nul=-1
+3	q1440.p1.GetEnvironmentVariable n=NULL,0 L=5	OK	0x00000000	-	A r=6 e=-1 o=-1 wr=0 nul=-1 | W r=6 e=-1 o=-1 wr=0 nul=-1
+1	q1440.p1.GetEnvironmentVariable n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=203 o=-1 wr=0 nul=-1 | W r=0 e=203 o=-1 wr=0 nul=-1
+2	q1440.p1.GetEnvironmentVariable n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=203 o=-1 wr=0 nul=-1
+3	q1440.p1.GetEnvironmentVariable n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=203 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFinalPathNameByHandle length	OK	0x00000000	-	0
+2	q1440.p1.GetFinalPathNameByHandle length	OK	0x00000000	-	0
+3	q1440.p1.GetFinalPathNameByHandle length	OK	0x00000000	-	13
+1	q1440.p1.GetFinalPathNameByHandle n=-1 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFinalPathNameByHandle n=-1 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetFinalPathNameByHandle n=-1 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=14 nul=13 | W r=13 e=0 o=-1 wr=1 nul=0
+1	q1440.p1.GetFinalPathNameByHandle n=0 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFinalPathNameByHandle n=0 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetFinalPathNameByHandle n=0 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=0 nul=-1 | W r=14 e=8 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFinalPathNameByHandle n=1 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFinalPathNameByHandle n=1 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetFinalPathNameByHandle n=1 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=0 nul=-1 | W r=14 e=8 o=-1 wr=0 nul=-1
+1	
+2	
+3	q1440.p1.GetFinalPathNameByHandle n=12 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=0 nul=-1 | W r=14 e=8 o=-1 wr=0 nul=-1
+1	
+2	
+3	q1440.p1.GetFinalPathNameByHandle n=13 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=0 nul=-1 | W r=14 e=8 o=-1 wr=0 nul=-1
+1	
+2	
+3	q1440.p1.GetFinalPathNameByHandle n=14 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=14 nul=13 | W r=13 e=0 o=-1 wr=14 nul=13
+1	
+2	
+3	q1440.p1.GetFinalPathNameByHandle n=15 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=14 nul=13 | W r=13 e=0 o=-1 wr=14 nul=13
+1	q1440.p1.GetFinalPathNameByHandle n=2 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFinalPathNameByHandle n=2 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetFinalPathNameByHandle n=2 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=0 nul=-1 | W r=14 e=8 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFinalPathNameByHandle n=300 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFinalPathNameByHandle n=300 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetFinalPathNameByHandle n=300 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=14 nul=13 | W r=13 e=0 o=-1 wr=14 nul=13
+1	q1440.p1.GetFinalPathNameByHandle n=40000 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFinalPathNameByHandle n=40000 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetFinalPathNameByHandle n=40000 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=14 nul=13 | W r=13 e=0 o=-1 wr=14 nul=13
+1	q1440.p1.GetFinalPathNameByHandle n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFinalPathNameByHandle n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetFinalPathNameByHandle n=NULL,0 L=13	OK	0x00000000	-	A r=13 e=0 o=-1 wr=0 nul=-1 | W r=14 e=8 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFinalPathNameByHandle n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFinalPathNameByHandle n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=6 o=-1 wr=0 nul=-1 | W r=0 e=6 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetFinalPathNameByHandle n=NULL,300 L=13	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetFullPathName n=-1 L=58	OK	0x00000000	-	A r=58 e=-1 o=-1 wr=59 nul=58 | W r=58 e=-1 o=-1 wr=600 nul=58
+2	q1440.p1.GetFullPathName n=-1 L=58	OK	0x00000000	-	A EXC c0000005 | W r=58 e=-1 o=-1 wr=600 nul=58
+3	q1440.p1.GetFullPathName n=-1 L=58	OK	0x00000000	-	A EXC c0000005 | W r=58 e=-1 o=-1 wr=600 nul=58
+1	q1440.p1.GetFullPathName n=0 L=58	OK	0x00000000	-	A r=59 e=-1 o=-1 wr=0 nul=-1 | W r=59 e=-1 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathName n=0 L=58	OK	0x00000000	-	A EXC c0000005 | W r=59 e=-1 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathName n=0 L=58	OK	0x00000000	-	A EXC c0000005 | W r=59 e=-1 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathName n=1 L=58	OK	0x00000000	-	A r=59 e=-1 o=-1 wr=0 nul=-1 | W r=59 e=-1 o=-1 wr=1 nul=0
+2	q1440.p1.GetFullPathName n=1 L=58	OK	0x00000000	-	A EXC c0000005 | W r=59 e=-1 o=-1 wr=1 nul=0
+3	q1440.p1.GetFullPathName n=1 L=58	OK	0x00000000	-	A EXC c0000005 | W r=59 e=-1 o=-1 wr=1 nul=0
+1	q1440.p1.GetFullPathName n=2 L=58	OK	0x00000000	-	A r=59 e=-1 o=-1 wr=0 nul=-1 | W r=59 e=-1 o=-1 wr=2 nul=0
+2	q1440.p1.GetFullPathName n=2 L=58	OK	0x00000000	-	A EXC c0000005 | W r=59 e=-1 o=-1 wr=2 nul=0
+3	q1440.p1.GetFullPathName n=2 L=58	OK	0x00000000	-	A EXC c0000005 | W r=59 e=-1 o=-1 wr=2 nul=0
+1	q1440.p1.GetFullPathName n=300 L=58	OK	0x00000000	-	A r=58 e=-1 o=-1 wr=59 nul=58 | W r=58 e=-1 o=-1 wr=300 nul=58
+2	q1440.p1.GetFullPathName n=300 L=58	OK	0x00000000	-	A EXC c0000005 | W r=58 e=-1 o=-1 wr=300 nul=58
+3	q1440.p1.GetFullPathName n=300 L=58	OK	0x00000000	-	A EXC c0000005 | W r=58 e=-1 o=-1 wr=300 nul=58
+1	q1440.p1.GetFullPathName n=40000 L=58	OK	0x00000000	-	A r=58 e=-1 o=-1 wr=59 nul=58 | W r=58 e=-1 o=-1 wr=600 nul=58
+2	q1440.p1.GetFullPathName n=40000 L=58	OK	0x00000000	-	A EXC c0000005 | W r=58 e=-1 o=-1 wr=600 nul=58
+3	q1440.p1.GetFullPathName n=40000 L=58	OK	0x00000000	-	A EXC c0000005 | W r=58 e=-1 o=-1 wr=600 nul=58
+1	q1440.p1.GetFullPathName n=57 L=58	OK	0x00000000	-	A r=59 e=-1 o=-1 wr=0 nul=-1 | W r=59 e=-1 o=-1 wr=57 nul=0
+2	q1440.p1.GetFullPathName n=57 L=58	OK	0x00000000	-	A EXC c0000005 | W r=59 e=-1 o=-1 wr=57 nul=0
+3	q1440.p1.GetFullPathName n=57 L=58	OK	0x00000000	-	A EXC c0000005 | W r=59 e=-1 o=-1 wr=57 nul=0
+1	q1440.p1.GetFullPathName n=58 L=58	OK	0x00000000	-	A r=59 e=-1 o=-1 wr=0 nul=-1 | W r=59 e=-1 o=-1 wr=58 nul=0
+2	q1440.p1.GetFullPathName n=58 L=58	OK	0x00000000	-	A EXC c0000005 | W r=59 e=-1 o=-1 wr=58 nul=0
+3	q1440.p1.GetFullPathName n=58 L=58	OK	0x00000000	-	A EXC c0000005 | W r=59 e=-1 o=-1 wr=58 nul=0
+1	q1440.p1.GetFullPathName n=59 L=58	OK	0x00000000	-	A r=58 e=-1 o=-1 wr=59 nul=58 | W r=58 e=-1 o=-1 wr=59 nul=58
+2	q1440.p1.GetFullPathName n=59 L=58	OK	0x00000000	-	A EXC c0000005 | W r=58 e=-1 o=-1 wr=59 nul=58
+3	q1440.p1.GetFullPathName n=59 L=58	OK	0x00000000	-	A EXC c0000005 | W r=58 e=-1 o=-1 wr=59 nul=58
+1	q1440.p1.GetFullPathName n=60 L=58	OK	0x00000000	-	A r=58 e=-1 o=-1 wr=59 nul=58 | W r=58 e=-1 o=-1 wr=60 nul=58
+2	q1440.p1.GetFullPathName n=60 L=58	OK	0x00000000	-	A EXC c0000005 | W r=58 e=-1 o=-1 wr=60 nul=58
+3	q1440.p1.GetFullPathName n=60 L=58	OK	0x00000000	-	A EXC c0000005 | W r=58 e=-1 o=-1 wr=60 nul=58
+1	q1440.p1.GetFullPathName n=NULL,0 L=58	OK	0x00000000	-	A r=59 e=-1 o=-1 wr=0 nul=-1 | W r=59 e=-1 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathName n=NULL,0 L=58	OK	0x00000000	-	A EXC c0000005 | W r=59 e=-1 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathName n=NULL,0 L=58	OK	0x00000000	-	A EXC c0000005 | W r=59 e=-1 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathName"" n=-1 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathName"" n=-1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathName"" n=-1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathName"" n=0 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathName"" n=0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathName"" n=0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathName"" n=1 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathName"" n=1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathName"" n=1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathName"" n=2 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathName"" n=2 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathName"" n=2 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathName"" n=300 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathName"" n=300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathName"" n=300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathName"" n=40000 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathName"" n=40000 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathName"" n=40000 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathName"" n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathName"" n=NULL,0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathName"" n=NULL,0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathName"" n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathName"" n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathName"" n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathNameNULL n=-1 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathNameNULL n=-1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathNameNULL n=-1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathNameNULL n=0 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathNameNULL n=0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathNameNULL n=0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathNameNULL n=1 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathNameNULL n=1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathNameNULL n=1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathNameNULL n=2 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathNameNULL n=2 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathNameNULL n=2 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathNameNULL n=300 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathNameNULL n=300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathNameNULL n=300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathNameNULL n=40000 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathNameNULL n=40000 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathNameNULL n=40000 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathNameNULL n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathNameNULL n=NULL,0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathNameNULL n=NULL,0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetFullPathNameNULL n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=123 o=-1 wr=0 nul=-1 | W r=0 e=123 o=-1 wr=0 nul=-1
+2	q1440.p1.GetFullPathNameNULL n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+3	q1440.p1.GetFullPathNameNULL n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=123 o=-1 wr=0 nul=-1
+1	q1440.p1.GetLongPathName length	OK	0x00000000	-	0
+2	q1440.p1.GetLongPathName length	OK	0x00000000	-	10
+3	q1440.p1.GetLongPathName length	OK	0x00000000	-	10
+1	q1440.p1.GetLongPathName n=-1 L=0	OK	0x00000000	-	A r=10 e=-1 o=-1 wr=11 nul=10 | W r=10 e=-1 o=-1 wr=11 nul=10
+2	
+3	
+1	
+2	q1440.p1.GetLongPathName n=-1 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetLongPathName n=-1 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetLongPathName n=0 L=0	OK	0x00000000	-	A r=11 e=-1 o=-1 wr=0 nul=-1 | W r=11 e=-1 o=-1 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.GetLongPathName n=0 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetLongPathName n=0 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetLongPathName n=1 L=0	OK	0x00000000	-	A r=11 e=-1 o=-1 wr=0 nul=-1 | W r=11 e=-1 o=-1 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.GetLongPathName n=1 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetLongPathName n=1 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	
+2	q1440.p1.GetLongPathName n=10 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetLongPathName n=10 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	
+2	q1440.p1.GetLongPathName n=11 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetLongPathName n=11 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	
+2	q1440.p1.GetLongPathName n=12 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetLongPathName n=12 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetLongPathName n=2 L=0	OK	0x00000000	-	A r=11 e=-1 o=-1 wr=0 nul=-1 | W r=11 e=-1 o=-1 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.GetLongPathName n=2 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetLongPathName n=2 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetLongPathName n=300 L=0	OK	0x00000000	-	A r=10 e=-1 o=-1 wr=11 nul=10 | W r=10 e=-1 o=-1 wr=11 nul=10
+2	
+3	
+1	
+2	q1440.p1.GetLongPathName n=300 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetLongPathName n=300 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetLongPathName n=40000 L=0	OK	0x00000000	-	A r=10 e=-1 o=-1 wr=11 nul=10 | W r=10 e=-1 o=-1 wr=11 nul=10
+2	
+3	
+1	
+2	q1440.p1.GetLongPathName n=40000 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetLongPathName n=40000 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	
+2	q1440.p1.GetLongPathName n=9 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetLongPathName n=9 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetLongPathName n=NULL,0 L=0	OK	0x00000000	-	A r=11 e=-1 o=-1 wr=0 nul=-1 | W r=11 e=-1 o=-1 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.GetLongPathName n=NULL,0 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetLongPathName n=NULL,0 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetLongPathName n=NULL,300 L=0	OK	0x00000000	-	A r=11 e=-1 o=-1 wr=0 nul=-1 | W EXC c0000005
+2	
+3	
+1	
+2	q1440.p1.GetLongPathName n=NULL,300 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetLongPathName n=NULL,300 L=10	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetMenuString length	OK	0x00000000	-	0
+2	q1440.p1.GetMenuString length	OK	0x00000000	-	0
+3	q1440.p1.GetMenuString length	OK	0x00000000	-	4
+1	q1440.p1.GetMenuString n=-1 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+2	q1440.p1.GetMenuString n=-1 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+3	
+1	
+2	
+3	q1440.p1.GetMenuString n=-1 L=4	OK	0x00000000	-	A r=4 e=-1 o=-1 wr=5 nul=4 | W r=4 e=-1 o=-1 wr=5 nul=0
+1	q1440.p1.GetMenuString n=0 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.GetMenuString n=0 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetMenuString n=0 L=4	OK	0x00000000	-	A r=4 e=-1 o=-1 wr=0 nul=-1 | W r=4 e=-1 o=-1 wr=0 nul=-1
+1	q1440.p1.GetMenuString n=1 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+2	q1440.p1.GetMenuString n=1 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+3	
+1	
+2	
+3	q1440.p1.GetMenuString n=1 L=4	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=1 nul=0 | W r=0 e=-1 o=-1 wr=1 nul=0
+1	q1440.p1.GetMenuString n=2 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+2	q1440.p1.GetMenuString n=2 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+3	
+1	
+2	
+3	q1440.p1.GetMenuString n=2 L=4	OK	0x00000000	-	A r=1 e=-1 o=-1 wr=2 nul=1 | W r=1 e=-1 o=-1 wr=2 nul=1
+1	
+2	
+3	q1440.p1.GetMenuString n=3 L=4	OK	0x00000000	-	A r=2 e=-1 o=-1 wr=3 nul=2 | W r=2 e=-1 o=-1 wr=3 nul=2
+1	q1440.p1.GetMenuString n=300 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+2	q1440.p1.GetMenuString n=300 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+3	
+1	
+2	
+3	q1440.p1.GetMenuString n=300 L=4	OK	0x00000000	-	A r=4 e=-1 o=-1 wr=5 nul=4 | W r=4 e=-1 o=-1 wr=5 nul=4
+1	
+2	
+3	q1440.p1.GetMenuString n=4 L=4	OK	0x00000000	-	A r=3 e=-1 o=-1 wr=4 nul=3 | W r=3 e=-1 o=-1 wr=4 nul=3
+1	q1440.p1.GetMenuString n=40000 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+2	q1440.p1.GetMenuString n=40000 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+3	
+1	
+2	
+3	q1440.p1.GetMenuString n=40000 L=4	OK	0x00000000	-	A r=4 e=-1 o=-1 wr=5 nul=4 | W r=4 e=-1 o=-1 wr=5 nul=4
+1	
+2	
+3	q1440.p1.GetMenuString n=5 L=4	OK	0x00000000	-	A r=4 e=-1 o=-1 wr=5 nul=4 | W r=4 e=-1 o=-1 wr=5 nul=4
+1	
+2	
+3	q1440.p1.GetMenuString n=6 L=4	OK	0x00000000	-	A r=4 e=-1 o=-1 wr=5 nul=4 | W r=4 e=-1 o=-1 wr=5 nul=4
+1	q1440.p1.GetMenuString n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.GetMenuString n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetMenuString n=NULL,0 L=4	OK	0x00000000	-	A r=4 e=-1 o=-1 wr=0 nul=-1 | W r=4 e=-1 o=-1 wr=0 nul=-1
+1	q1440.p1.GetMenuString n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+2	q1440.p1.GetMenuString n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	
+1	
+2	
+3	q1440.p1.GetMenuString n=NULL,300 L=4	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetModuleFileName n=-1 L=61	OK	0x00000000	-	A r=61 e=0 o=-1 wr=62 nul=61 | W r=61 e=0 o=-1 wr=62 nul=61
+2	q1440.p1.GetModuleFileName n=-1 L=61	OK	0x00000000	-	A EXC c0000005 | W r=61 e=0 o=-1 wr=62 nul=61
+3	q1440.p1.GetModuleFileName n=-1 L=61	OK	0x00000000	-	A EXC c0000005 | W r=61 e=0 o=-1 wr=62 nul=61
+1	q1440.p1.GetModuleFileName n=300 L=61	OK	0x00000000	-	A r=61 e=0 o=-1 wr=62 nul=61 | W r=61 e=0 o=-1 wr=62 nul=61
+2	q1440.p1.GetModuleFileName n=300 L=61	OK	0x00000000	-	A EXC c0000005 | W r=61 e=0 o=-1 wr=62 nul=61
+3	q1440.p1.GetModuleFileName n=300 L=61	OK	0x00000000	-	A EXC c0000005 | W r=61 e=0 o=-1 wr=62 nul=61
+1	q1440.p1.GetModuleFileName n=40000 L=61	OK	0x00000000	-	A r=61 e=0 o=-1 wr=62 nul=61 | W r=61 e=0 o=-1 wr=62 nul=61
+2	q1440.p1.GetModuleFileName n=40000 L=61	OK	0x00000000	-	A EXC c0000005 | W r=61 e=0 o=-1 wr=62 nul=61
+3	q1440.p1.GetModuleFileName n=40000 L=61	OK	0x00000000	-	A EXC c0000005 | W r=61 e=0 o=-1 wr=62 nul=61
+1	q1440.p1.GetModuleFileName n=60 L=61	OK	0x00000000	-	A r=0 e=8 o=-1 wr=0 nul=-1 | W r=60 e=122 o=-1 wr=60 nul=59
+2	q1440.p1.GetModuleFileName n=60 L=61	OK	0x00000000	-	A r=60 e=122 o=-1 wr=60 nul=59 | W r=60 e=122 o=-1 wr=60 nul=59
+3	q1440.p1.GetModuleFileName n=60 L=61	OK	0x00000000	-	A r=60 e=122 o=-1 wr=60 nul=59 | W r=60 e=122 o=-1 wr=60 nul=59
+1	q1440.p1.GetModuleFileName n=61 L=61	OK	0x00000000	-	A r=0 e=8 o=-1 wr=0 nul=-1 | W r=61 e=122 o=-1 wr=61 nul=60
+2	q1440.p1.GetModuleFileName n=61 L=61	OK	0x00000000	-	A r=61 e=122 o=-1 wr=61 nul=60 | W r=61 e=122 o=-1 wr=61 nul=60
+3	q1440.p1.GetModuleFileName n=61 L=61	OK	0x00000000	-	A r=61 e=122 o=-1 wr=61 nul=60 | W r=61 e=122 o=-1 wr=61 nul=60
+1	q1440.p1.GetModuleFileName n=62 L=61	OK	0x00000000	-	A r=0 e=8 o=-1 wr=0 nul=-1 | W r=61 e=0 o=-1 wr=62 nul=61
+2	q1440.p1.GetModuleFileName n=62 L=61	OK	0x00000000	-	A r=61 e=0 o=-1 wr=62 nul=61 | W r=61 e=0 o=-1 wr=62 nul=61
+3	q1440.p1.GetModuleFileName n=62 L=61	OK	0x00000000	-	A r=61 e=0 o=-1 wr=62 nul=61 | W r=61 e=0 o=-1 wr=62 nul=61
+1	q1440.p1.GetModuleFileName n=63 L=61	OK	0x00000000	-	A r=0 e=8 o=-1 wr=0 nul=-1 | W r=61 e=0 o=-1 wr=62 nul=61
+2	q1440.p1.GetModuleFileName n=63 L=61	OK	0x00000000	-	A r=61 e=0 o=-1 wr=62 nul=61 | W r=61 e=0 o=-1 wr=62 nul=61
+3	q1440.p1.GetModuleFileName n=63 L=61	OK	0x00000000	-	A r=61 e=0 o=-1 wr=62 nul=61 | W r=61 e=0 o=-1 wr=62 nul=61
+1	q1440.p1.GetTempPath n=-1 L=37	OK	0x00000000	-	A r=0 e=234 o=-1 wr=0 nul=-1 | W r=37 e=-1 o=-1 wr=600 nul=37
+2	q1440.p1.GetTempPath n=-1 L=37	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetTempPath n=-1 L=37	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetTempPath2 length	OK	0x00000000	-	37
+2	q1440.p1.GetTempPath2 length	OK	0x00000000	-	0
+3	q1440.p1.GetTempPath2 length	OK	0x00000000	-	0
+1	
+2	q1440.p1.GetTempPath2 n=-1 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetTempPath2 n=-1 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetTempPath2 n=-1 L=37	OK	0x00000000	-	A r=0 e=234 o=-1 wr=0 nul=-1 | W r=37 e=0 o=-1 wr=600 nul=37
+2	
+3	
+1	
+2	q1440.p1.GetTempPath2 n=0 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetTempPath2 n=0 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetTempPath2 n=0 L=37	OK	0x00000000	-	A r=38 e=0 o=-1 wr=0 nul=-1 | W r=38 e=0 o=-1 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.GetTempPath2 n=1 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetTempPath2 n=1 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetTempPath2 n=1 L=37	OK	0x00000000	-	A r=38 e=0 o=-1 wr=0 nul=-1 | W r=38 e=0 o=-1 wr=1 nul=0
+2	
+3	
+1	
+2	q1440.p1.GetTempPath2 n=2 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetTempPath2 n=2 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetTempPath2 n=2 L=37	OK	0x00000000	-	A r=38 e=0 o=-1 wr=0 nul=-1 | W r=38 e=0 o=-1 wr=2 nul=0
+2	
+3	
+1	
+2	q1440.p1.GetTempPath2 n=300 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetTempPath2 n=300 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetTempPath2 n=300 L=37	OK	0x00000000	-	A r=37 e=0 o=-1 wr=38 nul=37 | W r=37 e=0 o=-1 wr=300 nul=37
+2	
+3	
+1	q1440.p1.GetTempPath2 n=36 L=37	OK	0x00000000	-	A r=38 e=0 o=-1 wr=0 nul=-1 | W r=38 e=0 o=-1 wr=36 nul=0
+2	
+3	
+1	q1440.p1.GetTempPath2 n=37 L=37	OK	0x00000000	-	A r=38 e=0 o=-1 wr=0 nul=-1 | W r=38 e=0 o=-1 wr=37 nul=36
+2	
+3	
+1	q1440.p1.GetTempPath2 n=38 L=37	OK	0x00000000	-	A r=37 e=0 o=-1 wr=38 nul=37 | W r=37 e=0 o=-1 wr=38 nul=37
+2	
+3	
+1	q1440.p1.GetTempPath2 n=39 L=37	OK	0x00000000	-	A r=37 e=0 o=-1 wr=38 nul=37 | W r=37 e=0 o=-1 wr=39 nul=37
+2	
+3	
+1	
+2	q1440.p1.GetTempPath2 n=40000 L=0	OK	0x00000000	-	A r=0 e=8 o=-1 wr=0 nul=-1 | W EXC c0000005
+3	q1440.p1.GetTempPath2 n=40000 L=0	OK	0x00000000	-	A r=0 e=8 o=-1 wr=0 nul=-1 | W EXC c0000005
+1	q1440.p1.GetTempPath2 n=40000 L=37	OK	0x00000000	-	A EXC c0000005 | W r=37 e=0 o=-1 wr=600 nul=37
+2	
+3	
+1	
+2	q1440.p1.GetTempPath2 n=NULL,0 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetTempPath2 n=NULL,0 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetTempPath2 n=NULL,0 L=37	OK	0x00000000	-	A r=38 e=0 o=-1 wr=0 nul=-1 | W r=38 e=0 o=-1 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.GetTempPath2 n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.GetTempPath2 n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.GetTempPath2 n=NULL,300 L=37	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+2	
+3	
+1	q1440.p1.GetTextFace length	OK	0x00000000	-	0
+2	q1440.p1.GetTextFace length	OK	0x00000000	-	0
+3	q1440.p1.GetTextFace length	OK	0x00000000	-	6
+1	q1440.p1.GetTextFace n=-1 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.GetTextFace n=-1 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetTextFace n=-1 L=6	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.GetTextFace n=0 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.GetTextFace n=0 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetTextFace n=0 L=6	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.GetTextFace n=1 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+2	q1440.p1.GetTextFace n=1 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetTextFace n=1 L=6	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=1 nul=0 | W r=1 e=-1 o=-1 wr=1 nul=0
+1	q1440.p1.GetTextFace n=2 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+2	q1440.p1.GetTextFace n=2 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetTextFace n=2 L=6	OK	0x00000000	-	A r=1 e=-1 o=-1 wr=2 nul=1 | W r=2 e=-1 o=-1 wr=2 nul=1
+1	q1440.p1.GetTextFace n=300 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+2	q1440.p1.GetTextFace n=300 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetTextFace n=300 L=6	OK	0x00000000	-	A r=6 e=-1 o=-1 wr=7 nul=6 | W r=7 e=-1 o=-1 wr=7 nul=6
+1	q1440.p1.GetTextFace n=40000 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+2	q1440.p1.GetTextFace n=40000 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetTextFace n=40000 L=6	OK	0x00000000	-	A r=6 e=-1 o=-1 wr=7 nul=6 | W r=7 e=-1 o=-1 wr=7 nul=6
+1	
+2	
+3	q1440.p1.GetTextFace n=5 L=6	OK	0x00000000	-	A r=4 e=-1 o=-1 wr=5 nul=4 | W r=5 e=-1 o=-1 wr=5 nul=4
+1	
+2	
+3	q1440.p1.GetTextFace n=6 L=6	OK	0x00000000	-	A r=5 e=-1 o=-1 wr=6 nul=5 | W r=6 e=-1 o=-1 wr=6 nul=5
+1	
+2	
+3	q1440.p1.GetTextFace n=7 L=6	OK	0x00000000	-	A r=6 e=-1 o=-1 wr=7 nul=6 | W r=7 e=-1 o=-1 wr=7 nul=6
+1	
+2	
+3	q1440.p1.GetTextFace n=8 L=6	OK	0x00000000	-	A r=6 e=-1 o=-1 wr=7 nul=6 | W r=7 e=-1 o=-1 wr=7 nul=6
+1	q1440.p1.GetTextFace n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+2	q1440.p1.GetTextFace n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetTextFace n=NULL,0 L=6	OK	0x00000000	-	A r=7 e=-1 o=-1 wr=0 nul=-1 | W r=7 e=-1 o=-1 wr=0 nul=-1
+1	q1440.p1.GetTextFace n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+2	q1440.p1.GetTextFace n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetTextFace n=NULL,300 L=6	OK	0x00000000	-	A r=7 e=-1 o=-1 wr=0 nul=-1 | W r=7 e=-1 o=-1 wr=0 nul=-1
+1	q1440.p1.GetUserName n=NULL,0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=127 o=0 wr=0 nul=-1
+2	q1440.p1.GetUserName n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=127 o=0 wr=0 nul=-1 | W r=0 e=127 o=0 wr=0 nul=-1
+3	q1440.p1.GetUserName n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=127 o=0 wr=0 nul=-1 | W r=0 e=127 o=0 wr=0 nul=-1
+1	q1440.p1.GetUserName n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=127 o=300 wr=0 nul=-1
+2	q1440.p1.GetUserName n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=127 o=300 wr=0 nul=-1 | W r=0 e=127 o=300 wr=0 nul=-1
+3	q1440.p1.GetUserName n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=127 o=300 wr=0 nul=-1 | W r=0 e=127 o=300 wr=0 nul=-1
+1	q1440.p1.GetWindowText length	OK	0x00000000	-	0
+2	q1440.p1.GetWindowText length	OK	0x00000000	-	0
+3	q1440.p1.GetWindowText length	OK	0x00000000	-	5
+1	q1440.p1.GetWindowText n=-1 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=1 nul=0 | W r=0 e=1400 o=-1 wr=1 nul=0
+2	q1440.p1.GetWindowText n=-1 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=1 nul=0 | W r=0 e=1400 o=-1 wr=1 nul=0
+3	
+1	
+2	
+3	q1440.p1.GetWindowText n=-1 L=5	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=1 nul=0 | W r=0 e=0 o=-1 wr=1 nul=0
+1	q1440.p1.GetWindowText n=0 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+2	q1440.p1.GetWindowText n=0 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetWindowText n=0 L=5	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+1	q1440.p1.GetWindowText n=1 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=1 nul=0 | W r=0 e=1400 o=-1 wr=1 nul=0
+2	q1440.p1.GetWindowText n=1 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=1 nul=0 | W r=0 e=1400 o=-1 wr=1 nul=0
+3	
+1	
+2	
+3	q1440.p1.GetWindowText n=1 L=5	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=1 nul=0 | W r=1 e=-1 o=-1 wr=1 nul=-1
+1	q1440.p1.GetWindowText n=2 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=1 nul=0 | W r=0 e=1400 o=-1 wr=1 nul=0
+2	q1440.p1.GetWindowText n=2 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=1 nul=0 | W r=0 e=1400 o=-1 wr=1 nul=0
+3	
+1	
+2	
+3	q1440.p1.GetWindowText n=2 L=5	OK	0x00000000	-	A r=1 e=-1 o=-1 wr=2 nul=1 | W r=3 e=-1 o=-1 wr=2 nul=-1
+1	q1440.p1.GetWindowText n=300 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=1 nul=0 | W r=0 e=1400 o=-1 wr=1 nul=0
+2	q1440.p1.GetWindowText n=300 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=1 nul=0 | W r=0 e=1400 o=-1 wr=1 nul=0
+3	
+1	
+2	
+3	q1440.p1.GetWindowText n=300 L=5	OK	0x00000000	-	A r=5 e=-1 o=-1 wr=6 nul=5 | W r=5 e=-1 o=-1 wr=6 nul=5
+1	
+2	
+3	q1440.p1.GetWindowText n=4 L=5	OK	0x00000000	-	A r=3 e=-1 o=-1 wr=4 nul=3 | W r=5 e=-1 o=-1 wr=4 nul=-1
+1	q1440.p1.GetWindowText n=40000 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=1 nul=0 | W r=0 e=1400 o=-1 wr=1 nul=0
+2	q1440.p1.GetWindowText n=40000 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=1 nul=0 | W r=0 e=1400 o=-1 wr=1 nul=0
+3	
+1	
+2	
+3	q1440.p1.GetWindowText n=40000 L=5	OK	0x00000000	-	A r=5 e=-1 o=-1 wr=6 nul=5 | W r=5 e=-1 o=-1 wr=6 nul=5
+1	
+2	
+3	q1440.p1.GetWindowText n=5 L=5	OK	0x00000000	-	A r=4 e=-1 o=-1 wr=5 nul=4 | W r=5 e=-1 o=-1 wr=5 nul=-1
+1	
+2	
+3	q1440.p1.GetWindowText n=6 L=5	OK	0x00000000	-	A r=5 e=-1 o=-1 wr=6 nul=5 | W r=5 e=-1 o=-1 wr=6 nul=5
+1	
+2	
+3	q1440.p1.GetWindowText n=7 L=5	OK	0x00000000	-	A r=5 e=-1 o=-1 wr=6 nul=5 | W r=5 e=-1 o=-1 wr=6 nul=5
+1	q1440.p1.GetWindowText n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+2	q1440.p1.GetWindowText n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetWindowText n=NULL,0 L=5	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+1	q1440.p1.GetWindowText n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+2	q1440.p1.GetWindowText n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.GetWindowText n=NULL,300 L=5	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+1	q1440.p1.LookupPrivName length	OK	0x00000000	-	0
+2	q1440.p1.LookupPrivName length	OK	0x00000000	-	0
+3	q1440.p1.LookupPrivName length	OK	0x00000000	-	16
+1	q1440.p1.LookupPrivName n=-1 L=0	OK	0x00000000	-	A r=0 e=1313 o=65532 wr=0 nul=-1 | W r=0 e=1313 o=-1 wr=0 nul=-1
+2	q1440.p1.LookupPrivName n=-1 L=0	OK	0x00000000	-	A r=0 e=1313 o=65532 wr=0 nul=-1 | W r=0 e=1313 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.LookupPrivName n=-1 L=16	OK	0x00000000	-	A r=1 e=0 o=16 wr=17 nul=16 | W r=1 e=0 o=16 wr=17 nul=16
+1	q1440.p1.LookupPrivName n=0 L=0	OK	0x00000000	-	A r=0 e=1313 o=0 wr=0 nul=-1 | W r=0 e=1313 o=0 wr=0 nul=-1
+2	q1440.p1.LookupPrivName n=0 L=0	OK	0x00000000	-	A r=0 e=1313 o=0 wr=0 nul=-1 | W r=0 e=1313 o=0 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.LookupPrivName n=0 L=16	OK	0x00000000	-	A r=0 e=122 o=17 wr=0 nul=-1 | W r=0 e=122 o=17 wr=0 nul=-1
+1	q1440.p1.LookupPrivName n=1 L=0	OK	0x00000000	-	A r=0 e=1313 o=1 wr=0 nul=-1 | W r=0 e=1313 o=1 wr=0 nul=-1
+2	q1440.p1.LookupPrivName n=1 L=0	OK	0x00000000	-	A r=0 e=1313 o=1 wr=0 nul=-1 | W r=0 e=1313 o=1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.LookupPrivName n=1 L=16	OK	0x00000000	-	A r=0 e=122 o=17 wr=0 nul=-1 | W r=0 e=122 o=17 wr=0 nul=-1
+1	
+2	
+3	q1440.p1.LookupPrivName n=15 L=16	OK	0x00000000	-	A r=0 e=122 o=17 wr=0 nul=-1 | W r=0 e=122 o=17 wr=0 nul=-1
+1	
+2	
+3	q1440.p1.LookupPrivName n=16 L=16	OK	0x00000000	-	A r=0 e=122 o=17 wr=0 nul=-1 | W r=0 e=122 o=17 wr=0 nul=-1
+1	
+2	
+3	q1440.p1.LookupPrivName n=17 L=16	OK	0x00000000	-	A r=1 e=0 o=16 wr=17 nul=16 | W r=1 e=0 o=16 wr=17 nul=16
+1	
+2	
+3	q1440.p1.LookupPrivName n=18 L=16	OK	0x00000000	-	A r=1 e=0 o=16 wr=17 nul=16 | W r=1 e=0 o=16 wr=17 nul=16
+1	q1440.p1.LookupPrivName n=2 L=0	OK	0x00000000	-	A r=0 e=1313 o=2 wr=0 nul=-1 | W r=0 e=1313 o=2 wr=0 nul=-1
+2	q1440.p1.LookupPrivName n=2 L=0	OK	0x00000000	-	A r=0 e=1313 o=2 wr=0 nul=-1 | W r=0 e=1313 o=2 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.LookupPrivName n=2 L=16	OK	0x00000000	-	A r=0 e=122 o=17 wr=0 nul=-1 | W r=0 e=122 o=17 wr=0 nul=-1
+1	q1440.p1.LookupPrivName n=300 L=0	OK	0x00000000	-	A r=0 e=1313 o=300 wr=0 nul=-1 | W r=0 e=1313 o=300 wr=0 nul=-1
+2	q1440.p1.LookupPrivName n=300 L=0	OK	0x00000000	-	A r=0 e=1313 o=300 wr=0 nul=-1 | W r=0 e=1313 o=300 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.LookupPrivName n=300 L=16	OK	0x00000000	-	A r=1 e=0 o=16 wr=17 nul=16 | W r=1 e=0 o=16 wr=17 nul=16
+1	q1440.p1.LookupPrivName n=40000 L=0	OK	0x00000000	-	A r=0 e=1313 o=40000 wr=0 nul=-1 | W r=0 e=1313 o=40000 wr=0 nul=-1
+2	q1440.p1.LookupPrivName n=40000 L=0	OK	0x00000000	-	A r=0 e=1313 o=40000 wr=0 nul=-1 | W r=0 e=1313 o=40000 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.LookupPrivName n=40000 L=16	OK	0x00000000	-	A r=1 e=0 o=16 wr=17 nul=16 | W r=1 e=0 o=16 wr=17 nul=16
+1	q1440.p1.LookupPrivName n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=1313 o=0 wr=0 nul=-1 | W r=0 e=1313 o=0 wr=0 nul=-1
+2	q1440.p1.LookupPrivName n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=1313 o=0 wr=0 nul=-1 | W r=0 e=1313 o=0 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.LookupPrivName n=NULL,0 L=16	OK	0x00000000	-	A r=0 e=122 o=17 wr=0 nul=-1 | W r=0 e=122 o=17 wr=0 nul=-1
+1	q1440.p1.LookupPrivName n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=1313 o=300 wr=0 nul=-1 | W r=0 e=1313 o=300 wr=0 nul=-1
+2	q1440.p1.LookupPrivName n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=1313 o=300 wr=0 nul=-1 | W r=0 e=1313 o=300 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.LookupPrivName n=NULL,300 L=16	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.MenuStrBad n=-1 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+2	q1440.p1.MenuStrBad n=-1 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+3	q1440.p1.MenuStrBad n=-1 L=0	OK	0x00000000	-	A r=0 e=1456 o=-1 wr=1 nul=0 | W r=0 e=1456 o=-1 wr=1 nul=0
+1	q1440.p1.MenuStrBad n=0 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.MenuStrBad n=0 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.MenuStrBad n=0 L=0	OK	0x00000000	-	A r=0 e=1456 o=-1 wr=0 nul=-1 | W r=0 e=1456 o=-1 wr=0 nul=-1
+1	q1440.p1.MenuStrBad n=1 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+2	q1440.p1.MenuStrBad n=1 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+3	q1440.p1.MenuStrBad n=1 L=0	OK	0x00000000	-	A r=0 e=1456 o=-1 wr=1 nul=0 | W r=0 e=1456 o=-1 wr=1 nul=0
+1	q1440.p1.MenuStrBad n=2 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+2	q1440.p1.MenuStrBad n=2 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+3	q1440.p1.MenuStrBad n=2 L=0	OK	0x00000000	-	A r=0 e=1456 o=-1 wr=1 nul=0 | W r=0 e=1456 o=-1 wr=1 nul=0
+1	q1440.p1.MenuStrBad n=300 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+2	q1440.p1.MenuStrBad n=300 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+3	q1440.p1.MenuStrBad n=300 L=0	OK	0x00000000	-	A r=0 e=1456 o=-1 wr=1 nul=0 | W r=0 e=1456 o=-1 wr=1 nul=0
+1	q1440.p1.MenuStrBad n=40000 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+2	q1440.p1.MenuStrBad n=40000 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=1 nul=0 | W r=0 e=87 o=-1 wr=1 nul=0
+3	q1440.p1.MenuStrBad n=40000 L=0	OK	0x00000000	-	A r=0 e=1456 o=-1 wr=1 nul=0 | W r=0 e=1456 o=-1 wr=1 nul=0
+1	q1440.p1.MenuStrBad n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.MenuStrBad n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.MenuStrBad n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=1456 o=-1 wr=0 nul=-1 | W r=0 e=1456 o=-1 wr=0 nul=-1
+1	q1440.p1.RealWndClass length	OK	0x00000000	-	0
+2	q1440.p1.RealWndClass length	OK	0x00000000	-	0
+3	q1440.p1.RealWndClass length	OK	0x00000000	-	6
+1	q1440.p1.RealWndClass n=-1 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=0 nul=-1 | W r=0 e=1400 o=-1 wr=0 nul=-1
+2	q1440.p1.RealWndClass n=-1 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=0 nul=-1 | W r=0 e=1400 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.RealWndClass n=-1 L=6	OK	0x00000000	-	A r=0 e=-1 o=-1 wr=1 nul=0 | W r=6 e=-1 o=-1 wr=7 nul=6
+1	q1440.p1.RealWndClass n=0 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=0 nul=-1 | W r=0 e=1400 o=-1 wr=0 nul=-1
+2	q1440.p1.RealWndClass n=0 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=0 nul=-1 | W r=0 e=1400 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.RealWndClass n=0 L=6	OK	0x00000000	-	A r=0 e=122 o=-1 wr=0 nul=-1 | W r=0 e=122 o=-1 wr=0 nul=-1
+1	q1440.p1.RealWndClass n=1 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=1 nul=0 | W r=0 e=1400 o=-1 wr=0 nul=-1
+2	q1440.p1.RealWndClass n=1 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=1 nul=0 | W r=0 e=1400 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.RealWndClass n=1 L=6	OK	0x00000000	-	A r=0 e=122 o=-1 wr=1 nul=0 | W r=0 e=122 o=-1 wr=0 nul=-1
+1	q1440.p1.RealWndClass n=2 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=0 nul=-1 | W r=0 e=1400 o=-1 wr=0 nul=-1
+2	q1440.p1.RealWndClass n=2 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=0 nul=-1 | W r=0 e=1400 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.RealWndClass n=2 L=6	OK	0x00000000	-	A r=1 e=-1 o=-1 wr=2 nul=1 | W r=1 e=-1 o=-1 wr=2 nul=1
+1	q1440.p1.RealWndClass n=300 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=0 nul=-1 | W r=0 e=1400 o=-1 wr=0 nul=-1
+2	q1440.p1.RealWndClass n=300 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=0 nul=-1 | W r=0 e=1400 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.RealWndClass n=300 L=6	OK	0x00000000	-	A r=6 e=-1 o=-1 wr=7 nul=6 | W r=6 e=-1 o=-1 wr=7 nul=6
+1	q1440.p1.RealWndClass n=40000 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=0 nul=-1 | W r=0 e=1400 o=-1 wr=0 nul=-1
+2	q1440.p1.RealWndClass n=40000 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=0 nul=-1 | W r=0 e=1400 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.RealWndClass n=40000 L=6	OK	0x00000000	-	A r=6 e=-1 o=-1 wr=7 nul=6 | W r=6 e=-1 o=-1 wr=7 nul=6
+1	
+2	
+3	q1440.p1.RealWndClass n=5 L=6	OK	0x00000000	-	A r=4 e=-1 o=-1 wr=5 nul=4 | W r=4 e=-1 o=-1 wr=5 nul=4
+1	
+2	
+3	q1440.p1.RealWndClass n=6 L=6	OK	0x00000000	-	A r=5 e=-1 o=-1 wr=6 nul=5 | W r=5 e=-1 o=-1 wr=6 nul=5
+1	
+2	
+3	q1440.p1.RealWndClass n=7 L=6	OK	0x00000000	-	A r=6 e=-1 o=-1 wr=7 nul=6 | W r=6 e=-1 o=-1 wr=7 nul=6
+1	
+2	
+3	q1440.p1.RealWndClass n=8 L=6	OK	0x00000000	-	A r=6 e=-1 o=-1 wr=7 nul=6 | W r=6 e=-1 o=-1 wr=7 nul=6
+1	q1440.p1.RealWndClass n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=0 nul=-1 | W r=0 e=1400 o=-1 wr=0 nul=-1
+2	q1440.p1.RealWndClass n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=0 nul=-1 | W r=0 e=1400 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.RealWndClass n=NULL,0 L=6	OK	0x00000000	-	A r=0 e=122 o=-1 wr=0 nul=-1 | W r=0 e=-1 o=-1 wr=0 nul=-1
+1	q1440.p1.RealWndClass n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=0 nul=-1 | W r=0 e=1400 o=-1 wr=0 nul=-1
+2	q1440.p1.RealWndClass n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=1400 o=-1 wr=0 nul=-1 | W r=0 e=1400 o=-1 wr=0 nul=-1
+3	
+1	
+2	
+3	q1440.p1.RealWndClass n=NULL,300 L=6	OK	0x00000000	-	A EXC c0000005 | W r=0 e=998 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPath length	OK	0x00000000	-	32
+2	q1440.p1.SearchPath length	OK	0x00000000	-	0
+3	q1440.p1.SearchPath length	OK	0x00000000	-	0
+1	
+2	q1440.p1.SearchPath n=-1 L=0	OK	0x00000000	-	A r=0 e=8 o=-1 wr=0 nul=-1 | W EXC c0000005
+3	q1440.p1.SearchPath n=-1 L=0	OK	0x00000000	-	A r=0 e=8 o=-1 wr=0 nul=-1 | W EXC c0000005
+1	q1440.p1.SearchPath n=-1 L=32	OK	0x00000000	-	A r=0 e=8 o=-1 wr=0 nul=-1 | W r=32 e=-1 o=-1 wr=600 nul=32
+2	
+3	
+1	
+2	q1440.p1.SearchPath n=0 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.SearchPath n=0 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.SearchPath n=0 L=32	OK	0x00000000	-	A r=33 e=-1 o=-1 wr=0 nul=-1 | W r=33 e=-1 o=-1 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.SearchPath n=1 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.SearchPath n=1 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.SearchPath n=1 L=32	OK	0x00000000	-	A r=33 e=-1 o=-1 wr=0 nul=-1 | W r=33 e=-1 o=-1 wr=1 nul=0
+2	
+3	
+1	
+2	q1440.p1.SearchPath n=2 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.SearchPath n=2 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.SearchPath n=2 L=32	OK	0x00000000	-	A r=33 e=-1 o=-1 wr=0 nul=-1 | W r=33 e=-1 o=-1 wr=2 nul=0
+2	
+3	
+1	
+2	q1440.p1.SearchPath n=300 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.SearchPath n=300 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.SearchPath n=300 L=32	OK	0x00000000	-	A r=32 e=-1 o=-1 wr=33 nul=32 | W r=32 e=-1 o=-1 wr=300 nul=32
+2	
+3	
+1	q1440.p1.SearchPath n=31 L=32	OK	0x00000000	-	A r=33 e=-1 o=-1 wr=0 nul=-1 | W r=33 e=-1 o=-1 wr=31 nul=0
+2	
+3	
+1	q1440.p1.SearchPath n=32 L=32	OK	0x00000000	-	A r=33 e=-1 o=-1 wr=0 nul=-1 | W r=33 e=-1 o=-1 wr=32 nul=0
+2	
+3	
+1	q1440.p1.SearchPath n=33 L=32	OK	0x00000000	-	A r=32 e=-1 o=-1 wr=33 nul=32 | W r=32 e=-1 o=-1 wr=33 nul=32
+2	
+3	
+1	q1440.p1.SearchPath n=34 L=32	OK	0x00000000	-	A r=32 e=-1 o=-1 wr=33 nul=32 | W r=32 e=-1 o=-1 wr=34 nul=32
+2	
+3	
+1	
+2	q1440.p1.SearchPath n=40000 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.SearchPath n=40000 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.SearchPath n=40000 L=32	OK	0x00000000	-	A r=32 e=-1 o=-1 wr=33 nul=32 | W r=32 e=-1 o=-1 wr=600 nul=32
+2	
+3	
+1	
+2	q1440.p1.SearchPath n=NULL,0 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.SearchPath n=NULL,0 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.SearchPath n=NULL,0 L=32	OK	0x00000000	-	A r=33 e=-1 o=-1 wr=0 nul=-1 | W r=33 e=-1 o=-1 wr=0 nul=-1
+2	
+3	
+1	
+2	q1440.p1.SearchPath n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+3	q1440.p1.SearchPath n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+1	q1440.p1.SearchPath n=NULL,300 L=32	OK	0x00000000	-	A EXC c0000005 | W EXC c0000005
+2	
+3	
+1	q1440.p1.SearchPath"" n=-1 L=0	OK	0x00000000	-	A r=0 e=8 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPath"" n=-1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPath"" n=-1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPath"" n=0 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPath"" n=0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPath"" n=0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPath"" n=1 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPath"" n=1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPath"" n=1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPath"" n=2 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPath"" n=2 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPath"" n=2 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPath"" n=300 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPath"" n=300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPath"" n=300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPath"" n=40000 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPath"" n=40000 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPath"" n=40000 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPath"" n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPath"" n=NULL,0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPath"" n=NULL,0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPath"" n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPath"" n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPath"" n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPathNULL n=-1 L=0	OK	0x00000000	-	A r=0 e=8 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPathNULL n=-1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPathNULL n=-1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPathNULL n=0 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPathNULL n=0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPathNULL n=0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPathNULL n=1 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPathNULL n=1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPathNULL n=1 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPathNULL n=2 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPathNULL n=2 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPathNULL n=2 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPathNULL n=300 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPathNULL n=300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPathNULL n=300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPathNULL n=40000 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPathNULL n=40000 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPathNULL n=40000 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPathNULL n=NULL,0 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPathNULL n=NULL,0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPathNULL n=NULL,0 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+1	q1440.p1.SearchPathNULL n=NULL,300 L=0	OK	0x00000000	-	A r=0 e=87 o=-1 wr=0 nul=-1 | W r=0 e=87 o=-1 wr=0 nul=-1
+2	q1440.p1.SearchPathNULL n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1
+3	q1440.p1.SearchPathNULL n=NULL,300 L=0	OK	0x00000000	-	A EXC c0000005 | W r=0 e=87 o=-1 wr=0 nul=-1

@@ -1,0 +1,94 @@
+#oracle v2 suite=s126 ptr=8 groups=11
+q1440.env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.env.end	INFO	-	-	starts=1
+q1440.rp_s125_a.S126-RP-01.fullpath_drive_env_mounted	OK	1	0	ddd=1 cd=1 vex=V:\s126sub\file.txt vex2=V:\s126sub\sub2\f.txt vno=V:\file.txt vtr=V:\s126sub\\file.txt vdel=V:\file.txt qex=Q:\file.txt cex=C:\Windows\file.txt cno=C:\file.txt
+q1440.rp_s125_a.S126-RP-02.loadstringw_clean	OK	1	0	z0=1/1/1/kept n1=0/0/89/kept tr=1/1/1 miss=0/1814/0 miss0=0/1814/1 h0=0/1812
+q1440.rp_s125_a.S126-RP-03.loadstringa_clean	OK	1	0	ok=1 n0=-1/kept/88 n1=0/0/89/kept n2=1/1 miss=0/1814/0 miss0=0/1814
+q1440.rp_s125_a.S126-RP-04.envvar_expand_clean	OK	1	0	gw=6,6/0,6/0,5/1 ga=6,6/88,6/88,5/1 sv=0/87,0/87,1/kept exw=6/6/6/1/1 exa=7/7/7/0
+q1440.rp_s125_a.S126-RP-05.console_screenbuf_clean	OK	1	0	nocon=0 ga=0/5 badf=0/87 sh=1/kept ex=0/87,1/1 rw=1/1
+q1440.rp_s125_a.end	INFO	-	-	starts=1
+q1440.rp_s125_b.S126-RP-06.activescript_js_vbs_clean	OK	1	0	js=[init=00000000/00000000/00000000 p1=00000000/00000000/3/1 an=00000000/00000000 bad=80020101/00000000/1 cl=80004005/C0000005] vbs=[init=00000000/00000000/00000000 p1=00000000/00000000/2/1 an=00000000/00000000 bad=80020101/00000000/1 cl=8000FFFF/00000000]
+q1440.rp_s125_b.S126-RP-07.certstore_dup_checkflag_clean	OK	1	0	cl0=1/kept add=1,0/80092005 cl1=0/2148081679 still=1 cl2=1/kept
+q1440.rp_s125_b.S126-RP-08.certgetnamestring_clean	OK	1	0	q=13/13 w5=5/S125 w1=1/0 a5=1/ a1=1/0 full=13/S125TestCert,13/S125TestCert dns=13 attr=13
+q1440.rp_s125_b.S126-RP-09.mapwindowpoints_clean	OK	1	0	c0=0019000F/kept dsk=1 p1=1/16,27 rc=1/17,28,27,38 self=0 badh=0/1400
+q1440.rp_s125_b.S126-RP-10.charnext_prev_upper_clean	OK	1	0	w=1/1,1/1 a=1/1,1/1 ubw=5/65/67/0/0 uba=5/65/67/0 ic=1/0/0/1/1,1/0,1/1
+q1440.rp_s125_b.S126-RP-11.shlwapi_strcpynx_ord400	OK	1	0	ord=1/1 kb=1 spn=3/0/2/1/1 tr=1/hi/0/0 cat=abcd/abcd nxw=hel/3/1 nxa=hel/3 ti=1/12
+q1440.rp_s125_b.end	INFO	-	-	starts=1
+q1440.wo_loader_actctx.S126-WO-01.getmodulehandleex_flags_combo	OK	1	0	pinu=0/87/1 ac=1/kept/1 as=0/126/1 an=0/87 np=0/87 bf=0/87
+q1440.wo_loader_actctx.S126-WO-02.loadlibraryex_search_conflicts	CRASH:C0000005	-	-	-
+q1440.wo_loader_actctx.S126-WO-03.actctx_manifest_lifecycle	OK	1	0	bad=0/87 miss=0/2 ok=1 act=1 get=1/1 find=1,0/14007 deact=1,1/kept/00000000
+q1440.wo_loader_actctx.S126-WO-04.delete_on_close_reopen_rename	OK	1	0	doc=1,0/32,gone=1 disp=1/1/kept=1 ren=0/183,1/kept/mv=1
+q1440.wo_loader_actctx.S126-WO-05.file_attrs_ex_devices_trailing	OK	1	0	lv1=0/87 nul=0/87 dnul=0/87 sp=1/kept vsp=0/2 emp=0/3 ftr=0/267 dtr=1
+q1440.wo_loader_actctx.S126-WO-06.replacefile_movefileex_edge	OK	1	0	self=0/32 msrc=0/2 mdst=0/2 rok=1/bak=1 mro=0/5 mdir=0/5 ccan=0/1235
+q1440.wo_loader_actctx.S126-WO-07.findfirstfileex_limit_dirs	OK	1	0	limfiles=1 alt0=1 blv=0/87 bop=0/87 bfl=0/87 st=1/1,0/2
+q1440.wo_loader_actctx.S126-WO-08.file_eof_alloc_flush_pipe	OK	1	0	seof_ro=0/5 fl_ro=0/5 grow=1/8192 sh=1/4096 inv=0/6 pipe=1/kept
+q1440.wo_loader_actctx.S126-WO-09.findres_lang_fallback_order	CRASH:C0000005	-	-	-
+q1440.wo_loader_actctx.end	INFO	-	-	starts=3
+q1440.wo_sync_proc_reg.S126-WO-10.sync_cross_type_ops	OK	1	0	se_sm=0/6 pe_mx=0/6 rs_ev=0/6 rm_ev=0/6 unown=0/288 ovf=0/298/99 bsm=0/87,0/87
+q1440.wo_sync_proc_reg.S126-WO-11.waitable_timer_ex_highres	OK	1	0	hr=1 set0=1 w1=0 can=1 w2=0 negp=0/87 badf=0/87 acc0=1/0
+q1440.wo_sync_proc_reg.S126-WO-12.apc_queue_sleepex_wfsoex	OK	1	0	q=1,1,1 slp=192/2/11,22 sig=192/3 uns=258/3/33 bad=0/6
+q1440.wo_sync_proc_reg.S126-WO-13.waitonaddress_barrier_srw	OK	1	0	woa=1/kept,0/1460,0/87,0/87,0/87 bar=0/87,0/87,0/87,1 srw=1/0/0/1/1
+q1440.wo_sync_proc_reg.S126-WO-14.createprocess_appname_search	OK	1	0	ok=1/259/7 badf=0/87 miss=0/2
+q1440.wo_sync_proc_reg.S126-WO-15.fiber_self_delete_convert	OK	1	0	is=0/1/0 cft0=0/1281 f1=1 f2=0/1280 badf=0/87 cft1=1
+q1440.wo_sync_proc_reg.S126-WO-16.priority_affinity_exit_handles	OK	1	0	pc=16384 badpc=1/kept tp=1/-1 badtp=0/87 affbad=0/6 hcnt=1 pideq=1
+q1440.wo_sync_proc_reg.S126-WO-17.reg_key_slashes_empty_enum	OK	1	0	emp=0 sl=0 evn=87 ev0=0 qi=0 noexp=0/1 exp=0/1
+q1440.wo_sync_proc_reg.S126-WO-18.overlapped_getresult_manual	OK	1	0	pend=0/996 done=1/4 ex0=0/996 exapc=0/996/1
+q1440.wo_sync_proc_reg.end	INFO	-	-	starts=1
+q1440.wo_u32_ctrl_win.S126-WO-19.getclassinfoex_regclass_dup	OK	1	0	reg=1 dup=0/1410 q0=1/kept qok=1 qbtn=1 unreg=0/1412,1 glp=0/1413
+q1440.wo_u32_ctrl_win.S126-WO-20.adjustwindowrect_ex_dpi	OK	1	0	ov=1/1 ovm=1/gt=1 chm=1/1,1 dpi=1,1/gt=1 d0=0/87
+q1440.wo_u32_ctrl_win.S126-WO-21.enumwindows_stop_lasterr	OK	1	0	ew=0/kept/1 ec=0/kept/1 et=0/kept/1 ebt=1/87/0
+q1440.wo_u32_ctrl_win.S126-WO-22.edit_limittext_replacesel	OK	1	0	lim1=30000/2147483646 lim2=30000/-1 rep=ZXYc undo=0/1 ml=2/7/5 gt=4/0/0/0
+q1440.wo_u32_ctrl_win.S126-WO-23.clipboard_autosynth_formats	OK	1	0	open=1 avail=1/1/1 prio=1 amatch=1/Hello
+q1440.wo_u32_ctrl_win.S126-WO-24.mapvirtualkey_keystate	OK	1	0	vsc=1 vk=1 ch=65 bad=0/0 kn=1/0/0/0 vks=0041/0141 tu=1/97
+q1440.wo_u32_ctrl_win.S126-WO-25.insertmenuitem_cbsize_track	OK	1	0	ism=0/1/0 cb0=0/87 cbm=0/87 ok=1 tpm=0/1401
+q1440.wo_u32_ctrl_win.S126-WO-26.dialog_enddialog_defdlgproc	OK	1	0	dlg=1 id=101 chk=1,0/1,1 tab=0/1 neg=-42/1 pos=12345/1 u=0
+q1440.wo_u32_ctrl_win.S126-WO-27.window_placement_scroll_rect	OK	1	0	gp0=1/kept/1 gp1=1 sp0=0/87 cr0=0/1400 wr0=0/1400 uni=1/0 chself=0
+q1440.wo_u32_ctrl_win.S126-WO-28.sysparamsinfo_metrics_edge	OK	1	0	wa=1/1 ncm=0/kept,1 bad=0/87 sm=0/87,0/87 dpi=1/1/0/87
+q1440.wo_u32_ctrl_win.end	INFO	-	-	starts=1
+q1440.wo_gdi_dw_wic.S126-WO-29.gdi_select_delete_stock	OK	1	0	del=1/1/2 d0=0/kept typ=0/10 sel=0/kept,0,0/6 c99=0
+q1440.wo_gdi_dw_wic.S126-WO-30.gdi_createdibsection_edge	OK	1	0	w0=0/kept h0=0/kept b0=0/kept b3=0/kept td=1/1/6/6 gdq=1
+q1440.wo_gdi_dw_wic.S126-WO-31.gdi_exttextout_glyph_savedc	OK	1	0	opq=1/1 gi0=1 clpn=1 ggi=1/1 sv=1/2 rs=0/0/1/1/0
+q1440.wo_gdi_dw_wic.S126-WO-32.gdi_pal_clip_brush_pen	OK	1	0	sc0=2 gcb0=2 ic1=3 ex1=3 icemp=1 pal0=0/kept st99=0/kept
+q1440.wo_gdi_dw_wic.S126-WO-33.gdi_font_enum_metrics_ext	OK	1	0	ef1=0/1 ef2=0/1 tm0=0/kept tfq=1 tfs=2/1 ur=1
+q1440.wo_gdi_dw_wic.S126-WO-34.gdi_dib_blt_rop_stretch	OK	1	0	sb=1/0 r2=13/0 bm=2/0 pf=1/0 ta=00000000 ad=0/0
+q1440.wo_gdi_dw_wic.S126-WO-35.wic_encoder_decoder_roundtrip	OK	1	0	cc=00000000 bad=88982F50 enc=00000000 dec=00000000 sz=4x4 px=1
+q1440.wo_gdi_dw_wic.S126-WO-36.dwrite_glyphrun_fontface	OK	1	0	f=00000000 c=00000000 cnt=1 miss=0/4294967295 gi=1 head=1 zzzz=0
+q1440.wo_gdi_dw_wic.S126-WO-37.gdip_graphics_state_clip_xform	OK	1	0	inf0=0 emp1=1 inf1=0 inf2=0 rest=0/0/0 ffmiss=14
+q1440.wo_gdi_dw_wic.end	INFO	-	-	starts=1
+q1440.wo_com_ole_shl.S126-WO-38.ole_dispatch_bstr_sa_meta	OK	1	0	tl=80029C4A b1=5/10 b2=2/5 sav=12/1/1/-2..0 sab=8/1
+q1440.wo_com_ole_shl.S126-WO-39.ole_variant_misc_helpers	OK	1	0	ci=00000000/3/777 and=00000000/11/0,00000000/1 or=00000000/11/-1,00000000/1 not=00000000/1 neg=00000000/5/1 abs=00000000/3/32768
+q1440.wo_com_ole_shl.S126-WO-40.ole_stg_memory_lockbytes	OK	1	0	is0=00000001 cr=00000000 is1=00000000 s1=00000000 dup=80030050 miss=80030002 ren=00000000 del=00000000 stat=00000000/1
+q1440.wo_com_ole_shl.S126-WO-41.shlwapi_path_extra_edge	OK	1	0	rel=1/0/0/0/0/0 st=1/C:\,1/\\srv\sh,0 cp=4/3 rt=1/..\c\f.txt,0 q="a b"/a b
+q1440.wo_com_ole_shl.S126-WO-42.shlwapi_str_format_conv	OK	1	0	i64=1/16,1/16,1/16,0 cmp=-1/-1 kb=0 KB|1 KB dup0=80070057
+q1440.wo_com_ole_shl.S126-WO-43.shell_shgetfolder_parse_idlist	OK	1	0	gfp=80070057/00000000 sfpbad=0 pdn=00000000/1/1 miss=80070002
+q1440.wo_com_ole_shl.S126-WO-44.com_git_and_ftm	OK	1	0	cc=00000000 reg=00000000/1 get=00000000 rev=00000000/80070057 get2=80070057 ftm=00000000/00000000
+q1440.wo_com_ole_shl.S126-WO-45.ole_ishelllink_persist	OK	1	0	cc=00000000 save=00000000 load=00000000 args=1 hk=0241 sc=3
+q1440.wo_com_ole_shl.S126-WO-46.urlmon_uri_create_iuri	OK	1	0	h1=00000000/example.com:8080/s=2/b?q=1#frag h2=00000000//C:/dir/a%20b.txt hb=80070057
+q1440.wo_com_ole_shl.end	INFO	-	-	starts=1
+q1440.wo_net_http_cry.S126-WO-47.wsa_sockopt_len_and_addr	OK	1	0	gs2=-1/10014 gs8=0 ss2=-1/10014 sot=-1/10042 ndu=-1/10022 a2s=-1/10014/15,0/127.0.0.1:8080
+q1440.wo_net_http_cry.S126-WO-48.wsa_loopback_recv_peek_oob	OK	1	0	peek=4 r0=0 sg=4/ABCD gpsm=-1/10014 eof=0
+q1440.wo_net_http_cry.S126-WO-49.winhttp_crack_create_exotic	OK	1	0	v6=1/[::1]:8080 p0=1/0 p65=0/12005 nos=0/12006 emp=1/0 qo=0/87
+q1440.wo_net_http_cry.S126-WO-50.wininet_time_cookie_url	OK	1	0	fmt=1/Fri, 04 Jul 2025 12:34:56 GMT rt=1/1 bad=0/87 iso=0/12009
+q1440.wo_net_http_cry.S126-WO-51.bcrypt_aes_gcm_cbc_edge	OK	1	0	badk=C000000D gcm=00000000/00000000/1 tamp=C000A002 cbc0=00000000/16
+q1440.wo_net_http_cry.S126-WO-52.bcrypt_hmac_pbkdf2	OK	1	0	h0=00000000/FD7ADB15 h1=00000000/9C196E32 pb1=00000000/120FB6CF pb0=C000000D
+q1440.wo_net_http_cry.S126-WO-53.crypt_asn1_oid_hash_edge	OK	1	0	oid=1/1/0 hc=1/20,1/32 tv=-1/0/1
+q1440.wo_net_http_cry.S126-WO-54.sec_acl_ace_token_privs	OK	1	0	acl=0/122,1/kept,1 ace=1 del9=0/87 lp=1,0/1313 lnsm=0/1313/4
+q1440.wo_net_http_cry.S126-WO-55.iphlpapi_convert_parse_edge	OK	1	0	m0=0/00000000 m24=0/00FFFFFF m32=0/FFFFFFFF m33=87/FFFFFFFF i0=2 gbi=0/1 gnp=111/1
+q1440.wo_net_http_cry.end	INFO	-	-	starts=1
+q1440.wo_crt_nls_ver.S126-WO-56.crt_wcstol_strtoul_base	OK	1	0	b0=16/8 b1=0/22 b37=0/22 x0=0/0 ovf=1/34 uneg=1/0
+q1440.wo_crt_nls_ver.S126-WO-57.crt_swprintf_s_vsnprintf_trunc	OK	1	0	ex=4/90 tr=-1/1/0/abc ic=0/-1 uc=1
+q1440.wo_crt_nls_ver.S126-WO-58.crt_file_open_fd_dup_stat	OK	1	0	nw=5 flen=6 txt=3/a?b pm=4000 bin=6 dup=1
+q1440.wo_crt_nls_ver.S126-WO-59.nls_idn_punycode_normalize	OK	1	0	idn=22/22/xn--bcher-kva.example rt=15/1 emp=0/123 norm=0/1 c=2/1 d=3/1
+q1440.wo_crt_nls_ver.S126-WO-60.nls_locale_info_enum_lcid	OK	1	0	n2l=0409/007F/0000/87 l2n=6/en-US,1,0/87 gli=2/.,2/1252,0/87 iv=1/0
+q1440.wo_crt_nls_ver.S126-WO-61.nls_calendar_tz_dynamic	OK	1	0	cal=7/Monday,8/January,2/1 tz=1/6-16-1:30/1/6-15-23:30
+q1440.wo_crt_nls_ver.S126-WO-62.version_verqueryvalue_lang	OK	1	0	root=1/1 tr=1 desc=1 miss=0/1813 emp=1/0
+q1440.wo_crt_nls_ver.end	INFO	-	-	starts=1
+q1440.wo_media_misc.S126-WO-63.comctl_dpa_dsa_imagelist	OK	1	0	dpa=1/10/20 dsa=1/1234 il=2/1/0
+q1440.wo_media_misc.S126-WO-64.winmm_mmtime_aux_mixer	OK	1	0	fcc=20746D66/46464952 mci=1/1/1 tk0=97 ts0=0
+q1440.wo_media_misc.S126-WO-65.winrt_hstring_roinit	OK	1	0	ro=00000000 n0=00000000/1 n5=80004003 rb0=1 emp0=1 dup0=00000000 cmp=-1 cat=00000000/abcd sub=00000000/cd refb=80000017
+q1440.wo_media_misc.S126-WO-66.dbghelp_sym_path_dir	OK	1	0	init=1 set=1 get=1/1 cl=1,0/6 dir=0/0
+q1440.wo_media_misc.S126-WO-67.wmi_iwbempath_parser	OK	1	0	cc=00000000 set=00000000 srv=. ns=2/root,cimv2 cls=Win32_Process key=1/Handle=4 bad=80041008
+q1440.wo_media_misc.S126-WO-68.ntdll_rtl_bitmap_slist_cmp	OK	1	0	bm=0/4/FFFFFFFF/0/1/6 cmp=6/3/0 sl=2/1/1/1/0
+q1440.wo_media_misc.end	INFO	-	-	starts=1

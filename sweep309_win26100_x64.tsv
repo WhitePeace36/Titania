@@ -1,0 +1,191 @@
+#oracle v2 suite=q1440files ptr=8 groups=7
+q1440.undo.FileDispositionInfo_TRUE.then_nothing.first_closes_first	OK	0x00000000	-	delete=yes; DeletePending=1 links=0 a new open=no/5; after one closes: there=0 after both: there=0
+q1440.undo.FileDispositionInfo_TRUE.then_nothing.second_closes_first	OK	0x00000000	-	delete=yes; DeletePending=1 links=0 a new open=no/5; after one closes: there=0 after both: there=0
+q1440.undo.FileDispositionInfo_TRUE.then_second_FileDispositionInfo_FALSE.first_closes_first	OK	0x00000000	-	delete=yes second FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.FileDispositionInfo_TRUE.then_second_FileDispositionInfo_FALSE.second_closes_first	OK	0x00000000	-	delete=yes second FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.FileDispositionInfo_TRUE.then_second_Ex_0.first_closes_first	OK	0x00000000	-	delete=yes second Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.FileDispositionInfo_TRUE.then_second_Ex_0.second_closes_first	OK	0x00000000	-	delete=yes second Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.FileDispositionInfo_TRUE.then_first_FileDispositionInfo_FALSE.first_closes_first	OK	0x00000000	-	delete=yes first FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.FileDispositionInfo_TRUE.then_first_FileDispositionInfo_FALSE.second_closes_first	OK	0x00000000	-	delete=yes first FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.FileDispositionInfo_TRUE.then_first_Ex_0.first_closes_first	OK	0x00000000	-	delete=yes first Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.FileDispositionInfo_TRUE.then_first_Ex_0.second_closes_first	OK	0x00000000	-	delete=yes first Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.FileDispositionInfo_TRUE.then_second_Ex_DELETE_then_FALSE.first_closes_first	OK	0x00000000	-	delete=yes second DELETE=yes FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.FileDispositionInfo_TRUE.then_second_Ex_DELETE_then_FALSE.second_closes_first	OK	0x00000000	-	delete=yes second DELETE=yes FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE.then_nothing.first_closes_first	OK	0x00000000	-	delete=yes; DeletePending=1 links=0 a new open=no/5; after one closes: there=0 after both: there=0
+q1440.undo.Ex_DELETE.then_nothing.second_closes_first	OK	0x00000000	-	delete=yes; DeletePending=1 links=0 a new open=no/5; after one closes: there=0 after both: there=0
+q1440.undo.Ex_DELETE.then_second_FileDispositionInfo_FALSE.first_closes_first	OK	0x00000000	-	delete=yes second FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE.then_second_FileDispositionInfo_FALSE.second_closes_first	OK	0x00000000	-	delete=yes second FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE.then_second_Ex_0.first_closes_first	OK	0x00000000	-	delete=yes second Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE.then_second_Ex_0.second_closes_first	OK	0x00000000	-	delete=yes second Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE.then_first_FileDispositionInfo_FALSE.first_closes_first	OK	0x00000000	-	delete=yes first FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE.then_first_FileDispositionInfo_FALSE.second_closes_first	OK	0x00000000	-	delete=yes first FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE.then_first_Ex_0.first_closes_first	OK	0x00000000	-	delete=yes first Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE.then_first_Ex_0.second_closes_first	OK	0x00000000	-	delete=yes first Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE.then_second_Ex_DELETE_then_FALSE.first_closes_first	OK	0x00000000	-	delete=yes second DELETE=yes FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE.then_second_Ex_DELETE_then_FALSE.second_closes_first	OK	0x00000000	-	delete=yes second DELETE=yes FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE_POSIX.then_nothing.first_closes_first	OK	0x00000000	-	delete=yes; DeletePending=1 links=0 a new open=no/5; after one closes: there=0 after both: there=0
+q1440.undo.Ex_DELETE_POSIX.then_nothing.second_closes_first	OK	0x00000000	-	delete=yes; DeletePending=1 links=0 a new open=no/5; after one closes: there=0 after both: there=0
+q1440.undo.Ex_DELETE_POSIX.then_second_FileDispositionInfo_FALSE.first_closes_first	OK	0x00000000	-	delete=yes second FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE_POSIX.then_second_FileDispositionInfo_FALSE.second_closes_first	OK	0x00000000	-	delete=yes second FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE_POSIX.then_second_Ex_0.first_closes_first	OK	0x00000000	-	delete=yes second Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE_POSIX.then_second_Ex_0.second_closes_first	OK	0x00000000	-	delete=yes second Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE_POSIX.then_first_FileDispositionInfo_FALSE.first_closes_first	OK	0x00000000	-	delete=yes first FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE_POSIX.then_first_FileDispositionInfo_FALSE.second_closes_first	OK	0x00000000	-	delete=yes first FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE_POSIX.then_first_Ex_0.first_closes_first	OK	0x00000000	-	delete=yes first Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE_POSIX.then_first_Ex_0.second_closes_first	OK	0x00000000	-	delete=yes first Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE_POSIX.then_second_Ex_DELETE_then_FALSE.first_closes_first	OK	0x00000000	-	delete=yes second DELETE=yes FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.Ex_DELETE_POSIX.then_second_Ex_DELETE_then_FALSE.second_closes_first	OK	0x00000000	-	delete=yes second DELETE=yes FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=1
+q1440.undo.FLAG_DELETE_ON_CLOSE.then_nothing.first_closes_first	OK	0x00000000	-	; DeletePending=0 links=1 a new open=yes; after one closes: there=0 after both: there=0
+q1440.undo.FLAG_DELETE_ON_CLOSE.then_nothing.second_closes_first	OK	0x00000000	-	; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=0
+q1440.undo.FLAG_DELETE_ON_CLOSE.then_second_FileDispositionInfo_FALSE.first_closes_first	OK	0x00000000	-	 second FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=0 after both: there=0
+q1440.undo.FLAG_DELETE_ON_CLOSE.then_second_FileDispositionInfo_FALSE.second_closes_first	OK	0x00000000	-	 second FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=0
+q1440.undo.FLAG_DELETE_ON_CLOSE.then_second_Ex_0.first_closes_first	OK	0x00000000	-	 second Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=0 after both: there=0
+q1440.undo.FLAG_DELETE_ON_CLOSE.then_second_Ex_0.second_closes_first	OK	0x00000000	-	 second Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=0
+q1440.undo.FLAG_DELETE_ON_CLOSE.then_first_FileDispositionInfo_FALSE.first_closes_first	OK	0x00000000	-	 first FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=0 after both: there=0
+q1440.undo.FLAG_DELETE_ON_CLOSE.then_first_FileDispositionInfo_FALSE.second_closes_first	OK	0x00000000	-	 first FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=0
+q1440.undo.FLAG_DELETE_ON_CLOSE.then_first_Ex_0.first_closes_first	OK	0x00000000	-	 first Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=0 after both: there=0
+q1440.undo.FLAG_DELETE_ON_CLOSE.then_first_Ex_0.second_closes_first	OK	0x00000000	-	 first Ex 0=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=0
+q1440.undo.FLAG_DELETE_ON_CLOSE.then_second_Ex_DELETE_then_FALSE.first_closes_first	OK	0x00000000	-	 second DELETE=yes FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=0 after both: there=0
+q1440.undo.FLAG_DELETE_ON_CLOSE.then_second_Ex_DELETE_then_FALSE.second_closes_first	OK	0x00000000	-	 second DELETE=yes FALSE=yes; DeletePending=0 links=1 a new open=yes; after one closes: there=1 after both: there=0
+q1440.undo.end	INFO	-	-	starts=1
+q1440.turn.waiter_a_thread.LockFile_in_a_loop	OK	0x00000000	-	the owner got it again before the waiter (5 rounds): 0 0 0 0 0
+q1440.turn.waiter_a_thread.LockFileEx_that_waits	OK	0x00000000	-	the owner got it again before the waiter (5 rounds): 0 0 0 0 0
+q1440.turn.waiter_another_process.LockFile_in_a_loop	OK	0x00000000	-	the owner got it again before the waiter (5 rounds): 0 0 0 0 0
+q1440.turn.waiter_another_process.LockFileEx_that_waits	OK	0x00000000	-	the owner got it again before the waiter (5 rounds): 0 0 0 0 0
+q1440.turn.end	INFO	-	-	starts=1
+q1440.dangling.dangling_folder_link.CREATE_NEW.no_descriptor	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=yes/0(target made) backslash=no/3 backslash+BACKUP_SEMANTICS=yes/0(target made)
+q1440.dangling.dangling_folder_link.CREATE_NEW.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=no/1314 backslash=no/3 backslash+BACKUP_SEMANTICS=no/1314
+q1440.dangling.dangling_folder_link.CREATE_NEW.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.dangling_folder_link.OPEN_ALWAYS.no_descriptor	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=yes/0(target made) backslash=no/3 backslash+BACKUP_SEMANTICS=yes/0(target made)
+q1440.dangling.dangling_folder_link.OPEN_ALWAYS.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=no/1314 backslash=no/3 backslash+BACKUP_SEMANTICS=no/1314
+q1440.dangling.dangling_folder_link.OPEN_ALWAYS.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.dangling_folder_link.CREATE_ALWAYS.no_descriptor	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=no/123 backslash=no/3 backslash+BACKUP_SEMANTICS=no/123
+q1440.dangling.dangling_folder_link.CREATE_ALWAYS.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=no/123 backslash=no/3 backslash+BACKUP_SEMANTICS=no/123
+q1440.dangling.dangling_folder_link.CREATE_ALWAYS.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.dangling_folder_link.OPEN_EXISTING.no_descriptor	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=no/2 backslash=no/3 backslash+BACKUP_SEMANTICS=no/2
+q1440.dangling.dangling_folder_link.OPEN_EXISTING.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=no/2 backslash=no/3 backslash+BACKUP_SEMANTICS=no/2
+q1440.dangling.dangling_folder_link.OPEN_EXISTING.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.dangling_file_link.CREATE_NEW.no_descriptor	OK	0x00000000	-	 plain=yes/0(target made) plain+BACKUP_SEMANTICS=yes/0(target made) backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.dangling_file_link.CREATE_NEW.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/1314 plain+BACKUP_SEMANTICS=no/1314 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.dangling_file_link.CREATE_NEW.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.dangling_file_link.OPEN_ALWAYS.no_descriptor	OK	0x00000000	-	 plain=yes/0(target made) plain+BACKUP_SEMANTICS=yes/0(target made) backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.dangling_file_link.OPEN_ALWAYS.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/1314 plain+BACKUP_SEMANTICS=no/1314 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.dangling_file_link.OPEN_ALWAYS.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.dangling_file_link.CREATE_ALWAYS.no_descriptor	OK	0x00000000	-	 plain=yes/0(target made) plain+BACKUP_SEMANTICS=yes/0(target made) backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.dangling_file_link.CREATE_ALWAYS.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/1314 plain+BACKUP_SEMANTICS=no/1314 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.dangling_file_link.CREATE_ALWAYS.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.dangling_file_link.OPEN_EXISTING.no_descriptor	OK	0x00000000	-	 plain=no/2 plain+BACKUP_SEMANTICS=no/2 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.dangling_file_link.OPEN_EXISTING.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/2 plain+BACKUP_SEMANTICS=no/2 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.dangling_file_link.OPEN_EXISTING.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.free_name.CREATE_NEW.no_descriptor	OK	0x00000000	-	 plain=yes/0 plain+BACKUP_SEMANTICS=yes/0 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.free_name.CREATE_NEW.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/1314 plain+BACKUP_SEMANTICS=no/1314 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.free_name.CREATE_NEW.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.free_name.OPEN_ALWAYS.no_descriptor	OK	0x00000000	-	 plain=yes/0 plain+BACKUP_SEMANTICS=yes/0 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.free_name.OPEN_ALWAYS.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/1314 plain+BACKUP_SEMANTICS=no/1314 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.free_name.OPEN_ALWAYS.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.free_name.CREATE_ALWAYS.no_descriptor	OK	0x00000000	-	 plain=yes/0 plain+BACKUP_SEMANTICS=yes/0 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.free_name.CREATE_ALWAYS.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/1314 plain+BACKUP_SEMANTICS=no/1314 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.free_name.CREATE_ALWAYS.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.free_name.OPEN_EXISTING.no_descriptor	OK	0x00000000	-	 plain=no/2 plain+BACKUP_SEMANTICS=no/2 backslash=no/2 backslash+BACKUP_SEMANTICS=no/2
+q1440.dangling.free_name.OPEN_EXISTING.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/2 plain+BACKUP_SEMANTICS=no/2 backslash=no/2 backslash+BACKUP_SEMANTICS=no/2
+q1440.dangling.free_name.OPEN_EXISTING.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.folder.CREATE_NEW.no_descriptor	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=no/80 backslash=no/3 backslash+BACKUP_SEMANTICS=no/80
+q1440.dangling.folder.CREATE_NEW.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=no/80 backslash=no/3 backslash+BACKUP_SEMANTICS=no/80
+q1440.dangling.folder.CREATE_NEW.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.folder.OPEN_ALWAYS.no_descriptor	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=yes/183 backslash=no/3 backslash+BACKUP_SEMANTICS=yes/183
+q1440.dangling.folder.OPEN_ALWAYS.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=no/1314 backslash=no/3 backslash+BACKUP_SEMANTICS=no/1314
+q1440.dangling.folder.OPEN_ALWAYS.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.folder.CREATE_ALWAYS.no_descriptor	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=no/80 backslash=no/3 backslash+BACKUP_SEMANTICS=no/80
+q1440.dangling.folder.CREATE_ALWAYS.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=no/80 backslash=no/3 backslash+BACKUP_SEMANTICS=no/80
+q1440.dangling.folder.CREATE_ALWAYS.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.folder.OPEN_EXISTING.no_descriptor	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=yes/0 backslash=no/3 backslash+BACKUP_SEMANTICS=yes/0
+q1440.dangling.folder.OPEN_EXISTING.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/5 plain+BACKUP_SEMANTICS=no/1314 backslash=no/3 backslash+BACKUP_SEMANTICS=no/1314
+q1440.dangling.folder.OPEN_EXISTING.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.file.CREATE_NEW.no_descriptor	OK	0x00000000	-	 plain=no/80 plain+BACKUP_SEMANTICS=no/80 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.file.CREATE_NEW.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/80 plain+BACKUP_SEMANTICS=no/80 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.file.CREATE_NEW.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.file.OPEN_ALWAYS.no_descriptor	OK	0x00000000	-	 plain=yes/183 plain+BACKUP_SEMANTICS=yes/183 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.file.OPEN_ALWAYS.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/1314 plain+BACKUP_SEMANTICS=no/1314 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.file.OPEN_ALWAYS.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.file.CREATE_ALWAYS.no_descriptor	OK	0x00000000	-	 plain=yes/183 plain+BACKUP_SEMANTICS=yes/183 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.file.CREATE_ALWAYS.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/1314 plain+BACKUP_SEMANTICS=no/1314 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.file.CREATE_ALWAYS.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.file.OPEN_EXISTING.no_descriptor	OK	0x00000000	-	 plain=yes/0 plain+BACKUP_SEMANTICS=yes/0 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.file.OPEN_EXISTING.SACL_without_the_privilege	OK	0x00000000	-	 plain=no/1314 plain+BACKUP_SEMANTICS=no/1314 backslash=no/267 backslash+BACKUP_SEMANTICS=no/267
+q1440.dangling.file.OPEN_EXISTING.descriptor_revision_2	OK	0x00000000	-	 plain=no/1305 plain+BACKUP_SEMANTICS=no/1305 backslash=no/1305 backslash+BACKUP_SEMANTICS=no/1305
+q1440.dangling.end	INFO	-	-	starts=1
+q1440.stage.file_made_in_the_transaction.nothing_open.closed_before_the_commit	OK	0x00000000	-	open=yes move=yes inside: a=0 b=1 commit=yes outside: a=0 b=1
+q1440.stage.file_made_in_the_transaction.nothing_open.closed_after_the_commit	OK	0x00000000	-	open=yes move=yes inside: a=0 b=1 commit=yes outside: a=0 b=1
+q1440.stage.file_made_in_the_transaction.nothing_open.rolled_back	OK	0x00000000	-	open=yes move=yes inside: a=0 b=1 rollback=yes outside: a=0 b=0
+q1440.stage.file_made_in_the_transaction.handle_FLAG_DELETE_ON_CLOSE.closed_before_the_commit	OK	0x00000000	-	open=yes move=yes inside: a=0 b=1 after the close: a=0 b=0 commit=yes outside: a=0 b=0
+q1440.stage.file_made_in_the_transaction.handle_FLAG_DELETE_ON_CLOSE.closed_after_the_commit	OK	0x00000000	-	open=yes move=yes inside: a=0 b=1 commit=yes outside: a=0 b=1 after the close: a=0 b=1
+q1440.stage.file_made_in_the_transaction.handle_FLAG_DELETE_ON_CLOSE.rolled_back	OK	0x00000000	-	open=yes move=yes inside: a=0 b=1 after the close: a=0 b=0 rollback=yes outside: a=0 b=0
+q1440.stage.file_made_in_the_transaction.handle_FileDispositionInfo.closed_before_the_commit	OK	0x00000000	-	open=yes dispose=yes move=no/5 inside: a=0 b=0 after the close: a=0 b=0 commit=yes outside: a=0 b=0
+q1440.stage.file_made_in_the_transaction.handle_FileDispositionInfo.closed_after_the_commit	OK	0x00000000	-	open=yes dispose=yes move=no/5 inside: a=0 b=0 commit=yes outside: a=1 b=0 after the close: a=1 b=0
+q1440.stage.file_made_in_the_transaction.handle_FileDispositionInfo.rolled_back	OK	0x00000000	-	open=yes dispose=yes move=no/5 inside: a=0 b=0 after the close: a=0 b=0 rollback=yes outside: a=0 b=0
+q1440.stage.file_made_in_the_transaction.handle_Ex_POSIX.closed_before_the_commit	OK	0x00000000	-	open=yes dispose=no/6800 move=yes inside: a=0 b=1 after the close: a=0 b=1 commit=yes outside: a=0 b=1
+q1440.stage.file_made_in_the_transaction.handle_Ex_POSIX.closed_after_the_commit	OK	0x00000000	-	open=yes dispose=no/6800 move=yes inside: a=0 b=1 commit=yes outside: a=0 b=1 after the close: a=0 b=1
+q1440.stage.file_made_in_the_transaction.handle_Ex_POSIX.rolled_back	OK	0x00000000	-	open=yes dispose=no/6800 move=yes inside: a=0 b=1 after the close: a=0 b=1 rollback=yes outside: a=0 b=0
+q1440.stage.file_there_before.nothing_open.closed_before_the_commit	OK	0x00000000	-	open=yes move=yes inside: a=0 b=1 commit=yes outside: a=0 b=1
+q1440.stage.file_there_before.nothing_open.closed_after_the_commit	OK	0x00000000	-	open=yes move=yes inside: a=0 b=1 commit=yes outside: a=0 b=1
+q1440.stage.file_there_before.nothing_open.rolled_back	OK	0x00000000	-	open=yes move=yes inside: a=0 b=1 rollback=yes outside: a=1 b=0
+q1440.stage.file_there_before.handle_FLAG_DELETE_ON_CLOSE.closed_before_the_commit	OK	0x00000000	-	open=yes move=yes inside: a=0 b=1 after the close: a=0 b=0 commit=yes outside: a=0 b=0
+q1440.stage.file_there_before.handle_FLAG_DELETE_ON_CLOSE.closed_after_the_commit	OK	0x00000000	-	open=yes move=yes inside: a=0 b=1 commit=yes outside: a=0 b=1 after the close: a=0 b=1
+q1440.stage.file_there_before.handle_FLAG_DELETE_ON_CLOSE.rolled_back	OK	0x00000000	-	open=yes move=yes inside: a=0 b=1 after the close: a=0 b=0 rollback=yes outside: a=1 b=0
+q1440.stage.file_there_before.handle_FileDispositionInfo.closed_before_the_commit	OK	0x00000000	-	open=yes dispose=yes move=no/5 inside: a=0 b=0 after the close: a=0 b=0 commit=yes outside: a=0 b=0
+q1440.stage.file_there_before.handle_FileDispositionInfo.closed_after_the_commit	OK	0x00000000	-	open=yes dispose=yes move=no/5 inside: a=0 b=0 commit=yes outside: a=1 b=0 after the close: a=1 b=0
+q1440.stage.file_there_before.handle_FileDispositionInfo.rolled_back	OK	0x00000000	-	open=yes dispose=yes move=no/5 inside: a=0 b=0 after the close: a=0 b=0 rollback=yes outside: a=1 b=0
+q1440.stage.file_there_before.handle_Ex_POSIX.closed_before_the_commit	OK	0x00000000	-	open=yes dispose=no/6800 move=yes inside: a=0 b=1 after the close: a=0 b=1 commit=yes outside: a=0 b=1
+q1440.stage.file_there_before.handle_Ex_POSIX.closed_after_the_commit	OK	0x00000000	-	open=yes dispose=no/6800 move=yes inside: a=0 b=1 commit=yes outside: a=0 b=1 after the close: a=0 b=1
+q1440.stage.file_there_before.handle_Ex_POSIX.rolled_back	OK	0x00000000	-	open=yes dispose=no/6800 move=yes inside: a=0 b=1 after the close: a=0 b=1 rollback=yes outside: a=1 b=0
+q1440.stage.end	INFO	-	-	starts=1
+q1440.pipe.descriptor_12019b.CreateFileW	OK	0x00000000	-	 GENERIC_READ=120089 GENERIC_WRITE=120196 GENERIC_READ|WRITE=12019F FILE_WRITE_DATA=100082 FILE_READ_DATA=100081 FILE_GENERIC_WRITE=120196 4=100084 FILE_WRITE_ATTRIBUTES=100180 MAXIMUM_ALLOWED=16019B 0=100080 READ_CONTROL=120080 next instance=no/5
+q1440.pipe.descriptor_12019b.NtOpenFile	OK	0x00000000	-	 GENERIC_READ=120089 GENERIC_WRITE=120116 GENERIC_READ|WRITE=12019F FILE_WRITE_DATA=2 FILE_READ_DATA=1 FILE_GENERIC_WRITE=120116 4=C0000022 FILE_WRITE_ATTRIBUTES=100 MAXIMUM_ALLOWED=16019B 0=C0000022 READ_CONTROL=20000 next instance=no/5
+q1440.pipe.descriptor_12019f.CreateFileW	OK	0x00000000	-	 GENERIC_READ=120089 GENERIC_WRITE=120196 GENERIC_READ|WRITE=12019F FILE_WRITE_DATA=100082 FILE_READ_DATA=100081 FILE_GENERIC_WRITE=120196 4=100084 FILE_WRITE_ATTRIBUTES=100180 MAXIMUM_ALLOWED=16019F 0=100080 READ_CONTROL=120080 next instance=yes
+q1440.pipe.descriptor_12019f.NtOpenFile	OK	0x00000000	-	 GENERIC_READ=120089 GENERIC_WRITE=120116 GENERIC_READ|WRITE=12019F FILE_WRITE_DATA=2 FILE_READ_DATA=1 FILE_GENERIC_WRITE=120116 4=C0000022 FILE_WRITE_ATTRIBUTES=100 MAXIMUM_ALLOWED=16019F 0=C0000022 READ_CONTROL=20000 next instance=yes
+q1440.pipe.descriptor_read_120089.CreateFileW	OK	0x00000000	-	 GENERIC_READ=120089 GENERIC_WRITE=no/5 GENERIC_READ|WRITE=no/5 FILE_WRITE_DATA=no/5 FILE_READ_DATA=100081 FILE_GENERIC_WRITE=no/5 4=100084 FILE_WRITE_ATTRIBUTES=no/5 MAXIMUM_ALLOWED=160089 0=100080 READ_CONTROL=120080 next instance=no/5
+q1440.pipe.descriptor_read_120089.NtOpenFile	OK	0x00000000	-	 GENERIC_READ=120089 GENERIC_WRITE=C0000022 GENERIC_READ|WRITE=C0000022 FILE_WRITE_DATA=C0000022 FILE_READ_DATA=1 FILE_GENERIC_WRITE=C0000022 4=C0000022 FILE_WRITE_ATTRIBUTES=C0000022 MAXIMUM_ALLOWED=160089 0=C0000022 READ_CONTROL=20000 next instance=no/5
+q1440.pipe.descriptor_100002.CreateFileW	OK	0x00000000	-	 GENERIC_READ=no/5 GENERIC_WRITE=no/5 GENERIC_READ|WRITE=no/5 FILE_WRITE_DATA=no/5 FILE_READ_DATA=no/5 FILE_GENERIC_WRITE=no/5 4=no/5 FILE_WRITE_ATTRIBUTES=no/5 MAXIMUM_ALLOWED=no/5 0=no/5 READ_CONTROL=no/5 next instance=no/5
+q1440.pipe.descriptor_100002.NtOpenFile	OK	0x00000000	-	 GENERIC_READ=C0000022 GENERIC_WRITE=C0000022 GENERIC_READ|WRITE=C0000022 FILE_WRITE_DATA=2 FILE_READ_DATA=C0000022 FILE_GENERIC_WRITE=C0000022 4=C0000022 FILE_WRITE_ATTRIBUTES=C0000022 MAXIMUM_ALLOWED=160002 0=C0000022 READ_CONTROL=20000 next instance=no/5
+q1440.pipe.descriptor_0.CreateFileW	OK	0x00000000	-	 GENERIC_READ=no/5 GENERIC_WRITE=no/5 GENERIC_READ|WRITE=no/5 FILE_WRITE_DATA=no/5 FILE_READ_DATA=no/5 FILE_GENERIC_WRITE=no/5 4=no/5 FILE_WRITE_ATTRIBUTES=no/5 MAXIMUM_ALLOWED=no/5 0=no/5 READ_CONTROL=no/5 next instance=no/5
+q1440.pipe.descriptor_0.NtOpenFile	OK	0x00000000	-	 GENERIC_READ=C0000022 GENERIC_WRITE=C0000022 GENERIC_READ|WRITE=C0000022 FILE_WRITE_DATA=C0000022 FILE_READ_DATA=C0000022 FILE_GENERIC_WRITE=C0000022 4=C0000022 FILE_WRITE_ATTRIBUTES=C0000022 MAXIMUM_ALLOWED=C0000022 0=C0000022 READ_CONTROL=20000 next instance=no/5
+q1440.pipe.descriptor_120196_without_READ_ATTRIBUTES.CreateFileW	OK	0x00000000	-	 GENERIC_READ=no/5 GENERIC_WRITE=no/5 GENERIC_READ|WRITE=no/5 FILE_WRITE_DATA=no/5 FILE_READ_DATA=no/5 FILE_GENERIC_WRITE=no/5 4=no/5 FILE_WRITE_ATTRIBUTES=no/5 MAXIMUM_ALLOWED=no/5 0=no/5 READ_CONTROL=no/5 next instance=no/5
+q1440.pipe.descriptor_120196_without_READ_ATTRIBUTES.NtOpenFile	OK	0x00000000	-	 GENERIC_READ=C0000022 GENERIC_WRITE=120116 GENERIC_READ|WRITE=C0000022 FILE_WRITE_DATA=2 FILE_READ_DATA=C0000022 FILE_GENERIC_WRITE=120116 4=C0000022 FILE_WRITE_ATTRIBUTES=100 MAXIMUM_ALLOWED=160116 0=C0000022 READ_CONTROL=20000 next instance=no/5
+q1440.pipe.end	INFO	-	-	starts=1
+q1440.space.CreatePrivateNamespaceW.no_attributes	OK	1	kept	-
+q1440.space.CreatePrivateNamespaceW.attributes_without_descriptor	OK	1	kept	-
+q1440.space.CreatePrivateNamespaceW.attributes_with_descriptor	OK	1	kept	-
+q1440.space.CreatePrivateNamespaceW.a_second_time	OK	0	183	-
+q1440.space.CreatePrivateNamespaceW.OpenPrivateNamespaceW	OK	0	52	-
+q1440.space.end	INFO	-	-	starts=1
+q1440.verinst.target_nothing_there.flags_0	OK	0x00000000	-	result=0 szTmpFile=empty len=0 loaded=0 now there: WINVER.EXE; files: q.dll(20)
+q1440.verinst.target_nothing_there.flags_FORCEINSTALL	OK	0x00000000	-	result=0 szTmpFile=empty len=0 loaded=0 now there: WINVER.EXE; files: q.dll(20)
+q1440.verinst.target_nothing_there.flags_FORCEINSTALL+DONTDELETEOLD	OK	0x00000000	-	result=0 szTmpFile=empty len=0 loaded=0 now there: WINVER.EXE; files: q.dll(20)
+q1440.verinst.target_same_file.flags_0	OK	0x00000000	-	result=0 szTmpFile=empty len=0 loaded=0 now there: WINVER.EXE; files: q.dll(20)
+q1440.verinst.target_same_file.flags_FORCEINSTALL	OK	0x00000000	-	result=0 szTmpFile=empty len=0 loaded=0 now there: WINVER.EXE; files: q.dll(20)
+q1440.verinst.target_same_file.flags_FORCEINSTALL+DONTDELETEOLD	OK	0x00000000	-	result=0 szTmpFile=empty len=0 loaded=0 now there: WINVER.EXE; files: q.dll(20)
+q1440.verinst.target_read_only.flags_0	OK	0x00000000	-	result=40 szTmpFile=empty len=0 loaded=0 now there: VERSION.DLL; files: q.dll(1)
+q1440.verinst.target_read_only.flags_FORCEINSTALL	OK	0x00000000	-	result=40 szTmpFile=empty len=0 loaded=0 now there: VERSION.DLL; files: q.dll(1)
+q1440.verinst.target_read_only.flags_FORCEINSTALL+DONTDELETEOLD	OK	0x00000000	-	result=40 szTmpFile=empty len=0 loaded=0 now there: VERSION.DLL; files: q.dll(1)
+q1440.verinst.target_hidden_and_system.flags_0	OK	0x00000000	-	result=27 szTmpFile=set len=9 loaded=0 now there: VERSION.DLL; files: q.dll(6) <szTmpFile>(20)
+q1440.verinst.target_hidden_and_system.flags_FORCEINSTALL	OK	0x00000000	-	result=0 szTmpFile=empty len=0 loaded=0 now there: WINVER.EXE; files: q.dll(20)
+q1440.verinst.target_hidden_and_system.flags_FORCEINSTALL+DONTDELETEOLD	OK	0x00000000	-	result=0 szTmpFile=empty len=0 loaded=0 now there: WINVER.EXE; files: q.dll(20)
+q1440.verinst.target_open_without_sharing.flags_0	OK	0x00000000	-	result=81 szTmpFile=set len=9 loaded=0 now there: -; files: q.dll(20) <szTmpFile>(20)
+q1440.verinst.target_open_without_sharing.flags_FORCEINSTALL	OK	0x00000000	-	result=81 szTmpFile=set len=9 loaded=0 now there: -; files: q.dll(20) <szTmpFile>(20)
+q1440.verinst.target_open_without_sharing.flags_FORCEINSTALL+DONTDELETEOLD	OK	0x00000000	-	result=81 szTmpFile=set len=9 loaded=0 now there: -; files: q.dll(20) <szTmpFile>(20)
+q1440.verinst.target_open_shared_for_reading.flags_0	OK	0x00000000	-	result=A7 szTmpFile=set len=9 loaded=0 now there: VERSION.DLL; files: q.dll(20) <szTmpFile>(20)
+q1440.verinst.target_open_shared_for_reading.flags_FORCEINSTALL	OK	0x00000000	-	result=81 szTmpFile=set len=9 loaded=0 now there: VERSION.DLL; files: q.dll(20) <szTmpFile>(20)
+q1440.verinst.target_open_shared_for_reading.flags_FORCEINSTALL+DONTDELETEOLD	OK	0x00000000	-	result=81 szTmpFile=set len=9 loaded=0 now there: VERSION.DLL; files: q.dll(20) <szTmpFile>(20)
+q1440.verinst.target_loaded_as_a_DLL.flags_0	OK	0x00000000	-	result=A7 szTmpFile=set len=9 loaded=1 now there: VERSION.DLL; files: q.dll(20) <szTmpFile>(20)
+q1440.verinst.target_loaded_as_a_DLL.flags_FORCEINSTALL	OK	0x00000000	-	result=81 szTmpFile=set len=9 loaded=1 now there: VERSION.DLL; files: q.dll(20) <szTmpFile>(20)
+q1440.verinst.target_loaded_as_a_DLL.flags_FORCEINSTALL+DONTDELETEOLD	OK	0x00000000	-	result=81 szTmpFile=set len=9 loaded=1 now there: VERSION.DLL; files: q.dll(20) <szTmpFile>(20)
+q1440.verinst.target_loaded_as_a_DLL_and_read_only.flags_0	OK	0x00000000	-	result=40 szTmpFile=empty len=0 loaded=1 now there: VERSION.DLL; files: q.dll(1)
+q1440.verinst.target_loaded_as_a_DLL_and_read_only.flags_FORCEINSTALL	OK	0x00000000	-	result=40 szTmpFile=empty len=0 loaded=1 now there: VERSION.DLL; files: q.dll(1)
+q1440.verinst.target_loaded_as_a_DLL_and_read_only.flags_FORCEINSTALL+DONTDELETEOLD	OK	0x00000000	-	result=40 szTmpFile=empty len=0 loaded=1 now there: VERSION.DLL; files: q.dll(1)
+q1440.verinst.target_folder_of_that_name.flags_0	OK	0x00000000	-	result=1200 szTmpFile=empty len=0 loaded=0 now there: -; files: q.dll(10)
+q1440.verinst.target_folder_of_that_name.flags_FORCEINSTALL	OK	0x00000000	-	result=1200 szTmpFile=empty len=0 loaded=0 now there: -; files: q.dll(10)
+q1440.verinst.target_folder_of_that_name.flags_FORCEINSTALL+DONTDELETEOLD	OK	0x00000000	-	result=1200 szTmpFile=empty len=0 loaded=0 now there: -; files: q.dll(10)
+q1440.verinst.target_folder_missing.flags_0	OK	0x00000000	-	result=800 szTmpFile=empty len=0 loaded=0 now there: -; files:
+q1440.verinst.target_folder_missing.flags_FORCEINSTALL	OK	0x00000000	-	result=800 szTmpFile=empty len=0 loaded=0 now there: -; files:
+q1440.verinst.target_folder_missing.flags_FORCEINSTALL+DONTDELETEOLD	OK	0x00000000	-	result=800 szTmpFile=empty len=0 loaded=0 now there: -; files:
+q1440.verinst.end	INFO	-	-	starts=1

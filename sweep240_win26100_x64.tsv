@@ -1,0 +1,321 @@
+#oracle v2 suite=q1440proc ptr=8 groups=5
+q1440.chain.all	SKIP:x86_only	-	-	-
+q1440.chain.end	INFO	-	-	starts=1
+q1440.chain2.all	SKIP:x86_only	-	-	-
+q1440.chain2.end	INFO	-	-	starts=1
+q1440.policy.get.DEP	OK	0	kept	3/1
+q1440.policy.get.ASLR	OK	0	kept	5
+q1440.policy.get.DynamicCode	OK	0	kept	0
+q1440.policy.get.StrictHandleCheck	OK	0	kept	0
+q1440.policy.get.SystemCallDisable	OK	0	kept	0
+q1440.policy.get.OptionsMask	OK	0	kept	33333303,33333333,33333330,3333333
+q1440.policy.get.ExtensionPointDisable	OK	0	kept	0
+q1440.policy.get.ControlFlowGuard	OK	0	kept	0
+q1440.policy.get.Signature	OK	0	kept	0
+q1440.policy.get.FontDisable	OK	0	kept	0
+q1440.policy.get.ImageLoad	OK	0	kept	0
+q1440.policy.get.SystemCallFilter	OK	0	kept	0
+q1440.policy.get.PayloadRestriction	OK	0	kept	0
+q1440.policy.get.ChildProcess	OK	0	kept	0
+q1440.policy.get.SideChannelIsolation	OK	0	kept	0
+q1440.policy.get.UserShadowStack	OK	0	kept	100
+q1440.policy.get.RedirectionTrust	OK	0	kept	0
+q1440.policy.get.UserPointerAuth	OK	0	kept	error_50
+q1440.policy.get.SEHOP	OK	0	kept	1
+q1440.policy.get.ActivationContextTrust	OK	0	kept	error_87
+q1440.policy.get.number_20	OK	0	kept	error_87
+q1440.policy.get.number_99	OK	0	kept	error_87
+q1440.policy.set.DEP.flags_0	OK	0	50	before=3/1 after=3/1
+q1440.policy.set.DEP.flags_1	OK	0	50	before=3/1 after=3/1
+q1440.policy.set.DEP.flags_2	OK	0	50	before=3/1 after=3/1
+q1440.policy.set.DEP.flags_4	OK	0	50	before=3/1 after=3/1
+q1440.policy.set.DEP.flags_8	OK	0	50	before=3/1 after=3/1
+q1440.policy.set.DEP.flags_10	OK	0	50	before=3/1 after=3/1
+q1440.policy.set.DEP.flags_3	OK	0	50	before=3/1 after=3/1
+q1440.policy.set.DEP.flags_80000000	OK	0	50	before=3/1 after=3/1
+q1440.policy.set.ASLR.flags_0	OK	0	5	before=5 after=5
+q1440.policy.set.ASLR.flags_1	OK	1	kept	before=5 after=5
+q1440.policy.set.ASLR.flags_2	OK	0	5	before=5 after=5
+q1440.policy.set.ASLR.flags_4	OK	0	5	before=5 after=5
+q1440.policy.set.ASLR.flags_8	OK	0	5	before=5 after=5
+q1440.policy.set.ASLR.flags_10	OK	0	87	before=5 after=5
+q1440.policy.set.ASLR.flags_3	OK	1	kept	before=5 after=7
+q1440.policy.set.ASLR.flags_80000000	OK	0	87	before=5 after=5
+q1440.policy.set.DynamicCode.flags_0	OK	1	kept	before=0 after=0
+q1440.policy.set.DynamicCode.flags_1	OK	1	kept	before=0 after=1
+q1440.policy.set.DynamicCode.flags_2	OK	0	87	before=0 after=0
+q1440.policy.set.DynamicCode.flags_4	OK	0	87	before=0 after=0
+q1440.policy.set.DynamicCode.flags_8	OK	1	kept	before=0 after=8
+q1440.policy.set.DynamicCode.flags_10	OK	0	87	before=0 after=0
+q1440.policy.set.DynamicCode.flags_3	OK	1	kept	before=0 after=3
+q1440.policy.set.DynamicCode.flags_80000000	OK	0	87	before=0 after=0
+q1440.policy.set.StrictHandleCheck.flags_0	OK	1	kept	before=0 after=0
+q1440.policy.set.StrictHandleCheck.flags_1	OK	0	87	before=0 after=0
+q1440.policy.set.StrictHandleCheck.flags_2	OK	0	87	before=0 after=0
+q1440.policy.set.StrictHandleCheck.flags_4	OK	0	87	before=0 after=0
+q1440.policy.set.StrictHandleCheck.flags_8	OK	0	87	before=0 after=0
+q1440.policy.set.StrictHandleCheck.flags_10	OK	0	87	before=0 after=0
+q1440.policy.set.StrictHandleCheck.flags_3	OK	1	kept	before=0 after=3
+q1440.policy.set.StrictHandleCheck.flags_80000000	OK	0	87	before=0 after=0
+q1440.policy.set.SystemCallDisable.flags_0	OK	1	kept	before=0 after=0
+q1440.policy.set.SystemCallDisable.flags_1	OK	1	kept	before=0 after=1
+q1440.policy.set.SystemCallDisable.flags_2	OK	1	kept	before=0 after=2
+q1440.policy.set.SystemCallDisable.flags_4	OK	1	kept	before=0 after=4
+q1440.policy.set.SystemCallDisable.flags_8	OK	1	kept	before=0 after=8
+q1440.policy.set.SystemCallDisable.flags_10	OK	0	87	before=0 after=0
+q1440.policy.set.SystemCallDisable.flags_3	OK	1	kept	before=0 after=1
+q1440.policy.set.SystemCallDisable.flags_80000000	OK	0	87	before=0 after=0
+q1440.policy.set.ExtensionPointDisable.flags_0	OK	1	kept	before=0 after=0
+q1440.policy.set.ExtensionPointDisable.flags_1	OK	1	kept	before=0 after=1
+q1440.policy.set.ExtensionPointDisable.flags_2	OK	0	87	before=0 after=0
+q1440.policy.set.ExtensionPointDisable.flags_4	OK	0	87	before=0 after=0
+q1440.policy.set.ExtensionPointDisable.flags_8	OK	0	87	before=0 after=0
+q1440.policy.set.ExtensionPointDisable.flags_10	OK	0	87	before=0 after=0
+q1440.policy.set.ExtensionPointDisable.flags_3	OK	0	87	before=0 after=0
+q1440.policy.set.ExtensionPointDisable.flags_80000000	OK	0	87	before=0 after=0
+q1440.policy.set.ControlFlowGuard.flags_0	OK	0	5	before=0 after=0
+q1440.policy.set.ControlFlowGuard.flags_1	OK	0	5	before=0 after=0
+q1440.policy.set.ControlFlowGuard.flags_2	OK	0	5	before=0 after=0
+q1440.policy.set.ControlFlowGuard.flags_4	OK	0	5	before=0 after=0
+q1440.policy.set.ControlFlowGuard.flags_8	OK	0	50	before=0 after=0
+q1440.policy.set.ControlFlowGuard.flags_10	OK	0	50	before=0 after=0
+q1440.policy.set.ControlFlowGuard.flags_3	OK	0	5	before=0 after=0
+q1440.policy.set.ControlFlowGuard.flags_80000000	OK	0	87	before=0 after=0
+q1440.policy.set.Signature.flags_0	OK	1	kept	before=0 after=0
+q1440.policy.set.Signature.flags_1	OK	1	kept	before=0 after=5
+q1440.policy.set.Signature.flags_2	OK	0	5	before=0 after=0
+q1440.policy.set.Signature.flags_4	OK	1	kept	before=0 after=4
+q1440.policy.set.Signature.flags_8	OK	1	kept	before=0 after=C
+q1440.policy.set.Signature.flags_10	OK	1	kept	before=0 after=14
+q1440.policy.set.Signature.flags_3	OK	0	87	before=0 after=0
+q1440.policy.set.Signature.flags_80000000	OK	0	87	before=0 after=0
+q1440.policy.set.FontDisable.flags_0	OK	1	kept	before=0 after=0
+q1440.policy.set.FontDisable.flags_1	OK	1	kept	before=0 after=1
+q1440.policy.set.FontDisable.flags_2	OK	1	kept	before=0 after=2
+q1440.policy.set.FontDisable.flags_4	OK	0	87	before=0 after=0
+q1440.policy.set.FontDisable.flags_8	OK	0	87	before=0 after=0
+q1440.policy.set.FontDisable.flags_10	OK	0	87	before=0 after=0
+q1440.policy.set.FontDisable.flags_3	OK	1	kept	before=0 after=1
+q1440.policy.set.FontDisable.flags_80000000	OK	0	87	before=0 after=0
+q1440.policy.set.ImageLoad.flags_0	OK	1	kept	before=0 after=0
+q1440.policy.set.ImageLoad.flags_1	OK	1	kept	before=0 after=1
+q1440.policy.set.ImageLoad.flags_2	OK	1	kept	before=0 after=2
+q1440.policy.set.ImageLoad.flags_4	OK	1	kept	before=0 after=4
+q1440.policy.set.ImageLoad.flags_8	OK	1	kept	before=0 after=8
+q1440.policy.set.ImageLoad.flags_10	OK	1	kept	before=0 after=10
+q1440.policy.set.ImageLoad.flags_3	OK	1	kept	before=0 after=3
+q1440.policy.set.ImageLoad.flags_80000000	OK	0	87	before=0 after=0
+q1440.policy.set.PayloadRestriction.flags_0	OK	0	87	before=0 after=0
+q1440.policy.set.PayloadRestriction.flags_1	OK	0	87	before=0 after=0
+q1440.policy.set.PayloadRestriction.flags_2	OK	0	87	before=0 after=0
+q1440.policy.set.PayloadRestriction.flags_4	OK	0	87	before=0 after=0
+q1440.policy.set.PayloadRestriction.flags_8	OK	0	87	before=0 after=0
+q1440.policy.set.PayloadRestriction.flags_10	OK	0	87	before=0 after=0
+q1440.policy.set.PayloadRestriction.flags_3	OK	0	87	before=0 after=0
+q1440.policy.set.PayloadRestriction.flags_80000000	OK	0	87	before=0 after=0
+q1440.policy.set.ChildProcess.flags_0	OK	1	kept	before=0 after=0
+q1440.policy.set.ChildProcess.flags_1	OK	1	kept	before=0 after=1
+q1440.policy.set.ChildProcess.flags_2	OK	1	kept	before=0 after=2
+q1440.policy.set.ChildProcess.flags_4	OK	0	87	before=0 after=0
+q1440.policy.set.ChildProcess.flags_8	OK	0	87	before=0 after=0
+q1440.policy.set.ChildProcess.flags_10	OK	0	87	before=0 after=0
+q1440.policy.set.ChildProcess.flags_3	OK	1	kept	before=0 after=1
+q1440.policy.set.ChildProcess.flags_80000000	OK	0	87	before=0 after=0
+q1440.policy.set.SideChannelIsolation.flags_0	OK	1	kept	before=0 after=0
+q1440.policy.set.SideChannelIsolation.flags_1	OK	1	kept	before=0 after=1
+q1440.policy.set.SideChannelIsolation.flags_2	OK	1	kept	before=0 after=2
+q1440.policy.set.SideChannelIsolation.flags_4	OK	1	kept	before=0 after=4
+q1440.policy.set.SideChannelIsolation.flags_8	OK	1	kept	before=0 after=8
+q1440.policy.set.SideChannelIsolation.flags_10	OK	1	kept	before=0 after=10
+q1440.policy.set.SideChannelIsolation.flags_3	OK	1	kept	before=0 after=3
+q1440.policy.set.SideChannelIsolation.flags_80000000	OK	0	87	before=0 after=0
+q1440.policy.set.UserShadowStack.flags_0	OK	0	5	before=100 after=100
+q1440.policy.set.UserShadowStack.flags_1	OK	0	5	before=100 after=100
+q1440.policy.set.UserShadowStack.flags_2	OK	0	5	before=100 after=100
+q1440.policy.set.UserShadowStack.flags_4	OK	0	5	before=100 after=100
+q1440.policy.set.UserShadowStack.flags_8	OK	0	5	before=100 after=100
+q1440.policy.set.UserShadowStack.flags_10	OK	0	5	before=100 after=100
+q1440.policy.set.UserShadowStack.flags_3	OK	0	5	before=100 after=100
+q1440.policy.set.UserShadowStack.flags_80000000	OK	0	87	before=100 after=100
+q1440.policy.set.RedirectionTrust.flags_0	OK	1	kept	before=0 after=0
+q1440.policy.set.RedirectionTrust.flags_1	OK	1	kept	before=0 after=1
+q1440.policy.set.RedirectionTrust.flags_2	OK	1	kept	before=0 after=2
+q1440.policy.set.RedirectionTrust.flags_4	OK	0	87	before=0 after=0
+q1440.policy.set.RedirectionTrust.flags_8	OK	0	87	before=0 after=0
+q1440.policy.set.RedirectionTrust.flags_10	OK	0	87	before=0 after=0
+q1440.policy.set.RedirectionTrust.flags_3	OK	1	kept	before=0 after=1
+q1440.policy.set.RedirectionTrust.flags_80000000	OK	0	87	before=0 after=0
+q1440.policy.set.UserPointerAuth.flags_0	OK	0	87	before=error_50 after=error_50
+q1440.policy.set.UserPointerAuth.flags_1	OK	0	87	before=error_50 after=error_50
+q1440.policy.set.UserPointerAuth.flags_2	OK	0	87	before=error_50 after=error_50
+q1440.policy.set.UserPointerAuth.flags_4	OK	0	87	before=error_50 after=error_50
+q1440.policy.set.UserPointerAuth.flags_8	OK	0	87	before=error_50 after=error_50
+q1440.policy.set.UserPointerAuth.flags_10	OK	0	87	before=error_50 after=error_50
+q1440.policy.set.UserPointerAuth.flags_3	OK	0	87	before=error_50 after=error_50
+q1440.policy.set.UserPointerAuth.flags_80000000	OK	0	87	before=error_50 after=error_50
+q1440.policy.set.SEHOP.flags_0	OK	0	87	before=1 after=1
+q1440.policy.set.SEHOP.flags_1	OK	0	87	before=1 after=1
+q1440.policy.set.SEHOP.flags_2	OK	0	87	before=1 after=1
+q1440.policy.set.SEHOP.flags_4	OK	0	87	before=1 after=1
+q1440.policy.set.SEHOP.flags_8	OK	0	87	before=1 after=1
+q1440.policy.set.SEHOP.flags_10	OK	0	87	before=1 after=1
+q1440.policy.set.SEHOP.flags_3	OK	0	87	before=1 after=1
+q1440.policy.set.SEHOP.flags_80000000	OK	0	87	before=1 after=1
+q1440.policy.set.ActivationContextTrust.flags_0	OK	0	87	before=error_87 after=error_87
+q1440.policy.set.ActivationContextTrust.flags_1	OK	0	87	before=error_87 after=error_87
+q1440.policy.set.ActivationContextTrust.flags_2	OK	0	87	before=error_87 after=error_87
+q1440.policy.set.ActivationContextTrust.flags_4	OK	0	87	before=error_87 after=error_87
+q1440.policy.set.ActivationContextTrust.flags_8	OK	0	87	before=error_87 after=error_87
+q1440.policy.set.ActivationContextTrust.flags_10	OK	0	87	before=error_87 after=error_87
+q1440.policy.set.ActivationContextTrust.flags_3	OK	0	87	before=error_87 after=error_87
+q1440.policy.set.ActivationContextTrust.flags_80000000	OK	0	87	before=error_87 after=error_87
+q1440.policy.set.DynamicCode.length_0	OK	0	87	-
+q1440.policy.set.DynamicCode.length_3	OK	0	87	-
+q1440.policy.set.DynamicCode.length_12	OK	0	87	-
+q1440.policy.set.StrictHandleCheck.length_0	OK	0	87	-
+q1440.policy.set.StrictHandleCheck.length_3	OK	0	87	-
+q1440.policy.set.StrictHandleCheck.length_12	OK	0	87	-
+q1440.policy.set.DEP.length_0	OK	0	50	-
+q1440.policy.set.DEP.length_3	OK	0	50	-
+q1440.policy.set.DEP.length_12	OK	0	50	-
+q1440.policy.end	INFO	-	-	starts=154
+q1440.child.nothing	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.DEP_ENABLE	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.DEP_ATL_THUNK	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.SEHOP	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.FORCE_RELOCATE_ALWAYS_ON	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=7 OptionsMask=33333303,33333333,33333330,3333333 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.FORCE_RELOCATE_OFF	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.HEAP_TERMINATE_ON	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.HEAP_TERMINATE_OFF	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.BOTTOM_UP_ASLR_ON	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.BOTTOM_UP_ASLR_OFF	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 OptionsMask=33333303,33333333,33333330,3333333 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.HIGH_ENTROPY_ON	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.HIGH_ENTROPY_OFF	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=1 OptionsMask=33333303,33333333,33333330,3333333 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.STRICT_HANDLE_CHECKS	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 StrictHandleCheck=3 OptionsMask=33333303,33333333,33333330,3333333 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.WIN32K_DISABLE	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 SystemCallDisable=1 OptionsMask=33333303,33333333,33333330,3333333 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.EXTENSION_POINT_DISABLE	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 ExtensionPointDisable=1 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.PROHIBIT_DYNAMIC_CODE	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 DynamicCode=1 OptionsMask=33333303,33333333,33333330,3333333 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.CONTROL_FLOW_GUARD	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 ControlFlowGuard=1 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.BLOCK_NON_MICROSOFT_BINARIES	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 Signature=5 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.FONT_DISABLE	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 FontDisable=1 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.IMAGE_LOAD_NO_REMOTE	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 ImageLoad=1 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.IMAGE_LOAD_NO_LOW_LABEL	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 ImageLoad=2 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.IMAGE_LOAD_PREFER_SYSTEM32	OK	1	0	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees DEP=3/1 ASLR=5 OptionsMask=33333303,33333333,33333330,3333333 ImageLoad=4 UserShadowStack=100 UserPointerAuth=error_50 SEHOP=1 ActivationContextTrust=error_87
+q1440.child.undefined_bit_3	OK	0	87	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees_nothing
+q1440.child.undefined_bit_63	OK	0	87	UpdateProcThreadAttribute=1/0 exit_code=0 the_child_sees_nothing
+q1440.child.end	INFO	-	-	starts=1
+q1440.heap.process_heap.100_bytes.HeapFree_twice	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.100_bytes.HeapFree_twice.another_block_between	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.100_bytes.HeapFree_of_block+8	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.100_bytes.HeapFree_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.100_bytes.HeapFree_of_a_stack_address	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.100_bytes.HeapFree_of_1000	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.process_heap.100_bytes.HeapSize_of_a_freed_block	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.100_bytes.HeapReAlloc_of_a_freed_block	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.100_bytes.HeapValidate_of_a_freed_block	OK	0	kept	the_program_goes_on
+q1440.heap.process_heap.100_bytes.HeapFree_in_another_heap	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.100_bytes.HeapFree.8_bytes_before_the_block_overwritten	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.100_bytes.HeapFree.16_bytes_behind_the_block_overwritten	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.100_bytes.HeapValidate.8_bytes_before_the_block_overwritten	OK	0	kept	the_program_goes_on
+q1440.heap.process_heap.100_bytes.LocalFree_twice	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.100_bytes.GlobalFree_twice	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.100_bytes.free_twice	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.100_bytes.HeapFree_flags_FFFFFFFF_twice	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.100_bytes.HeapReAlloc_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.100_bytes.HeapSize_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.1_MB.HeapFree_twice	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.process_heap.1_MB.HeapFree_twice.another_block_between	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.process_heap.1_MB.HeapFree_of_block+8	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.1_MB.HeapFree_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.1_MB.HeapFree_of_a_stack_address	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.1_MB.HeapFree_of_1000	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.process_heap.1_MB.HeapSize_of_a_freed_block	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.process_heap.1_MB.HeapReAlloc_of_a_freed_block	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.process_heap.1_MB.HeapValidate_of_a_freed_block	OK	0	998	the_program_goes_on
+q1440.heap.process_heap.1_MB.HeapFree_in_another_heap	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.1_MB.HeapFree.8_bytes_before_the_block_overwritten	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.1_MB.HeapFree.16_bytes_behind_the_block_overwritten	OK	1	kept	the_program_goes_on
+q1440.heap.process_heap.1_MB.HeapValidate.8_bytes_before_the_block_overwritten	OK	0	kept	the_program_goes_on
+q1440.heap.process_heap.1_MB.LocalFree_twice	OK	1	998	the_program_goes_on
+q1440.heap.process_heap.1_MB.GlobalFree_twice	OK	1	998	the_program_goes_on
+q1440.heap.process_heap.1_MB.free_twice	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.process_heap.1_MB.HeapFree_flags_FFFFFFFF_twice	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.process_heap.1_MB.HeapReAlloc_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.process_heap.1_MB.HeapSize_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.100_bytes.HeapFree_twice	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.100_bytes.HeapFree_twice.another_block_between	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.100_bytes.HeapFree_of_block+8	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.100_bytes.HeapFree_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.100_bytes.HeapFree_of_a_stack_address	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.100_bytes.HeapFree_of_1000	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.100_bytes.HeapSize_of_a_freed_block	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.100_bytes.HeapReAlloc_of_a_freed_block	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.100_bytes.HeapValidate_of_a_freed_block	OK	0	kept	the_program_goes_on
+q1440.heap.own_heap.100_bytes.HeapFree_in_another_heap	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.100_bytes.HeapFree.8_bytes_before_the_block_overwritten	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.100_bytes.HeapFree.16_bytes_behind_the_block_overwritten	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.100_bytes.HeapValidate.8_bytes_before_the_block_overwritten	OK	0	kept	the_program_goes_on
+q1440.heap.own_heap.100_bytes.HeapDestroy_twice	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.100_bytes.HeapAlloc_from_a_destroyed_heap	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.100_bytes.HeapFree_with_a_bad_heap_handle	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.100_bytes.HeapFree_flags_FFFFFFFF_twice	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.100_bytes.HeapReAlloc_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.100_bytes.HeapSize_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.1_MB.HeapFree_twice	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.1_MB.HeapFree_twice.another_block_between	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.1_MB.HeapFree_of_block+8	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.1_MB.HeapFree_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.1_MB.HeapFree_of_a_stack_address	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.1_MB.HeapFree_of_1000	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.1_MB.HeapSize_of_a_freed_block	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.1_MB.HeapReAlloc_of_a_freed_block	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.1_MB.HeapValidate_of_a_freed_block	OK	0	998	the_program_goes_on
+q1440.heap.own_heap.1_MB.HeapFree_in_another_heap	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.1_MB.HeapFree.8_bytes_before_the_block_overwritten	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.1_MB.HeapFree.16_bytes_behind_the_block_overwritten	OK	1	kept	the_program_goes_on
+q1440.heap.own_heap.1_MB.HeapValidate.8_bytes_before_the_block_overwritten	OK	0	kept	the_program_goes_on
+q1440.heap.own_heap.1_MB.HeapDestroy_twice	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.1_MB.HeapAlloc_from_a_destroyed_heap	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.1_MB.HeapFree_with_a_bad_heap_handle	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.1_MB.HeapFree_flags_FFFFFFFF_twice	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.1_MB.HeapReAlloc_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.1_MB.HeapSize_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapFree_twice	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapFree_twice.another_block_between	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapFree_of_block+8	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapFree_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapFree_of_a_stack_address	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapFree_of_1000	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapSize_of_a_freed_block	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapReAlloc_of_a_freed_block	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapValidate_of_a_freed_block	OK	0	kept	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapFree_in_another_heap	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapFree.8_bytes_before_the_block_overwritten	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapFree.16_bytes_behind_the_block_overwritten	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapValidate.8_bytes_before_the_block_overwritten	OK	0	kept	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapDestroy_twice	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapAlloc_from_a_destroyed_heap	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapFree_with_a_bad_heap_handle	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapFree_flags_FFFFFFFF_twice	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapReAlloc_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.100_bytes.HeapSize_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapFree_twice	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapFree_twice.another_block_between	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapFree_of_block+8	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapFree_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapFree_of_a_stack_address	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapFree_of_1000	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapSize_of_a_freed_block	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapReAlloc_of_a_freed_block	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapValidate_of_a_freed_block	OK	0	998	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapFree_in_another_heap	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapFree.8_bytes_before_the_block_overwritten	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapFree.16_bytes_behind_the_block_overwritten	OK	1	kept	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapValidate.8_bytes_before_the_block_overwritten	OK	0	kept	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapDestroy_twice	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapAlloc_from_a_destroyed_heap	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapFree_with_a_bad_heap_handle	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapFree_flags_FFFFFFFF_twice	EXC:C0000005	-	-	the_program_goes_on
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapReAlloc_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.own_heap.HeapEnableTerminationOnCorruption.1_MB.HeapSize_of_block+16	CRASH:C0000374	-	-	-
+q1440.heap.end	INFO	-	-	starts=115

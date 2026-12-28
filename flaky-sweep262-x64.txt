@@ -1,0 +1,6 @@
+q1440.heap.subsystem_5.1.HeapCreate(EXECUTE)_and_free_of_a_foreign_block
+q1440.heap.subsystem_5.2.HeapCreate(EXECUTE)_and_free_of_a_foreign_block
+q1440.heap.subsystem_6.0.HeapCreate(EXECUTE)_and_free_of_a_foreign_block
+q1440.heap.subsystem_6.0.HeapFree_after_8_bytes_before_the_block
+q1440.shot.another_process.affinity_10
+q1440.shot.another_process.affinity_2

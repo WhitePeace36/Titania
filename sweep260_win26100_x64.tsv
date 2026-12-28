@@ -1,0 +1,22 @@
+#oracle v2 suite=q1440late ptr=8 groups=3
+q1440.tick.no_period	OK	0x00000000	-	steps=50 backwards=0 Precise_is_ahead_or_equal NtQueryTimerResolution=156250/5000/156250 step=1751/2008/2024_us 
+q1440.tick.timeBeginPeriod(1)	OK	0x00000000	-	steps=50 backwards=0 Precise_is_ahead_or_equal NtQueryTimerResolution=156250/5000/10000 step=994/1000/1003_us 
+q1440.tick.end	INFO	-	-	starts=1
+q1440.wait.no_period.timer.absolute	OK	0x00000000	-	errors=0 before_the_due_time:KUSER=0,GetSystemTimeAsFileTime=0,Precise=0_of_50 most=0_us late_by_QPC=83/4063/15579_us late_by_Precise=83/4064/15580_us 
+q1440.wait.no_period.timer.relative	OK	0x00000000	-	errors=0 before_the_due_time:KUSER=1,GetSystemTimeAsFileTime=1,Precise=0_of_50 most=127_us late_by_QPC=94/3703/14814_us late_by_Precise=95/3703/14815_us 
+q1440.wait.no_period.high_resolution_timer.absolute	OK	0x00000000	-	errors=0 before_the_due_time:KUSER=0,GetSystemTimeAsFileTime=0,Precise=0_of_50 most=0_us late_by_QPC=28/323/544_us late_by_Precise=28/323/544_us 
+q1440.wait.no_period.high_resolution_timer.relative	OK	0x00000000	-	errors=0 before_the_due_time:KUSER=0,GetSystemTimeAsFileTime=0,Precise=0_of_50 most=0_us late_by_QPC=39/346/524_us late_by_Precise=39/345/524_us 
+q1440.wait.no_period.NtDelayExecution.absolute	OK	0x00000000	-	errors=0 before_the_due_time:KUSER=0,GetSystemTimeAsFileTime=0,Precise=0_of_50 most=0_us late_by_QPC=439/3655/15848_us late_by_Precise=439/3656/15849_us 
+q1440.wait.no_period.NtDelayExecution.relative	OK	0x00000000	-	errors=0 before_the_due_time:KUSER=0,GetSystemTimeAsFileTime=0,Precise=0_of_50 most=0_us late_by_QPC=88/3385/14728_us late_by_Precise=89/3385/14728_us 
+q1440.wait.timeBeginPeriod(1).timer.absolute	OK	0x00000000	-	errors=0 before_the_due_time:KUSER=0,GetSystemTimeAsFileTime=0,Precise=0_of_50 most=0_us late_by_QPC=53/643/1047_us late_by_Precise=53/644/1048_us 
+q1440.wait.timeBeginPeriod(1).timer.relative	OK	0x00000000	-	errors=0 before_the_due_time:KUSER=3,GetSystemTimeAsFileTime=3,Precise=1_of_50 most=42_us late_by_QPC=-23/608/1021_us late_by_Precise=-23/608/1022_us 
+q1440.wait.timeBeginPeriod(1).high_resolution_timer.absolute	OK	0x00000000	-	errors=0 before_the_due_time:KUSER=0,GetSystemTimeAsFileTime=0,Precise=0_of_50 most=0_us late_by_QPC=36/287/611_us late_by_Precise=35/287/612_us 
+q1440.wait.timeBeginPeriod(1).high_resolution_timer.relative	OK	0x00000000	-	errors=0 before_the_due_time:KUSER=0,GetSystemTimeAsFileTime=0,Precise=0_of_50 most=0_us late_by_QPC=24/305/531_us late_by_Precise=24/305/532_us 
+q1440.wait.timeBeginPeriod(1).NtDelayExecution.absolute	OK	0x00000000	-	errors=0 before_the_due_time:KUSER=0,GetSystemTimeAsFileTime=0,Precise=0_of_50 most=0_us late_by_QPC=43/396/1026_us late_by_Precise=44/396/1026_us 
+q1440.wait.timeBeginPeriod(1).NtDelayExecution.relative	OK	0x00000000	-	errors=0 before_the_due_time:KUSER=0,GetSystemTimeAsFileTime=0,Precise=0_of_50 most=0_us late_by_QPC=62/622/1047_us late_by_Precise=63/622/1047_us 
+q1440.wait.end	INFO	-	-	starts=1
+q1440.file.no_period.timer	OK	0x00000000	-	creation_time_before:the_due_time=0,GetSystemTimeAsFileTime_read_before=0,KUSER_read_before=0_of_50 the_same_as_it=50 after_GetSystemTimeAsFileTime_read_afterwards=0 creation_minus_GetSystemTimeAsFileTime=0/0/0_us 
+q1440.file.no_period.high_resolution_timer	OK	0x00000000	-	creation_time_before:the_due_time=0,GetSystemTimeAsFileTime_read_before=0,KUSER_read_before=0_of_50 the_same_as_it=50 after_GetSystemTimeAsFileTime_read_afterwards=0 creation_minus_GetSystemTimeAsFileTime=0/0/0_us 
+q1440.file.timeBeginPeriod(1).timer	OK	0x00000000	-	creation_time_before:the_due_time=0,GetSystemTimeAsFileTime_read_before=0,KUSER_read_before=0_of_50 the_same_as_it=50 after_GetSystemTimeAsFileTime_read_afterwards=0 creation_minus_GetSystemTimeAsFileTime=0/0/0_us 
+q1440.file.timeBeginPeriod(1).high_resolution_timer	OK	0x00000000	-	creation_time_before:the_due_time=0,GetSystemTimeAsFileTime_read_before=0,KUSER_read_before=0_of_50 the_same_as_it=50 after_GetSystemTimeAsFileTime_read_afterwards=0 creation_minus_GetSystemTimeAsFileTime=0/0/0_us 
+q1440.file.end	INFO	-	-	starts=1

@@ -1,0 +1,150 @@
+#oracle v2 suite=q1440misc26 ptr=8 groups=7
+q1440.notify.LAST_SET.same_process.same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.LAST_SET.same_process.other_data	OK	0x00000000	-	notify=0 write=0: notified
+q1440.notify.LAST_SET.same_process.same_data_other_type	OK	0x00000000	-	notify=0 write=0: notified
+q1440.notify.LAST_SET.same_process.other_case_of_the_name_same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.LAST_SET.same_process.new_value	OK	0x00000000	-	notify=0 write=0: notified
+q1440.notify.LAST_SET.same_process.delete_a_missing_value	OK	0x00000000	-	notify=0 write=2: no notification
+q1440.notify.LAST_SET.same_process.delete_a_value	OK	0x00000000	-	notify=0 write=0: notified
+q1440.notify.LAST_SET.same_process.create_the_key_again	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.LAST_SET.same_process.default_value_same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.LAST_SET.same_process.flush	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.LAST_SET.another_process.same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.LAST_SET.another_process.other_data	OK	0x00000000	-	notify=0 write=0: notified
+q1440.notify.LAST_SET.another_process.same_data_other_type	OK	0x00000000	-	notify=0 write=0: notified
+q1440.notify.LAST_SET.another_process.other_case_of_the_name_same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.LAST_SET.another_process.new_value	OK	0x00000000	-	notify=0 write=0: notified
+q1440.notify.LAST_SET.another_process.delete_a_missing_value	OK	0x00000000	-	notify=0 write=2: no notification
+q1440.notify.LAST_SET.another_process.delete_a_value	OK	0x00000000	-	notify=0 write=0: notified
+q1440.notify.LAST_SET.another_process.create_the_key_again	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.LAST_SET.another_process.default_value_same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.LAST_SET.another_process.flush	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.NAME.same_process.same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.NAME.same_process.other_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.NAME.same_process.same_data_other_type	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.NAME.same_process.other_case_of_the_name_same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.NAME.same_process.new_value	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.NAME.another_process.same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.NAME.another_process.other_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.NAME.another_process.same_data_other_type	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.NAME.another_process.other_case_of_the_name_same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.NAME.another_process.new_value	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.ATTRIBUTES.same_process.same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.ATTRIBUTES.same_process.other_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.ATTRIBUTES.same_process.same_data_other_type	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.ATTRIBUTES.same_process.other_case_of_the_name_same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.ATTRIBUTES.same_process.new_value	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.ATTRIBUTES.another_process.same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.ATTRIBUTES.another_process.other_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.ATTRIBUTES.another_process.same_data_other_type	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.ATTRIBUTES.another_process.other_case_of_the_name_same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.ATTRIBUTES.another_process.new_value	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.SECURITY.same_process.same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.SECURITY.same_process.other_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.SECURITY.same_process.same_data_other_type	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.SECURITY.same_process.other_case_of_the_name_same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.SECURITY.same_process.new_value	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.SECURITY.another_process.same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.SECURITY.another_process.other_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.SECURITY.another_process.same_data_other_type	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.SECURITY.another_process.other_case_of_the_name_same_data	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.SECURITY.another_process.new_value	OK	0x00000000	-	notify=0 write=0: no notification
+q1440.notify.end	INFO	-	-	starts=1
+q1440.short.bare.DLL_directory	OK	0x00000000	-	LoadLibrary(LONGNA~1.DLL)=yes GetModuleFileName=LONGNA~1.DLL folder=short; GetModuleHandle(short)=1 (long)=0; LoadLibrary(long path)=the same
+q1440.short.bare.current_folder	OK	0x00000000	-	LoadLibrary(LONGNA~1.DLL)=yes GetModuleFileName=LONGNA~1.DLL folder=short; GetModuleHandle(short)=1 (long)=0; LoadLibrary(long path)=the same
+q1440.short.bare.program_folder	OK	0x00000000	-	no short name on this volume (longname1440.dll)
+q1440.short.full_path	OK	0x00000000	-	LoadLibrary(LONGNA~1.DLL)=yes GetModuleFileName=LONGNA~1.DLL folder=short; GetModuleHandle(short)=1 (long)=0; LoadLibrary(long path)=the same
+q1440.short.bare_without_extension	OK	0x00000000	-	LoadLibrary(LONGNA~1)=no/126
+q1440.short.end	INFO	-	-	starts=5
+q1440.mp3.acmStreamConvert.MP3_4170_bytes.output_1000.BLOCKALIGN	OK	0x00000000	-	open=0 size(4170)=0/46080; 1: 0 used 4170 of 4170, out 0;
+q1440.mp3.acmStreamConvert.MP3_4170_bytes.output_1000.START_then_BLOCKALIGN	OK	0x00000000	-	open=0 size(4170)=0/46080; 1: 0 used 4170 of 4170, out 0;
+q1440.mp3.acmStreamConvert.MP3_4170_bytes.output_1000.flags_0	OK	0x00000000	-	open=0 size(4170)=0/46080; 1: 0 used 4170 of 4170, out 0;
+q1440.mp3.acmStreamConvert.MP3_4170_bytes.output_2304.BLOCKALIGN	OK	0x00000000	-	open=0 size(4170)=0/46080; 1: 0 used 4170 of 4170, out 0;
+q1440.mp3.acmStreamConvert.MP3_4170_bytes.output_2304.START_then_BLOCKALIGN	OK	0x00000000	-	open=0 size(4170)=0/46080; 1: 0 used 4170 of 4170, out 0;
+q1440.mp3.acmStreamConvert.MP3_4170_bytes.output_2304.flags_0	OK	0x00000000	-	open=0 size(4170)=0/46080; 1: 0 used 4170 of 4170, out 0;
+q1440.mp3.acmStreamConvert.MP3_4170_bytes.output_4608.BLOCKALIGN	OK	0x00000000	-	open=0 size(4170)=0/46080; 1: 0 used 4170 of 4170, out 4608;
+q1440.mp3.acmStreamConvert.MP3_4170_bytes.output_4608.START_then_BLOCKALIGN	OK	0x00000000	-	open=0 size(4170)=0/46080; 1: 0 used 4170 of 4170, out 4608;
+q1440.mp3.acmStreamConvert.MP3_4170_bytes.output_4608.flags_0	OK	0x00000000	-	open=0 size(4170)=0/46080; 1: 0 used 4170 of 4170, out 4608;
+q1440.mp3.acmStreamConvert.MP3_4170_bytes.output_5000.BLOCKALIGN	OK	0x00000000	-	open=0 size(4170)=0/46080; 1: 0 used 4170 of 4170, out 4608;
+q1440.mp3.acmStreamConvert.MP3_4170_bytes.output_5000.START_then_BLOCKALIGN	OK	0x00000000	-	open=0 size(4170)=0/46080; 1: 0 used 4170 of 4170, out 4608;
+q1440.mp3.acmStreamConvert.MP3_4170_bytes.output_5000.flags_0	OK	0x00000000	-	open=0 size(4170)=0/46080; 1: 0 used 4170 of 4170, out 4608;
+q1440.mp3.acmStreamConvert.MP3_4170_bytes.output_46080.BLOCKALIGN	OK	0x00000000	-	open=0 size(4170)=0/46080; 1: 0 used 4170 of 4170, out 46080;
+q1440.mp3.acmStreamConvert.MP3_4170_bytes.output_46080.START_then_BLOCKALIGN	OK	0x00000000	-	open=0 size(4170)=0/46080; 1: 0 used 4170 of 4170, out 46080;
+q1440.mp3.acmStreamConvert.MP3_4170_bytes.output_46080.flags_0	OK	0x00000000	-	open=0 size(4170)=0/46080; 1: 0 used 4170 of 4170, out 46080;
+q1440.mp3.end	INFO	-	-	starts=16
+q1440.video.MFInitVideoFormat.type_0	OK	0x00000000	-	80070057 B0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.video.MFInitVideoFormat.type_1	OK	0x00000000	-	00000000 B0 0 2D0 1E0 A B 5 4 5 5 2 3 7530 3E9 2 80000 0 2C0 1E0 80000 0 2C0 1E0 0 0 0 0 0 0 0 3231564E 100000 AA000080 719B3800 0 0 0 0 0 0 3231564E 0 0 0
+q1440.video.MFInitVideoFormat.type_2	OK	0x00000000	-	00000000 B0 0 2D0 240 C B 5 3 5 7 2 3 19 1 2 80000 0 2C0 240 0 0 2D0 240 0 0 0 0 0 0 0 3231564E 100000 AA000080 719B3800 0 0 0 0 0 0 3231564E 0 0 0
+q1440.video.MFInitVideoFormat.type_3	OK	0x00000000	-	00000000 B0 0 2D0 1E0 A B 5 4 5 5 2 3 7530 3E9 2 80000 0 2C0 1E0 80000 0 2C0 1E0 0 0 0 0 0 0 0 3231564E 100000 AA000080 719B3800 0 0 0 0 0 0 3231564E 0 0 0
+q1440.video.MFInitVideoFormat.type_4	OK	0x00000000	-	00000000 B0 0 2D0 240 C B 5 3 5 7 2 3 19 1 2 80000 0 2C0 240 0 0 2D0 240 0 0 0 0 0 0 0 3231564E 100000 AA000080 719B3800 0 0 0 0 0 0 3231564E 0 0 0
+q1440.video.MFInitVideoFormat.type_5	OK	0x00000000	-	00000000 B0 0 2D0 240 C B 6 3 5 7 2 3 19 1 2 80000 0 2C0 240 0 0 2D0 240 0 0 0 0 0 0 0 3231564E 100000 AA000080 719B3800 0 0 0 0 0 0 3231564E 0 0 0
+q1440.video.MFInitVideoFormat.type_6	OK	0x00000000	-	00000000 B0 0 2D0 1E0 A B 7 4 5 5 2 3 7530 3E9 2 80000 0 2C0 1E0 80000 0 2C0 1E0 0 0 0 0 0 0 0 31313459 100000 AA000080 719B3800 0 0 0 0 0 0 31313459 0 0 0
+q1440.video.MFInitVideoFormat.type_7	OK	0x00000000	-	00000000 B0 0 2D0 1E0 A B 5 4 5 5 2 3 7530 3E9 2 80000 0 2C0 1E0 80000 0 2C0 1E0 0 0 0 0 0 0 0 3231564E 100000 AA000080 719B3800 0 0 0 0 0 0 3231564E 0 0 0
+q1440.video.MFInitVideoFormat.type_8	OK	0x00000000	-	00000000 B0 0 780 438 1 1 5 4 5 2 1 3 7530 3E9 2 100000 90000 760 426 0 0 780 438 0 0 0 0 0 0 0 3231564E 100000 AA000080 719B3800 0 0 0 0 0 0 3231564E 0 0 0
+q1440.video.MFInitVideoFormat.type_9	OK	0x00000000	-	00000000 B0 0 500 2D0 1 1 5 2 5 2 1 3 EA60 3E9 2 100000 90000 4E0 2BE 0 0 500 2D0 0 0 0 0 0 0 0 3231564E 100000 AA000080 719B3800 0 0 0 0 0 0 3231564E 0 0 0
+q1440.video.MFInitVideoFormat.type_10	OK	0x00000000	-	80070057 B0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.video.MFInitVideoFormat.type_11	OK	0x00000000	-	80070057 B0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.video.MFInitVideoFormat.type_12	OK	0x00000000	-	80070057 B0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.video.MFInitVideoFormat.type_13	OK	0x00000000	-	80070057 B0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.video.MFInitVideoFormat.type_14	OK	0x00000000	-	80070057 B0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.video.MFInitVideoFormat.type_15	OK	0x00000000	-	80070057 B0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.video.MFInitVideoFormat.type_16	OK	0x00000000	-	80070057 B0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.video.MFInitVideoFormat.type_17	OK	0x00000000	-	80070057 B0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.video.MFInitVideoFormat.type_18	OK	0x00000000	-	80070057 B0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.video.MFInitVideoFormat.type_19	OK	0x00000000	-	80070057 B0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.video.MFInitVideoFormat.type_20	OK	0x00000000	-	80070057 B0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.video.MFInitVideoFormat.type_21	OK	0x00000000	-	80070057 B0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.video.MFInitVideoFormat.type_22	OK	0x00000000	-	80070057 B0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.video.MFInitVideoFormat.type_23	OK	0x00000000	-	80070057 B0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+q1440.video.dshow.ColorSpaceConverter.output_EnumMediaTypes_without_input	OK	0x00000000	-	create=00000000; pin 0 direction 0: EnumMediaTypes=00000000 Next(6)=00000001 count 0; pin 1 direction 1: EnumMediaTypes=00000000 Next(6)=00000001 count 0
+q1440.video.dshow.IMpegAudioDecoder.slot_15	OK	0x00000000	-	create=00000000 result=00000000 bytes written up to 40: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+q1440.video.dshow.IDirectDrawVideo.SetDefault	OK	0x00000000	-	create=00000000 result=00000000
+q1440.video.dshow.IDirectDrawVideo.UseScanLine(TRUE)	OK	0x00000000	-	create=00000000 result=00000000
+q1440.video.end	INFO	-	-	starts=5
+q1440.fx.gargle	OK	0x00000000	-	create=00000000 IPersistStream=00000000 IsDirty=00000000 GetSizeMax=00000000/8 Save=00000000 position=8 8 bytes: 14 00 00 00 00 00 00 00; effect=00000000 SetAllParameters=00000000 IsDirty=00000000 GetSizeMax=00000000/8 Save=00000000 position=8 8 bytes: 21 00 00 00 01 00 00 00 IsDirty=00000001
+q1440.fx.chorus	OK	0x00000000	-	create=00000000 IPersistStream=00000000 IsDirty=00000001 GetSizeMax=00000000/28 Save=00000000 position=28 28 bytes: 00 00 48 42 00 00 20 41 00 00 C8 41 CD CC 8C 3F 01 00 00 00 00 00 80 41 03 00 00 00; effect=00000000 SetAllParameters=00000000 IsDirty=00000000 GetSizeMax=00000000/28 Save=00000000 position=28 28 bytes: 00 00 F0 41 00 00 20 41 00 00 C8 41 00 00 80 3F 00 00 00 00 00 00 00 41 02 00 00 00 IsDirty=00000001
+q1440.fx.echo	OK	0x00000000	-	create=00000000 IPersistStream=00000000 IsDirty=00000000 GetSizeMax=00000000/20 Save=00000000 position=20 20 bytes: 00 00 48 42 00 00 48 42 00 00 FA 43 00 00 FA 43 00 00 00 00; effect=00000000 SetAllParameters=00000000 IsDirty=00000000 GetSizeMax=00000000/20 Save=00000000 position=20 20 bytes: 00 00 F0 41 00 00 20 41 00 00 FA 43 00 00 48 43 01 00 00 00 IsDirty=00000001
+q1440.fx.waves_reverb	OK	0x00000000	-	create=00000000 IPersistStream=00000000 IsDirty=00000000 GetSizeMax=00000000/16 Save=00000000 position=16 16 bytes: 00 00 00 00 00 00 00 00 00 00 7A 44 6F 12 83 3A; effect=00000000 SetAllParameters=00000000 IsDirty=00000001 GetSizeMax=00000000/16 Save=00000000 position=16 16 bytes: 00 00 A0 C0 00 00 A0 C0 00 00 FA 43 00 00 00 3F IsDirty=00000001
+q1440.fx.end	INFO	-	-	starts=5
+q1440.script.JScript.eval_string_literal	OK	0x00000000	-	value 3  
+q1440.script.JScript.eval_string_literal_char	OK	0x00000000	-	value 0  
+q1440.script.JScript.eval_between_tokens	OK	0x00000000	-	value 1  
+q1440.script.JScript.eval_at_the_end	OK	0x00000000	-	value 3  
+q1440.script.JScript.eval_after_the_end	OK	0x00000000	-	value 3  
+q1440.script.JScript.eval_in_a_comment	OK	0x00000000	-	raised 1016 SyntaxError  
+q1440.script.JScript.new_Function	OK	0x00000000	-	value 3  
+q1440.script.JScript.eval_regexp	OK	0x00000000	-	raised 1012 SyntaxError  
+q1440.script.JScript.eval_only_NUL	OK	0x00000000	-	value undefined  
+q1440.script.end	INFO	-	-	starts=1
+q1440.rest.LHashValOfNameSys.419.0	OK	0x00000000	-	SYS_WIN16 00306787 SYS_WIN32 00306787 SYS_MAC 00316787 SYS_WIN64 00306787
+q1440.rest.LHashValOfNameSys.419.1	OK	0x00000000	-	SYS_WIN16 00306787 SYS_WIN32 00306787 SYS_MAC 00316787 SYS_WIN64 00306787
+q1440.rest.LHashValOfNameSys.419.2	OK	0x00000000	-	SYS_WIN16 00305C2F SYS_WIN32 00305C2F SYS_MAC 00315C2F SYS_WIN64 00305C2F
+q1440.rest.LHashValOfNameSys.419.3	OK	0x00000000	-	SYS_WIN16 003072AC SYS_WIN32 003072AC SYS_MAC 003172AC SYS_WIN64 003072AC
+q1440.rest.LHashValOfNameSys.419.4	OK	0x00000000	-	SYS_WIN16 00301056 SYS_WIN32 00301056 SYS_MAC 00311056 SYS_WIN64 00301056
+q1440.rest.LHashValOfNameSys.419.5	OK	0x00000000	-	SYS_WIN16 00306787 SYS_WIN32 00306787 SYS_MAC 00316787 SYS_WIN64 00306787
+q1440.rest.LHashValOfNameSys.409.0	OK	0x00000000	-	SYS_WIN16 00106787 SYS_WIN32 00106787 SYS_MAC 00116787 SYS_WIN64 00106787
+q1440.rest.LHashValOfNameSys.409.1	OK	0x00000000	-	SYS_WIN16 00106787 SYS_WIN32 00106787 SYS_MAC 00116787 SYS_WIN64 00106787
+q1440.rest.LHashValOfNameSys.409.2	OK	0x00000000	-	SYS_WIN16 00105C2F SYS_WIN32 00105C2F SYS_MAC 00115C2F SYS_WIN64 00105C2F
+q1440.rest.LHashValOfNameSys.409.3	OK	0x00000000	-	SYS_WIN16 001072AC SYS_WIN32 001072AC SYS_MAC 001172AC SYS_WIN64 001072AC
+q1440.rest.LHashValOfNameSys.409.4	OK	0x00000000	-	SYS_WIN16 00101056 SYS_WIN32 00101056 SYS_MAC 00111056 SYS_WIN64 00101056
+q1440.rest.LHashValOfNameSys.409.5	OK	0x00000000	-	SYS_WIN16 00106787 SYS_WIN32 00106787 SYS_MAC 00116787 SYS_WIN64 00106787
+q1440.rest.LHashValOfNameSys.422.0	OK	0x00000000	-	SYS_WIN16 00106787 SYS_WIN32 00106787 SYS_MAC 00116787 SYS_WIN64 00106787
+q1440.rest.LHashValOfNameSys.422.1	OK	0x00000000	-	SYS_WIN16 00106787 SYS_WIN32 00106787 SYS_MAC 00116787 SYS_WIN64 00106787
+q1440.rest.LHashValOfNameSys.422.2	OK	0x00000000	-	SYS_WIN16 00105C2F SYS_WIN32 00105C2F SYS_MAC 00115C2F SYS_WIN64 00105C2F
+q1440.rest.LHashValOfNameSys.422.3	OK	0x00000000	-	SYS_WIN16 001072AC SYS_WIN32 001072AC SYS_MAC 001172AC SYS_WIN64 001072AC
+q1440.rest.LHashValOfNameSys.422.4	OK	0x00000000	-	SYS_WIN16 00101056 SYS_WIN32 00101056 SYS_MAC 00111056 SYS_WIN64 00101056
+q1440.rest.LHashValOfNameSys.422.5	OK	0x00000000	-	SYS_WIN16 00106787 SYS_WIN32 00106787 SYS_MAC 00116787 SYS_WIN64 00106787
+q1440.rest.odbccp32.remove_section_a	OK	0x00000000	-	result=1 usage=99; a.k=- b.k=v2 a\b.k=-
+q1440.rest.odbccp32.remove_section_backslash_a	OK	0x00000000	-	result=1 usage=99; a.k=- b.k=v2 a\b.k=-
+q1440.rest.odbccp32.remove_section_a_backslash	OK	0x00000000	-	result=1 usage=99; a.k=- b.k=v2 a\b.k=-
+q1440.rest.odbccp32.remove_section_a_backslash_b	OK	0x00000000	-	result=1 usage=99; a.k=v1 b.k=v2 a\b.k=-
+q1440.rest.odbccp32.SQLRemoveDriver_missing	OK	0x00000000	-	result=0 usage=99 SQLInstallerError=0/6 Component not found in the registry; a.k=v1 b.k=v2 a\b.k=-
+q1440.rest.odbccp32.SQLRemoveDriver_with_a_backslash	OK	0x00000000	-	result=0 usage=99 SQLInstallerError=0/6 Component not found in the registry; a.k=v1 b.k=v2 a\b.k=-
+q1440.rest.odbccp32.SQLRemoveDriver_leading_backslash	OK	0x00000000	-	result=0 usage=99 SQLInstallerError=0/6 Component not found in the registry; a.k=v1 b.k=v2 a\b.k=-
+q1440.rest.odbccp32.write_section_a_backslash_b	OK	0x00000000	-	result=1 usage=99; a.k=v1 b.k=v2 a\b.k=v3
+q1440.rest.GetPrinterDriverDirectoryW.buffer_NULL_size_1000	OK	0x00000000	-	0 last error=1784 needed=0
+q1440.rest.GetPrinterDriverDirectoryW.buffer_1_size_1000	OK	0x00000000	-	EXC:C0000005 last error=-1 needed=99
+q1440.rest.GetPrinterDriverDirectoryW.size_0	OK	0x00000000	-	0 last error=122 needed=76
+q1440.rest.GetPrinterDriverDirectoryW.needed_NULL	OK	0x00000000	-	0 last error=87 needed=99
+q1440.rest.GetPrinterDriverDirectoryW.server_1	OK	0x00000000	-	EXC:C0000005 last error=-1 needed=99
+q1440.rest.end	INFO	-	-	starts=1

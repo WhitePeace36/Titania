@@ -1,0 +1,1 @@
+q1440.lock.ucrtbase.fscanf_s("%h[a-z]",size_-1)

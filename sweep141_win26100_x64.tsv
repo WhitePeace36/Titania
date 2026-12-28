@@ -1,0 +1,97 @@
+#oracle v2 suite=s141 ptr=8 groups=8
+q1440.env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.env.end	INFO	-	-	starts=1
+q1440.s141_reprobe.s141_rp01_pro	INFO	-	-	exp=1,1 pro=F7D91BC981E1000002FE81C100000002E98B57FFFFCCCCCC
+q1440.s141_reprobe.S141-RP-01.cryptnet_iri_exact_params_and_output	OK	1	0	A=1/kept:00000000:c128[https://example.com/a] B=0/2148073512:00000000:c128[?] C=1/kept:00000000:c128[https://b?cher.example/a] D=0/2148073512:00000000:c128[?] P=0/2148073512:00000000:p1[-] sz1=0/2148073512:00000000:c22 sz2=-1/kept:C0000005:c0 sh=0/2148073512:00000000:c22 f0a=0/123:00000000:c128[-] f0b=0/123:00000000:c128[-] f1a=1/kept:00000000:c128[https://xn--bcher-kva.example/a] f1b=0/2148073512:00000000:c128[ ]
+q1440.s141_reprobe.S141-RP-02.propsys_winrt_propvariant_roundtrip_and_seh_null	OK	1	0	n=11111111:C0000005,11111111:C0000005,00000000:00000000 u4=00000000:t5:v42,bk=00000000:vt19 s=00000000,bk=00000000:vt31[HelloS141] e=00000000:p0,bk=00000000:vt0 k=00000000[{F29F85E0-4FF9-1068-AB91-08002B27B3D9} 2]
+q1440.s141_reprobe.S141-RP-03.d2d1_devicecontext_createeffect_and_seh_null	OK	1	0	init=00000000,00000000,00000000,00000000 g=00000000:00000000:pc3:sv00000000:gv00000000:1 cm=00000000:00000000:pc3 bad=80070490:00000000 nul=11111111:C0000005 bmpn=11111111:C0000005
+q1440.s141_reprobe.S141-RP-04.user32_getscrollinfo_cbsize_and_adjustwindowrect_null	OK	1	0	gs=[0:1/kept:t1,4:1/kept:t1,23:1/kept:t1,24:1/kept:t1,27:1/kept:t1,28:1/kept:t1,32:1/kept:t1] ss=[0:10/kept,4:11/kept,23:12/kept,24:13/kept,27:14/kept,28:15/kept,32:16/kept] awr=[1/kept:00000000,-1/kept:C0000005,-1/kept:C0000005,1/kept:00000000] dpi=[1/kept:00000000,-1/kept:C0000005,-1/kept:C0000005,1/kept:00000000]
+q1440.s141_reprobe.end	INFO	-	-	starts=1
+q1440.s141_p1_a.S141-RP-05.k32_findfirststream_findnextstream_edges	OK	1	0	ok=1/kept[::$DATA]:3 nxt=0/38 mis=0/2 nul=0/3 lvl=0/87 flg=0/87 dir=0/38
+q1440.s141_p1_a.S141-RP-06.comdlg32_printdlgex_pagesetupdlg_edges	OK	1	0	pd=n:11111111:C0000005,0:80070057,s:80070057,hw0:80070006,cf:80070057,sp0:80070057 ps=n:0/2:00000000,0:0/1,s:0/1,cf:0/1003
+q1440.s141_p1_a.S141-RP-07.comctl32_initcommoncontrolsex_syslink_nativefontctl	OK	1	0	ic=0:0/kept,b:0/kept,ok:0/kept,n:0/kept:00000000 sl=0/1407[-] nf=1/0
+q1440.s141_p1_a.S141-RP-08.uxtheme_openthemedataex_transition_color_attr	CRASH:C0000005	-	-	-
+q1440.s141_p1_a.S141-RP-09.shlwapi_assocquerystringbykey_stream_strret	OK	1	0	aq=00000000["C:\s141app.exe" "%1"],q:00000001:22,m:80070483,nk:80070057 st=m:80070002,ok:00000000,b:80070057,np:80070057,no:80070057 sr=c:00000000[HelloC],w:00000000[HelloW],o:00000000[OffStr],sh:00000000,bd:80004005
+q1440.s141_p1_a.S141-RP-10.ole32_stdmarshal_objcontext_adviseholders	CRASH:C0000005	-	-	-
+q1440.s141_p1_a.S141-RP-11.oleaut32_typelib_foruser_and_varformat_edges	OK	1	0	tl=80070057,8002801C fn=00000000[(.50)],00000000[1,235],n:00000000:-1,b:80020005[-] dt=0:00000000:g1,4:00000000[12:00],99:80070057 fc=00000000[($1,234.50)],e:80020005
+q1440.s141_p1_a.end	INFO	-	-	starts=3
+q1440.s141_p1_b.S141-RP-12.dwrite_fontface_table_and_textlayout_hittest_empty	OK	1	0	f=00000000 tbl=hd:00000000:1:1,zz:00000000:0,n:11111111:C0000005 p0=00000000:tr0:in1:p0:l0:w01:hg1 p50=00000000:tr0:in0 t0f=00000000:x01:y01:p0:l0 t0t=00000000:x01 t5=00000000:p0:l0
+q1440.s141_p1_b.S141-RP-13.wic_metadata_reader_and_createbitmapfrommemory	OK	1	0	f=00000000 qr=e:11111111,sl:11111111,m:11111111,n:11111111,p:11111111 bm=ok:00000000,s0:80070057,ss:80070057,cb:88982F8C,ov:80070057,w0:80070057,nb:80070057,no:80070057
+q1440.s141_p1_b.S141-RP-14.winrt_propertyvalue_and_globalization_calendar	OK	1	0	pv=00000000 e=00000000:p0 u=00000000:t5:v12345 s=00000000:t12[S141WinRT] cal=00000000:q00000000:now00000000:1:set00000000:1
+q1440.s141_p1_b.S141-RP-15.oledlg_oleuiaddverbmenu_edges	OK	1	0	r0=0/1400 r1=0/1400:c1:s0 r2=0/1400:c1:s0 r3=0/1400:c1
+q1440.s141_p1_b.S141-RP-16.webservices_error_heap_channel_edges	OK	1	0	err=ok:00000000,no:80070057,gp:00000000:0,rs:00000000 hp=ok:00000000,z0:00000000,tr:00000000,no:80070057 ch=ok:00000000,bt:80070057,bb:80070057,no:80070057
+q1440.s141_p1_b.S141-RP-17.oleaut32_variantcopyind_badvt_no_byref	OK	1	0	bad=80020008 i4=00000000:777 vv=00000000:888 eb=80070057 nb=11111111:C0000005
+q1440.s141_p1_b.S141-RP-18.d2d1_wic_render_target_and_propsys_psformat	OK	1	0	rt=n:11111111:C0000005,ok:00000000,ed:00000000 pk=ok:00000000:2,bd:80070057,n1:80004003,n2:80004003
+q1440.s141_p1_b.end	INFO	-	-	starts=1
+q1440.s141_nt_k32.S141-WO-01.ntdll_rtlinitunicodestringex_length_bounds	OK	1	0	n=00000000 em=00000000 ok=00000000:6/8 66=00000000:65532/65534 67=C0000106:0/0 68=C0000106
+q1440.s141_nt_k32.S141-WO-02.ntdll_rtlunicodestringtointeger_bases_and_edges	OK	1	0	0:00000000:7B 1:00000000:FFFFFFFF 2:00000000:1A 3:00000000:0 4:00000000:B 5:00000000:3F 6:00000000:4D 7:C000000D:0 8:00000000:0 9:00000000:0 10:C000000D:0 11:C000000D:0
+q1440.s141_nt_k32.S141-WO-03.ntdll_rtlintegertounicodestring_bases_and_short	OK	1	0	b0=00000000[0] b16=00000000[ABCD] b2=00000000[1010] b8=00000000[77] bd=C000000D ex8=80000005:0 sh6=80000005:0 z=80000005
+q1440.s141_nt_k32.S141-WO-04.ntdll_rtlipv4stringtoaddressex_ports_and_strict	OK	1	0	0:00000000:04030201:0 1:00000000:04030201:8080 2:C000000D:04030201:0 3:00000000:04030201:65535 4:C000000D:04030201:0 5:00000000:01000008:0 6:C000000D:00000000:0 7:00000000:0100007F:0 8:C000000D:00000000:0 9:C000000D:04030201:0 10:C000000D:00000000:0 11:C000000D:00000000:0
+q1440.s141_nt_k32.S141-WO-05.ntdll_rtlipv6stringtoaddressex_brackets_scope_port	OK	1	0	0:00000000:s0:p0:b01 1:00000000:s0:p443:b01 2:00000000:s0:p0:b01 3:C000000D:s0:p0:b01 4:00000000:s5:p0:b01 5:00000000:s5:p80:b01 6:00000000:s0:p0:b04 7:C000000D:s0:p0:b01 8:C000000D:s0:p0:b00 9:C000000D:s0:p0:b00
+q1440.s141_nt_k32.S141-WO-06.k32_getfileattributesex_wildcards_trailing_slash	OK	1	0	0:0/3 1:0/267 2:1/kept 3:0/123 4:0/123 5:0/3 lvl=0/87
+q1440.s141_nt_k32.S141-WO-07.k32_createdirectory_trailing_slash_and_existing	OK	1	0	0:1/kept 1:1/kept 2:0/183 3:0/183 4:0/3 5:0/3 6:0/3
+q1440.s141_nt_k32.S141-WO-08.k32_copyfileex_same_file_missing_bad_flags	OK	1	0	ok=1/0 fie=0/80 s0=0/32 s1=0/80 mis=0/2 dir=0/5 bf=0/87
+q1440.s141_nt_k32.S141-WO-09.k32_movefileex_same_file_existing_missing	OK	1	0	ex=0/183 s0=1/kept s1=1/kept rep=1/kept mis=0/2 bf=1/kept
+q1440.s141_nt_k32.S141-WO-10.k32_setfilepointerex_negative_end_and_null	OK	1	0	nb=0/131 ne=0/131 ve=1/kept:7 pe=1/kept:57 no=1/kept bm=0/87
+q1440.s141_nt_k32.S141-WO-11.k32_lockfileex_zero_length_and_shared_excl	OK	1	0	z0=1/kept,u:1/kept ex=1/kept,c:0/33 sh=1/kept,1/kept,se:0/33 unl=0/kept
+q1440.s141_nt_k32.S141-WO-12.k32_getdiskfreespaceex_file_vs_dir_and_null	OK	1	0	n=1/kept dot=1/kept dir=1/kept fil=0/267 mis=0/3 noo=1/kept
+q1440.s141_nt_k32.S141-WO-13.ntdll_rtlcompare_prefix_embedded_nul	OK	1	0	c=-1,1,0 p=1,0,0,1
+q1440.s141_nt_k32.S141-WO-14.ntdll_rtlupcaseunicodestring_exact_and_short	OK	1	0	ex=00000000:8[ABC1] sh=80000005:0 em=00000000:0
+q1440.s141_nt_k32.S141-WO-15.k32_getfilesizeex_and_setendoffile_edges	OK	1	0	g=ok:1/kept:4,pi:1/kept,ih:0/6 e=ro:0/5,ex:1/kept:zf1,pi:0/87
+q1440.s141_nt_k32.S141-WO-16.k32_getfileinformationbyhandleex_classes	OK	1	0	bi=1/kept si=1/kept:eof5:dir0 nm_sh=0/234 si_sh=0/24 bd=0/87
+q1440.s141_nt_k32.S141-WO-17.k32_replacefile_backup_missing_same_file	OK	1	0	ok=1/203:b1:sg1 md=0/2 ms=0/2 sf=0/32 bf=0/87
+q1440.s141_nt_k32.S141-WO-18.k32_short_long_pathname_buffers_and_inplace	OK	1	0	ex=1/kept sh=1/kept ip=1/kept ms=0/2 em=0/3 sms=0/2
+q1440.s141_nt_k32.S141-WO-19.k32_createhardlink_edges	OK	1	0	ok=1/kept:nl2 ex=0/183 mis=0/2 dir=0/5 sa=1/kept
+q1440.s141_nt_k32.S141-WO-20.k32_getfinalpathnamebyhandle_flags_and_sizes	OK	1	0	q0=1/8 ex=1/0:pfx1 sh=1/8 nt=1/kept:dev1 no=1/kept:bs1 ih=0/6
+q1440.s141_nt_k32.S141-WO-21.ntdll_ntqueryinformationfile_classes_and_short	OK	1	0	pos=00000000:0 std=00000000:6 aln=00000000 sh=C0000004 bad=C0000003 ih=C0000024
+q1440.s141_nt_k32.S141-WO-22.ntdll_rtlduplicateunicodestring_flags_and_null	OK	1	0	f0=00000000:6/6 f1=00000000:6/8 f3=00000000 e0=00000000:p0 e3=00000000:p1/2 n0=00000000 n3=00000000:p1/2 bd=C000000D
+q1440.s141_nt_k32.end	INFO	-	-	starts=1
+q1440.s141_user_gdi.S141-WO-23.u32_scroll_range_inverted_overflow_and_bad_bar	OK	1	0	inv=0/1448 ov=0/1448 ok=1/0 gr=1(-10..90) bb=1/87 pg=0:(0..10,pg11,pos0)
+q1440.s141_user_gdi.S141-WO-24.u32_rect_ops_null_and_overflow	OK	1	0	nul=0,0,0,0,0,0 em=1(0,0) ov=1(80000010) inv=1(20,10):em1
+q1440.s141_user_gdi.S141-WO-25.u32_client_screen_invalid_hwnd_and_null	OK	1	0	rt=1 cb=0/1400 sb=0/1400 nhw=0/1400 npt=0/1400:00000000
+q1440.s141_user_gdi.S141-WO-26.u32_getsystemmetrics_oob_and_lasterror	OK	1	0	cx=1/kept m1=0/87 m100=0/87 ob=0/87 cb=0
+q1440.s141_user_gdi.S141-WO-27.u32_systemparametersinfo_bad_action_null_ncm	OK	1	0	act=0/87 bpn=0/998 wan=0/998 nc0=0/kept nc4=0/kept nco=1/kept
+q1440.s141_user_gdi.S141-WO-28.gdi_rect_rgn_inverted_degenerate_and_combine	OK	1	0	inv=2(10,20,50,60) zw=1(0,0) sr=1:2(20,20,40,40) comb=3,3,0,0
+q1440.s141_user_gdi.S141-WO-29.gdi_clip_box_and_clip_rgn_default_memdc	OK	1	0	d0=cr0:cb2(0,0,1,1) b64=cb2(64,32) set=sc2:cr1:cb2(5,5,25,20) clr=sc2:cr0 nul=cb0:cr-1
+q1440.s141_user_gdi.S141-WO-30.gdi_textmetrics_and_outlinetextmetrics_sizes	OK	1	0	tm=1:hg1,nh0,np0 ot=gt01:sh4:nh0:ok1
+q1440.s141_user_gdi.S141-WO-31.gdi_brush_pen_invalid_style_neg_width_getobject	OK	1	0	br=q16:g16:s0:c1E140A p1=q16:g16:s1:w5 pbd=1:g16:s0 pnu=g16:s5:w1
+q1440.s141_user_gdi.S141-WO-32.gdi_dc_mode_setters_invalid_values	OK	1	0	bk=2,0:g99,n0 r2=13,0:g99,n0 mm=0,0:g1,n0 pf=1,0:g99 sb=1,0:g99
+q1440.s141_user_gdi.S141-WO-33.gdi_text_align_and_colors_invalid_hdc	OK	1	0	ta=0,0,14,n:FFFFFFFF,gn:FFFFFFFF tc=00000000,010000FF,n:FFFFFFFF bc=00FFFFFF,00030201,n:FFFFFFFF
+q1440.s141_user_gdi.S141-WO-34.gdi_polygon_rgn_and_ptinregion_boundaries	OK	1	0	poly=0,0,1,b0,ok1 pt=1,0,0,1 rir=0,1
+q1440.s141_user_gdi.S141-WO-35.gdi_createdibsection_edges	OK	1	0	td=1:g1:h8 np=1 w0=0 h0=0 bb=0
+q1440.s141_user_gdi.S141-WO-36.gdi_pixel_oob_and_bitblt_zero	OK	1	0	sp=00332211 gp=00332211 ng=FFFFFFFF ob=FFFFFFFF spob=FFFFFFFF bbz=1 bbn=0
+q1440.s141_user_gdi.S141-WO-37.gdi_stock_delete_and_object_types	OK	1	0	dst=1 ot=2,10,0 sel=0,0 cur=1,0
+q1440.s141_user_gdi.S141-WO-38.u32_window_props_case_and_null_data	OK	1	0	s1=1 glo=1234 snu=1 rnu=0 rok=1234 rmi=0 bd=0/1400
+q1440.s141_user_gdi.S141-WO-39.u32_classinfoex_and_classlongptr_oob	OK	1	0	sz0=1/kept ok=1/kept ms=0/1411 oob=0/1413
+q1440.s141_user_gdi.S141-WO-40.u32_enablewindow_prev_state_and_ischild	OK	1	0	en=1,0:1,0:1 ic=0,1,0 iw=0
+q1440.s141_user_gdi.S141-WO-41.u32_sendmessagetimeout_edges	OK	1	0	ok=1/kept:0 nr=1/kept ih=0/1400 bf=0/kept
+q1440.s141_user_gdi.S141-WO-42.gdi_offsetrgn_and_getregiondata	OK	1	0	off=1,2 sz=32,48 sh=0 ok=48:cnt1(6,7,16,27)
+q1440.s141_user_gdi.S141-WO-43.gdi_textface_and_textextent_empty_neg	OK	1	0	tf=q0:1,q1:1:n1,nh:0 ex=0:1(0,gt0:0),neg:0,nh:0
+q1440.s141_user_gdi.S141-WO-44.u32_regwinmsg_empty_and_getwindowthreadprocessid	OK	1	0	m0=0/kept mn=0/87 eq=1:geC000=1 ih=0/1400:p55555555
+q1440.s141_user_gdi.end	INFO	-	-	starts=1
+q1440.s141_sec_sh.S141-WO-45.advapi_gettokeninformation_size0_and_errors	OK	1	0	u=0/122:ok1 g=0/122:gt01 e=0/24:4 i=0/122:ok1 t=0/122:4 s=0/122:56 bd=0/87
+q1440.s141_sec_sh.S141-WO-46.advapi_checktokenmembership_edges	OK	1	0	ev=1/kept:m1 nu=1/kept:m0 ns=0/87 nm=0/87 pri=0/1309
+q1440.s141_sec_sh.S141-WO-47.advapi_equalprefixsid_subauth_counts_and_copysid	OK	1	0	ep=1,0,1 iv0=1 cp=sh:0/122,ok:1:len16
+q1440.s141_sec_sh.S141-WO-48.shell32_shgetfolderpath_invalid_csidl_and_null	OK	1	0	win=00000000:1 sys=00000000:1 bad=80070057 np=80070057 bf=00000000
+q1440.s141_sec_sh.S141-WO-49.shlwapi_pathappend_combine_rooted_and_extpfx	OK	1	0	a1=1[C:\a\b\sub] a2=1[D:\abs] a3=1[C:\a\b] c1=1[C:\sub] c2=1[D:\abs] c3=1[C:\a\c] c4=0
+q1440.s141_sec_sh.S141-WO-50.shlwapi_path_dots_strip_and_removefilespec	OK	1	0	ext=[|.hidden|.|.gz] sp=[file.txt] rm=1[C:\a],1[C:\],0[C:\],1[]
+q1440.s141_sec_sh.S141-WO-51.shlwapi_path_canon_relative_root_strip	OK	1	0	can=1[C:\c],1[C:\x] rel=1,0,0,0,0 rt=1,0,1,1,0 str=1[C:\]
+q1440.s141_sec_sh.S141-WO-52.shlwapi_strstri_strchr_strrchr_empty_edges	OK	1	0	em=-1 ok=6 cn=-1 co=4 rca=16 rce=4 pb=6 cs=5 sp=4 cse=17
+q1440.s141_sec_sh.S141-WO-53.advapi_sddl_sid_convert_and_wellknown	OK	1	0	ok=1[S-1-5-32-544] wd=1[S-1-1-0] bd=0/1337 em=0/1337 wk=0/122:12,ok:1:12
+q1440.s141_sec_sh.S141-WO-54.advapi_lookupprivilege_value_and_name	OK	1	0	ok=1/0 bd=0/1313 sh=0/1313:4 nm=0/1313:64[-]
+q1440.s141_sec_sh.S141-WO-55.shell32_shgetknownfolderpath_edges	CRASH:C0000005	-	-	-
+q1440.s141_sec_sh.S141-WO-56.shlwapi_assoccreate_and_iqueryassociations	OK	1	0	cr=00000000 txt=00000000,00000000[text/plain] bog=00000000,00000000
+q1440.s141_sec_sh.end	INFO	-	-	starts=2
+q1440.s141_com_rpc.S141-WO-57.ole32_cocreateguid_v4_bits_and_null	OK	1	0	h=00000000,00000000,n:80070057 ver=4 var=2 uniq=1
+q1440.s141_com_rpc.S141-WO-58.ole32_stringfromguid2_cchmax_38_vs_39	OK	1	0	r0=0 r1=0 r38=0 r39=39[{12345678-9ABC-DEF0-1234-56789ABCDEF0}] r40=39
+q1440.s141_com_rpc.S141-WO-59.rpcrt4_uuidcompare_null_nil_and_fromstring	OK	1	0	cmp=nn:0/0,n0:0/0,nz:-1/0,zn:1/0 eq=1 nil=1 fs=n:0:nil1,br:1705,ok:0
+q1440.s141_com_rpc.S141-WO-60.ole32_cotaskmem_zero_realloc_and_imalloc	OK	1	0	p0=1 p1=1 gm=00000000 szge16=1 da=1,-1 p2=0
+q1440.s141_com_rpc.S141-WO-61.propsys_propvariant_coercions	OK	1	0	i32=em:00000000:0,s:00000000:42,b:80028CA0 bl=em:00000000:0,s:00000000:1 st=00000000[123]
+q1440.s141_com_rpc.S141-WO-62.oleaut_variantchangetypeex_lcid_null_overflow	OK	1	0	de=00000000:1 ei=00000000:0 ns=80020005 ba=00000000[True] ov=8002000A
+q1440.s141_com_rpc.S141-WO-63.oleaut_safearray_vector_zero_and_copydata	OK	1	0	sa0=1:00000000:-5,00000000:-6 em=0 cp=mm:80070057,self:00000000
+q1440.s141_com_rpc.S141-WO-64.crypt32_cryptstringtobinary_edges	OK	1	0	q=1/kept:5:sk0:fl1 sh=0/13 ok=1 bd=0/13 hx=1 odd=0/13
+q1440.s141_com_rpc.S141-WO-65.ole32_bindctx_and_filemoniker_edges	OK	1	0	bc=r1:00000000,ok:00000000,bsh:00000000,bok:00000000 op=00000000,00000000,00000000,80004005 fm=00000000,eq:00000000,dn:00000000[C:\a\b.txt]
+q1440.s141_com_rpc.S141-WO-66.ole32_ftm_and_marshal_interthread_stream	OK	1	0	ftm=n:80070057,ok:00000000,qi:00000000 mar=00000000 unm=00000000:p1
+q1440.s141_com_rpc.end	INFO	-	-	starts=1

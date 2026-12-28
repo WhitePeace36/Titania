@@ -1,0 +1,1499 @@
+#oracle v2 suite=q1440sec2 ptr=8 groups=6
+q1440.ace.AccessCheck.valid	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheck.AclSize_with_room	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheck.AceSize_128_past_the_end.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_128_past_the_end.AclSize_32	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_128_past_the_end.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_128_past_the_end.AclSize_132	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_128_fits_exactly.AclSize_136	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheck.AceSize_24_past_the_end.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_21_past_the_end.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_FFFC.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_FFFF.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_128_past_the_end.grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_21_not_a_multiple.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_22_not_a_multiple.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_23_not_a_multiple.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_24_larger_than_the_SID.AclSize_64	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheck.AceSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_1	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_4	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_8	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_12	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_16_cuts_the_SID	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AceSize_19	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.header_past_the_end.AclSize_8	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.header_past_the_end.AclSize_9	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.header_half_past_the_end.AclSize_10	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.header_fits.AclSize_12	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AclSize_27	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AclSize_29	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheck.AclSize_30	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheck.AclSize_7	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AclSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AclSize_0.no_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.AclSize_4.no_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.second_header_past_the_end.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.second_header_past_the_end.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.second_128_past_the_end.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.second_128_past_the_end.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.second_AceSize_0.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.second_AceSize_0.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.second_AceSize_22.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.second_AceSize_22.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.first_AceSize_21.second_after_it	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.first_AceSize_22.second_after_it	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.valid	OK	1	kept	GrantedAccess=1f01ff AccessStatus=1
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AclSize_with_room	OK	1	kept	GrantedAccess=1f01ff AccessStatus=1
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_128_past_the_end.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_128_past_the_end.AclSize_32	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_128_past_the_end.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_128_past_the_end.AclSize_132	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_128_fits_exactly.AclSize_136	OK	1	kept	GrantedAccess=1f01ff AccessStatus=1
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_24_past_the_end.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_21_past_the_end.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_FFFC.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_FFFF.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_128_past_the_end.grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_21_not_a_multiple.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_22_not_a_multiple.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_23_not_a_multiple.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_24_larger_than_the_SID.AclSize_64	OK	1	kept	GrantedAccess=1f01ff AccessStatus=1
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_1	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_4	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_8	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_12	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_16_cuts_the_SID	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AceSize_19	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.header_past_the_end.AclSize_8	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.header_past_the_end.AclSize_9	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.header_half_past_the_end.AclSize_10	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.header_fits.AclSize_12	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AclSize_27	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AclSize_29	OK	1	kept	GrantedAccess=1f01ff AccessStatus=1
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AclSize_30	OK	1	kept	GrantedAccess=1f01ff AccessStatus=1
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AclSize_7	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AclSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AclSize_0.no_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.AclSize_4.no_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.second_header_past_the_end.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.second_header_past_the_end.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.second_128_past_the_end.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.second_128_past_the_end.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.second_AceSize_0.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.second_AceSize_0.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.second_AceSize_22.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.second_AceSize_22.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.first_AceSize_21.second_after_it	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.MAXIMUM_ALLOWED.first_AceSize_22.second_after_it	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.valid	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheck.self_relative.AclSize_with_room	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheck.self_relative.AceSize_128_past_the_end.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_128_past_the_end.AclSize_32	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_128_past_the_end.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_128_past_the_end.AclSize_132	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_128_fits_exactly.AclSize_136	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheck.self_relative.AceSize_24_past_the_end.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_21_past_the_end.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_FFFC.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_FFFF.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_128_past_the_end.grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_21_not_a_multiple.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_22_not_a_multiple.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_23_not_a_multiple.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_24_larger_than_the_SID.AclSize_64	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheck.self_relative.AceSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_1	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_4	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_8	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_12	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_16_cuts_the_SID	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AceSize_19	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.header_past_the_end.AclSize_8	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.header_past_the_end.AclSize_9	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.header_half_past_the_end.AclSize_10	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.header_fits.AclSize_12	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AclSize_27	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AclSize_29	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheck.self_relative.AclSize_30	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheck.self_relative.AclSize_7	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AclSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AclSize_0.no_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.AclSize_4.no_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.second_header_past_the_end.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.second_header_past_the_end.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.second_128_past_the_end.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.second_128_past_the_end.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.second_AceSize_0.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.second_AceSize_0.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.second_AceSize_22.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.second_AceSize_22.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.first_AceSize_21.second_after_it	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.self_relative.first_AceSize_22.second_after_it	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.valid	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.ace.AccessCheck.deny_ACE.AclSize_with_room	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.ace.AccessCheck.deny_ACE.AceSize_128_past_the_end.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_128_past_the_end.AclSize_32	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_128_past_the_end.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_128_past_the_end.AclSize_132	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_128_fits_exactly.AclSize_136	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.ace.AccessCheck.deny_ACE.AceSize_24_past_the_end.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_21_past_the_end.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_FFFC.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_FFFF.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_128_past_the_end.grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_21_not_a_multiple.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_22_not_a_multiple.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_23_not_a_multiple.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_24_larger_than_the_SID.AclSize_64	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.ace.AccessCheck.deny_ACE.AceSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_1	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_4	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_8	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_12	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_16_cuts_the_SID	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AceSize_19	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.header_past_the_end.AclSize_8	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.header_past_the_end.AclSize_9	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.header_half_past_the_end.AclSize_10	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.header_fits.AclSize_12	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AclSize_27	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AclSize_29	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.ace.AccessCheck.deny_ACE.AclSize_30	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.ace.AccessCheck.deny_ACE.AclSize_7	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AclSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AclSize_0.no_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.AclSize_4.no_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.second_header_past_the_end.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.second_header_past_the_end.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.second_128_past_the_end.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.second_128_past_the_end.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.second_AceSize_0.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.second_AceSize_0.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.second_AceSize_22.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.second_AceSize_22.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.first_AceSize_21.second_after_it	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheck.deny_ACE.first_AceSize_22.second_after_it	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.valid	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheckByType.AclSize_with_room	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheckByType.AceSize_128_past_the_end.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_128_past_the_end.AclSize_32	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_128_past_the_end.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_128_past_the_end.AclSize_132	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_128_fits_exactly.AclSize_136	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheckByType.AceSize_24_past_the_end.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_21_past_the_end.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_FFFC.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_FFFF.AclSize_28	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_128_past_the_end.grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_21_not_a_multiple.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_22_not_a_multiple.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_23_not_a_multiple.AclSize_64	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_24_larger_than_the_SID.AclSize_64	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheckByType.AceSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_1	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_4	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_8	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_12	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_16_cuts_the_SID	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AceSize_19	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.header_past_the_end.AclSize_8	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.header_past_the_end.AclSize_9	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.header_half_past_the_end.AclSize_10	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.header_fits.AclSize_12	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AclSize_27	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AclSize_29	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheckByType.AclSize_30	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.ace.AccessCheckByType.AclSize_7	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AclSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AclSize_0.no_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.AclSize_4.no_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.second_header_past_the_end.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.second_header_past_the_end.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.second_128_past_the_end.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.second_128_past_the_end.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.second_AceSize_0.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.second_AceSize_0.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.second_AceSize_22.first_grants	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.second_AceSize_22.first_grants_nothing	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.first_AceSize_21.second_after_it	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.AccessCheckByType.first_AceSize_22.second_after_it	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0
+q1440.ace.NtAccessCheck.valid	OK	0x00000000	-	GrantedAccess=1 AccessStatus=00000000
+q1440.ace.NtAccessCheck.AclSize_with_room	OK	0x00000000	-	GrantedAccess=1 AccessStatus=00000000
+q1440.ace.NtAccessCheck.AceSize_128_past_the_end.AclSize_28	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_128_past_the_end.AclSize_32	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_128_past_the_end.AclSize_64	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_128_past_the_end.AclSize_132	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_128_fits_exactly.AclSize_136	OK	0x00000000	-	GrantedAccess=1 AccessStatus=00000000
+q1440.ace.NtAccessCheck.AceSize_24_past_the_end.AclSize_28	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_21_past_the_end.AclSize_28	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_FFFC.AclSize_28	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_FFFF.AclSize_28	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_128_past_the_end.grants_nothing	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_21_not_a_multiple.AclSize_64	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_22_not_a_multiple.AclSize_64	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_23_not_a_multiple.AclSize_64	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_24_larger_than_the_SID.AclSize_64	OK	0x00000000	-	GrantedAccess=1 AccessStatus=00000000
+q1440.ace.NtAccessCheck.AceSize_0	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_1	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_4	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_8	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_12	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_16_cuts_the_SID	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AceSize_19	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.header_past_the_end.AclSize_8	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.header_past_the_end.AclSize_9	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.header_half_past_the_end.AclSize_10	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.header_fits.AclSize_12	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AclSize_27	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AclSize_29	OK	0x00000000	-	GrantedAccess=1 AccessStatus=00000000
+q1440.ace.NtAccessCheck.AclSize_30	OK	0x00000000	-	GrantedAccess=1 AccessStatus=00000000
+q1440.ace.NtAccessCheck.AclSize_7	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AclSize_0	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AclSize_0.no_ACE	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.AclSize_4.no_ACE	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.second_header_past_the_end.first_grants	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.second_header_past_the_end.first_grants_nothing	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.second_128_past_the_end.first_grants	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.second_128_past_the_end.first_grants_nothing	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.second_AceSize_0.first_grants	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.second_AceSize_0.first_grants_nothing	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.second_AceSize_22.first_grants	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.second_AceSize_22.first_grants_nothing	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.first_AceSize_21.second_after_it	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.NtAccessCheck.first_AceSize_22.second_after_it	OK	0xC0000077	-	GrantedAccess=untouched 0 AccessStatus=0000005a
+q1440.ace.IsValidAcl.valid	OK	1	kept	-
+q1440.ace.IsValidAcl.AclSize_with_room	OK	1	kept	-
+q1440.ace.IsValidAcl.AceSize_128_past_the_end.AclSize_28	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_128_past_the_end.AclSize_32	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_128_past_the_end.AclSize_64	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_128_past_the_end.AclSize_132	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_128_fits_exactly.AclSize_136	OK	1	kept	-
+q1440.ace.IsValidAcl.AceSize_24_past_the_end.AclSize_28	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_21_past_the_end.AclSize_28	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_FFFC.AclSize_28	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_FFFF.AclSize_28	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_128_past_the_end.grants_nothing	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_21_not_a_multiple.AclSize_64	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_22_not_a_multiple.AclSize_64	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_23_not_a_multiple.AclSize_64	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_24_larger_than_the_SID.AclSize_64	OK	1	kept	-
+q1440.ace.IsValidAcl.AceSize_0	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_1	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_4	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_8	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_12	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_16_cuts_the_SID	OK	0	1336	-
+q1440.ace.IsValidAcl.AceSize_19	OK	0	1336	-
+q1440.ace.IsValidAcl.header_past_the_end.AclSize_8	OK	0	1336	-
+q1440.ace.IsValidAcl.header_past_the_end.AclSize_9	OK	0	1336	-
+q1440.ace.IsValidAcl.header_half_past_the_end.AclSize_10	OK	0	1336	-
+q1440.ace.IsValidAcl.header_fits.AclSize_12	OK	0	1336	-
+q1440.ace.IsValidAcl.AclSize_27	OK	0	1336	-
+q1440.ace.IsValidAcl.AclSize_29	OK	1	kept	-
+q1440.ace.IsValidAcl.AclSize_30	OK	1	kept	-
+q1440.ace.IsValidAcl.AclSize_7	OK	0	1336	-
+q1440.ace.IsValidAcl.AclSize_0	OK	0	1336	-
+q1440.ace.IsValidAcl.AclSize_0.no_ACE	OK	0	1336	-
+q1440.ace.IsValidAcl.AclSize_4.no_ACE	OK	0	1336	-
+q1440.ace.IsValidAcl.second_header_past_the_end.first_grants	OK	0	1336	-
+q1440.ace.IsValidAcl.second_header_past_the_end.first_grants_nothing	OK	0	1336	-
+q1440.ace.IsValidAcl.second_128_past_the_end.first_grants	OK	0	1336	-
+q1440.ace.IsValidAcl.second_128_past_the_end.first_grants_nothing	OK	0	1336	-
+q1440.ace.IsValidAcl.second_AceSize_0.first_grants	OK	0	1336	-
+q1440.ace.IsValidAcl.second_AceSize_0.first_grants_nothing	OK	0	1336	-
+q1440.ace.IsValidAcl.second_AceSize_22.first_grants	OK	0	1336	-
+q1440.ace.IsValidAcl.second_AceSize_22.first_grants_nothing	OK	0	1336	-
+q1440.ace.IsValidAcl.first_AceSize_21.second_after_it	OK	0	1336	-
+q1440.ace.IsValidAcl.first_AceSize_22.second_after_it	OK	0	1336	-
+q1440.ace.IsValidSecurityDescriptor.valid	OK	1	kept	-
+q1440.ace.IsValidSecurityDescriptor.AclSize_with_room	OK	1	kept	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_128_past_the_end.AclSize_28	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_128_past_the_end.AclSize_32	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_128_past_the_end.AclSize_64	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_128_past_the_end.AclSize_132	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_128_fits_exactly.AclSize_136	OK	1	kept	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_24_past_the_end.AclSize_28	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_21_past_the_end.AclSize_28	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_FFFC.AclSize_28	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_FFFF.AclSize_28	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_128_past_the_end.grants_nothing	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_21_not_a_multiple.AclSize_64	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_22_not_a_multiple.AclSize_64	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_23_not_a_multiple.AclSize_64	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_24_larger_than_the_SID.AclSize_64	OK	1	kept	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_0	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_1	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_4	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_8	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_12	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_16_cuts_the_SID	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AceSize_19	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.header_past_the_end.AclSize_8	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.header_past_the_end.AclSize_9	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.header_half_past_the_end.AclSize_10	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.header_fits.AclSize_12	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AclSize_27	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AclSize_29	OK	1	kept	-
+q1440.ace.IsValidSecurityDescriptor.AclSize_30	OK	1	kept	-
+q1440.ace.IsValidSecurityDescriptor.AclSize_7	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AclSize_0	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AclSize_0.no_ACE	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.AclSize_4.no_ACE	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.second_header_past_the_end.first_grants	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.second_header_past_the_end.first_grants_nothing	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.second_128_past_the_end.first_grants	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.second_128_past_the_end.first_grants_nothing	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.second_AceSize_0.first_grants	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.second_AceSize_0.first_grants_nothing	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.second_AceSize_22.first_grants	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.second_AceSize_22.first_grants_nothing	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.first_AceSize_21.second_after_it	OK	0	1338	-
+q1440.ace.IsValidSecurityDescriptor.first_AceSize_22.second_after_it	OK	0	1338	-
+q1440.ace.GetAce.valid	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AclSize_with_room	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_128_past_the_end.AclSize_28	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_128_past_the_end.AclSize_32	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_128_past_the_end.AclSize_64	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_128_past_the_end.AclSize_132	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_128_fits_exactly.AclSize_136	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_24_past_the_end.AclSize_28	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_21_past_the_end.AclSize_28	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_FFFC.AclSize_28	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_FFFF.AclSize_28	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_128_past_the_end.grants_nothing	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_21_not_a_multiple.AclSize_64	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_22_not_a_multiple.AclSize_64	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_23_not_a_multiple.AclSize_64	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_24_larger_than_the_SID.AclSize_64	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_0	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_1	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_4	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_8	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_12	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_16_cuts_the_SID	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AceSize_19	OK	1	kept	ACE at 8
+q1440.ace.GetAce.header_past_the_end.AclSize_8	OK	0	87	ACE at 8
+q1440.ace.GetAce.header_past_the_end.AclSize_9	OK	1	kept	ACE at 8
+q1440.ace.GetAce.header_half_past_the_end.AclSize_10	OK	1	kept	ACE at 8
+q1440.ace.GetAce.header_fits.AclSize_12	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AclSize_27	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AclSize_29	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AclSize_30	OK	1	kept	ACE at 8
+q1440.ace.GetAce.AclSize_7	OK	0	87	ACE at 8
+q1440.ace.GetAce.AclSize_0	OK	0	87	ACE at 8
+q1440.ace.GetAce.AclSize_0.no_ACE	OK	0	87	ACE at -1
+q1440.ace.GetAce.AclSize_4.no_ACE	OK	0	87	ACE at -1
+q1440.ace.GetAce.second_header_past_the_end.first_grants	OK	0	87	ACE at 28
+q1440.ace.GetAce.second_header_past_the_end.first_grants_nothing	OK	0	87	ACE at 28
+q1440.ace.GetAce.second_128_past_the_end.first_grants	OK	1	kept	ACE at 28
+q1440.ace.GetAce.second_128_past_the_end.first_grants_nothing	OK	1	kept	ACE at 28
+q1440.ace.GetAce.second_AceSize_0.first_grants	OK	1	kept	ACE at 28
+q1440.ace.GetAce.second_AceSize_0.first_grants_nothing	OK	1	kept	ACE at 28
+q1440.ace.GetAce.second_AceSize_22.first_grants	OK	1	kept	ACE at 28
+q1440.ace.GetAce.second_AceSize_22.first_grants_nothing	OK	1	kept	ACE at 28
+q1440.ace.GetAce.first_AceSize_21.second_after_it	OK	1	kept	ACE at 29
+q1440.ace.GetAce.first_AceSize_22.second_after_it	OK	1	kept	ACE at 30
+q1440.ace.SetKernelObjectSecurity.valid	OK	0	1350	-
+q1440.ace.SetKernelObjectSecurity.AclSize_with_room	OK	0	1350	-
+q1440.ace.SetKernelObjectSecurity.AceSize_128_past_the_end.AclSize_28	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_128_past_the_end.AclSize_32	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_128_past_the_end.AclSize_64	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_128_past_the_end.AclSize_132	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_128_fits_exactly.AclSize_136	OK	0	1350	-
+q1440.ace.SetKernelObjectSecurity.AceSize_24_past_the_end.AclSize_28	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_21_past_the_end.AclSize_28	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_FFFC.AclSize_28	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_FFFF.AclSize_28	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_128_past_the_end.grants_nothing	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_21_not_a_multiple.AclSize_64	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_22_not_a_multiple.AclSize_64	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_23_not_a_multiple.AclSize_64	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_24_larger_than_the_SID.AclSize_64	OK	0	1350	-
+q1440.ace.SetKernelObjectSecurity.AceSize_0	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_1	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_4	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_8	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_12	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_16_cuts_the_SID	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AceSize_19	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.header_past_the_end.AclSize_8	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.header_past_the_end.AclSize_9	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.header_half_past_the_end.AclSize_10	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.header_fits.AclSize_12	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AclSize_27	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AclSize_29	OK	0	1350	-
+q1440.ace.SetKernelObjectSecurity.AclSize_30	OK	0	1350	-
+q1440.ace.SetKernelObjectSecurity.AclSize_7	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AclSize_0	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AclSize_0.no_ACE	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.AclSize_4.no_ACE	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.second_header_past_the_end.first_grants	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.second_header_past_the_end.first_grants_nothing	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.second_128_past_the_end.first_grants	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.second_128_past_the_end.first_grants_nothing	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.second_AceSize_0.first_grants	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.second_AceSize_0.first_grants_nothing	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.second_AceSize_22.first_grants	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.second_AceSize_22.first_grants_nothing	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.first_AceSize_21.second_after_it	OK	0	1336	-
+q1440.ace.SetKernelObjectSecurity.first_AceSize_22.second_after_it	OK	0	1336	-
+q1440.ace.CreateEventW.valid	OK	1	0	-
+q1440.ace.CreateEventW.AclSize_with_room	OK	1	0	-
+q1440.ace.CreateEventW.AceSize_128_past_the_end.AclSize_28	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_128_past_the_end.AclSize_32	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_128_past_the_end.AclSize_64	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_128_past_the_end.AclSize_132	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_128_fits_exactly.AclSize_136	OK	1	0	-
+q1440.ace.CreateEventW.AceSize_24_past_the_end.AclSize_28	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_21_past_the_end.AclSize_28	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_FFFC.AclSize_28	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_FFFF.AclSize_28	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_128_past_the_end.grants_nothing	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_21_not_a_multiple.AclSize_64	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_22_not_a_multiple.AclSize_64	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_23_not_a_multiple.AclSize_64	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_24_larger_than_the_SID.AclSize_64	OK	1	0	-
+q1440.ace.CreateEventW.AceSize_0	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_1	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_4	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_8	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_12	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_16_cuts_the_SID	OK	0	1336	-
+q1440.ace.CreateEventW.AceSize_19	OK	0	1336	-
+q1440.ace.CreateEventW.header_past_the_end.AclSize_8	OK	0	1336	-
+q1440.ace.CreateEventW.header_past_the_end.AclSize_9	OK	0	1336	-
+q1440.ace.CreateEventW.header_half_past_the_end.AclSize_10	OK	0	1336	-
+q1440.ace.CreateEventW.header_fits.AclSize_12	OK	0	1336	-
+q1440.ace.CreateEventW.AclSize_27	OK	0	1336	-
+q1440.ace.CreateEventW.AclSize_29	OK	1	0	-
+q1440.ace.CreateEventW.AclSize_30	OK	1	0	-
+q1440.ace.CreateEventW.AclSize_7	OK	0	1336	-
+q1440.ace.CreateEventW.AclSize_0	OK	0	1336	-
+q1440.ace.CreateEventW.AclSize_0.no_ACE	OK	0	1336	-
+q1440.ace.CreateEventW.AclSize_4.no_ACE	OK	0	1336	-
+q1440.ace.CreateEventW.second_header_past_the_end.first_grants	OK	0	1336	-
+q1440.ace.CreateEventW.second_header_past_the_end.first_grants_nothing	OK	0	1336	-
+q1440.ace.CreateEventW.second_128_past_the_end.first_grants	OK	0	1336	-
+q1440.ace.CreateEventW.second_128_past_the_end.first_grants_nothing	OK	0	1336	-
+q1440.ace.CreateEventW.second_AceSize_0.first_grants	OK	0	1336	-
+q1440.ace.CreateEventW.second_AceSize_0.first_grants_nothing	OK	0	1336	-
+q1440.ace.CreateEventW.second_AceSize_22.first_grants	OK	0	1336	-
+q1440.ace.CreateEventW.second_AceSize_22.first_grants_nothing	OK	0	1336	-
+q1440.ace.CreateEventW.first_AceSize_21.second_after_it	OK	0	1336	-
+q1440.ace.CreateEventW.first_AceSize_22.second_after_it	OK	0	1336	-
+q1440.ace.GetAclInformation.valid	OK	1	kept	count=1 in_use=28 free=0
+q1440.ace.GetAclInformation.AclSize_with_room	OK	1	kept	count=1 in_use=28 free=172
+q1440.ace.GetAclInformation.AceSize_128_past_the_end.AclSize_28	OK	1	kept	count=1 in_use=28 free=0
+q1440.ace.GetAclInformation.AceSize_128_past_the_end.AclSize_32	OK	1	kept	count=1 in_use=32 free=0
+q1440.ace.GetAclInformation.AceSize_128_past_the_end.AclSize_64	OK	1	kept	count=1 in_use=64 free=0
+q1440.ace.GetAclInformation.AceSize_128_past_the_end.AclSize_132	OK	1	kept	count=1 in_use=132 free=0
+q1440.ace.GetAclInformation.AceSize_128_fits_exactly.AclSize_136	OK	1	kept	count=1 in_use=136 free=0
+q1440.ace.GetAclInformation.AceSize_24_past_the_end.AclSize_28	OK	1	kept	count=1 in_use=28 free=0
+q1440.ace.GetAclInformation.AceSize_21_past_the_end.AclSize_28	OK	1	kept	count=1 in_use=28 free=0
+q1440.ace.GetAclInformation.AceSize_FFFC.AclSize_28	OK	1	kept	count=1 in_use=28 free=0
+q1440.ace.GetAclInformation.AceSize_FFFF.AclSize_28	OK	1	kept	count=1 in_use=28 free=0
+q1440.ace.GetAclInformation.AceSize_128_past_the_end.grants_nothing	OK	1	kept	count=1 in_use=28 free=0
+q1440.ace.GetAclInformation.AceSize_21_not_a_multiple.AclSize_64	OK	1	kept	count=1 in_use=29 free=35
+q1440.ace.GetAclInformation.AceSize_22_not_a_multiple.AclSize_64	OK	1	kept	count=1 in_use=30 free=34
+q1440.ace.GetAclInformation.AceSize_23_not_a_multiple.AclSize_64	OK	1	kept	count=1 in_use=31 free=33
+q1440.ace.GetAclInformation.AceSize_24_larger_than_the_SID.AclSize_64	OK	1	kept	count=1 in_use=32 free=32
+q1440.ace.GetAclInformation.AceSize_0	OK	1	kept	count=1 in_use=8 free=20
+q1440.ace.GetAclInformation.AceSize_1	OK	1	kept	count=1 in_use=9 free=19
+q1440.ace.GetAclInformation.AceSize_4	OK	1	kept	count=1 in_use=12 free=16
+q1440.ace.GetAclInformation.AceSize_8	OK	1	kept	count=1 in_use=16 free=12
+q1440.ace.GetAclInformation.AceSize_12	OK	1	kept	count=1 in_use=20 free=8
+q1440.ace.GetAclInformation.AceSize_16_cuts_the_SID	OK	1	kept	count=1 in_use=24 free=4
+q1440.ace.GetAclInformation.AceSize_19	OK	1	kept	count=1 in_use=27 free=1
+q1440.ace.GetAclInformation.header_past_the_end.AclSize_8	OK	0	87	count=77 in_use=77 free=77
+q1440.ace.GetAclInformation.header_past_the_end.AclSize_9	OK	1	kept	count=1 in_use=9 free=0
+q1440.ace.GetAclInformation.header_half_past_the_end.AclSize_10	OK	1	kept	count=1 in_use=10 free=0
+q1440.ace.GetAclInformation.header_fits.AclSize_12	OK	1	kept	count=1 in_use=12 free=0
+q1440.ace.GetAclInformation.AclSize_27	OK	1	kept	count=1 in_use=27 free=0
+q1440.ace.GetAclInformation.AclSize_29	OK	1	kept	count=1 in_use=28 free=1
+q1440.ace.GetAclInformation.AclSize_30	OK	1	kept	count=1 in_use=28 free=2
+q1440.ace.GetAclInformation.AclSize_7	OK	0	87	count=77 in_use=77 free=77
+q1440.ace.GetAclInformation.AclSize_0	OK	0	87	count=77 in_use=77 free=77
+q1440.ace.GetAclInformation.AclSize_0.no_ACE	OK	1	kept	count=0 in_use=0 free=0
+q1440.ace.GetAclInformation.AclSize_4.no_ACE	OK	1	kept	count=0 in_use=4 free=0
+q1440.ace.GetAclInformation.second_header_past_the_end.first_grants	OK	0	87	count=77 in_use=77 free=77
+q1440.ace.GetAclInformation.second_header_past_the_end.first_grants_nothing	OK	0	87	count=77 in_use=77 free=77
+q1440.ace.GetAclInformation.second_128_past_the_end.first_grants	OK	1	kept	count=2 in_use=48 free=0
+q1440.ace.GetAclInformation.second_128_past_the_end.first_grants_nothing	OK	1	kept	count=2 in_use=48 free=0
+q1440.ace.GetAclInformation.second_AceSize_0.first_grants	OK	1	kept	count=2 in_use=28 free=20
+q1440.ace.GetAclInformation.second_AceSize_0.first_grants_nothing	OK	1	kept	count=2 in_use=28 free=20
+q1440.ace.GetAclInformation.second_AceSize_22.first_grants	OK	1	kept	count=2 in_use=50 free=14
+q1440.ace.GetAclInformation.second_AceSize_22.first_grants_nothing	OK	1	kept	count=2 in_use=50 free=14
+q1440.ace.GetAclInformation.first_AceSize_21.second_after_it	OK	1	kept	count=2 in_use=49 free=15
+q1440.ace.GetAclInformation.first_AceSize_22.second_after_it	OK	1	kept	count=2 in_use=50 free=14
+q1440.ace.AddAccessAllowedAce.valid	OK	0	1344	count=1
+q1440.ace.AddAccessAllowedAce.AclSize_with_room	OK	1	kept	count=2
+q1440.ace.AddAccessAllowedAce.AceSize_128_past_the_end.AclSize_28	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_128_past_the_end.AclSize_32	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_128_past_the_end.AclSize_64	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_128_past_the_end.AclSize_132	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_128_fits_exactly.AclSize_136	OK	0	1344	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_24_past_the_end.AclSize_28	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_21_past_the_end.AclSize_28	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_FFFC.AclSize_28	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_FFFF.AclSize_28	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_128_past_the_end.grants_nothing	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_21_not_a_multiple.AclSize_64	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_22_not_a_multiple.AclSize_64	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_23_not_a_multiple.AclSize_64	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_24_larger_than_the_SID.AclSize_64	OK	1	kept	count=2
+q1440.ace.AddAccessAllowedAce.AceSize_0	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_1	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_4	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_8	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_12	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_16_cuts_the_SID	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AceSize_19	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.header_past_the_end.AclSize_8	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.header_past_the_end.AclSize_9	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.header_half_past_the_end.AclSize_10	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.header_fits.AclSize_12	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AclSize_27	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AclSize_29	OK	0	1344	count=1
+q1440.ace.AddAccessAllowedAce.AclSize_30	OK	0	1344	count=1
+q1440.ace.AddAccessAllowedAce.AclSize_7	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AclSize_0	OK	0	1336	count=1
+q1440.ace.AddAccessAllowedAce.AclSize_0.no_ACE	OK	0	1336	count=0
+q1440.ace.AddAccessAllowedAce.AclSize_4.no_ACE	OK	0	1336	count=0
+q1440.ace.AddAccessAllowedAce.second_header_past_the_end.first_grants	OK	0	1336	count=2
+q1440.ace.AddAccessAllowedAce.second_header_past_the_end.first_grants_nothing	OK	0	1336	count=2
+q1440.ace.AddAccessAllowedAce.second_128_past_the_end.first_grants	OK	0	1336	count=2
+q1440.ace.AddAccessAllowedAce.second_128_past_the_end.first_grants_nothing	OK	0	1336	count=2
+q1440.ace.AddAccessAllowedAce.second_AceSize_0.first_grants	OK	0	1336	count=2
+q1440.ace.AddAccessAllowedAce.second_AceSize_0.first_grants_nothing	OK	0	1336	count=2
+q1440.ace.AddAccessAllowedAce.second_AceSize_22.first_grants	OK	0	1336	count=2
+q1440.ace.AddAccessAllowedAce.second_AceSize_22.first_grants_nothing	OK	0	1336	count=2
+q1440.ace.AddAccessAllowedAce.first_AceSize_21.second_after_it	OK	0	1336	count=2
+q1440.ace.AddAccessAllowedAce.first_AceSize_22.second_after_it	OK	0	1336	count=2
+q1440.ace.end	INFO	-	-	starts=1
+q1440.maximum.owner_another.mask_80000000.asked_2000000	OK	1	kept	GrantedAccess=80000000 AccessStatus=1
+q1440.maximum.owner_another.mask_80000000.asked_2020000	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_80000000.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_80000000.asked_1	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_80000000.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_80000000.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_80000000.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_80000000.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_80000000.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_40000000.asked_2000000	OK	1	kept	GrantedAccess=40000000 AccessStatus=1
+q1440.maximum.owner_another.mask_40000000.asked_2020000	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_40000000.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_40000000.asked_1	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_40000000.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_40000000.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_40000000.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_40000000.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_40000000.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_20000000.asked_2000000	OK	1	kept	GrantedAccess=20000000 AccessStatus=1
+q1440.maximum.owner_another.mask_20000000.asked_2020000	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_20000000.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_20000000.asked_1	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_20000000.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_20000000.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_20000000.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_20000000.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_20000000.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_10000000.asked_2000000	OK	1	kept	GrantedAccess=10000000 AccessStatus=1
+q1440.maximum.owner_another.mask_10000000.asked_2020000	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_10000000.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_10000000.asked_1	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_10000000.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_10000000.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_10000000.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_10000000.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_10000000.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_80000001.asked_2000000	OK	1	kept	GrantedAccess=80000001 AccessStatus=1
+q1440.maximum.owner_another.mask_80000001.asked_2020000	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_80000001.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_80000001.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_another.mask_80000001.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_80000001.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_80000001.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_80000001.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_80000001.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_120089.asked_2000000	OK	1	kept	GrantedAccess=120089 AccessStatus=1
+q1440.maximum.owner_another.mask_120089.asked_2020000	OK	1	kept	GrantedAccess=120089 AccessStatus=1
+q1440.maximum.owner_another.mask_120089.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_120089.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_another.mask_120089.asked_120089	OK	1	kept	GrantedAccess=120089 AccessStatus=1
+q1440.maximum.owner_another.mask_120089.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_120089.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_120089.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_120089.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_1F01FF.asked_2000000	OK	1	kept	GrantedAccess=1f01ff AccessStatus=1
+q1440.maximum.owner_another.mask_1F01FF.asked_2020000	OK	1	kept	GrantedAccess=1f01ff AccessStatus=1
+q1440.maximum.owner_another.mask_1F01FF.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_1F01FF.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_another.mask_1F01FF.asked_120089	OK	1	kept	GrantedAccess=120089 AccessStatus=1
+q1440.maximum.owner_another.mask_1F01FF.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_1F01FF.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_1F01FF.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_1F01FF.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_1000001.asked_2000000	OK	1	kept	GrantedAccess=1000001 AccessStatus=1
+q1440.maximum.owner_another.mask_1000001.asked_2020000	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_1000001.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_1000001.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_another.mask_1000001.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_1000001.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_1000001.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_1000001.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_1000001.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_2000001.asked_2000000	OK	1	kept	GrantedAccess=2000001 AccessStatus=1
+q1440.maximum.owner_another.mask_2000001.asked_2020000	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_2000001.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_2000001.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_another.mask_2000001.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_2000001.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_2000001.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_2000001.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_2000001.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_C000001.asked_2000000	OK	1	kept	GrantedAccess=c000001 AccessStatus=1
+q1440.maximum.owner_another.mask_C000001.asked_2020000	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_C000001.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_C000001.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_another.mask_C000001.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_C000001.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_C000001.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_C000001.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_C000001.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_FFFFFFFF.asked_2000000	OK	1	kept	GrantedAccess=ffffffff AccessStatus=1
+q1440.maximum.owner_another.mask_FFFFFFFF.asked_2020000	OK	1	kept	GrantedAccess=ffffffff AccessStatus=1
+q1440.maximum.owner_another.mask_FFFFFFFF.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_FFFFFFFF.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_another.mask_FFFFFFFF.asked_120089	OK	1	kept	GrantedAccess=120089 AccessStatus=1
+q1440.maximum.owner_another.mask_FFFFFFFF.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_FFFFFFFF.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_FFFFFFFF.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_FFFFFFFF.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_1.asked_2000000	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_another.mask_1.asked_2020000	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_1.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_1.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_another.mask_1.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_1.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_another.mask_1.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_1.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_another.mask_1.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_80000000.asked_2000000	OK	1	kept	GrantedAccess=80060000 AccessStatus=1
+q1440.maximum.owner_me.mask_80000000.asked_2020000	OK	1	kept	GrantedAccess=80060000 AccessStatus=1
+q1440.maximum.owner_me.mask_80000000.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_80000000.asked_1	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_80000000.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_80000000.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_80000000.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_80000000.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_80000000.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_40000000.asked_2000000	OK	1	kept	GrantedAccess=40060000 AccessStatus=1
+q1440.maximum.owner_me.mask_40000000.asked_2020000	OK	1	kept	GrantedAccess=40060000 AccessStatus=1
+q1440.maximum.owner_me.mask_40000000.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_40000000.asked_1	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_40000000.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_40000000.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_40000000.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_40000000.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_40000000.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_20000000.asked_2000000	OK	1	kept	GrantedAccess=20060000 AccessStatus=1
+q1440.maximum.owner_me.mask_20000000.asked_2020000	OK	1	kept	GrantedAccess=20060000 AccessStatus=1
+q1440.maximum.owner_me.mask_20000000.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_20000000.asked_1	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_20000000.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_20000000.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_20000000.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_20000000.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_20000000.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_10000000.asked_2000000	OK	1	kept	GrantedAccess=10060000 AccessStatus=1
+q1440.maximum.owner_me.mask_10000000.asked_2020000	OK	1	kept	GrantedAccess=10060000 AccessStatus=1
+q1440.maximum.owner_me.mask_10000000.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_10000000.asked_1	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_10000000.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_10000000.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_10000000.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_10000000.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_10000000.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_80000001.asked_2000000	OK	1	kept	GrantedAccess=80060001 AccessStatus=1
+q1440.maximum.owner_me.mask_80000001.asked_2020000	OK	1	kept	GrantedAccess=80060001 AccessStatus=1
+q1440.maximum.owner_me.mask_80000001.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_80000001.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_me.mask_80000001.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_80000001.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_80000001.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_80000001.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_80000001.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_120089.asked_2000000	OK	1	kept	GrantedAccess=160089 AccessStatus=1
+q1440.maximum.owner_me.mask_120089.asked_2020000	OK	1	kept	GrantedAccess=160089 AccessStatus=1
+q1440.maximum.owner_me.mask_120089.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_120089.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_me.mask_120089.asked_120089	OK	1	kept	GrantedAccess=120089 AccessStatus=1
+q1440.maximum.owner_me.mask_120089.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_120089.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_120089.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_120089.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_1F01FF.asked_2000000	OK	1	kept	GrantedAccess=1f01ff AccessStatus=1
+q1440.maximum.owner_me.mask_1F01FF.asked_2020000	OK	1	kept	GrantedAccess=1f01ff AccessStatus=1
+q1440.maximum.owner_me.mask_1F01FF.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_1F01FF.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_me.mask_1F01FF.asked_120089	OK	1	kept	GrantedAccess=120089 AccessStatus=1
+q1440.maximum.owner_me.mask_1F01FF.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_1F01FF.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_1F01FF.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_1F01FF.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_1000001.asked_2000000	OK	1	kept	GrantedAccess=1060001 AccessStatus=1
+q1440.maximum.owner_me.mask_1000001.asked_2020000	OK	1	kept	GrantedAccess=1060001 AccessStatus=1
+q1440.maximum.owner_me.mask_1000001.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_1000001.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_me.mask_1000001.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_1000001.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_1000001.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_1000001.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_1000001.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_2000001.asked_2000000	OK	1	kept	GrantedAccess=2060001 AccessStatus=1
+q1440.maximum.owner_me.mask_2000001.asked_2020000	OK	1	kept	GrantedAccess=2060001 AccessStatus=1
+q1440.maximum.owner_me.mask_2000001.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_2000001.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_me.mask_2000001.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_2000001.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_2000001.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_2000001.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_2000001.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_C000001.asked_2000000	OK	1	kept	GrantedAccess=c060001 AccessStatus=1
+q1440.maximum.owner_me.mask_C000001.asked_2020000	OK	1	kept	GrantedAccess=c060001 AccessStatus=1
+q1440.maximum.owner_me.mask_C000001.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_C000001.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_me.mask_C000001.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_C000001.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_C000001.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_C000001.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_C000001.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_FFFFFFFF.asked_2000000	OK	1	kept	GrantedAccess=ffffffff AccessStatus=1
+q1440.maximum.owner_me.mask_FFFFFFFF.asked_2020000	OK	1	kept	GrantedAccess=ffffffff AccessStatus=1
+q1440.maximum.owner_me.mask_FFFFFFFF.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_FFFFFFFF.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_me.mask_FFFFFFFF.asked_120089	OK	1	kept	GrantedAccess=120089 AccessStatus=1
+q1440.maximum.owner_me.mask_FFFFFFFF.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_FFFFFFFF.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_FFFFFFFF.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_FFFFFFFF.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_1.asked_2000000	OK	1	kept	GrantedAccess=60001 AccessStatus=1
+q1440.maximum.owner_me.mask_1.asked_2020000	OK	1	kept	GrantedAccess=60001 AccessStatus=1
+q1440.maximum.owner_me.mask_1.asked_82000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_1.asked_1	OK	1	kept	GrantedAccess=1 AccessStatus=1
+q1440.maximum.owner_me.mask_1.asked_120089	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_1.asked_80000000	OK	0	1360	GrantedAccess=5a5a5a5a AccessStatus=-1
+q1440.maximum.owner_me.mask_1.asked_0	OK	1	5	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_1.asked_1000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.owner_me.mask_1.asked_3000000	OK	1	1314	GrantedAccess=0 AccessStatus=0
+q1440.maximum.OpenEventW.MAXIMUM_ALLOWED.mask_80000000	OK	1	kept	created=1 granted=60001
+q1440.maximum.OpenEventW.MAXIMUM_ALLOWED.mask_40000000	OK	1	kept	created=1 granted=60002
+q1440.maximum.OpenEventW.MAXIMUM_ALLOWED.mask_20000000	OK	1	kept	created=1 granted=160000
+q1440.maximum.OpenEventW.MAXIMUM_ALLOWED.mask_10000000	OK	1	kept	created=1 granted=1F0003
+q1440.maximum.OpenEventW.MAXIMUM_ALLOWED.mask_80000001	OK	1	kept	created=1 granted=60001
+q1440.maximum.OpenEventW.MAXIMUM_ALLOWED.mask_120089	OK	1	kept	created=1 granted=160001
+q1440.maximum.OpenEventW.MAXIMUM_ALLOWED.mask_1F01FF	OK	1	kept	created=1 granted=1F0003
+q1440.maximum.OpenEventW.MAXIMUM_ALLOWED.mask_1000001	OK	1	kept	created=1 granted=60001
+q1440.maximum.OpenEventW.MAXIMUM_ALLOWED.mask_2000001	OK	1	kept	created=1 granted=60001
+q1440.maximum.OpenEventW.MAXIMUM_ALLOWED.mask_C000001	OK	1	kept	created=1 granted=60001
+q1440.maximum.OpenEventW.MAXIMUM_ALLOWED.mask_FFFFFFFF	OK	1	kept	created=1 granted=1F0003
+q1440.maximum.OpenEventW.MAXIMUM_ALLOWED.mask_1	OK	1	kept	created=1 granted=60001
+q1440.maximum.end	INFO	-	-	starts=1
+q1440.sacl.CreateMutexW.without_the_privilege.no_SACL	OK	1	0	-
+q1440.sacl.CreateMutexW.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreateMutexW.without_the_privilege.SACL_empty	OK	0	1314	-
+q1440.sacl.CreateMutexW.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreateMutexW.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateMutexW.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateMutexW.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.CreateMutexW.named.without_the_privilege.no_SACL	OK	1	0	-
+q1440.sacl.CreateMutexW.named.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreateMutexW.named.without_the_privilege.SACL_empty	OK	0	1314	-
+q1440.sacl.CreateMutexW.named.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreateMutexW.named.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateMutexW.named.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateMutexW.named.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.CreateSemaphoreW.without_the_privilege.no_SACL	OK	1	0	-
+q1440.sacl.CreateSemaphoreW.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreateSemaphoreW.without_the_privilege.SACL_empty	OK	0	1314	-
+q1440.sacl.CreateSemaphoreW.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreateSemaphoreW.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateSemaphoreW.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateSemaphoreW.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.CreateWaitableTimerW.without_the_privilege.no_SACL	OK	1	0	-
+q1440.sacl.CreateWaitableTimerW.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreateWaitableTimerW.without_the_privilege.SACL_empty	OK	0	1314	-
+q1440.sacl.CreateWaitableTimerW.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreateWaitableTimerW.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateWaitableTimerW.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateWaitableTimerW.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.CreateEventW.without_the_privilege.no_SACL	OK	1	0	-
+q1440.sacl.CreateEventW.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreateEventW.without_the_privilege.SACL_empty	OK	0	1314	-
+q1440.sacl.CreateEventW.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreateEventW.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateEventW.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateEventW.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.CreateJobObjectW.without_the_privilege.no_SACL	OK	1	0	-
+q1440.sacl.CreateJobObjectW.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreateJobObjectW.without_the_privilege.SACL_empty	OK	1	0	-
+q1440.sacl.CreateJobObjectW.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreateJobObjectW.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateJobObjectW.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateJobObjectW.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.CreateJobObjectW.named.without_the_privilege.no_SACL	OK	1	0	-
+q1440.sacl.CreateJobObjectW.named.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreateJobObjectW.named.without_the_privilege.SACL_empty	OK	1	0	-
+q1440.sacl.CreateJobObjectW.named.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreateJobObjectW.named.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateJobObjectW.named.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateJobObjectW.named.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.CreateFileMappingW.without_the_privilege.no_SACL	OK	1	0	-
+q1440.sacl.CreateFileMappingW.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreateFileMappingW.without_the_privilege.SACL_empty	OK	0	1314	-
+q1440.sacl.CreateFileMappingW.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreateFileMappingW.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateFileMappingW.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateFileMappingW.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.CreateFileMappingW.named.without_the_privilege.no_SACL	OK	1	0	-
+q1440.sacl.CreateFileMappingW.named.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreateFileMappingW.named.without_the_privilege.SACL_empty	OK	0	1314	-
+q1440.sacl.CreateFileMappingW.named.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreateFileMappingW.named.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateFileMappingW.named.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateFileMappingW.named.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.CreateThread.without_the_privilege.no_SACL	OK	1	kept	-
+q1440.sacl.CreateThread.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreateThread.without_the_privilege.SACL_empty	OK	1	kept	-
+q1440.sacl.CreateThread.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreateThread.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	1	kept	-
+q1440.sacl.CreateThread.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateThread.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.CreateProcessW.without_the_privilege.no_SACL	OK	1	0	-
+q1440.sacl.CreateProcessW.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreateProcessW.without_the_privilege.SACL_empty	OK	1	0	-
+q1440.sacl.CreateProcessW.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreateProcessW.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateProcessW.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateProcessW.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.DuplicateTokenEx.without_the_privilege.no_SACL	OK	1	kept	-
+q1440.sacl.DuplicateTokenEx.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.DuplicateTokenEx.without_the_privilege.SACL_empty	OK	1	kept	-
+q1440.sacl.DuplicateTokenEx.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.DuplicateTokenEx.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	1	kept	-
+q1440.sacl.DuplicateTokenEx.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.DuplicateTokenEx.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.CreateDesktopW.without_the_privilege.no_SACL	OK	1	kept	-
+q1440.sacl.CreateDesktopW.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreateDesktopW.without_the_privilege.SACL_empty	OK	0	1314	-
+q1440.sacl.CreateDesktopW.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreateDesktopW.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateDesktopW.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateDesktopW.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.CreateWindowStationW.without_the_privilege.no_SACL	OK	1	0	-
+q1440.sacl.CreateWindowStationW.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreateWindowStationW.without_the_privilege.SACL_empty	OK	0	1314	-
+q1440.sacl.CreateWindowStationW.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreateWindowStationW.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateWindowStationW.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateWindowStationW.without_the_privilege.SACL_unreadable	OK	1	0	-
+q1440.sacl.RegCreateKeyExW.without_the_privilege.no_SACL	OK	0	kept	disposition=1 afterwards open=0
+q1440.sacl.RegCreateKeyExW.without_the_privilege.SACL	OK	5	kept	disposition=77 afterwards open=2
+q1440.sacl.RegCreateKeyExW.without_the_privilege.SACL_empty	OK	1314	kept	disposition=2 afterwards open=2
+q1440.sacl.RegCreateKeyExW.without_the_privilege.SACL_NULL	OK	5	kept	disposition=77 afterwards open=0
+q1440.sacl.RegCreateKeyExW.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	1314	kept	disposition=2 afterwards open=2
+q1440.sacl.RegCreateKeyExW.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	5	kept	disposition=77 afterwards open=0
+q1440.sacl.RegCreateKeyExW.without_the_privilege.SACL_unreadable	OK	87	kept	disposition=77 afterwards open=2
+q1440.sacl.CreateFileW.without_the_privilege.no_SACL	OK	1	0	exists afterwards=1
+q1440.sacl.CreateFileW.without_the_privilege.SACL	OK	0	1314	exists afterwards=0
+q1440.sacl.CreateFileW.without_the_privilege.SACL_empty	OK	0	1314	exists afterwards=0
+q1440.sacl.CreateFileW.without_the_privilege.SACL_NULL	OK	0	1314	exists afterwards=0
+q1440.sacl.CreateFileW.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0	1314	exists afterwards=0
+q1440.sacl.CreateFileW.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	exists afterwards=0
+q1440.sacl.CreateFileW.without_the_privilege.SACL_unreadable	OK	0	998	exists afterwards=0
+q1440.sacl.CreateDirectoryW.without_the_privilege.no_SACL	OK	1	kept	exists afterwards=1
+q1440.sacl.CreateDirectoryW.without_the_privilege.SACL	OK	0	1314	exists afterwards=0
+q1440.sacl.CreateDirectoryW.without_the_privilege.SACL_empty	OK	0	1314	exists afterwards=0
+q1440.sacl.CreateDirectoryW.without_the_privilege.SACL_NULL	OK	0	1314	exists afterwards=0
+q1440.sacl.CreateDirectoryW.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0	1314	exists afterwards=0
+q1440.sacl.CreateDirectoryW.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	exists afterwards=0
+q1440.sacl.CreateDirectoryW.without_the_privilege.SACL_unreadable	OK	0	998	exists afterwards=0
+q1440.sacl.CreateNamedPipeW.without_the_privilege.no_SACL	OK	1	0	-
+q1440.sacl.CreateNamedPipeW.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreateNamedPipeW.without_the_privilege.SACL_empty	OK	0	1314	-
+q1440.sacl.CreateNamedPipeW.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreateNamedPipeW.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateNamedPipeW.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateNamedPipeW.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.CreateMailslotW.without_the_privilege.no_SACL	OK	1	kept	-
+q1440.sacl.CreateMailslotW.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreateMailslotW.without_the_privilege.SACL_empty	OK	0	1314	-
+q1440.sacl.CreateMailslotW.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreateMailslotW.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateMailslotW.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreateMailslotW.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.CreateConsoleScreenBuffer.without_the_privilege.no_SACL	OK	1	kept	-
+q1440.sacl.CreateConsoleScreenBuffer.without_the_privilege.SACL	OK	0	5	-
+q1440.sacl.CreateConsoleScreenBuffer.without_the_privilege.SACL_empty	OK	1	kept	-
+q1440.sacl.CreateConsoleScreenBuffer.without_the_privilege.SACL_NULL	OK	0	5	-
+q1440.sacl.CreateConsoleScreenBuffer.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	1	kept	-
+q1440.sacl.CreateConsoleScreenBuffer.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	5	-
+q1440.sacl.CreateConsoleScreenBuffer.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.CreatePrivateNamespaceW.without_the_privilege.no_SACL	OK	1	kept	-
+q1440.sacl.CreatePrivateNamespaceW.without_the_privilege.SACL	OK	0	1314	-
+q1440.sacl.CreatePrivateNamespaceW.without_the_privilege.SACL_empty	OK	0	1314	-
+q1440.sacl.CreatePrivateNamespaceW.without_the_privilege.SACL_NULL	OK	0	1314	-
+q1440.sacl.CreatePrivateNamespaceW.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreatePrivateNamespaceW.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0	1314	-
+q1440.sacl.CreatePrivateNamespaceW.without_the_privilege.SACL_unreadable	OK	0	998	-
+q1440.sacl.NtCreateFile.without_the_privilege.no_SACL	OK	0x00000000	-	exists afterwards=1
+q1440.sacl.NtCreateFile.without_the_privilege.SACL	OK	0xC0000061	-	exists afterwards=0
+q1440.sacl.NtCreateFile.without_the_privilege.SACL_empty	OK	0xC0000061	-	exists afterwards=0
+q1440.sacl.NtCreateFile.without_the_privilege.SACL_NULL	OK	0xC0000061	-	exists afterwards=0
+q1440.sacl.NtCreateFile.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0xC0000061	-	exists afterwards=0
+q1440.sacl.NtCreateFile.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0xC0000061	-	exists afterwards=0
+q1440.sacl.NtCreateFile.without_the_privilege.SACL_unreadable	OK	0xC0000005	-	exists afterwards=0
+q1440.sacl.NtCreateFile.directory.without_the_privilege.no_SACL	OK	0x00000000	-	exists afterwards=1
+q1440.sacl.NtCreateFile.directory.without_the_privilege.SACL	OK	0xC0000061	-	exists afterwards=0
+q1440.sacl.NtCreateFile.directory.without_the_privilege.SACL_empty	OK	0xC0000061	-	exists afterwards=0
+q1440.sacl.NtCreateFile.directory.without_the_privilege.SACL_NULL	OK	0xC0000061	-	exists afterwards=0
+q1440.sacl.NtCreateFile.directory.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0xC0000061	-	exists afterwards=0
+q1440.sacl.NtCreateFile.directory.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0xC0000061	-	exists afterwards=0
+q1440.sacl.NtCreateFile.directory.without_the_privilege.SACL_unreadable	OK	0xC0000005	-	exists afterwards=0
+q1440.sacl.NtCreateSection.without_the_privilege.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateSection.without_the_privilege.SACL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateSection.without_the_privilege.SACL_empty	OK	0xC0000061	-	-
+q1440.sacl.NtCreateSection.without_the_privilege.SACL_NULL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateSection.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateSection.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateSection.without_the_privilege.SACL_unreadable	OK	0xC0000005	-	-
+q1440.sacl.NtCreateEvent.without_the_privilege.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateEvent.without_the_privilege.SACL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateEvent.without_the_privilege.SACL_empty	OK	0xC0000061	-	-
+q1440.sacl.NtCreateEvent.without_the_privilege.SACL_NULL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateEvent.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateEvent.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateEvent.without_the_privilege.SACL_unreadable	OK	0xC0000005	-	-
+q1440.sacl.NtCreateMutant.without_the_privilege.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateMutant.without_the_privilege.SACL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateMutant.without_the_privilege.SACL_empty	OK	0xC0000061	-	-
+q1440.sacl.NtCreateMutant.without_the_privilege.SACL_NULL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateMutant.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateMutant.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateMutant.without_the_privilege.SACL_unreadable	OK	0xC0000005	-	-
+q1440.sacl.NtCreateSemaphore.without_the_privilege.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateSemaphore.without_the_privilege.SACL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateSemaphore.without_the_privilege.SACL_empty	OK	0xC0000061	-	-
+q1440.sacl.NtCreateSemaphore.without_the_privilege.SACL_NULL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateSemaphore.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateSemaphore.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateSemaphore.without_the_privilege.SACL_unreadable	OK	0xC0000005	-	-
+q1440.sacl.NtCreateTimer.without_the_privilege.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateTimer.without_the_privilege.SACL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateTimer.without_the_privilege.SACL_empty	OK	0xC0000061	-	-
+q1440.sacl.NtCreateTimer.without_the_privilege.SACL_NULL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateTimer.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateTimer.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateTimer.without_the_privilege.SACL_unreadable	OK	0xC0000005	-	-
+q1440.sacl.NtCreateJobObject.without_the_privilege.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateJobObject.without_the_privilege.SACL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateJobObject.without_the_privilege.SACL_empty	OK	0x00000000	-	-
+q1440.sacl.NtCreateJobObject.without_the_privilege.SACL_NULL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateJobObject.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateJobObject.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateJobObject.without_the_privilege.SACL_unreadable	OK	0xC0000005	-	-
+q1440.sacl.NtCreateIoCompletion.without_the_privilege.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateIoCompletion.without_the_privilege.SACL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateIoCompletion.without_the_privilege.SACL_empty	OK	0xC0000061	-	-
+q1440.sacl.NtCreateIoCompletion.without_the_privilege.SACL_NULL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateIoCompletion.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateIoCompletion.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateIoCompletion.without_the_privilege.SACL_unreadable	OK	0xC0000005	-	-
+q1440.sacl.NtCreateKeyedEvent.without_the_privilege.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateKeyedEvent.without_the_privilege.SACL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateKeyedEvent.without_the_privilege.SACL_empty	OK	0xC0000061	-	-
+q1440.sacl.NtCreateKeyedEvent.without_the_privilege.SACL_NULL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateKeyedEvent.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateKeyedEvent.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateKeyedEvent.without_the_privilege.SACL_unreadable	OK	0xC0000005	-	-
+q1440.sacl.NtCreateDirectoryObject.without_the_privilege.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateDirectoryObject.without_the_privilege.SACL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateDirectoryObject.without_the_privilege.SACL_empty	OK	0xC0000061	-	-
+q1440.sacl.NtCreateDirectoryObject.without_the_privilege.SACL_NULL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateDirectoryObject.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateDirectoryObject.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateDirectoryObject.without_the_privilege.SACL_unreadable	OK	0xC0000005	-	-
+q1440.sacl.NtCreateSymbolicLinkObject.without_the_privilege.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateSymbolicLinkObject.without_the_privilege.SACL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateSymbolicLinkObject.without_the_privilege.SACL_empty	OK	0xC0000061	-	-
+q1440.sacl.NtCreateSymbolicLinkObject.without_the_privilege.SACL_NULL	OK	0xC0000061	-	-
+q1440.sacl.NtCreateSymbolicLinkObject.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateSymbolicLinkObject.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.NtCreateSymbolicLinkObject.without_the_privilege.SACL_unreadable	OK	0xC0000005	-	-
+q1440.sacl.NtCreateKey.without_the_privilege.no_SACL	OK	0x00000000	-	disposition=1
+q1440.sacl.NtCreateKey.without_the_privilege.SACL	OK	0xC0000061	-	disposition=77
+q1440.sacl.NtCreateKey.without_the_privilege.SACL_empty	OK	0xC0000061	-	disposition=77
+q1440.sacl.NtCreateKey.without_the_privilege.SACL_NULL	OK	0xC0000061	-	disposition=77
+q1440.sacl.NtCreateKey.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0xC0000061	-	disposition=77
+q1440.sacl.NtCreateKey.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0xC0000061	-	disposition=77
+q1440.sacl.NtCreateKey.without_the_privilege.SACL_unreadable	OK	0xC0000005	-	disposition=77
+q1440.sacl.RtlCreateUserThread.without_the_privilege.no_SACL	OK	0x00000000	-	-
+q1440.sacl.RtlCreateUserThread.without_the_privilege.SACL	OK	0xC0000061	-	-
+q1440.sacl.RtlCreateUserThread.without_the_privilege.SACL_empty	OK	0x00000000	-	-
+q1440.sacl.RtlCreateUserThread.without_the_privilege.SACL_NULL	OK	0xC0000061	-	-
+q1440.sacl.RtlCreateUserThread.without_the_privilege.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.RtlCreateUserThread.without_the_privilege.SACL_NULL.descriptor_has_nothing_else	OK	0xC0000061	-	-
+q1440.sacl.RtlCreateUserThread.without_the_privilege.SACL_unreadable	OK	0xC0000005	-	-
+q1440.sacl.CreateMutexW.SeSecurityPrivilege_on.no_SACL	OK	1	0	-
+q1440.sacl.CreateMutexW.SeSecurityPrivilege_on.SACL	OK	1	0	-
+q1440.sacl.CreateMutexW.SeSecurityPrivilege_on.SACL_empty	OK	1	0	-
+q1440.sacl.CreateMutexW.SeSecurityPrivilege_on.SACL_NULL	OK	1	0	-
+q1440.sacl.CreateMutexW.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateMutexW.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateMutexW.named.SeSecurityPrivilege_on.no_SACL	OK	1	0	-
+q1440.sacl.CreateMutexW.named.SeSecurityPrivilege_on.SACL	OK	1	0	-
+q1440.sacl.CreateMutexW.named.SeSecurityPrivilege_on.SACL_empty	OK	1	0	-
+q1440.sacl.CreateMutexW.named.SeSecurityPrivilege_on.SACL_NULL	OK	1	0	-
+q1440.sacl.CreateMutexW.named.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateMutexW.named.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateSemaphoreW.SeSecurityPrivilege_on.no_SACL	OK	1	0	-
+q1440.sacl.CreateSemaphoreW.SeSecurityPrivilege_on.SACL	OK	1	0	-
+q1440.sacl.CreateSemaphoreW.SeSecurityPrivilege_on.SACL_empty	OK	1	0	-
+q1440.sacl.CreateSemaphoreW.SeSecurityPrivilege_on.SACL_NULL	OK	1	0	-
+q1440.sacl.CreateSemaphoreW.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateSemaphoreW.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateWaitableTimerW.SeSecurityPrivilege_on.no_SACL	OK	1	0	-
+q1440.sacl.CreateWaitableTimerW.SeSecurityPrivilege_on.SACL	OK	1	0	-
+q1440.sacl.CreateWaitableTimerW.SeSecurityPrivilege_on.SACL_empty	OK	1	0	-
+q1440.sacl.CreateWaitableTimerW.SeSecurityPrivilege_on.SACL_NULL	OK	1	0	-
+q1440.sacl.CreateWaitableTimerW.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateWaitableTimerW.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateEventW.SeSecurityPrivilege_on.no_SACL	OK	1	0	-
+q1440.sacl.CreateEventW.SeSecurityPrivilege_on.SACL	OK	1	0	-
+q1440.sacl.CreateEventW.SeSecurityPrivilege_on.SACL_empty	OK	1	0	-
+q1440.sacl.CreateEventW.SeSecurityPrivilege_on.SACL_NULL	OK	1	0	-
+q1440.sacl.CreateEventW.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateEventW.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateJobObjectW.SeSecurityPrivilege_on.no_SACL	OK	1	0	-
+q1440.sacl.CreateJobObjectW.SeSecurityPrivilege_on.SACL	OK	1	0	-
+q1440.sacl.CreateJobObjectW.SeSecurityPrivilege_on.SACL_empty	OK	1	0	-
+q1440.sacl.CreateJobObjectW.SeSecurityPrivilege_on.SACL_NULL	OK	1	0	-
+q1440.sacl.CreateJobObjectW.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateJobObjectW.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateJobObjectW.named.SeSecurityPrivilege_on.no_SACL	OK	1	0	-
+q1440.sacl.CreateJobObjectW.named.SeSecurityPrivilege_on.SACL	OK	1	0	-
+q1440.sacl.CreateJobObjectW.named.SeSecurityPrivilege_on.SACL_empty	OK	1	0	-
+q1440.sacl.CreateJobObjectW.named.SeSecurityPrivilege_on.SACL_NULL	OK	1	0	-
+q1440.sacl.CreateJobObjectW.named.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateJobObjectW.named.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateFileMappingW.SeSecurityPrivilege_on.no_SACL	OK	1	0	-
+q1440.sacl.CreateFileMappingW.SeSecurityPrivilege_on.SACL	OK	1	0	-
+q1440.sacl.CreateFileMappingW.SeSecurityPrivilege_on.SACL_empty	OK	1	0	-
+q1440.sacl.CreateFileMappingW.SeSecurityPrivilege_on.SACL_NULL	OK	1	0	-
+q1440.sacl.CreateFileMappingW.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateFileMappingW.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateFileMappingW.named.SeSecurityPrivilege_on.no_SACL	OK	1	0	-
+q1440.sacl.CreateFileMappingW.named.SeSecurityPrivilege_on.SACL	OK	1	0	-
+q1440.sacl.CreateFileMappingW.named.SeSecurityPrivilege_on.SACL_empty	OK	1	0	-
+q1440.sacl.CreateFileMappingW.named.SeSecurityPrivilege_on.SACL_NULL	OK	1	0	-
+q1440.sacl.CreateFileMappingW.named.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateFileMappingW.named.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateThread.SeSecurityPrivilege_on.no_SACL	OK	1	kept	-
+q1440.sacl.CreateThread.SeSecurityPrivilege_on.SACL	OK	1	kept	-
+q1440.sacl.CreateThread.SeSecurityPrivilege_on.SACL_empty	OK	1	kept	-
+q1440.sacl.CreateThread.SeSecurityPrivilege_on.SACL_NULL	OK	1	kept	-
+q1440.sacl.CreateThread.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	kept	-
+q1440.sacl.CreateThread.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	kept	-
+q1440.sacl.CreateProcessW.SeSecurityPrivilege_on.no_SACL	OK	1	0	-
+q1440.sacl.CreateProcessW.SeSecurityPrivilege_on.SACL	OK	1	0	-
+q1440.sacl.CreateProcessW.SeSecurityPrivilege_on.SACL_empty	OK	1	0	-
+q1440.sacl.CreateProcessW.SeSecurityPrivilege_on.SACL_NULL	OK	1	0	-
+q1440.sacl.CreateProcessW.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateProcessW.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.DuplicateTokenEx.SeSecurityPrivilege_on.no_SACL	OK	1	kept	-
+q1440.sacl.DuplicateTokenEx.SeSecurityPrivilege_on.SACL	OK	1	kept	-
+q1440.sacl.DuplicateTokenEx.SeSecurityPrivilege_on.SACL_empty	OK	1	kept	-
+q1440.sacl.DuplicateTokenEx.SeSecurityPrivilege_on.SACL_NULL	OK	1	kept	-
+q1440.sacl.DuplicateTokenEx.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	kept	-
+q1440.sacl.DuplicateTokenEx.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	kept	-
+q1440.sacl.CreateDesktopW.SeSecurityPrivilege_on.no_SACL	OK	1	kept	-
+q1440.sacl.CreateDesktopW.SeSecurityPrivilege_on.SACL	OK	1	kept	-
+q1440.sacl.CreateDesktopW.SeSecurityPrivilege_on.SACL_empty	OK	1	kept	-
+q1440.sacl.CreateDesktopW.SeSecurityPrivilege_on.SACL_NULL	OK	1	kept	-
+q1440.sacl.CreateDesktopW.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	kept	-
+q1440.sacl.CreateDesktopW.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	kept	-
+q1440.sacl.CreateWindowStationW.SeSecurityPrivilege_on.no_SACL	OK	1	0	-
+q1440.sacl.CreateWindowStationW.SeSecurityPrivilege_on.SACL	OK	1	0	-
+q1440.sacl.CreateWindowStationW.SeSecurityPrivilege_on.SACL_empty	OK	1	0	-
+q1440.sacl.CreateWindowStationW.SeSecurityPrivilege_on.SACL_NULL	OK	1	0	-
+q1440.sacl.CreateWindowStationW.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateWindowStationW.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.RegCreateKeyExW.SeSecurityPrivilege_on.no_SACL	OK	0	kept	disposition=1 afterwards open=0
+q1440.sacl.RegCreateKeyExW.SeSecurityPrivilege_on.SACL	OK	0	kept	disposition=1 afterwards open=0
+q1440.sacl.RegCreateKeyExW.SeSecurityPrivilege_on.SACL_empty	OK	0	kept	disposition=1 afterwards open=0
+q1440.sacl.RegCreateKeyExW.SeSecurityPrivilege_on.SACL_NULL	OK	0	kept	disposition=1 afterwards open=0
+q1440.sacl.RegCreateKeyExW.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	0	kept	disposition=1 afterwards open=0
+q1440.sacl.RegCreateKeyExW.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0	kept	disposition=1 afterwards open=0
+q1440.sacl.CreateFileW.SeSecurityPrivilege_on.no_SACL	OK	1	0	exists afterwards=1
+q1440.sacl.CreateFileW.SeSecurityPrivilege_on.SACL	OK	1	0	exists afterwards=1
+q1440.sacl.CreateFileW.SeSecurityPrivilege_on.SACL_empty	OK	1	0	exists afterwards=1
+q1440.sacl.CreateFileW.SeSecurityPrivilege_on.SACL_NULL	OK	1	0	exists afterwards=1
+q1440.sacl.CreateFileW.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	0	exists afterwards=1
+q1440.sacl.CreateFileW.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	0	exists afterwards=1
+q1440.sacl.CreateDirectoryW.SeSecurityPrivilege_on.no_SACL	OK	1	kept	exists afterwards=1
+q1440.sacl.CreateDirectoryW.SeSecurityPrivilege_on.SACL	OK	1	kept	exists afterwards=1
+q1440.sacl.CreateDirectoryW.SeSecurityPrivilege_on.SACL_empty	OK	1	kept	exists afterwards=1
+q1440.sacl.CreateDirectoryW.SeSecurityPrivilege_on.SACL_NULL	OK	1	kept	exists afterwards=1
+q1440.sacl.CreateDirectoryW.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	kept	exists afterwards=1
+q1440.sacl.CreateDirectoryW.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	kept	exists afterwards=1
+q1440.sacl.CreateNamedPipeW.SeSecurityPrivilege_on.no_SACL	OK	1	0	-
+q1440.sacl.CreateNamedPipeW.SeSecurityPrivilege_on.SACL	OK	1	0	-
+q1440.sacl.CreateNamedPipeW.SeSecurityPrivilege_on.SACL_empty	OK	1	0	-
+q1440.sacl.CreateNamedPipeW.SeSecurityPrivilege_on.SACL_NULL	OK	1	0	-
+q1440.sacl.CreateNamedPipeW.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateNamedPipeW.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	0	-
+q1440.sacl.CreateMailslotW.SeSecurityPrivilege_on.no_SACL	OK	1	kept	-
+q1440.sacl.CreateMailslotW.SeSecurityPrivilege_on.SACL	OK	1	kept	-
+q1440.sacl.CreateMailslotW.SeSecurityPrivilege_on.SACL_empty	OK	1	kept	-
+q1440.sacl.CreateMailslotW.SeSecurityPrivilege_on.SACL_NULL	OK	1	kept	-
+q1440.sacl.CreateMailslotW.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	kept	-
+q1440.sacl.CreateMailslotW.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	kept	-
+q1440.sacl.CreateConsoleScreenBuffer.SeSecurityPrivilege_on.no_SACL	OK	1	kept	-
+q1440.sacl.CreateConsoleScreenBuffer.SeSecurityPrivilege_on.SACL	OK	0	5	-
+q1440.sacl.CreateConsoleScreenBuffer.SeSecurityPrivilege_on.SACL_empty	OK	1	kept	-
+q1440.sacl.CreateConsoleScreenBuffer.SeSecurityPrivilege_on.SACL_NULL	OK	0	5	-
+q1440.sacl.CreateConsoleScreenBuffer.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	kept	-
+q1440.sacl.CreateConsoleScreenBuffer.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0	5	-
+q1440.sacl.CreatePrivateNamespaceW.SeSecurityPrivilege_on.no_SACL	OK	1	kept	-
+q1440.sacl.CreatePrivateNamespaceW.SeSecurityPrivilege_on.SACL	OK	1	kept	-
+q1440.sacl.CreatePrivateNamespaceW.SeSecurityPrivilege_on.SACL_empty	OK	1	kept	-
+q1440.sacl.CreatePrivateNamespaceW.SeSecurityPrivilege_on.SACL_NULL	OK	1	kept	-
+q1440.sacl.CreatePrivateNamespaceW.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	1	kept	-
+q1440.sacl.CreatePrivateNamespaceW.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	1	kept	-
+q1440.sacl.NtCreateFile.SeSecurityPrivilege_on.no_SACL	OK	0x00000000	-	exists afterwards=1
+q1440.sacl.NtCreateFile.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	exists afterwards=1
+q1440.sacl.NtCreateFile.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	exists afterwards=1
+q1440.sacl.NtCreateFile.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	exists afterwards=1
+q1440.sacl.NtCreateFile.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	exists afterwards=1
+q1440.sacl.NtCreateFile.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0x00000000	-	exists afterwards=1
+q1440.sacl.NtCreateFile.directory.SeSecurityPrivilege_on.no_SACL	OK	0x00000000	-	exists afterwards=1
+q1440.sacl.NtCreateFile.directory.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	exists afterwards=1
+q1440.sacl.NtCreateFile.directory.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	exists afterwards=1
+q1440.sacl.NtCreateFile.directory.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	exists afterwards=1
+q1440.sacl.NtCreateFile.directory.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	exists afterwards=1
+q1440.sacl.NtCreateFile.directory.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0x00000000	-	exists afterwards=1
+q1440.sacl.NtCreateSection.SeSecurityPrivilege_on.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateSection.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateSection.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	-
+q1440.sacl.NtCreateSection.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	-
+q1440.sacl.NtCreateSection.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateSection.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateEvent.SeSecurityPrivilege_on.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateEvent.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateEvent.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	-
+q1440.sacl.NtCreateEvent.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	-
+q1440.sacl.NtCreateEvent.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateEvent.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateMutant.SeSecurityPrivilege_on.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateMutant.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateMutant.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	-
+q1440.sacl.NtCreateMutant.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	-
+q1440.sacl.NtCreateMutant.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateMutant.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateSemaphore.SeSecurityPrivilege_on.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateSemaphore.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateSemaphore.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	-
+q1440.sacl.NtCreateSemaphore.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	-
+q1440.sacl.NtCreateSemaphore.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateSemaphore.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateTimer.SeSecurityPrivilege_on.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateTimer.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateTimer.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	-
+q1440.sacl.NtCreateTimer.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	-
+q1440.sacl.NtCreateTimer.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateTimer.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateJobObject.SeSecurityPrivilege_on.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateJobObject.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateJobObject.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	-
+q1440.sacl.NtCreateJobObject.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	-
+q1440.sacl.NtCreateJobObject.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateJobObject.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateIoCompletion.SeSecurityPrivilege_on.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateIoCompletion.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateIoCompletion.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	-
+q1440.sacl.NtCreateIoCompletion.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	-
+q1440.sacl.NtCreateIoCompletion.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateIoCompletion.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateKeyedEvent.SeSecurityPrivilege_on.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateKeyedEvent.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateKeyedEvent.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	-
+q1440.sacl.NtCreateKeyedEvent.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	-
+q1440.sacl.NtCreateKeyedEvent.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateKeyedEvent.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateDirectoryObject.SeSecurityPrivilege_on.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateDirectoryObject.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateDirectoryObject.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	-
+q1440.sacl.NtCreateDirectoryObject.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	-
+q1440.sacl.NtCreateDirectoryObject.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateDirectoryObject.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateSymbolicLinkObject.SeSecurityPrivilege_on.no_SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateSymbolicLinkObject.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	-
+q1440.sacl.NtCreateSymbolicLinkObject.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	-
+q1440.sacl.NtCreateSymbolicLinkObject.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	-
+q1440.sacl.NtCreateSymbolicLinkObject.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateSymbolicLinkObject.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.NtCreateKey.SeSecurityPrivilege_on.no_SACL	OK	0x00000000	-	disposition=1
+q1440.sacl.NtCreateKey.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	disposition=1
+q1440.sacl.NtCreateKey.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	disposition=1
+q1440.sacl.NtCreateKey.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	disposition=1
+q1440.sacl.NtCreateKey.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	disposition=1
+q1440.sacl.NtCreateKey.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0x00000000	-	disposition=1
+q1440.sacl.RtlCreateUserThread.SeSecurityPrivilege_on.no_SACL	OK	0x00000000	-	-
+q1440.sacl.RtlCreateUserThread.SeSecurityPrivilege_on.SACL	OK	0x00000000	-	-
+q1440.sacl.RtlCreateUserThread.SeSecurityPrivilege_on.SACL_empty	OK	0x00000000	-	-
+q1440.sacl.RtlCreateUserThread.SeSecurityPrivilege_on.SACL_NULL	OK	0x00000000	-	-
+q1440.sacl.RtlCreateUserThread.SeSecurityPrivilege_on.SACL_empty.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.RtlCreateUserThread.SeSecurityPrivilege_on.SACL_NULL.descriptor_has_nothing_else	OK	0x00000000	-	-
+q1440.sacl.end	INFO	-	-	starts=1
+q1440.shut.NtCreateFile.directory.DACL_empty	OK	0x00000000	-	granted=100003; exists afterwards=1
+q1440.shut.NtCreateFile.directory.DACL_only_for_another	OK	0x00000000	-	granted=100003; exists afterwards=1
+q1440.shut.NtCreateFile.directory.DACL_denies_everyone	OK	0x00000000	-	granted=100003; exists afterwards=1
+q1440.shut.NtCreateFile.directory.DACL_read_only_for_me	OK	0x00000000	-	granted=100003; exists afterwards=1
+q1440.shut.NtCreateFile.directory.DACL_empty.owner_not_me	OK	0x00000000	-	granted=100003; exists afterwards=1
+q1440.shut.NtCreateFile.DACL_empty	OK	0x00000000	-	granted=100003; exists afterwards=1
+q1440.shut.NtCreateFile.DACL_only_for_another	OK	0x00000000	-	granted=100003; exists afterwards=1
+q1440.shut.NtCreateFile.DACL_denies_everyone	OK	0x00000000	-	granted=100003; exists afterwards=1
+q1440.shut.NtCreateFile.DACL_read_only_for_me	OK	0x00000000	-	granted=100003; exists afterwards=1
+q1440.shut.NtCreateFile.DACL_empty.owner_not_me	OK	0x00000000	-	granted=100003; exists afterwards=1
+q1440.shut.CreateDirectoryW.DACL_empty	OK	1	kept	no handle; exists afterwards=1
+q1440.shut.CreateDirectoryW.DACL_only_for_another	OK	1	kept	no handle; exists afterwards=1
+q1440.shut.CreateDirectoryW.DACL_denies_everyone	OK	1	kept	no handle; exists afterwards=1
+q1440.shut.CreateDirectoryW.DACL_read_only_for_me	OK	1	kept	no handle; exists afterwards=1
+q1440.shut.CreateDirectoryW.DACL_empty.owner_not_me	OK	1	kept	no handle; exists afterwards=1
+q1440.shut.CreateFileW.DACL_empty	OK	1	0	granted=12019F; exists afterwards=1
+q1440.shut.CreateFileW.DACL_only_for_another	OK	1	0	granted=12019F; exists afterwards=1
+q1440.shut.CreateFileW.DACL_denies_everyone	OK	1	0	granted=12019F; exists afterwards=1
+q1440.shut.CreateFileW.DACL_read_only_for_me	OK	1	0	granted=12019F; exists afterwards=1
+q1440.shut.CreateFileW.DACL_empty.owner_not_me	OK	1	0	granted=12019F; exists afterwards=1
+q1440.shut.RegCreateKeyExW.DACL_empty	OK	0	kept	no handle; disposition=1 afterwards open=5
+q1440.shut.RegCreateKeyExW.DACL_only_for_another	OK	0	kept	no handle; disposition=1 afterwards open=5
+q1440.shut.RegCreateKeyExW.DACL_denies_everyone	OK	0	kept	no handle; disposition=1 afterwards open=5
+q1440.shut.RegCreateKeyExW.DACL_read_only_for_me	OK	0	kept	no handle; disposition=1 afterwards open=0
+q1440.shut.RegCreateKeyExW.DACL_empty.owner_not_me	OK	0	kept	no handle; disposition=1 afterwards open=5
+q1440.shut.CreateMutexW.named.DACL_empty	OK	1	0	granted=1F0001; -
+q1440.shut.CreateMutexW.named.DACL_only_for_another	OK	1	0	granted=1F0001; -
+q1440.shut.CreateMutexW.named.DACL_denies_everyone	OK	1	0	granted=1F0001; -
+q1440.shut.CreateMutexW.named.DACL_read_only_for_me	OK	1	0	granted=1F0001; -
+q1440.shut.CreateMutexW.named.DACL_empty.owner_not_me	OK	1	0	granted=1F0001; -
+q1440.shut.CreateJobObjectW.named.DACL_empty	OK	1	0	granted=1F003F; -
+q1440.shut.CreateJobObjectW.named.DACL_only_for_another	OK	1	0	granted=1F003F; -
+q1440.shut.CreateJobObjectW.named.DACL_denies_everyone	OK	1	0	granted=1F003F; -
+q1440.shut.CreateJobObjectW.named.DACL_read_only_for_me	OK	1	0	granted=1F003F; -
+q1440.shut.CreateJobObjectW.named.DACL_empty.owner_not_me	OK	1	0	granted=1F003F; -
+q1440.shut.CreateFileMappingW.named.DACL_empty	OK	1	0	granted=F0007; -
+q1440.shut.CreateFileMappingW.named.DACL_only_for_another	OK	1	0	granted=F0007; -
+q1440.shut.CreateFileMappingW.named.DACL_denies_everyone	OK	1	0	granted=F0007; -
+q1440.shut.CreateFileMappingW.named.DACL_read_only_for_me	OK	1	0	granted=F0007; -
+q1440.shut.CreateFileMappingW.named.DACL_empty.owner_not_me	OK	1	0	granted=F0007; -
+q1440.shut.CreateNamedPipeW.DACL_empty	OK	1	0	granted=12019F; -
+q1440.shut.CreateNamedPipeW.DACL_only_for_another	OK	1	0	granted=12019F; -
+q1440.shut.CreateNamedPipeW.DACL_denies_everyone	OK	1	0	granted=12019F; -
+q1440.shut.CreateNamedPipeW.DACL_read_only_for_me	OK	1	0	granted=12019F; -
+q1440.shut.CreateNamedPipeW.DACL_empty.owner_not_me	OK	1	0	granted=12019F; -
+q1440.shut.CreateEventW.DACL_empty	OK	1	0	granted=1F0003; -
+q1440.shut.CreateEventW.DACL_only_for_another	OK	1	0	granted=1F0003; -
+q1440.shut.CreateEventW.DACL_denies_everyone	OK	1	0	granted=1F0003; -
+q1440.shut.CreateEventW.DACL_read_only_for_me	OK	1	0	granted=1F0003; -
+q1440.shut.CreateEventW.DACL_empty.owner_not_me	OK	1	0	granted=1F0003; -
+q1440.shut.CreateThread.DACL_empty	OK	1	kept	granted=1FFFFF; -
+q1440.shut.CreateThread.DACL_only_for_another	OK	1	kept	granted=1FFFFF; -
+q1440.shut.CreateThread.DACL_denies_everyone	OK	1	kept	granted=1FFFFF; -
+q1440.shut.CreateThread.DACL_read_only_for_me	OK	1	kept	granted=1FFFFF; -
+q1440.shut.CreateThread.DACL_empty.owner_not_me	OK	1	kept	granted=1FFFFF; -
+q1440.shut.NtCreateEvent.DACL_empty	OK	0x00000000	-	granted=1F0003; -
+q1440.shut.NtCreateEvent.DACL_only_for_another	OK	0x00000000	-	granted=1F0003; -
+q1440.shut.NtCreateEvent.DACL_denies_everyone	OK	0x00000000	-	granted=1F0003; -
+q1440.shut.NtCreateEvent.DACL_read_only_for_me	OK	0x00000000	-	granted=1F0003; -
+q1440.shut.NtCreateEvent.DACL_empty.owner_not_me	OK	0x00000000	-	granted=1F0003; -
+q1440.shut.NtCreateSection.DACL_empty	OK	0x00000000	-	granted=F001F; -
+q1440.shut.NtCreateSection.DACL_only_for_another	OK	0x00000000	-	granted=F001F; -
+q1440.shut.NtCreateSection.DACL_denies_everyone	OK	0x00000000	-	granted=F001F; -
+q1440.shut.NtCreateSection.DACL_read_only_for_me	OK	0x00000000	-	granted=F001F; -
+q1440.shut.NtCreateSection.DACL_empty.owner_not_me	OK	0x00000000	-	granted=F001F; -
+q1440.shut.NtCreateKey.DACL_empty	OK	0x00000000	-	granted=F003F; disposition=1
+q1440.shut.NtCreateKey.DACL_only_for_another	OK	0x00000000	-	granted=F003F; disposition=1
+q1440.shut.NtCreateKey.DACL_denies_everyone	OK	0x00000000	-	granted=F003F; disposition=1
+q1440.shut.NtCreateKey.DACL_read_only_for_me	OK	0x00000000	-	granted=F003F; disposition=1
+q1440.shut.NtCreateKey.DACL_empty.owner_not_me	OK	0x00000000	-	granted=F003F; disposition=1
+q1440.shut.end	INFO	-	-	starts=1
+q1440.uthread.plain	OK	0x00000000	-	handle=1 granted=1FFFFF process id written=1
+q1440.uthread.descriptor_revision_2	OK	0xC0000058	-	handle=0 granted=0 process id written=0
+q1440.uthread.descriptor_unreadable	OK	0xC0000005	-	handle=0 granted=0 process id written=0
+q1440.uthread.DACL_revision_9	OK	0xC0000077	-	handle=0 granted=0 process id written=0
+q1440.uthread.DACL_AceSize_0	OK	0xC0000077	-	handle=0 granted=0 process id written=0
+q1440.uthread.DACL_unreadable	OK	0xC0000005	-	handle=0 granted=0 process id written=0
+q1440.uthread.owner_foreign	OK	0xC000005A	-	handle=0 granted=0 process id written=0
+q1440.uthread.SACL	OK	0xC0000061	-	handle=0 granted=0 process id written=0
+q1440.uthread.DACL_empty	OK	0x00000000	-	handle=1 granted=1FFFFF process id written=1
+q1440.uthread.process_NULL	OK	0xC0000008	-	handle=0 granted=0 process id written=0
+q1440.uthread.process_1234	OK	0xC0000008	-	handle=0 granted=0 process id written=0
+q1440.uthread.process_is_an_event	OK	0xC0000024	-	handle=0 granted=0 process id written=0
+q1440.uthread.process_without_CREATE_THREAD	OK	0xC0000022	-	handle=0 granted=0 process id written=0
+q1440.uthread.ZeroBits_1	OK	0x00000000	-	handle=1 granted=1FFFFF process id written=1
+q1440.uthread.ZeroBits_20	OK	0xC000000D	-	handle=0 granted=0 process id written=0
+q1440.uthread.ZeroBits_21	OK	0xC000000D	-	handle=0 granted=0 process id written=0
+q1440.uthread.ZeroBits_22	OK	0xC000000D	-	handle=0 granted=0 process id written=0
+q1440.uthread.ZeroBits_32	OK	0xC000000D	-	handle=0 granted=0 process id written=0
+q1440.uthread.ZeroBits_7FFFFFFF	OK	0x00000000	-	handle=1 granted=1FFFFF process id written=1
+q1440.uthread.ZeroBits_80000000	OK	0x00000000	-	handle=1 granted=1FFFFF process id written=1
+q1440.uthread.reserve_1	OK	0x00000000	-	handle=1 granted=1FFFFF process id written=1
+q1440.uthread.reserve_huge	OK	0xC000000D	-	handle=0 granted=0 process id written=0
+q1440.uthread.commit_larger_than_reserve	OK	0x00000000	-	handle=1 granted=1FFFFF process id written=1
+q1440.uthread.commit_huge	OK	0xC000000D	-	handle=0 granted=0 process id written=0
+q1440.uthread.start_NULL	OK	0x00000000	-	handle=1 granted=1FFFFF process id written=1
+q1440.uthread.start_NULL	CRASH:C0000005	-	-	-
+q1440.uthread.start_NULL.suspended	OK	0x00000000	-	handle=1 granted=1FFFFF process id written=1
+q1440.uthread.handle_NULL	OK	0x00000000	-	handle=0 granted=0 process id written=1
+q1440.uthread.handle_unreadable	EXC:C0000005	-	-	handle=0 granted=0 process id written=0
+q1440.uthread.client_id_unreadable	EXC:C0000005	-	-	handle=1 granted=1FFFFF process id written=0
+q1440.uthread.handle_and_client_id_NULL	OK	0x00000000	-	handle=0 granted=0 process id written=0
+q1440.uthread.end	INFO	-	-	starts=31
+q1440.volume.setup	INFO	-	-	C: has a volume name=1
+q1440.volume.plain.QueryDosDeviceW.volume	OK	1	kept	setup failed=0 \Device\HarddiskVolume3
+q1440.volume.plain.QueryDosDeviceW.C	OK	1	kept	setup failed=0 \Device\HarddiskVolume3
+q1440.volume.plain.QueryDosDeviceW.all	OK	1	kept	setup failed=0 names>10=1 ours=1
+q1440.volume.plain.CreateFileW.volume_root	OK	1	0	setup failed=0 
+q1440.volume.plain.CreateFileW.volume_device	OK	1	0	setup failed=0 
+q1440.volume.plain.CreateFileW.file_on_the_volume	OK	1	0	setup failed=0 
+q1440.volume.plain.GetFileAttributesW.volume_root	OK	22	kept	setup failed=0 
+q1440.volume.plain.GetVolumeInformationW.volume_root	OK	1	kept	setup failed=0 serial=1 file system=NTFS
+q1440.volume.plain.GetVolumeInformationW.C	OK	1	kept	setup failed=0 serial=1 file system=NTFS
+q1440.volume.plain.GetDriveTypeW.volume_root	OK	3	kept	setup failed=0 
+q1440.volume.plain.FindFirstVolumeW	OK	1	234	setup failed=0 a name=1
+q1440.volume.plain.GetVolumeNameForVolumeMountPointW.C	OK	1	234	setup failed=0 same=1
+q1440.volume.plain.GetVolumePathNamesForVolumeNameW	OK	1	234	setup failed=0 first=C:\
+q1440.volume.plain.NtOpenFile.volume_root	OK	0x00000000	-	setup failed=0
+q1440.volume.plain.RegOpenKeyExW.MountedDevices	OK	0	kept	setup failed=0 
+q1440.volume.restricted.Administrators_disabled.QueryDosDeviceW.volume	OK	0	5	setup failed=0 
+q1440.volume.restricted.Administrators_disabled.QueryDosDeviceW.C	OK	0	5	setup failed=0 
+q1440.volume.restricted.Administrators_disabled.QueryDosDeviceW.all	OK	0	5	setup failed=0 names>10=0 ours=0
+q1440.volume.restricted.Administrators_disabled.CreateFileW.volume_root	OK	1	0	setup failed=0 
+q1440.volume.restricted.Administrators_disabled.CreateFileW.volume_device	OK	1	0	setup failed=0 
+q1440.volume.restricted.Administrators_disabled.CreateFileW.file_on_the_volume	OK	1	0	setup failed=0 
+q1440.volume.restricted.Administrators_disabled.GetFileAttributesW.volume_root	OK	22	kept	setup failed=0 
+q1440.volume.restricted.Administrators_disabled.GetVolumeInformationW.volume_root	OK	1	kept	setup failed=0 serial=1 file system=NTFS
+q1440.volume.restricted.Administrators_disabled.GetVolumeInformationW.C	OK	1	kept	setup failed=0 serial=1 file system=NTFS
+q1440.volume.restricted.Administrators_disabled.GetDriveTypeW.volume_root	OK	3	kept	setup failed=0 
+q1440.volume.restricted.Administrators_disabled.FindFirstVolumeW	OK	1	234	setup failed=0 a name=1
+q1440.volume.restricted.Administrators_disabled.GetVolumeNameForVolumeMountPointW.C	OK	1	234	setup failed=0 same=1
+q1440.volume.restricted.Administrators_disabled.GetVolumePathNamesForVolumeNameW	OK	1	234	setup failed=0 first=C:\
+q1440.volume.restricted.Administrators_disabled.NtOpenFile.volume_root	OK	0x00000000	-	setup failed=0
+q1440.volume.restricted.Administrators_disabled.RegOpenKeyExW.MountedDevices	OK	0	kept	setup failed=0 
+q1440.volume.restricted.SID_Everyone_only.QueryDosDeviceW.volume	OK	0	5	setup failed=0 
+q1440.volume.restricted.SID_Everyone_only.QueryDosDeviceW.C	OK	0	5	setup failed=0 
+q1440.volume.restricted.SID_Everyone_only.QueryDosDeviceW.all	OK	0	5	setup failed=0 names>10=0 ours=0
+q1440.volume.restricted.SID_Everyone_only.CreateFileW.volume_root	OK	0	5	setup failed=0 
+q1440.volume.restricted.SID_Everyone_only.CreateFileW.volume_device	OK	1	0	setup failed=0 
+q1440.volume.restricted.SID_Everyone_only.CreateFileW.file_on_the_volume	OK	0	5	setup failed=0 
+q1440.volume.restricted.SID_Everyone_only.GetFileAttributesW.volume_root	OK	4294967295	5	setup failed=0 
+q1440.volume.restricted.SID_Everyone_only.GetVolumeInformationW.volume_root	OK	0	5	setup failed=0 serial=0 file system=
+q1440.volume.restricted.SID_Everyone_only.GetVolumeInformationW.C	OK	0	5	setup failed=0 serial=0 file system=
+q1440.volume.restricted.SID_Everyone_only.GetDriveTypeW.volume_root	OK	3	kept	setup failed=0 
+q1440.volume.restricted.SID_Everyone_only.FindFirstVolumeW	OK	1	234	setup failed=0 a name=1
+q1440.volume.restricted.SID_Everyone_only.GetVolumeNameForVolumeMountPointW.C	OK	1	234	setup failed=0 same=1
+q1440.volume.restricted.SID_Everyone_only.GetVolumePathNamesForVolumeNameW	OK	1	234	setup failed=0 first=C:\
+q1440.volume.restricted.SID_Everyone_only.NtOpenFile.volume_root	OK	0xC0000022	-	setup failed=0
+q1440.volume.restricted.SID_Everyone_only.RegOpenKeyExW.MountedDevices	OK	5	kept	setup failed=0 
+q1440.volume.restricted.SID_RESTRICTED.QueryDosDeviceW.volume	OK	0	5	setup failed=0 
+q1440.volume.restricted.SID_RESTRICTED.QueryDosDeviceW.C	OK	0	5	setup failed=0 
+q1440.volume.restricted.SID_RESTRICTED.QueryDosDeviceW.all	OK	0	5	setup failed=0 names>10=0 ours=0
+q1440.volume.restricted.SID_RESTRICTED.CreateFileW.volume_root	OK	0	5	setup failed=0 
+q1440.volume.restricted.SID_RESTRICTED.CreateFileW.volume_device	OK	1	0	setup failed=0 
+q1440.volume.restricted.SID_RESTRICTED.CreateFileW.file_on_the_volume	OK	0	5	setup failed=0 
+q1440.volume.restricted.SID_RESTRICTED.GetFileAttributesW.volume_root	OK	4294967295	5	setup failed=0 
+q1440.volume.restricted.SID_RESTRICTED.GetVolumeInformationW.volume_root	OK	0	5	setup failed=0 serial=0 file system=
+q1440.volume.restricted.SID_RESTRICTED.GetVolumeInformationW.C	OK	0	5	setup failed=0 serial=0 file system=
+q1440.volume.restricted.SID_RESTRICTED.GetDriveTypeW.volume_root	OK	3	kept	setup failed=0 
+q1440.volume.restricted.SID_RESTRICTED.FindFirstVolumeW	OK	1	234	setup failed=0 a name=1
+q1440.volume.restricted.SID_RESTRICTED.GetVolumeNameForVolumeMountPointW.C	OK	1	234	setup failed=0 same=1
+q1440.volume.restricted.SID_RESTRICTED.GetVolumePathNamesForVolumeNameW	OK	1	234	setup failed=0 first=C:\
+q1440.volume.restricted.SID_RESTRICTED.NtOpenFile.volume_root	OK	0xC0000022	-	setup failed=0
+q1440.volume.restricted.SID_RESTRICTED.RegOpenKeyExW.MountedDevices	OK	5	kept	setup failed=0 
+q1440.volume.write_restricted.QueryDosDeviceW.volume	OK	1	kept	setup failed=0 \Device\HarddiskVolume3
+q1440.volume.write_restricted.QueryDosDeviceW.C	OK	1	kept	setup failed=0 \Device\HarddiskVolume3
+q1440.volume.write_restricted.QueryDosDeviceW.all	OK	1	kept	setup failed=0 names>10=1 ours=1
+q1440.volume.write_restricted.CreateFileW.volume_root	OK	1	0	setup failed=0 
+q1440.volume.write_restricted.CreateFileW.volume_device	OK	1	0	setup failed=0 
+q1440.volume.write_restricted.CreateFileW.file_on_the_volume	OK	1	0	setup failed=0 
+q1440.volume.write_restricted.GetFileAttributesW.volume_root	OK	22	kept	setup failed=0 
+q1440.volume.write_restricted.GetVolumeInformationW.volume_root	OK	1	kept	setup failed=0 serial=1 file system=NTFS
+q1440.volume.write_restricted.GetVolumeInformationW.C	OK	1	kept	setup failed=0 serial=1 file system=NTFS
+q1440.volume.write_restricted.GetDriveTypeW.volume_root	OK	3	kept	setup failed=0 
+q1440.volume.write_restricted.FindFirstVolumeW	OK	1	234	setup failed=0 a name=1
+q1440.volume.write_restricted.GetVolumeNameForVolumeMountPointW.C	OK	1	234	setup failed=0 same=1
+q1440.volume.write_restricted.GetVolumePathNamesForVolumeNameW	OK	1	234	setup failed=0 first=C:\
+q1440.volume.write_restricted.NtOpenFile.volume_root	OK	0x00000000	-	setup failed=0
+q1440.volume.write_restricted.RegOpenKeyExW.MountedDevices	OK	0	kept	setup failed=0 
+q1440.volume.low_integrity.QueryDosDeviceW.volume	OK	1	kept	setup failed=0 \Device\HarddiskVolume3
+q1440.volume.low_integrity.QueryDosDeviceW.C	OK	1	kept	setup failed=0 \Device\HarddiskVolume3
+q1440.volume.low_integrity.QueryDosDeviceW.all	OK	1	kept	setup failed=0 names>10=1 ours=1
+q1440.volume.low_integrity.CreateFileW.volume_root	OK	1	0	setup failed=0 
+q1440.volume.low_integrity.CreateFileW.volume_device	OK	1	0	setup failed=0 
+q1440.volume.low_integrity.CreateFileW.file_on_the_volume	OK	1	0	setup failed=0 
+q1440.volume.low_integrity.GetFileAttributesW.volume_root	OK	22	kept	setup failed=0 
+q1440.volume.low_integrity.GetVolumeInformationW.volume_root	OK	1	kept	setup failed=0 serial=1 file system=NTFS
+q1440.volume.low_integrity.GetVolumeInformationW.C	OK	1	kept	setup failed=0 serial=1 file system=NTFS
+q1440.volume.low_integrity.GetDriveTypeW.volume_root	OK	3	kept	setup failed=0 
+q1440.volume.low_integrity.FindFirstVolumeW	OK	1	234	setup failed=0 a name=1
+q1440.volume.low_integrity.GetVolumeNameForVolumeMountPointW.C	OK	1	234	setup failed=0 same=1
+q1440.volume.low_integrity.GetVolumePathNamesForVolumeNameW	OK	1	234	setup failed=0 first=C:\
+q1440.volume.low_integrity.NtOpenFile.volume_root	OK	0x00000000	-	setup failed=0
+q1440.volume.low_integrity.RegOpenKeyExW.MountedDevices	OK	0	kept	setup failed=0 
+q1440.volume.anonymous.QueryDosDeviceW.volume	OK	0	5	setup failed=0 
+q1440.volume.anonymous.QueryDosDeviceW.C	OK	0	5	setup failed=0 
+q1440.volume.anonymous.QueryDosDeviceW.all	OK	0	5	setup failed=0 names>10=0 ours=0
+q1440.volume.anonymous.CreateFileW.volume_root	OK	0	5	setup failed=0 
+q1440.volume.anonymous.CreateFileW.volume_device	OK	0	5	setup failed=0 
+q1440.volume.anonymous.CreateFileW.file_on_the_volume	OK	0	5	setup failed=0 
+q1440.volume.anonymous.GetFileAttributesW.volume_root	OK	4294967295	5	setup failed=0 
+q1440.volume.anonymous.GetVolumeInformationW.volume_root	OK	0	5	setup failed=0 serial=0 file system=
+q1440.volume.anonymous.GetVolumeInformationW.C	OK	0	5	setup failed=0 serial=0 file system=
+q1440.volume.anonymous.GetDriveTypeW.volume_root	OK	1	kept	setup failed=0 
+q1440.volume.anonymous.FindFirstVolumeW	OK	0	5	setup failed=0 a name=0
+q1440.volume.anonymous.GetVolumeNameForVolumeMountPointW.C	OK	0	5	setup failed=0 same=0
+q1440.volume.anonymous.GetVolumePathNamesForVolumeNameW	OK	0	5	setup failed=0 first=
+q1440.volume.anonymous.NtOpenFile.volume_root	OK	0xC0000022	-	setup failed=0
+q1440.volume.anonymous.RegOpenKeyExW.MountedDevices	OK	5	kept	setup failed=0 
+q1440.volume.HKLM_redirected_to_an_empty_key.QueryDosDeviceW.volume	OK	1	kept	setup failed=0 \Device\HarddiskVolume3
+q1440.volume.HKLM_redirected_to_an_empty_key.QueryDosDeviceW.C	OK	1	kept	setup failed=0 \Device\HarddiskVolume3
+q1440.volume.HKLM_redirected_to_an_empty_key.QueryDosDeviceW.all	OK	1	kept	setup failed=0 names>10=1 ours=1
+q1440.volume.HKLM_redirected_to_an_empty_key.CreateFileW.volume_root	OK	1	0	setup failed=0 
+q1440.volume.HKLM_redirected_to_an_empty_key.CreateFileW.volume_device	OK	1	0	setup failed=0 
+q1440.volume.HKLM_redirected_to_an_empty_key.CreateFileW.file_on_the_volume	OK	1	0	setup failed=0 
+q1440.volume.HKLM_redirected_to_an_empty_key.GetFileAttributesW.volume_root	OK	22	kept	setup failed=0 
+q1440.volume.HKLM_redirected_to_an_empty_key.GetVolumeInformationW.volume_root	OK	1	kept	setup failed=0 serial=1 file system=NTFS
+q1440.volume.HKLM_redirected_to_an_empty_key.GetVolumeInformationW.C	OK	1	kept	setup failed=0 serial=1 file system=NTFS
+q1440.volume.HKLM_redirected_to_an_empty_key.GetDriveTypeW.volume_root	OK	3	kept	setup failed=0 
+q1440.volume.HKLM_redirected_to_an_empty_key.FindFirstVolumeW	OK	1	234	setup failed=0 a name=1
+q1440.volume.HKLM_redirected_to_an_empty_key.GetVolumeNameForVolumeMountPointW.C	OK	1	234	setup failed=0 same=1
+q1440.volume.HKLM_redirected_to_an_empty_key.GetVolumePathNamesForVolumeNameW	OK	1	234	setup failed=0 first=C:\
+q1440.volume.HKLM_redirected_to_an_empty_key.NtOpenFile.volume_root	OK	0x00000000	-	setup failed=0
+q1440.volume.HKLM_redirected_to_an_empty_key.RegOpenKeyExW.MountedDevices	OK	2	kept	setup failed=0 
+q1440.volume.HKLM_redirected.and_restricted.QueryDosDeviceW.volume	OK	0	5	setup failed=0 
+q1440.volume.HKLM_redirected.and_restricted.QueryDosDeviceW.C	OK	0	5	setup failed=0 
+q1440.volume.HKLM_redirected.and_restricted.QueryDosDeviceW.all	OK	0	5	setup failed=0 names>10=0 ours=0
+q1440.volume.HKLM_redirected.and_restricted.CreateFileW.volume_root	OK	1	0	setup failed=0 
+q1440.volume.HKLM_redirected.and_restricted.CreateFileW.volume_device	OK	1	0	setup failed=0 
+q1440.volume.HKLM_redirected.and_restricted.CreateFileW.file_on_the_volume	OK	1	0	setup failed=0 
+q1440.volume.HKLM_redirected.and_restricted.GetFileAttributesW.volume_root	OK	22	kept	setup failed=0 
+q1440.volume.HKLM_redirected.and_restricted.GetVolumeInformationW.volume_root	OK	1	kept	setup failed=0 serial=1 file system=NTFS
+q1440.volume.HKLM_redirected.and_restricted.GetVolumeInformationW.C	OK	1	kept	setup failed=0 serial=1 file system=NTFS
+q1440.volume.HKLM_redirected.and_restricted.GetDriveTypeW.volume_root	OK	3	kept	setup failed=0 
+q1440.volume.HKLM_redirected.and_restricted.FindFirstVolumeW	OK	1	234	setup failed=0 a name=1
+q1440.volume.HKLM_redirected.and_restricted.GetVolumeNameForVolumeMountPointW.C	OK	1	234	setup failed=0 same=1
+q1440.volume.HKLM_redirected.and_restricted.GetVolumePathNamesForVolumeNameW	OK	1	234	setup failed=0 first=C:\
+q1440.volume.HKLM_redirected.and_restricted.NtOpenFile.volume_root	OK	0x00000000	-	setup failed=0
+q1440.volume.HKLM_redirected.and_restricted.RegOpenKeyExW.MountedDevices	OK	2	kept	setup failed=0 
+q1440.volume.end	INFO	-	-	starts=1

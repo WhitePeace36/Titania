@@ -1,0 +1,120 @@
+    libcrypto-3.dll
+    ADVAPI32.dll
+    CRYPT32.dll
+    api-ms-win-crt-stdio-l1-1-0.dll
+    KERNEL32.dll
+    api-ms-win-crt-runtime-l1-1-0.dll
+    api-ms-win-crt-heap-l1-1-0.dll
+    api-ms-win-crt-string-l1-1-0.dll
+    api-ms-win-crt-convert-l1-1-0.dll
+
+  Summary
+
+        1000 .00cfg
+        1000 .data
+        2000 .idata
+        5000 .rdata
+        2000 .reloc
+       23000 .text
+
+=== legacy.dll ===
+
+             14C machine (x86)
+
+
+Dump of file out\openssl\bin\x86\modules\legacy.dll
+
+File Type: DLL
+
+  Image has the following dependencies:
+
+    libcrypto-3.dll
+    KERNEL32.dll
+    api-ms-win-crt-runtime-l1-1-0.dll
+    api-ms-win-crt-heap-l1-1-0.dll
+    api-ms-win-crt-string-l1-1-0.dll
+    api-ms-win-crt-stdio-l1-1-0.dll
+    api-ms-win-crt-convert-l1-1-0.dll
+
+  Summary
+
+        1000 .00cfg
+        1000 .data
+        2000 .idata
+        8000 .rdata
+        3000 .reloc
+        1000 .rsrc
+       2E000 .text
+
+=== openssl.exe ===
+
+             14C machine (x86)
+
+
+Dump of file out\openssl\bin\x86\openssl.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    libssl-3.dll
+    libcrypto-3.dll
+    WS2_32.dll
+    api-ms-win-crt-convert-l1-1-0.dll
+    api-ms-win-crt-runtime-l1-1-0.dll
+    api-ms-win-crt-stdio-l1-1-0.dll
+    api-ms-win-crt-string-l1-1-0.dll
+    api-ms-win-crt-filesystem-l1-1-0.dll
+    api-ms-win-crt-utility-l1-1-0.dll
+    api-ms-win-crt-environment-l1-1-0.dll
+    api-ms-win-crt-time-l1-1-0.dll
+    api-ms-win-crt-math-l1-1-0.dll
+    api-ms-win-crt-heap-l1-1-0.dll
+    KERNEL32.dll
+    api-ms-win-crt-locale-l1-1-0.dll
+
+  Summary
+
+        A000 .data
+       40000 .rdata
+        C000 .reloc
+        1000 .rsrc
+       62000 .text
+
+=== threadstest.exe ===
+
+             14C machine (x86)
+
+
+Dump of file out\openssl\bin\x86\threadstest.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    WS2_32.dll
+    ADVAPI32.dll
+    CRYPT32.dll
+    USER32.dll
+    api-ms-win-crt-runtime-l1-1-0.dll
+    api-ms-win-crt-convert-l1-1-0.dll
+    api-ms-win-crt-string-l1-1-0.dll
+    api-ms-win-crt-stdio-l1-1-0.dll
+    api-ms-win-crt-heap-l1-1-0.dll
+    api-ms-win-crt-environment-l1-1-0.dll
+    api-ms-win-crt-time-l1-1-0.dll
+    api-ms-win-crt-utility-l1-1-0.dll
+    api-ms-win-crt-filesystem-l1-1-0.dll
+    KERNEL32.dll
+    api-ms-win-crt-math-l1-1-0.dll
+    api-ms-win-crt-locale-l1-1-0.dll
+
+  Summary
+
+        9000 .data
+       96000 .rdata
+       19000 .reloc
+      179000 .text
+
+
+bin/x86: 28.8 MB

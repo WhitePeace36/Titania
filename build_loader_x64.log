@@ -1,0 +1,56 @@
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.12.1
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x64'
+ldr_log.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\ldr_log.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\ldr_log.exp
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\cyc_a.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\cyc_a.exp
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\cyc_b.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\cyc_b.exp
+dia_d.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\dia_d.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\dia_d.exp
+dia_b.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\dia_b.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\dia_b.exp
+dia_c.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\dia_c.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\dia_c.exp
+dia_a.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\dia_a.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\dia_a.exp
+cyc_a.c
+cyc_b.c
+fail_dep.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\fail_dep.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\fail_dep.exp
+fail_init.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\fail_init.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\fail_init.exp
+fail_par.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\fail_par.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\fail_par.exp
+fwd_dst.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\fwd_dst.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\fwd_dst.exp
+fwd_mid.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\fwd_mid.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\fwd_mid.exp
+fwd_src.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\fwd_src.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\fwd_src.exp
+fwd_use.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\fwd_use.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\fwd_use.exp
+tls_mod.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\tls_mod.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\tls_mod.exp
+thr_dis.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\thr_dis.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\thr_dis.exp
+thr_mk.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\thr_mk.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\thr_mk.exp
+rc.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\rc.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\rc.exp
+dx.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\dx.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\dx.exp
+sub_x.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\sub_x.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\sub_x.exp
+sub_y.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\sub_y.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\sub_y.exp
+dl_tgt.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\dl_tgt.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\dl_tgt.exp
+dl_user.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\dl_user.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\dl_user.exp
+sxs_dll.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\sxs_dll.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\sxs_dll.exp
+pin.c
+   Creating library D:\a\Titania\Titania\out\bin\loader\x64\obj\pin.lib and object D:\a\Titania\Titania\out\bin\loader\x64\obj\pin.exp
+loader_oracle.c

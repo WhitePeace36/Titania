@@ -1,0 +1,117 @@
+#oracle v2 suite=q1440vol2 ptr=4 groups=3
+q1440.setup.setup	OK	0x00000000	-	diskpart=0 exfat_4K=1 exfat_128K=1 fat32_4K=1 fat32_64K=1 ntfs_small=1 exfat_small=1
+q1440.setup.end	INFO	-	-	starts=1
+q1440.share.nothing	OK	0x00000000	-	NetShareAdd=0 open=1/0 | WriteFile=1/0 ReadFile=1/0 ReadFile(read_before)=1/0 ReadFile(far)=1/0 FlushFileBuffers=1/0 FlushFileBuffers(written)=1/0 GetFileSizeEx=1/0 SetEndOfFile=1/0 LockFile=1/0 view=1 reading it: fine FindNextFile: all, end 18 GetFileAttributes=1/0 new open=1/0 CloseHandle=1/0 CloseHandle(written)=1/0 FindClose=1/0
+q1440.share.NetShareDel	OK	0x00000000	-	NetShareAdd=0 open=1/0 del=0 | WriteFile=1/0 ReadFile=1/0 ReadFile(read_before)=1/0 ReadFile(far)=1/0 FlushFileBuffers=0/59 FlushFileBuffers(written)=0/59 GetFileSizeEx=0/59 SetEndOfFile=0/59 LockFile=1/0 view=1 reading it: fine FindNextFile: none, end 67 GetFileAttributes=0/67 new open=0/67 CloseHandle=1/0 CloseHandle(written)=1/0 FindClose=1/0
+q1440.share.NetSessionDel	OK	0x00000000	-	NetShareAdd=0 open=1/0 session=87 | WriteFile=1/0 ReadFile=1/0 ReadFile(read_before)=1/0 ReadFile(far)=1/0 FlushFileBuffers=1/0 FlushFileBuffers(written)=1/0 GetFileSizeEx=1/0 SetEndOfFile=1/0 LockFile=1/0 view=1 reading it: fine FindNextFile: all, end 18 GetFileAttributes=1/0 new open=1/0 CloseHandle=1/0 CloseHandle(written)=1/0 FindClose=1/0
+q1440.share.NetFileClose	OK	0x00000000	-	NetShareAdd=0 open=1/0 enum=0 | WriteFile=1/0 ReadFile=1/0 ReadFile(read_before)=1/0 ReadFile(far)=1/0 FlushFileBuffers=0/6 FlushFileBuffers(written)=0/6 GetFileSizeEx=0/59 SetEndOfFile=0/59 LockFile=1/0 view=1 reading it: fine FindNextFile: none, end 6 GetFileAttributes=1/0 new open=1/0 CloseHandle=1/0 CloseHandle(written)=1/0 FindClose=1/0
+q1440.share.folder_removed	OK	0x00000000	-	NetShareAdd=0 open=1/0 | WriteFile=1/0 ReadFile=1/0 ReadFile(read_before)=1/0 ReadFile(far)=1/0 FlushFileBuffers=1/0 FlushFileBuffers(written)=1/0 GetFileSizeEx=1/0 SetEndOfFile=1/0 LockFile=1/0 view=1 reading it: fine FindNextFile: some, end 18 GetFileAttributes=0/2 new open=0/2 CloseHandle=1/0 CloseHandle(written)=1/0 FindClose=1/0
+q1440.share.nothing.overlapped	OK	0x00000000	-	NetShareAdd=0 open=1/0 | WriteFile=0/997 then 1/0 ReadFile=0/997 then 1/0 ReadFile(read_before)=1/0 ReadFile(far)=1/0 FlushFileBuffers=1/0 FlushFileBuffers(written)=1/0 GetFileSizeEx=1/0 SetEndOfFile=1/0 LockFile=1/0 view=1 reading it: fine FindNextFile: all, end 18 GetFileAttributes=1/0 new open=1/0 CloseHandle=1/0 CloseHandle(written)=1/0 FindClose=1/0
+q1440.share.NetShareDel.overlapped	OK	0x00000000	-	NetShareAdd=0 open=1/0 del=0 | WriteFile=0/997 then 1/0 ReadFile=0/997 then 1/0 ReadFile(read_before)=1/0 ReadFile(far)=1/0 FlushFileBuffers=0/59 FlushFileBuffers(written)=0/59 GetFileSizeEx=0/59 SetEndOfFile=0/59 LockFile=1/0 view=1 reading it: fine FindNextFile: none, end 67 GetFileAttributes=0/67 new open=0/67 CloseHandle=1/0 CloseHandle(written)=1/0 FindClose=1/0
+q1440.share.NetSessionDel.overlapped	OK	0x00000000	-	NetShareAdd=0 open=1/0 session=87 | WriteFile=0/997 then 1/0 ReadFile=0/997 then 1/0 ReadFile(read_before)=1/0 ReadFile(far)=1/0 FlushFileBuffers=1/0 FlushFileBuffers(written)=1/0 GetFileSizeEx=1/0 SetEndOfFile=1/0 LockFile=1/0 view=1 reading it: fine FindNextFile: all, end 18 GetFileAttributes=1/0 new open=1/0 CloseHandle=1/0 CloseHandle(written)=1/0 FindClose=1/0
+q1440.share.NetFileClose.overlapped	OK	0x00000000	-	NetShareAdd=0 open=1/0 enum=0 | WriteFile=0/997 then 1/0 ReadFile=0/997 then 1/0 ReadFile(read_before)=1/0 ReadFile(far)=1/0 FlushFileBuffers=0/6 FlushFileBuffers(written)=0/6 GetFileSizeEx=0/59 SetEndOfFile=0/59 LockFile=1/0 view=1 reading it: fine FindNextFile: none, end 6 GetFileAttributes=1/0 new open=1/0 CloseHandle=1/0 CloseHandle(written)=1/0 FindClose=1/0
+q1440.share.folder_removed.overlapped	OK	0x00000000	-	NetShareAdd=0 open=1/0 | WriteFile=0/997 then 1/0 ReadFile=0/997 then 1/0 ReadFile(read_before)=1/0 ReadFile(far)=1/0 FlushFileBuffers=1/0 FlushFileBuffers(written)=1/0 GetFileSizeEx=1/0 SetEndOfFile=1/0 LockFile=1/0 view=1 reading it: fine FindNextFile: some, end 18 GetFileAttributes=0/2 new open=0/2 CloseHandle=1/0 CloseHandle(written)=1/0 FindClose=1/0
+q1440.share.full_disk.CopyFile	OK	0x00000000	-	NetShareAdd=0 CopyFile=no/112 files: old.txt=3 source there
+q1440.share.full_disk.CopyFile.over_old	OK	0x00000000	-	NetShareAdd=0 CopyFile=no/112 files: source there
+q1440.share.full_disk.CopyFileEx.NO_BUFFERING	OK	0x00000000	-	NetShareAdd=0 CopyFileEx=no/112 files: old.txt=3 source there
+q1440.share.full_disk.WriteFile	OK	0x00000000	-	NetShareAdd=0 WriteFile=no/112 bytes=0 FlushFileBuffers=yes CloseHandle=yes files: new=0 old.txt=3 source there
+q1440.share.full_disk.MoveFileEx	OK	0x00000000	-	NetShareAdd=0 MoveFileEx=no/112 files: old.txt=3 source there
+q1440.share.full_disk.GetDiskFreeSpaceEx	OK	0x00000000	-	NetShareAdd=0 GetDiskFreeSpaceEx=yes free right files: old.txt=3 source there
+q1440.share.end	INFO	-	-	starts=1
+q1440.alloc.ntfs_small.class_19.half_of_free	OK	0x00000000	-	00000000 size kept
+q1440.alloc.ntfs_small.class_19.free+1MB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.ntfs_small.class_19.1GB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.ntfs_small.class_19.4GB-1	OK	0x00000000	-	C000007F size kept
+q1440.alloc.ntfs_small.class_19.4GB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.ntfs_small.class_19.1TB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.ntfs_small.class_19.15TB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.ntfs_small.class_19.16TB-64K	OK	0x00000000	-	C000007F size kept
+q1440.alloc.ntfs_small.class_19.17TB	OK	0x00000000	-	C000000D size kept
+q1440.alloc.ntfs_small.class_19.256TB	OK	0x00000000	-	C000000D size kept
+q1440.alloc.ntfs_small.class_19.2^63-1	OK	0x00000000	-	C000000D size kept
+q1440.alloc.ntfs_small.class_19.-5	OK	0x00000000	-	C000000D size kept
+q1440.alloc.ntfs_small.class_20.half_of_free	OK	0x00000000	-	00000000 size as asked SetEndOfFile=yes
+q1440.alloc.ntfs_small.class_20.free+1MB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.ntfs_small.class_20.1GB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.ntfs_small.class_20.4GB-1	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.ntfs_small.class_20.4GB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.ntfs_small.class_20.1TB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.ntfs_small.class_20.15TB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.ntfs_small.class_20.16TB-64K	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.ntfs_small.class_20.17TB	OK	0x00000000	-	C000000D size kept SetEndOfFile=no/87
+q1440.alloc.ntfs_small.class_20.256TB	OK	0x00000000	-	C000000D size kept SetEndOfFile=no/87
+q1440.alloc.ntfs_small.class_20.2^63-1	OK	0x00000000	-	C000000D size kept SetEndOfFile=no/87
+q1440.alloc.ntfs_small.class_20.-5	OK	0x00000000	-	C000000D size kept SetEndOfFile=yes
+q1440.alloc.exfat_small.class_19.half_of_free	OK	0x00000000	-	00000000 size kept
+q1440.alloc.exfat_small.class_19.free+1MB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_small.class_19.1GB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_small.class_19.4GB-1	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_small.class_19.4GB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_small.class_19.1TB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_small.class_19.15TB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_small.class_19.16TB-64K	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_small.class_19.17TB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_small.class_19.256TB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_small.class_19.2^63-1	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_small.class_19.-5	OK	0x00000000	-	C000000D size kept
+q1440.alloc.exfat_small.class_20.half_of_free	OK	0x00000000	-	00000000 size as asked SetEndOfFile=yes
+q1440.alloc.exfat_small.class_20.free+1MB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_small.class_20.1GB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_small.class_20.4GB-1	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_small.class_20.4GB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_small.class_20.1TB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_small.class_20.15TB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_small.class_20.16TB-64K	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_small.class_20.17TB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_small.class_20.256TB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_small.class_20.2^63-1	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_small.class_20.-5	OK	0x00000000	-	C000000D size kept SetEndOfFile=yes
+q1440.alloc.exfat_4K.class_19.half_of_free	OK	0x00000000	-	00000000 size kept
+q1440.alloc.exfat_4K.class_19.free+1MB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_4K.class_19.1GB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_4K.class_19.4GB-1	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_4K.class_19.4GB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_4K.class_19.1TB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_4K.class_19.15TB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_4K.class_19.16TB-64K	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_4K.class_19.17TB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_4K.class_19.256TB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_4K.class_19.2^63-1	OK	0x00000000	-	C000007F size kept
+q1440.alloc.exfat_4K.class_19.-5	OK	0x00000000	-	C000000D size kept
+q1440.alloc.exfat_4K.class_20.half_of_free	OK	0x00000000	-	00000000 size as asked SetEndOfFile=yes
+q1440.alloc.exfat_4K.class_20.free+1MB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_4K.class_20.1GB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_4K.class_20.4GB-1	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_4K.class_20.4GB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_4K.class_20.1TB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_4K.class_20.15TB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_4K.class_20.16TB-64K	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_4K.class_20.17TB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_4K.class_20.256TB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_4K.class_20.2^63-1	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.exfat_4K.class_20.-5	OK	0x00000000	-	C000000D size kept SetEndOfFile=yes
+q1440.alloc.fat32_4K.class_19.half_of_free	OK	0x00000000	-	00000000 size kept
+q1440.alloc.fat32_4K.class_19.free+1MB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.fat32_4K.class_19.1GB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.fat32_4K.class_19.4GB-1	OK	0x00000000	-	C000007F size kept
+q1440.alloc.fat32_4K.class_19.4GB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.fat32_4K.class_19.1TB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.fat32_4K.class_19.15TB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.fat32_4K.class_19.16TB-64K	OK	0x00000000	-	C000007F size kept
+q1440.alloc.fat32_4K.class_19.17TB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.fat32_4K.class_19.256TB	OK	0x00000000	-	C000007F size kept
+q1440.alloc.fat32_4K.class_19.2^63-1	OK	0x00000000	-	C000007F size kept
+q1440.alloc.fat32_4K.class_19.-5	OK	0x00000000	-	C000000D size kept
+q1440.alloc.fat32_4K.class_20.half_of_free	OK	0x00000000	-	00000000 size as asked SetEndOfFile=yes
+q1440.alloc.fat32_4K.class_20.free+1MB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.fat32_4K.class_20.1GB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.fat32_4K.class_20.4GB-1	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.fat32_4K.class_20.4GB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.fat32_4K.class_20.1TB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.fat32_4K.class_20.15TB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.fat32_4K.class_20.16TB-64K	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.fat32_4K.class_20.17TB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.fat32_4K.class_20.256TB	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.fat32_4K.class_20.2^63-1	OK	0x00000000	-	C000007F size kept SetEndOfFile=no/112
+q1440.alloc.fat32_4K.class_20.-5	OK	0x00000000	-	C000000D size kept SetEndOfFile=yes
+q1440.alloc.end	INFO	-	-	starts=1

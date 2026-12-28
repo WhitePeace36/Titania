@@ -1,0 +1,292 @@
+#oracle v2 suite=proc arch=x86 flavor=mt os=10.0.26100 product=3 wow64=1 seed=0
+proc.inherit.all.true	OK	1	-	A:oi- B:---
+proc.inherit.all.false	OK	1	-	A:--- B:---
+proc.inherit.hlist.one	OK	1	-	A:oi- B:---
+proc.inherit.hlist.noninheritable	OK	0	87	-
+proc.inherit.hlist.binherit_false	OK	0	87	-
+proc.inherit.hlist.duplicate	OK	0	87	-
+proc.inherit.seth.on.set	OK	1	-	-
+proc.inherit.seth.on.get	OK	1	-	flags=1
+proc.inherit.seth.on	OK	1	-	A:oi-
+proc.inherit.seth.off.set	OK	1	-	-
+proc.inherit.seth.off	OK	1	-	A:---
+proc.inherit.protect.set	OK	1	-	-
+proc.inherit.protect.get	OK	1	-	flags=3
+proc.inherit.protect.child	OK	1	-	A:oip
+proc.inherit.protect.close	OK	0	6	-
+proc.inherit.protect.still_open	OK	1	-	flags=3
+proc.inherit.protect.clear	OK	1	-	-
+proc.inherit.protect.close2	OK	1	-	-
+proc.inherit.seth.badmask	OK	1	-	flags=0
+proc.inherit.geth.bogus	OK	0	6	-
+proc.inherit.seth.null	OK	0	6	-
+proc.inherit.geth.pseudo	OK	1	-	flags=0
+proc.inherit.std.pipe.child	OK	1	-	child
+proc.inherit.std.pipe.exit	OK	1	-	code=0x4000000d
+proc.inherit.std.pipe	OK	1	-	ok=1 eq=0 ft=3 err=0
+proc.inherit.std.null.exit	OK	1	-	code=0x40000602
+proc.inherit.std.null	OK	1	-	ok=0 eq=1 ft=0 err=6
+proc.inherit.std.bogus.exit	OK	1	-	code=0x40000602
+proc.inherit.std.bogus	OK	1	-	ok=0 eq=1 ft=0 err=6
+proc.inherit.detached.exit	OK	1	-	code=0x40000000
+proc.inherit.detached	OK	1	-	window=0 console=0
+proc.inherit.no_window.exit	OK	1	-	code=0x40000002
+proc.inherit.no_window	OK	1	-	window=0 console=1
+proc.inherit.parent_attr.create	OK	1	-	-
+proc.inherit.parent_attr.exit	OK	1	-	code=0x40000001
+proc.inherit.parent_attr	OK	1	-	r=1
+proc.susp.create	OK	1	-	-
+proc.susp.ctx.get	OK	1	-	-
+proc.susp.ctx.peb_image	OK	1	-	-
+proc.susp.ctx.entry	OK	1	-	-
+proc.susp.ctx.peb	OK	1	-	-
+proc.susp.ctx.pc	OK	1	-	-
+proc.susp.ctx.sp	OK	1	-	mod16=4
+proc.susp.apc.queue	OK	1	-	-
+proc.susp.counts	OK	1	-	suspend=1 resume=2,1,0
+proc.susp.exit	OK	1	-	code=0x40001123
+proc.susp.order	OK	1	-	tls=1 apc=2 main=3 param=1
+proc.dbg.none.create	OK	1	-	-
+proc.dbg.none.remote	OK	1	-	present=0 port_st=0x00000000 port=0
+proc.dbg.none.isdbg	OK	0	-	-
+proc.dbg.none.crdp_self	OK	1	-	present=0
+proc.dbg.none.ntqip.port	OK	1	-	st=0x00000000 v=0
+proc.dbg.none.ntqip.objh	OK	0	-	st=0xc0000353 v=0
+proc.dbg.none.ntqip.flags	OK	1	-	st=0x00000000 v=1
+proc.dbg.none.exit	OK	1	-	code=0x2a
+proc.dbg.only.create	OK	1	-	-
+proc.dbg.only.remote	OK	1	-	present=1 port_st=0x00000000 port=nz
+proc.dbg.only.events	OK	1	-	P0=CP,EX80000003f,OD19m,XP2A ld=1
+proc.dbg.only.isdbg	OK	1	-	-
+proc.dbg.only.crdp_self	OK	1	-	present=1
+proc.dbg.only.ntqip.port	OK	1	-	st=0x00000000 v=nz
+proc.dbg.only.ntqip.objh	OK	1	-	st=0x00000000 v=nz
+proc.dbg.only.ntqip.flags	OK	1	-	st=0x00000000 v=0
+proc.dbg.only.exit	OK	1	-	code=0x2a
+proc.dbg.tree.create	OK	1	-	-
+proc.dbg.tree.remote	OK	1	-	present=1 port_st=0x00000000 port=nz
+proc.dbg.tree.events	OK	2	-	P0=CP,EX80000003f,OD19m,XP2A ld=1;P1=CP,EX80000003f,XP7 ld=1
+proc.dbg.tree.isdbg	OK	1	-	-
+proc.dbg.tree.crdp_self	OK	1	-	present=1
+proc.dbg.tree.ntqip.port	OK	1	-	st=0x00000000 v=nz
+proc.dbg.tree.ntqip.objh	OK	1	-	st=0x00000000 v=nz
+proc.dbg.tree.ntqip.flags	OK	1	-	st=0x00000000 v=1
+proc.dbg.tree.exit	OK	1	-	code=0x2a
+proc.dbg.attach.create	OK	1	-	-
+proc.dbg.attach.ready	OK	1	-	-
+proc.dbg.attach.remote_before	OK	1	-	present=0 port_st=0x00000000 port=0
+proc.dbg.attach.attach	OK	1	-	-
+proc.dbg.attach.events	OK	1	-	P0=CP,EX80000003f ld=1
+proc.dbg.attach.remote_attached	OK	1	-	present=1 port_st=0x00000000 port=nz
+proc.dbg.attach.stop	OK	1	-	-
+proc.dbg.attach.stop_again	OK	0	5	-
+proc.dbg.attach.remote_after	OK	1	-	present=0 port_st=0x00000000 port=0
+proc.dbg.attach.exit	OK	1	-	code=0x40000002
+proc.dbg.attach.child	OK	1	-	saw_attach=0 saw_detach=1 crdp=0
+proc.dbg.attach_pid0	OK	0	87	-
+proc.dbg.attach_self	OK	0	5	-
+proc.dbg.stop_not_debugging	OK	0	5	-
+proc.job.self_in_job	INFO	1	-	in=1
+proc.job.koc.create	OK	1	-	-
+proc.job.koc.limit	OK	1	-	flags=0x2000
+proc.job.koc.query	OK	1	-	flags=0x2000
+proc.job.koc.assign	OK	1	-	-
+proc.job.koc.in_job	OK	1	-	in=1
+proc.job.koc.killed	OK	1	-	-
+proc.job.koc.code	OK	1	-	code=0x0
+proc.job.brk.none_flag.create	OK	1	-	-
+proc.job.brk.none_flag.assign	OK	1	-	-
+proc.job.brk.none_flag.exit	OK	1	-	code=0x40005000
+proc.job.brk.none_flag	OK	1	-	created=0 in_job=0 err=5
+proc.job.brk.ok_flag.create	OK	1	-	-
+proc.job.brk.ok_flag.limit	OK	1	-	flags=0x800
+proc.job.brk.ok_flag.assign	OK	1	-	-
+proc.job.brk.ok_flag.exit	OK	1	-	code=0x40000100
+proc.job.brk.ok_flag	OK	1	-	created=1 in_job=0 err=0
+proc.job.brk.ok_noflag.create	OK	1	-	-
+proc.job.brk.ok_noflag.limit	OK	1	-	flags=0x800
+proc.job.brk.ok_noflag.assign	OK	1	-	-
+proc.job.brk.ok_noflag.exit	OK	1	-	code=0x40000101
+proc.job.brk.ok_noflag	OK	1	-	created=1 in_job=1 err=0
+proc.job.brk.silent_noflag.create	OK	1	-	-
+proc.job.brk.silent_noflag.limit	OK	1	-	flags=0x1000
+proc.job.brk.silent_noflag.assign	OK	1	-	-
+proc.job.brk.silent_noflag.exit	OK	1	-	code=0x40000100
+proc.job.brk.silent_noflag	OK	1	-	created=1 in_job=0 err=0
+proc.job.limit.create	OK	1	-	-
+proc.job.limit.limit	OK	1	-	flags=0x8
+proc.job.limit.port	OK	1	-	-
+proc.job.limit.assign1	OK	1	-	-
+proc.job.limit.assign2	OK	0	1816	-
+proc.job.limit.assign2_state	OK	1	-	exited=0
+proc.job.limit.msgs	OK	4	-	6:P0,3:-,7:P0,4:-
+proc.job.limit_spawn.create	OK	1	-	-
+proc.job.limit_spawn.limit	OK	1	-	flags=0x8
+proc.job.limit_spawn.port	OK	1	-	-
+proc.job.limit_spawn.assign	OK	1	-	-
+proc.job.limit_spawn.exit	OK	1	-	code=0x40718000
+proc.job.limit_spawn	OK	0	-	created=0 err=1816
+proc.job.limit_spawn.msgs	OK	4	-	6:P0,3:-,7:P0,4:-
+proc.job.nest.j1.create	OK	1	-	-
+proc.job.nest.j2.create	OK	1	-	-
+proc.job.nest.j3.create	OK	1	-	-
+proc.job.nest.a_j1	OK	1	-	-
+proc.job.nest.a_j2	OK	1	-	-
+proc.job.nest.a_in_j1	OK	1	-	in=1
+proc.job.nest.a_in_j2	OK	1	-	in=1
+proc.job.nest.k_j3	OK	1	-	-
+proc.job.nest.a_j3	OK	0	5	-
+proc.job.nest.j1_acct	OK	1	-	active=1 total=1
+proc.job.nest.j2_acct	OK	1	-	active=1 total=1
+proc.job.nest.term_j1	OK	1	-	-
+proc.job.nest.a_dead	OK	1	-	-
+proc.job.nest.a_code	OK	1	-	code=0x37
+proc.job.nest.k_alive	OK	1	-	-
+proc.job.nest.term_j3	OK	1	-	-
+proc.job.nest.k_code	OK	1	-	code=0x38
+proc.job.iocp.create	OK	1	-	-
+proc.job.iocp.port	OK	1	-	-
+proc.job.iocp.assign	OK	1	-	-
+proc.job.iocp.exit	OK	1	-	code=0x7
+proc.job.iocp.msgs	OK	3	-	6:P0,7:P0,4:-
+proc.job.iocp_status.create	OK	1	-	-
+proc.job.iocp_status.port	OK	1	-	-
+proc.job.iocp_status.assign	OK	1	-	-
+proc.job.iocp_status.exit	OK	1	-	code=0xc0000005
+proc.job.iocp_status.msgs	OK	3	-	6:P0,8:P0,4:-
+proc.pipe.byte.create	OK	1	-	-
+proc.pipe.byte.open	OK	1	-	-
+proc.pipe.byte.connect	OK	0	535	n=0
+proc.pipe.byte.w1	OK	1	-	n=3
+proc.pipe.byte.w2	OK	1	-	n=4
+proc.pipe.byte.peek	OK	1	-	rd=0 av=7 left=0
+proc.pipe.byte.r5	OK	1	-	n=5 d=abcde
+proc.pipe.byte.r5b	OK	1	-	n=2 d=fg
+proc.pipe.byte.info_srv	OK	1	-	flags=1 out=4096 in=4096 max=1
+proc.pipe.byte.cli_msgmode	OK	0	87	-
+proc.pipe.msg.create	OK	1	-	-
+proc.pipe.msg.open	OK	1	-	-
+proc.pipe.msg.cli_msgmode	OK	1	-	-
+proc.pipe.msg.connect	OK	0	535	n=0
+proc.pipe.msg.w1	OK	1	-	n=3
+proc.pipe.msg.w2	OK	1	-	n=4
+proc.pipe.msg.w0	OK	1	-	n=0
+proc.pipe.msg.peek2	OK	1	-	rd=2 av=7 left=1
+proc.pipe.msg.peek	OK	1	-	rd=0 av=7 left=3
+proc.pipe.msg.r2	OK	0	234	n=2 d=ab
+proc.pipe.msg.peek_partial	OK	1	-	rd=0 av=5 left=1
+proc.pipe.msg.r_rest	OK	1	-	n=1 d=c
+proc.pipe.msg.r_next	OK	1	-	n=4 d=defg
+proc.pipe.msg.r_zero	OK	1	-	n=0
+proc.pipe.msg.peek_empty	OK	1	-	rd=0 av=0 left=0
+proc.pipe.msg.srv_w	OK	1	-	n=3
+proc.pipe.msg.cli_r1	OK	0	234	n=1 d=x
+proc.pipe.msg.cli_r_rest	OK	1	-	n=2 d=yz
+proc.pipe.msg.srv_bytemode	OK	1	-	-
+proc.pipe.msg.w3	OK	1	-	n=2
+proc.pipe.msg.w4	OK	1	-	n=2
+proc.pipe.msg.r_bytes	OK	1	-	n=4 d=abcd
+proc.pipe.msg.info_srv	OK	1	-	flags=5 out=4096 in=4096 max=1
+proc.pipe.msg.info_cli	OK	1	-	flags=4 out=4096 in=4096 max=1
+proc.pipe.disc.listen.peek	OK	0	230	-
+proc.pipe.disc.listen.read	OK	0	536	n=0
+proc.pipe.disc.listen.write	OK	0	536	n=0
+proc.pipe.disc.connect	OK	0	535	n=0
+proc.pipe.disc.cli_w	OK	1	-	n=5
+proc.pipe.disc.cli_closed.peek	OK	1	-	rd=0 av=5 left=5
+proc.pipe.disc.cli_closed.read	OK	1	-	n=5 d=hello
+proc.pipe.disc.cli_closed.read2	OK	0	109	n=0
+proc.pipe.disc.cli_closed.write	OK	0	232	n=0
+proc.pipe.disc.cli_closed.peek2	OK	0	109	-
+proc.pipe.disc.disconnect	OK	1	-	-
+proc.pipe.disc.disconnect2	OK	0	233	-
+proc.pipe.disc.after.read	OK	0	233	n=0
+proc.pipe.disc.after.write	OK	0	233	n=0
+proc.pipe.disc.after.peek	OK	0	230	-
+proc.pipe.ovc.pending	OK	0	997	-
+proc.pipe.ovc.cancel	OK	1	-	-
+proc.pipe.ovc.result	OK	0	995	-
+proc.pipe.ovc.cancel_none	OK	0	1168	-
+proc.pipe.ovc.pending2	OK	0	997	-
+proc.pipe.ovc.client	OK	1	-	-
+proc.pipe.ovc.complete	OK	1	-	-
+proc.pipe.disc.srv_w_unread	OK	1	-	n=2
+proc.pipe.disc.srv_disconnect	OK	1	-	-
+proc.pipe.disc.cli_after.read	OK	0	233	n=0
+proc.pipe.disc.cli_after.write	OK	0	233	n=0
+proc.pipe.disc.cli_after.peek	OK	0	233	-
+proc.pipe.disc.cli_handle	OK	0	233	-
+proc.pipe.nowait.connect_listening	OK	0	536	n=0
+proc.pipe.nowait.connect_connected	OK	0	535	n=0
+proc.pipe.nowait.read_empty	OK	0	232	n=0
+proc.pipe.nowait.connect_closing	OK	0	232	n=0
+proc.pipe.nowait.read_closed	OK	0	109	n=0
+proc.pipe.nowait.disconnect	OK	1	-	-
+proc.pipe.nowait.connect_after_disc	OK	0	536	n=0
+proc.pipe.nowait.connect_again	OK	0	536	n=0
+proc.pipe.wait.listening	OK	1	-	-
+proc.pipe.busy.connect	OK	0	535	n=0
+proc.pipe.busy.open2	OK	0	231	-
+proc.pipe.busy.instance2	OK	0	231	-
+proc.pipe.wait.busy_timeout	OK	0	121	-
+proc.pipe.wait.noent	OK	0	2	-
+proc.pipe.open_noent	OK	0	2	-
+proc.pipe.inst.first	OK	1	-	-
+proc.pipe.inst.first_flag_exists	OK	0	5	-
+proc.pipe.inst.max_mismatch	OK	1	-	-
+proc.pipe.inst.second	OK	1	-	-
+proc.pipe.imp.default.open	OK	1	-	-
+proc.pipe.imp.default.before_read	OK	0	1368	-
+proc.pipe.imp.default.write	OK	1	-	n=2
+proc.pipe.imp.default.read	OK	1	-	n=2 d=id
+proc.pipe.imp.default.impersonate	OK	1	-	-
+proc.pipe.imp.default.level	OK	1	-	level=2
+proc.pipe.imp.ident.open	OK	1	-	-
+proc.pipe.imp.ident.before_read	OK	1	-	-
+proc.pipe.imp.ident.write	OK	1	-	n=2
+proc.pipe.imp.ident.read	OK	1	-	n=2 d=id
+proc.pipe.imp.ident.impersonate	OK	1	-	-
+proc.pipe.imp.ident.level	OK	1	-	level=1
+proc.pipe.transact.spawn	OK	1	-	-
+proc.pipe.transact.srv_connect	OK	1	-	-
+proc.pipe.transact.srv_req1	OK	1	-	n=4 d=PING
+proc.pipe.transact.srv_rep1	OK	1	-	n=4
+proc.pipe.transact.srv_req2	OK	1	-	n=5 d=PING2
+proc.pipe.transact.srv_rep2	OK	1	-	n=9
+proc.pipe.transact.cli.open	OK	1	-	-
+proc.pipe.transact.cli.mode	OK	1	-	-
+proc.pipe.transact.cli.t1	OK	1	-	n=4 d=PONG
+proc.pipe.transact.cli.t2	OK	0	234	n=2 d=LO
+proc.pipe.transact.cli.t2rest	OK	1	-	n=7 d=NGREPLY
+proc.pipe.transact.cli.bytemode	OK	1	-	-
+proc.pipe.transact.cli.t3_bytemode	OK	0	230	n=0
+proc.pipe.transact.exit	OK	1	-	code=0x33
+proc.ipc.sec.create	OK	1	-	-
+proc.ipc.spawn	OK	1	-	-
+proc.ipc.sec.inherit	OK	1	-	in=1
+proc.ipc.sec.inherit.back	OK	1	-	-
+proc.ipc.sec.dup	OK	1	-	-
+proc.ipc.sec.dup.child	OK	1	-	in=1
+proc.ipc.sec.dup.back	OK	1	-	-
+proc.ipc.dup_into	OK	1	-	-
+proc.ipc.dup_into.src_closed	OK	0	6	-
+proc.ipc.dup_into.child	OK	1	-	prev=ok
+proc.ipc.dup_from.mksem	OK	1	-	-
+proc.ipc.dup_from	OK	1	-	-
+proc.ipc.dup_from.release	OK	1	-	prev=5
+proc.ipc.dup_from.child_src	OK	0	6	-
+proc.ipc.child.exit	OK	1	-	code=0x51
+proc.ipc.exit.spawn	OK	1	-	-
+proc.ipc.exit.ids	OK	1	-	-
+proc.ipc.exit.running	OK	1	-	code=0x103
+proc.ipc.exit.terminate	OK	1	-	-
+proc.ipc.exit.wait	OK	1	-	-
+proc.ipc.exit.code	OK	1	-	code=0x2a
+proc.ipc.exit.thread_code	OK	1	-	code=0x2a
+proc.ipc.exit.terminate_dead	OK	0	5	-
+proc.ipc.exit.code_after	OK	1	-	code=0x2a
+proc.ipc.exit.exitprocess	OK	1	-	code=0x12345678
+proc.ipc.exit.av	OK	1	-	code=0xc0000005
+proc.ipc.exit.exit7	OK	1	-	code=0x7
+proc.ipc.ids_mod4	OK	1	-	bad=0
+proc.cleanup.stray	OK	1	-	n=0

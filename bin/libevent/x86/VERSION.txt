@@ -1,0 +1,23 @@
+libevent release-2.1.12-stable (5df3037d10556bfcb675bc73e516978b75fc7bc7), CMake Release, MSVC /MT, -A Win32, static event_core + event_extra (win32 select, IOCP, Win32 threads, evdns, evhttp), no OpenSSL, no zlib
+
+Dump of file out\bin\libevent\x86\libevent_regress.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    WS2_32.dll
+    IPHLPAPI.DLL
+    KERNEL32.dll
+    SHELL32.dll
+    ADVAPI32.dll
+
+  Summary
+
+        E000 .data
+        1000 .fptable
+       20000 .rdata
+        E000 .reloc
+        1000 .rsrc
+       9E000 .text
+

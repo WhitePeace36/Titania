@@ -1,0 +1,8 @@
+q1440.ldap_c.name_during_a_bind.answered
+q1440.ldap_c.name_during_a_bind.answered.AUTO_RECONNECT_on
+q1440.ldap_c.name_during_a_bind.connection_ends
+q1440.ldap_c.name_during_a_bind.connection_ends.AUTO_RECONNECT_off
+q1440.ldap_c.name_during_a_bind.connection_ends.AUTO_RECONNECT_on
+q1440.ldap_c.notice.closes.then_bind
+q1440.ldap_c.notice.closes.then_compare
+q1440.ldap_c.notice.closes.then_StartTLS

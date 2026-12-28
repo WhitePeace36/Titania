@@ -1,0 +1,197 @@
+#oracle v2 suite=q1440dw ptr=8 groups=3
+q1440.names.CreateTextFormat.family.0	OK	0x00000000	-	length=0 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.1	OK	0x00000000	-	length=1 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.31	OK	0x00000000	-	length=31 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.32	OK	0x00000000	-	length=32 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.33	OK	0x00000000	-	length=33 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.84	OK	0x00000000	-	length=84 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.85	OK	0x00000000	-	length=85 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.86	OK	0x00000000	-	length=86 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.255	OK	0x00000000	-	length=255 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.32766	OK	0x00000000	-	length=32766 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.32767	OK	0x00000000	-	length=32767 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.32768	OK	0x00000000	-	length=32768 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.65535	OK	0x00000000	-	length=65535 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.65536	OK	0x00000000	-	length=65536 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.1048575	OK	0x00000000	-	length=1048575 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.1048576	OK	0x00000000	-	length=1048576 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.1048577	OK	0x00000000	-	length=1048577 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.2097152	OK	0x00000000	-	length=2097152 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.family.16777216	OK	0x00000000	-	length=16777216 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.locale.0	OK	0x00000000	-	length=0 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.locale.1	OK	0x00000000	-	length=1 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.CreateTextFormat.locale.31	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.32	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.33	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.84	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.85	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.86	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.255	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.32766	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.32767	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.32768	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.65535	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.65536	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.1048575	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.1048576	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.1048577	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.2097152	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.CreateTextFormat.locale.16777216	OK	0x80070057	-	length=99 read back=00000000 same=0; layout GetMetrics=FFFFFFFF width>0=0
+q1440.names.SetFontFamilyName.0	OK	0x00000000	-	length=0 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.1	OK	0x00000000	-	length=1 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.31	OK	0x00000000	-	length=31 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.32	OK	0x00000000	-	length=32 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.33	OK	0x00000000	-	length=33 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.84	OK	0x00000000	-	length=84 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.85	OK	0x00000000	-	length=85 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.86	OK	0x00000000	-	length=86 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.255	OK	0x00000000	-	length=255 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.32766	OK	0x00000000	-	length=32766 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.32767	OK	0x00000000	-	length=32767 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.32768	OK	0x00000000	-	length=32768 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.65535	OK	0x00000000	-	length=65535 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.65536	OK	0x00000000	-	length=65536 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.1048575	OK	0x00000000	-	length=1048575 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.1048576	OK	0x00000000	-	length=1048576 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.1048577	OK	0x00000000	-	length=1048577 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.2097152	OK	0x00000000	-	length=2097152 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetFontFamilyName.16777216	OK	0x00000000	-	length=16777216 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.0	OK	0x00000000	-	length=0 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.1	OK	0x00000000	-	length=1 read back=00000000 same=1; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.31	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.32	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.33	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.84	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.85	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.86	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.255	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.32766	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.32767	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.32768	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.65535	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.65536	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.1048575	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.1048576	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.1048577	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.2097152	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.SetLocaleName.16777216	OK	0x80070057	-	length=5 read back=00000000 same=0; layout GetMetrics=00000000 width>0=1
+q1440.names.end	INFO	-	-	starts=1
+q1440.callback.inline.GetMetrics.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=2; result -: width 1540 height 300 lines 1; asked again 00000000 -: width 1540 height 300 lines 1
+q1440.callback.inline.GetMetrics.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=2; result from before: width 1540 height 300 lines 1; asked again 00000000 from before: width 1540 height 300 lines 1
+q1440.callback.inline.GetMetrics.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=2; result from after: width 517 height 852 lines 4; asked again 00000000 from after: width 517 height 852 lines 4
+q1440.callback.inline.GetMetrics.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=2; result same either way: width 1540 height 300 lines 1; asked again 00000000 same either way: width 1540 height 300 lines 1
+q1440.callback.inline.GetMetrics.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=2; result same either way: width 1540 height 300 lines 1; asked again 00000000 same either way: width 1540 height 300 lines 1
+q1440.callback.inline.GetMetrics.GetMetrics.SetInlineObject_NULL	OK	0x00000000	-	nested=00000000 calls=2; result from before: width 1540 height 300 lines 1; asked again 00000000 from before: width 1540 height 300 lines 1
+q1440.callback.inline.GetMetrics.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=2; result same either way: width 1540 height 300 lines 1; asked again 00000000 same either way: width 1540 height 300 lines 1
+q1440.callback.inline.GetOverhangMetrics.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=3; result -: -6 30 -3467 -1670; asked again 00000000 -: -6 30 -3467 -1670
+q1440.callback.inline.GetOverhangMetrics.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=3; result from before: -6 30 -3467 -1670; asked again 00000000 from before: -6 30 -3467 -1670
+q1440.callback.inline.GetOverhangMetrics.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=3; result neither: 30 -36 -4538 -1150; asked again 00000000 neither: 30 -36 -4538 -1150
+q1440.callback.inline.GetOverhangMetrics.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=3; result same either way: -6 30 -3467 -1670; asked again 00000000 same either way: -6 30 -3467 -1670
+q1440.callback.inline.GetOverhangMetrics.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=3; result same either way: -6 30 -3467 -1670; asked again 00000000 same either way: -6 30 -3467 -1670
+q1440.callback.inline.GetOverhangMetrics.GetMetrics.SetInlineObject_NULL	OK	0x00000000	-	nested=00000000 calls=3; result from before: -6 30 -3467 -1670; asked again 00000000 from before: -6 30 -3467 -1670
+q1440.callback.inline.GetOverhangMetrics.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=3; result same either way: -6 30 -3467 -1670; asked again 00000000 same either way: -6 30 -3467 -1670
+q1440.callback.inline.HitTestPoint.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=2; result -: pos 5 left 391 top 0 width 250 height 300; asked again 00000000 -: pos 5 left 391 top 0 width 250 height 300
+q1440.callback.inline.HitTestPoint.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=2; result from before: pos 5 left 391 top 0 width 250 height 300; asked again 00000000 from before: pos 5 left 391 top 0 width 250 height 300
+q1440.callback.inline.HitTestPoint.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=2; result from after: pos 4 left 347 top 0 width 44 height 184; asked again 00000000 from after: pos 4 left 347 top 0 width 44 height 184
+q1440.callback.inline.HitTestPoint.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=2; result same either way: pos 5 left 391 top 0 width 250 height 300; asked again 00000000 same either way: pos 5 left 391 top 0 width 250 height 300
+q1440.callback.inline.HitTestPoint.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=2; result same either way: pos 5 left 391 top 0 width 250 height 300; asked again 00000000 same either way: pos 5 left 391 top 0 width 250 height 300
+q1440.callback.inline.HitTestPoint.GetMetrics.SetInlineObject_NULL	OK	0x00000000	-	nested=00000000 calls=2; result from before: pos 5 left 391 top 0 width 250 height 300; asked again 00000000 from before: pos 5 left 391 top 0 width 250 height 300
+q1440.callback.inline.HitTestPoint.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=2; result same either way: pos 5 left 391 top 0 width 250 height 300; asked again 00000000 same either way: pos 5 left 391 top 0 width 250 height 300
+q1440.callback.inline.HitTestTextPosition.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=2; result -: x 775 y 50 left 775 top 50 width 89 height 184; asked again 00000000 -: x 775 y 50 left 775 top 50 width 89 height 184
+q1440.callback.inline.HitTestTextPosition.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=2; result from before: x 775 y 50 left 775 top 50 width 89 height 184; asked again 00000000 from before: x 775 y 50 left 775 top 50 width 89 height 184
+q1440.callback.inline.HitTestTextPosition.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=2; result from after: x 383 y 234 left 383 top 234 width 89 height 184; asked again 00000000 from after: x 383 y 234 left 383 top 234 width 89 height 184
+q1440.callback.inline.HitTestTextPosition.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=2; result same either way: x 775 y 50 left 775 top 50 width 89 height 184; asked again 00000000 same either way: x 775 y 50 left 775 top 50 width 89 height 184
+q1440.callback.inline.HitTestTextPosition.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=2; result same either way: x 775 y 50 left 775 top 50 width 89 height 184; asked again 00000000 same either way: x 775 y 50 left 775 top 50 width 89 height 184
+q1440.callback.inline.HitTestTextPosition.GetMetrics.SetInlineObject_NULL	OK	0x00000000	-	nested=00000000 calls=2; result from before: x 775 y 50 left 775 top 50 width 89 height 184; asked again 00000000 from before: x 775 y 50 left 775 top 50 width 89 height 184
+q1440.callback.inline.HitTestTextPosition.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=2; result same either way: x 775 y 50 left 775 top 50 width 89 height 184; asked again 00000000 same either way: x 775 y 50 left 775 top 50 width 89 height 184
+q1440.callback.inline.HitTestTextRange.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=2; result -: n 3 left 0 width 391 height 300; asked again 00000000 -: n 3 left 0 width 391 height 300
+q1440.callback.inline.HitTestTextRange.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=2; result from before: n 3 left 0 width 391 height 300; asked again 00000000 from before: n 3 left 0 width 391 height 300
+q1440.callback.inline.HitTestTextRange.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=2; result from after: n 5 left 0 width 391 height 184; asked again 00000000 from after: n 5 left 0 width 391 height 184
+q1440.callback.inline.HitTestTextRange.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 3 left 0 width 391 height 300; asked again 00000000 same either way: n 3 left 0 width 391 height 300
+q1440.callback.inline.HitTestTextRange.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 3 left 0 width 391 height 300; asked again 00000000 same either way: n 3 left 0 width 391 height 300
+q1440.callback.inline.HitTestTextRange.GetMetrics.SetInlineObject_NULL	OK	0x00000000	-	nested=00000000 calls=2; result from before: n 3 left 0 width 391 height 300; asked again 00000000 from before: n 3 left 0 width 391 height 300
+q1440.callback.inline.HitTestTextRange.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 3 left 0 width 391 height 300; asked again 00000000 same either way: n 3 left 0 width 391 height 300
+q1440.callback.inline.GetLineMetrics.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=2; result -: n 1 height 300 baseline 200; asked again 00000000 -: n 1 height 300 baseline 200
+q1440.callback.inline.GetLineMetrics.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=2; result from before: n 1 height 300 baseline 200; asked again 00000000 from before: n 1 height 300 baseline 200
+q1440.callback.inline.GetLineMetrics.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=2; result from after: n 4 height 184 baseline 150; asked again 00000000 from after: n 4 height 184 baseline 150
+q1440.callback.inline.GetLineMetrics.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 1 height 300 baseline 200; asked again 00000000 same either way: n 1 height 300 baseline 200
+q1440.callback.inline.GetLineMetrics.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 1 height 300 baseline 200; asked again 00000000 same either way: n 1 height 300 baseline 200
+q1440.callback.inline.GetLineMetrics.GetMetrics.SetInlineObject_NULL	OK	0x00000000	-	nested=00000000 calls=2; result from before: n 1 height 300 baseline 200; asked again 00000000 from before: n 1 height 300 baseline 200
+q1440.callback.inline.GetLineMetrics.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 1 height 300 baseline 200; asked again 00000000 same either way: n 1 height 300 baseline 200
+q1440.callback.inline.GetClusterMetrics.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=2; result -: n 19 sum 1539; asked again 00000000 -: n 19 sum 1539
+q1440.callback.inline.GetClusterMetrics.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=2; result from before: n 19 sum 1539; asked again 00000000 from before: n 19 sum 1539
+q1440.callback.inline.GetClusterMetrics.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 19 sum 1539; asked again 00000000 same either way: n 19 sum 1539
+q1440.callback.inline.GetClusterMetrics.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 19 sum 1539; asked again 00000000 same either way: n 19 sum 1539
+q1440.callback.inline.GetClusterMetrics.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 19 sum 1539; asked again 00000000 same either way: n 19 sum 1539
+q1440.callback.inline.GetClusterMetrics.GetMetrics.SetInlineObject_NULL	OK	0x00000000	-	nested=00000000 calls=2; result from before: n 19 sum 1539; asked again 00000000 from before: n 19 sum 1539
+q1440.callback.inline.GetClusterMetrics.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=2; result same either way: n 19 sum 1539; asked again 00000000 same either way: n 19 sum 1539
+q1440.callback.inline.DetermineMinWidth.GetMetrics.does_nothing	OK	0x00000000	-	nested=00000000 calls=2; result -: 472; asked again 00000000 -: 472
+q1440.callback.inline.DetermineMinWidth.GetMetrics.SetFontSize_40	OK	0x00000000	-	nested=00000000 calls=2; result from before: 472; asked again 00000000 from before: 472
+q1440.callback.inline.DetermineMinWidth.GetMetrics.SetMaxWidth_60	OK	0x00000000	-	nested=00000000 calls=2; result same either way: 472; asked again 00000000 same either way: 472
+q1440.callback.inline.DetermineMinWidth.GetMetrics.GetMetrics	OK	0x00000000	-	nested=00000000 calls=2; result same either way: 472; asked again 00000000 same either way: 472
+q1440.callback.inline.DetermineMinWidth.GetMetrics.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000 calls=2; result same either way: 472; asked again 00000000 same either way: 472
+q1440.callback.inline.DetermineMinWidth.GetMetrics.SetInlineObject_NULL	OK	0x00000000	-	nested=00000000 calls=2; result from before: 472; asked again 00000000 from before: 472
+q1440.callback.inline.DetermineMinWidth.GetMetrics.HitTestPoint	OK	0x00000000	-	nested=00000000 calls=2; result same either way: 472; asked again 00000000 same either way: 472
+q1440.callback.inline.DetermineMinWidth.GetMetrics.HitTestPoint	CRASH:C0000005	-	-	-
+q1440.callback.end	CRASH:C0000005	-	-	no case started
+q1440.effect.SetDrawingEffect.AddRef.does_nothing	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.SetDrawingEffect.AddRef.SetFontSize_40	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=3446 height=460 lines=1 size at 3=400 effect at 3=given max width=5000
+q1440.effect.SetDrawingEffect.AddRef.SetMaxWidth_60	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=543 height=552 lines=3 size at 3=160 effect at 3=given max width=600
+q1440.effect.SetDrawingEffect.AddRef.GetMetrics	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.SetDrawingEffect.AddRef.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.SetDrawingEffect.AddRef.SetDrawingEffect_elsewhere	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.SetDrawingEffect.AddRef.HitTestPoint	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.SetDrawingEffect.AddRef.SetFontFamilyName	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1540 height=198 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.SetDrawingEffect_NULL.Release.does_nothing	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=none max width=5000
+q1440.effect.SetDrawingEffect_NULL.Release.SetFontSize_40	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=none max width=5000
+q1440.effect.SetDrawingEffect_NULL.Release.SetMaxWidth_60	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=543 height=552 lines=3 size at 3=160 effect at 3=none max width=600
+q1440.effect.SetDrawingEffect_NULL.Release.GetMetrics	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=none max width=5000
+q1440.effect.SetDrawingEffect_NULL.Release.SetDrawingEffect_NULL	CRASH:C0000374	-	-	-
+q1440.effect.SetDrawingEffect_NULL.Release.SetDrawingEffect_elsewhere	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=none max width=5000
+q1440.effect.SetDrawingEffect_NULL.Release.SetDrawingEffect_elsewhere	CRASH:C0000005	-	-	-
+q1440.effect.SetDrawingEffect_NULL.Release.HitTestPoint	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=none max width=5000
+q1440.effect.SetDrawingEffect_NULL.Release.SetFontFamilyName	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=none max width=5000
+q1440.effect.SetDrawingEffect_NULL.Release.SetFontFamilyName	CRASH:C0000005	-	-	-
+q1440.effect.GetDrawingEffect.AddRef.does_nothing	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.GetDrawingEffect.AddRef.SetFontSize_40	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=3446 height=460 lines=1 size at 3=400 effect at 3=given max width=5000
+q1440.effect.GetDrawingEffect.AddRef.SetMaxWidth_60	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=543 height=552 lines=3 size at 3=160 effect at 3=given max width=600
+q1440.effect.GetDrawingEffect.AddRef.GetMetrics	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.GetDrawingEffect.AddRef.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=none max width=5000
+q1440.effect.GetDrawingEffect.AddRef.SetDrawingEffect_elsewhere	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.GetDrawingEffect.AddRef.HitTestPoint	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.GetDrawingEffect.AddRef.SetFontFamilyName	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1540 height=198 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.SetDrawingEffect_other.Release.does_nothing	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=other max width=5000
+q1440.effect.SetDrawingEffect_other.Release.SetFontSize_40	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=2593 height=460 lines=1 size at 3=160 effect at 3=other max width=5000
+q1440.effect.SetDrawingEffect_other.Release.SetMaxWidth_60	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=543 height=552 lines=3 size at 3=160 effect at 3=other max width=600
+q1440.effect.SetDrawingEffect_other.Release.GetMetrics	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=other max width=5000
+q1440.effect.SetDrawingEffect_other.Release.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=none max width=5000
+q1440.effect.SetDrawingEffect_other.Release.SetDrawingEffect_elsewhere	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=other max width=5000
+q1440.effect.SetDrawingEffect_other.Release.HitTestPoint	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1379 height=184 lines=1 size at 3=160 effect at 3=other max width=5000
+q1440.effect.SetDrawingEffect_other.Release.SetFontFamilyName	TIMEOUT	-	-	-
+q1440.effect.SetFontSize_part_of_the_range.AddRef.does_nothing	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1412 height=230 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.SetFontSize_part_of_the_range.AddRef.SetFontSize_40	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=3280 height=460 lines=1 size at 3=400 effect at 3=given max width=5000
+q1440.effect.SetFontSize_part_of_the_range.AddRef.SetMaxWidth_60	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=565 height=644 lines=3 size at 3=160 effect at 3=given max width=600
+q1440.effect.SetFontSize_part_of_the_range.AddRef.GetMetrics	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1412 height=230 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.SetFontSize_part_of_the_range.AddRef.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1412 height=230 lines=1 size at 3=160 effect at 3=none max width=5000
+q1440.effect.SetFontSize_part_of_the_range.AddRef.SetDrawingEffect_elsewhere	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=0 height=0 lines=0 size at 3=160 effect at 3=given max width=0
+q1440.effect.SetFontSize_part_of_the_range.AddRef.HitTestPoint	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1412 height=230 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.SetFontSize_part_of_the_range.AddRef.SetFontFamilyName	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=0 height=0 lines=0 size at 3=160 effect at 3=given max width=0
+q1440.effect.GetMetrics.AddRef.does_nothing	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1387 height=195 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.GetMetrics.AddRef.SetFontSize_40	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=2926 height=460 lines=1 size at 3=400 effect at 3=given max width=5000
+q1440.effect.GetMetrics.AddRef.SetMaxWidth_60	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=548 height=575 lines=3 size at 3=160 effect at 3=given max width=5000
+q1440.effect.GetMetrics.AddRef.GetMetrics	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1387 height=195 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.GetMetrics.AddRef.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1387 height=195 lines=1 size at 3=160 effect at 3=none max width=5000
+q1440.effect.GetMetrics.AddRef.SetDrawingEffect_elsewhere	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1387 height=195 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.GetMetrics.AddRef.HitTestPoint	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1387 height=195 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.GetMetrics.AddRef.SetFontFamilyName	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1515 height=201 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.GetMetrics.Release.does_nothing	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1387 height=195 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.GetMetrics.Release.SetFontSize_40	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=2926 height=460 lines=1 size at 3=400 effect at 3=given max width=5000
+q1440.effect.GetMetrics.Release.SetMaxWidth_60	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=548 height=575 lines=3 size at 3=160 effect at 3=given max width=5000
+q1440.effect.GetMetrics.Release.GetMetrics	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1387 height=195 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.GetMetrics.Release.SetDrawingEffect_NULL	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1387 height=195 lines=1 size at 3=160 effect at 3=none max width=5000
+q1440.effect.GetMetrics.Release.SetDrawingEffect_elsewhere	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1387 height=195 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.GetMetrics.Release.HitTestPoint	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1387 height=195 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.GetMetrics.Release.SetFontFamilyName	OK	0x00000000	-	nested=00000000; afterwards GetMetrics=00000000 width=1515 height=201 lines=1 size at 3=160 effect at 3=given max width=5000
+q1440.effect.layout_Release.Release.does_nothing	OK	0x00000000	-	nested=00000000
+q1440.effect.layout_Release.Release.GetMetrics	OK	0x00000000	-	nested=00000000
+q1440.effect.end	INFO	-	-	starts=5

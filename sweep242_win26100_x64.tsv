@@ -1,0 +1,343 @@
+#oracle v2 suite=q1440ws3 ptr=8 groups=7
+q1440.ids.binding_properties	INFO	-	-	REQUIRE_SSL_CLIENT_CERT=1 REQUIRE_SERVER_AUTH=3 ALLOW_ANONYMOUS_CLIENTS=4 HTTP_HEADER_AUTH_SCHEME=6 TARGET=7 BASIC_REALM=8 CERT_FAILURES_TO_IGNORE=20 DISALLOWED_SECURE_PROTOCOLS=22
+q1440.ids.others	INFO	-	-	scheme_NONE=0 BASIC=0 DIGEST=0 NTLM=0 NEGOTIATE=0 target_SERVICE=0 PROXY=0 extended_protection_policy=10 scenario=11 identities=12 subject_name_credential=1 thumbprint=2 custom=3 error_property_string_count=0
+q1440.ids.end	INFO	-	-	starts=1
+q1440.ask_tcp.S_OK_and_TRUE	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsOpenServiceProxy=00000000 WsCall=00000000 out=0 WsCall=00000000 out=0 asked=2 method=2 order:asked method asked method WsCloseServiceProxy=00000000 WsCloseServiceHost=00000000 
+q1440.ask_tcp.S_OK_and_FALSE	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsOpenServiceProxy=00000000 WsCall=803D0013 WsCall=803D0013 asked=2 method=0 order:asked asked WsCloseServiceProxy=00000000 WsCloseServiceHost=00000000 
+q1440.ask_tcp.E_FAIL	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsOpenServiceProxy=00000000 WsCall=803D0013 WsCall=803D0013 asked=2 method=0 order:asked asked WsCloseServiceProxy=00000000 WsCloseServiceHost=00000000 
+q1440.ask_tcp.no_callback	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsOpenServiceProxy=00000000 WsCall=00000000 out=0 WsCall=00000000 out=0 asked=0 method=2 order:method method WsCloseServiceProxy=00000000 WsCloseServiceHost=00000000 
+q1440.ask_tcp.E_FAIL_and_TRUE	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsOpenServiceProxy=00000000 WsCall=803D0013 WsCall=803D0013 asked=2 method=0 order:asked asked WsCloseServiceProxy=00000000 WsCloseServiceHost=00000000 
+q1440.ask_tcp.S_FALSE_and_FALSE	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsOpenServiceProxy=00000000 WsCall=803D0013 WsCall=803D0013 asked=2 method=0 order:asked asked WsCloseServiceProxy=00000000 WsCloseServiceHost=00000000 
+q1440.ask_tcp.S_OK_untouched	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 WsOpenServiceProxy=00000000 WsCall=803D0013 WsCall=803D0013 asked=2 method=0 order:asked asked WsCloseServiceProxy=00000000 WsCloseServiceHost=00000000 
+q1440.ask_tcp.end	INFO	-	-	starts=8
+q1440.raw_http.S_OK_and_TRUE	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 head_sent:asked=0 answer(stays_open)=[HTTP/1.1 200 OK|Content-Length: 133|Content-Type: text/xml; charset=utf-8|Server: Microsoft-HTTPAPI/2.0|Date: DATE||<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><resp xmlns="urn:q"><val>0</val></resp></s:Body></s:Envelope>] asked=1 method=1 answer_to_a_second_request(stays_open)=[HTTP/1.1 200 OK|Content-Length: 133|Content-Type: text/xml; charset=utf-8|Server: Microsoft-HTTPAPI/2.0|Date: DATE||<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><resp xmlns="ur...] asked=2 method=2 order:asked method asked method WsCloseServiceHost=WAITS 
+q1440.raw_http.S_OK_and_FALSE	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 head_sent:asked=0 answer(stays_open)=[HTTP/1.1 500 Internal Server Error|Content-Length: 258|Content-Type: text/xml; charset=utf-8|Server: Microsoft-HTTPAPI/2.0|Date: DATE||<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>s:Server</faultcode><faultstring xml:lang="en-US">The server was unable to process the request due to an internal error.</faultstring></s:Fault></s:Body></s:Envelope>] asked=1 method=0 answer_to_a_second_request(stays_open)=[HTTP/1.1 500 Internal Server Error|Content-Length: 258|Content-Type: text/xml; charset=utf-8|Server: Microsoft-HTTPAPI/2.0|Date: DATE||<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:B...] asked=2 method=0 order:asked asked WsCloseServiceHost=WAITS 
+q1440.raw_http.E_FAIL	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 head_sent:asked=0 answer(stays_open)=[HTTP/1.1 500 Internal Server Error|Content-Length: 258|Content-Type: text/xml; charset=utf-8|Server: Microsoft-HTTPAPI/2.0|Date: DATE||<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>s:Server</faultcode><faultstring xml:lang="en-US">The server was unable to process the request due to an internal error.</faultstring></s:Fault></s:Body></s:Envelope>] asked=1 method=0 answer_to_a_second_request(stays_open)=[HTTP/1.1 500 Internal Server Error|Content-Length: 258|Content-Type: text/xml; charset=utf-8|Server: Microsoft-HTTPAPI/2.0|Date: DATE||<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:B...] asked=2 method=0 order:asked asked WsCloseServiceHost=WAITS 
+q1440.raw_http.no_callback	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 head_sent:asked=0 answer(stays_open)=[HTTP/1.1 200 OK|Content-Length: 133|Content-Type: text/xml; charset=utf-8|Server: Microsoft-HTTPAPI/2.0|Date: DATE||<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><resp xmlns="urn:q"><val>0</val></resp></s:Body></s:Envelope>] asked=0 method=1 answer_to_a_second_request(stays_open)=[HTTP/1.1 200 OK|Content-Length: 133|Content-Type: text/xml; charset=utf-8|Server: Microsoft-HTTPAPI/2.0|Date: DATE||<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><resp xmlns="ur...] asked=0 method=2 order:method method WsCloseServiceHost=WAITS 
+q1440.raw_http.end	INFO	-	-	starts=5
+q1440.raw_tcp.S_OK_and_TRUE	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 all_but_10_bytes_sent:asked=0 answer(stays_open)=[\0b\06G\00V\02\0b\01a\06\0b\01s\04V\08D\0a\1e\00\82\99\07urn:q:aD\12\ad(ID)\01V\0e@\04resp\08\05urn:q@\03val\81\01\01\01] asked=1 method=1 order:asked method WsCloseServiceHost=00000000 
+q1440.raw_tcp.S_OK_and_FALSE	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 all_but_10_bytes_sent:asked=0 answer(stays_open)=[\0b\06\f1\01\00V\02\0b\01a\06\0b\01s\04V\08D\0a\1e\00\82\99Nhttp://schemas.microsoft.com/net/2007/09/windowswebservices/servicemodel/faultD\12\ad(ID)\01V\0eV\86\01V\8e\01V\9a\01\99\0as:Receiver\01V\90\01V\92\01\05\03xml\04lang\98\05en-US\99FThe server was unable to process the request due to an internal error.\01\01\01\01] asked=1 method=0 order:asked WsCloseServiceHost=00000000 
+q1440.raw_tcp.E_FAIL	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 all_but_10_bytes_sent:asked=0 answer(stays_open)=[\0b\06\f1\01\00V\02\0b\01a\06\0b\01s\04V\08D\0a\1e\00\82\99Nhttp://schemas.microsoft.com/net/2007/09/windowswebservices/servicemodel/faultD\12\ad(ID)\01V\0eV\86\01V\8e\01V\9a\01\99\0as:Receiver\01V\90\01V\92\01\05\03xml\04lang\98\05en-US\99FThe server was unable to process the request due to an internal error.\01\01\01\01] asked=1 method=0 order:asked WsCloseServiceHost=00000000 
+q1440.raw_tcp.no_callback	OK	0x00000000	-	WsCreateServiceHost=00000000 WsOpenServiceHost=00000000 all_but_10_bytes_sent:asked=0 answer(stays_open)=[\0b\06G\00V\02\0b\01a\06\0b\01s\04V\08D\0a\1e\00\82\99\07urn:q:aD\12\ad(ID)\01V\0e@\04resp\08\05urn:q@\03val\81\01\01\01] asked=0 method=1 order:method WsCloseServiceHost=00000000 
+q1440.raw_tcp.end	INFO	-	-	starts=5
+q1440.scheme.client.target_not_given.scheme_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_not_given.scheme_1	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 request1 
+q1440.scheme.client.target_not_given.scheme_2	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 service:Basic dXNlcjE6aHVudGVyMg== 
+q1440.scheme.client.target_not_given.scheme_4	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 request1 
+q1440.scheme.client.target_not_given.scheme_6	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=803D000A the_server:connections=0 request1 
+q1440.scheme.client.target_not_given.scheme_8	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 service:NTLM TlRMTVNTUAABAAAAl4II4gAAAAAAAAAAAA 
+q1440.scheme.client.target_not_given.scheme_16	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 request1 service:Negotiate TlRMTVNTUAABAAAAl4II4gAAAAAAA 
+q1440.scheme.client.target_not_given.scheme_24	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=803D000A the_server:connections=1 request1 
+q1440.scheme.client.target_not_given.scheme_25	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 request2 
+q1440.scheme.client.target_not_given.scheme_31	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 request2 
+q1440.scheme.client.target_not_given.scheme_32	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 
+q1440.scheme.client.target_not_given.scheme_34	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_not_given.scheme_64	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_1(service).scheme_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_1(service).scheme_1	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 
+q1440.scheme.client.target_1(service).scheme_2	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 service:Basic dXNlcjE6aHVudGVyMg== 
+q1440.scheme.client.target_1(service).scheme_4	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 request1 
+q1440.scheme.client.target_1(service).scheme_6	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=803D000A the_server:connections=0 request1 
+q1440.scheme.client.target_1(service).scheme_8	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 service:NTLM TlRMTVNTUAABAAAAl4II4gAAAAAAAAAAAA 
+q1440.scheme.client.target_1(service).scheme_16	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 request1 service:Negotiate TlRMTVNTUAABAAAAl4II4gAAAAAAA 
+q1440.scheme.client.target_1(service).scheme_24	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=803D000A the_server:connections=1 request1 
+q1440.scheme.client.target_1(service).scheme_25	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 request2 
+q1440.scheme.client.target_1(service).scheme_31	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 request2 
+q1440.scheme.client.target_1(service).scheme_32	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 
+q1440.scheme.client.target_1(service).scheme_34	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_1(service).scheme_64	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_2(proxy).scheme_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_2(proxy).scheme_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_2(proxy).scheme_2	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 
+q1440.scheme.client.target_2(proxy).scheme_4	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 
+q1440.scheme.client.target_2(proxy).scheme_6	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_2(proxy).scheme_8	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 
+q1440.scheme.client.target_2(proxy).scheme_16	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 
+q1440.scheme.client.target_2(proxy).scheme_24	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_2(proxy).scheme_25	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_2(proxy).scheme_31	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_2(proxy).scheme_32	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_2(proxy).scheme_34	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_2(proxy).scheme_64	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_3.scheme_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_3.scheme_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_3.scheme_2	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_3.scheme_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_3.scheme_6	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_3.scheme_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_3.scheme_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_3.scheme_24	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_3.scheme_25	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_3.scheme_31	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_3.scheme_32	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_3.scheme_34	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.target_3.scheme_64	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.two_bindings.target_1_scheme_2.target_2_scheme_2	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 service:Basic dXNlcjE6aHVudGVyMg== 
+q1440.scheme.client.two_bindings.target_1_scheme_16.target_2_scheme_16	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 request1 service:Negotiate TlRMTVNTUAABAAAAl4II4gAAAAAAA 
+q1440.scheme.client.two_bindings.target_1_scheme_2.target_2_scheme_16	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 request1 service:Basic dXNlcjE6aHVudGVyMg== 
+q1440.scheme.client.two_bindings.target_1_scheme_2.target_1_scheme_2	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.two_bindings.target_1_scheme_2.target_1_scheme_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.two_bindings.target_2_scheme_2.target_2_scheme_2	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.two_bindings.target_2_scheme_2.target_1_scheme_2	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 request1 service:Basic dXNlcjE6aHVudGVyMg== 
+q1440.scheme.client.two_bindings.target_1_scheme_1.target_2_scheme_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.client.two_bindings.target_1_scheme_2.target_0_scheme_2	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.scheme.listener.target_not_given.scheme_0	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_not_given.scheme_1	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_not_given.scheme_2	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 
+q1440.scheme.listener.target_not_given.scheme_4	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 
+q1440.scheme.listener.target_not_given.scheme_6	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 
+q1440.scheme.listener.target_not_given.scheme_8	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 
+q1440.scheme.listener.target_not_given.scheme_16	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 
+q1440.scheme.listener.target_not_given.scheme_24	OK	0x00000000	-	WsCreateListener=00000000 WsOpenListener=00000000 
+q1440.scheme.listener.target_not_given.scheme_25	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_not_given.scheme_31	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_not_given.scheme_32	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_not_given.scheme_34	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_not_given.scheme_64	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_1(service).scheme_0	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_1(service).scheme_1	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_1(service).scheme_2	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_1(service).scheme_4	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_1(service).scheme_6	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_1(service).scheme_8	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_1(service).scheme_16	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_1(service).scheme_24	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_1(service).scheme_25	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_1(service).scheme_31	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_1(service).scheme_32	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_1(service).scheme_34	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_1(service).scheme_64	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_2(proxy).scheme_0	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_2(proxy).scheme_1	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_2(proxy).scheme_2	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_2(proxy).scheme_4	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_2(proxy).scheme_6	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_2(proxy).scheme_8	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_2(proxy).scheme_16	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_2(proxy).scheme_24	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_2(proxy).scheme_25	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_2(proxy).scheme_31	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_2(proxy).scheme_32	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_2(proxy).scheme_34	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.listener.target_2(proxy).scheme_64	OK	0x00000000	-	WsCreateListener=80070057 
+q1440.scheme.end	INFO	-	-	starts=1
+q1440.cert.subject_name.CURRENT_USER	OK	0x00000000	-	WsCreateChannel=80070057 {The certificate subject name could not be encoded.} {The parameter is incorrect.} {The string contains an invalid X500 name attribute key, oid, value or delimiter.} the_server:connections=0 
+q1440.cert.subject_name.CN=.CURRENT_USER	OK	0x00000000	-	WsCreateChannel=00000000 level=3 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 tls request1 
+q1440.cert.subject_name.location_1	OK	0x00000000	-	WsCreateChannel=80070057 {The certificate subject name could not be encoded.} {The parameter is incorrect.} {The string contains an invalid X500 name attribute key, oid, value or delimiter.} the_server:connections=0 
+q1440.cert.subject_name.LOCAL_MACHINE	OK	0x00000000	-	WsCreateChannel=80070057 {The certificate subject name could not be encoded.} {The parameter is incorrect.} {The string contains an invalid X500 name attribute key, oid, value or delimiter.} the_server:connections=0 
+q1440.cert.subject_name.location_0	OK	0x00000000	-	WsCreateChannel=80070057 {The certificate subject name could not be encoded.} {The parameter is incorrect.} {The string contains an invalid X500 name attribute key, oid, value or delimiter.} the_server:connections=0 
+q1440.cert.subject_name.nobody	OK	0x00000000	-	WsCreateChannel=80070057 {The certificate subject name could not be encoded.} {The parameter is incorrect.} {The string contains an invalid X500 name attribute key, oid, value or delimiter.} the_server:connections=0 
+q1440.cert.subject_name.no_such_store	OK	0x00000000	-	WsCreateChannel=80070057 {The certificate subject name could not be encoded.} {The parameter is incorrect.} {The string contains an invalid X500 name attribute key, oid, value or delimiter.} the_server:connections=0 
+q1440.cert.thumbprint	OK	0x00000000	-	WsCreateChannel=00000000 level=3 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 tls request1 
+q1440.cert.thumbprint.wrong	OK	0x00000000	-	WsCreateChannel=00000000 level=3 WsOpenChannel=80092004 {There was an error when trying to find certificate '0123456789012345678901234567890123456789' in store 'MY' at store location 'CERT_SYSTEM_STORE_CURRENT_USER'.} {Cannot find object or property.} the_server:connections=0 
+q1440.cert.callback	OK	0x00000000	-	WsCreateChannel=00000000 level=3 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 tls request1 
+q1440.cert.callback.gives_NULL	OK	0x00000000	-	WsCreateChannel=00000000 level=3 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 tls request1 
+q1440.cert.type_0	OK	0x00000000	-	WsCreateChannel=80070057 {Invalid certificate credential specification in security binding.} the_server:connections=0 
+q1440.cert.end	INFO	-	-	starts=1
+q1440.prop.SSL.property_1.value_0	OK	0x00000000	-	WsCreateChannel=00000000 level=3 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 tls request1 
+q1440.prop.SSL.property_1.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_2.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_2.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_3.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_3.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_4.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_4.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_5.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_5.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_6.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_6.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_7.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_7.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_8.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_8.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_9.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_9.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_10.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_10.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_11.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_11.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_12.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_12.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_13.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_13.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_14.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_14.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_15.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_15.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_16.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_16.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_17.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_17.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_18.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_18.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_19.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_19.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_20.value_0	OK	0x00000000	-	WsCreateChannel=00000000 level=3 WsOpenChannel=00000000 WsSendMessage=800B0109 the_server:connections=1 tls_fails 
+q1440.prop.SSL.property_20.value_1	OK	0x00000000	-	WsCreateChannel=00000000 level=3 WsOpenChannel=00000000 WsSendMessage=800B0109 the_server:connections=1 tls_fails 
+q1440.prop.SSL.property_21.value_0	OK	0x00000000	-	WsCreateChannel=00000000 level=3 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 tls request1 
+q1440.prop.SSL.property_21.value_1	OK	0x00000000	-	WsCreateChannel=00000000 level=3 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 tls request1 
+q1440.prop.SSL.property_22.value_0	OK	0x00000000	-	WsCreateChannel=00000000 level=3 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 tls request1 
+q1440.prop.SSL.property_22.value_1	OK	0x00000000	-	WsCreateChannel=00000000 level=3 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 tls request1 
+q1440.prop.SSL.property_23.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.property_23.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_1.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_1.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_2.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_2.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_3.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_3.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_4.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_4.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_5.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_5.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_6.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_6.value_1	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=1 request1 
+q1440.prop.HEADER_AUTH.property_7.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_7.value_1	OK	0x00000000	-	WsCreateChannel=00000000 level=1 WsOpenChannel=00000000 WsSendMessage=00000000 WsReceiveMessage=00000000 the_server:connections=0 request1 service:Negotiate TlRMTVNTUAABAAAAl4II4gAAAAAAA 
+q1440.prop.HEADER_AUTH.property_8.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_8.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_9.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_9.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_10.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_10.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_11.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_11.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_12.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_12.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_13.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_13.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_14.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_14.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_15.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_15.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_16.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_16.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_17.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_17.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_18.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_18.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_19.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_19.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_20.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_20.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_21.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_21.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_22.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_22.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_23.value_0	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.HEADER_AUTH.property_23.value_1	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_2.value_0.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_2.value_1.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_2.value_2.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_3.value_0.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_3.value_1.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_3.value_2.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_4.value_0.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_4.value_1.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_4.value_2.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_5.value_0.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_5.value_1.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_5.value_2.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_6.value_0.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_6.value_1.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_6.value_2.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_7.value_0.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_7.value_1.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_7.value_2.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_8.value_0.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_8.value_1.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_8.value_2.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_9.value_0.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_9.value_1.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_9.value_2.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_10.value_0.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_10.value_1.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_10.value_2.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_11.value_0.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_11.value_1.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_11.value_2.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_12.value_0.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_12.value_1.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_12.value_2.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_13.value_0.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_13.value_1.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_13.value_2.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_2.value_0.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_2.value_1.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_2.value_2.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_3.value_0.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_3.value_1.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_3.value_2.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_4.value_0.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_4.value_1.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_4.value_2.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_5.value_0.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_5.value_1.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_5.value_2.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_6.value_0.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_6.value_1.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_6.value_2.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_7.value_0.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_7.value_1.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_7.value_2.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_8.value_0.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_8.value_1.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_8.value_2.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_9.value_0.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_9.value_1.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_9.value_2.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_10.value_0.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_10.value_1.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_10.value_2.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_11.value_0.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_11.value_1.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_11.value_2.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_12.value_0.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_12.value_1.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_12.value_2.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_13.value_0.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_13.value_1.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_13.value_2.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_2.value_0.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_2.value_1.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_2.value_2.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_3.value_0.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_3.value_1.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_3.value_2.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_4.value_0.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_4.value_1.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_4.value_2.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_5.value_0.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_5.value_1.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_5.value_2.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_6.value_0.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_6.value_1.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_6.value_2.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_7.value_0.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_7.value_1.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_7.value_2.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_8.value_0.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_8.value_1.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_8.value_2.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_9.value_0.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_9.value_1.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_9.value_2.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_10.value_0.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_10.value_1.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_10.value_2.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_11.value_0.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_11.value_1.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_11.value_2.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_12.value_0.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_12.value_1.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_12.value_2.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_13.value_0.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_13.value_1.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.SSL.security_property_13.value_2.size_16	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.no_binding.security_property_10.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.no_binding.security_property_10.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.no_binding.security_property_11.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.no_binding.security_property_11.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.no_binding.security_property_12.size_4	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.no_binding.security_property_12.size_8	OK	0x00000000	-	WsCreateChannel=80070057 the_server:connections=0 
+q1440.prop.end	INFO	-	-	starts=1

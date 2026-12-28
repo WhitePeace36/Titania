@@ -1,0 +1,6 @@
+q1440.layered.child.blur_of_the_parent.ALPHA_128
+q1440.layered.child.blur_of_the_parent.COLORKEY_red
+q1440.layered.child.ExtendFrame_-1_of_the_parent.ALPHA_128
+q1440.layered.child.nothing_of_the_parent.ALPHA_128
+q1440.layered.child.nothing_of_the_parent.ALPHA_255
+q1440.layered.child.nothing_of_the_parent.COLORKEY_red

@@ -1,0 +1,506 @@
+#oracle v2 suite=q1440tokens30 ptr=8 groups=6
+q1440.child.CreateProcessAsUserW.token.level_0	OK	0x00000000	-	with_capabilities: 0/2 | without: 1/0 level=0 container=0 sid=NULL capabilities=0 elevation_type=1 elevated=1 privileges=24 policy=3 Administrators=F restrictions=0
+q1440.child.CreateProcessAsUserW.token.level_1000	OK	0x00000000	-	with_capabilities: 0/2 | without: 1/0 level=1000 container=0 sid=NULL capabilities=0 elevation_type=1 elevated=1 privileges=24 policy=3 Administrators=F restrictions=0
+q1440.child.CreateProcessAsUserW.token.level_2000	OK	0x00000000	-	with_capabilities: 0/2 | without: 1/0 level=2000 container=0 sid=NULL capabilities=0 elevation_type=1 elevated=1 privileges=24 policy=3 Administrators=F restrictions=0
+q1440.child.CreateProcessAsUserW.token.level_2100	OK	0x00000000	-	with_capabilities: 0/2 | without: 1/0 level=2100 container=0 sid=NULL capabilities=0 elevation_type=1 elevated=1 privileges=24 policy=3 Administrators=F restrictions=0
+q1440.child.CreateProcessAsUserW.token.level_3000	OK	0x00000000	-	with_capabilities: 0/2 | without: 1/0 level=3000 container=0 sid=NULL capabilities=0 elevation_type=1 elevated=1 privileges=24 policy=3 Administrators=F restrictions=0
+q1440.child.CreateProcessAsUserW.token.level_4000	OK	0x00000000	-	 SetTokenInformation/1314with_capabilities: 0/2 | without: 1/0 level=3000 container=0 sid=NULL capabilities=0 elevation_type=1 elevated=1 privileges=24 policy=3 Administrators=F restrictions=0
+q1440.child.CreateProcessAsUserW.token.level_1	OK	0x00000000	-	with_capabilities: 0/2 | without: 1/0 level=3000 container=0 sid=NULL capabilities=0 elevation_type=1 elevated=1 privileges=24 policy=3 Administrators=F restrictions=0
+q1440.child.CreateProcessAsUserW.filtered_token.level_0	OK	0x00000000	-	with_capabilities: 0/2 | without: 1/0 level=0 container=0 sid=NULL capabilities=0 elevation_type=1 elevated=0 privileges=5 policy=3 Administrators=10 restrictions=1
+q1440.child.CreateProcessAsUserW.filtered_token.level_1000	OK	0x00000000	-	with_capabilities: 0/2 | without: 1/0 level=1000 container=0 sid=NULL capabilities=0 elevation_type=1 elevated=0 privileges=5 policy=3 Administrators=10 restrictions=1
+q1440.child.CreateProcessAsUserW.filtered_token.level_2000	OK	0x00000000	-	with_capabilities: 0/2 | without: 1/0 level=2000 container=0 sid=NULL capabilities=0 elevation_type=1 elevated=0 privileges=5 policy=3 Administrators=10 restrictions=1
+q1440.child.CreateProcessAsUserW.filtered_token.level_2100	OK	0x00000000	-	with_capabilities: 0/2 | without: 1/0 level=2100 container=0 sid=NULL capabilities=0 elevation_type=1 elevated=0 privileges=5 policy=3 Administrators=10 restrictions=1
+q1440.child.CreateProcessAsUserW.filtered_token.level_3000	OK	0x00000000	-	with_capabilities: 0/2 | without: 1/0 level=3000 container=0 sid=NULL capabilities=0 elevation_type=1 elevated=0 privileges=5 policy=3 Administrators=10 restrictions=1
+q1440.child.CreateProcessAsUserW.filtered_token.level_4000	OK	0x00000000	-	 SetTokenInformation/1314with_capabilities: 0/2 | without: 1/0 level=3000 container=0 sid=NULL capabilities=0 elevation_type=1 elevated=0 privileges=5 policy=3 Administrators=10 restrictions=1
+q1440.child.CreateProcessAsUserW.filtered_token.level_1	OK	0x00000000	-	with_capabilities: 0/2 | without: 1/0 level=3000 container=0 sid=NULL capabilities=0 elevation_type=1 elevated=0 privileges=5 policy=3 Administrators=10 restrictions=1
+q1440.child.CreateProcessW.this_program_lowered_itself.level_0	OK	0x00000000	-	own level set=1 child 0/5
+q1440.child.CreateProcessW.this_program_lowered_itself.level_1000	OK	0x00000000	-	own level set=1 child 0/5
+q1440.child.CreateProcessW.this_program_lowered_itself.level_2000	OK	0x00000000	-	own level set=1 child 0/5
+q1440.child.CreateProcessW.this_program_lowered_itself.level_2100	OK	0x00000000	-	own level set=1 child 0/5
+q1440.child.CreateProcessW.this_program_lowered_itself.level_3000	OK	0x00000000	-	own level set=1 child 0/2
+q1440.child.CreateProcessW.this_program_lowered_itself.level_4000	OK	0x00000000	-	 SetTokenInformation/1314own level set=1 child 0/2
+q1440.child.CreateProcessW.this_program_lowered_itself.level_1	OK	0x00000000	-	own level set=1 child 0/2
+q1440.child.CreateProcessW.SID_NULL	OK	0x00000000	-	0/87
+q1440.child.CreateProcessW.SID_Administrators	OK	0x00000000	-	0/4250
+q1440.child.CreateProcessW.SID_a_capability	OK	0x00000000	-	0/4250
+q1440.child.CreateProcessW.SID_of_another_package	OK	0x00000000	-	0/2
+q1440.child.CreateProcessW.SID_unreadable	OK	0x00000000	-	EXC:C0000005
+q1440.child.CreateProcessW.SID_revision_9	OK	0x00000000	-	0/4250
+q1440.child.CreateProcessW.one_capability_NULL_list	OK	0x00000000	-	0/87
+q1440.child.CreateProcessW.a_capability_that_is_a_package	OK	0x00000000	-	0/87
+q1440.child.CreateProcessW.a_capability_that_is_Administrators	OK	0x00000000	-	0/87
+q1440.child.CreateProcessW.a_capability_not_enabled	OK	0x00000000	-	0/2
+q1440.child.CreateProcessW.Reserved_1	OK	0x00000000	-	 UpdateProcThreadAttribute/870/87
+q1440.child.CreateProcessW.good	OK	0x00000000	-	0/2
+q1440.child.CreateProcessW.SID_ALL_APPLICATION_PACKAGES	OK	0x00000000	-	0/4250
+q1440.child.CreateProcessW.SID_with_2_parts	OK	0x00000000	-	0/4250
+q1440.child.CreateProcessW.Reserved_1_no_capability	OK	0x00000000	-	 UpdateProcThreadAttribute/870/87
+q1440.child.CreateProcessW.a_child_of_the_package	OK	0x00000000	-	0/2
+q1440.child.end	INFO	-	-	starts=8
+q1440.kinds.token	INFO	-	-	start/2
+q1440.kinds.end	INFO	-	-	starts=1
+q1440.kinds_low_no_container.token	INFO	-	-	made
+q1440.kinds_low_no_container.event.Everyone	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.event.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.event.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.event.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.event.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.event.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.event.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.event.ALL_PACKAGES_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.event.Everyone_and_package_read_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.event.no_DACL	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.event.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.event.Everyone.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F0003
+q1440.kinds_low_no_container.event.Everyone_and_package.label_low	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.event.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F0003
+q1440.kinds_low_no_container.event.Everyone_and_package.label_medium	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.event.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.event.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F0003
+q1440.kinds_low_no_container.event.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.event.default	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.mutant.Everyone	OK	0x00000000	-	 read=ok_0 write=ok_0 all=C0000022 max=120001
+q1440.kinds_low_no_container.mutant.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.mutant.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=ok_0 all=C0000022 max=120001
+q1440.kinds_low_no_container.mutant.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=ok_0 all=C0000022 max=120001
+q1440.kinds_low_no_container.mutant.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=ok_0 all=C0000022 max=120001
+q1440.kinds_low_no_container.mutant.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.mutant.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.mutant.ALL_PACKAGES_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.mutant.Everyone_and_package_read_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.mutant.no_DACL	OK	0x00000000	-	 read=ok_0 write=ok_0 all=C0000022 max=120001
+q1440.kinds_low_no_container.mutant.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.mutant.Everyone.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F0001
+q1440.kinds_low_no_container.mutant.Everyone_and_package.label_low	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.mutant.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F0001
+q1440.kinds_low_no_container.mutant.Everyone_and_package.label_medium	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.mutant.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.mutant.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F0001
+q1440.kinds_low_no_container.mutant.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=ok_0 all=C0000022 max=120001
+q1440.kinds_low_no_container.mutant.default	OK	0x00000000	-	 read=ok_0 write=ok_0 all=C0000022 max=120001
+q1440.kinds_low_no_container.semaphore.Everyone	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.semaphore.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.semaphore.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.semaphore.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.semaphore.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.semaphore.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.semaphore.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.semaphore.ALL_PACKAGES_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.semaphore.Everyone_and_package_read_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.semaphore.no_DACL	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.semaphore.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.semaphore.Everyone.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F0003
+q1440.kinds_low_no_container.semaphore.Everyone_and_package.label_low	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.semaphore.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F0003
+q1440.kinds_low_no_container.semaphore.Everyone_and_package.label_medium	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.semaphore.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.semaphore.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F0003
+q1440.kinds_low_no_container.semaphore.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.semaphore.default	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.timer.Everyone	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.timer.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.timer.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.timer.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.timer.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.timer.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.timer.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.timer.ALL_PACKAGES_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.timer.Everyone_and_package_read_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.timer.no_DACL	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.timer.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.timer.Everyone.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F0003
+q1440.kinds_low_no_container.timer.Everyone_and_package.label_low	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.timer.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F0003
+q1440.kinds_low_no_container.timer.Everyone_and_package.label_medium	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.timer.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.timer.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F0003
+q1440.kinds_low_no_container.timer.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.timer.default	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.section.Everyone	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2000D
+q1440.kinds_low_no_container.section.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.section.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2000D
+q1440.kinds_low_no_container.section.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2000D
+q1440.kinds_low_no_container.section.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2000D
+q1440.kinds_low_no_container.section.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.section.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.section.ALL_PACKAGES_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.section.Everyone_and_package_read_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.section.no_DACL	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2000D
+q1440.kinds_low_no_container.section.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.section.Everyone.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F001F
+q1440.kinds_low_no_container.section.Everyone_and_package.label_low	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.section.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F001F
+q1440.kinds_low_no_container.section.Everyone_and_package.label_medium	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.section.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.section.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F001F
+q1440.kinds_low_no_container.section.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2000D
+q1440.kinds_low_no_container.section.default	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2000D
+q1440.kinds_low_no_container.directory.Everyone	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20003
+q1440.kinds_low_no_container.directory.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.directory.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20003
+q1440.kinds_low_no_container.directory.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20003
+q1440.kinds_low_no_container.directory.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20003
+q1440.kinds_low_no_container.directory.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.directory.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.directory.ALL_PACKAGES_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.directory.Everyone_and_package_read_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.directory.no_DACL	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20003
+q1440.kinds_low_no_container.directory.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.directory.Everyone.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F000F
+q1440.kinds_low_no_container.directory.Everyone_and_package.label_low	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.directory.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F000F
+q1440.kinds_low_no_container.directory.Everyone_and_package.label_medium	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.directory.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.directory.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F000F
+q1440.kinds_low_no_container.directory.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20003
+q1440.kinds_low_no_container.directory.default	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20003
+q1440.kinds_low_no_container.symbolic_link.Everyone	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20001
+q1440.kinds_low_no_container.symbolic_link.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.symbolic_link.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20001
+q1440.kinds_low_no_container.symbolic_link.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20001
+q1440.kinds_low_no_container.symbolic_link.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20001
+q1440.kinds_low_no_container.symbolic_link.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.symbolic_link.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.symbolic_link.ALL_PACKAGES_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.symbolic_link.Everyone_and_package_read_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.symbolic_link.no_DACL	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20001
+q1440.kinds_low_no_container.symbolic_link.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.symbolic_link.Everyone.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F0001
+q1440.kinds_low_no_container.symbolic_link.Everyone_and_package.label_low	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.symbolic_link.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F0001
+q1440.kinds_low_no_container.symbolic_link.Everyone_and_package.label_medium	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.symbolic_link.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.symbolic_link.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F0001
+q1440.kinds_low_no_container.symbolic_link.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20001
+q1440.kinds_low_no_container.symbolic_link.default	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20001
+q1440.kinds_low_no_container.key.Everyone	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20039
+q1440.kinds_low_no_container.key.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.key.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20039
+q1440.kinds_low_no_container.key.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20039
+q1440.kinds_low_no_container.key.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20039
+q1440.kinds_low_no_container.key.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.key.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.key.ALL_PACKAGES_only	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.key.Everyone_and_package_read_only	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.key.no_DACL	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.key.empty_DACL	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.key.Everyone.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.key.Everyone_and_package.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.key.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.key.Everyone_and_package.label_medium	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.key.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.key.no_DACL.label_low	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.key.Everyone_package_refused	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.key.default	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.file.Everyone	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=1200A9
+q1440.kinds_low_no_container.file.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.file.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=1200A9
+q1440.kinds_low_no_container.file.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=1200A9
+q1440.kinds_low_no_container.file.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=1200A9
+q1440.kinds_low_no_container.file.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.file.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.file.ALL_PACKAGES_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.file.Everyone_and_package_read_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.file.no_DACL	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=1200A9
+q1440.kinds_low_no_container.file.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.file.Everyone.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F01FF
+q1440.kinds_low_no_container.file.Everyone_and_package.label_low	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.file.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F01FF
+q1440.kinds_low_no_container.file.Everyone_and_package.label_medium	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.file.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.file.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F01FF
+q1440.kinds_low_no_container.file.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=1200A9
+q1440.kinds_low_no_container.file.default	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=1200A9
+q1440.kinds_low_no_container.pipe.Everyone	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=C00000AC
+q1440.kinds_low_no_container.pipe.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.pipe.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=C00000AC
+q1440.kinds_low_no_container.pipe.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=C00000AC
+q1440.kinds_low_no_container.pipe.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=C00000AC
+q1440.kinds_low_no_container.pipe.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.pipe.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.pipe.ALL_PACKAGES_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.pipe.Everyone_and_package_read_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.pipe.no_DACL	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=C00000AC
+q1440.kinds_low_no_container.pipe.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.pipe.Everyone.label_low	OK	0x00000000	-	 read=ok_0 write=C00000AC all=C00000AC max=C00000AC
+q1440.kinds_low_no_container.pipe.Everyone_and_package.label_low	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.pipe.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	 read=ok_0 write=C00000AC all=C00000AC max=C00000AC
+q1440.kinds_low_no_container.pipe.Everyone_and_package.label_medium	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.pipe.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.pipe.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=C00000AC all=C00000AC max=C00000AC
+q1440.kinds_low_no_container.pipe.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=C00000AC
+q1440.kinds_low_no_container.pipe.default	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=C00000AC
+q1440.kinds_low_no_container.process.Everyone	OK	0x00000000	-	 read=ok_0 write=ok_0 all=C0000022 max=101001
+q1440.kinds_low_no_container.process.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.process.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=ok_0 all=C0000022 max=101001
+q1440.kinds_low_no_container.process.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=ok_0 all=C0000022 max=101001
+q1440.kinds_low_no_container.process.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=ok_0 all=C0000022 max=101001
+q1440.kinds_low_no_container.process.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.process.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.process.ALL_PACKAGES_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.process.Everyone_and_package_read_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.process.no_DACL	OK	0x00000000	-	 read=ok_0 write=ok_0 all=C0000022 max=101001
+q1440.kinds_low_no_container.process.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.process.Everyone.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1FFFFF
+q1440.kinds_low_no_container.process.Everyone_and_package.label_low	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.process.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1FFFFF
+q1440.kinds_low_no_container.process.Everyone_and_package.label_medium	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.process.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.process.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1FFFFF
+q1440.kinds_low_no_container.process.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=ok_0 all=C0000022 max=101001
+q1440.kinds_low_no_container.process.default	OK	0x00000000	-	 read=ok_0 write=ok_0 all=C0000022 max=101001
+q1440.kinds_low_no_container.thread.Everyone	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=101800
+q1440.kinds_low_no_container.thread.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.thread.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=101800
+q1440.kinds_low_no_container.thread.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=101800
+q1440.kinds_low_no_container.thread.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=101800
+q1440.kinds_low_no_container.thread.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.thread.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.thread.ALL_PACKAGES_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.thread.Everyone_and_package_read_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.thread.no_DACL	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=101800
+q1440.kinds_low_no_container.thread.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.thread.Everyone.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1FFFFF
+q1440.kinds_low_no_container.thread.Everyone_and_package.label_low	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.thread.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1FFFFF
+q1440.kinds_low_no_container.thread.Everyone_and_package.label_medium	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.thread.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.thread.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1FFFFF
+q1440.kinds_low_no_container.thread.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=101800
+q1440.kinds_low_no_container.thread.default	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=101800
+q1440.kinds_low_no_container.job.Everyone	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120004
+q1440.kinds_low_no_container.job.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.job.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120004
+q1440.kinds_low_no_container.job.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120004
+q1440.kinds_low_no_container.job.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120004
+q1440.kinds_low_no_container.job.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.job.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.job.ALL_PACKAGES_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.job.Everyone_and_package_read_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.job.no_DACL	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120004
+q1440.kinds_low_no_container.job.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.job.Everyone.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F003F
+q1440.kinds_low_no_container.job.Everyone_and_package.label_low	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.job.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F003F
+q1440.kinds_low_no_container.job.Everyone_and_package.label_medium	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.job.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.job.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F003F
+q1440.kinds_low_no_container.job.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120004
+q1440.kinds_low_no_container.job.default	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120004
+q1440.kinds_low_no_container.completion_port.Everyone	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.completion_port.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.completion_port.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.completion_port.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.completion_port.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.completion_port.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.completion_port.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.completion_port.ALL_PACKAGES_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.completion_port.Everyone_and_package_read_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.completion_port.no_DACL	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.completion_port.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.completion_port.Everyone.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F0003
+q1440.kinds_low_no_container.completion_port.Everyone_and_package.label_low	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.completion_port.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F0003
+q1440.kinds_low_no_container.completion_port.Everyone_and_package.label_medium	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.completion_port.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.completion_port.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=1F0003
+q1440.kinds_low_no_container.completion_port.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.completion_port.default	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=120001
+q1440.kinds_low_no_container.token.Everyone	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2001F
+q1440.kinds_low_no_container.token.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.token.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2001F
+q1440.kinds_low_no_container.token.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2001F
+q1440.kinds_low_no_container.token.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2001F
+q1440.kinds_low_no_container.token.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.token.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.token.ALL_PACKAGES_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.token.Everyone_and_package_read_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.token.no_DACL	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2001F
+q1440.kinds_low_no_container.token.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.token.Everyone.label_low	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2001F
+q1440.kinds_low_no_container.token.Everyone_and_package.label_low	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.token.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2001F
+q1440.kinds_low_no_container.token.Everyone_and_package.label_medium	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.token.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.token.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2001F
+q1440.kinds_low_no_container.token.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2001F
+q1440.kinds_low_no_container.token.default	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=2001F
+q1440.kinds_low_no_container.keyed_event.Everyone	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20001
+q1440.kinds_low_no_container.keyed_event.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.keyed_event.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20001
+q1440.kinds_low_no_container.keyed_event.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20001
+q1440.kinds_low_no_container.keyed_event.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20001
+q1440.kinds_low_no_container.keyed_event.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.keyed_event.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.keyed_event.ALL_PACKAGES_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.keyed_event.Everyone_and_package_read_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.keyed_event.no_DACL	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20001
+q1440.kinds_low_no_container.keyed_event.empty_DACL	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=20000
+q1440.kinds_low_no_container.keyed_event.Everyone.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F0003
+q1440.kinds_low_no_container.keyed_event.Everyone_and_package.label_low	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.keyed_event.Everyone_and_ALL_PACKAGES.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F0003
+q1440.kinds_low_no_container.keyed_event.Everyone_and_package.label_medium	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.keyed_event.Everyone_and_package.label_high_NRNWNX	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+q1440.kinds_low_no_container.keyed_event.no_DACL.label_low	OK	0x00000000	-	 read=ok_0 write=ok_0 all=ok_0 max=F0003
+q1440.kinds_low_no_container.keyed_event.Everyone_package_refused	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20001
+q1440.kinds_low_no_container.keyed_event.default	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20001
+q1440.kinds_low_no_container.end	INFO	-	-	starts=1
+q1440.place.no_profile	OK	0x00000000	-	start/2
+q1440.place.with_a_profile	OK	0x00000000	-	CreateAppContainerProfile=00000000 wait=0 exit=0 GetAppContainerRegistryLocation=00000000 name=[_Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Storage\q1440.container] with_all_access=00000000 GetAppContainerNamedObjectPath=[AppContainerNamedObjects\the package] CreateEvent=1/0 Global=1/0 open_of_a_Global_one_with_package=1/0 temp_in_AC=1 HKCU\Software=0 new_key=5 own_process=1 processes_seen=more DeleteAppContainerProfile=00000000
+q1440.place.end	INFO	-	-	starts=1
+q1440.debug.OpenProcess.empty_DACL.SeDebugPrivilege_off	OK	0x00000000	-	 1000=5 400=5 10=5 1=5 40=5 100000=5 20000=ok(20000) 40000=ok(40000) 80000=5 10000=5 1FFFFF=5 2000000=ok(60000)
+q1440.debug.OpenProcess.empty_DACL.SeDebugPrivilege_on	OK	0x00000000	-	 1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenProcess.Everyone_refused.SeDebugPrivilege_off	OK	0x00000000	-	 1000=5 400=5 10=5 1=5 40=5 100000=5 20000=ok(20000) 40000=ok(40000) 80000=5 10000=5 1FFFFF=5 2000000=ok(60000)
+q1440.debug.OpenProcess.Everyone_refused.SeDebugPrivilege_on	OK	0x00000000	-	 1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenProcess.only_QUERY_LIMITED.SeDebugPrivilege_off	OK	0x00000000	-	 1000=ok(1000) 400=5 10=5 1=5 40=5 100000=5 20000=ok(20000) 40000=ok(40000) 80000=5 10000=5 1FFFFF=5 2000000=ok(61000)
+q1440.debug.OpenProcess.only_QUERY_LIMITED.SeDebugPrivilege_on	OK	0x00000000	-	 1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenProcess.only_SYNCHRONIZE.SeDebugPrivilege_off	OK	0x00000000	-	 1000=5 400=5 10=5 1=5 40=5 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=5 10000=5 1FFFFF=5 2000000=ok(160000)
+q1440.debug.OpenProcess.only_SYNCHRONIZE.SeDebugPrivilege_on	OK	0x00000000	-	 1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenProcess.owner_SYSTEM.empty_DACL.SeDebugPrivilege_off	OK	0x00000000	-	start/1307
+q1440.debug.OpenProcess.owner_SYSTEM.empty_DACL.SeDebugPrivilege_on	OK	0x00000000	-	start/1307
+q1440.debug.OpenProcess.owner_rights_0.empty_DACL.SeDebugPrivilege_off	OK	0x00000000	-	 1000=ok(1000) 400=5 10=5 1=5 40=5 100000=5 20000=5 40000=5 80000=5 10000=5 1FFFFF=5 2000000=ok(1000)
+q1440.debug.OpenProcess.owner_rights_0.empty_DACL.SeDebugPrivilege_on	OK	0x00000000	-	 1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(0) 80000=ok(0) 10000=ok(10000) 1FFFFF=ok(13FFFF) 2000000=ok(13FFFF)
+q1440.debug.OpenProcess.label_system_NRNWNX.SeDebugPrivilege_off	OK	0x00000000	-	start/1314
+q1440.debug.OpenProcess.label_system_NRNWNX.SeDebugPrivilege_on	OK	0x00000000	-	start/1314
+q1440.debug.OpenProcess.no_DACL.SeDebugPrivilege_off	OK	0x00000000	-	 1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenProcess.no_DACL.SeDebugPrivilege_on	OK	0x00000000	-	 1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenThread.empty_DACL.SeDebugPrivilege_off	OK	0x00000000	-	 800=5 40=5 2=5 1=5 8=5 10=5 100000=5 20000=ok(20000) 40000=ok(40000) 80000=5 1FFFFF=5 2000000=ok(60000)
+q1440.debug.OpenThread.empty_DACL.SeDebugPrivilege_on	OK	0x00000000	-	 800=ok(800) 40=ok(840) 2=ok(1002) 1=ok(1) 8=ok(8) 10=ok(10) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenThread.Everyone_refused.SeDebugPrivilege_off	OK	0x00000000	-	 800=5 40=5 2=5 1=5 8=5 10=5 100000=5 20000=ok(20000) 40000=ok(40000) 80000=5 1FFFFF=5 2000000=ok(60000)
+q1440.debug.OpenThread.Everyone_refused.SeDebugPrivilege_on	OK	0x00000000	-	 800=ok(800) 40=ok(840) 2=ok(1002) 1=ok(1) 8=ok(8) 10=ok(10) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenThread.only_QUERY_LIMITED.SeDebugPrivilege_off	OK	0x00000000	-	 800=5 40=5 2=5 1=5 8=5 10=5 100000=5 20000=ok(20000) 40000=ok(40000) 80000=5 1FFFFF=5 2000000=ok(61000)
+q1440.debug.OpenThread.only_QUERY_LIMITED.SeDebugPrivilege_on	OK	0x00000000	-	 800=ok(800) 40=ok(840) 2=ok(1002) 1=ok(1) 8=ok(8) 10=ok(10) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenThread.only_SYNCHRONIZE.SeDebugPrivilege_off	OK	0x00000000	-	 800=5 40=5 2=5 1=5 8=5 10=5 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=5 1FFFFF=5 2000000=ok(160000)
+q1440.debug.OpenThread.only_SYNCHRONIZE.SeDebugPrivilege_on	OK	0x00000000	-	 800=ok(800) 40=ok(840) 2=ok(1002) 1=ok(1) 8=ok(8) 10=ok(10) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenThread.owner_SYSTEM.empty_DACL.SeDebugPrivilege_off	OK	0x00000000	-	start/1307
+q1440.debug.OpenThread.owner_SYSTEM.empty_DACL.SeDebugPrivilege_on	OK	0x00000000	-	start/1307
+q1440.debug.OpenThread.owner_rights_0.empty_DACL.SeDebugPrivilege_off	OK	0x00000000	-	 800=5 40=5 2=5 1=5 8=5 10=5 100000=5 20000=5 40000=5 80000=5 1FFFFF=5 2000000=ok(1000)
+q1440.debug.OpenThread.owner_rights_0.empty_DACL.SeDebugPrivilege_on	OK	0x00000000	-	 800=ok(800) 40=ok(840) 2=ok(1002) 1=ok(1) 8=ok(8) 10=ok(10) 100000=ok(100000) 20000=ok(20000) 40000=ok(0) 80000=ok(0) 1FFFFF=ok(13FFFF) 2000000=ok(13FFFF)
+q1440.debug.OpenThread.label_system_NRNWNX.SeDebugPrivilege_off	OK	0x00000000	-	start/1314
+q1440.debug.OpenThread.label_system_NRNWNX.SeDebugPrivilege_on	OK	0x00000000	-	start/1314
+q1440.debug.OpenThread.no_DACL.SeDebugPrivilege_off	OK	0x00000000	-	 800=ok(800) 40=ok(840) 2=ok(1002) 1=ok(1) 8=ok(8) 10=ok(10) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenThread.no_DACL.SeDebugPrivilege_on	OK	0x00000000	-	 800=ok(800) 40=ok(840) 2=ok(1002) 1=ok(1) 8=ok(8) 10=ok(10) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenProcess_the_own_one.empty_DACL.SeDebugPrivilege_off	OK	0x00000000	-	 1000=5 400=5 10=5 1=5 40=5 100000=5 20000=ok(20000) 40000=ok(40000) 80000=5 10000=5 1FFFFF=5 2000000=ok(60000)
+q1440.debug.OpenProcess_the_own_one.empty_DACL.SeDebugPrivilege_on	OK	0x00000000	-	 1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenProcess_the_own_one.Everyone_refused.SeDebugPrivilege_off	OK	0x00000000	-	 1000=5 400=5 10=5 1=5 40=5 100000=5 20000=ok(20000) 40000=ok(40000) 80000=5 10000=5 1FFFFF=5 2000000=ok(60000)
+q1440.debug.OpenProcess_the_own_one.Everyone_refused.SeDebugPrivilege_on	OK	0x00000000	-	 1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenProcess_the_own_one.only_QUERY_LIMITED.SeDebugPrivilege_off	OK	0x00000000	-	 1000=ok(1000) 400=5 10=5 1=5 40=5 100000=5 20000=ok(20000) 40000=ok(40000) 80000=5 10000=5 1FFFFF=5 2000000=ok(61000)
+q1440.debug.OpenProcess_the_own_one.only_QUERY_LIMITED.SeDebugPrivilege_on	OK	0x00000000	-	 1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenProcess_the_own_one.only_SYNCHRONIZE.SeDebugPrivilege_off	OK	0x00000000	-	 1000=5 400=5 10=5 1=5 40=5 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=5 10000=5 1FFFFF=5 2000000=ok(160000)
+q1440.debug.OpenProcess_the_own_one.only_SYNCHRONIZE.SeDebugPrivilege_on	OK	0x00000000	-	 1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenProcess_the_own_one.owner_SYSTEM.empty_DACL.SeDebugPrivilege_off	OK	0x00000000	-	set/1307  1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenProcess_the_own_one.owner_SYSTEM.empty_DACL.SeDebugPrivilege_on	OK	0x00000000	-	set/1307  1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenProcess_the_own_one.owner_rights_0.empty_DACL.SeDebugPrivilege_off	OK	0x00000000	-	 1000=ok(1000) 400=5 10=5 1=5 40=5 100000=5 20000=5 40000=5 80000=5 10000=5 1FFFFF=5 2000000=ok(1000)
+q1440.debug.OpenProcess_the_own_one.owner_rights_0.empty_DACL.SeDebugPrivilege_on	OK	0x00000000	-	 1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(0) 80000=ok(0) 10000=ok(10000) 1FFFFF=ok(13FFFF) 2000000=ok(13FFFF)
+q1440.debug.OpenProcess_the_own_one.label_system_NRNWNX.SeDebugPrivilege_off	OK	0x00000000	-	set/1299  1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenProcess_the_own_one.label_system_NRNWNX.SeDebugPrivilege_on	OK	0x00000000	-	set/1299  1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenProcess_the_own_one.no_DACL.SeDebugPrivilege_off	OK	0x00000000	-	 1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.OpenProcess_the_own_one.no_DACL.SeDebugPrivilege_on	OK	0x00000000	-	 1000=ok(1000) 400=ok(1400) 10=ok(10) 1=ok(1) 40=ok(40) 100000=ok(100000) 20000=ok(20000) 40000=ok(40000) 80000=ok(80000) 10000=ok(10000) 1FFFFF=ok(1FFFFF) 2000000=ok(1FFFFF)
+q1440.debug.DebugActiveProcess.all_1FFFFF	OK	0x00000000	-	1/0
+q1440.debug.DebugActiveProcess.without_1	OK	0x00000000	-	1/0
+q1440.debug.DebugActiveProcess.without_2	OK	0x00000000	-	0/5
+q1440.debug.DebugActiveProcess.without_4	OK	0x00000000	-	1/0
+q1440.debug.DebugActiveProcess.without_8	OK	0x00000000	-	0/5
+q1440.debug.DebugActiveProcess.without_10	OK	0x00000000	-	0/5
+q1440.debug.DebugActiveProcess.without_20	OK	0x00000000	-	0/5
+q1440.debug.DebugActiveProcess.without_40	OK	0x00000000	-	1/0
+q1440.debug.DebugActiveProcess.without_80	OK	0x00000000	-	1/0
+q1440.debug.DebugActiveProcess.without_100	OK	0x00000000	-	1/0
+q1440.debug.DebugActiveProcess.without_200	OK	0x00000000	-	1/0
+q1440.debug.DebugActiveProcess.without_400	OK	0x00000000	-	0/5
+q1440.debug.DebugActiveProcess.without_800	OK	0x00000000	-	0/5
+q1440.debug.DebugActiveProcess.without_1000	OK	0x00000000	-	1/0
+q1440.debug.DebugActiveProcess.without_2000	OK	0x00000000	-	1/0
+q1440.debug.DebugActiveProcess.without_10000	OK	0x00000000	-	1/0
+q1440.debug.DebugActiveProcess.without_20000	OK	0x00000000	-	1/0
+q1440.debug.DebugActiveProcess.without_40000	OK	0x00000000	-	1/0
+q1440.debug.DebugActiveProcess.without_80000	OK	0x00000000	-	1/0
+q1440.debug.DebugActiveProcess.without_100000	OK	0x00000000	-	1/0
+q1440.debug.NtGetNext.empty_DACL.SeDebugPrivilege_off	OK	0x00000000	-	 process_1000=passed_over_end_8000001A process_400=passed_over_end_8000001A process_100000=?_end_8000001A process_2000000=passed_over_end_8000001A process_1FFFFF=passed_over_end_8000001A thread_800=8000001A thread_40=8000001A thread_100000=8000001A thread_2000000=00000000(60000) thread_1FFFFF=8000001A
+q1440.debug.NtGetNext.empty_DACL.SeDebugPrivilege_on	OK	0x00000000	-	 process_1000=seen_end_8000001A process_400=seen_end_8000001A process_100000=?_end_8000001A process_2000000=seen_end_8000001A process_1FFFFF=seen_end_8000001A thread_800=00000000(800) thread_40=00000000(840) thread_100000=00000000(100000) thread_2000000=00000000(1FFFFF) thread_1FFFFF=00000000(1FFFFF)
+q1440.debug.NtGetNext.Everyone_refused.SeDebugPrivilege_off	OK	0x00000000	-	 process_1000=passed_over_end_8000001A process_400=passed_over_end_8000001A process_100000=?_end_8000001A process_2000000=passed_over_end_8000001A process_1FFFFF=passed_over_end_8000001A thread_800=8000001A thread_40=8000001A thread_100000=8000001A thread_2000000=00000000(60000) thread_1FFFFF=8000001A
+q1440.debug.NtGetNext.Everyone_refused.SeDebugPrivilege_on	OK	0x00000000	-	 process_1000=seen_end_8000001A process_400=seen_end_8000001A process_100000=?_end_8000001A process_2000000=seen_end_8000001A process_1FFFFF=seen_end_8000001A thread_800=00000000(800) thread_40=00000000(840) thread_100000=00000000(100000) thread_2000000=00000000(1FFFFF) thread_1FFFFF=00000000(1FFFFF)
+q1440.debug.NtGetNext.only_QUERY_LIMITED.SeDebugPrivilege_off	OK	0x00000000	-	 process_1000=seen_end_8000001A process_400=passed_over_end_8000001A process_100000=?_end_8000001A process_2000000=seen_end_8000001A process_1FFFFF=passed_over_end_8000001A thread_800=8000001A thread_40=8000001A thread_100000=8000001A thread_2000000=00000000(61000) thread_1FFFFF=8000001A
+q1440.debug.NtGetNext.only_QUERY_LIMITED.SeDebugPrivilege_on	OK	0x00000000	-	 process_1000=seen_end_8000001A process_400=seen_end_8000001A process_100000=?_end_8000001A process_2000000=seen_end_8000001A process_1FFFFF=seen_end_8000001A thread_800=00000000(800) thread_40=00000000(840) thread_100000=00000000(100000) thread_2000000=00000000(1FFFFF) thread_1FFFFF=00000000(1FFFFF)
+q1440.debug.NtGetNext.only_SYNCHRONIZE.SeDebugPrivilege_off	OK	0x00000000	-	 process_1000=passed_over_end_8000001A process_400=passed_over_end_8000001A process_100000=?_end_8000001A process_2000000=passed_over_end_8000001A process_1FFFFF=passed_over_end_8000001A thread_800=8000001A thread_40=8000001A thread_100000=00000000(100000) thread_2000000=00000000(160000) thread_1FFFFF=8000001A
+q1440.debug.NtGetNext.only_SYNCHRONIZE.SeDebugPrivilege_on	OK	0x00000000	-	 process_1000=seen_end_8000001A process_400=seen_end_8000001A process_100000=?_end_8000001A process_2000000=seen_end_8000001A process_1FFFFF=seen_end_8000001A thread_800=00000000(800) thread_40=00000000(840) thread_100000=00000000(100000) thread_2000000=00000000(1FFFFF) thread_1FFFFF=00000000(1FFFFF)
+q1440.debug.NtGetNext.owner_SYSTEM.empty_DACL.SeDebugPrivilege_off	OK	0x00000000	-	start/1307
+q1440.debug.NtGetNext.owner_SYSTEM.empty_DACL.SeDebugPrivilege_on	OK	0x00000000	-	start/1307
+q1440.debug.NtGetNext.owner_rights_0.empty_DACL.SeDebugPrivilege_off	OK	0x00000000	-	 process_1000=seen_end_8000001A process_400=passed_over_end_8000001A process_100000=?_end_8000001A process_2000000=seen_end_8000001A process_1FFFFF=passed_over_end_8000001A thread_800=8000001A thread_40=8000001A thread_100000=8000001A thread_2000000=00000000(1000) thread_1FFFFF=8000001A
+q1440.debug.NtGetNext.owner_rights_0.empty_DACL.SeDebugPrivilege_on	OK	0x00000000	-	 process_1000=seen_end_8000001A process_400=seen_end_8000001A process_100000=?_end_8000001A process_2000000=seen_end_8000001A process_1FFFFF=seen_end_8000001A thread_800=00000000(800) thread_40=00000000(840) thread_100000=00000000(100000) thread_2000000=00000000(13FFFF) thread_1FFFFF=00000000(13FFFF)
+q1440.debug.NtGetNext.label_system_NRNWNX.SeDebugPrivilege_off	OK	0x00000000	-	start/1314
+q1440.debug.NtGetNext.label_system_NRNWNX.SeDebugPrivilege_on	OK	0x00000000	-	start/1314
+q1440.debug.NtGetNext.no_DACL.SeDebugPrivilege_off	OK	0x00000000	-	 process_1000=seen_end_8000001A process_400=seen_end_8000001A process_100000=?_end_8000001A process_2000000=seen_end_8000001A process_1FFFFF=seen_end_8000001A thread_800=00000000(800) thread_40=00000000(840) thread_100000=00000000(100000) thread_2000000=00000000(1FFFFF) thread_1FFFFF=00000000(1FFFFF)
+q1440.debug.NtGetNext.no_DACL.SeDebugPrivilege_on	OK	0x00000000	-	 process_1000=seen_end_8000001A process_400=seen_end_8000001A process_100000=?_end_8000001A process_2000000=seen_end_8000001A process_1FFFFF=seen_end_8000001A thread_800=00000000(800) thread_40=00000000(840) thread_100000=00000000(100000) thread_2000000=00000000(1FFFFF) thread_1FFFFF=00000000(1FFFFF)
+q1440.debug.end	INFO	-	-	starts=17
+q1440.attr.CreateThread.unreadable	OK	0x00000000	-	0/998
+q1440.attr.CreateThread.revision_9	OK	0x00000000	-	0/1305
+q1440.attr.CreateThread.all_zero	OK	0x00000000	-	0/1305
+q1440.attr.CreateThread.DACL_pointer_unreadable	OK	0x00000000	-	0/998
+q1440.attr.CreateThread.ACL_revision_9	OK	0x00000000	-	0/1336
+q1440.attr.CreateThread.ACL_size_0	OK	0x00000000	-	0/1336
+q1440.attr.CreateThread.ACE_count_too_large	OK	0x00000000	-	0/1336
+q1440.attr.CreateThread.owner_is_no_SID	OK	0x00000000	-	0/1337
+q1440.attr.CreateThread.attributes_unreadable	OK	0x00000000	-	EXC:C0000005
+q1440.attr.CreateThread.self_relative_offset_beyond	OK	0x00000000	-	0/998
+q1440.attr.CreateRemoteThread.unreadable	OK	0x00000000	-	0/998
+q1440.attr.CreateRemoteThread.revision_9	OK	0x00000000	-	0/1305
+q1440.attr.CreateRemoteThread.all_zero	OK	0x00000000	-	0/1305
+q1440.attr.CreateRemoteThread.DACL_pointer_unreadable	OK	0x00000000	-	0/998
+q1440.attr.CreateRemoteThread.ACL_revision_9	OK	0x00000000	-	0/1336
+q1440.attr.CreateRemoteThread.ACL_size_0	OK	0x00000000	-	0/1336
+q1440.attr.CreateRemoteThread.ACE_count_too_large	OK	0x00000000	-	0/1336
+q1440.attr.CreateRemoteThread.owner_is_no_SID	OK	0x00000000	-	0/1337
+q1440.attr.CreateRemoteThread.attributes_unreadable	OK	0x00000000	-	EXC:C0000005
+q1440.attr.CreateRemoteThread.self_relative_offset_beyond	OK	0x00000000	-	0/998
+q1440.attr.RtlCreateUserThread.unreadable	OK	0x00000000	-	C0000005
+q1440.attr.RtlCreateUserThread.revision_9	OK	0x00000000	-	C0000058
+q1440.attr.RtlCreateUserThread.all_zero	OK	0x00000000	-	C0000058
+q1440.attr.RtlCreateUserThread.DACL_pointer_unreadable	OK	0x00000000	-	C0000005
+q1440.attr.RtlCreateUserThread.ACL_revision_9	OK	0x00000000	-	C0000077
+q1440.attr.RtlCreateUserThread.ACL_size_0	OK	0x00000000	-	C0000077
+q1440.attr.RtlCreateUserThread.ACE_count_too_large	OK	0x00000000	-	C0000077
+q1440.attr.RtlCreateUserThread.owner_is_no_SID	OK	0x00000000	-	C0000078
+q1440.attr.RtlCreateUserThread.attributes_unreadable	SKIP:no_attributes	-	-	-
+q1440.attr.RtlCreateUserThread.self_relative_offset_beyond	OK	0x00000000	-	C0000005
+q1440.attr.NtCreateThreadEx.unreadable	OK	0x00000000	-	C0000005
+q1440.attr.NtCreateThreadEx.revision_9	OK	0x00000000	-	C0000058
+q1440.attr.NtCreateThreadEx.all_zero	OK	0x00000000	-	C0000058
+q1440.attr.NtCreateThreadEx.DACL_pointer_unreadable	OK	0x00000000	-	C0000005
+q1440.attr.NtCreateThreadEx.ACL_revision_9	OK	0x00000000	-	C0000077
+q1440.attr.NtCreateThreadEx.ACL_size_0	OK	0x00000000	-	C0000077
+q1440.attr.NtCreateThreadEx.ACE_count_too_large	OK	0x00000000	-	C0000077
+q1440.attr.NtCreateThreadEx.owner_is_no_SID	OK	0x00000000	-	C0000078
+q1440.attr.NtCreateThreadEx.attributes_unreadable	OK	0x00000000	-	C0000005
+q1440.attr.NtCreateThreadEx.self_relative_offset_beyond	OK	0x00000000	-	C0000005
+q1440.attr.CreateProcessW.process.unreadable	OK	0x00000000	-	0/998
+q1440.attr.CreateProcessW.process.revision_9	OK	0x00000000	-	0/1305
+q1440.attr.CreateProcessW.process.all_zero	OK	0x00000000	-	0/1305
+q1440.attr.CreateProcessW.process.DACL_pointer_unreadable	OK	0x00000000	-	0/998
+q1440.attr.CreateProcessW.process.ACL_revision_9	OK	0x00000000	-	0/1336
+q1440.attr.CreateProcessW.process.ACL_size_0	OK	0x00000000	-	0/1336
+q1440.attr.CreateProcessW.process.ACE_count_too_large	OK	0x00000000	-	0/1336
+q1440.attr.CreateProcessW.process.owner_is_no_SID	OK	0x00000000	-	0/1337
+q1440.attr.CreateProcessW.process.attributes_unreadable	OK	0x00000000	-	EXC:C0000005
+q1440.attr.CreateProcessW.process.self_relative_offset_beyond	OK	0x00000000	-	0/998
+q1440.attr.CreateProcessW.thread.unreadable	OK	0x00000000	-	0/998
+q1440.attr.CreateProcessW.thread.revision_9	OK	0x00000000	-	0/1305
+q1440.attr.CreateProcessW.thread.all_zero	OK	0x00000000	-	0/1305
+q1440.attr.CreateProcessW.thread.DACL_pointer_unreadable	OK	0x00000000	-	0/998
+q1440.attr.CreateProcessW.thread.ACL_revision_9	OK	0x00000000	-	0/1336
+q1440.attr.CreateProcessW.thread.ACL_size_0	OK	0x00000000	-	0/1336
+q1440.attr.CreateProcessW.thread.ACE_count_too_large	OK	0x00000000	-	0/1336
+q1440.attr.CreateProcessW.thread.owner_is_no_SID	OK	0x00000000	-	0/1337
+q1440.attr.CreateProcessW.thread.attributes_unreadable	OK	0x00000000	-	EXC:C0000005
+q1440.attr.CreateProcessW.thread.self_relative_offset_beyond	OK	0x00000000	-	0/998
+q1440.attr.CreateEventW.unreadable	OK	0x00000000	-	0/998
+q1440.attr.CreateEventW.revision_9	OK	0x00000000	-	0/1305
+q1440.attr.CreateEventW.all_zero	OK	0x00000000	-	0/1305
+q1440.attr.CreateEventW.DACL_pointer_unreadable	OK	0x00000000	-	0/998
+q1440.attr.CreateEventW.ACL_revision_9	OK	0x00000000	-	0/1336
+q1440.attr.CreateEventW.ACL_size_0	OK	0x00000000	-	0/1336
+q1440.attr.CreateEventW.ACE_count_too_large	OK	0x00000000	-	0/1336
+q1440.attr.CreateEventW.owner_is_no_SID	OK	0x00000000	-	0/1337
+q1440.attr.CreateEventW.attributes_unreadable	OK	0x00000000	-	EXC:C0000005
+q1440.attr.CreateEventW.self_relative_offset_beyond	OK	0x00000000	-	0/998
+q1440.attr.end	INFO	-	-	starts=1

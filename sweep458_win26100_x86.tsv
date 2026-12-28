@@ -1,0 +1,129 @@
+#oracle v2 suite=q1440rest29 ptr=4 groups=6
+q1440.res.one_added	OK	0x00000000	-	before: attributes=2024 created=2001 written=2002 links=2 same_file=1 link_size_is_the_same=1 checksum=12345 dacl=D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU) | begin/19
+q1440.res.nothing_changed	OK	0x00000000	-	before: attributes=2024 created=2001 written=2002 links=2 same_file=1 link_size_is_the_same=1 checksum=12345 dacl=D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU) | begin/19
+q1440.res.discarded	OK	0x00000000	-	before: attributes=2024 created=2001 written=2002 links=2 same_file=1 link_size_is_the_same=1 checksum=12345 dacl=D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU) | begin/19
+q1440.res.missing_removed	OK	0x00000000	-	before: attributes=2024 created=2001 written=2002 links=2 same_file=1 link_size_is_the_same=1 checksum=12345 dacl=D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU) | begin/19
+q1440.res.missing_removed_and_one_added	OK	0x00000000	-	before: attributes=2024 created=2001 written=2002 links=2 same_file=1 link_size_is_the_same=1 checksum=12345 dacl=D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU) | begin/19
+q1440.res.readonly	OK	0x00000000	-	before: attributes=2027 created=2001 written=2002 links=2 same_file=1 link_size_is_the_same=1 checksum=12345 dacl=D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU) | begin/19
+q1440.res.one_added.plain_file	OK	0x00000000	-	before: attributes=20 created=2001 written=2002 links=2 same_file=1 link_size_is_the_same=1 checksum=12345 dacl=D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LA) | add=1 | end=1 after: attributes=20 created=2026 written=now links=1 same_file=0 link_size_is_the_same=0 checksum=12345 dacl=D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LA)
+q1440.res.one_added.plain_file_own_dacl	OK	0x00000000	-	before: attributes=20 created=2001 written=2002 links=2 same_file=1 link_size_is_the_same=1 checksum=12345 dacl=D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU) | add=1 | end=1 after: attributes=20 created=2026 written=now links=1 same_file=0 link_size_is_the_same=0 checksum=12345 dacl=D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LA)
+q1440.res.one_added.system	OK	0x00000000	-	before: attributes=24 created=2001 written=2002 links=2 same_file=1 link_size_is_the_same=1 checksum=12345 dacl=D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LA) | begin/19
+q1440.res.one_added.hidden	OK	0x00000000	-	before: attributes=22 created=2001 written=2002 links=2 same_file=1 link_size_is_the_same=1 checksum=12345 dacl=D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LA) | begin/19
+q1440.res.one_added.not_indexed	OK	0x00000000	-	before: attributes=2020 created=2001 written=2002 links=2 same_file=1 link_size_is_the_same=1 checksum=12345 dacl=D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LA) | add=1 | end=1 after: attributes=20 created=2026 written=now links=1 same_file=0 link_size_is_the_same=0 checksum=12345 dacl=D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LA)
+q1440.res.end	INFO	-	-	starts=1
+q1440.crt.ucrtbase.dll._cwait(-1)	OK	0x00000000	-	-1 errno=10 status=-1 handler=0
+q1440.crt.ucrtbase.dll._cwait(-2)	OK	0x00000000	-	-1 errno=10 status=-1 handler=0
+q1440.crt.ucrtbase.dll._cwait(0)	OK	0x00000000	-	-1 errno=10 status=-1 handler=0
+q1440.crt.ucrtbase.dll._cwait(1234h)	OK	0x00000000	-	-1 errno=10 status=-1 handler=0
+q1440.crt.ucrtbase.dll._spawnvp(77)	OK	0x00000000	-	-1 errno=22 handler=1 started=0
+q1440.crt.ucrtbase.dll._spawnvp(-1)	OK	0x00000000	-	-1 errno=22 handler=1 started=0
+q1440.crt.ucrtbase.dll._spawnvp(5)	OK	0x00000000	-	-1 errno=22 handler=1 started=0
+q1440.crt.ucrtbase.dll._spawnvp(3)	OK	0x00000000	-	a value errno=88 handler=0 started=1
+q1440.crt.ucrtbase.dll._spawnvp(0)	OK	0x00000000	-	0 errno=88 handler=0 started=1
+q1440.crt.ucrtbase.dll.nan.acos	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.ucrtbase.dll.nan.asin	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.ucrtbase.dll.nan.log10	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.ucrtbase.dll.nan.tgamma	OK	0x00000000	-	double=7FF8000000000000 float=7FC00000
+q1440.crt.ucrtbase.dll.nan.log	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.ucrtbase.dll.nan.sqrt	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.ucrtbase.dll.nan.acosh	OK	0x00000000	-	double=7FF8000000000000 float=7FC00000
+q1440.crt.ucrtbase.dll.nan.atanh	OK	0x00000000	-	double=7FF8000000000000 float=7FC00000
+q1440.crt.ucrtbase.dll.nan.log2	OK	0x00000000	-	double=7FF8000000000000 float=7FC00000
+q1440.crt.ucrtbase.dll.nan.log1p	OK	0x00000000	-	double=7FF8000000000000 float=7FC00000
+q1440.crt.ucrtbase.dll.nan.lgamma	OK	0x00000000	-	double=7FF0000000000000 float=7F800000
+q1440.crt.ucrtbase.dll.nan.sin	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.ucrtbase.dll.nan.cos	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.ucrtbase.dll.nan.tan	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.ucrtbase.dll.nan.y0	OK	0x00000000	-	no double no float
+q1440.crt.ucrtbase.dll.nan._y0	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.ucrtbase.dll.nan.exp	OK	0x00000000	-	double=3FF0000000000000 no float
+q1440.crt.ucrtbase.dll.nan.pow(-1,0.5)	OK	0x00000000	-	double=FFF8000000000000
+q1440.crt.ucrtbase.dll.nan.fmod(1,0)	OK	0x00000000	-	double=FFF8000000000000
+q1440.crt.msvcrt.dll._cwait(-1)	OK	0x00000000	-	-1 errno=10 status=77 handler=0
+q1440.crt.msvcrt.dll._cwait(-2)	OK	0x00000000	-	-1 errno=10 status=77 handler=0
+q1440.crt.msvcrt.dll._cwait(0)	OK	0x00000000	-	-1 errno=10 status=-1 handler=0
+q1440.crt.msvcrt.dll._cwait(1234h)	OK	0x00000000	-	-1 errno=10 status=-1 handler=0
+q1440.crt.msvcrt.dll._spawnvp(77)	OK	0x00000000	-	-1 errno=22 handler=0 started=0
+q1440.crt.msvcrt.dll._spawnvp(-1)	OK	0x00000000	-	-1 errno=22 handler=0 started=0
+q1440.crt.msvcrt.dll._spawnvp(5)	OK	0x00000000	-	-1 errno=22 handler=0 started=0
+q1440.crt.msvcrt.dll._spawnvp(3)	OK	0x00000000	-	a value errno=88 handler=0 started=1
+q1440.crt.msvcrt.dll._spawnvp(0)	OK	0x00000000	-	0 errno=88 handler=0 started=1
+q1440.crt.msvcrt.dll.nan.acos	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.msvcrt.dll.nan.asin	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.msvcrt.dll.nan.log10	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.msvcrt.dll.nan.tgamma	OK	0x00000000	-	no double no float
+q1440.crt.msvcrt.dll.nan.log	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.msvcrt.dll.nan.sqrt	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.msvcrt.dll.nan.acosh	OK	0x00000000	-	no double no float
+q1440.crt.msvcrt.dll.nan.atanh	OK	0x00000000	-	no double no float
+q1440.crt.msvcrt.dll.nan.log2	OK	0x00000000	-	no double no float
+q1440.crt.msvcrt.dll.nan.log1p	OK	0x00000000	-	no double no float
+q1440.crt.msvcrt.dll.nan.lgamma	OK	0x00000000	-	no double no float
+q1440.crt.msvcrt.dll.nan.sin	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.msvcrt.dll.nan.cos	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.msvcrt.dll.nan.tan	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.msvcrt.dll.nan.y0	OK	0x00000000	-	no double no float
+q1440.crt.msvcrt.dll.nan._y0	OK	0x00000000	-	double=FFF8000000000000 no float
+q1440.crt.msvcrt.dll.nan.exp	OK	0x00000000	-	double=3FF0000000000000 no float
+q1440.crt.msvcrt.dll.nan.pow(-1,0.5)	OK	0x00000000	-	double=FFF8000000000000
+q1440.crt.msvcrt.dll.nan.fmod(1,0)	OK	0x00000000	-	double=FFF8000000000000
+q1440.crt.end	INFO	-	-	starts=1
+q1440.dev.DefineDosDevice.a_folder	OK	0x00000000	-	before=0 define=1 X in GetLogicalDrives=1 type=3 query=\??\ attributes=10 | child: X in GetLogicalDrives=1 type=3 query=1 attributes=10 | remove=1 X in GetLogicalDrives=0
+q1440.dev.restart_of_a_child.ALL	OK	0x00000000	-	restart=0 [-again 29] size=10 flags=3 recovery=0 callback=1 parameter=29 interval=7000 flags=0
+q1440.dev.restart_of_a_child.QUERY_LIMITED	OK	0x00000000	-	restart=80070005 [] size=100 flags=0 recovery=80070005 callback=0 parameter=0 interval=0 flags=0
+q1440.dev.restart_of_a_child.QUERY	OK	0x00000000	-	restart=80070005 [] size=100 flags=0 recovery=80070005 callback=0 parameter=0 interval=0 flags=0
+q1440.dev.restart_of_a_child.VM_READ	OK	0x00000000	-	restart=D0000022 [] size=100 flags=0 recovery=D0000022 callback=0 parameter=0 interval=0 flags=0
+q1440.dev.restart_of_a_child.VM_READ.QUERY_LIMITED	OK	0x00000000	-	restart=0 [-again 29] size=10 flags=3 recovery=0 callback=1 parameter=29 interval=7000 flags=0
+q1440.dev.restart_of_a_child.VM_READ.QUERY	OK	0x00000000	-	restart=0 [-again 29] size=10 flags=3 recovery=0 callback=1 parameter=29 interval=7000 flags=0
+q1440.dev.end	INFO	-	-	starts=1
+q1440.power.callback.CONSOLE_DISPLAY_STATE	OK	0x00000000	-	0 handle=1 | called on return 0, after 0.5 s 1 thread=another type=8013 guid_is_the_same=1 length=4 data=1 | unregister=0
+q1440.power.callback.POWERSCHEME_PERSONALITY	OK	0x00000000	-	0 handle=1 | called on return 0, after 0.5 s 1 thread=another type=8013 guid_is_the_same=1 length=16 data=8C5E7FDA | set high performance=0 calls=0 data=8C5E7FDA | set back=0 calls=0 | unregister=0
+q1440.power.callback.unknown_guid	OK	0x00000000	-	0 handle=1 | called on return 0, after 0.5 s 0 | unregister=0
+q1440.power.window.CONSOLE_DISPLAY_STATE	OK	0x00000000	-	87 handle=0 | on return 0 after 0.5 s 0 data=0
+q1440.power.window.POWERSCHEME_PERSONALITY	OK	0x00000000	-	87 handle=0 | on return 0 after 0.5 s 0 data=0
+q1440.power.end	INFO	-	-	starts=1
+q1440.null.IsWow64Process.NULL	OK	0x00000000	-	1 error=kept out=0
+q1440.null.IsWow64Process2.NULL	OK	0x00000000	-	1 error=kept out=0/8664
+q1440.null.GetGuiResources.NULL	OK	0x00000000	-	0 error=87
+q1440.null.GetGuiResources.peak.NULL	OK	0x00000000	-	0 error=87
+q1440.null.CheckRemoteDebuggerPresent.NULL	OK	0x00000000	-	0 error=87 out=0
+q1440.null.GetPriorityClass.NULL	OK	0x00000000	-	0 error=6
+q1440.null.IsWow64Process.a_thread	OK	0x00000000	-	0 error=6 out=77
+q1440.null.IsWow64Process2.a_thread	OK	0x00000000	-	0 error=6 out=7/7
+q1440.null.GetGuiResources.a_thread	OK	0x00000000	-	0 error=87
+q1440.null.GetGuiResources.peak.a_thread	OK	0x00000000	-	0 error=87
+q1440.null.CheckRemoteDebuggerPresent.a_thread	OK	0x00000000	-	0 error=6 out=77
+q1440.null.GetPriorityClass.a_thread	OK	0x00000000	-	0 error=6
+q1440.null.IsWow64Process.an_event	OK	0x00000000	-	0 error=6 out=77
+q1440.null.IsWow64Process2.an_event	OK	0x00000000	-	0 error=6 out=7/7
+q1440.null.GetGuiResources.an_event	OK	0x00000000	-	0 error=87
+q1440.null.GetGuiResources.peak.an_event	OK	0x00000000	-	0 error=87
+q1440.null.CheckRemoteDebuggerPresent.an_event	OK	0x00000000	-	0 error=6 out=77
+q1440.null.GetPriorityClass.an_event	OK	0x00000000	-	0 error=6
+q1440.null.IsWow64Process.closed	OK	0x00000000	-	0 error=6 out=77
+q1440.null.IsWow64Process2.closed	OK	0x00000000	-	0 error=6 out=7/7
+q1440.null.GetGuiResources.closed	OK	0x00000000	-	0 error=87
+q1440.null.GetGuiResources.peak.closed	OK	0x00000000	-	0 error=87
+q1440.null.CheckRemoteDebuggerPresent.closed	OK	0x00000000	-	0 error=6 out=77
+q1440.null.GetPriorityClass.closed	OK	0x00000000	-	0 error=6
+q1440.null.end	INFO	-	-	starts=1
+q1440.change.0	OK	0x00000000	-	find=refused/87 read=0/87
+q1440.change.1	OK	0x00000000	-	find=handle read=waits
+q1440.change.80	OK	0x00000000	-	find=handle read=waits
+q1440.change.81	OK	0x00000000	-	find=handle read=waits
+q1440.change.200	OK	0x00000000	-	find=handle read=waits
+q1440.change.201	OK	0x00000000	-	find=handle read=waits
+q1440.change.1000	OK	0x00000000	-	find=refused/87 read=0/87
+q1440.change.1001	OK	0x00000000	-	find=refused/87 read=0/87
+q1440.change.17F	OK	0x00000000	-	find=handle read=waits
+q1440.change.1FF	OK	0x00000000	-	find=handle read=waits
+q1440.change.FFF	OK	0x00000000	-	find=handle read=waits
+q1440.change.20	OK	0x00000000	-	find=handle read=waits
+q1440.change.21	OK	0x00000000	-	find=handle read=waits
+q1440.change.40	OK	0x00000000	-	find=handle read=waits
+q1440.change.80000000	OK	0x00000000	-	find=refused/87 read=0/87
+q1440.change.80000001	OK	0x00000000	-	find=refused/87 read=0/87
+q1440.change.FFFFFFFF	OK	0x00000000	-	find=refused/87 read=0/87
+q1440.change.400	OK	0x00000000	-	find=handle read=waits
+q1440.change.800	OK	0x00000000	-	find=handle read=waits
+q1440.change.end	INFO	-	-	starts=1

@@ -1,0 +1,93 @@
+#oracle v2 suite=s128 ptr=8 groups=9
+q1440.env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.env.process	INFO	-	-	ptr=8 wow64=0 session=2 min_app=0000000000010000 max_app=00007FFFFFFEFFFF granularity=0x10000 virtual_mib=134217727 physical_mib=16378 commit_mib=19322
+q1440.env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.env.end	INFO	-	-	starts=1
+q1440.rp_s127.S128-RP-01.loadlib_search_and_dlldir_safe	OK	1	0	conf=1/kept dld=1/kept hres=0/87 sdd=0/87,0/87 rel=0/87 emp=0/87 nul=-1/kept/C0000005 abs=1,1/kept rem0=-1/kept/C0000005
+q1440.rp_s127.S128-RP-02.msi_summary_info_persist_diag	OK	1	0	set=0/0/0/0/0/0 bef=cnt:2,n:0:30:S128Title,f:0:30:S128Title,i:0:3:42 aft=cnt:0,n:0:0:,f:0:0:,z:0:0,i:0:0:-1 fr=0:2:0:30:S128Title:0:42 com=0:0:2:0:30:S128Title:0:42
+q1440.rp_s127.end	INFO	-	-	starts=2
+q1440.wo_security.S128-WO-01.sec_sid_convert_roundtrip_weird	OK	1	0	s0=0/ s15=1 s16=1/0 max=1/S-1-0xFFFFFFFFFFFF-1 ovf=0/1337 sy=1/S-1-5-18 emp=0/1337 lead=0/1337 nto=0/87
+q1440.wo_security.S128-WO-02.sec_sid_valid_len_equal_subauth	OK	1	0	a0=1/8 a8=1/40 a9=0/1337 val=0/0/0 eq=1/0 cp=0/122,0/122,1
+q1440.wo_security.S128-WO-03.sec_acl_init_addace_getace_edges	OK	1	0	rev=0/87,1,1,0/87 len=0/122,1,1:8,0/87 add=0/1344,0/1306,1 get=0/87,1,0/87 val=1/0
+q1440.wo_security.S128-WO-04.sec_acl_delete_find_info	OK	1	0	femp=1 info=0/122,1:2,1:2,0/87 del=0/87,1:1
+q1440.wo_security.S128-WO-05.sec_check_token_membership_edges	OK	1	0	w=1/1 f=1/0 nsid=0/87/1 nout=0/87 pri=0/1309 imp=1/1
+q1440.wo_security.S128-WO-06.sec_duplicate_token_ex_levels	OK	1	0	id=1 im=1 b4=0/1346 b99=0/1346 pbad=0/1346 tt0=0/87 tt3=0/87 acc0=1
+q1440.wo_security.S128-WO-07.sec_impersonate_self_revert_thread	OK	1	0	bef=0/1008 ridle=1 sidle=1 bad=0/1346 ok=1 dur=1 rev=1 aft=0/1008
+q1440.wo_security.S128-WO-08.sec_get_token_info_cb0_and_classes	OK	1	0	u=0/122/1 un=0/122 g=0/122/1 p=0/122/1 el=0/24/4 il=0/122/1 s1=0/122/4 bad=0/87
+q1440.wo_security.S128-WO-09.sec_sd_make_rel_abs_set_get	OK	1	0	rev=0/1305,0/1305,1 nd=1:1/1 msr=0/122/32,1 mas=0/122/1,1,1
+q1440.wo_security.S128-WO-10.sec_lookup_priv_and_entries	OK	1	0	lv=1,0/1313,0/1313 ln=0/122/20,0/122/20,1/19/SeShutdownPrivilege ea=0/0/1
+q1440.wo_security.S128-WO-11.sec_access_check_generic_map	OK	1	0	mgm=3 noown=0/1338 pri=0/1309 emp=1/0/5 dba=1/0/5 max=1/1/60002 z=1/0
+q1440.wo_security.end	INFO	-	-	starts=1
+q1440.wo_nt_k32.S128-WO-12.nt_rtl_init_ustr_ex_limits	OK	1	0	n=00000000 e=00000000 u66=00000000:65532/65534 u67=C0000106:0/0 u68=C0000106 a=00000000/C0000106
+q1440.wo_nt_k32.S128-WO-13.nt_rtl_dos_to_nt_pathname	OK	1	0	dot=00000000:\??\C:\foo\bar/1 sl=00000000:\??\C:\foo\bar\/0 unc=00000000:\??\UNC\srv\shr\f.txt/1 dev=00000000:\??\PhysicalDrive0/1 v=00000000:\??\C:\foo\bar. /1 emp=C0000033 con=00000000:\??\CON/0
+q1440.wo_nt_k32.S128-WO-14.nt_rtl_compare_prefix_equal_ustr	OK	1	0	lat=0/1 ss=1 grk=1 nul=-1 pre=1/0/0/1
+q1440.wo_nt_k32.S128-WO-15.nt_query_sysinfo_sizes_and_classes	OK	1	0	b0=C0000004/64 b4=C0000004/64 bex=00000000/64 p0=C0000004/12 p4=C0000004/12 pex=00000000/12 t0=00000000/0 ci=C0000004/00000000
+q1440.wo_nt_k32.S128-WO-16.nt_rtl_path_type_and_full_name	OK	1	0	t=1,2,3,4,5,6,7 fp=36/34/1/1
+q1440.wo_nt_k32.S128-WO-17.k32_disk_free_space_ex_paths	OK	1	0	nul=1 root=1 drv=1/324478056 dir=1 dsl=1 file=0/267 miss=0/3 emp=0/3 nout=1
+q1440.wo_nt_k32.S128-WO-18.k32_vol_path_name_and_logical_drives	OK	1	0	nl=1/C:\ emp=0/123 c1=0/206 c3=1/234 c4=1/C:\ lds=1/1/324478056/1 ldsa=1/1/324478056
+q1440.wo_nt_k32.S128-WO-19.k32_query_dos_device_edges	OK	1	0	c0=0/122 c4=0/122 cok=1 csl=0/6 mis=0/2 emp=0/6 n0=0/122 n4=0/122
+q1440.wo_nt_k32.S128-WO-20.k32_timer_queue_timer_edges	OK	1	0	cr=1 wf=1 fire=2 chg=1/324478056 dinv=1 dnul=0/87 dq=1
+q1440.wo_nt_k32.S128-WO-21.k32_register_wait_single_obj	OK	1	0	sig=1/1/1/1 tmo=1/1/2/1 inv=0/87
+q1440.wo_nt_k32.S128-WO-22.k32_env_expand_and_set_edges	OK	1	0	set=0/87,0/87,1 get=5/5/5/4 exp=13:x%S128_ENV_K,5:a%%b,5
+q1440.wo_nt_k32.S128-WO-23.k32_mutex_sem_event_open_dups	OK	1	0	dup=1/183/1 oe0=0/5 sem0=0/87 semov=0/298 mun=0/288
+q1440.wo_nt_k32.S128-WO-24.nt_rtl_hash_guid_time_helpers	OK	1	0	h=00000000/00000000/0/C000000D g=00000000/C000000D/00000000/1 tf=1/0/0
+q1440.wo_nt_k32.end	INFO	-	-	starts=1
+q1440.wo_user32.S128-WO-25.u32_dlgitem_int_overflow_whitespace	OK	1	0	fmt=-42/4294967254 max=1/2147483647 ovs=0/0 min=0/80000000 ovm=0/0 umax=1/FFFFFFFF ovu=0/0
+q1440.wo_user32.S128-WO-26.u32_check_dlg_button_3state_radio	OK	1	0	ind=1/2 mis=0/1421/0 rad=1:0,1,0
+q1440.wo_user32.S128-WO-27.u32_menu_2pass_miim_string_count	OK	1	0	cnt=-1/1401,0,2 p1=1/9 p2=1/9:AlphaBeta tr=1/3:Alp sep=1/0/1 oob=0/1456
+q1440.wo_user32.S128-WO-28.u32_scrollinfo_clamp_and_trackpos	OK	1	0	hi=81/81 lo=10/10 pg0=100/100 sp=100 bcb=1
+q1440.wo_user32.S128-WO-29.u32_rect_subtract_offset_inflate_empty	OK	1	0	full=0 h=3 cor=3 al=3 eqe=0 inf=1:30,0 off=1:5
+q1440.wo_user32.S128-WO-30.u32_invalidate_getupdate_validate_rect	OK	1	0	init=0 iemp=1/0 ia=1/0:0,0,0,0 nptr=0 val=1/0 bad=1/1400 badr=1/1400 vbad=0/1400 rwbad=0/1400
+q1440.wo_user32.S128-WO-31.u32_client_screen_invalid_hwnd	OK	1	0	ok=1:105,207/1:5,7 nul=0/1400 cbad=0/1400 sbad=0/1400
+q1440.wo_user32.S128-WO-32.u32_setwindowshookex_invalid_ids	OK	1	0	m1=0/1426 i99=0/1426 np=0/1427 ll=0/1429 gl=0/1428 ok=1/1 un=0/1404
+q1440.wo_user32.S128-WO-33.u32_window_prop_and_text_edges	OK	1	0	p=1/1/1/1/1/1 txt=0/0/2:He swtn=1/0
+q1440.wo_user32.S128-WO-34.u32_class_long_extra_and_parent	OK	1	0	cl=1/1413,1/1413 own=1/1/1/1 ch=1/1/1
+q1440.wo_user32.S128-WO-35.u32_enum_child_and_clipboard_edge	OK	1	0	ec=0/1/kept sc=0/1418 rcf=0/324478056 gcf=0
+q1440.wo_user32.end	INFO	-	-	starts=1
+q1440.wo_com_rpc.S128-WO-36.rpc_uuid_from_to_string_edges	OK	1	0	nul=0/1 emp=1705 lu=0/0/1 br=1705 sp=1705 sh=1705 a=0 rt=1 cmp=-1
+q1440.wo_com_rpc.S128-WO-37.ole_string_from_guid2_exact_cch	OK	1	0	r=0/0/0:1/39:1/39
+q1440.wo_com_rpc.S128-WO-38.ole_clsid_progid_invalid_strings	OK	1	0	nul=00000000/1 emp=800401F3 nob=800401F3 bad=800401F3 unk=800401F3 pe=800401F3 pu=800401F3 rev=80040154 sfc=00000000/1
+q1440.wo_com_rpc.S128-WO-39.ole_stg_create_docfile_flag_conflicts	OK	1	0	crro=800300FF dirdn=800300FF dirok=00000000 trdn=00000000 tmp=00000000 is=00000000/00000001/80030002
+q1440.wo_com_rpc.S128-WO-40.ole_stg_substorage_stream_stat	OK	1	0	cr=00000000 s1=00000000 dup=80030050 om=80030002 sub=00000000 ren=00000000 dm=80030002 st=00000000/1,00000000/1
+q1440.wo_com_rpc.S128-WO-41.ole_hglobal_stream_copyto_past_eof	OK	1	0	sk=00000000 rd=00000000/0 sz1=6 cp0=00000000 cp4=00000000/4/4 cpn=00000000 ss=00000000/2 gh=00000000/1
+q1440.wo_com_rpc.S128-WO-42.ole_bindctx_item_file_moniker	OK	1	0	bc=00000000/00000000 bosm=00000000 eq=00000000/00000001 heq=1 dn=00000000:!ItemA sys=4/2
+q1440.wo_com_rpc.S128-WO-43.ole_composite_pointer_anti_moniker	OK	1	0	sys=1/3/5/7 comp=00000000/1 xeq=00000001
+q1440.wo_com_rpc.S128-WO-44.ole_propmap_variant_clear_copy	OK	1	0	w=00000000/1 b=00000000/1 cpbad=80020008 clbad=80030057 clnul=00000000
+q1440.wo_com_rpc.S128-WO-45.rpc_string_binding_compose_parse	OK	1	0	cmp=0 prs=0:ncacn_ip_tcp/127.0.0.1/135 from=0 bad=1700/1700
+q1440.wo_com_rpc.end	INFO	-	-	starts=1
+q1440.wo_media_gfx.S128-WO-46.mf_attributes_crud_compare_copy	OK	1	0	miss=C00D36E6 sm=8007007A as=00000000/00000000/0/C00D36E6 ci=00000000/1 cp=00000000 cmp=00000000/1 del=0
+q1440.wo_media_gfx.S128-WO-47.mf_media_type_isequal_flags	OK	1	0	gm0=C00D36E6 eq0=80070057/0 eq1=00000000/F eq2=00000000/F eq3=00000001/9
+q1440.wo_media_gfx.S128-WO-48.mf_memory_buffer_len_lock_align	OK	1	0	ml=64 cl0=0 set=00000000/00000000/80070057 lk=00000000:64/64 ul=00000000 lkn=00000000 al=00000000/1 z=00000000
+q1440.wo_media_gfx.S128-WO-49.mf_sample_buffers_total_len_time	OK	1	0	e=0/0 bi0=80070057 st0=C00D36C8 sd0=C00D36C9 two=2/35 ctc=00000000/35
+q1440.wo_media_gfx.S128-WO-50.dshow_filtergraph_media_type_edges	OK	1	0	cr=00000000 ff=80040216 rm=80004003 rf=80040216 gs=00000000/0 gd=80004001
+q1440.wo_media_gfx.S128-WO-51.d2d1_path_geometry_empty_bounds_sink	OK	1	0	f=00000000 gb0=88990001/inf:0/99/99 gb1=00000000:10,20,50,80/1/4 hit=1/0 op2=88990001
+q1440.wo_media_gfx.S128-WO-52.d2d1_rect_ellipse_rounded_geom_area	OK	1	0	rect=00000000:1600/00000000:160 ell=00000000/0 grpn=80004005/C0000005 grp0=00000000/00000000/inf:0
+q1440.wo_media_gfx.S128-WO-53.wic_bitmap_create_copypixels_edges	OK	1	0	00=80070057 40=80070057 all=00000000 sub=00000000 oob=80070057 w0=80070057 str=80070057 cb=88982F8C nul=80070057
+q1440.wo_media_gfx.S128-WO-54.wic_bitmap_from_memory_and_clipper	OK	1	0	mem=80070057/88982F8C/80070057/00000000 clip=80070057/00000000/88982F04 sc0=80070057
+q1440.wo_media_gfx.S128-WO-55.dwrite_layout_empty_and_zero_box_metrics	OK	1	0	m0=00000000:1/1/1 mz=00000000:2/1/1 mm=2 glm=8007007A/2,00000000/2 ht=00000000/0
+q1440.wo_media_gfx.S128-WO-56.dwrite_text_format_setters_validation	OK	1	0	e=80070057/80070057/80070057/80070057/80070057 tab=80070057/80070057/00000000 nm=5/8007007A/00000000
+q1440.wo_media_gfx.S128-WO-57.dwrite_factory_fontcollection_and_numsub	OK	1	0	ns=80070057/00000000 tyo=80070057 ffm=00000000/0/FFFFFFFF rp=00000000/1
+q1440.wo_media_gfx.end	INFO	-	-	starts=1
+q1440.wo_net_dns_iphlp.S128-WO-58.ws2_getaddrinfo_null_port0_numerichost	OK	1	0	nn=11001 p0=0/0 nh=11001/0 bf=10047 bs=10044 w=11001/11001
+q1440.wo_net_dns_iphlp.S128-WO-59.ws2_getnameinfo_undersized_bufs	OK	1	0	h4=122 s2=122 hnul=0 both=0 sal=10014 wh4=10014 wok=0
+q1440.wo_net_dns_iphlp.S128-WO-60.iphlp_getadaptersaddresses_size_and_flags	OK	1	0	np=87 z=111/1 sm=111/1 bf=87 ok=0
+q1440.wo_net_dns_iphlp.S128-WO-61.ws2_address_to_string_undersized	OK	1	0	w0=-1/10014/15 sm=-1/10014/15 ok=0/15:127.0.0.1:8080 a0=-1/10014/15 bad=-1/10014
+q1440.wo_net_dns_iphlp.S128-WO-62.ws2_ioctl_fionread_oob_linger	OK	1	0	inv=-1/10038 nul=-1/10014 r5=0/5 wb=-1/10035
+q1440.wo_net_dns_iphlp.S128-WO-63.iphlp_get_if_table_and_ipaddr	OK	1	0	it=122/1 ia=122/1 it2=0 bi=0/1
+q1440.wo_net_dns_iphlp.S128-WO-64.iphlp_network_params_and_per_adapter	OK	1	0	np=111/1 ai=111 ni=0/1 st=0/0/87
+q1440.wo_net_dns_iphlp.S128-WO-65.dns_validate_name_and_compare	OK	1	0	val=0/123/9556/0/123/0/9560 cmp=1/1/0
+q1440.wo_net_dns_iphlp.S128-WO-66.ws2_hton_ntoh_inet_ntoa_ntop_v6	OK	1	0	w0=4294967295/87 en=0,-1/10038 pton=0,-1/10047 ntop=0/10022
+q1440.wo_net_dns_iphlp.end	INFO	-	-	starts=1
+q1440.wo_nls_time.S128-WO-67.nls_date_time_format_ex_null_cch0	OK	1	0	d=1/11/0:122/11:2024-02-29/0:87 t=1/9/0:122/9:13:05:09/0:87
+q1440.wo_nls_time.S128-WO-68.nls_compare_string_ex_casing_flags	OK	1	0	ci=2 tr=2/3 emp=2 dig=1 bad=0/1004
+q1440.wo_nls_time.S128-WO-69.nls_lcmapstringex_upper_lower_sortkey	OK	1	0	u=3/0:122/3:ABC sk=1/1/1 conf=1/324478056 z=0/87
+q1440.wo_nls_time.S128-WO-70.nls_foldstringw_precomposed_digits	OK	1	0	p0=1 p=3 c=5 d=7 sm=0/122 z0=0/1004 cf=0/1004
+q1440.wo_nls_time.S128-WO-71.time_systime_to_filetime_calendar	OK	1	0	l24=1 nl23=0/87 l2000=1 nl1900=0/87 m13=0/87 y1600=0/87 y1601=1/1 ms=0/87
+q1440.wo_nls_time.S128-WO-72.time_filetime_to_systime_max_overflow	OK	1	0	z=1 max=1/30828 hi=0/87 all=0/87 ms=1:0,1:1
+q1440.wo_nls_time.S128-WO-73.time_tz_specific_local_and_back	OK	1	0	w=1/17 s=1/16 b=1/12 bad=0/87
+q1440.wo_nls_time.S128-WO-74.nls_enum_and_isvalid_locale_name	OK	1	0	v=1/1/0/0 gi=3,2:1252,0/122 lcid=007F l2n=1/1
+q1440.wo_nls_time.S128-WO-75.nls_multibyte_codepage_strict	OK	1	0	ov=0/1113 tr=0/1113 lone=0/1113 pair=4 badf=1/324478056 defc=1/324478056
+q1440.wo_nls_time.S128-WO-76.nls_get_string_type_w_and_char_info	OK	1	0	c1=1:0381,0220,0248,0248,0248 c2=1:1 bad=0/1004 z=0/87 m1=1/0220
+q1440.wo_nls_time.S128-WO-77.k32_dos_time_and_filetime_compare	OK	1	0	cmp=-1/0/1 dok=1 rt=1:0021/0000 m13=0/87 s30=0 f1601=0/87
+q1440.wo_nls_time.S128-WO-78.nls_normalize_string_and_isnormalized	OK	1	0	is=1/0 est=1 kc=3 sm=-4/122 z=0/0 oth=0/87
+q1440.wo_nls_time.end	INFO	-	-	starts=1

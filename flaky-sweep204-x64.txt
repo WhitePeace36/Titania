@@ -1,0 +1,4 @@
+q1440.lastrel.Draw.DrawGlyphRun_releases
+q1440.lastrel.Draw.DrawGlyphRun_releases.with_an_effect
+q1440.lastrel.Draw.nobody_releases.with_an_effect
+q1440.lastrel.Draw.the_inline_object_releases

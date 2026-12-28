@@ -1,0 +1,6 @@
+1	cmd.batch.for_l_step_0.y.event.after_ctrl_c	runs	ready|^CThe system cannot find message text for message number 0x237b in the message file for Application.||
+2	cmd.batch.for_l_step_0.y.event.after_ctrl_c	runs	ready|^CTerminate batch job (Y/N)?|
+3	cmd.batch.for_l_step_0.y.event.after_ctrl_c	runs	ready|^CThe system cannot find message text for message number 0x237b in the message file for Application.||
+1	cmd.batch.for_l_step_0.y.event.after_the_answer	FF	ready|^CThe system cannot find message text for message number 0x237b in the message file for Application.|y||
+2	cmd.batch.for_l_step_0.y.event.after_the_answer	FF	ready|^CTerminate batch job (Y/N)? y||
+3	cmd.batch.for_l_step_0.y.event.after_the_answer	FF	ready|^CThe system cannot find message text for message number 0x237b in the message file for Application.|y||

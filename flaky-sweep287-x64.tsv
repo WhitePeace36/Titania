@@ -1,0 +1,15 @@
+1	compobj.41_posted_QUIT_thread_posts.at_once	80010115 index=99 handled: 3e0 3e0 peek_DDE: none peek_DDE: none peek_QUIT: 12(own,41) left:
+2	compobj.41_posted_QUIT_thread_posts.at_once	80010115 index=99 handled: 3e0 3e0 peek_DDE: 12(null,41) peek_DDE: none peek_QUIT: none left:
+3	compobj.41_posted_QUIT_thread_posts.at_once	80010115 index=99 handled: 3e0 3e0 peek_DDE: none peek_DDE: none peek_QUIT: 12(own,41) left:
+1	compobj.42_posted_QUIT_thread_sends.at_once	80010115 index=99 handled: 3e0 peek_DDE: none peek_DDE: none peek_QUIT: 12(own,42) left:
+2	compobj.42_posted_QUIT_thread_sends.at_once	80010115 index=99 handled: 3e0 peek_DDE: none peek_DDE: none peek_QUIT: 12(own,42) left:
+3	compobj.42_posted_QUIT_thread_sends.at_once	80010115 index=99 handled: 3e0 peek_DDE: 12(null,42) peek_DDE: none peek_QUIT: none left:
+1	quit.Peek_REMOVE.NULL.0_0.PostQuit_and_paint	1/0 12(null,1) second: 1 f(own,0) wait: 0 left: 60(other,-2147483647) f(own,0)
+2	quit.Peek_REMOVE.NULL.0_0.PostQuit_and_paint	1/0 12(null,1) second: 1 f(own,0) wait: 258 left: f(own,0)
+3	quit.Peek_REMOVE.NULL.0_0.PostQuit_and_paint	1/0 12(null,1) second: 1 f(own,0) wait: 258 left: f(own,0)
+1	quit.Peek_REMOVE.NULL.0_0.PostQuit_and_timer	1/0 12(null,1) second: 1 113(own,5) wait: 258 left:
+2	quit.Peek_REMOVE.NULL.0_0.PostQuit_and_timer	1/0 12(null,1) second: 1 113(own,5) wait: 258 left:
+3	quit.Peek_REMOVE.NULL.0_0.PostQuit_and_timer	1/0 12(null,1) second: 1 113(own,5) wait: 258 left: 113(own,5)
+1	quit.Peek_REMOVE.NULL.DDE_FIRST_only.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 0 left: f(own,0)
+2	quit.Peek_REMOVE.NULL.DDE_FIRST_only.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 0 left: f(own,0)
+3	quit.Peek_REMOVE.NULL.DDE_FIRST_only.PostQuit_and_paint	1/0 12(null,1) second: 0 wait: 0 left: 60(other,-2147483647) 60(other,-2147483647) f(own,0) 60(other,-2147483642) c0c9(own,0)

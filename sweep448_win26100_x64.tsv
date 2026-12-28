@@ -1,0 +1,141 @@
+#oracle v2 suite=q1440job29 ptr=8 groups=9
+q1440.codes.ExitProcess.00000000	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.00000001	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.00000007	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.00000103	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.40010004	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.40010005	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.80000001	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.80000002	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.80000003	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.80000004	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C0000001	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C0000005	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C0000006	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C000001D	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C0000025	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C0000026	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C000008C	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C000008D	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C000008E	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C0000093	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C0000094	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C0000095	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C0000096	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C00000FD	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C0000135	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C0000142	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C000013A	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C0000374	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C0000409	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.C0000420	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.E06D7363	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.E0434352	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.FFFFFFFF	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.ExitProcess.0000DEAD	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.TerminateProcess.00000000	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.TerminateProcess.00000001	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.00000007	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.00000103	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.TerminateProcess.40010004	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.40010005	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.80000001	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.TerminateProcess.80000002	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.80000003	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.80000004	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.TerminateProcess.C0000001	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.C0000005	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.C0000006	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.TerminateProcess.C000001D	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.C0000025	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.C0000026	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.TerminateProcess.C000008C	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.C000008D	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.C000008E	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.TerminateProcess.C0000093	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.C0000094	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.C0000095	OK	0x00000000	-	 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.TerminateProcess.C0000096	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.C00000FD	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.C0000135	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.TerminateProcess.C0000142	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.C000013A	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.C0000374	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.TerminateProcess.C0000409	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.C0000420	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.E06D7363	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.TerminateProcess.E0434352	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.FFFFFFFF	OK	0x00000000	-	 not asked
+q1440.codes.TerminateProcess.0000DEAD	OK	0x00000000	-	 NEW(member) EXIT(member) ACTIVE_ZERO
+q1440.codes.an_access_violation	OK	0x00000000	-	 code=C0000005 NEW(member) ABNORMAL_EXIT(member) ACTIVE_ZERO
+q1440.codes.end	INFO	-	-	starts=1
+q1440.closed.job_handle_stays	OK	0x00000000	-	 first: NEW(member) | after the close: none | the member is in a job=1 |makes a child: NEW(another) EXIT(another) EXIT(member) ACTIVE_ZERO | the member says 101
+q1440.closed.job_handle_closed	OK	0x00000000	-	 first: NEW(member) | after the close: none | the member is in a job=1 |makes a child: none | the member says 101
+q1440.closed.job_handle_closed.limit_of_one_process	OK	0x00000000	-	 first: NEW(member) | after the close: none | the member is in a job=1 |makes a child: none | the member says 2816
+q1440.closed.job_handle_closed.KILL_ON_JOB_CLOSE	OK	0x00000000	-	 first: NEW(member) | after the close: none | the member says 0
+q1440.closed.job_handle_closed.member_ended_by_TerminateProcess	OK	0x00000000	-	 first: NEW(member) | after the close: none | the member is in a job=1 |ended: none | the member says 9
+q1440.closed.job_handle_stays.limit_of_one_process	OK	0x00000000	-	 first: NEW(member) | after the close: none | the member is in a job=1 |makes a child: ACTIVE_PROCESS_LIMIT EXIT(member) ACTIVE_ZERO | the member says 2816
+q1440.closed.end	INFO	-	-	starts=1
+q1440.null.no_job_of_mine	OK	0x00000000	-	in=1 limits=1(flags=0 active_limit=0) list=1(all=11 in_list=11) sums=1(total=284 active=11)
+q1440.null.one_job	OK	0x00000000	-	in=1 limits=1(flags=8 active_limit=50) list=1(all=1 in_list=1) sums=1(total=1 active=1)
+q1440.null.outer_and_inner	OK	0x00000000	-	in=1 limits=1(flags=408 active_limit=20) list=1(all=1 in_list=1) sums=1(total=1 active=1)
+q1440.null.outer_and_inner.inner_has_no_limits	OK	0x00000000	-	in=1 limits=1(flags=0 active_limit=0) list=1(all=1 in_list=1) sums=1(total=1 active=1)
+q1440.null.two_members_in_the_outer_one_in_the_inner	OK	0x00000000	-	in=1 limits=1(flags=408 active_limit=20) list=1(all=1 in_list=1) sums=1(total=1 active=1)
+q1440.null.breakaway	OK	0x00000000	-	 start/5
+q1440.null.end	INFO	-	-	starts=1
+q1440.sums.new_job	OK	0x00000000	-	 nothing: user=0 kernel=0 period_user_is_user=1 faults=0 total=0 active=0 terminated=0 read>=64K=0 written>=128K=0 ops=0 peak_process=0 peak_job=0 |
+q1440.sums.runs_then_ends_by_itself	OK	0x00000000	-	 at work: user=200-600ms kernel=some period_user_is_user=1 faults=>5000 total=1 active=1 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M | ended: user=200-600ms kernel=some period_user_is_user=1 faults=>5000 total=1 active=0 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M |
+q1440.sums.runs_then_TerminateProcess	OK	0x00000000	-	 at work: user=200-600ms kernel=some period_user_is_user=1 faults=>5000 total=1 active=1 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M | ended: user=200-600ms kernel=some period_user_is_user=1 faults=>5000 total=1 active=0 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M |
+q1440.sums.runs_then_TerminateJobObject	OK	0x00000000	-	 at work: user=200-600ms kernel=some period_user_is_user=1 faults=>5000 total=1 active=1 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M | ended: user=200-600ms kernel=some period_user_is_user=1 faults=>5000 total=1 active=0 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M |
+q1440.sums.refused_by_ACTIVE_PROCESS_limit	OK	0x00000000	-	 at work: user=200-600ms kernel=some period_user_is_user=1 faults=>5000 total=1 active=1 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M | assign/1816 second=lives after the refused one: user=200-600ms kernel=some period_user_is_user=1 faults=>5000 total=1 active=1 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M | ended: user=200-600ms kernel=some period_user_is_user=1 faults=>5000 total=1 active=0 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M |
+q1440.sums.over_PROCESS_TIME_limit	OK	0x00000000	-	 at work: user=200-600ms kernel=some period_user_is_user=1 faults=>5000 total=1 active=1 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M | code=0 ended: user=200-600ms kernel=some period_user_is_user=1 faults=>5000 total=1 active=0 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M |
+q1440.sums.over_JOB_TIME_limit	OK	0x00000000	-	 at work: user=200-600ms kernel=some period_user_is_user=1 faults=>5000 total=1 active=1 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M | code=0 ended: user=200-600ms kernel=some period_user_is_user=1 faults=>5000 total=1 active=0 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M |
+q1440.sums.over_PROCESS_MEMORY_limit	OK	0x00000000	-	 at work: user=0 kernel=0 period_user_is_user=1 faults=some total=1 active=0 terminated=0 read>=64K=0 written>=128K=0 ops=0 peak_process=some peak_job=some | code=111 ended: user=0 kernel=0 period_user_is_user=1 faults=some total=1 active=0 terminated=0 read>=64K=0 written>=128K=0 ops=0 peak_process=some peak_job=some |
+q1440.sums.ends_with_an_access_violation	OK	0x00000000	-	 at work: user=200-600ms kernel=some period_user_is_user=1 faults=>5000 total=1 active=1 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M | code=C0000005 ended: user=200-600ms kernel=some period_user_is_user=1 faults=>5000 total=1 active=0 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M |
+q1440.sums.two_members_one_after_the_other	OK	0x00000000	-	 at work: user=200-600ms kernel=0 period_user_is_user=1 faults=>5000 total=1 active=1 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M | ended: user=200-600ms kernel=0 period_user_is_user=1 faults=>5000 total=1 active=0 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M | the second ended too: user=0.6-1.5s kernel=some period_user_is_user=1 faults=>5000 total=2 active=0 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M |
+q1440.sums.assigned_after_its_work	OK	0x00000000	-	 at work: user=200-600ms kernel=0 period_user_is_user=1 faults=>5000 total=1 active=1 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M | ended: user=200-600ms kernel=0 period_user_is_user=1 faults=>5000 total=1 active=0 terminated=0 read>=64K=1 written>=128K=1 ops=1 peak_process=>20M peak_job=>20M |
+q1440.sums.end	INFO	-	-	starts=1
+q1440.sizes.query.class12	OK	0x00000000	-	 from_0:24(returns_1234) 48:yes(returns_48) 56:yes(returns_56)
+q1440.sizes.set_zeros.class12	OK	0x00000000	-	 from_0:24 48:yes 56:yes
+q1440.sizes.default.class12	OK	0x00000000	-	 48 bytes: 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 56 bytes: 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000
+q1440.sizes.set_IoReadBytes_100_then_query.class12	OK	0x00000000	-	 flag_at_32.size_48:yes flag_at_36.size_48:yes flag_at_40.size_48:yes flag_at_44.size_48:yes flag_at_32.size_56:yes flag_at_36.size_56:yes flag_at_40.size_56:yes flag_at_44.size_56:yes | reads 48 bytes: 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 | reads 56 bytes: 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000
+q1440.sizes.query.class13	OK	0x00000000	-	 from_0:24(returns_1234) 80:yes(returns_80) 88:yes(returns_88)
+q1440.sizes.set_zeros.class13	OK	0x00000000	-	 from_0:87 from_1:24
+q1440.sizes.default.class13	OK	0x00000000	-	 80 bytes: 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 88 bytes: 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000
+q1440.sizes.query.class33	OK	0x00000000	-	 from_0:24(returns_1234) 72:yes(returns_72)
+q1440.sizes.set_zeros.class33	OK	0x00000000	-	 from_0:24 72:yes
+q1440.sizes.default.class33	OK	0x00000000	-	 72 bytes: 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000
+q1440.sizes.set_IoReadBytes_100_then_query.class33	OK	0x00000000	-	 flag_at_32.size_72:yes flag_at_36.size_72:yes flag_at_40.size_72:yes flag_at_44.size_72:yes | reads 72 bytes: 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000
+q1440.sizes.query.class34	OK	0x00000000	-	 from_0:24(returns_1234) 104:yes(returns_104)
+q1440.sizes.set_zeros.class34	OK	0x00000000	-	 from_0:24 from_104:87 from_108:24
+q1440.sizes.default.class34	OK	0x00000000	-	 104 bytes: 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000 0000000000000000
+q1440.sizes.query.class1	OK	0x00000000	-	 from_0:24(returns_1234) 48:yes(returns_48)
+q1440.sizes.set_zeros.class1	OK	0x00000000	-	 from_0:24 from_48:87 from_52:24
+q1440.sizes.query.class2	OK	0x00000000	-	 from_0:24(returns_1234) 64:yes(returns_64)
+q1440.sizes.set_zeros.class2	OK	0x00000000	-	 from_0:24 64:yes
+q1440.sizes.query.class8	OK	0x00000000	-	 from_0:24(returns_1234) 96:yes(returns_96)
+q1440.sizes.set_zeros.class8	OK	0x00000000	-	 from_0:24 from_96:87 from_100:24
+q1440.sizes.query.class9	OK	0x00000000	-	 from_0:24(returns_1234) 144:yes(returns_144)
+q1440.sizes.set_zeros.class9	OK	0x00000000	-	 from_0:24 144:yes
+q1440.sizes.end	INFO	-	-	starts=1
+q1440.waiter.two_wait.the_last_is_ended	OK	0x00000000	-	 first=77 last=0 a later Get: error 258
+q1440.waiter.two_wait.the_first_is_ended	OK	0x00000000	-	 first=0 last=77 a later Get: error 258
+q1440.waiter.one_waits_and_is_ended	OK	0x00000000	-	 first=0 last=0 a later Get: 77
+q1440.waiter.one_waits_and_is_ended.post_at_once	OK	0x00000000	-	 first=0 last=0 a later Get: 77
+q1440.waiter.two_wait.nobody_is_ended	OK	0x00000000	-	 first=0 last=77 a later Get: error 258
+q1440.waiter.one_is_suspended_and_waits_last	OK	0x00000000	-	 first=77 last=0 a later Get: error 258 after the resume: last=0
+q1440.waiter.end	INFO	-	-	starts=7
+q1440.order.one_port.ExitProcess	OK	0x00000000	-	 (1 outer, 2 inner) NEW(member)@1 NEW(member)@2 EXIT(member)@2 EXIT(member)@1 ACTIVE_ZERO@2 ACTIVE_ZERO@1
+q1440.order.one_port.TerminateJobObject_outer	OK	0x00000000	-	 (1 outer, 2 inner) NEW(member)@1 NEW(member)@2 | then ACTIVE_ZERO@2 ACTIVE_ZERO@1
+q1440.order.one_port.TerminateJobObject_inner	OK	0x00000000	-	 (1 outer, 2 inner) NEW(member)@1 NEW(member)@2 | then ACTIVE_ZERO@2 ACTIVE_ZERO@1
+q1440.order.one_port.three_jobs	OK	0x00000000	-	 (1 outer, 2 inner) NEW(member)@1 NEW(member)@2 NEW(member)@3 EXIT(member)@3 EXIT(member)@2 EXIT(member)@1 ACTIVE_ZERO@3 ACTIVE_ZERO@2 ACTIVE_ZERO@1 | then none
+q1440.order.one_port.two_members_the_first_ends	OK	0x00000000	-	 (1 outer, 2 inner) NEW(member)@1 NEW(member)@2 NEW(another)@1 NEW(another)@2 | then EXIT(member)@2 EXIT(member)@1
+q1440.order.end	INFO	-	-	starts=1
+q1440.iorate.nothing_set	OK	0x00000000	-	 query=0/24 count=77 block=untouched query=0/24 count=77 block=untouched
+q1440.iorate.set_for_all_volumes	OK	0x00000000	-	 set=1/0 query=0/24 count=77 block=untouched query=0/24 count=77 block=untouched
+q1440.iorate.set_for_C	OK	0x00000000	-	 set=0/123 query=0/24 count=1 block=untouched query=0/24 count=1 block=untouched
+q1440.iorate.bad_handle	OK	0x00000000	-	 query=0/24 count=77 block=untouched query=0/24 count=77 block=untouched
+q1440.iorate.end	INFO	-	-	starts=1
+q1440.race.TerminateJobObject_50_rounds	OK	0x00000000	-	 the member had made processes in 50 rounds, a process survived in 50 rounds, more than 30 ms in 50
+q1440.race.last_handle_closed_50_rounds	OK	0x00000000	-	 the member had made processes in 50 rounds, a process survived in 50 rounds, more than 30 ms in 50
+q1440.race.end	INFO	-	-	starts=1

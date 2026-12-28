@@ -1,0 +1,172 @@
+#oracle v2 suite=q1440act ptr=4 groups=6
+q1440.proc.SendMessage.window_made_in_none.called_in_none	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=none; WM_DESTROY=none
+q1440.proc.SendMessage.window_made_in_none.called_in_A	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=A; WM_DESTROY=none
+q1440.proc.SendMessage.window_made_in_none.called_in_B	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=B; WM_DESTROY=none
+q1440.proc.SendMessage.window_made_in_A.called_in_none	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=none; WM_DESTROY=A
+q1440.proc.SendMessage.window_made_in_A.called_in_A	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=A; WM_DESTROY=A
+q1440.proc.SendMessage.window_made_in_A.called_in_B	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=B; WM_DESTROY=A
+q1440.proc.PostMessage_DispatchMessage.window_made_in_none.called_in_none	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=none; WM_DESTROY=none
+q1440.proc.PostMessage_DispatchMessage.window_made_in_none.called_in_A	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=A; WM_DESTROY=none
+q1440.proc.PostMessage_DispatchMessage.window_made_in_none.called_in_B	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=B; WM_DESTROY=none
+q1440.proc.PostMessage_DispatchMessage.window_made_in_A.called_in_none	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=none; WM_DESTROY=A
+q1440.proc.PostMessage_DispatchMessage.window_made_in_A.called_in_A	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=A; WM_DESTROY=A
+q1440.proc.PostMessage_DispatchMessage.window_made_in_A.called_in_B	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=B; WM_DESTROY=A
+q1440.proc.SendMessage_from_another_thread.window_made_in_none.called_in_none	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=none; WM_DESTROY=none
+q1440.proc.SendMessage_from_another_thread.window_made_in_none.called_in_A	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=none; WM_DESTROY=none
+q1440.proc.SendMessage_from_another_thread.window_made_in_none.called_in_B	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=none; WM_DESTROY=none
+q1440.proc.SendMessage_from_another_thread.window_made_in_A.called_in_none	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=none; WM_DESTROY=A
+q1440.proc.SendMessage_from_another_thread.window_made_in_A.called_in_A	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=none; WM_DESTROY=A
+q1440.proc.SendMessage_from_another_thread.window_made_in_A.called_in_B	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=none; WM_DESTROY=A
+q1440.proc.PostMessage_from_another_thread.window_made_in_none.called_in_none	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=none; WM_DESTROY=none
+q1440.proc.PostMessage_from_another_thread.window_made_in_none.called_in_A	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=none; WM_DESTROY=none
+q1440.proc.PostMessage_from_another_thread.window_made_in_none.called_in_B	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=none; WM_DESTROY=none
+q1440.proc.PostMessage_from_another_thread.window_made_in_A.called_in_none	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=none; WM_DESTROY=A
+q1440.proc.PostMessage_from_another_thread.window_made_in_A.called_in_A	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=none; WM_DESTROY=A
+q1440.proc.PostMessage_from_another_thread.window_made_in_A.called_in_B	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=none; WM_DESTROY=A
+q1440.proc.CallWindowProc.window_made_in_none.called_in_none	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=none; WM_DESTROY=none
+q1440.proc.CallWindowProc.window_made_in_none.called_in_A	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=A; WM_DESTROY=none
+q1440.proc.CallWindowProc.window_made_in_none.called_in_B	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=B; WM_DESTROY=none
+q1440.proc.CallWindowProc.window_made_in_A.called_in_none	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=none; WM_DESTROY=A
+q1440.proc.CallWindowProc.window_made_in_A.called_in_A	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=A; WM_DESTROY=A
+q1440.proc.CallWindowProc.window_made_in_A.called_in_B	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=B; WM_DESTROY=A
+q1440.proc.WM_TIMER.window_made_in_none.called_in_none	OK	0x00000000	-	 WM_NCCREATE=none WM_TIMER=none; the caller afterwards=none; WM_DESTROY=none
+q1440.proc.WM_TIMER.window_made_in_none.called_in_A	OK	0x00000000	-	 WM_NCCREATE=none WM_TIMER=none; the caller afterwards=A; WM_DESTROY=none
+q1440.proc.WM_TIMER.window_made_in_none.called_in_B	OK	0x00000000	-	 WM_NCCREATE=none WM_TIMER=none; the caller afterwards=B; WM_DESTROY=none
+q1440.proc.WM_TIMER.window_made_in_A.called_in_none	OK	0x00000000	-	 WM_NCCREATE=A WM_TIMER=A; the caller afterwards=none; WM_DESTROY=A
+q1440.proc.WM_TIMER.window_made_in_A.called_in_A	OK	0x00000000	-	 WM_NCCREATE=A WM_TIMER=A; the caller afterwards=A; WM_DESTROY=A
+q1440.proc.WM_TIMER.window_made_in_A.called_in_B	OK	0x00000000	-	 WM_NCCREATE=A WM_TIMER=A; the caller afterwards=B; WM_DESTROY=A
+q1440.proc.TIMERPROC.window_made_in_none.called_in_none	OK	0x00000000	-	 WM_NCCREATE=none TIMERPROC=none; the caller afterwards=none; WM_DESTROY=none
+q1440.proc.TIMERPROC.window_made_in_none.called_in_A	OK	0x00000000	-	 WM_NCCREATE=none TIMERPROC=none; the caller afterwards=A; WM_DESTROY=none
+q1440.proc.TIMERPROC.window_made_in_none.called_in_B	OK	0x00000000	-	 WM_NCCREATE=none TIMERPROC=none; the caller afterwards=B; WM_DESTROY=none
+q1440.proc.TIMERPROC.window_made_in_A.called_in_none	OK	0x00000000	-	 WM_NCCREATE=A TIMERPROC=A; the caller afterwards=none; WM_DESTROY=A
+q1440.proc.TIMERPROC.window_made_in_A.called_in_A	OK	0x00000000	-	 WM_NCCREATE=A TIMERPROC=A; the caller afterwards=A; WM_DESTROY=A
+q1440.proc.TIMERPROC.window_made_in_A.called_in_B	OK	0x00000000	-	 WM_NCCREATE=A TIMERPROC=A; the caller afterwards=B; WM_DESTROY=A
+q1440.proc.hook_WH_CALLWNDPROC.window_made_in_none.called_in_none	OK	0x00000000	-	 WM_NCCREATE=none hook=none procedure=none; the caller afterwards=none; WM_DESTROY=none
+q1440.proc.hook_WH_CALLWNDPROC.window_made_in_none.called_in_A	OK	0x00000000	-	 WM_NCCREATE=none hook=A procedure=none; the caller afterwards=A; WM_DESTROY=none
+q1440.proc.hook_WH_CALLWNDPROC.window_made_in_none.called_in_B	OK	0x00000000	-	 WM_NCCREATE=none hook=B procedure=none; the caller afterwards=B; WM_DESTROY=none
+q1440.proc.hook_WH_CALLWNDPROC.window_made_in_A.called_in_none	OK	0x00000000	-	 WM_NCCREATE=A hook=none procedure=A; the caller afterwards=none; WM_DESTROY=A
+q1440.proc.hook_WH_CALLWNDPROC.window_made_in_A.called_in_A	OK	0x00000000	-	 WM_NCCREATE=A hook=A procedure=A; the caller afterwards=A; WM_DESTROY=A
+q1440.proc.hook_WH_CALLWNDPROC.window_made_in_A.called_in_B	OK	0x00000000	-	 WM_NCCREATE=A hook=B procedure=A; the caller afterwards=B; WM_DESTROY=A
+q1440.proc.dialog.window_made_in_none.called_in_none	OK	0x00000000	-	 WM_INITDIALOG=none dialog procedure=none; the caller afterwards=none;
+q1440.proc.dialog.window_made_in_none.called_in_A	OK	0x00000000	-	 WM_INITDIALOG=none dialog procedure=none; the caller afterwards=A;
+q1440.proc.dialog.window_made_in_none.called_in_B	OK	0x00000000	-	 WM_INITDIALOG=none dialog procedure=none; the caller afterwards=B;
+q1440.proc.dialog.window_made_in_A.called_in_none	OK	0x00000000	-	 WM_INITDIALOG=A dialog procedure=A; the caller afterwards=none;
+q1440.proc.dialog.window_made_in_A.called_in_A	OK	0x00000000	-	 WM_INITDIALOG=A dialog procedure=A; the caller afterwards=A;
+q1440.proc.dialog.window_made_in_A.called_in_B	OK	0x00000000	-	 WM_INITDIALOG=A dialog procedure=A; the caller afterwards=B;
+q1440.proc.DestroyWindow.window_made_in_none.called_in_none	OK	0x00000000	-	 WM_NCCREATE=none; the caller afterwards=none; WM_DESTROY=none
+q1440.proc.DestroyWindow.window_made_in_none.called_in_A	OK	0x00000000	-	 WM_NCCREATE=none; the caller afterwards=A; WM_DESTROY=none
+q1440.proc.DestroyWindow.window_made_in_none.called_in_B	OK	0x00000000	-	 WM_NCCREATE=none; the caller afterwards=B; WM_DESTROY=none
+q1440.proc.DestroyWindow.window_made_in_A.called_in_none	OK	0x00000000	-	 WM_NCCREATE=A; the caller afterwards=none; WM_DESTROY=A
+q1440.proc.DestroyWindow.window_made_in_A.called_in_A	OK	0x00000000	-	 WM_NCCREATE=A; the caller afterwards=A; WM_DESTROY=A
+q1440.proc.DestroyWindow.window_made_in_A.called_in_B	OK	0x00000000	-	 WM_NCCREATE=A; the caller afterwards=B; WM_DESTROY=A
+q1440.proc.left_active_by_the_procedure.window_made_in_none.called_in_none	OK	0x00000000	-	 WM_NCCREATE=none procedure=none; the caller afterwards=B; WM_DESTROY=none
+q1440.proc.left_active_by_the_procedure.window_made_in_none.called_in_A	OK	0x00000000	-	EXC:C015000F WM_NCCREATE=none procedure=none; the caller afterwards=B; WM_DESTROY=none
+q1440.proc.left_active_by_the_procedure.window_made_in_none.called_in_B	OK	0x00000000	-	EXC:C015000F WM_NCCREATE=none procedure=none; the caller afterwards=B; WM_DESTROY=none
+q1440.proc.left_active_by_the_procedure.window_made_in_A.called_in_none	OK	0x00000000	-	EXC:C0150010 WM_NCCREATE=A procedure=A; the caller afterwards=B; WM_DESTROY=A
+q1440.proc.left_active_by_the_procedure.window_made_in_A.called_in_A	OK	0x00000000	-	 WM_NCCREATE=A procedure=A; the caller afterwards=B; WM_DESTROY=A
+q1440.proc.left_active_by_the_procedure.window_made_in_A.called_in_B	OK	0x00000000	-	EXC:C015000F WM_NCCREATE=A procedure=A; the caller afterwards=B; WM_DESTROY=A
+q1440.proc.end	INFO	-	-	starts=67
+q1440.query.DLL_with_resource_2.IS_HMODULE	OK	0x00000000	-	entry point context=1; class 1=yes context another flags 0; class 2=yes assemblies 1 format 1 manifest type 2 res.dll; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_with_resource_2.IS_ADDRESS	OK	0x00000000	-	entry point context=1; class 1=yes context another flags 0; class 2=yes assemblies 1 format 1 manifest type 2 res.dll; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_with_resource_2.IS_ADDRESS_of_code	OK	0x00000000	-	entry point context=1; class 1=yes context another flags 0; class 2=yes assemblies 1 format 1 manifest type 2 res.dll; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_with_resource_1.IS_HMODULE	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_with_resource_1.IS_ADDRESS	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_with_resource_1.IS_ADDRESS_of_code	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_without.IS_HMODULE	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_without.IS_ADDRESS	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_without.IS_ADDRESS_of_code	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.the_program.IS_HMODULE	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.the_program.IS_ADDRESS	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.the_program.IS_ADDRESS_of_code	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.kernel32.IS_HMODULE	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.kernel32.IS_ADDRESS	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.kernel32.IS_ADDRESS_of_code	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.comctl32.IS_HMODULE	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.comctl32.IS_ADDRESS	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.comctl32.IS_ADDRESS_of_code	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_with_resource_2.IS_HMODULE.A_is_active	OK	0x00000000	-	entry point context=1; class 1=yes context another flags 0; class 2=yes assemblies 1 format 1 manifest type 2 res.dll; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_with_resource_2.IS_ADDRESS.A_is_active	OK	0x00000000	-	entry point context=1; class 1=yes context another flags 0; class 2=yes assemblies 1 format 1 manifest type 2 res.dll; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_with_resource_2.IS_ADDRESS_of_code.A_is_active	OK	0x00000000	-	entry point context=1; class 1=yes context another flags 0; class 2=yes assemblies 1 format 1 manifest type 2 res.dll; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_with_resource_1.IS_HMODULE.A_is_active	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_with_resource_1.IS_ADDRESS.A_is_active	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_with_resource_1.IS_ADDRESS_of_code.A_is_active	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_without.IS_HMODULE.A_is_active	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_without.IS_ADDRESS.A_is_active	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.DLL_without.IS_ADDRESS_of_code.A_is_active	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.the_program.IS_HMODULE.A_is_active	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.the_program.IS_ADDRESS.A_is_active	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.the_program.IS_ADDRESS_of_code.A_is_active	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.kernel32.IS_HMODULE.A_is_active	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.kernel32.IS_ADDRESS.A_is_active	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.kernel32.IS_ADDRESS_of_code.A_is_active	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.comctl32.IS_HMODULE.A_is_active	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.comctl32.IS_ADDRESS.A_is_active	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.comctl32.IS_ADDRESS_of_code.A_is_active	OK	0x00000000	-	entry point context=0; class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.USE_ACTIVE_ACTCTX.none_active	OK	0x00000000	-	 class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.USE_ACTIVE_ACTCTX.A_active	OK	0x00000000	-	 class 1=yes context A flags 0; class 2=yes assemblies 1 format 1 manifest type 2 a_.manifest; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.NULL_without_flags	OK	0x00000000	-	 class 1=yes context none flags 0; class 2=yes assemblies 0 format 0 manifest type 0 -; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.query.end	INFO	-	-	starts=37
+q1440.section.none_active.section_2.comctl32.dll	OK	0x00000000	-	 yes size 64 version 1 length 20 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 14 2 0 0 0
+q1440.section.none_active.section_2.comctl32.dll.RETURN_HACTCTX	OK	0x00000000	-	 yes size 64 version 1 length 20 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 14 2 0 0 0
+q1440.section.none_active.section_2.COMCTL32	OK	0x00000000	-	 no/14007
+q1440.section.none_active.section_2.COMCTL32.RETURN_HACTCTX	OK	0x00000000	-	 no/14007
+q1440.section.none_active.section_2.kernel32.dll	OK	0x00000000	-	 no/14007
+q1440.section.none_active.section_2.kernel32.dll.RETURN_HACTCTX	OK	0x00000000	-	 no/14007
+q1440.section.none_active.section_3.Button	OK	0x00000000	-	 yes size 64 version 1 length 64 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 18 0 C 18 18 90A 750042 740074 6E006F 630000 [Button]
+q1440.section.none_active.section_3.Button.RETURN_HACTCTX	OK	0x00000000	-	 yes size 64 version 1 length 64 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 18 0 C 18 18 90A 750042 740074 6E006F 630000 [Button]
+q1440.section.none_active.section_3.SysListView32	OK	0x00000000	-	 yes size 64 version 1 length 78 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 18 0 1A 18 18 6A4 790053 4C0073 730069 560074 [SysListView32]
+q1440.section.none_active.section_3.SysListView32.RETURN_HACTCTX	OK	0x00000000	-	 yes size 64 version 1 length 78 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 18 0 1A 18 18 6A4 790053 4C0073 730069 560074 [SysListView32]
+q1440.section.none_active.section_3.tooltips_class32	OK	0x00000000	-	 yes size 64 version 1 length 84 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 18 0 20 18 18 A82 6F0074 6C006F 690074 730070 [tooltips_class32]
+q1440.section.none_active.section_3.tooltips_class32.RETURN_HACTCTX	OK	0x00000000	-	 yes size 64 version 1 length 84 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 18 0 20 18 18 A82 6F0074 6C006F 690074 730070 [tooltips_class32]
+q1440.section.none_active.section_3.q1440none	OK	0x00000000	-	 no/14007
+q1440.section.none_active.section_3.q1440none.RETURN_HACTCTX	OK	0x00000000	-	 no/14007
+q1440.section.unrelated_active.section_2.comctl32.dll	OK	0x00000000	-	 yes size 64 version 1 length 20 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 14 2 0 0 0
+q1440.section.unrelated_active.section_2.comctl32.dll.RETURN_HACTCTX	OK	0x00000000	-	 yes size 64 version 1 length 20 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 14 2 0 0 0
+q1440.section.unrelated_active.section_2.COMCTL32	OK	0x00000000	-	 no/14007
+q1440.section.unrelated_active.section_2.COMCTL32.RETURN_HACTCTX	OK	0x00000000	-	 no/14007
+q1440.section.unrelated_active.section_2.kernel32.dll	OK	0x00000000	-	 no/14007
+q1440.section.unrelated_active.section_2.kernel32.dll.RETURN_HACTCTX	OK	0x00000000	-	 no/14007
+q1440.section.unrelated_active.section_3.Button	OK	0x00000000	-	 yes size 64 version 1 length 64 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 18 0 C 18 18 90A 750042 740074 6E006F 630000 [Button]
+q1440.section.unrelated_active.section_3.Button.RETURN_HACTCTX	OK	0x00000000	-	 yes size 64 version 1 length 64 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 18 0 C 18 18 90A 750042 740074 6E006F 630000 [Button]
+q1440.section.unrelated_active.section_3.SysListView32	OK	0x00000000	-	 yes size 64 version 1 length 78 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 18 0 1A 18 18 6A4 790053 4C0073 730069 560074 [SysListView32]
+q1440.section.unrelated_active.section_3.SysListView32.RETURN_HACTCTX	OK	0x00000000	-	 yes size 64 version 1 length 78 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 18 0 1A 18 18 6A4 790053 4C0073 730069 560074 [SysListView32]
+q1440.section.unrelated_active.section_3.tooltips_class32	OK	0x00000000	-	 yes size 64 version 1 length 84 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 18 0 20 18 18 A82 6F0074 6C006F 690074 730070 [tooltips_class32]
+q1440.section.unrelated_active.section_3.tooltips_class32.RETURN_HACTCTX	OK	0x00000000	-	 yes size 64 version 1 length 84 global data NULL/0 total length set bucket - context NULL roster 4 flags 0 data: 18 0 20 18 18 A82 6F0074 6C006F 690074 730070 [tooltips_class32]
+q1440.section.unrelated_active.section_3.q1440none	OK	0x00000000	-	 no/14007
+q1440.section.unrelated_active.section_3.q1440none.RETURN_HACTCTX	OK	0x00000000	-	 no/14007
+q1440.section.common_controls_active.section_2.comctl32.dll	OK	0x00000000	-	 yes size 64 version 1 length 20 global data NULL/0 total length set bucket - context NULL roster 2 flags 0 data: 14 2 0 0 0
+q1440.section.common_controls_active.section_2.comctl32.dll.RETURN_HACTCTX	OK	0x00000000	-	 yes size 64 version 1 length 20 global data NULL/0 total length set bucket - context another roster 2 flags 0 data: 14 2 0 0 0; of that context: class 1=yes context another flags 0; class 2=yes assemblies 3 format 1 manifest type 2 cc.manifest; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.section.common_controls_active.section_2.COMCTL32	OK	0x00000000	-	 no/14007
+q1440.section.common_controls_active.section_2.COMCTL32.RETURN_HACTCTX	OK	0x00000000	-	 no/14007
+q1440.section.common_controls_active.section_2.kernel32.dll	OK	0x00000000	-	 no/14007
+q1440.section.common_controls_active.section_2.kernel32.dll.RETURN_HACTCTX	OK	0x00000000	-	 no/14007
+q1440.section.common_controls_active.section_3.Button	OK	0x00000000	-	 yes size 64 version 1 length 96 global data NULL/0 total length set bucket - context NULL roster 2 flags 0 data: 18 0 2C 18 18 B1A 2E0036 2E0030 360032 300031 [6.0.26100.33648!Button]
+q1440.section.common_controls_active.section_3.Button.RETURN_HACTCTX	OK	0x00000000	-	 yes size 64 version 1 length 96 global data NULL/0 total length set bucket - context another roster 2 flags 0 data: 18 0 2C 18 18 B1A 2E0036 2E0030 360032 300031 [6.0.26100.33648!Button]; of that context: class 1=yes context another flags 0; class 2=yes assemblies 3 format 1 manifest type 2 cc.manifest; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.section.common_controls_active.section_3.SysListView32	OK	0x00000000	-	 yes size 64 version 1 length 110 global data NULL/0 total length set bucket - context NULL roster 2 flags 0 data: 18 0 3A 18 18 7F4 2E0036 2E0030 360032 300031 [6.0.26100.33648!SysListView32]
+q1440.section.common_controls_active.section_3.SysListView32.RETURN_HACTCTX	OK	0x00000000	-	 yes size 64 version 1 length 110 global data NULL/0 total length set bucket - context another roster 2 flags 0 data: 18 0 3A 18 18 7F4 2E0036 2E0030 360032 300031 [6.0.26100.33648!SysListView32]; of that context: class 1=yes context another flags 0; class 2=yes assemblies 3 format 1 manifest type 2 cc.manifest; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.section.common_controls_active.section_3.tooltips_class32	OK	0x00000000	-	 yes size 64 version 1 length 116 global data NULL/0 total length set bucket - context NULL roster 2 flags 0 data: 18 0 40 18 18 D86 2E0036 2E0030 360032 300031 [6.0.26100.33648!tooltips_class32]
+q1440.section.common_controls_active.section_3.tooltips_class32.RETURN_HACTCTX	OK	0x00000000	-	 yes size 64 version 1 length 116 global data NULL/0 total length set bucket - context another roster 2 flags 0 data: 18 0 40 18 18 D86 2E0036 2E0030 360032 300031 [6.0.26100.33648!tooltips_class32]; of that context: class 1=yes context another flags 0; class 2=yes assemblies 3 format 1 manifest type 2 cc.manifest; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0;
+q1440.section.common_controls_active.section_3.q1440none	OK	0x00000000	-	 no/14007
+q1440.section.common_controls_active.section_3.q1440none.RETURN_HACTCTX	OK	0x00000000	-	 no/14007
+q1440.section.end	INFO	-	-	starts=1
+q1440.nested.all_there	OK	0x00000000	-	CreateActCtxW=yes; class 1=yes context another flags 0; class 2=yes assemblies 3 format 1 manifest type 2 root.manifest; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0; q_r.dll: yes size 64 version 1 length 20 global data NULL/0 total length set bucket - context NULL roster 1 flags 0 data: 14 2 0 0 0; q_a.dll: yes size 64 version 1 length 20 global data NULL/0 total length set bucket - context NULL roster 2 flags 0 data: 14 2 0 0 0; q_b.dll: yes size 64 version 1 length 20 global data NULL/0 total length set bucket - context NULL roster 3 flags 0 data: 14 2 0 0 0
+q1440.nested.B_missing	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.nested.A_missing	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.nested.A_B_A	OK	0x00000000	-	CreateActCtxW=yes; class 1=yes context another flags 0; class 2=yes assemblies 3 format 1 manifest type 2 root.manifest; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0; q_r.dll: yes size 64 version 1 length 20 global data NULL/0 total length set bucket - context NULL roster 1 flags 0 data: 14 2 0 0 0; q_a.dll: yes size 64 version 1 length 20 global data NULL/0 total length set bucket - context NULL roster 2 flags 0 data: 14 2 0 0 0; q_b.dll: yes size 64 version 1 length 20 global data NULL/0 total length set bucket - context NULL roster 3 flags 0 data: 14 2 0 0 0
+q1440.nested.root_names_both	OK	0x00000000	-	CreateActCtxW=yes; class 1=yes context another flags 0; class 2=yes assemblies 3 format 1 manifest type 2 root.manifest; class 5=yes run level 0 uiAccess 0; class 6=yes elements 0; q_r.dll: yes size 64 version 1 length 20 global data NULL/0 total length set bucket - context NULL roster 1 flags 0 data: 14 2 0 0 0; q_a.dll: yes size 64 version 1 length 20 global data NULL/0 total length set bucket - context NULL roster 2 flags 0 data: 14 2 0 0 0; q_b.dll: yes size 64 version 1 length 20 global data NULL/0 total length set bucket - context NULL roster 3 flags 0 data: 14 2 0 0 0
+q1440.nested.B_with_another_name_inside	OK	0x00000000	-	CreateActCtxW=no/14001
+q1440.nested.end	INFO	-	-	starts=1
+q1440.over.one_ReleaseActCtx_too_many.while_active	OK	0x00000000	-	first=00000000 second=00000000 deactivate=1
+q1440.over.one_ReleaseActCtx_too_many.while_active.LoadLibrary	OK	0x00000000	-	first=00000000 second=00000000 LoadLibrary=EXC C0000005 deactivate=1
+q1440.over.one_ReleaseActCtx_too_many.not_active	OK	0x00000000	-	first=00000000 second=00000000
+q1440.over.one_ReleaseActCtx_too_many.while_active.GetCurrentActCtx	OK	0x00000000	-	first=00000000 second=00000000 GetCurrentActCtx=1 A deactivate=1
+q1440.over.end	INFO	-	-	starts=5
+q1440.wclass.DLL_missing.CreateWindowExW	OK	0x00000000	-	 activate=yes window=no/126 DLL loaded=0
+q1440.wclass.DLL_missing.GetClassInfoW	OK	0x00000000	-	 activate=yes  GetClassInfo=no/126 DLL loaded=0
+q1440.wclass.DLL_there_without_the_class.CreateWindowExW	OK	0x00000000	-	 activate=yes window=no/127 DLL loaded=0
+q1440.wclass.DLL_there_without_the_class.GetClassInfoW	OK	0x00000000	-	 activate=yes  GetClassInfo=no/127 DLL loaded=0
+q1440.wclass.RegisterClass_by_the_program.CreateWindowExW	OK	0x00000000	-	 activate=yes  RegisterClass=yes window=yes class name=Q1440Cls DLL loaded=0
+q1440.wclass.RegisterClass_by_the_program.GetClassInfoW	OK	0x00000000	-	 activate=yes  RegisterClass=yes  GetClassInfo=yes DLL loaded=0
+q1440.wclass.versioned_no.DLL_missing.CreateWindowExW	OK	0x00000000	-	 activate=yes window=no/126 DLL loaded=0
+q1440.wclass.versioned_no.DLL_missing.GetClassInfoW	OK	0x00000000	-	 activate=yes  GetClassInfo=no/126 DLL loaded=0
+q1440.wclass.end	INFO	-	-	starts=9

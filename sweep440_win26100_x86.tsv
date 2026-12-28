@@ -1,0 +1,107 @@
+#oracle v2 suite=q1440pool28b ptr=4 groups=4
+q1440.old.behind_a_callback_in_the_timer_thread.nothing	OK	0x00000000	-	 before=0 after=1
+q1440.old.behind_a_callback_in_the_timer_thread.ChangeTimerQueueTimer_in_50_ms	OK	0x00000000	-	 before=0 result=yes after=1
+q1440.old.behind_a_callback_in_the_timer_thread.ChangeTimerQueueTimer_in_10_s	OK	0x00000000	-	 before=0 result=yes after=0
+q1440.old.behind_a_callback_in_the_timer_thread.ChangeTimerQueueTimer_now	OK	0x00000000	-	 before=0 result=yes after=1
+q1440.old.behind_a_callback_in_the_timer_thread.ChangeTimerQueueTimer_in_50_ms_periodic_50	OK	0x00000000	-	 before=0 result=yes after=3 or more
+q1440.old.behind_a_callback_in_the_timer_thread.DeleteTimerQueueTimer(NULL)	OK	0x00000000	-	 before=0 result=yes after=0
+q1440.old.behind_a_full_pool.nothing	OK	0x00000000	-	busy=700 before=1 after=1
+q1440.old.behind_a_full_pool.ChangeTimerQueueTimer_in_50_ms	OK	0x00000000	-	busy=700 before=1 result=yes after=1
+q1440.old.behind_a_full_pool.ChangeTimerQueueTimer_in_10_s	OK	0x00000000	-	busy=700 before=1 result=yes after=1
+q1440.old.behind_a_full_pool.ChangeTimerQueueTimer_now	OK	0x00000000	-	busy=700 before=1 result=yes after=1
+q1440.old.behind_a_full_pool.ChangeTimerQueueTimer_in_50_ms_periodic_50	OK	0x00000000	-	busy=700 before=1 result=yes after=1
+q1440.old.behind_a_full_pool.DeleteTimerQueueTimer(NULL)	OK	0x00000000	-	busy=700 before=1 result=yes after=1
+q1440.old.end	INFO	-	-	starts=13
+q1440.timer.never_set.NULL	OK	0x00000000	-	 result=no/kept set=no callbacks: before=0 after=0
+q1440.timer.never_set.in_10_s	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=0 after=0
+q1440.timer.never_set.in_50_ms	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=0 after=1
+q1440.timer.never_set.now	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=0 after=1
+q1440.timer.never_set.in_50_ms_periodic_50	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=0 after=3 or more
+q1440.timer.never_set.SetThreadpoolTimer_in_50_ms	OK	0x00000000	-	 set=yes callbacks: before=0 after=1
+q1440.timer.never_set.SetThreadpoolTimer_NULL	OK	0x00000000	-	 set=no callbacks: before=0 after=0
+q1440.timer.never_set.SetThreadpoolTimer_now	OK	0x00000000	-	 set=yes callbacks: before=0 after=1
+q1440.timer.never_set.WaitForThreadpoolTimerCallbacks(cancel)	OK	0x00000000	-	 set=no callbacks: before=0 after=0
+q1440.timer.never_set.CloseThreadpoolTimer	OK	0x00000000	-	 set=- callbacks: before=0 after=0
+q1440.timer.set_not_due.NULL	OK	0x00000000	-	 result=yes set=no callbacks: before=0 after=0
+q1440.timer.set_not_due.in_10_s	OK	0x00000000	-	 result=yes set=yes callbacks: before=0 after=0
+q1440.timer.set_not_due.in_50_ms	OK	0x00000000	-	 result=yes set=yes callbacks: before=0 after=1
+q1440.timer.set_not_due.now	OK	0x00000000	-	 result=yes set=yes callbacks: before=0 after=1
+q1440.timer.set_not_due.in_50_ms_periodic_50	OK	0x00000000	-	 result=yes set=yes callbacks: before=0 after=2
+q1440.timer.set_not_due.SetThreadpoolTimer_in_50_ms	OK	0x00000000	-	 set=yes callbacks: before=0 after=1
+q1440.timer.set_not_due.SetThreadpoolTimer_NULL	OK	0x00000000	-	 set=no callbacks: before=0 after=0
+q1440.timer.set_not_due.SetThreadpoolTimer_now	OK	0x00000000	-	 set=yes callbacks: before=0 after=1
+q1440.timer.set_not_due.WaitForThreadpoolTimerCallbacks(cancel)	OK	0x00000000	-	 set=no callbacks: before=0 after=0
+q1440.timer.set_not_due.CloseThreadpoolTimer	OK	0x00000000	-	 set=- callbacks: before=0 after=0
+q1440.timer.queued_behind_a_busy_pool.NULL	OK	0x00000000	-	 result=yes set=no callbacks: before=0 after=0
+q1440.timer.queued_behind_a_busy_pool.in_10_s	OK	0x00000000	-	 result=yes set=yes callbacks: before=0 after=0
+q1440.timer.queued_behind_a_busy_pool.in_50_ms	OK	0x00000000	-	 result=yes set=yes callbacks: before=0 after=1
+q1440.timer.queued_behind_a_busy_pool.now	OK	0x00000000	-	 result=yes set=yes callbacks: before=0 after=1
+q1440.timer.queued_behind_a_busy_pool.in_50_ms_periodic_50	OK	0x00000000	-	 result=yes set=yes callbacks: before=0 after=3 or more
+q1440.timer.queued_behind_a_busy_pool.SetThreadpoolTimer_in_50_ms	OK	0x00000000	-	 set=yes callbacks: before=0 after=1
+q1440.timer.queued_behind_a_busy_pool.SetThreadpoolTimer_NULL	OK	0x00000000	-	 set=no callbacks: before=0 after=0
+q1440.timer.queued_behind_a_busy_pool.SetThreadpoolTimer_now	OK	0x00000000	-	 set=yes callbacks: before=0 after=1
+q1440.timer.queued_behind_a_busy_pool.WaitForThreadpoolTimerCallbacks(cancel)	OK	0x00000000	-	 set=no callbacks: before=0 after=0
+q1440.timer.queued_behind_a_busy_pool.CloseThreadpoolTimer	OK	0x00000000	-	 set=- callbacks: before=0 after=0
+q1440.timer.runs.NULL	OK	0x00000000	-	 result=no/kept set=no callbacks: before=0 after=1
+q1440.timer.runs.in_10_s	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=0 after=1
+q1440.timer.runs.in_50_ms	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=0 after=2
+q1440.timer.runs.now	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=0 after=2
+q1440.timer.runs.in_50_ms_periodic_50	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=0 after=2
+q1440.timer.runs.SetThreadpoolTimer_in_50_ms	OK	0x00000000	-	 set=yes callbacks: before=0 after=2
+q1440.timer.runs.SetThreadpoolTimer_NULL	OK	0x00000000	-	 set=no callbacks: before=0 after=1
+q1440.timer.runs.SetThreadpoolTimer_now	OK	0x00000000	-	 set=yes callbacks: before=0 after=2
+q1440.timer.runs.WaitForThreadpoolTimerCallbacks(cancel)	OK	0x00000000	-	 set=no callbacks: before=0 after=1
+q1440.timer.runs.CloseThreadpoolTimer	OK	0x00000000	-	 set=- callbacks: before=0 after=1
+q1440.timer.is_over.NULL	OK	0x00000000	-	 result=no/kept set=no callbacks: before=1 after=0
+q1440.timer.is_over.in_10_s	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=1 after=0
+q1440.timer.is_over.in_50_ms	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=1 after=1
+q1440.timer.is_over.now	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=1 after=1
+q1440.timer.is_over.in_50_ms_periodic_50	OK	0x00000000	-	 result=no/kept set=yes callbacks: before=1 after=3 or more
+q1440.timer.is_over.SetThreadpoolTimer_in_50_ms	OK	0x00000000	-	 set=yes callbacks: before=1 after=1
+q1440.timer.is_over.SetThreadpoolTimer_NULL	OK	0x00000000	-	 set=no callbacks: before=1 after=0
+q1440.timer.is_over.SetThreadpoolTimer_now	OK	0x00000000	-	 set=yes callbacks: before=1 after=1
+q1440.timer.is_over.WaitForThreadpoolTimerCallbacks(cancel)	OK	0x00000000	-	 set=no callbacks: before=1 after=0
+q1440.timer.is_over.CloseThreadpoolTimer	OK	0x00000000	-	 set=- callbacks: before=1 after=0
+q1440.timer.is_over_periodic.NULL	OK	0x00000000	-	 result=yes set=no callbacks: before=some after=0
+q1440.timer.is_over_periodic.in_10_s	OK	0x00000000	-	 result=yes set=yes callbacks: before=some after=0
+q1440.timer.is_over_periodic.in_50_ms	OK	0x00000000	-	 result=yes set=yes callbacks: before=some after=1
+q1440.timer.is_over_periodic.now	OK	0x00000000	-	 result=yes set=yes callbacks: before=some after=1
+q1440.timer.is_over_periodic.in_50_ms_periodic_50	OK	0x00000000	-	 result=yes set=yes callbacks: before=some after=3 or more
+q1440.timer.is_over_periodic.SetThreadpoolTimer_in_50_ms	OK	0x00000000	-	 set=yes callbacks: before=some after=1
+q1440.timer.is_over_periodic.SetThreadpoolTimer_NULL	OK	0x00000000	-	 set=no callbacks: before=some after=0
+q1440.timer.is_over_periodic.SetThreadpoolTimer_now	OK	0x00000000	-	 set=yes callbacks: before=some after=1
+q1440.timer.is_over_periodic.WaitForThreadpoolTimerCallbacks(cancel)	OK	0x00000000	-	 set=no callbacks: before=some after=0
+q1440.timer.is_over_periodic.CloseThreadpoolTimer	OK	0x00000000	-	 set=- callbacks: before=some after=0
+q1440.timer.end	INFO	-	-	starts=61
+q1440.io.default_pool.cancel_FALSE.it_completes_after_the_close	OK	0x00000000	-	pending=yes close_returned=0 callbacks=0 cancelled=0 | later: Internal=0 close_returned=1 callbacks=1 result=0 cancelled=1
+q1440.io.default_pool.cancel_FALSE.CancelIoEx_after_the_close	OK	0x00000000	-	pending=yes close_returned=0 callbacks=0 cancelled=0 CancelIoEx=yes | later: Internal=C0000120 close_returned=1 callbacks=1 result=995 cancelled=1
+q1440.io.default_pool.cancel_FALSE.the_handle_is_closed_after_the_close	OK	0x00000000	-	pending=yes close_returned=0 callbacks=0 cancelled=0 | later: Internal=C000014B close_returned=1 callbacks=1 result=109 cancelled=1
+q1440.io.default_pool.cancel_FALSE.never_completes	OK	0x00000000	-	pending=yes close_returned=0 callbacks=0 cancelled=0 | later: Internal=103 close_returned=0 callbacks=0 result=0 cancelled=0
+q1440.io.default_pool.cancel_TRUE.it_completes_after_the_close	OK	0x00000000	-	pending=yes close_returned=1 callbacks=0 cancelled=1 | later: Internal=0 close_returned=1 callbacks=0 result=0 cancelled=1
+q1440.io.default_pool.cancel_TRUE.CancelIoEx_after_the_close	OK	0x00000000	-	pending=yes close_returned=1 callbacks=0 cancelled=1 CancelIoEx=yes | later: Internal=C0000120 close_returned=1 callbacks=0 result=0 cancelled=1
+q1440.io.default_pool.cancel_TRUE.the_handle_is_closed_after_the_close	OK	0x00000000	-	pending=yes close_returned=1 callbacks=0 cancelled=1 | later: Internal=C000014B close_returned=1 callbacks=0 result=0 cancelled=1
+q1440.io.default_pool.cancel_TRUE.never_completes	OK	0x00000000	-	pending=yes close_returned=1 callbacks=0 cancelled=1 | later: Internal=103 close_returned=1 callbacks=0 result=0 cancelled=1
+q1440.io.own_pool.cancel_FALSE.it_completes_after_the_close	OK	0x00000000	-	pending=yes close_returned=0 callbacks=0 cancelled=0 | later: Internal=0 close_returned=1 callbacks=1 result=0 cancelled=1
+q1440.io.own_pool.cancel_FALSE.CancelIoEx_after_the_close	OK	0x00000000	-	pending=yes close_returned=0 callbacks=0 cancelled=0 CancelIoEx=yes | later: Internal=C0000120 close_returned=1 callbacks=1 result=995 cancelled=1
+q1440.io.own_pool.cancel_FALSE.the_handle_is_closed_after_the_close	OK	0x00000000	-	pending=yes close_returned=0 callbacks=0 cancelled=0 | later: Internal=C000014B close_returned=1 callbacks=1 result=109 cancelled=1
+q1440.io.own_pool.cancel_FALSE.never_completes	OK	0x00000000	-	pending=yes close_returned=0 callbacks=0 cancelled=0 | later: Internal=103 close_returned=0 callbacks=0 result=0 cancelled=0
+q1440.io.own_pool.cancel_TRUE.it_completes_after_the_close	OK	0x00000000	-	pending=yes close_returned=1 callbacks=0 cancelled=1 | later: Internal=0 close_returned=1 callbacks=0 result=0 cancelled=1
+q1440.io.own_pool.cancel_TRUE.CancelIoEx_after_the_close	OK	0x00000000	-	pending=yes close_returned=1 callbacks=0 cancelled=1 CancelIoEx=yes | later: Internal=C0000120 close_returned=1 callbacks=0 result=0 cancelled=1
+q1440.io.own_pool.cancel_TRUE.the_handle_is_closed_after_the_close	OK	0x00000000	-	pending=yes close_returned=1 callbacks=0 cancelled=1 | later: Internal=C000014B close_returned=1 callbacks=0 result=0 cancelled=1
+q1440.io.own_pool.cancel_TRUE.never_completes	OK	0x00000000	-	pending=yes close_returned=1 callbacks=0 cancelled=1 | later: Internal=103 close_returned=1 callbacks=0 result=0 cancelled=1
+q1440.io.end	INFO	-	-	starts=17
+q1440.dll.library_and_finalization.program_keeps_the_DLL	OK	0x00000000	-	 ATTACH callback callback_ends WaitForThreadpoolWorkCallbacks_returns finalization | loaded=yes
+q1440.dll.library_and_finalization.FreeLibraryWhenCallbackReturns	OK	0x00000000	-	 ATTACH callback FreeLibraryWhenCallbackReturns callback_ends DETACH WaitForThreadpoolWorkCallbacks_returns finalization | loaded=no
+q1440.dll.library_and_finalization.FreeLibrary_while_the_callback_runs	OK	0x00000000	-	 ATTACH callback FreeLibrary callback_ends WaitForThreadpoolWorkCallbacks_returns DETACH finalization | loaded=no
+q1440.dll.finalization_only	OK	0x00000000	-	 ATTACH callback callback_ends WaitForThreadpoolWorkCallbacks_returns finalization | loaded=yes
+q1440.dll.library_only.FreeLibrary_while_the_callback_runs	OK	0x00000000	-	 ATTACH callback FreeLibrary callback_ends WaitForThreadpoolWorkCallbacks_returns DETACH | loaded=no
+q1440.dll.TrySubmit_with_a_DLL_that_is_gone	OK	0x00000000	-	 TrySubmit=yes ATTACH DETACH | loaded=no
+q1440.dll.TrySubmit_in_the_DLLs_DETACH	OK	0x00000000	-	 ATTACH DETACH submit_in_DETACH=yes FreeLibrary_returned | loaded=no
+q1440.dll.Work_made_before_the_DLL_went_submitted_after	OK	0x00000000	-	 ATTACH DETACH WaitForThreadpoolWorkCallbacks_returns | loaded=no
+q1440.dll.in_a_callback.ExitThread	OK	0x00000000	-	 exit=C000071C; goes_on=0
+q1440.dll.after_DisassociateCurrentThreadFromCallback.ExitThread	OK	0x00000000	-	 exit=C000071C;
+q1440.dll.in_a_callback.NtTerminateThread(-2)	OK	0x00000000	-	 exit=C0000409; goes_on=0 the_next_3:
+q1440.dll.after_DisassociateCurrentThreadFromCallback.NtTerminateThread(-2)	OK	0x00000000	-	 exit=C0000409; goes_on=0 the_next_3:
+q1440.dll.in_a_callback.TerminateThread	OK	0x00000000	-	 exit=C000071C;
+q1440.dll.after_DisassociateCurrentThreadFromCallback.TerminateThread	OK	0x00000000	-	 exit=C000071C;
+q1440.dll.end	INFO	-	-	starts=9

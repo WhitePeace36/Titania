@@ -1,0 +1,39 @@
+#oracle v2 suite=q1440left ptr=4 groups=3
+q1440.left_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.left_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.left_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.left_env.end	INFO	-	-	starts=1
+q1440.order.5_40_80.0	OK	1	0	order=123 wait=C0
+q1440.order.5_40_80.1	OK	1	0	order=123 wait=C0
+q1440.order.5_40_80.2	OK	1	0	order=123 wait=C0
+q1440.order.80_40_5.0	OK	1	0	order=321 wait=C0
+q1440.order.80_40_5.1	OK	1	0	order=321 wait=C0
+q1440.order.80_40_5.2	OK	1	0	order=321 wait=C0
+q1440.order.40_80_5.0	OK	1	0	order=312 wait=C0
+q1440.order.40_80_5.1	OK	1	0	order=312 wait=C0
+q1440.order.40_80_5.2	OK	1	0	order=312 wait=C0
+q1440.order.same_5_5_5.0	OK	1	0	order=123 wait=C0
+q1440.order.same_5_5_5.1	OK	1	0	order=321 wait=C0
+q1440.order.same_5_5_5.2	OK	1	0	order=321 wait=C0
+q1440.order.same_40_40_40.0	OK	1	0	order=321 wait=C0
+q1440.order.same_40_40_40.1	OK	1	0	order=321 wait=C0
+q1440.order.same_40_40_40.2	OK	1	0	order=123 wait=C0
+q1440.order.5_then_user_apc.0	OK	1	0	order=19 wait=C0
+q1440.order.5_then_user_apc.1	OK	1	0	order=19 wait=C0
+q1440.order.5_then_user_apc.2	OK	1	0	order=19 wait=C0
+q1440.order.user_apc_first_then_5.0	OK	1	0	order=91 wait=C0
+q1440.order.user_apc_first_then_5.1	OK	1	0	order=91 wait=C0
+q1440.order.user_apc_first_then_5.2	OK	1	0	order=91 wait=C0
+q1440.order.absolute_same.0	OK	1	0	order=321 wait=C0
+q1440.order.absolute_same.1	OK	1	0	order=321 wait=C0
+q1440.order.absolute_same.2	OK	1	0	order=321 wait=C0
+q1440.order.end	INFO	-	-	starts=1
+q1440.backlog.unix.listen_0	OK	0	kept	connections_taken=5 next_waits=0 next_error=10055 nonblocking=10055 select=1 writable=0 except=1 so_error=0 after_accept=-1
+q1440.backlog.unix.listen_1	OK	0	kept	connections_taken=5 next_waits=0 next_error=10055 nonblocking=10055 select=1 writable=0 except=1 so_error=0 after_accept=-1
+q1440.backlog.unix.listen_5	OK	0	kept	connections_taken=25 next_waits=0 next_error=10055 nonblocking=10055 select=1 writable=0 except=1 so_error=0 after_accept=-1
+q1440.backlog.unix.listen_2147483647	OK	0	kept	connections_taken=400 next_waits=0 next_error=0 nonblocking=10035 select=1 writable=1 except=0 so_error=0 after_accept=-1
+q1440.backlog.tcp.listen_0	OK	0	kept	connections_taken=1 next_waits=1 next_error=-1 nonblocking=10035 select=0 writable=0 except=0 so_error=0 after_accept=0
+q1440.backlog.tcp.listen_1	OK	0	kept	connections_taken=1 next_waits=1 next_error=-1 nonblocking=10035 select=0 writable=0 except=0 so_error=0 after_accept=-2
+q1440.backlog.tcp.listen_5	OK	0	kept	connections_taken=5 next_waits=1 next_error=-1 nonblocking=10035 select=0 writable=0 except=0 so_error=0 after_accept=0
+q1440.backlog.tcp.listen_2147483647	OK	0	kept	connections_taken=200 next_waits=1 next_error=-1 nonblocking=10035 select=0 writable=0 except=0 so_error=0 after_accept=-2
+q1440.backlog.end	INFO	-	-	starts=1

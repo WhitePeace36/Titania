@@ -1,0 +1,274 @@
+#oracle v2 suite=q1440rest ptr=4 groups=7
+q1440.rest_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.rest_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.rest_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.rest_env.end	INFO	-	-	starts=1
+q1440.dpi.display	INFO	-	-	modes=13 largest=1920x1080 now=1024x768 scale_steps=0..1 now_0
+q1440.dpi.as_it_is.none	OK	1	0	awareness=0 SM_CXSCREEN=1024x768 monitor=1024x768 mode=1024x768 HORZRES=1024 DESKTOPHORZRES=1024 LOGPIXELSX=96 GetDpiForSystem=96 GetDpiForWindow=96 client_of_640x480=640x480
+q1440.dpi.as_it_is.manifest.dpiAware_true	OK	1	1812	awareness=1 SM_CXSCREEN=1024x768 monitor=1024x768 mode=1024x768 HORZRES=1024 DESKTOPHORZRES=1024 LOGPIXELSX=96 GetDpiForSystem=96 GetDpiForWindow=96 client_of_640x480=640x480
+q1440.dpi.as_it_is.manifest.dpiAware_true-pm	OK	1	1812	awareness=2 SM_CXSCREEN=1024x768 monitor=1024x768 mode=1024x768 HORZRES=1024 DESKTOPHORZRES=1024 LOGPIXELSX=96 GetDpiForSystem=96 GetDpiForWindow=96 client_of_640x480=640x480
+q1440.dpi.as_it_is.manifest.dpiAware_per_monitor	OK	1	1812	awareness=2 SM_CXSCREEN=1024x768 monitor=1024x768 mode=1024x768 HORZRES=1024 DESKTOPHORZRES=1024 LOGPIXELSX=96 GetDpiForSystem=96 GetDpiForWindow=96 client_of_640x480=640x480
+q1440.dpi.as_it_is.manifest.dpiAwareness_PerMonitor	OK	1	1812	awareness=2 SM_CXSCREEN=1024x768 monitor=1024x768 mode=1024x768 HORZRES=1024 DESKTOPHORZRES=1024 LOGPIXELSX=96 GetDpiForSystem=96 GetDpiForWindow=96 client_of_640x480=640x480
+q1440.dpi.as_it_is.manifest.dpiAwareness_PerMonitorV2	OK	1	1812	awareness=2_V2 SM_CXSCREEN=1024x768 monitor=1024x768 mode=1024x768 HORZRES=1024 DESKTOPHORZRES=1024 LOGPIXELSX=96 GetDpiForSystem=96 GetDpiForWindow=96 client_of_640x480=640x480
+q1440.dpi.as_it_is.manifest.dpiAwareness_unaware	OK	1	1812	awareness=0 SM_CXSCREEN=1024x768 monitor=1024x768 mode=1024x768 HORZRES=1024 DESKTOPHORZRES=1024 LOGPIXELSX=96 GetDpiForSystem=96 GetDpiForWindow=96 client_of_640x480=640x480
+q1440.dpi.as_it_is.api.SYSTEM_AWARE	OK	1	1812	set=1 awareness=1 SM_CXSCREEN=1024x768 monitor=1024x768 mode=1024x768 HORZRES=1024 DESKTOPHORZRES=1024 LOGPIXELSX=96 GetDpiForSystem=96 GetDpiForWindow=96 client_of_640x480=640x480
+q1440.dpi.as_it_is.api.PER_MONITOR_AWARE	OK	1	1812	set=1 awareness=2 SM_CXSCREEN=1024x768 monitor=1024x768 mode=1024x768 HORZRES=1024 DESKTOPHORZRES=1024 LOGPIXELSX=96 GetDpiForSystem=96 GetDpiForWindow=96 client_of_640x480=640x480
+q1440.dpi.as_it_is.api.PER_MONITOR_AWARE_V2	OK	1	1812	set=1 awareness=2_V2 SM_CXSCREEN=1024x768 monitor=1024x768 mode=1024x768 HORZRES=1024 DESKTOPHORZRES=1024 LOGPIXELSX=96 GetDpiForSystem=96 GetDpiForWindow=96 client_of_640x480=640x480
+q1440.dpi.as_it_is.api.UNAWARE	OK	1	1812	set=1 awareness=0 SM_CXSCREEN=1024x768 monitor=1024x768 mode=1024x768 HORZRES=1024 DESKTOPHORZRES=1024 LOGPIXELSX=96 GetDpiForSystem=96 GetDpiForWindow=96 client_of_640x480=640x480
+q1440.dpi.largest_scale.none	OK	1	1812	mode_change=0 scale_change=0 step=3 awareness=0 SM_CXSCREEN=1097x617 monitor=1097x617 mode=1920x1080 HORZRES=1097 DESKTOPHORZRES=1920 LOGPIXELSX=96 GetDpiForSystem=96 GetDpiForWindow=96 client_of_640x480=640x480
+q1440.dpi.largest_scale.manifest.dpiAware_true	OK	1	1812	mode_change=0 scale_change=0 step=3 awareness=1 SM_CXSCREEN=1920x1080 monitor=1920x1080 mode=1920x1080 HORZRES=1920 DESKTOPHORZRES=1920 LOGPIXELSX=168 GetDpiForSystem=168 GetDpiForWindow=168 client_of_640x480=640x480
+q1440.dpi.largest_scale.manifest.dpiAware_true-pm	OK	1	1812	mode_change=0 scale_change=0 step=3 awareness=2 SM_CXSCREEN=1920x1080 monitor=1920x1080 mode=1920x1080 HORZRES=1920 DESKTOPHORZRES=1920 LOGPIXELSX=168 GetDpiForSystem=168 GetDpiForWindow=168 client_of_640x480=640x480
+q1440.dpi.largest_scale.manifest.dpiAware_per_monitor	OK	1	1812	mode_change=0 scale_change=0 step=3 awareness=2 SM_CXSCREEN=1920x1080 monitor=1920x1080 mode=1920x1080 HORZRES=1920 DESKTOPHORZRES=1920 LOGPIXELSX=168 GetDpiForSystem=168 GetDpiForWindow=168 client_of_640x480=640x480
+q1440.dpi.largest_scale.manifest.dpiAwareness_PerMonitor	OK	1	1812	mode_change=0 scale_change=0 step=3 awareness=2 SM_CXSCREEN=1920x1080 monitor=1920x1080 mode=1920x1080 HORZRES=1920 DESKTOPHORZRES=1920 LOGPIXELSX=168 GetDpiForSystem=168 GetDpiForWindow=168 client_of_640x480=640x480
+q1440.dpi.largest_scale.manifest.dpiAwareness_PerMonitorV2	OK	1	1812	mode_change=0 scale_change=0 step=3 awareness=2_V2 SM_CXSCREEN=1920x1080 monitor=1920x1080 mode=1920x1080 HORZRES=1920 DESKTOPHORZRES=1920 LOGPIXELSX=168 GetDpiForSystem=168 GetDpiForWindow=168 client_of_640x480=640x480
+q1440.dpi.largest_scale.manifest.dpiAwareness_unaware	OK	1	1812	mode_change=0 scale_change=0 step=3 awareness=0 SM_CXSCREEN=1097x617 monitor=1097x617 mode=1920x1080 HORZRES=1097 DESKTOPHORZRES=1920 LOGPIXELSX=96 GetDpiForSystem=96 GetDpiForWindow=96 client_of_640x480=640x480
+q1440.dpi.largest_scale.api.SYSTEM_AWARE	OK	1	1812	mode_change=0 scale_change=0 step=3 set=1 awareness=1 SM_CXSCREEN=1920x1080 monitor=1920x1080 mode=1920x1080 HORZRES=1920 DESKTOPHORZRES=1920 LOGPIXELSX=168 GetDpiForSystem=168 GetDpiForWindow=168 client_of_640x480=640x480
+q1440.dpi.largest_scale.api.PER_MONITOR_AWARE	OK	1	1812	mode_change=0 scale_change=0 step=3 set=1 awareness=2 SM_CXSCREEN=1920x1080 monitor=1920x1080 mode=1920x1080 HORZRES=1920 DESKTOPHORZRES=1920 LOGPIXELSX=168 GetDpiForSystem=168 GetDpiForWindow=168 client_of_640x480=640x480
+q1440.dpi.largest_scale.api.PER_MONITOR_AWARE_V2	OK	1	1812	mode_change=0 scale_change=0 step=3 set=1 awareness=2_V2 SM_CXSCREEN=1920x1080 monitor=1920x1080 mode=1920x1080 HORZRES=1920 DESKTOPHORZRES=1920 LOGPIXELSX=168 GetDpiForSystem=168 GetDpiForWindow=168 client_of_640x480=640x480
+q1440.dpi.largest_scale.api.UNAWARE	OK	1	1812	mode_change=0 scale_change=0 step=3 set=1 awareness=0 SM_CXSCREEN=1097x617 monitor=1097x617 mode=1920x1080 HORZRES=1097 DESKTOPHORZRES=1920 LOGPIXELSX=96 GetDpiForSystem=96 GetDpiForWindow=96 client_of_640x480=640x480
+q1440.dpi.end	INFO	-	-	starts=1
+q1440.wmchar.layout_as_it_is.SendMessageW.U+20AC	OK	0	kept	procedure_got=80  GetACP=1252 layout=0409
+q1440.wmchar.layout_as_it_is.SendMessageW.U+3042	OK	0	kept	procedure_got=3F  GetACP=1252 layout=0409
+q1440.wmchar.layout_as_it_is.SendMessageW.U+00E9	OK	0	kept	procedure_got=E9  GetACP=1252 layout=0409
+q1440.wmchar.layout_as_it_is.SendMessageW.U+0041	OK	0	kept	procedure_got=41  GetACP=1252 layout=0409
+q1440.wmchar.layout_as_it_is.SendMessageW.U+FF71	OK	0	kept	procedure_got=3F  GetACP=1252 layout=0409
+q1440.wmchar.layout_as_it_is.PostMessageW_and_DispatchMessageA.U+20AC	OK	0	kept	procedure_got=80  GetACP=1252 layout=0409
+q1440.wmchar.layout_as_it_is.PostMessageW_and_DispatchMessageA.U+3042	OK	0	kept	procedure_got=3F  GetACP=1252 layout=0409
+q1440.wmchar.layout_as_it_is.PostMessageW_and_DispatchMessageA.U+00E9	OK	0	kept	procedure_got=E9  GetACP=1252 layout=0409
+q1440.wmchar.layout_as_it_is.PostMessageW_and_DispatchMessageA.U+0041	OK	0	kept	procedure_got=41  GetACP=1252 layout=0409
+q1440.wmchar.layout_as_it_is.PostMessageW_and_DispatchMessageA.U+FF71	OK	0	kept	procedure_got=3F  GetACP=1252 layout=0409
+q1440.wmchar.layout_0411.SendMessageW.U+20AC	OK	0	kept	procedure_got=3F  GetACP=1252 layout=0411
+q1440.wmchar.layout_0411.SendMessageW.U+3042	OK	0	kept	procedure_got=A082  GetACP=1252 layout=0411
+q1440.wmchar.layout_0411.SendMessageW.U+00E9	OK	0	kept	procedure_got=65  GetACP=1252 layout=0411
+q1440.wmchar.layout_0411.SendMessageW.U+0041	OK	0	kept	procedure_got=41  GetACP=1252 layout=0411
+q1440.wmchar.layout_0411.SendMessageW.U+FF71	OK	0	kept	procedure_got=B1  GetACP=1252 layout=0411
+q1440.wmchar.layout_0411.PostMessageW_and_DispatchMessageA.U+20AC	OK	0	kept	procedure_got=3F  GetACP=1252 layout=0411
+q1440.wmchar.layout_0411.PostMessageW_and_DispatchMessageA.U+3042	OK	0	kept	procedure_got=A082  GetACP=1252 layout=0411
+q1440.wmchar.layout_0411.PostMessageW_and_DispatchMessageA.U+00E9	OK	0	kept	procedure_got=65  GetACP=1252 layout=0411
+q1440.wmchar.layout_0411.PostMessageW_and_DispatchMessageA.U+0041	OK	0	kept	procedure_got=41  GetACP=1252 layout=0411
+q1440.wmchar.layout_0411.PostMessageW_and_DispatchMessageA.U+FF71	OK	0	kept	procedure_got=B1  GetACP=1252 layout=0411
+q1440.wmchar.layout_0409.SendMessageW.U+20AC	OK	0	kept	procedure_got=80  GetACP=1252 layout=0409
+q1440.wmchar.layout_0409.SendMessageW.U+3042	OK	0	kept	procedure_got=3F  GetACP=1252 layout=0409
+q1440.wmchar.layout_0409.SendMessageW.U+00E9	OK	0	kept	procedure_got=E9  GetACP=1252 layout=0409
+q1440.wmchar.layout_0409.SendMessageW.U+0041	OK	0	kept	procedure_got=41  GetACP=1252 layout=0409
+q1440.wmchar.layout_0409.SendMessageW.U+FF71	OK	0	kept	procedure_got=3F  GetACP=1252 layout=0409
+q1440.wmchar.layout_0409.PostMessageW_and_DispatchMessageA.U+20AC	OK	0	kept	procedure_got=80  GetACP=1252 layout=0409
+q1440.wmchar.layout_0409.PostMessageW_and_DispatchMessageA.U+3042	OK	0	kept	procedure_got=3F  GetACP=1252 layout=0409
+q1440.wmchar.layout_0409.PostMessageW_and_DispatchMessageA.U+00E9	OK	0	kept	procedure_got=E9  GetACP=1252 layout=0409
+q1440.wmchar.layout_0409.PostMessageW_and_DispatchMessageA.U+0041	OK	0	kept	procedure_got=41  GetACP=1252 layout=0409
+q1440.wmchar.layout_0409.PostMessageW_and_DispatchMessageA.U+FF71	OK	0	kept	procedure_got=3F  GetACP=1252 layout=0409
+q1440.wmchar.end	INFO	-	-	starts=1
+q1440.limited.VirtualQueryEx.QUERY_LIMITED	OK	1	kept	-
+q1440.limited.VirtualQueryEx.QUERY_INFORMATION	OK	1	kept	-
+q1440.limited.VirtualQueryEx.VM_READ	OK	0	5	-
+q1440.limited.VirtualQueryEx.QUERY_LIMITED-VM_READ	OK	1	kept	-
+q1440.limited.VirtualQueryEx.QUERY_INFORMATION-VM_READ	OK	1	kept	-
+q1440.limited.VirtualQueryEx.SYNCHRONIZE	OK	0	5	-
+q1440.limited.GetProcessMitigationPolicy.ASLR.QUERY_LIMITED	OK	1	kept	-
+q1440.limited.GetProcessMitigationPolicy.ASLR.QUERY_INFORMATION	OK	1	kept	-
+q1440.limited.GetProcessMitigationPolicy.ASLR.VM_READ	OK	0	5	-
+q1440.limited.GetProcessMitigationPolicy.ASLR.QUERY_LIMITED-VM_READ	OK	1	kept	-
+q1440.limited.GetProcessMitigationPolicy.ASLR.QUERY_INFORMATION-VM_READ	OK	1	kept	-
+q1440.limited.GetProcessMitigationPolicy.ASLR.SYNCHRONIZE	OK	0	5	-
+q1440.limited.GetProcessMitigationPolicy.DEP.QUERY_LIMITED	OK	0	5	-
+q1440.limited.GetProcessMitigationPolicy.DEP.QUERY_INFORMATION	OK	1	kept	-
+q1440.limited.GetProcessMitigationPolicy.DEP.VM_READ	OK	0	5	-
+q1440.limited.GetProcessMitigationPolicy.DEP.QUERY_LIMITED-VM_READ	OK	0	5	-
+q1440.limited.GetProcessMitigationPolicy.DEP.QUERY_INFORMATION-VM_READ	OK	1	kept	-
+q1440.limited.GetProcessMitigationPolicy.DEP.SYNCHRONIZE	OK	0	5	-
+q1440.limited.GetModuleFileNameExW.NULL_module.QUERY_LIMITED	OK	1	kept	-
+q1440.limited.GetModuleFileNameExW.NULL_module.QUERY_INFORMATION	OK	1	kept	-
+q1440.limited.GetModuleFileNameExW.NULL_module.VM_READ	OK	0	5	-
+q1440.limited.GetModuleFileNameExW.NULL_module.QUERY_LIMITED-VM_READ	OK	1	kept	-
+q1440.limited.GetModuleFileNameExW.NULL_module.QUERY_INFORMATION-VM_READ	OK	1	kept	-
+q1440.limited.GetModuleFileNameExW.NULL_module.SYNCHRONIZE	OK	0	5	-
+q1440.limited.GetModuleBaseNameW.NULL_module.QUERY_LIMITED	OK	0	5	-
+q1440.limited.GetModuleBaseNameW.NULL_module.QUERY_INFORMATION	OK	0	5	-
+q1440.limited.GetModuleBaseNameW.NULL_module.VM_READ	OK	0	5	-
+q1440.limited.GetModuleBaseNameW.NULL_module.QUERY_LIMITED-VM_READ	OK	1	kept	-
+q1440.limited.GetModuleBaseNameW.NULL_module.QUERY_INFORMATION-VM_READ	OK	1	kept	-
+q1440.limited.GetModuleBaseNameW.NULL_module.SYNCHRONIZE	OK	0	5	-
+q1440.limited.GetProcessImageFileNameW.QUERY_LIMITED	OK	1	kept	-
+q1440.limited.GetProcessImageFileNameW.QUERY_INFORMATION	OK	1	kept	-
+q1440.limited.GetProcessImageFileNameW.VM_READ	OK	0	5	-
+q1440.limited.GetProcessImageFileNameW.QUERY_LIMITED-VM_READ	OK	1	kept	-
+q1440.limited.GetProcessImageFileNameW.QUERY_INFORMATION-VM_READ	OK	1	kept	-
+q1440.limited.GetProcessImageFileNameW.SYNCHRONIZE	OK	0	5	-
+q1440.limited.QueryFullProcessImageNameW.QUERY_LIMITED	OK	1	kept	-
+q1440.limited.QueryFullProcessImageNameW.QUERY_INFORMATION	OK	1	kept	-
+q1440.limited.QueryFullProcessImageNameW.VM_READ	OK	0	5	-
+q1440.limited.QueryFullProcessImageNameW.QUERY_LIMITED-VM_READ	OK	1	kept	-
+q1440.limited.QueryFullProcessImageNameW.QUERY_INFORMATION-VM_READ	OK	1	kept	-
+q1440.limited.QueryFullProcessImageNameW.SYNCHRONIZE	OK	0	5	-
+q1440.limited.GetProcessMemoryInfo.QUERY_LIMITED	OK	1	kept	-
+q1440.limited.GetProcessMemoryInfo.QUERY_INFORMATION	OK	1	kept	-
+q1440.limited.GetProcessMemoryInfo.VM_READ	OK	0	5	-
+q1440.limited.GetProcessMemoryInfo.QUERY_LIMITED-VM_READ	OK	1	kept	-
+q1440.limited.GetProcessMemoryInfo.QUERY_INFORMATION-VM_READ	OK	1	kept	-
+q1440.limited.GetProcessMemoryInfo.SYNCHRONIZE	OK	0	5	-
+q1440.limited.GetProcessHandleCount.QUERY_LIMITED	OK	1	kept	-
+q1440.limited.GetProcessHandleCount.QUERY_INFORMATION	OK	1	kept	-
+q1440.limited.GetProcessHandleCount.VM_READ	OK	0	5	-
+q1440.limited.GetProcessHandleCount.QUERY_LIMITED-VM_READ	OK	1	kept	-
+q1440.limited.GetProcessHandleCount.QUERY_INFORMATION-VM_READ	OK	1	kept	-
+q1440.limited.GetProcessHandleCount.SYNCHRONIZE	OK	0	5	-
+q1440.limited.EnumProcessModules.QUERY_LIMITED	OK	0	5	-
+q1440.limited.EnumProcessModules.QUERY_INFORMATION	OK	0	5	-
+q1440.limited.EnumProcessModules.VM_READ	OK	0	5	-
+q1440.limited.EnumProcessModules.QUERY_LIMITED-VM_READ	OK	1	kept	-
+q1440.limited.EnumProcessModules.QUERY_INFORMATION-VM_READ	OK	1	kept	-
+q1440.limited.EnumProcessModules.SYNCHRONIZE	OK	0	5	-
+q1440.limited.GetProcessId.QUERY_LIMITED	OK	1	kept	-
+q1440.limited.GetProcessId.QUERY_INFORMATION	OK	1	kept	-
+q1440.limited.GetProcessId.VM_READ	OK	0	5	-
+q1440.limited.GetProcessId.QUERY_LIMITED-VM_READ	OK	1	kept	-
+q1440.limited.GetProcessId.QUERY_INFORMATION-VM_READ	OK	1	kept	-
+q1440.limited.GetProcessId.SYNCHRONIZE	OK	0	5	-
+q1440.limited.GetExitCodeProcess.QUERY_LIMITED	OK	1	kept	-
+q1440.limited.GetExitCodeProcess.QUERY_INFORMATION	OK	1	kept	-
+q1440.limited.GetExitCodeProcess.VM_READ	OK	0	5	-
+q1440.limited.GetExitCodeProcess.QUERY_LIMITED-VM_READ	OK	1	kept	-
+q1440.limited.GetExitCodeProcess.QUERY_INFORMATION-VM_READ	OK	1	kept	-
+q1440.limited.GetExitCodeProcess.SYNCHRONIZE	OK	0	5	-
+q1440.limited.GetPriorityClass.QUERY_LIMITED	OK	16384	kept	-
+q1440.limited.GetPriorityClass.QUERY_INFORMATION	OK	16384	kept	-
+q1440.limited.GetPriorityClass.VM_READ	OK	0	5	-
+q1440.limited.GetPriorityClass.QUERY_LIMITED-VM_READ	OK	16384	kept	-
+q1440.limited.GetPriorityClass.QUERY_INFORMATION-VM_READ	OK	16384	kept	-
+q1440.limited.GetPriorityClass.SYNCHRONIZE	OK	0	5	-
+q1440.limited.ReadProcessMemory.QUERY_LIMITED	OK	0	5	-
+q1440.limited.ReadProcessMemory.QUERY_INFORMATION	OK	0	5	-
+q1440.limited.ReadProcessMemory.VM_READ	OK	1	kept	-
+q1440.limited.ReadProcessMemory.QUERY_LIMITED-VM_READ	OK	1	kept	-
+q1440.limited.ReadProcessMemory.QUERY_INFORMATION-VM_READ	OK	1	kept	-
+q1440.limited.ReadProcessMemory.SYNCHRONIZE	OK	0	5	-
+q1440.limited.end	INFO	-	-	starts=1
+q1440.tpgroup.work.never_used.fCancelPendingCallbacks_FALSE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.work.never_used.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.work.callback_ran.fCancelPendingCallbacks_FALSE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=1 callbacks_after=0
+q1440.tpgroup.work.callback_ran.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=1 callbacks_after=0
+q1440.tpgroup.work.queued_behind_another.fCancelPendingCallbacks_FALSE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=1
+q1440.tpgroup.work.queued_behind_another.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.wait.never_used.fCancelPendingCallbacks_FALSE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.wait.never_used.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.wait.callback_ran.fCancelPendingCallbacks_FALSE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=1 callbacks_after=0
+q1440.tpgroup.wait.callback_ran.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=1 callbacks_after=0
+q1440.tpgroup.wait.waiting_for_its_event_or_time.fCancelPendingCallbacks_FALSE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.wait.waiting_for_its_event_or_time.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.wait.queued_behind_another.fCancelPendingCallbacks_FALSE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=1
+q1440.tpgroup.wait.queued_behind_another.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.timer.never_used.fCancelPendingCallbacks_FALSE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.timer.never_used.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.timer.callback_ran.fCancelPendingCallbacks_FALSE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=1 callbacks_after=0
+q1440.tpgroup.timer.callback_ran.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=1 callbacks_after=0
+q1440.tpgroup.timer.waiting_for_its_event_or_time.fCancelPendingCallbacks_FALSE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.timer.waiting_for_its_event_or_time.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.timer.queued_behind_another.fCancelPendingCallbacks_FALSE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.timer.queued_behind_another.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.io.never_used.fCancelPendingCallbacks_FALSE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.io.never_used.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.io.callback_ran.fCancelPendingCallbacks_FALSE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=1 callbacks_after=0
+q1440.tpgroup.io.callback_ran.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=1 callbacks_after=0
+q1440.tpgroup.io.waiting_for_its_event_or_time.fCancelPendingCallbacks_FALSE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=1
+q1440.tpgroup.io.waiting_for_its_event_or_time.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=1
+q1440.tpgroup.io.queued_behind_another.fCancelPendingCallbacks_FALSE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=1
+q1440.tpgroup.io.queued_behind_another.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.TrySubmitThreadpoolCallback.callback_ran.fCancelPendingCallbacks_FALSE	OK	0	kept	cancel_calls=0 object=- callbacks_before=1 callbacks_after=0
+q1440.tpgroup.TrySubmitThreadpoolCallback.callback_ran.fCancelPendingCallbacks_TRUE	OK	0	kept	cancel_calls=0 object=- callbacks_before=1 callbacks_after=0
+q1440.tpgroup.TrySubmitThreadpoolCallback.queued_behind_another.fCancelPendingCallbacks_FALSE	OK	0	kept	cancel_calls=0 object=- callbacks_before=0 callbacks_after=1
+q1440.tpgroup.TrySubmitThreadpoolCallback.queued_behind_another.fCancelPendingCallbacks_TRUE	OK	1	kept	cancel_calls=1 object=NULL callbacks_before=0 callbacks_after=0
+q1440.tpgroup.end	INFO	-	-	starts=35
+q1440.lang.VerLanguageNameW.0400	OK	24	0	Process Default Language
+q1440.lang.VerLanguageNameW.040A	OK	33	kept	Spanish (Spain, Traditional So
+q1440.lang.VerLanguageNameW.0C0A	OK	35	kept	Spanish (Spain, International 
+q1440.lang.VerLanguageNameW.0425	OK	18	kept	Estonian (Estonia)
+q1440.lang.VerLanguageNameW.081A	OK	47	kept	Serbian (Latin, Serbia and Mon
+q1440.lang.VerLanguageNameW.0009	OK	7	kept	English
+q1440.lang.VerLanguageNameW.0000	OK	16	kept	Language Neutral
+q1440.lang.VerLanguageNameW.0409	OK	23	kept	English (United States)
+q1440.lang.VerLanguageNameW.0800	OK	23	kept	English (United States)
+q1440.lang.VerLanguageNameW.0C00	OK	23	kept	English (United States)
+q1440.lang.VerLanguageNameW.7FFF	OK	16	kept	Language Neutral
+q1440.lang.VerLanguageNameW.0007	OK	6	kept	German
+q1440.lang.VerLanguageNameW.0C1A	OK	50	kept	Serbian (Cyrillic, Serbia and 
+q1440.lang.VerLanguageNameW.7C1A	OK	7	kept	Serbian
+q1440.lang.CreateFontW.MS_Gothic.own_name	OK	10	kept	GetTextFaceW=MS Gothic W=16 i=16 EnumFontFamiliesExW=MS Gothic
+q1440.lang.CreateFontW.MS_Gothic.English_name	OK	10	kept	GetTextFaceW=MS Gothic W=16 i=16 EnumFontFamiliesExW=MS Gothic
+q1440.lang.CreateFontW.MS_PGothic.own_name	OK	11	kept	GetTextFaceW=MS PGothic W=24 i=7 EnumFontFamiliesExW=MS PGothic
+q1440.lang.CreateFontW.MS_PGothic.English_name	OK	11	kept	GetTextFaceW=MS PGothic W=24 i=7 EnumFontFamiliesExW=MS PGothic
+q1440.lang.CreateFontW.MS_Mincho.own_name	OK	6	kept	GetTextFaceW=Arial W=32 i=7 EnumFontFamiliesExW=nothing
+q1440.lang.CreateFontW.MS_Mincho.English_name	OK	6	kept	GetTextFaceW=Arial W=32 i=7 EnumFontFamiliesExW=nothing
+q1440.lang.CreateFontW.SimSun.own_name	OK	7	kept	GetTextFaceW=SimSun W=16 i=16 EnumFontFamiliesExW=SimSun
+q1440.lang.CreateFontW.SimSun.English_name	OK	7	kept	GetTextFaceW=SimSun W=16 i=16 EnumFontFamiliesExW=SimSun
+q1440.lang.CreateFontW.Microsoft_YaHei.own_name	OK	16	kept	GetTextFaceW=Microsoft YaHei W=33 i=9 EnumFontFamiliesExW=Microsoft YaHei
+q1440.lang.CreateFontW.Microsoft_YaHei.English_name	OK	16	kept	GetTextFaceW=Microsoft YaHei W=33 i=9 EnumFontFamiliesExW=Microsoft YaHei
+q1440.lang.CreateFontW.Malgun_Gothic.own_name	OK	14	kept	GetTextFaceW=Malgun Gothic W=31 i=8 EnumFontFamiliesExW=Malgun Gothic
+q1440.lang.CreateFontW.Malgun_Gothic.English_name	OK	14	kept	GetTextFaceW=Malgun Gothic W=31 i=8 EnumFontFamiliesExW=Malgun Gothic
+q1440.lang.CreateFontW.Microsoft_JhengHei.own_name	OK	19	kept	GetTextFaceW=Microsoft JhengHei W=32 i=8 EnumFontFamiliesExW=Microsoft JhengHei
+q1440.lang.CreateFontW.Microsoft_JhengHei.English_name	OK	19	kept	GetTextFaceW=Microsoft JhengHei W=32 i=8 EnumFontFamiliesExW=Microsoft JhengHei
+q1440.lang.CreateFontW.Meiryo.own_name	OK	6	kept	GetTextFaceW=Arial W=32 i=7 EnumFontFamiliesExW=nothing
+q1440.lang.CreateFontW.Meiryo.English_name	OK	6	kept	GetTextFaceW=Arial W=32 i=7 EnumFontFamiliesExW=nothing
+q1440.lang.CreateFontW.none.own_name	OK	6	kept	GetTextFaceW=Arial W=32 i=7 EnumFontFamiliesExW=nothing
+q1440.lang.CreateFontW.none.English_name	OK	6	kept	GetTextFaceW=Arial W=32 i=7 EnumFontFamiliesExW=nothing
+q1440.lang.IDWriteFontCollection.FindFamilyName.MS_Gothic.own_name	OK	0x00000000	-	exists=1 index=a_number
+q1440.lang.IDWriteFontCollection.FindFamilyName.MS_Gothic.English_name	OK	0x00000000	-	exists=1 index=a_number
+q1440.lang.IDWriteFontCollection.FindFamilyName.MS_PGothic.own_name	OK	0x00000000	-	exists=1 index=a_number
+q1440.lang.IDWriteFontCollection.FindFamilyName.MS_PGothic.English_name	OK	0x00000000	-	exists=1 index=a_number
+q1440.lang.IDWriteFontCollection.FindFamilyName.MS_Mincho.own_name	OK	0x00000000	-	exists=0 index=FFFFFFFF
+q1440.lang.IDWriteFontCollection.FindFamilyName.MS_Mincho.English_name	OK	0x00000000	-	exists=0 index=FFFFFFFF
+q1440.lang.IDWriteFontCollection.FindFamilyName.SimSun.own_name	OK	0x00000000	-	exists=1 index=a_number
+q1440.lang.IDWriteFontCollection.FindFamilyName.SimSun.English_name	OK	0x00000000	-	exists=1 index=a_number
+q1440.lang.IDWriteFontCollection.FindFamilyName.Microsoft_YaHei.own_name	OK	0x00000000	-	exists=1 index=a_number
+q1440.lang.IDWriteFontCollection.FindFamilyName.Microsoft_YaHei.English_name	OK	0x00000000	-	exists=1 index=a_number
+q1440.lang.IDWriteFontCollection.FindFamilyName.Malgun_Gothic.own_name	OK	0x00000000	-	exists=1 index=a_number
+q1440.lang.IDWriteFontCollection.FindFamilyName.Malgun_Gothic.English_name	OK	0x00000000	-	exists=1 index=a_number
+q1440.lang.IDWriteFontCollection.FindFamilyName.Microsoft_JhengHei.own_name	OK	0x00000000	-	exists=1 index=a_number
+q1440.lang.IDWriteFontCollection.FindFamilyName.Microsoft_JhengHei.English_name	OK	0x00000000	-	exists=1 index=a_number
+q1440.lang.IDWriteFontCollection.FindFamilyName.Meiryo.own_name	OK	0x00000000	-	exists=0 index=FFFFFFFF
+q1440.lang.IDWriteFontCollection.FindFamilyName.Meiryo.English_name	OK	0x00000000	-	exists=0 index=FFFFFFFF
+q1440.lang.IDWriteFontCollection.FindFamilyName.none.own_name	OK	0x00000000	-	exists=0 index=FFFFFFFF
+q1440.lang.IDWriteFontCollection.FindFamilyName.none.English_name	OK	0x00000000	-	exists=0 index=FFFFFFFF
+q1440.lang.end	INFO	-	-	starts=1
+q1440.wmi.Win32_VideoController.properties_0	OK	59	kept	AcceleratorCapabilities:2012 AdapterCompatibility:8 AdapterDACType:8 AdapterRAM:13 Availability:12 CapabilityDescriptions:2008 Caption:8 ColorTableEntries:13 ConfigManagerErrorCode:13 ConfigManagerUserConfig:B CreationClassName:8 CurrentBitsPerPixel:13 CurrentHorizontalResolution:13 CurrentNumberOfColors:15 
+q1440.wmi.Win32_VideoController.properties_1	OK	59	kept	CurrentNumberOfColumns:13 CurrentNumberOfRows:13 CurrentRefreshRate:13 CurrentScanMode:12 CurrentVerticalResolution:13 Description:8 DeviceID:8 DeviceSpecificPens:13 DitherType:13 DriverDate:65 DriverVersion:8 ErrorCleared:B ErrorDescription:8 ICMIntent:13 
+q1440.wmi.Win32_VideoController.properties_2	OK	59	kept	ICMMethod:13 InfFilename:8 InfSection:8 InstallDate:65 InstalledDisplayDrivers:8 LastErrorCode:13 MaxMemorySupported:13 MaxNumberControlled:13 MaxRefreshRate:13 MinRefreshRate:13 Monochrome:B Name:8 NumberOfColorPlanes:12 NumberOfVideoPages:13 
+q1440.wmi.Win32_VideoController.properties_3	OK	59	kept	PNPDeviceID:8 PowerManagementCapabilities:2012 PowerManagementSupported:B ProtocolSupported:12 ReservedSystemPaletteEntries:13 SpecificationVersion:13 Status:8 StatusInfo:12 SystemCreationClassName:8 SystemName:8 SystemPaletteEntries:13 TimeOfLastReset:65 VideoArchitecture:12 VideoMemoryType:12 
+q1440.wmi.Win32_VideoController.properties_4	OK	59	kept	VideoMode:12 VideoModeDescription:8 VideoProcessor:8 
+q1440.wmi.Win32_VideoController.properties_5	OK	59	kept	-
+q1440.wmi.Win32_PhysicalMemory.properties_0	OK	36	kept	Attributes:13 BankLabel:8 Capacity:15 Caption:8 ConfiguredClockSpeed:13 ConfiguredVoltage:13 CreationClassName:8 DataWidth:12 Description:8 DeviceLocator:8 FormFactor:12 HotSwappable:B InstallDate:65 InterleaveDataDepth:12 
+q1440.wmi.Win32_PhysicalMemory.properties_1	OK	36	kept	InterleavePosition:13 Manufacturer:8 MaxVoltage:13 MemoryType:12 MinVoltage:13 Model:8 Name:8 OtherIdentifyingInfo:8 PartNumber:8 PositionInRow:13 PoweredOn:B Removable:B Replaceable:B SerialNumber:8 
+q1440.wmi.Win32_PhysicalMemory.properties_2	OK	36	kept	SKU:8 SMBIOSMemoryType:13 Speed:13 Status:8 Tag:8 TotalWidth:12 TypeDetail:12 Version:8 
+q1440.wmi.Win32_PhysicalMemory.properties_3	OK	36	kept	-
+q1440.wmi.Win32_PhysicalMemory.properties_4	OK	36	kept	-
+q1440.wmi.Win32_PhysicalMemory.properties_5	OK	36	kept	-
+q1440.wmi.Win32_BaseBoard.properties_0	OK	29	kept	Caption:8 ConfigOptions:2008 CreationClassName:8 Depth:4 Description:8 Height:4 HostingBoard:B HotSwappable:B InstallDate:65 Manufacturer:8 Model:8 Name:8 OtherIdentifyingInfo:8 PartNumber:8 
+q1440.wmi.Win32_BaseBoard.properties_1	OK	29	kept	PoweredOn:B Product:8 Removable:B Replaceable:B RequirementsDescription:8 RequiresDaughterBoard:B SerialNumber:8 SKU:8 SlotLayout:8 SpecialRequirements:B Status:8 Tag:8 Version:8 Weight:4 
+q1440.wmi.Win32_BaseBoard.properties_2	OK	29	kept	Width:4 
+q1440.wmi.Win32_BaseBoard.properties_3	OK	29	kept	-
+q1440.wmi.Win32_BaseBoard.properties_4	OK	29	kept	-
+q1440.wmi.Win32_BaseBoard.properties_5	OK	29	kept	-
+q1440.wmi.Win32_OperatingSystem.properties_0	OK	64	kept	BootDevice:8 BuildNumber:8 BuildType:8 Caption:8 CodeSet:8 CountryCode:8 CreationClassName:8 CSCreationClassName:8 CSDVersion:8 CSName:8 CurrentTimeZone:2 DataExecutionPrevention_32BitA:B DataExecutionPrevention_Availa:B DataExecutionPrevention_Driver:B 
+q1440.wmi.Win32_OperatingSystem.properties_1	OK	64	kept	DataExecutionPrevention_Suppor:11 Debug:B Description:8 Distributed:B EncryptionLevel:13 ForegroundApplicationBoost:11 FreePhysicalMemory:15 FreeSpaceInPagingFiles:15 FreeVirtualMemory:15 InstallDate:65 LargeSystemCache:13 LastBootUpTime:65 LocalDateTime:65 Locale:8 
+q1440.wmi.Win32_OperatingSystem.properties_2	OK	64	kept	Manufacturer:8 MaxNumberOfProcesses:13 MaxProcessMemorySize:15 MUILanguages:2008 Name:8 NumberOfLicensedUsers:13 NumberOfProcesses:13 NumberOfUsers:13 OperatingSystemSKU:13 Organization:8 OSArchitecture:8 OSLanguage:13 OSProductSuite:13 OSType:12 
+q1440.wmi.Win32_OperatingSystem.properties_3	OK	64	kept	OtherTypeDescription:8 PAEEnabled:B PlusProductID:8 PlusVersionNumber:8 PortableOperatingSystem:B Primary:B ProductType:13 RegisteredUser:8 SerialNumber:8 ServicePackMajorVersion:12 ServicePackMinorVersion:12 SizeStoredInPagingFiles:15 Status:8 SuiteMask:13 
+q1440.wmi.Win32_OperatingSystem.properties_4	OK	64	kept	SystemDevice:8 SystemDirectory:8 SystemDrive:8 TotalSwapSpaceSize:15 TotalVirtualMemorySize:15 TotalVisibleMemorySize:15 Version:8 WindowsDirectory:8 
+q1440.wmi.Win32_OperatingSystem.properties_5	OK	64	kept	-
+q1440.wmi.Win32_Processor.properties_0	OK	57	kept	AddressWidth:12 Architecture:12 AssetTag:8 Availability:12 Caption:8 Characteristics:13 ConfigManagerErrorCode:13 ConfigManagerUserConfig:B CpuStatus:12 CreationClassName:8 CurrentClockSpeed:13 CurrentVoltage:12 DataWidth:12 Description:8 
+q1440.wmi.Win32_Processor.properties_1	OK	57	kept	DeviceID:8 ErrorCleared:B ErrorDescription:8 ExtClock:13 Family:12 InstallDate:65 L2CacheSize:13 L2CacheSpeed:13 L3CacheSize:13 L3CacheSpeed:13 LastErrorCode:13 Level:12 LoadPercentage:12 Manufacturer:8 
+q1440.wmi.Win32_Processor.properties_2	OK	57	kept	MaxClockSpeed:13 Name:8 NumberOfCores:13 NumberOfEnabledCore:13 NumberOfLogicalProcessors:13 OtherFamilyDescription:8 PartNumber:8 PNPDeviceID:8 PowerManagementCapabilities:2012 PowerManagementSupported:B ProcessorId:8 ProcessorType:12 Revision:12 Role:8 
+q1440.wmi.Win32_Processor.properties_3	OK	57	kept	SecondLevelAddressTranslationE:B SerialNumber:8 SocketDesignation:8 Status:8 StatusInfo:12 Stepping:8 SystemCreationClassName:8 SystemName:8 ThreadCount:13 UniqueId:8 UpgradeMethod:12 Version:8 VirtualizationFirmwareEnabled:B VMMonitorModeExtensions:B 
+q1440.wmi.Win32_Processor.properties_4	OK	57	kept	VoltageCaps:13 
+q1440.wmi.Win32_Processor.properties_5	OK	57	kept	-
+q1440.wmi.Win32_DiskDrive.properties_0	OK	51	kept	Availability:12 BytesPerSector:13 Capabilities:2012 CapabilityDescriptions:2008 Caption:8 CompressionMethod:8 ConfigManagerErrorCode:13 ConfigManagerUserConfig:B CreationClassName:8 DefaultBlockSize:15 Description:8 DeviceID:8 ErrorCleared:B ErrorDescription:8 
+q1440.wmi.Win32_DiskDrive.properties_1	OK	51	kept	ErrorMethodology:8 FirmwareRevision:8 Index:13 InstallDate:65 InterfaceType:8 LastErrorCode:13 Manufacturer:8 MaxBlockSize:15 MaxMediaSize:15 MediaLoaded:B MediaType:8 MinBlockSize:15 Model:8 Name:8 
+q1440.wmi.Win32_DiskDrive.properties_2	OK	51	kept	NeedsCleaning:B NumberOfMediaSupported:13 Partitions:13 PNPDeviceID:8 PowerManagementCapabilities:2012 PowerManagementSupported:B SCSIBus:13 SCSILogicalUnit:12 SCSIPort:12 SCSITargetId:12 SectorsPerTrack:13 SerialNumber:8 Signature:13 Size:15 
+q1440.wmi.Win32_DiskDrive.properties_3	OK	51	kept	Status:8 StatusInfo:12 SystemCreationClassName:8 SystemName:8 TotalCylinders:15 TotalHeads:13 TotalSectors:15 TotalTracks:15 TracksPerCylinder:13 
+q1440.wmi.Win32_DiskDrive.properties_4	OK	51	kept	-
+q1440.wmi.Win32_DiskDrive.properties_5	OK	51	kept	-
+q1440.wmi.Win32_ComputerSystem.properties_0	OK	64	kept	AdminPasswordStatus:12 AutomaticManagedPagefile:B AutomaticResetBootOption:B AutomaticResetCapability:B BootOptionOnLimit:12 BootOptionOnWatchDog:12 BootROMSupported:B BootStatus:2012 BootupState:8 Caption:8 ChassisBootupState:12 ChassisSKUNumber:8 CreationClassName:8 CurrentTimeZone:2 
+q1440.wmi.Win32_ComputerSystem.properties_1	OK	64	kept	DaylightInEffect:B Description:8 DNSHostName:8 Domain:8 DomainRole:12 EnableDaylightSavingsTime:B FrontPanelResetStatus:12 HypervisorPresent:B InfraredSupported:B InitialLoadInfo:2008 InstallDate:65 KeyboardPasswordStatus:12 LastLoadInfo:8 Manufacturer:8 
+q1440.wmi.Win32_ComputerSystem.properties_2	OK	64	kept	Model:8 Name:8 NameFormat:8 NetworkServerModeEnabled:B NumberOfLogicalProcessors:13 NumberOfProcessors:13 OEMLogoBitmap:2011 OEMStringArray:2008 PartOfDomain:B PauseAfterReset:14 PCSystemType:12 PCSystemTypeEx:12 PowerManagementCapabilities:2012 PowerManagementSupported:B 
+q1440.wmi.Win32_ComputerSystem.properties_3	OK	64	kept	PowerOnPasswordStatus:12 PowerState:12 PowerSupplyState:12 PrimaryOwnerContact:8 PrimaryOwnerName:8 ResetCapability:12 ResetCount:2 ResetLimit:2 Roles:2008 Status:8 SupportContactDescription:2008 SystemFamily:8 SystemSKUNumber:8 SystemStartupDelay:12 
+q1440.wmi.Win32_ComputerSystem.properties_4	OK	64	kept	SystemStartupOptions:2008 SystemStartupSetting:11 SystemType:8 ThermalState:12 TotalPhysicalMemory:15 UserName:8 WakeUpType:12 Workgroup:8 
+q1440.wmi.Win32_ComputerSystem.properties_5	OK	64	kept	-
+q1440.wmi.end	INFO	-	-	starts=1

@@ -1,0 +1,4 @@
+compobj.41_posted_QUIT_thread_posts.at_once
+compobj.42_posted_QUIT_thread_sends.at_once
+compobj.42_posted_QUIT_thread_sends.during_the_wait
+quit.GetMessage.NULL.0_0.PostQuit_and_paint

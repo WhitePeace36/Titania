@@ -1,0 +1,27 @@
+1	q1440.cb.int3	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=1 APCs=0 entries=1 they: KiUserExceptionDispatcher ax=1 sp%16=0;
+2	q1440.cb.int3	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=1 APCs=0 entries=1 they: KiUserExceptionDispatcher ax=1 sp%16=0;
+3	q1440.cb.int3	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=1 APCs=0 entries=1 they: KiUserExceptionDispatcher ax=1 sp%16=C;
+1	q1440.cb.new_thread	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=0 APCs=0 entries=4 they: NtCreateThreadEx+ ax=0 sp%16=0; (other thread)LdrInitializeThunk ax=B14720 sp%16=8; (other thread)NtSetInformationThread+ ax=0 sp%16=C; (other thread)NtQueryInformationThread+ ax=0 sp%16=8;
+2	q1440.cb.new_thread	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=0 APCs=0 entries=5 they: (other thread)NtSetInformationThread+ ax=0 sp%16=4; NtCreateThreadEx+ ax=0 sp%16=8; (other thread)LdrInitializeThunk ax=B14720 sp%16=C; (other thread)NtSetInformationThread+ ax=0 sp%16=C; (other thread)NtQueryInformationThread+ ax=0 sp%16=8;
+3	q1440.cb.new_thread	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=0 APCs=0 entries=4 they: NtCreateThreadEx+ ax=0 sp%16=0; (other thread)LdrInitializeThunk ax=B14720 sp%16=C; (other thread)NtSetInformationThread+ ax=0 sp%16=C; (other thread)NtQueryInformationThread+ ax=0 sp%16=8;
+1	q1440.cb.RaiseException	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=1 APCs=0 entries=1 they: KiUserExceptionDispatcher ax=0 sp%16=8;
+2	q1440.cb.RaiseException	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=1 APCs=0 entries=1 they: KiUserExceptionDispatcher ax=0 sp%16=8;
+3	q1440.cb.RaiseException	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=1 APCs=0 entries=1 they: KiUserExceptionDispatcher ax=0 sp%16=0;
+1	q1440.cb.user_APC	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=0 APCs=1 entries=2 they: NtQueueApcThreadEx2+ ax=0 sp%16=4; KiUserApcDispatcher ax=0 sp%16=4;
+2	q1440.cb.user_APC	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=0 APCs=1 entries=2 they: NtQueueApcThreadEx2+ ax=0 sp%16=C; KiUserApcDispatcher ax=0 sp%16=C;
+3	q1440.cb.user_APC	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=0 APCs=1 entries=2 they: NtQueueApcThreadEx2+ ax=0 sp%16=0; KiUserApcDispatcher ax=0 sp%16=C;
+1	q1440.cb.window_procedure	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=0 APCs=0 entries=6 they: NtUserMessageCall+ ax=1 sp%16=8; KiUserCallbackDispatcher ax=1 sp%16=0; KiUserCallbackDispatcher ax=1 sp%16=8; NtUserMessageCall+ ax=0 sp%16=8; KiUserCallbackDispatcher ax=1 sp%16=0; NtUserSetWindowPos+ ax=1 sp%16=4;
+2	q1440.cb.window_procedure	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=0 APCs=0 entries=6 they: NtUserMessageCall+ ax=1 sp%16=8; KiUserCallbackDispatcher ax=1 sp%16=0; KiUserCallbackDispatcher ax=1 sp%16=8; NtUserMessageCall+ ax=0 sp%16=8; KiUserCallbackDispatcher ax=1 sp%16=0; NtUserSetWindowPos+ ax=1 sp%16=8;
+3	q1440.cb.window_procedure	OK	0x00000000	-	set=00000000 off=00000000 after_off=0 exceptions_seen=0 APCs=0 entries=6 they: NtUserMessageCall+ ax=1 sp%16=8; KiUserCallbackDispatcher ax=1 sp%16=0; KiUserCallbackDispatcher ax=1 sp%16=8; NtUserMessageCall+ ax=0 sp%16=8; KiUserCallbackDispatcher ax=1 sp%16=0; NtUserSetWindowPos+ ax=1 sp%16=4;
+1	q1440.exact.as_started.{1 0 12345678 12}	OK	0x00000000	-	THE CALL DID NOT RETURN status=55555555 next_NtClose=- child_exit=C00000FD
+2	q1440.exact.as_started.{1 0 12345678 12}	OK	0x00000000	-	THE CALL DID NOT RETURN status=55555555 next_NtClose=- child_exit=C0000005
+3	q1440.exact.as_started.{1 0 12345678 12}	OK	0x00000000	-	THE CALL DID NOT RETURN status=55555555 next_NtClose=- child_exit=C00000FD
+1	q1440.exact.SeDebugPrivilege_disabled.{12345678 0 0 8}	OK	0x00000000	-	THE CALL DID NOT RETURN status=55555555 next_NtClose=- child_exit=C00000FD
+2	q1440.exact.SeDebugPrivilege_disabled.{12345678 0 0 8}	OK	0x00000000	-	THE CALL DID NOT RETURN status=55555555 next_NtClose=- child_exit=C0000005
+3	q1440.exact.SeDebugPrivilege_disabled.{12345678 0 0 8}	OK	0x00000000	-	THE CALL DID NOT RETURN status=55555555 next_NtClose=- child_exit=C0000005
+1	q1440.exact.SeDebugPrivilege_disabled.{12345678 0 12345678 12}	OK	0x00000000	-	THE CALL DID NOT RETURN status=55555555 next_NtClose=- child_exit=C0000005
+2	q1440.exact.SeDebugPrivilege_disabled.{12345678 0 12345678 12}	OK	0x00000000	-	THE CALL DID NOT RETURN status=55555555 next_NtClose=- child_exit=C00000FD
+3	q1440.exact.SeDebugPrivilege_disabled.{12345678 0 12345678 12}	OK	0x00000000	-	THE CALL DID NOT RETURN status=55555555 next_NtClose=- child_exit=C0000005
+1	q1440.exact.SeDebugPrivilege_disabled.{12345678 0 12345678 8}	OK	0x00000000	-	THE CALL DID NOT RETURN status=55555555 next_NtClose=- child_exit=C0000005
+2	q1440.exact.SeDebugPrivilege_disabled.{12345678 0 12345678 8}	OK	0x00000000	-	THE CALL DID NOT RETURN status=55555555 next_NtClose=- child_exit=C00000FD
+3	q1440.exact.SeDebugPrivilege_disabled.{12345678 0 12345678 8}	OK	0x00000000	-	THE CALL DID NOT RETURN status=55555555 next_NtClose=- child_exit=C0000005

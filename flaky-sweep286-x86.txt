@@ -1,0 +1,52 @@
+q1440.copy.RegCopyTreeW.source_by_handle.beside_the_source
+q1440.copy.RegCopyTreeW.source_by_handle.into_a_grandchild
+q1440.copy.RegCopyTreeW.source_by_handle.into_a_new_child
+q1440.copy.RegCopyTreeW.source_by_handle.into_the_source
+q1440.copy.RegCopyTreeW.source_by_name.beside_the_source
+q1440.copy.RegCopyTreeW.source_by_name.into_a_grandchild
+q1440.copy.RegCopyTreeW.source_by_name.into_a_new_child
+q1440.copy.RegCopyTreeW.source_by_name.into_the_source
+q1440.copy.SHCopyKeyW.source_by_handle.beside_the_source
+q1440.copy.SHCopyKeyW.source_by_handle.into_a_grandchild
+q1440.copy.SHCopyKeyW.source_by_handle.into_a_new_child
+q1440.copy.SHCopyKeyW.source_by_handle.into_the_source
+q1440.copy.SHCopyKeyW.source_by_name.beside_the_source
+q1440.copy.SHCopyKeyW.source_by_name.into_a_grandchild
+q1440.copy.SHCopyKeyW.source_by_name.into_a_new_child
+q1440.copy.SHCopyKeyW.source_by_name.into_the_source
+q1440.linkback.RegCopyTreeW.dangling_link
+q1440.linkback.RegCopyTreeW.link_beside
+q1440.linkback.RegCopyTreeW.link_to_the_tree
+q1440.query.reg_query.s.f_apple
+q1440.query.reg_query.s.f_apple.d
+q1440.query.reg_query.s.f_apple.k.d
+q1440.query.reg_query.s.f_empty.k
+q1440.query.reg_query.s.f_star.k
+q1440.query.reg_query.s.v_apple
+q1440.refused.reg_query_.dangling_link.stdout
+q1440.refused.reg_query_.link_in_a_circle.stdout
+q1440.refused.reg_query_.link_to_itself.stdout
+q1440.refused.reg_query_.nothing_special.stdout
+q1440.refused.reg_query_.refused_is_the_last.stdout
+q1440.refused.reg_query_.refused_is_the_only_one.stdout
+q1440.refused.reg_query_.refused_with_a_subkey.stdout
+q1440.refused.reg_query_.refused.stdout
+q1440.refused.reg_query_.two_refused_beside_each_other.stdout
+q1440.refused.reg_query_/s /f v.dangling_link.stdout
+q1440.refused.reg_query_/s /f v.link_in_a_circle.stdout
+q1440.refused.reg_query_/s /f v.link_to_itself.stdout
+q1440.refused.reg_query_/s /f v.nothing_special.stdout
+q1440.refused.reg_query_/s /f v.refused_is_the_last.stdout
+q1440.refused.reg_query_/s /f v.refused_is_the_only_one.stdout
+q1440.refused.reg_query_/s /f v.refused_with_a_subkey.stdout
+q1440.refused.reg_query_/s /f v.refused.stdout
+q1440.refused.reg_query_/s /f v.two_refused_beside_each_other.stdout
+q1440.refused.reg_query_/s.dangling_link.stdout
+q1440.refused.reg_query_/s.link_in_a_circle.stdout
+q1440.refused.reg_query_/s.link_to_itself.stdout
+q1440.refused.reg_query_/s.nothing_special.stdout
+q1440.refused.reg_query_/s.refused_is_the_last.stdout
+q1440.refused.reg_query_/s.refused_is_the_only_one.stdout
+q1440.refused.reg_query_/s.refused_with_a_subkey.stdout
+q1440.refused.reg_query_/s.refused.stdout
+q1440.refused.reg_query_/s.two_refused_beside_each_other.stdout

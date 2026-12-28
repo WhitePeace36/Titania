@@ -1,0 +1,150 @@
+#oracle v2 suite=q1440svc ptr=4 groups=3
+q1440.token.administrator.privileges	OK	0x00000000	-	24: SeIncreaseQuotaPrivilege=0 SeSecurityPrivilege=0 SeTakeOwnershipPrivilege=0 SeLoadDriverPrivilege=0 SeSystemProfilePrivilege=0 SeSystemtimePrivilege=0 SeProfileSingleProcessPrivilege=0 SeIncreaseBasePriorityPrivilege=0 SeCreatePagefilePrivilege=0 SeBackupPrivilege=0 SeRestorePrivilege=0 SeShutdownPrivilege=0 SeDebugPrivilege=2 SeSystemEnvironmentPrivilege=0 SeChangeNotifyPrivilege=3 SeRemoteShutdownPrivilege=0 SeUndockPrivilege=0 SeManageVolumePrivilege=0 SeImpersonatePrivilege=3 SeCreateGlobalPrivilege=3 SeIncreaseWorkingSetPrivilege=0 SeTimeZonePrivilege=0 SeCreateSymbolicLinkPrivilege=0 SeDelegateSessionUserImpersonatePrivilege=0; elevation type=1 integrity=3000
+q1440.token.administrator.NtCreateToken	CRASH:C0000005	-	-	-
+q1440.token.LocalSystem.the_service	OK	0x00000000	-	start=0 after=a file
+q1440.token.LocalSystem.privileges	OK	0x00000000	-	28: SeAssignPrimaryTokenPrivilege=0 SeLockMemoryPrivilege=3 SeIncreaseQuotaPrivilege=0 SeTcbPrivilege=3 SeSecurityPrivilege=0 SeTakeOwnershipPrivilege=0 SeLoadDriverPrivilege=0 SeSystemProfilePrivilege=3 SeSystemtimePrivilege=0 SeProfileSingleProcessPrivilege=3 SeIncreaseBasePriorityPrivilege=3 SeCreatePagefilePrivilege=3 SeCreatePermanentPrivilege=3 SeBackupPrivilege=0 SeRestorePrivilege=0 SeShutdownPrivilege=0 SeDebugPrivilege=3 SeAuditPrivilege=3 SeSystemEnvironmentPrivilege=0 SeChangeNotifyPrivilege=3 SeUndockPrivilege=0 SeManageVolumePrivilege=0 SeImpersonatePrivilege=3 SeCreateGlobalPrivilege=3 SeIncreaseWorkingSetPrivilege=3 SeTimeZonePrivilege=3 SeCreateSymbolicLinkPrivilege=3 SeDelegateSessionUserImpersonatePrivilege=3; elevation type=1 integrity=4000
+q1440.token.LocalService.the_service	OK	0x00000000	-	start=0 after=a file
+q1440.token.LocalService.privileges	OK	0x00000000	-	9: SeAssignPrimaryTokenPrivilege=0 SeIncreaseQuotaPrivilege=0 SeSystemtimePrivilege=0 SeAuditPrivilege=0 SeChangeNotifyPrivilege=3 SeImpersonatePrivilege=3 SeCreateGlobalPrivilege=3 SeIncreaseWorkingSetPrivilege=0 SeTimeZonePrivilege=0; elevation type=1 integrity=4000
+q1440.token.NetworkService.the_service	OK	0x00000000	-	start=0 after=a file
+q1440.token.NetworkService.privileges	OK	0x00000000	-	7: SeAssignPrimaryTokenPrivilege=0 SeIncreaseQuotaPrivilege=0 SeAuditPrivilege=0 SeChangeNotifyPrivilege=3 SeImpersonatePrivilege=3 SeCreateGlobalPrivilege=3 SeIncreaseWorkingSetPrivilege=0; elevation type=1 integrity=4000
+q1440.token.LocalSystem_that_asks_for_two_privileges.the_service	OK	0x00000000	-	start=1297 after=no file
+q1440.token.LocalSystem_that_asks_for_SeDebugPrivilege.the_service	OK	0x00000000	-	start=0 after=a file
+q1440.token.LocalSystem_that_asks_for_SeDebugPrivilege.privileges	OK	0x00000000	-	2: SeDebugPrivilege=3 SeChangeNotifyPrivilege=3; elevation type=1 integrity=4000
+q1440.token.end	INFO	-	-	starts=2
+q1440.objects.administrator.directory_nothing_special	OK	0x00000000	-	has the privilege=0;directory=00000000 link=00000000; Event=00000000/handle Event.descriptor=00000000/handle Event.PERMANENT=C0000061/0 Event.descriptor+PERMANENT=C0000061/0 Event.access_01000000=C0000061/0 Event.over_the_link=00000000/handle Event.over_the_link+PERMANENT=C0000061/0 Event.RootDirectory=00000000/handle Event.RootDirectory+PERMANENT=C0000061/0 Event.descriptor_revision_2=C0000058/0 Section=00000000/handle Section.descriptor=00000000/handle Section.PERMANENT=C0000061/0 Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=C0000061/0 Event.no_name.PERMANENT=C0000061/0 Mutant.PERMANENT=C0000061/0 DirectoryObject=00000000/handle DirectoryObject.PERMANENT=C0000061/0 DirectoryObject.descriptor=00000000/handle SymbolicLink=00000000/handle SymbolicLink.PERMANENT=C0000061/0 open.MAXIMUM_ALLOWED=00000000/F000F
+q1440.objects.administrator.directory_empty_DACL	OK	0x00000000	-	has the privilege=0;directory=00000000 link=00000000; Event=C0000022/0 Event.descriptor=C0000022/0 Event.PERMANENT=C0000061/0 Event.descriptor+PERMANENT=C0000061/0 Event.access_01000000=C0000061/0 Event.over_the_link=C0000022/0 Event.over_the_link+PERMANENT=C0000061/0 Event.RootDirectory=C0000022/0 Event.RootDirectory+PERMANENT=C0000061/0 Event.descriptor_revision_2=C0000058/0 Section=C0000022/0 Section.descriptor=C0000022/0 Section.PERMANENT=C0000061/0 Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=C0000061/0 Event.no_name.PERMANENT=C0000061/0 Mutant.PERMANENT=C0000061/0 DirectoryObject=C0000022/0 DirectoryObject.PERMANENT=C0000061/0 DirectoryObject.descriptor=C0000022/0 SymbolicLink=C0000022/0 SymbolicLink.PERMANENT=C0000061/0 open.MAXIMUM_ALLOWED=00000000/60000
+q1440.objects.administrator.directory_empty_DACL_set_later	OK	0x00000000	-	has the privilege=0;directory=00000000 set=00000000 link=00000000; Event=C0000022/0 Event.descriptor=C0000022/0 Event.PERMANENT=C0000061/0 Event.descriptor+PERMANENT=C0000061/0 Event.access_01000000=C0000061/0 Event.over_the_link=C0000022/0 Event.over_the_link+PERMANENT=C0000061/0 Event.RootDirectory=C0000022/0 Event.RootDirectory+PERMANENT=C0000061/0 Event.descriptor_revision_2=C0000058/0 Section=C0000022/0 Section.descriptor=C0000022/0 Section.PERMANENT=C0000061/0 Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=C0000061/0 Event.no_name.PERMANENT=C0000061/0 Mutant.PERMANENT=C0000061/0 DirectoryObject=C0000022/0 DirectoryObject.PERMANENT=C0000061/0 DirectoryObject.descriptor=C0000022/0 SymbolicLink=C0000022/0 SymbolicLink.PERMANENT=C0000061/0 open.MAXIMUM_ALLOWED=00000000/60000
+q1440.objects.administrator.directory_no_CREATE_OBJECT	OK	0x00000000	-	has the privilege=0;directory=00000000 link=00000000; Event=C0000022/0 Event.descriptor=C0000022/0 Event.PERMANENT=C0000061/0 Event.descriptor+PERMANENT=C0000061/0 Event.access_01000000=C0000061/0 Event.over_the_link=C0000022/0 Event.over_the_link+PERMANENT=C0000061/0 Event.RootDirectory=C0000022/0 Event.RootDirectory+PERMANENT=C0000061/0 Event.descriptor_revision_2=C0000058/0 Section=C0000022/0 Section.descriptor=C0000022/0 Section.PERMANENT=C0000061/0 Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=C0000061/0 Event.no_name.PERMANENT=C0000061/0 Mutant.PERMANENT=C0000061/0 DirectoryObject=00000000/handle DirectoryObject.PERMANENT=C0000061/0 DirectoryObject.descriptor=00000000/handle SymbolicLink=C0000022/0 SymbolicLink.PERMANENT=C0000061/0 open.MAXIMUM_ALLOWED=00000000/F000B
+q1440.objects.administrator.directory_no_CREATE_SUBDIRECTORY	OK	0x00000000	-	has the privilege=0;directory=00000000 link=00000000; Event=00000000/handle Event.descriptor=00000000/handle Event.PERMANENT=C0000061/0 Event.descriptor+PERMANENT=C0000061/0 Event.access_01000000=C0000061/0 Event.over_the_link=00000000/handle Event.over_the_link+PERMANENT=C0000061/0 Event.RootDirectory=00000000/handle Event.RootDirectory+PERMANENT=C0000061/0 Event.descriptor_revision_2=C0000058/0 Section=00000000/handle Section.descriptor=00000000/handle Section.PERMANENT=C0000061/0 Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=C0000061/0 Event.no_name.PERMANENT=C0000061/0 Mutant.PERMANENT=C0000061/0 DirectoryObject=C0000022/0 DirectoryObject.PERMANENT=C0000061/0 DirectoryObject.descriptor=C0000022/0 SymbolicLink=00000000/handle SymbolicLink.PERMANENT=C0000061/0 open.MAXIMUM_ALLOWED=00000000/F0007
+q1440.objects.administrator.directory_NULL_DACL	OK	0x00000000	-	has the privilege=0;directory=00000000 link=00000000; Event=00000000/handle Event.descriptor=00000000/handle Event.PERMANENT=C0000061/0 Event.descriptor+PERMANENT=C0000061/0 Event.access_01000000=C0000061/0 Event.over_the_link=00000000/handle Event.over_the_link+PERMANENT=C0000061/0 Event.RootDirectory=00000000/handle Event.RootDirectory+PERMANENT=C0000061/0 Event.descriptor_revision_2=C0000058/0 Section=00000000/handle Section.descriptor=00000000/handle Section.PERMANENT=C0000061/0 Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=C0000061/0 Event.no_name.PERMANENT=C0000061/0 Mutant.PERMANENT=C0000061/0 DirectoryObject=00000000/handle DirectoryObject.PERMANENT=C0000061/0 DirectoryObject.descriptor=00000000/handle SymbolicLink=00000000/handle SymbolicLink.PERMANENT=C0000061/0 open.MAXIMUM_ALLOWED=00000000/F000F
+q1440.objects.SYSTEM.the_service	OK	0x00000000	-	start=0 after=a file
+q1440.objects.SYSTEM.privilege_enabled.directory_nothing_special	OK	0x00000000	-	switched=1;directory=00000000 link=00000000; Event=00000000/handle Event.descriptor=00000000/handle Event.PERMANENT=00000000/handle Event.descriptor+PERMANENT=00000000/handle Event.access_01000000=C0000061/0 Event.over_the_link=00000000/handle Event.over_the_link+PERMANENT=00000000/handle Event.RootDirectory=00000000/handle Event.RootDirectory+PERMANENT=00000000/handle Event.descriptor_revision_2=C0000058/0 Section=00000000/handle Section.descriptor=00000000/handle Section.PERMANENT=00000000/handle Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=00000000/handle Event.no_name.PERMANENT=00000000/handle Mutant.PERMANENT=00000000/handle DirectoryObject=00000000/handle DirectoryObject.PERMANENT=00000000/handle DirectoryObject.descriptor=00000000/handle SymbolicLink=00000000/handle SymbolicLink.PERMANENT=00000000/handle open.MAXIMUM_ALLOWED=00000000/F000F
+q1440.objects.SYSTEM.privilege_enabled.directory_empty_DACL	OK	0x00000000	-	switched=1;directory=00000000 link=00000000; Event=C0000022/0 Event.descriptor=C0000022/0 Event.PERMANENT=C0000022/0 Event.descriptor+PERMANENT=C0000022/0 Event.access_01000000=C0000061/0 Event.over_the_link=C0000022/0 Event.over_the_link+PERMANENT=C0000022/0 Event.RootDirectory=C0000022/0 Event.RootDirectory+PERMANENT=C0000022/0 Event.descriptor_revision_2=C0000058/0 Section=C0000022/0 Section.descriptor=C0000022/0 Section.PERMANENT=C0000022/0 Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=00000000/handle Event.no_name.PERMANENT=00000000/handle Mutant.PERMANENT=C0000022/0 DirectoryObject=C0000022/0 DirectoryObject.PERMANENT=C0000022/0 DirectoryObject.descriptor=C0000022/0 SymbolicLink=C0000022/0 SymbolicLink.PERMANENT=C0000022/0 open.MAXIMUM_ALLOWED=00000000/60000
+q1440.objects.SYSTEM.privilege_enabled.directory_empty_DACL_set_later	OK	0x00000000	-	switched=1;directory=00000000 set=00000000 link=00000000; Event=C0000022/0 Event.descriptor=C0000022/0 Event.PERMANENT=C0000022/0 Event.descriptor+PERMANENT=C0000022/0 Event.access_01000000=C0000061/0 Event.over_the_link=C0000022/0 Event.over_the_link+PERMANENT=C0000022/0 Event.RootDirectory=C0000022/0 Event.RootDirectory+PERMANENT=C0000022/0 Event.descriptor_revision_2=C0000058/0 Section=C0000022/0 Section.descriptor=C0000022/0 Section.PERMANENT=C0000022/0 Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=00000000/handle Event.no_name.PERMANENT=00000000/handle Mutant.PERMANENT=C0000022/0 DirectoryObject=C0000022/0 DirectoryObject.PERMANENT=C0000022/0 DirectoryObject.descriptor=C0000022/0 SymbolicLink=C0000022/0 SymbolicLink.PERMANENT=C0000022/0 open.MAXIMUM_ALLOWED=00000000/60000
+q1440.objects.SYSTEM.privilege_enabled.directory_no_CREATE_OBJECT	OK	0x00000000	-	switched=1;directory=00000000 link=00000000; Event=C0000022/0 Event.descriptor=C0000022/0 Event.PERMANENT=C0000022/0 Event.descriptor+PERMANENT=C0000022/0 Event.access_01000000=C0000061/0 Event.over_the_link=C0000022/0 Event.over_the_link+PERMANENT=C0000022/0 Event.RootDirectory=C0000022/0 Event.RootDirectory+PERMANENT=C0000022/0 Event.descriptor_revision_2=C0000058/0 Section=C0000022/0 Section.descriptor=C0000022/0 Section.PERMANENT=C0000022/0 Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=00000000/handle Event.no_name.PERMANENT=00000000/handle Mutant.PERMANENT=C0000022/0 DirectoryObject=00000000/handle DirectoryObject.PERMANENT=00000000/handle DirectoryObject.descriptor=00000000/handle SymbolicLink=C0000022/0 SymbolicLink.PERMANENT=C0000022/0 open.MAXIMUM_ALLOWED=00000000/F000B
+q1440.objects.SYSTEM.privilege_enabled.directory_no_CREATE_SUBDIRECTORY	OK	0x00000000	-	switched=1;directory=00000000 link=00000000; Event=00000000/handle Event.descriptor=00000000/handle Event.PERMANENT=00000000/handle Event.descriptor+PERMANENT=00000000/handle Event.access_01000000=C0000061/0 Event.over_the_link=00000000/handle Event.over_the_link+PERMANENT=00000000/handle Event.RootDirectory=00000000/handle Event.RootDirectory+PERMANENT=00000000/handle Event.descriptor_revision_2=C0000058/0 Section=00000000/handle Section.descriptor=00000000/handle Section.PERMANENT=00000000/handle Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=00000000/handle Event.no_name.PERMANENT=00000000/handle Mutant.PERMANENT=00000000/handle DirectoryObject=C0000022/0 DirectoryObject.PERMANENT=C0000022/0 DirectoryObject.descriptor=C0000022/0 SymbolicLink=00000000/handle SymbolicLink.PERMANENT=00000000/handle open.MAXIMUM_ALLOWED=00000000/F0007
+q1440.objects.SYSTEM.privilege_enabled.directory_NULL_DACL	OK	0x00000000	-	switched=1;directory=00000000 link=00000000; Event=00000000/handle Event.descriptor=00000000/handle Event.PERMANENT=00000000/handle Event.descriptor+PERMANENT=00000000/handle Event.access_01000000=C0000061/0 Event.over_the_link=00000000/handle Event.over_the_link+PERMANENT=00000000/handle Event.RootDirectory=00000000/handle Event.RootDirectory+PERMANENT=00000000/handle Event.descriptor_revision_2=C0000058/0 Section=00000000/handle Section.descriptor=00000000/handle Section.PERMANENT=00000000/handle Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=00000000/handle Event.no_name.PERMANENT=00000000/handle Mutant.PERMANENT=00000000/handle DirectoryObject=00000000/handle DirectoryObject.PERMANENT=00000000/handle DirectoryObject.descriptor=00000000/handle SymbolicLink=00000000/handle SymbolicLink.PERMANENT=00000000/handle open.MAXIMUM_ALLOWED=00000000/F000F
+q1440.objects.SYSTEM.privilege_disabled.directory_nothing_special	OK	0x00000000	-	switched=1;directory=00000000 link=00000000; Event=00000000/handle Event.descriptor=00000000/handle Event.PERMANENT=C0000061/0 Event.descriptor+PERMANENT=C0000061/0 Event.access_01000000=C0000061/0 Event.over_the_link=00000000/handle Event.over_the_link+PERMANENT=C0000061/0 Event.RootDirectory=00000000/handle Event.RootDirectory+PERMANENT=C0000061/0 Event.descriptor_revision_2=C0000058/0 Section=00000000/handle Section.descriptor=00000000/handle Section.PERMANENT=C0000061/0 Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=C0000061/0 Event.no_name.PERMANENT=C0000061/0 Mutant.PERMANENT=C0000061/0 DirectoryObject=00000000/handle DirectoryObject.PERMANENT=C0000061/0 DirectoryObject.descriptor=00000000/handle SymbolicLink=00000000/handle SymbolicLink.PERMANENT=C0000061/0 open.MAXIMUM_ALLOWED=00000000/F000F
+q1440.objects.SYSTEM.privilege_disabled.directory_empty_DACL	OK	0x00000000	-	switched=1;directory=00000000 link=00000000; Event=C0000022/0 Event.descriptor=C0000022/0 Event.PERMANENT=C0000061/0 Event.descriptor+PERMANENT=C0000061/0 Event.access_01000000=C0000061/0 Event.over_the_link=C0000022/0 Event.over_the_link+PERMANENT=C0000061/0 Event.RootDirectory=C0000022/0 Event.RootDirectory+PERMANENT=C0000061/0 Event.descriptor_revision_2=C0000058/0 Section=C0000022/0 Section.descriptor=C0000022/0 Section.PERMANENT=C0000061/0 Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=C0000061/0 Event.no_name.PERMANENT=C0000061/0 Mutant.PERMANENT=C0000061/0 DirectoryObject=C0000022/0 DirectoryObject.PERMANENT=C0000061/0 DirectoryObject.descriptor=C0000022/0 SymbolicLink=C0000022/0 SymbolicLink.PERMANENT=C0000061/0 open.MAXIMUM_ALLOWED=00000000/60000
+q1440.objects.SYSTEM.privilege_disabled.directory_empty_DACL_set_later	OK	0x00000000	-	switched=1;directory=00000000 set=00000000 link=00000000; Event=C0000022/0 Event.descriptor=C0000022/0 Event.PERMANENT=C0000061/0 Event.descriptor+PERMANENT=C0000061/0 Event.access_01000000=C0000061/0 Event.over_the_link=C0000022/0 Event.over_the_link+PERMANENT=C0000061/0 Event.RootDirectory=C0000022/0 Event.RootDirectory+PERMANENT=C0000061/0 Event.descriptor_revision_2=C0000058/0 Section=C0000022/0 Section.descriptor=C0000022/0 Section.PERMANENT=C0000061/0 Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=C0000061/0 Event.no_name.PERMANENT=C0000061/0 Mutant.PERMANENT=C0000061/0 DirectoryObject=C0000022/0 DirectoryObject.PERMANENT=C0000061/0 DirectoryObject.descriptor=C0000022/0 SymbolicLink=C0000022/0 SymbolicLink.PERMANENT=C0000061/0 open.MAXIMUM_ALLOWED=00000000/60000
+q1440.objects.SYSTEM.privilege_disabled.directory_no_CREATE_OBJECT	OK	0x00000000	-	switched=1;directory=00000000 link=00000000; Event=C0000022/0 Event.descriptor=C0000022/0 Event.PERMANENT=C0000061/0 Event.descriptor+PERMANENT=C0000061/0 Event.access_01000000=C0000061/0 Event.over_the_link=C0000022/0 Event.over_the_link+PERMANENT=C0000061/0 Event.RootDirectory=C0000022/0 Event.RootDirectory+PERMANENT=C0000061/0 Event.descriptor_revision_2=C0000058/0 Section=C0000022/0 Section.descriptor=C0000022/0 Section.PERMANENT=C0000061/0 Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=C0000061/0 Event.no_name.PERMANENT=C0000061/0 Mutant.PERMANENT=C0000061/0 DirectoryObject=00000000/handle DirectoryObject.PERMANENT=C0000061/0 DirectoryObject.descriptor=00000000/handle SymbolicLink=C0000022/0 SymbolicLink.PERMANENT=C0000061/0 open.MAXIMUM_ALLOWED=00000000/F000B
+q1440.objects.SYSTEM.privilege_disabled.directory_no_CREATE_SUBDIRECTORY	OK	0x00000000	-	switched=1;directory=00000000 link=00000000; Event=00000000/handle Event.descriptor=00000000/handle Event.PERMANENT=C0000061/0 Event.descriptor+PERMANENT=C0000061/0 Event.access_01000000=C0000061/0 Event.over_the_link=00000000/handle Event.over_the_link+PERMANENT=C0000061/0 Event.RootDirectory=00000000/handle Event.RootDirectory+PERMANENT=C0000061/0 Event.descriptor_revision_2=C0000058/0 Section=00000000/handle Section.descriptor=00000000/handle Section.PERMANENT=C0000061/0 Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=C0000061/0 Event.no_name.PERMANENT=C0000061/0 Mutant.PERMANENT=C0000061/0 DirectoryObject=C0000022/0 DirectoryObject.PERMANENT=C0000061/0 DirectoryObject.descriptor=C0000022/0 SymbolicLink=00000000/handle SymbolicLink.PERMANENT=C0000061/0 open.MAXIMUM_ALLOWED=00000000/F0007
+q1440.objects.SYSTEM.privilege_disabled.directory_NULL_DACL	OK	0x00000000	-	switched=1;directory=00000000 link=00000000; Event=00000000/handle Event.descriptor=00000000/handle Event.PERMANENT=C0000061/0 Event.descriptor+PERMANENT=C0000061/0 Event.access_01000000=C0000061/0 Event.over_the_link=00000000/handle Event.over_the_link+PERMANENT=C0000061/0 Event.RootDirectory=00000000/handle Event.RootDirectory+PERMANENT=C0000061/0 Event.descriptor_revision_2=C0000058/0 Section=00000000/handle Section.descriptor=00000000/handle Section.PERMANENT=C0000061/0 Section.access_01000000=C0000061/0 Section.no_name.PERMANENT=C0000061/0 Event.no_name.PERMANENT=C0000061/0 Mutant.PERMANENT=C0000061/0 DirectoryObject=00000000/handle DirectoryObject.PERMANENT=C0000061/0 DirectoryObject.descriptor=00000000/handle SymbolicLink=00000000/handle SymbolicLink.PERMANENT=C0000061/0 open.MAXIMUM_ALLOWED=00000000/F000F
+q1440.objects.SYSTEM.end	OK	0x00000000	-	end
+q1440.objects.end	INFO	-	-	starts=1
+q1440.out.name_without_backslash.Event	OK	0xC000003B	-	handle=0
+q1440.out.name_without_backslash.Section	OK	0xC000003B	-	handle=0
+q1440.out.name_without_backslash.Mutant	OK	0xC000003B	-	handle=0
+q1440.out.name_without_backslash.Semaphore	OK	0xC000003B	-	handle=0
+q1440.out.name_without_backslash.Timer	OK	0xC000003B	-	handle=0
+q1440.out.name_without_backslash.SymbolicLink	OK	0xC000003B	-	handle=0
+q1440.out.name_without_backslash.DirectoryObject	OK	0xC000003B	-	handle=0
+q1440.out.name_without_backslash.KeyedEvent	OK	0xC000003B	-	handle=0
+q1440.out.name_with_two_backslashes.Event	OK	0xC0000033	-	handle=0
+q1440.out.name_with_two_backslashes.Section	OK	0xC0000033	-	handle=0
+q1440.out.name_with_two_backslashes.Mutant	OK	0xC0000033	-	handle=0
+q1440.out.name_with_two_backslashes.Semaphore	OK	0xC0000033	-	handle=0
+q1440.out.name_with_two_backslashes.Timer	OK	0xC0000033	-	handle=0
+q1440.out.name_with_two_backslashes.SymbolicLink	OK	0xC0000033	-	handle=0
+q1440.out.name_with_two_backslashes.DirectoryObject	OK	0xC0000033	-	handle=0
+q1440.out.name_with_two_backslashes.KeyedEvent	OK	0xC0000033	-	handle=0
+q1440.out.name_that_is_a_backslash.Event	OK	0xC0000024	-	handle=0
+q1440.out.name_that_is_a_backslash.Section	OK	0xC0000024	-	handle=0
+q1440.out.name_that_is_a_backslash.Mutant	OK	0xC0000024	-	handle=0
+q1440.out.name_that_is_a_backslash.Semaphore	OK	0xC0000024	-	handle=0
+q1440.out.name_that_is_a_backslash.Timer	OK	0xC0000024	-	handle=0
+q1440.out.name_that_is_a_backslash.SymbolicLink	OK	0xC0000024	-	handle=0
+q1440.out.name_that_is_a_backslash.DirectoryObject	OK	0xC0000035	-	handle=0
+q1440.out.name_that_is_a_backslash.KeyedEvent	OK	0xC0000024	-	handle=0
+q1440.out.name_misaligned.Event	OK	0x80000002	-	handle=0
+q1440.out.name_misaligned.Section	OK	0x80000002	-	handle=0
+q1440.out.name_misaligned.Mutant	OK	0x80000002	-	handle=0
+q1440.out.name_misaligned.Semaphore	OK	0x80000002	-	handle=0
+q1440.out.name_misaligned.Timer	OK	0x80000002	-	handle=0
+q1440.out.name_misaligned.SymbolicLink	OK	0x80000002	-	handle=0
+q1440.out.name_misaligned.DirectoryObject	OK	0x80000002	-	handle=0
+q1440.out.name_misaligned.KeyedEvent	OK	0x80000002	-	handle=0
+q1440.out.RootDirectory_1234h.Event	OK	0xC0000008	-	handle=0
+q1440.out.RootDirectory_1234h.Section	OK	0xC0000008	-	handle=0
+q1440.out.RootDirectory_1234h.Mutant	OK	0xC0000008	-	handle=0
+q1440.out.RootDirectory_1234h.Semaphore	OK	0xC0000008	-	handle=0
+q1440.out.RootDirectory_1234h.Timer	OK	0xC0000008	-	handle=0
+q1440.out.RootDirectory_1234h.SymbolicLink	OK	0xC0000008	-	handle=0
+q1440.out.RootDirectory_1234h.DirectoryObject	OK	0xC0000008	-	handle=0
+q1440.out.RootDirectory_1234h.KeyedEvent	OK	0xC0000008	-	handle=0
+q1440.out.RootDirectory_an_event.Event	OK	0xC0000024	-	handle=0
+q1440.out.RootDirectory_an_event.Section	OK	0xC0000024	-	handle=0
+q1440.out.RootDirectory_an_event.Mutant	OK	0xC0000024	-	handle=0
+q1440.out.RootDirectory_an_event.Semaphore	OK	0xC0000024	-	handle=0
+q1440.out.RootDirectory_an_event.Timer	OK	0xC0000024	-	handle=0
+q1440.out.RootDirectory_an_event.SymbolicLink	OK	0xC0000024	-	handle=0
+q1440.out.RootDirectory_an_event.DirectoryObject	OK	0xC0000024	-	handle=0
+q1440.out.RootDirectory_an_event.KeyedEvent	OK	0xC0000024	-	handle=0
+q1440.out.PERMANENT.Event	OK	0xC0000061	-	handle=0
+q1440.out.PERMANENT.Section	OK	0xC0000061	-	handle=0
+q1440.out.PERMANENT.Mutant	OK	0xC0000061	-	handle=0
+q1440.out.PERMANENT.Semaphore	OK	0xC0000061	-	handle=0
+q1440.out.PERMANENT.Timer	OK	0xC0000061	-	handle=0
+q1440.out.PERMANENT.SymbolicLink	OK	0xC0000061	-	handle=0
+q1440.out.PERMANENT.DirectoryObject	OK	0xC0000061	-	handle=0
+q1440.out.PERMANENT.KeyedEvent	OK	0xC0000061	-	handle=0
+q1440.out.name_Length_odd.Event	OK	0xC0000033	-	handle=0
+q1440.out.name_Length_odd.Section	OK	0xC0000033	-	handle=0
+q1440.out.name_Length_odd.Mutant	OK	0xC0000033	-	handle=0
+q1440.out.name_Length_odd.Semaphore	OK	0xC0000033	-	handle=0
+q1440.out.name_Length_odd.Timer	OK	0xC0000033	-	handle=0
+q1440.out.name_Length_odd.SymbolicLink	OK	0xC0000033	-	handle=0
+q1440.out.name_Length_odd.DirectoryObject	OK	0xC0000033	-	handle=0
+q1440.out.name_Length_odd.KeyedEvent	OK	0xC0000033	-	handle=0
+q1440.out.path_missing.Event	OK	0xC000003A	-	handle=0
+q1440.out.path_missing.Section	OK	0xC000003A	-	handle=0
+q1440.out.path_missing.Mutant	OK	0xC000003A	-	handle=0
+q1440.out.path_missing.Semaphore	OK	0xC000003A	-	handle=0
+q1440.out.path_missing.Timer	OK	0xC000003A	-	handle=0
+q1440.out.path_missing.SymbolicLink	OK	0xC000003A	-	handle=0
+q1440.out.path_missing.DirectoryObject	OK	0xC000003A	-	handle=0
+q1440.out.path_missing.KeyedEvent	OK	0xC000003A	-	handle=0
+q1440.out.attributes_misaligned.Event	OK	0x00000000	-	handle=a handle
+q1440.out.attributes_misaligned.Section	OK	0x00000000	-	handle=a handle
+q1440.out.attributes_misaligned.Mutant	OK	0x00000000	-	handle=a handle
+q1440.out.attributes_misaligned.Semaphore	OK	0x00000000	-	handle=a handle
+q1440.out.attributes_misaligned.Timer	OK	0x00000000	-	handle=a handle
+q1440.out.attributes_misaligned.SymbolicLink	OK	0x00000000	-	handle=a handle
+q1440.out.attributes_misaligned.DirectoryObject	OK	0x00000000	-	handle=a handle
+q1440.out.attributes_misaligned.KeyedEvent	OK	0x00000000	-	handle=a handle
+q1440.out.attributes_Length_0.Event	OK	0xC000000D	-	handle=kept
+q1440.out.attributes_Length_0.Section	OK	0xC000000D	-	handle=kept
+q1440.out.attributes_Length_0.Mutant	OK	0xC000000D	-	handle=kept
+q1440.out.attributes_Length_0.Semaphore	OK	0xC000000D	-	handle=kept
+q1440.out.attributes_Length_0.Timer	OK	0xC000000D	-	handle=kept
+q1440.out.attributes_Length_0.SymbolicLink	OK	0xC000000D	-	handle=kept
+q1440.out.attributes_Length_0.DirectoryObject	OK	0xC000000D	-	handle=kept
+q1440.out.attributes_Length_0.KeyedEvent	OK	0xC000000D	-	handle=kept
+q1440.out.attribute_bit_80000000.Event	OK	0xC000000D	-	handle=0
+q1440.out.attribute_bit_80000000.Section	OK	0xC000000D	-	handle=0
+q1440.out.attribute_bit_80000000.Mutant	OK	0xC000000D	-	handle=0
+q1440.out.attribute_bit_80000000.Semaphore	OK	0xC000000D	-	handle=0
+q1440.out.attribute_bit_80000000.Timer	OK	0xC000000D	-	handle=0
+q1440.out.attribute_bit_80000000.SymbolicLink	OK	0xC000000D	-	handle=0
+q1440.out.attribute_bit_80000000.DirectoryObject	OK	0xC000000D	-	handle=0
+q1440.out.attribute_bit_80000000.KeyedEvent	OK	0xC000000D	-	handle=0
+q1440.out.MaximumSize_1000h.Section	OK	0xC0000005	-	handle=0
+q1440.out.NtCreateEventPair.name_of_an_event	OK	0xC0000002	-	handle=0
+q1440.out.NtCreateEventPair.path_missing	OK	0xC0000002	-	handle=0
+q1440.out.NtCreateEventPair.name_without_backslash	OK	0xC0000002	-	handle=0
+q1440.out.NtCreateEventPair.attributes_Length_0	OK	0xC000000D	-	handle=kept
+q1440.out.NtCreateEventPair.attributes_1234h	OK	0xC0000005	-	handle=kept
+q1440.out.NtCreateEventPair.handle_NULL	OK	0xC0000002	-	handle=kept
+q1440.out.NtCreateEventPair.no_attributes	OK	0xC0000002	-	handle=0
+q1440.out.NtCreateEventPair.access_0	OK	0xC0000002	-	handle=0
+q1440.out.NtCreateEventPair.handle_1000h	OK	0xC0000005	-	handle=kept
+q1440.out.NtOpenEventPair.free_name	OK	0xC0000002	-	handle=0
+q1440.out.NtOpenEventPair.name_of_an_event	OK	0xC0000002	-	handle=0
+q1440.out.NtSetLowEventPair	OK	0x00000000	-	 NULL=C0000002 -1=C0000002 event=C0000002 1234h=C0000002
+q1440.out.NtSetHighEventPair	OK	0x00000000	-	 NULL=C0000002 -1=C0000002 event=C0000002 1234h=C0000002
+q1440.out.NtWaitLowEventPair	OK	0x00000000	-	 NULL=C0000002 -1=C0000002 event=C0000002 1234h=C0000002
+q1440.out.NtWaitHighEventPair	OK	0x00000000	-	 NULL=C0000002 -1=C0000002 event=C0000002 1234h=C0000002
+q1440.out.NtSetLowWaitHighEventPair	OK	0x00000000	-	 NULL=C0000002 -1=C0000002 event=C0000002 1234h=C0000002
+q1440.out.NtSetHighWaitLowEventPair	OK	0x00000000	-	 NULL=C0000002 -1=C0000002 event=C0000002 1234h=C0000002
+q1440.out.ObjectTypesInformation	OK	0x00000000	-	00000000 types=71: Type Directory SymbolicLink Token Session Job Process Thread Partition UserApcReserve IoCompletionReserve ActivityReference ProcessStateChange ThreadStateChange CpuPartition SchedulerSharedData PsSiloContextPaged PsSiloContextNonPaged DebugObject Event Mutant Callback Semaphore Timer IRTimer Profile KeyedEvent WindowStation Desktop Composition RawInputManager CoreMessaging ActivationObject TpWorkerFactory Adapter Controller Device Driver IoCompletion WaitCompletionPacket File IoRing TmTm TmTx TmRm TmEn ALPC Port Section Key RegistryTransaction DmaAdapter PowerRequest WmiGuid EtwRegistration EtwSessionDemuxEntry EtwConsumer CoverageSampler PcwObject FilterConnectionPort FilterCommunicationPort DxgkSharedResource DxgkSharedKeyedMutexObject DxgkSharedSyncObject DxgkSharedSwapChainObject DxgkDisplayManagerObject DxgkSharedProtectedSessionObject DxgkSharedBundleObject DxgkCompositionObject DxgkDisplayMuxSwitch NdisCmState VRegConfigurationContext
+q1440.out.end	INFO	-	-	starts=1

@@ -1,0 +1,54 @@
+#oracle v2 suite=q1440plug29 ptr=4 groups=1
+q1440.plug.setup	INFO	-	-	diskpart=0 ours=1 messages=1
+q1440.plug.detach.top	OK	0x00000000	-	call=0 got: 7(x2) 8004/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.detach.hidden	OK	0x00000000	-	call=0 got: 7(x2) 8004/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.detach.owned	OK	0x00000000	-	call=0 got: 7(x2) 8004/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.detach.popup_hidden	OK	0x00000000	-	call=0 got: 7(x2) 8004/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.detach.child	OK	0x00000000	-	call=0 got: nothing
+q1440.plug.detach.message_only	OK	0x00000000	-	call=0 got: nothing
+q1440.plug.detach.reg_volume	OK	0x00000000	-	call=0 got: 7(x2) 8004/interface:53F5630D 8004/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.detach.reg_disk	OK	0x00000000	-	call=0 got: 7(x2) 8004/interface:53F56307 8004/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.detach.reg_HID	OK	0x00000000	-	call=0 got: 7(x2) 8004/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.detach.reg_all	OK	0x00000000	-	call=0 got: 7(x2) 8004/interface:53F5630D 8004/interface:53F56307 8004/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.detach.message_only.reg_volume	OK	0x00000000	-	call=0 got: 8004/interface:53F5630D | InSendMessage=1 flags_seen=2
+q1440.plug.detach.order_of_the_windows	OK	0x00000000	-	 | 7: reg_all reg_HID reg_disk reg_volume popup_hidden owned top hidden reg_all reg_HID reg_disk reg_volume popup_hidden owned top hidden | 8004/interface:53F5630D: reg_volume message_only.reg_volume reg_all | 8004/interface:53F56307: reg_disk reg_all | 8004/volume:T: reg_all reg_HID reg_disk reg_volume popup_hidden owned top hidden
+q1440.plug.attach.top	OK	0x00000000	-	call=0 got: 7(x4) 8000/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.attach.hidden	OK	0x00000000	-	call=0 got: 7(x4) 8000/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.attach.owned	OK	0x00000000	-	call=0 got: 7(x4) 8000/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.attach.popup_hidden	OK	0x00000000	-	call=0 got: 7(x4) 8000/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.attach.child	OK	0x00000000	-	call=0 got: nothing
+q1440.plug.attach.message_only	OK	0x00000000	-	call=0 got: nothing
+q1440.plug.attach.reg_volume	OK	0x00000000	-	call=0 got: 7(x3) 8000/interface:53F5630D 7 8000/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.attach.reg_disk	OK	0x00000000	-	call=0 got: 7 8000/interface:53F56307 7(x3) 8000/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.attach.reg_HID	OK	0x00000000	-	call=0 got: 7(x4) 8000/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.attach.reg_all	OK	0x00000000	-	call=0 got: 7(x2) 8000/interface:53F56307 7 8000/interface:53F5630D 7 8000/volume:T | InSendMessage=1 flags_seen=6
+q1440.plug.attach.message_only.reg_volume	OK	0x00000000	-	call=0 got: 8000/interface:53F5630D | InSendMessage=1 flags_seen=2
+q1440.plug.attach.order_of_the_windows	OK	0x00000000	-	 | 7: reg_all reg_HID reg_disk reg_volume popup_hidden owned top hidden | 8000/interface:53F56307: reg_disk | 7: reg_all reg_HID reg_disk reg_volume popup_hidden owned top hidden | 8000/interface:53F56307: reg_all | 7: reg_all reg_HID reg_disk reg_volume popup_hidden owned top hidden | 8000/interface:53F5630D: reg_volume message_only.reg_volume reg_all | 7: reg_all reg_HID reg_disk reg_volume popup_hidden owned top hidden | 8000/volume:T: reg_all reg_HID reg_disk reg_volume popup_hidden owned top hidden
+q1440.plug.again	INFO	-	-	ours=1
+q1440.plug.wait.detach.ReadDirectoryChanges.synchronous	OK	0x00000000	-	call=0 still waiting after 3 s
+q1440.plug.wait.detach.ReadDirectoryChanges.overlapped_event	OK	0x00000000	-	call=0 still waiting after 3 s
+q1440.plug.wait.detach.ReadDirectoryChanges.port	OK	0x00000000	-	call=0 still waiting after 3 s
+q1440.plug.wait.detach.FindFirstChangeNotification	OK	0x00000000	-	call=0 still waiting after 3 s
+q1440.plug.wait.detach.ReadFile.synchronous_of_a_file_afterwards	OK	0x00000000	-	call=0 ended=at once r=0 bytes=0 error=21
+q1440.plug.wait.detach.ReadDirectoryChanges.of_the_root	OK	0x00000000	-	call=0 still waiting after 3 s
+q1440.plug.wait.detach.afterwards	OK	0x00000000	-	attributes of the folder=FFFFFFFF/3 T in GetLogicalDrives=0 new_notification=0/3
+q1440.plug.wait.dismount.ReadDirectoryChanges.synchronous	OK	0x00000000	-	call=0 still waiting after 3 s
+q1440.plug.wait.dismount.ReadDirectoryChanges.overlapped_event	OK	0x00000000	-	call=0 still waiting after 3 s
+q1440.plug.wait.dismount.ReadDirectoryChanges.port	OK	0x00000000	-	call=0 still waiting after 3 s
+q1440.plug.wait.dismount.FindFirstChangeNotification	OK	0x00000000	-	call=0 still waiting after 3 s
+q1440.plug.wait.dismount.ReadFile.synchronous_of_a_file_afterwards	OK	0x00000000	-	call=0 ended=at once r=0 bytes=0 error=21
+q1440.plug.wait.dismount.ReadDirectoryChanges.of_the_root	OK	0x00000000	-	call=0 still waiting after 3 s
+q1440.plug.wait.dismount.afterwards	OK	0x00000000	-	attributes of the folder=10 T in GetLogicalDrives=1 new_notification=1
+q1440.plug.dismount.top	OK	0x00000000	-	call=0 got: nothing
+q1440.plug.dismount.hidden	OK	0x00000000	-	call=0 got: nothing
+q1440.plug.dismount.owned	OK	0x00000000	-	call=0 got: nothing
+q1440.plug.dismount.popup_hidden	OK	0x00000000	-	call=0 got: nothing
+q1440.plug.dismount.child	OK	0x00000000	-	call=0 got: nothing
+q1440.plug.dismount.message_only	OK	0x00000000	-	call=0 got: nothing
+q1440.plug.dismount.reg_volume	OK	0x00000000	-	call=0 got: nothing
+q1440.plug.dismount.reg_disk	OK	0x00000000	-	call=0 got: nothing
+q1440.plug.dismount.reg_HID	OK	0x00000000	-	call=0 got: nothing
+q1440.plug.dismount.reg_all	OK	0x00000000	-	call=0 got: nothing
+q1440.plug.dismount.message_only.reg_volume	OK	0x00000000	-	call=0 got: nothing
+q1440.plug.dismount.order_of_the_windows	OK	0x00000000	-	-
+q1440.plug.end	INFO	-	-	starts=1

@@ -1,0 +1,27 @@
+1	#oracle v2 suite=q1440svc7 ptr=4 groups=1
+2	
+3	
+1	q1440.late.begin	OK	0x00000000	-	started
+2	
+3	
+1	q1440.late.end	INFO	-	-	starts=1
+2	
+3	
+1	q1440.late.never_calls_the_dispatcher	OK	0x00000000	-	[the second start not answered in time] nothing
+2	
+3	
+1	q1440.late.STOPPED.ServiceMain_returns.main_sleeps	OK	0x00000000	-	 StartService=1/0 state=1 the process lives 45 s later  StartService_again=1/0 after 0 s, state=2, another process
+2	
+3	
+1	q1440.late.STOPPED.ServiceMain_sleeps	OK	0x00000000	-	 StartService=1/0 state=1 the process lives 45 s later  StartService_again=1/0 after 0 s, state=2, another process
+2	
+3	
+1	q1440.late.wait_0	OK	0x00000000	-	-
+2	
+3	
+1	q1440.late.wait_1	OK	0x00000000	-	-
+2	
+3	
+1	q1440.late.wait_2	OK	0x00000000	-	-
+2	
+3	

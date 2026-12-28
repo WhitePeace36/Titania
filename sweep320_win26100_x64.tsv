@@ -1,0 +1,117 @@
+#oracle v2 suite=q1440tls2 ptr=8 groups=2
+q1440.offer.SCHANNEL_CRED.nothing	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0303 hello=0303 ciphers=C02C C02B C030 C02F C024 C023 C028 C027 groups=0018 0017 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 
+q1440.offer.SCHANNEL_CRED.AES_256	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0303 hello=0303 ciphers=C02C C030 C024 C028 groups=0018 0017 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 
+q1440.offer.SCHANNEL_CRED.AES_128	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0303 hello=0303 ciphers=C02B C02F C023 C027 groups=0018 0017 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 
+q1440.offer.SCHANNEL_CRED.3DES	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCHANNEL_CRED.RSA_KEYX	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCHANNEL_CRED.SHA_256	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0303 hello=0303 ciphers=C02B C02F C023 C027 groups=0018 0017 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 
+q1440.offer.SCHANNEL_CRED.ECDHE	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0303 hello=0303 ciphers=C02C C02B C030 C02F C024 C023 C028 C027 groups=0018 0017 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 
+q1440.offer.SCHANNEL_CRED.AES_128,SHA1	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCHANNEL_CRED.AES_256,ECDHE	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0303 hello=0303 ciphers=C02C C030 C024 C028 groups=0018 0017 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 
+q1440.offer.SCHANNEL_CRED.unknown_1234h	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCHANNEL_CRED.MD5	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCHANNEL_CRED.strength_128_128	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0303 hello=0303 ciphers=C02B C02F C023 C027 groups=0018 0017 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 
+q1440.offer.SCHANNEL_CRED.strength_256_256	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0303 hello=0303 ciphers=C02C C030 C024 C028 groups=0018 0017 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 
+q1440.offer.SCHANNEL_CRED.strength_256_128	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCHANNEL_CRED.strength_1000_0	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCHANNEL_CRED.strength_0_1	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCHANNEL_CRED.strength_168_168	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=80090331
+q1440.offer.SCHANNEL_CRED.strength_0_128	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0303 hello=0303 ciphers=C02B C02F C023 C027 groups=0018 0017 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 
+q1440.offer.SCHANNEL_CRED.strength_FFFFFFFF	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0303 hello=0303 ciphers=C02C C02B C030 C02F C024 C023 C028 C027 groups=0018 0017 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 
+q1440.offer.SCHANNEL_CRED.strength_56_100	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=80090331
+q1440.offer.SCHANNEL_CRED.TLS1.2	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0303 hello=0303 ciphers=C02C C02B C030 C02F C024 C023 C028 C027 groups=0018 0017 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 
+q1440.offer.SCHANNEL_CRED.TLS1.3	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCHANNEL_CRED.TLS1.2_and_1.3	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0303 hello=0303 ciphers=C02C C02B C030 C02F C024 C023 C028 C027 groups=0018 0017 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 
+q1440.offer.SCHANNEL_CRED.TLS1.0	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCHANNEL_CRED.SSL3	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCHANNEL_CRED.TLS1.0_and_1.2	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0303 hello=0303 ciphers=C02C C02B C030 C02F C024 C023 C028 C027 groups=0018 0017 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 
+q1440.offer.SCHANNEL_CRED.TLS1.3.strength_256	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCHANNEL_CRED.TLS1.2.AES_256	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0303 hello=0303 ciphers=C02C C030 C024 C028 groups=0018 0017 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 
+q1440.offer.SCHANNEL_CRED.server_flags_only_400h	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCH_CREDENTIALS.nothing	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.cipher_AES	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCH_CREDENTIALS.cipher_AES.GCM	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.cipher_AES.CBC	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.cipher_AES.min_256	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 C02C C030 C024 C028 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.cipher_AES.max_128	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1301 C02B C02F C023 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.cipher_AES.128_to_128	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1301 C02B C02F C023 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.cipher_CHACHA20	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.cipher_3DES	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.keyx_RSA	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.keyx_ECDH	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=80090331
+q1440.offer.SCH_CREDENTIALS.keyx_DH	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.keyx_curve25519	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.keyx_nistP256	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.keyx_ECDH_P256	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 
+q1440.offer.SCH_CREDENTIALS.keyx_ECDH.max_256	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0017 
+q1440.offer.SCH_CREDENTIALS.sign_RSA	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C024 C023 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.sign_ECDSA	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C030 C02F C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.digest_SHA1	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.digest_SHA256	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C028 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.digest_SHA384	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C023 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.certsig_SHA1	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0403 0503 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.unknown_name	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.unknown_use_9	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.all_ciphers	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCH_CREDENTIALS.two_parameters	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.two_parameters_with_ALPN	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.ALPN	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 C02C C02B C030 C02F C024 C023 C028 C027 versions=0304 0303 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.SCH_CREDENTIALS.protocols_off_TLS1.3	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0303 hello=0303 ciphers=C02C C02B C030 C02F C024 C023 C028 C027 groups=0018 0017 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 
+q1440.offer.SCH_CREDENTIALS.protocols_off_TLS1.2_and_1.3	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCH_CREDENTIALS.protocols_off_all	OK	0x00000000	-	AcquireCredentialsHandle=80090331
+q1440.offer.SCH_CREDENTIALS.protocols_off_TLS1.2	OK	0x00000000	-	AcquireCredentialsHandle=00000000 InitializeSecurityContext=00090312 record=0301 hello=0303 ciphers=1302 1301 versions=0304 signatures=0804 0805 0806 0401 0501 0201 0403 0503 0203 0202 0601 0603 groups=0018 0017 
+q1440.offer.end	INFO	-	-	starts=1
+q1440.lists.revoked.END_CERT	OK	0x00000000	-	InitializeSecurityContext=80092010 ; the_list_was_fetched=1
+q1440.lists.revoked.END_CERT.CACHE_ONLY(4000)	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.revoked.END_CERT.CACHE_ONLY_URL(8000)	OK	0x00000000	-	InitializeSecurityContext=80092010 ; the_list_was_fetched=1
+q1440.lists.revoked.CHAIN.CACHE_ONLY(4000)	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.revoked.EXCLUDE_ROOT.CACHE_ONLY(4000)	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.revoked.END_CERT_and_CHAIN	OK	0x00000000	-	InitializeSecurityContext=80092010 ; the_list_was_fetched=1
+q1440.lists.revoked.END_CERT_and_EXCLUDE_ROOT	OK	0x00000000	-	InitializeSecurityContext=80092010 ; the_list_was_fetched=1
+q1440.lists.revoked.CHAIN_and_EXCLUDE_ROOT	OK	0x00000000	-	InitializeSecurityContext=80092010 ; the_list_was_fetched=1
+q1440.lists.revoked.all_three	OK	0x00000000	-	InitializeSecurityContext=80092010 ; the_list_was_fetched=1
+q1440.lists.revoked.CHAIN.IGNORE_NO_CHECK	OK	0x00000000	-	InitializeSecurityContext=80092010 ; the_list_was_fetched=1
+q1440.lists.revoked.CHAIN.IGNORE_OFFLINE	OK	0x00000000	-	InitializeSecurityContext=80092010 ; the_list_was_fetched=1
+q1440.lists.revoked.EXCLUDE_ROOT.IGNORE_NO_CHECK	OK	0x00000000	-	InitializeSecurityContext=80092010 ; the_list_was_fetched=1
+q1440.lists.revoked.EXCLUDE_ROOT.IGNORE_OFFLINE	OK	0x00000000	-	InitializeSecurityContext=80092010 ; the_list_was_fetched=1
+q1440.lists.revoked.END_CERT.IGNORE_OFFLINE	OK	0x00000000	-	InitializeSecurityContext=80092010 ; the_list_was_fetched=1
+q1440.lists.revoked.END_CERT.IGNORE_NO_CHECK	OK	0x00000000	-	InitializeSecurityContext=80092010 ; the_list_was_fetched=1
+q1440.lists.revoked.CACHE_ONLY_alone	OK	0x00000000	-	InitializeSecurityContext=00000000 ; the_list_was_fetched=0
+q1440.lists.nobody.END_CERT	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.nobody.END_CERT.CACHE_ONLY(4000)	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.nobody.END_CERT.CACHE_ONLY_URL(8000)	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.nobody.CHAIN.CACHE_ONLY(4000)	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.nobody.EXCLUDE_ROOT.CACHE_ONLY(4000)	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.nobody.END_CERT_and_CHAIN	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.nobody.END_CERT_and_EXCLUDE_ROOT	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.nobody.CHAIN_and_EXCLUDE_ROOT	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.nobody.all_three	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.nobody.CHAIN.IGNORE_NO_CHECK	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.nobody.CHAIN.IGNORE_OFFLINE	OK	0x00000000	-	InitializeSecurityContext=00000000 ; the_list_was_fetched=0
+q1440.lists.nobody.EXCLUDE_ROOT.IGNORE_NO_CHECK	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.nobody.EXCLUDE_ROOT.IGNORE_OFFLINE	OK	0x00000000	-	InitializeSecurityContext=00000000 ; the_list_was_fetched=0
+q1440.lists.nobody.END_CERT.IGNORE_OFFLINE	OK	0x00000000	-	InitializeSecurityContext=00000000 ; the_list_was_fetched=0
+q1440.lists.nobody.END_CERT.IGNORE_NO_CHECK	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.nobody.CACHE_ONLY_alone	OK	0x00000000	-	InitializeSecurityContext=00000000 ; the_list_was_fetched=0
+q1440.lists.no_list.END_CERT	OK	0x00000000	-	InitializeSecurityContext=80092012 ; the_list_was_fetched=0
+q1440.lists.no_list.END_CERT.CACHE_ONLY(4000)	OK	0x00000000	-	InitializeSecurityContext=80092012 ; the_list_was_fetched=0
+q1440.lists.no_list.END_CERT.CACHE_ONLY_URL(8000)	OK	0x00000000	-	InitializeSecurityContext=80092012 ; the_list_was_fetched=0
+q1440.lists.no_list.CHAIN.CACHE_ONLY(4000)	OK	0x00000000	-	InitializeSecurityContext=80092012 ; the_list_was_fetched=0
+q1440.lists.no_list.EXCLUDE_ROOT.CACHE_ONLY(4000)	OK	0x00000000	-	InitializeSecurityContext=80092012 ; the_list_was_fetched=0
+q1440.lists.no_list.END_CERT_and_CHAIN	OK	0x00000000	-	InitializeSecurityContext=80092012 ; the_list_was_fetched=0
+q1440.lists.no_list.END_CERT_and_EXCLUDE_ROOT	OK	0x00000000	-	InitializeSecurityContext=80092012 ; the_list_was_fetched=0
+q1440.lists.no_list.CHAIN_and_EXCLUDE_ROOT	OK	0x00000000	-	InitializeSecurityContext=80092012 ; the_list_was_fetched=0
+q1440.lists.no_list.all_three	OK	0x00000000	-	InitializeSecurityContext=80092012 ; the_list_was_fetched=0
+q1440.lists.no_list.CHAIN.IGNORE_NO_CHECK	OK	0x00000000	-	InitializeSecurityContext=00000000 ; the_list_was_fetched=0
+q1440.lists.no_list.CHAIN.IGNORE_OFFLINE	OK	0x00000000	-	InitializeSecurityContext=80092012 ; the_list_was_fetched=0
+q1440.lists.no_list.EXCLUDE_ROOT.IGNORE_NO_CHECK	OK	0x00000000	-	InitializeSecurityContext=00000000 ; the_list_was_fetched=0
+q1440.lists.no_list.EXCLUDE_ROOT.IGNORE_OFFLINE	OK	0x00000000	-	InitializeSecurityContext=80092012 ; the_list_was_fetched=0
+q1440.lists.no_list.END_CERT.IGNORE_OFFLINE	OK	0x00000000	-	InitializeSecurityContext=80092012 ; the_list_was_fetched=0
+q1440.lists.no_list.END_CERT.IGNORE_NO_CHECK	OK	0x00000000	-	InitializeSecurityContext=00000000 ; the_list_was_fetched=0
+q1440.lists.no_list.CACHE_ONLY_alone	OK	0x00000000	-	InitializeSecurityContext=00000000 ; the_list_was_fetched=0
+q1440.lists.good_list.END_CERT	OK	0x00000000	-	InitializeSecurityContext=00000000 ; the_list_was_fetched=1
+q1440.lists.good_list.END_CERT.CACHE_ONLY(4000)	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0
+q1440.lists.good_list.all_three	OK	0x00000000	-	InitializeSecurityContext=00000000 ; the_list_was_fetched=1
+q1440.lists.silent.END_CERT	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=1 after_15_s
+q1440.lists.silent.END_CERT.CACHE_ONLY(4000)	OK	0x00000000	-	InitializeSecurityContext=80092013 ; the_list_was_fetched=0 after_0_s
+q1440.lists.end	INFO	-	-	starts=1

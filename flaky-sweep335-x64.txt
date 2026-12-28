@@ -1,0 +1,11 @@
+q1440.close.under_a_debugger.CloseHandle(closed_before)
+q1440.mouse.before
+q1440.mouse.precision_off.speed_1
+q1440.mouse.precision_off.speed_4
+q1440.mouse.precision_off.speed_6
+q1440.mouse.precision_on.speed_1
+q1440.mouse.precision_on.speed_10
+q1440.mouse.precision_on.speed_14
+q1440.mouse.precision_on.speed_20
+q1440.mouse.precision_on.speed_4
+q1440.mouse.precision_on.speed_6

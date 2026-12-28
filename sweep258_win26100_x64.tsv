@@ -1,0 +1,6 @@
+#oracle v2 suite=q1440revoke4 ptr=8 groups=1
+q1440.silent.nothing_set	OK	0x00000000	-	WsOpenChannel=00000000_after_0_s WsSendMessage=00000000_after_15_s ; the_server: handshake_fails request; the_list_was_asked_for=1
+q1440.silent.SEND_TIMEOUT_2000	OK	0x00000000	-	WsOpenChannel=00000000_after_0_s WsSendMessage=00000000_after_15_s ; the_server: handshake_fails request; the_list_was_asked_for=1
+q1440.silent.CONNECT_TIMEOUT_2000	OK	0x00000000	-	WsOpenChannel=00000000_after_0_s WsSendMessage=00000000_after_15_s ; the_server: handshake_fails request; the_list_was_asked_for=1
+q1440.silent.RECEIVE_RESPONSE_TIMEOUT_2000	OK	0x00000000	-	WsOpenChannel=00000000_after_0_s WsSendMessage=00000000_after_15_s ; the_server: handshake_fails request; the_list_was_asked_for=1
+q1440.silent.end	INFO	-	-	starts=1

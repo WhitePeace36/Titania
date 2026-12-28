@@ -1,0 +1,15 @@
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x86'
+sweep436_oracle.c
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x86'
+
+D:\a\Titania\Titania>rem once per machine, before the three rounds: go through the files (x64 only, at most 310 s) 
+
+D:\a\Titania\Titania>if not "x86" == "x64" exit /b 0 

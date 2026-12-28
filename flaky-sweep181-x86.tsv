@@ -1,0 +1,57 @@
+1	q1440.deep.end	INFO	-	-	starts=41
+2	q1440.deep.end	INFO	-	-	starts=42
+3	q1440.deep.end	INFO	-	-	starts=41
+1	q1440.deep.EnumSystemLocalesW.access_violation.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+2	q1440.deep.EnumSystemLocalesW.access_violation.16_KB_left	CRASH:C00000FD	-	-	-
+3	q1440.deep.EnumSystemLocalesW.access_violation.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+1	q1440.deep.EnumWindows.cxx_throw.msvcrt.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+2	q1440.deep.EnumWindows.cxx_throw.msvcrt.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+3	q1440.deep.EnumWindows.cxx_throw.msvcrt.16_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+1	q1440.deep.EnumWindows.RaiseException.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+2	q1440.deep.EnumWindows.RaiseException.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+3	q1440.deep.EnumWindows.RaiseException.16_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+1	q1440.deep.InitOnceExecuteOnce.access_violation.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+2	q1440.deep.InitOnceExecuteOnce.access_violation.16_KB_left	OK	0	kept	(wait) handler code=C0000005 went on=1
+3	q1440.deep.InitOnceExecuteOnce.access_violation.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+1	q1440.deep.InitOnceExecuteOnce.RaiseException.16_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+2	q1440.deep.InitOnceExecuteOnce.RaiseException.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+3	q1440.deep.InitOnceExecuteOnce.RaiseException.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+1	q1440.deep.no_API.cxx_throw.msvcrt.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+2	q1440.deep.no_API.cxx_throw.msvcrt.16_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+3	q1440.deep.no_API.cxx_throw.msvcrt.16_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+1	q1440.deep.no_API.cxx_throw.vcruntime140.16_KB_left	OK	0	kept	(wait) handler code=E06D7363 went on=1
+2	q1440.deep.no_API.cxx_throw.vcruntime140.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+3	q1440.deep.no_API.cxx_throw.vcruntime140.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+1	q1440.deep.no_API.RaiseException.16_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+2	q1440.deep.no_API.RaiseException.16_KB_left	OK	0	kept	(wait) handler code=E0001234 went on=1
+3	q1440.deep.no_API.RaiseException.16_KB_left	OK	0	kept	(wait) handler code=C00000FD went on=1
+1	q1440.task.InteractiveToken.PASSWORD.no_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+2	q1440.task.InteractiveToken.PASSWORD.no_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+3	q1440.task.InteractiveToken.PASSWORD.no_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+1	q1440.task.InteractiveToken.PASSWORD.the_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+2	q1440.task.InteractiveToken.PASSWORD.the_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+3	q1440.task.InteractiveToken.PASSWORD.the_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+1	q1440.task.InteractiveTokenOrPassword.INTERACTIVE_TOKEN_OR_PASSWORD.no_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+2	q1440.task.InteractiveTokenOrPassword.INTERACTIVE_TOKEN_OR_PASSWORD.no_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+3	q1440.task.InteractiveTokenOrPassword.INTERACTIVE_TOKEN_OR_PASSWORD.no_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+1	q1440.task.InteractiveTokenOrPassword.INTERACTIVE_TOKEN_OR_PASSWORD.the_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+2	q1440.task.InteractiveTokenOrPassword.INTERACTIVE_TOKEN_OR_PASSWORD.the_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+3	q1440.task.InteractiveTokenOrPassword.INTERACTIVE_TOKEN_OR_PASSWORD.the_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+1	q1440.task.InteractiveTokenOrPassword.INTERACTIVE_TOKEN_OR_PASSWORD.the_user_empty_password	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+2	q1440.task.InteractiveTokenOrPassword.INTERACTIVE_TOKEN_OR_PASSWORD.the_user_empty_password	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+3	q1440.task.InteractiveTokenOrPassword.INTERACTIVE_TOKEN_OR_PASSWORD.the_user_empty_password	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+1	q1440.task.InteractiveTokenOrPassword.NONE.no_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+2	q1440.task.InteractiveTokenOrPassword.NONE.no_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+3	q1440.task.InteractiveTokenOrPassword.NONE.no_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+1	q1440.task.InteractiveTokenOrPassword.NONE.the_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+2	q1440.task.InteractiveTokenOrPassword.NONE.the_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+3	q1440.task.InteractiveTokenOrPassword.NONE.the_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+1	q1440.task.InteractiveTokenOrPassword.PASSWORD.no_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+2	q1440.task.InteractiveTokenOrPassword.PASSWORD.no_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+3	q1440.task.InteractiveTokenOrPassword.PASSWORD.no_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+1	q1440.task.InteractiveTokenOrPassword.PASSWORD.the_user	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+2	q1440.task.InteractiveTokenOrPassword.PASSWORD.the_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+3	q1440.task.InteractiveTokenOrPassword.PASSWORD.the_user	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+1	q1440.task.InteractiveTokenOrPassword.PASSWORD.the_user_empty_password	OK	0x8007052E	-	stored LogonType=-1 Run=00000001 -
+2	q1440.task.InteractiveTokenOrPassword.PASSWORD.the_user_empty_password	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -
+3	q1440.task.InteractiveTokenOrPassword.PASSWORD.the_user_empty_password	OK	0x80070775	-	stored LogonType=-1 Run=00000001 -

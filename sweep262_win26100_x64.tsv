@@ -1,0 +1,114 @@
+#oracle v2 suite=q1440limits ptr=8 groups=4
+q1440.heap.subsystem_5.2.HeapFree_twice	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.2.HeapFree(garbage)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.2.HeapSize(freed)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.2.HeapReAlloc(freed)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.2.HeapValidate(freed)	OK	0x00000000	-	result=0 error=DEADBEEF
+q1440.heap.subsystem_5.2.HeapFree_after_an_overrun_of_16_bytes	OK	0x00000000	-	result=1 error=DEADBEEF
+q1440.heap.subsystem_5.2.HeapFree_after_8_bytes_before_the_block	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.2.HeapFree(block+16)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.2.LocalFree_twice	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.2.GlobalFree(garbage)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.2.HeapFree_twice_in_an_own_heap	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.2.HeapCreate(EXECUTE)_and_free_of_a_foreign_block	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.2.HeapQueryInformation	OK	0x00000000	-	result=20000 error=DEADBEEF
+q1440.heap.subsystem_5.2.HeapFree(NULL_heap)	OK	0x00000000	-	the_program_ends:C0000005 
+q1440.heap.subsystem_5.2.HeapDestroy(process_heap)	OK	0x00000000	-	result=0 error=6
+q1440.heap.subsystem_5.2.HeapAlloc(7FFF0000h)	OK	0x00000000	-	result=0 error=8
+q1440.heap.subsystem_5.2.HeapDestroy_twice	OK	0x00000000	-	the_program_ends:C0000005 
+q1440.heap.subsystem_5.1.HeapFree_twice	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.1.HeapFree(garbage)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.1.HeapSize(freed)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.1.HeapReAlloc(freed)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.1.HeapValidate(freed)	OK	0x00000000	-	result=0 error=DEADBEEF
+q1440.heap.subsystem_5.1.HeapFree_after_an_overrun_of_16_bytes	OK	0x00000000	-	result=1 error=DEADBEEF
+q1440.heap.subsystem_5.1.HeapFree_after_8_bytes_before_the_block	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.1.HeapFree(block+16)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.1.LocalFree_twice	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.1.GlobalFree(garbage)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.1.HeapFree_twice_in_an_own_heap	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.1.HeapCreate(EXECUTE)_and_free_of_a_foreign_block	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_5.1.HeapQueryInformation	OK	0x00000000	-	result=20000 error=DEADBEEF
+q1440.heap.subsystem_5.1.HeapFree(NULL_heap)	OK	0x00000000	-	the_program_ends:C0000005 
+q1440.heap.subsystem_5.1.HeapDestroy(process_heap)	OK	0x00000000	-	result=0 error=6
+q1440.heap.subsystem_5.1.HeapAlloc(7FFF0000h)	OK	0x00000000	-	result=0 error=8
+q1440.heap.subsystem_5.1.HeapDestroy_twice	OK	0x00000000	-	the_program_ends:C0000005 
+q1440.heap.subsystem_6.0.HeapFree_twice	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_6.0.HeapFree(garbage)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_6.0.HeapSize(freed)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_6.0.HeapReAlloc(freed)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_6.0.HeapValidate(freed)	OK	0x00000000	-	result=0 error=DEADBEEF
+q1440.heap.subsystem_6.0.HeapFree_after_an_overrun_of_16_bytes	OK	0x00000000	-	result=1 error=DEADBEEF
+q1440.heap.subsystem_6.0.HeapFree_after_8_bytes_before_the_block	OK	0x00000000	-	the_program_ends:C0000005 
+q1440.heap.subsystem_6.0.HeapFree(block+16)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_6.0.LocalFree_twice	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_6.0.GlobalFree(garbage)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_6.0.HeapFree_twice_in_an_own_heap	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_6.0.HeapCreate(EXECUTE)_and_free_of_a_foreign_block	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_6.0.HeapQueryInformation	OK	0x00000000	-	result=20000 error=DEADBEEF
+q1440.heap.subsystem_6.0.HeapFree(NULL_heap)	OK	0x00000000	-	the_program_ends:C0000005 
+q1440.heap.subsystem_6.0.HeapDestroy(process_heap)	OK	0x00000000	-	result=0 error=6
+q1440.heap.subsystem_6.0.HeapAlloc(7FFF0000h)	OK	0x00000000	-	result=0 error=8
+q1440.heap.subsystem_6.0.HeapDestroy_twice	OK	0x00000000	-	the_program_ends:C0000005 
+q1440.heap.subsystem_10.0.HeapFree_twice	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_10.0.HeapFree(garbage)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_10.0.HeapSize(freed)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_10.0.HeapReAlloc(freed)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_10.0.HeapValidate(freed)	OK	0x00000000	-	result=0 error=DEADBEEF
+q1440.heap.subsystem_10.0.HeapFree_after_an_overrun_of_16_bytes	OK	0x00000000	-	result=1 error=DEADBEEF
+q1440.heap.subsystem_10.0.HeapFree_after_8_bytes_before_the_block	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_10.0.HeapFree(block+16)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_10.0.LocalFree_twice	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_10.0.GlobalFree(garbage)	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_10.0.HeapFree_twice_in_an_own_heap	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_10.0.HeapCreate(EXECUTE)_and_free_of_a_foreign_block	OK	0x00000000	-	the_program_ends:C0000374 
+q1440.heap.subsystem_10.0.HeapQueryInformation	OK	0x00000000	-	result=20000 error=DEADBEEF
+q1440.heap.subsystem_10.0.HeapFree(NULL_heap)	OK	0x00000000	-	the_program_ends:C0000005 
+q1440.heap.subsystem_10.0.HeapDestroy(process_heap)	OK	0x00000000	-	result=0 error=6
+q1440.heap.subsystem_10.0.HeapAlloc(7FFF0000h)	OK	0x00000000	-	result=0 error=8
+q1440.heap.subsystem_10.0.HeapDestroy_twice	OK	0x00000000	-	the_program_ends:C0000005 
+q1440.heap.end	INFO	-	-	starts=1
+q1440.job.PROCESS_TIME_300_ms	OK	0x00000000	-	set=1/0 assign=1/0 ended=1 exit_code=7 cpu_time=all_it_wanted messages: 6 7 4
+q1440.job.JOB_TIME_300_ms	OK	0x00000000	-	set=1/0 assign=1/0 ended=1 exit_code=7 cpu_time=all_it_wanted messages: 6 7 4
+q1440.job.JOB_TIME_300_ms.action_POST	OK	0x00000000	-	set_action=1 set=1/0 assign=1/0 ended=1 exit_code=7 cpu_time=all_it_wanted messages: 6 7 4
+q1440.job.AFFINITY_1	OK	0x00000000	-	set=1/0 assign=1/0 the_child's_mask_is_1=1 SetProcessAffinityMask(all)=1/0 then_1=1 ended=1 exit_code=7 messages: 6 7 4
+q1440.job.DIE_ON_UNHANDLED_EXCEPTION	OK	0x00000000	-	set=1/0 assign=1/0 ended=1 exit_code=C0000005 messages: 6 8 4
+q1440.job.crash_without_it	OK	0x00000000	-	assign=1/0 ended=1 exit_code=C0000005 messages: 6 8 4
+q1440.job.CPU_RATE_hard_cap_20_percent	OK	0x00000000	-	set_rate=1/0 assign=1/0 ended=1 exit_code=7 cpu/wall=over_35_percent messages: 6 7 4
+q1440.job.PROCESS_TIME_300_ms_set_while_it_runs	OK	0x00000000	-	assign=1/0 set=1 ended=1 exit_code=7 cpu_time=all_it_wanted messages: 6 7 4
+q1440.job.ACTIVE_PROCESS_1.second_process	OK	0x00000000	-	set=1/0 assign=1/0 assign_second=0/1816 second:exit_code=103 ended=1 exit_code=7 messages: 6 3 7 4
+q1440.job.end	INFO	-	-	starts=1
+q1440.shot.own_process.affinity_0	OK	0x00000000	-	set=1/0 get=1/0,0 PrintWindow=1/0:00C800 PrintWindow_CLIENTONLY=1/0:00C800 PrintWindow_RENDERFULLCONTENT=1/0:00C800 BitBlt_window=1/0:00C800 BitBlt_screen=1/0:00C800 BitBlt_screen_CAPTUREBLT=1/0:00C800 
+q1440.shot.own_process.affinity_1	OK	0x00000000	-	set=1/0 get=1/0,1 PrintWindow=1/0:00C800 PrintWindow_CLIENTONLY=1/0:00C800 PrintWindow_RENDERFULLCONTENT=1/0:000000 BitBlt_window=1/0:00C800 BitBlt_screen=1/0:000000 BitBlt_screen_CAPTUREBLT=1/0:000000 
+q1440.shot.own_process.affinity_11	OK	0x00000000	-	set=1/0 get=1/0,11 PrintWindow=1/0:00C800 PrintWindow_CLIENTONLY=1/0:00C800 PrintWindow_RENDERFULLCONTENT=1/0:000000 BitBlt_window=1/0:00C800 BitBlt_screen=1/0:0C0C0C BitBlt_screen_CAPTUREBLT=1/0:0C0C0C 
+q1440.shot.own_process.affinity_2	OK	0x00000000	-	set=0/87 get=1/0,0 PrintWindow=1/0:00C800 PrintWindow_CLIENTONLY=1/0:00C800 PrintWindow_RENDERFULLCONTENT=1/0:00C800 BitBlt_window=1/0:00C800 BitBlt_screen=1/0:00C800 BitBlt_screen_CAPTUREBLT=1/0:00C800 
+q1440.shot.own_process.affinity_10	OK	0x00000000	-	set=1/0 get=1/0,10 PrintWindow=1/0:00C800 PrintWindow_CLIENTONLY=1/0:00C800 PrintWindow_RENDERFULLCONTENT=1/0:00C800 BitBlt_window=1/0:00C800 BitBlt_screen=1/0:00C800 BitBlt_screen_CAPTUREBLT=1/0:00C800 
+q1440.shot.another_process.affinity_0	SKIP:no_window	-	-	-
+q1440.shot.another_process.affinity_1	SKIP:no_window	-	-	-
+q1440.shot.another_process.affinity_11	SKIP:no_window	-	-	-
+q1440.shot.another_process.affinity_2	TIMEOUT	-	-	-
+q1440.shot.end	TIMEOUT	-	-	the group's time is over
+q1440.rpc.RpcBindingSetOption.0,0	OK	0x00000000	-	binding=0 set=0 get=0 value=0 
+q1440.rpc.RpcBindingSetOption.1,1	OK	0x00000000	-	binding=0 set=0 get=0 value=1 
+q1440.rpc.RpcBindingSetOption.2,1	OK	0x00000000	-	binding=0 set=0 get=0 value=1 
+q1440.rpc.RpcBindingSetOption.3,1	OK	0x00000000	-	binding=0 set=0 get=0 value=1 
+q1440.rpc.RpcBindingSetOption.5,1	OK	0x00000000	-	binding=0 set=0 get=0 value=1 
+q1440.rpc.RpcBindingSetOption.9,1	OK	0x00000000	-	binding=0 set=0 get=0 value=1 
+q1440.rpc.RpcBindingSetOption.10,1	OK	0x00000000	-	binding=0 set=0 get=0 value=1 
+q1440.rpc.RpcBindingSetOption.11,1	OK	0x00000000	-	binding=0 set=0 get=0 value=1 
+q1440.rpc.RpcBindingSetOption.12,0	OK	0x00000000	-	binding=0 set=0 get=0 value=0 
+q1440.rpc.RpcBindingSetOption.12,3E8	OK	0x00000000	-	binding=0 set=0 get=0 value=3E8 
+q1440.rpc.RpcBindingSetOption.12,FFFFFFFF	OK	0x00000000	-	binding=0 set=0 get=0 value=FFFFFFFF 
+q1440.rpc.RpcBindingSetOption.13,1	OK	0x00000000	-	binding=0 set=1701 get=1701 value=1440 
+q1440.rpc.RpcBindingSetOption.16,1	OK	0x00000000	-	binding=0 set=0 get=0 value=1 
+q1440.rpc.RpcBindingSetOption.18,1	OK	0x00000000	-	binding=0 set=0 get=87 value=1440 
+q1440.rpc.RpcBindingSetOption.20,1	OK	0x00000000	-	binding=0 set=87 get=87 value=1440 
+q1440.rpc.RpcBindingSetOption.99,0	OK	0x00000000	-	binding=0 set=87 get=87 value=1440 
+q1440.rpc.hanging_server.nothing_set	OK	0x00000000	-	still_waits_after_6_s connections=1 
+q1440.rpc.hanging_server.CALL_TIMEOUT_1500	OK	0x00000000	-	set=0 result=1818_after_1.5_s connections=1 
+q1440.rpc.hanging_server.CALL_TIMEOUT_1	OK	0x00000000	-	set=0 result=1818_after_0.0_s connections=1 
+q1440.rpc.hanging_server.CALL_TIMEOUT_0	OK	0x00000000	-	set=0 still_waits_after_6_s connections=1 
+q1440.rpc.hanging_server.RpcMgmtSetComTimeout_0	OK	0x00000000	-	set=0 inq=0 still_waits_after_6_s connections=1 
+q1440.rpc.hanging_server.RpcMgmtSetComTimeout_1	OK	0x00000000	-	set=0 inq=1 still_waits_after_6_s connections=1 
+q1440.rpc.hanging_server.RpcMgmtSetComTimeout_10(infinite)	TIMEOUT	-	-	-
+q1440.rpc.end	TIMEOUT	-	-	the group's time is over

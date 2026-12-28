@@ -1,0 +1,11 @@
+#oracle v2 suite=q1440names ptr=4 groups=5
+q1440.about.list	INFO	-	-	there is none
+q1440.about.end	INFO	-	-	starts=1
+q1440.exe.list	INFO	-	-	there is none
+q1440.exe.end	INFO	-	-	starts=1
+q1440.dll.list	INFO	-	-	there is none
+q1440.dll.end	INFO	-	-	starts=1
+q1440.file.list	INFO	-	-	there is none
+q1440.file.end	INFO	-	-	starts=1
+q1440.sxs.list	INFO	-	-	there is none
+q1440.sxs.end	INFO	-	-	starts=1

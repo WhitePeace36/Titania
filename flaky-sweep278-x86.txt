@@ -1,0 +1,2 @@
+q1440.reload.avifil32.dll
+q1440.view.a_copy_of_the_program.SEC_IMAGE.readonly.map_read

@@ -1,0 +1,113 @@
+#oracle v2 suite=s120 ptr=4 groups=12
+q1440.gsa_u32.S120-GSA-01.u32.create.msg_order_and_styles	OK	1	0	seq=MNCR ov_st=0x04C00000 ov_ex=0x00000100 pop_st=0x84000000 pop_ex=0x00000000 ch_clip=0 ncfail=MNX/1 crfail=MNCRDX/1
+q1440.gsa_u32.S120-GSA-02.u32.setwindowlong.style_exstyle	OK	1	kept	gle=kept sc=1/1 sc_tot=3/3 ex1=0x00000101 ex2=0x00020000 ex_after_dlg=0x00020000
+q1440.gsa_u32.S120-GSA-03.u32.showwindow.msg_seq_and_ret	OK	1	0	r1=0 r2=24 r3=24 r4=0 seq1=SPQZV seq3=SPQ
+q1440.gsa_u32.S120-GSA-04.u32.destroy.order_and_cleanup	OK	1	0	gle_child=kept gle_top=0 order=PD,C1D,C2D,C1N,C2N,PN prop_gone=1 viewer_gone=1 kill=0 hk1=1 re_hk=1
+q1440.gsa_u32.S120-GSA-05.u32.defwndproc.returns	OK	1	0	ncc=1 eb0=0 eb1=1 nca=1 sc_cl0=0 sc_cl1=0 sc_cap=0 sc_left=1 sc_err=0 cls=0 alive=0
+q1440.gsa_u32.S120-GSA-06.u32.registerclass.atom_and_errors	OK	1	0	bad=0/87 atom_hi=1 e_ok=kept dup=0/1410 gci_eq=1/kept busy=0/1412 unr=1
+q1440.gsa_u32.S120-GSA-07.u32.msgq.paint_timer_priority_qs	OK	1	0	qs1_lo=0x0028 qs2_lo=0x0000 qs2_hi=0x0028 order=other,app,paint
+q1440.gsa_u32.S120-GSA-08.u32.send_post.lasterr_and_invalid	OK	1	0	pbad=0/1400 sbad=0/1400/1 sflg=0/kept sbig=1/kept pptr=0/1159
+q1440.gsa_u32.S120-GSA-09.u32.focus_enable.self_and_disabled	OK	1	0	f0=1 dis_ok=1 kf=1 f_self_null=1 anull_kept=1 ach_top=0
+q1440.gsa_u32.end	INFO	-	-	starts=1
+q1440.gsa_gdi.S120-GSA-10.gdi.compatdc.initial_state	OK	1	0	bmp=1x1x1 pen=1 br=1 fnt=1 pal=1 bkm=2 bkc=00FFFFFF txc=00000000 ta=0 mm=1 ve=1x1 we=1x1
+q1440.gsa_gdi.S120-GSA-11.gdi.selectobj.bitmap_busy_and_type	OK	1	0	busy=1/kept same=1 disp=1/kept pal=1/1
+q1440.gsa_gdi.S120-GSA-12.gdi.deleteobj.selected_object	OK	1	0	bmp=1/7/7 pen=1/1/1 br=1/2/0 stk=1
+q1440.gsa_gdi.S120-GSA-13.gdi.savedc_restoredc.stack_and_bmp	OK	1	0	r0=0/kept roob=0/kept s12=1/2 rp1=1 tc=0x11 rafter=0 rbusy=1 cur=hb1
+q1440.gsa_gdi.S120-GSA-14.gdi.releasedc_vs_deletedc	OK	1	0	rel_mem=0 mem_t=10 del_win=1 win_t=0 del_mem=1 mem_t2=3 del_bad=0/kept
+q1440.gsa_gdi.S120-GSA-15.gdi.pixel_blt.clip_and_lasterr	OK	1	0	pin=00112233 pout=FFFFFFFF/kept pvout=0/kept patsrc=0/kept bltw=1 bltns=0/kept
+q1440.gsa_gdi.S120-GSA-16.comctl.initex_and_statusbar	OK	1	0	null=0/kept sz=0/kept zero=1/kept hi=1/kept ok=1 sb=1 st=0x40000000 txt=S120
+q1440.gsa_gdi.S120-GSA-17.comdlg.ext_error_lifecycle	OK	1	0	e0=0 r1=0 e1=1 e1b=1 e_ft=1 e_thr=0 rnull=0 enull=2
+q1440.gsa_gdi.S120-GSA-18.dwm_uxtheme.headless_contract	OK	1	0	comp=00000000/1 cn=80070057 ec=00000000 attr=00000000/8007007A/80070006 ta=1 th1=1 th2=0/2147943568
+q1440.gsa_gdi.end	INFO	-	-	starts=1
+q1440.gsa_shl.S120-GSA-19.shell.app_paths.hklm_vs_hkcu_shellexec	OK	1	0	lm_reg=0 cu_reg=0 lm_ext=1/0 lm_noext=1/0 cu_ext=0/2 cu_noext=0/2
+q1440.gsa_shl.S120-GSA-20.shell.app_paths.assoc_and_findexec	OK	1	0	lm_reg=0 a_lm=80070483/0 a_lm0=80070483/0 a_cu=80070483/0 fe_lm=2 fe_cmd=1 fe_miss=2/1
+q1440.gsa_shl.S120-GSA-21.shell.shgetfileinfo.com_and_cbsize	OK	1	0	apt=00000000/00000000/00000000 attr=1/1/1 real=1/1 cb0=1 cb4=1
+q1440.gsa_shl.S120-GSA-22.shell.knownfolder.create_vs_default_and_shgetfolderpath	CRASH:C0000005	-	-	-
+q1440.gsa_shl.S120-GSA-23.shell.cmdline_to_argv.edge_cases	OK	1	0	emp=1/1/0 lead=3/[] bs2=[a\] bs3=[a\"] dblq=3/[a"b]/[c] triq=2/["a] nullp=0/87
+q1440.gsa_shl.S120-GSA-24.shlwapi.path_canonicalize.limits_and_flags	OK	1	0	emp=\ drv=C:\ climb=\b dot=C:\a\b pc_long=0 cch0=800700CE cch_lp=00000000 cch_ext=00000000/1
+q1440.gsa_shl.S120-GSA-36.shlwapi.assoc_query.size_and_trunc	OK	1	0	sz=800401F5/0 z=800401F5/0 tr=800401F5/0/3 ntr=800401F5/0/3 nl=80070057/80070057
+q1440.gsa_shl.S120-GSA-37.shell.ole_shcreate_stream.regstream	OK	1	0	s2=0 s1=1 rd=80004001 st=80004001/0 ms_neg=80030001
+q1440.gsa_shl.end	INFO	-	-	starts=2
+q1440.gsa_ole.S120-GSA-25.oleaut.bstr.null_empty_len_lasterr	OK	1	0	null=0/kept emp=1/0/0/0 len0=1/0 sl_null=0/0 free_null=kept
+q1440.gsa_ole.S120-GSA-26.oleaut.variant_init_clear.clobber_and_lasterr	CRASH:C0000005	-	-	-
+q1440.gsa_ole.S120-GSA-27.oleaut.variant_changetype.coercions	OK	1	0	i4u4=00000000/FFFFFFFF i8u8=00000000/FFFFFFFFFFFFFFFF hex=00000000/-1 b2i8=00000000/12345678901234 disp_b=80020005 disp_i=80020005 bool0=00000000/-1 boola=00000000/True gle=kept
+q1440.gsa_ole.S120-GSA-28.oleaut.safearray.lock_destroy_and_access	OK	1	0	locks=1/2/1/0 d1=8002000D vc1=8002000D/1 over=8000FFFF vc2=00000000/0 null=00000000
+q1440.gsa_ole.S120-GSA-29.ole32.cocreate.before_coinit_vs_implicit_mta	OK	1	0	before=800401F0/800401F0 during=00000000/00000000 after=800401F0/800401F0
+q1440.gsa_ole.S120-GSA-30.ole32.cotaskmem.zero_alloc_and_imalloc	OK	1	0	p0=1 did=1 sz0=0 r0=0 p3=1 sz3_ge16=1 bad=80070057/1
+q1440.gsa_ole.S120-GSA-31.ole32.clsid_string.braces_case_progid_null	OK	1	0	sfc=1/38/1 sn=80070057/80070057 null=00000000/1 emp=800401F3 low=00000000 nobr=800401F3 part=800401F3/1 pid=00000000/1
+q1440.gsa_ole.S120-GSA-32.ole32.hglobal_stream.init_seek_stat	OK	0	0	cr=00000000/0 type=2 sz0=0 nm0=0 mode=0x0 locks=0x0 hg=1/0 sneg=80030019 s64=00000000/64/0 wr=3/67
+q1440.gsa_ole.S120-GSA-33.ole32.hglobal_stream.existing_and_clone	OK	1	0	init16=1 clone_indep=1 shrink8=1 kept_hg=1 memstm_hg=80070057
+q1440.gsa_ole.S120-GSA-34.propsys.com_init_and_desc	OK	1	0	pk0=800401F0 pd0=800401F0 ps0=800401F0 apt=800401F0 pd1=00000000 ps1=00000000 pv_u4=00000000/42 pv_emp=00000000/0
+q1440.gsa_ole.S120-GSA-35.urlmon.moniker_and_parse.com_and_canon	OK	1	0	u=00000000/https://example.com/b nc=00000000/https://example.com/a/../b bad=80070057 sch=https dom=Example.COM apt=800401F0
+q1440.gsa_ole.end	INFO	-	-	starts=2
+q1440.gsa_gfx.S120-GSA-38.dxgi.factory_create.com_warp_lasterr	OK	1	0	f0=00000000 f1=00000000 f2=00000000/2 bad=00000000 warp=00000000 apt=800401F0
+q1440.gsa_gfx.S120-GSA-39.d3d11.create_device.warp_bgra_errors	OK	1	0	warp=00000000/1/0 probe=00000001/1 nu=80070057 ahw=80070057 apt=800401F0
+q1440.gsa_gfx.S120-GSA-40.d2d1.factory.com_identity_errors	CRASH:C0000005	-	-	-
+q1440.gsa_gfx.S120-GSA-41.dwrite.factory.shared_vs_isolated_errors	CRASH:C0000005	-	-	-
+q1440.gsa_gfx.S120-GSA-42.wic.factory.com_and_formats	OK	1	0	pre=800401F0 post=00000000 eq=0 f2=00000000 bmp=00000000/4x4 b0=80070057
+q1440.gsa_gfx.S120-GSA-49.d2d1_dwrite.text_format_and_geom	OK	1	0	tfz=80070057 tfneg=80070057 tfok=00000000/12 geom=00000000/1,2,11,22 dpi_ok=1
+q1440.gsa_gfx.S120-GSA-50.d3d11.warp_device_and_dxgi_query	CRASH:C0000005	-	-	-
+q1440.gsa_gfx.end	INFO	-	-	starts=4
+q1440.gsa_aud.S120-GSA-43.winmm.time_period.bounds_and_refcount	OK	1	0	tc=0/1/1000000 tcn=97 tcs=97 b0=97 bmax=0 e1u=97 e20u=0 ref=0/0/0/0/97 gle=kept
+q1440.gsa_aud.S120-GSA-44.winmm.wave_midi_numdevs.headless_contract	OK	1	0	wbad=2 wnull=11 wz=0 et0=0 etb=9 mbad=2 mnull=11 mz=0
+q1440.gsa_aud.S120-GSA-45.xaudio2.create_flags_and_null	OK	1	0	null=88960001 f0=00000000 idle=00000000 q1024=00000000 novac=88960001 bogus=88960001
+q1440.gsa_aud.S120-GSA-48.xaudio2.create_fx_and_reverb	OK	1	0	vm=00000000 rv=00000000 vmn=80004003 fx=8007000E fxb=8007000E apt=800401F0
+q1440.gsa_aud.S120-GSA-46.mmdev.enumerator.com_and_invalid_args	OK	1	0	pre=800401F0 ok=00000000 ef=80070057 ep=80004003 eok=00000000/00000000 df=80070057 gd=80070057
+q1440.gsa_aud.S120-GSA-47.mmdev.activate_async.apartment_and_args	OK	1	0	uninit=800401F0 imta=8000000E np=80070057 nh=80070057
+q1440.gsa_aud.end	INFO	-	-	starts=1
+q1440.nsc_wsa.S120-NSC-01.tcp_connect_ipv4_port0	OK	-1	10049	blk=-1/10049 nb=-1/10049 nb_soerr=0
+q1440.nsc_wsa.S120-NSC-02.tcp_connect_ipv6_port0	OK	-1	10049	blk=-1/10049 nb=-1/10049 nb_soerr=0
+q1440.nsc_wsa.S120-NSC-03.connectex_ipv4_port0	OK	0	10049	intl=0x103 iocp=0
+q1440.nsc_wsa.S120-NSC-04.udp_connect_ipv4_port0	OK	0	0	gp=0/0 port=0
+q1440.nsc_wsa.S120-NSC-07.dns_empty_and_hostname_lasterr	OK	0	0	gai=0/0/1 ghbn=1/0 ghn=0/0 ghnw=0/0
+q1440.nsc_wsa.S120-NSC-08.wsaeventselect_nonblock_and_cancel	OK	0	0	e1=0 er1=10035 f1=-1/10022 c=0/0 er2=10035 f2=0/0 er3=10060
+q1440.nsc_wsa.S120-NSC-09.wsaeventselect_zero_fresh_blocking	OK	0	0	e=0 recv_err=10035
+q1440.nsc_wsa.S120-NSC-10.wsaasyncselect_nonblock_and_fresh	OK	0	0	e1=0 er1=10035 f1=-1/10022 c=0/0 er2=10035 f2=0/0 er3=10060 fresh=0/10035
+q1440.nsc_wsa.S120-NSC-11.select_empty_and_unconnected_tcp	OK	0	0	e1=0 empty=-1/10022 cnts=0/0/0
+q1440.nsc_wsa.S120-NSC-12.wsapoll_edges_and_lasterr	OK	0	0	em=0 z=-1/10022 mix_rev=0/4 tcp=0/0 bad=-1/10022/0
+q1440.nsc_wsa.S120-NSC-13.getsockopt_fresh_defaults	OK	0	0	eg=0 reuse=0 excl=0 nodelay=-256 linger=0/0 dont=1 tsnd=131072 trcv=131072 ka=-256 ttl=128 usnd=131072 urcv=131072 bc=0 v6only=1
+q1440.nsc_wsa.S120-NSC-14.setsockopt_linger_and_reuse_exclusivity	OK	0	0	es=0 d1=0 l1=0/5 l2=1/5 ex1=-1/10022 ex2=0 ex3=-1/10022
+q1440.nsc_wsa.end	INFO	-	-	starts=1
+q1440.nsc_fp.S120-NSC-05.wsastartup_cleanup_refcount_and_lasterr	OK	0	0	up1=0 bad=10092/kept c1=0/0 g1=0 c2=0/0 c3=-1/10093 g2=-1/10038
+q1440.nsc_fp.S120-NSC-06.dns_before_wsastartup	OK	10093	10093	gai=10093/10093 ghbn=0/10093 ghn=-1/10093 ghnw=-1/10093
+q1440.nsc_fp.S120-NSC-15.winhttp_open_implicit_wsa_and_lasterr	OK	1	0	eo=0 pre=0/10093 during=1/0 cl=1/0 after=1/0
+q1440.nsc_fp.S120-NSC-16.wininet_open_connect_implicit_wsa	OK	1	0	eo=0 pre=0/10093 open_wsa=1/0 conn=1/0 conn_wsa=1/0 after_wsa=1/0
+q1440.nsc_fp.S120-NSC-17.iphlpapi_getadaptersaddresses_wsa_lasterr	OK	0	0	le2=0 q=111/0 pre=0/10093 post_wsa=0/10093
+q1440.nsc_fp.S120-NSC-18.rpc_string_binding_implicit_state	OK	0	0	e2=0 comp=0/5 free=0/kept/1 wsa=1/0 com=800401F0/-1
+q1440.nsc_fp.S120-NSC-36.console_screen_buffer_handle_info	OK	1	0	get0=1/0 set1=1/1/1 set0=1/1/0
+q1440.nsc_fp.S120-NSC-48.schannel_clienthello_wsa_lasterr_flags	OK	590610	0	st2=0x00090312 e2=0 acq=0x00000000/0 wsa=0/10093 attr=0x0000811C tok_len=1
+q1440.nsc_fp.end	INFO	-	-	starts=9
+q1440.nsc_core.S120-NSC-19.unnamed_sync_and_mapping_lasterr	OK	1	0	ev=0 mtx=0 sem=0 map=0
+q1440.nsc_core.S120-NSC-20.named_sync_and_mapping_lasterr	OK	1	183	mtx=0/183 sem=0/183 map=0/183
+q1440.nsc_core.S120-NSC-21.open_sync_and_mapping_lasterr	OK	1	kept	ev=kept/2 mtx=kept/2 sem=kept/2 map=kept/2
+q1440.nsc_core.S120-NSC-22.virtualalloc_protect_free_lasterr	OK	1	kept	res=kept com=kept prot=1/kept free=1/kept
+q1440.nsc_core.S120-NSC-23.tls_alloc_set_free_lasterr	OK	1	kept	alloc=1/kept set=1/kept free=1/kept
+q1440.nsc_core.S120-NSC-24.fls_lasterr_and_fresh_thread_get	OK	1	0	alloc=kept worker=1/0 set=1/kept get=1/0 get2=1/kept free=1/kept
+q1440.nsc_core.S120-NSC-25.loadlibrary_and_datafile_lasterr	OK	1	kept	loaded=kept fresh=kept df=kept free=1/kept
+q1440.nsc_core.S120-NSC-26.registry_return_vs_lasterr_preserved	OK	0	kept	cr1=0/1/kept cr2=0/2/kept set=0/kept qmore=234/kept qmiss=2/kept cl=0/kept del=0/kept
+q1440.nsc_core.S120-NSC-27.getfullpathname_lasterr_and_smallbuf	OK	1	kept	ok_le=kept small=1/kept/0 empty=0/123
+q1440.nsc_core.S120-NSC-28.searchpath_dir1_miss_dir2_hit_lasterr	OK	1	kept	hit1=1/kept hit2=1/kept miss=0/2
+q1440.nsc_core.S120-NSC-29.wfso_lasterr_obj_timeout_apc	OK	0	kept	obj=0/kept to=258/kept apc=192/kept
+q1440.nsc_core.S120-NSC-30.sleepex_and_switchtothread_lasterr	OK	192	kept	s0=0/kept s1=0/kept sa0=0/kept sa_apc=192/kept stt=kept
+q1440.nsc_core.S120-NSC-31.createfile_dispositions_lasterr	OK	1	0	cn=0 oe=0 ca=0/183 oa=0/183
+q1440.nsc_core.end	INFO	-	-	starts=1
+q1440.nsc_hdl.S120-NSC-32.proc_thread_pseudohandle_info_close	OK	1	0	p_get=1/0/kept p_set=0/5 p_cl=1/kept t_get=1/0/kept t_set=0/5 t_cl=1/kept
+q1440.nsc_hdl.S120-NSC-33.token_pseudohandles_m4_m5_m6	OK	1	0	m4=0/6/0/6/1/4294967295/6 m5=0/6/0/6/1/4294967295/6 m6=0/6/0/6/1/4294967295/6
+q1440.nsc_hdl.S120-NSC-34.pseudohandle_wfso_and_dup_close_source	OK	1	0	w=258/258 dp=1/kept/1/0 dt=1/kept/1/0
+q1440.nsc_hdl.S120-NSC-35.handle_info_pipe_file_ev_sock_and_protect	OK	1	0	pipe=0/1/0 file=0/1/0 ev=0/1/0 sock=1/1/0 prot_cl=0/6/0x00000000
+q1440.nsc_hdl.S120-NSC-37.duplicatehandle_flag_inheritance	OK	1	0	flags=0/1/3
+q1440.nsc_hdl.S120-NSC-38.closehandle_std_error_handle	OK	1	kept	ec=kept std_null=1 closed=1/6
+q1440.nsc_hdl.end	INFO	-	-	starts=1
+q1440.nsc_thr.S120-NSC-39.createthread_clean_init_state	OK	1	0	le=0 com=800401F0/-1 mxcsr=0x1F80 x87cw=0x027F
+q1440.nsc_thr.S120-NSC-40.setthreaderrormode_inheritance	OK	1	0	parent=0x8001 ct=0x0 tp=0x0 quwi=0x0
+q1440.nsc_thr.S120-NSC-41.threadpool_reuse_state_persistence	OK	1	0	init=0/0x0/0x1F80 next=0x4321/0x1/0x7F80
+q1440.nsc_thr.S120-NSC-42.threadpool_impersonation_auto_revert	OK	1	0	same_tid=1 veh_710=1 next_ot=0/1008
+q1440.nsc_thr.S120-NSC-43.exitthread_fls_vs_pe_tls_detach_order	OK	1	0	order=FT fls_arg=1 fls_in_cb=1 tls_sees_fls=0
+q1440.nsc_thr.S120-NSC-44.freelibraryandexitthread_and_flsfree_caller	OK	1	0	fl_mod_gone=1 fl_ec=77 flsfree_on_caller=1
+q1440.nsc_thr.end	INFO	-	-	starts=1
+q1440.nsc_sec.S120-NSC-45.cryptsetproviderex_user_vs_machine	OK	1	0	set_u=0/120 acq_u=Strong gdp_u=Strong del_u=0/2 set_m=1/kept acq_m=Base gdp_m=Base
+q1440.nsc_sec.S120-NSC-46.cryptacquirecontext_lasterr_and_container	OK	1	0	e1=0 vc_cont=0/0x8009000A vc_uniq=1/0 rel=1/kept miss=0/0x80090016 new=1/0/1 del=1/18
+q1440.nsc_sec.S120-NSC-47.bcrypt_lasterr_and_rng_pseudohandle	OK	0	kept	e1=kept rng_sys=0x00000000/kept rng_ph=0x00000000/kept cl=0x00000000/kept bad=0xC0000225/kept
+q1440.nsc_sec.S120-NSC-49.advapi_token_open_impersonate_lasterr	OK	1	kept	e4=kept opt=1/kept ott_no=0/1008/0 imp=1/kept rev=1/kept anon=1/0/1347
+q1440.nsc_sec.S120-NSC-50.advapi_adjusttokenprivileges_and_privilegecheck	OK	1	1300	good=1/0 bad=1/1300 pchk=1/1/1/kept
+q1440.nsc_sec.end	INFO	-	-	starts=1

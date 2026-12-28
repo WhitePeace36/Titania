@@ -1,0 +1,4 @@
+q1440.inject.program_with_the_DLL.LoadLibrary.resume_at_once
+q1440.inject.program_with_the_DLL.two_threads
+q1440.inject.program_without_the_DLL.two_threads
+q1440.third.as_early_as_possible.DebugActiveProcess.3

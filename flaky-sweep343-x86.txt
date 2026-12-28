@@ -1,0 +1,1 @@
+q1440.idle.ends_after_0.5_s.limit_3000

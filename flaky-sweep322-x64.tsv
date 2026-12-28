@@ -1,0 +1,126 @@
+1	q1440.images.p.exe.ldr.flags	OK	-	-	2ACC count -1 tls -1 reason 4 stamp header checksum header original base signing 0 refcount 2 depflags 0 pathopt 0 hotpatch 0
+2	q1440.images.p.exe.ldr.flags	OK	-	-	22CC count -1 tls -1 reason 4 stamp header checksum header original base signing 0 refcount 2 depflags 0 pathopt 0 hotpatch 0
+3	q1440.images.p.exe.ldr.flags	OK	-	-	22CC count -1 tls -1 reason 4 stamp header checksum header original base signing 0 refcount 2 depflags 0 pathopt 0 hotpatch 0
+1	q1440.images.p.exe.ldr.parent	OK	-	-	0 switchback 1 tree 001 map 111
+2	q1440.images.p.exe.ldr.parent	OK	-	-	0 switchback 1 tree 011 map 111
+3	q1440.images.p.exe.ldr.parent	OK	-	-	0 switchback 1 tree 011 map 111
+1	q1440.images.p.kernel32.ldr.flags	OK	-	-	2CAACC count -1 tls 0 reason 4 stamp header checksum header original base signing 0 refcount 2 depflags 0 pathopt 4000 hotpatch 0
+2	q1440.images.p.kernel32.ldr.flags	OK	-	-	2CA2CC count -1 tls 0 reason 4 stamp header checksum header original base signing 0 refcount 2 depflags 0 pathopt 4000 hotpatch 0
+3	q1440.images.p.kernel32.ldr.flags	OK	-	-	2CA2CC count -1 tls 0 reason 4 stamp header checksum header original base signing 0 refcount 2 depflags 0 pathopt 4000 hotpatch 0
+1	q1440.images.p.kernel32.ldr.parent	OK	-	-	0 switchback 1 tree 111 map 111
+2	q1440.images.p.kernel32.ldr.parent	OK	-	-	0 switchback 1 tree 110 map 101
+3	q1440.images.p.kernel32.ldr.parent	OK	-	-	0 switchback 1 tree 110 map 101
+1	q1440.images.p.ntdll.bytes10..data	OK	-	-	va 1C9000 vs 8F68 raw 2000 {1C9208+B -} {1C9710+5 -} {1C9728+E -} {1C98C0+B -} {1C9938+E -} {1C9A80+1 -} differ 260 runs 23 tail: zero 152, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 2547
+2	q1440.images.p.ntdll.bytes10..data	OK	-	-	va 1C9000 vs 8F68 raw 2000 {1C9208+B -} {1C9710+5 -} {1C9728+E -} {1C98C0+B -} {1C9938+E -} {1C9A80+1 -} differ 259 runs 23 tail: zero 152, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 2543
+3	q1440.images.p.ntdll.bytes10..data	OK	-	-	va 1C9000 vs 8F68 raw 2000 {1C9208+B -} {1C9710+5 -} {1C9728+E -} {1C98C0+B -} {1C9938+E -} {1C9A80+1 -} differ 259 runs 23 tail: zero 152, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 2540
+1	q1440.images.p.ntdll.bytes12..mrdata	OK	-	-	va 1E3000 vs 35A8 raw 4000 {1E3000+211 -} {1E3228+2 -} {1E3239+12 -} {1E3270+2D -} {1E32B0+38 -} {1E3300+20 -} differ 670 runs 14 tail: zero 2648, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+2	q1440.images.p.ntdll.bytes12..mrdata	OK	-	-	va 1E3000 vs 35A8 raw 4000 {1E3000+211 -} {1E3228+2 -} {1E3239+12 -} {1E3270+2D -} {1E3330+86 -} {1E3420+9 -} differ 587 runs 12 tail: zero 2648, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+3	q1440.images.p.ntdll.bytes12..mrdata	OK	-	-	va 1E3000 vs 35A8 raw 4000 {1E3000+211 -} {1E3228+2 -} {1E3239+12 -} {1E3270+2D -} {1E3330+86 -} {1E3420+9 -} differ 587 runs 12 tail: zero 2648, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 0
+1	q1440.images.p.ntdll.ldr.flags	OK	-	-	20AAC4 count -1 tls 0 reason 0 stamp header checksum header original base signing 0 refcount 2 depflags 800 pathopt 0 hotpatch 0
+2	q1440.images.p.ntdll.ldr.flags	OK	-	-	20A2C4 count -1 tls 0 reason 0 stamp header checksum header original base signing 0 refcount 2 depflags 800 pathopt 0 hotpatch 0
+3	q1440.images.p.ntdll.ldr.flags	OK	-	-	20A2C4 count -1 tls 0 reason 0 stamp header checksum header original base signing 0 refcount 2 depflags 800 pathopt 0 hotpatch 0
+1	q1440.images.p.ntdll.section.image	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2807 .pdata 0 .mrdata 670 .00cfg 0 .rsrc 0 .reloc 0
+2	q1440.images.p.ntdll.section.image	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2802 .pdata 0 .mrdata 587 .00cfg 0 .rsrc 0 .reloc 0
+3	q1440.images.p.ntdll.section.image	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2799 .pdata 0 .mrdata 587 .00cfg 0 .rsrc 0 .reloc 0
+1	q1440.images.p.ntdll.section.image_again	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2807 .pdata 0 .mrdata 670 .00cfg 0 .rsrc 0 .reloc 0
+2	q1440.images.p.ntdll.section.image_again	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2802 .pdata 0 .mrdata 587 .00cfg 0 .rsrc 0 .reloc 0
+3	q1440.images.p.ntdll.section.image_again	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2799 .pdata 0 .mrdata 587 .00cfg 0 .rsrc 0 .reloc 0
+1	q1440.images.p.ntdll.section.known	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2807 .pdata 0 .mrdata 670 .00cfg 0 .rsrc 0 .reloc 0
+2	q1440.images.p.ntdll.section.known	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2802 .pdata 0 .mrdata 587 .00cfg 0 .rsrc 0 .reloc 0
+3	q1440.images.p.ntdll.section.known	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2799 .pdata 0 .mrdata 587 .00cfg 0 .rsrc 0 .reloc 0
+1	q1440.images.p.ntdll.section.no_execute	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2807 .pdata 0 .mrdata 670 .00cfg 0 .rsrc 0 .reloc 0
+2	q1440.images.p.ntdll.section.no_execute	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2802 .pdata 0 .mrdata 587 .00cfg 0 .rsrc 0 .reloc 0
+3	q1440.images.p.ntdll.section.no_execute	OK	-	-	section 0 map 40000003 size 264000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 SCPCFG 0 SCPCFGFP 0 SCPCFGNP 0 SCPCFGES 0 RT 0 PAGE 0 fothk 0 .rdata 0 .data 2799 .pdata 0 .mrdata 587 .00cfg 0 .rsrc 0 .reloc 0
+1	q1440.images.p.pi_fixed.dll.bytes7..bss	OK	-	-	va 3C000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 47
+2	q1440.images.p.pi_fixed.dll.bytes7..bss	OK	-	-	va 3C000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 50
+3	q1440.images.p.pi_fixed.dll.bytes7..bss	OK	-	-	va 3C000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 44
+1	q1440.images.p.pi_fixed.dll.section.image	OK	-	-	section 0 map 40000003 size 41000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 4 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+2	q1440.images.p.pi_fixed.dll.section.image	OK	-	-	section 0 map 40000003 size 41000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 4 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 50 .edata 0 .idata 162 .tls 0 .reloc 0
+3	q1440.images.p.pi_fixed.dll.section.image	OK	-	-	section 0 map 40000003 size 41000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 4 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 44 .edata 0 .idata 162 .tls 0 .reloc 0
+1	q1440.images.p.pi_fixed.dll.section.image_again	OK	-	-	section 0 map 40000003 size 41000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 4 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+2	q1440.images.p.pi_fixed.dll.section.image_again	OK	-	-	section 0 map 40000003 size 41000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 4 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 50 .edata 0 .idata 162 .tls 0 .reloc 0
+3	q1440.images.p.pi_fixed.dll.section.image_again	OK	-	-	section 0 map 40000003 size 41000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 4 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 44 .edata 0 .idata 162 .tls 0 .reloc 0
+1	q1440.images.p.pi_fixed.dll.section.no_execute	OK	-	-	section 0 map 40000003 size 41000 header_base base=file aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 4 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+2	q1440.images.p.pi_fixed.dll.section.no_execute	OK	-	-	section 0 map 40000003 size 41000 header_base base=file aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 4 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 50 .edata 0 .idata 162 .tls 0 .reloc 0
+3	q1440.images.p.pi_fixed.dll.section.no_execute	OK	-	-	section 0 map 40000003 size 41000 header_base base=file aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 4 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 44 .edata 0 .idata 162 .tls 0 .reloc 0
+1	q1440.images.p.pi_gaps.dll.bytes7..bss	OK	-	-	va A0000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 47
+2	q1440.images.p.pi_gaps.dll.bytes7..bss	OK	-	-	va A0000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 50
+3	q1440.images.p.pi_gaps.dll.bytes7..bss	OK	-	-	va A0000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 44
+1	q1440.images.p.pi_gaps.dll.ldr.parent	OK	-	-	0 switchback 1 tree 001 map 001
+2	q1440.images.p.pi_gaps.dll.ldr.parent	OK	-	-	0 switchback 1 tree 111 map 001
+3	q1440.images.p.pi_gaps.dll.ldr.parent	OK	-	-	0 switchback 1 tree 111 map 001
+1	q1440.images.p.pi_gaps.dll.section.image	OK	-	-	section 0 map 40000003 size F0000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 5 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+2	q1440.images.p.pi_gaps.dll.section.image	OK	-	-	section 0 map 40000003 size F0000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 5 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 50 .edata 0 .idata 162 .tls 0 .reloc 0
+3	q1440.images.p.pi_gaps.dll.section.image	OK	-	-	section 0 map 40000003 size F0000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 5 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 44 .edata 0 .idata 162 .tls 0 .reloc 0
+1	q1440.images.p.pi_gaps.dll.section.image_again	OK	-	-	section 0 map 40000003 size F0000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 5 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+2	q1440.images.p.pi_gaps.dll.section.image_again	OK	-	-	section 0 map 40000003 size F0000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 5 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 50 .edata 0 .idata 162 .tls 0 .reloc 0
+3	q1440.images.p.pi_gaps.dll.section.image_again	OK	-	-	section 0 map 40000003 size F0000 header_base base=file aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 5 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 44 .edata 0 .idata 162 .tls 0 .reloc 0
+1	q1440.images.p.pi_gaps.dll.section.no_execute	OK	-	-	section 0 map 40000003 size F0000 header_base base=file aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 5 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+2	q1440.images.p.pi_gaps.dll.section.no_execute	OK	-	-	section 0 map 40000003 size F0000 header_base base=file aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 5 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 50 .edata 0 .idata 162 .tls 0 .reloc 0
+3	q1440.images.p.pi_gaps.dll.section.no_execute	OK	-	-	section 0 map 40000003 size F0000 header_base base=file aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 5 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 44 .edata 0 .idata 162 .tls 0 .reloc 0
+1	q1440.images.p.pi_moved.dll.bytes7..bss	OK	-	-	va 3C000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 47
+2	q1440.images.p.pi_moved.dll.bytes7..bss	OK	-	-	va 3C000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 50
+3	q1440.images.p.pi_moved.dll.bytes7..bss	OK	-	-	va 3C000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 44
+1	q1440.images.p.pi_moved.dll.ldr.parent	OK	-	-	0 switchback 1 tree 001 map 001
+2	q1440.images.p.pi_moved.dll.ldr.parent	OK	-	-	0 switchback 1 tree 111 map 001
+3	q1440.images.p.pi_moved.dll.ldr.parent	OK	-	-	0 switchback 1 tree 111 map 001
+1	q1440.images.p.pi_moved.dll.section.image	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+2	q1440.images.p.pi_moved.dll.section.image	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 50 .edata 0 .idata 162 .tls 0 .reloc 0
+3	q1440.images.p.pi_moved.dll.section.image	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 44 .edata 0 .idata 162 .tls 0 .reloc 0
+1	q1440.images.p.pi_moved.dll.section.image_again	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+2	q1440.images.p.pi_moved.dll.section.image_again	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 50 .edata 0 .idata 162 .tls 0 .reloc 0
+3	q1440.images.p.pi_moved.dll.section.image_again	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 44 .edata 0 .idata 162 .tls 0 .reloc 0
+1	q1440.images.p.pi_moved.dll.section.no_execute	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 47 .edata 0 .idata 162 .tls 0 .reloc 0
+2	q1440.images.p.pi_moved.dll.section.no_execute	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 50 .edata 0 .idata 162 .tls 0 .reloc 0
+3	q1440.images.p.pi_moved.dll.section.no_execute	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 44 .edata 0 .idata 162 .tls 0 .reloc 0
+1	q1440.images.p.pi_slack.dll.bytes7..bss	OK	-	-	va 3C000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 46
+2	q1440.images.p.pi_slack.dll.bytes7..bss	OK	-	-	va 3C000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 50
+3	q1440.images.p.pi_slack.dll.bytes7..bss	OK	-	-	va 3C000 vs 170 raw 0 differ 0 runs 0 tail: zero 3728, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 44
+1	q1440.images.p.pi_slack.dll.section.image	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 46 .edata 0 .idata 162 .tls 0 .reloc 0
+2	q1440.images.p.pi_slack.dll.section.image	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 50 .edata 0 .idata 162 .tls 0 .reloc 0
+3	q1440.images.p.pi_slack.dll.section.image	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 44 .edata 0 .idata 162 .tls 0 .reloc 0
+1	q1440.images.p.pi_slack.dll.section.image_again	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 46 .edata 0 .idata 162 .tls 0 .reloc 0
+2	q1440.images.p.pi_slack.dll.section.image_again	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 50 .edata 0 .idata 162 .tls 0 .reloc 0
+3	q1440.images.p.pi_slack.dll.section.image_again	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 44 .edata 0 .idata 162 .tls 0 .reloc 0
+1	q1440.images.p.pi_slack.dll.section.no_execute	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 46 .edata 0 .idata 162 .tls 0 .reloc 0
+2	q1440.images.p.pi_slack.dll.section.no_execute	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 50 .edata 0 .idata 162 .tls 0 .reloc 0
+3	q1440.images.p.pi_slack.dll.section.no_execute	OK	-	-	section 0 map 40000003 size 41000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 .data 6 .rdata 0 .eh_fram 0 .pdata 0 .xdata 0 .bss 44 .edata 0 .idata 162 .tls 0 .reloc 0
+1	q1440.images.p.user32.bytes4..data	OK	-	-	va CF000 vs 2198 raw 1000 {CF138+D -} {CF158+6 -} {CF198+6 -} {CF1D8+6 -} {CF219+5 -} {CF258+6 -} differ 385 runs 25 tail: zero 3688, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 477
+2	q1440.images.p.user32.bytes4..data	OK	-	-	va CF000 vs 2198 raw 1000 {CF138+D -} {CF158+6 -} {CF198+6 -} {CF1D8+6 -} {CF219+5 -} {CF258+6 -} differ 383 runs 25 tail: zero 3688, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 476
+3	q1440.images.p.user32.bytes4..data	OK	-	-	va CF000 vs 2198 raw 1000 {CF138+D -} {CF158+6 -} {CF198+6 -} {CF1D8+6 -} {CF219+5 -} {CF258+6 -} differ 383 runs 25 tail: zero 3688, the file's non-zero bytes 0, cleared 0, other 0; beyond raw non-zero 476
+1	q1440.images.p.user32.class1	OK	-	-	st 0 [prot1 count0 shared0 node0: 5] [prot4 count0 shared0 node0: 2] [prot1 count5 shared1 node0: 6] [prot1 count7 shared1 node0: 32] [prot3 count7 shared1 node0: 28]
+2	q1440.images.p.user32.class1	OK	-	-	st 0 [prot1 count0 shared0 node0: 5] [prot4 count0 shared0 node0: 2] [prot1 count7 shared1 node0: 27] [prot3 count7 shared1 node0: 28]
+3	q1440.images.p.user32.class1	OK	-	-	st 0 [prot1 count0 shared0 node0: 5] [prot4 count0 shared0 node0: 2] [prot1 count7 shared1 node0: 27] [prot3 count7 shared1 node0: 28]
+1	q1440.images.p.user32.ldr.flags	OK	-	-	2CAAEC count 6 tls 0 reason 0 stamp header checksum header original base signing 0 refcount 2 depflags 0 pathopt 0 hotpatch 0
+2	q1440.images.p.user32.ldr.flags	OK	-	-	2CA2EC count 6 tls 0 reason 0 stamp header checksum header original base signing 0 refcount 2 depflags 0 pathopt 0 hotpatch 0
+3	q1440.images.p.user32.ldr.flags	OK	-	-	2CA2EC count 6 tls 0 reason 0 stamp header checksum header original base signing 0 refcount 2 depflags 0 pathopt 0 hotpatch 0
+1	q1440.images.p.user32.section.image	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 862 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+2	q1440.images.p.user32.section.image	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 859 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+3	q1440.images.p.user32.section.image	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 859 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+1	q1440.images.p.user32.section.image_again	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 862 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+2	q1440.images.p.user32.section.image_again	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 859 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+3	q1440.images.p.user32.section.image_again	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 859 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+1	q1440.images.p.user32.section.known	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 862 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+2	q1440.images.p.user32.section.known	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 859 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+3	q1440.images.p.user32.section.known	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 80 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 859 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+1	q1440.images.p.user32.section.no_execute	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 862 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+2	q1440.images.p.user32.section.no_execute	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 859 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+3	q1440.images.p.user32.section.no_execute	OK	-	-	section 0 map 40000003 size 1C5000 header_base base aprot 2 type 1000000 differ from the module: hdr 0 .text 0 fothk 0 .rdata 6559 .data 859 .pdata 0 .didat 0 .rsrc 0 .reloc 0
+1	q1440.place.address0	OK	0	0	7FF7BC630000
+2	q1440.place.address0	OK	0	0	7FF6D14A0000
+3	q1440.place.address0	OK	0	0	7FF634060000
+1	q1440.place.address1	OK	0	0	7FF7BC630000
+2	q1440.place.address1	OK	0	0	7FF6D14A0000
+3	q1440.place.address1	OK	0	0	7FF634060000
+1	q1440.place.address2	OK	0	0	7FF6281A0000
+2	q1440.place.address2	OK	0	0	7FF697F80000
+3	q1440.place.address2	OK	0	0	7FF6563A0000
+1	q1440.place.address3	OK	0	0	7FF769EA0000
+2	q1440.place.address3	OK	0	0	7FF608730000
+3	q1440.place.address3	OK	0	0	7FF78AA50000
+1	q1440.place.address4	OK	0	0	7FF7B25A0000
+2	q1440.place.address4	OK	0	0	7FF78B5B0000
+3	q1440.place.address4	OK	0	0	7FF756300000
+1	q1440.place.address6	OK	0	0	7FF62B7B0000
+2	q1440.place.address6	OK	0	0	7FF76EF80000
+3	q1440.place.address6	OK	0	0	7FF7CF0E0000

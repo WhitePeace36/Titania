@@ -1,0 +1,675 @@
+#oracle v2 suite=q1440setup ptr=4 groups=6
+q1440.inis.old[].new[device=n.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[].new[device=n.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[].new[device=n.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[].new[device=n.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[].new[device=c.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[].new[device=c.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[].new[device=c.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[].new[device=c.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[].new[device=b.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[].new[device=b.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[].new[device=b.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[].new[device=b.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[].new[name=2].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=2|device=c.386|
+q1440.inis.old[].new[name=2].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[].new[name=2].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=2|device=c.386|
+q1440.inis.old[].new[name=2].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[].new[new=5].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[].new[new=5].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[].new[new=5].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[].new[new=5].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[].new[new].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[].new[new].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[].new[new].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[].new[new].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device=b.386].new[].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=b.386].new[].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=b.386].new[].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=b.386].new[].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=b.386].new[device=n.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|name=1|device=c.386|
+q1440.inis.old[device=b.386].new[device=n.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[device=b.386].new[device=n.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|name=1|device=c.386|
+q1440.inis.old[device=b.386].new[device=n.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[device=b.386].new[device=c.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|name=1|device=c.386|
+q1440.inis.old[device=b.386].new[device=c.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=b.386].new[device=c.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|name=1|device=c.386|
+q1440.inis.old[device=b.386].new[device=c.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=b.386].new[device=b.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=b.386].new[device=b.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=b.386].new[device=b.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=b.386].new[device=b.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=b.386].new[name=2].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=2|device=c.386|
+q1440.inis.old[device=b.386].new[name=2].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[device=b.386].new[name=2].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=2|device=c.386|
+q1440.inis.old[device=b.386].new[name=2].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[device=b.386].new[new=5].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device=b.386].new[new=5].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device=b.386].new[new=5].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device=b.386].new[new=5].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device=b.386].new[new].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device=b.386].new[new].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device=b.386].new[new].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device=b.386].new[new].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device=*].new[].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=*].new[].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=*].new[].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=*].new[].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=*].new[device=n.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|name=1|device=c.386|
+q1440.inis.old[device=*].new[device=n.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[device=*].new[device=n.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|name=1|device=c.386|
+q1440.inis.old[device=*].new[device=n.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[device=*].new[device=c.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|name=1|device=c.386|
+q1440.inis.old[device=*].new[device=c.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=*].new[device=c.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|name=1|device=c.386|
+q1440.inis.old[device=*].new[device=c.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=*].new[device=b.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=*].new[device=b.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=*].new[device=b.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=*].new[device=b.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=*].new[name=2].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=2|device=c.386|
+q1440.inis.old[device=*].new[name=2].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[device=*].new[name=2].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=2|device=c.386|
+q1440.inis.old[device=*].new[name=2].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[device=*].new[new=5].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device=*].new[new=5].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device=*].new[new=5].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device=*].new[new=5].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device=*].new[new].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device=*].new[new].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device=*].new[new].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device=*].new[new].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device].new[].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[device].new[].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[device].new[].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[device].new[].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[device].new[device=n.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[device].new[device=n.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[device].new[device=n.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[device].new[device=n.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[device].new[device=c.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[device].new[device=c.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[device].new[device=c.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[device].new[device=c.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[device].new[device=b.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[device].new[device=b.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[device].new[device=b.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[device].new[device=b.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[device].new[name=2].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=2|device=c.386|
+q1440.inis.old[device].new[name=2].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[device].new[name=2].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=2|device=c.386|
+q1440.inis.old[device].new[name=2].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[device].new[new=5].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device].new[new=5].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device].new[new=5].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device].new[new=5].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device].new[new].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device].new[new].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device].new[new].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device].new[new].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device=zz].new[].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=zz].new[].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=zz].new[].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=zz].new[].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=zz].new[device=n.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|name=1|device=c.386|
+q1440.inis.old[device=zz].new[device=n.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[device=zz].new[device=n.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|name=1|device=c.386|
+q1440.inis.old[device=zz].new[device=n.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[device=zz].new[device=c.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|name=1|device=c.386|
+q1440.inis.old[device=zz].new[device=c.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=zz].new[device=c.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|name=1|device=c.386|
+q1440.inis.old[device=zz].new[device=c.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=zz].new[device=b.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=zz].new[device=b.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=zz].new[device=b.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=zz].new[device=b.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[device=zz].new[name=2].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=2|device=c.386|
+q1440.inis.old[device=zz].new[name=2].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[device=zz].new[name=2].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=2|device=c.386|
+q1440.inis.old[device=zz].new[name=2].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[device=zz].new[new=5].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device=zz].new[new=5].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device=zz].new[new=5].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device=zz].new[new=5].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[device=zz].new[new].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device=zz].new[new].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device=zz].new[new].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[device=zz].new[new].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[name=1].new[].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=1].new[].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=1].new[].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=1].new[].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=1].new[device=n.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|device=b.386|device=c.386|
+q1440.inis.old[name=1].new[device=n.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|device=n.386|
+q1440.inis.old[name=1].new[device=n.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|device=b.386|device=c.386|
+q1440.inis.old[name=1].new[device=n.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|device=n.386|
+q1440.inis.old[name=1].new[device=c.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|device=b.386|device=c.386|
+q1440.inis.old[name=1].new[device=c.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=1].new[device=c.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|device=b.386|device=c.386|
+q1440.inis.old[name=1].new[device=c.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=1].new[device=b.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|device=b.386|device=c.386|
+q1440.inis.old[name=1].new[device=b.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=1].new[device=b.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|device=b.386|device=c.386|
+q1440.inis.old[name=1].new[device=b.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=1].new[name=2].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|name=2|
+q1440.inis.old[name=1].new[name=2].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|name=2|
+q1440.inis.old[name=1].new[name=2].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|name=2|
+q1440.inis.old[name=1].new[name=2].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|name=2|
+q1440.inis.old[name=1].new[new=5].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new=5|
+q1440.inis.old[name=1].new[new=5].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new=5|
+q1440.inis.old[name=1].new[new=5].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new=5|
+q1440.inis.old[name=1].new[new=5].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new=5|
+q1440.inis.old[name=1].new[new].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new|
+q1440.inis.old[name=1].new[new].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new|
+q1440.inis.old[name=1].new[new].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new|
+q1440.inis.old[name=1].new[new].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new|
+q1440.inis.old[name=zz].new[].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=zz].new[].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=zz].new[].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=zz].new[].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=zz].new[device=n.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|device=b.386|device=c.386|
+q1440.inis.old[name=zz].new[device=n.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|device=n.386|
+q1440.inis.old[name=zz].new[device=n.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|device=b.386|device=c.386|
+q1440.inis.old[name=zz].new[device=n.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|device=n.386|
+q1440.inis.old[name=zz].new[device=c.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|device=b.386|device=c.386|
+q1440.inis.old[name=zz].new[device=c.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=zz].new[device=c.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|device=b.386|device=c.386|
+q1440.inis.old[name=zz].new[device=c.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=zz].new[device=b.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|device=b.386|device=c.386|
+q1440.inis.old[name=zz].new[device=b.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=zz].new[device=b.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|device=b.386|device=c.386|
+q1440.inis.old[name=zz].new[device=b.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|
+q1440.inis.old[name=zz].new[name=2].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|name=2|
+q1440.inis.old[name=zz].new[name=2].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|name=2|
+q1440.inis.old[name=zz].new[name=2].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|name=2|
+q1440.inis.old[name=zz].new[name=2].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|name=2|
+q1440.inis.old[name=zz].new[new=5].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new=5|
+q1440.inis.old[name=zz].new[new=5].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new=5|
+q1440.inis.old[name=zz].new[new=5].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new=5|
+q1440.inis.old[name=zz].new[new=5].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new=5|
+q1440.inis.old[name=zz].new[new].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new|
+q1440.inis.old[name=zz].new[new].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new|
+q1440.inis.old[name=zz].new[new].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new|
+q1440.inis.old[name=zz].new[new].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|device=c.386|new|
+q1440.inis.old[name].new[].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[name].new[].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[name].new[].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[name].new[].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[name].new[device=n.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[name].new[device=n.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[name].new[device=n.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[name].new[device=n.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[name].new[device=c.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[name].new[device=c.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[name].new[device=c.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[name].new[device=c.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[name].new[device=b.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[name].new[device=b.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[name].new[device=b.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[name].new[device=b.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[name].new[name=2].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=2|device=c.386|
+q1440.inis.old[name].new[name=2].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[name].new[name=2].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=2|device=c.386|
+q1440.inis.old[name].new[name=2].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[name].new[new=5].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[name].new[new=5].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[name].new[new=5].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[name].new[new=5].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[name].new[new].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[name].new[new].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[name].new[new].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[name].new[new].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[none=1].new[].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[none=1].new[].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[none=1].new[].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[none=1].new[].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[none=1].new[device=n.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[none=1].new[device=n.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[none=1].new[device=n.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[none=1].new[device=n.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[none=1].new[device=c.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[none=1].new[device=c.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[none=1].new[device=c.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[none=1].new[device=c.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[none=1].new[device=b.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[none=1].new[device=b.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[none=1].new[device=b.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[none=1].new[device=b.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|
+q1440.inis.old[none=1].new[name=2].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=2|device=c.386|
+q1440.inis.old[none=1].new[name=2].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[none=1].new[name=2].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=2|device=c.386|
+q1440.inis.old[none=1].new[name=2].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[none=1].new[new=5].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[none=1].new[new=5].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[none=1].new[new=5].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[none=1].new[new=5].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[none=1].new[new].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[none=1].new[new].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[none=1].new[new].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[none=1].new[new].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=a.386|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[DEVICE=B.386].new[].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[device=n.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|name=1|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[device=n.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[DEVICE=B.386].new[device=n.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=n.386|name=1|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[device=n.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|device=n.386|
+q1440.inis.old[DEVICE=B.386].new[device=c.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|name=1|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[device=c.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[device=c.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=c.386|name=1|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[device=c.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[device=b.386].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[device=b.386].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[device=b.386].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[device=b.386].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[name=2].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=2|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[name=2].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[DEVICE=B.386].new[name=2].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=2|device=c.386|
+q1440.inis.old[DEVICE=B.386].new[name=2].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|name=2|
+q1440.inis.old[DEVICE=B.386].new[new=5].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[DEVICE=B.386].new[new=5].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[DEVICE=B.386].new[new=5].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[DEVICE=B.386].new[new=5].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new=5|
+q1440.inis.old[DEVICE=B.386].new[new].flags_0	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[DEVICE=B.386].new[new].flags_1	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[DEVICE=B.386].new[new].flags_2	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.old[DEVICE=B.386].new[new].flags_3	OK	1	0	; first|[other]|x=1||; end||[last]|y=2|[dev]|device=b.386|name=1|device=c.386|new|
+q1440.inis.special.file_missing	OK	1	0	AddReg_ran=1 [dev]|device=n.386|
+q1440.inis.special.section_missing	OK	1	0	AddReg_ran=1 ; first|[other]|x=1||[dev]|; remark|device=a.386||device=b.386|name=1| device = c.386|; end||[last]|y=2|[newsect]|device=n.386|
+q1440.inis.special.file_read_only	OK	0	5	AddReg_ran=0 ; first|[other]|x=1||[dev]|; remark|device=a.386||device=b.386|name=1| device = c.386|; end||[last]|y=2|
+q1440.inis.special.file_open_without_sharing	OK	0	32	AddReg_ran=0 ; first|[other]|x=1||[dev]|; remark|device=a.386||device=b.386|name=1| device = c.386|; end||[last]|y=2|
+q1440.inis.special.folder_missing	OK	0	3	AddReg_ran=0 ; first|[other]|x=1||[dev]|; remark|device=a.386||device=b.386|name=1| device = c.386|; end||[last]|y=2|
+q1440.inis.special.file_missing_only_an_old_entry	OK	1	0	AddReg_ran=1 [dev]|
+q1440.inis.end	INFO	-	-	starts=1
+q1440.fields.dirs.old[].new[C:\n].flags_0	OK	1	0	dirs=C:\a;C:\b C:\n
+q1440.fields.dirs.old[].new[C:\n].flags_1	OK	1	0	dirs=C:\a;C:\b C:\n
+q1440.fields.dirs.old[].new[C:\n].flags_2	OK	1	0	dirs=C:\a;C:\b, C:\n
+q1440.fields.dirs.old[].new[C:\n].flags_3	OK	1	0	dirs=C:\a;C:\b, C:\n
+q1440.fields.dirs.old[C:\b].new[].flags_0	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[C:\b].new[].flags_1	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[C:\b].new[].flags_2	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[C:\b].new[].flags_3	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[C:\b].new[C:\n].flags_0	OK	1	0	dirs=C:\a;C:\b C:\n
+q1440.fields.dirs.old[C:\b].new[C:\n].flags_1	OK	1	0	dirs=C:\a;C:\b C:\n
+q1440.fields.dirs.old[C:\b].new[C:\n].flags_2	OK	1	0	dirs=C:\a;C:\b, C:\n
+q1440.fields.dirs.old[C:\b].new[C:\n].flags_3	OK	1	0	dirs=C:\a;C:\b, C:\n
+q1440.fields.dirs.old[C:\a].new[].flags_0	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[C:\a].new[].flags_1	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[C:\a].new[].flags_2	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[C:\a].new[].flags_3	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[C:\a].new[C:\n].flags_0	OK	1	0	dirs=C:\a;C:\b C:\n
+q1440.fields.dirs.old[C:\a].new[C:\n].flags_1	OK	1	0	dirs=C:\a;C:\b C:\n
+q1440.fields.dirs.old[C:\a].new[C:\n].flags_2	OK	1	0	dirs=C:\a;C:\b, C:\n
+q1440.fields.dirs.old[C:\a].new[C:\n].flags_3	OK	1	0	dirs=C:\a;C:\b, C:\n
+q1440.fields.dirs.old[c:\B].new[].flags_0	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[c:\B].new[].flags_1	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[c:\B].new[].flags_2	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[c:\B].new[].flags_3	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[c:\B].new[C:\n].flags_0	OK	1	0	dirs=C:\a;C:\b C:\n
+q1440.fields.dirs.old[c:\B].new[C:\n].flags_1	OK	1	0	dirs=C:\a;C:\b C:\n
+q1440.fields.dirs.old[c:\B].new[C:\n].flags_2	OK	1	0	dirs=C:\a;C:\b, C:\n
+q1440.fields.dirs.old[c:\B].new[C:\n].flags_3	OK	1	0	dirs=C:\a;C:\b, C:\n
+q1440.fields.dirs.old[zz].new[].flags_0	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[zz].new[].flags_1	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[zz].new[].flags_2	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[zz].new[].flags_3	OK	1	0	dirs=C:\a;C:\b
+q1440.fields.dirs.old[zz].new[C:\n].flags_0	OK	1	0	dirs=C:\a;C:\b C:\n
+q1440.fields.dirs.old[zz].new[C:\n].flags_1	OK	1	0	dirs=C:\a;C:\b C:\n
+q1440.fields.dirs.old[zz].new[C:\n].flags_2	OK	1	0	dirs=C:\a;C:\b, C:\n
+q1440.fields.dirs.old[zz].new[C:\n].flags_3	OK	1	0	dirs=C:\a;C:\b, C:\n
+q1440.fields.space.old[].new[C:\n].flags_0	OK	1	0	space=C:\a ;C:\b C:\n
+q1440.fields.space.old[].new[C:\n].flags_1	OK	1	0	space=C:\a ;C:\b C:\n
+q1440.fields.space.old[].new[C:\n].flags_2	OK	1	0	space=C:\a ;C:\b, C:\n
+q1440.fields.space.old[].new[C:\n].flags_3	OK	1	0	space=C:\a ;C:\b, C:\n
+q1440.fields.space.old[C:\b].new[].flags_0	OK	1	0	space=C:\a ;C:\b
+q1440.fields.space.old[C:\b].new[].flags_1	OK	1	0	space=C:\a ;C:\b
+q1440.fields.space.old[C:\b].new[].flags_2	OK	1	0	space=C:\a ;C:\b
+q1440.fields.space.old[C:\b].new[].flags_3	OK	1	0	space=C:\a ;C:\b
+q1440.fields.space.old[C:\b].new[C:\n].flags_0	OK	1	0	space=C:\a ;C:\b C:\n
+q1440.fields.space.old[C:\b].new[C:\n].flags_1	OK	1	0	space=C:\a ;C:\b C:\n
+q1440.fields.space.old[C:\b].new[C:\n].flags_2	OK	1	0	space=C:\a ;C:\b, C:\n
+q1440.fields.space.old[C:\b].new[C:\n].flags_3	OK	1	0	space=C:\a ;C:\b, C:\n
+q1440.fields.space.old[C:\a].new[].flags_0	OK	1	0	space=;C:\b
+q1440.fields.space.old[C:\a].new[].flags_1	OK	1	0	space=;C:\b
+q1440.fields.space.old[C:\a].new[].flags_2	OK	1	0	space=;C:\b
+q1440.fields.space.old[C:\a].new[].flags_3	OK	1	0	space=;C:\b
+q1440.fields.space.old[C:\a].new[C:\n].flags_0	OK	1	0	space=;C:\b C:\n
+q1440.fields.space.old[C:\a].new[C:\n].flags_1	OK	1	0	space=;C:\b C:\n
+q1440.fields.space.old[C:\a].new[C:\n].flags_2	OK	1	0	space=;C:\b, C:\n
+q1440.fields.space.old[C:\a].new[C:\n].flags_3	OK	1	0	space=;C:\b, C:\n
+q1440.fields.space.old[c:\B].new[].flags_0	OK	1	0	space=C:\a ;C:\b
+q1440.fields.space.old[c:\B].new[].flags_1	OK	1	0	space=C:\a ;C:\b
+q1440.fields.space.old[c:\B].new[].flags_2	OK	1	0	space=C:\a ;C:\b
+q1440.fields.space.old[c:\B].new[].flags_3	OK	1	0	space=C:\a ;C:\b
+q1440.fields.space.old[c:\B].new[C:\n].flags_0	OK	1	0	space=C:\a ;C:\b C:\n
+q1440.fields.space.old[c:\B].new[C:\n].flags_1	OK	1	0	space=C:\a ;C:\b C:\n
+q1440.fields.space.old[c:\B].new[C:\n].flags_2	OK	1	0	space=C:\a ;C:\b, C:\n
+q1440.fields.space.old[c:\B].new[C:\n].flags_3	OK	1	0	space=C:\a ;C:\b, C:\n
+q1440.fields.space.old[zz].new[].flags_0	OK	1	0	space=C:\a ;C:\b
+q1440.fields.space.old[zz].new[].flags_1	OK	1	0	space=C:\a ;C:\b
+q1440.fields.space.old[zz].new[].flags_2	OK	1	0	space=C:\a ;C:\b
+q1440.fields.space.old[zz].new[].flags_3	OK	1	0	space=C:\a ;C:\b
+q1440.fields.space.old[zz].new[C:\n].flags_0	OK	1	0	space=C:\a ;C:\b C:\n
+q1440.fields.space.old[zz].new[C:\n].flags_1	OK	1	0	space=C:\a ;C:\b C:\n
+q1440.fields.space.old[zz].new[C:\n].flags_2	OK	1	0	space=C:\a ;C:\b, C:\n
+q1440.fields.space.old[zz].new[C:\n].flags_3	OK	1	0	space=C:\a ;C:\b, C:\n
+q1440.fields.words.old[].new[C:\n].flags_0	OK	1	0	words=C:\a C:\b x C:\n
+q1440.fields.words.old[].new[C:\n].flags_1	OK	1	0	words=C:\a C:\b x C:\n
+q1440.fields.words.old[].new[C:\n].flags_2	OK	1	0	words=C:\a C:\b x, C:\n
+q1440.fields.words.old[].new[C:\n].flags_3	OK	1	0	words=C:\a C:\b x, C:\n
+q1440.fields.words.old[C:\b].new[].flags_0	OK	1	0	words=C:\a x
+q1440.fields.words.old[C:\b].new[].flags_1	OK	1	0	words=C:\a x
+q1440.fields.words.old[C:\b].new[].flags_2	OK	1	0	words=C:\a x
+q1440.fields.words.old[C:\b].new[].flags_3	OK	1	0	words=C:\a x
+q1440.fields.words.old[C:\b].new[C:\n].flags_0	OK	1	0	words=C:\a x C:\n
+q1440.fields.words.old[C:\b].new[C:\n].flags_1	OK	1	0	words=C:\a x C:\n
+q1440.fields.words.old[C:\b].new[C:\n].flags_2	OK	1	0	words=C:\a x, C:\n
+q1440.fields.words.old[C:\b].new[C:\n].flags_3	OK	1	0	words=C:\a x, C:\n
+q1440.fields.words.old[C:\a].new[].flags_0	OK	1	0	words=C:\b x
+q1440.fields.words.old[C:\a].new[].flags_1	OK	1	0	words=C:\b x
+q1440.fields.words.old[C:\a].new[].flags_2	OK	1	0	words=C:\b x
+q1440.fields.words.old[C:\a].new[].flags_3	OK	1	0	words=C:\b x
+q1440.fields.words.old[C:\a].new[C:\n].flags_0	OK	1	0	words=C:\b x C:\n
+q1440.fields.words.old[C:\a].new[C:\n].flags_1	OK	1	0	words=C:\b x C:\n
+q1440.fields.words.old[C:\a].new[C:\n].flags_2	OK	1	0	words=C:\b x, C:\n
+q1440.fields.words.old[C:\a].new[C:\n].flags_3	OK	1	0	words=C:\b x, C:\n
+q1440.fields.words.old[c:\B].new[].flags_0	OK	1	0	words=C:\a x
+q1440.fields.words.old[c:\B].new[].flags_1	OK	1	0	words=C:\a x
+q1440.fields.words.old[c:\B].new[].flags_2	OK	1	0	words=C:\a x
+q1440.fields.words.old[c:\B].new[].flags_3	OK	1	0	words=C:\a x
+q1440.fields.words.old[c:\B].new[C:\n].flags_0	OK	1	0	words=C:\a x C:\n
+q1440.fields.words.old[c:\B].new[C:\n].flags_1	OK	1	0	words=C:\a x C:\n
+q1440.fields.words.old[c:\B].new[C:\n].flags_2	OK	1	0	words=C:\a x, C:\n
+q1440.fields.words.old[c:\B].new[C:\n].flags_3	OK	1	0	words=C:\a x, C:\n
+q1440.fields.words.old[zz].new[].flags_0	OK	1	0	words=C:\a C:\b x
+q1440.fields.words.old[zz].new[].flags_1	OK	1	0	words=C:\a C:\b x
+q1440.fields.words.old[zz].new[].flags_2	OK	1	0	words=C:\a C:\b x
+q1440.fields.words.old[zz].new[].flags_3	OK	1	0	words=C:\a C:\b x
+q1440.fields.words.old[zz].new[C:\n].flags_0	OK	1	0	words=C:\a C:\b x C:\n
+q1440.fields.words.old[zz].new[C:\n].flags_1	OK	1	0	words=C:\a C:\b x C:\n
+q1440.fields.words.old[zz].new[C:\n].flags_2	OK	1	0	words=C:\a C:\b x, C:\n
+q1440.fields.words.old[zz].new[C:\n].flags_3	OK	1	0	words=C:\a C:\b x, C:\n
+q1440.fields.comma.old[].new[C:\n].flags_0	OK	1	0	comma=C:\a,C:\b C:\n
+q1440.fields.comma.old[].new[C:\n].flags_1	OK	1	0	comma=C:\a,C:\b C:\n
+q1440.fields.comma.old[].new[C:\n].flags_2	OK	1	0	comma=C:\a,C:\b, C:\n
+q1440.fields.comma.old[].new[C:\n].flags_3	OK	1	0	comma=C:\a,C:\b, C:\n
+q1440.fields.comma.old[C:\b].new[].flags_0	OK	1	0	comma=C:\a
+q1440.fields.comma.old[C:\b].new[].flags_1	OK	1	0	comma=C:\a
+q1440.fields.comma.old[C:\b].new[].flags_2	OK	1	0	comma=C:\a
+q1440.fields.comma.old[C:\b].new[].flags_3	OK	1	0	comma=C:\a
+q1440.fields.comma.old[C:\b].new[C:\n].flags_0	OK	1	0	comma=C:\a C:\n
+q1440.fields.comma.old[C:\b].new[C:\n].flags_1	OK	1	0	comma=C:\a C:\n
+q1440.fields.comma.old[C:\b].new[C:\n].flags_2	OK	1	0	comma=C:\a, C:\n
+q1440.fields.comma.old[C:\b].new[C:\n].flags_3	OK	1	0	comma=C:\a, C:\n
+q1440.fields.comma.old[C:\a].new[].flags_0	OK	1	0	comma=C:\b
+q1440.fields.comma.old[C:\a].new[].flags_1	OK	1	0	comma=C:\b
+q1440.fields.comma.old[C:\a].new[].flags_2	OK	1	0	comma=C:\b
+q1440.fields.comma.old[C:\a].new[].flags_3	OK	1	0	comma=C:\b
+q1440.fields.comma.old[C:\a].new[C:\n].flags_0	OK	1	0	comma=C:\b C:\n
+q1440.fields.comma.old[C:\a].new[C:\n].flags_1	OK	1	0	comma=C:\b C:\n
+q1440.fields.comma.old[C:\a].new[C:\n].flags_2	OK	1	0	comma=C:\b, C:\n
+q1440.fields.comma.old[C:\a].new[C:\n].flags_3	OK	1	0	comma=C:\b, C:\n
+q1440.fields.comma.old[c:\B].new[].flags_0	OK	1	0	comma=C:\a
+q1440.fields.comma.old[c:\B].new[].flags_1	OK	1	0	comma=C:\a
+q1440.fields.comma.old[c:\B].new[].flags_2	OK	1	0	comma=C:\a
+q1440.fields.comma.old[c:\B].new[].flags_3	OK	1	0	comma=C:\a
+q1440.fields.comma.old[c:\B].new[C:\n].flags_0	OK	1	0	comma=C:\a C:\n
+q1440.fields.comma.old[c:\B].new[C:\n].flags_1	OK	1	0	comma=C:\a C:\n
+q1440.fields.comma.old[c:\B].new[C:\n].flags_2	OK	1	0	comma=C:\a, C:\n
+q1440.fields.comma.old[c:\B].new[C:\n].flags_3	OK	1	0	comma=C:\a, C:\n
+q1440.fields.comma.old[zz].new[].flags_0	OK	1	0	comma=C:\a,C:\b
+q1440.fields.comma.old[zz].new[].flags_1	OK	1	0	comma=C:\a,C:\b
+q1440.fields.comma.old[zz].new[].flags_2	OK	1	0	comma=C:\a,C:\b
+q1440.fields.comma.old[zz].new[].flags_3	OK	1	0	comma=C:\a,C:\b
+q1440.fields.comma.old[zz].new[C:\n].flags_0	OK	1	0	comma=C:\a,C:\b C:\n
+q1440.fields.comma.old[zz].new[C:\n].flags_1	OK	1	0	comma=C:\a,C:\b C:\n
+q1440.fields.comma.old[zz].new[C:\n].flags_2	OK	1	0	comma=C:\a,C:\b, C:\n
+q1440.fields.comma.old[zz].new[C:\n].flags_3	OK	1	0	comma=C:\a,C:\b, C:\n
+q1440.fields.missing.old[].new[C:\n].flags_0	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing= C:\n|
+q1440.fields.missing.old[].new[C:\n].flags_1	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing= C:\n|
+q1440.fields.missing.old[].new[C:\n].flags_2	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=, C:\n|
+q1440.fields.missing.old[].new[C:\n].flags_3	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=, C:\n|
+q1440.fields.missing.old[C:\b].new[].flags_0	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[C:\b].new[].flags_1	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[C:\b].new[].flags_2	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[C:\b].new[].flags_3	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[C:\b].new[C:\n].flags_0	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing= C:\n|
+q1440.fields.missing.old[C:\b].new[C:\n].flags_1	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing= C:\n|
+q1440.fields.missing.old[C:\b].new[C:\n].flags_2	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=, C:\n|
+q1440.fields.missing.old[C:\b].new[C:\n].flags_3	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=, C:\n|
+q1440.fields.missing.old[C:\a].new[].flags_0	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[C:\a].new[].flags_1	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[C:\a].new[].flags_2	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[C:\a].new[].flags_3	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[C:\a].new[C:\n].flags_0	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing= C:\n|
+q1440.fields.missing.old[C:\a].new[C:\n].flags_1	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing= C:\n|
+q1440.fields.missing.old[C:\a].new[C:\n].flags_2	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=, C:\n|
+q1440.fields.missing.old[C:\a].new[C:\n].flags_3	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=, C:\n|
+q1440.fields.missing.old[c:\B].new[].flags_0	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[c:\B].new[].flags_1	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[c:\B].new[].flags_2	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[c:\B].new[].flags_3	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[c:\B].new[C:\n].flags_0	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing= C:\n|
+q1440.fields.missing.old[c:\B].new[C:\n].flags_1	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing= C:\n|
+q1440.fields.missing.old[c:\B].new[C:\n].flags_2	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=, C:\n|
+q1440.fields.missing.old[c:\B].new[C:\n].flags_3	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=, C:\n|
+q1440.fields.missing.old[zz].new[].flags_0	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[zz].new[].flags_1	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[zz].new[].flags_2	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[zz].new[].flags_3	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=|
+q1440.fields.missing.old[zz].new[C:\n].flags_0	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing= C:\n|
+q1440.fields.missing.old[zz].new[C:\n].flags_1	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing= C:\n|
+q1440.fields.missing.old[zz].new[C:\n].flags_2	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=, C:\n|
+q1440.fields.missing.old[zz].new[C:\n].flags_3	OK	1	0	[p]|dirs=C:\a;C:\b|space=C:\a ;C:\b|words=C:\a C:\b x|comma=C:\a,C:\b|end=1|missing=, C:\n|
+q1440.fields.end	INFO	-	-	starts=1
+q1440.reg.Ini2Reg.good.flags_0.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=val done(4)=01000000 (1)=2 second(1)=2 sub:(no key)
+q1440.reg.Ini2Reg.good.flags_1.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=val done(4)=01000000 (1)=2 second(1)=2 sub:(no key)
+q1440.reg.Ini2Reg.good.flags_2.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=val done(4)=01000000 (1)=2 second(1)=2 sub:(no key)
+q1440.reg.Ini2Reg.good.flags_3.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=val done(4)=01000000 (1)=2 second(1)=2 sub:(no key)
+q1440.reg.Ini2Reg.good.no_flags.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=val done(4)=01000000 (1)=2 second(1)=2 sub:(no key)
+q1440.reg.Ini2Reg.other_value_name.flags_0.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 num(1)=5 (1)=2 second(1)=2 sub:(no key)
+q1440.reg.Ini2Reg.new_subkey.flags_0.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 second(1)=2 (1)=2 sub: name(1)=val (1)=val
+q1440.reg.Ini2Reg.new_subkey.flags_2.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 second(1)=2 (1)=2 sub: name(1)=val (1)=val
+q1440.reg.Ini2Reg.no_ini_key.whole_section.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 second(1)=2 (1)=2 sub: (1)=
+q1440.reg.Ini2Reg.no_ini_key.whole_section.flags_1.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 second(1)=2 (1)=2 sub: (1)=
+q1440.reg.Ini2Reg.no_subkey.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 second(1)=2 (1)=2 sub:(no key)
+q1440.reg.Ini2Reg.quoted.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 quoted(1)=q (1)=2 second(1)=2 sub:(no key)
+q1440.reg.Ini2Reg.empty.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 empty(1)= second(1)=2 (1)=2 sub:(no key)
+q1440.reg.Ini2Reg.ini_key_missing.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 none(1)= second(1)=2 (1)=2 sub:(no key)
+q1440.reg.Ini2Reg.ini_section_missing.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)= done(4)=01000000 second(1)=2 (1)=2 sub:(no key)
+q1440.reg.Ini2Reg.ini_file_missing.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)= done(4)=01000000 second(1)=2 (1)=2 sub:(no key)
+q1440.reg.Ini2Reg.unknown_root.AddReg_line_second	OK	0	1010	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.Ini2Reg.no_root.AddReg_line_second	OK	0	1010	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.Ini2Reg.no_file.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)= done(4)=01000000 second(1)=2 (1)=2 sub:(no key)
+q1440.reg.Ini2Reg.no_section.AddReg_line_second	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)= done(4)=01000000 second(1)=2 (1)=2 sub:(no key)
+q1440.reg.Ini2Reg.good.flags_0.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=val done(4)=01000000 (1)=2 second(1)=2 sub:(no key)
+q1440.reg.Ini2Reg.good.flags_1.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=val done(4)=01000000 (1)=2 second(1)=2 sub:(no key)
+q1440.reg.Ini2Reg.good.flags_2.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=val done(4)=01000000 (1)=2 second(1)=2 sub:(no key)
+q1440.reg.Ini2Reg.good.flags_3.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=val done(4)=01000000 (1)=2 second(1)=2 sub:(no key)
+q1440.reg.Ini2Reg.good.no_flags.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=val done(4)=01000000 (1)=2 second(1)=2 sub:(no key)
+q1440.reg.Ini2Reg.other_value_name.flags_0.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 num(1)=5 (1)=2 second(1)=2 sub:(no key)
+q1440.reg.Ini2Reg.new_subkey.flags_0.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 second(1)=2 (1)=2 sub: name(1)=val (1)=val
+q1440.reg.Ini2Reg.new_subkey.flags_2.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 second(1)=2 (1)=2 sub: name(1)=val (1)=val
+q1440.reg.Ini2Reg.no_ini_key.whole_section.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 second(1)=2 (1)=2 sub: (1)=
+q1440.reg.Ini2Reg.no_ini_key.whole_section.flags_1.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 second(1)=2 (1)=2 sub: (1)=
+q1440.reg.Ini2Reg.no_subkey.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 second(1)=2 (1)=2 sub:(no key)
+q1440.reg.Ini2Reg.quoted.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 quoted(1)=q (1)=2 second(1)=2 sub:(no key)
+q1440.reg.Ini2Reg.empty.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 empty(1)= second(1)=2 (1)=2 sub:(no key)
+q1440.reg.Ini2Reg.ini_key_missing.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 none(1)= second(1)=2 (1)=2 sub:(no key)
+q1440.reg.Ini2Reg.ini_section_missing.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)= done(4)=01000000 second(1)=2 (1)=2 sub:(no key)
+q1440.reg.Ini2Reg.ini_file_missing.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)= done(4)=01000000 second(1)=2 (1)=2 sub:(no key)
+q1440.reg.Ini2Reg.unknown_root.AddReg_line_first	OK	0	1010	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.Ini2Reg.no_root.AddReg_line_first	OK	0	1010	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.Ini2Reg.no_file.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)= done(4)=01000000 second(1)=2 (1)=2 sub:(no key)
+q1440.reg.Ini2Reg.no_section.AddReg_line_first	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)= done(4)=01000000 second(1)=2 (1)=2 sub:(no key)
+q1440.reg.BitReg.clear.AddReg_line_second	OK	1	0	 bin(3)=0122b344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.set.AddReg_line_second	OK	1	0	 bin(3)=112eb344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.last_byte.AddReg_line_second	OK	1	0	 bin(3)=1122b3ff dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.index_behind_the_end.AddReg_line_second	OK	0	13	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.index_far_behind.AddReg_line_second	OK	0	13	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.mask_100.AddReg_line_second	OK	0	13	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.mask_102.AddReg_line_second	OK	0	13	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.mask_0.AddReg_line_second	OK	1	0	 bin(3)=1122b344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.flags_2.AddReg_line_second	OK	1	0	 bin(3)=1122b344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.flags_4000.AddReg_line_second	OK	1	0	 bin(3)=1122b344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.no_flags.AddReg_line_second	OK	1	0	 bin(3)=1022b344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.no_index.AddReg_line_second	OK	1	0	 bin(3)=1d22b344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.no_mask.AddReg_line_second	OK	1	0	 bin(3)=1122b344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.value_missing.AddReg_line_second	OK	0	2	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.value_REG_SZ.AddReg_line_second	OK	0	13	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.value_REG_DWORD.AddReg_line_second	OK	1	0	 bin(3)=1122b344 dw(4)=112e3344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.key_missing.AddReg_line_second	OK	0	2	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.unknown_root.AddReg_line_second	OK	0	1010	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.no_root.AddReg_line_second	OK	0	1010	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.no_value_name.AddReg_line_second	OK	0	2	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.HKR.AddReg_line_second	OK	1	0	 bin(3)=112eb344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.clear.AddReg_line_first	OK	1	0	 bin(3)=0122b344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.set.AddReg_line_first	OK	1	0	 bin(3)=112eb344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.last_byte.AddReg_line_first	OK	1	0	 bin(3)=1122b3ff dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.index_behind_the_end.AddReg_line_first	OK	0	13	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.index_far_behind.AddReg_line_first	OK	0	13	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.mask_100.AddReg_line_first	OK	0	13	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.mask_102.AddReg_line_first	OK	0	13	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.mask_0.AddReg_line_first	OK	1	0	 bin(3)=1122b344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.flags_2.AddReg_line_first	OK	1	0	 bin(3)=1122b344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.flags_4000.AddReg_line_first	OK	1	0	 bin(3)=1122b344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.no_flags.AddReg_line_first	OK	1	0	 bin(3)=1022b344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.no_index.AddReg_line_first	OK	1	0	 bin(3)=1d22b344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.no_mask.AddReg_line_first	OK	1	0	 bin(3)=1122b344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.value_missing.AddReg_line_first	OK	0	2	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.value_REG_SZ.AddReg_line_first	OK	0	13	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.value_REG_DWORD.AddReg_line_first	OK	1	0	 bin(3)=1122b344 dw(4)=112e3344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.key_missing.AddReg_line_first	OK	0	2	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.unknown_root.AddReg_line_first	OK	0	1010	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.no_root.AddReg_line_first	OK	0	1010	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.no_value_name.AddReg_line_first	OK	0	2	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.BitReg.HKR.AddReg_line_first	OK	1	0	 bin(3)=112eb344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.AddReg.unknown_root	OK	0	1010	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old sub:(no key)
+q1440.reg.AddReg.no_root	OK	0	1010	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old sub:(no key)
+q1440.reg.AddReg.bad_number	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old x(4)=00000000 second(1)=2 done(4)=01000000 sub:(no key)
+q1440.reg.AddReg.HKR	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old x(1)=1 second(1)=2 done(4)=01000000 sub:(no key)
+q1440.reg.section_that_is_missing.UpdateInis	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.section_that_is_missing.Ini2Reg	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.section_that_is_missing.BitReg	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.reg.end	INFO	-	-	starts=1
+q1440.verify.SetupVerifyInfFileW.good	OK	0	87	error=00000057
+q1440.verify.SetupOpenInfFileW.WIN4.good	OK	1	0	error=00000000 line=43690
+q1440.verify.SetupOpenInfFileW.OLDNT.good	OK	0	3758096640	error=E0000100 line=0
+q1440.verify.SetupOpenInfFileW.both.good	OK	1	0	error=00000000 line=43690
+q1440.verify.SetupVerifyInfFileW.later_line_[abc	OK	0	3758096385	error=E0000001
+q1440.verify.SetupOpenInfFileW.WIN4.later_line_[abc	OK	0	3758096385	error=E0000001 line=3
+q1440.verify.SetupOpenInfFileW.OLDNT.later_line_[abc	OK	0	3758096640	error=E0000100 line=0
+q1440.verify.SetupOpenInfFileW.both.later_line_[abc	OK	0	3758096385	error=E0000001 line=3
+q1440.verify.SetupVerifyInfFileW.no_Version	OK	0	3758096640	error=E0000100
+q1440.verify.SetupOpenInfFileW.WIN4.no_Version	OK	0	3758096640	error=E0000100 line=0
+q1440.verify.SetupOpenInfFileW.OLDNT.no_Version	OK	1	0	error=00000000 line=43690
+q1440.verify.SetupOpenInfFileW.both.no_Version	OK	1	0	error=00000000 line=43690
+q1440.verify.SetupVerifyInfFileW.Signature_wrong	OK	0	3758096640	error=E0000100
+q1440.verify.SetupOpenInfFileW.WIN4.Signature_wrong	OK	0	3758096640	error=E0000100 line=0
+q1440.verify.SetupOpenInfFileW.OLDNT.Signature_wrong	OK	1	0	error=00000000 line=43690
+q1440.verify.SetupOpenInfFileW.both.Signature_wrong	OK	1	0	error=00000000 line=43690
+q1440.verify.SetupVerifyInfFileW.Signature_Chicago	OK	0	87	error=00000057
+q1440.verify.SetupOpenInfFileW.WIN4.Signature_Chicago	OK	1	0	error=00000000 line=43690
+q1440.verify.SetupOpenInfFileW.OLDNT.Signature_Chicago	OK	0	3758096640	error=E0000100 line=0
+q1440.verify.SetupOpenInfFileW.both.Signature_Chicago	OK	1	0	error=00000000 line=43690
+q1440.verify.SetupVerifyInfFileW.no_Signature	OK	0	3758096640	error=E0000100
+q1440.verify.SetupOpenInfFileW.WIN4.no_Signature	OK	0	3758096640	error=E0000100 line=0
+q1440.verify.SetupOpenInfFileW.OLDNT.no_Signature	OK	1	0	error=00000000 line=43690
+q1440.verify.SetupOpenInfFileW.both.no_Signature	OK	1	0	error=00000000 line=43690
+q1440.verify.SetupVerifyInfFileW.empty_file	OK	0	3758096387	error=E0000003
+q1440.verify.SetupOpenInfFileW.WIN4.empty_file	OK	0	3758096387	error=E0000003 line=0
+q1440.verify.SetupOpenInfFileW.OLDNT.empty_file	OK	0	3758096387	error=E0000003 line=0
+q1440.verify.SetupOpenInfFileW.both.empty_file	OK	0	3758096387	error=E0000003 line=0
+q1440.verify.SetupVerifyInfFileW.text_before_the_first_section	OK	0	3758096384	error=E0000000
+q1440.verify.SetupOpenInfFileW.WIN4.text_before_the_first_section	OK	0	3758096384	error=E0000000 line=1
+q1440.verify.SetupOpenInfFileW.OLDNT.text_before_the_first_section	OK	0	3758096640	error=E0000100 line=0
+q1440.verify.SetupOpenInfFileW.both.text_before_the_first_section	OK	0	3758096384	error=E0000000 line=1
+q1440.verify.SetupVerifyInfFileW.quote_without_end	OK	0	87	error=00000057
+q1440.verify.SetupOpenInfFileW.WIN4.quote_without_end	OK	1	0	error=00000000 line=43690
+q1440.verify.SetupOpenInfFileW.OLDNT.quote_without_end	OK	0	3758096640	error=E0000100 line=0
+q1440.verify.SetupOpenInfFileW.both.quote_without_end	OK	1	0	error=00000000 line=43690
+q1440.verify.SetupVerifyInfFileW.NUL_name	OK	0	87	error=00000057
+q1440.verify.SetupOpenInfFileW.WIN4.NUL_name	OK	1	0	error=00000000 line=43690
+q1440.verify.SetupOpenInfFileW.OLDNT.NUL_name	OK	0	3758096640	error=E0000100 line=0
+q1440.verify.SetupOpenInfFileW.both.NUL_name	OK	1	0	error=00000000 line=43690
+q1440.verify.end	INFO	-	-	starts=1
+q1440.profile.Name=Q1440A.CmdLine	OK	1	0	there: COMMON_PROGRAMS:Q1440A.lnk
+q1440.profile.Name=Q1440A.SubDir_and_CmdLine	OK	1	0	there: COMMON_PROGRAMS:Q1440G\Q1440A.lnk COMMON_PROGRAMS:Q1440G
+q1440.profile.Name=Q1440A.no_CmdLine	OK	0	13	there: nothing
+q1440.profile.Name=Q1440A.CmdLine_missing_file	OK	1	0	there: COMMON_PROGRAMS:Q1440A.lnk
+q1440.profile.Name=Q1440A.CmdLine_unknown_dirid	OK	1	0	there: COMMON_PROGRAMS:Q1440A.lnk
+q1440.profile.Name=Q1440A,1.CmdLine	OK	1	0	there: PROGRAMS:Q1440A.lnk
+q1440.profile.Name=Q1440A,1.SubDir_and_CmdLine	OK	1	0	there: PROGRAMS:Q1440G\Q1440A.lnk PROGRAMS:Q1440G
+q1440.profile.Name=Q1440A,1.no_CmdLine	OK	0	13	there: nothing
+q1440.profile.Name=Q1440A,1.CmdLine_missing_file	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,1.CmdLine_unknown_dirid	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,4.CmdLine	OK	1	0	there: COMMON_PROGRAMS:Q1440A
+q1440.profile.Name=Q1440A,4.SubDir_and_CmdLine	OK	1	0	there: COMMON_PROGRAMS:Q1440A
+q1440.profile.Name=Q1440A,4.no_CmdLine	OK	1	0	there: COMMON_PROGRAMS:Q1440A
+q1440.profile.Name=Q1440A,4.CmdLine_missing_file	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,4.CmdLine_unknown_dirid	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,5.CmdLine	OK	1	0	there: PROGRAMS:Q1440A
+q1440.profile.Name=Q1440A,5.SubDir_and_CmdLine	OK	1	0	there: PROGRAMS:Q1440A
+q1440.profile.Name=Q1440A,5.no_CmdLine	OK	1	0	there: PROGRAMS:Q1440A
+q1440.profile.Name=Q1440A,5.CmdLine_missing_file	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,5.CmdLine_unknown_dirid	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,8.CmdLine	OK	0	3758096642	there: nothing
+q1440.profile.Name=Q1440A,8.SubDir_and_CmdLine	OK	0	3758096642	there: nothing
+q1440.profile.Name=Q1440A,8.no_CmdLine	OK	0	13	there: nothing
+q1440.profile.Name=Q1440A,8.CmdLine_missing_file	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,8.CmdLine_unknown_dirid	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,8,0.CmdLine	OK	0	3758096642	there: nothing
+q1440.profile.Name=Q1440A,8,0.SubDir_and_CmdLine	OK	0	3758096642	there: nothing
+q1440.profile.Name=Q1440A,8,0.no_CmdLine	OK	0	13	there: nothing
+q1440.profile.Name=Q1440A,8,0.CmdLine_missing_file	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,8,0.CmdLine_unknown_dirid	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,8,25.CmdLine	OK	1	0	there: COMMON_DESKTOP:Q1440A.lnk
+q1440.profile.Name=Q1440A,8,25.SubDir_and_CmdLine	OK	1	0	there: COMMON_DESKTOP:Q1440G\Q1440A.lnk COMMON_DESKTOP:Q1440G
+q1440.profile.Name=Q1440A,8,25.no_CmdLine	OK	0	13	there: nothing
+q1440.profile.Name=Q1440A,8,25.CmdLine_missing_file	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,8,25.CmdLine_unknown_dirid	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,9,0.CmdLine	OK	0	3758096642	there: nothing
+q1440.profile.Name=Q1440A,9,0.SubDir_and_CmdLine	OK	0	3758096642	there: nothing
+q1440.profile.Name=Q1440A,9,0.no_CmdLine	OK	0	13	there: nothing
+q1440.profile.Name=Q1440A,9,0.CmdLine_missing_file	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,9,0.CmdLine_unknown_dirid	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,2.CmdLine	OK	1	0	there: nothing
+q1440.profile.Name=Q1440A,2.SubDir_and_CmdLine	OK	1	0	there: nothing
+q1440.profile.Name=Q1440A,2.no_CmdLine	OK	1	0	there: nothing
+q1440.profile.Name=Q1440A,2.CmdLine_missing_file	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,2.CmdLine_unknown_dirid	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,6.CmdLine	OK	1	0	there: nothing
+q1440.profile.Name=Q1440A,6.SubDir_and_CmdLine	OK	1	0	there: nothing
+q1440.profile.Name=Q1440A,6.no_CmdLine	OK	1	0	there: nothing
+q1440.profile.Name=Q1440A,6.CmdLine_missing_file	SKIP:not_asked	-	-	-
+q1440.profile.Name=Q1440A,6.CmdLine_unknown_dirid	SKIP:not_asked	-	-	-
+q1440.profile.Name="Q1440A\B".CmdLine	OK	0	3	there: nothing
+q1440.profile.Name="Q1440A\B".SubDir_and_CmdLine	OK	0	3	there: COMMON_PROGRAMS:Q1440G
+q1440.profile.Name="Q1440A\B".no_CmdLine	OK	0	13	there: nothing
+q1440.profile.Name="Q1440A\B".CmdLine_missing_file	SKIP:not_asked	-	-	-
+q1440.profile.Name="Q1440A\B".CmdLine_unknown_dirid	SKIP:not_asked	-	-	-
+q1440.profile.Name="Q1440A\B",4.CmdLine	OK	1	0	there: COMMON_PROGRAMS:Q1440A COMMON_PROGRAMS:Q1440A\B
+q1440.profile.Name="Q1440A\B",4.SubDir_and_CmdLine	OK	1	0	there: COMMON_PROGRAMS:Q1440A COMMON_PROGRAMS:Q1440A\B
+q1440.profile.Name="Q1440A\B",4.no_CmdLine	OK	1	0	there: COMMON_PROGRAMS:Q1440A COMMON_PROGRAMS:Q1440A\B
+q1440.profile.Name="Q1440A\B",4.CmdLine_missing_file	SKIP:not_asked	-	-	-
+q1440.profile.Name="Q1440A\B",4.CmdLine_unknown_dirid	SKIP:not_asked	-	-	-
+q1440.profile.Name="Q1440A\B",1.CmdLine	OK	0	3	there: nothing
+q1440.profile.Name="Q1440A\B",1.SubDir_and_CmdLine	OK	0	3	there: PROGRAMS:Q1440G
+q1440.profile.Name="Q1440A\B",1.no_CmdLine	OK	0	13	there: nothing
+q1440.profile.Name="Q1440A\B",1.CmdLine_missing_file	SKIP:not_asked	-	-	-
+q1440.profile.Name="Q1440A\B",1.CmdLine_unknown_dirid	SKIP:not_asked	-	-	-
+q1440.profile.Name="..\Q1440A".CmdLine	OK	1	0	there: COMMON_STARTMENU:Q1440A.lnk
+q1440.profile.Name="..\Q1440A".SubDir_and_CmdLine	OK	1	0	there: COMMON_PROGRAMS:Q1440A.lnk COMMON_PROGRAMS:Q1440G
+q1440.profile.Name="..\Q1440A".no_CmdLine	OK	0	13	there: nothing
+q1440.profile.Name="..\Q1440A".CmdLine_missing_file	SKIP:not_asked	-	-	-
+q1440.profile.Name="..\Q1440A".CmdLine_unknown_dirid	SKIP:not_asked	-	-	-
+q1440.profile.Name="Q1440A.lnk".CmdLine	OK	1	0	there: nothing
+q1440.profile.Name="Q1440A.lnk".SubDir_and_CmdLine	OK	1	0	there: COMMON_PROGRAMS:Q1440G
+q1440.profile.Name="Q1440A.lnk".no_CmdLine	OK	0	13	there: COMMON_PROGRAMS:Q1440G
+q1440.profile.Name="Q1440A.lnk".CmdLine_missing_file	SKIP:not_asked	-	-	-
+q1440.profile.Name="Q1440A.lnk".CmdLine_unknown_dirid	SKIP:not_asked	-	-	-
+q1440.profile.end	INFO	-	-	starts=1
+q1440.copyinf.CopyINF.dot_dot_backslash_missing.inf	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.copyinf.CopyINF.missing.inf_and_AddReg	OK	1	0	 bin(3)=11223344 dw(4)=11223344 sz(1)=abc name(1)=old done(4)=01000000 sub:(no key)
+q1440.copyinf.end	INFO	-	-	starts=1

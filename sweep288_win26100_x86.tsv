@@ -1,0 +1,120 @@
+set 2 by pointer	0/87, now 2
+routing=2.V.over the focus	from_point=F sent=1 focus_kept=1 F:nch F:020A(-120)at150,150
+routing=2.V.list beside the focus	from_point=L sent=1 focus_kept=1 L:nch L:020A(-120)at210,110
+routing=2.V.item -> DefWindowProc	from_point=I sent=1 focus_kept=1 I:nch I:020A(-120)at260,160 L:020A(-120)at260,160
+routing=2.V.inner list under group box	from_point=N sent=1 focus_kept=1 G:nch N:nch N:020A(-120)at120,220
+routing=2.V.group box alone	from_point=top sent=1 focus_kept=1 G:nch top:nch top:020A(-120)at280,280
+routing=2.V.the top window	from_point=top sent=1 focus_kept=1 top:nch top:020A(-120)at450,250
+routing=2.V.disabled child	from_point=top sent=1 focus_kept=1 top:nch top:020A(-120)at350,150
+routing=2.V.other top-level window	from_point=B sent=1 focus_kept=1 B:nch B:020A(-120)at700,320
+routing=2.V.its caption	from_point=B sent=1 focus_kept=1 B:020A(-120)at700,262
+routing=2.V.disabled top-level window	from_point=X sent=1 focus_kept=1 X:020A(-120)at650,450
+routing=2.V.window of another thread	from_point=T sent=1 focus_kept=1 T:nch T:020A(-120)at650,150
+routing=2.V.window of another process	from_point=P sent=1 focus_kept=1 P:020A(-120)
+routing=2.V.child of another process	from_point=P sent=1 focus_kept=1 P:020A(-120)
+routing=2.V.nothing of ours	from_point=FolderV sent=1 focus_kept=1
+routing=2.V.captured by L, over top	from_point=top sent=1 focus_kept=1 top:nch top:020A(-120)at450,250
+routing=2.V.captured by L, over B	from_point=B sent=1 focus_kept=1 B:nch B:020A(-120)at700,320
+routing=2.V.captured by L, nothing	from_point=FolderV sent=1 focus_kept=1
+routing=2.V.hidden pointer, list	from_point=L sent=1 focus_kept=1 L:nch L:020A(-120)at210,110
+routing=2.V.own top window disabled	from_point=top sent=1 focus_kept=1 top:020A(-120)at210,110
+routing=2.H.over the focus	from_point=F sent=1 focus_kept=1 F:nch F:020E(-120)at150,150
+routing=2.H.list beside the focus	from_point=L sent=1 focus_kept=1 L:nch L:020E(-120)at210,110
+routing=2.H.item -> DefWindowProc	from_point=I sent=1 focus_kept=1 I:nch I:020E(-120)at260,160 L:020E(-120)at260,160
+routing=2.H.inner list under group box	from_point=N sent=1 focus_kept=1 G:nch N:nch N:020E(-120)at120,220
+routing=2.H.group box alone	from_point=top sent=1 focus_kept=1 G:nch top:nch top:020E(-120)at280,280
+routing=2.H.the top window	from_point=top sent=1 focus_kept=1 top:nch top:020E(-120)at450,250
+routing=2.H.disabled child	from_point=top sent=1 focus_kept=1 top:nch top:020E(-120)at350,150
+routing=2.H.other top-level window	from_point=B sent=1 focus_kept=1 B:nch B:020E(-120)at700,320
+routing=2.H.its caption	from_point=B sent=1 focus_kept=1 B:020E(-120)at700,262
+routing=2.H.disabled top-level window	from_point=X sent=1 focus_kept=1 X:020E(-120)at650,450
+routing=2.H.window of another thread	from_point=T sent=1 focus_kept=1 T:nch T:020E(-120)at650,150
+routing=2.H.window of another process	from_point=P sent=1 focus_kept=1 P:020E(-120)
+routing=2.H.child of another process	from_point=P sent=1 focus_kept=1 P:020E(-120)
+routing=2.H.nothing of ours	from_point=FolderV sent=1 focus_kept=1
+routing=2.H.captured by L, over top	from_point=top sent=1 focus_kept=1 top:nch top:020E(-120)at450,250
+routing=2.H.captured by L, over B	from_point=B sent=1 focus_kept=1 B:nch B:020E(-120)at700,320
+routing=2.H.captured by L, nothing	from_point=FolderV sent=1 focus_kept=1
+routing=2.H.hidden pointer, list	from_point=L sent=1 focus_kept=1 L:nch L:020E(-120)at210,110
+routing=2.H.own top window disabled	from_point=top sent=1 focus_kept=1 top:020E(-120)at210,110
+set 1 by pointer	0/87, now 2
+set 1 as the value	1/57005, now 1
+routing=1.V.over the focus	from_point=F sent=1 focus_kept=1 F:020A(-120)at150,150
+routing=1.V.list beside the focus	from_point=L sent=1 focus_kept=1 F:020A(-120)at210,110
+routing=1.V.item -> DefWindowProc	from_point=I sent=1 focus_kept=1 F:020A(-120)at260,160
+routing=1.V.inner list under group box	from_point=N sent=1 focus_kept=1 F:020A(-120)at120,220
+routing=1.V.group box alone	from_point=top sent=1 focus_kept=1 F:020A(-120)at280,280
+routing=1.V.the top window	from_point=top sent=1 focus_kept=1 F:020A(-120)at450,250
+routing=1.V.disabled child	from_point=top sent=1 focus_kept=1 F:020A(-120)at350,150
+routing=1.V.other top-level window	from_point=B sent=1 focus_kept=1 F:020A(-120)at700,320
+routing=1.V.its caption	from_point=B sent=1 focus_kept=1 F:020A(-120)at700,262
+routing=1.V.disabled top-level window	from_point=X sent=1 focus_kept=1 F:020A(-120)at650,450
+routing=1.V.window of another thread	from_point=T sent=1 focus_kept=1 F:020A(-120)at650,150
+routing=1.V.window of another process	from_point=P sent=1 focus_kept=1 F:020A(-120)at800,150
+routing=1.V.child of another process	from_point=P sent=1 focus_kept=1 F:020A(-120)at450,350
+routing=1.V.nothing of ours	from_point=FolderV sent=1 focus_kept=1 F:020A(-120)at5,500
+routing=1.V.captured by L, over top	from_point=top sent=1 focus_kept=1 F:020A(-120)at450,250
+routing=1.V.captured by L, over B	from_point=B sent=1 focus_kept=1 F:020A(-120)at700,320
+routing=1.V.captured by L, nothing	from_point=FolderV sent=1 focus_kept=1 F:020A(-120)at5,500
+routing=1.V.hidden pointer, list	from_point=L sent=1 focus_kept=1 F:020A(-120)at210,110
+routing=1.V.own top window disabled	from_point=top sent=1 focus_kept=1 F:020A(-120)at210,110
+routing=1.H.over the focus	from_point=F sent=1 focus_kept=1 F:020E(-120)at150,150
+routing=1.H.list beside the focus	from_point=L sent=1 focus_kept=1 F:020E(-120)at210,110
+routing=1.H.item -> DefWindowProc	from_point=I sent=1 focus_kept=1 F:020E(-120)at260,160
+routing=1.H.inner list under group box	from_point=N sent=1 focus_kept=1 F:020E(-120)at120,220
+routing=1.H.group box alone	from_point=top sent=1 focus_kept=1 F:020E(-120)at280,280
+routing=1.H.the top window	from_point=top sent=1 focus_kept=1 F:020E(-120)at450,250
+routing=1.H.disabled child	from_point=top sent=1 focus_kept=1 F:020E(-120)at350,150
+routing=1.H.other top-level window	from_point=B sent=1 focus_kept=1 F:020E(-120)at700,320
+routing=1.H.its caption	from_point=B sent=1 focus_kept=1 F:020E(-120)at700,262
+routing=1.H.disabled top-level window	from_point=X sent=1 focus_kept=1 F:020E(-120)at650,450
+routing=1.H.window of another thread	from_point=T sent=1 focus_kept=1 F:020E(-120)at650,150
+routing=1.H.window of another process	from_point=P sent=1 focus_kept=1 F:020E(-120)at800,150
+routing=1.H.child of another process	from_point=P sent=1 focus_kept=1 F:020E(-120)at450,350
+routing=1.H.nothing of ours	from_point=FolderV sent=1 focus_kept=1 F:020E(-120)at5,500
+routing=1.H.captured by L, over top	from_point=top sent=1 focus_kept=1 F:020E(-120)at450,250
+routing=1.H.captured by L, over B	from_point=B sent=1 focus_kept=1 F:020E(-120)at700,320
+routing=1.H.captured by L, nothing	from_point=FolderV sent=1 focus_kept=1 F:020E(-120)at5,500
+routing=1.H.hidden pointer, list	from_point=L sent=1 focus_kept=1 F:020E(-120)at210,110
+routing=1.H.own top window disabled	from_point=top sent=1 focus_kept=1 F:020E(-120)at210,110
+set 0 by pointer	0/87, now 1
+set 0 as the value	1/57005, now 0
+routing=0.V.over the focus	from_point=F sent=1 focus_kept=1 F:020A(-120)at150,150
+routing=0.V.list beside the focus	from_point=L sent=1 focus_kept=1 F:020A(-120)at210,110
+routing=0.V.item -> DefWindowProc	from_point=I sent=1 focus_kept=1 F:020A(-120)at260,160
+routing=0.V.inner list under group box	from_point=N sent=1 focus_kept=1 F:020A(-120)at120,220
+routing=0.V.group box alone	from_point=top sent=1 focus_kept=1 F:020A(-120)at280,280
+routing=0.V.the top window	from_point=top sent=1 focus_kept=1 F:020A(-120)at450,250
+routing=0.V.disabled child	from_point=top sent=1 focus_kept=1 F:020A(-120)at350,150
+routing=0.V.other top-level window	from_point=B sent=1 focus_kept=1 F:020A(-120)at700,320
+routing=0.V.its caption	from_point=B sent=1 focus_kept=1 F:020A(-120)at700,262
+routing=0.V.disabled top-level window	from_point=X sent=1 focus_kept=1 F:020A(-120)at650,450
+routing=0.V.window of another thread	from_point=T sent=1 focus_kept=1 F:020A(-120)at650,150
+routing=0.V.window of another process	from_point=P sent=1 focus_kept=1 F:020A(-120)at800,150
+routing=0.V.child of another process	from_point=P sent=1 focus_kept=1 F:020A(-120)at450,350
+routing=0.V.nothing of ours	from_point=FolderV sent=1 focus_kept=1 F:020A(-120)at5,500
+routing=0.V.captured by L, over top	from_point=top sent=1 focus_kept=1 F:020A(-120)at450,250
+routing=0.V.captured by L, over B	from_point=B sent=1 focus_kept=1 F:020A(-120)at700,320
+routing=0.V.captured by L, nothing	from_point=FolderV sent=1 focus_kept=1 F:020A(-120)at5,500
+routing=0.V.hidden pointer, list	from_point=L sent=1 focus_kept=1 F:020A(-120)at210,110
+routing=0.V.own top window disabled	from_point=top sent=1 focus_kept=1 F:020A(-120)at210,110
+routing=0.H.over the focus	from_point=F sent=1 focus_kept=1 F:020E(-120)at150,150
+routing=0.H.list beside the focus	from_point=L sent=1 focus_kept=1 F:020E(-120)at210,110
+routing=0.H.item -> DefWindowProc	from_point=I sent=1 focus_kept=1 F:020E(-120)at260,160
+routing=0.H.inner list under group box	from_point=N sent=1 focus_kept=1 F:020E(-120)at120,220
+routing=0.H.group box alone	from_point=top sent=1 focus_kept=1 F:020E(-120)at280,280
+routing=0.H.the top window	from_point=top sent=1 focus_kept=1 F:020E(-120)at450,250
+routing=0.H.disabled child	from_point=top sent=1 focus_kept=1 F:020E(-120)at350,150
+routing=0.H.other top-level window	from_point=B sent=1 focus_kept=1 F:020E(-120)at700,320
+routing=0.H.its caption	from_point=B sent=1 focus_kept=1 F:020E(-120)at700,262
+routing=0.H.disabled top-level window	from_point=X sent=1 focus_kept=1 F:020E(-120)at650,450
+routing=0.H.window of another thread	from_point=T sent=1 focus_kept=1 F:020E(-120)at650,150
+routing=0.H.window of another process	from_point=P sent=1 focus_kept=1 F:020E(-120)at800,150
+routing=0.H.child of another process	from_point=P sent=1 focus_kept=1 F:020E(-120)at450,350
+routing=0.H.nothing of ours	from_point=FolderV sent=1 focus_kept=1 F:020E(-120)at5,500
+routing=0.H.captured by L, over top	from_point=top sent=1 focus_kept=1 F:020E(-120)at450,250
+routing=0.H.captured by L, over B	from_point=B sent=1 focus_kept=1 F:020E(-120)at700,320
+routing=0.H.captured by L, nothing	from_point=FolderV sent=1 focus_kept=1 F:020E(-120)at5,500
+routing=0.H.hidden pointer, list	from_point=L sent=1 focus_kept=1 F:020E(-120)at210,110
+routing=0.H.own top window disabled	from_point=top sent=1 focus_kept=1 F:020E(-120)at210,110
+at the end	2

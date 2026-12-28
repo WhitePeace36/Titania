@@ -1,0 +1,3 @@
+1	q1440.segmem.lea.at_valid	OK	0x00000000	-	no exception: rax=87560000 eflags=AD7; memory unchanged; readable: flat; selector=53/53 goes_on=1
+2	q1440.segmem.lea.at_valid	OK	0x00000000	-	no exception: rax=CC640000 eflags=AD7; memory unchanged; readable: flat; selector=53/53 goes_on=1
+3	q1440.segmem.lea.at_valid	OK	0x00000000	-	no exception: rax=84750000 eflags=AD7; memory unchanged; readable: flat; selector=53/53 goes_on=1

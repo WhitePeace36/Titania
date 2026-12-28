@@ -1,0 +1,635 @@
+#oracle v2 suite=q1440files26 ptr=4 groups=8
+q1440.over.CopyFileW.target_80	OK	0x00000000	-	target before=80; result=yes; target=20 "new" source=20
+q1440.over.CopyFileW.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.CopyFileW.target_2	OK	0x00000000	-	target before=2; result=no/5; target=2 "old text" source=20
+q1440.over.CopyFileW.target_4	OK	0x00000000	-	target before=4; result=no/5; target=4 "old text" source=20
+q1440.over.CopyFileW.target_6	OK	0x00000000	-	target before=6; result=no/5; target=6 "old text" source=20
+q1440.over.CopyFileW.target_20	OK	0x00000000	-	target before=20; result=yes; target=20 "new" source=20
+q1440.over.CopyFileW.target_22	OK	0x00000000	-	target before=22; result=no/5; target=22 "old text" source=20
+q1440.over.CopyFileW.target_24	OK	0x00000000	-	target before=24; result=no/5; target=24 "old text" source=20
+q1440.over.CopyFileW.target_26	OK	0x00000000	-	target before=26; result=no/5; target=26 "old text" source=20
+q1440.over.CopyFileW.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.CopyFileW.target_100	OK	0x00000000	-	target before=100; result=yes; target=120 "new" source=20
+q1440.over.CopyFileW.target_2000	OK	0x00000000	-	target before=2000; result=yes; target=2020 "new" source=20
+q1440.over.CopyFileExW.target_80	OK	0x00000000	-	target before=80; result=yes; target=20 "new" source=20
+q1440.over.CopyFileExW.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.CopyFileExW.target_2	OK	0x00000000	-	target before=2; result=no/5; target=2 "old text" source=20
+q1440.over.CopyFileExW.target_4	OK	0x00000000	-	target before=4; result=no/5; target=4 "old text" source=20
+q1440.over.CopyFileExW.target_6	OK	0x00000000	-	target before=6; result=no/5; target=6 "old text" source=20
+q1440.over.CopyFileExW.target_20	OK	0x00000000	-	target before=20; result=yes; target=20 "new" source=20
+q1440.over.CopyFileExW.target_22	OK	0x00000000	-	target before=22; result=no/5; target=22 "old text" source=20
+q1440.over.CopyFileExW.target_24	OK	0x00000000	-	target before=24; result=no/5; target=24 "old text" source=20
+q1440.over.CopyFileExW.target_26	OK	0x00000000	-	target before=26; result=no/5; target=26 "old text" source=20
+q1440.over.CopyFileExW.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.CopyFileExW.target_100	OK	0x00000000	-	target before=100; result=yes; target=120 "new" source=20
+q1440.over.CopyFileExW.target_2000	OK	0x00000000	-	target before=2000; result=yes; target=2020 "new" source=20
+q1440.over.CopyFile2.target_80	OK	0x00000000	-	target before=80; result=0/0; target=20 "new" source=20
+q1440.over.CopyFile2.target_1	OK	0x00000000	-	target before=1; result=80070005/5; target=1 "old text" source=20
+q1440.over.CopyFile2.target_2	OK	0x00000000	-	target before=2; result=80070005/5; target=2 "old text" source=20
+q1440.over.CopyFile2.target_4	OK	0x00000000	-	target before=4; result=80070005/5; target=4 "old text" source=20
+q1440.over.CopyFile2.target_6	OK	0x00000000	-	target before=6; result=80070005/5; target=6 "old text" source=20
+q1440.over.CopyFile2.target_20	OK	0x00000000	-	target before=20; result=0/0; target=20 "new" source=20
+q1440.over.CopyFile2.target_22	OK	0x00000000	-	target before=22; result=80070005/5; target=22 "old text" source=20
+q1440.over.CopyFile2.target_24	OK	0x00000000	-	target before=24; result=80070005/5; target=24 "old text" source=20
+q1440.over.CopyFile2.target_26	OK	0x00000000	-	target before=26; result=80070005/5; target=26 "old text" source=20
+q1440.over.CopyFile2.target_3	OK	0x00000000	-	target before=3; result=80070005/5; target=3 "old text" source=20
+q1440.over.CopyFile2.target_100	OK	0x00000000	-	target before=100; result=0/0; target=120 "new" source=20
+q1440.over.CopyFile2.target_2000	OK	0x00000000	-	target before=2000; result=0/0; target=2020 "new" source=20
+q1440.over.CopyFileW.fail_if_exists.target_80	OK	0x00000000	-	target before=80; result=no/80; target=80 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_1	OK	0x00000000	-	target before=1; result=no/80; target=1 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_2	OK	0x00000000	-	target before=2; result=no/80; target=2 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_4	OK	0x00000000	-	target before=4; result=no/80; target=4 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_6	OK	0x00000000	-	target before=6; result=no/80; target=6 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_20	OK	0x00000000	-	target before=20; result=no/80; target=20 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_22	OK	0x00000000	-	target before=22; result=no/80; target=22 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_24	OK	0x00000000	-	target before=24; result=no/80; target=24 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_26	OK	0x00000000	-	target before=26; result=no/80; target=26 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_3	OK	0x00000000	-	target before=3; result=no/80; target=3 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_100	OK	0x00000000	-	target before=100; result=no/80; target=100 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_2000	OK	0x00000000	-	target before=2000; result=no/80; target=2000 "old text" source=20
+q1440.over.ReplaceFileW.target_80	OK	0x00000000	-	target before=80; result=yes; target=20 "new" source gone
+q1440.over.ReplaceFileW.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.ReplaceFileW.target_2	OK	0x00000000	-	target before=2; result=yes; target=22 "new" source gone
+q1440.over.ReplaceFileW.target_4	OK	0x00000000	-	target before=4; result=yes; target=24 "new" source gone
+q1440.over.ReplaceFileW.target_6	OK	0x00000000	-	target before=6; result=yes; target=26 "new" source gone
+q1440.over.ReplaceFileW.target_20	OK	0x00000000	-	target before=20; result=yes; target=20 "new" source gone
+q1440.over.ReplaceFileW.target_22	OK	0x00000000	-	target before=22; result=yes; target=22 "new" source gone
+q1440.over.ReplaceFileW.target_24	OK	0x00000000	-	target before=24; result=yes; target=24 "new" source gone
+q1440.over.ReplaceFileW.target_26	OK	0x00000000	-	target before=26; result=yes; target=26 "new" source gone
+q1440.over.ReplaceFileW.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.ReplaceFileW.target_100	OK	0x00000000	-	target before=100; result=yes; target=120 "new" source gone
+q1440.over.ReplaceFileW.target_2000	OK	0x00000000	-	target before=2000; result=yes; target=2020 "new" source gone
+q1440.over.ReplaceFileW.with_backup.target_80	OK	0x00000000	-	target before=80; result=yes; target=20 "new" source gone backup=20 "old text"
+q1440.over.ReplaceFileW.with_backup.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20 no backup
+q1440.over.ReplaceFileW.with_backup.target_2	OK	0x00000000	-	target before=2; result=yes; target=22 "new" source gone backup=22 "old text"
+q1440.over.ReplaceFileW.with_backup.target_4	OK	0x00000000	-	target before=4; result=yes; target=24 "new" source gone backup=24 "old text"
+q1440.over.ReplaceFileW.with_backup.target_6	OK	0x00000000	-	target before=6; result=yes; target=26 "new" source gone backup=26 "old text"
+q1440.over.ReplaceFileW.with_backup.target_20	OK	0x00000000	-	target before=20; result=yes; target=20 "new" source gone backup=20 "old text"
+q1440.over.ReplaceFileW.with_backup.target_22	OK	0x00000000	-	target before=22; result=yes; target=22 "new" source gone backup=22 "old text"
+q1440.over.ReplaceFileW.with_backup.target_24	OK	0x00000000	-	target before=24; result=yes; target=24 "new" source gone backup=24 "old text"
+q1440.over.ReplaceFileW.with_backup.target_26	OK	0x00000000	-	target before=26; result=yes; target=26 "new" source gone backup=26 "old text"
+q1440.over.ReplaceFileW.with_backup.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20 no backup
+q1440.over.ReplaceFileW.with_backup.target_100	OK	0x00000000	-	target before=100; result=yes; target=120 "new" source gone backup=120 "old text"
+q1440.over.ReplaceFileW.with_backup.target_2000	OK	0x00000000	-	target before=2000; result=yes; target=2020 "new" source gone backup=2020 "old text"
+q1440.over.MoveFileExW.REPLACE.target_80	OK	0x00000000	-	target before=80; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.MoveFileExW.REPLACE.target_2	OK	0x00000000	-	target before=2; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_4	OK	0x00000000	-	target before=4; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_6	OK	0x00000000	-	target before=6; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_20	OK	0x00000000	-	target before=20; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_22	OK	0x00000000	-	target before=22; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_24	OK	0x00000000	-	target before=24; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_26	OK	0x00000000	-	target before=26; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.MoveFileExW.REPLACE.target_100	OK	0x00000000	-	target before=100; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_2000	OK	0x00000000	-	target before=2000; result=yes; target=20 "new" source gone
+q1440.over.CreateFileW.CREATE_ALWAYS.target_80	OK	0x00000000	-	target before=80; result=yes/183; target=20 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_2	OK	0x00000000	-	target before=2; result=no/5; target=2 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_4	OK	0x00000000	-	target before=4; result=no/5; target=4 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_6	OK	0x00000000	-	target before=6; result=no/5; target=6 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_20	OK	0x00000000	-	target before=20; result=yes/183; target=20 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_22	OK	0x00000000	-	target before=22; result=no/5; target=22 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_24	OK	0x00000000	-	target before=24; result=no/5; target=24 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_26	OK	0x00000000	-	target before=26; result=no/5; target=26 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_100	OK	0x00000000	-	target before=100; result=yes/183; target=120 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_2000	OK	0x00000000	-	target before=2000; result=yes/183; target=2020 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_80	OK	0x00000000	-	target before=80; result=yes/183; target=20 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_2	OK	0x00000000	-	target before=2; result=yes/183; target=22 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_4	OK	0x00000000	-	target before=4; result=yes/183; target=24 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_6	OK	0x00000000	-	target before=6; result=yes/183; target=26 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_20	OK	0x00000000	-	target before=20; result=yes/183; target=20 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_22	OK	0x00000000	-	target before=22; result=yes/183; target=22 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_24	OK	0x00000000	-	target before=24; result=yes/183; target=24 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_26	OK	0x00000000	-	target before=26; result=yes/183; target=26 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_100	OK	0x00000000	-	target before=100; result=yes/183; target=120 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_2000	OK	0x00000000	-	target before=2000; result=yes/183; target=2020 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_80	OK	0x00000000	-	target before=80; result=yes/0; target=20 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_2	OK	0x00000000	-	target before=2; result=yes/0; target=22 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_4	OK	0x00000000	-	target before=4; result=yes/0; target=24 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_6	OK	0x00000000	-	target before=6; result=yes/0; target=26 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_20	OK	0x00000000	-	target before=20; result=yes/0; target=20 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_22	OK	0x00000000	-	target before=22; result=yes/0; target=22 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_24	OK	0x00000000	-	target before=24; result=yes/0; target=24 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_26	OK	0x00000000	-	target before=26; result=yes/0; target=26 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_100	OK	0x00000000	-	target before=100; result=yes/0; target=120 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_2000	OK	0x00000000	-	target before=2000; result=yes/0; target=2020 "" source=20
+q1440.over.CopyFileExW.from_a_hidden_file.target_80	OK	0x00000000	-	target before=80; result=yes; target=22 "new" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_2	OK	0x00000000	-	target before=2; result=yes; target=22 "new" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_4	OK	0x00000000	-	target before=4; result=no/5; target=4 "old text" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_6	OK	0x00000000	-	target before=6; result=no/5; target=6 "old text" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_20	OK	0x00000000	-	target before=20; result=yes; target=22 "new" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_22	OK	0x00000000	-	target before=22; result=yes; target=22 "new" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_24	OK	0x00000000	-	target before=24; result=no/5; target=24 "old text" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_26	OK	0x00000000	-	target before=26; result=no/5; target=26 "old text" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_100	OK	0x00000000	-	target before=100; result=yes; target=122 "new" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_2000	OK	0x00000000	-	target before=2000; result=yes; target=2022 "new" source=2
+q1440.over.CopyFileExW.from_a_read_only_file.target_80	OK	0x00000000	-	target before=80; result=yes; target=21 "new" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_2	OK	0x00000000	-	target before=2; result=no/5; target=2 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_4	OK	0x00000000	-	target before=4; result=no/5; target=4 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_6	OK	0x00000000	-	target before=6; result=no/5; target=6 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_20	OK	0x00000000	-	target before=20; result=yes; target=21 "new" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_22	OK	0x00000000	-	target before=22; result=no/5; target=22 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_24	OK	0x00000000	-	target before=24; result=no/5; target=24 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_26	OK	0x00000000	-	target before=26; result=no/5; target=26 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_100	OK	0x00000000	-	target before=100; result=yes; target=121 "new" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_2000	OK	0x00000000	-	target before=2000; result=yes; target=2021 "new" source=1
+q1440.over.DeleteFileW.target_80	OK	0x00000000	-	target before=80; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.DeleteFileW.target_2	OK	0x00000000	-	target before=2; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_4	OK	0x00000000	-	target before=4; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_6	OK	0x00000000	-	target before=6; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_20	OK	0x00000000	-	target before=20; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_22	OK	0x00000000	-	target before=22; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_24	OK	0x00000000	-	target before=24; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_26	OK	0x00000000	-	target before=26; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.DeleteFileW.target_100	OK	0x00000000	-	target before=100; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_2000	OK	0x00000000	-	target before=2000; result=yes; target gone source=20
+q1440.over.end	INFO	-	-	starts=1
+q1440.ren.NtSetInformationFile_10.[new]	OK	0x00000000	-	00000000 e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[new.]	OK	0x00000000	-	00000000 e={[d],[new.],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[new ]	OK	0x00000000	-	00000000 e={[d],[new ],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[new..]	OK	0x00000000	-	00000000 e={[d],[new..],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[there]	OK	0x00000000	-	00000000 e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.NtSetInformationFile_10.[there\]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[there.]	OK	0x00000000	-	00000000 e={[d],[there],[there.]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[d\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[d\new.]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[..\f\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[..\e\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[.\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[d/new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[new\]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[\new]	OK	0x00000000	-	C0000034 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[]	OK	0x00000000	-	C0000004 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[new:x]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[:x]	OK	0x00000000	-	00000000 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[%A\e\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[%A\e\new.]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[%A\e\there\]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[%A\f\..\e\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[%N\e\new.]	OK	0x00000000	-	00000000 e={[d],[new.],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[%N\e\there\]	OK	0x00000000	-	00000000 e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.NtSetInformationFile_10.[%N\f\..\e\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[%N/e/new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[nul]	OK	0x00000000	-	00000000 e={[d],[nul],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[con.txt]	OK	0x00000000	-	00000000 e={[con.txt],[d],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[ne*w]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[new	]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfo.[new.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfo.[new ]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfo.[new..]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfo.[there]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[there]} there=there
+q1440.ren.FileRenameInfo.[there\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[there]} there=there
+q1440.ren.FileRenameInfo.[there.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[there]} there=there
+q1440.ren.FileRenameInfo.[d\new]	OK	0x00000000	-	 SetFileInformationByHandle=no/3 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[d\new.]	OK	0x00000000	-	 SetFileInformationByHandle=no/3 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[..\f\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={[new]} cur={} there=there
+q1440.ren.FileRenameInfo.[..\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[.\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfo.[d/new]	OK	0x00000000	-	 SetFileInformationByHandle=no/3 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[new\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfo.[\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[]	OK	0x00000000	-	 SetFileInformationByHandle=no/24 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[new:x]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[:x]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[%A\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[%A\e\new.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[%A\e\there\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.FileRenameInfo.[%A\f\..\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[%N\e\new.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new.],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[%N\e\there\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.FileRenameInfo.[%N\f\..\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[%N/e/new]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[nul]	OK	0x00000000	-	 SetFileInformationByHandle=no/17 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[con.txt]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[con.txt]} there=there
+q1440.ren.FileRenameInfo.[ne*w]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[new	]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[new]	OK	0x00000000	-	00000000 e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[new.]	OK	0x00000000	-	00000000 e={[d],[new.],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[new ]	OK	0x00000000	-	00000000 e={[d],[new ],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[new..]	OK	0x00000000	-	00000000 e={[d],[new..],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[there]	OK	0x00000000	-	00000000 e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[there\]	OK	0x00000000	-	00000000 e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[there.]	OK	0x00000000	-	00000000 e={[d],[there],[there.]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[d\new]	OK	0x00000000	-	00000000 e={[d],[there]} e\d={[new]} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[d\new.]	OK	0x00000000	-	00000000 e={[d],[there]} e\d={[new.]} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[..\f\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[..\e\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[.\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[d/new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[new\]	OK	0x00000000	-	00000000 e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[\new]	OK	0x00000000	-	C000000D e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[]	OK	0x00000000	-	C0000004 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[new:x]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[:x]	OK	0x00000000	-	C000000D e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%A\e\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%A\e\new.]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%A\e\there\]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%A\f\..\e\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%N\e\new.]	OK	0x00000000	-	C000000D e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%N\e\there\]	OK	0x00000000	-	C000000D e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%N\f\..\e\new]	OK	0x00000000	-	C000000D e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%N/e/new]	OK	0x00000000	-	C000000D e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[nul]	OK	0x00000000	-	00000000 e={[d],[nul],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[con.txt]	OK	0x00000000	-	00000000 e={[con.txt],[d],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[ne*w]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[new	]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfoEx.[new.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfoEx.[new ]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfoEx.[new..]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfoEx.[there]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[there]} there=there
+q1440.ren.FileRenameInfoEx.[there\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[there]} there=there
+q1440.ren.FileRenameInfoEx.[there.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[there]} there=there
+q1440.ren.FileRenameInfoEx.[d\new]	OK	0x00000000	-	 SetFileInformationByHandle=no/3 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[d\new.]	OK	0x00000000	-	 SetFileInformationByHandle=no/3 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[..\f\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={[new]} cur={} there=there
+q1440.ren.FileRenameInfoEx.[..\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[.\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfoEx.[d/new]	OK	0x00000000	-	 SetFileInformationByHandle=no/3 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[new\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfoEx.[\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[]	OK	0x00000000	-	 SetFileInformationByHandle=no/24 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[new:x]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[:x]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[%A\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[%A\e\new.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[%A\e\there\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.FileRenameInfoEx.[%A\f\..\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[%N\e\new.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new.],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[%N\e\there\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.FileRenameInfoEx.[%N\f\..\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[%N/e/new]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[nul]	OK	0x00000000	-	 SetFileInformationByHandle=no/17 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[con.txt]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[con.txt]} there=there
+q1440.ren.FileRenameInfoEx.[ne*w]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[new	]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.end	INFO	-	-	starts=1
+q1440.rel32.redirection_on.current_C:\Windows\sysnative..read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 64; current=C:\Windows\sysnative
+q1440.rel32.redirection_on.current_C:\Windows\sysnative..GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\Windows\sysnative
+q1440.rel32.redirection_on.current_C:\Windows\sysnative..FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\Windows\sysnative
+q1440.rel32.redirection_on.current_C:\Windows\sysnative..CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\Windows\sysnative; the new one: in System32
+q1440.rel32.redirection_on.current_C:\Windows\sysnative..DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\Windows\sysnative; the old one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows\sysnative..MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\Windows\sysnative; the new one: in System32; the old one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows\sysnative..CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\Windows\sysnative; the new one: in System32
+q1440.rel32.redirection_on.current_C:\Windows\sysnative..GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\sysnative\...; current=C:\Windows\sysnative
+q1440.rel32.redirection_on.current_C:\Windows\sysnative..GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\System32\...; current=C:\Windows\sysnative
+q1440.rel32.redirection_on.current_C:\Windows\System32..read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 32; current=C:\Windows\System32
+q1440.rel32.redirection_on.current_C:\Windows\System32..GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\Windows\System32
+q1440.rel32.redirection_on.current_C:\Windows\System32..FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\Windows\System32
+q1440.rel32.redirection_on.current_C:\Windows\System32..CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\Windows\System32; the new one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows\System32..DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\Windows\System32; the old one: in System32
+q1440.rel32.redirection_on.current_C:\Windows\System32..MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\Windows\System32; the new one: in SysWOW64; the old one: in System32
+q1440.rel32.redirection_on.current_C:\Windows\System32..CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\Windows\System32; the new one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows\System32..GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\System32\...; current=C:\Windows\System32
+q1440.rel32.redirection_on.current_C:\Windows\System32..GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\SysWOW64\...; current=C:\Windows\System32
+q1440.rel32.redirection_on.current_C:\Windows\SysWOW64..read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 32; current=C:\Windows\SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows\SysWOW64..GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\Windows\SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows\SysWOW64..FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\Windows\SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows\SysWOW64..CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\Windows\SysWOW64; the new one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows\SysWOW64..DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\Windows\SysWOW64; the old one: in System32
+q1440.rel32.redirection_on.current_C:\Windows\SysWOW64..MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\Windows\SysWOW64; the new one: in SysWOW64; the old one: in System32
+q1440.rel32.redirection_on.current_C:\Windows\SysWOW64..CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\Windows\SysWOW64; the new one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows\SysWOW64..GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\SysWOW64\...; current=C:\Windows\SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows\SysWOW64..GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\SysWOW64\...; current=C:\Windows\SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows.System32\.read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 32; current=C:\Windows
+q1440.rel32.redirection_on.current_C:\Windows.System32\.GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\Windows
+q1440.rel32.redirection_on.current_C:\Windows.System32\.FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\Windows
+q1440.rel32.redirection_on.current_C:\Windows.System32\.CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\Windows; the new one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows.System32\.DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\Windows; the old one: in System32
+q1440.rel32.redirection_on.current_C:\Windows.System32\.MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\Windows; the new one: in SysWOW64; the old one: in System32
+q1440.rel32.redirection_on.current_C:\Windows.System32\.CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\Windows; the new one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows.System32\.GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\System32\...; current=C:\Windows
+q1440.rel32.redirection_on.current_C:\Windows.System32\.GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\SysWOW64\...; current=C:\Windows
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 32; current=C:\
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\; the new one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\; the old one: in System32
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\; the new one: in SysWOW64; the old one: in System32
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\; the new one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\System32\...; current=C:\
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\SysWOW64\...; current=C:\
+q1440.rel32.redirection_on.current_C:\Windows\sysnative\drivers...\.read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 64; current=C:\Windows\sysnative\drivers
+q1440.rel32.redirection_on.current_C:\Windows\sysnative\drivers...\.GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\Windows\sysnative\drivers
+q1440.rel32.redirection_on.current_C:\Windows\sysnative\drivers...\.FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\Windows\sysnative\drivers
+q1440.rel32.redirection_on.current_C:\Windows\sysnative\drivers...\.CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\Windows\sysnative\drivers; the new one: in System32
+q1440.rel32.redirection_on.current_C:\Windows\sysnative\drivers...\.DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\Windows\sysnative\drivers; the old one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows\sysnative\drivers...\.MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\Windows\sysnative\drivers; the new one: in System32; the old one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows\sysnative\drivers...\.CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\Windows\sysnative\drivers; the new one: in System32
+q1440.rel32.redirection_on.current_C:\Windows\sysnative\drivers...\.GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\sysnative\...; current=C:\Windows\sysnative\drivers
+q1440.rel32.redirection_on.current_C:\Windows\sysnative\drivers...\.GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\System32\...; current=C:\Windows\sysnative\drivers
+q1440.rel32.redirection_on.current_C:\Windows.System32\.sysnative_name.read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 64; current=C:\Windows
+q1440.rel32.redirection_on.current_C:\Windows.System32\.sysnative_name.GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\Windows
+q1440.rel32.redirection_on.current_C:\Windows.System32\.sysnative_name.FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\Windows
+q1440.rel32.redirection_on.current_C:\Windows.System32\.sysnative_name.CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\Windows; the new one: in System32
+q1440.rel32.redirection_on.current_C:\Windows.System32\.sysnative_name.DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\Windows; the old one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows.System32\.sysnative_name.MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\Windows; the new one: in System32; the old one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\Windows.System32\.sysnative_name.CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\Windows; the new one: in System32
+q1440.rel32.redirection_on.current_C:\Windows.System32\.sysnative_name.GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\sysnative\...; current=C:\Windows
+q1440.rel32.redirection_on.current_C:\Windows.System32\.sysnative_name.GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\System32\...; current=C:\Windows
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.sysnative_name.read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 64; current=C:\
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.sysnative_name.GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.sysnative_name.FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.sysnative_name.CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\; the new one: in System32
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.sysnative_name.DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\; the old one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.sysnative_name.MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\; the new one: in System32; the old one: in SysWOW64
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.sysnative_name.CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\; the new one: in System32
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.sysnative_name.GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\sysnative\...; current=C:\
+q1440.rel32.redirection_on.current_C:\.Windows\System32\.sysnative_name.GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\System32\...; current=C:\
+q1440.rel32.redirection_off.current_C:\Windows\sysnative..read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 64; current=C:\Windows\sysnative
+q1440.rel32.redirection_off.current_C:\Windows\sysnative..GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\Windows\sysnative
+q1440.rel32.redirection_off.current_C:\Windows\sysnative..FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\Windows\sysnative
+q1440.rel32.redirection_off.current_C:\Windows\sysnative..CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\Windows\sysnative; the new one: in System32
+q1440.rel32.redirection_off.current_C:\Windows\sysnative..DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\Windows\sysnative; the old one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows\sysnative..MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\Windows\sysnative; the new one: in System32; the old one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows\sysnative..CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\Windows\sysnative; the new one: in System32
+q1440.rel32.redirection_off.current_C:\Windows\sysnative..GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\sysnative\...; current=C:\Windows\sysnative
+q1440.rel32.redirection_off.current_C:\Windows\sysnative..GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\System32\...; current=C:\Windows\sysnative
+q1440.rel32.redirection_off.current_C:\Windows\System32..read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 64; current=C:\Windows\System32
+q1440.rel32.redirection_off.current_C:\Windows\System32..GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\Windows\System32
+q1440.rel32.redirection_off.current_C:\Windows\System32..FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\Windows\System32
+q1440.rel32.redirection_off.current_C:\Windows\System32..CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\Windows\System32; the new one: in System32
+q1440.rel32.redirection_off.current_C:\Windows\System32..DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\Windows\System32; the old one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows\System32..MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\Windows\System32; the new one: in System32; the old one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows\System32..CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\Windows\System32; the new one: in System32
+q1440.rel32.redirection_off.current_C:\Windows\System32..GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\System32\...; current=C:\Windows\System32
+q1440.rel32.redirection_off.current_C:\Windows\System32..GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\System32\...; current=C:\Windows\System32
+q1440.rel32.redirection_off.current_C:\Windows\SysWOW64..read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 32; current=C:\Windows\SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows\SysWOW64..GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\Windows\SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows\SysWOW64..FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\Windows\SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows\SysWOW64..CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\Windows\SysWOW64; the new one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows\SysWOW64..DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\Windows\SysWOW64; the old one: in System32
+q1440.rel32.redirection_off.current_C:\Windows\SysWOW64..MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\Windows\SysWOW64; the new one: in SysWOW64; the old one: in System32
+q1440.rel32.redirection_off.current_C:\Windows\SysWOW64..CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\Windows\SysWOW64; the new one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows\SysWOW64..GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\SysWOW64\...; current=C:\Windows\SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows\SysWOW64..GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\SysWOW64\...; current=C:\Windows\SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows.System32\.read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 64; current=C:\Windows
+q1440.rel32.redirection_off.current_C:\Windows.System32\.GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\Windows
+q1440.rel32.redirection_off.current_C:\Windows.System32\.FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\Windows
+q1440.rel32.redirection_off.current_C:\Windows.System32\.CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\Windows; the new one: in System32
+q1440.rel32.redirection_off.current_C:\Windows.System32\.DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\Windows; the old one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows.System32\.MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\Windows; the new one: in System32; the old one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows.System32\.CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\Windows; the new one: in System32
+q1440.rel32.redirection_off.current_C:\Windows.System32\.GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\System32\...; current=C:\Windows
+q1440.rel32.redirection_off.current_C:\Windows.System32\.GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\System32\...; current=C:\Windows
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 64; current=C:\
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\; the new one: in System32
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\; the old one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\; the new one: in System32; the old one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\; the new one: in System32
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\System32\...; current=C:\
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\System32\...; current=C:\
+q1440.rel32.redirection_off.current_C:\Windows\sysnative\drivers...\.read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 64; current=C:\Windows\sysnative\drivers
+q1440.rel32.redirection_off.current_C:\Windows\sysnative\drivers...\.GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\Windows\sysnative\drivers
+q1440.rel32.redirection_off.current_C:\Windows\sysnative\drivers...\.FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\Windows\sysnative\drivers
+q1440.rel32.redirection_off.current_C:\Windows\sysnative\drivers...\.CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\Windows\sysnative\drivers; the new one: in System32
+q1440.rel32.redirection_off.current_C:\Windows\sysnative\drivers...\.DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\Windows\sysnative\drivers; the old one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows\sysnative\drivers...\.MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\Windows\sysnative\drivers; the new one: in System32; the old one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows\sysnative\drivers...\.CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\Windows\sysnative\drivers; the new one: in System32
+q1440.rel32.redirection_off.current_C:\Windows\sysnative\drivers...\.GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\sysnative\...; current=C:\Windows\sysnative\drivers
+q1440.rel32.redirection_off.current_C:\Windows\sysnative\drivers...\.GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\System32\...; current=C:\Windows\sysnative\drivers
+q1440.rel32.redirection_off.current_C:\Windows.System32\.sysnative_name.read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 64; current=C:\Windows
+q1440.rel32.redirection_off.current_C:\Windows.System32\.sysnative_name.GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\Windows
+q1440.rel32.redirection_off.current_C:\Windows.System32\.sysnative_name.FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\Windows
+q1440.rel32.redirection_off.current_C:\Windows.System32\.sysnative_name.CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\Windows; the new one: in System32
+q1440.rel32.redirection_off.current_C:\Windows.System32\.sysnative_name.DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\Windows; the old one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows.System32\.sysnative_name.MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\Windows; the new one: in System32; the old one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\Windows.System32\.sysnative_name.CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\Windows; the new one: in System32
+q1440.rel32.redirection_off.current_C:\Windows.System32\.sysnative_name.GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\sysnative\...; current=C:\Windows
+q1440.rel32.redirection_off.current_C:\Windows.System32\.sysnative_name.GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\System32\...; current=C:\Windows
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.sysnative_name.read	OK	0x00000000	-	 SetCurrentDirectory=yes reads 64; current=C:\
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.sysnative_name.GetFileAttributes	OK	0x00000000	-	 SetCurrentDirectory=yes there; current=C:\
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.sysnative_name.FindFirstFile	OK	0x00000000	-	 SetCurrentDirectory=yes found; current=C:\
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.sysnative_name.CREATE_NEW	OK	0x00000000	-	 SetCurrentDirectory=yes; current=C:\; the new one: in System32
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.sysnative_name.DeleteFile	OK	0x00000000	-	 SetCurrentDirectory=yes delete=yes; current=C:\; the old one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.sysnative_name.MoveFileEx_away	OK	0x00000000	-	 SetCurrentDirectory=yes move=yes; current=C:\; the new one: in System32; the old one: in SysWOW64
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.sysnative_name.CreateDirectory	OK	0x00000000	-	 SetCurrentDirectory=yes create=yes; current=C:\; the new one: in System32
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.sysnative_name.GetFullPathName	OK	0x00000000	-	 SetCurrentDirectory=yes C:\Windows\sysnative\...; current=C:\
+q1440.rel32.redirection_off.current_C:\.Windows\System32\.sysnative_name.GetFinalPathName	OK	0x00000000	-	 SetCurrentDirectory=yes \\?\C:\Windows\System32\...; current=C:\
+q1440.rel32.end	INFO	-	-	starts=1
+q1440.nt32.root_C:\Windows\sysnative.catroot	OK	0x00000000	-	root=00000000 c:\windows\system32; file=00000000 c:\windows\system32\catroot
+q1440.nt32.root_C:\Windows\sysnative.catroot2	OK	0x00000000	-	root=00000000 c:\windows\system32; file=00000000 c:\windows\system32\catroot2
+q1440.nt32.root_C:\Windows\sysnative.driverstore	OK	0x00000000	-	root=00000000 c:\windows\system32; file=00000000 c:\windows\system32\driverstore
+q1440.nt32.root_C:\Windows\sysnative.drivers\etc	OK	0x00000000	-	root=00000000 c:\windows\system32; file=00000000 c:\windows\system32\drivers\etc
+q1440.nt32.root_C:\Windows\sysnative.logfiles	OK	0x00000000	-	root=00000000 c:\windows\system32; file=00000000 c:\windows\system32\logfiles
+q1440.nt32.root_C:\Windows\sysnative.spool	OK	0x00000000	-	root=00000000 c:\windows\system32; file=00000000 c:\windows\system32\spool
+q1440.nt32.root_C:\Windows\sysnative.drivers	OK	0x00000000	-	root=00000000 c:\windows\system32; file=00000000 c:\windows\syswow64\drivers
+q1440.nt32.root_C:\Windows\sysnative.config	OK	0x00000000	-	root=00000000 c:\windows\system32; file=00000000 c:\windows\syswow64\config
+q1440.nt32.root_C:\Windows\sysnative.Tasks	OK	0x00000000	-	root=00000000 c:\windows\system32; file=00000000 c:\windows\syswow64\tasks
+q1440.nt32.root_C:\Windows\sysnative.kernel32.dll	OK	0x00000000	-	root=00000000 c:\windows\system32; file=00000000 c:\windows\syswow64\kernel32.dll
+q1440.nt32.root_C:\Windows\sysnative.DriverStore\FileRepository	OK	0x00000000	-	root=00000000 c:\windows\system32; file=00000000 c:\windows\system32\driverstore\filerepository
+q1440.nt32.root_C:\Windows\System32.catroot	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\catroot
+q1440.nt32.root_C:\Windows\System32.catroot2	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=C0000034
+q1440.nt32.root_C:\Windows\System32.driverstore	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\driverstore
+q1440.nt32.root_C:\Windows\System32.drivers\etc	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=C0000034
+q1440.nt32.root_C:\Windows\System32.logfiles	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\logfiles
+q1440.nt32.root_C:\Windows\System32.spool	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=C0000034
+q1440.nt32.root_C:\Windows\System32.drivers	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\drivers
+q1440.nt32.root_C:\Windows\System32.config	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\config
+q1440.nt32.root_C:\Windows\System32.Tasks	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\tasks
+q1440.nt32.root_C:\Windows\System32.kernel32.dll	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\kernel32.dll
+q1440.nt32.root_C:\Windows\System32.DriverStore\FileRepository	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\driverstore\filerepository
+q1440.nt32.root_C:\Windows\SysWOW64.catroot	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\catroot
+q1440.nt32.root_C:\Windows\SysWOW64.catroot2	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=C0000034
+q1440.nt32.root_C:\Windows\SysWOW64.driverstore	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\driverstore
+q1440.nt32.root_C:\Windows\SysWOW64.drivers\etc	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=C0000034
+q1440.nt32.root_C:\Windows\SysWOW64.logfiles	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\logfiles
+q1440.nt32.root_C:\Windows\SysWOW64.spool	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=C0000034
+q1440.nt32.root_C:\Windows\SysWOW64.drivers	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\drivers
+q1440.nt32.root_C:\Windows\SysWOW64.config	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\config
+q1440.nt32.root_C:\Windows\SysWOW64.Tasks	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\tasks
+q1440.nt32.root_C:\Windows\SysWOW64.kernel32.dll	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\kernel32.dll
+q1440.nt32.root_C:\Windows\SysWOW64.DriverStore\FileRepository	OK	0x00000000	-	root=00000000 c:\windows\syswow64; file=00000000 c:\windows\syswow64\driverstore\filerepository
+q1440.nt32.root_C:\Windows.System32\catroot	OK	0x00000000	-	root=00000000 c:\windows; file=00000000 c:\windows\system32\catroot
+q1440.nt32.root_C:\Windows.System32\catroot2	OK	0x00000000	-	root=00000000 c:\windows; file=00000000 c:\windows\system32\catroot2
+q1440.nt32.root_C:\Windows.System32\driverstore	OK	0x00000000	-	root=00000000 c:\windows; file=00000000 c:\windows\system32\driverstore
+q1440.nt32.root_C:\Windows.System32\drivers\etc	OK	0x00000000	-	root=00000000 c:\windows; file=00000000 c:\windows\system32\drivers\etc
+q1440.nt32.root_C:\Windows.System32\logfiles	OK	0x00000000	-	root=00000000 c:\windows; file=00000000 c:\windows\system32\logfiles
+q1440.nt32.root_C:\Windows.System32\spool	OK	0x00000000	-	root=00000000 c:\windows; file=00000000 c:\windows\system32\spool
+q1440.nt32.root_C:\Windows.System32\drivers	OK	0x00000000	-	root=00000000 c:\windows; file=00000000 c:\windows\syswow64\drivers
+q1440.nt32.root_C:\Windows.System32\config	OK	0x00000000	-	root=00000000 c:\windows; file=00000000 c:\windows\syswow64\config
+q1440.nt32.root_C:\Windows.System32\Tasks	OK	0x00000000	-	root=00000000 c:\windows; file=00000000 c:\windows\syswow64\tasks
+q1440.nt32.root_C:\Windows.System32\kernel32.dll	OK	0x00000000	-	root=00000000 c:\windows; file=00000000 c:\windows\syswow64\kernel32.dll
+q1440.nt32.root_C:\Windows.System32\DriverStore\FileRepository	OK	0x00000000	-	root=00000000 c:\windows; file=00000000 c:\windows\system32\driverstore\filerepository
+q1440.nt32.root_C:\.Windows\System32\catroot	OK	0x00000000	-	root=00000000 c:\; file=00000000 c:\windows\system32\catroot
+q1440.nt32.root_C:\.Windows\System32\catroot2	OK	0x00000000	-	root=00000000 c:\; file=00000000 c:\windows\system32\catroot2
+q1440.nt32.root_C:\.Windows\System32\driverstore	OK	0x00000000	-	root=00000000 c:\; file=00000000 c:\windows\system32\driverstore
+q1440.nt32.root_C:\.Windows\System32\drivers\etc	OK	0x00000000	-	root=00000000 c:\; file=00000000 c:\windows\system32\drivers\etc
+q1440.nt32.root_C:\.Windows\System32\logfiles	OK	0x00000000	-	root=00000000 c:\; file=00000000 c:\windows\system32\logfiles
+q1440.nt32.root_C:\.Windows\System32\spool	OK	0x00000000	-	root=00000000 c:\; file=00000000 c:\windows\system32\spool
+q1440.nt32.root_C:\.Windows\System32\drivers	OK	0x00000000	-	root=00000000 c:\; file=00000000 c:\windows\system32\drivers
+q1440.nt32.root_C:\.Windows\System32\config	OK	0x00000000	-	root=00000000 c:\; file=00000000 c:\windows\system32\config
+q1440.nt32.root_C:\.Windows\System32\Tasks	OK	0x00000000	-	root=00000000 c:\; file=00000000 c:\windows\system32\tasks
+q1440.nt32.root_C:\.Windows\System32\kernel32.dll	OK	0x00000000	-	root=00000000 c:\; file=00000000 c:\windows\system32\kernel32.dll
+q1440.nt32.root_C:\.Windows\System32\DriverStore\FileRepository	OK	0x00000000	-	root=00000000 c:\; file=00000000 c:\windows\system32\driverstore\filerepository
+q1440.nt32.\??\C:\windows\system32\catroot	OK	0x00000000	-	00000000 c:\windows\system32\catroot
+q1440.nt32.\??\C:\windows\system32\catroot2	OK	0x00000000	-	00000000 c:\windows\system32\catroot2
+q1440.nt32.\??\C:\windows\system32\drivers\etc	OK	0x00000000	-	00000000 c:\windows\system32\drivers\etc
+q1440.nt32.\??\C:\windows\system32\drivers	OK	0x00000000	-	00000000 c:\windows\syswow64\drivers
+q1440.nt32.\??\C:\windows\system32\kernel32.dll	OK	0x00000000	-	00000000 c:\windows\syswow64\kernel32.dll
+q1440.nt32.\GLOBAL??\C:\windows\system32\catroot	OK	0x00000000	-	00000000 c:\windows\system32\catroot
+q1440.nt32.\GLOBAL??\C:\windows\system32\catroot2	OK	0x00000000	-	00000000 c:\windows\system32\catroot2
+q1440.nt32.\GLOBAL??\C:\windows\system32\drivers\etc	OK	0x00000000	-	00000000 c:\windows\system32\drivers\etc
+q1440.nt32.\GLOBAL??\C:\windows\system32\drivers	OK	0x00000000	-	00000000 c:\windows\system32\drivers
+q1440.nt32.\GLOBAL??\C:\windows\system32\kernel32.dll	OK	0x00000000	-	00000000 c:\windows\system32\kernel32.dll
+q1440.nt32.\DosDevices\C:\windows\system32\catroot	OK	0x00000000	-	00000000 c:\windows\system32\catroot
+q1440.nt32.\DosDevices\C:\windows\system32\catroot2	OK	0x00000000	-	00000000 c:\windows\system32\catroot2
+q1440.nt32.\DosDevices\C:\windows\system32\drivers\etc	OK	0x00000000	-	00000000 c:\windows\system32\drivers\etc
+q1440.nt32.\DosDevices\C:\windows\system32\drivers	OK	0x00000000	-	00000000 c:\windows\system32\drivers
+q1440.nt32.\DosDevices\C:\windows\system32\kernel32.dll	OK	0x00000000	-	00000000 c:\windows\system32\kernel32.dll
+q1440.nt32.\??\GLOBALROOT\??\C:\windows\system32\catroot	OK	0x00000000	-	00000000 c:\windows\system32\catroot
+q1440.nt32.\??\GLOBALROOT\??\C:\windows\system32\catroot2	OK	0x00000000	-	00000000 c:\windows\system32\catroot2
+q1440.nt32.\??\GLOBALROOT\??\C:\windows\system32\drivers\etc	OK	0x00000000	-	00000000 c:\windows\system32\drivers\etc
+q1440.nt32.\??\GLOBALROOT\??\C:\windows\system32\drivers	OK	0x00000000	-	00000000 c:\windows\system32\drivers
+q1440.nt32.\??\GLOBALROOT\??\C:\windows\system32\kernel32.dll	OK	0x00000000	-	00000000 c:\windows\system32\kernel32.dll
+q1440.nt32.\??\GLOBALROOT\GLOBAL??\C:\windows\system32\catroot	OK	0x00000000	-	00000000 c:\windows\system32\catroot
+q1440.nt32.\??\GLOBALROOT\GLOBAL??\C:\windows\system32\catroot2	OK	0x00000000	-	00000000 c:\windows\system32\catroot2
+q1440.nt32.\??\GLOBALROOT\GLOBAL??\C:\windows\system32\drivers\etc	OK	0x00000000	-	00000000 c:\windows\system32\drivers\etc
+q1440.nt32.\??\GLOBALROOT\GLOBAL??\C:\windows\system32\drivers	OK	0x00000000	-	00000000 c:\windows\system32\drivers
+q1440.nt32.\??\GLOBALROOT\GLOBAL??\C:\windows\system32\kernel32.dll	OK	0x00000000	-	00000000 c:\windows\system32\kernel32.dll
+q1440.nt32.\DosDevices\GLOBALROOT\GLOBAL??\C:\windows\system32\catroot	OK	0x00000000	-	00000000 c:\windows\system32\catroot
+q1440.nt32.\DosDevices\GLOBALROOT\GLOBAL??\C:\windows\system32\catroot2	OK	0x00000000	-	00000000 c:\windows\system32\catroot2
+q1440.nt32.\DosDevices\GLOBALROOT\GLOBAL??\C:\windows\system32\drivers\etc	OK	0x00000000	-	00000000 c:\windows\system32\drivers\etc
+q1440.nt32.\DosDevices\GLOBALROOT\GLOBAL??\C:\windows\system32\drivers	OK	0x00000000	-	00000000 c:\windows\system32\drivers
+q1440.nt32.\DosDevices\GLOBALROOT\GLOBAL??\C:\windows\system32\kernel32.dll	OK	0x00000000	-	00000000 c:\windows\system32\kernel32.dll
+q1440.nt32.\DosDevices\Global\C:\windows\system32\catroot	OK	0x00000000	-	00000000 c:\windows\system32\catroot
+q1440.nt32.\DosDevices\Global\C:\windows\system32\catroot2	OK	0x00000000	-	00000000 c:\windows\system32\catroot2
+q1440.nt32.\DosDevices\Global\C:\windows\system32\drivers\etc	OK	0x00000000	-	00000000 c:\windows\system32\drivers\etc
+q1440.nt32.\DosDevices\Global\C:\windows\system32\drivers	OK	0x00000000	-	00000000 c:\windows\system32\drivers
+q1440.nt32.\DosDevices\Global\C:\windows\system32\kernel32.dll	OK	0x00000000	-	00000000 c:\windows\system32\kernel32.dll
+q1440.nt32.\??\Global\C:\windows\system32\catroot	OK	0x00000000	-	00000000 c:\windows\system32\catroot
+q1440.nt32.\??\Global\C:\windows\system32\catroot2	OK	0x00000000	-	00000000 c:\windows\system32\catroot2
+q1440.nt32.\??\Global\C:\windows\system32\drivers\etc	OK	0x00000000	-	00000000 c:\windows\system32\drivers\etc
+q1440.nt32.\??\Global\C:\windows\system32\drivers	OK	0x00000000	-	00000000 c:\windows\system32\drivers
+q1440.nt32.\??\Global\C:\windows\system32\kernel32.dll	OK	0x00000000	-	00000000 c:\windows\system32\kernel32.dll
+q1440.nt32.%V\windows\system32\catroot	OK	0x00000000	-	00000000 c:\windows\system32\catroot
+q1440.nt32.%V\windows\system32\catroot2	OK	0x00000000	-	00000000 c:\windows\system32\catroot2
+q1440.nt32.%V\windows\system32\drivers\etc	OK	0x00000000	-	00000000 c:\windows\system32\drivers\etc
+q1440.nt32.%V\windows\system32\drivers	OK	0x00000000	-	00000000 c:\windows\system32\drivers
+q1440.nt32.%V\windows\system32\kernel32.dll	OK	0x00000000	-	00000000 c:\windows\system32\kernel32.dll
+q1440.nt32.\??\GLOBALROOT%V\windows\system32\catroot	OK	0x00000000	-	00000000 c:\windows\system32\catroot
+q1440.nt32.\??\GLOBALROOT%V\windows\system32\catroot2	OK	0x00000000	-	00000000 c:\windows\system32\catroot2
+q1440.nt32.\??\GLOBALROOT%V\windows\system32\drivers\etc	OK	0x00000000	-	00000000 c:\windows\system32\drivers\etc
+q1440.nt32.\??\GLOBALROOT%V\windows\system32\drivers	OK	0x00000000	-	00000000 c:\windows\system32\drivers
+q1440.nt32.\??\GLOBALROOT%V\windows\system32\kernel32.dll	OK	0x00000000	-	00000000 c:\windows\system32\kernel32.dll
+q1440.nt32.\SystemRoot\..\windows\system32\catroot	OK	0x00000000	-	C0000033
+q1440.nt32.\SystemRoot\..\windows\system32\catroot2	OK	0x00000000	-	C0000033
+q1440.nt32.\SystemRoot\..\windows\system32\drivers\etc	OK	0x00000000	-	C0000033
+q1440.nt32.\SystemRoot\..\windows\system32\drivers	OK	0x00000000	-	C0000033
+q1440.nt32.\SystemRoot\..\windows\system32\kernel32.dll	OK	0x00000000	-	C0000033
+q1440.nt32.\SystemRoot\system32\catroot	OK	0x00000000	-	00000000 c:\windows\system32\catroot
+q1440.nt32.\SystemRoot\system32\catroot2	OK	0x00000000	-	00000000 c:\windows\system32\catroot2
+q1440.nt32.\SystemRoot\system32\drivers\etc	OK	0x00000000	-	00000000 c:\windows\system32\drivers\etc
+q1440.nt32.\SystemRoot\system32\drivers	OK	0x00000000	-	00000000 c:\windows\system32\drivers
+q1440.nt32.\SystemRoot\system32\kernel32.dll	OK	0x00000000	-	00000000 c:\windows\system32\kernel32.dll
+q1440.nt32.end	INFO	-	-	starts=1
+q1440.cmd.copy a+b c	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB c=AABB^Z
+q1440.cmd.copy /b a+b c	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB c=AABB
+q1440.cmd.copy /y a+b c	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB c=AABB^Z
+q1440.cmd.copy a+b	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AABB^Z b=BB
+q1440.cmd.copy a,b c	OK	0x00000000	-	code=1 says "The syntax of the command is incorrect.|" a=AA b=BB
+q1440.cmd.copy a + b c	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB c=AABB^Z
+q1440.cmd.copy a*+b c	OK	0x00000000	-	code=0 says "a|a1|b|        1 file(s) copied.|" a=AA b=BB c=AAA1BB^Z
+q1440.cmd.copy a+missing c	OK	0x00000000	-	code=0 says "a|        1 file(s) copied.|" a=AA b=BB c=AA^Z
+q1440.cmd.copy missing+b c	OK	0x00000000	-	code=1 says "The system cannot find the file specified.|" a=AA b=BB
+q1440.cmd.copy missing1+missing2 c	OK	0x00000000	-	code=1 says "The system cannot find the file specified.|" a=AA b=BB
+q1440.cmd.copy a c	OK	0x00000000	-	code=0 says "        1 file(s) copied.|" a=AA b=BB c=AA
+q1440.cmd.copy /a a c	OK	0x00000000	-	code=0 says "        1 file(s) copied.|" a=AA b=BB c=AA^Z
+q1440.cmd.copy a+b+a c	OK	0x00000000	-	code=0 says "a|b|a|        1 file(s) copied.|" a=AA b=BB c=AABBAA^Z
+q1440.cmd.copy a? c	OK	0x00000000	-	code=0 says "a|a1|        1 file(s) copied.|" a=AA b=BB c=AAA1^Z
+q1440.cmd.copy a+b d	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB d\a=AABB^Z
+q1440.cmd.copy a+b d\x	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB d\x=AABB^Z
+q1440.cmd.copy a+nul c	OK	0x00000000	-	code=0 says "a|nul|        1 file(s) copied.|" a=AA b=BB c=AA^Z
+q1440.cmd.copy a+,,	OK	0x00000000	-	code=0 says "        1 file(s) copied.|" a=AA b=BB
+q1440.cmd.copy /v a+b c	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB c=AABB^Z
+q1440.cmd.copy a+b nul	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB
+q1440.cmd.copy /b a+b a	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AABB b=BB
+q1440.cmd.copy /b a+b b	OK	0x00000000	-	code=0 says "a|        1 file(s) copied.|" a=AA b=AA
+q1440.cmd.copy missing c	OK	0x00000000	-	code=1 says "The system cannot find the file specified.|" a=AA b=BB
+q1440.cmd.copy a b+c	OK	0x00000000	-	code=1 says "The syntax of the command is incorrect.|" a=AA b=BB
+q1440.cmd.end	INFO	-	-	starts=1
+q1440.hive.HKLM_and_HKLM	OK	0x00000000	-	RegSaveKey=0; first=0 second=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.HKLM_and_HKU	OK	0x00000000	-	RegSaveKey=0; first=0 second=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.HKU_and_HKLM	OK	0x00000000	-	RegSaveKey=0; first=0 second=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.HKU_and_HKU	OK	0x00000000	-	RegSaveKey=0; first=0 second=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.HKLM_and_RegLoadAppKey	OK	0x00000000	-	RegSaveKey=0; first=0 second, RegLoadAppKey=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.RegLoadAppKey_and_HKLM	OK	0x00000000	-	RegSaveKey=0; RegLoadAppKey=0 second=32; seen by the first: {first,from_a}; loaded again=0 {first,from_a}
+q1440.hive.RegLoadAppKey_twice	OK	0x00000000	-	RegSaveKey=0; RegLoadAppKey=0 second, RegLoadAppKey=0; seen by the first: {first,from_a,from_b} by the second: {first,from_a,from_b}; loaded again=0 {first,from_a,from_b}
+q1440.hive.HKLM_and_HKLM.another_process	OK	0x00000000	-	RegSaveKey=0; first=0 second, in another process=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.HKLM_same_name_twice	OK	0x00000000	-	RegSaveKey=0; first=0 second=0; seen by the first: {first,from_a,from_b}; unload=0; loaded again=0 {first,from_a,from_b}
+q1440.hive.HKLM_and_HKLM.name_by_another_path	OK	0x00000000	-	RegSaveKey=0; first=0 second=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.HKLM_and_HKLM.a_copy_of_the_file	OK	0x00000000	-	RegSaveKey=0; first=0 second=0; seen by the first: {first,from_a} by the second: {first,from_b}; unload=0 unload the second=0; loaded again=0 {first,from_a}
+q1440.hive.HKLM_twice_with_a_hard_link	OK	0x00000000	-	RegSaveKey=0; first=0 second=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.end	INFO	-	-	starts=1
+q1440.nul.NtDeleteKey	OK	0x00000000	-	NtCreateKey(a NUL b)=00000000 NtDeleteKey=0; opened again=C0000034; the parent goes=0
+q1440.nul.RegDeleteTreeW_above	OK	0x00000000	-	NtCreateKey(a NUL b)=00000000 RegDeleteTreeW=2; opened again=00000000 ; then NtDeleteKey=0; the parent goes=0
+q1440.nul.RegDeleteKeyW(a)	OK	0x00000000	-	NtCreateKey(a NUL b)=00000000 RegDeleteKeyW=2; opened again=00000000 ; then NtDeleteKey=0; the parent goes=0
+q1440.nul.NtDeleteKey_of_the_parent	OK	0x00000000	-	NtCreateKey(a NUL b)=00000000 NtDeleteKey=C0000121; opened again=00000000 ; then NtDeleteKey=0; the parent goes=0
+q1440.nul.RegRenameKey	OK	0x00000000	-	NtCreateKey(a NUL b)=00000000 RegRenameKey=0; opened again=C0000034; the parent goes=0
+q1440.nul.RegEnumKeyEx	OK	0x00000000	-	NtCreateKey(a NUL b)=00000000 RegEnumKeyExW=0 length=3 name=a; opened again=00000000 ; then NtDeleteKey=0; the parent goes=0
+q1440.nul.end	INFO	-	-	starts=1
+q1440.vers.C:\Windows\System32\Speech\Common\sapi.dll	OK	0x00000000	-	version 5.3.32404.0 type=2 subtype=0 os=40004 product=5.3
+q1440.vers.C:\Windows\System32\sapi.dll	OK	0x00000000	-	version none/2
+q1440.vers.C:\Windows\twain_32.dll	OK	0x00000000	-	version 1.7.1.3 type=2 subtype=0 os=10004 product=1.7
+q1440.vers.C:\Windows\System32\twain_32.dll	OK	0x00000000	-	version none/2
+q1440.vers.C:\Windows\System32\msxml.dll	OK	0x00000000	-	version none/2
+q1440.vers.C:\Windows\System32\d3drm.dll	OK	0x00000000	-	version none/2
+q1440.vers.C:\Windows\System32\dplay.dll	OK	0x00000000	-	version none/2
+q1440.vers.C:\Windows\System32\wnaspi32.dll	OK	0x00000000	-	version none/2
+q1440.vers.C:\Windows\System32\winmm.dll	OK	0x00000000	-	version 6.2.26100.7309 type=2 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\winspool.drv	OK	0x00000000	-	version 6.2.26100.33822 type=3 subtype=1 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\wshom.ocx	OK	0x00000000	-	version 6.2.26100.33648 type=2 subtype=0 os=4 product=10.0
+q1440.vers.C:\Windows\System32\wscript.exe	OK	0x00000000	-	version 6.2.26100.33648 type=1 subtype=0 os=4 product=10.0
+q1440.vers.C:\Windows\explorer.exe	OK	0x00000000	-	version 6.2.26100.33822 type=1 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\notepad.exe	OK	0x00000000	-	version 6.2.26100.7309 type=1 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\regedit.exe	OK	0x00000000	-	version 6.2.26100.32995 type=1 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\kernel32.dll	OK	0x00000000	-	version 6.2.26100.34029 type=2 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\drivers\ntfs.sys	OK	0x00000000	-	version 10.0.26100.34029 type=3 subtype=7 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\drivers\tcpip.sys	OK	0x00000000	-	version 10.0.26100.34029 type=3 subtype=6 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\win32k.sys	OK	0x00000000	-	version 10.0.26100.34029 type=3 subtype=7 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\hal.dll	OK	0x00000000	-	version 10.0.26100.32860 type=2 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\ntoskrnl.exe	OK	0x00000000	-	version 10.0.26100.34029 type=1 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\twain.dll	OK	0x00000000	-	version none/2
+q1440.vers.C:\Windows\System32\dpnet.dll	OK	0x00000000	-	version 10.0.26100.32860 type=2 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\quartz.dll	OK	0x00000000	-	version 6.2.26100.33648 type=2 subtype=0 os=40004 product=10.0
+q1440.vers.System32.w.count	OK	0x00000000	-	files=190 versions=24
+q1440.vers.System32.w.6.2.26100.34029	OK	0x00000000	-	19: Windows.System.Launcher.dll Windows.UI.Immersive.dll Windows.UI.Xaml.dll Windows.UI.Xaml.Maps.dll Windows.Web.Http.dll WindowsCodecs.dll winhttp.dll winnsi.dll WinSCard.dll winsta.dll WinTypes.dll winusb.dll wkscli.dll wldp.dll wlidprov.dll WMVDECOD.DLL WPDShextAutoplay.exe ws2_32.dll wuceffects.dll
+q1440.vers.System32.w.6.2.26100.33158	OK	0x00000000	-	6: Windows.System.Profile.HardwareId.dll Windows.Web.Diagnostics.dll winmmbase.dll wshbth.dll wshqos.dll wtsapi32.dll
+q1440.vers.System32.w.6.2.26100.7309	OK	0x00000000	-	21: Windows.System.Profile.PlatformDiagnosticsAndUsageDataSettings.dll Windows.System.Profile.SystemId.dll Windows.System.Profile.SystemManufacturers.dll Windows.System.UserDeviceAssociation.dll Windows.System.UserProfile.DiagnosticsSettings.dll Windows.WARP.JITService.exe WindowsDefaultHeatProcessor.dll wininitext.dll winmm.dll WinSATAPI.dll wisp.dll wkspbrokerAx.dll wlgpclnt.dll wlidfdp.dll wlidnsp.dll WMVXENCD.DLL wpdshext.dll WPDSp.dll wsecedit.dll wudriver.dll WwaExt.dll
+q1440.vers.System32.w.6.2.26100.32684	OK	0x00000000	-	3: Windows.System.Profile.RetailInfo.dll Windows.Web.dll WinRtTracing.dll
+q1440.vers.System32.w.6.2.26100.7019	OK	0x00000000	-	6: Windows.System.RemoteDesktop.dll winrs.exe winrscmd.dll winrshost.exe winrsmgr.dll winrssrv.dll
+q1440.vers.System32.w.6.2.26100.33648	OK	0x00000000	-	16: Windows.System.SystemManagement.dll Windows.UI.Core.TextInput.dll WindowsCodecsExt.dll windowsperformancerecordercontrol.dll winml.dll wintrust.dll wlangpui.dll wlanui.dll WMVSDECD.DLL WMVSENCD.DLL WordBreakers.dll wpnapps.dll wscript.exe wshcon.dll wshom.ocx wusys.dll
+q1440.vers.System32.w.6.2.26100.33296	OK	0x00000000	-	16: Windows.UI.Accessibility.dll Windows.UI.Cred.dll Windows.UI.dll Windows.UI.Input.Inking.dll Windows.UI.Search.dll Windows.UI.Xaml.Controls.dll Windows.UI.Xaml.InkControls.dll Windows.UI.Xaml.Phone.dll Windows.UI.XamlHost.dll windowslivelogin.dll winsku.dll wlidcli.dll wlidcredprov.dll wpnclient.dll WwaApi.dll WWAHost.exe
+q1440.vers.System32.w.6.2.26100.33822	OK	0x00000000	-	26: Windows.UI.CredDialogController.dll Windows.UI.FileExplorer.dll winipcfile.dll winipcsecproc.dll winmsipc.dll winspool.drv wlanapi.dll wlancfg.dll wlanhlp.dll Wldap32.dll WMPhoto.dll WMVENCOD.DLL wow32.dll WSDApi.dll wsdchngr.dll WsmAgent.dll WSManHTTPConfig.exe WSManMigrationPlugin.dll WsmAuto.dll wsmplpxy.dll wsmprovhost.exe WsmRes.dll WsmSvc.dll WsmWmiPl.dll wsp_fs.dll wsp_health.dll
+q1440.vers.System32.w.none/1813	OK	0x00000000	-	2: Windows.UI.Input.Inking.Analysis.dll WinUICohabitation.dll
+q1440.vers.System32.w.6.2.26100.3624	OK	0x00000000	-	2: WindowsManagementServiceWinRt.ProxyStub.dll wmcodecdspps.dll
+q1440.vers.System32.w.6.2.26100.34034	OK	0x00000000	-	1: windowsudk.shellcommon.dll
+q1440.vers.System32.w.6.2.26100.32860	OK	0x00000000	-	5: winhttpcom.dll wininetlui.dll Winlangdb.dll winnlsres.dll wshext.dll
+q1440.vers.System32.w.11.0.26100.34029	OK	0x00000000	-	1: wininet.dll
+q1440.vers.System32.w.6.2.26100.1	OK	0x00000000	-	23: winipsec.dll WinMsoIrmProtector.dll WinRTNetMUAHostServer.exe winshfhc.dll WINSRPC.DLL winver.exe wksprtPS.dll wlanutil.dll wlidres.dll wmdrmsdk.dll wmi.dll wmiclnt.dll wmiprop.dll WofUtil.dll WpPortingLibrary.dll wshhyperv.dll wship6.dll WSHTCPIP.DLL wshunix.dll Wsmselpl.dll Wsmselrr.dll wsnmp32.dll wsock32.dll
+q1440.vers.System32.w.6.2.26100.5074	OK	0x00000000	-	4: WinOpcIrmProtector.dll wmvdspa.dll WPDShServiceObj.dll WsdProviderUtil.dll
+q1440.vers.System32.w.6.2.26100.1882	OK	0x00000000	-	3: winrnr.dll wshrm.dll wsp_sr.dll
+q1440.vers.System32.w.3.53.4.0	OK	0x00000000	-	1: winsqlite3.dll
+q1440.vers.System32.w.2007.94.26100.1	OK	0x00000000	-	3: WinSync.dll WinSyncMetastore.dll WinSyncProviders.dll
+q1440.vers.System32.w.6.2.26100.32234	OK	0x00000000	-	4: wlandlg.dll wlanext.exe wlanpref.dll ws2help.dll
+q1440.vers.System32.w.6.2.26100.33438	OK	0x00000000	-	7: WMADMOD.DLL WMADMOE.DLL wmidcom.dll wmitomi.dll WMSPDMOD.DLL WMSPDMOE.DLL wowreg32.exe
+q1440.vers.System32.w.12.0.26100.1	OK	0x00000000	-	2: WMASF.DLL wmdmps.dll
+q1440.vers.System32.w.12.0.26100.5074	OK	0x00000000	-	1: wmdmlog.dll
+q1440.vers.System32.w.12.0.26100.4202	OK	0x00000000	-	1: wmerror.dll
+q1440.vers.System32.w.12.0.26100.3624	OK	0x00000000	-	17: wmidx.dll WMNetMgr.dll wmp.dll wmpdxm.dll wmpeffects.dll wmploc.DLL wmpps.dll wmpshell.dll wmsgapi.dll WMVCORE.DLL WorkFoldersRes.dll WSClient.dll wshelper.dll wuapi.dll wups.dll wusa.exe wvc.dll
+q1440.vers.end	INFO	-	-	starts=1

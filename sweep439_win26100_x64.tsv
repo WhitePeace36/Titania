@@ -1,0 +1,299 @@
+#oracle v2 suite=q1440pool28 ptr=8 groups=4
+q1440.left.TrySubmitThreadpoolCallback.no_context.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.no_context.leaves_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.TrySubmitThreadpoolCallback.no_context.leaves_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.no_context.leaves_A_again	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=A at_the_end=A
+q1440.left.TrySubmitThreadpoolCallback.no_context.leaves_C_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.no_context.leaves_NULL_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.TrySubmitThreadpoolCallback.no_context.leaves_C_A	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=A at_the_end=A
+q1440.left.TrySubmitThreadpoolCallback.no_context.leaves_A_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.TrySubmitThreadpoolCallback.no_context.leaves_C_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.TrySubmitThreadpoolCallback.no_context.leaves_A_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.no_context.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.no_context.takes_everything_off_the_stack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.A_active_when_made.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.A_active_when_made.leaves_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.TrySubmitThreadpoolCallback.A_active_when_made.leaves_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.A_active_when_made.leaves_A_again	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.TrySubmitThreadpoolCallback.A_active_when_made.leaves_C_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.A_active_when_made.leaves_NULL_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.TrySubmitThreadpoolCallback.A_active_when_made.leaves_C_A	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.TrySubmitThreadpoolCallback.A_active_when_made.leaves_A_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.TrySubmitThreadpoolCallback.A_active_when_made.leaves_C_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.TrySubmitThreadpoolCallback.A_active_when_made.leaves_A_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.A_active_when_made.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.A_active_when_made.takes_everything_off_the_stack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.A_in_the_environment.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.A_in_the_environment.leaves_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.TrySubmitThreadpoolCallback.A_in_the_environment.leaves_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.A_in_the_environment.leaves_A_again	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.TrySubmitThreadpoolCallback.A_in_the_environment.leaves_C_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.A_in_the_environment.leaves_NULL_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.TrySubmitThreadpoolCallback.A_in_the_environment.leaves_C_A	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.TrySubmitThreadpoolCallback.A_in_the_environment.leaves_A_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.TrySubmitThreadpoolCallback.A_in_the_environment.leaves_C_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.TrySubmitThreadpoolCallback.A_in_the_environment.leaves_A_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.A_in_the_environment.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.TrySubmitThreadpoolCallback.A_in_the_environment.takes_everything_off_the_stack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Work.no_context.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Work.no_context.leaves_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Work.no_context.leaves_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Work.no_context.leaves_A_again	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=A at_the_end=A
+q1440.left.Work.no_context.leaves_C_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Work.no_context.leaves_NULL_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Work.no_context.leaves_C_A	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=A at_the_end=A
+q1440.left.Work.no_context.leaves_A_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Work.no_context.leaves_C_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Work.no_context.leaves_A_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Work.no_context.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Work.no_context.takes_everything_off_the_stack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Work.A_active_when_made.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Work.A_active_when_made.leaves_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Work.A_active_when_made.leaves_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Work.A_active_when_made.leaves_A_again	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.Work.A_active_when_made.leaves_C_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Work.A_active_when_made.leaves_NULL_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Work.A_active_when_made.leaves_C_A	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.Work.A_active_when_made.leaves_A_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Work.A_active_when_made.leaves_C_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Work.A_active_when_made.leaves_A_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Work.A_active_when_made.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Work.A_active_when_made.takes_everything_off_the_stack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Work.A_in_the_environment.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Work.A_in_the_environment.leaves_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Work.A_in_the_environment.leaves_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Work.A_in_the_environment.leaves_A_again	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.Work.A_in_the_environment.leaves_C_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Work.A_in_the_environment.leaves_NULL_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Work.A_in_the_environment.leaves_C_A	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.Work.A_in_the_environment.leaves_A_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Work.A_in_the_environment.leaves_C_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Work.A_in_the_environment.leaves_A_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Work.A_in_the_environment.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Work.A_in_the_environment.takes_everything_off_the_stack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Work.A_active_when_submitted_only.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Work.A_active_when_submitted_only.leaves_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Work.A_active_when_submitted_only.leaves_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Work.A_active_when_submitted_only.leaves_A_again	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=A at_the_end=A
+q1440.left.Work.A_active_when_submitted_only.leaves_C_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Work.A_active_when_submitted_only.leaves_NULL_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Work.A_active_when_submitted_only.leaves_C_A	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=A at_the_end=A
+q1440.left.Work.A_active_when_submitted_only.leaves_A_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Work.A_active_when_submitted_only.leaves_C_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Work.A_active_when_submitted_only.leaves_A_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Work.A_active_when_submitted_only.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Work.A_active_when_submitted_only.takes_everything_off_the_stack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Timer.no_context.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Timer.no_context.leaves_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Timer.no_context.leaves_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Timer.no_context.leaves_A_again	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=A at_the_end=A
+q1440.left.Timer.no_context.leaves_C_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Timer.no_context.leaves_NULL_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Timer.no_context.leaves_C_A	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=A at_the_end=A
+q1440.left.Timer.no_context.leaves_A_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Timer.no_context.leaves_C_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Timer.no_context.leaves_A_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Timer.no_context.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Timer.no_context.takes_everything_off_the_stack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Timer.A_active_when_made.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Timer.A_active_when_made.leaves_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Timer.A_active_when_made.leaves_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Timer.A_active_when_made.leaves_A_again	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.Timer.A_active_when_made.leaves_C_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Timer.A_active_when_made.leaves_NULL_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Timer.A_active_when_made.leaves_C_A	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.Timer.A_active_when_made.leaves_A_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Timer.A_active_when_made.leaves_C_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Timer.A_active_when_made.leaves_A_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Timer.A_active_when_made.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Timer.A_active_when_made.takes_everything_off_the_stack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Timer.A_in_the_environment.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Timer.A_in_the_environment.leaves_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Timer.A_in_the_environment.leaves_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Timer.A_in_the_environment.leaves_A_again	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.Timer.A_in_the_environment.leaves_C_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Timer.A_in_the_environment.leaves_NULL_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Timer.A_in_the_environment.leaves_C_A	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.Timer.A_in_the_environment.leaves_A_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Timer.A_in_the_environment.leaves_C_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Timer.A_in_the_environment.leaves_A_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Timer.A_in_the_environment.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Timer.A_in_the_environment.takes_everything_off_the_stack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Timer.A_active_when_submitted_only.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Timer.A_active_when_submitted_only.leaves_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Timer.A_active_when_submitted_only.leaves_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Timer.A_active_when_submitted_only.leaves_A_again	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=A at_the_end=A
+q1440.left.Timer.A_active_when_submitted_only.leaves_C_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Timer.A_active_when_submitted_only.leaves_NULL_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Timer.A_active_when_submitted_only.leaves_C_A	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=A at_the_end=A
+q1440.left.Timer.A_active_when_submitted_only.leaves_A_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Timer.A_active_when_submitted_only.leaves_C_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Timer.A_active_when_submitted_only.leaves_A_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Timer.A_active_when_submitted_only.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Timer.A_active_when_submitted_only.takes_everything_off_the_stack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Wait.no_context.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Wait.no_context.leaves_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Wait.no_context.leaves_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Wait.no_context.leaves_A_again	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=A at_the_end=A
+q1440.left.Wait.no_context.leaves_C_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Wait.no_context.leaves_NULL_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Wait.no_context.leaves_C_A	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=A at_the_end=A
+q1440.left.Wait.no_context.leaves_A_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Wait.no_context.leaves_C_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Wait.no_context.leaves_A_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Wait.no_context.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Wait.no_context.takes_everything_off_the_stack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Wait.A_active_when_made.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Wait.A_active_when_made.leaves_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Wait.A_active_when_made.leaves_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Wait.A_active_when_made.leaves_A_again	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.Wait.A_active_when_made.leaves_C_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Wait.A_active_when_made.leaves_NULL_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Wait.A_active_when_made.leaves_C_A	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.Wait.A_active_when_made.leaves_A_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Wait.A_active_when_made.leaves_C_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Wait.A_active_when_made.leaves_A_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Wait.A_active_when_made.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Wait.A_active_when_made.takes_everything_off_the_stack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Wait.A_in_the_environment.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Wait.A_in_the_environment.leaves_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Wait.A_in_the_environment.leaves_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Wait.A_in_the_environment.leaves_A_again	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.Wait.A_in_the_environment.leaves_C_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Wait.A_in_the_environment.leaves_NULL_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Wait.A_in_the_environment.leaves_C_A	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left.Wait.A_in_the_environment.leaves_A_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Wait.A_in_the_environment.leaves_C_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left.Wait.A_in_the_environment.leaves_A_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Wait.A_in_the_environment.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Wait.A_in_the_environment.takes_everything_off_the_stack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left.Wait.A_active_when_submitted_only.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Wait.A_active_when_submitted_only.leaves_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Wait.A_active_when_submitted_only.leaves_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Wait.A_active_when_submitted_only.leaves_A_again	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=A at_the_end=A
+q1440.left.Wait.A_active_when_submitted_only.leaves_C_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Wait.A_active_when_submitted_only.leaves_NULL_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Wait.A_active_when_submitted_only.leaves_C_A	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=A at_the_end=A
+q1440.left.Wait.A_active_when_submitted_only.leaves_A_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Wait.A_active_when_submitted_only.leaves_C_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=C at_the_end=C
+q1440.left.Wait.A_active_when_submitted_only.leaves_A_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Wait.A_active_when_submitted_only.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.Wait.A_active_when_submitted_only.takes_everything_off_the_stack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left.end	INFO	-	-	starts=1
+q1440.left_old.QueueUserWorkItem.no_context.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.QueueUserWorkItem.no_context.leaves_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.QueueUserWorkItem.no_context.leaves_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.QueueUserWorkItem.no_context.leaves_A_again	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.QueueUserWorkItem.no_context.leaves_C_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.QueueUserWorkItem.no_context.leaves_NULL_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.QueueUserWorkItem.no_context.leaves_C_A	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.QueueUserWorkItem.no_context.leaves_A_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.QueueUserWorkItem.no_context.leaves_C_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.QueueUserWorkItem.no_context.leaves_A_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.QueueUserWorkItem.no_context.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.QueueUserWorkItem.no_context.takes_everything_off_the_stack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.QueueUserWorkItem.A_active_when_made.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.QueueUserWorkItem.A_active_when_made.leaves_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left_old.QueueUserWorkItem.A_active_when_made.leaves_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left_old.QueueUserWorkItem.A_active_when_made.leaves_A_again	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left_old.QueueUserWorkItem.A_active_when_made.leaves_C_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left_old.QueueUserWorkItem.A_active_when_made.leaves_NULL_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left_old.QueueUserWorkItem.A_active_when_made.leaves_C_A	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left_old.QueueUserWorkItem.A_active_when_made.leaves_A_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left_old.QueueUserWorkItem.A_active_when_made.leaves_C_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left_old.QueueUserWorkItem.A_active_when_made.leaves_A_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left_old.QueueUserWorkItem.A_active_when_made.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left_old.QueueUserWorkItem.A_active_when_made.takes_everything_off_the_stack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.no_context.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.no_context.leaves_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.no_context.leaves_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.no_context.leaves_A_again	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.no_context.leaves_C_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.no_context.leaves_NULL_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.no_context.leaves_C_A	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.no_context.leaves_A_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.no_context.leaves_C_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.no_context.leaves_A_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.no_context.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.no_context.takes_everything_off_the_stack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.A_active_when_made.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.A_active_when_made.leaves_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left_old.CreateTimerQueueTimer.A_active_when_made.leaves_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.A_active_when_made.leaves_A_again	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left_old.CreateTimerQueueTimer.A_active_when_made.leaves_C_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.A_active_when_made.leaves_NULL_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left_old.CreateTimerQueueTimer.A_active_when_made.leaves_C_A	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left_old.CreateTimerQueueTimer.A_active_when_made.leaves_A_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left_old.CreateTimerQueueTimer.A_active_when_made.leaves_C_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left_old.CreateTimerQueueTimer.A_active_when_made.leaves_A_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.A_active_when_made.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left_old.CreateTimerQueueTimer.A_active_when_made.takes_everything_off_the_stack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.no_context.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.no_context.leaves_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.no_context.leaves_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.no_context.leaves_A_again	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.no_context.leaves_C_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.no_context.leaves_NULL_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.no_context.leaves_C_A	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.no_context.leaves_A_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.no_context.leaves_C_C	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=C next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.no_context.leaves_A_NULL	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.no_context.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.no_context.takes_everything_off_the_stack	OK	0x00000000	-	 exit=27; callback: on_entry=none at_the_end=none next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.A_active_when_made.leaves_nothing	OK	0x00000000	-	 exit=27; callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=none at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.A_active_when_made.leaves_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left_old.RegisterWaitForSingleObject.A_active_when_made.leaves_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.A_active_when_made.leaves_A_again	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left_old.RegisterWaitForSingleObject.A_active_when_made.leaves_C_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.A_active_when_made.leaves_NULL_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left_old.RegisterWaitForSingleObject.A_active_when_made.leaves_C_A	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=A
+q1440.left_old.RegisterWaitForSingleObject.A_active_when_made.leaves_A_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left_old.RegisterWaitForSingleObject.A_active_when_made.leaves_C_C	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=C
+q1440.left_old.RegisterWaitForSingleObject.A_active_when_made.leaves_A_NULL	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.A_active_when_made.RtlFreeThreadActivationContextStack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left_old.RegisterWaitForSingleObject.A_active_when_made.takes_everything_off_the_stack	OK	0x00000000	-	 exit=C0150010; callback: on_entry=A at_the_end=none
+q1440.left_old.end	INFO	-	-	starts=1
+q1440.many.10.then_one_with_A_that_leaves_nothing	OK	0x00000000	-	 exit=27; 10 left callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=C at_the_end=C
+q1440.many.4095.then_one_with_A_that_leaves_nothing	OK	0x00000000	-	 exit=27; 4095 left callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=C at_the_end=C
+q1440.many.4096.then_one_with_A_that_leaves_nothing	OK	0x00000000	-	 exit=27; 4096 left callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=C at_the_end=C
+q1440.many.4097.then_one_with_A_that_leaves_nothing	OK	0x00000000	-	 exit=27; 4097 left callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=C at_the_end=C
+q1440.many.4200.then_one_with_A_that_leaves_nothing	OK	0x00000000	-	 exit=27; 4200 left callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=C at_the_end=C
+q1440.many.20000.then_one_with_A_that_leaves_nothing	OK	0x00000000	-	 exit=27; 20000 left callback: on_entry=A at_the_end=A next(same thread::yes) on_entry=C at_the_end=C
+q1440.many.10.then_one_with_A_that_leaves_C	OK	0x00000000	-	 exit=C015000F; 10 left callback: on_entry=A at_the_end=C
+q1440.many.4095.then_one_with_A_that_leaves_C	OK	0x00000000	-	 exit=C015000F; 4095 left callback: on_entry=A at_the_end=C
+q1440.many.4096.then_one_with_A_that_leaves_C	OK	0x00000000	-	 exit=C015000F; 4096 left callback: on_entry=A at_the_end=C
+q1440.many.4097.then_one_with_A_that_leaves_C	OK	0x00000000	-	 exit=C015000F; 4097 left callback: on_entry=A at_the_end=C
+q1440.many.4200.then_one_with_A_that_leaves_C	OK	0x00000000	-	 exit=C015000F; 4200 left callback: on_entry=A at_the_end=C
+q1440.many.20000.then_one_with_A_that_leaves_C	OK	0x00000000	-	 exit=C015000F; 20000 left callback: on_entry=A at_the_end=C
+q1440.many.end	INFO	-	-	starts=1
+q1440.wait.never_set.SetThreadpoolWaitEx(NULL)	OK	0x00000000	-	 result=no/kept event_still_set=no callbacks: before=0 after=0 | again=no/kept
+q1440.wait.never_set.SetThreadpoolWait(NULL)	OK	0x00000000	-	 event_still_set=no callbacks: before=0 after=0
+q1440.wait.never_set.SetThreadpoolWaitEx(another_event_set)	OK	0x00000000	-	 result=no/kept event_still_set=no callbacks: before=0 after=1
+q1440.wait.never_set.SetThreadpoolWaitEx(another_event_not_set)	OK	0x00000000	-	 result=no/kept event_still_set=no callbacks: before=0 after=0 | again=yes
+q1440.wait.never_set.WaitForThreadpoolWaitCallbacks(cancel)	OK	0x00000000	-	 event_still_set=no callbacks: before=0 after=0
+q1440.wait.never_set.CloseThreadpoolWait	OK	0x00000000	-	 event_still_set=no callbacks: before=0 after=0
+q1440.wait.set_not_due.SetThreadpoolWaitEx(NULL)	OK	0x00000000	-	 result=yes event_still_set=no callbacks: before=0 after=0 | again=no/kept
+q1440.wait.set_not_due.SetThreadpoolWait(NULL)	OK	0x00000000	-	 event_still_set=no callbacks: before=0 after=0
+q1440.wait.set_not_due.SetThreadpoolWaitEx(another_event_set)	OK	0x00000000	-	 result=yes event_still_set=no callbacks: before=0 after=1
+q1440.wait.set_not_due.SetThreadpoolWaitEx(another_event_not_set)	OK	0x00000000	-	 result=yes event_still_set=no callbacks: before=0 after=0 | again=yes
+q1440.wait.set_not_due.WaitForThreadpoolWaitCallbacks(cancel)	OK	0x00000000	-	 event_still_set=no callbacks: before=0 after=0
+q1440.wait.set_not_due.CloseThreadpoolWait	OK	0x00000000	-	 event_still_set=no callbacks: before=0 after=0
+q1440.wait.queued_behind_a_busy_pool.SetThreadpoolWaitEx(NULL)	OK	0x00000000	-	 result=no/kept event_still_set=no callbacks: before=0 after=1 | again=no/kept
+q1440.wait.queued_behind_a_busy_pool.SetThreadpoolWait(NULL)	OK	0x00000000	-	 event_still_set=no callbacks: before=0 after=1
+q1440.wait.queued_behind_a_busy_pool.SetThreadpoolWaitEx(another_event_set)	OK	0x00000000	-	 result=no/kept event_still_set=no callbacks: before=0 after=2
+q1440.wait.queued_behind_a_busy_pool.SetThreadpoolWaitEx(another_event_not_set)	OK	0x00000000	-	 result=no/kept event_still_set=no callbacks: before=0 after=1 | again=yes
+q1440.wait.queued_behind_a_busy_pool.WaitForThreadpoolWaitCallbacks(cancel)	OK	0x00000000	-	 event_still_set=no callbacks: before=0 after=0
+q1440.wait.queued_behind_a_busy_pool.CloseThreadpoolWait	OK	0x00000000	-	 event_still_set=no callbacks: before=0 after=0
+q1440.wait.runs.SetThreadpoolWaitEx(NULL)	OK	0x00000000	-	 result=no/kept event_still_set=no callbacks: before=0 after=1 | again=no/kept
+q1440.wait.runs.SetThreadpoolWait(NULL)	OK	0x00000000	-	 event_still_set=no callbacks: before=0 after=1
+q1440.wait.runs.SetThreadpoolWaitEx(another_event_set)	OK	0x00000000	-	 result=no/kept event_still_set=no callbacks: before=0 after=1
+q1440.wait.runs.SetThreadpoolWaitEx(another_event_not_set)	OK	0x00000000	-	 result=no/kept event_still_set=no callbacks: before=0 after=1 | again=yes
+q1440.wait.runs.WaitForThreadpoolWaitCallbacks(cancel)	OK	0x00000000	-	 event_still_set=no callbacks: before=0 after=1
+q1440.wait.runs.CloseThreadpoolWait	OK	0x00000000	-	 event_still_set=no callbacks: before=0 after=1
+q1440.wait.is_over.SetThreadpoolWaitEx(NULL)	OK	0x00000000	-	 result=no/kept event_still_set=no callbacks: before=1 after=0 | again=no/kept
+q1440.wait.is_over.SetThreadpoolWait(NULL)	OK	0x00000000	-	 event_still_set=no callbacks: before=1 after=0
+q1440.wait.is_over.SetThreadpoolWaitEx(another_event_set)	OK	0x00000000	-	 result=no/kept event_still_set=no callbacks: before=1 after=1
+q1440.wait.is_over.SetThreadpoolWaitEx(another_event_not_set)	OK	0x00000000	-	 result=no/kept event_still_set=no callbacks: before=1 after=0 | again=yes
+q1440.wait.is_over.WaitForThreadpoolWaitCallbacks(cancel)	OK	0x00000000	-	 event_still_set=no callbacks: before=1 after=0
+q1440.wait.is_over.CloseThreadpoolWait	OK	0x00000000	-	 event_still_set=no callbacks: before=1 after=0
+q1440.wait.end	INFO	-	-	starts=31

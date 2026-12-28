@@ -1,0 +1,93 @@
+#oracle v2 suite=s125 ptr=8 groups=11
+q1440.rp_sec_sys.S125-RP-01.sddl_error_split	OK	1	0	q5=0/1804 a4=0/87 b3=0/87 x6=0/87 e6=0/87 emp=1/0/28 dp=1/0/28 low=0/87/0
+q1440.rp_sec_sys.S125-RP-02.getusernameex_formats	OK	1	0	u0=0/1332/256 s0=0/234/1 sm=0/234/1/88 ok=1/kept/1/1 bad=0/87,0/87
+q1440.rp_sec_sys.S125-RP-03.process_dpi_awareness	OK	1	0	nullh=00000000/1 curh=00000000/1 badh=80070057/-1 invh=80070057/-1
+q1440.rp_sec_sys.S125-RP-04.monitor_dpi_invalid	OK	1	0	t0=00000000/1 t1=00000000/1 t2=80070032/0 t3=800700A0/77/88 t99=800700A0/77/88 tm1=800700A0/77/88 badm=80070006/77/88 nullm=80070006/77/88
+q1440.rp_sec_sys.S125-RP-05.expand_env_for_user	OK	1	0	nt_cust=1/203/0/1 nt_sys=1/203/1 tk_cust=1/203/0/1 sm=0/122 badt=0/6
+q1440.rp_sec_sys.S125-RP-06.power_active_scheme	OK	1	0	nullk=0/1 hklm=0/1 badk=0/1
+q1440.rp_sec_sys.S125-RP-07.dwm_attr_timing	OK	1	0	a0=80070057 a21=80070057 a99=80070057 set2=80070057 cb=80070057/80070057/00000000 a37=00000000/80070057 a9=80070057/8007007A/00000000/00000000 ti=88980090/80070057
+q1440.rp_sec_sys.end	INFO	-	-	starts=1
+q1440.rp_path_reg_cab.S125-RP-08.fullpath_drive_env	OK	1	0	s1=1 b1=Q:\file.txt b2=Q:\sub2\f.txt b3=Q:\file.txt b4=Q:\file.txt
+q1440.rp_path_reg_cab.S125-RP-09.outline_tm_sysfont	OK	1	0	base=232 n0=264 n1=264 sz=264 em=13 pf=33 off=232,246,260,262 fam=System face=System sty=<empty> full=<empty>
+q1440.rp_path_reg_cab.S125-RP-10.getmetafilebitsex	OK	1	0	sz=44/kept r0=0/kept/1 r8=0/kept/1 rex=44/kept bad=0/6
+q1440.rp_path_reg_cab.S125-RP-11.ntquerymultiplevaluekey	OK	1	0	q0=80000005/0/14 qsm=80000005/8/14 qok=00000000/14/14/0,4,8/1,4,6/1
+q1440.rp_path_reg_cab.S125-RP-12.reggetvalue_multisz	OK	1	0	m0=0/4/0/4 m1=0/10/0/8 m2=0/12/0/10 m3=0/8/0/6
+q1440.rp_path_reg_cab.S125-RP-13.getenhmetafileheader_cutoff	OK	1	0	sz=108 n87=0/122/0 n88=88/kept/1 n100=100/kept/1 n107=100/kept/1 n108=108/kept/1
+q1440.rp_path_reg_cab.S125-RP-14.fci_typecompress_matrix	OK	1	0	t0=1/0 t1=1/0 t2=0/5 t3=0/8 t4=0/5 t15=0/2
+q1440.rp_path_reg_cab.S125-RP-15.toolhelp_siblings	OK	1	0	mod=0/24,0/6,0/24 thr=0/24,0/6,0/24 heap=0/24,0/6,0/24
+q1440.rp_path_reg_cab.end	INFO	-	-	starts=1
+q1440.wo_seh_rtl.S125-WO-16.veh_vch_ordering	OK	1	0	ord=F2,F1,B vch=1 rem=1,1,1,1 dup=0,0,0,0
+q1440.wo_seh_rtl.S125-WO-17.raiseexception_fields	OK	1	0	c20=15/10/24/00000080 narg=0/00000080 fl=00000080 b28=30001255
+q1440.wo_seh_rtl.S125-WO-18.uef_encode_pointer	OK	1	0	uef=1/1 enc=1/1/1/1/1
+q1440.wo_seh_rtl.S125-WO-19.isbadptr_leniency	OK	1	0	r0=0/0/0 r1=1/0/1/1 w0=0/0/0 w1=1/1/0/1 cp=1/0/1 le=kept
+q1440.wo_seh_rtl.S125-WO-20.isbadstringptr_guard	OK	1	0	z=0/0/1/1 w=0/0/1 a=0/0/1
+q1440.wo_seh_rtl.S125-WO-21.rtl_capture_backtrace	OK	1	0	c0=0/0/1 c1=1/1/1 c8=1/1 sk=0/0/1 nh=1
+q1440.wo_seh_rtl.S125-WO-22.rtl_crc32_random	OK	1	0	cnull=00000000 cz=12345678 cstd=CBF43926 cinc=1 r1=1/0 r2=1/1
+q1440.wo_seh_rtl.S125-WO-23.rtl_compress_decompress	OK	1	0	lzz=00000117/6 lz=C0000023/00000000/00000000/1 frag=00000000/16/1 xh=C00000E8/C00000E8/00000000/C0000242 xfrag=C000025F badf=C000025F
+q1440.wo_seh_rtl.S125-WO-24.rtl_ipv4_ipv6	OK	1	0	v4s=C000000D/00000000/C000000D/00000000/8 tr=00000000/1 v4n=C000000D/8 v4sm=C000000D/8 v6n=C000000D/4 v6sm=C000000D/4
+q1440.wo_seh_rtl.end	INFO	-	-	starts=1
+q1440.wo_res_sys.S125-WO-25.resource_load_free	OK	1	0	ok=1/1/1/0 nulls=1/0/kept/1/87/0/87 miss=1813/1814/1815
+q1440.wo_res_sys.S125-WO-26.loadstringw_matrix	CRASH:C0000409	-	-	-
+q1440.wo_res_sys.S125-WO-27.loadstringa_matrix	CRASH:C0000005	-	-	-
+q1440.wo_res_sys.S125-WO-28.enum_resources_stop	OK	1	0	ts=0/15106/1 tf=1/kept/1 ns=0/15106/1 nf=1/kept/1 ls=0/15106/1 lf=1/0/1 miss=1813/1814
+q1440.wo_res_sys.S125-WO-29.enum_resources_ex	OK	1	0	badf=0/87,0/87,0/87 ln=1/1 val=1/1 lmiss=1/0/1
+q1440.wo_res_sys.S125-WO-30.productinfo_wow64_2	OK	1	0	gp5=0/0 gp60=1/1 gp699=1/1 gp10=1/1 gp10s=1/1 gpn=0/kept w2n=1/kept w2c=1/0000/8664 w2nn=1/0000 w2b=0/6
+q1440.wo_res_sys.S125-WO-31.memstat_vermask_compname	OK	1	0	gms=0/87,0/87,0/87,1/1,-1/3221225477 vcm=80000000000000DB cne=0/87,0/87 csm=0/234/0,0/111
+q1440.wo_res_sys.end	INFO	-	-	starts=3
+q1440.wo_pathcch.S125-WO-32.pathcch_canonicalize	OK	1	0	c0=80070057/80070057 bf=80070057/80070057/80070057 drv=00000000/C:\,00000000/C: dot=00000000/C:\a\c sm=8007007A/0 sl=00000000/C:\a\b\
+q1440.wo_pathcch.S125-WO-33.pathcch_combine_append	OK	1	0	nn=80070057 comb=00000000/C:\b app=00000000/C:\a\b abs=00000000/D:\x tr=00000000/C:\a\b\ sm=8007007A/0
+q1440.wo_pathcch.S125-WO-34.pathcch_backslash	OK	1	0	z0=8007007A/80070057 emp=00000001/0/8 add=00000000/C:\a\/5/5 dup=00000001/5/5 tight=8007007A rdir=00000000/C:\a/4/6 rrt=00000001/C:\/2/8
+q1440.wo_pathcch.S125-WO-35.pathcch_root_prefix	OK	1	0	rfs=00000000/C:\a,00000000/C:\,00000001/C:\ rel=00000000/foo,00000000/,00000001/ str=00000000/C:\,00000001,80070057/0 sk=00000000/97,80070057 pre=00000000/C:\a,00000000/\\srv\sh\f,00000001 isr=1/0/1/0/0
+q1440.wo_pathcch.S125-WO-36.pathcch_extension	OK	1	0	find=00000000/.txt,00000000/1,80070057 add=00000000/foo.txt,00000001,00000000/foo,00000000/foo,80070057/80070057/80070057 ren=00000000/foo.md,00000000/foo,00000001
+q1440.wo_pathcch.end	INFO	-	-	starts=1
+q1440.wo_vol_file.S125-WO-37.getdrivetype_matrix	OK	1	0	null=3 csl=3 c=3 sl=3 win=1 winsl=3 bad=1 pipe=0 emp=1
+q1440.wo_vol_file.S125-WO-38.volinfo_mountpoint	OK	1	0	vic=1/kept vifs=0/24,0/234 viok=1/255/NTFS vmc=0/123 vmsm=0/206 vmok=1/234/49/1 vmdir=0/4390
+q1440.wo_vol_file.S125-WO-39.volpathname_drivestrings	OK	1	0	vpn=0/123,0/87,1/C:,0/206/0,1/C:\ lds=1/1/1/1 ldsa=1/1
+q1440.wo_vol_file.S125-WO-40.querydosdevice_temppath2	OK	1	0	qsm=0/122 qok=1/1/1 qemp=0/6 qcsl=0/6 qmiss=0/2 q0=0/122 tp2=1/1/1/1
+q1440.wo_vol_file.S125-WO-41.createhardlink_matrix	OK	1	0	sa=1/kept ok=1/kept ex=0/183 dir=0/5 miss=0/2 tr=0/267
+q1440.wo_vol_file.S125-WO-42.finalpath_compressed_attr	OK	1	0	fp=1/1/1/1/1 fpb=0/87,68/0 fpsm=1/8,1/0 cfs=5/0/kept,0/kept,1/2,3 gfa=0/87,0/3
+q1440.wo_vol_file.end	INFO	-	-	starts=1
+q1440.wo_env_con_tmr.S125-WO-43.envvar_expand_bounds	CRASH:C0000005	-	-	-
+q1440.wo_env_con_tmr.S125-WO-44.utf8_utf7_symbol_flags	OK	1	0	m8f=2/kept,2/kept,2/kept,2/kept m8b=0/1113,0/1113,0/1113,0/1113 w8f=2/kept,2/kept,2/kept,2/kept,0/1113 cp7=0/1004,0/1004 cp42=0/1004,0/1113,1/65
+q1440.wo_env_con_tmr.S125-WO-45.codepage_consolecp	OK	1	0	iv=0,0,0,0,0,1,1,1,1,0 con=0/87,1/kept,0/87,1/kept
+q1440.wo_env_con_tmr.S125-WO-46.console_screen_buffer	CRASH:C0000005	-	-	-
+q1440.wo_env_con_tmr.S125-WO-47.console_title_input	OK	1	0	inv=0/6,0/6 tit=1/0/15/1/15/1
+q1440.wo_env_con_tmr.S125-WO-48.timer_queue_matrix	OK	1	0	ncb=1/kept inf=1/258 chgbq=1/kept chgok=1/0 delbq=1/kept delok=1/1
+q1440.wo_env_con_tmr.S125-WO-49.memory_resource_notif	OK	1	0	cr=1/1/1/87 qlo=1/1 set=0/5 qn=0/87,0/87 qev=1/kept/1
+q1440.wo_env_con_tmr.S125-WO-50.shlwapi_logical_bytesize	OK	1	0	cmp=-1,-1,-1,-1,-1 exerr=80070057/80070057/80070057/8007007A/0 ex1=1.15 KB/1.15 KB/1.00 MB/0.99 MB neg=-512 bytes kb=0 KB/1 KB/0 KB
+q1440.wo_env_con_tmr.S125-WO-51.wsprintf_wnsprintf	OK	1	0	flt=3/[f] str=12/ab|cd|ef|-42 lim=1024/1024 wn=-1/-1/-1/hel wna=5/ab|cd
+q1440.wo_env_con_tmr.end	INFO	-	-	starts=3
+q1440.wo_cab_sql_scr.S125-WO-52.compressapi_roundtrip	OK	1	0	a2=1/1/122,1/1/1 a3=1/1/122,1/1/1 a4=1/1/122,1/1/1 a5=1/1/122,1/1/1 r2=1/1/87,0/1/1
+q1440.wo_cab_sql_scr.S125-WO-53.compressapi_info_zero	OK	1	0	bad=0/87,1/kept,0/87,0/87 mzi=0/1630,0/1630,0/1630/0,0/1630 lzi=0/1630/0,0/1630 z0=0/87/0,0/122,0/605
+q1440.wo_cab_sql_scr.S125-WO-54.winsqlite3_sql_lifecycle	OK	1	0	ver=1 open=0 exec=0 ins=101/1/1 sel=100/3/alpha/123456789012/101 ro=0
+q1440.wo_cab_sql_scr.S125-WO-55.winsqlite3_win32_helpers	OK	1	0	u28=1/1 u82=1/1 mb=1/1/1 dir=1/1/0/0
+q1440.wo_cab_sql_scr.S125-WO-56.scripting_dictionary	OK	1	0	cm1=00000000 add=00000000 ex=-1 dup=80020009/800A01C9 cmne=80020009/800A0005 rm=80020009/800A802B num=-1/2/0
+q1440.wo_cab_sql_scr.S125-WO-57.vbscript_regexp	OK	1	0	t1=-1 t0=0 rep=1 ex=2/ab12/0/4 bad=80020009/800A139B
+q1440.wo_cab_sql_scr.S125-WO-58.activescript_js_vbs	CRASH:C0000005	-	-	-
+q1440.wo_cab_sql_scr.end	INFO	-	-	starts=2
+q1440.wo_crypt_rng.S125-WO-59.certstore_dup_checkflag	CRASH:C0000005	-	-	-
+q1440.wo_crypt_rng.S125-WO-60.certgetnamestring_w_a	CRASH:C0000005	-	-	-
+q1440.wo_crypt_rng.S125-WO-61.cryptqueryobject_matrix	OK	1	0	der=1/1/1 pem=1/1/2 empb=0/80070057 garb=0/80092009 empf=0/80004005 missf=0/80070002
+q1440.wo_crypt_rng.S125-WO-62.sysfunc036_processprng	OK	1	0	s0n=1/kept s0v=1/kept s16=1/kept/1 prng=1/1/kept,1/kept/1
+q1440.wo_crypt_rng.end	INFO	-	-	starts=3
+q1440.wo_gdi_u32a.S125-WO-63.muldiv_matrix	OK	1	0	z=-1,-1 h=1,-1,-1,1,2,-2 im=-1,-1,-1,-1,-1,0 ov=-1,2147483647,0
+q1440.wo_gdi_u32a.S125-WO-64.rect_helpers	OK	1	0	n=0/0/0/0/0/0/1/0/0 inv=1/0 pt=1/1/0/0 sub=1/0,0,10,10,1/0,4,10,10,0/0,0,0,0
+q1440.wo_gdi_u32a.S125-WO-65.mapwindowpoints	CRASH:C0000005	-	-	-
+q1440.wo_gdi_u32a.S125-WO-66.drawedge_frame_focus	OK	1	0	den=0/6/2,2,18,18 deok=1/2,2,18,18 dfca=1/2,2,18,18 dfcb=0,0,0 dfr=0/kept inv=0/6/1
+q1440.wo_gdi_u32a.S125-WO-67.gettextextentexpoint	OK	1	0	n_nf=1/0/1/1 n_f=1/0/4 n_fa=0/87/99 z0=1/0/0/0 ns=1/kept/0/0 nc=0/0
+q1440.wo_gdi_u32a.S125-WO-68.getcharabcwidths_sys_tt	OK	1	0	sys=1/kept,1/1,1/1 tt=1/1 bad=0/87,0/kept,0/87
+q1440.wo_gdi_u32a.S125-WO-69.region_poly_comb_off	OK	1	0	poly=0,0,1,0,1 comb=1/3/1/2/0/6/0/87 eq=0/0/1 off=0/1 rir=1
+q1440.wo_gdi_u32a.S125-WO-70.getregiondata_extcreate	OK	1	0	need=48 g0n=0/87 gsm=0/87 gok=1 big=1/kept it=1/1 xf=25,66,65,126
+q1440.wo_gdi_u32a.S125-WO-71.graphicsmode_worldxform	OK	1	0	cmwt=0/0 bf=2/1 mwt4=1/1 sing=0 rst=1/2 ct=0/1
+q1440.wo_gdi_u32a.S125-WO-71.graphicsmode_worldxform	CRASH:C0000409	-	-	-
+q1440.wo_gdi_u32a.end	INFO	-	-	starts=3
+q1440.wo_gdi_u32b.S125-WO-72.mapmode_lptodp_dptolp	OK	1	0	n0=1/kept,1/kept neg=1/kept,1/kept bad=0/87,0/87 etxt=1/1,1 eani=0/100,100 iso=200,200
+q1440.wo_gdi_u32b.S125-WO-73.path_pathtoregion_getpath	OK	1	0	none=-1/1003 open=-1/1003 emp=0/0/kept/-1 tri=3,-1/87,3/6,2,3,1,-1/1003
+q1440.wo_gdi_u32b.S125-WO-74.extcreatepen_hatch_syscol	OK	1	0	ep=0/0/0/0/87,0/87,1,1 hb=1/2,1/0,0,0 scb=1/1,1,1
+q1440.wo_gdi_u32b.S125-WO-75.stock_icon_cursor_destroy	OK	1	0	ic=1/1/1 cu=1/1/1 dn=0/1402,0/1402 ni=1/1812
+q1440.wo_gdi_u32b.S125-WO-76.tabbedtext_miter_brushorg	OK	1	0	tab=0/1/1 ml=1,0/87,1/1,0/6,0/kept bo=1/1/1
+q1440.wo_gdi_u32b.S125-WO-77.shlwapi_str_helpers	OK	1	0	spn=-1/-1/-1/0/0 tr=-1/-/-1/-1 cat=-/- nx=-/-1 ti=0/-1
+q1440.wo_gdi_u32b.S125-WO-78.charnext_prev_upper_ischar	CRASH:C0000005	-	-	-
+q1440.wo_gdi_u32b.S125-WO-79.lpiex_procfeature	OK	1	0	c0=0/122,1/1 g4=0/1/1 all=0/1 bad=0/998/77 nl=0/87 pf=1,1,1,0
+q1440.wo_gdi_u32b.S125-WO-80.kbdtype_syscolor_metrics	OK	1	0	kt=4/0/12/0/0 sc=0/0/0/87 sm=1/1/1/0/0/0/87
+q1440.wo_gdi_u32b.end	INFO	-	-	starts=2

@@ -1,0 +1,9 @@
+1	q1440.job.JOB_TIME_300_ms.action_POST	OK	0x00000000	-	set_action=1 set=1/0 assign=1/0 ended=1 exit_code=7 cpu_time=all_it_wanted messages: 6 7 4
+2	q1440.job.JOB_TIME_300_ms.action_POST	OK	0x00000000	-	set_action=1 set=1/0 assign=1/0 ended=1 exit_code=7 cpu_time=all_it_wanted messages: 6 7 4
+3	q1440.job.JOB_TIME_300_ms.action_POST	OK	0x00000000	-	set_action=1 set=1/0 assign=1/0 ended=1 exit_code=7 cpu_time=all_it_wanted messages: 6 1 7 4
+1	q1440.job.PROCESS_TIME_300_ms	OK	0x00000000	-	set=1/0 assign=1/0 ended=1 exit_code=7 cpu_time=all_it_wanted messages: 6 7 4
+2	q1440.job.PROCESS_TIME_300_ms	OK	0x00000000	-	set=1/0 assign=1/0 ended=1 exit_code=C0000044 cpu_time=near_the_limit messages: 6 2 4
+3	q1440.job.PROCESS_TIME_300_ms	OK	0x00000000	-	set=1/0 assign=1/0 ended=1 exit_code=7 cpu_time=all_it_wanted messages: 6 7 4
+1	q1440.job.PROCESS_TIME_300_ms_set_while_it_runs	OK	0x00000000	-	assign=1/0 set=1 ended=1 exit_code=7 cpu_time=all_it_wanted messages: 6 7 4
+2	q1440.job.PROCESS_TIME_300_ms_set_while_it_runs	OK	0x00000000	-	assign=1/0 set=1 ended=1 exit_code=C0000044 cpu_time=all_it_wanted messages: 6 2 4
+3	q1440.job.PROCESS_TIME_300_ms_set_while_it_runs	OK	0x00000000	-	assign=1/0 set=1 ended=1 exit_code=7 cpu_time=all_it_wanted messages: 6 7 4

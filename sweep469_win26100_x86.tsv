@@ -1,0 +1,185 @@
+#oracle v2 suite=q1440glasschain ptr=4 groups=6
+q1440.d3d9d.setup	INFO	-	-	Direct3DCreate9Ex=00000000 GetDeviceCaps=00000000 composition=1 control: BEHIND
+q1440.d3d9d.DISCARD.A8R8G8B8.nothing.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9d.DISCARD.A8R8G8B8.nothing.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9d.DISCARD.A8R8G8B8.ExtendFrame_-1.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9d.DISCARD.A8R8G8B8.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,FF7F7F,WHITE,WHITE
+q1440.d3d9d.DISCARD.A8R8G8B8.ExtendFrame_-1.layered_255	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9d.DISCARD.A8R8G8B8.blur.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9d.DISCARD.A8R8G8B8.blur.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9d.DISCARD.A8R8G8B8.blur.layered_255	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9d.DISCARD.X8R8G8B8.nothing.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9d.DISCARD.X8R8G8B8.nothing.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9d.DISCARD.X8R8G8B8.ExtendFrame_-1.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9d.DISCARD.X8R8G8B8.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,FF7F7F,WHITE,WHITE
+q1440.d3d9d.DISCARD.X8R8G8B8.ExtendFrame_-1.layered_255	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9d.DISCARD.X8R8G8B8.blur.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9d.DISCARD.X8R8G8B8.blur.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9d.DISCARD.X8R8G8B8.blur.layered_255	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9d.end	INFO	-	-	starts=1
+q1440.d3d9c.setup	INFO	-	-	Direct3DCreate9Ex=00000000 GetDeviceCaps=00000000 composition=1 control: BEHIND
+q1440.d3d9c.COPY.A8R8G8B8.nothing.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9c.COPY.A8R8G8B8.nothing.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9c.COPY.A8R8G8B8.ExtendFrame_-1.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9c.COPY.A8R8G8B8.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,FF7F7F,WHITE,WHITE
+q1440.d3d9c.COPY.A8R8G8B8.ExtendFrame_-1.layered_255	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9c.COPY.A8R8G8B8.blur.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9c.COPY.A8R8G8B8.blur.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9c.COPY.A8R8G8B8.blur.layered_255	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9c.COPY.X8R8G8B8.nothing.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9c.COPY.X8R8G8B8.nothing.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9c.COPY.X8R8G8B8.ExtendFrame_-1.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9c.COPY.X8R8G8B8.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,FF7F7F,WHITE,WHITE
+q1440.d3d9c.COPY.X8R8G8B8.ExtendFrame_-1.layered_255	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9c.COPY.X8R8G8B8.blur.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9c.COPY.X8R8G8B8.blur.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9c.COPY.X8R8G8B8.blur.layered_255	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d9c.end	INFO	-	-	starts=1
+q1440.d3d9f.setup	INFO	-	-	Direct3DCreate9Ex=00000000 GetDeviceCaps=00000000 composition=1 control: BEHIND
+q1440.d3d9f.FLIPEX.A8R8G8B8.nothing.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.FLIPEX.A8R8G8B8.nothing.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.FLIPEX.A8R8G8B8.ExtendFrame_-1.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.FLIPEX.A8R8G8B8.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.FLIPEX.A8R8G8B8.ExtendFrame_-1.layered_255	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.FLIPEX.A8R8G8B8.blur.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.FLIPEX.A8R8G8B8.blur.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.FLIPEX.A8R8G8B8.blur.layered_255	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.FLIPEX.X8R8G8B8.nothing.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.FLIPEX.X8R8G8B8.nothing.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.FLIPEX.X8R8G8B8.ExtendFrame_-1.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.FLIPEX.X8R8G8B8.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.FLIPEX.X8R8G8B8.ExtendFrame_-1.layered_255	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.FLIPEX.X8R8G8B8.blur.popup	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.FLIPEX.X8R8G8B8.blur.popup_with_frame	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.FLIPEX.X8R8G8B8.blur.layered_255	OK	0x00000000	-	CreateDeviceEx=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d9f.end	INFO	-	-	starts=1
+q1440.d3d11.setup	INFO	-	-	device=1 factory=1 composition=1 control: BEHIND
+q1440.d3d11.DISCARD.UNSPECIFIED.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11.DISCARD.UNSPECIFIED.nothing.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11.DISCARD.UNSPECIFIED.ExtendFrame_-1.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.DISCARD.UNSPECIFIED.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,FF7F7F,WHITE,WHITE
+q1440.d3d11.DISCARD.UNSPECIFIED.ExtendFrame_-1.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.DISCARD.UNSPECIFIED.blur.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.DISCARD.UNSPECIFIED.blur.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.DISCARD.UNSPECIFIED.blur.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.DISCARD.PREMULTIPLIED.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11.DISCARD.PREMULTIPLIED.nothing.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11.DISCARD.PREMULTIPLIED.ExtendFrame_-1.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11.DISCARD.PREMULTIPLIED.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11.DISCARD.PREMULTIPLIED.blur.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11.DISCARD.PREMULTIPLIED.blur.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11.DISCARD.STRAIGHT.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11.DISCARD.IGNORE.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11.DISCARD.IGNORE.nothing.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11.DISCARD.IGNORE.ExtendFrame_-1.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.DISCARD.IGNORE.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,FF7F7F,WHITE,WHITE
+q1440.d3d11.DISCARD.IGNORE.ExtendFrame_-1.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.DISCARD.IGNORE.blur.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.DISCARD.IGNORE.blur.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.DISCARD.IGNORE.blur.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.SEQUENTIAL.UNSPECIFIED.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11.SEQUENTIAL.UNSPECIFIED.nothing.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11.SEQUENTIAL.UNSPECIFIED.ExtendFrame_-1.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.SEQUENTIAL.UNSPECIFIED.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,FF7F7F,WHITE,WHITE
+q1440.d3d11.SEQUENTIAL.UNSPECIFIED.ExtendFrame_-1.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.SEQUENTIAL.UNSPECIFIED.blur.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.SEQUENTIAL.UNSPECIFIED.blur.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.SEQUENTIAL.UNSPECIFIED.blur.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.SEQUENTIAL.PREMULTIPLIED.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11.SEQUENTIAL.PREMULTIPLIED.nothing.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11.SEQUENTIAL.PREMULTIPLIED.ExtendFrame_-1.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11.SEQUENTIAL.PREMULTIPLIED.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11.SEQUENTIAL.PREMULTIPLIED.blur.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11.SEQUENTIAL.PREMULTIPLIED.blur.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11.SEQUENTIAL.STRAIGHT.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11.SEQUENTIAL.IGNORE.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11.SEQUENTIAL.IGNORE.nothing.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11.SEQUENTIAL.IGNORE.ExtendFrame_-1.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.SEQUENTIAL.IGNORE.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,FF7F7F,WHITE,WHITE
+q1440.d3d11.SEQUENTIAL.IGNORE.ExtendFrame_-1.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.SEQUENTIAL.IGNORE.blur.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.SEQUENTIAL.IGNORE.blur.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.SEQUENTIAL.IGNORE.blur.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,806400,BEHIND,80C800
+q1440.d3d11.end	INFO	-	-	starts=1
+q1440.d3d11flip.setup	INFO	-	-	device=1 factory=1 composition=1 control: BEHIND
+q1440.d3d11flip.FLIP_DISCARD.UNSPECIFIED.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_DISCARD.UNSPECIFIED.nothing.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_DISCARD.UNSPECIFIED.ExtendFrame_-1.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_DISCARD.UNSPECIFIED.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_DISCARD.UNSPECIFIED.ExtendFrame_-1.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_DISCARD.UNSPECIFIED.blur.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_DISCARD.UNSPECIFIED.blur.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_DISCARD.UNSPECIFIED.blur.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_DISCARD.PREMULTIPLIED.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11flip.FLIP_DISCARD.PREMULTIPLIED.nothing.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11flip.FLIP_DISCARD.PREMULTIPLIED.ExtendFrame_-1.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11flip.FLIP_DISCARD.PREMULTIPLIED.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11flip.FLIP_DISCARD.PREMULTIPLIED.blur.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11flip.FLIP_DISCARD.PREMULTIPLIED.blur.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11flip.FLIP_DISCARD.STRAIGHT.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11flip.FLIP_DISCARD.IGNORE.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_DISCARD.IGNORE.nothing.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_DISCARD.IGNORE.ExtendFrame_-1.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_DISCARD.IGNORE.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_DISCARD.IGNORE.ExtendFrame_-1.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_DISCARD.IGNORE.blur.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_DISCARD.IGNORE.blur.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_DISCARD.IGNORE.blur.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.UNSPECIFIED.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.UNSPECIFIED.nothing.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.UNSPECIFIED.ExtendFrame_-1.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.UNSPECIFIED.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.UNSPECIFIED.ExtendFrame_-1.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.UNSPECIFIED.blur.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.UNSPECIFIED.blur.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.UNSPECIFIED.blur.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.PREMULTIPLIED.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11flip.FLIP_SEQUENTIAL.PREMULTIPLIED.nothing.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11flip.FLIP_SEQUENTIAL.PREMULTIPLIED.ExtendFrame_-1.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11flip.FLIP_SEQUENTIAL.PREMULTIPLIED.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11flip.FLIP_SEQUENTIAL.PREMULTIPLIED.blur.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11flip.FLIP_SEQUENTIAL.PREMULTIPLIED.blur.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11flip.FLIP_SEQUENTIAL.STRAIGHT.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=887A0001
+q1440.d3d11flip.FLIP_SEQUENTIAL.IGNORE.nothing.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.IGNORE.nothing.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.IGNORE.ExtendFrame_-1.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.IGNORE.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.IGNORE.ExtendFrame_-1.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.IGNORE.blur.popup	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.IGNORE.blur.popup_with_frame	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.FLIP_SEQUENTIAL.IGNORE.blur.layered_255	OK	0x00000000	-	CreateSwapChainForHwnd=00000000 Present=00000000 middle=RED,800000,BLACK,800000
+q1440.d3d11flip.end	INFO	-	-	starts=1
+q1440.gl.setup	INFO	-	-	OpenGL composition=1 control: BEHIND
+q1440.gl.alpha_8.nothing.popup	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=RED,800000,BLACK,800000
+q1440.gl.alpha_8.nothing.popup_with_frame	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=RED,800000,BLACK,800000
+q1440.gl.alpha_8.ExtendFrame_-1.popup	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_8.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=WHITE,WHITE,WHITE,WHITE
+q1440.gl.alpha_8.ExtendFrame_-1.layered_255	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_8.blur.popup	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_8.blur.popup_with_frame	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_8.blur.layered_255	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_8_SUPPORT_COMPOSITION.nothing.popup	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=RED,800000,BLACK,800000
+q1440.gl.alpha_8_SUPPORT_COMPOSITION.nothing.popup_with_frame	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=RED,800000,BLACK,800000
+q1440.gl.alpha_8_SUPPORT_COMPOSITION.ExtendFrame_-1.popup	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_8_SUPPORT_COMPOSITION.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=WHITE,WHITE,WHITE,WHITE
+q1440.gl.alpha_8_SUPPORT_COMPOSITION.ExtendFrame_-1.layered_255	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_8_SUPPORT_COMPOSITION.blur.popup	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_8_SUPPORT_COMPOSITION.blur.popup_with_frame	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_8_SUPPORT_COMPOSITION.blur.layered_255	OK	0x00000000	-	format flags=8465 color=32 alpha=8 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_0.nothing.popup	OK	0x00000000	-	format flags=8465 color=32 alpha=0 error=0 middle=RED,800000,BLACK,800000
+q1440.gl.alpha_0.nothing.popup_with_frame	OK	0x00000000	-	format flags=8465 color=32 alpha=0 error=0 middle=RED,800000,BLACK,800000
+q1440.gl.alpha_0.ExtendFrame_-1.popup	OK	0x00000000	-	format flags=8465 color=32 alpha=0 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_0.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	format flags=8465 color=32 alpha=0 error=0 middle=WHITE,WHITE,WHITE,WHITE
+q1440.gl.alpha_0.ExtendFrame_-1.layered_255	OK	0x00000000	-	format flags=8465 color=32 alpha=0 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_0.blur.popup	OK	0x00000000	-	format flags=8465 color=32 alpha=0 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_0.blur.popup_with_frame	OK	0x00000000	-	format flags=8465 color=32 alpha=0 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_0.blur.layered_255	OK	0x00000000	-	format flags=8465 color=32 alpha=0 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_8_one_buffer.nothing.popup	OK	0x00000000	-	format flags=807C color=32 alpha=8 error=0 middle=RED,800000,BLACK,800000
+q1440.gl.alpha_8_one_buffer.nothing.popup_with_frame	OK	0x00000000	-	format flags=807C color=32 alpha=8 error=0 middle=RED,800000,BLACK,800000
+q1440.gl.alpha_8_one_buffer.ExtendFrame_-1.popup	OK	0x00000000	-	format flags=807C color=32 alpha=8 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_8_one_buffer.ExtendFrame_-1.popup_with_frame	OK	0x00000000	-	format flags=807C color=32 alpha=8 error=0 middle=WHITE,WHITE,WHITE,WHITE
+q1440.gl.alpha_8_one_buffer.ExtendFrame_-1.layered_255	OK	0x00000000	-	format flags=807C color=32 alpha=8 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_8_one_buffer.blur.popup	OK	0x00000000	-	format flags=807C color=32 alpha=8 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_8_one_buffer.blur.popup_with_frame	OK	0x00000000	-	format flags=807C color=32 alpha=8 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.alpha_8_one_buffer.blur.layered_255	OK	0x00000000	-	format flags=807C color=32 alpha=8 error=0 middle=FFC800,80C800,BEHIND,80C800
+q1440.gl.end	INFO	-	-	starts=1

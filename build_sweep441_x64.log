@@ -1,0 +1,19 @@
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x64'
+sweep441_oracle.c
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x64'
+
+D:\a\Titania\Titania>mkdir out\bin\sweep441\x64\x28_32 
+
+D:\a\Titania\Titania>copy /y tools\win_probe\run28\x28_32\*.exe out\bin\sweep441\x64\x28_32 
+tools\win_probe\run28\x28_32\gpg28.exe
+tools\win_probe\run28\x28_32\gpg28n.exe
+tools\win_probe\run28\x28_32\gpg28t.exe
+        3 file(s) copied.

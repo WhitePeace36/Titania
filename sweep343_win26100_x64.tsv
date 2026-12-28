@@ -1,0 +1,41 @@
+#oracle v2 suite=q1440idle ptr=8 groups=3
+q1440.idle.window_and_GetMessage.limit_3000	OK	0x00000000	-	 first=0 0.45 to 1.4 s ready=1 second=0 at once ready=1
+q1440.idle.never_loads_user32.limit_3000	OK	0x00000000	-	 first=102 2.4 to 3.8 s ready=1 second=102 0.06 to 0.25 s ready=1
+q1440.idle.loads_user32_only.limit_3000	OK	0x00000000	-	 first=102 2.4 to 3.8 s ready=1 second=102 0.06 to 0.25 s ready=1
+q1440.idle.polls_with_PeekMessage.limit_3000	OK	0x00000000	-	 first=0 0.45 to 1.4 s ready=1 second=0 at once ready=1
+q1440.idle.GetMessage_without_a_window.limit_3000	OK	0x00000000	-	 first=0 0.45 to 1.4 s ready=1 second=0 at once ready=1
+q1440.idle.one_PeekMessage_NOREMOVE.limit_3000	OK	0x00000000	-	 first=102 2.4 to 3.8 s ready=1 second=102 0.06 to 0.25 s ready=1
+q1440.idle.MsgWaitForMultipleObjects.limit_3000	OK	0x00000000	-	 first=0 0.45 to 1.4 s ready=1 second=0 at once ready=1
+q1440.idle.WaitMessage.limit_3000	OK	0x00000000	-	 first=0 0.45 to 1.4 s ready=1 second=0 at once ready=1
+q1440.idle.window_but_no_messages.limit_3000	OK	0x00000000	-	 first=102 2.4 to 3.8 s ready=1 second=102 0.06 to 0.25 s ready=1
+q1440.idle.another_thread_is_idle.limit_3000	OK	0x00000000	-	 first=0 0.45 to 1.4 s ready=1 second=0 at once ready=1
+q1440.idle.MessageBox.limit_3000	OK	0x00000000	-	 first=0 0.45 to 1.4 s ready=1 second=0 at once ready=1
+q1440.idle.ends_after_0.5_s.limit_3000	OK	0x00000000	-	 first=0 0.45 to 1.4 s ready=1 second=2 at once ready=1
+q1440.idle.first_message_keeps_it_busy.limit_3000	OK	0x00000000	-	 first=0 2.4 to 3.8 s ready=1 second=0 at once ready=1
+q1440.idle.no_delay.limit_3000	OK	0x00000000	-	 first=0 at once ready=1 second=0 at once ready=1
+q1440.idle.asks_user32_without_messages.limit_3000	OK	0x00000000	-	 first=102 2.4 to 3.8 s ready=1 second=102 0.06 to 0.25 s ready=1
+q1440.idle.end	INFO	-	-	starts=1
+q1440.idle2.window_and_GetMessage.limit_0_and_100	OK	0x00000000	-	 0=102 at once ready=0 100=102 0.06 to 0.25 s ready=0 INFINITE=0 0.25 to 0.45 s ready=1
+q1440.idle2.busy_after_the_first_success	OK	0x00000000	-	 first=0 0.45 to 1.4 s ready=1 while busy=102 0.25 to 0.45 s ready=1
+q1440.idle2.console_program	OK	0x00000000	-	 first=FFFFFFFF/1471 at once ready=0 0=FFFFFFFF/1471 at once ready=0
+q1440.idle2.console_program.never_loads_user32	OK	0x00000000	-	 first=FFFFFFFF/1471 at once ready=0
+q1440.idle2.ended_before	OK	0x00000000	-	 gui=FFFFFFFF at once ready=1 console=FFFFFFFF at once ready=1
+q1440.idle2.own_process	OK	0x00000000	-	 pseudo handle=FFFFFFFF/1471 at once ready=1 handle=FFFFFFFF/1471 at once ready=1
+q1440.idle2.bad_handles	OK	0x00000000	-	 NULL=FFFFFFFF/6 at once ready=1 not a handle=FFFFFFFF/6 at once ready=1 event=FFFFFFFF/6 at once ready=1 -2=FFFFFFFF/87 at once ready=1
+q1440.idle2.access.SYNCHRONIZE	OK	0x00000000	-	 result=FFFFFFFF/6 at once ready=0
+q1440.idle2.access.QUERY_INFORMATION	OK	0x00000000	-	 result=0 at once ready=1
+q1440.idle2.access.LIMITED	OK	0x00000000	-	 result=0 at once ready=1
+q1440.idle2.access.both	OK	0x00000000	-	 result=0 at once ready=1
+q1440.idle2.access.limited_and_sync	OK	0x00000000	-	 result=0 at once ready=1
+q1440.idle2.end	INFO	-	-	starts=1
+q1440.winexec.WinExec.window_and_GetMessage	OK	0x00000000	-	at once ready=0 result=33 last error=0
+q1440.winexec.WinExec.never_loads_user32	OK	0x00000000	-	at once ready=0 result=33 last error=0
+q1440.winexec.WinExec.loads_user32_only	OK	0x00000000	-	at once ready=0 result=33 last error=0
+q1440.winexec.WinExec.ends_after_0.5_s	OK	0x00000000	-	at once ready=0 result=33 last error=0
+q1440.winexec.WinExec.window_but_no_messages	OK	0x00000000	-	at once ready=0 result=33 last error=0
+q1440.winexec.WinExec.another_thread_is_idle	OK	0x00000000	-	at once ready=0 result=33 last error=0
+q1440.winexec.WinExec.console_program	OK	0x00000000	-	at once ready=0 result=33
+q1440.winexec.ShellExecuteEx.WAITFORINPUTIDLE.window_and_GetMessage	OK	0x00000000	-	0.45 to 1.4 s ready=1 ok=1
+q1440.winexec.ShellExecuteEx.WAITFORINPUTIDLE.never_loads_user32	OK	0x00000000	-	3.8 to 6 s ready=1 ok=1
+q1440.winexec.ShellExecuteEx.WAITFORINPUTIDLE.loads_user32_only	OK	0x00000000	-	3.8 to 6 s ready=1 ok=1
+q1440.winexec.end	INFO	-	-	starts=1

@@ -1,0 +1,2 @@
+q1440.s134_net_media_crt.S134-WO-81.k32_actctx_invalid_cbsize_missing_and_deactivate
+q1440.s134_ui_gdi.S134-WO-52.gdi_bitmap_zero_dim_and_dibsection_getobject

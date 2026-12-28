@@ -1,0 +1,623 @@
+#oracle v2 suite=q1440ofm2 ptr=4 groups=2
+q1440.handler.ucrtbase.fread_from_a_stream_for_writing	OK	0x00000000	-	0 ferror=1 feof=0 errno=77 handler=0
+q1440.handler.ucrtbase.fgetc_from_a_stream_for_writing	OK	0x00000000	-	-1 ferror=1 feof=0 errno=77 handler=0
+q1440.handler.ucrtbase.fread_size_0_from_a_stream_for_writing	OK	0x00000000	-	0 ferror=0 feof=0 errno=77 handler=0
+q1440.handler.ucrtbase.fgets_from_a_stream_for_writing	OK	0x00000000	-	0 ferror=1 feof=0 errno=77 handler=0
+q1440.handler.ucrtbase.fread_after_fwrite_w+	OK	0x00000000	-	1 ferror=0 feof=0 errno=22 handler=0
+q1440.handler.ucrtbase.fwrite_to_a_stream_for_reading	OK	0x00000000	-	0 ferror=1 feof=0 errno=9 handler=0
+q1440.handler.ucrtbase.feof_at_the_end	OK	0x00000000	-	-1 ferror=0 feof=1 errno=22 handler=0
+q1440.handler.ucrtbase.fread_NULL_buffer	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.fread_NULL_stream	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.strcpy_s(NULL)	OK	0x00000000	-	22 errno=22 handler=1
+q1440.handler.ucrtbase.strcpy_s(short)	OK	0x00000000	-	34 [0062635555] errno=34 handler=1
+q1440.handler.ucrtbase.strcpy_s(size_0)	OK	0x00000000	-	22 [6162005555] errno=22 handler=1
+q1440.handler.ucrtbase.strncpy_s(_TRUNCATE)	OK	0x00000000	-	80 [616263005555] errno=77 handler=0
+q1440.handler.ucrtbase.strncat_s(_TRUNCATE)	OK	0x00000000	-	80 [616263005555] errno=77 handler=0
+q1440.handler.ucrtbase._mbsnbcat_s(_TRUNCATE)	OK	0x00000000	-	80 [616263005555] errno=77 handler=0
+q1440.handler.ucrtbase._mbsnbcpy_s(_TRUNCATE)	OK	0x00000000	-	80 [616263005555] errno=77 handler=0
+q1440.handler.ucrtbase._mbsncat_s(_TRUNCATE)	OK	0x00000000	-	80 [616263005555] errno=77 handler=0
+q1440.handler.ucrtbase._mbsncpy_s(_TRUNCATE)	OK	0x00000000	-	80 [616263005555] errno=77 handler=0
+q1440.handler.ucrtbase._mbsnbcat_s(short)	OK	0x00000000	-	34 [006263645555] errno=34 handler=1
+q1440.handler.ucrtbase._mbsnbcat_s(NULL)	OK	0x00000000	-	22 errno=22 handler=1
+q1440.handler.ucrtbase._msize(NULL)	OK	0x00000000	-	-1 errno=22 handler=1
+q1440.handler.ucrtbase._expand(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase._expand(too_large)	OK	0x00000000	-	0 errno=12 handler=0
+q1440.handler.ucrtbase.malloc(-1)	OK	0x00000000	-	0 errno=12 handler=0
+q1440.handler.ucrtbase.calloc(overflow)	OK	0x00000000	-	0 errno=12 handler=0
+q1440.handler.ucrtbase._recalloc(overflow)	OK	0x00000000	-	0 errno=12 handler=0
+q1440.handler.ucrtbase._aligned_malloc(8,3)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase._aligned_msize(NULL)	OK	0x00000000	-	-1 errno=22 handler=1
+q1440.handler.ucrtbase.strtof(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.strtod(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.strtold(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.wcstof(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase._strtod_l(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase._strtof_l(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase._wcstod_l(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.atof(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.strtol(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.strtol(base_1)	OK	0x00000000	-	0 end=1 errno=22 handler=1
+q1440.handler.ucrtbase.strtoul(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase._strtoi64(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.wcstol(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.atoi(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase._atoi64(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase._wtoi(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase._itoa_s(short)	OK	0x00000000	-	34 [00343355] errno=34 handler=1
+q1440.handler.ucrtbase._itoa_s(radix_1)	OK	0x00000000	-	22 [00620055] errno=22 handler=1
+q1440.handler.ucrtbase._gcvt_s(short)	OK	0x00000000	-	34 [00620055] errno=34 handler=1
+q1440.handler.ucrtbase._ecvt_s(short)	OK	0x00000000	-	34 [00000055] errno=34 handler=1
+q1440.handler.ucrtbase._fcvt_s(short)	OK	0x00000000	-	34 [00620055] errno=34 handler=1
+q1440.handler.ucrtbase._controlfp_s(bad)	OK	0x00000000	-	22 errno=22 handler=1
+q1440.handler.ucrtbase._difftime32(-1,0)	OK	0x00000000	-	0 errno=22 handler=0
+q1440.handler.ucrtbase._difftime32(0,-1)	OK	0x00000000	-	0 errno=22 handler=0
+q1440.handler.ucrtbase._difftime32(5,3)	OK	0x00000000	-	2 errno=77 handler=0
+q1440.handler.ucrtbase._difftime64(-1,0)	OK	0x00000000	-	0 errno=22 handler=0
+q1440.handler.ucrtbase._difftime64(0,-1)	OK	0x00000000	-	0 errno=22 handler=0
+q1440.handler.ucrtbase._mktime64(NULL)	OK	0x00000000	-	-1 errno=22 handler=1
+q1440.handler.ucrtbase._localtime64(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase._localtime64(-1)	OK	0x00000000	-	0 errno=22 handler=0
+q1440.handler.ucrtbase._gmtime64(-90000)	OK	0x00000000	-	0 errno=22 handler=0
+q1440.handler.ucrtbase.asctime(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.strftime(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.strftime(bad_letter)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase._close(-1)	OK	0x00000000	-	-1 errno=9 handler=1
+q1440.handler.ucrtbase._close(77)	OK	0x00000000	-	-1 errno=9 handler=1
+q1440.handler.ucrtbase._read(77)	OK	0x00000000	-	-1 errno=9 handler=1
+q1440.handler.ucrtbase._write(-2)	OK	0x00000000	-	-1 errno=9 handler=0
+q1440.handler.ucrtbase._get_osfhandle(77)	OK	0x00000000	-	-1 errno=9 handler=1
+q1440.handler.ucrtbase._fileno(NULL)	OK	0x00000000	-	-1 errno=22 handler=1
+q1440.handler.ucrtbase.fclose(NULL)	OK	0x00000000	-	-1 errno=22 handler=1
+q1440.handler.ucrtbase.fopen(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.fopen(mode_q)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.fopen(mode_empty)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.fseek(whence_9)	OK	0x00000000	-	-1 errno=22 handler=1
+q1440.handler.ucrtbase.setvbuf(mode_9)	OK	0x00000000	-	-1 errno=22 handler=1
+q1440.handler.ucrtbase._stat64(NULL)	OK	0x00000000	-	-1 errno=22 handler=1
+q1440.handler.ucrtbase.getenv(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase._putenv(NULL)	OK	0x00000000	-	-1 errno=22 handler=1
+q1440.handler.ucrtbase.setlocale(category_9)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.qsort(NULL)	OK	0x00000000	-	 errno=22 handler=1
+q1440.handler.ucrtbase.bsearch(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.isalpha(300)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.handler.ucrtbase._splitpath_s(short)	OK	0x00000000	-	34 errno=34 handler=0
+q1440.handler.ucrtbase._makepath_s(short)	OK	0x00000000	-	34 errno=34 handler=1
+q1440.handler.ucrtbase.wcstombs_s(short)	OK	0x00000000	-	34 [00626355] errno=34 handler=1
+q1440.handler.ucrtbase.mbstowcs(NULL)	OK	0x00000000	-	-1 errno=22 handler=1
+q1440.handler.ucrtbase.strtok_s(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.handler.ucrtbase.strerror_s(NULL)	OK	0x00000000	-	22 errno=22 handler=1
+q1440.handler.ucrtbase.tmpnam_s(short)	OK	0x00000000	-	34 errno=34 handler=0
+q1440.handler.ucrtbase._mktemp_s(no_X)	OK	0x00000000	-	22 errno=22 handler=1
+q1440.handler.ucrtbase._wfopen_s(NULL)	OK	0x00000000	-	22 errno=22 handler=1
+q1440.handler.ucrtbase.rand_s(NULL)	OK	0x00000000	-	22 errno=22 handler=1
+q1440.handler.ucrtbase.iso.swscanf_s(%h[a-z]).size_20	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.iso.swscanf_s(%h[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.iso.swscanf_s(%h[a-z]).size_2	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.iso.swscanf_s(%h[a-z]).size_-1	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.iso.swscanf_s(%l[a-z]).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%l[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%l[a-z]).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%l[a-z]).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%[a-z]).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%[a-z]).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%[a-z]).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%hs).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%hs).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%hs).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%hs).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%ls).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%ls).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%ls).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%ls).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%s).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%s).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%s).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%s).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%hS).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%hS).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%hS).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%hS).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%h[^x]).size_20	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.iso.swscanf_s(%h[^x]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.iso.swscanf_s(%h[^x]).size_2	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.iso.swscanf_s(%h[^x]).size_-1	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.iso.swscanf_s(%5h[a-z]).size_20	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.iso.swscanf_s(%5h[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.iso.swscanf_s(%5h[a-z]).size_2	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.iso.swscanf_s(%5h[a-z]).size_-1	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.iso.swscanf_s(%*h[a-z]).size_20	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.iso.swscanf_s(%hc).size_20	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%hc).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%hc).size_2	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%hc).size_-1	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%lc).size_20	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%lc).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%lc).size_2	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%lc).size_-1	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%c).size_20	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%c).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%c).size_2	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf_s(%c).size_-1	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf(%h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf(%l[a-z])	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf(%[a-z])	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf(%hs)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf(%ls)	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf(%s)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf(%hS)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf(%h[^x])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf(%5h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf(%*h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf(%hc)	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf(%lc)	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.iso.swscanf(%c)	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%h[a-z]).size_20	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.swscanf_s(%h[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.swscanf_s(%h[a-z]).size_2	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.swscanf_s(%h[a-z]).size_-1	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.swscanf_s(%l[a-z]).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%l[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.swscanf_s(%l[a-z]).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.swscanf_s(%l[a-z]).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%[a-z]).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.swscanf_s(%[a-z]).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.swscanf_s(%[a-z]).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%hs).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%hs).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.swscanf_s(%hs).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.swscanf_s(%hs).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%ls).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%ls).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.swscanf_s(%ls).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.swscanf_s(%ls).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%s).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%s).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.swscanf_s(%s).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.swscanf_s(%s).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%hS).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%hS).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.swscanf_s(%hS).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.swscanf_s(%hS).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%h[^x]).size_20	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.swscanf_s(%h[^x]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.swscanf_s(%h[^x]).size_2	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.swscanf_s(%h[^x]).size_-1	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.swscanf_s(%5h[a-z]).size_20	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.swscanf_s(%5h[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.swscanf_s(%5h[a-z]).size_2	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.swscanf_s(%5h[a-z]).size_-1	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.swscanf_s(%*h[a-z]).size_20	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.swscanf_s(%hc).size_20	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%hc).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.swscanf_s(%hc).size_2	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%hc).size_-1	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%lc).size_20	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%lc).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.swscanf_s(%lc).size_2	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%lc).size_-1	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%c).size_20	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%c).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.swscanf_s(%c).size_2	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf_s(%c).size_-1	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf(%h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf(%l[a-z])	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf(%[a-z])	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf(%hs)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf(%ls)	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf(%s)	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf(%hS)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf(%h[^x])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf(%5h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf(%*h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf(%hc)	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf(%lc)	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.swscanf(%c)	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%h[a-z]).size_20	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.sscanf_s(%h[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.sscanf_s(%h[a-z]).size_2	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.sscanf_s(%h[a-z]).size_-1	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.sscanf_s(%l[a-z]).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%l[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.sscanf_s(%l[a-z]).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.sscanf_s(%l[a-z]).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%[a-z]).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.sscanf_s(%[a-z]).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.sscanf_s(%[a-z]).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%hs).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%hs).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.sscanf_s(%hs).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.sscanf_s(%hs).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%ls).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%ls).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.sscanf_s(%ls).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.sscanf_s(%ls).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%s).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%s).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.sscanf_s(%s).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.sscanf_s(%s).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%hS).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%hS).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.sscanf_s(%hS).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.sscanf_s(%hS).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%h[^x]).size_20	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.sscanf_s(%h[^x]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.sscanf_s(%h[^x]).size_2	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.sscanf_s(%h[^x]).size_-1	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.sscanf_s(%5h[a-z]).size_20	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.sscanf_s(%5h[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.sscanf_s(%5h[a-z]).size_2	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.sscanf_s(%5h[a-z]).size_-1	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.sscanf_s(%*h[a-z]).size_20	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=22 handler=1
+q1440.handler.ucrtbase.sscanf_s(%hc).size_20	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%hc).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.sscanf_s(%hc).size_2	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%hc).size_-1	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%lc).size_20	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%lc).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.sscanf_s(%lc).size_2	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%lc).size_-1	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%c).size_20	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%c).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.handler.ucrtbase.sscanf_s(%c).size_2	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf_s(%c).size_-1	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf(%h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf(%l[a-z])	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf(%[a-z])	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf(%hs)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf(%ls)	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf(%s)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf(%hS)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf(%h[^x])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf(%5h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf(%*h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf(%hc)	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf(%lc)	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase.sscanf(%c)	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.handler.ucrtbase._atoflt(0)	OK	0x00000000	-	0 00000000 errno=77 handler=0
+q1440.handler.ucrtbase._atodbl(0)	OK	0x00000000	-	0 0000000000000000 errno=77 handler=0
+q1440.handler.ucrtbase._atoldbl(0)	OK	0x00000000	-	0 00000000000000000000 errno=77 handler=0
+q1440.handler.ucrtbase._atoflt(1e-40)	OK	0x00000000	-	0 000116C2 errno=77 handler=0
+q1440.handler.ucrtbase._atodbl(1e-40)	OK	0x00000000	-	0 37A16C262777579C errno=77 handler=0
+q1440.handler.ucrtbase._atoldbl(1e-40)	OK	0x00000000	-	0 3F7A8B61313BBABCE2C6 errno=77 handler=0
+q1440.handler.ucrtbase._atoflt(1e-46)	OK	0x00000000	-	4 00000000 errno=77 handler=0
+q1440.handler.ucrtbase._atodbl(1e-46)	OK	0x00000000	-	0 366244CE242C5561 errno=77 handler=0
+q1440.handler.ucrtbase._atoldbl(1e-46)	OK	0x00000000	-	0 3F669226712162AB070E errno=77 handler=0
+q1440.handler.ucrtbase._atoflt(1e-50)	OK	0x00000000	-	4 00000000 errno=77 handler=0
+q1440.handler.ucrtbase._atodbl(1e-50)	OK	0x00000000	-	0 358DEE7A4AD4B81F errno=77 handler=0
+q1440.handler.ucrtbase._atoldbl(1e-50)	OK	0x00000000	-	0 3F58EF73D256A5C0F77D errno=77 handler=0
+q1440.handler.ucrtbase._atoflt(1e40)	OK	0x00000000	-	3 7F800000 errno=77 handler=0
+q1440.handler.ucrtbase._atodbl(1e40)	OK	0x00000000	-	0 483D6329F1C35CA5 errno=77 handler=0
+q1440.handler.ucrtbase._atoldbl(1e40)	OK	0x00000000	-	0 4083EB194F8E1AE525FD errno=77 handler=0
+q1440.handler.ucrtbase._atoflt(1e-310)	OK	0x00000000	-	4 00000000 errno=77 handler=0
+q1440.handler.ucrtbase._atodbl(1e-310)	OK	0x00000000	-	0 000012688B70E62B errno=77 handler=0
+q1440.handler.ucrtbase._atoldbl(1e-310)	OK	0x00000000	-	0 3BF993445B8731587EA3 errno=77 handler=0
+q1440.handler.ucrtbase._atoflt(1e-400)	OK	0x00000000	-	4 00000000 errno=77 handler=0
+q1440.handler.ucrtbase._atodbl(1e-400)	OK	0x00000000	-	4 0000000000000000 errno=77 handler=0
+q1440.handler.ucrtbase._atoldbl(1e-400)	OK	0x00000000	-	0 3ACE95FE7E07C91EFAFA errno=77 handler=0
+q1440.handler.ucrtbase._atoflt(1e400)	OK	0x00000000	-	3 7F800000 errno=77 handler=0
+q1440.handler.ucrtbase._atodbl(1e400)	OK	0x00000000	-	3 7FF0000000000000 errno=77 handler=0
+q1440.handler.ucrtbase._atoldbl(1e400)	OK	0x00000000	-	0 452FDA763FC8CB9FF9E6 errno=77 handler=0
+q1440.handler.ucrtbase._atoflt(1.5x)	OK	0x00000000	-	0 3FC00000 errno=77 handler=0
+q1440.handler.ucrtbase._atodbl(1.5x)	OK	0x00000000	-	0 3FF8000000000000 errno=77 handler=0
+q1440.handler.ucrtbase._atoldbl(1.5x)	OK	0x00000000	-	0 3FFFC000000000000000 errno=77 handler=0
+q1440.handler.ucrtbase._atoflt(x)	OK	0x00000000	-	0 00000000 errno=77 handler=0
+q1440.handler.ucrtbase._atodbl(x)	OK	0x00000000	-	0 0000000000000000 errno=77 handler=0
+q1440.handler.ucrtbase._atoldbl(x)	OK	0x00000000	-	0 00000000000000000000 errno=77 handler=0
+q1440.handler.ucrtbase._atoflt()	OK	0x00000000	-	0 00000000 errno=77 handler=0
+q1440.handler.ucrtbase._atodbl()	OK	0x00000000	-	0 0000000000000000 errno=77 handler=0
+q1440.handler.ucrtbase._atoldbl()	OK	0x00000000	-	0 00000000000000000000 errno=77 handler=0
+q1440.handler.end	INFO	-	-	starts=1
+q1440.none.ucrtbase.fread_from_a_stream_for_writing	OK	0x00000000	-	0 ferror=1 feof=0 errno=77 handler=0
+q1440.none.ucrtbase.fgetc_from_a_stream_for_writing	OK	0x00000000	-	-1 ferror=1 feof=0 errno=77 handler=0
+q1440.none.ucrtbase.fread_size_0_from_a_stream_for_writing	OK	0x00000000	-	0 ferror=0 feof=0 errno=77 handler=0
+q1440.none.ucrtbase.fgets_from_a_stream_for_writing	OK	0x00000000	-	0 ferror=1 feof=0 errno=77 handler=0
+q1440.none.ucrtbase.fread_after_fwrite_w+	OK	0x00000000	-	1 ferror=0 feof=0 errno=22 handler=0
+q1440.none.ucrtbase.fwrite_to_a_stream_for_reading	OK	0x00000000	-	0 ferror=1 feof=0 errno=9 handler=0
+q1440.none.ucrtbase.feof_at_the_end	OK	0x00000000	-	-1 ferror=0 feof=1 errno=22 handler=0
+q1440.none.ucrtbase.fread_NULL_buffer	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.fread_NULL_stream	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.strcpy_s(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.strcpy_s(short)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.strcpy_s(size_0)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.strncpy_s(_TRUNCATE)	OK	0x00000000	-	80 [616263005555] errno=77 handler=0
+q1440.none.ucrtbase.strncat_s(_TRUNCATE)	OK	0x00000000	-	80 [616263005555] errno=77 handler=0
+q1440.none.ucrtbase._mbsnbcat_s(_TRUNCATE)	OK	0x00000000	-	80 [616263005555] errno=77 handler=0
+q1440.none.ucrtbase._mbsnbcpy_s(_TRUNCATE)	OK	0x00000000	-	80 [616263005555] errno=77 handler=0
+q1440.none.ucrtbase._mbsncat_s(_TRUNCATE)	OK	0x00000000	-	80 [616263005555] errno=77 handler=0
+q1440.none.ucrtbase._mbsncpy_s(_TRUNCATE)	OK	0x00000000	-	80 [616263005555] errno=77 handler=0
+q1440.none.ucrtbase._mbsnbcat_s(short)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._mbsnbcat_s(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._msize(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._expand(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._expand(too_large)	OK	0x00000000	-	0 errno=12 handler=0
+q1440.none.ucrtbase.malloc(-1)	OK	0x00000000	-	0 errno=12 handler=0
+q1440.none.ucrtbase.calloc(overflow)	OK	0x00000000	-	0 errno=12 handler=0
+q1440.none.ucrtbase._recalloc(overflow)	OK	0x00000000	-	0 errno=12 handler=0
+q1440.none.ucrtbase._aligned_malloc(8,3)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._aligned_msize(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.strtof(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.strtod(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.strtold(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.wcstof(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._strtod_l(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._strtof_l(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._wcstod_l(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.atof(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.strtol(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.strtol(base_1)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.strtoul(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._strtoi64(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.wcstol(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.atoi(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._atoi64(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._wtoi(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._itoa_s(short)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._itoa_s(radix_1)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._gcvt_s(short)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._ecvt_s(short)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._fcvt_s(short)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._controlfp_s(bad)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._difftime32(-1,0)	OK	0x00000000	-	0 errno=22 handler=0
+q1440.none.ucrtbase._difftime32(0,-1)	OK	0x00000000	-	0 errno=22 handler=0
+q1440.none.ucrtbase._difftime32(5,3)	OK	0x00000000	-	2 errno=77 handler=0
+q1440.none.ucrtbase._difftime64(-1,0)	OK	0x00000000	-	0 errno=22 handler=0
+q1440.none.ucrtbase._difftime64(0,-1)	OK	0x00000000	-	0 errno=22 handler=0
+q1440.none.ucrtbase._mktime64(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._localtime64(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._localtime64(-1)	OK	0x00000000	-	0 errno=22 handler=0
+q1440.none.ucrtbase._gmtime64(-90000)	OK	0x00000000	-	0 errno=22 handler=0
+q1440.none.ucrtbase.asctime(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.strftime(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.strftime(bad_letter)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._close(-1)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._close(77)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._read(77)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._write(-2)	OK	0x00000000	-	-1 errno=9 handler=0
+q1440.none.ucrtbase._get_osfhandle(77)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._fileno(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.fclose(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.fopen(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.fopen(mode_q)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.fopen(mode_empty)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.fseek(whence_9)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.setvbuf(mode_9)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._stat64(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.getenv(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._putenv(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.setlocale(category_9)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.qsort(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.bsearch(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.isalpha(300)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.none.ucrtbase._splitpath_s(short)	OK	0x00000000	-	34 errno=34 handler=0
+q1440.none.ucrtbase._makepath_s(short)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.wcstombs_s(short)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.mbstowcs(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.strtok_s(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.strerror_s(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.tmpnam_s(short)	OK	0x00000000	-	34 errno=34 handler=0
+q1440.none.ucrtbase._mktemp_s(no_X)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase._wfopen_s(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.rand_s(NULL)	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.iso.swscanf_s(%h[a-z]).size_20	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.iso.swscanf_s(%h[a-z]).size_0	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.iso.swscanf_s(%h[a-z]).size_2	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.iso.swscanf_s(%h[a-z]).size_-1	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.iso.swscanf_s(%l[a-z]).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%l[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%l[a-z]).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%l[a-z]).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%[a-z]).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%[a-z]).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%[a-z]).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%hs).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%hs).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%hs).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%hs).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%ls).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%ls).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%ls).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%ls).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%s).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%s).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%s).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%s).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%hS).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%hS).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%hS).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%hS).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%h[^x]).size_20	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.iso.swscanf_s(%h[^x]).size_0	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.iso.swscanf_s(%h[^x]).size_2	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.iso.swscanf_s(%h[^x]).size_-1	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.iso.swscanf_s(%5h[a-z]).size_20	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.iso.swscanf_s(%5h[a-z]).size_0	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.iso.swscanf_s(%5h[a-z]).size_2	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.iso.swscanf_s(%5h[a-z]).size_-1	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.iso.swscanf_s(%*h[a-z]).size_20	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.iso.swscanf_s(%hc).size_20	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%hc).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%hc).size_2	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%hc).size_-1	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%lc).size_20	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%lc).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%lc).size_2	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%lc).size_-1	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%c).size_20	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%c).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%c).size_2	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf_s(%c).size_-1	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf(%h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf(%l[a-z])	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf(%[a-z])	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf(%hs)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf(%ls)	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf(%s)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf(%hS)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf(%h[^x])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf(%5h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf(%*h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf(%hc)	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf(%lc)	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.iso.swscanf(%c)	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%h[a-z]).size_20	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.swscanf_s(%h[a-z]).size_0	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.swscanf_s(%h[a-z]).size_2	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.swscanf_s(%h[a-z]).size_-1	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.swscanf_s(%l[a-z]).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%l[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.swscanf_s(%l[a-z]).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.swscanf_s(%l[a-z]).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%[a-z]).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.swscanf_s(%[a-z]).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.swscanf_s(%[a-z]).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%hs).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%hs).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.swscanf_s(%hs).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.swscanf_s(%hs).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%ls).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%ls).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.swscanf_s(%ls).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.swscanf_s(%ls).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%s).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%s).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.swscanf_s(%s).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.swscanf_s(%s).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%hS).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%hS).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.swscanf_s(%hS).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.swscanf_s(%hS).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%h[^x]).size_20	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.swscanf_s(%h[^x]).size_0	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.swscanf_s(%h[^x]).size_2	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.swscanf_s(%h[^x]).size_-1	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.swscanf_s(%5h[a-z]).size_20	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.swscanf_s(%5h[a-z]).size_0	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.swscanf_s(%5h[a-z]).size_2	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.swscanf_s(%5h[a-z]).size_-1	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.swscanf_s(%*h[a-z]).size_20	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.swscanf_s(%hc).size_20	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%hc).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.swscanf_s(%hc).size_2	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%hc).size_-1	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%lc).size_20	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%lc).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.swscanf_s(%lc).size_2	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%lc).size_-1	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%c).size_20	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%c).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.swscanf_s(%c).size_2	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf_s(%c).size_-1	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf(%h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf(%l[a-z])	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf(%[a-z])	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf(%hs)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf(%ls)	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf(%s)	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf(%hS)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf(%h[^x])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf(%5h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf(%*h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf(%hc)	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf(%lc)	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.swscanf(%c)	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%h[a-z]).size_20	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.sscanf_s(%h[a-z]).size_0	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.sscanf_s(%h[a-z]).size_2	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.sscanf_s(%h[a-z]).size_-1	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.sscanf_s(%l[a-z]).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%l[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.sscanf_s(%l[a-z]).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.sscanf_s(%l[a-z]).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%[a-z]).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%[a-z]).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.sscanf_s(%[a-z]).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.sscanf_s(%[a-z]).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%hs).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%hs).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.sscanf_s(%hs).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.sscanf_s(%hs).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%ls).size_20	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%ls).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.sscanf_s(%ls).size_2	OK	0x00000000	-	0 [00005555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.sscanf_s(%ls).size_-1	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%s).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%s).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.sscanf_s(%s).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.sscanf_s(%s).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%hS).size_20	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%hS).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.sscanf_s(%hS).size_2	OK	0x00000000	-	0 [00555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.sscanf_s(%hS).size_-1	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%h[^x]).size_20	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.sscanf_s(%h[^x]).size_0	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.sscanf_s(%h[^x]).size_2	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.sscanf_s(%h[^x]).size_-1	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.sscanf_s(%5h[a-z]).size_20	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.sscanf_s(%5h[a-z]).size_0	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.sscanf_s(%5h[a-z]).size_2	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.sscanf_s(%5h[a-z]).size_-1	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.sscanf_s(%*h[a-z]).size_20	CRASH:C0000409	-	-	-
+q1440.none.ucrtbase.sscanf_s(%hc).size_20	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%hc).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.sscanf_s(%hc).size_2	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%hc).size_-1	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%lc).size_20	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%lc).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.sscanf_s(%lc).size_2	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%lc).size_-1	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%c).size_20	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%c).size_0	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=12 handler=0
+q1440.none.ucrtbase.sscanf_s(%c).size_2	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf_s(%c).size_-1	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf(%h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf(%l[a-z])	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf(%[a-z])	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf(%hs)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf(%ls)	OK	0x00000000	-	1 [61006200630064006500660000005555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf(%s)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf(%hS)	OK	0x00000000	-	1 [61626364656600555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf(%h[^x])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf(%5h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf(%*h[a-z])	OK	0x00000000	-	0 [55555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf(%hc)	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf(%lc)	OK	0x00000000	-	1 [61005555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase.sscanf(%c)	OK	0x00000000	-	1 [61555555555555555555555555555555] errno=77 handler=0
+q1440.none.ucrtbase._atoflt(0)	OK	0x00000000	-	0 00000000 errno=77 handler=0
+q1440.none.ucrtbase._atodbl(0)	OK	0x00000000	-	0 0000000000000000 errno=77 handler=0
+q1440.none.ucrtbase._atoldbl(0)	OK	0x00000000	-	0 00000000000000000000 errno=77 handler=0
+q1440.none.ucrtbase._atoflt(1e-40)	OK	0x00000000	-	0 000116C2 errno=77 handler=0
+q1440.none.ucrtbase._atodbl(1e-40)	OK	0x00000000	-	0 37A16C262777579C errno=77 handler=0
+q1440.none.ucrtbase._atoldbl(1e-40)	OK	0x00000000	-	0 3F7A8B61313BBABCE2C6 errno=77 handler=0
+q1440.none.ucrtbase._atoflt(1e-46)	OK	0x00000000	-	4 00000000 errno=77 handler=0
+q1440.none.ucrtbase._atodbl(1e-46)	OK	0x00000000	-	0 366244CE242C5561 errno=77 handler=0
+q1440.none.ucrtbase._atoldbl(1e-46)	OK	0x00000000	-	0 3F669226712162AB070E errno=77 handler=0
+q1440.none.ucrtbase._atoflt(1e-50)	OK	0x00000000	-	4 00000000 errno=77 handler=0
+q1440.none.ucrtbase._atodbl(1e-50)	OK	0x00000000	-	0 358DEE7A4AD4B81F errno=77 handler=0
+q1440.none.ucrtbase._atoldbl(1e-50)	OK	0x00000000	-	0 3F58EF73D256A5C0F77D errno=77 handler=0
+q1440.none.ucrtbase._atoflt(1e40)	OK	0x00000000	-	3 7F800000 errno=77 handler=0
+q1440.none.ucrtbase._atodbl(1e40)	OK	0x00000000	-	0 483D6329F1C35CA5 errno=77 handler=0
+q1440.none.ucrtbase._atoldbl(1e40)	OK	0x00000000	-	0 4083EB194F8E1AE525FD errno=77 handler=0
+q1440.none.ucrtbase._atoflt(1e-310)	OK	0x00000000	-	4 00000000 errno=77 handler=0
+q1440.none.ucrtbase._atodbl(1e-310)	OK	0x00000000	-	0 000012688B70E62B errno=77 handler=0
+q1440.none.ucrtbase._atoldbl(1e-310)	OK	0x00000000	-	0 3BF993445B8731587EA3 errno=77 handler=0
+q1440.none.ucrtbase._atoflt(1e-400)	OK	0x00000000	-	4 00000000 errno=77 handler=0
+q1440.none.ucrtbase._atodbl(1e-400)	OK	0x00000000	-	4 0000000000000000 errno=77 handler=0
+q1440.none.ucrtbase._atoldbl(1e-400)	OK	0x00000000	-	0 3ACE95FE7E07C91EFAFA errno=77 handler=0
+q1440.none.ucrtbase._atoflt(1e400)	OK	0x00000000	-	3 7F800000 errno=77 handler=0
+q1440.none.ucrtbase._atodbl(1e400)	OK	0x00000000	-	3 7FF0000000000000 errno=77 handler=0
+q1440.none.ucrtbase._atoldbl(1e400)	OK	0x00000000	-	0 452FDA763FC8CB9FF9E6 errno=77 handler=0
+q1440.none.ucrtbase._atoflt(1.5x)	OK	0x00000000	-	0 3FC00000 errno=77 handler=0
+q1440.none.ucrtbase._atodbl(1.5x)	OK	0x00000000	-	0 3FF8000000000000 errno=77 handler=0
+q1440.none.ucrtbase._atoldbl(1.5x)	OK	0x00000000	-	0 3FFFC000000000000000 errno=77 handler=0
+q1440.none.ucrtbase._atoflt(x)	OK	0x00000000	-	0 00000000 errno=77 handler=0
+q1440.none.ucrtbase._atodbl(x)	OK	0x00000000	-	0 0000000000000000 errno=77 handler=0
+q1440.none.ucrtbase._atoldbl(x)	OK	0x00000000	-	0 00000000000000000000 errno=77 handler=0
+q1440.none.ucrtbase._atoflt()	OK	0x00000000	-	0 00000000 errno=77 handler=0
+q1440.none.ucrtbase._atodbl()	OK	0x00000000	-	0 0000000000000000 errno=77 handler=0
+q1440.none.ucrtbase._atoldbl()	OK	0x00000000	-	0 00000000000000000000 errno=77 handler=0
+q1440.none.end	INFO	-	-	starts=103

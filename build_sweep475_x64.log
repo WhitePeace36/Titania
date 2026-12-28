@@ -1,0 +1,36 @@
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x64'
+sweep475_oracle.c
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x64'
+
+D:\a\Titania\Titania>mkdir out\bin\sweep475\x64\x30_64 
+
+D:\a\Titania\Titania>mkdir out\bin\sweep475\x64\x30_32 
+
+D:\a\Titania\Titania>copy /y tools\win_probe\run30\x30_64\*.* out\bin\sweep475\x64\x30_64 
+tools\win_probe\run30\x30_64\a30.dll
+tools\win_probe\run30\x30_64\b30.exe
+tools\win_probe\run30\x30_64\d30.dll
+tools\win_probe\run30\x30_64\p30.exe
+tools\win_probe\run30\x30_64\peer.exe
+tools\win_probe\run30\x30_64\s30.exe
+tools\win_probe\run30\x30_64\s30n.exe
+        7 file(s) copied.
+
+D:\a\Titania\Titania>copy /y tools\win_probe\run30\x30_32\*.* out\bin\sweep475\x64\x30_32 
+tools\win_probe\run30\x30_32\a30.dll
+tools\win_probe\run30\x30_32\b30.exe
+tools\win_probe\run30\x30_32\d30.dll
+tools\win_probe\run30\x30_32\gpg30t.exe
+tools\win_probe\run30\x30_32\p30.exe
+tools\win_probe\run30\x30_32\peer.exe
+tools\win_probe\run30\x30_32\s30.exe
+tools\win_probe\run30\x30_32\s30n.exe
+        8 file(s) copied.

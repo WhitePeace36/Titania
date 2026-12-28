@@ -1,0 +1,121 @@
+go version go1.27.5 windows/amd64, GOOS=windows GOARCH=amd64 CGO_ENABLED=0, go test -c -trimpath -ldflags="-s -w"
+=== go_syscall (syscall)
+go_syscall.exe: go1.27.5
+	path	syscall.test
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	-trimpath=true
+	build	CGO_ENABLED=0
+	build	GOARCH=amd64
+	build	GOOS=windows
+	build	GOAMD64=v1
+
+=== go_os (os)
+go_os.exe: go1.27.5
+	path	os.test
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	-trimpath=true
+	build	CGO_ENABLED=0
+	build	GOARCH=amd64
+	build	GOOS=windows
+	build	GOAMD64=v1
+
+=== go_os_exec (os/exec)
+go_os_exec.exe: go1.27.5
+	path	os/exec.test
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	-trimpath=true
+	build	CGO_ENABLED=0
+	build	GOARCH=amd64
+	build	GOOS=windows
+	build	GOAMD64=v1
+
+=== go_filepath (path/filepath)
+go_filepath.exe: go1.27.5
+	path	path/filepath.test
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	-trimpath=true
+	build	CGO_ENABLED=0
+	build	GOARCH=amd64
+	build	GOOS=windows
+	build	GOAMD64=v1
+
+=== go_sync (sync)
+go_sync.exe: go1.27.5
+	path	sync.test
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	-trimpath=true
+	build	CGO_ENABLED=0
+	build	GOARCH=amd64
+	build	GOOS=windows
+	build	GOAMD64=v1
+
+=== go_time (time)
+go_time.exe: go1.27.5
+	path	time.test
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	-trimpath=true
+	build	CGO_ENABLED=0
+	build	GOARCH=amd64
+	build	GOOS=windows
+	build	GOAMD64=v1
+
+=== go_net (net)
+go_net.exe: go1.27.5
+	path	net.test
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	-trimpath=true
+	build	CGO_ENABLED=0
+	build	GOARCH=amd64
+	build	GOOS=windows
+	build	GOAMD64=v1
+
+=== go_io (io)
+go_io.exe: go1.27.5
+	path	io.test
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	-trimpath=true
+	build	CGO_ENABLED=0
+	build	GOARCH=amd64
+	build	GOOS=windows
+	build	GOAMD64=v1
+
+=== go_io_fs (io/fs)
+go_io_fs.exe: go1.27.5
+	path	io/fs.test
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	-trimpath=true
+	build	CGO_ENABLED=0
+	build	GOARCH=amd64
+	build	GOOS=windows
+	build	GOAMD64=v1
+
+=== go_poll (internal/poll)
+go_poll.exe: go1.27.5
+	path	internal/poll.test
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	-trimpath=true
+	build	CGO_ENABLED=0
+	build	GOARCH=amd64
+	build	GOOS=windows
+	build	GOAMD64=v1
+
+=== go_x509 (crypto/x509)
+go_x509.exe: go1.27.5
+	path	crypto/x509.test
+	build	-buildmode=exe
+	build	-compiler=gc
+	build	-trimpath=true
+	build	CGO_ENABLED=0
+	build	GOARCH=amd64
+	build	GOOS=windows
+	build	GOAMD64=v1

@@ -1,0 +1,6 @@
+#oracle v2 suite=q1440bks27 ptr=8 groups=3
+q1440.chain.x64	INFO	-	-	nothing to ask
+q1440.chain.end	INFO	-	-	starts=1
+q1440.chain_without_DEP.x64	INFO	-	-	nothing to ask
+q1440.chain_without_DEP.end	INFO	-	-	starts=1
+q1440.end.end	INFO	-	-	starts=1

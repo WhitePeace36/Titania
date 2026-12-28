@@ -1,0 +1,265 @@
+#oracle v2 suite=q1440eh27 ptr=8 groups=3
+q1440.eh.programs	OK	0x00000000	-	 cl_a_fh3_msvcrt.exe cl_a_fh3_vcruntime.exe cl_a_fh4_vcruntime.exe cl_sc_fh3_msvcrt.exe cl_sc_fh3_vcruntime.exe cl_sc_fh4_vcruntime.exe clang_a_msvcrt.exe clang_a_vcruntime.exe clang_sc_msvcrt.exe clang_sc_vcruntime.exe
+q1440.eh.cl_a_fh3_msvcrt.copy_raises_E0001239.alone	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_a_fh3_msvcrt.copy_raises_E0001239.except_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_a_fh3_msvcrt.copy_raises_E0001239.catch_all_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_a_fh3_msvcrt.copy_raises_E0001239.except_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.cl_a_fh3_msvcrt.copy_raises_E0001239.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.cl_a_fh3_msvcrt.copy_faults.except_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_a_fh3_msvcrt.copy_faults.catch_all_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_a_fh3_msvcrt.copy_faults.except_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.cl_a_fh3_msvcrt.copy_throws_5.alone	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_a_fh3_msvcrt.copy_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.cl_a_fh3_msvcrt.copy_throws_5.except_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_a_fh3_msvcrt.copy_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.cl_a_fh3_msvcrt.copy_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.cl_a_fh3_msvcrt.copy_throws_5.catch_int_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_a_fh3_msvcrt.copy_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.cl_a_fh3_msvcrt.destructor_of_the_caught_object_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.cl_a_fh3_msvcrt.destructor_of_the_caught_object_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.cl_a_fh3_msvcrt.destructor_of_the_caught_object_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.cl_a_fh3_msvcrt.destructor_of_the_caught_object_throws_5.catch_int_around	OK	0x00000000	-	 exit=3; block dtor
+q1440.eh.cl_a_fh3_msvcrt.destructor_of_the_caught_object_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.cl_a_fh3_msvcrt.longjmp_to_a_setjmp_in_the_catch_block.by_reference.alone	OK	0x00000000	-	 exit=4D; back n=2 live=1 tag=1440 after live=0 returned end live=0
+q1440.eh.cl_a_fh3_msvcrt.longjmp_to_a_setjmp_in_the_catch_block.by_value.alone	OK	0x00000000	-	 exit=3;
+q1440.eh.cl_a_fh3_msvcrt.raise_out_of_an_inner_catch_block.except_around	OK	0x00000000	-	 exit=4D;cd2b1 taken end live=0
+q1440.eh.cl_a_fh3_msvcrt.raise_out_of_an_inner_catch_block.catch_all_around	OK	0x00000000	-	 exit=4D;cd2b1 caught(...) end live=0
+q1440.eh.cl_a_fh3_msvcrt.longjmp_out_of_an_inner_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D;c2b1 jumped end live=0
+q1440.eh.cl_a_fh3_msvcrt.longjmp_out_of_a_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D; jumped end live=0
+q1440.eh.cl_sc_fh3_msvcrt.copy_raises_E0001239.alone	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_sc_fh3_msvcrt.copy_raises_E0001239.except_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_sc_fh3_msvcrt.copy_raises_E0001239.catch_all_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_sc_fh3_msvcrt.copy_raises_E0001239.except_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.cl_sc_fh3_msvcrt.copy_raises_E0001239.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.cl_sc_fh3_msvcrt.copy_faults.except_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_sc_fh3_msvcrt.copy_faults.catch_all_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_sc_fh3_msvcrt.copy_faults.except_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.cl_sc_fh3_msvcrt.copy_throws_5.alone	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_sc_fh3_msvcrt.copy_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.cl_sc_fh3_msvcrt.copy_throws_5.except_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_sc_fh3_msvcrt.copy_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.cl_sc_fh3_msvcrt.copy_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.cl_sc_fh3_msvcrt.copy_throws_5.catch_int_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.cl_sc_fh3_msvcrt.copy_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.cl_sc_fh3_msvcrt.destructor_of_the_caught_object_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.cl_sc_fh3_msvcrt.destructor_of_the_caught_object_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.cl_sc_fh3_msvcrt.destructor_of_the_caught_object_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.cl_sc_fh3_msvcrt.destructor_of_the_caught_object_throws_5.catch_int_around	OK	0x00000000	-	 exit=3; block dtor
+q1440.eh.cl_sc_fh3_msvcrt.destructor_of_the_caught_object_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.cl_sc_fh3_msvcrt.longjmp_to_a_setjmp_in_the_catch_block.by_reference.alone	OK	0x00000000	-	 exit=4D; back n=2 live=1 tag=1440 after live=0 returned end live=0
+q1440.eh.cl_sc_fh3_msvcrt.longjmp_to_a_setjmp_in_the_catch_block.by_value.alone	OK	0x00000000	-	 exit=3;
+q1440.eh.cl_sc_fh3_msvcrt.raise_out_of_an_inner_catch_block.except_around	OK	0x00000000	-	 exit=4D;c21 taken end live=0
+q1440.eh.cl_sc_fh3_msvcrt.raise_out_of_an_inner_catch_block.catch_all_around	OK	0x00000000	-	 exit=E0001007;c21
+q1440.eh.cl_sc_fh3_msvcrt.longjmp_out_of_an_inner_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D;c2b1 jumped end live=0
+q1440.eh.cl_sc_fh3_msvcrt.longjmp_out_of_a_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D; jumped end live=0
+q1440.eh.clang_a_msvcrt.copy_raises_E0001239.alone	OK	0x00000000	-	 exit=3; copy
+q1440.eh.clang_a_msvcrt.copy_raises_E0001239.except_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.clang_a_msvcrt.copy_raises_E0001239.catch_all_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.clang_a_msvcrt.copy_raises_E0001239.except_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.clang_a_msvcrt.copy_raises_E0001239.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.clang_a_msvcrt.copy_faults.except_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.clang_a_msvcrt.copy_faults.catch_all_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.clang_a_msvcrt.copy_faults.except_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.clang_a_msvcrt.copy_throws_5.alone	OK	0x00000000	-	 exit=3; copy
+q1440.eh.clang_a_msvcrt.copy_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.clang_a_msvcrt.copy_throws_5.except_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.clang_a_msvcrt.copy_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.clang_a_msvcrt.copy_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.clang_a_msvcrt.copy_throws_5.catch_int_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh.clang_a_msvcrt.copy_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh.clang_a_msvcrt.destructor_of_the_caught_object_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.clang_a_msvcrt.destructor_of_the_caught_object_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.clang_a_msvcrt.destructor_of_the_caught_object_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.clang_a_msvcrt.destructor_of_the_caught_object_throws_5.catch_int_around	OK	0x00000000	-	 exit=3; block dtor
+q1440.eh.clang_a_msvcrt.destructor_of_the_caught_object_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.clang_a_msvcrt.longjmp_to_a_setjmp_in_the_catch_block.by_reference.alone	OK	0x00000000	-	 exit=3; back n=2 live=0 tag=0
+q1440.eh.clang_a_msvcrt.longjmp_to_a_setjmp_in_the_catch_block.by_value.alone	OK	0x00000000	-	 exit=3; back n=2 live=1 tag=1440
+q1440.eh.clang_a_msvcrt.raise_out_of_an_inner_catch_block.except_around	OK	0x00000000	-	 exit=4D;cd2b1 taken end live=0
+q1440.eh.clang_a_msvcrt.raise_out_of_an_inner_catch_block.catch_all_around	OK	0x00000000	-	 exit=4D;cd2b1 caught(...) end live=0
+q1440.eh.clang_a_msvcrt.longjmp_out_of_an_inner_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D;c2b1 jumped end live=0
+q1440.eh.clang_a_msvcrt.longjmp_out_of_a_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D; jumped end live=0
+q1440.eh.clang_sc_vcruntime.copy_raises_E0001239.alone	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh.clang_sc_vcruntime.copy_raises_E0001239.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh.clang_sc_vcruntime.copy_raises_E0001239.catch_all_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh.clang_sc_vcruntime.copy_raises_E0001239.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh.clang_sc_vcruntime.copy_raises_E0001239.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh.clang_sc_vcruntime.copy_faults.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh.clang_sc_vcruntime.copy_faults.catch_all_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh.clang_sc_vcruntime.copy_faults.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh.clang_sc_vcruntime.copy_throws_5.alone	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh.clang_sc_vcruntime.copy_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh.clang_sc_vcruntime.copy_throws_5.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh.clang_sc_vcruntime.copy_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh.clang_sc_vcruntime.copy_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh.clang_sc_vcruntime.copy_throws_5.catch_int_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh.clang_sc_vcruntime.copy_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh.clang_sc_vcruntime.destructor_of_the_caught_object_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.clang_sc_vcruntime.destructor_of_the_caught_object_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.clang_sc_vcruntime.destructor_of_the_caught_object_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.clang_sc_vcruntime.destructor_of_the_caught_object_throws_5.catch_int_around	OK	0x00000000	-	 exit=C0000409; block dtor
+q1440.eh.clang_sc_vcruntime.destructor_of_the_caught_object_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh.clang_sc_vcruntime.longjmp_to_a_setjmp_in_the_catch_block.by_reference.alone	OK	0x00000000	-	 exit=C0000409; back n=2 live=0 tag=0
+q1440.eh.clang_sc_vcruntime.longjmp_to_a_setjmp_in_the_catch_block.by_value.alone	OK	0x00000000	-	 exit=C0000409; back n=2 live=1 tag=1440
+q1440.eh.clang_sc_vcruntime.raise_out_of_an_inner_catch_block.except_around	OK	0x00000000	-	 exit=4D;c21 taken end live=0
+q1440.eh.clang_sc_vcruntime.raise_out_of_an_inner_catch_block.catch_all_around	OK	0x00000000	-	 exit=E0001007;c21
+q1440.eh.clang_sc_vcruntime.longjmp_out_of_an_inner_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D;c2b1 jumped end live=0
+q1440.eh.clang_sc_vcruntime.longjmp_out_of_a_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D; jumped end live=0
+q1440.eh.end	INFO	-	-	starts=1
+q1440.eh2.cl_a_fh3_vcruntime.copy_raises_E0001239.alone	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_a_fh3_vcruntime.copy_raises_E0001239.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_a_fh3_vcruntime.copy_raises_E0001239.catch_all_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_a_fh3_vcruntime.copy_raises_E0001239.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_a_fh3_vcruntime.copy_raises_E0001239.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_a_fh3_vcruntime.copy_faults.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_a_fh3_vcruntime.copy_faults.catch_all_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_a_fh3_vcruntime.copy_faults.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_a_fh3_vcruntime.copy_throws_5.alone	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_a_fh3_vcruntime.copy_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_a_fh3_vcruntime.copy_throws_5.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_a_fh3_vcruntime.copy_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_a_fh3_vcruntime.copy_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_a_fh3_vcruntime.copy_throws_5.catch_int_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_a_fh3_vcruntime.copy_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_a_fh3_vcruntime.destructor_of_the_caught_object_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh2.cl_a_fh3_vcruntime.destructor_of_the_caught_object_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh2.cl_a_fh3_vcruntime.destructor_of_the_caught_object_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh2.cl_a_fh3_vcruntime.destructor_of_the_caught_object_throws_5.catch_int_around	OK	0x00000000	-	 exit=C0000409; block dtor
+q1440.eh2.cl_a_fh3_vcruntime.destructor_of_the_caught_object_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh2.cl_a_fh3_vcruntime.longjmp_to_a_setjmp_in_the_catch_block.by_reference.alone	OK	0x00000000	-	 exit=4D; back n=2 live=1 tag=1440 after live=0 returned end live=0
+q1440.eh2.cl_a_fh3_vcruntime.longjmp_to_a_setjmp_in_the_catch_block.by_value.alone	OK	0x00000000	-	 exit=C0000409;
+q1440.eh2.cl_a_fh3_vcruntime.raise_out_of_an_inner_catch_block.except_around	OK	0x00000000	-	 exit=4D;cd2b1 taken end live=0
+q1440.eh2.cl_a_fh3_vcruntime.raise_out_of_an_inner_catch_block.catch_all_around	OK	0x00000000	-	 exit=4D;cd2b1 caught(...) end live=0
+q1440.eh2.cl_a_fh3_vcruntime.longjmp_out_of_an_inner_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D;c2b1 jumped end live=0
+q1440.eh2.cl_a_fh3_vcruntime.longjmp_out_of_a_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D; jumped end live=0
+q1440.eh2.cl_sc_fh3_vcruntime.copy_raises_E0001239.alone	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_sc_fh3_vcruntime.copy_raises_E0001239.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_sc_fh3_vcruntime.copy_raises_E0001239.catch_all_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_sc_fh3_vcruntime.copy_raises_E0001239.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_sc_fh3_vcruntime.copy_raises_E0001239.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_sc_fh3_vcruntime.copy_faults.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_sc_fh3_vcruntime.copy_faults.catch_all_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_sc_fh3_vcruntime.copy_faults.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_sc_fh3_vcruntime.copy_throws_5.alone	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_sc_fh3_vcruntime.copy_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_sc_fh3_vcruntime.copy_throws_5.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_sc_fh3_vcruntime.copy_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_sc_fh3_vcruntime.copy_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_sc_fh3_vcruntime.copy_throws_5.catch_int_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_sc_fh3_vcruntime.copy_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.cl_sc_fh3_vcruntime.destructor_of_the_caught_object_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh2.cl_sc_fh3_vcruntime.destructor_of_the_caught_object_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh2.cl_sc_fh3_vcruntime.destructor_of_the_caught_object_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh2.cl_sc_fh3_vcruntime.destructor_of_the_caught_object_throws_5.catch_int_around	OK	0x00000000	-	 exit=C0000409; block dtor
+q1440.eh2.cl_sc_fh3_vcruntime.destructor_of_the_caught_object_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh2.cl_sc_fh3_vcruntime.longjmp_to_a_setjmp_in_the_catch_block.by_reference.alone	OK	0x00000000	-	 exit=4D; back n=2 live=1 tag=1440 after live=0 returned end live=0
+q1440.eh2.cl_sc_fh3_vcruntime.longjmp_to_a_setjmp_in_the_catch_block.by_value.alone	OK	0x00000000	-	 exit=4D; back n=2 live=2 tag=1440 after live=0 returned end live=0
+q1440.eh2.cl_sc_fh3_vcruntime.raise_out_of_an_inner_catch_block.except_around	OK	0x00000000	-	 exit=4D;c21 taken end live=0
+q1440.eh2.cl_sc_fh3_vcruntime.raise_out_of_an_inner_catch_block.catch_all_around	OK	0x00000000	-	 exit=E0001007;c21
+q1440.eh2.cl_sc_fh3_vcruntime.longjmp_out_of_an_inner_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D;c2b1 jumped end live=0
+q1440.eh2.cl_sc_fh3_vcruntime.longjmp_out_of_a_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D; jumped end live=0
+q1440.eh2.clang_a_vcruntime.copy_raises_E0001239.alone	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.clang_a_vcruntime.copy_raises_E0001239.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.clang_a_vcruntime.copy_raises_E0001239.catch_all_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.clang_a_vcruntime.copy_raises_E0001239.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.clang_a_vcruntime.copy_raises_E0001239.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.clang_a_vcruntime.copy_faults.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.clang_a_vcruntime.copy_faults.catch_all_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.clang_a_vcruntime.copy_faults.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.clang_a_vcruntime.copy_throws_5.alone	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.clang_a_vcruntime.copy_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.clang_a_vcruntime.copy_throws_5.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.clang_a_vcruntime.copy_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.clang_a_vcruntime.copy_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.clang_a_vcruntime.copy_throws_5.catch_int_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.clang_a_vcruntime.copy_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh2.clang_a_vcruntime.destructor_of_the_caught_object_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh2.clang_a_vcruntime.destructor_of_the_caught_object_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh2.clang_a_vcruntime.destructor_of_the_caught_object_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh2.clang_a_vcruntime.destructor_of_the_caught_object_throws_5.catch_int_around	OK	0x00000000	-	 exit=C0000409; block dtor
+q1440.eh2.clang_a_vcruntime.destructor_of_the_caught_object_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh2.clang_a_vcruntime.longjmp_to_a_setjmp_in_the_catch_block.by_reference.alone	OK	0x00000000	-	 exit=C0000409; back n=2 live=0 tag=0
+q1440.eh2.clang_a_vcruntime.longjmp_to_a_setjmp_in_the_catch_block.by_value.alone	OK	0x00000000	-	 exit=C0000409; back n=2 live=1 tag=1440
+q1440.eh2.clang_a_vcruntime.raise_out_of_an_inner_catch_block.except_around	OK	0x00000000	-	 exit=4D;cd2b1 taken end live=0
+q1440.eh2.clang_a_vcruntime.raise_out_of_an_inner_catch_block.catch_all_around	OK	0x00000000	-	 exit=4D;cd2b1 caught(...) end live=0
+q1440.eh2.clang_a_vcruntime.longjmp_out_of_an_inner_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D;c2b1 jumped end live=0
+q1440.eh2.clang_a_vcruntime.longjmp_out_of_a_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D; jumped end live=0
+q1440.eh2.end	INFO	-	-	starts=1
+q1440.eh3.cl_a_fh4_vcruntime.copy_raises_E0001239.alone	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_a_fh4_vcruntime.copy_raises_E0001239.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_a_fh4_vcruntime.copy_raises_E0001239.catch_all_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_a_fh4_vcruntime.copy_raises_E0001239.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_a_fh4_vcruntime.copy_raises_E0001239.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_a_fh4_vcruntime.copy_faults.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_a_fh4_vcruntime.copy_faults.catch_all_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_a_fh4_vcruntime.copy_faults.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_a_fh4_vcruntime.copy_throws_5.alone	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_a_fh4_vcruntime.copy_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_a_fh4_vcruntime.copy_throws_5.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_a_fh4_vcruntime.copy_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_a_fh4_vcruntime.copy_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_a_fh4_vcruntime.copy_throws_5.catch_int_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_a_fh4_vcruntime.copy_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_a_fh4_vcruntime.destructor_of_the_caught_object_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh3.cl_a_fh4_vcruntime.destructor_of_the_caught_object_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh3.cl_a_fh4_vcruntime.destructor_of_the_caught_object_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh3.cl_a_fh4_vcruntime.destructor_of_the_caught_object_throws_5.catch_int_around	OK	0x00000000	-	 exit=C0000409; block dtor
+q1440.eh3.cl_a_fh4_vcruntime.destructor_of_the_caught_object_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh3.cl_a_fh4_vcruntime.longjmp_to_a_setjmp_in_the_catch_block.by_reference.alone	OK	0x00000000	-	 exit=4D; back n=2 live=1 tag=1440 after live=0 returned end live=0
+q1440.eh3.cl_a_fh4_vcruntime.longjmp_to_a_setjmp_in_the_catch_block.by_value.alone	OK	0x00000000	-	 exit=4D; back n=2 live=2 tag=1440 after live=0 returned end live=0
+q1440.eh3.cl_a_fh4_vcruntime.raise_out_of_an_inner_catch_block.except_around	OK	0x00000000	-	 exit=4D;cd2b1 taken end live=0
+q1440.eh3.cl_a_fh4_vcruntime.raise_out_of_an_inner_catch_block.catch_all_around	OK	0x00000000	-	 exit=4D;cd2b1 caught(...) end live=0
+q1440.eh3.cl_a_fh4_vcruntime.longjmp_out_of_an_inner_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D;cd2b1 jumped end live=0
+q1440.eh3.cl_a_fh4_vcruntime.longjmp_out_of_a_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D;d jumped end live=0
+q1440.eh3.cl_sc_fh4_vcruntime.copy_raises_E0001239.alone	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_sc_fh4_vcruntime.copy_raises_E0001239.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_sc_fh4_vcruntime.copy_raises_E0001239.catch_all_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_sc_fh4_vcruntime.copy_raises_E0001239.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_sc_fh4_vcruntime.copy_raises_E0001239.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_sc_fh4_vcruntime.copy_faults.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_sc_fh4_vcruntime.copy_faults.catch_all_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_sc_fh4_vcruntime.copy_faults.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_sc_fh4_vcruntime.copy_throws_5.alone	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_sc_fh4_vcruntime.copy_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_sc_fh4_vcruntime.copy_throws_5.except_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_sc_fh4_vcruntime.copy_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_sc_fh4_vcruntime.copy_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_sc_fh4_vcruntime.copy_throws_5.catch_int_around	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_sc_fh4_vcruntime.copy_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=C0000409; copy
+q1440.eh3.cl_sc_fh4_vcruntime.destructor_of_the_caught_object_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh3.cl_sc_fh4_vcruntime.destructor_of_the_caught_object_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh3.cl_sc_fh4_vcruntime.destructor_of_the_caught_object_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh3.cl_sc_fh4_vcruntime.destructor_of_the_caught_object_throws_5.catch_int_around	OK	0x00000000	-	 exit=C0000409; block dtor
+q1440.eh3.cl_sc_fh4_vcruntime.destructor_of_the_caught_object_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh3.cl_sc_fh4_vcruntime.longjmp_to_a_setjmp_in_the_catch_block.by_reference.alone	OK	0x00000000	-	 exit=4D; back n=2 live=1 tag=1440 after live=0 returned end live=0
+q1440.eh3.cl_sc_fh4_vcruntime.longjmp_to_a_setjmp_in_the_catch_block.by_value.alone	OK	0x00000000	-	 exit=4D; back n=2 live=2 tag=1440 after live=0 returned end live=0
+q1440.eh3.cl_sc_fh4_vcruntime.raise_out_of_an_inner_catch_block.except_around	OK	0x00000000	-	 exit=4D;c21 taken end live=0
+q1440.eh3.cl_sc_fh4_vcruntime.raise_out_of_an_inner_catch_block.catch_all_around	OK	0x00000000	-	 exit=E0001007;c21
+q1440.eh3.cl_sc_fh4_vcruntime.longjmp_out_of_an_inner_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D;cd2b1 jumped end live=0
+q1440.eh3.cl_sc_fh4_vcruntime.longjmp_out_of_a_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D;d jumped end live=0
+q1440.eh3.clang_sc_msvcrt.copy_raises_E0001239.alone	OK	0x00000000	-	 exit=3; copy
+q1440.eh3.clang_sc_msvcrt.copy_raises_E0001239.except_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh3.clang_sc_msvcrt.copy_raises_E0001239.catch_all_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh3.clang_sc_msvcrt.copy_raises_E0001239.except_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh3.clang_sc_msvcrt.copy_raises_E0001239.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh3.clang_sc_msvcrt.copy_faults.except_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh3.clang_sc_msvcrt.copy_faults.catch_all_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh3.clang_sc_msvcrt.copy_faults.except_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh3.clang_sc_msvcrt.copy_throws_5.alone	OK	0x00000000	-	 exit=3; copy
+q1440.eh3.clang_sc_msvcrt.copy_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh3.clang_sc_msvcrt.copy_throws_5.except_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh3.clang_sc_msvcrt.copy_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh3.clang_sc_msvcrt.copy_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh3.clang_sc_msvcrt.copy_throws_5.catch_int_around	OK	0x00000000	-	 exit=3; copy
+q1440.eh3.clang_sc_msvcrt.copy_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=3; copy terminate_handler
+q1440.eh3.clang_sc_msvcrt.destructor_of_the_caught_object_throws_5.alone.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh3.clang_sc_msvcrt.destructor_of_the_caught_object_throws_5.except_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh3.clang_sc_msvcrt.destructor_of_the_caught_object_throws_5.catch_all_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh3.clang_sc_msvcrt.destructor_of_the_caught_object_throws_5.catch_int_around	OK	0x00000000	-	 exit=3; block dtor
+q1440.eh3.clang_sc_msvcrt.destructor_of_the_caught_object_throws_5.catch_int_around.terminate_handler	OK	0x00000000	-	 exit=3; block dtor terminate_handler
+q1440.eh3.clang_sc_msvcrt.longjmp_to_a_setjmp_in_the_catch_block.by_reference.alone	OK	0x00000000	-	 exit=3; back n=2 live=0 tag=0
+q1440.eh3.clang_sc_msvcrt.longjmp_to_a_setjmp_in_the_catch_block.by_value.alone	OK	0x00000000	-	 exit=3; back n=2 live=1 tag=1440
+q1440.eh3.clang_sc_msvcrt.raise_out_of_an_inner_catch_block.except_around	OK	0x00000000	-	 exit=4D;c21 taken end live=0
+q1440.eh3.clang_sc_msvcrt.raise_out_of_an_inner_catch_block.catch_all_around	OK	0x00000000	-	 exit=E0001007;c21
+q1440.eh3.clang_sc_msvcrt.longjmp_out_of_an_inner_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D;c2b1 jumped end live=0
+q1440.eh3.clang_sc_msvcrt.longjmp_out_of_a_catch_block.setjmp_around	OK	0x00000000	-	 exit=4D; jumped end live=0
+q1440.eh3.end	INFO	-	-	starts=1

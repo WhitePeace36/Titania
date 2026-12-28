@@ -1,0 +1,3 @@
+q1440.metafile.metafile_dc.DeleteObject
+q1440.nosync.closed.RegisterWaitForSingleObject.in_wait_thread
+q1440.nosync.end

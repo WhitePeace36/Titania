@@ -1,0 +1,6 @@
+1	q1440.kernel.HeapReAlloc_in_place.100_bytes	OK	0x00000000	-	offset_in_page=other; +1:no +10:no +64:no +F00:no +1000:no +2000:no +8000:no +F000:no +10000:no +20000:no +100000:no
+2	q1440.kernel.HeapReAlloc_in_place.100_bytes	OK	0x00000000	-	offset_in_page=small; +1:no +10:no +64:no +F00:no +1000:no +2000:no +8000:no +F000:no +10000:no +20000:no +100000:no
+3	q1440.kernel.HeapReAlloc_in_place.100_bytes	OK	0x00000000	-	offset_in_page=other; +1:no +10:no +64:no +F00:no +1000:no +2000:no +8000:no +F000:no +10000:no +20000:no +100000:no
+1	q1440.kernel.HeapReAlloc_in_place.600000_bytes	OK	0x00000000	-	offset_in_page=other; +1:grown +10:grown +64:grown +F00:grown +1000:grown +2000:no +8000:no +F000:no +10000:no +20000:no +100000:no
+2	q1440.kernel.HeapReAlloc_in_place.600000_bytes	OK	0x00000000	-	offset_in_page=other; +1:grown +10:grown +64:grown +F00:grown +1000:grown +2000:grown +8000:no +F000:no +10000:no +20000:no +100000:no
+3	q1440.kernel.HeapReAlloc_in_place.600000_bytes	OK	0x00000000	-	offset_in_page=other; +1:grown +10:grown +64:grown +F00:no +1000:no +2000:no +8000:no +F000:no +10000:no +20000:no +100000:no

@@ -1,0 +1,27 @@
+1	q1440.timers.late.100_ms.first_asked_after_150	OK	5	kept	150 200 350 450 550 (in ms: 157 221 330 441 549)
+2	q1440.timers.late.100_ms.first_asked_after_150	OK	5	kept	150 200 350 450 550 (in ms: 155 218 328 438 547)
+3	q1440.timers.late.100_ms.first_asked_after_150	OK	5	kept	150 200 350 450 550 (in ms: 157 220 330 440 548)
+1	q1440.timers.late.100_ms.first_asked_after_950	OK	5	kept	950 1000 1100 1200 1300 (in ms: 951 981 1089 1200 1299)
+2	q1440.timers.late.100_ms.first_asked_after_950	OK	5	kept	950 1000 1100 1200 1300 (in ms: 951 982 1084 1204 1305)
+3	q1440.timers.late.100_ms.first_asked_after_950	OK	5	kept	950 1000 1100 1200 1300 (in ms: 950 985 1096 1207 1320)
+1	q1440.timers.late.300_ms.first_asked_after_0	OK	5	kept	300 650 950 1250 1550 (in ms: 312 627 928 1239 1554)
+2	q1440.timers.late.300_ms.first_asked_after_0	OK	5	kept	300 600 950 1250 1550 (in ms: 309 624 938 1253 1566)
+3	q1440.timers.late.300_ms.first_asked_after_0	OK	5	kept	300 600 950 1250 1550 (in ms: 300 612 926 1241 1554)
+1	q1440.timers.late.300_ms.first_asked_after_1000	OK	5	kept	1000 1250 1600 1900 2200 (in ms: 1013 1264 1578 1892 2205)
+2	q1440.timers.late.300_ms.first_asked_after_1000	OK	5	kept	1000 1250 1550 1900 2200 (in ms: 1000 1251 1566 1881 2194)
+3	q1440.timers.late.300_ms.first_asked_after_1000	OK	5	kept	1000 1250 1550 1850 2200 (in ms: 1014 1247 1561 1874 2188)
+1	q1440.timers.late.300_ms.first_asked_after_400	OK	5	kept	400 600 950 1250 1550 (in ms: 405 624 937 1251 1563)
+2	q1440.timers.late.300_ms.first_asked_after_400	OK	5	kept	400 650 950 1250 1550 (in ms: 406 625 927 1240 1552)
+3	q1440.timers.late.300_ms.first_asked_after_400	OK	5	kept	400 600 950 1250 1550 (in ms: 401 620 932 1246 1559)
+1	q1440.timers.late.300_ms.first_asked_after_550	OK	5	kept	550 600 950 1250 1550 (in ms: 557 620 934 1243 1557)
+2	q1440.timers.late.300_ms.first_asked_after_550	OK	5	kept	550 600 950 1250 1550 (in ms: 559 621 933 1247 1562)
+3	q1440.timers.late.300_ms.first_asked_after_550	OK	5	kept	550 650 950 1250 1550 (in ms: 550 627 941 1243 1568)
+1	q1440.timers.late.300_ms.first_asked_after_650	OK	5	kept	650 950 1250 1550 1900 (in ms: 658 941 1254 1567 1881)
+2	q1440.timers.late.300_ms.first_asked_after_650	OK	5	kept	650 950 1250 1550 1900 (in ms: 659 931 1255 1567 1879)
+3	q1440.timers.late.300_ms.first_asked_after_650	OK	5	kept	650 950 1250 1550 1900 (in ms: 660 928 1244 1559 1875)
+1	q1440.timers.order.1_200ms_due,2_100ms_due_just_now.taken_after_310	OK	0	kept	1,2 then_after_the_wait_again:1,2
+2	q1440.timers.order.1_200ms_due,2_100ms_due_just_now.taken_after_310	OK	0	kept	1,2 then_after_the_wait_again:1,2
+3	q1440.timers.order.1_200ms_due,2_100ms_due_just_now.taken_after_310	OK	0	kept	1 then_after_the_wait_again:2,1
+1	q1440.unread2.input_only.move_down_up_wheel_move	OK	0	kept	focused=1 order: 0200*1 0201*1 0202*1 020A*1 0200*1 0113*1
+2	q1440.unread2.input_only.move_down_up_wheel_move	OK	0	kept	focused=1 order: 0200*1 0201*1 0202*1 020A*1 0200*1 0113*1
+3	q1440.unread2.input_only.move_down_up_wheel_move	OK	0	kept	focused=1 order: 0200*1 0201*1 0202*1 020A*1 0200*1

@@ -1,0 +1,253 @@
+#oracle v2 suite=q1440brk ptr=8 groups=7
+q1440.brk.vectored_handler.kernel32.DebugBreak	OK	0x00000000	-	 | vectored_handler: code=80000003 flags=0 in_KERNELBASE.dll kernelbase!DebugBreak+2 pc-address=0 parameters=1 0 byte=CC | goes_on
+q1440.brk.vectored_handler.kernelbase.DebugBreak	OK	0x00000000	-	 | vectored_handler: code=80000003 flags=0 in_KERNELBASE.dll kernelbase!DebugBreak+2 pc-address=0 parameters=1 0 byte=CC | goes_on
+q1440.brk.vectored_handler.ntdll.DbgBreakPoint	OK	0x00000000	-	 | vectored_handler: code=80000003 flags=0 in_ntdll.dll ntdll!DbgBreakPoint+0 pc-address=0 parameters=1 0 byte=CC | goes_on
+q1440.brk.vectored_handler.ntdll.DbgUserBreakPoint	OK	0x00000000	-	 | vectored_handler: code=80000003 flags=0 in_ntdll.dll ntdll!DbgBreakPoint+16 ntdll!DbgUserBreakPoint+0 pc-address=0 parameters=1 0 byte=CC | goes_on
+q1440.brk.vectored_handler.ntdll.DbgBreakPointWithStatus_5	OK	0x00000000	-	 | not exported | goes_on
+q1440.brk.vectored_handler.code_CC	OK	0x00000000	-	 | vectored_handler: code=80000003 flags=0 code+0 pc-address=0 parameters=1 0 | goes_on
+q1440.brk.vectored_handler.code_CD03	OK	0x00000000	-	 | vectored_handler: code=80000003 flags=0 code+1 pc-address=0 parameters=1 0 | goes_on
+q1440.brk.vectored_handler.code_CD2D.eax_0	OK	0x00000000	-	 | vectored_handler: code=80000003 flags=0 code+3 pc-address=-1 parameters=1 0 | goes_on
+q1440.brk.vectored_handler.code_CD2D.eax_1440	OK	0x00000000	-	 | vectored_handler: code=80000003 flags=0 code+3 pc-address=-1 parameters=1 5A0 | goes_on
+q1440.brk.vectored_handler.code_F1	OK	0x00000000	-	 | vectored_handler: code=80000004 flags=0 code+1 pc-address=0 parameters=0 | goes_on
+q1440.brk.vectored_handler.code_CD01	OK	0x00000000	-	 | vectored_handler: code=C0000005 flags=0 code+0 pc-address=0 parameters=2 0 FFFFFFFF | goes_on
+q1440.brk.vectored_handler.code_0F0B	OK	0x00000000	-	 | vectored_handler: code=C000001D flags=0 code+0 pc-address=0 parameters=0 | goes_on
+q1440.brk.vectored_handler.DebugBreakProcess_self	OK	0x00000000	-	 | goes_on
+q1440.brk.filter.kernel32.DebugBreak	OK	0x00000000	-	 | filter: code=80000003 flags=0 in_KERNELBASE.dll kernelbase!DebugBreak+2 pc-address=0 parameters=1 0 byte=CC | goes_on
+q1440.brk.filter.kernelbase.DebugBreak	OK	0x00000000	-	 | filter: code=80000003 flags=0 in_KERNELBASE.dll kernelbase!DebugBreak+2 pc-address=0 parameters=1 0 byte=CC | goes_on
+q1440.brk.filter.ntdll.DbgBreakPoint	OK	0x00000000	-	 | filter: code=80000003 flags=0 in_ntdll.dll ntdll!DbgBreakPoint+0 pc-address=0 parameters=1 0 byte=CC | goes_on
+q1440.brk.filter.ntdll.DbgUserBreakPoint	OK	0x00000000	-	 | filter: code=80000003 flags=0 in_ntdll.dll ntdll!DbgBreakPoint+16 ntdll!DbgUserBreakPoint+0 pc-address=0 parameters=1 0 byte=CC | goes_on
+q1440.brk.filter.ntdll.DbgBreakPointWithStatus_5	OK	0x00000000	-	 | not exported | goes_on
+q1440.brk.filter.code_CC	OK	0x00000000	-	 | filter: code=80000003 flags=0 code+0 pc-address=0 parameters=1 0 | goes_on
+q1440.brk.filter.code_CD03	OK	0x00000000	-	 | filter: code=80000003 flags=0 code+1 pc-address=0 parameters=1 0 | goes_on
+q1440.brk.filter.code_CD2D.eax_0	OK	0x00000000	-	 | filter: code=80000003 flags=0 code+3 pc-address=-1 parameters=1 0 | goes_on
+q1440.brk.filter.code_CD2D.eax_1440	OK	0x00000000	-	 | filter: code=80000003 flags=0 code+3 pc-address=-1 parameters=1 5A0 | goes_on
+q1440.brk.filter.code_F1	OK	0x00000000	-	 | filter: code=80000004 flags=0 code+1 pc-address=0 parameters=0 | goes_on
+q1440.brk.filter.code_CD01	OK	0x00000000	-	 | filter: code=C0000005 flags=0 code+0 pc-address=0 parameters=2 0 FFFFFFFF | goes_on
+q1440.brk.filter.code_0F0B	OK	0x00000000	-	 | filter: code=C000001D flags=0 code+0 pc-address=0 parameters=0 | goes_on
+q1440.brk.filter.DebugBreakProcess_self	OK	0x00000000	-	 | goes_on
+q1440.brk.no_handler.kernel32.DebugBreak	OK	0x00000000	-	wait=0 exit=80000003
+q1440.brk.no_handler.kernelbase.DebugBreak	OK	0x00000000	-	wait=0 exit=80000003
+q1440.brk.no_handler.ntdll.DbgBreakPoint	OK	0x00000000	-	wait=0 exit=80000003
+q1440.brk.no_handler.ntdll.DbgUserBreakPoint	OK	0x00000000	-	wait=0 exit=80000003
+q1440.brk.no_handler.ntdll.DbgBreakPointWithStatus_5	OK	0x00000000	-	wait=0 exit=7
+q1440.brk.no_handler.code_CC	OK	0x00000000	-	wait=0 exit=80000003
+q1440.brk.no_handler.code_CD03	OK	0x00000000	-	wait=0 exit=80000003
+q1440.brk.no_handler.code_CD2D.eax_0	OK	0x00000000	-	wait=0 exit=80000003
+q1440.brk.no_handler.code_CD2D.eax_1440	OK	0x00000000	-	wait=0 exit=80000003
+q1440.brk.no_handler.code_F1	OK	0x00000000	-	wait=0 exit=80000004
+q1440.brk.no_handler.code_CD01	OK	0x00000000	-	wait=0 exit=C0000005
+q1440.brk.no_handler.code_0F0B	OK	0x00000000	-	wait=0 exit=C000001D
+q1440.brk.no_handler.DebugBreakProcess_self	OK	0x00000000	-	wait=0 exit=7
+q1440.brk.debugger_goes_on.kernel32.DebugBreak	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_KERNELBASE.dll kernelbase!DebugBreak+2 pc-address=1 parameters=1 0 | exit=7
+q1440.brk.debugger_goes_on.kernelbase.DebugBreak	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_KERNELBASE.dll kernelbase!DebugBreak+2 pc-address=1 parameters=1 0 | exit=7
+q1440.brk.debugger_goes_on.ntdll.DbgBreakPoint	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_ntdll.dll ntdll!DbgBreakPoint+0 pc-address=1 parameters=1 0 | exit=7
+q1440.brk.debugger_goes_on.ntdll.DbgUserBreakPoint	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_ntdll.dll ntdll!DbgBreakPoint+16 ntdll!DbgUserBreakPoint+0 pc-address=1 parameters=1 0 | exit=7
+q1440.brk.debugger_goes_on.ntdll.DbgBreakPointWithStatus_5	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | exit=7
+q1440.brk.debugger_goes_on.code_CC	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_no_module pc-address=1 parameters=1 0 | exit=7
+q1440.brk.debugger_goes_on.code_CD03	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_no_module pc-address=1 parameters=1 0 | exit=7
+q1440.brk.debugger_goes_on.code_CD2D.eax_0	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_no_module pc-address=0 parameters=1 0 | exit=7
+q1440.brk.debugger_goes_on.code_CD2D.eax_1440	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_no_module pc-address=0 parameters=1 5A0 | exit=7
+q1440.brk.debugger_goes_on.code_F1	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000004 flags=0 in_no_module pc-address=0 parameters=0 | exit=7
+q1440.brk.debugger_goes_on.code_CD01	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=C0000005 flags=0 in_no_module pc-address=0 parameters=2 0 FFFFFFFF | first_chance: code=C0000005 flags=0 in_no_module pc-address=0 parameters=2 0 FFFFFFFF | first_chance: code=C0000005 flags=0 in_no_module pc-address=0 parameters=2 0 FFFFFFFF | first_chance: code=C0000005 flags=0 in_no_module pc-address=0 parameters=2 0 FFFFFFFF | ended after 4 | exit=1441
+q1440.brk.debugger_goes_on.code_0F0B	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=C000001D flags=0 in_no_module pc-address=0 parameters=0 | first_chance: code=C000001D flags=0 in_no_module pc-address=0 parameters=0 | first_chance: code=C000001D flags=0 in_no_module pc-address=0 parameters=0 | first_chance: code=C000001D flags=0 in_no_module pc-address=0 parameters=0 | ended after 4 | exit=1441
+q1440.brk.debugger_goes_on.DebugBreakProcess_self	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_ntdll.dll ntdll!DbgBreakPoint+0 pc-address=1 parameters=1 0 | exit=7
+q1440.brk.debugger_not_handled.kernel32.DebugBreak	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_KERNELBASE.dll kernelbase!DebugBreak+2 pc-address=1 parameters=1 0 | second_chance: code=80000003 flags=0 in_KERNELBASE.dll kernelbase!DebugBreak+2 pc-address=0 parameters=1 0 | exit=80000003
+q1440.brk.debugger_not_handled.kernelbase.DebugBreak	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_KERNELBASE.dll kernelbase!DebugBreak+2 pc-address=1 parameters=1 0 | second_chance: code=80000003 flags=0 in_KERNELBASE.dll kernelbase!DebugBreak+2 pc-address=0 parameters=1 0 | exit=80000003
+q1440.brk.debugger_not_handled.ntdll.DbgBreakPoint	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_ntdll.dll ntdll!DbgBreakPoint+0 pc-address=1 parameters=1 0 | second_chance: code=80000003 flags=0 in_ntdll.dll ntdll!DbgBreakPoint+0 pc-address=0 parameters=1 0 | exit=80000003
+q1440.brk.debugger_not_handled.ntdll.DbgUserBreakPoint	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_ntdll.dll ntdll!DbgBreakPoint+16 ntdll!DbgUserBreakPoint+0 pc-address=1 parameters=1 0 | second_chance: code=80000003 flags=0 in_ntdll.dll ntdll!DbgBreakPoint+16 ntdll!DbgUserBreakPoint+0 pc-address=0 parameters=1 0 | exit=80000003
+q1440.brk.debugger_not_handled.ntdll.DbgBreakPointWithStatus_5	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | exit=7
+q1440.brk.debugger_not_handled.code_CC	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_no_module pc-address=1 parameters=1 0 | second_chance: code=80000003 flags=0 in_no_module pc-address=0 parameters=1 0 | exit=80000003
+q1440.brk.debugger_not_handled.code_CD03	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_no_module pc-address=1 parameters=1 0 | second_chance: code=80000003 flags=0 in_no_module pc-address=0 parameters=1 0 | exit=80000003
+q1440.brk.debugger_not_handled.code_CD2D.eax_0	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_no_module pc-address=0 parameters=1 0 | second_chance: code=80000003 flags=0 in_no_module pc-address=-1 parameters=1 0 | exit=80000003
+q1440.brk.debugger_not_handled.code_CD2D.eax_1440	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_no_module pc-address=0 parameters=1 5A0 | second_chance: code=80000003 flags=0 in_no_module pc-address=-1 parameters=1 5A0 | exit=80000003
+q1440.brk.debugger_not_handled.code_F1	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000004 flags=0 in_no_module pc-address=0 parameters=0 | second_chance: code=80000004 flags=0 in_no_module pc-address=0 parameters=0 | exit=80000004
+q1440.brk.debugger_not_handled.code_CD01	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=C0000005 flags=0 in_no_module pc-address=0 parameters=2 0 FFFFFFFF | second_chance: code=C0000005 flags=0 in_no_module pc-address=0 parameters=2 0 FFFFFFFF | exit=C0000005
+q1440.brk.debugger_not_handled.code_0F0B	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=C000001D flags=0 in_no_module pc-address=0 parameters=0 | second_chance: code=C000001D flags=0 in_no_module pc-address=0 parameters=0 | exit=C000001D
+q1440.brk.debugger_not_handled.DebugBreakProcess_self	OK	0x00000000	-	 | start: code=80000003 flags=0 in_ntdll.dll pc-address=1 parameters=1 0 | first_chance: code=80000003 flags=0 in_ntdll.dll ntdll!DbgBreakPoint+0 pc-address=1 parameters=1 0 | exit=7
+q1440.brk.end	INFO	-	-	starts=66
+q1440.copy.kernel32.CopyContext.flags_10.both_have_the_same_flags	OK	1	kept	ContextFlags=100010 written: 48-78 4B0-4D0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_1.both_have_the_same_flags	OK	1	kept	ContextFlags=100001 written: 38-3A 42-48 98-A0 F8-100 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_2.both_have_the_same_flags	OK	1	kept	ContextFlags=100002 written: 78-98 A0-F8 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_4.both_have_the_same_flags	OK	1	kept	ContextFlags=100004 written: 3A-42 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_8.both_have_the_same_flags	OK	1	kept	ContextFlags=100008 written: 34-38 100-2A0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_1F.both_have_the_same_flags	OK	1	kept	ContextFlags=10001F written: 34-2A0 4B0-4D0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_0.both_have_the_same_flags	OK	1	kept	ContextFlags=100000 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_10.both_have_all_flags	OK	1	kept	ContextFlags=10001F written: 48-78 4B0-4D0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_1.both_have_all_flags	OK	1	kept	ContextFlags=10001F written: 38-3A 42-48 98-A0 F8-100 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_2.both_have_all_flags	OK	1	kept	ContextFlags=10001F written: 78-98 A0-F8 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_4.both_have_all_flags	OK	1	kept	ContextFlags=10001F written: 3A-42 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_8.both_have_all_flags	OK	1	kept	ContextFlags=10001F written: 34-38 100-2A0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_1F.both_have_all_flags	OK	1	kept	ContextFlags=10001F written: 34-2A0 4B0-4D0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_0.both_have_all_flags	OK	1	kept	ContextFlags=10001F written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_10.the_source_lacks_them	OK	1	kept	ContextFlags=100010 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_1.the_source_lacks_them	OK	1	kept	ContextFlags=100001 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_2.the_source_lacks_them	OK	1	kept	ContextFlags=100002 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_4.the_source_lacks_them	OK	1	kept	ContextFlags=100004 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_8.the_source_lacks_them	OK	1	kept	ContextFlags=100008 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_1F.the_source_lacks_them	OK	1	kept	ContextFlags=10001F written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernel32.CopyContext.flags_0.the_source_lacks_them	OK	1	kept	ContextFlags=100000 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_10.both_have_the_same_flags	OK	1	kept	ContextFlags=100010 written: 48-78 4B0-4D0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_1.both_have_the_same_flags	OK	1	kept	ContextFlags=100001 written: 38-3A 42-48 98-A0 F8-100 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_2.both_have_the_same_flags	OK	1	kept	ContextFlags=100002 written: 78-98 A0-F8 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_4.both_have_the_same_flags	OK	1	kept	ContextFlags=100004 written: 3A-42 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_8.both_have_the_same_flags	OK	1	kept	ContextFlags=100008 written: 34-38 100-2A0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_1F.both_have_the_same_flags	OK	1	kept	ContextFlags=10001F written: 34-2A0 4B0-4D0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_0.both_have_the_same_flags	OK	1	kept	ContextFlags=100000 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_10.both_have_all_flags	OK	1	kept	ContextFlags=10001F written: 48-78 4B0-4D0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_1.both_have_all_flags	OK	1	kept	ContextFlags=10001F written: 38-3A 42-48 98-A0 F8-100 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_2.both_have_all_flags	OK	1	kept	ContextFlags=10001F written: 78-98 A0-F8 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_4.both_have_all_flags	OK	1	kept	ContextFlags=10001F written: 3A-42 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_8.both_have_all_flags	OK	1	kept	ContextFlags=10001F written: 34-38 100-2A0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_1F.both_have_all_flags	OK	1	kept	ContextFlags=10001F written: 34-2A0 4B0-4D0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_0.both_have_all_flags	OK	1	kept	ContextFlags=10001F written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_10.the_source_lacks_them	OK	1	kept	ContextFlags=100010 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_1.the_source_lacks_them	OK	1	kept	ContextFlags=100001 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_2.the_source_lacks_them	OK	1	kept	ContextFlags=100002 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_4.the_source_lacks_them	OK	1	kept	ContextFlags=100004 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_8.the_source_lacks_them	OK	1	kept	ContextFlags=100008 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_1F.the_source_lacks_them	OK	1	kept	ContextFlags=10001F written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.kernelbase.CopyContext.flags_0.the_source_lacks_them	OK	1	kept	ContextFlags=100000 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_10.both_have_the_same_flags	OK	0	kept	ContextFlags=100010 written: 48-78 4B0-4D0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_1.both_have_the_same_flags	OK	0	kept	ContextFlags=100001 written: 38-3A 42-48 98-A0 F8-100 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_2.both_have_the_same_flags	OK	0	kept	ContextFlags=100002 written: 78-98 A0-F8 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_4.both_have_the_same_flags	OK	0	kept	ContextFlags=100004 written: 3A-42 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_8.both_have_the_same_flags	OK	0	kept	ContextFlags=100008 written: 34-38 100-2A0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_1F.both_have_the_same_flags	OK	0	kept	ContextFlags=10001F written: 34-2A0 4B0-4D0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_0.both_have_the_same_flags	OK	0	kept	ContextFlags=100000 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_10.both_have_all_flags	OK	0	kept	ContextFlags=10001F written: 48-78 4B0-4D0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_1.both_have_all_flags	OK	0	kept	ContextFlags=10001F written: 38-3A 42-48 98-A0 F8-100 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_2.both_have_all_flags	OK	0	kept	ContextFlags=10001F written: 78-98 A0-F8 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_4.both_have_all_flags	OK	0	kept	ContextFlags=10001F written: 3A-42 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_8.both_have_all_flags	OK	0	kept	ContextFlags=10001F written: 34-38 100-2A0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_1F.both_have_all_flags	OK	0	kept	ContextFlags=10001F written: 34-2A0 4B0-4D0 (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_0.both_have_all_flags	OK	0	kept	ContextFlags=10001F written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_10.the_source_lacks_them	OK	0	kept	ContextFlags=100010 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_1.the_source_lacks_them	OK	0	kept	ContextFlags=100001 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_2.the_source_lacks_them	OK	0	kept	ContextFlags=100002 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_4.the_source_lacks_them	OK	0	kept	ContextFlags=100004 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_8.the_source_lacks_them	OK	0	kept	ContextFlags=100008 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_1F.the_source_lacks_them	OK	0	kept	ContextFlags=10001F written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.ntdll.RtlCopyContext.flags_0.the_source_lacks_them	OK	0	kept	ContextFlags=100000 written: (Dr0 at 48) (DebugControl at 4A8)
+q1440.copy.end	INFO	-	-	starts=1
+q1440.qpc.kernel32.QueryPerformanceCounter.good	OK	1	kept	written
+q1440.qpc.kernel32.QueryPerformanceCounter.NULL	EXC:C0000005	-	-	-
+q1440.qpc.kernel32.QueryPerformanceCounter.1000h	EXC:C0000005	-	-	-
+q1440.qpc.kernel32.QueryPerformanceCounter.read_only_page	EXC:C0000005	-	-	-
+q1440.qpc.kernel32.QueryPerformanceCounter.PAGE_NOACCESS	EXC:C0000005	-	-	-
+q1440.qpc.kernel32.QueryPerformanceCounter.odd_address	OK	1	kept	-
+q1440.qpc.kernelbase.QueryPerformanceCounter.good	OK	1	kept	written
+q1440.qpc.kernelbase.QueryPerformanceCounter.NULL	EXC:C0000005	-	-	-
+q1440.qpc.kernelbase.QueryPerformanceCounter.1000h	EXC:C0000005	-	-	-
+q1440.qpc.kernelbase.QueryPerformanceCounter.read_only_page	EXC:C0000005	-	-	-
+q1440.qpc.kernelbase.QueryPerformanceCounter.PAGE_NOACCESS	EXC:C0000005	-	-	-
+q1440.qpc.kernelbase.QueryPerformanceCounter.odd_address	OK	1	kept	-
+q1440.qpc.ntdll.RtlQueryPerformanceCounter.good	OK	1	kept	written
+q1440.qpc.ntdll.RtlQueryPerformanceCounter.NULL	EXC:C0000005	-	-	-
+q1440.qpc.ntdll.RtlQueryPerformanceCounter.1000h	EXC:C0000005	-	-	-
+q1440.qpc.ntdll.RtlQueryPerformanceCounter.read_only_page	EXC:C0000005	-	-	-
+q1440.qpc.ntdll.RtlQueryPerformanceCounter.PAGE_NOACCESS	EXC:C0000005	-	-	-
+q1440.qpc.ntdll.RtlQueryPerformanceCounter.odd_address	OK	1	kept	-
+q1440.qpc.kernel32.QueryPerformanceFrequency.good	OK	1	kept	written
+q1440.qpc.kernel32.QueryPerformanceFrequency.NULL	EXC:C0000005	-	-	-
+q1440.qpc.kernel32.QueryPerformanceFrequency.1000h	EXC:C0000005	-	-	-
+q1440.qpc.kernel32.QueryPerformanceFrequency.read_only_page	EXC:C0000005	-	-	-
+q1440.qpc.kernel32.QueryPerformanceFrequency.PAGE_NOACCESS	EXC:C0000005	-	-	-
+q1440.qpc.kernel32.QueryPerformanceFrequency.odd_address	OK	1	kept	-
+q1440.qpc.kernelbase.QueryPerformanceFrequency.good	OK	1	kept	written
+q1440.qpc.kernelbase.QueryPerformanceFrequency.NULL	EXC:C0000005	-	-	-
+q1440.qpc.kernelbase.QueryPerformanceFrequency.1000h	EXC:C0000005	-	-	-
+q1440.qpc.kernelbase.QueryPerformanceFrequency.read_only_page	EXC:C0000005	-	-	-
+q1440.qpc.kernelbase.QueryPerformanceFrequency.PAGE_NOACCESS	EXC:C0000005	-	-	-
+q1440.qpc.kernelbase.QueryPerformanceFrequency.odd_address	OK	1	kept	-
+q1440.qpc.ntdll.RtlQueryPerformanceFrequency.good	OK	1	kept	written
+q1440.qpc.ntdll.RtlQueryPerformanceFrequency.NULL	EXC:C0000005	-	-	-
+q1440.qpc.ntdll.RtlQueryPerformanceFrequency.1000h	EXC:C0000005	-	-	-
+q1440.qpc.ntdll.RtlQueryPerformanceFrequency.read_only_page	EXC:C0000005	-	-	-
+q1440.qpc.ntdll.RtlQueryPerformanceFrequency.PAGE_NOACCESS	EXC:C0000005	-	-	-
+q1440.qpc.ntdll.RtlQueryPerformanceFrequency.odd_address	OK	1	kept	-
+q1440.qpc.ntdll.NtQueryPerformanceCounter.counter.NULL	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.counter.1000h	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.counter.read_only_page	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.counter.PAGE_NOACCESS	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.counter.odd_address	OK	0x80000002	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.frequency.NULL	OK	0x00000000	-	counter_written=1
+q1440.qpc.ntdll.NtQueryPerformanceCounter.frequency.1000h	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.frequency.read_only_page	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.frequency.PAGE_NOACCESS	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.frequency.odd_address	OK	0x80000002	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.both.NULL	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.both.1000h	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.both.read_only_page	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.both.PAGE_NOACCESS	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.both.odd_address	OK	0x80000002	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.counter_and_frequency_NULL.NULL	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.counter_and_frequency_NULL.1000h	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.counter_and_frequency_NULL.read_only_page	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.counter_and_frequency_NULL.PAGE_NOACCESS	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.counter_and_frequency_NULL.odd_address	OK	0x80000002	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.frequency_and_counter_NULL.NULL	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.frequency_and_counter_NULL.1000h	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.frequency_and_counter_NULL.read_only_page	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.frequency_and_counter_NULL.PAGE_NOACCESS	OK	0xC0000005	-	counter_written=0
+q1440.qpc.ntdll.NtQueryPerformanceCounter.frequency_and_counter_NULL.odd_address	OK	0xC0000005	-	counter_written=0
+q1440.qpc.end	INFO	-	-	starts=1
+q1440.reload.wsock32.dll	OK	0x00000000	-	loaded: wsock32.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) msvcrt.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) WS2_32.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) RPCRT4.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) | released, still there: | imports by LoadLibrary: msvcrt.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) WS2_32.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) ucrtbase.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later) RPCRT4.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later) | wsock32.dll again: wsock32.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) msvcrt.dll(reason=4 count=2 obsolete=6 references=1 flags=28A2CC time_later) WS2_32.dll(reason=4 count=2 obsolete=6 references=1 flags=28A2CC time_later) ucrtbase.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later) RPCRT4.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later) | the imports released: msvcrt.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) WS2_32.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) RPCRT4.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) | all released, wsock32.dll again: wsock32.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) msvcrt.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC time_later) WS2_32.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC time_later) ucrtbase.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC time_later) RPCRT4.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC time_later)
+q1440.reload.avifil32.dll	OK	0x00000000	-	loaded: avifil32.dll(reason=4 count=1 obsolete=6 references=1 flags=2CA2CC) ucrtbase.dll(reason=0 count=10 obsolete=6 references=1 flags=28A2CC) combase.dll(reason=0 count=3 obsolete=6 references=1 flags=28A2CC) RPCRT4.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC) advapi32.dll(reason=0 count=3 obsolete=6 references=1 flags=28A2CC) msvcrt.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) sechost.dll(reason=0 count=1 obsolete=6 references=1 flags=2CA2CC) GDI32.dll(reason=0 count=6 obsolete=6 references=1 flags=2CA2CC) win32u.dll(reason=0 count=2 obsolete=6 references=1 flags=8A2CC) | released, still there: ucrtbase.dll GDI32.dll win32u.dll gdi32full.dll msvcp_win.dll USER32.dll IMM32.DLL | imports by LoadLibrary: ucrtbase.dll(reason=0 count=3 obsolete=6 references=1 flags=28A2CC time_kept) combase.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) RPCRT4.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later) advapi32.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) msvcrt.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later) | avifil32.dll again: avifil32.dll(reason=4 count=1 obsolete=6 references=1 flags=2CA2CC) ucrtbase.dll(reason=0 count=11 obsolete=6 references=1 flags=28A2CC time_kept) combase.dll(reason=4 count=4 obsolete=6 references=1 flags=28A2CC time_later) RPCRT4.dll(reason=0 count=3 obsolete=6 references=1 flags=28A2CC time_later) advapi32.dll(reason=4 count=4 obsolete=6 references=1 flags=28A2CC time_later) msvcrt.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later) | the imports released: ucrtbase.dll(reason=0 count=10 obsolete=6 references=1 flags=28A2CC) combase.dll(reason=4 count=3 obsolete=6 references=1 flags=28A2CC) RPCRT4.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC) advapi32.dll(reason=4 count=3 obsolete=6 references=1 flags=28A2CC) msvcrt.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) | all released, avifil32.dll again: avifil32.dll(reason=4 count=1 obsolete=6 references=1 flags=2CA2CC) ucrtbase.dll(reason=0 count=10 obsolete=6 references=1 flags=28A2CC time_kept) combase.dll(reason=0 count=3 obsolete=6 references=1 flags=28A2CC time_later) RPCRT4.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later) advapi32.dll(reason=0 count=3 obsolete=6 references=1 flags=28A2CC time_later) msvcrt.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC time_later)
+q1440.reload.mswsock.dll	OK	0x00000000	-	loaded: mswsock.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC) WS2_32.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) RPCRT4.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC) | released, still there: | imports by LoadLibrary: ucrtbase.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) WS2_32.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) RPCRT4.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later) | mswsock.dll again: mswsock.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=4 count=3 obsolete=6 references=1 flags=28A2CC time_later) WS2_32.dll(reason=4 count=2 obsolete=6 references=1 flags=28A2CC time_later) RPCRT4.dll(reason=0 count=3 obsolete=6 references=1 flags=28A2CC time_later) | the imports released: ucrtbase.dll(reason=4 count=2 obsolete=6 references=1 flags=28A2CC) WS2_32.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) RPCRT4.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC) | all released, mswsock.dll again: mswsock.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later) WS2_32.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC time_later) RPCRT4.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later)
+q1440.reload.msacm32.dll	OK	0x00000000	-	loaded: msacm32.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) | released, still there: | imports by LoadLibrary: ucrtbase.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) | msacm32.dll again: msacm32.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=4 count=2 obsolete=6 references=1 flags=28A2CC time_later) | the imports released: ucrtbase.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) | all released, msacm32.dll again: msacm32.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC time_later)
+q1440.reload.version.dll	OK	0x00000000	-	loaded: version.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) msvcrt.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) | released, still there: | imports by LoadLibrary: msvcrt.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) | version.dll again: version.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) msvcrt.dll(reason=4 count=2 obsolete=6 references=1 flags=28A2CC time_later) | the imports released: msvcrt.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) | all released, version.dll again: version.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) msvcrt.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC time_later)
+q1440.reload.winhttp.dll	OK	0x00000000	-	loaded: winhttp.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) sechost.dll(reason=0 count=1 obsolete=6 references=1 flags=2CA2CC) | released, still there: | imports by LoadLibrary: ucrtbase.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) sechost.dll(reason=4 count=1 obsolete=6 references=1 flags=2CA2CC time_later) | winhttp.dll again: winhttp.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=4 count=2 obsolete=6 references=1 flags=28A2CC time_later) sechost.dll(reason=4 count=2 obsolete=6 references=1 flags=2CA2CC time_later) | the imports released: ucrtbase.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) sechost.dll(reason=4 count=1 obsolete=6 references=1 flags=2CA2CC) | all released, winhttp.dll again: winhttp.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC time_later) sechost.dll(reason=0 count=1 obsolete=6 references=1 flags=2CA2CC time_later)
+q1440.reload.dbghelp.dll	OK	0x00000000	-	loaded: dbghelp.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=0 count=4 obsolete=6 references=1 flags=28A2CC) combase.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC) RPCRT4.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC) OLEAUT32.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) msvcp_win.dll(reason=0 count=1 obsolete=6 references=1 flags=2CA2CC) | released, still there: | imports by LoadLibrary: ucrtbase.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) combase.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) RPCRT4.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later) OLEAUT32.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) msvcp_win.dll(reason=0 count=2 obsolete=6 references=1 flags=2CA2CC time_later) | dbghelp.dll again: dbghelp.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=4 count=5 obsolete=6 references=1 flags=28A2CC time_later) combase.dll(reason=4 count=3 obsolete=6 references=1 flags=28A2CC time_later) RPCRT4.dll(reason=0 count=3 obsolete=6 references=1 flags=28A2CC time_later) OLEAUT32.dll(reason=4 count=2 obsolete=6 references=1 flags=28A2CC time_later) msvcp_win.dll(reason=0 count=2 obsolete=6 references=1 flags=2CA2CC time_later) | the imports released: ucrtbase.dll(reason=4 count=4 obsolete=6 references=1 flags=28A2CC) combase.dll(reason=4 count=2 obsolete=6 references=1 flags=28A2CC) RPCRT4.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC) OLEAUT32.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) msvcp_win.dll(reason=0 count=1 obsolete=6 references=1 flags=2CA2CC) | all released, dbghelp.dll again: dbghelp.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=0 count=4 obsolete=6 references=1 flags=28A2CC time_later) combase.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later) RPCRT4.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later) OLEAUT32.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC time_later) msvcp_win.dll(reason=0 count=1 obsolete=6 references=1 flags=2CA2CC time_later)
+q1440.reload.cabinet.dll	OK	0x00000000	-	loaded: cabinet.dll(reason=4 count=1 obsolete=6 references=1 flags=2CA2CC) ucrtbase.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) | released, still there: | imports by LoadLibrary: ucrtbase.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) | cabinet.dll again: cabinet.dll(reason=4 count=1 obsolete=6 references=1 flags=2CA2CC) ucrtbase.dll(reason=4 count=2 obsolete=6 references=1 flags=28A2CC time_later) | the imports released: ucrtbase.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) | all released, cabinet.dll again: cabinet.dll(reason=4 count=1 obsolete=6 references=1 flags=2CA2CC) ucrtbase.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC time_later)
+q1440.reload.wintrust.dll	OK	0x00000000	-	loaded: wintrust.dll(reason=4 count=1 obsolete=6 references=1 flags=2CA2CC) msvcrt.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) RPCRT4.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) CRYPT32.dll(reason=3 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) MSASN1.dll(reason=3 count=1 obsolete=6 references=1 flags=2CA2CC) | released, still there: | imports by LoadLibrary: msvcrt.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) RPCRT4.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) CRYPT32.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC time_later) ucrtbase.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later) MSASN1.dll(reason=4 count=1 obsolete=6 references=1 flags=2CA2CC time_later) | wintrust.dll again: wintrust.dll(reason=4 count=1 obsolete=6 references=1 flags=2CA2CC) msvcrt.dll(reason=4 count=2 obsolete=6 references=1 flags=28A2CC time_later) RPCRT4.dll(reason=4 count=2 obsolete=6 references=1 flags=28A2CC time_later) CRYPT32.dll(reason=4 count=2 obsolete=6 references=1 flags=28A2CC time_later) ucrtbase.dll(reason=0 count=2 obsolete=6 references=1 flags=28A2CC time_later) MSASN1.dll(reason=4 count=2 obsolete=6 references=1 flags=2CA2CC time_later) | the imports released: msvcrt.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) RPCRT4.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) CRYPT32.dll(reason=4 count=1 obsolete=6 references=1 flags=28A2CC) ucrtbase.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC) MSASN1.dll(reason=4 count=1 obsolete=6 references=1 flags=2CA2CC) | all released, wintrust.dll again: wintrust.dll(reason=4 count=1 obsolete=6 references=1 flags=2CA2CC) msvcrt.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC time_later) RPCRT4.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC time_later) CRYPT32.dll(reason=3 count=1 obsolete=6 references=1 flags=28A2CC time_later) ucrtbase.dll(reason=0 count=1 obsolete=6 references=1 flags=28A2CC time_later) MSASN1.dll(reason=3 count=1 obsolete=6 references=1 flags=2CA2CC time_later)
+q1440.reload.end	INFO	-	-	starts=10
+q1440.count.status	OK	0x00000000	-	00000000 modules=some version_loaded=1
+q1440.count.the_program	OK	0x00000000	-	LoadCount=-1 Flags=22CC load_index=0 init_index=12 section=0 mapped=0 entry: count=-1 obsolete=-1 flags=22CC
+q1440.count.ntdll.dll	OK	0x00000000	-	LoadCount=-1 Flags=20A2C4 load_index=0 init_index=1 section=0 mapped=0 entry: count=-1 obsolete=-1 flags=20A2C4
+q1440.count.KERNEL32.DLL	OK	0x00000000	-	LoadCount=-1 Flags=2CA2CC load_index=0 init_index=3 section=0 mapped=0 entry: count=-1 obsolete=-1 flags=2CA2CC
+q1440.count.KERNELBASE.dll	OK	0x00000000	-	LoadCount=-1 Flags=28A2CC load_index=0 init_index=2 section=0 mapped=0 entry: count=-1 obsolete=-1 flags=28A2CC
+q1440.count.version.dll	OK	0x00000000	-	LoadCount=2 Flags=28A2CC load_index=0 init_index=5 section=0 mapped=0 entry: count=2 obsolete=6 flags=28A2CC
+q1440.count.msvcrt.dll	OK	0x00000000	-	LoadCount=1 Flags=28A2CC load_index=0 init_index=4 section=0 mapped=0 entry: count=1 obsolete=6 flags=28A2CC
+q1440.count.user32.dll	OK	0x00000000	-	LoadCount=2 Flags=2CA2CC load_index=0 init_index=11 section=0 mapped=0 entry: count=2 obsolete=6 flags=2CA2CC
+q1440.count.win32u.dll	OK	0x00000000	-	LoadCount=2 Flags=8A2CC load_index=0 init_index=6 section=0 mapped=0 entry: count=2 obsolete=6 flags=8A2CC
+q1440.count.GDI32.dll	OK	0x00000000	-	LoadCount=2 Flags=2CA2CC load_index=0 init_index=10 section=0 mapped=0 entry: count=2 obsolete=6 flags=2CA2CC
+q1440.count.gdi32full.dll	OK	0x00000000	-	LoadCount=2 Flags=28A2CC load_index=0 init_index=9 section=0 mapped=0 entry: count=2 obsolete=6 flags=28A2CC
+q1440.count.msvcp_win.dll	OK	0x00000000	-	LoadCount=1 Flags=2CA2CC load_index=0 init_index=8 section=0 mapped=0 entry: count=1 obsolete=6 flags=2CA2CC
+q1440.count.ucrtbase.dll	OK	0x00000000	-	LoadCount=2 Flags=28A2CC load_index=0 init_index=7 section=0 mapped=0 entry: count=2 obsolete=6 flags=28A2CC
+q1440.count.IMM32.DLL	OK	0x00000000	-	LoadCount=1 Flags=28A2CC load_index=0 init_index=12 section=0 mapped=0 entry: count=1 obsolete=6 flags=28A2CC
+q1440.count.end	INFO	-	-	starts=1
+q1440.mods.at_the_start	OK	0x00000000	-	ntdll.dll KERNEL32.DLL KERNELBASE.dll 
+q1440.mods.advapi32.dll	OK	0x00000000	-	advapi32.dll msvcrt.dll sechost.dll RPCRT4.dll 
+q1440.mods.ws2_32.dll	OK	0x00000000	-	ws2_32.dll ucrtbase.dll RPCRT4.dll 
+q1440.mods.after_a_socket_of_ws2_32.dll	OK	0x00000000	-	mswsock.dll 
+q1440.mods.user32.dll	OK	0x00000000	-	user32.dll win32u.dll GDI32.dll gdi32full.dll msvcp_win.dll ucrtbase.dll IMM32.DLL 
+q1440.mods.shell32.dll	OK	0x00000000	-	shell32.dll msvcp_win.dll ucrtbase.dll USER32.dll win32u.dll GDI32.dll gdi32full.dll wintypes.dll combase.dll RPCRT4.dll IMM32.DLL 
+q1440.mods.ole32.dll	OK	0x00000000	-	ole32.dll msvcp_win.dll ucrtbase.dll GDI32.dll win32u.dll gdi32full.dll USER32.dll combase.dll RPCRT4.dll IMM32.DLL 
+q1440.mods.wintrust.dll	OK	0x00000000	-	wintrust.dll msvcrt.dll RPCRT4.dll CRYPT32.dll ucrtbase.dll MSASN1.dll 
+q1440.mods.crypt32.dll	OK	0x00000000	-	crypt32.dll ucrtbase.dll 
+q1440.mods.winhttp.dll	OK	0x00000000	-	winhttp.dll ucrtbase.dll sechost.dll 
+q1440.mods.d3d11.dll	OK	0x00000000	-	d3d11.dll msvcp_win.dll ucrtbase.dll win32u.dll dxgi.dll powrprof.dll RPCRT4.dll UMPDC.dll gdi32.dll gdi32full.dll USER32.dll IMM32.DLL 
+q1440.mods.file.System32_CLFS.SYS	OK	0	2	-
+q1440.mods.file.System32_drivers_CLFS.SYS	OK	1	kept	-
+q1440.mods.end	INFO	-	-	starts=12
+q1440.view.the_program.SEC_IMAGE.readonly.map_read	OK	0x00000000	-	file=1 section=1/0 view=1/0 AllocationProtect=80 header: Protect=2 Type=1000000 +1000h: AllocationProtect=80 Protect=20 ImageBase=the_loaded_module
+q1440.view.the_program.SEC_IMAGE_NO_EXECUTE.readonly.map_read	OK	0x00000000	-	file=1 section=1/0 view=1/0 AllocationProtect=2 header: Protect=2 Type=1000000 +1000h: AllocationProtect=2 Protect=2 ImageBase=the_loaded_module
+q1440.view.the_program.SEC_IMAGE.readonly.map_read_execute	OK	0x00000000	-	file=1 section=1/0 view=0/5
+q1440.view.the_program.SEC_IMAGE.execute_read.map_read_execute	OK	0x00000000	-	file=1 section=1/0 view=1/0 AllocationProtect=80 header: Protect=2 Type=1000000 +1000h: AllocationProtect=80 Protect=20 ImageBase=the_loaded_module
+q1440.view.a_copy_of_the_program.SEC_IMAGE.readonly.map_read	OK	0x00000000	-	file=1 section=1/0 view=1/0 AllocationProtect=80 header: Protect=2 Type=1000000 +1000h: AllocationProtect=80 Protect=20 ImageBase=the_view
+q1440.view.a_copy_of_the_program.SEC_IMAGE_NO_EXECUTE.readonly.map_read	OK	0x00000000	-	file=1 section=1/0 view=1/0 AllocationProtect=2 header: Protect=2 Type=1000000 +1000h: AllocationProtect=2 Protect=2 ImageBase=another
+q1440.view.a_copy_of_the_program.SEC_IMAGE.readonly.map_read_execute	OK	0x00000000	-	file=1 section=1/0 view=0/5
+q1440.view.a_copy_of_the_program.SEC_IMAGE.execute_read.map_read_execute	OK	0x00000000	-	file=1 section=1/0 view=1/0 AllocationProtect=80 header: Protect=2 Type=1000000 +1000h: AllocationProtect=80 Protect=20 ImageBase=another
+q1440.view.version.dll.SEC_IMAGE.readonly.map_read	OK	0x00000000	-	file=1 section=1/0 view=1/0 AllocationProtect=80 header: Protect=2 Type=1000000 +1000h: AllocationProtect=80 Protect=20 ImageBase=the_view
+q1440.view.version.dll.SEC_IMAGE_NO_EXECUTE.readonly.map_read	OK	0x00000000	-	file=1 section=1/0 view=1/0 AllocationProtect=2 header: Protect=2 Type=1000000 +1000h: AllocationProtect=2 Protect=2 ImageBase=another
+q1440.view.version.dll.SEC_IMAGE.readonly.map_read_execute	OK	0x00000000	-	file=1 section=1/0 view=0/5
+q1440.view.version.dll.SEC_IMAGE.execute_read.map_read_execute	OK	0x00000000	-	file=1 section=1/0 view=1/0 AllocationProtect=80 header: Protect=2 Type=1000000 +1000h: AllocationProtect=80 Protect=20 ImageBase=another
+q1440.view.ntdll.dll.SEC_IMAGE.readonly.map_read	OK	0x00000000	-	file=1 section=1/0 view=1/0 AllocationProtect=80 header: Protect=2 Type=1000000 +1000h: AllocationProtect=80 Protect=20 ImageBase=the_loaded_module LdrSystemDllInitBlock: bytes_that_are_not_0_of_32: module some, view 2, the_same not_all
+q1440.view.ntdll.dll.SEC_IMAGE_NO_EXECUTE.readonly.map_read	OK	0x00000000	-	file=1 section=1/0 view=1/0 AllocationProtect=2 header: Protect=2 Type=1000000 +1000h: AllocationProtect=2 Protect=2 ImageBase=the_loaded_module LdrSystemDllInitBlock: bytes_that_are_not_0_of_32: module some, view 2, the_same not_all
+q1440.view.ntdll.dll.SEC_IMAGE.readonly.map_read_execute	OK	0x00000000	-	file=1 section=1/0 view=0/5
+q1440.view.ntdll.dll.SEC_IMAGE.execute_read.map_read_execute	OK	0x00000000	-	file=1 section=1/0 view=1/0 AllocationProtect=80 header: Protect=2 Type=1000000 +1000h: AllocationProtect=80 Protect=20 ImageBase=the_loaded_module LdrSystemDllInitBlock: bytes_that_are_not_0_of_32: module some, view 2, the_same not_all
+q1440.view.user32.dll.SEC_IMAGE.readonly.map_read	OK	0x00000000	-	file=1 section=1/0 view=1/0 AllocationProtect=80 header: Protect=2 Type=1000000 +1000h: AllocationProtect=80 Protect=20 ImageBase=the_loaded_module gSharedInfo: bytes_that_are_not_0_of_32: module some, view 0, the_same not_all
+q1440.view.user32.dll.SEC_IMAGE_NO_EXECUTE.readonly.map_read	OK	0x00000000	-	file=1 section=1/0 view=1/0 AllocationProtect=2 header: Protect=2 Type=1000000 +1000h: AllocationProtect=2 Protect=2 ImageBase=the_loaded_module gSharedInfo: bytes_that_are_not_0_of_32: module some, view 0, the_same not_all
+q1440.view.user32.dll.SEC_IMAGE.readonly.map_read_execute	OK	0x00000000	-	file=1 section=1/0 view=0/5
+q1440.view.user32.dll.SEC_IMAGE.execute_read.map_read_execute	OK	0x00000000	-	file=1 section=1/0 view=1/0 AllocationProtect=80 header: Protect=2 Type=1000000 +1000h: AllocationProtect=80 Protect=20 ImageBase=the_loaded_module gSharedInfo: bytes_that_are_not_0_of_32: module some, view 0, the_same not_all
+q1440.view.end	INFO	-	-	starts=1

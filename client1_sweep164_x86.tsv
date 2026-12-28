@@ -1,0 +1,1054 @@
+#oracle v2 suite=q1440sec ptr=4 groups=5
+q1440.create.CreatePipe.no_descriptor	OK	1	kept	read_handle=set write_handle=set
+q1440.create.CreatePipe.valid	OK	1	kept	read_handle=set write_handle=set
+q1440.create.CreatePipe.owner_Administrators	OK	1	kept	read_handle=set write_handle=set
+q1440.create.CreatePipe.owner_SYSTEM	OK	0	1307	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.owner_foreign	OK	0	1307	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.owner_foreign.SeRestorePrivilege_on	OK	1	kept	read_handle=set write_handle=set
+q1440.create.CreatePipe.group_foreign	OK	1	kept	read_handle=set write_handle=set
+q1440.create.CreatePipe.SACL	OK	0	1314	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.SACL.SeSecurityPrivilege_on	OK	1	kept	read_handle=set write_handle=set
+q1440.create.CreatePipe.SACL_empty	OK	0	1314	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.SACL_NULL	OK	0	1314	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.DACL_AceCount_2_with_1_ACE	OK	0	1336	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.DACL_AclSize_4	OK	0	1336	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.DACL_revision_9	OK	0	1336	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.DACL_AclSize_larger_than_its_ACEs	OK	1	kept	read_handle=set write_handle=set
+q1440.create.CreatePipe.DACL_AceSize_0	OK	0	1336	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.DACL_ACE_with_bad_SID	OK	0	1336	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.DACL_empty	OK	0	5	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.DACL_NULL	OK	1	kept	read_handle=set write_handle=set
+q1440.create.CreatePipe.no_DACL	OK	1	kept	read_handle=set write_handle=set
+q1440.create.CreatePipe.descriptor_revision_2	OK	0	1305	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.descriptor_revision_0	OK	0	1305	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.owner_SID_revision_0	OK	0	1337	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.owner_unreadable	OK	0	998	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.group_unreadable	OK	0	998	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.DACL_unreadable	OK	0	998	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.SACL_unreadable	OK	0	998	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.descriptor_unreadable	OK	0	998	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.descriptor_half_unreadable	OK	0	998	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.DACL_second_ACE_unreadable	OK	0	998	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.DACL_header_half_unreadable	OK	0	998	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.owner_half_unreadable	OK	0	998	read_handle=untouched write_handle=untouched
+q1440.create.CreatePipe.DACL_unreadable_but_not_PRESENT	OK	1	kept	read_handle=set write_handle=set
+q1440.create.CreatePipe.DACL_bad_but_not_PRESENT	OK	1	kept	read_handle=set write_handle=set
+q1440.create.CreatePipe.self_relative	OK	1	kept	read_handle=set write_handle=set
+q1440.create.CreatePipe.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.create.CreateEventW.no_descriptor	OK	1	0	-
+q1440.create.CreateEventW.valid	OK	1	0	-
+q1440.create.CreateEventW.owner_Administrators	OK	1	0	-
+q1440.create.CreateEventW.owner_SYSTEM	OK	0	1307	-
+q1440.create.CreateEventW.owner_foreign	OK	0	1307	-
+q1440.create.CreateEventW.owner_foreign.SeRestorePrivilege_on	OK	1	0	-
+q1440.create.CreateEventW.group_foreign	OK	1	0	-
+q1440.create.CreateEventW.SACL	OK	0	1314	-
+q1440.create.CreateEventW.SACL.SeSecurityPrivilege_on	OK	1	0	-
+q1440.create.CreateEventW.SACL_empty	OK	0	1314	-
+q1440.create.CreateEventW.SACL_NULL	OK	0	1314	-
+q1440.create.CreateEventW.DACL_AceCount_2_with_1_ACE	OK	0	1336	-
+q1440.create.CreateEventW.DACL_AclSize_4	OK	0	1336	-
+q1440.create.CreateEventW.DACL_revision_9	OK	0	1336	-
+q1440.create.CreateEventW.DACL_AclSize_larger_than_its_ACEs	OK	1	0	-
+q1440.create.CreateEventW.DACL_AceSize_0	OK	0	1336	-
+q1440.create.CreateEventW.DACL_ACE_with_bad_SID	OK	0	1336	-
+q1440.create.CreateEventW.DACL_empty	OK	1	0	-
+q1440.create.CreateEventW.DACL_NULL	OK	1	0	-
+q1440.create.CreateEventW.no_DACL	OK	1	0	-
+q1440.create.CreateEventW.descriptor_revision_2	OK	0	1305	-
+q1440.create.CreateEventW.descriptor_revision_0	OK	0	1305	-
+q1440.create.CreateEventW.owner_SID_revision_0	OK	0	1337	-
+q1440.create.CreateEventW.owner_unreadable	OK	0	998	-
+q1440.create.CreateEventW.group_unreadable	OK	0	998	-
+q1440.create.CreateEventW.DACL_unreadable	OK	0	998	-
+q1440.create.CreateEventW.SACL_unreadable	OK	0	998	-
+q1440.create.CreateEventW.descriptor_unreadable	OK	0	998	-
+q1440.create.CreateEventW.descriptor_half_unreadable	OK	0	998	-
+q1440.create.CreateEventW.DACL_second_ACE_unreadable	OK	0	998	-
+q1440.create.CreateEventW.DACL_header_half_unreadable	OK	0	998	-
+q1440.create.CreateEventW.owner_half_unreadable	OK	0	998	-
+q1440.create.CreateEventW.DACL_unreadable_but_not_PRESENT	OK	1	0	-
+q1440.create.CreateEventW.DACL_bad_but_not_PRESENT	OK	1	0	-
+q1440.create.CreateEventW.self_relative	OK	1	0	-
+q1440.create.CreateEventW.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.create.CreateFileW.CREATE_ALWAYS.no_descriptor	OK	1	0	file_exists=1
+q1440.create.CreateFileW.CREATE_ALWAYS.valid	OK	1	0	file_exists=1
+q1440.create.CreateFileW.CREATE_ALWAYS.owner_Administrators	OK	1	0	file_exists=1
+q1440.create.CreateFileW.CREATE_ALWAYS.owner_SYSTEM	OK	-1	1307	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.owner_foreign	OK	-1	1307	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.owner_foreign.SeRestorePrivilege_on	OK	1	0	file_exists=1
+q1440.create.CreateFileW.CREATE_ALWAYS.group_foreign	OK	1	0	file_exists=1
+q1440.create.CreateFileW.CREATE_ALWAYS.SACL	OK	-1	1314	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.SACL.SeSecurityPrivilege_on	OK	1	0	file_exists=1
+q1440.create.CreateFileW.CREATE_ALWAYS.SACL_empty	OK	-1	1314	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.SACL_NULL	OK	-1	1314	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.DACL_AceCount_2_with_1_ACE	OK	-1	1336	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.DACL_AclSize_4	OK	-1	1336	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.DACL_revision_9	OK	-1	1336	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.DACL_AclSize_larger_than_its_ACEs	OK	1	0	file_exists=1
+q1440.create.CreateFileW.CREATE_ALWAYS.DACL_AceSize_0	OK	-1	1336	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.DACL_ACE_with_bad_SID	OK	-1	1336	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.DACL_empty	OK	1	0	file_exists=1
+q1440.create.CreateFileW.CREATE_ALWAYS.DACL_NULL	OK	1	0	file_exists=1
+q1440.create.CreateFileW.CREATE_ALWAYS.no_DACL	OK	1	0	file_exists=1
+q1440.create.CreateFileW.CREATE_ALWAYS.descriptor_revision_2	OK	-1	1305	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.descriptor_revision_0	OK	-1	1305	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.owner_SID_revision_0	OK	-1	1337	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.owner_unreadable	OK	-1	998	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.group_unreadable	OK	-1	998	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.DACL_unreadable	OK	-1	998	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.SACL_unreadable	OK	-1	998	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.descriptor_unreadable	OK	-1	998	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.descriptor_half_unreadable	OK	-1	998	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.DACL_second_ACE_unreadable	OK	-1	998	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.DACL_header_half_unreadable	OK	-1	998	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.owner_half_unreadable	OK	-1	998	file_exists=0
+q1440.create.CreateFileW.CREATE_ALWAYS.DACL_unreadable_but_not_PRESENT	OK	1	0	file_exists=1
+q1440.create.CreateFileW.CREATE_ALWAYS.DACL_bad_but_not_PRESENT	OK	1	0	file_exists=1
+q1440.create.CreateFileW.CREATE_ALWAYS.self_relative	OK	1	0	file_exists=1
+q1440.create.CreateFileW.CREATE_ALWAYS.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.create.CreateDirectoryW.no_descriptor	OK	1	kept	exists=1
+q1440.create.CreateDirectoryW.valid	OK	1	kept	exists=1
+q1440.create.CreateDirectoryW.owner_Administrators	OK	1	kept	exists=1
+q1440.create.CreateDirectoryW.owner_SYSTEM	OK	0	1307	exists=0
+q1440.create.CreateDirectoryW.owner_foreign	OK	0	1307	exists=0
+q1440.create.CreateDirectoryW.owner_foreign.SeRestorePrivilege_on	OK	1	kept	exists=1
+q1440.create.CreateDirectoryW.group_foreign	OK	1	kept	exists=1
+q1440.create.CreateDirectoryW.SACL	OK	0	1314	exists=0
+q1440.create.CreateDirectoryW.SACL.SeSecurityPrivilege_on	OK	1	kept	exists=1
+q1440.create.CreateDirectoryW.SACL_empty	OK	0	1314	exists=0
+q1440.create.CreateDirectoryW.SACL_NULL	OK	0	1314	exists=0
+q1440.create.CreateDirectoryW.DACL_AceCount_2_with_1_ACE	OK	0	1336	exists=0
+q1440.create.CreateDirectoryW.DACL_AclSize_4	OK	0	1336	exists=0
+q1440.create.CreateDirectoryW.DACL_revision_9	OK	0	1336	exists=0
+q1440.create.CreateDirectoryW.DACL_AclSize_larger_than_its_ACEs	OK	1	kept	exists=1
+q1440.create.CreateDirectoryW.DACL_AceSize_0	OK	0	1336	exists=0
+q1440.create.CreateDirectoryW.DACL_ACE_with_bad_SID	OK	0	1336	exists=0
+q1440.create.CreateDirectoryW.DACL_empty	OK	1	kept	exists=1
+q1440.create.CreateDirectoryW.DACL_NULL	OK	1	kept	exists=1
+q1440.create.CreateDirectoryW.no_DACL	OK	1	kept	exists=1
+q1440.create.CreateDirectoryW.descriptor_revision_2	OK	0	1305	exists=0
+q1440.create.CreateDirectoryW.descriptor_revision_0	OK	0	1305	exists=0
+q1440.create.CreateDirectoryW.owner_SID_revision_0	OK	0	1337	exists=0
+q1440.create.CreateDirectoryW.owner_unreadable	OK	0	998	exists=0
+q1440.create.CreateDirectoryW.group_unreadable	OK	0	998	exists=0
+q1440.create.CreateDirectoryW.DACL_unreadable	OK	0	998	exists=0
+q1440.create.CreateDirectoryW.SACL_unreadable	OK	0	998	exists=0
+q1440.create.CreateDirectoryW.descriptor_unreadable	OK	0	998	exists=0
+q1440.create.CreateDirectoryW.descriptor_half_unreadable	OK	0	998	exists=0
+q1440.create.CreateDirectoryW.DACL_second_ACE_unreadable	OK	0	998	exists=0
+q1440.create.CreateDirectoryW.DACL_header_half_unreadable	OK	0	998	exists=0
+q1440.create.CreateDirectoryW.owner_half_unreadable	OK	0	998	exists=0
+q1440.create.CreateDirectoryW.DACL_unreadable_but_not_PRESENT	OK	1	kept	exists=1
+q1440.create.CreateDirectoryW.DACL_bad_but_not_PRESENT	OK	1	kept	exists=1
+q1440.create.CreateDirectoryW.self_relative	OK	1	kept	exists=1
+q1440.create.CreateDirectoryW.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.create.CreateNamedPipeW.no_descriptor	OK	1	0	-
+q1440.create.CreateNamedPipeW.valid	OK	1	0	-
+q1440.create.CreateNamedPipeW.owner_Administrators	OK	1	0	-
+q1440.create.CreateNamedPipeW.owner_SYSTEM	OK	-1	1307	-
+q1440.create.CreateNamedPipeW.owner_foreign	OK	-1	1307	-
+q1440.create.CreateNamedPipeW.owner_foreign.SeRestorePrivilege_on	OK	1	0	-
+q1440.create.CreateNamedPipeW.group_foreign	OK	1	0	-
+q1440.create.CreateNamedPipeW.SACL	OK	-1	1314	-
+q1440.create.CreateNamedPipeW.SACL.SeSecurityPrivilege_on	OK	1	0	-
+q1440.create.CreateNamedPipeW.SACL_empty	OK	-1	1314	-
+q1440.create.CreateNamedPipeW.SACL_NULL	OK	-1	1314	-
+q1440.create.CreateNamedPipeW.DACL_AceCount_2_with_1_ACE	OK	-1	1336	-
+q1440.create.CreateNamedPipeW.DACL_AclSize_4	OK	-1	1336	-
+q1440.create.CreateNamedPipeW.DACL_revision_9	OK	-1	1336	-
+q1440.create.CreateNamedPipeW.DACL_AclSize_larger_than_its_ACEs	OK	1	0	-
+q1440.create.CreateNamedPipeW.DACL_AceSize_0	OK	-1	1336	-
+q1440.create.CreateNamedPipeW.DACL_ACE_with_bad_SID	OK	-1	1336	-
+q1440.create.CreateNamedPipeW.DACL_empty	OK	1	0	-
+q1440.create.CreateNamedPipeW.DACL_NULL	OK	1	0	-
+q1440.create.CreateNamedPipeW.no_DACL	OK	1	0	-
+q1440.create.CreateNamedPipeW.descriptor_revision_2	OK	-1	1305	-
+q1440.create.CreateNamedPipeW.descriptor_revision_0	OK	-1	1305	-
+q1440.create.CreateNamedPipeW.owner_SID_revision_0	OK	-1	1337	-
+q1440.create.CreateNamedPipeW.owner_unreadable	OK	-1	998	-
+q1440.create.CreateNamedPipeW.group_unreadable	OK	-1	998	-
+q1440.create.CreateNamedPipeW.DACL_unreadable	OK	-1	998	-
+q1440.create.CreateNamedPipeW.SACL_unreadable	OK	-1	998	-
+q1440.create.CreateNamedPipeW.descriptor_unreadable	OK	-1	998	-
+q1440.create.CreateNamedPipeW.descriptor_half_unreadable	OK	-1	998	-
+q1440.create.CreateNamedPipeW.DACL_second_ACE_unreadable	OK	-1	998	-
+q1440.create.CreateNamedPipeW.DACL_header_half_unreadable	OK	-1	998	-
+q1440.create.CreateNamedPipeW.owner_half_unreadable	OK	-1	998	-
+q1440.create.CreateNamedPipeW.DACL_unreadable_but_not_PRESENT	OK	1	0	-
+q1440.create.CreateNamedPipeW.DACL_bad_but_not_PRESENT	OK	1	0	-
+q1440.create.CreateNamedPipeW.self_relative	OK	1	0	-
+q1440.create.CreateNamedPipeW.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.create.CreateFileMappingW.no_descriptor	OK	1	0	-
+q1440.create.CreateFileMappingW.valid	OK	1	0	-
+q1440.create.CreateFileMappingW.owner_Administrators	OK	1	0	-
+q1440.create.CreateFileMappingW.owner_SYSTEM	OK	0	1307	-
+q1440.create.CreateFileMappingW.owner_foreign	OK	0	1307	-
+q1440.create.CreateFileMappingW.owner_foreign.SeRestorePrivilege_on	OK	1	0	-
+q1440.create.CreateFileMappingW.group_foreign	OK	1	0	-
+q1440.create.CreateFileMappingW.SACL	OK	0	1314	-
+q1440.create.CreateFileMappingW.SACL.SeSecurityPrivilege_on	OK	1	0	-
+q1440.create.CreateFileMappingW.SACL_empty	OK	0	1314	-
+q1440.create.CreateFileMappingW.SACL_NULL	OK	0	1314	-
+q1440.create.CreateFileMappingW.DACL_AceCount_2_with_1_ACE	OK	0	1336	-
+q1440.create.CreateFileMappingW.DACL_AclSize_4	OK	0	1336	-
+q1440.create.CreateFileMappingW.DACL_revision_9	OK	0	1336	-
+q1440.create.CreateFileMappingW.DACL_AclSize_larger_than_its_ACEs	OK	1	0	-
+q1440.create.CreateFileMappingW.DACL_AceSize_0	OK	0	1336	-
+q1440.create.CreateFileMappingW.DACL_ACE_with_bad_SID	OK	0	1336	-
+q1440.create.CreateFileMappingW.DACL_empty	OK	1	0	-
+q1440.create.CreateFileMappingW.DACL_NULL	OK	1	0	-
+q1440.create.CreateFileMappingW.no_DACL	OK	1	0	-
+q1440.create.CreateFileMappingW.descriptor_revision_2	OK	0	1305	-
+q1440.create.CreateFileMappingW.descriptor_revision_0	OK	0	1305	-
+q1440.create.CreateFileMappingW.owner_SID_revision_0	OK	0	1337	-
+q1440.create.CreateFileMappingW.owner_unreadable	OK	0	998	-
+q1440.create.CreateFileMappingW.group_unreadable	OK	0	998	-
+q1440.create.CreateFileMappingW.DACL_unreadable	OK	0	998	-
+q1440.create.CreateFileMappingW.SACL_unreadable	OK	0	998	-
+q1440.create.CreateFileMappingW.descriptor_unreadable	OK	0	998	-
+q1440.create.CreateFileMappingW.descriptor_half_unreadable	OK	0	998	-
+q1440.create.CreateFileMappingW.DACL_second_ACE_unreadable	OK	0	998	-
+q1440.create.CreateFileMappingW.DACL_header_half_unreadable	OK	0	998	-
+q1440.create.CreateFileMappingW.owner_half_unreadable	OK	0	998	-
+q1440.create.CreateFileMappingW.DACL_unreadable_but_not_PRESENT	OK	1	0	-
+q1440.create.CreateFileMappingW.DACL_bad_but_not_PRESENT	OK	1	0	-
+q1440.create.CreateFileMappingW.self_relative	OK	1	0	-
+q1440.create.CreateFileMappingW.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.create.RegCreateKeyExW.no_descriptor	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.valid	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.owner_Administrators	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.owner_SYSTEM	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.owner_foreign	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.owner_foreign.SeRestorePrivilege_on	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.group_foreign	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.SACL	OK	5	kept	key=NULL disposition=77
+q1440.create.RegCreateKeyExW.SACL.SeSecurityPrivilege_on	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.SACL_empty	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.SACL_NULL	OK	5	kept	key=NULL disposition=77
+q1440.create.RegCreateKeyExW.DACL_AceCount_2_with_1_ACE	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.DACL_AclSize_4	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.DACL_revision_9	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.DACL_AclSize_larger_than_its_ACEs	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.DACL_AceSize_0	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.DACL_ACE_with_bad_SID	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.DACL_empty	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.DACL_NULL	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.no_DACL	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.descriptor_revision_2	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.descriptor_revision_0	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.owner_SID_revision_0	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.owner_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.group_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.DACL_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.SACL_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.descriptor_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.descriptor_half_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.DACL_second_ACE_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.DACL_header_half_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.owner_half_unreadable	OK	87	kept	key=untouched disposition=77
+q1440.create.RegCreateKeyExW.DACL_unreadable_but_not_PRESENT	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.DACL_bad_but_not_PRESENT	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.self_relative	OK	5	kept	key=NULL disposition=2
+q1440.create.RegCreateKeyExW.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.create.CreateThread.no_descriptor	OK	1	kept	-
+q1440.create.CreateThread.valid	OK	1	kept	-
+q1440.create.CreateThread.owner_Administrators	OK	1	kept	-
+q1440.create.CreateThread.owner_SYSTEM	OK	0	1307	-
+q1440.create.CreateThread.owner_foreign	OK	0	1307	-
+q1440.create.CreateThread.owner_foreign.SeRestorePrivilege_on	OK	1	kept	-
+q1440.create.CreateThread.group_foreign	OK	1	kept	-
+q1440.create.CreateThread.SACL	OK	0	1314	-
+q1440.create.CreateThread.SACL.SeSecurityPrivilege_on	OK	1	kept	-
+q1440.create.CreateThread.SACL_empty	OK	1	kept	-
+q1440.create.CreateThread.SACL_NULL	OK	0	1314	-
+q1440.create.CreateThread.DACL_AceCount_2_with_1_ACE	OK	0	1336	-
+q1440.create.CreateThread.DACL_AclSize_4	OK	0	1336	-
+q1440.create.CreateThread.DACL_revision_9	OK	0	1336	-
+q1440.create.CreateThread.DACL_AclSize_larger_than_its_ACEs	OK	1	kept	-
+q1440.create.CreateThread.DACL_AceSize_0	OK	0	1336	-
+q1440.create.CreateThread.DACL_ACE_with_bad_SID	OK	0	1336	-
+q1440.create.CreateThread.DACL_empty	OK	1	kept	-
+q1440.create.CreateThread.DACL_NULL	OK	1	kept	-
+q1440.create.CreateThread.no_DACL	OK	1	kept	-
+q1440.create.CreateThread.descriptor_revision_2	OK	0	1305	-
+q1440.create.CreateThread.descriptor_revision_0	OK	0	1305	-
+q1440.create.CreateThread.owner_SID_revision_0	OK	0	1337	-
+q1440.create.CreateThread.owner_unreadable	OK	0	998	-
+q1440.create.CreateThread.group_unreadable	OK	0	998	-
+q1440.create.CreateThread.DACL_unreadable	OK	0	998	-
+q1440.create.CreateThread.SACL_unreadable	OK	0	998	-
+q1440.create.CreateThread.descriptor_unreadable	OK	0	998	-
+q1440.create.CreateThread.descriptor_half_unreadable	OK	0	998	-
+q1440.create.CreateThread.DACL_second_ACE_unreadable	OK	0	998	-
+q1440.create.CreateThread.DACL_header_half_unreadable	OK	0	998	-
+q1440.create.CreateThread.owner_half_unreadable	OK	0	998	-
+q1440.create.CreateThread.DACL_unreadable_but_not_PRESENT	OK	1	kept	-
+q1440.create.CreateThread.DACL_bad_but_not_PRESENT	OK	1	kept	-
+q1440.create.CreateThread.self_relative	OK	1	kept	-
+q1440.create.CreateThread.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.create.end	INFO	-	-	starts=9
+q1440.change.SetKernelObjectSecurity.event.valid	OK	0	1350	-
+q1440.change.SetKernelObjectSecurity.event.owner_Administrators	OK	0	1350	-
+q1440.change.SetKernelObjectSecurity.event.owner_SYSTEM	OK	0	1350	-
+q1440.change.SetKernelObjectSecurity.event.owner_foreign	OK	0	1350	-
+q1440.change.SetKernelObjectSecurity.event.owner_foreign.SeRestorePrivilege_on	OK	0	1350	-
+q1440.change.SetKernelObjectSecurity.event.group_foreign	OK	0	1350	-
+q1440.change.SetKernelObjectSecurity.event.SACL	OK	0	5	-
+q1440.change.SetKernelObjectSecurity.event.SACL.SeSecurityPrivilege_on	OK	0	5	-
+q1440.change.SetKernelObjectSecurity.event.SACL_empty	OK	0	5	-
+q1440.change.SetKernelObjectSecurity.event.SACL_NULL	OK	0	5	-
+q1440.change.SetKernelObjectSecurity.event.DACL_AceCount_2_with_1_ACE	OK	0	1336	-
+q1440.change.SetKernelObjectSecurity.event.DACL_AclSize_4	OK	0	1336	-
+q1440.change.SetKernelObjectSecurity.event.DACL_revision_9	OK	0	1336	-
+q1440.change.SetKernelObjectSecurity.event.DACL_AclSize_larger_than_its_ACEs	OK	0	1350	-
+q1440.change.SetKernelObjectSecurity.event.DACL_AceSize_0	OK	0	1336	-
+q1440.change.SetKernelObjectSecurity.event.DACL_ACE_with_bad_SID	OK	0	1336	-
+q1440.change.SetKernelObjectSecurity.event.DACL_empty	OK	0	1350	-
+q1440.change.SetKernelObjectSecurity.event.DACL_NULL	OK	0	1350	-
+q1440.change.SetKernelObjectSecurity.event.no_DACL	OK	0	1350	-
+q1440.change.SetKernelObjectSecurity.event.descriptor_revision_2	OK	0	1305	-
+q1440.change.SetKernelObjectSecurity.event.descriptor_revision_0	OK	0	1305	-
+q1440.change.SetKernelObjectSecurity.event.owner_SID_revision_0	OK	0	1337	-
+q1440.change.SetKernelObjectSecurity.event.owner_unreadable	OK	0	998	-
+q1440.change.SetKernelObjectSecurity.event.group_unreadable	OK	0	998	-
+q1440.change.SetKernelObjectSecurity.event.DACL_unreadable	OK	0	998	-
+q1440.change.SetKernelObjectSecurity.event.SACL_unreadable	OK	0	5	-
+q1440.change.SetKernelObjectSecurity.event.descriptor_unreadable	OK	0	998	-
+q1440.change.SetKernelObjectSecurity.event.descriptor_half_unreadable	OK	0	998	-
+q1440.change.SetKernelObjectSecurity.event.DACL_second_ACE_unreadable	OK	0	998	-
+q1440.change.SetKernelObjectSecurity.event.DACL_header_half_unreadable	OK	0	998	-
+q1440.change.SetKernelObjectSecurity.event.owner_half_unreadable	OK	0	998	-
+q1440.change.SetKernelObjectSecurity.event.DACL_unreadable_but_not_PRESENT	OK	0	1350	-
+q1440.change.SetKernelObjectSecurity.event.DACL_bad_but_not_PRESENT	OK	0	1350	-
+q1440.change.SetKernelObjectSecurity.event.self_relative	OK	0	1350	-
+q1440.change.SetKernelObjectSecurity.event.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.change.SetFileSecurityW.valid	OK	1	kept	-
+q1440.change.SetFileSecurityW.owner_Administrators	OK	1	kept	-
+q1440.change.SetFileSecurityW.owner_SYSTEM	OK	0	1307	-
+q1440.change.SetFileSecurityW.owner_foreign	OK	0	1307	-
+q1440.change.SetFileSecurityW.owner_foreign.SeRestorePrivilege_on	OK	1	kept	-
+q1440.change.SetFileSecurityW.group_foreign	OK	1	kept	-
+q1440.change.SetFileSecurityW.SACL	OK	0	1314	-
+q1440.change.SetFileSecurityW.SACL.SeSecurityPrivilege_on	OK	1	kept	-
+q1440.change.SetFileSecurityW.SACL_empty	OK	0	1314	-
+q1440.change.SetFileSecurityW.SACL_NULL	OK	0	1314	-
+q1440.change.SetFileSecurityW.DACL_AceCount_2_with_1_ACE	OK	0	1336	-
+q1440.change.SetFileSecurityW.DACL_AclSize_4	OK	0	1336	-
+q1440.change.SetFileSecurityW.DACL_revision_9	OK	0	1336	-
+q1440.change.SetFileSecurityW.DACL_AclSize_larger_than_its_ACEs	OK	1	kept	-
+q1440.change.SetFileSecurityW.DACL_AceSize_0	OK	0	1336	-
+q1440.change.SetFileSecurityW.DACL_ACE_with_bad_SID	OK	0	1336	-
+q1440.change.SetFileSecurityW.DACL_empty	OK	1	kept	-
+q1440.change.SetFileSecurityW.DACL_NULL	OK	1	kept	-
+q1440.change.SetFileSecurityW.no_DACL	OK	1	kept	-
+q1440.change.SetFileSecurityW.descriptor_revision_2	OK	0	1305	-
+q1440.change.SetFileSecurityW.descriptor_revision_0	OK	0	1305	-
+q1440.change.SetFileSecurityW.owner_SID_revision_0	OK	0	1337	-
+q1440.change.SetFileSecurityW.owner_unreadable	OK	0	998	-
+q1440.change.SetFileSecurityW.group_unreadable	OK	0	998	-
+q1440.change.SetFileSecurityW.DACL_unreadable	OK	0	998	-
+q1440.change.SetFileSecurityW.SACL_unreadable	OK	0	1314	-
+q1440.change.SetFileSecurityW.descriptor_unreadable	OK	0	998	-
+q1440.change.SetFileSecurityW.descriptor_half_unreadable	OK	0	998	-
+q1440.change.SetFileSecurityW.DACL_second_ACE_unreadable	OK	0	998	-
+q1440.change.SetFileSecurityW.DACL_header_half_unreadable	OK	0	998	-
+q1440.change.SetFileSecurityW.owner_half_unreadable	OK	0	998	-
+q1440.change.SetFileSecurityW.DACL_unreadable_but_not_PRESENT	OK	1	kept	-
+q1440.change.SetFileSecurityW.DACL_bad_but_not_PRESENT	OK	1	kept	-
+q1440.change.SetFileSecurityW.self_relative	OK	1	kept	-
+q1440.change.SetFileSecurityW.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.change.RegSetKeySecurity.valid	OK	6	kept	-
+q1440.change.RegSetKeySecurity.owner_Administrators	OK	6	kept	-
+q1440.change.RegSetKeySecurity.owner_SYSTEM	OK	6	kept	-
+q1440.change.RegSetKeySecurity.owner_foreign	OK	6	kept	-
+q1440.change.RegSetKeySecurity.owner_foreign.SeRestorePrivilege_on	OK	6	kept	-
+q1440.change.RegSetKeySecurity.group_foreign	OK	6	kept	-
+q1440.change.RegSetKeySecurity.SACL	OK	6	kept	-
+q1440.change.RegSetKeySecurity.SACL.SeSecurityPrivilege_on	OK	6	kept	-
+q1440.change.RegSetKeySecurity.SACL_empty	OK	6	kept	-
+q1440.change.RegSetKeySecurity.SACL_NULL	OK	6	kept	-
+q1440.change.RegSetKeySecurity.DACL_AceCount_2_with_1_ACE	OK	6	kept	-
+q1440.change.RegSetKeySecurity.DACL_AclSize_4	OK	6	kept	-
+q1440.change.RegSetKeySecurity.DACL_revision_9	OK	6	kept	-
+q1440.change.RegSetKeySecurity.DACL_AclSize_larger_than_its_ACEs	OK	6	kept	-
+q1440.change.RegSetKeySecurity.DACL_AceSize_0	OK	6	kept	-
+q1440.change.RegSetKeySecurity.DACL_ACE_with_bad_SID	OK	6	kept	-
+q1440.change.RegSetKeySecurity.DACL_empty	OK	6	kept	-
+q1440.change.RegSetKeySecurity.DACL_NULL	OK	6	kept	-
+q1440.change.RegSetKeySecurity.no_DACL	OK	6	kept	-
+q1440.change.RegSetKeySecurity.descriptor_revision_2	OK	6	kept	-
+q1440.change.RegSetKeySecurity.descriptor_revision_0	OK	6	kept	-
+q1440.change.RegSetKeySecurity.owner_SID_revision_0	OK	6	kept	-
+q1440.change.RegSetKeySecurity.owner_unreadable	OK	6	kept	-
+q1440.change.RegSetKeySecurity.group_unreadable	OK	6	kept	-
+q1440.change.RegSetKeySecurity.DACL_unreadable	OK	6	kept	-
+q1440.change.RegSetKeySecurity.SACL_unreadable	OK	6	kept	-
+q1440.change.RegSetKeySecurity.descriptor_unreadable	OK	6	kept	-
+q1440.change.RegSetKeySecurity.descriptor_half_unreadable	OK	6	kept	-
+q1440.change.RegSetKeySecurity.DACL_second_ACE_unreadable	OK	6	kept	-
+q1440.change.RegSetKeySecurity.DACL_header_half_unreadable	OK	6	kept	-
+q1440.change.RegSetKeySecurity.owner_half_unreadable	OK	6	kept	-
+q1440.change.RegSetKeySecurity.DACL_unreadable_but_not_PRESENT	OK	6	kept	-
+q1440.change.RegSetKeySecurity.DACL_bad_but_not_PRESENT	OK	6	kept	-
+q1440.change.RegSetKeySecurity.self_relative	OK	6	kept	-
+q1440.change.RegSetKeySecurity.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.change.SetPrivateObjectSecurity.valid	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.owner_Administrators	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.owner_SYSTEM	OK	0	1307	-
+q1440.change.SetPrivateObjectSecurity.owner_foreign	OK	0	1307	-
+q1440.change.SetPrivateObjectSecurity.owner_foreign.SeRestorePrivilege_on	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.group_foreign	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.SACL	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.SACL.SeSecurityPrivilege_on	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.SACL_empty	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.SACL_NULL	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.DACL_AceCount_2_with_1_ACE	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.DACL_AclSize_4	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.DACL_revision_9	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.DACL_AclSize_larger_than_its_ACEs	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.DACL_AceSize_0	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.DACL_ACE_with_bad_SID	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.DACL_empty	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.DACL_NULL	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.no_DACL	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.descriptor_revision_2	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.descriptor_revision_0	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.owner_SID_revision_0	OK	0	1307	-
+q1440.change.SetPrivateObjectSecurity.owner_unreadable	EXC:C0000005	-	-	-
+q1440.change.SetPrivateObjectSecurity.group_unreadable	OK	0	1308	-
+q1440.change.SetPrivateObjectSecurity.DACL_unreadable	EXC:C0000005	-	-	-
+q1440.change.SetPrivateObjectSecurity.SACL_unreadable	EXC:C0000005	-	-	-
+q1440.change.SetPrivateObjectSecurity.descriptor_unreadable	EXC:C0000005	-	-	-
+q1440.change.SetPrivateObjectSecurity.descriptor_half_unreadable	EXC:C0000005	-	-	-
+q1440.change.SetPrivateObjectSecurity.DACL_second_ACE_unreadable	EXC:C0000005	-	-	-
+q1440.change.SetPrivateObjectSecurity.DACL_header_half_unreadable	EXC:C0000005	-	-	-
+q1440.change.SetPrivateObjectSecurity.owner_half_unreadable	EXC:C0000005	-	-	-
+q1440.change.SetPrivateObjectSecurity.DACL_unreadable_but_not_PRESENT	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.DACL_bad_but_not_PRESENT	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.self_relative	OK	1	kept	-
+q1440.change.SetPrivateObjectSecurity.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.change.MakeSelfRelativeSD.valid	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.owner_Administrators	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.owner_SYSTEM	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.owner_foreign	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.owner_foreign.SeRestorePrivilege_on	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.group_foreign	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.SACL	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.SACL.SeSecurityPrivilege_on	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.SACL_empty	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.SACL_NULL	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.DACL_AceCount_2_with_1_ACE	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.DACL_AclSize_4	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.DACL_revision_9	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.DACL_AclSize_larger_than_its_ACEs	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.DACL_AceSize_0	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.DACL_ACE_with_bad_SID	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.DACL_empty	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.DACL_NULL	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.no_DACL	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.descriptor_revision_2	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.descriptor_revision_0	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.owner_SID_revision_0	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.owner_unreadable	EXC:C0000005	-	-	length=4000
+q1440.change.MakeSelfRelativeSD.group_unreadable	EXC:C0000005	-	-	length=4000
+q1440.change.MakeSelfRelativeSD.DACL_unreadable	EXC:C0000005	-	-	length=4000
+q1440.change.MakeSelfRelativeSD.SACL_unreadable	EXC:C0000005	-	-	length=4000
+q1440.change.MakeSelfRelativeSD.descriptor_unreadable	EXC:C0000005	-	-	length=4000
+q1440.change.MakeSelfRelativeSD.descriptor_half_unreadable	EXC:C0000005	-	-	length=4000
+q1440.change.MakeSelfRelativeSD.DACL_second_ACE_unreadable	EXC:C0000005	-	-	length=4000
+q1440.change.MakeSelfRelativeSD.DACL_header_half_unreadable	EXC:C0000005	-	-	length=4000
+q1440.change.MakeSelfRelativeSD.owner_half_unreadable	EXC:C0000005	-	-	length=4000
+q1440.change.MakeSelfRelativeSD.DACL_unreadable_but_not_PRESENT	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.DACL_bad_but_not_PRESENT	OK	1	kept	length=3944
+q1440.change.MakeSelfRelativeSD.self_relative	OK	0	1361	length=4000
+q1440.change.MakeSelfRelativeSD.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.change.RtlMakeSelfRelativeSD.valid	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.owner_Administrators	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.owner_SYSTEM	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.owner_foreign	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.owner_foreign.SeRestorePrivilege_on	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.group_foreign	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.SACL	OK	0x00000000	-	control=8014 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.SACL.SeSecurityPrivilege_on	OK	0x00000000	-	control=8014 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.SACL_empty	OK	0x00000000	-	control=8014 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.SACL_NULL	OK	0x00000000	-	control=8014 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.DACL_AceCount_2_with_1_ACE	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.DACL_AclSize_4	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.DACL_revision_9	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.DACL_AclSize_larger_than_its_ACEs	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.DACL_AceSize_0	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.DACL_ACE_with_bad_SID	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.DACL_empty	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.DACL_NULL	OK	0x00000000	-	control=8004 dacl_offset=0 length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.no_DACL	OK	0x00000000	-	control=8000 dacl_offset=0 length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.descriptor_revision_2	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.descriptor_revision_0	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.owner_SID_revision_0	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.owner_unreadable	EXC:C0000005	-	-	control=0000 dacl_offset=0 length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.group_unreadable	EXC:C0000005	-	-	control=0000 dacl_offset=0 length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.DACL_unreadable	EXC:C0000005	-	-	control=0000 dacl_offset=0 length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.SACL_unreadable	EXC:C0000005	-	-	control=0000 dacl_offset=0 length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.descriptor_unreadable	EXC:C0000005	-	-	control=0000 dacl_offset=0 length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.descriptor_half_unreadable	EXC:C0000005	-	-	control=0000 dacl_offset=0 length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.DACL_second_ACE_unreadable	EXC:C0000005	-	-	control=0004 dacl_offset=0 length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.DACL_header_half_unreadable	EXC:C0000005	-	-	control=0004 dacl_offset=0 length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.owner_half_unreadable	EXC:C0000005	-	-	control=0004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.DACL_unreadable_but_not_PRESENT	OK	0x00000000	-	control=8000 dacl_offset=0 length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.DACL_bad_but_not_PRESENT	OK	0x00000000	-	control=8000 dacl_offset=0 length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.self_relative	OK	0x00000000	-	control=8004 dacl_offset=set length_without_SIDs=3944
+q1440.change.RtlMakeSelfRelativeSD.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.change.IsValidSecurityDescriptor.valid	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.owner_Administrators	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.owner_SYSTEM	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.owner_foreign	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.owner_foreign.SeRestorePrivilege_on	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.group_foreign	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.SACL	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.SACL.SeSecurityPrivilege_on	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.SACL_empty	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.SACL_NULL	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.DACL_AceCount_2_with_1_ACE	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.DACL_AclSize_4	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.DACL_revision_9	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.DACL_AclSize_larger_than_its_ACEs	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.DACL_AceSize_0	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.DACL_ACE_with_bad_SID	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.DACL_empty	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.DACL_NULL	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.no_DACL	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.descriptor_revision_2	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.descriptor_revision_0	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.owner_SID_revision_0	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.owner_unreadable	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.group_unreadable	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.DACL_unreadable	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.SACL_unreadable	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.descriptor_unreadable	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.descriptor_half_unreadable	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.DACL_second_ACE_unreadable	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.DACL_header_half_unreadable	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.owner_half_unreadable	OK	0	1338	-
+q1440.change.IsValidSecurityDescriptor.DACL_unreadable_but_not_PRESENT	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.DACL_bad_but_not_PRESENT	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.self_relative	OK	1	kept	-
+q1440.change.IsValidSecurityDescriptor.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.change.RtlValidSecurityDescriptor.valid	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.owner_Administrators	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.owner_SYSTEM	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.owner_foreign	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.owner_foreign.SeRestorePrivilege_on	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.group_foreign	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.SACL	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.SACL.SeSecurityPrivilege_on	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.SACL_empty	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.SACL_NULL	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.DACL_AceCount_2_with_1_ACE	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.DACL_AclSize_4	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.DACL_revision_9	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.DACL_AclSize_larger_than_its_ACEs	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.DACL_AceSize_0	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.DACL_ACE_with_bad_SID	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.DACL_empty	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.DACL_NULL	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.no_DACL	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.descriptor_revision_2	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.descriptor_revision_0	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.owner_SID_revision_0	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.owner_unreadable	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.group_unreadable	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.DACL_unreadable	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.SACL_unreadable	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.descriptor_unreadable	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.descriptor_half_unreadable	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.DACL_second_ACE_unreadable	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.DACL_header_half_unreadable	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.owner_half_unreadable	OK	0	kept	-
+q1440.change.RtlValidSecurityDescriptor.DACL_unreadable_but_not_PRESENT	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.DACL_bad_but_not_PRESENT	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.self_relative	OK	1	kept	-
+q1440.change.RtlValidSecurityDescriptor.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.change.GetSecurityDescriptorLength.valid	OK	48	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.owner_Administrators	OK	64	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.owner_SYSTEM	OK	60	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.owner_foreign	OK	76	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.owner_foreign.SeRestorePrivilege_on	OK	76	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.group_foreign	OK	76	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.SACL	OK	148	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.SACL.SeSecurityPrivilege_on	OK	148	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.SACL_empty	OK	148	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.SACL_NULL	OK	48	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.DACL_AceCount_2_with_1_ACE	OK	48	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.DACL_AclSize_4	OK	24	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.DACL_revision_9	OK	48	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.DACL_AclSize_larger_than_its_ACEs	OK	420	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.DACL_AceSize_0	OK	48	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.DACL_ACE_with_bad_SID	OK	48	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.DACL_empty	OK	48	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.DACL_NULL	OK	20	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.no_DACL	OK	20	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.descriptor_revision_2	OK	48	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.descriptor_revision_0	OK	48	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.owner_SID_revision_0	OK	60	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.owner_unreadable	EXC:C0000005	-	-	-
+q1440.change.GetSecurityDescriptorLength.group_unreadable	EXC:C0000005	-	-	-
+q1440.change.GetSecurityDescriptorLength.DACL_unreadable	EXC:C0000005	-	-	-
+q1440.change.GetSecurityDescriptorLength.SACL_unreadable	EXC:C0000005	-	-	-
+q1440.change.GetSecurityDescriptorLength.descriptor_unreadable	EXC:C0000005	-	-	-
+q1440.change.GetSecurityDescriptorLength.descriptor_half_unreadable	EXC:C0000005	-	-	-
+q1440.change.GetSecurityDescriptorLength.DACL_second_ACE_unreadable	OK	68	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.DACL_header_half_unreadable	OK	48	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.owner_half_unreadable	OK	76	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.DACL_unreadable_but_not_PRESENT	OK	20	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.DACL_bad_but_not_PRESENT	OK	20	kept	without the caller's SID as owner and group
+q1440.change.GetSecurityDescriptorLength.self_relative	OK	104	kept	-
+q1440.change.GetSecurityDescriptorLength.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.change.CreatePrivateObjectSecurity.no_descriptor	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.valid	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.owner_Administrators	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.owner_SYSTEM	OK	0	1307	result=0
+q1440.change.CreatePrivateObjectSecurity.owner_foreign	OK	0	1307	result=0
+q1440.change.CreatePrivateObjectSecurity.owner_foreign.SeRestorePrivilege_on	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.group_foreign	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.SACL	OK	0	1314	result=0
+q1440.change.CreatePrivateObjectSecurity.SACL.SeSecurityPrivilege_on	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.SACL_empty	OK	0	1314	result=0
+q1440.change.CreatePrivateObjectSecurity.SACL_NULL	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.DACL_AceCount_2_with_1_ACE	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.DACL_AclSize_4	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.DACL_revision_9	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.DACL_AclSize_larger_than_its_ACEs	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.DACL_AceSize_0	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.DACL_ACE_with_bad_SID	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.DACL_empty	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.DACL_NULL	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.no_DACL	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.descriptor_revision_2	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.descriptor_revision_0	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.owner_SID_revision_0	OK	0	1307	result=0
+q1440.change.CreatePrivateObjectSecurity.owner_unreadable	EXC:C0000005	-	-	result=0
+q1440.change.CreatePrivateObjectSecurity.group_unreadable	EXC:C0000005	-	-	result=0
+q1440.change.CreatePrivateObjectSecurity.DACL_unreadable	EXC:C0000005	-	-	result=0
+q1440.change.CreatePrivateObjectSecurity.SACL_unreadable	EXC:C0000005	-	-	result=0
+q1440.change.CreatePrivateObjectSecurity.descriptor_unreadable	EXC:C0000005	-	-	result=0
+q1440.change.CreatePrivateObjectSecurity.descriptor_half_unreadable	EXC:C0000005	-	-	result=0
+q1440.change.CreatePrivateObjectSecurity.DACL_second_ACE_unreadable	EXC:C0000005	-	-	result=0
+q1440.change.CreatePrivateObjectSecurity.DACL_header_half_unreadable	EXC:C0000005	-	-	result=0
+q1440.change.CreatePrivateObjectSecurity.owner_half_unreadable	EXC:C0000005	-	-	result=0
+q1440.change.CreatePrivateObjectSecurity.DACL_unreadable_but_not_PRESENT	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.DACL_bad_but_not_PRESENT	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.self_relative	OK	1	kept	result=1
+q1440.change.CreatePrivateObjectSecurity.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.change.NtCreateEvent.no_descriptor	OK	0x00000000	-	handle=set
+q1440.change.NtCreateEvent.valid	OK	0x00000000	-	handle=set
+q1440.change.NtCreateEvent.owner_Administrators	OK	0x00000000	-	handle=set
+q1440.change.NtCreateEvent.owner_SYSTEM	OK	0xC000005A	-	handle=NULL
+q1440.change.NtCreateEvent.owner_foreign	OK	0xC000005A	-	handle=NULL
+q1440.change.NtCreateEvent.owner_foreign.SeRestorePrivilege_on	OK	0x00000000	-	handle=set
+q1440.change.NtCreateEvent.group_foreign	OK	0x00000000	-	handle=set
+q1440.change.NtCreateEvent.SACL	OK	0xC0000061	-	handle=NULL
+q1440.change.NtCreateEvent.SACL.SeSecurityPrivilege_on	OK	0x00000000	-	handle=set
+q1440.change.NtCreateEvent.SACL_empty	OK	0xC0000061	-	handle=NULL
+q1440.change.NtCreateEvent.SACL_NULL	OK	0xC0000061	-	handle=NULL
+q1440.change.NtCreateEvent.DACL_AceCount_2_with_1_ACE	OK	0xC0000077	-	handle=NULL
+q1440.change.NtCreateEvent.DACL_AclSize_4	OK	0xC0000077	-	handle=NULL
+q1440.change.NtCreateEvent.DACL_revision_9	OK	0xC0000077	-	handle=NULL
+q1440.change.NtCreateEvent.DACL_AclSize_larger_than_its_ACEs	OK	0x00000000	-	handle=set
+q1440.change.NtCreateEvent.DACL_AceSize_0	OK	0xC0000077	-	handle=NULL
+q1440.change.NtCreateEvent.DACL_ACE_with_bad_SID	OK	0xC0000077	-	handle=NULL
+q1440.change.NtCreateEvent.DACL_empty	OK	0x00000000	-	handle=set
+q1440.change.NtCreateEvent.DACL_NULL	OK	0x00000000	-	handle=set
+q1440.change.NtCreateEvent.no_DACL	OK	0x00000000	-	handle=set
+q1440.change.NtCreateEvent.descriptor_revision_2	OK	0xC0000058	-	handle=NULL
+q1440.change.NtCreateEvent.descriptor_revision_0	OK	0xC0000058	-	handle=NULL
+q1440.change.NtCreateEvent.owner_SID_revision_0	OK	0xC0000078	-	handle=NULL
+q1440.change.NtCreateEvent.owner_unreadable	OK	0xC0000005	-	handle=NULL
+q1440.change.NtCreateEvent.group_unreadable	OK	0xC0000005	-	handle=NULL
+q1440.change.NtCreateEvent.DACL_unreadable	OK	0xC0000005	-	handle=NULL
+q1440.change.NtCreateEvent.SACL_unreadable	OK	0xC0000005	-	handle=NULL
+q1440.change.NtCreateEvent.descriptor_unreadable	OK	0xC0000005	-	handle=untouched
+q1440.change.NtCreateEvent.descriptor_half_unreadable	OK	0xC0000005	-	handle=untouched
+q1440.change.NtCreateEvent.DACL_second_ACE_unreadable	OK	0xC0000005	-	handle=NULL
+q1440.change.NtCreateEvent.DACL_header_half_unreadable	OK	0xC0000005	-	handle=NULL
+q1440.change.NtCreateEvent.owner_half_unreadable	OK	0xC0000005	-	handle=NULL
+q1440.change.NtCreateEvent.DACL_unreadable_but_not_PRESENT	OK	0x00000000	-	handle=set
+q1440.change.NtCreateEvent.DACL_bad_but_not_PRESENT	OK	0x00000000	-	handle=set
+q1440.change.NtCreateEvent.self_relative	OK	0x00000000	-	handle=set
+q1440.change.NtCreateEvent.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.change.end	INFO	-	-	starts=12
+q1440.check.privilege	INFO	-	-	SeAuditPrivilege_can_be_enabled=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.no_descriptor	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.valid	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.owner_Administrators	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.owner_SYSTEM	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.owner_foreign	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.owner_foreign.SeRestorePrivilege_on	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.group_foreign	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.SACL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.SACL.SeSecurityPrivilege_on	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.SACL_empty	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.SACL_NULL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.DACL_AceCount_2_with_1_ACE	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.DACL_AclSize_4	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.DACL_revision_9	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.DACL_AclSize_larger_than_its_ACEs	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.DACL_AceSize_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.DACL_ACE_with_bad_SID	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.DACL_empty	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.DACL_NULL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.no_DACL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.descriptor_revision_2	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.descriptor_revision_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.owner_SID_revision_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.owner_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.group_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.DACL_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.SACL_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.DACL_second_ACE_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.DACL_header_half_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.owner_half_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.DACL_unreadable_but_not_PRESENT	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.DACL_bad_but_not_PRESENT	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.self_relative	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.no_impersonation.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.no_descriptor	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.valid	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.owner_Administrators	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.owner_SYSTEM	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.owner_foreign	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.owner_foreign.SeRestorePrivilege_on	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.group_foreign	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.SACL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.SACL.SeSecurityPrivilege_on	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.SACL_empty	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.SACL_NULL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.DACL_AceCount_2_with_1_ACE	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.DACL_AclSize_4	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.DACL_revision_9	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.DACL_AclSize_larger_than_its_ACEs	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.DACL_AceSize_0	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.DACL_ACE_with_bad_SID	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.DACL_empty	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.DACL_NULL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.no_DACL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.descriptor_revision_2	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.descriptor_revision_0	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.owner_SID_revision_0	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.owner_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.group_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.DACL_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.SACL_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.DACL_second_ACE_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.DACL_header_half_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.owner_half_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.DACL_unreadable_but_not_PRESENT	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.DACL_bad_but_not_PRESENT	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.self_relative	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.impersonating.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.check.AccessCheckAndAuditAlarmW.identification.no_descriptor	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.valid	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.owner_Administrators	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.owner_SYSTEM	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.owner_foreign	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.owner_foreign.SeRestorePrivilege_on	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.group_foreign	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.SACL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.SACL.SeSecurityPrivilege_on	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.SACL_empty	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.SACL_NULL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.DACL_AceCount_2_with_1_ACE	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.DACL_AclSize_4	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.DACL_revision_9	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.DACL_AclSize_larger_than_its_ACEs	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.DACL_AceSize_0	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.DACL_ACE_with_bad_SID	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.DACL_empty	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.DACL_NULL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.no_DACL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.descriptor_revision_2	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.descriptor_revision_0	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.owner_SID_revision_0	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.owner_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.group_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.DACL_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.SACL_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.DACL_second_ACE_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.DACL_header_half_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.owner_half_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.DACL_unreadable_but_not_PRESENT	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.DACL_bad_but_not_PRESENT	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.self_relative	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmW.identification.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.check.AccessCheck.no_impersonation.no_descriptor	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.valid	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.owner_Administrators	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.owner_SYSTEM	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.owner_foreign	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.owner_foreign.SeRestorePrivilege_on	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.group_foreign	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.SACL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.SACL.SeSecurityPrivilege_on	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.SACL_empty	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.SACL_NULL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.DACL_AceCount_2_with_1_ACE	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.DACL_AclSize_4	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.DACL_revision_9	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.DACL_AclSize_larger_than_its_ACEs	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.DACL_AceSize_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.DACL_ACE_with_bad_SID	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.DACL_empty	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.DACL_NULL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.no_DACL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.descriptor_revision_2	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.descriptor_revision_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.owner_SID_revision_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.owner_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.group_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.DACL_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.SACL_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.DACL_second_ACE_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.DACL_header_half_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.owner_half_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.DACL_unreadable_but_not_PRESENT	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.DACL_bad_but_not_PRESENT	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.self_relative	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.no_impersonation.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.check.AccessCheck.impersonating.no_descriptor	OK	0	1338	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.valid	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.owner_Administrators	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.owner_SYSTEM	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.owner_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.owner_foreign.SeRestorePrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.group_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.SACL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.SACL.SeSecurityPrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.SACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.SACL_NULL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.DACL_AceCount_2_with_1_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.DACL_AclSize_4	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.DACL_revision_9	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.DACL_AclSize_larger_than_its_ACEs	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.DACL_AceSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.DACL_ACE_with_bad_SID	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.DACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.DACL_NULL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.no_DACL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.descriptor_revision_2	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.descriptor_revision_0	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.owner_SID_revision_0	OK	0	1337	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.owner_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.group_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.DACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.SACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.DACL_second_ACE_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.DACL_header_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.owner_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.DACL_unreadable_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.DACL_bad_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.self_relative	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.impersonating.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.check.AccessCheck.identification.no_descriptor	OK	0	1338	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.valid	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.owner_Administrators	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.owner_SYSTEM	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.owner_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.owner_foreign.SeRestorePrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.group_foreign	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.SACL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.SACL.SeSecurityPrivilege_on	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.SACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.SACL_NULL	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.DACL_AceCount_2_with_1_ACE	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.DACL_AclSize_4	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.DACL_revision_9	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.DACL_AclSize_larger_than_its_ACEs	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.DACL_AceSize_0	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.DACL_ACE_with_bad_SID	OK	0	1336	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.DACL_empty	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.DACL_NULL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.check.AccessCheck.identification.no_DACL	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.check.AccessCheck.identification.descriptor_revision_2	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.descriptor_revision_0	OK	0	1305	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.owner_SID_revision_0	OK	0	1337	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.owner_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.group_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.DACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.SACL_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.DACL_second_ACE_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.DACL_header_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.owner_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.DACL_unreadable_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.check.AccessCheck.identification.DACL_bad_but_not_PRESENT	OK	1	kept	GrantedAccess=1 AccessStatus=1 generate_on_close=untouched
+q1440.check.AccessCheck.identification.self_relative	OK	1	5	GrantedAccess=0 AccessStatus=0 generate_on_close=untouched
+q1440.check.AccessCheck.identification.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.no_descriptor	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.valid	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.owner_Administrators	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.owner_SYSTEM	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.owner_foreign	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.owner_foreign.SeRestorePrivilege_on	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.group_foreign	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.SACL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.SACL.SeSecurityPrivilege_on	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.SACL_empty	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.SACL_NULL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.DACL_AceCount_2_with_1_ACE	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.DACL_AclSize_4	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.DACL_revision_9	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.DACL_AclSize_larger_than_its_ACEs	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.DACL_AceSize_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.DACL_ACE_with_bad_SID	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.DACL_empty	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.DACL_NULL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.no_DACL	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.descriptor_revision_2	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.descriptor_revision_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.owner_SID_revision_0	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.owner_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.group_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.DACL_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.SACL_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.DACL_second_ACE_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.DACL_header_half_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.owner_half_unreadable	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.DACL_unreadable_but_not_PRESENT	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.DACL_bad_but_not_PRESENT	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.self_relative	OK	0	1309	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.no_impersonation.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.no_descriptor	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.valid	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.owner_Administrators	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.owner_SYSTEM	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.owner_foreign	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.owner_foreign.SeRestorePrivilege_on	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.group_foreign	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.SACL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.SACL.SeSecurityPrivilege_on	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.SACL_empty	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.SACL_NULL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.DACL_AceCount_2_with_1_ACE	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.DACL_AclSize_4	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.DACL_revision_9	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.DACL_AclSize_larger_than_its_ACEs	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.DACL_AceSize_0	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.DACL_ACE_with_bad_SID	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.DACL_empty	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.DACL_NULL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.no_DACL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.descriptor_revision_2	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.descriptor_revision_0	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.owner_SID_revision_0	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.owner_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.group_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.DACL_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.SACL_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.DACL_second_ACE_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.DACL_header_half_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.owner_half_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.DACL_unreadable_but_not_PRESENT	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.DACL_bad_but_not_PRESENT	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.self_relative	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.impersonating.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.check.AccessCheckAndAuditAlarmA.identification.no_descriptor	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.valid	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.owner_Administrators	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.owner_SYSTEM	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.owner_foreign	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.owner_foreign.SeRestorePrivilege_on	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.group_foreign	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.SACL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.SACL.SeSecurityPrivilege_on	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.SACL_empty	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.SACL_NULL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.DACL_AceCount_2_with_1_ACE	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.DACL_AclSize_4	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.DACL_revision_9	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.DACL_AclSize_larger_than_its_ACEs	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.DACL_AceSize_0	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.DACL_ACE_with_bad_SID	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.DACL_empty	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.DACL_NULL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.no_DACL	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.descriptor_revision_2	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.descriptor_revision_0	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.owner_SID_revision_0	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.owner_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.group_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.DACL_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.SACL_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.descriptor_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.descriptor_half_unreadable	OK	0	998	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.DACL_second_ACE_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.DACL_header_half_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.owner_half_unreadable	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.DACL_unreadable_but_not_PRESENT	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.DACL_bad_but_not_PRESENT	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.self_relative	OK	0	1314	GrantedAccess=untouched 0 AccessStatus=untouched 0 generate_on_close=0
+q1440.check.AccessCheckAndAuditAlarmA.identification.self_relative_odd_offsets	CRASH:C0000409	-	-	-
+q1440.check.end	INFO	-	-	starts=10
+q1440.acl.AddAce.list_in_the_same_ACL.first_ACE.index_0	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=4: {t0 s20 m1 sub1} {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_in_the_same_ACL.first_ACE.index_1	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=4: {t0 s20 m1 sub1} {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_in_the_same_ACL.first_ACE.index_2	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=4: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m1 sub1} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_in_the_same_ACL.first_ACE.index_-1	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=4: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3} {t0 s20 m1 sub1}
+q1440.acl.AddAce.list_in_the_same_ACL.last_ACE.index_0	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=4: {t0 s20 m2 sub2} {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_in_the_same_ACL.last_ACE.index_1	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=4: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_in_the_same_ACL.last_ACE.index_2	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=4: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_in_the_same_ACL.last_ACE.index_-1	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=4: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_in_the_same_ACL.all_three.index_0	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=6: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3} {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_in_the_same_ACL.all_three.index_1	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=6: {t0 s20 m1 sub1} {t0 s20 m1 sub1} {t0 s20 m1 sub1} {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_in_the_same_ACL.all_three.index_2	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=6: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m1 sub1} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_in_the_same_ACL.all_three.index_-1	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=6: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3} {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_in_the_same_ACL.last_two.index_0	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=5: {t0 s20 m2 sub2} {t0 s20 m1 sub1} {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_in_the_same_ACL.last_two.index_1	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=5: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_in_the_same_ACL.last_two.index_2	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=5: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m2 sub2} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_in_the_same_ACL.last_two.index_-1	OK	1	kept	before rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}; after rev=2 size=300 count=5: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_in_the_free_space	OK	1	kept	rev=2 size=300 count=4: {t0 s20 m1 sub1} {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_where_the_new_ACE_goes	OK	1	kept	rev=2 size=300 count=4: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3} {t0 s20 m2 sub2}
+q1440.acl.AddAce.list_unreadable	EXC:C0000005	-	-	rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddAce.list_second_ACE_unreadable	EXC:C0000005	-	-	rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddAccessAllowedObjectAce.SID_in_the_free_space	OK	1	kept	the new ACE: 050038000500000003000000010000000200030004000000000000000100000002000300040000000000000001000000020003000000000000000000
+q1440.acl.AddAccessAllowedAce.SID_in_the_free_space	OK	1	kept	the new ACE: 0000180005000000050000000000000520020000000000000000000000000000
+q1440.acl.AddAccessAllowedAce.SID_unreadable	OK	0	1337	rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddAccessAllowedAce.SID_half_unreadable	OK	0	1337	rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddConditionalAce.good	OK	0	1336	length=0 rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddConditionalAce.SID_unreadable	OK	0	1337	length=0 rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddConditionalAce.SID_half_unreadable	OK	0	1337	length=0 rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.AddConditionalAce.condition_unreadable	EXC:C0000005	-	-	length=0 rev=2 size=300 count=3: {t0 s20 m1 sub1} {t0 s20 m2 sub2} {t0 s20 m3 sub3}
+q1440.acl.end	INFO	-	-	starts=1
+q1440.sddl.text_length.00_[D:]	OK	1	0	A: length=3 strlen=2; W: length=2 wcslen=2 text=[D:]
+q1440.sddl.text_length.01_[D:(A;;GA;;;WD)]	OK	1	0	A: length=16 strlen=14; W: length=15 wcslen=14 text=[D:(A;;GA;;;WD)]
+q1440.sddl.text_length.02_[D:(A;;GA;;;WD)(A;;GA;;;BA)]	OK	1	0	A: length=29 strlen=26; W: length=28 wcslen=26 text=[D:(A;;GA;;;WD)(A;;GA;;;BA)]
+q1440.sddl.text_length.03_[D:(A;;GA;;;WD)(A;;GA;;;BA)(A;;GA;;;SY)]	OK	1	0	A: length=42 strlen=38; W: length=41 wcslen=38 text=[D:(A;;GA;;;WD)(A;;GA;;;BA)(A;;GA;;;SY)]
+q1440.sddl.text_length.04_[D:(A;;0x1;;;WD)]	OK	1	0	A: length=16 strlen=14; W: length=15 wcslen=14 text=[D:(A;;CC;;;WD)]
+q1440.sddl.text_length.05_[D:(A;;0x12;;;WD)(A;;0x123;;;BA)]	OK	1	0	A: length=37 strlen=34; W: length=36 wcslen=34 text=[D:(A;;DCRP;;;WD)(A;;CCDCWPCR;;;BA)]
+q1440.sddl.text_length.06_[D:(A;;0x100;;;WD)]	OK	1	0	A: length=16 strlen=14; W: length=15 wcslen=14 text=[D:(A;;CR;;;WD)]
+q1440.sddl.text_length.07_[D:(A;;0x120089;;;WD)]	OK	1	0	A: length=16 strlen=14; W: length=15 wcslen=14 text=[D:(A;;FR;;;WD)]
+q1440.sddl.text_length.08_[D:(A;;FA;;;WD)]	OK	1	0	A: length=16 strlen=14; W: length=15 wcslen=14 text=[D:(A;;FA;;;WD)]
+q1440.sddl.text_length.09_[D:P(A;;GA;;;WD)]	OK	1	0	A: length=17 strlen=15; W: length=16 wcslen=15 text=[D:P(A;;GA;;;WD)]
+q1440.sddl.text_length.10_[D:PAI(A;OICI;GA;;;WD)]	OK	1	0	A: length=23 strlen=21; W: length=22 wcslen=21 text=[D:PAI(A;OICI;GA;;;WD)]
+q1440.sddl.text_length.11_[O:BA]	OK	1	0	A: length=5 strlen=4; W: length=4 wcslen=4 text=[O:BA]
+q1440.sddl.text_length.12_[O:BAG:SY]	OK	1	0	A: length=9 strlen=8; W: length=8 wcslen=8 text=[O:BAG:SY]
+q1440.sddl.text_length.13_[O:BAG:SYD:(A;;GA;;;WD)]	OK	1	0	A: length=24 strlen=22; W: length=23 wcslen=22 text=[O:BAG:SYD:(A;;GA;;;WD)]
+q1440.sddl.text_length.14_[S:(AU;SAFA;GA;;;WD)]	OK	1	0	A: length=21 strlen=19; W: length=20 wcslen=19 text=[S:(AU;SAFA;GA;;;WD)]
+q1440.sddl.text_length.15_[D:(OA;;CC;00000001-0002-0003-0400-000000000000;;WD)]	OK	1	0	A: length=53 strlen=51; W: length=52 wcslen=51 text=[D:(OA;;CC;00000001-0002-0003-0400-000000000000;;WD)]
+q1440.sddl.text_length.16_[D:(A;;0x1;;;S-1-5-21-1-2-3-1001)]	OK	1	0	A: length=33 strlen=31; W: length=32 wcslen=31 text=[D:(A;;CC;;;S-1-5-21-1-2-3-1001)]
+q1440.sddl.text_length.17_[D:(D;;CCDCLC;;;WD)]	OK	1	0	A: length=20 strlen=18; W: length=19 wcslen=18 text=[D:(D;;CCDCLC;;;WD)]
+q1440.sddl.text_length.18_[D:NO_ACCESS_CONTROL]	OK	1	0	A: length=21 strlen=19; W: length=20 wcslen=19 text=[D:NO_ACCESS_CONTROL]
+q1440.sddl.text_length.19_[]	OK	1	0	A: length=1 strlen=0; W: length=0 wcslen=0 text=[]
+q1440.sddl.end	INFO	-	-	starts=1

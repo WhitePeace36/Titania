@@ -1,0 +1,640 @@
+#oracle v2 suite=q1440crt7 ptr=4 groups=8
+q1440.modes.msvcrt."r"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."r".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rw"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."rw".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."wr"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."wr".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rl"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."rl".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rx"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."rx".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."wl"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."wl".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."wx"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."wx".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."ax"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."ax".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."a"	OK	0x00000000	-	open read=-1 write=yes mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."a".size	OK	0x00000000	-	10
+q1440.modes.msvcrt."ar"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."ar".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r+w"	OK	0x00000000	-	open read=97 write=yes mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."r+w".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r+x"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."r+x".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rtb"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."rtb".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rbt"	OK	0x00000000	-	open read=97 write=no mode=8000 errno=77 handler=0
+q1440.modes.msvcrt."rbt".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rtt"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."rtt".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rbb"	OK	0x00000000	-	open read=97 write=no mode=8000 errno=77 handler=0
+q1440.modes.msvcrt."rbb".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rcn"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."rcn".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rc"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."rc".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rn"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."rn".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rcc"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."rcc".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r++"	OK	0x00000000	-	open read=97 write=yes mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."r++".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r+b+"	OK	0x00000000	-	open read=97 write=yes mode=8000 errno=77 handler=0
+q1440.modes.msvcrt."r+b+".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rz"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."rz".size	OK	0x00000000	-	8
+q1440.modes.msvcrt." r"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt." r".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r b"	OK	0x00000000	-	open read=97 write=no mode=8000 errno=77 handler=0
+q1440.modes.msvcrt."r b".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r "	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."r ".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."R"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."R".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rN"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."rN".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rD"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."rD".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rT"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."rT".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rS"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."rS".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rR"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."rR".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rSR"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."rSR".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."wT"	OK	0x00000000	-	open read=-1 write=yes mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."wT".size	OK	0x00000000	-	2
+q1440.modes.msvcrt."wD"	OK	0x00000000	-	open read=-1 write=yes mode=4000 errno=77 handler=0
+q1440.modes.msvcrt."wD".size	OK	0x00000000	-	2
+q1440.modes.msvcrt."+r"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."+r".size	OK	0x00000000	-	8
+q1440.modes.msvcrt.""	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r,ccs=UTF-8"	OK	0x00000000	-	open read=-1 write=no mode=10000 errno=77 handler=0
+q1440.modes.msvcrt."r,ccs=UTF-8".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r, ccs=UTF-8"	OK	0x00000000	-	open read=-1 write=no mode=10000 errno=77 handler=0
+q1440.modes.msvcrt."r, ccs=UTF-8".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r ,ccs=UTF-8"	OK	0x00000000	-	open read=-1 write=no mode=10000 errno=77 handler=0
+q1440.modes.msvcrt."r ,ccs=UTF-8".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r,ccs = UTF-8"	OK	0x00000000	-	open read=-1 write=no mode=10000 errno=77 handler=0
+q1440.modes.msvcrt."r,ccs = UTF-8".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rb,ccs=UTF-8"	OK	0x00000000	-	open read=97 write=no mode=8000 errno=77 handler=0
+q1440.modes.msvcrt."rb,ccs=UTF-8".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r,ccs=utf-8"	OK	0x00000000	-	open read=-1 write=no mode=10000 errno=77 handler=0
+q1440.modes.msvcrt."r,ccs=utf-8".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r,ccs=UTF-9"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."r,ccs=UTF-9".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r,ccs="	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."r,ccs=".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r,ccs"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."r,ccs".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r,"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."r,".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r,xcs=UTF-8"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."r,xcs=UTF-8".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."w,ccs=UNICODE"	OK	0x00000000	-	open read=-1 write=no mode=10000 errno=77 handler=0
+q1440.modes.msvcrt."w,ccs=UNICODE".size	OK	0x00000000	-	2
+q1440.modes.msvcrt."w,ccs=UTF-16LE"	OK	0x00000000	-	open read=-1 write=no mode=10000 errno=77 handler=0
+q1440.modes.msvcrt."w,ccs=UTF-16LE".size	OK	0x00000000	-	2
+q1440.modes.msvcrt."rt,ccs=UTF-8"	OK	0x00000000	-	open read=-1 write=no mode=10000 errno=77 handler=0
+q1440.modes.msvcrt."rt,ccs=UTF-8".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r,ccs=UTF-8 "	OK	0x00000000	-	open read=-1 write=no mode=10000 errno=77 handler=0
+q1440.modes.msvcrt."r,ccs=UTF-8 ".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."r,ccs=UTF-8,x"	OK	0x00000000	-	NULL errno=22 handler=0
+q1440.modes.msvcrt."r,ccs=UTF-8,x".size	OK	0x00000000	-	8
+q1440.modes.msvcrt."rwbt"	OK	0x00000000	-	open read=97 write=no mode=8000 errno=77 handler=0
+q1440.modes.msvcrt."rwbt".size	OK	0x00000000	-	8
+q1440.modes.msvcrt.end	INFO	-	-	starts=1
+q1440.modes.ucrtbase."r"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.ucrtbase."r".size	OK	0x00000000	-	8
+q1440.modes.ucrtbase."rw"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."rl"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."rx"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."wl"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."wx"	OK	0x00000000	-	NULL errno=17 handler=0
+q1440.modes.ucrtbase."wx".size	OK	0x00000000	-	8
+q1440.modes.ucrtbase."ax"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."ar"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."r+w"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."r+x"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."rtb"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."rbt"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."rtt"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."rbb"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."rcn"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."rc"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.ucrtbase."rc".size	OK	0x00000000	-	8
+q1440.modes.ucrtbase."rn"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.ucrtbase."rn".size	OK	0x00000000	-	8
+q1440.modes.ucrtbase."rcc"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."rz"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase." r"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.ucrtbase." r".size	OK	0x00000000	-	8
+q1440.modes.ucrtbase."r b"	OK	0x00000000	-	open read=97 write=no mode=8000 errno=77 handler=0
+q1440.modes.ucrtbase."r b".size	OK	0x00000000	-	8
+q1440.modes.ucrtbase."r "	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.ucrtbase."r ".size	OK	0x00000000	-	8
+q1440.modes.ucrtbase."R"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."rS"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.ucrtbase."rS".size	OK	0x00000000	-	8
+q1440.modes.ucrtbase."rR"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes.ucrtbase."rR".size	OK	0x00000000	-	8
+q1440.modes.ucrtbase."rSR"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."+r"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase.""	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."r,ccs=UTF-8"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."r, ccs=UTF-8"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."r ,ccs=UTF-8"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."r,ccs = UTF-8"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."rb,ccs=UTF-8"	OK	0x00000000	-	open read=97 write=no mode=8000 errno=77 handler=0
+q1440.modes.ucrtbase."rb,ccs=UTF-8".size	OK	0x00000000	-	8
+q1440.modes.ucrtbase."r,ccs=utf-8"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."r,ccs="	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."r,ccs"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."r,"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."r,xcs=UTF-8"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."w,ccs=UNICODE"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."w,ccs=UTF-16LE"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."rt,ccs=UTF-8"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."r,ccs=UTF-8 "	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."r,ccs=UTF-8,x"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase."rwbt"	CRASH:C0000409	-	-	-
+q1440.modes.ucrtbase.end	INFO	-	-	starts=35
+q1440.modes_handler.ucrtbase."r"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes_handler.ucrtbase."r".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rw"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."rw".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."wr"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."wr".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rl"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."rl".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rx"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."rx".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."wl"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."wl".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."wx"	OK	0x00000000	-	NULL errno=17 handler=0
+q1440.modes_handler.ucrtbase."wx".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."ax"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."ax".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."a"	OK	0x00000000	-	open read=-1 write=yes mode=4000 errno=77 handler=0
+q1440.modes_handler.ucrtbase."a".size	OK	0x00000000	-	10
+q1440.modes_handler.ucrtbase."ar"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."ar".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r+w"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."r+w".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r+x"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."r+x".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rtb"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."rtb".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rbt"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."rbt".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rtt"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."rtt".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rbb"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."rbb".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rcn"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."rcn".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rc"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes_handler.ucrtbase."rc".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rn"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes_handler.ucrtbase."rn".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rcc"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."rcc".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r++"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."r++".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r+b+"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."r+b+".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rz"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."rz".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase." r"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes_handler.ucrtbase." r".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r b"	OK	0x00000000	-	open read=97 write=no mode=8000 errno=77 handler=0
+q1440.modes_handler.ucrtbase."r b".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r "	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes_handler.ucrtbase."r ".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."R"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."R".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rN"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes_handler.ucrtbase."rN".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rD"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes_handler.ucrtbase."rD".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rT"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes_handler.ucrtbase."rT".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rS"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes_handler.ucrtbase."rS".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rR"	OK	0x00000000	-	open read=97 write=no mode=4000 errno=77 handler=0
+q1440.modes_handler.ucrtbase."rR".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rSR"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."rSR".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."wT"	OK	0x00000000	-	open read=-1 write=yes mode=4000 errno=77 handler=0
+q1440.modes_handler.ucrtbase."wT".size	OK	0x00000000	-	2
+q1440.modes_handler.ucrtbase."wD"	OK	0x00000000	-	open read=-1 write=yes mode=4000 errno=77 handler=0
+q1440.modes_handler.ucrtbase."wD".size	OK	0x00000000	-	2
+q1440.modes_handler.ucrtbase."+r"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."+r".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase.""	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r,ccs=UTF-8"	OK	0x00000000	-	open read=-1 write=no mode=40000 errno=77 handler=2
+q1440.modes_handler.ucrtbase."r,ccs=UTF-8".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r, ccs=UTF-8"	OK	0x00000000	-	open read=-1 write=no mode=40000 errno=77 handler=2
+q1440.modes_handler.ucrtbase."r, ccs=UTF-8".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r ,ccs=UTF-8"	OK	0x00000000	-	open read=-1 write=no mode=40000 errno=77 handler=2
+q1440.modes_handler.ucrtbase."r ,ccs=UTF-8".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r,ccs = UTF-8"	OK	0x00000000	-	open read=-1 write=no mode=40000 errno=77 handler=2
+q1440.modes_handler.ucrtbase."r,ccs = UTF-8".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rb,ccs=UTF-8"	OK	0x00000000	-	open read=97 write=no mode=8000 errno=77 handler=0
+q1440.modes_handler.ucrtbase."rb,ccs=UTF-8".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r,ccs=utf-8"	OK	0x00000000	-	open read=-1 write=no mode=40000 errno=77 handler=2
+q1440.modes_handler.ucrtbase."r,ccs=utf-8".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r,ccs=UTF-9"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."r,ccs=UTF-9".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r,ccs="	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."r,ccs=".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r,ccs"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."r,ccs".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r,"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."r,".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r,xcs=UTF-8"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."r,xcs=UTF-8".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."w,ccs=UNICODE"	OK	0x00000000	-	open read=-1 write=no mode=10000 errno=77 handler=2
+q1440.modes_handler.ucrtbase."w,ccs=UNICODE".size	OK	0x00000000	-	2
+q1440.modes_handler.ucrtbase."w,ccs=UTF-16LE"	OK	0x00000000	-	open read=-1 write=no mode=10000 errno=77 handler=2
+q1440.modes_handler.ucrtbase."w,ccs=UTF-16LE".size	OK	0x00000000	-	2
+q1440.modes_handler.ucrtbase."rt,ccs=UTF-8"	OK	0x00000000	-	open read=-1 write=no mode=40000 errno=77 handler=2
+q1440.modes_handler.ucrtbase."rt,ccs=UTF-8".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r,ccs=UTF-8 "	OK	0x00000000	-	open read=-1 write=no mode=40000 errno=77 handler=2
+q1440.modes_handler.ucrtbase."r,ccs=UTF-8 ".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."r,ccs=UTF-8,x"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."r,ccs=UTF-8,x".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase."rwbt"	OK	0x00000000	-	NULL errno=22 handler=1
+q1440.modes_handler.ucrtbase."rwbt".size	OK	0x00000000	-	8
+q1440.modes_handler.ucrtbase.end	INFO	-	-	starts=1
+q1440.text.msvcrt.ctrl_z.fread_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fread=100(6F) feof=1 ferror=0 ftell=4195 errno=77 handler=0
+q1440.text.msvcrt.ctrl_z.fread__read	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 _read=100(6F) _tell=4196 _read=100(6B) _tell=4296 fread=100(67) feof=1 ferror=0 ftell=4395 errno=77 handler=0
+q1440.text.msvcrt.ctrl_z.fread_fflush_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fflush=0 fread=100(6F) feof=1 ferror=0 ftell=4195 fread=100(6B) feof=1 ferror=0 ftell=4295 errno=77 handler=0
+q1440.text.msvcrt.ctrl_z.fread_fflush__read	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fflush=0 _read=100(6F) _tell=4196 fread=100(6B) feof=1 ferror=0 ftell=4295 errno=77 handler=0
+q1440.text.msvcrt.ctrl_z.fread_clearerr_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fread=100(6F) feof=0 ferror=0 ftell=4195 errno=77 handler=0
+q1440.text.msvcrt.ctrl_z.fread_fseek_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fseek=0 fread=100(6F) feof=0 ferror=0 ftell=4196 errno=77 handler=0
+q1440.text.msvcrt.ctrl_z.fread_fseek40_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fseek=0 fread=100(6F) feof=0 ferror=0 ftell=140 errno=77 handler=0
+q1440.text.msvcrt.ctrl_z.fread_rewind_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fread=34(61) feof=1 ferror=0 ftell=4096 errno=77 handler=0
+q1440.text.msvcrt.ctrl_z.fgetc	OK	0x00000000	-	 EOF at character 35 then -1 _read=0(00) _tell=4096 fread=100(6F) feof=1 ferror=0 ftell=4195 errno=77 handler=0
+q1440.text.msvcrt.ctrl_z._read__read	OK	0x00000000	-	 _read=34(61) _tell=100 _read=100(77) _tell=200 _eof=0 errno=77 handler=0
+q1440.text.msvcrt.ctrl_z.setvbuf_none.fread_fread	OK	0x00000000	-	 setvbuf=0 fread=34(61) feof=1 ferror=0 ftell=100 fread=100(77) feof=1 ferror=0 ftell=200 _read=100(73) _tell=300 errno=77 handler=0
+q1440.text.msvcrt.ctrl_z.big_fread	OK	0x00000000	-	 fread(9000)=34 _read=0(00) _tell=5000 fread=0(00) feof=1 ferror=0 ftell=5000 errno=77 handler=0
+q1440.text.msvcrt.day.asctime	OK	0x00000000	-	Fri Jan 01 03:04:05 1970 errno=77 handler=0
+q1440.text.msvcrt.day._ctime64	OK	0x00000000	-	Thu Jan 08 12:00:00 1970 errno=77 handler=0
+q1440.text.msvcrt.day._ctime32	OK	0x00000000	-	Thu Jan 08 12:00:00 1970 errno=77 handler=0
+q1440.text.msvcrt.day.ctime	OK	0x00000000	-	Thu Jan 08 12:00:00 1970 errno=77 handler=0
+q1440.text.msvcrt.day._wasctime	OK	0x00000000	-	Fri Jan 01 03:04:05 1970 errno=77 handler=0
+q1440.text.msvcrt.day._wctime64	OK	0x00000000	-	Thu Jan 08 12:00:00 1970 errno=77 handler=0
+q1440.text.msvcrt.day._wctime32	OK	0x00000000	-	Thu Jan 08 12:00:00 1970 errno=77 handler=0
+q1440.text.msvcrt.day.asctime_s	OK	0x00000000	-	Fri Jan 01 03:04:05 1970 errno=77 handler=0
+q1440.text.msvcrt.day._ctime64_s	OK	0x00000000	-	Thu Jan 08 12:00:00 1970 errno=77 handler=0
+q1440.text.msvcrt.day._ctime32_s	OK	0x00000000	-	Thu Jan 08 12:00:00 1970 errno=77 handler=0
+q1440.text.msvcrt.day._wasctime_s	OK	0x00000000	-	Fri Jan 01 03:04:05 1970 errno=77 handler=0
+q1440.text.msvcrt.day._wctime64_s	OK	0x00000000	-	Thu Jan 08 12:00:00 1970 errno=77 handler=0
+q1440.text.msvcrt.atoi(2147483647)	OK	0x00000000	-	2147483647 errno=0 handler=0
+q1440.text.msvcrt.atol(2147483647)	OK	0x00000000	-	2147483647 errno=0 handler=0
+q1440.text.msvcrt._atoi64(2147483647)	OK	0x00000000	-	2147483647 errno=77 handler=0
+q1440.text.msvcrt._wtoi(2147483647)	OK	0x00000000	-	2147483647 errno=0 handler=0
+q1440.text.msvcrt._wtol(2147483647)	OK	0x00000000	-	2147483647 errno=0 handler=0
+q1440.text.msvcrt._wtoi64(2147483647)	OK	0x00000000	-	2147483647 errno=77 handler=0
+q1440.text.msvcrt.atoi(2147483648)	OK	0x00000000	-	-2147483648 errno=0 handler=0
+q1440.text.msvcrt.atol(2147483648)	OK	0x00000000	-	-2147483648 errno=0 handler=0
+q1440.text.msvcrt._atoi64(2147483648)	OK	0x00000000	-	2147483648 errno=77 handler=0
+q1440.text.msvcrt._wtoi(2147483648)	OK	0x00000000	-	-2147483648 errno=0 handler=0
+q1440.text.msvcrt._wtol(2147483648)	OK	0x00000000	-	-2147483648 errno=0 handler=0
+q1440.text.msvcrt._wtoi64(2147483648)	OK	0x00000000	-	2147483648 errno=77 handler=0
+q1440.text.msvcrt.atoi(99999999999)	OK	0x00000000	-	1215752191 errno=0 handler=0
+q1440.text.msvcrt.atol(99999999999)	OK	0x00000000	-	1215752191 errno=0 handler=0
+q1440.text.msvcrt._atoi64(99999999999)	OK	0x00000000	-	99999999999 errno=77 handler=0
+q1440.text.msvcrt._wtoi(99999999999)	OK	0x00000000	-	1215752191 errno=0 handler=0
+q1440.text.msvcrt._wtol(99999999999)	OK	0x00000000	-	1215752191 errno=0 handler=0
+q1440.text.msvcrt._wtoi64(99999999999)	OK	0x00000000	-	99999999999 errno=77 handler=0
+q1440.text.msvcrt.atoi(-2147483648)	OK	0x00000000	-	-2147483648 errno=0 handler=0
+q1440.text.msvcrt.atol(-2147483648)	OK	0x00000000	-	-2147483648 errno=0 handler=0
+q1440.text.msvcrt._atoi64(-2147483648)	OK	0x00000000	-	-2147483648 errno=77 handler=0
+q1440.text.msvcrt._wtoi(-2147483648)	OK	0x00000000	-	-2147483648 errno=0 handler=0
+q1440.text.msvcrt._wtol(-2147483648)	OK	0x00000000	-	-2147483648 errno=0 handler=0
+q1440.text.msvcrt._wtoi64(-2147483648)	OK	0x00000000	-	-2147483648 errno=77 handler=0
+q1440.text.msvcrt.atoi(-2147483649)	OK	0x00000000	-	2147483647 errno=0 handler=0
+q1440.text.msvcrt.atol(-2147483649)	OK	0x00000000	-	2147483647 errno=0 handler=0
+q1440.text.msvcrt._atoi64(-2147483649)	OK	0x00000000	-	-2147483649 errno=77 handler=0
+q1440.text.msvcrt._wtoi(-2147483649)	OK	0x00000000	-	2147483647 errno=0 handler=0
+q1440.text.msvcrt._wtol(-2147483649)	OK	0x00000000	-	2147483647 errno=0 handler=0
+q1440.text.msvcrt._wtoi64(-2147483649)	OK	0x00000000	-	-2147483649 errno=77 handler=0
+q1440.text.msvcrt.atoi(-99999999999)	OK	0x00000000	-	-1215752191 errno=0 handler=0
+q1440.text.msvcrt.atol(-99999999999)	OK	0x00000000	-	-1215752191 errno=0 handler=0
+q1440.text.msvcrt._atoi64(-99999999999)	OK	0x00000000	-	-99999999999 errno=77 handler=0
+q1440.text.msvcrt._wtoi(-99999999999)	OK	0x00000000	-	-1215752191 errno=0 handler=0
+q1440.text.msvcrt._wtol(-99999999999)	OK	0x00000000	-	-1215752191 errno=0 handler=0
+q1440.text.msvcrt._wtoi64(-99999999999)	OK	0x00000000	-	-99999999999 errno=77 handler=0
+q1440.text.msvcrt.atoi(99999999999999999999999)	OK	0x00000000	-	-159383553 errno=0 handler=0
+q1440.text.msvcrt.atol(99999999999999999999999)	OK	0x00000000	-	-159383553 errno=0 handler=0
+q1440.text.msvcrt._atoi64(99999999999999999999999)	OK	0x00000000	-	9223372036854775807 errno=34 handler=0
+q1440.text.msvcrt._wtoi(99999999999999999999999)	OK	0x00000000	-	-159383553 errno=0 handler=0
+q1440.text.msvcrt._wtol(99999999999999999999999)	OK	0x00000000	-	-159383553 errno=0 handler=0
+q1440.text.msvcrt._wtoi64(99999999999999999999999)	OK	0x00000000	-	9223372036854775807 errno=34 handler=0
+q1440.text.msvcrt.atoi()	OK	0x00000000	-	0 errno=0 handler=0
+q1440.text.msvcrt.atol()	OK	0x00000000	-	0 errno=0 handler=0
+q1440.text.msvcrt._atoi64()	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.msvcrt._wtoi()	OK	0x00000000	-	0 errno=0 handler=0
+q1440.text.msvcrt._wtol()	OK	0x00000000	-	0 errno=0 handler=0
+q1440.text.msvcrt._wtoi64()	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.msvcrt.atoi(x)	OK	0x00000000	-	0 errno=0 handler=0
+q1440.text.msvcrt.atol(x)	OK	0x00000000	-	0 errno=0 handler=0
+q1440.text.msvcrt._atoi64(x)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.msvcrt._wtoi(x)	OK	0x00000000	-	0 errno=0 handler=0
+q1440.text.msvcrt._wtol(x)	OK	0x00000000	-	0 errno=0 handler=0
+q1440.text.msvcrt._wtoi64(x)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.msvcrt.atoi(12x)	OK	0x00000000	-	12 errno=0 handler=0
+q1440.text.msvcrt.atol(12x)	OK	0x00000000	-	12 errno=0 handler=0
+q1440.text.msvcrt._atoi64(12x)	OK	0x00000000	-	12 errno=77 handler=0
+q1440.text.msvcrt._wtoi(12x)	OK	0x00000000	-	12 errno=0 handler=0
+q1440.text.msvcrt._wtol(12x)	OK	0x00000000	-	12 errno=0 handler=0
+q1440.text.msvcrt._wtoi64(12x)	OK	0x00000000	-	12 errno=77 handler=0
+q1440.text.msvcrt.atoi(NULL)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.msvcrt.atol(NULL)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.msvcrt._atoi64(NULL)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.msvcrt._wtoi(NULL)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.msvcrt._wtol(NULL)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.msvcrt._wtoi64(NULL)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.msvcrt._umask(100h)	OK	0x00000000	-	0 then 100 then 0 errno=77 handler=0
+q1440.text.msvcrt._umask(-1)	OK	0x00000000	-	0 then 180 errno=77 handler=0
+q1440.text.msvcrt._umask(81h)	OK	0x00000000	-	0 then 80 errno=77 handler=0
+q1440.text.msvcrt._umask_s(-1)	OK	0x00000000	-	22 old 0 then 0 errno=22 handler=0
+q1440.text.msvcrt._umask_s(0,NULL)	OK	0x00000000	-	22 errno=22 handler=0
+q1440.text.msvcrt._fullpath(p,p,260)	OK	0x00000000	-	p 'C:\bcd.txt' errno=77 handler=0
+q1440.text.msvcrt._wfullpath(p,p,260)	OK	0x00000000	-	p 'D:\a\Titania\Titania\D:\a\Titania\Ti' errno=77 handler=0
+q1440.text.msvcrt._fullpath(p,p,5)	OK	0x00000000	-	NULL 'C:\a\..\bcd.txt' errno=34 handler=0
+q1440.text.msvcrt._wfullpath(p,p,5)	OK	0x00000000	-	NULL '' errno=34 handler=0
+q1440.text.msvcrt._fullpath(p+3,p,260)	OK	0x00000000	-	p+3 'C:\C:\bcd.txt' errno=77 handler=0
+q1440.text.msvcrt._fullpath(b,NULL,3)	OK	0x00000000	-	NULL errno=34 handler=0
+q1440.text.msvcrt._fullpath(b,empty,1)	OK	0x00000000	-	NULL errno=34 handler=0
+q1440.text.msvcrt.end	INFO	-	-	starts=1
+q1440.text.ucrtbase.ctrl_z.fread_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fread=100(6F) feof=1 ferror=0 ftell=4195 errno=77 handler=0
+q1440.text.ucrtbase.ctrl_z.fread__read	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 _read=100(6F) _tell=4196 _read=100(6B) _tell=4296 fread=100(67) feof=1 ferror=0 ftell=4395 errno=77 handler=0
+q1440.text.ucrtbase.ctrl_z.fread_fflush_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fflush=0 fread=100(6F) feof=1 ferror=0 ftell=4195 fread=100(6B) feof=1 ferror=0 ftell=4295 errno=77 handler=0
+q1440.text.ucrtbase.ctrl_z.fread_fflush__read	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fflush=0 _read=100(6F) _tell=4196 fread=100(6B) feof=1 ferror=0 ftell=4295 errno=77 handler=0
+q1440.text.ucrtbase.ctrl_z.fread_clearerr_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fread=100(6F) feof=0 ferror=0 ftell=4195 errno=77 handler=0
+q1440.text.ucrtbase.ctrl_z.fread_fseek_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fseek=0 fread=100(6F) feof=0 ferror=0 ftell=4196 errno=77 handler=0
+q1440.text.ucrtbase.ctrl_z.fread_fseek40_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fseek=0 fread=100(6F) feof=0 ferror=0 ftell=140 errno=77 handler=0
+q1440.text.ucrtbase.ctrl_z.fread_rewind_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fread=34(61) feof=1 ferror=0 ftell=4096 errno=77 handler=0
+q1440.text.ucrtbase.ctrl_z.fgetc	OK	0x00000000	-	 EOF at character 35 then -1 _read=0(00) _tell=4096 fread=100(6F) feof=1 ferror=0 ftell=4195 errno=77 handler=0
+q1440.text.ucrtbase.ctrl_z._read__read	OK	0x00000000	-	 _read=34(61) _tell=100 _read=100(77) _tell=200 _eof=0 errno=77 handler=0
+q1440.text.ucrtbase.ctrl_z.setvbuf_none.fread_fread	OK	0x00000000	-	 setvbuf=0 fread=34(61) feof=1 ferror=0 ftell=100 fread=100(77) feof=1 ferror=0 ftell=200 _read=100(73) _tell=300 errno=77 handler=0
+q1440.text.ucrtbase.ctrl_z.big_fread	OK	0x00000000	-	 fread(9000)=34 _read=0(00) _tell=5000 fread=0(00) feof=1 ferror=0 ftell=5000 errno=77 handler=0
+q1440.text.ucrtbase.day.asctime	OK	0x00000000	-	Fri Jan  1 03:04:05 1970 errno=77 handler=0
+q1440.text.ucrtbase.day._ctime64	OK	0x00000000	-	Thu Jan  8 12:00:00 1970 errno=77 handler=0
+q1440.text.ucrtbase.day._ctime32	OK	0x00000000	-	Thu Jan  8 12:00:00 1970 errno=77 handler=0
+q1440.text.ucrtbase.day._wasctime	OK	0x00000000	-	Fri Jan  1 03:04:05 1970 errno=77 handler=0
+q1440.text.ucrtbase.day._wctime64	OK	0x00000000	-	Thu Jan  8 12:00:00 1970 errno=77 handler=0
+q1440.text.ucrtbase.day._wctime32	OK	0x00000000	-	Thu Jan  8 12:00:00 1970 errno=77 handler=0
+q1440.text.ucrtbase.day.asctime_s	OK	0x00000000	-	Fri Jan  1 03:04:05 1970 errno=77 handler=0
+q1440.text.ucrtbase.day._ctime64_s	OK	0x00000000	-	Thu Jan  8 12:00:00 1970 errno=77 handler=0
+q1440.text.ucrtbase.day._ctime32_s	OK	0x00000000	-	Thu Jan  8 12:00:00 1970 errno=77 handler=0
+q1440.text.ucrtbase.day._wasctime_s	OK	0x00000000	-	Fri Jan  1 03:04:05 1970 errno=77 handler=0
+q1440.text.ucrtbase.day._wctime64_s	OK	0x00000000	-	Thu Jan  8 12:00:00 1970 errno=77 handler=0
+q1440.text.ucrtbase.atoi(2147483647)	OK	0x00000000	-	2147483647 errno=77 handler=0
+q1440.text.ucrtbase.atol(2147483647)	OK	0x00000000	-	2147483647 errno=77 handler=0
+q1440.text.ucrtbase._atoi64(2147483647)	OK	0x00000000	-	2147483647 errno=77 handler=0
+q1440.text.ucrtbase._wtoi(2147483647)	OK	0x00000000	-	2147483647 errno=77 handler=0
+q1440.text.ucrtbase._wtol(2147483647)	OK	0x00000000	-	2147483647 errno=77 handler=0
+q1440.text.ucrtbase._wtoi64(2147483647)	OK	0x00000000	-	2147483647 errno=77 handler=0
+q1440.text.ucrtbase.atoi(2147483648)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text.ucrtbase.atol(2147483648)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text.ucrtbase._atoi64(2147483648)	OK	0x00000000	-	2147483648 errno=77 handler=0
+q1440.text.ucrtbase._wtoi(2147483648)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text.ucrtbase._wtol(2147483648)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text.ucrtbase._wtoi64(2147483648)	OK	0x00000000	-	2147483648 errno=77 handler=0
+q1440.text.ucrtbase.atoi(99999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text.ucrtbase.atol(99999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text.ucrtbase._atoi64(99999999999)	OK	0x00000000	-	99999999999 errno=77 handler=0
+q1440.text.ucrtbase._wtoi(99999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text.ucrtbase._wtol(99999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text.ucrtbase._wtoi64(99999999999)	OK	0x00000000	-	99999999999 errno=77 handler=0
+q1440.text.ucrtbase.atoi(-2147483648)	OK	0x00000000	-	-2147483648 errno=77 handler=0
+q1440.text.ucrtbase.atol(-2147483648)	OK	0x00000000	-	-2147483648 errno=77 handler=0
+q1440.text.ucrtbase._atoi64(-2147483648)	OK	0x00000000	-	-2147483648 errno=77 handler=0
+q1440.text.ucrtbase._wtoi(-2147483648)	OK	0x00000000	-	-2147483648 errno=77 handler=0
+q1440.text.ucrtbase._wtol(-2147483648)	OK	0x00000000	-	-2147483648 errno=77 handler=0
+q1440.text.ucrtbase._wtoi64(-2147483648)	OK	0x00000000	-	-2147483648 errno=77 handler=0
+q1440.text.ucrtbase.atoi(-2147483649)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text.ucrtbase.atol(-2147483649)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text.ucrtbase._atoi64(-2147483649)	OK	0x00000000	-	-2147483649 errno=77 handler=0
+q1440.text.ucrtbase._wtoi(-2147483649)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text.ucrtbase._wtol(-2147483649)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text.ucrtbase._wtoi64(-2147483649)	OK	0x00000000	-	-2147483649 errno=77 handler=0
+q1440.text.ucrtbase.atoi(-99999999999)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text.ucrtbase.atol(-99999999999)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text.ucrtbase._atoi64(-99999999999)	OK	0x00000000	-	-99999999999 errno=77 handler=0
+q1440.text.ucrtbase._wtoi(-99999999999)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text.ucrtbase._wtol(-99999999999)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text.ucrtbase._wtoi64(-99999999999)	OK	0x00000000	-	-99999999999 errno=77 handler=0
+q1440.text.ucrtbase.atoi(99999999999999999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text.ucrtbase.atol(99999999999999999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text.ucrtbase._atoi64(99999999999999999999999)	OK	0x00000000	-	9223372036854775807 errno=34 handler=0
+q1440.text.ucrtbase._wtoi(99999999999999999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text.ucrtbase._wtol(99999999999999999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text.ucrtbase._wtoi64(99999999999999999999999)	OK	0x00000000	-	9223372036854775807 errno=34 handler=0
+q1440.text.ucrtbase.atoi()	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.ucrtbase.atol()	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.ucrtbase._atoi64()	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.ucrtbase._wtoi()	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.ucrtbase._wtol()	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.ucrtbase._wtoi64()	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.ucrtbase.atoi(x)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.ucrtbase.atol(x)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.ucrtbase._atoi64(x)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.ucrtbase._wtoi(x)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.ucrtbase._wtol(x)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.ucrtbase._wtoi64(x)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text.ucrtbase.atoi(12x)	OK	0x00000000	-	12 errno=77 handler=0
+q1440.text.ucrtbase.atol(12x)	OK	0x00000000	-	12 errno=77 handler=0
+q1440.text.ucrtbase._atoi64(12x)	OK	0x00000000	-	12 errno=77 handler=0
+q1440.text.ucrtbase._wtoi(12x)	OK	0x00000000	-	12 errno=77 handler=0
+q1440.text.ucrtbase._wtol(12x)	OK	0x00000000	-	12 errno=77 handler=0
+q1440.text.ucrtbase._wtoi64(12x)	OK	0x00000000	-	12 errno=77 handler=0
+q1440.text.ucrtbase.atoi(NULL)	CRASH:C0000409	-	-	-
+q1440.text.ucrtbase.atol(NULL)	CRASH:C0000409	-	-	-
+q1440.text.ucrtbase._atoi64(NULL)	CRASH:C0000409	-	-	-
+q1440.text.ucrtbase._wtoi(NULL)	CRASH:C0000409	-	-	-
+q1440.text.ucrtbase._wtol(NULL)	CRASH:C0000409	-	-	-
+q1440.text.ucrtbase._wtoi64(NULL)	CRASH:C0000409	-	-	-
+q1440.text.ucrtbase._umask(100h)	OK	0x00000000	-	0 then 100 then 0 errno=77 handler=0
+q1440.text.ucrtbase._umask(-1)	OK	0x00000000	-	0 then 180 errno=77 handler=0
+q1440.text.ucrtbase._umask(81h)	OK	0x00000000	-	0 then 80 errno=77 handler=0
+q1440.text.ucrtbase._umask_s(-1)	CRASH:C0000409	-	-	-
+q1440.text.ucrtbase._umask_s(0,NULL)	CRASH:C0000409	-	-	-
+q1440.text.ucrtbase._fullpath(p,p,260)	OK	0x00000000	-	p 'C:\bcd.txt' errno=77 handler=0
+q1440.text.ucrtbase._wfullpath(p,p,260)	OK	0x00000000	-	p 'D:\a\Titania\Titania\D:\a\Titania\Ti' errno=77 handler=0
+q1440.text.ucrtbase._fullpath(p,p,5)	OK	0x00000000	-	NULL 'C:\a\..\bcd.txt' errno=34 handler=0
+q1440.text.ucrtbase._wfullpath(p,p,5)	OK	0x00000000	-	NULL '' errno=34 handler=0
+q1440.text.ucrtbase._fullpath(p+3,p,260)	OK	0x00000000	-	p+3 'C:\C:\bcd.txt' errno=77 handler=0
+q1440.text.ucrtbase._fullpath(b,NULL,3)	OK	0x00000000	-	NULL errno=34 handler=0
+q1440.text.ucrtbase._fullpath(b,empty,1)	OK	0x00000000	-	NULL errno=34 handler=0
+q1440.text.ucrtbase.end	INFO	-	-	starts=9
+q1440.text_handler.ucrtbase.ctrl_z.fread_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fread=100(6F) feof=1 ferror=0 ftell=4195 errno=77 handler=0
+q1440.text_handler.ucrtbase.ctrl_z.fread__read	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 _read=100(6F) _tell=4196 _read=100(6B) _tell=4296 fread=100(67) feof=1 ferror=0 ftell=4395 errno=77 handler=0
+q1440.text_handler.ucrtbase.ctrl_z.fread_fflush_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fflush=0 fread=100(6F) feof=1 ferror=0 ftell=4195 fread=100(6B) feof=1 ferror=0 ftell=4295 errno=77 handler=0
+q1440.text_handler.ucrtbase.ctrl_z.fread_fflush__read	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fflush=0 _read=100(6F) _tell=4196 fread=100(6B) feof=1 ferror=0 ftell=4295 errno=77 handler=0
+q1440.text_handler.ucrtbase.ctrl_z.fread_clearerr_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fread=100(6F) feof=0 ferror=0 ftell=4195 errno=77 handler=0
+q1440.text_handler.ucrtbase.ctrl_z.fread_fseek_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fseek=0 fread=100(6F) feof=0 ferror=0 ftell=4196 errno=77 handler=0
+q1440.text_handler.ucrtbase.ctrl_z.fread_fseek40_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fseek=0 fread=100(6F) feof=0 ferror=0 ftell=140 errno=77 handler=0
+q1440.text_handler.ucrtbase.ctrl_z.fread_rewind_fread	OK	0x00000000	-	 fread=34(61) feof=1 ferror=0 ftell=4096 fread=34(61) feof=1 ferror=0 ftell=4096 errno=77 handler=0
+q1440.text_handler.ucrtbase.ctrl_z.fgetc	OK	0x00000000	-	 EOF at character 35 then -1 _read=0(00) _tell=4096 fread=100(6F) feof=1 ferror=0 ftell=4195 errno=77 handler=0
+q1440.text_handler.ucrtbase.ctrl_z._read__read	OK	0x00000000	-	 _read=34(61) _tell=100 _read=100(77) _tell=200 _eof=0 errno=77 handler=0
+q1440.text_handler.ucrtbase.ctrl_z.setvbuf_none.fread_fread	OK	0x00000000	-	 setvbuf=0 fread=34(61) feof=1 ferror=0 ftell=100 fread=100(77) feof=1 ferror=0 ftell=200 _read=100(73) _tell=300 errno=77 handler=0
+q1440.text_handler.ucrtbase.ctrl_z.big_fread	OK	0x00000000	-	 fread(9000)=34 _read=0(00) _tell=5000 fread=0(00) feof=1 ferror=0 ftell=5000 errno=77 handler=0
+q1440.text_handler.ucrtbase.day.asctime	OK	0x00000000	-	Fri Jan  1 03:04:05 1970 errno=77 handler=0
+q1440.text_handler.ucrtbase.day._ctime64	OK	0x00000000	-	Thu Jan  8 12:00:00 1970 errno=77 handler=0
+q1440.text_handler.ucrtbase.day._ctime32	OK	0x00000000	-	Thu Jan  8 12:00:00 1970 errno=77 handler=0
+q1440.text_handler.ucrtbase.day._wasctime	OK	0x00000000	-	Fri Jan  1 03:04:05 1970 errno=77 handler=0
+q1440.text_handler.ucrtbase.day._wctime64	OK	0x00000000	-	Thu Jan  8 12:00:00 1970 errno=77 handler=0
+q1440.text_handler.ucrtbase.day._wctime32	OK	0x00000000	-	Thu Jan  8 12:00:00 1970 errno=77 handler=0
+q1440.text_handler.ucrtbase.day.asctime_s	OK	0x00000000	-	Fri Jan  1 03:04:05 1970 errno=77 handler=0
+q1440.text_handler.ucrtbase.day._ctime64_s	OK	0x00000000	-	Thu Jan  8 12:00:00 1970 errno=77 handler=0
+q1440.text_handler.ucrtbase.day._ctime32_s	OK	0x00000000	-	Thu Jan  8 12:00:00 1970 errno=77 handler=0
+q1440.text_handler.ucrtbase.day._wasctime_s	OK	0x00000000	-	Fri Jan  1 03:04:05 1970 errno=77 handler=0
+q1440.text_handler.ucrtbase.day._wctime64_s	OK	0x00000000	-	Thu Jan  8 12:00:00 1970 errno=77 handler=0
+q1440.text_handler.ucrtbase.atoi(2147483647)	OK	0x00000000	-	2147483647 errno=77 handler=0
+q1440.text_handler.ucrtbase.atol(2147483647)	OK	0x00000000	-	2147483647 errno=77 handler=0
+q1440.text_handler.ucrtbase._atoi64(2147483647)	OK	0x00000000	-	2147483647 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtoi(2147483647)	OK	0x00000000	-	2147483647 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtol(2147483647)	OK	0x00000000	-	2147483647 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtoi64(2147483647)	OK	0x00000000	-	2147483647 errno=77 handler=0
+q1440.text_handler.ucrtbase.atoi(2147483648)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text_handler.ucrtbase.atol(2147483648)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text_handler.ucrtbase._atoi64(2147483648)	OK	0x00000000	-	2147483648 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtoi(2147483648)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text_handler.ucrtbase._wtol(2147483648)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text_handler.ucrtbase._wtoi64(2147483648)	OK	0x00000000	-	2147483648 errno=77 handler=0
+q1440.text_handler.ucrtbase.atoi(99999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text_handler.ucrtbase.atol(99999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text_handler.ucrtbase._atoi64(99999999999)	OK	0x00000000	-	99999999999 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtoi(99999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text_handler.ucrtbase._wtol(99999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text_handler.ucrtbase._wtoi64(99999999999)	OK	0x00000000	-	99999999999 errno=77 handler=0
+q1440.text_handler.ucrtbase.atoi(-2147483648)	OK	0x00000000	-	-2147483648 errno=77 handler=0
+q1440.text_handler.ucrtbase.atol(-2147483648)	OK	0x00000000	-	-2147483648 errno=77 handler=0
+q1440.text_handler.ucrtbase._atoi64(-2147483648)	OK	0x00000000	-	-2147483648 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtoi(-2147483648)	OK	0x00000000	-	-2147483648 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtol(-2147483648)	OK	0x00000000	-	-2147483648 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtoi64(-2147483648)	OK	0x00000000	-	-2147483648 errno=77 handler=0
+q1440.text_handler.ucrtbase.atoi(-2147483649)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text_handler.ucrtbase.atol(-2147483649)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text_handler.ucrtbase._atoi64(-2147483649)	OK	0x00000000	-	-2147483649 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtoi(-2147483649)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text_handler.ucrtbase._wtol(-2147483649)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text_handler.ucrtbase._wtoi64(-2147483649)	OK	0x00000000	-	-2147483649 errno=77 handler=0
+q1440.text_handler.ucrtbase.atoi(-99999999999)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text_handler.ucrtbase.atol(-99999999999)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text_handler.ucrtbase._atoi64(-99999999999)	OK	0x00000000	-	-99999999999 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtoi(-99999999999)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text_handler.ucrtbase._wtol(-99999999999)	OK	0x00000000	-	-2147483648 errno=34 handler=0
+q1440.text_handler.ucrtbase._wtoi64(-99999999999)	OK	0x00000000	-	-99999999999 errno=77 handler=0
+q1440.text_handler.ucrtbase.atoi(99999999999999999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text_handler.ucrtbase.atol(99999999999999999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text_handler.ucrtbase._atoi64(99999999999999999999999)	OK	0x00000000	-	9223372036854775807 errno=34 handler=0
+q1440.text_handler.ucrtbase._wtoi(99999999999999999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text_handler.ucrtbase._wtol(99999999999999999999999)	OK	0x00000000	-	2147483647 errno=34 handler=0
+q1440.text_handler.ucrtbase._wtoi64(99999999999999999999999)	OK	0x00000000	-	9223372036854775807 errno=34 handler=0
+q1440.text_handler.ucrtbase.atoi()	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text_handler.ucrtbase.atol()	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text_handler.ucrtbase._atoi64()	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtoi()	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtol()	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtoi64()	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text_handler.ucrtbase.atoi(x)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text_handler.ucrtbase.atol(x)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text_handler.ucrtbase._atoi64(x)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtoi(x)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtol(x)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtoi64(x)	OK	0x00000000	-	0 errno=77 handler=0
+q1440.text_handler.ucrtbase.atoi(12x)	OK	0x00000000	-	12 errno=77 handler=0
+q1440.text_handler.ucrtbase.atol(12x)	OK	0x00000000	-	12 errno=77 handler=0
+q1440.text_handler.ucrtbase._atoi64(12x)	OK	0x00000000	-	12 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtoi(12x)	OK	0x00000000	-	12 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtol(12x)	OK	0x00000000	-	12 errno=77 handler=0
+q1440.text_handler.ucrtbase._wtoi64(12x)	OK	0x00000000	-	12 errno=77 handler=0
+q1440.text_handler.ucrtbase.atoi(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.text_handler.ucrtbase.atol(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.text_handler.ucrtbase._atoi64(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.text_handler.ucrtbase._wtoi(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.text_handler.ucrtbase._wtol(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.text_handler.ucrtbase._wtoi64(NULL)	OK	0x00000000	-	0 errno=22 handler=1
+q1440.text_handler.ucrtbase._umask(100h)	OK	0x00000000	-	0 then 100 then 0 errno=77 handler=0
+q1440.text_handler.ucrtbase._umask(-1)	OK	0x00000000	-	0 then 180 errno=77 handler=0
+q1440.text_handler.ucrtbase._umask(81h)	OK	0x00000000	-	0 then 80 errno=77 handler=0
+q1440.text_handler.ucrtbase._umask_s(-1)	OK	0x00000000	-	22 old 0 then 0 errno=22 handler=1
+q1440.text_handler.ucrtbase._umask_s(0,NULL)	OK	0x00000000	-	22 errno=22 handler=1
+q1440.text_handler.ucrtbase._fullpath(p,p,260)	OK	0x00000000	-	p 'C:\bcd.txt' errno=77 handler=0
+q1440.text_handler.ucrtbase._wfullpath(p,p,260)	OK	0x00000000	-	p 'D:\a\Titania\Titania\D:\a\Titania\Ti' errno=77 handler=0
+q1440.text_handler.ucrtbase._fullpath(p,p,5)	OK	0x00000000	-	NULL 'C:\a\..\bcd.txt' errno=34 handler=0
+q1440.text_handler.ucrtbase._wfullpath(p,p,5)	OK	0x00000000	-	NULL '' errno=34 handler=0
+q1440.text_handler.ucrtbase._fullpath(p+3,p,260)	OK	0x00000000	-	p+3 'C:\C:\bcd.txt' errno=77 handler=0
+q1440.text_handler.ucrtbase._fullpath(b,NULL,3)	OK	0x00000000	-	NULL errno=34 handler=0
+q1440.text_handler.ucrtbase._fullpath(b,empty,1)	OK	0x00000000	-	NULL errno=34 handler=0
+q1440.text_handler.ucrtbase.end	INFO	-	-	starts=1
+q1440.lock.ucrtbase.fscanf_s("%h[a-z]",size_0)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fscanf_s("%h[a-z]",size_20)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fscanf_s("%h[a-z]",size_-1)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fscanf_s("%h[a-z]",size_2)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fscanf_s("%[a-z]",size_0)	OK	0x00000000	-	 0 [5555555555555555] ftell=0 errno=12 handler=0
+q1440.lock.ucrtbase.fscanf_s("%[a-z]",size_20)	OK	0x00000000	-	 1 [6162636465660055] ftell=6 errno=77 handler=0
+q1440.lock.ucrtbase.fscanf_s("%[a-z]",size_-1)	OK	0x00000000	-	 1 [6162636465660055] ftell=6 errno=77 handler=0
+q1440.lock.ucrtbase.fscanf_s("%[a-z]",size_2)	OK	0x00000000	-	 0 [0055555555555555] ftell=2 errno=12 handler=0
+q1440.lock.ucrtbase.fscanf_s("%s",size_0)	OK	0x00000000	-	 0 [5555555555555555] ftell=0 errno=12 handler=0
+q1440.lock.ucrtbase.fscanf_s("%s",size_20)	OK	0x00000000	-	 1 [6162636465660055] ftell=6 errno=77 handler=0
+q1440.lock.ucrtbase.fscanf_s("%s",size_-1)	OK	0x00000000	-	 1 [6162636465660055] ftell=6 errno=77 handler=0
+q1440.lock.ucrtbase.fscanf_s("%s",size_2)	OK	0x00000000	-	 0 [0055555555555555] ftell=2 errno=12 handler=0
+q1440.lock.ucrtbase.fscanf_s("%5h[a-z]",size_0)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fscanf_s("%5h[a-z]",size_20)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fscanf_s("%5h[a-z]",size_-1)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fscanf_s("%5h[a-z]",size_2)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fscanf_s("%y",size_0)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fscanf_s("%y",size_20)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fscanf_s("%y",size_-1)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fscanf_s("%y",size_2)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fscanf_s("%h[",size_0)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fscanf_s("%h[",size_20)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fscanf_s("%h[",size_-1)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fscanf_s("%h[",size_2)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 [5555555555555555] ftell=1 errno=22 handler=1
+q1440.lock.ucrtbase.fputs(NULL,s)	OK	0x00000000	-	 in the handler another thread fgetc gives 97; -1 errno=22 handler=1
+q1440.lock.ucrtbase.fseek(s,0,7)	OK	0x00000000	-	 in the handler another thread fgetc gives 97; -1 errno=22 handler=1
+q1440.lock.ucrtbase.fread_s(short)	OK	0x00000000	-	 in the handler another thread WAITS for the stream; 0 errno=34 handler=1
+q1440.lock.ucrtbase.fgets(s,-1)	OK	0x00000000	-	 in the handler another thread fgetc gives 97; NULL errno=22 handler=1
+q1440.lock.ucrtbase.setvbuf(s,7)	OK	0x00000000	-	 in the handler another thread fgetc gives 97; -1 errno=22 handler=1
+q1440.lock.ucrtbase.end	INFO	-	-	starts=1
+q1440.lock.msvcrt.fscanf_s("%h[a-z]",size_0)	OK	0x00000000	-	 0 [0055555555555555] ftell=1 errno=12 handler=0
+q1440.lock.msvcrt.fscanf_s("%h[a-z]",size_20)	OK	0x00000000	-	 1 [6162636465660055] ftell=6 errno=77 handler=0
+q1440.lock.msvcrt.fscanf_s("%h[a-z]",size_-1)	OK	0x00000000	-	 1 [6162636465660055] ftell=6 errno=77 handler=0
+q1440.lock.msvcrt.fscanf_s("%h[a-z]",size_2)	OK	0x00000000	-	 0 [0055555555555555] ftell=2 errno=12 handler=0
+q1440.lock.msvcrt.fscanf_s("%[a-z]",size_0)	OK	0x00000000	-	 0 [0055555555555555] ftell=1 errno=12 handler=0
+q1440.lock.msvcrt.fscanf_s("%[a-z]",size_20)	OK	0x00000000	-	 1 [6162636465660055] ftell=6 errno=77 handler=0
+q1440.lock.msvcrt.fscanf_s("%[a-z]",size_-1)	OK	0x00000000	-	 1 [6162636465660055] ftell=6 errno=77 handler=0
+q1440.lock.msvcrt.fscanf_s("%[a-z]",size_2)	OK	0x00000000	-	 0 [0055555555555555] ftell=2 errno=12 handler=0
+q1440.lock.msvcrt.fscanf_s("%s",size_0)	OK	0x00000000	-	 0 [0055555555555555] ftell=1 errno=12 handler=0
+q1440.lock.msvcrt.fscanf_s("%s",size_20)	OK	0x00000000	-	 1 [6162636465660055] ftell=6 errno=77 handler=0
+q1440.lock.msvcrt.fscanf_s("%s",size_-1)	OK	0x00000000	-	 1 [6162636465660055] ftell=6 errno=77 handler=0
+q1440.lock.msvcrt.fscanf_s("%s",size_2)	OK	0x00000000	-	 0 [0055555555555555] ftell=2 errno=12 handler=0
+q1440.lock.msvcrt.fscanf_s("%5h[a-z]",size_0)	OK	0x00000000	-	 0 [0055555555555555] ftell=1 errno=12 handler=0
+q1440.lock.msvcrt.fscanf_s("%5h[a-z]",size_20)	OK	0x00000000	-	 1 [6162636465005555] ftell=5 errno=77 handler=0
+q1440.lock.msvcrt.fscanf_s("%5h[a-z]",size_-1)	OK	0x00000000	-	 1 [6162636465005555] ftell=5 errno=77 handler=0
+q1440.lock.msvcrt.fscanf_s("%5h[a-z]",size_2)	OK	0x00000000	-	 0 [0055555555555555] ftell=2 errno=12 handler=0
+q1440.lock.msvcrt.fscanf_s("%y",size_0)	OK	0x00000000	-	 0 [5555555555555555] ftell=0 errno=22 handler=0
+q1440.lock.msvcrt.fscanf_s("%y",size_20)	OK	0x00000000	-	 0 [5555555555555555] ftell=0 errno=22 handler=0
+q1440.lock.msvcrt.fscanf_s("%y",size_-1)	OK	0x00000000	-	 0 [5555555555555555] ftell=0 errno=22 handler=0
+q1440.lock.msvcrt.fscanf_s("%y",size_2)	OK	0x00000000	-	 0 [5555555555555555] ftell=0 errno=22 handler=0
+q1440.lock.msvcrt.fscanf_s("%h[",size_0)	OK	0x00000000	-	 0 [0055555555555555] ftell=1 errno=12 handler=0
+q1440.lock.msvcrt.fscanf_s("%h[",size_20)	OK	0x00000000	-	 1 [6162636465662067] ftell=10 errno=77 handler=0
+q1440.lock.msvcrt.fscanf_s("%h[",size_-1)	OK	0x00000000	-	 1 [6162636465662067] ftell=10 errno=77 handler=0
+q1440.lock.msvcrt.fscanf_s("%h[",size_2)	OK	0x00000000	-	 0 [0055555555555555] ftell=2 errno=12 handler=0
+q1440.lock.msvcrt.fputs(NULL,s)	OK	0x00000000	-	 -1 errno=22 handler=0
+q1440.lock.msvcrt.fseek(s,0,7)	OK	0x00000000	-	 -1 errno=22 handler=0
+q1440.lock.msvcrt.fgets(s,-1)	OK	0x00000000	-	 NULL errno=22 handler=0
+q1440.lock.msvcrt.setvbuf(s,7)	OK	0x00000000	-	 -1 errno=22 handler=0
+q1440.lock.msvcrt.end	INFO	-	-	starts=1

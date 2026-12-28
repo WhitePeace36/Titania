@@ -1,0 +1,149 @@
+#oracle v2 suite=q1440life ptr=4 groups=7
+q1440.self.plain	OK	0x00000000	-	load=yes/0 function=42 b loaded=0 | FreeLibrary 1=1: a=gone b=gone; the file can be deleted=1
+q1440.self.imports_from_itself	OK	0x00000000	-	load=yes/0 function=42 b loaded=0 | FreeLibrary 1=1: a=gone b=gone; the file can be deleted=1
+q1440.self.a_and_b_import_from_each_other	OK	0x00000000	-	load=yes/0 function=42 b loaded=1 | FreeLibrary 1=1: a=gone b=gone; the file can be deleted=1
+q1440.self.imports_from_itself.loaded_twice	OK	0x00000000	-	load=yes/0 the same=1 function=42 b loaded=0 | FreeLibrary 1=1: a=loaded b=gone | FreeLibrary 2=1: a=gone b=gone; the file can be deleted=1
+q1440.self.imports_from_itself.LOAD_LIBRARY_AS_DATAFILE_first	OK	0x00000000	-	load=yes/0 function=42 b loaded=0 | FreeLibrary 1=1: a=gone b=gone; the file can be deleted=1
+q1440.self.a_imports_b_only	OK	0x00000000	-	load=yes/0 function=42 b loaded=1 | FreeLibrary 1=1: a=gone b=gone; the file can be deleted=1
+q1440.self.end	INFO	-	-	starts=7
+q1440.ended.terminated_in_GetMessage	OK	0x00000000	-	TerminateThread=1 at once: IsWindow=1 | after the wait: IsWindow=0 child=0 PostMessage=no/1400 PostThreadMessage=no/1444 SendMessageTimeout=no/1400(0) GetWindowThreadProcessId=no/1400 FindWindow=no/kept IsWindowVisible=no/1400 SetWindowPos=no/1400 | 300 ms later: IsWindow=0 child=0 PostMessage=no/1400 PostThreadMessage=no/1444 SendMessageTimeout=no/1400(0) GetWindowThreadProcessId=no/1400 FindWindow=no/kept IsWindowVisible=no/1400 SetWindowPos=no/1400 DestroyWindow=no/1400 WM_NCDESTROY seen=0 UnregisterClass=yes
+q1440.ended.returned	OK	0x00000000	-	 at once: IsWindow=1 | after the wait: IsWindow=0 child=0 PostMessage=no/1400 PostThreadMessage=no/1444 SendMessageTimeout=no/1400(0) GetWindowThreadProcessId=no/1400 FindWindow=no/kept IsWindowVisible=no/1400 SetWindowPos=no/1400 | 300 ms later: IsWindow=0 child=0 PostMessage=no/1400 PostThreadMessage=no/1444 SendMessageTimeout=no/1400(0) GetWindowThreadProcessId=no/1400 FindWindow=no/kept IsWindowVisible=no/1400 SetWindowPos=no/1400 DestroyWindow=no/1400 WM_NCDESTROY seen=0 UnregisterClass=yes
+q1440.ended.ExitThread	OK	0x00000000	-	 at once: IsWindow=1 | after the wait: IsWindow=0 child=0 PostMessage=no/1400 PostThreadMessage=no/1444 SendMessageTimeout=no/1400(0) GetWindowThreadProcessId=no/1400 FindWindow=no/kept IsWindowVisible=no/1400 SetWindowPos=no/1400 | 300 ms later: IsWindow=0 child=0 PostMessage=no/1400 PostThreadMessage=no/1444 SendMessageTimeout=no/1400(0) GetWindowThreadProcessId=no/1400 FindWindow=no/kept IsWindowVisible=no/1400 SetWindowPos=no/1400 DestroyWindow=no/1400 WM_NCDESTROY seen=0 UnregisterClass=yes
+q1440.ended.terminated_in_Sleep	OK	0x00000000	-	TerminateThread=1 at once: IsWindow=1 | after the wait: IsWindow=0 child=0 PostMessage=no/1400 PostThreadMessage=no/1444 SendMessageTimeout=no/1400(0) GetWindowThreadProcessId=no/1400 FindWindow=no/kept IsWindowVisible=no/1400 SetWindowPos=no/1400 | 300 ms later: IsWindow=0 child=0 PostMessage=no/1400 PostThreadMessage=no/1444 SendMessageTimeout=no/1400(0) GetWindowThreadProcessId=no/1400 FindWindow=no/kept IsWindowVisible=no/1400 SetWindowPos=no/1400 DestroyWindow=no/1400 WM_NCDESTROY seen=0 UnregisterClass=yes
+q1440.ended.terminated_while_it_computes	OK	0x00000000	-	TerminateThread=1 at once: IsWindow=1 | after the wait: IsWindow=0 child=0 PostMessage=no/1400 PostThreadMessage=no/1444 SendMessageTimeout=no/1400(0) GetWindowThreadProcessId=no/1400 FindWindow=no/kept IsWindowVisible=no/1400 SetWindowPos=no/1400 | 300 ms later: IsWindow=0 child=0 PostMessage=no/1400 PostThreadMessage=no/1444 SendMessageTimeout=no/1400(0) GetWindowThreadProcessId=no/1400 FindWindow=no/kept IsWindowVisible=no/1400 SetWindowPos=no/1400 DestroyWindow=no/1400 WM_NCDESTROY seen=0 UnregisterClass=yes
+q1440.ended.end	INFO	-	-	starts=6
+q1440.listen.RpcServerListen_thread_terminated	OK	0x00000000	-	protocol=0 | is listening=0 a second listen=1713 stop=0 | listen again=1713 is listening=1715 stop=0 wait ended/1713 | listen again=1713 is listening=1715 stop=0 wait ended/1713
+q1440.listen.RpcMgmtWaitServerListen_thread_terminated	OK	0x00000000	-	protocol=0 listen without waiting=0 | is listening=0 a second listen=1713 stop=0 | listen again=1713 is listening=1715 stop=0 wait ended/1713 | listen again=1713 is listening=1715 stop=0 wait ended/1713
+q1440.listen.nobody_terminated	OK	0x00000000	-	protocol=0 | is listening=0 a second listen=1713 stop=0 thread ended=1 returns 0 | listen again=0 is listening=0 stop=0 wait ended/0 | listen again=0 is listening=0 stop=0 wait ended/0
+q1440.listen.AtlWaitWithMessageLoop.WM_QUIT	TIMEOUT	-	-	-
+q1440.listen.end	INFO	-	-	starts=5
+q1440.names.SERVICE_WIN32.part_0	OK	259	kept	ALG Apache AppHostSvc AppIDSvc Appinfo AppMgmt AppReadiness AppVClient AppXSvc aspnet_state AudioEndpointBuilder Audiosrv AxInstSV BDESVC BFE BITS BluetoothUserService_* BrokerInfrastructure BTAGService BthAvctpSvc bthserv camsvc CaptureService_* cbdhsvc_* CDPSvc CertPropSvc ClipSVC CloudBackupRestoreSvc_* COMSysApp ConsentUxUserSvc_* CoreMessagingRegistrar CredentialEnrollmentManagerUserSvc_* CryptSvc CscService DcomLaunch dcsvc defragsvc DeviceAssociationBrokerSvc_* DeviceAssociationService DeviceInstall DevicePickerUserSvc_* DevicesFlowUserSvc_* DevQueryBroker Dhcp DiagTrack DispBrokerDesktopSvc DisplayEnhancementService DmEnrollmentSvc dmwappushservice Dnscache docker DoSvc dot3svc DPS DsmSvc DsSvc EapHost edgeupdate edgeupdatem EFS embeddedmode EntAppSvc EventLog EventSystem FabricHostSvc fdPHost FDResPub FontCache FontCache3.0.0.0 FrameServer FrameServerMonitor GameInputSvc GoogleChromeElevationService GoogleUpdaterInternalService159.0.8140.0 GoogleUpdaterService159.0.8140.0 gpsvc GraphicsPerfSvc HgClientService hidserv hns hpatchmon HvHost IKEEXT InstallService InventorySvc iphlpsvc KeyIso KPSSVC KtmRm LanmanServer LanmanWorkstation lfsvc LicenseManager lltdsvc lmhosts LocalKdc LSM LxpSvc MapsBroker McpManagementService MDCoreSvc MicrosoftEdgeElevationService MongoDB MozillaMaintenance mpssvc MSDTC MSiSCSI msiserver MSMQ NaturalAuthentication NcaSvc NcbService Netlogon Netman NetMsmqActivator NetPipeActivator netprofm NetSetupSvc NetTcpActivator NetTcpPortSharing NgcCtnrSvc NgcSvc nginx NlaSvc NPSMSvc_* nsi nvagent P9RdrService_* PcaSvc PerfHost pla PlugPlay PolicyAgent postgresql-x64-17 Power PrintDeviceConfigurationService PrintNotify PrintScanBrokerService PrintWorkflowUserSvc_* ProfSvc PushToInstall QWAVE RasAuto RasMan RdAgent refsdedupsvc RemoteAccess RemoteRegistry RmSvc RpcEptMapper RpcLocator RpcSs RSoPProv sacsvr SamSs SCardSvr ScDeviceEnum Schedule SCPolicySvc seclogon SecurityHealthService SEMgrSvc SENS Sense SensorDataService SensorService SensrSvc SessionEnv SharedAccess ShellHWDetection shpamsvc smphost SNMPTrap Spooler sppsvc SQLWriter SSDPSRV ssh-agent sshd SstpSvc StateRepository StiSvc StorSvc svsvc swprv SysMain SystemEventsBroker tapisrv TermService TextInputManagementService Themes TieringEngineService TimeBrokerSvc TokenBroker TrkWks TrustedInstaller tzautoupdate UALSVC UdkUserSvc_* UevAgentService UmRdpService upnphost UserManager UsoSvc VaultSvc vds vmcompute vmicguestinterface vmicheartbeat vmickvpexchange vmicrdv vmicshutdown vmictimesync vmicvmsession vmicvss vmms VSInstallerElevationService VSS VSStandardCollectorService150 W32Time w3logsvc W3SVC WaaSMedicSvc WalletService WarpJITSvc WAS WbioSrvc Wcmsvc wcncsvc WdiServiceHost WdiSystemHost WdNisSvc Wecsvc WEPHOSTSVC wercplsupport WerSvc WFDSConMgrSvc WiaRpc WinDefend WindowsAzureGuestAgent WinHttpAutoProxySvc Winmgmt WinRM wisvc WlanSvc wlidsvc WManSvc wmiApSrv WMPNetworkSvc workfolderssvc WPDBusEnum WpnService WpnUserService_* WSAIFabricSvc WSearch WSLService wuauserv XblAuthManager ZTHELPER 
+q1440.names.SERVICE_WIN32.part_1	OK	259	kept	-
+q1440.names.SERVICE_WIN32.part_2	OK	259	kept	-
+q1440.names.SERVICE_WIN32.part_3	OK	259	kept	-
+q1440.names.SERVICE_WIN32.part_4	OK	259	kept	-
+q1440.names.SERVICE_WIN32.part_5	OK	259	kept	-
+q1440.names.SERVICE_DRIVER.part_0	OK	424	kept	1394ohci 3ware ACPI AcpiAudioCompositorInbox AcpiDev acpiex acpipagr AcpiPmi acpitime Acx01000 ADP80XX AFD afunix ahcache amdgpio2 amdi2c AmdK8 AmdPPM amdsata amdsbs amdwps amdxata AppID AppleSSD applockerfltr AppvStrm AppvVemgr AppvVfs arcsas AsyncMac atapi AziHSMDevice b06bdrv bam BasicDisplay BasicRender bcmfn2 Beep bfadfcoei bfadi bfs bindflt bowser BthA2dp BthEnum BthHFEnum BthLEEnum BthMini BTHPORT BTHUSB bttflt buttonconverter bxfcoe bxois CAD CDD cdfs cdrom cht4iscsi cht4vbd CimFS CldFlt CLFS CmBatt CNG cnghwassist CompositeBus condrv CSC dam devmap Dfsc disk DisplayMux dmvsc drmkaud DTrace DXGKrnl ebdrv ebdrv0 EhStorClass EhStorTcgDrv elxfcoe elxstor ErrDev ExecutionContext exfat fastfat fcvsc fdc FileCrypt FileInfo Filetrace flpydisk FltMgr FsDepends fse fvevol gencounter genericusbfn GenPass GPIOClx0101 HdAudAddService HDAudBus HidBatt hidinterrupt HidSpiCx HidUsb hnswfpdriver HpSAMD HTTP hvcrash hvservice hvsocketcontrol HwNClx0101 hwpolicy hyperkbd HyperVideo I3CHost i8042prt iagpio iai2c iaLPSS2i_GPIO2 iaLPSS2i_GPIO2_BXT_P iaLPSS2i_GPIO2_CNL iaLPSS2i_GPIO2_GLK iaLPSS2i_I2C iaLPSS2i_I2C_BXT_P iaLPSS2i_I2C_CNL iaLPSS2i_I2C_GLK iaLPSSi_GPIO iaLPSSi_I2C iaStorAVC iaStorV ibbus IndirectKmd intelide intelpep intelpmax IntelPMT intelppm iorate IpFilterDriver IPMIDRV IPNAT IPT isapnp iScsiPrt ItSas35i kbdclass kbdhid kdnic kdnic_legacy KernelFSFormatter KSecDD KSecPkg KslD ksthunk KtlLogger l1vhlwf l2bridge LeasLayr lltdio LSI_SAS LSI_SAS2i LSI_SAS3i luafv lunparser lxss Mana mana_bus mausbhost mausbip megasas2i megasas35i megasr Microsoft_Bluetooth_AvrcpTransport mlx4_bus MMCSS Modem monitor mouclass mouhid mountmgr mpi3drvi mpsdrv MQAC mrxsmb mrxsmb20 MsBridge Msfs msgpiowin32 mshidkmdf mshidumdf msisadrv MSKSSRV MsLbfoProvider MsLldp MSPCLOCK MSPQM MsQuic MsQuicPrev MsRPC MsSecCore MsSecFlt MsSecWfp mssmbios MSTEE MTConfig Mup mvumis NativeWifiP ndfltr NDIS NdisCap NdisImPlatform NdisTapi Ndisuio NdisVirtualBus NdisWan ndiswanlegacy NDKPerf NDKPing ndproxy NetAdapterCx NetBIOS NetBT netvsc Npfs npsvctrig nsiproxy Ntfs Null nvdimm nvmedisk nvraid nvstor P9Rdr Parport partmgr passthruparser pci pciide pcip pcmcia pcw pdc PEAUTH percsas2i percsas3i PktMon PktMonApi pmem PNPMEM portcfg PptpMiniport PrjFlt PRM Processor Psched pvhdparser pvscsi qebdrv qefcoe qeois ql2300i ql40xx2i qlfcoei QWAVEdrv Ramdisk ramparser RasAcd RasAgileVpn RasGre Rasl2tp RasPppoe RasSstp rdbss rdpbus RDPDR ReFS ReFSv1 RFCOMM rhproxy rspndr s3cap sacdrv sbp2port scfilter scmbus sdbus SdcaHidInbox SdcaMfdInbox sdstor SerCx SerCx2 Serenum Serial sermouse sfloppy SiSRaid2 SiSRaid4 SmartSAMD smbdirect spaceparser spaceport SpbCx srv2 srvnet stexstor storahci storflt stornvme stornvmeofi storqosflt storufs storvsc storvsp swenum Tcpip Tcpip6 tcpipreg tdx terminpt ThermalFilter TPM TsUsbFlt TsUsbGD tsusbhub tunnel UASPStor UcmCx0101 UcmTcpciCx0101 UcmUcsiAcpiClient UcmUcsiCx0101 Ucx01000 UdeCx udfs UEFI UevAgentDriver Ufx01000 UfxChipidea ufxsynopsys uiomap umbus UmPass UnionFS UrsChipidea UrsCx01000 UrsSynopsys usb-platformdetection Usb4DeviceRouter Usb4HostRouter usbaudio usbaudio2 usbccgp usbehci usbhub USBHUB3 usbohci usbprint usbser USBSTOR usbuhci USBXHCI vdrvroot VerifierExt VfpExt vhdmp vhdparser vhf Vid VirtualRender vmbus VMBusHID vmbusproxy vmbusr vmgid vmsmp VMSNPXY VMSP VmsProxy VMSVSF VMSVSP volmgr volmgrx volsnap volume vpci vpcivsp vsmraid VSTXRAID vwifibus vwififlt WacomPen wanarp wanarpv6 wcifs WdAiNisDrv WdBoot Wdf01000 WdFilter wdiwifi WdmCompanionFilter WdNisDrv WFPLWFS Wificx WIMMount WinAccelCx0101 WindowsTrustedRT WindowsTrustedRTProxy wini3ctarget WinMad WinNat WINUSB WinVerbs WmiAcpi Wof WpdUpFltr ws2ifsl WudfPf WUDFRd WUDFWpdFs ZTDNS 
+q1440.names.SERVICE_DRIVER.part_1	OK	424	kept	-
+q1440.names.SERVICE_DRIVER.part_2	OK	424	kept	-
+q1440.names.SERVICE_DRIVER.part_3	OK	424	kept	-
+q1440.names.SERVICE_DRIVER.part_4	OK	424	kept	-
+q1440.names.SERVICE_DRIVER.part_5	OK	424	kept	-
+q1440.names.end	INFO	-	-	starts=1
+q1440.text.PathFindSuffixArrayW.0	OK	0x00000000	-	[C:\a\file.txt] in [.doc] [.txt] [t] path+9
+q1440.text.PathFindSuffixArrayW.1	OK	0x00000000	-	[C:\a\file.TXT] in [.txt] [.TXT] [NULL] path+9
+q1440.text.PathFindSuffixArrayW.2	OK	0x00000000	-	[file.txt] in [] [.txt] path+8
+q1440.text.PathFindSuffixArrayW.3	OK	0x00000000	-	[file.txt] in [NULL] [e.txt] [NULL] path+3
+q1440.text.PathFindSuffixArrayW.4	OK	0x00000000	-	[.txt] in [.txt] path+0
+q1440.text.PathFindSuffixArrayW.5	OK	0x00000000	-	[a.txt] in [xa.txt] [a.txt] path+0
+q1440.text.PathFindSuffixArrayW.6	OK	0x00000000	-	[a.b.txt] in [.b] [.b.txt] [.txt] path+1
+q1440.text.PathFindSuffixArrayW.7	OK	0x00000000	-	[a.txt] in [\a.txt] [txt] path+2
+q1440.text.PathFindSuffixArrayW.8	OK	0x00000000	-	[a.txt] in NULL
+q1440.text.PathFindSuffixArrayW.9	OK	0x00000000	-	[] in [] path+0
+q1440.text.PathFindSuffixArrayA.0	OK	0x00000000	-	[C:\a\file.txt] in [.doc] [.txt] [t] path+9
+q1440.text.PathFindSuffixArrayA.1	OK	0x00000000	-	[C:\a\file.TXT] in [.txt] [.TXT] [NULL] path+9
+q1440.text.PathFindSuffixArrayA.2	OK	0x00000000	-	[file.txt] in [] [.txt] path+8
+q1440.text.PathFindSuffixArrayA.3	OK	0x00000000	-	[file.txt] in [NULL] [e.txt] [NULL] path+3
+q1440.text.PathFindSuffixArrayA.4	OK	0x00000000	-	[.txt] in [.txt] path+0
+q1440.text.PathFindSuffixArrayA.5	OK	0x00000000	-	[a.txt] in [xa.txt] [a.txt] path+0
+q1440.text.PathFindSuffixArrayA.6	OK	0x00000000	-	[a.b.txt] in [.b] [.b.txt] [.txt] path+1
+q1440.text.PathFindSuffixArrayA.7	OK	0x00000000	-	[a.txt] in [\a.txt] [txt] path+2
+q1440.text.PathFindSuffixArrayA.8	OK	0x00000000	-	[a.txt] in NULL
+q1440.text.PathFindSuffixArrayA.9	OK	0x00000000	-	[] in [] path+0
+q1440.text.PathCompactPathExA.cp932	OK	0x00000000	-	ACP=1252 1=1: 2=1:2E 3=1:2E2E 4=1:2E2E2E 5=1:2E2E2E5C 6=1:2E2E2E5C2E 7=1:2E2E2E5C2E2E 8=1:2E2E2E5C2E2E2E 9=1:2E2E2E5C662E2E2E 10=1:2E2E2E5C662E747874 11=1:952E2E2E5C662E747874 12=1:955C2E2E2E5C662E747874 13=1:955C952E2E2E5C662E747874 14=1:955C955C2E2E2E5C662E747874 15=1:955C955C952E2E2E5C662E747874 16=1:955C955C955C2E2E2E5C662E747874 17=1:955C955C955C952E2E2E5C662E747874
+q1440.text.LHashValOfNameSys.0419_three_letters.SYS_WIN16	OK	0x00306787	-	-
+q1440.text.LHashValOfNameSys.0419_three_letters.SYS_WIN32	OK	0x00306787	-	-
+q1440.text.LHashValOfNameSys.0419_three_letters.SYS_WIN64	OK	0x00306787	-	-
+q1440.text.LHashValOfNameSys.0419_two_letters.SYS_WIN16	OK	0x00305C2F	-	-
+q1440.text.LHashValOfNameSys.0419_two_letters.SYS_WIN32	OK	0x00305C2F	-	-
+q1440.text.LHashValOfNameSys.0419_two_letters.SYS_WIN64	OK	0x00305C2F	-	-
+q1440.text.LHashValOfNameSys.0419_three_capitals.SYS_WIN16	OK	0x00306787	-	-
+q1440.text.LHashValOfNameSys.0419_three_capitals.SYS_WIN32	OK	0x00306787	-	-
+q1440.text.LHashValOfNameSys.0419_three_capitals.SYS_WIN64	OK	0x00306787	-	-
+q1440.text.LHashValOfNameSys.0419_ya_yo.SYS_WIN16	OK	0x00305C2F	-	-
+q1440.text.LHashValOfNameSys.0419_ya_yo.SYS_WIN32	OK	0x00305C2F	-	-
+q1440.text.LHashValOfNameSys.0419_ya_yo.SYS_WIN64	OK	0x00305C2F	-	-
+q1440.text.LHashValOfNameSys.0409_abc.SYS_WIN16	OK	0x001072AC	-	-
+q1440.text.LHashValOfNameSys.0409_abc.SYS_WIN32	OK	0x001072AC	-	-
+q1440.text.LHashValOfNameSys.0409_abc.SYS_WIN64	OK	0x001072AC	-	-
+q1440.text.LHashValOfNameSys.0411_two_signs.SYS_WIN16	OK	0x00405C2F	-	-
+q1440.text.LHashValOfNameSys.0411_two_signs.SYS_WIN32	OK	0x00405C2F	-	-
+q1440.text.LHashValOfNameSys.0411_two_signs.SYS_WIN64	OK	0x00405C2F	-	-
+q1440.text.LHashValOfNameSys.0408_alpha_beta.SYS_WIN16	OK	0x00805CF4	-	-
+q1440.text.LHashValOfNameSys.0408_alpha_beta.SYS_WIN32	OK	0x00805CF4	-	-
+q1440.text.LHashValOfNameSys.0408_alpha_beta.SYS_WIN64	OK	0x00805CF4	-	-
+q1440.text.GetCharacterPlacementA.nGlyphs_0	OK	0	87	width=0 height=0 nGlyphs=0 nMaxFit=77 dx=-7,-7,-7,-7 glyphs kept out kept
+q1440.text.GetCharacterPlacementA.nGlyphs_0_lpOutString	OK	0	87	width=0 height=0 nGlyphs=0 nMaxFit=77 dx=-7,-7,-7,-7 glyphs kept out kept
+q1440.text.GetCharacterPlacementA.nGlyphs_0_lpDx	OK	0	87	width=0 height=0 nGlyphs=0 nMaxFit=77 dx=-7,-7,-7,-7 glyphs kept out kept
+q1440.text.GetCharacterPlacementA.nGlyphs_2_lpDx	OK	1179666	0	width=18 height=18 nGlyphs=2 nMaxFit=2 dx=9,9,-7,-7 glyphs kept out kept
+q1440.text.GetCharacterPlacementA.nGlyphs_3_all	OK	1179674	0	width=26 height=18 nGlyphs=3 nMaxFit=3 dx=9,9,8,-7 glyphs written out written
+q1440.text.GetCharacterPlacementA.no_results	OK	1179674	0	width=26 height=18 nGlyphs=0 nMaxFit=77 dx=-7,-7,-7,-7 glyphs kept out kept
+q1440.text.GetCharacterPlacementA.nGlyphs_0_lpGlyphs	OK	0	87	width=0 height=0 nGlyphs=0 nMaxFit=77 dx=-7,-7,-7,-7 glyphs kept out kept
+q1440.text.GetCharacterPlacementW.nGlyphs_0	OK	0	0	width=0 height=0 nGlyphs=0 nMaxFit=77 dx=-7,-7,-7,-7 glyphs kept out kept
+q1440.text.GetCharacterPlacementW.nGlyphs_0_lpOutString	OK	0	0	width=0 height=0 nGlyphs=0 nMaxFit=77 dx=-7,-7,-7,-7 glyphs kept out kept
+q1440.text.GetCharacterPlacementW.nGlyphs_0_lpDx	OK	0	0	width=0 height=0 nGlyphs=0 nMaxFit=77 dx=-7,-7,-7,-7 glyphs kept out kept
+q1440.text.GetCharacterPlacementW.nGlyphs_2_lpDx	OK	1179666	0	width=18 height=18 nGlyphs=2 nMaxFit=2 dx=9,9,-7,-7 glyphs kept out kept
+q1440.text.GetCharacterPlacementW.nGlyphs_3_all	OK	1179674	0	width=26 height=18 nGlyphs=3 nMaxFit=3 dx=9,9,8,-7 glyphs written out written
+q1440.text.GetCharacterPlacementW.no_results	OK	1179674	0	width=26 height=18 nGlyphs=0 nMaxFit=77 dx=-7,-7,-7,-7 glyphs kept out kept
+q1440.text.GetCharacterPlacementW.nGlyphs_0_lpGlyphs	OK	0	0	width=0 height=0 nGlyphs=0 nMaxFit=77 dx=-7,-7,-7,-7 glyphs kept out kept
+q1440.text.AddAce.list_NULL_length_0	OK	1	kept	count=1
+q1440.text.AddAce.list_NULL_length_20	EXC:C0000005	-	-	count=1
+q1440.text.AddAce.list_1000h_length_20	EXC:C0000005	-	-	count=1
+q1440.text.AddAce.good	OK	1	kept	count=2
+q1440.text.AddAce.list_1000h_ACL_full	EXC:C0000005	-	-	count=1
+q1440.text.end	INFO	-	-	starts=1
+q1440.inf.SetupVerifyInfFileW.good.cbSize_full	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.good.cbSize_V1	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.good.cbSize_0	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.good.info_NULL	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.good.platform_info	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.good.platform_info_V3	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.CHICAGO.cbSize_full	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.CHICAGO.cbSize_V1	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.CHICAGO.cbSize_0	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.CHICAGO.info_NULL	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.CHICAGO.platform_info	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.CHICAGO.platform_info_V3	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.no_Version.cbSize_full	OK	0	3758096640	error=E0000100 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.no_Version.cbSize_V1	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.no_Version.cbSize_0	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.no_Version.info_NULL	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.no_Version.platform_info	OK	0	3758096640	error=E0000100 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.no_Version.platform_info_V3	OK	0	3758096640	error=E0000100 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.system_disk.inf.cbSize_full	OK	1	0	error=00000000 catalog=set signer=Microsoft Windows version=set sizeof=1568
+q1440.inf.SetupVerifyInfFileW.system_disk.inf.cbSize_V1	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.system_disk.inf.cbSize_0	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.system_disk.inf.info_NULL	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.system_disk.inf.platform_info	OK	1	0	error=00000000 catalog=set signer=Microsoft Windows version=set sizeof=1568
+q1440.inf.SetupVerifyInfFileW.system_disk.inf.platform_info_V3	OK	1	0	error=00000000 catalog=set signer=Microsoft Windows version=set sizeof=1568
+q1440.inf.SetupVerifyInfFileW.missing.cbSize_full	OK	0	2	error=00000002 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.missing.cbSize_V1	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.missing.cbSize_0	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.missing.info_NULL	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.missing.platform_info	OK	0	2	error=00000002 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.missing.platform_info_V3	OK	0	2	error=00000002 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.copy_of_disk.inf.cbSize_full	OK	1	0	error=00000000 catalog=set signer=Microsoft Windows version=set sizeof=1568
+q1440.inf.SetupVerifyInfFileW.copy_of_disk.inf.cbSize_V1	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.copy_of_disk.inf.cbSize_0	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.copy_of_disk.inf.info_NULL	OK	0	87	error=00000057 catalog=empty signer=- version=- sizeof=1568
+q1440.inf.SetupVerifyInfFileW.copy_of_disk.inf.platform_info	OK	1	0	error=00000000 catalog=set signer=Microsoft Windows version=set sizeof=1568
+q1440.inf.SetupVerifyInfFileW.copy_of_disk.inf.platform_info_V3	OK	1	0	error=00000000 catalog=set signer=Microsoft Windows version=set sizeof=1568
+q1440.inf.end	INFO	-	-	starts=1
+q1440.ctrl.start	INFO	-	-	-
+q1440.ctrl.parent_normal.same_group.no_handler	OK	0x00000000	-	 CTRL_C_to_0=1/0 exit=C000013A CTRL_BREAK_to_0=1/0 exit=C000013A
+q1440.ctrl.parent_normal.same_group.handler	OK	0x00000000	-	 CTRL_C_to_0=1/0 handler: C CTRL_BREAK_to_0=1/0 handler: BREAK
+q1440.ctrl.parent_normal.same_group.SetConsoleCtrlHandler(NULL,FALSE)_and_handler	OK	0x00000000	-	 CTRL_C_to_0=1/0 handler: C CTRL_BREAK_to_0=1/0 handler: BREAK
+q1440.ctrl.parent_normal.same_group.handler_and_SetConsoleCtrlHandler(NULL,TRUE)	OK	0x00000000	-	 CTRL_C_to_0=1/0 handler: nothing CTRL_BREAK_to_0=1/0 handler: BREAK
+q1440.ctrl.parent_normal.new_process_group.no_handler	OK	0x00000000	-	 CTRL_C_to_0=1/0 handler: nothing CTRL_BREAK_to_0=1/0 exit=C000013A CTRL_C_to_the_group=1/0 handler: nothing CTRL_BREAK_to_the_group=1/0 exit=C000013A
+q1440.ctrl.parent_normal.new_process_group.handler	OK	0x00000000	-	 CTRL_C_to_0=1/0 handler: nothing CTRL_BREAK_to_0=1/0 handler: BREAK CTRL_C_to_the_group=1/0 handler: nothing CTRL_BREAK_to_the_group=1/0 handler: BREAK
+q1440.ctrl.parent_normal.new_process_group.SetConsoleCtrlHandler(NULL,FALSE)_and_handler	OK	0x00000000	-	 CTRL_C_to_0=1/0 handler: C CTRL_BREAK_to_0=1/0 handler: BREAK CTRL_C_to_the_group=1/0 handler: C CTRL_BREAK_to_the_group=1/0 handler: BREAK
+q1440.ctrl.parent_normal.new_process_group.handler_and_SetConsoleCtrlHandler(NULL,TRUE)	OK	0x00000000	-	 CTRL_C_to_0=1/0 handler: nothing CTRL_BREAK_to_0=1/0 handler: BREAK CTRL_C_to_the_group=1/0 handler: nothing CTRL_BREAK_to_the_group=1/0 handler: BREAK
+q1440.ctrl.parent_ignores_Ctrl_C.same_group.no_handler	OK	0x00000000	-	 CTRL_C_to_0=1/0 handler: nothing CTRL_BREAK_to_0=1/0 exit=C000013A
+q1440.ctrl.parent_ignores_Ctrl_C.same_group.handler	OK	0x00000000	-	 CTRL_C_to_0=1/0 handler: nothing CTRL_BREAK_to_0=1/0 handler: BREAK
+q1440.ctrl.parent_ignores_Ctrl_C.same_group.SetConsoleCtrlHandler(NULL,FALSE)_and_handler	OK	0x00000000	-	 CTRL_C_to_0=1/0 handler: C CTRL_BREAK_to_0=1/0 handler: BREAK
+q1440.ctrl.parent_ignores_Ctrl_C.same_group.handler_and_SetConsoleCtrlHandler(NULL,TRUE)	OK	0x00000000	-	 CTRL_C_to_0=1/0 handler: nothing CTRL_BREAK_to_0=1/0 handler: BREAK
+q1440.ctrl.parent_ignores_Ctrl_C.new_process_group.no_handler	OK	0x00000000	-	 CTRL_C_to_0=1/0 handler: nothing CTRL_BREAK_to_0=1/0 exit=C000013A CTRL_C_to_the_group=1/0 handler: nothing CTRL_BREAK_to_the_group=1/0 exit=C000013A
+q1440.ctrl.parent_ignores_Ctrl_C.new_process_group.handler	OK	0x00000000	-	 CTRL_C_to_0=1/0 handler: nothing CTRL_BREAK_to_0=1/0 handler: BREAK CTRL_C_to_the_group=1/0 handler: nothing CTRL_BREAK_to_the_group=1/0 handler: BREAK
+q1440.ctrl.parent_ignores_Ctrl_C.new_process_group.SetConsoleCtrlHandler(NULL,FALSE)_and_handler	OK	0x00000000	-	 CTRL_C_to_0=1/0 handler: C CTRL_BREAK_to_0=1/0 handler: BREAK CTRL_C_to_the_group=1/0 handler: C CTRL_BREAK_to_the_group=1/0 handler: BREAK
+q1440.ctrl.parent_ignores_Ctrl_C.new_process_group.handler_and_SetConsoleCtrlHandler(NULL,TRUE)	OK	0x00000000	-	 CTRL_C_to_0=1/0 handler: nothing CTRL_BREAK_to_0=1/0 handler: BREAK CTRL_C_to_the_group=1/0 handler: nothing CTRL_BREAK_to_the_group=1/0 handler: BREAK
+q1440.ctrl.end	INFO	-	-	starts=1

@@ -1,0 +1,9 @@
+1	q1440.suspend.counts	INFO	-	-	same_processor: 0, 0, 0 of 300
+2	q1440.suspend.counts	INFO	-	-	GetThreadContext_first: 0, 0, 0 of 300
+3	q1440.suspend.counts	INFO	-	-	GetThreadContext_first: 0, 0, 0 of 300
+1	q1440.suspend.end	INFO	-	-	starts=1
+2	q1440.suspend.end	TIMEOUT	-	-	the group's time is over
+3	q1440.suspend.end	TIMEOUT	-	-	the group's time is over
+1	q1440.suspend.SuspendThread.same_processor	OK	0x00000000	-	counter moves between two reads right after the return: never; within the next 20000 turns of a loop: never; within the millisecond after that: never
+2	q1440.suspend.SuspendThread.same_processor	TIMEOUT	-	-	-
+3	q1440.suspend.SuspendThread.same_processor	TIMEOUT	-	-	-

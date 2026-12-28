@@ -1,0 +1,152 @@
+#oracle v2 suite=q1440files6 ptr=8 groups=3
+q1440.streams.own.CopyFile.a:s_to_a	OK	0	87	(size and first byte, negative = error) a=-2,- a:s=-2,- a:t=-2,-
+q1440.streams.own.CopyFile.a:s_to_a.fail_if_exists	OK	0	80	(size and first byte, negative = error) a=100,a a:s=20,s a:t=30,t
+q1440.streams.own.CopyFile.a_to_a:s	OK	0	32	(size and first byte, negative = error) a=100,a a:s=-2,- a:t=30,t
+q1440.streams.own.CopyFile.a:s_to_a:t	OK	0	87	(size and first byte, negative = error) a=100,a a:s=20,s a:t=-2,-
+q1440.streams.anew.CREATE_ALWAYS	OK	1	183	(size and first byte, negative = error) a=0,- a:s=-2,- a:t=-2,-
+q1440.streams.anew.CREATE_ALWAYS.a:s_open	OK	1	183	(size and first byte, negative = error) a=0,- a:s=-5,- a:t=-2,-
+q1440.streams.anew.TRUNCATE_EXISTING	OK	1	0	(size and first byte, negative = error) a=0,- a:s=20,s a:t=30,t
+q1440.streams.ro.CreateFile.new.CREATE_ALWAYS	OK	0	5	(size and first byte, negative = error) ro=10,r ro:s=-2,- ro:old=5,o
+q1440.streams.ro.CreateFile.new.CREATE_NEW	OK	0	5	(size and first byte, negative = error) ro=10,r ro:n=-2,-
+q1440.streams.ro.CreateFile.new.OPEN_ALWAYS.read	OK	0	5	(size and first byte, negative = error) ro=10,r ro:r=-2,-
+q1440.streams.ro.CreateFile.old.OPEN_EXISTING.write	OK	0	5	(size and first byte, negative = error) ro:old=5,o
+q1440.streams.ro.DeleteFile.stream	OK	0	5	(size and first byte, negative = error) ro=10,r ro:old=5,o
+q1440.streams.ro.CopyFile.to_stream	OK	0	5	(size and first byte, negative = error) ro=10,r ro:c=-2,-
+q1440.streams.ReplaceFile.backup_readonly	OK	0	1175	(size and first byte, negative = error) t=1,t n=2,n bak=3,b
+q1440.streams.end	INFO	-	-	starts=1
+q1440.resident.private.64_KB.untouched	OK	1	kept	resident pages=0 of 16; the page: valid=0 share=0 prot=0 shared=0 locked=0; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.64_KB.one_page_read	OK	1	kept	resident pages=1 of 16; the page: valid=1 share=0 prot=4 shared=0 locked=0; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.64_KB.one_page_written	OK	1	kept	resident pages=1 of 16; the page: valid=1 share=0 prot=4 shared=0 locked=0; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set below 128 KB more
+q1440.resident.private.64_KB.one_page_VirtualLock	OK	1	kept	resident pages=1 of 16; the page: valid=1 share=0 prot=4 shared=0 locked=1; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.64_KB.locked_and_unlocked	OK	1	kept	resident pages=1 of 16; the page: valid=1 share=0 prot=4 shared=0 locked=0; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.64_KB.all_written	OK	1	kept	resident pages=16 of 16; the page: valid=1 share=0 prot=4 shared=0 locked=0; its neighbour: valid=1 share=0 prot=4 shared=0 locked=0; working set not asked
+q1440.resident.private.64_KB.all_written_then_MEM_RESET	OK	1	kept	resident pages=16 of 16; the page: valid=1 share=0 prot=4 shared=0 locked=0; its neighbour: valid=1 share=0 prot=4 shared=0 locked=0; working set not asked
+q1440.resident.private.64_KB.PrefetchVirtualMemory	OK	1	kept	resident pages=0 of 16; the page: valid=0 share=0 prot=0 shared=0 locked=0; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.64_KB.written_then_NOACCESS	OK	1	kept	resident pages=0 of 16; the page: valid=0 share=0 prot=0 shared=0 locked=1; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.64_KB.written_then_EmptyWorkingSet	OK	1	kept	resident pages=0 of 16; the page: valid=0 share=0 prot=0 shared=0 locked=1; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.2048_KB.untouched	OK	1	kept	resident pages=0 of 512; the page: valid=0 share=0 prot=0 shared=0 locked=0; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.2048_KB.one_page_read	OK	1	kept	resident pages=1 of 512; the page: valid=1 share=0 prot=4 shared=0 locked=0; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.2048_KB.one_page_written	OK	1	kept	resident pages=1 of 512; the page: valid=1 share=0 prot=4 shared=0 locked=0; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set below 128 KB more
+q1440.resident.private.2048_KB.one_page_VirtualLock	OK	1	kept	resident pages=1 of 512; the page: valid=1 share=0 prot=4 shared=0 locked=1; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.2048_KB.locked_and_unlocked	OK	1	kept	resident pages=1 of 512; the page: valid=1 share=0 prot=4 shared=0 locked=0; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.2048_KB.all_written	OK	1	kept	resident pages=512 of 512; the page: valid=1 share=0 prot=4 shared=0 locked=0; its neighbour: valid=1 share=0 prot=4 shared=0 locked=0; working set not asked
+q1440.resident.private.2048_KB.all_written_then_MEM_RESET	OK	1	kept	resident pages=512 of 512; the page: valid=1 share=0 prot=4 shared=0 locked=0; its neighbour: valid=1 share=0 prot=4 shared=0 locked=0; working set not asked
+q1440.resident.private.2048_KB.PrefetchVirtualMemory	OK	1	kept	resident pages=0 of 512; the page: valid=0 share=0 prot=0 shared=0 locked=0; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.2048_KB.written_then_NOACCESS	OK	1	kept	resident pages=0 of 512; the page: valid=0 share=0 prot=0 shared=0 locked=1; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.2048_KB.written_then_EmptyWorkingSet	OK	1	kept	resident pages=0 of 512; the page: valid=0 share=0 prot=0 shared=0 locked=1; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.4096_KB.untouched	OK	1	kept	resident pages=0 of 1024; the page: valid=0 share=0 prot=0 shared=0 locked=0; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.4096_KB.one_page_read	OK	1	kept	resident pages=1 of 1024; the page: valid=1 share=0 prot=4 shared=0 locked=0; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.4096_KB.one_page_written	OK	1	kept	resident pages=1 of 1024; the page: valid=1 share=0 prot=4 shared=0 locked=0; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set below 128 KB more
+q1440.resident.private.4096_KB.one_page_VirtualLock	OK	1	kept	resident pages=1 of 1024; the page: valid=1 share=0 prot=4 shared=0 locked=1; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.4096_KB.locked_and_unlocked	OK	1	kept	resident pages=1 of 1024; the page: valid=1 share=0 prot=4 shared=0 locked=0; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.4096_KB.all_written	OK	1	kept	resident pages=1024 of 1024; the page: valid=1 share=0 prot=4 shared=0 locked=0; its neighbour: valid=1 share=0 prot=4 shared=0 locked=0; working set not asked
+q1440.resident.private.4096_KB.all_written_then_MEM_RESET	OK	1	kept	resident pages=1024 of 1024; the page: valid=1 share=0 prot=4 shared=0 locked=0; its neighbour: valid=1 share=0 prot=4 shared=0 locked=0; working set not asked
+q1440.resident.private.4096_KB.PrefetchVirtualMemory	OK	1	kept	resident pages=0 of 1024; the page: valid=0 share=0 prot=0 shared=0 locked=0; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.4096_KB.written_then_NOACCESS	OK	1	kept	resident pages=0 of 1024; the page: valid=0 share=0 prot=0 shared=0 locked=1; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.private.4096_KB.written_then_EmptyWorkingSet	OK	1	kept	resident pages=0 of 1024; the page: valid=0 share=0 prot=0 shared=0 locked=1; its neighbour: valid=0 share=0 prot=0 shared=0 locked=0; working set not asked
+q1440.resident.pagefile_view.64_KB.untouched	OK	1	kept	resident pages=0 of 16; the page: valid=0 share=0 prot=0 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.64_KB.one_page_read	OK	1	kept	resident pages=1 of 16; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.64_KB.one_page_written	OK	1	kept	resident pages=1 of 16; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set below 128 KB more
+q1440.resident.pagefile_view.64_KB.one_page_VirtualLock	OK	1	kept	resident pages=1 of 16; the page: valid=1 share=1 prot=4 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.64_KB.locked_and_unlocked	OK	1	kept	resident pages=1 of 16; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.64_KB.all_written	OK	1	kept	resident pages=16 of 16; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=1 share=1 prot=4 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.64_KB.all_written_then_MEM_RESET	OK	1	kept	resident pages=16 of 16; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=1 share=1 prot=4 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.64_KB.PrefetchVirtualMemory	OK	1	kept	resident pages=0 of 16; the page: valid=0 share=0 prot=0 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.64_KB.written_then_NOACCESS	OK	1	kept	resident pages=0 of 16; the page: valid=0 share=0 prot=0 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.64_KB.written_then_EmptyWorkingSet	OK	1	kept	resident pages=0 of 16; the page: valid=0 share=0 prot=0 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.2048_KB.untouched	OK	1	kept	resident pages=0 of 512; the page: valid=0 share=0 prot=0 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.2048_KB.one_page_read	OK	1	kept	resident pages=1 of 512; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.2048_KB.one_page_written	OK	1	kept	resident pages=1 of 512; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set below 128 KB more
+q1440.resident.pagefile_view.2048_KB.one_page_VirtualLock	OK	1	kept	resident pages=1 of 512; the page: valid=1 share=1 prot=4 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.2048_KB.locked_and_unlocked	OK	1	kept	resident pages=1 of 512; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.2048_KB.all_written	OK	1	kept	resident pages=512 of 512; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=1 share=1 prot=4 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.2048_KB.all_written_then_MEM_RESET	OK	1	kept	resident pages=512 of 512; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=1 share=1 prot=4 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.2048_KB.PrefetchVirtualMemory	OK	1	kept	resident pages=0 of 512; the page: valid=0 share=0 prot=0 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.2048_KB.written_then_NOACCESS	OK	1	kept	resident pages=0 of 512; the page: valid=0 share=0 prot=0 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.2048_KB.written_then_EmptyWorkingSet	OK	1	kept	resident pages=0 of 512; the page: valid=0 share=0 prot=0 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.4096_KB.untouched	OK	1	kept	resident pages=0 of 1024; the page: valid=0 share=0 prot=0 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.4096_KB.one_page_read	OK	1	kept	resident pages=1 of 1024; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.4096_KB.one_page_written	OK	1	kept	resident pages=1 of 1024; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set below 128 KB more
+q1440.resident.pagefile_view.4096_KB.one_page_VirtualLock	OK	1	kept	resident pages=1 of 1024; the page: valid=1 share=1 prot=4 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.4096_KB.locked_and_unlocked	OK	1	kept	resident pages=1 of 1024; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.4096_KB.all_written	OK	1	kept	resident pages=1024 of 1024; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=1 share=1 prot=4 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.4096_KB.all_written_then_MEM_RESET	OK	1	kept	resident pages=1024 of 1024; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=1 share=1 prot=4 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.4096_KB.PrefetchVirtualMemory	OK	1	kept	resident pages=0 of 1024; the page: valid=0 share=0 prot=0 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.4096_KB.written_then_NOACCESS	OK	1	kept	resident pages=0 of 1024; the page: valid=0 share=0 prot=0 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.pagefile_view.4096_KB.written_then_EmptyWorkingSet	OK	1	kept	resident pages=0 of 1024; the page: valid=0 share=0 prot=0 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.file_view.64_KB.untouched	OK	1	kept	resident pages=0 of 16; the page: valid=0 share=0 prot=0 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.file_view.64_KB.one_page_read	OK	1	kept	resident pages=1 of 16; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.64_KB.one_page_written	OK	1	kept	resident pages=1 of 16; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set below 128 KB more
+q1440.resident.file_view.64_KB.one_page_VirtualLock	OK	1	kept	resident pages=1 of 16; the page: valid=1 share=1 prot=4 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.64_KB.locked_and_unlocked	OK	1	kept	resident pages=1 of 16; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.64_KB.all_written	OK	1	kept	resident pages=16 of 16; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=1 share=1 prot=4 shared=1 locked=0; working set not asked
+q1440.resident.file_view.64_KB.all_written_then_MEM_RESET	OK	0	1224	resident pages=16 of 16; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=1 share=1 prot=4 shared=1 locked=0; working set not asked
+q1440.resident.file_view.64_KB.PrefetchVirtualMemory	OK	1	kept	resident pages=0 of 16; the page: valid=0 share=0 prot=0 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.64_KB.written_then_NOACCESS	OK	1	kept	resident pages=0 of 16; the page: valid=0 share=0 prot=0 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.64_KB.written_then_EmptyWorkingSet	OK	1	kept	resident pages=0 of 16; the page: valid=0 share=0 prot=0 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.2048_KB.untouched	OK	1	kept	resident pages=0 of 512; the page: valid=0 share=0 prot=0 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.file_view.2048_KB.one_page_read	OK	1	kept	resident pages=1 of 512; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.2048_KB.one_page_written	OK	1	kept	resident pages=1 of 512; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set below 128 KB more
+q1440.resident.file_view.2048_KB.one_page_VirtualLock	OK	1	kept	resident pages=1 of 512; the page: valid=1 share=1 prot=4 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.2048_KB.locked_and_unlocked	OK	1	kept	resident pages=1 of 512; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.2048_KB.all_written	OK	1	kept	resident pages=512 of 512; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=1 share=1 prot=4 shared=1 locked=0; working set not asked
+q1440.resident.file_view.2048_KB.all_written_then_MEM_RESET	OK	0	1224	resident pages=512 of 512; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=1 share=1 prot=4 shared=1 locked=0; working set not asked
+q1440.resident.file_view.2048_KB.PrefetchVirtualMemory	OK	1	kept	resident pages=0 of 512; the page: valid=0 share=0 prot=0 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.2048_KB.written_then_NOACCESS	OK	1	kept	resident pages=0 of 512; the page: valid=0 share=0 prot=0 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.2048_KB.written_then_EmptyWorkingSet	OK	1	kept	resident pages=0 of 512; the page: valid=0 share=0 prot=0 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.4096_KB.untouched	OK	1	kept	resident pages=0 of 1024; the page: valid=0 share=0 prot=0 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=0; working set not asked
+q1440.resident.file_view.4096_KB.one_page_read	OK	1	kept	resident pages=1 of 1024; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.4096_KB.one_page_written	OK	1	kept	resident pages=1 of 1024; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set below 128 KB more
+q1440.resident.file_view.4096_KB.one_page_VirtualLock	OK	1	kept	resident pages=1 of 1024; the page: valid=1 share=1 prot=4 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.4096_KB.locked_and_unlocked	OK	1	kept	resident pages=1 of 1024; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.4096_KB.all_written	OK	1	kept	resident pages=1024 of 1024; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=1 share=1 prot=4 shared=1 locked=0; working set not asked
+q1440.resident.file_view.4096_KB.all_written_then_MEM_RESET	OK	0	1224	resident pages=1024 of 1024; the page: valid=1 share=1 prot=4 shared=1 locked=0; its neighbour: valid=1 share=1 prot=4 shared=1 locked=0; working set not asked
+q1440.resident.file_view.4096_KB.PrefetchVirtualMemory	OK	1	kept	resident pages=0 of 1024; the page: valid=0 share=0 prot=0 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.4096_KB.written_then_NOACCESS	OK	1	kept	resident pages=0 of 1024; the page: valid=0 share=0 prot=0 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.file_view.4096_KB.written_then_EmptyWorkingSet	OK	1	kept	resident pages=0 of 1024; the page: valid=0 share=0 prot=0 shared=1 locked=1; its neighbour: valid=0 share=0 prot=0 shared=1 locked=1; working set not asked
+q1440.resident.sixteen_blocks.fresh.2_MB	OK	1	kept	not all on 2 MB, resident before 0, after one touched page each 16, blocks with more than one 0
+q1440.resident.sixteen_blocks.fresh.4_MB	OK	1	kept	not all on 2 MB, resident before 0, after one touched page each 16, blocks with more than one 0
+q1440.resident.sixteen_blocks.after_16_filled.2_MB	OK	1	kept	not all on 2 MB, resident before 0, after one touched page each 16, blocks with more than one 0
+q1440.resident.sixteen_blocks.after_16_filled.4_MB	OK	1	kept	not all on 2 MB, resident before 0, after one touched page each 16, blocks with more than one 0
+q1440.resident.end	INFO	-	-	starts=1
+q1440.move.setup	INFO	-	-	diskpart=0 ntfs=1 fat32=1
+q1440.move.MoveFileExA_COPY_ALLOWED.other_drive.plain.new_name	OK	1	203	(size and first byte, negative = error) d\a=-2,- a=100,a
+q1440.move.MoveFileExA_COPY_ALLOWED_WRITE_THROUGH.other_drive.plain.new_name	OK	1	203	(size and first byte, negative = error) d\a=-2,- a=100,a
+q1440.move.MoveFileExA_COPY_ALLOWED.other_drive.plain.over_a_file	OK	1	203	(size and first byte, negative = error) d\a=-2,- a=100,a
+q1440.move.MoveFileExA_COPY_ALLOWED_WRITE_THROUGH.other_drive.plain.over_a_file	OK	1	203	(size and first byte, negative = error) d\a=-2,- a=100,a
+q1440.move.MoveFileExA_COPY_ALLOWED.other_drive.no_DELETE_and_no_DELETE_CHILD.new_name	OK	0	5	(size and first byte, negative = error) d\a=100,a a=-2,-
+q1440.move.MoveFileExA_COPY_ALLOWED_WRITE_THROUGH.other_drive.no_DELETE_and_no_DELETE_CHILD.new_name	OK	0	5	(size and first byte, negative = error) d\a=100,a a=-2,-
+q1440.move.MoveFileExA_COPY_ALLOWED.other_drive.no_DELETE_and_no_DELETE_CHILD.over_a_file	OK	0	5	(size and first byte, negative = error) d\a=100,a a=7,o
+q1440.move.MoveFileExA_COPY_ALLOWED_WRITE_THROUGH.other_drive.no_DELETE_and_no_DELETE_CHILD.over_a_file	OK	0	5	(size and first byte, negative = error) d\a=100,a a=7,o
+q1440.move.MoveFileExA_COPY_ALLOWED.other_drive.open_without_FILE_SHARE_DELETE.new_name	OK	0	32	(size and first byte, negative = error) d\a=100,a a=-2,-
+q1440.move.MoveFileExA_COPY_ALLOWED_WRITE_THROUGH.other_drive.open_without_FILE_SHARE_DELETE.new_name	OK	0	32	(size and first byte, negative = error) d\a=100,a a=-2,-
+q1440.move.MoveFileExA_COPY_ALLOWED.other_drive.open_without_FILE_SHARE_DELETE.over_a_file	OK	0	32	(size and first byte, negative = error) d\a=100,a a=7,o
+q1440.move.MoveFileExA_COPY_ALLOWED_WRITE_THROUGH.other_drive.open_without_FILE_SHARE_DELETE.over_a_file	OK	0	32	(size and first byte, negative = error) d\a=100,a a=7,o
+q1440.move.MoveFileExA_COPY_ALLOWED.other_drive.read_only.new_name	OK	1	5	(size and first byte, negative = error) d\a=-2,- a=100,a
+q1440.move.MoveFileExA_COPY_ALLOWED_WRITE_THROUGH.other_drive.read_only.new_name	OK	1	5	(size and first byte, negative = error) d\a=-2,- a=100,a
+q1440.move.MoveFileExA_COPY_ALLOWED.other_drive.read_only.over_a_file	OK	1	5	(size and first byte, negative = error) d\a=-2,- a=100,a
+q1440.move.MoveFileExA_COPY_ALLOWED_WRITE_THROUGH.other_drive.read_only.over_a_file	OK	1	5	(size and first byte, negative = error) d\a=-2,- a=100,a
+q1440.move.MoveFileExA_COPY_ALLOWED.other_drive.running_view_of_the_file.new_name	OK	1	203	(size and first byte, negative = error) d\a=-2,- a=100,a
+q1440.move.MoveFileExA_COPY_ALLOWED_WRITE_THROUGH.other_drive.running_view_of_the_file.new_name	OK	1	203	(size and first byte, negative = error) d\a=-2,- a=100,a
+q1440.move.MoveFileExA_COPY_ALLOWED.other_drive.running_view_of_the_file.over_a_file	OK	1	203	(size and first byte, negative = error) d\a=-2,- a=100,a
+q1440.move.MoveFileExA_COPY_ALLOWED_WRITE_THROUGH.other_drive.running_view_of_the_file.over_a_file	OK	1	203	(size and first byte, negative = error) d\a=-2,- a=100,a
+q1440.move.MoveFileExA_COPY_ALLOWED_REPLACE.over_a_file_on_another_drive.nothing_wrong	OK	1	203	(size and first byte, negative = error) a=-2,- a:s=-2,- a=100,a a:s=20,s a:old=-2,-
+q1440.move.MoveFileExA_COPY_ALLOWED_REPLACE.over_a_file_on_another_drive.stream_of_the_source_locked	OK	0	32	(size and first byte, negative = error) a=100,a a:s=20,s a=7,o a:s=-2,- a:old=9,O
+q1440.move.MoveFileExA_COPY_ALLOWED_REPLACE.over_a_file_on_another_drive.source_locked	OK	0	32	(size and first byte, negative = error) a=100,a a:s=20,s a=7,o a:s=-2,- a:old=9,O
+q1440.move.MoveFileExA_COPY_ALLOWED_REPLACE.over_a_file_on_another_drive.too_big_for_the_drive	OK	0	112	(size and first byte, negative = error) a=83886080,a a:s=20,s a=-2,- a:s=-2,- a:old=-2,-
+q1440.move.MoveFileExA_COPY_ALLOWED_REPLACE.over_a_file_on_another_drive.stream_too_big_for_the_drive	OK	0	112	(size and first byte, negative = error) a=100,a a:s=83886080,s a=-2,- a:s=-2,- a:old=-2,-
+q1440.move.MoveFileExA_COPY_ALLOWED_REPLACE.over_a_file_on_another_drive.target_FAT32	OK	1	203	(size and first byte, negative = error) a=-2,- a:s=-2,- a=100,a a:s=-123,- a:old=-123,-
+q1440.move.CopyFileA.over_a_file_on_another_drive.nothing_wrong	OK	1	0	(size and first byte, negative = error) a=100,a a:s=20,s a=100,a a:s=20,s a:old=-2,-
+q1440.move.CopyFileA.over_a_file_on_another_drive.stream_of_the_source_locked	OK	0	32	(size and first byte, negative = error) a=100,a a:s=20,s a=-2,- a:s=-2,- a:old=-2,-
+q1440.move.CopyFileA.over_a_file_on_another_drive.source_locked	OK	0	32	(size and first byte, negative = error) a=100,a a:s=20,s a=7,o a:s=-2,- a:old=9,O
+q1440.move.CopyFileA.over_a_file_on_another_drive.too_big_for_the_drive	OK	0	112	(size and first byte, negative = error) a=83886080,a a:s=20,s a=-2,- a:s=-2,- a:old=-2,-
+q1440.move.CopyFileA.over_a_file_on_another_drive.stream_too_big_for_the_drive	OK	0	112	(size and first byte, negative = error) a=100,a a:s=83886080,s a=-2,- a:s=-2,- a:old=-2,-
+q1440.move.CopyFileA.over_a_file_on_another_drive.target_FAT32	OK	1	3	(size and first byte, negative = error) a=100,a a:s=20,s a=100,a a:s=-123,- a:old=-123,-
+q1440.move.hard_link.MoveFileExA_COPY_ALLOWED.file_plain.source_closed	OK	1	203	linked=1 attributes: source=FFFFFFFF other_name=20 target=20, links of the other name=1
+q1440.move.hard_link.MoveFileExA_COPY_ALLOWED.file_plain.source_open_without_FILE_SHARE_DELETE	OK	0	32	linked=1 attributes: source=20 other_name=20 target=FFFFFFFF, links of the other name=2
+q1440.move.hard_link.MoveFileExA_COPY_ALLOWED.file_read_only.source_closed	OK	1	5	linked=1 attributes: source=FFFFFFFF other_name=80 target=21, links of the other name=1
+q1440.move.hard_link.MoveFileExA_COPY_ALLOWED.file_read_only.source_open_without_FILE_SHARE_DELETE	OK	0	32	linked=1 attributes: source=1 other_name=1 target=FFFFFFFF, links of the other name=2
+q1440.move.full.CopyFile.a:s_to_a.stream_of_40_MB	OK	0	112	(size and first byte, negative = error) a=-2,- a:s=-2,- a:t=-2,-
+q1440.move.full.CopyFile.a:s_to_a.stream_of_5_MB_that_has_room	OK	0	87	(size and first byte, negative = error) a=-2,- a:s=-2,- a:t=-2,-
+q1440.move.remove	INFO	-	-	error=0 file_deleted=1
+q1440.move.end	INFO	-	-	starts=1

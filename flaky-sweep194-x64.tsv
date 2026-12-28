@@ -1,0 +1,6 @@
+1	q1440.engine.AUDIOONLY.Play.Shutdown.Release	OK	0	kept	Play=00000000 Shutdown=00000000 further events in 300 ms=no
+2	q1440.engine.AUDIOONLY.Play.Shutdown.Release	OK	0	kept	Play=00000000 Shutdown=00000000 further events in 300 ms=no
+3	q1440.engine.AUDIOONLY.Play.Shutdown.Release	OK	3	kept	Play=00000000 Shutdown=00000000 further events in 300 ms=no
+1	q1440.engine.AUDIOONLY.Shutdown.Release	OK	0	kept	Play=FFFFFFFF Shutdown=00000000 further events in 300 ms=no
+2	q1440.engine.AUDIOONLY.Shutdown.Release	OK	0	kept	Play=FFFFFFFF Shutdown=00000000 further events in 300 ms=no
+3	q1440.engine.AUDIOONLY.Shutdown.Release	OK	2	kept	Play=FFFFFFFF Shutdown=00000000 further events in 300 ms=no

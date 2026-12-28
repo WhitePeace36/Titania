@@ -1,0 +1,130 @@
+#oracle v2 suite=q1440cpus ptr=4 groups=6
+q1440.topo.GetSystemInfo	OK	0x00000000	-	processors=4 mask=F level=25 revision=0101 type=8664 masks=F/F highest node=0 groups=1/1 active=4 maximum=4
+q1440.topo.GetLogicalProcessorInformation	OK	0x00000000	-	0:3,1 | 2:3,L1 type=2 ways=8 line=64 size=32768 | 2:3,L1 type=1 ways=8 line=64 size=32768 | 2:3,L2 type=0 ways=8 line=64 size=524288 | 3:F,0 | 0:C,1 | 2:C,L1 type=2 ways=8 line=64 size=32768 | 2:C,L1 type=1 ways=8 line=64 size=32768 | 2:C,L2 type=0 ways=8 line=64 size=524288 | 2:F,L3 type=0 ways=16 line=64 size=33554432 | 1:F,0 | 
+q1440.topo.GetLogicalProcessorInformationEx.0	OK	0x00000000	-	size=44 000000002C000000010000000000000000000000000000000000000000000100030000000000000002000000 | size=44 000000002C0000000100000000000000000000000000000000000000000001000C0000000000400000000800 | 
+q1440.topo.GetLogicalProcessorInformationEx.1	OK	0x00000000	-	size=44 010000002C0000000000000000000000000000000000000000000000000001000F0000000000000000000000 | 
+q1440.topo.GetLogicalProcessorInformationEx.2	OK	0x00000000	-	size=52 02000000340000000108400000800000020000000000000000000000000000000000000000000100030000000000000000000000 | size=52 02000000340000000108400000800000010000000000000000000000000000000000000000000100030000000000000000000000 | size=52 02000000340000000208400000000800000000000000000000000000000000000000000000000100030000000000000000000000 | size=52 020000003400000003104000000000020000000000000000000000000000000000000000000001000F0000000000000000000000 | size=52 020000003400000001084000008000000200000000000000000000000000000000000000000001000C0000000000000000000000 | size=52 020000003400000001084000008000000100000000000000000000000000000000000000000001000C0000000000000000000000 | size=52 020000003400000002084000000008000000000000000000000000000000000000000000000001000C0000000000000000000000 | 
+q1440.topo.GetLogicalProcessorInformationEx.3	OK	0x00000000	-	size=44 030000002C0000000000000000000000000000000000000000000000000001000F0000000000010003000000 | 
+q1440.topo.GetLogicalProcessorInformationEx.4	OK	0x00000000	-	size=76 040000004C000000010001000000000000000000000000000000000000000000040400000000000000000000000000000000000000000000000000000000000000000000000000000F000000 | 
+q1440.topo.GetLogicalProcessorInformationEx.5	OK	0x00000000	-	size=44 050000002C0000000000000000000000000000000000000000000000000001000F0000000000000000000000 | 
+q1440.topo.GetLogicalProcessorInformationEx.6	OK	0x00000000	-	size=44 010000002C0000000000000000000000000000000000000000000000000001000F0000000000000000000000 | 
+q1440.topo.GetLogicalProcessorInformationEx.7	OK	0x00000000	-	size=44 070000002C000000000000000000000000000000000000000000000000000100030000000000000000000000 | size=44 070000002C0000000000000000000000000000000000000000000000000001000C0000000000000000000000 | 
+q1440.topo.GetLogicalProcessorInformationEx.65535	OK	0x00000000	-	length=704
+q1440.topo.GetSystemCpuSetInformation	OK	0x00000000	-	2000000000000000000100000000000000000000000000000000000000000000 | 2000000000000000010100000000010000000000000000000000000000000000 | 2000000000000000020100000000020200000000000000000000000000000000 | 2000000000000000030100000000030200000000000000000000000000000000 | 
+q1440.topo.ProcessorNameString	OK	0x00000000	-	registry=[AMD EPYC 7763 64-Core Processor                ] type=1 bytes=48 identifier=[AMD64 Family 25 Model 1 Stepping 1] vendor=[AuthenticAMD] cpuid=[AMD EPYC 7763 64-Core Processor                ] characters=47 PROCESSOR_IDENTIFIER=[AMD64 Family 25 Model 1 Stepping 1, AuthenticAMD]
+q1440.topo.end	INFO	-	-	starts=1
+q1440.cpusets.ids	OK	0x00000000	-	100 101 102
+q1440.cpusets.own_process.pseudo	OK	0x00000000	-	set=1/77 get=1/77 n=1 the id length=0/122 n=1 clear=1/77
+q1440.cpusets.own_process.PROCESS_ALL_ACCESS	OK	0x00000000	-	set=1/77 get=1/77 n=1 the id length=0/122 n=1 clear=1/77
+q1440.cpusets.own_process.SET_LIMITED_INFORMATION	OK	0x00000000	-	set=1/77 get=0/5 n=0 none length=0/5 n=0 clear=1/77
+q1440.cpusets.own_process.QUERY_LIMITED_INFORMATION	OK	0x00000000	-	set=0/5 get=1/77 n=0 none length=1/77 n=0 clear=0/5
+q1440.cpusets.own_process.SET_INFORMATION	OK	0x00000000	-	set=1/77 get=0/5 n=0 none length=0/5 n=0 clear=1/77
+q1440.cpusets.own_process.QUERY_INFORMATION	OK	0x00000000	-	set=0/5 get=1/77 n=0 none length=1/77 n=0 clear=0/5
+q1440.cpusets.own_process.SYNCHRONIZE	OK	0x00000000	-	set=0/5 get=0/5 n=0 none length=0/5 n=0 clear=0/5
+q1440.cpusets.own_process.NULL	OK	0x00000000	-	set=0/6 get=0/6 n=0 none length=0/6 n=0 clear=0/6
+q1440.cpusets.own_process.bad	OK	0x00000000	-	set=0/6 get=0/6 n=0 none length=0/6 n=0 clear=0/6
+q1440.cpusets.child.PROCESS_ALL_ACCESS	OK	0x00000000	-	set=1/77 get=1/77 n=1 the id length=0/122 n=1 clear=1/77
+q1440.cpusets.child.SET_LIMITED_INFORMATION	OK	0x00000000	-	set=1/77 get=0/5 n=0 none length=0/5 n=0 clear=1/77
+q1440.cpusets.child.QUERY_LIMITED_INFORMATION	OK	0x00000000	-	set=0/5 get=1/77 n=0 none length=1/77 n=0 clear=0/5
+q1440.cpusets.child.SET_INFORMATION	OK	0x00000000	-	set=1/77 get=0/5 n=0 none length=0/5 n=0 clear=1/77
+q1440.cpusets.child.QUERY_INFORMATION	OK	0x00000000	-	set=0/5 get=1/77 n=0 none length=1/77 n=0 clear=0/5
+q1440.cpusets.child.SYNCHRONIZE	OK	0x00000000	-	set=0/5 get=0/5 n=0 none length=0/5 n=0 clear=0/5
+q1440.cpusets.child.NULL	OK	0x00000000	-	set=0/6 get=0/6 n=0 none length=0/6 n=0 clear=0/6
+q1440.cpusets.child.bad	OK	0x00000000	-	set=0/6 get=0/6 n=0 none length=0/6 n=0 clear=0/6
+q1440.cpusets.unknown_id	OK	0x00000000	-	0/813 with a good one 0/813 thread 0/813 count 0 1/77
+q1440.cpusets.with_an_affinity_mask	OK	0x00000000	-	set=1 process mask=all runs on=1 SetProcessAffinityMask(1)=1 runs on=0
+q1440.cpusets.end	INFO	-	-	starts=1
+q1440.mask.system	OK	0x00000000	-	F
+q1440.mask.process_mask_all.NtSetInformationThread.0	OK	0x00000000	-	C000000D thread=F process=F
+q1440.mask.process_mask_all.NtSetInformationThread.first	OK	0x00000000	-	00000000 thread=1 process=F
+q1440.mask.process_mask_all.NtSetInformationThread.second	OK	0x00000000	-	00000000 thread=2 process=F
+q1440.mask.process_mask_all.NtSetInformationThread.first_and_second	OK	0x00000000	-	00000000 thread=3 process=F
+q1440.mask.process_mask_all.NtSetInformationThread.one_above_the_system	OK	0x00000000	-	00000000 thread=1 process=F
+q1440.mask.process_mask_all.NtSetInformationThread.all_bits	OK	0x00000000	-	00000000 thread=F process=F
+q1440.mask.process_mask_all.NtSetInformationThread.only_above_the_system	OK	0x00000000	-	C000000D thread=F process=F
+q1440.mask.process_mask_all.NtSetInformationThread.highest_bit	OK	0x00000000	-	C000000D thread=F process=F
+q1440.mask.process_mask_all.NtSetInformationThread.system	OK	0x00000000	-	00000000 thread=F process=F
+q1440.mask.process_mask_all.SetThreadAffinityMask.0	OK	0x00000000	-	0/87 thread=F process=F
+q1440.mask.process_mask_all.SetThreadAffinityMask.first	OK	0x00000000	-	F/77 thread=1 process=F
+q1440.mask.process_mask_all.SetThreadAffinityMask.second	OK	0x00000000	-	F/77 thread=2 process=F
+q1440.mask.process_mask_all.SetThreadAffinityMask.first_and_second	OK	0x00000000	-	F/77 thread=3 process=F
+q1440.mask.process_mask_all.SetThreadAffinityMask.one_above_the_system	OK	0x00000000	-	F/77 thread=1 process=F
+q1440.mask.process_mask_all.SetThreadAffinityMask.all_bits	OK	0x00000000	-	F/77 thread=F process=F
+q1440.mask.process_mask_all.SetThreadAffinityMask.only_above_the_system	OK	0x00000000	-	0/87 thread=F process=F
+q1440.mask.process_mask_all.SetThreadAffinityMask.highest_bit	OK	0x00000000	-	0/87 thread=F process=F
+q1440.mask.process_mask_all.SetThreadAffinityMask.system	OK	0x00000000	-	F/77 thread=F process=F
+q1440.mask.process_mask_all.SetProcessAffinityMask.0	OK	0x00000000	-	0/87 thread=F process=F
+q1440.mask.process_mask_all.SetProcessAffinityMask.first	OK	0x00000000	-	1/77 thread=1 process=1
+q1440.mask.process_mask_all.SetProcessAffinityMask.second	OK	0x00000000	-	1/77 thread=2 process=2
+q1440.mask.process_mask_all.SetProcessAffinityMask.first_and_second	OK	0x00000000	-	1/77 thread=3 process=3
+q1440.mask.process_mask_all.SetProcessAffinityMask.one_above_the_system	OK	0x00000000	-	0/87 thread=F process=F
+q1440.mask.process_mask_all.SetProcessAffinityMask.all_bits	OK	0x00000000	-	0/87 thread=F process=F
+q1440.mask.process_mask_all.SetProcessAffinityMask.only_above_the_system	OK	0x00000000	-	0/87 thread=F process=F
+q1440.mask.process_mask_all.SetProcessAffinityMask.highest_bit	OK	0x00000000	-	0/87 thread=F process=F
+q1440.mask.process_mask_all.SetProcessAffinityMask.system	OK	0x00000000	-	1/77 thread=F process=F
+q1440.mask.process_mask_2.NtSetInformationThread.0	OK	0x00000000	-	C000000D thread=2 process=2
+q1440.mask.process_mask_2.NtSetInformationThread.first	OK	0x00000000	-	C000000D thread=2 process=2
+q1440.mask.process_mask_2.NtSetInformationThread.second	OK	0x00000000	-	00000000 thread=2 process=2
+q1440.mask.process_mask_2.NtSetInformationThread.first_and_second	OK	0x00000000	-	00000000 thread=2 process=2
+q1440.mask.process_mask_2.NtSetInformationThread.one_above_the_system	OK	0x00000000	-	C000000D thread=2 process=2
+q1440.mask.process_mask_2.NtSetInformationThread.all_bits	OK	0x00000000	-	00000000 thread=2 process=2
+q1440.mask.process_mask_2.NtSetInformationThread.only_above_the_system	OK	0x00000000	-	C000000D thread=2 process=2
+q1440.mask.process_mask_2.NtSetInformationThread.highest_bit	OK	0x00000000	-	C000000D thread=2 process=2
+q1440.mask.process_mask_2.NtSetInformationThread.system	OK	0x00000000	-	00000000 thread=2 process=2
+q1440.mask.process_mask_2.SetThreadAffinityMask.0	OK	0x00000000	-	0/87 thread=2 process=2
+q1440.mask.process_mask_2.SetThreadAffinityMask.first	OK	0x00000000	-	0/87 thread=2 process=2
+q1440.mask.process_mask_2.SetThreadAffinityMask.second	OK	0x00000000	-	2/77 thread=2 process=2
+q1440.mask.process_mask_2.SetThreadAffinityMask.first_and_second	OK	0x00000000	-	2/77 thread=2 process=2
+q1440.mask.process_mask_2.SetThreadAffinityMask.one_above_the_system	OK	0x00000000	-	0/87 thread=2 process=2
+q1440.mask.process_mask_2.SetThreadAffinityMask.all_bits	OK	0x00000000	-	2/77 thread=2 process=2
+q1440.mask.process_mask_2.SetThreadAffinityMask.only_above_the_system	OK	0x00000000	-	0/87 thread=2 process=2
+q1440.mask.process_mask_2.SetThreadAffinityMask.highest_bit	OK	0x00000000	-	0/87 thread=2 process=2
+q1440.mask.process_mask_2.SetThreadAffinityMask.system	OK	0x00000000	-	2/77 thread=2 process=2
+q1440.mask.process_mask_2.SetProcessAffinityMask.0	OK	0x00000000	-	0/87 thread=2 process=2
+q1440.mask.process_mask_2.SetProcessAffinityMask.first	OK	0x00000000	-	1/77 thread=1 process=1
+q1440.mask.process_mask_2.SetProcessAffinityMask.second	OK	0x00000000	-	1/77 thread=2 process=2
+q1440.mask.process_mask_2.SetProcessAffinityMask.first_and_second	OK	0x00000000	-	1/77 thread=3 process=3
+q1440.mask.process_mask_2.SetProcessAffinityMask.one_above_the_system	OK	0x00000000	-	0/87 thread=2 process=2
+q1440.mask.process_mask_2.SetProcessAffinityMask.all_bits	OK	0x00000000	-	0/87 thread=2 process=2
+q1440.mask.process_mask_2.SetProcessAffinityMask.only_above_the_system	OK	0x00000000	-	0/87 thread=2 process=2
+q1440.mask.process_mask_2.SetProcessAffinityMask.highest_bit	OK	0x00000000	-	0/87 thread=2 process=2
+q1440.mask.process_mask_2.SetProcessAffinityMask.system	OK	0x00000000	-	1/77 thread=F process=F
+q1440.mask.end	INFO	-	-	starts=1
+q1440.child.nothing	OK	0x00000000	-	[new thread: mask=F sets=0] [pool thread: mask=F sets=0] child: processors=4 mask=F environment=4 process=F system=F thread=F default sets=0 thread sets=0
+q1440.child.pinned_thread	OK	0x00000000	-	SetThreadAffinityMask=F [new thread: mask=F sets=0] [pool thread: mask=F sets=0] child: processors=4 mask=F environment=4 process=F system=F thread=F default sets=0 thread sets=0
+q1440.child.pinned_process	OK	0x00000000	-	SetProcessAffinityMask=1 [new thread: mask=2 sets=0] [pool thread: mask=2 sets=0] child: processors=4 mask=F environment=4 process=2 system=F thread=2 default sets=0 thread sets=0
+q1440.child.thread_with_CPU_sets	OK	0x00000000	-	SetThreadSelectedCpuSets=1 [new thread: mask=F sets=0] [pool thread: mask=F sets=0] child: processors=4 mask=F environment=4 process=F system=F thread=F default sets=0 thread sets=0
+q1440.child.process_with_CPU_sets	OK	0x00000000	-	SetProcessDefaultCpuSets=1 [new thread: mask=F sets=0] [pool thread: mask=F sets=0] child: processors=4 mask=F environment=4 process=F system=F thread=F default sets=0 thread sets=0
+q1440.child.pinned_thread.cmd_start_affinity_1	OK	0x00000000	-	SetThreadAffinityMask=F [new thread: mask=F sets=0] [pool thread: mask=F sets=0] child: processors=4 mask=F environment=4 process=1 system=F thread=1 default sets=0 thread sets=0
+q1440.child.cmd_start_affinity_2	OK	0x00000000	-	[new thread: mask=F sets=0] [pool thread: mask=F sets=0] child: processors=4 mask=F environment=4 process=2 system=F thread=2 default sets=0 thread sets=0
+q1440.child.cmd	OK	0x00000000	-	[new thread: mask=F sets=0] [pool thread: mask=F sets=0] child: processors=4 mask=F environment=4 process=F system=F thread=F default sets=0 thread sets=0
+q1440.child.end	INFO	-	-	starts=9
+q1440.pdh.PdhEnumObjectItems.Processor	OK	0x00000000	-	00000000 instances=0|1|2|3|_Total| counters=% Processor Time|% User Time|% Privileged Time|Interrupts/sec|% DPC Time|% Interrupt Time|DPCs Queued/sec|DPC Rate|% Idle Time|% C1 Time|% C2 Time|% C3 Time|C1 Transitions/sec|C2 Transitions/sec|C3 Transitions/sec|
+q1440.pdh.PdhEnumObjectItems.Processor Information	OK	0x00000000	-	00000000 instances=0,0|0,1|0,2|0,3|0,_Total|_Total| counters=Actual Frequency|Performance Limit Flags|% Performance Limit|% Privileged Utility|% Processor Utility|% Processor Performance|Idle Break Events/sec|Average Idle Time|Clock Interrupts/sec|Processor State Flags|% of Maximum Frequency|Processor Frequency|Parking Status|% Priority Time|C3 Transitions/sec|C2 Transitions/sec|C1 Transitions/sec|% C3 Time|% C2 Time|% C1 Time|% Idle Time|DPC Rate|DPCs Queued/sec|% Interrupt Time|% DPC Time|Interrupts/sec|% Privileged Time|% User Time|% Processor Time|
+q1440.pdh.PdhEnumObjectItems.Processor Performance	OK	0x00000000	-	00000000 instances=PPM_Processor_0|PPM_Processor_1|PPM_Processor_2|PPM_Processor_3| counters=Processor Frequency|% of Maximum Frequency|Processor State Flags|
+q1440.pdh.PdhExpandCounterPath.0	OK	0x00000000	-	00000000 \\runnervm8z2it\Processor(0)\% Processor Time|\\runnervm8z2it\Processor(1)\% Processor Time|\\runnervm8z2it\Processor(2)\% Processor Time|\\runnervm8z2it\Processor(3)\% Processor Time|\\runnervm8z2it\Processor(_Total)\% Processor Time|
+q1440.pdh.PdhExpandCounterPath.1	OK	0x00000000	-	00000000 \\runnervm8z2it\Processor Information(0,0)\% Processor Time|\\runnervm8z2it\Processor Information(0,1)\% Processor Time|\\runnervm8z2it\Processor Information(0,2)\% Processor Time|\\runnervm8z2it\Processor Information(0,3)\% Processor Time|\\runnervm8z2it\Processor Information(0,_Total)\% Processor Time|\\runnervm8z2it\Processor Information(_Total)\% Processor Time|
+q1440.pdh.PdhExpandCounterPath.2	OK	0x00000000	-	00000000 \\runnervm8z2it\Processor Information(0,0)\% Processor Time|\\runnervm8z2it\Processor Information(0,1)\% Processor Time|\\runnervm8z2it\Processor Information(0,2)\% Processor Time|\\runnervm8z2it\Processor Information(0,3)\% Processor Time|\\runnervm8z2it\Processor Information(0,_Total)\% Processor Time|
+q1440.pdh.PdhExpandCounterPath.3	OK	0x00000000	-	00000000 \\runnervm8z2it\Processor Information(_Total)\Actual Frequency|\\runnervm8z2it\Processor Information(_Total)\Performance Limit Flags|\\runnervm8z2it\Processor Information(_Total)\% Performance Limit|\\runnervm8z2it\Processor Information(_Total)\% Privileged Utility|\\runnervm8z2it\Processor Information(_Total)\% Processor Utility|\\runnervm8z2it\Processor Information(_Total)\% Processor Performance|\\runnervm8z2it\Processor Information(_Total)\Idle Break Events/sec|\\runnervm8z2it\Processor Information(_Total)\Average Idle Time|\\runnervm8z2it\Processor Information(_Total)\Clock Interrupts/sec|\\runnervm8z2it\Processor Information(_Total)\Processor State Flags|\\runnervm8z2it\Processor Information(_Total)\% of Maximum Frequency|\\runnervm8z2it\Processor Information(_Total)\Processor Frequency|\\runnervm8z2it\Processor Information(_Total)\Parking Status|\\runnervm8z2it\Processor Information(_Total)\% Priority Time|\\runnervm8z2it\Processor Information(_Total)\C3 Transitions/sec|\\runnervm8z2it\Processor Information(_Total)\C2 Transitions/sec|\\runnervm8z2it\Processor Information(_Total)\C1 Transitions/sec|\\runnervm8z2it\Processor Information(_Total)\% C3 Time|\\runnervm8z2it\Processor Information(_Total)\% C2 Time|\\runnervm8z2it\Processor Information(_Total)\% C1 Time|\\runnervm8z2it\Processor Information(_Total)\% Idle Time|\\runnervm8z2it\Processor Information(_Total)\DPC Rate|\\runnervm8z2it\Processor Information(_Total)\DPCs Queued/sec|\\runnervm8z2it\Processor Information(_Total)\% Interrupt Time|\\runnervm8z2it\Processor Information(_Total)\% DPC Time|\\runnervm8z2it\Processor Information(_Total)\Interrupts/sec|\\runnervm8z2it\Processor Information(_Total)\% Privileged Time|\\runnervm8z2it\Processor Information(_Total)\% User Time|\\runnervm8z2it\Processor Information(_Total)\% Processor Time|
+q1440.pdh.PdhExpandCounterPath.4	OK	0x00000000	-	00000000 \\runnervm8z2it\Processor Information(0,0)\% Processor Utility|
+q1440.pdh.PdhExpandWildCardPath.0	OK	0x00000000	-	00000000 \\runnervm8z2it\Processor(0)\% Processor Time|\\runnervm8z2it\Processor(1)\% Processor Time|\\runnervm8z2it\Processor(2)\% Processor Time|\\runnervm8z2it\Processor(3)\% Processor Time|\\runnervm8z2it\Processor(_Total)\% Processor Time|
+q1440.pdh.PdhExpandWildCardPath.1	OK	0x00000000	-	00000000 \\runnervm8z2it\Processor Information(0,0)\% Processor Time|\\runnervm8z2it\Processor Information(0,1)\% Processor Time|\\runnervm8z2it\Processor Information(0,2)\% Processor Time|\\runnervm8z2it\Processor Information(0,3)\% Processor Time|\\runnervm8z2it\Processor Information(0,_Total)\% Processor Time|\\runnervm8z2it\Processor Information(_Total)\% Processor Time|
+q1440.pdh.PdhExpandWildCardPath.2	OK	0x00000000	-	00000000 \\runnervm8z2it\Processor Information(0,0)\% Processor Time|\\runnervm8z2it\Processor Information(0,1)\% Processor Time|\\runnervm8z2it\Processor Information(0,2)\% Processor Time|\\runnervm8z2it\Processor Information(0,3)\% Processor Time|\\runnervm8z2it\Processor Information(0,_Total)\% Processor Time|
+q1440.pdh.PdhExpandWildCardPath.3	OK	0x00000000	-	00000000 \\runnervm8z2it\Processor Information(_Total)\Actual Frequency|\\runnervm8z2it\Processor Information(_Total)\Performance Limit Flags|\\runnervm8z2it\Processor Information(_Total)\% Performance Limit|\\runnervm8z2it\Processor Information(_Total)\% Privileged Utility|\\runnervm8z2it\Processor Information(_Total)\% Processor Utility|\\runnervm8z2it\Processor Information(_Total)\% Processor Performance|\\runnervm8z2it\Processor Information(_Total)\Idle Break Events/sec|\\runnervm8z2it\Processor Information(_Total)\Average Idle Time|\\runnervm8z2it\Processor Information(_Total)\Clock Interrupts/sec|\\runnervm8z2it\Processor Information(_Total)\Processor State Flags|\\runnervm8z2it\Processor Information(_Total)\% of Maximum Frequency|\\runnervm8z2it\Processor Information(_Total)\Processor Frequency|\\runnervm8z2it\Processor Information(_Total)\Parking Status|\\runnervm8z2it\Processor Information(_Total)\% Priority Time|\\runnervm8z2it\Processor Information(_Total)\C3 Transitions/sec|\\runnervm8z2it\Processor Information(_Total)\C2 Transitions/sec|\\runnervm8z2it\Processor Information(_Total)\C1 Transitions/sec|\\runnervm8z2it\Processor Information(_Total)\% C3 Time|\\runnervm8z2it\Processor Information(_Total)\% C2 Time|\\runnervm8z2it\Processor Information(_Total)\% C1 Time|\\runnervm8z2it\Processor Information(_Total)\% Idle Time|\\runnervm8z2it\Processor Information(_Total)\DPC Rate|\\runnervm8z2it\Processor Information(_Total)\DPCs Queued/sec|\\runnervm8z2it\Processor Information(_Total)\% Interrupt Time|\\runnervm8z2it\Processor Information(_Total)\% DPC Time|\\runnervm8z2it\Processor Information(_Total)\Interrupts/sec|\\runnervm8z2it\Processor Information(_Total)\% Privileged Time|\\runnervm8z2it\Processor Information(_Total)\% User Time|\\runnervm8z2it\Processor Information(_Total)\% Processor Time|
+q1440.pdh.PdhExpandWildCardPath.4	OK	0x00000000	-	00000000 \\runnervm8z2it\Processor Information(0,0)\% Processor Utility|
+q1440.pdh.end	INFO	-	-	starts=1
+q1440.power.PowerSettingRegisterNotification.GUID_CONSOLE_DISPLAY_STATE	OK	0x00000000	-	0/0 handle=yes calls before the return=0 after 300 ms=1 type=8013 length=4 value=1 thread=another unregister=0
+q1440.power.PowerSettingRegisterNotification.GUID_ACDC_POWER_SOURCE	OK	0x00000000	-	0/0 handle=yes calls before the return=0 after 300 ms=1 type=8013 length=4 value=0 thread=another unregister=0
+q1440.power.PowerSettingRegisterNotification.GUID_POWERSCHEME_PERSONALITY	OK	0x00000000	-	0/0 handle=yes calls before the return=0 after 300 ms=1 type=8013 length=16 value=2355003354 thread=another unregister=0
+q1440.power.PowerSettingRegisterNotification.GUID_POWER_SAVING_STATUS	OK	0x00000000	-	0/0 handle=yes calls before the return=0 after 300 ms=1 type=8013 length=4 value=0 thread=another unregister=0
+q1440.power.PowerSettingRegisterNotification.GUID_BATTERY_PERCENTAGE_REMAINING	OK	0x00000000	-	0/0 handle=yes calls before the return=0 after 300 ms=0 type=0 length=0 value=0 unregister=0
+q1440.power.PowerSettingRegisterNotification.GUID_SESSION_USER_PRESENCE	OK	0x00000000	-	0/0 handle=yes calls before the return=0 after 300 ms=1 type=8013 length=4 value=0 thread=another unregister=0
+q1440.power.PowerSettingRegisterNotification.unknown	OK	0x00000000	-	0/0 handle=yes calls before the return=0 after 300 ms=0 type=0 length=0 value=0 unregister=0
+q1440.power.RegisterPowerSettingNotification.GUID_CONSOLE_DISPLAY_STATE	OK	0x00000000	-	0/0 handle=yes calls before the return=0 after 300 ms=1 type=8013 length=4 value=1 thread=another unregister=1
+q1440.power.RegisterPowerSettingNotification.GUID_ACDC_POWER_SOURCE	OK	0x00000000	-	0/0 handle=yes calls before the return=0 after 300 ms=1 type=8013 length=4 value=0 thread=another unregister=1
+q1440.power.RegisterPowerSettingNotification.GUID_POWERSCHEME_PERSONALITY	OK	0x00000000	-	0/0 handle=yes calls before the return=0 after 300 ms=1 type=8013 length=16 value=2355003354 thread=another unregister=1
+q1440.power.RegisterPowerSettingNotification.GUID_POWER_SAVING_STATUS	OK	0x00000000	-	0/0 handle=yes calls before the return=0 after 300 ms=1 type=8013 length=4 value=0 thread=another unregister=1
+q1440.power.RegisterPowerSettingNotification.GUID_BATTERY_PERCENTAGE_REMAINING	OK	0x00000000	-	0/0 handle=yes calls before the return=0 after 300 ms=0 type=0 length=0 value=0 unregister=1
+q1440.power.RegisterPowerSettingNotification.GUID_SESSION_USER_PRESENCE	OK	0x00000000	-	0/0 handle=yes calls before the return=0 after 300 ms=1 type=8013 length=4 value=0 thread=another unregister=1
+q1440.power.RegisterPowerSettingNotification.unknown	OK	0x00000000	-	0/0 handle=yes calls before the return=0 after 300 ms=0 type=0 length=0 value=0 unregister=1
+q1440.power.end	INFO	-	-	starts=1

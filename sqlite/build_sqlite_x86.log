@@ -1,0 +1,21 @@
+sqlite3.c
+sqlite_vfs_suite.c
+
+=== dumpbin ===
+
+Dump of file out\sqlite\bin\x86\sqlite_vfs_test.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+
+  Summary
+
+       14000 .data
+        1000 .fptable
+       20000 .rdata
+        B000 .reloc
+      11F000 .text
+

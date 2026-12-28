@@ -1,0 +1,1512 @@
+#oracle v2 suite=q1440pairs2 ptr=4 groups=2
+q1440.p3.other_1	OK	0x00000000	-	no handler 0
+q1440.p3.strcpy_s fit	OK	0x00000000	-	m 0 e-1 h0 "abc$" | u 0 e-1 h0 "abc$"
+q1440.p3.strcpy_s short	OK	0x00000000	-	m 34 e34 h0 "$bc" | u 34 e34 h1 "$bc"
+q1440.p3.strcpy_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.strcpy_s dNULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.strcpy_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3.strcpy_s big	OK	0x00000000	-	m 0 e-1 h0 "abc$" | u 0 e-1 h0 "abc$"
+q1440.p3.strcat_s unterm	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3.strcat_s fit	OK	0x00000000	-	m 0 e-1 h0 "xabc$" | u 0 e-1 h0 "xabc$"
+q1440.p3.strcat_s short	OK	0x00000000	-	m 34 e34 h0 "$abc" | u 34 e34 h1 "$abc"
+q1440.p3.strcat_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$$" | u 22 e22 h1 "$$"
+q1440.p3.strcat_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.wcscpy_s fit	OK	0x00000000	-	m 0 e-1 h0 "abc$" | u 0 e-1 h0 "abc$"
+q1440.p3.wcscpy_s short	OK	0x00000000	-	m 34 e34 h0 "$bc" | u 34 e34 h1 "$bc"
+q1440.p3.wcscpy_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.wcscpy_s dNULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.wcscpy_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3.wcscpy_s big	OK	0x00000000	-	m 0 e-1 h0 "abc$" | u 0 e-1 h0 "abc$"
+q1440.p3.wcscat_s unterm	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3.wcscat_s fit	OK	0x00000000	-	m 0 e-1 h0 "xabc$" | u 0 e-1 h0 "xabc$"
+q1440.p3.wcscat_s short	OK	0x00000000	-	m 34 e34 h0 "$abc" | u 34 e34 h1 "$abc"
+q1440.p3.wcscat_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$$" | u 22 e22 h1 "$$"
+q1440.p3.wcscat_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._mbscpy_s fit	OK	0x00000000	-	m 0 e-1 h0 "abc$" | u 0 e-1 h0 "abc$"
+q1440.p3._mbscpy_s short	OK	0x00000000	-	m 34 e34 h0 "$bc" | u 34 e34 h1 "$bc"
+q1440.p3._mbscpy_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._mbscpy_s dNULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._mbscpy_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._mbscpy_s big	OK	0x00000000	-	m 0 e-1 h0 "abc$" | u 0 e-1 h0 "abc$"
+q1440.p3._mbscat_s unterm	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._mbscat_s fit	OK	0x00000000	-	m 0 e-1 h0 "xabc$" | u 0 e-1 h0 "xabc$"
+q1440.p3._mbscat_s short	OK	0x00000000	-	m 34 e34 h0 "$abc" | u 34 e34 h1 "$abc"
+q1440.p3._mbscat_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$$" | u 22 e22 h1 "$$"
+q1440.p3._mbscat_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.strncpy_s fit	OK	0x00000000	-	m 0 e-1 h0 "abc$" | u 0 e-1 h0 "abc$"
+q1440.p3.strncpy_s short	OK	0x00000000	-	m 34 e34 h0 "$bc" | u 34 e34 h1 "$bc"
+q1440.p3.strncpy_s trunc	OK	0x00000000	-	m 80 e-1 h0 "ab$" | u 80 e-1 h0 "ab$"
+q1440.p3.strncpy_s truncfit	OK	0x00000000	-	m 0 e-1 h0 "abcdef$" | u 0 e-1 h0 "abcdef$"
+q1440.p3.strncpy_s n0	OK	0x00000000	-	m 0 e-1 h0 "$" | u 0 e-1 h0 "$"
+q1440.p3.strncpy_s 0,0,0,0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3.strncpy_s dNULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.strncpy_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.strncpy_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3.strncpy_s sNULLn0	OK	0x00000000	-	m 0 e-1 h0 "$" | u 0 e-1 h0 "$"
+q1440.p3.strncpy_s nbig	OK	0x00000000	-	m 0 e-1 h0 "abc$" | u 0 e-1 h0 "abc$"
+q1440.p3.strncpy_s trunc1	OK	0x00000000	-	m 80 e-1 h0 "$" | u 80 e-1 h0 "$"
+q1440.p3.strncat_s fit	OK	0x00000000	-	m 0 e-1 h0 "xabc$" | u 0 e-1 h0 "xabc$"
+q1440.p3.strncat_s short	OK	0x00000000	-	m 34 e34 h0 "$abc" | u 34 e34 h1 "$abc"
+q1440.p3.strncat_s trunc	OK	0x00000000	-	m 80 e-1 h0 "xab$" | u 80 e-1 h0 "xab$"
+q1440.p3.strncat_s truncfull	OK	0x00000000	-	m 80 e-1 h0 "xy$" | u 80 e-1 h0 "xy$"
+q1440.p3.strncat_s unterm	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3.strncat_s n0	OK	0x00000000	-	m 0 e-1 h0 "x$" | u 0 e-1 h0 "x$"
+q1440.p3.strncat_s untermn0	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3.strncat_s sNULLn0	OK	0x00000000	-	m 0 e-1 h0 "x$" | u 0 e-1 h0 "x$"
+q1440.p3.strncat_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$$" | u 22 e22 h1 "$$"
+q1440.p3.strncat_s 0,0,0,0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3.wcsncpy_s fit	OK	0x00000000	-	m 0 e-1 h0 "abc$" | u 0 e-1 h0 "abc$"
+q1440.p3.wcsncpy_s short	OK	0x00000000	-	m 34 e34 h0 "$bc" | u 34 e34 h1 "$bc"
+q1440.p3.wcsncpy_s trunc	OK	0x00000000	-	m 80 e-1 h0 "ab$" | u 80 e-1 h0 "ab$"
+q1440.p3.wcsncpy_s truncfit	OK	0x00000000	-	m 0 e-1 h0 "abcdef$" | u 0 e-1 h0 "abcdef$"
+q1440.p3.wcsncpy_s n0	OK	0x00000000	-	m 0 e-1 h0 "$" | u 0 e-1 h0 "$"
+q1440.p3.wcsncpy_s 0,0,0,0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3.wcsncpy_s dNULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.wcsncpy_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.wcsncpy_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3.wcsncpy_s sNULLn0	OK	0x00000000	-	m 0 e-1 h0 "$" | u 0 e-1 h0 "$"
+q1440.p3.wcsncpy_s nbig	OK	0x00000000	-	m 0 e-1 h0 "abc$" | u 0 e-1 h0 "abc$"
+q1440.p3.wcsncpy_s trunc1	OK	0x00000000	-	m 80 e-1 h0 "$" | u 80 e-1 h0 "$"
+q1440.p3.wcsncat_s fit	OK	0x00000000	-	m 0 e-1 h0 "xabc$" | u 0 e-1 h0 "xabc$"
+q1440.p3.wcsncat_s short	OK	0x00000000	-	m 34 e34 h0 "$abc" | u 34 e34 h1 "$abc"
+q1440.p3.wcsncat_s trunc	OK	0x00000000	-	m 80 e-1 h0 "xab$" | u 80 e-1 h0 "xab$"
+q1440.p3.wcsncat_s truncfull	OK	0x00000000	-	m 80 e-1 h0 "xy$" | u 80 e-1 h0 "xy$"
+q1440.p3.wcsncat_s unterm	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3.wcsncat_s n0	OK	0x00000000	-	m 0 e-1 h0 "x$" | u 0 e-1 h0 "x$"
+q1440.p3.wcsncat_s untermn0	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3.wcsncat_s sNULLn0	OK	0x00000000	-	m 0 e-1 h0 "x$" | u 0 e-1 h0 "x$"
+q1440.p3.wcsncat_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$$" | u 22 e22 h1 "$$"
+q1440.p3.wcsncat_s 0,0,0,0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._mbsncpy_s fit	OK	0x00000000	-	m 0 e-1 h0 "abc$" | u 0 e-1 h0 "abc$"
+q1440.p3._mbsncpy_s short	OK	0x00000000	-	m 34 e34 h0 "$bc" | u 34 e34 h1 "$bc"
+q1440.p3._mbsncpy_s trunc	OK	0x00000000	-	m 80 e-1 h0 "ab$" | u 80 e-1 h0 "ab$"
+q1440.p3._mbsncpy_s truncfit	OK	0x00000000	-	m 0 e-1 h0 "abcdef$" | u 0 e-1 h0 "abcdef$"
+q1440.p3._mbsncpy_s n0	OK	0x00000000	-	m 0 e-1 h0 "$" | u 0 e-1 h0 "$"
+q1440.p3._mbsncpy_s 0,0,0,0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._mbsncpy_s dNULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._mbsncpy_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._mbsncpy_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._mbsncpy_s sNULLn0	OK	0x00000000	-	m 0 e-1 h0 "$" | u 0 e-1 h0 "$"
+q1440.p3._mbsncpy_s nbig	OK	0x00000000	-	m 0 e-1 h0 "abc$" | u 0 e-1 h0 "abc$"
+q1440.p3._mbsncpy_s trunc1	OK	0x00000000	-	m 80 e-1 h0 "$" | u 80 e-1 h0 "$"
+q1440.p3._mbsncat_s fit	OK	0x00000000	-	m 0 e-1 h0 "xabc$" | u 0 e-1 h0 "xabc$"
+q1440.p3._mbsncat_s short	OK	0x00000000	-	m 34 e34 h0 "$abc" | u 34 e34 h1 "$abc"
+q1440.p3._mbsncat_s trunc	OK	0x00000000	-	m 80 e-1 h0 "xab$" | u 80 e-1 h0 "xab$"
+q1440.p3._mbsncat_s truncfull	OK	0x00000000	-	m 80 e-1 h0 "xy$" | u 80 e-1 h0 "xy$"
+q1440.p3._mbsncat_s unterm	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._mbsncat_s n0	OK	0x00000000	-	m 0 e-1 h0 "x$" | u 0 e-1 h0 "x$"
+q1440.p3._mbsncat_s untermn0	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._mbsncat_s sNULLn0	OK	0x00000000	-	m 0 e-1 h0 "x$" | u 0 e-1 h0 "x$"
+q1440.p3._mbsncat_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$$" | u 22 e22 h1 "$$"
+q1440.p3._mbsncat_s 0,0,0,0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._mbsnbcpy_s fit	OK	0x00000000	-	m 0 e-1 h0 "abc$" | u 0 e-1 h0 "abc$"
+q1440.p3._mbsnbcpy_s short	OK	0x00000000	-	m 34 e34 h0 "$bc" | u 34 e34 h1 "$bc"
+q1440.p3._mbsnbcpy_s trunc	OK	0x00000000	-	m 80 e-1 h0 "ab$" | u 80 e-1 h0 "ab$"
+q1440.p3._mbsnbcpy_s truncfit	OK	0x00000000	-	m 0 e-1 h0 "abcdef$" | u 0 e-1 h0 "abcdef$"
+q1440.p3._mbsnbcpy_s n0	OK	0x00000000	-	m 0 e-1 h0 "$" | u 0 e-1 h0 "$"
+q1440.p3._mbsnbcpy_s 0,0,0,0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._mbsnbcpy_s dNULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._mbsnbcpy_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._mbsnbcpy_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._mbsnbcpy_s sNULLn0	OK	0x00000000	-	m 0 e-1 h0 "$" | u 0 e-1 h0 "$"
+q1440.p3._mbsnbcpy_s nbig	OK	0x00000000	-	m 0 e-1 h0 "abc$" | u 0 e-1 h0 "abc$"
+q1440.p3._mbsnbcpy_s trunc1	OK	0x00000000	-	m 80 e-1 h0 "$" | u 80 e-1 h0 "$"
+q1440.p3._mbsnbcat_s fit	OK	0x00000000	-	m 0 e-1 h0 "xabc$" | u 0 e-1 h0 "xabc$"
+q1440.p3._mbsnbcat_s short	OK	0x00000000	-	m 34 e34 h0 "$abc" | u 34 e34 h1 "$abc"
+q1440.p3._mbsnbcat_s trunc	OK	0x00000000	-	m 80 e-1 h0 "xab$" | u 80 e-1 h0 "xab$"
+q1440.p3._mbsnbcat_s truncfull	OK	0x00000000	-	m 80 e-1 h0 "xy$" | u 80 e-1 h0 "xy$"
+q1440.p3._mbsnbcat_s unterm	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._mbsnbcat_s n0	OK	0x00000000	-	m 0 e-1 h0 "x$" | u 0 e-1 h0 "x$"
+q1440.p3._mbsnbcat_s untermn0	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._mbsnbcat_s sNULLn0	OK	0x00000000	-	m 0 e-1 h0 "x$" | u 0 e-1 h0 "x$"
+q1440.p3._mbsnbcat_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$$" | u 22 e22 h1 "$$"
+q1440.p3._mbsnbcat_s 0,0,0,0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._strlwr_s ok	OK	0x00000000	-	m 0 e-1 h0 "ab$" | u 0 e-1 h0 "ab$"
+q1440.p3._strlwr_s unterm	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._strlwr_s size0	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._strlwr_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._strlwr_s NULL0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._strupr_s ok	OK	0x00000000	-	m 0 e-1 h0 "AB$" | u 0 e-1 h0 "AB$"
+q1440.p3._strupr_s unterm	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._strupr_s size0	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._strupr_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._strupr_s NULL0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wcslwr_s ok	OK	0x00000000	-	m 0 e-1 h0 "ab$" | u 0 e-1 h0 "ab$"
+q1440.p3._wcslwr_s unterm	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._wcslwr_s size0	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._wcslwr_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wcslwr_s NULL0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wcsupr_s ok	OK	0x00000000	-	m 0 e-1 h0 "AB$" | u 0 e-1 h0 "AB$"
+q1440.p3._wcsupr_s unterm	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._wcsupr_s size0	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._wcsupr_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wcsupr_s NULL0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._mbslwr_s ok	OK	0x00000000	-	m 0 e-1 h0 "ab$" | u 0 e-1 h0 "ab$"
+q1440.p3._mbslwr_s unterm	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._mbslwr_s size0	OK	0x00000000	-	m 22 e22 h0 "a" | u 22 e22 h1 "a"
+q1440.p3._mbslwr_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._mbslwr_s NULL0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._mbsupr_s ok	OK	0x00000000	-	m 0 e-1 h0 "AB$" | u 0 e-1 h0 "AB$"
+q1440.p3._mbsupr_s unterm	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._mbsupr_s size0	OK	0x00000000	-	m 22 e22 h0 "a" | u 22 e22 h1 "a"
+q1440.p3._mbsupr_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._mbsupr_s NULL0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._strset_s ok	OK	0x00000000	-	m 0 e-1 h0 "qq$" | u 0 e-1 h0 "qq$"
+q1440.p3._strset_s unterm	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._strset_s size0	OK	0x00000000	-	m 22 e22 h0 "a" | u 22 e22 h1 "a"
+q1440.p3._strset_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._strset_s zero	OK	0x00000000	-	m 0 e-1 h0 "$$$" | u 0 e-1 h0 "$$$"
+q1440.p3._wcsset_s ok	OK	0x00000000	-	m 0 e-1 h0 "qq$" | u 0 e-1 h0 "qq$"
+q1440.p3._wcsset_s unterm	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._wcsset_s size0	OK	0x00000000	-	m 22 e22 h0 "a" | u 22 e22 h1 "a"
+q1440.p3._wcsset_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wcsset_s zero	OK	0x00000000	-	m 0 e-1 h0 "$$$" | u 0 e-1 h0 "$$$"
+q1440.p3._mbsset_s ok	OK	0x00000000	-	m 0 e-1 h0 "qq$" | u 0 e-1 h0 "qq$"
+q1440.p3._mbsset_s unterm	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._mbsset_s size0	OK	0x00000000	-	m 22 e22 h0 "a" | u 22 e22 h1 "a"
+q1440.p3._mbsset_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._mbsset_s zero	OK	0x00000000	-	m 0 e-1 h0 "$$$" | u 0 e-1 h0 "$$$"
+q1440.p3._strnset_s ok	OK	0x00000000	-	m 0 e-1 h0 "qB$" | u 0 e-1 h0 "qB$"
+q1440.p3._strnset_s more	OK	0x00000000	-	m 0 e-1 h0 "qq$" | u 0 e-1 h0 "qq$"
+q1440.p3._strnset_s unterm	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._strnset_s untermn1	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._strnset_s 0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._strnset_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._strnset_s n0	OK	0x00000000	-	m 0 e-1 h0 "a$" | u 0 e-1 h0 "a$"
+q1440.p3._wcsnset_s ok	OK	0x00000000	-	m 0 e-1 h0 "qB$" | u 0 e-1 h0 "qB$"
+q1440.p3._wcsnset_s more	OK	0x00000000	-	m 0 e-1 h0 "qq$" | u 0 e-1 h0 "qq$"
+q1440.p3._wcsnset_s unterm	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._wcsnset_s untermn1	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._wcsnset_s 0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._wcsnset_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wcsnset_s n0	OK	0x00000000	-	m 0 e-1 h0 "a$" | u 0 e-1 h0 "a$"
+q1440.p3._mbsnset_s ok	OK	0x00000000	-	m 0 e-1 h0 "qB$" | u 0 e-1 h0 "qB$"
+q1440.p3._mbsnset_s more	OK	0x00000000	-	m 0 e-1 h0 "qq$" | u 0 e-1 h0 "qq$"
+q1440.p3._mbsnset_s unterm	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._mbsnset_s untermn1	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._mbsnset_s 0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._mbsnset_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._mbsnset_s n0	OK	0x00000000	-	m 0 e-1 h0 "a$" | u 0 e-1 h0 "a$"
+q1440.p3._mbsnbset_s ok	OK	0x00000000	-	m 0 e-1 h0 "qB$" | u 0 e-1 h0 "qB$"
+q1440.p3._mbsnbset_s more	OK	0x00000000	-	m 0 e-1 h0 "qq$" | u 0 e-1 h0 "qq$"
+q1440.p3._mbsnbset_s unterm	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._mbsnbset_s untermn1	OK	0x00000000	-	m 22 e22 h0 "$B" | u 22 e22 h1 "$B"
+q1440.p3._mbsnbset_s 0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._mbsnbset_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._mbsnbset_s n0	OK	0x00000000	-	m 0 e-1 h0 "a$" | u 0 e-1 h0 "a$"
+q1440.p3._itoa_s ok	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._itoa_s short	OK	0x00000000	-	m 34 e34 h0 "$21" | u 34 e34 h1 "$21"
+q1440.p3._itoa_s exact	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._itoa_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._itoa_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._itoa_s radix1	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._itoa_s radix37	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._itoa_s neg	OK	0x00000000	-	m 0 e-1 h0 "-123$" | u 0 e-1 h0 "-123$"
+q1440.p3._itoa_s negshort	OK	0x00000000	-	m 34 e34 h0 "$321" | u 34 e34 h1 "$321"
+q1440.p3._itoa_s neg16	OK	0x00000000	-	m 0 e-1 h0 "ffffff85$" | u 0 e-1 h0 "ffffff85$"
+q1440.p3._itoa_s size1	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h1 "$"
+q1440.p3._itow_s ok	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._itow_s short	OK	0x00000000	-	m 34 e34 h0 "$21" | u 34 e34 h1 "$21"
+q1440.p3._itow_s exact	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._itow_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._itow_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._itow_s radix1	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._itow_s radix37	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._itow_s neg	OK	0x00000000	-	m 0 e-1 h0 "-123$" | u 0 e-1 h0 "-123$"
+q1440.p3._itow_s negshort	OK	0x00000000	-	m 34 e34 h0 "$321" | u 34 e34 h1 "$321"
+q1440.p3._itow_s neg16	OK	0x00000000	-	m 0 e-1 h0 "ffffff85$" | u 0 e-1 h0 "ffffff85$"
+q1440.p3._itow_s size1	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h1 "$"
+q1440.p3._ltoa_s ok	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._ltoa_s short	OK	0x00000000	-	m 34 e34 h0 "$21" | u 34 e34 h1 "$21"
+q1440.p3._ltoa_s exact	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._ltoa_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ltoa_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ltoa_s radix1	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._ltoa_s radix37	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._ltoa_s neg	OK	0x00000000	-	m 0 e-1 h0 "-123$" | u 0 e-1 h0 "-123$"
+q1440.p3._ltoa_s negshort	OK	0x00000000	-	m 34 e34 h0 "$321" | u 34 e34 h1 "$321"
+q1440.p3._ltoa_s neg16	OK	0x00000000	-	m 0 e-1 h0 "ffffff85$" | u 0 e-1 h0 "ffffff85$"
+q1440.p3._ltoa_s size1	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h1 "$"
+q1440.p3._ltow_s ok	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._ltow_s short	OK	0x00000000	-	m 34 e34 h0 "$21" | u 34 e34 h1 "$21"
+q1440.p3._ltow_s exact	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._ltow_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ltow_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ltow_s radix1	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._ltow_s radix37	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._ltow_s neg	OK	0x00000000	-	m 0 e-1 h0 "-123$" | u 0 e-1 h0 "-123$"
+q1440.p3._ltow_s negshort	OK	0x00000000	-	m 34 e34 h0 "$321" | u 34 e34 h1 "$321"
+q1440.p3._ltow_s neg16	OK	0x00000000	-	m 0 e-1 h0 "ffffff85$" | u 0 e-1 h0 "ffffff85$"
+q1440.p3._ltow_s size1	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h1 "$"
+q1440.p3._ultoa_s ok	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._ultoa_s short	OK	0x00000000	-	m 34 e34 h0 "$21" | u 34 e34 h1 "$21"
+q1440.p3._ultoa_s exact	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._ultoa_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ultoa_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ultoa_s radix1	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._ultoa_s radix37	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._ultoa_s neg	OK	0x00000000	-	m 34 e34 h0 "$71769492" | u 34 e34 h1 "$71769492"
+q1440.p3._ultoa_s negshort	OK	0x00000000	-	m 34 e34 h0 "$717" | u 34 e34 h1 "$717"
+q1440.p3._ultoa_s neg16	OK	0x00000000	-	m 0 e-1 h0 "ffffff85$" | u 0 e-1 h0 "ffffff85$"
+q1440.p3._ultoa_s size1	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h1 "$"
+q1440.p3._ultow_s ok	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._ultow_s short	OK	0x00000000	-	m 34 e34 h0 "$21" | u 34 e34 h1 "$21"
+q1440.p3._ultow_s exact	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._ultow_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ultow_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ultow_s radix1	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._ultow_s radix37	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._ultow_s neg	OK	0x00000000	-	m 34 e34 h0 "$71769492" | u 34 e34 h1 "$71769492"
+q1440.p3._ultow_s negshort	OK	0x00000000	-	m 34 e34 h0 "$717" | u 34 e34 h1 "$717"
+q1440.p3._ultow_s neg16	OK	0x00000000	-	m 0 e-1 h0 "ffffff85$" | u 0 e-1 h0 "ffffff85$"
+q1440.p3._ultow_s size1	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h1 "$"
+q1440.p3._i64toa_s ok	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._i64toa_s short	OK	0x00000000	-	m 34 e34 h0 "$21" | u 34 e34 h1 "$21"
+q1440.p3._i64toa_s exact	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._i64toa_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._i64toa_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._i64toa_s radix1	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._i64toa_s radix37	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._i64toa_s neg	OK	0x00000000	-	m 0 e-1 h0 "-123$" | u 0 e-1 h0 "-123$"
+q1440.p3._i64toa_s negshort	OK	0x00000000	-	m 34 e34 h0 "$321" | u 34 e34 h1 "$321"
+q1440.p3._i64toa_s neg16	OK	0x00000000	-	m 0 e-1 h0 "ffffffffffffff..17" | u 0 e-1 h0 "ffffffffffffff..17"
+q1440.p3._i64toa_s size1	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h1 "$"
+q1440.p3._i64tow_s ok	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._i64tow_s short	OK	0x00000000	-	m 34 e34 h0 "$21" | u 34 e34 h1 "$21"
+q1440.p3._i64tow_s exact	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._i64tow_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._i64tow_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._i64tow_s radix1	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._i64tow_s radix37	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._i64tow_s neg	OK	0x00000000	-	m 0 e-1 h0 "-123$" | u 0 e-1 h0 "-123$"
+q1440.p3._i64tow_s negshort	OK	0x00000000	-	m 34 e34 h0 "$321" | u 34 e34 h1 "$321"
+q1440.p3._i64tow_s neg16	OK	0x00000000	-	m 0 e-1 h0 "ffffffffffffff..17" | u 0 e-1 h0 "ffffffffffffff..17"
+q1440.p3._i64tow_s size1	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h1 "$"
+q1440.p3._ui64toa_s ok	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._ui64toa_s short	OK	0x00000000	-	m 34 e34 h0 "$21" | u 34 e34 h1 "$21"
+q1440.p3._ui64toa_s exact	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._ui64toa_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ui64toa_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ui64toa_s radix1	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._ui64toa_s radix37	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._ui64toa_s neg	OK	0x00000000	-	m 34 e34 h0 "$94155907" | u 34 e34 h1 "$94155907"
+q1440.p3._ui64toa_s negshort	OK	0x00000000	-	m 34 e34 h0 "$941" | u 34 e34 h1 "$941"
+q1440.p3._ui64toa_s neg16	OK	0x00000000	-	m 0 e-1 h0 "ffffffffffffff..17" | u 0 e-1 h0 "ffffffffffffff..17"
+q1440.p3._ui64toa_s size1	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h1 "$"
+q1440.p3._ui64tow_s ok	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._ui64tow_s short	OK	0x00000000	-	m 34 e34 h0 "$21" | u 34 e34 h1 "$21"
+q1440.p3._ui64tow_s exact	OK	0x00000000	-	m 0 e-1 h0 "123$" | u 0 e-1 h0 "123$"
+q1440.p3._ui64tow_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ui64tow_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ui64tow_s radix1	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._ui64tow_s radix37	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._ui64tow_s neg	OK	0x00000000	-	m 34 e34 h0 "$94155907" | u 34 e34 h1 "$94155907"
+q1440.p3._ui64tow_s negshort	OK	0x00000000	-	m 34 e34 h0 "$941" | u 34 e34 h1 "$941"
+q1440.p3._ui64tow_s neg16	OK	0x00000000	-	m 0 e-1 h0 "ffffffffffffff..17" | u 0 e-1 h0 "ffffffffffffff..17"
+q1440.p3._ui64tow_s size1	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h1 "$"
+q1440.p3.sprintf_s fit	OK	0x00000000	-	m 3 e-1 h0 "abc$" | u -
+q1440.p3.sprintf_s short	OK	0x00000000	-	m -1 e34 h0 "$b$" | u -
+q1440.p3.sprintf_s size0	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3.sprintf_s dNULL	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3.sprintf_s dNULL0	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3.sprintf_s fmtNULL	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3.sprintf_s empty	OK	0x00000000	-	m 0 e-1 h0 "$~$" | u -
+q1440.p3.sprintf_s badspec	OK	0x00000000	-	m -1 e22 h0 "$~~~~~~~~~~~~~..20" | u -
+q1440.p3.sprintf_s sNULL	OK	0x00000000	-	m 6 e-1 h0 "(null)$~~~~~~~..20" | u -
+q1440.p3.sprintf_s pct	OK	0x00000000	-	m -1 e22 h0 "$~~~~~~~~~~~~~..20" | u -
+q1440.p3.sprintf_s huge	OK	0x00000000	-	m -1 e22 h0 "$" | u -
+q1440.p3.swprintf_s fit	OK	0x00000000	-	m 3 e-1 h0 "abc$" | u -
+q1440.p3.swprintf_s short	OK	0x00000000	-	m -1 e34 h0 "$b$" | u -
+q1440.p3.swprintf_s size0	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3.swprintf_s dNULL	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3.swprintf_s dNULL0	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3.swprintf_s fmtNULL	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3.swprintf_s empty	OK	0x00000000	-	m 0 e-1 h0 "$~$" | u -
+q1440.p3.swprintf_s badspec	OK	0x00000000	-	m -1 e22 h0 "$~~~~~~~~~~~~~..20" | u -
+q1440.p3.swprintf_s sNULL	OK	0x00000000	-	m 6 e-1 h0 "(null)$~~~~~~~..20" | u -
+q1440.p3.swprintf_s pct	OK	0x00000000	-	m -1 e22 h0 "$~~~~~~~~~~~~~..20" | u -
+q1440.p3.swprintf_s huge	OK	0x00000000	-	m -1 e22 h0 "$" | u -
+q1440.p3._snprintf fit	OK	0x00000000	-	m 3 e-1 h0 "abc$" | u -
+q1440.p3._snprintf short	OK	0x00000000	-	m 3 e34 h0 "abc" | u -
+q1440.p3._snprintf size0	OK	0x00000000	-	m -1 e34 h0 "" | u -
+q1440.p3._snprintf dNULL	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3._snprintf dNULL0	OK	0x00000000	-	m 3 e-1 h0 "" | u -
+q1440.p3._snprintf fmtNULL	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3._snprintf empty	OK	0x00000000	-	m 0 e-1 h0 "$" | u -
+q1440.p3._snprintf badspec	OK	0x00000000	-	m 3 e-1 h0 "ayb$" | u -
+q1440.p3._snprintf sNULL	OK	0x00000000	-	m 6 e-1 h0 "(null)$" | u -
+q1440.p3._snprintf pct	OK	0x00000000	-	m 1 e-1 h0 "a$" | u -
+q1440.p3._snprintf huge	OK	0x00000000	-	m 3 e-1 h0 "abc$" | u -
+q1440.p3._snwprintf fit	OK	0x00000000	-	m 3 e-1 h0 "abc$" | u -
+q1440.p3._snwprintf short	OK	0x00000000	-	m 3 e34 h0 "abc" | u -
+q1440.p3._snwprintf size0	OK	0x00000000	-	m -1 e34 h0 "" | u -
+q1440.p3._snwprintf dNULL	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3._snwprintf dNULL0	OK	0x00000000	-	m 3 e-1 h0 "" | u -
+q1440.p3._snwprintf fmtNULL	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3._snwprintf empty	OK	0x00000000	-	m 0 e-1 h0 "$" | u -
+q1440.p3._snwprintf badspec	OK	0x00000000	-	m 3 e-1 h0 "ayb$" | u -
+q1440.p3._snwprintf sNULL	OK	0x00000000	-	m 6 e-1 h0 "(null)$" | u -
+q1440.p3._snwprintf pct	OK	0x00000000	-	m 1 e-1 h0 "a$" | u -
+q1440.p3._snwprintf huge	OK	0x00000000	-	m 3 e-1 h0 "abc$" | u -
+q1440.p3._snprintf_s fit	OK	0x00000000	-	m 3 e-1 h0 "abc$" | u -
+q1440.p3._snprintf_s short	OK	0x00000000	-	m -1 e34 h0 "$b$" | u -
+q1440.p3._snprintf_s trunc	OK	0x00000000	-	m -1 e34 h0 "ab$" | u -
+q1440.p3._snprintf_s truncfit	OK	0x00000000	-	m 3 e-1 h0 "abc$" | u -
+q1440.p3._snprintf_s count<	OK	0x00000000	-	m -1 e34 h0 "ab$" | u -
+q1440.p3._snprintf_s size0	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3._snprintf_s 0,0,0	OK	0x00000000	-	m 0 e-1 h0 "" | u -
+q1440.p3._snprintf_s dNULL	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3._snprintf_s fmtNULL	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3._snprintf_s count0	OK	0x00000000	-	m -1 e34 h0 "$" | u -
+q1440.p3._snprintf_s count>	OK	0x00000000	-	m -1 e34 h0 "$b$" | u -
+q1440.p3._snwprintf_s fit	OK	0x00000000	-	m 3 e-1 h0 "abc$" | u -
+q1440.p3._snwprintf_s short	OK	0x00000000	-	m -1 e34 h0 "$b$" | u -
+q1440.p3._snwprintf_s trunc	OK	0x00000000	-	m -1 e34 h0 "ab$" | u -
+q1440.p3._snwprintf_s truncfit	OK	0x00000000	-	m 3 e-1 h0 "abc$" | u -
+q1440.p3._snwprintf_s count<	OK	0x00000000	-	m -1 e34 h0 "ab$" | u -
+q1440.p3._snwprintf_s size0	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3._snwprintf_s 0,0,0	OK	0x00000000	-	m 0 e-1 h0 "" | u -
+q1440.p3._snwprintf_s dNULL	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3._snwprintf_s fmtNULL	OK	0x00000000	-	m -1 e22 h0 "" | u -
+q1440.p3._snwprintf_s count0	OK	0x00000000	-	m -1 e-1 h0 "$" | u -
+q1440.p3._snwprintf_s count>	OK	0x00000000	-	m -1 e34 h0 "$b$" | u -
+q1440.p3.memcpy_s ok	OK	0x00000000	-	m 0 e-1 h0 "abc" | u 0 e-1 h0 "abc"
+q1440.p3.memcpy_s short	OK	0x00000000	-	m 34 e34 h0 "$$" | u 34 e34 h1 "$$"
+q1440.p3.memcpy_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$$" | u 22 e22 h1 "$$"
+q1440.p3.memcpy_s dNULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.memcpy_s n0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3.memcpy_s sNULLshort	OK	0x00000000	-	m 22 e22 h0 "$$" | u 22 e22 h1 "$$"
+q1440.p3.memcpy_s size0	OK	0x00000000	-	m 34 e34 h0 "" | u 34 e34 h1 ""
+q1440.p3.memmove_s ok	OK	0x00000000	-	m 0 e-1 h0 "abc" | u 0 e-1 h0 "abc"
+q1440.p3.memmove_s short	OK	0x00000000	-	m 34 e34 h0 "" | u 34 e34 h1 ""
+q1440.p3.memmove_s sNULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.memmove_s dNULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.memmove_s n0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3.memmove_s sNULLshort	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.memmove_s size0	OK	0x00000000	-	m 34 e34 h0 "" | u 34 e34 h1 ""
+q1440.p3.wmemcpy_s ok	OK	0x00000000	-	m - | u 0 e-1 h0 "abc"
+q1440.p3.wmemcpy_s short	OK	0x00000000	-	m - | u 34 e34 h1 "$$"
+q1440.p3.wmemcpy_s sNULL	OK	0x00000000	-	m - | u 22 e22 h1 "$$"
+q1440.p3.wmemcpy_s dNULL	OK	0x00000000	-	m - | u 22 e22 h1 ""
+q1440.p3.wmemcpy_s n0	OK	0x00000000	-	m - | u 0 e-1 h0 ""
+q1440.p3.wmemcpy_s sNULLshort	OK	0x00000000	-	m - | u 22 e22 h1 "$$"
+q1440.p3.wmemcpy_s size0	OK	0x00000000	-	m - | u 34 e34 h1 ""
+q1440.p3.wmemmove_s ok	OK	0x00000000	-	m - | u 0 e-1 h0 "abc"
+q1440.p3.wmemmove_s short	OK	0x00000000	-	m - | u 34 e34 h1 ""
+q1440.p3.wmemmove_s sNULL	OK	0x00000000	-	m - | u 22 e22 h1 ""
+q1440.p3.wmemmove_s dNULL	OK	0x00000000	-	m - | u 22 e22 h1 ""
+q1440.p3.wmemmove_s n0	OK	0x00000000	-	m - | u 0 e-1 h0 ""
+q1440.p3.wmemmove_s sNULLshort	OK	0x00000000	-	m - | u 22 e22 h1 ""
+q1440.p3.wmemmove_s size0	OK	0x00000000	-	m - | u 34 e34 h1 ""
+q1440.p3._makepath_s ok	OK	0x00000000	-	m 0 e-1 h0 "c:d\f.e$" | u 0 e-1 h0 "c:d\f.e$"
+q1440.p3._makepath_s exact	OK	0x00000000	-	m 0 e-1 h0 "c:d\f.e$" | u 0 e-1 h0 "c:d\f.e$"
+q1440.p3._makepath_s short	OK	0x00000000	-	m 0 e-1 h0 "c:d\f.e$" | u 0 e-1 h0 "c:d\f.e$"
+q1440.p3._makepath_s allNULL	OK	0x00000000	-	m 0 e-1 h0 "$" | u 0 e-1 h0 "$"
+q1440.p3._makepath_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._makepath_s dNULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._makepath_s dotext	OK	0x00000000	-	m 0 e-1 h0 "c:\d\f.e$" | u 0 e-1 h0 "c:\d\f.e$"
+q1440.p3._wmakepath_s ok	OK	0x00000000	-	m 0 e-1 h0 "c:d\f.e$" | u 0 e-1 h0 "c:d\f.e$"
+q1440.p3._wmakepath_s exact	OK	0x00000000	-	m 0 e-1 h0 "c:d\f.e$" | u 0 e-1 h0 "c:d\f.e$"
+q1440.p3._wmakepath_s short	OK	0x00000000	-	m 0 e-1 h0 "c:d\f.e$" | u 0 e-1 h0 "c:d\f.e$"
+q1440.p3._wmakepath_s allNULL	OK	0x00000000	-	m 0 e-1 h0 "$" | u 0 e-1 h0 "$"
+q1440.p3._wmakepath_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wmakepath_s dNULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wmakepath_s dotext	OK	0x00000000	-	m 0 e-1 h0 "c:\d\f.e$" | u 0 e-1 h0 "c:\d\f.e$"
+q1440.p3._splitpath_s dir	OK	0x00000000	-	m 0 e-1 h0 "\dir\$" | u 0 e-1 h0 "\dir\$"
+q1440.p3._splitpath_s dirshort	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h0 "$"
+q1440.p3._splitpath_s drvshort	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h0 "$"
+q1440.p3._splitpath_s name	OK	0x00000000	-	m 0 e-1 h0 "file$" 2:.ext$ | u 0 e-1 h0 "file$" 2:.ext$
+q1440.p3._splitpath_s extshort	OK	0x00000000	-	m 34 e34 h0 "$ile$" 2:$ | u 34 e34 h0 "$ile$" 2:$
+q1440.p3._splitpath_s NULL	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._splitpath_s NULL!0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._splitpath_s ptr,0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 "$"
+q1440.p3._splitpath_s nodrv	OK	0x00000000	-	m 0 e-1 h0 "$" 2:a\$ | u 0 e-1 h0 "$" 2:a\$
+q1440.p3._wsplitpath_s dir	OK	0x00000000	-	m 0 e-1 h0 "\dir\$" | u 0 e-1 h0 "\dir\$"
+q1440.p3._wsplitpath_s dirshort	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h0 "$"
+q1440.p3._wsplitpath_s drvshort	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h0 "$"
+q1440.p3._wsplitpath_s name	OK	0x00000000	-	m 0 e-1 h0 "file$" 2:.ext$ | u 0 e-1 h0 "file$" 2:.ext$
+q1440.p3._wsplitpath_s extshort	OK	0x00000000	-	m 34 e34 h0 "$ile$" 2:$ | u 34 e34 h0 "$ile$" 2:$
+q1440.p3._wsplitpath_s NULL	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._wsplitpath_s NULL!0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wsplitpath_s ptr,0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 "$"
+q1440.p3._wsplitpath_s nodrv	OK	0x00000000	-	m 0 e-1 h0 "$" 2:a\$ | u 0 e-1 h0 "$" 2:a\$
+q1440.p3._ctime64_s ok	OK	0x00000000	-	m 0 e-1 h0 "Fri Jan 02 00:..26" | u 0 e-1 h0 "Fri Jan  2 00:..26"
+q1440.p3._ctime64_s short	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._ctime64_s neg	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h0 "$"
+q1440.p3._ctime64_s NULLt	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._ctime64_s NULLd	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ctime64_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wctime64_s ok	OK	0x00000000	-	m 0 e-1 h0 "Fri Jan 02 00:..26" | u 0 e-1 h0 "Fri Jan  2 00:..26"
+q1440.p3._wctime64_s short	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._wctime64_s neg	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h0 "$"
+q1440.p3._wctime64_s NULLt	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._wctime64_s NULLd	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wctime64_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.asctime_s ok	OK	0x00000000	-	m 0 e-1 h0 "Tue Jun 04 03:..26" | u 0 e-1 h0 "Tue Jun  4 03:..26"
+q1440.p3.asctime_s short	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3.asctime_s bad	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3.asctime_s NULLt	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3.asctime_s NULLd	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wasctime_s ok	OK	0x00000000	-	m 0 e-1 h0 "Tue Jun 04 03:..26" | u 0 e-1 h0 "Tue Jun  4 03:..26"
+q1440.p3._wasctime_s short	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._wasctime_s bad	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._wasctime_s NULLt	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._wasctime_s NULLd	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._strdate_s short	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h1 "$"
+q1440.p3._strdate_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._strdate_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wstrdate_s short	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h1 "$"
+q1440.p3._wstrdate_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wstrdate_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._strtime_s short	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h1 "$"
+q1440.p3._strtime_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._strtime_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wstrtime_s short	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h1 "$"
+q1440.p3._wstrtime_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wstrtime_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.strerror_s ok	OK	0x00000000	-	m 0 e-1 h0 "No such file o..26" | u 0 e-1 h0 "No such file o..26"
+q1440.p3.strerror_s short	OK	0x00000000	-	m 0 e-1 h0 "No s$" | u 0 e-1 h0 "No s$"
+q1440.p3.strerror_s neg	OK	0x00000000	-	m 0 e-1 h0 "Unknown error$" | u 0 e-1 h0 "Unknown error$"
+q1440.p3.strerror_s big	OK	0x00000000	-	m 0 e-1 h0 "Unknown error$" | u 0 e-1 h0 "Unknown error$"
+q1440.p3.strerror_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.strerror_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wcserror_s ok	OK	0x00000000	-	m 0 e-1 h0 "No such file o..26" | u 0 e-1 h0 "No such file o..26"
+q1440.p3._wcserror_s short	OK	0x00000000	-	m 0 e-1 h0 "No s$" | u 0 e-1 h0 "No s$"
+q1440.p3._wcserror_s neg	OK	0x00000000	-	m 0 e-1 h0 "Unknown error$" | u 0 e-1 h0 "Unknown error$"
+q1440.p3._wcserror_s big	OK	0x00000000	-	m 0 e-1 h0 "Unknown error$" | u 0 e-1 h0 "Unknown error$"
+q1440.p3._wcserror_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wcserror_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._strerror_s ok	OK	0x00000000	-	m 0 e-1 h0 "m: Unknown err..17" | u 0 e-1 h0 "m: Unknown err..17"
+q1440.p3._strerror_s null	OK	0x00000000	-	m 0 e-1 h0 "Unknown error$" | u 0 e-1 h0 "Unknown error$"
+q1440.p3._strerror_s short	OK	0x00000000	-	m 0 e-1 h0 "Unknown$" | u 0 e-1 h0 "Unknown$"
+q1440.p3._strerror_s vshort	OK	0xC0000409	-	THE PROCESS ENDS HERE
+q1440.p3._strerror_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._strerror_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.__wcserror_s ok	OK	0x00000000	-	m 0 e-1 h0 "m: Unknown err..17" | u 0 e-1 h0 "m: Unknown err..17"
+q1440.p3.__wcserror_s null	OK	0x00000000	-	m 0 e-1 h0 "Unknown error$" | u 0 e-1 h0 "Unknown error$"
+q1440.p3.__wcserror_s short	OK	0x00000000	-	m 0 e-1 h0 "Unknown$" | u 0 e-1 h0 "Unknown$"
+q1440.p3.__wcserror_s vshort	OK	0xC0000409	-	THE PROCESS ENDS HERE
+q1440.p3.__wcserror_s size0	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.__wcserror_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.getenv_s path	OK	0x00000000	-	m 0 e-1 h0 "C:\Windows$" 2:<b>$$$ | u 0 e-1 h0 "C:\Windows$" 2:<b>$$$
+q1440.p3.getenv_s short	OK	0x00000000	-	m 34 e-1 h0 "$" 2:<b>$$$ | u 34 e-1 h0 "$" 2:<b>$$$
+q1440.p3.getenv_s none	OK	0x00000000	-	m 0 e-1 h0 "$" 2:$$$$ | u 0 e-1 h0 "$" 2:$$$$
+q1440.p3.getenv_s NULLlen	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.getenv_s NULLname	OK	0x00000000	-	m 0 e-1 h0 "$" 2:$$$$ | u 0 e-1 h0 "$" 2:$$$$
+q1440.p3.getenv_s 0,0	OK	0x00000000	-	m 0 e-1 h0 "" 2:<b>$$$ | u 0 e-1 h0 "" 2:<b>$$$
+q1440.p3.getenv_s NULL,5	OK	0x00000000	-	m 22 e22 h0 "" 2:$$$$ | u 22 e22 h1 "" 2:$$$$
+q1440.p3._wgetenv_s path	OK	0x00000000	-	m 0 e-1 h0 "C:\Windows$" 2:<b>$ | u 0 e-1 h0 "C:\Windows$" 2:<b>$
+q1440.p3._wgetenv_s short	OK	0x00000000	-	m 34 e-1 h0 "$" 2:<b>$ | u 34 e-1 h0 "$" 2:<b>$
+q1440.p3._wgetenv_s none	OK	0x00000000	-	m 0 e-1 h0 "$" 2:$$ | u 0 e-1 h0 "$" 2:$$
+q1440.p3._wgetenv_s NULLlen	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wgetenv_s NULLname	OK	0x00000000	-	m 0 e-1 h0 "$" 2:$$ | u 0 e-1 h0 "$" 2:$$
+q1440.p3._wgetenv_s 0,0	OK	0x00000000	-	m 0 e-1 h0 "" 2:<b>$ | u 0 e-1 h0 "" 2:<b>$
+q1440.p3._wgetenv_s NULL,5	OK	0x00000000	-	m 22 e22 h0 "" 2:$$ | u 22 e22 h1 "" 2:$$
+q1440.p3._putenv_s ok	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._putenv_s NULLv	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._putenv_s NULLn	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._putenv_s eq	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._putenv_s emptyn	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h0 ""
+q1440.p3._putenv_s emptyv	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._wputenv_s ok	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._wputenv_s NULLv	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wputenv_s NULLn	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wputenv_s eq	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._wputenv_s emptyn	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h0 ""
+q1440.p3._wputenv_s emptyv	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._putenv noeq	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h0 ""
+q1440.p3._putenv NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3._putenv =x	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h0 ""
+q1440.p3._putenv empty	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h0 ""
+q1440.p3._putenv rm	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._wputenv noeq	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h0 ""
+q1440.p3._wputenv NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3._wputenv =x	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h0 ""
+q1440.p3._wputenv empty	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h0 ""
+q1440.p3._wputenv rm	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3.mbstowcs_s fit	OK	0x00000000	-	m 0 e-1 h0 "a$b$c$$$" 2:<4>$$$ | u 0 e-1 h0 "a$b$c$$$" 2:<4>$$$
+q1440.p3.mbstowcs_s short	OK	0x00000000	-	m 34 e34 h0 "$$b$c$" 2:$$$$ | u 34 e34 h1 "$$b$c$" 2:$$$$
+q1440.p3.mbstowcs_s trunc	OK	0x00000000	-	m 80 e-1 h0 "a$b$$$" 2:<3>$$$ | u 80 e-1 h0 "a$b$$$" 2:<3>$$$
+q1440.p3.mbstowcs_s n1	OK	0x00000000	-	m 0 e-1 h0 "a$$$" 2:<2>$$$ | u 0 e-1 h0 "a$$$" 2:<2>$$$
+q1440.p3.mbstowcs_s len	OK	0x00000000	-	m 0 e-1 h0 "" 2:<4>$$$ | u 0 e-1 h0 "" 2:<4>$$$
+q1440.p3.mbstowcs_s NULL,3	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.mbstowcs_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$$" 2:$$$$ | u 22 e22 h1 "$$" 2:$$$$
+q1440.p3.wcstombs_s fit	OK	0x00000000	-	m 0 e-1 h0 "abc$" 2:<4>$$$ | u 0 e-1 h0 "abc$" 2:<4>$$$
+q1440.p3.wcstombs_s short	OK	0x00000000	-	m 34 e34 h0 "$bc" 2:$$$$ | u 34 e34 h1 "$bc" 2:$$$$
+q1440.p3.wcstombs_s trunc	OK	0x00000000	-	m 80 e-1 h0 "ab$" 2:<3>$$$ | u 80 e-1 h0 "ab$" 2:<3>$$$
+q1440.p3.wcstombs_s n1	OK	0x00000000	-	m 0 e-1 h0 "a$" 2:<2>$$$ | u 0 e-1 h0 "a$" 2:<2>$$$
+q1440.p3.wcstombs_s len	OK	0x00000000	-	m 0 e-1 h0 "" 2:<4>$$$ | u 0 e-1 h0 "" 2:<4>$$$
+q1440.p3.wcstombs_s bad	OK	0x00000000	-	m 42 e42 h0 "$" 2:$$$$ | u 42 e42 h0 "$" 2:$$$$
+q1440.p3.wcstombs_s badlen	OK	0x00000000	-	m 0 e-1 h0 "" 2:<3>$$$ | u 42 e42 h0 "" 2:$$$$
+q1440.p3.wcstombs_s sNULL	OK	0x00000000	-	m 22 e22 h0 "$" 2:$$$$ | u 22 e22 h1 "$" 2:$$$$
+q1440.p3.wcstombs bad	OK	0x00000000	-	m -1 e42 h0 "a" | u -1 e42 h0 "a"
+q1440.p3.wcstombs NULLs	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3.mbstowcs NULLs	OK	0x00000000	-	m -1 e22 h0 "$$" | u -1 e22 h1 "$$"
+q1440.p3.wctomb_s ok	OK	0x00000000	-	m 0 e-1 h0 "a" 2:<1>$$$ | u 0 e-1 h0 "a" 2:<1>$$$
+q1440.p3.wctomb_s bad	OK	0x00000000	-	m 42 e42 h0 "$$$$$" 2:<ff><ff><ff><ff> | u 42 e42 h0 "$$$$$" 2:<ff><ff><ff><ff>
+q1440.p3.wctomb_s size0	OK	0x00000000	-	m 34 e34 h0 "" 2:<ff><ff><ff><ff> | u 34 e34 h1 "" 2:<ff><ff><ff><ff>
+q1440.p3.wctomb_s NULL0	OK	0x00000000	-	m 0 e-1 h0 "" 2:<1>$$$ | u 0 e-1 h0 "" 2:<1>$$$
+q1440.p3.wctomb_s NULL5	OK	0x00000000	-	m 0 e-1 h0 "" 2:$$$$ | u 0 e-1 h0 "" 2:$$$$
+q1440.p3.strtok_s ok	OK	0x00000000	-	m 0 e-1 h0 "a$b$" 2:b<f2><b3>$ | u 0 e-1 h0 "a$b$" 2:b<f3><b3>$
+q1440.p3.strtok_s ctxNULL	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.strtok_s delNULL	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.strtok_s sNULLctx0	OK	0x00000000	-	m 0 e22 h0 "" 2:$$$$ | u 0 e22 h1 "" 2:$$$$
+q1440.p3.wcstok_s ok	OK	0x00000000	-	m 0 e-1 h0 "a$b$" 2:<f264><b3> | u 0 e-1 h0 "a$b$" 2:<f364><b3>
+q1440.p3.wcstok_s ctxNULL	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.wcstok_s delNULL	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.wcstok_s sNULLctx0	OK	0x00000000	-	m 0 e22 h0 "" 2:$$ | u 0 e22 h1 "" 2:$$
+q1440.p3._mktemp_s ok	OK	0x00000000	-	m 0 e-1 h0 "aa07600$" | u 0 e-1 h0 "aa07600$"
+q1440.p3._mktemp_s short	OK	0x00000000	-	m 22 e22 h0 "$XXXXXX$" | u 22 e22 h1 "$XXXXXX$"
+q1440.p3._mktemp_s noX	OK	0x00000000	-	m 22 e22 h0 "$bcdefg$" | u 22 e22 h1 "$bcdefg$"
+q1440.p3._mktemp_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wmktemp_s short	OK	0x00000000	-	m 22 e22 h0 "$XXXXXX$" | u 22 e22 h1 "$XXXXXX$"
+q1440.p3._wmktemp_s noX	OK	0x00000000	-	m 22 e22 h0 "$bcdefg$" | u 22 e22 h1 "$bcdefg$"
+q1440.p3._mktemp noX	OK	0x00000000	-	m 0 e22 h0 "abcdefg$" | u 0 e22 h1 "$bcdefg$"
+q1440.p3._mktemp shortX	OK	0x00000000	-	m 0 e22 h0 "aXXX$" | u 0 e22 h1 "$XXX$"
+q1440.p3.fopen_s none	OK	0x00000000	-	m 2 e2 h0 "" 2:$$$$ | u 2 e2 h0 "" 2:$$$$
+q1440.p3.fopen_s badmode	OK	0x00000000	-	m 22 e22 h0 "" 2:$$$$ | u 22 e22 h1 "" 2:$$$$
+q1440.p3.fopen_s NULLm	OK	0x00000000	-	m 22 e22 h0 "" 2:$$$$ | u 22 e22 h1 "" 2:$$$$
+q1440.p3.fopen_s NULLf	OK	0x00000000	-	m 22 e22 h0 "" 2:$$$$ | u 22 e22 h1 "" 2:$$$$
+q1440.p3.fopen_s empty	OK	0x00000000	-	m 22 e22 h0 "" 2:$$$$ | u 22 e22 h0 "" 2:$$$$
+q1440.p3.fopen_s emptym	OK	0x00000000	-	m 22 e22 h0 "" 2:$$$$ | u 22 e22 h1 "" 2:$$$$
+q1440.p3.fopen_s NULLp	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wfopen_s none	OK	0x00000000	-	m 2 e2 h0 "" 2:$$ | u 2 e2 h0 "" 2:$$
+q1440.p3._wfopen_s badmode	OK	0x00000000	-	m 22 e22 h0 "" 2:$$ | u 22 e22 h1 "" 2:$$
+q1440.p3._wfopen_s NULLm	OK	0x00000000	-	m 22 e22 h0 "" 2:$$ | u 22 e22 h1 "" 2:$$
+q1440.p3._wfopen_s NULLf	OK	0x00000000	-	m 22 e22 h0 "" 2:$$ | u 22 e22 h1 "" 2:$$
+q1440.p3._wfopen_s empty	OK	0x00000000	-	m 22 e22 h0 "" 2:$$ | u 22 e22 h0 "" 2:$$
+q1440.p3._wfopen_s emptym	OK	0x00000000	-	m 22 e22 h0 "" 2:$$ | u 22 e22 h1 "" 2:$$
+q1440.p3._wfopen_s NULLp	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3.fopen none	OK	0x00000000	-	m 0 e2 h0 "" | u 0 e2 h0 ""
+q1440.p3.fopen badmode	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.fopen NULLm	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.fopen NULLf	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.fopen empty	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h0 ""
+q1440.p3.fopen badmode2	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3._wfopen none	OK	0x00000000	-	m 0 e2 h0 "" | u 0 e2 h0 ""
+q1440.p3._wfopen badmode	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3._wfopen NULLm	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3._wfopen NULLf	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3._wfopen empty	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h0 ""
+q1440.p3._wfopen badmode2	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3._access m6	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._access m9	OK	0x00000000	-	m 0 e-1 h0 "" | u -1 e22 h1 ""
+q1440.p3._access NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3._access_s none	OK	0x00000000	-	m 2 e2 h0 "" | u 2 e2 h0 ""
+q1440.p3._access_s m9	OK	0x00000000	-	m 0 e-1 h0 "" | u 22 e22 h1 ""
+q1440.p3._access_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._open NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3._chmod none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._chmod NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3._mkdir NULL	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._mkdir none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._rmdir none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._rmdir NULL	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._chdir none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._chdir NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3._unlink none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._unlink NULL	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._getcwd 1	OK	0x00000000	-	m 0 e34 h0 "" | u 0 e34 h0 "$"
+q1440.p3._getcwd 0	OK	0x00000000	-	m 0 e34 h0 "" | u 0 e22 h1 ""
+q1440.p3._getcwd 3	OK	0x00000000	-	m 0 e34 h0 "" | u 0 e34 h0 "$"
+q1440.p3._fullpath short	OK	0x00000000	-	m 0 e34 h0 "" | u 0 e34 h0 ""
+q1440.p3._fullpath 0	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e34 h0 ""
+q1440.p3._fullpath ok	OK	0x00000000	-	m 1000 e-1 h0 "C:\abc$" | u 1000 e-1 h0 "C:\abc$"
+q1440.p3._getdcwd 99	OK	0x00000000	-	m 0 e13 h0 "" | u 0 e13 h2 ""
+q1440.p3._creat none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._findfirst64 NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3._findfirst64 none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._stat64 NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 "$$$$$$$$$$$$$$..56"
+q1440.p3._stat64 none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 "$$$$$$$$$$$$$$..56"
+q1440.p3._stat64 star	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 "$$$$$$$$$$$$$$..56"
+q1440.p3._waccess m6	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._waccess m9	OK	0x00000000	-	m 0 e-1 h0 "" | u -1 e22 h1 ""
+q1440.p3._waccess NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3._waccess_s none	OK	0x00000000	-	m 2 e2 h0 "" | u 2 e2 h0 ""
+q1440.p3._waccess_s m9	OK	0x00000000	-	m 0 e-1 h0 "" | u 22 e22 h1 ""
+q1440.p3._waccess_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._wopen NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3._wchmod none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._wchmod NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3._wmkdir NULL	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._wmkdir none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._wrmdir none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._wrmdir NULL	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._wchdir none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._wchdir NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3._wunlink none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._wunlink NULL	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._wgetcwd 1	OK	0x00000000	-	m 0 e34 h0 "" | u 0 e34 h0 "$"
+q1440.p3._wgetcwd 0	OK	0x00000000	-	m 0 e34 h0 "" | u 0 e22 h1 ""
+q1440.p3._wgetcwd 3	OK	0x00000000	-	m 0 e34 h0 "" | u 0 e34 h0 "$:\"
+q1440.p3._wfullpath short	OK	0x00000000	-	m 0 e34 h0 "$$$" | u 0 e34 h0 "$$$"
+q1440.p3._wfullpath 0	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e34 h0 ""
+q1440.p3._wfullpath ok	OK	0x00000000	-	m 1000 e-1 h0 "C:\abc$$$$$$$$..30" | u 1000 e-1 h0 "C:\abc$$$$$$$$..30"
+q1440.p3._wgetdcwd 99	OK	0x00000000	-	m 0 e13 h0 "" | u 0 e13 h2 ""
+q1440.p3._wcreat none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._wfindfirst64 NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3._wfindfirst64 none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._wstat64 NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 "$$$$$$$$$$$$$$..28"
+q1440.p3._wstat64 none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 "$$$$$$$$$$$$$$..28"
+q1440.p3._wstat64 star	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 "$$$$$$$$$$$$$$..28"
+q1440.p3.remove none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._wremove none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3.rename none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._wrename none	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3.rename NULL	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._wrename NULL	OK	0x00000000	-	m -1 e2 h0 "" | u -1 e2 h0 ""
+q1440.p3._gcvt_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ecvt_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ecvt_s short	OK	0x00000000	-	m 34 e34 h0 "$$" | u 34 e34 h1 "$$"
+q1440.p3._fcvt_s short	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h1 "$"
+q1440.p3._ecvt_s neg	OK	0x00000000	-	m 0 e-1 h0 "$$" 2:<1>$$$$$$$ | u 0 e-1 h0 "$$" 2:<1>$$$$$$$
+q1440.p3.rand_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._get_errno NULL	OK	0x00000000	-	m 22 e-1 h0 "" | u 22 e-1 h1 ""
+q1440.p3._get_doserrno NULL	OK	0x00000000	-	m 22 e-1 h0 "" | u 22 e-1 h1 ""
+q1440.p3._get_fmode NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._set_fmode bad	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._umask_s bad	OK	0x00000000	-	m 22 e22 h0 "" 2:$$$$ | u 22 e22 h1 "" 2:$$$$
+q1440.p3._umask_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._umask bad	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._controlfp_s NULL	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._controlfp_s badmask	OK	0x00000000	-	m 22 e22 h0 "" 2:<1f>$<8>$ | u 22 e22 h1 "" 2:<1f>$<8>$
+q1440.p3._ftime64_s NULL	OK	0x00000000	-	m 22 e22 h0 "" | u 22 e22 h1 ""
+q1440.p3._ftime64 NULL	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3._gmtime64_s NULLt	OK	0x00000000	-	m 22 e22 h0 "<ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff>..36" | u 22 e22 h1 "<ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff>..36"
+q1440.p3._gmtime64_s neg	OK	0x00000000	-	m 0 e-1 h0 ";$$$;$$$<17>$$$<1f>$..36" | u 0 e-1 h0 ";$$$;$$$<17>$$$<1f>$..36"
+q1440.p3._localtime64_s neg	OK	0x00000000	-	m 22 e22 h0 "<ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff>..36" | u 22 e22 h0 "<ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff>..36"
+q1440.p3._localtime64 neg	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h0 ""
+q1440.p3._gmtime64 neg	OK	0x00000000	-	m 1 e-1 h0 "" | u 1 e-1 h0 ""
+q1440.p3._mktime64 NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3.strncpy n	OK	0x00000000	-	m 1000 e-1 h0 "ab$$" | u 1000 e-1 h0 "ab$$"
+q1440.p3._strdup NULL	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._wcsdup NULL	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3._stricmp NULL	OK	0x00000000	-	m 9999999 e22 h0 "" | u 9999999 e22 h1 ""
+q1440.p3._wcsicmp NULL	OK	0x00000000	-	m 9999999 e22 h0 "" | u 9999999 e22 h1 ""
+q1440.p3._strnicmp NULL	OK	0x00000000	-	m 9999999 e22 h0 "" | u 9999999 e22 h1 ""
+q1440.p3._strnicmp NULL0	OK	0x00000000	-	m 9999999 e22 h0 "" | u 9999999 e22 h1 ""
+q1440.p3._strnicmp big	OK	0x00000000	-	m 9999999 e22 h0 "" | u 9999999 e22 h1 ""
+q1440.p3._stricoll NULL	OK	0x00000000	-	m 9999999 e22 h0 "" | u 9999999 e22 h1 ""
+q1440.p3.strcoll NULL	OK	0x00000000	-	m 9999999 e22 h0 "" | u 9999999 e22 h1 ""
+q1440.p3.strxfrm short	OK	0x00000000	-	m 3 e-1 h0 "ab" | u 3 e-1 h0 "ab"
+q1440.p3.strxfrm NULL0	OK	0x00000000	-	m 3 e-1 h0 "" | u 3 e-1 h0 ""
+q1440.p3.wcsxfrm short	OK	0x00000000	-	m 3 e-1 h0 "ab" | u 3 e-1 h0 "ab"
+q1440.p3.strtol base1	OK	0x00000000	-	m 0 e22 h0 "" 2:<d8>2<b3>$ | u 0 e22 h1 "" 2:<d8>2<b3>$
+q1440.p3.strtol range	OK	0x00000000	-	m 9999999 e34 h0 "" | u 9999999 e34 h0 ""
+q1440.p3.wcstol base1	OK	0x00000000	-	m 0 e22 h0 "" 2:<32de><b3> | u 0 e22 h1 "" 2:<32de><b3>
+q1440.p3.wcstol range	OK	0x00000000	-	m 9999999 e34 h0 "" | u 9999999 e34 h0 ""
+q1440.p3.strtoul neg	OK	0x00000000	-	m -1 e0 h0 "" | u -1 e-1 h0 ""
+q1440.p3.strtol NULL	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.atoi range	OK	0x00000000	-	m 9999999 e0 h0 "" | u 9999999 e34 h0 ""
+q1440.p3._wtoi range	OK	0x00000000	-	m 9999999 e0 h0 "" | u 9999999 e34 h0 ""
+q1440.p3.atoi NULL	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e22 h1 ""
+q1440.p3._wtoi NULL	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e22 h1 ""
+q1440.p3.strftime short	OK	0x00000000	-	m 0 e34 h0 "$" | u 0 e34 h0 "$"
+q1440.p3.strftime NULLf	OK	0x00000000	-	m 0 e22 h0 "$" | u 0 e22 h1 "$"
+q1440.p3.strftime bad	OK	0x00000000	-	m 0 e22 h0 "$" | u 0 e22 h1 "$"
+q1440.p3.strftime size0	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.strftime badmon	OK	0x00000000	-	m 0 e22 h0 "$" | u 0 e22 h2 "$"
+q1440.p3.wcsftime short	OK	0x00000000	-	m 0 e34 h0 "$" | u 0 e34 h0 "$"
+q1440.p3.wcsftime bad	OK	0x00000000	-	m 0 e22 h0 "$" | u 0 e22 h1 "$"
+q1440.p3.setlocale badcat	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.setlocale bad	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3.signal bad	OK	0x00000000	-	m -1 e-1 h0 "" | u -1 e22 h0 ""
+q1440.p3._close bad	OK	0x00000000	-	m -1 e9 h0 "" | u -1 e9 h1 ""
+q1440.p3._close 99	OK	0x00000000	-	m -1 e9 h0 "" | u -1 e9 h1 ""
+q1440.p3._read bad	OK	0x00000000	-	m -1 e9 h0 "" | u -1 e9 h1 ""
+q1440.p3._write badNULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3._lseek bad	OK	0x00000000	-	m -1 e9 h0 "" | u -1 e9 h1 ""
+q1440.p3._isatty bad	OK	0x00000000	-	m 0 e9 h0 "" | u 0 e9 h1 ""
+q1440.p3._get_osfhandle bad	OK	0x00000000	-	m -1 e9 h0 "" | u -1 e9 h1 ""
+q1440.p3._get_osfhandle 99	OK	0x00000000	-	m -1 e9 h0 "" | u -1 e9 h1 ""
+q1440.p3._dup bad	OK	0x00000000	-	m -1 e9 h0 "" | u -1 e9 h1 ""
+q1440.p3._dup2 bad	OK	0x00000000	-	m -1 e9 h0 "" | u -1 e9 h1 ""
+q1440.p3._setmode bad	OK	0x00000000	-	m -1 e9 h0 "" | u -1 e9 h1 ""
+q1440.p3._setmode badm	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3._fileno NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3.fclose NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3.fread NULL	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.fread 0	OK	0x00000000	-	m 0 e-1 h0 "" | u 0 e-1 h0 ""
+q1440.p3.fwrite NULL	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.fgets NULL	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.fseek NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3.ftell NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3.rewind NULL	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.setvbuf NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3.feof NULL	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.ferror NULL	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.fputs NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3.malloc huge	OK	0x00000000	-	m 0 e12 h0 "" | u 0 e12 h0 ""
+q1440.p3.calloc ovf	OK	0x00000000	-	m 0 e12 h0 "" | u 0 e12 h0 ""
+q1440.p3._msize NULL	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3._aligned_malloc badal	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3._recalloc ovf	OK	0x00000000	-	m - | u 0 e12 h0 ""
+q1440.p3._expand NULL	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3._tempnam x	OK	0x00000000	-	m 1 e-1 h0 "" | u 1 e-1 h0 ""
+q1440.p3.qsort NULL	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3.bsearch NULL	OK	0x00000000	-	m 0 e22 h0 "" | u 0 e22 h1 ""
+q1440.p3._searchenv_s none	OK	0x00000000	-	m 2 e2 h0 "$" | u 2 e2 h0 "$"
+q1440.p3._searchenv_s NULL	OK	0x00000000	-	m 22 e22 h0 "$" | u 22 e22 h1 "$"
+q1440.p3._searchenv_s short	OK	0x00000000	-	m 34 e34 h0 "$" | u 34 e34 h0 "$"
+q1440.p3._get_tzname short	OK	0x00000000	-	m - | u 34 e-1 h0 "$" 2:<4>$$$
+q1440.p3._get_tzname idx	OK	0x00000000	-	m - | u 22 e22 h1 "$"
+q1440.p3._set_error_mode bad	OK	0x00000000	-	m -1 e22 h0 "" | u -1 e22 h1 ""
+q1440.p3.starts	OK	0x00000000	-	3
+q1440.p3.end	INFO	-	-	starts=1
+q1440.bare.ucrtbase.strcpy_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strcpy_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strcpy_s dNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strcpy_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strcat_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strcat_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strcat_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strcat_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcscpy_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcscpy_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcscpy_s dNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcscpy_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcscat_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcscat_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcscat_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcscat_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbscpy_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbscpy_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbscpy_s dNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbscpy_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbscat_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbscat_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbscat_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbscat_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strncpy_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strncpy_s dNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strncpy_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strncpy_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strncat_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strncat_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strncat_s untermn0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strncat_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcsncpy_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcsncpy_s dNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcsncpy_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcsncpy_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcsncat_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcsncat_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcsncat_s untermn0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcsncat_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsncpy_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsncpy_s dNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsncpy_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsncpy_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsncat_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsncat_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsncat_s untermn0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsncat_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsnbcpy_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsnbcpy_s dNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsnbcpy_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsnbcpy_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsnbcat_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsnbcat_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsnbcat_s untermn0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsnbcat_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strlwr_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strlwr_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strlwr_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strlwr_s NULL0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strupr_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strupr_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strupr_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strupr_s NULL0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcslwr_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcslwr_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcslwr_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcslwr_s NULL0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcsupr_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcsupr_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcsupr_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcsupr_s NULL0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbslwr_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbslwr_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbslwr_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsupr_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsupr_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsupr_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strset_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strset_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strset_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcsset_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcsset_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcsset_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsset_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsset_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsset_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strnset_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strnset_s untermn1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strnset_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcsnset_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcsnset_s untermn1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcsnset_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsnset_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsnset_s untermn1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsnset_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsnbset_s unterm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsnbset_s untermn1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mbsnbset_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._itoa_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._itoa_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._itoa_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._itoa_s radix1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._itoa_s radix37	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._itoa_s negshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._itoa_s size1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._itow_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._itow_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._itow_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._itow_s radix1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._itow_s radix37	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._itow_s negshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._itow_s size1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ltoa_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ltoa_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ltoa_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ltoa_s radix1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ltoa_s radix37	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ltoa_s negshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ltoa_s size1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ltow_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ltow_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ltow_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ltow_s radix1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ltow_s radix37	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ltow_s negshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ltow_s size1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultoa_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultoa_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultoa_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultoa_s radix1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultoa_s radix37	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultoa_s neg	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultoa_s negshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultoa_s size1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultow_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultow_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultow_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultow_s radix1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultow_s radix37	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultow_s neg	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultow_s negshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ultow_s size1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._i64toa_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._i64toa_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._i64toa_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._i64toa_s radix1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._i64toa_s radix37	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._i64toa_s negshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._i64toa_s size1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._i64tow_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._i64tow_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._i64tow_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._i64tow_s radix1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._i64tow_s radix37	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._i64tow_s negshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._i64tow_s size1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64toa_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64toa_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64toa_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64toa_s radix1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64toa_s radix37	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64toa_s neg	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64toa_s negshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64toa_s size1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64tow_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64tow_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64tow_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64tow_s radix1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64tow_s radix37	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64tow_s neg	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64tow_s negshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ui64tow_s size1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.memcpy_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.memcpy_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.memcpy_s dNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.memcpy_s sNULLshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.memcpy_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.memmove_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.memmove_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.memmove_s dNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.memmove_s sNULLshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.memmove_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wmemcpy_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wmemcpy_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wmemcpy_s dNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wmemcpy_s sNULLshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wmemcpy_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wmemmove_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wmemmove_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wmemmove_s dNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wmemmove_s sNULLshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wmemmove_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._makepath_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._makepath_s dNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wmakepath_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wmakepath_s dNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._splitpath_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._splitpath_s NULL!0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._splitpath_s ptr,0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wsplitpath_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wsplitpath_s NULL!0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wsplitpath_s ptr,0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ctime64_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ctime64_s NULLt	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ctime64_s NULLd	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ctime64_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wctime64_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wctime64_s NULLt	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wctime64_s NULLd	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wctime64_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.asctime_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.asctime_s bad	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.asctime_s NULLt	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.asctime_s NULLd	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wasctime_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wasctime_s bad	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wasctime_s NULLt	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wasctime_s NULLd	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strdate_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strdate_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strdate_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wstrdate_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wstrdate_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wstrdate_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strtime_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strtime_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strtime_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wstrtime_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wstrtime_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wstrtime_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strerror_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strerror_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcserror_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcserror_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strerror_s vshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strerror_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strerror_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.__wcserror_s vshort	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.__wcserror_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.__wcserror_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.getenv_s NULLlen	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.getenv_s NULL,5	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wgetenv_s NULLlen	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wgetenv_s NULL,5	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._putenv_s NULLv	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._putenv_s NULLn	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wputenv_s NULLv	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wputenv_s NULLn	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._putenv NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wputenv NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.mbstowcs_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.mbstowcs_s NULL,3	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.mbstowcs_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcstombs_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcstombs_s sNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcstombs NULLs	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.mbstowcs NULLs	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wctomb_s size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strtok_s ctxNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strtok_s delNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strtok_s sNULLctx0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcstok_s ctxNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcstok_s delNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcstok_s sNULLctx0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mktemp_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mktemp_s noX	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mktemp_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wmktemp_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wmktemp_s noX	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mktemp noX	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mktemp shortX	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.fopen_s badmode	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.fopen_s NULLm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.fopen_s NULLf	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.fopen_s emptym	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.fopen_s NULLp	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wfopen_s badmode	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wfopen_s NULLm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wfopen_s NULLf	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wfopen_s emptym	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wfopen_s NULLp	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.fopen badmode	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.fopen NULLm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.fopen NULLf	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.fopen badmode2	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wfopen badmode	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wfopen NULLm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wfopen NULLf	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wfopen badmode2	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._access m9	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._access NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._access_s m9	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._access_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._open NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._chmod NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._chdir NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._getcwd 0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._getdcwd 99	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._findfirst64 NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._stat64 NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._waccess m9	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._waccess NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._waccess_s m9	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._waccess_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wopen NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wchmod NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wchdir NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wgetcwd 0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wgetdcwd 99	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wfindfirst64 NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wstat64 NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._gcvt_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ecvt_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ecvt_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._fcvt_s short	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.rand_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._get_errno NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._get_doserrno NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._get_fmode NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._set_fmode bad	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._umask_s bad	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._umask_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._controlfp_s badmask	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ftime64_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._ftime64 NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._gmtime64_s NULLt	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._mktime64 NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._stricmp NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wcsicmp NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strnicmp NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strnicmp NULL0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._strnicmp big	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._stricoll NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strcoll NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strtol base1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcstol base1	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strtol NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.atoi NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._wtoi NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strftime NULLf	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strftime bad	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strftime size0	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.strftime badmon	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.wcsftime bad	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.setlocale badcat	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._close bad	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._close 99	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._read bad	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._write badNULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._lseek bad	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._isatty bad	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._get_osfhandle bad	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._get_osfhandle 99	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._dup bad	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._dup2 bad	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._setmode bad	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._setmode badm	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._fileno NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.fclose NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.fread NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.fwrite NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.fgets NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.fseek NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.ftell NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.rewind NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.setvbuf NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.feof NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.ferror NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.fputs NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._msize NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._aligned_malloc badal	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._expand NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.qsort NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase.bsearch NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._searchenv_s NULL	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._get_tzname idx	OK	0xC0000409	-	-
+q1440.bare.ucrtbase._set_error_mode bad	OK	0xC0000409	-	-
+q1440.bare.msvcrt.strcpy_s short	OK	0x00000000	-	34 e34 h0 "$bc"
+q1440.bare.msvcrt.strcpy_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.strcpy_s dNULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.strcpy_s sNULL	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt.strcat_s unterm	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt.strcat_s short	OK	0x00000000	-	34 e34 h0 "$abc"
+q1440.bare.msvcrt.strcat_s sNULL	OK	0x00000000	-	22 e22 h0 "$$"
+q1440.bare.msvcrt.strcat_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.wcscpy_s short	OK	0x00000000	-	34 e34 h0 "$bc"
+q1440.bare.msvcrt.wcscpy_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.wcscpy_s dNULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.wcscpy_s sNULL	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt.wcscat_s unterm	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt.wcscat_s short	OK	0x00000000	-	34 e34 h0 "$abc"
+q1440.bare.msvcrt.wcscat_s sNULL	OK	0x00000000	-	22 e22 h0 "$$"
+q1440.bare.msvcrt.wcscat_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._mbscpy_s short	OK	0x00000000	-	34 e34 h0 "$bc"
+q1440.bare.msvcrt._mbscpy_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._mbscpy_s dNULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._mbscpy_s sNULL	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._mbscat_s unterm	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._mbscat_s short	OK	0x00000000	-	34 e34 h0 "$abc"
+q1440.bare.msvcrt._mbscat_s sNULL	OK	0x00000000	-	22 e22 h0 "$$"
+q1440.bare.msvcrt._mbscat_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.strncpy_s short	OK	0x00000000	-	34 e34 h0 "$bc"
+q1440.bare.msvcrt.strncpy_s dNULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.strncpy_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.strncpy_s sNULL	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt.strncat_s short	OK	0x00000000	-	34 e34 h0 "$abc"
+q1440.bare.msvcrt.strncat_s unterm	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt.strncat_s untermn0	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt.strncat_s sNULL	OK	0x00000000	-	22 e22 h0 "$$"
+q1440.bare.msvcrt.wcsncpy_s short	OK	0x00000000	-	34 e34 h0 "$bc"
+q1440.bare.msvcrt.wcsncpy_s dNULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.wcsncpy_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.wcsncpy_s sNULL	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt.wcsncat_s short	OK	0x00000000	-	34 e34 h0 "$abc"
+q1440.bare.msvcrt.wcsncat_s unterm	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt.wcsncat_s untermn0	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt.wcsncat_s sNULL	OK	0x00000000	-	22 e22 h0 "$$"
+q1440.bare.msvcrt._mbsncpy_s short	OK	0x00000000	-	34 e34 h0 "$bc"
+q1440.bare.msvcrt._mbsncpy_s dNULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._mbsncpy_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._mbsncpy_s sNULL	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._mbsncat_s short	OK	0x00000000	-	34 e34 h0 "$abc"
+q1440.bare.msvcrt._mbsncat_s unterm	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._mbsncat_s untermn0	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._mbsncat_s sNULL	OK	0x00000000	-	22 e22 h0 "$$"
+q1440.bare.msvcrt._mbsnbcpy_s short	OK	0x00000000	-	34 e34 h0 "$bc"
+q1440.bare.msvcrt._mbsnbcpy_s dNULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._mbsnbcpy_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._mbsnbcpy_s sNULL	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._mbsnbcat_s short	OK	0x00000000	-	34 e34 h0 "$abc"
+q1440.bare.msvcrt._mbsnbcat_s unterm	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._mbsnbcat_s untermn0	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._mbsnbcat_s sNULL	OK	0x00000000	-	22 e22 h0 "$$"
+q1440.bare.msvcrt._strlwr_s unterm	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._strlwr_s size0	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._strlwr_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._strlwr_s NULL0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._strupr_s unterm	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._strupr_s size0	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._strupr_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._strupr_s NULL0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wcslwr_s unterm	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._wcslwr_s size0	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._wcslwr_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wcslwr_s NULL0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wcsupr_s unterm	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._wcsupr_s size0	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._wcsupr_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wcsupr_s NULL0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._mbslwr_s unterm	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._mbslwr_s size0	OK	0x00000000	-	22 e22 h0 "a"
+q1440.bare.msvcrt._mbslwr_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._mbsupr_s unterm	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._mbsupr_s size0	OK	0x00000000	-	22 e22 h0 "a"
+q1440.bare.msvcrt._mbsupr_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._strset_s unterm	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._strset_s size0	OK	0x00000000	-	22 e22 h0 "a"
+q1440.bare.msvcrt._strset_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wcsset_s unterm	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._wcsset_s size0	OK	0x00000000	-	22 e22 h0 "a"
+q1440.bare.msvcrt._wcsset_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._mbsset_s unterm	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._mbsset_s size0	OK	0x00000000	-	22 e22 h0 "a"
+q1440.bare.msvcrt._mbsset_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._strnset_s unterm	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._strnset_s untermn1	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._strnset_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wcsnset_s unterm	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._wcsnset_s untermn1	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._wcsnset_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._mbsnset_s unterm	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._mbsnset_s untermn1	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._mbsnset_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._mbsnbset_s unterm	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._mbsnbset_s untermn1	OK	0x00000000	-	22 e22 h0 "$B"
+q1440.bare.msvcrt._mbsnbset_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._itoa_s short	OK	0x00000000	-	34 e34 h0 "$21"
+q1440.bare.msvcrt._itoa_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._itoa_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._itoa_s radix1	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._itoa_s radix37	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._itoa_s negshort	OK	0x00000000	-	34 e34 h0 "$321"
+q1440.bare.msvcrt._itoa_s size1	OK	0x00000000	-	34 e34 h0 "$"
+q1440.bare.msvcrt._itow_s short	OK	0x00000000	-	34 e34 h0 "$21"
+q1440.bare.msvcrt._itow_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._itow_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._itow_s radix1	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._itow_s radix37	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._itow_s negshort	OK	0x00000000	-	34 e34 h0 "$321"
+q1440.bare.msvcrt._itow_s size1	OK	0x00000000	-	34 e34 h0 "$"
+q1440.bare.msvcrt._ltoa_s short	OK	0x00000000	-	34 e34 h0 "$21"
+q1440.bare.msvcrt._ltoa_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ltoa_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ltoa_s radix1	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._ltoa_s radix37	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._ltoa_s negshort	OK	0x00000000	-	34 e34 h0 "$321"
+q1440.bare.msvcrt._ltoa_s size1	OK	0x00000000	-	34 e34 h0 "$"
+q1440.bare.msvcrt._ltow_s short	OK	0x00000000	-	34 e34 h0 "$21"
+q1440.bare.msvcrt._ltow_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ltow_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ltow_s radix1	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._ltow_s radix37	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._ltow_s negshort	OK	0x00000000	-	34 e34 h0 "$321"
+q1440.bare.msvcrt._ltow_s size1	OK	0x00000000	-	34 e34 h0 "$"
+q1440.bare.msvcrt._ultoa_s short	OK	0x00000000	-	34 e34 h0 "$21"
+q1440.bare.msvcrt._ultoa_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ultoa_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ultoa_s radix1	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._ultoa_s radix37	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._ultoa_s neg	OK	0x00000000	-	34 e34 h0 "$71769492"
+q1440.bare.msvcrt._ultoa_s negshort	OK	0x00000000	-	34 e34 h0 "$717"
+q1440.bare.msvcrt._ultoa_s size1	OK	0x00000000	-	34 e34 h0 "$"
+q1440.bare.msvcrt._ultow_s short	OK	0x00000000	-	34 e34 h0 "$21"
+q1440.bare.msvcrt._ultow_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ultow_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ultow_s radix1	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._ultow_s radix37	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._ultow_s neg	OK	0x00000000	-	34 e34 h0 "$71769492"
+q1440.bare.msvcrt._ultow_s negshort	OK	0x00000000	-	34 e34 h0 "$717"
+q1440.bare.msvcrt._ultow_s size1	OK	0x00000000	-	34 e34 h0 "$"
+q1440.bare.msvcrt._i64toa_s short	OK	0x00000000	-	34 e34 h0 "$21"
+q1440.bare.msvcrt._i64toa_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._i64toa_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._i64toa_s radix1	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._i64toa_s radix37	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._i64toa_s negshort	OK	0x00000000	-	34 e34 h0 "$321"
+q1440.bare.msvcrt._i64toa_s size1	OK	0x00000000	-	34 e34 h0 "$"
+q1440.bare.msvcrt._i64tow_s short	OK	0x00000000	-	34 e34 h0 "$21"
+q1440.bare.msvcrt._i64tow_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._i64tow_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._i64tow_s radix1	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._i64tow_s radix37	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._i64tow_s negshort	OK	0x00000000	-	34 e34 h0 "$321"
+q1440.bare.msvcrt._i64tow_s size1	OK	0x00000000	-	34 e34 h0 "$"
+q1440.bare.msvcrt._ui64toa_s short	OK	0x00000000	-	34 e34 h0 "$21"
+q1440.bare.msvcrt._ui64toa_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ui64toa_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ui64toa_s radix1	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._ui64toa_s radix37	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._ui64toa_s neg	OK	0x00000000	-	34 e34 h0 "$94155907"
+q1440.bare.msvcrt._ui64toa_s negshort	OK	0x00000000	-	34 e34 h0 "$941"
+q1440.bare.msvcrt._ui64toa_s size1	OK	0x00000000	-	34 e34 h0 "$"
+q1440.bare.msvcrt._ui64tow_s short	OK	0x00000000	-	34 e34 h0 "$21"
+q1440.bare.msvcrt._ui64tow_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ui64tow_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ui64tow_s radix1	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._ui64tow_s radix37	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._ui64tow_s neg	OK	0x00000000	-	34 e34 h0 "$94155907"
+q1440.bare.msvcrt._ui64tow_s negshort	OK	0x00000000	-	34 e34 h0 "$941"
+q1440.bare.msvcrt._ui64tow_s size1	OK	0x00000000	-	34 e34 h0 "$"
+q1440.bare.msvcrt.memcpy_s short	OK	0x00000000	-	34 e34 h0 "$$"
+q1440.bare.msvcrt.memcpy_s sNULL	OK	0x00000000	-	22 e22 h0 "$$"
+q1440.bare.msvcrt.memcpy_s dNULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.memcpy_s sNULLshort	OK	0x00000000	-	22 e22 h0 "$$"
+q1440.bare.msvcrt.memcpy_s size0	OK	0x00000000	-	34 e34 h0 ""
+q1440.bare.msvcrt.memmove_s short	OK	0x00000000	-	34 e34 h0 ""
+q1440.bare.msvcrt.memmove_s sNULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.memmove_s dNULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.memmove_s sNULLshort	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.memmove_s size0	OK	0x00000000	-	34 e34 h0 ""
+q1440.bare.msvcrt.wmemcpy_s short	OK	0x00000000	-	-
+q1440.bare.msvcrt.wmemcpy_s sNULL	OK	0x00000000	-	-
+q1440.bare.msvcrt.wmemcpy_s dNULL	OK	0x00000000	-	-
+q1440.bare.msvcrt.wmemcpy_s sNULLshort	OK	0x00000000	-	-
+q1440.bare.msvcrt.wmemcpy_s size0	OK	0x00000000	-	-
+q1440.bare.msvcrt.wmemmove_s short	OK	0x00000000	-	-
+q1440.bare.msvcrt.wmemmove_s sNULL	OK	0x00000000	-	-
+q1440.bare.msvcrt.wmemmove_s dNULL	OK	0x00000000	-	-
+q1440.bare.msvcrt.wmemmove_s sNULLshort	OK	0x00000000	-	-
+q1440.bare.msvcrt.wmemmove_s size0	OK	0x00000000	-	-
+q1440.bare.msvcrt._makepath_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._makepath_s dNULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wmakepath_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wmakepath_s dNULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._splitpath_s NULL	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._splitpath_s NULL!0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._splitpath_s ptr,0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wsplitpath_s NULL	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._wsplitpath_s NULL!0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wsplitpath_s ptr,0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ctime64_s short	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._ctime64_s NULLt	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._ctime64_s NULLd	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ctime64_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wctime64_s short	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._wctime64_s NULLt	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._wctime64_s NULLd	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wctime64_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.asctime_s short	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt.asctime_s bad	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt.asctime_s NULLt	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt.asctime_s NULLd	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wasctime_s short	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._wasctime_s bad	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._wasctime_s NULLt	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._wasctime_s NULLd	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._strdate_s short	OK	0x00000000	-	34 e34 h0 "$"
+q1440.bare.msvcrt._strdate_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._strdate_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wstrdate_s short	OK	0x00000000	-	34 e34 h0 "$"
+q1440.bare.msvcrt._wstrdate_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wstrdate_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._strtime_s short	OK	0x00000000	-	34 e34 h0 "$"
+q1440.bare.msvcrt._strtime_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._strtime_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wstrtime_s short	OK	0x00000000	-	34 e34 h0 "$"
+q1440.bare.msvcrt._wstrtime_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wstrtime_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.strerror_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.strerror_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wcserror_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wcserror_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._strerror_s vshort	OK	0x00000000	-	0 e34 h0 ": $"
+q1440.bare.msvcrt._strerror_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._strerror_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.__wcserror_s vshort	OK	0x00000000	-	0 e34 h0 ": $"
+q1440.bare.msvcrt.__wcserror_s size0	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.__wcserror_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.getenv_s NULLlen	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.getenv_s NULL,5	OK	0x00000000	-	22 e22 h0 "" 2:$$$$
+q1440.bare.msvcrt._wgetenv_s NULLlen	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wgetenv_s NULL,5	OK	0x00000000	-	22 e22 h0 "" 2:$$
+q1440.bare.msvcrt._putenv_s NULLv	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._putenv_s NULLn	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wputenv_s NULLv	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wputenv_s NULLn	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._putenv NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._wputenv NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt.mbstowcs_s short	OK	0x00000000	-	34 e34 h0 "$$b$c$" 2:$$$$
+q1440.bare.msvcrt.mbstowcs_s NULL,3	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.mbstowcs_s sNULL	OK	0x00000000	-	22 e22 h0 "$$" 2:$$$$
+q1440.bare.msvcrt.wcstombs_s short	OK	0x00000000	-	34 e34 h0 "$bc" 2:$$$$
+q1440.bare.msvcrt.wcstombs_s sNULL	OK	0x00000000	-	22 e22 h0 "$" 2:$$$$
+q1440.bare.msvcrt.wcstombs NULLs	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt.mbstowcs NULLs	OK	0x00000000	-	-1 e22 h0 "$$"
+q1440.bare.msvcrt.wctomb_s size0	OK	0x00000000	-	34 e34 h0 "" 2:<ff><ff><ff><ff>
+q1440.bare.msvcrt.strtok_s ctxNULL	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.strtok_s delNULL	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.strtok_s sNULLctx0	OK	0x00000000	-	0 e22 h0 "" 2:$$$$
+q1440.bare.msvcrt.wcstok_s ctxNULL	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.wcstok_s delNULL	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.wcstok_s sNULLctx0	OK	0x00000000	-	0 e22 h0 "" 2:$$
+q1440.bare.msvcrt._mktemp_s short	OK	0x00000000	-	22 e22 h0 "$XXXXXX$"
+q1440.bare.msvcrt._mktemp_s noX	OK	0x00000000	-	22 e22 h0 "$bcdefg$"
+q1440.bare.msvcrt._mktemp_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wmktemp_s short	OK	0x00000000	-	22 e22 h0 "$XXXXXX$"
+q1440.bare.msvcrt._wmktemp_s noX	OK	0x00000000	-	22 e22 h0 "$bcdefg$"
+q1440.bare.msvcrt._mktemp noX	OK	0x00000000	-	0 e22 h0 "abcdefg$"
+q1440.bare.msvcrt._mktemp shortX	OK	0x00000000	-	0 e22 h0 "aXXX$"
+q1440.bare.msvcrt.fopen_s badmode	OK	0x00000000	-	22 e22 h0 "" 2:$$$$
+q1440.bare.msvcrt.fopen_s NULLm	OK	0x00000000	-	22 e22 h0 "" 2:$$$$
+q1440.bare.msvcrt.fopen_s NULLf	OK	0x00000000	-	22 e22 h0 "" 2:$$$$
+q1440.bare.msvcrt.fopen_s emptym	OK	0x00000000	-	22 e22 h0 "" 2:$$$$
+q1440.bare.msvcrt.fopen_s NULLp	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wfopen_s badmode	OK	0x00000000	-	22 e22 h0 "" 2:$$
+q1440.bare.msvcrt._wfopen_s NULLm	OK	0x00000000	-	22 e22 h0 "" 2:$$
+q1440.bare.msvcrt._wfopen_s NULLf	OK	0x00000000	-	22 e22 h0 "" 2:$$
+q1440.bare.msvcrt._wfopen_s emptym	OK	0x00000000	-	22 e22 h0 "" 2:$$
+q1440.bare.msvcrt._wfopen_s NULLp	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt.fopen badmode	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.fopen NULLm	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.fopen NULLf	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.fopen badmode2	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt._wfopen badmode	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt._wfopen NULLm	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt._wfopen NULLf	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt._wfopen badmode2	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt._access m9	OK	0x00000000	-	0 e-1 h0 ""
+q1440.bare.msvcrt._access NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._access_s m9	OK	0x00000000	-	0 e-1 h0 ""
+q1440.bare.msvcrt._access_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._open NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._chmod NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._chdir NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._getcwd 0	OK	0x00000000	-	0 e34 h0 ""
+q1440.bare.msvcrt._getdcwd 99	OK	0x00000000	-	0 e13 h0 ""
+q1440.bare.msvcrt._findfirst64 NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._stat64 NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._waccess m9	OK	0x00000000	-	0 e-1 h0 ""
+q1440.bare.msvcrt._waccess NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._waccess_s m9	OK	0x00000000	-	0 e-1 h0 ""
+q1440.bare.msvcrt._waccess_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._wopen NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._wchmod NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._wchdir NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._wgetcwd 0	OK	0x00000000	-	0 e34 h0 ""
+q1440.bare.msvcrt._wgetdcwd 99	OK	0x00000000	-	0 e13 h0 ""
+q1440.bare.msvcrt._wfindfirst64 NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._wstat64 NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._gcvt_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ecvt_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ecvt_s short	OK	0x00000000	-	34 e34 h0 "$$"
+q1440.bare.msvcrt._fcvt_s short	OK	0x00000000	-	34 e34 h0 "$"
+q1440.bare.msvcrt.rand_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._get_errno NULL	OK	0x00000000	-	22 e-1 h0 ""
+q1440.bare.msvcrt._get_doserrno NULL	OK	0x00000000	-	22 e-1 h0 ""
+q1440.bare.msvcrt._get_fmode NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._set_fmode bad	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._umask_s bad	OK	0x00000000	-	22 e22 h0 "" 2:$$$$
+q1440.bare.msvcrt._umask_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._controlfp_s badmask	OK	0x00000000	-	22 e22 h0 "" 2:<1f>$<8>$
+q1440.bare.msvcrt._ftime64_s NULL	OK	0x00000000	-	22 e22 h0 ""
+q1440.bare.msvcrt._ftime64 NULL	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt._gmtime64_s NULLt	OK	0x00000000	-	22 e22 h0 "<ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff><ff>..36"
+q1440.bare.msvcrt._mktime64 NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._stricmp NULL	OK	0x00000000	-	9999999 e22 h0 ""
+q1440.bare.msvcrt._wcsicmp NULL	OK	0x00000000	-	9999999 e22 h0 ""
+q1440.bare.msvcrt._strnicmp NULL	OK	0x00000000	-	9999999 e22 h0 ""
+q1440.bare.msvcrt._strnicmp NULL0	OK	0x00000000	-	9999999 e22 h0 ""
+q1440.bare.msvcrt._strnicmp big	OK	0x00000000	-	9999999 e22 h0 ""
+q1440.bare.msvcrt._stricoll NULL	OK	0x00000000	-	9999999 e22 h0 ""
+q1440.bare.msvcrt.strcoll NULL	OK	0x00000000	-	9999999 e22 h0 ""
+q1440.bare.msvcrt.strtol base1	OK	0x00000000	-	0 e22 h0 "" 2:<d8>2<f9>$
+q1440.bare.msvcrt.wcstol base1	OK	0x00000000	-	0 e22 h0 "" 2:<32de><f9>
+q1440.bare.msvcrt.strtol NULL	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.atoi NULL	OK	0x00000000	-	0 e-1 h0 ""
+q1440.bare.msvcrt._wtoi NULL	OK	0x00000000	-	0 e-1 h0 ""
+q1440.bare.msvcrt.strftime NULLf	OK	0x00000000	-	0 e22 h0 "$"
+q1440.bare.msvcrt.strftime bad	OK	0x00000000	-	0 e22 h0 "$"
+q1440.bare.msvcrt.strftime size0	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.strftime badmon	OK	0x00000000	-	0 e22 h0 "$"
+q1440.bare.msvcrt.wcsftime bad	OK	0x00000000	-	0 e22 h0 "$"
+q1440.bare.msvcrt.setlocale badcat	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt._close bad	OK	0x00000000	-	-1 e9 h0 ""
+q1440.bare.msvcrt._close 99	OK	0x00000000	-	-1 e9 h0 ""
+q1440.bare.msvcrt._read bad	OK	0x00000000	-	-1 e9 h0 ""
+q1440.bare.msvcrt._write badNULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._lseek bad	OK	0x00000000	-	-1 e9 h0 ""
+q1440.bare.msvcrt._isatty bad	OK	0x00000000	-	0 e9 h0 ""
+q1440.bare.msvcrt._get_osfhandle bad	OK	0x00000000	-	-1 e9 h0 ""
+q1440.bare.msvcrt._get_osfhandle 99	OK	0x00000000	-	-1 e9 h0 ""
+q1440.bare.msvcrt._dup bad	OK	0x00000000	-	-1 e9 h0 ""
+q1440.bare.msvcrt._dup2 bad	OK	0x00000000	-	-1 e9 h0 ""
+q1440.bare.msvcrt._setmode bad	OK	0x00000000	-	-1 e9 h0 ""
+q1440.bare.msvcrt._setmode badm	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._fileno NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt.fclose NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt.fread NULL	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.fwrite NULL	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.fgets NULL	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.fseek NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt.ftell NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt.rewind NULL	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.setvbuf NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt.feof NULL	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.ferror NULL	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.fputs NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._msize NULL	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.msvcrt._aligned_malloc badal	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt._expand NULL	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.qsort NULL	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt.bsearch NULL	OK	0x00000000	-	0 e22 h0 ""
+q1440.bare.msvcrt._searchenv_s NULL	OK	0x00000000	-	22 e22 h0 "$"
+q1440.bare.msvcrt._get_tzname idx	OK	0x00000000	-	-
+q1440.bare.msvcrt._set_error_mode bad	OK	0x00000000	-	-1 e22 h0 ""
+q1440.bare.end	INFO	-	-	starts=1

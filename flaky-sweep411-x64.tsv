@@ -1,0 +1,516 @@
+1	#oracle v2 suite=q1440tnp ptr=8 groups=4
+2	#oracle v2 suite=q1440tnp ptr=8 groups=4
+3	
+1	q1440.call.CallNamedPipeW.byte_type_pipe	OK	0x00000000	-	 FALSE/87 n=99 buffer=..........
+2	q1440.call.CallNamedPipeW.byte_type_pipe	OK	0x00000000	-	 FALSE/87 n=99 buffer=..........
+3	
+1	q1440.call.CallNamedPipeW.no_such_pipe	OK	0x00000000	-	 FALSE/2 n=99 buffer=..........
+2	q1440.call.CallNamedPipeW.no_such_pipe	OK	0x00000000	-	 FALSE/2 n=99 buffer=..........
+3	
+1	q1440.call.CallNamedPipeW.reply_longer_than_the_buffer	OK	0x00000000	-	 FALSE/234 n=4 buffer=a lo......
+2	q1440.call.CallNamedPipeW.reply_longer_than_the_buffer	OK	0x00000000	-	 FALSE/234 n=4 buffer=a lo......
+3	
+1	q1440.call.CallNamedPipeW.server_closes_while_it_waits	OK	0x00000000	-	 FALSE/109 n=99 buffer=..........
+2	q1440.call.CallNamedPipeW.server_closes_while_it_waits	OK	0x00000000	-	 FALSE/109 n=99 buffer=..........
+3	
+1	q1440.call.end	INFO	-	-	starts=5
+2	q1440.call.end	INFO	-	-	starts=5
+3	
+1	q1440.over.end	INFO	-	-	starts=70
+2	q1440.over.end	INFO	-	-	starts=70
+3	
+1	q1440.over.ReadFile.all_is_well	OK	0x00000000	-	TRUE/-1 n=5 buffer=reply.......; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+2	q1440.over.ReadFile.all_is_well	OK	0x00000000	-	TRUE/-1 n=5 buffer=reply.......; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+3	
+1	q1440.over.ReadFile.byte_read_mode	OK	0x00000000	-	FALSE/997 n=0 buffer=............; still pending; n later=0 Internal=C0000120 InternalHigh=0 event=1 GetOverlappedResult=FALSE/995 count=0; at the other end 0 bytes
+2	q1440.over.ReadFile.byte_read_mode	OK	0x00000000	-	FALSE/997 n=0 buffer=............; still pending; n later=0 Internal=C0000120 InternalHigh=0 event=1 GetOverlappedResult=FALSE/995 count=0; at the other end 0 bytes
+3	
+1	q1440.over.ReadFile.byte_type_pipe	OK	0x00000000	-	FALSE/997 n=0 buffer=............; still pending; n later=0 Internal=C0000120 InternalHigh=0 event=1 GetOverlappedResult=FALSE/995 count=0
+2	q1440.over.ReadFile.byte_type_pipe	OK	0x00000000	-	FALSE/997 n=0 buffer=............; still pending; n later=0 Internal=C0000120 InternalHigh=0 event=1 GetOverlappedResult=FALSE/995 count=0
+3	
+1	q1440.over.ReadFile.CancelSynchronousIo_while_it_waits	OK	0x00000000	-	pending; CancelIoEx=1 FALSE/997 n=0 buffer=............; n later=0 Internal=C0000120 InternalHigh=0 event=1 GetOverlappedResult=FALSE/995 count=0
+2	q1440.over.ReadFile.CancelSynchronousIo_while_it_waits	OK	0x00000000	-	pending; CancelIoEx=1 FALSE/997 n=0 buffer=............; n later=0 Internal=C0000120 InternalHigh=0 event=1 GetOverlappedResult=FALSE/995 count=0
+3	
+1	q1440.over.ReadFile.closed_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.ReadFile.closed_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.ReadFile.data_already_waiting	OK	0x00000000	-	TRUE/-1 n=8 buffer=waiting!....; n later=8 Internal=0 InternalHigh=8 event=1 GetOverlappedResult=TRUE/0 count=8; at the other end 0 bytes
+2	q1440.over.ReadFile.data_already_waiting	OK	0x00000000	-	TRUE/-1 n=8 buffer=waiting!....; n later=8 Internal=0 InternalHigh=8 event=1 GetOverlappedResult=TRUE/0 count=8; at the other end 0 bytes
+3	
+1	q1440.over.ReadFile.handle_without_read_access	OK	0x00000000	-	FALSE/5 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.ReadFile.handle_without_read_access	OK	0x00000000	-	FALSE/5 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.ReadFile.handle_without_write_access	OK	0x00000000	-	FALSE/997 n=0 buffer=............; still pending; n later=0 Internal=C0000120 InternalHigh=0 event=1 GetOverlappedResult=FALSE/995 count=0; at the other end 0 bytes
+2	q1440.over.ReadFile.handle_without_write_access	OK	0x00000000	-	FALSE/997 n=0 buffer=............; still pending; n later=0 Internal=C0000120 InternalHigh=0 event=1 GetOverlappedResult=FALSE/995 count=0; at the other end 0 bytes
+3	
+1	q1440.over.ReadFile.invalid_handle_0x1234	OK	0x00000000	-	FALSE/6 n=0 buffer=............; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.ReadFile.invalid_handle_0x1234	OK	0x00000000	-	FALSE/6 n=0 buffer=............; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.ReadFile.NULL_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.ReadFile.NULL_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.ReadFile.other_end_closed_before	OK	0x00000000	-	FALSE/109 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.ReadFile.other_end_closed_before	OK	0x00000000	-	FALSE/109 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.ReadFile.other_end_closed_before.data_left	OK	0x00000000	-	TRUE/-1 n=4 buffer=left........; n later=4 Internal=0 InternalHigh=4 event=1 GetOverlappedResult=TRUE/0 count=4
+2	q1440.over.ReadFile.other_end_closed_before.data_left	OK	0x00000000	-	TRUE/-1 n=4 buffer=left........; n later=4 Internal=0 InternalHigh=4 event=1 GetOverlappedResult=TRUE/0 count=4
+3	
+1	q1440.over.ReadFile.other_end_closed_while_it_waits	OK	0x00000000	-	pending; FALSE/997 n=0 buffer=............; n later=0 Internal=C000014B InternalHigh=0 event=1 GetOverlappedResult=FALSE/109 count=0
+2	q1440.over.ReadFile.other_end_closed_while_it_waits	OK	0x00000000	-	pending; FALSE/997 n=0 buffer=............; n later=0 Internal=C000014B InternalHigh=0 event=1 GetOverlappedResult=FALSE/109 count=0
+3	
+1	q1440.over.ReadFile.output_buffer_unreadable	OK	0x00000000	-	FALSE/998 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.ReadFile.output_buffer_unreadable	OK	0x00000000	-	FALSE/998 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.ReadFile.output_length_0	OK	0x00000000	-	FALSE/997 n=0 buffer=............; still pending; n later=0 Internal=C0000120 InternalHigh=0 event=1 GetOverlappedResult=FALSE/995 count=0
+2	q1440.over.ReadFile.output_length_0	OK	0x00000000	-	FALSE/997 n=0 buffer=............; still pending; n later=0 Internal=C0000120 InternalHigh=0 event=1 GetOverlappedResult=FALSE/995 count=0
+3	
+1	q1440.over.ReadFile.reply_longer_than_the_buffer	OK	0x00000000	-	FALSE/234 n=0 buffer=wait........; n later=0 Internal=80000005 InternalHigh=4 event=1 GetOverlappedResult=FALSE/234 count=4
+2	q1440.over.ReadFile.reply_longer_than_the_buffer	OK	0x00000000	-	FALSE/234 n=0 buffer=wait........; n later=0 Internal=80000005 InternalHigh=4 event=1 GetOverlappedResult=FALSE/234 count=4
+3	
+1	q1440.over.ReadFile.reply_of_0_bytes	OK	0x00000000	-	TRUE/-1 n=0 buffer=............; n later=0 Internal=0 InternalHigh=0 event=1 GetOverlappedResult=TRUE/0 count=0
+2	q1440.over.ReadFile.reply_of_0_bytes	OK	0x00000000	-	TRUE/-1 n=0 buffer=............; n later=0 Internal=0 InternalHigh=0 event=1 GetOverlappedResult=TRUE/0 count=0
+3	
+1	q1440.over.ReadFile.server_disconnected_before	OK	0x00000000	-	FALSE/233 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.ReadFile.server_disconnected_before	OK	0x00000000	-	FALSE/233 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.ReadFile.server_disconnects_while_it_waits	OK	0x00000000	-	pending; FALSE/997 n=0 buffer=............; n later=0 Internal=C00000B0 InternalHigh=0 event=1 GetOverlappedResult=FALSE/233 count=0
+2	q1440.over.ReadFile.server_disconnects_while_it_waits	OK	0x00000000	-	pending; FALSE/997 n=0 buffer=............; n later=0 Internal=C00000B0 InternalHigh=0 event=1 GetOverlappedResult=FALSE/233 count=0
+3	
+1	q1440.over.ReadFile.server_process_ended_before	OK	0x00000000	-	FALSE/109 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.ReadFile.server_process_ended_before	OK	0x00000000	-	FALSE/109 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.ReadFile.server_process_ends_while_it_waits	OK	0x00000000	-	pending; FALSE/997 n=0 buffer=............; n later=0 Internal=C000014B InternalHigh=0 event=1 GetOverlappedResult=FALSE/109 count=0
+2	q1440.over.ReadFile.server_process_ends_while_it_waits	OK	0x00000000	-	pending; FALSE/997 n=0 buffer=............; n later=0 Internal=C000014B InternalHigh=0 event=1 GetOverlappedResult=FALSE/109 count=0
+3	
+1	q1440.over.ReadFile.server_side.client_closed_before	OK	0x00000000	-	FALSE/109 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.ReadFile.server_side.client_closed_before	OK	0x00000000	-	FALSE/109 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.ReadFile.server_side.never_connected	OK	0x00000000	-	FALSE/536 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.ReadFile.server_side.never_connected	OK	0x00000000	-	FALSE/536 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.TransactNamedPipe.all_is_well	OK	0x00000000	-	pending; FALSE/997 n=99 buffer=reply.......; n later=99 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+2	q1440.over.TransactNamedPipe.all_is_well	OK	0x00000000	-	pending; FALSE/997 n=99 buffer=reply.......; n later=99 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+3	
+1	q1440.over.TransactNamedPipe.byte_read_mode	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AD InternalHigh=0 event=1 GetOverlappedResult=FALSE/230 count=0; at the other end 0 bytes
+2	q1440.over.TransactNamedPipe.byte_read_mode	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AD InternalHigh=0 event=1 GetOverlappedResult=FALSE/230 count=0; at the other end 0 bytes
+3	
+1	q1440.over.TransactNamedPipe.byte_type_pipe	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AD InternalHigh=0 event=1 GetOverlappedResult=FALSE/230 count=0
+2	q1440.over.TransactNamedPipe.byte_type_pipe	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AD InternalHigh=0 event=1 GetOverlappedResult=FALSE/230 count=0
+3	
+1	q1440.over.TransactNamedPipe.CancelSynchronousIo_while_it_waits	OK	0x00000000	-	pending; CancelIoEx=1 FALSE/997 n=99 buffer=............; n later=99 Internal=C0000120 InternalHigh=0 event=1 GetOverlappedResult=FALSE/995 count=0
+2	q1440.over.TransactNamedPipe.CancelSynchronousIo_while_it_waits	OK	0x00000000	-	pending; CancelIoEx=1 FALSE/997 n=99 buffer=............; n later=99 Internal=C0000120 InternalHigh=0 event=1 GetOverlappedResult=FALSE/995 count=0
+3	
+1	q1440.over.TransactNamedPipe.closed_handle	OK	0x00000000	-	FALSE/6 n=99 buffer=............; n later=99 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.TransactNamedPipe.closed_handle	OK	0x00000000	-	FALSE/6 n=99 buffer=............; n later=99 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.TransactNamedPipe.data_already_waiting	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AE InternalHigh=0 event=1 GetOverlappedResult=FALSE/231 count=0; at the other end 0 bytes
+2	q1440.over.TransactNamedPipe.data_already_waiting	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AE InternalHigh=0 event=1 GetOverlappedResult=FALSE/231 count=0; at the other end 0 bytes
+3	
+1	q1440.over.TransactNamedPipe.handle_without_read_access	OK	0x00000000	-	FALSE/5 n=99 buffer=............; still pending; n later=99 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.TransactNamedPipe.handle_without_read_access	OK	0x00000000	-	FALSE/5 n=99 buffer=............; still pending; n later=99 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.TransactNamedPipe.handle_without_write_access	OK	0x00000000	-	FALSE/5 n=99 buffer=............; still pending; n later=99 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99; at the other end 0 bytes
+2	q1440.over.TransactNamedPipe.handle_without_write_access	OK	0x00000000	-	FALSE/5 n=99 buffer=............; still pending; n later=99 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99; at the other end 0 bytes
+3	
+1	q1440.over.TransactNamedPipe.invalid_handle_0x1234	OK	0x00000000	-	FALSE/6 n=99 buffer=............; n later=99 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.TransactNamedPipe.invalid_handle_0x1234	OK	0x00000000	-	FALSE/6 n=99 buffer=............; n later=99 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.TransactNamedPipe.NULL_handle	OK	0x00000000	-	FALSE/6 n=99 buffer=............; n later=99 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.TransactNamedPipe.NULL_handle	OK	0x00000000	-	FALSE/6 n=99 buffer=............; n later=99 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.TransactNamedPipe.other_end_closed_before	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AD InternalHigh=0 event=1 GetOverlappedResult=FALSE/230 count=0
+2	q1440.over.TransactNamedPipe.other_end_closed_before	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AD InternalHigh=0 event=1 GetOverlappedResult=FALSE/230 count=0
+3	
+1	q1440.over.TransactNamedPipe.other_end_closed_before.data_left	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AD InternalHigh=0 event=1 GetOverlappedResult=FALSE/230 count=0
+2	q1440.over.TransactNamedPipe.other_end_closed_before.data_left	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AD InternalHigh=0 event=1 GetOverlappedResult=FALSE/230 count=0
+3	
+1	q1440.over.TransactNamedPipe.other_end_closed_while_it_waits	OK	0x00000000	-	pending; FALSE/997 n=99 buffer=............; n later=99 Internal=C000014B InternalHigh=0 event=1 GetOverlappedResult=FALSE/109 count=0
+2	q1440.over.TransactNamedPipe.other_end_closed_while_it_waits	OK	0x00000000	-	pending; FALSE/997 n=99 buffer=............; n later=99 Internal=C000014B InternalHigh=0 event=1 GetOverlappedResult=FALSE/109 count=0
+3	
+1	q1440.over.TransactNamedPipe.output_buffer_unreadable	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C0000005 InternalHigh=0 event=1 GetOverlappedResult=FALSE/998 count=0
+2	q1440.over.TransactNamedPipe.output_buffer_unreadable	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C0000005 InternalHigh=0 event=1 GetOverlappedResult=FALSE/998 count=0
+3	
+1	q1440.over.TransactNamedPipe.output_length_0	OK	0x00000000	-	FALSE/997 n=99 buffer=............; still pending; n later=99 Internal=C0000120 InternalHigh=0 event=1 GetOverlappedResult=FALSE/995 count=0
+2	q1440.over.TransactNamedPipe.output_length_0	OK	0x00000000	-	FALSE/997 n=99 buffer=............; still pending; n later=99 Internal=C0000120 InternalHigh=0 event=1 GetOverlappedResult=FALSE/995 count=0
+3	
+1	q1440.over.TransactNamedPipe.reply_longer_than_the_buffer	OK	0x00000000	-	pending; FALSE/997 n=99 buffer=a lo........; n later=99 Internal=80000005 InternalHigh=4 event=1 GetOverlappedResult=FALSE/234 count=4
+2	q1440.over.TransactNamedPipe.reply_longer_than_the_buffer	OK	0x00000000	-	pending; FALSE/997 n=99 buffer=a lo........; n later=99 Internal=80000005 InternalHigh=4 event=1 GetOverlappedResult=FALSE/234 count=4
+3	
+1	q1440.over.TransactNamedPipe.reply_of_0_bytes	OK	0x00000000	-	pending; FALSE/997 n=99 buffer=............; n later=99 Internal=0 InternalHigh=0 event=1 GetOverlappedResult=TRUE/0 count=0
+2	q1440.over.TransactNamedPipe.reply_of_0_bytes	OK	0x00000000	-	pending; FALSE/997 n=99 buffer=............; n later=99 Internal=0 InternalHigh=0 event=1 GetOverlappedResult=TRUE/0 count=0
+3	
+1	q1440.over.TransactNamedPipe.server_disconnected_before	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000B0 InternalHigh=0 event=1 GetOverlappedResult=FALSE/233 count=0
+2	q1440.over.TransactNamedPipe.server_disconnected_before	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000B0 InternalHigh=0 event=1 GetOverlappedResult=FALSE/233 count=0
+3	
+1	q1440.over.TransactNamedPipe.server_disconnects_while_it_waits	OK	0x00000000	-	pending; FALSE/997 n=99 buffer=............; n later=99 Internal=C00000B0 InternalHigh=0 event=1 GetOverlappedResult=FALSE/233 count=0
+2	q1440.over.TransactNamedPipe.server_disconnects_while_it_waits	OK	0x00000000	-	pending; FALSE/997 n=99 buffer=............; n later=99 Internal=C00000B0 InternalHigh=0 event=1 GetOverlappedResult=FALSE/233 count=0
+3	
+1	q1440.over.TransactNamedPipe.server_process_ended_before	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AD InternalHigh=0 event=1 GetOverlappedResult=FALSE/230 count=0
+2	q1440.over.TransactNamedPipe.server_process_ended_before	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AD InternalHigh=0 event=1 GetOverlappedResult=FALSE/230 count=0
+3	
+1	q1440.over.TransactNamedPipe.server_process_ends_while_it_waits	OK	0x00000000	-	pending; FALSE/997 n=99 buffer=............; n later=99 Internal=C000014B InternalHigh=0 event=1 GetOverlappedResult=FALSE/109 count=0
+2	q1440.over.TransactNamedPipe.server_process_ends_while_it_waits	OK	0x00000000	-	pending; FALSE/997 n=99 buffer=............; n later=99 Internal=C000014B InternalHigh=0 event=1 GetOverlappedResult=FALSE/109 count=0
+3	
+1	q1440.over.TransactNamedPipe.server_side.client_closed_before	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AD InternalHigh=0 event=1 GetOverlappedResult=FALSE/230 count=0
+2	q1440.over.TransactNamedPipe.server_side.client_closed_before	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AD InternalHigh=0 event=1 GetOverlappedResult=FALSE/230 count=0
+3	
+1	q1440.over.TransactNamedPipe.server_side.never_connected	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AD InternalHigh=0 event=1 GetOverlappedResult=FALSE/230 count=0
+2	q1440.over.TransactNamedPipe.server_side.never_connected	OK	0x00000000	-	FALSE/997 n=99 buffer=............; n later=99 Internal=C00000AD InternalHigh=0 event=1 GetOverlappedResult=FALSE/230 count=0
+3	
+1	q1440.over.WriteFile.all_is_well	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+2	q1440.over.WriteFile.all_is_well	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+3	
+1	q1440.over.WriteFile.byte_read_mode	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5; at the other end 5 bytes
+2	q1440.over.WriteFile.byte_read_mode	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5; at the other end 5 bytes
+3	
+1	q1440.over.WriteFile.byte_type_pipe	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+2	q1440.over.WriteFile.byte_type_pipe	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+3	
+1	q1440.over.WriteFile.CancelSynchronousIo_while_it_waits	OK	0x00000000	-	not pending; CancelIoEx=0 TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+2	q1440.over.WriteFile.CancelSynchronousIo_while_it_waits	OK	0x00000000	-	not pending; CancelIoEx=0 TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+3	
+1	q1440.over.WriteFile.closed_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.WriteFile.closed_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.WriteFile.data_already_waiting	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5; at the other end 5 bytes
+2	q1440.over.WriteFile.data_already_waiting	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5; at the other end 5 bytes
+3	
+1	q1440.over.WriteFile.handle_without_read_access	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+2	q1440.over.WriteFile.handle_without_read_access	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+3	
+1	q1440.over.WriteFile.handle_without_write_access	OK	0x00000000	-	FALSE/5 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99; at the other end 0 bytes
+2	q1440.over.WriteFile.handle_without_write_access	OK	0x00000000	-	FALSE/5 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99; at the other end 0 bytes
+3	
+1	q1440.over.WriteFile.invalid_handle_0x1234	OK	0x00000000	-	FALSE/6 n=0 buffer=............; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.WriteFile.invalid_handle_0x1234	OK	0x00000000	-	FALSE/6 n=0 buffer=............; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.WriteFile.NULL_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.WriteFile.NULL_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.WriteFile.other_end_closed_before	OK	0x00000000	-	FALSE/232 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.WriteFile.other_end_closed_before	OK	0x00000000	-	FALSE/232 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.WriteFile.other_end_closed_before.data_left	OK	0x00000000	-	FALSE/232 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.WriteFile.other_end_closed_before.data_left	OK	0x00000000	-	FALSE/232 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.WriteFile.other_end_closed_while_it_waits	OK	0x00000000	-	not pending; TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+2	q1440.over.WriteFile.other_end_closed_while_it_waits	OK	0x00000000	-	not pending; TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+3	
+1	q1440.over.WriteFile.output_buffer_unreadable	OK	0x00000000	-	FALSE/998 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.WriteFile.output_buffer_unreadable	OK	0x00000000	-	FALSE/998 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.WriteFile.output_length_0	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+2	q1440.over.WriteFile.output_length_0	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+3	
+1	q1440.over.WriteFile.reply_longer_than_the_buffer	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+2	q1440.over.WriteFile.reply_longer_than_the_buffer	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+3	
+1	q1440.over.WriteFile.reply_of_0_bytes	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+2	q1440.over.WriteFile.reply_of_0_bytes	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+3	
+1	q1440.over.WriteFile.server_disconnected_before	OK	0x00000000	-	FALSE/233 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.WriteFile.server_disconnected_before	OK	0x00000000	-	FALSE/233 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.WriteFile.server_disconnects_while_it_waits	OK	0x00000000	-	not pending; TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+2	q1440.over.WriteFile.server_disconnects_while_it_waits	OK	0x00000000	-	not pending; TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+3	
+1	q1440.over.WriteFile.server_process_ended_before	OK	0x00000000	-	FALSE/232 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.WriteFile.server_process_ended_before	OK	0x00000000	-	FALSE/232 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.WriteFile.server_process_ends_while_it_waits	OK	0x00000000	-	not pending; TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+2	q1440.over.WriteFile.server_process_ends_while_it_waits	OK	0x00000000	-	not pending; TRUE/-1 n=5 buffer=............; n later=5 Internal=0 InternalHigh=5 event=1 GetOverlappedResult=TRUE/0 count=5
+3	
+1	q1440.over.WriteFile.server_side.client_closed_before	OK	0x00000000	-	FALSE/232 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.WriteFile.server_side.client_closed_before	OK	0x00000000	-	FALSE/232 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.over.WriteFile.server_side.never_connected	OK	0x00000000	-	FALSE/536 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+2	q1440.over.WriteFile.server_side.never_connected	OK	0x00000000	-	FALSE/536 n=0 buffer=............; still pending; n later=0 Internal=103 InternalHigh=0 event=0 GetOverlappedResult=FALSE/996 count=99
+3	
+1	q1440.pulse.end	TIMEOUT	-	-	the group's time is over
+2	q1440.pulse.end	TIMEOUT	-	-	the group's time is over
+3	
+1	q1440.pulse.inherited.auto_reset.PulseEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+2	q1440.pulse.inherited.auto_reset.PulseEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+3	
+1	q1440.pulse.inherited.auto_reset.PulseEvent.3_waiters.WaitForSingleObject	TIMEOUT	-	-	-
+2	q1440.pulse.inherited.auto_reset.PulseEvent.3_waiters.WaitForSingleObject	TIMEOUT	-	-	-
+3	
+1	q1440.pulse.named.auto_reset.NtPulseEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	status=00000000 previous=0; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+2	q1440.pulse.named.auto_reset.NtPulseEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	status=00000000 previous=0; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+3	
+1	q1440.pulse.named.auto_reset.NtPulseEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	status=00000000 previous=0; 150 ms later 1 of 3 back, state now=not signaled; at the end 1 released, results 1x released(0) 2x 102h
+2	q1440.pulse.named.auto_reset.NtPulseEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	status=00000000 previous=0; 150 ms later 1 of 3 back, state now=not signaled; at the end 1 released, results 1x released(0) 2x 102h
+3	
+1	q1440.pulse.named.auto_reset.PulseEvent_twice.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+2	q1440.pulse.named.auto_reset.PulseEvent_twice.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+3	
+1	q1440.pulse.named.auto_reset.PulseEvent_twice.3_waiters.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 2 of 3 back, state now=not signaled; at the end 2 released, results 2x released(0) 1x 102h
+2	q1440.pulse.named.auto_reset.PulseEvent_twice.3_waiters.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 2 of 3 back, state now=not signaled; at the end 2 released, results 2x released(0) 1x 102h
+3	
+1	q1440.pulse.named.auto_reset.PulseEvent.1_waiter.WaitForMultipleObjects	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(1)
+2	q1440.pulse.named.auto_reset.PulseEvent.1_waiter.WaitForMultipleObjects	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(1)
+3	
+1	q1440.pulse.named.auto_reset.PulseEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+2	q1440.pulse.named.auto_reset.PulseEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+3	
+1	q1440.pulse.named.auto_reset.PulseEvent.1_waiter.WaitForSingleObjectEx_alertable	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+2	q1440.pulse.named.auto_reset.PulseEvent.1_waiter.WaitForSingleObjectEx_alertable	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+3	
+1	q1440.pulse.named.auto_reset.PulseEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 3 back, state now=not signaled; at the end 1 released, results 1x released(0) 2x 102h
+2	q1440.pulse.named.auto_reset.PulseEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 3 back, state now=not signaled; at the end 1 released, results 1x released(0) 2x 102h
+3	
+1	q1440.pulse.named.auto_reset.SetEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+2	q1440.pulse.named.auto_reset.SetEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+3	
+1	q1440.pulse.named.auto_reset.SetEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 3 back, state now=not signaled; at the end 1 released, results 1x released(0) 2x 102h
+2	q1440.pulse.named.auto_reset.SetEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 3 back, state now=not signaled; at the end 1 released, results 1x released(0) 2x 102h
+3	
+1	q1440.pulse.named.manual.NtPulseEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	status=00000000 previous=0; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+2	q1440.pulse.named.manual.NtPulseEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	status=00000000 previous=0; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+3	
+1	q1440.pulse.named.manual.NtPulseEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	status=00000000 previous=0; 150 ms later 3 of 3 back, state now=not signaled; at the end 3 released, results 3x released(0)
+2	q1440.pulse.named.manual.NtPulseEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	status=00000000 previous=0; 150 ms later 3 of 3 back, state now=not signaled; at the end 3 released, results 3x released(0)
+3	
+1	q1440.pulse.named.manual.PulseEvent_twice.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+2	q1440.pulse.named.manual.PulseEvent_twice.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+3	
+1	q1440.pulse.named.manual.PulseEvent_twice.3_waiters.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 3 of 3 back, state now=not signaled; at the end 3 released, results 3x released(0)
+2	q1440.pulse.named.manual.PulseEvent_twice.3_waiters.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 3 of 3 back, state now=not signaled; at the end 3 released, results 3x released(0)
+3	
+1	q1440.pulse.named.manual.PulseEvent.1_waiter.WaitForMultipleObjects	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(1)
+2	q1440.pulse.named.manual.PulseEvent.1_waiter.WaitForMultipleObjects	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(1)
+3	
+1	q1440.pulse.named.manual.PulseEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+2	q1440.pulse.named.manual.PulseEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+3	
+1	q1440.pulse.named.manual.PulseEvent.1_waiter.WaitForSingleObjectEx_alertable	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+2	q1440.pulse.named.manual.PulseEvent.1_waiter.WaitForSingleObjectEx_alertable	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=not signaled; at the end 1 released, results 1x released(0)
+3	
+1	q1440.pulse.named.manual.PulseEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 3 of 3 back, state now=not signaled; at the end 3 released, results 3x released(0)
+2	q1440.pulse.named.manual.PulseEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 3 of 3 back, state now=not signaled; at the end 3 released, results 3x released(0)
+3	
+1	q1440.pulse.named.manual.SetEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=signaled; at the end 1 released, results 1x released(0)
+2	q1440.pulse.named.manual.SetEvent.1_waiter.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 1 of 1 back, state now=signaled; at the end 1 released, results 1x released(0)
+3	
+1	q1440.pulse.named.manual.SetEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 3 of 3 back, state now=signaled; at the end 3 released, results 3x released(0)
+2	q1440.pulse.named.manual.SetEvent.3_waiters.WaitForSingleObject	OK	0x00000000	-	result=1; 150 ms later 3 of 3 back, state now=signaled; at the end 3 released, results 3x released(0)
+3	
+1	q1440.sync.end	INFO	-	-	starts=73
+2	q1440.sync.end	INFO	-	-	starts=73
+3	
+1	q1440.sync.ReadFile.all_is_well	OK	0x00000000	-	TRUE/-1 n=5 buffer=reply.......
+2	q1440.sync.ReadFile.all_is_well	OK	0x00000000	-	TRUE/-1 n=5 buffer=reply.......
+3	
+1	q1440.sync.ReadFile.byte_read_mode	OK	0x00000000	-	WAITS (then cancelled:)FALSE/995 n=0 buffer=............; at the other end 0 bytes
+2	q1440.sync.ReadFile.byte_read_mode	OK	0x00000000	-	WAITS (then cancelled:)FALSE/995 n=0 buffer=............; at the other end 0 bytes
+3	
+1	q1440.sync.ReadFile.byte_type_pipe	OK	0x00000000	-	WAITS (then cancelled:)FALSE/995 n=0 buffer=............
+2	q1440.sync.ReadFile.byte_type_pipe	OK	0x00000000	-	WAITS (then cancelled:)FALSE/995 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.CancelSynchronousIo_while_it_waits	OK	0x00000000	-	waited; CancelSynchronousIo=1 FALSE/995 n=0 buffer=............
+2	q1440.sync.ReadFile.CancelSynchronousIo_while_it_waits	OK	0x00000000	-	waited; CancelSynchronousIo=1 FALSE/995 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.closed_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............
+2	q1440.sync.ReadFile.closed_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.data_already_waiting	OK	0x00000000	-	TRUE/-1 n=8 buffer=waiting!....; at the other end 0 bytes
+2	q1440.sync.ReadFile.data_already_waiting	OK	0x00000000	-	TRUE/-1 n=8 buffer=waiting!....; at the other end 0 bytes
+3	
+1	q1440.sync.ReadFile.handle_without_read_access	OK	0x00000000	-	FALSE/5 n=0 buffer=............
+2	q1440.sync.ReadFile.handle_without_read_access	OK	0x00000000	-	FALSE/5 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.handle_without_write_access	OK	0x00000000	-	WAITS (then cancelled:)FALSE/995 n=0 buffer=............; at the other end 0 bytes
+2	q1440.sync.ReadFile.handle_without_write_access	OK	0x00000000	-	WAITS (then cancelled:)FALSE/995 n=0 buffer=............; at the other end 0 bytes
+3	
+1	q1440.sync.ReadFile.invalid_handle_0x1234	OK	0x00000000	-	FALSE/6 n=0 buffer=............
+2	q1440.sync.ReadFile.invalid_handle_0x1234	OK	0x00000000	-	FALSE/6 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.NOWAIT_mode_without_data	OK	0x00000000	-	FALSE/232 n=0 buffer=............
+2	q1440.sync.ReadFile.NOWAIT_mode_without_data	OK	0x00000000	-	FALSE/232 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.NULL_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............
+2	q1440.sync.ReadFile.NULL_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.other_end_closed_before	OK	0x00000000	-	FALSE/109 n=0 buffer=............
+2	q1440.sync.ReadFile.other_end_closed_before	OK	0x00000000	-	FALSE/109 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.other_end_closed_before.data_left	OK	0x00000000	-	TRUE/-1 n=4 buffer=left........
+2	q1440.sync.ReadFile.other_end_closed_before.data_left	OK	0x00000000	-	TRUE/-1 n=4 buffer=left........
+3	
+1	q1440.sync.ReadFile.other_end_closed_while_it_waits	OK	0x00000000	-	waited; FALSE/109 n=0 buffer=............
+2	q1440.sync.ReadFile.other_end_closed_while_it_waits	OK	0x00000000	-	waited; FALSE/109 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.output_buffer_unreadable	OK	0x00000000	-	FALSE/998 n=0 buffer=............
+2	q1440.sync.ReadFile.output_buffer_unreadable	OK	0x00000000	-	FALSE/998 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.output_length_0	OK	0x00000000	-	WAITS (then cancelled:)FALSE/995 n=0 buffer=............
+2	q1440.sync.ReadFile.output_length_0	OK	0x00000000	-	WAITS (then cancelled:)FALSE/995 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.reply_longer_than_the_buffer	OK	0x00000000	-	FALSE/234 n=4 buffer=wait........
+2	q1440.sync.ReadFile.reply_longer_than_the_buffer	OK	0x00000000	-	FALSE/234 n=4 buffer=wait........
+3	
+1	q1440.sync.ReadFile.reply_of_0_bytes	OK	0x00000000	-	TRUE/-1 n=0 buffer=............
+2	q1440.sync.ReadFile.reply_of_0_bytes	OK	0x00000000	-	TRUE/-1 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.server_disconnected_before	OK	0x00000000	-	FALSE/233 n=0 buffer=............
+2	q1440.sync.ReadFile.server_disconnected_before	OK	0x00000000	-	FALSE/233 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.server_disconnects_while_it_waits	OK	0x00000000	-	waited; FALSE/233 n=0 buffer=............
+2	q1440.sync.ReadFile.server_disconnects_while_it_waits	OK	0x00000000	-	waited; FALSE/233 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.server_process_ended_before	OK	0x00000000	-	FALSE/109 n=0 buffer=............
+2	q1440.sync.ReadFile.server_process_ended_before	OK	0x00000000	-	FALSE/109 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.server_process_ends_while_it_waits	OK	0x00000000	-	waited; FALSE/109 n=0 buffer=............
+2	q1440.sync.ReadFile.server_process_ends_while_it_waits	OK	0x00000000	-	waited; FALSE/109 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.server_side.client_closed_before	OK	0x00000000	-	FALSE/109 n=0 buffer=............
+2	q1440.sync.ReadFile.server_side.client_closed_before	OK	0x00000000	-	FALSE/109 n=0 buffer=............
+3	
+1	q1440.sync.ReadFile.server_side.never_connected	OK	0x00000000	-	FALSE/536 n=0 buffer=............
+2	q1440.sync.ReadFile.server_side.never_connected	OK	0x00000000	-	FALSE/536 n=0 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.all_is_well	OK	0x00000000	-	waited; TRUE/-1 n=5 buffer=reply.......
+2	q1440.sync.TransactNamedPipe.all_is_well	OK	0x00000000	-	waited; TRUE/-1 n=5 buffer=reply.......
+3	
+1	q1440.sync.TransactNamedPipe.byte_read_mode	OK	0x00000000	-	FALSE/230 n=99 buffer=............; at the other end 0 bytes
+2	q1440.sync.TransactNamedPipe.byte_read_mode	OK	0x00000000	-	FALSE/230 n=99 buffer=............; at the other end 0 bytes
+3	
+1	q1440.sync.TransactNamedPipe.byte_type_pipe	OK	0x00000000	-	FALSE/230 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.byte_type_pipe	OK	0x00000000	-	FALSE/230 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.CancelSynchronousIo_while_it_waits	OK	0x00000000	-	waited; CancelSynchronousIo=1 FALSE/995 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.CancelSynchronousIo_while_it_waits	OK	0x00000000	-	waited; CancelSynchronousIo=1 FALSE/995 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.closed_handle	OK	0x00000000	-	FALSE/6 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.closed_handle	OK	0x00000000	-	FALSE/6 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.data_already_waiting	OK	0x00000000	-	FALSE/231 n=99 buffer=............; at the other end 0 bytes
+2	q1440.sync.TransactNamedPipe.data_already_waiting	OK	0x00000000	-	FALSE/231 n=99 buffer=............; at the other end 0 bytes
+3	
+1	q1440.sync.TransactNamedPipe.handle_without_read_access	OK	0x00000000	-	FALSE/5 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.handle_without_read_access	OK	0x00000000	-	FALSE/5 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.handle_without_write_access	OK	0x00000000	-	FALSE/5 n=99 buffer=............; at the other end 0 bytes
+2	q1440.sync.TransactNamedPipe.handle_without_write_access	OK	0x00000000	-	FALSE/5 n=99 buffer=............; at the other end 0 bytes
+3	
+1	q1440.sync.TransactNamedPipe.invalid_handle_0x1234	OK	0x00000000	-	FALSE/6 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.invalid_handle_0x1234	OK	0x00000000	-	FALSE/6 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.NOWAIT_mode_without_data	OK	0x00000000	-	WAITS (then cancelled:)FALSE/995 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.NOWAIT_mode_without_data	OK	0x00000000	-	WAITS (then cancelled:)FALSE/995 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.NULL_handle	OK	0x00000000	-	FALSE/6 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.NULL_handle	OK	0x00000000	-	FALSE/6 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.other_end_closed_before	OK	0x00000000	-	FALSE/230 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.other_end_closed_before	OK	0x00000000	-	FALSE/230 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.other_end_closed_before.data_left	OK	0x00000000	-	FALSE/230 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.other_end_closed_before.data_left	OK	0x00000000	-	FALSE/230 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.other_end_closed_while_it_waits	OK	0x00000000	-	waited; FALSE/109 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.other_end_closed_while_it_waits	OK	0x00000000	-	waited; FALSE/109 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.output_buffer_unreadable	OK	0x00000000	-	FALSE/998 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.output_buffer_unreadable	OK	0x00000000	-	FALSE/998 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.output_length_0	OK	0x00000000	-	WAITS (then cancelled:)FALSE/995 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.output_length_0	OK	0x00000000	-	WAITS (then cancelled:)FALSE/995 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.reply_longer_than_the_buffer	OK	0x00000000	-	waited; FALSE/234 n=4 buffer=a lo........
+2	q1440.sync.TransactNamedPipe.reply_longer_than_the_buffer	OK	0x00000000	-	waited; FALSE/234 n=4 buffer=a lo........
+3	
+1	q1440.sync.TransactNamedPipe.reply_of_0_bytes	OK	0x00000000	-	waited; TRUE/-1 n=0 buffer=............
+2	q1440.sync.TransactNamedPipe.reply_of_0_bytes	OK	0x00000000	-	waited; TRUE/-1 n=0 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.server_disconnected_before	OK	0x00000000	-	FALSE/233 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.server_disconnected_before	OK	0x00000000	-	FALSE/233 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.server_disconnects_while_it_waits	OK	0x00000000	-	waited; FALSE/233 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.server_disconnects_while_it_waits	OK	0x00000000	-	waited; FALSE/233 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.server_process_ended_before	OK	0x00000000	-	FALSE/230 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.server_process_ended_before	OK	0x00000000	-	FALSE/230 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.server_process_ends_while_it_waits	OK	0x00000000	-	waited; FALSE/109 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.server_process_ends_while_it_waits	OK	0x00000000	-	waited; FALSE/109 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.server_side.client_closed_before	OK	0x00000000	-	FALSE/230 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.server_side.client_closed_before	OK	0x00000000	-	FALSE/230 n=99 buffer=............
+3	
+1	q1440.sync.TransactNamedPipe.server_side.never_connected	OK	0x00000000	-	FALSE/230 n=99 buffer=............
+2	q1440.sync.TransactNamedPipe.server_side.never_connected	OK	0x00000000	-	FALSE/230 n=99 buffer=............
+3	
+1	q1440.sync.WriteFile.all_is_well	OK	0x00000000	-	TRUE/-1 n=5 buffer=............
+2	q1440.sync.WriteFile.all_is_well	OK	0x00000000	-	TRUE/-1 n=5 buffer=............
+3	
+1	q1440.sync.WriteFile.byte_read_mode	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; at the other end 5 bytes
+2	q1440.sync.WriteFile.byte_read_mode	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; at the other end 5 bytes
+3	
+1	q1440.sync.WriteFile.byte_type_pipe	OK	0x00000000	-	TRUE/-1 n=5 buffer=............
+2	q1440.sync.WriteFile.byte_type_pipe	OK	0x00000000	-	TRUE/-1 n=5 buffer=............
+3	
+1	q1440.sync.WriteFile.CancelSynchronousIo_while_it_waits	OK	0x00000000	-	did not wait; CancelSynchronousIo=0 TRUE/-1 n=5 buffer=............
+2	q1440.sync.WriteFile.CancelSynchronousIo_while_it_waits	OK	0x00000000	-	did not wait; CancelSynchronousIo=0 TRUE/-1 n=5 buffer=............
+3	
+1	q1440.sync.WriteFile.closed_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............
+2	q1440.sync.WriteFile.closed_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............
+3	
+1	q1440.sync.WriteFile.data_already_waiting	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; at the other end 5 bytes
+2	q1440.sync.WriteFile.data_already_waiting	OK	0x00000000	-	TRUE/-1 n=5 buffer=............; at the other end 5 bytes
+3	
+1	q1440.sync.WriteFile.handle_without_read_access	OK	0x00000000	-	TRUE/-1 n=5 buffer=............
+2	q1440.sync.WriteFile.handle_without_read_access	OK	0x00000000	-	TRUE/-1 n=5 buffer=............
+3	
+1	q1440.sync.WriteFile.handle_without_write_access	OK	0x00000000	-	FALSE/5 n=0 buffer=............; at the other end 0 bytes
+2	q1440.sync.WriteFile.handle_without_write_access	OK	0x00000000	-	FALSE/5 n=0 buffer=............; at the other end 0 bytes
+3	
+1	q1440.sync.WriteFile.invalid_handle_0x1234	OK	0x00000000	-	FALSE/6 n=0 buffer=............
+2	q1440.sync.WriteFile.invalid_handle_0x1234	OK	0x00000000	-	FALSE/6 n=0 buffer=............
+3	
+1	q1440.sync.WriteFile.NOWAIT_mode_without_data	OK	0x00000000	-	TRUE/-1 n=5 buffer=............
+2	q1440.sync.WriteFile.NOWAIT_mode_without_data	OK	0x00000000	-	TRUE/-1 n=5 buffer=............
+3	
+1	q1440.sync.WriteFile.NULL_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............
+2	q1440.sync.WriteFile.NULL_handle	OK	0x00000000	-	FALSE/6 n=0 buffer=............
+3	
+1	q1440.sync.WriteFile.other_end_closed_before	OK	0x00000000	-	FALSE/232 n=0 buffer=............
+2	q1440.sync.WriteFile.other_end_closed_before	OK	0x00000000	-	FALSE/232 n=0 buffer=............
+3	
+1	q1440.sync.WriteFile.other_end_closed_before.data_left	OK	0x00000000	-	FALSE/232 n=0 buffer=............
+2	q1440.sync.WriteFile.other_end_closed_before.data_left	OK	0x00000000	-	FALSE/232 n=0 buffer=............
+3	
+1	q1440.sync.WriteFile.other_end_closed_while_it_waits	OK	0x00000000	-	did not wait; TRUE/-1 n=5 buffer=............
+2	q1440.sync.WriteFile.other_end_closed_while_it_waits	OK	0x00000000	-	did not wait; TRUE/-1 n=5 buffer=............
+3	
+1	q1440.sync.WriteFile.output_buffer_unreadable	OK	0x00000000	-	FALSE/998 n=0 buffer=............
+2	q1440.sync.WriteFile.output_buffer_unreadable	OK	0x00000000	-	FALSE/998 n=0 buffer=............
+3	
+1	q1440.sync.WriteFile.output_length_0	OK	0x00000000	-	TRUE/-1 n=5 buffer=............
+2	q1440.sync.WriteFile.output_length_0	OK	0x00000000	-	TRUE/-1 n=5 buffer=............
+3	
+1	q1440.sync.WriteFile.reply_longer_than_the_buffer	OK	0x00000000	-	TRUE/-1 n=5 buffer=............
+2	q1440.sync.WriteFile.reply_longer_than_the_buffer	OK	0x00000000	-	TRUE/-1 n=5 buffer=............
+3	
+1	q1440.sync.WriteFile.reply_of_0_bytes	OK	0x00000000	-	TRUE/-1 n=5 buffer=............
+2	q1440.sync.WriteFile.reply_of_0_bytes	OK	0x00000000	-	TRUE/-1 n=5 buffer=............
+3	
+1	q1440.sync.WriteFile.server_disconnected_before	OK	0x00000000	-	FALSE/233 n=0 buffer=............
+2	q1440.sync.WriteFile.server_disconnected_before	OK	0x00000000	-	FALSE/233 n=0 buffer=............
+3	
+1	q1440.sync.WriteFile.server_disconnects_while_it_waits	OK	0x00000000	-	did not wait; TRUE/-1 n=5 buffer=............
+2	q1440.sync.WriteFile.server_disconnects_while_it_waits	OK	0x00000000	-	did not wait; TRUE/-1 n=5 buffer=............
+3	
+1	q1440.sync.WriteFile.server_process_ended_before	OK	0x00000000	-	FALSE/232 n=0 buffer=............
+2	q1440.sync.WriteFile.server_process_ended_before	OK	0x00000000	-	FALSE/232 n=0 buffer=............
+3	
+1	q1440.sync.WriteFile.server_process_ends_while_it_waits	OK	0x00000000	-	did not wait; TRUE/-1 n=5 buffer=............
+2	q1440.sync.WriteFile.server_process_ends_while_it_waits	OK	0x00000000	-	did not wait; TRUE/-1 n=5 buffer=............
+3	
+1	q1440.sync.WriteFile.server_side.client_closed_before	OK	0x00000000	-	FALSE/232 n=0 buffer=............
+2	q1440.sync.WriteFile.server_side.client_closed_before	OK	0x00000000	-	FALSE/232 n=0 buffer=............
+3	
+1	q1440.sync.WriteFile.server_side.never_connected	OK	0x00000000	-	FALSE/536 n=0 buffer=............
+2	q1440.sync.WriteFile.server_side.never_connected	OK	0x00000000	-	FALSE/536 n=0 buffer=............
+3	

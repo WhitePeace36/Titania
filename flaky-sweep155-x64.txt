@@ -1,0 +1,7 @@
+q1440.job_env.disk
+q1440.schtasks.create.no_ru
+q1440.taskjob.empty_principal
+q1440.taskjob.GroupId_Administrators
+q1440.taskjob.GroupId_Users
+q1440.taskjob.GroupId_Users.HighestAvailable
+q1440.taskjob.no_principals

@@ -1,0 +1,7 @@
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.13.0
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x86'
+undoc15_oracle.c
+tools\win_probe\undoc15_oracle.c(55): warning C4405: 'ret': identifier is reserved word

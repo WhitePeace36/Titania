@@ -1,0 +1,21 @@
+1	q1440.kinds_low_no_container.key.Everyone	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20039
+2	q1440.kinds_low_no_container.key.Everyone	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+3	q1440.kinds_low_no_container.key.Everyone	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+1	q1440.kinds_low_no_container.key.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20039
+2	q1440.kinds_low_no_container.key.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+3	q1440.kinds_low_no_container.key.Everyone_and_ALL_PACKAGES	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+1	q1440.kinds_low_no_container.key.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20039
+2	q1440.kinds_low_no_container.key.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+3	q1440.kinds_low_no_container.key.Everyone_and_ALL_RESTRICTED_PACKAGES	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+1	q1440.kinds_low_no_container.key.Everyone_and_another_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+2	q1440.kinds_low_no_container.key.Everyone_and_another_package	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+3	q1440.kinds_low_no_container.key.Everyone_and_another_package	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+1	q1440.kinds_low_no_container.key.Everyone_and_capability	OK	0x00000000	-	 read=ok_0 write=C0000022 all=C0000022 max=20039
+2	q1440.kinds_low_no_container.key.Everyone_and_capability	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+3	q1440.kinds_low_no_container.key.Everyone_and_capability	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+1	q1440.kinds_low_no_container.key.Everyone_and_package	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+2	q1440.kinds_low_no_container.key.Everyone_and_package	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+3	q1440.kinds_low_no_container.key.Everyone_and_package	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+1	q1440.kinds_low_no_container.key.package_only	OK	0x00000000	-	 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+2	q1440.kinds_low_no_container.key.package_only	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022
+3	q1440.kinds_low_no_container.key.package_only	OK	0x00000000	-	made=5 read=C0000022 write=C0000022 all=C0000022 max=C0000022

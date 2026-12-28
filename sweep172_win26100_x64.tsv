@@ -1,0 +1,27 @@
+#oracle v2 suite=q1440waitc ptr=8 groups=2
+q1440.wait.IWMSyncReader_OpenStream.slow_stream.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=own waited=yes
+q1440.wait.IWMSyncReader_OpenStream.slow_stream.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=own waited=yes
+q1440.wait.IWMSyncReader_GetNextSample.slow_stream.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=own waited=yes
+q1440.wait.IWMSyncReader_GetNextSample.slow_stream.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=own waited=yes
+q1440.wait.IWMReader_Close.during_OnStatus.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=other waited=yes
+q1440.wait.IWMReader_Close.during_OnStatus.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=other waited=yes
+q1440.wait.IWMReader_Stop.during_OnSample.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=other waited=no
+q1440.wait.IWMReader_Stop.during_OnSample.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=other waited=no
+q1440.wait.IWMReader_Close.during_OnSample.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=other waited=yes
+q1440.wait.IWMReader_Close.during_OnSample.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=other waited=yes
+q1440.wait.IWMReader_Open.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=none waited=no
+q1440.wait.IWMReader_Open.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=none waited=no
+q1440.wait.end	INFO	-	-	starts=13
+q1440.wait.IStreamSample_CompletionStatus_WAIT_900.STA	OK	0x00040001	-	sent=0 com=0 posted=0 slow_part=none waited=yes
+q1440.wait.IStreamSample_CompletionStatus_WAIT_900.MTA	OK	0x00040001	-	sent=0 posted=0 slow_part=none waited=yes
+q1440.wait.IStreamSample_Update.until_EndOfStream.STA	OK	0x00040003	-	sent=0 com=0 posted=0 slow_part=other waited=yes
+q1440.wait.IStreamSample_Update.until_EndOfStream.MTA	OK	0x00040003	-	sent=0 posted=0 slow_part=other waited=yes
+q1440.wait.IStreamSample_Update.until_SetState_STOP.STA	TIMEOUT	-	-	-
+q1440.wait.IStreamSample_Update.until_SetState_STOP.MTA	TIMEOUT	-	-	-
+q1440.wait.IStreamSample_CompletionStatus_WAIT_ABORT_900.STA	OK	0x00040002	-	sent=0 com=0 posted=0 slow_part=none waited=no
+q1440.wait.IStreamSample_CompletionStatus_WAIT_ABORT_900.MTA	OK	0x00040002	-	sent=0 posted=0 slow_part=none waited=no
+q1440.wait.IMultiMediaStream_SetState_STOP.slow_filter.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=own waited=yes
+q1440.wait.IMultiMediaStream_SetState_STOP.slow_filter.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=own waited=yes
+q1440.wait.IMultiMediaStream_SetState_RUN.slow_filter.STA	OK	0x00000000	-	sent=0 com=0 posted=0 slow_part=own waited=yes
+q1440.wait.IMultiMediaStream_SetState_RUN.slow_filter.MTA	OK	0x00000000	-	sent=0 posted=0 slow_part=own waited=yes
+q1440.wait.end	INFO	-	-	starts=13

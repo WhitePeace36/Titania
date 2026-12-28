@@ -1,0 +1,96 @@
+#oracle v2 suite=q1440proc7 ptr=4 groups=9
+q1440.encode.remote	OK	0x00000000	-	class 36 before the child's first call: 00000000 value set; EncodeRemotePointer=00000000 class 36 afterwards: 00000000 the same; inside: 00000000 the same; encoded from outside = what the child gets; DecodeRemotePointer(child's)=00000000 right; the child's DecodePointer(mine)=right; my own value is another; of an ended process=00000000 NULL handle=D0000008 own process=00000000 = EncodePointer
+q1440.encode.end	INFO	-	-	starts=1
+q1440.ea.FILE_CREATE	OK	0x00000000	-	 status=00000000 information=2 file is there size=0 attributes: 00000000 NAME=value
+q1440.ea.FILE_CREATE.exists	OK	0x00000000	-	old attribute set=00000000; status=C0000035 information=0 file is there size=7 attributes: 00000000 OLDNAME=old
+q1440.ea.FILE_OPEN	OK	0x00000000	-	old attribute set=00000000; status=00000000 information=1 file is there size=7 attributes: 00000000 OLDNAME=old
+q1440.ea.FILE_OPEN_IF.exists	OK	0x00000000	-	old attribute set=00000000; status=00000000 information=1 file is there size=7 attributes: 00000000 OLDNAME=old
+q1440.ea.FILE_OPEN_IF.new	OK	0x00000000	-	 status=00000000 information=2 file is there size=0 attributes: 00000000 NAME=value
+q1440.ea.FILE_OVERWRITE	OK	0x00000000	-	old attribute set=00000000; status=00000000 information=3 file is there size=0 attributes: 00000000 NAME=value
+q1440.ea.FILE_OVERWRITE_IF.exists	OK	0x00000000	-	old attribute set=00000000; status=00000000 information=3 file is there size=0 attributes: 00000000 NAME=value
+q1440.ea.FILE_OVERWRITE_IF.new	OK	0x00000000	-	 status=00000000 information=2 file is there size=0 attributes: 00000000 NAME=value
+q1440.ea.FILE_SUPERSEDE.exists	OK	0x00000000	-	old attribute set=00000000; status=00000000 information=0 file is there size=0 attributes: 00000000 NAME=value
+q1440.ea.FILE_SUPERSEDE.new	OK	0x00000000	-	 status=00000000 information=2 file is there size=0 attributes: 00000000 NAME=value
+q1440.ea.FILE_CREATE.next_offset_too_big	OK	0x00000000	-	 status=80000014 information=0 file is not there
+q1440.ea.FILE_CREATE.name_length_too_big	OK	0x00000000	-	 status=80000014 information=0 file is not there
+q1440.ea.FILE_CREATE.value_length_too_big	OK	0x00000000	-	 status=80000014 information=0 file is not there
+q1440.ea.FILE_CREATE.next_offset_odd	OK	0x00000000	-	 status=80000014 information=0 file is not there
+q1440.ea.FILE_CREATE.length_4	OK	0x00000000	-	 status=80000014 information=0 file is not there
+q1440.ea.FILE_CREATE.empty_name	OK	0x00000000	-	 status=80000013 information=0 file is not there
+q1440.ea.FILE_CREATE.name_with_star	OK	0x00000000	-	 status=80000013 information=0 file is not there
+q1440.ea.FILE_CREATE.flags_1	OK	0x00000000	-	 status=80000013 information=0 file is not there
+q1440.ea.FILE_CREATE.empty_value	OK	0x00000000	-	 status=00000000 information=2 file is there size=0 attributes: C0000052
+q1440.ea.FILE_CREATE.lower_case_name	OK	0x00000000	-	 status=00000000 information=2 file is there size=0 attributes: 00000000 LOWER=value
+q1440.ea.FILE_CREATE.buffer_unaligned	OK	0x00000000	-	 status=80000002 information=0 file is not there
+q1440.ea.FILE_CREATE.buffer_NULL_length_20	OK	0x00000000	-	 status=00000000 information=2 file is there size=0 attributes: C0000052
+q1440.ea.FILE_CREATE.buffer_bad	OK	0x00000000	-	 status=C0000005 information=0 file is not there
+q1440.ea.FILE_CREATE.no_terminator	OK	0x00000000	-	 status=80000014 information=0 file is not there
+q1440.ea.FILE_OVERWRITE.next_offset_too_big	OK	0x00000000	-	old attribute set=00000000; status=80000014 information=0 file is there size=7 attributes: 00000000 OLDNAME=old
+q1440.ea.FILE_OPEN.next_offset_too_big	OK	0x00000000	-	old attribute set=00000000; status=80000014 information=0 file is there size=7 attributes: 00000000 OLDNAME=old
+q1440.ea.FILE_CREATE.FILE_NO_EA_KNOWLEDGE	OK	0x00000000	-	 status=C0000022 information=0 file is not there
+q1440.ea.end	INFO	-	-	starts=1
+q1440.console.AllocConsole	OK	0x00000000	-	closed closed closed | got=1/187 valid valid valid | FreeConsole=1 old: closed closed closed GetStdHandle: the same the same the same event valid | handles: first cycle +0, ten more +0
+q1440.console.AttachConsole_parent	OK	0x00000000	-	valid valid valid | got=1/187 valid valid valid | FreeConsole=1 old: closed closed closed GetStdHandle: the same the same the same event valid | handles: first cycle +0, ten more +0
+q1440.console.AllocConsole.SetStdHandle_between	OK	0x00000000	-	closed closed closed | got=1/187 valid valid valid SetStdHandle | FreeConsole=1 old: closed closed closed GetStdHandle: the same the event the same event valid | handles: first cycle +0, ten more +0
+q1440.console.AttachConsole_parent.SetStdHandle_between	OK	0x00000000	-	valid valid valid | got=1/187 valid valid valid SetStdHandle | FreeConsole=1 old: closed closed closed GetStdHandle: the same the event the same event valid | handles: first cycle +0, ten more +0
+q1440.console.AllocConsole.started_without_a_console	OK	0x00000000	-	0 0 0 | got=1/187 valid valid valid | FreeConsole=1 old: closed closed closed GetStdHandle: the same the same the same event valid | handles: first cycle +0, ten more +0
+q1440.console.AllocConsole.SetStdHandle_between.started_without_a_console	OK	0x00000000	-	0 0 0 | got=1/187 valid valid valid SetStdHandle | FreeConsole=1 old: closed closed closed GetStdHandle: the same the event the same event valid | handles: first cycle +0, ten more +0
+q1440.console.end	INFO	-	-	starts=1
+q1440.fibers.memory.converted_and_returned	OK	0x00000000	-	 1500 threads: stays, 0 KB, 1500 threads: stays, 0 KB,
+q1440.fibers.memory.converted_back_and_returned	OK	0x00000000	-	 1500 threads: stays, 0 KB, 1500 threads: stays, 0 KB,
+q1440.fibers.DeleteFiber_after_the_thread.converted_and_returned	CRASH:C0000409	-	-	-
+q1440.fibers.DeleteFiber_after_the_thread.converted_back_and_returned	CRASH:C0000409	-	-	-
+q1440.fibers.end	INFO	-	-	starts=3
+q1440.procs.port.inherited	OK	0x00000000	-	 Post in the child=1/0 Get in the creator=1/0 bytes=77 key=1440 Post in the creator, Get in the child=1/0 key=99
+q1440.procs.port.duplicated	OK	0x00000000	-	 DuplicateHandle=yes Post in the child=1/0 Get in the creator=1/0 bytes=77 key=1440 Post in the creator, Get in the child=1/0 key=99
+q1440.procs.AttachThreadInput.other_process	OK	0x00000000	-	before: GetFocus=0 there=other foreground=other; attach=yes again=yes GetFocus=other there=other active=other there=other; shift down: here=1 there=1; SetForegroundWindow(mine)=yes foreground=mine focus=mine there=mine; SetFocus(other)=yes there=other; SetForegroundWindow there=1 foreground=other; detach=yes GetFocus=other there=other detach again=yes
+q1440.procs.IsHungAppWindow.other_process	OK	0x00000000	-	alive=0 1 after about 4.5 s at 11 s: 1 posted messages: PostMessage=yes SendMessageTimeout(ABORTIFHUNG)=no/kept
+q1440.procs.ClipCursor.after_TerminateProcess	OK	0x00000000	-	foreground there=1 ClipCursor=1 clip is the rectangle; ended=0 after 0 ms: the screen after 200 ms: the screen after 400 ms: the screen
+q1440.procs.ClipCursor.after_ExitProcess	OK	0x00000000	-	foreground there=1 ClipCursor=1 clip is the screen; ended=0 after 0 ms: the screen after 200 ms: the screen after 400 ms: the screen
+q1440.procs.TerminateJobObject.by_name_from_a_third_process	OK	0x00000000	-	 assign=yes TerminateJobObject there=1 member ended=0 exit code=1234, of the third=0 total=1 active=0 terminated=0
+q1440.procs.end	INFO	-	-	starts=1
+q1440.threads.capture.two_threads	OK	0x00000000	-	A: move(51,51) down(51,51) move(71,71) up(71,71) move(71,71) move(71,71) | B: capturechanged(0,0)
+q1440.threads.capture.B_attached_to_A	OK	0x00000000	-	A: move(51,51) down(51,51) move(70,70) move(71,71) up(71,71) move(71,71) move(71,71) | B: capturechanged(0,0)
+q1440.threads.BlockInput.owner_terminated	OK	0x00000000	-	BlockInput=1 injected key seen while blocked=0 BlockInput(TRUE) here=no/kept BlockInput(FALSE) here=no/kept after the end: BlockInput(TRUE)=yes BlockInput(FALSE)=yes after the end: BlockInput(TRUE)=yes BlockInput(FALSE)=yes
+q1440.threads.wglMakeCurrent.owner_terminated	OK	0x00000000	-	there=1 here=no/170 here=no/170 here=no/170 wglDeleteContext=no/170
+q1440.threads.wglMakeCurrent.owner_ended	OK	0x00000000	-	there=1 here=yes here=yes here=yes wglDeleteContext=yes
+q1440.threads.wglMakeCurrent.owner_lives	OK	0x00000000	-	there=1 here=no/170 here=no/170 here=no/170 wglDeleteContext=no/170
+q1440.threads.end	INFO	-	-	starts=7
+q1440.move.mouse_button_up	OK	0x00000000	-	 CAPTURESTART(object 0) [WM_CAPTURECHANGED] [WM_ENTERSIZEMOVE] CAPTUREEND(object 0) MOVESIZESTART(object 0) CAPTURESTART(object 0) [WM_CAPTURECHANGED] [WM_EXITSIZEMOVE] CAPTUREEND(object 0) MOVESIZEEND(object 0)
+q1440.move.mouse_escape	OK	0x00000000	-	 CAPTURESTART(object 0) [WM_CAPTURECHANGED] [WM_ENTERSIZEMOVE] CAPTUREEND(object 0) MOVESIZESTART(object 0) CAPTURESTART(object 0) [WM_CAPTURECHANGED] [WM_EXITSIZEMOVE] CAPTUREEND(object 0) MOVESIZEEND(object 0)
+q1440.move.keyboard_enter	OK	0x00000000	-	 [WM_ENTERSIZEMOVE] MOVESIZESTART(object 0) CAPTURESTART(object 0) [WM_CAPTURECHANGED] [WM_EXITSIZEMOVE] CAPTUREEND(object 0) MOVESIZEEND(object 0)
+q1440.move.mouse_WM_CANCELMODE	OK	0x00000000	-	 CAPTURESTART(object 0) [WM_CAPTURECHANGED] [WM_ENTERSIZEMOVE] CAPTUREEND(object 0) MOVESIZESTART(object 0) CAPTURESTART(object 0) [WM_CAPTURECHANGED] [WM_EXITSIZEMOVE] CAPTUREEND(object 0) MOVESIZEEND(object 0)
+q1440.move.SetCapture_ReleaseCapture	OK	0x00000000	-	 [WM_CAPTURECHANGED] CAPTURESTART(object 0) CAPTUREEND(object 0)
+q1440.move.menu_escape	OK	0x00000000	-	 [WM_CAPTURECHANGED] CAPTURESTART(object 0) CAPTUREEND(object 0)
+q1440.move.end	INFO	-	-	starts=7
+q1440.queue.peek_keys.WaitMessage.timer_due	OK	0x00000000	-	60 turns or more: a busy loop
+q1440.queue.peek_keys.MsgWait_ALLINPUT.timer_due	OK	0x00000000	-	60 turns or more: a busy loop
+q1440.queue.peek_PM_QS_INPUT.WaitMessage.timer_due	OK	0x00000000	-	60 turns or more: a busy loop
+q1440.queue.peek_PM_QS_INPUT.MsgWait_ALLINPUT.timer_due	OK	0x00000000	-	60 turns or more: a busy loop
+q1440.queue.peek_keys.WaitMessage.paint_pending	OK	0x00000000	-	60 turns or more: a busy loop
+q1440.queue.peek_keys.MsgWait_ALLINPUT.paint_pending	OK	0x00000000	-	60 turns or more: a busy loop
+q1440.queue.peek_PM_QS_INPUT.WaitMessage.paint_pending	OK	0x00000000	-	60 turns or more: a busy loop
+q1440.queue.peek_PM_QS_INPUT.MsgWait_ALLINPUT.paint_pending	OK	0x00000000	-	60 turns or more: a busy loop
+q1440.queue.peek_keys.WaitMessage.posted_WM_USER	OK	0x00000000	-	60 turns or more: a busy loop
+q1440.queue.peek_keys.MsgWait_ALLINPUT.posted_WM_USER	OK	0x00000000	-	60 turns or more: a busy loop
+q1440.queue.peek_PM_QS_INPUT.WaitMessage.posted_WM_USER	OK	0x00000000	-	60 turns or more: a busy loop
+q1440.queue.peek_PM_QS_INPUT.MsgWait_ALLINPUT.posted_WM_USER	OK	0x00000000	-	60 turns or more: a busy loop
+q1440.queue.peek_keys.WaitMessage.nothing	OK	0x00000000	-	60 turns or more: a busy loop
+q1440.queue.peek_keys.MsgWait_ALLINPUT.nothing	OK	0x00000000	-	60 turns or more: a busy loop
+q1440.queue.peek_PM_QS_INPUT.WaitMessage.nothing	OK	0x00000000	-	60 turns or more: a busy loop
+q1440.queue.peek_PM_QS_INPUT.MsgWait_ALLINPUT.nothing	OK	0x00000000	-	1 turn in 200 ms: it waits
+q1440.queue.WaitMessage_twice_without_a_peek	OK	0x00000000	-	first at once, second at once
+q1440.queue.DragDetect.posted_WM_QUIT	OK	0x00000000	-	DragDetect=1 after a while WM_QUIT afterwards gone
+q1440.queue.CTR-7.WM_PAINT_filter_on_dirty_child_of_a_clean_parent	OK	0x00000000	-	 PeekMessage=1 message=F hwnd=child GetUpdateRect(child)=1
+q1440.queue.CTR-7.WM_PAINT_filter_on_clean_child_of_a_dirty_parent	OK	0x00000000	-	 PeekMessage=0 message=0 hwnd=- GetUpdateRect(child)=0
+q1440.queue.CTR-7.WM_PAINT_filter_on_dirty_child_twice	OK	0x00000000	-	 PeekMessage=1 message=F hwnd=child PeekMessage=1 message=F hwnd=child GetUpdateRect(child)=1
+q1440.queue.CTR-7.WM_PAINT_filter_on_parent_of_a_dirty_child	OK	0x00000000	-	 PeekMessage=1 message=F hwnd=child GetUpdateRect(child)=1
+q1440.queue.end	INFO	-	-	starts=19
+q1440.block.another_thread.create	OK	0x00000000	-	 Create there=yes then Query=yes(second,7)
+q1440.block.another_thread.create.reason_set_before	OK	0x00000000	-	 Create=yes Create there=yes then Query=yes(second,7)
+q1440.block.another_thread.query	OK	0x00000000	-	 Create=yes Query there=yes(first,6) then Query=yes(first,6)
+q1440.block.another_thread.destroy	OK	0x00000000	-	 Create=yes Destroy there=yes then Query=no/87(-,40)
+q1440.block.destroy_without_a_reason	OK	0x00000000	-	 Destroy=no/87 then Query=no/87(-,40) Create=yes Destroy=yes Destroy again=no/87 then Query=no/87(-,40)
+q1440.block.small_buffer_and_bad_arguments	OK	0x00000000	-	 Create(NULL)=no/87 then Query=no/87(-,40) Create(empty)=yes then Query=yes(,1) Create=yes Query(3)=yes(fi,6) Query(NULL)=yes(6) Create(no window)=no/1400 Create(NULL window)=no/1400 Create(desktop)=yes
+q1440.block.child_and_message_only_window	OK	0x00000000	-	 Create(child)=no/87 then Query=no/87(-,40) Create(message window)=yes then Query=yes(m,2)
+q1440.block.end	INFO	-	-	starts=1

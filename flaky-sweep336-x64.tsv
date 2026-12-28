@@ -1,0 +1,3 @@
+1	q1440.time.sleep_5000	OK	0x00000000	-	exit code=0; after 2 to 3.5 s; stdout=[a  Script execution time was exceeded on script "C~s6.vbs".  Script execution was terminated.  ] stderr=[]
+2	q1440.time.sleep_5000	OK	0x00000000	-	exit code=0; after 2 to 3.5 s; stdout=[a  Script execution time was exceeded on script "C~s6.vbs".  Script execution was terminated.  ] stderr=[]
+3	q1440.time.sleep_5000	OK	0x00000000	-	exit code=0; after about 1 to 2 s; stdout=[a  Script execution time was exceeded on script "C~s6.vbs".  Script execution was terminated.  ] stderr=[]

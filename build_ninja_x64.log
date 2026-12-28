@@ -1,0 +1,120 @@
+
+CMake Warning (policy) at D:/a/Titania/Titania/njb/_deps/googletest-src/googletest/cmake/internal_utils.cmake:150 (add_library):
+  Policy CMP0069 is not set: INTERPROCEDURAL_OPTIMIZATION is enforced when
+  enabled.  Run "cmake --help-policy CMP0069" for policy details.  Use the
+  cmake_policy command to set the policy and suppress this warning.
+
+  INTERPROCEDURAL_OPTIMIZATION property will be ignored for target
+  'gmock_main'.
+Call Stack (most recent call first):
+  D:/a/Titania/Titania/njb/_deps/googletest-src/googletest/cmake/internal_utils.cmake:202 (cxx_library_with_type)
+  D:/a/Titania/Titania/njb/_deps/googletest-src/googlemock/CMakeLists.txt:95 (cxx_library)
+This warning is for project developers.  Use -Wno-author or -Wno-policy to
+suppress it.
+
+CMake Warning (policy) at D:/a/Titania/Titania/njb/_deps/googletest-src/googletest/cmake/internal_utils.cmake:150 (add_library):
+  Policy CMP0069 is not set: INTERPROCEDURAL_OPTIMIZATION is enforced when
+  enabled.  Run "cmake --help-policy CMP0069" for policy details.  Use the
+  cmake_policy command to set the policy and suppress this warning.
+
+  INTERPROCEDURAL_OPTIMIZATION property will be ignored for target 'gtest'.
+Call Stack (most recent call first):
+  D:/a/Titania/Titania/njb/_deps/googletest-src/googletest/cmake/internal_utils.cmake:202 (cxx_library_with_type)
+  D:/a/Titania/Titania/njb/_deps/googletest-src/googletest/CMakeLists.txt:128 (cxx_library)
+This warning is for project developers.  Use -Wno-author or -Wno-policy to
+suppress it.
+
+CMake Warning (policy) at D:/a/Titania/Titania/njb/_deps/googletest-src/googletest/cmake/internal_utils.cmake:150 (add_library):
+  Policy CMP0069 is not set: INTERPROCEDURAL_OPTIMIZATION is enforced when
+  enabled.  Run "cmake --help-policy CMP0069" for policy details.  Use the
+  cmake_policy command to set the policy and suppress this warning.
+
+  INTERPROCEDURAL_OPTIMIZATION property will be ignored for target
+  'gtest_main'.
+Call Stack (most recent call first):
+  D:/a/Titania/Titania/njb/_deps/googletest-src/googletest/cmake/internal_utils.cmake:202 (cxx_library_with_type)
+  D:/a/Titania/Titania/njb/_deps/googletest-src/googletest/CMakeLists.txt:129 (cxx_library)
+This warning is for project developers.  Use -Wno-author or -Wno-policy to
+suppress it.
+
+-- Generating done (0.2s)
+-- Build files have been written to: D:/a/Titania/Titania/njb
+MSBuild version 18.13.1-1.26561.2+ed0dd0e9b for .NET Framework
+
+  1>Checking Build System
+  Building Custom Rule D:/a/Titania/Titania/nj/CMakeLists.txt
+  Building Custom Rule D:/a/Titania/Titania/nj/CMakeLists.txt
+  depfile_parser.cc
+  build_log.cc
+  lexer.cc
+  build.cc
+  libninja-re2c.vcxproj -> D:\a\Titania\Titania\njb\libninja-re2c.dir\Release\libninja-re2c.lib
+  clean.cc
+  clparser.cc
+  dyndep.cc
+  dyndep_parser.cc
+  debug_flags.cc
+  deps_log.cc
+  disk_interface.cc
+  edit_distance.cc
+  eval_env.cc
+  graph.cc
+  graphviz.cc
+  json.cc
+  line_printer.cc
+  manifest_parser.cc
+  metrics.cc
+  missing_deps.cc
+  parser.cc
+  state.cc
+  Compiling...
+  status.cc
+  string_piece_util.cc
+  util.cc
+  version.cc
+  subprocess-win32.cc
+  includes_normalize-win32.cc
+  msvc_helper-win32.cc
+  msvc_helper_main-win32.cc
+  getopt.c
+  minidump-win32.cc
+  libninja.vcxproj -> D:\a\Titania\Titania\njb\libninja.dir\Release\libninja.lib
+  Building Custom Rule D:/a/Titania/Titania/njb/_deps/googletest-src/googletest/CMakeLists.txt
+cl : command line  warning D9025: overriding '/WX' with '/WX-' [D:\a\Titania\Titania\njb\_deps\googletest-build\googletest\gtest.vcxproj]
+  gtest-all.cc
+  gtest.vcxproj -> D:\a\Titania\Titania\njb\lib\Release\gtest.lib
+  Building Custom Rule D:/a/Titania/Titania/nj/CMakeLists.txt
+  build_log_test.cc
+D:\a\Titania\Titania\nj\src\build_log_test.cc(39,5): warning C4996: '_unlink': The POSIX name for this item is deprecated. Instead, use the ISO C and C++ conformant name: _unlink. See online help for details. [D:\a\Titania\Titania\njb\ninja_test.vcxproj]
+D:\a\Titania\Titania\nj\src\build_log_test.cc(42,5): warning C4996: '_unlink': The POSIX name for this item is deprecated. Instead, use the ISO C and C++ conformant name: _unlink. See online help for details. [D:\a\Titania\Titania\njb\ninja_test.vcxproj]
+  build_test.cc
+  clean_test.cc
+D:\a\Titania\Titania\nj\src\clean_test.cc(472,5): warning C4996: '_unlink': The POSIX name for this item is deprecated. Instead, use the ISO C and C++ conformant name: _unlink. See online help for details. [D:\a\Titania\Titania\njb\ninja_test.vcxproj]
+D:\a\Titania\Titania\nj\src\clean_test.cc(476,5): warning C4996: '_unlink': The POSIX name for this item is deprecated. Instead, use the ISO C and C++ conformant name: _unlink. See online help for details. [D:\a\Titania\Titania\njb\ninja_test.vcxproj]
+  clparser_test.cc
+  depfile_parser_test.cc
+  deps_log_test.cc
+D:\a\Titania\Titania\nj\src\deps_log_test.cc(35,5): warning C4996: '_unlink': The POSIX name for this item is deprecated. Instead, use the ISO C and C++ conformant name: _unlink. See online help for details. [D:\a\Titania\Titania\njb\ninja_test.vcxproj]
+D:\a\Titania\Titania\nj\src\deps_log_test.cc(38,5): warning C4996: '_unlink': The POSIX name for this item is deprecated. Instead, use the ISO C and C++ conformant name: _unlink. See online help for details. [D:\a\Titania\Titania\njb\ninja_test.vcxproj]
+  disk_interface_test.cc
+  dyndep_parser_test.cc
+  edit_distance_test.cc
+  graph_test.cc
+  json_test.cc
+  lexer_test.cc
+  manifest_parser_test.cc
+  missing_deps_test.cc
+  ninja_test.cc
+  state_test.cc
+  string_piece_util_test.cc
+  subprocess_test.cc
+  test.cc
+  util_test.cc
+  Compiling...
+  includes_normalize_test.cc
+  msvc_helper_test.cc
+  Generating code
+  Previous IPDB not found, fall back to full compilation.
+  All 9575 functions were compiled because no usable IPDB/IOBJ from previous compilation was found.
+  Finished generating code
+  ninja_test.vcxproj -> D:\a\Titania\Titania\njb\Release\ninja_test.exe

@@ -1,0 +1,55 @@
+#oracle v2 suite=q1440lines ptr=4 groups=2
+q1440.cmd.prompt.Ctrl+Z	OK	1	kept	(1: runs on) screen: |>^Z|>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.prompt.Ctrl+Z_three_times	OK	1	kept	(1: runs on) screen: |>^Z|>^Z|>^Z|>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.prompt.Ctrl+Z_echo_x	OK	1	kept	(1: runs on) screen: |>^Zecho x|>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.prompt.echo_ab_Ctrl+Z_cd	OK	1	kept	(1: runs on) screen: |>echo ab^Zcd|ab||>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.prompt.echo_ab_Ctrl+Z	OK	1	kept	(1: runs on) screen: |>echo ab^Z|ab||>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.prompt.blank_Ctrl+Z	OK	1	kept	(1: runs on) screen: |> ^Z|>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.prompt.in_brackets	OK	1	kept	(1: runs on) screen: |>(|More? ^Z|More? echo y|More? )|y||>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.prompt.after_a_caret	OK	1	kept	(1: runs on) screen: |>echo a^|More? ^Z|More? echo [%v%] %errorlevel% alive|a|echo [%v%] 0 alive||>
+q1440.cmd.set_p.Ctrl+Z	OK	1	kept	(1: runs on) screen: |>set /p v=?|?^Z||>echo [%v%] %errorlevel% alive|[%v%] 1 alive||>
+q1440.cmd.set_p.Ctrl+Z_ab	OK	1	kept	(1: runs on) screen: |>set /p v=?|?^Zab||>echo [%v%] %errorlevel% alive|[<2426>ab] 0 alive||>
+q1440.cmd.set_p.ab_Ctrl+Z_cd	OK	1	kept	(1: runs on) screen: |>set /p v=?|?ab^Zcd||>echo [%v%] %errorlevel% alive|[ab<2426>cd] 0 alive||>
+q1440.cmd.set_p.only_Enter	OK	1	kept	(1: runs on) screen: |>set /p v=?|?||>echo [%v%] %errorlevel% alive|[%v%] 1 alive||>
+q1440.cmd.copy_con.line_then_Ctrl+Z	OK	1	kept	(1: runs on) file=61620D0A screen: |>copy con f.txt|ab|^Z|        1 file(s) copied.||>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.copy_con.Ctrl+Z_at_the_end_of_a_line	OK	1	kept	(1: runs on) file=6162 screen: |>copy con f.txt|ab^Z|        1 file(s) copied.||>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.copy_con.Ctrl+Z_in_a_line	OK	1	kept	(1: runs on) file=6162 screen: |>copy con f.txt|ab^Zcd|        1 file(s) copied.||>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.copy_con.Ctrl+Z_first_in_a_line	OK	1	kept	(1: runs on) file=empty screen: |>copy con f.txt|^Zab|        1 file(s) copied.||>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.copy_con.only_Ctrl+Z	OK	1	kept	(1: runs on) file=empty screen: |>copy con f.txt|^Z|        1 file(s) copied.||>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.copy_b_con.line_then_Ctrl+Z	OK	1	kept	(1: runs on) file=61620D0A screen: |>copy /b con f.txt|ab|^Z|        1 file(s) copied.||>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.type_con.line_then_Ctrl+Z	OK	1	kept	(1: runs on) screen: |>type con|ab|ab|^Z||>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.more.line_then_Ctrl+Z	OK	1	kept	(1: runs on) screen: |>more|ab|ab|^Z|||>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.sort.lines_then_Ctrl+Z	OK	1	kept	(1: runs on) screen: |>sort|b|a|^Z|a|b||>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.findstr.line_then_Ctrl+Z	OK	1	kept	(1: runs on) screen: |>findstr a|ab|^Z|ab||>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.find.line_then_Ctrl+Z	OK	1	kept	(1: runs on) screen: |>find "a"|ab|ab|^Z||>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.pause.Ctrl+Z	OK	1	kept	(1: runs on) screen: |>pause|Press any key to continue . . .||>echo [%v%] %errorlevel% alive|[%v%] 0 alive||>
+q1440.cmd.batch_set_p.Ctrl+Z	OK	1	kept	(1: runs on) screen: |>b.cmd|?^Z|[] 1|end||>echo [%v%] %errorlevel% alive|[%v%] 1 alive||>
+q1440.cmd.ReadConsoleW.Ctrl+Z.echo	OK	3	kept	characters=001A000D000A screen: ^Z|
+q1440.cmd.ReadConsoleW.Ctrl+Z.no_echo	OK	3	kept	characters=001A000D000A screen: |
+q1440.cmd.ReadConsoleW.Ctrl+Z.no_processed_input.echo	OK	2	kept	characters=001A000D screen: ^Z
+q1440.cmd.ReadConsoleW.Ctrl+Z.no_processed_input.no_echo	OK	2	kept	characters=001A000D screen: 
+q1440.cmd.ReadConsoleW.ab_Ctrl+Z.echo	OK	5	kept	characters=00610062001A000D000A screen: ab^Z|
+q1440.cmd.ReadConsoleW.ab_Ctrl+Z.no_echo	OK	5	kept	characters=00610062001A000D000A screen: |
+q1440.cmd.end	INFO	-	-	starts=32
+q1440.lines.security_2656.IsValidAcl.AceSize_0	OK	0	1336	-
+q1440.lines.security_2660.AccessCheck.AceSize_0	OK	0	1336	granted=DEAD status=2
+q1440.lines.security_2664.IsValidAcl.AceSize_128	OK	0	1336	-
+q1440.lines.security_2667.AccessCheck.AceSize_128	OK	0	1336	granted=DEAD status=2
+q1440.lines.security_2674.GetAce.AceSize_0	OK	1	kept	ace=the first
+q1440.lines.security_2676.GetAclInformation.AceSize_0	OK	1	kept	count=1 in_use=8 free=38
+q1440.lines.security_2678.AddAccessAllowedAce.AceSize_0	OK	0	1336	AceCount=1
+q1440.lines.security_2818.IsValidSecurityDescriptor.absolute.AceSize_0	OK	0	1338	-
+q1440.lines.security_2824.IsValidSecurityDescriptor.owner_offset_8	OK	0	1338	-
+q1440.lines.security_2827.AccessCheck.owner_offset_8	OK	0	1337	granted=DEAD status=2
+q1440.lines.security_2831.IsValidSecurityDescriptor.owner_offset_21	OK	0	1338	-
+q1440.lines.AccessCheck.owner_offset_21	OK	0	998	granted=DEAD status=2
+q1440.lines.AccessCheck.owner_offset_24_points_to_zeros	OK	0	1337	granted=DEAD status=2
+q1440.lines.AccessCheck.owner_offset_0	OK	0	1338	granted=DEAD status=2
+q1440.lines.wave_874_224.WSALookupServiceEnd.1234	OK	-1	10093	length=0
+q1440.lines.wave_874_227.WSAGetServiceClassNameByClassIdW.bad_pointers	OK	-1	10093	length=0
+q1440.lines.wave_874_230.WSAGetServiceClassInfoW.bad_pointers	OK	-1	10022	length=0
+q1440.lines.wave_874_233.WSAGetServiceClassInfoW.all_NULL	OK	-1	10022	length=0
+q1440.lines.WSAGetServiceClassInfoW.bad_pointers.after_WSAStartup	OK	-1	10022	length=0
+q1440.lines.wave_1217_431.ApplyControlToken.NULL_NULL	OK	0x80090301	-	-
+q1440.lines.wave_1217_432.ApplyControlToken.deadbeef_NULL	OK	0x80090301	-	-
+q1440.lines.end	INFO	-	-	starts=8

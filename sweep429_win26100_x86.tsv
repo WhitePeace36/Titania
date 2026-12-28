@@ -1,0 +1,69 @@
+#oracle v2 suite=q1440eh28 ptr=4 groups=3
+q1440.eh.programs	OK	0x00000000	-	 cl_a_msvcrt.exe cl_a_vcruntime.exe cl_sc_msvcrt.exe cl_sc_vcruntime.exe clang_a_msvcrt.exe clang_a_vcruntime.exe clang_sc_msvcrt.exe clang_sc_vcruntime.exe
+q1440.eh.cl_a_msvcrt.a_destructor_raises_while_unwinding.alone	OK	0x00000000	-	 exit=E0001440;c!z
+q1440.eh.cl_a_msvcrt.a_destructor_raises_while_unwinding.except_around	OK	0x00000000	-	 exit=4D;1c!z taken end live=0
+q1440.eh.cl_a_msvcrt.a_destructor_raises_while_unwinding.catch_all_around	OK	0x00000000	-	 exit=4D;c!z caught(...) end live=1
+q1440.eh.cl_a_msvcrt.a_destructor_raises_while_unwinding.catch_int_around	OK	0x00000000	-	 exit=E0001440;c!z
+q1440.eh.cl_a_msvcrt.a_destructor_raises_at_the_end_of_its_block.alone	OK	0x00000000	-	 exit=E0001440;c!baz
+q1440.eh.cl_a_msvcrt.a_destructor_raises_at_the_end_of_its_block.except_around	OK	0x00000000	-	 exit=4D;c!baz taken end live=0
+q1440.eh.cl_a_msvcrt.a_destructor_raises_at_the_end_of_its_block.catch_all_around	OK	0x00000000	-	 exit=4D;c!baz caught(...) end live=0
+q1440.eh.cl_a_msvcrt.a_destructor_raises_at_the_end_of_its_block.catch_int_around	OK	0x00000000	-	 exit=E0001440;c!baz
+q1440.eh.cl_sc_vcruntime.a_destructor_raises_while_unwinding.alone	OK	0x00000000	-	 exit=C0000409;
+q1440.eh.cl_sc_vcruntime.a_destructor_raises_while_unwinding.except_around	OK	0x00000000	-	 exit=4D;1 taken end live=0
+q1440.eh.cl_sc_vcruntime.a_destructor_raises_while_unwinding.catch_all_around	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh.cl_sc_vcruntime.a_destructor_raises_while_unwinding.catch_int_around	OK	0x00000000	-	 exit=C0000409;
+q1440.eh.cl_sc_vcruntime.a_destructor_raises_at_the_end_of_its_block.alone	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh.cl_sc_vcruntime.a_destructor_raises_at_the_end_of_its_block.except_around	OK	0x00000000	-	 exit=4D;c! taken end live=0
+q1440.eh.cl_sc_vcruntime.a_destructor_raises_at_the_end_of_its_block.catch_all_around	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh.cl_sc_vcruntime.a_destructor_raises_at_the_end_of_its_block.catch_int_around	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh.clang_sc_msvcrt.a_destructor_raises_while_unwinding.alone	OK	0x00000000	-	 exit=E06D7363;
+q1440.eh.clang_sc_msvcrt.a_destructor_raises_while_unwinding.except_around	OK	0x00000000	-	 exit=4D;1 taken end live=0
+q1440.eh.clang_sc_msvcrt.a_destructor_raises_while_unwinding.catch_all_around	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh.clang_sc_msvcrt.a_destructor_raises_while_unwinding.catch_int_around	OK	0x00000000	-	 exit=E06D7363;
+q1440.eh.clang_sc_msvcrt.a_destructor_raises_at_the_end_of_its_block.alone	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh.clang_sc_msvcrt.a_destructor_raises_at_the_end_of_its_block.except_around	OK	0x00000000	-	 exit=4D;c! taken end live=0
+q1440.eh.clang_sc_msvcrt.a_destructor_raises_at_the_end_of_its_block.catch_all_around	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh.clang_sc_msvcrt.a_destructor_raises_at_the_end_of_its_block.catch_int_around	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh.end	INFO	-	-	starts=1
+q1440.eh2.cl_a_vcruntime.a_destructor_raises_while_unwinding.alone	OK	0x00000000	-	 exit=C0000409;
+q1440.eh2.cl_a_vcruntime.a_destructor_raises_while_unwinding.except_around	OK	0x00000000	-	 exit=4D;1c!z taken end live=0
+q1440.eh2.cl_a_vcruntime.a_destructor_raises_while_unwinding.catch_all_around	OK	0x00000000	-	 exit=4D;c!z caught(...) end live=1
+q1440.eh2.cl_a_vcruntime.a_destructor_raises_while_unwinding.catch_int_around	OK	0x00000000	-	 exit=C0000409;
+q1440.eh2.cl_a_vcruntime.a_destructor_raises_at_the_end_of_its_block.alone	OK	0x00000000	-	 exit=E0001440;c!baz
+q1440.eh2.cl_a_vcruntime.a_destructor_raises_at_the_end_of_its_block.except_around	OK	0x00000000	-	 exit=4D;c!baz taken end live=0
+q1440.eh2.cl_a_vcruntime.a_destructor_raises_at_the_end_of_its_block.catch_all_around	OK	0x00000000	-	 exit=4D;c!baz caught(...) end live=0
+q1440.eh2.cl_a_vcruntime.a_destructor_raises_at_the_end_of_its_block.catch_int_around	OK	0x00000000	-	 exit=E0001440;c!baz
+q1440.eh2.clang_a_msvcrt.a_destructor_raises_while_unwinding.alone	OK	0x00000000	-	 exit=E0001440;c!z
+q1440.eh2.clang_a_msvcrt.a_destructor_raises_while_unwinding.except_around	OK	0x00000000	-	 exit=4D;1c!z taken end live=0
+q1440.eh2.clang_a_msvcrt.a_destructor_raises_while_unwinding.catch_all_around	OK	0x00000000	-	 exit=4D;c!z caught(...) end live=1
+q1440.eh2.clang_a_msvcrt.a_destructor_raises_while_unwinding.catch_int_around	OK	0x00000000	-	 exit=E0001440;c!z
+q1440.eh2.clang_a_msvcrt.a_destructor_raises_at_the_end_of_its_block.alone	OK	0x00000000	-	 exit=E0001440;c!baz
+q1440.eh2.clang_a_msvcrt.a_destructor_raises_at_the_end_of_its_block.except_around	OK	0x00000000	-	 exit=4D;c!baz taken end live=0
+q1440.eh2.clang_a_msvcrt.a_destructor_raises_at_the_end_of_its_block.catch_all_around	OK	0x00000000	-	 exit=4D;c!baz caught(...) end live=0
+q1440.eh2.clang_a_msvcrt.a_destructor_raises_at_the_end_of_its_block.catch_int_around	OK	0x00000000	-	 exit=E0001440;c!baz
+q1440.eh2.clang_sc_vcruntime.a_destructor_raises_while_unwinding.alone	OK	0x00000000	-	 exit=E06D7363;
+q1440.eh2.clang_sc_vcruntime.a_destructor_raises_while_unwinding.except_around	OK	0x00000000	-	 exit=4D;1 taken end live=0
+q1440.eh2.clang_sc_vcruntime.a_destructor_raises_while_unwinding.catch_all_around	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh2.clang_sc_vcruntime.a_destructor_raises_while_unwinding.catch_int_around	OK	0x00000000	-	 exit=E06D7363;
+q1440.eh2.clang_sc_vcruntime.a_destructor_raises_at_the_end_of_its_block.alone	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh2.clang_sc_vcruntime.a_destructor_raises_at_the_end_of_its_block.except_around	OK	0x00000000	-	 exit=4D;c! taken end live=0
+q1440.eh2.clang_sc_vcruntime.a_destructor_raises_at_the_end_of_its_block.catch_all_around	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh2.clang_sc_vcruntime.a_destructor_raises_at_the_end_of_its_block.catch_int_around	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh2.end	INFO	-	-	starts=1
+q1440.eh3.cl_sc_msvcrt.a_destructor_raises_while_unwinding.alone	OK	0x00000000	-	 exit=E06D7363;
+q1440.eh3.cl_sc_msvcrt.a_destructor_raises_while_unwinding.except_around	OK	0x00000000	-	 exit=4D;1 taken end live=0
+q1440.eh3.cl_sc_msvcrt.a_destructor_raises_while_unwinding.catch_all_around	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh3.cl_sc_msvcrt.a_destructor_raises_while_unwinding.catch_int_around	OK	0x00000000	-	 exit=E06D7363;
+q1440.eh3.cl_sc_msvcrt.a_destructor_raises_at_the_end_of_its_block.alone	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh3.cl_sc_msvcrt.a_destructor_raises_at_the_end_of_its_block.except_around	OK	0x00000000	-	 exit=4D;c! taken end live=0
+q1440.eh3.cl_sc_msvcrt.a_destructor_raises_at_the_end_of_its_block.catch_all_around	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh3.cl_sc_msvcrt.a_destructor_raises_at_the_end_of_its_block.catch_int_around	OK	0x00000000	-	 exit=E0001440;c!
+q1440.eh3.clang_a_vcruntime.a_destructor_raises_while_unwinding.alone	OK	0x00000000	-	 exit=E0001440;c!z
+q1440.eh3.clang_a_vcruntime.a_destructor_raises_while_unwinding.except_around	OK	0x00000000	-	 exit=4D;1c!z taken end live=0
+q1440.eh3.clang_a_vcruntime.a_destructor_raises_while_unwinding.catch_all_around	OK	0x00000000	-	 exit=4D;c!z caught(...) end live=1
+q1440.eh3.clang_a_vcruntime.a_destructor_raises_while_unwinding.catch_int_around	OK	0x00000000	-	 exit=E0001440;c!z
+q1440.eh3.clang_a_vcruntime.a_destructor_raises_at_the_end_of_its_block.alone	OK	0x00000000	-	 exit=E0001440;c!baz
+q1440.eh3.clang_a_vcruntime.a_destructor_raises_at_the_end_of_its_block.except_around	OK	0x00000000	-	 exit=4D;c!baz taken end live=0
+q1440.eh3.clang_a_vcruntime.a_destructor_raises_at_the_end_of_its_block.catch_all_around	OK	0x00000000	-	 exit=4D;c!baz caught(...) end live=0
+q1440.eh3.clang_a_vcruntime.a_destructor_raises_at_the_end_of_its_block.catch_int_around	OK	0x00000000	-	 exit=E0001440;c!baz
+q1440.eh3.end	INFO	-	-	starts=1

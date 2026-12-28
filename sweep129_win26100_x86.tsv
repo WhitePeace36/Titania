@@ -1,0 +1,94 @@
+#oracle v2 suite=s129 ptr=4 groups=8
+q1440.env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.env.end	INFO	-	-	starts=1
+q1440.wo_loader.S129-WO-01.veh_vch_ordering_remove_null_double	OK	1	0	ord=BACDT rok=1 rdbl=0/kept rnull=0/kept addn=1/kept vchn=1/kept
+q1440.wo_loader.S129-WO-02.fls_out_of_indexes_free_vs_thread_exit	OK	1	0	seti=0/87 geti=0/87 freei=0/87 getu=0/87 cbnull=0 cbfree=2/1 cbexit=1/1
+q1440.wo_loader.S129-WO-03.tls_get_set_lasterr_and_high_index	OK	1	0	v1=0/0 v2=66/0 bad=0/87 hi=0/87 shi=0/87 fbad=0/87
+q1440.wo_loader.S129-WO-04.getprocaddress_empty_ord0_65536_ws	OK	1	0	emp=0/127 o0=0/87 o65=0/182 tws=0/127 lws=0/127 cs=0/127 hash=0/127 nul=0/127 bad=0/126
+q1440.wo_loader.S129-WO-05.disable_thread_lib_calls_and_mod_edges	OK	1	0	exe=1/kept nul=0/126 bad=0/126 df=1/kept
+q1440.wo_loader.S129-WO-06.error_mode_proc_vs_thread_inherit	OK	1	0	p1=8001 p2=8001 tm0=0 rset=1 old=0 tm1=2 inh=0 bad=0/87 nul=1/kept
+q1440.wo_loader.S129-WO-07.debugger_present_and_peb_beingdebugged	OK	1	0	idp=0 cur=1:0 nul=0/87 nout=0/87 bad=0/6 dp=00000000:0 df=00000000:1 do=C0000353
+q1440.wo_loader.S129-WO-08.sysinfo_native_and_wow64_process2	OK	1	0	si=0:4096:65536 nsi=9:4096 w=1:0 wn=1/kept wo=-1/0/C0000005 w2=1:014C/8664 w2n=1:0000 w2b=1/kept
+q1440.wo_loader.S129-WO-09.getmodulehandleex_addr_stack_conflicts	OK	1	0	code=1:1 stk=0/126:1 pin=0/87 nul=0/87 flg=0/87
+q1440.wo_loader.S129-WO-10.raise_exception_clamp_and_stack_limits	OK	1	0	e1=E0001111:15 e2=E0002222:0 sl=1
+q1440.wo_loader.S129-WO-11.encode_sys_pointer_and_rtl_lasterr	OK	1	0	rtp=1 rtn=1 rts=1 diff=1 rtl=777/888/999
+q1440.wo_loader.S129-WO-12.dep_policy_firmware_and_proc_feature	OK	1	0	dep=1/kept efw=0/1 gfw=0/1 pf=1/0/kept
+q1440.wo_loader.end	INFO	-	-	starts=1
+q1440.wo_nt_sync.S129-WO-13.filemapping_anon_sz0_ro_and_offset_align	OK	1	0	m0=0/87 mro=1/0 u1=0/1132 u4k=0/1132 ok=1 fb=0/487 fs=0/487 unm=0/487
+q1440.wo_nt_sync.S129-WO-14.open_sync_access0_and_backslash_names	OK	1	0	oe0=0/5 om0=0/5 os0=0/5 oeb=0/3 ceb=0/3 oen=0/87 oee=0/6
+q1440.wo_nt_sync.S129-WO-15.release_sem_mutex_overflow_unowned	OK	1	0	s0=0/87 sn=0/87 sov=0/298:99 sok=1 sov2=0/298 mu=0/288,1,1,0/288 mw=0/6
+q1440.wo_nt_sync.S129-WO-16.namedpipe_maxinst_0_256_wait_nonexist	OK	1	0	p0=0/87 p256=0/87 p255=1 pbad=0/123 w1=0/2 w2=0/161 nw=1/kept msg=0/87
+q1440.wo_nt_sync.S129-WO-17.cancelioex_no_pending_and_bad_handle	OK	1	0	c1=0/1168 c2=0/1168 c3=0/6 c4=0/6 cio=1/kept
+q1440.wo_nt_sync.S129-WO-18.nt_wait_single_multiple_bad_args	OK	1	0	nul=C0000008 cur=00000102 c0=C00000EF c65=C00000EF dup=C0000030 wt=C00000F1
+q1440.wo_nt_sync.S129-WO-19.nt_create_open_section_and_query	OK	1	0	a0=C00000F4 p0=C0000045 sz0=C00000F2 ok=00000000 sm=C0000004 wr=C0000024
+q1440.wo_nt_sync.S129-WO-20.nt_create_event_mutant_sem_query	OK	1	0	bt=C000000D qe=00000000:0/1 qsm=C0000004 qm=00000000:0/1/0 qs=00000000:3/7 xt=C0000024
+q1440.wo_nt_sync.S129-WO-21.nt_duplicate_object_options_and_access	OK	1	0	d0=00000000 set0=0/5 cs=00000000 aft=C0000008 cnul=C0000008
+q1440.wo_nt_sync.S129-WO-22.create_waitable_timer_and_cancel_query	OK	1	0	neg=0/87 can=1 q1=00000000:0 q2=00000000:1 qsm=C0000004
+q1440.wo_nt_sync.S129-WO-23.io_completion_port_invalid_and_post	OK	1	0	b1=0/87 b2=0/6 post=1 get=1:42:1234:5678 to=1/258 pn=0/6
+q1440.wo_nt_sync.S129-WO-24.keyed_event_and_rtl_acquire_srw_shared	OK	1	0	cke=00000000 odd=C00000EF srw=0,1,0,0 cv=kept
+q1440.wo_nt_sync.end	INFO	-	-	starts=1
+q1440.wo_proc_env.S129-WO-25.stdhandle_invalid_and_roundtrip	OK	1	0	gbad=1/6 sbad=0/6 rt=1:1:1
+q1440.wo_proc_env.S129-WO-26.createpipe_sz0_filetype_and_handleinfo	OK	1	0	ft=3,3 inv=0/6 ev=0/6 si=0/5 sm=1/kept gn=0/6 go=-1/0/C0000005
+q1440.wo_proc_env.S129-WO-27.process_and_thread_times_partial_null	OK	1	0	p=3 pb=0/6 t=3 tb=0/6 pn=-1/0/C0000005 tn=-1/0/C0000005 cyc=1/1
+q1440.wo_proc_env.S129-WO-28.priority_class_and_affinity_mask_edges	OK	1	0	pcn=0/6 pcb=0/6 sp0=0/87 spb=1/kept spn=0/6 ga=3 sa0=0/87 sao=0/87 gan=0/6
+q1440.wo_proc_env.S129-WO-29.query_full_process_imagename_flags_and_shortbuf	OK	1	0	ok=1 z0=0/122:0 z4=0/122:4 ex=0/122:1 nat=3 bf=0/87 bh=0/6 a4=0/122:4
+q1440.wo_proc_env.S129-WO-30.searchpath_ext_dot_nodot_null_filepart	OK	1	0	dot=1 nodot=0/2 has=1 sm=1 emp=0/87
+q1440.wo_proc_env.S129-WO-31.env_get_set_case_empty_and_block	OK	1	0	miss=0/203 semp=1 gemp=0/kept ci=3:1 sdel=1 gdel=0/203 eq=0/87 en=0/87
+q1440.wo_proc_env.S129-WO-32.get_command_line_and_startupinfo_fields	OK	1	0	cmd=1/1 cb=1 p=1:0/6 t=1:0/6 pt=1:0/6
+q1440.wo_proc_env.S129-WO-33.get_computer_name_ex_all_formats_shortbuf	OK	1	0	r0=0/234:1 r1=0/234:1 full=1 bad=0/87 cn1=0/111:1
+q1440.wo_proc_env.S129-WO-34.job_object_assign_and_limits_validation	OK	1	0	len=0/24 flg=0/87 pid=1:0/0 term=1
+q1440.wo_proc_env.S129-WO-35.get_temp_path_and_get_current_dir_edges	OK	1	0	cd=1:1 tp=1:0 sd=1 wd=1 scd=0/123
+q1440.wo_proc_env.S129-WO-36.pipe_filesize_seek_fileinfo_finalpath	OK	1	0	sz=1/kept:0 sk=1/kept fi=1/kept fp=0/161 bad=1/6
+q1440.wo_proc_env.end	INFO	-	-	starts=1
+q1440.wo_gdi.S129-WO-37.gdi_path_empty_open_stroke_flatten_widen	OK	1	0	gp0=-1/kept ep0=0/kept opn=-1/kept emp=0:1,1,1 tri=3:1 aft=-1/kept
+q1440.wo_gdi.S129-WO-38.gdi_world_transform_singular_and_compatible	OK	1	0	comp=0,0 sing=0 refl=1 gmn=2 mid=0 mlm=0 mbad=0 gmi=1
+q1440.wo_gdi.S129-WO-39.gdi_palette_zero_entries_and_range	OK	1	0	hp0=0 bad=0 g0=99 rsz=-1 sov=99 oor=99 cnt=99 near=99
+q1440.wo_gdi.S129-WO-40.gdi_cliprgn_none_select_offset_exclude_intersect	OK	1	0	g0=0 sn0=2 exc=3 g1=1 off=3 ic=3,3 box=1:0,0 sn1=2 g2=0
+q1440.wo_gdi.S129-WO-41.gdi_createbitmap_zero_neg_and_dibits_query	OK	1	0	b00=1:1x1/1 b0n=1 neg=0 p0=1 b0=1 b3=1:4 dib=1:4x4/32 sd=0
+q1440.wo_gdi.S129-WO-42.gdi_region_ext_combine_equal_ptin_rectin	OK	1	0	eq=1 pt=1,0 rc=0,1 off=1 comb=1,2,0
+q1440.wo_gdi.S129-WO-43.gdi_text_align_bkmode_rop2_poly_fillmode	OK	1	0	def=0,2,13,1,1,1,1:FFFFFF,000000 inv=2,13,0,1,1,0
+q1440.wo_gdi.S129-WO-44.gdi_viewport_window_org_ext_scale	OK	1	0	txt=1,1 z=0,0 ok=1,1 dp=10,60
+q1440.wo_gdi.S129-WO-45.gdi_get_object_type_and_current_object	OK	1	0	t=10,7,2,1,11,8,0,8 cur=1,0/87,0
+q1440.wo_gdi.S129-WO-46.gdi_create_solid_pattern_brush_and_logbrush	OK	1	0	bn=1:12/1 bh=0 bp=1 stbad=0/kept delst=1/1
+q1440.wo_gdi.S129-WO-47.gdi_font_charset_pitch_textmetrics_kerning	OK	1	0	hf=1 n0=1 n2=2:1 tm=1:1 cw=1:1,0
+q1440.wo_gdi.S129-WO-48.gdi_pixel_dib_bitblt_stretchblt_rop	OK	1	0	in=0000FF neg=FFFFFFFF oob=FFFFFFFF set=00FF00 wh=FFFFFF inv=000000 pat=38220C
+q1440.wo_gdi.end	INFO	-	-	starts=1
+q1440.wo_user32.S129-WO-49.u32_accel_null_zero_and_copy_count	OK	1	0	n0=0/87 a0=0 neg=0/87 ok=1 c=2,2 cnul=0/1403 dnul=0/1403
+q1440.wo_user32.S129-WO-50.u32_icon_indirect_null_mask_and_copyimage	OK	1	0	nm=0/kept mo=1 cur=1:3,7 cpb=1:8x6 cpn=0/6 org=1 bad=0/87
+q1440.wo_user32.S129-WO-51.u32_window_placement_bad_length_and_pos	OK	1	0	g0=1/kept gm1=1 s0=0/87 gb=0/1400 swpb=0/1400 mvb=0/1400 ia=0/1400 noz=0
+q1440.wo_user32.S129-WO-52.u32_hwnd_state_queries_invalid_lasterr	OK	1	0	w=0/kept v=0/1400 e=0/1400 i=0/1400 z=0/1400 u=0/1400 c1=0/1400 c2=0/1400
+q1440.wo_user32.S129-WO-53.u32_parent_vs_getancestor_hierarchy	OK	1	0	d=0000 t=0122 o=2132 c=3332 g=4432 bad=0/87
+q1440.wo_user32.S129-WO-54.u32_mapwindowpoints_cpoints0_and_invalid	OK	1	0	r0=3342354/kept rn0=3342354/kept rb1=0/1400 rb2=0/1400 id=0:7,9
+q1440.wo_user32.S129-WO-55.u32_kbd_state_keynametext_vkkeyscanex	OK	1	0	ks=1 k0=0 kA=1:A kA0=0 vk=0041,0141,FFFF,FFFF
+q1440.wo_user32.S129-WO-56.u32_monitor_far_offscreen_and_flags	OK	1	0	pt=0,1,1,0/1004 rc=0,1 mw=0,0 mi=0,1,1
+q1440.wo_user32.S129-WO-57.u32_system_metrics_and_getwindowrect_client	OK	1	0	cx=1 cy=1 cm=1 m1=0/87 hi=0 wrb=0/1400 crb=0/1400 cr=3
+q1440.wo_user32.S129-WO-58.u32_window_long_ptr_invalid_and_userdata	OK	1	0	set=0/kept get=12345 sbad=0/1413 gbad=0/1413 bh=0/1400
+q1440.wo_user32.S129-WO-59.u32_timer_kill_postquit_and_insendmsg	OK	1	0	tid=42 k1=1 k2=0/kept kb=0/1400 pq=0 rep=0 ism=0/0
+q1440.wo_user32.S129-WO-60.u32_cursor_clip_show_and_caret_edges	OK	1	0	sc=1 cp=1 cc=1:1 cb=0/1400 scp=0/5 blk=1 dbl=1
+q1440.wo_user32.end	INFO	-	-	starts=1
+q1440.wo_com_shell.S129-WO-61.oleaut_variant_badvt_copy_copyind_byref_null	CRASH:C0000005	-	-	-
+q1440.wo_com_shell.S129-WO-62.oleaut_safearray_unbalanced_unlock_and_vartype	OK	1	0	unl=8000FFFF desl=8002000D vt=00000000:3,00000000:12,00000000:13,00000000:8,80070057 lb0=8002000B ub2=8002000B
+q1440.wo_com_shell.S129-WO-63.ole32_file_and_class_moniker_edges	OK	1	0	emp=00000000:[] dot=00000000:2:[C:\foo.txt] cmk=00000000:1:7:00000000,00000001:[clsid:00000323-0000-0000-C000-000000000046:]
+q1440.wo_com_shell.S129-WO-64.propsys_propvariant_badvt_and_key_string	OK	1	0	pvb=80030057:0000 pvn=00000000 ok=00000000 rt=00000000:[{F29F85E0-4FF9-1068-AB91-08002B27B3D9} 2] sm=8007007A emp=80070057 bad=80070057 np=80070057 neg=00000000 p0=00000000
+q1440.wo_com_shell.S129-WO-65.ole32_cogetclassobject_and_cocreateguid_bits	OK	1	0	nr=80040154 npv=80070057 ctx0=80040154 g=00000000,00000000 uniq=1 ver=4 var=2 gn=80070057/00000000
+q1440.wo_com_shell.S129-WO-66.shlwapi_memstream_neg_seek_setsize_stat	OK	1	0	neg=80030001,80030001,80030001 past=00000000 rd=00000001:12 wr=00000000 st=00000000:12:2:1 zf=1 ss=00000000,00000000 bo=80030057
+q1440.wo_com_shell.S129-WO-67.oleaut_var_from_str_vb_hex_oct_overflow	OK	1	0	u1=8002000A,8002000A sp=00000000:42 hex=00000000:255 oct=00000000:63 emp=80020005 b=00000000:-1,00000000:0,80020005
+q1440.wo_com_shell.S129-WO-68.oleaut_create_disp_typeinfo_and_typelib	OK	1	0	lt=80029C4A lr=8002801D cd=00000000 ga=00000000:5/0
+q1440.wo_com_shell.S129-WO-69.shlwapi_path_quote_unquote_blanks_relative	OK	1	0	q=[nospace|"has space"|"already"] u=[abc|"abc] rb=[? hi there ?] rel=1,1,0,0,0,0
+q1440.wo_com_shell.S129-WO-70.ole32_class_stm_and_treat_as_class	OK	1	0	wr=00000000 rd=00000000:1 rd4=8003001E ta=00000001:1
+q1440.wo_com_shell.S129-WO-71.shell_shgetstockiconinfo_validation	OK	1	0	cb0=80070057 bad=80070057 f0=00000000 loc=80070057:0
+q1440.wo_com_shell.end	INFO	-	-	starts=2
+q1440.wo_net_crypto.S129-WO-72.crypt32_decode_truncated_der_and_unknown_type	CRASH:C0000005	-	-	-
+q1440.wo_net_crypto.S129-WO-73.crypt32_certstrtoname_empty_and_invalid_rdn	OK	1	0	emp=1:2 noeq=0/80092023:0 unk=0/80092023 sm=0/234:1
+q1440.wo_net_crypto.S129-WO-74.wintrust_winverifytrust_null_and_missing_file	OK	1	0	miss=80092003 unk=800B0001 cb0=00000001 uc=00000057
+q1440.wo_net_crypto.S129-WO-75.ws2_lasterr_sync_and_invalid_socket_triple	OK	1	0	sync=12345,54321 af=0/10047 ty=0/10044 pr=0/10043 m1=0/10043 m2=0/10043
+q1440.wo_net_crypto.S129-WO-76.ws2_sockopt_type_error_invalid_and_fionread	OK	1	0	ty=0:1,0:2 ro=-1/10042,0/0 bo=-1/10042 bl=-1/10022 inv=-1/10038 io=0:0,-1/10045,-1/10038
+q1440.wo_net_crypto.S129-WO-77.dns_validate_name_deep_rfc_edges	OK	1	0	lh=0,0 th=0 un=9556,9556 len=0,123 td=0,123 emp=123 dd=123 num=0
+q1440.wo_net_crypto.S129-WO-78.winhttp_create_url_host_port_omission	OK	1	0	nh=1/0 eh=1/0 h80=[http://ex.com/a] s443=[https://ex.com/a] h443=[http://ex.com:443/a] s80=[https://ex.com:80/a] v6=[http://[::1]:8080/] sm=0/122:19
+q1440.wo_net_crypto.S129-WO-79.bcrypt_oneshot_autoalloc_and_postfinish	OK	1	0	one=00000000 bad=C000000D auto=00000000 fin=00000000 aft=C0000008 eq=1
+q1440.wo_net_crypto.S129-WO-80.ws2_loopback_peek_fionread_shutdown_bind	OK	1	0	b2=-1/10022 p1=2:HE p2=5:HELLO av=5,0 rd=5:HELLO eof=0 saft=-1/10058 shb=-1/10022
+q1440.wo_net_crypto.S129-WO-81.nt_rtl_utf8_unicode_n_replacement_and_shortbuf	OK	1	0	b8=00000107:6:0041,FFFD sm8=C0000023:2 sur=00000107:5:42BFBD sm16=C0000023:2
+q1440.wo_net_crypto.S129-WO-82.kernel32_fiber_double_convert_and_bad_flags	OK	1	0	f=0,1,0 eq=1 fib2=0/1280 badf=0/87 c2t=1,0/1281
+q1440.wo_net_crypto.end	INFO	-	-	starts=2

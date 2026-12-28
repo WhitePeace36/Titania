@@ -1,0 +1,91 @@
+#oracle v2 suite=q1440ovl27 ptr=8 groups=1
+q1440.ovl.call.WriteFile ok	OK	-	-	1/1234  n=8192 I=00000000 H=8192 ev=1 | GOR 1/0 m=8192
+q1440.ovl.call.file Read bad handle	OK	-	-	0/6     n=0   I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.file Read no right	OK	-	-	0/5     n=0   I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.file Read bad buffer	OK	-	-	0/998   n=0   I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.file Read unaligned	OK	-	-	0/87    n=0   I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.file Write bad handle	OK	-	-	0/6     n=0   I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.file Write no right	OK	-	-	0/5     n=0   I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.file Write bad buffer	OK	-	-	0/1784  n=0   I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.file Write unaligned	OK	-	-	0/87    n=0   I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.folder Write	OK	-	-	0/5     n=0   I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.file Write locked	OK	-	-	0/33    n=0   I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.LockFileEx taken	OK	-	-	0/33    n=99  I=C0000055 H=0    ev=1 | GOR 0/33 m=0
+q1440.ovl.call.LockFileEx bad handle	OK	-	-	0/6     n=99  I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.LockFileEx reserved	OK	-	-	0/87    n=99  I=00000000 H=77   ev=1 | GOR 1/0 m=77
+q1440.ovl.call.UnlockFileEx not locked	OK	-	-	0/158   n=99  I=C000007E H=0    ev=1 | GOR 0/158 m=0
+q1440.ovl.call.LockFileEx pends	OK	-	-	0/997   n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.Scatter bad handle	OK	-	-	0/6     n=99  I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.Scatter no unbuffered	OK	-	-	0/87    n=99  I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.Gather length	OK	-	-	0/87    n=99  I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.DevIoctl bad handle	OK	-	-	0/6     n=99  I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.DevIoctl unknown	OK	-	-	0/87    n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.DevIoctl bad out	OK	-	-	0/998   n=99  I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.RDCW bad handle	OK	-	-	0/6     n=99  I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.RDCW filter 0	OK	-	-	0/87    n=99  I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.RDCW a file	OK	-	-	0/87    n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.RDCW bad buffer	OK	-	-	0/998   n=99  I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.RDCW routine	OK	-	-	1/1234
+q1440.ovl.call.  the_routine	OK	-	-	e:0 b=0 I=0000010C
+q1440.ovl.call.RDCW no right	OK	-	-	0/5     n=99  I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.RDCW pends	OK	-	-	1/1234  n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.Scatter at the end	OK	-	-	0/997   n=99  I=C0000011 H=0    ev=1 | GOR 0/38 m=0
+q1440.ovl.call.Scatter at the end port	OK	-	-	0/997   n=99  I=C0000011 H=0    ev=1 | GOR 0/38 m=0
+q1440.ovl.call.Scatter at the end packet	OK	-	-	0/38 b=0 the_block=1
+q1440.ovl.call.ConnectNP client gone 232	OK	-	-	0/232   n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.pipe Read never connected	OK	-	-	0/233   n=0   I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.ConnectNP bad handle	OK	-	-	0/6     n=99  I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.ConnectNP pends	OK	-	-	0/997   n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.ConnectNP connected 535	OK	-	-	0/535   n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.ConnectNP client end	OK	-	-	0/1     n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.pipe Read bad buffer	OK	-	-	0/998   n=0   I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.pipe Write bad buffer	OK	-	-	0/998   n=0   I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.Transact bad handle	OK	-	-	0/6     n=99  I=00000103 H=77   ev=1 | GOR 0/996 m=55
+q1440.ovl.call.Transact bad in	OK	-	-	0/997   n=99  I=C0000005 H=0    ev=1 | GOR 0/998 m=0
+q1440.ovl.call.Transact bad out	OK	-	-	0/997   n=99  I=C0000005 H=0    ev=1 | GOR 0/998 m=0
+q1440.ovl.call.ReadFileEx partial	OK	-	-	1/1234
+q1440.ovl.call.  the_routine#2	OK	-	-	e:0 b=4 I=80000005
+q1440.ovl.call.pipe Read rest	OK	-	-	1/1234  n=4   I=00000000 H=4    ev=1 | GOR 1/0 m=4
+q1440.ovl.call.REUSED: read 8, then refused	OK	-	-	0/998   n=0   I=00000103 H=8    ev=1 | GOR 0/996 m=55
+q1440.ovl.call.pipe Read closed	OK	-	-	0/109   n=0   I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.pipe Write closed	OK	-	-	0/232   n=0   I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.WSARecv not connected	OK	-	-	-1/10057 n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.WSASend not connected	OK	-	-	-1/10057 n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.WSASend bad handle	OK	-	-	-1/10038 n=99  I=00000000 H=77   ev=1 | GOR 1/0 m=77
+q1440.ovl.call.WSASendTo not connected	OK	-	-	-1/10057 n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.ConnectEx unbound	OK	-	-	0/10022 n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.DisconnectEx not connected	OK	-	-	0/10057 n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.TransmitFile not connected	OK	-	-	0/10057 n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.TransmitPackets not connected	OK	-	-	0/10057 n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.WSARecvMsg unbound	OK	-	-	-1/10022 n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.WSASendTo no address	OK	-	-	-1/10057 n=99  I=00000000 H=77   ev=1 | GOR 1/0 m=77
+q1440.ovl.call.WSASendMsg no address	OK	-	-	-1/10022 n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.WSASendTo reserved port 0	OK	-	-	0/0     n=16  I=00000000 H=16   ev=1 | GOR 1/0 m=16
+q1440.ovl.call.AcceptEx used socket	OK	-	-	0/10022 n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.WSASend bad buffer	OK	-	-	-1/10014 n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.WSARecv bad buffer	OK	-	-	-1/10014 n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.WSASend ok	OK	-	-	0/0     n=16  I=00000000 H=16   ev=1 | GOR 1/0 m=16
+q1440.ovl.call.sock WriteFile bad buffer	OK	-	-	0/998   n=0   I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.WSASend after shutdown	OK	-	-	-1/10058 n=99  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.WSAIoctl bad guid	OK	-	-	-1/10014 n=99  I=00000000 H=77   ev=1 | GOR 1/0 m=77
+q1440.ovl.call.WSAIoctl keepalive short	OK	-	-	-1/10014 n=77  I=00000103 H=77   ev=0 | GOR 0/996 m=55
+q1440.ovl.call.Nt read sync locked	OK	-	-	C0000054 io=C0000054/0
+q1440.ovl.call.Nt write sync locked	OK	-	-	C0000054 io=5555/6666
+q1440.ovl.call.Nt write sync no right	OK	-	-	C0000022 io=5555/6666
+q1440.ovl.call.Nt read sync eof	OK	-	-	C0000011 io=C0000011/0
+q1440.ovl.call.Nt read sync bad buffer	OK	-	-	C0000005 io=5555/6666
+q1440.ovl.call.Nt read closed pipe	OK	-	-	C000014B io=5555/6666
+q1440.ovl.call.Nt write closed pipe	OK	-	-	C00000B1 io=5555/6666
+q1440.ovl.call.Nt flush no right	OK	-	-	C0000022 io=5555/6666
+q1440.ovl.call.Nt flush bad handle	OK	-	-	C0000008 io=5555/6666
+q1440.ovl.call.Nt flush ok	OK	-	-	00000000 io=0/0
+q1440.ovl.call.Nt write sync no right event	OK	-	-	C0000022 io=5555/6666
+q1440.ovl.call.  that_event	OK	-	-	1
+q1440.ovl.call.Nt read sync eof event	OK	-	-	C0000011 io=C0000011/0
+q1440.ovl.call.  that_event#2	OK	-	-	1
+q1440.ovl.call.NtQueryDirectoryFile port	OK	-	-	00000000 io=0/25C
+q1440.ovl.call.  the_packet	OK	-	-	1/0 b=604 ctx=0000000000001234
+q1440.ovl.call.  the_end	OK	-	-	00000103 event=1 io=80000006
+q1440.ovl.call.GOR wait, event set, 103	OK	-	-	1/997 m=5
+q1440.ovl.call.run	OK	0x00000000	-	lines=88
+q1440.ovl.end	INFO	-	-	starts=1

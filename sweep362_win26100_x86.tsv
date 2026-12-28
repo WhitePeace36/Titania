@@ -1,0 +1,222 @@
+#oracle v2 suite=q1440async ptr=4 groups=13
+q1440.event.ReadFile.none	OK	0x00000000	-	0/997 count=0 Internal=0/40 later=0/40 event=AAA
+q1440.event.ReadFile.closed_handle	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.ReadFile.semaphore	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.ReadFile.event_SYNCHRONIZE_only	OK	0x00000000	-	0/5 count=0 Internal=103/1440 later=103/1440 event=102
+q1440.event.ReadFile.event_MODIFY_only	OK	0x00000000	-	0/997 count=0 Internal=0/40 later=0/40 event=AAA
+q1440.event.ReadFile.minus_1	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.ReadFile.mutex	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.ReadFile.event_with_bit_0	OK	0x00000000	-	0/997 count=0 Internal=0/40
+q1440.event.ReadFile.good_event	OK	0x00000000	-	0/997 count=0 Internal=0/40 later=0/40 event=0
+q1440.event.WriteFile.none	OK	0x00000000	-	1/77 count=4 Internal=0/4 later=0/4 event=AAA
+q1440.event.WriteFile.closed_handle	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.WriteFile.semaphore	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.WriteFile.event_SYNCHRONIZE_only	OK	0x00000000	-	0/5 count=0 Internal=103/1440 later=103/1440 event=102
+q1440.event.WriteFile.event_MODIFY_only	OK	0x00000000	-	1/77 count=4 Internal=0/4 later=0/4 event=AAA
+q1440.event.WriteFile.minus_1	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.WriteFile.mutex	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.WriteFile.event_with_bit_0	OK	0x00000000	-	1/77 count=4 Internal=0/4
+q1440.event.WriteFile.good_event	OK	0x00000000	-	1/77 count=4 Internal=0/4 later=0/4 event=0
+q1440.event.ReadFile.pipe_with_data.none	OK	0x00000000	-	1/77 count=4 Internal=0/4 later=0/4 event=AAA
+q1440.event.ReadFile.pipe_with_data.closed_handle	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.ReadFile.pipe_with_data.semaphore	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.ReadFile.pipe_with_data.event_SYNCHRONIZE_only	OK	0x00000000	-	0/5 count=0 Internal=103/1440 later=103/1440 event=102
+q1440.event.ReadFile.pipe_with_data.event_MODIFY_only	OK	0x00000000	-	1/77 count=4 Internal=0/4 later=0/4 event=AAA
+q1440.event.ReadFile.pipe_with_data.minus_1	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.ReadFile.pipe_with_data.mutex	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.ReadFile.pipe_with_data.event_with_bit_0	OK	0x00000000	-	1/77 count=4 Internal=0/4
+q1440.event.ReadFile.pipe_with_data.good_event	OK	0x00000000	-	1/77 count=4 Internal=0/4 later=0/4 event=0
+q1440.event.ReadFile.pipe_empty.none	OK	0x00000000	-	0/997 count=0 Internal=103/1440 later=103/1440 event=AAA
+q1440.event.ReadFile.pipe_empty.closed_handle	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.ReadFile.pipe_empty.semaphore	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.ReadFile.pipe_empty.event_SYNCHRONIZE_only	OK	0x00000000	-	0/5 count=0 Internal=103/1440 later=103/1440 event=102
+q1440.event.ReadFile.pipe_empty.event_MODIFY_only	OK	0x00000000	-	0/997 count=0 Internal=103/1440 later=103/1440 event=AAA
+q1440.event.ReadFile.pipe_empty.minus_1	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.ReadFile.pipe_empty.mutex	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.ReadFile.pipe_empty.event_with_bit_0	OK	0x00000000	-	0/997 count=0 Internal=103/1440
+q1440.event.ReadFile.pipe_empty.good_event	OK	0x00000000	-	0/997 count=0 Internal=103/1440 later=103/1440 event=102
+q1440.event.WriteFile.pipe.none	OK	0x00000000	-	1/77 count=4 Internal=0/4 later=0/4 event=AAA
+q1440.event.WriteFile.pipe.closed_handle	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.WriteFile.pipe.semaphore	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.WriteFile.pipe.event_SYNCHRONIZE_only	OK	0x00000000	-	0/5 count=0 Internal=103/1440 later=103/1440 event=102
+q1440.event.WriteFile.pipe.event_MODIFY_only	OK	0x00000000	-	1/77 count=4 Internal=0/4 later=0/4 event=AAA
+q1440.event.WriteFile.pipe.minus_1	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.WriteFile.pipe.mutex	OK	0x00000000	-	0/6 count=0 Internal=103/1440
+q1440.event.WriteFile.pipe.event_with_bit_0	OK	0x00000000	-	1/77 count=4 Internal=0/4
+q1440.event.WriteFile.pipe.good_event	OK	0x00000000	-	1/77 count=4 Internal=0/4 later=0/4 event=0
+q1440.event.LockFileEx.none	OK	0x00000000	-	1/77 count=77 Internal=0/0 later=0/0 event=AAA
+q1440.event.LockFileEx.closed_handle	OK	0x00000000	-	1/77 count=77 Internal=0/0
+q1440.event.LockFileEx.semaphore	OK	0x00000000	-	1/77 count=77 Internal=0/0
+q1440.event.LockFileEx.event_SYNCHRONIZE_only	OK	0x00000000	-	1/77 count=77 Internal=0/0 later=0/0 event=102
+q1440.event.LockFileEx.event_MODIFY_only	OK	0x00000000	-	1/77 count=77 Internal=0/0 later=0/0 event=AAA
+q1440.event.LockFileEx.minus_1	OK	0x00000000	-	1/77 count=77 Internal=0/0
+q1440.event.LockFileEx.mutex	OK	0x00000000	-	1/77 count=77 Internal=0/0
+q1440.event.LockFileEx.event_with_bit_0	OK	0x00000000	-	1/77 count=77 Internal=0/0
+q1440.event.LockFileEx.good_event	OK	0x00000000	-	1/77 count=77 Internal=0/0 later=0/0 event=0
+q1440.event.ConnectNamedPipe.none	OK	0x00000000	-	0/997 count=77 Internal=103/1440 later=103/1440 event=AAA
+q1440.event.ConnectNamedPipe.closed_handle	OK	0x00000000	-	0/6 count=77 Internal=103/1440
+q1440.event.ConnectNamedPipe.semaphore	OK	0x00000000	-	0/6 count=77 Internal=103/1440
+q1440.event.ConnectNamedPipe.event_SYNCHRONIZE_only	OK	0x00000000	-	0/5 count=77 Internal=103/1440 later=103/1440 event=102
+q1440.event.ConnectNamedPipe.event_MODIFY_only	OK	0x00000000	-	0/997 count=77 Internal=103/1440 later=103/1440 event=AAA
+q1440.event.ConnectNamedPipe.minus_1	OK	0x00000000	-	0/6 count=77 Internal=103/1440
+q1440.event.ConnectNamedPipe.mutex	OK	0x00000000	-	0/6 count=77 Internal=103/1440
+q1440.event.ConnectNamedPipe.event_with_bit_0	OK	0x00000000	-	0/997 count=77 Internal=103/1440
+q1440.event.ConnectNamedPipe.good_event	OK	0x00000000	-	0/997 count=77 Internal=103/1440 later=103/1440 event=102
+q1440.event.ReadDirectoryChangesW.none	OK	0x00000000	-	1/77 count=77 Internal=103/1440 later=103/1440 event=AAA
+q1440.event.ReadDirectoryChangesW.closed_handle	OK	0x00000000	-	0/6 count=77 Internal=103/1440
+q1440.event.ReadDirectoryChangesW.semaphore	OK	0x00000000	-	0/6 count=77 Internal=103/1440
+q1440.event.ReadDirectoryChangesW.event_SYNCHRONIZE_only	OK	0x00000000	-	0/5 count=77 Internal=103/1440 later=103/1440 event=102
+q1440.event.ReadDirectoryChangesW.event_MODIFY_only	OK	0x00000000	-	1/77 count=77 Internal=103/1440 later=103/1440 event=AAA
+q1440.event.ReadDirectoryChangesW.minus_1	OK	0x00000000	-	0/6 count=77 Internal=103/1440
+q1440.event.ReadDirectoryChangesW.mutex	OK	0x00000000	-	0/6 count=77 Internal=103/1440
+q1440.event.ReadDirectoryChangesW.event_with_bit_0	OK	0x00000000	-	1/77 count=77 Internal=103/1440
+q1440.event.ReadDirectoryChangesW.good_event	OK	0x00000000	-	1/77 count=77 Internal=103/1440 later=103/1440 event=102
+q1440.event.DeviceIoControl.FSCTL_GET_COMPRESSION.none	OK	0x00000000	-	1/77 count=2 Internal=0/2 later=0/2 event=AAA
+q1440.event.DeviceIoControl.FSCTL_GET_COMPRESSION.closed_handle	OK	0x00000000	-	0/6 count=77 Internal=103/1440
+q1440.event.DeviceIoControl.FSCTL_GET_COMPRESSION.semaphore	OK	0x00000000	-	0/6 count=77 Internal=103/1440
+q1440.event.DeviceIoControl.FSCTL_GET_COMPRESSION.event_SYNCHRONIZE_only	OK	0x00000000	-	0/5 count=77 Internal=103/1440 later=103/1440 event=102
+q1440.event.DeviceIoControl.FSCTL_GET_COMPRESSION.event_MODIFY_only	OK	0x00000000	-	1/77 count=2 Internal=0/2 later=0/2 event=AAA
+q1440.event.DeviceIoControl.FSCTL_GET_COMPRESSION.minus_1	OK	0x00000000	-	0/6 count=77 Internal=103/1440
+q1440.event.DeviceIoControl.FSCTL_GET_COMPRESSION.mutex	OK	0x00000000	-	0/6 count=77 Internal=103/1440
+q1440.event.DeviceIoControl.FSCTL_GET_COMPRESSION.event_with_bit_0	OK	0x00000000	-	1/77 count=2 Internal=0/2
+q1440.event.DeviceIoControl.FSCTL_GET_COMPRESSION.good_event	OK	0x00000000	-	1/77 count=2 Internal=0/2 later=0/2 event=0
+q1440.event.end	INFO	-	-	starts=1
+q1440.late.ReadFile_pipe.nothing	OK	0x00000000	-	start=0/997 Internal=0/4 first event=0 other event=102 file handle=102 result=1/0,4
+q1440.late.ReadFile_pipe.closed_a_duplicate_stays	OK	0x00000000	-	start=0/997 Internal=0/4 first event=0 other event=102 file handle=102
+q1440.late.ReadFile_pipe.hEvent_changed	OK	0x00000000	-	start=0/997 Internal=0/4 first event=0 other event=102 file handle=102 result=1/0,4
+q1440.late.ReadFile_pipe.hEvent_changed_to_NULL	OK	0x00000000	-	start=0/997 Internal=0/4 first event=0 other event=102 file handle=102 result=1/0,4
+q1440.late.ReadFile_pipe.closed_no_duplicate	OK	0x00000000	-	start=0/997 Internal=0/4 other event=102 file handle=102
+q1440.late.ReadFile_pipe.Internal_changed	OK	0x00000000	-	start=0/997 Internal=0/4 first event=0 other event=102 file handle=102 result=1/0,4
+q1440.late.ReadFile_cancelled.nothing	OK	0x00000000	-	start=0/997 Internal=C0000120/0 first event=0 other event=102 file handle=102 result=0/995,0
+q1440.late.ReadFile_cancelled.closed_a_duplicate_stays	OK	0x00000000	-	start=0/997 Internal=C0000120/0 first event=0 other event=102 file handle=102
+q1440.late.ReadFile_cancelled.hEvent_changed	OK	0x00000000	-	start=0/997 Internal=C0000120/0 first event=0 other event=102 file handle=102 result=0/995,0
+q1440.late.ReadFile_cancelled.hEvent_changed_to_NULL	OK	0x00000000	-	start=0/997 Internal=C0000120/0 first event=0 other event=102 file handle=102 result=0/995,0
+q1440.late.ReadFile_cancelled.closed_no_duplicate	OK	0x00000000	-	start=0/997 Internal=C0000120/0 other event=102 file handle=102
+q1440.late.ReadFile_cancelled.Internal_changed	OK	0x00000000	-	start=0/997 Internal=C0000120/0 first event=0 other event=102 file handle=102 result=0/995,0
+q1440.late.end	INFO	-	-	starts=1
+q1440.rights.ReadFileEx.folder	OK	0x00000000	-	1/77 Internal=C0000010/0 sleep=C0 routine=1 1,0
+q1440.rights.ReadFileEx.write_only	OK	0x00000000	-	0/5 Internal=0/0 sleep=0 routine=0
+q1440.rights.ReadFileEx.read_only	OK	0x00000000	-	1/77 Internal=0/1000 sleep=C0 routine=1 0,4096
+q1440.rights.ReadFileEx.duplicate_without_FILE_READ_DATA	OK	0x00000000	-	0/5 Internal=0/0 sleep=0 routine=0
+q1440.rights.ReadFileEx.duplicate_SYNCHRONIZE	OK	0x00000000	-	0/5 Internal=0/0 sleep=0 routine=0
+q1440.rights.ReadFileEx.read_attributes	OK	0x00000000	-	0/5 Internal=0/0 sleep=0 routine=0
+q1440.rights.ReadFileEx.bad_handle	OK	0x00000000	-	0/6 Internal=0/0 sleep=0 routine=0
+q1440.rights.ReadFileEx.event	OK	0x00000000	-	0/6 Internal=0/0 sleep=0 routine=0
+q1440.rights.WriteFileEx.folder	OK	0x00000000	-	0/5 Internal=0/0 sleep=0 routine=0
+q1440.rights.WriteFileEx.write_only	OK	0x00000000	-	1/77 Internal=0/1000 sleep=C0 routine=1 0,4096
+q1440.rights.WriteFileEx.read_only	OK	0x00000000	-	0/5 Internal=0/0 sleep=0 routine=0
+q1440.rights.WriteFileEx.duplicate_without_FILE_READ_DATA	OK	0x00000000	-	1/77 Internal=0/1000 sleep=C0 routine=1 0,4096
+q1440.rights.WriteFileEx.duplicate_SYNCHRONIZE	OK	0x00000000	-	0/5 Internal=0/0 sleep=0 routine=0
+q1440.rights.WriteFileEx.read_attributes	OK	0x00000000	-	0/5 Internal=0/0 sleep=0 routine=0
+q1440.rights.WriteFileEx.bad_handle	OK	0x00000000	-	0/6 Internal=0/0 sleep=0 routine=0
+q1440.rights.WriteFileEx.event	OK	0x00000000	-	0/6 Internal=0/0 sleep=0 routine=0
+q1440.rights.ReadFileScatter.folder	OK	0x00000000	-	0/87 Internal=103/0 sleep=0 routine=0
+q1440.rights.ReadFileScatter.write_only	OK	0x00000000	-	0/5 Internal=103/0 sleep=0 routine=0
+q1440.rights.ReadFileScatter.read_only	OK	0x00000000	-	0/997 Internal=0/1000 sleep=0 routine=0
+q1440.rights.ReadFileScatter.duplicate_without_FILE_READ_DATA	OK	0x00000000	-	0/5 Internal=103/0 sleep=0 routine=0
+q1440.rights.ReadFileScatter.duplicate_SYNCHRONIZE	OK	0x00000000	-	0/5 Internal=103/0 sleep=0 routine=0
+q1440.rights.ReadFileScatter.read_attributes	OK	0x00000000	-	0/5 Internal=103/0 sleep=0 routine=0
+q1440.rights.ReadFileScatter.bad_handle	OK	0x00000000	-	0/6 Internal=103/0 sleep=0 routine=0
+q1440.rights.ReadFileScatter.event	OK	0x00000000	-	0/6 Internal=103/0 sleep=0 routine=0
+q1440.rights.WriteFileGather.folder	OK	0x00000000	-	0/87 Internal=103/0 sleep=0 routine=0
+q1440.rights.WriteFileGather.write_only	OK	0x00000000	-	0/997 Internal=0/1000 sleep=0 routine=0
+q1440.rights.WriteFileGather.read_only	OK	0x00000000	-	0/5 Internal=103/0 sleep=0 routine=0
+q1440.rights.WriteFileGather.duplicate_without_FILE_READ_DATA	OK	0x00000000	-	0/997 Internal=0/1000 sleep=0 routine=0
+q1440.rights.WriteFileGather.duplicate_SYNCHRONIZE	OK	0x00000000	-	0/5 Internal=103/0 sleep=0 routine=0
+q1440.rights.WriteFileGather.read_attributes	OK	0x00000000	-	0/5 Internal=103/0 sleep=0 routine=0
+q1440.rights.WriteFileGather.bad_handle	OK	0x00000000	-	0/6 Internal=103/0 sleep=0 routine=0
+q1440.rights.WriteFileGather.event	OK	0x00000000	-	0/6 Internal=103/0 sleep=0 routine=0
+q1440.rights.ReadFile.folder	OK	0x00000000	-	0/997 Internal=C0000010/0 sleep=0 routine=0
+q1440.rights.ReadFile.write_only	OK	0x00000000	-	0/5 Internal=103/0 sleep=0 routine=0
+q1440.rights.ReadFile.read_only	OK	0x00000000	-	0/997 Internal=0/1000 sleep=0 routine=0
+q1440.rights.ReadFile.duplicate_without_FILE_READ_DATA	OK	0x00000000	-	0/5 Internal=103/0 sleep=0 routine=0
+q1440.rights.ReadFile.duplicate_SYNCHRONIZE	OK	0x00000000	-	0/5 Internal=103/0 sleep=0 routine=0
+q1440.rights.ReadFile.read_attributes	OK	0x00000000	-	0/5 Internal=103/0 sleep=0 routine=0
+q1440.rights.ReadFile.bad_handle	OK	0x00000000	-	0/6 Internal=103/0 sleep=0 routine=0
+q1440.rights.ReadFile.event	OK	0x00000000	-	0/6 Internal=103/0 sleep=0 routine=0
+q1440.rights.WriteFile.folder	OK	0x00000000	-	0/5 Internal=103/0 sleep=0 routine=0
+q1440.rights.WriteFile.write_only	OK	0x00000000	-	1/77 Internal=0/1000 sleep=0 routine=0
+q1440.rights.WriteFile.read_only	OK	0x00000000	-	0/5 Internal=103/0 sleep=0 routine=0
+q1440.rights.WriteFile.duplicate_without_FILE_READ_DATA	OK	0x00000000	-	1/77 Internal=0/1000 sleep=0 routine=0
+q1440.rights.WriteFile.duplicate_SYNCHRONIZE	OK	0x00000000	-	0/5 Internal=103/0 sleep=0 routine=0
+q1440.rights.WriteFile.read_attributes	OK	0x00000000	-	0/5 Internal=103/0 sleep=0 routine=0
+q1440.rights.WriteFile.bad_handle	OK	0x00000000	-	0/6 Internal=103/0 sleep=0 routine=0
+q1440.rights.WriteFile.event	OK	0x00000000	-	0/6 Internal=103/0 sleep=0 routine=0
+q1440.rights.end	INFO	-	-	starts=1
+q1440.port.routine_on_a_bound_handle.0_ReadDirectoryChangesW	OK	0x00000000	-	0/87 Internal=103 sleep=0 routine=0 port=0/258,0 key=0
+q1440.port.routine_on_a_bound_handle.1_ReadFileEx.pipe	OK	0x00000000	-	0/87 Internal=0 sleep=0 routine=0 port=0/258,0 key=0
+q1440.port.routine_on_a_bound_handle.2_WriteFileEx.pipe	OK	0x00000000	-	0/87 Internal=0 sleep=0 routine=0 port=0/258,0 key=0
+q1440.port.routine_on_a_bound_handle.3_ReadFileEx.file	OK	0x00000000	-	0/87 Internal=0 sleep=0 routine=0 port=0/258,0 key=0
+q1440.port.routine_on_a_bound_handle.4_ReadDirectoryChangesW.without_a_routine	OK	0x00000000	-	1/77 Internal=103 sleep=0 routine=0 port=1/77,16 key=5
+q1440.port.GetQueuedCompletionStatusEx.200_wanted	OK	0x00000000	-	1:200 0:0 /258
+q1440.port.NtRemoveIoCompletionEx.200_wanted	OK	0x00000000	-	0:200 102:0 
+q1440.port.GetQueuedCompletionStatusEx.64_wanted	OK	0x00000000	-	1:64 1:64 1:64 1:8 0:0 /258
+q1440.port.NtRemoveIoCompletionEx.64_wanted	OK	0x00000000	-	0:64 0:64 0:64 0:8 102:0 
+q1440.port.GetQueuedCompletionStatusEx.65_wanted	OK	0x00000000	-	1:65 1:65 1:65 1:5 0:0 /258
+q1440.port.NtRemoveIoCompletionEx.65_wanted	OK	0x00000000	-	0:65 0:65 0:65 0:5 102:0 
+q1440.port.GetQueuedCompletionStatusEx.100_wanted	OK	0x00000000	-	1:100 1:100 0:0 /258
+q1440.port.NtRemoveIoCompletionEx.100_wanted	OK	0x00000000	-	0:100 0:100 102:0 
+q1440.port.GetQueuedCompletionStatusEx.1000_wanted	OK	0x00000000	-	1:200 0:0 /258
+q1440.port.NtRemoveIoCompletionEx.1000_wanted	OK	0x00000000	-	0:200 102:0 
+q1440.port.GetQueuedCompletionStatusEx.128_wanted	OK	0x00000000	-	1:128 1:72 0:0 /258
+q1440.port.NtRemoveIoCompletionEx.128_wanted	OK	0x00000000	-	0:128 0:72 102:0 
+q1440.port.NtSetIoCompletionEx.reserve_object	OK	0x00000000	-	allocate=0 set=0 set=C00000F0 set=C00000F0 remove=1/77 set=0 set=C00000F0 set=C00000F0 left=1 after all=0 reserve closed while queued=1 without a reserve=C0000008
+q1440.port.wait_packet.delivered	OK	0x00000000	-	create=0 associate=0,0 port=1/77 key=5 count=3 again=0,1 port=1
+q1440.port.wait_packet.closed_while_queued	OK	0x00000000	-	create=0 associate=0,0 port=0/258 key=0 count=0
+q1440.port.wait_packet.cancelled_while_queued	OK	0x00000000	-	create=0 associate=0,0 cancel=0 port=0/258 key=0 count=0 again=0,1 port=1
+q1440.port.wait_packet.closed_before_the_event	OK	0x00000000	-	create=0 associate=0,0 port=0/258 key=0 count=0
+q1440.port.end	INFO	-	-	starts=1
+q1440.folder.synchronous_handle.no_OVERLAPPED	OK	0x00000000	-	returned before the change=0 returned after it=1 result=1/77 count=bytes Internal=0/0 routine=0
+q1440.folder.synchronous_handle.OVERLAPPED	OK	0x00000000	-	returned before the change=0 returned after it=1 result=1/77 count=77 Internal=0/bytes routine=0
+q1440.folder.synchronous_handle.OVERLAPPED_and_routine	OK	0x00000000	-	returned before the change=0 returned after it=1 result=1/77 count=77 Internal=0/bytes routine=1
+q1440.folder.overlapped_handle.no_OVERLAPPED	OK	0x00000000	-	returned before the change=0 returned after it=1 result=1/77 count=bytes Internal=0/0 routine=0
+q1440.folder.overlapped_handle.OVERLAPPED	OK	0x00000000	-	returned before the change=1 returned after it=1 result=1/77 count=77 Internal=C0000120/0 routine=0
+q1440.folder.overlapped_handle.OVERLAPPED_and_routine	OK	0x00000000	-	returned before the change=1 returned after it=1 result=1/77 count=77 Internal=C0000120/0 routine=0
+q1440.folder.end	INFO	-	-	starts=1
+q1440.offset.synchronous_handle.ReadFile.FFFFFFFF_FFFFFFFF	OK	0x00000000	-	0/87 count=0 data=???? position=80 Internal=103 size=8192
+q1440.offset.synchronous_handle.ReadFile.FFFFFFFF_FFFFFFFE	OK	0x00000000	-	1/77 count=4 data=cdef position=84 Internal=0 size=8192
+q1440.offset.synchronous_handle.ReadFile.FFFFFFFF_00000000	OK	0x00000000	-	0/87 count=0 data=???? position=80 Internal=103 size=8192
+q1440.offset.synchronous_handle.ReadFile.80000000_00000000	OK	0x00000000	-	0/87 count=0 data=???? position=80 Internal=103 size=8192
+q1440.offset.synchronous_handle.ReadFile.7FFFFFFF_FFFFFFFF	OK	0x00000000	-	0/87 count=0 data=???? position=80 Internal=C000000D size=8192
+q1440.offset.synchronous_handle.ReadFile.00000000_00000064	OK	0x00000000	-	1/77 count=4 data=wxyz position=104 Internal=0 size=8192
+q1440.offset.synchronous_handle.ReadFile.FFFFFFFF_FFFFFFFD	OK	0x00000000	-	0/87 count=0 data=???? position=80 Internal=103 size=8192
+q1440.offset.synchronous_handle.ReadFile.00000000_00002000	OK	0x00000000	-	0/38 count=0 data=???? position=8192 Internal=C0000011 size=8192
+q1440.offset.synchronous_handle.WriteFile.FFFFFFFF_FFFFFFFF	OK	0x00000000	-	1/77 count=4 data=???? position=8196 Internal=0 size=8196
+q1440.offset.synchronous_handle.WriteFile.FFFFFFFF_FFFFFFFE	OK	0x00000000	-	1/77 count=4 data=???? position=84 Internal=0 size=8192
+q1440.offset.synchronous_handle.WriteFile.FFFFFFFF_00000000	OK	0x00000000	-	0/87 count=0 data=???? position=80 Internal=103 size=8192
+q1440.offset.synchronous_handle.WriteFile.80000000_00000000	OK	0x00000000	-	0/87 count=0 data=???? position=80 Internal=103 size=8192
+q1440.offset.synchronous_handle.WriteFile.7FFFFFFF_FFFFFFFF	OK	0x00000000	-	0/87 count=0 data=???? position=80 Internal=103 size=8192
+q1440.offset.synchronous_handle.WriteFile.00000000_00000064	OK	0x00000000	-	1/77 count=4 data=???? position=104 Internal=0 size=8192
+q1440.offset.synchronous_handle.WriteFile.FFFFFFFF_FFFFFFFD	OK	0x00000000	-	0/87 count=0 data=???? position=80 Internal=103 size=8192
+q1440.offset.synchronous_handle.WriteFile.00000000_00002000	OK	0x00000000	-	1/77 count=4 data=???? position=8196 Internal=0 size=8196
+q1440.offset.overlapped_handle.ReadFile.FFFFFFFF_FFFFFFFF	OK	0x00000000	-	0/87 count=0 data=???? position=0 Internal=103 size=8192
+q1440.offset.overlapped_handle.ReadFile.FFFFFFFF_FFFFFFFE	OK	0x00000000	-	0/87 count=0 data=???? position=0 Internal=103 size=8192
+q1440.offset.overlapped_handle.ReadFile.FFFFFFFF_00000000	OK	0x00000000	-	0/87 count=0 data=???? position=0 Internal=103 size=8192
+q1440.offset.overlapped_handle.ReadFile.80000000_00000000	OK	0x00000000	-	0/87 count=0 data=???? position=0 Internal=103 size=8192
+q1440.offset.overlapped_handle.ReadFile.7FFFFFFF_FFFFFFFF	OK	0x00000000	-	0/87 count=0 data=???? position=0 Internal=C000000D size=8192
+q1440.offset.overlapped_handle.ReadFile.00000000_00000064	OK	0x00000000	-	1/0 count=4 data=wxyz position=0 Internal=0 size=8192
+q1440.offset.overlapped_handle.ReadFile.FFFFFFFF_FFFFFFFD	OK	0x00000000	-	0/87 count=0 data=???? position=0 Internal=103 size=8192
+q1440.offset.overlapped_handle.ReadFile.00000000_00002000	OK	0x00000000	-	0/38 count=0 data=???? position=0 Internal=C0000011 size=8192
+q1440.offset.overlapped_handle.WriteFile.FFFFFFFF_FFFFFFFF	OK	0x00000000	-	1/77 count=4 data=???? position=0 Internal=0 size=8196
+q1440.offset.overlapped_handle.WriteFile.FFFFFFFF_FFFFFFFE	OK	0x00000000	-	0/87 count=0 data=???? position=0 Internal=103 size=8192
+q1440.offset.overlapped_handle.WriteFile.FFFFFFFF_00000000	OK	0x00000000	-	0/87 count=0 data=???? position=0 Internal=103 size=8192
+q1440.offset.overlapped_handle.WriteFile.80000000_00000000	OK	0x00000000	-	0/87 count=0 data=???? position=0 Internal=103 size=8192
+q1440.offset.overlapped_handle.WriteFile.7FFFFFFF_FFFFFFFF	OK	0x00000000	-	0/87 count=0 data=???? position=0 Internal=103 size=8192
+q1440.offset.overlapped_handle.WriteFile.00000000_00000064	OK	0x00000000	-	1/77 count=4 data=???? position=0 Internal=0 size=8192
+q1440.offset.overlapped_handle.WriteFile.FFFFFFFF_FFFFFFFD	OK	0x00000000	-	0/87 count=0 data=???? position=0 Internal=103 size=8192
+q1440.offset.overlapped_handle.WriteFile.00000000_00002000	OK	0x00000000	-	1/77 count=4 data=???? position=0 Internal=0 size=8196
+q1440.offset.end	INFO	-	-	starts=1
+q1440.upload.reads_16K_every_20_ms.limit_400_ms.one_write	OK	0x00000000	-	send=1 written=all last=1/0 after=less than 1 s receive=1/0 server got=all
+q1440.upload.end	INFO	-	-	starts=1
+q1440.upload.stops_for_1500_ms.limit_400_ms.one_write	OK	0x00000000	-	send=1 written=all last=1/0 after=less than 1 s receive=1/0 server got=all
+q1440.upload.end	INFO	-	-	starts=1
+q1440.upload.fast.limit_400_ms.one_write	OK	0x00000000	-	send=1 written=all last=1/0 after=less than 1 s receive=1/0 server got=all
+q1440.upload.end	INFO	-	-	starts=1
+q1440.upload.reads_16K_every_20_ms.limit_2000_ms.one_write	OK	0x00000000	-	send=1 written=all last=1/0 after=less than 1 s receive=1/0 server got=all
+q1440.upload.end	INFO	-	-	starts=1
+q1440.upload.stops_for_1500_ms.limit_2000_ms.one_write	OK	0x00000000	-	send=1 written=all last=1/0 after=less than 1 s receive=1/0 server got=all
+q1440.upload.end	INFO	-	-	starts=1
+q1440.upload.reads_16K_every_20_ms.limit_400_ms.writes_of_64K	OK	0x00000000	-	send=1 written=all last=1/0 after=more than 1 s receive=1/0 server got=all
+q1440.upload.end	INFO	-	-	starts=1
+q1440.upload.stops_for_1500_ms.limit_400_ms.writes_of_64K	OK	0x00000000	-	send=1 written=all last=1/0 after=more than 1 s receive=1/0 server got=all
+q1440.upload.end	INFO	-	-	starts=1

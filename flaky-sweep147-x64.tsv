@@ -1,0 +1,12 @@
+1	q1440.gone.window_of_a_thread_that_ends.child.ExitThread	OK	0	kept	(IsWindow right after the end) screen_before=FF0000 screen_afterwards=0000FF IsWindow_later=0 children_left=0 parent: update_region_at_once=1 WM_PAINT=1 WM_PARENTNOTIFY=0
+2	q1440.gone.window_of_a_thread_that_ends.child.ExitThread	OK	0	kept	(IsWindow right after the end) screen_before=FF0000 screen_afterwards=0000FF IsWindow_later=0 children_left=0 parent: update_region_at_once=1 WM_PAINT=1 WM_PARENTNOTIFY=0
+3	q1440.gone.window_of_a_thread_that_ends.child.ExitThread	OK	0	kept	(IsWindow right after the end) screen_before=FF0000 screen_afterwards=0000FF IsWindow_later=0 children_left=0 parent: update_region_at_once=0 WM_PAINT=1 WM_PARENTNOTIFY=0
+1	q1440.keys.toggle.VK_CONTROL	OK	1	kept	GetKeyState: start=0000 down=FF81/FF81 up=0001/0001 down=FF80/FF80 up=0000/0000 down=FF81/FF81 up=0001/0001 after_a_focus_change=0001
+2	q1440.keys.toggle.VK_CONTROL	OK	1	kept	GetKeyState: start=0001 down=FF80/FF80 up=0000/0000 down=FF81/FF81 up=0001/0001 down=FF80/FF80 up=0000/0000 after_a_focus_change=0000
+3	q1440.keys.toggle.VK_CONTROL	OK	1	kept	GetKeyState: start=0000 down=FF81/FF81 up=0001/0001 down=FF80/FF80 up=0000/0000 down=FF81/FF81 up=0001/0001 after_a_focus_change=0001
+1	q1440.keys.toggle.VK_MBUTTON	OK	1	kept	GetKeyState: start=0000 down=FF81 up=0001 down=FF80 up=0000 down=FF81 up=0001 after_a_focus_change=0001
+2	q1440.keys.toggle.VK_MBUTTON	OK	1	kept	GetKeyState: start=0001 down=FF80 up=0000 down=FF81 up=0001 down=FF80 up=0000 after_a_focus_change=0000
+3	q1440.keys.toggle.VK_MBUTTON	OK	1	kept	GetKeyState: start=0000 down=FF81 up=0001 down=FF80 up=0000 down=FF81 up=0001 after_a_focus_change=0001
+1	q1440.keys.toggle.VK_SHIFT	OK	1	kept	GetKeyState: start=0000 down=FF81/FF81 up=0001/0001 down=FF80/FF80 up=0000/0000 down=FF81/FF81 up=0001/0001 after_a_focus_change=0001
+2	q1440.keys.toggle.VK_SHIFT	OK	1	kept	GetKeyState: start=0001 down=FF80/FF80 up=0000/0000 down=FF81/FF81 up=0001/0001 down=FF80/FF80 up=0000/0000 after_a_focus_change=0000
+3	q1440.keys.toggle.VK_SHIFT	OK	1	kept	GetKeyState: start=0000 down=FF81/FF81 up=0001/0001 down=FF80/FF80 up=0000/0000 down=FF81/FF81 up=0001/0001 after_a_focus_change=0001

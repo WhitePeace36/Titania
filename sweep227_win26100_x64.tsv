@@ -1,0 +1,86 @@
+#oracle v2 suite=q1440msgs ptr=8 groups=3
+q1440.unread2.the_question.taken_in_order	OK	0	kept	focused=1 move=1 posts_taken=10000 move=1 down=1 up=1 wheel=1 post_10001=0/1816; order: 8000*10000 0200*1 0201*1 0202*1 020A*1 0113*1
+q1440.unread2.key_at_a_full_queue	OK	0	kept	focused=1 posts_taken=10000(then 1816); order: 8000*10000 0100*1 0101*1 0060*1 0113*1 focus_messages=0
+q1440.unread2.input_only.move_down_up_wheel_move	OK	0	kept	focused=1 order: 0200*1 0201*1 0202*1 020A*1 0200*1 0113*1
+q1440.unread2.input_only.move_down_up_wheel_move.30_ms_between	OK	0	kept	focused=1 order: 0200*1 0201*1 0202*1 020A*1 0200*1 0113*1
+q1440.unread2.input_only.wheel_move_wheel	OK	0	kept	focused=1 order: 020A*1 0200*1 0113*1
+q1440.unread2.end	INFO	-	-	starts=6
+q1440.timers.order.1_100ms,2_50ms,3_200ms.taken_after_450	OK	0	kept	2,1,3 then_after_the_wait_again:2,1,3
+q1440.timers.order.1,2,3_50ms.taken_after_200	OK	0	kept	3,2,1 then_after_the_wait_again:3,2,1
+q1440.timers.order.3,2,1_50ms.taken_after_200	OK	0	kept	1,2,3 then_after_the_wait_again:1,2,3
+q1440.timers.order.1_200ms,2_100ms.taken_after_250	OK	0	kept	2,1 then_after_the_wait_again:2,1
+q1440.timers.order.1_100ms,2_200ms.taken_after_250	OK	0	kept	1,2 then_after_the_wait_again:1,2
+q1440.timers.order.1,2_100ms.1_set_again_after_50.taken_after_250	OK	0	kept	2,1 then_after_the_wait_again:1,2
+q1440.timers.order.1,2,3_100ms.2_set_again_after_50.taken_after_250	OK	0	kept	3,1,2 then_after_the_wait_again:2,3,1
+q1440.timers.order.A1_100ms,B2_50ms.taken_after_250	OK	0	kept	B2,1 then_after_the_wait_again:B2,1
+q1440.timers.order.A1_50ms,B2_100ms.taken_after_250	OK	0	kept	1,B2 then_after_the_wait_again:1,B2
+q1440.timers.order.1_200ms_due,2_100ms_due_just_now.taken_after_310	OK	0	kept	1,2 then_after_the_wait_again:1
+q1440.timers.late.300_ms.first_asked_after_0	OK	5	kept	300 600 950 1250 1550 (in ms: 316 617 933 1250 1554)
+q1440.timers.late.300_ms.first_asked_after_400	OK	5	kept	400 600 950 1250 1550 (in ms: 401 622 939 1243 1556)
+q1440.timers.late.300_ms.first_asked_after_550	OK	5	kept	550 650 950 1250 1550 (in ms: 551 632 948 1253 1565)
+q1440.timers.late.300_ms.first_asked_after_650	OK	5	kept	650 950 1250 1550 1900 (in ms: 663 937 1249 1565 1881)
+q1440.timers.late.300_ms.first_asked_after_1000	OK	5	kept	1000 1250 1550 1850 2200 (in ms: 1006 1259 1574 1874 2191)
+q1440.timers.late.100_ms.first_asked_after_150	OK	5	kept	150 200 350 450 550 (in ms: 158 213 332 433 553)
+q1440.timers.late.100_ms.first_asked_after_950	OK	5	kept	950 1000 1100 1250 1350 (in ms: 959 997 1108 1229 1339)
+q1440.timers.end	INFO	-	-	starts=1
+q1440.zones2.as_it_is.MapUrlToZone.mapped	OK	0x00000000	-	zone=2 set=0 opening_the_key=0 create=00000000
+q1440.zones2.as_it_is.MapUrlToZone.not_mapped	OK	0x00000000	-	zone=3 set=0 opening_the_key=0 create=00000000
+q1440.zones2.as_it_is.MapUrlToZone.file	OK	0x00000000	-	zone=0 set=0 opening_the_key=0 create=00000000
+q1440.zones2.as_it_is.MapUrlToZone.file_UNC	OK	0x00000000	-	zone=1 set=0 opening_the_key=0 create=00000000
+q1440.zones2.as_it_is.GetSecurityId.mapped	OK	0x00000000	-	size=26 zone=2 set=0 opening_the_key=0 create=00000000
+q1440.zones2.as_it_is.GetSecurityId.not_mapped	OK	0x00000000	-	size=26 zone=3 set=0 opening_the_key=0 create=00000000
+q1440.zones2.as_it_is.GetSecurityId.file	OK	0x00000000	-	size=9 zone=0 set=0 opening_the_key=0 create=00000000
+q1440.zones2.as_it_is.GetSecurityId.file_UNC	OK	0x00000000	-	size=25 zone=1 set=0 opening_the_key=0 create=00000000
+q1440.zones2.as_it_is.ProcessUrlAction_1400.mapped	OK	0x00000000	-	policy=0 set=0 opening_the_key=0 create=00000000
+q1440.zones2.as_it_is.ProcessUrlAction_1400.not_mapped	OK	0x00000000	-	policy=0 set=0 opening_the_key=0 create=00000000
+q1440.zones2.as_it_is.ProcessUrlAction_1400.file	OK	0x00000000	-	policy=0 set=0 opening_the_key=0 create=00000000
+q1440.zones2.as_it_is.ProcessUrlAction_1400.file_UNC	OK	0x00000000	-	policy=0 set=0 opening_the_key=0 create=00000000
+q1440.zones2.Zones_missing.MapUrlToZone.mapped	OK	0x00000000	-	zone=2 made_again=yes set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_missing.MapUrlToZone.not_mapped	OK	0x00000000	-	zone=3 made_again=yes set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_missing.MapUrlToZone.file	OK	0x00000000	-	zone=0 made_again=yes set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_missing.MapUrlToZone.file_UNC	OK	0x00000000	-	zone=1 made_again=yes set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_missing.GetSecurityId.mapped	OK	0x00000000	-	size=26 zone=2 made_again=yes set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_missing.GetSecurityId.not_mapped	OK	0x00000000	-	size=26 zone=3 made_again=yes set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_missing.GetSecurityId.file	OK	0x00000000	-	size=9 zone=0 made_again=yes set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_missing.GetSecurityId.file_UNC	OK	0x00000000	-	size=25 zone=1 made_again=yes set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_missing.ProcessUrlAction_1400.mapped	OK	0x00000000	-	policy=0 made_again=yes set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_missing.ProcessUrlAction_1400.not_mapped	OK	0x00000000	-	policy=0 made_again=yes set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_missing.ProcessUrlAction_1400.file	OK	0x00000000	-	policy=0 made_again=yes set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_missing.ProcessUrlAction_1400.file_UNC	OK	0x00000000	-	policy=0 made_again=yes set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_closed_to_the_user.MapUrlToZone.mapped	OK	0x8000FFFF	-	zone=FFFFFFFF put_back=0 set=0 opening_the_key=5 create=00000000
+q1440.zones2.Zones_closed_to_the_user.MapUrlToZone.not_mapped	OK	0x8000FFFF	-	zone=FFFFFFFF put_back=0 set=0 opening_the_key=5 create=00000000
+q1440.zones2.Zones_closed_to_the_user.MapUrlToZone.file	OK	0x8000FFFF	-	zone=FFFFFFFF put_back=0 set=0 opening_the_key=5 create=00000000
+q1440.zones2.Zones_closed_to_the_user.MapUrlToZone.file_UNC	OK	0x8000FFFF	-	zone=FFFFFFFF put_back=0 set=0 opening_the_key=5 create=00000000
+q1440.zones2.Zones_closed_to_the_user.GetSecurityId.mapped	OK	0x8000FFFF	-	size=400 put_back=0 set=0 opening_the_key=5 create=00000000
+q1440.zones2.Zones_closed_to_the_user.GetSecurityId.not_mapped	OK	0x8000FFFF	-	size=400 put_back=0 set=0 opening_the_key=5 create=00000000
+q1440.zones2.Zones_closed_to_the_user.GetSecurityId.file	OK	0x8000FFFF	-	size=400 put_back=0 set=0 opening_the_key=5 create=00000000
+q1440.zones2.Zones_closed_to_the_user.GetSecurityId.file_UNC	OK	0x8000FFFF	-	size=400 put_back=0 set=0 opening_the_key=5 create=00000000
+q1440.zones2.Zones_closed_to_the_user.ProcessUrlAction_1400.mapped	OK	0x8000FFFF	-	policy=3 put_back=0 set=0 opening_the_key=5 create=00000000
+q1440.zones2.Zones_closed_to_the_user.ProcessUrlAction_1400.not_mapped	OK	0x8000FFFF	-	policy=3 put_back=0 set=0 opening_the_key=5 create=00000000
+q1440.zones2.Zones_closed_to_the_user.ProcessUrlAction_1400.file	OK	0x8000FFFF	-	policy=3 put_back=0 set=0 opening_the_key=5 create=00000000
+q1440.zones2.Zones_closed_to_the_user.ProcessUrlAction_1400.file_UNC	OK	0x8000FFFF	-	policy=3 put_back=0 set=0 opening_the_key=5 create=00000000
+q1440.zones2.Zones_is_a_link_to_itself.MapUrlToZone.mapped	OK	0x00000000	-	zone=2 set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_is_a_link_to_itself.MapUrlToZone.not_mapped	OK	0x00000000	-	zone=3 set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_is_a_link_to_itself.MapUrlToZone.file	OK	0x00000000	-	zone=0 set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_is_a_link_to_itself.MapUrlToZone.file_UNC	OK	0x00000000	-	zone=3 set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_is_a_link_to_itself.GetSecurityId.mapped	OK	0x00000000	-	size=26 zone=2 set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_is_a_link_to_itself.GetSecurityId.not_mapped	OK	0x00000000	-	size=26 zone=3 set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_is_a_link_to_itself.GetSecurityId.file	OK	0x00000000	-	size=9 zone=0 set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_is_a_link_to_itself.GetSecurityId.file_UNC	OK	0x00000000	-	size=25 zone=3 set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_is_a_link_to_itself.ProcessUrlAction_1400.mapped	OK	0x00000000	-	policy=0 set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_is_a_link_to_itself.ProcessUrlAction_1400.not_mapped	OK	0x00000001	-	policy=3 set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_is_a_link_to_itself.ProcessUrlAction_1400.file	OK	0x00000000	-	policy=0 set=0 opening_the_key=2 create=00000000
+q1440.zones2.Zones_is_a_link_to_itself.ProcessUrlAction_1400.file_UNC	OK	0x00000001	-	policy=3 set=0 opening_the_key=2 create=00000000
+q1440.zones2.ZoneMap_missing.MapUrlToZone.mapped	OK	0x00000000	-	zone=3 set=0 opening_the_key=2 create=00000000
+q1440.zones2.ZoneMap_missing.MapUrlToZone.not_mapped	OK	0x00000000	-	zone=3 set=0 opening_the_key=2 create=00000000
+q1440.zones2.ZoneMap_missing.MapUrlToZone.file	OK	0x00000000	-	zone=0 set=0 opening_the_key=2 create=00000000
+q1440.zones2.ZoneMap_missing.MapUrlToZone.file_UNC	OK	0x00000000	-	zone=1 set=0 opening_the_key=2 create=00000000
+q1440.zones2.ZoneMap_missing.GetSecurityId.mapped	OK	0x00000000	-	size=26 zone=3 set=0 opening_the_key=2 create=00000000
+q1440.zones2.ZoneMap_missing.GetSecurityId.not_mapped	OK	0x00000000	-	size=26 zone=3 set=0 opening_the_key=2 create=00000000
+q1440.zones2.ZoneMap_missing.GetSecurityId.file	OK	0x00000000	-	size=9 zone=0 set=0 opening_the_key=2 create=00000000
+q1440.zones2.ZoneMap_missing.GetSecurityId.file_UNC	OK	0x00000000	-	size=25 zone=1 set=0 opening_the_key=2 create=00000000
+q1440.zones2.ZoneMap_missing.ProcessUrlAction_1400.mapped	OK	0x00000000	-	policy=0 set=0 opening_the_key=2 create=00000000
+q1440.zones2.ZoneMap_missing.ProcessUrlAction_1400.not_mapped	OK	0x00000000	-	policy=0 set=0 opening_the_key=2 create=00000000
+q1440.zones2.ZoneMap_missing.ProcessUrlAction_1400.file	OK	0x00000000	-	policy=0 set=0 opening_the_key=2 create=00000000
+q1440.zones2.ZoneMap_missing.ProcessUrlAction_1400.file_UNC	OK	0x00000000	-	policy=0 set=0 opening_the_key=2 create=00000000
+q1440.zones2.end	INFO	-	-	starts=61

@@ -1,0 +1,170 @@
+#oracle v2 suite=s121 ptr=4 groups=13
+q1440.lc_io.S121-LC-01.path_trailing_dots_vs_verbatim	OK	1	0	strip=1 open_sloppy=1 verb_cr=1/0 distinct=1/1
+q1440.lc_io.S121-LC-02.path_sloppy_seps_vs_verbatim	OK	1	0	clamp=1 verb_sl=2 verb_dot=123 verb_dbl=123
+q1440.lc_io.S121-LC-03.path_trailing_backslash_file_vs_dir	OK	1	0	fa=0/267 cf=0/267 del=0/267 mv=0/267 ff=0/267 dir_fa=1 dir_ff=0/2
+q1440.lc_io.S121-LC-04.findfirst_dos_wildcards	OK	1	0	star_dot=4 q1=2 q2=3 trdot=1 gt=2 lt=0 dq=1
+q1440.lc_io.S121-LC-05.createfile_access0_bypass_exclusive	OK	1	0	fi=1/4 rd1=0/5 rd0=0/5
+q1440.lc_io.S121-LC-06.rw_zero_bytes_null_and_bad_ptr	OK	1	0	sr_null=1/0 sr_bad=1/0 sw_null=1/0 sw_bad=1/0 or_null=1/0 ow_null=1/0
+q1440.lc_io.S121-LC-07.sync_rw_null_nbytes_seh	OK	1	0	r4=1/0/00000000 r0=1/0/00000000 w4=1/0/00000000 w0=1/0/00000000
+q1440.lc_io.S121-LC-08.setfilepointer_eof_zfill_max_neg	OK	1	0	sz1=2 rd_eof=1/0 sz2=16 zfill=1 ffff=1/0 neg=1/131
+q1440.lc_io.S121-LC-09.lockfile_zero_past_eof_u64_sub	OK	1	0	z=1/1 adj=1 span=0/33 top=1 ovf=0/307 sub_unlk=0/158
+q1440.lc_io.S121-LC-10.copy_move_onto_self_and_case	OK	1	0	cpF=0/32 cpT=0/80 mv=1/0 mv0=1/0 mvCase=1/0/1/1
+q1440.lc_io.S121-LC-11.gettempfilename_prefix_unique_slash	OK	1	0	u1=5/1/0 u2=1/1 u3=171/1 fs=7/1 null_pre=1/0/00000000
+q1440.lc_io.S121-LC-12.ini_quotes_and_default_trailing_ws	OK	1	0	k1=1 k2=1 k3=1 k4=1 def_sp=5/1/1 def_tab=5/1
+q1440.lc_io.S121-LC-13.ini_sloppy_syntax_and_padded_args	OK	1	0	empty_sec=1 unclosed=1 inline_semi=1 cmt=1 no_eof_nl=1 pad_args=1
+q1440.lc_io.S121-LC-14.ini_null_enum_delete_flush	OK	1	0	sec_n=10 sec_sm=3 miss_knull=3/1 delk=1/1 dels=1/1 flush=0/2
+q1440.lc_io.S121-LC-15.ini_relative_routing_and_int_parsing	OK	1	0	bare_miss=1 rel_hit=1 p=42 m=-7 h=16 o=10 t=12 b=0 e=999
+q1440.lc_io.S121-LC-16.createfile_sloppy_flags_disp	OK	1	0	trunc_ro=0/87 ca_hid_norm=0/5 ca_hid_hid=1/183 dir_acc0=1/0
+q1440.lc_io.S121-LC-17.setfileattributes_zero_ro_dir_rmdir	OK	1	0	attr0=1/80 del_ro=0/5 dir_norm=1/10 rmdir_bs=1/0
+q1440.lc_io.S121-LC-18.short_long_pathname_inplace	OK	1	0	short_ip=1 short_sm=1 long_ip=1/0 miss=0/2
+q1440.lc_io.end	INFO	-	-	starts=1
+q1440.lc_reg.S121-LC-19.reg_nonnul_and_odd_reg_sz	OK	1	0	v1_q=0/4 v1_g=0/6 v2_q=0/6 v3_set=0 v3_q=0/5 v3_g=0/6
+q1440.lc_reg.S121-LC-20.reg_open_sloppy_subkeys	OK	1	0	rk_e=0/1 ex_e=0/0 ex_n=0/0 trail=0 lead=161 dbl=0
+q1440.lc_reg.S121-LC-21.reg_create_sam0_and_volatile	OK	1	0	sam0_new=0/1 sam0_ex=5/0 vol=0/1 nv_in_vol=1021/99
+q1440.lc_reg.S121-LC-22.reg_enum_more_data_mutation	OK	1	0	ek=234/3 ev_nsm=234/3/4/4 ev_dsm=234/7/4/4
+q1440.lc_reg.S121-LC-23.wctomb_utf8_forbidden_args_and_flags	OK	1	0	used=1/0 def=1/0 nobf=1/0 comp=1/0 sur0=3 sur_err=0/1113
+q1440.lc_reg.S121-LC-24.mbtowc_utf8_flags_inv_and_neg	OK	1	0	pre=1/0 inv0=1/FFFD invE=0/1113 neg2=3 z=0/87 tacp=2
+q1440.lc_reg.S121-LC-25.mb_wc_overlapping_buffers	OK	1	0	mb_q=4 mb_eq=0/87 mb_part=4/0 wc_eq=0/87 wc_part=4/0
+q1440.lc_reg.S121-LC-26.formatmessage_weird_combos	OK	1	0	al0=5/1 al100=2/1 nullva=0/87/00000000 empty=0/235 sz0=0/122
+q1440.lc_reg.S121-LC-27.lstrcpyn_lstrcpy_lstrlen_leniency	OK	1	0	n0=1/1 nm=0 n1=1/1 nnull=1/0 lnull=0 ov=CDEF
+q1440.lc_reg.S121-LC-28.comparestring_ordinal_lcmap_edge	OK	1	0	emb=1/2 ord=1/1 neg2=2/0/87 lcm_ip=3/1 lcm_sk=0/87
+q1440.lc_reg.S121-LC-29.expandenv_inplace_pct_and_exact_a	OK	1	0	ip=22/0 pct2=18/%0123456789ABCDEF eu=8/1 a_q=5 a_ex=4/1 a_m1=5
+q1440.lc_reg.S121-LC-30.env_empty_drive_hidden_and_smallbuf	OK	1	0	emp=0/kept del=0/203 drv=1/6/1 bad=1/0/0/87 sm_w=7/0 sm_a=7/90
+q1440.lc_reg.S121-LC-31.charupper_charlower_int_coercion	OK	1	0	w_a=65 w_u=00C9 w_z=122 w_0=0 a_m=77
+q1440.lc_reg.S121-LC-32.getdateformat_gettimeformat_dow99	OK	1	0	dow99=15/1 szq=11 badm=0/87 tm=9/1
+q1440.lc_reg.end	INFO	-	-	starts=1
+q1440.lc_core.S121-LC-33.heap_zero_and_null_leniency	CRASH:C0000005	-	-	-
+q1440.lc_core.S121-LC-34.global_local_alloc_zero_and_discard	OK	1	0	gf=1/1/1/1 lf=1/0/1/0/158 lm=1/4000/0/1/157 gm=1/4000/0/1/157 fnull=1/1
+q1440.lc_core.S121-LC-35.virtualalloc_recommit_unalign_sz0	OK	1	0	sz0=1/87 unalign=1 recommit=1/1
+q1440.lc_core.S121-LC-36.virtualprotect_free_query_edges	OK	1	0	vp=1/4 vp0=0/87 vq=1/1/2 dc=1/2000 rel_sz=0/87 rel_off=0/487 rel_ok=1
+q1440.lc_core.S121-LC-37.wfmo_dup_handles_and_bad_counts	OK	1	0	dup_any=0/258 dup_all=1/87 n0=1/87 n65=1/87
+q1440.lc_core.S121-LC-38.sync_empty_name_is_unnamed	OK	1	0	ev=1/1/0/1 mtx=0 sem=0 open_emp=1/6
+q1440.lc_core.S121-LC-39.release_sem_mutex_sloppy_args	OK	1	0	null_prev=1 ovf=0/298/1 z=0/87 neg=0/87 unown=0/288
+q1440.lc_core.S121-LC-40.cs_spincount_highbyte_zero_and_rec	OK	1	0	s0=20007D0 shi=20007D0 sall=FFFFFF set=FFFFFF/123 try_rec=1/3 ex_hi=0/87
+q1440.lc_core.S121-LC-41.loader_trailing_dot_space_fwdslash	OK	1	0	gmh=1/0/126/1/0/0/126/1/0 ll=0/126/1/0/1/0/1/0
+q1440.lc_core.S121-LC-42.getprocaddress_weird_names_ordinals_seh	OK	1	0	ord1=1 hash=0/127 null=0/87 emp=0/127 maxo=0/182 hi=0/0/C0000005
+q1440.lc_core.S121-LC-43.getmodulefilename_trunc_and_zero	OK	1	0	z=0/126 s1=1/1/1/122 s5=5/1/122 sh=1/122 ok=1/0
+q1440.lc_core.S121-LC-44.duplicatehandle_close_src_and_acc0	OK	1	0	close_null=1/0/1/6 acc0=1/0/0/5
+q1440.lc_core.S121-LC-45.createthread_stack1_stillactive_suspend	OK	1	0	stack1=1/1 susp=0/0/1/2/1
+q1440.lc_core.S121-LC-46.heapcreate_gt_destroy_proc_tls_bad	OK	1	0	hc_gt=1/0 hd_proc=0/6/1 tls_bad=1/87/0/87
+q1440.lc_core.end	INFO	-	-	starts=2
+q1440.lc_net.S121-LC-47.getsockname_pre_bind_and_double_bind	OK	1	0	tcp_pre=-1/10022 udp_pre=-1/10022 bound=1/1 dbl_bind=-1/10022
+q1440.lc_net.S121-LC-48.send_recv_zero_and_neg_len	OK	1	0	s0=0/0 sb=0 s_neg=-1/10014 r0=0/0 r_neg=-1/10014 st_neg=-1/10014 rf_neg=-1/10014
+q1440.lc_net.S121-LC-49.setsockopt_sloppy_optlen_and_udp_linger	OK	1	0	tv8=0/250 tv2=-1/10014 neg=0/0 b1=0 b0=0 udp_lg=-1/10042
+q1440.lc_net.S121-LC-50.ioctlsocket_fionread_states_and_udp0	OK	1	0	tcp_un=0/0 tcp_lis=0/0 udp_un=0/0 udp_z=0/1 closed=-1/10038
+q1440.lc_net.S121-LC-51.inet_addr_legacy_parsing_seh	OK	1	0	p1=1 p2=1 p3=1 hx=1 oc=1 sp=1 tr=1 ld=1 em=1 null=1/10014/00000000
+q1440.lc_net.S121-LC-52.namedpipe_buf0_peek_allnull_waitmiss	TIMEOUT	-	-	-
+q1440.lc_net.end	TIMEOUT	-	-	the group's time is over
+q1440.lu_u32.S121-LU-01.u32_create_cw_usedefault_neg_dims	OK	1	0	pop_cs=0/0 pop_rc=0x0 ch_cs=0/0 ch_rc=0x0 neg_rc=0x0 mix_cs=1/1 mix_rc=200x39
+q1440.lu_u32.S121-LU-02.u32_create_null_hinst_title_atom	OK	1	0	ok1=1 hi_exe=0 hi_null=1 tlen=0 ok2=1 cls_eq=1
+q1440.lu_u32.S121-LU-03.u32_windowtext_edge_counts	OK	1	0	r0=0/kept/88 r1=0/kept/0 rn=5/kept/72 rnull=0/kept st=1 len=0
+q1440.lu_u32.S121-LU-04.u32_getclassname_trunc_aw_parity	CRASH:C0000005	-	-	-
+q1440.lu_u32.S121-LU-05.u32_swp_contradictory_and_child_topmost	OK	1	0	both_hid=1 both_vis=0 nosz_kept=100x100 chtop=1/0/20x20/0
+q1440.lu_u32.S121-LU-06.u32_prop_atom_hash_and_case	OK	1	0	hash=111 atom=111 ci=222 via_a=222 rm_a=222/1 null=0 emp=0
+q1440.lu_u32.S121-LU-07.u32_winlong_desktop_and_bad_index	OK	1	0	ud0=0/kept bad=0/1413 oob=0/1413 desk_set=0/5 desk_st_nz=1
+q1440.lu_u32.S121-LU-08.u32_null_hwnd_callwndproc_ancestor	OK	1	0	cw=0/kept null=0/0/0/1400 pop=1/1/1/1 ov_gp=0 ov_ro=self
+q1440.lu_u32.S121-LU-09.u32_timer_zero_id_elapse_kill	OK	1	0	ret0=1 got=1 wp=0 k1=0 k0=1 kmiss=0/kept null_id_nz=1 kn=1
+q1440.lu_u32.S121-LU-10.u32_msg_broadcast_and_post_null	OK	1	0	breg=1/1 busr=1/0 pnull=1/1
+q1440.lu_u32.S121-LU-11.u32_peek_inverted_and_timer_cb	OK	1	0	inv=0 zmax=1 cb_ran=0 cb_args=0 dr=0
+q1440.lu_u32.S121-LU-12.u32_edit_em_setsel_weird_ranges	OK	1	0	all=1/0..10 rev=1/2..5 desel=1/5..5 neg=1/10..10
+q1440.lu_u32.S121-LU-13.u32_listbox_combo_null_cursel	CRASH:C0000005	-	-	-
+q1440.lu_u32.S121-LU-14.u32_button_bm_setcheck_clamp	OK	1	0	push=0 chk2=1 chk99=1 st3=2
+q1440.lu_u32.S121-LU-15.u32_getdlgitemint_leniency	OK	1	0	sp=1/42 ps=0/0 pu=0/0 tr=0/42 junk=0/42 negu=0/0 i32=0/1 ov=0/0 miss=1421
+q1440.lu_u32.S121-LU-16.u32_scroll_inverted_page_badcb	OK	1	0	inv=100/100..100/1/100 bigpg=0/0..10/11/0 badcb=0
+q1440.lu_u32.S121-LU-17.u32_clip_open_null_and_set_no_empty	OK	1	0	o1=1 e1=1 own1=1 same=1 diff=0/5 s1=1 s2=1 kept_txt=1
+q1440.lu_u32.S121-LU-18.u32_clip_register_format_case_ws	CRASH:C0000005	-	-	-
+q1440.lu_u32.S121-LU-19.u32_rect_union_intersect_alias_ptin	OK	1	0	u1=1/10,20,30,40 u2=0/0,0,0,0 u3=1/10,20,30,40 ia=1/10,10,20,20 pt=1/0/0 off=0 inf=0
+q1440.lu_u32.S121-LU-20.u32_defwndproc_settext_null_trunc	OK	1	0	r4=3/ABC r1=0/0 r0=0/90 setnull=1/0/00000000
+q1440.lu_u32.end	INFO	-	-	starts=4
+q1440.lu_gdi.S121-LU-21.gdi_font_height_sign_and_empty_face	OK	1	0	fneg=1/1 fpos=1/1 fz=1/1 ext0=1/1/0 exta_null=1/1/0
+q1440.lu_gdi.S121-LU-22.gdi_drawtext_null_empty_calcrect	OK	1	0	nl=0 nl0=0 emp=1/0/0 z=1/0 neg5=0/0
+q1440.lu_gdi.S121-LU-23.gdi_dibsection_topdown_null_bits	OK	1	0	hb=1 go=1 bm=8x16 bih_h=16 bits=1 szimg=512
+q1440.lu_gdi.S121-LU-24.gdi_compatbmp_zero_and_neg_dims	OK	1	0	b00=1 eq_def=1 eq01=1 eq10=1 dim=1x1x1 neg=0/kept nul=0
+q1440.lu_gdi.S121-LU-25.gdi_brush_high_byte_colorref	OK	1	0	lb1=0xFF112233 lb2=0x02112233 px=0x00000000
+q1440.lu_gdi.S121-LU-26.gdi_rgn_inverted_and_combine_alias	OK	1	0	inv=2/10,5,20,30 deg=1 or=3/10,5,25,30 self_xor=1 clip_rst=2/0,0,16,16
+q1440.lu_gdi.S121-LU-27.gdi_blt_neg_dims_and_stretch_flip	OK	1	0	flip=1/1 bneg_src=1/0 bneg_w=1/0x6
+q1440.lu_gdi.S121-LU-28.gdi_getobject_null_buf_short_size	OK	1	0	sz=1/1/1/1 short_br=12/1 short_pn=0 short_bm=0 short_fn=4
+q1440.lu_gdi.S121-LU-29.gdip_scan0_stride_zero_neg_small_clone	OK	1	0	null0=0 null3=0 nz0=2 neg=0/FF112233/FF112233 sm=0
+q1440.lu_gdi.S121-LU-30.gdip_image_graphics_edge_cases	OK	1	0	w1=2 w2=2 cl=2 gn=2 clr=0/801F3F5F fneg=0
+q1440.lu_gdi.S121-LU-31.gdi_createpen_neg_width_bad_style	OK	1	0	neg=0/5 badst=0/0 null_stk=1
+q1440.lu_gdi.S121-LU-32.wic_bitmap_lock_and_null_rect	OK	1	0	st=80070057 sz=88982F8C ok=00000000 lk=00000000/4x4 cp=00000000/1
+q1440.lu_gdi.end	INFO	-	-	starts=1
+q1440.lu_com.S121-LU-33.oleaut_vct_empty_and_null_matrix	OK	1	0	eb=00000000/1/0 ei=00000000/0 ebo=00000000/0 er=00000000/0 en=00000000 nb=80020005 ni=80020005 nbo=80020005 ne=80020005 nn=00000000
+q1440.lu_com.S121-LU-34.oleaut_vct_bstr_weird_strings	OK	1	0	tb=0/-1 fb=0/0 ht=0/-1 htlo=80020005 sp42=0/42 c0x=80020005 par=0/-5 m0=0/0 emp_i=80020005 emp_b=80020005
+q1440.lu_com.S121-LU-35.oleaut_vct_noncanon_bool_bankers	OK	1	0	b1=1/1/1/True bm1=-1 rnd=2/4/-2/-4
+q1440.lu_com.S121-LU-36.oleaut_vct_byref_chains_and_null	OK	1	0	n_cp=00000000 n_cl=00000000 n_ci=80004005 n_ct=80020005 ch1=00000000/42/00000000 ch2=80070057
+q1440.lu_com.S121-LU-37.oleaut_bstr_realloclen_null_and_cmp	OK	1	0	al10=1/10/1 sh5=1/1 gr500=1/500/1 sl=1/1 cmp=1/1
+q1440.lu_com.S121-LU-38.oleaut_safearray_zero_null_neg_lbound	OK	1	0	sa0=1/0/-1/00000000 neg=1/-3/00000000/00000000/123 nul=0/0
+q1440.lu_com.S121-LU-39.oleaut_safearray_redim_shrink_grow	OK	1	0	sh=00000000/1/20 gr=00000000/-3..2/10,20,0,0 gr0=00000000/0
+q1440.lu_com.S121-LU-40.ole32_coinit_mismatch_extra_uninit	OK	1	0	h1=00000000 h2=00000001 h3=80010106 a1=00000000 a2=800401F0 ex=kept
+q1440.lu_com.S121-LU-41.ole32_cocreateguid_stringfromguid2	OK	1	0	cgn=80070057/00000000 cg=00000000/1 s38=0/90 s39=39/1 s0=0 sn=0/0
+q1440.lu_com.S121-LU-42.ole32_istream_null_pcb_self_copy	OK	1	0	hg=00000000/00000000/00000000/1/00000000/5 self=00000000/3/3/6 ms=00000000/00000000/00000000/1/00000000/5 self=00000000/3/3/6
+q1440.lu_com.S121-LU-43.ole32_istream_eof_seek_read_bof	OK	1	0	hg={eof=00000000/0 past=00000000/103/3/00000000/0 bof=80030019/2} ms={eof=00000001/0 past=00000000/103/3/00000001/0 bof=80030001/2}
+q1440.lu_com.S121-LU-44.oleaut_varcmp_and_varbstrcat_null	OK	1	0	ei=1 ni=3 bn=1 ir=1 cat1=00000000/1 cat0=00000000/1/0
+q1440.lu_com.S121-LU-45.ole32_coinit_reserved_and_flags	OK	1	0	r1=80070057 r2=80070057 hi=80070057 fl=00000000
+q1440.lu_com.end	INFO	-	-	starts=1
+q1440.lu_shl.S121-LU-46.shlwapi_path_find_name_ext_weird	OK	1	0	fn_nl=NULL fn_sl=file fn_dr=foo.txt fn_tr=dir\ ext_nl=NULL ext_sl=.v1/file ext_dr=.txt ext_dd=.b ext_sp=<END> ext_ext=.txt
+q1440.lu_shl.S121-LU-47.shlwapi_path_remove_combine_append	OK	1	0	rm_e=0 rm_r=0/C:\ rm_dr=1/C: rm_fs=1/ rm_ext=1/\\?\C:\a cb_na=1/a cb_dn=1/C:\d cb_nn=0 cb_abs=1/C:\abs cb_fs=1/C:\d\a/b ap1=1/C:\d\sub ap2=1/\\srv\sh
+q1440.lu_shl.S121-LU-48.shlwapi_strtointex_and_strstr	OK	1	0	h0=1/0 h1=1/16 nh1=1/16 sp=1/42 badx=0/0 nl=0/0 ov=1/1215752191 ss=N ssi=N ssn=N sse=N
+q1440.lu_shl.S121-LU-49.shlwapi_url_canon_combine_frompath	OK	1	0	emp=00000000/0 can=00000000/http://example.com/ab/d sp=00000000/http://a.com/x%20y cbq=80004003/17 cb=00000000/http://a.com/p/x fp1=00000000/file:///C:/a%20b/c.txt fp2=00000001
+q1440.lu_shl.S121-LU-50.propsys_propvariant_clear_null_badvt	OK	1	0	nl=00000000 i4=00000000/1 ws0=00000000 ws1=00000000 bad=80030057/1 fa=00000000
+q1440.lu_shl.S121-LU-51.propsys_propvariant_to_int32_bool	OK	1	0	emp=00000000/0 r25=00000000/2 r35=00000000/4 sp42=80028CA0/0 hex=00000000/16 bt=00000000/-1 v1=00000000/99 v2=80028CA0 b1=00000000/0 bi=00000000/1 bs=00000000/1
+q1440.lu_shl.S121-LU-52.dwrite_textformat_layout_empty_fltmax	OK	1	0	ef=00000000 nl=80070057 l0=80070057 le=00000000/1/1/1 fm=00000000 ng=80070057
+q1440.lu_shl.S121-LU-53.d2d1_factory_geom_inverted_empty	OK	1	0	inv=00000000/2,5,10,20 rr=00000000/1 emp=00000000/1
+q1440.lu_shl.S121-LU-54.shlwapi_path_addext_unquote_pretty	OK	1	0	ext_nl=1/C:\foo.exe ext_em=1/C:\foo ext_has=0 uq1=1/a uq2=0 uq3=1/ pr1=1/Hello pr2=0
+q1440.lu_shl.S121-LU-55.comctl_edit_limittext_zero_replacesel	CRASH:C0000005	-	-	-
+q1440.lu_shl.S121-LU-56.u32_global_atom_int_vs_str_edges	OK	1	0	i1234=1234/5/#1234/0 a0=0/87 abig=0/87 ahex_hi=1 ci=1
+q1440.lu_shl.S121-LU-57.oleaut_variantinit_nonnull_bytes	OK	1	0	vt=0 rest_aa=0 rest_zero=1
+q1440.lu_shl.end	INFO	-	-	starts=2
+q1440.oss_io.S121-OSS-01.nt_queryinfofile_core_classes	OK	1	0	s5=00000000/5 s6=00000000/1 s14=00000000/5 s9=C0000004/80000005/12/00000000/1 s18=C0000004/80000005/00000000
+q1440.oss_io.S121-OSS-02.nt_pipe_local_info_anon_vs_named	OK	1	0	ar=00000000/3/1/1/1/5/4096 aw=00000000/3/0/4091 afn=00000000/0 np=00000000/3/1/5
+q1440.oss_io.S121-OSS-03.nt_file_disposition_ex_posix	OK	1	0	bad=C00000BB pos=00000000 attr=1/2 recreate=1/0
+q1440.oss_io.S121-OSS-04.nt_file_rename_ex_posix_over_open	OK	1	0	r10=C0000022 r65=00000000 old_ok=1 new_ok=1
+q1440.oss_io.S121-OSS-05.gqcsex_batch70_zero_to_apc	OK	1	0	z=0/87/99 to=0/258/0 apc=0/192/1 batch70=1/70
+q1440.oss_io.S121-OSS-06.setfilecompletionnotificationmodes	TIMEOUT	-	-	-
+q1440.oss_io.end	TIMEOUT	-	-	the group's time is over
+q1440.oss_rt.S121-OSS-12.waitonaddress_sizes_errors_wake	CRASH:C0000005	-	-	-
+q1440.oss_rt.S121-OSS-13.virtualalloc_split_reset_decommit	OK	1	0	q=2000/4096,1000/4096/1,2000/122880 rst=1 badp=1/87 undo=1 decomm=2000/126976 relsz=0/87 relnb=0/487 ok=1
+q1440.oss_rt.S121-OSS-14.veh_seh_vch_ordering	OK	1	0	seh=HTSX cont=HTC rm=1/0/0
+q1440.oss_rt.S121-OSS-15.precise_filetime_and_interrupt_time	OK	1	0	mono=1 near=1 u_null=0/87 u_ok=1/kept ip_ok=1/1
+q1440.oss_rt.S121-OSS-16.highres_waitable_timer_limits	OK	1	0	bad=1/87 named=0/87 apc=0/87 res=0/87 arm=1/0 cancel=1/0
+q1440.oss_rt.S121-OSS-17.srwlock_condvar_contention_and_shared	OK	1	0	try=1/0/0/0 bad=0/87 t0e=0/1460/1 t0s=0/1460/1 wake=1/0
+q1440.oss_rt.S121-OSS-18.nt_alertthread_testalert_apc	OK	1	0	clean=00000000 apc=00000000/1 alert=00000101/00000000 wait=00000101/00000000
+q1440.oss_rt.S121-OSS-19.rtlgetversion_and_verifyversioninfo	CRASH:C0000005	-	-	-
+q1440.oss_rt.S121-OSS-20.initonce_check_fail_rollback_align	OK	1	0	chk0=0/31 c0=0/31 aln=0/87 roll=1/1/1 done=1/1/0/1
+q1440.oss_rt.end	INFO	-	-	starts=3
+q1440.oss_fs.S121-OSS-21.sqlite_lockfileex_protocol	OK	1	0	sh=1/1 conf=0/33 split=0/158 u=1/1 dup=0/158 stack=1/1/0/0
+q1440.oss_fs.S121-OSS-22.flushfilebuffers_matrix	OK	1	0	fw=1 fr=0/5 dr=0/5 dw=1/0 pipe=1/0
+q1440.oss_fs.S121-OSS-23.delete_on_close_share_delete_lifecycle	OK	1	0	h2=1 both=1 mid_open=0/5 mid_attr=0/5 end=1/2
+q1440.oss_fs.S121-OSS-24.getfinalpathnamebyhandle_w_and_a	OK	1	0	pfx=1/1/1/1/1 bad=0/87 smw=1/8/1 sma=0/0/1
+q1440.oss_fs.S121-OSS-25.getfullpathname_strip_verb_filepart_dots	OK	1	0	strip=C:\s121\foo/1 verb=\\?\C:\s121\foo trail=C:\s121\b\/1 slash=C:\s121\bar/1 dots=C:\s121\
+q1440.oss_fs.S121-OSS-26.volume_diskfreespace_mountpoint_errors	OK	1	0	dfs=1/0/267 dfsx=1/0/267 vol=1/1/0/0/123/0/144 vpn=C:\ vm=1/234
+q1440.oss_fs.S121-OSS-27.createprocess_unquoted_space_lead_conflict	OK	1	0	space_noext=1/7 lead=0/87 conflict=0/87
+q1440.oss_fs.S121-OSS-28.stdhandle_invalid_ids_and_getfiletype	OK	1	0	gbad=1/6/1/6 sbad=0/6 rt=1/1 ft=1/3/0/6/0/6/0/6
+q1440.oss_fs.S121-OSS-29.dir_junction_reparse_point	OK	1	0	set=1 attr=1 find_tag=A0000003 trav=1 get_tag=A0000003 rm=1/1
+q1440.oss_fs.S121-OSS-30.comparestringordinal_casefold_edges	OK	1	0	asc=2/kept lat=2 ss=3 tr=3 nul=1 z=2 null=0/87
+q1440.oss_fs.end	INFO	-	-	starts=1
+q1440.oss_ui.S121-OSS-31.adjustwindowrectex_and_fordpi	OK	1	0	pop=1 ov=8/31/8/8 scr_eq=1 menu=20 ce=2/2 d96=8/31 d192=13/58 d0=0/87 dn=1/87
+q1440.oss_ui.S121-OSS-32.clipcursor_roundtrip_inv_restore	OK	1	0	init_ok=1 set=1/1 inv=1/kept rst=1/1
+q1440.oss_ui.S121-OSS-33.spi_workarea_ncm504_500_wheel	OK	1	0	wa=1 ncm504=1/1/1 ncm500=1 ncm16=0/kept wl=1/1 ht=1/1 df=1
+q1440.oss_ui.S121-OSS-34.mapvirtualkeyex_us_layout_vsc_ex	OK	1	0	sh=2A/36/10/A1 ext=26/48/E01D/E11D ch=41/D/0/87
+q1440.oss_ui.S121-OSS-35.tounicodeex_deadkey_keep_flag4	OK	1	0	keep=-1/005E/1/0061 comp=-1/1/00E2 z=0/87 up=0
+q1440.oss_ui.S121-OSS-36.rawinput_register_query_remove	OK	1	0	rmbad=0/87 skbad=0/87 reg=1 q=0/1/1/1 rm=1/0
+q1440.oss_ui.S121-OSS-37.changewindowmessagefilterex_extstatus	OK	1	0	allow=1/0,1/1 dis=1/0,1/2 rst=0/99 bad=0/87,0/87,0/1400
+q1440.oss_ui.S121-OSS-38.msgwaitformultipleobjectsex_0handles	OK	1	0	emp=258 new=0 seen=258 avail=0 apc=192/1 n64=1/87
+q1440.oss_ui.S121-OSS-39.sendnotify_callback_reply_insendmsgex	OK	1	0	sm=42/1/1/9 sn=2/1/2 cb=4/1/77 same=0/1
+q1440.oss_ui.S121-OSS-40.subclass_aw_thunk_iswindowunicode	OK	1	0	uni=1/0/1 thunk=1 sub_a=1 orig_w=1
+q1440.oss_ui.S121-OSS-41.enumchild_enumthread_early_stop_empty	OK	1	0	ch0=0/0/kept chall=1/2 chstop=0/1 chbad=0/1400 thstop=0/1 themp=1/0 thbad=1
+q1440.oss_ui.S121-OSS-42.trackmouseevent_query_hover_cancel_leave	OK	1	0	bad=0/87 q0=1/0/1 reg=1/0/0 can=0 out_leave=1
+q1440.oss_ui.S121-OSS-43.imm_context_associate_destroy_default	OK	1	0	def=1/0/1 des_def=0 dis=1/1 rst=1/1 custom=1/1 bad=1/1400
+q1440.oss_ui.S121-OSS-44.cowaitformultiple_objects_sta_flags	OK	1	0	h0=80010120/0 to=80010115/1 badf=80070057 def=80004005/0 pump=80004005/0 cwm=80004005
+q1440.oss_ui.S121-OSS-45.actctx_early_force_invalid_cookie_seh	OK	1	0	bad=1/87 cur=1 early=C015000F force=C015000F/0 unk=C000000D z=1
+q1440.oss_ui.S121-OSS-46.nls_lcid_localename_resolve_infoex	OK	1	0	lcid=7F/409/9/C04/7C04/1000 l2n=en-US/en res=sr-Latn-RS info=2/409
+q1440.oss_ui.end	INFO	-	-	starts=1
+q1440.oss_net.S121-OSS-47.certstore_root_memory_check_flag	OK	1	0	emp=1/80070057 root=1/1/1 mem_chk=0/8009200F
+q1440.oss_net.S121-OSS-48.dpapi_empty_and_wrong_entropy	OK	1	0	null=0/87 emp=1/1/0/1 wrong_ent=0/0000000D no_ent=0/0000000D
+q1440.oss_net.S121-OSS-49.winhttp_proxy_config_and_errors	OK	1	0	ien=0/87 ie=1/0 def=1 f0=0/87 invurl=0/12006 scheme=0/2147549183 hnull=0/6
+q1440.oss_net.S121-OSS-50.getaddrinfo_flags_services_v4mapped	OK	1	0	num=0/11001 cn=0/1 pas=0/1/1 svc=0/80/0/0 nn=11001 v4m=0/1
+q1440.oss_net.S121-OSS-51.getnameinfo_service_smallbuf_errors	OK	1	0	ok=0/0/1/1 sm=122 sl=10014 af=10047 nn=0
+q1440.oss_net.S121-OSS-52.reopenfile_and_getfileinfobyhandleex	OK	1	0	ro=1/1 attr=1/87 dir=1/5 fn10=0/234/1 fn4=0/24 id=1/1
+q1440.oss_net.end	INFO	-	-	starts=1

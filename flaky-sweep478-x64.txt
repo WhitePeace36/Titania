@@ -1,0 +1,10 @@
+q1440.kinds.key.default
+q1440.kinds.key.empty_DACL
+q1440.kinds.key.Everyone_and_ALL_PACKAGES.label_low
+q1440.kinds.key.Everyone_and_package.label_high_NRNWNX
+q1440.kinds.key.Everyone_and_package.label_low
+q1440.kinds.key.Everyone_and_package.label_medium
+q1440.kinds.key.Everyone_package_refused
+q1440.kinds.key.Everyone.label_low
+q1440.kinds.key.no_DACL
+q1440.kinds.key.no_DACL.label_low

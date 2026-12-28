@@ -1,0 +1,6 @@
+q1440.plug.attach.order_of_the_windows
+q1440.plug.attach.reg_all
+q1440.plug.attach.reg_disk
+q1440.plug.attach.reg_volume
+q1440.plug.detach.order_of_the_windows
+q1440.plug.detach.reg_volume

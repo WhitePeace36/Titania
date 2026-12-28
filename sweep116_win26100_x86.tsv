@@ -1,0 +1,707 @@
+#oracle v2 suite=q1440file ptr=4 groups=8
+q1440.file_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.file_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.file_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.file_env.end	INFO	-	-	starts=1
+q1440.mapped.same_process.rw.section_and_view.SetEndOfFile.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_and_view.SetEndOfFile.zero	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_and_view.SetEndOfFile.same_page	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_and_view.SetEndOfFile.larger	OK	1	kept	size=larger
+q1440.mapped.same_process.rw.section_and_view.FileEndOfFileInfo.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_and_view.FileAllocationInfo.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_and_view.FileAllocationInfo.zero	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_and_view.CREATE_ALWAYS	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_and_view.TRUNCATE_EXISTING	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_and_view.NtCreateFile.OVERWRITE	OK	0xC0000243	-	size=same
+q1440.mapped.same_process.rw.section_and_view.NtCreateFile.SUPERSEDE	OK	0xC0000243	-	size=same
+q1440.mapped.same_process.rw.section_and_view.DeleteFile	OK	1	kept	size=gone
+q1440.mapped.same_process.rw.section_and_view.MoveFileEx.replace_it	OK	1	kept	size=other
+q1440.mapped.same_process.rw.section_and_view.open_for_writing	OK	1	0	size=same
+q1440.mapped.same_process.rw.section_and_view.WriteFile.inside	OK	1	kept	size=same
+q1440.mapped.same_process.rw.section_only.SetEndOfFile.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_only.SetEndOfFile.zero	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_only.SetEndOfFile.same_page	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_only.SetEndOfFile.larger	OK	1	kept	size=larger
+q1440.mapped.same_process.rw.section_only.FileEndOfFileInfo.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_only.FileAllocationInfo.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_only.FileAllocationInfo.zero	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_only.CREATE_ALWAYS	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_only.TRUNCATE_EXISTING	OK	0	1224	size=same
+q1440.mapped.same_process.rw.section_only.NtCreateFile.OVERWRITE	OK	0xC0000243	-	size=same
+q1440.mapped.same_process.rw.section_only.NtCreateFile.SUPERSEDE	OK	0xC0000243	-	size=same
+q1440.mapped.same_process.rw.section_only.DeleteFile	OK	1	kept	size=gone
+q1440.mapped.same_process.rw.section_only.MoveFileEx.replace_it	OK	1	kept	size=other
+q1440.mapped.same_process.rw.section_only.open_for_writing	OK	1	0	size=same
+q1440.mapped.same_process.rw.section_only.WriteFile.inside	OK	1	kept	size=same
+q1440.mapped.same_process.rw.view_only.SetEndOfFile.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.rw.view_only.SetEndOfFile.zero	OK	0	1224	size=same
+q1440.mapped.same_process.rw.view_only.SetEndOfFile.same_page	OK	0	1224	size=same
+q1440.mapped.same_process.rw.view_only.SetEndOfFile.larger	OK	1	kept	size=larger
+q1440.mapped.same_process.rw.view_only.FileEndOfFileInfo.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.rw.view_only.FileAllocationInfo.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.rw.view_only.FileAllocationInfo.zero	OK	0	1224	size=same
+q1440.mapped.same_process.rw.view_only.CREATE_ALWAYS	OK	0	1224	size=same
+q1440.mapped.same_process.rw.view_only.TRUNCATE_EXISTING	OK	0	1224	size=same
+q1440.mapped.same_process.rw.view_only.NtCreateFile.OVERWRITE	OK	0xC0000243	-	size=same
+q1440.mapped.same_process.rw.view_only.NtCreateFile.SUPERSEDE	OK	0xC0000243	-	size=same
+q1440.mapped.same_process.rw.view_only.DeleteFile	OK	1	kept	size=gone
+q1440.mapped.same_process.rw.view_only.MoveFileEx.replace_it	OK	1	kept	size=other
+q1440.mapped.same_process.rw.view_only.open_for_writing	OK	1	0	size=same
+q1440.mapped.same_process.rw.view_only.WriteFile.inside	OK	1	kept	size=same
+q1440.mapped.same_process.ro.section_and_view.SetEndOfFile.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_and_view.SetEndOfFile.zero	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_and_view.SetEndOfFile.same_page	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_and_view.SetEndOfFile.larger	OK	1	kept	size=larger
+q1440.mapped.same_process.ro.section_and_view.FileEndOfFileInfo.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_and_view.FileAllocationInfo.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_and_view.FileAllocationInfo.zero	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_and_view.CREATE_ALWAYS	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_and_view.TRUNCATE_EXISTING	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_and_view.NtCreateFile.OVERWRITE	OK	0xC0000243	-	size=same
+q1440.mapped.same_process.ro.section_and_view.NtCreateFile.SUPERSEDE	OK	0xC0000243	-	size=same
+q1440.mapped.same_process.ro.section_and_view.DeleteFile	OK	1	kept	size=gone
+q1440.mapped.same_process.ro.section_and_view.MoveFileEx.replace_it	OK	1	kept	size=other
+q1440.mapped.same_process.ro.section_and_view.open_for_writing	OK	1	0	size=same
+q1440.mapped.same_process.ro.section_and_view.WriteFile.inside	OK	1	kept	size=same
+q1440.mapped.same_process.ro.section_only.SetEndOfFile.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_only.SetEndOfFile.zero	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_only.SetEndOfFile.same_page	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_only.SetEndOfFile.larger	OK	1	kept	size=larger
+q1440.mapped.same_process.ro.section_only.FileEndOfFileInfo.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_only.FileAllocationInfo.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_only.FileAllocationInfo.zero	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_only.CREATE_ALWAYS	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_only.TRUNCATE_EXISTING	OK	0	1224	size=same
+q1440.mapped.same_process.ro.section_only.NtCreateFile.OVERWRITE	OK	0xC0000243	-	size=same
+q1440.mapped.same_process.ro.section_only.NtCreateFile.SUPERSEDE	OK	0xC0000243	-	size=same
+q1440.mapped.same_process.ro.section_only.DeleteFile	OK	1	kept	size=gone
+q1440.mapped.same_process.ro.section_only.MoveFileEx.replace_it	OK	1	kept	size=other
+q1440.mapped.same_process.ro.section_only.open_for_writing	OK	1	0	size=same
+q1440.mapped.same_process.ro.section_only.WriteFile.inside	OK	1	kept	size=same
+q1440.mapped.same_process.ro.view_only.SetEndOfFile.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.ro.view_only.SetEndOfFile.zero	OK	0	1224	size=same
+q1440.mapped.same_process.ro.view_only.SetEndOfFile.same_page	OK	0	1224	size=same
+q1440.mapped.same_process.ro.view_only.SetEndOfFile.larger	OK	1	kept	size=larger
+q1440.mapped.same_process.ro.view_only.FileEndOfFileInfo.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.ro.view_only.FileAllocationInfo.smaller	OK	0	1224	size=same
+q1440.mapped.same_process.ro.view_only.FileAllocationInfo.zero	OK	0	1224	size=same
+q1440.mapped.same_process.ro.view_only.CREATE_ALWAYS	OK	0	1224	size=same
+q1440.mapped.same_process.ro.view_only.TRUNCATE_EXISTING	OK	0	1224	size=same
+q1440.mapped.same_process.ro.view_only.NtCreateFile.OVERWRITE	OK	0xC0000243	-	size=same
+q1440.mapped.same_process.ro.view_only.NtCreateFile.SUPERSEDE	OK	0xC0000243	-	size=same
+q1440.mapped.same_process.ro.view_only.DeleteFile	OK	1	kept	size=gone
+q1440.mapped.same_process.ro.view_only.MoveFileEx.replace_it	OK	1	kept	size=other
+q1440.mapped.same_process.ro.view_only.open_for_writing	OK	1	0	size=same
+q1440.mapped.same_process.ro.view_only.WriteFile.inside	OK	1	kept	size=same
+q1440.mapped.same_process.image.section_and_view.SetEndOfFile.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.section_and_view.SetEndOfFile.zero	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.section_and_view.SetEndOfFile.same_page	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.section_and_view.SetEndOfFile.larger	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.section_and_view.FileEndOfFileInfo.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.section_and_view.FileAllocationInfo.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.section_and_view.FileAllocationInfo.zero	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.section_and_view.CREATE_ALWAYS	OK	0	32	size=same
+q1440.mapped.same_process.image.section_and_view.TRUNCATE_EXISTING	OK	0	32	size=same
+q1440.mapped.same_process.image.section_and_view.NtCreateFile.OVERWRITE	OK	0xC0000043	-	size=same
+q1440.mapped.same_process.image.section_and_view.NtCreateFile.SUPERSEDE	OK	0xC0000043	-	size=same
+q1440.mapped.same_process.image.section_and_view.DeleteFile	OK	0	5	size=same
+q1440.mapped.same_process.image.section_and_view.MoveFileEx.replace_it	OK	0	5	size=same
+q1440.mapped.same_process.image.section_and_view.open_for_writing	OK	0	32	size=same
+q1440.mapped.same_process.image.section_and_view.WriteFile.inside	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.section_only.SetEndOfFile.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.section_only.SetEndOfFile.zero	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.section_only.SetEndOfFile.same_page	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.section_only.SetEndOfFile.larger	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.section_only.FileEndOfFileInfo.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.section_only.FileAllocationInfo.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.section_only.FileAllocationInfo.zero	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.section_only.CREATE_ALWAYS	OK	0	32	size=same
+q1440.mapped.same_process.image.section_only.TRUNCATE_EXISTING	OK	0	32	size=same
+q1440.mapped.same_process.image.section_only.NtCreateFile.OVERWRITE	OK	0xC0000043	-	size=same
+q1440.mapped.same_process.image.section_only.NtCreateFile.SUPERSEDE	OK	0xC0000043	-	size=same
+q1440.mapped.same_process.image.section_only.DeleteFile	OK	0	5	size=same
+q1440.mapped.same_process.image.section_only.MoveFileEx.replace_it	OK	0	5	size=same
+q1440.mapped.same_process.image.section_only.open_for_writing	OK	0	32	size=same
+q1440.mapped.same_process.image.section_only.WriteFile.inside	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.view_only.SetEndOfFile.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.view_only.SetEndOfFile.zero	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.view_only.SetEndOfFile.same_page	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.view_only.SetEndOfFile.larger	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.view_only.FileEndOfFileInfo.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.view_only.FileAllocationInfo.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.view_only.FileAllocationInfo.zero	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.image.view_only.CREATE_ALWAYS	OK	0	32	size=same
+q1440.mapped.same_process.image.view_only.TRUNCATE_EXISTING	OK	0	32	size=same
+q1440.mapped.same_process.image.view_only.NtCreateFile.OVERWRITE	OK	0xC0000043	-	size=same
+q1440.mapped.same_process.image.view_only.NtCreateFile.SUPERSEDE	OK	0xC0000043	-	size=same
+q1440.mapped.same_process.image.view_only.DeleteFile	OK	0	5	size=same
+q1440.mapped.same_process.image.view_only.MoveFileEx.replace_it	OK	0	5	size=same
+q1440.mapped.same_process.image.view_only.open_for_writing	OK	0	32	size=same
+q1440.mapped.same_process.image.view_only.WriteFile.inside	OK	0	kept	could not open it for writing
+q1440.mapped.same_process.end	INFO	-	-	starts=1
+q1440.mapped.other_process.rw.section_and_view.SetEndOfFile.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_and_view.SetEndOfFile.zero	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_and_view.SetEndOfFile.same_page	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_and_view.SetEndOfFile.larger	OK	1	kept	size=larger
+q1440.mapped.other_process.rw.section_and_view.FileEndOfFileInfo.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_and_view.FileAllocationInfo.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_and_view.FileAllocationInfo.zero	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_and_view.CREATE_ALWAYS	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_and_view.TRUNCATE_EXISTING	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_and_view.NtCreateFile.OVERWRITE	OK	0xC0000243	-	size=same
+q1440.mapped.other_process.rw.section_and_view.NtCreateFile.SUPERSEDE	OK	0xC0000243	-	size=same
+q1440.mapped.other_process.rw.section_and_view.DeleteFile	OK	1	kept	size=gone
+q1440.mapped.other_process.rw.section_and_view.MoveFileEx.replace_it	OK	1	kept	size=other
+q1440.mapped.other_process.rw.section_and_view.open_for_writing	OK	1	0	size=same
+q1440.mapped.other_process.rw.section_and_view.WriteFile.inside	OK	1	kept	size=same
+q1440.mapped.other_process.rw.section_only.SetEndOfFile.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_only.SetEndOfFile.zero	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_only.SetEndOfFile.same_page	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_only.SetEndOfFile.larger	OK	1	kept	size=larger
+q1440.mapped.other_process.rw.section_only.FileEndOfFileInfo.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_only.FileAllocationInfo.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_only.FileAllocationInfo.zero	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_only.CREATE_ALWAYS	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_only.TRUNCATE_EXISTING	OK	0	1224	size=same
+q1440.mapped.other_process.rw.section_only.NtCreateFile.OVERWRITE	OK	0xC0000243	-	size=same
+q1440.mapped.other_process.rw.section_only.NtCreateFile.SUPERSEDE	OK	0xC0000243	-	size=same
+q1440.mapped.other_process.rw.section_only.DeleteFile	OK	1	kept	size=gone
+q1440.mapped.other_process.rw.section_only.MoveFileEx.replace_it	OK	1	kept	size=other
+q1440.mapped.other_process.rw.section_only.open_for_writing	OK	1	0	size=same
+q1440.mapped.other_process.rw.section_only.WriteFile.inside	OK	1	kept	size=same
+q1440.mapped.other_process.rw.view_only.SetEndOfFile.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.rw.view_only.SetEndOfFile.zero	OK	0	1224	size=same
+q1440.mapped.other_process.rw.view_only.SetEndOfFile.same_page	OK	0	1224	size=same
+q1440.mapped.other_process.rw.view_only.SetEndOfFile.larger	OK	1	kept	size=larger
+q1440.mapped.other_process.rw.view_only.FileEndOfFileInfo.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.rw.view_only.FileAllocationInfo.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.rw.view_only.FileAllocationInfo.zero	OK	0	1224	size=same
+q1440.mapped.other_process.rw.view_only.CREATE_ALWAYS	OK	0	1224	size=same
+q1440.mapped.other_process.rw.view_only.TRUNCATE_EXISTING	OK	0	1224	size=same
+q1440.mapped.other_process.rw.view_only.NtCreateFile.OVERWRITE	OK	0xC0000243	-	size=same
+q1440.mapped.other_process.rw.view_only.NtCreateFile.SUPERSEDE	OK	0xC0000243	-	size=same
+q1440.mapped.other_process.rw.view_only.DeleteFile	OK	1	kept	size=gone
+q1440.mapped.other_process.rw.view_only.MoveFileEx.replace_it	OK	1	kept	size=other
+q1440.mapped.other_process.rw.view_only.open_for_writing	OK	1	0	size=same
+q1440.mapped.other_process.rw.view_only.WriteFile.inside	OK	1	kept	size=same
+q1440.mapped.other_process.ro.section_and_view.SetEndOfFile.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_and_view.SetEndOfFile.zero	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_and_view.SetEndOfFile.same_page	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_and_view.SetEndOfFile.larger	OK	1	kept	size=larger
+q1440.mapped.other_process.ro.section_and_view.FileEndOfFileInfo.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_and_view.FileAllocationInfo.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_and_view.FileAllocationInfo.zero	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_and_view.CREATE_ALWAYS	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_and_view.TRUNCATE_EXISTING	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_and_view.NtCreateFile.OVERWRITE	OK	0xC0000243	-	size=same
+q1440.mapped.other_process.ro.section_and_view.NtCreateFile.SUPERSEDE	OK	0xC0000243	-	size=same
+q1440.mapped.other_process.ro.section_and_view.DeleteFile	OK	1	kept	size=gone
+q1440.mapped.other_process.ro.section_and_view.MoveFileEx.replace_it	OK	1	kept	size=other
+q1440.mapped.other_process.ro.section_and_view.open_for_writing	OK	1	0	size=same
+q1440.mapped.other_process.ro.section_and_view.WriteFile.inside	OK	1	kept	size=same
+q1440.mapped.other_process.ro.section_only.SetEndOfFile.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_only.SetEndOfFile.zero	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_only.SetEndOfFile.same_page	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_only.SetEndOfFile.larger	OK	1	kept	size=larger
+q1440.mapped.other_process.ro.section_only.FileEndOfFileInfo.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_only.FileAllocationInfo.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_only.FileAllocationInfo.zero	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_only.CREATE_ALWAYS	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_only.TRUNCATE_EXISTING	OK	0	1224	size=same
+q1440.mapped.other_process.ro.section_only.NtCreateFile.OVERWRITE	OK	0xC0000243	-	size=same
+q1440.mapped.other_process.ro.section_only.NtCreateFile.SUPERSEDE	OK	0xC0000243	-	size=same
+q1440.mapped.other_process.ro.section_only.DeleteFile	OK	1	kept	size=gone
+q1440.mapped.other_process.ro.section_only.MoveFileEx.replace_it	OK	1	kept	size=other
+q1440.mapped.other_process.ro.section_only.open_for_writing	OK	1	0	size=same
+q1440.mapped.other_process.ro.section_only.WriteFile.inside	OK	1	kept	size=same
+q1440.mapped.other_process.ro.view_only.SetEndOfFile.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.ro.view_only.SetEndOfFile.zero	OK	0	1224	size=same
+q1440.mapped.other_process.ro.view_only.SetEndOfFile.same_page	OK	0	1224	size=same
+q1440.mapped.other_process.ro.view_only.SetEndOfFile.larger	OK	1	kept	size=larger
+q1440.mapped.other_process.ro.view_only.FileEndOfFileInfo.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.ro.view_only.FileAllocationInfo.smaller	OK	0	1224	size=same
+q1440.mapped.other_process.ro.view_only.FileAllocationInfo.zero	OK	0	1224	size=same
+q1440.mapped.other_process.ro.view_only.CREATE_ALWAYS	OK	0	1224	size=same
+q1440.mapped.other_process.ro.view_only.TRUNCATE_EXISTING	OK	0	1224	size=same
+q1440.mapped.other_process.ro.view_only.NtCreateFile.OVERWRITE	OK	0xC0000243	-	size=same
+q1440.mapped.other_process.ro.view_only.NtCreateFile.SUPERSEDE	OK	0xC0000243	-	size=same
+q1440.mapped.other_process.ro.view_only.DeleteFile	OK	1	kept	size=gone
+q1440.mapped.other_process.ro.view_only.MoveFileEx.replace_it	OK	1	kept	size=other
+q1440.mapped.other_process.ro.view_only.open_for_writing	OK	1	0	size=same
+q1440.mapped.other_process.ro.view_only.WriteFile.inside	OK	1	kept	size=same
+q1440.mapped.other_process.image.section_and_view.SetEndOfFile.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.section_and_view.SetEndOfFile.zero	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.section_and_view.SetEndOfFile.same_page	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.section_and_view.SetEndOfFile.larger	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.section_and_view.FileEndOfFileInfo.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.section_and_view.FileAllocationInfo.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.section_and_view.FileAllocationInfo.zero	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.section_and_view.CREATE_ALWAYS	OK	0	32	size=same
+q1440.mapped.other_process.image.section_and_view.TRUNCATE_EXISTING	OK	0	32	size=same
+q1440.mapped.other_process.image.section_and_view.NtCreateFile.OVERWRITE	OK	0xC0000043	-	size=same
+q1440.mapped.other_process.image.section_and_view.NtCreateFile.SUPERSEDE	OK	0xC0000043	-	size=same
+q1440.mapped.other_process.image.section_and_view.DeleteFile	OK	0	5	size=same
+q1440.mapped.other_process.image.section_and_view.MoveFileEx.replace_it	OK	0	5	size=same
+q1440.mapped.other_process.image.section_and_view.open_for_writing	OK	0	32	size=same
+q1440.mapped.other_process.image.section_and_view.WriteFile.inside	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.section_only.SetEndOfFile.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.section_only.SetEndOfFile.zero	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.section_only.SetEndOfFile.same_page	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.section_only.SetEndOfFile.larger	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.section_only.FileEndOfFileInfo.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.section_only.FileAllocationInfo.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.section_only.FileAllocationInfo.zero	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.section_only.CREATE_ALWAYS	OK	0	32	size=same
+q1440.mapped.other_process.image.section_only.TRUNCATE_EXISTING	OK	0	32	size=same
+q1440.mapped.other_process.image.section_only.NtCreateFile.OVERWRITE	OK	0xC0000043	-	size=same
+q1440.mapped.other_process.image.section_only.NtCreateFile.SUPERSEDE	OK	0xC0000043	-	size=same
+q1440.mapped.other_process.image.section_only.DeleteFile	OK	0	5	size=same
+q1440.mapped.other_process.image.section_only.MoveFileEx.replace_it	OK	0	5	size=same
+q1440.mapped.other_process.image.section_only.open_for_writing	OK	0	32	size=same
+q1440.mapped.other_process.image.section_only.WriteFile.inside	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.view_only.SetEndOfFile.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.view_only.SetEndOfFile.zero	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.view_only.SetEndOfFile.same_page	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.view_only.SetEndOfFile.larger	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.view_only.FileEndOfFileInfo.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.view_only.FileAllocationInfo.smaller	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.view_only.FileAllocationInfo.zero	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.image.view_only.CREATE_ALWAYS	OK	0	32	size=same
+q1440.mapped.other_process.image.view_only.TRUNCATE_EXISTING	OK	0	32	size=same
+q1440.mapped.other_process.image.view_only.NtCreateFile.OVERWRITE	OK	0xC0000043	-	size=same
+q1440.mapped.other_process.image.view_only.NtCreateFile.SUPERSEDE	OK	0xC0000043	-	size=same
+q1440.mapped.other_process.image.view_only.DeleteFile	OK	0	5	size=same
+q1440.mapped.other_process.image.view_only.MoveFileEx.replace_it	OK	0	5	size=same
+q1440.mapped.other_process.image.view_only.open_for_writing	OK	0	32	size=same
+q1440.mapped.other_process.image.view_only.WriteFile.inside	OK	0	kept	could not open it for writing
+q1440.mapped.other_process.end	INFO	-	-	starts=1
+q1440.create.missing.no_option.SUPERSEDE	OK	0x00000000	-	information=2 handle=1 now=file
+q1440.create.missing.no_option.OPEN	OK	0xC0000034	-	information=5555 handle=0 now=missing
+q1440.create.missing.no_option.CREATE	OK	0x00000000	-	information=2 handle=1 now=file
+q1440.create.missing.no_option.OPEN_IF	OK	0x00000000	-	information=2 handle=1 now=file
+q1440.create.missing.no_option.OVERWRITE	OK	0xC0000034	-	information=5555 handle=0 now=missing
+q1440.create.missing.no_option.OVERWRITE_IF	OK	0x00000000	-	information=2 handle=1 now=file
+q1440.create.missing.DIRECTORY.SUPERSEDE	OK	0xC000000D	-	information=5555 handle=0 now=missing
+q1440.create.missing.DIRECTORY.OPEN	OK	0xC0000034	-	information=5555 handle=0 now=missing
+q1440.create.missing.DIRECTORY.CREATE	OK	0x00000000	-	information=2 handle=1 now=directory
+q1440.create.missing.DIRECTORY.OPEN_IF	OK	0x00000000	-	information=2 handle=1 now=directory
+q1440.create.missing.DIRECTORY.OVERWRITE	OK	0xC000000D	-	information=5555 handle=0 now=missing
+q1440.create.missing.DIRECTORY.OVERWRITE_IF	OK	0xC000000D	-	information=5555 handle=0 now=missing
+q1440.create.missing.NON_DIRECTORY.SUPERSEDE	OK	0x00000000	-	information=2 handle=1 now=file
+q1440.create.missing.NON_DIRECTORY.OPEN	OK	0xC0000034	-	information=5555 handle=0 now=missing
+q1440.create.missing.NON_DIRECTORY.CREATE	OK	0x00000000	-	information=2 handle=1 now=file
+q1440.create.missing.NON_DIRECTORY.OPEN_IF	OK	0x00000000	-	information=2 handle=1 now=file
+q1440.create.missing.NON_DIRECTORY.OVERWRITE	OK	0xC0000034	-	information=5555 handle=0 now=missing
+q1440.create.missing.NON_DIRECTORY.OVERWRITE_IF	OK	0x00000000	-	information=2 handle=1 now=file
+q1440.create.missing.both.SUPERSEDE	OK	0xC000000D	-	information=5555 handle=0 now=missing
+q1440.create.missing.both.OPEN	OK	0xC000000D	-	information=5555 handle=0 now=missing
+q1440.create.missing.both.CREATE	OK	0xC000000D	-	information=5555 handle=0 now=missing
+q1440.create.missing.both.OPEN_IF	OK	0xC000000D	-	information=5555 handle=0 now=missing
+q1440.create.missing.both.OVERWRITE	OK	0xC000000D	-	information=5555 handle=0 now=missing
+q1440.create.missing.both.OVERWRITE_IF	OK	0xC000000D	-	information=5555 handle=0 now=missing
+q1440.create.file.no_option.SUPERSEDE	OK	0x00000000	-	information=0 handle=1 now=file
+q1440.create.file.no_option.OPEN	OK	0x00000000	-	information=1 handle=1 now=file
+q1440.create.file.no_option.CREATE	OK	0xC0000035	-	information=5555 handle=0 now=file
+q1440.create.file.no_option.OPEN_IF	OK	0x00000000	-	information=1 handle=1 now=file
+q1440.create.file.no_option.OVERWRITE	OK	0x00000000	-	information=3 handle=1 now=file
+q1440.create.file.no_option.OVERWRITE_IF	OK	0x00000000	-	information=3 handle=1 now=file
+q1440.create.file.DIRECTORY.SUPERSEDE	OK	0xC000000D	-	information=5555 handle=0 now=file
+q1440.create.file.DIRECTORY.OPEN	OK	0xC0000103	-	information=5555 handle=0 now=file
+q1440.create.file.DIRECTORY.CREATE	OK	0xC0000035	-	information=5555 handle=0 now=file
+q1440.create.file.DIRECTORY.OPEN_IF	OK	0xC0000103	-	information=5555 handle=0 now=file
+q1440.create.file.DIRECTORY.OVERWRITE	OK	0xC000000D	-	information=5555 handle=0 now=file
+q1440.create.file.DIRECTORY.OVERWRITE_IF	OK	0xC000000D	-	information=5555 handle=0 now=file
+q1440.create.file.NON_DIRECTORY.SUPERSEDE	OK	0x00000000	-	information=0 handle=1 now=file
+q1440.create.file.NON_DIRECTORY.OPEN	OK	0x00000000	-	information=1 handle=1 now=file
+q1440.create.file.NON_DIRECTORY.CREATE	OK	0xC0000035	-	information=5555 handle=0 now=file
+q1440.create.file.NON_DIRECTORY.OPEN_IF	OK	0x00000000	-	information=1 handle=1 now=file
+q1440.create.file.NON_DIRECTORY.OVERWRITE	OK	0x00000000	-	information=3 handle=1 now=file
+q1440.create.file.NON_DIRECTORY.OVERWRITE_IF	OK	0x00000000	-	information=3 handle=1 now=file
+q1440.create.file.both.SUPERSEDE	OK	0xC000000D	-	information=5555 handle=0 now=file
+q1440.create.file.both.OPEN	OK	0xC000000D	-	information=5555 handle=0 now=file
+q1440.create.file.both.CREATE	OK	0xC000000D	-	information=5555 handle=0 now=file
+q1440.create.file.both.OPEN_IF	OK	0xC000000D	-	information=5555 handle=0 now=file
+q1440.create.file.both.OVERWRITE	OK	0xC000000D	-	information=5555 handle=0 now=file
+q1440.create.file.both.OVERWRITE_IF	OK	0xC000000D	-	information=5555 handle=0 now=file
+q1440.create.directory.no_option.SUPERSEDE	OK	0xC0000035	-	information=5555 handle=0 now=directory
+q1440.create.directory.no_option.OPEN	OK	0x00000000	-	information=1 handle=1 now=directory
+q1440.create.directory.no_option.CREATE	OK	0xC0000035	-	information=5555 handle=0 now=directory
+q1440.create.directory.no_option.OPEN_IF	OK	0x00000000	-	information=1 handle=1 now=directory
+q1440.create.directory.no_option.OVERWRITE	OK	0xC0000035	-	information=5555 handle=0 now=directory
+q1440.create.directory.no_option.OVERWRITE_IF	OK	0xC0000035	-	information=5555 handle=0 now=directory
+q1440.create.directory.DIRECTORY.SUPERSEDE	OK	0xC000000D	-	information=5555 handle=0 now=directory
+q1440.create.directory.DIRECTORY.OPEN	OK	0x00000000	-	information=1 handle=1 now=directory
+q1440.create.directory.DIRECTORY.CREATE	OK	0xC0000035	-	information=5555 handle=0 now=directory
+q1440.create.directory.DIRECTORY.OPEN_IF	OK	0x00000000	-	information=1 handle=1 now=directory
+q1440.create.directory.DIRECTORY.OVERWRITE	OK	0xC000000D	-	information=5555 handle=0 now=directory
+q1440.create.directory.DIRECTORY.OVERWRITE_IF	OK	0xC000000D	-	information=5555 handle=0 now=directory
+q1440.create.directory.NON_DIRECTORY.SUPERSEDE	OK	0xC00000BA	-	information=5555 handle=0 now=directory
+q1440.create.directory.NON_DIRECTORY.OPEN	OK	0xC00000BA	-	information=5555 handle=0 now=directory
+q1440.create.directory.NON_DIRECTORY.CREATE	OK	0xC00000BA	-	information=5555 handle=0 now=directory
+q1440.create.directory.NON_DIRECTORY.OPEN_IF	OK	0xC00000BA	-	information=5555 handle=0 now=directory
+q1440.create.directory.NON_DIRECTORY.OVERWRITE	OK	0xC00000BA	-	information=5555 handle=0 now=directory
+q1440.create.directory.NON_DIRECTORY.OVERWRITE_IF	OK	0xC00000BA	-	information=5555 handle=0 now=directory
+q1440.create.directory.both.SUPERSEDE	OK	0xC000000D	-	information=5555 handle=0 now=directory
+q1440.create.directory.both.OPEN	OK	0xC000000D	-	information=5555 handle=0 now=directory
+q1440.create.directory.both.CREATE	OK	0xC000000D	-	information=5555 handle=0 now=directory
+q1440.create.directory.both.OPEN_IF	OK	0xC000000D	-	information=5555 handle=0 now=directory
+q1440.create.directory.both.OVERWRITE	OK	0xC000000D	-	information=5555 handle=0 now=directory
+q1440.create.directory.both.OVERWRITE_IF	OK	0xC000000D	-	information=5555 handle=0 now=directory
+q1440.create.end	INFO	-	-	starts=1
+q1440.devnames.folder.con.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.con.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.con.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.con.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.con.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.con.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.con.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.folder.con.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.folder.con.txt.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.con.txt.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.con.txt.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.con.txt.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.con.txt.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.con.txt.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.con.txt.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.folder.con.txt.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.folder.nul.CreateHardLink	OK	0	17	entry_in_the_folder=0
+q1440.devnames.folder.nul.MoveFileEx	OK	0	183	entry_in_the_folder=0
+q1440.devnames.folder.nul.FileRenameInfo	OK	0	17	entry_in_the_folder=0
+q1440.devnames.folder.nul.CreateDirectory	OK	1	kept	entry_in_the_folder=0
+q1440.devnames.folder.nul.CopyFile	OK	1	0	entry_in_the_folder=0
+q1440.devnames.folder.nul.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=0
+q1440.devnames.folder.nul.GetFileAttributes	OK	32	kept	entry_in_the_folder=0
+q1440.devnames.folder.nul.DeleteFile	OK	0	87	entry_in_the_folder=0
+q1440.devnames.folder.nul.txt.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.nul.txt.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.nul.txt.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.nul.txt.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.nul.txt.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.nul.txt.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.nul.txt.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.folder.nul.txt.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.folder.aux.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.aux.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.aux.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.aux.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.aux.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.aux.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.aux.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.folder.aux.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.folder.com1.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.com1.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.com1.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.com1.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.com1.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.com1.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.com1.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.folder.com1.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.folder.com1.txt.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.com1.txt.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.com1.txt.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.com1.txt.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.com1.txt.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.com1.txt.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.com1.txt.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.folder.com1.txt.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.folder.lpt1.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.lpt1.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.lpt1.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.lpt1.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.lpt1.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.lpt1.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.lpt1.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.folder.lpt1.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.folder.conin$.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.conin$.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.conin$.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.conin$.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.conin$.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.conin$.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.conin$.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.folder.conin$.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.folder.com0.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.com0.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.com0.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.com0.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.folder.com0.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.com0.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.folder.com0.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.folder.com0.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.con.CreateHardLink	OK	0	87	entry_in_the_folder=0
+q1440.devnames.bare.con.MoveFileEx	OK	0	183	entry_in_the_folder=0
+q1440.devnames.bare.con.FileRenameInfo	OK	0	87	entry_in_the_folder=0
+q1440.devnames.bare.con.CreateDirectory	OK	0	267	entry_in_the_folder=0
+q1440.devnames.bare.con.CopyFile	OK	1	0	entry_in_the_folder=0
+q1440.devnames.bare.con.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=0
+q1440.devnames.bare.con.GetFileAttributes	OK	32	kept	entry_in_the_folder=0
+q1440.devnames.bare.con.DeleteFile	OK	0	5	entry_in_the_folder=0
+q1440.devnames.bare.con.txt.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.con.txt.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.con.txt.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.con.txt.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.con.txt.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.bare.con.txt.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.bare.con.txt.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.bare.con.txt.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.nul.CreateHardLink	OK	0	17	entry_in_the_folder=0
+q1440.devnames.bare.nul.MoveFileEx	OK	0	183	entry_in_the_folder=0
+q1440.devnames.bare.nul.FileRenameInfo	OK	0	17	entry_in_the_folder=0
+q1440.devnames.bare.nul.CreateDirectory	OK	1	kept	entry_in_the_folder=0
+q1440.devnames.bare.nul.CopyFile	OK	1	0	entry_in_the_folder=0
+q1440.devnames.bare.nul.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=0
+q1440.devnames.bare.nul.GetFileAttributes	OK	32	kept	entry_in_the_folder=0
+q1440.devnames.bare.nul.DeleteFile	OK	0	87	entry_in_the_folder=0
+q1440.devnames.bare.nul.txt.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.nul.txt.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.nul.txt.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.nul.txt.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.nul.txt.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.bare.nul.txt.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.bare.nul.txt.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.bare.nul.txt.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.aux.CreateHardLink	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.aux.MoveFileEx	OK	0	183	entry_in_the_folder=0
+q1440.devnames.bare.aux.FileRenameInfo	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.aux.CreateDirectory	OK	0	267	entry_in_the_folder=0
+q1440.devnames.bare.aux.CopyFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.aux.CreateFile.CREATE_NEW	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.aux.GetFileAttributes	OK	32	kept	entry_in_the_folder=0
+q1440.devnames.bare.aux.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.com1.CreateHardLink	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.com1.MoveFileEx	OK	0	183	entry_in_the_folder=0
+q1440.devnames.bare.com1.FileRenameInfo	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.com1.CreateDirectory	OK	0	267	entry_in_the_folder=0
+q1440.devnames.bare.com1.CopyFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.com1.CreateFile.CREATE_NEW	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.com1.GetFileAttributes	OK	32	kept	entry_in_the_folder=0
+q1440.devnames.bare.com1.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.com1.txt.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.com1.txt.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.com1.txt.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.com1.txt.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.com1.txt.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.bare.com1.txt.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.bare.com1.txt.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.bare.com1.txt.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.lpt1.CreateHardLink	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.lpt1.MoveFileEx	OK	0	183	entry_in_the_folder=0
+q1440.devnames.bare.lpt1.FileRenameInfo	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.lpt1.CreateDirectory	OK	0	267	entry_in_the_folder=0
+q1440.devnames.bare.lpt1.CopyFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.lpt1.CreateFile.CREATE_NEW	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.lpt1.GetFileAttributes	OK	32	kept	entry_in_the_folder=0
+q1440.devnames.bare.lpt1.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.bare.conin$.CreateHardLink	OK	0	17	entry_in_the_folder=0
+q1440.devnames.bare.conin$.MoveFileEx	OK	0	183	entry_in_the_folder=0
+q1440.devnames.bare.conin$.FileRenameInfo	OK	0	17	entry_in_the_folder=0
+q1440.devnames.bare.conin$.CreateDirectory	OK	1	kept	entry_in_the_folder=0
+q1440.devnames.bare.conin$.CopyFile	OK	0	6	entry_in_the_folder=0
+q1440.devnames.bare.conin$.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=0
+q1440.devnames.bare.conin$.GetFileAttributes	OK	32	kept	entry_in_the_folder=0
+q1440.devnames.bare.conin$.DeleteFile	OK	0	5	entry_in_the_folder=0
+q1440.devnames.bare.com0.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.com0.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.com0.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.com0.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.bare.com0.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.bare.com0.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.bare.com0.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.bare.com0.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.prefix.con.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.con.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.con.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.con.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.con.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.con.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.con.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.prefix.con.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.prefix.con.txt.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.con.txt.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.con.txt.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.con.txt.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.con.txt.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.con.txt.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.con.txt.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.prefix.con.txt.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.prefix.nul.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.nul.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.nul.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.nul.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.nul.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.nul.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.nul.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.prefix.nul.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.prefix.nul.txt.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.nul.txt.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.nul.txt.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.nul.txt.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.nul.txt.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.nul.txt.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.nul.txt.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.prefix.nul.txt.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.prefix.aux.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.aux.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.aux.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.aux.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.aux.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.aux.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.aux.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.prefix.aux.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.prefix.com1.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.com1.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.com1.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.com1.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.com1.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.com1.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.com1.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.prefix.com1.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.prefix.com1.txt.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.com1.txt.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.com1.txt.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.com1.txt.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.com1.txt.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.com1.txt.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.com1.txt.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.prefix.com1.txt.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.prefix.lpt1.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.lpt1.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.lpt1.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.lpt1.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.lpt1.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.lpt1.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.lpt1.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.prefix.lpt1.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.prefix.conin$.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.conin$.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.conin$.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.conin$.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.conin$.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.conin$.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.conin$.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.prefix.conin$.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.prefix.com0.CreateHardLink	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.com0.MoveFileEx	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.com0.FileRenameInfo	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.com0.CreateDirectory	OK	1	kept	entry_in_the_folder=1
+q1440.devnames.prefix.com0.CopyFile	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.com0.CreateFile.CREATE_NEW	OK	1	0	entry_in_the_folder=1
+q1440.devnames.prefix.com0.GetFileAttributes	OK	4294967295	2	entry_in_the_folder=0
+q1440.devnames.prefix.com0.DeleteFile	OK	0	2	entry_in_the_folder=0
+q1440.devnames.end	INFO	-	-	starts=1
+q1440.closing.directory.share_mode	OK	0	kept	rounds=60 not_at_once=0 later=0 never=0 request_was_not_pending=0
+q1440.closing.directory.delete_on_close	OK	0	kept	rounds=60 not_at_once=0 later=0 never=0 request_was_not_pending=0
+q1440.closing.directory.RemoveDirectory	OK	0	kept	rounds=60 not_at_once=0 later=0 never=0 request_was_not_pending=0
+q1440.closing.file_unbuffered_write.share_mode	OK	0	kept	rounds=60 not_at_once=0 later=0 never=0 request_was_not_pending=0
+q1440.closing.file_unbuffered_write.delete_on_close	OK	0	kept	rounds=60 not_at_once=0 later=0 never=0 request_was_not_pending=0
+q1440.closing.file_oplock.share_mode	OK	0	kept	rounds=60 not_at_once=0 later=0 never=0 request_was_not_pending=0
+q1440.closing.file_oplock.delete_on_close	OK	0	kept	rounds=60 not_at_once=0 later=0 never=0 request_was_not_pending=0
+q1440.closing.file_waiting_lock.own_locks	OK	0	kept	rounds=60 not_at_once=0 later=0 never=0 request_was_not_pending=0
+q1440.closing.file_waiting_lock.share_mode	OK	0	kept	rounds=60 not_at_once=0 later=0 never=0 request_was_not_pending=0
+q1440.closing.file_waiting_lock.the_awaited_range	OK	0	kept	rounds=60 not_at_once=0 later=0 never=0 request_was_not_pending=0
+q1440.closing.end	INFO	-	-	starts=1
+q1440.broken.write.CreatePipe.blocking.other_end_closed	OK	0	109	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.write.CreatePipe.blocking.own_handle_closed	OK	-99	kept	ended_before=0 ends=0 transferred=0 the_close=-1 close_waits=1
+q1440.broken.write.CreatePipe.blocking.CancelIoEx	OK	0	995	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.write.CreatePipe.blocking.CancelSynchronousIo	OK	0	995	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.write.named_byte.blocking.other_end_closed	OK	0	109	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.write.named_byte.blocking.own_handle_closed	OK	-99	kept	ended_before=0 ends=0 transferred=0 the_close=-1 close_waits=1
+q1440.broken.write.named_byte.blocking.DisconnectNamedPipe	OK	-99	kept	ended_before=0 ends=0 transferred=0 the_close=-1 close_waits=1
+q1440.broken.write.named_byte.blocking.CancelIoEx	OK	0	995	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.write.named_byte.blocking.CancelSynchronousIo	OK	0	995	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.write.named_byte.overlapped.other_end_closed	OK	0	997	ends=1 internal=C000014B internal_high=0 result=0/109 the_close=1
+q1440.broken.write.named_byte.overlapped.own_handle_closed	OK	0	997	ends=0 internal=00000103 internal_high=0 result=0/0 the_close=1
+q1440.broken.write.named_byte.overlapped.DisconnectNamedPipe	OK	0	997	ends=1 internal=C00000B0 internal_high=0 result=0/233 the_close=1
+q1440.broken.write.named_byte.overlapped.CancelIoEx	OK	0	997	ends=1 internal=C0000120 internal_high=0 result=0/995 the_close=1
+q1440.broken.write.named_byte.overlapped.CancelSynchronousIo	SKIP:only_for_blocking_calls	-	-	-
+q1440.broken.write.named_message.blocking.other_end_closed	OK	0	109	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.write.named_message.blocking.own_handle_closed	OK	-99	kept	ended_before=0 ends=0 transferred=0 the_close=-1 close_waits=1
+q1440.broken.write.named_message.blocking.DisconnectNamedPipe	OK	-99	kept	ended_before=0 ends=0 transferred=0 the_close=-1 close_waits=1
+q1440.broken.write.named_message.blocking.CancelIoEx	OK	0	995	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.write.named_message.blocking.CancelSynchronousIo	OK	0	995	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.write.named_message.overlapped.other_end_closed	OK	0	997	ends=1 internal=C000014B internal_high=0 result=0/109 the_close=1
+q1440.broken.write.named_message.overlapped.own_handle_closed	OK	0	997	ends=0 internal=00000103 internal_high=0 result=0/0 the_close=1
+q1440.broken.write.named_message.overlapped.DisconnectNamedPipe	OK	0	997	ends=1 internal=C00000B0 internal_high=0 result=0/233 the_close=1
+q1440.broken.write.named_message.overlapped.CancelIoEx	OK	0	997	ends=1 internal=C0000120 internal_high=0 result=0/995 the_close=1
+q1440.broken.write.named_message.overlapped.CancelSynchronousIo	SKIP:only_for_blocking_calls	-	-	-
+q1440.broken.read.CreatePipe.blocking.other_end_closed	OK	0	109	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.read.CreatePipe.blocking.own_handle_closed	OK	-99	kept	ended_before=0 ends=0 transferred=0 the_close=-1 close_waits=1
+q1440.broken.read.CreatePipe.blocking.CancelIoEx	OK	0	995	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.read.CreatePipe.blocking.CancelSynchronousIo	OK	0	995	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.read.named_byte.blocking.other_end_closed	OK	0	109	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.read.named_byte.blocking.own_handle_closed	OK	-99	kept	ended_before=0 ends=0 transferred=0 the_close=-1 close_waits=1
+q1440.broken.read.named_byte.blocking.DisconnectNamedPipe	OK	-99	kept	ended_before=0 ends=0 transferred=0 the_close=-1 close_waits=1
+q1440.broken.read.named_byte.blocking.CancelIoEx	OK	0	995	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.read.named_byte.blocking.CancelSynchronousIo	OK	0	995	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.read.named_byte.overlapped.other_end_closed	OK	0	997	ends=1 internal=C000014B internal_high=0 result=0/109 the_close=1
+q1440.broken.read.named_byte.overlapped.own_handle_closed	OK	0	997	ends=1 internal=C000014B internal_high=0 result=0/0 the_close=1
+q1440.broken.read.named_byte.overlapped.DisconnectNamedPipe	OK	0	997	ends=1 internal=C00000B0 internal_high=0 result=0/233 the_close=1
+q1440.broken.read.named_byte.overlapped.CancelIoEx	OK	0	997	ends=1 internal=C0000120 internal_high=0 result=0/995 the_close=1
+q1440.broken.read.named_byte.overlapped.CancelSynchronousIo	SKIP:only_for_blocking_calls	-	-	-
+q1440.broken.read.named_message.blocking.other_end_closed	OK	0	109	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.read.named_message.blocking.own_handle_closed	OK	-99	kept	ended_before=0 ends=0 transferred=0 the_close=-1 close_waits=1
+q1440.broken.read.named_message.blocking.DisconnectNamedPipe	OK	-99	kept	ended_before=0 ends=0 transferred=0 the_close=-1 close_waits=1
+q1440.broken.read.named_message.blocking.CancelIoEx	OK	0	995	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.read.named_message.blocking.CancelSynchronousIo	OK	0	995	ended_before=0 ends=1 transferred=0 the_close=1 close_waits=0
+q1440.broken.read.named_message.overlapped.other_end_closed	OK	0	997	ends=1 internal=C000014B internal_high=0 result=0/109 the_close=1
+q1440.broken.read.named_message.overlapped.own_handle_closed	OK	0	997	ends=1 internal=C000014B internal_high=0 result=0/0 the_close=1
+q1440.broken.read.named_message.overlapped.DisconnectNamedPipe	OK	0	997	ends=1 internal=C00000B0 internal_high=0 result=0/233 the_close=1
+q1440.broken.read.named_message.overlapped.CancelIoEx	OK	0	997	ends=1 internal=C0000120 internal_high=0 result=0/995 the_close=1
+q1440.broken.read.named_message.overlapped.CancelSynchronousIo	SKIP:only_for_blocking_calls	-	-	-
+q1440.broken.LockFileEx.own_handle_closed	OK	-99	kept	ends=0 the_close=-1 close_waits=1 range_free_afterwards=1/0
+q1440.broken.LockFileEx.CancelIoEx	OK	0	995	ends=1 the_close=1 close_waits=0 range_free_afterwards=1/0
+q1440.broken.LockFileEx.CancelSynchronousIo	OK	0	995	ends=1 the_close=1 close_waits=0 range_free_afterwards=1/0
+q1440.broken.LockFile.own_handle_closed	SKIP:LockFile_does_not_wait	-	-	-
+q1440.broken.LockFile.CancelIoEx	SKIP:LockFile_does_not_wait	-	-	-
+q1440.broken.LockFile.CancelSynchronousIo	SKIP:LockFile_does_not_wait	-	-	-
+q1440.broken.ConnectNamedPipe.own_handle_closed	OK	-99	kept	ends=0 the_close=-1 close_waits=1 range_free_afterwards=-1/0
+q1440.broken.ConnectNamedPipe.CancelIoEx	OK	0	995	ends=1 the_close=1 close_waits=0 range_free_afterwards=-1/0
+q1440.broken.ConnectNamedPipe.CancelSynchronousIo	OK	0	995	ends=1 the_close=1 close_waits=0 range_free_afterwards=-1/0
+q1440.broken.ReadDirectoryChangesW.own_handle_closed	OK	-99	kept	ends=0 the_close=-1 close_waits=1 range_free_afterwards=-1/0
+q1440.broken.ReadDirectoryChangesW.CancelIoEx	OK	0	995	ends=1 the_close=1 close_waits=0 range_free_afterwards=-1/0
+q1440.broken.ReadDirectoryChangesW.CancelSynchronousIo	OK	0	995	ends=1 the_close=1 close_waits=0 range_free_afterwards=-1/0
+q1440.broken.end	INFO	-	-	starts=1
+q1440.extend.NtExtendSection.1M	OK	0x00000000	-	size_out=100000 file=1048576
+q1440.extend.NtExtendSection.1T	OK	0xC000007F	-	size_out=10000000000 file=5000
+q1440.extend.NtExtendSection.16T-64K	OK	0xC000007F	-	size_out=FFFFFFF0000 file=5000
+q1440.extend.NtExtendSection.16T	OK	0xC000000D	-	size_out=100000000000 file=5000
+q1440.extend.NtExtendSection.1P	OK	0xC000000D	-	size_out=4000000000000 file=5000
+q1440.extend.NtExtendSection.1E	OK	0xC0000040	-	size_out=1000000000000000 file=5000
+q1440.extend.NtExtendSection.minus1	OK	0xC0000040	-	size_out=FFFFFFFFFFFFFFFF file=5000
+q1440.extend.long_relative_name.240.CreateDirectoryW	OK	0	3	-
+q1440.extend.long_relative_name.240.CreateDirectoryA	OK	0	3	-
+q1440.extend.long_relative_name.240.CreateFileW	OK	0	3	-
+q1440.extend.long_relative_name.240.DeleteFileW	OK	0	3	-
+q1440.extend.long_relative_name.240.GetFileAttributesW	OK	0	3	-
+q1440.extend.long_relative_name.240.RemoveDirectoryW	OK	0	3	-
+q1440.extend.long_relative_name.247.CreateDirectoryW	OK	0	3	-
+q1440.extend.long_relative_name.247.CreateDirectoryA	OK	0	3	-
+q1440.extend.long_relative_name.247.CreateFileW	OK	0	3	-
+q1440.extend.long_relative_name.247.DeleteFileW	OK	0	3	-
+q1440.extend.long_relative_name.247.GetFileAttributesW	OK	0	3	-
+q1440.extend.long_relative_name.247.RemoveDirectoryW	OK	0	3	-
+q1440.extend.long_relative_name.248.CreateDirectoryW	OK	0	3	-
+q1440.extend.long_relative_name.248.CreateDirectoryA	OK	0	3	-
+q1440.extend.long_relative_name.248.CreateFileW	OK	0	3	-
+q1440.extend.long_relative_name.248.DeleteFileW	OK	0	3	-
+q1440.extend.long_relative_name.248.GetFileAttributesW	OK	0	3	-
+q1440.extend.long_relative_name.248.RemoveDirectoryW	OK	0	3	-
+q1440.extend.long_relative_name.255.CreateDirectoryW	OK	0	3	-
+q1440.extend.long_relative_name.255.CreateDirectoryA	OK	0	3	-
+q1440.extend.long_relative_name.255.CreateFileW	OK	0	3	-
+q1440.extend.long_relative_name.255.DeleteFileW	OK	0	3	-
+q1440.extend.long_relative_name.255.GetFileAttributesW	OK	0	3	-
+q1440.extend.long_relative_name.255.RemoveDirectoryW	OK	0	3	-
+q1440.extend.long_relative_name.256.CreateDirectoryW	OK	0	3	-
+q1440.extend.long_relative_name.256.CreateDirectoryA	OK	0	3	-
+q1440.extend.long_relative_name.256.CreateFileW	OK	0	3	-
+q1440.extend.long_relative_name.256.DeleteFileW	OK	0	3	-
+q1440.extend.long_relative_name.256.GetFileAttributesW	OK	0	3	-
+q1440.extend.long_relative_name.256.RemoveDirectoryW	OK	0	3	-
+q1440.extend.long_relative_name.299.CreateDirectoryW	OK	0	3	-
+q1440.extend.long_relative_name.299.CreateDirectoryA	OK	0	3	-
+q1440.extend.long_relative_name.299.CreateFileW	OK	0	3	-
+q1440.extend.long_relative_name.299.DeleteFileW	OK	0	3	-
+q1440.extend.long_relative_name.299.GetFileAttributesW	OK	0	3	-
+q1440.extend.long_relative_name.299.RemoveDirectoryW	OK	0	3	-
+q1440.extend.end	INFO	-	-	starts=1

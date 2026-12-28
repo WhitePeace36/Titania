@@ -1,0 +1,36 @@
+#oracle v2 suite=q1440left2 ptr=4 groups=2
+q1440.ink.Hello	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 36.461 with space 36.461 height 18.398
+q1440.ink.Hello_LF_Hi	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -166.594 metrics: width 36.461 with space 36.461 height 36.797
+q1440.ink.Hello_tab	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 64.000 with space 64.000 height 18.398
+q1440.ink.Hello_LRM	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 36.461 with space 36.461 height 18.398
+q1440.ink.Hello_space	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 36.461 with space 40.906 height 18.398
+q1440.ink.xx_LF	OK	0x00000000	-	overhang=00000000 left -0.117 top -6.711 right -484.117 bottom -184.992 metrics: width 16.000 with space 16.000 height 36.797
+q1440.ink.xx	OK	0x00000000	-	overhang=00000000 left -0.117 top -6.711 right -484.117 bottom -184.992 metrics: width 16.000 with space 16.000 height 18.398
+q1440.ink.Hello_CRLF	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 36.461 with space 36.461 height 36.797
+q1440.ink.LF_only	OK	0x00000000	-	overhang=00000000 left 0.000 top -0.000 right -500.000 bottom -200.000 metrics: width 0.000 with space 0.000 height 36.797
+q1440.ink.empty	OK	0x00000000	-	overhang=00000000 left 0.000 top -0.000 right -500.000 bottom -200.000 metrics: width 0.000 with space 0.000 height 18.398
+q1440.ink.space_only	OK	0x00000000	-	overhang=00000000 left 0.000 top -0.000 right -500.000 bottom -200.000 metrics: width 0.000 with space 4.445 height 18.398
+q1440.ink.Hello_ZWJ	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 36.461 with space 36.461 height 18.398
+q1440.ink.Hello_softhyphen	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 36.461 with space 36.461 height 18.398
+q1440.ink.Hello_U+2028_Hi	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -166.594 metrics: width 36.461 with space 36.461 height 36.797
+q1440.ink.Hi	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -485.977 bottom -184.992 metrics: width 15.109 with space 15.109 height 18.398
+q1440.ink.tab_Hello	OK	0x00000000	-	overhang=00000000 left -65.281 top -3.555 right -400.133 bottom -184.805 metrics: width 100.461 with space 100.461 height 18.398
+q1440.ink.Hello_NBSP	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -464.133 bottom -184.805 metrics: width 36.461 with space 40.906 height 18.398
+q1440.ink.Hello_unknown	OK	0x00000000	-	overhang=00000000 left -1.281 top -3.555 right -453.539 bottom -184.805 metrics: width 48.461 with space 48.461 height 18.398
+q1440.ink.end	INFO	-	-	starts=1
+q1440.redirect.COPY_CONTENTS.new_folder	OK	0x00000000	-	start=00000000 Redirect=00000000 folder now=the target files: src\a.txt=source src\sub\b.txt=sub tgt\a.txt=source tgt\sub\b.txt=sub
+q1440.redirect.COPY_CONTENTS.a_file_of_the_same_name	OK	0x00000000	-	start=00000000 Redirect=00000000 folder now=the target files: src\a.txt=source src\sub\b.txt=sub tgt\a.txt=target! tgt\sub\b.txt=sub
+q1440.redirect.COPY_CONTENTS.the_same_file_newer	OK	0x00000000	-	start=00000000 Redirect=00000000 folder now=the target files: src\a.txt=source src\sub\b.txt=sub tgt\a.txt=target! tgt\sub\b.txt=sub
+q1440.redirect.COPY_CONTENTS.a_folder_where_a_file_is	OK	0x00000000	-	start=00000000 Redirect=8007010A text="(another text)" folder now=the source files: src\a.txt=source src\sub\b.txt=sub tgt\a.txt=(folder)
+q1440.redirect.COPY_CONTENTS.target_is_the_parent	OK	0x00000000	-	start=00000000 Redirect=800700A1 text="(another text)" folder now=the source files: src\a.txt=source src\sub\b.txt=sub
+q1440.redirect.COPY_CONTENTS.target_is_a_child	OK	0x00000000	-	start=00000000 Redirect=800700A1 text="(another text)" folder now=the source files: src\a.txt=source src\sub\b.txt=sub
+q1440.redirect.COPY_CONTENTS.target_is_the_same	OK	0x00000000	-	start=00000000 Redirect=00000000 folder now=the target files: src\a.txt=source src\sub\b.txt=sub
+q1440.redirect.COPY_and_DELETE.a_file_of_the_same_name	OK	0x00000000	-	start=00000000 Redirect=00000000 folder now=the target files: tgt\a.txt=target! tgt\sub\b.txt=sub
+q1440.redirect.COPY_and_DELETE.target_is_the_parent	OK	0x00000000	-	start=00000000 Redirect=800700A1 text="(another text)" folder now=the source files: src\a.txt=source src\sub\b.txt=sub
+q1440.redirect.COPY_and_DELETE.target_is_a_child	OK	0x00000000	-	start=00000000 Redirect=800700A1 text="(another text)" folder now=the source files: src\a.txt=source src\sub\b.txt=sub
+q1440.redirect.no_flags.target_does_not_exist	OK	0x00000000	-	start=00000000 Redirect=00000000 folder now=the target files: src\a.txt=source src\sub\b.txt=sub
+q1440.redirect.CHECK_ONLY	OK	0x00000000	-	start=00000000 Redirect=00000001 folder now=the source files: src\a.txt=source src\sub\b.txt=sub
+q1440.redirect.relative_path	OK	0x00000000	-	start=00000000 Redirect=800700A1 folder now=the source files: src\a.txt=source src\sub\b.txt=sub
+q1440.redirect.COPY_CONTENTS.target_does_not_exist	OK	0x00000000	-	start=00000000 Redirect=00000000 folder now=the target files: src\a.txt=source src\sub\b.txt=sub tgt\a.txt=source tgt\sub\b.txt=sub
+q1440.redirect.DELETE_only	OK	0x00000000	-	start=00000000 Redirect=00000000 folder now=the target files: src\a.txt=source src\sub\b.txt=sub
+q1440.redirect.end	INFO	-	-	starts=1

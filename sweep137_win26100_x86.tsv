@@ -1,0 +1,96 @@
+#oracle v2 suite=s137 ptr=4 groups=7
+q1440.env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=27
+q1440.env.end	INFO	-	-	starts=1
+q1440.s137_reprobe.S137-RP-01.http_replace_missing_wininet_vs_winhttp_matrix	OK	1	0	wi=rm:1/0:q1/0[val],re:0/12150:q0,anr:1/0[a]:0/12155[a],ar:1/0:1/0[b],del:1/0:q0/12150,rep:1/0[2] wh=rm:0/12150:q0/12150[-],re:0/12150:q0,anr:1/0[a]:0/12155[a],ar:1/0:1/0[b],del:1/0:q0/12150,rep:1/0[2]
+q1440.s137_reprobe.S137-RP-02.k32_deletefile2_removedir2_flags_and_posix	OK	1	0	df=bf:0/5,mis:0/2,ro0:0/5,ro2:0/5,dpr:1/0,f1:1/kept:rc1,dir:0/5 rd=bf:0/5,ro0:0/5,ro2:0/5,ne1:0/145,file:0/267
+q1440.s137_reprobe.S137-RP-03.nt_rtl_replace_system_directory_in_path	EXC:C0000005	-	-	0:00000000[C:\Windows\System32\kernel32.dll] 1:00000000[C:\Windows\System32\kernel32.dll] 2:00000000[C:\Windows\System32\kernel32.dll] 3:00000000[C:\Windows\System32] 4:00000000[\SystemRoot\System32\foo.dll] 5:00000000[\??\C:\Windows\System32\foo.dll] 6:00000000[C:\Other\System32\foo.dll] sm:00000000 f1:00000000 nul:FFFFFFFF/xC0000005
+q1440.s137_reprobe.S137-RP-04.shlwapi_stream_on_file_ex_clone_seek_independence	EXC:C0000005	-	-	cr=00000000 cln=FFFFFFFF/xC0000005 cl=80004001 cpos=0 r1=0[-] r2=0[-] st=00000000:2:8 com=00000000 delEx=1
+q1440.s137_reprobe.S137-RP-05.msdelta_getdeltainfo_applydelta_errors_and_roundtrip	OK	1	0	info=e:0/13,g4:0/13,g64:0/13 app=e:0/13,g64:0/13 cr256=0/13 rt=cr:1/0,inf:1:1:41:20,a:1:1,sm:0/13,lg:0/13,ap:1:1
+q1440.s137_reprobe.S137-RP-06.dwrite_glyph_image_data_and_wic_create_image_encoder	CRASH:C0000005	-	-	-
+q1440.s137_reprobe.end	INFO	-	-	starts=2
+q1440.s137_file_nt.S137-WO-01.k32_findfirstfileex_basic_largefetch_and_bad_level	OK	1	0	basic=1:alt0=1 large=1 dot=1 badl=0/87 bads=0/87
+q1440.s137_file_nt.S137-WO-02.k32_get_compressed_file_size_edges	OK	1	0	f0=0:0/kept f1=100:0/kept f1n=100/kept mis=FFFFFFFF/2 dir=00000000/kept
+q1440.s137_file_nt.S137-WO-03.k32_seteof_and_setfilepointer_negative_seek	OK	1	0	neg=FFFFFFFF/131,FFFFFFFF/131,FFFFFFFF/131 eof=1:16:z16 ro=0/5 bad=0/6
+q1440.s137_file_nt.S137-WO-04.k32_lockfile_unlockfile_zero_overlap_partial	OK	1	0	z=1,1 l1=1 dup=0/33 ov=0/33 part=0/158 ok=1 ag=0/158 eof=1,1
+q1440.s137_file_nt.S137-WO-05.k32_createhardlink_error_precedence	OK	1	0	mis=0/2 ex=0/183 dir=0/5 nodir=0/3 sa=1/kept
+q1440.s137_file_nt.S137-WO-06.nt_query_directory_file_names_and_idboth	OK	1	0	sm=C0000004 e1=00000000 e2=00000000 end=80000006 rs=00000000 id=00000000 nom=C000000F
+q1440.s137_file_nt.S137-WO-07.nt_rtl_unicode_string_ops_edges	OK	1	0	eq=1,0,1 cmp=0,-1 pre=1,0,1 suf=-1,-1 up_sm=80000005 up=00000000:00C4,005A dn=00000000:0066,006F
+q1440.s137_file_nt.S137-WO-08.nt_rtl_dos_to_nt_and_ansi_unicode_conv	OK	1	0	d2n=1:00000000[\??\C:\alpha\beta.txt]:fp1,2:00000000[\??\pipe\s137],3:00000000[\??\UNC\srv\sh\f.txt],emp:C0000033 a2u_sm=80000005:0 u2a_sm=80000005:2 a2u_ok=00000000:10
+q1440.s137_file_nt.S137-WO-09.k32_timer_queue_create_change_delete_edges	OK	1	0	q=1 c1=1 w=0 f=1 ch=1 d1=1 dnul=0/87 dq=1
+q1440.s137_file_nt.S137-WO-10.k32_initonce_begin_complete_async_align	OK	1	0	chk0=0/31 b1=1 fl=1 b2=1 bad=0/87 ok=1 chk1=1:p0:c12340 b3=1:p0
+q1440.s137_file_nt.S137-WO-11.k32_srwlock_try_shared_exclusive_transitions	OK	1	0	s1=1 s2=1 e_s=0 e_a1=0 e_a2=1 s_e=0 e_e=0 s_f=1
+q1440.s137_file_nt.S137-WO-12.k32_time_monotonic_unbiased_and_precise_ft	OK	1	0	tc=1 unb=1:1:le1 prec=1:1 rt=1 badst=0/87
+q1440.s137_file_nt.S137-WO-13.k32_heap_validate_compact_size_walk_info	OK	1	0	sz=0,64,200 val=1,1 qi=1:4:1 walk=1:1 cmp=1
+q1440.s137_file_nt.S137-WO-14.k32_virtualqueryex_past_max_and_protect_reserve	OK	1	0	hi=28/kept nul=1:10000:1 res=1:2000:4:0 pr=0/487
+q1440.s137_file_nt.S137-WO-15.k32_queueuserapc_fifo_alertable_and_bad_thread	OK	1	0	q=1,1,1 non=0:0 al=192:3[11,22,33] bad=0/6 dead=0/31
+q1440.s137_file_nt.S137-WO-16.k32_copyfileex_cancel_and_movefileex_edges	OK	1	0	cex=0/80 ccan=0/1235 mno=0/183 mrep=1/kept mself=1/kept
+q1440.s137_file_nt.end	INFO	-	-	starts=1
+q1440.s137_reg_ini_nls.S137-WO-17.reg_query_multiple_values_edges	OK	1	0	z=0:0 mis=2 sm=234:16 ok=0:16:t1,4,3:l6,4,4:dw12345678
+q1440.s137_reg_ini_nls.S137-WO-18.reg_enum_key_value_exact_small_buf_sizes	OK	1	0	k=eq:234:6,ok:0:6 v=neq:234:6,dsm:234:6:12,ok:0:6:12
+q1440.s137_reg_ini_nls.S137-WO-19.ini_section_names_and_section_truncation	OK	1	0	names=11[Alpha|Beta|],sm=6 sec=12[k1=v1|k2=v2|],sm=5,mis=0
+q1440.s137_reg_ini_nls.S137-WO-20.ini_getprivateprofileint_sign_hex_overflow	OK	1	0	p=42 n=-5 pl=7 hx=26 oc=10 sp=99 tx=0 em=77 n1=-1 ov=0 ms=77
+q1440.s137_reg_ini_nls.S137-WO-21.k32_expand_env_strings_a_exact_count	OK	1	0	a=0:7,5:7,6:7[],7:6,32:6 w=0:6,5:6,6:6 uncl=8 pct=3
+q1440.s137_reg_ini_nls.S137-WO-22.nls_getlocaleinfo_w_vs_ex_return_number	OK	1	0	q=2 w=2:1252 ex=2:1252 sm=0/122 str=0/1004 fdow=2:6
+q1440.s137_reg_ini_nls.S137-WO-23.nls_enum_date_and_number_currency_format_ex	OK	1	0	ed=1:2 nq=11 n=11[(1,234.50)] c=12[($1,234.50)] bad=0/87
+q1440.s137_reg_ini_nls.S137-WO-24.nls_time_date_format_custom_pictures	OK	1	0	t1=12[15:07:09 PM] t2=12[3:7 o'clock] d3=20[2026-07-04 Saturday] t4=9[15:07 PM] bad=0/87
+q1440.s137_reg_ini_nls.S137-WO-25.reg_create_backslash_wow64_and_flush	OK	1	0	tr=0:1 ex=0:2 dbl=0:1 wow=87 delm=2 fl=0,6
+q1440.s137_reg_ini_nls.S137-WO-26.k32_env_var_empty_equals_and_small_buf_a	OK	1	0	eq=0/87 emp=1:0/kept val=1 sm=6 ok=5[ABCDE] del=0/203
+q1440.s137_reg_ini_nls.S137-WO-27.k32_getfullpathname_empty_slash_dotdot_inplace	OK	1	0	emp=0 tr=14[C:\alpha\beta\]:fpn1 dd=8[C:\b.txt]:fp1 sm=17 ok=17 ip=33[D:\a\Titania\Titania\D:\a\Titania]
+q1440.s137_reg_ini_nls.S137-WO-28.k32_computernameex_small_buf_and_bad_type	OK	1	0	nb_sm=0/234:need1 dns_sm=0/234:need1 bad=0/87 ok=1:match1
+q1440.s137_reg_ini_nls.S137-WO-29.k32_sync_open_missing_release_overflow_nonowner	OK	1	0	open=0/2,0/2,0/2 sem=0:0/87,ok:1:1,ov:0/298 mut=r1:1,r2:0/288
+q1440.s137_reg_ini_nls.S137-WO-30.k32_overlapped_pipe_incomplete_and_cancelioex	OK	1	0	idle=0/1168 rd=0/997 gor1=0/996 can=1 gor2=0/995
+q1440.s137_reg_ini_nls.S137-WO-31.k32_encodeptr_and_global_moveable_zero_unlock	OK	1	0	ep=1 h0=1:p0:fl4000:sz0 h1=p1:fl1:u1=0/0:u2=0/158
+q1440.s137_reg_ini_nls.S137-WO-32.nls_calendar_info_ex_and_enum_stop	OK	1	0	s=8[January] n=2:1 bad=0/87 en=1:1
+q1440.s137_reg_ini_nls.end	INFO	-	-	starts=1
+q1440.s137_u32_gdi.S137-WO-33.u32_drawedge_and_drawframecontrol_adjust	OK	1	0	de1=1:4,4,18,18 de2=1:3,3,19,19 dfc=1:4,4,18,18 bad=0
+q1440.s137_u32_gdi.S137-WO-34.u32_fillrect_framerect_invertrect_pixels	OK	1	0	fill=1,1,1:px11DD22,000000 frm=1:e11DD22,m000000 inv=1,1:EE22DD,11DD22
+q1440.s137_u32_gdi.S137-WO-35.gdi_clip_meta_random_and_offset_clip_rgn	OK	1	0	init=0,0,0,sys1,off2 set=1:1,off2,gr1[15,10,55,50] bad=-1
+q1440.s137_u32_gdi.S137-WO-36.gdi_regions_indirect_polygon_combine_and_data	OK	1	0	eq=1 box=10,20,30,40 pt=1,0 rc=1,0 cmb=2,3,1 dsz=64
+q1440.s137_u32_gdi.S137-WO-37.u32_childwindowfrompointex_and_realchild	OK	1	0	p1=1,2 p2=1,1 p3=1,1 p4=1 real=1 wfp=1
+q1440.s137_u32_gdi.S137-WO-38.u32_window_text_length_internal_and_trunc	OK	1	0	len=10 g0=0 g1=0:0 g4=3[Hel] ga=5[Hello] int=10[HelloWorld] emp=0 nul=0
+q1440.s137_u32_gdi.S137-WO-39.u32_window_props_atom_vs_string_and_enum	OK	1	0	ci=111 a2s=333 int=222 en=1:s2,a1 rm=111,0
+q1440.s137_u32_gdi.S137-WO-40.u32_register_clipboard_format_and_name_trunc	OK	1	0	eq=1,1:r1 emp=0/kept ok=12[S137_ClipFmt] sm=4[S137] z=0 std=0
+q1440.s137_u32_gdi.S137-WO-41.u32_mapwindowpoints_client_screen_roundtrip	OK	1	0	m=15,25:rc=20,35,40,55 cs=1,1:eq1 bad=0/1400
+q1440.s137_u32_gdi.S137-WO-42.u32_layered_window_attributes_edges	OK	1	0	nol=0/87 init=0 s1=1:g1:200:2 s2=1:g1:332211:180:3
+q1440.s137_u32_gdi.S137-WO-43.u32_getclassinfoex_and_unregister_alive	OK	1	0	sys=1 badcb=1/kept mis=0/1411 alive=0/1412 after=1
+q1440.s137_u32_gdi.S137-WO-44.u32_icon_indirect_info_copy_and_destroy	OK	1	0	cr=1 gi=1:ic1:fresh1 dr=1 cp=1 bad=0/1402
+q1440.s137_u32_gdi.S137-WO-45.gdi_extcreatepen_userstyle_and_getobject_size	OK	1	0	ext=32:32:st10207:w3:n2:s0=4 cos=16:16:st1
+q1440.s137_u32_gdi.S137-WO-46.gdi_dc_state_setters_invalid_preserve	OK	1	0	bm=2,1,99 rop=13,7,99 pf=1,2,99 sb=1,4,99 ce=0,5
+q1440.s137_u32_gdi.S137-WO-47.gdi_default_stock_objects_delete_and_type	OK	1	0	st=1,1,1,1,1 del=1 ty=10,1,2,6,7,0
+q1440.s137_u32_gdi.S137-WO-48.gdi_lptodp_dptolp_anisotropic_origins	OK	1	0	wo=10,10 vo=100,100 dp=100,140 lp=10,20
+q1440.s137_u32_gdi.S137-WO-49.gdi_patblt_and_maskblt_1bpp_pixels	OK	1	0	pat=000000,FFFFFF,102030,EFDFCF mb=1:AABBCC,445566
+q1440.s137_u32_gdi.S137-WO-50.gdi_pixel_oob_lineto_exclusive_and_rect	OK	1	0	px=563412,563412,oob=FFFFFFFF mv=0,0 ln=2211EE,000000 rc=44CC22,000000
+q1440.s137_u32_gdi.S137-WO-51.u32_post_peek_range_filter_and_thread_msg	OK	1	0	pm=1,1 nr=1:333 rm=1:333 th=1,1:555
+q1440.s137_u32_gdi.S137-WO-52.u32_accelerator_table_create_copy_zero	OK	1	0	h0=0 h2=1 cnt=2 cp1=1 cp2=2:cmd=101,102 d=1
+q1440.s137_u32_gdi.S137-WO-53.u32_tabbed_text_extent_and_empty	OK	1	0	e0=0,16 def=1,1 cus=1,1:gt1 b0=1:0,0
+q1440.s137_u32_gdi.S137-WO-54.u32_window_rgn_set_get_box_reset	OK	1	0	init=0,0 set=1:2,2[5,10,45,50] rst=1:0
+q1440.s137_u32_gdi.end	INFO	-	-	starts=1
+q1440.s137_shell_com_ole.S137-WO-55.shlwapi_strdup_formatkb_and_timeinterval	OK	1	0	dup=80070057,00000000:1,00000000:1 kb=[0 KB],[1 KB],[1,024 KB] ti=6[ 0 sec],12[ 1 min 5 sec],17[ 1 hr 1 min 1 sec]
+q1440.s137_shell_com_ole.S137-WO-56.shlwapi_str_intl_equal_cspn_spn_pbrk_catchain	OK	1	0	eq=0,1,1,0 cs=6,3 sp=6 pb=4 cc=5,7[hi12345]
+q1440.s137_shell_com_ole.S137-WO-57.shlwapi_strtointex_whitespace_hex_sign_null	CRASH:C0000005	-	-	-
+q1440.s137_shell_com_ole.S137-WO-58.ole32_cotaskmemrealloc_zero_and_cogetmalloc	OK	1	0	r=1,1,0 gm=80070057,00000000 sz=1 did=1,-1
+q1440.s137_shell_com_ole.S137-WO-59.ole32_coregisterclassobject_ctx0_matrix	OK	1	0	s=00000000 m=00000000 ms=00000000 susp=00000000 sc=00000000 rc=800706C6
+q1440.s137_shell_com_ole.S137-WO-60.oleaut_variantcopyind_nonnull_byref_chains	OK	1	0	i4=00000000:3:12345 bs=00000000:1 vv=00000000:3:777 dbl=00000000 self=00000000:3:12345
+q1440.s137_shell_com_ole.S137-WO-61.oleaut_disp_typeinfo_getids_and_invoke	OK	1	0	ti=00000000 g1=00000000:42 g2=80020006:-1 ok=00000000:42 bm=80020003 bc=8002000E
+q1440.s137_shell_com_ole.S137-WO-62.oleaut_safearray_iid_and_element_ops	OK	1	0	gi1=00000000:eq1 gi2=80070057 si2=80070057 put=00000000 get=00000000:4242
+q1440.s137_shell_com_ole.S137-WO-63.oleaut_var_from_str_bool_i4_r8_overflow	OK	1	0	b=00000000:-1,00000000:-1,00000000:0,80020005 bb=00000000[True] i4=00000000:-123,ov=8002000A,bad=80020005 r8=00000000:12.5
+q1440.s137_shell_com_ole.S137-WO-64.ole32_moniker_system_types_hash_and_isequal	OK	1	0	sys=4,1,5 hash_eq=1 eq=00000000,00000001
+q1440.s137_shell_com_ole.S137-WO-65.ole32_coinit_mismatch_and_apartment_type	OK	1	0	same=00000001 mism=80010106 gat=00000000:3:0
+q1440.s137_shell_com_ole.S137-WO-66.shell32_pidl_clone_equal_parent_and_size	OK	1	0	p=00000000,00000000 sz=0,1 eq=1,1 par=1,1 gp=1[C:\Windows]
+q1440.s137_shell_com_ole.S137-WO-67.shlwapi_path_canon_combine_strip_and_empty_dir	OK	1	0	can=1[C:\x] cmb=1[C:\alpha\gamma\f.txt] st=[file.ext] rf=1[C:\dir],0 emp=1,0
+q1440.s137_shell_com_ole.S137-WO-68.shlwapi_urlescape_unescape_flags_and_shortbuf	OK	1	0	e1=00000000:20[http://a/b%20c%2520d] e2=00000000:13[a%2Fb%3Fc%23d] sm=80004003:10 u=00000000[http://a/b c#d]
+q1440.s137_shell_com_ole.S137-WO-69.ole32_propvariant_copy_clear_types	OK	1	0	w=00000000:1:cl00000000:0 g=00000000:1 b=00000000:1 v=00000000:1
+q1440.s137_shell_com_ole.end	INFO	-	-	starts=2
+q1440.s137_crypto_net_media_crt.S137-WO-70.advapi_crypthash_sha256_zero_shortbuf_and_badalg	OK	1	0	acq=1 bad=0/2148073480 ok=1:1,1 alg=1:800C sz=1:32 sm=0/234:32 v=1,1:BA78:eq1
+q1440.s137_crypto_net_media_crt.S137-WO-71.crypt32_certopenstore_readonly_system_and_checkclose	OK	1	0	ro=1:add0/2148086027:cl1 sys=1:cl1
+q1440.s137_crypto_net_media_crt.S137-WO-72.ws2_getaddrinfo_getnameinfo_numeric_port0	OK	1	0	ai=v4:0:0,v6:0:8080,bad:11001 ni=v4:0[127.0.0.1:443],sm:122,v6:0[::1:0]
+q1440.s137_crypto_net_media_crt.S137-WO-73.ws2_inet_pton_ntop_edges	OK	1	0	p=1,0,0,1,badf=-1/10047 n4=1[192.0.2.5] sm=0/10022 n6=1[::ffff:127.0.0.1]
+q1440.s137_crypto_net_media_crt.S137-WO-74.winmm_timegetdevcaps_and_bad_dev_ids	OK	1	0	tc=0:1,97,97 bad=2,2,2,cls5 nd=1,1,1
+q1440.s137_crypto_net_media_crt.S137-WO-75.ucrt_stdio_common_vswprintf_options	OK	1	0	vsw=1 cnt=9 ok=8[0x1a:abc] std=9[1234] leg=-1[12345] nul=6[(null)]
+q1440.s137_crypto_net_media_crt.S137-WO-76.ucrt_wcstoi64_wcstoui64_wcstod_hexfloat_inf	OK	1	0	i1=9223372036854775807:e0 ov=9223372036854775807:e34 u1=18446744073709551615 hex=3.0 inf=1 nan=1
+q1440.s137_crypto_net_media_crt.S137-WO-77.ucrt_waccess_s_wstat64_and_wfullpath	CRASH:C0000409	-	-	-
+q1440.s137_crypto_net_media_crt.S137-WO-78.k32_isbadptr_guard_ro_and_stack_backtrace	OK	1	0	r=0,1,1,0 w=0 ro=0,1 s=0,0 bt=1
+q1440.s137_crypto_net_media_crt.S137-WO-79.nt_rtl_ipv4_ipv6_string_address_ex	OK	1	0	v4=ok:00000000:8080,bad:C000000D,sm:C000000D:17,s:00000000:17[10.20.30.40:8080] v6=ok:00000000:5:443,bad:C000000D,sm:C000000D:12,s:00000000:12[[::1%5]:443]
+q1440.s137_crypto_net_media_crt.end	INFO	-	-	starts=2

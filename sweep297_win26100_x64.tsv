@@ -1,0 +1,124 @@
+#oracle v2 suite=q1440com7 ptr=8 groups=6
+q1440.disconnect.marshalled_in_an_STA_and_the_MTA.CoDisconnectObject.none	OK	1	kept	marshal 00000000 refs 4, 00000000 refs 7; unmarshal 00000000 00000000 refs 7; calls 00000000 00000000; disconnect 8FFFFFFF refs 7; calls 00000000 00000000, arrived 0; released, refs 1; first apartment ended, refs 1; second ended, refs 1
+q1440.disconnect.marshalled_in_an_STA_and_the_MTA.CoDisconnectObject.object_in_the_first_STA	OK	1	kept	marshal 00000000 refs 4, 00000000 refs 7; unmarshal 00000000 00000000 refs 7; calls 00000000 00000000; disconnect 00000000 refs 4; calls 00000000 00000000, arrived 0; released, refs 1; first apartment ended, refs 1; second ended, refs 1
+q1440.disconnect.marshalled_in_an_STA_and_the_MTA.CoDisconnectObject.object_in_the_MTA	OK	1	kept	marshal 00000000 refs 4, 00000000 refs 7; unmarshal 00000000 00000000 refs 7; calls 00000000 00000000; disconnect 00000000 refs 4; calls 00000000 00000000, arrived 0; released, refs 1; first apartment ended, refs 1; second ended, refs 1
+q1440.disconnect.marshalled_in_an_STA_and_the_MTA.CoDisconnectObject.object_in_a_third_apartment	OK	1	kept	marshal 00000000 refs 4, 00000000 refs 7; unmarshal 00000000 00000000 refs 7; calls 00000000 00000000; disconnect 00000000 refs 7; calls 00000000 00000000, arrived 0; released, refs 1; first apartment ended, refs 1; second ended, refs 1
+q1440.disconnect.marshalled_in_an_STA_and_the_MTA.CoDisconnectObject.proxy_of_the_STA_in_its_client	OK	1	kept	marshal 00000000 refs 4, 00000000 refs 7; unmarshal 00000000 00000000 refs 7; calls 00000000 00000000; disconnect 00000000 refs 7; calls 00000000 00000000, arrived 0; released, refs 1; first apartment ended, refs 1; second ended, refs 1
+q1440.disconnect.marshalled_in_an_STA_and_the_MTA.CoDisconnectObject.proxy_of_the_MTA_in_its_client	OK	1	kept	marshal 00000000 refs 4, 00000000 refs 7; unmarshal 00000000 00000000 refs 7; calls 00000000 00000000; disconnect 00000000 refs 7; calls 00000000 00000000, arrived 0; released, refs 1; first apartment ended, refs 1; second ended, refs 1
+q1440.disconnect.marshalled_in_an_STA_and_the_MTA.CoDisconnectObject.object_in_the_second_STA	OK	1	kept	marshal 00000000 refs 4, 00000000 refs 7; unmarshal 00000000 00000000 refs 7; calls 00000000 00000000; disconnect 00000000 refs 4; calls 00000000 00000000, arrived 0; released, refs 1; first apartment ended, refs 1; second ended, refs 1
+q1440.disconnect.marshalled_in_an_STA_and_a_second_STA.CoDisconnectObject.none	OK	1	kept	marshal 00000000 refs 4, 00000000 refs 7; unmarshal 00000000 00000000 refs 7; calls 00000000 00000000; disconnect 8FFFFFFF refs 7; calls 00000000 00000000, arrived 0; released, refs 1; first apartment ended, refs 1; second ended, refs 1
+q1440.disconnect.marshalled_in_an_STA_and_a_second_STA.CoDisconnectObject.object_in_the_first_STA	OK	1	kept	marshal 00000000 refs 4, 00000000 refs 7; unmarshal 00000000 00000000 refs 7; calls 00000000 00000000; disconnect 00000000 refs 4; calls 00000000 00000000, arrived 0; released, refs 1; first apartment ended, refs 1; second ended, refs 1
+q1440.disconnect.marshalled_in_an_STA_and_a_second_STA.CoDisconnectObject.object_in_the_MTA	OK	1	kept	marshal 00000000 refs 4, 00000000 refs 7; unmarshal 00000000 00000000 refs 7; calls 00000000 00000000; disconnect 00000000 refs 4; calls 00000000 00000000, arrived 0; released, refs 1; first apartment ended, refs 1; second ended, refs 1
+q1440.disconnect.marshalled_in_an_STA_and_a_second_STA.CoDisconnectObject.object_in_a_third_apartment	OK	1	kept	marshal 00000000 refs 4, 00000000 refs 7; unmarshal 00000000 00000000 refs 7; calls 00000000 00000000; disconnect 00000000 refs 7; calls 00000000 00000000, arrived 0; released, refs 1; first apartment ended, refs 1; second ended, refs 1
+q1440.disconnect.marshalled_in_an_STA_and_a_second_STA.CoDisconnectObject.proxy_of_the_STA_in_its_client	OK	1	kept	marshal 00000000 refs 4, 00000000 refs 7; unmarshal 00000000 00000000 refs 7; calls 00000000 00000000; disconnect 00000000 refs 7; calls 00000000 00000000, arrived 0; released, refs 1; first apartment ended, refs 1; second ended, refs 1
+q1440.disconnect.marshalled_in_an_STA_and_a_second_STA.CoDisconnectObject.proxy_of_the_MTA_in_its_client	OK	1	kept	marshal 00000000 refs 4, 00000000 refs 7; unmarshal 00000000 00000000 refs 7; calls 00000000 00000000; disconnect 00000000 refs 7; calls 00000000 00000000, arrived 0; released, refs 1; first apartment ended, refs 1; second ended, refs 1
+q1440.disconnect.marshalled_in_an_STA_and_a_second_STA.CoDisconnectObject.object_in_the_second_STA	OK	1	kept	marshal 00000000 refs 4, 00000000 refs 7; unmarshal 00000000 00000000 refs 7; calls 00000000 00000000; disconnect 00000000 refs 4; calls 00000000 00000000, arrived 0; released, refs 1; first apartment ended, refs 1; second ended, refs 1
+q1440.disconnect.one_marshalling.two_clients.CoDisconnectObject.proxy_in_the_first	OK	1	kept	disconnect 00000000 refs 4; calls: first 00000000 second 00000000
+q1440.disconnect.end	INFO	-	-	starts=1
+q1440.order.STA.3_objects.NORMAL	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 1 2 3 ; refs 0 0 0
+q1440.order.STA.3_objects.TABLESTRONG	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 1 2 3 ; refs 0 0 0
+q1440.order.STA.3_objects.TABLEWEAK	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 2 1 3 ; refs 0 0 0
+q1440.order.STA.3_objects.NORMAL.unmarshalled_in_order	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 3 2 1 ; refs 0 0 0
+q1440.order.STA.3_objects.NORMAL.unmarshalled_backwards	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 3 1 2 ; refs 0 0 0
+q1440.order.STA.5_objects.NORMAL	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 2 1 3 5 4 ; refs 0 0 0 0 0
+q1440.order.STA.5_objects.TABLESTRONG	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 5 2 1 3 4 ; refs 0 0 0 0 0
+q1440.order.STA.5_objects.TABLEWEAK	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 3 4 5 2 1 ; refs 0 0 0 0 0
+q1440.order.STA.5_objects.NORMAL.unmarshalled_in_order	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 5 3 4 2 1 ; refs 0 0 0 0 0
+q1440.order.STA.5_objects.NORMAL.unmarshalled_backwards	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 4 2 5 3 1 ; refs 0 0 0 0 0
+q1440.order.MTA.3_objects.NORMAL	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 2 1 3 ; refs 0 0 0
+q1440.order.MTA.3_objects.TABLESTRONG	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 3 2 1 ; refs 0 0 0
+q1440.order.MTA.3_objects.TABLEWEAK	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 1 3 2 ; refs 0 0 0
+q1440.order.MTA.3_objects.NORMAL.unmarshalled_in_order	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 2 3 1 ; refs 0 0 0
+q1440.order.MTA.3_objects.NORMAL.unmarshalled_backwards	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 1 2 3 ; refs 0 0 0
+q1440.order.MTA.5_objects.NORMAL	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 4 3 1 5 2 ; refs 0 0 0 0 0
+q1440.order.MTA.5_objects.TABLESTRONG	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 5 1 3 4 2 ; refs 0 0 0 0 0
+q1440.order.MTA.5_objects.TABLEWEAK	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 2 4 1 3 5 ; refs 0 0 0 0 0
+q1440.order.MTA.5_objects.NORMAL.unmarshalled_in_order	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 4 3 5 2 1 ; refs 0 0 0 0 0
+q1440.order.MTA.5_objects.NORMAL.unmarshalled_backwards	OK	1	kept	last Release while the program lets go: ; in CoUninitialize: 3 4 2 5 1 ; refs 0 0 0 0 0
+q1440.order.end	INFO	-	-	starts=21
+q1440.waitall.CoWaitForMultipleHandles.STA.0.the_caller_sets_both_after_its_call	OK	0x00000000	-	index=0 after about 100 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.STA.0.nobody_sets_the_events	OK	0x80010115	-	index=99 after 800 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.STA.WAITALL.the_caller_sets_both_after_its_call	OK	0x80010115	-	index=99 after 800 ms; the call ran during the wait=0, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.STA.WAITALL.nobody_sets_the_events	OK	0x80010115	-	index=99 after 800 ms; the call ran during the wait=0, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.STA.WAITALL_ALERTABLE.the_caller_sets_both_after_its_call	OK	0x80010115	-	index=99 after 800 ms; the call ran during the wait=0, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.STA.WAITALL_ALERTABLE.nobody_sets_the_events	OK	0x80010115	-	index=99 after 800 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.STA.WAITALL_INPUTAVAILABLE.the_caller_sets_both_after_its_call	OK	0x80010115	-	index=99 after 800 ms; the call ran during the wait=0, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.STA.WAITALL_INPUTAVAILABLE.nobody_sets_the_events	OK	0x80010115	-	index=99 after 800 ms; the call ran during the wait=0, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.STA.INPUTAVAILABLE.the_caller_sets_both_after_its_call	OK	0x00000000	-	index=0 after about 100 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.STA.INPUTAVAILABLE.nobody_sets_the_events	OK	0x80010115	-	index=99 after 800 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.STA.WAITALL_DISPATCH_CALLS.the_caller_sets_both_after_its_call	OK	0x00000000	-	index=0 after 800 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.STA.WAITALL_DISPATCH_CALLS.nobody_sets_the_events	OK	0x80010115	-	index=99 after 800 ms; the call ran during the wait=0, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.STA.WAITALL_DISPATCH_WINDOW_MESSAGES.the_caller_sets_both_after_its_call	OK	0x80004021	-	index=99 after less than 60 ms; the call ran during the wait=0, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.STA.WAITALL_DISPATCH_WINDOW_MESSAGES.nobody_sets_the_events	OK	0x80004021	-	index=99 after less than 60 ms; the call ran during the wait=0, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.MTA.0.the_caller_sets_both_after_its_call	OK	0x00000000	-	index=0 after about 100 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.MTA.0.nobody_sets_the_events	OK	0x80010115	-	index=258 after 800 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.MTA.WAITALL.the_caller_sets_both_after_its_call	OK	0x00000000	-	index=0 after about 100 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.MTA.WAITALL.nobody_sets_the_events	OK	0x80010115	-	index=258 after 800 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.MTA.WAITALL_ALERTABLE.the_caller_sets_both_after_its_call	OK	0x00000000	-	index=0 after about 100 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.MTA.WAITALL_ALERTABLE.nobody_sets_the_events	OK	0x80010115	-	index=258 after 800 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.MTA.WAITALL_INPUTAVAILABLE.the_caller_sets_both_after_its_call	OK	0x00000000	-	index=0 after about 100 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.MTA.WAITALL_INPUTAVAILABLE.nobody_sets_the_events	OK	0x80010115	-	index=258 after 800 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.MTA.INPUTAVAILABLE.the_caller_sets_both_after_its_call	OK	0x00000000	-	index=0 after about 100 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.MTA.INPUTAVAILABLE.nobody_sets_the_events	OK	0x80010115	-	index=258 after 800 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.MTA.WAITALL_DISPATCH_CALLS.the_caller_sets_both_after_its_call	OK	0x00000000	-	index=0 after about 100 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.MTA.WAITALL_DISPATCH_CALLS.nobody_sets_the_events	OK	0x80010115	-	index=258 after 800 ms; the call ran during the wait=1, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.MTA.WAITALL_DISPATCH_WINDOW_MESSAGES.the_caller_sets_both_after_its_call	OK	0x80004021	-	index=99 after less than 60 ms; the call ran during the wait=0, afterwards=1, its result 80041440
+q1440.waitall.CoWaitForMultipleHandles.MTA.WAITALL_DISPATCH_WINDOW_MESSAGES.nobody_sets_the_events	OK	0x80004021	-	index=99 after less than 60 ms; the call ran during the wait=0, afterwards=1, its result 80041440
+q1440.waitall.end	INFO	-	-	starts=29
+q1440.names.SERVICE_WIN32.part_0	OK	0	kept	-
+q1440.names.SERVICE_WIN32.part_1	OK	0	kept	-
+q1440.names.SERVICE_WIN32.part_2	OK	0	kept	-
+q1440.names.SERVICE_WIN32.part_3	OK	0	kept	-
+q1440.names.SERVICE_WIN32.part_4	OK	0	kept	-
+q1440.names.SERVICE_WIN32.part_5	OK	0	kept	-
+q1440.names.SERVICE_WIN32.part_6	OK	0	kept	-
+q1440.names.SERVICE_WIN32.part_7	OK	0	kept	-
+q1440.names.SERVICE_DRIVER.part_0	OK	0	kept	-
+q1440.names.SERVICE_DRIVER.part_1	OK	0	kept	-
+q1440.names.SERVICE_DRIVER.part_2	OK	0	kept	-
+q1440.names.SERVICE_DRIVER.part_3	OK	0	kept	-
+q1440.names.SERVICE_DRIVER.part_4	OK	0	kept	-
+q1440.names.SERVICE_DRIVER.part_5	OK	0	kept	-
+q1440.names.SERVICE_DRIVER.part_6	OK	0	kept	-
+q1440.names.SERVICE_DRIVER.part_7	OK	0	kept	-
+q1440.names.end	INFO	-	-	starts=1
+q1440.zone.SetDynamicTimeZoneInformation.dates_given.DynamicDaylightTimeDisabled_0	OK	1	kept	id=1/1 bias=300 std=11-1-2/0 day=3-2-2/-60 dynamic std=11 day=3 disabled=0; 12:00 of July is 8:00; local time - UTC=-300 min
+q1440.zone.SetDynamicTimeZoneInformation.dates_0.DynamicDaylightTimeDisabled_0	OK	1	kept	id=1/1 bias=300 std=11-1-2/0 day=3-2-2/-60 dynamic std=11 day=3 disabled=0; 12:00 of July is 8:00; local time - UTC=-300 min
+q1440.zone.SetDynamicTimeZoneInformation.dates_given.DynamicDaylightTimeDisabled_1	OK	1	kept	id=1/1 bias=300 std=11-1-2/0 day=3-2-2/-60 dynamic std=11 day=3 disabled=1; 12:00 of July is 8:00; local time - UTC=-300 min
+q1440.zone.SetDynamicTimeZoneInformation.dates_0.DynamicDaylightTimeDisabled_1	OK	1	kept	id=0/0 bias=300 std=0-0-0/0 day=0-0-0/-60 dynamic std=0 day=0 disabled=1; 12:00 of July is 7:00; local time - UTC=-300 min
+q1440.zone.SetTimeZoneInformation.dates_given.DynamicDaylightTimeDisabled_0	OK	1	kept	id=1/1 bias=300 std=11-1-2/0 day=3-2-2/-60 dynamic std=11 day=3 disabled=1; 12:00 of July is 8:00; local time - UTC=-300 min
+q1440.zone.SetTimeZoneInformation.dates_0.DynamicDaylightTimeDisabled_0	OK	1	kept	id=0/0 bias=300 std=0-0-0/0 day=0-0-0/-60 dynamic std=0 day=0 disabled=1; 12:00 of July is 7:00; local time - UTC=-300 min
+q1440.zone.privilege_enabled.SetDynamicTimeZoneInformation	OK	1	kept	privilege changed=1, bias afterwards=300
+q1440.zone.privilege_there_not_enabled.SetDynamicTimeZoneInformation	OK	0	1314	privilege changed=1, bias afterwards=0
+q1440.zone.privilege_removed.SetDynamicTimeZoneInformation	OK	0	1314	privilege changed=1, bias afterwards=0
+q1440.zone.privilege_enabled.SetTimeZoneInformation	OK	1	kept	privilege changed=1, bias afterwards=300
+q1440.zone.privilege_there_not_enabled.SetTimeZoneInformation	OK	0	1314	privilege changed=1, bias afterwards=0
+q1440.zone.privilege_removed.SetTimeZoneInformation	OK	0	1314	privilege changed=1, bias afterwards=0
+q1440.zone._localtime64.msvcrt.dll.called_before_the_change	OK	1	kept	12:00 UTC of July: before=12 after the change=12 (_timezone=-1) after _tzset=8; GetLocalTime differs from UTC=1
+q1440.zone._localtime64.msvcrt.dll.first_called_after_the_change	OK	1	kept	12:00 UTC of July: before=-1 after the change=8 (_timezone=-1) after _tzset=8; GetLocalTime differs from UTC=1
+q1440.zone._localtime64.msvcrt.dll._tzset_before_the_change	OK	1	kept	12:00 UTC of July: before=-1 after the change=8 (_timezone=-1) after _tzset=8; GetLocalTime differs from UTC=1
+q1440.zone._localtime64.ucrtbase.dll.called_before_the_change	OK	1	kept	12:00 UTC of July: before=12 after the change=12 (_timezone=0) after _tzset=8; GetLocalTime differs from UTC=1
+q1440.zone._localtime64.ucrtbase.dll.first_called_after_the_change	OK	1	kept	12:00 UTC of July: before=-1 after the change=8 (_timezone=18000) after _tzset=8; GetLocalTime differs from UTC=1
+q1440.zone._localtime64.ucrtbase.dll._tzset_before_the_change	OK	1	kept	12:00 UTC of July: before=-1 after the change=8 (_timezone=18000) after _tzset=8; GetLocalTime differs from UTC=1
+q1440.zone.set_back	OK	1	kept	-
+q1440.zone.end	INFO	-	-	starts=9
+q1440.depend.StartServiceW.dependency_stopped_and_can_run	OK	1	kept	created=1/0 dependency before=1; after less than 1 s: service=4 dependency=4
+q1440.depend.StartServiceW.dependency_running	OK	1	kept	created=1/0 dependency before=4; after less than 1 s: service=4 dependency=4
+q1440.depend.StartServiceW.dependency_name_missing	OK	0	1075	created=1/0 dependency before=1; after less than 1 s: service=1 dependency=1
+q1440.depend.StartServiceW.dependency_disabled	OK	0	1068	created=1/0 dependency before=1; after less than 1 s: service=1 dependency=1
+q1440.depend.StartServiceW.dependency_paused	OK	1	kept	created=1/0 dependency before=7; after less than 1 s: service=4 dependency=7
+q1440.depend.StartServiceW.dependency_ends_at_once_with_0	OK	0	1068	created=1/0 dependency before=1; after less than 1 s: service=1 dependency=1
+q1440.depend.StartServiceW.dependency_ends_at_once_with_5	OK	0	1068	created=1/0 dependency before=1; after less than 1 s: service=1 dependency=1
+q1440.depend.StartServiceW.dependency_stopping_for_2.5_s	OK	0	1068	created=1/0 dependency before=3; after less than 1 s: service=1 dependency=3
+q1440.depend.StartServiceW.dependency_starting_for_1.5_s	OK	1	kept	created=1/0 dependency before=1; after 1 to 2.2 s: service=4 dependency=4
+q1440.depend.StartServiceW.dependency_pauses_at_once	OK	1	kept	created=1/0 dependency before=1; after less than 1 s: service=4 dependency=7
+q1440.depend.StartServiceW.dependency_two:first_missing_second_good	OK	0	1075	created=1/0 dependency before=1; after less than 1 s: service=1 dependency=4
+q1440.depend.StartServiceW.dependency_two:first_good_second_missing	OK	0	1075	created=1/0 dependency before=1; after less than 1 s: service=1 dependency=4
+q1440.depend.StartServiceW.dependency_two:first_good_second_disabled	OK	0	1068	created=1/0 dependency before=1; after less than 1 s: service=1 dependency=4
+q1440.depend.StartServiceW.dependency_group_that_nobody_has	OK	0	1068	created=1/0 dependency before=1; after less than 1 s: service=1 dependency=1
+q1440.depend.StartServiceW.dependency_driver_Beep	OK	1	kept	created=1/0 dependency before=1; after less than 1 s: service=4 dependency=1
+q1440.depend.StartServiceW.dependency_driver_Null	OK	1	kept	created=1/0 dependency before=1; after less than 1 s: service=4 dependency=1
+q1440.depend.StartServiceW.dependency_file_of_the_dependency_missing	OK	0	1068	created=1/0 dependency before=1; after less than 1 s: service=1 dependency=1
+q1440.depend.StartServiceW.dependency_itself	OK	0	6	created=0/1059 dependency before=1; after less than 1 s: service=0 dependency=1
+q1440.depend.StartServiceW.dependency_marked_for_deletion	OK	0	1068	created=1/0 dependency before=1; after less than 1 s: service=1 dependency=1
+q1440.depend.end	INFO	-	-	starts=1

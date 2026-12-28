@@ -1,0 +1,24 @@
+#oracle v2 suite=q1440ftp29 ptr=4 groups=1
+q1440.ftp.whole.normal	OK	0x00000000	-	1 error=0 RETR=1 SIZE=1 | file: 3000 bytes, 0 of the old at the end, attributes=20 created=2001 same_file=1
+q1440.ftp.whole.open.share_0	OK	0x00000000	-	0 error=32 RETR=0 SIZE=0 | the open handle reads 5000 of O | file: 5000 bytes, 5000 of the old at the end, attributes=20 created=2001 same_file=1
+q1440.ftp.whole.open.share_read	OK	0x00000000	-	0 error=32 RETR=0 SIZE=0 | the open handle reads 5000 of O | file: 5000 bytes, 5000 of the old at the end, attributes=20 created=2001 same_file=1
+q1440.ftp.whole.open.share_read_write	OK	0x00000000	-	0 error=32 RETR=0 SIZE=0 | the open handle reads 5000 of O | file: 5000 bytes, 5000 of the old at the end, attributes=20 created=2001 same_file=1
+q1440.ftp.whole.open.share_all	OK	0x00000000	-	0 error=32 RETR=0 SIZE=0 | the open handle reads 5000 of O | file: 5000 bytes, 5000 of the old at the end, attributes=20 created=2001 same_file=1
+q1440.ftp.whole.open_for_writing.share_all	OK	0x00000000	-	0 error=32 RETR=0 SIZE=0 | the open handle reads 5000 of O | file: 5000 bytes, 5000 of the old at the end, attributes=20 created=2001 same_file=1
+q1440.ftp.whole.hidden	OK	0x00000000	-	0 error=5 RETR=0 SIZE=0 | file: 5000 bytes, 5000 of the old at the end, attributes=22 created=2001 same_file=1
+q1440.ftp.whole.system	OK	0x00000000	-	0 error=5 RETR=0 SIZE=0 | file: 5000 bytes, 5000 of the old at the end, attributes=24 created=2001 same_file=1
+q1440.ftp.whole.read_only	OK	0x00000000	-	0 error=5 RETR=0 SIZE=0 | file: 5000 bytes, 5000 of the old at the end, attributes=21 created=2001 same_file=1
+q1440.ftp.whole.not_there	OK	0x00000000	-	1 error=0 RETR=1 SIZE=1 | file: 3000 bytes, 0 of the old at the end, attributes=20 created=now same_file=0
+q1440.ftp.whole.FailIfExists	OK	0x00000000	-	0 error=80 RETR=0 SIZE=0 | file: 5000 bytes, 5000 of the old at the end, attributes=20 created=2001 same_file=1
+q1440.ftp.broken_off.normal	OK	0x00000000	-	1 error=0 RETR=1 SIZE=1 | file: 1500 bytes, 0 of the old at the end, attributes=20 created=2001 same_file=1
+q1440.ftp.broken_off.open.share_0	OK	0x00000000	-	0 error=32 RETR=0 SIZE=0 | the open handle reads 5000 of O | file: 5000 bytes, 5000 of the old at the end, attributes=20 created=2001 same_file=1
+q1440.ftp.broken_off.open.share_read	OK	0x00000000	-	0 error=32 RETR=0 SIZE=0 | the open handle reads 5000 of O | file: 5000 bytes, 5000 of the old at the end, attributes=20 created=2001 same_file=1
+q1440.ftp.broken_off.open.share_read_write	OK	0x00000000	-	0 error=32 RETR=0 SIZE=0 | the open handle reads 5000 of O | file: 5000 bytes, 5000 of the old at the end, attributes=20 created=2001 same_file=1
+q1440.ftp.broken_off.open.share_all	OK	0x00000000	-	0 error=32 RETR=0 SIZE=0 | the open handle reads 5000 of O | file: 5000 bytes, 5000 of the old at the end, attributes=20 created=2001 same_file=1
+q1440.ftp.broken_off.open_for_writing.share_all	OK	0x00000000	-	0 error=32 RETR=0 SIZE=0 | the open handle reads 5000 of O | file: 5000 bytes, 5000 of the old at the end, attributes=20 created=2001 same_file=1
+q1440.ftp.broken_off.hidden	OK	0x00000000	-	0 error=5 RETR=0 SIZE=0 | file: 5000 bytes, 5000 of the old at the end, attributes=22 created=2001 same_file=1
+q1440.ftp.broken_off.system	OK	0x00000000	-	0 error=5 RETR=0 SIZE=0 | file: 5000 bytes, 5000 of the old at the end, attributes=24 created=2001 same_file=1
+q1440.ftp.broken_off.read_only	OK	0x00000000	-	0 error=5 RETR=0 SIZE=0 | file: 5000 bytes, 5000 of the old at the end, attributes=21 created=2001 same_file=1
+q1440.ftp.broken_off.not_there	OK	0x00000000	-	1 error=0 RETR=1 SIZE=1 | file: 1500 bytes, 0 of the old at the end, attributes=20 created=now same_file=0
+q1440.ftp.broken_off.FailIfExists	OK	0x00000000	-	0 error=80 RETR=0 SIZE=0 | file: 5000 bytes, 5000 of the old at the end, attributes=20 created=2001 same_file=1
+q1440.ftp.end	INFO	-	-	starts=1

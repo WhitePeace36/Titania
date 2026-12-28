@@ -1,0 +1,79 @@
+#oracle v2 suite=trap arch=x86 flavor=md os=10.0.26100 product=3 wow64=1 seed=0
+trap.av_read.veh	EXC:C0000005	n=1	-	fl=0x0 ea=lbl+0x0 np=2 i=0,pg+0x10 nest=0 cf=0x1007f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.av_read.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.av_read.seh	EXC:C0000005	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.av_write.veh	EXC:C0000005	n=1	-	fl=0x0 ea=lbl+0x0 np=2 i=0x1,pg+0x18 nest=0 cf=0x1007f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.av_write.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.av_write.seh	EXC:C0000005	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.av_exec.veh	EXC:C0000005	n=1	-	fl=0x0 ea=pg+0x0 np=2 i=0x8,pg+0x0 nest=0 cf=0x1007f pc=pg+0x0 sp=-0x4 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.av_exec.cont	OK	reached	-	sp=-0x4 ef=0x91 mx=1f80 gpr== xmm==
+trap.av_exec.seh	EXC:C0000005	filter	-	pc=pg+0x0 sp=-0x4 same=1
+trap.guard_read.veh	EXC:80000001	n=1	-	fl=0x0 ea=lbl+0x0 np=2 i=0,pg+0x20 nest=0 cf=0x1007f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.guard_read.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm== mem=page
+trap.guard_read.query	OK	-	-	prot=0x4
+trap.guard_read.second	OK	n=0	-	-
+trap.guard_read.second_cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm== mem=page
+trap.guard_read.rearm	OK	1	-	old=0x4 prot=0x104
+trap.guard_read.third	EXC:80000001	n=1	-	fl=0x0 ea=lbl+0x0 np=2 i=0,pg+0x20 nest=0 cf=0x1007f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.guard_read.seh	EXC:80000001	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.guard_write.veh	EXC:80000001	n=1	-	fl=0x0 ea=lbl+0x0 np=2 i=0x1,pg+0x28 nest=0 cf=0x1007f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.guard_write.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm== mem=0x4755415280a50000
+trap.guard_write.query	OK	-	-	prot=0x4
+trap.guard_write.second	OK	n=0	-	-
+trap.guard_write.second_cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm== mem=0x4755415280a50000
+trap.guard_write.rearm	OK	1	-	old=0x4 prot=0x104
+trap.guard_write.third	EXC:80000001	n=1	-	fl=0x0 ea=lbl+0x0 np=2 i=0x1,pg+0x28 nest=0 cf=0x1007f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.guard_write.seh	EXC:80000001	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.ud2.veh	EXC:C000001D	n=1	-	fl=0x0 ea=lbl+0x0 np=0 nest=0 cf=0x1007f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.ud2.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.ud2.seh	EXC:C000001D	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.int3.veh	EXC:80000003	n=1	-	fl=0x0 ea=lbl+0x0 np=1 i=0 nest=0 cf=0x1007f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.int3.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.int3.seh	EXC:80000003	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.int3_cd.veh	EXC:80000003	n=1	-	fl=0x0 ea=lbl+0x1 np=1 i=0 nest=0 cf=0x1007f pc=lbl+0x1 sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.int3_cd.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.int3_cd.seh	EXC:80000003	filter	-	pc=lbl+0x1 sp=+0x0 same=1
+trap.div0.veh	EXC:C0000094	n=1	-	fl=0x0 ea=lbl+0x0 np=0 nest=0 cf=0x1007f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.div0.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.div0.seh	EXC:C0000094	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.int_min_div.veh	EXC:C0000095	n=1	-	fl=0x0 ea=lbl+0x0 np=0 nest=0 cf=0x1007f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.int_min_div.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.int_min_div.seh	EXC:C0000095	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.hlt.veh	EXC:C0000096	n=1	-	fl=0x0 ea=lbl+0x0 np=0 nest=0 cf=0x1007f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.hlt.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.hlt.seh	EXC:C0000096	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.cli.veh	EXC:C0000096	n=1	-	fl=0x0 ea=lbl+0x0 np=0 nest=0 cf=0x1007f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.cli.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.cli.seh	EXC:C0000096	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.sse_xm.veh	EXC:C00002B5	n=1	-	fl=0x0 ea=lbl+0x0 np=2 i=0,0x1d84 nest=0 cf=0x1007f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1d84 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.sse_xm.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1d84 gpr== xmm==
+trap.sse_xm.seh	EXC:C000008E	filter	-	pc=lbl+0x0 sp=+0x0 same=1
+trap.tf_step.veh	EXC:80000004	n=2	-	fl=0x0 ea=lbl+0xa np=0 nest=0 cf=0x1007f pc=lbl+0xa sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.tf_step.veh2	EXC:80000004	-	-	fl=0x0 ea=lbl+0xb np=0 nest=0 cf=0x1007f pc=lbl+0xb sp=-0x4 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.tf_step.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm== img=0x191
+trap.ctx_restore.veh	EXC:C000001D	n=1	-	fl=0x0 ea=lbl+0x0 np=0 nest=0 cf=0x1007f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+trap.ctx_restore.cont	OK	reached	-	sp=+0x0 ef=0x844 mx=7fa0 gpr== xmm==
+trap.capture.veh	OK	n=0	-	-
+trap.capture.cont	OK	reached	-	sp=+0x0 ef=0x91 mx=1f80 gpr== xmm==
+trap.capture.ctx	OK	-	-	cf=0x10007 pc=0x8e100000 sp=exe+0x9008 ef=0x91 mx=na dr=na seg=23/2b/2b/2b/53/2b gpr=ebp:0x8eb00000 xmm=na
+raise.n0	EXC:E0007001	returned	-	fl=0x0 np=0 ea=kernelbase.dll! info=ok nest=0 cf=0x1007f pc=kernelbase.dll!
+raise.n1	EXC:E0007001	returned	-	fl=0x0 np=1 ea=kernelbase.dll! info=ok nest=0 cf=0x1007f pc=kernelbase.dll!
+raise.n15	EXC:E0007001	returned	-	fl=0x0 np=15 ea=kernelbase.dll! info=ok nest=0 cf=0x1007f pc=kernelbase.dll!
+raise.n16	EXC:E0007001	returned	-	fl=0x0 np=15 ea=kernelbase.dll! info=ok nest=0 cf=0x1007f pc=kernelbase.dll!
+raise.nullargs	EXC:E0007001	returned	-	fl=0x0 np=0 ea=kernelbase.dll! info=ok nest=0 cf=0x1007f pc=kernelbase.dll!
+raise.flags6	EXC:E0007001	returned	-	fl=0x0 np=2 ea=kernelbase.dll! info=ok nest=0 cf=0x1007f pc=kernelbase.dll!
+veh.order.basic	OK	CAByx	-	-
+veh.remove	OK	-	-	veh=1/0 vch=1/0
+veh.order.a_cont	OK	CAyx	-	-
+veh.order.vch_cont	OK	CABy	-	-
+veh.order.seh_vch	OK	fyx	-	-
+seh.noncont.1	EXC:E0007004	-	-	fl=0x1 nest=00000000
+seh.noncont.2	EXC:C0000025	-	-	fl=0x1 nest=E0007004
+child.fastfail.exit	OK	exit=C0000409	-	-
+child.unhand_av.exit	OK	exit=C0000005	-	-
+child.unhand_ud2.exit	OK	exit=C000001D	-	-
+child.uef_av.filter	EXC:C0000005	-	-	fl=0x0 ea=lbl+0x0 np=2 i=0,pg+0x10 nest=0 cf=0x1007f pc=lbl+0x0 sp=+0x0 ef=0x91 mx=1f80 dr=0/0 seg=23/2b/2b/2b/53/2b gpr== xmm==
+child.uef_av.exit	OK	exit=C0000005	-	-
+child.noncont_veh.1	EXC:E0007003	-	-	fl=0x1 ea=kernelbase.dll! np=1 i=0x1000 nest=0
+child.noncont_veh.returned	OK	-	-	-
+child.noncont_veh.exit	OK	exit=00000000	-	-

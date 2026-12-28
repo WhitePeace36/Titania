@@ -1,0 +1,376 @@
+#oracle v2 suite=q1440files26 ptr=8 groups=8
+q1440.over.CopyFileW.target_80	OK	0x00000000	-	target before=80; result=yes; target=20 "new" source=20
+q1440.over.CopyFileW.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.CopyFileW.target_2	OK	0x00000000	-	target before=2; result=no/5; target=2 "old text" source=20
+q1440.over.CopyFileW.target_4	OK	0x00000000	-	target before=4; result=no/5; target=4 "old text" source=20
+q1440.over.CopyFileW.target_6	OK	0x00000000	-	target before=6; result=no/5; target=6 "old text" source=20
+q1440.over.CopyFileW.target_20	OK	0x00000000	-	target before=20; result=yes; target=20 "new" source=20
+q1440.over.CopyFileW.target_22	OK	0x00000000	-	target before=22; result=no/5; target=22 "old text" source=20
+q1440.over.CopyFileW.target_24	OK	0x00000000	-	target before=24; result=no/5; target=24 "old text" source=20
+q1440.over.CopyFileW.target_26	OK	0x00000000	-	target before=26; result=no/5; target=26 "old text" source=20
+q1440.over.CopyFileW.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.CopyFileW.target_100	OK	0x00000000	-	target before=100; result=yes; target=120 "new" source=20
+q1440.over.CopyFileW.target_2000	OK	0x00000000	-	target before=2000; result=yes; target=2020 "new" source=20
+q1440.over.CopyFileExW.target_80	OK	0x00000000	-	target before=80; result=yes; target=20 "new" source=20
+q1440.over.CopyFileExW.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.CopyFileExW.target_2	OK	0x00000000	-	target before=2; result=no/5; target=2 "old text" source=20
+q1440.over.CopyFileExW.target_4	OK	0x00000000	-	target before=4; result=no/5; target=4 "old text" source=20
+q1440.over.CopyFileExW.target_6	OK	0x00000000	-	target before=6; result=no/5; target=6 "old text" source=20
+q1440.over.CopyFileExW.target_20	OK	0x00000000	-	target before=20; result=yes; target=20 "new" source=20
+q1440.over.CopyFileExW.target_22	OK	0x00000000	-	target before=22; result=no/5; target=22 "old text" source=20
+q1440.over.CopyFileExW.target_24	OK	0x00000000	-	target before=24; result=no/5; target=24 "old text" source=20
+q1440.over.CopyFileExW.target_26	OK	0x00000000	-	target before=26; result=no/5; target=26 "old text" source=20
+q1440.over.CopyFileExW.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.CopyFileExW.target_100	OK	0x00000000	-	target before=100; result=yes; target=120 "new" source=20
+q1440.over.CopyFileExW.target_2000	OK	0x00000000	-	target before=2000; result=yes; target=2020 "new" source=20
+q1440.over.CopyFile2.target_80	OK	0x00000000	-	target before=80; result=0/0; target=20 "new" source=20
+q1440.over.CopyFile2.target_1	OK	0x00000000	-	target before=1; result=80070005/5; target=1 "old text" source=20
+q1440.over.CopyFile2.target_2	OK	0x00000000	-	target before=2; result=80070005/5; target=2 "old text" source=20
+q1440.over.CopyFile2.target_4	OK	0x00000000	-	target before=4; result=80070005/5; target=4 "old text" source=20
+q1440.over.CopyFile2.target_6	OK	0x00000000	-	target before=6; result=80070005/5; target=6 "old text" source=20
+q1440.over.CopyFile2.target_20	OK	0x00000000	-	target before=20; result=0/0; target=20 "new" source=20
+q1440.over.CopyFile2.target_22	OK	0x00000000	-	target before=22; result=80070005/5; target=22 "old text" source=20
+q1440.over.CopyFile2.target_24	OK	0x00000000	-	target before=24; result=80070005/5; target=24 "old text" source=20
+q1440.over.CopyFile2.target_26	OK	0x00000000	-	target before=26; result=80070005/5; target=26 "old text" source=20
+q1440.over.CopyFile2.target_3	OK	0x00000000	-	target before=3; result=80070005/5; target=3 "old text" source=20
+q1440.over.CopyFile2.target_100	OK	0x00000000	-	target before=100; result=0/0; target=120 "new" source=20
+q1440.over.CopyFile2.target_2000	OK	0x00000000	-	target before=2000; result=0/0; target=2020 "new" source=20
+q1440.over.CopyFileW.fail_if_exists.target_80	OK	0x00000000	-	target before=80; result=no/80; target=80 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_1	OK	0x00000000	-	target before=1; result=no/80; target=1 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_2	OK	0x00000000	-	target before=2; result=no/80; target=2 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_4	OK	0x00000000	-	target before=4; result=no/80; target=4 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_6	OK	0x00000000	-	target before=6; result=no/80; target=6 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_20	OK	0x00000000	-	target before=20; result=no/80; target=20 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_22	OK	0x00000000	-	target before=22; result=no/80; target=22 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_24	OK	0x00000000	-	target before=24; result=no/80; target=24 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_26	OK	0x00000000	-	target before=26; result=no/80; target=26 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_3	OK	0x00000000	-	target before=3; result=no/80; target=3 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_100	OK	0x00000000	-	target before=100; result=no/80; target=100 "old text" source=20
+q1440.over.CopyFileW.fail_if_exists.target_2000	OK	0x00000000	-	target before=2000; result=no/80; target=2000 "old text" source=20
+q1440.over.ReplaceFileW.target_80	OK	0x00000000	-	target before=80; result=yes; target=20 "new" source gone
+q1440.over.ReplaceFileW.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.ReplaceFileW.target_2	OK	0x00000000	-	target before=2; result=yes; target=22 "new" source gone
+q1440.over.ReplaceFileW.target_4	OK	0x00000000	-	target before=4; result=yes; target=24 "new" source gone
+q1440.over.ReplaceFileW.target_6	OK	0x00000000	-	target before=6; result=yes; target=26 "new" source gone
+q1440.over.ReplaceFileW.target_20	OK	0x00000000	-	target before=20; result=yes; target=20 "new" source gone
+q1440.over.ReplaceFileW.target_22	OK	0x00000000	-	target before=22; result=yes; target=22 "new" source gone
+q1440.over.ReplaceFileW.target_24	OK	0x00000000	-	target before=24; result=yes; target=24 "new" source gone
+q1440.over.ReplaceFileW.target_26	OK	0x00000000	-	target before=26; result=yes; target=26 "new" source gone
+q1440.over.ReplaceFileW.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.ReplaceFileW.target_100	OK	0x00000000	-	target before=100; result=yes; target=120 "new" source gone
+q1440.over.ReplaceFileW.target_2000	OK	0x00000000	-	target before=2000; result=yes; target=2020 "new" source gone
+q1440.over.ReplaceFileW.with_backup.target_80	OK	0x00000000	-	target before=80; result=yes; target=20 "new" source gone backup=20 "old text"
+q1440.over.ReplaceFileW.with_backup.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20 no backup
+q1440.over.ReplaceFileW.with_backup.target_2	OK	0x00000000	-	target before=2; result=yes; target=22 "new" source gone backup=22 "old text"
+q1440.over.ReplaceFileW.with_backup.target_4	OK	0x00000000	-	target before=4; result=yes; target=24 "new" source gone backup=24 "old text"
+q1440.over.ReplaceFileW.with_backup.target_6	OK	0x00000000	-	target before=6; result=yes; target=26 "new" source gone backup=26 "old text"
+q1440.over.ReplaceFileW.with_backup.target_20	OK	0x00000000	-	target before=20; result=yes; target=20 "new" source gone backup=20 "old text"
+q1440.over.ReplaceFileW.with_backup.target_22	OK	0x00000000	-	target before=22; result=yes; target=22 "new" source gone backup=22 "old text"
+q1440.over.ReplaceFileW.with_backup.target_24	OK	0x00000000	-	target before=24; result=yes; target=24 "new" source gone backup=24 "old text"
+q1440.over.ReplaceFileW.with_backup.target_26	OK	0x00000000	-	target before=26; result=yes; target=26 "new" source gone backup=26 "old text"
+q1440.over.ReplaceFileW.with_backup.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20 no backup
+q1440.over.ReplaceFileW.with_backup.target_100	OK	0x00000000	-	target before=100; result=yes; target=120 "new" source gone backup=120 "old text"
+q1440.over.ReplaceFileW.with_backup.target_2000	OK	0x00000000	-	target before=2000; result=yes; target=2020 "new" source gone backup=2020 "old text"
+q1440.over.MoveFileExW.REPLACE.target_80	OK	0x00000000	-	target before=80; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.MoveFileExW.REPLACE.target_2	OK	0x00000000	-	target before=2; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_4	OK	0x00000000	-	target before=4; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_6	OK	0x00000000	-	target before=6; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_20	OK	0x00000000	-	target before=20; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_22	OK	0x00000000	-	target before=22; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_24	OK	0x00000000	-	target before=24; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_26	OK	0x00000000	-	target before=26; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.MoveFileExW.REPLACE.target_100	OK	0x00000000	-	target before=100; result=yes; target=20 "new" source gone
+q1440.over.MoveFileExW.REPLACE.target_2000	OK	0x00000000	-	target before=2000; result=yes; target=20 "new" source gone
+q1440.over.CreateFileW.CREATE_ALWAYS.target_80	OK	0x00000000	-	target before=80; result=yes/183; target=20 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_2	OK	0x00000000	-	target before=2; result=no/5; target=2 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_4	OK	0x00000000	-	target before=4; result=no/5; target=4 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_6	OK	0x00000000	-	target before=6; result=no/5; target=6 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_20	OK	0x00000000	-	target before=20; result=yes/183; target=20 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_22	OK	0x00000000	-	target before=22; result=no/5; target=22 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_24	OK	0x00000000	-	target before=24; result=no/5; target=24 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_26	OK	0x00000000	-	target before=26; result=no/5; target=26 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_100	OK	0x00000000	-	target before=100; result=yes/183; target=120 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.target_2000	OK	0x00000000	-	target before=2000; result=yes/183; target=2020 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_80	OK	0x00000000	-	target before=80; result=yes/183; target=20 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_2	OK	0x00000000	-	target before=2; result=yes/183; target=22 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_4	OK	0x00000000	-	target before=4; result=yes/183; target=24 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_6	OK	0x00000000	-	target before=6; result=yes/183; target=26 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_20	OK	0x00000000	-	target before=20; result=yes/183; target=20 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_22	OK	0x00000000	-	target before=22; result=yes/183; target=22 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_24	OK	0x00000000	-	target before=24; result=yes/183; target=24 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_26	OK	0x00000000	-	target before=26; result=yes/183; target=26 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_100	OK	0x00000000	-	target before=100; result=yes/183; target=120 "" source=20
+q1440.over.CreateFileW.CREATE_ALWAYS.same_attributes.target_2000	OK	0x00000000	-	target before=2000; result=yes/183; target=2020 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_80	OK	0x00000000	-	target before=80; result=yes/0; target=20 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_2	OK	0x00000000	-	target before=2; result=yes/0; target=22 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_4	OK	0x00000000	-	target before=4; result=yes/0; target=24 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_6	OK	0x00000000	-	target before=6; result=yes/0; target=26 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_20	OK	0x00000000	-	target before=20; result=yes/0; target=20 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_22	OK	0x00000000	-	target before=22; result=yes/0; target=22 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_24	OK	0x00000000	-	target before=24; result=yes/0; target=24 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_26	OK	0x00000000	-	target before=26; result=yes/0; target=26 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_100	OK	0x00000000	-	target before=100; result=yes/0; target=120 "" source=20
+q1440.over.CreateFileW.TRUNCATE_EXISTING.target_2000	OK	0x00000000	-	target before=2000; result=yes/0; target=2020 "" source=20
+q1440.over.CopyFileExW.from_a_hidden_file.target_80	OK	0x00000000	-	target before=80; result=yes; target=22 "new" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_2	OK	0x00000000	-	target before=2; result=yes; target=22 "new" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_4	OK	0x00000000	-	target before=4; result=no/5; target=4 "old text" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_6	OK	0x00000000	-	target before=6; result=no/5; target=6 "old text" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_20	OK	0x00000000	-	target before=20; result=yes; target=22 "new" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_22	OK	0x00000000	-	target before=22; result=yes; target=22 "new" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_24	OK	0x00000000	-	target before=24; result=no/5; target=24 "old text" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_26	OK	0x00000000	-	target before=26; result=no/5; target=26 "old text" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_100	OK	0x00000000	-	target before=100; result=yes; target=122 "new" source=2
+q1440.over.CopyFileExW.from_a_hidden_file.target_2000	OK	0x00000000	-	target before=2000; result=yes; target=2022 "new" source=2
+q1440.over.CopyFileExW.from_a_read_only_file.target_80	OK	0x00000000	-	target before=80; result=yes; target=21 "new" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_2	OK	0x00000000	-	target before=2; result=no/5; target=2 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_4	OK	0x00000000	-	target before=4; result=no/5; target=4 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_6	OK	0x00000000	-	target before=6; result=no/5; target=6 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_20	OK	0x00000000	-	target before=20; result=yes; target=21 "new" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_22	OK	0x00000000	-	target before=22; result=no/5; target=22 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_24	OK	0x00000000	-	target before=24; result=no/5; target=24 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_26	OK	0x00000000	-	target before=26; result=no/5; target=26 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_100	OK	0x00000000	-	target before=100; result=yes; target=121 "new" source=1
+q1440.over.CopyFileExW.from_a_read_only_file.target_2000	OK	0x00000000	-	target before=2000; result=yes; target=2021 "new" source=1
+q1440.over.DeleteFileW.target_80	OK	0x00000000	-	target before=80; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_1	OK	0x00000000	-	target before=1; result=no/5; target=1 "old text" source=20
+q1440.over.DeleteFileW.target_2	OK	0x00000000	-	target before=2; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_4	OK	0x00000000	-	target before=4; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_6	OK	0x00000000	-	target before=6; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_20	OK	0x00000000	-	target before=20; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_22	OK	0x00000000	-	target before=22; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_24	OK	0x00000000	-	target before=24; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_26	OK	0x00000000	-	target before=26; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_3	OK	0x00000000	-	target before=3; result=no/5; target=3 "old text" source=20
+q1440.over.DeleteFileW.target_100	OK	0x00000000	-	target before=100; result=yes; target gone source=20
+q1440.over.DeleteFileW.target_2000	OK	0x00000000	-	target before=2000; result=yes; target gone source=20
+q1440.over.end	INFO	-	-	starts=1
+q1440.ren.NtSetInformationFile_10.[new]	OK	0x00000000	-	00000000 e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[new.]	OK	0x00000000	-	00000000 e={[d],[new.],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[new ]	OK	0x00000000	-	00000000 e={[d],[new ],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[new..]	OK	0x00000000	-	00000000 e={[d],[new..],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[there]	OK	0x00000000	-	00000000 e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.NtSetInformationFile_10.[there\]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[there.]	OK	0x00000000	-	00000000 e={[d],[there],[there.]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[d\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[d\new.]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[..\f\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[..\e\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[.\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[d/new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[new\]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[\new]	OK	0x00000000	-	C0000034 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[]	OK	0x00000000	-	C0000004 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[new:x]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[:x]	OK	0x00000000	-	00000000 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[%A\e\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[%A\e\new.]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[%A\e\there\]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[%A\f\..\e\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[%N\e\new.]	OK	0x00000000	-	00000000 e={[d],[new.],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[%N\e\there\]	OK	0x00000000	-	00000000 e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.NtSetInformationFile_10.[%N\f\..\e\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[%N/e/new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[nul]	OK	0x00000000	-	00000000 e={[d],[nul],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[con.txt]	OK	0x00000000	-	00000000 e={[con.txt],[d],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[ne*w]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.[new	]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfo.[new.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfo.[new ]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfo.[new..]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfo.[there]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[there]} there=there
+q1440.ren.FileRenameInfo.[there\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[there]} there=there
+q1440.ren.FileRenameInfo.[there.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[there]} there=there
+q1440.ren.FileRenameInfo.[d\new]	OK	0x00000000	-	 SetFileInformationByHandle=no/3 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[d\new.]	OK	0x00000000	-	 SetFileInformationByHandle=no/3 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[..\f\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={[new]} cur={} there=there
+q1440.ren.FileRenameInfo.[..\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[.\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfo.[d/new]	OK	0x00000000	-	 SetFileInformationByHandle=no/3 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[new\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfo.[\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[]	OK	0x00000000	-	 SetFileInformationByHandle=no/24 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[new:x]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[:x]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[%A\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[%A\e\new.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[%A\e\there\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.FileRenameInfo.[%A\f\..\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[%N\e\new.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new.],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[%N\e\there\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.FileRenameInfo.[%N\f\..\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[%N/e/new]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[nul]	OK	0x00000000	-	 SetFileInformationByHandle=no/17 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[con.txt]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[con.txt]} there=there
+q1440.ren.FileRenameInfo.[ne*w]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfo.[new	]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[new]	OK	0x00000000	-	00000000 e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[new.]	OK	0x00000000	-	00000000 e={[d],[new.],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[new ]	OK	0x00000000	-	00000000 e={[d],[new ],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[new..]	OK	0x00000000	-	00000000 e={[d],[new..],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[there]	OK	0x00000000	-	00000000 e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[there\]	OK	0x00000000	-	00000000 e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[there.]	OK	0x00000000	-	00000000 e={[d],[there],[there.]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[d\new]	OK	0x00000000	-	00000000 e={[d],[there]} e\d={[new]} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[d\new.]	OK	0x00000000	-	00000000 e={[d],[there]} e\d={[new.]} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[..\f\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[..\e\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[.\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[d/new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[new\]	OK	0x00000000	-	00000000 e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[\new]	OK	0x00000000	-	C000000D e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[]	OK	0x00000000	-	C0000004 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[new:x]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[:x]	OK	0x00000000	-	C000000D e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%A\e\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%A\e\new.]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%A\e\there\]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%A\f\..\e\new]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%N\e\new.]	OK	0x00000000	-	C000000D e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%N\e\there\]	OK	0x00000000	-	C000000D e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%N\f\..\e\new]	OK	0x00000000	-	C000000D e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[%N/e/new]	OK	0x00000000	-	C000000D e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[nul]	OK	0x00000000	-	00000000 e={[d],[nul],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[con.txt]	OK	0x00000000	-	00000000 e={[con.txt],[d],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[ne*w]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.NtSetInformationFile_10.root_is_the_folder.[new	]	OK	0x00000000	-	C0000033 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfoEx.[new.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfoEx.[new ]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfoEx.[new..]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfoEx.[there]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[there]} there=there
+q1440.ren.FileRenameInfoEx.[there\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[there]} there=there
+q1440.ren.FileRenameInfoEx.[there.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[there]} there=there
+q1440.ren.FileRenameInfoEx.[d\new]	OK	0x00000000	-	 SetFileInformationByHandle=no/3 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[d\new.]	OK	0x00000000	-	 SetFileInformationByHandle=no/3 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[..\f\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={[new]} cur={} there=there
+q1440.ren.FileRenameInfoEx.[..\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[.\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfoEx.[d/new]	OK	0x00000000	-	 SetFileInformationByHandle=no/3 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[new\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[new]} there=there
+q1440.ren.FileRenameInfoEx.[\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[]	OK	0x00000000	-	 SetFileInformationByHandle=no/24 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[new:x]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[:x]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[%A\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[%A\e\new.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[%A\e\there\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.FileRenameInfoEx.[%A\f\..\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[%N\e\new.]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[new.],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[%N\e\there\]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={} there=old
+q1440.ren.FileRenameInfoEx.[%N\f\..\e\new]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[%N/e/new]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[nul]	OK	0x00000000	-	 SetFileInformationByHandle=no/17 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[con.txt]	OK	0x00000000	-	 SetFileInformationByHandle=yes e={[d],[there]} e\d={} f={} cur={[con.txt]} there=there
+q1440.ren.FileRenameInfoEx.[ne*w]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.FileRenameInfoEx.[new	]	OK	0x00000000	-	 SetFileInformationByHandle=no/123 e={[d],[old],[there]} e\d={} f={} cur={} there=there
+q1440.ren.end	INFO	-	-	starts=1
+q1440.rel32.end	INFO	-	-	starts=1
+q1440.nt32.end	INFO	-	-	starts=1
+q1440.cmd.copy a+b c	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB c=AABB^Z
+q1440.cmd.copy /b a+b c	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB c=AABB
+q1440.cmd.copy /y a+b c	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB c=AABB^Z
+q1440.cmd.copy a+b	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AABB^Z b=BB
+q1440.cmd.copy a,b c	OK	0x00000000	-	code=1 says "The syntax of the command is incorrect.|" a=AA b=BB
+q1440.cmd.copy a + b c	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB c=AABB^Z
+q1440.cmd.copy a*+b c	OK	0x00000000	-	code=0 says "a|a1|b|        1 file(s) copied.|" a=AA b=BB c=AAA1BB^Z
+q1440.cmd.copy a+missing c	OK	0x00000000	-	code=0 says "a|        1 file(s) copied.|" a=AA b=BB c=AA^Z
+q1440.cmd.copy missing+b c	OK	0x00000000	-	code=1 says "The system cannot find the file specified.|" a=AA b=BB
+q1440.cmd.copy missing1+missing2 c	OK	0x00000000	-	code=1 says "The system cannot find the file specified.|" a=AA b=BB
+q1440.cmd.copy a c	OK	0x00000000	-	code=0 says "        1 file(s) copied.|" a=AA b=BB c=AA
+q1440.cmd.copy /a a c	OK	0x00000000	-	code=0 says "        1 file(s) copied.|" a=AA b=BB c=AA^Z
+q1440.cmd.copy a+b+a c	OK	0x00000000	-	code=0 says "a|b|a|        1 file(s) copied.|" a=AA b=BB c=AABBAA^Z
+q1440.cmd.copy a? c	OK	0x00000000	-	code=0 says "a|a1|        1 file(s) copied.|" a=AA b=BB c=AAA1^Z
+q1440.cmd.copy a+b d	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB d\a=AABB^Z
+q1440.cmd.copy a+b d\x	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB d\x=AABB^Z
+q1440.cmd.copy a+nul c	OK	0x00000000	-	code=0 says "a|nul|        1 file(s) copied.|" a=AA b=BB c=AA^Z
+q1440.cmd.copy a+,,	OK	0x00000000	-	code=0 says "        1 file(s) copied.|" a=AA b=BB
+q1440.cmd.copy /v a+b c	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB c=AABB^Z
+q1440.cmd.copy a+b nul	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AA b=BB
+q1440.cmd.copy /b a+b a	OK	0x00000000	-	code=0 says "a|b|        1 file(s) copied.|" a=AABB b=BB
+q1440.cmd.copy /b a+b b	OK	0x00000000	-	code=0 says "a|        1 file(s) copied.|" a=AA b=AA
+q1440.cmd.copy missing c	OK	0x00000000	-	code=1 says "The system cannot find the file specified.|" a=AA b=BB
+q1440.cmd.copy a b+c	OK	0x00000000	-	code=1 says "The syntax of the command is incorrect.|" a=AA b=BB
+q1440.cmd.end	INFO	-	-	starts=1
+q1440.hive.HKLM_and_HKLM	OK	0x00000000	-	RegSaveKey=0; first=0 second=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.HKLM_and_HKU	OK	0x00000000	-	RegSaveKey=0; first=0 second=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.HKU_and_HKLM	OK	0x00000000	-	RegSaveKey=0; first=0 second=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.HKU_and_HKU	OK	0x00000000	-	RegSaveKey=0; first=0 second=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.HKLM_and_RegLoadAppKey	OK	0x00000000	-	RegSaveKey=0; first=0 second, RegLoadAppKey=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.RegLoadAppKey_and_HKLM	OK	0x00000000	-	RegSaveKey=0; RegLoadAppKey=0 second=32; seen by the first: {first,from_a}; loaded again=0 {first,from_a}
+q1440.hive.RegLoadAppKey_twice	OK	0x00000000	-	RegSaveKey=0; RegLoadAppKey=0 second, RegLoadAppKey=0; seen by the first: {first,from_a,from_b} by the second: {first,from_a,from_b}; loaded again=0 {first,from_a,from_b}
+q1440.hive.HKLM_and_HKLM.another_process	OK	0x00000000	-	RegSaveKey=0; first=0 second, in another process=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.HKLM_same_name_twice	OK	0x00000000	-	RegSaveKey=0; first=0 second=0; seen by the first: {first,from_a,from_b}; unload=0; loaded again=0 {first,from_a,from_b}
+q1440.hive.HKLM_and_HKLM.name_by_another_path	OK	0x00000000	-	RegSaveKey=0; first=0 second=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.HKLM_and_HKLM.a_copy_of_the_file	OK	0x00000000	-	RegSaveKey=0; first=0 second=0; seen by the first: {first,from_a} by the second: {first,from_b}; unload=0 unload the second=0; loaded again=0 {first,from_a}
+q1440.hive.HKLM_twice_with_a_hard_link	OK	0x00000000	-	RegSaveKey=0; first=0 second=32; seen by the first: {first,from_a}; unload=0; loaded again=0 {first,from_a}
+q1440.hive.end	INFO	-	-	starts=1
+q1440.nul.NtDeleteKey	OK	0x00000000	-	NtCreateKey(a NUL b)=00000000 NtDeleteKey=0; opened again=C0000034; the parent goes=0
+q1440.nul.RegDeleteTreeW_above	OK	0x00000000	-	NtCreateKey(a NUL b)=00000000 RegDeleteTreeW=2; opened again=00000000 ; then NtDeleteKey=0; the parent goes=0
+q1440.nul.RegDeleteKeyW(a)	OK	0x00000000	-	NtCreateKey(a NUL b)=00000000 RegDeleteKeyW=2; opened again=00000000 ; then NtDeleteKey=0; the parent goes=0
+q1440.nul.NtDeleteKey_of_the_parent	OK	0x00000000	-	NtCreateKey(a NUL b)=00000000 NtDeleteKey=C0000121; opened again=00000000 ; then NtDeleteKey=0; the parent goes=0
+q1440.nul.RegRenameKey	OK	0x00000000	-	NtCreateKey(a NUL b)=00000000 RegRenameKey=0; opened again=C0000034; the parent goes=0
+q1440.nul.RegEnumKeyEx	OK	0x00000000	-	NtCreateKey(a NUL b)=00000000 RegEnumKeyExW=0 length=3 name=a; opened again=00000000 ; then NtDeleteKey=0; the parent goes=0
+q1440.nul.end	INFO	-	-	starts=1
+q1440.vers.C:\Windows\System32\Speech\Common\sapi.dll	OK	0x00000000	-	version 5.3.32405.0 type=2 subtype=0 os=40004 product=5.3
+q1440.vers.C:\Windows\System32\sapi.dll	OK	0x00000000	-	version none/2
+q1440.vers.C:\Windows\twain_32.dll	OK	0x00000000	-	version 1.7.1.3 type=2 subtype=0 os=10004 product=1.7
+q1440.vers.C:\Windows\System32\twain_32.dll	OK	0x00000000	-	version none/2
+q1440.vers.C:\Windows\System32\msxml.dll	OK	0x00000000	-	version none/2
+q1440.vers.C:\Windows\System32\d3drm.dll	OK	0x00000000	-	version none/2
+q1440.vers.C:\Windows\System32\dplay.dll	OK	0x00000000	-	version none/2
+q1440.vers.C:\Windows\System32\wnaspi32.dll	OK	0x00000000	-	version none/2
+q1440.vers.C:\Windows\System32\winmm.dll	OK	0x00000000	-	version 6.2.26100.7309 type=2 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\winspool.drv	OK	0x00000000	-	version 6.2.26100.33822 type=3 subtype=1 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\wshom.ocx	OK	0x00000000	-	version 6.2.26100.33648 type=2 subtype=0 os=4 product=10.0
+q1440.vers.C:\Windows\System32\wscript.exe	OK	0x00000000	-	version 6.2.26100.33648 type=1 subtype=0 os=4 product=10.0
+q1440.vers.C:\Windows\explorer.exe	OK	0x00000000	-	version 6.2.26100.33822 type=1 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\notepad.exe	OK	0x00000000	-	version 6.2.26100.7309 type=1 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\regedit.exe	OK	0x00000000	-	version 6.2.26100.33648 type=1 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\kernel32.dll	OK	0x00000000	-	version 6.2.26100.34029 type=2 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\drivers\ntfs.sys	OK	0x00000000	-	version 6.2.26100.34029 type=3 subtype=7 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\drivers\tcpip.sys	OK	0x00000000	-	version 6.2.26100.34029 type=3 subtype=6 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\win32k.sys	OK	0x00000000	-	version 6.2.26100.34029 type=3 subtype=7 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\hal.dll	OK	0x00000000	-	version 6.2.26100.32860 type=2 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\ntoskrnl.exe	OK	0x00000000	-	version 6.2.26100.34029 type=1 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\twain.dll	OK	0x00000000	-	version none/2
+q1440.vers.C:\Windows\System32\dpnet.dll	OK	0x00000000	-	version 10.0.26100.32860 type=2 subtype=0 os=40004 product=10.0
+q1440.vers.C:\Windows\System32\quartz.dll	OK	0x00000000	-	version 6.2.26100.33648 type=2 subtype=0 os=40004 product=10.0
+q1440.vers.System32.w.count	OK	0x00000000	-	files=292 versions=24
+q1440.vers.System32.w.6.2.26100.34029	OK	0x00000000	-	51: Windows.System.Launcher.dll Windows.UI.Core.TextInput.dll Windows.UI.Immersive.dll Windows.UI.Logon.dll Windows.UI.Xaml.dll Windows.UI.Xaml.Maps.dll Windows.Web.Http.dll WindowsCodecs.dll winethc.dll winhttp.dll winload.exe winlogon.exe winnsi.dll winresume.exe WinSCard.dll winsrvext.dll winsta.dll WinTypes.dll winusb.dll wkscli.dll wkssvc.dll wlanapi.dll wlanhlp.dll wlanmsm.dll wlansec.dll wlansvc.dll wlansvcpal.dll wldp.dll WMVDECOD.DLL WordBreakers.dll WorkFolders.exe WorkfoldersControl.dll WorkFoldersShell.dll workfolderssvc.dll wow64.dll wow64base.dll wow64con.dll wow64cpu.dll wow64win.dll wpdbusenum.dll WPDShextAutoplay.exe wpncore.dll wpnservice.dll wpx.dll ws2_32.dll WSAIFabricHost.dll wshqos.dll wsqmcons.exe wuceffects.dll WUDFCompanionHost.exe WudfSMCClassExt.dll
+q1440.vers.System32.w.6.2.26100.33158	OK	0x00000000	-	6: Windows.System.Profile.HardwareId.dll Windows.Web.Diagnostics.dll winmmbase.dll wksprt.exe wsbonline.dll wshbth.dll
+q1440.vers.System32.w.6.2.26100.7309	OK	0x00000000	-	38: Windows.System.Profile.PlatformDiagnosticsAndUsageDataSettings.dll Windows.System.Profile.SystemId.dll Windows.System.Profile.SystemManufacturers.dll Windows.System.UserDeviceAssociation.dll Windows.System.UserProfile.DiagnosticsSettings.dll Windows.UI.NetworkUXController.dll Windows.WARP.JITService.dll Windows.WARP.JITService.exe WindowsActionDialog.exe WindowsBackupAndRestoreCSP.dll WindowsDefaultHeatProcessor.dll WindowsInternal.Shell.CompUiActivation.dll WindowsProtectedPrintConfiguration.dll WindowsUpdateElevatedInstaller.exe WinHvEmulation.dll wini3c.dll wininitext.dll winmm.dll wisp.dll wkspbrokerAx.dll wlgpclnt.dll wlidfdp.dll wlidnsp.dll wlrmdr.exe WMVXENCD.DLL wpdshext.dll WPDSp.dll wpninprc.dll wpnsruprov.dll WpnUserService.dll WppRecorderUM.dll wsecedit.dll wslapi.dll wslconfig.exe WSReset.exe WUDFCoinstaller.dll wudriver.dll WwaExt.dll
+q1440.vers.System32.w.6.2.26100.32684	OK	0x00000000	-	3: Windows.System.Profile.RetailInfo.dll Windows.Web.dll WinRtTracing.dll
+q1440.vers.System32.w.6.2.26100.7019	OK	0x00000000	-	8: Windows.System.RemoteDesktop.dll winlogonext.dll winrs.exe winrscmd.dll winrshost.exe winrsmgr.dll winrssrv.dll winsrv.dll
+q1440.vers.System32.w.6.2.26100.33648	OK	0x00000000	-	52: Windows.System.SystemManagement.dll Windows.UI.Accessibility.dll Windows.UI.AppDefaults.dll Windows.UI.BioFeedback.dll Windows.UI.BlockedShutdown.dll Windows.UI.Cred.dll Windows.UI.dll Windows.UI.Input.Inking.dll Windows.UI.Search.dll Windows.UI.Shell.Internal.AdaptiveCards.dll Windows.UI.Storage.dll Windows.UI.Xaml.Controls.dll Windows.UI.Xaml.InkControls.dll Windows.UI.Xaml.Phone.dll Windows.UI.XamlHost.dll WindowsCodecsExt.dll WindowsInternal.ComposableShell.Display.dll windowslivelogin.dll windowsperformancerecordercontrol.dll wininit.exe winmde.dll winml.dll WinREAgent.dll WinSAT.exe WinSATAPI.dll winsku.dll wintrust.dll WiredNetworkCSP.dll wlangpui.dll WlanMediaManager.dll wlanui.dll wlidcli.dll WMALFXGFXDSP.dll WMPDMC.exe wmsgapi.dll WMVSDECD.DLL WMVSENCD.DLL wpd_ci.dll wpnapps.dll wpnclient.dll wpr.exe wscript.exe wshcon.dll wshom.ocx wsl.exe wtsapi32.dll WUDFHost.exe WUDFPlatform.dll WUDFx.dll WUDFx02000.dll WwaApi.dll WWAHost.exe
+q1440.vers.System32.w.6.2.26100.33822	OK	0x00000000	-	28: Windows.UI.CredDialogController.dll Windows.UI.FileExplorer.dll WinHvPlatform.dll winipcfile.dll winipcsecproc.dll winmsipc.dll winspool.drv wlancfg.dll Wldap32.dll wlidprov.dll WMPhoto.dll WMVENCOD.DLL wpnprv.dll WSDApi.dll wsdchngr.dll wshrm.dll WsmAgent.dll WSManHTTPConfig.exe WSManMigrationPlugin.dll WsmAuto.dll wsmplpxy.dll wsmprovhost.exe WsmRes.dll WsmSvc.dll WsmWmiPl.dll wsp_fs.dll wsp_health.dll wusys.dll
+q1440.vers.System32.w.none/1813	OK	0x00000000	-	2: Windows.UI.Input.Inking.Analysis.dll WinUICohabitation.dll
+q1440.vers.System32.w.6.2.26100.33296	OK	0x00000000	-	4: Windows.UI.PicturePassword.dll Windows.UI.Shell.dll winshfhc.dll wkspbroker.exe
+q1440.vers.System32.w.6.2.26100.1301	OK	0x00000000	-	10: Windows.UI.Xaml.Resources.19h1.dll Windows.UI.Xaml.Resources.21h1.dll Windows.UI.Xaml.Resources.rs1.dll Windows.UI.Xaml.Resources.rs2.dll Windows.UI.Xaml.Resources.rs3.dll Windows.UI.Xaml.Resources.rs4.dll Windows.UI.Xaml.Resources.rs5.dll Windows.UI.Xaml.Resources.th.dll Windows.UI.Xaml.Resources.win81.dll Windows.UI.Xaml.Resources.win8rtm.dll
+q1440.vers.System32.w.6.2.26100.32860	OK	0x00000000	-	6: Windows.UI.Xaml.Resources.Common.dll winhttpcom.dll wininetlui.dll Winlangdb.dll winnlsres.dll wshext.dll
+q1440.vers.System32.w.6.2.26100.3624	OK	0x00000000	-	2: WindowsManagementServiceWinRt.ProxyStub.dll wmcodecdspps.dll
+q1440.vers.System32.w.6.2.26100.34034	OK	0x00000000	-	3: windowsudk.shellcommon.dll windowsudkservices.shellcommon.dll wosc.dll
+q1440.vers.System32.w.11.0.26100.34029	OK	0x00000000	-	1: wininet.dll
+q1440.vers.System32.w.6.2.26100.1	OK	0x00000000	-	19: winipsec.dll WINSRPC.DLL winver.exe wksprtPS.dll wlanutil.dll wlidres.dll wmdrmsdk.dll wmi.dll wmiprop.dll WofUtil.dll WpPortingLibrary.dll wsbappres.dll WSCollect.exe wshhyperv.dll wship6.dll WSHTCPIP.DLL wshunix.dll Wsmselrr.dll wsock32.dll
+q1440.vers.System32.w.6.2.26100.1150	OK	0x00000000	-	6: WinMsoIrmProtector.dll WinRTNetMUAHostServer.exe witnesswmiv2provider.dll wmiclnt.dll Wsmselpl.dll wsnmp32.dll
+q1440.vers.System32.w.6.2.26100.5074	OK	0x00000000	-	7: WinOpcIrmProtector.dll wmvdspa.dll WorkFoldersGPExt.dll WPDShServiceObj.dll WSDPrintProxy.DLL WsdProviderUtil.dll WSDScanProxy.dll
+q1440.vers.System32.w.6.2.26100.1882	OK	0x00000000	-	2: winrnr.dll wsp_sr.dll
+q1440.vers.System32.w.3.53.4.0	OK	0x00000000	-	1: winsqlite3.dll
+q1440.vers.System32.w.2007.94.26100.1	OK	0x00000000	-	3: WinSync.dll WinSyncMetastore.dll WinSyncProviders.dll
+q1440.vers.System32.w.6.2.26100.32234	OK	0x00000000	-	4: wlandlg.dll wlanext.exe wlanpref.dll ws2help.dll
+q1440.vers.System32.w.6.2.26100.33438	OK	0x00000000	-	9: wlidcredprov.dll WMADMOD.DLL WMADMOE.DLL wmidcom.dll wmitomi.dll WMSPDMOD.DLL WMSPDMOE.DLL wowreg32.exe WPTaskScheduler.dll
+q1440.vers.System32.w.6.2.26100.33828	OK	0x00000000	-	1: wlidsvc.dll
+q1440.vers.System32.w.12.0.26100.1150	OK	0x00000000	-	26: WMASF.DLL wmdmlog.dll wmdmps.dll wmerror.dll wmidx.dll WMNetMgr.dll wmp.dll WmpDui.dll wmpdxm.dll wmpeffects.dll wmploc.DLL wmpps.dll wmpshell.dll WMVCORE.DLL WorkFoldersRes.dll WSClient.dll wsepno.dll wshelper.dll wuapi.dll wuapihost.exe wuauclt.exe wuaueng.dll wups.dll wups2.dll wusa.exe wvc.dll
+q1440.vers.end	INFO	-	-	starts=1

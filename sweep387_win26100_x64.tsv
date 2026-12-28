@@ -1,0 +1,200 @@
+#oracle v2 suite=q1440pipes ptr=8 groups=7
+q1440.nowait.anonymous.SetNamedPipeHandleState	OK	0x00000000	-	access reader=120189 writer=120196 reader: mode=0 instances=1 writer: mode=0 instances=1 ; Set(reader)=yes Set(writer)=yes reader: mode=1 instances=1 writer: mode=1 instances=1 class23(reader)=0(0,1) class23(writer)=0(0,1) ; read empty=no/232,0 read empty 0 bytes=no/232,0 write 200000=yes,0 write 10=yes,10 read 100=yes,10 write 10=yes,10 write 5000=yes,0 write 0=yes,0 read 300000=yes,10 read again=no/232,0 write 4096=yes,4096 write 1=yes,0 read 300000=yes,4096 write 3000=yes,3000 write 3000=yes,0 read 300000=yes,3000 read 300000=no/232,0 ; writer closed: read=no/109,0
+q1440.nowait.anonymous.NtSetInformationFile	OK	0x00000000	-	access reader=120189 writer=120196 reader: mode=0 instances=1 writer: mode=0 instances=1 ; Nt(reader)=0 Nt(writer)=0 reader: mode=1 instances=1 writer: mode=1 instances=1 class23(reader)=0(0,1) class23(writer)=0(0,1) ; read empty=no/232,0 read empty 0 bytes=no/232,0 write 200000=yes,0 write 10=yes,10 read 100=yes,10 write 10=yes,10 write 5000=yes,0 write 0=yes,0 read 300000=yes,10 read again=no/232,0 write 4096=yes,4096 write 1=yes,0 read 300000=yes,4096 write 3000=yes,3000 write 3000=yes,0 read 300000=yes,3000 read 300000=no/232,0 ; writer closed: read=no/109,0
+q1440.nowait.anonymous.nothing_set	OK	0x00000000	-	access reader=120189 writer=120196 reader: mode=0 instances=1 writer: mode=0 instances=1 reader: mode=0 instances=1 writer: mode=0 instances=1 class23(reader)=0(0,0) class23(writer)=0(0,0) ; read empty=WAITS
+q1440.nowait.byte_pipe.SetNamedPipeHandleState	OK	0x00000000	-	access reader=12019F writer=12019F reader: mode=0 instances=1 writer: mode=0 instances=1 ; Set(reader)=yes Set(writer)=yes reader: mode=1 instances=1 writer: mode=1 instances=1 class23(reader)=0(0,1) class23(writer)=0(0,1) ; read empty=no/232,0 read empty 0 bytes=no/232,0 write 200000=yes,0 write 10=yes,10 read 100=yes,10 write 10=yes,10 write 5000=yes,0 write 0=yes,0 read 300000=yes,10 read again=no/232,0 write 4096=yes,4096 write 1=yes,0 read 300000=yes,4096 write 3000=yes,3000 write 3000=yes,0 read 300000=yes,3000 read 300000=no/232,0 ; writer closed: read=no/109,0
+q1440.nowait.byte_pipe.NtSetInformationFile	OK	0x00000000	-	access reader=12019F writer=12019F reader: mode=0 instances=1 writer: mode=0 instances=1 ; Nt(reader)=0 Nt(writer)=0 reader: mode=1 instances=1 writer: mode=1 instances=1 class23(reader)=0(0,1) class23(writer)=0(0,1) ; read empty=no/232,0 read empty 0 bytes=no/232,0 write 200000=yes,0 write 10=yes,10 read 100=yes,10 write 10=yes,10 write 5000=yes,0 write 0=yes,0 read 300000=yes,10 read again=no/232,0 write 4096=yes,4096 write 1=yes,0 read 300000=yes,4096 write 3000=yes,3000 write 3000=yes,0 read 300000=yes,3000 read 300000=no/232,0 ; writer closed: read=no/109,0
+q1440.nowait.byte_pipe.nothing_set	OK	0x00000000	-	access reader=12019F writer=12019F reader: mode=0 instances=1 writer: mode=0 instances=1 reader: mode=0 instances=1 writer: mode=0 instances=1 class23(reader)=0(0,0) class23(writer)=0(0,0) ; read empty=WAITS
+q1440.nowait.message_pipe.SetNamedPipeHandleState	OK	0x00000000	-	access reader=12019F writer=12019F reader: mode=2 instances=1 writer: mode=2 instances=1 ; Set(reader)=yes Set(writer)=yes reader: mode=3 instances=1 writer: mode=3 instances=1 class23(reader)=0(1,1) class23(writer)=0(1,1) ; read empty=no/232,0 read empty 0 bytes=no/232,0 write 200000=yes,0 write 10=yes,10 read 100=yes,10 write 10=yes,10 write 5000=yes,0 write 0=yes,0 read 300000=yes,10 read again=yes,0 write 4096=yes,4096 write 1=yes,0 read 300000=yes,4096 write 3000=yes,3000 write 3000=yes,0 read 300000=yes,3000 read 300000=no/232,0 ; writer closed: read=no/109,0
+q1440.nowait.message_pipe.NtSetInformationFile	OK	0x00000000	-	access reader=12019F writer=12019F reader: mode=2 instances=1 writer: mode=2 instances=1 ; Nt(reader)=0 Nt(writer)=0 reader: mode=3 instances=1 writer: mode=3 instances=1 class23(reader)=0(1,1) class23(writer)=0(1,1) ; read empty=no/232,0 read empty 0 bytes=no/232,0 write 200000=yes,0 write 10=yes,10 read 100=yes,10 write 10=yes,10 write 5000=yes,0 write 0=yes,0 read 300000=yes,10 read again=yes,0 write 4096=yes,4096 write 1=yes,0 read 300000=yes,4096 write 3000=yes,3000 write 3000=yes,0 read 300000=yes,3000 read 300000=no/232,0 ; writer closed: read=no/109,0
+q1440.nowait.message_pipe.nothing_set	OK	0x00000000	-	access reader=12019F writer=12019F reader: mode=2 instances=1 writer: mode=2 instances=1 reader: mode=2 instances=1 writer: mode=2 instances=1 class23(reader)=0(1,0) class23(writer)=0(1,0) ; read empty=WAITS
+q1440.nowait.anonymous.READMODE_MESSAGE.reader	OK	0x00000000	-	 Set=no/87 Nt=C000000D reader: mode=0 instances=1 writer: mode=0 instances=1
+q1440.nowait.anonymous.READMODE_MESSAGE.writer	OK	0x00000000	-	 Set=no/87 Nt=C000000D reader: mode=0 instances=1 writer: mode=0 instances=1
+q1440.nowait.anonymous.collection_count	OK	0x00000000	-	 Set(reader)=no/87 Set(writer)=no/87 reader: mode=0 instances=1 writer: mode=0 instances=1
+q1440.nowait.anonymous.back_to_WAIT	TIMEOUT	-	-	-
+q1440.nowait.end	INFO	-	-	starts=14
+q1440.zero.anonymous.read_0_of_an_empty_pipe	OK	0x00000000	-	 read 0=WAITS ; write 5=yes,5 read 0 then=yes,0 ; read 10=yes,5 ; write 0=yes,0 read 10 then=yes,5
+q1440.zero.anonymous.read_0_with_data	OK	0x00000000	-	 write 5=yes,5 read 0=yes,0 read 0=yes,0 read 3=yes,3 read 0=yes,0 read 10=yes,2 read 0=WAITS
+q1440.zero.anonymous.write_0_with_a_waiting_reader	TIMEOUT	-	-	-
+q1440.zero.anonymous.write_0_without_a_reader	OK	0x00000000	-	 write 0=yes,0 write 0=yes,0 peek=yes(0,0) write 4=yes,4 peek=yes(4,0) ; read 10=yes,4 read 10=WAITS read 10=WAITS
+q1440.zero.anonymous.write_0_then_closed	OK	0x00000000	-	 write 0=yes,0 ; writer closed: read 10=no/109,0 read 10=no/109,0
+q1440.zero.byte_pipe.read_0_of_an_empty_pipe	OK	0x00000000	-	 read 0=WAITS ; write 5=yes,5 read 0 then=yes,0 ; read 10=yes,5 ; write 0=yes,0 read 10 then=yes,5
+q1440.zero.byte_pipe.read_0_with_data	OK	0x00000000	-	 write 5=yes,5 read 0=yes,0 read 0=yes,0 read 3=yes,3 read 0=yes,0 read 10=yes,2 read 0=WAITS
+q1440.zero.byte_pipe.write_0_with_a_waiting_reader	TIMEOUT	-	-	-
+q1440.zero.end	TIMEOUT	-	-	the group's time is over
+q1440.slot.timeout_200.OVERLAPPED_with_an_event	OK	0x00000000	-	mode of the handle=0/2 ReadFile=no/997,0 back at once Internal=103 event=0; waited 700 ms=0 Internal=C00000B5 GetOverlappedResult=no/121,0
+q1440.slot.timeout_200.OVERLAPPED_without_an_event	OK	0x00000000	-	mode of the handle=0/2 ReadFile=no/997,0 back at once Internal=103 event=0; waited 700 ms=0 Internal=C00000B5 GetOverlappedResult=no/121,0
+q1440.slot.timeout_200.no_OVERLAPPED	OK	0x00000000	-	mode of the handle=0/2 ReadFile=no/121,0 back after the time limit
+q1440.slot.timeout_200.NtReadFile_with_an_event	OK	0x00000000	-	mode of the handle=0/2 NtReadFile=103 back at once
+q1440.slot.timeout_0.OVERLAPPED_with_an_event	OK	0x00000000	-	mode of the handle=0/2 ReadFile=no/121,0 back at once Internal=103 event=0; waited 700 ms=102 Internal=103 GetOverlappedResult=no/996,30583 ; a message arrives=yes GetOverlappedResult=no/996,30583
+q1440.slot.timeout_0.OVERLAPPED_without_an_event	OK	0x00000000	-	mode of the handle=0/2 ReadFile=no/121,0 back at once Internal=103 event=0; waited 700 ms=102 Internal=103 GetOverlappedResult=no/996,30583 ; a message arrives=yes GetOverlappedResult=no/996,30583
+q1440.slot.timeout_0.no_OVERLAPPED	OK	0x00000000	-	mode of the handle=0/2 ReadFile=no/121,0 back at once
+q1440.slot.timeout_0.NtReadFile_with_an_event	OK	0x00000000	-	mode of the handle=0/2 NtReadFile=C00000B5 back at once
+q1440.slot.timeout_-1.OVERLAPPED_with_an_event	OK	0x00000000	-	mode of the handle=0/2 ReadFile=no/997,0 back at once Internal=103 event=0; waited 700 ms=0 Internal=0 GetOverlappedResult=yes,5 ; a message arrives=yes GetOverlappedResult=yes,5
+q1440.slot.timeout_-1.OVERLAPPED_without_an_event	OK	0x00000000	-	mode of the handle=0/2 ReadFile=no/997,0 back at once Internal=103 event=0; waited 700 ms=0 Internal=0 GetOverlappedResult=yes,5 ; a message arrives=yes GetOverlappedResult=yes,5
+q1440.slot.timeout_-1.no_OVERLAPPED	OK	0x00000000	-	mode of the handle=0/2 read=WAITS
+q1440.slot.timeout_-1.NtReadFile_with_an_event	OK	0x00000000	-	mode of the handle=0/2 NtReadFile=103 back at once ; a message arrives=yes status=0,5
+q1440.slot.end	INFO	-	-	starts=13
+q1440.cons.WriteConsoleOutputW.Left_-2	OK	0x00000000	-	width 120; Write=yes screen="CD          ","            ","            " rectangle=0,0,1,0
+q1440.cons.ReadConsoleOutputW.Left_-2	OK	0x00000000	-	width 120; Read=yes cells=--01 rectangle=0,0,1,0
+q1440.cons.WriteConsoleOutputW.Top_-1	OK	0x00000000	-	width 120; Write=yes screen="EFGH        ","            ","            " rectangle=0,0,3,0
+q1440.cons.ReadConsoleOutputW.Top_-1	OK	0x00000000	-	width 120; Read=yes cells=----0123 rectangle=0,0,3,0
+q1440.cons.WriteConsoleOutputW.Left_-1_Top_-1	OK	0x00000000	-	width 120; Write=yes screen="FGH         ","JKL         ","            " rectangle=0,0,2,1
+q1440.cons.ReadConsoleOutputW.Left_-1_Top_-1	OK	0x00000000	-	width 120; Read=yes cells=-----012-abc rectangle=0,0,2,1
+q1440.cons.WriteConsoleOutputW.Left_-2_from_column_1	OK	0x00000000	-	width 120; Write=yes screen="DE          ","            ","            " rectangle=0,0,1,0
+q1440.cons.ReadConsoleOutputW.Left_-2_from_column_1	OK	0x00000000	-	width 120; Read=yes cells=---01- rectangle=0,0,1,0
+q1440.cons.WriteConsoleOutputW.wholly_left	OK	0x00000000	-	width 120; Write=no/87 screen="            ","            ","            " rectangle=-5,0,-6,-1
+q1440.cons.ReadConsoleOutputW.wholly_left	OK	0x00000000	-	width 120; Read=no/87 cells=---- rectangle=-5,0,-6,-1
+q1440.cons.WriteConsoleOutputW.right_edge	OK	0x00000000	-	width 120; Write=yes screen="            ","            ","            " end="  AB" rectangle=78,0,81,0
+q1440.cons.ReadConsoleOutputW.right_edge	OK	0x00000000	-	width 120; Read=yes cells=yz   rectangle=78,0,81,0
+q1440.cons.WriteConsoleOutputW.small_buffer	OK	0x00000000	-	width 120; Write=yes screen="BCD         ","            ","            " rectangle=0,0,2,0
+q1440.cons.ReadConsoleOutputW.small_buffer	OK	0x00000000	-	width 120; Read=yes cells=-012 rectangle=0,0,2,0
+q1440.cons.WriteConsoleOutputW.inverted	OK	0x00000000	-	width 120; Write=no/87 screen="            ","            ","            " rectangle=3,0,1,0
+q1440.cons.ReadConsoleOutputW.inverted	OK	0x00000000	-	width 120; Read=no/534 cells=---- rectangle=3,0,1,0
+q1440.cons.WriteConsoleOutputW.negative_origin	OK	0x00000000	-	width 120; Write=yes screen="ABCD        ","            ","            " rectangle=0,0,3,0
+q1440.cons.ReadConsoleOutputW.negative_origin	OK	0x00000000	-	width 120; Read=yes cells=0123 rectangle=0,0,3,0
+q1440.cons.WriteConsoleW.ab_NUL_cd.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,5 cursor=5,0 screen="ab cd       ","            "
+q1440.cons.WriteConsoleW.ab_NUL_cd.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,5 cursor=4,0 screen="abcd        ","            "
+q1440.cons.WriteConsoleW.ab_NUL_cd.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,5 cursor=5,0 screen="ab\0cd       ","            "
+q1440.cons.WriteConsoleW.ab_NUL_cd.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,5 cursor=5,0 screen="ab\0cd       ","            "
+q1440.cons.WriteConsoleW.ab_NUL_cd.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,5 cursor=5,0 screen="ab cd       ","            "
+q1440.cons.WriteConsoleW.ab_NUL_cd.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,5 cursor=5,0 screen="ab\0cd       ","            "
+q1440.cons.WriteConsoleW.NUL.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,1 cursor=1,0 screen="            ","            "
+q1440.cons.WriteConsoleW.NUL.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,1 cursor=0,0 screen="            ","            "
+q1440.cons.WriteConsoleW.NUL.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,1 cursor=1,0 screen="\0           ","            "
+q1440.cons.WriteConsoleW.NUL.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,1 cursor=1,0 screen="\0           ","            "
+q1440.cons.WriteConsoleW.NUL.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,1 cursor=1,0 screen="            ","            "
+q1440.cons.WriteConsoleW.NUL.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,1 cursor=1,0 screen="\0           ","            "
+q1440.cons.WriteConsoleW.a_NUL_NUL_b.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,4 cursor=4,0 screen="a  b        ","            "
+q1440.cons.WriteConsoleW.a_NUL_NUL_b.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,4 cursor=2,0 screen="ab          ","            "
+q1440.cons.WriteConsoleW.a_NUL_NUL_b.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,4 cursor=4,0 screen="a\0\0b        ","            "
+q1440.cons.WriteConsoleW.a_NUL_NUL_b.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,4 cursor=4,0 screen="a\0\0b        ","            "
+q1440.cons.WriteConsoleW.a_NUL_NUL_b.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,4 cursor=4,0 screen="a  b        ","            "
+q1440.cons.WriteConsoleW.a_NUL_NUL_b.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,4 cursor=4,0 screen="a\0\0b        ","            "
+q1440.cons.WriteConsoleW.a_01_b.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1b         ","            "
+q1440.cons.WriteConsoleW.a_01_b.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=2,0 screen="ab          ","            "
+q1440.cons.WriteConsoleW.a_01_b.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1b         ","            "
+q1440.cons.WriteConsoleW.a_01_b.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1b         ","            "
+q1440.cons.WriteConsoleW.a_01_b.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1b         ","            "
+q1440.cons.WriteConsoleW.a_01_b.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1b         ","            "
+q1440.cons.WriteConsoleW.a_7F_b.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="ab         ","            "
+q1440.cons.WriteConsoleW.a_7F_b.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=2,0 screen="ab          ","            "
+q1440.cons.WriteConsoleW.a_7F_b.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="ab         ","            "
+q1440.cons.WriteConsoleW.a_7F_b.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="ab         ","            "
+q1440.cons.WriteConsoleW.a_7F_b.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="ab         ","            "
+q1440.cons.WriteConsoleW.a_7F_b.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="ab         ","            "
+q1440.cons.WriteConsoleW.a_1A_b.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1ab         ","            "
+q1440.cons.WriteConsoleW.a_1A_b.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="ab         ","            "
+q1440.cons.WriteConsoleW.a_1A_b.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1ab         ","            "
+q1440.cons.WriteConsoleW.a_1A_b.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1ab         ","            "
+q1440.cons.WriteConsoleW.a_1A_b.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1ab         ","            "
+q1440.cons.WriteConsoleW.a_1A_b.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1ab         ","            "
+q1440.cons.WriteConsoleW.a_0B_b.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\bb         ","            "
+q1440.cons.WriteConsoleW.a_0B_b.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=1,1 screen="a           ","b           "
+q1440.cons.WriteConsoleW.a_0B_b.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\bb         ","            "
+q1440.cons.WriteConsoleW.a_0B_b.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\bb         ","            "
+q1440.cons.WriteConsoleW.a_0B_b.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\bb         ","            "
+q1440.cons.WriteConsoleW.a_0B_b.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\bb         ","            "
+q1440.cons.WriteConsoleW.a_0C_b.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\cb         ","            "
+q1440.cons.WriteConsoleW.a_0C_b.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=1,1 screen="a           ","b           "
+q1440.cons.WriteConsoleW.a_0C_b.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\cb         ","            "
+q1440.cons.WriteConsoleW.a_0C_b.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\cb         ","            "
+q1440.cons.WriteConsoleW.a_0C_b.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\cb         ","            "
+q1440.cons.WriteConsoleW.a_0C_b.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\cb         ","            "
+q1440.cons.WriteConsoleW.a_85_b.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a…b         ","            "
+q1440.cons.WriteConsoleW.a_85_b.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=2,0 screen="ab          ","            "
+q1440.cons.WriteConsoleW.a_85_b.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a…b         ","            "
+q1440.cons.WriteConsoleW.a_85_b.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a…b         ","            "
+q1440.cons.WriteConsoleW.a_85_b.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a…b         ","            "
+q1440.cons.WriteConsoleW.a_85_b.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a…b         ","            "
+q1440.cons.WriteConsoleA.ab_NUL_cd.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,5 cursor=5,0 screen="ab cd       ","            "
+q1440.cons.WriteConsoleA.ab_NUL_cd.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,5 cursor=4,0 screen="abcd        ","            "
+q1440.cons.WriteConsoleA.ab_NUL_cd.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,5 cursor=5,0 screen="ab\0cd       ","            "
+q1440.cons.WriteConsoleA.ab_NUL_cd.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,5 cursor=5,0 screen="ab\0cd       ","            "
+q1440.cons.WriteConsoleA.ab_NUL_cd.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,5 cursor=5,0 screen="ab cd       ","            "
+q1440.cons.WriteConsoleA.ab_NUL_cd.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,5 cursor=5,0 screen="ab\0cd       ","            "
+q1440.cons.WriteConsoleA.NUL.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,1 cursor=1,0 screen="            ","            "
+q1440.cons.WriteConsoleA.NUL.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,1 cursor=0,0 screen="            ","            "
+q1440.cons.WriteConsoleA.NUL.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,1 cursor=1,0 screen="\0           ","            "
+q1440.cons.WriteConsoleA.NUL.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,1 cursor=1,0 screen="\0           ","            "
+q1440.cons.WriteConsoleA.NUL.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,1 cursor=1,0 screen="            ","            "
+q1440.cons.WriteConsoleA.NUL.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,1 cursor=1,0 screen="\0           ","            "
+q1440.cons.WriteConsoleA.a_NUL_NUL_b.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,4 cursor=4,0 screen="a  b        ","            "
+q1440.cons.WriteConsoleA.a_NUL_NUL_b.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,4 cursor=2,0 screen="ab          ","            "
+q1440.cons.WriteConsoleA.a_NUL_NUL_b.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,4 cursor=4,0 screen="a\0\0b        ","            "
+q1440.cons.WriteConsoleA.a_NUL_NUL_b.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,4 cursor=4,0 screen="a\0\0b        ","            "
+q1440.cons.WriteConsoleA.a_NUL_NUL_b.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,4 cursor=4,0 screen="a  b        ","            "
+q1440.cons.WriteConsoleA.a_NUL_NUL_b.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,4 cursor=4,0 screen="a\0\0b        ","            "
+q1440.cons.WriteConsoleA.a_01_b.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1b         ","            "
+q1440.cons.WriteConsoleA.a_01_b.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=2,0 screen="ab          ","            "
+q1440.cons.WriteConsoleA.a_01_b.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1b         ","            "
+q1440.cons.WriteConsoleA.a_01_b.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1b         ","            "
+q1440.cons.WriteConsoleA.a_01_b.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1b         ","            "
+q1440.cons.WriteConsoleA.a_01_b.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1b         ","            "
+q1440.cons.WriteConsoleA.a_7F_b.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="ab         ","            "
+q1440.cons.WriteConsoleA.a_7F_b.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=2,0 screen="ab          ","            "
+q1440.cons.WriteConsoleA.a_7F_b.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="ab         ","            "
+q1440.cons.WriteConsoleA.a_7F_b.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="ab         ","            "
+q1440.cons.WriteConsoleA.a_7F_b.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="ab         ","            "
+q1440.cons.WriteConsoleA.a_7F_b.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="ab         ","            "
+q1440.cons.WriteConsoleA.a_1A_b.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1ab         ","            "
+q1440.cons.WriteConsoleA.a_1A_b.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="ab         ","            "
+q1440.cons.WriteConsoleA.a_1A_b.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1ab         ","            "
+q1440.cons.WriteConsoleA.a_1A_b.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1ab         ","            "
+q1440.cons.WriteConsoleA.a_1A_b.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1ab         ","            "
+q1440.cons.WriteConsoleA.a_1A_b.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\1ab         ","            "
+q1440.cons.WriteConsoleA.a_0B_b.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\bb         ","            "
+q1440.cons.WriteConsoleA.a_0B_b.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=1,1 screen="a           ","b           "
+q1440.cons.WriteConsoleA.a_0B_b.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\bb         ","            "
+q1440.cons.WriteConsoleA.a_0B_b.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\bb         ","            "
+q1440.cons.WriteConsoleA.a_0B_b.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\bb         ","            "
+q1440.cons.WriteConsoleA.a_0B_b.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\bb         ","            "
+q1440.cons.WriteConsoleA.a_0C_b.mode_3	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\cb         ","            "
+q1440.cons.WriteConsoleA.a_0C_b.mode_7	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=1,1 screen="a           ","b           "
+q1440.cons.WriteConsoleA.a_0C_b.mode_2	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\cb         ","            "
+q1440.cons.WriteConsoleA.a_0C_b.mode_0	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\cb         ","            "
+q1440.cons.WriteConsoleA.a_0C_b.mode_1	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\cb         ","            "
+q1440.cons.WriteConsoleA.a_0C_b.mode_6	OK	0x00000000	-	 SetConsoleMode=yes Write=yes,3 cursor=3,0 screen="a\cb         ","            "
+q1440.cons.WriteConsoleA.a_85_b.mode_3	SKIP:depends_on_the_code_page	-	-	-
+q1440.cons.WriteConsoleA.a_85_b.mode_7	SKIP:depends_on_the_code_page	-	-	-
+q1440.cons.WriteConsoleA.a_85_b.mode_2	SKIP:depends_on_the_code_page	-	-	-
+q1440.cons.WriteConsoleA.a_85_b.mode_0	SKIP:depends_on_the_code_page	-	-	-
+q1440.cons.WriteConsoleA.a_85_b.mode_1	SKIP:depends_on_the_code_page	-	-	-
+q1440.cons.WriteConsoleA.a_85_b.mode_6	SKIP:depends_on_the_code_page	-	-	-
+q1440.cons.end	INFO	-	-	starts=1
+q1440.mode.byte_pipe.GENERIC_READ	OK	0x00000000	-	access=120089 client: mode=0 instances=1 MESSAGE=no/5 BYTE=no/5 NOWAIT=no/5 Nt=C0000022 class23=0(0,0) GetNamedPipeInfo=yes(0,4096,4096) Peek=yes message/length without all=yes
+q1440.mode.byte_pipe.GENERIC_READ+FILE_WRITE_ATTRIBUTES	OK	0x00000000	-	access=120189 client: mode=0 instances=1 MESSAGE=no/87 BYTE=yes NOWAIT=yes Nt=0 class23=0(0,0) GetNamedPipeInfo=yes(0,4096,4096) Peek=yes message/length without all=yes
+q1440.mode.byte_pipe.GENERIC_WRITE	OK	0x00000000	-	access=120196 client: mode=0 instances=1 MESSAGE=no/87 BYTE=yes NOWAIT=yes Nt=0 class23=0(0,0) GetNamedPipeInfo=yes(0,4096,4096) Peek=no/5 message/length without all=yes
+q1440.mode.byte_pipe.GENERIC_READ+GENERIC_WRITE	OK	0x00000000	-	access=12019F client: mode=0 instances=1 MESSAGE=no/87 BYTE=yes NOWAIT=yes Nt=0 class23=0(0,0) GetNamedPipeInfo=yes(0,4096,4096) Peek=yes message/length without all=yes
+q1440.mode.byte_pipe.FILE_READ_DATA+SYNCHRONIZE	OK	0x00000000	-	access=100081 client: mode=0 instances=1 MESSAGE=no/5 BYTE=no/5 NOWAIT=no/5 Nt=C0000022 class23=0(0,0) GetNamedPipeInfo=yes(0,4096,4096) Peek=yes message/length without all=yes
+q1440.mode.byte_pipe.FILE_WRITE_DATA+SYNCHRONIZE	OK	0x00000000	-	access=100082 client: mode=0 instances=1 MESSAGE=no/5 BYTE=no/5 NOWAIT=no/5 Nt=C0000022 class23=0(0,0) GetNamedPipeInfo=yes(0,4096,4096) Peek=no/5 message/length without all=yes
+q1440.mode.byte_pipe.FILE_WRITE_ATTRIBUTES+SYNCHRONIZE	OK	0x00000000	-	access=100180 client: mode=0 instances=1 MESSAGE=no/87 BYTE=yes NOWAIT=yes Nt=0 class23=0(0,0) GetNamedPipeInfo=yes(0,4096,4096) Peek=no/5 message/length without all=yes
+q1440.mode.message_pipe.GENERIC_READ	OK	0x00000000	-	access=120089 client: mode=0 instances=1 MESSAGE=no/5 BYTE=no/5 NOWAIT=no/5 Nt=C0000022 class23=0(0,0) GetNamedPipeInfo=yes(4,4096,4096) Peek=yes message/length without all=yes
+q1440.mode.message_pipe.GENERIC_READ+FILE_WRITE_ATTRIBUTES	OK	0x00000000	-	access=120189 client: mode=0 instances=1 MESSAGE=yes BYTE=yes NOWAIT=yes Nt=0 class23=0(0,0) GetNamedPipeInfo=yes(4,4096,4096) Peek=yes message/length without all=yes
+q1440.mode.message_pipe.GENERIC_WRITE	OK	0x00000000	-	access=120196 client: mode=0 instances=1 MESSAGE=yes BYTE=yes NOWAIT=yes Nt=0 class23=0(0,0) GetNamedPipeInfo=yes(4,4096,4096) Peek=no/5 message/length without all=yes
+q1440.mode.message_pipe.GENERIC_READ+GENERIC_WRITE	OK	0x00000000	-	access=12019F client: mode=0 instances=1 MESSAGE=yes BYTE=yes NOWAIT=yes Nt=0 class23=0(0,0) GetNamedPipeInfo=yes(4,4096,4096) Peek=yes message/length without all=yes
+q1440.mode.message_pipe.FILE_READ_DATA+SYNCHRONIZE	OK	0x00000000	-	access=100081 client: mode=0 instances=1 MESSAGE=no/5 BYTE=no/5 NOWAIT=no/5 Nt=C0000022 class23=0(0,0) GetNamedPipeInfo=yes(4,4096,4096) Peek=yes message/length without all=yes
+q1440.mode.message_pipe.FILE_WRITE_DATA+SYNCHRONIZE	OK	0x00000000	-	access=100082 client: mode=0 instances=1 MESSAGE=no/5 BYTE=no/5 NOWAIT=no/5 Nt=C0000022 class23=0(0,0) GetNamedPipeInfo=yes(4,4096,4096) Peek=no/5 message/length without all=yes
+q1440.mode.message_pipe.FILE_WRITE_ATTRIBUTES+SYNCHRONIZE	OK	0x00000000	-	access=100180 client: mode=0 instances=1 MESSAGE=yes BYTE=yes NOWAIT=yes Nt=0 class23=0(0,0) GetNamedPipeInfo=yes(4,4096,4096) Peek=no/5 message/length without all=yes
+q1440.mode.end	INFO	-	-	starts=1
+q1440.peek.anonymous.three_writes	OK	0x00000000	-	 room 100: 0 state=3 available=15 messages=0 length=0 info=31 Peek=1(15,15,4294967281) room 0: 80000005 state=3 available=15 messages=0 length=0 info=16 Peek=1(0,15,0) room 3: 0 state=3 available=15 messages=0 length=0 info=19 Peek=1(3,15,4294967293) ; read 2=yes room 100: 0 state=3 available=13 messages=0 length=0 info=29 Peek=1(13,13,4294967283) room 0: 80000005 state=3 available=13 messages=0 length=0 info=16 Peek=1(0,13,0) room 1: 0 state=3 available=13 messages=0 length=0 info=17 Peek=1(1,13,4294967295) ; read 20=yes,13 room 100: 0 state=3 available=0 messages=0 length=0 info=16 Peek=1(0,0,0) after a write of 0: room 0: 0 state=3 available=0 messages=0 length=0 info=16 Peek=1(0,0,0) ; writer closed: C000014B state=0 available=0 messages=0 length=0 info=0 Peek=0(119,119,119) end 109 ; empty: C000014B state=0 available=0 messages=0 length=0 info=0 Peek=0(119,119,119)
+q1440.peek.byte_pipe.three_writes	OK	0x00000000	-	 room 100: 0 state=3 available=15 messages=0 length=0 info=31 Peek=1(15,15,4294967281) room 0: 80000005 state=3 available=15 messages=0 length=0 info=16 Peek=1(0,15,0) room 3: 0 state=3 available=15 messages=0 length=0 info=19 Peek=1(3,15,4294967293) ; read 2=yes room 100: 0 state=3 available=13 messages=0 length=0 info=29 Peek=1(13,13,4294967283) room 0: 80000005 state=3 available=13 messages=0 length=0 info=16 Peek=1(0,13,0) room 1: 0 state=3 available=13 messages=0 length=0 info=17 Peek=1(1,13,4294967295) ; read 20=yes,13 room 100: 0 state=3 available=0 messages=0 length=0 info=16 Peek=1(0,0,0) after a write of 0: room 0: 0 state=3 available=0 messages=0 length=0 info=16 Peek=1(0,0,0) ; writer closed: C000014B state=0 available=0 messages=0 length=0 info=0 Peek=0(119,119,119) end 109 ; empty: C000014B state=0 available=0 messages=0 length=0 info=0 Peek=0(119,119,119)
+q1440.peek.message_pipe.three_writes	OK	0x00000000	-	 room 100: 0 state=3 available=15 messages=3 length=5 info=21 Peek=1(5,15,0) room 0: 80000005 state=3 available=15 messages=3 length=5 info=16 Peek=1(0,15,5) room 3: 80000005 state=3 available=15 messages=3 length=5 info=19 Peek=1(3,15,2) ; read 2=no/234 room 100: 0 state=3 available=13 messages=3 length=3 info=19 Peek=1(3,13,0) room 0: 80000005 state=3 available=13 messages=3 length=3 info=16 Peek=1(0,13,3) room 1: 80000005 state=3 available=13 messages=3 length=3 info=17 Peek=1(1,13,2) ; read 20=yes,3 room 100: 0 state=3 available=10 messages=2 length=7 info=23 Peek=1(7,10,0) after a write of 0: room 0: 80000005 state=3 available=10 messages=3 length=7 info=16 Peek=1(0,10,7) ; writer closed: 0 state=4 available=10 messages=3 length=7 info=23 Peek=1(7,10,0) read 7 read 3 read 0 end 109 ; empty: C000014B state=0 available=0 messages=0 length=0 info=0 Peek=0(119,119,119)
+q1440.peek.end	INFO	-	-	starts=4
+q1440.gui.cmd.Alloc_Free_Attach_Alloc	OK	0x00000000	-	console window=0 list=0/NULL NULL NULL  AllocConsole=yes FreeConsole=yes AttachConsole(parent)=yes AllocConsole=no/5; then window=1 console console console CONOUT$=0
+q1440.gui.cmd.Attach_Free_Alloc_Attach	OK	0x00000000	-	console window=0 list=0/NULL NULL NULL  AttachConsole(parent)=yes FreeConsole=yes AllocConsole=yes AttachConsole(parent)=no/5; then window=1 console console console CONOUT$=0
+q1440.gui.cmd.Free_Attach_Alloc_Free	OK	0x00000000	-	console window=0 list=0/NULL NULL NULL  FreeConsole=yes AttachConsole(parent)=yes AllocConsole=no/5 FreeConsole=yes; then window=0 other other other CONOUT$=6
+q1440.gui.cmd.Attach_Attach_Free_Free	OK	0x00000000	-	console window=0 list=0/NULL NULL NULL  AttachConsole(parent)=yes AttachConsole(parent)=no/5 FreeConsole=yes FreeConsole=yes; then window=0 other other other CONOUT$=6
+q1440.gui.cmd_with_output_to_a_file.Alloc_Free_Attach_Alloc	OK	0x00000000	-	console window=0 list=0/NULL other other  AllocConsole=yes FreeConsole=yes AttachConsole(parent)=yes AllocConsole=no/5; then window=1 console console console CONOUT$=0
+q1440.gui.cmd_with_output_to_a_file.Attach_Free_Alloc_Attach	OK	0x00000000	-	console window=0 list=0/NULL other other  AttachConsole(parent)=yes FreeConsole=yes AllocConsole=yes AttachConsole(parent)=no/5; then window=1 console console console CONOUT$=0
+q1440.gui.cmd_with_output_to_a_file.Free_Attach_Alloc_Free	OK	0x00000000	-	console window=0 list=0/NULL other other  FreeConsole=yes AttachConsole(parent)=yes AllocConsole=no/5 FreeConsole=yes; then window=0 other other other CONOUT$=6
+q1440.gui.cmd_with_output_to_a_file.Attach_Attach_Free_Free	OK	0x00000000	-	console window=0 list=0/NULL other other  AttachConsole(parent)=yes AttachConsole(parent)=no/5 FreeConsole=yes FreeConsole=yes; then window=0 other other other CONOUT$=6
+q1440.gui.DETACHED_PROCESS.Alloc_Free_Attach_Alloc	OK	0x00000000	-	console window=0 list=0/NULL NULL NULL  AllocConsole=yes FreeConsole=yes AttachConsole(parent)=yes AllocConsole=no/5; then window=0 console console console CONOUT$=0
+q1440.gui.DETACHED_PROCESS.Attach_Free_Alloc_Attach	OK	0x00000000	-	console window=0 list=0/NULL NULL NULL  AttachConsole(parent)=yes FreeConsole=yes AllocConsole=yes AttachConsole(parent)=no/5; then window=1 console console console CONOUT$=0
+q1440.gui.DETACHED_PROCESS.Free_Attach_Alloc_Free	OK	0x00000000	-	console window=0 list=0/NULL NULL NULL  FreeConsole=yes AttachConsole(parent)=yes AllocConsole=no/5 FreeConsole=yes; then window=0 other other other CONOUT$=6
+q1440.gui.DETACHED_PROCESS.Attach_Attach_Free_Free	OK	0x00000000	-	console window=0 list=0/NULL NULL NULL  AttachConsole(parent)=yes AttachConsole(parent)=no/5 FreeConsole=yes FreeConsole=yes; then window=0 other other other CONOUT$=6
+q1440.gui.console_program_itself.Alloc_Free_Attach_Alloc	OK	0x00000000	-	console window=1 list=1/console console console  AllocConsole=no/5 FreeConsole=yes AttachConsole(parent)=yes AllocConsole=no/5; then window=0 console console console CONOUT$=0
+q1440.gui.console_program_itself.Attach_Free_Alloc_Attach	OK	0x00000000	-	console window=1 list=1/console console console  AttachConsole(parent)=no/5 FreeConsole=yes AllocConsole=yes AttachConsole(parent)=no/5; then window=1 console console console CONOUT$=0
+q1440.gui.console_program_itself.Free_Attach_Alloc_Free	OK	0x00000000	-	console window=1 list=1/console console console  FreeConsole=yes AttachConsole(parent)=yes AllocConsole=no/5 FreeConsole=yes; then window=0 other other other CONOUT$=6
+q1440.gui.console_program_itself.Attach_Attach_Free_Free	OK	0x00000000	-	console window=1 list=1/console console console  AttachConsole(parent)=no/5 AttachConsole(parent)=no/5 FreeConsole=yes FreeConsole=yes; then window=0 other other other CONOUT$=6
+q1440.gui.end	INFO	-	-	starts=1

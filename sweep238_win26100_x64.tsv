@@ -1,0 +1,100 @@
+#oracle v2 suite=q1440handles2 ptr=8 groups=3
+q1440.handles2.Object.no_debug_privilege	OK	0x00000000	-	privilege_set=1 class64=00000000 Object_in_class16=never Object_in_class64=never own_event_found=1/1 its_Object:class16=NULL class64=NULL the_same=1 length_of_class16=exact
+q1440.handles2.Object.debug_privilege	OK	0x00000000	-	privilege_set=1 class64=00000000 Object_in_class16=always Object_in_class64=always own_event_found=1/1 its_Object:class16=there class64=there the_same=1 length_of_class16=exact
+q1440.handles2.end	INFO	-	-	starts=1
+q1440.who.class_5.itself	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_11.itself	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_16.itself	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_22.itself	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_42.itself	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_64.itself	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_66.itself	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_77.itself	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_57.itself	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_148.itself	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_5.medium_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_11.medium_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_16.medium_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_22.medium_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_42.medium_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_64.medium_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_66.medium_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_77.medium_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_57.medium_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_148.medium_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_5.low_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_11.low_integrity	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000022 ReturnLength=untouched 4_bytes=C0000022 ReturnLength=untouched
+q1440.who.class_16.low_integrity	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_22.low_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_42.low_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_64.low_integrity	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_66.low_integrity	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_77.low_integrity	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000022 ReturnLength=untouched 4_bytes=C0000022 ReturnLength=untouched
+q1440.who.class_57.low_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_148.low_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_5.untrusted_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_11.untrusted_integrity	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000022 ReturnLength=untouched 4_bytes=C0000022 ReturnLength=untouched
+q1440.who.class_16.untrusted_integrity	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_22.untrusted_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_42.untrusted_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_64.untrusted_integrity	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_66.untrusted_integrity	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_77.untrusted_integrity	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000022 ReturnLength=untouched 4_bytes=C0000022 ReturnLength=untouched
+q1440.who.class_57.untrusted_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_148.untrusted_integrity	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_5.identification	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_11.identification	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000022 ReturnLength=untouched 4_bytes=C0000022 ReturnLength=untouched
+q1440.who.class_16.identification	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_22.identification	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_42.identification	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_64.identification	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_66.identification	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_77.identification	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000022 ReturnLength=untouched 4_bytes=C0000022 ReturnLength=untouched
+q1440.who.class_57.identification	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_148.identification	OK	0xC00000A5	-	large_buffer:ReturnLength=0 buffer_untouched NULL_buffer=C00000A5 ReturnLength=0 4_bytes=C00000A5 ReturnLength=0
+q1440.who.class_5.anonymous_level	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_11.anonymous_level	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000022 ReturnLength=untouched 4_bytes=C0000022 ReturnLength=untouched
+q1440.who.class_16.anonymous_level	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_22.anonymous_level	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_42.anonymous_level	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_64.anonymous_level	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_66.anonymous_level	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_77.anonymous_level	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000022 ReturnLength=untouched 4_bytes=C0000022 ReturnLength=untouched
+q1440.who.class_57.anonymous_level	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_148.anonymous_level	OK	0xC00000A5	-	large_buffer:ReturnLength=0 buffer_untouched NULL_buffer=C00000A5 ReturnLength=0 4_bytes=C00000A5 ReturnLength=0
+q1440.who.class_5.anonymous_logon	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_11.anonymous_logon	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000022 ReturnLength=untouched 4_bytes=C0000022 ReturnLength=untouched
+q1440.who.class_16.anonymous_logon	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_22.anonymous_logon	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_42.anonymous_logon	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_64.anonymous_logon	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_66.anonymous_logon	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_77.anonymous_logon	OK	0xC0000022	-	large_buffer:ReturnLength=untouched buffer_untouched NULL_buffer=C0000022 ReturnLength=untouched 4_bytes=C0000022 ReturnLength=untouched
+q1440.who.class_57.anonymous_logon	OK	0x00000000	-	large_buffer:ReturnLength=set buffer_written NULL_buffer=C0000004 ReturnLength=set 4_bytes=C0000004 ReturnLength=set
+q1440.who.class_148.anonymous_logon	OK	0xC0000022	-	large_buffer:ReturnLength=0 buffer_untouched NULL_buffer=C0000022 ReturnLength=0 4_bytes=C0000022 ReturnLength=0
+q1440.who.end	INFO	-	-	starts=1
+q1440.process.class_51.QUERY_INFORMATION.running	OK	0x00000000	-	rows=all_of_GetProcessHandleCount ReturnLength=exact NULL_buffer=C0000004(ReturnLength=another) 16_bytes=C0000004(ReturnLength=exact)
+q1440.process.class_58.QUERY_INFORMATION.running	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=untouched) 4_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_51.QUERY_LIMITED_INFORMATION.running	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=exact) 16_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_58.QUERY_LIMITED_INFORMATION.running	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=untouched) 4_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_51.DUP_HANDLE.running	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=exact) 16_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_58.DUP_HANDLE.running	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=untouched) 4_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_51.QUERY_LIMITED_and_DUP_HANDLE.running	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=exact) 16_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_58.QUERY_LIMITED_and_DUP_HANDLE.running	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=untouched) 4_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_51.ALL_ACCESS.running	OK	0x00000000	-	rows=all_of_GetProcessHandleCount ReturnLength=exact NULL_buffer=C0000004(ReturnLength=another) 16_bytes=C0000004(ReturnLength=exact)
+q1440.process.class_58.ALL_ACCESS.running	OK	0x00000000	-	rows=all_of_GetProcessHandleCount ReturnLength=exact NULL_buffer=C0000004(ReturnLength=untouched) 4_bytes=00000000(ReturnLength=another)
+q1440.process.class_51.SYNCHRONIZE.running	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=exact) 16_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_58.SYNCHRONIZE.running	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=untouched) 4_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_51.QUERY_INFORMATION.stopped	OK	0x00000000	-	rows=all_of_GetProcessHandleCount ReturnLength=exact NULL_buffer=C0000004(ReturnLength=another) 16_bytes=C0000004(ReturnLength=exact)
+q1440.process.class_58.QUERY_INFORMATION.stopped	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=untouched) 4_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_51.QUERY_LIMITED_INFORMATION.stopped	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=exact) 16_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_58.QUERY_LIMITED_INFORMATION.stopped	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=untouched) 4_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_51.DUP_HANDLE.stopped	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=exact) 16_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_58.DUP_HANDLE.stopped	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=untouched) 4_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_51.QUERY_LIMITED_and_DUP_HANDLE.stopped	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=exact) 16_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_58.QUERY_LIMITED_and_DUP_HANDLE.stopped	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=untouched) 4_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_51.ALL_ACCESS.stopped	OK	0x00000000	-	rows=all_of_GetProcessHandleCount ReturnLength=exact NULL_buffer=C0000004(ReturnLength=another) 16_bytes=C0000004(ReturnLength=exact)
+q1440.process.class_58.ALL_ACCESS.stopped	OK	0x00000000	-	rows=all_of_GetProcessHandleCount ReturnLength=exact NULL_buffer=C0000004(ReturnLength=untouched) 4_bytes=00000000(ReturnLength=another)
+q1440.process.class_51.SYNCHRONIZE.stopped	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=exact) 16_bytes=C0000022(ReturnLength=untouched)
+q1440.process.class_58.SYNCHRONIZE.stopped	OK	0xC0000022	-	rows=- ReturnLength=untouched NULL_buffer=C0000004(ReturnLength=untouched) 4_bytes=C0000022(ReturnLength=untouched)
+q1440.process.end	INFO	-	-	starts=1

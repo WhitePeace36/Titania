@@ -1,0 +1,114 @@
+ReactOS 57f246028d7c0d0c4d31742f81d1becc991ff727 modules/rostests/apitests (replay_reactos.py UNITS) + ros_apitest_shim.h, Microsoft (R) C/C++ Optimizing Compiler Version 19.52.37032 for x86, /MT /Od, x86
+=== ros_ntdll
+
+Dump of file out\reactos\bin\x86\ros_ntdll.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    KERNEL32.dll
+
+  Summary
+
+        7000 .data
+        1000 .fptable
+        7000 .rdata
+        2000 .reloc
+       1F000 .text
+=== ros_kernel32
+
+Dump of file out\reactos\bin\x86\ros_kernel32.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    KERNEL32.dll
+    SHLWAPI.dll
+
+  Summary
+
+       13000 .data
+        1000 .fptable
+        A000 .rdata
+        3000 .reloc
+       2E000 .text
+=== ros_user32
+
+Dump of file out\reactos\bin\x86\ros_user32.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    USER32.dll
+    GDI32.dll
+
+  Summary
+
+        7000 .data
+        1000 .fptable
+        8000 .rdata
+        2000 .reloc
+       20000 .text
+=== ros_gdi32
+
+Dump of file out\reactos\bin\x86\ros_gdi32.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    USER32.dll
+    GDI32.dll
+
+  Summary
+
+       17000 .data
+        1000 .fptable
+        8000 .rdata
+        3000 .reloc
+       32000 .text
+=== ros_advapi32
+
+Dump of file out\reactos\bin\x86\ros_advapi32.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    KERNEL32.dll
+    ADVAPI32.dll
+
+  Summary
+
+        6000 .data
+        1000 .fptable
+        7000 .rdata
+        2000 .reloc
+       1A000 .text
+=== ros_ws2_32
+
+Dump of file out\reactos\bin\x86\ros_ws2_32.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    ntdll.dll
+    KERNEL32.dll
+    WS2_32.dll
+
+  Summary
+
+        8000 .data
+        1000 .fptable
+        7000 .rdata
+        2000 .reloc
+       1F000 .text
+

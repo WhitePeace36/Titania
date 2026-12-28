@@ -1,0 +1,43 @@
+#oracle v2 suite=q1440fair ptr=4 groups=3
+q1440.suspended.SRW.held_shared.writer_waits	OK	0x00000000	-	 try_shared=no try_exclusive=no acquire_shared=waits(still after the release) acquire_exclusive=waits(still after the release)
+q1440.suspended.SRW.held_shared.writer_waits.suspended_at_the_same_moment	OK	0x00000000	-	not asked
+q1440.suspended.SRW.held_shared.writer_waits.released	OK	0x00000000	-	 try_shared=yes try_exclusive=yes acquire_shared=yes acquire_exclusive=yes
+q1440.suspended.SRW.held_shared.writer_waits.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_shared=the waiter was quicker try_exclusive=the waiter was quicker acquire_shared=yes acquire_exclusive=the waiter was quicker(still after the release)
+q1440.suspended.SRW.held_exclusive.writer_waits.released	OK	0x00000000	-	 try_shared=yes try_exclusive=yes acquire_shared=yes acquire_exclusive=yes
+q1440.suspended.SRW.held_exclusive.writer_waits.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_shared=yes try_exclusive=yes acquire_shared=yes acquire_exclusive=the waiter was quicker(still after the release)
+q1440.suspended.SRW.held_exclusive.reader_waits.released	OK	0x00000000	-	 try_shared=yes try_exclusive=yes acquire_shared=yes acquire_exclusive=yes
+q1440.suspended.SRW.held_exclusive.reader_waits.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_shared=the waiter was quicker try_exclusive=yes acquire_shared=yes acquire_exclusive=the waiter was quicker(still after the release)
+q1440.suspended.SRW.held_exclusive.writer_waits	OK	0x00000000	-	 try_shared=no try_exclusive=no acquire_shared=waits(still after the release) acquire_exclusive=waits(still after the release)
+q1440.suspended.SRW.held_exclusive.writer_waits.suspended_at_the_same_moment	OK	0x00000000	-	not asked
+q1440.suspended.SRW.held_shared.reader_waits_behind_a_writer.released	OK	0x00000000	-	 try_shared=no try_exclusive=yes acquire_shared=yes acquire_exclusive=yes
+q1440.suspended.SRW.held_shared.reader_waits_behind_a_writer.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_shared=no try_exclusive=yes acquire_shared=yes acquire_exclusive=yes
+q1440.suspended.critical_section.released	OK	0x00000000	-	 try_exclusive=yes acquire_exclusive=yes
+q1440.suspended.critical_section.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_exclusive=the waiter was quicker acquire_exclusive=the waiter was quicker(still after the release)
+q1440.suspended.critical_section.spin_4000.released	OK	0x00000000	-	 try_exclusive=yes acquire_exclusive=yes
+q1440.suspended.critical_section.spin_4000.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_exclusive=the waiter was quicker acquire_exclusive=waits(still after the release)
+q1440.suspended.mutex.released	OK	0x00000000	-	 try_exclusive=yes acquire_exclusive=yes
+q1440.suspended.mutex.released.suspended_at_the_same_moment	OK	0x00000000	-	 try_exclusive=no acquire_exclusive=waits(still after the release)
+q1440.suspended.end	INFO	-	-	starts=1
+q1440.order.WakeByAddressSingle	OK	0x00000000	-	 1234 1234 1234 1234 1234 1234 1234 1234 1234 1234
+q1440.order.WakeConditionVariable.SRW	OK	0x00000000	-	 1234 1234 1234 1234 1234 1234 1234 1234 1234 1234
+q1440.order.WakeConditionVariable.SRW_shared	OK	0x00000000	-	 1234 1234 1234 1234 1234 1234 1234 1234 1234 1234
+q1440.order.WakeConditionVariable.CS	OK	0x00000000	-	 1234 1234 1234 1234 1234 1234 1234 1234 1234 1234
+q1440.order.ReleaseSRWLockExclusive	OK	0x00000000	-	 1234 1234 1234 1234 1234 1234 1234 1234 1234 1234
+q1440.order.LeaveCriticalSection	OK	0x00000000	-	 1234 1234 1234 1234 1234 1234 1234 1234 1234 1234
+q1440.order.SetEvent.auto_reset	OK	0x00000000	-	 1234 1234 1234 1234 1234 1234 1234 1234 1234 1234
+q1440.order.ReleaseSemaphore_1	OK	0x00000000	-	 1234 1234 1234 1234 1234 1234 1234 1234 1234 1234
+q1440.order.ReleaseMutex	OK	0x00000000	-	 1234 1234 1234 1234 1234 1234 1234 1234 1234 1234
+q1440.order.SetEvent.auto_reset.WaitForMultipleObjects	OK	0x00000000	-	 1234 1234 1234 1234 1234 1234 1234 1234 1234 1234
+q1440.order.WakeByAddressSingle.in_a_row	OK	0x00000000	-	 1243 1243 2134 1243 1243 1324 1243 1243 1243 1234
+q1440.order.WakeConditionVariable.SRW.in_a_row	OK	0x00000000	-	 1234 1243 1243 1243 1234 1234 1243 1243 1234 1243
+q1440.order.WakeConditionVariable.SRW_shared.in_a_row	OK	0x00000000	-	 1243 1234 1243 1243 1243 1243 1234 1324 1243 1243
+q1440.order.WakeConditionVariable.CS.in_a_row	OK	0x00000000	-	 1324 1234 1243 1234 1243 1243 1324 1324 1243 1234
+q1440.order.SetEvent.auto_reset.in_a_row	OK	0x00000000	-	 1243 1324 1432 1243 1243 1234 1243 2134 1243 1243
+q1440.order.ReleaseSemaphore_1.in_a_row	OK	0x00000000	-	 1234 1243 1243 1234 1234 1243 1243 1234 1243 1243
+q1440.order.SetEvent.auto_reset.WaitForMultipleObjects.in_a_row	OK	0x00000000	-	 1243 2431 1243 1243 2134 1243 1243 1243 2143 1324
+q1440.order.end	INFO	-	-	starts=1
+q1440.env.40_variables	OK	0x00000000	-	SetEnvironmentVariableW: 40 of 40 (error 0), read back 40; GetEnvironmentStringsW: 40
+q1440.env.child_that_inherits.sees	OK	-	-	W: 40 of ours, 40 whole, total more than 1,280,000; A: 40 of ours, total more than 1,280,000
+q1440.env.child_that_inherits.run	OK	0x00000000	-	lines=1
+q1440.env.set_in_lengths	OK	0x00000000	-	 32000=1/0 read back 32001; 32760=1/0 read back 32761; 32765=1/0 read back 32766; 32766=1/0 read back 32767; 32767=1/0 read back 32768; 32768=1/0 read back 32769; 40000=1/0 read back 40001; 65535=1/0 read back 65536; 65536=1/0 read back 65537;
+q1440.env.end	INFO	-	-	starts=1

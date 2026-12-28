@@ -1,0 +1,78 @@
+1	q1440.absolute.msvcrt._time64.behind_the_precise_clock.3_seconds	OK	3	kept	boundaries_with_the_old_second=3 of 3 longest=below_1_ms
+2	q1440.absolute.msvcrt._time64.behind_the_precise_clock.3_seconds	OK	3	kept	boundaries_with_the_old_second=3 of 3 longest=1_to_10_ms
+3	q1440.absolute.msvcrt._time64.behind_the_precise_clock.3_seconds	OK	3	kept	boundaries_with_the_old_second=3 of 3 longest=below_1_ms
+1	q1440.absolute.ucrtbase._time64.behind_the_precise_clock.3_seconds	OK	3	kept	boundaries_with_the_old_second=3 of 3 longest=below_1_ms
+2	q1440.absolute.ucrtbase._time64.behind_the_precise_clock.3_seconds	OK	3	kept	boundaries_with_the_old_second=3 of 3 longest=1_to_10_ms
+3	q1440.absolute.ucrtbase._time64.behind_the_precise_clock.3_seconds	OK	3	kept	boundaries_with_the_old_second=3 of 3 longest=1_to_10_ms
+1	q1440.periodic.SetThreadpoolTimer.period_10.callback_300_ms.one_thread	OK	0	kept	calls_in_430_ms=9 calls_after_the_stop=0
+2	q1440.periodic.SetThreadpoolTimer.period_10.callback_300_ms.one_thread	OK	0	kept	calls_in_430_ms=10 calls_after_the_stop=0
+3	q1440.periodic.SetThreadpoolTimer.period_10.callback_300_ms.one_thread	OK	0	kept	calls_in_430_ms=10 calls_after_the_stop=0
+1	q1440.periodic.timeSetEvent.period_5.first_callback_40_ms	OK	0	kept	calls_in_200_ms=40 calls_within_3_ms_after_the_long_one=8 threads=1 overlaps=no
+2	q1440.periodic.timeSetEvent.period_5.first_callback_40_ms	OK	0	kept	calls_in_200_ms=40 calls_within_3_ms_after_the_long_one=8 threads=1 overlaps=no
+3	q1440.periodic.timeSetEvent.period_5.first_callback_40_ms	OK	0	kept	calls_in_200_ms=39 calls_within_3_ms_after_the_long_one=8 threads=1 overlaps=no
+1	q1440.queue.EXECUTEDEFAULT.two_timers_in_one_queue	OK	6	kept	threads=more overlaps=yes calls_in_600_ms=more_than_32 after_the_end=0
+2	q1440.queue.EXECUTEDEFAULT.two_timers_in_one_queue	OK	7	kept	threads=more overlaps=yes calls_in_600_ms=more_than_32 after_the_end=0
+3	q1440.queue.EXECUTEDEFAULT.two_timers_in_one_queue	OK	6	kept	threads=more overlaps=yes calls_in_600_ms=more_than_32 after_the_end=0
+1	q1440.queue.EXECUTELONGFUNCTION.two_timers_in_one_queue	OK	7	kept	threads=more overlaps=yes calls_in_600_ms=more_than_32 after_the_end=0
+2	q1440.queue.EXECUTELONGFUNCTION.two_timers_in_one_queue	OK	7	kept	threads=more overlaps=yes calls_in_600_ms=more_than_32 after_the_end=0
+3	q1440.queue.EXECUTELONGFUNCTION.two_timers_in_one_queue	OK	8	kept	threads=more overlaps=yes calls_in_600_ms=more_than_32 after_the_end=0
+1	q1440.settimer.SetTimer_1.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=11.1_ms mean=15.97_ms after_a_pause: first=0.0_ms second=9.1_ms
+2	q1440.settimer.SetTimer_1.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=15.6_ms mean=15.90_ms after_a_pause: first=0.1_ms second=16.2_ms
+3	q1440.settimer.SetTimer_1.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=24.5_ms mean=17.96_ms after_a_pause: first=0.0_ms second=7.9_ms
+1	q1440.settimer.SetTimer_1.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=20.1_ms mean=15.53_ms after_a_pause: first=0.0_ms second=7.0_ms
+2	q1440.settimer.SetTimer_1.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=10.1_ms mean=16.03_ms after_a_pause: first=0.0_ms second=6.8_ms
+3	q1440.settimer.SetTimer_1.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=20.4_ms mean=15.49_ms after_a_pause: first=0.0_ms second=20.0_ms
+1	q1440.settimer.SetTimer_1.idle.default_resolution	OK	0	kept	first=10.8_ms mean=15.49_ms after_a_pause: first=0.1_ms second=12.1_ms
+2	q1440.settimer.SetTimer_1.idle.default_resolution	OK	0	kept	first=24.3_ms mean=16.55_ms after_a_pause: first=0.0_ms second=0.1_ms
+3	q1440.settimer.SetTimer_1.idle.default_resolution	OK	0	kept	first=11.3_ms mean=16.19_ms after_a_pause: first=0.0_ms second=13.7_ms
+1	q1440.settimer.SetTimer_1.idle.timeBeginPeriod_1	OK	0	kept	first=10.2_ms mean=15.91_ms after_a_pause: first=0.0_ms second=3.0_ms
+2	q1440.settimer.SetTimer_1.idle.timeBeginPeriod_1	OK	0	kept	first=10.1_ms mean=15.92_ms after_a_pause: first=0.0_ms second=4.0_ms
+3	q1440.settimer.SetTimer_1.idle.timeBeginPeriod_1	OK	0	kept	first=10.1_ms mean=15.79_ms after_a_pause: first=0.0_ms second=3.0_ms
+1	q1440.settimer.SetTimer_10.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=20.7_ms mean=16.52_ms after_a_pause: first=0.1_ms second=0.1_ms
+2	q1440.settimer.SetTimer_10.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=15.5_ms mean=16.59_ms after_a_pause: first=0.0_ms second=15.8_ms
+3	q1440.settimer.SetTimer_10.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=15.4_ms mean=15.61_ms after_a_pause: first=0.0_ms second=16.0_ms
+1	q1440.settimer.SetTimer_10.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=10.2_ms mean=15.49_ms after_a_pause: first=0.0_ms second=20.6_ms
+2	q1440.settimer.SetTimer_10.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=21.1_ms mean=15.49_ms after_a_pause: first=0.0_ms second=2.2_ms
+3	q1440.settimer.SetTimer_10.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=10.1_ms mean=15.55_ms after_a_pause: first=0.0_ms second=18.8_ms
+1	q1440.settimer.SetTimer_10.idle.default_resolution	OK	0	kept	first=10.7_ms mean=15.69_ms after_a_pause: first=0.1_ms second=6.0_ms
+2	q1440.settimer.SetTimer_10.idle.default_resolution	OK	0	kept	first=21.4_ms mean=15.85_ms after_a_pause: first=0.1_ms second=31.8_ms
+3	q1440.settimer.SetTimer_10.idle.default_resolution	OK	0	kept	first=15.6_ms mean=15.81_ms after_a_pause: first=0.0_ms second=0.6_ms
+1	q1440.settimer.SetTimer_10.idle.timeBeginPeriod_1	OK	0	kept	first=10.3_ms mean=15.97_ms after_a_pause: first=0.0_ms second=15.9_ms
+2	q1440.settimer.SetTimer_10.idle.timeBeginPeriod_1	OK	0	kept	first=10.1_ms mean=15.57_ms after_a_pause: first=0.0_ms second=6.2_ms
+3	q1440.settimer.SetTimer_10.idle.timeBeginPeriod_1	OK	0	kept	first=10.2_ms mean=15.97_ms after_a_pause: first=0.0_ms second=20.0_ms
+1	q1440.settimer.SetTimer_100.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=111.1_ms mean=108.99_ms after_a_pause: first=0.2_ms second=21.2_ms
+2	q1440.settimer.SetTimer_100.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=121.6_ms mean=107.52_ms after_a_pause: first=0.0_ms second=25.7_ms
+3	q1440.settimer.SetTimer_100.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=109.0_ms mean=107.86_ms after_a_pause: first=0.0_ms second=15.5_ms
+1	q1440.settimer.SetTimer_100.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=114.4_ms mean=108.89_ms after_a_pause: first=0.0_ms second=21.6_ms
+2	q1440.settimer.SetTimer_100.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=113.6_ms mean=108.39_ms after_a_pause: first=0.0_ms second=22.0_ms
+3	q1440.settimer.SetTimer_100.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=114.7_ms mean=108.92_ms after_a_pause: first=0.1_ms second=24.0_ms
+1	q1440.settimer.SetTimer_100.idle.default_resolution	OK	0	kept	first=114.8_ms mean=108.91_ms after_a_pause: first=0.0_ms second=27.7_ms
+2	q1440.settimer.SetTimer_100.idle.default_resolution	OK	0	kept	first=110.8_ms mean=110.95_ms after_a_pause: first=0.0_ms second=32.1_ms
+3	q1440.settimer.SetTimer_100.idle.default_resolution	OK	0	kept	first=94.3_ms mean=111.07_ms after_a_pause: first=0.0_ms second=22.7_ms
+1	q1440.settimer.SetTimer_100.idle.timeBeginPeriod_1	OK	0	kept	first=108.1_ms mean=109.11_ms after_a_pause: first=0.0_ms second=27.6_ms
+2	q1440.settimer.SetTimer_100.idle.timeBeginPeriod_1	OK	0	kept	first=108.7_ms mean=110.24_ms after_a_pause: first=0.0_ms second=27.0_ms
+3	q1440.settimer.SetTimer_100.idle.timeBeginPeriod_1	OK	0	kept	first=109.1_ms mean=109.97_ms after_a_pause: first=0.0_ms second=28.6_ms
+1	q1440.settimer.SetTimer_16.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=9.7_ms mean=27.11_ms after_a_pause: first=0.0_ms second=19.8_ms
+2	q1440.settimer.SetTimer_16.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=15.8_ms mean=28.20_ms after_a_pause: first=0.1_ms second=16.0_ms
+3	q1440.settimer.SetTimer_16.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=9.8_ms mean=27.20_ms after_a_pause: first=0.1_ms second=18.0_ms
+1	q1440.settimer.SetTimer_16.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=10.1_ms mean=24.42_ms after_a_pause: first=0.0_ms second=16.6_ms
+2	q1440.settimer.SetTimer_16.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=10.1_ms mean=24.43_ms after_a_pause: first=0.0_ms second=16.1_ms
+3	q1440.settimer.SetTimer_16.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=22.2_ms mean=25.14_ms after_a_pause: first=0.0_ms second=3.0_ms
+1	q1440.settimer.SetTimer_16.idle.default_resolution	OK	0	kept	first=24.7_ms mean=24.51_ms after_a_pause: first=0.0_ms second=22.0_ms
+2	q1440.settimer.SetTimer_16.idle.default_resolution	OK	0	kept	first=15.5_ms mean=25.58_ms after_a_pause: first=0.1_ms second=31.3_ms
+3	q1440.settimer.SetTimer_16.idle.default_resolution	OK	0	kept	first=15.0_ms mean=26.20_ms after_a_pause: first=0.0_ms second=9.7_ms
+1	q1440.settimer.SetTimer_16.idle.timeBeginPeriod_1	OK	0	kept	first=26.1_ms mean=24.46_ms after_a_pause: first=0.0_ms second=10.0_ms
+2	q1440.settimer.SetTimer_16.idle.timeBeginPeriod_1	OK	0	kept	first=26.4_ms mean=24.46_ms after_a_pause: first=0.0_ms second=9.3_ms
+3	q1440.settimer.SetTimer_16.idle.timeBeginPeriod_1	OK	0	kept	first=10.1_ms mean=24.94_ms after_a_pause: first=0.0_ms second=24.2_ms
+1	q1440.settimer.SetTimer_33.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=47.2_ms mean=47.71_ms after_a_pause: first=0.2_ms second=39.5_ms
+2	q1440.settimer.SetTimer_33.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=47.2_ms mean=46.98_ms after_a_pause: first=0.0_ms second=2.1_ms
+3	q1440.settimer.SetTimer_33.5_ms_of_work_per_tick.default_resolution	OK	0	kept	first=44.4_ms mean=47.54_ms after_a_pause: first=0.0_ms second=15.8_ms
+1	q1440.settimer.SetTimer_33.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=47.1_ms mean=46.82_ms after_a_pause: first=0.0_ms second=15.0_ms
+2	q1440.settimer.SetTimer_33.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=47.2_ms mean=46.80_ms after_a_pause: first=0.0_ms second=14.9_ms
+3	q1440.settimer.SetTimer_33.5_ms_of_work_per_tick.timeBeginPeriod_1	OK	0	kept	first=47.1_ms mean=46.85_ms after_a_pause: first=0.0_ms second=13.0_ms
+1	q1440.settimer.SetTimer_33.idle.default_resolution	OK	0	kept	first=46.8_ms mean=46.87_ms after_a_pause: first=0.0_ms second=21.0_ms
+2	q1440.settimer.SetTimer_33.idle.default_resolution	OK	0	kept	first=47.0_ms mean=46.28_ms after_a_pause: first=0.0_ms second=31.1_ms
+3	q1440.settimer.SetTimer_33.idle.default_resolution	OK	0	kept	first=35.7_ms mean=47.36_ms after_a_pause: first=0.0_ms second=22.9_ms
+1	q1440.settimer.SetTimer_33.idle.timeBeginPeriod_1	OK	0	kept	first=45.7_ms mean=46.88_ms after_a_pause: first=0.0_ms second=21.0_ms
+2	q1440.settimer.SetTimer_33.idle.timeBeginPeriod_1	OK	0	kept	first=46.3_ms mean=46.87_ms after_a_pause: first=0.0_ms second=20.2_ms
+3	q1440.settimer.SetTimer_33.idle.timeBeginPeriod_1	OK	0	kept	first=45.1_ms mean=46.98_ms after_a_pause: first=0.0_ms second=18.0_ms

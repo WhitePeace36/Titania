@@ -1,0 +1,438 @@
+#oracle v2 suite=q1440sync ptr=4 groups=15
+q1440.sync_env.version	INFO	-	-	10.0.26100.34034 product_type=3 (1 client, 3 server) suite=0x190 edition=ServerDatacenter install=Server
+q1440.sync_env.process	INFO	-	-	ptr=4 wow64=1 session=2 min_app=00010000 max_app=7FFEFFFF granularity=0x10000 virtual_mib=2047 physical_mib=16378 commit_mib=19322
+q1440.sync_env.disk	INFO	-	-	fs=NTFS cluster=4096 free_gib=24
+q1440.sync_env.end	INFO	-	-	starts=1
+q1440.timer.SetWaitableTimer.periodic5_wait100	OK	1	kept	callbacks=1 sleep=C0 last_arg=1 later_callbacks=1 sleep2=C0 first_time_ms=6 collected_ms=107
+q1440.timer.SetWaitableTimer.due_only	OK	1	kept	callbacks=1 sleep=C0 last_arg=1 later_callbacks=0 sleep2=0 first_time_ms=16 collected_ms=63
+q1440.timer.SetWaitableTimer.cancel	OK	1	kept	callbacks=0 sleep=0 last_arg=0 later_callbacks=0 sleep2=0 first_time_ms=-1 collected_ms=64
+q1440.timer.SetWaitableTimer.set_again_other_arg	OK	1	0	callbacks=0 sleep=0 last_arg=7 later_callbacks=1 sleep2=C0 first_time_ms=-1 collected_ms=52
+q1440.timer.SetWaitableTimer.set_again_no_routine	OK	1	0	callbacks=0 sleep=0 last_arg=0 later_callbacks=0 sleep2=0 first_time_ms=-1 collected_ms=52
+q1440.timer.SetWaitableTimer.close	OK	1	kept	callbacks=1 sleep=C0 last_arg=1 later_callbacks=0 sleep2=0 first_time_ms=12 collected_ms=60
+q1440.timer.SetWaitableTimer.cancel_not_due	OK	1	kept	callbacks=0 sleep=0 last_arg=0 later_callbacks=0 sleep2=0 first_time_ms=-1 collected_ms=64
+q1440.timer.SetWaitableTimer.manual_reset_due	OK	1	kept	callbacks=1 sleep=C0 last_arg=1 later_callbacks=0 sleep2=0 first_time_ms=16 collected_ms=64
+q1440.timer.SetWaitableTimer.set_again_same_due_far	OK	1	0	callbacks=0 sleep=0 last_arg=0 later_callbacks=0 sleep2=0 first_time_ms=-1 collected_ms=52
+q1440.timer.SetWaitableTimer.periodic5_cancel_after100	OK	1	kept	callbacks=0 sleep=0 last_arg=0 later_callbacks=0 sleep2=0 first_time_ms=-1 collected_ms=111
+q1440.timer.SetWaitableTimer.two_timers	OK	1	kept	callbacks=2 sleep=C0 last_arg=1 later_callbacks=0 sleep2=0 first_time_ms=16 collected_ms=51
+q1440.timer.SetWaitableTimer.wait_nonalertable_then_alertable	OK	1	kept	callbacks=1 sleep=C0 last_arg=1 later_callbacks=0 sleep2=0 first_time_ms=7 collected_ms=7
+q1440.timer.NtSetTimer.periodic5_wait100	OK	0	kept	previous_state=0 cancel_state=55 callbacks=1 sleep=C0 last_arg=1 later_callbacks=1 sleep2=C0 first_time_ms=16 collected_ms=111
+q1440.timer.NtSetTimer.due_only	OK	0	kept	previous_state=0 cancel_state=55 callbacks=1 sleep=C0 last_arg=1 later_callbacks=0 sleep2=0 first_time_ms=16 collected_ms=63
+q1440.timer.NtSetTimer.cancel	OK	0	kept	previous_state=0 cancel_state=1 callbacks=0 sleep=0 last_arg=0 later_callbacks=0 sleep2=0 first_time_ms=-1 collected_ms=63
+q1440.timer.NtSetTimer.set_again_other_arg	OK	0	kept	previous_state=1 cancel_state=55 callbacks=0 sleep=0 last_arg=7 later_callbacks=1 sleep2=C0 first_time_ms=-1 collected_ms=63
+q1440.timer.NtSetTimer.set_again_no_routine	OK	0	kept	previous_state=1 cancel_state=55 callbacks=0 sleep=0 last_arg=0 later_callbacks=0 sleep2=0 first_time_ms=-1 collected_ms=57
+q1440.timer.NtSetTimer.close	OK	1	kept	previous_state=0 cancel_state=55 callbacks=1 sleep=C0 last_arg=1 later_callbacks=0 sleep2=0 first_time_ms=16 collected_ms=63
+q1440.timer.NtSetTimer.cancel_not_due	OK	0	kept	previous_state=0 cancel_state=0 callbacks=0 sleep=0 last_arg=0 later_callbacks=0 sleep2=0 first_time_ms=-1 collected_ms=63
+q1440.timer.NtSetTimer.manual_reset_due	OK	0	kept	previous_state=0 cancel_state=55 callbacks=1 sleep=C0 last_arg=1 later_callbacks=0 sleep2=0 first_time_ms=6 collected_ms=63
+q1440.timer.NtSetTimer.set_again_same_due_far	OK	0	kept	previous_state=1 cancel_state=55 callbacks=0 sleep=0 last_arg=0 later_callbacks=0 sleep2=0 first_time_ms=-1 collected_ms=52
+q1440.timer.NtSetTimer.periodic5_cancel_after100	OK	0	kept	previous_state=0 cancel_state=0 callbacks=0 sleep=0 last_arg=0 later_callbacks=0 sleep2=0 first_time_ms=-1 collected_ms=111
+q1440.timer.NtSetTimer.two_timers	OK	0	kept	previous_state=0 cancel_state=55 callbacks=2 sleep=C0 last_arg=1 later_callbacks=0 sleep2=0 first_time_ms=16 collected_ms=63
+q1440.timer.NtSetTimer.wait_nonalertable_then_alertable	OK	0	kept	previous_state=0 cancel_state=55 callbacks=1 sleep=C0 last_arg=1 later_callbacks=0 sleep2=0 first_time_ms=16 collected_ms=16
+q1440.timer.end	INFO	-	-	starts=1
+q1440.apc.WSARecv.rounds	OK	0	kept	rounds=1500 not_queued_yet=0 came_later=0 never=0 failed=0
+q1440.apc.WSARecv.end	INFO	-	-	starts=1
+q1440.apc.ReadFileEx_pipe.rounds	OK	1497	kept	rounds=1500 not_queued_yet=1497 came_later=1497 never=0 failed=0
+q1440.apc.ReadFileEx_pipe.end	INFO	-	-	starts=1
+q1440.apc.ReadFileEx_file.rounds	OK	0	kept	rounds=1500 not_queued_yet=0 came_later=0 never=0 failed=0
+q1440.apc.ReadFileEx_file.end	INFO	-	-	starts=1
+q1440.apcex.NtQueueApcThreadEx.reserve_0	OK	0x00000000	-	ran_at_once=0 ran_after_wait=1 wait=C0 args=10,11,12
+q1440.apcex.NtQueueApcThreadEx.reserve_1	OK	0xC0000008	-	ran_at_once=0 ran_after_wait=0 wait=0 args=0,0,0
+q1440.apcex.NtQueueApcThreadEx.reserve_2	OK	0xC0000008	-	ran_at_once=0 ran_after_wait=0 wait=0 args=0,0,0
+q1440.apcex.NtQueueApcThreadEx.reserve_3	OK	0xC0000008	-	ran_at_once=0 ran_after_wait=0 wait=0 args=0,0,0
+q1440.apcex.NtQueueApcThreadEx.reserve_10000	OK	0xC0000008	-	ran_at_once=0 ran_after_wait=0 wait=0 args=0,0,0
+q1440.apcex.NtQueueApcThreadEx.reserve_10001	OK	0xC0000008	-	ran_at_once=0 ran_after_wait=0 wait=0 args=0,0,0
+q1440.apcex.NtQueueApcThreadEx2.flags_0	OK	0x00000000	-	ran_at_once=0 ran_after_wait=1 wait=C0 args=10,11,12
+q1440.apcex.NtQueueApcThreadEx2.flags_1	OK	0xC00000BB	-	ran_at_once=0 ran_after_wait=0 wait=0 args=0,0,0
+q1440.apcex.NtQueueApcThreadEx2.flags_2	OK	0xC000000D	-	ran_at_once=0 ran_after_wait=0 wait=0 args=0,0,0
+q1440.apcex.NtQueueApcThreadEx2.flags_3	OK	0xC00000BB	-	ran_at_once=0 ran_after_wait=0 wait=0 args=0,0,0
+q1440.apcex.QueueUserAPC2.flags_0	OK	1	kept	ran_at_once=0 ran_after_wait=1 wait=C0 args=9,0,0
+q1440.apcex.QueueUserAPC2.flags_1	OK	0	50	ran_at_once=0 ran_after_wait=0 wait=0 args=0,0,0
+q1440.apcex.QueueUserAPC2.flags_2	OK	0	87	ran_at_once=0 ran_after_wait=0 wait=0 args=0,0,0
+q1440.apcex.QueueUserAPC2.flags_3	OK	0	87	ran_at_once=0 ran_after_wait=0 wait=0 args=0,0,0
+q1440.apcex.NtQueueApcThread.null_routine	OK	0x00000000	-	-
+q1440.apcex.end	INFO	-	-	starts=1
+q1440.sound.devices	INFO	-	-	waveOut=0 waveIn=0 midiOut=1 midiIn=0
+q1440.sound.waveOutOpen.mapper	OK	2	kept	-
+q1440.sound.waveOutOpen.0	OK	2	kept	-
+q1440.sound.waveInOpen.mapper	OK	2	kept	-
+q1440.sound.midiOutOpen.mapper	OK	1	kept	-
+q1440.sound.midiOutOpen.0	OK	1	kept	-
+q1440.sound.midiInOpen.0	OK	2	kept	-
+q1440.sound.midiStreamOpen.0	OK	1	kept	-
+q1440.sound.waveOutReset.null	OK	5	kept	-
+q1440.sound.waveInStop.null	OK	5	kept	-
+q1440.sound.midiOutReset.null	OK	5	kept	-
+q1440.sound.callback_running.waveOutReset	SKIP:no_device	-	-	-
+q1440.sound.callback_running.waveOutReset.inside	SKIP:no_device	-	-	-
+q1440.sound.callback_running.waveInStop_then_Reset	SKIP:no_device	-	-	-
+q1440.sound.end	INFO	-	-	starts=1
+q1440.race.CreateFile.OPEN_ALWAYS	OK	0	kept	rounds=300 both_created=0 one_created=300 none_created=0 both_succeeded=300 same_object=0 other_error=0
+q1440.race.CreateFile.CREATE_ALWAYS	OK	0	kept	rounds=300 both_created=0 one_created=300 none_created=0 both_succeeded=300 same_object=0 other_error=0
+q1440.race.CreateEvent	OK	0	kept	rounds=300 both_created=0 one_created=300 none_created=0 both_succeeded=300 same_object=300 other_error=0
+q1440.race.CreateMutex	OK	0	kept	rounds=300 both_created=0 one_created=300 none_created=0 both_succeeded=300 same_object=300 other_error=0
+q1440.race.CreateFileMapping	OK	0	kept	rounds=300 both_created=0 one_created=300 none_created=0 both_succeeded=300 same_object=300 other_error=0
+q1440.race.CreateJobObject	OK	0	kept	rounds=300 both_created=0 one_created=300 none_created=0 both_succeeded=300 same_object=300 other_error=0
+q1440.race.CreateService	OK	0	kept	rounds=30 both_created=0 one_created=30 none_created=0 both_succeeded=0 same_object=0 other_error=1073
+q1440.race.end	INFO	-	-	starts=1
+q1440.names.none.CreateEvent	OK	1	0	-
+q1440.names.none.CreateMutex	OK	1	0	-
+q1440.names.none.CreateSemaphore	OK	1	0	-
+q1440.names.none.CreateFileMapping	OK	1	0	-
+q1440.names.none.CreateWaitableTimer	OK	1	0	-
+q1440.names.none.CreateJobObject	OK	1	0	-
+q1440.names.none.OpenEvent	OK	0	2	-
+q1440.names.none.OpenMutex	OK	0	2	-
+q1440.names.none.OpenSemaphore	OK	0	2	-
+q1440.names.none.OpenFileMapping	OK	0	2	-
+q1440.names.none.OpenWaitableTimer	OK	0	2	-
+q1440.names.none.OpenJobObject	OK	0	2	-
+q1440.names.none.NtCreateIoCompletion	OK	0x00000000	-	handle=1
+q1440.names.none.NtCreateIoCompletion.OPENIF	OK	0x00000000	-	handle=1
+q1440.names.none.NtCreateWaitCompletionPacket	OK	0x00000000	-	handle=1
+q1440.names.none.NtCreateWaitCompletionPacket.OPENIF	OK	0x00000000	-	handle=1
+q1440.names.none.NtCreateEvent	OK	0x00000000	-	handle=1
+q1440.names.none.NtCreateEvent.OPENIF	OK	0x00000000	-	handle=1
+q1440.names.none.NtCreateSection	OK	0x00000000	-	handle=1
+q1440.names.none.NtCreateSection.OPENIF	OK	0x00000000	-	handle=1
+q1440.names.none.NtOpenIoCompletion	OK	0xC0000034	-	handle=0
+q1440.names.none.NtOpenEvent	OK	0xC0000034	-	handle=0
+q1440.names.completion_port.CreateEvent	OK	0	6	-
+q1440.names.completion_port.CreateMutex	OK	0	6	-
+q1440.names.completion_port.CreateSemaphore	OK	0	6	-
+q1440.names.completion_port.CreateFileMapping	OK	0	6	-
+q1440.names.completion_port.CreateWaitableTimer	OK	0	6	-
+q1440.names.completion_port.CreateJobObject	OK	0	6	-
+q1440.names.completion_port.OpenEvent	OK	0	6	-
+q1440.names.completion_port.OpenMutex	OK	0	6	-
+q1440.names.completion_port.OpenSemaphore	OK	0	6	-
+q1440.names.completion_port.OpenFileMapping	OK	0	6	-
+q1440.names.completion_port.OpenWaitableTimer	OK	0	6	-
+q1440.names.completion_port.OpenJobObject	OK	0	6	-
+q1440.names.completion_port.NtCreateIoCompletion	OK	0xC0000035	-	handle=0
+q1440.names.completion_port.NtCreateIoCompletion.OPENIF	OK	0x40000000	-	handle=1
+q1440.names.completion_port.NtCreateWaitCompletionPacket	OK	0xC0000024	-	handle=0
+q1440.names.completion_port.NtCreateWaitCompletionPacket.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.completion_port.NtCreateEvent	OK	0xC0000024	-	handle=0
+q1440.names.completion_port.NtCreateEvent.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.completion_port.NtCreateSection	OK	0xC0000024	-	handle=0
+q1440.names.completion_port.NtCreateSection.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.completion_port.NtOpenIoCompletion	OK	0x00000000	-	handle=1
+q1440.names.completion_port.NtOpenEvent	OK	0xC0000024	-	handle=0
+q1440.names.event.CreateEvent	OK	1	183	-
+q1440.names.event.CreateMutex	OK	0	6	-
+q1440.names.event.CreateSemaphore	OK	0	6	-
+q1440.names.event.CreateFileMapping	OK	0	6	-
+q1440.names.event.CreateWaitableTimer	OK	0	6	-
+q1440.names.event.CreateJobObject	OK	0	6	-
+q1440.names.event.OpenEvent	OK	1	kept	-
+q1440.names.event.OpenMutex	OK	0	6	-
+q1440.names.event.OpenSemaphore	OK	0	6	-
+q1440.names.event.OpenFileMapping	OK	0	6	-
+q1440.names.event.OpenWaitableTimer	OK	0	6	-
+q1440.names.event.OpenJobObject	OK	0	6	-
+q1440.names.event.NtCreateIoCompletion	OK	0xC0000024	-	handle=0
+q1440.names.event.NtCreateIoCompletion.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.event.NtCreateWaitCompletionPacket	OK	0xC0000024	-	handle=0
+q1440.names.event.NtCreateWaitCompletionPacket.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.event.NtCreateEvent	OK	0xC0000035	-	handle=0
+q1440.names.event.NtCreateEvent.OPENIF	OK	0x40000000	-	handle=1
+q1440.names.event.NtCreateSection	OK	0xC0000024	-	handle=0
+q1440.names.event.NtCreateSection.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.event.NtOpenIoCompletion	OK	0xC0000024	-	handle=0
+q1440.names.event.NtOpenEvent	OK	0x00000000	-	handle=1
+q1440.names.mutex.CreateEvent	OK	0	6	-
+q1440.names.mutex.CreateMutex	OK	1	183	-
+q1440.names.mutex.CreateSemaphore	OK	0	6	-
+q1440.names.mutex.CreateFileMapping	OK	0	6	-
+q1440.names.mutex.CreateWaitableTimer	OK	0	6	-
+q1440.names.mutex.CreateJobObject	OK	0	6	-
+q1440.names.mutex.OpenEvent	OK	0	6	-
+q1440.names.mutex.OpenMutex	OK	1	kept	-
+q1440.names.mutex.OpenSemaphore	OK	0	6	-
+q1440.names.mutex.OpenFileMapping	OK	0	6	-
+q1440.names.mutex.OpenWaitableTimer	OK	0	6	-
+q1440.names.mutex.OpenJobObject	OK	0	6	-
+q1440.names.mutex.NtCreateIoCompletion	OK	0xC0000024	-	handle=0
+q1440.names.mutex.NtCreateIoCompletion.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.mutex.NtCreateWaitCompletionPacket	OK	0xC0000024	-	handle=0
+q1440.names.mutex.NtCreateWaitCompletionPacket.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.mutex.NtCreateEvent	OK	0xC0000024	-	handle=0
+q1440.names.mutex.NtCreateEvent.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.mutex.NtCreateSection	OK	0xC0000024	-	handle=0
+q1440.names.mutex.NtCreateSection.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.mutex.NtOpenIoCompletion	OK	0xC0000024	-	handle=0
+q1440.names.mutex.NtOpenEvent	OK	0xC0000024	-	handle=0
+q1440.names.semaphore.CreateEvent	OK	0	6	-
+q1440.names.semaphore.CreateMutex	OK	0	6	-
+q1440.names.semaphore.CreateSemaphore	OK	1	183	-
+q1440.names.semaphore.CreateFileMapping	OK	0	6	-
+q1440.names.semaphore.CreateWaitableTimer	OK	0	6	-
+q1440.names.semaphore.CreateJobObject	OK	0	6	-
+q1440.names.semaphore.OpenEvent	OK	0	6	-
+q1440.names.semaphore.OpenMutex	OK	0	6	-
+q1440.names.semaphore.OpenSemaphore	OK	1	kept	-
+q1440.names.semaphore.OpenFileMapping	OK	0	6	-
+q1440.names.semaphore.OpenWaitableTimer	OK	0	6	-
+q1440.names.semaphore.OpenJobObject	OK	0	6	-
+q1440.names.semaphore.NtCreateIoCompletion	OK	0xC0000024	-	handle=0
+q1440.names.semaphore.NtCreateIoCompletion.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.semaphore.NtCreateWaitCompletionPacket	OK	0xC0000024	-	handle=0
+q1440.names.semaphore.NtCreateWaitCompletionPacket.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.semaphore.NtCreateEvent	OK	0xC0000024	-	handle=0
+q1440.names.semaphore.NtCreateEvent.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.semaphore.NtCreateSection	OK	0xC0000024	-	handle=0
+q1440.names.semaphore.NtCreateSection.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.semaphore.NtOpenIoCompletion	OK	0xC0000024	-	handle=0
+q1440.names.semaphore.NtOpenEvent	OK	0xC0000024	-	handle=0
+q1440.names.section.CreateEvent	OK	0	6	-
+q1440.names.section.CreateMutex	OK	0	6	-
+q1440.names.section.CreateSemaphore	OK	0	6	-
+q1440.names.section.CreateFileMapping	OK	1	183	-
+q1440.names.section.CreateWaitableTimer	OK	0	6	-
+q1440.names.section.CreateJobObject	OK	0	6	-
+q1440.names.section.OpenEvent	OK	0	6	-
+q1440.names.section.OpenMutex	OK	0	6	-
+q1440.names.section.OpenSemaphore	OK	0	6	-
+q1440.names.section.OpenFileMapping	OK	1	kept	-
+q1440.names.section.OpenWaitableTimer	OK	0	6	-
+q1440.names.section.OpenJobObject	OK	0	6	-
+q1440.names.section.NtCreateIoCompletion	OK	0xC0000024	-	handle=0
+q1440.names.section.NtCreateIoCompletion.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.section.NtCreateWaitCompletionPacket	OK	0xC0000024	-	handle=0
+q1440.names.section.NtCreateWaitCompletionPacket.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.section.NtCreateEvent	OK	0xC0000024	-	handle=0
+q1440.names.section.NtCreateEvent.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.section.NtCreateSection	OK	0xC0000035	-	handle=0
+q1440.names.section.NtCreateSection.OPENIF	OK	0x40000000	-	handle=1
+q1440.names.section.NtOpenIoCompletion	OK	0xC0000024	-	handle=0
+q1440.names.section.NtOpenEvent	OK	0xC0000024	-	handle=0
+q1440.names.timer.CreateEvent	OK	0	6	-
+q1440.names.timer.CreateMutex	OK	0	6	-
+q1440.names.timer.CreateSemaphore	OK	0	6	-
+q1440.names.timer.CreateFileMapping	OK	0	6	-
+q1440.names.timer.CreateWaitableTimer	OK	1	183	-
+q1440.names.timer.CreateJobObject	OK	0	6	-
+q1440.names.timer.OpenEvent	OK	0	6	-
+q1440.names.timer.OpenMutex	OK	0	6	-
+q1440.names.timer.OpenSemaphore	OK	0	6	-
+q1440.names.timer.OpenFileMapping	OK	0	6	-
+q1440.names.timer.OpenWaitableTimer	OK	1	kept	-
+q1440.names.timer.OpenJobObject	OK	0	6	-
+q1440.names.timer.NtCreateIoCompletion	OK	0xC0000024	-	handle=0
+q1440.names.timer.NtCreateIoCompletion.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.timer.NtCreateWaitCompletionPacket	OK	0xC0000024	-	handle=0
+q1440.names.timer.NtCreateWaitCompletionPacket.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.timer.NtCreateEvent	OK	0xC0000024	-	handle=0
+q1440.names.timer.NtCreateEvent.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.timer.NtCreateSection	OK	0xC0000024	-	handle=0
+q1440.names.timer.NtCreateSection.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.timer.NtOpenIoCompletion	OK	0xC0000024	-	handle=0
+q1440.names.timer.NtOpenEvent	OK	0xC0000024	-	handle=0
+q1440.names.job.CreateEvent	OK	0	6	-
+q1440.names.job.CreateMutex	OK	0	6	-
+q1440.names.job.CreateSemaphore	OK	0	6	-
+q1440.names.job.CreateFileMapping	OK	0	6	-
+q1440.names.job.CreateWaitableTimer	OK	0	6	-
+q1440.names.job.CreateJobObject	OK	1	183	-
+q1440.names.job.OpenEvent	OK	0	6	-
+q1440.names.job.OpenMutex	OK	0	6	-
+q1440.names.job.OpenSemaphore	OK	0	6	-
+q1440.names.job.OpenFileMapping	OK	0	6	-
+q1440.names.job.OpenWaitableTimer	OK	0	6	-
+q1440.names.job.OpenJobObject	OK	1	kept	-
+q1440.names.job.NtCreateIoCompletion	OK	0xC0000024	-	handle=0
+q1440.names.job.NtCreateIoCompletion.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.job.NtCreateWaitCompletionPacket	OK	0xC0000024	-	handle=0
+q1440.names.job.NtCreateWaitCompletionPacket.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.job.NtCreateEvent	OK	0xC0000024	-	handle=0
+q1440.names.job.NtCreateEvent.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.job.NtCreateSection	OK	0xC0000024	-	handle=0
+q1440.names.job.NtCreateSection.OPENIF	OK	0xC0000024	-	handle=0
+q1440.names.job.NtOpenIoCompletion	OK	0xC0000024	-	handle=0
+q1440.names.job.NtOpenEvent	OK	0xC0000024	-	handle=0
+q1440.names.end	INFO	-	-	starts=1
+q1440.unix.socket	INFO	-	-	created=1
+q1440.unix.connect.missing_path.blocking	OK	-1	10061	waits_over_1500ms=0 taken_before=0
+q1440.unix.connect.missing_path.nonblocking	OK	-1	10061	select=1 writable=0 except=1 so_error=0 second_connect=10061 taken_before=0
+q1440.unix.connect.missing_path.ConnectEx	OK	0	10061	bind=0 wait=-1 result_error=0 internal=00000103 taken_before=0
+q1440.unix.connect.missing_folder.blocking	OK	-1	10050	waits_over_1500ms=0 taken_before=0
+q1440.unix.connect.missing_folder.nonblocking	OK	-1	10050	select=1 writable=0 except=1 so_error=0 second_connect=10050 taken_before=0
+q1440.unix.connect.missing_folder.ConnectEx	OK	0	10050	bind=0 wait=-1 result_error=0 internal=00000103 taken_before=0
+q1440.unix.connect.file_that_is_no_socket.blocking	OK	-1	10061	waits_over_1500ms=0 taken_before=0
+q1440.unix.connect.file_that_is_no_socket.nonblocking	OK	-1	10061	select=1 writable=0 except=1 so_error=0 second_connect=10061 taken_before=0
+q1440.unix.connect.file_that_is_no_socket.ConnectEx	OK	0	10061	bind=0 wait=-1 result_error=0 internal=00000103 taken_before=0
+q1440.unix.connect.dead_socket_file.blocking	OK	-1	10061	waits_over_1500ms=0 taken_before=0
+q1440.unix.connect.dead_socket_file.nonblocking	OK	-1	10061	select=1 writable=0 except=1 so_error=0 second_connect=10061 taken_before=0
+q1440.unix.connect.dead_socket_file.ConnectEx	OK	0	10061	bind=0 wait=-1 result_error=0 internal=00000103 taken_before=0
+q1440.unix.connect.full_backlog.blocking	OK	0	0	waits_over_1500ms=0 taken_before=1
+q1440.unix.connect.full_backlog.nonblocking	OK	-1	10035	select=1 writable=1 except=0 so_error=0 second_connect=10056 taken_before=1
+q1440.unix.connect.full_backlog.ConnectEx	OK	0	997	bind=0 wait=0 result_error=0 internal=00000000 taken_before=1
+q1440.unix.connect.bound_not_listening.blocking	OK	-1	10061	waits_over_1500ms=0 taken_before=0
+q1440.unix.connect.bound_not_listening.nonblocking	OK	-1	10061	select=1 writable=0 except=1 so_error=0 second_connect=10061 taken_before=0
+q1440.unix.connect.bound_not_listening.ConnectEx	OK	0	10061	bind=0 wait=-1 result_error=0 internal=00000103 taken_before=0
+q1440.unix.connect.empty_path.blocking	OK	-1	10022	waits_over_1500ms=0 taken_before=0
+q1440.unix.connect.empty_path.nonblocking	OK	-1	10022	select=1 writable=0 except=1 so_error=0 second_connect=10022 taken_before=0
+q1440.unix.connect.empty_path.ConnectEx	OK	0	10022	bind=0 wait=-1 result_error=0 internal=00000103 taken_before=0
+q1440.unix.connect.directory.blocking	OK	-1	10022	waits_over_1500ms=0 taken_before=0
+q1440.unix.connect.directory.nonblocking	OK	-1	10022	select=1 writable=0 except=1 so_error=0 second_connect=10022 taken_before=0
+q1440.unix.connect.directory.ConnectEx	OK	0	10022	bind=0 wait=-1 result_error=0 internal=00000103 taken_before=0
+q1440.unix.bind.missing_folder	OK	-1	10050	-
+q1440.unix.bind.existing_file	OK	-1	10048	-
+q1440.unix.bind.directory	OK	-1	10022	-
+q1440.unix.bind.in_use	OK	-1	10048	-
+q1440.unix.bind.empty_path	OK	0	kept	-
+q1440.unix.bind.relative	OK	0	kept	-
+q1440.unix.end	INFO	-	-	starts=1
+q1440.mcast.IP_ADD_MEMBERSHIP.foreign_interface.unbound	OK	-1	10049	again=10049 drop=10049 drop_again=10049
+q1440.mcast.IP_ADD_MEMBERSHIP.foreign_interface.bound	OK	-1	10049	again=10049 drop=10049 drop_again=10049
+q1440.mcast.IP_ADD_MEMBERSHIP.any_interface.unbound	OK	0	kept	again=10022 drop=0 drop_again=10049
+q1440.mcast.IP_ADD_MEMBERSHIP.any_interface.bound	OK	0	kept	again=10022 drop=0 drop_again=10049
+q1440.mcast.IP_ADD_MEMBERSHIP.loopback_interface.unbound	OK	0	kept	again=10022 drop=0 drop_again=10049
+q1440.mcast.IP_ADD_MEMBERSHIP.loopback_interface.bound	OK	0	kept	again=10022 drop=0 drop_again=10049
+q1440.mcast.IP_ADD_MEMBERSHIP.index_1.unbound	OK	0	kept	again=10022 drop=0 drop_again=10049
+q1440.mcast.IP_ADD_MEMBERSHIP.index_1.bound	OK	0	kept	again=10022 drop=0 drop_again=10049
+q1440.mcast.IP_ADD_MEMBERSHIP.index_9999.unbound	OK	-1	10049	again=10049 drop=10049 drop_again=10049
+q1440.mcast.IP_ADD_MEMBERSHIP.index_9999.bound	OK	-1	10049	again=10049 drop=10049 drop_again=10049
+q1440.mcast.IP_ADD_MEMBERSHIP.not_multicast.unbound	OK	-1	10049	again=10049 drop=10049 drop_again=10049
+q1440.mcast.IP_ADD_MEMBERSHIP.not_multicast.bound	OK	-1	10049	again=10049 drop=10049 drop_again=10049
+q1440.mcast.IP_ADD_MEMBERSHIP.broadcast_interface.unbound	OK	0	kept	again=10022 drop=0 drop_again=10049
+q1440.mcast.IP_ADD_MEMBERSHIP.broadcast_interface.bound	OK	0	kept	again=10022 drop=0 drop_again=10049
+q1440.mcast.IP_MULTICAST_IF.foreign	OK	-1	10049	-
+q1440.mcast.IP_MULTICAST_IF.loopback	OK	0	kept	-
+q1440.mcast.bind.tcp.C0000237	OK	-1	10049	-
+q1440.mcast.bind.udp.C0000237	OK	-1	10049	-
+q1440.mcast.bind.tcp_overlapped.C0000237	OK	-1	10049	-
+q1440.mcast.bind.tcp.E0000001	OK	-1	10049	-
+q1440.mcast.bind.udp.E0000001	OK	-1	10049	-
+q1440.mcast.bind.tcp_overlapped.E0000001	OK	-1	10049	-
+q1440.mcast.bind.tcp.FFFFFFFF	OK	-1	10049	-
+q1440.mcast.bind.udp.FFFFFFFF	OK	-1	10049	-
+q1440.mcast.bind.tcp_overlapped.FFFFFFFF	OK	-1	10049	-
+q1440.mcast.bind.tcp.7F000002	OK	0	kept	-
+q1440.mcast.bind.udp.7F000002	OK	0	kept	-
+q1440.mcast.bind.tcp_overlapped.7F000002	OK	0	kept	-
+q1440.mcast.bind.tcp.7FFFFFFF	OK	-1	10049	-
+q1440.mcast.bind.udp.7FFFFFFF	OK	-1	10049	-
+q1440.mcast.bind.tcp_overlapped.7FFFFFFF	OK	-1	10049	-
+q1440.mcast.end	INFO	-	-	starts=1
+q1440.ssn.gate.1FD	OK	0xC0000005	-	-
+q1440.ssn.gate.200	OK	0xC0000005	-	-
+q1440.ssn.gate.300	OK	0xC0000005	-	-
+q1440.ssn.gate.7FF	OK	0xC0000005	-	-
+q1440.ssn.gate.FFF	OK	0xC0000005	-	-
+q1440.ssn.gate.1FFF	OK	0xC000000D	-	-
+q1440.ssn.gate.2000	OK	0xC0000005	-	-
+q1440.ssn.gate.2FFF	EXC:C0000005	-	-	-
+q1440.ssn.gate.3FFF	EXC:C0000005	-	-	-
+q1440.ssn.gate.4000	OK	0xC0000005	-	-
+q1440.ssn.end	INFO	-	-	starts=1
+q1440.layout.nolaa.GetSystemInfo	INFO	-	-	min=00010000 max=7FFEFFFF native_min=00010000 native_max=FFFEFFFF arch=0 native_arch=9
+q1440.layout.nolaa.GlobalMemoryStatusEx	INFO	-	-	total_virtual=7FFE0000
+q1440.layout.nolaa.main_stack	OK	1	kept	below_2G
+q1440.layout.nolaa.main_stack	INFO	-	-	address=010FF69C
+q1440.layout.nolaa.TEB	OK	1	kept	below_2G
+q1440.layout.nolaa.TEB	INFO	-	-	address=00F1B000
+q1440.layout.nolaa.PEB	OK	1	kept	below_2G
+q1440.layout.nolaa.PEB	INFO	-	-	address=00F18000
+q1440.layout.nolaa.process_parameters	OK	1	kept	below_2G
+q1440.layout.nolaa.process_parameters	INFO	-	-	address=0148ADB8
+q1440.layout.nolaa.process_heap	OK	1	kept	below_2G
+q1440.layout.nolaa.process_heap	INFO	-	-	address=01480000
+q1440.layout.nolaa.HeapAlloc.100	OK	1	kept	below_2G
+q1440.layout.nolaa.HeapAlloc.100	INFO	-	-	address=014A5708
+q1440.layout.nolaa.HeapAlloc.4M	OK	1	kept	below_2G
+q1440.layout.nolaa.HeapAlloc.4M	INFO	-	-	address=019CB020
+q1440.layout.nolaa.HeapCreate	OK	1	kept	below_2G
+q1440.layout.nolaa.HeapCreate	INFO	-	-	address=01E60000
+q1440.layout.nolaa.exe	OK	1	kept	below_2G
+q1440.layout.nolaa.exe	INFO	-	-	address=00710000
+q1440.layout.nolaa.ntdll	OK	1	kept	below_2G
+q1440.layout.nolaa.ntdll	INFO	-	-	address=772C0000
+q1440.layout.nolaa.kernel32	OK	1	kept	below_2G
+q1440.layout.nolaa.kernel32	INFO	-	-	address=76090000
+q1440.layout.nolaa.kernelbase	OK	1	kept	below_2G
+q1440.layout.nolaa.kernelbase	INFO	-	-	address=76FD0000
+q1440.layout.nolaa.user32	OK	1	kept	below_2G
+q1440.layout.nolaa.user32	INFO	-	-	address=76560000
+q1440.layout.nolaa.winhttp	OK	1	kept	below_2G
+q1440.layout.nolaa.winhttp	INFO	-	-	address=6EE90000
+q1440.layout.nolaa.VirtualAlloc.10000	OK	1	kept	below_2G
+q1440.layout.nolaa.VirtualAlloc.10000	INFO	-	-	address=01940000
+q1440.layout.nolaa.VirtualAlloc.TOP_DOWN.10000	OK	1	kept	below_2G
+q1440.layout.nolaa.VirtualAlloc.TOP_DOWN.10000	INFO	-	-	address=7FCA0000
+q1440.layout.nolaa.VirtualAlloc.1000000	OK	1	kept	below_2G
+q1440.layout.nolaa.VirtualAlloc.1000000	INFO	-	-	address=03610000
+q1440.layout.nolaa.VirtualAlloc.TOP_DOWN.1000000	OK	1	kept	below_2G
+q1440.layout.nolaa.VirtualAlloc.TOP_DOWN.1000000	INFO	-	-	address=7ECA0000
+q1440.layout.nolaa.VirtualAlloc.10000000	OK	1	kept	below_2G
+q1440.layout.nolaa.VirtualAlloc.10000000	INFO	-	-	address=04610000
+q1440.layout.nolaa.VirtualAlloc.TOP_DOWN.10000000	OK	1	kept	below_2G
+q1440.layout.nolaa.VirtualAlloc.TOP_DOWN.10000000	INFO	-	-	address=5EE90000
+q1440.layout.nolaa.MapViewOfFile	OK	1	kept	below_2G
+q1440.layout.nolaa.MapViewOfFile	INFO	-	-	address=14610000
+q1440.layout.nolaa.thread_stack	OK	1	kept	below_2G
+q1440.layout.nolaa.thread_stack	INFO	-	-	address=1480FC2C
+q1440.layout.nolaa.thread_TEB	OK	1	kept	below_2G
+q1440.layout.nolaa.thread_TEB	INFO	-	-	address=00F2B000
+q1440.layout.nolaa.thread_malloc	OK	1	kept	below_2G
+q1440.layout.nolaa.thread_malloc	INFO	-	-	address=014AA630
+q1440.layout.nolaa.total_reservable	OK	86	8	pieces_of_16M
+q1440.layout.nolaa.end	INFO	-	-	starts=1
+q1440.layout.laa.GetSystemInfo	INFO	-	-	min=00010000 max=FFFEFFFF native_min=00010000 native_max=FFFEFFFF arch=0 native_arch=9
+q1440.layout.laa.GlobalMemoryStatusEx	INFO	-	-	total_virtual=FFFE0000
+q1440.layout.laa.main_stack	OK	1	kept	below_2G
+q1440.layout.laa.main_stack	INFO	-	-	address=007CF4F8
+q1440.layout.laa.TEB	OK	1	kept	below_2G
+q1440.layout.laa.TEB	INFO	-	-	address=00494000
+q1440.layout.laa.PEB	OK	1	kept	below_2G
+q1440.layout.laa.PEB	INFO	-	-	address=00491000
+q1440.layout.laa.process_parameters	OK	1	kept	below_2G
+q1440.layout.laa.process_parameters	INFO	-	-	address=00ADADB8
+q1440.layout.laa.process_heap	OK	1	kept	below_2G
+q1440.layout.laa.process_heap	INFO	-	-	address=00AD0000
+q1440.layout.laa.HeapAlloc.100	OK	1	kept	below_2G
+q1440.layout.laa.HeapAlloc.100	INFO	-	-	address=00AF5700
+q1440.layout.laa.HeapAlloc.4M	OK	1	kept	below_2G
+q1440.layout.laa.HeapAlloc.4M	INFO	-	-	address=010C5020
+q1440.layout.laa.HeapCreate	OK	1	kept	below_2G
+q1440.layout.laa.HeapCreate	INFO	-	-	address=01570000
+q1440.layout.laa.exe	OK	1	kept	below_2G
+q1440.layout.laa.exe	INFO	-	-	address=00690000
+q1440.layout.laa.ntdll	OK	1	kept	below_2G
+q1440.layout.laa.ntdll	INFO	-	-	address=772C0000
+q1440.layout.laa.kernel32	OK	1	kept	below_2G
+q1440.layout.laa.kernel32	INFO	-	-	address=76090000
+q1440.layout.laa.kernelbase	OK	1	kept	below_2G
+q1440.layout.laa.kernelbase	INFO	-	-	address=76FD0000
+q1440.layout.laa.user32	OK	1	kept	below_2G
+q1440.layout.laa.user32	INFO	-	-	address=76560000
+q1440.layout.laa.winhttp	OK	1	kept	below_2G
+q1440.layout.laa.winhttp	INFO	-	-	address=6EE90000
+q1440.layout.laa.VirtualAlloc.10000	OK	1	kept	below_2G
+q1440.layout.laa.VirtualAlloc.10000	INFO	-	-	address=01050000
+q1440.layout.laa.VirtualAlloc.TOP_DOWN.10000	OK	1	kept	2G-4G
+q1440.layout.laa.VirtualAlloc.TOP_DOWN.10000	INFO	-	-	address=FF840000
+q1440.layout.laa.VirtualAlloc.1000000	OK	1	kept	below_2G
+q1440.layout.laa.VirtualAlloc.1000000	INFO	-	-	address=02E50000
+q1440.layout.laa.VirtualAlloc.TOP_DOWN.1000000	OK	1	kept	2G-4G
+q1440.layout.laa.VirtualAlloc.TOP_DOWN.1000000	INFO	-	-	address=FE840000
+q1440.layout.laa.VirtualAlloc.10000000	OK	1	kept	below_2G
+q1440.layout.laa.VirtualAlloc.10000000	INFO	-	-	address=03E50000
+q1440.layout.laa.VirtualAlloc.TOP_DOWN.10000000	OK	1	kept	2G-4G
+q1440.layout.laa.VirtualAlloc.TOP_DOWN.10000000	INFO	-	-	address=EE840000
+q1440.layout.laa.MapViewOfFile	OK	1	kept	below_2G
+q1440.layout.laa.MapViewOfFile	INFO	-	-	address=02D20000
+q1440.layout.laa.thread_stack	OK	1	kept	below_2G
+q1440.layout.laa.thread_stack	INFO	-	-	address=13F4FC1C
+q1440.layout.laa.thread_TEB	OK	1	kept	below_2G
+q1440.layout.laa.thread_TEB	INFO	-	-	address=004A4000
+q1440.layout.laa.thread_malloc	OK	1	kept	below_2G
+q1440.layout.laa.thread_malloc	INFO	-	-	address=00B01F68
+q1440.layout.laa.total_reservable	OK	214	8	pieces_of_16M
+q1440.layout.laa.end	INFO	-	-	starts=1
+q1440.timezone.before	INFO	-	-	local=0 filetime=0 specific=0 child_local=0 child_filetime=0 child_specific=0
+q1440.timezone.SetTimeZoneInformation.bias-330	OK	1	kept	expected=330 local=330 filetime=330 specific=330 child_local=330 child_filetime=330 child_specific=330
+q1440.timezone.SetDynamicTimeZoneInformation.bias210	OK	1	kept	expected=-210 local=-210 filetime=-210 specific=-210 child_local=-210 child_filetime=-210 child_specific=-210
+q1440.timezone.SetTimeZoneInformation.bias-765	OK	1	kept	expected=765 local=765 filetime=765 specific=765 child_local=765 child_filetime=765 child_specific=765
+q1440.timezone.SetDynamicTimeZoneInformation.bias0	OK	1	kept	expected=0 local=0 filetime=0 specific=0 child_local=0 child_filetime=0 child_specific=0
+q1440.timezone.restore	INFO	-	-	ok=1
+q1440.timezone.end	INFO	-	-	starts=1

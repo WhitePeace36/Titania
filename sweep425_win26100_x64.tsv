@@ -1,0 +1,77 @@
+#oracle v2 suite=q1440com27 ptr=8 groups=4
+q1440.raise.MTA_to_STA.nothing	OK	0x00000000	-	 exit=0; call=0 the_next_call=0
+q1440.raise.MTA_to_STA.E0001440	OK	0x00000000	-	 exit=0; call=80010105 the_next_call=0
+q1440.raise.MTA_to_STA.access_violation	OK	0x00000000	-	 exit=0; call=80010105 the_next_call=0
+q1440.raise.MTA_to_STA.E06D7363	OK	0x00000000	-	 exit=0; call=80010105 the_next_call=0
+q1440.raise.MTA_to_STA.C0000094	OK	0x00000000	-	 exit=0; call=80010105 the_next_call=0
+q1440.raise.STA_to_MTA.nothing	OK	0x00000000	-	 exit=0; call=0 the_next_call=0
+q1440.raise.STA_to_MTA.E0001440	OK	0x00000000	-	 exit=0; call=80010105 the_next_call=0
+q1440.raise.STA_to_MTA.access_violation	OK	0x00000000	-	 exit=0; call=80010105 the_next_call=0
+q1440.raise.STA_to_MTA.E06D7363	OK	0x00000000	-	 exit=0; call=80010105 the_next_call=0
+q1440.raise.STA_to_MTA.C0000094	OK	0x00000000	-	 exit=0; call=80010105 the_next_call=0
+q1440.raise.STA_to_STA.nothing	OK	0x00000000	-	 exit=0; call=0 the_next_call=0
+q1440.raise.STA_to_STA.E0001440	OK	0x00000000	-	 exit=0; call=80010105 the_next_call=0
+q1440.raise.STA_to_STA.access_violation	OK	0x00000000	-	 exit=0; call=80010105 the_next_call=0
+q1440.raise.STA_to_STA.E06D7363	OK	0x00000000	-	 exit=0; call=80010105 the_next_call=0
+q1440.raise.STA_to_STA.C0000094	OK	0x00000000	-	 exit=0; call=80010105 the_next_call=0
+q1440.raise.MTA_to_STA.E0001440.DONOT_HANDLE	OK	0x00000000	-	 exit=0; option=0 call=80010105 the_next_call=0
+q1440.raise.MTA_to_STA.access_violation.DONOT_HANDLE	OK	0x00000000	-	 exit=C0000005; option=0 filter(C0000005)
+q1440.raise.MTA_to_STA.E06D7363.DONOT_HANDLE	OK	0x00000000	-	 exit=0; option=0 call=80010105 the_next_call=0
+q1440.raise.MTA_to_STA.C0000094.DONOT_HANDLE	OK	0x00000000	-	 exit=0; option=0 call=80010105 the_next_call=0
+q1440.raise.MTA_to_STA.E0001440.DONOT_HANDLE_ANY	OK	0x00000000	-	 exit=E0001440;
+q1440.raise.MTA_to_STA.access_violation.DONOT_HANDLE_ANY	OK	0x00000000	-	 exit=C0000005;
+q1440.raise.MTA_to_STA.E06D7363.DONOT_HANDLE_ANY	OK	0x00000000	-	 exit=E06D7363;
+q1440.raise.MTA_to_STA.C0000094.DONOT_HANDLE_ANY	OK	0x00000000	-	 exit=C0000094;
+q1440.raise.end	INFO	-	-	starts=1
+q1440.error.MTA_to_STA.the_method_succeeds.the_caller_has_one	OK	0x00000000	-	 call=0 GetErrorInfo=1
+q1440.error.MTA_to_STA.the_method_succeeds.the_caller_has_none	OK	0x00000000	-	 call=0 GetErrorInfo=1
+q1440.error.MTA_to_STA.the_method_fails_without_one.the_caller_has_one	OK	0x00000000	-	 call=80004005 GetErrorInfo=1
+q1440.error.MTA_to_STA.the_method_fails_without_one.the_caller_has_none	OK	0x00000000	-	 call=80004005 GetErrorInfo=1
+q1440.error.MTA_to_STA.the_method_fails_with_one.the_caller_has_one	OK	0x00000000	-	 call=80004005 GetErrorInfo=0 the server's
+q1440.error.MTA_to_STA.the_method_fails_with_one.the_caller_has_none	OK	0x00000000	-	 call=80004005 GetErrorInfo=0 the server's
+q1440.error.MTA_to_STA.the_method_succeeds_with_one.the_caller_has_one	OK	0x00000000	-	 call=0 GetErrorInfo=0 the server's
+q1440.error.MTA_to_STA.the_method_succeeds_with_one.the_caller_has_none	OK	0x00000000	-	 call=0 GetErrorInfo=0 the server's
+q1440.error.MTA_to_STA.the_method_fails_and_clears_its_own.the_caller_has_one	OK	0x00000000	-	 call=80004005 GetErrorInfo=1
+q1440.error.MTA_to_STA.the_method_fails_and_clears_its_own.the_caller_has_none	OK	0x00000000	-	 call=80004005 GetErrorInfo=1
+q1440.error.MTA_to_STA.the_method_succeeds_and_clears_its_own.the_caller_has_one	OK	0x00000000	-	 call=0 GetErrorInfo=1
+q1440.error.MTA_to_STA.the_method_succeeds_and_clears_its_own.the_caller_has_none	OK	0x00000000	-	 call=0 GetErrorInfo=1
+q1440.error.STA_to_MTA.the_method_succeeds.the_caller_has_one	OK	0x00000000	-	 call=0 GetErrorInfo=1
+q1440.error.STA_to_MTA.the_method_succeeds.the_caller_has_none	OK	0x00000000	-	 call=0 GetErrorInfo=1
+q1440.error.STA_to_MTA.the_method_fails_without_one.the_caller_has_one	OK	0x00000000	-	 call=80004005 GetErrorInfo=1
+q1440.error.STA_to_MTA.the_method_fails_without_one.the_caller_has_none	OK	0x00000000	-	 call=80004005 GetErrorInfo=1
+q1440.error.STA_to_MTA.the_method_fails_with_one.the_caller_has_one	OK	0x00000000	-	 call=80004005 GetErrorInfo=0 the server's
+q1440.error.STA_to_MTA.the_method_fails_with_one.the_caller_has_none	OK	0x00000000	-	 call=80004005 GetErrorInfo=0 the server's
+q1440.error.STA_to_MTA.the_method_succeeds_with_one.the_caller_has_one	OK	0x00000000	-	 call=0 GetErrorInfo=0 the server's
+q1440.error.STA_to_MTA.the_method_succeeds_with_one.the_caller_has_none	OK	0x00000000	-	 call=0 GetErrorInfo=0 the server's
+q1440.error.STA_to_MTA.the_method_fails_and_clears_its_own.the_caller_has_one	OK	0x00000000	-	 call=80004005 GetErrorInfo=1
+q1440.error.STA_to_MTA.the_method_fails_and_clears_its_own.the_caller_has_none	OK	0x00000000	-	 call=80004005 GetErrorInfo=1
+q1440.error.STA_to_MTA.the_method_succeeds_and_clears_its_own.the_caller_has_one	OK	0x00000000	-	 call=0 GetErrorInfo=1
+q1440.error.STA_to_MTA.the_method_succeeds_and_clears_its_own.the_caller_has_none	OK	0x00000000	-	 call=0 GetErrorInfo=1
+q1440.error.STA_to_STA.the_method_succeeds.the_caller_has_one	OK	0x00000000	-	 call=0 GetErrorInfo=1
+q1440.error.STA_to_STA.the_method_succeeds.the_caller_has_none	OK	0x00000000	-	 call=0 GetErrorInfo=1
+q1440.error.STA_to_STA.the_method_fails_without_one.the_caller_has_one	OK	0x00000000	-	 call=80004005 GetErrorInfo=1
+q1440.error.STA_to_STA.the_method_fails_without_one.the_caller_has_none	OK	0x00000000	-	 call=80004005 GetErrorInfo=1
+q1440.error.STA_to_STA.the_method_fails_with_one.the_caller_has_one	OK	0x00000000	-	 call=80004005 GetErrorInfo=0 the server's
+q1440.error.STA_to_STA.the_method_fails_with_one.the_caller_has_none	OK	0x00000000	-	 call=80004005 GetErrorInfo=0 the server's
+q1440.error.STA_to_STA.the_method_succeeds_with_one.the_caller_has_one	OK	0x00000000	-	 call=0 GetErrorInfo=0 the server's
+q1440.error.STA_to_STA.the_method_succeeds_with_one.the_caller_has_none	OK	0x00000000	-	 call=0 GetErrorInfo=0 the server's
+q1440.error.STA_to_STA.the_method_fails_and_clears_its_own.the_caller_has_one	OK	0x00000000	-	 call=80004005 GetErrorInfo=1
+q1440.error.STA_to_STA.the_method_fails_and_clears_its_own.the_caller_has_none	OK	0x00000000	-	 call=80004005 GetErrorInfo=1
+q1440.error.STA_to_STA.the_method_succeeds_and_clears_its_own.the_caller_has_one	OK	0x00000000	-	 call=0 GetErrorInfo=1
+q1440.error.STA_to_STA.the_method_succeeds_and_clears_its_own.the_caller_has_none	OK	0x00000000	-	 call=0 GetErrorInfo=1
+q1440.error.end	INFO	-	-	starts=1
+q1440.stream.MTA_to_MTA.an_interface_without_a_marshaller	OK	0x00000000	-	 marshal=80040155 stream=NULL references_left=0
+q1440.stream.MTA_to_MTA.IPersist	OK	0x00000000	-	 marshal=0 stream=yes unmarshal=0 the_object_itself references_left=0
+q1440.stream.STA_to_MTA.an_interface_without_a_marshaller	OK	0x00000000	-	 marshal=80040155 stream=NULL references_left=0
+q1440.stream.STA_to_MTA.IPersist	OK	0x00000000	-	 marshal=0 stream=yes unmarshal=0 a_proxy references_left=0
+q1440.stream.MTA_to_STA.an_interface_without_a_marshaller	OK	0x00000000	-	 marshal=80040155 stream=NULL references_left=0
+q1440.stream.MTA_to_STA.IPersist	OK	0x00000000	-	 marshal=0 stream=yes unmarshal=0 a_proxy references_left=0
+q1440.stream.STA_to_STA.an_interface_without_a_marshaller	OK	0x00000000	-	 marshal=80040155 stream=NULL references_left=0
+q1440.stream.STA_to_STA.IPersist	OK	0x00000000	-	 marshal=0 stream=yes unmarshal=0 a_proxy references_left=0
+q1440.stream.end	INFO	-	-	starts=1
+q1440.gone.MTA_to_STA	OK	0x00000000	-	 exit=0; call=0 references=several after_CoUninitialize:released old_pointer_without_COM=800401FD old_pointer_after_a_new_CoInitialize=800401FD Release=0
+q1440.gone.MTA_to_server_program	OK	0x00000000	-	 exit=0; call=0 last_Release_before:no after_CoUninitialize:last_Release_was old_pointer_without_COM=800401FD old_pointer_after_a_new_CoInitialize=800401FD Release=0
+q1440.gone.STA_to_MTA	OK	0x00000000	-	 exit=0; call=0 references=several after_CoUninitialize:released old_pointer_without_COM=800401FD old_pointer_after_a_new_CoInitialize=800401FD Release=0
+q1440.gone.STA_to_STA	OK	0x00000000	-	 exit=0; call=0 references=several after_CoUninitialize:released old_pointer_without_COM=800401FD old_pointer_after_a_new_CoInitialize=800401FD Release=0
+q1440.gone.STA_to_server_program	OK	0x00000000	-	 exit=0; call=0 last_Release_before:no after_CoUninitialize:last_Release_was old_pointer_without_COM=800401FD old_pointer_after_a_new_CoInitialize=800401FD Release=0
+q1440.gone.end	INFO	-	-	starts=1
