@@ -2027,7 +2027,7 @@ static void cert_trust_stage1(sf_config_t *cfg, PCCERT_CONTEXT cert, const WCHAR
         SF_TRY {
             ok = g_api.pTrustDecode(NULL, X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, bc_der, sizeof(bc_der), 0, &dec, &dcb, 0);
         } SF_CATCH(exc_td) { ok = (BOOL)exc_td; dec = NULL; } SF_TRY_END;
-        gle = sf_gle_read();
+        gle = exc_td ? 0 : sf_gle_read();
         int fca = 0;
         if (!exc_td && ok && dec) {
             fca = ((CERT_BASIC_CONSTRAINTS2_INFO *)dec)->fCA ? 1 : 0;
@@ -2372,7 +2372,7 @@ static void cert_trust_stage2(sf_config_t *cfg, PCCERT_CONTEXT cert, const WCHAR
                 }
             } else if (op == 6) {
                 if (g_api.pFirstPageHash && pe_path) {
-                    BYTE h[32]; DWORD hcb = sizeof(h);
+                    BYTE h[32] = { 0 }; DWORD hcb = sizeof(h);
                     sf_gle_arm();
                     BOOL ok = g_api.pFirstPageHash(L"SHA256", pe_path, h, &hcb);
                     DWORD gle = sf_gle_read();
@@ -2445,7 +2445,7 @@ static void cert_trust_stage3a(sf_config_t *cfg) {
                 SF_TRY {
                     ok = g_api.pTrustDecode(NULL, X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, buf, (DWORD)len, 0, &dec, &dcb, 0);
                 } SF_CATCH(exc_td) { ok = (BOOL)exc_td; dec = NULL; } SF_TRY_END;
-                gle = sf_gle_read();
+                gle = exc_td ? 0 : sf_gle_read();
                 if (!exc_td && dec) {
                     SF_TRY { g_api.pTrustFreeDecode(NULL, dec); } SF_CATCH(exc_td) { (void)exc_td; } SF_TRY_END;
                 }
@@ -2500,7 +2500,7 @@ static void cert_trust_stage3a(sf_config_t *cfg) {
             BYTE buf[576]; memcpy(buf, pe_seed, sizeof(pe_seed));
             size_t len = sf_mutate_blob(&r, buf, sizeof(pe_seed), sizeof(buf));
             if (write_file_bytes(mut_pe, buf, (DWORD)len) && g_api.pFirstPageHash) {
-                BYTE h[32]; DWORD hcb = sizeof(h);
+                BYTE h[32] = { 0 }; DWORD hcb = sizeof(h);
                 sf_gle_arm();
                 BOOL ok = g_api.pFirstPageHash(L"SHA256", mut_pe, h, &hcb);
                 gle = sf_gle_read();
@@ -2553,9 +2553,17 @@ static DWORD WINAPI cert_mt_worker(LPVOID arg) {
             g_api.pIriFlags(0, L"https://example.com/mt", &cch, out);
         }
         if (g_api.pTrustDecode && g_api.pTrustFreeDecode) {
-            void *dec = NULL; DWORD dcb = 0;
-            if (g_api.pTrustDecode(NULL, X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, bc_der, sizeof(bc_der), 0, &dec, &dcb, 0) && dec)
-                g_api.pTrustFreeDecode(NULL, dec);
+            void * volatile dec = NULL; DWORD dcb = 0;
+            volatile BOOL td_ok = FALSE;
+            DWORD exc_mt = 0;
+            SF_TRY {
+                void *tmp = NULL;
+                td_ok = g_api.pTrustDecode(NULL, X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, bc_der, sizeof(bc_der), 0, &tmp, &dcb, 0);
+                dec = tmp;
+            } SF_CATCH(exc_mt) { td_ok = FALSE; dec = NULL; } SF_TRY_END;
+            if (!exc_mt && td_ok && dec) {
+                SF_TRY { g_api.pTrustFreeDecode(NULL, dec); } SF_CATCH(exc_mt) { (void)exc_mt; } SF_TRY_END;
+            }
         }
         InterlockedIncrement(&c->iters);
     }
@@ -3227,8 +3235,14 @@ static void sspi_cred_stage3a(sf_config_t *cfg) {
             mc->MarshaledDataOffset = sizeof(*mc);
             mc->MarshaledDataLength = 8;
             size_t len = sf_mutate_blob(&r, buf, sizeof(*mc) + 8, sizeof(buf));
-            P8_CREDUI_CONTEXT *ctx = NULL;
-            LONG st = g_api.pUnmarshalCui(buf, (ULONG)len, &ctx);
+            P8_CREDUI_CONTEXT * volatile ctx = NULL;
+            volatile LONG st = 0;
+            DWORD exc_cu = 0;
+            SF_TRY {
+                P8_CREDUI_CONTEXT *tmp = NULL;
+                st = g_api.pUnmarshalCui(buf, (ULONG)len, &tmp);
+                ctx = tmp;
+            } SF_CATCH(exc_cu) { st = (LONG)exc_cu; ctx = NULL; } SF_TRY_END;
             if (ctx) LocalFree(ctx);
             sf_log_step(cfg, P, seed, step++, "mut_credui", (int64_t)(uint32_t)st, 0, "l=%u", (unsigned)len);
         }

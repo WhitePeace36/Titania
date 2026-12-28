@@ -866,6 +866,28 @@ DEF_GUID(IID_IBCM_P8,  0x5ce34c0d, 0x0dc9, 0x4c1f, 0x89,0x7c,0xda,0xa1,0xb7,0x8c
 DEF_GUID(IID_IBCJ3_P8, 0x443c8934, 0x90ff, 0x48ed, 0xbc,0xde,0x26,0xf5,0xc7,0x45,0x00,0x42);
 
 /* ---- Stage 1: http_net parameter & boundary sweep ---- */
+typedef struct {
+    void         *obj;
+    volatile HRESULT hab;
+    volatile LONG refs;
+} p8_wsd_abort_ctx_t;
+
+static DWORD WINAPI p8_wsd_abort_thread(void *arg) {
+    p8_wsd_abort_ctx_t *c = (p8_wsd_abort_ctx_t *)arg;
+    void **vt = *(void ***)c->obj;
+    DWORD exc = 0;
+    volatile HRESULT h = E_FAIL;
+    SF_TRY {
+        h = ((HRESULT (WINAPI *)(void *))vt[5])(c->obj); /* Abort */
+        ((ULONG (WINAPI *)(void *))vt[2])(c->obj);       /* Release */
+    } SF_CATCH(exc) {
+        h = (HRESULT)exc;
+    } SF_TRY_END;
+    c->hab = h;
+    if (InterlockedDecrement(&c->refs) == 0) free(c);
+    return 0;
+}
+
 static void http_net_stage1(sf_config_t *cfg) {
     uint32_t step = 0;
 
@@ -1522,19 +1544,37 @@ static void http_net_stage1(sf_config_t *cfg) {
         sf_gle_arm();
         HRESULT ha = g_api.WSDCreateOutboundAttachment(&obj);
         gle = sf_gle_read();
-        HRESULT hab = E_FAIL, hw2 = E_FAIL, hc = E_FAIL;
+        HRESULT hab = E_FAIL;
         if (ha == S_OK && obj) {
-            void **vt = *(void ***)obj;
-            DWORD wr = 0;
-            const BYTE p4[4] = { 1, 2, 3, 4 };
-            /* Call Abort() before Write()/Close(): on Win11, Write() without a consumer thread blocks forever. */
-            hab = ((HRESULT (WINAPI *)(void *))vt[5])(obj);
-            hw2 = ((HRESULT (WINAPI *)(void *, const BYTE *, DWORD, DWORD *))vt[3])(obj, p4, 4, &wr);
-            hc  = ((HRESULT (WINAPI *)(void *))vt[4])(obj);
-            ((ULONG (WINAPI *)(void *))vt[2])(obj);
+            /* Do NOT call Write()/Close() without a consumer (blocks 60s on Win11).
+             * Run Abort()+Release() on a bounded worker so even a blocking Release() cannot hang CI. */
+            p8_wsd_abort_ctx_t *wctx = (p8_wsd_abort_ctx_t *)calloc(1, sizeof(*wctx));
+            if (wctx) {
+                wctx->obj = obj;
+                wctx->hab = E_PENDING;
+                wctx->refs = 2;
+                HANDLE wth = CreateThread(NULL, 0, p8_wsd_abort_thread, wctx, 0, NULL);
+                if (wth) {
+                    if (WaitForSingleObject(wth, 500) == WAIT_OBJECT_0)
+                        hab = wctx->hab;
+                    else
+                        hab = E_PENDING;
+                    CloseHandle(wth);
+                    if (InterlockedDecrement(&wctx->refs) == 0) free(wctx);
+                } else {
+                    free(wctx);
+                    void **vt = *(void ***)obj;
+                    hab = ((HRESULT (WINAPI *)(void *))vt[5])(obj);
+                    ((ULONG (WINAPI *)(void *))vt[2])(obj);
+                }
+            } else {
+                void **vt = *(void ***)obj;
+                hab = ((HRESULT (WINAPI *)(void *))vt[5])(obj);
+                ((ULONG (WINAPI *)(void *))vt[2])(obj);
+            }
         }
         sf_log_step(cfg, "http_net", 0, step, "wsd_out_att", (int64_t)(uint32_t)ha, gle,
-                    "ab=0x%lx,w2=0x%lx,c=0x%lx", (unsigned long)hab, (unsigned long)hw2, (unsigned long)hc);
+                    "ab=0x%lx", (unsigned long)hab);
 
         P8_WSD_SOAP_FAULT *flt = NULL;
         sf_set_ctx(cfg, "http_net", 0, ++step, "wsd_fault_rt");
@@ -2939,21 +2979,34 @@ static void web_xml_stage1(sf_config_t *cfg) {
     }
     if (g_api.UriFromHostAndScheme && g_api.PrivateCoInternetCanonicalizeIUri &&
         g_api.IUriBuilderInternalCreateDomain && g_api.CreateIUriBuilder) {
-        void *u = NULL;
+        void * volatile u = NULL;
         sf_set_ctx(cfg, "web_xml", 0, ++step, "iert_uri_dom");
         sf_gle_arm();
-        HRESULT h1 = g_api.UriFromHostAndScheme(2 /* HTTP */, L"sub.example.com", 15, 8080, 0, &u);
-        DWORD gle = sf_gle_read();
-        HRESULT h2 = E_FAIL, h3 = E_FAIL;
-        int dom_ok = 0;
+        volatile HRESULT h1 = E_FAIL, h2 = E_FAIL, h3 = E_FAIL;
+        volatile int dom_ok = 0;
+        DWORD exc_iu = 0;
+        SF_TRY {
+            void *ut = NULL;
+            h1 = g_api.UriFromHostAndScheme(2 /* HTTP */, L"sub.example.com", 15, 8080, 0, &ut);
+            u = ut;
+        } SF_CATCH(exc_iu) { h1 = (HRESULT)exc_iu; u = NULL; } SF_TRY_END;
+        DWORD gle = exc_iu ? 0 : sf_gle_read();
         if (h1 == S_OK && u) {
-            void *cu = NULL;
-            h2 = g_api.PrivateCoInternetCanonicalizeIUri(u, 0, &cu);
+            void * volatile cu = NULL;
+            SF_TRY {
+                void *cut = NULL;
+                h2 = g_api.PrivateCoInternetCanonicalizeIUri(u, 0, &cut);
+                cu = cut;
+            } SF_CATCH(exc_iu) { h2 = (HRESULT)exc_iu; cu = NULL; } SF_TRY_END;
             if (cu) ((IUnknown *)cu)->lpVtbl->Release((IUnknown *)cu);
             void *ub = NULL;
             if (g_api.CreateIUriBuilder(u, 0, 0, &ub) == S_OK && ub) {
-                WCHAR *dom = NULL;
-                h3 = g_api.IUriBuilderInternalCreateDomain(ub, 0, &dom);
+                WCHAR * volatile dom = NULL;
+                SF_TRY {
+                    WCHAR *dt = NULL;
+                    h3 = g_api.IUriBuilderInternalCreateDomain(ub, 0, &dt);
+                    dom = dt;
+                } SF_CATCH(exc_iu) { h3 = (HRESULT)exc_iu; dom = NULL; } SF_TRY_END;
                 if (h3 == S_OK && dom) {
                     dom_ok = (wcscmp(dom, L"example.com") == 0) ? 1 : 0;
                     CoTaskMemFree(dom);
@@ -2963,7 +3016,7 @@ static void web_xml_stage1(sf_config_t *cfg) {
             ((IUnknown *)u)->lpVtbl->Release((IUnknown *)u);
         }
         sf_log_step(cfg, "web_xml", 0, step, "iert_uri_dom", (int64_t)(uint32_t)h1, gle,
-                    "c=0x%lx,d=0x%lx,ok=%d", (unsigned long)h2, (unsigned long)h3, dom_ok);
+                    "c=0x%lx,d=0x%lx,ok=%d", (unsigned long)h2, (unsigned long)h3, (int)dom_ok);
     } else {
         sf_log_step(cfg, "web_xml", 0, ++step, "iert_uri_dom", 0, 0, "skip=1");
     }

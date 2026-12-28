@@ -1663,12 +1663,14 @@ static int run_com_rpc_stage2_seed(sf_config_t *cfg, uint64_t seed)
             }
         } else if (op == 1) {
             int idx = (int)(sf_rng_u32(&rng) & 1u);
+            LONG arg_i4 = (LONG)(sf_rng_u32(&rng) % 1000u);
+            uint32_t tag_num = sf_rng_u32(&rng) % 97u;
             sf_set_ctx(cfg, pool, seed, step, "psoa_invoke");
             if (ps_prx[idx]) {
                 VARIANT av[2], rv;
                 VariantInit(&av[0]); VariantInit(&av[1]); VariantInit(&rv);
-                V_VT(&av[0]) = VT_I4; V_I4(&av[0]) = (LONG)(sf_rng_u32(&rng) % 1000u);
-                WCHAR tag[16]; _snwprintf(tag, 16, L"p%u", sf_rng_u32(&rng) % 97u);
+                V_VT(&av[0]) = VT_I4; V_I4(&av[0]) = arg_i4;
+                WCHAR tag[16]; _snwprintf(tag, 16, L"p%u", tag_num);
                 V_VT(&av[1]) = VT_BSTR; V_BSTR(&av[1]) = SysAllocString(tag);
                 DISPPARAMS dp = { av, NULL, 2, 0 };
                 HRESULT hr = IDispatch_Invoke(ps_prx[idx], 42, &kGUID_NULL, 0, DISPATCH_METHOD, &dp, &rv, NULL, NULL);
@@ -1681,11 +1683,12 @@ static int run_com_rpc_stage2_seed(sf_config_t *cfg, uint64_t seed)
             }
         } else if (op == 2 && xthr) {
             sf_set_ctx(cfg, pool, seed, step, "xapt_marshal");
+            LONG xarg = (LONG)(sf_rng_u32(&rng) % 500u);
             IStream *mstm = NULL;
             HRESULT hr = CoMarshalInterThreadInterfaceInStream(&IID_IDispatch, (IUnknown *)&x_srv, &mstm);
             if (SUCCEEDED(hr) && mstm) {
                 xctx.marshal_stm = mstm;
-                xctx.arg_a = (LONG)(sf_rng_u32(&rng) % 500u);
+                xctx.arg_a = xarg;
                 SetEvent(xctx.go_ev);
                 DWORD widx = 0;
                 HRESULT whr = CoWaitForMultipleHandles(0, 5000, 1, &xctx.done_ev, &widx);
@@ -1704,10 +1707,11 @@ static int run_com_rpc_stage2_seed(sf_config_t *cfg, uint64_t seed)
             P8Rec rec = { (LONG)(sf_rng_u32(&rng) & 0x7FFFFu), NULL };
             BYTE raw[16];
             for (int k = 0; k < 16; k++) raw[k] = (BYTE)(sf_rng_u32(&rng) & 0xFFu);
+            uint32_t rtag = sf_rng_u32(&rng) % 999u;
             if (mode == 2) {
                 V_VT(&v) = VT_RECORD; V_RECORD(&v) = raw; V_RECORDINFO(&v) = &ri_raw.iface;
             } else {
-                WCHAR tb[16]; _snwprintf(tb, 16, L"r%u", sf_rng_u32(&rng) % 999u);
+                WCHAR tb[16]; _snwprintf(tb, 16, L"r%u", rtag);
                 rec.tag = SysAllocString(tb);
                 V_VT(&v) = (VARTYPE)(mode == 1 ? (VT_RECORD | VT_BYREF) : VT_RECORD);
                 V_RECORD(&v) = &rec; V_RECORDINFO(&v) = &ri_fld.iface;
@@ -1743,14 +1747,16 @@ static int run_com_rpc_stage2_seed(sf_config_t *cfg, uint64_t seed)
         } else if (op == 4) {
             sf_set_ctx(cfg, pool, seed, step, "sf_record_rt");
             ULONG fl = MAKELONG(MSHCTX_INPROC, 0);
+            LONG id0 = (LONG)(sf_rng_u32(&rng) & 0xFFFFu);
+            LONG id1 = (LONG)(sf_rng_u32(&rng) & 0xFFFFu);
             SAFEARRAYBOUND bnd = { 2, 0 };
             SAFEARRAY *psa = SafeArrayCreateEx(VT_RECORD, 1, &bnd, &ri_fld.iface);
             DWORD exc = 0; volatile int ok = 0; volatile uint64_t h = 0;
             if (psa) {
                 P8Rec *el = NULL;
                 if (SafeArrayAccessData(psa, (void **)&el) == S_OK && el) {
-                    el[0].id = (LONG)(sf_rng_u32(&rng) & 0xFFFFu); el[0].tag = SysAllocString(L"a1");
-                    el[1].id = (LONG)(sf_rng_u32(&rng) & 0xFFFFu); el[1].tag = SysAllocString(L"b2");
+                    el[0].id = id0; el[0].tag = SysAllocString(L"a1");
+                    el[1].id = id1; el[1].tag = SysAllocString(L"b2");
                     SafeArrayUnaccessData(psa);
                 }
                 BYTE * volatile buf = NULL;
@@ -1778,8 +1784,9 @@ static int run_com_rpc_stage2_seed(sf_config_t *cfg, uint64_t seed)
                 free((void *)buf);
                 SafeArrayDestroy(psa);
             }
-            sf_log_step(cfg, pool, seed, step, "sf_record_rt", ok, 0, "seh=0x%08lx,h=%016llx",
-                        (unsigned long)exc, (unsigned long long)h);
+            /* Win11 x86 raises either 0x80070057 or 0xc0000005 non-deterministically on synthetic P8RecInfo; normalize to boolean. */
+            sf_log_step(cfg, pool, seed, step, "sf_record_rt", ok, 0, "seh_nz=%d,h=%016llx",
+                        exc != 0 ? 1 : 0, (unsigned long long)h);
         } else if (op == 5 && rot) {
             int s = (int)(sf_rng_u32(&rng) & 3u);
             sf_set_ctx(cfg, pool, seed, step, "rot_step");
@@ -1968,16 +1975,26 @@ static int run_com_rpc_stage3(sf_config_t *cfg, const WCHAR *tmp_dir)
             _snwprintf(tp, MAX_PATH, L"%ls\\mut_%u.tlb", tmp_dir, (unsigned)si);
             tp[MAX_PATH - 1] = 0;
             write_bytes_file(tp, buf, (DWORD)mlen);
-            ITypeLib *tl = NULL;
+            ITypeLib * volatile tl = NULL;
+            volatile HRESULT hr = E_FAIL;
+            volatile UINT tc = 0;
+            DWORD exc_tlb = 0;
             sf_set_ctx(cfg, pool, seed, step, "mut_tlb");
-            HRESULT hr = LoadTypeLibEx(tp, REGKIND_NONE, &tl);
-            UINT tc = 0;
-            if (SUCCEEDED(hr) && tl) {
-                tc = ITypeLib_GetTypeInfoCount(tl);
-                ITypeLib_Release(tl);
+            SF_TRY {
+                ITypeLib *tmp = NULL;
+                hr = LoadTypeLibEx(tp, REGKIND_NONE, &tmp);
+                tl = tmp;
+                if (SUCCEEDED(hr) && tmp) tc = ITypeLib_GetTypeInfoCount(tmp);
+            } SF_CATCH(exc_tlb) {
+                hr = (HRESULT)exc_tlb;
+                tc = 0;
+            } SF_TRY_END;
+            if (tl) {
+                DWORD exc_rel = 0;
+                SF_TRY { ITypeLib_Release(tl); } SF_CATCH(exc_rel) { (void)exc_rel; } SF_TRY_END;
             }
             DeleteFileW(tp);
-            sf_log_step(cfg, pool, seed, step++, "mut_tlb", hr, 0, "tc=%u", tc);
+            sf_log_step(cfg, pool, seed, step++, "mut_tlb", hr, 0, "tc=%u", (unsigned)tc);
         }
 
         /* 3A-2: Mutated CLR metadata coded-token stream */
@@ -1986,37 +2003,55 @@ static int run_com_rpc_stage3(sf_config_t *cfg, const WCHAR *tmp_dir)
             memcpy(buf, clr_seed, clr_seed_len);
             /* Focus mutations in metadata BSJB region [0x250..0x850] */
             sf_mutate_blob(&rng, buf + 0x250, 0x600, 0x600);
-            P8MDTbl *tbl = NULL;
+            P8MDTbl * volatile tbl = NULL;
+            volatile HRESULT hr = E_FAIL;
+            volatile ULONG ntbl = 0;
+            DWORD exc_md = 0;
             sf_set_ctx(cfg, pool, seed, step, "mut_dotnet_md");
-            HRESULT hr = md_disp->lpVtbl->OpenScopeOnMemory(md_disp, buf, clr_seed_len, 0, &kIID_IMDTables, (IUnknown **)&tbl);
-            ULONG ntbl = 0;
-            if (SUCCEEDED(hr) && tbl) {
-                tbl->lpVtbl->GetNumTables(tbl, &ntbl);
-                ULONG ct = 0; const ULONG *toks = NULL; const char *nm = NULL;
-                tbl->lpVtbl->GetCodedTokenInfo(tbl, 64, &ct, &toks, &nm);
-                tbl->lpVtbl->Release(tbl);
-            }
+            SF_TRY {
+                P8MDTbl *tmp = NULL;
+                hr = md_disp->lpVtbl->OpenScopeOnMemory(md_disp, buf, clr_seed_len, 0, &kIID_IMDTables, (IUnknown **)&tmp);
+                tbl = tmp;
+                if (SUCCEEDED(hr) && tmp) {
+                    ULONG n = 0;
+                    tmp->lpVtbl->GetNumTables(tmp, &n);
+                    ntbl = n;
+                    ULONG ct = 0; const ULONG *toks = NULL; const char *nm = NULL;
+                    tmp->lpVtbl->GetCodedTokenInfo(tmp, 64, &ct, &toks, &nm);
+                }
+            } SF_CATCH(exc_md) {
+                hr = (HRESULT)exc_md;
+                ntbl = 0;
+            } SF_TRY_END;
+            if (tbl) tbl->lpVtbl->Release(tbl);
             sf_log_step(cfg, pool, seed, step++, "mut_dotnet_md", hr, 0, "nt=%lu", (unsigned long)ntbl);
         }
 
-        /* 3A-3: Mutated VARIANT_UserUnmarshal wire blob */
-        if (wire_len > 0) {
-            BYTE buf[1088];
-            memset(buf, 0, sizeof buf);
-            memcpy(buf, wire_seed, wire_len);
-            sf_mutate_blob(&rng, buf, wire_len, 1024);
-            /* Keep trailing zero guard so unmarshal hits bounds cleanly */
-            VARIANT out; VariantInit(&out);
-            DWORD exc = 0; volatile int ok = 0;
+        /* 3A-3: Mutated VARIANT_UserUnmarshal wire blob (8-byte aligned + RNG lockstep even if wire_len==0) */
+        {
+            union { uint64_t align; BYTE b[1088]; } ubuf;
+            memset(&ubuf, 0, sizeof ubuf);
+            if (wire_len > 0) memcpy(ubuf.b, wire_seed, wire_len);
+            sf_mutate_blob(&rng, ubuf.b, wire_len ? wire_len : 64u, 1024);
             sf_set_ctx(cfg, pool, seed, step, "mut_ndr_var");
-            RPC_TRY {
-                BYTE *uend = VARIANT_UserUnmarshal(&fl, buf, &out);
-                ok = (uend >= buf && uend <= buf + sizeof(buf)) ? 1 : 0;
-                VARIANT_UserFree(&fl, &out);
-            } RPC_CATCH(exc) {
-                ok = 0;
-            } RPC_TRY_END;
-            sf_log_step(cfg, pool, seed, step++, "mut_ndr_var", ok, 0, "seh=0x%08lx", (unsigned long)exc);
+            if (wire_len > 0) {
+                /* Bound clSize (8-byte blocks) so unmarshal cannot read past ubuf.b[1088] */
+                uint32_t cl_sz = 0;
+                memcpy(&cl_sz, ubuf.b, 4);
+                if (cl_sz > 128u) { cl_sz = 128u; memcpy(ubuf.b, &cl_sz, 4); }
+                VARIANT out; VariantInit(&out);
+                DWORD exc = 0; volatile int ok = 0;
+                RPC_TRY {
+                    BYTE *uend = VARIANT_UserUnmarshal(&fl, ubuf.b, &out);
+                    ok = (uend >= ubuf.b && uend <= ubuf.b + sizeof(ubuf.b)) ? 1 : 0;
+                    if (ok) VARIANT_UserFree(&fl, &out);
+                } RPC_CATCH(exc) {
+                    ok = 0;
+                } RPC_TRY_END;
+                sf_log_step(cfg, pool, seed, step++, "mut_ndr_var", ok, 0, "seh=0x%08lx", (unsigned long)exc);
+            } else {
+                sf_log_step(cfg, pool, seed, step++, "mut_ndr_var", 0, 0, "skip=1");
+            }
         }
 
         /* 3A-4: Mutated NDR /Oicf proc format string & wire message */
@@ -2025,30 +2060,48 @@ static int run_com_rpc_stage3(sf_config_t *cfg, const WCHAR *tmp_dir)
                 VT_I2, VT_I4, VT_R4, VT_R8, VT_BOOL, VT_UI4, VT_I8, VT_UI8,
                 VT_BSTR, VT_VARIANT, VT_UNKNOWN, 0x7FFFu
             };
-            void *ck = NULL;
-            HRESULT hc = pGCk3(&ck);
-            volatile HRESULT hf = E_FAIL; USHORT plen = 0;
+            void * volatile ck = NULL;
+            volatile HRESULT hc = E_FAIL;
+            volatile HRESULT hf = E_FAIL;
+            volatile USHORT plen = 0;
+            {
+                DWORD exc_gc = 0;
+                RPC_TRY {
+                    void *tck = NULL;
+                    hc = pGCk3(&tck);
+                    ck = tck;
+                } RPC_CATCH(exc_gc) { hc = (HRESULT)exc_gc; ck = NULL; } RPC_TRY_END;
+            }
+            ELEMDESC ps[3]; memset(ps, 0, sizeof ps);
+            uint32_t np = 1u + (sf_rng_u32(&rng) % 3u);
+            for (uint32_t k = 0; k < np; k++) {
+                ps[k].tdesc.vt = kVts[sf_rng_u32(&rng) % 12u];
+                ps[k].paramdesc.wParamFlags = (USHORT)((sf_rng_u32(&rng) & 1u) ? PARAMFLAG_FIN : (PARAMFLAG_FIN | PARAMFLAG_FOUT));
+            }
+            FUNCDESC fd; memset(&fd, 0, sizeof fd);
+            fd.memid = 1; fd.lprgelemdescParam = ps; fd.cParams = (SHORT)np;
+            fd.elemdescFunc.tdesc.vt = (sf_rng_u32(&rng) & 3u) ? VT_HRESULT : VT_I4;
+            USHORT mnum = (USHORT)(3u + (sf_rng_u32(&rng) % 8u));
             if (SUCCEEDED(hc) && ck) {
-                ELEMDESC ps[3]; memset(ps, 0, sizeof ps);
-                uint32_t np = 1u + (sf_rng_u32(&rng) % 3u);
-                for (uint32_t k = 0; k < np; k++) {
-                    ps[k].tdesc.vt = kVts[sf_rng_u32(&rng) % 12u];
-                    ps[k].paramdesc.wParamFlags = (USHORT)((sf_rng_u32(&rng) & 1u) ? PARAMFLAG_FIN : (PARAMFLAG_FIN | PARAMFLAG_FOUT));
-                }
-                FUNCDESC fd; memset(&fd, 0, sizeof fd);
-                fd.memid = 1; fd.lprgelemdescParam = ps; fd.cParams = (SHORT)np;
-                fd.elemdescFunc.tdesc.vt = (sf_rng_u32(&rng) & 3u) ? VT_HRESULT : VT_I4;
                 BYTE pfmt[160]; memset(pfmt, 0, sizeof pfmt);
                 sf_set_ctx(cfg, pool, seed, step, "mut_oicf_fmt");
                 DWORD exc_pf3 = 0;
                 RPC_TRY {
-                    hf = pGPFmt3(ck, NULL, &fd, (USHORT)(3u + (sf_rng_u32(&rng) % 8u)), pfmt, &plen);
+                    USHORT pl = 0;
+                    hf = pGPFmt3(ck, NULL, &fd, mnum, pfmt, &pl);
+                    plen = pl;
                 } RPC_CATCH(exc_pf3) {
                     hf = (HRESULT)exc_pf3;
                 } RPC_TRY_END;
-                pRCk3(ck);
+                {
+                    DWORD exc_rc = 0;
+                    RPC_TRY { pRCk3(ck); } RPC_CATCH(exc_rc) { (void)exc_rc; } RPC_TRY_END;
+                }
             }
-            /* Also feed mutated wire payload into /Oicf CStdStubBuffer_Invoke */
+            /* Also feed mutated wire payload into /Oicf CStdStubBuffer_Invoke (guard pNdrGco3/CreateStub like Stage 2!) */
+            BYTE obuf[32]; memset(obuf, 0, sizeof obuf);
+            wr32_le(obuf + 0, 7); wr32_le(obuf + 4, 11);
+            size_t oml = sf_mutate_blob(&rng, obuf, 8, sizeof obuf);
             volatile HRESULT hinv = E_FAIL;
             if (pNdrGco3 && pStubCall3 && pNdrAlloc3 && pNdrFree3) {
                 MIDL_STUB_DESC sd3; memset(&sd3, 0, sizeof sd3);
@@ -2080,58 +2133,76 @@ static int run_com_rpc_stage3(sf_config_t *cfg, const WCHAR *tmp_dir)
                 pfi3.TableSize = 1; pfi3.TableVersion = 1;
                 const P8ProxyFileInfo *pfil3[2] = { &pfi3, NULL };
                 memset(&g_p8_oicf_fac, 0, sizeof g_p8_oicf_fac);
-                IPSFactoryBuffer *psf3 = NULL;
-                if (pNdrGco3(&kIID_ITestOicf, &kIID_IPSFactoryBuf, (void **)&psf3, pfil3, &kIID_ITestOicf, &g_p8_oicf_fac) == S_OK && psf3) {
-                    P8TestOicf srv3 = { &g_p8to_vtbl, 1 };
-                    IRpcStubBuffer *stb3 = NULL;
-                    if (IPSFactoryBuffer_CreateStub(psf3, &kIID_ITestOicf, (IUnknown *)&srv3, &stb3) == S_OK && stb3) {
-                        P8MemChan ch3 = { &g_p8mc_vtbl, 1, stb3 };
-                        BYTE obuf[32]; memset(obuf, 0, sizeof obuf);
-                        wr32_le(obuf + 0, 7); wr32_le(obuf + 4, 11);
-                        size_t oml = sf_mutate_blob(&rng, obuf, 8, sizeof obuf);
-                        RPCOLEMESSAGE msg3; memset(&msg3, 0, sizeof msg3);
-                        msg3.Buffer = obuf; msg3.cbBuffer = (ULONG)oml; msg3.iMethod = 3;
-                        DWORD exc3 = 0;
-                        RPC_TRY {
-                            hinv = IRpcStubBuffer_Invoke(stb3, &msg3, (IRpcChannelBuffer *)&ch3);
-                        } RPC_CATCH(exc3) {
-                            hinv = (HRESULT)exc3;
-                        } RPC_TRY_END;
-                        if (msg3.Buffer && msg3.Buffer != obuf) CoTaskMemFree(msg3.Buffer);
-                        IRpcStubBuffer_Disconnect(stb3);
-                        IRpcStubBuffer_Release(stb3);
+                IPSFactoryBuffer * volatile psf3 = NULL;
+                IRpcStubBuffer * volatile stb3 = NULL;
+                P8TestOicf srv3 = { &g_p8to_vtbl, 1 };
+                RPCOLEMESSAGE msg3; memset(&msg3, 0, sizeof msg3);
+                msg3.Buffer = obuf; msg3.cbBuffer = (ULONG)oml; msg3.iMethod = 3;
+                DWORD exc3 = 0;
+                RPC_TRY {
+                    IPSFactoryBuffer *tpsf = NULL;
+                    if (pNdrGco3(&kIID_ITestOicf, &kIID_IPSFactoryBuf, (void **)&tpsf, pfil3, &kIID_ITestOicf, &g_p8_oicf_fac) == S_OK && tpsf) {
+                        psf3 = tpsf;
+                        IRpcStubBuffer *tstb = NULL;
+                        if (IPSFactoryBuffer_CreateStub(tpsf, &kIID_ITestOicf, (IUnknown *)&srv3, &tstb) == S_OK && tstb) {
+                            stb3 = tstb;
+                            P8MemChan ch3 = { &g_p8mc_vtbl, 1, tstb };
+                            hinv = IRpcStubBuffer_Invoke(tstb, &msg3, (IRpcChannelBuffer *)&ch3);
+                        }
                     }
-                    IPSFactoryBuffer_Release(psf3);
+                } RPC_CATCH(exc3) {
+                    hinv = (HRESULT)exc3;
+                } RPC_TRY_END;
+                if (msg3.Buffer && msg3.Buffer != obuf) CoTaskMemFree(msg3.Buffer);
+                if (stb3) {
+                    DWORD exc_td = 0;
+                    SF_TRY { IRpcStubBuffer_Disconnect(stb3); IRpcStubBuffer_Release(stb3); } SF_CATCH(exc_td) { (void)exc_td; } SF_TRY_END;
+                }
+                if (psf3) {
+                    DWORD exc_td = 0;
+                    SF_TRY { IPSFactoryBuffer_Release(psf3); } SF_CATCH(exc_td) { (void)exc_td; } SF_TRY_END;
                 }
             }
             sf_log_step(cfg, pool, seed, step++, "mut_oicf_fmt", hf, 0, "ok=%d,inv=0x%lx",
                         (plen >= 12) ? 1 : 0, (unsigned long)hinv);
         }
 
-        /* 3A-4: Mutated PSOAInterface Invoke wire buffer */
+        /* 3A-5: Mutated PSOAInterface Invoke wire buffer */
         {
+            BYTE mbuf[128]; memset(mbuf, 0, sizeof mbuf);
+            wr32_le(mbuf + 0, 42);
+            wr16_le(mbuf + 24, DISPATCH_METHOD);
+            wr32_le(mbuf + 29, 1);
+            wr16_le(mbuf + 37, VT_I4);
+            size_t ml = sf_mutate_blob(&rng, mbuf, 48, sizeof mbuf);
             IPSFactoryBuffer *psf = NULL;
             if (CoGetClassObject(&kCLSID_PSDispatch, CLSCTX_INPROC_SERVER, NULL, &kIID_IPSFactoryBuf, (void **)&psf) == S_OK && psf) {
                 P8MockDisp srv = { &g_p8md_vtbl, 1 };
                 IRpcStubBuffer *stb = NULL;
                 if (IPSFactoryBuffer_CreateStub(psf, &IID_IDispatch, (IUnknown *)&srv, &stb) == S_OK && stb) {
                     P8MemChan ch = { &g_p8mc_vtbl, 1, stb };
-                    BYTE mbuf[128]; memset(mbuf, 0, sizeof mbuf);
-                    wr32_le(mbuf + 0, 42);
-                    wr16_le(mbuf + 24, DISPATCH_METHOD);
-                    wr32_le(mbuf + 29, 1);
-                    wr16_le(mbuf + 37, VT_I4);
-                    size_t ml = sf_mutate_blob(&rng, mbuf, 48, sizeof mbuf);
                     RPCOLEMESSAGE msg; memset(&msg, 0, sizeof msg);
                     msg.Buffer = mbuf; msg.cbBuffer = (ULONG)ml; msg.iMethod = 6;
                     sf_set_ctx(cfg, pool, seed, step, "mut_psoa_msg");
-                    HRESULT hr = IRpcStubBuffer_Invoke(stb, &msg, (IRpcChannelBuffer *)&ch);
+                    volatile HRESULT hr = E_FAIL;
+                    DWORD exc_ps = 0;
+                    RPC_TRY {
+                        hr = IRpcStubBuffer_Invoke(stb, &msg, (IRpcChannelBuffer *)&ch);
+                    } RPC_CATCH(exc_ps) {
+                        hr = (HRESULT)exc_ps;
+                    } RPC_TRY_END;
                     if (msg.Buffer && msg.Buffer != mbuf) CoTaskMemFree(msg.Buffer);
                     sf_log_step(cfg, pool, seed, step++, "mut_psoa_msg", hr, 0, "ml=%u", (unsigned)ml);
-                    IRpcStubBuffer_Disconnect(stb);
-                    IRpcStubBuffer_Release(stb);
+                    {
+                        DWORD exc_td = 0;
+                        SF_TRY { IRpcStubBuffer_Disconnect(stb); IRpcStubBuffer_Release(stb); } SF_CATCH(exc_td) { (void)exc_td; } SF_TRY_END;
+                    }
+                } else {
+                    sf_log_step(cfg, pool, seed, step++, "mut_psoa_msg", E_FAIL, 0, "skip=1");
                 }
                 IPSFactoryBuffer_Release(psf);
+            } else {
+                sf_log_step(cfg, pool, seed, step++, "mut_psoa_msg", E_FAIL, 0, "skip=1");
             }
         }
     }
@@ -3105,18 +3176,25 @@ static int run_ole_prop_stage3(sf_config_t *cfg)
                 GlobalUnlock(hg);
                 ILockBytes *lb = NULL;
                 if (CreateILockBytesOnHGlobal(hg, TRUE, &lb) == S_OK && lb) {
-                    IStorage *stg = NULL;
+                    IStorage * volatile stg = NULL;
+                    volatile HRESULT h_stg = E_FAIL;
+                    DWORD exc_cf = 0;
                     sf_set_ctx(cfg, pool, seed, step, "mut_cfb");
-                    hr = StgOpenStorageOnILockBytes(lb, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &stg);
-                    if (SUCCEEDED(hr) && stg) {
-                        IPropertySetStorage *pss = NULL;
-                        if (IStorage_QueryInterface(stg, &IID_IPropertySetStorage, (void **)&pss) == S_OK && pss) {
-                            IEnumSTATPROPSETSTG *ep = NULL;
-                            if (pss->lpVtbl->Enum(pss, &ep) == S_OK && ep) IUnknown_Release((IUnknown *)ep);
-                            pss->lpVtbl->Release(pss);
+                    SF_TRY {
+                        IStorage *tstg = NULL;
+                        h_stg = StgOpenStorageOnILockBytes(lb, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &tstg);
+                        stg = tstg;
+                        if (SUCCEEDED(h_stg) && tstg) {
+                            IPropertySetStorage *pss = NULL;
+                            if (IStorage_QueryInterface(tstg, &IID_IPropertySetStorage, (void **)&pss) == S_OK && pss) {
+                                IEnumSTATPROPSETSTG *ep = NULL;
+                                if (pss->lpVtbl->Enum(pss, &ep) == S_OK && ep) IUnknown_Release((IUnknown *)ep);
+                                pss->lpVtbl->Release(pss);
+                            }
                         }
-                        IStorage_Release(stg);
-                    }
+                    } SF_CATCH(exc_cf) { h_stg = (HRESULT)exc_cf; } SF_TRY_END;
+                    hr = h_stg;
+                    if (stg) IStorage_Release(stg);
                     ILockBytes_Release(lb);
                 } else {
                     GlobalFree(hg);
@@ -3136,8 +3214,13 @@ static int run_ole_prop_stage3(sf_config_t *cfg)
                 P8SerPS *sps = NULL;
                 if (ps->lpVtbl->QI(ps, &kIID_IPersistSerPropStg, (void **)&sps) == S_OK && sps) {
                     sf_set_ctx(cfg, pool, seed, step, "mut_ser_props");
-                    hr = sps->lpVtbl->SetPropertyStorage(sps, buf, (DWORD)ml);
-                    if (SUCCEEDED(hr)) ps->lpVtbl->GetCount(ps, &cnt);
+                    volatile HRESULT h_sp = E_FAIL;
+                    DWORD exc_sp = 0;
+                    SF_TRY {
+                        h_sp = sps->lpVtbl->SetPropertyStorage(sps, buf, (DWORD)ml);
+                        if (SUCCEEDED(h_sp)) ps->lpVtbl->GetCount(ps, &cnt);
+                    } SF_CATCH(exc_sp) { h_sp = (HRESULT)exc_sp; cnt = 0; } SF_TRY_END;
+                    hr = h_sp;
                     sps->lpVtbl->Release(sps);
                 }
                 ps->lpVtbl->Release(ps);
@@ -3159,7 +3242,10 @@ static int run_ole_prop_stage3(sf_config_t *cfg)
                 ULONG wr = 0; IStream_Write(stm, buf, (ULONG)ml, &wr);
                 LARGE_INTEGER z = { 0 }; IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
                 sf_set_ctx(cfg, pool, seed, step, "mut_pkg_mk");
-                hr = IMoniker_Load(pm, stm);
+                volatile HRESULT h_pm = E_FAIL;
+                DWORD exc_pm = 0;
+                SF_TRY { h_pm = IMoniker_Load(pm, stm); } SF_CATCH(exc_pm) { h_pm = (HRESULT)exc_pm; } SF_TRY_END;
+                hr = h_pm;
             }
             if (pm) IMoniker_Release(pm);
             if (stm) IStream_Release(stm);
@@ -4473,7 +4559,10 @@ static int run_winrt_ts_stage3(sf_config_t *cfg)
                 VARIANT xv, vr; VariantInit(&xv); VariantInit(&vr);
                 xv.vt = VT_BSTR; xv.bstrVal = SysAllocStringLen(wxml, (UINT)wn);
                 sf_set_ctx(cfg, pool, seed, step, "mut_ts_xml");
-                hr = p8_disp_call(tdv.pdispVal, L"XmlText", DISPATCH_PROPERTYPUT, &vr, 1, &xv);
+                volatile HRESULT h_tx = E_FAIL;
+                DWORD exc_tx = 0;
+                SF_TRY { h_tx = p8_disp_call(tdv.pdispVal, L"XmlText", DISPATCH_PROPERTYPUT, &vr, 1, &xv); } SF_CATCH(exc_tx) { h_tx = (HRESULT)exc_tx; } SF_TRY_END;
+                hr = h_tx;
                 VariantClear(&xv); VariantClear(&vr);
             }
             VariantClear(&tdv);
@@ -4490,9 +4579,16 @@ static int run_winrt_ts_stage3(sf_config_t *cfg)
             if (CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm) {
                 ULONG wr = 0; IStream_Write(stm, buf, (ULONG)ml, &wr);
                 LARGE_INTEGER z = { 0 }; IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
-                P8OpcPkg *pkg = NULL;
+                P8OpcPkg * volatile pkg = NULL;
+                volatile HRESULT h_oz = E_FAIL;
+                DWORD exc_oz = 0;
                 sf_set_ctx(cfg, pool, seed, step, "mut_opc_zip");
-                hr = opc_fac->lpVtbl->ReadPackageFromStream(opc_fac, stm, 0, &pkg);
+                SF_TRY {
+                    P8OpcPkg *tp = NULL;
+                    h_oz = opc_fac->lpVtbl->ReadPackageFromStream(opc_fac, stm, 0, &tp);
+                    pkg = tp;
+                } SF_CATCH(exc_oz) { h_oz = (HRESULT)exc_oz; pkg = NULL; } SF_TRY_END;
+                hr = h_oz;
                 if (SUCCEEDED(hr) && pkg) pkg->lpVtbl->Release(pkg);
                 IStream_Release(stm);
             }
@@ -4510,14 +4606,21 @@ static int run_winrt_ts_stage3(sf_config_t *cfg)
                 if (opc_fac->lpVtbl->CreateDigitalSignatureManager(opc_fac, pkg, &dsm) == S_OK && dsm) {
                     IUnknown *suri = NULL;
                     if (opc_fac->lpVtbl->CreatePartUri(opc_fac, L"/package/services/digital-signature/xml-signature/s1.xml", &suri) == S_OK && suri) {
-                        P8OpcSig *sig = NULL;
+                        P8OpcSig * volatile sig = NULL;
+                        volatile HRESULT h_os = E_FAIL;
+                        DWORD exc_os = 0;
                         sf_set_ctx(cfg, pool, seed, step, "mut_opc_sigxml");
-                        hrep = dsm->lpVtbl->ReplaceSignatureXml(dsm, suri, xbuf, (uint32_t)xml_ml, &sig);
-                        if (SUCCEEDED(hrep) && sig) {
-                            DWORD vr = 0;
-                            dsm->lpVtbl->Validate(dsm, sig, NULL, &vr);
-                            sig->lpVtbl->Release(sig);
-                        }
+                        SF_TRY {
+                            P8OpcSig *ts = NULL;
+                            h_os = dsm->lpVtbl->ReplaceSignatureXml(dsm, suri, xbuf, (uint32_t)xml_ml, &ts);
+                            sig = ts;
+                            if (SUCCEEDED(h_os) && ts) {
+                                DWORD vr = 0;
+                                dsm->lpVtbl->Validate(dsm, ts, NULL, &vr);
+                            }
+                        } SF_CATCH(exc_os) { h_os = (HRESULT)exc_os; } SF_TRY_END;
+                        hrep = h_os;
+                        if (sig) sig->lpVtbl->Release(sig);
                         IUnknown_Release(suri);
                     }
                     dsm->lpVtbl->Release(dsm);

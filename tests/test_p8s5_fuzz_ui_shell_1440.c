@@ -824,7 +824,7 @@ static void win_ui_stage1(sf_config_t *cfg) {
         typedef DWORD (WINAPI *fn_cdee)(void);
         typedef BOOL (WINAPI *fn_pdw)(LPPRINTDLGW);
         typedef BOOL (WINAPI *fn_psdw)(LPPAGESETUPDLGW);
-        typedef BOOL (WINAPI *fn_ssync)(HWND, BOOL, UINT);
+        typedef void (WINAPI *fn_ssync)(HWND, BOOL, UINT);
         typedef INT_PTR (WINAPI *fn_ord100)(HWND, UINT, WPARAM, LPARAM);
         typedef HBITMAP (WINAPI *fn_ord101)(int, DWORD, DWORD);
         fn_gofnw pGofnW = (fn_gofnw)(void *)GetProcAddress(hcd, "GetOpenFileNameW");
@@ -905,23 +905,29 @@ static void win_ui_stage1(sf_config_t *cfg) {
         }
         HWND hw = CreateWindowExW(0, L"STATIC", L"c", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, hinst, NULL);
         if (pSsync && hw) {
-            volatile BOOL s0 = FALSE;
             DWORD exc_ss = 0;
             sf_gle_arm();
-            SF_TRY { s0 = pSsync(NULL, TRUE, 0); } SF_CATCH(exc_ss) { s0 = (BOOL)exc_ss; } SF_TRY_END;
-            sf_log_step(cfg, P, 0, st++, "ssync_null", (int64_t)(uint32_t)s0, sf_gle_read(), "");
+            SF_TRY { pSsync(NULL, TRUE, 0); } SF_CATCH(exc_ss) { } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "ssync_null", (int64_t)(uint32_t)exc_ss, exc_ss ? 0 : sf_gle_read(), "");
 
+            exc_ss = 0;
             sf_gle_arm();
-            BOOL s1 = pSsync(hw, TRUE, 99);
-            sf_log_step(cfg, P, 0, st++, "ssync_badtype", s1, sf_gle_read(), "");
+            SF_TRY { pSsync(hw, TRUE, 99); } SF_CATCH(exc_ss) { } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "ssync_badtype", (int64_t)(uint32_t)exc_ss, exc_ss ? 0 : sf_gle_read(), "");
 
+            exc_ss = 0;
             sf_gle_arm();
-            BOOL s2 = pSsync(hw, TRUE, 2);
-            sf_log_step(cfg, P, 0, st++, "ssync_valid", s2, sf_gle_read(), "");
+            SF_TRY { pSsync(hw, TRUE, 2); } SF_CATCH(exc_ss) { } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "ssync_valid", (int64_t)(uint32_t)exc_ss, exc_ss ? 0 : sf_gle_read(), "");
         }
         if (pOrd100 && hw) {
-            sf_log_step(cfg, P, 0, st++, "cd_ord100_init", pOrd100(hw, WM_INITDIALOG, 0, 0), 0, "");
-            sf_log_step(cfg, P, 0, st++, "cd_ord100_user", pOrd100(hw, WM_USER + 1, 0, 0), 0, "");
+            volatile INT_PTR r0 = 0, r1 = 0;
+            DWORD exc_100 = 0;
+            SF_TRY { r0 = pOrd100(hw, WM_INITDIALOG, 0, 0); } SF_CATCH(exc_100) { r0 = (INT_PTR)(int32_t)exc_100; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "cd_ord100_init", r0, 0, "seh=0x%lx", (unsigned long)exc_100);
+            exc_100 = 0;
+            SF_TRY { r1 = pOrd100(hw, WM_USER + 1, 0, 0); } SF_CATCH(exc_100) { r1 = (INT_PTR)(int32_t)exc_100; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "cd_ord100_user", r1, 0, "seh=0x%lx", (unsigned long)exc_100);
         }
         if (pOrd101) {
             sf_gle_arm();
@@ -1682,9 +1688,11 @@ static void shell_shlw_stage1(sf_config_t *cfg) {
             sf_log_step(cfg, P, 0, st++, "shexp_user_w", n, 0, "req_eq=%d,h=%016llx",
                         req == n, (unsigned long long)hash_wstr_lower(wbuf));
 
+            volatile DWORD nb = 0;
+            DWORD exc_ex = 0;
             sf_gle_arm();
-            DWORD nb = pExpW((HANDLE)(uintptr_t)0x0BADF00D, L"%SystemRoot%", wbuf, 256);
-            sf_log_step(cfg, P, 0, st++, "shexp_user_badtok", nb, sf_gle_read(), "");
+            SF_TRY { nb = pExpW((HANDLE)(uintptr_t)0x0BADF00D, L"%SystemRoot%", wbuf, 256); } SF_CATCH(exc_ex) { nb = exc_ex; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "shexp_user_badtok", nb, exc_ex ? 0 : sf_gle_read(), "");
 
             sf_gle_arm();
             DWORD nn = pExpW(NULL, L"%SystemRoot%", wbuf, 256);
@@ -2185,9 +2193,15 @@ static void shell_shlw_stage3a(sf_config_t *cfg) {
                 WriteFile(fh, buf, (DWORD)mlen, &wr, NULL);
                 CloseHandle(fh);
             }
-            IShellItem *si = NULL;
-            HRESULT hr_it = SHCreateItemFromParsingName(lp, NULL, &IID_IShellItem, (void **)&si);
-            HRESULT hr_rl = (SUCCEEDED(hr_it) && si && pResLib) ? pResLib(si) : hr_it;
+            IShellItem * volatile si = NULL;
+            volatile HRESULT hr_it = E_FAIL, hr_rl = E_FAIL;
+            DWORD exc_lm = 0;
+            SF_TRY {
+                IShellItem *tmp = NULL;
+                hr_it = SHCreateItemFromParsingName(lp, NULL, &IID_IShellItem, (void **)&tmp);
+                si = tmp;
+                hr_rl = (SUCCEEDED(hr_it) && tmp && pResLib) ? pResLib(tmp) : hr_it;
+            } SF_CATCH(exc_lm) { hr_rl = (HRESULT)exc_lm; } SF_TRY_END;
             if (si) IShellItem_Release(si);
             DeleteFileW(lp);
             sf_log_step(cfg, P, seed, 3100, "mut_libms", SUCCEEDED(hr_rl), 0, "it=%d", SUCCEEDED(hr_it));
@@ -2214,8 +2228,16 @@ static void shell_shlw_stage3a(sf_config_t *cfg) {
             UINT sz = ILGetSize((LPCITEMIDLIST)pbuf);
             LPITEMIDLIST cl = ILClone((LPCITEMIDLIST)pbuf);
             BOOL eq = cl ? ILIsEqual((LPCITEMIDLIST)pbuf, cl) : FALSE;
-            void *logp = NULL;
-            HRESULT hlog = pLogIl ? pLogIl(pbuf, &logp) : E_NOTIMPL;
+            void * volatile logp = NULL;
+            volatile HRESULT hlog = E_NOTIMPL;
+            DWORD exc_pl = 0;
+            if (pLogIl) {
+                SF_TRY {
+                    void *tmp = NULL;
+                    hlog = pLogIl(pbuf, &tmp);
+                    logp = tmp;
+                } SF_CATCH(exc_pl) { hlog = (HRESULT)exc_pl; logp = NULL; } SF_TRY_END;
+            }
             if (logp) CoTaskMemFree(logp);
             if (cl) ILFree(cl);
             sf_log_step(cfg, P, seed, 3110u + m, "mut_pidl", sz, 0, "eq=%d,hl=0x%lx", eq, (unsigned long)hlog);
@@ -3509,7 +3531,9 @@ static void uia_tsf_stage3a(sf_config_t *cfg) {
                 CloseHandle(fh);
             }
             P8FfeAcc acc = { 0, 16, 0 };
-            HRESULT hr = IDirectInputDevice8_EnumEffectsInFile(kb, mp, p8_ffe_cb, &acc, 0);
+            volatile HRESULT hr = E_FAIL;
+            DWORD exc_ff = 0;
+            SF_TRY { hr = IDirectInputDevice8_EnumEffectsInFile(kb, mp, p8_ffe_cb, &acc, 0); } SF_CATCH(exc_ff) { hr = (HRESULT)exc_ff; } SF_TRY_END;
             DeleteFileW(mp);
             sf_log_step(cfg, P, seed, 3200u + m, "mut_ffe", SUCCEEDED(hr), 0,
                         "n=%d,h=%016llx", acc.count, (unsigned long long)acc.hash);

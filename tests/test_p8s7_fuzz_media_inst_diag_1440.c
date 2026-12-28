@@ -3267,7 +3267,7 @@ static void etw_dbg_stage2_seed(sf_config_t *cfg, uint64_t seed) {
                 lf.ProcessTraceMode = PROCESS_TRACE_MODE_EVENT_RECORD;
                 lf.EventRecordCallback = p8_etl_ev_cb;
                 TRACEHANDLE ch = OpenTraceW(&lf);
-                if (ch != INVALID_PROCESSTRACE_HANDLE) {
+                if (ch != INVALID_PROCESSTRACE_HANDLE && ch != (TRACEHANDLE)(ULONG_PTR)-1) {
                     ProcessTrace(&ch, 1, NULL, NULL);
                     CloseTrace(ch);
                 }
@@ -3545,7 +3545,7 @@ static void etw_dbg_stage3a(sf_config_t *cfg) {
             sf_gle_arm();
             TRACEHANDLE ch = OpenTraceW(&lf);
             egle = sf_gle_read();
-            if (ch != INVALID_PROCESSTRACE_HANDLE) {
+            if (ch != INVALID_PROCESSTRACE_HANDLE && ch != (TRACEHANDLE)(ULONG_PTR)-1) {
                 eres = 1;
                 if (ProcessTrace(&ch, 1, NULL, NULL) == ERROR_SUCCESS) eres = 2;
                 CloseTrace(ch);
@@ -3727,7 +3727,10 @@ static DWORD WINAPI etw_dbg_mt_worker(void *arg) {
             bx_t pBX = (bx_t)(void *)GetProcAddress(g_dll.wevtapi, "EvtIntCreateBinXMLFromCustomXML");
             if (pBX) {
                 BYTE b[256]; DWORD used = 0;
-                pBX(L"<Event><System><EventID>1</EventID></System></Event>", 0, sizeof(b), b, &used);
+                DWORD exc_bx = 0;
+                SF_TRY {
+                    pBX(L"<Event><System><EventID>1</EventID></System></Event>", 0, sizeof(b), b, &used);
+                } SF_CATCH(exc_bx) { (void)exc_bx; } SF_TRY_END;
             }
         } else if (g_dll.dbghelp) {
             typedef BOOL    (WINAPI *si_t)(HANDLE, PCSTR, BOOL);

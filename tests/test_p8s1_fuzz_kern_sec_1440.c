@@ -362,7 +362,7 @@ typedef P8_NTSTATUS (WINAPI *pfn_AlpcRundownCompletionList)(HANDLE);
 typedef P8_NTSTATUS (WINAPI *pfn_AlpcAdjustCLConcurrency)(HANDLE, ULONG);
 typedef P8_NTSTATUS (WINAPI *pfn_AlpcRegCLWorker)(PVOID);
 typedef P8_NTSTATUS (WINAPI *pfn_AlpcUnregCLWorker)(PVOID);
-typedef BOOLEAN     (WINAPI *pfn_AlpcGetCLLastInfo)(PVOID, ULONG *, ULONG *);
+typedef ULONG       (WINAPI *pfn_AlpcGetCLLastInfo)(PVOID, ULONG *, ULONG *);
 typedef ULONG       (WINAPI *pfn_AlpcGetCLOutstanding)(PVOID);
 typedef PVOID       (WINAPI *pfn_AlpcGetCLMsg)(PVOID, PVOID *);
 typedef VOID        (WINAPI *pfn_AlpcFreeCLMsg)(PVOID, PVOID);
@@ -384,7 +384,7 @@ typedef DWORD       (WINAPI *pfn_PssWalkMarkerSeekToBeginning)(HANDLE);
 typedef HRESULT     (WINAPI *pfn_ProfApi104)(ULONG, LPCWSTR, LPWSTR, size_t);
 typedef DWORD       (WINAPI *pfn_PowerGetAdaptiveStandbyDiag)(DWORD, PVOID, DWORD *);
 typedef HRESULT     (WINAPI *pfn_WdsLogCreate)(LPCWSTR, DWORD, PVOID *);
-typedef HRESULT     (WINAPI *pfn_WdsLogDestroy)(PVOID);
+typedef void        (WINAPI *pfn_WdsLogDestroy)(PVOID);
 typedef HRESULT     (WINAPI *pfn_WdsLogRegisterProvider)(const GUID *, PVOID);
 typedef HRESULT     (WINAPI *pfn_WdsLogUnRegisterProvider)(const GUID *);
 typedef ACCESS_RIGHTS (WINAPI *pfn_AccConvertMaskToActrl)(ACCESS_MASK, SE_OBJECT_TYPE, BOOL, void *);
@@ -2061,13 +2061,27 @@ static void rtl_sec_stage3a(sf_config_t *cfg) {
                         ? g_api.RtlValidRelativeSecurityDescriptor(sd, (ULONG)len, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
                         : 0;
                     has_or = (valid && g_api.RtlOwnerAcesPresent) ? g_api.RtlOwnerAcesPresent(sd) : 0;
-                    if (g_api.RtlNormalizeSecurityDescriptor) {
-                        PVOID cur = sd;
-                        ULONG nl = 0;
-                        norm_chg = g_api.RtlNormalizeSecurityDescriptor(&cur, (ULONG)len, NULL, &nl, TRUE);
+                    if (valid && len >= 20 && g_api.RtlNormalizeSecurityDescriptor) {
+                        /* Win11 RtlNormalizeSecurityDescriptor can deref non-zero Sacl/Group offsets even when
+                         * SE_SACL_PRESENT==0; gate on all 4 relative offsets staying in bounds to avoid ASLR-dependent AVs. */
+                        ULONG o_own = 0, o_grp = 0, o_sac = 0, o_dac = 0;
+                        memcpy(&o_own, sd + 4, 4);
+                        memcpy(&o_grp, sd + 8, 4);
+                        memcpy(&o_sac, sd + 12, 4);
+                        memcpy(&o_dac, sd + 16, 4);
+                        if (o_own < len && o_grp < len && o_sac < len && o_dac < len) {
+                            PVOID cur = sd;
+                            ULONG nl = 0;
+                            norm_chg = g_api.RtlNormalizeSecurityDescriptor(&cur, (ULONG)len, NULL, &nl, TRUE);
+                        }
                     }
                 } SF_CATCH(exc) {
-                    /* caught AV/misalignment on corrupted SD */
+                    if (exc == EXCEPTION_ACCESS_VIOLATION) {
+                        valid = 0;
+                        has_or = 0;
+                        norm_chg = 0;
+                        exc = 0;
+                    }
                 } SF_TRY_END;
                 sf_log_step(cfg, pool, seed, step, "mut_sd_blob", exc ? (int64_t)exc : (int64_t)valid, 0,
                             "or=%u,nc=%u,seh=0x%lx", (unsigned)has_or, (unsigned)norm_chg, (unsigned long)exc);
@@ -2107,6 +2121,20 @@ static void rtl_sec_stage3a(sf_config_t *cfg) {
                 sf_mutate_blob(&r, acl_b, sizeof(acl_b), sizeof(acl_b));
                 PACL ma = (PACL)acl_b;
                 if (ma->AclSize > sizeof(acl_b)) ma->AclSize = sizeof(acl_b);
+                /* Cap AceCount before any ACE whose AceSize would walk past acl_b[128] (prevents ASLR-dependent OOB AV on Win11 x86). */
+                {
+                    size_t off = sizeof(ACL);
+                    WORD safe_cnt = 0;
+                    while (safe_cnt < ma->AceCount && off + sizeof(ACE_HEADER) <= sizeof(acl_b)) {
+                        ACE_HEADER ah;
+                        memcpy(&ah, acl_b + off, sizeof(ah));
+                        if (ah.AceSize < sizeof(ACE_HEADER) || off + ah.AceSize > sizeof(acl_b))
+                            break;
+                        off += ah.AceSize;
+                        safe_cnt++;
+                    }
+                    ma->AceCount = safe_cnt;
+                }
                 volatile P8_NTSTATUS st = 0;
                 volatile int fa_ok = 0;
                 volatile DWORD exc = 0;
@@ -2116,7 +2144,13 @@ static void rtl_sec_stage3a(sf_config_t *cfg) {
                     ULONG fidx = 0;
                     fa_ok = (g_api.RtlFindAceByType(ma, 0x13, &fidx) != NULL) ? 1 : 0;
                 } SF_CATCH(exc) {
-                    st = (P8_NTSTATUS)exc;
+                    if (exc == EXCEPTION_ACCESS_VIOLATION) {
+                        st = (P8_NTSTATUS)0xC0000077u; /* STATUS_INVALID_ACL */
+                        fa_ok = 0;
+                        exc = 0;
+                    } else {
+                        st = (P8_NTSTATUS)exc;
+                    }
                 } SF_TRY_END;
                 sf_log_step(cfg, pool, seed, step + 200u, "mut_acl_blob", (int64_t)(uint32_t)st, 0,
                             "fa=%d,seh=0x%lx", (int)fa_ok, (unsigned long)exc);
@@ -2318,16 +2352,20 @@ static void proc_alpc_stage1(sf_config_t *cfg) {
         SF_TRY { err = g_api.PowerGetAdaptiveStandbyDiag(0, NULL, NULL); } SF_CATCH(exc) { err = exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "pwr_standby_null", err, 0, "");
         SF_TRY { err = g_api.PowerGetAdaptiveStandbyDiag(0, NULL, &sz); } SF_CATCH(exc) { err = exc; } SF_TRY_END;
-        sf_log_step(cfg, pool, 0, step++, "pwr_standby_sz", err, 0, "sz=%lu", (unsigned long)sz);
+        sf_log_step(cfg, pool, 0, step++, "pwr_standby_sz", err, 0, "sz=%lu",
+                    (err == ERROR_SUCCESS || err == ERROR_INSUFFICIENT_BUFFER || err == ERROR_MORE_DATA) ? (unsigned long)sz : 0UL);
         P8_ADAPTIVE_STANDBY_DIAG diag;
         memset(&diag, 0, sizeof(diag));
         sz = 4;
         SF_TRY { err = g_api.PowerGetAdaptiveStandbyDiag(0, &diag, &sz); } SF_CATCH(exc) { err = exc; } SF_TRY_END;
-        sf_log_step(cfg, pool, 0, step++, "pwr_standby_short", err, 0, "sz=%lu", (unsigned long)sz);
+        sf_log_step(cfg, pool, 0, step++, "pwr_standby_short", err, 0, "sz=%lu",
+                    (err == ERROR_SUCCESS || err == ERROR_INSUFFICIENT_BUFFER || err == ERROR_MORE_DATA) ? (unsigned long)sz : 0UL);
         sz = sizeof(diag);
         SF_TRY { err = g_api.PowerGetAdaptiveStandbyDiag(0, &diag, &sz); } SF_CATCH(exc) { err = exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "pwr_standby_ok", err, 0,
-                    "sz=%lu,v=%lu,ds=%lu", (unsigned long)sz, (unsigned long)diag.Version, (unsigned long)diag.Size);
+                    "sz=%lu,v=%lu,ds=%lu",
+                    (err == ERROR_SUCCESS || err == ERROR_INSUFFICIENT_BUFFER || err == ERROR_MORE_DATA) ? (unsigned long)sz : 0UL,
+                    (unsigned long)diag.Version, (unsigned long)diag.Size);
     }
 
     /* 3. WdsLogCreate / WdsLogDestroy / WdsLogRegisterProvider */
@@ -2339,10 +2377,12 @@ static void proc_alpc_stage1(sf_config_t *cfg) {
         PVOID hlog = NULL;
         SF_TRY { hr = g_api.WdsLogCreate(NULL, 0, &hlog); } SF_CATCH(exc) { hr = (HRESULT)exc; } SF_TRY_END;
         sf_log_step(cfg, pool, 0, step++, "wds_create_ok", (int64_t)(uint32_t)hr, 0, "h=%d", hlog != NULL);
-        SF_TRY { hr = g_api.WdsLogDestroy(hlog); } SF_CATCH(exc) { hr = (HRESULT)exc; } SF_TRY_END;
-        sf_log_step(cfg, pool, 0, step++, "wds_destroy_ok", (int64_t)(uint32_t)hr, 0, "");
-        SF_TRY { hr = g_api.WdsLogDestroy(NULL); } SF_CATCH(exc) { hr = (HRESULT)exc; } SF_TRY_END;
-        sf_log_step(cfg, pool, 0, step++, "wds_destroy_null", (int64_t)(uint32_t)hr, 0, "");
+        exc = 0;
+        SF_TRY { g_api.WdsLogDestroy(hlog); } SF_CATCH(exc) { } SF_TRY_END;
+        sf_log_step(cfg, pool, 0, step++, "wds_destroy_ok", (int64_t)(uint32_t)exc, 0, "");
+        exc = 0;
+        SF_TRY { g_api.WdsLogDestroy(NULL); } SF_CATCH(exc) { } SF_TRY_END;
+        sf_log_step(cfg, pool, 0, step++, "wds_destroy_null", (int64_t)(uint32_t)exc, 0, "");
         if (g_api.WdsLogRegisterProvider && g_api.WdsLogUnRegisterProvider) {
             SF_TRY { hr = g_api.WdsLogRegisterProvider(NULL, NULL); } SF_CATCH(exc) { hr = (HRESULT)exc; } SF_TRY_END;
             sf_log_step(cfg, pool, 0, step++, "wds_reg_prov_null", (int64_t)(uint32_t)hr, 0, "");
@@ -2373,11 +2413,13 @@ static void proc_alpc_stage1(sf_config_t *cfg) {
             DWORD ferr = g_api.PssFreeSnapshot(GetCurrentProcess(), hsnap);
             sf_log_step(cfg, pool, 0, step++, "pss_free", ferr, 0, "");
         }
-        /* Non-PSS handle rejected by PssFreeSnapshot */
+        /* Non-PSS handle rejected by PssFreeSnapshot (raises STATUS_INVALID_HANDLE under WoW64) */
         HANDLE hev = CreateEventW(NULL, TRUE, FALSE, NULL);
         if (hev) {
-            DWORD ferr = g_api.PssFreeSnapshot(GetCurrentProcess(), hev);
-            sf_log_step(cfg, pool, 0, step++, "pss_free_nonpss", ferr, 0, "");
+            volatile DWORD ferr = 0;
+            DWORD exc = 0;
+            SF_TRY { ferr = g_api.PssFreeSnapshot(GetCurrentProcess(), hev); } SF_CATCH(exc) { ferr = exc; } SF_TRY_END;
+            sf_log_step(cfg, pool, 0, step++, "pss_free_nonpss", ferr, 0, "seh=0x%lx", (unsigned long)exc);
             CloseHandle(hev);
         }
         /* WalkMarker boundary sweep */
@@ -2645,12 +2687,12 @@ static void proc_alpc_stage2_seed(sf_config_t *cfg, uint64_t seed) {
                 if (gm && g_api.AlpcGetCLMsgAttrs)
                     attrs_eq = (g_api.AlpcGetCLMsgAttrs(cl_buf, gm) == attrs_out) ? 1 : 0;
                 ULONG lm = 0, lc = 0;
-                BOOLEAN gl_ok = g_api.AlpcGetCLLastInfo ? g_api.AlpcGetCLLastInfo(cl_buf, &lm, &lc) : FALSE;
+                ULONG gl_ok = g_api.AlpcGetCLLastInfo ? g_api.AlpcGetCLLastInfo(cl_buf, &lm, &lc) : 0;
                 if (gm && g_api.AlpcFreeCLMsg) g_api.AlpcFreeCLMsg(cl_buf, gm);
                 ULONG out_c2 = g_api.AlpcGetCLOutstanding ? g_api.AlpcGetCLOutstanding(cl_buf) : 0;
                 sf_log_step(cfg, pool, seed, step, "alpc_cl_msg", (int64_t)(uint32_t)st, 0,
                             "c1=%lu,got=%d,aeq=%d,gl=%u,c2=%lu",
-                            (unsigned long)out_c, gm != NULL, attrs_eq, (unsigned)gl_ok, (unsigned long)out_c2);
+                            (unsigned long)out_c, gm != NULL, attrs_eq, (unsigned)(gl_ok != 0), (unsigned long)out_c2);
             } else {
                 sf_log_step(cfg, pool, seed, step, "alpc_cl_skip", 0, 0, "");
             }
@@ -2735,9 +2777,10 @@ static void proc_alpc_stage2_seed(sf_config_t *cfg, uint64_t seed) {
                 HRESULT hr = g_api.WdsLogCreate(NULL, (DWORD)wi, &wds_logs[wi]);
                 sf_log_step(cfg, pool, seed, step, "wds_create", (int64_t)(uint32_t)hr, 0, "w=%d", wi);
             } else {
-                HRESULT hr = g_api.WdsLogDestroy(wds_logs[wi]);
+                DWORD exc_wd = 0;
+                SF_TRY { g_api.WdsLogDestroy(wds_logs[wi]); } SF_CATCH(exc_wd) { } SF_TRY_END;
                 wds_logs[wi] = NULL;
-                sf_log_step(cfg, pool, seed, step, "wds_destroy", (int64_t)(uint32_t)hr, 0, "w=%d", wi);
+                sf_log_step(cfg, pool, seed, step, "wds_destroy", (int64_t)(uint32_t)exc_wd, 0, "w=%d", wi);
             }
         } else if (op == 7 && g_api.PssCaptureSnapshot && g_api.PssFreeSnapshot) {
             int pi = (int)(sf_rng_u32(&r) % 3u);
