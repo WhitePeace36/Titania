@@ -3532,8 +3532,9 @@ static WINAPI HRESULT tt_ConvertObjDescriptor(const OLE_OBJECTDESCRIPTOR_ *pSrc,
     }
     *ppDst = nullptr;
     ULONG cb = pSrc->cbSize;
-    if (cb < sizeof(OLE_OBJECTDESCRIPTOR_) || cb > 1024u * 1024u || !tt_mem_readable(pSrc, cb))
+    if (cb < sizeof(OLE_OBJECTDESCRIPTOR_) || !tt_mem_readable(pSrc, cb))
         return E_INVALIDARG_;
+    if (!tt::try_alloc_probe(cb)) return E_OUTOFMEMORY_;
     void *dst = tt_CoTaskMemAlloc(cb);
     if (!dst) return E_OUTOFMEMORY_;
     memcpy(dst, pSrc, cb);

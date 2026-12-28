@@ -3842,7 +3842,7 @@ void update_remote_cache_locked(const mdns_rr &rr, int64_t now)
             i++;
     }
     if (rr.ttl == 0) return; /* TTL=0 goodbye removes record from cache */
-    if (sd_remote_cache.size() >= 512) sd_remote_cache.erase(sd_remote_cache.begin());
+    if (!tt::try_vec_grow(sd_remote_cache, sd_remote_cache.size() + 1)) return;
     int64_t ttl_ms = (int64_t)(rr.ttl > 7200 ? 7200 : rr.ttl) * 1000;
     sd_remote_cache.push_back(cached_rr{ now + ttl_ms, rr });
 }

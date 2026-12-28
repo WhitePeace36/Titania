@@ -2165,7 +2165,9 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
         DomEventObj *dom_ev = nullptr;
         IDispatch *compiled = nullptr;
         bool pushed = false;
-        /* Keep per-phase handler snapshots on the heap so SEH/longjmp unwind drops all ComBox refs. */
+        /* Keep per-phase handler snapshots & strings on the heap so SEH/longjmp unwind drops them. */
+        std::u16string ev_type;
+        std::u16string inline_code;
         std::vector<SnapHandler> cap_list;
         std::shared_ptr<VariantBox> on_h;
         std::vector<SnapHandler> att_list;
@@ -2255,8 +2257,9 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
     DispatchGuard dguard(ev);
     if (!dguard.st || ev->outer_depth >= kMaxEventDispatchDepth) return true;
 
+    auto &ev_type = dguard.st->ev_type;
     pthread_mutex_lock(&ev->mu_);
-    std::u16string ev_type = normalize_ev_name(ev->type, true);
+    ev_type = normalize_ev_name(ev->type, true);
     bool bubbles = ev->bubbles;
     ev->ie9_mode = ie9;
     pthread_mutex_unlock(&ev->mu_);
@@ -2370,7 +2373,8 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
         if (on_h && on_h->v.vt == VT_DISPATCH && on_h->v.pdispVal && !imm_stopped()) {
             invoke_event_handler(on_h->v.pdispVal, node.this_disp, ie9_ev_arg, false, ie9, ev);
         } else if (!imm_stopped() && host) {
-            std::u16string inline_code;
+            auto &inline_code = dguard.st->inline_code;
+            inline_code.clear();
             bool have_code = false;
             if (on_h && on_h->v.vt == VT_BSTR && on_h->v.bstrVal) {
                 have_code = read_bstr_ev(on_h->v.bstrVal, inline_code) && !inline_code.empty();
@@ -2381,6 +2385,7 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
                 IDispatch *compiled = nullptr;
                 HRESULT chr = host->host_compile_event_handler(inline_code, u"", u"", &compiled);
                 if (chr >= 0 && compiled) {
+                    inline_code.clear();
                     dguard.st->compiled = compiled;
                     invoke_event_handler(compiled, node.this_disp, ie9_ev_arg, false, ie9, ev);
                     dguard.st->compiled = nullptr;
@@ -2389,6 +2394,7 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
                     host->host_exec_script(inline_code, u"", nullptr, false);
                 }
             }
+            inline_code.clear();
         }
 
         for (const auto &cb : att_list) {

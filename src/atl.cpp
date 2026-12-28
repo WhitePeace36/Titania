@@ -1555,8 +1555,9 @@ static WINAPI HDC tt_AtlCreateTargetDC(HDC hdc, DVTARGETDEVICE_ *ptd)
     if (!tt_mem_readable(ptd, offsetof(DVTARGETDEVICE_, tdData))) { tt_set_last_error(1801 /* ERROR_INVALID_PRINTER_NAME */); return nullptr; }
     DVTARGETDEVICE_ hdr{};
     memcpy(&hdr, ptd, offsetof(DVTARGETDEVICE_, tdData));
-    if (hdr.tdSize < offsetof(DVTARGETDEVICE_, tdData) || hdr.tdSize > 1024u * 1024u) { tt_set_last_error(1801); return nullptr; }
+    if (hdr.tdSize < offsetof(DVTARGETDEVICE_, tdData)) { tt_set_last_error(1801); return nullptr; }
     if (!tt_mem_readable(ptd, hdr.tdSize)) { tt_set_last_error(1801); return nullptr; }
+    if (!tt::try_alloc_probe(hdr.tdSize)) { tt_set_last_error(14 /* ERROR_OUTOFMEMORY */); return nullptr; }
     std::vector<BYTE> td_buf(hdr.tdSize);
     memcpy(td_buf.data(), ptd, hdr.tdSize);
     const BYTE *base = td_buf.data();
@@ -2404,20 +2405,48 @@ static WINAPI HRESULT tt_AtlModuleUpdateRegistryFromResourceD(ATL_MODULEW_ *pM, 
         return E_INVALIDARG;
     }
     struct RegScratch {
-        WCHAR modpath[MAX_PATH];
         WCHAR kmod[7];
         WCHAR ktype[9];
+        WCHAR modpath[1];
     };
-    auto *sc = (RegScratch *)tt_heap_alloc(sizeof(RegScratch), true);
+    typedef DWORD (WINAPI *gmf_t)(HMODULE, WCHAR *, DWORD);
+    static void *s;
+    auto gmf = (gmf_t)tt_cached_builtin(&s, "kernel32", "GetModuleFileNameW");
+    auto alloc_sc = [](DWORD cap) -> RegScratch * {
+        size_t path_bytes = 0, total = 0;
+        if (!tt::checked_mul((size_t)cap, sizeof(WCHAR), &path_bytes) ||
+            !tt::checked_add(offsetof(RegScratch, modpath), path_bytes, &total))
+            return nullptr;
+        return (RegScratch *)tt_heap_alloc(total, true);
+    };
+    DWORD mod_cap = MAX_PATH;
+    RegScratch *sc = alloc_sc(mod_cap);
     if (!sc) {
         if (owned) reg->Release();
         return E_OUTOFMEMORY;
     }
+    if (gmf) {
+        for (;;) {
+            DWORD n = gmf(hInst, sc->modpath, mod_cap);
+            if (n < mod_cap) break;
+            if (mod_cap > UINT32_MAX / 2u) {
+                tt_heap_free(sc);
+                if (owned) reg->Release();
+                return E_OUTOFMEMORY;
+            }
+            DWORD next_cap = mod_cap * 2u;
+            RegScratch *next_sc = alloc_sc(next_cap);
+            if (!next_sc) {
+                tt_heap_free(sc);
+                if (owned) reg->Release();
+                return E_OUTOFMEMORY;
+            }
+            tt_heap_free(sc);
+            sc = next_sc;
+            mod_cap = next_cap;
+        }
+    }
     tt::UnwindUndo sc_u(sc, [](void *p) { tt_heap_free(p); });
-    typedef DWORD (WINAPI *gmf_t)(HMODULE, WCHAR *, DWORD);
-    static void *s;
-    auto gmf = (gmf_t)tt_cached_builtin(&s, "kernel32", "GetModuleFileNameW");
-    if (gmf) gmf(hInst, sc->modpath, MAX_PATH);
     static const WCHAR kmod[] = { 'M','O','D','U','L','E',0 };
     static const WCHAR ktype[] = { 'R','E','G','I','S','T','R','Y',0 };
     memcpy(sc->kmod, kmod, sizeof(kmod));

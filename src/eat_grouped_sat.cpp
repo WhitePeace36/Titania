@@ -149,11 +149,9 @@ bool read_wstr(const WCHAR *s, size_t /*max_chars*/, std::u16string &out)
     size_t n = 0, bytes = 0;
     if (!tt_peek_len(s, &n) || !tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
     if (n) {
-        char16_t *tmp = (char16_t *)malloc(bytes);
-        if (!tmp) return false;
-        if (!tt_peek_copy(tmp, s, bytes)) { free(tmp); return false; }
-        out.assign(tmp, n);
-        free(tmp);
+        if (!tt::try_str_reserve(out, n)) return false;
+        out.resize(n);
+        if (!tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
     }
     return true;
 }
@@ -677,7 +675,7 @@ static WINAPI BOOL tt_SslCrackCertificate(BYTE *pb_cert, DWORD cb_cert, DWORD fl
         return FALSE;
     }
     *pp_cert = nullptr;
-    if (!pb_cert || cb_cert == 0 || cb_cert > 1024u * 1024u || !tt_mem_readable(pb_cert, cb_cert)) {
+    if (!pb_cert || cb_cert == 0 || !tt_mem_readable(pb_cert, cb_cert)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -777,7 +775,7 @@ static WINAPI void tt_SslFreeCertificate(void *p_cert)
 static WINAPI BOOL tt_SslLoadCertificate(const BYTE *pb_cert, DWORD cb_cert, DWORD flags)
 {
     (void)flags;
-    if (!pb_cert || cb_cert == 0 || cb_cert > 1024u * 1024u || !tt_mem_readable(pb_cert, cb_cert)) {
+    if (!pb_cert || cb_cert == 0 || !tt_mem_readable(pb_cert, cb_cert)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -1439,8 +1437,9 @@ static WINAPI NTSTATUS tt_CredMarshalTargetInfo(void *in_info, USHORT **buf_out,
 
     cred_target_info_w ti = {};
     memcpy(&ti, in_info, sizeof(ti));
-    if (ti.CredTypeCount > 64) return ST_INVALID_PARAM_;
-    if (ti.CredTypeCount > 0 && (!ti.CredTypes || !tt_mem_readable(ti.CredTypes, ti.CredTypeCount * sizeof(DWORD))))
+    size_t ct_bytes = 0;
+    if (!tt::checked_mul((size_t)ti.CredTypeCount, sizeof(DWORD), &ct_bytes)) return ST_INVALID_PARAM_;
+    if (ti.CredTypeCount > 0 && (!ti.CredTypes || !tt_mem_readable(ti.CredTypes, ct_bytes)))
         return ST_INVALID_PARAM_;
 
     WCHAR *ptrs[7] = {
@@ -1452,23 +1451,29 @@ static WINAPI NTSTATUS tt_CredMarshalTargetInfo(void *in_info, USHORT **buf_out,
     hdr.magic = CTI_MAGIC_;
     hdr.flags = ti.Flags;
     hdr.cred_type_count = ti.CredTypeCount;
-    size_t payload = sizeof(cti_wire_hdr) + (size_t)ti.CredTypeCount * sizeof(DWORD);
+    size_t payload = 0;
+    if (!tt::checked_add(sizeof(cti_wire_hdr), ct_bytes, &payload)) return ST_NO_MEMORY_;
     for (int i = 0; i < 7; i++) {
         if (!ptrs[i]) {
             hdr.str_lens[i] = UINT32_MAX;
         } else {
-            if (!read_wstr(ptrs[i], 4096, strs[i])) return ST_INVALID_PARAM_;
+            if (!read_wstr(ptrs[i], 0, strs[i])) return ST_INVALID_PARAM_;
+            if (strs[i].size() >= UINT32_MAX) return ST_NO_MEMORY_;
             hdr.str_lens[i] = (uint32_t)strs[i].size();
-            payload += (strs[i].size() + 1) * sizeof(WCHAR);
+            size_t slen1 = 0, scb = 0;
+            if (!tt::checked_add(strs[i].size(), (size_t)1, &slen1) ||
+                !tt::checked_mul(slen1, sizeof(WCHAR), &scb) ||
+                !tt::checked_add(payload, scb, &payload))
+                return ST_NO_MEMORY_;
         }
     }
+    if (payload > UINT32_MAX || !tt::try_alloc_probe(payload)) return ST_NO_MEMORY_;
     uint8_t *blob = (uint8_t *)tt_local_alloc(payload, false);
     if (!blob) return ST_NO_MEMORY_;
     size_t pos = 0;
     memcpy(blob + pos, &hdr, sizeof(hdr)); pos += sizeof(hdr);
-    if (ti.CredTypeCount > 0) {
-        size_t cb = (size_t)ti.CredTypeCount * sizeof(DWORD);
-        memcpy(blob + pos, ti.CredTypes, cb); pos += cb;
+    if (ct_bytes > 0) {
+        memcpy(blob + pos, ti.CredTypes, ct_bytes); pos += ct_bytes;
     }
     for (int i = 0; i < 7; i++) {
         if (hdr.str_lens[i] != UINT32_MAX) {
@@ -1485,7 +1490,7 @@ static WINAPI NTSTATUS tt_CredMarshalTargetInfo(void *in_info, USHORT **buf_out,
 
 static WINAPI NTSTATUS tt_CredUnmarshalTargetInfo(USHORT *buf, ULONG buf_size, void **ret_info, ULONG *ret_actual_size)
 {
-    if (!buf || buf_size < sizeof(cti_wire_hdr) || buf_size > 1024u * 1024u || !tt_mem_readable(buf, buf_size))
+    if (!buf || buf_size < sizeof(cti_wire_hdr) || !tt_mem_readable(buf, buf_size))
         return ST_INVALID_PARAM_;
     if (ret_info && !tt_mem_writable(ret_info, sizeof(*ret_info))) return ST_INVALID_PARAM_;
     if (ret_actual_size && !tt_mem_writable(ret_actual_size, sizeof(*ret_actual_size))) return ST_INVALID_PARAM_;
@@ -1495,11 +1500,13 @@ static WINAPI NTSTATUS tt_CredUnmarshalTargetInfo(USHORT *buf, ULONG buf_size, v
     const uint8_t *p = (const uint8_t *)buf;
     cti_wire_hdr hdr = {};
     memcpy(&hdr, p, sizeof(hdr));
-    if (hdr.magic != CTI_MAGIC_ || hdr.cred_type_count > 64) return ST_INVALID_PARAM_;
+    if (hdr.magic != CTI_MAGIC_) return ST_INVALID_PARAM_;
 
     size_t pos = sizeof(hdr);
-    size_t ct_bytes = (size_t)hdr.cred_type_count * sizeof(DWORD);
-    if (pos + ct_bytes > buf_size) return ST_INVALID_PARAM_;
+    size_t ct_bytes = 0;
+    if (!tt::checked_mul((size_t)hdr.cred_type_count, sizeof(DWORD), &ct_bytes) ||
+        ct_bytes > (size_t)buf_size - pos)
+        return ST_INVALID_PARAM_;
     size_t ct_off_in = pos;
     pos += ct_bytes;
 
@@ -1507,21 +1514,25 @@ static WINAPI NTSTATUS tt_CredUnmarshalTargetInfo(USHORT *buf, ULONG buf_size, v
     size_t out_extra = ct_bytes;
     for (int i = 0; i < 7; i++) {
         if (hdr.str_lens[i] == UINT32_MAX) continue;
-        if (hdr.str_lens[i] > 4096) return ST_INVALID_PARAM_;
-        size_t cb = ((size_t)hdr.str_lens[i] + 1) * sizeof(WCHAR);
-        if (pos + cb > buf_size) return ST_INVALID_PARAM_;
+        size_t slen1 = 0, cb = 0;
+        if (!tt::checked_add((size_t)hdr.str_lens[i], (size_t)1, &slen1) ||
+            !tt::checked_mul(slen1, sizeof(WCHAR), &cb) ||
+            cb > (size_t)buf_size - pos)
+            return ST_INVALID_PARAM_;
         /* Wire string must be NUL-terminated */
         WCHAR term = 0;
         memcpy(&term, p + pos + (size_t)hdr.str_lens[i] * sizeof(WCHAR), sizeof(WCHAR));
         if (term != 0) return ST_INVALID_PARAM_;
         str_offs_in[i] = pos;
         pos += cb;
-        out_extra += cb;
+        if (!tt::checked_add(out_extra, cb, &out_extra)) return ST_INVALID_PARAM_;
     }
     if (ret_actual_size) *ret_actual_size = (ULONG)pos;
     if (!ret_info) return ST_OK_;
 
-    size_t total = sizeof(cred_target_info_w) + out_extra;
+    size_t total = 0;
+    if (!tt::checked_add(sizeof(cred_target_info_w), out_extra, &total) || !tt::try_alloc_probe(total))
+        return ST_NO_MEMORY_;
     uint8_t *blk = (uint8_t *)tt_local_alloc(total, true);
     if (!blk) return ST_NO_MEMORY_;
     auto *ti = (cred_target_info_w *)blk;
@@ -1654,7 +1665,7 @@ static bool validate_ex2_header(const void *auth_data, sspi_auth_id_ex2 &h)
 {
     if (!auth_data || !tt_peek_copy(&h, auth_data, sizeof(h))) return false;
     if (h.Version != SSPI_VER_2_ || h.cbHeaderLength < sizeof(sspi_auth_id_ex2) ||
-        h.cbStructureLength < h.cbHeaderLength || h.cbStructureLength > 1024u * 1024u)
+        h.cbStructureLength < h.cbHeaderLength)
         return false;
     if (!tt_mem_readable(auth_data, h.cbStructureLength)) return false;
     return validate_ex2_slice_checked(h, h.UserOffset, h.UserLength) &&
@@ -1696,6 +1707,7 @@ static WINAPI LONG tt_SspiCopyAuthIdentity(void *auth_data, void **auth_copy)
     if (tt_peek_copy(&ver, auth_data, sizeof(ver)) && ver == SSPI_VER_2_) {
         sspi_auth_id_ex2 h = {};
         if (!validate_ex2_header(auth_data, h)) return SEC_INVALID_PARAM_;
+        if (!tt::try_alloc_probe(h.cbStructureLength)) return SEC_INSUFFICIENT_MEM_;
         uint8_t *copy = (uint8_t *)tt_local_alloc(h.cbStructureLength, false);
         if (!copy) return SEC_INSUFFICIENT_MEM_;
         if (!tt_peek_copy(copy, auth_data, h.cbStructureLength)) {

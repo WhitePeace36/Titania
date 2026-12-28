@@ -32,7 +32,6 @@
 #include <string.h>
 #include <algorithm>
 #include <atomic>
-#include <list>
 #include <map>
 #include <memory>
 #include <new>
@@ -2302,8 +2301,7 @@ static pthread_mutex_t g_ldap_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<void *, std::shared_ptr<AdsLdpSession>> g_sessions;
 static std::unordered_map<void *, std::unique_ptr<AdsLdapMsg>> g_msgs;
 static std::unordered_map<void *, std::unique_ptr<AdsLdapEntryCursor>> g_entry_cursors;
-static std::list<void *> g_attr_iter_lru;
-static std::unordered_map<void *, std::pair<std::unique_ptr<AdsAttrIter>, std::list<void *>::iterator>> g_attr_iters;
+static std::unordered_map<void *, std::unique_ptr<AdsAttrIter>> g_attr_iters;
 static std::unordered_map<void *, std::unique_ptr<AdsPageSearch>> g_pages;
 static std::unordered_map<void *, std::unique_ptr<AdsSearchHandle>> g_searches;
 static std::unordered_map<std::u16string, std::u16string> g_sticky_servers;
@@ -3103,7 +3101,8 @@ static WINAPI HRESULT tt_LdapGetDn(void *hLdap, void *pEntry, WCHAR **ppszDn)
 static WINAPI HRESULT tt_LdapFirstAttribute(void *hLdap, void *pEntry, void **ppIter, WCHAR **ppszAttr)
 {
     (void)hLdap;
-    if (ppIter && tt_mem_writable(ppIter, sizeof(*ppIter))) *ppIter = nullptr;
+    bool want_iter = ppIter && tt_mem_writable(ppIter, sizeof(*ppIter));
+    if (want_iter) *ppIter = nullptr;
     if (!ppszAttr || !tt_mem_writable(ppszAttr, sizeof(*ppszAttr))) return E_POINTER_;
     *ppszAttr = nullptr;
     pthread_mutex_lock(&g_ldap_mu);
@@ -3112,21 +3111,49 @@ static WINAPI HRESULT tt_LdapFirstAttribute(void *hLdap, void *pEntry, void **pp
         pthread_mutex_unlock(&g_ldap_mu);
         return S_OK_;
     }
-    std::unique_ptr<AdsAttrIter> iter(new (std::nothrow) AdsAttrIter());
-    if (!iter) { pthread_mutex_unlock(&g_ldap_mu); return E_OUTOFMEMORY_; }
-    for (const auto &akv : e->attrs) iter->names.push_back(akv.second.first);
-    std::u16string first = iter->names[0];
-    iter->next_idx = 1;
-    void *key = iter.get();
-    if (g_attr_iters.size() >= 4096 && !g_attr_iter_lru.empty()) {
-        g_attr_iters.erase(g_attr_iter_lru.front());
-        g_attr_iter_lru.pop_front();
+    std::u16string first;
+    void *key = nullptr;
+    if (!want_iter) {
+        first = e->attrs.begin()->second.first;
+    } else {
+        std::unique_ptr<AdsAttrIter> iter(new (std::nothrow) AdsAttrIter());
+        if (!iter || !tt::try_vec_grow(iter->names, e->attrs.size())) {
+            pthread_mutex_unlock(&g_ldap_mu);
+            return E_OUTOFMEMORY_;
+        }
+        for (const auto &akv : e->attrs) iter->names.push_back(akv.second.first);
+        first = iter->names[0];
+        iter->next_idx = 1;
+        key = iter.get();
+        size_t bc = g_attr_iters.bucket_count();
+        size_t probe_bytes = 128;
+        if (!bc || (float)(g_attr_iters.size() + 1) >= (float)bc * g_attr_iters.max_load_factor()) {
+            size_t next_bc = bc ? bc * 2 + 1 : 16;
+            size_t bbytes = 0;
+            if (!tt::checked_mul(next_bc, sizeof(void *), &bbytes) ||
+                !tt::checked_add(bbytes, (size_t)128, &probe_bytes)) {
+                pthread_mutex_unlock(&g_ldap_mu);
+                return E_OUTOFMEMORY_;
+            }
+        }
+        if (!tt::try_alloc_probe(probe_bytes)) {
+            pthread_mutex_unlock(&g_ldap_mu);
+            return E_OUTOFMEMORY_;
+        }
+        g_attr_iters.emplace(key, std::move(iter));
     }
-    g_attr_iter_lru.push_back(key);
-    g_attr_iters.emplace(key, std::make_pair(std::move(iter), std::prev(g_attr_iter_lru.end())));
     pthread_mutex_unlock(&g_ldap_mu);
-    if (ppIter && tt_mem_writable(ppIter, sizeof(*ppIter))) *ppIter = key;
-    *ppszAttr = alloc_ads_u16(first);
+    WCHAR *attr_str = alloc_ads_u16(first);
+    if (!attr_str) {
+        if (key) {
+            pthread_mutex_lock(&g_ldap_mu);
+            g_attr_iters.erase(key);
+            pthread_mutex_unlock(&g_ldap_mu);
+        }
+        return E_OUTOFMEMORY_;
+    }
+    if (want_iter && tt_mem_writable(ppIter, sizeof(*ppIter))) *ppIter = key;
+    *ppszAttr = attr_str;
     return S_OK_;
 }
 
@@ -3141,15 +3168,13 @@ static WINAPI HRESULT tt_LdapNextAttribute(void *hLdap, void *pEntry, void *pIte
         pthread_mutex_unlock(&g_ldap_mu);
         return S_OK_;
     }
-    if (it->second.first->next_idx >= it->second.first->names.size()) {
-        g_attr_iter_lru.erase(it->second.second);
+    if (it->second->next_idx >= it->second->names.size()) {
         g_attr_iters.erase(it);
         pthread_mutex_unlock(&g_ldap_mu);
         return S_OK_;
     }
-    std::u16string next = it->second.first->names[it->second.first->next_idx++];
-    if (it->second.first->next_idx >= it->second.first->names.size()) {
-        g_attr_iter_lru.erase(it->second.second);
+    std::u16string next = it->second->names[it->second->next_idx++];
+    if (it->second->next_idx >= it->second->names.size()) {
         g_attr_iters.erase(it);
     }
     pthread_mutex_unlock(&g_ldap_mu);

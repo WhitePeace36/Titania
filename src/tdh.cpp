@@ -1395,14 +1395,16 @@ static WINAPI ULONG tt_TdhAggregatePayloadFilters(ULONG count, void **filters, B
                                                   tdh_event_filter_descriptor *out_desc)
 {
     (void)match_all_flags;
-    constexpr ULONG MAX_AGGREGATE_FILTERS = 4096;
-    if (!count || count > MAX_AGGREGATE_FILTERS || !filters || !out_desc) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_readable(filters, (size_t)count * sizeof(void *)) || !tt_mem_writable(out_desc, sizeof *out_desc))
+    size_t filters_bytes = 0;
+    if (!count || !filters || !out_desc || !tt::checked_mul((size_t)count, sizeof(void *), &filters_bytes))
         return ERROR_INVALID_PARAMETER;
-    std::vector<void *> fps(count);
-    memcpy(fps.data(), filters, (size_t)count * sizeof(void *));
+    if (!tt_mem_readable(filters, filters_bytes) || !tt_mem_writable(out_desc, sizeof *out_desc))
+        return ERROR_INVALID_PARAMETER;
     uint64_t sz64 = 24ull + (uint64_t)count * 16ull;
     if (sz64 > 0x7FFFFFFFu) return ERROR_INVALID_PARAMETER;
+    if (!tt::try_alloc_probe(filters_bytes)) return ERROR_OUTOFMEMORY;
+    std::vector<void *> fps(count);
+    memcpy(fps.data(), filters, filters_bytes);
     ULONG blob_sz = (ULONG)sz64;
 
     tdh_event_filter_descriptor d = {};
@@ -1420,6 +1422,10 @@ static WINAPI ULONG tt_TdhAggregatePayloadFilters(ULONG count, void **filters, B
         BYTE *blob = (BYTE *)calloc(1, blob_sz);
         if (!blob) return ERROR_OUTOFMEMORY;
         memcpy(blob + 16, &blob_sz, 4);
+        if (!tt::try_vec_grow(active_aggregates, active_aggregates.size() + 1)) {
+            free(blob);
+            return ERROR_OUTOFMEMORY;
+        }
         active_aggregates.push_back(blob);
 
         d.Ptr = (ULONGLONG)(uintptr_t)blob;

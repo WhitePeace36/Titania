@@ -3787,8 +3787,12 @@ static HRESULT ws_extract_cert_and_key(const void *certCtx, X509 **outCert, EVP_
     struct CertCtxPrefix { DWORD enc; const BYTE *der; DWORD der_len; };
     CertCtxPrefix cp{};
     if (!certCtx || !ws_take((const CertCtxPrefix *)certCtx, &cp) ||
-        !cp.der || !cp.der_len || cp.der_len > 1024u * 1024u || !probe_read(cp.der, cp.der_len))
+        !cp.der || !cp.der_len || !probe_read(cp.der, cp.der_len))
         return WS_E_SECURITY_SYSTEM_FAILURE;
+    if constexpr (sizeof(long) <= sizeof(DWORD)) {
+        if (cp.der_len > (DWORD)LONG_MAX) return WS_E_SECURITY_SYSTEM_FAILURE;
+    }
+    if (!tt::try_alloc_probe(cp.der_len)) return E_OUTOFMEMORY;
     const unsigned char *p = cp.der;
     X509 *x = d2i_X509(nullptr, &p, (long)cp.der_len);
     if (!x) return WS_E_SECURITY_SYSTEM_FAILURE;

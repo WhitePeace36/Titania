@@ -386,19 +386,24 @@ static void append_multi_counters(std::vector<BYTE> &out, const std::vector<Perf
     pad_to_8(out);
 }
 
-static std::u16string extract_ident_name(const BYTE *entry_ptr, ULONG entry_size)
+static bool extract_ident_name(const BYTE *entry_ptr, ULONG entry_size, std::u16string &out)
 {
-    if (entry_size <= sizeof(PerfCounterIdentifier)) return {};
+    out.clear();
+    if (entry_size <= sizeof(PerfCounterIdentifier)) return true;
     size_t max_w = (entry_size - sizeof(PerfCounterIdentifier)) / sizeof(WCHAR);
     const BYTE *p = entry_ptr + sizeof(PerfCounterIdentifier);
-    std::u16string out;
-    for (size_t i = 0; i < max_w; i++) {
+    size_t len = 0;
+    while (len < max_w) {
         char16_t ch = 0;
-        memcpy(&ch, p + i * sizeof(WCHAR), sizeof ch);
+        memcpy(&ch, p + len * sizeof(WCHAR), sizeof ch);
         if (!ch) break;
-        out.push_back(ch);
+        len++;
     }
-    return out;
+    if (!len) return true;
+    if (!tt::try_str_reserve(out, len)) return false;
+    out.resize(len);
+    memcpy(&out[0], p, len * sizeof(WCHAR));
+    return true;
 }
 
 static bool validate_ident_buffer(const BYTE *buf, DWORD cb)
@@ -661,10 +666,11 @@ static WINAPI ULONG tt_PerfCloseQueryHandle(HANDLE hQuery)
 
 static WINAPI ULONG tt_PerfAddCounters(HANDLE hQuery, PerfCounterIdentifier *pCounters, DWORD cbCounters)
 {
-    if (!pCounters || cbCounters < sizeof(PerfCounterIdentifier) || cbCounters > 16u * 1024u * 1024u)
+    if (!pCounters || cbCounters < sizeof(PerfCounterIdentifier))
         return ERR_INVALID_PARAMETER;
     if (!tt_mem_readable(pCounters, cbCounters) || !tt_mem_writable(pCounters, cbCounters))
         return ERR_INVALID_PARAMETER;
+    if (!tt::try_alloc_probe(cbCounters)) return ERR_OUTOFMEMORY;
     std::vector<BYTE> local(cbCounters);
     memcpy(local.data(), pCounters, cbCounters);
     if (!validate_ident_buffer(local.data(), cbCounters)) return ERR_INVALID_PARAMETER;
@@ -680,7 +686,8 @@ static WINAPI ULONG tt_PerfAddCounters(HANDLE hQuery, PerfCounterIdentifier *pCo
             PerfCounterIdentifier id;
             memcpy(&id, base + off, sizeof id);
             ULONG entry_sz = id.Size;
-            std::u16string iname = extract_ident_name(base + off, entry_sz);
+            std::u16string iname;
+            if (!extract_ident_name(base + off, entry_sz, iname)) return ERR_OUTOFMEMORY;
 
             Counterset *cs = find_any_set_locked(id.CounterSetGuid);
             if (!cs) {
@@ -730,6 +737,7 @@ static WINAPI ULONG tt_PerfAddCounters(HANDLE hQuery, PerfCounterIdentifier *pCo
             item.instance_id = id.InstanceId;
             item.instance_name = std::move(iname);
             item.index = (ULONG)q->items.size();
+            if (!tt::try_vec_grow(q->items, q->items.size() + 1)) return ERR_OUTOFMEMORY;
             q->items.push_back(std::move(item));
 
             id.Status = ERROR_SUCCESS;
@@ -744,10 +752,11 @@ static WINAPI ULONG tt_PerfAddCounters(HANDLE hQuery, PerfCounterIdentifier *pCo
 
 static WINAPI ULONG tt_PerfDeleteCounters(HANDLE hQuery, PerfCounterIdentifier *pCounters, DWORD cbCounters)
 {
-    if (!pCounters || cbCounters < sizeof(PerfCounterIdentifier) || cbCounters > 16u * 1024u * 1024u)
+    if (!pCounters || cbCounters < sizeof(PerfCounterIdentifier))
         return ERR_INVALID_PARAMETER;
     if (!tt_mem_readable(pCounters, cbCounters) || !tt_mem_writable(pCounters, cbCounters))
         return ERR_INVALID_PARAMETER;
+    if (!tt::try_alloc_probe(cbCounters)) return ERR_OUTOFMEMORY;
     std::vector<BYTE> local(cbCounters);
     memcpy(local.data(), pCounters, cbCounters);
     if (!validate_ident_buffer(local.data(), cbCounters)) return ERR_INVALID_PARAMETER;
@@ -763,7 +772,8 @@ static WINAPI ULONG tt_PerfDeleteCounters(HANDLE hQuery, PerfCounterIdentifier *
             PerfCounterIdentifier id;
             memcpy(&id, base + off, sizeof id);
             ULONG entry_sz = id.Size;
-            std::u16string iname = extract_ident_name(base + off, entry_sz);
+            std::u16string iname;
+            if (!extract_ident_name(base + off, entry_sz, iname)) return ERR_OUTOFMEMORY;
 
             bool erased = false;
             for (auto it = q->items.begin(); it != q->items.end(); ++it) {
