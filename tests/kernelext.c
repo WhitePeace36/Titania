@@ -5508,7 +5508,7 @@ static void test_gap_pss(void)
         PSS_VA_CLONE_INFORMATION vc = { 0 };
         CHECK(pQuery(snap, PSS_QUERY_VA_CLONE_INFORMATION, &vc, sizeof vc) == ERROR_SUCCESS && vc.VaCloneHandle != NULL);
         PSS_AUXILIARY_PAGES_INFORMATION aux = { 99 };
-        CHECK(pQuery(snap, PSS_QUERY_AUXILIARY_PAGES_INFORMATION, &aux, sizeof aux) == ERROR_SUCCESS && aux.AuxPagesCaptured == 0);
+        CHECK(pQuery(snap, PSS_QUERY_AUXILIARY_PAGES_INFORMATION, &aux, sizeof aux) == ERROR_NOT_FOUND);
         PSS_VA_SPACE_INFORMATION vsi = { 0 };
         CHECK(pQuery(snap, PSS_QUERY_VA_SPACE_INFORMATION, &vsi, sizeof vsi) == ERROR_SUCCESS && vsi.RegionCount > 0);
         PSS_HANDLE_INFORMATION hi = { 0 };

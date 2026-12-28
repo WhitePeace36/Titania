@@ -854,7 +854,7 @@ static void test_h13t26_alpc_reregister(void)
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     typedef NTSTATUS_ (WINAPI *reg_t)(HANDLE, void *, ULONG, ULONG, ULONG);
     typedef NTSTATUS_ (WINAPI *unreg_t)(HANDLE);
-    typedef BOOLEAN   (WINAPI *getlast_t)(void *, ULONG *, ULONG *);
+    typedef ULONG     (WINAPI *getlast_t)(void *, ULONG *, ULONG *);
 
     reg_t     pReg   = (reg_t)(void *)GetProcAddress(nt, "AlpcRegisterCompletionList");
     unreg_t   pUnreg = (unreg_t)(void *)GetProcAddress(nt, "AlpcUnregisterCompletionList");
@@ -864,24 +864,29 @@ static void test_h13t26_alpc_reregister(void)
 
     BYTE buf1[256] = {0}, buf2[256] = {0};
     HANDLE port = (HANDLE)(uintptr_t)0x51440u;
-    ULONG lm = 0, lc = 0;
+    HANDLE probe_port = (HANDLE)(uintptr_t)0x51444u;
+    ULONG lm = 0xAAu, lc = 0xBBu;
 
     CHECK(pReg(port, buf1, sizeof(buf1), 1, 0) == 0, "AlpcRegisterCompletionList #1");
-    CHECK(pLast(buf1, &lm, &lc) == TRUE, "buf1 registered before re-register");
+    CHECK(pLast(buf1, &lm, &lc) == 0 && lm == 0 && lc == 0, "buf1 initial last message counter == 0");
 
     /* Win11 26100 (S149-OPEN-2): re-registering an already-registered port fails with STATUS_CONFLICTING_ADDRESSES (0xC0000018) */
     CHECK(pReg(port, buf2, sizeof(buf2), 1, 0) == (NTSTATUS_)0xC0000018u, "AlpcRegisterCompletionList #2 dup -> C0000018");
-    CHECK(pLast(buf1, &lm, &lc) == TRUE, "buf1 still registered after failed dup");
-    CHECK(pLast(buf2, &lm, &lc) == FALSE, "buf2 not registered after failed dup");
+    /* Verify buf1 is still registered and buf2 was NOT leaked into the buffer table */
+    CHECK(pReg(probe_port, buf1, sizeof(buf1), 1, 0) == (NTSTATUS_)0xC0000018u, "buf1 still registered after failed dup");
+    CHECK(pReg(probe_port, buf2, sizeof(buf2), 1, 0) == 0, "buf2 not leaked after failed dup");
+    CHECK(pUnreg(probe_port) == 0, "unregister probe_port for buf2");
 
     CHECK(pUnreg(port) == 0, "AlpcUnregisterCompletionList #1");
-    CHECK(pLast(buf1, &lm, &lc) == FALSE, "buf1 removed after unregister");
+    CHECK(pReg(probe_port, buf1, sizeof(buf1), 1, 0) == 0, "buf1 removed after unregister");
+    CHECK(pUnreg(probe_port) == 0, "unregister probe_port for buf1");
 
     /* After unregister, registering buf2 succeeds cleanly and unregister removes it */
     CHECK(pReg(port, buf2, sizeof(buf2), 1, 0) == 0, "AlpcRegisterCompletionList #2 after unreg");
-    CHECK(pLast(buf2, &lm, &lc) == TRUE, "new buf2 registered after unreg");
+    CHECK(pReg(probe_port, buf2, sizeof(buf2), 1, 0) == (NTSTATUS_)0xC0000018u, "new buf2 registered after unreg");
     CHECK(pUnreg(port) == 0, "AlpcUnregisterCompletionList #2");
-    CHECK(pLast(buf2, &lm, &lc) == FALSE, "buf2 removed after unregister #2");
+    CHECK(pReg(probe_port, buf2, sizeof(buf2), 1, 0) == 0, "buf2 removed after unregister #2");
+    CHECK(pUnreg(probe_port) == 0, "unregister probe_port cleanup");
 }
 
 /* ============================================================================

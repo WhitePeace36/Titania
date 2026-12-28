@@ -1285,15 +1285,15 @@ bool tt_alpc_cl_enqueue(void *chan, const void *hdr, size_t hdr_sz, const BYTE *
     return true;
 }
 
-static WINAPI SIZE_T tt_AlpcMaxAllowedMessageLength(void) { return 0xFFEFu; }
+static WINAPI SIZE_T tt_AlpcMaxAllowedMessageLength(void) { return 0xFFFFu; }
 
 static WINAPI NTSTATUS tt_AlpcRegisterCompletionList(HANDLE port, void *buf, ULONG size,
                                                      ULONG concurrency, ULONG attr_flags)
 {
     NTSTATUS pst = 0;
-    if (!port) return ST_INVALID_HANDLE_;
     if (!buf || size < 64u) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(buf, size, &pst)) return pst;
+    if (!port) return ST_INVALID_HANDLE_;
     return tt_alpc_cl_register_port(port, buf, size, concurrency, attr_flags);
 }
 
@@ -1365,27 +1365,27 @@ static WINAPI NTSTATUS tt_AlpcUnregisterCompletionListWorkerThread(void *cl_buf)
     return ST_SUCCESS;
 }
 
-static WINAPI BOOLEAN tt_AlpcGetCompletionListLastMessageInformation(void *cl_buf, ULONG *last_msg, ULONG *last_cb)
+static WINAPI ULONG tt_AlpcGetCompletionListLastMessageInformation(void *cl_buf, ULONG *last_msg, ULONG *last_cb)
 {
     NTSTATUS pst = 0;
-    if (last_msg && !tt_probe_write_range(last_msg, sizeof *last_msg, &pst)) return FALSE;
-    if (last_cb && !tt_probe_write_range(last_cb, sizeof *last_cb, &pst)) return FALSE;
+    if (last_msg && !tt_probe_write_range(last_msg, sizeof *last_msg, &pst)) return 0u;
+    if (last_cb && !tt_probe_write_range(last_cb, sizeof *last_cb, &pst)) return 0u;
     if (last_msg) *last_msg = 0;
     if (last_cb) *last_cb = 0;
-    if (!cl_buf) return FALSE;
+    if (!cl_buf) return 0u;
     AlpcClRef cl;
     pthread_mutex_lock(&g_alpc_cl_mu);
     auto it = g_alpc_cl_by_buf.find((uintptr_t)cl_buf);
     if (it != g_alpc_cl_by_buf.end()) cl = it->second;
     pthread_mutex_unlock(&g_alpc_cl_mu);
-    if (!cl) return FALSE;
+    if (!cl) return 0u;
     pthread_mutex_lock(&cl->mu);
     ULONG lm = cl->last_msg_id;
     ULONG lc = cl->last_cb_id;
     pthread_mutex_unlock(&cl->mu);
     if (last_msg) *last_msg = lm;
     if (last_cb) *last_cb = lc;
-    return TRUE;
+    return lm; /* Win11 26100: returns monotonically incrementing ULONG message counter */
 }
 
 static WINAPI ULONG tt_AlpcGetOutstandingCompletionListMessageCount(void *cl_buf)
@@ -1645,7 +1645,7 @@ static WINAPI void tt_TpSetPoolWorkerThreadIdleTimeout(void *pool, ULONG64 timeo
 extern ULONG tt_tp_timer_outstanding_callbacks(void *timer);
 static WINAPI ULONG tt_TpTimerOutstandingCallbackCount(void *timer)
 {
-    return timer ? tt_tp_timer_outstanding_callbacks(timer) : 0u;
+    return tt_tp_timer_outstanding_callbacks(timer);
 }
 static WINAPI void tt_TpTrimPools(void) {}
 static WINAPI NTSTATUS tt_TpWorkOnBehalfSetTicket(void *inst, const ULONG64 *ticket)

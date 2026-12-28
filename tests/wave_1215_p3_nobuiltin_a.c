@@ -129,9 +129,9 @@ static void test_wdscore(void)
     BOOL (WINAPI *pSetupLogDestroy)(void) = (BOOL (WINAPI *)(void))must_proc(m, "wdscore", "WdsSetupLogDestroy");
     void *(WINAPI *pGetSetupLog)(void) = (void *(WINAPI *)(void))must_proc(m, "wdscore", "WdsGetSetupLog");
     HRESULT (WINAPI *pLogCreate)(const WCHAR *, DWORD, void **) = (HRESULT (WINAPI *)(const WCHAR *, DWORD, void **))must_proc(m, "wdscore", "WdsLogCreate");
-    HRESULT (WINAPI *pLogDestroy)(void *) = (HRESULT (WINAPI *)(void *))must_proc(m, "wdscore", "WdsLogDestroy");
-    HRESULT (WINAPI *pRegProv)(const GUID *, void *) = (HRESULT (WINAPI *)(const GUID *, void *))must_proc(m, "wdscore", "WdsLogRegisterProvider");
-    HRESULT (WINAPI *pUnregProv)(const GUID *) = (HRESULT (WINAPI *)(const GUID *))must_proc(m, "wdscore", "WdsLogUnRegisterProvider");
+    void (WINAPI *pLogDestroy)(void *) = (void (WINAPI *)(void *))must_proc(m, "wdscore", "WdsLogDestroy");
+    BOOL (WINAPI *pRegProv)(const GUID *, void *) = (BOOL (WINAPI *)(const GUID *, void *))must_proc(m, "wdscore", "WdsLogRegisterProvider");
+    BOOL (WINAPI *pUnregProv)(const GUID *) = (BOOL (WINAPI *)(const GUID *))must_proc(m, "wdscore", "WdsLogUnRegisterProvider");
     void *(WINAPI *pCurrentIP)(void) = (void *(WINAPI *)(void))must_proc(m, "wdscore", "CurrentIP");
     void *(WINAPI *pMsgVA)(DWORD, const char *, va_list) = (void *(WINAPI *)(DWORD, const char *, va_list))must_proc(m, "wdscore", "ConstructPartialMsgVA");
     void *(WINAPI *pMsgVW)(DWORD, const WCHAR *, va_list) = (void *(WINAPI *)(DWORD, const WCHAR *, va_list))must_proc(m, "wdscore", "ConstructPartialMsgVW");
@@ -162,16 +162,16 @@ static void test_wdscore(void)
     CHECK(pSetLogA(pm1, 0, "mod", "fn", 10, "f.c", pCurrentIP()) == TRUE, "WdsSetLogMessageA");
     CHECK(pSetLogW(pm2, 0, L"mod", L"fn", 20, L"f.c", pCurrentIP()) == TRUE, "WdsSetLogMessageW");
 
-    /* Standalone log & providers */
+    /* Standalone log & providers (Win11 26100: WdsLogDestroy is void; Register/UnRegisterProvider return BOOL) */
     void *hlog = (void *)(uintptr_t)0xdead;
     CHECK(pLogCreate(L"C:\\test.log", 0, &hlog) == S_OK && hlog != NULL, "WdsLogCreate");
-    CHECK(pLogDestroy(hlog) == S_OK, "WdsLogDestroy -> S_OK (Win11 26100 S145-OPEN-2)");
-    CHECK(pLogDestroy(hlog) == S_OK, "WdsLogDestroy second call -> S_OK (S145-OPEN-2)");
+    pLogDestroy(hlog);
+    pLogDestroy(hlog);
 
     GUID prov = { 0x12345678, 0x1234, 0x5678, {1,2,3,4,5,6,7,8} };
-    CHECK(pRegProv(&prov, (void *)(uintptr_t)0x1111) == S_OK, "WdsLogRegisterProvider");
-    CHECK(pUnregProv(&prov) == S_OK, "WdsLogUnRegisterProvider");
-    CHECK(pUnregProv(&prov) != S_OK, "WdsLogUnRegisterProvider twice fails");
+    CHECK(pRegProv(&prov, (void *)(uintptr_t)0x1111) == TRUE, "WdsLogRegisterProvider");
+    CHECK(pUnregProv(&prov) == TRUE, "WdsLogUnRegisterProvider");
+    CHECK(pUnregProv(&prov) == FALSE, "WdsLogUnRegisterProvider twice fails");
 
     /* Tasks */
     BOOL (WINAPI *pStartMaj)(const WCHAR *) = (BOOL (WINAPI *)(const WCHAR *))must_proc(m, "wdscore", "StartMajorTask");

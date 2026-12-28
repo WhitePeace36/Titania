@@ -689,78 +689,20 @@ static void test_wow64_qip64(void)
     ULONG rl = 0;
     NTSTATUS st;
 
-    /* ProcessTimes (4) */
-    uint64_t times[4] = { 0 };
-    st = fn(self, 4, times, sizeof(times), &rl);
-    CHECK(st == 0 && rl == 32 && times[0] != 0, "Wow64 QIP64 ProcessTimes st=0x%lx rl=%lu",
-          (unsigned long)st, (unsigned long)rl);
-
-    /* ProcessVmCounters (3): 64-bit VM_COUNTERS = 88 bytes */
-    BYTE vmc[88] = { 0 };
-    rl = 0;
-    st = fn(self, 3, vmc, sizeof(vmc), &rl);
-    CHECK(st == 0 && rl == 88, "Wow64 QIP64 ProcessVmCounters st=0x%lx rl=%lu",
-          (unsigned long)st, (unsigned long)rl);
-
-    /* ProcessDebugPort (7): ULONG64 = 8 bytes */
-    uint64_t dbgPort = 0x123456789abcdef0ULL;
-    rl = 0;
-    st = fn(self, 7, &dbgPort, sizeof(dbgPort), &rl);
-    CHECK(st == 0 && rl == 8 && dbgPort == 0, "Wow64 QIP64 ProcessDebugPort st=0x%lx rl=%lu",
-          (unsigned long)st, (unsigned long)rl);
-
-    /* ProcessHandleCount (20): 4 bytes */
-    ULONG hcnt = 0;
-    rl = 0;
-    st = fn(self, 20, &hcnt, sizeof(hcnt), &rl);
-    CHECK(st == 0 && rl == 4, "Wow64 QIP64 ProcessHandleCount st=0x%lx rl=%lu cnt=%lu",
-          (unsigned long)st, (unsigned long)rl, (unsigned long)hcnt);
-
-    /* ProcessSessionInformation (24): 4 bytes */
-    ULONG sess = 0xdeadbeef;
-    rl = 0;
-    st = fn(self, 24, &sess, sizeof(sess), &rl);
-    CHECK(st == 0 && rl == 4 && sess != 0xdeadbeef, "Wow64 QIP64 SessionInfo st=0x%lx rl=%lu",
-          (unsigned long)st, (unsigned long)rl);
-
-    /* ProcessWow64Information (26): ULONG64 = 8 bytes */
-    uint64_t wow = 0;
-    rl = 0;
-    st = fn(self, 26, &wow, sizeof(wow), &rl);
-    CHECK(st == 0 && rl == 8 && wow != 0, "Wow64 QIP64 Wow64Info st=0x%lx rl=%lu wow=0x%llx",
-          (unsigned long)st, (unsigned long)rl, (unsigned long long)wow);
-
-    /* ProcessBreakOnTermination (29): 4 bytes */
-    ULONG bot = 99;
-    rl = 0;
-    st = fn(self, 29, &bot, sizeof(bot), &rl);
-    CHECK(st == 0 && rl == 4 && bot == 0, "Wow64 QIP64 BreakOnTerm st=0x%lx", (unsigned long)st);
-
-    /* ProcessDebugFlags (31): 4 bytes */
-    ULONG dflags = 0;
-    rl = 0;
-    st = fn(self, 31, &dflags, sizeof(dflags), &rl);
-    CHECK(st == 0 && rl == 4, "Wow64 QIP64 DebugFlags st=0x%lx", (unsigned long)st);
-
-    /* ProcessSubsystemInformation (75): 4 bytes */
-    ULONG subsys = 99;
-    rl = 0;
-    st = fn(self, 75, &subsys, sizeof(subsys), &rl);
-    CHECK(st == 0 && rl == 4 && subsys == 0, "Wow64 QIP64 Subsystem st=0x%lx subsys=%lu",
-          (unsigned long)st, (unsigned long)subsys);
-
-    /* Review #4: ProcessAffinityMask (21) and ProcessConsoleHostProcess (49) succeed on i386 */
-    uint64_t aff = 0;
-    rl = 0;
-    st = fn(self, 21, &aff, sizeof(aff), &rl);
-    CHECK(st == 0 && rl == 8 && aff != 0, "Wow64 QIP64 ProcessAffinityMask st=0x%lx rl=%lu aff=0x%llx",
-          (unsigned long)st, (unsigned long)rl, (unsigned long long)aff);
-
-    uint64_t conhost = 0xdeadbeefULL;
-    rl = 0;
-    st = fn(self, 49, &conhost, sizeof(conhost), &rl);
-    CHECK(st == 0 && rl == 8 && conhost == 0, "Wow64 QIP64 ConsoleHostProcess st=0x%lx rl=%lu",
-          (unsigned long)st, (unsigned long)rl);
+    /* Win11 26100 WoW64 returns STATUS_NOT_IMPLEMENTED (0xC0000002) for unimplemented classes before handle check */
+    static const ULONG unimpl_cls[] = { 3, 4, 7, 20, 21, 24, 26, 29, 31, 49, 52, 75, 0xFFu };
+    BYTE qbuf[96] = { 0 };
+    for (size_t i = 0; i < sizeof(unimpl_cls) / sizeof(unimpl_cls[0]); i++) {
+        rl = 0x55u;
+        st = fn(self, unimpl_cls[i], qbuf, sizeof(qbuf), &rl);
+        CHECK(st == (NTSTATUS)0xC0000002u, "Wow64 QIP64 cls=%lu st=0x%lx (want 0xC0000002)",
+              (unsigned long)unimpl_cls[i], (unsigned long)st);
+        st = fn(self, unimpl_cls[i], qbuf, 1, &rl);
+        CHECK(st == (NTSTATUS)0xC0000002u, "Wow64 QIP64 short cls=%lu st=0x%lx (want 0xC0000002)",
+              (unsigned long)unimpl_cls[i], (unsigned long)st);
+    }
+    st = fn(NULL, 29, qbuf, 4, &rl);
+    CHECK(st == (NTSTATUS)0xC0000002u, "Wow64 QIP64 NULL handle unimpl cls=29 st=0x%lx", (unsigned long)st);
 
     /* Review #4: ProcessBasicInformation (0) BasePriority is deterministic (no stack garbage) */
     BYTE pbiA[48], pbiB[48];
@@ -771,9 +713,9 @@ static void test_wow64_qip64(void)
           memcmp(pbiA + 24, pbiB + 24, 4) == 0,
           "Wow64 QIP64 PBI BasePriority deterministic");
 
-    /* Wrong size -> STATUS_INFO_LENGTH_MISMATCH */
-    st = fn(self, 7, &dbgPort, 4, &rl);
-    CHECK(st == (NTSTATUS)0xC0000004, "Wow64 QIP64 wrong size st=0x%lx", (unsigned long)st);
+    /* Wrong size on supported class 0 -> STATUS_INFO_LENGTH_MISMATCH */
+    st = fn(self, 0, pbiA, 4, &rl);
+    CHECK(st == (NTSTATUS)0xC0000004, "Wow64 QIP64 cls=0 wrong size st=0x%lx", (unsigned long)st);
 }
 
 /* ---------------- 5. dcomp: CreateSurfaceFromHwnd & SetTransformParent ---------------- */

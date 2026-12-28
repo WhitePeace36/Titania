@@ -199,7 +199,7 @@ static void test_wdscore_parity(void)
     LOAD(void *, WdsUnpackCollection, (const void *));
     LOAD(void *, WdsCreateBlackboard, (const WCHAR *, DWORD, DWORD));
     LOAD(HRESULT, WdsLogCreate, (const WCHAR *, DWORD, void **));
-    LOAD(HRESULT, WdsLogDestroy, (void *));
+    LOAD(void, WdsLogDestroy, (void *));
     LOAD(void *, ConstructPartialMsgVA, (DWORD, const char *, va_list));
     LOAD(void *, WdsSeqAlloc, (SIZE_T, DWORD));
     LOAD(BOOL,  WdsSeqFree, (void *));
@@ -245,11 +245,11 @@ static void test_wdscore_parity(void)
     CHECK(p_WdsFreeCollection(col) == TRUE && p_WdsFreeCollection(NULL) == FALSE, "WdsFreeCollection");
     EXPECT_AV(p_WdsUnpackCollection(NULL), "WdsUnpackCollection(NULL)");
 
-    /* Blackboard(NULL,0,0) -> NULL; WdsLogCreate(NULL,0,NULL) -> S_OK; WdsLogDestroy -> S_OK (S145-OPEN-2) */
+    /* Blackboard(NULL,0,0) -> NULL; WdsLogCreate(NULL,0,NULL) -> S_OK; WdsLogDestroy is void (Win11 26100) */
     CHECK(p_WdsCreateBlackboard(NULL, 0, 0) == NULL, "WdsCreateBlackboard(NULL,0,0)->NULL");
     void *hlog = NULL;
     CHECK(p_WdsLogCreate(L"C:\\t.log", 0, &hlog) == S_OK, "WdsLogCreate");
-    CHECK(p_WdsLogDestroy(hlog) == S_OK, "WdsLogDestroy->S_OK (S145-OPEN-2)");
+    p_WdsLogDestroy(hlog);
     CHECK(p_WdsLogCreate(NULL, 0, NULL) == S_OK, "WdsLogCreate(NULL,0,NULL)->S_OK");
 
     /* SeqAlloc(_,0)->NULL, SeqFree(NULL)->FALSE, ExecutionGroup uninit->FALSE */

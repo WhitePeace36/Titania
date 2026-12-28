@@ -2153,9 +2153,15 @@ static WINAPI BOOL tt_IsThreadpoolTimerSet(tp_timer *t)
 }
 ULONG tt_tp_timer_outstanding_callbacks(void *t)
 {
-    if (!t) return 0;
+    if (!t) {
+        raise_invalid_parameter();
+        return (ULONG)0xC000000Du;
+    }
     item_owner *o = tp_pin_owner(t, TP_KIND_TIMER);
-    if (!o) return 0;
+    if (!o) {
+        raise_invalid_parameter();
+        return (ULONG)0xC000000Du;
+    }
     uint64_t s = __atomic_load_n(&o->state, __ATOMIC_ACQUIRE);
     ULONG cnt = (ULONG)(st_queued(s) + st_running(s));
     owner_unref(o);

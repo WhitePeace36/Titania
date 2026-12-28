@@ -24,9 +24,22 @@
 #include <string.h>
 #include <limits.h>
 #include <math.h>
-#ifdef _WIN64
 #include <setjmp.h>
-#endif
+
+static volatile LONG g_veh_armed = 0;
+static volatile DWORD g_veh_code = 0;
+static DWORD g_veh_tid = 0;
+static jmp_buf g_veh_jb;
+
+static LONG CALLBACK p2w3_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_veh_armed || GetCurrentThreadId() != g_veh_tid) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD c = ep->ExceptionRecord->ExceptionCode;
+    if (c != 0xC000000Du) return EXCEPTION_CONTINUE_SEARCH;
+    g_veh_armed = 0;
+    g_veh_code = c;
+    longjmp(g_veh_jb, 1);
+}
 
 static int g_pass = 0, g_fail = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -133,7 +146,7 @@ typedef ULONG     (WINAPI *pAlpcGetOutstanding_t)(void *);
 typedef void *    (WINAPI *pAlpcGetMsg_t)(void *, void **);
 typedef void *    (WINAPI *pAlpcGetMsgAttrs_t)(void *, void *);
 typedef void      (WINAPI *pAlpcFreeMsg_t)(void *, void *);
-typedef BOOLEAN   (WINAPI *pAlpcGetLast_t)(void *, ULONG *, ULONG *);
+typedef ULONG     (WINAPI *pAlpcGetLast_t)(void *, ULONG *, ULONG *);
 typedef NTSTATUS_ (WINAPI *pTpSendAlpc_t)(void *, HANDLE, ULONG, void *);
 typedef ULONG     (WINAPI *pTpTimerOut_t)(void *);
 
@@ -273,8 +286,10 @@ static void test_alpc_and_tp(void)
         CHECK(attrs1 != NULL && pGetAttrs(cl_buf, gm1) == attrs1, "msg #1 attributes pointer matches");
     }
     ULONG lm = 0, lc = 0;
-    CHECK(pGetLast(cl_buf, &lm, &lc) == TRUE && lm != 0 && lc >= 1,
-          "AlpcGetCompletionListLastMessageInformation lm=%lu lc=%lu", (unsigned long)lm, (unsigned long)lc);
+    ULONG gl = pGetLast(cl_buf, &lm, &lc);
+    CHECK(gl == lm && lm != 0 && lc >= 1,
+          "AlpcGetCompletionListLastMessageInformation gl=%lu lm=%lu lc=%lu",
+          (unsigned long)gl, (unsigned long)lm, (unsigned long)lc);
 
     PORT_MSG_ *gm2 = (PORT_MSG_ *)pGetMsg(cl_buf, &attrs2);
     CHECK(gm2 != NULL && gm2 != gm1, "get msg #2 distinct from msg #1");
@@ -314,8 +329,20 @@ static void test_alpc_and_tp(void)
     if (srv_comm) CloseHandle(srv_comm);
     CloseHandle(listen_port);
 
-    /* TpTimerOutstandingCallbackCount */
-    CHECK(pTpTimerOut(NULL) == 0, "TpTimerOutstandingCallbackCount(NULL) == 0");
+    /* TpTimerOutstandingCallbackCount(NULL) raises STATUS_INVALID_PARAMETER (0xC000000D) on Win11 26100 */
+    {
+        g_veh_tid = GetCurrentThreadId();
+        g_veh_code = 0;
+        PVOID vh = AddVectoredExceptionHandler(1, p2w3_veh);
+        if (setjmp(g_veh_jb) == 0) {
+            g_veh_armed = 1;
+            (void)pTpTimerOut(NULL);
+            g_veh_armed = 0;
+        }
+        if (vh) RemoveVectoredExceptionHandler(vh);
+        CHECK(g_veh_code == 0xC000000Du,
+              "TpTimerOutstandingCallbackCount(NULL) raises 0xC000000D (got 0x%08lx)", (unsigned long)g_veh_code);
+    }
     PTP_TIMER tmr = CreateThreadpoolTimer(dummy_timer_cb, NULL, NULL);
     CHECK(tmr != NULL, "CreateThreadpoolTimer");
     if (tmr) {

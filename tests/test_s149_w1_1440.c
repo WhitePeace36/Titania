@@ -17,6 +17,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
+
+static volatile LONG g_s149_veh_armed = 0;
+static volatile DWORD g_s149_veh_code = 0;
+static DWORD g_s149_veh_tid = 0;
+static jmp_buf g_s149_veh_jb;
+
+static LONG CALLBACK s149_veh(EXCEPTION_POINTERS *ep)
+{
+    if (!g_s149_veh_armed || GetCurrentThreadId() != g_s149_veh_tid) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD c = ep->ExceptionRecord->ExceptionCode;
+    if (c != 0xC000000Du) return EXCEPTION_CONTINUE_SEARCH;
+    g_s149_veh_armed = 0;
+    g_s149_veh_code = c;
+    longjmp(g_s149_veh_jb, 1);
+}
 
 static int g_pass = 0, g_fail = 0;
 
@@ -311,7 +327,17 @@ static void test_alpc_and_tp_timer(void)
     }
 
     if (fTTO) {
-        CHECK(fTTO(NULL) == 0, "TpTimerOutstandingCallbackCount(NULL) safe 0");
+        g_s149_veh_tid = GetCurrentThreadId();
+        g_s149_veh_code = 0;
+        PVOID vh = AddVectoredExceptionHandler(1, s149_veh);
+        if (setjmp(g_s149_veh_jb) == 0) {
+            g_s149_veh_armed = 1;
+            (void)fTTO(NULL);
+            g_s149_veh_armed = 0;
+        }
+        if (vh) RemoveVectoredExceptionHandler(vh);
+        CHECK(g_s149_veh_code == 0xC000000Du,
+              "TpTimerOutstandingCallbackCount(NULL) raises 0xC000000D (got 0x%08lx)", (unsigned long)g_s149_veh_code);
         GateTimerCtx gctx;
         gctx.entered = CreateEventW(NULL, TRUE, FALSE, NULL);
         gctx.release = CreateEventW(NULL, TRUE, FALSE, NULL);

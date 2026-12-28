@@ -1157,13 +1157,16 @@ static void test_nobuiltin_a(const WCHAR *tdir)
     CHECK(hwds != NULL, "LoadLibraryW(wdscore.dll)");
     if (hwds) {
         typedef HRESULT (WINAPI *pCr)(const WCHAR *, DWORD, void **);
-        typedef HRESULT (WINAPI *pDs)(void *);
+        typedef void (WINAPI *pDs)(void *);
         pCr fCr = (pCr)(void *)GetProcAddress(hwds, "WdsLogCreate");
         pDs fDs = (pDs)(void *)GetProcAddress(hwds, "WdsLogDestroy");
         void *hl = NULL;
         CHECK(fCr && fCr(L"C:\\test1440.log", 0, &hl) == S_OK && hl != NULL, "WdsLogCreate");
-        CHECK(fDs && fDs(hl) == S_OK, "WdsLogDestroy(hlog) -> S_OK (S145-OPEN-2)");
-        CHECK(fDs && fDs(NULL) == S_OK, "WdsLogDestroy(NULL) -> S_OK (S145-OPEN-2)");
+        CHECK(fDs != NULL, "WdsLogDestroy export");
+        if (fDs) {
+            fDs(hl);
+            fDs(NULL);
+        }
         FreeLibrary(hwds);
     }
 }

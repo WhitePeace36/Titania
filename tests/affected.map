@@ -18811,3 +18811,13 @@ src/rpcrt4_ext.cpp                   ^test_fuzz_f13_1440\b
 src/metafile.cpp                     ^test_fuzz_f13_1440\b
 src/gdiplus_metafile.cpp             ^test_fuzz_f13_1440\b
 tests/test_fuzz_f13_1440.c           ^test_fuzz_f13_1440\b
+
+# test_fuzz_f15_1440: Wave F15 Win11 26100 parity & P0 ABI (wdscore, ALPC CL/validation, TpTimer, PSS, WoW64 QIP64, PowrProf)
+src/p3_nobuiltin_a.cpp               ^test_fuzz_f15_1440\b
+src/ntdll_trace_ext.cpp              ^test_fuzz_f15_1440\b
+src/threadpool.cpp                   ^test_fuzz_f15_1440\b
+src/ntdll_alpc_ext.cpp               ^test_fuzz_f15_1440\b
+src/ntdll_syscalls_ext.cpp           ^test_fuzz_f15_1440\b
+src/kernel32_ext.cpp                 ^test_fuzz_f15_1440\b
+src/powrprof.cpp                     ^test_fuzz_f15_1440\b
+tests/test_fuzz_f15_1440.c           ^test_fuzz_f15_1440\b

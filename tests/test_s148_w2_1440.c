@@ -66,7 +66,7 @@ static void test_open5_pss(void)
         r = pQry(snap, 2 /* PSS_QUERY_AUXILIARY_PAGES_INFORMATION */, buf, 8);
         CHECK(r == ERROR_BAD_LENGTH, "PssQuery(class=2, oversized 8B) r=%lu", (unsigned long)r);
         r = pQry(snap, 2, buf, 4);
-        CHECK(r == ERROR_SUCCESS, "PssQuery(class=2, exact 4B) r=%lu", (unsigned long)r);
+        CHECK(r == ERROR_NOT_FOUND, "PssQuery(class=2, exact 4B, not captured) r=%lu", (unsigned long)r);
 
         /* PssDuplicateSnapshot tolerates unknown high flag bit 0x80000000 */
         HANDLE dup = NULL;

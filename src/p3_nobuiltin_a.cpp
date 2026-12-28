@@ -1006,8 +1006,9 @@ static WINAPI HRESULT tt_WdsLogCreate(const WCHAR *pwszLogFile, DWORD dwFlags, v
     if (!phLog) return S_OK;
     if (!tt_mem_writable(phLog, sizeof(void *))) return E_INVALIDARG;
     *phLog = nullptr;
+    if (!pwszLogFile) return S_OK; /* Win11 26100: NULL log file -> S_OK with *phLog == NULL */
     std::u16string path;
-    if (pwszLogFile && !read_wstr(pwszLogFile, 1024, &path)) return E_INVALIDARG;
+    if (!read_wstr(pwszLogFile, 1024, &path)) return E_INVALIDARG;
     auto *obj = new (std::nothrow) WdsLogObj();
     if (!obj) return E_OUTOFMEMORY;
     obj->flags = dwFlags;
@@ -1020,7 +1021,7 @@ static WINAPI HRESULT tt_WdsLogCreate(const WCHAR *pwszLogFile, DWORD dwFlags, v
     return S_OK;
 }
 
-static WINAPI HRESULT tt_WdsLogDestroy(void *hLog)
+static WINAPI void tt_WdsLogDestroy(void *hLog)
 {
     WdsLogObj *obj = nullptr;
     {
@@ -1033,7 +1034,6 @@ static WINAPI HRESULT tt_WdsLogDestroy(void *hLog)
         }
     }
     delete obj;
-    return S_OK; /* Win11 26100 (S145-OPEN-2): WdsLogDestroy returns S_OK */
 }
 
 static std::string guid_key(const GUID *g)
@@ -1041,29 +1041,30 @@ static std::string guid_key(const GUID *g)
     return std::string(reinterpret_cast<const char *>(g), sizeof(GUID));
 }
 
-static WINAPI HRESULT tt_WdsLogRegisterProvider(const GUID *pGuid, void *pProvider)
+static WINAPI BOOL tt_WdsLogRegisterProvider(const GUID *pGuid, void *pProvider)
 {
-    if (!pGuid || !tt_mem_readable(pGuid, sizeof(GUID))) return E_INVALIDARG;
+    if (!pGuid || !tt_mem_readable(pGuid, sizeof(GUID))) return FALSE;
     GUID g{};
     memcpy(&g, pGuid, sizeof(g));
     tt::ScopedLock lk(g_wds_lock);
     if (!g_wds_setup_log) {
         g_wds_setup_log = new (std::nothrow) WdsLogObj();
-        if (!g_wds_setup_log) return E_OUTOFMEMORY;
+        if (!g_wds_setup_log) return FALSE;
         g_wds_logs.insert(g_wds_setup_log);
     }
     g_wds_setup_log->providers[guid_key(&g)] = pProvider;
-    return S_OK;
+    return TRUE;
 }
 
-static WINAPI HRESULT tt_WdsLogUnRegisterProvider(const GUID *pGuid)
+static WINAPI BOOL tt_WdsLogUnRegisterProvider(const GUID *pGuid)
 {
-    if (!pGuid || !tt_mem_readable(pGuid, sizeof(GUID))) return E_INVALIDARG;
+    if (!pGuid) return TRUE; /* Win11 26100: NULL returns TRUE */
+    if (!tt_mem_readable(pGuid, sizeof(GUID))) return FALSE;
     GUID g{};
     memcpy(&g, pGuid, sizeof(g));
     tt::ScopedLock lk(g_wds_lock);
-    if (!g_wds_setup_log) return hr_from_win32(kErrNotFound);
-    return g_wds_setup_log->providers.erase(guid_key(&g)) ? S_OK : hr_from_win32(kErrNotFound);
+    if (!g_wds_setup_log) return FALSE;
+    return g_wds_setup_log->providers.erase(guid_key(&g)) ? TRUE : FALSE;
 }
 
 static WINAPI HRESULT tt_WdsLogRegStockProviders(void)

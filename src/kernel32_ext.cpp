@@ -2062,6 +2062,8 @@ static WINAPI DWORD tt_PssQuerySnapshot(HANDLE hsnap, DWORD info_class, void *bu
         if (!(s->flags & PSS_CAPTURE_VA_CLONE_)) return ERROR_NOT_FOUND_;
         { PSS_VA_CLONE_INFORMATION_ v = { s->va_clone }; return copy_out(&v, sizeof v); }
     case 2: /* PSS_QUERY_AUXILIARY_PAGES_INFORMATION */
+        if (len != sizeof(PSS_AUXILIARY_PAGES_INFORMATION_)) return ERROR_BAD_LENGTH;
+        if (!(s->flags & 0x00000002u /* PSS_CAPTURE_AUXILIARY_PAGES (reserved on Win11) */)) return ERROR_NOT_FOUND_;
         { PSS_AUXILIARY_PAGES_INFORMATION_ v = { 0 }; return copy_out(&v, sizeof v); }
     case 3: /* PSS_QUERY_VA_SPACE_INFORMATION */
         if (len != sizeof(PSS_VA_SPACE_INFORMATION_)) return ERROR_BAD_LENGTH;
