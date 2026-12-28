@@ -1759,10 +1759,18 @@ static int g_ux_ctlcolor = 0, g_ux_erase = 0, g_ux_printclient = 0;
 static BOOL g_ux_erase_ret = TRUE;
 static HBRUSH g_ux_ctl_brush = NULL;
 
+static BOOL g_ux_erase_paint = TRUE;
 static LRESULT CALLBACK ux_parent_proc(HWND hw, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_CTLCOLORSTATIC) { g_ux_ctlcolor++; return (LRESULT)g_ux_ctl_brush; }
-    if (msg == WM_ERASEBKGND) { g_ux_erase++; return g_ux_erase_ret; }
+    if (msg == WM_ERASEBKGND) {
+        g_ux_erase++;
+        if (g_ux_erase_ret && g_ux_erase_paint && wp) {
+            RECT r = { 0, 0, 16, 16 };
+            FillRect((HDC)wp, &r, (HBRUSH)GetStockObject(WHITE_BRUSH));
+        }
+        return g_ux_erase_ret;
+    }
     if (msg == WM_PRINTCLIENT) { g_ux_printclient++; return 1; }
     return DefWindowProcW(hw, msg, wp, lp);
 }
@@ -1820,21 +1828,40 @@ static void test_s34_22_uxtheme(void)
         hr = pDtpbEx(ch, mem, 0x2 /* DTPB_USECTLCOLORSTATIC */, &rc);
         CHECK(hr == S_FALSE, "22: DTPB_USECTLCOLORSTATIC NULL brush -> S_FALSE (got 0x%08lx)", (unsigned long)hr);
 
-        /* DTPB_USEERASEBKGND -> WM_ERASEBKGND only, no WM_PRINTCLIENT */
+        /* DTPB_USEERASEBKGND -> S_OK when parent paints during WM_ERASEBKGND, S_FALSE otherwise */
         g_ux_ctlcolor = g_ux_erase = g_ux_printclient = 0;
         g_ux_erase_ret = TRUE;
+        g_ux_erase_paint = TRUE;
         hr = pDtpbEx(ch, mem, 0x4 /* DTPB_USEERASEBKGND */, &rc);
         CHECK(hr == S_OK && g_ux_erase == 1 && g_ux_printclient == 0,
-              "22: DTPB_USEERASEBKGND(TRUE) hr=0x%08lx er=%d pc=%d", (unsigned long)hr, g_ux_erase, g_ux_printclient);
-        g_ux_erase_ret = FALSE;
+              "22: DTPB_USEERASEBKGND(TRUE+painted) hr=0x%08lx er=%d pc=%d", (unsigned long)hr, g_ux_erase, g_ux_printclient);
+        g_ux_erase_paint = FALSE;
         hr = pDtpbEx(ch, mem, 0x4 /* DTPB_USEERASEBKGND */, &rc);
         CHECK(hr == S_FALSE && g_ux_erase == 2 && g_ux_printclient == 0,
+              "22: DTPB_USEERASEBKGND(TRUE+unpainted) hr=0x%08lx", (unsigned long)hr);
+        g_ux_erase_ret = FALSE;
+        hr = pDtpbEx(ch, mem, 0x4 /* DTPB_USEERASEBKGND */, &rc);
+        CHECK(hr == S_FALSE && g_ux_erase == 3 && g_ux_printclient == 0,
               "22: DTPB_USEERASEBKGND(FALSE) hr=0x%08lx", (unsigned long)hr);
     }
 
     /* 9b. GetThemeTimingFunction / GetThemeAnimationProperty / GetThemeAnimationTransform */
-    HTHEME ht = OpenThemeData(par, L"BUTTON");
-    CHECK(ht != NULL, "22: OpenThemeData");
+    HTHEME ht_btn = OpenThemeData(par, L"BUTTON");
+    CHECK(ht_btn != NULL, "22: OpenThemeData(BUTTON)");
+    if (ht_btn && pGttf && pGtap && pGtat) {
+        DWORD sz = 99;
+        CHECK(pGttf(ht_btn, 2, NULL, 0, &sz) == (HRESULT)0x80070490u && sz == 0,
+              "22: BUTTON GetThemeTimingFunction -> ERROR_NOT_FOUND sz=%lu", (unsigned long)sz);
+        DWORD tc = 0;
+        CHECK(pGtap(ht_btn, 1, 1, 1, &tc, sizeof(tc), &sz) == (HRESULT)0x80070490u && sz == 4 && tc == 0,
+              "22: BUTTON GetThemeAnimationProperty -> ERROR_NOT_FOUND sz=%lu tc=%lu", (unsigned long)sz, (unsigned long)tc);
+        BYTE trb[64] = { 0 };
+        CHECK(pGtat(ht_btn, 1, 1, 0, trb, sizeof(trb), &sz) == (HRESULT)0x80070490u && sz == 0,
+              "22: BUTTON GetThemeAnimationTransform -> ERROR_NOT_FOUND sz=%lu", (unsigned long)sz);
+        CloseThemeData(ht_btn);
+    }
+    HTHEME ht = OpenThemeData(par, L"GLOBALS");
+    CHECK(ht != NULL, "22: OpenThemeData(GLOBALS)");
     if (ht && pGttf && pGtap && pGtat) {
         DWORD sz = 0;
         HRESULT hr = pGttf(ht, 2, NULL, 0, &sz);
@@ -1877,8 +1904,8 @@ static void test_s34_22_uxtheme(void)
     CHECK(pRefr && pApps && pAllow && pPref && pFlush && pSys && pAllowed, "22: dark-mode ordinals resolved");
     if (pRefr && pApps && pAllow && pPref && pFlush && pSys && pAllowed && par) {
         int prev = pPref(2 /* ForceDark */);
-        CHECK(pApps() == TRUE && pAllowed() == TRUE && pAllow(par, TRUE) == TRUE,
-              "22: dark-mode ForceDark + AllowDarkModeForWindow");
+        CHECK(pApps() == TRUE && pAllowed() == TRUE && pAllow(par, TRUE) == FALSE && pAllow(par, TRUE) == TRUE,
+              "22: dark-mode ForceDark + AllowDarkModeForWindow prev-state parity");
         pRefr();
         pFlush();
         (void)pSys();

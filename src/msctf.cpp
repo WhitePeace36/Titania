@@ -636,7 +636,11 @@ struct TS_SELECTION_ACP_ {
     LONG acpEnd;
     TS_SELECTIONSTYLE_ style;
 };
-struct TS_RUNINFO_;
+struct TS_RUNINFO_ {
+    ULONG uCount;
+    DWORD type; /* TS_RT_PLAIN = 0, TS_RT_HIDDEN = 1, TS_RT_OPAQUE = 2 */
+};
+static_assert(sizeof(TS_RUNINFO_) == 8);
 struct TS_ATTRVAL_;
 
 struct ITextStoreACPServices_ : IUnknown {
@@ -5937,28 +5941,6 @@ static bool range_bounds_of(ITfRange_ *pRange, LONG *out_start, LONG *out_end)
     return true;
 }
 
-static bool range_doc_end(ContextImpl *ctx, LONG *out_end)
-{
-    if (!ctx) return false;
-    ComBox<ITextStoreACP_> acp = ctx->retain_text_store();
-    if (!acp || !tt_probe_com_slots(acp->ptr, {23}, true)) return false;
-    auto *ah = acp.release_holder();
-    LONG doc_end = 0;
-    HRESULT hr = E_FAIL;
-    {
-        tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
-        {
-            tt::AppCall app;
-            hr = ah->ptr->GetEndACP(&doc_end);
-        }
-        acp_guard.end();
-    }
-    ComBox<ITextStoreACP_>::unref_holder(ah);
-    if (hr < 0 || doc_end < 0) return false;
-    *out_end = doc_end;
-    return true;
-}
-
 HRESULT WINAPI RangeImpl::GetText(TfEditCookie ec, DWORD dwFlags, WCHAR *pchText, ULONG cchMax, ULONG *pcch)
 {
     if (!pcch || !tt_mem_writable(pcch, sizeof(ULONG))) return E_INVALIDARG;
@@ -6069,36 +6051,179 @@ static LONG clamp_shift(LONG cur, LONG req, bool has_end, LONG doc_end, const vo
     return (LONG)target;
 }
 
+static HRESULT range_shift_acp(ContextImpl *ctx, TfEditCookie ec, LONG cur, LONG cchReq, const void *pHalt,
+                               LONG *out_pos, LONG *out_shifted)
+{
+    *out_pos = cur;
+    *out_shifted = 0;
+
+    bool has_halt = false;
+    LONG halt_pos = 0;
+    DWORD halt_flags = 0;
+    if (pHalt) {
+        struct TF_HALTCOND_ { ITfRange_ *pHaltRange; int aHaltPos; DWORD dwFlags; };
+        TF_HALTCOND_ hc{};
+        if (tt_peek_copy(&hc, pHalt, sizeof hc)) {
+            halt_flags = hc.dwFlags;
+            if (hc.pHaltRange) {
+                LONG hs = 0, he = 0;
+                if (range_bounds_of(hc.pHaltRange, &hs, &he)) {
+                    halt_pos = (hc.aHaltPos == 0) ? hs : he;
+                    has_halt = true;
+                }
+            }
+        }
+    }
+
+    ComBox<ITextStoreACP_> acp = ctx ? ctx->retain_text_store() : ComBox<ITextStoreACP_>{};
+    if (acp && !ctx->is_valid_cookie(ec)) return TF_E_NOLOCK_;
+    if (cchReq == 0) return S_OK;
+    if (!acp) {
+        LONG next = clamp_shift(cur, cchReq, false, 0, pHalt);
+        *out_pos = next;
+        *out_shifted = next - cur;
+        return S_OK;
+    }
+    if (!tt_probe_com_slots(acp->ptr, {10}, true)) return E_FAIL;
+
+    auto *ah = acp.release_holder();
+    tt::UnwindUndo acp_guard(ah, ComBox<ITextStoreACP_>::unref_holder);
+
+    if (cchReq > 0) {
+        LONG doc_end = 0;
+        bool has_end = false;
+        if (tt_probe_com_slots(ah->ptr, {23}, true)) {
+            HRESULT ehr = E_FAIL;
+            { tt::AppCall app; ehr = ah->ptr->GetEndACP(&doc_end); }
+            if (ehr >= 0 && doc_end >= 0) has_end = true;
+        }
+        LONG limit = has_end ? doc_end : INT32_MAX;
+        if (has_halt && cur <= halt_pos && halt_pos < limit) limit = halt_pos;
+        LONG pos = cur;
+        LONG moved = 0;
+        while (moved < cchReq && pos < limit) {
+            TS_RUNINFO_ runs[32]{};
+            ULONG plain_ret = 0, run_ret = 0;
+            LONG next_acp = pos;
+            HRESULT hr = E_FAIL;
+            {
+                tt::AppCall app;
+                hr = ah->ptr->GetText(pos, limit, nullptr, 0, &plain_ret, runs, 32, &run_ret, &next_acp);
+            }
+            if (hr < 0 || run_ret == 0) break;
+            if (run_ret > 32) run_ret = 32;
+            LONG start_pos = pos;
+            bool halted = false;
+            for (ULONG i = 0; i < run_ret && moved < cchReq && pos < limit; i++) {
+                ULONG cnt = runs[i].uCount;
+                if (cnt == 0) continue;
+                LONG avail = limit - pos;
+                LONG span = (cnt > (ULONG)avail) ? avail : (LONG)cnt;
+                if (runs[i].type == 1u /* TS_RT_HIDDEN */) {
+                    pos += span;
+                } else if (runs[i].type == 2u /* TS_RT_OPAQUE */) {
+                    if (halt_flags & 1u /* TF_HF_OBJECT */) { halted = true; break; }
+                    LONG take = std::min(span, cchReq - moved);
+                    pos += take;
+                    moved += take;
+                } else {
+                    LONG take = std::min(span, cchReq - moved);
+                    pos += take;
+                    moved += take;
+                }
+            }
+            if (halted || pos <= start_pos) break;
+        }
+        *out_pos = moved > 0 ? pos : cur;
+        *out_shifted = moved;
+    } else {
+        LONG limit = 0;
+        if (has_halt && cur >= halt_pos && halt_pos > limit) limit = halt_pos;
+        struct Seg { LONG start; LONG len; DWORD type; };
+        auto *segs = new (std::nothrow) std::vector<Seg>();
+        if (!segs) {
+            acp_guard.end();
+            ComBox<ITextStoreACP_>::unref_holder(ah);
+            return E_OUTOFMEMORY;
+        }
+        tt::UnwindUndo segs_guard(segs, [](void *p) { delete static_cast<std::vector<Seg> *>(p); });
+        LONG scan = limit;
+        while (scan < cur) {
+            TS_RUNINFO_ runs[32]{};
+            ULONG plain_ret = 0, run_ret = 0;
+            LONG next_acp = scan;
+            HRESULT hr = E_FAIL;
+            {
+                tt::AppCall app;
+                hr = ah->ptr->GetText(scan, cur, nullptr, 0, &plain_ret, runs, 32, &run_ret, &next_acp);
+            }
+            if (hr < 0 || run_ret == 0) break;
+            if (run_ret > 32) run_ret = 32;
+            LONG prev_scan = scan;
+            for (ULONG i = 0; i < run_ret && scan < cur; i++) {
+                ULONG cnt = runs[i].uCount;
+                if (cnt == 0) continue;
+                LONG avail = cur - scan;
+                LONG span = (cnt > (ULONG)avail) ? avail : (LONG)cnt;
+                segs->push_back({ scan, span, runs[i].type });
+                scan += span;
+            }
+            if (scan <= prev_scan) break;
+        }
+        LONG want = (cchReq == INT32_MIN) ? INT32_MAX : -cchReq;
+        LONG pos = cur;
+        LONG moved_back = 0;
+        for (size_t idx = segs->size(); idx > 0 && moved_back < want; --idx) {
+            const Seg &sg = (*segs)[idx - 1];
+            if (sg.start + sg.len != pos) break;
+            if (sg.type == 1u /* TS_RT_HIDDEN */) {
+                pos = sg.start;
+            } else if (sg.type == 2u /* TS_RT_OPAQUE */) {
+                if (halt_flags & 1u /* TF_HF_OBJECT */) break;
+                LONG take = std::min(sg.len, want - moved_back);
+                pos -= take;
+                moved_back += take;
+            } else {
+                LONG take = std::min(sg.len, want - moved_back);
+                pos -= take;
+                moved_back += take;
+            }
+        }
+        segs_guard.end();
+        delete segs;
+        *out_pos = moved_back > 0 ? pos : cur;
+        *out_shifted = -moved_back;
+    }
+
+    acp_guard.end();
+    ComBox<ITextStoreACP_>::unref_holder(ah);
+    return S_OK;
+}
+
 HRESULT WINAPI RangeImpl::ShiftStart(TfEditCookie ec, LONG cchReq, LONG *pcch, const void *pHalt)
 {
-    (void)ec;
     if (!pcch || !tt_mem_writable(pcch, sizeof(LONG))) return E_INVALIDARG;
     *pcch = 0;
     CtfSelfPin<RangeImpl> self_pin(this);
-    LONG doc_end = 0;
-    bool has_end = range_doc_end(ctx_, &doc_end);
-    LONG old_s = start_;
-    LONG ns = clamp_shift(old_s, cchReq, has_end, doc_end, pHalt);
+    LONG ns = start_, shifted = 0;
+    HRESULT hr = range_shift_acp(ctx_, ec, start_, cchReq, pHalt, &ns, &shifted);
+    if (hr < 0) return hr;
     start_ = ns;
     if (end_ < start_) end_ = start_;
-    LONG d = ns - old_s;
-    return ctf_poke(pcch, d) ? S_OK : E_POINTER;
+    return ctf_poke(pcch, shifted) ? S_OK : E_POINTER;
 }
 
 HRESULT WINAPI RangeImpl::ShiftEnd(TfEditCookie ec, LONG cchReq, LONG *pcch, const void *pHalt)
 {
-    (void)ec;
     if (!pcch || !tt_mem_writable(pcch, sizeof(LONG))) return E_INVALIDARG;
     *pcch = 0;
     CtfSelfPin<RangeImpl> self_pin(this);
-    LONG doc_end = 0;
-    bool has_end = range_doc_end(ctx_, &doc_end);
-    LONG old_e = end_;
-    LONG ne = clamp_shift(old_e, cchReq, has_end, doc_end, pHalt);
+    LONG ne = end_, shifted = 0;
+    HRESULT hr = range_shift_acp(ctx_, ec, end_, cchReq, pHalt, &ne, &shifted);
+    if (hr < 0) return hr;
     end_ = ne;
     if (start_ > end_) start_ = end_;
-    LONG d = ne - old_e;
-    return ctf_poke(pcch, d) ? S_OK : E_POINTER;
+    return ctf_poke(pcch, shifted) ? S_OK : E_POINTER;
 }
 
 HRESULT WINAPI RangeImpl::ShiftStartToRange(TfEditCookie ec, ITfRange_ *pRange, int aPos)
@@ -8507,13 +8632,7 @@ public:
         CtfSelfPin<LangBarItemMgrImpl> self_pin(this);
         GUID g{};
         if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
-        ITfLangBarItem_ *item = nullptr;
-        HRESULT hr = GetItem(g, &item);
-        if (hr == S_OK && item) {
-            com_safe_release(item);
-            RECT_ r{ 0, 0, 120, 24 };
-            return ctf_poke(prc, r) ? S_OK : E_POINTER;
-        }
+        /* Language bar is not floating: Win11 26100 returns zero rect + S_FALSE even for added items. */
         RECT_ z{};
         return ctf_poke(prc, z) ? S_FALSE : E_POINTER;
     }

@@ -1018,7 +1018,8 @@ static void test_xinput_guide_button(void)
         BYTE *bus16 = pg ? (pg + 4096 - 16) : NULL;
         CHECK(wait_g(4, 0, NULL) == ERROR_BAD_ARGUMENTS, "WaitForGuideButton(4) should be 160, got %lu", wait_g(4, 0, NULL));
         CHECK(cancel_g(4) == ERROR_BAD_ARGUMENTS, "CancelGuideButtonWait(4) should be 160, got %lu", cancel_g(4));
-        CHECK(base_bus(4, bus16) == ERROR_BAD_ARGUMENTS, "GetBaseBusInfo(4) should be 160, got %lu", base_bus(4, bus16));
+        CHECK(base_bus(4, bus16) == ERROR_DEVICE_NOT_CONNECTED, "GetBaseBusInfo(4) should be 1167, got %lu", base_bus(4, bus16));
+        CHECK(base_bus(3, NULL) == ERROR_BAD_ARGUMENTS, "GetBaseBusInfo(3, NULL) should be 160, got %lu", base_bus(3, NULL));
         DWORD r1 = wait_g(0, 0, NULL);
         DWORD r2 = cancel_g(0);
         DWORD r3 = base_bus(0, bus16);

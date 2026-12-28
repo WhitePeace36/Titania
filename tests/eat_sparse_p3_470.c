@@ -542,7 +542,7 @@ static void test_coremessaging_and_twinapi(void)
         CHECK(pBlobShared("hello", 5, &b1) == S_OK && b1 != NULL, "MsgBlobCreateShared failed");
         CHECK(pBufShare(b1, &b2) == S_OK && b2 == b1, "MsgBufferShare failed");
         CHECK(pMsgRel(b2) == S_OK && pMsgRel(b1) == S_OK, "MsgRelease failed");
-        CHECK(pCallSend(NULL, 1, 2) == E_NOTIMPL, "CoreUICallSend CDECL failed");
+        CHECK(pCallSend(NULL, 1, 2) == E_INVALIDARG, "CoreUICallSend(NULL) CDECL failed");
 
         /* svchost service entry points outside the SCM: globals are kept, ServiceMain rejects a bad argv and returns */
         void (WINAPI *pSvcMain)(DWORD, LPWSTR *) = (void *)GetProcAddress(cm, "ServiceMain");

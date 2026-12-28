@@ -301,10 +301,10 @@ static void test_dplay(void)
             memcpy(sdesc + 24, &kTestAppGuid, sizeof(GUID));
             dpc.lpSessionDesc = sdesc;
             DWORD app_id = 0;
-            /* Undersized dwSize (missing lpPlayerName) must be rejected with DPERR_INVALIDPARAMS */
+            /* Undersized dwSize (missing lpPlayerName) returns E_FAIL (0x80004005) on Win11 26100 */
             dpc.dwSize = (DWORD)(sizeof(dpc) - sizeof(void *));
             hr = pRunApp(dpl, 0, &app_id, &dpc, NULL);
-            CHECK(hr == (HRESULT)0x80070057u, "dpl_RunApplication undersized DPLCONNECTION -> 0x%lx", (unsigned long)hr);
+            CHECK(hr == E_FAIL, "dpl_RunApplication undersized DPLCONNECTION -> 0x%lx", (unsigned long)hr);
             /* Full DPLCONNECTION with unregistered GUID -> DPERR_UNKNOWNAPPLICATION (not E_NOTIMPL) */
             dpc.dwSize = sizeof(dpc);
             hr = pRunApp(dpl, 0, &app_id, &dpc, NULL);

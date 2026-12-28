@@ -1892,9 +1892,8 @@ static WINAPI DWORD tt_XInputGetAudioDeviceIds(DWORD i, LPWSTR render, UINT *rn,
 }
 static WINAPI DWORD tt_XInputWaitForGuideButton(DWORD i, DWORD flags, void *ev)
 {
-    (void)ev;
-    if (i >= 4) return ERROR_BAD_ARGUMENTS;
-    if (flags & ~1u) return 87 /* ERROR_INVALID_PARAMETER */;
+    if (i >= 4 || (flags & ~1u)) return ERROR_BAD_ARGUMENTS;
+    if ((flags & 1u) && !ev) return ERROR_BAD_ARGUMENTS;
     Pad *p = pad_locked(i);
     if (!p) {
         pthread_mutex_unlock(&xi.lock);
@@ -1944,7 +1943,8 @@ static WINAPI DWORD tt_XInputPowerOffController(DWORD i)
 }
 static WINAPI DWORD tt_XInputGetBaseBusInformation(DWORD i, void *info)
 {
-    if (i >= 4) return ERROR_BAD_ARGUMENTS;
+    if (!info || !tt_mem_writable(info, 16)) return ERROR_BAD_ARGUMENTS;
+    if (i >= 4) return ERROR_DEVICE_NOT_CONNECTED;
     Pad *p = pad_locked(i);
     if (!p) {
         pthread_mutex_unlock(&xi.lock);
@@ -1964,10 +1964,16 @@ static WINAPI DWORD tt_XInputGetBaseBusInformation(DWORD i, void *info)
     out.input_id = (uint16_t)p->id;
     out.field6 = p->bus;
     pthread_mutex_unlock(&xi.lock);
-    if (!info || !tt_poke_copy(info, &out, sizeof out)) return ERROR_BAD_ARGUMENTS;
+    if (!tt_poke_copy(info, &out, sizeof out)) return ERROR_BAD_ARGUMENTS;
     return ERROR_SUCCESS;
 }
-static WINAPI DWORD tt_xinput14_ord109_stub(void) { return 50; /* ERROR_NOT_SUPPORTED */ }
+static WINAPI DWORD tt_xinput14_ord109(DWORD i, void *out)
+{
+    if (!out || i >= 4) return ERROR_BAD_ARGUMENTS;
+    Pad *p = pad_locked(i);
+    pthread_mutex_unlock(&xi.lock);
+    return p ? 50 /* ERROR_NOT_SUPPORTED */ : ERROR_DEVICE_NOT_CONNECTED;
+}
 
 /* ------------------------------------------------------------------ joystick API (src/joystick.h) */
 
@@ -2204,7 +2210,7 @@ TT_EXPORTS("xinput1_4", xinput1_4,
     { "#100", (void *)tt_XInputGetStateEx }, { "#101", (void *)tt_XInputWaitForGuideButton },
     { "#102", (void *)tt_XInputCancelGuideButtonWait }, { "#103", (void *)tt_XInputPowerOffController },
     { "#104", (void *)tt_XInputGetBaseBusInformation }, { "#108", (void *)tt_XInputGetCapabilitiesEx },
-    { "#109", (void *)TT_TAKES(tt_xinput14_ord109_stub, 2) })
+    { "#109", (void *)tt_xinput14_ord109 })
 
 TT_EXPORTS("xinputuap", xinputuap,
     TT_X(XInputGetState), TT_X(XInputSetState), TT_X(XInputGetCapabilities), TT_X(XInputEnable),

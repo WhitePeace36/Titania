@@ -136,7 +136,8 @@ static void test_group1_ordinals_uxtheme(void)
             HWND hw = CreateWindowExA(0, "STATIC", "dm767", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
             if (hw) {
                 CHECK(pIsWin(hw) == FALSE, "new hwnd dark initially FALSE");
-                CHECK(pAllowWin(hw, TRUE) == TRUE && pIsWin(hw) == TRUE, "hwnd dark enabled");
+                CHECK(pAllowWin(hw, TRUE) == FALSE && pIsWin(hw) == TRUE, "hwnd dark enabled (prev=FALSE)");
+                CHECK(pAllowWin(hw, TRUE) == TRUE && pIsWin(hw) == TRUE, "hwnd dark enabled (prev=TRUE)");
                 CHECK(pAllowWin(hw, FALSE) == TRUE && pIsWin(hw) == FALSE, "hwnd dark disabled");
                 DestroyWindow(hw);
             }

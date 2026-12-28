@@ -5123,7 +5123,6 @@ class CompCatCacheDaemonImpl final : public IRunnableTask_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     LONG state_ = 0;    /* IRTIR_TASK_NOT_RUNNING (0), RUNNING (1), SUSPENDED (2), FINISHED (4) */
-    LONG susp_cnt_ = 0;
     ~CompCatCacheDaemonImpl() { pthread_mutex_destroy(&mu_); }
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -5148,30 +5147,23 @@ public:
     HRESULT WINAPI Run() override
     {
         tt::ScopedLock lk(mu_);
-        if (susp_cnt_ > 0) return (HRESULT)0x8000000Au /* E_PENDING */;
         state_ = 4 /* IRTIR_TASK_FINISHED */;
         return S_OK;
     }
     HRESULT WINAPI Kill(BOOL) override
     {
         tt::ScopedLock lk(mu_);
-        susp_cnt_ = 0;
         state_ = 4 /* IRTIR_TASK_FINISHED */;
         return S_OK;
     }
     HRESULT WINAPI Suspend() override
     {
-        tt::ScopedLock lk(mu_);
-        susp_cnt_++;
-        state_ = 2 /* IRTIR_TASK_SUSPENDED */;
-        return S_OK;
+        /* Win11 26100 CompCatCacheDaemon does not set RTF_SUPPORTKILLSUSPEND: Suspend -> E_NOTIMPL, Resume -> E_FAIL. */
+        return E_NOTIMPL;
     }
     HRESULT WINAPI Resume() override
     {
-        tt::ScopedLock lk(mu_);
-        if (susp_cnt_ <= 0) return S_FALSE;
-        if (--susp_cnt_ == 0) state_ = 0 /* IRTIR_TASK_NOT_RUNNING */;
-        return S_OK;
+        return E_FAIL;
     }
     ULONG WINAPI IsRunning() override
     {

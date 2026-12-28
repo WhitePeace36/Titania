@@ -18978,3 +18978,13 @@ src/shell_ext.cpp                     ^test_fuzz_f27_1440\b
 src/shlwapi_assoc.cpp                 ^test_fuzz_f27_1440\b
 src/explorer.cpp                      ^test_fuzz_f27_1440\b
 tests/test_fuzz_f27_1440.c            ^test_fuzz_f27_1440\b
+# test_fuzz_f28_1440: Pass-1 Wave F28 Win11 26100 parity fixes (uxtheme_ext/xinput/coremessaging/dplay/dinput/p2_launcher_ui_classes/msctf/uiautomation)
+src/uxtheme_ext.cpp                  ^test_fuzz_f28_1440\b
+src/xinput.cpp                       ^test_fuzz_f28_1440\b
+src/coremessaging.cpp                ^test_fuzz_f28_1440\b
+src/dplay.cpp                        ^test_fuzz_f28_1440\b
+src/dinput.cpp                       ^test_fuzz_f28_1440\b
+src/p2_launcher_ui_classes.cpp       ^test_fuzz_f28_1440\b
+src/msctf.cpp                        ^test_fuzz_f28_1440\b
+src/uiautomation.cpp                 ^test_fuzz_f28_1440\b
+tests/test_fuzz_f28_1440.c           ^test_fuzz_f28_1440\b

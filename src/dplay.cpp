@@ -5050,7 +5050,8 @@ static HRESULT WINAPI dpl_RunApplication(DPLobbyObj *, DWORD dwFlags, DWORD *lpd
     if (!tt_mem_readable(lpConn, sizeof(DPLCONNECTION_))) return DPERR_INVALIDPARAMS_;
     DPLCONNECTION_ c = {};
     memcpy(&c, lpConn, sizeof(c));
-    if (c.dwSize < sizeof(DPLCONNECTION_) || !c.lpSessionDesc || !tt_mem_readable(c.lpSessionDesc, 40))
+    if (c.dwSize != sizeof(DPLCONNECTION_)) return E_FAIL;
+    if (!c.lpSessionDesc || !tt_mem_readable(c.lpSessionDesc, 40))
         return DPERR_INVALIDPARAMS_;
     GUID app_guid = {};
     memcpy(&app_guid, (const BYTE *)c.lpSessionDesc + 24, sizeof(GUID));

@@ -990,8 +990,8 @@ static void test_coremessaging_p1(void)
         CHECK(hr == S_OK && rx_got == sizeof payload && strcmp(rx, payload) == 0,
               "CoreUICallReceive hr=0x%08lx got=%lu rx='%s'", (unsigned long)hr, (unsigned long)rx_got, rx);
 
-        /* NULL endpoint keeps E_NOTIMPL parity (eat_sparse_p3_470.c:545) */
-        CHECK(pSend(NULL, payload, 4) == E_NOTIMPL, "CoreUICallSend(NULL) == E_NOTIMPL");
+        /* NULL endpoint returns E_INVALIDARG on Win11 26100 */
+        CHECK(pSend(NULL, payload, 4) == E_INVALIDARG, "CoreUICallSend(NULL) == E_INVALIDARG");
 
         if (conv) conv->lpVtbl->Release(conv);
         if (ep2) ep2->lpVtbl->Release(ep2);

@@ -422,30 +422,31 @@ static void test_dde_and_uxtheme_watermarks(void)
     SECURITY_QUALITY_OF_SERVICE qos_b = { sizeof(qos_b), SecurityIdentification, SECURITY_STATIC_TRACKING, FALSE };
     SECURITY_QUALITY_OF_SERVICE prev;
 
-    int dde_ok = 0, dark_ok = 0, pan_ok = 0;
+    int dde_ok = 0, dark_prev_false = 0, pan_ok = 0;
     for (int i = 0; i < created; i++) {
         if (pDdeQos && pDdeQos(hw[i], &qos_a, &prev)) dde_ok++;
-        if (pAllowDark && pAllowDark(hw[i], TRUE)) dark_ok++;
+        if (pAllowDark && !pAllowDark(hw[i], TRUE)) dark_prev_false++;
         if (pBeginPan && pBeginPan(hw[i])) pan_ok++;
     }
     CHECK(dde_ok == created, "DdeSetQualityOfService pass1 %d/%d", dde_ok, created);
-    CHECK(dark_ok == created, "AllowDarkModeForWindow pass1 %d/%d", dark_ok, created);
+    CHECK(dark_prev_false == created, "AllowDarkModeForWindow pass1 prev=FALSE %d/%d", dark_prev_false, created);
     CHECK(pan_ok == created, "BeginPanningFeedback pass1 %d/%d", pan_ok, created);
 
     /* Second pass with > 256 live entries already resident */
-    int dde_ok2 = 0, pan_upd_ok = 0;
+    int dde_ok2 = 0, dark_ok2 = 0, pan_upd_ok = 0;
     for (int i = 0; i < created; i++) {
         memset(&prev, 0, sizeof prev);
         if (pDdeQos && pDdeQos(hw[i], &qos_b, &prev) &&
             prev.ImpersonationLevel == SecurityImpersonation &&
             prev.ContextTrackingMode == SECURITY_DYNAMIC_TRACKING)
             dde_ok2++;
-        if (pAllowDark) pAllowDark(hw[i], TRUE);
+        if (pAllowDark && pAllowDark(hw[i], TRUE)) dark_ok2++;
         if (pBeginPan) pBeginPan(hw[i]);
         if (pUpdatePan && pUpdatePan(hw[i], i, -i, FALSE)) pan_upd_ok++;
     }
     DWORD dt = GetTickCount() - t0;
     CHECK(dde_ok2 == created, "DdeSetQualityOfService pass2 %d/%d", dde_ok2, created);
+    CHECK(dark_ok2 == created, "AllowDarkModeForWindow pass2 prev=TRUE %d/%d", dark_ok2, created);
     CHECK(pan_upd_ok == created, "UpdatePanningFeedback pass2 %d/%d", pan_upd_ok, created);
     CHECK(dt < 3000, "dde+uxtheme >256 live windows took %lu ms (expected < 3000 ms)", (unsigned long)dt);
 

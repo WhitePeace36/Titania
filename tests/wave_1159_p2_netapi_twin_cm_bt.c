@@ -58,7 +58,7 @@ static void test_coremessaging_and_twinapi(void *noaccess, void *ro_page)
         }
         call_fn_t pSend = (call_fn_t)gpa(cm, "CoreUICallSend");
         if (pSend) {
-            CHECK(pSend(NULL, 1, 2) == E_NOTIMPL, "CoreUICallSend(NULL) != E_NOTIMPL");
+            CHECK(pSend(NULL, 1, 2) == E_INVALIDARG, "CoreUICallSend(NULL) != E_INVALIDARG");
             CHECK(pSend(noaccess, 1, 2) == E_POINTER, "CoreUICallSend(noaccess) != E_POINTER");
             CHECK(pSend(dummy_host, 1, 2) == E_NOTIMPL, "CoreUICallSend(valid) != E_NOTIMPL");
         }

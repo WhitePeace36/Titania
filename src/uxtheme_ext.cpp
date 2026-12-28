@@ -869,6 +869,8 @@ static WINAPI BOOL tt_AllowDarkModeForWindow(HWND hWnd, BOOL allow)
 {
     if (!hWnd || !tt_window_get(hWnd)) return FALSE;
     pthread_mutex_lock(&g_dark_hwnd_mu);
+    /* Win11 26100 (uxtheme ord #133): returns the previous per-window dark-mode-allowed state. */
+    BOOL prev = (g_dark_hwnds.find(hWnd) != g_dark_hwnds.end()) ? TRUE : FALSE;
     if (allow) {
         if (g_dark_hwnds.size() > g_dark_hwnds_prune_at) {
             for (auto it = g_dark_hwnds.begin(); it != g_dark_hwnds.end(); )
@@ -884,7 +886,7 @@ static WINAPI BOOL tt_AllowDarkModeForWindow(HWND hWnd, BOOL allow)
     }
     __atomic_store_n(&g_dark_hwnds_live, g_dark_hwnds.empty() ? 0u : 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_dark_hwnd_mu);
-    return TRUE;
+    return prev;
 }
 
 static WINAPI int tt_SetPreferredAppMode(int appMode)
@@ -1088,16 +1090,28 @@ static WINAPI BOOL tt_EndPanningFeedback(HWND hwnd, BOOL fAnimateBack)
     return erased ? TRUE : FALSE;
 }
 
-struct dtpb_ex_slot_ { HWND w; HDC dc; POINT org; HANDLE clip; bool has_r, org_set; };
+struct dtpb_ex_slot_ {
+    HWND w; HDC dc; POINT org; HANDLE clip;
+    bool has_r, org_set, bounds_saved, had_prev_bounds;
+    UINT prev_bounds;
+    RECT prev_bounds_rc;
+};
 static thread_local dtpb_ex_slot_ g_dtpb_ex_active[8];
 static thread_local int g_dtpb_ex_depth;
 static void dtpb_ex_restore(void *p)
 {
     auto *s = static_cast<dtpb_ex_slot_ *>(p);
-    static void *s_sel, *s_org, *s_del;
+    static void *s_sel, *s_org, *s_del, *s_sbr;
     auto sel_clip = ux_fn<int (WINAPI *)(HDC, HANDLE)>(&s_sel, "gdi32", "SelectClipRgn");
     auto set_org = ux_fn<BOOL (WINAPI *)(HDC, int, int, POINT *)>(&s_org, "gdi32", "SetViewportOrgEx");
     auto del_obj = ux_fn<BOOL (WINAPI *)(HANDLE)>(&s_del, "gdi32", "DeleteObject");
+    auto set_bounds = ux_fn<UINT (WINAPI *)(HDC, const RECT *, UINT)>(&s_sbr, "gdi32", "SetBoundsRect");
+    if (s->bounds_saved && set_bounds) {
+        UINT rf = (s->prev_bounds & 4u) ? 4u /* DCB_ENABLE */ : 8u /* DCB_DISABLE */;
+        if (s->had_prev_bounds) set_bounds(s->dc, &s->prev_bounds_rc, 1u /* DCB_RESET */ | 2u /* DCB_ACCUMULATE */ | rf);
+        else set_bounds(s->dc, nullptr, 1u /* DCB_RESET */ | rf);
+        s->bounds_saved = false;
+    }
     if (s->org_set && set_org) set_org(s->dc, s->org.x, s->org.y, nullptr);
     if (s->has_r && sel_clip) {
         sel_clip(s->dc, s->clip);
@@ -1161,7 +1175,7 @@ static WINAPI HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc, DWORD d
     for (int i = 0; i < g_dtpb_ex_depth; i++) if (g_dtpb_ex_active[i].w == hwnd) return UX_S_OK;
     if (g_dtpb_ex_depth >= (int)(sizeof(g_dtpb_ex_active) / sizeof(g_dtpb_ex_active[0]))) return UX_S_OK;
     dtpb_ex_slot_ &slot = g_dtpb_ex_active[g_dtpb_ex_depth];
-    slot = { hwnd, hdc, {}, nullptr, prc != nullptr, false };
+    slot = { hwnd, hdc, {}, nullptr, prc != nullptr, false, false, false, 0, {} };
     tt::UnwindUndo on_unwind(&slot, dtpb_ex_restore);
     g_dtpb_ex_depth++;
 
@@ -1192,8 +1206,23 @@ static WINAPI HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc, DWORD d
 
     HRESULT hr = UX_S_OK;
     if (dwFlags & DTPB_USEERASEBKGND_) {
+        static void *s_sbr, *s_gbr;
+        auto set_bounds = ux_fn<UINT (WINAPI *)(HDC, const RECT *, UINT)>(&s_sbr, "gdi32", "SetBoundsRect");
+        auto get_bounds = ux_fn<UINT (WINAPI *)(HDC, RECT *, UINT)>(&s_gbr, "gdi32", "GetBoundsRect");
+        if (set_bounds && get_bounds) {
+            UINT st = get_bounds(hdc, &slot.prev_bounds_rc, 0);
+            slot.prev_bounds = set_bounds(hdc, nullptr, 1u /* DCB_RESET */ | 4u /* DCB_ENABLE */);
+            slot.had_prev_bounds = (st == 3u /* DCB_SET */);
+            slot.bounds_saved = (st != 0 && slot.prev_bounds != 0);
+        }
         LRESULT r = send_msg ? send_msg(parent, 0x0014u /* WM_ERASEBKGND */, (WPARAM)hdc, 0) : 0;
-        hr = r ? UX_S_OK : S_FALSE;
+        bool painted = (r != 0);
+        if (slot.bounds_saved && get_bounds) {
+            RECT erased_rc{};
+            UINT cur = get_bounds(hdc, &erased_rc, 1u /* DCB_RESET */);
+            painted = painted && (cur == 3u /* DCB_SET */);
+        }
+        hr = painted ? UX_S_OK : S_FALSE;
     } else if (send_msg) {
         send_msg(parent, 0x0014u /* WM_ERASEBKGND */, (WPARAM)hdc, 0);
         send_msg(parent, 0x0318u /* WM_PRINTCLIENT */, (WPARAM)hdc, 4 /* PRF_CLIENT */);
@@ -1229,13 +1258,18 @@ static_assert(sizeof(TA_TRANSFORM_OPACITY_ux_) == 28);
 static WINAPI HRESULT tt_GetThemeAnimationProperty(HANDLE hTheme, int iStoryboardId, int iTargetId, int eProperty,
                                                    void *pvProperty, DWORD cbSize, DWORD *pcbSizeOut)
 {
-    if (!ux_valid_theme(hTheme)) return UX_E_INVALIDARG;
+    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    if (cls == UXC_NONE) return UX_E_INVALIDARG;
     if (pcbSizeOut) {
         if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return UX_E_POINTER;
         *pcbSizeOut = 0;
     }
     if (cbSize && (!pvProperty || !tt_mem_writable(pvProperty, cbSize))) return UX_E_POINTER;
-    if (iStoryboardId <= 0 || iTargetId <= 0 || eProperty < 0 || eProperty > 8)
+    if (eProperty < 0 || eProperty > 8)
+        return UX_E_PROP_NOT_FOUND;
+    /* Win11 26100 reports the 4-byte property size before failing lookup on classes without animation tables (e.g. BUTTON). */
+    if (pcbSizeOut) *pcbSizeOut = 4u;
+    if (cls != UXC_GENERIC || iStoryboardId <= 0 || iTargetId <= 0)
         return UX_E_PROP_NOT_FOUND;
     DWORD val_u32 = 0;
     float val_f32 = 0.0f;
@@ -1252,7 +1286,6 @@ static WINAPI HRESULT tt_GetThemeAnimationProperty(HANDLE hTheme, int iStoryboar
     case 8 /* TAP_PERSPECTIVE */:         val_f32 = 0.0f; is_float = true; break;
     default: return UX_E_PROP_NOT_FOUND;
     }
-    if (pcbSizeOut) *pcbSizeOut = 4u;
     if (!pvProperty || cbSize < 4u)
         return pcbSizeOut ? (HRESULT)0x8007007Au /* ERROR_INSUFFICIENT_BUFFER */ : UX_E_INVALIDARG;
     if (is_float) memcpy(pvProperty, &val_f32, 4u);
@@ -1264,13 +1297,14 @@ static WINAPI HRESULT tt_GetThemeAnimationTransform(HANDLE hTheme, int iStoryboa
                                                     DWORD dwTransformIndex, void *pTransform, DWORD cbSize,
                                                     DWORD *pcbSizeOut)
 {
-    if (!ux_valid_theme(hTheme)) return UX_E_INVALIDARG;
+    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    if (cls == UXC_NONE) return UX_E_INVALIDARG;
     if (pcbSizeOut) {
         if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return UX_E_POINTER;
         *pcbSizeOut = 0;
     }
     if (cbSize && (!pTransform || !tt_mem_writable(pTransform, cbSize))) return UX_E_POINTER;
-    if (iStoryboardId <= 0 || iTargetId <= 0 || dwTransformIndex > 0u)
+    if (cls != UXC_GENERIC || iStoryboardId <= 0 || iTargetId <= 0 || dwTransformIndex > 0u)
         return UX_E_PROP_NOT_FOUND;
     TA_TRANSFORM_OPACITY_ux_ tr{};
     tr.header.eTransformType = 2u /* TATT_OPACITY */;
@@ -1290,13 +1324,14 @@ static WINAPI HRESULT tt_GetThemeAnimationTransform(HANDLE hTheme, int iStoryboa
 static WINAPI HRESULT tt_GetThemeTimingFunction(HANDLE hTheme, int iTimingFunctionId, void *pTimingFunction,
                                                 DWORD cbSize, DWORD *pcbSizeOut)
 {
-    if (!ux_valid_theme(hTheme)) return UX_E_INVALIDARG;
+    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    if (cls == UXC_NONE) return UX_E_INVALIDARG;
     if (pcbSizeOut) {
         if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return UX_E_POINTER;
         *pcbSizeOut = 0;
     }
     if (cbSize && (!pTimingFunction || !tt_mem_writable(pTimingFunction, cbSize))) return UX_E_POINTER;
-    if (iTimingFunctionId <= 0 || iTimingFunctionId > 32)
+    if (cls != UXC_GENERIC || iTimingFunctionId <= 0 || iTimingFunctionId > 32)
         return UX_E_PROP_NOT_FOUND;
     TA_CUBIC_BEZIER_ux_ cb{};
     cb.header.eTimingFunctionType = 1u /* TTFT_CUBIC_BEZIER */;

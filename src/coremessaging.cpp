@@ -2769,9 +2769,7 @@ static CDECL HRESULT tt_CoreUICallReceive(void *a1, ...)
 }
 static CDECL HRESULT tt_CoreUICallSend(void *a1, ...)
 {
-    /* Callers without a live endpoint (including tests passing NULL) receive E_NOTIMPL;
-     * non-NULL unmapped pointers are rejected with E_POINTER. */
-    if (!a1) return E_NOTIMPL;
+    if (!a1) return E_INVALIDARG;
     if (!tt_mem_readable(a1, sizeof(void *))) return E_POINTER;
     CoreUIEndpointImpl *ep = coreui_ref_endpoint(a1);
     if (!ep) return E_NOTIMPL;

@@ -382,7 +382,7 @@ static void test_uxtheme_darkmode(void)
         HWND w = CreateWindowExW(0, L"STATIC", L"dark631", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
         CHECK(w != NULL);
         if (w) {
-            CHECK(pAdmw(w, TRUE) == TRUE);
+            CHECK(pAdmw(w, TRUE) == FALSE);
             CHECK(pAdmw(w, FALSE) == TRUE);
             DestroyWindow(w);
         }

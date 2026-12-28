@@ -813,11 +813,11 @@ static void test_launcher_ui(const WCHAR *tdir)
     CHECK(hr == S_OK && rt != NULL, "CoCreateInstance(CompCatCacheDaemon) hr=0x%lx", (unsigned long)hr);
     if (rt) {
         void **vt = *(void ***)rt;
-        CHECK(((HRESULT (WINAPI *)(void *))vt[5])(rt) == S_OK, "IRunnableTask::Suspend");
-        CHECK(((ULONG (WINAPI *)(void *))vt[7])(rt) == 2 /* IRTIR_TASK_SUSPENDED */, "IsRunning == SUSPENDED");
-        CHECK(((HRESULT (WINAPI *)(void *))vt[6])(rt) == S_OK, "IRunnableTask::Resume");
-        CHECK(((ULONG (WINAPI *)(void *))vt[7])(rt) == 0, "IsRunning == NOT_RUNNING");
-        CHECK(((HRESULT (WINAPI *)(void *))vt[6])(rt) == S_FALSE, "IRunnableTask::Resume when not suspended -> S_FALSE");
+        CHECK(((HRESULT (WINAPI *)(void *))vt[5])(rt) == E_NOTIMPL, "IRunnableTask::Suspend -> E_NOTIMPL");
+        CHECK(((ULONG (WINAPI *)(void *))vt[7])(rt) == 0 /* IRTIR_TASK_NOT_RUNNING */, "IsRunning == NOT_RUNNING");
+        CHECK(((HRESULT (WINAPI *)(void *))vt[6])(rt) == E_FAIL, "IRunnableTask::Resume -> E_FAIL");
+        CHECK(((ULONG (WINAPI *)(void *))vt[7])(rt) == 0, "IsRunning == NOT_RUNNING after Resume");
+        CHECK(((HRESULT (WINAPI *)(void *))vt[6])(rt) == E_FAIL, "IRunnableTask::Resume repeated -> E_FAIL");
         ((ULONG (WINAPI *)(void *))vt[2])(rt);
     }
 

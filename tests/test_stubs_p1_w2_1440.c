@@ -942,6 +942,7 @@ typedef struct MockProvider {
     WCHAR value_buf[64];
     double range_val;
     int grid_r, grid_c;
+    IUnknown *host_prov;
 } MockProvider;
 
 static MockTextRange *make_mock_tr(void *enclosing, int pos);
@@ -1131,7 +1132,16 @@ static HRESULT WINAPI mp_GetProp(MockProvider *m, int pid, VARIANT *o)
     else if (pid == 30045 /* Value_Value */) { o->vt = VT_BSTR; o->bstrVal = SysAllocString(m->value_buf); }
     return S_OK;
 }
-static HRESULT WINAPI mp_GetHost(MockProvider *m, void **o) { (void)m; *o = NULL; return S_OK; }
+static HRESULT WINAPI mp_GetHost(MockProvider *m, void **o)
+{
+    if (m->host_prov) {
+        IUnknown_AddRef(m->host_prov);
+        *o = m->host_prov;
+    } else {
+        *o = NULL;
+    }
+    return S_OK;
+}
 
 static const void *const g_mp_simple[] = { (void *)mp_QI, (void *)mp_AddRef, (void *)mp_Release, (void *)mp_GetOpts, (void *)mp_GetPattern, (void *)mp_GetProp, (void *)mp_GetHost };
 static const void *const g_mp_invoke[] = { (void *)mp_inv_QI, (void *)mp_inv_AR, (void *)mp_inv_RL, (void *)mp_inv_Invoke };
@@ -1273,11 +1283,30 @@ static void test_uiautomation(void)
         pNodeRel(hnode);
     }
 
-    /* UiaIAccessibleFromProvider */
+    /* UiaIAccessibleFromProvider (hostless orphaned fragment vs hosted provider) */
+    typedef HRESULT (WINAPI *pfn_HostFromHwnd)(HWND, void **);
+    pfn_HostFromHwnd pHostFromHwnd = (pfn_HostFromHwnd)(void *)GetProcAddress(uia, "UiaHostProviderFromHwnd");
     IAccessible *acc = NULL;
     VARIANT varChild;
     VariantInit(&varChild);
     CHECK(pIAccFromProv(&mp.vtbl_simple, 0x99, &acc, &varChild) == E_INVALIDARG && !acc, "UiaIAccessibleFromProvider bad flags");
+    /* Hostless / rootless fragment: bridge returns S_OK but MSAA getters/DoDefaultAction fail without invoking */
+    hr = pIAccFromProv(&mp.vtbl_simple, 0, &acc, &varChild);
+    CHECK(hr == S_OK && acc != NULL && varChild.vt == VT_I4 && varChild.lVal == 0,
+          "UiaIAccessibleFromProvider(hostless) hr=%#lx", (unsigned long)hr);
+    if (acc) {
+        BSTR nm0 = NULL;
+        VARIANT rl0; VariantInit(&rl0);
+        int inv0 = mp.invoked;
+        CHECK(FAILED(acc->lpVtbl->get_accName(acc, varChild, &nm0)) && nm0 == NULL, "hostless get_accName fails");
+        CHECK(FAILED(acc->lpVtbl->get_accRole(acc, varChild, &rl0)) && rl0.vt == VT_EMPTY, "hostless get_accRole fails");
+        CHECK(FAILED(acc->lpVtbl->accDoDefaultAction(acc, varChild)) && mp.invoked == inv0, "hostless accDoDefaultAction no invoke");
+        REL(acc);
+        acc = NULL;
+    }
+    HWND uia_hw = CreateWindowExW(0, L"STATIC", L"UiaHost", 0, 0, 0, 10, 10, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    if (uia_hw && pHostFromHwnd) pHostFromHwnd(uia_hw, (void **)&mp.host_prov);
+    VariantInit(&varChild);
     hr = pIAccFromProv(&mp.vtbl_simple, 0, &acc, &varChild);
     CHECK(hr == S_OK && acc != NULL && varChild.vt == VT_I4 && varChild.lVal == 0,
           "UiaIAccessibleFromProvider hr=%#lx acc=%p vt=%u", (unsigned long)hr, (void *)acc, varChild.vt);
@@ -1315,6 +1344,8 @@ static void test_uiautomation(void)
 
         REL(acc);
     }
+    if (mp.host_prov) { IUnknown_Release(mp.host_prov); mp.host_prov = NULL; }
+    if (uia_hw) DestroyWindow(uia_hw);
 }
 
 /* ============================================================================

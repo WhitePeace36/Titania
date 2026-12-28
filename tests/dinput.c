@@ -135,7 +135,7 @@ static void test_enum(IDirectInput8A *di)
     IDirectInputDevice8A *dev = (IDirectInputDevice8A *)1;
     CHECK_HR(IDirectInput8_CreateDevice(di, &GUID_bogus, &dev, NULL), DIERR_DEVICENOTREG);
     CHECK_HR(IDirectInput8_CreateDevice(di, &GUID_SysKeyboard, NULL, NULL), E_POINTER);
-    CHECK_HR(IDirectInput8_ConfigureDevices(di, NULL, NULL, 0, NULL), DIERR_UNSUPPORTED);
+    CHECK_HR(IDirectInput8_ConfigureDevices(di, NULL, NULL, 0, NULL), E_POINTER);
 }
 
 static void test_keyboard(IDirectInput8A *di)

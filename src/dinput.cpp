@@ -2348,8 +2348,8 @@ public:
         pCh(fh);
         if (!read_ok) return DIERR_GENERIC;
         if (raw.size() < 12) return DIERR_INVALIDPARAM;
-        bool is_riff = (memcmp(raw.data(), "RIFF", 4) == 0 || memcmp(raw.data(), "FORM", 4) == 0);
-        if (!is_riff || memcmp(raw.data() + 8, "FORC", 4) != 0) return DIERR_INVALIDPARAM;
+        if (memcmp(raw.data(), "RIFF", 4) != 0 || memcmp(raw.data() + 8, "FORC", 4) != 0)
+            return DIERR_INVALIDPARAM;
         uint32_t riff_sz = tt_rd32_le(raw.data() + 4);
         uint64_t riff_end = (uint64_t)riff_sz + 8ull;
         /* Win11 26100 (S150-RP-09): truncated RIFF payload extending past EOF returns 0x8007001B. */
@@ -2370,7 +2370,7 @@ public:
         auto *effects = new (std::nothrow) std::vector<ParsedEff>();
         if (!effects) return DIERR_OUTOFMEMORY;
 
-        auto parse_efct_list = [&](const uint8_t *p, size_t len) {
+        auto parse_efct_list = [&](const uint8_t *p, size_t len) -> bool {
             ParsedEff pe{};
             bool has_data = false;
             size_t pos = 0;
@@ -2378,8 +2378,9 @@ public:
                 const uint8_t *cid = p + pos;
                 uint32_t csz = tt_rd32_le(p + pos + 4);
                 pos += 8;
-                if (csz > len - pos) break;
-                if (memcmp(cid, "data", 4) == 0 && csz >= 56) {
+                if (csz > len - pos) return false;
+                if (memcmp(cid, "data", 4) == 0) {
+                    if (csz < 56) return false;
                     memcpy(&pe.guid, p + pos, 16);
                     pe.eff.dwSize = sizeof(DIEFFECT_);
                     pe.eff.dwFlags = tt_rd32_le(p + pos + 16);
@@ -2392,26 +2393,27 @@ public:
                     pe.eff.cbTypeSpecificParams = tt_rd32_le(p + pos + 44);
                     pe.eff.dwStartDelay = tt_rd32_le(p + pos + 48);
                     uint32_t env_flag = tt_rd32_le(p + pos + 52);
+                    if (env_flag > 1u) return false;
                     size_t off = 56;
                     if (env_flag) {
-                        if (off + sizeof(DIENVELOPE_) > csz) break;
+                        if (off + sizeof(DIENVELOPE_) > csz) return false;
                         memcpy(&pe.env, p + pos + off, sizeof(DIENVELOPE_));
-                        pe.env.dwSize = sizeof(DIENVELOPE_);
+                        if (pe.env.dwSize != sizeof(DIENVELOPE_)) return false;
                         pe.has_env = true;
                         off += sizeof(DIENVELOPE_);
                     }
                     size_t ax_bytes = 0, dir_bytes = 0;
                     if (!tt::checked_mul((size_t)pe.eff.cAxes, sizeof(DWORD), &ax_bytes) ||
                         !tt::checked_mul((size_t)pe.eff.cAxes, sizeof(LONG), &dir_bytes) ||
-                        ax_bytes > csz - off) break;
+                        ax_bytes > csz - off) return false;
                     pe.axes.resize(pe.eff.cAxes);
                     if (ax_bytes) memcpy(pe.axes.data(), p + pos + off, ax_bytes);
                     off += ax_bytes;
-                    if (dir_bytes > csz - off) break;
+                    if (dir_bytes > csz - off) return false;
                     pe.dirs.resize(pe.eff.cAxes);
                     if (dir_bytes) memcpy(pe.dirs.data(), p + pos + off, dir_bytes);
                     off += dir_bytes;
-                    if (pe.eff.cbTypeSpecificParams > csz - off) break;
+                    if (pe.eff.cbTypeSpecificParams > csz - off) return false;
                     pe.spec.resize(pe.eff.cbTypeSpecificParams);
                     if (pe.eff.cbTypeSpecificParams) memcpy(pe.spec.data(), p + pos + off, pe.eff.cbTypeSpecificParams);
                     has_data = true;
@@ -2420,35 +2422,46 @@ public:
                     if (n) memcpy(pe.name, p + pos, n);
                     pe.name[n] = 0;
                 }
-                pos += csz + (csz & 1u);
+                size_t pad = ((csz & 1u) && (csz < len - pos)) ? 1u : 0u;
+                pos += (size_t)csz + pad;
             }
             if (has_data) effects->push_back(std::move(pe));
+            return true;
         };
 
+        bool riff_ok = true;
         size_t pos = 12;
         while (pos + 8 <= file_end) {
             const uint8_t *cid = raw.data() + pos;
             uint32_t csz = tt_rd32_le(raw.data() + pos + 4);
             pos += 8;
-            if (csz > file_end - pos) break;
-            if (memcmp(cid, "LIST", 4) == 0 && csz >= 4) {
-                if (memcmp(raw.data() + pos, "efct", 4) == 0) {
-                    parse_efct_list(raw.data() + pos + 4, csz - 4);
-                } else if (memcmp(raw.data() + pos, "efcs", 4) == 0) {
+            if (csz > file_end - pos) { riff_ok = false; break; }
+            if (memcmp(cid, "LIST", 4) == 0) {
+                if (csz < 4) { riff_ok = false; break; }
+                if (memcmp(raw.data() + pos, "efct", 4) == 0 || memcmp(raw.data() + pos, "eff ", 4) == 0) {
+                    if (!parse_efct_list(raw.data() + pos + 4, csz - 4)) { riff_ok = false; break; }
+                } else if (memcmp(raw.data() + pos, "efcs", 4) == 0 || memcmp(raw.data() + pos, "efcl", 4) == 0) {
                     size_t sp = pos + 4, send = pos + csz;
                     while (sp + 8 <= send) {
                         uint32_t sub_sz = tt_rd32_le(raw.data() + sp + 4);
                         sp += 8;
-                        if (sub_sz > send - sp) break;
-                        if (memcmp(raw.data() + sp - 8, "LIST", 4) == 0 && sub_sz >= 4 &&
-                            memcmp(raw.data() + sp, "efct", 4) == 0)
-                            parse_efct_list(raw.data() + sp + 4, sub_sz - 4);
-                        sp += sub_sz + (sub_sz & 1u);
+                        if (sub_sz > send - sp) { riff_ok = false; break; }
+                        if (memcmp(raw.data() + sp - 8, "LIST", 4) == 0) {
+                            if (sub_sz < 4) { riff_ok = false; break; }
+                            if (memcmp(raw.data() + sp, "efct", 4) == 0 || memcmp(raw.data() + sp, "eff ", 4) == 0) {
+                                if (!parse_efct_list(raw.data() + sp + 4, sub_sz - 4)) { riff_ok = false; break; }
+                            }
+                        }
+                        size_t spad = ((sub_sz & 1u) && (sub_sz < send - sp)) ? 1u : 0u;
+                        sp += (size_t)sub_sz + spad;
                     }
+                    if (!riff_ok) break;
                 }
             }
-            pos += csz + (csz & 1u);
+            size_t pad = ((csz & 1u) && (csz < file_end - pos)) ? 1u : 0u;
+            pos += (size_t)csz + pad;
         }
+        if (!riff_ok) { delete effects; return DIERR_INVALIDPARAM; }
 
         tt::UnwindUndo eff_undo(effects, [](void *p) { delete static_cast<std::vector<ParsedEff> *>(p); });
         auto cb = (enum_effects_file_cb)cb_raw;
@@ -3647,7 +3660,7 @@ public:
     HRESULT WINAPI ConfigureDevices(void *cb, void *params, DWORD flags, void *pvRef) override
     {
         (void)pvRef;
-        if (!params) return DIERR_UNSUPPORTED;
+        if (!params) return E_POINTER_;
         if (flags & ~DICD_EDIT) return DIERR_INVALIDPARAM;
         if (cb && !tt_code_callable(cb)) return DIERR_INVALIDPARAM;
         NTSTATUS pst = 0;

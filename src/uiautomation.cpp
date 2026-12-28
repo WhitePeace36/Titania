@@ -8024,9 +8024,37 @@ static LONG ct_to_msaa_role(int ct)
     }
 }
 
+static bool uia_provider_has_host_or_root(IRawElementProviderSimple_ *prov)
+{
+    if (!prov) return false;
+    if (tt_probe_com_slots(prov, {6})) {
+        IRawElementProviderSimple_ *host = nullptr;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = prov->get_HostRawElementProvider(&host); }
+        if (host) {
+            tt::com_release_safe(host);
+            if (hr == S_OK) return true;
+        }
+    }
+    IRawElementProviderFragment_ *frag = nullptr;
+    if (uia_qi_local(prov, IID_IRawElementProviderFragment_, &frag) == S_OK && frag) {
+        tt::UnwindUndo f_u(frag, uia_unwind_release);
+        IRawElementProviderFragmentRoot_ *root = nullptr;
+        HRESULT hr = E_FAIL;
+        if (tt_probe_com_slots(frag, {8})) { tt::AppCall app; hr = frag->get_FragmentRoot(&root); }
+        bool has_root = (hr == S_OK && root != nullptr);
+        if (root) tt::com_release_safe(root);
+        f_u.end();
+        tt::com_release_safe(frag);
+        if (has_root) return true;
+    }
+    return false;
+}
+
 class UiaProviderIAccessible final : public IAccessible_uia_ {
     LONG refs_ = 1;
     IRawElementProviderSimple_ *prov_ = nullptr;
+    bool attached_ = false;
 
     static bool is_self_child(const VARIANT &v)
     {
@@ -8035,6 +8063,7 @@ class UiaProviderIAccessible final : public IAccessible_uia_ {
     HRESULT get_prop(int prop_id, VARIANT *out)
     {
         tt_VariantInit(out);
+        if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         if (!prov_ || !tt_probe_com_slots(prov_, {5})) return E_FAIL;
         tt::AppCall app;
         return prov_->GetPropertyValue(prop_id, out);
@@ -8056,7 +8085,7 @@ class UiaProviderIAccessible final : public IAccessible_uia_ {
     }
 
 public:
-    explicit UiaProviderIAccessible(IRawElementProviderSimple_ *p) : prov_(p)
+    explicit UiaProviderIAccessible(IRawElementProviderSimple_ *p, bool attached = true) : prov_(p), attached_(attached)
     {
         if (prov_ && tt_probe_com_slots(prov_, {1})) { tt::AppCall app; prov_->AddRef(); }
     }
@@ -8121,7 +8150,8 @@ public:
         tt::com_release_safe(pfrag);
         if (qhr != S_OK || !psimp) return S_FALSE;
         tt::UnwindUndo ps_u(psimp, uia_unwind_release);
-        auto *wrap = new (std::nothrow) UiaProviderIAccessible(psimp);
+        bool attached = uia_provider_has_host_or_root(psimp);
+        auto *wrap = new (std::nothrow) UiaProviderIAccessible(psimp, attached);
         ps_u.end();
         tt::com_release_safe(psimp);
         if (!wrap) return E_OUTOFMEMORY;
@@ -8198,7 +8228,8 @@ public:
         tt::com_release_safe(cur);
         if (qhr != S_OK || !psimp) return S_FALSE;
         tt::UnwindUndo ps_u(psimp, uia_unwind_release);
-        auto *wrap = new (std::nothrow) UiaProviderIAccessible(psimp);
+        bool attached = uia_provider_has_host_or_root(psimp);
+        auto *wrap = new (std::nothrow) UiaProviderIAccessible(psimp, attached);
         ps_u.end();
         tt::com_release_safe(psimp);
         if (!wrap) return E_OUTOFMEMORY;
@@ -8210,6 +8241,7 @@ public:
         if (!pszName || !tt_mem_writable(pszName, sizeof(*pszName))) return E_INVALIDARG;
         *pszName = nullptr;
         if (!is_self_child(varChild)) return E_INVALIDARG;
+        if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         return get_bstr_prop(PROP_Name, PROP_Legacy_Name, pszName);
     }
     HRESULT WINAPI get_accValue(VARIANT varChild, BSTR *pszValue) override
@@ -8217,6 +8249,7 @@ public:
         if (!pszValue || !tt_mem_writable(pszValue, sizeof(*pszValue))) return E_INVALIDARG;
         *pszValue = nullptr;
         if (!is_self_child(varChild)) return E_INVALIDARG;
+        if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         return get_bstr_prop(PROP_Value_Value, PROP_Legacy_Value, pszValue);
     }
     HRESULT WINAPI get_accDescription(VARIANT varChild, BSTR *pszDescription) override
@@ -8224,6 +8257,7 @@ public:
         if (!pszDescription || !tt_mem_writable(pszDescription, sizeof(*pszDescription))) return E_INVALIDARG;
         *pszDescription = nullptr;
         if (!is_self_child(varChild)) return E_INVALIDARG;
+        if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         return get_bstr_prop(PROP_Legacy_Description, PROP_HelpText, pszDescription);
     }
     HRESULT WINAPI get_accRole(VARIANT varChild, VARIANT *pvarRole) override
@@ -8231,6 +8265,7 @@ public:
         if (!pvarRole || !tt_mem_writable(pvarRole, sizeof(*pvarRole))) return E_INVALIDARG;
         tt_VariantInit(pvarRole);
         if (!is_self_child(varChild)) return E_INVALIDARG;
+        if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         VARIANT v;
         if (get_prop(PROP_Legacy_Role, &v) == S_OK && v.vt == VT_I4 && v.lVal != 0) {
             *pvarRole = v;
@@ -8249,6 +8284,7 @@ public:
         if (!pvarState || !tt_mem_writable(pvarState, sizeof(*pvarState))) return E_INVALIDARG;
         tt_VariantInit(pvarState);
         if (!is_self_child(varChild)) return E_INVALIDARG;
+        if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         VARIANT v;
         if (get_prop(PROP_Legacy_State, &v) == S_OK && v.vt == VT_I4) { *pvarState = v; return S_OK; }
         tt_VariantClear(&v);
@@ -8270,6 +8306,7 @@ public:
         if (!pszHelp || !tt_mem_writable(pszHelp, sizeof(*pszHelp))) return E_INVALIDARG;
         *pszHelp = nullptr;
         if (!is_self_child(varChild)) return E_INVALIDARG;
+        if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         return get_bstr_prop(PROP_Legacy_Help, PROP_HelpText, pszHelp);
     }
     HRESULT WINAPI get_accHelpTopic(BSTR *pszHelpFile, VARIANT varChild, LONG *pidTopic) override
@@ -8284,12 +8321,14 @@ public:
         if (!pszKeyboardShortcut || !tt_mem_writable(pszKeyboardShortcut, sizeof(*pszKeyboardShortcut))) return E_INVALIDARG;
         *pszKeyboardShortcut = nullptr;
         if (!is_self_child(varChild)) return E_INVALIDARG;
+        if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         return get_bstr_prop(PROP_AccessKey, PROP_AcceleratorKey, pszKeyboardShortcut);
     }
     HRESULT WINAPI get_accFocus(VARIANT *pvarChild) override
     {
         if (!pvarChild || !tt_mem_writable(pvarChild, sizeof(*pvarChild))) return E_INVALIDARG;
         tt_VariantInit(pvarChild);
+        if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         VARIANT v;
         if (get_prop(PROP_HasKeyboardFocus, &v) == S_OK && v.vt == VT_BOOL && v.boolVal != 0) {
             tt_VariantClear(&v);
@@ -8311,11 +8350,13 @@ public:
         if (!pszDefaultAction || !tt_mem_writable(pszDefaultAction, sizeof(*pszDefaultAction))) return E_INVALIDARG;
         *pszDefaultAction = nullptr;
         if (!is_self_child(varChild)) return E_INVALIDARG;
+        if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         return get_bstr_prop(PROP_Legacy_DefaultAction, 0, pszDefaultAction);
     }
     HRESULT WINAPI accSelect(LONG flagsSelect, VARIANT varChild) override
     {
         if (!is_self_child(varChild)) return E_INVALIDARG;
+        if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         if (flagsSelect & 1 /* SELFLAG_TAKEFOCUS */) {
             IRawElementProviderFragment_ *frag = nullptr;
             if (uia_qi_local(prov_, IID_IRawElementProviderFragment_, &frag) == S_OK && frag) {
@@ -8355,6 +8396,7 @@ public:
             return E_INVALIDARG;
         *pxLeft = *pyTop = *pcxWidth = *pcyHeight = 0;
         if (!is_self_child(varChild)) return E_INVALIDARG;
+        if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         IRawElementProviderFragment_ *frag = nullptr;
         if (uia_qi_local(prov_, IID_IRawElementProviderFragment_, &frag) == S_OK && frag) {
             tt::UnwindUndo f_u(frag, uia_unwind_release);
@@ -8388,6 +8430,7 @@ public:
     HRESULT WINAPI accDoDefaultAction(VARIANT varChild) override
     {
         if (!is_self_child(varChild)) return E_INVALIDARG;
+        if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         if (!prov_ || !tt_probe_com_slots(prov_, {4})) return S_FALSE;
         IUnknown *pat = nullptr;
         { tt::AppCall app; prov_->GetPatternProvider(10000 /* Invoke */, &pat); }
@@ -8426,6 +8469,7 @@ public:
     HRESULT WINAPI put_accValue(VARIANT varChild, BSTR szValue) override
     {
         if (!is_self_child(varChild)) return E_INVALIDARG;
+        if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         if (!prov_ || !tt_probe_com_slots(prov_, {4})) return S_FALSE;
         IUnknown *pat = nullptr;
         { tt::AppCall app; prov_->GetPatternProvider(10002 /* Value */, &pat); }
@@ -8493,7 +8537,8 @@ static WINAPI HRESULT tt_UiaIAccessibleFromProvider(IRawElementProviderSimple_ *
         tt::com_release_safe(leg);
     }
 
-    auto *bridge = new (std::nothrow) UiaProviderIAccessible(prov);
+    bool attached = uia_provider_has_host_or_root(prov);
+    auto *bridge = new (std::nothrow) UiaProviderIAccessible(prov, attached);
     if (!bridge) return E_OUTOFMEMORY;
     *pacc = static_cast<IAccessible_uia_ *>(bridge);
     pvarChild->vt = VT_I4;

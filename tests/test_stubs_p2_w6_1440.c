@@ -687,7 +687,6 @@ static HRESULT WINAPI ma_status(MockAcp *t, T_TS_STATUS *s) { (void)t; s->dwDyna
 static HRESULT WINAPI ma_get_text(MockAcp *t, LONG s, LONG e, WCHAR *out, ULONG cchMax, ULONG *pcch,
                                   void *ri, ULONG cRi, ULONG *pcRi, LONG *pNext)
 {
-    (void)ri; (void)cRi;
     if (pcRi) *pcRi = 0;
     if (e < 0 || e > t->len) e = t->len;
     if (s < 0) s = 0;
@@ -696,6 +695,14 @@ static HRESULT WINAPI ma_get_text(MockAcp *t, LONG s, LONG e, WCHAR *out, ULONG 
     ULONG take = avail < cchMax ? avail : cchMax;
     if (out && take) memcpy(out, t->text + s, take * sizeof(WCHAR));
     if (pcch) *pcch = take;
+    if (ri && cRi > 0 && avail > 0) {
+        struct { ULONG uCount; DWORD type; } *runs = ri;
+        runs[0].uCount = avail;
+        runs[0].type = 0 /* TS_RT_PLAIN */;
+        if (pcRi) *pcRi = 1;
+        if (pNext) *pNext = s + (LONG)avail;
+        return S_OK;
+    }
     if (pNext) *pNext = s + (LONG)take;
     return S_OK;
 }
@@ -1062,8 +1069,8 @@ static void test_imm_and_msctf(void)
               "GetItemFloatingRect unregistered -> S_FALSE");
         MockLbItem item = { &g_mlb_vtbl };
         CHECK(lbim->lpVtbl->AddItem(lbim, &item) == S_OK, "LangBarItemMgr::AddItem");
-        CHECK(lbim->lpVtbl->GetItemFloatingRect(lbim, 0, &W6_LBAR_ITEM, &rc) == S_OK && rc.right > 0 && rc.bottom > 0,
-              "GetItemFloatingRect registered -> S_OK non-empty rect");
+        CHECK(lbim->lpVtbl->GetItemFloatingRect(lbim, 0, &W6_LBAR_ITEM, &rc) == S_FALSE && rc.right == 0 && rc.bottom == 0,
+              "GetItemFloatingRect registered non-floating -> S_FALSE zero rect");
         lbim->lpVtbl->RemoveItem(lbim, &item);
         lbim->lpVtbl->Release(lbim);
     }
@@ -1116,8 +1123,8 @@ static void test_dinput(void)
     if (!di) return;
 
     /* ConfigureDevices */
-    CHECK(IDirectInput8_ConfigureDevices(di, NULL, NULL, 0, NULL) == DIERR_UNSUPPORTED,
-          "ConfigureDevices(NULL) -> DIERR_UNSUPPORTED");
+    CHECK(IDirectInput8_ConfigureDevices(di, NULL, NULL, 0, NULL) == E_POINTER,
+          "ConfigureDevices(NULL) -> E_POINTER");
     DICONFIGUREDEVICESPARAMSW cdp = { 0 };
     cdp.dwSize = 16;
     CHECK(IDirectInput8_ConfigureDevices(di, NULL, &cdp, 0, NULL) == DIERR_INVALIDPARAM,
