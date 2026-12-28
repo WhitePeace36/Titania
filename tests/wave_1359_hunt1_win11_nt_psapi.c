@@ -690,10 +690,12 @@ static void test_stdcall_abi(void)
         RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaW1359Abi");
     }
 
-    /* NtCreateIRTimer / ZwCreateIRTimer (@12) */
+    /* NtCreateIRTimer / ZwCreateIRTimer (@12; Win11 26100 requires non-NULL TimerId, #7078/#7093) */
     HANDLE hIr1 = NULL, hIr2 = NULL;
-    CHECK(fIr(&hIr1, NULL, TIMER_ALL_ACCESS) == 0 && hIr1 != NULL, "NtCreateIRTimer(@12)");
-    CHECK(fZwIr(&hIr2, NULL, TIMER_ALL_ACCESS) == 0 && hIr2 != NULL, "ZwCreateIRTimer(@12)");
+    ULONG ir_id = 0;
+    CHECK(fIr(&hIr1, NULL, TIMER_ALL_ACCESS) == (NTSTATUS)0xC000000Du, "NtCreateIRTimer(NULL id)");
+    CHECK(fIr(&hIr1, &ir_id, TIMER_ALL_ACCESS) == 0 && hIr1 != NULL, "NtCreateIRTimer(@12)");
+    CHECK(fZwIr(&hIr2, &ir_id, TIMER_ALL_ACCESS) == 0 && hIr2 != NULL, "ZwCreateIRTimer(@12)");
     if (hIr1) CloseHandle(hIr1);
     if (hIr2) CloseHandle(hIr2);
 

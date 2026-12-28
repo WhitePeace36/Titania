@@ -2516,7 +2516,15 @@ static WINAPI NTSTATUS tt_NtCreateTimer2(HANDLE *out, void *reserved1, const OA 
 }
 static WINAPI NTSTATUS tt_NtCreateIRTimer(HANDLE *out, void *timer_id, ACCESS_MASK access)
 {
-    (void)timer_id;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    if (!TT_64) {
+        HANDLE zero = NULL;
+        memcpy(out, &zero, sizeof zero);
+    }
+    /* Win11 26100: TimerId (arg 2) is required; NULL returns STATUS_INVALID_PARAMETER. */
+    if (!timer_id) return ST_INVALID_PARAMETER;
+    if (!tt_probe_read_range(timer_id, sizeof(ULONG), &pst)) return pst;
     return nt_create_timer2_impl(out, NULL, NULL, 0, access);
 }
 static WINAPI NTSTATUS tt_NtSetTimer2(HANDLE h, const LONGLONG *due, const LONGLONG *period, const T2_SET_PARAMETERS_ *params)
@@ -2529,7 +2537,9 @@ static WINAPI NTSTATUS tt_NtSetTimer2(HANDLE h, const LONGLONG *due, const LONGL
         if (!tt_probe_read_range(params, sizeof *params, &st)) return st;
         T2_SET_PARAMETERS_ p;
         memcpy(&p, params, sizeof p);
-        if (p.Version != 0 || p.Reserved != 0) return (NTSTATUS)0xC00000F1; /* STATUS_INVALID_PARAMETER_3 */
+        /* Win11 26100: Version must be 0, Reserved is ignored padding, NoWakeTolerance >= 0 or -1. */
+        if (p.Version != 0 || (p.NoWakeTolerance < 0 && p.NoWakeTolerance != -1))
+            return (NTSTATUS)0xC00000F1; /* STATUS_INVALID_PARAMETER_3 */
     }
     if (period_val < 0) return ST_INVALID_PARAMETER;
     tt::Ref r;
@@ -3308,13 +3318,6 @@ struct PactObj {
 };
 void pact_destroy(void *p) { delete (PactObj *)p; }
 
-struct JOB_SET_ARRAY_ {
-    HANDLE JobHandle;
-    ULONG MemberLevel;
-    ULONG Flags;
-};
-static_assert(sizeof(JOB_SET_ARRAY_) == (sizeof(void *) == 8 ? 16 : 12), "JOB_SET_ARRAY size");
-
 } // namespace
 
 DWORD tt_session_rights(DWORD access) { return map_session_access(access); }
@@ -3449,24 +3452,11 @@ static WINAPI NTSTATUS tt_NtNotifyChangeSession(HANDLE session_h, ULONG change_s
     return ST_SUCCESS;
 }
 
+/* Deprecated legacy syscall: Win11 26100 unconditionally returns STATUS_NOT_SUPPORTED. */
 static WINAPI NTSTATUS tt_NtCreateJobSet(ULONG num_job, const void *user_job_set, ULONG flags)
 {
-    if (flags != 0 || num_job == 0 || num_job > 4096) return ST_INVALID_PARAMETER;
-    NTSTATUS pst = 0;
-    size_t total_bytes = (size_t)num_job * sizeof(JOB_SET_ARRAY_);
-    if (!tt_probe_read_range(user_job_set, total_bytes, &pst)) return pst;
-
-    const BYTE *base = (const BYTE *)user_job_set;
-    for (ULONG i = 0; i < num_job; i++) {
-        JOB_SET_ARRAY_ e{};
-        memcpy(&e, base + (size_t)i * sizeof(JOB_SET_ARRAY_), sizeof e);
-        if (e.Flags != 0 || e.MemberLevel == 0) return ST_INVALID_PARAMETER;
-        tt::Ref jr;
-        DWORD granted; if (NTSTATUS hst = tt_nt_ref_rights(e.JobHandle, TT_OBJ_CUSTOM, jr, &granted)) return hst;
-        if (jr->u.custom.kind != 'J') return ST_OBJECT_TYPE_MISMATCH;
-        if (granted && !(granted & 0x0001u /* JOB_OBJECT_ASSIGN_PROCESS */)) return ST_ACCESS_DENIED;
-    }
-    return ST_SUCCESS;
+    (void)num_job; (void)user_job_set; (void)flags;
+    return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
 }
 
 static WINAPI NTSTATUS tt_NtAcquireProcessActivityReference(HANDLE *out, HANDLE proc_h, ULONG activity_type)

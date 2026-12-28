@@ -686,6 +686,16 @@ static void test_h20_s1_35_sysadmin(void)
 
     const ULONG N = 65540u;
     if (pCompact) {
+        HANDLE htok = NULL;
+        TOKEN_PRIVILEGES tp = { 0 };
+        BOOL priv_ok = FALSE;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &htok)) {
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Luid.LowPart = 17; /* SeBackupPrivilege */
+            tp.Privileges[0].Luid.HighPart = 0;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            priv_ok = AdjustTokenPrivileges(htok, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS;
+        }
         HKEY hk = NULL;
         LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaH20S1CoreD", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hk, NULL);
         CHECK(rc == ERROR_SUCCESS && hk != NULL, "RegCreateKeyExW rc=%ld", rc);
@@ -694,11 +704,19 @@ static void test_h20_s1_35_sysadmin(void)
             if (keys) {
                 for (ULONG i = 0; i < N; i++) keys[i] = (HANDLE)hk;
                 NTSTATUS st = pCompact(N, keys);
-                CHECK(st == STATUS_SUCCESS, "NtCompactKeys(65540) st=0x%08lx", (unsigned long)st);
+                CHECK(priv_ok ? (st == STATUS_SUCCESS) : (st == (NTSTATUS)0xC0000061),
+                      "NtCompactKeys(65540) priv=%d st=0x%08lx", priv_ok, (unsigned long)st);
                 free(keys);
             }
             RegCloseKey(hk);
             RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaH20S1CoreD");
+        }
+        if (htok) {
+            if (priv_ok) {
+                tp.Privileges[0].Attributes = 0;
+                AdjustTokenPrivileges(htok, FALSE, &tp, 0, NULL, NULL);
+            }
+            CloseHandle(htok);
         }
     }
 

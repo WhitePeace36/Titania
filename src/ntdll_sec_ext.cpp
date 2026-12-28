@@ -314,8 +314,14 @@ static WINAPI DWORD tt_RtlLengthSid(const void *sid)
 static WINAPI BOOLEAN tt_RtlValidSid(const void *sid)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!sid || !probe_sid_read(sid, &st)) return FALSE;
-    return sid_valid(sid) ? TRUE : FALSE;
+    /* Win11 26100: RtlValidSid validates low nibble (Revision & 0xF) == 1 and SubAuthorityCount <= 15,
+     * while RtlConvertSidToUnicodeString/sid_copy still require exact Revision == 1. */
+    if (!sid || !tt_probe_read_range(sid, 2, &st)) return FALSE;
+    BYTE hdr[2];
+    tt_read_once(hdr, sid);
+    if ((hdr[0] & 0x0Fu) != 1u || hdr[1] > 15u) return FALSE;
+    if (!tt_probe_read_range(sid, 8u + 4u * (size_t)hdr[1], &st)) return FALSE;
+    return TRUE;
 }
 
 static WINAPI NTSTATUS tt_RtlInitializeSid(void *sid, const BYTE *auth, BYTE count)

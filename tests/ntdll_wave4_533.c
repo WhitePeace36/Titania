@@ -1198,21 +1198,14 @@ static void test_proc_obj_session(void)
     CHECKX(pNCSess(sh, 1, (const LONGLONG *)guard_page, 1, 2, 1, NULL, 0), ST_GUARD);
     CloseHandle(sh);
 
-    /* NtCreateJobSet */
+    /* NtCreateJobSet: deprecated on Win11 26100 -> STATUS_NOT_SUPPORTED (#7078) */
     HANDLE j1 = CreateJobObjectW(NULL, NULL);
     HANDLE j2 = CreateJobObjectW(NULL, NULL);
     CHECK(j1 != NULL && j2 != NULL);
     JOB_SET_ARR_ jsa[2] = { { j1, 1, 0 }, { j2, 2, 0 } };
-    CHECKX(pCJS(2, jsa, 0), ST_SUCCESS);
-    CHECKX(pCJS(0, jsa, 0), ST_INVALID_PARAMETER);
-    CHECKX(pCJS(2, jsa, 1), ST_INVALID_PARAMETER);
-    jsa[1].MemberLevel = 0;
-    CHECKX(pCJS(2, jsa, 0), ST_INVALID_PARAMETER);
-    jsa[1].MemberLevel = 2;
-    jsa[1].JobHandle = (HANDLE)(LONG_PTR)-1;
-    CHECKX(pCJS(2, jsa, 0), ST_OBJECT_TYPE_MISMATCH);
-    arm_guard(guard_page);
-    CHECKX(pCJS(1, (const JOB_SET_ARR_ *)guard_page, 0), ST_GUARD);
+    CHECKX(pCJS(2, jsa, 0), ST_NOT_SUPPORTED);
+    CHECKX(pCJS(0, NULL, 0), ST_NOT_SUPPORTED);
+    CHECKX(pCJS(2, jsa, 1), ST_NOT_SUPPORTED);
     CloseHandle(j2);
     CloseHandle(j1);
 

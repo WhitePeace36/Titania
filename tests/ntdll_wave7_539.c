@@ -220,7 +220,7 @@ static void test_raw(HANDLE file)
     CHECKX(((f5_t)emit_raw(5, 0x00e2, 5))(0, 0, 0, 0, (ULONG_PTR)&rl), ST_NOT_SUPPORTED);     /* NtDirectGraphicsCall */
     CHECKX(rl, 0);
     CHECKX(((f2_t)emit_raw(6, 0x01e2, 2))(16, 0), ST_INVALID_PARAMETER);           /* NtVdmControl */
-    CHECKX(((f2_t)emit_raw(7, 0x009e, 2))(0, 0), ST_SUCCESS);                      /* NtCompactKeys */
+    CHECKX(((f2_t)emit_raw(7, 0x009e, 2))(0, 0), ST_PRIVILEGE_NOT_HELD);           /* NtCompactKeys (SeBackupPrivilege, #7078) */
     CHECKX(((f1_t)emit_raw(8, 0x01c3, 1))((ULONG_PTR)"seed!!"), ST_ACCESS_DENIED); /* NtSetUuidSeed */
     CHECKX(((f0_t)emit_raw(9, 0x0195, 0))(), ST_PRIVILEGE_NOT_HELD);              /* NtSerializeBoot */
 }
@@ -253,15 +253,9 @@ static void test_registry(void)
     HKEY wk = NULL;
     CHECKX(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Wave7Test", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &wk, NULL), 0);
 
-    /* NtCompactKeys: count 0, real keys, elevated rights check (M2), pseudo/invalid handles, bad array pointers */
-    CHECKX(pCK(0, NULL), ST_SUCCESS);
+    /* NtCompactKeys: probes before SeBackupPrivilege; privilege gate before handle validation (Win11 26100, #7078) */
     HANDLE ks[2] = { (HANDLE)wk, (HANDLE)wk };
-    CHECKX(pCK(2, ks), ST_SUCCESS);
-    CHECKX(zCK(1, ks), ST_SUCCESS);
-    CHECKX(pCK(1, &sys), ST_ACCESS_DENIED);   /* sys opened KEY_READ only -> lacks KEY_SET_VALUE|KEY_CREATE_SUB_KEY */
-    for (int i = 0; i < 5; i++) { HANDLE p = pseudo[i]; CHECKX(pCK(1, &p), ST_OBJECT_TYPE_MISMATCH); }
     HANDLE bogus = BOGUS_HANDLE;
-    CHECKX(pCK(1, &bogus), ST_INVALID_HANDLE);
     CHECKX(pCK(1, NULL), ST_AV);
     arm_guard(guard_page);
     CHECKX(pCK(1, (HANDLE *)(guard_page + 1)), ST_MISALIGNED);
@@ -272,6 +266,9 @@ static void test_registry(void)
 #else
     CHECKX(pCK(0xFFFFFFFFu, ks), ST_INVALID_PARAMETER); /* 0xFFFFFFFF * 4 overflows 32-bit size_t */
 #endif
+    CHECKX(pCK(0, NULL), ST_PRIVILEGE_NOT_HELD);
+    CHECKX(pCK(1, &bogus), ST_PRIVILEGE_NOT_HELD);
+    CHECKX(pCK(1, ks), ST_PRIVILEGE_NOT_HELD);
 
     /* NtInitializeRegistry: boot-time only */
     CHECKX(pInit(0), ST_ACCESS_DENIED);
@@ -358,8 +355,14 @@ static void test_registry(void)
     }
     if (ctl) pClose(ctl);
 
-    /* NtCompressKey: SeBackupPrivilege, then a hive's root */
+    /* NtCompactKeys & NtCompressKey: SeBackupPrivilege, then handle / rights / hive-root checks */
     if (backup) {
+        CHECKX(pCK(0, NULL), ST_SUCCESS);
+        CHECKX(pCK(2, ks), ST_SUCCESS);
+        CHECKX(zCK(1, ks), ST_SUCCESS);
+        CHECKX(pCK(1, &sys), ST_ACCESS_DENIED);   /* sys opened KEY_READ only -> lacks KEY_SET_VALUE|KEY_CREATE_SUB_KEY */
+        for (int i = 0; i < 5; i++) { HANDLE p = pseudo[i]; CHECKX(pCK(1, &p), ST_OBJECT_TYPE_MISMATCH); }
+        CHECKX(pCK(1, &bogus), ST_INVALID_HANDLE);
         CHECKX(pCmp(sys), ST_SUCCESS);
         CHECKX(pCmp(HKEY_CURRENT_USER), ST_SUCCESS);
         CHECKX(pCmp(ccs), ST_INVALID_PARAMETER);

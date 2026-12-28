@@ -818,19 +818,16 @@ static void test_undocumented_19(void)
     SetLastError(0);
     CHECK(!pCloseSys(hEv) && GetLastError() == ERROR_INVALID_HANDLE, "CloseSystemHandle(already closed)");
 
-    /* CreateJobSet */
+    /* CreateJobSet: wraps deprecated NtCreateJobSet -> ERROR_NOT_SUPPORTED on Win11 26100 (#7078) */
     HANDLE j1 = CreateJobObjectW(NULL, NULL);
     HANDLE j2 = CreateJobObjectW(NULL, NULL);
     CHECK(j1 && j2, "CreateJobObjectW");
     if (j1 && j2) {
         JOB_SET_ARRAY_T arr[2] = { { j1, 1, 0 }, { j2, 2, 0 } };
-        CHECK(pJobSet(2, arr, 0), "CreateJobSet valid 2 jobs");
         SetLastError(0);
-        CHECK(!pJobSet(2, arr, 1) && GetLastError() == ERROR_INVALID_PARAMETER, "CreateJobSet bad flags");
+        CHECK(!pJobSet(2, arr, 0) && GetLastError() == ERROR_NOT_SUPPORTED, "CreateJobSet -> ERROR_NOT_SUPPORTED");
         SetLastError(0);
-        CHECK(!pJobSet(0, arr, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "CreateJobSet 0 count");
-        SetLastError(0);
-        CHECK(!pJobSet(1, (JOB_SET_ARRAY_T *)0x1234, 0) && GetLastError() == ERROR_NOACCESS, "CreateJobSet bad ptr");
+        CHECK(!pJobSet(0, NULL, 0) && GetLastError() == ERROR_NOT_SUPPORTED, "CreateJobSet(0,NULL,0) -> ERROR_NOT_SUPPORTED");
         CloseHandle(j1);
         CloseHandle(j2);
     }

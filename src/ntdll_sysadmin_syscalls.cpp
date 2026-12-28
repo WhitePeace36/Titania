@@ -789,6 +789,8 @@ static WINAPI NTSTATUS tt_NtCompactKeys(ULONG count, const HANDLE *keys)
     size_t bytes = 0;
     if (__builtin_mul_overflow((size_t)count, sizeof(HANDLE), &bytes)) return ST_INVALID_PARAMETER;
     if (count && !rd(keys, bytes, sizeof(HANDLE), &st)) return st;
+    /* Win11 26100: SeSinglePrivilegeCheck(SeBackupPrivilege) precedes handle lookup. */
+    if (priv_missing(SE_BACKUP)) return ST_PRIVILEGE_NOT_HELD;
     HANDLE chunk[256];
     for (ULONG done = 0; done < count; ) {
         ULONG n = count - done > 256u ? 256u : (count - done);

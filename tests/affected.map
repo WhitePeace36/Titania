@@ -18955,3 +18955,11 @@ src/snmp_net_ext.cpp                 ^test_fuzz_f23_f24_1440\b
 src/mpr.cpp                          ^test_fuzz_f23_f24_1440\b
 src/httpapi.cpp                      ^test_fuzz_f23_f24_1440\b
 tests/test_fuzz_f23_f24_1440.c       ^test_fuzz_f23_f24_1440\b
+
+# test_fuzz_r10_1440: Pass-2 Win11 26100 Wave R10 (ntdll_rtl_ext, ntdll_sec_ext, ntdll_obj, ntdll_vm, ntdll_sysadmin_syscalls)
+src/ntdll_rtl_ext.cpp                 ^test_fuzz_r10_1440\b
+src/ntdll_sec_ext.cpp                 ^test_fuzz_r10_1440\b
+src/ntdll_obj.cpp                     ^test_fuzz_r10_1440\b
+src/ntdll_vm.cpp                      ^test_fuzz_r10_1440\b
+src/ntdll_sysadmin_syscalls.cpp       ^test_fuzz_r10_1440\b
+tests/test_fuzz_r10_1440.c            ^test_fuzz_r10_1440\b

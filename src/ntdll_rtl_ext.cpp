@@ -269,10 +269,10 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
         WORD hdr = 0;
         memcpy(&hdr, sc, 2);
         sc += 2;
-        if (!hdr) {
-            if (sc == src + 2) return ST_BAD_COMPRESSION_BUFFER; /* no chunk before the end marker */
-            goto done;
-        }
+        /* Win11 26100: 0x0000 terminates the stream only after at least one chunk; as the first header it falls
+         * through as a 1-byte stored chunk (so 2-byte {0,0} still fails with STATUS_BAD_COMPRESSION_BUFFER,
+         * while {0,0,x,...} decodes 1 byte and stops). */
+        if (!hdr && sc > src + 2) goto done;
         ULONG csz = (hdr & 0xFFFu) + 1u;
         if ((size_t)(se - sc) < csz) return ST_BAD_COMPRESSION_BUFFER;
         if (is_fragment && !(hdr & 0x8000u) && csz != 0x1000u) return ST_BAD_COMPRESSION_BUFFER;
@@ -296,7 +296,8 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
             ULONG cp = csz < (ULONG)(de - dc) ? csz : (ULONG)(de - dc);
             memcpy(dc, sc, cp);
             dc += cp;
-            if (cp < csz) goto done;
+            /* A stored chunk shorter than 4 KiB is the final chunk; ignore trailing bytes (Win11 26100). */
+            if (cp < csz || csz < 0x1000u) goto done;
         }
         sc += csz;
     }

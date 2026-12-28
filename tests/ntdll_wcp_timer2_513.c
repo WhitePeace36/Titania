@@ -436,10 +436,12 @@ static void test_timer2(void *ro_page, void *guard_page)
         CloseHandle(h);
     }
 
-    /* Type isolation: IRTimer vs legacy Timer */
+    /* Type isolation: IRTimer vs legacy Timer (Win11 26100: NtCreateIRTimer requires non-NULL TimerId, #7078) */
     HANDLE hIr = NULL, hNotif = NULL, hLeg = NULL;
-    CHECKX(fnCreateIRTimer(&hIr, NULL, TIMER_ALL_ACCESS), ST_SUCCESS);
-    CHECKX(fnZwCreateIRTimer(&hNotif, NULL, TIMER_ALL_ACCESS), ST_SUCCESS);
+    ULONG ir_id = 0;
+    CHECKX(fnCreateIRTimer(&hIr, NULL, TIMER_ALL_ACCESS), ST_INVALID_PARAMETER);
+    CHECKX(fnCreateIRTimer(&hIr, &ir_id, TIMER_ALL_ACCESS), ST_SUCCESS);
+    CHECKX(fnZwCreateIRTimer(&hNotif, &ir_id, TIMER_ALL_ACCESS), ST_SUCCESS);
     CloseHandle(hNotif);
     CHECKX(fnCreateTimer2(&hNotif, NULL, NULL, EX_TIMER_NOTIF, TIMER_ALL_ACCESS), ST_SUCCESS);
     CHECKX(fnCreateTimer(&hLeg, TIMER_ALL_ACCESS, NULL, 0), ST_SUCCESS);
@@ -463,8 +465,10 @@ static void test_timer2(void *ro_page, void *guard_page)
     CHECKX(fnSetTimer2((HANDLE)(ULONG_PTR)0x7FFF0, &due, NULL, (T2_SET_PARAMETERS_ *)(ULONG_PTR)0xDEAD0000u), ST_ACCESS_VIOLATION);
     T2_SET_PARAMETERS_ bad_sp = { 1, 0, 0 };
     CHECKX(fnSetTimer2((HANDLE)(ULONG_PTR)0x7FFF0, &due, NULL, &bad_sp), (NTSTATUS)0xC00000F1);
-    bad_sp.Version = 0; bad_sp.Reserved = 1;
+    bad_sp.Version = 0; bad_sp.Reserved = 0; bad_sp.NoWakeTolerance = -2;
     CHECKX(fnSetTimer2((HANDLE)(ULONG_PTR)0x7FFF0, &due, NULL, &bad_sp), (NTSTATUS)0xC00000F1);
+    T2_SET_PARAMETERS_ res_sp = { 0, 1, 0 };
+    CHECKX(fnSetTimer2(hNotif, &due, NULL, &res_sp), ST_SUCCESS); /* Win11 26100 ignores Reserved padding (#7078) */
     LARGE_INTEGER neg_per; neg_per.QuadPart = -1;
     CHECKX(fnSetTimer2(hIr, &due, &neg_per, NULL), ST_INVALID_PARAMETER);
 
@@ -549,7 +553,7 @@ static void test_timer2(void *ro_page, void *guard_page)
 
     HANDLE hRaw1 = NULL, hRaw2 = NULL;
     CHECKX(rawCreateT2(&hRaw1, NULL, NULL, EX_TIMER_NOTIF | EX_TIMER_HIGH_RES, TIMER_ALL_ACCESS), ST_SUCCESS);
-    CHECKX(rawCreateIR(&hRaw2, NULL, TIMER_ALL_ACCESS), ST_SUCCESS);
+    CHECKX(rawCreateIR(&hRaw2, &ir_id, TIMER_ALL_ACCESS), ST_SUCCESS);
     due.QuadPart = -150000LL;
     CHECKX(rawSetT2(hRaw1, &due, NULL, &ok_sp), ST_SUCCESS);
     CHECKX(fnWaitSingle(hRaw1, FALSE, &to2s), ST_SUCCESS);

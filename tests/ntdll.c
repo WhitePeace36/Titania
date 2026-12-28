@@ -719,12 +719,12 @@ static void test_sections(void)
     CHECK(pNtAreMappedFilesTheSame(v, pv) == CONFLICT && pNtAreMappedFilesTheSame(pv, v) == CONFLICT);
     CHECK(pNtAreMappedFilesTheSame(v, rv) == CONFLICT);   /* reserved private memory is an allocation too */
     CHECK(pNtAreMappedFilesTheSame(pv, pv) == CONFLICT);
-    /* NtFlushVirtualMemory: private memory has no file (STATUS_NOT_MAPPED_DATA), FlushViewOfFile accepts it;
-     * size 0 flushes to the end of the view. bug: private memory succeeded, FlushViewOfFile never failed */
+    /* NtFlushVirtualMemory: private memory is not a mapped view (STATUS_NOT_MAPPED_VIEW = 0xC0000019 on Win11 26100, #7078);
+     * size 0 flushes to the end of the view. */
     SIZE_T fs = 0; void *fb = (char *)v + 0x10; IOSB io;
     CHECK(pNtFlushVirtualMemory(self, &fb, &fs, &io) == 0 && fb == v && fs == 0x1000);
     fb = pv; fs = 0x1000;
-    CHECK(pNtFlushVirtualMemory(self, &fb, &fs, &io) == (NTSTATUS)0xC0000088 && fb == pv);
+    CHECK(pNtFlushVirtualMemory(self, &fb, &fs, &io) == (NTSTATUS)0xC0000019 && fb == pv);
     SetLastError(0);
     CHECK(!FlushViewOfFile(pv, 0x1000) && GetLastError() == ERROR_INVALID_ADDRESS);
     CHECK(FlushViewOfFile(v, 0) && FlushViewOfFile((char *)v + 0x100, 0x10));

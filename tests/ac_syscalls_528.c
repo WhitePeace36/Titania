@@ -781,7 +781,9 @@ static void test_timers(void)
     ste_t ste = (ste_t)ntn("SetTimerEx"), zste = (ste_t)zwp("SetTimerEx");
     wso_t wso = (wso_t)ntp("NtWaitForSingleObject");
     HANDLE ir = NULL, t = NULL;
-    CHECKX(cir(&ir, NULL, TIMER_ALL_ACCESS), ST_SUCCESS);
+    ULONG ir_id = 0;
+    CHECKX(cir(&ir, NULL, TIMER_ALL_ACCESS), ST_INVALID_PARAMETER);
+    CHECKX(cir(&ir, &ir_id, TIMER_ALL_ACCESS), ST_SUCCESS);
     CHECKX(ct(&t, TIMER_ALL_ACCESS, NULL, 0 /* NotificationTimer */), ST_SUCCESS);
     LARGE_INTEGER soon = { .QuadPart = -100000 }, later = { .QuadPart = -100000000 }, wait2s = { .QuadPart = -20000000 },
                   wait50 = { .QuadPart = -500000 };

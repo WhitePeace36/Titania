@@ -376,18 +376,21 @@ static void test_ntdeep_parity(void)
     CHECK(pAtDel(atbl, a1) == ST_WAS_LOCKED, "pinned atom cannot be deleted");
     CHECK(pAtDestroy(atbl) == ST_OK, "RtlDestroyAtomTable");
 
-    /* 2. NtSetTimer2 bad Version / Reserved -> STATUS_INVALID_PARAMETER_3 (0xC00000F1) */
+    /* 2. NtSetTimer2 bad Version / negative NoWakeTolerance != -1 -> STATUS_INVALID_PARAMETER_3 (0xC00000F1);
+     * Win11 26100 ignores Reserved padding (#7078) */
     HANDLE ht2 = NULL;
     CHECK(pT2Create(&ht2, NULL, NULL, 0, 0x1F0003u) == ST_OK && ht2 != NULL, "NtCreateTimer2");
     LONGLONG due = -100000000LL;
     T2_SET_PARAMS_ sp_ok = { 0, 0, 0 };
     T2_SET_PARAMS_ sp_ver = { 99, 0, 0 };
     T2_SET_PARAMS_ sp_res = { 0, 1, 0 };
+    T2_SET_PARAMS_ sp_nw_bad = { 0, 0, -2 };
     T2_CANCEL_PARAMS_ cp_ok = { 0, 0 };
     CHECK(pT2Set(ht2, &due, NULL, &sp_ok) == ST_OK, "NtSetTimer2 ok");
+    CHECK(pT2Set(ht2, &due, NULL, &sp_res) == ST_OK, "NtSetTimer2 non-zero reserved accepted (Win11 26100)");
     CHECK(pT2Cancel(ht2, &cp_ok) == ST_OK, "NtCancelTimer2 ok");
     CHECK(pT2Set(ht2, &due, NULL, &sp_ver) == ST_INVALID_PARAMETER_3, "NtSetTimer2 bad version -> 0xC00000F1");
-    CHECK(pT2Set(ht2, &due, NULL, &sp_res) == ST_INVALID_PARAMETER_3, "NtSetTimer2 bad reserved -> 0xC00000F1");
+    CHECK(pT2Set(ht2, &due, NULL, &sp_nw_bad) == ST_INVALID_PARAMETER_3, "NtSetTimer2 bad NoWakeTolerance -> 0xC00000F1");
     pNtClose(ht2);
 
     /* 3. NtQueryWnfStateData: NULL state -> 0xC0000005; NULL size -> 0xC000000D; bad-format name -> 0xC000000D without clobbering */
