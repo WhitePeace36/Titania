@@ -2229,7 +2229,7 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
         ustr s, t, cur_srcp;
     };
     CommitState *st = nullptr;
-    tt::UnwindUndo st_undo(nullptr, [](void *p) { delete static_cast<CommitState *>(p); }, /*at_end=*/true);
+    tt::UnwindUndo st_undo(nullptr, [](void *p) { delete static_cast<CommitState *>(p); });
     {
         auto q = queue_of(h);
         if (!q) { set_error(ERR_INVALID_HANDLE); return FALSE; }
@@ -8207,7 +8207,7 @@ WINAPI LONG tt_DriverStoreEnumDriverPackageW(BOOL (WINAPI *callback)(const WCHAR
     if (!tt_code_callable((const void *)callback)) return HR_E_INVALIDARG;
     auto *infs = new (std::nothrow) std::vector<ustr>(collect_driver_store_infs());
     if (!infs) return (LONG)0x8007000Eu;
-    tt::UnwindUndo infs_undo(infs, [](void *v) { delete (std::vector<ustr> *)v; }, true);
+    tt::UnwindUndo infs_undo(infs, [](void *v) { delete (std::vector<ustr> *)v; });
     for (const ustr &p : *infs) {
         size_t nb = (p.size() + 1) * sizeof(WCHAR);
         WCHAR *gp = (WCHAR *)tt_heap_alloc(nb, false);
@@ -8230,7 +8230,7 @@ WINAPI LONG tt_DriverStoreEnumDriverPackageA(BOOL (WINAPI *callback)(const char 
     if (!tt_code_callable((const void *)callback)) return HR_E_INVALIDARG;
     auto *infs = new (std::nothrow) std::vector<ustr>(collect_driver_store_infs());
     if (!infs) return (LONG)0x8007000Eu;
-    tt::UnwindUndo infs_undo(infs, [](void *v) { delete (std::vector<ustr> *)v; }, true);
+    tt::UnwindUndo infs_undo(infs, [](void *v) { delete (std::vector<ustr> *)v; });
     for (const ustr &p : *infs) {
         char *ga = nullptr;
         {
@@ -8621,7 +8621,7 @@ WINAPI BOOL tt_StringTableEnum(void *h, void *extra_buf, DWORD extra_buf_size,
             off += rec;
         }
     }
-    tt::UnwindUndo snap_undo(snap, [](void *v) { delete (std::vector<SnapEntry> *)v; }, true);
+    tt::UnwindUndo snap_undo(snap, [](void *v) { delete (std::vector<SnapEntry> *)v; });
     for (const auto &e : *snap) {
         DWORD copy_sz = 0;
         void *ex_ptr = nullptr;

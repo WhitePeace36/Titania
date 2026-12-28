@@ -1244,7 +1244,7 @@ public:
         refs.hold(b, guest_unlock_buf);
         if (len && (!p || !tt_mem_readable(p, len))) return E_POINTER;
         AVPacket *pkt = av.av_packet_alloc();
-        tt::UnwindUndo pkt_undo(pkt, [](void *x) { AVPacket *q = (AVPacket *)x; av.av_packet_free(&q); }, /*at_end=*/true);
+        tt::UnwindUndo pkt_undo(pkt, [](void *x) { AVPacket *q = (AVPacket *)x; av.av_packet_free(&q); });
         if (pkt && av.av_new_packet(pkt, (int)len) >= 0) {
             if (len) memcpy(pkt->data, p, len);
             UINT clean = 0;
@@ -1334,7 +1334,7 @@ public:
         fill_planes(s->in_pix, s->in_swap, scan0, pitch, s->in_h, data, lines);
         AVFrame *f = av.av_frame_alloc();
         if (!f) return E_OUTOFMEMORY;
-        tt::UnwindUndo f_undo(f, [](void *x) { AVFrame *q = (AVFrame *)x; av.av_frame_free(&q); }, /*at_end=*/true);
+        tt::UnwindUndo f_undo(f, [](void *x) { AVFrame *q = (AVFrame *)x; av.av_frame_free(&q); });
         if (s->mode == Stream::CONVERT) {
             for (int i = 0; i < 4; i++) { f->data[i] = data[i]; f->linesize[i] = lines[i]; }
             f->width = s->in_w; f->height = s->in_h; f->format = s->in_pix; f->pts = t; f->duration = d;
@@ -1391,7 +1391,7 @@ public:
                 av.av_channel_layout_uninit(&q->ch_layout);
                 q->extended_data = nullptr;
                 av.av_frame_free(&q);
-            }, /*at_end=*/true);
+            });
             f->data[0] = p; f->extended_data = f->data; f->linesize[0] = (int)len;
             f->nb_samples = n; f->format = s->in_sfmt; f->sample_rate = s->in_rate; f->pts = t;
             tt_av_set_ch_layout(&f->ch_layout, s->in_ch, s->in_mask);
@@ -1533,7 +1533,7 @@ public:
         if (end && av.avcodec_send_frame(c, nullptr) < 0) return E_FAIL;
         AVPacket *pkt = av.av_packet_alloc();
         if (!pkt) return E_OUTOFMEMORY;
-        tt::UnwindUndo pkt_undo(pkt, [](void *x) { AVPacket *q = (AVPacket *)x; av.av_packet_free(&q); }, /*at_end=*/true);
+        tt::UnwindUndo pkt_undo(pkt, [](void *x) { AVPacket *q = (AVPacket *)x; av.av_packet_free(&q); });
         HRESULT hr = S_OK;
         for (;;) {
             int r = av.avcodec_receive_packet(c, pkt);

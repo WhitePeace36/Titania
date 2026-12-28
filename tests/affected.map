@@ -19425,3 +19425,13 @@ src/winrt_classes_ext.cpp             ^test_winrt_sxs_sta_1440\b
 src/wgi.cpp                           ^test_winrt_sxs_sta_1440\b
 src/coremessaging.cpp                 ^test_winrt_sxs_sta_1440\b
 tests/test_winrt_sxs_sta_1440.c       ^test_winrt_sxs_sta_1440\b
+# test_h24_recent_1440: Bug Hunt 24 recent-diff UnwindUndo at_end=false, HeapCreateTagsW >256, GdiplusStartup dynamic tokens
+src/setupapi_inf.cpp                  ^test_h24_recent_1440\b
+src/winmm_midi.cpp                    ^test_h24_recent_1440\b
+src/winmm_wave.cpp                    ^test_h24_recent_1440\b
+src/p2_inst_ext.cpp                   ^test_h24_recent_1440\b
+src/audio.cpp                         ^test_h24_recent_1440\b
+src/mfwriter.cpp                      ^test_h24_recent_1440\b
+src/kernel32_nls_cal_ext.cpp          ^test_h24_recent_1440\b
+src/gdiplus.cpp                       ^test_h24_recent_1440\b
+tests/test_h24_recent_1440.c          ^test_h24_recent_1440\b

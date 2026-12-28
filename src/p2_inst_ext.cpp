@@ -2371,7 +2371,7 @@ static WINAPI BOOL tt_WIMCopyFile(const WCHAR *existing, const WCHAR *dest, void
         raw->ud = std::move(ud);
         total = (uint64_t)st.st_size;
     }
-    tt::UnwindUndo copy_undo(raw, [](void *p) { delete static_cast<WimCopyState *>(p); }, true);
+    tt::UnwindUndo copy_undo(raw, [](void *p) { delete static_cast<WimCopyState *>(p); });
     uint64_t copied = 0;
     bool ok = true;
     while (true) {
@@ -6013,7 +6013,7 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
         work->stream_sz = inputs[matched].stream_sz;
     }
 
-    tt::UnwindUndo work_undo(work, [](void *p) { delete static_cast<Pa19DecodeWork *>(p); }, true);
+    tt::UnwindUndo work_undo(work, [](void *p) { delete static_cast<Pa19DecodeWork *>(p); });
     auto finish = [&](DWORD code) -> DWORD {
         work_undo.end();
         delete work;
@@ -6094,7 +6094,7 @@ struct Pa19FileWork {
 static BOOL apply_pa19_files_work(Pa19FileWork *fw, ULONG apply_flags,
                                   patch_progress_cb_t cb, void *cb_ctx, bool test_only)
 {
-    tt::UnwindUndo undo(fw, [](void *p) { delete static_cast<Pa19FileWork *>(p); }, true);
+    tt::UnwindUndo undo(fw, [](void *p) { delete static_cast<Pa19FileWork *>(p); });
     auto finish = [&](BOOL ok, DWORD err) -> BOOL {
         undo.end();
         delete fw;
@@ -6158,7 +6158,7 @@ static BOOL apply_pa19_handles(HANDLE h_patch, HANDLE h_old, HANDLE h_new,
     struct HandleBufs { tt::TryBuf patch_data, old_data; };
     HandleBufs *hb = new (std::nothrow) HandleBufs();
     if (!hb) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    tt::UnwindUndo undo(hb, [](void *p) { delete static_cast<HandleBufs *>(p); }, true);
+    tt::UnwindUndo undo(hb, [](void *p) { delete static_cast<HandleBufs *>(p); });
     auto finish = [&](BOOL ok, DWORD err) -> BOOL {
         undo.end();
         delete hb;

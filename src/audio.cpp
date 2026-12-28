@@ -326,7 +326,7 @@ DWORD WINAPI notify_main(void *)
             nq.crashed = true;
             if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
         }
-        delete static_cast<Job *>(p);
+        if (!tt_unwind_ending) delete static_cast<Job *>(p);
     }, true);
     struct UnlockGuard {
         pthread_mutex_t &m;
@@ -614,7 +614,7 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
     notify_post([kind, id, state, flow]() {
         auto *cbs = new (std::nothrow) std::vector<IMMNotificationClient *>();
         if (!cbs) return;
-        tt::UnwindUndo cbs_undo(cbs, [](void *p) { delete static_cast<std::vector<IMMNotificationClient *> *>(p); }, true);
+        tt::UnwindUndo cbs_undo(cbs, [](void *p) { delete static_cast<std::vector<IMMNotificationClient *> *>(p); });
         pthread_mutex_lock(&be.lock);
         *cbs = be.dev_cbs;
         pthread_mutex_unlock(&be.lock);
@@ -1564,7 +1564,7 @@ struct SessionRef {
     Session *s;
     tt::UnwindUndo undo;
     __attribute__((always_inline)) explicit SessionRef(Session *p = nullptr)
-        : s(p), undo(p, [](void *q) { session_release(static_cast<Session *>(q)); }, /*at_end=*/true) {}
+        : s(p), undo(p, [](void *q) { session_release(static_cast<Session *>(q)); }) {}
     ~SessionRef() { undo.end(); session_release(s); }
     Session *operator->() const { return s; }
     operator Session *() const { return s; }
@@ -1643,10 +1643,10 @@ template <class F> void session_notify(Session *s, F f)
     }
     session_addref(s);
     if (!notify_post([s, f]() {
-        tt::UnwindUndo s_undo(s, [](void *p) { session_release(static_cast<Session *>(p)); }, true);
+        tt::UnwindUndo s_undo(s, [](void *p) { session_release(static_cast<Session *>(p)); });
         auto *cbs = new (std::nothrow) std::vector<AudioComBox<IAudioSessionEvents> *>();
         if (!cbs) { s_undo.end(); session_release(s); return; }
-        tt::UnwindUndo cbs_del(cbs, delete_audio_boxes<IAudioSessionEvents>, true);
+        tt::UnwindUndo cbs_del(cbs, delete_audio_boxes<IAudioSessionEvents>);
         tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioSessionEvents>, false);
         {
             tt::ScopedLock l(sess_lock);
@@ -3960,10 +3960,10 @@ void notify_session_created(Device *d, Session *s)
 {
     session_addref(s);
     if (!notify_post([d, s]() {
-        tt::UnwindUndo s_undo(s, [](void *p) { session_release(static_cast<Session *>(p)); }, true);
+        tt::UnwindUndo s_undo(s, [](void *p) { session_release(static_cast<Session *>(p)); });
         auto *cbs = new (std::nothrow) std::vector<AudioComBox<IAudioSessionNotification> *>();
         if (!cbs) { s_undo.end(); session_release(s); return; }
-        tt::UnwindUndo cbs_del(cbs, delete_audio_boxes<IAudioSessionNotification>, true);
+        tt::UnwindUndo cbs_del(cbs, delete_audio_boxes<IAudioSessionNotification>);
         tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioSessionNotification>, false);
         {
             tt::ScopedLock l(sess_lock);
@@ -3972,7 +3972,7 @@ void notify_session_created(Device *d, Session *s)
         if (!cbs->empty()) {
             SessionControl *ctl = new (std::nothrow) SessionControl(s);
             if (ctl) {
-                tt::UnwindUndo ctl_undo(ctl, [](void *p) { static_cast<SessionControl *>(p)->Release(); }, true);
+                tt::UnwindUndo ctl_undo(ctl, [](void *p) { static_cast<SessionControl *>(p)->Release(); });
                 for (auto *b : *cbs) { tt::AppCall app; b->p->OnSessionCreated(static_cast<IAudioSessionControl *>(ctl)); }
                 ctl_undo.end();
                 ctl->Release();
@@ -4128,7 +4128,7 @@ void post_volume_event(Device *d, const GUID &ctx)
     notify_post([d, ctx]() {
         auto *cbs = new (std::nothrow) std::vector<AudioComBox<IAudioEndpointVolumeCallback> *>();
         if (!cbs) return;
-        tt::UnwindUndo cbs_del(cbs, delete_audio_boxes<IAudioEndpointVolumeCallback>, true);
+        tt::UnwindUndo cbs_del(cbs, delete_audio_boxes<IAudioEndpointVolumeCallback>);
         tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioEndpointVolumeCallback>, false);
         pthread_mutex_lock(&be.lock);
         for (auto &p : be.vol_cbs) if (p.first == d) { p.second->pin(); cbs->push_back(p.second); }

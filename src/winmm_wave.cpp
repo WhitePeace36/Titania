@@ -28,6 +28,7 @@
 #include "util/com_alloc.h"
 #include "util/code_ptr.h"
 #include "util/endian.h"
+#include "util/plain_lock.h"
 #include "util/unwind_undo.h"
 #include "util/guest_copy.h"
 #include "util/guest_raise.h"
@@ -1006,7 +1007,7 @@ static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
 {
     auto *done = new (std::nothrow) std::vector<WAVEHDR_ *>();
     if (!done) return MMSYSERR_NOMEM;
-    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<WAVEHDR_ *> *>(p); }, /*at_end=*/true);
+    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<WAVEHDR_ *> *>(p); });
     CbInfo cb;
     {
         WaveOutUse u(h);
@@ -1656,7 +1657,7 @@ static WINAPI MMRESULT tt_waveInStop(HANDLE h)
 {
     auto *done = new (std::nothrow) std::vector<WAVEHDR_ *>();
     if (!done) return MMSYSERR_NOMEM;
-    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<WAVEHDR_ *> *>(p); }, /*at_end=*/true);
+    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<WAVEHDR_ *> *>(p); });
     CbInfo cb;
     {
         WaveInUse u(h);
@@ -1687,7 +1688,7 @@ static WINAPI MMRESULT tt_waveInReset(HANDLE h)
 {
     auto *done = new (std::nothrow) std::vector<WAVEHDR_ *>();
     if (!done) return MMSYSERR_NOMEM;
-    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<WAVEHDR_ *> *>(p); }, /*at_end=*/true);
+    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<WAVEHDR_ *> *>(p); });
     CbInfo cb;
     {
         WaveInUse u(h);
@@ -1839,7 +1840,7 @@ pthread_cond_t ps_cv = PTHREAD_COND_INITIALIZER;
 player *ps_current;
 
 /* Closes active waveOut/event handles once (idempotent under ps_lock) and releases owner ref(s).
- * from_play == true: play() or its at_end UnwindUndo drops play()'s ref (plus ps_current's ref if still installed).
+ * from_play == true: normal play() exit drops play()'s ref (plus ps_current's ref if still installed).
  * from_play == false: tt_PlaySoundW already stole ps_current and drops ps_current's ref only. */
 void player_finish_cleanup(player *p, bool from_play)
 {
@@ -2166,7 +2167,22 @@ BOOL play(player *p)
 {
     auto create_event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
     auto wait_multi = api<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD)>("kernel32", "WaitForMultipleObjects");
-    tt::UnwindUndo exit_undo(p, [](void *arg) { player_finish_cleanup((player *)arg, true); }, /*at_end=*/true);
+    tt::UnwindUndo exit_undo(p, [](void *arg) {
+        player *q = (player *)arg;
+        {
+            tt::PlainLock l(ps_lock);
+            q->wo = nullptr;
+            q->done_ev = nullptr;
+            q->stop = nullptr;
+            int drop = 1;
+            if (ps_current == q) {
+                ps_current = nullptr;
+                drop = 2;
+            }
+            q->refs -= drop;
+        }
+        pthread_cond_broadcast(&ps_cv);
+    }, /*at_end=*/true);
     { tt::ScopedLock l(ps_lock); p->tid = tt_current()->tid; }
     HANDLE done = create_event(nullptr, FALSE, FALSE, nullptr), wo = nullptr;
     { tt::ScopedLock l(ps_lock); p->done_ev = done; }

@@ -14,6 +14,7 @@
 #include "titania.h"
 #include "nt_io.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -2304,20 +2305,32 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
         return 0u;
     }
     struct TagName25 { WCHAR buf[25]; };
+    auto scan_tag = [](const WCHAR *s, WCHAR *out24, size_t *out_n, const WCHAR **next_out) -> bool {
+        size_t n = 0;
+        const WCHAR *q = s;
+        for (;;) {
+            size_t chunk = 0;
+            if (!tt_safe_wcsnlen(q, 256, &chunk)) return false;
+            if (n < 24u) {
+                size_t take = 24u - n;
+                if (chunk < take) take = chunk;
+                if (take && !tt_peek_copy(out24 + n, q, take * sizeof(WCHAR))) return false;
+                n += take;
+            }
+            if (chunk < 256u) {
+                out24[n] = 0;
+                *out_n = n;
+                if (next_out) *next_out = q + chunk + 1;
+                return true;
+            }
+            q += chunk;
+        }
+    };
     WCHAR prefix[25] = {};
     size_t pfx_len = 0;
-    auto set_prefix = [&](const std::u16string &s) {
-        pfx_len = s.size() > 24u ? 24u : s.size();
-        if (pfx_len) memcpy(prefix, s.data(), pfx_len * sizeof(WCHAR));
-        prefix[pfx_len] = 0;
-    };
-    std::u16string tmp;
-    if (lpTagPrefix) {
-        if (!read_guest_wstr(lpTagPrefix, 256, tmp)) {
-            tt_set_last_error(ERR_NOACCESS_K2);
-            return 0u;
-        }
-        set_prefix(tmp);
+    if (lpTagPrefix && !scan_tag(lpTagPrefix, prefix, &pfx_len, nullptr)) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return 0u;
     }
     std::vector<TagName25> names;
     if (lpTagNames) {
@@ -2328,12 +2341,10 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
             return 0u;
         }
         if (first == '!') {
-            if (!read_guest_wstr(p + 1, 256, tmp)) {
+            if (!scan_tag(p + 1, prefix, &pfx_len, &p)) {
                 tt_set_last_error(ERR_NOACCESS_K2);
                 return 0u;
             }
-            set_prefix(tmp);
-            p += 1 + tmp.size() + 1;
         }
         for (;;) {
             WCHAR ch = 0;
@@ -2346,7 +2357,9 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
                 tt_set_last_error(ERR_OUTOFMEMORY_K2);
                 return 0u;
             }
-            if (!read_guest_wstr(p, 256, tmp)) {
+            WCHAR nm[25] = {};
+            size_t nm_len = 0;
+            if (!scan_tag(p, nm, &nm_len, &p)) {
                 tt_set_last_error(ERR_NOACCESS_K2);
                 return 0u;
             }
@@ -2357,11 +2370,10 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
             TagName25 tag = {};
             if (pfx_len) memcpy(tag.buf, prefix, pfx_len * sizeof(WCHAR));
             size_t rem = 24u - pfx_len;
-            size_t nm_copy = tmp.size() > rem ? rem : tmp.size();
-            if (nm_copy) memcpy(tag.buf + pfx_len, tmp.data(), nm_copy * sizeof(WCHAR));
+            size_t nm_copy = nm_len > rem ? rem : nm_len;
+            if (nm_copy) memcpy(tag.buf + pfx_len, nm, nm_copy * sizeof(WCHAR));
             tag.buf[pfx_len + nm_copy] = 0;
             names.push_back(tag);
-            p += tmp.size() + 1;
         }
     }
     if (names.empty()) {

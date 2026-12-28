@@ -8629,6 +8629,7 @@ print("BUILD_INCREMENTAL_DEPS_1440 OK")
 run "test_steam_dwrite_1440 (Steam UI #3/#4: DirectWrite ClearType 3x1 LCD subpixel rendering, grid_fit hinting, metric-compatible aliases & deduplicated faces)" "TEST_STEAM_DWRITE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_steam_dwrite_1440.exe
 run "test_oleclip_uninit_1440 (W11IMP-CM-6: OleUninitialize clipboard teardown under outer CoInitializeEx + Win11 26100 uninit parity)" "TEST_OLECLIP_UNINIT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_oleclip_uninit_1440.exe
 run "test_winrt_sxs_sta_1440 (WinRT Wave 6: W11IMP-CM-2 SxS/registry DllGetActivationFactory + W11IMP-CM-3 WinRT delegate STA marshaling & IAgileObject fast path)" "TEST_WINRT_SXS_STA_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_winrt_sxs_sta_1440.exe
+run "test_h24_recent_1440 (Bug Hunt 24 recent-diff: UnwindUndo at_end=false/tt_unwind_ending, HeapCreateTagsW >256 WCHAR, GdiplusStartup dynamic tokens)" "TEST_H24_RECENT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h24_recent_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

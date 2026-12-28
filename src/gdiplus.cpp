@@ -659,9 +659,56 @@ WINAPI void notification_unhook(ULONG_PTR) {}
 }
 
 static pthread_mutex_t startup_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<ULONG_PTR> active_startup_tokens;
+static ULONG_PTR *active_startup_tokens;
+static size_t active_startup_tokens_len, active_startup_tokens_cap;
 static int startup_refs = 0;
 bool gp_initialized() { return __atomic_load_n(&startup_refs, __ATOMIC_ACQUIRE) > 0; }
+
+static bool active_startup_token_has(ULONG_PTR tok)
+{
+    for (size_t i = 0; i < active_startup_tokens_len; i++)
+        if (active_startup_tokens[i] == tok) return true;
+    return false;
+}
+static bool active_startup_token_add(ULONG_PTR tok)
+{
+    if (active_startup_tokens_len == active_startup_tokens_cap) {
+        size_t need = active_startup_tokens_len + 1;
+        if (!need) return false;
+        size_t ncap = active_startup_tokens_cap
+            ? (active_startup_tokens_cap <= SIZE_MAX / 2 ? active_startup_tokens_cap * 2 : need)
+            : 16;
+        if (ncap < need) ncap = need;
+        size_t bytes = 0;
+        ULONG_PTR *nb = nullptr;
+        if (!__builtin_mul_overflow(ncap, sizeof(ULONG_PTR), &bytes))
+            nb = (ULONG_PTR *)realloc(active_startup_tokens, bytes);
+        if (!nb && ncap > need && !__builtin_mul_overflow(need, sizeof(ULONG_PTR), &bytes)) {
+            ncap = need;
+            nb = (ULONG_PTR *)realloc(active_startup_tokens, bytes);
+        }
+        if (!nb) return false;
+        active_startup_tokens = nb;
+        active_startup_tokens_cap = ncap;
+    }
+    active_startup_tokens[active_startup_tokens_len++] = tok;
+    return true;
+}
+static bool active_startup_token_erase(ULONG_PTR tok)
+{
+    for (size_t i = 0; i < active_startup_tokens_len; i++) {
+        if (active_startup_tokens[i] == tok) {
+            active_startup_tokens[i] = active_startup_tokens[--active_startup_tokens_len];
+            if (!active_startup_tokens_len) {
+                free(active_startup_tokens);
+                active_startup_tokens = nullptr;
+                active_startup_tokens_cap = 0;
+            }
+            return true;
+        }
+    }
+    return false;
+}
 
 static WINAPI GpStatus tt_GdiplusStartup(ULONG_PTR *token, const StartupInput *in, StartupOutput *out)
 {
@@ -683,13 +730,13 @@ static WINAPI GpStatus tt_GdiplusStartup(ULONG_PTR *token, const StartupInput *i
         tt::ScopedLock l(startup_lock);
         do {
             tok = __atomic_add_fetch(&startup_tokens, 1, __ATOMIC_RELAXED);
-        } while (!tok || active_startup_tokens.count(tok));
-        active_startup_tokens.insert(tok);
+        } while (!tok || active_startup_token_has(tok));
+        if (!active_startup_token_add(tok)) return OutOfMemory;
         __atomic_add_fetch(&startup_refs, 1, __ATOMIC_RELEASE);
     }
     if (!tt_poke(token, tok)) {
         tt::ScopedLock l(startup_lock);
-        if (active_startup_tokens.erase(tok))
+        if (active_startup_token_erase(tok))
             __atomic_sub_fetch(&startup_refs, 1, __ATOMIC_RELEASE);
         return InvalidParameter;
     }
@@ -700,7 +747,7 @@ static WINAPI void tt_GdiplusShutdown(ULONG_PTR token)
 {
     if (!token) return;
     tt::ScopedLock l(startup_lock);
-    if (active_startup_tokens.erase(token))
+    if (active_startup_token_erase(token))
         __atomic_sub_fetch(&startup_refs, 1, __ATOMIC_RELEASE);
 }
 static WINAPI GpStatus tt_GdiplusNotificationHook(ULONG_PTR *token) { return notification_hook(token); }

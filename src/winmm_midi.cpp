@@ -1096,7 +1096,7 @@ DWORD WINAPI player(void *arg)
                 } else if (s->out->kind == PORT_VIRTUAL) {
                     UnlockGuard u(s->lock);
                     uint8_t *raw = tmp.release();
-                    tt::UnwindUndo tmp_undo(raw, [](void *p) { delete[] (uint8_t *)p; }, true);
+                    tt::UnwindUndo tmp_undo(raw, [](void *p) { delete[] (uint8_t *)p; });
                     deliver_virtual_long(raw, len);
                     tmp_undo.end();
                     delete[] raw;
@@ -1442,7 +1442,7 @@ void deliver_in_short_cb(HANDLE h, const CbInfo &cb, DWORD ts, DWORD msg, int de
     /* Forward to any midiConnect-ed HMIDIOUT handles (bounded depth prevents virtual loopback recursion) */
     auto *targets = new (std::nothrow) std::vector<HANDLE>();
     if (!targets) return;
-    tt::UnwindUndo targets_undo(targets, [](void *p) { delete static_cast<std::vector<HANDLE> *>(p); }, /*at_end=*/true);
+    tt::UnwindUndo targets_undo(targets, [](void *p) { delete static_cast<std::vector<HANDLE> *>(p); });
     {
         tt::ScopedLock lk(g_midi_conn_lock);
         for (const auto &p : g_midi_conns)
@@ -1502,7 +1502,7 @@ void deliver_virtual_short(DWORD msg, int depth)
     struct Target { HANDLE h; CbInfo cb; DWORD ts; };
     auto *dsts = new (std::nothrow) std::vector<Target>();
     if (!dsts) return;
-    tt::UnwindUndo dsts_undo(dsts, [](void *p) { delete static_cast<std::vector<Target> *>(p); }, /*at_end=*/true);
+    tt::UnwindUndo dsts_undo(dsts, [](void *p) { delete static_cast<std::vector<Target> *>(p); });
     {
         tt::ScopedLock l(in_lock);
         uint64_t now = tt_monotonic_100ns();
@@ -1526,7 +1526,7 @@ void deliver_virtual_long(const uint8_t *data, DWORD len)
     struct Target { CbInfo cb; MIDIHDR_ *hdr; DWORD ts; };
     auto *dsts = new (std::nothrow) std::vector<Target>();
     if (!dsts) return;
-    tt::UnwindUndo dsts_undo(dsts, [](void *p) { delete static_cast<std::vector<Target> *>(p); }, /*at_end=*/true);
+    tt::UnwindUndo dsts_undo(dsts, [](void *p) { delete static_cast<std::vector<Target> *>(p); });
     {
         tt::ScopedLock l(in_lock);
         uint64_t now = tt_monotonic_100ns();
@@ -1791,7 +1791,7 @@ static WINAPI MMRESULT tt_midiOutLongMsg(HANDLE h, MIDIHDR_ *hdr, UINT size)
     }
     if (is_virtual) {
         uint8_t *raw = copy.release();
-        tt::UnwindUndo copy_undo(raw, [](void *p) { delete[] (uint8_t *)p; }, true);
+        tt::UnwindUndo copy_undo(raw, [](void *p) { delete[] (uint8_t *)p; });
         deliver_virtual_long(raw, buflen);
         copy_undo.end();
         delete[] raw;
@@ -1809,7 +1809,7 @@ static WINAPI MMRESULT tt_midiOutReset(HANDLE h)
 {
     auto *done = new (std::nothrow) std::vector<MIDIHDR_ *>();
     if (!done) return MMSYSERR_NOMEM;
-    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<MIDIHDR_ *> *>(p); }, /*at_end=*/true);
+    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<MIDIHDR_ *> *>(p); });
     CbInfo cb;
     {
         MidiOutUse u(h);
@@ -2087,7 +2087,7 @@ static WINAPI MMRESULT tt_midiInReset(HANDLE h)
 {
     auto *drained = new (std::nothrow) std::vector<MIDIHDR_ *>();
     if (!drained) return MMSYSERR_NOMEM;
-    tt::UnwindUndo drained_undo(drained, [](void *p) { delete static_cast<std::vector<MIDIHDR_ *> *>(p); }, /*at_end=*/true);
+    tt::UnwindUndo drained_undo(drained, [](void *p) { delete static_cast<std::vector<MIDIHDR_ *> *>(p); });
     CbInfo cb = {};
     DWORD ts = 0;
     {
@@ -2258,7 +2258,7 @@ static WINAPI MMRESULT tt_midiStreamStop(HANDLE h)
 {
     auto *done = new (std::nothrow) std::vector<MIDIHDR_ *>();
     if (!done) return MMSYSERR_NOMEM;
-    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<MIDIHDR_ *> *>(p); }, /*at_end=*/true);
+    tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<MIDIHDR_ *> *>(p); });
     CbInfo cb;
     {
         MidiOutUse u(h);
