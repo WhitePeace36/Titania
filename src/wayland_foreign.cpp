@@ -537,14 +537,14 @@ bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis
     if (!e) return false;
     tt_wl_lock();
     struct tt_wl_window *ww = top && !top->destroyed ? top->wl : NULL;
-    bool on = ww && ww->surface && ww->shown && !ww->is_popup;
+    bool on = ww && ww->surface && ww->shown;
     bool want = on && vis.right > vis.left && vis.bottom > vis.top;
     e->pos = pos; e->vis = vis;
     embed_scale(ww, &e->sx, &e->sy, &e->ox, &e->oy);
     if (!want) embed_unmap(e);
     /* first placement, or the toplevel has a new surface (a kept frame gets its role back only when it
      * is to be seen: with a role on a mapped parent it would be shown) */
-    if (on && (!e->parent || e->parent_serial != ww->surf_serial) && (want || !e->kept)) {
+    if (on && (e->parent != ww->surface || e->parent_serial != ww->surf_serial) && (want || !e->kept)) {
         embed_unmap(e);
         if (e->sub) { wl_subsurface_destroy(e->sub); e->sub = NULL; }
         e->parent = NULL; e->parent_serial = 0;
@@ -571,10 +571,12 @@ bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis
         } else if (e->kept && want) {   /* the swapchain's frame kept through the hide */
             if (embed_view(e)) {
                 /* attached again with full damage: a commit that attaches nothing on a surface that kept
-                 * its buffer through a role change may or may not map it (review 104b R1). With explicit
-                 * sync the commit carries no new buffer (a second attach would need new points, and the
-                 * old release point would be signalled while the frame is on screen). */
-                if (!e->syncobj) { wl_surface_attach(e->surface, e->buf, 0, 0); wl_surface_damage_buffer(e->surface, 0, 0, INT32_MAX, INT32_MAX); }
+                 * its buffer through a role change leaves a recreated wl_subsurface unmapped on KWin
+                 * (review 104b R1). Drop any explicit-sync surface object first so re-attaching e->buf
+                 * without new timeline points is protocol-valid; the next explicit-sync present recreates it. */
+                if (e->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(e->syncobj); e->syncobj = NULL; }
+                wl_surface_attach(e->surface, e->buf, 0, 0);
+                wl_surface_damage_buffer(e->surface, 0, 0, INT32_MAX, INT32_MAX);
                 wl_surface_commit(e->surface); e->mapped = true; e->kept = false; e->reshown++;
             }
         }
@@ -590,11 +592,11 @@ bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top, struct tt_wl_embed
     if (!e) return false;
     tt_wl_lock();
     struct tt_wl_window *ww = top && !top->destroyed ? top->wl : NULL;
-    bool on = ww && ww->surface && ww->shown && !ww->is_popup, stale = on != e->placed;
+    bool on = ww && ww->surface && ww->shown, stale = on != e->placed;
     if (on && !stale) {
         double sx, sy; int ox, oy;
         embed_scale(ww, &sx, &sy, &ox, &oy);
-        stale = !e->parent || e->parent_serial != ww->surf_serial || sx != e->sx || sy != e->sy || ox != e->ox || oy != e->oy;
+        stale = e->parent != ww->surface || e->parent_serial != ww->surf_serial || sx != e->sx || sy != e->sy || ox != e->ox || oy != e->oy;
         if (above && above->sub && above->parent == e->parent && above->gen != e->above_gen) stale = true;   /* restack */
     }
     tt_wl_unlock();
@@ -789,5 +791,54 @@ int tt_wl_h15a_foreign_test(HWND h)
     if (mfd >= 0) close(mfd);
     tt_wl_embed_destroy(live);
     return ok;
+}
+
+/* Test hook (TITANIA_TEST_HOOKS=1): Steam embed #1 (popup host) & #2B (explicit-sync kept-frame re-show). */
+int tt_wl_test_embed_steam(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    struct tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+    struct tt_wl_embed *live = ww ? tt_wl_embed_create() : NULL;
+    if (!live) return 0;
+    int bits = 0;
+    int mfd = memfd_create("steam-emb", MFD_CLOEXEC);
+    if (mfd >= 0 && tt_fd_fill(mfd, 4096)) {
+        auto noop_done = +[](void *) {};
+        struct wl_buffer *b = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, noop_done, NULL);
+        if (b) {
+            RECT r = { 0, 0, 16, 16 }, empty = { 0, 0, 0, 0 };
+            tt_wl_embed_place(live, w, r, r, NULL);
+            if (tt_wl_embed_placed(live) && !tt_wl_embed_stale(live, w, NULL)) bits |= 1;
+            if (tt_wl_embed_present(live, b, 16, 16, NULL, noop_done, NULL, NULL)) {
+                tt_wl_embed_place(live, w, r, empty, NULL);
+                bool kept_ok = false, sync_tested = false;
+                tt_wl_lock();
+                kept_ok = live->kept && !live->mapped && !live->sub && live->buf == b;
+                if (kept_ok && wl.syncobj_mgr && !live->syncobj) {
+                    live->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, live->surface);
+                    sync_tested = live->syncobj != NULL;
+                }
+                tt_wl_unlock();
+                if (kept_ok) bits |= 2;
+                tt_wl_embed_place(live, w, r, r, NULL);
+                tt_wl_lock();
+                bool reshown1 = live->mapped && !live->kept && live->sub != NULL && live->reshown == 1 && live->syncobj == NULL;
+                tt_wl_unlock();
+                if (reshown1) bits |= 4;
+                if (sync_tested && reshown1) bits |= 16;
+                tt_wl_embed_place(live, w, r, empty, NULL);
+                tt_wl_embed_place(live, w, r, r, NULL);
+                tt_wl_lock();
+                if (live->mapped && !live->kept && live->sub != NULL && live->reshown == 2 && live->syncobj == NULL) bits |= 8;
+                if (wl.ok && wl.display && wl_display_get_error(wl.display) == 0) bits |= 32;
+                tt_wl_unlock();
+            }
+            tt_wl_embed_forget(live, b);
+            tt_wl_buffer_destroy(b);
+        }
+    }
+    if (mfd >= 0) close(mfd);
+    tt_wl_embed_destroy(live);
+    return bits;
 }
 

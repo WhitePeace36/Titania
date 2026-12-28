@@ -1560,6 +1560,7 @@ remote_tests() {
     remote_test "remote swapchain of a third process on a child of an embedded child (topic 107: the host composes it, above the embedded child)" nested any
     run "vkclear remote reparent: a window with a Vulkan surface re-parented into another process's window stays unmapped across ShowWindow, maps again on the desktop (review 107 R-L4)" "VKCLEAR REMOTE OK" env TITANIA_TEST_HOOKS=1 ../titania vkclear.exe 10 remote reparent
     remote_test "remote swapchain on an embedded child that stops presenting: its last frame comes back after the host hides and shows it" embedidle any
+    run "test_steam_embed_1440 explicit-sync ($rn: cross-process embed on xdg_popup + explicit-sync kept-frame re-show)" "TEST_STEAM_EMBED_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_steam_embed_1440.exe
     remote_test "remote swapchain: the window goes fullscreen: VK_SUBOPTIMAL_KHR once, a new swapchain is quiet (scan-out modifiers that are not the swapchain's)" fullscreen $rs
     remote_test "remote swapchain: a changed list of formats that a new swapchain gains nothing from is not VK_SUBOPTIMAL_KHR" samechoice $rs
     remote_test "remote swapchain: the driver refuses the scan-out modifiers (the others are tried), or all of them" fallback $rs
@@ -1633,6 +1634,7 @@ wayland_tests() {  # compositor-label
     run "xwindow embed on Wayland (another process's child window: its GDI frames on a subsurface of the host at its place, clipped, moved, hidden, gone with its process; clicks and keys routed to it)" "XWINDOW EMBED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe embed
     run "test_embedded_paint_1440 on Wayland (the messages, update regions and WM_PAINT of a child in another process's window)" "TEST_EMBEDDED_PAINT_1440 OK" env TITANIA_STRICT=1 ../titania test_embedded_paint_1440.exe
     run "test_embedded_windows_1440 both on Wayland (a child in another process's window draws with GDI while it has a swapchain: both show)" "TEST_EMBEDDED_WINDOWS_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_embedded_windows_1440.exe both
+    run "test_steam_embed_1440 on Wayland (Steam #1/#2B: cross-process embed on xdg_popup + popup reparent + kept-frame re-show)" "TEST_STEAM_EMBED_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_steam_embed_1440.exe
     run "xwindow nested on Wayland (a third process's window under an embedded child: composed by the host above it, clipped, moved, hidden, gone with its parent; clicks routed to it; forged nested requests refused)" "XWINDOW NESTED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe nested
     run "comctl32 on Wayland (tooltips as xdg_popups)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
     run "gdiwl (GDI-painted window -> wl_shm)"      "GDIWL OK"   ../titania gdiwl.exe 1500

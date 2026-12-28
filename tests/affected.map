@@ -19396,3 +19396,7 @@ src/p3_adsldpc.cpp                    ^test_p2_backlog_a_1440\b
 src/cfgmgr32_ext.cpp                  ^test_p2_backlog_a_1440\b
 src/devenum.cpp                       ^test_p2_backlog_a_1440\b
 tests/test_p2_backlog_a_1440.c        ^test_p2_backlog_a_1440\b
+src/wayland_foreign.cpp              ^test_steam_embed_1440\b
+src/xwindow.cpp                      ^test_steam_embed_1440\b
+src/xembed.cpp                       ^test_steam_embed_1440\b
+tests/test_steam_embed_1440.c        ^test_steam_embed_1440\b

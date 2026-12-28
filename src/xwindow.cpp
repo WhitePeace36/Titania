@@ -1332,7 +1332,7 @@ void relayout_one(embed *e, int level = 0)
         if (!same) TT_TRACE("embedded child %p (depth %d): at %ld,%ld-%ld,%ld of %p, visible %ld,%ld-%ld,%ld\n", e->child, e->depth,
                             (long)pos.left, (long)pos.top, (long)pos.right, (long)pos.bottom, top, (long)vis.left, (long)vis.top, (long)vis.right, (long)vis.bottom);
         bool shows = ok && vis.right > vis.left && vis.bottom > vis.top;
-        e->viewable = shows && tt_wl_embed_placed(e->surf);   /* on a shown toplevel that is no popup (review 104b R4) */
+        e->viewable = shows && tt_wl_embed_placed(e->surf);   /* on a shown host surface (toplevel, layer, or popup) */
         e->shows = shows;
         bool can_input = input && e->child_input;
         e->input = can_input;
@@ -2204,6 +2204,7 @@ int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4])
 {
     int64_t px = -1;
     out[0] = out[1] = out[2] = out[3] = 0;
+    if (x == -12) { extern int tt_wl_test_embed_steam(HWND); return tt_wl_test_embed_steam(top); }
     if (x == -4) {   /* swapchain frames on embedded children of top shown again after a hide (review 104b M3) */
         int64_t n = 0;
         tt_wl_lock();
