@@ -1374,8 +1374,6 @@ static WINAPI HANDLE tt_BrandingLoadImage(LPCWSTR pszBrand, UINT uID, UINT type,
     if (type == 0u /* IMAGE_BITMAP */) {
         int w = cx > 0 ? cx : 32;
         int h = cy > 0 ? cy : 32;
-        if (w > 4096) w = 4096;
-        if (h > 4096) h = 4096;
         typedef HANDLE (WINAPI *cbmp_t)(int, int, UINT, UINT, const void *);
         auto fn = p4_api<cbmp_t>("gdi32", "CreateBitmap");
         return fn ? fn(w, h, 1, 32, nullptr) : nullptr;

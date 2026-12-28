@@ -386,7 +386,7 @@ static int msgcheck_box(HWND owner, const WCHAR *text, const WCHAR *caption, UIN
     MsgCheck *m = new (std::nothrow) MsgCheck{ 1, id ? std::u16string((const char16_t *)id) : std::u16string(), id != nullptr, type, nullptr };
     if (!m) return -1;
     { tt::ScopedLock l(msgcheck_lock); g_msgcheck_valid.insert(m); }
-    tt::UnwindUndo u_m(m, msgcheck_box_cleanup, true);
+    tt::UnwindUndo u_m(m, msgcheck_box_cleanup);
     int r = (int)U32(DialogBoxIndirectParamW, INT_PTR, HINSTANCE, const void *, HWND, void *, LPARAM)(shlwapi_instance(), t.data(), owner, (void *)msgcheck_proc, (LPARAM)m);
     u_m.end();
     msgcheck_box_cleanup(m);
@@ -561,7 +561,7 @@ static WINAPI INT_PTR tt_SHMessageBoxCheckExW(HWND h, HINSTANCE inst, const WCHA
     MsgCheckEx *m = new (std::nothrow) MsgCheckEx{ 1, proc, lp, id ? std::u16string((const char16_t *)id) : std::u16string(), id != nullptr, nullptr };
     if (!m) return -1;
     { tt::ScopedLock l(msgcheck_lock); g_msgcheckex_valid.insert(m); }
-    tt::UnwindUndo u_m(m, msgcheckex_box_cleanup, true);
+    tt::UnwindUndo u_m(m, msgcheckex_box_cleanup);
     INT_PTR r = U32(DialogBoxParamW, INT_PTR, HINSTANCE, const WCHAR *, HWND, void *, LPARAM)(inst, name, h, (void *)msgcheckex_proc, (LPARAM)m);
     u_m.end();
     msgcheckex_box_cleanup(m);

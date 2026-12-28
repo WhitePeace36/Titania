@@ -4600,26 +4600,48 @@ TT_COM_CLASS(objref_moniker, CLSID_ObjrefMoniker_, make_objref_moniker_cls)
 /* MonikerCommonPrefixWith: the generic composite prefix walk (Windows; Wine's moniker.c tests). Two atomic
  * monikers have no generic prefix; when the first components already differ, a single atomic side asks
  * that component for its own prefix, two composites have none (S_OK, NULL). */
+struct MonikerVec {
+    std::vector<IMoniker *> v;
+    size_t idx = 0;
+};
+static void moniker_vec_drain(void *p)
+{
+    auto *mv = static_cast<MonikerVec *>(p);
+    if (!mv) return;
+    tt::UnwindUndo u(mv, moniker_vec_drain);
+    while (mv->idx < mv->v.size()) {
+        IMoniker *m = mv->v[mv->idx++];
+        if (m) tt::com_release_safe(m);
+    }
+    u.end();
+    delete mv;
+}
 static void moniker_components(IMoniker *m, std::vector<IMoniker *> &v)
 {
     if (!tt_probe_com_iface(m, 13, true)) return;
     IEnumMoniker *e = nullptr;
     HRESULT ehr = E_FAIL;
     { tt::AppCall app; ehr = m->Enum(TRUE, &e); }
-    if (ehr >= 0 && e && tt_probe_com_iface(e, 4, true)) {
-        IMoniker *c = nullptr;
-        for (;;) {
-            HRESULT nhr = S_FALSE;
-            { tt::AppCall app; nhr = e->Next(1, &c, nullptr); }
-            if (nhr != S_OK || !c) break;
-            v.push_back(c);
-            c = nullptr;
+    if (ehr >= 0 && e) {
+        tt::UnwindUndo e_undo(e, [](void *p) { tt::com_release_safe(static_cast<IEnumMoniker *>(p)); });
+        if (tt_probe_com_iface(e, 4, true)) {
+            IMoniker *c = nullptr;
+            for (;;) {
+                HRESULT nhr = S_FALSE;
+                { tt::AppCall app; nhr = e->Next(1, &c, nullptr); }
+                if (nhr != S_OK || !c) break;
+                if (!tt::try_vec_grow(v, v.size() + 1u)) {
+                    tt::com_release_safe(c);
+                    break;
+                }
+                v.push_back(c);
+                c = nullptr;
+            }
         }
-        { tt::AppCall app; e->Release(); }
-    } else if (ehr >= 0 && e) {
+        e_undo.end();
         tt::com_release_safe(e);
     }
-    if (v.empty()) { { tt::AppCall app; m->AddRef(); } v.push_back(m); }
+    if (v.empty() && tt::try_vec_grow(v, 1u)) { { tt::AppCall app; m->AddRef(); } v.push_back(m); }
 }
 static WINAPI HRESULT tt_MonikerCommonPrefixWith(IMoniker *a, IMoniker *b, IMoniker **out)
 {
@@ -4627,7 +4649,13 @@ static WINAPI HRESULT tt_MonikerCommonPrefixWith(IMoniker *a, IMoniker *b, IMoni
     *out = nullptr;
     if (!a || !b) return MK_E_NOPREFIX_;
     if (!tt_probe_com_iface(a, 19, true) || !tt_probe_com_iface(b, 19, true)) return E_INVALIDARG;
-    std::vector<IMoniker *> ca, cb;
+    auto *ca_box = new (std::nothrow) MonikerVec();
+    auto *cb_box = new (std::nothrow) MonikerVec();
+    if (!ca_box || !cb_box) { delete ca_box; delete cb_box; return E_OUTOFMEMORY; }
+    tt::UnwindUndo ca_undo(ca_box, moniker_vec_drain);
+    tt::UnwindUndo cb_undo(cb_box, moniker_vec_drain);
+    std::vector<IMoniker *> &ca = ca_box->v;
+    std::vector<IMoniker *> &cb = cb_box->v;
     moniker_components(a, ca);
     moniker_components(b, cb);
     size_t k = 0;
@@ -4641,6 +4669,8 @@ static WINAPI HRESULT tt_MonikerCommonPrefixWith(IMoniker *a, IMoniker *b, IMoni
     HRESULT hr = S_OK;
     IMoniker *res = nullptr;
     bool wrote_out = false;
+    tt::CallRefs acc_refs;
+    auto rel_mk = [](void *p) { tt::com_release_safe(static_cast<IMoniker *>(p)); };
     if (ca.size() == 1 && cb.size() == 1) hr = MK_E_NOPREFIX_;
     else if (!k) {
         if (ca.size() == 1 || cb.size() == 1) {
@@ -4656,30 +4686,40 @@ static WINAPI HRESULT tt_MonikerCommonPrefixWith(IMoniker *a, IMoniker *b, IMoni
         }
     }
     else if (k == ca.size() && k == cb.size()) hr = MK_S_US_;
-    else if (k == ca.size()) { { tt::AppCall app; a->AddRef(); } res = a; hr = MK_S_ME_; }
-    else if (k == cb.size()) { { tt::AppCall app; b->AddRef(); } res = b; hr = MK_S_HIM_; }
+    else if (k == ca.size()) { { tt::AppCall app; a->AddRef(); } res = a; acc_refs.hold(res, rel_mk); hr = MK_S_ME_; }
+    else if (k == cb.size()) { { tt::AppCall app; b->AddRef(); } res = b; acc_refs.hold(res, rel_mk); hr = MK_S_HIM_; }
     if (hr >= 0 && k && !res && !wrote_out) {   /* a new composite of the k shared components */
         typedef HRESULT (WINAPI *cgc_t)(IMoniker *, IMoniker *, IMoniker **);
         cgc_t cgc = api<cgc_t>("ole32", "CreateGenericComposite");
         IMoniker *acc = ca[0];
-        { tt::AppCall app; acc->AddRef(); }
-        for (size_t i = 1; i < k && acc; i++) {
-            IMoniker *next = nullptr;
-            if (!cgc || cgc(acc, ca[i], &next) < 0) next = nullptr;
-            { tt::AppCall app; acc->Release(); }
-            acc = next;
+        if (tt_probe_com_iface(acc, 3, true)) {
+            { tt::AppCall app; acc->AddRef(); }
+            acc_refs.hold(acc, rel_mk);
+            for (size_t i = 1; i < k && acc; i++) {
+                IMoniker *next = nullptr;
+                if (!cgc || cgc(acc, ca[i], &next) < 0) next = nullptr;
+                if (next) acc_refs.hold(next, rel_mk);
+                acc_refs.undo(acc);
+                acc = next;
+            }
+        } else {
+            acc = nullptr;
         }
         if (!acc) hr = E_OUTOFMEMORY;
         res = acc;
     }
     if (!wrote_out && res) {
-        if (!tt_poke(out, res)) {
-            tt::com_release_safe(res);
+        if (tt_poke(out, res)) {
+            acc_refs.give(res);
+        } else {
+            acc_refs.undo(res);
             hr = E_POINTER;
         }
     }
-    for (IMoniker *m : ca) { tt::AppCall app; m->Release(); }
-    for (IMoniker *m : cb) { tt::AppCall app; m->Release(); }
+    cb_undo.end();
+    moniker_vec_drain(cb_box);
+    ca_undo.end();
+    moniker_vec_drain(ca_box);
     return hr;
 }
 

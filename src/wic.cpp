@@ -2610,7 +2610,7 @@ public:
     ~WicFastMetadataEncoder()
     {
         if (qw_) qw_->Release();
-        if (stream_) { tt::AppCall app; stream_->Release(); }
+        if (stream_) tt::com_release_safe(stream_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
@@ -2619,9 +2619,12 @@ public:
     HRESULT WINAPI Commit() override
     {
         if (!qw_) return WINCODEC_ERR_WRONGSTATE;
-        auto cur = snapshot_sig(qw_);
-        if (cur == init_sig_) return S_OK;
+        {
+            auto cur = snapshot_sig(qw_);
+            if (cur == init_sig_) return S_OK;
+        }
         if (!stream_) return (HRESULT)0x88982f8cu; /* WINCODEC_ERR_INSUFFICIENTBUFFER */
+        if (!tt_probe_com_slots(stream_, { 4 })) return WINCODEC_ERR_STREAMWRITE;
         /* Verify stream is writable; modified metadata without reserved padding requires full re-encode */
         ULONG wr = 0;
         HRESULT hr;

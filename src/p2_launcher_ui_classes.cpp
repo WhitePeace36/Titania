@@ -4304,21 +4304,30 @@ public:
 
     HRESULT WINAPI SetPropValue(const BYTE *pIDString, DWORD dwIDStringLen, GUID idProp, VARIANT var) override
     {
-        if (!pIDString || dwIDStringLen == 0 || dwIDStringLen > 4096 || !tt_mem_readable(pIDString, dwIDStringLen))
+        if (!pIDString || dwIDStringLen == 0 || !tt_mem_readable(pIDString, dwIDStringLen))
             return E_INVALIDARG;
-        return store_value(std::string((const char *)pIDString, dwIDStringLen), idProp, var);
+        std::string id;
+        if (!tt::try_str_reserve(id, dwIDStringLen)) return E_OUTOFMEMORY;
+        id.assign((const char *)pIDString, dwIDStringLen);
+        return store_value(std::move(id), idProp, var);
     }
     HRESULT WINAPI SetPropServer(const BYTE *pIDString, DWORD dwIDStringLen, const GUID *paProps, int32_t cProps, tt::IUnknown *pServer, int32_t annoScope) override
     {
-        if (!pIDString || dwIDStringLen == 0 || dwIDStringLen > 4096 || !tt_mem_readable(pIDString, dwIDStringLen))
+        if (!pIDString || dwIDStringLen == 0 || !tt_mem_readable(pIDString, dwIDStringLen))
             return E_INVALIDARG;
-        return store_server(std::string((const char *)pIDString, dwIDStringLen), paProps, cProps, pServer, annoScope);
+        std::string id;
+        if (!tt::try_str_reserve(id, dwIDStringLen)) return E_OUTOFMEMORY;
+        id.assign((const char *)pIDString, dwIDStringLen);
+        return store_server(std::move(id), paProps, cProps, pServer, annoScope);
     }
     HRESULT WINAPI ClearProps(const BYTE *pIDString, DWORD dwIDStringLen, const GUID *paProps, int32_t cProps) override
     {
-        if (!pIDString || dwIDStringLen == 0 || dwIDStringLen > 4096 || !tt_mem_readable(pIDString, dwIDStringLen))
+        if (!pIDString || dwIDStringLen == 0 || !tt_mem_readable(pIDString, dwIDStringLen))
             return E_INVALIDARG;
-        return clear_keys(std::string((const char *)pIDString, dwIDStringLen), paProps, cProps);
+        std::string id;
+        if (!tt::try_str_reserve(id, dwIDStringLen)) return E_OUTOFMEMORY;
+        id.assign((const char *)pIDString, dwIDStringLen);
+        return clear_keys(std::move(id), paProps, cProps);
     }
     HRESULT WINAPI SetHwndProp(HWND hwnd, DWORD idObject, DWORD idChild, GUID idProp, VARIANT var) override
     {
@@ -8604,8 +8613,9 @@ public:
         if (!pcomp || !tt_mem_readable(pcomp, sizeof(DWORD))) return E_INVALIDARG;
         DWORD sz = 0;
         memcpy(&sz, pcomp, sizeof sz);
-        if (sz < 24 || sz > 32768 || !tt_mem_readable(pcomp, sz)) return E_INVALIDARG;
+        if (sz < 24 || !tt_mem_readable(pcomp, sz)) return E_INVALIDARG;
         CompEntry e;
+        if (!tt::try_vec_grow(e.blob, sz)) return E_OUTOFMEMORY;
         e.blob.assign((const uint8_t *)pcomp, (const uint8_t *)pcomp + sz);
         e.source = read_comp_source(e.blob.data(), e.blob.size());
         pthread_mutex_lock(&mu_);
@@ -8626,8 +8636,10 @@ public:
         DWORD sz = 0, id = 0;
         memcpy(&sz, pcomp, sizeof sz);
         memcpy(&id, (const uint8_t *)pcomp + 4, sizeof id);
-        if (sz < 24 || sz > 32768 || !tt_mem_readable(pcomp, sz)) return E_INVALIDARG;
-        std::vector<uint8_t> blob((const uint8_t *)pcomp, (const uint8_t *)pcomp + sz);
+        if (sz < 24 || !tt_mem_readable(pcomp, sz)) return E_INVALIDARG;
+        std::vector<uint8_t> blob;
+        if (!tt::try_vec_grow(blob, sz)) return E_OUTOFMEMORY;
+        blob.assign((const uint8_t *)pcomp, (const uint8_t *)pcomp + sz);
         std::u16string src = read_comp_source(blob.data(), blob.size());
         pthread_mutex_lock(&mu_);
         for (auto &c : comps_) {
@@ -8649,7 +8661,7 @@ public:
         memcpy(&sz, pcomp, sizeof sz);
         memcpy(&id, (const uint8_t *)pcomp + 4, sizeof id);
         std::u16string src;
-        if (sz >= kSourceOff + 2 && sz <= 32768 && tt_mem_readable(pcomp, sz))
+        if (sz >= kSourceOff + 2 && tt_mem_readable(pcomp, sz))
             src = read_comp_source((const uint8_t *)pcomp, sz);
         pthread_mutex_lock(&mu_);
         for (auto it = comps_.begin(); it != comps_.end(); ++it) {
@@ -8676,14 +8688,21 @@ public:
         if (!pcomp || !tt_mem_readable(pcomp, sizeof(DWORD))) return E_INVALIDARG;
         DWORD sz = 0;
         memcpy(&sz, pcomp, sizeof sz);
-        if (sz < 24 || sz > 32768 || !tt_mem_writable(pcomp, sz)) return E_INVALIDARG;
+        if (sz < 24 || !tt_mem_writable(pcomp, sz)) return E_INVALIDARG;
         std::vector<uint8_t> snap;
         pthread_mutex_lock(&mu_);
-        if (idx >= 0 && (size_t)idx < comps_.size()) snap = comps_[(size_t)idx].blob;
+        if (idx >= 0 && (size_t)idx < comps_.size()) {
+            const auto &blob = comps_[(size_t)idx].blob;
+            size_t copy_n = std::min<size_t>(sz, blob.size());
+            if (!tt::try_vec_grow(snap, copy_n)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            snap.assign(blob.data(), blob.data() + copy_n);
+        }
         pthread_mutex_unlock(&mu_);
         if (snap.empty()) return E_FAIL;
-        size_t copy_n = std::min<size_t>(sz, snap.size());
-        memcpy(pcomp, snap.data(), copy_n);
+        memcpy(pcomp, snap.data(), snap.size());
         memcpy(pcomp, &sz, sizeof sz);
         return S_OK;
     }
@@ -8692,16 +8711,23 @@ public:
         if (!pcomp || !tt_mem_readable(pcomp, sizeof(DWORD))) return E_INVALIDARG;
         DWORD sz = 0;
         memcpy(&sz, pcomp, sizeof sz);
-        if (sz < 24 || sz > 32768 || !tt_mem_writable(pcomp, sz)) return E_INVALIDARG;
+        if (sz < 24 || !tt_mem_writable(pcomp, sz)) return E_INVALIDARG;
         std::vector<uint8_t> snap;
         pthread_mutex_lock(&mu_);
         for (const auto &c : comps_) {
-            if ((uintptr_t)c.id == dwID) { snap = c.blob; break; }
+            if ((uintptr_t)c.id == dwID) {
+                size_t copy_n = std::min<size_t>(sz, c.blob.size());
+                if (!tt::try_vec_grow(snap, copy_n)) {
+                    pthread_mutex_unlock(&mu_);
+                    return E_OUTOFMEMORY;
+                }
+                snap.assign(c.blob.data(), c.blob.data() + copy_n);
+                break;
+            }
         }
         pthread_mutex_unlock(&mu_);
         if (snap.empty()) return E_FAIL;
-        size_t copy_n = std::min<size_t>(sz, snap.size());
-        memcpy(pcomp, snap.data(), copy_n);
+        memcpy(pcomp, snap.data(), snap.size());
         memcpy(pcomp, &sz, sizeof sz);
         return S_OK;
     }
@@ -8739,16 +8765,23 @@ public:
         if (!pcomp || !tt_mem_readable(pcomp, sizeof(DWORD))) return E_INVALIDARG;
         DWORD sz = 0;
         memcpy(&sz, pcomp, sizeof sz);
-        if (sz < 24 || sz > 32768 || !tt_mem_writable(pcomp, sz)) return E_INVALIDARG;
+        if (sz < 24 || !tt_mem_writable(pcomp, sz)) return E_INVALIDARG;
         std::vector<uint8_t> snap;
         pthread_mutex_lock(&mu_);
         for (const auto &c : comps_) {
-            if (c.source == src) { snap = c.blob; break; }
+            if (c.source == src) {
+                size_t copy_n = std::min<size_t>(sz, c.blob.size());
+                if (!tt::try_vec_grow(snap, copy_n)) {
+                    pthread_mutex_unlock(&mu_);
+                    return E_OUTOFMEMORY;
+                }
+                snap.assign(c.blob.data(), c.blob.data() + copy_n);
+                break;
+            }
         }
         pthread_mutex_unlock(&mu_);
         if (snap.empty()) return E_FAIL;
-        size_t copy_n = std::min<size_t>(sz, snap.size());
-        memcpy(pcomp, snap.data(), copy_n);
+        memcpy(pcomp, snap.data(), snap.size());
         memcpy(pcomp, &sz, sizeof sz);
         return S_OK;
     }
@@ -10109,8 +10142,10 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         if (!pidl) return { 0, 0 };
         auto ilsz = (UINT (WINAPI *)(const void *))tt_builtin_lookup("shell32", "ILGetSize");
         UINT sz = ilsz ? ilsz(pidl) : 0;
-        if (sz < 2 || sz > 65536) return { 0, 0 };
-        std::vector<uint8_t> out(sz);
+        if (sz < 2 || !tt_mem_readable(pidl, sz)) return { 0, 0 };
+        std::vector<uint8_t> out;
+        if (!tt::try_vec_grow(out, sz)) return { 0, 0 };
+        out.resize(sz);
         memcpy(out.data(), pidl, sz);
         return out;
     }

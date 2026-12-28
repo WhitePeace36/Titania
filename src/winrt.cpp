@@ -185,8 +185,8 @@ void drop_winrt_event_job(void *p)
     auto *j = static_cast<WinrtEventJob *>(p);
     if (!j) return;
     tt::UnwindUndo undo(j, drop_winrt_event_job);
-    if (tt::IUnknown *s = j->sender) { j->sender = nullptr; s->Release(); }
-    if (tt::IUnknown *a = j->args) { j->args = nullptr; a->Release(); }
+    if (tt::IUnknown *s = j->sender) { j->sender = nullptr; tt_com_safe_release(s); }
+    if (tt::IUnknown *a = j->args) { j->args = nullptr; tt_com_safe_release(a); }
     if (void *b = j->box) {
         void (*brel)(void *) = j->box_release;
         j->box = nullptr;
@@ -222,7 +222,7 @@ void drop_winrt_async_job(void *p)
     auto *j = static_cast<WinrtAsyncJob *>(p);
     if (!j) return;
     tt::UnwindUndo undo(j, drop_winrt_async_job);
-    if (tt::IUnknown *info = j->info) { j->info = nullptr; info->Release(); }
+    if (tt::IUnknown *info = j->info) { j->info = nullptr; tt_com_safe_release(info); }
     if (void *b = j->box) {
         void (*brel)(void *) = j->box_release;
         j->box = nullptr;
@@ -263,7 +263,7 @@ void tt_winrt_invoke_event(int32_t apt, tt::IUnknown *handler,
     if (box && box_retain) box_retain(box);
     if (sender) sender->AddRef();
     if (args) args->AddRef();
-    if (!orpc::apartment_run_async(apt, run_winrt_event_job, j))
+    if (!orpc::apartment_run_async(apt, run_winrt_event_job, j, drop_winrt_event_job))
         drop_winrt_event_job(j);
 }
 
@@ -283,7 +283,7 @@ void tt_winrt_invoke_async(int32_t apt, tt::IUnknown *handler,
     if (!j) return;
     if (box && box_retain) box_retain(box);
     if (async_info) async_info->AddRef();
-    if (!orpc::apartment_run_async(apt, run_winrt_async_job, j))
+    if (!orpc::apartment_run_async(apt, run_winrt_async_job, j, drop_winrt_async_job))
         drop_winrt_async_job(j);
 }
 
@@ -309,20 +309,30 @@ static HRESULT winrt_activate_from_dll(const char16_t *dll_path, size_t dll_len,
     while (dll_len && dll_path[dll_len - 1] == u' ') dll_len--;
     if (!dll_len) return REGDB_E_CLASSNOTREG_;
 
-    std::u16string path;
-    if (!tt::try_str_reserve(path, dll_len)) return E_OUTOFMEMORY;
-    path.assign(dll_path, dll_len);
+    size_t wbytes = 0;
+    if (!tt::checked_add(dll_len, (size_t)1u, &wbytes) || !tt::checked_mul(wbytes, sizeof(WCHAR), &wbytes))
+        return E_OUTOFMEMORY;
+    auto *wpath = (WCHAR *)tt_heap_alloc(wbytes, false);
+    if (!wpath) return E_OUTOFMEMORY;
+    memcpy(wpath, dll_path, dll_len * sizeof(WCHAR));
+    wpath[dll_len] = 0;
 
     bool has_sep = false;
-    for (char16_t ch : path) {
-        if (ch == u'\\' || ch == u'/') { has_sep = true; break; }
+    for (size_t i = 0; i < dll_len; i++) {
+        if (wpath[i] == u'\\' || wpath[i] == u'/') { has_sep = true; break; }
     }
     typedef HMODULE (WINAPI *loadlib_t)(const WCHAR *, HANDLE, DWORD);
     typedef BOOL (WINAPI *freelib_t)(HMODULE);
     typedef void *(WINAPI *getproc_t)(HMODULE, const char *);
     typedef DWORD (WINAPI *gle_t)(void);
-    HMODULE m = api<loadlib_t>("kernel32", "LoadLibraryExW")(
-        (const WCHAR *)path.c_str(), nullptr, has_sep ? 0x8u /* LOAD_WITH_ALTERED_SEARCH_PATH */ : 0u);
+    HMODULE m = nullptr;
+    {
+        tt::UnwindUndo path_undo(wpath, tt_heap_free);
+        m = api<loadlib_t>("kernel32", "LoadLibraryExW")(
+            wpath, nullptr, has_sep ? 0x8u /* LOAD_WITH_ALTERED_SEARCH_PATH */ : 0u);
+        path_undo.end();
+    }
+    tt_heap_free(wpath);
     if (!m) {
         DWORD e = api<gle_t>("kernel32", "GetLastError")();
         return winrt_hresult_from_win32(e ? e : 126u /* ERROR_MOD_NOT_FOUND */);
@@ -448,44 +458,79 @@ static HRESULT ro_get_activation_factory(HSTRING cls, const GUID *iid, void **ou
             }
         }
     } else {
-        tt_sxs_activatable sxs_ac;
-        bool sxs_hit = false;
-        bool has_embedded_nul = false;
-        for (uint32_t i = 0; i < cls_len; i++) {
-            if (!cls_buf[i]) { has_embedded_nul = true; break; }
-        }
-        if (!has_embedded_nul) {
-            tt::U8 cls_u8(cls_buf, (int)cls_len);
-            if (cls_u8.c_str()[0] && tt_sxs_winrt_class(cls_u8.c_str(), &sxs_ac) && !sxs_ac.file.empty())
-                sxs_hit = true;
-        }
-        if (sxs_hit) {
-            int wn = tt_utf8_to_utf16(sxs_ac.file.c_str(), -1, nullptr, 0);
-            if (wn <= 1) {
-                hr = REGDB_E_CLASSNOTREG_;
-            } else {
-                std::u16string dll_w;
-                if (!tt::try_str_reserve(dll_w, (size_t)wn)) return E_OUTOFMEMORY;
-                dll_w.resize((size_t)wn, 0);
-                tt_utf8_to_utf16(sxs_ac.file.c_str(), -1, (WCHAR *)dll_w.data(), wn);
-                hr = winrt_activate_from_dll(dll_w.data(), (size_t)(wn - 1), cls, giid, out);
+        char16_t *dll_buf = nullptr;
+        size_t dll_len = 0;
+        bool use_dll = false;
+        tt_winrt_class *builtin_cls = nullptr;
+        HRESULT resolve_hr = S_OK;
+        {
+            tt_sxs_activatable sxs_ac;
+            bool sxs_hit = false;
+            bool has_embedded_nul = false;
+            for (uint32_t i = 0; i < cls_len; i++) {
+                if (!cls_buf[i]) { has_embedded_nul = true; break; }
             }
-        } else if (tt_winrt_class *c = find_class_u16((const char16_t *)cls_buf, cls_len)) {
-            hr = c->get(giid, out);
-        } else {
-            std::u16string reg_dll;
-            if (winrt_registry_dll_path(cls_buf, cls_len, reg_dll)) {
-                hr = winrt_activate_from_dll(reg_dll.data(), reg_dll.size(), cls, giid, out);
-            } else {
-                if (tt_debug) {
-                    static unsigned winrt_unreg_n;
-                    tt::U8 n(cls_buf);
-                    if (tt_trace_budget(&winrt_unreg_n, "RoGetActivationFactory"))
-                        tt_log("RoGetActivationFactory(%s): not a builtin runtime class\n", n.c_str());
-                    tt_diag_note_fail_slow("winrt", n.c_str(), (uint32_t)REGDB_E_CLASSNOTREG_, caller);
+            if (!has_embedded_nul) {
+                tt::U8 cls_u8(cls_buf, (int)cls_len);
+                if (cls_u8.c_str()[0] && tt_sxs_winrt_class(cls_u8.c_str(), &sxs_ac) && !sxs_ac.file.empty())
+                    sxs_hit = true;
+            }
+            if (sxs_hit) {
+                char *win = (sxs_ac.file[0] == '/') ? tt_unix_to_win(sxs_ac.file.c_str()) : nullptr;
+                const char *src_path = win ? win : sxs_ac.file.c_str();
+                int wn = tt_utf8_to_utf16(src_path, -1, nullptr, 0);
+                if (wn <= 1) {
+                    free(win);
+                    resolve_hr = REGDB_E_CLASSNOTREG_;
+                } else {
+                    size_t bytes = 0;
+                    if (!tt::checked_mul((size_t)wn, sizeof(char16_t), &bytes)) {
+                        free(win);
+                        return E_OUTOFMEMORY;
+                    }
+                    dll_buf = (char16_t *)tt_heap_alloc(bytes, false);
+                    if (!dll_buf) { free(win); return E_OUTOFMEMORY; }
+                    tt_utf8_to_utf16(src_path, -1, (WCHAR *)dll_buf, wn);
+                    free(win);
+                    dll_len = (size_t)(wn - 1);
+                    use_dll = true;
                 }
-                return REGDB_E_CLASSNOTREG_;
+            } else if ((builtin_cls = find_class_u16((const char16_t *)cls_buf, cls_len))) {
+                /* handled below with zero live STL containers */
+            } else {
+                std::u16string reg_dll;
+                if (winrt_registry_dll_path(cls_buf, cls_len, reg_dll)) {
+                    size_t bytes = 0;
+                    if (!tt::checked_add(reg_dll.size(), (size_t)1u, &bytes) ||
+                        !tt::checked_mul(bytes, sizeof(char16_t), &bytes))
+                        return E_OUTOFMEMORY;
+                    dll_buf = (char16_t *)tt_heap_alloc(bytes, false);
+                    if (!dll_buf) return E_OUTOFMEMORY;
+                    memcpy(dll_buf, reg_dll.data(), reg_dll.size() * sizeof(char16_t));
+                    dll_buf[reg_dll.size()] = 0;
+                    dll_len = reg_dll.size();
+                    use_dll = true;
+                } else {
+                    if (tt_debug) {
+                        static unsigned winrt_unreg_n;
+                        tt::U8 n(cls_buf);
+                        if (tt_trace_budget(&winrt_unreg_n, "RoGetActivationFactory"))
+                            tt_log("RoGetActivationFactory(%s): not a builtin runtime class\n", n.c_str());
+                        tt_diag_note_fail_slow("winrt", n.c_str(), (uint32_t)REGDB_E_CLASSNOTREG_, caller);
+                    }
+                    return REGDB_E_CLASSNOTREG_;
+                }
             }
+        }
+        if (use_dll) {
+            tt::UnwindUndo dll_undo(dll_buf, tt_heap_free);
+            hr = winrt_activate_from_dll(dll_buf, dll_len, cls, giid, out);
+            dll_undo.end();
+            tt_heap_free(dll_buf);
+        } else if (builtin_cls) {
+            hr = builtin_cls->get(giid, out);
+        } else {
+            hr = resolve_hr;
         }
     }
     if (__builtin_expect(tt_debug && FAILED_(hr), 0)) {

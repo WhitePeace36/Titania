@@ -25,8 +25,10 @@
 #include "ui.h"
 #include "controls_ref.h"
 #include "merge_sort.h"
+#include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/take_msg.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <mutex>
@@ -970,12 +972,16 @@ void sort_kids(treeview *t, node *p, compare_t cmp, LPARAM data, bool recurse)
 {
     if (t->dead || (p != &t->root && (!item_of(t, p) || p->deleting))) return;
     if (cmp && !tt_code_callable((const void *)cmp)) return;
-    std::vector<node *> snap; kids_snapshot(p, snap);
+    tt::BoxVec<node *> snap_b;
+    if (!snap_b.v) return;
+    std::vector<node *> &snap = *snap_b.v;
+    kids_snapshot(p, snap);
     if (snap.size() > 1) {
         std::vector<node *> ordered;
         if (cmp) {
-            std::vector<std::pair<node *, LPARAM>> pairs;
-            pairs.reserve(snap.size());
+            tt::BoxVec<std::pair<node *, LPARAM>> pairs_b;
+            if (!pairs_b.v || !tt::try_vec_grow(*pairs_b.v, snap.size())) return;
+            std::vector<std::pair<node *, LPARAM>> &pairs = *pairs_b.v;
             for (node *k : snap) pairs.push_back({ k, k->lparam });
             bool ok = tt::merge_sort(pairs.data(), pairs.size(), [&](const auto &a, const auto &b) {
                 if (t->dead) return false;
@@ -986,8 +992,9 @@ void sort_kids(treeview *t, node *p, compare_t cmp, LPARAM data, bool recurse)
             ordered.reserve(pairs.size());
             for (const auto &pr : pairs) ordered.push_back(pr.first);
         } else {
-            std::vector<std::pair<node *, std::u16string>> keys;
-            keys.reserve(snap.size());
+            tt::BoxVec<std::pair<node *, std::u16string>> keys_b;
+            if (!keys_b.v || !tt::try_vec_grow(*keys_b.v, snap.size())) return;
+            std::vector<std::pair<node *, std::u16string>> &keys = *keys_b.v;
             for (node *k : snap) {
                 if (t->dead) return;
                 if (!item_of(t, k)) continue;
@@ -1033,7 +1040,10 @@ void sort_kids(treeview *t, node *p, compare_t cmp, LPARAM data, bool recurse)
         invalidate_vis(t);
     }
     if (recurse) {
-        std::vector<node *> rec; kids_snapshot(p, rec);
+        tt::BoxVec<node *> rec_b;
+        if (!rec_b.v) return;
+        std::vector<node *> &rec = *rec_b.v;
+        kids_snapshot(p, rec);
         for (node *k : rec) {
             if (t->dead) return;
             if (item_of(t, k) && !k->deleting) sort_kids(t, k, cmp, data, true);

@@ -1862,9 +1862,13 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
         if (pid_out) *pid_out = pid;
         size_t sz1 = is_dword ? 0 : pidl1.size();
         size_t sz2 = is_dword ? 0 : pidl2.size();
-        size_t off1 = (sz1 + 7) & ~(size_t)7;
-        size_t total = sizeof(shcn_new_delivery_hdr) + off1 + sz2;
-        if (total > 262144) return nullptr;
+        size_t off1 = 0, payload = 0, total = 0;
+        if (!tt::checked_add(sz1, (size_t)7u, &off1)) return nullptr;
+        off1 &= ~(size_t)7u;
+        if (!tt::checked_add(off1, sz2, &payload) ||
+            !tt::checked_add(sizeof(shcn_new_delivery_hdr), payload, &total) ||
+            total > (size_t)UINT32_MAX ||
+            !tt::try_alloc_probe(total)) return nullptr;
         std::vector<uint8_t> buf(total, 0);
         auto *hdr = (shcn_new_delivery_hdr *)buf.data();
         hdr->magic = 0x4E434853u;

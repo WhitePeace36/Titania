@@ -960,7 +960,9 @@ static WINAPI HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID lcid, ULO
 static WINAPI HRESULT tt_VarNumFromParseNum(NUMPARSE *pnumprs, BYTE *rgbDig, ULONG dwVtBits, VARIANT *pvar)
 {
     if (!pnumprs || !rgbDig || !pvar) return E_INVALIDARG;
-    if (pnumprs->cDig <= 0 || pnumprs->cDig > 4096) return E_INVALIDARG;
+    if (!tt_mem_readable(pnumprs, sizeof *pnumprs) || !tt_mem_writable(pvar, sizeof *pvar)) return E_INVALIDARG;
+    if (pnumprs->cDig <= 0) return E_INVALIDARG;
+    if (!tt_mem_readable(rgbDig, (size_t)pnumprs->cDig)) return E_INVALIDARG;
     if (!dwVtBits) return E_INVALIDARG;
 
     bool neg = (pnumprs->dwOutFlags & NUMPRS_NEG) != 0;
@@ -1042,7 +1044,7 @@ static WINAPI HRESULT tt_VarNumFromParseNum(NUMPARSE *pnumprs, BYTE *rgbDig, ULO
     /* Build exact 64-bit magnitude if integer and fits */
     bool fits_u64 = false;
     uint64_t u64val = 0;
-    if (!has_frac && pwr >= 0 && ndig + pwr <= 20) {
+    if (!has_frac && pwr >= 0 && (int64_t)ndig + (int64_t)pwr <= 20) {
         fits_u64 = true;
         for (int i = 0; i < ndig; i++) {
             if (u64val > (UINT64_MAX - rgbDig[i]) / 10u) { fits_u64 = false; break; }
@@ -1061,14 +1063,16 @@ static WINAPI HRESULT tt_VarNumFromParseNum(NUMPARSE *pnumprs, BYTE *rgbDig, ULO
         std::string s;
         if (neg) s += '-';
         int take = ndig < 24 ? ndig : 24;
-        int adj_pwr = pwr + (ndig - take);
+        int64_t adj_pwr = (int64_t)pwr + (int64_t)(ndig - take);
         double plain = 0;
         bool over9 = false;
         for (int i = 0; i < take; i++) { s += (char)('0' + rgbDig[i]); plain = plain * 10 + rgbDig[i]; over9 |= rgbDig[i] > 9; }
-        if (over9) return mask.pin((neg ? -plain : plain) * pow(10, adj_pwr));
+        if (over9) return mask.pin((neg ? -plain : plain) * pow(10, (double)adj_pwr));
+        if (adj_pwr > 400) return neg ? -INFINITY : INFINITY;
+        if (adj_pwr < -400) return neg ? -0.0 : 0.0;
         if (adj_pwr != 0) {
             char eb[32];
-            snprintf(eb, sizeof eb, "e%d", adj_pwr);
+            snprintf(eb, sizeof eb, "e%lld", (long long)adj_pwr);
             s += eb;
         }
         locale_t c = oa_var_c_num_loc();
@@ -1083,9 +1087,17 @@ static WINAPI HRESULT tt_VarNumFromParseNum(NUMPARSE *pnumprs, BYTE *rgbDig, ULO
             return S_OK;
         }
         u192 m;
-        int sc = -pwr;
+        int64_t sc64 = -(int64_t)pwr;
         int use = ndig;
-        if (use > 30) { sc -= (use - 30); use = 30; }
+        if (use > 30) { sc64 -= (int64_t)(use - 30); use = 30; }
+        if (sc64 < -30) return DISP_E_OVERFLOW;
+        if (sc64 > 60) {
+            memset(out, 0, sizeof *out);
+            out->scale = 28;
+            out->sign = neg ? 0x80 : 0;
+            return S_OK;
+        }
+        int sc = (int)sc64;
         for (int i = 0; i < use; i++) {
             if (m.mul_u32(10) != 0) return DISP_E_OVERFLOW;
             if (m.add_u32(rgbDig[i]) != 0) return DISP_E_OVERFLOW;

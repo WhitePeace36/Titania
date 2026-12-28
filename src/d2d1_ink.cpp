@@ -13,6 +13,7 @@
  * Design: docs/arch/graphics.md, "Direct2D".
  */
 #include "d2d1_effect.h"
+#include "util/box_vec.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -181,13 +182,16 @@ struct Ink final : Com<Ink, ID2D1Ink> {
         HRESULT hr = ink_polys(this, style, nullptr, IDENTITY, 1, nullptr);   /* checks the style */
         if (FAILED(hr)) return hr;
         if (stream_dot(style, m, sink)) return S_OK;
-        Filled a;
-        a.nonzero = true;
-        std::vector<Poly> loops;
-        hr = ink_polys(this, style, nullptr, m, tol > 0 ? tol : 0.25f, &a.polys);
-        if (SUCCEEDED(hr)) hr = combine(a, nullptr, D2D1_COMBINE_MODE_UNION, loops);
-        if (FAILED(hr)) return hr;
-        emit_loops(loops, sink);
+        tt::BoxVec<Poly> loops;
+        if (!loops.v) return E_OUTOFMEMORY;
+        {
+            Filled a;
+            a.nonzero = true;
+            hr = ink_polys(this, style, nullptr, m, tol > 0 ? tol : 0.25f, &a.polys);
+            if (SUCCEEDED(hr)) hr = combine(a, nullptr, D2D1_COMBINE_MODE_UNION, *loops.v);
+            if (FAILED(hr)) return hr;
+        }
+        emit_loops(*loops.v, sink);
         return S_OK;
     }
     HRESULT WINAPI GetBounds(ID2D1InkStyle *style, const D2D1_MATRIX_3X2_F *xf, D2D1_RECT_F *r) override

@@ -959,13 +959,14 @@ static void leave_apartment(void)
     }
     if (o) o->flags &= ~(OLETLS_APARTMENTTHREADED | OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE);   /* the block stays, as on Windows */
     __atomic_sub_fetch(&g_com_apt_count, 1, __ATOMIC_ACQ_REL);
-    if (com_apt == APT_MTA) tt_com_mta_usage(-1);
-    else {
-        tt_com_revoke_apartment((long)syscall(SYS_gettid));
-        if (com_apt == APT_MAINSTA) __atomic_store_n(&main_sta_taken, false, __ATOMIC_RELEASE);
-        reset_sta_context();
-    }
+    int prev_apt = com_apt;
     com_apt = -1;
+    if (prev_apt == APT_MTA) tt_com_mta_usage(-1);
+    else {
+        if (prev_apt == APT_MAINSTA) __atomic_store_n(&main_sta_taken, false, __ATOMIC_RELEASE);
+        reset_sta_context();
+        tt_com_revoke_apartment((long)syscall(SYS_gettid));
+    }
     if (!tt_com_has_any_apartment()) __atomic_store_n(&com_security_set, false, __ATOMIC_RELEASE);
 }
 static WINAPI void tt_CoUninitialize(void)

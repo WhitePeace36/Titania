@@ -19,6 +19,7 @@
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/io_threads.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -1911,7 +1912,7 @@ class OpcPackageObj final : public tt::Com<OpcPackageObj, IOpcPackage> {
             tt::ScopedLock l(load_lock_);
             while (load_state_ == LOADING) {
                 if (has_loader_ && pthread_equal(loader_thr_, self)) return E_FAIL;
-                pthread_cond_wait(&load_cv_, &load_lock_);
+                tt_cond_wait_look(&load_cv_, &load_lock_);
             }
             if (load_state_ == LOADED) return load_hr_;
             stm = pending_stream_;

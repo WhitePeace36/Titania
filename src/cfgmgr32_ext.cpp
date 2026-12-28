@@ -26,6 +26,7 @@
  */
 #include "titania.h"
 #include "util/nosuspend.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/code_ptr.h"
 #include "util/ascii.h"
@@ -3760,8 +3761,10 @@ static void dq_worker_unwind(void *p)
         pthread_cond_broadcast(&ctx->cv);
         tt_mutex_unlock_plain(&ctx->mu);
     }
-    if (props) free_materialized_props(plen, props);
-    dq_release(ctx);
+    if (!tt_unwind_ending) {
+        if (props) free_materialized_props(plen, props);
+        dq_release(ctx);
+    }
 }
 
 static void dq_close_notify_unwind(void *p)
@@ -3784,7 +3787,7 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
         if (found) {
             collect_matching_objects(ctx->type, ctx->flags, ctx->req_keys, ctx->filters,
                                      ctx->has_restrict_ids ? &ctx->restrict_ids : nullptr, *found);
-            tt::UnwindUndo found_undo(found, [](void *p) { delete (std::vector<OwnedDevObject> *)p; }, true);
+            tt::UnwindUndo found_undo(found, [](void *p) { delete (std::vector<OwnedDevObject> *)p; });
 
             for (const auto &obj : *found) {
                 {
@@ -3874,7 +3877,7 @@ static void WINAPI dq_close_notify_cb(void *tp_instance, void *data)
 {
     (void)tp_instance;
     auto *ctx = (DevQueryCtx *)data;
-    tt::UnwindUndo undo(ctx, dq_close_notify_unwind, true);
+    tt::UnwindUndo undo(ctx, dq_close_notify_unwind);
     DEV_QUERY_RESULT_ACTION_DATA_ act{};
     act.Action = DQ_ACTION_STATE_CHANGE;
     act.Data.State = DQ_STATE_CLOSED;

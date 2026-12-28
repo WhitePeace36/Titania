@@ -27,7 +27,9 @@
  * IDWriteTextAnalyzer1/2: src/dwrite_analysis.cpp.
  */
 #include "dwrite.h"
+#include "util/box_vec.h"
 #include "util/guest_array.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
@@ -407,7 +409,10 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
     UErrorCode nerr = U_ZERO_ERROR;
     const UNormalizer2 *nfc = unorm2_getNFCInstance(&nerr);
     if (U_FAILURE(nerr)) nfc = nullptr;
-    std::vector<UINT32> cps; std::vector<UINT32> at;
+    tt::BoxVec<UINT32> cps_b, at_b;
+    if (!cps_b.v || !at_b.v) return E_OUTOFMEMORY;
+    std::vector<UINT32> &cps = *cps_b.v;
+    std::vector<UINT32> &at = *at_b.v;
     for (UINT32 i = 0; i < a.len;) {
         UINT32 s = i; UChar32 c;
         U16_NEXT(a.text, i, a.len, c);
@@ -425,8 +430,11 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
                 }
             }
         }
+        if (!tt::try_vec_grow(cps, cps.size() + 1u) || !tt::try_vec_grow(at, at.size() + 1u))
+            return E_OUTOFMEMORY;
         cps.push_back((UINT32)c); at.push_back(s);
     }
+    if (!tt::try_vec_grow(out.glyphs, cps.size())) return E_OUTOFMEMORY;
     out.glyphs.resize(cps.size());
     if (!cps.empty()) {
         size_t cnt = cps.size(), cbytes = 0, gbytes = 0;
@@ -464,7 +472,10 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
         tt_heap_free(g_glyphs);
     }
     /* grapheme clusters */
-    std::vector<UINT32> cluster_of(a.len, 0);
+    tt::BoxVec<UINT32> cluster_b;
+    if (!cluster_b.v || !tt::try_vec_grow(*cluster_b.v, a.len)) return E_OUTOFMEMORY;
+    std::vector<UINT32> &cluster_of = *cluster_b.v;
+    cluster_of.assign(a.len, 0);
     if (UBreakIterator *bi = dwrite_char_breaks((const WCHAR *)a.text, a.len)) {
         int32_t prev = 0;
         for (int32_t b = ubrk_next(bi); b != UBRK_DONE; b = ubrk_next(bi)) { for (int32_t k = prev; k < b; k++) cluster_of[k] = (UINT32)prev; prev = b; }
@@ -472,6 +483,10 @@ HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
         for (UINT32 k = 0; k < a.len; k++) cluster_of[k] = k;
     }
     size_t n = cps.size();
+    if (!tt::try_vec_grow(out.cluster, n) || !tt::try_vec_grow(out.adv, n) ||
+        !tt::try_vec_grow(out.dx, n) || !tt::try_vec_grow(out.dy, n) ||
+        !tt::try_vec_grow(out.mark, n) || !tt::try_vec_grow(out.unsafe, n))
+        return E_OUTOFMEMORY;
     out.cluster.resize(n); out.adv.assign(n, 0); out.dx.assign(n, 0); out.dy.assign(n, 0); out.mark.resize(n); out.unsafe.assign(n, 0);
     /* Check OpenType GDEF GlyphClassDef when available (matches HarfBuzz path on i386 builds without libharfbuzz). */
     const uint8_t *gdef = nullptr; UINT32 gdef_sz = 0; void *gdef_ctx = nullptr; BOOL gdef_ok = FALSE;

@@ -25,9 +25,11 @@
 #include "nls.h"
 #include "controls_ref.h"
 #include "merge_sort.h"
+#include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/sent_text.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <map>
@@ -2502,7 +2504,10 @@ bool sort_items(listview *v, compare_t cmp, LPARAM data, bool by_index)
     if (owner_data(v)) return false;
     if (!cmp) return true;
     if (!tt_code_callable((const void *)cmp)) return false;
-    std::vector<int> idx(v->items.size());
+    tt::BoxVec<int> idx_b;
+    if (!idx_b.v || !tt::try_vec_grow(*idx_b.v, v->items.size())) return false;
+    std::vector<int> &idx = *idx_b.v;
+    idx.resize(v->items.size());
     for (size_t k = 0; k < idx.size(); k++) idx[k] = (int)k;
     /* the items stay where they are while the callback runs: LVM_SORTITEMSEX passes their indices */
     bool ok = tt::merge_sort(idx.data(), idx.size(), [&](int a, int b) {
@@ -2559,15 +2564,19 @@ int insert_group(listview *v, int at, const void *p, group_compare_t cmp = nullp
     if (!n || owner_data(v)) return -1;
     memcpy(&g, p, n);
     if (!(g.mask & LVGF_GROUPID) || g.iGroupId == I_GROUPIDNONE || g.iGroupId == I_GROUPIDCALLBACK) return -1;
-    lv_group gr; gr.id = g.iGroupId;
-    apply_group(gr, g, n == sizeof g);
+    lv_group *gr = new (std::nothrow) lv_group();
+    if (!gr) return -1;
+    tt::UnwindUndo gr_undo(gr, [](void *p) { delete static_cast<lv_group *>(p); });
+    struct GrDel { lv_group *p; tt::UnwindUndo &u; ~GrDel() { u.end(); delete p; } } gr_del{ gr, gr_undo };
+    gr->id = g.iGroupId;
+    apply_group(*gr, g, n == sizeof g);
     if (cmp) {   /* before the first group that sorts after it; the callbacks may change the groups */
         if (!tt_code_callable((const void *)cmp)) return -1;
         int before = 0; bool found = false;
         for (size_t k = 0; k < v->groups.size() && !found; k++) {
             int other = v->groups[k].id;
             int r;
-            { tt::AppCall app; r = cmp(gr.id, other, data); }
+            { tt::AppCall app; r = cmp(gr->id, other, data); }
             if (r < 0) { before = other; found = true; }
             if (v->dead) return -1;
         }
@@ -2575,8 +2584,8 @@ int insert_group(listview *v, int at, const void *p, group_compare_t cmp = nullp
     }
     if (at < 0 || at > (int)v->groups.size()) at = (int)v->groups.size();
     bool at_end = (at == (int)v->groups.size());
-    int new_id = gr.id;
-    v->groups.insert(v->groups.begin() + at, std::move(gr));
+    int new_id = gr->id;
+    v->groups.insert(v->groups.begin() + at, std::move(*gr));
     if (at_end) v->group_idx.try_emplace(new_id, at);
     else rebuild_group_idx(v);
     v->group_list = true;
@@ -2645,7 +2654,9 @@ int remove_group(listview *v, int id)
 bool sort_groups(listview *v, group_compare_t cmp, void *data)
 {
     if (!cmp || !tt_code_callable((const void *)cmp) || !v->group_list) return false;   /* Win11: no group list yet, or freed by LVM_REMOVEALLGROUPS */
-    std::vector<int> ids;
+    tt::BoxVec<int> ids_b;
+    if (!ids_b.v || !tt::try_vec_grow(*ids_b.v, v->groups.size())) return false;
+    std::vector<int> &ids = *ids_b.v;
     for (const lv_group &g : v->groups) ids.push_back(g.id);
     bool ok = tt::merge_sort(ids.data(), ids.size(), [&](int a, int b) {
         if (v->dead) return false;

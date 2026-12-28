@@ -1566,10 +1566,37 @@ struct SiteBox {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             IUnknown *u = p;
             delete this;
-            if (u) { tt::AppCall app; u->Release(); }
+            if (u) tt::com_release_safe(u);
         }
     }
 };
+
+struct NodeDropList {
+    std::vector<SiteBox *> boxes;
+    size_t box_i = 0;
+    IUnknown *schemas = nullptr;
+    IUnknown *doc = nullptr;
+    std::vector<IUnknown *> extra;
+    size_t extra_i = 0;
+};
+static void drain_node_drops(void *p)
+{
+    auto *dl = static_cast<NodeDropList *>(p);
+    if (!dl) return;
+    tt::UnwindUndo u(dl, drain_node_drops);
+    while (dl->box_i < dl->boxes.size()) {
+        SiteBox *b = dl->boxes[dl->box_i++];
+        if (b) b->unpin();
+    }
+    if (IUnknown *s = dl->schemas) { dl->schemas = nullptr; tt::com_release_safe(s); }
+    if (IUnknown *d = dl->doc) { dl->doc = nullptr; tt::com_release_safe(d); }
+    while (dl->extra_i < dl->extra.size()) {
+        IUnknown *x = dl->extra[dl->extra_i++];
+        if (x) tt::com_release_safe(x);
+    }
+    u.end();
+    delete dl;
+}
 
 static HRESULT create_dom_support_error_info(void **out);
 static void clear_doc_ns_coll_locked(IUnknown *coll);
@@ -1674,23 +1701,39 @@ template <class I> struct NodeImpl : I {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         ULONG ret = (ULONG)(r + (typed ? 1 : 0));
         if (!r) {
-            std::vector<SiteBox *> drop_boxes;
-            IUnknown *drop_schemas = nullptr;
-            IUnknown *drop_doc = nullptr;
-            std::vector<IUnknown *> drop_extra;
-            if (unk) {
-                NodeDocLock lock_(unk, nullptr);
-                if (__atomic_load_n(&refs, __ATOMIC_ACQUIRE) == 0)
-                    destroy(&drop_boxes, &drop_schemas, &drop_doc, &drop_extra);
+            auto *dl = new (std::nothrow) NodeDropList();
+            if (dl) {
+                tt::UnwindUndo drop_undo(dl, drain_node_drops);
+                if (unk) {
+                    NodeDocLock lock_(unk, nullptr);
+                    if (__atomic_load_n(&refs, __ATOMIC_ACQUIRE) == 0)
+                        destroy(&dl->boxes, &dl->schemas, &dl->doc, &dl->extra);
+                } else {
+                    PolicyScope policy_(&no_loads);
+                    if (__atomic_load_n(&refs, __ATOMIC_ACQUIRE) == 0)
+                        destroy(&dl->boxes, &dl->schemas, &dl->doc, &dl->extra);
+                }
+                drop_undo.end();
+                drain_node_drops(dl);
             } else {
-                PolicyScope policy_(&no_loads);
-                if (__atomic_load_n(&refs, __ATOMIC_ACQUIRE) == 0)
-                    destroy(&drop_boxes, &drop_schemas, &drop_doc, &drop_extra);
+                std::vector<SiteBox *> drop_boxes;
+                IUnknown *drop_schemas = nullptr;
+                IUnknown *drop_doc = nullptr;
+                std::vector<IUnknown *> drop_extra;
+                if (unk) {
+                    NodeDocLock lock_(unk, nullptr);
+                    if (__atomic_load_n(&refs, __ATOMIC_ACQUIRE) == 0)
+                        destroy(&drop_boxes, &drop_schemas, &drop_doc, &drop_extra);
+                } else {
+                    PolicyScope policy_(&no_loads);
+                    if (__atomic_load_n(&refs, __ATOMIC_ACQUIRE) == 0)
+                        destroy(&drop_boxes, &drop_schemas, &drop_doc, &drop_extra);
+                }
+                for (SiteBox *b : drop_boxes) if (b) b->unpin();
+                if (drop_schemas) tt::com_release_safe(drop_schemas);
+                if (drop_doc) tt::com_release_safe(drop_doc);
+                for (IUnknown *u : drop_extra) if (u) tt::com_release_safe(u);
             }
-            for (SiteBox *b : drop_boxes) if (b) b->unpin();
-            if (drop_schemas) drop_schemas->Release();
-            if (drop_doc) drop_doc->Release();
-            for (IUnknown *u : drop_extra) if (u) { tt::AppCall app; u->Release(); }
         }
         return ret;
     }

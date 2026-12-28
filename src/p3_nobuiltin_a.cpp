@@ -5099,7 +5099,7 @@ static WINAPI INT tt_bcp_readfmtW(HANDLE hdbc, const WCHAR *szFormatFile)
     free(upath);
     if (fd < 0) return BCP_FAIL;
     struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (4ull << 20)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
         close(fd);
         return BCP_FAIL;
     }
@@ -5107,18 +5107,18 @@ static WINAPI INT tt_bcp_readfmtW(HANDLE hdbc, const WCHAR *szFormatFile)
     if (!f) { close(fd); return BCP_FAIL; }
     char ver[64] = {};
     unsigned long ncols = 0;
-    if (!fgets(ver, sizeof(ver), f) || fscanf(f, "%lu", &ncols) != 1 || ncols > 4096) {
+    if (!fgets(ver, sizeof(ver), f) || fscanf(f, "%lu", &ncols) != 1) {
         fclose(f);
         return BCP_FAIL;
     }
     std::vector<BcpColFmt> fmts;
-    fmts.reserve(ncols);
     for (unsigned long i = 0; i < ncols; i++) {
         unsigned long idx = 0;
         unsigned dtype = 47;
         int ind = 0, scol = (int)(i + 1);
         long dlen = 0;
-        if (fscanf(f, "%lu %u %d %ld %d", &idx, &dtype, &ind, &dlen, &scol) != 5) {
+        if (fscanf(f, "%lu %u %d %ld %d", &idx, &dtype, &ind, &dlen, &scol) != 5 ||
+            !tt::try_vec_grow(fmts, fmts.size() + 1u)) {
             fclose(f);
             return BCP_FAIL;
         }

@@ -2171,7 +2171,7 @@ LRESULT stream_out(re *e, WPARAM fmt, EDITSTREAM_ *es)
     };
     auto *st = (ReStreamOutStage *)tt_heap_alloc(sizeof(ReStreamOutStage), false);
     if (!st) { tt_poke(&es->error, (DWORD)E_OUTOFMEMORY); return 0; }
-    tt::UnwindUndo out_undo(out.get(), [](void *p) { delete (std::string *)p; }, true);
+    tt::UnwindUndo out_undo(out.get(), [](void *p) { delete (std::string *)p; });
     tt::UnwindUndo st_undo(st, tt_heap_free);
     LRESULT written = 0;
     size_t pos = 0;

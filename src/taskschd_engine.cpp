@@ -1203,7 +1203,6 @@ void rpc_send_reply(RPC_MESSAGE_ *msg, const NdrWriter &w)
 bool rpc_valid_sddl(const std::string &sd)
 {
     if (sd.empty()) return true;
-    if (sd.size() > 65536) return false;
     for (unsigned char c : sd) if (c == '\r' || c == '\n' || c == '\0') return false;
     if (sd.find(':') == std::string::npos) return false;
     void *raw = nullptr; ULONG len = 0;
