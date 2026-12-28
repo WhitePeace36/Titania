@@ -17,6 +17,7 @@
 #pragma once
 #include "titania.h"
 #include "user.h"
+#include "util/unwind_undo.h"
 #include <new>
 
 namespace tt {
@@ -48,33 +49,54 @@ inline const ctl_ops *ctl_ops_for()
 template <class T>
 struct CtlRef {
     T *p = nullptr;
+    UnwindUndo u;
     struct adopt_t {};
 
-    CtlRef() = default;
-    explicit CtlRef(T *x) : p(x)
+    static void unwind_release(void *q)
     {
-        if (p) __atomic_add_fetch(&p->refs, 1u, __ATOMIC_RELAXED);
+        if (q) {
+            T *s = static_cast<T *>(q);
+            if (__atomic_sub_fetch(&s->refs, 1u, __ATOMIC_ACQ_REL) == 0) delete s;
+        }
     }
-    CtlRef(T *x, adopt_t) : p(x) {}
+    static inline __attribute__((always_inline)) T *addref_ret(T *x)
+    {
+        if (x) __atomic_add_fetch(&x->refs, 1u, __ATOMIC_RELAXED);
+        return x;
+    }
+
+    __attribute__((always_inline)) CtlRef() : p(nullptr), u(nullptr, unwind_release, false) {}
+    __attribute__((always_inline)) explicit CtlRef(T *x) : p(addref_ret(x)), u(p, unwind_release, false) {}
+    __attribute__((always_inline)) CtlRef(T *x, adopt_t) : p(x), u(x, unwind_release, false) {}
     CtlRef(const CtlRef &) = delete;
     CtlRef &operator=(const CtlRef &) = delete;
-    CtlRef(CtlRef &&o) noexcept : p(o.p) { o.p = nullptr; }
-    CtlRef &operator=(CtlRef &&o) noexcept
+    __attribute__((always_inline)) CtlRef(CtlRef &&o) noexcept : p(o.p), u(o.p, unwind_release, false)
+    {
+        o.p = nullptr;
+        o.u.held(nullptr);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    }
+    __attribute__((always_inline)) CtlRef &operator=(CtlRef &&o) noexcept
     {
         if (this != &o) {
             reset();
             p = o.p;
             o.p = nullptr;
+            o.u.held(nullptr);
+            u.held(p);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
         }
         return *this;
     }
-    ~CtlRef() { reset(); }
+    __attribute__((always_inline)) ~CtlRef() { reset(); }
 
-    void reset()
+    __attribute__((always_inline)) void reset()
     {
         if (p) {
             T *q = p;
             p = nullptr;
+            u.held(nullptr);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             if (__atomic_sub_fetch(&q->refs, 1u, __ATOMIC_ACQ_REL) == 0) delete q;
         }
     }
@@ -110,7 +132,7 @@ inline T *ctl_state(HWND h)
 }
 
 template <class T>
-inline CtlRef<T> ctl_pin(HWND h)
+inline __attribute__((always_inline)) CtlRef<T> ctl_pin(HWND h)
 {
     tt_window *w = tt_window_get(h);
     if (!w) return CtlRef<T>();

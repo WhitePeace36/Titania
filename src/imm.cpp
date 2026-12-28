@@ -233,8 +233,7 @@ HWND xembed_ime_hwnd = nullptr; /* last foreign xembed child that sent enable st
 bool xembed_ime_enable = false; /* its requested text-input-v3 enable state (under imm_lock) */
 std::vector<DWORD> creating_ime_tids;    /* threads currently creating an IME / IME UI window (under imm_lock; vector so erase never frees) */
 std::unordered_map<HWND, BOOL> g_winnls_enabled;
-std::list<HWND> g_console_ime_lru;
-std::unordered_map<HWND, std::pair<BOOL, std::list<HWND>::iterator>> g_console_ime_active;
+std::unordered_map<HWND, BOOL> g_console_ime_active;
 uint32_t g_ime_windows_live = 0;      /* atomic non-empty flag for ime_windows (under imm_lock) */
 uint32_t g_imm_hwnd_state_live = 0;   /* atomic flag for assoc|g_winnls_enabled|g_console_ime_active|ti_wanted_top */
 
@@ -273,11 +272,7 @@ static inline void active_ime_layout_erase_locked(DWORD tid)
 }
 static inline void console_ime_erase_locked(HWND h)
 {
-    auto it = g_console_ime_active.find(h);
-    if (it != g_console_ime_active.end()) {
-        g_console_ime_lru.erase(it->second.second);
-        g_console_ime_active.erase(it);
-    }
+    g_console_ime_active.erase(h);
 }
 
 void delete_imc(imc *del);
@@ -5245,7 +5240,13 @@ static WINAPI BOOL tt_ImmRegisterClient(void *pSharedInfo, HINSTANCE hDll)
         return FALSE;
     }
     tt::ScopedLock l(imm_lock);
-    if (g_imm_clients.size() < 64) g_imm_clients.insert(hDll);
+    if (g_imm_clients.find(hDll) == g_imm_clients.end()) {
+        if (!tt::try_alloc_probe(64)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_imm_clients.insert(hDll);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_ImmSetActiveContextConsoleIME(HWND hWnd, BOOL fFlag)
@@ -5257,15 +5258,13 @@ static WINAPI BOOL tt_ImmSetActiveContextConsoleIME(HWND hWnd, BOOL fFlag)
     tt::ScopedLock l(imm_lock);
     auto it = g_console_ime_active.find(hWnd);
     if (it != g_console_ime_active.end()) {
-        it->second.first = fFlag ? TRUE : FALSE;
-        g_console_ime_lru.splice(g_console_ime_lru.end(), g_console_ime_lru, it->second.second);
+        it->second = fFlag ? TRUE : FALSE;
     } else {
-        if (g_console_ime_active.size() >= 128 && !g_console_ime_lru.empty()) {
-            g_console_ime_active.erase(g_console_ime_lru.front());
-            g_console_ime_lru.pop_front();
+        if (!tt::try_alloc_probe(64)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
         }
-        g_console_ime_lru.push_back(hWnd);
-        g_console_ime_active.emplace(hWnd, std::make_pair(fFlag ? TRUE : FALSE, std::prev(g_console_ime_lru.end())));
+        g_console_ime_active.emplace(hWnd, fFlag ? TRUE : FALSE);
     }
     imm_sync_hwnd_state_locked();
     return TRUE;
@@ -5398,7 +5397,7 @@ static WINAPI BOOL tt_ImmCallImeConsoleIME(HWND hWnd, UINT msg, WPARAM wParam, L
     {
         tt::ScopedLock l(imm_lock);
         auto it = g_console_ime_active.find(hWnd);
-        if (it != g_console_ime_active.end()) console_active = (it->second.first != FALSE);
+        if (it != g_console_ime_active.end()) console_active = (it->second != FALSE);
     }
     if (!console_active) {
         if (puVKey && (msg == 0x0100u || msg == 0x0104u)) *puVKey = (UINT)(wParam & 0xFFFFu);

@@ -19,6 +19,7 @@
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include "util/win_id.h"
 #include <memory>
 #include <errno.h>
@@ -3081,37 +3082,41 @@ static HWND window_from_point_impl(POINT pt, bool send_hittest, bool caller_dpi 
     tt_window *w = (!send_hittest && !caller_dpi) ? NULL : topmost_child(NULL, top_matches);
     if (!w) {
         /* Local children embedded under another process's top-level window */
-        std::vector<HWND> fparents;
-        pthread_mutex_lock(&win_lock);
-        FOR_WINDOWS(c) {
-            if (!c->destroyed && c->visible && tt_is_child(c) && c->parent && c->parent != HWND_MESSAGE && !tt_window_get(c->parent)) {
-                if (std::find(fparents.begin(), fparents.end(), c->parent) == fparents.end())
-                    fparents.push_back(c->parent);
-            }
-        }
-        pthread_mutex_unlock(&win_lock);
-        for (HWND fp : fparents) {
-            tt_xwin_info xi;
-            if (!foreign(fp, &xi) || !xi.visible || !pt_in(xi.window, pt)) continue;
-            POINT cp = { pt.x - xi.client.left, pt.y - xi.client.top };
-            std::vector<HWND> kids;
+        tt::BoxVec<HWND> fparents;
+        if (fparents.v) {
             pthread_mutex_lock(&win_lock);
-            sorted_children(fp, kids);
-            pthread_mutex_unlock(&win_lock);
-            for (HWND ch : kids) {
-                tt_window *c = tt_window_get(ch);
-                if (!c || c->destroyed || !c->visible || !on_window(c, cp)) continue;
-                if (send_hittest && me && c->thread == me) {
-                    if (tt_SendMessageW(ch, 0x0084 /* WM_NCHITTEST */, 0, ht_lp) == -1 /* HTTRANSPARENT */) continue;
-                    c = tt_window_get(ch);
-                    if (!c || c->destroyed || !c->visible) continue;
+            FOR_WINDOWS(c) {
+                if (!c->destroyed && c->visible && tt_is_child(c) && c->parent && c->parent != HWND_MESSAGE && !tt_window_get(c->parent)) {
+                    if (std::find(fparents.v->begin(), fparents.v->end(), c->parent) == fparents.v->end())
+                        fparents.v->push_back(c->parent);
                 }
-                if (!c->enabled) return fp;
-                w = c;
-                break;
             }
-            if (w) break;
-            return fp;
+            pthread_mutex_unlock(&win_lock);
+            for (HWND fp : *fparents.v) {
+                tt_xwin_info xi;
+                if (!foreign(fp, &xi) || !xi.visible || !pt_in(xi.window, pt)) continue;
+                POINT cp = { pt.x - xi.client.left, pt.y - xi.client.top };
+                tt::BoxVec<HWND> kids;
+                if (kids.v) {
+                    pthread_mutex_lock(&win_lock);
+                    sorted_children(fp, *kids.v);
+                    pthread_mutex_unlock(&win_lock);
+                    for (HWND ch : *kids.v) {
+                        tt_window *c = tt_window_get(ch);
+                        if (!c || c->destroyed || !c->visible || !on_window(c, cp)) continue;
+                        if (send_hittest && me && c->thread == me) {
+                            if (tt_SendMessageW(ch, 0x0084 /* WM_NCHITTEST */, 0, ht_lp) == -1 /* HTTRANSPARENT */) continue;
+                            c = tt_window_get(ch);
+                            if (!c || c->destroyed || !c->visible) continue;
+                        }
+                        if (!c->enabled) return fp;
+                        w = c;
+                        break;
+                    }
+                }
+                if (w) break;
+                return fp;
+            }
         }
         if (!w) return NULL;
     }
@@ -3141,12 +3146,20 @@ static HWND window_from_point_impl(POINT pt, bool send_hittest, bool caller_dpi 
             } else {
                 HWND sbo[16];
                 size_t n_sbo = 0;
-                std::vector<HWND> overflow;
+                std::vector<HWND> *overflow = nullptr;
+                tt::UnwindUndo ov_undo(nullptr, [](void *p) { delete static_cast<std::vector<HWND> *>(p); });
                 pthread_mutex_lock(&win_lock);
                 for (tt_window *c = w->first_child; c; c = c->next_sib) {
                     if (!c->destroyed && c->parent == cur_hwnd && c->visible && on_window(c, cp)) {
                         if (n_sbo < 16) sbo[n_sbo++] = c->hwnd;
-                        else overflow.push_back(c->hwnd);
+                        else {
+                            if (!overflow) {
+                                overflow = new (std::nothrow) std::vector<HWND>();
+                                if (overflow) ov_undo.held(overflow);
+                            }
+                            if (overflow && tt::try_vec_grow(*overflow, overflow->size() + 1u))
+                                overflow->push_back(c->hwnd);
+                        }
                     }
                 }
                 pthread_mutex_unlock(&win_lock);
@@ -3163,7 +3176,9 @@ static HWND window_from_point_impl(POINT pt, bool send_hittest, bool caller_dpi 
                     return true;
                 };
                 for (size_t i = 0; i < n_sbo && !test_cand(sbo[i]); i++) {}
-                if (!next_hwnd) for (HWND ch : overflow) if (test_cand(ch)) break;
+                if (!next_hwnd && overflow) for (HWND ch : *overflow) if (test_cand(ch)) break;
+                ov_undo.end();
+                delete overflow;
             }
         }
         if (!next_hwnd) {

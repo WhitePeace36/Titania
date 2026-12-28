@@ -2268,7 +2268,7 @@ LRESULT WINAPI lv_edit_subclass(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR i
     }
     return DefSubclassProc_(h, m, wp, lp);
 }
-void end_edit(listview *v, bool cancel)
+[[gnu::noinline]] void end_edit(listview *v, bool cancel)
 {
     tt_undo_left();
     if (!v->edit || v->ending_edit) return;

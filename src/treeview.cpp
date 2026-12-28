@@ -465,7 +465,7 @@ int tv_text_out(const std::u16string &s, void *buf, int n, bool ansi)
     ((char *)buf)[k] = 0;
     return k;
 }
-void update_scroll(treeview *t)
+[[gnu::noinline]] void update_scroll(treeview *t)
 {
     tt_undo_left();
     if (t->in_scroll || (tv_style(t) & TVS_NOSCROLL)) return;
@@ -565,7 +565,7 @@ void scroll_to(treeview *t, int top, int xoff)
 
 bool expand(treeview *t, node *n, UINT how, bool user, bool kb = false, bool close_sibs = true);
 bool select(treeview *t, node *n, UINT cause);
-void delete_node(treeview *t, node *n);
+[[gnu::noinline]] void delete_node(treeview *t, node *n);
 /* the parents of n are expanded; true if one was */
 bool expand_parents(treeview *t, node *n)
 {
@@ -717,7 +717,7 @@ bool select(treeview *t, node *n, UINT cause)
 
 /* ------------------------------------------------------------------ items */
 
-void delete_node(treeview *t, node *n)
+[[gnu::noinline]] void delete_node(treeview *t, node *n)
 {
     tt_undo_left();
     if (!item_of(t, n) || n->deleting) return;
@@ -792,7 +792,7 @@ void apply(treeview *t, node *n, const TVITEMW_ *it, bool ansi)
     }
     (void)t;
 }
-node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
+[[gnu::noinline]] node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
 {
     if (!is || t->dead || !tt_mem_readable(is, offsetof(TVINSERTSTRUCTW_, item) + sizeof(TVITEMW_))) return nullptr;
     node *parent = !is->hParent || is->hParent == TVI_ROOT_ ? &t->root : item_of(t, is->hParent);
@@ -1424,7 +1424,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return defproc(h, m, wp, lp);
     }
     case 0x0082: {   /* WM_NCDESTROY */
-        tt_undo_left();
+        tt_undo_left_below();
         tt::ctl_detach<treeview>(h);
         t->deleting = true;
         for (;;) {
@@ -1623,7 +1623,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     /* ---- TVM_* ---- */
     case 0x1100: case 0x1132: return (LRESULT)insert(t, (const TVINSERTSTRUCTW_ *)lp, m == 0x1100);   /* TVM_INSERTITEMA/W */
     case 0x1101: {                                                                                    /* TVM_DELETEITEM */
-        tt_undo_left();
+        tt_undo_left_below();
         if (!lp || (void *)lp == TVI_ROOT_) {   /* everything: the selection does not wander from item to item meanwhile */
             {
                 __atomic_add_fetch(&t->refs, 1u, __ATOMIC_RELAXED);

@@ -758,10 +758,11 @@ static void apply_emu_mode(int mon, int w, int hh, int bpp, DWORD orient = 0, bo
     }
     if (!changed) return;
     TT_TRACE("display mode on %s: %dx%d %d bpp orient=%u (emulated via viewport)\n", m->name, eff_w, eff_h, eff_bpp, orient);
-    std::vector<HWND> tops;
-    FOR_WINDOWS(c) if (!c->destroyed && !tt_is_child(c)) tops.push_back(c->hwnd);
+    tt::BoxVec<HWND> tops;
+    if (!tops.v) return;
+    FOR_WINDOWS(c) if (!c->destroyed && !tt_is_child(c)) tops.v->push_back(c->hwnd);
     LPARAM dc_lp = (LPARAM)((eff_h << 16) | (eff_w & 0xFFFF));
-    for (HWND ch : tops) {
+    for (HWND ch : *tops.v) {
         if (tt_window *cw = tt_window_get(ch); cw && !cw->destroyed)
             send_notify(ch, WM_DISPLAYCHANGE, (WPARAM)eff_bpp, dc_lp);
     }

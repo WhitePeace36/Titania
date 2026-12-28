@@ -19987,3 +19987,26 @@ src/security.cpp                      ^test_swbf2_session1_1440\b
 src/security_access.cpp               ^test_swbf2_session1_1440\b
 src/session.cpp                       ^test_swbf2_session1_1440\b
 tests/test_swbf2_session1_1440.c      ^test_swbf2_session1_1440\b
+
+# test_h27_wsi_gfx_ui_1440: Bug Hunt 27 WSI/GFX/D3D/GDI/UI
+src/d3dkmt.cpp                        ^test_h27_wsi_gfx_ui_1440\b
+src/controls_ref.h                    ^test_h27_wsi_gfx_ui_1440\b
+src/gdiplus_image.cpp                 ^test_h27_wsi_gfx_ui_1440\b
+src/dialog.cpp                        ^test_h27_wsi_gfx_ui_1440\b
+src/user32_window.cpp                 ^test_h27_wsi_gfx_ui_1440\b
+src/user32_events.cpp                 ^test_h27_wsi_gfx_ui_1440\b
+src/user32_display.cpp                ^test_h27_wsi_gfx_ui_1440\b
+src/user32_misc.cpp                   ^test_h27_wsi_gfx_ui_1440\b
+src/menu.cpp                          ^test_h27_wsi_gfx_ui_1440\b
+src/toolbar.cpp                       ^test_h27_wsi_gfx_ui_1440\b
+src/stdctrls.cpp                      ^test_h27_wsi_gfx_ui_1440\b
+src/vk_gamma.cpp                      ^test_h27_wsi_gfx_ui_1440\b
+src/vulkan.cpp                        ^test_h27_wsi_gfx_ui_1440\b
+src/gdi_font_emf_ext.cpp              ^test_h27_wsi_gfx_ui_1440\b
+src/gdi_ext.cpp                       ^test_h27_wsi_gfx_ui_1440\b
+src/user32_ui_ext.cpp                 ^test_h27_wsi_gfx_ui_1440\b
+src/user32_xlate.cpp                  ^test_h27_wsi_gfx_ui_1440\b
+src/imm.cpp                           ^test_h27_wsi_gfx_ui_1440\b
+src/user32_mag_desk_ime_ext.cpp       ^test_h27_wsi_gfx_ui_1440\b
+src/wayland_foreign.cpp               ^test_h27_wsi_gfx_ui_1440\b
+tests/test_h27_wsi_gfx_ui_1440.c      ^test_h27_wsi_gfx_ui_1440\b

@@ -4,9 +4,14 @@
 #include "titania.h"
 #include "vk_gamma.h"
 #include "gamma_shaders.h"
+#include "util/io_threads.h"
+#include "util/try_alloc.h"
 #include <new>
 #include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 extern unsigned tt_gamma_gen;   /* gdi_misc.cpp: bumped under gamma_lock with RELEASE */
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 #define FUNCS(X) X(GetDeviceQueue) X(GetSwapchainImagesKHR) X(CreateRenderPass) X(DestroyRenderPass) X(CreateDescriptorSetLayout) \
     X(DestroyDescriptorSetLayout) X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
@@ -20,10 +25,13 @@ struct gamma_image {
     VkImageView view; VkFramebuffer fb; VkSemaphore done; VkFence fence;
     VkCommandBuffer cb;      /* recorded once */
     unsigned ramp;           /* the number of the ramp in its table */
+    bool broken_fence;       /* never wait on an unsignaled fence after QueueSubmit failure */
 };
 struct vk_gamma {
     int refs = 1;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t wait_cv = PTHREAD_COND_INITIALIZER;
+    tt_io_threads waiters;
     bool dead = false;
     VkDevice dev; PFN_vkGetDeviceProcAddr gdpa; VkPhysicalDeviceMemoryProperties mem; std::vector<vk_queue_family> families;
     VkSwapchainKHR sc; VkFormat format; VkExtent2D extent;
@@ -60,12 +68,23 @@ static bool find_queue(vk_gamma *g, VkQueue q)
         }
     return false;
 }
-static void vk_gamma_release_gpu(vk_gamma *g)
+/* Wait on a fence outside g->mu and outside tt_nosuspend so SuspendThread parks promptly and teardown can wake early. */
+static VkResult vk_gamma_wait_fence(PFN_vkWaitForFences wait_fn, VkDevice dev, VkFence fence, const bool *stop_flag)
+{
+    constexpr uint64_t SLICE_NS = 50000000ull;   /* 50 ms */
+    constexpr uint64_t TOTAL_NS = 10000000000ull;
+    for (uint64_t waited = 0; waited < TOTAL_NS; waited += SLICE_NS) {
+        if (stop_flag && __atomic_load_n(stop_flag, __ATOMIC_ACQUIRE)) return VK_TIMEOUT;
+        VkResult r = wait_fn(dev, 1, &fence, VK_TRUE, SLICE_NS);
+        if (r != VK_TIMEOUT) return r;
+    }
+    return VK_TIMEOUT;
+}
+static void vk_gamma_release_gpu_nowait(vk_gamma *g)
 {
     if (!g->QueueSubmit) return;
     const VkDevice dev = g->dev;
     for (gamma_image &m : g->images) {
-        if (m.fence) g->WaitForFences(dev, 1, &m.fence, VK_TRUE, 10000000000ull);
         g->DestroyFence(dev, m.fence, NULL); g->DestroySemaphore(dev, m.done, NULL); g->DestroyFramebuffer(dev, m.fb, NULL); g->DestroyImageView(dev, m.view, NULL);
     }
     g->images.clear();
@@ -87,7 +106,9 @@ static bool make(vk_gamma *g, VkQueue q)
     const VkDevice dev = g->dev;
     uint32_t n = 0;
     if (g->GetSwapchainImagesKHR(dev, g->sc, &n, NULL) != VK_SUCCESS || !n) return false;
-    std::vector<VkImage> imgs(n);
+    std::vector<VkImage> imgs;
+    if (!tt::try_vec_grow(imgs, n)) return false;
+    imgs.resize(n);
     if (g->GetSwapchainImagesKHR(dev, g->sc, &n, imgs.data()) != VK_SUCCESS) return false;
 
     const VkAttachmentDescription at = { 0, g->format, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
@@ -155,6 +176,7 @@ static bool make(vk_gamma *g, VkQueue q)
     const VkDescriptorPoolCreateInfo dp = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, n, 2, ps };
     const VkCommandPoolCreateInfo cp = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, 0, g->family };
     if (g->CreateDescriptorPool(dev, &dp, NULL, &g->sets) != VK_SUCCESS || g->CreateCommandPool(dev, &cp, NULL, &g->commands) != VK_SUCCESS) return false;
+    if (!tt::try_vec_grow(g->images, n)) return false;
     g->images.resize(n);
     for (uint32_t i = 0; i < n; i++) {
         gamma_image &m = g->images[i];
@@ -188,21 +210,46 @@ static bool make(vk_gamma *g, VkQueue q)
 }
 bool vk_gamma_draw(vk_gamma *g, VkQueue q, uint32_t image, uint32_t nwaits, const VkSemaphore *waits, VkSemaphore *done)
 {
-    tt::ScopedLock l(g->mu);
-    if (g->dead || g->broken) return false;
-    if (!g->ready) {
-        g->ready = make(g, q);
+    VkFence fence = VK_NULL_HANDLE;
+    PFN_vkWaitForFences wait_fn = nullptr;
+    VkDevice dev = VK_NULL_HANDLE;
+    pid_t self_tid = 0;
+    {
+        tt::ScopedLock l(g->mu);
+        if (g->dead || g->broken) return false;
         if (!g->ready) {
-            vk_gamma_release_gpu(g);
-            g->broken = true;
-            tt_log("vulkan: no gamma ramp on this swapchain (format %d)\n", (int)g->format);
-            return false;
+            tt_nosuspend_enter();
+            g->ready = make(g, q);
+            if (!g->ready) {
+                vk_gamma_release_gpu_nowait(g);
+                tt_nosuspend_leave();
+                g->broken = true;
+                tt_log("vulkan: no gamma ramp on this swapchain (format %d)\n", (int)g->format);
+                return false;
+            }
+            tt_nosuspend_leave();
+        }
+        if (image >= g->images.size() || !find_queue(g, q)) return false;
+        fence = g->images[image].fence;
+        wait_fn = g->WaitForFences;
+        dev = g->dev;
+        if (fence) {
+            g->waiters.drop_ended([](pid_t) {});
+            if (!tt::try_vec_grow(g->waiters.tids, g->waiters.tids.size() + 1u)) return false;
+            self_tid = tt_thread_has_teb() ? tt_current()->tid : (pid_t)syscall(SYS_gettid);
+            g->waiters.tids.push_back(self_tid);
         }
     }
-    if (image >= g->images.size() || !find_queue(g, q)) return false;
+    /* the image is the program's again since its last present: wait outside g->mu and tt_nosuspend */
+    VkResult wr = fence ? vk_gamma_wait_fence(wait_fn, dev, fence, &g->dead) : VK_SUCCESS;
+    tt::ScopedLock l(g->mu);
+    if (fence) {
+        g->waiters.leave(self_tid);
+        g->waiters.drop_ended([](pid_t) {});
+        if (g->waiters.idle()) pthread_cond_broadcast(&g->wait_cv);
+    }
+    if (wr != VK_SUCCESS || g->dead || g->broken || image >= g->images.size()) return false;
     gamma_image &m = g->images[image];
-    /* the image is the program's again since its last present: the fence is only for the table and the command buffer */
-    if (g->WaitForFences(g->dev, 1, &m.fence, VK_TRUE, 10000000000ull) != VK_SUCCESS) return false;
     const unsigned cur = __atomic_load_n(&tt_gamma_gen, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!cur || m.ramp != cur, 0)) {
         uint8_t levels[3 * 256];
@@ -215,14 +262,29 @@ bool vk_gamma_draw(vk_gamma *g, VkQueue q, uint32_t image, uint32_t nwaits, cons
     VkPipelineStageFlags stages_stack[16];
     std::vector<VkPipelineStageFlags> stages_heap;
     VkPipelineStageFlags *stages = stages_stack;
-    if (nwaits > 16) { stages_heap.assign(nwaits, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT); stages = stages_heap.data(); }
-    else for (uint32_t i = 0; i < nwaits; i++) stages_stack[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    if (nwaits > 16) {
+        if (!tt::try_vec_grow(stages_heap, nwaits)) return false;
+        stages_heap.assign(nwaits, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        stages = stages_heap.data();
+    } else {
+        for (uint32_t i = 0; i < nwaits; i++) stages_stack[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
     const VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, nwaits, waits, stages, 1, &m.cb, 1, &m.done };
-    if (g->ResetFences(g->dev, 1, &m.fence) != VK_SUCCESS || g->QueueSubmit(q, 1, &si, m.fence) != VK_SUCCESS) {
-        g->DestroyFence(g->dev, m.fence, NULL); m.fence = VK_NULL_HANDLE;   /* (nothing would ever signal it) */
+    tt_nosuspend_enter();
+    bool sub_ok = g->ResetFences(g->dev, 1, &m.fence) == VK_SUCCESS && g->QueueSubmit(q, 1, &si, m.fence) == VK_SUCCESS;
+    if (!sub_ok) {
+        g->waiters.drop_ended([](pid_t) {});
+        if (g->waiters.idle()) {
+            g->DestroyFence(g->dev, m.fence, NULL);
+            m.fence = VK_NULL_HANDLE;   /* (nothing would ever signal it) */
+        } else {
+            m.broken_fence = true;
+        }
+        tt_nosuspend_leave();
         g->broken = true;
         return false;
     }
+    tt_nosuspend_leave();
     *done = m.done;
     return true;
 }
@@ -230,6 +292,7 @@ void vk_gamma_ref(vk_gamma *g) { if (g) __atomic_add_fetch(&g->refs, 1, __ATOMIC
 void vk_gamma_unref(vk_gamma *g)
 {
     if (g && __atomic_sub_fetch(&g->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        pthread_cond_destroy(&g->wait_cv);
         pthread_mutex_destroy(&g->mu);
         delete g;
     }
@@ -237,10 +300,39 @@ void vk_gamma_unref(vk_gamma *g)
 void vk_gamma_free(vk_gamma *g)
 {
     if (!g) return;
-    {
-        tt::ScopedLock l(g->mu);
-        g->dead = true;
-        vk_gamma_release_gpu(g);
+    size_t next_idx = 0;
+    for (;;) {
+        PFN_vkWaitForFences wait_fn = nullptr;
+        VkDevice dev = VK_NULL_HANDLE;
+        VkFence stack_fences[16];
+        size_t nf = 0;
+        {
+            tt::ScopedLock l(g->mu);
+            if (next_idx == 0) {
+                __atomic_store_n(&g->dead, true, __ATOMIC_RELEASE);
+                while (!g->waiters.idle() && !tt_process_only_exiter()) {
+                    g->waiters.drop_ended([](pid_t) {});
+                    if (g->waiters.idle()) break;
+                    tt_cond_wait_look(&g->wait_cv, &g->mu);
+                }
+            }
+            if (!tt_process_only_exiter() && g->QueueSubmit && g->WaitForFences) {
+                wait_fn = g->WaitForFences;
+                dev = g->dev;
+                while (next_idx < g->images.size() && nf < 16) {
+                    const gamma_image &m = g->images[next_idx++];
+                    if (m.fence && !m.broken_fence) stack_fences[nf++] = m.fence;
+                }
+            }
+            if (nf == 0) {
+                tt_nosuspend_enter();
+                vk_gamma_release_gpu_nowait(g);
+                tt_nosuspend_leave();
+                break;
+            }
+        }
+        for (size_t i = 0; i < nf; i++)
+            vk_gamma_wait_fence(wait_fn, dev, stack_fences[i], nullptr);
     }
     vk_gamma_unref(g);
 }

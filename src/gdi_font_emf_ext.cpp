@@ -937,34 +937,43 @@ int device_caps_ex_impl(const std::u16string &device, WORD cap, void *out, const
 
     size_t out_bytes = 0;
     size_t char_sz = wide ? sizeof(WCHAR) : sizeof(char);
+    size_t elem_sz = 0;
     switch (cap) {
     case 2:  /* DC_PAPERS: WORD[cnt] */
     case 6:  /* DC_BINS: WORD[cnt] */
-        out_bytes = (size_t)cnt * sizeof(WORD);
+        elem_sz = sizeof(WORD);
         break;
     case 3:  /* DC_PAPERSIZE: POINT[cnt] */
     case 13: /* DC_ENUMRESOLUTIONS: LONG[2 * cnt] */
-        out_bytes = (size_t)cnt * 2u * sizeof(LONG);
+        elem_sz = 2u * sizeof(LONG);
         break;
     case 12: /* DC_BINNAMES: char/WCHAR[24 * cnt] */
-        out_bytes = (size_t)cnt * 24u * char_sz;
+        elem_sz = 24u * char_sz;
         break;
     case 16: /* DC_PAPERNAMES: char/WCHAR[64 * cnt] */
     case 29: /* DC_MEDIAREADY: char/WCHAR[64 * cnt] */
-        out_bytes = (size_t)cnt * 64u * char_sz;
+        elem_sz = 64u * char_sz;
         break;
     case 33: /* DC_NUP: DWORD[cnt] */
-        out_bytes = (size_t)cnt * sizeof(DWORD);
+        elem_sz = sizeof(DWORD);
         break;
     default:
-        out_bytes = 0;
+        elem_sz = 0;
         break;
+    }
+    if (elem_sz && !tt::checked_mul((size_t)cnt, elem_sz, &out_bytes)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return -1;
     }
 
     if (out_bytes > 0) {
         NTSTATUS st = ST_SUCCESS_;
         if (!tt_probe_write_range(out, out_bytes, &st)) {
             tt_set_last_error(probe_err(st));
+            return -1;
+        }
+        if (!tt::try_alloc_probe(out_bytes)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return -1;
         }
         std::vector<uint8_t> tmp(out_bytes, 0);
@@ -1665,7 +1674,11 @@ static WINAPI BOOL tt_GetCharWidthWOW(HDC hdc, UINT iFirstChar, UINT iLastChar, 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    size_t out_bytes = count * sizeof(int);
+    size_t out_bytes = 0;
+    if (!tt::checked_mul(count, sizeof(int), &out_bytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     NTSTATUS st = ST_SUCCESS_;
     if (!tt_probe_write_range(lpBuffer, out_bytes, &st)) {
         tt_set_last_error(probe_err(st));
@@ -1675,6 +1688,10 @@ static WINAPI BOOL tt_GetCharWidthWOW(HDC hdc, UINT iFirstChar, UINT iLastChar, 
     static void *s_gcw32a;
     auto pGcw = cached_fn<gcw32a_t>(&s_gcw32a, "gdi32", "GetCharWidth32A");
     if (!pGcw) return FALSE;
+    if (!tt::try_alloc_probe(out_bytes)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     std::vector<int> widths(count, 0);
     if (!pGcw(hdc, iFirstChar, iLastChar, widths.data())) return FALSE;
     memcpy(lpBuffer, widths.data(), out_bytes);
@@ -3173,7 +3190,8 @@ static WINAPI BOOL tt_LpkpInitializeEditControl(void *pTable, DWORD cbSize)
 
 static WINAPI int tt_ftsWordBreak(const WCHAR *text, int iCurrent, int cch, int code)
 {
-    if (!text || cch <= 0 || !tt_mem_readable(text, (size_t)cch * sizeof(WCHAR))) return 0;
+    size_t bytes = 0;
+    if (!text || cch <= 0 || !tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_readable(text, bytes)) return 0;
     auto is_delim = [](WCHAR c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
     if (iCurrent < 0) iCurrent = 0;
     if (iCurrent > cch) iCurrent = cch;

@@ -6,6 +6,7 @@
 #include "util/peek_len.h"
 #include "util/run_dir.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include "util/win_id.h"
 #include "user32_rawpads.h"
 #include <fcntl.h>
@@ -1202,14 +1203,15 @@ struct activation {
 };
 void tt_user32::activate_app(tt_thread *t, bool on, DWORD other_tid)
 {
-    std::vector<std::pair<int64_t, HWND>> to;
+    tt::BoxVec<std::pair<int64_t, HWND>> to;
+    if (!to.v) return;
     {
         tt::ScopedLock l(win_lock);
         FOR_WINDOWS(w)
-            if (!w->destroyed && !w->message_only && w->thread == t && !tt_is_child(w)) to.push_back({ w->zorder, w->hwnd });
+            if (!w->destroyed && !w->message_only && w->thread == t && !tt_is_child(w)) to.v->push_back({ w->zorder, w->hwnd });
     }
-    std::sort(to.begin(), to.end());
-    for (auto &e : to) if (alive(tt_window_get(e.second))) send_notify(e.second, WM_ACTIVATEAPP, on, (LPARAM)tt_win_id(other_tid));
+    std::sort(to.v->begin(), to.v->end());
+    for (auto &e : *to.v) if (alive(tt_window_get(e.second))) send_notify(e.second, WM_ACTIVATEAPP, on, (LPARAM)tt_win_id(other_tid));
 }
 static void activation_run(void *p)
 {

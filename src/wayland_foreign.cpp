@@ -339,6 +339,7 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
     if (on && sync && (!wl.syncobj_mgr || !f->acquire || !f->release)) on = false;
     if (on && ww->local_presenters > 0) on = false;
     bool told = false;
+    bool need_flush = false;
     if (on) {
         ensure_vk_surface(ww);
         if (!ww->vk_surface) {
@@ -357,6 +358,11 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
                     struct wl_callback *cb = frame_done ? wl_surface_frame(wl_cb_wrap(ww->vk_surface)) : NULL;
                     if (frame_done && !cb) {
                         delete rf;
+                        if (clear_opaque) {
+                            wl_surface_set_opaque_region(ww->vk_surface, NULL);
+                            wl_surface_commit(ww->vk_surface);
+                            need_flush = true;
+                        }
                         on = false;
                     } else {
                         ww->remote_opaque = next_opaque;
@@ -391,7 +397,7 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
         }
     }
     tt_wl_unlock();
-    if (on) flush();
+    if (on || need_flush) flush();
     if (on && f && f->shown && !told) f->shown(f->shown_data, 0, 0);   /* no wp_presentation: never known */
     return on;
 }

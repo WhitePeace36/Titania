@@ -23,6 +23,7 @@ extern "C" void tt_set_real_class(HWND h, const char *cls);
 #include "controls_ref.h"
 #include "util/code_ptr.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include <mutex>
 #include <new>
 #include <string>
@@ -79,24 +80,40 @@ struct dialog : tt::ctl_base {
 using dlg_ref = tt::CtlRef<dialog>;
 pthread_mutex_t dlg_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<HWND, dialog *> dialogs;
-dlg_ref info(HWND h)
+inline __attribute__((always_inline)) dlg_ref info(HWND h)
 {
-    tt::ScopedLock l(dlg_lock);
-    auto it = dialogs.find(h);
-    return it == dialogs.end() ? dlg_ref{} : dlg_ref(it->second);
+    dialog *d = nullptr;
+    {
+        tt::ScopedLock l(dlg_lock);
+        auto it = dialogs.find(h);
+        if (it != dialogs.end()) {
+            d = it->second;
+            __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    return dlg_ref(d, dlg_ref::adopt_t{});
 }
-dlg_ref ensure_info(HWND h)
+inline __attribute__((always_inline)) dlg_ref ensure_info(HWND h)
 {
     if (!h) return dlg_ref{};
-    tt::ScopedLock l(dlg_lock);
-    auto it = dialogs.find(h);
-    if (it != dialogs.end()) return dlg_ref(it->second);
-    tt_window *w = tt_window_get(h);
-    if (!w || w->destroyed) return dlg_ref{};
-    dialog *d = new (std::nothrow) dialog();
-    if (!d) return dlg_ref{};
-    __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED); /* map's ref */
-    dialogs[h] = d;
+    dialog *d = nullptr;
+    {
+        tt::ScopedLock l(dlg_lock);
+        auto it = dialogs.find(h);
+        if (it != dialogs.end()) {
+            d = it->second;
+            __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED);
+        } else {
+            tt_window *w = tt_window_get(h);
+            if (w && !w->destroyed) {
+                d = new (std::nothrow) dialog();
+                if (d) {
+                    __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED); /* map's ref */
+                    dialogs[h] = d;
+                }
+            }
+        }
+    }
     return dlg_ref(d, dlg_ref::adopt_t{});
 }
 
@@ -446,9 +463,10 @@ void focus_control(HWND dlg, HWND ctl)
 }
 UINT find_default(HWND dlg)
 {
-    std::vector<HWND> v;
-    collect(dlg, v);
-    for (HWND c : v) if (dlgcode(c, nullptr) & DLGC_DEFPUSHBUTTON) { tt_window *w = tt_window_get(c); return w ? (UINT)w->id : 0; }
+    tt::BoxVec<HWND> v;
+    if (!v.v) return 0;
+    collect(dlg, *v.v);
+    for (HWND c : *v.v) if (dlgcode(c, nullptr) & DLGC_DEFPUSHBUTTON) { tt_window *w = tt_window_get(c); return w ? (UINT)w->id : 0; }
     return 0;
 }
 /* the default push button moves to id: old one back to BS_PUSHBUTTON, new one BS_DEFPUSHBUTTON */
@@ -617,28 +635,21 @@ struct dlg_create_undo {
             FN("user32", BOOL (WINAPI *)(HMENU), DestroyMenu);
             if (DestroyMenu_) DestroyMenu_(m);
         }
-        if (d) {
-            if (d->owner_disabled) {
-                HWND re = d->owner;
-                d->owner_disabled = false;
-                if (re && is_window(re)) enable_window(re, true);
-            }
-            if (__atomic_sub_fetch(&d->refs, 1u, __ATOMIC_ACQ_REL) == 0) delete d;
+        if (d && d->owner_disabled) {
+            HWND re = d->owner;
+            d->owner_disabled = false;
+            if (re && is_window(re)) enable_window(re, true);
         }
     }
 };
-static void dlg_ref_unwind(void *p)
-{
-    auto *d = static_cast<dialog *>(p);
-    if (d && __atomic_sub_fetch(&d->refs, 1u, __ATOMIC_ACQ_REL) == 0) delete d;
-}
 
 HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC proc, LPARAM param, bool modal, bool ansi, bool *init_ended = nullptr, INT_PTR *init_result = nullptr)
 {
     if (init_ended) *init_ended = false;
     dlg_tpl t;
-    std::vector<item_tpl> items;
-    if (!parse_template(tpl, limit, &t, &items)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    tt::BoxVec<item_tpl> items;
+    if (!items.v) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (!parse_template(tpl, limit, &t, items.v)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     dialog *raw_d = new (std::nothrow) dialog();
     if (!raw_d) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     dlg_ref dr(raw_d, dlg_ref::adopt_t{});
@@ -729,17 +740,18 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     cu->menu = nullptr;   /* window now owns menu */
     if (tt_window *tw = tt_window_get(h)) { tw->is_dialog = true; tw->dlgproc_unicode = !ansi; }
     {
-        dlg_ref old_dr;
+        dialog *old_d = nullptr;
         {
             tt::ScopedLock l(dlg_lock);
             auto it = dialogs.find(h);
             if (it != dialogs.end()) {
                 it->second->dead = true;
-                old_dr = dlg_ref(it->second, dlg_ref::adopt_t{});
+                old_d = it->second;
             }
             __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED);   /* map's ref */
             dialogs[h] = d;
         }
+        tt::ctl_release(old_d);
     }
     /* a builtin dialog's procedure (message box, common dialogs, property sheet) is stored as its image thunk: the
      * program reads these bytes itself (GetWindowLongPtr), and DefDlgProc calls what they hold */
@@ -756,7 +768,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
 
     /* the controls */
     bool made_child = false;
-    for (const item_tpl &it : items) {
+    for (const item_tpl &it : *items.v) {
         if (!it.cls && !it.cls_ord) {
             if (t.style & DS_NOFAILCREATE) continue;
             destroy_window(h);
@@ -855,7 +867,6 @@ INT_PTR modal_loop(HWND h, HWND owner)
     dlg_ref dr = info(h);
     dialog *d = dr.get();
     if (!d) return -1;
-    tt::UnwindUndo dr_undo(d, dlg_ref_unwind);
     HWND idle_owner = d->owner;
     if (!idle_owner && owner) {
         FN("user32", HWND (WINAPI *)(HWND, UINT), GetAncestor);
@@ -941,7 +952,6 @@ static LRESULT def_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
     tt_set_real_class(h, "#32770");
     if (!tw->is_dialog) { tw->is_dialog = true; tw->dlgproc_unicode = !ansi; }
     dlg_ref dr = info(h);
-    tt::UnwindUndo dr_undo(dr.get(), dlg_ref_unwind);
     extern void *tt_dlgproc_raw(HWND h);
     DLGPROC p = (DLGPROC)tt_dlgproc_raw(h);
     set_long(h, DWLP_MSGRESULT, 0);
@@ -953,7 +963,6 @@ static LRESULT def_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
         return r ? get_long(h, DWLP_MSGRESULT) : dialog_default(h, m, wp, lp, ansi);
     }
     if ((dr && dr->dead) || !is_window(h)) return returns_directly(m) ? r : 0;
-    dr_undo.end();
     dr.reset();
     if (!r) return dialog_default(h, m, wp, lp, ansi);
     return returns_directly(m) ? r : get_long(h, DWLP_MSGRESULT);
@@ -1110,14 +1119,16 @@ static WINAPI BOOL tt_IsDialogMessageW(HWND dlg, MSG *m)
                 }
             } else {
                 /* Non-dialog windows (DefWindowProc returns 0 for DM_GETDEFID): find BS_DEFPUSHBUTTON child */
-                std::vector<HWND> v;
-                collect(dlg, v);
-                for (HWND c : v) {
-                    if (dlgcode(c, nullptr) & DLGC_DEFPUSHBUTTON) {
-                        b = c;
-                        tt_window *w = tt_window_get(c);
-                        id = w ? LOWORD_(w->id) : IDOK;
-                        break;
+                tt::BoxVec<HWND> v;
+                if (v.v) {
+                    collect(dlg, *v.v);
+                    for (HWND c : *v.v) {
+                        if (dlgcode(c, nullptr) & DLGC_DEFPUSHBUTTON) {
+                            b = c;
+                            tt_window *w = tt_window_get(c);
+                            id = w ? LOWORD_(w->id) : IDOK;
+                            break;
+                        }
                     }
                 }
                 if (!b) b = dlg_item(dlg, IDOK);
@@ -1179,10 +1190,11 @@ static WINAPI BOOL tt_CheckRadioButton(HWND dlg, int first, int last, int check)
 {
     if (!is_window(dlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (first > last) { int t = first; first = last; last = t; }
-    std::vector<HWND> v;
-    collect(dlg, v);
+    tt::BoxVec<HWND> v;
+    if (!v.v) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    collect(dlg, *v.v);
     bool any = false;
-    for (HWND c : v) {
+    for (HWND c : *v.v) {
         tt_window *w = tt_window_get(c);
         if (!w || (int)w->id < first || (int)w->id > last) continue;
         send(c, 0x00F1 /* BM_SETCHECK */, (int)w->id == check ? 1 : 0, 0);

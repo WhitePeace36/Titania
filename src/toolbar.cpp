@@ -1108,7 +1108,16 @@ void lbutton_up(toolbar *t, WPARAM wp, LPARAM lp)
 BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
 {
     if (!sp || !tt_mem_readable(sp, sizeof *sp) || !sp->pszSubKey || !sp->pszValueName) return FALSE;
-    std::u16string subkey, valname;
+    struct tb_sr_names { std::u16string subkey, valname; };
+    auto *names = new (std::nothrow) tb_sr_names();
+    if (!names) return FALSE;
+    tt::UnwindUndo names_undo(names, [](void *p) { delete static_cast<tb_sr_names *>(p); });
+    struct tb_sr_names_guard {
+        tb_sr_names *p; tt::UnwindUndo &u;
+        ~tb_sr_names_guard() { u.end(); delete p; }
+    } names_guard{ names, names_undo };
+    std::u16string &subkey = names->subkey;
+    std::u16string &valname = names->valname;
     if (ansi) {
         std::string sk_a, vn_a;
         if (!tt_probe_copy_astr((const char *)sp->pszSubKey, sk_a) || !tt_probe_copy_astr((const char *)sp->pszValueName, vn_a)) return FALSE;

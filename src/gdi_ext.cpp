@@ -17,6 +17,7 @@
 #include "util/guest_probe.h"
 #include "util/lru_map.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 
 namespace {
@@ -919,6 +920,7 @@ static WINAPI BOOL tt_MirrorRgn(HWND hwnd, HGDIOBJ hrgn)
     RECT wr = {};
     if (!pGwr(hwnd, &wr)) return FALSE;
     LONG w = wr.right - wr.left;
+    if (!tt::try_alloc_probe(sz)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     std::vector<uint8_t> data(sz);
     if (!pGrd(hrgn, sz, data.data())) return FALSE;
     struct RDH_ { DWORD dwSize, iType, nCount, nRgnSize; RECT rcBound; };

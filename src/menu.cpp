@@ -1345,11 +1345,11 @@ std::vector<item> snap_items(menu *m)
     for (item &i : out) i.sub_ref = nullptr;
     return out;
 }
-SIZE measure_owner(HWND owner, const item &i)
+SIZE measure_owner(HWND owner, UINT id, ULONG_PTR data)
 {
     UI("user32", GetDialogBaseUnits, LONG (WINAPI *)(void));
     UINT def_h = GetDialogBaseUnits_ ? (UINT)((DWORD)GetDialogBaseUnits_() >> 16) : 16u;
-    MEASUREITEMSTRUCT_ mis = { 1 /* ODT_MENU */, 0, i.id, 0, def_h, i.data };
+    MEASUREITEMSTRUCT_ mis = { 1 /* ODT_MENU */, 0, id, 0, def_h, data };
     if (owner) guarded_send(owner, 0x002C /* WM_MEASUREITEM */, 0, (LPARAM)&mis);
     return { (LONG)mis.itemWidth, (LONG)mis.itemHeight };
 }
@@ -1376,7 +1376,13 @@ int layout_bar(menu *m, HWND owner, int width)
         if (!copy_item(m, (int)k, &i)) break;
         int w;
         const UINT type = i.type;   /* (the handler of measure_owner's message may change the items) */
-        if (owner_drawn(i)) { SIZE s = measure_owner(owner, i); w = s.cx + 2 * ave; if (menu_aborted) break; }
+        if (owner_drawn(i)) {
+            UINT mid = i.id; ULONG_PTR mdata = i.data;
+            std::u16string().swap(i.text);   /* free heap text before synchronous WM_MEASUREITEM */
+            SIZE s = measure_owner(owner, mid, mdata);
+            w = s.cx + 2 * ave;
+            if (menu_aborted) break;
+        }
         else if (HANDLE b = item_bitmap(i)) w = bitmap_size(b).cx + 2 * BAR_PAD;
         else if (is_sep(i)) w = 0;
         else w = text_width(md.dc, label(i)) + 2 * BAR_PAD;
@@ -1422,7 +1428,13 @@ void layout_popup(menu *m, HWND owner)
             else x += 4;
         }
         int w, h;
-        if (owner_drawn(i)) { SIZE s = measure_owner(owner, i); w = s.cx + 2 * ave; h = s.cy; if (menu_aborted) break; }
+        if (owner_drawn(i)) {
+            UINT mid = i.id; ULONG_PTR mdata = i.data;
+            std::u16string().swap(i.text);   /* free heap text before synchronous WM_MEASUREITEM */
+            SIZE s = measure_owner(owner, mid, mdata);
+            w = s.cx + 2 * ave; h = s.cy;
+            if (menu_aborted) break;
+        }
         else if (is_sep(i)) { w = CHECK_W + ARROW_W; h = SEP_H; }
         else if (HANDLE b = item_bitmap(i)) { SIZE s = bitmap_size(b); w = CHECK_W + s.cx + ARROW_W; h = s.cy > ih ? s.cy : ih; if (!i.text.empty()) w += text_width(md.dc, label(i)) + 4; }
         else { w = CHECK_W + text_width(md.dc, label(i)) + (accel_w ? ACCEL_GAP + accel_w : 0) + ARROW_W; h = ih; }

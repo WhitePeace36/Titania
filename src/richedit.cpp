@@ -5397,7 +5397,7 @@ static void re_tom_unreg(re *e, void *child)
 
 /* windowed editors only: notifications may destroy the window (ed goes nullptr, the editor stays); a windowless
  * editor never notifies and lives inside text_services, which its last Release frees */
-static tt::CtlRef<re> tom_pin(re *e) { return tt::CtlRef<re>(e && !e->windowless ? e : nullptr); }
+static inline __attribute__((always_inline)) tt::CtlRef<re> tom_pin(re *e) { return tt::CtlRef<re>(e && !e->windowless ? e : nullptr); }
 
 struct TomChild {
     re *ed = nullptr;

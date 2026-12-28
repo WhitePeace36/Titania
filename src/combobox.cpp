@@ -102,19 +102,27 @@ LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { return tt_send_raw(h, m, w, l
  * not of another control, and keep it while the window goes */
 pthread_mutex_t combos_lock = PTHREAD_MUTEX_INITIALIZER;
 Combo *combos;
-tt::CtlRef<Combo> find_combo(HWND h)
+inline __attribute__((always_inline)) tt::CtlRef<Combo> find_combo(HWND h)
 {
-    tt::ScopedLock l(combos_lock);
-    Combo *c = combos;
-    while (c && c->hwnd != h) c = c->next;
-    return tt::CtlRef<Combo>(c);
+    Combo *c = nullptr;
+    {
+        tt::ScopedLock l(combos_lock);
+        c = combos;
+        while (c && c->hwnd != h) c = c->next;
+        if (c) __atomic_add_fetch(&c->refs, 1u, __ATOMIC_RELAXED);
+    }
+    return tt::CtlRef<Combo>(c, tt::CtlRef<Combo>::adopt_t{});
 }
-tt::CtlRef<Combo> find_combo_by_edit(HWND eh)
+inline __attribute__((always_inline)) tt::CtlRef<Combo> find_combo_by_edit(HWND eh)
 {
-    tt::ScopedLock l(combos_lock);
-    Combo *c = combos;
-    while (c && c->edit != eh) c = c->next;
-    return tt::CtlRef<Combo>(c);
+    Combo *c = nullptr;
+    {
+        tt::ScopedLock l(combos_lock);
+        c = combos;
+        while (c && c->edit != eh) c = c->next;
+        if (c) __atomic_add_fetch(&c->refs, 1u, __ATOMIC_RELAXED);
+    }
+    return tt::CtlRef<Combo>(c, tt::CtlRef<Combo>::adopt_t{});
 }
 void invalidate(HWND h) { FN("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL)); InvalidateRect_(h, nullptr, TRUE); }
 void client(HWND h, RECT *r) { FN("user32", GetClientRect, BOOL (WINAPI *)(HWND, RECT *)); *r = {}; GetClientRect_(h, r); }

@@ -1584,6 +1584,7 @@ bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify
             if (prev_cr && right > (size_t)hi) new_crlf++;
             int cand_lines = cur_lines + (new_crlf - old_crlf);
             if (cand_lines > vis && cand_lines > cur_lines) {
+                std::u16string().swap(ins);
                 if (notify_change) { notify(h, EN_UPDATE); if (e->dead) return false; }
                 notify(h, EN_MAXTEXT);
                 if (e->dead) return false;
@@ -1592,7 +1593,7 @@ bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify
             }
         }
     }
-    if (truncated && ins.empty() && hi == lo) { notify(h, EN_MAXTEXT); return false; }
+    if (truncated && ins.empty() && hi == lo) { std::u16string().swap(ins); notify(h, EN_MAXTEXT); return false; }
     if (undoable) {
         if (e->can_undo && lo < hi &&
             (size_t)lo >= e->undo_pos && (size_t)hi <= e->undo_pos + e->undo_ins_len) {
@@ -1636,6 +1637,7 @@ bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify
         e->lines_dirty = true;
     }
     e->anchor = e->caret = lo + (int)ins.size();
+    std::u16string().swap(ins);
     changed(h, e, notify_change);
     if (e->dead) return true;
     if (truncated) notify(h, EN_MAXTEXT);
@@ -2190,7 +2192,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             std::u16string s = clipboard_get(h);
             if (e->dead) return 0;
             if (!multiline(h)) { size_t cut = s.find_first_of(u"\r\n"); if (cut != std::u16string::npos) s.resize(cut); }
-            if (!s.empty() || sel_lo(e) != sel_hi(e)) replace_sel(h, e, s, true, true);
+            if (!s.empty() || sel_lo(e) != sel_hi(e)) replace_sel(h, e, std::move(s), true, true);
         }
         return 0;
     case WM_CLEAR_: if (sel_lo(e) != sel_hi(e) && !(style_of(h) & ES_READONLY)) replace_sel(h, e, u"", true, true); return 0;

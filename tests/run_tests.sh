@@ -8722,6 +8722,7 @@ run "test_swbf2_session1_1440 (SWBF2/EA App Session-0 -> Session-1: CLSID_ShellW
     rm -rf "$P"
     [ $ok = 1 ] && echo "TEST_SWBF2_SESSION1_1440 OK"
 '
+run "test_h27_wsi_gfx_ui_1440 (Bug Hunt 27 WSI/GFX/D3D/GDI/UI: GdipCreateBitmapFromGdiDib copy-not-alias, D3DKMT alloc_driver_data UAF + poke rollback, CtlRef/UI SEH unwinds, ftsWordBreak overflow & uncapped xlate/imm/mag/DlgDirSelect)" "TEST_H27_WSI_GFX_UI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h27_wsi_gfx_ui_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

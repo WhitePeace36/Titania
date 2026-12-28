@@ -803,26 +803,37 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromGdiDib(const BIH_ *info, void *bit
     if (!tt_dib_size((uint64_t)bi.biWidth, h, bi.biBitCount, &stride, &total, 0x7fffffffULL) ||
         !tt_mem_readable(bits, (size_t)total)) return InvalidParameter;
     UINT pal_n = 0;
-    std::vector<BYTE> pal_raw;
+    BYTE pal_raw[256 * 4];
     if (bi.biBitCount <= 8) {
         UINT max_n = 1u << bi.biBitCount;
         pal_n = bi.biClrUsed ? std::min(bi.biClrUsed, max_n) : max_n;
         const BYTE *q = (const BYTE *)info + bi.biSize;
-        if (!tt_mem_readable(q, (size_t)pal_n * 4u)) return InvalidParameter;
-        pal_raw.resize((size_t)pal_n * 4u);
-        memcpy(pal_raw.data(), q, pal_raw.size());
+        if (!tt_mem_readable(q, (size_t)pal_n * 4u) || !tt_peek_copy(pal_raw, q, (size_t)pal_n * 4u))
+            return InvalidParameter;
     }
-    BYTE *scan0 = (BYTE *)bits;
-    INT s = (INT)stride;
-    if (bi.biHeight > 0) { scan0 += (size_t)(h - 1) * (size_t)stride; s = -s; }
-    GpStatus st = api<GpStatus (WINAPI *)(INT, INT, INT, PixelFormat, BYTE *, GpBitmap **)>("GdipCreateBitmapFromScan0")(bi.biWidth, (INT)h, s, fmt, scan0, out);
-    if (st == Ok && pal_n) {
-        (*out)->pal.resize(pal_n);
+    GpBitmap *b = nullptr;
+    GpStatus st = gp_bitmap_new((UINT)bi.biWidth, h, fmt, &b);
+    if (st != Ok) return st;
+    const BYTE *src = (const BYTE *)bits;
+    size_t row_bytes = std::min((size_t)stride, (size_t)b->stride);
+    for (UINT y = 0; y < h; y++) {
+        UINT sy = bi.biHeight > 0 ? (h - 1u - y) : y;
+        if (!tt_peek_copy(b->bits + (size_t)y * (size_t)b->stride, src + (size_t)sy * (size_t)stride, row_bytes)) {
+            delete b;
+            return InvalidParameter;
+        }
+    }
+    if (pal_n) {
+        b->pal.resize(pal_n);
         for (UINT i = 0; i < pal_n; i++)
-            (*out)->pal[i] = 0xff000000u | (DWORD)pal_raw[4 * i + 2] << 16 | (DWORD)pal_raw[4 * i + 1] << 8 | pal_raw[4 * i];
-        (*out)->palflags = 0;
+            b->pal[i] = 0xff000000u | (DWORD)pal_raw[4 * i + 2] << 16 | (DWORD)pal_raw[4 * i + 1] << 8 | pal_raw[4 * i];
+        b->palflags = 0;
     }
-    return st;
+    if (!tt_poke_copy(out, &b, sizeof(b))) {
+        delete b;
+        return InvalidParameter;
+    }
+    return Ok;
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromResource(HANDLE inst, const WCHAR *name, GpBitmap **out)
 {

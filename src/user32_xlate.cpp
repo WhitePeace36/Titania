@@ -5,6 +5,7 @@
 #include "util/guest_copy.h"
 #include "util/nosuspend.h"
 #include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include <unordered_map>
 #include <vector>
 
@@ -330,7 +331,7 @@ void proc_subclass_note(HWND h, WNDPROC p, bool unicode)
     auto &v = subproc_map[h];
     bool dup = false;
     for (const auto &e : v) if (e.first == p && e.second == unicode) { dup = true; break; }
-    if (!dup && v.size() < 64) v.push_back({ p, unicode });
+    if (!dup && tt::try_vec_grow(v, v.size() + 1u)) v.push_back({ p, unicode });
     pthread_mutex_unlock(&proc_lock);
 }
 void proc_subclass_clear(HWND h)

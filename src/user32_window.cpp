@@ -1839,7 +1839,8 @@ void tt_user32::overlay_uncover(tt_window *ov)
     tt_window *o = tt_window_get(ov->owner);
     for (int d = 0; o && (tt_is_child(o)) && o->parent && d < 64; d++) o = tt_window_get(o->parent);
     if (!o) return;
-    std::vector<HWND> todo;
+    tt::BoxVec<HWND> todo;
+    if (!todo.v) return;
     pthread_mutex_lock(&win_lock);
     FOR_WINDOWS(c) {
         if (c->destroyed || c == ov || !c->visible) continue;
@@ -1850,10 +1851,10 @@ void tt_user32::overlay_uncover(tt_window *ov)
             else if ((tt_is_child(r)) && r->parent) r = tt_window_get(r->parent);
             else { r = NULL; break; }
         }
-        if (r == o) todo.push_back(c->hwnd);
+        if (r == o) todo.v->push_back(c->hwnd);
     }
     pthread_mutex_unlock(&win_lock);
-    for (HWND h : todo) tt_window_redraw_frame(h);
+    for (HWND h : *todo.v) tt_window_redraw_frame(h);
 }
 tt_window *tt_user32::pointer_window;   /* the top-level window the Wayland pointer is on */
 /* WM_DESTROY for a window, then for the children below it: they all still exist then (a program reads its controls in

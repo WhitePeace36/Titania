@@ -698,14 +698,17 @@ BOOL dlg_dir_select_impl(HWND hDlg, std::u16string &out, int idCtl, bool combo)
     LRESULT idx = pSm(ctl, msg_sel, 0, 0);
     if (idx < 0) return FALSE;
     LRESULT len = pSm(ctl, msg_len, (WPARAM)idx, 0);
-    if (len < 0 || len > 4096) return FALSE;
-    size_t need = ((size_t)len + 1u) * sizeof(WCHAR);
+    if (len < 0) return FALSE;
+    size_t need_chars = 0, need = 0;
+    if (!tt::checked_add((size_t)len, (size_t)1u, &need_chars) ||
+        !tt::checked_mul(need_chars, sizeof(WCHAR), &need)) return FALSE;
     size_t alloc_sz = need < tt::ItemText::SMALL ? tt::ItemText::SMALL : need;
     void *gbuf = tt_heap_alloc(alloc_sz, true);
     if (!gbuf) return FALSE;
     tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free);
     if (pSm(ctl, msg_txt, (WPARAM)idx, (LPARAM)gbuf) < 0) { gbuf_undo.end(); tt_heap_free(gbuf); return FALSE; }
     ((WCHAR *)gbuf)[(size_t)len] = 0;
+    if (!tt::try_alloc_probe(need)) { gbuf_undo.end(); tt_heap_free(gbuf); return FALSE; }
     std::u16string s((const char16_t *)gbuf);
     gbuf_undo.end();
     tt_heap_free(gbuf);

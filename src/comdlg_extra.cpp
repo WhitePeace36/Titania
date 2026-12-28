@@ -333,13 +333,19 @@ struct fr_init_arg {
     bool attached;
 };
 
-tt::CtlRef<fr_state> pin_fr_state(HWND d)
+inline __attribute__((always_inline)) tt::CtlRef<fr_state> pin_fr_state(HWND d)
 {
-    tt::ScopedLock g(dlg_state_mu());
-    auto &mp = dlg_state_map();
-    auto it = mp.find(d);
-    if (it == mp.end() || !it->second) return {};
-    return tt::CtlRef<fr_state>((fr_state *)it->second);
+    fr_state *s = nullptr;
+    {
+        tt::ScopedLock g(dlg_state_mu());
+        auto &mp = dlg_state_map();
+        auto it = mp.find(d);
+        if (it != mp.end() && it->second) {
+            s = (fr_state *)it->second;
+            __atomic_add_fetch(&s->refs, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    return tt::CtlRef<fr_state>(s, tt::CtlRef<fr_state>::adopt_t{});
 }
 
 void fr_sync_to_caller(HWND d, fr_state *s, DWORD action_flag)

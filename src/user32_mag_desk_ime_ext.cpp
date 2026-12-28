@@ -70,9 +70,6 @@ constexpr DWORD MAG_CTX_COLOREFFECT_          = 3u;
 constexpr DWORD MAG_CTX_FILTERLIST_           = 4u;
 constexpr DWORD MAG_CTX_SMOOTHING_            = 5u;
 
-constexpr size_t MAX_MAG_LENS_BLOB_BYTES_     = 65536u;
-constexpr size_t MAX_MAG_LENS_INFOTYPES_      = 32u;
-
 /* ---- Shutdown Reason ABI structures (reason.h / Shutdown Event Tracker) ---- */
 constexpr DWORD SHTDN_REASON_FLAG_COMMENT_REQUIRED_          = 0x01000000u;
 constexpr DWORD SHTDN_REASON_FLAG_DIRTY_PROBLEM_ID_REQUIRED_ = 0x02000000u;
@@ -771,7 +768,7 @@ static WINAPI BOOL tt_GetMagnificationLensCtxInformation(HWND hwnd, DWORD dwInfo
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    if (dwInfoType == 0 || !pBuffer || cbSize == 0 || cbSize > MAX_MAG_LENS_BLOB_BYTES_) {
+    if (dwInfoType == 0 || !pBuffer || cbSize == 0) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -780,17 +777,31 @@ static WINAPI BOOL tt_GetMagnificationLensCtxInformation(HWND hwnd, DWORD dwInfo
         return FALSE;
     }
     std::vector<BYTE> out;
-    bool found = false;
+    bool found = false, too_small = false, oom = false;
     {
         tt::ScopedLock l(g_u32_mag_lock);
         auto wit = g_mag_lens_ctx.find(w);
         if (wit != g_mag_lens_ctx.end()) {
             auto iit = wit->second.find(dwInfoType);
             if (iit != wit->second.end()) {
-                out = iit->second;
                 found = true;
+                if (cbSize < iit->second.size()) {
+                    too_small = true;
+                } else if (!tt::try_vec_grow(out, iit->second.size())) {
+                    oom = true;
+                } else {
+                    out = iit->second;
+                }
             }
         }
+    }
+    if (oom) {
+        tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (too_small) {
+        tt_set_last_error(U32_ERR_INSUFFICIENT_BUFFER);
+        return FALSE;
     }
     if (!found) {
         if (dwInfoType == MAG_CTX_SOURCE_) {
@@ -835,7 +846,7 @@ static WINAPI BOOL tt_SetMagnificationLensCtxInformation(HWND hwnd, DWORD dwInfo
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    if (dwInfoType == 0 || !pBuffer || cbSize == 0 || cbSize > MAX_MAG_LENS_BLOB_BYTES_) {
+    if (dwInfoType == 0 || !pBuffer || cbSize == 0) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -848,6 +859,10 @@ static WINAPI BOOL tt_SetMagnificationLensCtxInformation(HWND hwnd, DWORD dwInfo
     }
     if (!tt_probe_read(pBuffer, (size_t)cbSize)) {
         tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    if (!tt::try_alloc_probe((size_t)cbSize)) {
+        tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
     std::vector<BYTE> copy((const BYTE *)pBuffer, (const BYTE *)pBuffer + (size_t)cbSize);
@@ -867,7 +882,7 @@ static WINAPI BOOL tt_SetMagnificationLensCtxInformation(HWND hwnd, DWORD dwInfo
         }
         prune_mag_dead_windows_locked();
         auto &slot = g_mag_lens_ctx[w];
-        if (slot.find(dwInfoType) == slot.end() && slot.size() >= MAX_MAG_LENS_INFOTYPES_) {
+        if (slot.find(dwInfoType) == slot.end() && !tt::try_alloc_probe(64)) {
             tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
@@ -1193,8 +1208,9 @@ static WINAPI BOOL tt_RecordShutdownReason(const void *pReason)
 
     {
         tt::ScopedLock l(g_u32_shutdown_lock);
-        if (g_recorded_shutdowns.size() >= 64u) {
-            g_recorded_shutdowns.erase(g_recorded_shutdowns.begin());
+        if (!tt::try_vec_grow(g_recorded_shutdowns, g_recorded_shutdowns.size() + 1u)) {
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
         }
         g_recorded_shutdowns.push_back(std::move(rec));
         g_shutdown_pending = true;

@@ -118,12 +118,18 @@ struct listbox : tt::ctl_base {
 static pthread_mutex_t lb_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, listbox *> lb_map;
 using lb_ref = tt::CtlRef<listbox>;
-static lb_ref lb_get(HWND h)
+static inline __attribute__((always_inline)) lb_ref lb_get(HWND h)
 {
-    tt::ScopedLock l(lb_lock);
-    auto it = lb_map.find(h);
-    if (it == lb_map.end()) return {};
-    return lb_ref(it->second);
+    listbox *b = nullptr;
+    {
+        tt::ScopedLock l(lb_lock);
+        auto it = lb_map.find(h);
+        if (it != lb_map.end()) {
+            b = it->second;
+            __atomic_add_fetch(&b->refs, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    return lb_ref(b, lb_ref::adopt_t{});
 }
 static void mdi_forget(HWND h);   /* MDI section below */
 void tt_listbox_forget(HWND h)

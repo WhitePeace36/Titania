@@ -7178,7 +7178,7 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
         *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, child, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, false, false, false, 0, d3d, false, ci->presentMode, 0, 0, NULL, false, dcomp_blend, blt, blend, false, 0 };
         if (slot_evicted) __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
     }
-    if (__builtin_expect(evicted != NULL, 0)) { vk_nosuspend ns; vk_gamma_free(evicted); }
+    if (__builtin_expect(evicted != NULL, 0)) vk_gamma_free(evicted);
     VkSwapchainCreateInfoKHR local_ci;
     const VkSwapchainCreateInfoKHR *pass_ci = ci;
     if (ci->imageExtent.width == 0 || ci->imageExtent.height == 0) {
@@ -7230,8 +7230,8 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
     }
     if (canceled) {
         if (canceled == 1) {
-            vk_nosuspend ns;
             if (ramp) vk_gamma_free(ramp);
+            vk_nosuspend ns;
             if (r == VK_SUCCESS && sc_local != VK_NULL_HANDLE)
                 if (auto dfn = __atomic_load_n(&tt_real_vkDestroySwapchainKHR, __ATOMIC_ACQUIRE)) dfn(dev, sc_local, NULL);
         } else if (ramp) {
@@ -7246,9 +7246,9 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
             if (slot->sc == sc_local && slot->dev == dev) { drop_ramp = slot->gamma; *slot = {}; }
             __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
         }
+        if (drop_ramp) vk_gamma_free(drop_ramp);
         {
             vk_nosuspend ns;
-            if (drop_ramp) vk_gamma_free(drop_ramp);
             if (auto dfn = __atomic_load_n(&tt_real_vkDestroySwapchainKHR, __ATOMIC_ACQUIRE)) dfn(dev, sc_local, NULL);
         }
         return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -7280,8 +7280,8 @@ static void wsi_destroy_swapchain(VkDevice dev, VkSwapchainKHR s)
         __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&tt_wl_wsi_dead_gen, 1, __ATOMIC_RELEASE);   /* (a reused handle is no longer "found alive") */
     }
-    vk_nosuspend ns;
     if (__builtin_expect(ramp != NULL, 0)) vk_gamma_free(ramp);
+    vk_nosuspend ns;
     __atomic_load_n(&tt_real_vkDestroySwapchainKHR, __ATOMIC_ACQUIRE)(dev, s, NULL);
 }
 /* the ramps of swapchains that are forgotten without their vkDestroySwapchainKHR */
@@ -7294,7 +7294,6 @@ static void wsi_free_ramps(VkDevice dev, VkSurfaceKHR s)
         if (!ramps.empty()) __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
     }
     if (!ramps.empty()) {
-        vk_nosuspend ns;
         for (vk_gamma *g : ramps) vk_gamma_free(g);
     }
 }
@@ -9536,7 +9535,7 @@ static __attribute__((noinline)) VkResult wsi_gamma_present(VkQueue q, const VkP
                 }
             }
             if (g) {
-                vk_nosuspend ns;   /* chain each gamma pass on the previous done semaphore (Vulkan §7.4) */
+                /* chain each gamma pass on the previous done semaphore (Vulkan §7.4); vk_gamma_draw scopes tt_nosuspend tightly */
                 VkSemaphore cur_done = VK_NULL_HANDLE;
                 const uint32_t nw = last_done ? 1u : pi.waitSemaphoreCount;
                 const VkSemaphore *w = last_done ? &last_done : waits;

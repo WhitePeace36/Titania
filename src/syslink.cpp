@@ -546,7 +546,7 @@ static WCHAR *alloc_bstr(const std::u16string &s)
 class SysLinkAccessible final : public IAccessible_sl, public IOleWindow_sl {
     std::atomic<LONG> ref_{1};
     HWND hwnd_;
-    tt::CtlRef<syslink> pin() const { return tt::ctl_pin<syslink>(hwnd_); }
+    __attribute__((always_inline)) tt::CtlRef<syslink> pin() const { return tt::ctl_pin<syslink>(hwnd_); }
     static bool child_id(const SlVar &v, LONG *out)
     {
         if (v.vt != 3 /* VT_I4 */) return false;
