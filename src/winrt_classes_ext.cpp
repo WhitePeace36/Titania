@@ -1519,6 +1519,7 @@ public:
         *actual = 0;
         size_t bytes = 0;
         if (cap && (!tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !val || !tt_mem_writable(val, bytes))) return E_POINTER;
+        if (cap) memset(val, 0, bytes);
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);

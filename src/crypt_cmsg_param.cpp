@@ -652,7 +652,10 @@ int signer_index_of(msg_t *m, const OwnedCertInfo &ci)
 bool decrypt_with(msg_t *m, ULONG_PTR prov, DWORD spec, const algid_t &kalg, const bytes &ekey, DWORD index)
 {
     DWORD err = 0;
-    EVP_PKEY *k = private_key(prov, spec, 1 /* AT_KEYEXCHANGE */);
+    /* Legacy CAPI AT_SIGNATURE keys cannot unwrap enveloped session keys (Win11 26100). */
+    if (spec == 2 /* AT_SIGNATURE */ && !ncrypt_is_key(prov))
+        return fail(capi_is_prov(prov) ? NTE_BAD_KEY_ : NTE_BAD_KEYSET_);
+    EVP_PKEY *k = private_key(prov, spec ? spec : 1 /* AT_KEYEXCHANGE */, 1 /* AT_KEYEXCHANGE */);
     if (!k) return fail(capi_is_prov(prov) || ncrypt_is_key(prov) ? NTE_NO_KEY_ : NTE_BAD_KEYSET_);
     bytes key;
     bool ok = key_transport(k, kalg, false, ekey, key, &err);

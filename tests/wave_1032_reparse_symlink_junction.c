@@ -421,7 +421,9 @@ static void test_misuse(void)
     SetLastError(0xdeadbeef);
     CHECK(!CreateSymbolicLinkW(p, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "NULL target: %lu", GetLastError());
     SetLastError(0xdeadbeef);
-    CHECK(!CreateSymbolicLinkW(p, L"t_file.txt", 4) && GetLastError() == ERROR_INVALID_PARAMETER && attrs(L"bad") == INVALID_FILE_ATTRIBUTES, "bad flags: %lu", GetLastError());
+    /* Win11 26100 ignores unknown high flag bits in CreateSymbolicLinkW (S131-WO-10, db4044398). */
+    CHECK(CreateSymbolicLinkW(p, L"t_file.txt", 4) && GetLastError() == 0 && (attrs(L"bad") & 0x410) == 0x400, "unknown flag bit 4: %lu attrs %#lx", GetLastError(), attrs(L"bad"));
+    CHECK(DeleteFileW(p), "delete bad (flag 4) %lu", GetLastError());
     CHECK(CreateSymbolicLinkW(p, L"t_file.txt", 0), "bad %lu", GetLastError());
     SetLastError(0xdeadbeef);
     CHECK(!CreateSymbolicLinkW(p, L"t_file.txt", 0) && GetLastError() == ERROR_ALREADY_EXISTS, "twice: %lu", GetLastError());
