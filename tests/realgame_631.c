@@ -83,6 +83,7 @@ struct td_ctx {
     int found_ignore;
     int button_count;
     HWND btn_default_hwnd;
+    int wrap_static_h;
 };
 
 static BOOL CALLBACK td_enum_child(HWND ch, LPARAM lp)
@@ -99,6 +100,9 @@ static BOOL CALLBACK td_enum_child(HWND ch, LPARAM lp)
             ctx->btn_default_hwnd = ch;
         }
         if (lstrcmpW(txt, L"Ignore") == 0) ctx->found_ignore = 1;
+    } else if (lstrcmpiW(cls, L"Static") == 0 && wcsncmp(txt, L"Error in /", 10) == 0) {
+        RECT r = { 0 };
+        if (GetClientRect(ch, &r)) ctx->wrap_static_h = r.bottom - r.top;
     }
     return TRUE;
 }
@@ -129,6 +133,8 @@ static HRESULT CALLBACK td_callback(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
         } else if (ctx->mode == 3) {
             /* Re-entrancy: TDN_BUTTON_CLICKED(101) clicks 103 inside callback; final button must stay 103 */
             SendMessageW(hwnd, TDM_CLICK_BUTTON, 101, 0);
+        } else if (ctx->mode == 4) {
+            SendMessageW(hwnd, TDM_CLICK_BUTTON, IDOK, 0);
         }
     } else if (msg == TDN_BUTTON_CLICKED) {
         ctx->btn_clicks++;
@@ -275,6 +281,28 @@ static void test_task_dialog(void)
     pressed = 0;
     hr = pTdi(&cfg, &pressed, NULL, NULL);
     CHECK(hr == S_OK && pressed == 103 && ctx3.got_destroyed == 1);
+
+    /* Mode 4: Overlong unspaced token + trailing line measures with DT_EDITCONTROL so trailing line is not clipped */
+    {
+        WCHAR content[200];
+        wcscpy(content, L"Error in /");
+        for (int i = 0; i < 120; i++) content[10 + i] = L'W';
+        wcscpy(content + 130, L"\nClick OK.");
+        struct td_ctx ctx4;
+        memset(&ctx4, 0, sizeof ctx4);
+        ctx4.mode = 4;
+        TASKDIALOGCONFIG cfg4 = { 0 };
+        cfg4.cbSize = sizeof(cfg4);
+        cfg4.dwCommonButtons = 1 /* TDCBF_OK_BUTTON */;
+        cfg4.pszWindowTitle = L"Wrap Check";
+        cfg4.pszContent = content;
+        cfg4.pfCallback = td_callback;
+        cfg4.lpCallbackData = (LONG_PTR)&ctx4;
+        pressed = 0;
+        hr = pTdi(&cfg4, &pressed, NULL, NULL);
+        /* Without DT_EDITCONTROL in td_layout::measure, content measured 2 lines (~26 px) and clipped "Click OK." */
+        CHECK(hr == S_OK && pressed == IDOK && ctx4.wrap_static_h >= 39);
+    }
 }
 
 /* ---- 3. AION 2: NtQueryInformationThread cls 1, 23, 38 ---- */

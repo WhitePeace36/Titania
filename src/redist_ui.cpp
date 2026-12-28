@@ -197,7 +197,7 @@ Fns w;
 
 enum { ID_RETRY = 4 /* IDRETRY */, ID_CANCEL = 2 /* IDCANCEL: Esc too */, T_POLL = 1, T_CLOSE = 2 };
 enum : DWORD { WS_CHILD = 0x40000000, WS_VISIBLE = 0x10000000, WS_CAPTION = 0x00C00000, WS_SYSMENU = 0x00080000, WS_MINIMIZEBOX = 0x00020000,
-               WS_TABSTOP = 0x00010000, BS_DEFPUSHBUTTON = 1, PBS_SMOOTH = 1, PBS_MARQUEE = 8, SS_NOPREFIX = 0x80,
+               WS_TABSTOP = 0x00010000, BS_DEFPUSHBUTTON = 1, PBS_SMOOTH = 1, PBS_MARQUEE = 8, SS_NOPREFIX = 0x80, SS_EDITCONTROL = 0x2000,
                STYLE = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX };
 enum : UINT { WM_DESTROY = 0x2, WM_CLOSE = 0x10, WM_SETFONT = 0x30, WM_COMMAND = 0x111, WM_TIMER = 0x113,
               PBM_SETPOS = 0x402, PBM_SETRANGE32 = 0x406, PBM_SETMARQUEE = 0x40A, GWL_STYLE_ = (UINT)-16 };
@@ -258,7 +258,7 @@ struct Ui {
                   0, M, 34, W - 2 * M, 32, -1);
         for (int i = 0; i < n; i++) {
             lbl.push_back(child_wnd("STATIC", model.title(model.items[i]), 0, 0, 0, 0, 0, -1, true));
-            st.push_back(child_wnd("STATIC", model.status(model.items[i]), SS_NOPREFIX, 0, 0, 0, 0, -1));
+            st.push_back(child_wnd("STATIC", model.status(model.items[i]), SS_NOPREFIX | SS_EDITCONTROL, 0, 0, 0, 0, -1));
         }
         current = child_wnd("STATIC", "", 0, 0, 0, 0, 0, -1);
         bar_cur = child_wnd("msctls_progress32", "", PBS_SMOOTH, 0, 0, 0, 0, -1);
@@ -324,7 +324,7 @@ struct Ui {
         HANDLE old = api<select_t>("gdi32", "SelectObject")(dc, font);
         RECT r = { 0, 0, W - 2 * M - 14, 0 };
         int h = api<int (WINAPI *)(HANDLE, const WCHAR *, int, RECT *, UINT)>("user32", "DrawTextW")(dc, tt::U16(s.c_str()), -1, &r,
-                    0x10 | 0x40 | 0x400 | 0x800 /* DT_WORDBREAK|DT_EXPANDTABS|DT_CALCRECT|DT_NOPREFIX */);
+                    0x10 | 0x40 | 0x400 | 0x800 | 0x2000 /* DT_WORDBREAK|DT_EXPANDTABS|DT_CALCRECT|DT_NOPREFIX|DT_EDITCONTROL */);
         api<select_t>("gdi32", "SelectObject")(dc, old);
         api<int (WINAPI *)(HWND, HANDLE)>("user32", "ReleaseDC")(st[i], dc);
         return h > 0 && r.bottom + 2 > ST_MIN ? r.bottom + 2 : ST_MIN;

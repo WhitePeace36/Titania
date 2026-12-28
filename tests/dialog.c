@@ -192,6 +192,7 @@ static struct {
     int has[12];               /* IDOK..IDCONTINUE present */
     WCHAR clip[512];
     int titania_props;         /* window properties named "Titania..." on the box (bug: TitaniaMsgBox, TitaniaMsgBoxProc) */
+    RECT text_rect;
 } mb;
 static HWND mb_hidden; static BOOL mb_hidden_disabled;
 static int td_seen, td_enabled;   /* the task-modal box's destruction: the thread's windows were enabled again */
@@ -224,6 +225,7 @@ static void CALLBACK mb_timer(HWND h, UINT msg, UINT_PTR id, DWORD t)
     mb.exstyle = GetWindowLongW(d, GWL_EXSTYLE); mb.style = GetWindowLongW(d, GWL_STYLE);
     GetClassNameW(d, mb.cls, 32);
     mb.text[0] = 0; GetWindowTextW(GetDlgItem(d, 0xFFFF), mb.text, 256);
+    GetClientRect(GetDlgItem(d, 0xFFFF), &mb.text_rect);
     mb.icon_seen = GetDlgItem(d, 20) != NULL;
     for (int i = 1; i < 12; i++) mb.has[i] = GetDlgItem(d, i) != NULL;
     if (mb.action == 4) {   /* Ctrl+C on the focused button, then OK */
@@ -346,6 +348,17 @@ static void test_msgbox(void)
     CHECK(mb_run(L"Line one\nLine two", L"MB copy", MB_YESNOCANCEL, NULL, 4, IDNO) == IDNO);
     CHECK(!wcscmp(mb.clip, L"---------------------------\r\nMB copy\r\n---------------------------\r\nLine one\r\nLine two\r\n"
                            L"---------------------------\r\nYes   No   Cancel   \r\n---------------------------\r\n"));
+    /* Overlong unspaced token wraps at workw * 3 / 5 (DT_EDITCONTROL matches SS_EDITCONTROL) */
+    {
+        WCHAR long_tok[256];
+        for (int i = 0; i < 240; i++) long_tok[i] = L'W';
+        long_tok[240] = 0;
+        RECT work = { 0, 0, 1024, 768 };
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        int max_tw = (work.right - work.left) * 3 / 5;
+        CHECK(mb_run(long_tok, L"MB wrap", MB_OK, NULL, 0, IDOK) == IDOK && mb.seen);
+        CHECK(mb.text_rect.right <= max_tw && mb.text_rect.bottom >= 26);
+    }
     /* no caption: "Error"; the narrow and Ex entry points */
     CHECK(mb_run(NULL, L"Error", MB_OK, NULL, 0, IDOK) == IDOK && mb.seen && mb.text[0] == 0);
     memset(&mb, 0, sizeof mb); mb.caption = L"MB narrow"; mb.button = IDCANCEL;
@@ -856,6 +869,34 @@ int main(int argc, char **argv)
         CHECK(GetWindowRect(inner, &ir) && ClientToScreen(panel, &o) && ir.left == o.x + 3 && ir.top == o.y + 4 && ir.right - ir.left == 10);
         SetLastError(0);
         CHECK(!GetWindowRect((HWND)(ULONG_PTR)0xdead0, &ir) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+        /* SS_EDITCONTROL wraps an overlong single word onto line 2; plain SS_LEFT keeps it on line 1 */
+        {
+            const WCHAR *word = L"WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+            HWND sw_plain = CreateWindowExW(0, L"STATIC", word, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX, 0, 0, 80, 40, d, NULL, inst, NULL);
+            HWND sw_edit  = CreateWindowExW(0, L"STATIC", word, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX | SS_EDITCONTROL, 90, 0, 80, 40, d, NULL, inst, NULL);
+            CHECK(sw_plain && sw_edit);
+            if (sw_plain && sw_edit) {
+                HFONT gui = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+                SendMessageW(sw_plain, WM_SETFONT, (WPARAM)gui, FALSE);
+                SendMessageW(sw_edit, WM_SETFONT, (WPARAM)gui, FALSE);
+                UpdateWindow(sw_plain);
+                UpdateWindow(sw_edit);
+                COLORREF bg = GetSysColor(COLOR_BTNFACE);
+                HDC dc_p = GetDC(sw_plain), dc_e = GetDC(sw_edit);
+                int ink_plain = 0, ink_edit = 0;
+                for (int y = 16; y < 32; y++) {
+                    for (int x = 2; x < 76; x += 2) {
+                        if (dc_p && GetPixel(dc_p, x, y) != bg) ink_plain++;
+                        if (dc_e && GetPixel(dc_e, x, y) != bg) ink_edit++;
+                    }
+                }
+                if (dc_p) ReleaseDC(sw_plain, dc_p);
+                if (dc_e) ReleaseDC(sw_edit, dc_e);
+                CHECK(ink_plain == 0 && ink_edit > 0);
+                DestroyWindow(sw_plain);
+                DestroyWindow(sw_edit);
+            }
+        }
         DestroyWindow(panel);
         DestroyWindow(st); DestroyWindow(ic);
     }

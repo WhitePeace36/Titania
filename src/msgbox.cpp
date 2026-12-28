@@ -209,7 +209,7 @@ void layout(HWND dlg, box *m)
         bw = std::max(bw, (int)(r.right - r.left)); fh = std::max(fh, (int)(r.bottom - r.top));
     }
     RECT tr = { 0, 0, workw * 3 / 5, 0 };
-    if (!m->text.empty()) DrawTextW_(dc, (const WCHAR *)m->text.c_str(), -1, &tr, 0x400 | 0x10 /* DT_WORDBREAK */ | 0x40 /* DT_EXPANDTABS */ | 0x800 /* DT_NOPREFIX */);
+    if (!m->text.empty()) DrawTextW_(dc, (const WCHAR *)m->text.c_str(), -1, &tr, 0x400 | 0x10 /* DT_WORDBREAK */ | 0x40 /* DT_EXPANDTABS */ | 0x800 /* DT_NOPREFIX */ | 0x2000 /* DT_EDITCONTROL */);
     else tr.right = tr.bottom = 0;
     if (oldf) SelectObject_(dc, oldf);
     ReleaseDC_(dlg, dc);

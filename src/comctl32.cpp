@@ -4175,11 +4175,11 @@ enum {
     TD_TDE_FOOTER = 2,
     TD_TDE_MAIN_INSTRUCTION = 3,
 
-    TD_ID_MAIN = 0xF001,
-    TD_ID_CONTENT = 0xF002,
-    TD_ID_EXPANDED = 0xF003,
-    TD_ID_FOOTER = 0xF004,
-    TD_ID_VERIFY = 0xF005,
+    TD_ID_MAIN = 0x7F01,
+    TD_ID_CONTENT = 0x7F02,
+    TD_ID_EXPANDED = 0x7F03,
+    TD_ID_FOOTER = 0x7F04,
+    TD_ID_VERIFY = 0x7F05,
 };
 
 struct td_btn {
@@ -4338,10 +4338,10 @@ static void td_layout(HWND dlg, td_state *st)
     tt::UnwindUndo dc_undo(td_dc, TdDcUndo::cleanup);
 
     int fh = 15;
-    auto measure = [&](const std::u16string &s, int w, int &ow, int &oh) {
+    auto measure = [&](const std::u16string &s, int w, int &ow, int &oh, UINT extra = 0) {
         if (s.empty()) { ow = 0; oh = 0; return; }
         RECT r = { 0, 0, w, 0 };
-        pDt(dc, (const WCHAR *)s.c_str(), -1, &r, 0x0400 /* DT_CALCRECT */ | 0x0010 /* DT_WORDBREAK */ | 0x0800 /* DT_NOPREFIX */);
+        pDt(dc, (const WCHAR *)s.c_str(), -1, &r, 0x0400 /* DT_CALCRECT */ | 0x0010 /* DT_WORDBREAK */ | 0x0800 /* DT_NOPREFIX */ | extra);
         ow = (int)(r.right - r.left);
         oh = std::max<int>((int)(r.bottom - r.top), fh);
     };
@@ -4370,7 +4370,7 @@ static void td_layout(HWND dlg, td_state *st)
         if (!hw || st->ended || st->nav_gen != gen) return;
         if (s.empty()) { pSw(hw, 0 /* SW_HIDE */); return; }
         int tw = 0, th = 0;
-        measure(s, inner_w, tw, th);
+        measure(s, inner_w, tw, th, 0x0040 /* DT_EXPANDTABS */ | 0x2000 /* DT_EDITCONTROL */);
         th = std::min(th, scrh / 3);
         pSwp(hw, nullptr, margin, y, inner_w, th, 0x14 /* SWP_NOZORDER | SWP_NOACTIVATE */);
         if (st->ended || st->nav_gen != gen) return;
@@ -4755,13 +4755,13 @@ static INT_PTR WINAPI td_dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         static void *gdi_slot_; auto pGdi = (gdi_t)tt_cached_builtin(&gdi_slot_, "user32", "GetDlgItem");
         static void *sf_slot_; auto pSf = (sf_t)tt_cached_builtin(&sf_slot_, "user32", "SetFocus");
         if (pGdi) {
-            st->main_hwnd = pGdi(h, TD_ID_MAIN);
-            st->content_hwnd = pGdi(h, TD_ID_CONTENT);
-            st->expanded_hwnd = pGdi(h, TD_ID_EXPANDED);
-            st->footer_hwnd = pGdi(h, TD_ID_FOOTER);
-            st->verify_hwnd = pGdi(h, TD_ID_VERIFY);
-            for (auto &b : st->btns) b.hwnd = pGdi(h, b.ctrl_id);
-            for (auto &r : st->radios) r.hwnd = pGdi(h, r.ctrl_id);
+            st->main_hwnd = pGdi(h, (int)(int16_t)TD_ID_MAIN);
+            st->content_hwnd = pGdi(h, (int)(int16_t)TD_ID_CONTENT);
+            st->expanded_hwnd = pGdi(h, (int)(int16_t)TD_ID_EXPANDED);
+            st->footer_hwnd = pGdi(h, (int)(int16_t)TD_ID_FOOTER);
+            st->verify_hwnd = pGdi(h, (int)(int16_t)TD_ID_VERIFY);
+            for (auto &b : st->btns) b.hwnd = pGdi(h, (int)(int16_t)b.ctrl_id);
+            for (auto &r : st->radios) r.hwnd = pGdi(h, (int)(int16_t)r.ctrl_id);
         }
         if (st->selected_radio_idx >= 0 && (size_t)st->selected_radio_idx < st->radios.size() &&
             !(st->cfg.flags & TD_TDF_NO_DEFAULT_RADIO)) {
@@ -4875,10 +4875,10 @@ static bool td_populate_state(td_state &st, const TASKDIALOGCONFIG_ *c)
     st.selected_radio_idx = -1;
     st.result_radio = 0;
 
-    WORD next_dyn_id = 0xE000;
+    WORD next_dyn_id = 0x7000;
     std::unordered_set<WORD> used_ids;
     auto alloc_cid = [&](int td_id, bool for_radio) -> WORD {
-        if (td_id > 0 && td_id < 0xE000 && (!for_radio || (td_id != 1 && td_id != 2))) {
+        if (td_id > 0 && td_id < 0x7000 && (!for_radio || (td_id != 1 && td_id != 2))) {
             WORD w = (WORD)td_id;
             if (used_ids.insert(w).second) return w;
         }
