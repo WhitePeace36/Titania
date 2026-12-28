@@ -2466,12 +2466,22 @@ struct mixer {
     IAudioSessionControl_ *ctl = nullptr;
     MixerEvents *events = nullptr; /* with a callback */
 };
-mixer *mixer_handles[64];
+std::vector<mixer *> mixer_handles;
+void mixer_destroy(mixer *x)
+{
+    if (x->events) { tt::ScopedLock l(x->events->lock); x->events->closed = true; }
+    if (x->ctl) {
+        if (x->events) x->ctl->UnregisterAudioSessionNotification(x->events);
+        x->ctl->Release();
+    }
+    if (x->events) x->events->Release();
+    delete x;
+}
 /* the device ID of an open mixer handle, copied under the lock: mixerClose deletes the mixer right after */
 bool mixer_handle_id(HANDLE h, UINT *id)
 {
     tt::ScopedLock l(handles_lock);
-    for (auto *m : mixer_handles) if (m && (HANDLE)m == h) { *id = m->id; return true; }
+    for (auto *m : mixer_handles) if ((HANDLE)m == h) { *id = m->id; return true; }
     return false;
 }
 
@@ -2626,7 +2636,7 @@ HANDLE widen_handle(UINT id, DWORD flags)
             for (auto &s : c->slots)
                 if (s.w && !(__atomic_load_n(&s.refs, __ATOMIC_ACQUIRE) & WAVE_SLOT_CLOSING) && (UINT)(UINT_PTR)s.w == id) return (HANDLE)s.w;
     }
-    else if (type == OBJ_MIXER) { for (auto *m : mixer_handles) if (m && (UINT)(UINT_PTR)m == id) return (HANDLE)m; }
+    else if (type == OBJ_MIXER) { for (auto *m : mixer_handles) if ((UINT)(UINT_PTR)m == id) return (HANDLE)m; }
     return (HANDLE)(UINT_PTR)id;
 }
 }   // namespace
@@ -2664,42 +2674,47 @@ static WINAPI MMRESULT tt_mixerOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PT
     }
     {
         tt::ScopedLock l(handles_lock);
-        size_t i = 0;
-        while (i < 64 && mixer_handles[i]) i++;
-        if (i == 64) {
+        if (!tt::try_vec_grow(mixer_handles, mixer_handles.size() + 1)) {
             l.unlock();
-            if (x->events) { tt::ScopedLock el(x->events->lock); x->events->closed = true; }
-            if (x->ctl) {
-                if (x->events) x->ctl->UnregisterAudioSessionNotification(x->events);
-                x->ctl->Release();
-            }
-            if (x->events) x->events->Release();
-            delete x;
+            mixer_destroy(x);
             return MMSYSERR_NOMEM;
         }
-        mixer_handles[i] = x;
+        mixer_handles.push_back(x);
     }
-    *out = (HANDLE)x;
+    HANDLE h = (HANDLE)x;
+    if (!tt_poke_copy(out, &h, sizeof(h))) {
+        bool owned = false;
+        {
+            tt::ScopedLock l(handles_lock);
+            auto it = std::find(mixer_handles.begin(), mixer_handles.end(), x);
+            if (it != mixer_handles.end()) {
+                *it = mixer_handles.back();
+                mixer_handles.pop_back();
+                owned = true;
+            }
+        }
+        if (owned) mixer_destroy(x);
+        return MMSYSERR_INVALPARAM;
+    }
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_mixerClose(HANDLE h)
 {
-    mixer *x;
+    if (!h) return MMSYSERR_INVALHANDLE;
+    mixer *x = nullptr;
     {
         tt::ScopedLock l(handles_lock);
-        size_t i = 0;
-        while (i < 64 && (HANDLE)mixer_handles[i] != h) i++;
-        if (i == 64 || !h) return MMSYSERR_INVALHANDLE;
-        x = mixer_handles[i];
-        mixer_handles[i] = nullptr;
+        for (size_t i = 0; i < mixer_handles.size(); i++) {
+            if ((HANDLE)mixer_handles[i] == h) {
+                x = mixer_handles[i];
+                mixer_handles[i] = mixer_handles.back();
+                mixer_handles.pop_back();
+                break;
+            }
+        }
     }
-    if (x->events) { tt::ScopedLock l(x->events->lock); x->events->closed = true; }
-    if (x->ctl) {
-        if (x->events) x->ctl->UnregisterAudioSessionNotification(x->events);
-        x->ctl->Release();
-    }
-    if (x->events) x->events->Release();
-    delete x;
+    if (!x) return MMSYSERR_INVALHANDLE;
+    mixer_destroy(x);
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_mixerGetID(HANDLE obj, UINT *id, DWORD flags)

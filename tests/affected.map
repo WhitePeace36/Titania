@@ -20318,3 +20318,17 @@ src/profile.cpp                       ^test_h30_core_ldr_rtl_1440\b
 src/kernel32_p3_ext.cpp               ^test_h30_core_ldr_rtl_1440\b
 src/ntdll_prof_enclave.cpp            ^test_h30_core_ldr_rtl_1440\b
 tests/test_h30_core_ldr_rtl_1440.c    ^test_h30_core_ldr_rtl_1440\b
+src/usp10.cpp                         ^test_h30_usp_audio_ui_1440\b
+src/dwrite_tables.cpp                 ^test_h30_usp_audio_ui_1440\b
+src/gdiplus_image.cpp                 ^test_h30_usp_audio_ui_1440\b
+src/xaudio2_voice.cpp                 ^test_h30_usp_audio_ui_1440\b
+src/xaudio2_fx.cpp                    ^test_h30_usp_audio_ui_1440\b
+src/dsound_capture.cpp                ^test_h30_usp_audio_ui_1440\b
+src/xinput.cpp                        ^test_h30_usp_audio_ui_1440\b
+src/dwmapi_ext.cpp                    ^test_h30_usp_audio_ui_1440\b
+src/winmm_wave.cpp                    ^test_h30_usp_audio_ui_1440\b
+src/gdi.cpp                           ^test_h30_usp_audio_ui_1440\b
+src/comdlg.cpp                        ^test_h30_usp_audio_ui_1440\b
+src/user32_misc.cpp                   ^test_h30_usp_audio_ui_1440\b
+src/gdi_misc.cpp                      ^test_h30_usp_audio_ui_1440\b
+tests/test_h30_usp_audio_ui_1440.c    ^test_h30_usp_audio_ui_1440\b

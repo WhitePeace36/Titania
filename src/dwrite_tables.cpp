@@ -432,19 +432,22 @@ void dwrite_palette_size(FaceData *d, UINT32 *palettes, UINT32 *entries)
 }
 HRESULT dwrite_palette_entries(FaceData *d, UINT32 palette, UINT32 first, UINT32 n, DWRITE_COLOR_F_ *entries)
 {
+    size_t bytes = 0;
+    if (n && (!entries || !tt::checked_mul((size_t)n, sizeof(DWRITE_COLOR_F_), &bytes))) return E_INVALIDARG;
     std::vector<DWRITE_COLOR_F_> tmp;
     {
         tt::ScopedLock l(d->lock);
         FT_Palette_Data p = palettes_locked(d);
         if (palette >= p.num_palettes) return DWRITE_E_NOCOLOR;
-        if (first > p.num_palette_entries || n > p.num_palette_entries - first || (n && !entries)) return E_INVALIDARG;
+        if (first > p.num_palette_entries || n > p.num_palette_entries - first) return E_INVALIDARG;
         FT_Color *c = nullptr;
         if (FT_Palette_Select(d->face, (FT_UShort)palette, &c) || !c) return DWRITE_E_NOCOLOR;
+        if (!tt::try_vec_grow(tmp, n)) return E_OUTOFMEMORY;
         tmp.resize(n);
         for (UINT32 i = 0; i < n; i++)
             tmp[i] = { c[first + i].red / 255.0f, c[first + i].green / 255.0f, c[first + i].blue / 255.0f, c[first + i].alpha / 255.0f };
     }
-    if (n) memcpy(entries, tmp.data(), (size_t)n * sizeof(DWRITE_COLOR_F_));
+    if (n && (!tt_mem_writable(entries, bytes) || !tt_poke_copy(entries, tmp.data(), bytes))) return E_INVALIDARG;
     return S_OK;
 }
 

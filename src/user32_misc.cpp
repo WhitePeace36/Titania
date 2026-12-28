@@ -3832,8 +3832,8 @@ static WINAPI BOOL tt_UnionRect(RECT *d, const RECT *a, const RECT *b)
     d->right = a->right > b->right ? a->right : b->right; d->bottom = a->bottom > b->bottom ? a->bottom : b->bottom;
     return TRUE;
 }
-static WINAPI DWORD tt_CharLowerBuffW(LPWSTR s, DWORD n) { for (DWORD i = 0; i < n; i++) s[i] = tt_downcase16_hot(s[i]); return n; }
-static WINAPI DWORD tt_CharUpperBuffW(LPWSTR s, DWORD n) { for (DWORD i = 0; i < n; i++) s[i] = tt_upcase16_hot(s[i]); return n; }
+static WINAPI DWORD tt_CharLowerBuffW(LPWSTR s, DWORD n) { if (!s) return 0; for (DWORD i = 0; i < n; i++) s[i] = tt_downcase16_hot(s[i]); return n; }
+static WINAPI DWORD tt_CharUpperBuffW(LPWSTR s, DWORD n) { if (!s) return 0; for (DWORD i = 0; i < n; i++) s[i] = tt_upcase16_hot(s[i]); return n; }
 static WINAPI LPWSTR tt_CharNextW(LPCWSTR s) { return (LPWSTR)(s && *s ? s + 1 : s); }
 static WINAPI __attribute__((noinline, cold)) WORD is_char_ctype1_slow(WCHAR c) { return tt_ctype1(c); }
 static WINAPI BOOL tt_IsCharAlphaW(WCHAR c)

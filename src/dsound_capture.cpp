@@ -3,6 +3,7 @@
 #include "com_server.h"
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include <new>
@@ -460,8 +461,11 @@ public:
                               DWORD level, IDirectSoundCaptureBuffer **cbuf, IDirectSoundBuffer **rbuf) override
     {
         if (ds) return DSERR_ALREADYINITIALIZED;
-        if (!cdesc || !rdesc || !cbuf || !rbuf) return E_INVALIDARG;
-        *cbuf = nullptr; *rbuf = nullptr;
+        if (!cdesc || !rdesc || !cbuf || !rbuf ||
+            !tt_mem_writable(cbuf, sizeof(*cbuf)) || !tt_mem_writable(rbuf, sizeof(*rbuf))) return E_INVALIDARG;
+        IDirectSoundCaptureBuffer *czero = nullptr;
+        IDirectSoundBuffer *rzero = nullptr;
+        if (!tt_probe_poke_copy(cbuf, &czero, sizeof(czero)) || !tt_probe_poke_copy(rbuf, &rzero, sizeof(rzero))) return E_INVALIDARG;
         DSound *r = new (std::nothrow) DSound(true, this);
         if (!r) return DSERR_OUTOFMEMORY;
         DSoundCapture *c = new (std::nothrow) DSoundCapture(this);
@@ -484,9 +488,18 @@ public:
             delete r; delete c;
             return hr;
         }
+        IDirectSoundBuffer *rb_out = (IDirectSoundBuffer *)rb8;
+        IDirectSoundCaptureBuffer *cb_out = (IDirectSoundCaptureBuffer *)cb8;
         ds = r; dsc = c;
-        *rbuf = (IDirectSoundBuffer *)rb8;
-        *cbuf = (IDirectSoundCaptureBuffer *)cb8;
+        if (!tt_probe_poke_copy(rbuf, &rb_out, sizeof(rb_out)) || !tt_probe_poke_copy(cbuf, &cb_out, sizeof(cb_out))) {
+            tt_probe_poke_copy(rbuf, &rzero, sizeof(rzero));
+            tt_probe_poke_copy(cbuf, &czero, sizeof(czero));
+            ds = nullptr; dsc = nullptr;
+            rb_out->Release();
+            cb_out->Release();
+            delete r; delete c;
+            return E_INVALIDARG;
+        }
         return DS_OK_;
     }
 };
@@ -804,14 +817,16 @@ TT_COM_CLASS(DirectSoundFullDuplex, CLSID_DirectSoundFullDuplex, create_fd)
 
 static HRESULT ds_create(const GUID *guid, IDirectSound **out, tt::IUnknown *outer, bool v8)
 {
-    if (!out) return DSERR_INVALIDPARAM;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return DSERR_INVALIDPARAM;
+    IDirectSound *zero = nullptr;
+    if (!tt_poke_copy(out, &zero, sizeof(zero))) return DSERR_INVALIDPARAM;
     if (outer) return DSERR_NOAGGREGATION;
     DSound *d = new (std::nothrow) DSound(v8);
     if (!d) return DSERR_OUTOFMEMORY;
     HRESULT hr = d->Initialize(guid);
     if (hr != DS_OK_) { d->Release(); return hr; }
-    *out = d;
+    IDirectSound *iface = d;
+    if (!tt_poke_copy(out, &iface, sizeof(iface))) { d->Release(); return DSERR_INVALIDPARAM; }
     return DS_OK_;
 }
 static WINAPI HRESULT tt_DirectSoundCreate(const GUID *guid, IDirectSound **out, tt::IUnknown *outer) { return ds_create(guid, out, outer, false); }
@@ -832,16 +847,18 @@ static WINAPI HRESULT tt_DirectSoundCaptureEnumerateA(DSENUMCALLBACKA cb, void *
 }
 static HRESULT dsc_create(const GUID *guid, IDirectSoundCapture **out, tt::IUnknown *outer)
 {
-    if (!out) return DSERR_INVALIDPARAM;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return DSERR_INVALIDPARAM;
     /* aggregation is refused before the result is touched (Wine's Windows-verified capture.c test_COM;
      * bug: the pointer was cleared) */
     if (outer) return DSERR_NOAGGREGATION;
-    *out = nullptr;
+    IDirectSoundCapture *zero = nullptr;
+    if (!tt_poke_copy(out, &zero, sizeof(zero))) return DSERR_INVALIDPARAM;
     DSoundCapture *c = new (std::nothrow) DSoundCapture();
     if (!c) return DSERR_OUTOFMEMORY;
     HRESULT hr = c->Initialize(guid);
     if (hr != DS_OK_) { c->Release(); return hr; }
-    *out = c;
+    IDirectSoundCapture *iface = c;
+    if (!tt_poke_copy(out, &iface, sizeof(iface))) { c->Release(); return DSERR_INVALIDPARAM; }
     return DS_OK_;
 }
 static WINAPI HRESULT tt_DirectSoundCaptureCreate(const GUID *guid, IDirectSoundCapture **out, tt::IUnknown *outer) { return dsc_create(guid, out, outer); }
@@ -850,14 +867,34 @@ static WINAPI HRESULT tt_DirectSoundFullDuplexCreate(const GUID *cg, const GUID 
                                                      HWND hwnd, DWORD level, IDirectSoundFullDuplex **out, IDirectSoundCaptureBuffer **cbuf,
                                                      IDirectSoundBuffer **rbuf, tt::IUnknown *outer)
 {
-    if (!out) return DSERR_INVALIDPARAM;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return DSERR_INVALIDPARAM;
+    IDirectSoundFullDuplex *zero = nullptr;
+    if (!tt_poke_copy(out, &zero, sizeof(zero))) return DSERR_INVALIDPARAM;
     if (outer) return DSERR_NOAGGREGATION;
+    if (!cbuf || !rbuf || !tt_mem_writable(cbuf, sizeof(*cbuf)) || !tt_mem_writable(rbuf, sizeof(*rbuf)))
+        return DSERR_INVALIDPARAM;
+    IDirectSoundCaptureBuffer *czero = nullptr;
+    IDirectSoundBuffer *rzero = nullptr;
+    if (!tt_poke_copy(cbuf, &czero, sizeof(czero)) || !tt_poke_copy(rbuf, &rzero, sizeof(rzero)))
+        return DSERR_INVALIDPARAM;
     FullDuplex *f = new (std::nothrow) FullDuplex();
     if (!f) return DSERR_OUTOFMEMORY;
-    HRESULT hr = f->Initialize(cg, rg, cdesc, rdesc, hwnd, level, cbuf, rbuf);
+    IDirectSoundCaptureBuffer *cb_local = nullptr;
+    IDirectSoundBuffer *rb_local = nullptr;
+    HRESULT hr = f->Initialize(cg, rg, cdesc, rdesc, hwnd, level, &cb_local, &rb_local);
     if (hr != DS_OK_) { f->Release(); return hr; }
-    *out = f;
+    IDirectSoundFullDuplex *iface = f;
+    if (!tt_poke_copy(out, &iface, sizeof(iface)) ||
+        !tt_poke_copy(cbuf, &cb_local, sizeof(cb_local)) ||
+        !tt_poke_copy(rbuf, &rb_local, sizeof(rb_local))) {
+        tt_poke_copy(out, &zero, sizeof(zero));
+        tt_poke_copy(cbuf, &czero, sizeof(czero));
+        tt_poke_copy(rbuf, &rzero, sizeof(rzero));
+        if (rb_local) rb_local->Release();
+        if (cb_local) cb_local->Release();
+        f->Release();
+        return DSERR_INVALIDPARAM;
+    }
     return DS_OK_;
 }
 /* a DSDEVID_* alias -> its endpoint GUID; active endpoint GUIDs come back unchanged; GUID_NULL / unknown GUIDs -> DSERR_NODRIVER */

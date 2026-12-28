@@ -1130,17 +1130,24 @@ static WINAPI GpStatus tt_GdipBitmapConvertFormat(GpBitmap *b, PixelFormat fmt, 
     if (__atomic_load_n(&b->busy, __ATOMIC_ACQUIRE)) return ObjectBusy;
     if (fmt == b->fmt) return Ok;
     bool indexed = (fmt & 0x10000) != 0;
-    if (indexed && !pal) return InvalidParameter;
+    UINT palflags = 0, cnt = 0;
+    ARGB pal_entries[256];
+    if (indexed) {
+        if (!pal || !tt_mem_readable(pal, 8)) return InvalidParameter;
+        if (!tt_peek_copy(&palflags, pal, sizeof(palflags)) || !tt_peek_copy(&cnt, pal + 1, sizeof(cnt)))
+            return InvalidParameter;
+        UINT maxn = 1u << gp_bpp(fmt);
+        if (!cnt || cnt > maxn || maxn > 256 || !tt_mem_readable(pal + 2, (size_t)cnt * sizeof(ARGB)) ||
+            !tt_peek_copy(pal_entries, pal + 2, (size_t)cnt * sizeof(ARGB)))
+            return InvalidParameter;
+    }
     (void)paltype;
     GpBitmap *nb = nullptr;
     GpStatus st = gp_bitmap_new(b->w, b->h, fmt, &nb);
     if (st != Ok) return st;
     if (indexed) {
-        UINT cnt = pal[1];
-        UINT maxn = 1u << gp_bpp(fmt);
-        if (!cnt || cnt > maxn) { delete nb; return InvalidParameter; }
-        nb->pal.assign(pal + 2, pal + 2 + cnt);
-        nb->palflags = pal[0];
+        nb->pal.assign(pal_entries, pal_entries + cnt);
+        nb->palflags = palflags;
         /* pixels whose alpha is below the threshold (a percentage) map to the first transparent entry */
         INT tidx = -1;
         for (UINT i = 0; i < cnt; i++) if (!(nb->pal[i] >> 24)) { tidx = (INT)i; break; }

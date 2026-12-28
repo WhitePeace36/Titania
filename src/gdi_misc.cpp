@@ -369,14 +369,17 @@ WINAPI UINT tt_gdi::tt_GetDIBColorTable(HDC h, UINT start, UINT n, uint8_t *out)
 }
 WINAPI UINT tt_gdi::tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t *in)
 {
-    uint32_t table[256];   /* RGBQUADs, read once */
-    if (!n || !in || n > 256 || !tt_peek_copy(table, in, (size_t)n * 4)) return 0;
+    if (!n || !in) return 0;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (dc->kind != 0 || !dc->surface || !dc->surface->dib || dc->surface->bpp > 8) return 0;
-    UINT c = 0, max = 1u << dc->surface->bpp;
+    UINT max = 1u << dc->surface->bpp;
+    UINT c = start < max ? std::min<UINT>(n, max - start) : 0;
+    if (!c) return 0;
+    uint32_t table[256];   /* RGBQUADs, read once */
+    if (!tt_peek_copy(table, in, (size_t)c * 4)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     dc->surface->inv_key.clear(); dc->surface->inv_idx.clear(); dc->surface->pal_id = gdi_new_pal_id();
-    for (; c < n && start + c < max; c++) dc->surface->pal[start + c] = table[c] & 0xFFFFFF;
+    for (UINT i = 0; i < c; i++) dc->surface->pal[start + i] = table[i] & 0xFFFFFF;
     if ((int)(start + c) > dc->surface->ncolors) dc->surface->ncolors = (int)(start + c);
     return c;
 }

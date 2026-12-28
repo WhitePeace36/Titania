@@ -1282,6 +1282,9 @@ public:
     void WINAPI GetPerformanceData(XAUDIO2_PERFORMANCE_DATA *p) override { c_.perf(p); }
     void WINAPI SetDebugConfiguration(const void *, void *) override {}
 };
+[[gnu::noinline, gnu::used]] static bool xa2_peek_guid(GUID *dst, const GUID *src) { return tt_peek_copy(dst, src, sizeof(GUID)); }
+[[gnu::noinline, gnu::used]] static bool wr_ptr(void *dst, void *val) { return tt_poke_copy(dst, &val, sizeof(val)); }
+
 /* IXAudio2Extension (2.9): a tear-off */
 class XAudio2Ext final : public tt::Com<XAudio2Ext, IXAudio2Extension> {
     XAudio2 *x_;
@@ -1290,34 +1293,49 @@ public:
     ~XAudio2Ext() { x_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !wr_ptr(out, nullptr)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IXAudio2Extension) { AddRef(); *out = this; return S_OK; }
-        return x_->QueryInterface(*piid, out);
+        GUID g;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID)) || !xa2_peek_guid(&g, piid)) return E_POINTER;
+        if (g == IID_IXAudio2Extension) {
+            AddRef();
+            if (!wr_ptr(out, static_cast<IXAudio2Extension *>(this))) { Release(); return E_POINTER; }
+            return S_OK;
+        }
+        return x_->QueryInterface(g, out);
     }
     void WINAPI GetProcessingQuantum(UINT32 *num, UINT32 *den) override { if (num) *num = 1; if (den) *den = 100; }
     void WINAPI GetProcessor(UINT32 *p) override { if (p) *p = 1; }
 };
 HRESULT WINAPI XAudio2::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !wr_ptr(out, nullptr)) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) { *out = nullptr; return E_POINTER; }
-    if (*piid == IID_IXAudio2Extension) { *out = static_cast<IXAudio2Extension *>(new (std::nothrow) XAudio2Ext(this)); return *out ? S_OK : E_OUTOFMEMORY; }
-    return qi(*piid, out, { &IID_IXAudio2_29 });
+    GUID g;
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID)) || !xa2_peek_guid(&g, piid)) return E_POINTER;
+    if (g == IID_IXAudio2Extension) {
+        auto *ext = new (std::nothrow) XAudio2Ext(this);
+        if (!ext) return E_OUTOFMEMORY;
+        if (!wr_ptr(out, static_cast<IXAudio2Extension *>(ext))) { ext->Release(); return E_POINTER; }
+        return S_OK;
+    }
+    if (g == IID_IUnknown || g == IID_IXAudio2_29) {
+        AddRef();
+        if (!wr_ptr(out, static_cast<IXAudio2 *>(this))) { Release(); return E_POINTER; }
+        return S_OK;
+    }
+    return E_NOINTERFACE;
 }
 
 HRESULT xa2_create(IXAudio2 **out, UINT32 flags)
 {
-    if (!out) return XAUDIO2_E_INVALID_CALL;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !wr_ptr(out, nullptr)) return XAUDIO2_E_INVALID_CALL;
     constexpr UINT32 XA2_VALID_FLAGS = XAUDIO2_DEBUG_ENGINE | 0x2000u /* STOP_ENGINE_WHEN_IDLE */ | 0x8000u /* 1024_QUANTUM */;
     if (flags & ~XA2_VALID_FLAGS) return XAUDIO2_E_INVALID_CALL;
     auto *x = new (std::nothrow) XAudio2();
     if (!x) return E_OUTOFMEMORY;
     if (!x->init()) { x->Release(); return E_OUTOFMEMORY; }
-    *out = x;
+    if (!wr_ptr(out, static_cast<IXAudio2 *>(x))) { x->Release(); return XAUDIO2_E_INVALID_CALL; }
     return S_OK;
 }
 } // namespace tt_xa2

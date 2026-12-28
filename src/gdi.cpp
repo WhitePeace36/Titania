@@ -10,6 +10,7 @@
 #include "gdi_internal.h"
 #include "util/code_ptr.h"
 #include "util/dib.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 #include <unistd.h>
 #include <new>
@@ -899,6 +900,7 @@ static WINAPI HGDIOBJ tt_CreatePalette(const LOGPALETTE_ *lp)
     gdi_palette *p = new (std::nothrow) gdi_palette();
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     p->type = G_PAL;
+    if (!tt::try_vec_grow(p->entries, cnt)) { delete p; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     p->entries.resize(cnt);
     memcpy(p->entries.data(), lp->entries, (size_t)cnt * sizeof(DWORD));
     return gdi_add(p);
@@ -929,7 +931,10 @@ static WINAPI UINT tt_GetPaletteEntries(HGDIOBJ h, UINT start, UINT n, DWORD *ou
         if (!p) { if (!(n == 0 && out != nullptr)) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
         if (!out) return (UINT)p->entries.size();
         UINT c = start < p->entries.size() ? (UINT)std::min<size_t>(n, p->entries.size() - start) : 0;
-        if (c) tmp.assign(p->entries.begin() + start, p->entries.begin() + start + c);
+        if (c) {
+            if (!tt::try_vec_grow(tmp, c)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+            tmp.assign(p->entries.begin() + start, p->entries.begin() + start + c);
+        }
     }
     if (!tmp.empty()) {
         size_t bytes = 0;
@@ -953,14 +958,15 @@ static WINAPI UINT tt_SetPaletteEntries(HGDIOBJ h, UINT start, UINT n, const DWO
     for (UINT i = 0; i < c; i++) p->entries[start + i] = got.p[i];
     return c;
 }
-/* ResizePalette: new entries are black (PC flags 0); 1..1024 entries, stock palettes refuse */
+/* ResizePalette: new entries are black (PC flags 0); 1..65535 entries (16-bit LOGPALETTE limit), stock palettes refuse */
 static WINAPI BOOL tt_ResizePalette(HGDIOBJ h, UINT n)
 {
     gdi_guard g;
     gdi_palette *p = static_cast<gdi_palette *>(gdi_get(h, G_PAL));
     if (!p || p->stock) return FALSE;
     if (!n) return FALSE;   /* the last error stays (own test gdi.c:344 on Windows) */
-    if (n > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n > 0xFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt::try_vec_grow(p->entries, n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     p->entries.resize(n, 0);
     return TRUE;
 }

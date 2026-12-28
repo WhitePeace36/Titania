@@ -113,6 +113,9 @@ public:
     UINT32 WINAPI CalcOutputFrames(UINT32 n) override { return n; }
 };
 
+[[gnu::noinline, gnu::used]] static bool fx_peek_guid(GUID *dst, const GUID *src) { return tt_peek_copy(dst, src, sizeof(GUID)); }
+[[gnu::noinline, gnu::used]] static bool wr_ptr(void *dst, void *val) { return tt_poke_copy(dst, &val, sizeof(val)); }
+
 /* the IXAPOParameters side of a builtin effect (tear-off) */
 template <class D> class XapoParams final : public tt::Com<XapoParams<D>, IXAPOParameters> {
     D *d_;
@@ -121,11 +124,16 @@ public:
     ~XapoParams() { d_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !wr_ptr(out, nullptr)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IXAPOParameters) { this->AddRef(); *out = this; return S_OK; }
-        return d_->QueryInterface(*piid, out);
+        GUID g;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID)) || !fx_peek_guid(&g, piid)) return E_POINTER;
+        if (g == IID_IXAPOParameters) {
+            this->AddRef();
+            if (!wr_ptr(out, static_cast<IXAPOParameters *>(this))) { this->Release(); return E_POINTER; }
+            return S_OK;
+        }
+        return d_->QueryInterface(g, out);
     }
     void WINAPI SetParameters(const void *p, UINT32 n) override { d_->set_params(p, n); }
     void WINAPI GetParameters(void *p, UINT32 n) override { d_->get_params(p, n); }
@@ -156,11 +164,22 @@ public:
     VolumeMeter(const GUID &clsid) : XapoBase(clsid, "AudioVolumeMeter", XAPO_FLAG_CHANNELS_MUST_MATCH | XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_INPLACE_REQUIRED) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !wr_ptr(out, nullptr)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IXAPOParameters) { auto *p = new (std::nothrow) XapoParams<VolumeMeter>(this); if (!p) { *out = nullptr; return E_OUTOFMEMORY; } *out = static_cast<IXAPOParameters *>(p); return S_OK; }
-        return qi(*piid, out, { &IID_IXAPO });
+        GUID g;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID)) || !fx_peek_guid(&g, piid)) return E_POINTER;
+        if (g == IID_IXAPOParameters) {
+            auto *p = new (std::nothrow) XapoParams<VolumeMeter>(this);
+            if (!p) return E_OUTOFMEMORY;
+            if (!wr_ptr(out, static_cast<IXAPOParameters *>(p))) { p->Release(); return E_POINTER; }
+            return S_OK;
+        }
+        if (g == IID_IUnknown || g == IID_IXAPO) {
+            AddRef();
+            if (!wr_ptr(out, static_cast<IXAPO *>(this))) { Release(); return E_POINTER; }
+            return S_OK;
+        }
+        return E_NOINTERFACE;
     }
     bool locked()
     {
@@ -409,11 +428,22 @@ public:
     ~Reverb() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !wr_ptr(out, nullptr)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IXAPOParameters) { auto *p = new (std::nothrow) XapoParams<Reverb>(this); if (!p) { *out = nullptr; return E_OUTOFMEMORY; } *out = static_cast<IXAPOParameters *>(p); return S_OK; }
-        return qi(*piid, out, { &IID_IXAPO });
+        GUID g;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID)) || !fx_peek_guid(&g, piid)) return E_POINTER;
+        if (g == IID_IXAPOParameters) {
+            auto *p = new (std::nothrow) XapoParams<Reverb>(this);
+            if (!p) return E_OUTOFMEMORY;
+            if (!wr_ptr(out, static_cast<IXAPOParameters *>(p))) { p->Release(); return E_POINTER; }
+            return S_OK;
+        }
+        if (g == IID_IUnknown || g == IID_IXAPO) {
+            AddRef();
+            if (!wr_ptr(out, static_cast<IXAPO *>(this))) { Release(); return E_POINTER; }
+            return S_OK;
+        }
+        return E_NOINTERFACE;
     }
     bool locked()
     {
@@ -638,11 +668,22 @@ public:
     ~FxXapo() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !wr_ptr(out, nullptr)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IXAPOParameters) { auto *p = new (std::nothrow) XapoParams<D>(static_cast<D *>(this)); if (!p) { *out = nullptr; return E_OUTOFMEMORY; } *out = static_cast<IXAPOParameters *>(p); return S_OK; }
-        return this->qi(*piid, out, { &IID_IXAPO });
+        GUID g;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID)) || !fx_peek_guid(&g, piid)) return E_POINTER;
+        if (g == IID_IXAPOParameters) {
+            auto *p = new (std::nothrow) XapoParams<D>(static_cast<D *>(this));
+            if (!p) return E_OUTOFMEMORY;
+            if (!wr_ptr(out, static_cast<IXAPOParameters *>(p))) { p->Release(); return E_POINTER; }
+            return S_OK;
+        }
+        if (g == IID_IUnknown || g == IID_IXAPO) {
+            this->AddRef();
+            if (!wr_ptr(out, static_cast<IXAPO *>(this))) { this->Release(); return E_POINTER; }
+            return S_OK;
+        }
+        return E_NOINTERFACE;
     }
     void set_params(const void *p, UINT32 n)
     {
@@ -1281,29 +1322,28 @@ static WINAPI HRESULT tt_XAudio2CreateWithVersionInfo(IXAudio2 **out, UINT32 fla
 }
 static WINAPI HRESULT tt_CreateAudioVolumeMeter(tt::IUnknown **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !wr_ptr(out, nullptr)) return E_POINTER;
     auto *p = new (std::nothrow) VolumeMeter(CLSID_AudioVolumeMeter_29);
-    if (!p) { *out = nullptr; return E_OUTOFMEMORY; }
-    *out = p;
+    if (!p) return E_OUTOFMEMORY;
+    if (!wr_ptr(out, static_cast<tt::IUnknown *>(p))) { p->Release(); return E_POINTER; }
     return S_OK;
 }
 static WINAPI HRESULT tt_CreateAudioReverb(tt::IUnknown **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !wr_ptr(out, nullptr)) return E_POINTER;
     auto *p = new (std::nothrow) Reverb(CLSID_AudioReverb_29);
-    if (!p) { *out = nullptr; return E_OUTOFMEMORY; }
-    *out = p;
+    if (!p) return E_OUTOFMEMORY;
+    if (!wr_ptr(out, static_cast<tt::IUnknown *>(p))) { p->Release(); return E_POINTER; }
     return S_OK;
 }
 /* CreateFX of xaudio2_8/2_9: only the 4 XAPOFX CLSIDs (FXEQ, FXEcho, FXMasteringLimiter, FXReverb).
  * Win11 26100 xaudio2_9!CreateFX returns E_OUTOFMEMORY for any unrecognized CLSID (including AudioVolumeMeter/AudioReverb). */
 static HRESULT create_fx(const GUID *clsid, tt::IUnknown **out, const void *init, UINT32 size)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !wr_ptr(out, nullptr)) return E_POINTER;
     if (!clsid || !tt_mem_readable(clsid, sizeof(*clsid))) return E_POINTER;
     GUID id;
-    memcpy(&id, clsid, sizeof(id));
+    if (!fx_peek_guid(&id, clsid)) return E_POINTER;
     tt::IUnknown *x = nullptr;
     if (id == CLSID_FXEQ) x = new (std::nothrow) FXEq(id);
     else if (id == CLSID_FXEcho) x = new (std::nothrow) FXEcho(id);
@@ -1316,7 +1356,7 @@ static HRESULT create_fx(const GUID *clsid, tt::IUnknown **out, const void *init
         if (hr == S_OK) { hr = xapo->Initialize(init, size); xapo->Release(); }
         if (hr != S_OK) { x->Release(); return hr; }
     }
-    *out = x;
+    if (!wr_ptr(out, x)) { x->Release(); return E_POINTER; }
     return S_OK;
 }
 static CDECL HRESULT tt_CreateFX(const GUID *clsid, tt::IUnknown **out, const void *init, UINT32 size) { return create_fx(clsid, out, init, size); }

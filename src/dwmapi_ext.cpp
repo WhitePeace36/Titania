@@ -5,6 +5,7 @@
 #include "titania.h"
 #include "util/stdcall_takes.h"
 #include "util/k32_alloc.h"
+#include "util/guest_copy.h"
 #include "util/locked_copy.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
@@ -125,18 +126,16 @@ static WINAPI LONG tt_DwmGetGraphicsStreamTransformHint(UINT uIndex, MilMatrix3x
 static WINAPI LONG tt_DwmGetTransportAttributes(BOOL *pfIsRemoting, BOOL *pfIsConnected, DWORD *pDwGeneration)
 {
     if (!pfIsRemoting && !pfIsConnected && !pDwGeneration) return DWM_E_INVALIDARG;
-    if (pfIsRemoting) {
-        if (!tt_mem_writable(pfIsRemoting, sizeof(BOOL))) return DWM_E_INVALIDARG;
-        *pfIsRemoting = FALSE;
-    }
-    if (pfIsConnected) {
-        if (!tt_mem_writable(pfIsConnected, sizeof(BOOL))) return DWM_E_INVALIDARG;
-        *pfIsConnected = TRUE;
-    }
-    if (pDwGeneration) {
-        if (!tt_mem_writable(pDwGeneration, sizeof(DWORD))) return DWM_E_INVALIDARG;
-        *pDwGeneration = 2;
-    }
+    if ((pfIsRemoting && !tt_mem_writable(pfIsRemoting, sizeof(BOOL))) ||
+        (pfIsConnected && !tt_mem_writable(pfIsConnected, sizeof(BOOL))) ||
+        (pDwGeneration && !tt_mem_writable(pDwGeneration, sizeof(DWORD))))
+        return DWM_E_INVALIDARG;
+    BOOL remoting = FALSE, connected = TRUE;
+    DWORD gen = 2;
+    if ((pfIsRemoting && !tt_poke_copy(pfIsRemoting, &remoting, sizeof(remoting))) ||
+        (pfIsConnected && !tt_poke_copy(pfIsConnected, &connected, sizeof(connected))) ||
+        (pDwGeneration && !tt_poke_copy(pDwGeneration, &gen, sizeof(gen))))
+        return DWM_E_INVALIDARG;
     return DWM_S_OK;
 }
 
@@ -152,8 +151,8 @@ static WINAPI LONG tt_DwmInvalidateIconicBitmaps(HWND hwnd)
 
 static WINAPI LONG tt_DwmRegisterThumbnail(HWND hwndDest, HWND hwndSrc, HANDLE *phThumbnailId)
 {
-    bool out_ok = phThumbnailId && tt_mem_writable(phThumbnailId, sizeof(HANDLE));
-    if (out_ok) *phThumbnailId = nullptr;
+    HANDLE zero = nullptr;
+    bool out_ok = phThumbnailId && tt_mem_writable(phThumbnailId, sizeof(HANDLE)) && tt_poke_copy(phThumbnailId, &zero, sizeof(zero));
     tt_window *wd = hwndDest ? tt_window_get(hwndDest) : nullptr;
     bool src_ok = hwndSrc && (tt_window_get(hwndSrc) || tt_xwin_owner(hwndSrc, NULL));
     if (!wd || !src_ok) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return DWM_E_INVALIDARG; }
@@ -170,7 +169,12 @@ static WINAPI LONG tt_DwmRegisterThumbnail(HWND hwndDest, HWND hwndSrc, HANDLE *
         thumbs[id] = te;
         dwm_sync_hwnd_live_locked();
     }
-    memcpy(phThumbnailId, &id, sizeof id);
+    if (!tt_poke_copy(phThumbnailId, &id, sizeof id)) {
+        tt::ScopedLock l(dwm_lock);
+        thumbs.erase(id);
+        dwm_sync_hwnd_live_locked();
+        return DWM_E_INVALIDARG;
+    }
     return DWM_S_OK;
 }
 

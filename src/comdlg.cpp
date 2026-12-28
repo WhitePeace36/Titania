@@ -44,10 +44,35 @@ static bool exists(const wstr &p)
 }
 static wstr full_path(const WCHAR *p)
 {
-    typedef DWORD (WINAPI *gfpn_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
-    WCHAR buf[1024];
-    DWORD n = ((gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW"))(p, 1024, buf, nullptr);
-    return n && n < 1024 ? wstr(buf) : wstr(p);
+    auto gfpn = (DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **))tt_builtin_lookup("kernel32", "GetFullPathNameW");
+    if (!gfpn) return wstr(p);
+    wstr buf;
+    DWORD cap = 260;
+    for (int tries = 0; tries < 4; tries++) {
+        if (!tt::try_str_reset_resize(buf, cap)) break;
+        DWORD n = gfpn(p, cap, &buf[0], nullptr);
+        if (!n) break;
+        if (n < cap) { buf.resize(n); return buf; }
+        if (n >= 0xFFFFFFFFu) break;
+        cap = n + 1;
+    }
+    return wstr(p);
+}
+static wstr current_dir()
+{
+    auto gcd = (DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW");
+    if (!gcd) return wstr();
+    wstr buf;
+    DWORD cap = 260;
+    for (int tries = 0; tries < 4; tries++) {
+        if (!tt::try_str_reset_resize(buf, cap)) break;
+        DWORD n = gcd(cap, &buf[0]);
+        if (!n) break;
+        if (n < cap) { buf.resize(n); return buf; }
+        if (n >= 0xFFFFFFFFu) break;
+        cap = n + 1;
+    }
+    return wstr();
 }
 static void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
 static WCHAR *co_str(const wstr &s) { WCHAR *r = (WCHAR *)co_alloc((s.size() + 1) * 2); if (r) memcpy(r, s.c_str(), (s.size() + 1) * 2); return r; }
@@ -1458,11 +1483,7 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
     }
     wstr dir = str_in(snap.lpstrInitialDir, wide);
     if (!initial.empty() && last_sep(initial) != wstr::npos) { if (dir.empty()) dir = dir_part(initial); initial = name_part(initial); }
-    if (dir.empty()) {   /* a longer directory returns the size it needs and leaves cwd untouched */
-        WCHAR cwd[1024] = {};
-        DWORD n = ((DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW"))(1024, cwd);
-        if (n && n < 1024) dir = cwd;
-    }
+    if (dir.empty()) dir = current_dir();
     if (has_hook || has_tmpl) return file_dialog_headless(o, snap, struct_sz, save, wide, pairs, dir, initial);
 
     tt_portal_request req;
@@ -2484,11 +2505,7 @@ protected:
 
         if (folder_.empty()) {
             if (!default_folder_.empty()) folder_ = default_folder_;
-            else {
-                WCHAR cwd[1024] = {};
-                DWORD n = ((DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW"))(1024, cwd);
-                if (n && n < 1024) folder_ = cwd;
-            }
+            else folder_ = current_dir();
         }
 
         if (!folder_.empty()) item_out(folder_, IID_IShellItem, (void **)&st->pending_item);

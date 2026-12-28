@@ -1543,7 +1543,7 @@ static WINAPI __attribute__((no_stack_protector)) DWORD tt_XInputGetCapabilities
 static WINAPI DWORD tt_XInputGetCapabilitiesEx(DWORD unk, DWORD i, DWORD flags, XINPUT_CAPABILITIES_EX *c)
 {
     (void)unk;
-    if (i >= 4 || !c || (flags & ~1u)) return ERROR_BAD_ARGUMENTS;
+    if (i >= 4 || !c || (flags & ~1u) || !tt_mem_writable(c, sizeof(*c))) return ERROR_BAD_ARGUMENTS;
     XINPUT_CAPABILITIES_EX caps;
     Pad *p = pad_locked(i);
     DWORD r = ERROR_DEVICE_NOT_CONNECTED;
@@ -1554,7 +1554,7 @@ static WINAPI DWORD tt_XInputGetCapabilitiesEx(DWORD unk, DWORD i, DWORD flags, 
         r = 0;
     }
     pthread_mutex_unlock(&xi.lock);
-    if (r == 0) *c = caps;
+    if (r == 0 && !tt_poke_copy(c, &caps, sizeof caps)) return ERROR_BAD_ARGUMENTS;
     return r;
 }
 
@@ -1707,14 +1707,15 @@ static bool battery_locked(Pad &p, BYTE *type, BYTE *level)
  * and full). A headset (BATTERY_DEVTYPE_HEADSET) is never there. */
 static WINAPI DWORD tt_XInputGetBatteryInformation(DWORD i, BYTE type, XINPUT_BATTERY_INFORMATION *b)
 {
-    if (i >= 4 || !b) return ERROR_BAD_ARGUMENTS;
+    if (i >= 4 || !b || !tt_mem_writable(b, sizeof(*b))) return ERROR_BAD_ARGUMENTS;
     Pad *p = pad_locked(i);
     if (!p) { pthread_mutex_unlock(&xi.lock); return ERROR_DEVICE_NOT_CONNECTED; }
     BYTE bt = 0, bl = 0;                                     /* a headset: BATTERY_TYPE_DISCONNECTED */
     bool kick = type == 0 && battery_locked(*p, &bt, &bl);
     pthread_mutex_unlock(&xi.lock);
     if (kick) bat_kick();
-    b->BatteryType = bt; b->BatteryLevel = bl;
+    XINPUT_BATTERY_INFORMATION info = { bt, bl };
+    if (!tt_poke_copy(b, &info, sizeof info)) return ERROR_BAD_ARGUMENTS;
     return 0;
 }
 bool tt_joy_xinput_battery(uint32_t id, uint8_t *type, uint8_t *level)
@@ -1875,22 +1876,25 @@ static WINAPI void tt_XInputEnable(BOOL e)
 struct GUID_ { DWORD a; WORD b, c; BYTE d[8]; };
 static WINAPI DWORD tt_XInputGetDSoundAudioDeviceGuids(DWORD i, GUID_ *render, GUID_ *capture)
 {
-    if (i >= 4 || !render || !capture) return ERROR_BAD_ARGUMENTS;
+    if (i >= 4 || !render || !capture || !tt_mem_writable(render, sizeof(*render)) || !tt_mem_writable(capture, sizeof(*capture)))
+        return ERROR_BAD_ARGUMENTS;
     Pad *p = pad_locked(i);
     pthread_mutex_unlock(&xi.lock);
     if (!p) return ERROR_DEVICE_NOT_CONNECTED;
-    memset(render, 0, sizeof *render); memset(capture, 0, sizeof *capture);   /* no headset */
+    GUID_ zero = {};
+    if (!tt_poke_copy(render, &zero, sizeof zero) || !tt_poke_copy(capture, &zero, sizeof zero)) return ERROR_BAD_ARGUMENTS;   /* no headset */
     return 0;
 }
 static WINAPI DWORD tt_XInputGetAudioDeviceIds(DWORD i, LPWSTR render, UINT *rn, LPWSTR capture, UINT *cn)
 {
     (void)render; (void)capture;
     if (i >= 4) return ERROR_BAD_ARGUMENTS;
+    if ((rn && !tt_mem_writable(rn, sizeof(*rn))) || (cn && !tt_mem_writable(cn, sizeof(*cn)))) return ERROR_BAD_ARGUMENTS;
     Pad *p = pad_locked(i);
     pthread_mutex_unlock(&xi.lock);
     if (!p) return ERROR_DEVICE_NOT_CONNECTED;
-    if (rn) *rn = 0;
-    if (cn) *cn = 0;
+    UINT zero = 0;
+    if ((rn && !tt_poke_copy(rn, &zero, sizeof zero)) || (cn && !tt_poke_copy(cn, &zero, sizeof zero))) return ERROR_BAD_ARGUMENTS;
     return 0;
 }
 static WINAPI DWORD tt_XInputWaitForGuideButton(DWORD i, DWORD flags, void *ev)
