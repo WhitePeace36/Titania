@@ -15862,7 +15862,9 @@ struct IHolographicSpaceInterop_ : tt::IInspectable {
 class HolographicSpaceFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     pthread_mutex_t used_mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<HWND> used_windows_;
+    struct UsedWin { HWND hw; uint64_t gen; };
+    uint64_t used_gen_ = 0;
+    std::vector<UsedWin> used_windows_;
     struct Interop final : IHolographicSpaceInterop_ {
         HolographicSpaceFactory *outer;
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
@@ -15882,24 +15884,64 @@ class HolographicSpaceFactory final : public tt::IActivationFactory {
             auto is_win = lookup_api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
             auto is_vis = lookup_api<BOOL (WINAPI *)(HWND)>("user32", "IsWindowVisible");
             if (!is_win || !is_win(window) || (is_vis && is_vis(window))) return E_INVALIDARG;
-            bool dup = false;
-            pthread_mutex_lock(&outer->used_mu_);
-            for (auto it = outer->used_windows_.begin(); it != outer->used_windows_.end(); ) {
-                if (!is_win(*it)) it = outer->used_windows_.erase(it);
-                else { if (*it == window) dup = true; ++it; }
+            struct WinSnap { std::vector<UsedWin> snap, dead; };
+            WinSnap *ws = nullptr;
+            {
+                tt::ScopedLock lk(outer->used_mu_);
+                if (!outer->used_windows_.empty()) {
+                    ws = new (std::nothrow) WinSnap();
+                    if (ws && tt::try_vec_grow(ws->snap, outer->used_windows_.size()))
+                        ws->snap = outer->used_windows_;
+                    else { delete ws; ws = nullptr; }
+                }
             }
-            if (!dup) outer->used_windows_.push_back(window);
-            pthread_mutex_unlock(&outer->used_mu_);
+            if (ws) {
+                tt::UnwindUndo ws_undo(ws, [](void *p) { delete static_cast<WinSnap *>(p); });
+                for (const auto &e : ws->snap) {
+                    if (e.hw != window && !is_win(e.hw)) {
+                        if (tt::try_vec_grow(ws->dead, ws->dead.size() + 1))
+                            ws->dead.push_back(e);
+                    }
+                }
+                ws_undo.end();
+            }
+            bool dup = false, oom = false;
+            uint64_t my_gen = 0;
+            {
+                tt::ScopedLock lk(outer->used_mu_);
+                if (ws && !ws->dead.empty()) {
+                    for (auto it = outer->used_windows_.begin(); it != outer->used_windows_.end(); ) {
+                        bool is_dead = false;
+                        for (const auto &d : ws->dead) {
+                            if (d.hw == it->hw && d.gen == it->gen) { is_dead = true; break; }
+                        }
+                        if (is_dead) it = outer->used_windows_.erase(it);
+                        else ++it;
+                    }
+                }
+                for (const auto &e : outer->used_windows_) {
+                    if (e.hw == window) { dup = true; break; }
+                }
+                if (!dup) {
+                    if (!tt::try_vec_grow(outer->used_windows_, outer->used_windows_.size() + 1)) {
+                        oom = true;
+                    } else {
+                        my_gen = ++outer->used_gen_;
+                        outer->used_windows_.push_back({ window, my_gen });
+                    }
+                }
+            }
+            delete ws;
             if (dup) return E_INVALIDARG;
+            if (oom) return E_OUTOFMEMORY;
             auto *sp = new (std::nothrow) HolographicSpaceImpl();
             HRESULT hr = sp ? sp->QueryInterface(id, out) : E_OUTOFMEMORY;
             if (sp) sp->Release();
             if (hr < 0) {
-                pthread_mutex_lock(&outer->used_mu_);
+                tt::ScopedLock lk(outer->used_mu_);
                 for (auto it = outer->used_windows_.begin(); it != outer->used_windows_.end(); ++it) {
-                    if (*it == window) { outer->used_windows_.erase(it); break; }
+                    if (it->hw == window && it->gen == my_gen) { outer->used_windows_.erase(it); break; }
                 }
-                pthread_mutex_unlock(&outer->used_mu_);
             }
             return hr;
         }

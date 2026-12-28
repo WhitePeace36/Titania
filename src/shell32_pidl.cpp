@@ -609,11 +609,10 @@ class TransferStub_s32 final : public ITransferSource_s32, public ITransferDesti
     std::vector<SinkBox *> snap_sinks()
     {
         std::vector<SinkBox *> out;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk(mu_);
         for (auto &kv : sinks_) {
             if (kv.second) { kv.second->pin(); out.push_back(kv.second); }
         }
-        pthread_mutex_unlock(&mu_);
         return out;
     }
 
@@ -738,21 +737,24 @@ public:
         }
         SinkBox *box = new (std::nothrow) SinkBox(sink);
         if (!box) { tt::com_release_safe(sink); return E_OUTOFMEMORY; }
-        pthread_mutex_lock(&mu_);
-        DWORD c = next_cookie_++;
-        sinks_.push_back({ c, box });
-        pthread_mutex_unlock(&mu_);
+        DWORD c = 0;
+        {
+            tt::ScopedLock lk(mu_);
+            c = next_cookie_++;
+            sinks_.push_back({ c, box });
+        }
         if (!tt_shell::can_write(pdwCookie, sizeof(*pdwCookie)) || !tt_poke_copy(pdwCookie, &c, sizeof(c))) {
             SinkBox *drop = nullptr;
-            pthread_mutex_lock(&mu_);
-            for (size_t i = 0; i < sinks_.size(); i++) {
-                if (sinks_[i].first == c && sinks_[i].second == box) {
-                    drop = sinks_[i].second;
-                    sinks_.erase(sinks_.begin() + (long)i);
-                    break;
+            {
+                tt::ScopedLock lk(mu_);
+                for (size_t i = 0; i < sinks_.size(); i++) {
+                    if (sinks_[i].first == c && sinks_[i].second == box) {
+                        drop = sinks_[i].second;
+                        sinks_.erase(sinks_.begin() + (long)i);
+                        break;
+                    }
                 }
             }
-            pthread_mutex_unlock(&mu_);
             if (drop) drop->unpin();
             return E_POINTER;
         }
@@ -761,15 +763,16 @@ public:
     HRESULT WINAPI Unadvise(DWORD dwCookie) override
     {
         SinkBox *drop = nullptr;
-        pthread_mutex_lock(&mu_);
-        for (size_t i = 0; i < sinks_.size(); i++) {
-            if (sinks_[i].first == dwCookie) {
-                drop = sinks_[i].second;
-                sinks_.erase(sinks_.begin() + (long)i);
-                break;
+        {
+            tt::ScopedLock lk(mu_);
+            for (size_t i = 0; i < sinks_.size(); i++) {
+                if (sinks_[i].first == dwCookie) {
+                    drop = sinks_[i].second;
+                    sinks_.erase(sinks_.begin() + (long)i);
+                    break;
+                }
             }
         }
-        pthread_mutex_unlock(&mu_);
         if (!drop) return E_INVALIDARG;
         drop->unpin();
         return S_OK;
@@ -786,10 +789,11 @@ public:
             if (!nbox) { tt::com_release_safe(next); return E_OUTOFMEMORY; }
         }
         UnkBox *old = nullptr;
-        pthread_mutex_lock(&mu_);
-        old = props_;
-        props_ = nbox;
-        pthread_mutex_unlock(&mu_);
+        {
+            tt::ScopedLock lk(mu_);
+            old = props_;
+            props_ = nbox;
+        }
         if (old) old->unpin();
         return S_OK;
     }
@@ -925,10 +929,11 @@ public:
         if (!psiSource || !tt_probe_com_iface(psiSource, 6, true)) return E_INVALIDARG;
         SelfPin pin(this);
         UnkBox *pr = nullptr;
-        pthread_mutex_lock(&mu_);
-        pr = props_;
-        if (pr) pr->pin();
-        pthread_mutex_unlock(&mu_);
+        {
+            tt::ScopedLock lk(mu_);
+            pr = props_;
+            if (pr) pr->pin();
+        }
         GUID iid_ps = IID_IPropertyStore_s32;
         GUID iid_si2 = IID_IShellItem2_s32;
         GUID iid_si = IID_IShellItem_s32;
@@ -1033,9 +1038,8 @@ public:
         SelfPin pin(this);
         wstr dir;
         if (psiChildFolderDest && item_display_name(psiChildFolderDest, 0x80058000u, dir) >= 0 && !dir.empty()) {
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk(mu_);
             folder_stack_.push_back(std::move(dir));
-            pthread_mutex_unlock(&mu_);
         }
         notify_sinks(1 /* TS_PERFORMING */);
         return S_OK;
@@ -1043,9 +1047,10 @@ public:
     HRESULT WINAPI LeaveFolder(void *) override
     {
         SelfPin pin(this);
-        pthread_mutex_lock(&mu_);
-        if (folder_stack_.size() > 1) folder_stack_.pop_back();
-        pthread_mutex_unlock(&mu_);
+        {
+            tt::ScopedLock lk(mu_);
+            if (folder_stack_.size() > 1) folder_stack_.pop_back();
+        }
         notify_sinks(0 /* TS_NONE */);
         return S_OK;
     }
@@ -1077,9 +1082,10 @@ public:
             nm.find('\\') != wstr::npos || nm.find('/') != wstr::npos)
             return E_INVALIDARG;
         wstr dir;
-        pthread_mutex_lock(&mu_);
-        if (!folder_stack_.empty()) dir = folder_stack_.back();
-        pthread_mutex_unlock(&mu_);
+        {
+            tt::ScopedLock lk(mu_);
+            if (!folder_stack_.empty()) dir = folder_stack_.back();
+        }
         if (dir.empty()) {
             auto gcd = TT_BUILTIN_FN("kernel32", GetCurrentDirectoryW, DWORD, DWORD, WCHAR *);
             WCHAR buf[1024] = {};

@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -291,21 +292,17 @@ bool ensure_dir_unix(const std::string &dir)
 
 /* Lock two Database objects in canonical pointer order to prevent ABBA deadlocks. */
 struct DualDbLock {
-    Database *a = nullptr, *b = nullptr;
+    std::optional<tt::ScopedLock> la, lb;
     DualDbLock(Database *d1, Database *d2)
     {
-        if (d1 == d2) { a = d1; if (a) pthread_mutex_lock(&a->lock); }
-        else {
-            if ((uintptr_t)d1 < (uintptr_t)d2) { a = d1; b = d2; }
-            else { a = d2; b = d1; }
-            if (a) pthread_mutex_lock(&a->lock);
-            if (b) pthread_mutex_lock(&b->lock);
+        if (d1 == d2) {
+            if (d1) la.emplace(d1->lock);
+        } else {
+            Database *a = (uintptr_t)d1 < (uintptr_t)d2 ? d1 : d2;
+            Database *b = (uintptr_t)d1 < (uintptr_t)d2 ? d2 : d1;
+            if (a) la.emplace(a->lock);
+            if (b) lb.emplace(b->lock);
         }
-    }
-    ~DualDbLock()
-    {
-        if (b) pthread_mutex_unlock(&b->lock);
-        if (a) pthread_mutex_unlock(&a->lock);
     }
     DualDbLock(const DualDbLock &) = delete;
     DualDbLock &operator=(const DualDbLock &) = delete;

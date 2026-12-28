@@ -708,14 +708,14 @@ static unsigned load_last_pct;
 static unsigned cpu_load_percent()
 {
     unsigned long long total = 0, idle = 0;
-    pthread_mutex_lock(&load_lock);
+    tt::ScopedLock lk2(load_lock);
     if (cpu_times(&total, &idle) && total > load_last_total && idle >= load_last_idle) {   /* (no tick since: the value before) */
         unsigned long long dt = total - load_last_total, di = idle - load_last_idle;
         load_last_pct = di >= dt ? 0 : (unsigned)(((dt - di) * 100 + dt / 2) / dt);
         load_last_total = total; load_last_idle = idle;
     }
     unsigned pct = load_last_pct;
-    pthread_mutex_unlock(&load_lock);
+    lk2.unlock();
     return pct;
 }
 
@@ -3115,9 +3115,9 @@ public:
     HRESULT WINAPI Clone(IWbemContext **copy) override
     {
         if (!copy) return WBEM_E_INVALID_PARAMETER;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         std::vector<entry> snap = entries_;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         *copy = new (std::nothrow) Context(std::move(snap));
         return *copy ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
@@ -3125,29 +3125,29 @@ public:
     {
         if (flags != 0 || !names) return WBEM_E_INVALID_PARAMETER;
         std::vector<std::u16string> out;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         out.reserve(entries_.size());
         for (const entry &e : entries_) out.push_back(e.name);
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         return make_bstr_safearray(out, names);
     }
     HRESULT WINAPI BeginEnumeration(LONG flags) override
     {
         if (flags != 0) return WBEM_E_INVALID_PARAMETER;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         iter_ = 0; enumerating_ = true;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI Next(LONG flags, BSTR *name, VARIANT *val) override
     {
         if (flags != 0) return WBEM_E_INVALID_PARAMETER;
         entry snap;
-        pthread_mutex_lock(&lock_);
-        if (!enumerating_) { pthread_mutex_unlock(&lock_); return WBEM_E_UNEXPECTED; }
-        if (iter_ >= entries_.size()) { pthread_mutex_unlock(&lock_); return WBEM_S_NO_MORE_DATA; }
+        tt::ScopedLock lk2(lock_);
+        if (!enumerating_) { lk2.unlock(); return WBEM_E_UNEXPECTED; }
+        if (iter_ >= entries_.size()) { lk2.unlock(); return WBEM_S_NO_MORE_DATA; }
         snap = entries_[iter_++];
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         HRESULT hr = S_OK;
         if (val) { tt_VariantInit(val); hr = snap.val ? tt_VariantCopy(val, &snap.val->v) : S_OK; }
         if (SUCCEEDED(hr) && name) *name = bstr(snap.name);
@@ -3155,9 +3155,9 @@ public:
     }
     HRESULT WINAPI EndEnumeration() override
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         iter_ = 0; enumerating_ = false;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI SetValue(LPCWSTR name, LONG flags, VARIANT *val) override
@@ -3172,7 +3172,7 @@ public:
         std::u16string key;
         if (!tt_read_guest_wstr(name, key) || key.empty()) return WBEM_E_INVALID_PARAMETER;
         std::shared_ptr<const VarBox> old;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         bool found = false;
         for (entry &e : entries_) {
             if (ieq_u16(e.name, key)) {
@@ -3183,7 +3183,7 @@ public:
             }
         }
         if (!found) entries_.push_back({ std::move(key), std::move(box) });
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI GetValue(LPCWSTR name, LONG flags, VARIANT *val) override
@@ -3192,7 +3192,7 @@ public:
         std::u16string key((const char16_t *)name);
         entry snap;
         bool found = false;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         for (const entry &e : entries_) {
             if (ieq_u16(e.name, key)) {
                 snap = e;
@@ -3200,7 +3200,7 @@ public:
                 break;
             }
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (!found) return WBEM_E_NOT_FOUND;
         tt_VariantInit(val);
         return snap.val ? tt_VariantCopy(val, &snap.val->v) : S_OK;
@@ -3211,20 +3211,20 @@ public:
         std::u16string key((const char16_t *)name);
         entry doomed;
         bool found = false;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (ieq_u16(it->name, key)) { doomed = std::move(*it); entries_.erase(it); found = true; break; }
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         return found ? S_OK : WBEM_S_FALSE;
     }
     HRESULT WINAPI DeleteAll() override
     {
         std::vector<entry> doomed;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         doomed.swap(entries_);
         iter_ = 0;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         return S_OK;
     }
 };
@@ -4363,16 +4363,16 @@ public:
     HRESULT WINAPI Unlock(LONG flags) override
     {
         if (flags != 0) return WBEM_E_INVALID_PARAMETER;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (user_locks_ <= 0 || !pthread_equal(user_owner_, pthread_self())) {
-            pthread_mutex_unlock(&lock_);
+            lk2.unlock();
             return WBEM_E_FAILED;
         }
         if (--user_locks_ == 0) {
             user_owner_tid_ = 0;
             pthread_cond_broadcast(&user_cv_);
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         return S_OK;
     }
 };
@@ -4681,9 +4681,9 @@ public:
     }
     HRESULT WINAPI Reset() override
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         pos_ = 0;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI Next(LONG timeout, ULONG count, IWbemClassObject **objs, ULONG *returned) override
@@ -4692,18 +4692,18 @@ public:
         if (!objs || !returned || !tt_mem_writable(returned, sizeof(*returned))) return WBEM_E_INVALID_PARAMETER;
         if (count && !tt_mem_writable(objs, sizeof(IWbemClassObject *))) return WBEM_E_INVALID_PARAMETER;
         if (err_ != S_OK) { *returned = 0; return err_; }
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         size_t start = pos_;
         size_t left = objs_.size() - pos_;
         size_t take = count < left ? (size_t)count : left;
         pos_ += take;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (take) {
             size_t arr_bytes = 0;
             if (!tt::checked_mul(take, sizeof(IWbemClassObject *), &arr_bytes) || !tt_mem_writable(objs, arr_bytes)) {
-                pthread_mutex_lock(&lock_);
+                tt::ScopedLock lk3(lock_);
                 if (pos_ == start + take) pos_ = start;
-                pthread_mutex_unlock(&lock_);
+                lk3.unlock();
                 *returned = 0;
                 return WBEM_E_INVALID_PARAMETER;
             }
@@ -4713,9 +4713,9 @@ public:
             auto *co = new (std::nothrow) ClassObject(objs_[start + i]);
             if (!co) {
                 for (ULONG j = 0; j < n; j++) { objs[j]->Release(); objs[j] = nullptr; }
-                pthread_mutex_lock(&lock_);
+                tt::ScopedLock lk3(lock_);
                 if (pos_ == start + take) pos_ = start;
-                pthread_mutex_unlock(&lock_);
+                lk3.unlock();
                 *returned = 0;
                 return WBEM_E_OUT_OF_MEMORY;
             }
@@ -4736,12 +4736,12 @@ public:
         }
         size_t start = 0, take = 0;
         if (count > 0) {
-            pthread_mutex_lock(&lock_);
+            tt::ScopedLock lk2(lock_);
             start = pos_;
             size_t left = objs_.size() - pos_;
             take = count < left ? (size_t)count : left;
             pos_ += take;
-            pthread_mutex_unlock(&lock_);
+            lk2.unlock();
         }
         ULONG n = 0;
         bool ind_ok = true;
@@ -4752,9 +4752,9 @@ public:
                 auto *co = new (std::nothrow) ClassObject(objs_[start + i]);
                 if (!co) {
                     for (auto *p : batch) p->Release();
-                    pthread_mutex_lock(&lock_);
+                    tt::ScopedLock lk2(lock_);
                     if (pos_ == start + take) pos_ = start;
-                    pthread_mutex_unlock(&lock_);
+                    lk2.unlock();
                     sink_release_guarded(sink);
                     return WBEM_E_OUT_OF_MEMORY;
                 }
@@ -4777,19 +4777,19 @@ public:
         *e = nullptr;
         Enumerator *c = err_ != S_OK ? new (std::nothrow) Enumerator(err_) : new (std::nothrow) Enumerator(objs_);
         if (!c) return WBEM_E_OUT_OF_MEMORY;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         c->pos_ = pos_;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         *e = c;
         return S_OK;
     }
     HRESULT WINAPI Skip(LONG, ULONG count) override
     {
         if (err_ != S_OK) return err_;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         size_t left = objs_.size() - pos_;
         pos_ += count < left ? count : left;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         return count <= left ? S_OK : WBEM_S_FALSE;
     }
 };
@@ -4821,25 +4821,25 @@ class NotifEnumerator final : public tt::Com<NotifEnumerator, IEnumWbemClassObje
             }
             if (items.empty()) return S_OK;
             std::vector<IWbemClassObject *> drop;
-            pthread_mutex_lock(&owner_->lock_);
+            tt::ScopedLock lk2(owner_->lock_);
             if (!owner_->closed_) {
                 for (IWbemClassObject *o : items) owner_->queue_.push_back(o);
                 pthread_cond_broadcast(&owner_->cv_);
             } else {
                 drop.swap(items);
             }
-            pthread_mutex_unlock(&owner_->lock_);
+            lk2.unlock();
             for (IWbemClassObject *o : drop) o->Release();
             return S_OK;
         }
         HRESULT WINAPI SetStatus(LONG flags, HRESULT hr, BSTR, IWbemClassObject *) override
         {
             if (owner_ && flags == WBEM_STATUS_COMPLETE) {
-                pthread_mutex_lock(&owner_->lock_);
+                tt::ScopedLock lk2(owner_->lock_);
                 owner_->closed_ = true;
                 owner_->err_ = hr;
                 pthread_cond_broadcast(&owner_->cv_);
-                pthread_mutex_unlock(&owner_->lock_);
+                lk2.unlock();
             }
             return S_OK;
         }
@@ -4891,33 +4891,30 @@ public:
         std::vector<IWbemClassObject *> taken;
         bool is_closed = false;
         HRESULT fin_err = S_OK;
-        pthread_mutex_lock(&lock_);
-        if (queue_.empty() && !closed_) {
-            if (timeout == 0) {
-                pthread_mutex_unlock(&lock_);
-                return WBEM_S_TIMEDOUT;
-            } else if (timeout > 0) {
-                struct timespec dl{};
-                clock_gettime(CLOCK_MONOTONIC, &dl);
-                int64_t ns = (int64_t)dl.tv_nsec + ((int64_t)timeout % 1000) * 1000000LL;
-                dl.tv_sec += timeout / 1000 + ns / 1000000000LL;
-                dl.tv_nsec = (long)(ns % 1000000000LL);
-                while (queue_.empty() && !closed_) {
-                    int rc = pthread_cond_clockwait(&cv_, &lock_, CLOCK_MONOTONIC, &dl);
-                    if (rc == ETIMEDOUT) break;
+        {
+            tt::ScopedLock lk(lock_);
+            if (queue_.empty() && !closed_) {
+                if (timeout == 0)
+                    return WBEM_S_TIMEDOUT;
+                if (timeout > 0) {
+                    struct timespec now_ts{};
+                    clock_gettime(CLOCK_MONOTONIC, &now_ts);
+                    int64_t dl_ns = (int64_t)now_ts.tv_sec * 1000000000LL + now_ts.tv_nsec + (int64_t)timeout * 1000000LL;
+                    while (queue_.empty() && !closed_ && !tt_process_only_exiter()) {
+                        if (!tt_cond_wait_look(&cv_, &lock_, dl_ns)) break;
+                    }
+                } else {
+                    while (queue_.empty() && !closed_ && !tt_process_only_exiter())
+                        tt_cond_wait_look(&cv_, &lock_);
                 }
-            } else {
-                while (queue_.empty() && !closed_)
-                    pthread_cond_wait(&cv_, &lock_);
             }
+            while (!queue_.empty() && taken.size() < count) {
+                taken.push_back(queue_.front());
+                queue_.pop_front();
+            }
+            is_closed = closed_;
+            fin_err = err_;
         }
-        while (!queue_.empty() && taken.size() < count) {
-            taken.push_back(queue_.front());
-            queue_.pop_front();
-        }
-        is_closed = closed_;
-        fin_err = err_;
-        pthread_mutex_unlock(&lock_);
 
         ULONG n = 0;
         for (IWbemClassObject *o : taken) objs[n++] = o;
@@ -5327,10 +5324,10 @@ class Services final : public tt::Com<Services, IWbemServices> {
     }
     void unlink_async_op(const std::shared_ptr<async_op> &op)
     {
-        pthread_mutex_lock(&async_lock_);
+        tt::ScopedLock lk2(async_lock_);
         for (auto it = active_ops_.begin(); it != active_ops_.end(); ++it)
             if (*it == op) { active_ops_.erase(it); break; }
-        pthread_mutex_unlock(&async_lock_);
+        lk2.unlock();
     }
     void deliver_async(IWbemObjectSink *sink, LONG flags, HRESULT query_hr, std::vector<object> &&objs)
     {
@@ -5339,9 +5336,9 @@ class Services final : public tt::Com<Services, IWbemServices> {
         if (!sink_addref_guarded(sink)) return;
         auto op = tt::try_make_shared<async_op>(async_op{ sink, false });
         if (!op) { sink_release_guarded(sink); return; }
-        pthread_mutex_lock(&async_lock_);
+        tt::ScopedLock lk2(async_lock_);
         active_ops_.push_back(op);
-        pthread_mutex_unlock(&async_lock_);
+        lk2.unlock();
 
         struct DeliverCtx {
             Services *svc;
@@ -5362,9 +5359,9 @@ class Services final : public tt::Com<Services, IWbemServices> {
                     c->sink->SetStatus(WBEM_STATUS_PROGRESS, 0, nullptr, nullptr);
                 }
                 for (size_t i = 0; i < c->objs->size(); i++) {
-                    pthread_mutex_lock(&c->svc->async_lock_);
+                    tt::ScopedLock lk3(c->svc->async_lock_);
                     bool cancelled = (*c->op)->cancelled;
-                    pthread_mutex_unlock(&c->svc->async_lock_);
+                    lk3.unlock();
                     if (cancelled) { c->final_hr = WBEM_E_CALL_CANCELLED; break; }
                     c->cur = new (std::nothrow) ClassObject(std::move((*c->objs)[i]));
                     if (!c->cur) { c->final_hr = WBEM_E_OUT_OF_MEMORY; break; }
@@ -5373,9 +5370,9 @@ class Services final : public tt::Com<Services, IWbemServices> {
                     c->cur->Release();
                     c->cur = nullptr;
                 }
-                pthread_mutex_lock(&c->svc->async_lock_);
+                tt::ScopedLock lk3(c->svc->async_lock_);
                 if ((*c->op)->cancelled) c->final_hr = WBEM_E_CALL_CANCELLED;
-                pthread_mutex_unlock(&c->svc->async_lock_);
+                lk3.unlock();
             }
         }, &ctx, nullptr, nullptr, &ex);
         if (ctx.cur) { ctx.cur->Release(); ctx.cur = nullptr; }
@@ -5399,9 +5396,9 @@ public:
     ~Services()
     {
         std::vector<IWbemObjectSink *> rem;
-        pthread_mutex_lock(&async_lock_);
+        tt::ScopedLock lk2(async_lock_);
         rem.swap(notif_sinks_);
-        pthread_mutex_unlock(&async_lock_);
+        lk2.unlock();
         for (IWbemObjectSink *s : rem) {
             if (tt_probe_com_iface(s, 3, true)) sink_release_guarded(s);
         }
@@ -5459,13 +5456,13 @@ public:
     {
         if (!sink) return WBEM_E_INVALID_PARAMETER;
         std::vector<IWbemObjectSink *> to_rel;
-        pthread_mutex_lock(&async_lock_);
+        tt::ScopedLock lk2(async_lock_);
         for (const auto &op : active_ops_) if (op->sink == sink) op->cancelled = true;
         for (auto it = notif_sinks_.begin(); it != notif_sinks_.end(); ) {
             if (*it == sink) { to_rel.push_back(*it); it = notif_sinks_.erase(it); }
             else ++it;
         }
-        pthread_mutex_unlock(&async_lock_);
+        lk2.unlock();
         for (IWbemObjectSink *s : to_rel) {
             if (tt_probe_com_iface(s, 3, true)) sink_release_guarded(s);
         }
@@ -5527,9 +5524,9 @@ public:
         if (!sink_addref_guarded(sink)) { if (co) co->Release(); return S_OK; }
         auto op = tt::try_make_shared<async_op>(async_op{ sink, false });
         if (!op) { if (co) co->Release(); sink_release_guarded(sink); return WBEM_E_OUT_OF_MEMORY; }
-        pthread_mutex_lock(&async_lock_);
+        tt::ScopedLock lk2(async_lock_);
         active_ops_.push_back(op);
-        pthread_mutex_unlock(&async_lock_);
+        lk2.unlock();
         struct ObjCtx {
             Services *svc;
             IWbemObjectSink *sink;
@@ -5547,17 +5544,17 @@ public:
                     tt::AppCall app;
                     c->sink->SetStatus(WBEM_STATUS_PROGRESS, 0, nullptr, nullptr);
                 }
-                pthread_mutex_lock(&c->svc->async_lock_);
+                tt::ScopedLock lk3(c->svc->async_lock_);
                 bool cancelled = (*c->op)->cancelled;
-                pthread_mutex_unlock(&c->svc->async_lock_);
+                lk3.unlock();
                 if (cancelled) {
                     c->final_hr = WBEM_E_CALL_CANCELLED;
                 } else if (c->co) {
                     IWbemClassObject *o = c->co;
                     { tt::AppCall app; c->sink->Indicate(1, &o); }
-                    pthread_mutex_lock(&c->svc->async_lock_);
+                    tt::ScopedLock lk4(c->svc->async_lock_);
                     if ((*c->op)->cancelled) c->final_hr = WBEM_E_CALL_CANCELLED;
-                    pthread_mutex_unlock(&c->svc->async_lock_);
+                    lk4.unlock();
                 }
             }
         }, &ctx, nullptr, nullptr, &ex);
@@ -5855,9 +5852,9 @@ public:
         if (!parse_wql(t, true).ok) return WBEM_E_UNPARSABLE_QUERY;
         auto *en = new (std::nothrow) NotifEnumerator(this);
         if (!en) return WBEM_E_OUT_OF_MEMORY;
-        pthread_mutex_lock(&async_lock_);
+        tt::ScopedLock lk2(async_lock_);
         notif_sinks_.push_back(en->sink());
-        pthread_mutex_unlock(&async_lock_);
+        lk2.unlock();
         *e = en;
         return S_OK;
     }
@@ -5874,9 +5871,9 @@ public:
         if (tp == WqlProbe::Oom) return WBEM_E_OUT_OF_MEMORY;
         if (!parse_wql(t, true).ok) return WBEM_E_UNPARSABLE_QUERY;
         if (!sink_addref_guarded(sink)) return S_OK;
-        pthread_mutex_lock(&async_lock_);
+        tt::ScopedLock lk2(async_lock_);
         notif_sinks_.push_back(sink);
-        pthread_mutex_unlock(&async_lock_);
+        lk2.unlock();
         return S_OK;
     }
     /* a Win32_Process instance's ProcessId (0: none) */
@@ -6886,7 +6883,7 @@ public:
             st->boxes[st->nboxes++] = b;
         }
         HRESULT hr = S_OK;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         size_t need = 0;
         if (count && (!tt::checked_add(items_n_, (size_t)count, &need) || !reserve_items_locked(need))) {
             hr = E_OUTOFMEMORY;
@@ -6899,7 +6896,7 @@ public:
                 st->boxes[i] = nullptr;
             }
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         st->drain_boxes();
         st_undo.back();
         st_undo.end();
@@ -6925,7 +6922,7 @@ public:
                 return E_OUTOFMEMORY;
             }
             const LONG *local_ids = reinterpret_cast<const LONG *>(local_buf.data());
-            pthread_mutex_lock(&lock_);
+            tt::ScopedLock lk2(lock_);
             size_t max_rm = std::min<size_t>((size_t)count, items_n_);
             if (max_rm) {
                 size_t bytes = 0;
@@ -6945,7 +6942,7 @@ public:
                     }
                 }
             }
-            pthread_mutex_unlock(&lock_);
+            lk2.unlock();
         }
         doomed->drain();
         doomed_undo.back();
@@ -6962,7 +6959,7 @@ public:
         tt::UnwindUndo snap_undo(snap, BoxList::cleanup);
         ULONG n = 0;
         bool oom = false;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         n = (ULONG)items_n_;
         if (count >= n && n) {
             size_t bytes = 0;
@@ -6973,7 +6970,7 @@ public:
                 for (ULONG i = 0; i < n; i++) { items_[i].obj->retain(); snap->arr[snap->n++] = items_[i].obj; }
             }
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (oom) { snap_undo.back(); snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
         *returned = n;
         if (count < n) { snap_undo.back(); snap_undo.end(); delete snap; return WBEM_E_BUFFER_TOO_SMALL; }
@@ -7030,13 +7027,13 @@ public:
         auto *doomed = new (std::nothrow) AllState();
         if (!doomed) return E_OUTOFMEMORY;
         tt::UnwindUndo doomed_undo(doomed, AllState::cleanup);
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         doomed->arr = items_;
         doomed->n = items_n_;
         items_ = nullptr;
         items_n_ = 0;
         items_cap_ = 0;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         doomed->drain();
         doomed_undo.back();
         doomed_undo.end();
@@ -7327,7 +7324,7 @@ public:
         WmiBox<HiPerfEnum> *rel_en = nullptr;
         WmiBox<IWbemRefresher> *rel_child = nullptr;
         bool found = false;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         for (auto it = objs_.begin(); it != objs_.end(); ++it) {
             if (it->id == id) { rel_ns = it->ns; rel_obj = it->obj; objs_.erase(it); found = true; break; }
         }
@@ -7341,7 +7338,7 @@ public:
                 if (it->id == id) { rel_child = it->child; children_.erase(it); found = true; break; }
             }
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (rel_ns) rel_ns->release();
         if (rel_obj) rel_obj->release();
         if (rel_en) rel_en->release();
@@ -7430,14 +7427,14 @@ public:
         active_refreshers.push_back(this);
         st->active = &active_refreshers;
 
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         st->snap_objs.reserve(objs_.size());
         for (const auto &e : objs_) { e.ns->retain(); e.obj->retain(); st->snap_objs.push_back(e); }
         st->snap_enums.reserve(enums_.size());
         for (const auto &e : enums_) { e.ns->retain(); e.en->retain(); st->snap_enums.push_back(e); }
         st->snap_children.reserve(children_.size());
         for (const auto &e : children_) { e.child->retain(); st->snap_children.push_back(e); }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
 
         for (auto &e : st->snap_objs) {
             if (!e.path.empty() && tt_probe_com_iface(e.ns->p, 7, true)) {

@@ -446,13 +446,13 @@ public:
             node->apt = tt_winrt_delegate_apt(handler);
         }
         AsyncHandlerNode *to_invoke = nullptr;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (closed_) {
-            pthread_mutex_unlock(&lock_);
+            lk2.unlock();
             return E_ILLEGAL_METHOD_CALL_;
         }
         if (handler_assigned_) {
-            pthread_mutex_unlock(&lock_);
+            lk2.unlock();
             return E_ILLEGAL_DELEGATE_ASSIGNMENT_;
         }
         handler_assigned_ = true;
@@ -464,7 +464,7 @@ public:
                 to_invoke = node;
             }
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (node) refs.give(node);
         if (to_invoke) {
             refs.hold(to_invoke, AsyncHandlerNode::release_cb);
@@ -479,14 +479,14 @@ public:
         if (!handler || !tt_mem_writable(handler, sizeof(*handler))) return E_POINTER;
         *handler = nullptr;
         AsyncHandlerNode *node = nullptr;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (closed_) {
-            pthread_mutex_unlock(&lock_);
+            lk2.unlock();
             return E_ILLEGAL_METHOD_CALL_;
         }
         node = handler_node_;
         if (node) node->addref();
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (node) {
             tt::CallRefs refs;
             refs.hold(node, [](void *p) { static_cast<AsyncHandlerNode *>(p)->release(); });
@@ -500,10 +500,10 @@ public:
     }
     HRESULT WINAPI GetResults() override
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         int32_t st = status_;
         bool cl = closed_;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (cl) return E_ILLEGAL_METHOD_CALL_;
         return st == ASYNC_COMPLETED_ ? S_OK : E_ILLEGAL_METHOD_CALL_;
     }
@@ -511,9 +511,9 @@ public:
     HRESULT info_get_id(UINT32 *id)
     {
         if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         bool cl = closed_;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (cl) return E_ILLEGAL_METHOD_CALL_;
         *id = id_;
         return S_OK;
@@ -521,10 +521,10 @@ public:
     HRESULT info_get_status(int32_t *st)
     {
         if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         bool cl = closed_;
         int32_t cur = status_;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (cl) { *st = 4; return E_ILLEGAL_METHOD_CALL_; }
         *st = cur;
         return S_OK;
@@ -532,46 +532,46 @@ public:
     HRESULT info_get_error(HRESULT *err)
     {
         if (!err || !tt_mem_writable(err, sizeof(*err))) return E_POINTER;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         bool cl = closed_;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (cl) return E_ILLEGAL_METHOD_CALL_;
         *err = S_OK;
         return S_OK;
     }
     HRESULT info_cancel()
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         bool cl = closed_;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         return cl ? E_ILLEGAL_METHOD_CALL_ : S_OK;
     }
 
     void close()
     {
         AsyncHandlerNode *drop = nullptr;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         closed_ = true;
         status_ = 4;
         drop = handler_node_;
         handler_node_ = nullptr;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (drop) drop->release();
     }
 
     void mark_completed_status_only()
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (!closed_) status_ = ASYNC_COMPLETED_;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
     }
 
     void mark_completed()
     {
         AsyncHandlerNode *to_invoke = nullptr;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (closed_) {
-            pthread_mutex_unlock(&lock_);
+            lk2.unlock();
             return;
         }
         status_ = ASYNC_COMPLETED_;
@@ -580,7 +580,7 @@ public:
             handler_node_->addref();
             to_invoke = handler_node_;
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (to_invoke) {
             tt::CallRefs refs;
             AddRef();
@@ -649,9 +649,9 @@ public:
     UINT_PTR timer_id() const { return timer_id_; }
     UINT interval_ms()
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         int64_t d = interval_100ns_;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (d <= 0) return 1;
         uint64_t ud = (uint64_t)d;
         uint64_t ms = (ud / 10000ull) + ((ud % 10000ull) ? 1ull : 0ull);
@@ -711,9 +711,9 @@ public:
     HRESULT WINAPI get_Interval(TimeSpan_ *value) override
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         int64_t dur = interval_100ns_;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         memcpy(&value->Duration, &dur, sizeof(dur));
         return S_OK;
     }
@@ -721,36 +721,36 @@ public:
     {
         if (value.Duration < 0) return E_INVALIDARG;
         bool was_running = false;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         interval_100ns_ = value.Duration;
         was_running = running_;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (was_running) Start();
         return S_OK;
     }
     HRESULT WINAPI get_IsRunning(BYTE *value) override
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         BYTE r = running_ ? 1 : 0;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         *value = r;
         return S_OK;
     }
     HRESULT WINAPI get_IsRepeating(BYTE *value) override
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         BYTE rep = repeating_ ? 1 : 0;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         *value = rep;
         return S_OK;
     }
     HRESULT WINAPI put_IsRepeating(BYTE value) override
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         repeating_ = (value != 0);
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI Start() override;
@@ -783,9 +783,9 @@ public:
         if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
         tt::UnwindUndo node_u(node, HandlerNode::release_cb);
         node->apt = tt_winrt_delegate_apt(handler);
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (!tt::try_vec_grow(ticks_, ticks_.size() + 1)) {
-            pthread_mutex_unlock(&lock_);
+            lk2.unlock();
             node_u.end();
             node->release();
             return E_OUTOFMEMORY;
@@ -793,7 +793,7 @@ public:
         int64_t tok = next_tok_++;
         node->token = tok;
         ticks_.push_back(node);
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         node_u.end();
         EventRegistrationToken out_tok = { tok };
         if (!tt_poke_copy(token, &out_tok, sizeof(out_tok))) {
@@ -805,7 +805,7 @@ public:
     HRESULT WINAPI remove_Tick(EventRegistrationToken token) override
     {
         HandlerNode *removed = nullptr;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         for (auto it = ticks_.begin(); it != ticks_.end(); ++it) {
             if ((*it)->token == token.value) {
                 removed = *it;
@@ -813,7 +813,7 @@ public:
                 break;
             }
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (removed) removed->release();
         return S_OK;
     }
@@ -848,7 +848,7 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
 
     ~DispatcherQueueImpl()
     {
-        pthread_mutex_lock(&g_dq_table_lock);
+        tt::ScopedLock lk2(g_dq_table_lock);
         for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
             if (it->second == this) it = g_hwnd_queues.erase(it);
             else ++it;
@@ -857,7 +857,7 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
             if (it->second == this) it = g_tid_queues.erase(it);
             else ++it;
         }
-        pthread_mutex_unlock(&g_dq_table_lock);
+        lk2.unlock();
 
         if (msg_hwnd_) {
             if (owner_tid_ && cm_current_tid() == owner_tid_) cm_destroy_window(msg_hwnd_);
@@ -886,40 +886,40 @@ public:
 
     void attach_thread(DWORD tid, HWND hwnd)
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         owner_tid_ = tid;
         msg_hwnd_ = hwnd;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
 
-        pthread_mutex_lock(&g_dq_table_lock);
+        tt::ScopedLock lk3(g_dq_table_lock);
         g_hwnd_queues.push_back({ hwnd, this });
         g_tid_queues.push_back({ tid, this });
-        pthread_mutex_unlock(&g_dq_table_lock);
+        lk3.unlock();
     }
 
     DWORD owner_tid()
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         DWORD t = owner_tid_;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         return t;
     }
 
     HWND msg_hwnd()
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         HWND h = msg_hwnd_;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         return h;
     }
 
     void unregister_timer(DispatcherQueueTimerImpl *t)
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         for (auto it = timers_.begin(); it != timers_.end(); ++it) {
             if (*it == t) { timers_.erase(it); break; }
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
     }
 
     bool control_timer(UINT_PTR timer_id, UINT ms, bool start)
@@ -927,11 +927,11 @@ public:
         HWND h = nullptr;
         DWORD tid = 0;
         bool active = false;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         h = msg_hwnd_;
         tid = owner_tid_;
         active = (state_ == QState::Running || state_ == QState::ShutdownRequested || state_ == QState::ShutdownStarting);
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (!h || (start && !active)) return false;
         if (cm_current_tid() == tid) {
             if (start) cm_set_timer(h, timer_id, ms);
@@ -953,14 +953,14 @@ public:
     void handle_wm_timer(UINT_PTR timer_id)
     {
         DispatcherQueueTimerImpl *target = nullptr;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         for (auto *t : timers_) {
             if (t->timer_id() == timer_id) {
                 if (t->try_addref()) target = t;
                 break;
             }
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (target) {
             tt::CallRefs refs;
             refs.hold(target);
@@ -980,26 +980,26 @@ public:
             q->draining_--;
             tt_mutex_unlock_plain(&q->lock_);
         }, /*at_end=*/true);
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         draining_++;
         drain_undo.held(this);
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
 
         size_t done = 0;
         for (;;) {
             if (max_items && done >= max_items) {
                 HWND h = nullptr;
                 bool more = false;
-                pthread_mutex_lock(&lock_);
+                tt::ScopedLock lk3(lock_);
                 more = !q_high_.empty() || !q_normal_.empty() || !q_low_.empty();
                 h = msg_hwnd_;
-                pthread_mutex_unlock(&lock_);
+                lk3.unlock();
                 if (more && h) cm_post_message(h, WM_DQ_WAKE_, 0, 0);
                 break;
             }
-            pthread_mutex_lock(&lock_);
+            tt::ScopedLock lk3(lock_);
             IDispatcherQueueHandler_ *cb = pop_next_locked();
-            pthread_mutex_unlock(&lock_);
+            lk3.unlock();
             if (!cb) break;
             refs.hold(cb, [](void *p) { tt::com_release_safe(static_cast<IDispatcherQueueHandler_ *>(p)); });
             if (tt_probe_com_iface(cb, 4, true)) { tt::AppCall app; cb->Invoke(); }
@@ -1007,10 +1007,10 @@ public:
             done++;
         }
 
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk3(lock_);
         draining_--;
         drain_undo.end();
-        pthread_mutex_unlock(&lock_);
+        lk3.unlock();
     }
 
     void perform_shutdown_on_thread()
@@ -1021,13 +1021,13 @@ public:
         refs.hold(this);
 
         /* Re-entrancy guard (H2): only one caller transitions into ShutdownStarting -> ShutDown. */
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (state_ >= QState::ShutdownStarting) {
-            pthread_mutex_unlock(&lock_);
+            lk2.unlock();
             return;
         }
         state_ = QState::ShutdownStarting;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
 
         tt::UnwindUndo fin_undo((void *)this, [](void *p) {
             if (!p || tt_unwind_ending) return;
@@ -1035,7 +1035,7 @@ public:
             bool defer = false;
             bool post_pinned = false;
             HWND h = nullptr;
-            pthread_mutex_lock(&q->lock_);
+            tt::ScopedLock lk3(q->lock_);
             q->starting_dispatching_ = false;
             if (q->state_ == QState::ShutdownStarting) {
                 if (q->pending_deferrals_ > 0 && q->msg_hwnd_ != nullptr) {
@@ -1050,7 +1050,7 @@ public:
             } else {
                 defer = true;
             }
-            pthread_mutex_unlock(&q->lock_);
+            lk3.unlock();
             if (defer) return;
             if (post_pinned) {
                 if (!cm_post_message(h, WM_DQ_SHUTDOWN_, 0, 2)) {
@@ -1075,20 +1075,20 @@ public:
                     for (auto *n : *v) if (n) n->release();
                     delete v;
                 });
-                pthread_mutex_lock(&lock_);
+                tt::ScopedLock lk3(lock_);
                 for (auto *n : on_starting_) {
                     if (n) { n->addref(); starting->push_back(n); }
                 }
-                pthread_mutex_unlock(&lock_);
+                lk3.unlock();
             }
 
             if (starting && !starting->empty()) {
                 ShutdownStartingArgs *args = new (std::nothrow) ShutdownStartingArgs(this);
                 if (args) {
                     srefs.hold(args);
-                    pthread_mutex_lock(&lock_);
+                    tt::ScopedLock lk3(lock_);
                     starting_dispatching_ = true;
-                    pthread_mutex_unlock(&lock_);
+                    lk3.unlock();
                     for (auto *&n : *starting) {
                         HandlerNode *cur = n;
                         n = nullptr;
@@ -1099,9 +1099,9 @@ public:
                                               this, args);
                         srefs.undo(cur);
                     }
-                    pthread_mutex_lock(&lock_);
+                    tt::ScopedLock lk4(lock_);
                     starting_dispatching_ = false;
-                    pthread_mutex_unlock(&lock_);
+                    lk4.unlock();
                 }
             }
         }
@@ -1111,14 +1111,14 @@ public:
 
         /* If any ShutdownStarting handler acquired a deferral, keep the queue accepting work
          * until all deferrals complete (Win11 ShutdownStarting deferral semantics). */
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk3(lock_);
         if (pending_deferrals_ > 0 && msg_hwnd_ != nullptr) {
             awaiting_deferrals_ = true;
-            pthread_mutex_unlock(&lock_);
+            lk3.unlock();
             fin_undo.end();
             return;
         }
-        pthread_mutex_unlock(&lock_);
+        lk3.unlock();
 
         fin_undo.end();
         finish_shutdown_on_thread();
@@ -1126,25 +1126,25 @@ public:
 
     bool add_shutdown_deferral()
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (state_ != QState::ShutdownStarting || !starting_dispatching_) {
-            pthread_mutex_unlock(&lock_);
+            lk2.unlock();
             return false;
         }
         pending_deferrals_++;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         return true;
     }
 
     void consume_defer_finish_msg_ref()
     {
         bool drop = false;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (defer_finish_msg_ref_) {
             defer_finish_msg_ref_ = false;
             drop = true;
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (drop) Release();
     }
 
@@ -1154,7 +1154,7 @@ public:
         bool post_pinned = false;
         HWND h = nullptr;
         DWORD tid = 0;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (pending_deferrals_ > 0) pending_deferrals_--;
         if (pending_deferrals_ == 0 && awaiting_deferrals_) {
             awaiting_deferrals_ = false;
@@ -1167,7 +1167,7 @@ public:
                 post_pinned = true;
             }
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (!finish_now) return;
         if (post_pinned) {
             if (!cm_post_message(h, WM_DQ_SHUTDOWN_, 0, 2)) {
@@ -1206,7 +1206,7 @@ public:
                     t->Release();
                 }
                 active_timers.clear();
-                pthread_mutex_lock(&g_dq_table_lock);
+                tt::ScopedLock lk2(g_dq_table_lock);
                 for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
                     if (it->second == q) it = g_hwnd_queues.erase(it);
                     else ++it;
@@ -1215,7 +1215,7 @@ public:
                     if (it->second == q && it->first == tid_to_remove) it = g_tid_queues.erase(it);
                     else ++it;
                 }
-                pthread_mutex_unlock(&g_dq_table_lock);
+                lk2.unlock();
                 if (hwnd_to_destroy) {
                     if (tid_to_remove && cm_current_tid() == tid_to_remove) cm_destroy_window(hwnd_to_destroy);
                     else cm_post_message(hwnd_to_destroy, WM_DQ_DESTROY_, 0, 0);
@@ -1225,10 +1225,10 @@ public:
             void finalize_state_and_post()
             {
                 std::vector<ShutdownAsyncAction *> extra;
-                pthread_mutex_lock(&q->lock_);
+                tt::ScopedLock lk2(q->lock_);
                 q->state_ = QState::ShutDown;
                 extra.swap(q->shutdown_actions_);
-                pthread_mutex_unlock(&q->lock_);
+                lk2.unlock();
                 for (auto *a : extra) actions.push_back(a);
                 if (is_dedicated && !quit_posted) { quit_posted = true; cm_post_quit(0); }
                 q->consume_shutdown_msg_ref();
@@ -1249,9 +1249,9 @@ public:
         };
 
         FinishState *fs = new (std::nothrow) FinishState{ this, {}, {}, {}, nullptr, 0, false, false, false };
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (state_ >= QState::ShuttingDown) {
-            pthread_mutex_unlock(&lock_);
+            lk2.unlock();
             delete fs;
             return;
         }
@@ -1269,9 +1269,9 @@ public:
                 if (n) { n->addref(); fs->completed.push_back(n); }
             }
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (!fs) {
-            pthread_mutex_lock(&g_dq_table_lock);
+            tt::ScopedLock lk3(g_dq_table_lock);
             for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
                 if (it->second == this) it = g_hwnd_queues.erase(it);
                 else ++it;
@@ -1280,16 +1280,16 @@ public:
                 if (it->second == this && it->first == tid_to_remove) it = g_tid_queues.erase(it);
                 else ++it;
             }
-            pthread_mutex_unlock(&g_dq_table_lock);
+            lk3.unlock();
             if (hwnd_to_destroy) {
                 if (tid_to_remove && cm_current_tid() == tid_to_remove) cm_destroy_window(hwnd_to_destroy);
                 else cm_post_message(hwnd_to_destroy, WM_DQ_DESTROY_, 0, 0);
             }
             std::vector<ShutdownAsyncAction *> actions;
-            pthread_mutex_lock(&lock_);
+            tt::ScopedLock lk4(lock_);
             state_ = QState::ShutDown;
             actions.swap(shutdown_actions_);
-            pthread_mutex_unlock(&lock_);
+            lk4.unlock();
             for (auto *a : actions) {
                 if (!a) continue;
                 a->mark_completed_status_only();
@@ -1352,12 +1352,12 @@ public:
     void consume_shutdown_msg_ref()
     {
         bool drop = false;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (shutdown_msg_ref_) {
             shutdown_msg_ref_ = false;
             drop = true;
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (drop) Release();
     }
 
@@ -1366,9 +1366,9 @@ public:
         if (out_action) *out_action = nullptr;
         ShutdownAsyncAction *act = nullptr;
 
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (state_ == QState::ShutDown) {
-            pthread_mutex_unlock(&lock_);
+            lk2.unlock();
             if (out_action) {
                 act = new (std::nothrow) ShutdownAsyncAction(true);
                 if (!act) return E_OUTOFMEMORY;
@@ -1378,14 +1378,14 @@ public:
         }
         if (out_action) {
             act = new (std::nothrow) ShutdownAsyncAction(false);
-            if (!act) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY; }
+            if (!act) { lk2.unlock(); return E_OUTOFMEMORY; }
             act->addref_internal();   /* queue holds one ref, caller gets the other */
             shutdown_actions_.push_back(act);
             *out_action = act;
         }
         if (state_ >= QState::ShutdownStarting) {
             /* Already executing shutdown on dispatcher thread: outer shutdown will complete `act` (H2). */
-            pthread_mutex_unlock(&lock_);
+            lk2.unlock();
             return S_OK;
         }
         bool first_request = (state_ == QState::Running);
@@ -1400,7 +1400,7 @@ public:
             AddRef();   /* released when WM_DQ_SHUTDOWN_ or WM_NCDESTROY_ runs */
             post_pinned = true;
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
 
         if (post_pinned) {
             if (!cm_post_message(h, WM_DQ_SHUTDOWN_, 0, 1)) {
@@ -1472,14 +1472,14 @@ public:
     {
         if (!result || !tt_mem_writable(result, sizeof(*result))) return E_POINTER;
         *result = nullptr;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         UINT_PTR tid = next_timer_id_++;
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         DispatcherQueueTimerImpl *t = new (std::nothrow) DispatcherQueueTimerImpl(this, tid);
         if (!t) return E_OUTOFMEMORY;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk3(lock_);
         timers_.push_back(t);
-        pthread_mutex_unlock(&lock_);
+        lk3.unlock();
         *result = t;
         return S_OK;
     }
@@ -1516,7 +1516,7 @@ public:
         { tt::AppCall app; callback->AddRef(); }
         HWND h = nullptr;
         bool ok = false;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (state_ <= QState::ShutdownStarting && msg_hwnd_) {
             if (priority >= DQPRIO_HIGH_) q_high_.push_back(callback);
             else if (priority <= DQPRIO_LOW_) q_low_.push_back(callback);
@@ -1524,7 +1524,7 @@ public:
             h = msg_hwnd_;
             ok = true;
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
 
         if (!ok) {
             tt::com_release_safe(callback);
@@ -1548,9 +1548,9 @@ public:
         if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
         tt::UnwindUndo node_u(node, HandlerNode::release_cb);
         node->apt = tt_winrt_delegate_apt(handler);
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (!tt::try_vec_grow(on_starting_, on_starting_.size() + 1)) {
-            pthread_mutex_unlock(&lock_);
+            lk2.unlock();
             node_u.end();
             node->release();
             return E_OUTOFMEMORY;
@@ -1558,7 +1558,7 @@ public:
         int64_t tok = next_tok_++;
         node->token = tok;
         on_starting_.push_back(node);
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         node_u.end();
         EventRegistrationToken out_tok = { tok };
         if (!tt_poke_copy(token, &out_tok, sizeof(out_tok))) {
@@ -1570,11 +1570,11 @@ public:
     HRESULT WINAPI remove_ShutdownStarting(EventRegistrationToken token) override
     {
         HandlerNode *removed = nullptr;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         for (auto it = on_starting_.begin(); it != on_starting_.end(); ++it) {
             if ((*it)->token == token.value) { removed = *it; on_starting_.erase(it); break; }
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (removed) removed->release();
         return S_OK;
     }
@@ -1590,9 +1590,9 @@ public:
         if (!node) { tt::com_release_safe(handler); return E_OUTOFMEMORY; }
         tt::UnwindUndo node_u(node, HandlerNode::release_cb);
         node->apt = tt_winrt_delegate_apt(handler);
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (!tt::try_vec_grow(on_completed_, on_completed_.size() + 1)) {
-            pthread_mutex_unlock(&lock_);
+            lk2.unlock();
             node_u.end();
             node->release();
             return E_OUTOFMEMORY;
@@ -1600,7 +1600,7 @@ public:
         int64_t tok = next_tok_++;
         node->token = tok;
         on_completed_.push_back(node);
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         node_u.end();
         EventRegistrationToken out_tok = { tok };
         if (!tt_poke_copy(token, &out_tok, sizeof(out_tok))) {
@@ -1612,11 +1612,11 @@ public:
     HRESULT WINAPI remove_ShutdownCompleted(EventRegistrationToken token) override
     {
         HandlerNode *removed = nullptr;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         for (auto it = on_completed_.begin(); it != on_completed_.end(); ++it) {
             if ((*it)->token == token.value) { removed = *it; on_completed_.erase(it); break; }
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (removed) removed->release();
         return S_OK;
     }
@@ -1657,26 +1657,26 @@ HRESULT WINAPI DispatcherQueueTimerImpl::Start()
 {
     UINT ms = interval_ms();
     if (!queue_ || !queue_->control_timer(timer_id_, ms, true)) return S_OK;
-    pthread_mutex_lock(&lock_);
+    tt::ScopedLock lk2(lock_);
     running_ = true;
-    pthread_mutex_unlock(&lock_);
+    lk2.unlock();
     return S_OK;
 }
 
 HRESULT WINAPI DispatcherQueueTimerImpl::Stop()
 {
-    pthread_mutex_lock(&lock_);
+    tt::ScopedLock lk2(lock_);
     running_ = false;
-    pthread_mutex_unlock(&lock_);
+    lk2.unlock();
     if (queue_) queue_->control_timer(timer_id_, 0, false);
     return S_OK;
 }
 
 void DispatcherQueueTimerImpl::stop_on_shutdown()
 {
-    pthread_mutex_lock(&lock_);
+    tt::ScopedLock lk2(lock_);
     running_ = false;
-    pthread_mutex_unlock(&lock_);
+    lk2.unlock();
 }
 
 void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
@@ -1692,9 +1692,9 @@ void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
         delete v;
     });
     bool one_shot = false;
-    pthread_mutex_lock(&lock_);
+    tt::ScopedLock lk2(lock_);
     if (!running_) {
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         return;
     }
     if (!repeating_) {
@@ -1704,7 +1704,7 @@ void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
     for (auto *n : ticks_) {
         if (n) { n->addref(); handlers->push_back(n); }
     }
-    pthread_mutex_unlock(&lock_);
+    lk2.unlock();
 
     if (one_shot && queue_) {
         HWND h = queue_->msg_hwnd();
@@ -1793,11 +1793,11 @@ LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (msg == WM_DQ_WAKE_ || msg == WM_DQ_SHUTDOWN_ || msg == WM_DQ_TIMER_CTL_ || msg == WM_TIMER_) {
         DispatcherQueueImpl *q = nullptr;
-        pthread_mutex_lock(&g_dq_table_lock);
+        tt::ScopedLock lk2(g_dq_table_lock);
         for (const auto &p : g_hwnd_queues) {
             if (p.first == hwnd) { if (p.second->try_addref()) q = p.second; break; }
         }
-        pthread_mutex_unlock(&g_dq_table_lock);
+        lk2.unlock();
         if (q) {
             tt::CallRefs refs;
             refs.hold(q);
@@ -1823,7 +1823,7 @@ LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     if (msg == WM_NCDESTROY_) {
         DispatcherQueueImpl *q_nc = nullptr;
-        pthread_mutex_lock(&g_dq_table_lock);
+        tt::ScopedLock lk2(g_dq_table_lock);
         for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end(); ++it) {
             if (it->first == hwnd) {
                 if (it->second->try_addref()) q_nc = it->second;
@@ -1831,7 +1831,7 @@ LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 break;
             }
         }
-        pthread_mutex_unlock(&g_dq_table_lock);
+        lk2.unlock();
         if (q_nc) {
             q_nc->consume_shutdown_msg_ref();
             q_nc->consume_defer_finish_msg_ref();
@@ -2067,14 +2067,14 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
 
     if (options.threadType == DQTYPE_CURRENT_) {
         DWORD tid = cm_current_tid();
-        pthread_mutex_lock(&g_dq_table_lock);
+        tt::ScopedLock lk2(g_dq_table_lock);
         for (const auto &p : g_tid_queues) {
             if (p.first == tid) {
-                pthread_mutex_unlock(&g_dq_table_lock);
+                lk2.unlock();
                 return RPC_E_WRONG_THREAD_CM_;
             }
         }
-        pthread_mutex_unlock(&g_dq_table_lock);
+        lk2.unlock();
 
         HWND hwnd = create_dq_message_window();
         if (!hwnd) return E_FAIL;
@@ -2229,11 +2229,11 @@ HRESULT WINAPI DqStaticsTearOff::GetForCurrentThread(IDispatcherQueue_CM **resul
     *result = nullptr;
     DWORD tid = cm_current_tid();
     DispatcherQueueImpl *q = nullptr;
-    pthread_mutex_lock(&g_dq_table_lock);
+    tt::ScopedLock lk2(g_dq_table_lock);
     for (const auto &p : g_tid_queues) {
         if (p.first == tid) { if (p.second->try_addref()) q = p.second; break; }
     }
-    pthread_mutex_unlock(&g_dq_table_lock);
+    lk2.unlock();
     *result = q;
     return S_OK;
 }
@@ -2436,11 +2436,11 @@ static WINAPI HRESULT tt_GetDispatcherQueueForCurrentThread(IDispatcherQueue_CM 
     *result = nullptr;
     DWORD tid = cm_current_tid();
     DispatcherQueueImpl *q = nullptr;
-    pthread_mutex_lock(&g_dq_table_lock);
+    tt::ScopedLock lk2(g_dq_table_lock);
     for (const auto &p : g_tid_queues) {
         if (p.first == tid) { if (p.second->try_addref()) q = p.second; break; }
     }
-    pthread_mutex_unlock(&g_dq_table_lock);
+    lk2.unlock();
     *result = q;
     return S_OK;
 }
@@ -2467,14 +2467,14 @@ public:
     {
         if (queue_) queue_->AddRef();
         if (ctrl_) ctrl_->AddRef();
-        pthread_mutex_lock(&g_coreui_lock);
+        tt::ScopedLock lk2(g_coreui_lock);
         g_coreui_sessions.insert(this);
         if (tid_) { g_tid_coreui.push_back({ tid_, this }); registered_ = true; }
-        pthread_mutex_unlock(&g_coreui_lock);
+        lk2.unlock();
     }
     ~CoreUISessionImpl()
     {
-        pthread_mutex_lock(&g_coreui_lock);
+        tt::ScopedLock lk2(g_coreui_lock);
         g_coreui_sessions.erase(this);
         if (registered_) {
             for (auto it = g_tid_coreui.begin(); it != g_tid_coreui.end();) {
@@ -2482,7 +2482,7 @@ public:
                 else ++it;
             }
         }
-        pthread_mutex_unlock(&g_coreui_lock);
+        lk2.unlock();
         if (ctrl_ && (flags_ & 1u)) {
             IAsyncAction_CM *act = nullptr;
             if (ctrl_->ShutdownQueueAsync(&act) == S_OK && act) act->Release();
@@ -2503,11 +2503,11 @@ public:
     {
         if (!queue_) return;
         HWND hw = nullptr;
-        pthread_mutex_lock(&g_dq_table_lock);
+        tt::ScopedLock lk2(g_dq_table_lock);
         for (const auto &p : g_hwnd_queues) {
             if (p.second == queue_) { hw = p.first; break; }
         }
-        pthread_mutex_unlock(&g_dq_table_lock);
+        lk2.unlock();
         if (hw) cm_post_message(hw, WM_DQ_WAKE_, 0, 0);
     }
     DWORD flags() const { return flags_; }
@@ -2550,15 +2550,15 @@ public:
         : session_(s), priority_(prio), conversation_(conv)
     {
         if (session_) session_->AddRef();
-        pthread_mutex_lock(&g_coreui_lock);
+        tt::ScopedLock lk2(g_coreui_lock);
         g_coreui_endpoints.insert(this);
-        pthread_mutex_unlock(&g_coreui_lock);
+        lk2.unlock();
     }
     ~CoreUIEndpointImpl()
     {
-        pthread_mutex_lock(&g_coreui_lock);
+        tt::ScopedLock lk2(g_coreui_lock);
         g_coreui_endpoints.erase(this);
-        pthread_mutex_unlock(&g_coreui_lock);
+        lk2.unlock();
         pthread_mutex_destroy(&lock_);
         if (session_) session_->Release();
     }
@@ -2580,9 +2580,9 @@ public:
             msg.resize(size);
             if (!tt_peek_copy(msg.data(), data, size)) return E_POINTER;
         }
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         msgs_.push_back(std::move(msg));
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (session_) session_->wake_dispatcher();
         return S_OK;
     }
@@ -2592,11 +2592,11 @@ public:
         if (buf_sz && (!buf || !tt_mem_writable(buf, buf_sz))) return E_POINTER;
         std::vector<BYTE> msg;
         bool have = false;
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock lk2(lock_);
         if (!msgs_.empty()) {
             if (msgs_.front().size() > buf_sz) {
                 DWORD need = (DWORD)msgs_.front().size();
-                pthread_mutex_unlock(&lock_);
+                lk2.unlock();
                 if (bytes_out) tt_poke_copy(bytes_out, &need, sizeof need);
                 return (HRESULT)0x8007007Au; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
             }
@@ -2604,7 +2604,7 @@ public:
             msgs_.pop_front();
             have = true;
         }
-        pthread_mutex_unlock(&lock_);
+        lk2.unlock();
         if (!have) {
             DWORD z = 0;
             if (bytes_out && !tt_poke_copy(bytes_out, &z, sizeof z)) return E_POINTER;
@@ -2642,12 +2642,12 @@ CoreUISessionImpl *coreui_ref_session(void *p)
 {
     if (!p) return nullptr;
     CoreUISessionImpl *s = nullptr;
-    pthread_mutex_lock(&g_coreui_lock);
+    tt::ScopedLock lk2(g_coreui_lock);
     if (g_coreui_sessions.count(p)) {
         auto *cand = static_cast<CoreUISessionImpl *>(p);
         if (cand->try_addref()) s = cand;
     }
-    pthread_mutex_unlock(&g_coreui_lock);
+    lk2.unlock();
     return s;
 }
 
@@ -2655,12 +2655,12 @@ CoreUIEndpointImpl *coreui_ref_endpoint(void *p)
 {
     if (!p) return nullptr;
     CoreUIEndpointImpl *e = nullptr;
-    pthread_mutex_lock(&g_coreui_lock);
+    tt::ScopedLock lk2(g_coreui_lock);
     if (g_coreui_endpoints.count(p)) {
         auto *cand = static_cast<CoreUIEndpointImpl *>(p);
         if (cand->try_addref()) e = cand;
     }
-    pthread_mutex_unlock(&g_coreui_lock);
+    lk2.unlock();
     return e;
 }
 
@@ -2681,11 +2681,11 @@ HRESULT coreui_create_impl(DWORD flags, void **out)
             q = static_cast<DispatcherQueueImpl *>(iq);
         }
     } else {
-        pthread_mutex_lock(&g_dq_table_lock);
+        tt::ScopedLock lk2(g_dq_table_lock);
         for (const auto &p : g_tid_queues) {
             if (p.first == tid && p.second->try_addref()) { q = p.second; break; }
         }
-        pthread_mutex_unlock(&g_dq_table_lock);
+        lk2.unlock();
         if (!q) {
             DispatcherQueueOptions_ opts = { sizeof(opts), DQTYPE_CURRENT_, DQTAT_NONE_ };
             HRESULT hr = create_dq_controller_impl(opts, &ctrl);
@@ -2888,11 +2888,11 @@ static WINAPI HRESULT tt_CoreUIOpenExisting(void **out)
     *out = nullptr;
     DWORD tid = cm_current_tid();
     CoreUISessionImpl *s = nullptr;
-    pthread_mutex_lock(&g_coreui_lock);
+    tt::ScopedLock lk2(g_coreui_lock);
     for (auto it = g_tid_coreui.rbegin(); it != g_tid_coreui.rend(); ++it) {
         if (it->first == tid && it->second->try_addref()) { s = it->second; break; }
     }
-    pthread_mutex_unlock(&g_coreui_lock);
+    lk2.unlock();
     if (!s) return coreui_create_impl(0, out);
     *out = static_cast<IUnknown *>(s);
     return S_OK;
@@ -2920,9 +2920,9 @@ static WINAPI HRESULT tt_MsgBlobCreateShared(const void *data, DWORD size, void 
     auto *b = new (std::nothrow) MsgSharedBuf(buf.get(), size);
     if (!b) return E_OUTOFMEMORY;
     buf.release();
-    pthread_mutex_lock(&g_msg_lock);
+    tt::ScopedLock lk2(g_msg_lock);
     g_msg_bufs.push_back(b);
-    pthread_mutex_unlock(&g_msg_lock);
+    lk2.unlock();
     *out = b;
     return S_OK;
 }
@@ -2941,12 +2941,12 @@ static WINAPI HRESULT tt_MsgBufferShare(void *msg, void **out)
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!msg) return E_INVALIDARG;
-    pthread_mutex_lock(&g_msg_lock);
+    tt::ScopedLock lk2(g_msg_lock);
     bool found = false;
     for (auto *b : g_msg_bufs) {
         if ((void *)b == msg) { b->refs.fetch_add(1, std::memory_order_relaxed); found = true; break; }
     }
-    pthread_mutex_unlock(&g_msg_lock);
+    lk2.unlock();
     if (!found) return E_INVALIDARG;
     *out = msg;
     return S_OK;
@@ -2956,7 +2956,7 @@ static WINAPI HRESULT tt_MsgRelease(void *msg)
 {
     if (!msg) return S_OK;
     MsgSharedBuf *del = nullptr;
-    pthread_mutex_lock(&g_msg_lock);
+    tt::ScopedLock lk2(g_msg_lock);
     for (auto it = g_msg_bufs.begin(); it != g_msg_bufs.end(); ++it) {
         if ((void *)(*it) == msg) {
             if ((*it)->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -2966,7 +2966,7 @@ static WINAPI HRESULT tt_MsgRelease(void *msg)
             break;
         }
     }
-    pthread_mutex_unlock(&g_msg_lock);
+    lk2.unlock();
     delete del;
     return S_OK;
 }
@@ -2987,9 +2987,9 @@ static WINAPI HRESULT tt_MsgStringCreateShared(const WCHAR *str, DWORD cch, void
     auto *b = new (std::nothrow) MsgSharedBuf(buf.get(), total);
     if (!b) return E_OUTOFMEMORY;
     buf.release();
-    pthread_mutex_lock(&g_msg_lock);
+    tt::ScopedLock lk2(g_msg_lock);
     g_msg_bufs.push_back(b);
-    pthread_mutex_unlock(&g_msg_lock);
+    lk2.unlock();
     *out = b;
     return S_OK;
 }
@@ -3111,11 +3111,11 @@ static WINAPI ULONG tt_RegisterAppStateChangeNotification(void *routine, void *c
     if (!registration || !tt_mem_writable(registration, sizeof(*registration))) return 87 /* ERROR_INVALID_PARAMETER */;
     *registration = nullptr;
     if (!routine) return 87 /* ERROR_INVALID_PARAMETER */;
-    pthread_mutex_lock(&g_appstate_lock);
+    tt::ScopedLock lk2(g_appstate_lock);
     uintptr_t h = g_appstate_next++;
     if (g_appstate_next == 0) g_appstate_next = 0x41530001u;
     g_appstate_regs.push_back({ (void *)h, routine, context });
-    pthread_mutex_unlock(&g_appstate_lock);
+    lk2.unlock();
     *registration = (void *)h;
     return 0 /* ERROR_SUCCESS */;
 }
@@ -3123,14 +3123,14 @@ static WINAPI ULONG tt_RegisterAppStateChangeNotification(void *routine, void *c
 static WINAPI void tt_UnregisterAppStateChangeNotification(void *registration)
 {
     if (!registration) return;
-    pthread_mutex_lock(&g_appstate_lock);
+    tt::ScopedLock lk2(g_appstate_lock);
     for (auto it = g_appstate_regs.begin(); it != g_appstate_regs.end(); ++it) {
         if (it->handle == registration) {
             g_appstate_regs.erase(it);
             break;
         }
     }
-    pthread_mutex_unlock(&g_appstate_lock);
+    lk2.unlock();
 }
 
 static WINAPI ULONG tt_RegisterAppConstrainedChangeNotification(void *routine, void *context, void **registration)
@@ -3138,11 +3138,11 @@ static WINAPI ULONG tt_RegisterAppConstrainedChangeNotification(void *routine, v
     if (!registration || !tt_mem_writable(registration, sizeof(*registration))) return 87 /* ERROR_INVALID_PARAMETER */;
     *registration = nullptr;
     if (!routine) return 87 /* ERROR_INVALID_PARAMETER */;
-    pthread_mutex_lock(&g_appconstrain_lock);
+    tt::ScopedLock lk2(g_appconstrain_lock);
     uintptr_t h = g_appconstrain_next++;
     if (g_appconstrain_next == 0) g_appconstrain_next = 0x41430001u;
     g_appconstrain_regs.push_back({ (void *)h, routine, context });
-    pthread_mutex_unlock(&g_appconstrain_lock);
+    lk2.unlock();
     *registration = (void *)h;
     return 0 /* ERROR_SUCCESS */;
 }
@@ -3150,14 +3150,14 @@ static WINAPI ULONG tt_RegisterAppConstrainedChangeNotification(void *routine, v
 static WINAPI void tt_UnregisterAppConstrainedChangeNotification(void *registration)
 {
     if (!registration) return;
-    pthread_mutex_lock(&g_appconstrain_lock);
+    tt::ScopedLock lk2(g_appconstrain_lock);
     for (auto it = g_appconstrain_regs.begin(); it != g_appconstrain_regs.end(); ++it) {
         if (it->handle == registration) {
             g_appconstrain_regs.erase(it);
             break;
         }
     }
-    pthread_mutex_unlock(&g_appconstrain_lock);
+    lk2.unlock();
 }
 
 /* ---- twinapi.appcore.dll Bi* & Psm* complete surface (120 exports -> 124/124) ---- */
@@ -3224,9 +3224,9 @@ static NTSTATUS bi_signal(const GUID *id, const void *data, DWORD len)
     if (!bi_guid_ok(id) || !bi_data_ok(data, len)) return BI_INVALID_PARAMETER;
     GUID g;
     memcpy(&g, id, sizeof(g));
-    pthread_mutex_lock(&g_bi_psm_lock);
+    tt::ScopedLock lk2(g_bi_psm_lock);
     bool known = bi_event_known_locked(g);
-    pthread_mutex_unlock(&g_bi_psm_lock);
+    lk2.unlock();
     return known ? 0 : BI_NOT_FOUND;   /* no work item subscribes in Titania: the signal reaches nobody */
 }
 
@@ -3242,11 +3242,11 @@ static WINAPI void tt_BiPlmFreeMemory(void *p)
 {
     if (!p) return;
     bool owned = false;
-    pthread_mutex_lock(&g_bi_psm_lock);
+    tt::ScopedLock lk2(g_bi_psm_lock);
     for (auto it = g_bi_allocs.begin(); it != g_bi_allocs.end(); ++it) {
         if (*it == p) { g_bi_allocs.erase(it); owned = true; break; }
     }
-    pthread_mutex_unlock(&g_bi_psm_lock);
+    lk2.unlock();
     if (owned) tt_heap_free(p);
 }
 static WINAPI void tt_BiPtFreeMemory(void *p) { tt_BiPlmFreeMemory(p); }
@@ -3367,10 +3367,10 @@ static WINAPI NTSTATUS tt_BiPtCreateEvent(const GUID *trigger_id, DWORD flags, G
     if (!trigger_id || !out_id) return (NTSTATUS)0xC0030009u /* RPC_NT_NULL_REF_POINTER */;
     if (!tt_mem_readable(trigger_id, sizeof(*trigger_id)) || !tt_mem_writable(out_id, sizeof(*out_id)))
         return (NTSTATUS)0xC000000D;
-    pthread_mutex_lock(&g_bi_psm_lock);
+    tt::ScopedLock lk2(g_bi_psm_lock);
     uintptr_t n = g_bi_next_evt++;
     g_bi_evts.push_back(n);
-    pthread_mutex_unlock(&g_bi_psm_lock);
+    lk2.unlock();
     memset(out_id, 0, sizeof(*out_id));
     out_id->d1 = (DWORD)n;
     out_id->d2 = 0x4249;
@@ -3392,11 +3392,11 @@ static WINAPI NTSTATUS tt_BiPtDeleteEvent(const GUID *id)
     GUID g;
     memcpy(&g, id, sizeof(g));
     NTSTATUS st = BI_NOT_FOUND;
-    pthread_mutex_lock(&g_bi_psm_lock);
+    tt::ScopedLock lk2(g_bi_psm_lock);
     for (auto it = g_bi_evts.begin(); g.d2 == 0x4249 && it != g_bi_evts.end(); ++it) {
         if ((DWORD)(*it) == g.d1) { g_bi_evts.erase(it); st = 0; break; }
     }
-    pthread_mutex_unlock(&g_bi_psm_lock);
+    lk2.unlock();
     return st;
 }
 static WINAPI NTSTATUS tt_BiPtActivateDeferredWorkItem(const GUID *id) { return bi_work_item(id); }
@@ -3520,29 +3520,29 @@ static WINAPI NTSTATUS tt_PsmTimerInitialize(void **timer)
     if (!timer || !tt_mem_writable(timer, sizeof(*timer))) return (NTSTATUS)0xC000000D;
     *timer = nullptr;
     uintptr_t h = (uintptr_t)timer;
-    pthread_mutex_lock(&g_bi_psm_lock);
+    tt::ScopedLock lk2(g_bi_psm_lock);
     bool found = false;
     for (auto &p : g_psm_timers) {
         if (p.first == h) { p.second = PsmTimerRec{}; found = true; break; }
     }
     if (!found) g_psm_timers.push_back({ h, PsmTimerRec{} });
-    pthread_mutex_unlock(&g_bi_psm_lock);
+    lk2.unlock();
     return 0;
 }
 static WINAPI NTSTATUS tt_PsmTimerStart(void *timer, uint64_t limit_100ns)
 {
     if (!timer) return (NTSTATUS)0xC000000D;
-    pthread_mutex_lock(&g_bi_psm_lock);
+    tt::ScopedLock lk2(g_bi_psm_lock);
     for (auto &p : g_psm_timers) {
         if (p.first == (uintptr_t)timer) {
             p.second.start_ns = cm_mono_ns();
             p.second.limit_ns = (limit_100ns > UINT64_MAX / 100ull) ? UINT64_MAX : (limit_100ns * 100ull);
             p.second.running = true;
-            pthread_mutex_unlock(&g_bi_psm_lock);
+            lk2.unlock();
             return 0;
         }
     }
-    pthread_mutex_unlock(&g_bi_psm_lock);
+    lk2.unlock();
     return (NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */;
 }
 static WINAPI NTSTATUS tt_PsmTimerElapsedResourceTimeGet(void *timer, uint64_t *elapsed_100ns)
@@ -3597,11 +3597,11 @@ static WINAPI NTSTATUS tt_PsmTimerRemainingResourceTimeGet(void *timer, uint64_t
 static WINAPI NTSTATUS tt_PsmTimerCleanup(void *timer)
 {
     if (!timer) return 0;
-    pthread_mutex_lock(&g_bi_psm_lock);
+    tt::ScopedLock lk2(g_bi_psm_lock);
     for (auto it = g_psm_timers.begin(); it != g_psm_timers.end(); ++it) {
         if (it->first == (uintptr_t)timer) { g_psm_timers.erase(it); break; }
     }
-    pthread_mutex_unlock(&g_bi_psm_lock);
+    lk2.unlock();
     return 0;
 }
 

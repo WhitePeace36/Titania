@@ -5076,8 +5076,16 @@ static WINAPI void *tt_ImageList_Merge(void *h1, int i1, void *h2, int i2, int d
     int64_t x1 = std::max<int64_t>(p1->cx, (int64_t)dx + p2->cx);
     int64_t y1 = std::max<int64_t>(p1->cy, (int64_t)dy + p2->cy);
     int64_t w64 = x1 - x0, h64 = y1 - y0;
-    if (w64 <= 0 || h64 <= 0 || w64 > 4096 || h64 > 4096) return NULL;
+    if (w64 <= 0 || h64 <= 0 || w64 > 32768 || h64 > 32768) return NULL;
     int w = (int)w64, h = (int)h64;
+    size_t px_bytes = 0, mask_bytes = 0;
+    size_t mask_stride = (((size_t)w + 15u) / 16u) * 2u;
+    if (!tt::checked_mul((size_t)w, (size_t)h, &px_bytes) ||
+        !tt::checked_mul(px_bytes, (size_t)4, &px_bytes) ||
+        !tt::can_alloc_hw(px_bytes) ||
+        !tt::checked_mul(mask_stride, (size_t)h, &mask_bytes) ||
+        !tt::can_alloc_hw(mask_bytes))
+        return NULL;
 
     typedef HDC (WINAPI *ccdc_t)(HDC);
     typedef HANDLE (WINAPI *cb_t)(int, int, UINT, UINT, const void *);
@@ -5105,7 +5113,9 @@ static WINAPI void *tt_ImageList_Merge(void *h1, int i1, void *h2, int i2, int d
 
     UINT c1 = p1->flags & 0xFEu, c2 = p2->flags & 0xFEu;
     UINT merged_col = (c1 == 0x10u && c2 == 0xFEu) ? 0x10u : std::max(c1, c2);
-    std::vector<uint8_t> ones((size_t)((w + 15) / 16) * 2u * (size_t)h, 0xFFu);
+    std::vector<uint8_t> ones;
+    if (!tt::try_vec_grow(ones, mask_bytes)) { pDo(bmp); return NULL; }
+    ones.assign(mask_bytes, 0xFFu);
     HANDLE mask = pCb(w, h, 1, 1, ones.data());
     void *res = tt_ImageList_Create(w, h, merged_col | ILC_MASK, 1, 1);
     if (res) tt_ImageList_Add(res, bmp, mask);

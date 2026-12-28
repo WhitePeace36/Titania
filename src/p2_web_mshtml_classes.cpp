@@ -1044,9 +1044,9 @@ struct MonProtSink final : IInternetProtocolSink_m {
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             std::u16string hdrs = o_->extra_headers_;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (!hdrs.empty()) {
                 size_t bytes = (hdrs.size() + 1) * sizeof(char16_t);
                 auto *buf = static_cast<WCHAR *>(tt_CoTaskMemAlloc(bytes));
@@ -1058,10 +1058,10 @@ struct MonProtSink final : IInternetProtocolSink_m {
         }
         HRESULT WINAPI OnResponse(DWORD dwResponseCode, const WCHAR *, const WCHAR *, WCHAR **pp) override
         {
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             o_->http_status_ = dwResponseCode;
             std::u16string hdrs = o_->extra_headers_;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (pp) {
                 if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
                 *pp = nullptr;
@@ -1089,21 +1089,21 @@ struct MonProtSink final : IInternetProtocolSink_m {
         if (!p || !probe_com_obj(p, 14)) return;
         { tt::AppCall app; p->AddRef(); }
         IInternetProtocolEx_m *drop = nullptr;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         if (!detaching_ && !proto_) proto_ = p;
         else drop = p;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (drop && probe_com_obj(drop, 3)) { tt::AppCall app; drop->Release(); }
     }
     void detach_proto()
     {
         IInternetProtocolEx_m *old = nullptr;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         detaching_ = true;
         readers_.wait_out(&cv_, &mu_);
         old = proto_;
         proto_ = nullptr;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (old && probe_com_obj(old, 3)) { tt::AppCall app; old->Release(); }
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -1120,12 +1120,12 @@ struct MonProtSink final : IInternetProtocolSink_m {
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
     HRESULT WINAPI Switch(PROTOCOLDATA_m *pd) override
     {
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         if (pd && tt_mem_readable(pd, sizeof(PROTOCOLDATA_m))) switch_pd_ = *pd;
         else switch_pd_ = {};
         has_switch_ = true;
         pthread_cond_signal(&cv_);
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI ReportProgress(ULONG, const WCHAR *) override { return S_OK; }
@@ -1148,7 +1148,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
             if (s->readers_.idle() && s->detaching_) pthread_cond_broadcast(&s->cv_);
         }, /*at_end=*/true);
         IInternetProtocolEx_m *p = nullptr;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         if (proto_ && !detaching_) {
             p = proto_;
             AddRef();
@@ -1156,7 +1156,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
             rel_u.held(this);
             rd_u.held(rg);
         }
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (!p) { delete rg; return S_OK; }
         bool oom = false;
         if (probe_com_obj(p, 14)) {
@@ -1173,9 +1173,9 @@ struct MonProtSink final : IInternetProtocolSink_m {
                     ULONG got = sc->got;
                     if (got > sizeof(sc->buf)) got = sizeof(sc->buf);
                     if (got > 0) {
-                        pthread_mutex_lock(&mu_);
+                        tt::ScopedLock lk3(mu_);
                         if (!body_.append(sc->buf, got)) oom = true;
-                        pthread_mutex_unlock(&mu_);
+                        lk3.unlock();
                         if (oom) break;
                     }
                     if (rhr != S_OK || got == 0) break;
@@ -1184,11 +1184,11 @@ struct MonProtSink final : IInternetProtocolSink_m {
                 tt_heap_free(sc);
             }
         }
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk3(mu_);
         readers_.leave(rg->tid);
         if (readers_.idle() && detaching_) pthread_cond_broadcast(&cv_);
         rd_u.end();
-        pthread_mutex_unlock(&mu_);
+        lk3.unlock();
         delete rg;
         rel_u.end();
         Release();
@@ -1196,10 +1196,10 @@ struct MonProtSink final : IInternetProtocolSink_m {
     }
     HRESULT WINAPI ReportResult(HRESULT, DWORD, const WCHAR *) override
     {
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         done_ = true;
         pthread_cond_signal(&cv_);
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         return S_OK;
     }
 };
@@ -1940,9 +1940,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
 
     bool is_uninitialized()
     {
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         bool uninit = (!url_loaded_ && ready_state_ == u"uninitialized" && !is_fragment_ && !is_detached_);
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         return uninit;
     }
 
@@ -2002,12 +2002,12 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             std::u16string s;
             if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
-            pthread_mutex_lock(&o_->mu_); o_->dir_ = std::move(s); pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); o_->dir_ = std::move(s); lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI get_dir(BSTR *p) override
         {
-            pthread_mutex_lock(&o_->mu_); std::u16string s = o_->dir_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); std::u16string s = o_->dir_; lk2.unlock();
             return tt_mshtml::mshtml_alloc_bstr_opt(s, !s.empty(), p);
         }
         HRESULT WINAPI put_oncontextmenu(VARIANT) override { return S_OK; }
@@ -2030,13 +2030,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI put_enableDownload(VARIANT_BOOL v) override
         {
-            pthread_mutex_lock(&o_->mu_); o_->enable_download_ = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); o_->enable_download_ = (v != VARIANT_FALSE); lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI get_enableDownload(VARIANT_BOOL *p) override
         {
             if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-            pthread_mutex_lock(&o_->mu_); bool b = o_->enable_download_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); bool b = o_->enable_download_; lk2.unlock();
             *p = b ? VARIANT_TRUE : VARIANT_FALSE;
             return S_OK;
         }
@@ -2044,12 +2044,12 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             std::u16string s;
             if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
-            pthread_mutex_lock(&o_->mu_); o_->base_url_ = std::move(s); pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); o_->base_url_ = std::move(s); lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI get_baseUrl(BSTR *p) override
         {
-            pthread_mutex_lock(&o_->mu_); std::u16string s = o_->base_url_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); std::u16string s = o_->base_url_; lk2.unlock();
             return alloc_bstr_out(s, p);
         }
         HRESULT WINAPI get_childNodes(IDispatch **p) override
@@ -2058,13 +2058,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI put_inheritStyleSheets(VARIANT_BOOL v) override
         {
-            pthread_mutex_lock(&o_->mu_); o_->inherit_stylesheets_ = (v != VARIANT_FALSE); pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); o_->inherit_stylesheets_ = (v != VARIANT_FALSE); lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI get_inheritStyleSheets(VARIANT_BOOL *p) override
         {
             if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-            pthread_mutex_lock(&o_->mu_); bool b = o_->inherit_stylesheets_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); bool b = o_->inherit_stylesheets_; lk2.unlock();
             *p = b ? VARIANT_TRUE : VARIANT_FALSE;
             return S_OK;
         }
@@ -2104,7 +2104,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI IsDirty() override
         {
-            pthread_mutex_lock(&o_->mu_); bool d = o_->dirty_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); bool d = o_->dirty_; lk2.unlock();
             return d ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Load(IStream_m *pStm) override
@@ -2137,10 +2137,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             refs.undo(raw);
             o_->ensure_about_blank_moniker();
             o_->ingest_html(html, false);
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             o_->url_loaded_ = true;
             o_->ready_state_ = u"loading";
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             o_->fire_readystatechange();
             if (o_->doc_ext_) o_->doc_ext_->post_set_title();
             tt_mshtml::tt_mshtml_post_doc_ready(o_->doc_token_);
@@ -2163,7 +2163,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             HRESULT hr;
             { tt::AppCall app; hr = pStm->Write(gbuf, (ULONG)utf8_sz, &written); }
             if (ok_hr(hr) && fClearDirty) {
-                pthread_mutex_lock(&o_->mu_); o_->dirty_ = false; pthread_mutex_unlock(&o_->mu_);
+                tt::ScopedLock lk2(o_->mu_); o_->dirty_ = false; lk2.unlock();
             }
             return hr;
         }
@@ -2175,14 +2175,14 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI InitNew() override
         {
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             o_->url_ = u"about:blank";
             o_->url_loaded_ = true;
             o_->title_.clear();
             o_->body_html_.clear();
             o_->ready_state_ = u"loading";
             o_->dirty_ = false;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             tt_mshtml::tt_mshtml_dom_reset(o_->dom_tree_, true);
             o_->ensure_about_blank_moniker();
             if (o_->doc_ext_) o_->doc_ext_->post_set_title();
@@ -2205,7 +2205,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI IsDirty() override
         {
-            pthread_mutex_lock(&o_->mu_); bool d = o_->dirty_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); bool d = o_->dirty_; lk2.unlock();
             return d ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Load(BOOL, ttcom::IMoniker *pimkName, ttcom::IBindCtx *pibc, DWORD) override
@@ -2214,9 +2214,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (pibc && !probe_com_obj(pibc, 11)) return E_INVALIDARG;
             UnwindHostPinM pin(&o_->host_bridge_);
             if (pibc) {
-                pthread_mutex_lock(&o_->mu_);
+                tt::ScopedLock lk2(o_->mu_);
                 bool need_cs = !o_->client_site_;
-                pthread_mutex_unlock(&o_->mu_);
+                lk2.unlock();
                 if (need_cs) {
                     static WCHAR kCsParam[] = { '{','d','4','d','b','6','8','5','0','-','5','3','8','5','-','1','1','d','0','-','8','9','e','9','-','0','0','a','0','c','9','0','a','9','0','a','c','}',0 };
                     tt::CallRefs g_refs;
@@ -2227,9 +2227,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         { tt::AppCall app; gop_hr = pibc->GetObjectParam(gparam, &cs_unk); }
                         if (ok_hr(gop_hr) && cs_unk && probe_com_obj(cs_unk)) {
                             auto cs_ref = make_com_ref(cs_unk, false);
-                            pthread_mutex_lock(&o_->mu_);
+                            tt::ScopedLock lk3(o_->mu_);
                             if (!o_->client_site_) o_->client_site_ = std::move(cs_ref);
-                            pthread_mutex_unlock(&o_->mu_);
+                            lk3.unlock();
                         }
                     }
                 }
@@ -2314,21 +2314,20 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                                     HRESULT shr = E_FAIL;
                                     { tt::AppCall app; shr = pex->StartEx(uri, sink, &sink->bi_, 0, 0); }
                                     if (shr == (HRESULT)0x8000000Au /* E_PENDING */) {
-                                        struct timespec dl{};
-                                        clock_gettime(CLOCK_MONOTONIC, &dl);
-                                        dl.tv_sec += 2;
+                                        struct timespec now_ts{};
+                                        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+                                        int64_t dl_ns = (int64_t)now_ts.tv_sec * 1000000000LL + now_ts.tv_nsec + 2000000000LL;
                                         for (int spins = 0; spins < 8; spins++) {
                                             bool do_sw = false, is_done = false;
                                             PROTOCOLDATA_m pd{};
-                                            pthread_mutex_lock(&sink->mu_);
-                                            while (!sink->has_switch_ && !sink->done_) {
-                                                int wr = pthread_cond_clockwait(&sink->cv_, &sink->mu_, CLOCK_MONOTONIC, &dl);
-                                                if (wr == EINTR) continue;
-                                                if (wr != 0) break;
+                                            {
+                                                tt::ScopedLock lk(sink->mu_);
+                                                while (!sink->has_switch_ && !sink->done_ && !tt_process_only_exiter()) {
+                                                    if (!tt_cond_wait_look(&sink->cv_, &sink->mu_, dl_ns)) break;
+                                                }
+                                                if (sink->has_switch_) { do_sw = true; pd = sink->switch_pd_; sink->has_switch_ = false; }
+                                                is_done = sink->done_;
                                             }
-                                            if (sink->has_switch_) { do_sw = true; pd = sink->switch_pd_; sink->has_switch_ = false; }
-                                            is_done = sink->done_;
-                                            pthread_mutex_unlock(&sink->mu_);
                                             if (do_sw) {
                                                 tt::AppCall app;
                                                 pex->Continue(&pd);
@@ -2338,13 +2337,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                                     }
                                     { tt::AppCall app; pex->Terminate(0); }
                                     sink->detach_proto();
-                                    pthread_mutex_lock(&sink->mu_);
+                                    tt::ScopedLock lk2(sink->mu_);
                                     if (sink->body_.size()) {
                                         rendered_utf8.assign(sink->body_.data(), sink->body_.size());
                                         sink->body_ = tt::TryBuf{};
                                         loaded_xmlview = true;
                                     }
-                                    pthread_mutex_unlock(&sink->mu_);
+                                    lk2.unlock();
                                     sink_u.end();
                                     sink->Release();
                                 }
@@ -2365,7 +2364,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     tt::com_release_safe(sess);
                 }
             }
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             old = std::move(o_->cur_moniker_);
             o_->cur_moniker_ = std::move(next);
             if (!new_url.empty()) {
@@ -2376,12 +2375,12 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             }
             o_->ready_state_ = u"loading";
             o_->dirty_ = false;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (loaded_xmlview) {
                 o_->ingest_html(utf8_to_u16(reinterpret_cast<const uint8_t *>(rendered_utf8.data()), rendered_utf8.size()), false);
-                pthread_mutex_lock(&o_->mu_);
+                tt::ScopedLock lk3(o_->mu_);
                 o_->ready_state_ = u"loading";
-                pthread_mutex_unlock(&o_->mu_);
+                lk3.unlock();
             }
             o_->fire_readystatechange();
             tt_mshtml::tt_mshtml_post_doc_ready(o_->doc_token_);
@@ -2394,9 +2393,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!ppimkName || !tt_mem_writable(ppimkName, sizeof(ttcom::IMoniker *))) return E_POINTER;
             *ppimkName = nullptr;
             tt::CallRefs refs;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             auto keep = o_->cur_moniker_;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (!keep) return E_UNEXPECTED_m;
             auto *kp = pin_sp(refs, keep);
             if (!kp) return E_OUTOFMEMORY;
@@ -2421,10 +2420,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             UnwindHostPinM pin(&o_->host_bridge_);
             auto next = make_com_ref(pClientSite, true);
             std::shared_ptr<tt::IUnknown> old;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             old = std::move(o_->client_site_);
             o_->client_site_ = std::move(next);
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (!pClientSite && old) {
                 o_->teardown_cycles();
             }
@@ -2435,9 +2434,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!ppClientSite || !tt_mem_writable(ppClientSite, sizeof(tt::IUnknown *))) return E_POINTER;
             *ppClientSite = nullptr;
             tt::CallRefs refs;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             auto keep = o_->client_site_;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (keep) {
                 auto *kp = pin_sp(refs, keep);
                 if (!kp) return E_OUTOFMEMORY;
@@ -2454,10 +2453,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             std::u16string a, b;
             if (app && !read_wstr(app, a)) return E_INVALIDARG;
             if (obj && !read_wstr(obj, b)) return E_INVALIDARG;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             o_->host_app_ = std::move(a);
             o_->host_obj_ = std::move(b);
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI Close(DWORD) override
@@ -2465,9 +2464,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             UnwindHostPinM pin(&o_->host_bridge_);
             tt::CallRefs refs;
             std::shared_ptr<tt::IUnknown> cs;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             cs = o_->client_site_;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (auto *csp = pin_sp(refs, cs); csp && probe_com_obj(csp, 3)) {
                 static constexpr GUID IID_IOleClientSite_l = { 0x00000118, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
                 IOleClientSite_l *ocs = nullptr;
@@ -2530,20 +2529,20 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!psizel || !tt_mem_readable(psizel, sizeof(SIZE_m))) return E_POINTER;
             SIZE_m sz = *psizel;
-            pthread_mutex_lock(&o_->mu_); o_->extent_ = sz; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); o_->extent_ = sz; lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI GetExtent(DWORD, SIZE_m *psizel) override
         {
             if (!psizel || !tt_mem_writable(psizel, sizeof(SIZE_m))) return E_POINTER;
-            pthread_mutex_lock(&o_->mu_); SIZE_m sz = o_->extent_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); SIZE_m sz = o_->extent_; lk2.unlock();
             *psizel = sz;
             return S_OK;
         }
         HRESULT WINAPI Advise(tt::IUnknown *, DWORD *pdwConnection) override
         {
             if (!pdwConnection || !tt_mem_writable(pdwConnection, sizeof(DWORD))) return E_POINTER;
-            pthread_mutex_lock(&o_->mu_); DWORD cookie = o_->next_advise_cookie_++; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); DWORD cookie = o_->next_advise_cookie_++; lk2.unlock();
             *pdwConnection = cookie;
             return S_OK;
         }
@@ -2584,10 +2583,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             bool design = false;
             DWORD justify = 0;
             {
-                pthread_mutex_lock(&o_->mu_);
+                tt::ScopedLock lk2(o_->mu_);
                 design = tt_u16_ascii_ieq(o_->design_mode_, "On");
                 justify = o_->edit_justify_;
-                pthread_mutex_unlock(&o_->mu_);
+                lk2.unlock();
             }
             static const DWORD kStdCmds[] = {
                 0, 1, 1, 1, 3, 1, 3, 3, 3, 1, 3, 1, 1, 1, 1, 1, 1, 3, 1, 1, 1, 0, 3, 3,
@@ -2617,7 +2616,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             }
             if (!pguidCmdGroup) {
                 if (nCmdID == 22 /* OLECMDID_REFRESH */) {
-                    pthread_mutex_lock(&o_->mu_); o_->nav_refresh_ = true; pthread_mutex_unlock(&o_->mu_);
+                    tt::ScopedLock lk2(o_->mu_); o_->nav_refresh_ = true; lk2.unlock();
                     tt_mshtml::tt_mshtml_post_doc_ready(o_->doc_token_);
                     return S_OK;
                 }
@@ -2634,10 +2633,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 static constexpr GUID CGID_MSHTML_l = { 0xDE4BA900, 0x59CA, 0x11CF, { 0x95,0x92,0x44,0x45,0x53,0x54,0x00,0x00 } };
                 if (cg == CGID_MSHTML_l) {
                     if (nCmdID == 2127 /* IDM_EDITMODE */) {
-                        pthread_mutex_lock(&o_->mu_);
+                        tt::ScopedLock lk2(o_->mu_);
                         bool was_on = tt_u16_ascii_ieq(o_->design_mode_, "On");
                         o_->design_mode_ = u"On";
-                        pthread_mutex_unlock(&o_->mu_);
+                        lk2.unlock();
                         if (!was_on) {
                             if (o_->doc_ext_) o_->doc_ext_->post_set_title();
                             tt_mshtml::tt_mshtml_post_doc_ready(o_->doc_token_);
@@ -2649,12 +2648,12 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         if (pvaIn && tt_mem_readable(pvaIn, sizeof(VARIANT)) && pvaIn->vt == VT_BSTR && pvaIn->bstrVal) {
                             std::u16string fn;
                             if (read_wstr(pvaIn->bstrVal, fn)) {
-                                pthread_mutex_lock(&o_->mu_); o_->edit_fontname_ = std::move(fn); pthread_mutex_unlock(&o_->mu_);
+                                tt::ScopedLock lk2(o_->mu_); o_->edit_fontname_ = std::move(fn); lk2.unlock();
                                 changed = true;
                             }
                         }
                         if (pvaOut) {
-                            pthread_mutex_lock(&o_->mu_); std::u16string fn = o_->edit_fontname_; pthread_mutex_unlock(&o_->mu_);
+                            tt::ScopedLock lk2(o_->mu_); std::u16string fn = o_->edit_fontname_; lk2.unlock();
                             pvaOut->vt = VT_BSTR;
                             pvaOut->bstrVal = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(fn.c_str()), (UINT)fn.size());
                         }
@@ -2662,7 +2661,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         return S_OK;
                     }
                     if (nCmdID == 57 /* IDM_JUSTIFYCENTER */ || nCmdID == 59 /* IDM_JUSTIFYLEFT */ || nCmdID == 60 /* IDM_JUSTIFYRIGHT */) {
-                        pthread_mutex_lock(&o_->mu_); o_->edit_justify_ = nCmdID; pthread_mutex_unlock(&o_->mu_);
+                        tt::ScopedLock lk2(o_->mu_); o_->edit_justify_ = nCmdID; lk2.unlock();
                         if (o_->doc_ext_) o_->doc_ext_->post_update_ui();
                         return S_OK;
                     }
@@ -3007,10 +3006,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             UnwindHostPinM pin(&o_->host_bridge_);
             auto next = make_com_ref(pUnkSite, true);
             std::shared_ptr<tt::IUnknown> old;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             old = std::move(o_->site_);
             o_->site_ = std::move(next);
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **ppvSite) override
@@ -3019,9 +3018,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             GUID giid{};
             if (!probe_qi(tt_refiid_ptr(riid), ppvSite, &giid, &err)) return err;
             tt::CallRefs refs;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             auto keep = o_->site_;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (!keep) return E_FAIL;
             auto *kp = pin_sp(refs, keep);
             if (!kp) return E_OUTOFMEMORY;
@@ -3088,7 +3087,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     }
                     if (read_ok && raw->size() == want_bytes) {
                         std::u16string u((const char16_t *)raw->data(), len);
-                        pthread_mutex_lock(&o_->mu_); o_->url_ = std::move(u); pthread_mutex_unlock(&o_->mu_);
+                        tt::ScopedLock lk2(o_->mu_); o_->url_ = std::move(u); lk2.unlock();
                     }
                     refs.undo(raw);
                 }
@@ -3106,7 +3105,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             UnwindHostPinM pin(&o_->host_bridge_);
             if (pStream) {
                 if (!tt_probe_com_slots(pStream, {4})) return E_INVALIDARG;
-                pthread_mutex_lock(&o_->mu_); std::u16string u = o_->url_; pthread_mutex_unlock(&o_->mu_);
+                tt::ScopedLock lk2(o_->mu_); std::u16string u = o_->url_; lk2.unlock();
                 uint32_t len = (uint32_t)std::min<size_t>(u.size(), UINT32_MAX / sizeof(WCHAR));
                 struct HistWriteScratch { uint32_t len; ULONG cb; uint8_t buf[65536]; };
                 tt::CallRefs refs;
@@ -3134,17 +3133,17 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI SetPositionCookie(DWORD c) override
         {
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             pos_cookie_ = c;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI GetPositionCookie(DWORD *c) override
         {
             if (!c || !tt_mem_writable(c, sizeof(DWORD))) return E_POINTER;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             DWORD val = pos_cookie_;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             *c = val;
             return S_OK;
         }
@@ -3262,19 +3261,19 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             }
             auto sink = make_com_ref(static_cast<IDispatch *>(disp), false);
             bool takes_ev = (conn_iid_ == DIID_HTMLDocumentEvents2_m);
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             DWORD cookie = ++o_->next_sink_cookie_;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (pdwCookie && !tt_poke(pdwCookie, cookie)) return E_POINTER;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk3(o_->mu_);
             o_->event_sinks_.push_back(DocEventSink{ cookie, conn_iid_, takes_ev, std::move(sink) });
-            pthread_mutex_unlock(&o_->mu_);
+            lk3.unlock();
             return S_OK;
         }
         HRESULT WINAPI Unadvise(DWORD dwCookie) override
         {
             std::shared_ptr<IDispatch> dropped;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             for (size_t i = 0; i < o_->event_sinks_.size(); i++) {
                 if (o_->event_sinks_[i].cookie == dwCookie) {
                     dropped = std::move(o_->event_sinks_[i].sink);
@@ -3282,7 +3281,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     break;
                 }
             }
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             return dropped ? S_OK : (HRESULT)0x80040200 /* CONNECT_E_NOCONNECTION */;
         }
         HRESULT WINAPI EnumConnections(void **ppEnum) override
@@ -3290,11 +3289,11 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
             *ppEnum = nullptr;
             std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> snap;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             for (const auto &kv : o_->event_sinks_) {
                 if (kv.diid == conn_iid_) snap.push_back({ kv.cookie, kv.sink });
             }
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             *ppEnum = new (std::nothrow) EnumConnectionsObj(std::move(snap));
             return *ppEnum ? S_OK : E_OUTOFMEMORY;
         }
@@ -3367,19 +3366,19 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 return (HRESULT)0x80040202 /* CONNECT_E_CANNOTCONNECT */;
             }
             auto sink = make_com_ref(static_cast<IPropertyNotifySink_m *>(pns), false);
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             DWORD cookie = ++o_->next_sink_cookie_;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (pdwCookie && !tt_poke(pdwCookie, cookie)) return E_POINTER;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk3(o_->mu_);
             o_->prop_sinks_.push_back({ cookie, std::move(sink) });
-            pthread_mutex_unlock(&o_->mu_);
+            lk3.unlock();
             return S_OK;
         }
         HRESULT WINAPI Unadvise(DWORD dwCookie) override
         {
             std::shared_ptr<IPropertyNotifySink_m> dropped;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             for (size_t i = 0; i < o_->prop_sinks_.size(); i++) {
                 if (o_->prop_sinks_[i].first == dwCookie) {
                     dropped = std::move(o_->prop_sinks_[i].second);
@@ -3387,7 +3386,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     break;
                 }
             }
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             return dropped ? S_OK : (HRESULT)0x80040200 /* CONNECT_E_NOCONNECTION */;
         }
         HRESULT WINAPI EnumConnections(void **ppEnum) override
@@ -3395,9 +3394,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
             *ppEnum = nullptr;
             std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> snap;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             for (const auto &kv : o_->prop_sinks_) snap.push_back({ kv.first, kv.second });
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             *ppEnum = new (std::nothrow) EnumConnectionsObj(std::move(snap));
             return *ppEnum ? S_OK : E_OUTOFMEMORY;
         }
@@ -3450,20 +3449,20 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         void host_release_inner() override { o_->inner_release(); }
         std::u16string host_get_url() override
         {
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             std::u16string u = o_->url_loaded_ ? o_->url_ : std::u16string();
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             return u;
         }
         void host_set_url(const std::u16string &url) override
         {
             auto parsed = tt_mshtml::tt_mshtml_parse_url(url);
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             o_->url_ = url;
             o_->url_loaded_ = true;
             o_->domain_ = parsed.hostname;
             o_->dirty_ = true;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             o_->fire_property_changed(-525 /* DISPID_READYSTATE */);
         }
         HRESULT host_qi_doc(const GUID &iid, void **ppv) override { return o_->QueryInterface(iid, ppv); }
@@ -3476,7 +3475,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             UnwindHostPinM pin(this);
             tt::CallRefs refs;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             bool is_js = o_->nav_is_js_;
             bool hist_upd = o_->nav_hist_update_;
             bool is_ext = o_->nav_external_;
@@ -3487,7 +3486,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             o_->nav_external_ = false;
             o_->nav_refresh_ = false;
             bool edit = tt_u16_ascii_ieq(o_->design_mode_, "On");
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (is_ext) {
                 IServiceProvider_m *sp = nullptr;
                 if (ok_hr(host_get_client_site(IID_IServiceProvider_m, reinterpret_cast<void **>(&sp))) && sp) {
@@ -3542,9 +3541,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             }
             if (o_->doc_ext_) o_->doc_ext_->fire_view_change();
             if (!is_js) {
-                pthread_mutex_lock(&o_->mu_);
+                tt::ScopedLock lk3(o_->mu_);
                 o_->ready_state_ = u"interactive";
-                pthread_mutex_unlock(&o_->mu_);
+                lk3.unlock();
                 o_->fire_readystatechange();
                 o_->fire_property_changed(1005);
             }
@@ -3559,18 +3558,18 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     for (size_t ic = 0; ic <= iframe_cnt; ic++) {
                         tt::AppCall app; ct->Exec(nullptr, 35 /* OLECMDID_HTTPEQUIV_DONE */, 0, nullptr, nullptr);
                     }
-                    pthread_mutex_lock(&o_->mu_);
+                    tt::ScopedLock lk3(o_->mu_);
                     o_->ready_state_ = u"complete";
-                    pthread_mutex_unlock(&o_->mu_);
+                    lk3.unlock();
                     if (auto sh = o_->snapshot_script_host(false)) {
                         if (auto *shp = pin_sp(refs, sh)) shp->connect_scripts();
                     }
                     o_->fire_property_changed(-525 /* DISPID_READYSTATE */);
                     o_->fire_readystatechange();
                     bool fire_ol = false;
-                    pthread_mutex_lock(&o_->mu_);
+                    tt::ScopedLock lk4(o_->mu_);
                     if (!o_->body_onload_fired_) { o_->body_onload_fired_ = true; fire_ol = true; }
-                    pthread_mutex_unlock(&o_->mu_);
+                    lk4.unlock();
                     if (fire_ol) tt_mshtml::tt_mshtml_dom_fire_body_onload(o_->dom_tree_);
                     if (hist_upd) {
                         static constexpr GUID CGID_Explorer_l = { 0x000214D0, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
@@ -3611,15 +3610,15 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         }
                     }
                 } else {
-                    pthread_mutex_lock(&o_->mu_);
+                    tt::ScopedLock lk3(o_->mu_);
                     o_->ready_state_ = u"complete";
-                    pthread_mutex_unlock(&o_->mu_);
+                    lk3.unlock();
                     o_->fire_property_changed(-525 /* DISPID_READYSTATE */);
                 }
             } else {
-                pthread_mutex_lock(&o_->mu_);
+                tt::ScopedLock lk3(o_->mu_);
                 o_->ready_state_ = u"complete";
-                pthread_mutex_unlock(&o_->mu_);
+                lk3.unlock();
                 if (!is_js) {
                     if (auto sh = o_->snapshot_script_host(false)) {
                         if (auto *shp = pin_sp(refs, sh)) shp->connect_scripts();
@@ -3629,9 +3628,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 if (!is_js) {
                     o_->fire_readystatechange();
                     bool fire_ol = false;
-                    pthread_mutex_lock(&o_->mu_);
+                    tt::ScopedLock lk4(o_->mu_);
                     if (!o_->body_onload_fired_) { o_->body_onload_fired_ = true; fire_ol = true; }
-                    pthread_mutex_unlock(&o_->mu_);
+                    lk4.unlock();
                     if (fire_ol) tt_mshtml::tt_mshtml_dom_fire_body_onload(o_->dom_tree_);
                 }
             }
@@ -3641,35 +3640,35 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         const GUID &host_clsid() override { return o_->clsid_; }
         std::u16string host_get_charset() override
         {
-            pthread_mutex_lock(&o_->mu_); std::u16string s = o_->charset_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); std::u16string s = o_->charset_; lk2.unlock();
             return s;
         }
         void host_set_charset(const std::u16string &cs) override
         {
-            pthread_mutex_lock(&o_->mu_); o_->charset_ = cs; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); o_->charset_ = cs; lk2.unlock();
         }
         std::u16string host_get_ready_state() override
         {
-            pthread_mutex_lock(&o_->mu_); std::u16string s = o_->ready_state_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); std::u16string s = o_->ready_state_; lk2.unlock();
             return s;
         }
         void host_set_ready_state(const std::u16string &rs) override
         {
-            pthread_mutex_lock(&o_->mu_); o_->ready_state_ = rs; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); o_->ready_state_ = rs; lk2.unlock();
         }
         void host_post_doc_ready() override { tt_mshtml::tt_mshtml_post_doc_ready(o_->doc_token_); }
         void host_post_nav_ready(bool is_js, bool is_external = false) override
         {
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             o_->nav_is_js_ = is_js;
             o_->nav_hist_update_ = !is_js && !is_external;
             o_->nav_external_ = is_external;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             tt_mshtml::tt_mshtml_post_doc_ready(o_->doc_token_);
         }
         void host_mark_dirty() override
         {
-            pthread_mutex_lock(&o_->mu_); o_->dirty_ = true; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); o_->dirty_ = true; lk2.unlock();
         }
         HRESULT host_get_parent_window(void **ppv) override { return o_->get_parentWindow(ppv); }
         HRESULT host_get_client_site(const GUID &iid, void **ppv) override
@@ -3677,7 +3676,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
             *ppv = nullptr;
             tt::CallRefs refs;
-            pthread_mutex_lock(&o_->mu_); auto k = o_->client_site_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); auto k = o_->client_site_; lk2.unlock();
             if (!k) return E_FAIL;
             auto *kp = pin_sp(refs, k);
             if (!kp) return E_OUTOFMEMORY;
@@ -3694,7 +3693,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
             *ppv = nullptr;
             tt::CallRefs refs;
-            pthread_mutex_lock(&o_->mu_); auto k = o_->site_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); auto k = o_->site_; lk2.unlock();
             if (!k) return E_FAIL;
             auto *kp = pin_sp(refs, k);
             if (!kp) return E_OUTOFMEMORY;
@@ -3708,14 +3707,14 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         void host_get_extent(LONG *cx, LONG *cy) override
         {
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             if (cx) *cx = o_->extent_.cx;
             if (cy) *cy = o_->extent_.cy;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
         }
         void host_set_extent(LONG cx, LONG cy) override
         {
-            pthread_mutex_lock(&o_->mu_); o_->extent_.cx = cx; o_->extent_.cy = cy; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); o_->extent_.cx = cx; o_->extent_.cy = cy; lk2.unlock();
         }
         HRESULT host_create_subdoc(void **ppv) override
         {
@@ -3759,9 +3758,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         bool host_is_design_mode() override
         {
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             bool d = tt_u16_ascii_ieq(o_->design_mode_, "On");
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             return d;
         }
         uintptr_t host_get_doc_token() override { return o_->doc_token_; }
@@ -3803,34 +3802,34 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         void host_push_event(const std::shared_ptr<tt_mshtml::EventData> &ev) override
         {
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             o_->event_stack_.push_back(ev);
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
         }
         void host_pop_event() override
         {
             std::shared_ptr<tt_mshtml::EventData> dropped;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             if (!o_->event_stack_.empty()) {
                 dropped = std::move(o_->event_stack_.back());
                 o_->event_stack_.pop_back();
             }
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
         }
         std::shared_ptr<tt_mshtml::EventData> host_current_event() override
         {
             std::shared_ptr<tt_mshtml::EventData> cur;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             if (!o_->event_stack_.empty()) cur = o_->event_stack_.back();
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             return cur;
         }
         std::shared_ptr<tt_mshtml::EventTargetStore> host_doc_event_store() override { return o_->doc_ev_store_; }
         std::shared_ptr<tt_mshtml::EventTargetStore> host_win_event_store() override
         {
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             void *w = o_->owned_window_;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             return w ? tt_mshtml::tt_mshtml_window_event_store(w) : nullptr;
         }
         bool host_fire_doc_cp_event(DISPID dispid, IDispatch *ev_obj) override
@@ -3852,28 +3851,28 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         void host_set_frame_nav_hook(const std::shared_ptr<tt_mshtml::FrameNavHook> &hook) override
         {
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             o_->frame_nav_hook_ = hook;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
         }
         HRESULT host_get_frame_elem(void **ppv) override
         {
             if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
             *ppv = nullptr;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             auto hook = o_->frame_nav_hook_;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (!hook) return S_OK;
             void *ref = nullptr;
             void (*unlock_fn)(void *) = nullptr;
             HRESULT (*qi_fn)(void *, void **) = nullptr;
-            pthread_mutex_lock(&hook->mu);
+            tt::ScopedLock lk3(hook->mu);
             if (hook->node && hook->lock_node && hook->qi_frame_elem && hook->unlock_node) {
                 ref = hook->lock_node(hook->node);
                 qi_fn = hook->qi_frame_elem;
                 unlock_fn = hook->unlock_node;
             }
-            pthread_mutex_unlock(&hook->mu);
+            lk3.unlock();
             if (!ref) return S_OK;
             HRESULT hr = qi_fn(ref, ppv);
             unlock_fn(ref);
@@ -3883,20 +3882,20 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
             *ppv = nullptr;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             auto hook = o_->frame_nav_hook_;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (!hook) return S_FALSE;
             void *ref = nullptr;
             void (*unlock_fn)(void *) = nullptr;
             HRESULT (*pw_fn)(void *, void **) = nullptr;
-            pthread_mutex_lock(&hook->mu);
+            tt::ScopedLock lk3(hook->mu);
             if (hook->node && hook->lock_node && hook->get_parent_win && hook->unlock_node) {
                 ref = hook->lock_node(hook->node);
                 pw_fn = hook->get_parent_win;
                 unlock_fn = hook->unlock_node;
             }
-            pthread_mutex_unlock(&hook->mu);
+            lk3.unlock();
             if (!ref) return S_FALSE;
             HRESULT hr = pw_fn(ref, ppv);
             unlock_fn(ref);
@@ -4041,33 +4040,32 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                                     HRESULT shr = E_FAIL;
                                     { tt::AppCall app; shr = pex->StartEx(uri, sink, &sink->bi_, 0, 0); }
                                     if (shr == (HRESULT)0x8000000Au) {
-                                        struct timespec dl{};
-                                        clock_gettime(CLOCK_MONOTONIC, &dl);
-                                        dl.tv_sec += 2;
+                                        struct timespec now_ts{};
+                                        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+                                        int64_t dl_ns = (int64_t)now_ts.tv_sec * 1000000000LL + now_ts.tv_nsec + 2000000000LL;
                                         for (int spins = 0; spins < 8; spins++) {
                                             bool do_sw = false, is_done = false;
                                             PROTOCOLDATA_m pd{};
-                                            pthread_mutex_lock(&sink->mu_);
-                                            while (!sink->has_switch_ && !sink->done_) {
-                                                int wr = pthread_cond_clockwait(&sink->cv_, &sink->mu_, CLOCK_MONOTONIC, &dl);
-                                                if (wr == EINTR) continue;
-                                                if (wr != 0) break;
+                                            {
+                                                tt::ScopedLock lk(sink->mu_);
+                                                while (!sink->has_switch_ && !sink->done_ && !tt_process_only_exiter()) {
+                                                    if (!tt_cond_wait_look(&sink->cv_, &sink->mu_, dl_ns)) break;
+                                                }
+                                                if (sink->has_switch_) { do_sw = true; pd = sink->switch_pd_; sink->has_switch_ = false; }
+                                                is_done = sink->done_;
                                             }
-                                            if (sink->has_switch_) { do_sw = true; pd = sink->switch_pd_; sink->has_switch_ = false; }
-                                            is_done = sink->done_;
-                                            pthread_mutex_unlock(&sink->mu_);
                                             if (do_sw) { tt::AppCall app; pex->Continue(&pd); }
                                             if (is_done || !do_sw) break;
                                         }
                                     }
                                     { tt::AppCall app; pex->Terminate(0); }
                                     sink->detach_proto();
-                                    pthread_mutex_lock(&sink->mu_);
+                                    tt::ScopedLock lk2(sink->mu_);
                                     if (sink->body_.size()) {
                                         out_text = utf8_to_u16(reinterpret_cast<const uint8_t *>(sink->body_.data()), sink->body_.size());
                                         ok = true;
                                     }
-                                    pthread_mutex_unlock(&sink->mu_);
+                                    lk2.unlock();
                                     sink_u.end();
                                     sink->Release();
                                 }
@@ -4120,10 +4118,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 nb = make_com_ref(elem, true);
             }
             std::shared_ptr<tt::IUnknown> ob;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             ob = std::move(o_->active_elem_);
             o_->active_elem_ = std::move(nb);
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
         }
         HRESULT host_get_active_elem(void **ppv) override
         {
@@ -4131,9 +4129,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             *ppv = nullptr;
             tt::CallRefs refs;
             std::shared_ptr<tt::IUnknown> cur;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             cur = o_->active_elem_;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (cur) {
                 auto *cp = pin_sp(refs, cur);
                 if (!cp) return E_OUTOFMEMORY;
@@ -4150,10 +4148,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         void host_dispatch_window_message(const std::u16string &data, const std::u16string &origin, IDispatch *source_win) override
         {
             void *w = nullptr;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             w = o_->owned_window_;
             if (w) static_cast<tt::IUnknown *>(w)->AddRef();
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (w) {
                 tt::UnwindUndo w_u(w, [](void *x) { static_cast<tt::IUnknown *>(x)->Release(); });
                 tt_mshtml::tt_mshtml_window_deliver_message(w, data, origin, source_win);
@@ -4185,10 +4183,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             /* 2. Window handler in IE9+ receives IDOMStorageEvent */
             if (!is_local && ie9) {
                 void *w = nullptr;
-                pthread_mutex_lock(&o_->mu_);
+                tt::ScopedLock lk2(o_->mu_);
                 w = o_->owned_window_;
                 if (w) static_cast<tt::IUnknown *>(w)->AddRef();
-                pthread_mutex_unlock(&o_->mu_);
+                lk2.unlock();
                 if (w) {
                     tt::UnwindUndo w_u(w, [](void *x) { static_cast<tt::IUnknown *>(x)->Release(); });
                     auto ev_win = tt_mshtml::tt_mshtml_make_event_data(ev_name, tt_mshtml::EventKind::StorageEvent, false, false, true);
@@ -4260,20 +4258,20 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
 
     std::shared_ptr<tt_mshtml::IScriptHost> snapshot_script_host(bool create)
     {
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         auto sh = script_host_;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (sh || !create) return sh;
         auto fresh = tt_mshtml::tt_mshtml_create_script_host(&host_bridge_);
         if (!fresh) return nullptr;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk3(mu_);
         if (!script_host_) {
             script_host_ = fresh;
             sh = fresh;
         } else {
             sh = script_host_;
         }
-        pthread_mutex_unlock(&mu_);
+        lk3.unlock();
         if (sh.get() != fresh.get()) fresh->close_all();
         return sh;
     }
@@ -4281,9 +4279,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
     void reset_script_host()
     {
         std::shared_ptr<tt_mshtml::IScriptHost> old;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         old = std::move(script_host_);
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (old) old->close_all();
     }
 
@@ -4294,9 +4292,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         reset_script_host();
         if (doc_ext_) doc_ext_->clear_expandos();
         void *win = nullptr;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         win = owned_window_;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (win) tt_mshtml::tt_mshtml_window_clear_expandos(win);
     }
     void                   *owned_window_ = nullptr;
@@ -4385,9 +4383,9 @@ public:
 
     void ensure_about_blank_moniker()
     {
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         bool has_mk = (bool)cur_moniker_;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (has_mk) return;
         using cum_t = HRESULT (WINAPI *)(ttcom::IMoniker *, const WCHAR *, ttcom::IMoniker **);
         auto cum = reinterpret_cast<cum_t>(tt_builtin_lookup("urlmon", "CreateURLMoniker"));
@@ -4396,9 +4394,9 @@ public:
         ttcom::IMoniker *mk = nullptr;
         if (cum(nullptr, kBlank, &mk) >= 0 && mk) {
             auto sp = make_com_ref(mk, false);
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk3(mu_);
             if (!cur_moniker_) cur_moniker_ = std::move(sp);
-            pthread_mutex_unlock(&mu_);
+            lk3.unlock();
         }
     }
 
@@ -4406,9 +4404,9 @@ public:
     {
         auto *snap = new (std::nothrow) std::vector<std::shared_ptr<IPropertyNotifySink_m>>();
         if (!snap) return;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         for (const auto &kv : prop_sinks_) snap->push_back(kv.second);
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         tt::UnwindUndo snap_u(snap, [](void *p) { delete static_cast<std::vector<std::shared_ptr<IPropertyNotifySink_m>> *>(p); });
         for (const auto &s : *snap) {
             if (s && tt_probe_com_slots(s.get(), {3})) {
@@ -4424,9 +4422,9 @@ public:
     {
         auto *snap = new (std::nothrow) std::vector<DocEventSink>();
         if (!snap) return false;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         *snap = event_sinks_;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         tt::UnwindUndo snap_u(snap, [](void *p) { delete static_cast<std::vector<DocEventSink> *>(p); });
         static const GUID kGuidNull = {};
         bool cancelled = false;
@@ -4482,30 +4480,30 @@ public:
 
     void get_body_html(std::u16string &out)
     {
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         out = body_html_;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
     }
     void set_body_html(const std::u16string &val)
     {
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         body_html_ = val;
         dirty_ = true;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
     }
 
     void ingest_html(const std::u16string &html, bool append)
     {
         bool reparse_open = false;
         std::u16string full_open;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         if (append && open_called_) {
             body_html_ += html;
             dirty_ = true;
             full_open = body_html_;
             reparse_open = true;
         }
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (reparse_open) {
             tt_mshtml::tt_mshtml_dom_close_activex(dom_tree_);
             tt_mshtml::tt_mshtml_dom_ingest_html(dom_tree_, full_open, false);
@@ -4517,7 +4515,7 @@ public:
             tt_mshtml::tt_mshtml_dom_ingest_html(dom_tree_, html, append);
         }
         std::u16string parsed_title = tt_mshtml::tt_mshtml_dom_get_title(dom_tree_);
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk3(mu_);
         if (!parsed_title.empty() || !append || reparse_open) title_ = std::move(parsed_title);
         if (!reparse_open) {
             if (append) {
@@ -4530,7 +4528,7 @@ public:
             }
         }
         ready_state_ = u"complete";
-        pthread_mutex_unlock(&mu_);
+        lk3.unlock();
         if (!is_xmlview_ && !is_fragment_ && !is_detached_) {
             tt_mshtml::tt_mshtml_dom_run_pending_scripts(dom_tree_);
         }
@@ -4599,9 +4597,9 @@ public:
         }
         if (doc_ext_ && doc_ext_->qi(giid, ppv) == S_OK) return S_OK;
         {
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk2(mu_);
             std::u16string u = url_;
-            pthread_mutex_unlock(&mu_);
+            lk2.unlock();
             HRESULT hr = tt_p2_web_secmgr_qi(this, u.empty() ? nullptr : reinterpret_cast<const WCHAR *>(u.c_str()), giid, ppv);
             if (hr == S_OK) return S_OK;
         }
@@ -4717,7 +4715,7 @@ public:
         const bool is_put    = (flags & 0x4) != 0;
         if (is_get && res) {
             if (id == -525 /* DISPID_READYSTATE */) {
-                pthread_mutex_lock(&mu_); std::u16string rs = ready_state_; pthread_mutex_unlock(&mu_);
+                tt::ScopedLock lk2(mu_); std::u16string rs = ready_state_; lk2.unlock();
                 LONG v = 4;
                 if (rs == u"uninitialized") v = 0;
                 else if (rs == u"loading") v = 1;
@@ -4839,7 +4837,7 @@ public:
                 return S_OK;
             }
             if (id == 11) {
-                pthread_mutex_lock(&mu_); ready_state_ = u"loading"; body_html_.clear(); pthread_mutex_unlock(&mu_);
+                tt::ScopedLock lk2(mu_); ready_state_ = u"loading"; body_html_.clear(); lk2.unlock();
                 return S_OK;
             }
             if (id == 12) return close();
@@ -4968,14 +4966,14 @@ public:
         std::u16string s;
         if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
         tt_mshtml::tt_mshtml_dom_set_title(dom_tree_, s);
-        pthread_mutex_lock(&mu_); title_ = std::move(s); dirty_ = true; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); title_ = std::move(s); dirty_ = true; lk2.unlock();
         fire_property_changed(1012 /* DISPID_IHTMLDOCUMENT2_TITLE */);
         return S_OK;
     }
     HRESULT WINAPI get_title(BSTR *p) override
     {
         std::u16string s = tt_mshtml::tt_mshtml_dom_get_title(dom_tree_);
-        if (s.empty()) { pthread_mutex_lock(&mu_); s = title_; pthread_mutex_unlock(&mu_); }
+        if (s.empty()) { tt::ScopedLock lk2(mu_); s = title_; lk2.unlock(); }
         return alloc_bstr_out(s, p);
     }
     HRESULT WINAPI get_scripts(void **p) override { return tt_mshtml::tt_mshtml_dom_get_collection(dom_tree_, tt_mshtml::DOM_COL_SCRIPTS, p); }
@@ -4987,7 +4985,7 @@ public:
         if (eq_ascii_ci(s, u"on")) { s = u"On"; turned_on = true; }
         else if (eq_ascii_ci(s, u"off")) s = u"Off";
         else s = u"Inherit";
-        pthread_mutex_lock(&mu_); design_mode_ = std::move(s); pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); design_mode_ = std::move(s); lk2.unlock();
         if (turned_on) {
             if (doc_ext_) doc_ext_->post_set_title();
             tt_mshtml::tt_mshtml_post_doc_ready(doc_token_);
@@ -4996,13 +4994,13 @@ public:
     }
     HRESULT WINAPI get_designMode(BSTR *p) override
     {
-        pthread_mutex_lock(&mu_); std::u16string s = design_mode_; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); std::u16string s = design_mode_; lk2.unlock();
         return alloc_bstr_out(s, p);
     }
     HRESULT WINAPI get_selection(void **p) override { return tt_mshtml::tt_mshtml_dom_create_selection(dom_tree_, p); }
     HRESULT WINAPI get_readyState(BSTR *p) override
     {
-        pthread_mutex_lock(&mu_); std::u16string s = ready_state_; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); std::u16string s = ready_state_; lk2.unlock();
         return alloc_bstr_out(s, p);
     }
     HRESULT WINAPI get_frames(void **p) override
@@ -5026,7 +5024,7 @@ public:
     HRESULT WINAPI get_vlinkColor(VARIANT *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(p); return S_OK; }
     HRESULT WINAPI get_referrer(BSTR *p) override
     {
-        pthread_mutex_lock(&mu_); std::u16string s = referrer_; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); std::u16string s = referrer_; lk2.unlock();
         return alloc_bstr_out(s, p);
     }
     HRESULT WINAPI get_location(void **p) override
@@ -5042,24 +5040,24 @@ public:
         std::u16string s;
         if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
         auto parsed = tt_mshtml::tt_mshtml_parse_url(s);
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         url_ = std::move(s);
         url_loaded_ = true;
         domain_ = parsed.hostname;
         dirty_ = true;
         auto hook = frame_nav_hook_;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (hook) {
             void (*cb)(void *) = nullptr;
             void (*unlock_fn)(void *) = nullptr;
             void *ref = nullptr;
-            pthread_mutex_lock(&hook->mu);
+            tt::ScopedLock lk3(hook->mu);
             if (hook->node && hook->on_nav && hook->lock_node && hook->unlock_node) {
                 ref = hook->lock_node(hook->node);
                 cb = hook->on_nav;
                 unlock_fn = hook->unlock_node;
             }
-            pthread_mutex_unlock(&hook->mu);
+            lk3.unlock();
             if (ref) {
                 cb(ref);
                 unlock_fn(ref);
@@ -5069,14 +5067,14 @@ public:
     }
     HRESULT WINAPI get_URL(BSTR *p) override
     {
-        pthread_mutex_lock(&mu_); std::u16string s = url_; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); std::u16string s = url_; lk2.unlock();
         return alloc_bstr_out(s, p);
     }
     HRESULT WINAPI put_domain(BSTR v) override
     {
         std::u16string s;
         if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_); domain_ = std::move(s); pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); domain_ = std::move(s); lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI get_domain(BSTR *p) override
@@ -5085,10 +5083,10 @@ public:
         *p = nullptr;
         std::u16string s;
         bool loaded = false;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         s = domain_;
         loaded = url_loaded_;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (!loaded && s.empty()) return E_FAIL;
         return alloc_bstr_out(s, p);
     }
@@ -5096,23 +5094,23 @@ public:
     {
         std::u16string s;
         if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_); cookie_ = std::move(s); pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); cookie_ = std::move(s); lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI get_cookie(BSTR *p) override
     {
-        pthread_mutex_lock(&mu_); std::u16string s = cookie_; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); std::u16string s = cookie_; lk2.unlock();
         return tt_mshtml::mshtml_alloc_bstr_opt(s, !s.empty(), p);
     }
     HRESULT WINAPI put_expando(VARIANT_BOOL v) override
     {
-        pthread_mutex_lock(&mu_); expando_ = (v != VARIANT_FALSE); pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); expando_ = (v != VARIANT_FALSE); lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI get_expando(VARIANT_BOOL *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-        pthread_mutex_lock(&mu_); bool e = expando_; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); bool e = expando_; lk2.unlock();
         *p = e ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
@@ -5120,30 +5118,30 @@ public:
     {
         std::u16string s;
         if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_); charset_ = std::move(s); pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); charset_ = std::move(s); lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI get_charset(BSTR *p) override
     {
-        pthread_mutex_lock(&mu_); std::u16string s = charset_; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); std::u16string s = charset_; lk2.unlock();
         return alloc_bstr_out(s, p);
     }
     HRESULT WINAPI put_defaultCharset(BSTR v) override
     {
         std::u16string s;
         if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_); default_charset_ = std::move(s); pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); default_charset_ = std::move(s); lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI get_defaultCharset(BSTR *p) override
     {
-        pthread_mutex_lock(&mu_); std::u16string s = default_charset_; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); std::u16string s = default_charset_; lk2.unlock();
         return alloc_bstr_out(s, p);
     }
     HRESULT WINAPI get_mimeType(BSTR *p) override        { return alloc_bstr_out(u"HTML Document", p); }
     HRESULT WINAPI get_fileSize(BSTR *p) override
     {
-        pthread_mutex_lock(&mu_); size_t sz = body_html_.size(); pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); size_t sz = body_html_.size(); lk2.unlock();
         char buf[32];
         int n = snprintf(buf, sizeof buf, "%zu", sz);
         std::u16string s;
@@ -5156,7 +5154,7 @@ public:
     HRESULT WINAPI get_security(BSTR *p) override         { return alloc_bstr_out(u"", p); }
     HRESULT WINAPI get_protocol(BSTR *p) override
     {
-        pthread_mutex_lock(&mu_); std::u16string u = url_; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); std::u16string u = url_; lk2.unlock();
         if (starts_with_ci(u, u"https:")) return alloc_bstr_out(u"HyperText Transfer Protocol with Privacy", p);
         if (starts_with_ci(u, u"http:"))  return alloc_bstr_out(u"HyperText Transfer Protocol", p);
         if (starts_with_ci(u, u"file:"))  return alloc_bstr_out(u"File Protocol", p);
@@ -5170,9 +5168,9 @@ public:
         HRESULT hr = append_safearray_text(psarray, txt);
         if (err_hr(hr)) return hr;
         bool replace = false;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         if (open_called_ && ready_state_ == u"complete") { replace = true; open_called_ = false; }
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (!txt.empty()) ingest_html(txt, !replace);
         return S_OK;
     }
@@ -5185,9 +5183,9 @@ public:
         }
         txt += u"\r\n";
         bool replace = false;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         if (open_called_ && ready_state_ == u"complete") { replace = true; open_called_ = false; }
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         ingest_html(txt, !replace);
         return S_OK;
     }
@@ -5200,24 +5198,24 @@ public:
         if (is_detached_) return E_FAIL;
         std::u16string u;
         if (url && read_wstr((const WCHAR *)url, u) && !u.empty()) {
-            pthread_mutex_lock(&mu_); url_ = std::move(u); pthread_mutex_unlock(&mu_);
+            tt::ScopedLock lk2(mu_); url_ = std::move(u); lk2.unlock();
         }
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         body_html_.clear();
         ready_state_ = u"loading";
         open_called_ = true;
         dirty_ = true;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         tt_mshtml::tt_mshtml_dom_reset(dom_tree_, false);
         if (pomWindowResult) return get_parentWindow(reinterpret_cast<void **>(pomWindowResult));
         return S_OK;
     }
     HRESULT WINAPI close() override
     {
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         ready_state_ = u"complete";
         open_called_ = false;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI clear() override
@@ -5338,14 +5336,14 @@ public:
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
         if (is_detached_) return E_FAIL;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         if (!owned_window_) {
             void *w = nullptr;
             if (tt_mshtml::tt_mshtml_create_owned_window(&host_bridge_, &w) >= 0) owned_window_ = w;
         }
         void *w = owned_window_;
         if (w) static_cast<tt::IUnknown *>(w)->AddRef();
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (!w) return E_OUTOFMEMORY;
         *p = w;
         return S_OK;
@@ -5391,10 +5389,10 @@ class HtmlPopupObj final : public IHTMLPopup_m {
             SelfPinM<HtmlPopupObj> pin(o_);
             auto next = make_com_ref(s, true);
             std::shared_ptr<tt::IUnknown> old;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             old = std::move(o_->site_);
             o_->site_ = std::move(next);
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **ppv) override
@@ -5403,9 +5401,9 @@ class HtmlPopupObj final : public IHTMLPopup_m {
             GUID giid{};
             if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
             tt::CallRefs refs;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             auto keep = o_->site_;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (!keep) return E_FAIL;
             auto *kp = pin_sp(refs, keep);
             if (!kp) return E_OUTOFMEMORY;
@@ -5463,28 +5461,28 @@ public:
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
     HRESULT WINAPI show(LONG, LONG, LONG, LONG, VARIANT *) override
     {
-        pthread_mutex_lock(&mu_); is_open_ = true; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); is_open_ = true; lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI hide() override
     {
-        pthread_mutex_lock(&mu_); is_open_ = false; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); is_open_ = false; lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI get_document(IHTMLDocument_m **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(IHTMLDocument_m *))) return E_POINTER;
         *p = nullptr;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         auto keep = doc_;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (!keep) {
             auto created = make_com_ref(new (std::nothrow) HtmlDocumentObj(CLSID_HTMLPopupDoc), false);
             if (!created) return E_OUTOFMEMORY;
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk3(mu_);
             if (!doc_) doc_ = created;
             keep = doc_;
-            pthread_mutex_unlock(&mu_);
+            lk3.unlock();
         }
         keep->AddRef();
         *p = static_cast<IHTMLDocument_m *>(keep.get());
@@ -5493,7 +5491,7 @@ public:
     HRESULT WINAPI get_isOpen(VARIANT_BOOL *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-        pthread_mutex_lock(&mu_); bool open = is_open_; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); bool open = is_open_; lk2.unlock();
         *p = open ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
@@ -5566,7 +5564,7 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
             if (pszFileName) {
                 if (!read_wstr(pszFileName, path) || path.empty()) return E_INVALIDARG;
             } else {
-                pthread_mutex_lock(&o_->mu_); path = o_->load_file_; pthread_mutex_unlock(&o_->mu_);
+                tt::ScopedLock lk2(o_->mu_); path = o_->load_file_; lk2.unlock();
                 if (path.empty()) return E_INVALIDARG;
             }
             /* Verify file exists via CreateFileW (matching Windows/Wine) */
@@ -5585,15 +5583,15 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
             std::u16string key = normalize_zone_path(path);
             bool found = false;
             DWORD saved_zone = URLZONE_INVALID_m;
-            pthread_mutex_lock(&g_zone_store_mu);
+            tt::ScopedLock lk2(g_zone_store_mu);
             auto it = g_zone_store.find(key);
             if (it != g_zone_store.end()) {
                 found = true;
                 saved_zone = it->second;
             }
-            pthread_mutex_unlock(&g_zone_store_mu);
+            lk2.unlock();
 
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk3(o_->mu_);
             o_->load_file_ = path;
             if (found) {
                 o_->zone_ = saved_zone;
@@ -5603,7 +5601,7 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
                 o_->removed_ = true;
             }
             o_->dirty_ = false;
-            pthread_mutex_unlock(&o_->mu_);
+            lk3.unlock();
             return S_OK;
         }
         HRESULT WINAPI Save(const WCHAR *pszFileName, BOOL fRemember) override
@@ -5612,17 +5610,17 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
             if (pszFileName) {
                 if (!read_wstr(pszFileName, path) || path.empty()) return E_INVALIDARG;
             } else {
-                pthread_mutex_lock(&o_->mu_);
+                tt::ScopedLock lk2(o_->mu_);
                 path = !o_->save_file_.empty() ? o_->save_file_ : o_->load_file_;
-                pthread_mutex_unlock(&o_->mu_);
+                lk2.unlock();
                 if (path.empty()) return E_INVALIDARG;
                 fRemember = FALSE;
             }
             /* Reject saving an invalid (non-removed, unknown) zone before touching disk or store */
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             bool removed = o_->removed_;
             DWORD z = o_->zone_;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (!removed && !is_known_zone(z)) return E_INVALIDARG;
 
             auto cf = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
@@ -5637,22 +5635,22 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
                 }
                 ch(h);
             }
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk3(o_->mu_);
             removed = o_->removed_;
             z = o_->zone_;
             if (!removed && !is_known_zone(z)) {
-                pthread_mutex_unlock(&o_->mu_);
+                lk3.unlock();
                 return E_INVALIDARG;
             }
             if (fRemember) o_->save_file_ = path;
             o_->dirty_ = false;
-            pthread_mutex_unlock(&o_->mu_);
+            lk3.unlock();
 
             std::u16string key = normalize_zone_path(path);
-            pthread_mutex_lock(&g_zone_store_mu);
+            tt::ScopedLock lk4(g_zone_store_mu);
             if (removed) g_zone_store.erase(key);
             else g_zone_store[key] = z;
-            pthread_mutex_unlock(&g_zone_store_mu);
+            lk4.unlock();
             return S_OK;
         }
         HRESULT WINAPI SaveCompleted(const WCHAR *pszFileName) override
@@ -5660,7 +5658,7 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
             if (pszFileName) {
                 std::u16string p;
                 if (!read_wstr(pszFileName, p)) return E_INVALIDARG;
-                pthread_mutex_lock(&o_->mu_); o_->save_file_ = std::move(p); pthread_mutex_unlock(&o_->mu_);
+                tt::ScopedLock lk2(o_->mu_); o_->save_file_ = std::move(p); lk2.unlock();
             }
             return S_OK;
         }
@@ -5701,10 +5699,10 @@ public:
     HRESULT WINAPI GetId(DWORD *pdwZone) override
     {
         if (!pdwZone || !tt_mem_writable(pdwZone, sizeof(DWORD))) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         bool rem = removed_;
         DWORD z = zone_;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (rem) {
             *pdwZone = URLZONE_UNTRUSTED_m;
             return E_NOTFOUND; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
@@ -5718,20 +5716,20 @@ public:
     }
     HRESULT WINAPI SetId(DWORD dwZone) override
     {
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         zone_ = dwZone;
         removed_ = false;
         dirty_ = true;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         return is_known_zone(dwZone) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI Remove() override
     {
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         zone_ = URLZONE_LOCAL_MACHINE_m;
         removed_ = true;
         dirty_ = true;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         return S_OK;
     }
 };
@@ -5750,18 +5748,18 @@ class CUriObj final : public IUri_m {
 
     std::shared_ptr<IUri_m> acquire_inner()
     {
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         auto u = inner_;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         return u;
     }
 
     std::shared_ptr<IUriBuilder_m> acquire_builder()
     {
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         auto b = builder_;
         auto u = inner_;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (b) return b;
 
         auto create_b = lookup_api<HRESULT (WINAPI *)(IUri_m *, DWORD, ULONG_PTR, IUriBuilder_m **)>("urlmon", "CreateIUriBuilder");
@@ -5770,10 +5768,10 @@ class CUriObj final : public IUri_m {
         if (!nb) return {};
         auto created = make_com_ref(nb, false);
 
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk3(mu_);
         if (!builder_) builder_ = created;
         b = builder_;
-        pthread_mutex_unlock(&mu_);
+        lk3.unlock();
         return b;
     }
 
@@ -5869,12 +5867,12 @@ class CUriObj final : public IUri_m {
                 if (prop_count == 0) {
                     std::shared_ptr<IUri_m> old;
                     std::shared_ptr<IUriBuilder_m> old_builder;
-                    pthread_mutex_lock(&o_->mu_);
+                    tt::ScopedLock lk2(o_->mu_);
                     old = std::move(o_->inner_);
                     old_builder = std::move(o_->builder_);
                     o_->create_flags_ = flags;
                     o_->loaded_ = true;
-                    pthread_mutex_unlock(&o_->mu_);
+                    lk2.unlock();
                     return S_OK;
                 }
                 if (!have_raw) return E_FAIL;
@@ -5902,13 +5900,13 @@ class CUriObj final : public IUri_m {
             auto next = make_com_ref(nu, false);
             std::shared_ptr<IUri_m> old;
             std::shared_ptr<IUriBuilder_m> old_builder;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             old = std::move(o_->inner_);
             old_builder = std::move(o_->builder_);
             o_->inner_ = std::move(next);
             o_->create_flags_ = flags;
             o_->loaded_ = true;
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI Save(IStream_m *pStm, BOOL fClearDirty) override
@@ -6326,19 +6324,19 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         }
         HANDLE req()
         {
-            pthread_mutex_lock(&hmu_);
+            tt::ScopedLock lk2(hmu_);
             HANDLE r = hReq;
-            pthread_mutex_unlock(&hmu_);
+            lk2.unlock();
             return r;
         }
         void close_now()
         {
             HANDLE i = nullptr, c = nullptr, r = nullptr;
-            pthread_mutex_lock(&hmu_);
+            tt::ScopedLock lk2(hmu_);
             r = hReq; hReq = nullptr;
             c = hConn; hConn = nullptr;
             i = hInet; hInet = nullptr;
-            pthread_mutex_unlock(&hmu_);
+            lk2.unlock();
             if (auto iclose = lookup_api<BOOL (WINAPI *)(HANDLE)>("wininet", "InternetCloseHandle")) {
                 if (r) iclose(r);
                 if (c) iclose(c);
@@ -6532,13 +6530,13 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI SetPriority(LONG nPriority) override
         {
-            pthread_mutex_lock(&o_->mu_); o_->priority_ = nPriority; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); o_->priority_ = nPriority; lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI GetPriority(LONG *pnPriority) override
         {
             if (!pnPriority || !tt_mem_writable(pnPriority, sizeof(LONG))) return E_POINTER;
-            pthread_mutex_lock(&o_->mu_); LONG val = o_->priority_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); LONG val = o_->priority_; lk2.unlock();
             *pnPriority = val;
             return S_OK;
         }
@@ -6553,7 +6551,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         HRESULT WINAPI Switch(PROTOCOLDATA_m *d) override
         {
             tt::CallRefs refs;
-            pthread_mutex_lock(&o_->mu_); auto s = o_->filter_sink_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); auto s = o_->filter_sink_; lk2.unlock();
             auto *sp = pin_sp(refs, s);
             if (!sp) return s ? E_OUTOFMEMORY : S_OK;
             if (!probe_com_obj(sp, 7)) return E_FAIL;
@@ -6563,7 +6561,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         HRESULT WINAPI ReportProgress(ULONG code, const WCHAR *text) override
         {
             tt::CallRefs refs;
-            pthread_mutex_lock(&o_->mu_); auto s = o_->filter_sink_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); auto s = o_->filter_sink_; lk2.unlock();
             auto *sp = pin_sp(refs, s);
             if (!sp) return s ? E_OUTOFMEMORY : S_OK;
             if (!probe_com_obj(sp, 7)) return E_FAIL;
@@ -6573,7 +6571,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         HRESULT WINAPI ReportData(DWORD bscf, ULONG prog, ULONG maxp) override
         {
             tt::CallRefs refs;
-            pthread_mutex_lock(&o_->mu_); auto s = o_->filter_sink_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); auto s = o_->filter_sink_; lk2.unlock();
             auto *sp = pin_sp(refs, s);
             if (!sp) return s ? E_OUTOFMEMORY : S_OK;
             if (!probe_com_obj(sp, 7)) return E_FAIL;
@@ -6583,7 +6581,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         HRESULT WINAPI ReportResult(HRESULT hr, DWORD err, const WCHAR *res) override
         {
             tt::CallRefs refs;
-            pthread_mutex_lock(&o_->mu_); auto s = o_->filter_sink_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); auto s = o_->filter_sink_; lk2.unlock();
             auto *sp = pin_sp(refs, s);
             if (!sp) return s ? E_OUTOFMEMORY : S_OK;
             if (!probe_com_obj(sp, 7)) return E_FAIL;
@@ -6603,9 +6601,9 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         {
             if (!pcbBuf || !tt_mem_writable(pcbBuf, sizeof(DWORD))) return E_POINTER;
             HttpHandles *hh = nullptr;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             if (o_->http_handles_) { hh = o_->http_handles_; hh->grab(); }
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (!hh) return S_FALSE;
             HANDLE hrq = hh->req();
             auto fn = lookup_api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD *)>("wininet", "InternetQueryOptionA");
@@ -6619,9 +6617,9 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             (void)pdwReserved;
             if (!pcbBuf || !tt_mem_writable(pcbBuf, sizeof(DWORD))) return E_POINTER;
             HttpHandles *hh = nullptr;
-            pthread_mutex_lock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_);
             if (o_->http_handles_) { hh = o_->http_handles_; hh->grab(); }
-            pthread_mutex_unlock(&o_->mu_);
+            lk2.unlock();
             if (!hh) return S_FALSE;
             HANDLE hrq = hh->req();
             auto fn = lookup_api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD *, DWORD *)>("wininet", "HttpQueryInfoA");
@@ -6707,9 +6705,9 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
     void http_cleanup_cache_file()
     {
         std::u16string cp;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         cp = std::move(http_cache_path_);
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (!cp.empty()) {
             if (auto df = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW"))
                 df((const WCHAR *)cp.c_str());
@@ -6724,7 +6722,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         std::shared_ptr<IInternetProtocolSink_m> old_sink;
         std::shared_ptr<IHttpNegotiate_m> old_neg;
         std::shared_ptr<IStream_m> old_stm;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         aborted_ = true;
         http_active_ = false;
         http_result_reported_ = false;
@@ -6738,7 +6736,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         old_neg = std::move(http_neg_);
         old_stm = std::move(post_stream_);
         pthread_cond_broadcast(&cv_);
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (old_h) { old_h->close_now(); old_h->drop(); }
         if (hTh) {
             auto gctid = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
@@ -6835,7 +6833,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         DWORD bindf = 0, bopts = 0, verb_id = 0;
         std::shared_ptr<IInternetProtocolSink_m> sink_sp;
         bool has_post_stream = false;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         url = last_url_;
         ua = http_ua_;
         addl_hdrs = http_addl_headers_;
@@ -6844,7 +6842,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         verb_id = http_bind_verb_;
         sink_sp = http_sink_;
         has_post_stream = (post_stream_ != nullptr);
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         IInternetProtocolSink_m *sink = pin_sp(refs, sink_sp);
 
         auto is_aborted = [&]() -> bool {
@@ -6853,7 +6851,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         };
 
         auto emit_error = [&](HRESULT hr, DWORD w32, const std::u16string &redir) {
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk3(mu_);
             http_error_ = true;
             http_err_hr_ = hr;
             http_err_win32_ = w32;
@@ -6864,7 +6862,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             bool rep = http_result_reported_;
             if (!ab && !rep && !use_switch) http_result_reported_ = true;
             pthread_cond_broadcast(&cv_);
-            pthread_mutex_unlock(&mu_);
+            lk3.unlock();
             if (ab || !sink) return;
             if (use_switch) {
                 PROTOCOLDATA_m pd{};
@@ -6895,12 +6893,12 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         {
             std::string hl = u16_to_utf8(host);
             for (char &ch : hl) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
-            pthread_mutex_lock(&g_http_proto_mu);
+            tt::ScopedLock lk3(g_http_proto_mu);
             if (g_http_seen_hosts.find(hl) == g_http_seen_hosts.end()) {
                 if (g_http_seen_hosts.size() < 4096) g_http_seen_hosts.insert(hl);
                 first_host = true;
             }
-            pthread_mutex_unlock(&g_http_proto_mu);
+            lk3.unlock();
         }
         if (sink && !is_aborted()) {
             tt::CallRefs pr;
@@ -6938,10 +6936,10 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         if (!body_to_send) { emit_error(E_OUTOFMEMORY, 0, u""); return; }
         refs.hold(body_to_send, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         bool body_oom = false;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk3(mu_);
         if (post_body_.size() > 0 && !body_to_send->append(post_body_.data(), post_body_.size()))
             body_oom = true;
-        pthread_mutex_unlock(&mu_);
+        lk3.unlock();
         if (body_oom) { refs.undo(body_to_send); body_to_send = nullptr; emit_error(E_OUTOFMEMORY, 0, u""); return; }
 
         std::u16string cur_url = url;
@@ -6996,7 +6994,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             }
             HttpHandles *prev = nullptr;
             bool ab = false;
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk4(mu_);
             if (aborted_) {
                 ab = true;
             } else {
@@ -7004,7 +7002,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                 hh->grab(); /* object ref */
                 http_handles_ = hh;
             }
-            pthread_mutex_unlock(&mu_);
+            lk4.unlock();
             if (prev) { prev->close_now(); prev->drop(); }
             drop_active_hh();
             if (ab) { hh->close_now(); hh->drop(); return; }
@@ -7106,7 +7104,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                 open_http_cache_file(first_chunk, eof_now, refs, wf, ch, cache_path, cache_hf);
 
             bool empty_now = (first_chunk.size() == 0) && eof_now;
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk5(mu_);
             http_status_ = status;
             http_raw_headers_ = std::move(raw_hdrs);
             http_mime_ = std::move(mime);
@@ -7118,7 +7116,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             http_eof_ = eof_now;
             http_is_empty_ = empty_now;
             pthread_cond_broadcast(&cv_);
-            pthread_mutex_unlock(&mu_);
+            lk5.unlock();
 
             /* Deliver header + first data notification */
             if (sink && !is_aborted()) {
@@ -7127,17 +7125,17 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                 if (!sync_mode && (bindf & BINDF_FROMURLMON_m)) { tt::AppCall ac; sink->Switch(&pd); }
                 else http_continue(&pd);
             } else {
-                pthread_mutex_lock(&mu_);
+                tt::ScopedLock lk6(mu_);
                 http_headers_delivered_ = true;
-                pthread_mutex_unlock(&mu_);
+                lk6.unlock();
             }
 
             if (sync_mode) {
                 if (sink && !is_aborted()) {
                     bool emit_res = false;
-                    pthread_mutex_lock(&mu_);
+                    tt::ScopedLock lk6(mu_);
                     if (!http_result_reported_) { http_result_reported_ = true; emit_res = true; }
-                    pthread_mutex_unlock(&mu_);
+                    lk6.unlock();
                     if (emit_res) { tt::AppCall ac; sink->ReportResult(S_OK, 0, nullptr); }
                 }
                 close_cache_file();
@@ -7170,7 +7168,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                     DWORD wr = 0;
                     wf(cache_hf, more.data(), (DWORD)more.size(), &wr, nullptr);
                 }
-                pthread_mutex_lock(&mu_);
+                tt::ScopedLock lk6(mu_);
                 if (data_.append(more.data(), more.size())) {
                     /* appended */
                 } else {
@@ -7180,7 +7178,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                 if (eof_now) http_eof_ = true;
                 http_more_pending_ = false;
                 pthread_cond_broadcast(&cv_);
-                pthread_mutex_unlock(&mu_);
+                lk6.unlock();
                 more = tt::TryBuf{};
                 if (eof_now) close_cache_file();
 
@@ -7218,7 +7216,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         bool has_ar = false, is_empty = false, is_sync = false, ab = false;
         HRESULT saved_err_hr = S_OK;
 
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         ab = aborted_;
         sink_sp = http_sink_;
         neg_sp = http_neg_;
@@ -7236,7 +7234,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         saved_err_hr = http_err_hr_;
         err_w32 = http_err_win32_;
         redir = http_redirect_url_;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
 
         IInternetProtocolSink_m *sink = pin_sp(refs, sink_sp);
         IHttpNegotiate_m *neg = pin_sp(refs, neg_sp);
@@ -7255,11 +7253,11 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                     self->http_post_stream_done_ = true;
                     pthread_cond_broadcast(&self->cv_);
                 }, /*at_end=*/true);
-                pthread_mutex_lock(&mu_);
+                tt::ScopedLock lk3(mu_);
                 inner_addref();
                 rel_u.held(this);
                 post_u.held(this);
-                pthread_mutex_unlock(&mu_);
+                lk3.unlock();
 
                 void *buf = tt_heap_alloc(0x20000, false);
                 auto *body = new (std::nothrow) tt::TryBuf();
@@ -7276,21 +7274,21 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                         if (rhr == S_FALSE) break;
                     }
                 }
-                pthread_mutex_lock(&mu_);
+                tt::ScopedLock lk4(mu_);
                 if (body) post_body_ = std::move(*body);
                 http_post_stream_done_ = true;
                 pthread_cond_broadcast(&cv_);
                 post_u.end();
-                pthread_mutex_unlock(&mu_);
+                lk4.unlock();
                 rel_u.end();
                 inner_release();
                 if (body) refs.undo(body);
                 if (buf) refs.undo(buf);
             } else {
-                pthread_mutex_lock(&mu_);
+                tt::ScopedLock lk3(mu_);
                 http_post_stream_done_ = true;
                 pthread_cond_broadcast(&cv_);
-                pthread_mutex_unlock(&mu_);
+                lk3.unlock();
             }
             if (sink) {
                 WCHAR *gempty = stage_guest_wstr_m(refs, std::u16string{});
@@ -7316,9 +7314,9 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             } else if (gmime) {
                 { tt::AppCall ac; sink->ReportProgress(BINDSTATUS_RAWMIMETYPE_m, gmime); }
             }
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk3(mu_);
             http_headers_delivered_ = true;
-            pthread_mutex_unlock(&mu_);
+            lk3.unlock();
             if (is_empty) {
                 { tt::AppCall ac; sink->ReportData(BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m, 0, 0); }
             } else if (is_sync) {
@@ -7337,9 +7335,9 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
 
         if (state == HSTATE_ERROR) {
             bool emit = false;
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk3(mu_);
             if (!http_result_reported_) { http_result_reported_ = true; emit = true; }
-            pthread_mutex_unlock(&mu_);
+            lk3.unlock();
             if (emit) {
                 WCHAR *gredir = redir.empty() ? nullptr : stage_guest_wstr_m(refs, redir);
                 { tt::AppCall ac; sink->ReportResult(saved_err_hr, err_w32, gredir); }
@@ -7443,10 +7441,10 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         std::u16string ua;
         {
             bool need_ua = false;
-            pthread_mutex_lock(&g_http_proto_mu);
+            tt::ScopedLock lk2(g_http_proto_mu);
             need_ua = !g_http_ua_fetched;
             ua = g_http_ua;
-            pthread_mutex_unlock(&g_http_proto_mu);
+            lk2.unlock();
             if (need_ua && valid_bi) {
                 WCHAR *ua_ptr = nullptr;
                 ULONG fetched = 0;
@@ -7456,10 +7454,10 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                     read_wstr(ua_ptr, ua);
                     tt_CoTaskMemFree(ua_ptr);
                 }
-                pthread_mutex_lock(&g_http_proto_mu);
+                tt::ScopedLock lk3(g_http_proto_mu);
                 g_http_ua_fetched = true;
                 g_http_ua = ua;
-                pthread_mutex_unlock(&g_http_proto_mu);
+                lk3.unlock();
             }
         }
 
@@ -7540,7 +7538,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         std::shared_ptr<IInternetProtocolSink_m> old_sink;
         std::shared_ptr<IHttpNegotiate_m> old_neg;
         std::shared_ptr<IStream_m> old_stm;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         data_ = tt::TryBuf{};
         pos_ = 0;
         aborted_ = false;
@@ -7576,7 +7574,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         http_neg_ = neg_h ? *neg_h : std::shared_ptr<IHttpNegotiate_m>{};
         post_stream_ = post_stm_h ? *post_stm_h : std::shared_ptr<IStream_m>{};
         post_body_ = std::move(*post_body);
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         {
             tt::CallRefs drop_refs;
             pin_sp(drop_refs, old_sink);
@@ -7587,9 +7585,9 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         if (sync_mode) {
             http_worker_main(true);
             HRESULT ret = S_OK;
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk3(mu_);
             if (http_error_) ret = http_err_hr_;
-            pthread_mutex_unlock(&mu_);
+            lk3.unlock();
             return ret;
         }
 
@@ -7605,7 +7603,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         auto gtid = lookup_api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId");
         DWORD tid = gtid ? gtid(hTh) : 0;
         HANDLE stale_h = nullptr;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk3(mu_);
         worker_ready_ = true;
         if (aborted_) {
             stale_h = hTh;
@@ -7614,7 +7612,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             worker_tid_ = tid;
         }
         pthread_cond_broadcast(&cv_);
-        pthread_mutex_unlock(&mu_);
+        lk3.unlock();
         if (stale_h) {
             auto gctid = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
             auto wfso  = lookup_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
@@ -7668,9 +7666,9 @@ public:
             AddRef(); *ppv = static_cast<IWinInetHttpInfo_m *>(&http_info_); return S_OK;
         }
         {
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk2(mu_);
             std::u16string u = last_url_;
-            pthread_mutex_unlock(&mu_);
+            lk2.unlock();
             HRESULT hr = tt_p2_web_moniker_proto_qi(this, u.empty() ? nullptr : reinterpret_cast<const WCHAR *>(u.c_str()),
                                                     200, nullptr, nullptr, giid, ppv);
             if (hr == S_OK) return S_OK;
@@ -7686,18 +7684,18 @@ public:
         SelfPinM<ProtocolObj> self_pin(this);
         std::u16string url;
         if (!read_wstr(szUrl, url)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         last_url_ = url;
         terminated_ = false;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
 
         if (kind_ == ProtoKind::DeCompFilter) {
             auto next = make_com_ref(pOIProtSink, true);
             std::shared_ptr<IInternetProtocolSink_m> old;
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk3(mu_);
             old = std::move(filter_sink_);
             filter_sink_ = std::move(next);
-            pthread_mutex_unlock(&mu_);
+            lk3.unlock();
             return S_OK;
         }
 
@@ -7723,10 +7721,10 @@ public:
                 tt::AppCall ac;
                 pOIProtSink->ReportProgress(30 /* BINDSTATUS_DIRECTBIND */, nullptr);
             }
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk3(mu_);
             bool already = file_started_;
             ULONG prev_sz = (ULONG)data_.size();
-            pthread_mutex_unlock(&mu_);
+            lk3.unlock();
             if (already) {
                 if (pOIProtSink) {
                     tt::AppCall ac;
@@ -7779,12 +7777,12 @@ public:
             }
             tt::UnwindUndo mime_u(mime_alloc, [](void *x) { if (x) tt_CoTaskMemFree(x); });
             static const WCHAR kHtmlMime[] = { 't','e','x','t','/','h','t','m','l', 0 };
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk4(mu_);
             data_ = std::move(body);
             pos_ = 0;
             aborted_ = false;
             file_started_ = true;
-            pthread_mutex_unlock(&mu_);
+            lk4.unlock();
             if (pOIProtSink) {
                 tt::CallRefs pr;
                 WCHAR *gp = stage_guest_wstr_m(pr, p);
@@ -7820,12 +7818,12 @@ public:
             if (!tb.append(raw, sz)) return E_OUTOFMEMORY;
             std::u16string().swap(html);
             std::u16string().swap(body);
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk3(mu_);
             data_ = std::move(tb);
             pos_ = 0;
             aborted_ = false;
             file_started_ = true;
-            pthread_mutex_unlock(&mu_);
+            lk3.unlock();
             if (pOIProtSink) {
                 static const WCHAR kMime[] = { 't','e','x','t','/','h','t','m','l', 0 };
                 tt::CallRefs pr;
@@ -7851,12 +7849,12 @@ public:
             tt::TryBuf tb;
             if (sz > 0 && !tb.append(buf.data(), sz)) return E_OUTOFMEMORY;
             std::vector<uint8_t>().swap(buf);
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk3(mu_);
             data_ = std::move(tb);
             pos_ = 0;
             aborted_ = false;
             file_started_ = true;
-            pthread_mutex_unlock(&mu_);
+            lk3.unlock();
             if (pOIProtSink) {
                 static const WCHAR kMime[] = { 't','e','x','t','/','h','t','m','l', 0 };
                 tt::CallRefs pr;
@@ -7957,12 +7955,12 @@ public:
                 return ehr;
             }
             ULONG sz = (ULONG)body->size();
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk3(mu_);
             data_ = std::move(*body);
             pos_ = 0;
             aborted_ = false;
             file_started_ = true;
-            pthread_mutex_unlock(&mu_);
+            lk3.unlock();
             mk_refs.undo(body);
             if (pOIProtSink) {
                 WCHAR *gcache = stage_guest_wstr_m(mk_refs, cache_name);
@@ -7975,11 +7973,11 @@ public:
 
         if (kind_ == ProtoKind::Js || kind_ == ProtoKind::Mailto || kind_ == ProtoKind::Sysimage ||
             kind_ == ProtoKind::Cdl) {
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk3(mu_);
             data_ = tt::TryBuf{};
             pos_ = 0;
             aborted_ = false;
-            pthread_mutex_unlock(&mu_);
+            lk3.unlock();
             if (pOIProtSink) {
                 DWORD fl = BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m | BSCF_DATAFULLYAVAILABLE_m;
                 { tt::AppCall ac; pOIProtSink->ReportData(fl, 0, 0); }
@@ -8030,11 +8028,11 @@ public:
         chunk.reset();
         if (!ok) return oom ? E_OUTOFMEMORY : INET_E_DOWNLOAD_FAILURE_m;
         ULONG sz = (ULONG)body.size();
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk3(mu_);
         data_ = std::move(body);
         pos_ = 0;
         aborted_ = false;
-        pthread_mutex_unlock(&mu_);
+        lk3.unlock();
         if (pOIProtSink) {
             DWORD fl = BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m | BSCF_DATAFULLYAVAILABLE_m;
             { tt::AppCall ac; pOIProtSink->ReportData(fl, sz, sz); }
@@ -8055,14 +8053,14 @@ public:
             std::shared_ptr<IInternetProtocolSink_m> sink;
             HttpHandles *hh = nullptr;
             bool emit = false;
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk2(mu_);
             if (!http_active_) {
                 aborted_ = true;
-                pthread_mutex_unlock(&mu_);
+                lk2.unlock();
                 return S_OK;
             }
             if (http_result_reported_) {
-                pthread_mutex_unlock(&mu_);
+                lk2.unlock();
                 return INET_E_RESULT_DISPATCHED_m;
             }
             aborted_ = true;
@@ -8072,7 +8070,7 @@ public:
             sink = http_sink_;
             if (http_handles_) { hh = http_handles_; hh->grab(); }
             pthread_cond_broadcast(&cv_);
-            pthread_mutex_unlock(&mu_);
+            lk2.unlock();
             if (hh) { hh->close_now(); hh->drop(); }
             if (emit && sink) {
                 tt::CallRefs refs;
@@ -8080,23 +8078,23 @@ public:
             }
             return S_OK;
         }
-        pthread_mutex_lock(&mu_); aborted_ = true; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); aborted_ = true; lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI Terminate(DWORD) override
     {
         if (kind_ == ProtoKind::Http || kind_ == ProtoKind::Https) {
             http_stop_worker();
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk2(mu_);
             terminated_ = true;
-            pthread_mutex_unlock(&mu_);
+            lk2.unlock();
             return S_OK;
         }
         std::shared_ptr<IInternetProtocolSink_m> old;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         terminated_ = true;
         old = std::move(filter_sink_);
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI Suspend() override { return E_NOTIMPL; }
@@ -8105,9 +8103,9 @@ public:
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
     {
         if (kind_ == ProtoKind::Mk || kind_ == ProtoKind::Res) {
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk2(mu_);
             bool started = file_started_;
-            pthread_mutex_unlock(&mu_);
+            lk2.unlock();
             if (!started) return E_FAIL;
         }
         if (pcbRead) {
@@ -8125,20 +8123,20 @@ public:
             DWORD err_w32 = 0;
             std::u16string redir;
 
-            pthread_mutex_lock(&mu_);
+            tt::ScopedLock lk2(mu_);
             if (aborted_ || !http_active_) {
-                pthread_mutex_unlock(&mu_);
+                lk2.unlock();
                 return S_FALSE;
             }
             size_t avail = (pos_ < data_.size()) ? (data_.size() - pos_) : 0;
             if (cb == 0 && avail > 0) {
-                pthread_mutex_unlock(&mu_);
+                lk2.unlock();
                 return S_OK;
             }
             size_t n = (cb < avail) ? (size_t)cb : avail;
             if (n > 0) {
                 if (!snap.append(data_.data() + pos_, n)) {
-                    pthread_mutex_unlock(&mu_);
+                    lk2.unlock();
                     return E_OUTOFMEMORY;
                 }
                 pos_ += n;
@@ -8160,7 +8158,7 @@ public:
                 err_w32 = http_err_win32_;
                 redir = http_redirect_url_;
             }
-            pthread_mutex_unlock(&mu_);
+            lk2.unlock();
 
             if (n > 0) {
                 memcpy(pv, snap.data(), n);
@@ -8185,18 +8183,18 @@ public:
         }
 
         tt::TryBuf snap;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         size_t avail = (pos_ < data_.size()) ? (data_.size() - pos_) : 0;
         size_t n = (cb < avail) ? (size_t)cb : avail;
         if (n > 0) {
             if (!snap.append(data_.data() + pos_, n)) {
-                pthread_mutex_unlock(&mu_);
+                lk2.unlock();
                 return E_OUTOFMEMORY;
             }
             pos_ += n;
         }
         bool eof = (pos_ >= data_.size());
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (n > 0) memcpy(pv, snap.data(), n);
         if (pcbRead) *pcbRead = (ULONG)n;
         if (kind_ == ProtoKind::File) return (n > 0 && !(n < cb && eof)) ? S_OK : S_FALSE;
@@ -8206,36 +8204,36 @@ public:
     HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPosition) override
     {
         if (plibNewPosition && !tt_mem_writable(plibNewPosition, sizeof(ULONGLONG))) return E_POINTER;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         int64_t base = 0;
         if (dwOrigin == 0) base = 0;
         else if (dwOrigin == 1) base = (int64_t)pos_;
         else if (dwOrigin == 2) base = (int64_t)data_.size();
-        else { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
+        else { lk2.unlock(); return E_INVALIDARG; }
         int64_t next = 0;
         if (!tt::checked_add(base, (int64_t)dlibMove, &next) || next < 0) {
-            pthread_mutex_unlock(&mu_);
+            lk2.unlock();
             return STG_E_INVALIDFUNCTION_m;
         }
         if ((uint64_t)next > data_.size()) next = (int64_t)data_.size();
         pos_ = (size_t)next;
         ULONGLONG out = (ULONGLONG)pos_;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (plibNewPosition) *plibNewPosition = out;
         return S_OK;
     }
 
     HRESULT WINAPI LockRequest(DWORD) override
     {
-        pthread_mutex_lock(&mu_); locked_ = true; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); locked_ = true; lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI UnlockRequest() override
     {
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         if (kind_ == ProtoKind::File && terminated_ && locked_) pos_ = 0;
         locked_ = false;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         return S_OK;
     }
 
@@ -8297,10 +8295,10 @@ public:
         if (!pcbBuf || !tt_mem_writable(pcbBuf, sizeof(ULONG))) return E_INVALIDARG;
         ULONG cap = *pcbBuf;
         std::shared_ptr<tt::TryBuf> val;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         auto it = opts_.find(dwOption);
         if (it != opts_.end()) val = it->second;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (!val) {
             *pcbBuf = 0;
             return S_OK;
@@ -8330,10 +8328,10 @@ public:
             if (!sp->append(pBuffer, cbBuf)) return E_OUTOFMEMORY;
         }
         std::shared_ptr<tt::TryBuf> old;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         old = std::move(opts_[dwOption]);
         opts_[dwOption] = std::move(sp);
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         return S_OK;
     }
 };
@@ -8445,7 +8443,7 @@ public:
         PFNIMGCTXCALLBACK_m cb = nullptr;
         void *priv = nullptr;
         bool fire = false;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         url_ = std::move(u);
         state_ = IMGLOAD_COMPLETE_m | IMGBITS_TOTAL_m | IMGCHG_COMPLETE_m | (has_img ? (IMGCHG_SIZE_m | IMGCHG_VIEW_m) : 0u);
         old_f = frame_;
@@ -8455,7 +8453,7 @@ public:
             priv = cb_priv_;
             fire = true;
         }
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (old_f) old_f->release();
         if (fire && cb && tt_code_callable((const void *)cb)) {
             tt::CallRefs refs;
@@ -8471,14 +8469,14 @@ public:
         PFNIMGCTXCALLBACK_m cb = nullptr;
         void *priv = nullptr;
         bool fire = false;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         chg_mask_ = (chg_mask_ | (ulChgOn & IMGCHG_MASK_m)) & ~(ulChgOff & IMGCHG_MASK_m);
         if (fSignal && cb_ && (state_ & chg_mask_ & IMGCHG_MASK_m)) {
             cb = cb_;
             priv = cb_priv_;
             fire = true;
         }
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (fire && cb && tt_code_callable((const void *)cb)) {
             tt::CallRefs refs;
             AddRef();
@@ -8491,19 +8489,19 @@ public:
     HRESULT WINAPI SetCallback(PFNIMGCTXCALLBACK_m pfn, void *pvPrivateData) override
     {
         if (pfn && !tt_code_callable((const void *)pfn)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         cb_ = pfn;
         cb_priv_ = pvPrivateData;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI Disconnect() override
     {
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         cb_ = nullptr;
         cb_priv_ = nullptr;
         chg_mask_ = 0;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI GetUpdateRects(RECT_m *prc, RECT_m *, LONG *pcrc) override
@@ -8517,11 +8515,11 @@ public:
     {
         if (pulState && !tt_mem_writable(pulState, sizeof(ULONG))) return E_POINTER;
         if (psize && !tt_mem_writable(psize, sizeof(SIZE_m))) return E_POINTER;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         ULONG st = state_;
         SIZE_m sz = frame_ ? frame_->sz : SIZE_m{ 0, 0 };
         if (fClearChanges) state_ &= ~IMGCHG_MASK_m;
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (pulState) *pulState = st;
         if (psize) *psize = sz;
         return S_OK;
@@ -8575,10 +8573,10 @@ public:
         int64_t dh = (int64_t)rc.bottom - (int64_t)rc.top;
         if (dw < INT32_MIN || dw > INT32_MAX || dh < INT32_MIN || dh > INT32_MAX) return E_INVALIDARG;
         ImgPixels *f = nullptr;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         f = frame_;
         if (f) f->add_ref();
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (!f) return S_OK;
         HRESULT hr = blit_frame(hdc, f, rc.left, rc.top, (INT)dw, (INT)dh, 0, 0, f->sz.cx, f->sz.cy, 0x00CC0020u /* SRCCOPY */);
         f->release();
@@ -8594,10 +8592,10 @@ public:
     {
         if (!hdc) return E_INVALIDARG;
         ImgPixels *f = nullptr;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         f = frame_;
         if (f) f->add_ref();
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         if (!f) return S_OK;
         HRESULT hr = blit_frame(hdc, f, dstX, dstY, dstXE, dstYE, srcX, srcY, srcXE, srcYE, dwROP);
         f->release();
@@ -8674,21 +8672,21 @@ public:
         SelfPinM<PropertyPageObj> pin(this);
         auto next = make_com_ref(pPageSite, true);
         std::shared_ptr<tt::IUnknown> old;
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         old = std::move(page_site_);
         page_site_ = std::move(next);
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI Activate(HWND, const RECT_m *pRect, BOOL) override
     {
         if (!pRect || !tt_mem_readable(pRect, sizeof(RECT_m))) return E_POINTER;
-        pthread_mutex_lock(&mu_); active_ = true; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); active_ = true; lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI Deactivate() override
     {
-        pthread_mutex_lock(&mu_); active_ = false; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); active_ = false; lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI GetPageInfo(PROPPAGEINFO_m *pPageInfo) override
@@ -8723,9 +8721,9 @@ public:
                 next->push_back(make_com_ref(u, true));
             }
         }
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk2(mu_);
         objects_.swap(*next);
-        pthread_mutex_unlock(&mu_);
+        lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI Show(UINT) override { return S_OK; }
@@ -8736,12 +8734,12 @@ public:
     }
     HRESULT WINAPI IsPageDirty() override
     {
-        pthread_mutex_lock(&mu_); bool d = dirty_; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); bool d = dirty_; lk2.unlock();
         return d ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Apply() override
     {
-        pthread_mutex_lock(&mu_); dirty_ = false; pthread_mutex_unlock(&mu_);
+        tt::ScopedLock lk2(mu_); dirty_ = false; lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI Help(const WCHAR *) override { return E_NOTIMPL; }
@@ -8780,7 +8778,7 @@ class DwnBindInfoObj final : public IInternetBindInfo_m {
             SelfPinM<DwnBindInfoObj> pin(o_);
             auto next = make_com_ref(s, true);
             std::shared_ptr<tt::IUnknown> old;
-            pthread_mutex_lock(&o_->mu_); old = std::move(o_->site_); o_->site_ = std::move(next); pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); old = std::move(o_->site_); o_->site_ = std::move(next); lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **ppv) override
@@ -8789,7 +8787,7 @@ class DwnBindInfoObj final : public IInternetBindInfo_m {
             GUID giid{};
             if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
             tt::CallRefs refs;
-            pthread_mutex_lock(&o_->mu_); auto keep = o_->site_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); auto keep = o_->site_; lk2.unlock();
             if (!keep) return E_FAIL;
             auto *kp = pin_sp(refs, keep);
             if (!kp) return E_OUTOFMEMORY;
@@ -8889,7 +8887,7 @@ class GenericWebObj final : public IDispatch {
             SelfPinM<GenericWebObj> pin(o_);
             auto next = make_com_ref(s, true);
             std::shared_ptr<tt::IUnknown> old;
-            pthread_mutex_lock(&o_->mu_); old = std::move(o_->site_); o_->site_ = std::move(next); pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); old = std::move(o_->site_); o_->site_ = std::move(next); lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **ppv) override
@@ -8898,7 +8896,7 @@ class GenericWebObj final : public IDispatch {
             GUID giid{};
             if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
             tt::CallRefs refs;
-            pthread_mutex_lock(&o_->mu_); auto keep = o_->site_; pthread_mutex_unlock(&o_->mu_);
+            tt::ScopedLock lk2(o_->mu_); auto keep = o_->site_; lk2.unlock();
             if (!keep) return E_FAIL;
             auto *kp = pin_sp(refs, keep);
             if (!kp) return E_OUTOFMEMORY;

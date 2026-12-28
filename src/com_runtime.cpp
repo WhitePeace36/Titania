@@ -3076,16 +3076,19 @@ public:
         if (!tt_probe_com_iface(obj, 3, true)) return E_INVALIDARG;
         SelfPin pin(this);
         { tt::AppCall app; obj->AddRef(); }
-        pthread_mutex_lock(&lock_); bound_.push_back(obj); pthread_mutex_unlock(&lock_);
+        { tt::ScopedLock lk(lock_); bound_.push_back(obj); }
         return S_OK;
     }
     HRESULT WINAPI RevokeObjectBound(tt::IUnknown *obj) override
     {
         if (!obj) return E_INVALIDARG;
-        pthread_mutex_lock(&lock_);
-        for (size_t i = 0; i < bound_.size(); i++)
-            if (bound_[i] == obj) { bound_.erase(bound_.begin() + (long)i); pthread_mutex_unlock(&lock_); tt::com_release_safe(obj); return S_OK; }
-        pthread_mutex_unlock(&lock_);
+        bool found = false;
+        {
+            tt::ScopedLock lk(lock_);
+            for (size_t i = 0; i < bound_.size(); i++)
+                if (bound_[i] == obj) { bound_.erase(bound_.begin() + (long)i); found = true; break; }
+        }
+        if (found) { tt::com_release_safe(obj); return S_OK; }
         return MK_E_NOTBOUND;
     }
     HRESULT WINAPI ReleaseBoundObjects() override
@@ -3095,17 +3098,19 @@ public:
         if (!b) {
             for (;;) {
                 tt::IUnknown *o = nullptr;
-                pthread_mutex_lock(&lock_);
-                if (!bound_.empty()) { o = bound_.back(); bound_.pop_back(); }
-                pthread_mutex_unlock(&lock_);
+                {
+                    tt::ScopedLock lk(lock_);
+                    if (!bound_.empty()) { o = bound_.back(); bound_.pop_back(); }
+                }
                 if (!o) break;
                 tt::com_release_safe(o);
             }
             return S_OK;
         }
-        pthread_mutex_lock(&lock_);
-        b->v.swap(bound_);
-        pthread_mutex_unlock(&lock_);
+        {
+            tt::ScopedLock lk(lock_);
+            b->v.swap(bound_);
+        }
         if (b->v.empty()) { delete b; return S_OK; }
         tt::UnwindUndo b_u(b, [](void *p) {
             auto *bp = static_cast<Batch *>(p);
@@ -3132,10 +3137,11 @@ public:
         if (!tt_mem_readable(o, cb)) return E_POINTER;
         uint8_t buf[sizeof opts_];
         memcpy(buf, o, cb);
-        pthread_mutex_lock(&lock_);
-        memcpy(&opts_, buf, cb);
-        opts_.cbStruct = sizeof opts_;
-        pthread_mutex_unlock(&lock_);
+        {
+            tt::ScopedLock lk(lock_);
+            memcpy(&opts_, buf, cb);
+            opts_.cbStruct = sizeof opts_;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetBindOptions(BIND_OPTS3 *o) override
@@ -3147,9 +3153,10 @@ public:
         if (n < sizeof(DWORD)) return E_INVALIDARG;
         if (!tt_mem_writable(o, n)) return E_POINTER;
         BIND_OPTS3 tmp;
-        pthread_mutex_lock(&lock_);
-        tmp = opts_;
-        pthread_mutex_unlock(&lock_);
+        {
+            tt::ScopedLock lk(lock_);
+            tmp = opts_;
+        }
         tmp.cbStruct = n;
         memcpy(o, &tmp, n);
         return S_OK;
@@ -3183,23 +3190,24 @@ public:
         if (phr < 0) return phr;
         tt::UnwindUndo dup_undo(dup, [](void *p) { if (p) tt_heap_free(p); });
         { tt::AppCall app; obj->AddRef(); }
-        pthread_mutex_lock(&lock_);
-        long i = find_param(dup);
         tt::IUnknown *old = nullptr;
-        if (i >= 0) {
-            if (params_[(size_t)i].in_use == 0) {
-                old = params_[(size_t)i].obj;
-                params_[(size_t)i].obj = obj;
+        {
+            tt::ScopedLock lk(lock_);
+            long i = find_param(dup);
+            if (i >= 0) {
+                if (params_[(size_t)i].in_use == 0) {
+                    old = params_[(size_t)i].obj;
+                    params_[(size_t)i].obj = obj;
+                } else {
+                    params_[(size_t)i].revoked = true;
+                    params_.push_back({ dup, obj, next_param_id_++, 0, false });
+                    dup = nullptr;
+                }
             } else {
-                params_[(size_t)i].revoked = true;
                 params_.push_back({ dup, obj, next_param_id_++, 0, false });
                 dup = nullptr;
             }
-        } else {
-            params_.push_back({ dup, obj, next_param_id_++, 0, false });
-            dup = nullptr;
         }
-        pthread_mutex_unlock(&lock_);
         dup_undo.end();
         if (dup) tt_heap_free(dup);
         if (old) tt::com_release_safe(old);
@@ -3209,17 +3217,18 @@ public:
     {
         WCHAR *drop_key = nullptr;
         tt::IUnknown *drop_obj = nullptr;
-        pthread_mutex_lock(&lock_);
-        for (size_t j = 0; j < params_.size(); j++) {
-            if (params_[j].id != id) continue;
-            if (--params_[j].in_use == 0 && params_[j].revoked) {
-                drop_key = params_[j].key;
-                drop_obj = params_[j].obj;
-                params_.erase(params_.begin() + (long)j);
+        {
+            tt::ScopedLock lk(lock_);
+            for (size_t j = 0; j < params_.size(); j++) {
+                if (params_[j].id != id) continue;
+                if (--params_[j].in_use == 0 && params_[j].revoked) {
+                    drop_key = params_[j].key;
+                    drop_obj = params_[j].obj;
+                    params_.erase(params_.begin() + (long)j);
+                }
+                break;
             }
-            break;
         }
-        pthread_mutex_unlock(&lock_);
         if (drop_key) tt_heap_free(drop_key);
         if (drop_obj) tt::com_release_safe(drop_obj);
     }
@@ -3235,13 +3244,16 @@ public:
         struct ParamPin { BindCtx *self; uint64_t id; };
         ParamPin *pin = new (std::nothrow) ParamPin{ this, 0 };
         if (!pin) return E_OUTOFMEMORY;
-        pthread_mutex_lock(&lock_);
-        long i = find_param(kcopy.get());
-        if (i < 0) { pthread_mutex_unlock(&lock_); delete pin; return E_FAIL; }
-        tt::IUnknown *obj = params_[(size_t)i].obj;
-        uint64_t id = params_[(size_t)i].id;
-        params_[(size_t)i].in_use++;
-        pthread_mutex_unlock(&lock_);
+        tt::IUnknown *obj = nullptr;
+        uint64_t id = 0;
+        {
+            tt::ScopedLock lk(lock_);
+            long i = find_param(kcopy.get());
+            if (i < 0) { delete pin; return E_FAIL; }
+            obj = params_[(size_t)i].obj;
+            id = params_[(size_t)i].id;
+            params_[(size_t)i].in_use++;
+        }
         kcopy.reset();   /* free before guest AppCall so SEH unwind cannot leak it */
         pin->id = id;
         AddRef();
@@ -3273,18 +3285,19 @@ public:
         HRESULT phr = peek_dup_wstr(key, false, &kraw);
         if (phr < 0) return phr;
         std::unique_ptr<WCHAR, decltype(&free)> kcopy(kraw, free);
-        pthread_mutex_lock(&lock_);
-        long i = find_param(kcopy.get());
-        if (i < 0) { pthread_mutex_unlock(&lock_); return E_FAIL; }
         WCHAR *drop_key = nullptr;
         tt::IUnknown *drop_obj = nullptr;
-        params_[(size_t)i].revoked = true;
-        if (params_[(size_t)i].in_use == 0) {
-            drop_key = params_[(size_t)i].key;
-            drop_obj = params_[(size_t)i].obj;
-            params_.erase(params_.begin() + i);
+        {
+            tt::ScopedLock lk(lock_);
+            long i = find_param(kcopy.get());
+            if (i < 0) return E_FAIL;
+            params_[(size_t)i].revoked = true;
+            if (params_[(size_t)i].in_use == 0) {
+                drop_key = params_[(size_t)i].key;
+                drop_obj = params_[(size_t)i].obj;
+                params_.erase(params_.begin() + i);
+            }
         }
-        pthread_mutex_unlock(&lock_);
         kcopy.reset();
         if (drop_key) tt_heap_free(drop_key);
         if (drop_obj) tt::com_release_safe(drop_obj);

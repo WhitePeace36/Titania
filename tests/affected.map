@@ -19511,3 +19511,15 @@ src/msxml_http.cpp                    ^test_h24_net_1440\b
 src/crypto.cpp                        ^test_h24_net_1440\b
 src/crypto_cng_props.inc              ^test_h24_net_1440\b
 tests/test_h24_net_1440.c             ^test_h24_net_1440\b
+# test_h24_com_p14_1440: Hunt 24 P1-4 ScopedLock/tt_cond_wait_look cluster + comctl32 ImageList_Merge >4096
+src/winrt_classes_ext.cpp             ^test_h24_com_p14_1440\b
+src/wmi.cpp                           ^test_h24_com_p14_1440\b
+src/p2_web_mshtml_classes.cpp         ^test_h24_com_p14_1440\b
+src/coremessaging.cpp                 ^test_h24_com_p14_1440\b
+src/com_runtime.cpp                   ^test_h24_com_p14_1440\b
+src/oleclip.cpp                       ^test_h24_com_p14_1440\b
+src/msi_ext.cpp                       ^test_h24_com_p14_1440\b
+src/shell32_pidl.cpp                  ^test_h24_com_p14_1440\b
+src/p4_satellites.cpp                 ^test_h24_com_p14_1440\b
+src/comctl32.cpp                      ^test_h24_com_p14_1440\b
+tests/test_h24_com_p14_1440.c         ^test_h24_com_p14_1440\b
