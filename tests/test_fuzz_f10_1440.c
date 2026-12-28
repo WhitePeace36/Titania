@@ -69,7 +69,7 @@ static void test_ntmarta_f10(void)
 
     typedef ACCESS_RIGHTS (WINAPI *pMask2Actrl)(ACCESS_MASK, SE_OBJECT_TYPE, BOOL, void *);
     typedef DWORD (WINAPI *pSD2Acc)(SE_OBJECT_TYPE, PSECURITY_DESCRIPTOR, PVOID *, PVOID *, LPWSTR *, LPWSTR *);
-    typedef DWORD (WINAPI *pAcc2SD)(SE_OBJECT_TYPE, PVOID, PVOID, LPCWSTR, LPCWSTR, PVOID, PVOID, PSECURITY_DESCRIPTOR *, PULONG);
+    typedef DWORD (WINAPI *pAcc2SD)(SE_OBJECT_TYPE, SECURITY_INFORMATION, PVOID, PVOID, LPCWSTR, LPCWSTR, DWORD, PSECURITY_DESCRIPTOR *, PULONG);
     typedef DWORD (WINAPI *pAcc2SecDesc)(PVOID, PVOID, LPCWSTR, LPCWSTR, PSECURITY_DESCRIPTOR *);
     typedef DWORD (WINAPI *pAcl2Acc)(PACL, void *, PVOID *);
     typedef DWORD (WINAPI *pSetEntriesAList)(ULONG, void *, ULONG, LPCWSTR, void *, void *, void *, void **);
@@ -121,34 +121,41 @@ static void test_ntmarta_f10(void)
     DWORD sr_sz = sizeof(sr_sd);
     CHECK(MakeSelfRelativeSD(&abs_sd, sr_sd, &sr_sz), "MakeSelfRelativeSD");
 
-    /* 42b. AccConvertAccessToSD: arg 8 = PSECURITY_DESCRIPTOR*, arg 9 = PULONG */
+    /* 42b. AccConvertAccessToSD: Win11 26100 (ObjectType, SecurityInfo, pAccess, pAudit, lpOwner, lpGroup, dwFlags, ppSD, pSDSize) */
     PVOID al = NULL;
     DWORD err = fnSD2Acc(SE_KERNEL_OBJECT, sr_sd, &al, NULL, NULL, NULL);
     CHECK(err == ERROR_SUCCESS && al != NULL, "AccConvertSDToAccess err=%lu", (unsigned long)err);
     if (err == ERROR_SUCCESS && al) {
         PSECURITY_DESCRIPTOR out_sd = NULL;
         ULONG out_len = 0xCAFEBABEu;
-        err = fnAcc2SD(SE_KERNEL_OBJECT, al, NULL, NULL, NULL, NULL, NULL, &out_sd, &out_len);
+        err = fnAcc2SD(SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, al, NULL, NULL, NULL, 0, &out_sd, &out_len);
         CHECK(err == ERROR_SUCCESS && out_sd != NULL && IsValidSecurityDescriptor(out_sd),
               "AccConvertAccessToSD err=%lu sd=%p", (unsigned long)err, out_sd);
         if (out_sd) {
-            DWORD actual_len = GetSecurityDescriptorLength(out_sd);
-            CHECK(out_len == actual_len && out_len >= 20u && out_len < 4096u,
-                  "AccConvertAccessToSD len=%lu actual=%lu", (unsigned long)out_len, (unsigned long)actual_len);
+            SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
+            DWORD rev = 0;
+            CHECK(GetSecurityDescriptorControl(out_sd, &ctrl, &rev) && ctrl == 0x0104u,
+                  "AccConvertAccessToSD abs ctrl=0x%04x (expected 0x0104)", (unsigned)ctrl);
+            ULONG expected_len = (ULONG)(sizeof(void *) == 8 ? 68u : 48u);
+            CHECK(out_len == expected_len,
+                  "AccConvertAccessToSD len=%lu expected=%lu", (unsigned long)out_len, (unsigned long)expected_len);
             LocalFree(out_sd);
         }
 
-        /* Optional arg 9 == NULL still succeeds */
+        /* Win11 26100: pSDSize == NULL -> ERROR_INVALID_PARAMETER (87) */
         out_sd = NULL;
-        err = fnAcc2SD(SE_KERNEL_OBJECT, al, NULL, NULL, NULL, NULL, NULL, &out_sd, NULL);
-        CHECK(err == ERROR_SUCCESS && out_sd != NULL && IsValidSecurityDescriptor(out_sd),
+        err = fnAcc2SD(SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, al, NULL, NULL, NULL, 0, &out_sd, NULL);
+        CHECK(err == ERROR_INVALID_PARAMETER && out_sd == NULL,
               "AccConvertAccessToSD(NULL len) err=%lu", (unsigned long)err);
-        if (out_sd) LocalFree(out_sd);
 
         /* Arg 8 == NULL -> ERROR_INVALID_PARAMETER */
         out_len = 123;
-        CHECK(fnAcc2SD(SE_KERNEL_OBJECT, al, NULL, NULL, NULL, NULL, NULL, NULL, &out_len) == ERROR_INVALID_PARAMETER,
+        CHECK(fnAcc2SD(SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, al, NULL, NULL, NULL, 0, NULL, &out_len) == ERROR_INVALID_PARAMETER,
               "AccConvertAccessToSD(NULL ppSD) -> ERROR_INVALID_PARAMETER");
+
+        /* Missing required pointer for requested SecurityInfo bit -> ERROR_INVALID_PARAMETER */
+        CHECK(fnAcc2SD(SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, 0, &out_sd, &out_len) == ERROR_INVALID_PARAMETER,
+              "AccConvertAccessToSD(DACL_SI, NULL al) -> ERROR_INVALID_PARAMETER");
 
         LocalFree(al);
     }
@@ -267,7 +274,7 @@ static void test_ntdll_sec_f10(HMODULE nt)
     typedef BOOLEAN (WINAPI *pOwnerPres)(const void *);
     typedef BOOLEAN (WINAPI *pNormSd)(PVOID *, ULONG, PVOID *, ULONG *, BOOLEAN);
     typedef LONG    (WINAPI *pReplSid)(PVOID, const void *, const void *, ULONG *);
-    typedef LONG    (WINAPI *pMergeSec)(const void *, const void *, PVOID, ULONG *);
+    typedef LONG    (WINAPI *pMergeSec)(const ACL *, const ACL *, PACL *, BOOLEAN);
 
     pAddResAce fnAddRes    = (pAddResAce)(void *)GetProcAddress(nt, "RtlAddResourceAttributeAce");
     pAddScoped fnAddScoped = (pAddScoped)(void *)GetProcAddress(nt, "RtlAddScopedPolicyIDAce");
@@ -452,14 +459,13 @@ static void test_ntdll_sec_f10(HMODULE nt)
               "45f diff-len shrink repl=%lu", (unsigned long)repl);
     }
 
-    /* 45g: RtlpMergeSecurityAttributeInformation(NULL, NULL, buf, &len) -> STATUS_SUCCESS (0) */
+    /* 45g: RtlpMergeSecurityAttributeInformation(NULL, NULL, &outAcl, FALSE) -> STATUS_SUCCESS (0) */
     {
-        BYTE mbuf[64];
-        ULONG mlen = sizeof(mbuf);
-        CHECK(fnMergeSec(NULL, NULL, mbuf, &mlen) == 0 && mlen == 0u,
-              "45g RtlpMergeSecurityAttributeInformation(NULL,NULL) -> 0, len=%lu", (unsigned long)mlen);
-        CHECK(fnMergeSec(NULL, NULL, mbuf, NULL) == (LONG)0xC000000Du,
-              "45g RtlpMergeSecurityAttributeInformation(NULL out_len) -> STATUS_INVALID_PARAMETER");
+        PACL merged = (PACL)(uintptr_t)0x1234;
+        CHECK(fnMergeSec(NULL, NULL, &merged, FALSE) == 0 && merged == NULL,
+              "45g RtlpMergeSecurityAttributeInformation(NULL,NULL) -> 0, out=%p", (void *)merged);
+        CHECK(fnMergeSec(NULL, NULL, NULL, FALSE) == (LONG)0xC000000Du,
+              "45g RtlpMergeSecurityAttributeInformation(NULL ppMerged) -> STATUS_INVALID_PARAMETER");
     }
 }
 

@@ -176,7 +176,7 @@ static int no_memory(void)
     CHECK(DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &only, READ_CONTROL, FALSE, 0), "fewer rights");
     SetLastError(0xdead);
     CHECK(!DuplicateHandle(GetCurrentProcess(), only, GetCurrentProcess(), &dup, SYNCHRONIZE, FALSE, 0) && GetLastError() == ERROR_ACCESS_DENIED, "more rights");
-    HANDLE plain = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE plain = CreateEventW(NULL, TRUE, FALSE, L"Local\\tt_sdkept_nomem_ev");
     int before = entries(plain);
     SetLastError(0xdead);
     CHECK(!SetKernelObjectSecurity(plain, DACL_SECURITY_INFORMATION, with(0, SYNCHRONIZE)->lpSecurityDescriptor) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY, "a change that cannot be kept");

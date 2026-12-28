@@ -320,7 +320,7 @@ static void test_unf3_actrl_protected(void)
     CHECK(pSetSec && pGetExW && pGetExA && pConvW, "advapi32 ACTRL procs");
     if (!pSetSec || !pGetExW || !pGetExA || !pConvW) return;
 
-    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, L"Local\\tt_h7_unify_ev");
     CHECK(ev != NULL, "CreateEventW");
     if (!ev) return;
 

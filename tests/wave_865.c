@@ -380,7 +380,7 @@ static void test_advapi32(void)
     typedef DWORD (WINAPI *ssie_w_t)(HANDLE, int, DWORD, LPCWSTR, void *, void *, LPCWSTR, LPCWSTR, void *);
     ssie_w_t pSsieW = (ssie_w_t)gpa("advapi32.dll", "SetSecurityInfoExW");
     if (pSsieW) {
-        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, L"Local\\tt_wave865_ssie_ev");
         CHECK(ev != NULL, "CreateEventW for SetSecurityInfoExW");
         if (ev) {
             CHECK(pSsieW(ev, 6 /* SE_KERNEL_OBJECT */, OWNER_SECURITY_INFORMATION, NULL, NULL, NULL,

@@ -1006,7 +1006,7 @@ static void test_object_security(void)
 
     /* kernel objects: the defaults; invalid handles fail (bug: SetKernelObjectSecurity said TRUE for anything) */
     {
-        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, L"Local\\tt_sec_kobj_ev1");
         CHECK(GetKernelObjectSecurity(ev, OWNER_SECURITY_INFORMATION, buf, sizeof buf, &need));
         sprintf(want, "O:%s", uac ? me : "BA"); CHECK(!strcmp(sd_str(buf, OWNER_SECURITY_INFORMATION), want));
         need = 0; SetLastError(0xdeadbeef);
@@ -2171,7 +2171,7 @@ static void test_sddl_r2(void)
      * getters leave their outputs alone for an absent part) */
     {
         BYTE lw[SECURITY_MAX_SID_SIZE], buf[256], abuf[64]; DWORD sl = sizeof lw, need; PACL a = (PACL)abuf, got = (PACL)1; BOOL pr = 5, df = 5;
-        HANDLE e = CreateEventA(NULL, TRUE, FALSE, NULL);
+        HANDLE e = CreateEventA(NULL, TRUE, FALSE, "Local\\tt_sec_label_ev1");
         CHECK(GetKernelObjectSecurity(e, LABEL_SECURITY_INFORMATION, buf, sizeof buf, &need));
         /* Win11 26100: when absent, GetSecurityDescriptor{D,S}acl leaves *pAcl untouched and clears *lpbDefaulted to FALSE */
         CHECK(GetSecurityDescriptorSacl(buf, &pr, &got, &df) && !pr && got == (PACL)1 && !df);
@@ -3004,7 +3004,7 @@ static void test_parity_tokens_and_probes(void)
     const NTSTATUS ST_BAD_TOK_TYPE = (NTSTATUS)0xC00000A8;
     const NTSTATUS ST_GUARD = (NTSTATUS)0x80000001;
 
-    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, "Local\\tt_sec_a18_ev1");
     HANDLE proc_tok = NULL, imp = NULL;
     CHECK(ev != NULL);
     CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &proc_tok) && proc_tok);

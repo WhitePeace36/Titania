@@ -307,83 +307,106 @@ static void test_ntmarta_auto_inherit_req(HMODULE nt)
     CHECK(rd16_le(sd_null + 2) == 0x8004u, "NULL handle leaves Control untouched (0x%04x)", rd16_le(sd_null + 2));
 
     if (hf != INVALID_HANDLE_VALUE) {
-        /* 3b. Writable SD + DACL_SECURITY_INFORMATION sets SE_DACL_AUTO_INHERIT_REQ (0x0100) + round-trips */
-        BYTE sd1[256];
-        ULONG sz1 = build_sample_sd(sd1, sizeof sd1, 0, 0);
-        DWORD err = fnSetH(hf, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, sd1);
-        CHECK(err == ERROR_SUCCESS, "AccRewriteSetHandleRights(file, DACL) err=%lu", (unsigned long)err);
-        CHECK(rd16_le(sd1 + 2) == 0x8104u, "SE_DACL_AUTO_INHERIT_REQ set: ctrl=0x%04x (expected 0x8104)",
-              rd16_le(sd1 + 2));
+        /* 3b-file. Win11 26100: SE_FILE_OBJECT rejects self-relative SD with 1338, accepts absolute SD */
+        BYTE sd_rel_file[256];
+        build_sample_sd(sd_rel_file, sizeof sd_rel_file, 0, 0);
+        DWORD err = fnSetH(hf, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, sd_rel_file);
+        CHECK(err == ERROR_INVALID_SECURITY_DESCR && rd16_le(sd_rel_file + 2) == 0x8004u,
+              "AccRewriteSetHandleRights(file, self-rel) -> 1338, got err=%lu ctrl=0x%04x",
+              (unsigned long)err, rd16_le(sd_rel_file + 2));
 
-        /* End-to-end Win11 FNV-1a parity: AccRewriteSetHandleRights -> RtlNormalizeSecurityDescriptor (72B) */
-        PVOID cur = sd1, norm = NULL;
-        ULONG nlen = 0;
-        CHECK(fnNorm(&cur, sz1, &norm, &nlen, FALSE) == TRUE && norm != NULL && nlen == 72u,
-              "norm after AccRewrite (72B): nlen=%lu", (unsigned long)nlen);
-        if (norm) {
-            uint64_t h = fnv1a_64(norm, nlen);
-            CHECK(h == 0x3397e820a2a451beULL, "Win11 s5:10/s6:6 hash=%016llx expected=3397e820a2a451be",
-                  (unsigned long long)h);
-            HeapFree(GetProcessHeap(), 0, norm);
-        }
+        SECURITY_DESCRIPTOR abs_file;
+        BYTE acl_f[64];
+        memset(acl_f, 0, sizeof acl_f);
+        InitializeAcl((PACL)acl_f, sizeof acl_f, ACL_REVISION);
+        AddAccessAllowedAce((PACL)acl_f, ACL_REVISION, FILE_ALL_ACCESS, (PSID)(uintptr_t)kSidWorld);
+        InitializeSecurityDescriptor(&abs_file, SECURITY_DESCRIPTOR_REVISION);
+        SetSecurityDescriptorDacl(&abs_file, TRUE, (PACL)acl_f, FALSE);
+        err = fnSetH(hf, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, &abs_file);
+        CHECK(err == ERROR_SUCCESS, "AccRewriteSetHandleRights(file, abs) err=%lu", (unsigned long)err);
 
-        /* End-to-end Win11 FNV-1a parity: 2-ACE SD (92B) */
-        BYTE sd2[256];
-        ULONG sz2 = build_sample_sd(sd2, sizeof sd2, 1, 1);
-        err = fnSetH(hf, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, sd2);
-        CHECK(err == ERROR_SUCCESS && rd16_le(sd2 + 2) == 0x8104u,
-              "AccRewriteSetHandleRights 2-ACE err=%lu ctrl=0x%04x", (unsigned long)err, rd16_le(sd2 + 2));
-        cur = sd2; norm = NULL; nlen = 0;
-        CHECK(fnNorm(&cur, sz2, &norm, &nlen, FALSE) == TRUE && norm != NULL && nlen == 92u,
-              "norm after AccRewrite (92B): nlen=%lu", (unsigned long)nlen);
-        if (norm) {
-            uint64_t h = fnv1a_64(norm, nlen);
-            CHECK(h == 0xaa91365770b6cfd8ULL, "Win11 s8:22 hash=%016llx expected=aa91365770b6cfd8",
-                  (unsigned long long)h);
-            HeapFree(GetProcessHeap(), 0, norm);
-        }
+        /* 3b. Named SE_KERNEL_OBJECT + self-relative SD sets SE_DACL_AUTO_INHERIT_REQ (0x0100) + round-trips */
+        HANDLE hev = CreateEventW(NULL, TRUE, FALSE, L"Local\\tt_f16_acc_ev");
+        CHECK(hev != NULL, "CreateEventW named for AccRewriteSetHandleRights");
+        if (hev) {
+            BYTE sd1[256];
+            ULONG sz1 = build_sample_sd(sd1, sizeof sd1, 0, 0);
+            err = fnSetH(hev, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, sd1);
+            CHECK(err == ERROR_SUCCESS, "AccRewriteSetHandleRights(named ev, DACL) err=%lu", (unsigned long)err);
+            CHECK(rd16_le(sd1 + 2) == 0x8104u, "SE_DACL_AUTO_INHERIT_REQ set: ctrl=0x%04x (expected 0x8104)",
+                  rd16_le(sd1 + 2));
 
-        /* Read back DACL via AccRewriteGetHandleRights */
-        PACL rd_dacl = NULL;
-        PSECURITY_DESCRIPTOR rd_sd = NULL;
-        err = fnGetH(hf, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &rd_dacl, NULL, &rd_sd);
-        CHECK(err == ERROR_SUCCESS && rd_sd != NULL && rd_dacl != NULL && rd_dacl->AceCount >= 1,
-              "AccRewriteGetHandleRights readback err=%lu aces=%u",
-              (unsigned long)err, rd_dacl ? (unsigned)rd_dacl->AceCount : 0u);
-        if (rd_sd) LocalFree(rd_sd);
+            /* End-to-end Win11 FNV-1a parity: AccRewriteSetHandleRights -> RtlNormalizeSecurityDescriptor (72B) */
+            PVOID cur = sd1, norm = NULL;
+            ULONG nlen = 0;
+            CHECK(fnNorm(&cur, sz1, &norm, &nlen, FALSE) == TRUE && norm != NULL && nlen == 72u,
+                  "norm after AccRewrite (72B): nlen=%lu", (unsigned long)nlen);
+            if (norm) {
+                uint64_t h = fnv1a_64(norm, nlen);
+                CHECK(h == 0x3397e820a2a451beULL, "Win11 s5:10/s6:6 hash=%016llx expected=3397e820a2a451be",
+                      (unsigned long long)h);
+                HeapFree(GetProcessHeap(), 0, norm);
+            }
 
-        /* 3c. PROTECTED_DACL_SECURITY_INFORMATION in si does NOT set SE_DACL_AUTO_INHERIT_REQ */
-        BYTE sd_prot[256];
-        build_sample_sd(sd_prot, sizeof sd_prot, 0, 0);
-        err = fnSetH(hf, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd_prot);
-        CHECK(err == ERROR_SUCCESS && (rd16_le(sd_prot + 2) & 0x0100u) == 0u,
-              "PROTECTED_DACL_SI skips AUTO_INHERIT_REQ: err=%lu ctrl=0x%04x",
-              (unsigned long)err, rd16_le(sd_prot + 2));
+            /* End-to-end Win11 FNV-1a parity: 2-ACE SD (92B) */
+            BYTE sd2[256];
+            ULONG sz2 = build_sample_sd(sd2, sizeof sd2, 1, 1);
+            err = fnSetH(hev, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, sd2);
+            CHECK(err == ERROR_SUCCESS && rd16_le(sd2 + 2) == 0x8104u,
+                  "AccRewriteSetHandleRights 2-ACE err=%lu ctrl=0x%04x", (unsigned long)err, rd16_le(sd2 + 2));
+            cur = sd2; norm = NULL; nlen = 0;
+            CHECK(fnNorm(&cur, sz2, &norm, &nlen, FALSE) == TRUE && norm != NULL && nlen == 92u,
+                  "norm after AccRewrite (92B): nlen=%lu", (unsigned long)nlen);
+            if (norm) {
+                uint64_t h = fnv1a_64(norm, nlen);
+                CHECK(h == 0xaa91365770b6cfd8ULL, "Win11 s8:22 hash=%016llx expected=aa91365770b6cfd8",
+                      (unsigned long long)h);
+                HeapFree(GetProcessHeap(), 0, norm);
+            }
 
-        /* 3d. SE_DACL_PROTECTED already set in sd->Control skips AUTO_INHERIT_REQ unless UNPROTECTED_DACL_SI */
-        BYTE sd_pctrl[256];
-        build_sample_sd(sd_pctrl, sizeof sd_pctrl, 0, 0);
-        wr16_le(sd_pctrl + 2, 0x9004u); /* SE_SELF_RELATIVE | SE_DACL_PROTECTED | SE_DACL_PRESENT */
-        err = fnSetH(hf, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, sd_pctrl);
-        CHECK(err == ERROR_SUCCESS && rd16_le(sd_pctrl + 2) == 0x9004u,
-              "SE_DACL_PROTECTED skips AUTO_INHERIT_REQ: ctrl=0x%04x", rd16_le(sd_pctrl + 2));
+            /* Read back DACL via AccRewriteGetHandleRights */
+            PACL rd_dacl = NULL;
+            PSECURITY_DESCRIPTOR rd_sd = NULL;
+            err = fnGetH(hev, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &rd_dacl, NULL, &rd_sd);
+            CHECK(err == ERROR_SUCCESS && rd_sd != NULL && rd_dacl != NULL && rd_dacl->AceCount >= 1,
+                  "AccRewriteGetHandleRights readback err=%lu aces=%u",
+                  (unsigned long)err, rd_dacl ? (unsigned)rd_dacl->AceCount : 0u);
+            if (rd_sd) LocalFree(rd_sd);
 
-        err = fnSetH(hf, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, sd_pctrl);
-        CHECK(err == ERROR_SUCCESS && (rd16_le(sd_pctrl + 2) & 0x0100u) != 0u,
-              "UNPROTECTED_DACL_SI overrides SE_DACL_PROTECTED: ctrl=0x%04x", rd16_le(sd_pctrl + 2));
+            /* 3c. PROTECTED_DACL_SECURITY_INFORMATION in si does NOT set SE_DACL_AUTO_INHERIT_REQ */
+            BYTE sd_prot[256];
+            build_sample_sd(sd_prot, sizeof sd_prot, 0, 0);
+            err = fnSetH(hev, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd_prot);
+            CHECK(err == ERROR_SUCCESS && (rd16_le(sd_prot + 2) & 0x0100u) == 0u,
+                  "PROTECTED_DACL_SI skips AUTO_INHERIT_REQ: err=%lu ctrl=0x%04x",
+                  (unsigned long)err, rd16_le(sd_prot + 2));
 
-        /* 3e. PAGE_READONLY SD buffer must NOT fault */
-        BYTE *ro_sd = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        CHECK(ro_sd != NULL, "VirtualAlloc ro_sd");
-        if (ro_sd) {
-            build_sample_sd(ro_sd, 256, 0, 0);
-            DWORD oldp = 0;
-            CHECK(VirtualProtect(ro_sd, 4096, PAGE_READONLY, &oldp), "VirtualProtect PAGE_READONLY");
-            err = fnSetH(hf, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, ro_sd);
-            CHECK(err == ERROR_SUCCESS && rd16_le(ro_sd + 2) == 0x8004u,
-                  "PAGE_READONLY SD succeeds safely without fault: err=%lu ctrl=0x%04x",
-                  (unsigned long)err, rd16_le(ro_sd + 2));
-            VirtualFree(ro_sd, 0, MEM_RELEASE);
+            /* 3d. SE_DACL_PROTECTED already set in sd->Control skips AUTO_INHERIT_REQ unless UNPROTECTED_DACL_SI */
+            BYTE sd_pctrl[256];
+            build_sample_sd(sd_pctrl, sizeof sd_pctrl, 0, 0);
+            wr16_le(sd_pctrl + 2, 0x9004u); /* SE_SELF_RELATIVE | SE_DACL_PROTECTED | SE_DACL_PRESENT */
+            err = fnSetH(hev, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, sd_pctrl);
+            CHECK(err == ERROR_SUCCESS && rd16_le(sd_pctrl + 2) == 0x9004u,
+                  "SE_DACL_PROTECTED skips AUTO_INHERIT_REQ: ctrl=0x%04x", rd16_le(sd_pctrl + 2));
+
+            err = fnSetH(hev, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, sd_pctrl);
+            CHECK(err == ERROR_SUCCESS && (rd16_le(sd_pctrl + 2) & 0x0100u) != 0u,
+                  "UNPROTECTED_DACL_SI overrides SE_DACL_PROTECTED: ctrl=0x%04x", rd16_le(sd_pctrl + 2));
+
+            /* 3e. PAGE_READONLY SD buffer must NOT fault */
+            BYTE *ro_sd = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(ro_sd != NULL, "VirtualAlloc ro_sd");
+            if (ro_sd) {
+                build_sample_sd(ro_sd, 256, 0, 0);
+                DWORD oldp = 0;
+                CHECK(VirtualProtect(ro_sd, 4096, PAGE_READONLY, &oldp), "VirtualProtect PAGE_READONLY");
+                err = fnSetH(hev, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, ro_sd);
+                CHECK(err == ERROR_SUCCESS && rd16_le(ro_sd + 2) == 0x8004u,
+                      "PAGE_READONLY SD succeeds safely without fault: err=%lu ctrl=0x%04x",
+                      (unsigned long)err, rd16_le(ro_sd + 2));
+                VirtualFree(ro_sd, 0, MEM_RELEASE);
+            }
+            CloseHandle(hev);
         }
 
         /* 3f. AccRewriteSetNamedRights: skip_inherit=FALSE marks 0x0100; skip_inherit=TRUE leaves untouched */

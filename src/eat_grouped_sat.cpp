@@ -3159,82 +3159,83 @@ static WINAPI void tt_FreeTransientObjectSecurityDescriptor(void *p_sd)
     if (p_sd) tt_LocalFree(p_sd);
 }
 
-/* Win11 26100 sechost!LocalGetConditionForString (@36 = 9 args). */
-static WINAPI DWORD tt_LocalGetConditionForString(const WCHAR *str, DWORD flags, const WCHAR **end_out,
+/* Win11 26100 sechost!LocalGetConditionForString (@36 = 9 args: str, ppEnd, ppCond, pCondLen, ...). */
+static WINAPI DWORD tt_LocalGetConditionForString(const WCHAR *str, const WCHAR **end_out,
                                                   BYTE **out, ULONG *out_len,
-                                                  void *domain_sid, void *root_domain_sid, DWORD a8, DWORD a9)
+                                                  void *domain_sid, void *root_domain_sid,
+                                                  void *a7, DWORD a8, DWORD a9)
 {
-    (void)flags; (void)domain_sid; (void)root_domain_sid; (void)a8; (void)a9;
+    (void)domain_sid; (void)root_domain_sid; (void)a7; (void)a8; (void)a9;
     std::u16string s;
-    if (!out || !out_len || !tt_mem_writable(out, sizeof(*out)) || !tt_mem_writable(out_len, sizeof(*out_len)))
-        return ERR_INVALID_PARAM_;
-    if (end_out && !tt_mem_writable(end_out, sizeof(*end_out)))
+    if (!str || !end_out || !out || !out_len ||
+        !tt_mem_writable(end_out, sizeof(*end_out)) ||
+        !tt_mem_writable(out, sizeof(*out)) ||
+        !tt_mem_writable(out_len, sizeof(*out_len)))
         return ERR_INVALID_PARAM_;
     *out = nullptr;
     *out_len = 0;
-    if (end_out) *end_out = nullptr;
-    if (!read_full_wstr(str, s) || s.empty()) return ERR_INVALID_PARAM_;
+    if (!read_full_wstr(str, s)) return ERR_INVALID_PARAM_;
+    if (s.size() < 3u || s[0] != u'(') return 1336u /* ERROR_INVALID_ACL */;
     auto fn = SAT_API("advapi32", ConvertStringSecurityDescriptorToSecurityDescriptorW, BOOL,
                       const WCHAR *, DWORD, void **, ULONG *);
     if (!fn) return ERR_CALL_NOT_IMPL_;
 
-    std::u16string trimmed = s;
-    while (!trimmed.empty() && (trimmed.front() == u' ' || trimmed.front() == u'\t')) trimmed.erase(trimmed.begin());
-    while (!trimmed.empty() && (trimmed.back() == u' ' || trimmed.back() == u'\t')) trimmed.pop_back();
-    if (trimmed.empty()) return ERR_INVALID_PARAM_;
     std::u16string sddl = u"D:(XA;;GA;;;WD;(";
-    sddl += trimmed;
+    sddl += s;
     sddl += u"))";
 
     void *sd = nullptr;
     ULONG sd_len = 0;
     if (!fn((const WCHAR *)sddl.c_str(), 1u, &sd, &sd_len)) {
         DWORD err = tt_get_last_error();
-        return err ? err : ERR_INVALID_PARAM_;
+        return err ? err : 1336u /* ERROR_INVALID_ACL */;
     }
     struct SdFree { void *p; ~SdFree() { if (p) tt_LocalFree(p); } } sf{ sd };
     const BYTE *b = (const BYTE *)sd;
-    if (sd_len < 20) return ERR_INVALID_PARAM_;
+    if (sd_len < 20) return 1336u;
     DWORD dacl_off = 0;
     memcpy(&dacl_off, b + 16, 4);
-    if (dacl_off < 20 || dacl_off + 8 > sd_len) return ERR_INVALID_PARAM_;
+    if (dacl_off < 20 || dacl_off + 8 > sd_len) return 1336u;
     WORD acl_sz = 0, ace_cnt = 0;
     memcpy(&acl_sz, b + dacl_off + 2, 2);
     memcpy(&ace_cnt, b + dacl_off + 4, 2);
-    if (ace_cnt < 1 || dacl_off + acl_sz > sd_len || acl_sz < 16) return ERR_INVALID_PARAM_;
+    if (ace_cnt < 1 || dacl_off + acl_sz > sd_len || acl_sz < 16) return 1336u;
     const BYTE *ace = b + dacl_off + 8;
     WORD ace_sz = 0;
     memcpy(&ace_sz, ace + 2, 2);
-    if (ace[0] != 9u || ace_sz < 24 || 8u + ace_sz > acl_sz) return ERR_INVALID_PARAM_;
+    if (ace[0] != 9u || ace_sz < 24 || 8u + ace_sz > acl_sz) return 1336u;
     const BYTE *sid = ace + 8;
     size_t sid_len = 8u + 4u * (size_t)sid[1];
-    if (8u + sid_len >= ace_sz) return ERR_INVALID_PARAM_;
+    if (8u + sid_len >= ace_sz) return 1336u;
     size_t cond_len = (size_t)ace_sz - (8u + sid_len);
-    BYTE *res = (BYTE *)tt_LocalAlloc(0, cond_len);
+    BYTE *res = (BYTE *)tt_LocalAlloc(0x40 /* LPTR */, cond_len);
     if (!res) return 8u /* ERROR_NOT_ENOUGH_MEMORY */;
     memcpy(res, ace + 8u + sid_len, cond_len);
     *out = res;
     *out_len = (ULONG)cond_len;
-    if (end_out) *end_out = str + s.size();
+    *end_out = str + s.size();
     return ERR_OK_;
 }
 
-/* Win11 26100 sechost!LocalGetStringForCondition (@28 = 7 args). */
-static WINAPI DWORD tt_LocalGetStringForCondition(const BYTE *cond, ULONG len, DWORD flags,
+/* Win11 26100 sechost!LocalGetStringForCondition (@28 = 7 args: cond, len, ppStr, pLen, ...). */
+static WINAPI DWORD tt_LocalGetStringForCondition(const BYTE *cond, ULONG len,
                                                   WCHAR **out, ULONG *out_len,
-                                                  void *domain_sid, void *root_domain_sid)
+                                                  void *domain_sid, void *root_domain_sid,
+                                                  BOOLEAN flag)
 {
-    (void)flags; (void)domain_sid; (void)root_domain_sid;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return ERR_INVALID_PARAM_;
+    (void)domain_sid; (void)root_domain_sid; (void)flag;
+    if (!cond || len == 0 || !out || !tt_mem_writable(out, sizeof(*out))) return ERR_INVALID_PARAM_;
     if (out_len && !tt_mem_writable(out_len, sizeof(*out_len))) return ERR_INVALID_PARAM_;
     *out = nullptr;
     if (out_len) *out_len = 0;
-    if (len < 4 || !cond || !tt_mem_readable(cond, len)) return ERR_INVALID_PARAM_;
+    if (len < 6u) return 1336u /* ERROR_INVALID_ACL */;
+    if (len > 0xFFFFu - 28u) return ERR_INVALID_PARAM_;
+    if (!tt_mem_readable(cond, len)) return ERR_INVALID_PARAM_;
+    if (memcmp(cond, "artx", 4) != 0) return 1336u /* ERROR_INVALID_ACL */;
     auto fn = SAT_API("advapi32", ConvertSecurityDescriptorToStringSecurityDescriptorW, BOOL,
                       void *, DWORD, DWORD, WCHAR **, ULONG *);
     if (!fn) return ERR_CALL_NOT_IMPL_;
 
-    if (len > 0xFFFFu - 28u) return ERR_INVALID_PARAM_;
     size_t pad_len = ((size_t)len + 3u) & ~3u;
     size_t ace_sz = 8u + 12u + pad_len; /* ACE hdr(8) + WD SID(12) + cond */
     size_t acl_sz = 8u + ace_sz;
@@ -3265,7 +3266,7 @@ static WINAPI DWORD tt_LocalGetStringForCondition(const BYTE *cond, ULONG len, D
     WCHAR *sddl = nullptr;
     if (!fn(sd.data(), 1u, 4u /* DACL_SECURITY_INFORMATION */, &sddl, nullptr) || !sddl) {
         DWORD err = tt_get_last_error();
-        return err ? err : ERR_INVALID_PARAM_;
+        return err ? err : 1336u /* ERROR_INVALID_ACL */;
     }
     struct SddlFree { WCHAR *p; ~SddlFree() { if (p) tt_LocalFree(p); } } sf{ sddl };
     size_t slen = tt_wcslen(sddl);
@@ -3275,9 +3276,9 @@ static WINAPI DWORD tt_LocalGetStringForCondition(const BYTE *cond, ULONG len, D
             if (++semis == 6) { cond_start = i + 1; break; }
         }
     }
-    if (semis < 6 || slen <= cond_start || sddl[slen - 1] != u')') return ERR_INVALID_PARAM_;
+    if (semis < 6 || slen <= cond_start || sddl[slen - 1] != u')') return 1336u;
     size_t clen = (slen - 1) - cond_start;
-    WCHAR *res = (WCHAR *)tt_LocalAlloc(0, (clen + 1) * sizeof(WCHAR));
+    WCHAR *res = (WCHAR *)tt_LocalAlloc(0x40 /* LPTR */, (clen + 1) * sizeof(WCHAR));
     if (!res) return 8u;
     if (clen) memcpy(res, sddl + cond_start, clen * sizeof(WCHAR));
     res[clen] = 0;

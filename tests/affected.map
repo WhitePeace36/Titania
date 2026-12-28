@@ -19102,3 +19102,9 @@ src/wintrust_cat.cpp                  ^test_undoc_u1_1440\b
 src/crypt32_ext.cpp                   ^test_undoc_u1_1440\b
 src/msisip.cpp                        ^test_undoc_u1_1440\b
 tests/test_undoc_u1_1440.c            ^test_undoc_u1_1440\b
+# test_undoc_u2_1440: Undocumented API Wave U2 Win11 26100 parity (#69b, #69a, #45g, #8)
+src/security_objects.cpp              ^test_undoc_u2_1440\b
+src/ntmarta.cpp                       ^test_undoc_u2_1440\b
+src/ntdll_sec_syscalls.cpp            ^test_undoc_u2_1440\b
+src/eat_grouped_sat.cpp               ^test_undoc_u2_1440\b
+tests/test_undoc_u2_1440.c            ^test_undoc_u2_1440\b

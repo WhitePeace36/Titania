@@ -240,8 +240,8 @@ static void test_ntdll_sec(void)
     typedef BOOLEAN  (WINAPI *pRtlNormalizeSecurityDescriptor)(PSECURITY_DESCRIPTOR *, ULONG, PSECURITY_DESCRIPTOR *, ULONG *, BOOLEAN);
     typedef NTSTATUS (WINAPI *pRtlCheckSandboxedToken)(HANDLE, BOOLEAN *);
     typedef NTSTATUS (WINAPI *pRtlpAbsToRel)(const void *, void *, ULONG *);
-    typedef NTSTATUS (WINAPI *pRtlpRelToAbs)(const void *, void *, ULONG *, ULONG);
-    typedef NTSTATUS (WINAPI *pRtlpMerge)(const void *, const void *, void *, ULONG *);
+    typedef NTSTATUS (WINAPI *pRtlpRelToAbs)(const void *, ULONG, void *, ULONG *);
+    typedef NTSTATUS (WINAPI *pRtlpMerge)(const ACL *, const ACL *, PACL *, BOOLEAN);
 
     pRtlAddResourceAttributeAce fnAddResAce = (pRtlAddResourceAttributeAce)GetProcAddress(nt, "RtlAddResourceAttributeAce");
     pRtlFindAceByType           fnFindAce   = (pRtlFindAceByType)GetProcAddress(nt, "RtlFindAceByType");
@@ -483,114 +483,93 @@ static void test_ntdll_sec(void)
         }
     }
 
-    /* 2g. RtlpConvertAbsoluteToRelative/RelativeToAbsolute/MergeSecurityAttributeInformation */
+    /* 2g. RtlpConvertAbsoluteToRelative/RelativeToAbsolute/MergeSecurityAttributeInformation (Win11 26100 ABI) */
     if (fnAbsToRel && fnRelToAbs && fnMerge) {
         WCHAR n1[] = L"Alpha", n2[] = L"Beta";
         int64_t v1 = 42, v2 = 99;
-        TOK_SEC_ATTR_V1_T a1 = { { sizeof(n1) - 2, sizeof(n1), n1 }, 1, 0, 0, 1, &v1 };
-        TOK_SEC_ATTR_V1_T a2 = { { sizeof(n2) - 2, sizeof(n2), n2 }, 1, 0, 0, 1, &v2 };
-        TOK_SEC_ATTRS_INFO_T info1 = { 1, 0, 1, &a1 };
-        TOK_SEC_ATTRS_INFO_T info2 = { 1, 0, 1, &a2 };
+        CLAIM_ATTR_V1_T a1 = { n1, 1, 0, 0, 1, { &v1 } };
+        CLAIM_ATTR_V1_T a2 = { n2, 1, 0, 0, 1, { &v2 } };
 
-        BYTE relBuf[512], absBuf[512], mergeBuf[512];
-        ULONG rlen = sizeof(relBuf), alen = sizeof(absBuf), mlen = sizeof(mergeBuf);
-        NTSTATUS st = fnAbsToRel(&info1, relBuf, &rlen);
-        CHECK(st == 0 && rlen > 16, "AbsToRel st=0x%lx rlen=%lu", (unsigned long)st, (unsigned long)rlen);
-        st = fnRelToAbs(relBuf, absBuf, &alen, 0);
+        BYTE relBuf[512], absBuf[512];
+        ULONG rlen = sizeof(relBuf), alen = sizeof(absBuf);
+        NTSTATUS st = fnAbsToRel(&a1, relBuf, &rlen);
+        CHECK(st == 0 && rlen >= 0x14u, "AbsToRel st=0x%lx rlen=%lu", (unsigned long)st, (unsigned long)rlen);
+        st = fnRelToAbs(relBuf, rlen, absBuf, &alen);
         CHECK(st == 0, "RelToAbs st=0x%lx alen=%lu", (unsigned long)st, (unsigned long)alen);
-        const TOK_SEC_ATTRS_INFO_T *outAbs = (const TOK_SEC_ATTRS_INFO_T *)absBuf;
-        CHECK(outAbs->Version == 1 && outAbs->AttributeCount == 1 && outAbs->pAttributeV1 != NULL,
-              "RelToAbs count=%lu", (unsigned long)outAbs->AttributeCount);
-        if (outAbs->AttributeCount == 1 && outAbs->pAttributeV1 && outAbs->pAttributeV1[0].Values) {
-            CHECK(outAbs->pAttributeV1[0].ValueType == 1 &&
-                  *(const int64_t *)outAbs->pAttributeV1[0].Values == 42,
-                  "RelToAbs value roundtrip");
-        }
-        st = fnMerge(&info1, &info2, mergeBuf, &mlen);
-        CHECK(st == 0 && mlen > rlen, "Merge st=0x%lx mlen=%lu vs rlen=%lu",
-              (unsigned long)st, (unsigned long)mlen, (unsigned long)rlen);
-        alen = sizeof(absBuf);
-        st = fnRelToAbs(mergeBuf, absBuf, &alen, 0);
-        CHECK(st == 0 && outAbs->AttributeCount == 2,
-              "Merged count=%lu (expected 2)", (unsigned long)outAbs->AttributeCount);
+        const CLAIM_ATTR_V1_T *outAbs = (const CLAIM_ATTR_V1_T *)absBuf;
+        CHECK(outAbs->Name && wcscmp(outAbs->Name, L"Alpha") == 0 &&
+              outAbs->ValueType == 1 && outAbs->ValueCount == 1 &&
+              outAbs->Values.pInt64 && outAbs->Values.pInt64[0] == 42,
+              "RelToAbs single CLAIM_SECURITY_ATTRIBUTE_V1 roundtrip");
 
-        /* Review #7: case-insensitive merge deduplicates L"Alpha" vs L"alpha" */
+        /* Merge two ACLs carrying 0x12 SYSTEM_RESOURCE_ATTRIBUTE_ACEs */
+        BYTE acl1[512], acl2[512], acl1Low[512];
+        memset(acl1, 0, sizeof(acl1));
+        memset(acl2, 0, sizeof(acl2));
+        memset(acl1Low, 0, sizeof(acl1Low));
+        InitializeAcl((PACL)acl1, sizeof(acl1), ACL_REVISION);
+        InitializeAcl((PACL)acl2, sizeof(acl2), ACL_REVISION);
+        InitializeAcl((PACL)acl1Low, sizeof(acl1Low), ACL_REVISION);
+        CLAIM_ATTRS_INFO_T ci1 = { 1, 0, 1, &a1 };
+        CLAIM_ATTRS_INFO_T ci2 = { 1, 0, 1, &a2 };
+        ULONG rl = 0;
+        CHECK(fnAddResAce((PACL)acl1, ACL_REVISION, 0, 0, sidWorld, &ci1, &rl) == 0, "add res ace acl1");
+        CHECK(fnAddResAce((PACL)acl2, ACL_REVISION, 0, 0, sidWorld, &ci2, &rl) == 0, "add res ace acl2");
+        PACL merged = NULL;
+        st = fnMerge((PACL)acl1, (PACL)acl2, &merged, TRUE);
+        CHECK(st == 0 && merged != NULL && merged->AceCount == 2,
+              "Merge two resource ACLs st=0x%lx cnt=%u", (unsigned long)st, merged ? (unsigned)merged->AceCount : 0u);
+        if (merged) HeapFree(GetProcessHeap(), 0, merged);
+
+        /* Case-insensitive merge deduplicates L"Alpha" vs L"alpha" */
         WCHAR n1Low[] = L"alpha";
         int64_t v1New = 99;
-        TOK_SEC_ATTR_V1_T a1Low = { { sizeof(n1Low) - 2, sizeof(n1Low), n1Low }, 1, 0, 0, 1, &v1New };
-        TOK_SEC_ATTRS_INFO_T info1Low = { 1, 0, 1, &a1Low };
-        mlen = sizeof(mergeBuf);
-        st = fnMerge(&info1, &info1Low, mergeBuf, &mlen);
-        alen = sizeof(absBuf);
-        CHECK(st == 0 && fnRelToAbs(mergeBuf, absBuf, &alen, 0) == 0 && outAbs->AttributeCount == 1,
-              "Case-insensitive merge count=%lu", (unsigned long)outAbs->AttributeCount);
-        if (outAbs->AttributeCount == 1 && outAbs->pAttributeV1 && outAbs->pAttributeV1[0].Values)
-            CHECK(*(const int64_t *)outAbs->pAttributeV1[0].Values == 99, "Case-insensitive merge override=99");
+        CLAIM_ATTR_V1_T a1Low = { n1Low, 1, 0, 0, 1, { &v1New } };
+        CLAIM_ATTRS_INFO_T ciLow = { 1, 0, 1, &a1Low };
+        CHECK(fnAddResAce((PACL)acl1Low, ACL_REVISION, 0, 0, sidWorld, &ciLow, &rl) == 0, "add res ace acl1Low");
+        merged = NULL;
+        st = fnMerge((PACL)acl1, (PACL)acl1Low, &merged, TRUE);
+        CHECK(st == 0 && merged != NULL && merged->AceCount == 1,
+              "Case-insensitive merge count=%u", merged ? (unsigned)merged->AceCount : 0u);
+        if (merged) HeapFree(GetProcessHeap(), 0, merged);
 
-        /* Review #2: multi-element FQBN array (8-byte aligned on i386) + #3 >64 KiB octet round-trip */
-        typedef struct { uint64_t Version; UNICODE_STRING_T Name; } __attribute__((aligned(8))) TOK_FQBN_T;
-        WCHAR fnm1[] = L"PkgA", fnm2[] = L"PkgB", fAttrNm[] = L"FqbnAttr";
-        TOK_FQBN_T fqbns[2] = {
-            { 0x100020003ULL, { 8, 10, fnm1 } },
-            { 0x400050006ULL, { 8, 10, fnm2 } },
-        };
-        TOK_SEC_ATTR_V1_T aFqbn = { { 16, 18, fAttrNm }, 4 /* FQBN */, 0, 0, 2, fqbns };
-        TOK_SEC_ATTRS_INFO_T infoFqbn = { 1, 0, 1, &aFqbn };
-        rlen = sizeof(relBuf);
-        alen = sizeof(absBuf);
-        st = fnAbsToRel(&infoFqbn, relBuf, &rlen);
-        CHECK(st == 0 && fnRelToAbs(relBuf, absBuf, &alen, 0) == 0,
-              "FQBN 2-elem AbsToRel/RelToAbs st=0x%lx", (unsigned long)st);
-        if (outAbs->AttributeCount == 1 && outAbs->pAttributeV1 && outAbs->pAttributeV1[0].ValueCount == 2) {
-            const TOK_FQBN_T *ofq = (const TOK_FQBN_T *)outAbs->pAttributeV1[0].Values;
-            CHECK(ofq[0].Version == 0x100020003ULL && ofq[1].Version == 0x400050006ULL &&
-                  ofq[1].Name.Buffer && wcscmp(ofq[1].Name.Buffer, L"PkgB") == 0,
-                  "FQBN elem 1 version/name");
-        }
-
-        /* Review #3: >64 KiB octet payload succeeds in container (no artificial 64 KiB cap) */
+        /* >64 KiB octet payload succeeds (no artificial 64 KiB cap) */
         typedef struct { const void *pValue; ULONG ValueLength; } OCTET_V1_T;
         BYTE *bigOct = (BYTE *)calloc(1, 70000);
         if (bigOct) {
             bigOct[0] = 0xAB; bigOct[69999] = 0xCD;
             OCTET_V1_T ov = { bigOct, 70000 };
             WCHAR bigNm[] = L"BigOct";
-            TOK_SEC_ATTR_V1_T aBig = { { 12, 14, bigNm }, 0x10 /* OCTET_STRING */, 0, 0, 1, &ov };
-            TOK_SEC_ATTRS_INFO_T infoBig = { 1, 0, 1, &aBig };
+            CLAIM_ATTR_V1_T aBig = { bigNm, 0x10 /* OCTET_STRING */, 0, 0, 1, { (int64_t *)&ov } };
             ULONG bigRlen = 0;
-            st = fnAbsToRel(&infoBig, NULL, &bigRlen);
+            st = fnAbsToRel(&aBig, NULL, &bigRlen);
             CHECK(st == (NTSTATUS)0xC0000023 && bigRlen > 70000,
                   "BigOct size query st=0x%lx len=%lu", (unsigned long)st, (unsigned long)bigRlen);
             BYTE *bigRel = (BYTE *)calloc(1, bigRlen + 16);
             if (bigRel) {
                 ULONG cap = bigRlen + 16;
-                st = fnAbsToRel(&infoBig, bigRel, &cap);
+                st = fnAbsToRel(&aBig, bigRel, &cap);
                 CHECK(st == 0 && cap == bigRlen, "BigOct AbsToRel st=0x%lx", (unsigned long)st);
                 free(bigRel);
             }
             free(bigOct);
         }
 
-        /* Review #3: crafted wraparound voff = 0xFFFFFFFC (i386 wrap -> 0xC000000D, x64 unmapped -> 0xC0000005)
-         * and voff < hdr_sz (0xC000000D both arches) rejected safely */
+        /* Crafted wraparound / OOB offsets rejected safely with STATUS_INVALID_ACL (0xC0000077) */
         BYTE badRel[64];
         memset(badRel, 0, sizeof(badRel));
-        *(WORD *)(badRel + 0) = 1;
-        *(DWORD *)(badRel + 4) = 1;
-        *(DWORD *)(badRel + 8) = 16;   /* attr offset */
-        *(DWORD *)(badRel + 16) = 24;  /* name_off */
-        *(WORD *)(badRel + 20) = 0x10; /* OCTET_STRING */
-        *(DWORD *)(badRel + 28) = 1;   /* vcount */
-        *(DWORD *)(badRel + 32) = 0xFFFFFFFCu; /* wraparound voff */
-        *(WCHAR *)(badRel + 40) = L'A';
+        *(DWORD *)(badRel + 0) = 20;   /* name_off */
+        *(WORD *)(badRel + 4) = 0x10;  /* OCTET_STRING */
+        *(DWORD *)(badRel + 12) = 1;   /* vcount */
+        *(DWORD *)(badRel + 16) = 0xFFFFFFFCu; /* OOB wraparound voff */
+        *(WCHAR *)(badRel + 20) = L'A';
         alen = sizeof(absBuf);
-        st = fnRelToAbs(badRel, absBuf, &alen, 0);
-        CHECK(st == (NTSTATUS)0xC000000D || st == (NTSTATUS)0xC0000005,
+        st = fnRelToAbs(badRel, sizeof(badRel), absBuf, &alen);
+        CHECK(st == (NTSTATUS)0xC0000077,
               "RelToAbs wraparound voff rejected safely st=0x%lx", (unsigned long)st);
-        *(DWORD *)(badRel + 32) = 4u; /* voff < hdr_sz (20) */
         alen = sizeof(absBuf);
-        st = fnRelToAbs(badRel, absBuf, &alen, 0);
-        CHECK(st == (NTSTATUS)0xC000000D, "RelToAbs voff < hdr_sz -> INVALID_PARAMETER st=0x%lx", (unsigned long)st);
+        st = fnRelToAbs(badRel, 12u, absBuf, &alen);
+        CHECK(st == (NTSTATUS)0xC0000077, "RelToAbs cbRel < 0x14 -> STATUS_INVALID_ACL st=0x%lx", (unsigned long)st);
 
         /* Review #1: RtlNormalizeSecurityDescriptor with SE_DACL_PRESENT cleared + stale non-zero Dacl offset
          * and read-only sd pointer does not crash or leak */

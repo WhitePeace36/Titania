@@ -221,11 +221,18 @@ static void mark_auto_inherit_req(void *sd, DWORD si)
 
 static WINAPI DWORD tt_AccRewriteSetHandleRights(HANDLE h, int type, DWORD si, void *sd)
 {
-    if (!h) return ERR_INVALID_HANDLE_;
+    if (type <= 0 || type > 11) return ERR_INVALID_PARAMETER_;
+    if (!h) { tt_set_last_error(ERR_INVALID_HANDLE_); return ERR_INVALID_HANDLE_; }
     void *o = nullptr, *g = nullptr, *d = nullptr, *s = nullptr;
     DWORD err = ERR_SUCCESS_;
     DWORD eff_si = si;
     if (!probe_sd_parts(sd, eff_si, o, g, d, s, err)) return err;
+    /* Win11 26100: SE_FILE_OBJECT rejects self-relative SDs with ERROR_INVALID_SECURITY_DESCR (1338). */
+    if (type == 1 /* SE_FILE_OBJECT */) {
+        WORD ctrl = 0;
+        memcpy(&ctrl, (const BYTE *)sd + 2, sizeof ctrl);
+        if (ctrl & 0x8000u /* SE_SELF_RELATIVE */) return ERR_INVALID_SD_;
+    }
     mark_auto_inherit_req(sd, si);
     return tt_ntmarta_SetSecurityInfo(h, type, eff_si, o, g, d, s);
 }
@@ -288,20 +295,95 @@ static WINAPI DWORD tt_AccConvertAccessToSecurityDescriptor(void *access, void *
     return fn ? fn(access, audit, o, g, sd) : ERR_CALL_NOT_IMPL_;
 }
 
-static WINAPI DWORD tt_AccConvertAccessToSD(int type, void *access, void *audit, void *o, void *g,
-                                            void *p6, void *p7, void **sd, ULONG *sd_len)
+/* Win11 26100 ntmarta!AccConvertAccessToSD (@36 = 9 args). */
+static WINAPI DWORD tt_AccConvertAccessToSD(int type, DWORD si, void *access, void *audit,
+                                            const WCHAR *owner, const WCHAR *group,
+                                            DWORD flags, void **sd, ULONG *sd_len)
 {
-    (void)type; (void)p6; (void)p7;
-    if (!sd || !tt_probe_out_ptr(sd)) return ERR_INVALID_PARAMETER_;
-    if (sd_len && !tt_probe_write_obj(sd_len)) return ERR_INVALID_PARAMETER_;
-    *sd = nullptr;
-    if (sd_len) *sd_len = 0;
-    DWORD err = tt_AccConvertAccessToSecurityDescriptor(access, audit, (const WCHAR *)o, (const WCHAR *)g, sd);
-    if (err == ERR_SUCCESS_ && *sd && sd_len) {
-        auto get_len = adv_fn<DWORD (WINAPI *)(void *)>("GetSecurityDescriptorLength");
-        *sd_len = get_len ? get_len(*sd) : 0;
+    if (type < 0 || type > 10 || !sd || !sd_len) return ERR_INVALID_PARAMETER_;
+    if (!tt_probe_out_ptr(sd) || !tt_probe_write_obj(sd_len)) return ERR_INVALID_PARAMETER_;
+    if (((si & DACL_SI_) && !access) || ((si & SACL_SI_) && !audit) ||
+        ((si & GROUP_SI_) && !group) || ((si & OWNER_SI_) && !owner))
+        return ERR_INVALID_PARAMETER_;
+
+    void *sr_sd = nullptr;
+    DWORD err = tt_AccConvertAccessToSecurityDescriptor(access, audit, owner, group, &sr_sd);
+    if (err != ERR_SUCCESS_) return err;
+    if (!sr_sd) return ERR_INVALID_PARAMETER_;
+
+    auto get_ctrl  = adv_fn<BOOL (WINAPI *)(void *, WORD *, DWORD *)>("GetSecurityDescriptorControl");
+    auto get_owner = adv_fn<BOOL (WINAPI *)(void *, void **, BOOL *)>("GetSecurityDescriptorOwner");
+    auto get_group = adv_fn<BOOL (WINAPI *)(void *, void **, BOOL *)>("GetSecurityDescriptorGroup");
+    auto get_dacl  = adv_fn<BOOL (WINAPI *)(void *, BOOL *, void **, BOOL *)>("GetSecurityDescriptorDacl");
+    auto get_sacl  = adv_fn<BOOL (WINAPI *)(void *, BOOL *, void **, BOOL *)>("GetSecurityDescriptorSacl");
+    auto get_len   = adv_fn<DWORD (WINAPI *)(void *)>("GetSecurityDescriptorLength");
+
+    WORD ctrl = 0;
+    DWORD rev = 0;
+    if (get_ctrl) get_ctrl(sr_sd, &ctrl, &rev);
+    if ((ctrl & 0x0004u /* SE_DACL_PRESENT */) && !(ctrl & SE_DACL_PROTECTED_))
+        ctrl |= 0x0100u /* SE_DACL_AUTO_INHERIT_REQ */;
+    if ((ctrl & 0x0010u /* SE_SACL_PRESENT */) && !(ctrl & SE_SACL_PROTECTED_))
+        ctrl |= 0x0200u /* SE_SACL_AUTO_INHERIT_REQ */;
+
+    if (flags & 1u) {
+        memcpy((BYTE *)sr_sd + 2, &ctrl, sizeof ctrl);
+        *sd = sr_sd;
+        *sd_len = get_len ? get_len(sr_sd) : 0;
+        return ERR_SUCCESS_;
     }
-    return err;
+
+    void *o = nullptr, *g = nullptr, *d = nullptr, *s = nullptr;
+    BOOL def = FALSE, dpres = FALSE, spres = FALSE;
+    if (get_owner) get_owner(sr_sd, &o, &def);
+    if (get_group) get_group(sr_sd, &g, &def);
+    if (get_dacl)  { get_dacl(sr_sd, &dpres, &d, &def); if (!dpres) d = nullptr; }
+    if (get_sacl)  { get_sacl(sr_sd, &spres, &s, &def); if (!spres) s = nullptr; }
+
+    auto acl_len = [](const void *a) -> size_t {
+        if (!a) return 0;
+        WORD sz = 0;
+        memcpy(&sz, (const BYTE *)a + 2, sizeof sz);
+        return sz;
+    };
+    auto align4 = [](size_t v) -> size_t { return (v + 3u) & ~(size_t)3u; };
+
+    size_t osz = o ? tt_sid_byte_len(o) : 0;
+    size_t gsz = g ? tt_sid_byte_len(g) : 0;
+    size_t ssz = acl_len(s);
+    size_t dsz = acl_len(d);
+    constexpr size_t hdr_sz = TT_64 ? 40u : 20u;
+    size_t total = hdr_sz + align4(osz) + align4(gsz) + align4(ssz) + align4(dsz);
+
+    BYTE *out = (BYTE *)tt_LocalAlloc(0x40 /* LPTR */, total);
+    if (!out) {
+        tt_LocalFree(sr_sd);
+        return 8u /* ERROR_NOT_ENOUGH_MEMORY */;
+    }
+    out[0] = 1;
+    out[1] = 0;
+    WORD abs_ctrl = (WORD)(ctrl & ~0x8000u);
+    memcpy(out + 2, &abs_ctrl, sizeof abs_ctrl);
+
+    constexpr size_t ptr_off = TT_64 ? 8u : 4u;
+    constexpr size_t ptr_sz = sizeof(void *);
+    size_t cur = hdr_sz;
+    auto put_part = [&](const void *src, size_t len, size_t slot) {
+        if (!src || !len) return;
+        memcpy(out + cur, src, len);
+        void *p = out + cur;
+        memcpy(out + ptr_off + slot * ptr_sz, &p, ptr_sz);
+        cur += align4(len);
+    };
+    put_part(o, osz, 0);
+    put_part(g, gsz, 1);
+    put_part(s, ssz, 2);
+    put_part(d, dsz, 3);
+
+    tt_LocalFree(sr_sd);
+    *sd = out;
+    *sd_len = (ULONG)total;
+    return ERR_SUCCESS_;
 }
 
 static DWORD acl_to_access_impl(void *acl, void **access)

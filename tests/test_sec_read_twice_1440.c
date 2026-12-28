@@ -501,7 +501,7 @@ static void part_setsec(void)
 {
     ACL *acl = trap_acl();
     SECURITY_DESCRIPTOR sd = new_sd(NULL, acl);
-    HANDLE h = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE h = CreateEventW(NULL, TRUE, FALSE, L"Local\\tt_sec_rt_ev");
     start(&acl->AceCount, 1, 2);
     for (begin(); more(); ) {
         if ((g_calls & 1) ? SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, &sd)

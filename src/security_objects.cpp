@@ -666,12 +666,21 @@ void tt_object_sd_import(tt_object *o, const char *b64)
     raw.reserve(1);   /* (a pointer also when it is empty: it then refuses everybody) */
     tt_object_sd_set_raw(o, raw.data(), raw.size());
 }
+static bool is_unnamed_sync_no_sd(tt_object *o)
+{
+    if (!o || (o->name && o->name[0])) return false;
+    if (o->type != TT_OBJ_EVENT && o->type != TT_OBJ_MUTEX &&
+        o->type != TT_OBJ_SEMAPHORE && o->type != TT_OBJ_TIMER)
+        return false;
+    return kobj_read_sd(o).empty();
+}
 static DWORD kobj_store(tt_object *o, DWORD what, const SD_ *sd, HANDLE pseudo_h = nullptr, bool check_priv = false)
 {
     sd_snap in;
     bool label = (what & 0x10) && !(what & 8);
     what &= 0xF;
     if (DWORD e = check_set_sd(sd, what | (label ? 0x10u : 0u), in, check_priv)) return e;
+    if (is_unnamed_sync_no_sd(o)) return 1350 /* ERROR_NO_SECURITY_ON_OBJECT */;
     bool is_pseudo = pseudo_h == (HANDLE)(LONG_PTR)-1 || pseudo_h == (HANDLE)(LONG_PTR)-2;
     if ((!what && !label) || (!o && !is_pseudo)) return 0;
     const GENERIC_MAPPING_ *map = pseudo_mapping(pseudo_h, o);
@@ -820,7 +829,8 @@ static std::vector<BYTE> kobj_creation_sd(const void *sa, const GENERIC_MAPPING_
 {
     sd_snap in;
     set_parts sp;
-    if (!creation_sd(sa, in) || !creation_parts(in, map, false, sp, proc_or_thr)) return {};
+    if (!creation_sd(sa, in)) return {};
+    creation_parts(in, map, false, sp, proc_or_thr);
     sd_view &v = sp.v;
     sid_buf owner, group;
     eff_dacl d;
@@ -1558,6 +1568,7 @@ static NTSTATUS_S win_to_nt(DWORD e)
     case 112 /* ERROR_DISK_FULL */: return (NTSTATUS_S)0xC000007F;
     case 19 /* ERROR_WRITE_PROTECT */: return (NTSTATUS_S)0xC00000A2;
     case 1450 /* ERROR_NO_SYSTEM_RESOURCES */: return (NTSTATUS_S)0xC000009A;
+    case 1350 /* ERROR_NO_SECURITY_ON_OBJECT */: return (NTSTATUS_S)0xC00000D7;
     default: return (NTSTATUS_S)tt_sa_status(e, (NTSTATUS)0xC000000D);
     }
 }

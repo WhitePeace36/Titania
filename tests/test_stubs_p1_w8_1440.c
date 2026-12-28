@@ -583,8 +583,8 @@ static void test_eat_grouped_sat(const WCHAR *tmp_dir)
 
     typedef BOOL  (WINAPI *cred_bak_fn)(HANDLE, LPCWSTR, void *, DWORD, DWORD);
     typedef BOOL  (WINAPI *cred_res_fn)(LPCWSTR, void *, DWORD, DWORD);
-    typedef DWORD (WINAPI *str2cond_fn)(LPCWSTR, DWORD, LPCWSTR *, BYTE **, ULONG *, void *, void *, DWORD, DWORD);
-    typedef DWORD (WINAPI *cond2str_fn)(const BYTE *, ULONG, DWORD, LPWSTR *, ULONG *, void *, void *);
+    typedef DWORD (WINAPI *str2cond_fn)(LPCWSTR, LPCWSTR *, BYTE **, ULONG *, void *, void *, void *, DWORD, DWORD);
+    typedef DWORD (WINAPI *cond2str_fn)(const BYTE *, ULONG, LPWSTR *, ULONG *, void *, void *, BOOLEAN);
     typedef DWORD (WINAPI *isc_qsc_fn)(SC_HANDLE, void *, ULONG *);
     typedef LONG  (WINAPI *set_ca_w_fn)(void *, ULONG, void *, ULONG);
     typedef LONG  (WINAPI *chg_pw_w_fn)(LPWSTR, LPWSTR, LPWSTR, LPWSTR, LPWSTR, BOOLEAN, ULONG, void *);
@@ -655,31 +655,31 @@ static void test_eat_grouped_sat(const WCHAR *tmp_dir)
         DeleteFileW(bak_path);
     }
 
-    /* LocalGetConditionForString (@36) / LocalGetStringForCondition (@28) — Win11 26100 S148-RP-23 */
+    /* LocalGetConditionForString (@36) / LocalGetStringForCondition (@28) — Win11 26100 */
     if (pStr2Cond && pCond2Str) {
         BYTE *bin = NULL;
         ULONG bin_len = 0;
         LPCWSTR end_p = NULL;
-        DWORD r1 = pStr2Cond(L"(@User.Dept == \"Eng\")", 0, &end_p, &bin, &bin_len, NULL, NULL, 0, 0);
+        DWORD r1 = pStr2Cond(L"(@User.Dept == \"Eng\")", &end_p, &bin, &bin_len, NULL, NULL, NULL, 0, 0);
         CHECK(r1 == 0 && bin != NULL && bin_len >= 8 && memcmp(bin, "artx", 4) == 0 && end_p != NULL && *end_p == 0,
               "LocalGetConditionForString (r=%lu len=%lu)", (unsigned long)r1, (unsigned long)bin_len);
         if (bin) {
             LPWSTR s_out = NULL;
             ULONG s_len = 0;
-            DWORD r2 = pCond2Str(bin, bin_len, 0, &s_out, &s_len, NULL, NULL);
+            DWORD r2 = pCond2Str(bin, bin_len, &s_out, &s_len, NULL, NULL, FALSE);
             CHECK(r2 == 0 && s_out != NULL && s_len > 0 && wcsstr(s_out, L"@User.Dept") && wcsstr(s_out, L"\"Eng\""),
                   "LocalGetStringForCondition round-trip (r=%lu)", (unsigned long)r2);
             if (s_out) LocalFree(s_out);
             LocalFree(bin);
         }
         /* R1 #5: compound parenthesized condition + i386 pad_len overflow guard */
-        BYTE *cmp_bin = NULL; ULONG cmp_len = 0;
-        DWORD rc1 = pStr2Cond(L"(@User.A == 1) && (@User.B == 2)", 0, NULL, &cmp_bin, &cmp_len, NULL, NULL, 0, 0);
+        BYTE *cmp_bin = NULL; ULONG cmp_len = 0; LPCWSTR cmp_end = NULL;
+        DWORD rc1 = pStr2Cond(L"(@User.A == 1) && (@User.B == 2)", &cmp_end, &cmp_bin, &cmp_len, NULL, NULL, NULL, 0, 0);
         CHECK(rc1 == 0 && cmp_bin != NULL && cmp_len >= 8 && memcmp(cmp_bin, "artx", 4) == 0,
               "LocalGetConditionForString compound (r=%lu len=%lu)", (unsigned long)rc1, (unsigned long)cmp_len);
         if (cmp_bin) {
             LPWSTR cmp_str = NULL;
-            DWORD rc2 = pCond2Str(cmp_bin, cmp_len, 0, &cmp_str, NULL, NULL, NULL);
+            DWORD rc2 = pCond2Str(cmp_bin, cmp_len, &cmp_str, NULL, NULL, NULL, FALSE);
             CHECK(rc2 == 0 && cmp_str != NULL && wcsstr(cmp_str, L"@User.A") && wcsstr(cmp_str, L"@User.B"),
                   "LocalGetStringForCondition compound round-trip (r=%lu)", (unsigned long)rc2);
             if (cmp_str) LocalFree(cmp_str);
@@ -687,10 +687,10 @@ static void test_eat_grouped_sat(const WCHAR *tmp_dir)
         }
         BYTE dummy4[4] = { 'a', 'r', 't', 'x' };
         LPWSTR ov_str = (LPWSTR)(ULONG_PTR)0x1234;
-        CHECK(pCond2Str(dummy4, 0xFFFFFFFDu, 0, &ov_str, NULL, NULL, NULL) != 0 && ov_str == NULL,
+        CHECK(pCond2Str(dummy4, 0xFFFFFFFDu, &ov_str, NULL, NULL, NULL, FALSE) != 0 && ov_str == NULL,
               "LocalGetStringForCondition rejects 0xFFFFFFFDu overflow len");
-        BYTE *bad_bin = NULL; ULONG bad_len = 0;
-        CHECK(pStr2Cond(L"(((invalid", 0, NULL, &bad_bin, &bad_len, NULL, NULL, 0, 0) != 0 && bad_bin == NULL,
+        BYTE *bad_bin = NULL; ULONG bad_len = 0; LPCWSTR bad_end = NULL;
+        CHECK(pStr2Cond(L"(((invalid", &bad_end, &bad_bin, &bad_len, NULL, NULL, NULL, 0, 0) != 0 && bad_bin == NULL,
               "LocalGetConditionForString rejects invalid syntax");
     }
 

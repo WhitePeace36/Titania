@@ -88,8 +88,8 @@ static void test_sddl_and_sechost(void)
     CHECK(sh != NULL, "LoadLibraryW(sechost.dll)");
     if (!sh) return;
 
-    typedef DWORD (WINAPI *str2cond_fn)(LPCWSTR, DWORD, LPCWSTR *, BYTE **, ULONG *, void *, void *, DWORD, DWORD);
-    typedef DWORD (WINAPI *cond2str_fn)(const BYTE *, ULONG, DWORD, LPWSTR *, ULONG *, void *, void *);
+    typedef DWORD (WINAPI *str2cond_fn)(LPCWSTR, LPCWSTR *, BYTE **, ULONG *, void *, void *, void *, DWORD, DWORD);
+    typedef DWORD (WINAPI *cond2str_fn)(const BYTE *, ULONG, LPWSTR *, ULONG *, void *, void *, BOOLEAN);
     typedef DWORD (WINAPI *relattr_fn)(LPCWSTR, LPCWSTR, DWORD, LPWSTR *, ULONG *, void *, void *);
     typedef DWORD (WINAPI *isc_qsc_fn)(SC_HANDLE, void *, ULONG *);
 
@@ -106,13 +106,13 @@ static void test_sddl_and_sechost(void)
             ULONG blen = 0;
             LPCWSTR endp = NULL;
             const WCHAR *expr = L"(@USER.Role == \"Admin\")";
-            DWORD r1 = pS2C(expr, 0, &endp, &bin, &blen, NULL, NULL, 0, 0);
+            DWORD r1 = pS2C(expr, &endp, &bin, &blen, NULL, NULL, NULL, 0, 0);
             CHECK(r1 == 0 && bin != NULL && blen >= 8 && memcmp(bin, "artx", 4) == 0 && endp == expr + wcslen(expr),
                   "LocalGetConditionForString iter=%d r=%lu len=%lu", iter, (unsigned long)r1, (unsigned long)blen);
             if (bin) {
                 LPWSTR out_s = NULL;
                 ULONG out_n = 0;
-                DWORD r2 = pC2S(bin, blen, 0, &out_s, &out_n, NULL, NULL);
+                DWORD r2 = pC2S(bin, blen, &out_s, &out_n, NULL, NULL, FALSE);
                 CHECK(r2 == 0 && out_s != NULL && out_n == wcslen(out_s) &&
                       wcsstr(out_s, L"Role") && wcsstr(out_s, L"\"Admin\""),
                       "LocalGetStringForCondition iter=%d r=%lu", iter, (unsigned long)r2);
