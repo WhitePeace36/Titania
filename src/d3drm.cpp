@@ -2173,7 +2173,7 @@ static HRESULT xfile_read_source(void *source, D3DRMLOADOPTIONS flags, XBuf &out
         if (!tt_probe_com_iface(stm, 4, true)) return E_INVALIDARG;
         auto *buf = new (std::nothrow) tt::TryBuf();
         if (!buf) return E_OUTOFMEMORY;
-        tt::UnwindUndo buf_undo(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
+        tt::UnwindUndo buf_undo(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         char chunk[2048];
         HRESULT hr = D3DRM_OK_;
         for (;;) {
@@ -3381,7 +3381,7 @@ public:
         tt::UnwindUndo self_undo(this, [](void *p) { static_cast<D3DRMMeshBuilder *>(p)->release(); });
         auto *roots = new (std::nothrow) std::vector<XNode>();
         if (!roots) { self_undo.end(); release(); return E_OUTOFMEMORY; }
-        tt::UnwindUndo roots_undo(roots, [](void *p) { delete static_cast<std::vector<XNode> *>(p); }, true);
+        tt::UnwindUndo roots_undo(roots, [](void *p) { delete static_cast<std::vector<XNode> *>(p); });
         HRESULT hr;
         {
             XBuf buf;
@@ -4688,7 +4688,7 @@ public:
         tt::UnwindUndo self_undo(this, [](void *p) { static_cast<D3DRMFrame *>(p)->release(); });
         auto *roots = new (std::nothrow) std::vector<XNode>();
         if (!roots) { self_undo.end(); release(); return E_OUTOFMEMORY; }
-        tt::UnwindUndo roots_undo(roots, [](void *p) { delete static_cast<std::vector<XNode> *>(p); }, true);
+        tt::UnwindUndo roots_undo(roots, [](void *p) { delete static_cast<std::vector<XNode> *>(p); });
         HRESULT hr;
         {
             XBuf buf;
@@ -8644,7 +8644,7 @@ public:
         auto *roots = new (std::nothrow) std::vector<XNode>();
         auto *named = new (std::nothrow) std::vector<std::pair<std::string, tt::IUnknown *>>();
         if (!roots || !named) { delete roots; delete named; return E_OUTOFMEMORY; }
-        tt::UnwindUndo roots_undo(roots, [](void *p) { delete static_cast<std::vector<XNode> *>(p); }, true);
+        tt::UnwindUndo roots_undo(roots, [](void *p) { delete static_cast<std::vector<XNode> *>(p); });
         tt::UnwindUndo named_undo(named, [](void *p) {
             auto *v = static_cast<std::vector<std::pair<std::string, tt::IUnknown *>> *>(p);
             for (auto &kv : *v) if (kv.second) kv.second->Release();

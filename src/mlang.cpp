@@ -2281,7 +2281,7 @@ public:
         if (!tt_probe_com_iface(pstmIn, 4, true) || !tt_probe_com_iface(pstmOut, 5, true)) return E_INVALIDARG;
         auto *in = new (std::nothrow) tt::TryBuf();
         if (!in) return E_OUTOFMEMORY;
-        tt::UnwindUndo in_undo(in, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
+        tt::UnwindUndo in_undo(in, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         auto free_in = [&]() { in_undo.end(); delete in; in = nullptr; };
         uint8_t buf[2048];
         for (;;) {
@@ -2335,7 +2335,7 @@ public:
         if (!buf) return E_OUTOFMEMORY;
         tt::UnwindUndo self_undo(this, [](void *p) { static_cast<MultiLanguageObj *>(p)->Release(); });
         AddRef();
-        tt::UnwindUndo buf_undo(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
+        tt::UnwindUndo buf_undo(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         char chunk[2048];
         HRESULT hr = S_OK;
         while (buf->size() < 65536) {
@@ -2507,7 +2507,7 @@ public:
         if (!raw) return E_OUTOFMEMORY;
         tt::UnwindUndo self_undo(this, [](void *p) { static_cast<MultiLanguageObj *>(p)->Release(); });
         AddRef();
-        tt::UnwindUndo raw_undo(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
+        tt::UnwindUndo raw_undo(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         /* Only call Read/Seek on pStrIn (Win11/guest streams may not implement Stat/AddRef/Release). */
         uint64_t orig_pos = 0;
         HRESULT seek_hr = E_FAIL;

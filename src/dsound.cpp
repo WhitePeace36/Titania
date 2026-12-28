@@ -1857,7 +1857,7 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
         SelfPin<BufferConfig> pin(this);
         auto *loaded = new (std::nothrow) tt::TryBuf();
         if (!loaded) return E_OUTOFMEMORY;
-        tt::UnwindUndo drop_loaded(loaded, [](void *p) { delete (tt::TryBuf *)p; }, true);
+        tt::UnwindUndo drop_loaded(loaded, [](void *p) { delete (tt::TryBuf *)p; });
         BYTE buf[2048];
         HRESULT out_hr = S_OK;
         for (;;) {

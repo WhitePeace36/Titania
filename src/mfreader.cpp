@@ -1466,7 +1466,7 @@ public:
             if (!tt_probe_com_slots(bs, { 7, 9 })) return false;
             auto *rawp = new (std::nothrow) tt::TryBuf();
             if (!rawp) return false;
-            tt::UnwindUndo raw_undo(rawp, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
+            tt::UnwindUndo raw_undo(rawp, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
             { tt::AppCall app; bs->SetCurrentPosition(0); }
             bool ok = true;
             for (;;) {
@@ -2626,13 +2626,19 @@ public:
         }
         IMFMediaType_ *cur = box ? box->p : nat;
         if (!cur) { if (box) box->unpin(); return MF_E_INVALIDMEDIATYPE; }
+        tt::CallRefs crefs;
+        if (box) crefs.hold(box, [](void *p) { static_cast<MtBox *>(p)->unpin(); });
         IMFMediaType_ *clone = nullptr;
         HRESULT hr = tt_mf_create_media_type(&clone);
         if (hr >= 0 && clone) {
-            cur->CopyAllItems(clone);
+            crefs.hold(clone);
+            if (tt_probe_com_slots(cur, { 32 }, false)) {
+                tt::AppCall app;
+                cur->CopyAllItems(clone);
+            }
+            crefs.give(clone);
             *type = clone;
         }
-        if (box) box->unpin();
         return hr;
     }
     HRESULT WINAPI SetCurrentMediaType(DWORD index, DWORD *reserved, IMFMediaType_ *type) override
@@ -2746,16 +2752,24 @@ public:
                 GUID k_sub = MF_MT_SUBTYPE;
                 for (DWORD j = 0; j < 32; j++) {
                     IMFMediaType_ *avail = nullptr;
-                    if (cand->GetOutputAvailableType(0, j, &avail) < 0 || !avail) break;
-                    GUID asub = {};
-                    bool match = (avail->GetGUID(k_sub, &asub) >= 0 && tt_guid_eq(asub, want_sub));
-                    if (match && cand->SetOutputType(0, avail, 0) >= 0) {
-                        avail->Release();
-                        return true;
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = cand->GetOutputAvailableType(0, j, &avail); }
+                    if (ghr < 0 || !avail) break;
+                    tt::CallRefs arefs;
+                    arefs.hold(avail, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+                    bool match = false;
+                    if (tt_probe_com_slots(avail, { 10 }, false)) {
+                        GUID asub = {};
+                        tt::AppCall app;
+                        match = (avail->GetGUID(k_sub, &asub) >= 0 && tt_guid_eq(asub, want_sub));
                     }
-                    avail->Release();
+                    HRESULT shr = E_FAIL;
+                    if (match) { tt::AppCall app; shr = cand->SetOutputType(0, avail, 0); }
+                    if (shr >= 0) return true;
                 }
-                return cand->SetOutputType(0, cur_ref, 0) >= 0;
+                HRESULT shr;
+                { tt::AppCall app; shr = cand->SetOutputType(0, cur_ref, 0); }
+                return shr >= 0;
             };
             auto build_vp_out = [&]() -> IMFMediaType_ * {
                 IMFMediaType_ *vpo = nullptr;
@@ -3501,7 +3515,10 @@ public:
                                     { tt::AppCall app; ghr = mft->GetOutputCurrentType(0, &old_out); }
                                     if (ghr >= 0 && old_out) {
                                         refs.hold(old_out, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
-                                        { tt::AppCall app; has_want = (old_out->GetGUID(k_sub, &want_sub) >= 0); }
+                                        if (tt_probe_com_slots(old_out, { 10 }, false)) {
+                                            tt::AppCall app;
+                                            has_want = (old_out->GetGUID(k_sub, &want_sub) >= 0);
+                                        }
                                         refs.undo(old_out);
                                     }
                                     IMFMediaType_ *new_t = nullptr, *fallback_t = nullptr;
@@ -3510,6 +3527,10 @@ public:
                                         { tt::AppCall app; ghr = mft->GetOutputAvailableType(0, k, &cand_t); }
                                         if (ghr < 0 || !cand_t) break;
                                         refs.hold(cand_t, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+                                        if (!tt_probe_com_slots(cand_t, { 10 })) {
+                                            refs.undo(cand_t);
+                                            continue;
+                                        }
                                         if (!fallback_t) {
                                             fallback_t = cand_t;
                                             { tt::AppCall app; fallback_t->AddRef(); }

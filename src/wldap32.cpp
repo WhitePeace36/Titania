@@ -1452,11 +1452,16 @@ static int ldap_tls_client_cert_cb(SSL *ssl, X509 **x509, EVP_PKEY **pkey)
     struct LdapIssuerListInfoEx { LdapCertBlob *aIssuers; DWORD cIssuers; };
     STACK_OF(X509_NAME) *ca_list = SSL_get_client_CA_list(ssl);
     int nca = ca_list ? sk_X509_NAME_num(ca_list) : 0;
-    std::vector<std::vector<BYTE>> issuer_ders;
-    std::vector<LdapCertBlob> issuer_blobs;
+    struct IssuerListBox {
+        std::vector<std::vector<BYTE>> ders;
+        std::vector<LdapCertBlob> blobs;
+    };
+    auto *ibox = new (std::nothrow) IssuerListBox();
+    if (!ibox) return 0;
+    tt::UnwindUndo ibox_undo(ibox, [](void *p) { delete (IssuerListBox *)p; });
     if (nca > 0) {
-        issuer_ders.reserve((size_t)nca);
-        issuer_blobs.reserve((size_t)nca);
+        ibox->ders.reserve((size_t)nca);
+        ibox->blobs.reserve((size_t)nca);
         for (int i = 0; i < nca; i++) {
             X509_NAME *nm = sk_X509_NAME_value(ca_list, i);
             int dlen = nm ? i2d_X509_NAME(nm, nullptr) : 0;
@@ -1464,13 +1469,13 @@ static int ldap_tls_client_cert_cb(SSL *ssl, X509 **x509, EVP_PKEY **pkey)
                 std::vector<BYTE> d((size_t)dlen);
                 unsigned char *p = d.data();
                 if (i2d_X509_NAME(nm, &p) == dlen) {
-                    issuer_ders.push_back(std::move(d));
-                    issuer_blobs.push_back({ (DWORD)issuer_ders.back().size(), issuer_ders.back().data() });
+                    ibox->ders.push_back(std::move(d));
+                    ibox->blobs.push_back({ (DWORD)ibox->ders.back().size(), ibox->ders.back().data() });
                 }
             }
         }
     }
-    LdapIssuerListInfoEx issuers = { issuer_blobs.empty() ? nullptr : issuer_blobs.data(), (DWORD)issuer_blobs.size() };
+    LdapIssuerListInfoEx issuers = { ibox->blobs.empty() ? nullptr : ibox->blobs.data(), (DWORD)ibox->blobs.size() };
     void *cert_ctx = nullptr;
     /* WinLDAP QUERYCLIENTCERT: BOOLEAN CDECL(PLDAP, PSecPkgContext_IssuerListInfoEx, PCCERT_CONTEXT *)
      * Invoked WITHOUT LdapSession::lock held; ownership of *ppCertificate transfers to WinLDAP. */
@@ -1480,6 +1485,8 @@ static int ldap_tls_client_cert_cb(SSL *ssl, X509 **x509, EVP_PKEY **pkey)
         tt::AppCall ac;
         got = ((query_client_cert_fn)vctx->client_cert_cb)(&vctx->s->pub, &issuers, &cert_ctx);
     }
+    ibox_undo.end();
+    delete ibox;
     if (!got || !cert_ctx) return 0;
 
     typedef BOOL (WINAPI *free_cert_t)(const void *);
@@ -1608,24 +1615,26 @@ static ULONG session_tls_handshake_fd(int fd, LdapSession *s, void *server_cert_
     SSL *ssl = SSL_new(ctx);
     if (!ssl) { SSL_CTX_free(ctx); return LDAP_LOCAL_ERROR; }
     SSL_set_fd(ssl, fd);
-    std::string host = sni_host;
-    if (host.size() > 2 && host.front() == '[' && host.back() == ']')
-        host = host.substr(1, host.size() - 2);
-    if (!host.empty()) {
-        unsigned char ip_buf[16];
-        bool is_ip = (inet_pton(AF_INET, host.c_str(), ip_buf) == 1 ||
-                      inet_pton(AF_INET6, host.c_str(), ip_buf) == 1);
-        int ok;
-        if (is_ip) {
-            ok = X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host.c_str());
-        } else {
-            SSL_set_tlsext_host_name(ssl, host.c_str());
-            ok = X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), host.c_str(), host.size());
-        }
-        if (ok != 1) {
-            SSL_free(ssl);
-            SSL_CTX_free(ctx);
-            return LDAP_LOCAL_ERROR;
+    {
+        std::string host = sni_host;
+        if (host.size() > 2 && host.front() == '[' && host.back() == ']')
+            host = host.substr(1, host.size() - 2);
+        if (!host.empty()) {
+            unsigned char ip_buf[16];
+            bool is_ip = (inet_pton(AF_INET, host.c_str(), ip_buf) == 1 ||
+                          inet_pton(AF_INET6, host.c_str(), ip_buf) == 1);
+            int ok;
+            if (is_ip) {
+                ok = X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host.c_str());
+            } else {
+                SSL_set_tlsext_host_name(ssl, host.c_str());
+                ok = X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), host.c_str(), host.size());
+            }
+            if (ok != 1) {
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+                return LDAP_LOCAL_ERROR;
+            }
         }
     }
     LdapTlsVerifyCtx vctx{ s, server_cert_cb, client_cert_cb, -1 };
@@ -1633,8 +1642,8 @@ static ULONG session_tls_handshake_fd(int fd, LdapSession *s, void *server_cert_
     int64_t deadline = now_ms() + std::max(timeout_ms, 1000);
     int rc = 0;
     {
-        tt::UnwindUndo ctx_undo(ctx, [](void *p) { SSL_CTX_free((SSL_CTX *)p); }, true);
-        tt::UnwindUndo ssl_undo(ssl, [](void *p) { SSL_free((SSL *)p); }, true);
+        tt::UnwindUndo ctx_undo(ctx, [](void *p) { SSL_CTX_free((SSL_CTX *)p); });
+        tt::UnwindUndo ssl_undo(ssl, [](void *p) { SSL_free((SSL *)p); });
         for (;;) {
             ERR_clear_error();
             rc = SSL_connect(ssl);
@@ -1700,8 +1709,22 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
     } connecting(s, self);
 
     /* Snapshot connection parameters under s->lock, then release s->lock across blocking DNS/TCP/TLS I/O
-     * and any guest VERIFYSERVERCERT callback. */
-    std::string host_str = s->host;
+     * and any guest VERIFYSERVERCERT / QUERYCLIENTCERT callbacks. Heap-box C++ containers so SEH unwind
+     * inside a TLS callback frees them without leaking. */
+    struct ConnectState {
+        std::string host_str;
+        std::string only_server;
+        std::vector<std::string> tokens;
+        std::string h;
+        std::string server;
+        std::string conn_host;
+        std::string conn_server;
+    };
+    auto *cst = new (std::nothrow) ConnectState();
+    if (!cst) { set_ldap_err(&s->pub, LDAP_NO_MEMORY); return LDAP_NO_MEMORY; }
+    struct CstOwner { ConnectState *p; ~CstOwner() { delete p; } } cst_owner{ cst };
+
+    cst->host_str = s->host;
     ULONG port = s->port;
     ULONG version = s->pub.ld_version;
     bool use_ssl = s->use_ssl || s->need_tls;
@@ -1710,109 +1733,110 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
     void *client_cert_cb = s->client_cert_cb;
     /* (a bind of the program itself is for all of the list) */
     const bool is_bind = op == Op::Bind || op == Op::BindSimple || op == Op::BindSasl;
-    const std::string only_server = !use_ssl && s->lost_bind && !is_bind ? s->stored_bind.clear_only_at() : std::string();
+    if (!use_ssl && s->lost_bind && !is_bind) cst->only_server = s->stored_bind.clear_only_at();
 
-    std::vector<std::string> tokens;
     size_t i = 0;
-    while (i < host_str.size()) {
-        while (i < host_str.size() && isspace((unsigned char)host_str[i])) i++;
+    while (i < cst->host_str.size()) {
+        while (i < cst->host_str.size() && isspace((unsigned char)cst->host_str[i])) i++;
         size_t j = i;
-        while (j < host_str.size() && !isspace((unsigned char)host_str[j])) j++;
-        if (j > i) tokens.push_back(host_str.substr(i, j - i));
+        while (j < cst->host_str.size() && !isspace((unsigned char)cst->host_str[j])) j++;
+        if (j > i) cst->tokens.push_back(cst->host_str.substr(i, j - i));
         i = j;
     }
-    if (tokens.empty()) tokens.push_back("localhost");
+    if (cst->tokens.empty()) cst->tokens.push_back("localhost");
 
     pthread_mutex_unlock(&s->lock);
 
     int conn_fd = -1;
-    std::string conn_host, conn_server;
     SSL_CTX *conn_ctx = nullptr;
     SSL *conn_ssl = nullptr;
 
-    for (const std::string &tok : tokens) {
-        if (now_ms() >= overall_deadline) break;
-        std::string h;
-        ULONG p = port;
-        if (!parse_host_port(tok, port, h, p)) continue;
-        const std::string server = h + ':' + std::to_string(p);
-        if (!only_server.empty() && server != only_server) continue;
-        char port_str[16];
-        snprintf(port_str, sizeof(port_str), "%u", (unsigned)p);
-        struct addrinfo hints = {}, *res = nullptr;
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = use_udp ? SOCK_DGRAM : SOCK_STREAM;
-        if (getaddrinfo(h.c_str(), port_str, &hints, &res) != 0 || !res) continue;
-
-        int fd = -1;
-        for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+    {
+        tt::UnwindUndo cst_undo(cst, [](void *p) { delete (ConnectState *)p; });
+        for (const std::string &tok : cst->tokens) {
             if (now_ms() >= overall_deadline) break;
-            fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, ai->ai_protocol);
-            if (fd < 0) continue;
-            int one = 1;
-            if (!use_udp) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-            int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
-            if (rc < 0 && (errno == EINPROGRESS || errno == EINTR)) {
-                int pr = poll_deadline(fd, POLLOUT, overall_deadline);
-                int soerr = 0;
-                socklen_t slen = sizeof(soerr);
-                if (pr > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 && soerr == 0)
-                    rc = 0;
-            }
-            if (rc == 0) break;
-            close(fd);
-            fd = -1;
-        }
-        freeaddrinfo(res);
+            cst->h.clear();
+            ULONG p = port;
+            if (!parse_host_port(tok, port, cst->h, p)) continue;
+            cst->server = cst->h + ':' + std::to_string(p);
+            if (!cst->only_server.empty() && cst->server != cst->only_server) continue;
+            char port_str[16];
+            snprintf(port_str, sizeof(port_str), "%u", (unsigned)p);
+            struct addrinfo hints = {}, *res = nullptr;
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = use_udp ? SOCK_DGRAM : SOCK_STREAM;
+            if (getaddrinfo(cst->h.c_str(), port_str, &hints, &res) != 0 || !res) continue;
 
-        if (fd >= 0) {
-            /* Windows automatically uses TLS on LDAPS ports (636/3269) with LDAPv3 even if LDAP_OPT_SSL is off. */
-            bool want_ssl = use_ssl || ((p == LDAP_SSL_PORT_DEFAULT || p == 3269) && version >= LDAP_VERSION3_);
-            if (want_ssl && !use_udp) {
-                struct ConnectUnwind {
-                    LdapSession *s;
-                    pid_t self;
-                    pid_t outer;
-                    int fd;
-                };
-                int64_t rem = overall_deadline - now_ms();
-                tt::UnwindUndo conn_undo(nullptr, [](void *p) {
-                    auto *u = (ConnectUnwind *)p;
-                    if (!u) return;
-                    close(u->fd);
-                    tt_mutex_lock_plain(&u->s->lock);
-                    if (u->s->connecting == u->self) u->s->connecting = u->outer;
-                    pthread_cond_broadcast(&u->s->cond);
-                    tt_mutex_unlock_plain(&u->s->lock);
-                    delete u;
-                }, true);
-                ConnectUnwind *cu = nullptr;
-                {
-                    tt::NoSuspend ns;
-                    cu = new (std::nothrow) ConnectUnwind{ s, self, connecting.outer, fd };
-                    if (cu) conn_undo.held(cu);
+            int fd = -1;
+            for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+                if (now_ms() >= overall_deadline) break;
+                fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, ai->ai_protocol);
+                if (fd < 0) continue;
+                int one = 1;
+                if (!use_udp) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+                if (rc < 0 && (errno == EINPROGRESS || errno == EINTR)) {
+                    int pr = poll_deadline(fd, POLLOUT, overall_deadline);
+                    int soerr = 0;
+                    socklen_t slen = sizeof(soerr);
+                    if (pr > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 && soerr == 0)
+                        rc = 0;
                 }
-                if (!cu) {
-                    close(fd);
-                    continue;
-                }
-                ULONG tls_rc = session_tls_handshake_fd(fd, s, server_cert_cb, client_cert_cb, h,
-                                                        (int)std::max<int64_t>(rem, 1000),
-                                                        &conn_ctx, &conn_ssl);
-                {
-                    tt::NoSuspend ns;
-                    conn_undo.end();
-                    delete cu;
-                }
-                if (tls_rc != LDAP_SUCCESS) {
-                    close(fd);
-                    continue;
-                }
+                if (rc == 0) break;
+                close(fd);
+                fd = -1;
             }
-            conn_fd = fd;
-            conn_host = h;
-            conn_server = server;
-            break;
+            freeaddrinfo(res);
+
+            if (fd >= 0) {
+                /* Windows automatically uses TLS on LDAPS ports (636/3269) with LDAPv3 even if LDAP_OPT_SSL is off. */
+                bool want_ssl = use_ssl || ((p == LDAP_SSL_PORT_DEFAULT || p == 3269) && version >= LDAP_VERSION3_);
+                if (want_ssl && !use_udp) {
+                    struct ConnectUnwind {
+                        LdapSession *s;
+                        pid_t self;
+                        pid_t outer;
+                        int fd;
+                    };
+                    int64_t rem = overall_deadline - now_ms();
+                    tt::UnwindUndo conn_undo(nullptr, [](void *p) {
+                        auto *u = (ConnectUnwind *)p;
+                        if (!u) return;
+                        close(u->fd);
+                        tt_mutex_lock_plain(&u->s->lock);
+                        if (u->s->connecting == u->self) u->s->connecting = u->outer;
+                        pthread_cond_broadcast(&u->s->cond);
+                        tt_mutex_unlock_plain(&u->s->lock);
+                        delete u;
+                    }, true);
+                    ConnectUnwind *cu = nullptr;
+                    {
+                        tt::NoSuspend ns;
+                        cu = new (std::nothrow) ConnectUnwind{ s, self, connecting.outer, fd };
+                        if (cu) conn_undo.held(cu);
+                    }
+                    if (!cu) {
+                        close(fd);
+                        continue;
+                    }
+                    ULONG tls_rc = session_tls_handshake_fd(fd, s, server_cert_cb, client_cert_cb, cst->h,
+                                                            (int)std::max<int64_t>(rem, 1000),
+                                                            &conn_ctx, &conn_ssl);
+                    {
+                        tt::NoSuspend ns;
+                        conn_undo.end();
+                        delete cu;
+                    }
+                    if (tls_rc != LDAP_SUCCESS) {
+                        close(fd);
+                        continue;
+                    }
+                }
+                conn_fd = fd;
+                cst->conn_host = cst->h;
+                cst->conn_server = cst->server;
+                break;
+            }
         }
     }
 
@@ -1840,9 +1864,9 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
         s->sock = conn_fd;
         s->sock_gen++;
         s->pub.ld_sb.sb_sd = (UINT_PTR)conn_fd;
-        s->connected_host = conn_host;
-        s->conn_hosts = std::move(host_str);
-        s->conn_server = std::move(conn_server);
+        s->connected_host = std::move(cst->conn_host);
+        s->conn_hosts = std::move(cst->host_str);
+        s->conn_server = std::move(cst->conn_server);
         s->ssl_ctx = conn_ctx;
         s->ssl = conn_ssl;
         if (conn_ssl) s->use_ssl = s->need_tls = true;
@@ -5264,7 +5288,9 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
     }
     /* L3: use parsed connected_host as SNI; Win11 returns LDAP_LOCAL_ERROR on StartTLS handshake/verify failure.
      * Dup fd under lock and run handshake + VERIFYSERVERCERT callback WITHOUT holding s->lock. */
-    std::string sni;
+    auto *sni = new (std::nothrow) std::string();
+    if (!sni) { set_ldap_err(&s->pub, LDAP_NO_MEMORY); return LDAP_NO_MEMORY; }
+    struct StrOwner { std::string *p; ~StrOwner() { delete p; } } sni_owner{ sni };
     void *cert_cb = nullptr;
     void *cli_cb = nullptr;
     int dup_fd = -1;
@@ -5274,7 +5300,7 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
         /* (plain bytes behind the answer must not pass for TLS data) */
         if (!s->unbound && !s->ssl && s->sock >= 0 && s->in_pos == s->in.size()) dup_fd = fcntl(s->sock, F_DUPFD_CLOEXEC, 0);
         if (dup_fd < 0) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
-        sni = s->connected_host.empty() ? s->host : s->connected_host;
+        *sni = s->connected_host.empty() ? s->host : s->connected_host;
         cert_cb = s->server_cert_cb;
         cli_cb = s->client_cert_cb;
         orig_gen = s->sock_gen;
@@ -5283,12 +5309,13 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
     SSL_CTX *new_ctx = nullptr;
     SSL *new_ssl = nullptr;
     {
+        tt::UnwindUndo sni_undo(sni, [](void *p) { delete (std::string *)p; });
         tt::UnwindUndo msg_undo(msg, [](void *p) { free_ldap_msg_chain_tracked((LDAPMessage_ *)p); }, false);
         tt::UnwindUndo fd_undo((void *)(intptr_t)(dup_fd + 1), [](void *p) {
             int f = (int)(intptr_t)p - 1;
             if (f >= 0) close(f);
         }, true);
-        rc = session_tls_handshake_fd(dup_fd, s.get(), cert_cb, cli_cb, sni, 5000, &new_ctx, &new_ssl);
+        rc = session_tls_handshake_fd(dup_fd, s.get(), cert_cb, cli_cb, *sni, 5000, &new_ctx, &new_ssl);
     }
     {
         tt::ScopedLock l(s->lock);
@@ -5314,17 +5341,23 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
 static CDECL ULONG tt_ldap_start_tls_sA(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, LDAPControlA_ **sc, LDAPControlA_ **cc)
 {
     (void)cc;
-    std::vector<ParsedControl> c;
-    if (!extract_controls(sc, c)) return LDAP_PARAM_ERROR;
-    return do_start_tls(ld, srv_ret, result, c);
+    auto *c = new (std::nothrow) std::vector<ParsedControl>();
+    if (!c) return LDAP_NO_MEMORY;
+    struct VecOwner { std::vector<ParsedControl> *p; ~VecOwner() { delete p; } } owner{ c };
+    tt::UnwindUndo c_undo(c, [](void *p) { delete (std::vector<ParsedControl> *)p; });
+    if (!extract_controls(sc, *c)) return LDAP_PARAM_ERROR;
+    return do_start_tls(ld, srv_ret, result, *c);
 }
 
 static CDECL ULONG tt_ldap_start_tls_sW(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, LDAPControlW_ **sc, LDAPControlW_ **cc)
 {
     (void)cc;
-    std::vector<ParsedControl> c;
-    if (!extract_controls(sc, c)) return LDAP_PARAM_ERROR;
-    return do_start_tls(ld, srv_ret, result, c);
+    auto *c = new (std::nothrow) std::vector<ParsedControl>();
+    if (!c) return LDAP_NO_MEMORY;
+    struct VecOwner { std::vector<ParsedControl> *p; ~VecOwner() { delete p; } } owner{ c };
+    tt::UnwindUndo c_undo(c, [](void *p) { delete (std::vector<ParsedControl> *)p; });
+    if (!extract_controls(sc, *c)) return LDAP_PARAM_ERROR;
+    return do_start_tls(ld, srv_ret, result, *c);
 }
 
 static CDECL BOOLEAN tt_ldap_stop_tls_s(LDAP_ *ld)

@@ -2672,7 +2672,7 @@ static WINAPI HRESULT tt_WrapCompressedRTFStream(void *lpCompressed, ULONG ulFla
     }
     auto *raw = new (std::nothrow) tt::TryBuf();
     if (!raw) return MAPI_E_NOT_ENOUGH_MEMORY;
-    tt::UnwindUndo raw_undo(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
+    tt::UnwindUndo raw_undo(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
     auto finish = [&](HRESULT hr) -> HRESULT { raw_undo.end(); delete raw; return hr; };
     if (!modify) {
         struct RtfReadBuf { uint8_t buf[4096]; ULONG got; };

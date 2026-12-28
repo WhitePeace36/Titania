@@ -2099,7 +2099,7 @@ LRESULT stream_in(re *e, WPARAM fmt, EDITSTREAM_ *es)
     if (!tt_poke(&es->error, (DWORD)0)) return 0;
     std::unique_ptr<tt::TryBuf> data(new (std::nothrow) tt::TryBuf());
     if (!data) { tt_poke(&es->error, (DWORD)E_OUTOFMEMORY); return 0; }
-    tt::UnwindUndo data_undo(data.get(), [](void *p) { delete (tt::TryBuf *)p; }, true);
+    tt::UnwindUndo data_undo(data.get(), [](void *p) { delete (tt::TryBuf *)p; });
     size_t counted = 0;
     DWORD stream_err = 0;
     if (!stream_read(es, snap.callback, snap.cookie, data.get(), &counted, &stream_err)) return 0;

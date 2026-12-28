@@ -19234,3 +19234,14 @@ src/propsys.cpp                       ^test_h23_s4_p0_1440\b
 src/combase_internal_ext.cpp          ^test_h23_s4_p0_1440\b
 src/com_runtime.cpp                   ^test_h23_s4_p0_1440\b
 tests/test_h23_s4_p0_1440.c           ^test_h23_s4_p0_1440\b
+# test_h23_sys_c2_1440: Bug Hunt 23 Class 2 UnwindUndo at_end=false + wldap32/mfreader P1
+src/d3drm.cpp                         ^test_h23_sys_c2_1440\b
+src/dsound.cpp                        ^test_h23_sys_c2_1440\b
+src/mapi32.cpp                        ^test_h23_sys_c2_1440\b
+src/mf_ext.cpp                        ^test_h23_sys_c2_1440\b
+src/mfreader.cpp                      ^test_h23_sys_c2_1440\b
+src/mlang.cpp                         ^test_h23_sys_c2_1440\b
+src/richedit.cpp                      ^test_h23_sys_c2_1440\b
+src/powrprof.cpp                      ^test_h23_sys_c2_1440\b
+src/wldap32.cpp                       ^test_h23_sys_c2_1440\b
+tests/test_h23_sys_c2_1440.c          ^test_h23_sys_c2_1440\b

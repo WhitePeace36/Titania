@@ -997,7 +997,7 @@ static WINAPI BOOLEAN tt_EnumPwrSchemes(PWRSCHEMESENUMPROC_ lpfn, LPARAM lParam)
     auto *box = new (std::nothrow) EnumSchemesBox();
     if (!box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     struct BoxGuard { EnumSchemesBox *p; ~BoxGuard() { delete p; } } guard{ box };
-    tt::UnwindUndo undo(box, [](void *p) { delete (EnumSchemesBox *)p; }, true);
+    tt::UnwindUndo undo(box, [](void *p) { delete (EnumSchemesBox *)p; });
     {
         tt::ScopedLock lk(g_pwr_lock);
         init_power_state_locked();
