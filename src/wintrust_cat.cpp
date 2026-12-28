@@ -6313,7 +6313,7 @@ static WINAPI BOOL tt_WTHelperGetAgencyInfo(const void *pCertContext, DWORD *pcb
     memcpy(&cc, pCertContext, sizeof(cc));
     if (!cc.pCertInfo || !tt_mem_readable(cc.pCertInfo, sizeof(CERT_INFO))) {
         *pcbAgencyInfo = 0;
-        return fail(0x80092004u /* CRYPT_E_NOT_FOUND */);
+        return FALSE;
     }
     CERT_INFO ci{};
     memcpy(&ci, cc.pCertInfo, sizeof(ci));
@@ -6328,15 +6328,24 @@ static WINAPI BOOL tt_WTHelperGetAgencyInfo(const void *pCertContext, DWORD *pcb
                 if (ext.pszObjId && tt_safe_strnlen(ext.pszObjId, 1, 128, &oid_len) &&
                     oid_len == 22 && memcmp(ext.pszObjId, "1.3.6.1.4.1.311.2.1.10", 22) == 0 &&
                     ext.Value.cbData > 0 && ext.Value.pbData) {
-                    return tt_WVTAsn1SpcSpAgencyInfoDecode(1 /* X509_ASN_ENCODING */, nullptr,
-                                                          ext.Value.pbData, ext.Value.cbData,
-                                                          0, pAgencyInfo, pcbAgencyInfo);
+                    DWORD out_cb = pAgencyInfo ? have : 0;
+                    if (!tt_WVTAsn1SpcSpAgencyInfoDecode(1 /* X509_ASN_ENCODING */, nullptr,
+                                                        ext.Value.pbData, ext.Value.cbData,
+                                                        0, pAgencyInfo, &out_cb)) {
+                        if (tt_get_last_error() == ERROR_MORE_DATA) {
+                            *pcbAgencyInfo = out_cb;
+                            return fail(ERROR_INSUFFICIENT_BUFFER_);
+                        }
+                        return FALSE;
+                    }
+                    *pcbAgencyInfo = out_cb;
+                    return pAgencyInfo ? TRUE : fail(ERROR_INSUFFICIENT_BUFFER_);
                 }
             }
         }
     }
     *pcbAgencyInfo = 0;
-    return fail(0x80092004u /* CRYPT_E_NOT_FOUND */);
+    return FALSE;
 }
 
 static WINAPI const void *tt_WTHelperCertFindIssuerCertificate(const void *pChildContext, DWORD chStores,

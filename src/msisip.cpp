@@ -293,14 +293,38 @@ static bool open_subject_fd(const MSISIP_SUBJECTINFO &subj, SubjectFd &sf, bool 
 
 } // namespace
 
+static bool msi_cfb_header_strict(int fd, uint64_t fsize)
+{
+    uint8_t h[512];
+    if (fsize < 512 || !tt_pread_all(fd, h, sizeof(h), 0))
+        return false;
+    auto rd16 = [&](size_t o) -> uint16_t { return (uint16_t)(h[o] | ((uint16_t)h[o + 1] << 8)); };
+    auto rd32 = [&](size_t o) -> uint32_t {
+        return (uint32_t)h[o] | ((uint32_t)h[o + 1] << 8) | ((uint32_t)h[o + 2] << 16) | ((uint32_t)h[o + 3] << 24);
+    };
+    uint16_t major = rd16(0x1A), shift = rd16(0x1E);
+    if (!((major == 3 && shift == 9) || (major == 4 && shift == 12))) return false;
+    uint32_t nfat = rd32(0x2C), dir_start = rd32(0x30);
+    if (!nfat || dir_start >= 0xFFFFFFF0u) return false;
+    /* Windows StgOpenStorage requires a full root directory sector and FREESECT in unused header DIFAT slots. */
+    uint64_t dir_end = ((uint64_t)dir_start + 2ull) << shift;
+    if (dir_end > fsize) return false;
+    for (uint32_t i = nfat; i < 109u; ++i) {
+        if (rd32(0x4C + i * 4u) != 0xFFFFFFFFu) return false;
+    }
+    return true;
+}
+
 static WINAPI BOOL tt_MsiSIPIsMyTypeOfFile(WCHAR *name, MSISIP_GUID *subject)
 {
     if (!name || !subject || !tt_mem_writable(subject, sizeof *subject)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    tt_set_last_error(0);
     SubjectFd sf;
     if (!sf.open_wname(name)) return FALSE;
+    if (!msi_cfb_header_strict(sf.fd, sf.size)) return FALSE;
 
     FdBacking fb(sf.fd, sf.size);
     cfb::File cf;

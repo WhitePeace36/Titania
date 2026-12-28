@@ -1878,6 +1878,81 @@ static WINAPI BOOL tt_I_CryptNetIsConnected(void)
 static WINAPI LONG tt_DllRegisterServer(void) { return 0; }
 static WINAPI LONG tt_DllUnregisterServer(void) { return 0; }
 
+/* Validate an RFC 3492 Punycode "xn--..." label (pure ASCII, complete delta sequence, valid Unicode). */
+static bool iri_valid_punycode_label(const char16_t *s, size_t len)
+{
+    if (len <= 4) return false;
+    size_t pos = 4;
+    size_t last_dash = std::u16string::npos;
+    for (size_t i = pos; i < len; ++i) {
+        if (s[i] >= 0x80u || s[i] < 0x20u || s[i] == 0x7Fu) return false;
+        if (s[i] == u'-') last_dash = i;
+    }
+    size_t out_len = 0;
+    size_t idx = pos;
+    if (last_dash == pos) return false;
+    if (last_dash != std::u16string::npos) {
+        out_len = last_dash - pos;
+        idx = last_dash + 1;
+    }
+    if (idx >= len) return false;
+    uint32_t n = 128u, i_val = 0, bias = 72u;
+    bool decoded_any = false;
+    while (idx < len) {
+        uint32_t oldi = i_val, w = 1u;
+        for (uint32_t k = 36u; ; k += 36u) {
+            if (idx >= len) return false;
+            char16_t ch = s[idx++];
+            uint32_t d;
+            if (ch >= u'a' && ch <= u'z') d = (uint32_t)(ch - u'a');
+            else if (ch >= u'A' && ch <= u'Z') d = (uint32_t)(ch - u'A');
+            else if (ch >= u'0' && ch <= u'9') d = (uint32_t)(ch - u'0' + 26);
+            else return false;
+            if (d > (UINT32_MAX - i_val) / w) return false;
+            i_val += d * w;
+            uint32_t t = (k <= bias) ? 1u : (k >= bias + 26u ? 26u : k - bias);
+            if (d < t) break;
+            if (w > UINT32_MAX / (36u - t)) return false;
+            w *= (36u - t);
+        }
+        if (out_len >= UINT32_MAX - 1u) return false;
+        uint32_t out_plus = (uint32_t)out_len + 1u;
+        uint32_t delta = (oldi == 0) ? (i_val / 700u) : ((i_val - oldi) / 2u);
+        delta += delta / out_plus;
+        uint32_t k_ad = 0;
+        while (delta > 455u) { delta /= 35u; k_ad += 36u; }
+        bias = k_ad + (36u * delta) / (delta + 38u);
+        uint32_t inc = i_val / out_plus;
+        if (inc > 0x10FFFFu - n) return false;
+        n += inc;
+        if (n >= 0xD800u && n <= 0xDFFFu) return false;
+        i_val %= out_plus;
+        out_len++;
+        i_val++;
+        decoded_any = true;
+    }
+    return decoded_any;
+}
+
+static bool iri_is_known_scheme(const char16_t *s, size_t len)
+{
+    static const char *const kSchemes[] = {
+        "http", "https", "ftp", "ldap", "ldaps", "file",
+        "gopher", "mailto", "news", "nntp", "telnet", "wais"
+    };
+    if (!len || len > 8) return false;
+    char low[16];
+    for (size_t i = 0; i < len; ++i) {
+        char16_t ch = s[i];
+        if (ch >= 0x80u) return false;
+        low[i] = (ch >= u'A' && ch <= u'Z') ? (char)(ch + ('a' - 'A')) : (char)ch;
+    }
+    low[len] = 0;
+    for (const char *sc : kSchemes)
+        if (strcmp(low, sc) == 0) return true;
+    return false;
+}
+
 /* Win11 26100 4-arg @16 ABI (verified by S141-RP-01 & S147-RP-01):
  *   I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, LPCWSTR pwszIn, DWORD *pcchOut, LPWSTR pwszOut)
  *   I_CryptConvertIriToAsciiOrUnicode(BOOL fToUnicode, LPCWSTR pwszIn, DWORD *pcchOut, LPWSTR pwszOut)
@@ -1890,6 +1965,7 @@ static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, 
 {
     constexpr DWORD NTE_BUFFER_TOO_SMALL_ = 0x80090028u;
     constexpr DWORD ERROR_INVALID_NAME_   = 123u;
+    constexpr DWORD E_FAIL_               = 0x80004005u;
     constexpr DWORD FLAG_TO_ASCII_        = 0x02000000u;
     constexpr DWORD FLAG_TO_UNICODE_      = 0x00020000u;
 
@@ -1915,9 +1991,52 @@ static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, 
         return fail(ERROR_INVALID_PARAMETER);
     }
 
-    if (dwFlags & FLAG_TO_ASCII_) {
-        for (char16_t ch : dst) {
-            if (ch >= 0x80u) return fail(ERROR_INVALID_NAME_);
+    size_t sep = dst.find(u"://");
+    if (sep != std::u16string::npos && dst.find_first_of(u"/?#", 0) < sep)
+        sep = std::u16string::npos;
+    if (dwFlags & (FLAG_TO_ASCII_ | FLAG_TO_UNICODE_)) {
+        size_t host_start = 0;
+        if (sep != std::u16string::npos) {
+            if (!iri_is_known_scheme(dst.data(), sep)) return fail(E_FAIL_);
+            host_start = sep + 3;
+        }
+        size_t host_end = host_start;
+        while (host_end < dst.size() && dst[host_end] != u'/' && dst[host_end] != u'?' && dst[host_end] != u'#')
+            ++host_end;
+        for (size_t i = host_end; i > host_start; --i) {
+            if (dst[i - 1] == u'@') { host_start = i; break; }
+        }
+        if (host_start < host_end && dst[host_start] != u'[') {
+            for (size_t i = host_end; i > host_start; --i) {
+                if (dst[i - 1] == u':') {
+                    bool all_digits = true;
+                    for (size_t j = i; j < host_end; ++j)
+                        if (dst[j] < u'0' || dst[j] > u'9') { all_digits = false; break; }
+                    if (all_digits) host_end = i - 1;
+                    break;
+                }
+            }
+        }
+        for (size_t i = host_start; i < host_end; ++i) {
+            char16_t ch = dst[i];
+            if (ch < 0x20u || ch == 0x7Fu) return fail(ERROR_INVALID_NAME_);
+            if ((dwFlags & FLAG_TO_ASCII_) && ch >= 0x80u) return fail(ERROR_INVALID_NAME_);
+        }
+        size_t lstart = host_start;
+        while (lstart < host_end) {
+            size_t lend = lstart;
+            while (lend < host_end && dst[lend] != u'.' && dst[lend] != 0x3002u &&
+                   dst[lend] != 0xFF0Eu && dst[lend] != 0xFF61u)
+                ++lend;
+            size_t llen = lend - lstart;
+            if (llen >= 4 &&
+                (dst[lstart] == u'x' || dst[lstart] == u'X') &&
+                (dst[lstart + 1] == u'n' || dst[lstart + 1] == u'N') &&
+                dst[lstart + 2] == u'-' && dst[lstart + 3] == u'-') {
+                if (!iri_valid_punycode_label(dst.data() + lstart, llen))
+                    return fail(ERROR_INVALID_NAME_);
+            }
+            lstart = (lend < host_end) ? lend + 1 : host_end;
         }
     }
 
@@ -1940,7 +2059,7 @@ static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, 
     if (!dst.empty()) memcpy(pwszOutput, dst.data(), dst.size() * sizeof(WCHAR));
     pwszOutput[dst.size()] = 0;
     /* Win11 26100 prepends "http://" (7 chars) for schemeless inputs under TO_ASCII/TO_UNICODE and adjusts *pcchOutput by -7. */
-    if ((dwFlags & (FLAG_TO_ASCII_ | FLAG_TO_UNICODE_)) && dst.find(u"://") == std::u16string::npos)
+    if ((dwFlags & (FLAG_TO_ASCII_ | FLAG_TO_UNICODE_)) && sep == std::u16string::npos)
         *pcchOutput = cap >= 7u ? cap - 7u : 0u;
     return TRUE;
 }
