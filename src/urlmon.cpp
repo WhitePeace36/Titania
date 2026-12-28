@@ -40,11 +40,13 @@
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/guest_probe.h"
+#include "util/host_clock.h"
 #include "util/io_threads.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include "util/k32_alloc.h"
 #include "util/reg_list.h"
 #include "util/token_serial.h"
@@ -53,6 +55,7 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <deque>
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 uint64_t tt_reg_generation(void);   /* src/registry.cpp: moves with every write to the registry */
+#include <limits>
 #include <map>
 #include <memory>
 #include <new>
@@ -6438,26 +6441,27 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             ComPin<tt::IUnknown> o_unk;
             FilterProtocolShim *o_shim = nullptr;
             std::vector<PROTOCOLDATA_um *> o_copies;
-            pthread_mutex_lock(&mu_);
-            while (has_other_cont_locked() && !tt_process_only_exiter()) {
-                drop_ended_cont_locked();
-                if (!has_other_cont_locked()) break;
-                tt_cond_wait_look(&cont_cv_, &mu_);
+            {
+                tt::ScopedLock lk(mu_);
+                while (has_other_cont_locked() && !tt_process_is_terminating() && !tt_process_only_exiter()) {
+                    drop_ended_cont_locked();
+                    if (!has_other_cont_locked()) break;
+                    tt_cond_wait_look(&cont_cv_, &mu_);
+                }
+                o_fp.hold(filter_proto_.take_node());
+                o_fs.hold(filter_sink_.take_node());
+                o_shim = filter_shim_; filter_shim_ = nullptr;
+                o_in.hold(inner_.take_node());
+                o_unk.hold(inner_unk_.take_node());
+                o_copies.swap(switch_copies_);
+                mime_verified_ = false;
+                need_sniff_ = false;
+                first_data_sent_ = false;
+                sniff_eof_ = false;
+                sniff_len_ = 0;
+                sniff_pos_ = 0;
+                proposed_mime_.clear();
             }
-            o_fp.hold(filter_proto_.take_node());
-            o_fs.hold(filter_sink_.take_node());
-            o_shim = filter_shim_; filter_shim_ = nullptr;
-            o_in.hold(inner_.take_node());
-            o_unk.hold(inner_unk_.take_node());
-            o_copies.swap(switch_copies_);
-            mime_verified_ = false;
-            need_sniff_ = false;
-            first_data_sent_ = false;
-            sniff_eof_ = false;
-            sniff_len_ = 0;
-            sniff_pos_ = 0;
-            proposed_mime_.clear();
-            pthread_mutex_unlock(&mu_);
             for (PROTOCOLDATA_um *sc : o_copies) tt_heap_free(sc);
             std::vector<PROTOCOLDATA_um *>().swap(o_copies);
             o_fp.reset(); o_fs.reset();
@@ -6790,23 +6794,24 @@ public:
         ComPin<IBindCallbackRedirect_um> old_rcb;
         FilterProtocolShim *old_shim = nullptr;
         std::vector<PROTOCOLDATA_um *> old_copies;
-        pthread_mutex_lock(&mu_);
-        while (has_other_cont_locked() && !tt_process_only_exiter()) {
-            drop_ended_cont_locked();
-            if (!has_other_cont_locked()) break;
-            tt_cond_wait_look(&cont_cv_, &mu_);
+        {
+            tt::ScopedLock lk(mu_);
+            while (has_other_cont_locked() && !tt_process_is_terminating() && !tt_process_only_exiter()) {
+                drop_ended_cont_locked();
+                if (!has_other_cont_locked()) break;
+                tt_cond_wait_look(&cont_cv_, &mu_);
+            }
+            terminated_ = true;
+            old_fp.hold(filter_proto_.take_node());
+            old_fs.hold(filter_sink_.take_node());
+            old_shim = filter_shim_; filter_shim_ = nullptr;
+            /* For aggregated inner, release inner_ so outer_ref drops 1->0, keeping inner_unk_ for ~BindProtocolObj */
+            if (inner_unk_) old_in.hold(inner_.take_node());
+            old_s.hold(outer_sink_.take_node());
+            old_bi.hold(outer_bi_.take_node());
+            old_rcb.hold(redirect_cb_.take_node());
+            old_copies.swap(switch_copies_);
         }
-        terminated_ = true;
-        old_fp.hold(filter_proto_.take_node());
-        old_fs.hold(filter_sink_.take_node());
-        old_shim = filter_shim_; filter_shim_ = nullptr;
-        /* For aggregated inner, release inner_ so outer_ref drops 1->0, keeping inner_unk_ for ~BindProtocolObj */
-        if (inner_unk_) old_in.hold(inner_.take_node());
-        old_s.hold(outer_sink_.take_node());
-        old_bi.hold(outer_bi_.take_node());
-        old_rcb.hold(redirect_cb_.take_node());
-        old_copies.swap(switch_copies_);
-        pthread_mutex_unlock(&mu_);
         for (PROTOCOLDATA_um *sc : old_copies) tt_heap_free(sc);
         old_fp.reset(); old_fs.reset();
         if (old_shim) { old_shim->detach(); old_shim->Release(); }
@@ -7997,21 +8002,21 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
 
     void enqueue(Task &&t)
     {
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk(mu_);
         q_.push_back(std::move(t));
         pthread_cond_signal(&cv_);
-        pthread_mutex_unlock(&mu_);
     }
     bool has_pending()
     {
-        pthread_mutex_lock(&mu_);
-        bool p = !q_.empty();
-        pthread_mutex_unlock(&mu_);
-        return p;
+        tt::ScopedLock lk(mu_);
+        return !q_.empty();
     }
 
     void exec_progress(ULONG code, const std::u16string &text)
     {
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
         if (data_finished_) {
             /* Win11: ITS protocol reports BEGINDOWNLOADDATA after data completion, prompting one final Read() */
             if (code == 4 /* BINDSTATUS_BEGINDOWNLOADDATA */ && proto_ && tt_probe_com_slots(proto_, { 9 }, false)) {
@@ -8141,6 +8146,9 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
 
     void start_object_binding(DWORD bscf, ULONG maxp, bool is_last)
     {
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
         obj_started_ = true;
         last_bscf_ = bscf;
         last_maxp_ = maxp;
@@ -8243,6 +8251,9 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
 
     void exec_data(DWORD bscf, ULONG prog, ULONG maxp)
     {
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
         if (data_finished_) {
             if (proto_ && tt_probe_com_slots(proto_, { 9 }, false)) {
                 BYTE tmp[64];
@@ -8358,6 +8369,9 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
 
     void exec_result(HRESULT hr, const std::u16string &res)
     {
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
         if (stopped_) return;
         stopped_ = true;
         result_hr_ = hr;
@@ -8387,10 +8401,9 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             if (locked_ && tt_probe_com_slots(drop_proto, { 12 }, false)) { tt::AppCall app; drop_proto->UnlockRequest(); }
             if (tt_probe_com_slots(drop_proto, { 6 }, false)) { tt::AppCall app; drop_proto->Terminate(0); }
         }
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk(mu_);
         done_ = true;
         pthread_cond_broadcast(&cv_);
-        pthread_mutex_unlock(&mu_);
     }
 
 public:
@@ -8501,10 +8514,8 @@ public:
     IInternetBindInfo_um *bind_info() { return &bi_to_; }
     bool is_done()
     {
-        pthread_mutex_lock(&mu_);
-        bool d = done_;
-        pthread_mutex_unlock(&mu_);
-        return d;
+        tt::ScopedLock lk(mu_);
+        return done_;
     }
     HRESULT result_hr() const { return result_hr_; }
     bool data_delivered() const { return data_delivered_; }
@@ -8526,6 +8537,9 @@ public:
 
     void force_stop(HRESULT hr, HRESULT stop_cb_hr)
     {
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
         if (stopped_) return;
         stopped_ = true;
         result_hr_ = hr;
@@ -8542,45 +8556,56 @@ public:
             if (locked_ && tt_probe_com_slots(drop_proto, { 12 }, false)) { tt::AppCall app; drop_proto->UnlockRequest(); }
             if (tt_probe_com_slots(drop_proto, { 6 }, false)) { tt::AppCall app; drop_proto->Terminate(0); }
         }
-        pthread_mutex_lock(&mu_);
+        tt::ScopedLock lk(mu_);
         done_ = true;
         pthread_cond_broadcast(&cv_);
-        pthread_mutex_unlock(&mu_);
     }
     void force_stop(HRESULT hr) { exec_result(hr, std::u16string()); }
 
     bool pump_once(int timeout_ms)
     {
-        Task t{};
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
+        Task *t = new (std::nothrow) Task();
+        if (!t) return false;
+        tt::UnwindUndo t_undo(t, [](void *p) { delete static_cast<Task *>(p); });
         bool have = false;
-        pthread_mutex_lock(&mu_);
-        if (q_.empty() && !done_) {
-            struct timespec ts{};
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            ts.tv_sec += timeout_ms / 1000;
-            ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-            while (q_.empty() && !done_) {
-                if (pthread_cond_clockwait(&cv_, &mu_, CLOCK_MONOTONIC, &ts) == ETIMEDOUT)
-                    break;
+        bool d = false;
+        int64_t deadline_ns = -1;
+        if (timeout_ms >= 0) {
+            tt_host_time now = tt_host_clock(CLOCK_MONOTONIC);
+            int64_t now_ns = now.sec * 1000000000LL + now.nsec;
+            uint64_t add_ns = (uint64_t)timeout_ms * 1000000ULL;
+            if (now_ns >= 0 && add_ns <= (uint64_t)(std::numeric_limits<int64_t>::max() - now_ns))
+                deadline_ns = now_ns + (int64_t)add_ns;
+        }
+        {
+            tt::ScopedLock lk(mu_);
+            while (q_.empty() && !done_ && !tt_process_is_terminating() && !tt_process_only_exiter()) {
+                if (!tt_cond_wait_look(&cv_, &mu_, deadline_ns)) break;
             }
+            if (!q_.empty()) {
+                *t = std::move(q_.front());
+                q_.pop_front();
+                have = true;
+            }
+            d = done_;
         }
-        if (!q_.empty()) {
-            t = std::move(q_.front());
-            q_.pop_front();
-            have = true;
+        if (!have) {
+            t_undo.end();
+            delete t;
+            return d;
         }
-        bool d = done_;
-        pthread_mutex_unlock(&mu_);
-        if (!have) return d;
-        switch (t.kind) {
+        switch (t->kind) {
         case TK_SWITCH:
             if (!stopped_ && proto_ && tt_probe_com_slots(proto_, { 4 }, false)) {
+                PROTOCOLDATA_um pd = t->pd;
                 tt::UnwindUndo c_undo(nullptr, dec_in_cont);
                 AddRef();
                 in_continue_++;
                 c_undo.held(this);
-                { tt::AppCall app; proto_->Continue(&t.pd); }
+                { tt::AppCall app; proto_->Continue(&pd); }
                 c_undo.back();
                 in_continue_--;
                 c_undo.end();
@@ -8588,15 +8613,17 @@ public:
             }
             break;
         case TK_PROGRESS:
-            exec_progress(t.code, t.text);
+            exec_progress(t->code, t->text);
             break;
         case TK_DATA:
-            exec_data(t.bscf, t.prog, t.maxp);
+            exec_data(t->bscf, t->prog, t->maxp);
             break;
         case TK_RESULT:
-            exec_result(t.hr, t.text);
+            exec_result(t->hr, t->text);
             break;
         }
+        t_undo.end();
+        delete t;
         return true;
     }
 
@@ -8628,21 +8655,36 @@ public:
     }
     HRESULT WINAPI ReportProgress(ULONG ulStatusCode, const WCHAR *szStatusText) override
     {
-        std::u16string s;
-        if (szStatusText) read_guest_wstr(szStatusText, s);
-        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_ || has_pending()) {
-            Task t{};
-            t.kind = TK_PROGRESS;
-            t.code = ulStatusCode;
-            t.text = std::move(s);
-            enqueue(std::move(t));
-            return S_OK;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
+        std::u16string *s = nullptr;
+        tt::UnwindUndo s_undo((void *)nullptr, [](void *p) { delete static_cast<std::u16string *>(p); });
+        {
+            std::u16string tmp;
+            if (szStatusText) read_guest_wstr(szStatusText, tmp);
+            if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_ || has_pending()) {
+                Task t{};
+                t.kind = TK_PROGRESS;
+                t.code = ulStatusCode;
+                t.text = std::move(tmp);
+                enqueue(std::move(t));
+                return S_OK;
+            }
+            s = new (std::nothrow) std::u16string(std::move(tmp));
+            if (!s) return E_OUTOFMEMORY;
+            s_undo.held(s);
         }
-        exec_progress(ulStatusCode, s);
+        exec_progress(ulStatusCode, *s);
+        s_undo.end();
+        delete s;
         return S_OK;
     }
     HRESULT WINAPI ReportData(DWORD grfBSCF, ULONG ulProgress, ULONG ulProgressMax) override
     {
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
         if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_ || has_pending()) {
             Task t{};
             t.kind = TK_DATA;
@@ -8657,18 +8699,30 @@ public:
     }
     HRESULT WINAPI ReportResult(HRESULT hrResult, DWORD dwError, const WCHAR *szResult) override
     {
-        std::u16string s;
-        if (szResult) read_guest_wstr(szResult, s);
-        if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_ || has_pending()) {
-            Task t{};
-            t.kind = TK_RESULT;
-            t.hr = hrResult;
-            t.err = dwError;
-            t.text = std::move(s);
-            enqueue(std::move(t));
-            return S_OK;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(this);
+        std::u16string *s = nullptr;
+        tt::UnwindUndo s_undo((void *)nullptr, [](void *p) { delete static_cast<std::u16string *>(p); });
+        {
+            std::u16string tmp;
+            if (szResult) read_guest_wstr(szResult, tmp);
+            if (!pthread_equal(pthread_self(), main_tid_) || in_continue_ || in_callback_ || in_read_ || has_pending()) {
+                Task t{};
+                t.kind = TK_RESULT;
+                t.hr = hrResult;
+                t.err = dwError;
+                t.text = std::move(tmp);
+                enqueue(std::move(t));
+                return S_OK;
+            }
+            s = new (std::nothrow) std::u16string(std::move(tmp));
+            if (!s) return E_OUTOFMEMORY;
+            s_undo.held(s);
         }
-        exec_result(hrResult, s);
+        exec_result(hrResult, *s);
+        s_undo.end();
+        delete s;
         return S_OK;
     }
 };

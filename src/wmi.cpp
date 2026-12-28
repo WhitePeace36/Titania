@@ -64,6 +64,7 @@
 #include <vector>
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 
 using namespace ttwmi;
 
@@ -3105,8 +3106,6 @@ class QualifierSet final : public tt::Com<QualifierSet, IWbemQualifierSet> {
         return true;
     }
     std::vector<qual_item> *vec_locked();
-    void lock();
-    void unlock();
 public:
     QualifierSet(ClassObject *owner, std::string prop_name);
     ~QualifierSet();
@@ -3276,21 +3275,29 @@ class ClassObject final : public tt::Com<ClassObject, IWbemObjectAccess> {
     LONG method_iter_flags_ = 0;
     bool method_enum_active_ = false;
 
-    void lock_obj()
-    {
-        pthread_mutex_lock(&lock_);
-        pthread_t me = pthread_self();
-        while (user_locks_ > 0 && !pthread_equal(user_owner_, me) && !tt_process_only_exiter()) {
-            if (user_owner_tid_ && tt_thread_tid_stopped(user_owner_tid_, false)) {
-                user_locks_ = 0;
-                user_owner_tid_ = 0;
-                pthread_cond_broadcast(&user_cv_);
-                break;
+    struct ObjLock {
+        tt::ScopedLock lk;
+        explicit ObjLock(ClassObject *self) : lk(self->lock_) {
+            pthread_t me = pthread_self();
+            while (self->user_locks_ > 0 && !pthread_equal(self->user_owner_, me) &&
+                   !tt_process_is_terminating() && !tt_process_only_exiter()) {
+                if (self->user_owner_tid_ && tt_thread_tid_stopped(self->user_owner_tid_, false)) {
+                    self->user_locks_ = 0;
+                    self->user_owner_tid_ = 0;
+                    pthread_cond_broadcast(&self->user_cv_);
+                    break;
+                }
+                tt_cond_wait_look(&self->user_cv_, &self->lock_);
             }
-            tt_cond_wait_look(&user_cv_, &lock_);
         }
+        void unlock() { lk.unlock(); }
+    };
+    static void destroy_safearray(SAFEARRAY *sa)
+    {
+        static void *d_slot = nullptr;
+        auto destroy = (HRESULT (WINAPI *)(SAFEARRAY *))tt_cached_builtin(&d_slot, "oleaut32", "SafeArrayDestroy");
+        if (destroy && sa) destroy(sa);
     }
-    void unlock_obj() { pthread_mutex_unlock(&lock_); }
 
     static bool is_system_prop(const std::string &n) { return n.size() >= 2 && n[0] == '_' && n[1] == '_'; }
 
@@ -3329,17 +3336,24 @@ class ClassObject final : public tt::Com<ClassObject, IWbemObjectAccess> {
                 SAFEARRAY *sa = nullptr;
                 HRESULT hr = make_bstr_safearray(d, &sa);
                 if (hr < 0) return hr;
-                tt_VariantInit(val);
-                val->vt = VT_ARRAY | VT_BSTR;
-                val->parray = sa;
+                VARIANT v;
+                tt_VariantInit(&v);
+                v.vt = VT_ARRAY | VT_BSTR;
+                v.parray = sa;
+                if (!tt_poke_copy(val, &v, sizeof v)) { tt_VariantClear(&v); return WBEM_E_INVALID_PARAMETER; }
             }
-            if (type) *type = CIM_STRING | CIM_FLAG_ARRAY;
-            if (flavor) *flavor = WBEM_FLAVOR_ORIGIN_SYSTEM;
+            if (type && !tt_poke(type, (LONG)(CIM_STRING | CIM_FLAG_ARRAY))) return WBEM_E_INVALID_PARAMETER;
+            if (flavor && !tt_poke(flavor, (LONG)WBEM_FLAVOR_ORIGIN_SYSTEM)) return WBEM_E_INVALID_PARAMETER;
             return S_OK;
         }
-        if (val) fill_variant(tmp, val);
-        if (type) *type = tmp.cim;
-        if (flavor) *flavor = WBEM_FLAVOR_ORIGIN_SYSTEM;
+        if (val) {
+            VARIANT v;
+            tt_VariantInit(&v);
+            fill_variant(tmp, &v);
+            if (!tt_poke_copy(val, &v, sizeof v)) { tt_VariantClear(&v); return WBEM_E_INVALID_PARAMETER; }
+        }
+        if (type && !tt_poke(type, (LONG)tmp.cim)) return WBEM_E_INVALID_PARAMETER;
+        if (flavor && !tt_poke(flavor, (LONG)WBEM_FLAVOR_ORIGIN_SYSTEM)) return WBEM_E_INVALID_PARAMETER;
         return S_OK;
     }
 
@@ -3377,6 +3391,14 @@ class ClassObject final : public tt::Com<ClassObject, IWbemObjectAccess> {
     }
 
 public:
+    static bool probe_wstr(LPCWSTR s, std::string &out, bool allow_empty = true)
+    {
+        std::u16string tmp;
+        if (!s || !tt_read_guest_wstr(s, tmp)) return false;
+        if (!allow_empty && tmp.empty()) return false;
+        out = u8((const WCHAR *)tmp.c_str());
+        return true;
+    }
     explicit ClassObject(object o) : o_(std::move(o))
     {
         LONG max_h = 0;
@@ -3393,50 +3415,62 @@ public:
     }
     HRESULT WINAPI GetQualifierSet(IWbemQualifierSet **q) override
     {
-        if (!q) return WBEM_E_INVALID_PARAMETER;
-        lock_obj();
-        if (!o_.quals_init) {
-            auto has = [&](const char *n) { for (const auto &i : o_.quals) if (ieq(i.name, n)) return true; return false; };
-            if (!has("dynamic")) {
-                VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
-                o_.quals.emplace_back("dynamic", v, WBEM_FLAVOR_ORIGIN_PROPAGATED);
+        if (!q || !tt_mem_writable(q, sizeof(*q))) return WBEM_E_INVALID_PARAMETER;
+        {
+            ObjLock ol(this);
+            if (!o_.quals_init) {
+                auto has = [&](const char *n) { for (const auto &i : o_.quals) if (ieq(i.name, n)) return true; return false; };
+                if (!has("dynamic")) {
+                    VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
+                    o_.quals.emplace_back("dynamic", v, WBEM_FLAVOR_ORIGIN_PROPAGATED);
+                }
+                if (!has("provider")) {
+                    VARIANT v; tt_VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = bstr_u8("CIMWin32");
+                    o_.quals.emplace_back("provider", v, WBEM_FLAVOR_ORIGIN_PROPAGATED);
+                    tt_VariantClear(&v);
+                }
+                o_.quals_init = true;
             }
-            if (!has("provider")) {
-                VARIANT v; tt_VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = bstr_u8("CIMWin32");
-                o_.quals.emplace_back("provider", v, WBEM_FLAVOR_ORIGIN_PROPAGATED);
-                tt_VariantClear(&v);
-            }
-            o_.quals_init = true;
         }
-        unlock_obj();
-        *q = new (std::nothrow) QualifierSet(this, "");
-        return *q ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        IWbemQualifierSet *qs = new (std::nothrow) QualifierSet(this, "");
+        if (!qs) return WBEM_E_OUT_OF_MEMORY;
+        if (!tt_poke(q, qs)) { qs->Release(); return WBEM_E_INVALID_PARAMETER; }
+        return S_OK;
     }
     HRESULT WINAPI Get(LPCWSTR name, LONG flags, VARIANT *val, LONG *type, LONG *flavor) override
     {
-        if (!name || flags != 0) return WBEM_E_INVALID_PARAMETER;
-        std::string n = u8(name);
+        std::string n;
+        if (flags != 0 || !probe_wstr(name, n)) return WBEM_E_INVALID_PARAMETER;
+        if (val && !tt_mem_writable(val, sizeof(*val))) return WBEM_E_INVALID_PARAMETER;
+        if (type && !tt_mem_writable(type, sizeof(*type))) return WBEM_E_INVALID_PARAMETER;
+        if (flavor && !tt_mem_writable(flavor, sizeof(*flavor))) return WBEM_E_INVALID_PARAMETER;
         prop snap;
         bool found_prop = false, found_sys = false, is_deriv = false;
         std::string cls;
         std::vector<std::string> deriv;
         LONG fl = WBEM_FLAVOR_ORIGIN_PROPAGATED;
-        lock_obj();
-        const prop *p = find_prop(o_, n);
-        if (p) {
-            snap = copy_prop_value(*p);
-            found_prop = true;
-            if (flavor) fl = class_prop_flavor(o_, n);
-        } else {
-            found_sys = get_system_prop(n, snap, is_deriv);
-            if (is_deriv) deriv = class_derivation(o_);
-            else if (!found_sys) cls = o_.cls;
+        {
+            ObjLock ol(this);
+            const prop *p = find_prop(o_, n);
+            if (p) {
+                snap = copy_prop_value(*p);
+                found_prop = true;
+                if (flavor) fl = class_prop_flavor(o_, n);
+            } else {
+                found_sys = get_system_prop(n, snap, is_deriv);
+                if (is_deriv) deriv = class_derivation(o_);
+                else if (!found_sys) cls = o_.cls;
+            }
         }
-        unlock_obj();
         if (found_prop) {
-            if (val) fill_variant(snap, val);
-            if (type) *type = snap.cim;
-            if (flavor) *flavor = fl;
+            if (val) {
+                VARIANT v;
+                tt_VariantInit(&v);
+                fill_variant(snap, &v);
+                if (!tt_poke_copy(val, &v, sizeof v)) { tt_VariantClear(&v); return WBEM_E_INVALID_PARAMETER; }
+            }
+            if (type && !tt_poke(type, (LONG)snap.cim)) return WBEM_E_INVALID_PARAMETER;
+            if (flavor && !tt_poke(flavor, fl)) return WBEM_E_INVALID_PARAMETER;
             tt_set_last_error(0);
             return S_OK;
         }
@@ -3450,8 +3484,8 @@ public:
     }
     HRESULT WINAPI Put(LPCWSTR name, LONG flags, VARIANT *val, LONG type) override
     {
-        if (!name || !*name || flags != 0) return WBEM_E_INVALID_PARAMETER;
-        std::string n = u8(name);
+        std::string n;
+        if (flags != 0 || !probe_wstr(name, n, false)) return WBEM_E_INVALID_PARAMETER;
         if (is_system_prop(n)) {
             if (ieq(n, "__CLASS") && val) {
                 VARIANT deref; tt_VariantInit(&deref);
@@ -3459,9 +3493,8 @@ public:
                 if (deref.vt == VT_BSTR) {
                     std::string new_cls = u8(deref.bstrVal);
                     tt_VariantClear(&deref);
-                    lock_obj();
+                    ObjLock ol(this);
                     o_.cls = std::move(new_cls);
-                    unlock_obj();
                     return S_OK;
                 }
                 tt_VariantClear(&deref);
@@ -3470,21 +3503,19 @@ public:
         }
         LONG target_cim = type;
         if (!target_cim) {
-            lock_obj();
+            ObjLock ol(this);
             if (const prop *existing = find_prop(o_, n)) target_cim = existing->cim;
-            unlock_obj();
         }
         for (int attempt = 0; attempt < 2; attempt++) {
             prop np;
             np.name = n;
             np.cim = target_cim ? (int)target_cim : CIM_STRING;
             if (!prop_from_variant(np, val, target_cim)) return WBEM_E_TYPE_MISMATCH;
-            lock_obj();
+            ObjLock ol(this);
             prop *existing = find_prop_mut(o_, n);
             if (existing) {
                 if (!type && existing->cim != target_cim && attempt == 0) {
                     target_cim = existing->cim;
-                    unlock_obj();
                     continue;
                 }
                 np.quals = std::move(existing->quals);
@@ -3495,214 +3526,259 @@ public:
                 np.handle = next_handle_++;
                 o_.props.push_back(std::move(np));
             }
-            unlock_obj();
             return S_OK;
         }
         return WBEM_E_TYPE_MISMATCH;
     }
     HRESULT WINAPI Delete(LPCWSTR name) override
     {
-        if (!name || !*name) return WBEM_E_INVALID_PARAMETER;
-        std::string n = u8(name);
+        std::string n;
+        if (!probe_wstr(name, n, false)) return WBEM_E_INVALID_PARAMETER;
         if (is_system_prop(n)) return WBEM_E_SYSTEM_PROPERTY;
         prop doomed;
         bool found = false;
-        lock_obj();
-        for (auto it = o_.props.begin(); it != o_.props.end(); ++it) {
-            if (ieq(it->name, n)) { doomed = std::move(*it); o_.props.erase(it); found = true; break; }
+        {
+            ObjLock ol(this);
+            for (auto it = o_.props.begin(); it != o_.props.end(); ++it) {
+                if (ieq(it->name, n)) { doomed = std::move(*it); o_.props.erase(it); found = true; break; }
+            }
         }
-        unlock_obj();
         return found ? S_OK : WBEM_E_NOT_FOUND;
     }
     HRESULT WINAPI GetNames(LPCWSTR qual, LONG flags, VARIANT *qv, SAFEARRAY **names) override
     {
         (void)qv;
-        if (!names) return WBEM_E_INVALID_PARAMETER;
-        std::string qname = u8(qual);
+        if (!names || !tt_mem_writable(names, sizeof(*names))) return WBEM_E_INVALID_PARAMETER;
+        std::string qname;
+        if (qual && !probe_wstr(qual, qname)) return WBEM_E_INVALID_PARAMETER;
         bool keys_only = (flags & WBEM_FLAG_KEYS_ONLY) != 0;
         LONG origin = flags & WBEM_MASK_CONDITION_ORIGIN;
         std::vector<std::u16string> out;
-        lock_obj();
-        if (origin != WBEM_FLAG_SYSTEM_ONLY) {
-            for (const prop &p : o_.props) {
-                bool is_k = is_key_prop(o_.cls, p.name);
-                if (keys_only && !is_k) continue;
-                if (!qname.empty()) {
-                    bool match = ieq(qname, "CIMTYPE") || (ieq(qname, "key") && is_k);
-                    for (const auto &qi : p.quals) if (ieq(qi.name, qname)) match = true;
-                    if (!match) continue;
+        {
+            ObjLock ol(this);
+            if (origin != WBEM_FLAG_SYSTEM_ONLY) {
+                for (const prop &p : o_.props) {
+                    bool is_k = is_key_prop(o_.cls, p.name);
+                    if (keys_only && !is_k) continue;
+                    if (!qname.empty()) {
+                        bool match = ieq(qname, "CIMTYPE") || (ieq(qname, "key") && is_k);
+                        for (const auto &qi : p.quals) if (ieq(qi.name, qname)) match = true;
+                        if (!match) continue;
+                    }
+                    out.push_back(u16(p.name));
                 }
-                out.push_back(u16(p.name));
+            }
+            if (origin == WBEM_FLAG_SYSTEM_ONLY && qname.empty() && !keys_only) {
+                static const char *const sys[] = { "__GENUS", "__CLASS", "__SUPERCLASS", "__DYNASTY", "__RELPATH", "__PROPERTY_COUNT", "__DERIVATION", "__SERVER", "__NAMESPACE", "__PATH" };
+                for (const char *s : sys) out.push_back(u16(s));
             }
         }
-        if (origin == WBEM_FLAG_SYSTEM_ONLY && qname.empty() && !keys_only) {
-            static const char *const sys[] = { "__GENUS", "__CLASS", "__SUPERCLASS", "__DYNASTY", "__RELPATH", "__PROPERTY_COUNT", "__DERIVATION", "__SERVER", "__NAMESPACE", "__PATH" };
-            for (const char *s : sys) out.push_back(u16(s));
-        }
-        unlock_obj();
-        return make_bstr_safearray(out, names);
+        SAFEARRAY *sa = nullptr;
+        HRESULT hr = make_bstr_safearray(out, &sa);
+        if (FAILED(hr)) return hr;
+        if (!tt_poke(names, sa)) { ClassObject::destroy_safearray(sa); return WBEM_E_INVALID_PARAMETER; }
+        return S_OK;
     }
     HRESULT WINAPI BeginEnumeration(LONG flags) override
     {
-        lock_obj();
+        ObjLock ol(this);
         iter_ = 0; iter_flags_ = flags;
-        unlock_obj();
         return S_OK;
     }
     HRESULT WINAPI Next(LONG flags, BSTR *name, VARIANT *val, LONG *type, LONG *flavor) override
     {
         if (flags != 0) return WBEM_E_INVALID_PARAMETER;
+        if (name && !tt_mem_writable(name, sizeof(*name))) return WBEM_E_INVALID_PARAMETER;
+        if (val && !tt_mem_writable(val, sizeof(*val))) return WBEM_E_INVALID_PARAMETER;
+        if (type && !tt_mem_writable(type, sizeof(*type))) return WBEM_E_INVALID_PARAMETER;
+        if (flavor && !tt_mem_writable(flavor, sizeof(*flavor))) return WBEM_E_INVALID_PARAMETER;
         prop snap;
         bool is_sys = false, is_deriv = false, found = false;
         const char *sn = nullptr;
         std::vector<std::string> deriv;
         LONG fl = WBEM_FLAVOR_ORIGIN_PROPAGATED;
-        lock_obj();
-        LONG origin = iter_flags_ & WBEM_MASK_CONDITION_ORIGIN;
-        bool keys_only = (iter_flags_ & WBEM_FLAG_KEYS_ONLY) != 0;
-        static const char *const sys[] = { "__GENUS", "__CLASS", "__SUPERCLASS", "__DYNASTY", "__RELPATH", "__PROPERTY_COUNT", "__DERIVATION", "__SERVER", "__NAMESPACE", "__PATH" };
-        if (origin == WBEM_FLAG_SYSTEM_ONLY) {
-            if (!keys_only && iter_ < 10) {
+        {
+            ObjLock ol(this);
+            LONG origin = iter_flags_ & WBEM_MASK_CONDITION_ORIGIN;
+            bool keys_only = (iter_flags_ & WBEM_FLAG_KEYS_ONLY) != 0;
+            static const char *const sys[] = { "__GENUS", "__CLASS", "__SUPERCLASS", "__DYNASTY", "__RELPATH", "__PROPERTY_COUNT", "__DERIVATION", "__SERVER", "__NAMESPACE", "__PATH" };
+            if (origin == WBEM_FLAG_SYSTEM_ONLY) {
+                if (!keys_only && iter_ < 10) {
+                    sn = sys[iter_++];
+                    is_sys = true;
+                    found = get_system_prop(sn, snap, is_deriv);
+                    if (is_deriv) deriv = class_derivation(o_);
+                }
+            } else if (origin == 0 && !keys_only && iter_ < 10) {
                 sn = sys[iter_++];
                 is_sys = true;
                 found = get_system_prop(sn, snap, is_deriv);
                 if (is_deriv) deriv = class_derivation(o_);
-            }
-        } else if (origin == 0 && !keys_only && iter_ < 10) {
-            sn = sys[iter_++];
-            is_sys = true;
-            found = get_system_prop(sn, snap, is_deriv);
-            if (is_deriv) deriv = class_derivation(o_);
-        } else {
-            size_t base = (origin == 0 && !keys_only) ? 10 : 0;
-            while (iter_ >= base && iter_ - base < o_.props.size()) {
-                const prop &p = o_.props[(iter_++) - base];
-                if (keys_only && !is_key_prop(o_.cls, p.name)) continue;
-                snap = copy_prop_value(p);
-                if (flavor) fl = class_prop_flavor(o_, p.name);
-                found = true;
-                break;
+            } else {
+                size_t base = (origin == 0 && !keys_only) ? 10 : 0;
+                while (iter_ >= base && iter_ - base < o_.props.size()) {
+                    const prop &p = o_.props[(iter_++) - base];
+                    if (keys_only && !is_key_prop(o_.cls, p.name)) continue;
+                    snap = copy_prop_value(p);
+                    if (flavor) fl = class_prop_flavor(o_, p.name);
+                    found = true;
+                    break;
+                }
             }
         }
-        unlock_obj();
         if (is_sys) {
+            BSTR bn = nullptr;
             if (name) {
-                *name = bstr_u8(sn);
-                if (!*name) return WBEM_E_OUT_OF_MEMORY;
+                bn = bstr_u8(sn);
+                if (!bn) return WBEM_E_OUT_OF_MEMORY;
+                if (!tt_poke(name, bn)) { tt_SysFreeString(bn); return WBEM_E_INVALID_PARAMETER; }
             }
-            return found ? emit_system_prop(snap, is_deriv, deriv, val, type, flavor) : WBEM_E_NOT_FOUND;
+            if (!found) return WBEM_E_NOT_FOUND;
+            HRESULT hr = emit_system_prop(snap, is_deriv, deriv, val, type, flavor);
+            if (FAILED(hr) && bn) { tt_poke(name, (BSTR)nullptr); tt_SysFreeString(bn); }
+            return hr;
         }
         if (!found) return WBEM_S_NO_MORE_DATA;
+        BSTR bn = nullptr;
         if (name) {
-            *name = bstr_u8(snap.name);
-            if (!*name) return WBEM_E_OUT_OF_MEMORY;
+            bn = bstr_u8(snap.name);
+            if (!bn) return WBEM_E_OUT_OF_MEMORY;
+            if (!tt_poke(name, bn)) { tt_SysFreeString(bn); return WBEM_E_INVALID_PARAMETER; }
         }
-        if (val) fill_variant(snap, val);
-        if (type) *type = snap.cim;
-        if (flavor) *flavor = fl;
+        if (val) {
+            VARIANT v;
+            tt_VariantInit(&v);
+            fill_variant(snap, &v);
+            if (!tt_poke_copy(val, &v, sizeof v)) {
+                tt_VariantClear(&v);
+                if (bn) { tt_poke(name, (BSTR)nullptr); tt_SysFreeString(bn); }
+                return WBEM_E_INVALID_PARAMETER;
+            }
+        }
+        if (type && !tt_poke(type, (LONG)snap.cim)) return WBEM_E_INVALID_PARAMETER;
+        if (flavor && !tt_poke(flavor, fl)) return WBEM_E_INVALID_PARAMETER;
         return S_OK;
     }
     HRESULT WINAPI EndEnumeration() override
     {
-        lock_obj();
+        ObjLock ol(this);
         iter_ = 0; iter_flags_ = 0;
-        unlock_obj();
         return S_OK;
     }
     HRESULT WINAPI GetPropertyQualifierSet(LPCWSTR prop_name, IWbemQualifierSet **q) override
     {
-        if (!prop_name || !*prop_name || !q) return WBEM_E_INVALID_PARAMETER;
-        *q = nullptr;
-        std::string n = u8(prop_name);
+        std::string n;
+        if (!q || !tt_mem_writable(q, sizeof(*q)) || !probe_wstr(prop_name, n, false)) return WBEM_E_INVALID_PARAMETER;
+        if (!tt_poke(q, (IWbemQualifierSet *)nullptr)) return WBEM_E_INVALID_PARAMETER;
         if (is_system_prop(n)) return WBEM_E_SYSTEM_PROPERTY;
-        lock_obj();
-        prop *p = find_prop_mut(o_, n);
-        if (!p) { unlock_obj(); return WBEM_E_NOT_FOUND; }
-        if (!p->quals_init) {
-            auto has = [&](const char *qn) { for (const auto &i : p->quals) if (ieq(i.name, qn)) return true; return false; };
-            if (!has("CIMTYPE")) {
-                VARIANT v; tt_VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = bstr_u8(cim_type_name(p->cim));
-                p->quals.emplace_back("CIMTYPE", v, WBEM_FLAVOR_ORIGIN_PROPAGATED);
-                tt_VariantClear(&v);
+        std::string canonical;
+        {
+            ObjLock ol(this);
+            prop *p = find_prop_mut(o_, n);
+            if (!p) return WBEM_E_NOT_FOUND;
+            if (!p->quals_init) {
+                auto has = [&](const char *qn) { for (const auto &i : p->quals) if (ieq(i.name, qn)) return true; return false; };
+                if (!has("CIMTYPE")) {
+                    VARIANT v; tt_VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = bstr_u8(cim_type_name(p->cim));
+                    p->quals.emplace_back("CIMTYPE", v, WBEM_FLAVOR_ORIGIN_PROPAGATED);
+                    tt_VariantClear(&v);
+                }
+                if (is_key_prop(o_.cls, p->name) && !has("key")) {
+                    VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
+                    p->quals.emplace_back("key", v, WBEM_FLAVOR_ORIGIN_PROPAGATED);
+                }
+                p->quals_init = true;
             }
-            if (is_key_prop(o_.cls, p->name) && !has("key")) {
-                VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
-                p->quals.emplace_back("key", v, WBEM_FLAVOR_ORIGIN_PROPAGATED);
-            }
-            p->quals_init = true;
+            canonical = p->name;
         }
-        std::string canonical = p->name;
-        unlock_obj();
-        *q = new (std::nothrow) QualifierSet(this, std::move(canonical));
-        return *q ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        IWbemQualifierSet *qs = new (std::nothrow) QualifierSet(this, std::move(canonical));
+        if (!qs) return WBEM_E_OUT_OF_MEMORY;
+        if (!tt_poke(q, qs)) { qs->Release(); return WBEM_E_INVALID_PARAMETER; }
+        return S_OK;
     }
     HRESULT WINAPI Clone(IWbemClassObject **copy) override
     {
-        if (!copy) return WBEM_E_INVALID_PARAMETER;
-        lock_obj();
-        object c = o_;
-        unlock_obj();
-        *copy = new (std::nothrow) ClassObject(std::move(c));
-        return *copy ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        if (!copy || !tt_mem_writable(copy, sizeof(*copy))) return WBEM_E_INVALID_PARAMETER;
+        object c;
+        {
+            ObjLock ol(this);
+            c = o_;
+        }
+        IWbemClassObject *co = new (std::nothrow) ClassObject(std::move(c));
+        if (!co) return WBEM_E_OUT_OF_MEMORY;
+        if (!tt_poke(copy, co)) { co->Release(); return WBEM_E_INVALID_PARAMETER; }
+        return S_OK;
     }
     HRESULT WINAPI GetObjectText(LONG flags, BSTR *text) override
     {
         (void)flags;
-        if (!text) return WBEM_E_INVALID_PARAMETER;
-        lock_obj();
-        std::string s = (o_.genus == WBEM_GENUS_CLASS ? "\nclass " : "\ninstance of ") + o_.cls + "\n{\n";
-        for (const auto &p : o_.props) {
-            if (p.null) continue;
-            s += "\t" + p.name + " = ";
-            if (p.cim == (CIM_UINT8 | CIM_FLAG_ARRAY)) {
-                s += "{";
-                for (size_t i = 0; i < p.bytes.size(); i++) { if (i) s += ", "; s += std::to_string((unsigned)p.bytes[i]); }
-                s += "}";
-            } else if (p.cim == (CIM_UINT16 | CIM_FLAG_ARRAY) || p.cim == (CIM_UINT32 | CIM_FLAG_ARRAY) || p.cim == (CIM_SINT32 | CIM_FLAG_ARRAY)) {
-                s += "{";
-                for (size_t i = 0; i < p.i32s.size(); i++) { if (i) s += ", "; s += std::to_string(p.i32s[i]); }
-                s += "}";
-            } else if (p.cim == (CIM_STRING | CIM_FLAG_ARRAY)) {
-                s += "{";
-                for (size_t i = 0; i < p.strs.size(); i++) { if (i) s += ", "; s += "\"" + escape_wmi_str(p.strs[i]) + "\""; }
-                s += "}";
-            } else if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE || p.cim == CIM_UINT64 || p.cim == CIM_SINT64)
-                s += "\"" + escape_wmi_str(p.s) + "\"";
-            else if (p.cim == CIM_BOOLEAN) s += p.n ? "TRUE" : "FALSE";
-            else if (p.cim == CIM_REAL32 || p.cim == CIM_REAL64) {
-                char buf[64];
-                wmi_c_snprintf(buf, sizeof buf, "%.15g", p.cim == CIM_REAL32 ? (double)(float)p.d : p.d);
-                s += buf;
+        if (!text || !tt_mem_writable(text, sizeof(*text))) return WBEM_E_INVALID_PARAMETER;
+        std::string s;
+        {
+            ObjLock ol(this);
+            s = (o_.genus == WBEM_GENUS_CLASS ? "\nclass " : "\ninstance of ") + o_.cls + "\n{\n";
+            for (const auto &p : o_.props) {
+                if (p.null) continue;
+                s += "\t" + p.name + " = ";
+                if (p.cim == (CIM_UINT8 | CIM_FLAG_ARRAY)) {
+                    s += "{";
+                    for (size_t i = 0; i < p.bytes.size(); i++) { if (i) s += ", "; s += std::to_string((unsigned)p.bytes[i]); }
+                    s += "}";
+                } else if (p.cim == (CIM_UINT16 | CIM_FLAG_ARRAY) || p.cim == (CIM_UINT32 | CIM_FLAG_ARRAY) || p.cim == (CIM_SINT32 | CIM_FLAG_ARRAY)) {
+                    s += "{";
+                    for (size_t i = 0; i < p.i32s.size(); i++) { if (i) s += ", "; s += std::to_string(p.i32s[i]); }
+                    s += "}";
+                } else if (p.cim == (CIM_STRING | CIM_FLAG_ARRAY)) {
+                    s += "{";
+                    for (size_t i = 0; i < p.strs.size(); i++) { if (i) s += ", "; s += "\"" + escape_wmi_str(p.strs[i]) + "\""; }
+                    s += "}";
+                } else if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE || p.cim == CIM_UINT64 || p.cim == CIM_SINT64)
+                    s += "\"" + escape_wmi_str(p.s) + "\"";
+                else if (p.cim == CIM_BOOLEAN) s += p.n ? "TRUE" : "FALSE";
+                else if (p.cim == CIM_REAL32 || p.cim == CIM_REAL64) {
+                    char buf[64];
+                    wmi_c_snprintf(buf, sizeof buf, "%.15g", p.cim == CIM_REAL32 ? (double)(float)p.d : p.d);
+                    s += buf;
+                }
+                else s += std::to_string(p.n);
+                s += ";\n";
             }
-            else s += std::to_string(p.n);
-            s += ";\n";
+            s += "};\n";
         }
-        s += "};\n";
-        unlock_obj();
-        *text = bstr_u8(s);
-        return *text ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        BSTR b = bstr_u8(s);
+        if (!b) return WBEM_E_OUT_OF_MEMORY;
+        if (!tt_poke(text, b)) { tt_SysFreeString(b); return WBEM_E_INVALID_PARAMETER; }
+        return S_OK;
     }
     HRESULT WINAPI SpawnDerivedClass(LONG flags, IWbemClassObject **o) override
     {
-        if (!o || flags != 0) return WBEM_E_INVALID_PARAMETER;
-        lock_obj();
-        ensure_methods_locked();
-        object d = o_;
-        d.superclass = o_.cls;
-        d.genus = WBEM_GENUS_CLASS;
-        unlock_obj();
-        *o = new (std::nothrow) ClassObject(std::move(d));
-        return *o ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        if (!o || !tt_mem_writable(o, sizeof(*o)) || flags != 0) return WBEM_E_INVALID_PARAMETER;
+        object d;
+        {
+            ObjLock ol(this);
+            ensure_methods_locked();
+            d = o_;
+            d.superclass = o_.cls;
+            d.genus = WBEM_GENUS_CLASS;
+        }
+        IWbemClassObject *co = new (std::nothrow) ClassObject(std::move(d));
+        if (!co) return WBEM_E_OUT_OF_MEMORY;
+        if (!tt_poke(o, co)) { co->Release(); return WBEM_E_INVALID_PARAMETER; }
+        return S_OK;
     }
     HRESULT WINAPI SpawnInstance(LONG flags, IWbemClassObject **o) override
     {
-        if (!o || flags != 0) return WBEM_E_INVALID_PARAMETER;
-        lock_obj();
-        object inst = o_;
-        inst.genus = WBEM_GENUS_INSTANCE;
-        unlock_obj();
-        *o = new (std::nothrow) ClassObject(std::move(inst));
-        return *o ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        if (!o || !tt_mem_writable(o, sizeof(*o)) || flags != 0) return WBEM_E_INVALID_PARAMETER;
+        object inst;
+        {
+            ObjLock ol(this);
+            inst = o_;
+            inst.genus = WBEM_GENUS_INSTANCE;
+        }
+        IWbemClassObject *co = new (std::nothrow) ClassObject(std::move(inst));
+        if (!co) return WBEM_E_OUT_OF_MEMORY;
+        if (!tt_poke(o, co)) { co->Release(); return WBEM_E_INVALID_PARAMETER; }
+        return S_OK;
     }
     HRESULT WINAPI CompareTo(LONG flags, IWbemClassObject *other) override
     {
@@ -3745,13 +3821,14 @@ public:
         auto *snap = new (std::nothrow) CmpSnap();
         if (!snap) return WBEM_E_OUT_OF_MEMORY;
         CmpSnapGuard snap_g(snap);
-        lock_obj();
-        snap->cls = o_.cls;
-        snap->genus = o_.genus;
-        snap->props.reserve(o_.props.size());
-        for (const prop &p : o_.props)
-            snap->props.push_back({ p.name, p.cim, p.s, p.n, p.null, p.d, p.bytes, p.i32s, p.strs });
-        unlock_obj();
+        {
+            ObjLock ol(this);
+            snap->cls = o_.cls;
+            snap->genus = o_.genus;
+            snap->props.reserve(o_.props.size());
+            for (const prop &p : o_.props)
+                snap->props.push_back({ p.name, p.cim, p.s, p.n, p.null, p.d, p.bytes, p.i32s, p.strs });
+        }
 
         HRESULT ghr = wmi_guest_get(other, u"__CLASS", &snap->ov);
         if (FAILED(ghr)) return WBEM_S_DIFFERENT;
@@ -3875,24 +3952,28 @@ public:
     }
     HRESULT WINAPI GetPropertyOrigin(LPCWSTR name, BSTR *cls) override
     {
-        if (!name || !cls) return WBEM_E_INVALID_PARAMETER;
-        std::string n = u8(name);
-        lock_obj();
-        bool found = find_prop(o_, n) != nullptr;
-        std::string c = o_.cls;
-        unlock_obj();
-        if (!found) { *cls = nullptr; return WBEM_E_NOT_FOUND; }
-        *cls = bstr_u8(c);
-        return *cls ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        std::string n;
+        if (!cls || !tt_mem_writable(cls, sizeof(*cls)) || !probe_wstr(name, n)) return WBEM_E_INVALID_PARAMETER;
+        bool found = false;
+        std::string c;
+        {
+            ObjLock ol(this);
+            found = find_prop(o_, n) != nullptr;
+            c = o_.cls;
+        }
+        if (!found) { tt_poke(cls, (BSTR)nullptr); return WBEM_E_NOT_FOUND; }
+        BSTR b = bstr_u8(c);
+        if (!b) return WBEM_E_OUT_OF_MEMORY;
+        if (!tt_poke(cls, b)) { tt_SysFreeString(b); return WBEM_E_INVALID_PARAMETER; }
+        return S_OK;
     }
     HRESULT WINAPI InheritsFrom(LPCWSTR ancestor) override
     {
-        if (!ancestor) return WBEM_E_INVALID_PARAMETER;
-        std::string a = u8(ancestor);
-        lock_obj();
+        std::string a;
+        if (!probe_wstr(ancestor, a)) return WBEM_E_INVALID_PARAMETER;
+        ObjLock ol(this);
         bool match = ieq(o_.cls, a);
         if (!match) for (const std::string &c : class_derivation(o_)) if (ieq(c, a)) { match = true; break; }
-        unlock_obj();
         return match ? S_OK : WBEM_S_FALSE;
     }
     void ensure_methods_locked()
@@ -4018,13 +4099,14 @@ public:
         std::string mname = u8(name);
         method_def snap;
         bool found = false;
-        lock_obj();
-        if (o_.genus != WBEM_GENUS_CLASS) { unlock_obj(); return WBEM_E_ILLEGAL_OPERATION; }
-        ensure_methods_locked();
-        for (const auto &m : o_.methods) {
-            if (ieq(m.name, mname)) { snap = m; found = true; break; }
+        {
+            ObjLock ol(this);
+            if (o_.genus != WBEM_GENUS_CLASS) return WBEM_E_ILLEGAL_OPERATION;
+            ensure_methods_locked();
+            for (const auto &m : o_.methods) {
+                if (ieq(m.name, mname)) { snap = m; found = true; break; }
+            }
         }
-        unlock_obj();
         if (!found) return WBEM_E_NOT_FOUND;
         return make_method_sig_objs(snap, in, out);
     }
@@ -4032,9 +4114,11 @@ public:
     {
         size_t nlen = 0;
         if (!name || !tt_safe_cwcsnlen(name, 4096, &nlen) || !nlen || flags != 0) return WBEM_E_INVALID_PARAMETER;
-        lock_obj();
-        LONG genus = o_.genus;
-        unlock_obj();
+        LONG genus = 0;
+        {
+            ObjLock ol(this);
+            genus = o_.genus;
+        }
         if (genus != WBEM_GENUS_CLASS) return WBEM_E_ILLEGAL_OPERATION;
         tt::CallRefs refs;
         this->AddRef();
@@ -4056,25 +4140,26 @@ public:
             HRESULT hr = snapshot_param_sig(out, st->gs, st->out_props);
             if (FAILED(hr)) return hr;
         }
-        lock_obj();
-        if (o_.genus != WBEM_GENUS_CLASS) { unlock_obj(); return WBEM_E_ILLEGAL_OPERATION; }
-        ensure_methods_locked();
-        method_def md;
-        md.name = std::move(st->mname);
-        md.origin = o_.cls;
-        md.has_in = (in != nullptr);
-        md.has_out = (out != nullptr);
-        md.in_props = std::move(st->in_props);
-        md.out_props = std::move(st->out_props);
-        bool replaced = false;
-        for (auto &m : o_.methods) {
-            if (ieq(m.name, md.name)) { m = std::move(md); replaced = true; break; }
+        {
+            ObjLock ol(this);
+            if (o_.genus != WBEM_GENUS_CLASS) return WBEM_E_ILLEGAL_OPERATION;
+            ensure_methods_locked();
+            method_def md;
+            md.name = std::move(st->mname);
+            md.origin = o_.cls;
+            md.has_in = (in != nullptr);
+            md.has_out = (out != nullptr);
+            md.in_props = std::move(st->in_props);
+            md.out_props = std::move(st->out_props);
+            bool replaced = false;
+            for (auto &m : o_.methods) {
+                if (ieq(m.name, md.name)) { m = std::move(md); replaced = true; break; }
+            }
+            if (!replaced) {
+                if (!tt::try_vec_grow(o_.methods, o_.methods.size() + 1)) return WBEM_E_OUT_OF_MEMORY;
+                o_.methods.push_back(std::move(md));
+            }
         }
-        if (!replaced) {
-            if (!tt::try_vec_grow(o_.methods, o_.methods.size() + 1)) { unlock_obj(); return WBEM_E_OUT_OF_MEMORY; }
-            o_.methods.push_back(std::move(md));
-        }
-        unlock_obj();
         return S_OK;
     }
     HRESULT WINAPI DeleteMethod(LPCWSTR name) override
@@ -4082,32 +4167,29 @@ public:
         size_t nlen = 0;
         if (!name || !tt_safe_cwcsnlen(name, 4096, &nlen) || !nlen) return WBEM_E_INVALID_PARAMETER;
         std::string mname = u8(name);
-        lock_obj();
-        if (o_.genus != WBEM_GENUS_CLASS) { unlock_obj(); return WBEM_E_ILLEGAL_OPERATION; }
+        ObjLock ol(this);
+        if (o_.genus != WBEM_GENUS_CLASS) return WBEM_E_ILLEGAL_OPERATION;
         ensure_methods_locked();
         for (auto it = o_.methods.begin(); it != o_.methods.end(); ++it) {
             if (ieq(it->name, mname)) {
                 size_t idx = (size_t)(it - o_.methods.begin());
                 o_.methods.erase(it);
                 if (method_iter_ > idx) method_iter_--;
-                unlock_obj();
                 return S_OK;
             }
         }
-        unlock_obj();
         return WBEM_E_NOT_FOUND;
     }
     HRESULT WINAPI BeginMethodEnumeration(LONG flags) override
     {
         if (flags != 0 && flags != WBEM_FLAG_LOCAL_ONLY && flags != WBEM_FLAG_PROPAGATED_ONLY)
             return WBEM_E_INVALID_PARAMETER;
-        lock_obj();
-        if (o_.genus != WBEM_GENUS_CLASS) { unlock_obj(); return WBEM_E_ILLEGAL_OPERATION; }
+        ObjLock ol(this);
+        if (o_.genus != WBEM_GENUS_CLASS) return WBEM_E_ILLEGAL_OPERATION;
         ensure_methods_locked();
         method_iter_ = 0;
         method_iter_flags_ = flags;
         method_enum_active_ = true;
-        unlock_obj();
         return S_OK;
     }
     HRESULT WINAPI NextMethod(LONG flags, BSTR *n, IWbemClassObject **in, IWbemClassObject **out) override
@@ -4121,19 +4203,20 @@ public:
         if (flags != 0) return WBEM_E_INVALID_PARAMETER;
         method_def snap;
         bool found = false;
-        lock_obj();
-        if (o_.genus != WBEM_GENUS_CLASS) { unlock_obj(); return WBEM_E_ILLEGAL_OPERATION; }
-        if (!method_enum_active_) { unlock_obj(); return WBEM_E_UNEXPECTED; }
-        ensure_methods_locked();
-        while (method_iter_ < o_.methods.size()) {
-            const auto &m = o_.methods[method_iter_++];
-            if (method_iter_flags_ == WBEM_FLAG_LOCAL_ONLY && !ieq(m.origin, o_.cls)) continue;
-            if (method_iter_flags_ == WBEM_FLAG_PROPAGATED_ONLY && ieq(m.origin, o_.cls)) continue;
-            snap = m;
-            found = true;
-            break;
+        {
+            ObjLock ol(this);
+            if (o_.genus != WBEM_GENUS_CLASS) return WBEM_E_ILLEGAL_OPERATION;
+            if (!method_enum_active_) return WBEM_E_UNEXPECTED;
+            ensure_methods_locked();
+            while (method_iter_ < o_.methods.size()) {
+                const auto &m = o_.methods[method_iter_++];
+                if (method_iter_flags_ == WBEM_FLAG_LOCAL_ONLY && !ieq(m.origin, o_.cls)) continue;
+                if (method_iter_flags_ == WBEM_FLAG_PROPAGATED_ONLY && ieq(m.origin, o_.cls)) continue;
+                snap = m;
+                found = true;
+                break;
+            }
         }
-        unlock_obj();
         if (!found) return WBEM_S_NO_MORE_DATA;
         BSTR bname = nullptr;
         if (n) {
@@ -4150,18 +4233,18 @@ public:
     }
     HRESULT WINAPI EndMethodEnumeration() override
     {
-        lock_obj();
-        if (o_.genus != WBEM_GENUS_CLASS) { unlock_obj(); return WBEM_E_ILLEGAL_OPERATION; }
+        ObjLock ol(this);
+        if (o_.genus != WBEM_GENUS_CLASS) return WBEM_E_ILLEGAL_OPERATION;
         method_iter_ = 0;
         method_iter_flags_ = 0;
         method_enum_active_ = false;
-        unlock_obj();
         return S_OK;
     }
     HRESULT WINAPI GetMethodQualifierSet(LPCWSTR m, IWbemQualifierSet **q) override
     {
-        if (!m || !*m || !q) return WBEM_E_INVALID_PARAMETER;
-        *q = nullptr;
+        std::string mn;
+        if (!q || !tt_mem_writable(q, sizeof(*q)) || !probe_wstr(m, mn, false)) return WBEM_E_INVALID_PARAMETER;
+        tt_poke(q, (IWbemQualifierSet *)nullptr);
         return WBEM_E_NOT_FOUND;
     }
     HRESULT WINAPI GetMethodOrigin(LPCWSTR name, BSTR *c) override
@@ -4173,16 +4256,19 @@ public:
         std::string mname = u8(name);
         std::string orig;
         bool found = false;
-        lock_obj();
-        if (o_.genus != WBEM_GENUS_CLASS) { unlock_obj(); return WBEM_E_ILLEGAL_OPERATION; }
-        ensure_methods_locked();
-        for (const auto &m : o_.methods) {
-            if (ieq(m.name, mname)) { orig = m.origin; found = true; break; }
+        {
+            ObjLock ol(this);
+            if (o_.genus != WBEM_GENUS_CLASS) return WBEM_E_ILLEGAL_OPERATION;
+            ensure_methods_locked();
+            for (const auto &m : o_.methods) {
+                if (ieq(m.name, mname)) { orig = m.origin; found = true; break; }
+            }
         }
-        unlock_obj();
         if (!found) return WBEM_E_NOT_FOUND;
-        *c = bstr_u8(orig);
-        return *c ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        BSTR b = bstr_u8(orig);
+        if (!b) return WBEM_E_OUT_OF_MEMORY;
+        if (!tt_poke(c, b)) { tt_SysFreeString(b); return WBEM_E_INVALID_PARAMETER; }
+        return S_OK;
     }
 
     /* ---- IWbemObjectAccess ---- */
@@ -4196,9 +4282,10 @@ public:
         if (is_system_prop(n)) return WBEM_E_NOT_FOUND;
         LONG h = 0, t = 0;
         bool found = false;
-        lock_obj();
-        if (const prop *p = find_prop(o_, n)) { h = p->handle; t = p->cim; found = true; }
-        unlock_obj();
+        {
+            ObjLock ol(this);
+            if (const prop *p = find_prop(o_, n)) { h = p->handle; t = p->cim; found = true; }
+        }
         if (!found) return WBEM_E_NOT_FOUND;
         *handle = h;
         if (type) *type = t;
@@ -4218,21 +4305,20 @@ public:
             memcpy(local_data.p, data, (size_t)num_bytes);
             memset(local_data.p + num_bytes, 0, sizeof(WCHAR));
         }
-        lock_obj();
+        ObjLock ol(this);
         prop *pp = find_by_handle_mut_locked(handle);
-        if (!pp) { unlock_obj(); return WBEM_E_INVALID_HANDLE_REQUEST; }
+        if (!pp) return WBEM_E_INVALID_HANDLE_REQUEST;
         prop &p = *pp;
-        if (num_bytes == 0) { p.null = true; p.s.clear(); p.n = 0; p.d = 0.0; unlock_obj(); return S_OK; }
+        if (num_bytes == 0) { p.null = true; p.s.clear(); p.n = 0; p.d = 0.0; return S_OK; }
         const BYTE *src = local_data.p;
         if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE) {
-            if (num_bytes < 2 || (num_bytes & 1)) { unlock_obj(); return WBEM_E_INVALID_PARAMETER; }
+            if (num_bytes < 2 || (num_bytes & 1)) return WBEM_E_INVALID_PARAMETER;
             p.s = u8(reinterpret_cast<const WCHAR *>(src));
             p.null = false;
-            unlock_obj();
             return S_OK;
         }
         LONG need = fixed_cim_size(p.cim);
-        if (need < 0 || num_bytes != need) { unlock_obj(); return WBEM_E_INVALID_PARAMETER; }
+        if (need < 0 || num_bytes != need) return WBEM_E_INVALID_PARAMETER;
         if (need == 1) {
             BYTE v = src[0];
             p.n = (p.cim == CIM_SINT8) ? (long long)(signed char)v : (long long)v;
@@ -4252,7 +4338,6 @@ public:
             }
         }
         p.null = false;
-        unlock_obj();
         return S_OK;
     }
     HRESULT WINAPI ReadPropertyValue(LONG handle, LONG buf_size, LONG *num_bytes, BYTE *data) override
@@ -4261,9 +4346,10 @@ public:
             return WBEM_E_INVALID_PARAMETER;
         prop snap;
         bool found = false;
-        lock_obj();
-        if (const prop *pp = find_by_handle_locked(handle)) { snap = copy_prop_value(*pp); found = true; }
-        unlock_obj();
+        {
+            ObjLock ol(this);
+            if (const prop *pp = find_by_handle_locked(handle)) { snap = copy_prop_value(*pp); found = true; }
+        }
         if (!found) return WBEM_E_INVALID_HANDLE_REQUEST;
         if (snap.null) { *num_bytes = 0; return WBEM_S_FALSE; }
         if (snap.cim == CIM_STRING || snap.cim == CIM_DATETIME || snap.cim == CIM_REFERENCE) {
@@ -4299,32 +4385,32 @@ public:
         if (!pdw || !tt_mem_writable(pdw, sizeof(*pdw))) return WBEM_E_INVALID_PARAMETER;
         DWORD v = 0;
         HRESULT hr = S_OK;
-        lock_obj();
-        const prop *pp = find_by_handle_locked(handle);
-        if (!pp) { unlock_obj(); return WBEM_E_INVALID_HANDLE_REQUEST; }
-        const prop &p = *pp;
-        if (!is_dword_cim(p.cim)) { unlock_obj(); return WBEM_E_INVALID_OPERATION; }
-        if (!p.null) {
-            if (p.cim == CIM_REAL32) { float f = (float)p.d; memcpy(&v, &f, 4); }
-            else v = (DWORD)p.n;
+        {
+            ObjLock ol(this);
+            const prop *pp = find_by_handle_locked(handle);
+            if (!pp) return WBEM_E_INVALID_HANDLE_REQUEST;
+            const prop &p = *pp;
+            if (!is_dword_cim(p.cim)) return WBEM_E_INVALID_OPERATION;
+            if (!p.null) {
+                if (p.cim == CIM_REAL32) { float f = (float)p.d; memcpy(&v, &f, 4); }
+                else v = (DWORD)p.n;
+            }
+            hr = p.null ? WBEM_S_FALSE : S_OK;
         }
-        hr = p.null ? WBEM_S_FALSE : S_OK;
-        unlock_obj();
         memcpy(pdw, &v, sizeof v);
         return hr;
     }
     HRESULT WINAPI WriteDWORD(LONG handle, DWORD dw) override
     {
-        lock_obj();
+        ObjLock ol(this);
         prop *pp = find_by_handle_mut_locked(handle);
-        if (!pp) { unlock_obj(); return WBEM_E_INVALID_HANDLE_REQUEST; }
+        if (!pp) return WBEM_E_INVALID_HANDLE_REQUEST;
         prop &p = *pp;
-        if (!is_dword_cim(p.cim)) { unlock_obj(); return WBEM_E_INVALID_OPERATION; }
+        if (!is_dword_cim(p.cim)) return WBEM_E_INVALID_OPERATION;
         if (p.cim == CIM_REAL32) { float f; memcpy(&f, &dw, 4); p.d = (double)f; }
         else if (p.cim == CIM_BOOLEAN) p.n = dw ? 1 : 0;
         else p.n = (p.cim == CIM_SINT32) ? (long long)(LONG)dw : (long long)dw;
         p.null = false;
-        unlock_obj();
         return S_OK;
     }
     HRESULT WINAPI ReadQWORD(LONG handle, ULONGLONG *pqw) override
@@ -4332,62 +4418,69 @@ public:
         if (!pqw || !tt_mem_writable(pqw, sizeof(*pqw))) return WBEM_E_INVALID_PARAMETER;
         ULONGLONG v = 0;
         HRESULT hr = S_OK;
-        lock_obj();
-        const prop *pp = find_by_handle_locked(handle);
-        if (!pp) { unlock_obj(); return WBEM_E_INVALID_HANDLE_REQUEST; }
-        const prop &p = *pp;
-        if (!is_qword_cim(p.cim)) { unlock_obj(); return WBEM_E_INVALID_OPERATION; }
-        if (!p.null) {
-            if (p.cim == CIM_REAL64) memcpy(&v, &p.d, 8);
-            else v = prop_u64(p);
+        {
+            ObjLock ol(this);
+            const prop *pp = find_by_handle_locked(handle);
+            if (!pp) return WBEM_E_INVALID_HANDLE_REQUEST;
+            const prop &p = *pp;
+            if (!is_qword_cim(p.cim)) return WBEM_E_INVALID_OPERATION;
+            if (!p.null) {
+                if (p.cim == CIM_REAL64) memcpy(&v, &p.d, 8);
+                else v = prop_u64(p);
+            }
+            hr = p.null ? WBEM_S_FALSE : S_OK;
         }
-        hr = p.null ? WBEM_S_FALSE : S_OK;
-        unlock_obj();
         memcpy(pqw, &v, sizeof v);
         return hr;
     }
     HRESULT WINAPI WriteQWORD(LONG handle, ULONGLONG qw) override
     {
-        lock_obj();
+        ObjLock ol(this);
         prop *pp = find_by_handle_mut_locked(handle);
-        if (!pp) { unlock_obj(); return WBEM_E_INVALID_HANDLE_REQUEST; }
+        if (!pp) return WBEM_E_INVALID_HANDLE_REQUEST;
         prop &p = *pp;
-        if (!is_qword_cim(p.cim)) { unlock_obj(); return WBEM_E_INVALID_OPERATION; }
+        if (!is_qword_cim(p.cim)) return WBEM_E_INVALID_OPERATION;
         if (p.cim == CIM_REAL64) memcpy(&p.d, &qw, 8);
         else {
             p.n = (long long)qw;
             p.s = (p.cim == CIM_SINT64) ? std::to_string((long long)qw) : std::to_string(qw);
         }
         p.null = false;
-        unlock_obj();
         return S_OK;
     }
     HRESULT WINAPI GetPropertyInfoByHandle(LONG handle, BSTR *name, LONG *type) override
     {
+        if (name && !tt_mem_writable(name, sizeof(*name))) return WBEM_E_INVALID_PARAMETER;
+        if (type && !tt_mem_writable(type, sizeof(*type))) return WBEM_E_INVALID_PARAMETER;
         std::string pname;
         LONG cim = 0;
         bool found = false;
-        lock_obj();
-        if (const prop *pp = find_by_handle_locked(handle)) { pname = pp->name; cim = pp->cim; found = true; }
-        unlock_obj();
-        if (!found) return WBEM_E_INVALID_HANDLE_REQUEST;
-        if (name) {
-            *name = bstr_u8(pname);
-            if (!*name) return WBEM_E_OUT_OF_MEMORY;
+        {
+            ObjLock ol(this);
+            if (const prop *pp = find_by_handle_locked(handle)) { pname = pp->name; cim = pp->cim; found = true; }
         }
-        if (type) *type = cim;
+        if (!found) return WBEM_E_INVALID_HANDLE_REQUEST;
+        BSTR bn = nullptr;
+        if (name) {
+            bn = bstr_u8(pname);
+            if (!bn) return WBEM_E_OUT_OF_MEMORY;
+            if (!tt_poke(name, bn)) { tt_SysFreeString(bn); return WBEM_E_INVALID_PARAMETER; }
+        }
+        if (type && !tt_poke(type, cim)) {
+            if (bn) { tt_poke(name, (BSTR)nullptr); tt_SysFreeString(bn); }
+            return WBEM_E_INVALID_PARAMETER;
+        }
         return S_OK;
     }
     HRESULT WINAPI Lock(LONG flags) override
     {
         if (flags != 0) return WBEM_E_INVALID_PARAMETER;
-        lock_obj();
+        ObjLock ol(this);
         pthread_t me = pthread_self();
         if (user_locks_ > 0 && !pthread_equal(user_owner_, me)) user_locks_ = 0;
         user_owner_ = me;
         user_owner_tid_ = tt_current()->tid;
         user_locks_++;
-        unlock_obj();
         return S_OK;
     }
     HRESULT WINAPI Unlock(LONG flags) override
@@ -4413,8 +4506,6 @@ QualifierSet::QualifierSet(ClassObject *owner, std::string prop_name) : owner_(o
     if (owner_) owner_->AddRef();
 }
 QualifierSet::~QualifierSet() { if (owner_) owner_->Release(); }
-void QualifierSet::lock() { owner_->lock_obj(); }
-void QualifierSet::unlock() { owner_->unlock_obj(); }
 std::vector<qual_item> *QualifierSet::vec_locked()
 {
     if (prop_name_.empty()) return &owner_->o_.quals;
@@ -4423,118 +4514,147 @@ std::vector<qual_item> *QualifierSet::vec_locked()
 }
 HRESULT WINAPI QualifierSet::Get(LPCWSTR name, LONG flags, VARIANT *val, LONG *flavor)
 {
-    if (!name || !*name || flags != 0) return WBEM_E_INVALID_PARAMETER;
-    std::string n = u8(name);
+    std::string n;
+    if (flags != 0 || !ClassObject::probe_wstr(name, n, false)) return WBEM_E_INVALID_PARAMETER;
+    if (val && !tt_mem_writable(val, sizeof(*val))) return WBEM_E_INVALID_PARAMETER;
+    if (flavor && !tt_mem_writable(flavor, sizeof(*flavor))) return WBEM_E_INVALID_PARAMETER;
     qual_item snap;
     bool found = false;
-    lock();
-    auto *items = vec_locked();
-    if (items) {
-        for (const qual_item &q : *items) {
-            if (ieq(q.name, n)) {
-                snap = q;
-                found = true;
-                break;
+    {
+        ClassObject::ObjLock ol(owner_);
+        auto *items = vec_locked();
+        if (items) {
+            for (const qual_item &q : *items) {
+                if (ieq(q.name, n)) {
+                    snap = q;
+                    found = true;
+                    break;
+                }
             }
         }
     }
-    unlock();
     if (!found) return WBEM_E_NOT_FOUND;
     HRESULT hr = S_OK;
-    if (val) { tt_VariantInit(val); hr = snap.val ? tt_VariantCopy(val, &snap.val->v) : S_OK; }
-    if (SUCCEEDED(hr) && flavor) *flavor = snap.flavor;
+    if (val) {
+        VARIANT v;
+        tt_VariantInit(&v);
+        hr = snap.val ? tt_VariantCopy(&v, &snap.val->v) : S_OK;
+        if (SUCCEEDED(hr) && !tt_poke_copy(val, &v, sizeof v)) {
+            tt_VariantClear(&v);
+            hr = WBEM_E_INVALID_PARAMETER;
+        }
+    }
+    if (SUCCEEDED(hr) && flavor && !tt_poke(flavor, snap.flavor)) hr = WBEM_E_INVALID_PARAMETER;
     return hr;
 }
 HRESULT WINAPI QualifierSet::Put(LPCWSTR name, VARIANT *val, LONG flavor)
 {
-    if (!name || !*name || !val) return WBEM_E_INVALID_PARAMETER;
+    std::string n;
+    if (!val || !ClassObject::probe_wstr(name, n, false)) return WBEM_E_INVALID_PARAMETER;
     VARIANT copy; tt_VariantInit(&copy);
     HRESULT hr = variant_copy_ind(&copy, val);
     if (FAILED(hr)) return hr;
     auto box = VarBox::take(copy);
     if (!box) return WBEM_E_OUT_OF_MEMORY;
-    std::string n = u8(name);
     std::shared_ptr<const VarBox> old;
-    lock();
-    auto *items = vec_locked();
-    if (!items) { unlock(); return WBEM_E_NOT_FOUND; }
-    bool found = false;
-    for (qual_item &q : *items) {
-        if (ieq(q.name, n)) {
-            old = std::move(q.val);
-            q.val = std::move(box);
-            q.flavor = flavor;
-            found = true;
-            break;
+    {
+        ClassObject::ObjLock ol(owner_);
+        auto *items = vec_locked();
+        if (!items) return WBEM_E_NOT_FOUND;
+        bool found = false;
+        for (qual_item &q : *items) {
+            if (ieq(q.name, n)) {
+                old = std::move(q.val);
+                q.val = std::move(box);
+                q.flavor = flavor;
+                found = true;
+                break;
+            }
         }
+        if (!found) items->emplace_back(std::move(n), std::move(box), flavor);
     }
-    if (!found) items->emplace_back(std::move(n), std::move(box), flavor);
-    unlock();
     return S_OK;
 }
 HRESULT WINAPI QualifierSet::Delete(LPCWSTR name)
 {
-    if (!name || !*name) return WBEM_E_INVALID_PARAMETER;
-    std::string n = u8(name);
+    std::string n;
+    if (!ClassObject::probe_wstr(name, n, false)) return WBEM_E_INVALID_PARAMETER;
     qual_item doomed;
     bool found = false;
-    lock();
-    auto *items = vec_locked();
-    if (items) {
-        for (auto it = items->begin(); it != items->end(); ++it) {
-            if (ieq(it->name, n)) { doomed = std::move(*it); items->erase(it); found = true; break; }
+    {
+        ClassObject::ObjLock ol(owner_);
+        auto *items = vec_locked();
+        if (items) {
+            for (auto it = items->begin(); it != items->end(); ++it) {
+                if (ieq(it->name, n)) { doomed = std::move(*it); items->erase(it); found = true; break; }
+            }
         }
     }
-    unlock();
     return found ? S_OK : WBEM_E_NOT_FOUND;
 }
 HRESULT WINAPI QualifierSet::GetNames(LONG flags, SAFEARRAY **names)
 {
-    if (!names) return WBEM_E_INVALID_PARAMETER;
+    if (!names || !tt_mem_writable(names, sizeof(*names))) return WBEM_E_INVALID_PARAMETER;
     if (flags != 0 && flags != WBEM_FLAG_LOCAL_ONLY && flags != WBEM_FLAG_PROPAGATED_ONLY) return WBEM_E_INVALID_PARAMETER;
     std::vector<std::u16string> out;
-    lock();
-    auto *items = vec_locked();
-    if (items) {
-        for (const qual_item &q : *items) if (matches_flags(q, flags)) out.push_back(u16(q.name));
+    {
+        ClassObject::ObjLock ol(owner_);
+        auto *items = vec_locked();
+        if (items) {
+            for (const qual_item &q : *items) if (matches_flags(q, flags)) out.push_back(u16(q.name));
+        }
     }
-    unlock();
-    return make_bstr_safearray(out, names);
+    SAFEARRAY *sa = nullptr;
+    HRESULT hr = make_bstr_safearray(out, &sa);
+    if (FAILED(hr)) return hr;
+    if (!tt_poke(names, sa)) { ClassObject::destroy_safearray(sa); return WBEM_E_INVALID_PARAMETER; }
+    return S_OK;
 }
 HRESULT WINAPI QualifierSet::BeginEnumeration(LONG flags)
 {
     if (flags != 0 && flags != WBEM_FLAG_LOCAL_ONLY && flags != WBEM_FLAG_PROPAGATED_ONLY) return WBEM_E_INVALID_PARAMETER;
-    lock();
+    ClassObject::ObjLock ol(owner_);
     iter_ = 0; iter_flags_ = flags; enumerating_ = true;
-    unlock();
     return S_OK;
 }
 HRESULT WINAPI QualifierSet::Next(LONG flags, BSTR *name, VARIANT *val, LONG *flavor)
 {
     if (flags != 0) return WBEM_E_INVALID_PARAMETER;
+    if (name && !tt_mem_writable(name, sizeof(*name))) return WBEM_E_INVALID_PARAMETER;
+    if (val && !tt_mem_writable(val, sizeof(*val))) return WBEM_E_INVALID_PARAMETER;
+    if (flavor && !tt_mem_writable(flavor, sizeof(*flavor))) return WBEM_E_INVALID_PARAMETER;
     qual_item snap;
-    lock();
-    if (!enumerating_) { unlock(); return WBEM_E_UNEXPECTED; }
-    auto *items = vec_locked();
-    if (!items) { unlock(); return WBEM_S_NO_MORE_DATA; }
-    while (iter_ < items->size() && !matches_flags((*items)[iter_], iter_flags_)) iter_++;
-    if (iter_ >= items->size()) { unlock(); return WBEM_S_NO_MORE_DATA; }
-    snap = (*items)[iter_++];
-    unlock();
-    HRESULT hr = S_OK;
-    if (val) { tt_VariantInit(val); hr = snap.val ? tt_VariantCopy(val, &snap.val->v) : S_OK; }
-    if (SUCCEEDED(hr) && name) {
-        *name = bstr_u8(snap.name);
-        if (!*name) { if (val) tt_VariantClear(val); hr = WBEM_E_OUT_OF_MEMORY; }
+    {
+        ClassObject::ObjLock ol(owner_);
+        if (!enumerating_) return WBEM_E_UNEXPECTED;
+        auto *items = vec_locked();
+        if (!items) return WBEM_S_NO_MORE_DATA;
+        while (iter_ < items->size() && !matches_flags((*items)[iter_], iter_flags_)) iter_++;
+        if (iter_ >= items->size()) return WBEM_S_NO_MORE_DATA;
+        snap = (*items)[iter_++];
     }
-    if (SUCCEEDED(hr) && flavor) *flavor = snap.flavor;
+    HRESULT hr = S_OK;
+    VARIANT v;
+    tt_VariantInit(&v);
+    if (val) hr = snap.val ? tt_VariantCopy(&v, &snap.val->v) : S_OK;
+    BSTR bn = nullptr;
+    if (SUCCEEDED(hr) && name) {
+        bn = bstr_u8(snap.name);
+        if (!bn) hr = WBEM_E_OUT_OF_MEMORY;
+    }
+    if (SUCCEEDED(hr) && val && !tt_poke_copy(val, &v, sizeof v)) hr = WBEM_E_INVALID_PARAMETER;
+    else if (SUCCEEDED(hr) && val) tt_VariantInit(&v);
+    if (SUCCEEDED(hr) && name && !tt_poke(name, bn)) hr = WBEM_E_INVALID_PARAMETER;
+    else if (SUCCEEDED(hr) && name) bn = nullptr;
+    if (SUCCEEDED(hr) && flavor && !tt_poke(flavor, snap.flavor)) hr = WBEM_E_INVALID_PARAMETER;
+    if (bn) tt_SysFreeString(bn);
+    tt_VariantClear(&v);
     return hr;
 }
 HRESULT WINAPI QualifierSet::EndEnumeration()
 {
-    lock();
+    ClassObject::ObjLock ol(owner_);
     iter_ = 0; enumerating_ = false;
-    unlock();
     return S_OK;
 }
 
@@ -4561,35 +4681,37 @@ public:
     HRESULT WINAPI GetResultObject(LONG timeout, IWbemClassObject **obj) override
     {
         (void)timeout;
-        if (!obj) return WBEM_E_INVALID_PARAMETER;
-        if (!obj_) { *obj = nullptr; return FAILED(status_) ? status_ : WBEM_E_INVALID_OPERATION; }
+        if (!obj || !tt_mem_writable(obj, sizeof(*obj))) return WBEM_E_INVALID_PARAMETER;
+        if (!obj_) { tt_poke(obj, (IWbemClassObject *)nullptr); return FAILED(status_) ? status_ : WBEM_E_INVALID_OPERATION; }
         obj_->AddRef();
-        *obj = obj_;
+        if (!tt_poke(obj, obj_)) { obj_->Release(); return WBEM_E_INVALID_PARAMETER; }
         return S_OK;
     }
     HRESULT WINAPI GetResultString(LONG timeout, BSTR *str) override
     {
         (void)timeout;
-        if (!str) return WBEM_E_INVALID_PARAMETER;
-        if (FAILED(status_)) { *str = nullptr; return status_; }
-        if (str_.empty()) { *str = nullptr; return WBEM_E_INVALID_OPERATION; }
-        *str = bstr(str_);
-        return *str ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        if (!str || !tt_mem_writable(str, sizeof(*str))) return WBEM_E_INVALID_PARAMETER;
+        if (FAILED(status_)) { tt_poke(str, (BSTR)nullptr); return status_; }
+        if (str_.empty()) { tt_poke(str, (BSTR)nullptr); return WBEM_E_INVALID_OPERATION; }
+        BSTR b = bstr(str_);
+        if (!b) return WBEM_E_OUT_OF_MEMORY;
+        if (!tt_poke(str, b)) { tt_SysFreeString(b); return WBEM_E_INVALID_PARAMETER; }
+        return S_OK;
     }
     HRESULT WINAPI GetResultServices(LONG timeout, IWbemServices **svc) override
     {
         (void)timeout;
-        if (!svc) return WBEM_E_INVALID_PARAMETER;
-        if (!svc_) { *svc = nullptr; return FAILED(status_) ? status_ : WBEM_E_INVALID_OPERATION; }
+        if (!svc || !tt_mem_writable(svc, sizeof(*svc))) return WBEM_E_INVALID_PARAMETER;
+        if (!svc_) { tt_poke(svc, (IWbemServices *)nullptr); return FAILED(status_) ? status_ : WBEM_E_INVALID_OPERATION; }
         svc_->AddRef();
-        *svc = svc_;
+        if (!tt_poke(svc, svc_)) { svc_->Release(); return WBEM_E_INVALID_PARAMETER; }
         return S_OK;
     }
     HRESULT WINAPI GetCallStatus(LONG timeout, LONG *status) override
     {
         (void)timeout;
-        if (!status) return WBEM_E_INVALID_PARAMETER;
-        *status = (LONG)status_;
+        if (!status || !tt_mem_writable(status, sizeof(*status))) return WBEM_E_INVALID_PARAMETER;
+        if (!tt_poke(status, (LONG)status_)) return WBEM_E_INVALID_PARAMETER;
         return S_OK;
     }
 };
@@ -4930,11 +5052,11 @@ public:
                     struct timespec now_ts{};
                     clock_gettime(CLOCK_MONOTONIC, &now_ts);
                     int64_t dl_ns = (int64_t)now_ts.tv_sec * 1000000000LL + now_ts.tv_nsec + (int64_t)timeout * 1000000LL;
-                    while (queue_.empty() && !closed_ && !tt_process_only_exiter()) {
+                    while (queue_.empty() && !closed_ && !tt_process_is_terminating() && !tt_process_only_exiter()) {
                         if (!tt_cond_wait_look(&cv_, &lock_, dl_ns)) break;
                     }
                 } else {
-                    while (queue_.empty() && !closed_ && !tt_process_only_exiter())
+                    while (queue_.empty() && !closed_ && !tt_process_is_terminating() && !tt_process_only_exiter())
                         tt_cond_wait_look(&cv_, &lock_);
                 }
             }
@@ -7535,11 +7657,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemLocator }); }
     HRESULT WINAPI ConnectServer(BSTR res, BSTR user, BSTR pw, BSTR locale, LONG flags, BSTR auth, IWbemContext *ctx, IWbemServices **out) override
     {
-        (void)user; (void)pw; (void)locale; (void)flags; (void)auth; (void)ctx;
-        if (!out || !res) return WBEM_E_INVALID_PARAMETER;
+        (void)user; (void)pw; (void)locale; (void)flags; (void)auth;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !res) return WBEM_E_INVALID_PARAMETER;
+        if (ctx && !tt_probe_com_iface(ctx, 3, true)) return WBEM_E_INVALID_PARAMETER;
+        std::string ns;
+        if (!ClassObject::probe_wstr(res, ns)) return WBEM_E_INVALID_PARAMETER;
         tt_set_last_error(0);
-        *out = nullptr;
-        std::string ns = u8(res);
+        if (!tt_poke(out, (IWbemServices *)nullptr)) return WBEM_E_INVALID_PARAMETER;
         for (char &c : ns) if (c == '/') c = '\\';
         if (ns.empty()) return WBEM_E_INVALID_NAMESPACE;
         if (ns.size() >= 3 && ns[0] == '\\' && ns[1] == '\\' && ns[2] == '\\')
@@ -7562,27 +7686,29 @@ public:
         bool cimv2 = ieq(ns, "root\\cimv2");
         if (!valid_namespace(ns))
             return WBEM_E_INVALID_NAMESPACE;
-        *out = new (std::nothrow) Services(cimv2, cimv2 ? "ROOT\\CIMV2" : ns);
-        return *out ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        IWbemServices *svc = new (std::nothrow) Services(cimv2, cimv2 ? "ROOT\\CIMV2" : ns);
+        if (!svc) return WBEM_E_OUT_OF_MEMORY;
+        if (!tt_poke(out, svc)) { svc->Release(); return WBEM_E_INVALID_PARAMETER; }
+        return S_OK;
     }
 };
 
 template <class T>
 HRESULT create_com(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     T *obj = new (std::nothrow) T();
-    if (!obj) { *out = nullptr; return E_OUTOFMEMORY; }
+    if (!obj) { tt_poke(out, (void *)nullptr); return E_OUTOFMEMORY; }
     HRESULT hr = obj->QueryInterface(iid, out);
     obj->Release();
     return hr;
 }
 HRESULT create_empty_class_object(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     object o; o.genus = WBEM_GENUS_CLASS;
     ClassObject *obj = new (std::nothrow) ClassObject(std::move(o));
-    if (!obj) { *out = nullptr; return E_OUTOFMEMORY; }
+    if (!obj) { tt_poke(out, (void *)nullptr); return E_OUTOFMEMORY; }
     HRESULT hr = obj->QueryInterface(iid, out);
     obj->Release();
     return hr;

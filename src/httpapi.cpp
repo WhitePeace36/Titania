@@ -4647,13 +4647,19 @@ static WINAPI ULONG tt_HttpQueryServiceConfiguration(HANDLE h, ULONG id, void *i
     for (;;) {
         DWORD nl = (DWORD)name.size(), type = 0, dl = 0;
         e = adv<enumv_t>("RegEnumValueW")(k, q.token, name.data(), &nl, nullptr, &type, nullptr, &dl);
-        if (e == ERR_MORE_DATA && name.size() < 65536) { name.resize(name.size() * 2); continue; }
+        if (e == ERR_MORE_DATA) {
+            size_t next_sz = 0;
+            if (!tt::checked_mul(name.size(), (size_t)2, &next_sz) || next_sz > (size_t)std::numeric_limits<DWORD>::max() ||
+                !tt::try_vec_grow(name, next_sz)) { e = ERR_OUTOFMEMORY; break; }
+            name.resize(next_sz);
+            continue;
+        }
         if (!e) name[nl < name.size() ? nl : name.size() - 1] = 0;
         break;
     }
     ULONG r;
     std::vector<WCHAR> sddl;
-    if (e) r = ERR_NO_MORE_ITEMS;
+    if (e) r = (e == ERR_OUTOFMEMORY) ? ERR_OUTOFMEMORY : ERR_NO_MORE_ITEMS;
     else r = acl_get(k, name.data(), sddl) ? pack_acl(name.data(), sddl.data(), out, outlen, ret) : ERR_NO_MORE_ITEMS;
     adv<close_t>("RegCloseKey")(k);
     return r;

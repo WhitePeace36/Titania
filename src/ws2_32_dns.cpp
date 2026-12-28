@@ -1446,14 +1446,15 @@ static WINAPI int tt_GetAddrInfoExCancel(HANDLE *h)
         }
     }
     if (!found) return 6 /* WSA_INVALID_HANDLE */;   /* already finished or cancelled */
-    pthread_mutex_lock(&found->m);
-    found->cancelled = true;
-    pthread_cond_broadcast(&found->c);
-    while (!found->ov_done && !tt_process_only_exiter()) {
-        if (found->worker && __atomic_load_n(&found->worker->u.thread.t->finished, __ATOMIC_ACQUIRE)) break;
-        tt_cond_wait_look(&found->c, &found->m);
+    {
+        tt::ScopedLock lk(found->m);
+        found->cancelled = true;
+        pthread_cond_broadcast(&found->c);
+        while (!found->ov_done && !tt_process_is_terminating() && !tt_process_only_exiter()) {
+            if (found->worker && __atomic_load_n(&found->worker->u.thread.t->finished, __ATOMIC_ACQUIRE)) break;
+            tt_cond_wait_look(&found->c, &found->m);
+        }
     }
-    pthread_mutex_unlock(&found->m);
     gai_unref(found);
     return 0;
 }

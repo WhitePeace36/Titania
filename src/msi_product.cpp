@@ -2648,12 +2648,18 @@ static bool sl_reg_get_msi_str(HKEY_ root, const ustr &key, const ustr &name, us
     typedef LONG (WINAPI *q_t)(HKEY_, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     DWORD type = 0, size = 0;
     LONG e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
-    if (e || size > 64u * 1024u * 1024u) { close_key(h); return false; }
+    if (e) { close_key(h); return false; }
     std::vector<uint8_t> d;
-    e = tt_sized_read(size, ERROR_MORE_DATA, [&](DWORD &n) { d.assign((size_t)n + 2, 0); return api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &n); });
+    e = tt_sized_read(size, ERROR_MORE_DATA, [&](DWORD &n) {
+        size_t need = 0;
+        if (!tt::checked_add((size_t)n, (size_t)2, &need) || !tt::try_vec_grow(d, need)) return (LONG)ERROR_NOT_ENOUGH_MEMORY;
+        d.assign(need, 0);
+        return api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &n);
+    });
     close_key(h);
     if (e) return false;
     if (type == 4 && size >= 4) { DWORD x; memcpy(&x, d.data(), 4); v = u"#" + itos(x); return true; }
+    if (!tt::try_str_reserve(v, size / 2)) return false;
     v.assign((const char16_t *)d.data(), size / 2);
     while (!v.empty() && !v.back()) v.pop_back();
     return true;

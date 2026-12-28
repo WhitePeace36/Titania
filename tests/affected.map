@@ -20010,3 +20010,21 @@ src/imm.cpp                           ^test_h27_wsi_gfx_ui_1440\b
 src/user32_mag_desk_ime_ext.cpp       ^test_h27_wsi_gfx_ui_1440\b
 src/wayland_foreign.cpp               ^test_h27_wsi_gfx_ui_1440\b
 tests/test_h27_wsi_gfx_ui_1440.c      ^test_h27_wsi_gfx_ui_1440\b
+# test_h27_net_sec_1440: Bug Hunt 27 Net/Sec/RPC/WMI/SetupAPI/Registry/NetAPI/HTTP
+src/schannel.cpp                      ^test_h27_net_sec_1440\b
+src/crypt32_ext.cpp                   ^test_h27_net_sec_1440\b
+src/wmi.cpp                           ^test_h27_net_sec_1440\b
+src/urlmon.cpp                        ^test_h27_net_sec_1440\b
+src/wininet.cpp                       ^test_h27_net_sec_1440\b
+src/ws2_32_dns.cpp                    ^test_h27_net_sec_1440\b
+src/wldap32.cpp                       ^test_h27_net_sec_1440\b
+src/rpc_rt.cpp                        ^test_h27_net_sec_1440\b
+src/setupapi_inf.cpp                  ^test_h27_net_sec_1440\b
+src/webservices_channel.cpp           ^test_h27_net_sec_1440\b
+src/services.cpp                      ^test_h27_net_sec_1440\b
+src/registry.cpp                      ^test_h27_net_sec_1440\b
+src/msi_package.cpp                   ^test_h27_net_sec_1440\b
+src/msi_product.cpp                   ^test_h27_net_sec_1440\b
+src/netapi32.cpp                      ^test_h27_net_sec_1440\b
+src/httpapi.cpp                       ^test_h27_net_sec_1440\b
+tests/test_h27_net_sec_1440.c         ^test_h27_net_sec_1440\b

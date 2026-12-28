@@ -1580,8 +1580,8 @@ static WINAPI LONG tt_RpcStringBindingParseW(const WCHAR *sb, WCHAR **obj, WCHAR
 }
 static LONG from_string(const std::string &sb, void **out)
 {
-    if (!out) return RPC_S_INVALID_ARG;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return RPC_S_INVALID_ARG;
+    if (!tt_poke(out, (void *)nullptr)) return RPC_S_INVALID_ARG;
     std::string o, p, a, e, x;
     DWORD st = parse_string_binding(sb, &o, &p, &a, &e, &x);
     if (st) return (LONG)st;
@@ -1595,16 +1595,23 @@ static LONG from_string(const std::string &sb, void **out)
     b->protseq = p; b->addr = a; b->endpoint = e; b->options = x;
     if (!o.empty()) parse_guid(o, &b->object);
     fill_random(&b->assoc, sizeof b->assoc);
-    *out = binding_publish(b);
+    void *h = binding_publish(b);
+    if (!tt_poke(out, h)) { binding_free_handle(h); return RPC_S_INVALID_ARG; }
     if (ps == PS_TCP) ensure_wsa();
     tt_set_last_error(0);
     return 0;
 }
-static WINAPI LONG tt_RpcBindingFromStringBindingA(const char *sb, void **out) { if (!sb) return RPC_S_INVALID_STRING_BINDING; return from_string(from_a(sb), out); }
+static WINAPI LONG tt_RpcBindingFromStringBindingA(const char *sb, void **out)
+{
+    if (!sb) return RPC_S_INVALID_STRING_BINDING;
+    if (!rpc_probe_a(sb)) return RPC_S_INVALID_ARG;
+    return from_string(from_a(sb), out);
+}
 static WINAPI LONG tt_RpcBindingFromStringBindingW(const WCHAR *sb, void **out)
 {
     /* Win11 26100 reads the string unchecked: NULL faults */
     if (!sb) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return RPC_S_INVALID_STRING_BINDING; }
+    if (!rpc_probe_w(sb)) return RPC_S_INVALID_ARG;
     return from_string(from_w(sb), out);
 }
 static std::string binding_text(Binding *b)
@@ -1716,18 +1723,22 @@ static LONG set_auth_info(void *h, const std::string &princ, ULONG level, ULONG 
 /* authentication: local transports always authenticate the caller (one user); the settings are stored and returned by InqAuthInfo */
 static WINAPI LONG tt_RpcBindingSetAuthInfoA(void *h, const char *p, ULONG lv, ULONG sv, void *id, ULONG az)
 {
+    if (!rpc_probe_a(p)) return RPC_S_INVALID_ARG;
     return set_auth_info(h, from_a(p), lv, sv, id, az, nullptr);
 }
 static WINAPI LONG tt_RpcBindingSetAuthInfoW(void *h, const WCHAR *p, ULONG lv, ULONG sv, void *id, ULONG az)
 {
+    if (!rpc_probe_w(p)) return RPC_S_INVALID_ARG;
     return set_auth_info(h, from_w(p), lv, sv, id, az, nullptr);
 }
 static WINAPI LONG tt_RpcBindingSetAuthInfoExA(void *h, const char *p, ULONG lv, ULONG sv, void *id, ULONG az, void *qos)
 {
+    if (!rpc_probe_a(p)) return RPC_S_INVALID_ARG;
     return set_auth_info(h, from_a(p), lv, sv, id, az, (const RPC_SECURITY_QOS_ *)qos);
 }
 static WINAPI LONG tt_RpcBindingSetAuthInfoExW(void *h, const WCHAR *p, ULONG lv, ULONG sv, void *id, ULONG az, void *qos)
 {
+    if (!rpc_probe_w(p)) return RPC_S_INVALID_ARG;
     return set_auth_info(h, from_w(p), lv, sv, id, az, (const RPC_SECURITY_QOS_ *)qos);
 }
 static WINAPI LONG tt_RpcBindingSetOption(void *h, ULONG, ULONG_PTR) { return binding_acquire(h) ? 0 : RPC_S_INVALID_BINDING; }
@@ -1761,8 +1772,9 @@ static WINAPI LONG tt_RpcServerUseProtseqEpA(const char *ps, unsigned max, const
 {
     (void)max;
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
+    if (!rpc_probe_a(ps) || !rpc_probe_a(ep)) return RPC_S_INVALID_ARG;
     if (sd) check_sd_gle(sd);
-    DWORD st = ep ? ([&]() { std::string e = from_a(ep); return use_protseq(ps, &e, sd); })() : use_protseq(ps, nullptr, sd);
+    DWORD st = ep ? ([&]() { std::string e = from_a(ep); return use_protseq(from_a(ps), &e, sd); })() : use_protseq(from_a(ps), nullptr, sd);
     if (st == RPC_S_PROTSEQ_NOT_SUPPORTED && !sd) tt_set_last_error(0);
     return (LONG)st;
 }
@@ -1770,6 +1782,7 @@ static WINAPI LONG tt_RpcServerUseProtseqEpW(const WCHAR *ps, unsigned max, cons
 {
     (void)max;
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
+    if (!rpc_probe_w(ps) || !rpc_probe_w(ep)) return RPC_S_INVALID_ARG;
     if (sd) check_sd_gle(sd);
     DWORD st = ep ? ([&]() { std::string e = from_w(ep); return use_protseq(from_w(ps), &e, sd); })() : use_protseq(from_w(ps), nullptr, sd);
     if (st == RPC_S_PROTSEQ_NOT_SUPPORTED && !sd) tt_set_last_error(0);
@@ -1779,8 +1792,9 @@ static WINAPI LONG tt_RpcServerUseProtseqA(const char *ps, unsigned max, void *s
 {
     (void)max;
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
+    if (!rpc_probe_a(ps)) return RPC_S_INVALID_ARG;
     if (sd) check_sd_gle(sd);
-    DWORD st = use_protseq(ps, nullptr, sd);
+    DWORD st = use_protseq(from_a(ps), nullptr, sd);
     if (st == RPC_S_PROTSEQ_NOT_SUPPORTED && !sd) tt_set_last_error(0);
     return (LONG)st;
 }
@@ -1788,6 +1802,7 @@ static WINAPI LONG tt_RpcServerUseProtseqW(const WCHAR *ps, unsigned max, void *
 {
     (void)max;
     if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
+    if (!rpc_probe_w(ps)) return RPC_S_INVALID_ARG;
     if (sd) check_sd_gle(sd);
     DWORD st = use_protseq(from_w(ps), nullptr, sd);
     if (st == RPC_S_PROTSEQ_NOT_SUPPORTED && !sd) tt_set_last_error(0);

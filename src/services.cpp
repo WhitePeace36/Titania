@@ -4206,7 +4206,8 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
                     if (op == "start" && !target.empty()) {
                         /* If caller already timed out and closed the socket while we were busy, drop the stale start. */
                         char peek = 0;
-                        ssize_t pr = recv(c, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+                        ssize_t pr;
+                        do { pr = recv(c, &peek, 1, MSG_PEEK | MSG_DONTWAIT); } while (pr < 0 && errno == EINTR);
                         if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) { c_undo.end(); close(c); continue; }
                         config tc;
                         load_config(target, tc);

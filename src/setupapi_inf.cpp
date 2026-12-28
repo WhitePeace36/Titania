@@ -3021,23 +3021,33 @@ BOOL register_section(Inf *h, const ustr &section, bool unreg, file_cb cb, void 
     typedef void *(WINAPI *gpa_t)(HANDLE, const char *);
     typedef BOOL (WINAPI *fl_t)(HANDLE);
     do {
-        INT id = 0, flags = 0;
-        WCHAR b[MAX_PATH_];
-        ustr dir, sub, file, args;
-        if (!tt_SetupGetIntField(&c, 1, &id) || !dirid_path(h, id, dir)) continue;
-        if (tt_SetupGetStringFieldW(&c, 2, b, MAX_PATH_, nullptr)) sub = wz(b);
-        if (!tt_SetupGetStringFieldW(&c, 3, b, MAX_PATH_, nullptr)) continue;
-        file = join(join(dir, sub), wz(b));
-        tt_SetupGetIntField(&c, 4, &flags);
-        if (tt_SetupGetStringFieldW(&c, 6, b, MAX_PATH_, nullptr)) args = wz(b);
-        size_t reg_off = (sizeof(SP_REGISTER_CONTROL_STATUSW) + 15u) & ~(size_t)15u;
-        size_t fbytes = (file.size() + 1) * sizeof(WCHAR);
-        BYTE *reg_buf = (BYTE *)tt_heap_alloc(reg_off + fbytes, false);
-        if (!reg_buf) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        auto *st = (SP_REGISTER_CONTROL_STATUSW *)reg_buf;
-        WCHAR *gfile = (WCHAR *)(reg_buf + reg_off);
-        memcpy(gfile, wc(file), fbytes);
-        *st = { sizeof *st, gfile, 0, 0 };
+        INT flags = 0;
+        BYTE *reg_buf = nullptr;
+        SP_REGISTER_CONTROL_STATUSW *st = nullptr;
+        WCHAR *gfile = nullptr, *gargs = nullptr;
+        {
+            INT id = 0;
+            WCHAR b[MAX_PATH_];
+            ustr dir, sub, file, args;
+            if (!tt_SetupGetIntField(&c, 1, &id) || !dirid_path(h, id, dir)) continue;
+            if (tt_SetupGetStringFieldW(&c, 2, b, MAX_PATH_, nullptr)) sub = wz(b);
+            if (!tt_SetupGetStringFieldW(&c, 3, b, MAX_PATH_, nullptr)) continue;
+            file = join(join(dir, sub), wz(b));
+            tt_SetupGetIntField(&c, 4, &flags);
+            if (tt_SetupGetStringFieldW(&c, 6, b, MAX_PATH_, nullptr)) args = wz(b);
+            size_t reg_off = (sizeof(SP_REGISTER_CONTROL_STATUSW) + 15u) & ~(size_t)15u;
+            size_t fbytes = (file.size() + 1) * sizeof(WCHAR);
+            size_t abytes = (args.size() + 1) * sizeof(WCHAR);
+            size_t args_off = (reg_off + fbytes + 15u) & ~(size_t)15u;
+            reg_buf = (BYTE *)tt_heap_alloc(args_off + abytes, false);
+            if (!reg_buf) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            st = (SP_REGISTER_CONTROL_STATUSW *)reg_buf;
+            gfile = (WCHAR *)(reg_buf + reg_off);
+            gargs = (WCHAR *)(reg_buf + args_off);
+            memcpy(gfile, wc(file), fbytes);
+            memcpy(gargs, wc(args), abytes);
+            *st = { sizeof *st, gfile, 0, 0 };
+        }
         tt::UnwindUndo reg_undo(reg_buf, tt_heap_free);
         if (cb && call_file_cb(cb, ctx, SPFILENOTIFY_STARTREGISTRATION, (UINT_PTR)st, unreg) == FILEOP_SKIP) {
             reg_undo.end(); tt_heap_free(reg_buf); continue;
@@ -3061,23 +3071,14 @@ BOOL register_section(Inf *h, const ustr &section, bool unreg, file_cb cb, void 
                 inst_t fn = (inst_t)k32<gpa_t>("GetProcAddress")(m, "DllInstall");
                 if (!fn || !tt_code_callable((const void *)fn)) { st->FailureCode = 2; st->Win32Error = fn ? 127u /* ERROR_PROC_NOT_FOUND */ : last_error(); }
                 else {
-                    size_t abytes = (args.size() + 1) * sizeof(WCHAR);
-                    WCHAR *gargs = (WCHAR *)tt_heap_alloc(abytes, false);
-                    if (!gargs) { st->FailureCode = 4 /* SPREG_DLLINSTALL */; st->Win32Error = (DWORD)0x8007000Eu; }
-                    else {
-                        memcpy(gargs, wc(args), abytes);
-                        tt::UnwindUndo args_undo(gargs, tt_heap_free);
-                        LONG hr;
-                        { tt::AppCall app; hr = fn(!unreg, gargs); }
-                        args_undo.end();
-                        tt_heap_free(gargs);
-                        if (hr) { st->FailureCode = 4 /* SPREG_DLLINSTALL */; st->Win32Error = (DWORD)hr; }
-                    }
+                    LONG hr;
+                    { tt::AppCall app; hr = fn(!unreg, gargs); }
+                    if (hr) { st->FailureCode = 4 /* SPREG_DLLINSTALL */; st->Win32Error = (DWORD)hr; }
                 }
             }
             refs.undo(m);
         }
-        if (st->FailureCode) tt_log("setupapi: %sregistering %s failed (code %u, error 0x%x)\n", unreg ? "un" : "", u8(file).c_str(), st->FailureCode, st->Win32Error);
+        if (st->FailureCode) tt_log("setupapi: %sregistering %s failed (code %u, error 0x%x)\n", unreg ? "un" : "", tt::U8(gfile).c_str(), st->FailureCode, st->Win32Error);
         BOOL abort = cb && call_file_cb(cb, ctx, SPFILENOTIFY_ENDREGISTRATION, (UINT_PTR)st, unreg) == FILEOP_ABORT;
         reg_undo.end();
         tt_heap_free(reg_buf);
@@ -3469,25 +3470,48 @@ WINAPI BOOL tt_SetupInstallFromInfSectionA(HANDLE owner, void *hinf, const char 
 
 /* Windows' order of checks: the file (missing: ERROR_FILE_NOT_FOUND, "" ERROR_NOT_ENOUGH_MEMORY, not a
  * cabinet: ERROR_INVALID_DATA) before the callback */
-BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
+BOOL iterate_cabinet_in(const void *cab_in, bool wide, file_cb cb, void *ctx)
 {
-    if (cabw.empty()) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
-    char *u = tt_win_to_unix(u8(cabw).c_str());
-    if (!u) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
-    int fd = tt_open_regular_ro(u);
+    struct Pending { size_t idx = 0; std::vector<uint8_t> data; bool last = false, reread = false; };
+    struct CabIterState {
+        tt_cab cab;
+        int fd = -1;
+        HANDLE out = (HANDLE)-1;
+        ustr cabw, full, dir, target, nm;
+        std::vector<bool> asked, delivered;
+        std::deque<Pending> pending;
+        Pending cur_pd;
+        ~CabIterState() {
+            if (out != (HANDLE)-1) tt_handle_close(out);
+            if (fd >= 0) close(fd);
+        }
+    };
+    CabIterState *st = new (std::nothrow) CabIterState();
+    if (!st) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo st_undo(st, [](void *p) { delete static_cast<CabIterState *>(p); });
+    auto finish_ret = [&](BOOL ret) -> BOOL {
+        st_undo.end();
+        delete st;
+        return ret;
+    };
+    if (!cab_in || !(wide ? probe_wstr_in((const WCHAR *)cab_in, st->cabw) : probe_astr_in((const char *)cab_in, st->cabw))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return finish_ret(FALSE);
+    }
+    if (st->cabw.empty()) { set_error(ERR_NOT_ENOUGH_MEMORY); return finish_ret(FALSE); }
+    char *u = tt_win_to_unix(u8(st->cabw).c_str());
+    if (!u) { set_error(ERR_FILE_NOT_FOUND); return finish_ret(FALSE); }
+    st->fd = tt_open_regular_ro(u);
     int e = errno;
     free(u);
-    if (fd < 0) { set_error((e == EISDIR || e == EINVAL) ? ERR_INVALID_DATA : ERR_FILE_NOT_FOUND); return FALSE; }
-    tt_cab cab;
-    tt_cab_from_fd(cab, fd);
-    if (!cab.open()) { close(fd); set_error(ERR_INVALID_DATA); return FALSE; }
-    if (!file_cb_readable(cb, ctx)) { close(fd); set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    HANDLE out = (HANDLE)-1;
-    tt::UnwindUndo fd_undo((void *)(intptr_t)fd, [](void *p) { close((int)(intptr_t)p); });
-    tt::UnwindUndo out_undo(nullptr, [](void *p) { if (p) tt_handle_close((HANDLE)p); });
-    ustr full = full_path(cabw), dir = dir_of(full);
-    if (!dir.empty() && dir.back() != u'\\') dir += u'\\';
-    CABINET_INFO_W ci = { wc(dir), W(u""), W(u""), cab.set_id, cab.index };
+    if (st->fd < 0) { set_error((e == EISDIR || e == EINVAL) ? ERR_INVALID_DATA : ERR_FILE_NOT_FOUND); return finish_ret(FALSE); }
+    tt_cab_from_fd(st->cab, st->fd);
+    if (!st->cab.open()) { set_error(ERR_INVALID_DATA); return finish_ret(FALSE); }
+    if (!file_cb_readable(cb, ctx)) { set_error(ERR_INVALID_PARAMETER); return finish_ret(FALSE); }
+    st->full = full_path(st->cabw);
+    st->dir = dir_of(st->full);
+    if (!st->dir.empty() && st->dir.back() != u'\\') st->dir += u'\\';
+    CABINET_INFO_W ci = { wc(st->dir), W(u""), W(u""), st->cab.set_id, st->cab.index };
     call_file_cb(cb, ctx, SPFILENOTIFY_CABINETINFO, (UINT_PTR)&ci, 0);
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
@@ -3499,56 +3523,53 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
     bool aborted = false;
     DWORD abort_err = 0;
     size_t cur = (size_t)-1;
-    ustr target;
     bool write_err = false;
-    std::vector<bool> asked(cab.files.size());
+    st->asked.assign(st->cab.files.size(), false);
     auto finish = [&](size_t idx) -> bool {
-        const tt_cab_file &f = cab.files[idx];
-        if (out == (HANDLE)-1) return true;
+        const tt_cab_file &f = st->cab.files[idx];
+        if (st->out == (HANDLE)-1) return true;
         uint64_t ft = 0, lt = 0;
         if (k32<dd_t>("DosDateTimeToFileTime")(f.date, f.time, &lt) && k32<lf_t>("LocalFileTimeToFileTime")(&lt, &ft))
-            k32<sft_t>("SetFileTime")(out, nullptr, nullptr, &ft);
-        if (tt_handle_close_error(out)) write_err = true;
-        HANDLE h = out;
-        out = (HANDLE)-1;
-        out_undo.held(nullptr);
+            k32<sft_t>("SetFileTime")(st->out, nullptr, nullptr, &ft);
+        if (tt_handle_close_error(st->out)) write_err = true;
+        HANDLE h = st->out;
+        st->out = (HANDLE)-1;
         k32<ch_t>("CloseHandle")(h);
-        k32<sfa_t>("SetFileAttributesW")(wc(target), f.attribs & 0x27 ? f.attribs & 0x27 : 0x80);
-        FILEPATHS_W fp = { wc(target), wc(cabw), write_err ? (UINT)ERR_FILE_CORRUPT : 0u, 0 };
+        k32<sfa_t>("SetFileAttributesW")(wc(st->target), f.attribs & 0x27 ? f.attribs & 0x27 : 0x80);
+        FILEPATHS_W fp = { wc(st->target), wc(st->cabw), write_err ? (UINT)ERR_FILE_CORRUPT : 0u, 0 };
         UINT r = call_file_cb(cb, ctx, SPFILENOTIFY_FILEEXTRACTED, (UINT_PTR)&fp, 0);
         if (r) { aborted = true; abort_err = r; return false; }
         return true;
     };
     auto start = [&](size_t idx) -> bool {
-        const tt_cab_file &f = cab.files[idx];
-        asked[idx] = true;
-        ustr nm = msi::u16(f.name.c_str());
-        for (char16_t &c : nm) if (c == u'/') c = u'\\';
+        const tt_cab_file &f = st->cab.files[idx];
+        st->asked[idx] = true;
+        st->nm = msi::u16(f.name.c_str());
+        for (char16_t &c : st->nm) if (c == u'/') c = u'\\';
         FILE_IN_CABINET_INFO_W fi = {};
-        fi.NameInCabinet = wc(nm); fi.FileSize = f.size; fi.DosDate = f.date; fi.DosTime = f.time; fi.DosAttribs = f.attribs;
-        UINT r = call_file_cb(cb, ctx, SPFILENOTIFY_FILEINCABINET, (UINT_PTR)&fi, (UINT_PTR)wc(cabw));
+        fi.NameInCabinet = wc(st->nm); fi.FileSize = f.size; fi.DosDate = f.date; fi.DosTime = f.time; fi.DosAttribs = f.attribs;
+        UINT r = call_file_cb(cb, ctx, SPFILENOTIFY_FILEINCABINET, (UINT_PTR)&fi, (UINT_PTR)wc(st->cabw));
         if (r == FILEOP_ABORT) { aborted = true; abort_err = fi.Win32Error ? fi.Win32Error : last_error(); return false; }
         if (r != FILEOP_DOIT) return true;
         WCHAR full_target[MAX_PATH_];
         memcpy(full_target, fi.FullTargetName, sizeof(full_target));
         full_target[MAX_PATH_ - 1] = 0;
-        target = wz(full_target);
+        st->target = wz(full_target);
         write_err = false;
         /* HIDDEN | SYSTEM: CREATE_ALWAYS refuses a file that has one the call does not name (bug: a hidden member could be extracted only once).
          * finish sets the member's own */
-        prepare_overwrite(target);
-        out = k32<cf_t>("CreateFileW")(wc(target), 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 6, nullptr);
-        if (out != (HANDLE)-1) out_undo.held(out);
-        if (out == (HANDLE)-1) {
-            FILEPATHS_W fp = { wc(target), wc(cabw), last_error(), 0 };
-            UINT e = call_file_cb(cb, ctx, SPFILENOTIFY_FILEEXTRACTED, (UINT_PTR)&fp, 0);
-            if (e) { aborted = true; abort_err = e; return false; }
+        prepare_overwrite(st->target);
+        st->out = k32<cf_t>("CreateFileW")(wc(st->target), 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 6, nullptr);
+        if (st->out == (HANDLE)-1) {
+            FILEPATHS_W fp = { wc(st->target), wc(st->cabw), last_error(), 0 };
+            UINT ev = call_file_cb(cb, ctx, SPFILENOTIFY_FILEEXTRACTED, (UINT_PTR)&fp, 0);
+            if (ev) { aborted = true; abort_err = ev; return false; }
         }
         return true;
     };
     auto put = [&](const uint8_t *data, size_t n) {
         DWORD w = 0;
-        if (out != (HANDLE)-1 && n && (!k32<wf_t>("WriteFile")(out, data, (DWORD)n, &w, nullptr) || w != n)) write_err = true;
+        if (st->out != (HANDLE)-1 && n && (!k32<wf_t>("WriteFile")(st->out, data, (DWORD)n, &w, nullptr) || w != n)) write_err = true;
     };
     /* Members may share or overlap their data (one folder offset for one file stored under several
      * names), and then their parts arrive interleaved. FDI hands the members over one after the
@@ -3559,47 +3580,48 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
      * file got only its last block. Bug: the waiting members were held in memory whole, before the
      * callback was asked whether it wants them (N names for one big file: N - 1 copies). */
     static constexpr size_t PENDING_MAX = 8u << 20;
-    struct Pending { size_t idx; std::vector<uint8_t> data; bool last = false, reread = false; };
-    std::deque<Pending> pending;
     size_t pending_bytes = 0;
-    std::vector<bool> delivered(cab.files.size());   /* written from a second pass: later parts are ignored */
+    st->delivered.assign(st->cab.files.size(), false);   /* written from a second pass: later parts are ignored */
     /* finish cur, then start the waiting members in order (those already complete are finished too) */
     auto drain = [&]() -> bool {
-        while (cur == (size_t)-1 && !pending.empty()) {
-            Pending pd = std::move(pending.front());
-            pending.pop_front();
-            pending_bytes -= pd.data.size();
-            cur = pd.idx;
+        while (cur == (size_t)-1 && !st->pending.empty()) {
+            st->cur_pd = std::move(st->pending.front());
+            st->pending.pop_front();
+            pending_bytes -= st->cur_pd.data.size();
+            cur = st->cur_pd.idx;
             if (!start(cur)) return false;
-            if (pd.reread) {
+            if (st->cur_pd.reread) {
                 /* only when the callback wants it: this member alone, decompressed again */
-                if (out != (HANDLE)-1) {
-                    std::vector<bool> want(cab.files.size());
+                if (st->out != (HANDLE)-1) {
+                    std::vector<bool> want(st->cab.files.size());
                     want[cur] = true;
                     bool got_last = false;
-                    if (!cab.extract([&](size_t i, const uint8_t *d, size_t n, bool last) {
+                    if (!st->cab.extract([&](size_t i, const uint8_t *d, size_t n, bool last) {
                             if (i == cur) { put(d, n); got_last |= last; }
                             return true;
                         }, want) || !got_last) return false;
                 }
-                delivered[cur] = !pd.last;
+                st->delivered[cur] = !st->cur_pd.last;
                 size_t i = cur;
                 cur = (size_t)-1;
+                std::vector<uint8_t>().swap(st->cur_pd.data);
                 if (!finish(i)) return false;
                 continue;
             }
-            put(pd.data.data(), pd.data.size());
-            if (pd.last) { size_t i = cur; cur = (size_t)-1; if (!finish(i)) return false; }
+            put(st->cur_pd.data.data(), st->cur_pd.data.size());
+            bool was_last = st->cur_pd.last;
+            std::vector<uint8_t>().swap(st->cur_pd.data);
+            if (was_last) { size_t i = cur; cur = (size_t)-1; if (!finish(i)) return false; }
         }
         return true;
     };
-    bool ok = cab.extract([&](size_t idx, const uint8_t *data, size_t n, bool last) {
-        if (delivered[idx]) return true;
-        if (cur == (size_t)-1 && pending.empty()) { cur = idx; if (!start(idx)) return false; }
+    bool ok = st->cab.extract([&](size_t idx, const uint8_t *data, size_t n, bool last) {
+        if (st->delivered[idx]) return true;
+        if (cur == (size_t)-1 && st->pending.empty()) { cur = idx; if (!start(idx)) return false; }
         if (idx != cur) {
             Pending *pd = nullptr;
-            for (auto &x : pending) if (x.idx == idx) pd = &x;
-            if (!pd) { pending.push_back(Pending{ idx, {}, false, false }); pd = &pending.back(); }
+            for (auto &x : st->pending) if (x.idx == idx) pd = &x;
+            if (!pd) { st->pending.push_back(Pending{ idx, {}, false, false }); pd = &st->pending.back(); }
             if (n && !pd->reread) {
                 if (n > PENDING_MAX - pending_bytes) {
                     pending_bytes -= pd->data.size();
@@ -3614,29 +3636,27 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
         if (last) { cur = (size_t)-1; if (!finish(idx)) return false; return drain(); }
         return true;
     });
-    out_undo.end();
-    fd_undo.end();
-    if (out != (HANDLE)-1) { HANDLE h = out; out = (HANDLE)-1; k32<ch_t>("CloseHandle")(h); k32<sfa_t>("SetFileAttributesW")(wc(target), 0x80); }   /* a damaged cabinet: the part of the file that came out */
-    if (fd >= 0) { close(fd); fd = -1; }
-    if (aborted) { set_error(abort_err ? abort_err : ERR_CANCELLED); return FALSE; }
-    if (!ok) { set_error(ERR_INVALID_DATA); return FALSE; }
+    if (st->out != (HANDLE)-1) { HANDLE h = st->out; st->out = (HANDLE)-1; k32<ch_t>("CloseHandle")(h); k32<sfa_t>("SetFileAttributesW")(wc(st->target), 0x80); }   /* a damaged cabinet: the part of the file that came out */
+    if (st->fd >= 0) { close(st->fd); st->fd = -1; }
+    if (aborted) { set_error(abort_err ? abort_err : ERR_CANCELLED); return finish_ret(FALSE); }
+    if (!ok) { set_error(ERR_INVALID_DATA); return finish_ret(FALSE); }
     set_error(0);
-    return TRUE;
+    return finish_ret(TRUE);
+}
+BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
+{
+    return iterate_cabinet_in(wc(cabw), true, cb, ctx);
 }
 WINAPI BOOL tt_SetupIterateCabinetW(const WCHAR *cab, DWORD reserved, file_cb cb, void *ctx)
 {
-    ustr c;
-    if (!cab || !probe_wstr_in(cab, c)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     (void)reserved;
-    return iterate_cabinet(c, cb, ctx);
+    return iterate_cabinet_in(cab, true, cb, ctx);
 }
 WINAPI BOOL tt_SetupIterateCabinetA(const char *cab, DWORD reserved, file_cb cb, void *ctx)
 {
-    ustr c;
-    if (!cab || !probe_astr_in(cab, c)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     (void)reserved;
     WtoA w = { cb, ctx };
-    return iterate_cabinet(c, cb ? wtoa_cb : nullptr, &w);
+    return iterate_cabinet_in(cab, false, cb ? wtoa_cb : nullptr, &w);
 }
 
 /* SetupDecompressOrCopyFile: FILE_COMPRESSION_NONE 0 (a copy), WINLZA 1 (LZ32: an SZDD file, any other file
@@ -6838,60 +6858,72 @@ WINAPI BOOL tt_SetupScanFileQueueW(void *handle, DWORD flags, HANDLE hwnd, file_
     *result = 0;
     bool use_cb = (flags & (SPQ_SCAN_USE_CALLBACK | SPQ_SCAN_USE_CALLBACKEX | SPQ_SCAN_USE_CALLBACK_SIGNERINFO)) != 0;
     if (use_cb && !file_cb_readable(cb, ctx)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    /* Snapshot copy ops under q->mu so no lock is held while invoking guest callbacks. */
+    /* Snapshot copy ops into heap-boxed state guarded by UnwindUndo so SEH unwind cannot leak buffers or queue ref. */
     struct SnapOp { ustr src, dst; };
-    std::vector<SnapOp> snap;
-    auto q = queue_of(handle);
-    if (!q) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+    struct ScanState {
+        SetupRefPtr<Queue> q;
+        std::vector<SnapOp> snap;
+        std::vector<bool> prune;
+    };
+    ScanState *st = new (std::nothrow) ScanState();
+    if (!st) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo st_undo(st, [](void *p) { delete static_cast<ScanState *>(p); });
+    auto finish = [&](BOOL ret) -> BOOL {
+        st_undo.end();
+        delete st;
+        return ret;
+    };
+    st->q = queue_of(handle);
+    if (!st->q) { set_error(ERR_INVALID_HANDLE); return finish(FALSE); }
     {
-        tt::ScopedLock ql(q->mu);
-        snap.reserve(q->copies.size());
-        for (const Op &op : q->copies) snap.push_back({ op_source(op), op_target(op) });
+        tt::ScopedLock ql(st->q->mu);
+        st->snap.reserve(st->q->copies.size());
+        for (const Op &op : st->q->copies) st->snap.push_back({ op_source(op), op_target(op) });
     }
-    if (snap.empty()) {
+    if (st->snap.empty()) {
         if (flags & (SPQ_SCAN_FILE_PRESENCE | SPQ_SCAN_FILE_VALIDITY)) *result = 1;
         set_error(0);
-        return TRUE;
+        return finish(TRUE);
     }
     size_t present = 0;
-    std::vector<bool> prune(snap.size(), false);
-    for (size_t i = 0; i < snap.size(); i++) {
-        bool there = exists(snap[i].dst);
+    st->prune.assign(st->snap.size(), false);
+    for (size_t i = 0; i < st->snap.size(); i++) {
+        bool there = exists(st->snap[i].dst);
         if (there) present++;
         if (flags & SPQ_SCAN_USE_CALLBACK) {
-            UINT r = call_file_cb(cb, ctx, SPFILENOTIFY_QUEUESCAN, (UINT_PTR)wc(snap[i].dst), 0);
-            if (r != 0) { *result = r; set_error(r); return FALSE; }
+            UINT r = call_file_cb(cb, ctx, SPFILENOTIFY_QUEUESCAN, (UINT_PTR)wc(st->snap[i].dst), 0);
+            if (r != 0) { *result = r; set_error(r); return finish(FALSE); }
         } else if (flags & SPQ_SCAN_USE_CALLBACKEX) {
-            FILEPATHS_W fp = { wc(snap[i].dst), wc(snap[i].src), 0, 0 };
+            FILEPATHS_W fp = { wc(st->snap[i].dst), wc(st->snap[i].src), 0, 0 };
             UINT r = call_file_cb(cb, ctx, SPFILENOTIFY_QUEUESCAN_EX, (UINT_PTR)&fp, 0);
-            if (r != 0) { *result = r; set_error(r); return FALSE; }
+            if (r != 0) { *result = r; set_error(r); return finish(FALSE); }
         } else if (flags & SPQ_SCAN_USE_CALLBACK_SIGNERINFO) {
-            FILEPATHS_SIGNERINFO_W_ fp = { wc(snap[i].dst), wc(snap[i].src), 0, 0, nullptr, nullptr, nullptr };
+            FILEPATHS_SIGNERINFO_W_ fp = { wc(st->snap[i].dst), wc(st->snap[i].src), 0, 0, nullptr, nullptr, nullptr };
             UINT r = call_file_cb(cb, ctx, SPFILENOTIFY_QUEUESCAN_SIGNERINFO, (UINT_PTR)&fp, 0);
-            if (r != 0) { *result = r; set_error(r); return FALSE; }
+            if (r != 0) { *result = r; set_error(r); return finish(FALSE); }
         }
-        if ((flags & SPQ_SCAN_PRUNE_COPY_QUEUE) && there) prune[i] = true;
+        if ((flags & SPQ_SCAN_PRUNE_COPY_QUEUE) && there) st->prune[i] = true;
     }
     if (flags & SPQ_SCAN_PRUNE_COPY_QUEUE) {
-        tt::ScopedLock ql(q->mu);
-        if (q->copies.size() == prune.size()) {
+        tt::ScopedLock ql(st->q->mu);
+        if (st->q->copies.size() == st->prune.size()) {
             std::vector<Op> kept;
-            kept.reserve(q->copies.size());
-            for (size_t i = 0; i < q->copies.size(); i++) {
-                if (!prune[i]) kept.push_back(std::move(q->copies[i]));
+            kept.reserve(st->q->copies.size());
+            for (size_t i = 0; i < st->q->copies.size(); i++) {
+                if (!st->prune[i]) kept.push_back(std::move(st->q->copies[i]));
             }
-            q->copies = std::move(kept);
+            st->q->copies = std::move(kept);
         }
     }
     if (flags & (SPQ_SCAN_FILE_PRESENCE | SPQ_SCAN_FILE_VALIDITY)) {
-        if (present == snap.size()) *result = 1;
+        if (present == st->snap.size()) *result = 1;
         else if (present > 0) *result = 2;
         else *result = 0;
     } else {
         *result = 0;
     }
     set_error(0);
-    return TRUE;
+    return finish(TRUE);
 }
 
 WINAPI BOOL tt_SetupScanFileQueueA(void *handle, DWORD flags, HANDLE hwnd, file_cb cb, void *ctx, DWORD *result)

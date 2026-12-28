@@ -27,6 +27,7 @@
 #include "util/unwind_undo.h"
 #include "util/io_threads.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include "fingerprint.h"
 #include "nls.h"
 unsigned tt_tls_trust_generation(void);                                              /* src/crypt32.cpp */
@@ -40,6 +41,7 @@ void *tt_tls_get_x509_store(unsigned *out_gen);                                 
 #include <deque>
 #include <list>
 #include <memory>
+#include <optional>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -644,11 +646,14 @@ static void ctx_destroy(sch_ctx *c)
  * so concurrent SSL mutators never race c->ssl/rb/wb during SSL_ERROR_WANT_RETRY_VERIFY. */
 struct CtxLock {
     sch_ctx *c;
+    std::optional<tt::ScopedLock> lk;
     explicit CtxLock(sch_ctx *ctx) : c(ctx) {
-        pthread_mutex_lock(&c->lock);
-        while (c->revoking && !tt_process_only_exiter()) tt_cond_wait_look(&c->rev_cond, &c->lock);
+        lk.emplace(c->lock);
+        while (c->revoking && !tt_process_is_terminating() && !tt_process_only_exiter())
+            tt_cond_wait_look(&c->rev_cond, &c->lock);
     }
-    ~CtxLock() { if (c) pthread_mutex_unlock(&c->lock); }
+    void unlock() { lk.reset(); }
+    void relock() { if (c && !lk) lk.emplace(c->lock); }
     CtxLock(const CtxLock &) = delete;
     CtxLock &operator=(const CtxLock &) = delete;
 };
@@ -3299,9 +3304,9 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                     }, /*at_end=*/true);
                     c->revoking = true;
                     rev_undo.held(c.get());
-                    pthread_mutex_unlock(&c->lock);
+                    l.unlock();
                     const SECURITY_STATUS rst = ask_revocation(ders, rev);
-                    pthread_mutex_lock(&c->lock);
+                    l.relock();
                     c->revoking = false;
                     pthread_cond_broadcast(&c->rev_cond);
                     rev_undo.end();

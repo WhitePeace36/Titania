@@ -254,8 +254,8 @@ static bool make_dirs(const ustr &win)
         if (end > pos) {
             ustr seg = p.substr(pos, end - pos);
             if (!safe_component(seg)) return false;
+            if (!tt::try_vec_grow(comps, comps.size() + 1)) return false;
             comps.push_back(std::move(seg));
-            if (comps.size() > 128) return false;
         }
         pos = end;
     }

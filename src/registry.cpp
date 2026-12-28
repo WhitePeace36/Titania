@@ -7294,7 +7294,17 @@ u16 full_path(const char16_t *win)
     if (!full) return u16();
     WCHAR buf[1024];
     DWORD n = full((LPCWSTR)win, 1024, buf, nullptr);
-    return n && n < 1024 ? u16((const char16_t *)buf) : u16();
+    if (!n) return u16();
+    if (n < 1024) return u16((const char16_t *)buf, n);
+    std::vector<WCHAR> dyn;
+    for (;;) {
+        if (!tt::try_vec_grow(dyn, n)) return u16();
+        dyn.resize(n);
+        DWORD r = full((LPCWSTR)win, n, dyn.data(), nullptr);
+        if (!r) return u16();
+        if (r < n) return u16((const char16_t *)dyn.data(), r);
+        n = r;
+    }
 }
 /* ... as a host path */
 std::string host_path(const char16_t *win)

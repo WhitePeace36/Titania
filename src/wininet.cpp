@@ -11,6 +11,8 @@
  * Cookies live for the process (not persisted).
  */
 #include "http.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 void tt_http_set_upload_size(tt_http_req *r, uint64_t optlen, DWORD total, bool allow_ignore_ff);   /* src/http.cpp */
 DWORD tt_ws_send_sync(tt_ws_conn *c, DWORD type, const void *snap, DWORD len);                      /* src/http.cpp */
 DWORD tt_ws_recv_try_begin(tt_ws_conn *c);                                                          /* src/http.cpp */
@@ -1581,20 +1583,20 @@ struct FtpCtrlLease {
     inet *ch = nullptr;
     bool acquired = false;
     bool acquire(inet *c, bool allow_during_transfer = false) {
-        pthread_mutex_lock(&c->mu);
-        while (c->ftp_busy) {
+        tt::ScopedLock lk(c->mu);
+        while (c->ftp_busy && !tt_process_is_terminating() && !tt_process_only_exiter()) {
             /* a thread ended in the middle of a command: nobody knows which answer comes next */
             c->io.drop_ended([c](pid_t t) { if (t == c->ftp_busy) { c->ftp_busy = 0; (void)shutdown(c->ftp_ctrl, SHUT_RDWR); } });
             if (!c->ftp_busy || !allow_during_transfer || c->io_closing) break;
             tt_cond_wait_look(&c->io_cv, &c->mu);
         }
-        if (c->io_closing || c->ftp_ctrl < 0) {
-            pthread_mutex_unlock(&c->mu);
+        if (c->io_closing || c->ftp_ctrl < 0 || tt_process_is_terminating() || tt_process_only_exiter()) {
+            lk.unlock();
             tt_set_last_error(ERROR_FTP_DROPPED);
             return false;
         }
         if (!allow_during_transfer && (c->ftp_transfer_active || c->ftp_busy)) {
-            pthread_mutex_unlock(&c->mu);
+            lk.unlock();
             tt_set_last_error(ERROR_FTP_TRANSFER_IN_PROGRESS);
             return false;
         }
@@ -1602,18 +1604,18 @@ struct FtpCtrlLease {
         c->io.enter();
         ch = c;
         acquired = true;
-        pthread_mutex_unlock(&c->mu);
         return true;
     }
     void release(bool set_transfer = false, bool clear_transfer = false) {
         if (!acquired) return;
-        pthread_mutex_lock(&ch->mu);
-        if (set_transfer) ch->ftp_transfer_active = true;
-        if (clear_transfer) ch->ftp_transfer_active = false;
-        ch->ftp_busy = 0;
-        ch->io.leave(tt_current()->tid);
-        pthread_cond_broadcast(&ch->io_cv);
-        pthread_mutex_unlock(&ch->mu);
+        {
+            tt::ScopedLock lk(ch->mu);
+            if (set_transfer) ch->ftp_transfer_active = true;
+            if (clear_transfer) ch->ftp_transfer_active = false;
+            ch->ftp_busy = 0;
+            ch->io.leave(tt_current()->tid);
+            pthread_cond_broadcast(&ch->io_cv);
+        }
         acquired = false;
     }
     ~FtpCtrlLease() { release(); }
@@ -1622,16 +1624,20 @@ struct FtpCtrlLease {
 int ftp_close_data_unlocked(inet *file_h, bool forced_abort)
 {
     if (!file_h) return 0;
-    pthread_mutex_lock(&file_h->mu);
-    file_h->data_closing = true;
-    if (forced_abort && file_h->data_fd >= 0)
-        (void)shutdown(file_h->data_fd, SHUT_RDWR);
-    file_h->io.wait_out(&file_h->io_cv, &file_h->mu);
-    int dfd = file_h->data_fd;
-    file_h->data_fd = -1;
-    bool was_write = file_h->data_write;
-    int prev_code = file_h->ftp_close_code;
-    pthread_mutex_unlock(&file_h->mu);
+    int dfd = -1;
+    bool was_write = false;
+    int prev_code = 0;
+    {
+        tt::ScopedLock lk(file_h->mu);
+        file_h->data_closing = true;
+        if (forced_abort && file_h->data_fd >= 0)
+            (void)shutdown(file_h->data_fd, SHUT_RDWR);
+        file_h->io.wait_out(&file_h->io_cv, &file_h->mu);
+        dfd = file_h->data_fd;
+        file_h->data_fd = -1;
+        was_write = file_h->data_write;
+        prev_code = file_h->ftp_close_code;
+    }
     if (dfd < 0) return prev_code;
     close(dfd);
     int code = 0;
@@ -4209,47 +4215,50 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
         refs.undo(children);
     }
     if (h->req) tt_http_cancel(h->req);
-    pthread_mutex_lock(&h->spool_mu);
-    pthread_cond_broadcast(&h->spool_cv);
-    pthread_mutex_unlock(&h->spool_mu);
-    pthread_mutex_lock(&h->mu);
-    h->io_closing = true;
-    if (h->wake_fd >= 0) {
-        uint64_t one = 1;
-        ssize_t wr;
-        do { wr = write(h->wake_fd, &one, sizeof one); } while (wr < 0 && errno == EINTR);
-        (void)wr;
+    {
+        tt::ScopedLock sl(h->spool_mu);
+        pthread_cond_broadcast(&h->spool_cv);
     }
-    bool has_data = h->data_fd >= 0;
-    if (h->data_fd >= 0) (void)shutdown(h->data_fd, SHUT_RDWR);
-    if (h->ftp_list_fd >= 0) (void)shutdown(h->ftp_list_fd, SHUT_RDWR);
-    if (h->ftp_ctrl >= 0) {
-        const char q[] = "QUIT\r\n";
-        (void)send(h->ftp_ctrl, q, sizeof q - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
-        (void)shutdown(h->ftp_ctrl, SHUT_RDWR);
-    }
-    pthread_cond_broadcast(&h->io_cv);
-    if (!has_data) {
-        h->io.wait_out(&h->io_cv, &h->mu);
-        if (h->ftp_ctrl >= 0) {
-            close(h->ftp_ctrl);
-            h->ftp_ctrl = -1;
+    bool has_data = false;
+    tt_http_worker *w = nullptr;
+    {
+        tt::ScopedLock lk(h->mu);
+        h->io_closing = true;
+        if (h->wake_fd >= 0) {
+            uint64_t one = 1;
+            ssize_t wr;
+            do { wr = write(h->wake_fd, &one, sizeof one); } while (wr < 0 && errno == EINTR);
+            (void)wr;
         }
+        has_data = h->data_fd >= 0;
+        if (h->data_fd >= 0) (void)shutdown(h->data_fd, SHUT_RDWR);
+        if (h->ftp_list_fd >= 0) (void)shutdown(h->ftp_list_fd, SHUT_RDWR);
+        if (h->ftp_ctrl >= 0) {
+            const char q[] = "QUIT\r\n";
+            (void)send(h->ftp_ctrl, q, sizeof q - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+            (void)shutdown(h->ftp_ctrl, SHUT_RDWR);
+        }
+        pthread_cond_broadcast(&h->io_cv);
+        if (!has_data) {
+            h->io.wait_out(&h->io_cv, &h->mu);
+            if (h->ftp_ctrl >= 0) {
+                close(h->ftp_ctrl);
+                h->ftp_ctrl = -1;
+            }
+        }
+        h->closing_worker = true;
+        w = h->worker;
+        h->worker = nullptr;
     }
-    h->closing_worker = true;
-    tt_http_worker *w = h->worker;
-    h->worker = nullptr;
-    pthread_mutex_unlock(&h->mu);
     if (w) refs.hold(w, [](void *p) { delete static_cast<tt_http_worker *>(p); });
     if (has_data) {
         ftp_close_data_unlocked(h, true);
-        pthread_mutex_lock(&h->mu);
+        tt::ScopedLock lk(h->mu);
         h->io.wait_out(&h->io_cv, &h->mu);
         if (h->ftp_ctrl >= 0) {
             close(h->ftp_ctrl);
             h->ftp_ctrl = -1;
         }
-        pthread_mutex_unlock(&h->mu);
     }
     auto release = [h, w] {
         tt::CallRefs r;

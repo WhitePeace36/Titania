@@ -700,23 +700,43 @@ enum : uint8_t {
 struct NetResumeEntry { uint8_t tag; DWORD h; std::u16string key; };
 static pthread_mutex_t g_net_resume_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::deque<NetResumeEntry> g_net_resume;
+static uint16_t g_net_resume_gen = 0;
 
-static DWORD net_resume_save(uint8_t tag, DWORD pos, const std::u16string &last_key)
+static void net_resume_drop(uint8_t tag, DWORD_PTR raw_h)
+{
+    if (!raw_h || raw_h > 0xFFFFFFFFu) return;
+    DWORD h = (DWORD)raw_h;
+    tt::ScopedLock lk(g_net_resume_mu);
+    auto it = std::find_if(g_net_resume.begin(), g_net_resume.end(),
+        [tag, h](const NetResumeEntry &e) { return e.tag == tag && e.h == h; });
+    if (it != g_net_resume.end()) g_net_resume.erase(it);
+}
+
+static DWORD net_resume_save(uint8_t tag, DWORD_PTR prev_raw_h, DWORD pos, const std::u16string &last_key)
 {
     tt::ScopedLock lk(g_net_resume_mu);
-    DWORD h = pos ? pos : 1u;
+    if (prev_raw_h && prev_raw_h <= 0xFFFFFFFFu) {
+        DWORD ph = (DWORD)prev_raw_h;
+        auto pit = std::find_if(g_net_resume.begin(), g_net_resume.end(),
+            [tag, ph](const NetResumeEntry &e) { return e.tag == tag && e.h == ph; });
+        if (pit != g_net_resume.end()) g_net_resume.erase(pit);
+    }
+    DWORD lo = pos & 0xFFFFu;
     auto find_h = [&](DWORD cand) {
         return std::find_if(g_net_resume.begin(), g_net_resume.end(),
             [tag, cand](const NetResumeEntry &e) { return e.tag == tag && e.h == cand; });
     };
-    auto it = find_h(h);
-    while (it != g_net_resume.end() && !ieq_u16(it->key, last_key)) {
-        h += 0x10000u;
-        if (!h) h = 0x10000u;
-        it = find_h(h);
+    DWORD h = 0;
+    bool free_slot = false;
+    for (uint32_t tries = 0; tries < 65536u; tries++) {
+        uint16_t gen = ++g_net_resume_gen;
+        DWORD cand = ((DWORD)gen << 16) | lo;
+        if (!cand) { gen = ++g_net_resume_gen; cand = ((DWORD)gen << 16) | lo; }
+        if (find_h(cand) == g_net_resume.end()) { h = cand; free_slot = true; break; }
     }
-    if (it != g_net_resume.end()) g_net_resume.erase(it);
-    else if (g_net_resume.size() >= 256) g_net_resume.pop_front();
+    if (!free_slot) return lo ? lo : 0x10000u;
+    if (!tt::try_alloc_probe(sizeof(NetResumeEntry) + (last_key.size() + 1) * sizeof(char16_t) + 64))
+        return h;
     g_net_resume.push_back({ tag, h, last_key });
     return h;
 }
@@ -1631,9 +1651,10 @@ static WINAPI DWORD tt_NetWkstaTransportEnum(LPCWSTR servername, DWORD level, LP
     }
     auto key_of = [](const XportItem &x) -> const std::u16string & { return x.name; };
     std::sort(all.begin(), all.end(), [&](const XportItem &a, const XportItem &b) { return iless_u16(a.name, b.name); });
-    size_t start = resumehandle ? net_resume_start(NET_RESUME_WKSTA_XPORT_, *resumehandle, all, key_of) : 0;
+    DWORD_PTR prev_rh = resumehandle ? *resumehandle : 0;
+    size_t start = resumehandle ? net_resume_start(NET_RESUME_WKSTA_XPORT_, prev_rh, all, key_of) : 0;
     if (start >= all.size()) {
-        if (resumehandle) *resumehandle = 0;
+        if (resumehandle) { net_resume_drop(NET_RESUME_WKSTA_XPORT_, prev_rh); *resumehandle = 0; }
         return NERR_Success_;
     }
 
@@ -1663,11 +1684,11 @@ static WINAPI DWORD tt_NetWkstaTransportEnum(LPCWSTR servername, DWORD level, LP
     *entriesread = (DWORD)take;
     if (take < count) {
         *totalentries = (DWORD)count;
-        if (resumehandle) *resumehandle = net_resume_save(NET_RESUME_WKSTA_XPORT_, (DWORD)(start + take), all[start + take - 1].name);
+        if (resumehandle) *resumehandle = net_resume_save(NET_RESUME_WKSTA_XPORT_, prev_rh, (DWORD)(start + take), all[start + take - 1].name);
         return ERROR_MORE_DATA;
     }
     /* all of them: the total stays 0 (Win7 and later, Win11 26100; Wine's wksta.c 148 marks it broken) */
-    if (resumehandle) *resumehandle = 0;
+    if (resumehandle) { net_resume_drop(NET_RESUME_WKSTA_XPORT_, prev_rh); *resumehandle = 0; }
     return NERR_Success_;
 }
 
@@ -1898,9 +1919,10 @@ static WINAPI DWORD tt_NetServerDiskEnum(LPCWSTR servername, DWORD level, LPBYTE
     }
     auto key_of = [](WCHAR d) { return std::u16string(1, (char16_t)d); };
     DWORD total = (DWORD)drives.size();
-    DWORD start = resumehandle ? (DWORD)net_resume_start(NET_RESUME_DISK_, *resumehandle, drives, key_of) : 0;
+    DWORD_PTR prev_rh = resumehandle ? *resumehandle : 0;
+    DWORD start = resumehandle ? (DWORD)net_resume_start(NET_RESUME_DISK_, prev_rh, drives, key_of) : 0;
     if (start >= total) {
-        if (resumehandle) *resumehandle = 0;
+        if (resumehandle) { net_resume_drop(NET_RESUME_DISK_, prev_rh); *resumehandle = 0; }
         return NERR_Success_;
     }
 
@@ -1928,10 +1950,10 @@ static WINAPI DWORD tt_NetServerDiskEnum(LPCWSTR servername, DWORD level, LPBYTE
     *entriesread = take;
     *totalentries = rem;
     if (take < rem) {
-        if (resumehandle) *resumehandle = net_resume_save(NET_RESUME_DISK_, start + take, key_of(drives[start + take - 1]));
+        if (resumehandle) *resumehandle = net_resume_save(NET_RESUME_DISK_, prev_rh, start + take, key_of(drives[start + take - 1]));
         return ERROR_MORE_DATA;
     }
-    if (resumehandle) *resumehandle = 0;
+    if (resumehandle) { net_resume_drop(NET_RESUME_DISK_, prev_rh); *resumehandle = 0; }
     return NERR_Success_;
 }
 
@@ -2262,14 +2284,15 @@ static WINAPI DWORD tt_NetShareEnum(LPCWSTR servername, DWORD level, LPBYTE *buf
     }
     auto key_of = [](const ShareRec &s) -> const std::u16string & { return s.netname; };
     std::sort(all.begin(), all.end(), [&](const ShareRec &a, const ShareRec &b) { return iless_u16(a.netname, b.netname); });
-    size_t start = resumehandle ? net_resume_start(NET_RESUME_SHARE_, *resumehandle, all, key_of) : 0;
+    DWORD_PTR prev_rh = resumehandle ? *resumehandle : 0;
+    size_t start = resumehandle ? net_resume_start(NET_RESUME_SHARE_, prev_rh, all, key_of) : 0;
     std::vector<ShareRec> snap;
     if (start < all.size()) snap.assign(all.begin() + start, all.end());
     DWORD r = pack_share_info(snap, level, prefmaxlen, bufptr, entriesread, totalentries);
     if (resumehandle) {
         if (r == ERROR_MORE_DATA && *entriesread > 0)
-            *resumehandle = net_resume_save(NET_RESUME_SHARE_, (DWORD)(start + *entriesread), snap[*entriesread - 1].netname);
-        else if (r == NERR_Success_) *resumehandle = 0;
+            *resumehandle = net_resume_save(NET_RESUME_SHARE_, prev_rh, (DWORD)(start + *entriesread), snap[*entriesread - 1].netname);
+        else if (r == NERR_Success_) { net_resume_drop(NET_RESUME_SHARE_, prev_rh); *resumehandle = 0; }
     }
     return r;
 }
@@ -2542,14 +2565,15 @@ static WINAPI DWORD tt_NetUseEnum(LPCWSTR servername, DWORD level, LPBYTE *bufpt
     }
     auto key_of = [](const UseRec &u) { return use_rec_key(u.local, u.remote); };
     std::sort(all.begin(), all.end(), [&](const UseRec &a, const UseRec &b) { return iless_u16(key_of(a), key_of(b)); });
-    size_t start = resumehandle ? net_resume_start(NET_RESUME_USE_, *resumehandle, all, key_of) : 0;
+    DWORD_PTR prev_rh = resumehandle ? *resumehandle : 0;
+    size_t start = resumehandle ? net_resume_start(NET_RESUME_USE_, prev_rh, all, key_of) : 0;
     std::vector<UseRec> snap;
     if (start < all.size()) snap.assign(all.begin() + start, all.end());
     DWORD r = pack_use_info(snap, level, prefmaxlen, bufptr, entriesread, totalentries);
     if (resumehandle) {
         if (r == ERROR_MORE_DATA && *entriesread > 0)
-            *resumehandle = net_resume_save(NET_RESUME_USE_, (DWORD)(start + *entriesread), key_of(snap[*entriesread - 1]));
-        else if (r == NERR_Success_) *resumehandle = 0;
+            *resumehandle = net_resume_save(NET_RESUME_USE_, prev_rh, (DWORD)(start + *entriesread), key_of(snap[*entriesread - 1]));
+        else if (r == NERR_Success_) { net_resume_drop(NET_RESUME_USE_, prev_rh); *resumehandle = 0; }
     }
     return r;
 }
@@ -2931,17 +2955,18 @@ static WINAPI DWORD tt_NetUserEnum(LPCWSTR servername, DWORD level, DWORD filter
     }
     auto key_of = [](const UserRec &u) -> const std::u16string & { return u.name; };
     std::sort(filtered.begin(), filtered.end(), [&](const UserRec &a, const UserRec &b) { return iless_u16(a.name, b.name); });
-    size_t start = resumehandle ? net_resume_start(NET_RESUME_USER_, *resumehandle, filtered, key_of) : 0;
+    DWORD_PTR prev_rh = resumehandle ? *resumehandle : 0;
+    size_t start = resumehandle ? net_resume_start(NET_RESUME_USER_, prev_rh, filtered, key_of) : 0;
     if (start >= filtered.size()) {
-        if (resumehandle) *resumehandle = 0;
+        if (resumehandle) { net_resume_drop(NET_RESUME_USER_, prev_rh); *resumehandle = 0; }
         return NERR_Success_;
     }
     std::vector<UserRec> slice(filtered.begin() + start, filtered.end());
     DWORD r = pack_user_info(slice, level, prefmaxlen, bufptr, entriesread, totalentries);
     if (resumehandle) {
         if (r == ERROR_MORE_DATA && *entriesread > 0)
-            *resumehandle = net_resume_save(NET_RESUME_USER_, (DWORD)(start + *entriesread), slice[*entriesread - 1].name);
-        else if (r == NERR_Success_) *resumehandle = 0;
+            *resumehandle = net_resume_save(NET_RESUME_USER_, prev_rh, (DWORD)(start + *entriesread), slice[*entriesread - 1].name);
+        else if (r == NERR_Success_) { net_resume_drop(NET_RESUME_USER_, prev_rh); *resumehandle = 0; }
     }
     return r;
 }
@@ -3812,14 +3837,15 @@ static WINAPI DWORD tt_NetGroupEnum(LPCWSTR servername, DWORD level, LPBYTE *buf
     }
     auto key_of = [](const GlobalGroupRec &g) -> const std::u16string & { return g.name; };
     std::sort(all.begin(), all.end(), [&](const GlobalGroupRec &a, const GlobalGroupRec &b) { return iless_u16(a.name, b.name); });
-    size_t start = resumehandle ? net_resume_start(NET_RESUME_GROUP_, *resumehandle, all, key_of) : 0;
+    DWORD_PTR prev_rh = resumehandle ? *resumehandle : 0;
+    size_t start = resumehandle ? net_resume_start(NET_RESUME_GROUP_, prev_rh, all, key_of) : 0;
     std::vector<GlobalGroupRec> snap;
     if (start < all.size()) snap.assign(all.begin() + start, all.end());
     DWORD r = pack_group_info(snap, level, prefmaxlen, bufptr, entriesread, totalentries);
     if (resumehandle) {
         if (r == ERROR_MORE_DATA && *entriesread > 0)
-            *resumehandle = net_resume_save(NET_RESUME_GROUP_, (DWORD)(start + *entriesread), snap[*entriesread - 1].name);
-        else if (r == NERR_Success_) *resumehandle = 0;
+            *resumehandle = net_resume_save(NET_RESUME_GROUP_, prev_rh, (DWORD)(start + *entriesread), snap[*entriesread - 1].name);
+        else if (r == NERR_Success_) { net_resume_drop(NET_RESUME_GROUP_, prev_rh); *resumehandle = 0; }
     }
     return r;
 }
@@ -3990,11 +4016,12 @@ static WINAPI DWORD tt_NetGroupGetUsers(LPCWSTR servername, LPCWSTR groupname, D
     }
     auto key_of = [](const std::u16string &s) -> const std::u16string & { return s; };
     std::sort(all.begin(), all.end(), iless_u16);
-    size_t start = resumehandle ? net_resume_start(NET_RESUME_GROUP_USERS_, *resumehandle, all, key_of) : 0;
+    DWORD_PTR prev_rh = resumehandle ? *resumehandle : 0;
+    size_t start = resumehandle ? net_resume_start(NET_RESUME_GROUP_USERS_, prev_rh, all, key_of) : 0;
     std::vector<std::u16string> snap;
     if (start < all.size()) snap.assign(all.begin() + start, all.end());
     if (snap.empty()) {
-        if (resumehandle) *resumehandle = 0;
+        if (resumehandle) { net_resume_drop(NET_RESUME_GROUP_USERS_, prev_rh); *resumehandle = 0; }
         return NERR_Success_;
     }
     size_t elem_sz = (level == 0) ? sizeof(GROUP_USERS_INFO_0_) : sizeof(GROUP_USERS_INFO_1_);
@@ -4020,10 +4047,10 @@ static WINAPI DWORD tt_NetGroupGetUsers(LPCWSTR servername, LPCWSTR groupname, D
     *entriesread = (DWORD)take;
     *totalentries = (DWORD)snap.size();
     if (take < snap.size()) {
-        if (resumehandle) *resumehandle = net_resume_save(NET_RESUME_GROUP_USERS_, (DWORD)(start + take), snap[take - 1]);
+        if (resumehandle) *resumehandle = net_resume_save(NET_RESUME_GROUP_USERS_, prev_rh, (DWORD)(start + take), snap[take - 1]);
         return ERROR_MORE_DATA;
     }
-    if (resumehandle) *resumehandle = 0;
+    if (resumehandle) { net_resume_drop(NET_RESUME_GROUP_USERS_, prev_rh); *resumehandle = 0; }
     return NERR_Success_;
 }
 
@@ -4215,14 +4242,15 @@ static WINAPI DWORD tt_NetLocalGroupEnum(LPCWSTR servername, DWORD level, LPBYTE
     }
     auto key_of = [](const LocalGroupRec &g) -> const std::u16string & { return g.name; };
     std::sort(all.begin(), all.end(), [&](const LocalGroupRec &a, const LocalGroupRec &b) { return iless_u16(a.name, b.name); });
-    size_t start = resumehandle ? net_resume_start(NET_RESUME_LGROUP_, *resumehandle, all, key_of) : 0;
+    DWORD_PTR prev_rh = resumehandle ? *resumehandle : 0;
+    size_t start = resumehandle ? net_resume_start(NET_RESUME_LGROUP_, prev_rh, all, key_of) : 0;
     std::vector<LocalGroupRec> snap;
     if (start < all.size()) snap.assign(all.begin() + start, all.end());
     DWORD r = pack_local_group_info(snap, level, prefmaxlen, bufptr, entriesread, totalentries);
     if (resumehandle) {
         if (r == ERROR_MORE_DATA && *entriesread > 0)
-            *resumehandle = net_resume_save(NET_RESUME_LGROUP_, (DWORD)(start + *entriesread), snap[*entriesread - 1].name);
-        else if (r == NERR_Success_) *resumehandle = 0;
+            *resumehandle = net_resume_save(NET_RESUME_LGROUP_, prev_rh, (DWORD)(start + *entriesread), snap[*entriesread - 1].name);
+        else if (r == NERR_Success_) { net_resume_drop(NET_RESUME_LGROUP_, prev_rh); *resumehandle = 0; }
     }
     return r;
 }
@@ -4404,11 +4432,12 @@ static WINAPI DWORD tt_NetLocalGroupGetMembers(LPCWSTR servername, LPCWSTR local
     }
     auto key_of = [](const MemberItem &m) -> const std::u16string & { return m.key; };
     std::sort(all_items.begin(), all_items.end(), [&](const MemberItem &a, const MemberItem &b) { return iless_u16(a.key, b.key); });
-    size_t start = resumehandle ? net_resume_start(NET_RESUME_LG_MEMBERS_, *resumehandle, all_items, key_of) : 0;
+    DWORD_PTR prev_rh = resumehandle ? *resumehandle : 0;
+    size_t start = resumehandle ? net_resume_start(NET_RESUME_LG_MEMBERS_, prev_rh, all_items, key_of) : 0;
     std::vector<MemberItem> items;
     if (start < all_items.size()) items.assign(all_items.begin() + start, all_items.end());
     if (items.empty()) {
-        if (resumehandle) *resumehandle = 0;
+        if (resumehandle) { net_resume_drop(NET_RESUME_LG_MEMBERS_, prev_rh); *resumehandle = 0; }
         return NERR_Success_;
     }
 
@@ -4456,10 +4485,10 @@ static WINAPI DWORD tt_NetLocalGroupGetMembers(LPCWSTR servername, LPCWSTR local
     *entriesread = (DWORD)take;
     *totalentries = (DWORD)items.size();
     if (take < items.size()) {
-        if (resumehandle) *resumehandle = net_resume_save(NET_RESUME_LG_MEMBERS_, (DWORD)(start + take), items[take - 1].key);
+        if (resumehandle) *resumehandle = net_resume_save(NET_RESUME_LG_MEMBERS_, prev_rh, (DWORD)(start + take), items[take - 1].key);
         return ERROR_MORE_DATA;
     }
-    if (resumehandle) *resumehandle = 0;
+    if (resumehandle) { net_resume_drop(NET_RESUME_LG_MEMBERS_, prev_rh); *resumehandle = 0; }
     return NERR_Success_;
 }
 
@@ -5075,11 +5104,12 @@ static WINAPI DWORD tt_NetScheduleJobEnum(LPCWSTR server, LPBYTE *bufptr, DWORD 
     }
     auto key_of = [](const SchedJobRec &j) { return hex_u32_key(j.job_id); };
     std::sort(all.begin(), all.end(), [](const SchedJobRec &a, const SchedJobRec &b) { return a.job_id < b.job_id; });
-    size_t start = resumehandle ? net_resume_start(NET_RESUME_JOB_, *resumehandle, all, key_of) : 0;
+    DWORD_PTR prev_rh = resumehandle ? *resumehandle : 0;
+    size_t start = resumehandle ? net_resume_start(NET_RESUME_JOB_, prev_rh, all, key_of) : 0;
     std::vector<SchedJobRec> snap;
     if (start < all.size()) snap.assign(all.begin() + start, all.end());
     if (snap.empty()) {
-        if (resumehandle) *resumehandle = 0;
+        if (resumehandle) { net_resume_drop(NET_RESUME_JOB_, prev_rh); *resumehandle = 0; }
         return NERR_Success_;
     }
 
@@ -5106,10 +5136,10 @@ static WINAPI DWORD tt_NetScheduleJobEnum(LPCWSTR server, LPBYTE *bufptr, DWORD 
     *entriesread = (DWORD)take;
     *totalentries = (DWORD)snap.size();
     if (take < snap.size()) {
-        if (resumehandle) *resumehandle = net_resume_save(NET_RESUME_JOB_, (DWORD)(start + take), key_of(snap[take - 1]));
+        if (resumehandle) *resumehandle = net_resume_save(NET_RESUME_JOB_, prev_rh, (DWORD)(start + take), key_of(snap[take - 1]));
         return ERROR_MORE_DATA;
     }
-    if (resumehandle) *resumehandle = 0;
+    if (resumehandle) { net_resume_drop(NET_RESUME_JOB_, prev_rh); *resumehandle = 0; }
     return NERR_Success_;
 }
 

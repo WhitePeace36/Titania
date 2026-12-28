@@ -3763,18 +3763,16 @@ static WINAPI BOOL tt_I_CertWnfEnableFlushCache(void) { return TRUE; }
 static WINAPI DWORD tt_I_CryptAllocTlsEx(void *cb) { (void)cb; return tt_I_CryptAllocTls(); }
 static WINAPI void tt_I_CryptDisableLruOfEntries(void *cache)
 {
-    pthread_mutex_lock(&lru_table_lock);
+    tt::ScopedLock lk(lru_table_lock);
     auto *c = (lru_cache *)cache;
     if (c && g_lru_caches.count(c) && c->magic == 0x4355524Cu) c->lru_disabled = true;
-    pthread_mutex_unlock(&lru_table_lock);
 }
 static WINAPI void tt_I_CryptEnableLruOfEntries(void *cache, void *unused)
 {
     (void)unused;
-    pthread_mutex_lock(&lru_table_lock);
+    tt::ScopedLock lk(lru_table_lock);
     auto *c = (lru_cache *)cache;
     if (c && g_lru_caches.count(c) && c->magic == 0x4355524Cu) c->lru_disabled = false;
-    pthread_mutex_unlock(&lru_table_lock);
 }
 static WINAPI void tt_I_CryptWalkAllLruCacheEntries(void *cache, BOOL (WINAPI *cb)(void *, void *), void *arg)
 {

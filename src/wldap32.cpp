@@ -1653,11 +1653,15 @@ static ULONG session_tls_handshake_fd(int fd, LdapSession *s, void *server_cert_
         tt::UnwindUndo ssl_undo(ssl, [](void *p) { SSL_free((SSL *)p); });
         for (;;) {
             ERR_clear_error();
+            errno = 0;
             rc = SSL_connect(ssl);
             if (rc == 1) break;
             int saved = errno;
             int se = SSL_get_error(ssl, rc);
-            if (se == SSL_ERROR_SYSCALL && saved == EINTR) continue;
+            if (se == SSL_ERROR_SYSCALL && rc < 0 && saved == EINTR) {
+                if (now_ms() < deadline) continue;
+                break;
+            }
             if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE) {
                 int pr = poll_deadline(fd, se == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline);
                 if (pr > 0) continue;

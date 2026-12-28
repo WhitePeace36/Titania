@@ -4393,17 +4393,23 @@ static bool http_kept_conn_dead(WS_CHANNEL *ch) {
     }
     if (ch->tls) {
         tt::ScopedLock l(ch->tls->lock);
-        ERR_clear_error();
         char b = 0;
-        int n = SSL_peek(ch->tls->ssl, &b, 1);
-        if (n > 0) return false;
-        int err = SSL_get_error(ch->tls->ssl, n);
-        ERR_clear_error();
-        return err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE;
+        for (;;) {
+            ERR_clear_error();
+            errno = 0;
+            int n = SSL_peek(ch->tls->ssl, &b, 1);
+            if (n > 0) return false;
+            int saved_errno = errno;
+            int err = SSL_get_error(ch->tls->ssl, n);
+            ERR_clear_error();
+            if (err == SSL_ERROR_SYSCALL && n < 0 && saved_errno == EINTR) continue;
+            return err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE;
+        }
     }
     char b = 0;
-    ssize_t r = recv(ch->sockFd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
-    return r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+    ssize_t r;
+    do { r = recv(ch->sockFd, &b, 1, MSG_PEEK | MSG_DONTWAIT); } while (r < 0 && errno == EINTR);
+    return r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
 }
 
 static bool http_has_ctl(const std::string &s) {
