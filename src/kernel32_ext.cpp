@@ -1077,6 +1077,7 @@ struct pss_snapshot {
     DWORD flags = 0;
     DWORD pid = 0;
     HANDLE va_clone = NULL;
+    tt::Ref va_clone_obj;
     bool has_thread_ctx = false;
     PSS_PROCESS_INFORMATION_ proc = {};
     PSS_PERFORMANCE_COUNTERS_ perf = {};
@@ -1090,7 +1091,7 @@ static void pss_snapshot_destroy(void *p)
 {
     pss_snapshot *s = (pss_snapshot *)p;
     if (!s) return;
-    if (s->va_clone && s->va_clone != (HANDLE)(LONG_PTR)-1) tt_handle_close(s->va_clone);
+    if (s->va_clone && s->va_clone != (HANDLE)(LONG_PTR)-1 && s->va_clone_obj) tt_handle_close_if(s->va_clone, s->va_clone_obj.get());
     delete s;
 }
 
@@ -1560,6 +1561,7 @@ pss_snapshot *pss_deserialize_from_fd(int fd, HANDLE override_vc = NULL, bool *v
     }
     if (pending_vc) {
         s->va_clone = pending_vc;
+        if (pending_vc != (HANDLE)(LONG_PTR)-1) s->va_clone_obj = tt::handle(pending_vc, TT_OBJ_PROCESS);
         if (override_vc && vc_used) *vc_used = true;
     }
     return s;
@@ -1614,7 +1616,7 @@ static pss_snapshot *pss_snap(HANDLE h, tt::Ref &r, std::shared_ptr<pss_snapshot
     if (pss_imp_map) {
         auto [it, ins] = pss_imp_map->emplace(key, sp);
         /* If another thread published the winner first, clear va_clone on our losing copy so dropping sp does not close the winner's live handle. */
-        if (!ins) s->va_clone = NULL;
+        if (!ins) { s->va_clone = NULL; s->va_clone_obj = tt::Ref(); }
         hold = it->second;
     } else {
         hold = sp;
@@ -1764,6 +1766,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
             pss_snapshot_destroy(s);
             return err ? err : ERROR_ACCESS_DENIED;
         }
+        s->va_clone_obj = tt::handle(s->va_clone, TT_OBJ_PROCESS);
         s->perf.VaCloneCycleCount = pss_tsc() - vc0;
         s->perf.VaCloneWallClockPeriod = (tt_monotonic_100ns() - vt0) / 10;
     }
@@ -1811,8 +1814,9 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                     } else if (ot) {
                         HANDLE ht = ot(0x0008 /* THREAD_GET_CONTEXT */, FALSE, tt_win_id(ti.tid));
                         if (ht) {
+                            tt::Ref ht_obj = tt::handle(ht, TT_OBJ_THREAD);
                             ctx_ok = tt_nt_get_context_thread_internal(ht, &c) == 0;
-                            tt_handle_close(ht);
+                            if (ht_obj) tt_handle_close_if(ht, ht_obj.get());
                         }
                     }
                     if (ctx_ok) {
@@ -2879,9 +2883,10 @@ static WINAPI BOOL tt_Toolhelp32ReadProcessMemory(DWORD pid, const void *base, v
     K32(op, op_t, "OpenProcess");
     HANDLE hp = op ? op(0x0010 /* PROCESS_VM_READ */, FALSE, pid) : NULL;
     if (!hp) return FALSE;
+    tt::Ref hp_obj = tt::handle(hp, TT_OBJ_PROCESS);
     BOOL ok = rpm(hp, base, buf, size, nread);
     DWORD err = ok ? 0 : tt_get_last_error();
-    tt_handle_close(hp);
+    if (hp_obj) tt_handle_close_if(hp, hp_obj.get());
     if (!ok) tt_set_last_error(err);
     return ok;
 }

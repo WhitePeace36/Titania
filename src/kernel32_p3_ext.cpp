@@ -1157,6 +1157,7 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
         if (!existing_stage_win.empty()) {
             HANDLE hf = pCF((const WCHAR *)existing_stage_win.c_str(), access, share, sa, disp, flags, templ);
             if (hf == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+            tt::Ref hf_obj = tt::handle(hf, 0);
             bool doc = flags & 0x04000000u /* FILE_FLAG_DELETE_ON_CLOSE */, made = disp == DISP_CREATE_NEW || (is_creating_disp && !tt_get_last_error());
             if (doc || made) {
                 tt::ScopedLock lk(tt_ktm::ktm_reg().mu);
@@ -1179,13 +1180,13 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
                     }
                 }
                 if (tx_inactive) {
-                    tt_handle_close(hf);
+                    if (hf_obj) tt_handle_close_if(hf, hf_obj.get());
                     (void)unlink(existing_stage_unix.c_str());
                     tt_set_last_error(6701);
                     return INVALID_HANDLE_VALUE;
                 }
                 if (stale) {
-                    tt_handle_close(hf);
+                    if (hf_obj) tt_handle_close_if(hf, hf_obj.get());
                     continue;
                 }
             }
@@ -1242,6 +1243,7 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
             tt_set_last_error(ERROR_FILE_EXISTS);
             return INVALID_HANDLE_VALUE;
         }
+        tt::Ref hf_obj = tt::handle(hf, 0);
 
         bool retry = false, tx_inactive = false;
         std::string old_stage;
@@ -1265,13 +1267,13 @@ static HANDLE tx_create_file_w(const WCHAR *name, DWORD access, DWORD share, voi
             }
         }
         if (tx_inactive) {
-            tt_handle_close(hf);
+            if (hf_obj) tt_handle_close_if(hf, hf_obj.get());
             (void)unlink(stage_unix.c_str());
             tt_set_last_error(6701);
             return INVALID_HANDLE_VALUE;
         }
         if (retry) {
-            tt_handle_close(hf);
+            if (hf_obj) tt_handle_close_if(hf, hf_obj.get());
             (void)unlink(stage_unix.c_str());
             continue;
         }
@@ -4264,6 +4266,8 @@ struct PseudoConsoleObj {
     DWORD flags;
     HANDLE input;
     HANDLE output;
+    tt::Ref input_obj;
+    tt::Ref output_obj;
     int in_fd = -1;
     int child_in_r = -1;
     int child_in_w = -1;
@@ -4531,22 +4535,24 @@ static WINAPI HRESULT tt_CreatePseudoConsole(DWORD size_coord, HANDLE input, HAN
         tt_set_last_error(saved_gle);
         return (HRESULT)(0x80070000u | (err & 0xFFFFu));
     }
+    tt::Ref din_obj = tt::handle(din, 0);
     if (!tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, output, (HANDLE)(LONG_PTR)-1, &dout, 0, FALSE, 2)) {
         DWORD err = tt_get_last_error();
-        tt_handle_close(din);
+        if (din_obj) tt_handle_close_if(din, din_obj.get());
         tt_set_last_error(saved_gle);
         return (HRESULT)(0x80070000u | (err & 0xFFFFu));
     }
+    tt::Ref dout_obj = tt::handle(dout, 0);
     if (flags & ~0x1u /* PSEUDOCONSOLE_INHERIT_CURSOR */) {
-        tt_handle_close(din);
-        tt_handle_close(dout);
+        if (din_obj) tt_handle_close_if(din, din_obj.get());
+        if (dout_obj) tt_handle_close_if(dout, dout_obj.get());
         return (HRESULT)0x80070057;
     }
 
     auto *pc = new (std::nothrow) PseudoConsoleObj();
     if (!pc) {
-        tt_handle_close(din);
-        tt_handle_close(dout);
+        if (din_obj) tt_handle_close_if(din, din_obj.get());
+        if (dout_obj) tt_handle_close_if(dout, dout_obj.get());
         return (HRESULT)0x8007000E;
     }
     pc->magic = HPCON_MAGIC;
@@ -4555,6 +4561,8 @@ static WINAPI HRESULT tt_CreatePseudoConsole(DWORD size_coord, HANDLE input, HAN
     pc->flags = flags;
     pc->input = din;
     pc->output = dout;
+    pc->input_obj = std::move(din_obj);
+    pc->output_obj = std::move(dout_obj);
 
     tt::Ref oin = tt::handle(din, TT_OBJ_FILE);
     tt::Ref oout = tt::handle(dout, TT_OBJ_FILE);
@@ -4617,8 +4625,8 @@ static WINAPI void tt_ClosePseudoConsole(void *hpcon)
         }
         pthread_join(pc->pump_tid, nullptr);
     }
-    if (pc->input) tt_handle_close(pc->input);
-    if (pc->output) tt_handle_close(pc->output);
+    if (pc->input && pc->input_obj) tt_handle_close_if(pc->input, pc->input_obj.get());
+    if (pc->output && pc->output_obj) tt_handle_close_if(pc->output, pc->output_obj.get());
     /* SCM-11: deliver CTRL_CLOSE_EVENT (SIGHUP) to all processes attached to the closed pseudo-console */
     pcon_signal_attached(pc, SIGHUP);
     delete pc;
@@ -4848,6 +4856,7 @@ static WINAPI DWORD tt_CtrlRoutine(void *arg)
 struct UmsThreadCtx;
 struct UmsCompletionList {
     HANDLE event = nullptr;
+    tt::Ref event_obj;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     uint32_t refs = 1;
     UmsThreadCtx *head = nullptr;
@@ -4907,13 +4916,15 @@ static WINAPI BOOL tt_CreateUmsCompletionList(void **list_out)
     auto pCE = k32_fn<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>(&s_ce, "CreateEventW");
     HANDLE ev = pCE ? pCE(nullptr, TRUE, FALSE, nullptr) : nullptr;
     if (!ev) return FALSE;
+    tt::Ref ev_obj = tt::handle(ev, TT_OBJ_EVENT);
     auto *lst = new (std::nothrow) UmsCompletionList{};
     if (!lst) {
-        tt_handle_close(ev);
+        if (ev_obj) tt_handle_close_if(ev, ev_obj.get());
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
     lst->event = ev;
+    lst->event_obj = std::move(ev_obj);
     {
         tt::ScopedLock lk(g_ums_lock);
         g_ums_lists.insert(lst);
@@ -4946,7 +4957,7 @@ static WINAPI BOOL tt_DeleteUmsCompletionList(void *list_ptr)
         }
         g_ums_lists.erase(it);
     }
-    if (lst->event) tt_handle_close(lst->event);
+    if (lst->event && lst->event_obj) tt_handle_close_if(lst->event, lst->event_obj.get());
     delete lst;
     return TRUE;
 }
@@ -5341,8 +5352,8 @@ static WINAPI DWORD tt_LoadModule(const char *module_name, void *param_block)
         DWORD err = tt_get_last_error();
         return (err && err < 32) ? err : ERROR_FILE_NOT_FOUND;
     }
-    if (pi.hp) tt_handle_close(pi.hp);
-    if (pi.ht) tt_handle_close(pi.ht);
+    if (pi.hp) { if (tt::Ref ho = tt::handle(pi.hp, TT_OBJ_PROCESS)) tt_handle_close_if(pi.hp, ho.get()); }
+    if (pi.ht) { if (tt::Ref ho = tt::handle(pi.ht, TT_OBJ_THREAD)) tt_handle_close_if(pi.ht, ho.get()); }
     return 33; /* > 31 indicates success in Win16/Win32 LoadModule */
 }
 

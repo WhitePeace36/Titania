@@ -1494,14 +1494,13 @@ void tt_console_written(int fd, const void *buf, size_t n)
         size_t chunk = n - pos;
         if (tt_console_raw && chunk > (size_t)INT_MAX) chunk = (size_t)INT_MAX;
         AnsiBuf w;
-        WCHAR *raw_u = nullptr;
+        std::u16string raw_u;
         const WCHAR *wdata = nullptr;
         size_t wlen = 0;
         if (tt_console_raw) {
-            raw_u = tt_u2w(p + pos, (int)chunk);
-            if (!raw_u) return;
-            wdata = raw_u;
-            wlen = tt_wcslen(raw_u);
+            if (!tt_utf8_to_u16(p + pos, chunk, raw_u)) return;
+            wdata = (const WCHAR *)raw_u.data();
+            wlen = raw_u.size();
         } else {
             if (!stream_text([fd] { return primary(fd); }, p + pos, chunk, &w)) return;
             wdata = w.data;
@@ -1516,7 +1515,6 @@ void tt_console_written(int fd, const void *buf, size_t n)
                 shm_push(b);
             }
         }
-        free(raw_u);
         pos += chunk;
     }
 }
@@ -1602,13 +1600,12 @@ static BOOL write_console_w_host(HANDLE h, const WCHAR *s, DWORD n, DWORD *writt
     while (done < n) {
         DWORD chunk = n - done;
         if (chunk > (DWORD)(1u << 28)) chunk = (DWORD)(1u << 28);
-        char *u = tt_w2u(s + done, (int)chunk);
-        if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); ok = FALSE; break; }
+        std::string u;
+        if (!tt_u16_to_utf8(s + done, chunk, u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); ok = FALSE; break; }
         DWORD x;
         tt_console_raw = true;   /* UTF-8 for the terminal as it is, whatever the console code page */
-        ok = wf(h, u, (DWORD)strlen(u), &x, nullptr);   /* WriteFile updates the model of a terminal */
+        ok = wf(h, u.data(), (DWORD)u.size(), &x, nullptr);   /* WriteFile updates the model of a terminal */
         tt_console_raw = false;
-        free(u);
         if (!ok) break;
         done += chunk;
     }

@@ -1386,7 +1386,7 @@ void ctrl_raise(DWORD ev)
 {
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
     HANDLE h = api<ct_t>("kernel32", "CreateThread")(nullptr, 0, ctrl_event_thread, (void *)(ULONG_PTR)ev, 0, nullptr);
-    if (h) tt_handle_close(h);
+    if (h) { if (tt::Ref ho = tt::handle(h, TT_OBJ_THREAD)) tt_handle_close_if(h, ho.get()); }
     else if (ev & CTRL_EV_COUNTED) __atomic_fetch_sub(&ctrl_pending, 1, __ATOMIC_ACQ_REL);
 }
 WINAPI DWORD ctrl_service_thread(void *)
@@ -1411,7 +1411,7 @@ bool ctrl_start_locked(void)
     DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
     HANDLE h = tt_thread_create_internal(0, ctrl_service_thread, nullptr, 0, nullptr, &err);
     if (!h) { close(ctrl_pipe[0]); close(ctrl_pipe[1]); ctrl_pipe[0] = ctrl_pipe[1] = -1; return false; }
-    tt_handle_close(h);
+    if (tt::Ref ho = tt::handle(h, TT_OBJ_THREAD)) tt_handle_close_if(h, ho.get());
     __atomic_store_n(&ctrl_ready, 1, __ATOMIC_RELEASE);
     struct sigaction sa = {}, old;
     sa.sa_sigaction = tt_sig_entry<ctrl_close>;

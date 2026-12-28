@@ -380,7 +380,8 @@ static WINAPI NTSTATUS tt_RtlCreateUserThread(HANDLE process, void *sd, BOOLEAN 
                                 cid ? &cid_val : NULL, NULL, zero_bits, sa);
     if (st) return st;
     if (cid) memcpy(cid, &cid_val, sizeof cid_val);
-    if (out) memcpy(out, &h, sizeof h); else tt_handle_close(h);
+    if (out) memcpy(out, &h, sizeof h);
+    else if (tt::Ref ho = tt::handle(h, TT_OBJ_THREAD)) tt_handle_close_if(h, ho.get());
     return ST_SUCCESS;
 }
 static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, const CLIENT_ID_ *cid, bool probe_out, bool probe_in, void *ra)

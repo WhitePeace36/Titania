@@ -896,7 +896,7 @@ DWORD breakin(void)
     DWORD err = ERROR_PROC_NOT_FOUND;
     HANDLE h = start ? tt_thread_create_native(start, NULL, &err) : NULL;
     if (!h) return err;
-    tt_handle_close(h);
+    if (tt::Ref ho = tt::handle(h, TT_OBJ_THREAD)) tt_handle_close_if(h, ho.get());
     return 0;
 }
 /* a port for us: from the debugger that attaches, or (created) from our creator */
@@ -1457,10 +1457,7 @@ DWORD map_dbg_access(DWORD a)
 
 void close_handle_if(HANDLE h, tt_object *expect)
 {
-    if (h) {
-        if (expect) tt_handle_close_if(h, expect);
-        else tt_handle_close(h);
-    }
+    if (h && expect) tt_handle_close_if(h, expect);
     if (expect) tt_object_release(expect);
 }
 void wait_detach_eof(int dfd)
@@ -1974,12 +1971,13 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                 HANDLE hp = tt_spawn_open((DWORD)m.a[0]);
                 tt_set_last_error(saved);
                 if (!hp) { close(fd); continue; }
+                tt::Ref hp_obj = tt::handle(hp, TT_OBJ_PROCESS);
                 int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
                 if (!add_target_locked(d, (DWORD)m.a[0], fd, hp)) {
                     m = {}; m.op = DBGM_DETACH;
                     send_rec(fd, m, -1, true);
                     close(fd);
-                    tt_handle_close(hp);
+                    if (hp_obj) tt_handle_close_if(hp, hp_obj.get());
                 }
                 continue;
             }

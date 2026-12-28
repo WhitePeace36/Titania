@@ -1356,13 +1356,16 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
     BOOL ok = FALSE;
     DWORD e;
     HANDLE hd = INVALID_HANDLE_VALUE, hs = INVALID_HANDLE_VALUE;
+    tt::Ref hd_obj, hs_obj;
     struct stat dst_st{};
     const bool had_streams = tt_has_streams(ud);
     if (lstat(ud, &dst_st) != 0) tt_set_last_error(tt_path_error(ud, errno));
     else if (access(us, F_OK) != 0) tt_set_last_error(tt_path_error(us, errno));
     else if (S_ISDIR(dst_st.st_mode) || !(dst_st.st_mode & S_IWUSR)) tt_set_last_error(ERROR_ACCESS_DENIED);
     else if ((hd = create_file(replaced, GENERIC_READ | 0x110000u /* DELETE | SYNCHRONIZE */, 7, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
-    else if ((hs = create_file(replacement, GENERIC_READ | GENERIC_WRITE | 0x150000u /* DELETE | WRITE_DAC | SYNCHRONIZE */, 0, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
+    else if ((hd_obj = tt::handle(hd, TT_OBJ_FILE)),
+             (hs = create_file(replacement, GENERIC_READ | GENERIC_WRITE | 0x150000u /* DELETE | WRITE_DAC | SYNCHRONIZE */, 0, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
+    else if ((hs_obj = tt::handle(hs, TT_OBJ_FILE)), false) {}
     else if (backup && (e = replace_backup(backup, ud, us, &ub)) != 0) tt_set_last_error(e);
     else if (ub && backup_stays(ub, ud, us)) tt_set_last_error(1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */);
     /* from another volume the second step cannot succeed: before the first one takes the older backup (bug: 1177) */
@@ -1386,8 +1389,8 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
         }
         tt_ci_cache_invalidate_dir(us); tt_ci_cache_invalidate_dir(ud); if (ub) tt_ci_cache_invalidate_dir(ub);
     }
-    if (hs != INVALID_HANDLE_VALUE) tt_handle_close(hs);
-    if (hd != INVALID_HANDLE_VALUE) tt_handle_close(hd);
+    if (hs != INVALID_HANDLE_VALUE && hs_obj) tt_handle_close_if(hs, hs_obj.get());
+    if (hd != INVALID_HANDLE_VALUE && hd_obj) tt_handle_close_if(hd, hd_obj.get());
     if (ok) tt_set_last_error(backup ? 203 /* ERROR_ENVVAR_NOT_FOUND, as recorded */ : 0);
     free(ud); free(us); free(ub);
     return ok;
@@ -1884,7 +1887,7 @@ static UINT u16_GetTempFileName(LPCWSTR dir, LPCWSTR pre, UINT unique, WCHAR *ou
         char *n = tt_w2u(name, -1);
         HANDLE h = n ? create_file(n, GENERIC_WRITE, 0, CREATE_NEW, 0) : INVALID_HANDLE_VALUE;
         free(n);
-        if (h != INVALID_HANDLE_VALUE) { tt_handle_close(h); break; }
+        if (h != INVALID_HANDLE_VALUE) { if (tt::Ref ho = tt::handle(h, TT_OBJ_FILE)) tt_handle_close_if(h, ho.get()); break; }
         DWORD e = n ? tt_get_last_error() : ERROR_NOT_ENOUGH_MEMORY;
         if (e != ERROR_FILE_EXISTS && e != ERROR_ALREADY_EXISTS && e != 32 /* ERROR_SHARING_VIOLATION */) { tt_set_last_error(e); return 0; }
         if (++u > 0xFFFF) u = 1;

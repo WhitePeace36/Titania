@@ -648,7 +648,7 @@ static bool acl_find_end(ACL_KB1_ *acl, ACL_KB1_ *hdr_out, size_t *end_off_out, 
     ACL_KB1_ hdr{};
     NTSTATUS st = 0;
     if (!tt_probe_read_val(acl, &hdr, &st)) { if (err_out) *err_out = ERROR_NOACCESS; return false; }
-    if ((hdr.AclRevision != 2 && hdr.AclRevision != 4) || hdr.AclSize < sizeof(ACL_KB1_) || (hdr.AclSize & 3u) != 0) {
+    if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || hdr.AclSize < sizeof(ACL_KB1_) || (hdr.AclSize & 3u) != 0) {
         if (err_out) *err_out = ERROR_INVALID_ACL_KB1;
         return false;
     }
@@ -673,41 +673,18 @@ static bool acl_find_end(ACL_KB1_ *acl, ACL_KB1_ *hdr_out, size_t *end_off_out, 
 static WINAPI BOOL tt_AddScopedPolicyIDAce(ACL_KB1_ *pAcl, DWORD dwAceRevision, DWORD AceFlags,
                                            DWORD AccessMask, void *pSid)
 {
-    if ((dwAceRevision != 2u && dwAceRevision != 4u) || (AceFlags & ~0x1Fu) != 0) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    static void *s_fn;
+    auto fn = (NTSTATUS (WINAPI *)(ACL_KB1_ *, ULONG, ULONG, DWORD, const void *))
+        tt_cached_builtin(&s_fn, "ntdll", "RtlAddScopedPolicyIDAce");
+    if (!fn) {
+        tt_set_last_error(ERROR_INVALID_FUNCTION);
         return FALSE;
     }
-    DWORD err = 0;
-    std::vector<BYTE> sid_bytes;
-    if (!tt_sid_probe_copy(pSid, sid_bytes, &err)) {
-        tt_set_last_error(err);
+    NTSTATUS st = fn(pAcl, dwAceRevision, AceFlags, AccessMask, pSid);
+    if (st < 0) {
+        tt_set_last_nt_error(st);
         return FALSE;
     }
-    ACL_KB1_ hdr{};
-    size_t end_off = 0;
-    if (!acl_find_end(pAcl, &hdr, &end_off, &err)) {
-        tt_set_last_error(err);
-        return FALSE;
-    }
-    if (hdr.AceCount == 0xFFFFu) {
-        tt_set_last_error(ERROR_ALLOTTED_SPACE_EXCEEDED_KB1);
-        return FALSE;
-    }
-    size_t ace_len = 8u + sid_bytes.size();
-    if (ace_len > (size_t)hdr.AclSize - end_off) {
-        tt_set_last_error(ERROR_ALLOTTED_SPACE_EXCEEDED_KB1);
-        return FALSE;
-    }
-    BYTE *dst = (BYTE *)pAcl + end_off;
-    dst[0] = 0x13u; /* SYSTEM_SCOPED_POLICY_ID_ACE_TYPE */
-    dst[1] = (BYTE)AceFlags;
-    WORD wl = (WORD)ace_len;
-    memcpy(dst + 2, &wl, 2);
-    memcpy(dst + 4, &AccessMask, 4);
-    memcpy(dst + 8, sid_bytes.data(), sid_bytes.size());
-    if (dwAceRevision > hdr.AclRevision) hdr.AclRevision = (BYTE)dwAceRevision;
-    hdr.AceCount++;
-    memcpy(pAcl, &hdr, sizeof hdr);
     return TRUE;
 }
 
@@ -974,7 +951,7 @@ static WINAPI BOOL tt_AddResourceAttributeAce(ACL_KB1_ *pAcl, DWORD dwAceRevisio
                                               DWORD AccessMask, void *pSid,
                                               const CLAIM_ATTRS_INFO_KB1_ *pAttributeInfo, DWORD *pReturnLength)
 {
-    if ((dwAceRevision != 2u && dwAceRevision != 4u) || (AceFlags & ~0x1Fu) != 0) {
+    if (dwAceRevision < 2u || dwAceRevision > 4u || (AceFlags & ~0x1Fu) != 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

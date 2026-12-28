@@ -3341,6 +3341,8 @@ static inline bool iocp_pseudo_handle(HANDLE h, bool include_thread)
 }
 static WINAPI NTSTATUS tt_NtCancelSynchronousIoFile(HANDLE th, void *iosb, sio_status *status)
 {
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(status, sizeof *status, &pst)) return pst;
     if (!th) return (NTSTATUS)0xC0000008;
     if (th != (HANDLE)(LONG_PTR)-2) {
         if (iocp_pseudo_handle(th, false)) return (NTSTATUS)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
@@ -3348,8 +3350,6 @@ static WINAPI NTSTATUS tt_NtCancelSynchronousIoFile(HANDLE th, void *iosb, sio_s
         if (!tr) return (NTSTATUS)0xC0000008;
         if (tr->type != TT_OBJ_THREAD) return (NTSTATUS)0xC0000024;
     }
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(status, sizeof *status, &pst)) return pst;
     NTSTATUS st = cancel_sync(th, iosb);
     if (st == (NTSTATUS)0xC0000022) return st;
     sio_status out = { { st }, 0 };
@@ -3438,10 +3438,8 @@ static __attribute__((noinline, cold)) bool ov_wait_alerted(OVERLAPPED_ *ov, DWO
     }
     return false;
 }
-static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable)
+static __attribute__((noinline, cold)) BOOL ov_wait_futex(OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable, bool compat)
 {
-    BOOL res;
-    if (ov_wait_handle(h, ov, n, ms, alertable, &res)) return res;
     bool timed_out = false;
     if (alertable && ov_wait_alerted(ov, ms, &timed_out)) { tt_set_last_error(WAIT_IO_COMPLETION); return FALSE; }
     uint32_t *slot = ov_wait_slot(ov);
@@ -3489,10 +3487,28 @@ static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(HANDLE h
     slot_undo.end();
     __atomic_sub_fetch(slot, 1, __ATOMIC_RELAXED);
     tt_nosuspend_leave();
-    if (timed_out && !((uintptr_t)h & 1)) { tt_set_last_error(WAIT_TIMEOUT); return FALSE; }
+    if (timed_out && !compat) { tt_set_last_error(WAIT_TIMEOUT); return FALSE; }
     DWORD st = (DWORD)__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
     *n = (DWORD)__atomic_load_n(&ov->InternalHigh, __ATOMIC_RELAXED);
     if (st == ST_PENDING) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return TRUE; }   /* the marked handle's timeout */
+    if ((int32_t)st < 0) return ov_fail_status(st);
+    tt_set_last_error(0);
+    return TRUE;
+}
+static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable)
+{
+    BOOL res;
+    if (ov_wait_handle(h, ov, n, ms, alertable, &res)) return res;
+    return ov_wait_futex(ov, n, ms, alertable, ((uintptr_t)h & 1) != 0);
+}
+BOOL tt_ov_wait_file_obj(void *ovp, DWORD *n)
+{
+    OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
+    if (!ov || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    ULONG_PTR cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
+    if (cur == ST_PENDING) return ov_wait_futex(ov, n, 0xFFFFFFFFu, FALSE, false);
+    *n = (DWORD)__atomic_load_n(&ov->InternalHigh, __ATOMIC_RELAXED);
+    DWORD st = (DWORD)cur;
     if ((int32_t)st < 0) return ov_fail_status(st);
     tt_set_last_error(0);
     return TRUE;

@@ -8450,8 +8450,9 @@ static NTSTATUS_ nt_enumerate_key_impl(HANDLE k, ULONG index, int cls, void *buf
     extern LONG tt_reg_enum_open(HANDLE h, DWORD index, HANDLE *out);   /* registry.cpp */
     HANDLE sub = NULL;
     if (LONG e = tt_reg_enum_open(k, index, &sub)) return reg_status(e);
+    tt::Ref sub_obj = sub ? tt::handle(sub, TT_OBJ_KEY) : tt::Ref();
     NTSTATUS_ st = key_info(sub, cls, buf, len, ret);
-    tt_handle_close(sub);
+    if (sub && sub_obj) tt_handle_close_if(sub, sub_obj.get());
     return st;
 }
 static WINAPI NTSTATUS_ tt_NtEnumerateKey(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret)
@@ -8540,9 +8541,10 @@ static WINAPI NTSTATUS_ tt_NtNotifyChangeMultipleKeys(HANDLE k, ULONG count, OBJ
     if ((filter & 0x10000000u) && (apc || !event)) return ST_INVALID_PARAMETER;   /* (Win11 26100, q1440.notify.*.thread_agnostic.<nothing|APC|event_and_APC>.*) */
     HANDLE sub = NULL;   /* a second key that completes the same call */
     if (count) if (NTSTATUS_ st = nt_open_key_ex_impl(&sub, 0x10 /* KEY_NOTIFY */, subs, 0, false, true)) return st;
+    tt::Ref sub_obj = sub ? tt::handle(sub, TT_OBJ_KEY) : tt::Ref();
     extern NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE event, bool async, void *apc, void *ctx, void *io);   /* registry.cpp */
     NTSTATUS_ st = (NTSTATUS_)tt_reg_notify(k, sub, subtree, filter, event, async, apc, ctx, io);
-    if (sub) tt_handle_close(sub);
+    if (sub && sub_obj) tt_handle_close_if(sub, sub_obj.get());
     if (((ULONG)st & 0xFFFF0000u) == 0xC0070000u) return reg_status((LONG)((ULONG)st & 0xFFFF));
     if (async) return st;
     if (io) {
@@ -8695,7 +8697,7 @@ static WINAPI NTSTATUS_ tt_NtLoadKeyEx(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTE
         LONG r = rlak((const WCHAR *)path.c_str(), &ah, eff_access, app_opts, 0);
         if (r) return reg_status(r);
         if (out) memcpy(out, &ah, sizeof ah);
-        else tt_handle_close(ah);
+        else if (tt::Ref ah_obj = tt::handle(ah, TT_OBJ_KEY)) tt_handle_close_if(ah, ah_obj.get());
         return ST_SUCCESS;
     }
     return tt_NtLoadKey2(key, file, flags);

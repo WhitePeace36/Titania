@@ -18,6 +18,7 @@
 #include <sys/resource.h>
 #include "remote_thread.h"
 #include "util/guest_probe.h"
+#include "util/open_eintr.h"
 #include "util/handle_rights.h"
 #include "proc_page.h"
 #include <unordered_map>
@@ -84,7 +85,7 @@ __attribute__((constructor)) static void process_thread_startup_init(void)
      * bootstrapper started without a prctl: it counts this thread's (anticheat.cpp, tt_anticheat_name_prepare). When it
      * fails the kernel's default stays (50 us); too early for a trace */
     if (getenv("EAC_LAUNCHERDIR")) {
-        int fd = open("/proc/self/timerslack_ns", O_WRONLY | O_CLOEXEC);
+        int fd = tt_open_eintr("/proc/self/timerslack_ns", O_WRONLY | O_CLOEXEC);
         if (fd >= 0) {
             ssize_t w;
             do { w = write(fd, "1000", 4); } while (w < 0 && errno == EINTR);
@@ -934,7 +935,7 @@ static LONG set_description(tt_thread *t, const WCHAR *d, size_t n)
                 if (tid > 0 && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
                     char path[64];
                     snprintf(path, sizeof path, "/proc/self/task/%d/comm", (int)tid);
-                    int fd = open(path, O_WRONLY | O_CLOEXEC);
+                    int fd = tt_open_eintr(path, O_WRONLY | O_CLOEXEC);
                     if (fd >= 0) {
                         ssize_t w;
                         do { w = write(fd, s, slen + 1); } while (w < 0 && errno == EINTR);
@@ -1309,7 +1310,7 @@ int tt_process_obj_is_32bit(tt_object *o)
     if (tt_spawn_obj_ended(o)) return -1;
     char path[64]; snprintf(path, sizeof path, "/proc/%d/exe", (int)pid);
     unsigned char hdr[5] = {};
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     ssize_t n;
     do { n = read(fd, hdr, 5); } while (n < 0 && errno == EINTR);
@@ -1556,7 +1557,7 @@ static void shutdown_watchdog(int, siginfo_t *, void *)
     buf[p++] = '\n';
     int fd = tt_log_fd_cached();
     struct stat st;
-    if (fd < 0 && fstat(2, &st) == 0) fd = S_ISREG(st.st_mode) ? 2 : open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0 && fstat(2, &st) == 0) fd = S_ISREG(st.st_mode) ? 2 : tt_open_eintr("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
     if (fd >= 0 && write(fd, buf, p) < 0) { /* dropped */ }
     exit_by_signal();
     syscall(SYS_exit_group, code);

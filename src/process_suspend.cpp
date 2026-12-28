@@ -17,6 +17,7 @@
 #include "util/handle_rights.h"
 #include "util/vdso.h"
 #include "util/win_id.h"
+#include "util/open_eintr.h"
 #include <spawn.h>
 #include <sys/random.h>
 #include <sys/wait.h>
@@ -2948,7 +2949,7 @@ static __attribute__((noinline)) LONG masked_calls_test(DWORD which)
 {
     static char *none[] = { (char *)"/nonexistent", nullptr };
     static pthread_t target;
-    static const int tty = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    static const int tty = tt_open_eintr("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
     pthread_t th; thrd_t c11; pid_t pid; sigset_t all, old; FILE *f; char c; termios t;
     switch (which) {
     case 0: return pthread_create(&th, nullptr, [](void *) -> void * { return nullptr; }, nullptr) || pthread_join(th, nullptr);

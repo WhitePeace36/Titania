@@ -1200,7 +1200,10 @@ static void cwd_publish_impl(bool force_reopen)
                 cwd_peb_obj = hobj ? hobj.get() : NULL;
                 if (cwd_peb_obj) __atomic_add_fetch(&cwd_peb_obj->refs, 1, __ATOMIC_ACQ_REL);
                 cwd_published_w = std::move(name);
-            } else stale = h;   /* nobody took it */
+            } else {
+                stale = h;   /* nobody took it */
+                stale_obj = hobj.release();
+            }
             __atomic_add_fetch(&cwd_peb_seq, 1, __ATOMIC_SEQ_CST);
             wl.unlock();
 #if !TT_64
@@ -1210,10 +1213,7 @@ static void cwd_publish_impl(bool force_reopen)
         pthread_mutex_unlock(&cwd_publish_lock);
         break;
     }
-    if (stale) {
-        if (stale_obj) tt_handle_close_if(stale, stale_obj);
-        else tt_handle_close(stale);
-    }
+    if (stale && stale_obj) tt_handle_close_if(stale, stale_obj);
     if (stale_obj) tt_object_release(stale_obj);
     free(w);
 }

@@ -2007,12 +2007,16 @@ static WINAPI HRESULT tt_AppXUpdatePackageCapabilities(const WCHAR *packageMonik
     if (!probe_copy_wstr(packageMoniker, mon, PKG_FULL_MAX_KB2, &err)) return hr_from_win32(err);
     if (mon.empty()) return E_INVALIDARG;
     if (capCount > 0) {
-        if (!capSids || capCount > 4096u) return E_INVALIDARG;
-        if (!tt_probe_read(capSids, (size_t)capCount * sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
+        size_t bytes = 0;
+        if (!capSids) return E_INVALIDARG;
+        if (!tt::checked_mul<size_t>(capCount, sizeof(void *), &bytes) || !tt_probe_read(capSids, bytes))
+            return hr_from_win32(ERROR_NOACCESS);
     }
     if (devCapCount > 0) {
-        if (!devCapSids || devCapCount > 4096u) return E_INVALIDARG;
-        if (!tt_probe_read(devCapSids, (size_t)devCapCount * sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
+        size_t bytes = 0;
+        if (!devCapSids) return E_INVALIDARG;
+        if (!tt::checked_mul<size_t>(devCapCount, sizeof(void *), &bytes) || !tt_probe_read(devCapSids, bytes))
+            return hr_from_win32(ERROR_NOACCESS);
     }
     std::u16string path;
     if (reg_get_installed_path(mon, path)) return S_OK;

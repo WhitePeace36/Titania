@@ -852,19 +852,25 @@ static void test_h13t15_trace_db_unwind_and_validate(void)
 static void test_h13t26_alpc_reregister(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
+    typedef NTSTATUS_ (WINAPI *create_port_t)(HANDLE *, void *, void *);
     typedef NTSTATUS_ (WINAPI *reg_t)(HANDLE, void *, ULONG, ULONG, ULONG);
     typedef NTSTATUS_ (WINAPI *unreg_t)(HANDLE);
     typedef ULONG     (WINAPI *getlast_t)(void *, ULONG *, ULONG *);
 
+    create_port_t pCreate = (create_port_t)(void *)GetProcAddress(nt, "NtAlpcCreatePort");
     reg_t     pReg   = (reg_t)(void *)GetProcAddress(nt, "AlpcRegisterCompletionList");
     unreg_t   pUnreg = (unreg_t)(void *)GetProcAddress(nt, "AlpcUnregisterCompletionList");
     getlast_t pLast  = (getlast_t)(void *)GetProcAddress(nt, "AlpcGetCompletionListLastMessageInformation");
-    CHECK(pReg && pUnreg && pLast, "resolve H13T-26 functions");
-    if (!pReg || !pUnreg || !pLast) return;
+    CHECK(pCreate && pReg && pUnreg && pLast, "resolve H13T-26 functions");
+    if (!pCreate || !pReg || !pUnreg || !pLast) return;
 
     BYTE buf1[256] = {0}, buf2[256] = {0};
-    HANDLE port = (HANDLE)(uintptr_t)0x51440u;
-    HANDLE probe_port = (HANDLE)(uintptr_t)0x51444u;
+    struct { ULONG Flags; ULONG SecurityQos[3]; SIZE_T MaxMsg; SIZE_T MemBw; SIZE_T MaxPool; SIZE_T MaxSec; SIZE_T MaxView; SIZE_T MaxTotal; ULONG DupObj; ULONG MaxMsg2; } pa = {0};
+    pa.MaxMsg = 512;
+    HANDLE port = NULL, probe_port = NULL;
+    CHECK(pCreate(&port, NULL, &pa) == 0 && port != NULL, "NtAlpcCreatePort #1");
+    CHECK(pCreate(&probe_port, NULL, &pa) == 0 && probe_port != NULL, "NtAlpcCreatePort #2");
+    if (!port || !probe_port) { if (port) CloseHandle(port); if (probe_port) CloseHandle(probe_port); return; }
     ULONG lm = 0xAAu, lc = 0xBBu;
 
     CHECK(pReg(port, buf1, sizeof(buf1), 1, 0) == 0, "AlpcRegisterCompletionList #1");
@@ -887,6 +893,8 @@ static void test_h13t26_alpc_reregister(void)
     CHECK(pUnreg(port) == 0, "AlpcUnregisterCompletionList #2");
     CHECK(pReg(probe_port, buf2, sizeof(buf2), 1, 0) == 0, "buf2 removed after unregister #2");
     CHECK(pUnreg(probe_port) == 0, "unregister probe_port cleanup");
+    CloseHandle(probe_port);
+    CloseHandle(port);
 }
 
 /* ============================================================================

@@ -1819,6 +1819,7 @@ static WINAPI NTSTATUS tt_RtlIsPartialPlaceholderFileInfo(const void *info, ULON
 static constexpr size_t TEB_PHCM_OFF        = TT_64 ? 0x0280 : 0x0174;
 static constexpr size_t PEB_PHCM_OFF        = TT_64 ? 0x07B0 : 0x0468;
 static constexpr size_t TEB_PROXIED_PID_OFF = TT_64 ? 0x028C : 0x0180;
+static constexpr size_t TEB_WORK_ON_BEHALF_OFF = TT_64 ? 0x02B8 : 0x019C;
 static constexpr size_t TEB_SUBPROC_TAG_OFF = TT_64 ? 0x1720 : 0x0F60;
 static WINAPI char tt_RtlQueryThreadPlaceholderCompatibilityMode(void)
 {
@@ -2625,13 +2626,32 @@ static WINAPI TT_NOSP void tt_RtlSetThreadSubProcessTag(void *tag)
     if (tt_thread_has_teb_ms()) *(void *volatile *)(tt_teb() + TEB_SUBPROC_TAG_OFF) = tag;
     else g_thr_subproc_tag = tag;
 }
+ULONG64 tt_wob_ticket_get(void)
+{
+    if (tt_thread_has_teb()) {
+        volatile uint32_t *p = (volatile uint32_t *)(tt_teb() + TEB_WORK_ON_BEHALF_OFF);
+        uint32_t lo = p[0], hi = p[1];
+        return ((ULONG64)hi << 32) | lo;
+    }
+    return g_thr_wob_ticket;
+}
+void tt_wob_ticket_set(ULONG64 v)
+{
+    if (tt_thread_has_teb()) {
+        volatile uint32_t *p = (volatile uint32_t *)(tt_teb() + TEB_WORK_ON_BEHALF_OFF);
+        p[0] = (uint32_t)(v & 0xFFFFFFFFu);
+        p[1] = (uint32_t)(v >> 32);
+    } else {
+        g_thr_wob_ticket = v;
+    }
+}
 static WINAPI NTSTATUS tt_RtlGetThreadWorkOnBehalfTicket(ULONG64 *ticket, ULONG *flags)
 {
     NTSTATUS pst = 0;
     if (!ticket) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(ticket, sizeof *ticket, &pst)) return pst;
     if (flags && !tt_probe_write_range(flags, sizeof *flags, &pst)) return pst;
-    *ticket = g_thr_wob_ticket;
+    *ticket = tt_wob_ticket_get();
     if (flags) *flags = 0;
     return ST_SUCCESS;
 }
@@ -2641,11 +2661,11 @@ static WINAPI NTSTATUS tt_RtlSetThreadWorkOnBehalfTicket(const ULONG64 *ticket)
     if (!ticket) return ST_INVALID_PARAMETER;
     ULONG64 v = 0;
     if (!tt_probe_read_val(ticket, &v, &pst)) return pst;
-    g_thr_wob_ticket = v;
+    tt_wob_ticket_set(v);
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlClearThreadWorkOnBehalfTicket(void)
-{ g_thr_wob_ticket = 0; return ST_SUCCESS; }
+{ tt_wob_ticket_set(0); return ST_SUCCESS; }
 
 static WINAPI NTSTATUS tt_RtlConnectToSm(const UNICODE_STRING *port_name, HANDLE port, ULONG img_type, HANDLE *out)
 { (void)port_name; (void)port; (void)img_type; if (out) *out = nullptr; return ST_NOT_SUPPORTED_P; }

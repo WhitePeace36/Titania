@@ -8455,6 +8455,7 @@ print("TEST_BODYCAM_EAC_1440 OK")
 '
 run "test_h23_s2_p0_1440 (Bug Hunt 23 Slice 2 P0 + UI/WSI: Vulkan debug AppCall/arena, Enum*Windows SEH + W11IMP-CU-5 focus_within, GDI+ surround TOCTOU, broadcast SEH/longjmp, EnumFontFamiliesEx SEH, uncapped BMP >32768 & RegisterUserApiHook >4096)" "TEST_H23_S2_P0_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h23_s2_p0_1440.exe
 run "test_h23_s2_p1_1440 (Bug Hunt 23 Slice 2 P1/P2: dinput/wic/wic_meta/dwrite_fontset/d2d1_geom/d2d1_target/d3dcompiler_link/d3d10/gdiplus_image SEH unwinds, WIC Converter bad dst probe, IMFDXGIBuffer::SetUnknown > 1024)" "TEST_H23_S2_P1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h23_s2_p1_1440.exe
+run "test_h23_s1_core_1440 (Bug Hunt 23 Slice 1 Core: LdrQueryProcessModuleInformation safe copy, WriteConsoleW embedded NUL, ALPC CL keying, IoRing ref retention, probe-before-handle, TEB WorkOnBehalfTicket, AddScopedPolicyIDAce/AddResourceAttributeAce parity, RtlSidHashLookup/AppX no caps)" "TEST_H23_S1_CORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h23_s1_core_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

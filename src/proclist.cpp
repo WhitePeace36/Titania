@@ -17,6 +17,7 @@
 #include "util/clock_sync.h"
 #include "util/exit_code.h"
 #include "util/fd_io.h"
+#include "util/open_eintr.h"
 #include "util/filetime.h"
 #include "util/host_clock.h"
 #include "util/proc_id.h"
@@ -295,7 +296,7 @@ static int page_file(DWORD pid, uint64_t start)
     if (!start) { static const uint64_t own = tt_proc_start(getpid()); pid = (DWORD)getpid(); start = own; }
     std::string d = proc_dir();
     if (d.empty() || !start) { errno = ENOENT; return -1; }
-    return open((d + "/" + entry_name(pid, tt_pidns_id(), start) + ".t").c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    return tt_open_eintr((d + "/" + entry_name(pid, tt_pidns_id(), start) + ".t").c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
 }
 /* a Windows thread of ours starts; is on its way out (no list shows it any more); has ended: its handles are signalled, here and in
  * other processes. No lock, no allocation: an ending thread may be a stopped one */
@@ -392,7 +393,7 @@ static void publish_page(const std::string &f)
 {
     std::string path = f + ".t";
     unlink(path.c_str());
-    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = tt_open_eintr(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     void *m = fd >= 0 && tt_fd_fill(fd, sizeof(tt_proc_page)) ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     if (m == MAP_FAILED) TT_TRACE("process list: %s: %s\n", path.c_str(), strerror(errno));
     if (fd >= 0) close(fd);
@@ -437,7 +438,7 @@ void tt_exit_by_job(const tt_exit_ref &exit)
 int tt_own_page_fd(void)
 {
     const std::string f = entry_file((DWORD)getpid());
-    return f.empty() ? -1 : open((f + ".t").c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);   /* (as map_page) */
+    return f.empty() ? -1 : tt_open_eintr((f + ".t").c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);   /* (as map_page) */
 }
 bool tt_page_by_job(int fd, uint32_t *code)
 {
@@ -526,7 +527,7 @@ static bool write_entry(const std::string &f, const char *suffix, const tt_proci
                        "\ntid=" + std::to_string(p.main_tid) + "\nwow64=" + std::to_string(p.wow64) + "\ncreated=" + std::to_string(p.create_time) + "\nimage=" + p.image + "\ncmd=" + p.cmd;
     std::string tmp = f + suffix;   /* only ever ours: the name is the process's identity, the suffix says who writes it */
     unlink(tmp.c_str());
-    int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = tt_open_eintr(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     bool ok = fd >= 0 && tt_fd_fill(fd, data.size());   /* (a write alone may take a huge page) */
     if (ok) {
         size_t off = 0;
@@ -649,7 +650,7 @@ static bool read_entry(DWORD pid, uint64_t start, tt_procinfo &out, int *err)
 {
     std::string d = proc_dir();
     if (d.empty()) return false;
-    int fd = open((d + "/" + entry_name(pid, tt_pidns_id(), start)).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = tt_open_eintr((d + "/" + entry_name(pid, tt_pidns_id(), start)).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) { if (err) *err = errno; return false; }
     struct stat st;
     std::string data;
@@ -1007,7 +1008,7 @@ static pid_t thread_group(DWORD tid)
 {
     char path[64], buf[512];
     snprintf(path, sizeof path, "/proc/%u/status", (unsigned)tid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     ssize_t n;
     do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);

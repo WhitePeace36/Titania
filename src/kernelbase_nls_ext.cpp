@@ -25,6 +25,7 @@
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/handle_rights.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -55,6 +56,10 @@ extern void tt_set_tz_override(const void *tzi_in);
 extern void tt_con_snapshot_alias_exes(std::vector<std::u16string> &out);
 extern bool tt_con_snapshot_aliases(const std::u16string &exe_lower,
                                     std::vector<std::pair<std::u16string, std::u16string>> &out);
+extern BOOL tt_file_read_obj(tt_object *raw, DWORD ha, void *buf, DWORD n, DWORD *nread, void *ov);
+extern BOOL tt_file_write_obj(tt_object *raw, DWORD ha, const void *buf, DWORD n, DWORD *written, void *ov);
+extern BOOL tt_file_flush_obj(tt_object *raw, DWORD acc);
+extern BOOL tt_ov_wait_file_obj(void *ovp, DWORD *n);
 
 bool tt_get_dtz_override(void *dtzi_out);
 void tt_set_dtz_override(const void *dtzi);
@@ -2823,6 +2828,26 @@ struct IoRingSqe {
     std::vector<uint64_t> segs;
 };
 
+struct IoRingFile {
+    tt_object *obj = nullptr;   /* handle-pinned via tt_object_handle_pin() so CloseHandle won't tear down pipes/files */
+    DWORD access = 0;
+    IoRingFile() = default;
+    IoRingFile(tt_object *o, DWORD a) : obj(o), access(a) {}
+    ~IoRingFile() { if (obj) tt_object_handle_unpin(obj); }
+    IoRingFile(IoRingFile &&o) noexcept : obj(o.obj), access(o.access) { o.obj = nullptr; o.access = 0; }
+    IoRingFile &operator=(IoRingFile &&o) noexcept {
+        if (this != &o) {
+            if (obj) tt_object_handle_unpin(obj);
+            obj = o.obj; access = o.access;
+            o.obj = nullptr; o.access = 0;
+        }
+        return *this;
+    }
+    IoRingFile(const IoRingFile &) = delete;
+    IoRingFile &operator=(const IoRingFile &) = delete;
+    explicit operator bool() const { return obj != nullptr; }
+};
+
 struct IoRingObj {
     std::atomic<uint32_t> refs{ 1 };
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2830,8 +2855,8 @@ struct IoRingObj {
     IORING_CREATE_FLAGS_W flags{};
     UINT32 sq_cap = 64;
     UINT32 cq_cap = 128;
-    HANDLE comp_event = nullptr;
-    std::vector<HANDLE> reg_files;
+    tt::Ref comp_event;
+    std::vector<IoRingFile> reg_files;
     std::vector<IORING_BUFFER_INFO_W> reg_bufs;
     std::deque<IoRingSqe> sq;
     std::deque<IORING_CQE_W> cq;
@@ -2870,12 +2895,16 @@ static IoRingRef ioring_get(HANDLE h)
     return o;
 }
 
-static HANDLE ioring_resolve_handle(const IoRingObj *o, const IORING_HANDLE_REF_W &ref)
+static bool ioring_resolve_reg_file(const IoRingObj *o, const IORING_HANDLE_REF_W &ref, IoRingFile &out)
 {
-    if (ref.Kind == 0 /* IORING_REF_RAW */) return ref.Handle.Handle;
-    if (ref.Kind == 1 /* IORING_REF_REGISTERED */ && ref.Handle.Index < o->reg_files.size())
-        return o->reg_files[ref.Handle.Index];
-    return nullptr;
+    if (ref.Kind == 1 /* IORING_REF_REGISTERED */ && ref.Handle.Index < o->reg_files.size()) {
+        const auto &rf = o->reg_files[ref.Handle.Index];
+        if (rf.obj && tt_object_handle_pin(rf.obj)) {
+            out = IoRingFile(rf.obj, rf.access);
+            return true;
+        }
+    }
+    return false;
 }
 
 static void *ioring_resolve_buf(const IoRingObj *o, const IORING_BUFFER_REF_W &ref, UINT32 need)
@@ -2949,13 +2978,18 @@ static WINAPI HRESULT_W705 tt_SetIoRingCompletionEvent(HANDLE h, HANDLE hEvent)
 {
     auto o = ioring_get(h);
     if (!o) return (HRESULT_W705)0x80070006;
+    tt::Ref ev_ref;
     if (hEvent) {
-        tt_object *ev_obj = tt_handle_get(hEvent, TT_OBJ_EVENT);
-        if (!ev_obj) return (HRESULT_W705)0x80070006; /* E_HANDLE */
-        tt_object_release(ev_obj);
+        DWORD ev_acc = 0;
+        ev_ref = tt_ref_rights(hEvent, TT_OBJ_EVENT, &ev_acc);
+        if (!ev_ref) return (HRESULT_W705)0x80070006; /* E_HANDLE */
+        if (ev_acc && !(ev_acc & 0x0002u /* EVENT_MODIFY_STATE */))
+            return (HRESULT_W705)0x80070005; /* E_ACCESSDENIED */
     }
+    tt::Ref old_ev;
     pthread_mutex_lock(&o->mu);
-    o->comp_event = hEvent;
+    old_ev = std::move(o->comp_event);
+    o->comp_event = std::move(ev_ref);
     pthread_mutex_unlock(&o->mu);
     return 0;
 }
@@ -3073,7 +3107,7 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
     if (!o) return (HRESULT_W705)0x80070006;
 
     std::deque<IoRingSqe> batch;
-    HANDLE ev = nullptr;
+    tt::Ref ev;
     size_t reserved = 0;
     pthread_mutex_lock(&o->mu);
     if (!o->sq.empty()) {
@@ -3095,14 +3129,17 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
         o->cq_reserved += take;
         reserved = take;
     }
-    ev = o->comp_event;
+    if (o->comp_event) {
+        tt_object *raw = o->comp_event.get();
+        __atomic_add_fetch(&raw->refs, 1, __ATOMIC_RELAXED);
+        ev = tt::Ref(raw);
+    }
     pthread_mutex_unlock(&o->mu);
 
-    static void *rf_s_, *wf_s_, *ff_s_, *se_s_, *gor_s_;
+    static void *rf_s_, *wf_s_, *ff_s_, *gor_s_;
     auto pRF = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_cached_builtin(&rf_s_, "kernel32", "ReadFile");
     auto pWF = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_cached_builtin(&wf_s_, "kernel32", "WriteFile");
     auto pFF = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&ff_s_, "kernel32", "FlushFileBuffers");
-    auto pSE = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&se_s_, "kernel32", "SetEvent");
     auto pGOR = (BOOL (WINAPI *)(HANDLE, void *, DWORD *, BOOL))tt_cached_builtin(&gor_s_, "kernel32", "GetOverlappedResult");
 
     UINT32 count = 0;
@@ -3113,9 +3150,28 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
         count++;
         IORING_CQE_W cqe{ s.user_data, 0, 0 };
         if (s.op == IoRingSqe::OP_REG_FILES) {
-            pthread_mutex_lock(&o->mu);
-            o->reg_files = std::move(s.reg_files);
-            pthread_mutex_unlock(&o->mu);
+            std::vector<IoRingFile> resolved;
+            resolved.reserve(s.reg_files.size());
+            bool bad_handle = false;
+            for (HANDLE fh : s.reg_files) {
+                if (!fh || fh == INVALID_HANDLE_VALUE) {
+                    resolved.push_back({});
+                    continue;
+                }
+                DWORD facc = 0;
+                tt::Ref fobj = tt_ref_rights(fh, TT_OBJ_FILE, &facc);
+                if (!fobj || !tt_object_handle_pin(fobj.get())) { bad_handle = true; break; }
+                resolved.emplace_back(fobj.get(), facc);
+            }
+            if (bad_handle) {
+                cqe.ResultCode = (HRESULT_W705)0x80070006; /* E_HANDLE */
+            } else {
+                std::vector<IoRingFile> old_files;
+                pthread_mutex_lock(&o->mu);
+                old_files = std::move(o->reg_files);
+                o->reg_files = std::move(resolved);
+                pthread_mutex_unlock(&o->mu);
+            }
         } else if (s.op == IoRingSqe::OP_REG_BUFS) {
             pthread_mutex_lock(&o->mu);
             o->reg_bufs = std::move(s.reg_bufs);
@@ -3123,29 +3179,39 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
         } else if (s.op == IoRingSqe::OP_CANCEL) {
             cqe.ResultCode = (HRESULT_W705)0x80070490; /* ERROR_NOT_FOUND */
         } else if (s.op == IoRingSqe::OP_FLUSH) {
-            pthread_mutex_lock(&o->mu);
-            HANDLE fh = ioring_resolve_handle(o.get(), s.file_ref);
-            pthread_mutex_unlock(&o->mu);
-            if (!fh || !pFF || !pFF(fh)) {
+            HANDLE fh = (s.file_ref.Kind == 0) ? s.file_ref.Handle.Handle : nullptr;
+            IoRingFile fpin;
+            if (s.file_ref.Kind == 1) {
+                pthread_mutex_lock(&o->mu);
+                ioring_resolve_reg_file(o.get(), s.file_ref, fpin);
+                pthread_mutex_unlock(&o->mu);
+            }
+            BOOL ok = fpin ? tt_file_flush_obj(fpin.obj, fpin.access) : (fh && pFF && pFF(fh));
+            if (!ok) {
                 DWORD e = tt_get_last_error();
                 cqe.ResultCode = (HRESULT_W705)(0x80070000u | (e ? e : ERROR_INVALID_HANDLE));
             }
         } else if (s.op == IoRingSqe::OP_READ || s.op == IoRingSqe::OP_WRITE) {
+            HANDLE fh = (s.file_ref.Kind == 0) ? s.file_ref.Handle.Handle : nullptr;
+            IoRingFile fpin;
             pthread_mutex_lock(&o->mu);
-            HANDLE fh = ioring_resolve_handle(o.get(), s.file_ref);
+            if (s.file_ref.Kind == 1) ioring_resolve_reg_file(o.get(), s.file_ref, fpin);
             void *buf = ioring_resolve_buf(o.get(), s.buf_ref, s.nbytes);
             pthread_mutex_unlock(&o->mu);
-            if (!fh || (!buf && s.nbytes)) {
+            if ((!fh && !fpin) || (!buf && s.nbytes)) {
                 cqe.ResultCode = (HRESULT_W705)0x80070057;
             } else {
                 struct { ULONG_PTR Internal; ULONG_PTR InternalHigh; DWORD Off; DWORD OffHigh; HANDLE hEv; } ov{};
                 ov.Off = (DWORD)(s.offset & 0xFFFFFFFFu);
                 ov.OffHigh = (DWORD)(s.offset >> 32);
                 DWORD xfer = 0;
-                BOOL ok = (s.op == IoRingSqe::OP_READ) ? (pRF && pRF(fh, buf, s.nbytes, &xfer, &ov))
-                                                       : (pWF && pWF(fh, buf, s.nbytes, &xfer, &ov));
-                if (!ok && tt_get_last_error() == 997 /* ERROR_IO_PENDING */ && pGOR)
-                    ok = pGOR(fh, &ov, &xfer, TRUE);
+                BOOL ok = fpin
+                    ? ((s.op == IoRingSqe::OP_READ) ? tt_file_read_obj(fpin.obj, fpin.access, buf, s.nbytes, &xfer, &ov)
+                                                    : tt_file_write_obj(fpin.obj, fpin.access, buf, s.nbytes, &xfer, &ov))
+                    : ((s.op == IoRingSqe::OP_READ) ? (pRF && pRF(fh, buf, s.nbytes, &xfer, &ov))
+                                                    : (pWF && pWF(fh, buf, s.nbytes, &xfer, &ov)));
+                if (!ok && tt_get_last_error() == 997 /* ERROR_IO_PENDING */)
+                    ok = fpin ? tt_ov_wait_file_obj(&ov, &xfer) : (pGOR && pGOR(fh, &ov, &xfer, TRUE));
                 if (ok) {
                     cqe.Information = xfer;
                 } else {
@@ -3155,10 +3221,14 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
             }
         } else {
             /* OP_READ_SCATTER / OP_WRITE_GATHER: page-sized segments */
-            pthread_mutex_lock(&o->mu);
-            HANDLE fh = ioring_resolve_handle(o.get(), s.file_ref);
-            pthread_mutex_unlock(&o->mu);
-            if (!fh) {
+            HANDLE fh = (s.file_ref.Kind == 0) ? s.file_ref.Handle.Handle : nullptr;
+            IoRingFile fpin;
+            if (s.file_ref.Kind == 1) {
+                pthread_mutex_lock(&o->mu);
+                ioring_resolve_reg_file(o.get(), s.file_ref, fpin);
+                pthread_mutex_unlock(&o->mu);
+            }
+            if (!fh && !fpin) {
                 cqe.ResultCode = (HRESULT_W705)0x80070006;
             } else {
                 UINT64 cur_off = s.offset;
@@ -3172,10 +3242,13 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
                     ov.Off = (DWORD)(cur_off & 0xFFFFFFFFu);
                     ov.OffHigh = (DWORD)(cur_off >> 32);
                     DWORD xfer = 0;
-                    BOOL ok = (s.op == IoRingSqe::OP_READ_SCATTER) ? (pRF && pRF(fh, segp, chunk, &xfer, &ov))
-                                                                   : (pWF && pWF(fh, segp, chunk, &xfer, &ov));
-                    if (!ok && tt_get_last_error() == 997 /* ERROR_IO_PENDING */ && pGOR)
-                        ok = pGOR(fh, &ov, &xfer, TRUE);
+                    BOOL ok = fpin
+                        ? ((s.op == IoRingSqe::OP_READ_SCATTER) ? tt_file_read_obj(fpin.obj, fpin.access, segp, chunk, &xfer, &ov)
+                                                                : tt_file_write_obj(fpin.obj, fpin.access, segp, chunk, &xfer, &ov))
+                        : ((s.op == IoRingSqe::OP_READ_SCATTER) ? (pRF && pRF(fh, segp, chunk, &xfer, &ov))
+                                                                : (pWF && pWF(fh, segp, chunk, &xfer, &ov)));
+                    if (!ok && tt_get_last_error() == 997 /* ERROR_IO_PENDING */)
+                        ok = fpin ? tt_ov_wait_file_obj(&ov, &xfer) : (pGOR && pGOR(fh, &ov, &xfer, TRUE));
                     if (!ok) {
                         DWORD e = tt_get_last_error();
                         cqe.ResultCode = (HRESULT_W705)(0x80070000u | (e ? e : ERR_GEN_FAILURE_W705));
@@ -3197,7 +3270,7 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
         if (o->cq.size() < o->cq_cap) o->cq.push_back(c);
     }
     pthread_mutex_unlock(&o->mu);
-    if (!done.empty() && ev && pSE) pSE(ev);
+    if (!done.empty() && ev) tt_event_set(ev.get());
     if (submitted) *submitted = count;
     return 0;
 }

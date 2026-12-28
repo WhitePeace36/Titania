@@ -582,7 +582,7 @@ bool acl_header(const ACL_ *acl, ACL_ &hdr, NTSTATUS *pst)
 {
     if (!tt_probe_read_range(acl, sizeof hdr, pst)) return false;
     tt_read_once(hdr, acl);
-    if (hdr.AclSize < sizeof hdr || hdr.AclRevision < 2 || hdr.AclRevision > 4) {
+    if (hdr.AclSize < sizeof hdr || (hdr.AclSize & 3u) != 0 || hdr.AclRevision < 2 || hdr.AclRevision > 4) {
         if (pst) *pst = (NTSTATUS)ST_INVALID_ACL_S;
         return false;
     }
@@ -941,7 +941,11 @@ static WINAPI const SID_ATTR_SEC_ *tt_RtlSidHashLookup(const SID_HASH_ *hash, co
     std::vector<BYTE> target;
     if (!sid_read_checked(sid, target, &pst)) return nullptr;
     ULONG_PTR hv = sid_hash_val(target);
-    for (ULONG i = 0; i < h.SidCount && i < 1024u; i++) {
+    for (ULONG i = 0; i < h.SidCount; i++) {
+        size_t off = 0;
+        if (!tt::checked_mul<size_t>(i, sizeof(SID_ATTR_SEC_), &off) ||
+            (uintptr_t)h.SidAttr > UINTPTR_MAX - off)
+            return nullptr;
         if (i < 32u && h.Hash[i] && h.Hash[i] != hv) continue;
         SID_ATTR_SEC_ sa{};
         if (!tt_probe_read_val(h.SidAttr + i, &sa, &pst)) return nullptr;
@@ -1250,6 +1254,7 @@ static WINAPI NTSTATUS_S tt_RtlAddScopedPolicyIDAce(ACL_ *acl, ULONG ace_rev, UL
     NTSTATUS pst = 0;
     if (!acl || !sid) return ST_INVALID_PARAMETER;
     if (ace_rev < 2 || ace_rev > 4) return (NTSTATUS_S)0xC0000059; /* STATUS_REVISION_MISMATCH */
+    if ((ace_flags & ~0x1Fu) != 0) return ST_INVALID_PARAMETER;
     ACL_ hdr{};
     if (!acl_header(acl, hdr, &pst)) return (NTSTATUS_S)pst;
     std::vector<BYTE> s;
@@ -1258,7 +1263,8 @@ static WINAPI NTSTATUS_S tt_RtlAddScopedPolicyIDAce(ACL_ *acl, ULONG ace_rev, UL
     if (mask != 0 || s.size() < 12u || s[0] != 1 || s[1] < 1 ||
         s[2] != 0 || s[3] != 0 || s[4] != 0 || s[5] != 0 || s[6] != 0 || s[7] != 17)
         return ST_INVALID_PARAMETER;
-    return append_typed_ace(acl, ace_rev, ace_flags, mask, s, 0x13 /* SYSTEM_SCOPED_POLICY_ID_ACE_TYPE */, nullptr, 0);
+    NTSTATUS_S st = append_typed_ace(acl, ace_rev, ace_flags, mask, s, 0x13 /* SYSTEM_SCOPED_POLICY_ID_ACE_TYPE */, nullptr, 0);
+    return st == ST_BUFFER_TOO_SMALL ? ST_ALLOTTED_SPACE_EXCEEDED : st;
 }
 
 static WINAPI void *tt_RtlFindAceByType(const ACL_ *acl, BYTE ace_type, ULONG *index)

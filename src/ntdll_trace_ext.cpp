@@ -1075,7 +1075,6 @@ struct AlpcCompletionListObj {
     LONG refs = 1;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     void *chan = nullptr;
-    HANDLE port = nullptr;
     void *buffer = nullptr;
     ULONG size = 0;
     ULONG data_off = 64;
@@ -1121,7 +1120,6 @@ struct AlpcClRef {
     bool operator==(const AlpcClRef &o) const { return p == o.p; }
 };
 pthread_mutex_t g_alpc_cl_mu = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<uintptr_t, AlpcClRef> g_alpc_cl_by_port;
 std::unordered_map<uintptr_t, AlpcClRef> g_alpc_cl_by_buf;
 std::unordered_map<uintptr_t, AlpcClRef> g_alpc_cl_by_chan;
 
@@ -1145,16 +1143,18 @@ bool alpc_cl_range_overlaps(const AlpcCompletionListObj *cl, ULONG off, ULONG le
 
 extern NTSTATUS tt_alpc_cl_register_port(HANDLE port, void *buf, ULONG size, ULONG concurrency, ULONG attr_flags);
 extern NTSTATUS tt_alpc_cl_unregister_port(HANDLE port);
+extern NTSTATUS tt_alpc_cl_rundown_port(HANDLE port);
+extern NTSTATUS tt_alpc_cl_adjust_concurrency_port(HANDLE port, ULONG count);
 
-NTSTATUS tt_alpc_cl_register_channel(void *chan, HANDLE port, void *buf, ULONG size,
+NTSTATUS tt_alpc_cl_register_channel(void *chan, void *buf, ULONG size,
                                      ULONG concurrency, ULONG attr_flags)
 {
     constexpr NTSTATUS ST_CONFLICTING_ADDR_ = (NTSTATUS)0xC0000018u;
+    if (!chan) return ST_INVALID_HANDLE_;
     if (!buf || size < 64u) return ST_INVALID_PARAMETER;
     {
         tt::ScopedLock l(g_alpc_cl_mu);
-        if ((port && g_alpc_cl_by_port.count((uintptr_t)port)) ||
-            (chan && g_alpc_cl_by_chan.count((uintptr_t)chan)) ||
+        if (g_alpc_cl_by_chan.count((uintptr_t)chan) ||
             g_alpc_cl_by_buf.count((uintptr_t)buf))
             return ST_CONFLICTING_ADDR_;
     }
@@ -1162,7 +1162,6 @@ NTSTATUS tt_alpc_cl_register_channel(void *chan, HANDLE port, void *buf, ULONG s
     if (!raw_cl) return ST_NO_MEMORY;
     AlpcClRef cl(raw_cl);
     cl->chan = chan;
-    cl->port = port;
     cl->buffer = buf;
     cl->size = size;
     cl->data_off = size >= 256u ? 128u : 64u;
@@ -1185,59 +1184,69 @@ NTSTATUS tt_alpc_cl_register_channel(void *chan, HANDLE port, void *buf, ULONG s
 
     {
         tt::ScopedLock l(g_alpc_cl_mu);
-        if ((port && g_alpc_cl_by_port.count((uintptr_t)port)) ||
-            (chan && g_alpc_cl_by_chan.count((uintptr_t)chan)) ||
+        if (g_alpc_cl_by_chan.count((uintptr_t)chan) ||
             g_alpc_cl_by_buf.count((uintptr_t)buf))
             return ST_CONFLICTING_ADDR_;
-        if (chan) g_alpc_cl_by_chan[(uintptr_t)chan] = cl;
-        if (port) g_alpc_cl_by_port[(uintptr_t)port] = cl;
+        g_alpc_cl_by_chan[(uintptr_t)chan] = cl;
         g_alpc_cl_by_buf[(uintptr_t)buf] = cl;
     }
     return ST_SUCCESS;
 }
 
-NTSTATUS tt_alpc_cl_unregister_channel(void *chan, HANDLE port)
+NTSTATUS tt_alpc_cl_unregister_channel(void *chan)
 {
+    if (!chan) return ST_INVALID_HANDLE_;
     AlpcClRef cl;
     {
         tt::ScopedLock l(g_alpc_cl_mu);
-        if (chan) {
-            auto cit = g_alpc_cl_by_chan.find((uintptr_t)chan);
-            if (cit != g_alpc_cl_by_chan.end()) {
-                cl = cit->second;
-                g_alpc_cl_by_chan.erase(cit);
-            }
-        }
-        if (port) {
-            auto pit = g_alpc_cl_by_port.find((uintptr_t)port);
-            if (pit != g_alpc_cl_by_port.end()) {
-                if (!cl) cl = pit->second;
-                g_alpc_cl_by_port.erase(pit);
-            }
+        auto cit = g_alpc_cl_by_chan.find((uintptr_t)chan);
+        if (cit != g_alpc_cl_by_chan.end()) {
+            cl = cit->second;
+            g_alpc_cl_by_chan.erase(cit);
         }
         if (cl) {
             auto bit = g_alpc_cl_by_buf.find((uintptr_t)cl->buffer);
             if (bit != g_alpc_cl_by_buf.end() && bit->second == cl)
                 g_alpc_cl_by_buf.erase(bit);
-            if (cl->port && cl->port != port) {
-                auto pit = g_alpc_cl_by_port.find((uintptr_t)cl->port);
-                if (pit != g_alpc_cl_by_port.end() && pit->second == cl)
-                    g_alpc_cl_by_port.erase(pit);
-            }
-            if (cl->chan && cl->chan != chan) {
-                auto cit = g_alpc_cl_by_chan.find((uintptr_t)cl->chan);
-                if (cit != g_alpc_cl_by_chan.end() && cit->second == cl)
-                    g_alpc_cl_by_chan.erase(cit);
-            }
         }
     }
     return cl ? ST_SUCCESS : ST_NOT_FOUND_;
 }
 
+NTSTATUS tt_alpc_cl_rundown_channel(void *chan)
+{
+    if (!chan) return ST_INVALID_HANDLE_;
+    AlpcClRef cl;
+    {
+        tt::ScopedLock l(g_alpc_cl_mu);
+        auto it = g_alpc_cl_by_chan.find((uintptr_t)chan);
+        if (it != g_alpc_cl_by_chan.end()) cl = it->second;
+    }
+    if (!cl) return ST_NOT_FOUND_;
+    tt::ScopedLock lk(cl->mu);
+    cl->rundown = true;
+    return ST_SUCCESS;
+}
+
+NTSTATUS tt_alpc_cl_adjust_concurrency_channel(void *chan, ULONG count)
+{
+    if (!chan) return ST_INVALID_HANDLE_;
+    AlpcClRef cl;
+    {
+        tt::ScopedLock l(g_alpc_cl_mu);
+        auto it = g_alpc_cl_by_chan.find((uintptr_t)chan);
+        if (it != g_alpc_cl_by_chan.end()) cl = it->second;
+    }
+    if (!cl) return ST_NOT_FOUND_;
+    tt::ScopedLock lk(cl->mu);
+    cl->concurrency = count;
+    return ST_SUCCESS;
+}
+
 void tt_alpc_cl_detach_channel(void *chan)
 {
     if (!chan) return;
-    tt_alpc_cl_unregister_channel(chan, nullptr);
+    tt_alpc_cl_unregister_channel(chan);
 }
 
 bool tt_alpc_cl_enqueue(void *chan, const void *hdr, size_t hdr_sz, const BYTE *payload, size_t payload_sz, ULONG msg_id)
@@ -1313,31 +1322,13 @@ static WINAPI NTSTATUS tt_AlpcUnregisterCompletionList(HANDLE port)
 static WINAPI NTSTATUS tt_AlpcRundownCompletionList(HANDLE port)
 {
     if (!port) return ST_INVALID_HANDLE_;
-    AlpcClRef cl;
-    pthread_mutex_lock(&g_alpc_cl_mu);
-    auto it = g_alpc_cl_by_port.find((uintptr_t)port);
-    if (it != g_alpc_cl_by_port.end()) cl = it->second;
-    pthread_mutex_unlock(&g_alpc_cl_mu);
-    if (!cl) return ST_NOT_FOUND_;
-    pthread_mutex_lock(&cl->mu);
-    cl->rundown = true;
-    pthread_mutex_unlock(&cl->mu);
-    return ST_SUCCESS;
+    return tt_alpc_cl_rundown_port(port);
 }
 
 static WINAPI NTSTATUS tt_AlpcAdjustCompletionListConcurrencyCount(HANDLE port, ULONG count)
 {
     if (!port) return ST_INVALID_HANDLE_;
-    AlpcClRef cl;
-    pthread_mutex_lock(&g_alpc_cl_mu);
-    auto it = g_alpc_cl_by_port.find((uintptr_t)port);
-    if (it != g_alpc_cl_by_port.end()) cl = it->second;
-    pthread_mutex_unlock(&g_alpc_cl_mu);
-    if (!cl) return ST_NOT_FOUND_;
-    pthread_mutex_lock(&cl->mu);
-    cl->concurrency = count;
-    pthread_mutex_unlock(&cl->mu);
-    return ST_SUCCESS;
+    return tt_alpc_cl_adjust_concurrency_port(port, count);
 }
 
 static WINAPI NTSTATUS tt_AlpcRegisterCompletionListWorkerThread(void *cl_buf)
@@ -1493,9 +1484,10 @@ ULONG g_tp_default_max_threads = 500;
 SIZE_T g_tp_default_stack_reserve = 0;
 SIZE_T g_tp_default_stack_commit = 0;
 void *g_tp_dbg_log_routine = nullptr;
-thread_local ULONG64 g_tp_wob_ticket = 0;
 
 } // namespace
+
+extern void tt_wob_ticket_set(ULONG64 v);
 
 static WINAPI NTSTATUS tt_TpAllocAlpcCompletionEx(void **out, HANDLE port, void *cb, void *ctx, void *env)
 {
@@ -1662,13 +1654,13 @@ static WINAPI NTSTATUS tt_TpWorkOnBehalfSetTicket(void *inst, const ULONG64 *tic
     if (!ticket) return ST_INVALID_PARAMETER;
     ULONG64 v = 0;
     if (!tt_probe_read_val(ticket, &v, &pst)) return pst;
-    g_tp_wob_ticket = v;
+    tt_wob_ticket_set(v);
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_TpWorkOnBehalfClearTicket(void *inst)
 {
     (void)inst;
-    g_tp_wob_ticket = 0;
+    tt_wob_ticket_set(0);
     return ST_SUCCESS;
 }
 

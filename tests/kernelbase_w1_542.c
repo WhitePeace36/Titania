@@ -356,18 +356,21 @@ static void test_ace_tokencap_elam(const WCHAR *self_wpath, const WCHAR *nonpe_w
     /* Capability SID (S-1-15-3-1) */
     BYTE cap_sid[16] = { 1, 2, 0, 0, 0, 0, 0, 15, 3, 0, 0, 0, 1, 0, 0, 0 };
 
+    /* Scoped Policy ID SID (S-1-17-1) */
+    BYTE scoped_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 17, 1, 0, 0, 0 };
+
     /* AddScopedPolicyIDAce */
     BYTE acl_buf[512];
     PACL acl = (PACL)acl_buf;
     CHECK(InitializeAcl(acl, sizeof(acl_buf), ACL_REVISION), "InitializeAcl");
-    CHECK(pScoped(acl, ACL_REVISION, 0, 0, wd_sid), "AddScopedPolicyIDAce ok");
+    CHECK(pScoped(acl, ACL_REVISION, 0, 0, scoped_sid), "AddScopedPolicyIDAce ok");
     ACE_HEADER *ace = NULL;
     CHECK(GetAce(acl, 0, (void **)&ace) && ace != NULL && ace->AceType == 0x13 && ace->AceSize == 20, "ScopedPolicyID ACE header");
-    CHECK(!pScoped(acl, 99, 0, 0, wd_sid) && GetLastError() == ERROR_INVALID_PARAMETER, "ScopedPolicyID bad rev");
-    CHECK(!pScoped(acl, ACL_REVISION, 0x80, 0, wd_sid) && GetLastError() == ERROR_INVALID_PARAMETER, "ScopedPolicyID bad flags");
+    CHECK(!pScoped(acl, 99, 0, 0, scoped_sid) && GetLastError() == 1306 /* ERROR_REVISION_MISMATCH */, "ScopedPolicyID bad rev");
+    CHECK(!pScoped(acl, ACL_REVISION, 0x80, 0, scoped_sid) && GetLastError() == ERROR_INVALID_PARAMETER, "ScopedPolicyID bad flags");
     BYTE tiny_acl[16];
     CHECK(InitializeAcl((PACL)tiny_acl, sizeof(tiny_acl), ACL_REVISION), "tiny acl");
-    CHECK(!pScoped((PACL)tiny_acl, ACL_REVISION, 0, 0, wd_sid) && GetLastError() == 1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */, "ScopedPolicyID tiny");
+    CHECK(!pScoped((PACL)tiny_acl, ACL_REVISION, 0, 0, scoped_sid) && GetLastError() == 1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */, "ScopedPolicyID tiny");
 
     /* AddResourceAttributeAce (STRING + UINT64 + size-query) */
     WCHAR cname[] = L"AppAttr";
@@ -406,7 +409,7 @@ static void test_ace_tokencap_elam(const WCHAR *self_wpath, const WCHAR *nonpe_w
     memset(unaligned_acl, 0, sizeof(unaligned_acl));
     unaligned_acl[0] = ACL_REVISION;
     *(WORD *)(unaligned_acl + 2) = 22; /* not 4-byte aligned */
-    CHECK(!pScoped((PACL)unaligned_acl, ACL_REVISION, 0, 0, wd_sid) && GetLastError() == 1336 /* ERROR_INVALID_ACL */,
+    CHECK(!pScoped((PACL)unaligned_acl, ACL_REVISION, 0, 0, scoped_sid) && GetLastError() == 1336 /* ERROR_INVALID_ACL */,
           "M2 unaligned AclSize rejected");
 
     DWORD rlen2 = 0;

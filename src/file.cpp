@@ -2181,17 +2181,10 @@ static void file_ov_submit(tt_object *o, void *ov)
 /* key: NtReadFile's Key (0 for ReadFile): the transfer may enter exclusive locks its handle took with that key */
 bool tt_console_is_input_fd(int fd);                                  /* console_input.cpp */
 ssize_t tt_console_read_bytes(tt_object *o, void *buf, DWORD n, bool file);
-static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov, ULONG key)
+static BOOL file_read_obj(HANDLE h, tt::Ref o, DWORD ha, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov, ULONG key)
 {
-    DWORD ha = 0;
-    tt::Ref o = tt_ref_rights(h, TT_OBJ_FILE, &ha); int fd = o ? o->u.file.fd : -1;
-    if (!o) {   /* the input buffer of a console without a terminal (console_input.cpp) */
-        extern bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok);
-        BOOL ok; if (tt_console_input_read(h, buf, n, nread, &ok)) return ok;
-        tt_ov_submit(ov);
-        file_handle(h);   /* the error */
-        return FALSE;
-    }
+    int fd = o ? o->u.file.fd : -1;
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     /* bad or partially unwritable buffer: ERROR_NOACCESS before touching the file (Win11 probes full range) */
     if (__builtin_expect(o && n && (!buf || !tt_mem_writable(buf, n)), 0)) { file_ov_submit(o.get(), ov); if (nread) *nread = 0; set_file_win_err(998 /* ERROR_NOACCESS */); return FALSE; }
     if (o && o->u.file.hid) return tt_hid_read(o.get(), buf, n, nread, ov);
@@ -2360,6 +2353,26 @@ static __attribute__((noinline)) WINAPI BOOL rw_file_via_nt(void *fn, HANDLE h, 
     if (got) *got = (DWORD)sc->io.Information;
     return TRUE;
 }
+static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov, ULONG key)
+{
+    DWORD ha = 0;
+    tt::Ref o = tt_ref_rights(h, TT_OBJ_FILE, &ha);
+    if (!o) {   /* the input buffer of a console without a terminal (console_input.cpp) */
+        extern bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok);
+        BOOL ok; if (tt_console_input_read(h, buf, n, nread, &ok)) return ok;
+        tt_ov_submit(ov);
+        file_handle(h);   /* the error */
+        return FALSE;
+    }
+    return file_read_obj(h, std::move(o), ha, buf, n, nread, ov, key);
+}
+BOOL tt_file_read_obj(tt_object *raw, DWORD ha, void *buf, DWORD n, DWORD *nread, void *ov)
+{
+    if (nread) *nread = 0;
+    if (!raw || raw->type != TT_OBJ_FILE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    __atomic_add_fetch(&raw->refs, 1, __ATOMIC_RELAXED);
+    return file_read_obj(NULL, tt::Ref(raw), ha, buf, n, nread, (OVERLAPPED *)ov, 0);
+}
 static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov)
 {
     if (nread) *nread = 0;   /* also when it fails, as on Windows */
@@ -2432,17 +2445,10 @@ static int64_t write_at_end(int fd, const void *buf, size_t n, bool move_pos)
     if (use_pwrite && move_pos) lseek(fd, at + total, SEEK_SET);
     return total;
 }
-static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov, ULONG key)
+static BOOL file_write_obj(HANDLE h, tt::Ref o, DWORD ha, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov, ULONG key)
 {
-    DWORD ha = 0;
-    tt::Ref o = tt_ref_rights(h, TT_OBJ_FILE, &ha); int fd = o ? o->u.file.fd : -1;
-    if (!o) {   /* an off-screen console screen buffer (console_output.cpp) */
-        extern bool tt_console_buffer_write(HANDLE h, const void *buf, DWORD n, DWORD *written, BOOL *ok);
-        BOOL ok; if (tt_console_buffer_write(h, buf, n, written, &ok)) return ok;
-        tt_ov_submit(ov);
-        file_handle(h);   /* the error */
-        return FALSE;
-    }
+    int fd = o ? o->u.file.fd : -1;
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (o->u.file.hid) return tt_hid_write(o.get(), buf, n, written, ov);
     /* bad or partially unreadable buffer: ERROR_INVALID_USER_BUFFER at once (as NtWriteFile's STATUS_INVALID_USER_BUFFER); a named
      * pipe ERROR_NOACCESS (sweep411 q1440.sync.WriteFile.output_buffer_unreadable, q1440.over.*) */
@@ -2543,6 +2549,26 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     if (ov) tt_overlapped_complete(o.get(), ov, 0, (DWORD)r, !pend);
     if (pend) { if (written) *written = 0; tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
     return TRUE;
+}
+static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov, ULONG key)
+{
+    DWORD ha = 0;
+    tt::Ref o = tt_ref_rights(h, TT_OBJ_FILE, &ha);
+    if (!o) {   /* an off-screen console screen buffer (console_output.cpp) */
+        extern bool tt_console_buffer_write(HANDLE h, const void *buf, DWORD n, DWORD *written, BOOL *ok);
+        BOOL ok; if (tt_console_buffer_write(h, buf, n, written, &ok)) return ok;
+        tt_ov_submit(ov);
+        file_handle(h);   /* the error */
+        return FALSE;
+    }
+    return file_write_obj(h, std::move(o), ha, buf, n, written, ov, key);
+}
+BOOL tt_file_write_obj(tt_object *raw, DWORD ha, const void *buf, DWORD n, DWORD *written, void *ov)
+{
+    if (written) *written = 0;
+    if (!raw || raw->type != TT_OBJ_FILE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    __atomic_add_fetch(&raw->refs, 1, __ATOMIC_RELAXED);
+    return file_write_obj(NULL, tt::Ref(raw), ha, buf, n, written, (OVERLAPPED *)ov, 0);
 }
 static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov)
 {
@@ -3551,24 +3577,16 @@ static __attribute__((noinline)) WINAPI BOOL flush_via_nt(void *fn, HANDLE h)
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
+BOOL tt_file_flush_obj(tt_object *raw, DWORD acc)
 {
-    static void *s_ntfb;
-    if (void *fn = tt_ntdll_hooked(&s_ntfb, "NtFlushBuffersFile")) {
-        if (!is_console_handle_for_nt_fwd(h)) return flush_via_nt(fn, h);
-    }
-    extern int tt_console_kind(HANDLE h);
-    int ck = tt_console_kind(h);
-    if (ck == 'i') { extern BOOL tt_console_flush_input(HANDLE h); return tt_console_flush_input(h); }
-    if (ck == 'o') { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    DWORD acc = 0;
-    tt::Ref o = file_handle(h, &acc); int fd = o ? o->u.file.fd : -1;
+    if (!raw || raw->type != TT_OBJ_FILE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    int fd = raw->u.file.fd;
     extern BOOL tt_pipe_flush(tt_object *o);
-    if (o && o->u.file.pipe) return tt_pipe_flush(o.get());   /* waits until the other end has read everything */
+    if (raw->u.file.pipe) return tt_pipe_flush(raw);
     extern BOOL tt_comm_flush(tt_object *o);
-    if (o && o->u.file.comm) return tt_comm_flush(o.get());
-    if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
-    if (fd > 2 || regular_fd(fd)) {   /* (bug: a file as the standard input was flushed) */
+    if (raw->u.file.comm) return tt_comm_flush(raw);
+    if (fd < 0) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+    if (fd > 2 || regular_fd(fd)) {
         if (acc && !(acc & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) {
             tt_set_last_error(ERROR_ACCESS_DENIED);
             return FALSE;
@@ -3581,10 +3599,23 @@ static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
             }
         }
     }
-    /* bug: TRUE for data that is not on the disk (delayed allocation, a quota and a network share refuse it only now), also of
-     * a redirected standard handle */
     if (int e = tt_fd_sync(fd, true)) { tt_set_last_error(tt_errno_to_win(e)); return FALSE; }
     return TRUE;
+}
+static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
+{
+    static void *s_ntfb;
+    if (void *fn = tt_ntdll_hooked(&s_ntfb, "NtFlushBuffersFile")) {
+        if (!is_console_handle_for_nt_fwd(h)) return flush_via_nt(fn, h);
+    }
+    extern int tt_console_kind(HANDLE h);
+    int ck = tt_console_kind(h);
+    if (ck == 'i') { extern BOOL tt_console_flush_input(HANDLE h); return tt_console_flush_input(h); }
+    if (ck == 'o') { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    DWORD acc = 0;
+    tt::Ref o = file_handle(h, &acc);
+    if (!o) return FALSE;
+    return tt_file_flush_obj(o.get(), acc);
 }
 static __attribute__((noinline)) WINAPI BOOL set_eof_via_nt(HANDLE h)
 {

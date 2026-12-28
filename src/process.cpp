@@ -18,6 +18,7 @@
 #include "util/tls_pointer.h"
 #include "util/known_wait.h"
 #include "util/fd_io.h"
+#include "util/open_eintr.h"
 #include "util/host_stat.h"
 #include "util/home_dir.h"
 #include "util/utf16.h"
@@ -123,7 +124,7 @@ int tt_process::tt_log_fd(void)
     int fd = __atomic_load_n(&log_fd_cached, __ATOMIC_ACQUIRE);
     if (fd == -2) {
         const char *p = getenv("TITANIA_LOG");
-        int opened = p && *p ? open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1;
+        int opened = p && *p ? tt_open_eintr(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1;
         int expected = -2;
         if (!__atomic_compare_exchange_n(&log_fd_cached, &expected, opened, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             if (opened >= 0) close(opened);
@@ -3779,7 +3780,7 @@ static void *win_main_thread_early(void *p)
 static bool same_bytes(int fd, const struct stat &st, const struct stat &me)
 {
     if (!S_ISREG(st.st_mode) || st.st_size != me.st_size) return false;
-    int sf = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    int sf = tt_open_eintr("/proc/self/exe", O_RDONLY | O_CLOEXEC);
     if (sf < 0) return false;
     static char a[1 << 16], b[1 << 16];   /* (once, before any other thread) */
     bool same = true;
@@ -3823,7 +3824,7 @@ static void eos_bootstrapper_as_preloader(char **argv)
     std::string pre = dir + (TT_64 ? "/wine64-preloader" : "/wine-preloader");
     std::string ldr = dir + (TT_64 ? "/wine64" : "/wine");
     struct stat me, st;
-    int fd = open(pre.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(pre.c_str(), O_RDONLY | O_CLOEXEC);
     if (stat("/proc/self/exe", &me) || fd < 0 || fstat(fd, &st)) {
         fprintf(stderr, "titania: anticheat: %s is missing or not this runtime: Easy Anti-Cheat (EOS) cannot start the game "
                         "(make, make install and the Steam tool install it beside %s)\n", pre.c_str(), self);
@@ -3833,7 +3834,7 @@ static void eos_bootstrapper_as_preloader(char **argv)
     extern char **environ;
     if (is_titania_preloader(fd, st)) {
         struct stat lst;
-        int lfd = open(ldr.c_str(), O_RDONLY | O_CLOEXEC);
+        int lfd = tt_open_eintr(ldr.c_str(), O_RDONLY | O_CLOEXEC);
         bool ldr_ok = lfd >= 0 && !fstat(lfd, &lst) &&
                       ((lst.st_dev == me.st_dev && lst.st_ino == me.st_ino) || same_bytes(lfd, lst, me));
         if (lfd >= 0) close(lfd);
@@ -4115,7 +4116,7 @@ int main(int argc, char **argv, char **envp)
         if (rl.rlim_cur != most) { rl.rlim_cur = most; setrlimit(RLIMIT_NOFILE, &rl); }
         /* the kernel's table grows to 4096 (33 KB) now, before the first thread. Bug: with threads whoever opens a file that does not
          * fit waits for all processors, 3 to 11 ms at each doubling: a stutter while a game opened its files */
-        if (const int any = open("/", O_PATH | O_CLOEXEC); any >= 0) {
+        if (const int any = tt_open_eintr("/", O_PATH | O_CLOEXEC); any >= 0) {
             const int high = fcntl(any, F_DUPFD_CLOEXEC, (int)std::min<rlim_t>(rl.rlim_cur, 4096) - 1);
             if (high >= 0) close(high);
             close(any);

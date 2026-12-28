@@ -805,7 +805,7 @@ void start_workers(tp_pool *p, int n, bool plain = false)
          * region comes here. On Windows the kernel starts these threads, no hook sees them) */
         DWORD err;
         HANDLE h = tt_thread_create_ex(commit, reserve, 0, entry ? entry : worker_main, p, reserve ? 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0, nullptr, &err);
-        if (h) tt_handle_close(h);
+        if (h) { if (tt::Ref ho = tt::handle(h, TT_OBJ_THREAD)) tt_handle_close_if(h, ho.get()); }
         else {
             int left = n - i;
             tp_test_hold(50);
@@ -1614,7 +1614,7 @@ void waiter_start(waiter *t)
     start_fn entry = (start_fn)tt_ntdll_tpp_waiter_thread();
     DWORD err;
     HANDLE th = tt_thread_create_internal(0, entry ? entry : waiter_main, t, 0, nullptr, &err);   /* (as start_workers) */
-    if (th) { tt_handle_close(th); return; }
+    if (th) { if (tt::Ref ho = tt::handle(th, TT_OBJ_THREAD)) tt_handle_close_if(th, ho.get()); return; }
     tt::ScopedLock l(wq_lock);
     t->started = false;
 }
