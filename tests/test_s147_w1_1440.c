@@ -329,9 +329,9 @@ static void test_monikers(void)
     IBindCtx *bc = NULL;
     CHECK(CreateBindCtx(0, &bc) == S_OK && bc, "4: CreateBindCtx");
     if (bc) {
-        /* Exact S147-RP-16 case + edge cases */
+        /* Exact S147-RP-16 case + Win11 26100 edge cases (anti==0 vs anti>0 -> MK_S_HIM) */
         check_rel_path(bc, L"..\\a\\b.txt", L"..\\..\\c\\d.txt", S_OK, L"..\\..\\c\\d.txt");
-        check_rel_path(bc, L"a\\b", L"..\\c", S_OK, L"..\\..\\c");
+        check_rel_path(bc, L"a\\b", L"..\\c", MK_S_HIM, L"..\\c");
         check_rel_path(bc, L"..\\x", L"..\\..\\y\\z", S_OK, L"..\\y\\z");
         check_rel_path(bc, L"..\\", L"..\\..\\c", S_OK, L"..\\c");
         check_rel_path(bc, L"..\\a\\", L"..\\..\\c", S_OK, L"..\\..\\c");

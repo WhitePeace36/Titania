@@ -807,18 +807,31 @@ static void test_mlang(void)
     CHECK(CoCreateInstance(&kCLSID_CMLangString, NULL, CLSCTX_INPROC_SERVER, &kIID_IMLangStringWStr, (void **)&s1) == S_OK && s1);
     CHECK(CoCreateInstance(&kCLSID_CMLangString, NULL, CLSCTX_INPROC_SERVER, &kIID_IMLangStringWStr, (void **)&s2) == S_OK && s2);
     if (s1 && s2) {
-        LONG act = 0, len = 0;
-        CHECK(s1->lpVtbl->SetWStr(s1, 0, 0, L"Hello world from MLang", 22, &act, &len) == S_OK && act == 22 && len == 22);
-        CHECK(s1->lpVtbl->GetLength(s1, &len) == S_OK && len == 22);
-        CHECK(s1->lpVtbl->SetLocale(s1, 0, 22, 0x0409) == S_OK);
-        DWORD loc = 0;
-        CHECK(s1->lpVtbl->GetLocale(s1, 0, 22, &loc, NULL, NULL) == S_OK && loc == 0x0409);
+        LONG act = -1, len = -1;
+        /* Win11 26100 mlang.dll (S146-RP-06 + p8s4/mlang_ops): CMLangString returns E_NOTIMPL on SetWStr/SetMLStr/GetMLStr */
+        CHECK(s1->lpVtbl->SetWStr(s1, 0, 0, L"Hello world from MLang", 22, &act, &len) == E_NOTIMPL && act == 0 && len == 0);
+        CHECK(s1->lpVtbl->GetLength(s1, &len) == S_OK && len == 0);
+        CHECK(s2->lpVtbl->SetMLStr(s2, 0, 0, (IUnknown *)s1, 6, 5) == E_NOTIMPL);
+        IUnknown *sub_u = (IUnknown *)(uintptr_t)1; LONG dpos = -1, dlen = -1;
+        CHECK(s1->lpVtbl->GetMLStr(s1, 6, 5, NULL, CLSCTX_INPROC_SERVER, &kIID_IMLangStringWStr, &sub_u, &dpos, &dlen) == E_NOTIMPL);
+        CHECK(sub_u == NULL && dpos == -1 && dlen == -1);
 
         /* LockWStr / UnlockWStr (incl. R1 #8 MLSTR_WRITE on empty string with cchRequest > 0) */
-        WCHAR *lp = NULL; LONG lch = 0, llen = -1;
-        CHECK(s1->lpVtbl->LockWStr(s1, 0, 5, 1 /* MLSTR_READ */, 0, &lp, &lch, &llen) == S_OK && lp && lch == 5 && llen == 5);
-        CHECK(wcsncmp(lp, L"Hello", 5) == 0);
-        CHECK(s1->lpVtbl->UnlockWStr(s1, lp, lch, NULL, NULL) == S_OK);
+        {
+            WCHAR *wp = NULL; LONG wcap = 0, wlen = -1;
+            CHECK(s1->lpVtbl->LockWStr(s1, 0, 0, 2 /* MLSTR_WRITE */, 22, &wp, &wcap, &wlen) == S_OK);
+            CHECK(wp != NULL && wcap == 22 && wlen == 0);
+            if (wp) memcpy(wp, L"Hello world from MLang", 22 * sizeof(WCHAR));
+            CHECK(s1->lpVtbl->UnlockWStr(s1, wp, 22, NULL, NULL) == S_OK);
+            CHECK(s1->lpVtbl->GetLength(s1, &len) == S_OK && len == 22);
+            CHECK(s1->lpVtbl->SetLocale(s1, 0, 22, 0x0409) == S_OK);
+            DWORD loc = 0;
+            CHECK(s1->lpVtbl->GetLocale(s1, 0, 22, &loc, NULL, NULL) == S_OK && loc == 0x0409);
+            WCHAR *lp = NULL; LONG lch = 0, llen = -1;
+            CHECK(s1->lpVtbl->LockWStr(s1, 0, 5, 1 /* MLSTR_READ */, 0, &lp, &lch, &llen) == S_OK && lp && lch == 5 && llen == 5);
+            CHECK(wcsncmp(lp, L"Hello", 5) == 0);
+            CHECK(s1->lpVtbl->UnlockWStr(s1, lp, lch, NULL, NULL) == S_OK);
+        }
         {
             IMLStrW_t *se = NULL;
             CHECK(CoCreateInstance(&kCLSID_CMLangString, NULL, CLSCTX_INPROC_SERVER, &kIID_IMLangStringWStr, (void **)&se) == S_OK && se);
@@ -832,25 +845,6 @@ static void test_mlang(void)
                 CHECK(se->lpVtbl->GetWStr(se, 0, -1, wb, 16, &wg, NULL) == S_OK && wg == 3 && wcsncmp(wb, L"abc", 3) == 0);
                 se->lpVtbl->Release(se);
             }
-        }
-
-        /* SetMLStr slice & self-copy */
-        CHECK(s2->lpVtbl->SetMLStr(s2, 0, 0, (IUnknown *)s1, 6, 5) == S_OK);
-        WCHAR wbuf[32] = { 0 }; LONG got = 0;
-        CHECK(s2->lpVtbl->GetWStr(s2, 0, -1, wbuf, 32, &got, NULL) == S_OK && got == 5 && wcsncmp(wbuf, L"world", 5) == 0);
-        CHECK(s2->lpVtbl->SetMLStr(s2, 5, 0, (IUnknown *)s2, 0, 5) == S_OK);
-        memset(wbuf, 0, sizeof wbuf);
-        CHECK(s2->lpVtbl->GetWStr(s2, 0, -1, wbuf, 32, &got, NULL) == S_OK && got == 10 && wcsncmp(wbuf, L"worldworld", 10) == 0);
-
-        /* GetMLStr */
-        IUnknown *sub_u = NULL; LONG dpos = -1, dlen = -1;
-        CHECK(s1->lpVtbl->GetMLStr(s1, 6, 5, NULL, CLSCTX_INPROC_SERVER, &kIID_IMLangStringWStr, &sub_u, &dpos, &dlen) == S_OK);
-        CHECK(sub_u != NULL && dpos == 0 && dlen == 5);
-        if (sub_u) {
-            IMLStrW_t *sub = (IMLStrW_t *)sub_u;
-            memset(wbuf, 0, sizeof wbuf);
-            CHECK(sub->lpVtbl->GetWStr(sub, 0, -1, wbuf, 32, &got, NULL) == S_OK && got == 5 && wcsncmp(wbuf, L"world", 5) == 0);
-            sub->lpVtbl->Release(sub);
         }
 
         /* BreakLineML */

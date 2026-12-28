@@ -1473,20 +1473,18 @@ public:
             size_t blk_start = out.size();
             append_u32(out, 0);                 /* cbStorageSize placeholder */
             append_u32(out, 0x53505331u);       /* '1SPS' */
-            append_bytes(out, &fmt, 16);
+            out.insert(out.end(), (const BYTE *)&fmt, (const BYTE *)&fmt + 16);
             for (const auto &e : items_) {
                 if (!(e.key.fmtid == fmt)) continue;
                 std::vector<BYTE> vbuf;
                 PROPVARIANT empty_pv = {};
                 if (!encode_pv(vbuf, e.val ? e.val->val : empty_pv)) continue;
                 DWORD rec_sz = (DWORD)(4 + 4 + 1 + vbuf.size());
-                /* align record size to 4 bytes */
-                size_t pad = (4 - (rec_sz & 3u)) & 3u;
-                append_u32(out, (DWORD)(rec_sz + pad));
+                /* [MS-PROPSTORE] 2.3.2: Serialized Property Value records are not 4-byte padded. */
+                append_u32(out, rec_sz);
                 append_u32(out, e.key.pid);
                 out.push_back(0);               /* reserved byte */
                 out.insert(out.end(), vbuf.begin(), vbuf.end());
-                for (size_t i = 0; i < pad; i++) out.push_back(0);
             }
             append_u32(out, 0);                 /* value list terminator */
             DWORD blk_sz = (DWORD)(out.size() - blk_start);
@@ -1496,20 +1494,19 @@ public:
             size_t blk_start = out.size();
             append_u32(out, 0);
             append_u32(out, 0x53505331u);
-            append_bytes(out, &FMTID_NamedProperties_, 16);
+            out.insert(out.end(), (const BYTE *)&FMTID_NamedProperties_, (const BYTE *)&FMTID_NamedProperties_ + 16);
             for (const auto &n : named_) {
                 std::vector<BYTE> vbuf;
                 PROPVARIANT empty_pv = {};
                 if (!encode_pv(vbuf, n.val ? n.val->val : empty_pv)) continue;
                 DWORD cb_name = (DWORD)((n.name.size() + 1) * 2);
                 DWORD rec_sz = (DWORD)(4 + 4 + 1 + cb_name + vbuf.size());
-                size_t pad = (4 - (rec_sz & 3u)) & 3u;
-                append_u32(out, (DWORD)(rec_sz + pad));
+                /* [MS-PROPSTORE] 2.3.1: String-name value records are not 4-byte padded. */
+                append_u32(out, rec_sz);
                 append_u32(out, cb_name);
                 out.push_back(0);
                 out.insert(out.end(), (const BYTE *)n.name.c_str(), (const BYTE *)n.name.c_str() + cb_name);
                 out.insert(out.end(), vbuf.begin(), vbuf.end());
-                for (size_t i = 0; i < pad; i++) out.push_back(0);
             }
             append_u32(out, 0);
             DWORD blk_sz = (DWORD)(out.size() - blk_start);
@@ -1545,7 +1542,7 @@ public:
             DWORD blk_sz = 0;
             memcpy(&blk_sz, p + off, 4);
             if (blk_sz == 0) { parsed_any = true; break; }
-            if (blk_sz < 24 || blk_sz > cb - off) { parsed_any = false; break; }
+            if (blk_sz < 28 || blk_sz > cb - off) { parsed_any = false; break; }
             DWORD magic = 0;
             memcpy(&magic, p + off + 4, 4);
             if (magic != 0x53505331u) { parsed_any = false; break; }
@@ -1555,10 +1552,11 @@ public:
             size_t voff = off + 24;
             size_t blk_end = off + blk_sz;
             bool ok = true;
+            bool saw_term = false;
             while (voff + 4 <= blk_end) {
                 DWORD rec_sz = 0;
                 memcpy(&rec_sz, p + voff, 4);
-                if (rec_sz == 0) break;
+                if (rec_sz == 0) { saw_term = true; break; }
                 if (rec_sz < 13 || rec_sz > blk_end - voff) { ok = false; break; }
                 if (is_named) {
                     DWORD cb_name = 0;
@@ -1583,14 +1581,14 @@ public:
                 }
                 voff += rec_sz;
             }
-            if (!ok) { parsed_any = false; break; }
+            if (!ok || !saw_term) { parsed_any = false; break; }
             parsed_any = true;
             off += blk_sz;
         }
         if (!parsed_any) {
             for (auto &e : new_items) if (e.val) e.val->unpin();
             for (auto &n : new_named) if (n.val) n.val->unpin();
-            return E_INVALIDARG_;
+            return (HRESULT)0x8007000Du; /* HRESULT_FROM_WIN32(ERROR_INVALID_DATA) */
         }
         std::vector<Entry> old_items;
         std::vector<NamedEntry> old_named;
@@ -3861,8 +3859,187 @@ public:
     }
 };
 
+constexpr GUID IID_IPersist_ps_  = { 0x0000010c, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+constexpr GUID IID_ICondition_   = { 0x0fc988d4, 0xc935, 0x4b97, { 0xa9, 0x73, 0x46, 0x28, 0x2e, 0xa1, 0x75, 0xc8 } };
+constexpr GUID IID_ICondition2_  = { 0x0db8851d, 0x2e5b, 0x47eb, { 0x92, 0x08, 0xd2, 0x8c, 0x32, 0x5a, 0x01, 0xd7 } };
+constexpr GUID CLSID_LeafCondition_ = { 0x522e34a4, 0x07f7, 0x40a1, { 0x94, 0xd0, 0x1b, 0xfe, 0x83, 0x2e, 0xf3, 0xbf } };
+
+struct ICondition_ : IPersistStream_ps {
+    virtual HRESULT WINAPI GetConditionType(int *pNodeType) = 0;
+    virtual HRESULT WINAPI GetSubConditions(const GUID *riid, void **ppv) = 0;
+    virtual HRESULT WINAPI GetComparisonInfo(WCHAR **ppszPropertyName, int *pcop, PROPVARIANT *ppropvar) = 0;
+    virtual HRESULT WINAPI GetValueType(WCHAR **ppszValueTypeName) = 0;
+    virtual HRESULT WINAPI GetValueNormalization(WCHAR **ppszNormalization) = 0;
+    virtual HRESULT WINAPI GetInputTerms(void **ppPropertyTerm, void **ppOperationTerm, void **ppValueTerm) = 0;
+    virtual HRESULT WINAPI Clone(ICondition_ **ppc) = 0;
+};
+
+struct ICondition2_ : ICondition_ {
+    virtual HRESULT WINAPI GetLocale(WCHAR **ppszLocaleName) = 0;
+    virtual HRESULT WINAPI GetLeafConditionInfo(PROPERTYKEY *ppropkey, int *pcop, PROPVARIANT *ppropvar) = 0;
+};
+
+class LeafConditionImpl final : public ICondition2_ {
+    LONG refs_ = 1;
+    PROPERTYKEY key_ = {};
+    std::u16string prop_name_;
+    int op_ = 1; /* COP_EQUAL */
+    PROPVARIANT val_ = {};
+    ~LeafConditionImpl() { pv_clear(&val_); }
+public:
+    LeafConditionImpl(const PROPERTYKEY &key, std::u16string name, int op, PROPVARIANT &&val)
+        : key_(key), prop_name_(std::move(name)), op_(op), val_(val) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG_;
+        GUID g = read_guid(piid);
+        if (g == IID_IUnknown || g == IID_IPersist_ps_ || g == IID_IPersistStream_ps ||
+            g == IID_ICondition_ || g == IID_ICondition2_) {
+            AddRef();
+            *out = static_cast<ICondition2_ *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI GetClassID(GUID *pClassID) override
+    {
+        if (!pClassID || !tt_mem_writable(pClassID, sizeof(GUID))) return E_POINTER_;
+        *pClassID = CLSID_LeafCondition_;
+        return S_OK;
+    }
+    HRESULT WINAPI IsDirty() override { return S_FALSE; }
+    HRESULT WINAPI Load(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Save(void *, BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
+    {
+        if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(*pcbSize))) return E_POINTER_;
+        *pcbSize = 0;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetConditionType(int *pNodeType) override
+    {
+        if (!pNodeType || !tt_mem_writable(pNodeType, sizeof(*pNodeType))) return E_POINTER_;
+        *pNodeType = 3; /* CT_LEAF_CONDITION */
+        return S_OK;
+    }
+    HRESULT WINAPI GetSubConditions(const GUID *riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
+        *ppv = nullptr;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+        return E_FAIL_;
+    }
+    HRESULT WINAPI GetComparisonInfo(WCHAR **ppszPropertyName, int *pcop, PROPVARIANT *ppropvar) override
+    {
+        if (ppszPropertyName) {
+            if (!tt_mem_writable(ppszPropertyName, sizeof(*ppszPropertyName))) return E_POINTER_;
+            *ppszPropertyName = nullptr;
+        }
+        if (pcop) {
+            if (!tt_mem_writable(pcop, sizeof(*pcop))) return E_POINTER_;
+            *pcop = 0;
+        }
+        if (ppropvar) {
+            if (!tt_mem_writable(ppropvar, sizeof(*ppropvar))) return E_POINTER_;
+            PV empty = {}; write_pv(ppropvar, empty);
+        }
+        WCHAR *nm = nullptr;
+        if (ppszPropertyName) {
+            nm = tt_co_wcsdup((const WCHAR *)prop_name_.c_str());
+            if (!nm) return E_OUTOFMEMORY_;
+        }
+        PROPVARIANT pv = {};
+        if (ppropvar) {
+            HRESULT hr = pv_copy(&pv, &val_);
+            if (hr < 0) { if (nm) co_free(nm); return hr; }
+        }
+        if (ppszPropertyName) *ppszPropertyName = nm;
+        if (pcop) *pcop = op_;
+        if (ppropvar) memcpy(ppropvar, &pv, sizeof(pv));
+        return S_OK;
+    }
+    HRESULT WINAPI GetValueType(WCHAR **ppszValueTypeName) override
+    {
+        if (!ppszValueTypeName || !tt_mem_writable(ppszValueTypeName, sizeof(*ppszValueTypeName))) return E_POINTER_;
+        *ppszValueTypeName = nullptr;
+        PV v = read_pv(&val_);
+        const char16_t *tn = (v.vt == VT_BOOL) ? u"System.StructuredQueryType.Boolean"
+                           : (v.vt == VT_LPWSTR) ? u"System.StructuredQueryType.String"
+                           : u"System.StructuredQueryType.Integer";
+        *ppszValueTypeName = tt_co_wcsdup((const WCHAR *)tn);
+        return *ppszValueTypeName ? S_OK : E_OUTOFMEMORY_;
+    }
+    HRESULT WINAPI GetValueNormalization(WCHAR **ppszNormalization) override
+    {
+        if (!ppszNormalization || !tt_mem_writable(ppszNormalization, sizeof(*ppszNormalization))) return E_POINTER_;
+        *ppszNormalization = nullptr;
+        return tt_PropVariantToStringAlloc(&val_, ppszNormalization);
+    }
+    HRESULT WINAPI GetInputTerms(void **ppPropertyTerm, void **ppOperationTerm, void **ppValueTerm) override
+    {
+        if (ppPropertyTerm) {
+            if (!tt_mem_writable(ppPropertyTerm, sizeof(*ppPropertyTerm))) return E_POINTER_;
+            *ppPropertyTerm = nullptr;
+        }
+        if (ppOperationTerm) {
+            if (!tt_mem_writable(ppOperationTerm, sizeof(*ppOperationTerm))) return E_POINTER_;
+            *ppOperationTerm = nullptr;
+        }
+        if (ppValueTerm) {
+            if (!tt_mem_writable(ppValueTerm, sizeof(*ppValueTerm))) return E_POINTER_;
+            *ppValueTerm = nullptr;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(ICondition_ **ppc) override
+    {
+        if (!ppc || !tt_mem_writable(ppc, sizeof(*ppc))) return E_POINTER_;
+        *ppc = nullptr;
+        PROPVARIANT cp = {};
+        HRESULT hr = pv_copy(&cp, &val_);
+        if (hr < 0) return hr;
+        auto *c = new (std::nothrow) LeafConditionImpl(key_, prop_name_, op_, std::move(cp));
+        if (!c) { pv_clear(&cp); return E_OUTOFMEMORY_; }
+        *ppc = static_cast<ICondition_ *>(c);
+        return S_OK;
+    }
+    HRESULT WINAPI GetLocale(WCHAR **ppszLocaleName) override
+    {
+        if (!ppszLocaleName || !tt_mem_writable(ppszLocaleName, sizeof(*ppszLocaleName))) return E_POINTER_;
+        *ppszLocaleName = tt_co_wcsdup((const WCHAR *)u"");
+        return *ppszLocaleName ? S_OK : E_OUTOFMEMORY_;
+    }
+    HRESULT WINAPI GetLeafConditionInfo(PROPERTYKEY *ppropkey, int *pcop, PROPVARIANT *ppropvar) override
+    {
+        if (ppropkey && !tt_mem_writable(ppropkey, sizeof(*ppropkey))) return E_POINTER_;
+        if (pcop && !tt_mem_writable(pcop, sizeof(*pcop))) return E_POINTER_;
+        if (ppropvar && !tt_mem_writable(ppropvar, sizeof(*ppropvar))) return E_POINTER_;
+        PROPVARIANT pv = {};
+        if (ppropvar) {
+            HRESULT hr = pv_copy(&pv, &val_);
+            if (hr < 0) return hr;
+        }
+        if (ppropkey) *ppropkey = key_;
+        if (pcop) *pcop = op_;
+        if (ppropvar) memcpy(ppropvar, &pv, sizeof(pv));
+        return S_OK;
+    }
+};
+
 class PropertyEnumTypeListImpl final : public IPropertyEnumTypeList {
     LONG refs_ = 1;
+    const SysProp *prop_ = nullptr;
     std::vector<EnumTypeEntry> entries_;
     ~PropertyEnumTypeListImpl()
     {
@@ -3876,7 +4053,7 @@ class PropertyEnumTypeListImpl final : public IPropertyEnumTypeList {
     static PROPVARIANT make_ui8_pv(uint64_t v) { PROPVARIANT p = {}; PV x = {}; x.vt = VT_UI8; x.uhVal = v; write_pv(&p, x); return p; }
     static PROPVARIANT make_bool_pv(bool b) { PROPVARIANT p = {}; PV x = {}; x.vt = VT_BOOL; x.boolVal = b ? -1 : 0; write_pv(&p, x); return p; }
 public:
-    explicit PropertyEnumTypeListImpl(const SysProp *prop)
+    explicit PropertyEnumTypeListImpl(const SysProp *prop) : prop_(prop)
     {
         if (!prop) return;
         if (!wcsicmp_ascii((const WCHAR *)prop->name, (const WCHAR *)u"System.Rating")) {
@@ -3974,8 +4151,31 @@ public:
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
         *ppv = nullptr;
-        if (!riid || !tt_mem_readable(riid, sizeof(GUID)) || nIndex >= entries_.size()) return E_INVALIDARG_;
-        return (HRESULT)0x80004001 /* E_NOTIMPL */;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+        if (nIndex >= entries_.size()) return (HRESULT)0x80028CA1 /* TYPE_E_OUTOFBOUNDS */;
+        const EnumTypeEntry &e = entries_[nIndex];
+        PROPVARIANT val = {};
+        const PROPVARIANT *src = (e.type == 1) ? &e.min_val : &e.value;
+        HRESULT hr = pv_copy(&val, src);
+        if (hr < 0) return hr;
+        PROPERTYKEY key = prop_ ? prop_->key : PROPERTYKEY{};
+        std::u16string pname = (prop_ && prop_->name) ? std::u16string(prop_->name) : std::u16string();
+        int op = (e.type == 1) ? 6 /* COP_GREATERTHANOREQUAL */ : 1 /* COP_EQUAL */;
+        auto *cond = new (std::nothrow) LeafConditionImpl(key, std::move(pname), op, std::move(val));
+        if (!cond) { pv_clear(&val); return E_OUTOFMEMORY_; }
+        hr = cond->QueryInterface(*riid, ppv);
+        cond->Release();
+        return hr;
+    }
+    HRESULT image_ref_for_value(const PROPVARIANT *pv, WCHAR **ppszImageRes)
+    {
+        UINT idx = 0;
+        if (FindMatchingIndex(pv, &idx) != S_OK || idx >= entries_.size() || entries_[idx].image_ref.empty())
+            return TYPE_E_ELEMENTNOTFOUND_;
+        WCHAR *s = tt_co_wcsdup((const WCHAR *)entries_[idx].image_ref.c_str());
+        if (!s) return E_OUTOFMEMORY_;
+        *ppszImageRes = s;
+        return S_OK;
     }
     HRESULT WINAPI FindMatchingIndex(const PROPVARIANT *propvarCmp, UINT *pnIndex) override
     {
@@ -4266,11 +4466,16 @@ public:
         if (!try_read_pv(propvar, &v)) return E_POINTER_;
         return (v.vt == VT_EMPTY || v.vt == prop_->vt) ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI GetImageReferenceForValue(const PROPVARIANT *, WCHAR **ppszImageRes) override
+    HRESULT WINAPI GetImageReferenceForValue(const PROPVARIANT *propvar, WCHAR **ppszImageRes) override
     {
-        if (!ppszImageRes) return E_POINTER_;
+        if (!ppszImageRes || !tt_mem_writable(ppszImageRes, sizeof(*ppszImageRes))) return E_POINTER_;
         *ppszImageRes = nullptr;
-        return E_NOTIMPL;
+        if (!propvar || !tt_mem_readable(propvar, sizeof(*propvar))) return E_INVALIDARG_;
+        auto *list = new (std::nothrow) tt_propsys_com::PropertyEnumTypeListImpl(prop_);
+        if (!list) return E_OUTOFMEMORY_;
+        HRESULT hr = list->image_ref_for_value(propvar, ppszImageRes);
+        list->Release();
+        return hr;
     }
 };
 
@@ -7096,7 +7301,13 @@ static WINAPI HRESULT tt_PSGetImageReferenceForValue(const PROPERTYKEY *propkey,
     if (!ppszImageRes || !tt_mem_writable(ppszImageRes, sizeof(*ppszImageRes))) return E_POINTER;
     *ppszImageRes = nullptr;
     if (!propkey || !pv || !tt_mem_readable(propkey, sizeof(*propkey)) || !tt_mem_readable(pv, sizeof(*pv))) return E_INVALIDARG;
-    return E_NOTIMPL;
+    const SysProp *sp = find_sys_prop_by_key(read_pkey(propkey));
+    if (!sp) return TYPE_E_ELEMENTNOTFOUND_;
+    auto *list = new (std::nothrow) tt_propsys_com::PropertyEnumTypeListImpl(sp);
+    if (!list) return E_OUTOFMEMORY_;
+    HRESULT hr = list->image_ref_for_value(pv, ppszImageRes);
+    list->Release();
+    return hr;
 }
 static constexpr GUID IID_IPropertyValueStatics_ps_ = { 0x629bdbc8, 0xd932, 0x4ff4, { 0x96, 0xb9, 0x8d, 0x96, 0xc5, 0xc1, 0xe8, 0x58 } };
 static constexpr GUID IID_IPropertyValue_ps_        = { 0x4bd682dd, 0x7554, 0x40e9, { 0x9a, 0x9b, 0x82, 0x65, 0x4e, 0xde, 0x7e, 0x62 } };

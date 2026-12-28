@@ -335,13 +335,27 @@ static void test_p123_com_classes(void)
             CHECK(IMoniker_Load(pm1, stm) == STG_E_READFAULT, "PackagerMoniker Load(empty) -> STG_E_READFAULT");
             CHECK(IMoniker_Load(pm1, NULL) == E_INVALIDARG, "PackagerMoniker Load(NULL)");
             CHECK(IMoniker_Save(pm1, NULL, TRUE) == E_INVALIDARG, "PackagerMoniker Save(NULL)");
-            /* Write custom moniker name into stream, Load into pm1, Save, Load into pm2 */
+            /* Write CFileMoniker-compatible PackagerMoniker stream, Load into pm1, Save, Load into pm2 */
             const WCHAR custom[] = L"MyPkgItem";
+            const char custom_a[] = "MyPkgItem";
             UINT32 wchars = (UINT32)wcslen(custom);
             ULONG wr = 0;
             LARGE_INTEGER zero = {0};
-            IStream_Write(stm, &wchars, sizeof wchars, &wr);
-            IStream_Write(stm, custom, wchars * sizeof(WCHAR), &wr);
+            {
+                WORD cAnti = 0, endSrv = 0xFFFFu, ver = 0xDEADu, key = 3u;
+                DWORD cbAnsi = (DWORD)sizeof(custom_a), cbUni = wchars * 2u, ext = cbUni + 6u;
+                BYTE res20[20] = {0};
+                IStream_Write(stm, &cAnti, 2, &wr);
+                IStream_Write(stm, &cbAnsi, 4, &wr);
+                IStream_Write(stm, custom_a, cbAnsi, &wr);
+                IStream_Write(stm, &endSrv, 2, &wr);
+                IStream_Write(stm, &ver, 2, &wr);
+                IStream_Write(stm, res20, 20, &wr);
+                IStream_Write(stm, &ext, 4, &wr);
+                IStream_Write(stm, &cbUni, 4, &wr);
+                IStream_Write(stm, &key, 2, &wr);
+                IStream_Write(stm, custom, cbUni, &wr);
+            }
             IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL);
             CHECK(IMoniker_Load(pm1, stm) == S_OK, "PackagerMoniker Load(custom)");
             LPOLESTR dn1 = NULL;
@@ -349,7 +363,7 @@ static void test_p123_com_classes(void)
                   "PackagerMoniker GetDisplayName after Load");
             if (dn1) CoTaskMemFree(dn1);
             ULARGE_INTEGER smax = {0};
-            CHECK(IMoniker_GetSizeMax(pm1, &smax) == S_OK && smax.QuadPart == 57 + wchars * 2,
+            CHECK(IMoniker_GetSizeMax(pm1, &smax) == S_OK && smax.QuadPart == 57 + wchars * 3,
                   "PackagerMoniker GetSizeMax=%llu", (unsigned long long)smax.QuadPart);
             IStream *stm2 = NULL;
             CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm2) == S_OK && stm2, "CreateStreamOnHGlobal 2");

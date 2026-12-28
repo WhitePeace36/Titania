@@ -7412,21 +7412,16 @@ static HRESULT p123_stream_read_exact(ISequentialStream_ *ss, void *out, size_t 
     return hr < 0 ? hr : S_OK;
 }
 
-static HRESULT p123_stream_read_u16_exact(ISequentialStream_ *ss, uint32_t wchars, std::u16string *out)
+static HRESULT p123_stream_read_bytes_exact(ISequentialStream_ *ss, size_t bytes, tt::TryBuf *out)
 {
-    out->clear();
-    if (wchars == 0) return S_OK;
-    size_t bytes = 0;
-    if (!tt::checked_mul((size_t)wchars, sizeof(char16_t), &bytes)) return E_OUTOFMEMORY;
+    if (bytes == 0) return S_OK;
     struct RdStage { ULONG got; uint8_t buf[65536]; };
     auto *st = (RdStage *)tt_heap_alloc(sizeof(RdStage), false);
     if (!st) return E_OUTOFMEMORY;
     tt::UnwindUndo st_undo(st, tt_heap_free);
-    UnwindBox<tt::TryBuf> tb(new (std::nothrow) tt::TryBuf());
-    if (!tb) { st_undo.end(); tt_heap_free(st); return E_OUTOFMEMORY; }
     HRESULT hr = S_OK;
-    while (tb->size() < bytes) {
-        size_t rem = bytes - tb->size();
+    while (out->size() < bytes) {
+        size_t rem = bytes - out->size();
         ULONG chunk = (rem > sizeof(st->buf)) ? (ULONG)sizeof(st->buf) : (ULONG)rem;
         st->got = 0;
         { tt::AppCall app; hr = ss->Read(st->buf, chunk, &st->got); }
@@ -7434,13 +7429,25 @@ static HRESULT p123_stream_read_u16_exact(ISequentialStream_ *ss, uint32_t wchar
         ULONG g = st->got;
         if (g > chunk) g = chunk;
         if (g == 0) break;
-        if (!tb->append(st->buf, g)) { hr = E_OUTOFMEMORY; break; }
+        if (!out->append(st->buf, g)) { hr = E_OUTOFMEMORY; break; }
         if (hr == S_FALSE && g < chunk) break;
     }
     st_undo.end();
     tt_heap_free(st);
     if (hr < 0) return hr;
-    if (tb->size() != bytes) return (HRESULT)0x8003001Eu /* STG_E_READFAULT */;
+    return out->size() == bytes ? S_OK : (HRESULT)0x8003001Eu /* STG_E_READFAULT */;
+}
+
+static HRESULT p123_stream_read_u16_exact(ISequentialStream_ *ss, uint32_t wchars, std::u16string *out)
+{
+    out->clear();
+    if (wchars == 0) return S_OK;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)wchars, sizeof(char16_t), &bytes)) return E_OUTOFMEMORY;
+    UnwindBox<tt::TryBuf> tb(new (std::nothrow) tt::TryBuf());
+    if (!tb) return E_OUTOFMEMORY;
+    HRESULT hr = p123_stream_read_bytes_exact(ss, bytes, tb.operator->());
+    if (hr < 0) return hr;
     if (!tt::try_str_reset_resize(*out, (size_t)wchars)) return E_OUTOFMEMORY;
     memcpy(out->data(), tb->data(), bytes);
     return S_OK;
@@ -7485,19 +7492,82 @@ public:
         if (hr < 0 || !ss) return hr < 0 ? hr : E_NOINTERFACE;
         if (!tt_probe_com_iface(ss, 5, true)) { tt::com_release_safe(ss); return E_INVALIDARG; }
         tt::UnwindUndo ss_undo(static_cast<void *>(ss), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
-        uint32_t wchars = 0;
+        /* Win11 26100 CPackagerMoniker uses CFileMoniker wire format:
+         * WORD cAnti + DWORD cbAnsi (<6B -> STG_E_READFAULT), NUL-terminated ANSI path,
+         * WORD end_server + WORD version (0xDEAD) + 20B reserved + DWORD ext (+ optional UTF-16 extent);
+         * invalid non-package streams (>=6B) fail with E_FAIL. */
+        uint8_t hdr6[6] = {};
         size_t got = 0;
-        hr = p123_stream_read_exact(ss, &wchars, sizeof(wchars), &got);
-        /* Win11 26100 (S150-RP-27): empty or truncated stream fails with STG_E_READFAULT. */
-        if (hr >= 0 && got < sizeof(wchars)) {
+        hr = p123_stream_read_exact(ss, hdr6, sizeof(hdr6), &got);
+        if (hr >= 0 && got < sizeof(hdr6)) {
             hr = (HRESULT)0x8003001Eu /* STG_E_READFAULT */;
         } else if (hr >= 0) {
-            std::u16string nm;
-            hr = p123_stream_read_u16_exact(ss, wchars, &nm);
-            if (hr >= 0) {
-                tt::ScopedLock lk(mu_);
-                name_ = std::move(nm);
-                dirty_ = false;
+            uint32_t cb_ansi = 0;
+            memcpy(&cb_ansi, hdr6 + 2, 4);
+            if (cb_ansi == 0 || cb_ansi > 0x7FFFFFFFu) {
+                hr = E_FAIL;
+            } else {
+                UnwindBox<tt::TryBuf> ansi(new (std::nothrow) tt::TryBuf());
+                UnwindBox<tt::TryBuf> uni(new (std::nothrow) tt::TryBuf());
+                if (!ansi || !uni) {
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    hr = p123_stream_read_bytes_exact(ss, cb_ansi, ansi.operator->());
+                    if (hr == (HRESULT)0x8003001Eu) hr = E_FAIL;
+                    if (hr >= 0 && ansi->data()[cb_ansi - 1] != 0) hr = E_FAIL;
+                    uint8_t tail28[28] = {};
+                    if (hr >= 0) {
+                        size_t tgot = 0;
+                        hr = p123_stream_read_exact(ss, tail28, sizeof(tail28), &tgot);
+                        if (hr >= 0 && tgot < sizeof(tail28)) hr = E_FAIL;
+                    }
+                    uint16_t ver = 0;
+                    uint32_t ext = 0;
+                    if (hr >= 0) {
+                        memcpy(&ver, tail28 + 2, 2);
+                        memcpy(&ext, tail28 + 24, 4);
+                        if (ver != 0xDEADu) hr = E_FAIL;
+                    }
+                    bool has_uni = false;
+                    if (hr >= 0 && ext != 0) {
+                        uint8_t ehdr[6] = {};
+                        size_t egot = 0;
+                        hr = p123_stream_read_exact(ss, ehdr, sizeof(ehdr), &egot);
+                        if (hr >= 0 && egot < sizeof(ehdr)) hr = E_FAIL;
+                        if (hr >= 0) {
+                            uint32_t cb_uni = 0;
+                            uint16_t key = 0;
+                            memcpy(&cb_uni, ehdr, 4);
+                            memcpy(&key, ehdr + 4, 2);
+                            if ((cb_uni & 1u) || ext < 6u || cb_uni != ext - 6u || key != 3u) {
+                                hr = E_FAIL;
+                            } else {
+                                hr = p123_stream_read_bytes_exact(ss, cb_uni, uni.operator->());
+                                if (hr == (HRESULT)0x8003001Eu) hr = E_FAIL;
+                                has_uni = (hr >= 0);
+                            }
+                        }
+                    }
+                    if (hr >= 0) {
+                        std::u16string nm;
+                        if (has_uni) {
+                            size_t wc = uni->size() / 2;
+                            if (wc > 0) {
+                                if (!tt::try_str_reset_resize(nm, wc)) hr = E_OUTOFMEMORY;
+                                else memcpy(nm.data(), uni->data(), wc * 2);
+                            }
+                        } else if (cb_ansi > 1) {
+                            size_t al = cb_ansi - 1;
+                            if (!tt::try_str_reset_resize(nm, al)) hr = E_OUTOFMEMORY;
+                            else for (size_t i = 0; i < al; i++) nm[i] = (char16_t)(uint8_t)ansi->data()[i];
+                        }
+                        if (hr >= 0) {
+                            tt::ScopedLock lk(mu_);
+                            name_ = std::move(nm);
+                            dirty_ = false;
+                        }
+                    }
+                }
             }
         }
         ss_undo.end();
@@ -7514,18 +7584,60 @@ public:
         if (hr < 0 || !ss) return hr < 0 ? hr : E_NOINTERFACE;
         if (!tt_probe_com_iface(ss, 5, true)) { tt::com_release_safe(ss); return E_INVALIDARG; }
         tt::UnwindUndo ss_undo(static_cast<void *>(ss), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
-        std::u16string nm;
-        { tt::ScopedLock lk(mu_); nm = name_; }
-        if (nm.size() > 0xFFFFFFFFu) {
+        UnwindBox<std::u16string> nm(new (std::nothrow) std::u16string());
+        if (!nm) {
             hr = E_OUTOFMEMORY;
         } else {
-            uint32_t wchars = (uint32_t)nm.size();
-            hr = p123_stream_write_all(ss, &wchars, sizeof(wchars));
-            if (hr >= 0 && wchars > 0)
-                hr = p123_stream_write_all(ss, nm.data(), (size_t)wchars * sizeof(char16_t));
-            if (hr >= 0 && fClearDirty) {
+            bool ok_copy = true;
+            {
                 tt::ScopedLock lk(mu_);
-                dirty_ = false;
+                if (!name_.empty()) {
+                    ok_copy = tt::try_str_reset_resize(*nm, name_.size());
+                    if (ok_copy) memcpy(nm->data(), name_.data(), name_.size() * sizeof(char16_t));
+                }
+            }
+            if (!ok_copy || nm->size() > 0x3FFFFFF0u) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                uint32_t cb_ansi = (uint32_t)nm->size() + 1u;
+                uint8_t hdr6[6] = {};
+                memcpy(hdr6 + 2, &cb_ansi, 4);
+                uint8_t tail28[28] = {};
+                uint16_t end_srv = 0xFFFFu, ver = 0xDEADu;
+                uint32_t cb_uni = (uint32_t)(nm->size() * 2u);
+                uint32_t ext = cb_uni ? (cb_uni + 6u) : 0u;
+                memcpy(tail28 + 0, &end_srv, 2);
+                memcpy(tail28 + 2, &ver, 2);
+                memcpy(tail28 + 24, &ext, 4);
+                hr = p123_stream_write_all(ss, hdr6, sizeof(hdr6));
+                size_t aoff = 0;
+                while (hr >= 0 && aoff < nm->size()) {
+                    char abuf[4096];
+                    size_t chunk = std::min(sizeof(abuf), nm->size() - aoff);
+                    for (size_t i = 0; i < chunk; i++) {
+                        char16_t c = (*nm)[aoff + i];
+                        abuf[i] = (c < 0x80) ? (char)c : '?';
+                    }
+                    hr = p123_stream_write_all(ss, abuf, chunk);
+                    aoff += chunk;
+                }
+                if (hr >= 0) {
+                    char nul = '\0';
+                    hr = p123_stream_write_all(ss, &nul, 1);
+                }
+                if (hr >= 0) hr = p123_stream_write_all(ss, tail28, sizeof(tail28));
+                if (hr >= 0 && cb_uni > 0) {
+                    uint8_t ehdr[6] = {};
+                    uint16_t key = 3u;
+                    memcpy(ehdr + 0, &cb_uni, 4);
+                    memcpy(ehdr + 4, &key, 2);
+                    hr = p123_stream_write_all(ss, ehdr, sizeof(ehdr));
+                    if (hr >= 0) hr = p123_stream_write_all(ss, nm->data(), cb_uni);
+                }
+                if (hr >= 0 && fClearDirty) {
+                    tt::ScopedLock lk(mu_);
+                    dirty_ = false;
+                }
             }
         }
         ss_undo.end();
@@ -7536,8 +7648,9 @@ public:
     {
         if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(uint64_t))) return E_POINTER;
         uint64_t sz = 0;
-        /* Win11 26100 (S150-RP-27): PackagerMoniker base GetSizeMax is 57 bytes. */
-        { tt::ScopedLock lk(mu_); sz = 57ull + (uint64_t)name_.size() * 2ull; }
+        /* Win11 26100 (S150-RP-27): PackagerMoniker base GetSizeMax is 57 bytes,
+         * plus 1B ANSI + 2B UTF-16 per WCHAR (Save writes 41 + 3*L <= 57 + 3*L). */
+        { tt::ScopedLock lk(mu_); sz = 57ull + (uint64_t)name_.size() * 3ull; }
         *pcbSize = sz;
         return S_OK;
     }
@@ -7704,6 +7817,8 @@ class StdOleLinkObj final : public IOleObject_ {
             }
             if (old_bound) old_bound->drop();
             if (old) old->drop();
+            /* Win11 26100 (CDefLink::SetSourceMoniker): bind immediately if the new source moniker is running. */
+            if (pmk) BindIfRunning();
             return S_OK;
         }
         HRESULT WINAPI GetSourceMoniker(IUnknown **ppmk) override

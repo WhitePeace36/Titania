@@ -248,7 +248,7 @@ static void test_propsys_14(void)
                     memcpy(bad + 8, &fmt_named, 16);
                     memcpy(bad + 24, &rec_sz, 4);
                     memcpy(bad + 28, &cb_name, 4);
-                    CHECK(IPersistSerializedPropStorage2_SetPropertyStorage(ser2_b, (const SERIALIZEDPROPSTORAGE *)bad, 48) == E_INVALIDARG,
+                    CHECK(IPersistSerializedPropStorage2_SetPropertyStorage(ser2_b, (const SERIALIZEDPROPSTORAGE *)bad, 48) == HRESULT_FROM_WIN32(ERROR_INVALID_DATA),
                           "1SPS malformed cb_name wrap rejected");
                 }
 

@@ -243,11 +243,16 @@ HRESULT File::open(Backing *b, bool wr)
     fat_secs.clear(); difat_secs.clear();
     fat_secs.reserve(nfat);
     difat_secs.reserve((size_t)ndifat);
-    for (int i = 0; i < 109 && fat_secs.size() < nfat; i++) fat_secs.push_back(rd32(h + 0x4C + i * 4));
+    for (int i = 0; i < 109; i++) {
+        uint32_t d = rd32(h + 0x4C + i * 4);
+        if (fat_secs.size() < nfat) fat_secs.push_back(d);
+        else if (d != FREESECT) return STG_E_DOCFILECORRUPT;
+    }
     {
         std::unordered_set<uint32_t> difat_seen;
         for (uint32_t d = difat_start; fat_secs.size() < nfat;) {
             if (d >= file_secs || difat_secs.size() >= ndifat) return STG_E_DOCFILECORRUPT;
+            if (sec_off(d) + ss > fsize) return STG_E_DOCFILECORRUPT;
             if (!difat_seen.insert(d).second) return STG_E_DOCFILECORRUPT;
             difat_secs.push_back(d);
             if ((hr = read_full(b, sec_off(d), sec.data(), ss)) < 0) return hr;
@@ -270,6 +275,7 @@ HRESULT File::open(Backing *b, bool wr)
     if (!can_alloc(fat_bytes)) return STG_E_INSUFFICIENTMEMORY;
     fat.assign((size_t)nfat * per, FREESECT);
     for (size_t k = 0; k < fat_secs.size(); k++) {
+        if (sec_off(fat_secs[k]) + ss > fsize) return STG_E_DOCFILECORRUPT;
         if ((hr = read_full(b, sec_off(fat_secs[k]), sec.data(), ss)) < 0) return hr;
         for (uint32_t i = 0; i < per; i++) fat[k * per + i] = rd32(&sec[i * 4]);
     }
@@ -283,6 +289,7 @@ HRESULT File::open(Backing *b, bool wr)
         return STG_E_INSUFFICIENTMEMORY;
     dir.assign(dir_secs.size() * epp, Entry());
     for (size_t k = 0; k < dir_secs.size(); k++) {
+        if (sec_off(dir_secs[k]) + ss > fsize) return STG_E_DOCFILECORRUPT;
         if ((hr = read_full(b, sec_off(dir_secs[k]), sec.data(), ss)) < 0) return hr;
         for (uint32_t e = 0; e < epp; e++) {
             const uint8_t *d = &sec[e * 128];
@@ -339,6 +346,7 @@ HRESULT File::open(Backing *b, bool wr)
         return STG_E_INSUFFICIENTMEMORY;
     minifat.assign(minifat_secs.size() * per, FREESECT);
     for (size_t k = 0; k < minifat_secs.size(); k++) {
+        if (sec_off(minifat_secs[k]) + ss > fsize) return STG_E_DOCFILECORRUPT;
         if ((hr = read_full(b, sec_off(minifat_secs[k]), sec.data(), ss)) < 0) return hr;
         for (uint32_t i = 0; i < per; i++) minifat[k * per + i] = rd32(&sec[i * 4]);
     }

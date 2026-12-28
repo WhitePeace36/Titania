@@ -632,15 +632,14 @@ static void test_file_moniker_relative_path(void)
     IMoniker *a = NULL, *b = NULL, *rel = NULL, *comp = NULL;
     LPOLESTR dn = NULL;
 
-    /* Win11 26100 (S147-RP-16): RelativePathTo excludes `this` leaf filename segment */
-    /* anti=0 ("a\b") -> anti=1 ("..\c") => "..\..\c" */
+    /* Win11 26100 (p8s4/file_mk_rel_clone): anti=0 ("a\b") -> anti=1 ("..\c") has 0 shared ".." => MK_S_HIM */
     CreateFileMoniker(L"a\\b", &a);
     CreateFileMoniker(L"..\\c", &b);
     HRESULT hr = IMoniker_RelativePathTo(a, b, &rel);
-    CHK(hr == S_OK && rel != NULL, "RelativePathTo(a\\b, ..\\c) hr=0x%08lx", hr);
+    CHK(hr == MK_S_HIM && rel == b, "RelativePathTo(a\\b, ..\\c) hr=0x%08lx", hr);
     if (rel) {
         IMoniker_GetDisplayName(rel, bc, NULL, &dn);
-        CHK(dn && wcscmp(dn, L"..\\..\\c") == 0, "RelativePathTo(a\\b, ..\\c) got '%ls'", dn ? dn : L"(null)");
+        CHK(dn && wcscmp(dn, L"..\\c") == 0, "RelativePathTo(a\\b, ..\\c) got '%ls'", dn ? dn : L"(null)");
         if (dn) { CoTaskMemFree(dn); dn = NULL; }
         IMoniker_Release(rel); rel = NULL;
     }
