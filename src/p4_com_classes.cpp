@@ -5543,16 +5543,20 @@ public:
     HRESULT WINAPI get_Count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER; LONG n = 0; { tt::ScopedLock l(mu_); n = (LONG)items_.size(); } *c = n; return S_OK; }
     HRESULT WINAPI _NewEnum(IUnknown **o) override
     {
+        SelfPin pin(this);
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
         *o = nullptr;
         auto *snap = new (std::nothrow) std::vector<ComBox<_Parameter_>>();
         if (!snap) return E_OUTOFMEMORY;
         tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<ComBox<_Parameter_>> *>(p); });
-        pthread_mutex_lock(&mu_); *snap = items_; pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(*snap, items_.size())) { pthread_mutex_unlock(&mu_); snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
+        *snap = items_;
+        pthread_mutex_unlock(&mu_);
         auto *vars = new (std::nothrow) std::vector<VarBox>();
         if (!vars) { snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
         tt::UnwindUndo vars_undo(vars, [](void *p) { delete static_cast<std::vector<VarBox> *>(p); });
-        vars->reserve(snap->size());
+        if (!tt::try_vec_grow(*vars, snap->size())) { vars_undo.end(); delete vars; snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
         for (auto &it : *snap) {
             if (!it || !it->ptr) continue;
             VARIANT v; tt_VariantInit(&v);
@@ -7492,22 +7496,33 @@ public:
 
         LONG nf = 0;
         if (flds_pin) flds_pin.ptr()->get_Count(&nf);
-        std::vector<size_t> cols;
+        struct GetRowsCtx {
+            std::vector<size_t> cols;
+            std::vector<std::vector<VarBox>> snap;
+            VARIANT cell;
+            GetRowsCtx() { tt_VariantInit(&cell); }
+            ~GetRowsCtx() { tt_VariantClear(&cell); }
+        };
+        auto *ctx = new (std::nothrow) GetRowsCtx();
+        if (!ctx) return E_OUTOFMEMORY;
+        tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<GetRowsCtx *>(p); });
+        auto fail = [&](HRESULT hr) { ctx_undo.end(); delete ctx; return hr; };
         if (fields_arg.vt == VT_EMPTY || fields_arg.vt == VT_ERROR || fields_arg.vt == VT_NULL) {
-            for (LONG i = 0; i < nf; i++) cols.push_back((size_t)i);
+            if (nf > 0 && !tt::try_vec_grow(ctx->cols, (size_t)nf)) return fail(E_OUTOFMEMORY);
+            for (LONG i = 0; i < nf; i++) ctx->cols.push_back((size_t)i);
         } else if (fields_arg.vt == VT_BSTR && fields_arg.bstrVal) {
             std::u16string nm;
             size_t idx = 0;
-            if (!safe_read_wstr(fields_arg.bstrVal, &nm, true)) return E_INVALIDARG;
-            if (!flds_pin || !flds_pin.ptr()->find_field(nm, nullptr, &idx)) return AD_ERR_ITEMNOTFOUND_;
-            cols.push_back(idx);
+            if (!safe_read_wstr(fields_arg.bstrVal, &nm, true)) return fail(E_INVALIDARG);
+            if (!flds_pin || !flds_pin.ptr()->find_field(nm, nullptr, &idx)) return fail(AD_ERR_ITEMNOTFOUND_);
+            ctx->cols.push_back(idx);
         } else {
             LONG idx = 0;
-            if (!ado_variant_to_index(&fields_arg, &idx) || idx < 0 || idx >= nf) return AD_ERR_ITEMNOTFOUND_;
-            cols.push_back((size_t)idx);
+            if (!ado_variant_to_index(&fields_arg, &idx) || idx < 0 || idx >= nf) return fail(AD_ERR_ITEMNOTFOUND_);
+            ctx->cols.push_back((size_t)idx);
         }
 
-        if (has_raw || cols.empty()) return S_OK;
+        if (has_raw || ctx->cols.empty()) return fail(S_OK);
 
         ADO_LONGPTR_ start_row = pos;
         if (start.vt != VT_EMPTY && start.vt != VT_ERROR && start.vt != VT_NULL) {
@@ -7520,69 +7535,70 @@ public:
             }
         }
         if (start_row < 0 && cnt > 0) start_row = 0;
-        if (start_row < 0 || start_row >= cnt) return AD_ERR_NOCURRENTREC_;
+        if (start_row < 0 || start_row >= cnt) return fail(AD_ERR_NOCURRENTREC_);
 
-        std::vector<std::vector<VarBox>> snap;
         ADO_LONGPTR_ end_row = cnt;
         pthread_mutex_lock(&mu_);
-        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return fail(AD_ERR_OBJECTCLOSED_); }
         if (start_row < (ADO_LONGPTR_)mem_rows_.size()) {
             ADO_LONGPTR_ avail = (ADO_LONGPTR_)mem_rows_.size() - start_row;
             ADO_LONGPTR_ take = (rows < 0 || (ADO_LONGPTR_)rows > avail) ? avail : (ADO_LONGPTR_)rows;
             end_row = start_row + take;
-            if (!tt::try_vec_grow(snap, (size_t)take)) {
+            if (!tt::try_vec_grow(ctx->snap, (size_t)take)) {
                 pthread_mutex_unlock(&mu_);
-                return E_OUTOFMEMORY;
+                return fail(E_OUTOFMEMORY);
             }
             for (ADO_LONGPTR_ r = start_row; r < end_row; r++) {
                 std::vector<VarBox> row_cp;
                 if (!tt::try_vec_grow(row_cp, mem_rows_[(size_t)r].size())) {
                     pthread_mutex_unlock(&mu_);
-                    return E_OUTOFMEMORY;
+                    return fail(E_OUTOFMEMORY);
                 }
                 row_cp = mem_rows_[(size_t)r];
-                snap.push_back(std::move(row_cp));
+                ctx->snap.push_back(std::move(row_cp));
             }
             row_pos_idx_ = end_row;
         }
         pthread_mutex_unlock(&mu_);
 
-        if (snap.empty()) return AD_ERR_NOCURRENTREC_;
+        if (ctx->snap.empty()) return fail(AD_ERR_NOCURRENTREC_);
         SAFEARRAYBOUND bounds[2];
         bounds[0].lLbound = 0;
-        bounds[0].cElements = (ULONG)cols.size();
+        bounds[0].cElements = (ULONG)ctx->cols.size();
         bounds[1].lLbound = 0;
-        bounds[1].cElements = (ULONG)snap.size();
+        bounds[1].cElements = (ULONG)ctx->snap.size();
         SAFEARRAY *sa = sa_create(VT_VARIANT, 2, bounds);
-        if (!sa) return E_OUTOFMEMORY;
+        if (!sa) return fail(E_OUTOFMEMORY);
         tt::UnwindUndo sa_u(sa, [](void *p) {
             if (auto fn = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy"))
                 fn(static_cast<SAFEARRAY *>(p));
         });
-        for (size_t r = 0; r < snap.size(); r++) {
-            for (size_t c = 0; c < cols.size(); c++) {
-                size_t fi = cols[c];
-                VARIANT cell; tt_VariantInit(&cell);
-                if (fi < snap[r].size() && snap[r][fi]) {
-                    if (tt_VariantCopy(&cell, &snap[r][fi]->v) < 0) {
+        for (size_t r = 0; r < ctx->snap.size(); r++) {
+            for (size_t c = 0; c < ctx->cols.size(); c++) {
+                size_t fi = ctx->cols[c];
+                tt_VariantInit(&ctx->cell);
+                if (fi < ctx->snap[r].size() && ctx->snap[r][fi]) {
+                    if (tt_VariantCopy(&ctx->cell, &ctx->snap[r][fi]->v) < 0) {
                         sa_u.end();
                         sa_destroy(sa);
-                        return E_OUTOFMEMORY;
+                        return fail(E_OUTOFMEMORY);
                     }
                 } else {
-                    cell.vt = VT_NULL;
+                    ctx->cell.vt = VT_NULL;
                 }
                 LONG idx[2] = { (LONG)c, (LONG)r };
-                HRESULT phr = sa_put(sa, idx, &cell);
-                tt_VariantClear(&cell);
+                HRESULT phr = sa_put(sa, idx, &ctx->cell);
+                tt_VariantClear(&ctx->cell);
                 if (phr < 0) {
                     sa_u.end();
                     sa_destroy(sa);
-                    return phr;
+                    return fail(phr);
                 }
             }
         }
         sa_u.end();
+        ctx_undo.end();
+        delete ctx;
         VARIANT out_v; tt_VariantInit(&out_v);
         out_v.vt = VT_ARRAY | VT_VARIANT;
         out_v.parray = sa;
@@ -8145,25 +8161,29 @@ public:
         ComBoxPin<ADOFieldsObj> flds(std::move(flds_b));
 
         if (cp_v.vt == VT_BSTR && cp_v.bstrVal && cp_v.bstrVal[0]) {
-            std::u16string crit, col, val;
             DWORD op = 0;
-            if (!safe_read_wstr(cp_v.bstrVal, &crit, true) || !ado_parse_criteria(crit, &col, &op, &val)) {
-                cp_undo.end();
-                delete cp_box;
-                return AD_ERR_INVALIDARG_;
-            }
-            if (st != 0) {
-                ULONG_PTR ord = 0;
-                bool found = (flds && flds.ptr()->find_field(col, &ord, nullptr));
-                crit.clear(); crit.shrink_to_fit();
-                col.clear(); col.shrink_to_fit();
-                if (!found) {
+            ULONG_PTR ord = 0;
+            BSTR fb = nullptr;
+            {   /* parse criteria and stage BSTR before any guest call that may unwind */
+                std::u16string crit, col, val;
+                if (!safe_read_wstr(cp_v.bstrVal, &crit, true) || !ado_parse_criteria(crit, &col, &op, &val)) {
                     cp_undo.end();
                     delete cp_box;
-                    return AD_ERR_ITEMNOTFOUND_;
+                    return AD_ERR_INVALIDARG_;
                 }
+                if (st != 0) {
+                    if (!(flds && flds.ptr()->find_field(col, &ord, nullptr))) {
+                        cp_undo.end();
+                        delete cp_box;
+                        return AD_ERR_ITEMNOTFOUND_;
+                    }
+                    if (has_raw) fb = alloc_bstr(val);
+                }
+            }
+            if (st != 0) {
                 if (has_raw) {
                     tt::CallRefs refs;
+                    if (fb) refs.hold(fb, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
                     if (IRowset_ *rs = qi_guest<IRowset_>(raw.ptr(), IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{3, 5, 6, 7})) {
                         hold_com_safe(refs, rs);
                         if (had_hr && old_hrow) {
@@ -8196,14 +8216,11 @@ public:
                                         hold_com_safe(refs, vc);
                                         if (IViewFilter_ *vf = qi_guest<IViewFilter_>(vc, IID_IViewFilter_, {5})) {
                                             hold_com_safe(refs, vf);
-                                            BSTR fb = alloc_bstr(val);
-                                            val.clear(); val.shrink_to_fit();
-                                            if (fb) refs.hold(fb, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
                                             vs->op = op;
                                             tt_VariantInit(&vs->fv);
                                             vs->fv.vt = VT_BSTR; vs->fv.bstrVal = fb;
                                             { tt::AppCall app; vf->SetFilter(wacc, 1, &vs->op, &vs->fv); }
-                                            if (fb) refs.undo(fb);
+                                            if (fb) { refs.undo(fb); fb = nullptr; }
                                             refs.undo(vf);
                                         }
                                         { tt::AppCall app; vc->OpenViewChapter(0, &vs->new_ch); }
@@ -12509,13 +12526,17 @@ public:
 };
 
 class ExtendedErrorInfoObj final : public tt::Com<ExtendedErrorInfoObj, IErrorRecords_> {
-    struct Rec {
-        OLEDB_ERRORINFO_ info;
-        DWORD lookup_id;
-        DWORD dyn_id;
-        ComBox<IUnknown> custom;
+    struct RecParams {
+        LONG sb_refs_ = 1;
         std::vector<VarBox> args;
         std::vector<DISPID> named_args;
+    };
+    struct Rec {
+        OLEDB_ERRORINFO_ info{};
+        DWORD lookup_id = 0;
+        DWORD dyn_id = 0;
+        ComBox<IUnknown> custom;
+        SharedBox<RecParams> params;
     };
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<Rec> recs_;
@@ -12637,14 +12658,15 @@ public:
     HRESULT WINAPI AddErrorRecord(OLEDB_ERRORINFO_ *pErrorInfo, DWORD dwLookupID, DISPPARAMS *pdispparams,
                                   IUnknown *punkCustomError, DWORD dwDynamicErrorID) override
     {
-        if (!pErrorInfo || !tt_mem_readable(pErrorInfo, sizeof(OLEDB_ERRORINFO_))) return E_INVALIDARG;
+        SelfPin pin(this);
+        OLEDB_ERRORINFO_ info{};
+        if (!pErrorInfo || !tt_peek_copy(&info, pErrorInfo, sizeof(info))) return E_INVALIDARG;
         if (punkCustomError && !tt_probe_com_slots(punkCustomError, {})) return E_INVALIDARG;
-        /* both copies on the heap under one undo: an exception out of AddRef must not leak them */
-        struct Copied { std::vector<VarBox> args; std::vector<DISPID> named; };
-        auto *copied = new (std::nothrow) Copied();
-        if (!copied) return E_OUTOFMEMORY;
-        tt::UnwindUndo copied_undo(copied, [](void *p) { delete static_cast<Copied *>(p); });
-        auto fail = [&](HRESULT hr) { copied_undo.end(); delete copied; return hr; };
+        /* immutable refcounted params on the heap under one undo: unwind out of AddRef leaks nothing, and GetErrorParameters borrows O(1) */
+        auto *params = new (std::nothrow) RecParams();
+        if (!params) return E_OUTOFMEMORY;
+        tt::UnwindUndo params_undo(params, [](void *p) { delete static_cast<RecParams *>(p); });
+        auto fail = [&](HRESULT hr) { params_undo.end(); delete params; return hr; };
         if (pdispparams) {
             if (!tt_mem_readable(pdispparams, sizeof(DISPPARAMS))) return fail(E_INVALIDARG);
             DISPPARAMS dp;
@@ -12654,14 +12676,14 @@ public:
                 if (!dp.rgvarg || !tt::checked_mul((size_t)dp.cArgs, sizeof(VARIANT), &abytes) ||
                     !tt_mem_readable(dp.rgvarg, abytes))
                     return fail(E_INVALIDARG);
-                if (!tt::try_vec_grow(copied->args, dp.cArgs)) return fail(E_OUTOFMEMORY);
+                if (!tt::try_vec_grow(params->args, dp.cArgs)) return fail(E_OUTOFMEMORY);
                 for (UINT i = 0; i < dp.cArgs; i++) {
                     VARIANT cp;
                     HRESULT hr = safe_copy_variant_ind(&dp.rgvarg[i], &cp);
                     if (hr < 0) return fail(hr);
                     VarBox vb = adopt_var(cp);
                     if (!vb) return fail(E_OUTOFMEMORY);
-                    copied->args.push_back(std::move(vb));
+                    params->args.push_back(std::move(vb));
                 }
             }
             if (dp.cNamedArgs > 0) {
@@ -12669,24 +12691,23 @@ public:
                 if (!dp.rgdispidNamedArgs || !tt::checked_mul((size_t)dp.cNamedArgs, sizeof(DISPID), &nbytes) ||
                     !tt_mem_readable(dp.rgdispidNamedArgs, nbytes))
                     return fail(E_INVALIDARG);
-                if (!tt::try_vec_grow(copied->named, dp.cNamedArgs)) return fail(E_OUTOFMEMORY);
-                copied->named.resize(dp.cNamedArgs);
-                if (!tt_peek_copy(copied->named.data(), dp.rgdispidNamedArgs, nbytes)) return fail(E_INVALIDARG);
+                if (!tt::try_vec_grow(params->named_args, dp.cNamedArgs)) return fail(E_OUTOFMEMORY);
+                params->named_args.resize(dp.cNamedArgs);
+                if (!tt_peek_copy(params->named_args.data(), dp.rgdispidNamedArgs, nbytes)) return fail(E_INVALIDARG);
             }
         }
         if (punkCustomError) { tt::AppCall app; punkCustomError->AddRef(); }
         ComBox<IUnknown> cust = adopt_com(punkCustomError);
         if (punkCustomError && !cust) return fail(E_OUTOFMEMORY);
         Rec r;
-        r.info = *pErrorInfo;
+        r.info = info;
         r.lookup_id = dwLookupID;
         r.dyn_id = dwDynamicErrorID;
         r.custom = std::move(cust);
-        r.args = std::move(copied->args);
-        r.named_args = std::move(copied->named);
-        copied_undo.end();
-        delete copied;
+        r.params = SharedBox<RecParams>(params);
+        params_undo.end();
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(recs_, recs_.size() + 1)) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
         recs_.push_back(std::move(r));
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -12739,51 +12760,71 @@ public:
     }
     HRESULT WINAPI GetErrorParameters(ULONG ulRecordNum, DISPPARAMS *pdispparams) override
     {
+        SelfPin pin(this);
         if (!pdispparams || !tt_mem_writable(pdispparams, sizeof(DISPPARAMS))) return E_INVALIDARG;
-        std::vector<VarBox> args;
-        std::vector<DISPID> named;
+        SharedBox<RecParams> params;
         pthread_mutex_lock(&mu_);
         if (ulRecordNum >= recs_.size()) { pthread_mutex_unlock(&mu_); return DB_E_BADRECORDNUM_; }
-        const Rec &rec = recs_[recs_.size() - 1 - ulRecordNum];
-        args = rec.args;
-        named = rec.named_args;
+        params = recs_[recs_.size() - 1 - ulRecordNum].params;
         pthread_mutex_unlock(&mu_);
 
-        memset(pdispparams, 0, sizeof(DISPPARAMS));
-        VARIANT *rg = nullptr;
-        DISPID *nm = nullptr;
-        if (!args.empty()) {
-            size_t rg_sz = args.size() * sizeof(VARIANT);
-            rg = (VARIANT *)tt_CoTaskMemAlloc(rg_sz);
-            if (!rg) return E_OUTOFMEMORY;
-            memset(rg, 0, rg_sz);
-            for (size_t i = 0; i < args.size(); i++) {
-                tt_VariantInit(&rg[i]);
-                if (args[i]) {
-                    HRESULT hr = tt_VariantCopy(&rg[i], &args[i]->v);
-                    if (hr < 0) {
-                        for (size_t j = 0; j < i; j++) tt_VariantClear(&rg[j]);
-                        tt_CoTaskMemFree(rg);
-                        return hr;
-                    }
-                }
-            }
-        }
-        if (!named.empty()) {
-            nm = (DISPID *)tt_CoTaskMemAlloc(named.size() * sizeof(DISPID));
-            if (!nm) {
+        if (!tt_poke_zero(pdispparams, sizeof(DISPPARAMS))) return E_INVALIDARG;
+        if (!params || (params->args.empty() && params->named_args.empty())) return S_OK;
+        /* Keep params + partial CoTaskMem copies under one undo: VariantCopy on VT_UNKNOWN/VT_DISPATCH may unwind. */
+        struct GetParamsCtx {
+            SharedBox<RecParams> params;
+            VARIANT *rg = nullptr;
+            size_t rg_done = 0;
+            DISPID *nm = nullptr;
+            ~GetParamsCtx()
+            {
                 if (rg) {
-                    for (size_t i = 0; i < args.size(); i++) tt_VariantClear(&rg[i]);
+                    for (size_t i = 0; i < rg_done; i++) tt_VariantClear(&rg[i]);
                     tt_CoTaskMemFree(rg);
                 }
-                return E_OUTOFMEMORY;
+                if (nm) tt_CoTaskMemFree(nm);
             }
-            memcpy(nm, named.data(), named.size() * sizeof(DISPID));
+        };
+        auto *ctx = new (std::nothrow) GetParamsCtx();
+        if (!ctx) return E_OUTOFMEMORY;
+        ctx->params = std::move(params);
+        tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<GetParamsCtx *>(p); });
+        auto fail = [&](HRESULT hr) { ctx_undo.end(); delete ctx; return hr; };
+
+        const size_t nargs = ctx->params->args.size();
+        const size_t nnamed = ctx->params->named_args.size();
+        if (nargs > 0) {
+            size_t rg_sz = 0;
+            if (!tt::checked_mul(nargs, sizeof(VARIANT), &rg_sz)) return fail(E_OUTOFMEMORY);
+            ctx->rg = (VARIANT *)tt_CoTaskMemAlloc(rg_sz);
+            if (!ctx->rg) return fail(E_OUTOFMEMORY);
+            memset(ctx->rg, 0, rg_sz);
+            for (size_t i = 0; i < nargs; i++) {
+                tt_VariantInit(&ctx->rg[i]);
+                if (ctx->params->args[i]) {
+                    HRESULT hr = tt_VariantCopy(&ctx->rg[i], &ctx->params->args[i]->v);
+                    if (hr < 0) return fail(hr);
+                }
+                ctx->rg_done = i + 1;
+            }
         }
-        pdispparams->rgvarg = rg;
-        pdispparams->cArgs = (UINT)args.size();
-        pdispparams->rgdispidNamedArgs = nm;
-        pdispparams->cNamedArgs = (UINT)named.size();
+        if (nnamed > 0) {
+            size_t nm_sz = 0;
+            if (!tt::checked_mul(nnamed, sizeof(DISPID), &nm_sz)) return fail(E_OUTOFMEMORY);
+            ctx->nm = (DISPID *)tt_CoTaskMemAlloc(nm_sz);
+            if (!ctx->nm) return fail(E_OUTOFMEMORY);
+            memcpy(ctx->nm, ctx->params->named_args.data(), nm_sz);
+        }
+        DISPPARAMS out{};
+        out.rgvarg = ctx->rg;
+        out.cArgs = (UINT)nargs;
+        out.rgdispidNamedArgs = ctx->nm;
+        out.cNamedArgs = (UINT)nnamed;
+        if (!tt_poke_copy(pdispparams, &out, sizeof(out))) return fail(E_INVALIDARG);
+        ctx->rg = nullptr;
+        ctx->nm = nullptr;
+        ctx_undo.end();
+        delete ctx;
         return S_OK;
     }
     HRESULT WINAPI GetRecordCount(ULONG *records) override
@@ -14847,9 +14888,11 @@ public:
             out0.rtTimelength = len;
             if (!tt_poke_copy(&out[0], &out0, sizeof(out0))) return E_POINTER;
             if (dst_buf) {
+                DWORD dlen = (DWORD)data.size();
                 if (!data.empty() && !tt_poke_copy(dst, data.data(), data.size())) return E_POINTER;
+                std::vector<uint8_t>().swap(data);   /* gone before guest SetLength() */
                 HRESULT hr;
-                { tt::AppCall app; hr = dst_buf->SetLength((DWORD)data.size()); }
+                { tt::AppCall app; hr = dst_buf->SetLength(dlen); }
                 if (hr < 0) return hr;
             }
         }
@@ -17532,11 +17575,12 @@ public:
         if (!safe_read_wstr(firstId, &ctx->first, true)) { ctx_undo.end(); delete ctx; return E_INVALIDARG; }
         pthread_mutex_lock(&mu_);
         if (!initialized_) { pthread_mutex_unlock(&mu_); ctx_undo.end(); delete ctx; return SPERR_UNINITIALIZED_; }
+        if (!tt::try_vec_grow(ctx->snap, tokens_.size())) { pthread_mutex_unlock(&mu_); ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
         ctx->snap = tokens_;
         ctx->opt = opt_attribs_;
         pthread_mutex_unlock(&mu_);
         ctx->clauses = sp_split_semi(ctx->opt);
-        ctx->ranked.reserve(ctx->snap.size());
+        if (!tt::try_vec_grow(ctx->ranked, ctx->snap.size())) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
         for (auto &b : ctx->snap) {
             ctx->ranked.emplace_back();
             Ranked &r = ctx->ranked.back();
@@ -17561,7 +17605,7 @@ public:
             return a.score > b.score;
         });
         std::vector<ComBox<ISpObjectToken_>> sorted;
-        sorted.reserve(ctx->ranked.size());
+        if (!tt::try_vec_grow(sorted, ctx->ranked.size())) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
         for (auto &r : ctx->ranked) sorted.push_back(std::move(r.tok));
         ctx_undo.end();
         delete ctx;

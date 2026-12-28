@@ -19208,3 +19208,6 @@ src/dshow_render.cpp                 ^test_h22_media_slots_1440\b
 src/mfsinks.cpp                      ^test_h22_media_slots_1440\b
 src/quartz.cpp                       ^test_h22_media_slots_1440\b
 tests/test_h22_media_slots_1440.c    ^test_h22_media_slots_1440\b
+src/p2_web_script_classes.cpp        ^test_h22_sax_err_1440\b
+src/p4_com_classes.cpp               ^test_h22_sax_err_1440\b
+tests/test_h22_sax_err_1440.c        ^test_h22_sax_err_1440\b

@@ -492,8 +492,8 @@ typedef struct {
     ULONG        (WINAPI *CalculateElapsedTime)(const FILETIME *, const FILETIME *, P8_ELAPSEDTIME *);
     INT          (WINAPI *CompareElapsedTime)(const P8_ELAPSEDTIME *, const P8_ELAPSEDTIME *, BOOL);
     const WCHAR *(WINAPI *GetUnknownString)(void);
-    BOOL         (WINAPI *FormDecoratedAsyncDeviceName)(WCHAR *, const WCHAR *, const WCHAR *);
-    BOOL         (WINAPI *ParseDecoratedAsyncDeviceName)(const WCHAR *, WCHAR *, WCHAR *);
+    HRESULT      (WINAPI *FormDecoratedAsyncDeviceName)(WCHAR *, DWORD, const void *);
+    void         (WINAPI *ParseDecoratedAsyncDeviceName)(const WCHAR *, void *);
 } p8_api_t;
 
 static p8_api_t g_api;
@@ -2684,13 +2684,19 @@ static void dir_mail_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             }
             P8_ELAPSEDTIME et = { (USHORT)(arg % 10u), (USHORT)((arg >> 4) % 24u),
                                   (USHORT)((arg >> 9) % 60u), (USHORT)((arg >> 15) % 60u) };
-            WCHAR eb[64] = { 0 }, dec[64] = { 0 }, dnm[32] = { 0 }, pnm[32] = { 0 };
+            struct { WCHAR DeviceName[129]; WCHAR ModemName[129]; } dev_in, dev_out;
+            memset(&dev_in, 0, sizeof(dev_in));
+            memset(&dev_out, 0, sizeof(dev_out));
+            wcscpy(dev_in.DeviceName, L"COM1");
+            wcscpy(dev_in.ModemName, L"Modem0");
+            WCHAR eb[64] = { 0 }, dec[264] = { 0 };
             USHORT n = g_api.ElapsedTimeString(&et, (arg & 1u) ? TRUE : FALSE, eb, 64);
-            BOOL f = g_api.FormDecoratedAsyncDeviceName(dec, L"Modem0", L"COM1");
-            BOOL p = f ? g_api.ParseDecoratedAsyncDeviceName(dec, dnm, pnm) : FALSE;
-            uint64_t h = hash_wstr(eb) ^ hash_wstr(dnm) ^ hash_wstr(pnm);
+            HRESULT fhr = g_api.FormDecoratedAsyncDeviceName(dec, 264, &dev_in);
+            if (SUCCEEDED(fhr)) g_api.ParseDecoratedAsyncDeviceName(dec, &dev_out);
+            int fp = (SUCCEEDED(fhr) && wcscmp(dev_out.DeviceName, L"COM1") == 0 && wcscmp(dev_out.ModemName, L"Modem0") == 0) ? 1 : 0;
+            uint64_t h = hash_wstr(eb) ^ hash_wstr(dev_out.DeviceName) ^ hash_wstr(dev_out.ModemName);
             sf_log_step(cfg, "dir_mail", seed, step, "util_fmt", (int64_t)n, 0,
-                        "fp=%d,h=%016llx", (f && p) ? 1 : 0, (unsigned long long)h);
+                        "fp=%d,h=%016llx", fp, (unsigned long long)h);
             break;
         }
         default: { /* activeds + adsldpc encode/decode roundtrip */

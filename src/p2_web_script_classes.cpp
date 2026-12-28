@@ -34242,21 +34242,27 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             if (check_abort() || !ch || len <= 0) return;
             static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
             size_t end_off = (final_pos_off != (size_t)-1) ? final_pos_off : raw_end;
-            auto emit_one = [&](const std::u16string &txt) {
-                if (txt.empty()) return;
+            auto emit_one = [&](const char *u8, size_t u8_len) {
+                tt::CallRefs cr;
+                WCHAR *gt = nullptr;
+                int32_t n = 0;
+                {   /* staged into cr, then gone before characters() / fail_parse() */
+                    std::u16string txt = tt_utf8_to_u16(std::string(u8, u8_len));
+                    if (txt.empty()) return;
+                    gt = stage_guest_wstr_s(cr, txt);
+                    n = (int32_t)txt.size();
+                }
                 int32_t sl = 1, sc = 1;
                 pos_at(is_v6 ? end_off : raw_start, &sl, &sc);
                 loc->set_pos(sl, sc);
-                tt::CallRefs cr;
-                WCHAR *gt = stage_guest_wstr_s(cr, txt);
                 if (!gt) { fail_parse(E_OUTOFMEMORY, kCb); return; }
                 HRESULT r;
-                { tt::AppCall app; r = ch->characters(gt, (int32_t)txt.size()); }
+                { tt::AppCall app; r = ch->characters(gt, n); }
                 if (cb_failed(r)) fail_parse(r, kCb);
             };
             bool can_slice = raw_utf8() && raw_end <= bytes->size() && raw_start < raw_end;
             if (!can_slice) {
-                emit_one(tt_utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len)));
+                emit_one(reinterpret_cast<const char *>(ch_utf8), (size_t)len);
                 return;
             }
             const char *raw = bytes->data() + raw_start;
@@ -34264,9 +34270,8 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             bool has_ent = (memchr(raw, '&', raw_len) != nullptr);
             if (!normalize_lb) {
                 /* Deliver raw un-normalized slice if no entity refs, else utf8 */
-                emit_one(has_ent
-                    ? tt_utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len))
-                    : tt_utf8_to_u16(std::string(raw, raw_len)));
+                if (has_ent) emit_one(reinterpret_cast<const char *>(ch_utf8), (size_t)len);
+                else emit_one(raw, raw_len);
                 return;
             }
             bool has_cr = false;
@@ -34276,7 +34281,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 }
             }
             if (!has_cr) {
-                emit_one(tt_utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len)));
+                emit_one(reinterpret_cast<const char *>(ch_utf8), (size_t)len);
                 return;
             }
             if (is_v6) {
@@ -34298,21 +34303,27 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                         continue;
                     }
                     size_t q = p;
-                    std::string chunk;
-                    while (q < raw_len && raw[q] != '\r') {
-                        chunk.push_back(raw[q++]);
+                    while (q < raw_len && raw[q] != '\r') q++;
+                    tt::CallRefs cr;
+                    WCHAR *gt = nullptr;
+                    int32_t n = 0;
+                    bool non_empty = false;
+                    {
+                        std::u16string txt = tt_utf8_to_u16(std::string(raw + p, q - p));
+                        if (!txt.empty()) {
+                            non_empty = true;
+                            gt = stage_guest_wstr_s(cr, txt);
+                            n = (int32_t)txt.size();
+                        }
                     }
-                    std::u16string txt = tt_utf8_to_u16(chunk);
-                    if (!txt.empty()) {
+                    if (non_empty) {
                         int32_t el = 1, ec = 1;
                         size_t pos_off = (q == raw_len) ? end_off : (raw_start + q);
                         pos_at(pos_off, &el, &ec);
                         loc->set_pos(el, ec);
-                        tt::CallRefs cr;
-                        WCHAR *gt = stage_guest_wstr_s(cr, txt);
                         if (!gt) { fail_parse(E_OUTOFMEMORY, kCb); return; }
                         HRESULT r;
-                        { tt::AppCall app; r = ch->characters(gt, (int32_t)txt.size()); }
+                        { tt::AppCall app; r = ch->characters(gt, n); }
                         if (cb_failed(r)) { fail_parse(r, kCb); return; }
                     }
                     p = q;
@@ -34327,33 +34338,42 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 size_t q = p;
                 int32_t adv = 0;
                 bool standalone_cr = false;
-                std::string chunk;
-                while (q < raw_len) {
-                    unsigned char b = (unsigned char)raw[q];
-                    if (b == '\r' && q + 1 < raw_len && raw[q + 1] == '\n') {
-                        chunk.push_back('\n');
-                        q += 2;
-                        adv += 2;
-                        break;
-                    }
-                    if (b == '\r') {
-                        chunk.push_back('\n');
+                tt::CallRefs cr;
+                WCHAR *gt = nullptr;
+                int32_t n = 0;
+                bool non_empty = false;
+                {
+                    std::string chunk;
+                    while (q < raw_len) {
+                        unsigned char b = (unsigned char)raw[q];
+                        if (b == '\r' && q + 1 < raw_len && raw[q + 1] == '\n') {
+                            chunk.push_back('\n');
+                            q += 2;
+                            adv += 2;
+                            break;
+                        }
+                        if (b == '\r') {
+                            chunk.push_back('\n');
+                            q++;
+                            standalone_cr = true;
+                            break;
+                        }
+                        chunk.push_back((char)b);
+                        if ((b & 0xC0u) != 0x80u) adv++;
                         q++;
-                        standalone_cr = true;
-                        break;
                     }
-                    chunk.push_back((char)b);
-                    if ((b & 0xC0u) != 0x80u) adv++;
-                    q++;
+                    std::u16string txt = tt_utf8_to_u16(chunk);
+                    if (!txt.empty()) {
+                        non_empty = true;
+                        gt = stage_guest_wstr_s(cr, txt);
+                        n = (int32_t)txt.size();
+                    }
                 }
-                std::u16string txt = tt_utf8_to_u16(chunk);
-                if (!txt.empty()) {
+                if (non_empty) {
                     loc->set_pos(cur_sl, col);
-                    tt::CallRefs cr;
-                    WCHAR *gt = stage_guest_wstr_s(cr, txt);
                     if (!gt) { fail_parse(E_OUTOFMEMORY, kCb); return; }
                     HRESULT r;
-                    { tt::AppCall app; r = ch->characters(gt, (int32_t)txt.size()); }
+                    { tt::AppCall app; r = ch->characters(gt, n); }
                     if (cb_failed(r)) { fail_parse(r, kCb); return; }
                 }
                 if (standalone_cr) { cur_sl++; col = 1; }
@@ -34367,9 +34387,9 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             if (!has_pending_chars) return;
             has_pending_chars = false;
             size_t s = pending_start, e = pending_end;
-            std::string u = std::move(pending_utf8);
+            /* Keep pending_utf8 inside heap-owned ctx across characters() so SEH unwind frees it with ctx. */
+            emit_chars_with_lb(s, e, reinterpret_cast<const xmlChar *>(pending_utf8.data()), (int)pending_utf8.size());
             pending_utf8.clear();
-            emit_chars_with_lb(s, e, reinterpret_cast<const xmlChar *>(u.data()), (int)u.size());
         }
     };
 
@@ -34543,15 +34563,13 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         ctx->flush_chars();
         if (ctx->check_abort()) return;
         static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
-        SaxParseCtx::ElemFrame frame;
-        if (!ctx->stack.empty()) {
-            frame = std::move(ctx->stack.back());
-            ctx->stack.pop_back();
-        }
-        if (!ctx->ch) return;
+        /* Keep the frame in heap-owned ctx->stack across endElement / endPrefixMapping so SEH unwind frees it with ctx. */
+        const bool has_frame = !ctx->stack.empty();
+        auto pop_frame = [&]() { if (has_frame) ctx->stack.pop_back(); };
+        if (!ctx->ch) { pop_frame(); return; }
         size_t off = ctx->cur_offset();
-        if (frame.self_close) {
-            ctx->loc->set_pos(frame.line, frame.col);
+        if (has_frame && ctx->stack.back().self_close) {
+            ctx->loc->set_pos(ctx->stack.back().line, ctx->stack.back().col);
         } else if (ctx->is_v6) {
             int32_t line = 1, col = 1;
             ctx->pos_at(off > 0 ? (off - 1) : 0, &line, &col);
@@ -34568,40 +34586,39 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             ctx->loc->set_pos(line, col);
         }
         bool report_ns = ctx->use_ns || !ctx->is_v6;
-        std::u16string eu = (report_ns && uri) ? tt_utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
-        std::u16string el_raw = localname ? tt_utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
-        std::u16string eq = prefix ? (tt_utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el_raw) : el_raw;
-        std::u16string el = report_ns ? el_raw : std::u16string();
         tt::CallRefs er;
-        WCHAR *geu = stage_guest_wstr_s(er, eu);
-        WCHAR *gel = stage_guest_wstr_s(er, el);
-        WCHAR *geq = stage_guest_wstr_s(er, eq);
-        if (!geu || !gel || !geq) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
+        WCHAR *geu, *gel, *geq;
+        int32_t neu, nel, neq;
+        {   /* staged into er, then gone before endElement() */
+            std::u16string eu = (report_ns && uri) ? tt_utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
+            std::u16string el_raw = localname ? tt_utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
+            std::u16string eq = prefix ? (tt_utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el_raw) : el_raw;
+            std::u16string el = report_ns ? el_raw : std::u16string();
+            geu = stage_guest_wstr_s(er, eu);
+            gel = stage_guest_wstr_s(er, el);
+            geq = stage_guest_wstr_s(er, eq);
+            neu = (int32_t)eu.size(); nel = (int32_t)el.size(); neq = (int32_t)eq.size();
+        }
+        if (!geu || !gel || !geq) { pop_frame(); ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
         HRESULT r;
-        { tt::AppCall app; r = ctx->ch->endElement(geu, (int32_t)eu.size(), gel, (int32_t)el.size(), geq, (int32_t)eq.size()); }
+        { tt::AppCall app; r = ctx->ch->endElement(geu, neu, gel, nel, geq, neq); }
         er.undo(geq); er.undo(gel); er.undo(geu);
-        if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
-        if (ctx->check_abort()) return;
-        if (ctx->is_v6) {
-            for (size_t i = 0; i < frame.prefixes.size(); i++) {
-                const std::u16string &pfx = frame.prefixes[i];
+        if (ctx->cb_failed(r)) { pop_frame(); ctx->fail_parse(r, kCb); return; }
+        if (ctx->check_abort()) { pop_frame(); return; }
+        if (has_frame) {
+            const size_t np = ctx->stack.back().prefixes.size();
+            for (size_t k = 0; k < np; k++) {
+                size_t idx = ctx->is_v6 ? k : (np - 1 - k);
+                const std::u16string &pfx = ctx->stack.back().prefixes[idx];
+                int32_t npfx = (int32_t)pfx.size();
                 WCHAR *gpfx = stage_guest_wstr_s(er, pfx);
-                if (!gpfx) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
-                { tt::AppCall app; r = ctx->ch->endPrefixMapping(gpfx, (int32_t)pfx.size()); }
+                if (!gpfx) { pop_frame(); ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
+                { tt::AppCall app; r = ctx->ch->endPrefixMapping(gpfx, npfx); }
                 er.undo(gpfx);
-                if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
-                if (ctx->check_abort()) return;
+                if (ctx->cb_failed(r)) { pop_frame(); ctx->fail_parse(r, kCb); return; }
+                if (ctx->check_abort()) { pop_frame(); return; }
             }
-        } else {
-            for (size_t i = frame.prefixes.size(); i > 0; i--) {
-                const std::u16string &pfx = frame.prefixes[i - 1];
-                WCHAR *gpfx = stage_guest_wstr_s(er, pfx);
-                if (!gpfx) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
-                { tt::AppCall app; r = ctx->ch->endPrefixMapping(gpfx, (int32_t)pfx.size()); }
-                er.undo(gpfx);
-                if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
-                if (ctx->check_abort()) return;
-            }
+            pop_frame();
         }
         ctx->prev_end_off = off;
     }
@@ -34675,26 +34692,32 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
         size_t off = ctx->cur_offset();
         size_t pos_off = (ctx->is_v6 && off > 0) ? (off - 1) : off;
-        std::u16string tgt = target ? tt_utf8_to_u16(reinterpret_cast<const char *>(target)) : std::u16string();
-        std::u16string dat = data ? tt_utf8_to_u16(reinterpret_cast<const char *>(data)) : std::u16string();
-        if (ctx->raw_utf8()) {
-            size_t pi_open = ctx->bytes->find("<?", ctx->prev_end_off);
-            if (pi_open != std::string::npos && pi_open < off && off >= 2) {
-                size_t ds = pi_open + 2 + (target ? strlen(reinterpret_cast<const char *>(target)) : 0);
-                while (ds < off - 2 && ((*ctx->bytes)[ds] == ' ' || (*ctx->bytes)[ds] == '\t' || (*ctx->bytes)[ds] == '\r' || (*ctx->bytes)[ds] == '\n')) ds++;
-                if (!ctx->is_v6) pos_off = ds;
-                if (!ctx->normalize_lb && ds <= off - 2) dat = tt_utf8_to_u16(ctx->bytes->substr(ds, (off - 2) - ds));
+        tt::CallRefs pr;
+        WCHAR *gtgt, *gdat;
+        int32_t ntgt, ndat;
+        {   /* staged into pr, then gone before processingInstruction() */
+            std::u16string tgt = target ? tt_utf8_to_u16(reinterpret_cast<const char *>(target)) : std::u16string();
+            std::u16string dat = data ? tt_utf8_to_u16(reinterpret_cast<const char *>(data)) : std::u16string();
+            if (ctx->raw_utf8()) {
+                size_t pi_open = ctx->bytes->find("<?", ctx->prev_end_off);
+                if (pi_open != std::string::npos && pi_open < off && off >= 2) {
+                    size_t ds = pi_open + 2 + (target ? strlen(reinterpret_cast<const char *>(target)) : 0);
+                    while (ds < off - 2 && ((*ctx->bytes)[ds] == ' ' || (*ctx->bytes)[ds] == '\t' || (*ctx->bytes)[ds] == '\r' || (*ctx->bytes)[ds] == '\n')) ds++;
+                    if (!ctx->is_v6) pos_off = ds;
+                    if (!ctx->normalize_lb && ds <= off - 2) dat = tt_utf8_to_u16(ctx->bytes->substr(ds, (off - 2) - ds));
+                }
             }
+            gtgt = stage_guest_wstr_s(pr, tgt);
+            gdat = stage_guest_wstr_s(pr, dat);
+            ntgt = (int32_t)tgt.size();
+            ndat = (int32_t)dat.size();
         }
         int32_t line = 1, col = 1;
         ctx->pos_at(pos_off, &line, &col);
         ctx->loc->set_pos(line, col);
-        tt::CallRefs pr;
-        WCHAR *gtgt = stage_guest_wstr_s(pr, tgt);
-        WCHAR *gdat = stage_guest_wstr_s(pr, dat);
         if (!gtgt || !gdat) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
         HRESULT r;
-        { tt::AppCall app; r = ctx->ch->processingInstruction(gtgt, (int32_t)tgt.size(), gdat, (int32_t)dat.size()); }
+        { tt::AppCall app; r = ctx->ch->processingInstruction(gtgt, ntgt, gdat, ndat); }
         if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
         ctx->prev_end_off = off;
     }
@@ -34721,12 +34744,17 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 int32_t line = 1, col = 1;
                 ctx->pos_at(cstart, &line, &col);
                 ctx->loc->set_pos(line, col);
-                std::u16string txt = tt_utf8_to_u16(ctx->bytes->substr(cstart, cend - cstart));
                 tt::CallRefs cr;
-                WCHAR *gt = stage_guest_wstr_s(cr, txt);
+                WCHAR *gt;
+                int32_t n;
+                {
+                    std::u16string txt = tt_utf8_to_u16(ctx->bytes->substr(cstart, cend - cstart));
+                    gt = stage_guest_wstr_s(cr, txt);
+                    n = (int32_t)txt.size();
+                }
                 if (!gt) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
                 HRESULT r;
-                { tt::AppCall app; r = ctx->lex->comment(gt, (int32_t)txt.size()); }
+                { tt::AppCall app; r = ctx->lex->comment(gt, n); }
                 if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
             } else if (have_raw && !ctx->is_v6 && memchr(ctx->bytes->data() + cstart, '\r', cend - cstart)) {
                 const char *raw = ctx->bytes->data() + cstart;
@@ -34737,23 +34765,32 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                     size_t q = p;
                     int32_t adv = 0;
                     bool standalone_cr = false;
-                    std::string chunk;
-                    while (q < raw_len) {
-                        unsigned char b = (unsigned char)raw[q];
-                        if (b == '\r' && q + 1 < raw_len && raw[q + 1] == '\n') { chunk.push_back('\n'); q += 2; adv += 2; break; }
-                        if (b == '\r') { chunk.push_back('\n'); q++; standalone_cr = true; break; }
-                        chunk.push_back((char)b);
-                        if ((b & 0xC0u) != 0x80u) adv++;
-                        q++;
+                    tt::CallRefs cr;
+                    WCHAR *gt = nullptr;
+                    int32_t n = 0;
+                    bool non_empty = false;
+                    {
+                        std::string chunk;
+                        while (q < raw_len) {
+                            unsigned char b = (unsigned char)raw[q];
+                            if (b == '\r' && q + 1 < raw_len && raw[q + 1] == '\n') { chunk.push_back('\n'); q += 2; adv += 2; break; }
+                            if (b == '\r') { chunk.push_back('\n'); q++; standalone_cr = true; break; }
+                            chunk.push_back((char)b);
+                            if ((b & 0xC0u) != 0x80u) adv++;
+                            q++;
+                        }
+                        std::u16string txt = tt_utf8_to_u16(chunk);
+                        if (!txt.empty()) {
+                            non_empty = true;
+                            gt = stage_guest_wstr_s(cr, txt);
+                            n = (int32_t)txt.size();
+                        }
                     }
-                    std::u16string txt = tt_utf8_to_u16(chunk);
-                    if (!txt.empty()) {
+                    if (non_empty) {
                         ctx->loc->set_pos(cur_sl, col);
-                        tt::CallRefs cr;
-                        WCHAR *gt = stage_guest_wstr_s(cr, txt);
                         if (!gt) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
                         HRESULT r;
-                        { tt::AppCall app; r = ctx->lex->comment(gt, (int32_t)txt.size()); }
+                        { tt::AppCall app; r = ctx->lex->comment(gt, n); }
                         if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
                     }
                     if (standalone_cr) { cur_sl++; col = 1; }
@@ -34764,12 +34801,17 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 int32_t line = 1, col = 1;
                 ctx->pos_at(ctx->is_v6 && have_raw ? off - 1 : cstart, &line, &col);   /* msxml6: the closing '>' (own-tests run6, wave_1263) */
                 ctx->loc->set_pos(line, col);
-                std::u16string txt = val ? tt_utf8_to_u16(reinterpret_cast<const char *>(val)) : std::u16string();
                 tt::CallRefs cr;
-                WCHAR *gt = stage_guest_wstr_s(cr, txt);
+                WCHAR *gt;
+                int32_t n;
+                {
+                    std::u16string txt = val ? tt_utf8_to_u16(reinterpret_cast<const char *>(val)) : std::u16string();
+                    gt = stage_guest_wstr_s(cr, txt);
+                    n = (int32_t)txt.size();
+                }
                 if (!gt) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
                 HRESULT r;
-                { tt::AppCall app; r = ctx->lex->comment(gt, (int32_t)txt.size()); }
+                { tt::AppCall app; r = ctx->lex->comment(gt, n); }
                 if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
             }
         }
@@ -35001,8 +35043,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             if (hr == S_OK && !had_err && ch_raw) {
                 if (!is_v6) loc->set_pos(0, 0);
                 { tt::AppCall app; hr = ch_raw->endDocument(); }
-                if ((is_v6 ? FAILED(hr) : (hr != S_OK)) && eh_p && probe_com_vtable(eh_p, 6))
-                    { tt::AppCall app; eh_p->fatalError(loc, kCbErr, hr); }
+                if ((is_v6 ? FAILED(hr) : (hr != S_OK)) && eh_p && probe_com_vtable(eh_p, 6)) {
+                    WCHAR *gerr = stage_guest_wstr_s(refs, kCbErr);
+                    { tt::AppCall app; eh_p->fatalError(loc, gerr, hr); }
+                    if (gerr) refs.undo(gerr);
+                }
                 if (is_v6 && SUCCEEDED(hr)) hr = S_OK;
             }
             refs.undo(loc_st);
@@ -35022,7 +35067,9 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                     IUnknown *loc = nullptr;
                     tt_p2_web_create_sax_locator(1, 1, nullptr, sys_w, kIID_ISAXLocator, reinterpret_cast<void **>(&loc));
                     if (loc) refs.hold(loc, release_com_safe);
-                    { tt::AppCall app; eh_p->fatalError(loc, kMsg, phr_err); }
+                    WCHAR *gmsg = stage_guest_wstr_s(refs, kMsg);
+                    { tt::AppCall app; eh_p->fatalError(loc, gmsg, phr_err); }
+                    if (gmsg) refs.undo(gmsg);
                     if (loc) refs.undo(loc);
                 }
                 if (vb_eh_p) tt_p2_web_sax_report_vb_error(vb_eh_p, 1, 1, sys_w, kMsg, phr_err);
@@ -35164,6 +35211,7 @@ public:
         else
             known = false;
         pthread_mutex_unlock(&mu_);
+        std::u16string().swap(p);   /* gone before guest_addref() */
         if (!known) return E_INVALIDARG;
         if (is_i4_prop) {
             pValue->vt = VT_I4;
@@ -35200,13 +35248,30 @@ public:
     }
     HRESULT WINAPI putProperty(const WCHAR *pProp, VARIANT val) override
     {
-        std::u16string p;
-        if (!safe_read_wstr(pProp, &p, false)) return E_INVALIDARG;
+        enum PropKind {
+            kUnknown, kMaxXmlSize, kMaxElemDepth, kLexical, kDecl,
+            kVbContent, kVbError, kVbDtd, kVbResolver, kSaxParent, kVbParent
+        } kind = kUnknown;
+        {   /* classify and free property name before any guest call that may unwind */
+            std::u16string p;
+            if (!safe_read_wstr(pProp, &p, false)) return E_INVALIDARG;
+            if (ascii_ieq_cstr(p, "max-xml-size")) kind = kMaxXmlSize;
+            else if (ascii_ieq_cstr(p, "max-element-depth")) kind = kMaxElemDepth;
+            else if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/lexical-handler")) kind = kLexical;
+            else if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/declaration-handler")) kind = kDecl;
+            else if (p == u"__vb_content_handler") kind = kVbContent;
+            else if (p == u"__vb_error_handler") kind = kVbError;
+            else if (p == u"__vb_dtd_handler") kind = kVbDtd;
+            else if (p == u"__vb_entity_resolver") kind = kVbResolver;
+            else if (p == u"__sax_filter_parent") kind = kSaxParent;
+            else if (p == u"__vb_filter_parent") kind = kVbParent;
+        }
+        if (kind == kUnknown) return E_INVALIDARG;
         SelfPinS<SAXXMLReaderObj> self_pin(this);
         VARIANT v;
         if (unwrap_byref_readonly(&val, &v) < 0) return E_INVALIDARG;
 
-        if (ascii_ieq_cstr(p, "max-xml-size") || ascii_ieq_cstr(p, "max-element-depth")) {
+        if (kind == kMaxXmlSize || kind == kMaxElemDepth) {
             if (v.vt == VT_UI4 && v.ulVal > (ULONG)INT32_MAX) return E_INVALIDARG;
             VARIANT conv; tt_VariantInit(&conv);
             HRESULT chr;
@@ -35214,7 +35279,7 @@ public:
             if (FAILED(chr)) return chr;
             int32_t iv = conv.lVal;
             if (iv < 0) return E_INVALIDARG;
-            if (ascii_ieq_cstr(p, "max-xml-size")) {
+            if (kind == kMaxXmlSize) {
                 if (iv > (is_msxml6_ ? 4194304 : 4194303)) return E_INVALIDARG;
                 pthread_mutex_lock(&mu_); max_xml_size_ = iv; pthread_mutex_unlock(&mu_);
             } else {
@@ -35231,7 +35296,7 @@ public:
         static const GUID kIID_ISAXDecl = { 0x862629AC, 0x771A, 0x47B2, { 0x83,0x37,0x4E,0x68,0x43,0xC1,0xBE,0x90 } };
         static const GUID kIID_IVBDecl  = { 0xE8917260, 0x7579, 0x4BE1, { 0xB5,0xDD,0x7A,0xFB,0xFA,0x6F,0x07,0x7B } };
 
-        if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/lexical-handler")) {
+        if (kind == kLexical) {
             if (v.vt != VT_EMPTY && v.vt != VT_UNKNOWN && v.vt != VT_DISPATCH) return E_INVALIDARG;
             ComBox<IUnknown> ns, nv, os, ov;
             if (raw) {
@@ -35255,7 +35320,7 @@ public:
             pin_box(refs, ov);
             return S_OK;
         }
-        if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/declaration-handler")) {
+        if (kind == kDecl) {
             if (v.vt != VT_EMPTY && v.vt != VT_UNKNOWN && v.vt != VT_DISPATCH) return E_INVALIDARG;
             ComBox<IUnknown> ns, nv, os, ov;
             if (raw) {
@@ -35279,22 +35344,17 @@ public:
             pin_box(refs, ov);
             return S_OK;
         }
-        if (p == u"__vb_content_handler" || p == u"__vb_error_handler" ||
-            p == u"__vb_dtd_handler" || p == u"__vb_entity_resolver" ||
-            p == u"__sax_filter_parent" || p == u"__vb_filter_parent") {
-            ComBox<IUnknown> nb, old;
-            if (raw) { guest_addref(raw); nb = adopt_com(raw); if (!nb) return E_OUTOFMEMORY; }
-            pthread_mutex_lock(&mu_);
-            if (p == u"__vb_content_handler") { old.swap(vb_content_); vb_content_ = std::move(nb); }
-            else if (p == u"__vb_error_handler") { old.swap(vb_error_); vb_error_ = std::move(nb); }
-            else if (p == u"__vb_dtd_handler") { old.swap(vb_dtd_); vb_dtd_ = std::move(nb); }
-            else if (p == u"__vb_entity_resolver") { old.swap(vb_resolver_); vb_resolver_ = std::move(nb); }
-            else if (p == u"__sax_filter_parent") { old.swap(sax_filter_parent_); sax_filter_parent_ = std::move(nb); }
-            else { old.swap(vb_filter_parent_); vb_filter_parent_ = std::move(nb); }
-            pthread_mutex_unlock(&mu_);
-            return S_OK;
-        }
-        return E_INVALIDARG;
+        ComBox<IUnknown> nb, old;
+        if (raw) { guest_addref(raw); nb = adopt_com(raw); if (!nb) return E_OUTOFMEMORY; }
+        pthread_mutex_lock(&mu_);
+        if (kind == kVbContent) { old.swap(vb_content_); vb_content_ = std::move(nb); }
+        else if (kind == kVbError) { old.swap(vb_error_); vb_error_ = std::move(nb); }
+        else if (kind == kVbDtd) { old.swap(vb_dtd_); vb_dtd_ = std::move(nb); }
+        else if (kind == kVbResolver) { old.swap(vb_resolver_); vb_resolver_ = std::move(nb); }
+        else if (kind == kSaxParent) { old.swap(sax_filter_parent_); sax_filter_parent_ = std::move(nb); }
+        else { old.swap(vb_filter_parent_); vb_filter_parent_ = std::move(nb); }
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
     }
     template <class T>
     static HRESULT get_com_slot(ComBox<T> &box, T **pp)
@@ -36288,35 +36348,31 @@ class MXWriterObj final : public IMXWriter_ {
     HRESULT flush_internal(bool force)
     {
         SelfPinS<MXWriterObj> self_pin(this);
-        ComBox<ISequentialStream_> stm;
-        std::u16string chunk_u16, enc;
+        tt::CallRefs refs;
+        ISequentialStream_ *stm_raw = nullptr;
+        void *gdata = nullptr;
+        ULONG gdata_len = 0;
         bool write_bom = false;
-        pthread_mutex_lock(&mu_);
-        if (out_stream_ && (force || buf_.size() >= 1024)) {
-            if (!buf_.empty()) {
-                stm = out_stream_;
-                chunk_u16.swap(buf_);
-                latch_stream_encoding_locked();
-                enc = active_encoding_;
-                if (!bom_written_) {
-                    bom_written_ = true;
-                    write_bom = bom_ && is_utf16_enc(enc);
+        {   /* stage bytes into refs and destroy STL strings before guest Write() calls */
+            ComBox<ISequentialStream_> stm;
+            std::u16string chunk_u16, enc;
+            pthread_mutex_lock(&mu_);
+            if (out_stream_ && (force || buf_.size() >= 1024)) {
+                if (!buf_.empty()) {
+                    stm = out_stream_;
+                    chunk_u16.swap(buf_);
+                    latch_stream_encoding_locked();
+                    enc = active_encoding_;
+                    if (!bom_written_) {
+                        bom_written_ = true;
+                        write_bom = bom_ && is_utf16_enc(enc);
+                    }
                 }
             }
-        }
-        pthread_mutex_unlock(&mu_);
-        if (stm && !chunk_u16.empty()) {
-            tt::CallRefs refs;
-            ISequentialStream_ *stm_raw = pin_box(refs, stm);
+            pthread_mutex_unlock(&mu_);
+            if (!stm || chunk_u16.empty()) return S_OK;
+            stm_raw = pin_box(refs, stm);
             if (!stm_raw) return E_OUTOFMEMORY;
-            if (write_bom) {
-                static const unsigned char kBom[2] = { 0xFF, 0xFE };
-                void *gbom = stage_guest_bytes_s(refs, kBom, 2);
-                if (!gbom) return E_OUTOFMEMORY;
-                ULONG wr = 0;
-                if (probe_com_vtable(stm_raw, 5)) { tt::AppCall app; (void)stm_raw->Write(gbom, 2, &wr); }
-                refs.undo(gbom);
-            }
             std::string data;
             if (is_utf16_enc(enc)) {
                 data.append(reinterpret_cast<const char *>(chunk_u16.data()), chunk_u16.size() * sizeof(char16_t));
@@ -36324,12 +36380,23 @@ class MXWriterObj final : public IMXWriter_ {
                 data = tt_u16_to_utf8(chunk_u16);
             }
             if (!data.empty() && probe_com_vtable(stm_raw, 5)) {
-                void *gdata = stage_guest_bytes_s(refs, data.data(), data.size());
+                gdata = stage_guest_bytes_s(refs, data.data(), data.size());
                 if (!gdata) return E_OUTOFMEMORY;
-                ULONG wr = 0;
-                tt::AppCall app;
-                return stm_raw->Write(gdata, (ULONG)data.size(), &wr);
+                gdata_len = (ULONG)data.size();
             }
+        }
+        if (write_bom) {
+            static const unsigned char kBom[2] = { 0xFF, 0xFE };
+            void *gbom = stage_guest_bytes_s(refs, kBom, 2);
+            if (!gbom) return E_OUTOFMEMORY;
+            ULONG wr = 0;
+            if (probe_com_vtable(stm_raw, 5)) { tt::AppCall app; (void)stm_raw->Write(gbom, 2, &wr); }
+            refs.undo(gbom);
+        }
+        if (gdata) {
+            ULONG wr = 0;
+            tt::AppCall app;
+            return stm_raw->Write(gdata, gdata_len, &wr);
         }
         return S_OK;
     }
@@ -36418,71 +36485,79 @@ class MXWriterObj final : public IMXWriter_ {
                           const WCHAR *qn, int32_t nQn, ISAXAttributes_ *pAttr)
     {
         SelfPinS<MXWriterObj> self_pin(this);
-        std::u16string u, l, q;
-        if (!read_sax_str(uri, nUri, false, &u) || !read_sax_str(ln, nLn, false, &l) || !read_sax_str(qn, nQn, false, &q))
-            return E_INVALIDARG;
-        const std::u16string &name = q;
+        {   /* heap-boxed across pAttr AppCalls and destroyed before flush_internal() */
+            struct StartElemData {
+                std::u16string u, l, q;
+                std::vector<std::pair<std::u16string, std::u16string>> attrs;
+            };
+            tt::CallRefs drefs;
+            auto *sd = new (std::nothrow) StartElemData();
+            if (!sd) return E_OUTOFMEMORY;
+            drefs.hold(sd, [](void *p) { delete static_cast<StartElemData *>(p); });
+            if (!read_sax_str(uri, nUri, false, &sd->u) || !read_sax_str(ln, nLn, false, &sd->l) || !read_sax_str(qn, nQn, false, &sd->q))
+                return E_INVALIDARG;
+            const std::u16string &name = sd->q;
 
-        /* Read attributes from guest ISAXAttributes OUTSIDE mu_! */
-        std::vector<std::pair<std::u16string, std::u16string>> attrs;
-        if (probe_com_vtable(pAttr, 14)) {
-            int32_t count = 0;
-            HRESULT lhr;
-            { tt::AppCall app; lhr = pAttr->getLength(&count); }
-            if (lhr >= 0 && count > 0) {
-                for (int32_t i = 0; i < count; i++) {
-                    const WCHAR *aq = nullptr, *av = nullptr;
-                    int32_t aql = 0, avl = 0;
-                    HRESULT qhr, vhr = E_FAIL;
-                    {
-                        tt::AppCall app;
-                        qhr = pAttr->getQName(i, &aq, &aql);
-                        if (qhr >= 0) vhr = pAttr->getValue(i, &av, &avl);
-                    }
-                    if (qhr >= 0 && vhr >= 0) {
-                        std::u16string aq_s, av_s;
-                        if (safe_read_wstr_len(aq, aql, &aq_s) && safe_read_wstr_len(av, avl, &av_s))
-                            attrs.push_back({ std::move(aq_s), std::move(av_s) });
+            /* Read attributes from guest ISAXAttributes OUTSIDE mu_! */
+            if (probe_com_vtable(pAttr, 14)) {
+                int32_t count = 0;
+                HRESULT lhr;
+                { tt::AppCall app; lhr = pAttr->getLength(&count); }
+                if (lhr >= 0 && count > 0) {
+                    for (int32_t i = 0; i < count; i++) {
+                        const WCHAR *aq = nullptr, *av = nullptr;
+                        int32_t aql = 0, avl = 0;
+                        HRESULT qhr, vhr = E_FAIL;
+                        {
+                            tt::AppCall app;
+                            qhr = pAttr->getQName(i, &aq, &aql);
+                            if (qhr >= 0) vhr = pAttr->getValue(i, &av, &avl);
+                        }
+                        if (qhr >= 0 && vhr >= 0) {
+                            std::u16string aq_s, av_s;
+                            if (safe_read_wstr_len(aq, aql, &aq_s) && safe_read_wstr_len(av, avl, &av_s))
+                                sd->attrs.push_back({ std::move(aq_s), std::move(av_s) });
+                        }
                     }
                 }
             }
-        }
 
-        ComBox<IUnknown> dom;
-        std::string dom_txt;
-        pthread_mutex_lock(&mu_);
-        if (out_is_dom_ && out_unk_) {
-            dom = out_unk_;
-            if (!dom_text_.empty()) { dom_txt = tt_u16_to_utf8(dom_text_); dom_text_.clear(); }
+            ComBox<IUnknown> dom;
+            std::string dom_txt;
+            pthread_mutex_lock(&mu_);
+            if (out_is_dom_ && out_unk_) {
+                dom = out_unk_;
+                if (!dom_text_.empty()) { dom_txt = tt_u16_to_utf8(dom_text_); dom_text_.clear(); }
+                pthread_mutex_unlock(&mu_);
+                tt::CallRefs refs;
+                IUnknown *dom_raw = pin_box(refs, dom);
+                if (!dom_raw) return E_OUTOFMEMORY;
+                std::vector<std::pair<std::string, std::string>> a8;
+                a8.reserve(sd->attrs.size());
+                for (const auto &kv : sd->attrs) a8.push_back({ tt_u16_to_utf8(kv.first), tt_u16_to_utf8(kv.second) });
+                return tt_msxml_sax_start_elem(dom_raw, tt_u16_to_utf8(sd->u).c_str(), tt_u16_to_utf8(name).c_str(), a8, dom_txt.c_str());
+            }
+            close_open_tag_locked();
+            latch_stream_encoding_locked();
+            if (!elem_had_child_.empty()) elem_had_child_.back() = true;
+            if (indent_ && !after_chars_ && (!buf_.empty() || !elem_had_child_.empty()))
+                append_indent_locked(elem_had_child_.size());
+            seen_root_ = true;
+            after_chars_ = false;
+            elem_had_child_.push_back(false);
+            buf_.push_back('<');
+            buf_.append(name);
+            for (const auto &kv : sd->attrs) {
+                buf_.push_back(' ');
+                buf_.append(kv.first);
+                buf_.append(u"=\"");
+                if (!is_v6_ && disable_esc_) append_raw_norm_lb(buf_, kv.second);
+                else append_escaped(buf_, kv.second, true, is_v6_);
+                buf_.push_back('"');
+            }
+            open_tag_ = true;
             pthread_mutex_unlock(&mu_);
-            tt::CallRefs refs;
-            IUnknown *dom_raw = pin_box(refs, dom);
-            if (!dom_raw) return E_OUTOFMEMORY;
-            std::vector<std::pair<std::string, std::string>> a8;
-            a8.reserve(attrs.size());
-            for (const auto &kv : attrs) a8.push_back({ tt_u16_to_utf8(kv.first), tt_u16_to_utf8(kv.second) });
-            return tt_msxml_sax_start_elem(dom_raw, tt_u16_to_utf8(u).c_str(), tt_u16_to_utf8(name).c_str(), a8, dom_txt.c_str());
         }
-        close_open_tag_locked();
-        latch_stream_encoding_locked();
-        if (!elem_had_child_.empty()) elem_had_child_.back() = true;
-        if (indent_ && !after_chars_ && (!buf_.empty() || !elem_had_child_.empty()))
-            append_indent_locked(elem_had_child_.size());
-        seen_root_ = true;
-        after_chars_ = false;
-        elem_had_child_.push_back(false);
-        buf_.push_back('<');
-        buf_.append(name);
-        for (const auto &kv : attrs) {
-            buf_.push_back(' ');
-            buf_.append(kv.first);
-            buf_.append(u"=\"");
-            if (!is_v6_ && disable_esc_) append_raw_norm_lb(buf_, kv.second);
-            else append_escaped(buf_, kv.second, true, is_v6_);
-            buf_.push_back('"');
-        }
-        open_tag_ = true;
-        pthread_mutex_unlock(&mu_);
         return flush_internal(false);
     }
 
@@ -36490,107 +36565,117 @@ class MXWriterObj final : public IMXWriter_ {
                         const WCHAR *qn, int32_t nQn)
     {
         SelfPinS<MXWriterObj> self_pin(this);
-        std::u16string u, l, q;
-        if (!read_sax_str(uri, nUri, false, &u) || !read_sax_str(ln, nLn, false, &l) || !read_sax_str(qn, nQn, false, &q))
-            return E_INVALIDARG;
-        const std::u16string &name = q;
-        ComBox<IUnknown> dom;
-        std::string dom_txt;
-        pthread_mutex_lock(&mu_);
-        if (out_is_dom_ && out_unk_) {
-            dom = out_unk_;
-            if (!dom_text_.empty()) { dom_txt = tt_u16_to_utf8(dom_text_); dom_text_.clear(); }
+        {
+            std::u16string u, l, q;
+            if (!read_sax_str(uri, nUri, false, &u) || !read_sax_str(ln, nLn, false, &l) || !read_sax_str(qn, nQn, false, &q))
+                return E_INVALIDARG;
+            const std::u16string &name = q;
+            ComBox<IUnknown> dom;
+            std::string dom_txt;
+            pthread_mutex_lock(&mu_);
+            if (out_is_dom_ && out_unk_) {
+                dom = out_unk_;
+                if (!dom_text_.empty()) { dom_txt = tt_u16_to_utf8(dom_text_); dom_text_.clear(); }
+                pthread_mutex_unlock(&mu_);
+                tt::CallRefs refs;
+                IUnknown *dom_raw = pin_box(refs, dom);
+                return dom_raw ? tt_msxml_sax_end_elem(dom_raw, dom_txt.c_str()) : E_OUTOFMEMORY;
+            }
+            bool had_child = false;
+            if (!elem_had_child_.empty()) {
+                had_child = elem_had_child_.back();
+                elem_had_child_.pop_back();
+            }
+            if (open_tag_) {
+                buf_.append(u"/>");
+                open_tag_ = false;
+            } else {
+                if (indent_ && had_child) append_indent_locked(elem_had_child_.size());
+                buf_.append(u"</");
+                buf_.append(name);
+                buf_.push_back('>');
+            }
+            after_chars_ = false;
             pthread_mutex_unlock(&mu_);
-            tt::CallRefs refs;
-            IUnknown *dom_raw = pin_box(refs, dom);
-            return dom_raw ? tt_msxml_sax_end_elem(dom_raw, dom_txt.c_str()) : E_OUTOFMEMORY;
         }
-        bool had_child = false;
-        if (!elem_had_child_.empty()) {
-            had_child = elem_had_child_.back();
-            elem_had_child_.pop_back();
-        }
-        if (open_tag_) {
-            buf_.append(u"/>");
-            open_tag_ = false;
-        } else {
-            if (indent_ && had_child) append_indent_locked(elem_had_child_.size());
-            buf_.append(u"</");
-            buf_.append(name);
-            buf_.push_back('>');
-        }
-        after_chars_ = false;
-        pthread_mutex_unlock(&mu_);
         return flush_internal(false);
     }
 
     HRESULT on_chars(const WCHAR *c, int32_t n, bool raw_no_norm, bool allow_null_in_v3 = true)
     {
-        std::u16string s;
-        if (!read_sax_str(c, n, allow_null_in_v3, &s)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_);
-        if (out_is_dom_) {
-            dom_text_.append(s);
+        {
+            std::u16string s;
+            if (!read_sax_str(c, n, allow_null_in_v3, &s)) return E_INVALIDARG;
+            pthread_mutex_lock(&mu_);
+            if (out_is_dom_) {
+                dom_text_.append(s);
+                pthread_mutex_unlock(&mu_);
+                return S_OK;
+            }
+            close_open_tag_locked();
+            latch_stream_encoding_locked();
+            after_chars_ = true;
+            if (raw_no_norm) buf_.append(s);
+            else if (in_cdata_ || disable_esc_) append_raw_norm_lb(buf_, s);
+            else append_escaped(buf_, s, false, is_v6_);
             pthread_mutex_unlock(&mu_);
-            return S_OK;
         }
-        close_open_tag_locked();
-        latch_stream_encoding_locked();
-        after_chars_ = true;
-        if (raw_no_norm) buf_.append(s);
-        else if (in_cdata_ || disable_esc_) append_raw_norm_lb(buf_, s);
-        else append_escaped(buf_, s, false, is_v6_);
-        pthread_mutex_unlock(&mu_);
         return flush_internal(false);
     }
 
     HRESULT on_ignorable_ws(const WCHAR *c, int32_t n)
     {
-        std::u16string s;
-        if (!read_sax_str(c, n, false, &s)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_);
-        close_open_tag_locked();
-        latch_stream_encoding_locked();
-        if (disable_esc_) append_raw_norm_lb(buf_, s);
-        else append_escaped(buf_, s, false, is_v6_);
-        pthread_mutex_unlock(&mu_);
+        {
+            std::u16string s;
+            if (!read_sax_str(c, n, false, &s)) return E_INVALIDARG;
+            pthread_mutex_lock(&mu_);
+            close_open_tag_locked();
+            latch_stream_encoding_locked();
+            if (disable_esc_) append_raw_norm_lb(buf_, s);
+            else append_escaped(buf_, s, false, is_v6_);
+            pthread_mutex_unlock(&mu_);
+        }
         return flush_internal(false);
     }
 
     HRESULT on_pi(const WCHAR *t, int32_t nt, const WCHAR *d, int32_t nd)
     {
-        std::u16string tgt, dat;
-        if (!read_sax_str(t, nt, false, &tgt) || !read_sax_str(d, nd, true, &dat)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_);
-        close_open_tag_locked();
-        if (!elem_had_child_.empty()) elem_had_child_.back() = true;
-        if (indent_ && !after_chars_ && (!buf_.empty() || !elem_had_child_.empty()))
-            append_indent_locked(elem_had_child_.size());
-        after_chars_ = false;
-        buf_.append(u"<?");
-        buf_.append(tgt);
-        if (!dat.empty()) { buf_.push_back(' '); buf_.append(dat); }
-        buf_.append(u"?>");
-        if (!indent_ && !seen_root_) buf_.append(u"\r\n");
-        pthread_mutex_unlock(&mu_);
+        {
+            std::u16string tgt, dat;
+            if (!read_sax_str(t, nt, false, &tgt) || !read_sax_str(d, nd, true, &dat)) return E_INVALIDARG;
+            pthread_mutex_lock(&mu_);
+            close_open_tag_locked();
+            if (!elem_had_child_.empty()) elem_had_child_.back() = true;
+            if (indent_ && !after_chars_ && (!buf_.empty() || !elem_had_child_.empty()))
+                append_indent_locked(elem_had_child_.size());
+            after_chars_ = false;
+            buf_.append(u"<?");
+            buf_.append(tgt);
+            if (!dat.empty()) { buf_.push_back(' '); buf_.append(dat); }
+            buf_.append(u"?>");
+            if (!indent_ && !seen_root_) buf_.append(u"\r\n");
+            pthread_mutex_unlock(&mu_);
+        }
         return flush_internal(false);
     }
 
     HRESULT on_comment(const WCHAR *c, int32_t n)
     {
-        std::u16string s;
-        if (!read_sax_str(c, n, false, &s)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_);
-        close_open_tag_locked();
-        if (!elem_had_child_.empty()) elem_had_child_.back() = true;
-        if (indent_ && !after_chars_ && (!buf_.empty() || !elem_had_child_.empty()))
-            append_indent_locked(elem_had_child_.size());
-        after_chars_ = false;
-        buf_.append(u"<!--");
-        buf_.append(s);
-        buf_.append(u"-->");
-        if (!indent_ && !seen_root_) buf_.append(u"\r\n");
-        pthread_mutex_unlock(&mu_);
+        {
+            std::u16string s;
+            if (!read_sax_str(c, n, false, &s)) return E_INVALIDARG;
+            pthread_mutex_lock(&mu_);
+            close_open_tag_locked();
+            if (!elem_had_child_.empty()) elem_had_child_.back() = true;
+            if (indent_ && !after_chars_ && (!buf_.empty() || !elem_had_child_.empty()))
+                append_indent_locked(elem_had_child_.size());
+            after_chars_ = false;
+            buf_.append(u"<!--");
+            buf_.append(s);
+            buf_.append(u"-->");
+            if (!indent_ && !seen_root_) buf_.append(u"\r\n");
+            pthread_mutex_unlock(&mu_);
+        }
         return flush_internal(false);
     }
 
