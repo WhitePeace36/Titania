@@ -2068,21 +2068,10 @@ void Renderer::wait_render()
 }
 static void join_unlocking_recursive(pthread_mutex_t *m, HANDLE th)
 {
-    struct Relock { pthread_mutex_t *m; unsigned depth; };
-    Relock *rl = new (std::nothrow) Relock{ m, 0 };
-    unsigned depth = 0;
-    while (pthread_mutex_unlock(m) == 0) depth++;
-    if (rl) rl->depth = depth;
-    tt::UnwindUndo relock(rl, [](void *p) {
-        auto *r = (Relock *)p;
-        if (!r) return;
-        while (r->depth--) pthread_mutex_lock(r->m);
-        delete r;
-    });
+    BaseFilter::RecursiveUnwindUnlock u;
+    u.unlock(m);
     thread_join(th);
-    relock.end();
-    delete rl;
-    while (depth--) pthread_mutex_lock(m);
+    u.relock();
 }
 static bool renderer_stream_now(Renderer *r, REFERENCE_TIME *out)
 {
@@ -2328,7 +2317,7 @@ void Renderer::deliver_eos()
     REFERENCE_TIME due;
     bool later;
     {
-        tt_unwind_entry u(&lock_, [](void *m) { tt_mutex_unlock_unwind((pthread_mutex_t *)m); });   /* the program's clock */
+        tt_unwind_entry u(&lock_, tt::unlock_held);   /* the program's clock */
         tt::AppCall app;
         due = eos_due_time();
         REFERENCE_TIME now = 0;
@@ -2347,7 +2336,7 @@ void Renderer::deliver_eos()
         }
         delete ctx;
         if (old_th) {
-            tt_unwind_entry u(&lock_, [](void *m) { tt_mutex_unlock_unwind((pthread_mutex_t *)m); });
+            tt_unwind_entry u(&lock_, tt::unlock_held);
             join_unlocking_recursive(&lock_, old_th);
         }
     }

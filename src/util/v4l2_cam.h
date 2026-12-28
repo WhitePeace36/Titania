@@ -390,7 +390,19 @@ static inline bool convert_frame(uint32_t src_fcc, const uint8_t *src, size_t sr
                 drow[x4 + 3] = 255;
             }
         }
-    } else if (src_fcc == V4L2_PIX_FMT_XRGB32 || src_fcc == V4L2_PIX_FMT_BGR32) {
+    } else if (src_fcc == V4L2_PIX_FMT_XRGB32) {
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t *srow = src + (size_t)y * row_bytes;
+            uint8_t *drow = bgra.get() + (size_t)y * bgra_row;
+            for (uint32_t x = 0; x < w; x++) {
+                size_t x4 = (size_t)x * 4u;
+                drow[x4 + 0] = srow[x4 + 3];
+                drow[x4 + 1] = srow[x4 + 2];
+                drow[x4 + 2] = srow[x4 + 1];
+                drow[x4 + 3] = 255;
+            }
+        }
+    } else if (src_fcc == V4L2_PIX_FMT_BGR32) {
         for (uint32_t y = 0; y < h; y++)
             memcpy(bgra.get() + (size_t)y * bgra_row, src + (size_t)y * row_bytes, bgra_row);
     }
@@ -485,7 +497,7 @@ class CamStream {
                 row[x4 + 3] = 255;
             }
         }
-        return convert_frame(V4L2_PIX_FMT_XRGB32, bgra.get(), bgra_sz, w_, h_, out_fmt_, out);
+        return convert_frame(V4L2_PIX_FMT_BGR32, bgra.get(), bgra_sz, w_, h_, out_fmt_, out);
     }
 
 public:

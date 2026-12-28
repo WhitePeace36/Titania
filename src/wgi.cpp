@@ -2012,6 +2012,7 @@ void reconcile()
             }
         }
     }
+    now_buf.reset();
     tt::UnwindUndo rw_u(rw, [](void *p) {
         auto *w = static_cast<ReconcileWork *>(p);
         for (size_t i = w->i_custom; i < w->gone_custom.size(); i++) w->gone_custom[i]->release();

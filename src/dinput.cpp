@@ -643,6 +643,7 @@ struct Device {
     int lt_code = -1, rt_code = -1;
     int lt_raw = 0, rt_raw = 0;               /* latest raw trigger readings under lock */
     DeviceT<WCHAR> *w = nullptr; DeviceT<char> *a = nullptr;
+    void *unk = nullptr;                      /* canonical IUnknown identity (first interface created) */
 
     ~Device() { pthread_mutex_destroy(&lock); }
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -945,15 +946,17 @@ bool Device::find_joy(tt_joy_info *out) const
         return false;
     }
     /* virtual pad without uniq (uinput/Steam Input): take the sole matching virtual pad connected after ours went */
-    bool cand[16] = {};
+    if (n <= 0) return false;
+    std::unique_ptr<uint8_t[]> cand(new (std::nothrow) uint8_t[(size_t)n]());
+    if (!cand) return false;
     for (int i = 0; i < n; i++)
-        cand[i] = joy_product(js[i]) == d.product.d1 && joy_place(js[i]).empty();
+        cand[(size_t)i] = (uint8_t)(joy_product(js[i]) == d.product.d1 && joy_place(js[i]).empty());
     int best = -1, matches = 0;
     pthread_mutex_lock(&di_lock);
     uint64_t gone = find_joy_stamp_locked(joy_gone_log, cur);
     if (gone) {
         for (int i = 0; i < n; i++) {
-            if (!cand[i]) continue;
+            if (!cand[(size_t)i]) continue;
             if (find_joy_stamp_locked(joy_added_log, js[i].id) > gone) { best = i; matches++; }
         }
     }
@@ -1345,7 +1348,8 @@ public:
         const GUID &riid = *piid;
         bool wide = sizeof(C) == 2;
         if (riid == IID_IUnknown) {
-            void *u = __atomic_load_n(&v_->w, __ATOMIC_ACQUIRE);
+            void *u = v_->unk;
+            if (!u) u = __atomic_load_n(&v_->w, __ATOMIC_ACQUIRE);
             if (!u) u = __atomic_load_n(&v_->a, __ATOMIC_ACQUIRE);
             *out = u;
             ((tt::IUnknown *)u)->AddRef();
@@ -1803,28 +1807,31 @@ public:
         if (joy) {                                            /* again: a change before the device got its events */
             pthread_mutex_lock(&dv->lock);
             uint32_t seen;
-            bool there;
+            bool there = true;
+            bool same = true;
             do {                                              /* read again if an event came meanwhile: it is newer */
+                same = dv->is_acquired && __atomic_load_n(&dv->d.joy_id, __ATOMIC_RELAXED) == joy_id;
+                if (!same) break;
                 seen = dv->joy_events;
                 pthread_mutex_unlock(&dv->lock);
                 there = tt_joy_state(joy_id, abs, keys);
                 test_acquire_gap(10);
                 pthread_mutex_lock(&dv->lock);
-            } while (there && seen != dv->joy_events);
-            if (there) {
-                if (dv->is_acquired) positions();
-                pthread_mutex_unlock(&dv->lock);
-            } else {
-                /* unplugged after the read above, before the device was in `acquired`: its removal notice found it
-                 * not listening. close_device notifies and removes the pad in one joystick-lock hold, so either this
-                 * read fails or the notice came after the push and set lost. Reported like an unplug right after
-                 * Acquire: DIERR_INPUTLOST once, then not acquired. */
-                if (dv->is_acquired) {
+                same = dv->is_acquired && __atomic_load_n(&dv->d.joy_id, __ATOMIC_RELAXED) == joy_id;
+            } while (there && same && seen != dv->joy_events);
+            if (same) {
+                if (there) {
+                    positions();
+                } else {
+                    /* unplugged after the read above, before the device was in `acquired`: its removal notice found it
+                     * not listening. close_device notifies and removes the pad in one joystick-lock hold, so either this
+                     * read fails or the notice came after the push and set lost. Reported like an unplug right after
+                     * Acquire: DIERR_INPUTLOST once, then not acquired. */
                     __atomic_store_n(&dv->lost, true, __ATOMIC_RELEASE);
                     dv->publish_snap_locked();
                 }
-                pthread_mutex_unlock(&dv->lock);
             }
+            pthread_mutex_unlock(&dv->lock);
         }
         if (excl_mouse) sync_excl_mouse();
         if (!hr && dv->version >= 0x800) update_raw_input_for(dv->d.kind);
@@ -3652,6 +3659,7 @@ public:
         if (!v) return DIERR_OUTOFMEMORY;
         DeviceT<C> *t = new (std::nothrow) DeviceT<C>(v);
         if (!t) { v->release(); return DIERR_OUTOFMEMORY; }
+        v->unk = t;
         if (sizeof(C) == 2) v->w = (DeviceT<WCHAR> *)(void *)t; else v->a = (DeviceT<char> *)(void *)t;
         *out = t;
         return DI_OK;
@@ -3798,6 +3806,7 @@ public:
             if (!v) { inst_undo.end(); matched_undo.end(); delete matched; return DIERR_OUTOFMEMORY; }
             DeviceT<C> *t = new (std::nothrow) DeviceT<C>(v);
             if (!t) { v->release(); inst_undo.end(); matched_undo.end(); delete matched; return DIERR_OUTOFMEMORY; }
+            v->unk = t;
             if (sizeof(C) == 2) v->w = (DeviceT<WCHAR> *)(void *)t; else v->a = (DeviceT<char> *)(void *)t;
             DWORD rem = (DWORD)(matched->size() - 1 - i);
             tt::UnwindUndo undo(t, [](void *p) { static_cast<DeviceT<C> *>(p)->Release(); });

@@ -1195,7 +1195,21 @@ public:
     FrameRef fill_, fill_raw_;   /* next_ and next_raw_ while prepare() fills them, outside frame_lock_ */
     LONG w_ = 0, h_ = 0, arx_ = 0, ary_ = 0;
     RECT src_ = {}, dst_ = {};
+    MFVideoNormalizedRect_ norm_src_ = { 0.0f, 0.0f, 1.0f, 1.0f };
+    bool norm_src_set_ = false;
     bool src_default_ = true, dst_default_ = true;
+    void apply_norm_src_locked()
+    {
+        if (!norm_src_set_ || w_ <= 0 || h_ <= 0) return;
+        LONG l = (LONG)(norm_src_.left * (float)w_);
+        LONG t = (LONG)(norm_src_.top * (float)h_);
+        LONG ri = (LONG)(norm_src_.right * (float)w_);
+        LONG bo = (LONG)(norm_src_.bottom * (float)h_);
+        if (ri <= l && l < w_) ri = l + 1;
+        if (bo <= t && t < h_) bo = t + 1;
+        src_ = { l, t, ri, bo };
+        src_default_ = false;
+    }
     DWORD ar_mode_ = 0, border_ = 0, color_key_ = 0;
     /* windowed */
     HWND hwnd_ = nullptr, drain_ = nullptr, owner_ = nullptr;
@@ -1769,8 +1783,12 @@ public:
                 LONG th = v1->rcTarget.bottom - v1->rcTarget.top;
                 if (tw > 0 && th > 0) { arx_ = tw; ary_ = th; }
             }
-            src_ = { 0, 0, w_, h_ };
-            src_default_ = true;
+            if (norm_src_set_) {
+                apply_norm_src_locked();
+            } else {
+                src_ = { 0, 0, w_, h_ };
+                src_default_ = true;
+            }
             if (windowed()) dst_default_ = true;   /* Win11: a new connection fits the window's client area again */
             raw_bih_ = *b;
             raw_bih_.biSize = sizeof(BITMAPINFOHEADER_);
@@ -2091,7 +2109,7 @@ public:
         }
         if (kind_ == KIND_VMR9 && mode_ == VMRMode_Renderless) { if (had_new || is_repaint) present(); return; }
         if (kind_ == KIND_VMR7 && mode_ == VMRMode_Renderless) { if (had_new || is_repaint) present7(); return; }
-        HWND h = windowed() ? hwnd_ : clip_;
+        HWND h = windowed() ? hwnd_ : tt::locked_copy(lock_, clip_);
         if (!h) return;
         HDC dc = w32.GetDC(h);
         if (!dc) return;
@@ -3697,6 +3715,7 @@ HRESULT BasicVideoImpl::SetSourcePosition(LONG l, LONG t, LONG w, LONG h)
     tt::ScopedLock lk(r->frame_lock_);
     if ((int64_t)l + (int64_t)w > (int64_t)r->w_ || (int64_t)t + (int64_t)h > (int64_t)r->h_) return E_INVALIDARG;
     r->src_ = { l, t, l + w, t + h };
+    r->norm_src_set_ = false;
     r->src_default_ = !l && !t && w == r->w_ && h == r->h_;   /* Win11: the whole frame is the default source */
     return S_OK;
 }
@@ -3713,6 +3732,7 @@ HRESULT BasicVideoImpl::SetDefaultSourcePosition()
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
     tt::ScopedLock lk(r->frame_lock_);
     r->src_ = { 0, 0, r->w_, r->h_ };
+    r->norm_src_set_ = false;
     r->src_default_ = true;
     return S_OK;
 }
@@ -4002,6 +4022,7 @@ HRESULT WindowlessControl::SetVideoPosition(const RECT *src, const RECT *dst)
     if (src) {
         if (src->left < 0 || src->top < 0 || src->right <= src->left || src->bottom <= src->top || (r->w_ && (src->right > r->w_ || src->bottom > r->h_))) return E_INVALIDARG;
         r->src_ = *src;
+        r->norm_src_set_ = false;
         r->src_default_ = false;
     }
     if (dst) {
@@ -4370,23 +4391,37 @@ HRESULT EvrDisplay::GetNativeVideoSize(SIZE *video, SIZE *ar)
 HRESULT EvrDisplay::GetIdealVideoSize(SIZE *mn, SIZE *mx)
 {
     if (!mn && !mx) return E_POINTER;
-    if (mn) *mn = { 1, 1 };
-    if (mx) *mx = { w32.GetSystemMetrics(0), w32.GetSystemMetrics(1) };
+    if ((mn && !tt_mem_writable(mn, sizeof(*mn))) || (mx && !tt_mem_writable(mx, sizeof(*mx)))) return E_POINTER;
+    SIZE vmn = { 1, 1 };
+    SIZE vmx = { w32.GetSystemMetrics(0), w32.GetSystemMetrics(1) };
+    if (mn && !tt_poke_copy(mn, &vmn, sizeof vmn)) return E_POINTER;
+    if (mx && !tt_poke_copy(mx, &vmx, sizeof vmx)) return E_POINTER;
     return S_OK;
 }
 HRESULT EvrDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *src, const RECT *dst)
 {
     if (!src && !dst) return E_POINTER;
+    if (src && !tt_mem_readable(src, sizeof *src)) return E_POINTER;
     if (dst && !tt_mem_readable(dst, sizeof *dst)) return E_POINTER;   /* does not raise (Win11 26100) */
     MFVideoNormalizedRect_ s;
     RECT d;
-    if (src) { s = *src; src = &s; }   /* read before the lock: a bad pointer raises in the caller */
-    if (dst) { d = *dst; dst = &d; }
+    if (src) {
+        if (!tt_peek_copy(&s, src, sizeof s)) return E_POINTER;
+        src = &s;
+    }
+    if (dst) {
+        if (!tt_peek_copy(&d, dst, sizeof d)) return E_POINTER;
+        dst = &d;
+    }
     tt::ScopedLock l(r->frame_lock_);
     if (src) {
-        if (src->left < 0 || src->top < 0 || src->right > 1 || src->bottom > 1 || src->left >= src->right || src->top >= src->bottom) return E_INVALIDARG;
-        r->src_ = { (LONG)(src->left * r->w_), (LONG)(src->top * r->h_), (LONG)(src->right * r->w_), (LONG)(src->bottom * r->h_) };
-        r->src_default_ = false;
+        if (!(src->left >= 0.0f && src->top >= 0.0f && src->right <= 1.0f && src->bottom <= 1.0f &&
+              src->left < src->right && src->top < src->bottom))
+            return E_INVALIDARG;
+        r->norm_src_ = *src;
+        r->norm_src_set_ = true;
+        if (r->w_ > 0 && r->h_ > 0) r->apply_norm_src_locked();
+        else r->src_default_ = false;
     }
     if (dst) {
         if (dst->left > dst->right || dst->top > dst->bottom) return E_INVALIDARG;
@@ -4402,7 +4437,9 @@ HRESULT EvrDisplay::GetVideoPosition(MFVideoNormalizedRect_ *src, RECT *dst)
     RECT d;
     {
         tt::ScopedLock l(r->frame_lock_);
-        if (r->w_ && r->h_ && !r->src_default_)
+        if (r->norm_src_set_)
+            s = r->norm_src_;
+        else if (r->w_ && r->h_ && !r->src_default_)
             s = { (float)r->src_.left / r->w_, (float)r->src_.top / r->h_, (float)r->src_.right / r->w_, (float)r->src_.bottom / r->h_ };
         d = r->dst_;
     }
@@ -4417,7 +4454,12 @@ HRESULT EvrDisplay::SetAspectRatioMode(DWORD m)
     r->ar_mode_ = (m & 1) ? 1 : 0;   /* MFVideoARMode_PreservePicture: letterboxed */
     return S_OK;
 }
-HRESULT EvrDisplay::GetAspectRatioMode(DWORD *m) { if (!m) return E_POINTER; *m = r->ar_mode_; return S_OK; }
+HRESULT EvrDisplay::GetAspectRatioMode(DWORD *m)
+{
+    if (!m || !tt_mem_writable(m, sizeof(*m))) return E_POINTER;
+    DWORD v = tt::locked_copy(r->frame_lock_, r->ar_mode_);
+    return tt_poke_copy(m, &v, sizeof v) ? S_OK : E_POINTER;
+}
 HRESULT EvrDisplay::SetVideoWindow(HWND hwnd)
 {
     if (!w32.IsWindow(hwnd)) return E_INVALIDARG;
@@ -4425,10 +4467,15 @@ HRESULT EvrDisplay::SetVideoWindow(HWND hwnd)
     r->clip_ = hwnd;
     return S_OK;
 }
-HRESULT EvrDisplay::GetVideoWindow(HWND *hwnd) { if (!hwnd) return E_POINTER; *hwnd = r->clip_; return S_OK; }
+HRESULT EvrDisplay::GetVideoWindow(HWND *hwnd)
+{
+    if (!hwnd || !tt_mem_writable(hwnd, sizeof(*hwnd))) return E_POINTER;
+    HWND h = tt::locked_copy(r->lock_, r->clip_);
+    return tt_poke_copy(hwnd, &h, sizeof h) ? S_OK : E_POINTER;
+}
 HRESULT EvrDisplay::RepaintVideo()
 {
-    if (!r->clip_) return S_OK;
+    if (!tt::locked_copy(r->lock_, r->clip_)) return S_OK;
     r->output();
     return S_OK;
 }
@@ -4470,7 +4517,12 @@ HRESULT EvrDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *s
     return S_OK;
 }
 HRESULT EvrDisplay::SetBorderColor(DWORD c) { tt::ScopedLock l(r->frame_lock_); r->border_ = c; return S_OK; }
-HRESULT EvrDisplay::GetBorderColor(DWORD *c) { if (!c) return E_POINTER; *c = r->border_; return S_OK; }
+HRESULT EvrDisplay::GetBorderColor(DWORD *c)
+{
+    if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
+    DWORD v = tt::locked_copy(r->frame_lock_, r->border_);
+    return tt_poke_copy(c, &v, sizeof v) ? S_OK : E_POINTER;
+}
 HRESULT EvrConfig::SetNumberOfStreams(DWORD n)
 {
     if (n < 1 || n > 16) return E_INVALIDARG;
@@ -4479,7 +4531,13 @@ HRESULT EvrConfig::SetNumberOfStreams(DWORD n)
     r->streams_ = n;
     return S_OK;
 }
-HRESULT EvrConfig::GetNumberOfStreams(DWORD *n) { if (!n) return E_POINTER; const DWORD c = tt::locked_copy(r->lock_, r->streams_); *n = c ? c : 1; return S_OK; }
+HRESULT EvrConfig::GetNumberOfStreams(DWORD *n)
+{
+    if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
+    const DWORD c = tt::locked_copy(r->lock_, r->streams_);
+    DWORD v = c ? c : 1;
+    return tt_poke_copy(n, &v, sizeof v) ? S_OK : E_POINTER;
+}
 
 HRESULT EvrDisplay::SetRenderingPrefs(DWORD f)
 {

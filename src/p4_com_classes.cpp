@@ -20420,15 +20420,21 @@ class SpVoiceObj final : public ISpVoice_ {
                 if (site) {
                     tt::UnwindUndo site_undo(site, [](void *p) { static_cast<SpTTSEngineSiteObj *>(p)->Release(); });
                     if (!job->parsed.frags.empty()) {
-                        GuestBuf text_g, frags_g;
+                        struct SpeakStage { GUID fmt; WAVEFORMATEX_ wfx; };
+                        GuestBuf text_g, frags_g, speak_g;
                         WCHAR *g_text = text_g.alloc_wstr(job->text);
                         size_t nfrags = job->parsed.frags.size();
                         SPVTEXTFRAG_ *g_frags = g_text
                             ? static_cast<SPVTEXTFRAG_ *>(frags_g.alloc(nfrags * sizeof(SPVTEXTFRAG_), false))
                             : nullptr;
-                        if (!g_text || !g_frags) {
+                        auto *g_speak = (g_text && g_frags)
+                            ? static_cast<SpeakStage *>(speak_g.alloc(sizeof(SpeakStage), false))
+                            : nullptr;
+                        if (!g_text || !g_frags || !g_speak) {
                             hr = E_OUTOFMEMORY;
                         } else {
+                            g_speak->fmt = fmt;
+                            g_speak->wfx = wfx;
                             for (size_t i = 0; i < nfrags; i++) {
                                 g_frags[i] = job->parsed.frags[i];
                                 size_t off = g_frags[i].ulTextSrcOffset;
@@ -20442,7 +20448,7 @@ class SpVoiceObj final : public ISpVoice_ {
                             job->self->evq_.push_events(&ev_start, 1);
                             {
                                 tt::AppCall app;
-                                hr = eng->Speak(job->dwFlags & SPF_NLP_MASK_, fmt, &wfx, g_frags,
+                                hr = eng->Speak(job->dwFlags & SPF_NLP_MASK_, g_speak->fmt, &g_speak->wfx, g_frags,
                                                 static_cast<ISpTTSEngineSite_ *>(site));
                             }
                             SPEVENT_ ev_end{};
@@ -21217,7 +21223,7 @@ public:
         job->vol = volume_;
         job->stm = out_stream_;
         job->pace = out_is_audio_;
-        ULONG n = (last_queued_ = 1);
+        ULONG n = ++last_queued_;
         job->stream_num = n;
         speaking_ = true;
         speaking_unwound_.store(false, std::memory_order_relaxed);

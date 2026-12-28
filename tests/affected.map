@@ -19481,3 +19481,19 @@ src/p3_nobuiltin_a.cpp                ^test_h24_com_1440\b
 src/p2_launcher_ui_classes.cpp        ^test_h24_com_1440\b
 src/p4_tail_w1.cpp                    ^test_h24_com_1440\b
 tests/test_h24_com_1440.c             ^test_h24_com_1440\b
+# test_h24_media_1440: Hunt-24 Media & Input + Class B dshow tt_unwind_locks
+src/dinput.cpp                        ^test_h24_media_1440\b
+src/dsound_internal.h                 ^test_h24_media_1440\b
+src/dsound.cpp                        ^test_h24_media_1440\b
+src/dshow.h                           ^test_h24_media_1440\b
+src/dshow_base.cpp                    ^test_h24_media_1440\b
+src/dshow_render.cpp                  ^test_h24_media_1440\b
+src/hid.cpp                           ^test_h24_media_1440\b
+src/mf_video_classes.cpp              ^test_h24_media_1440\b
+src/p4_com_classes.cpp                ^test_h24_media_1440\b
+src/xinput.cpp                        ^test_h24_media_1440\b
+src/wgi.cpp                           ^test_h24_media_1440\b
+src/mmdevapi.cpp                      ^test_h24_media_1440\b
+src/util/v4l2_cam.h                   ^test_h24_media_1440\b
+src/avicap32.cpp                      ^test_h24_media_1440\b
+tests/test_h24_media_1440.c           ^test_h24_media_1440\b

@@ -1193,19 +1193,27 @@ static WINAPI __attribute__((noinline, cold)) bool region_unlock_extra_ms(Shared
 }
 static WINAPI __attribute__((noinline, cold)) void play_dmos_and_unlock_ms(Buffer *b)
 {
-    std::vector<FxBox *> dmos;
+    std::vector<FxBox *> *dmos = nullptr;
     tt::CallRefs refs;
     for (FxSlot &s : b->fx) {
         if (s.inplace() && s.obj() && s.box) {
+            if (!dmos) {
+                dmos = new (std::nothrow) std::vector<FxBox *>();
+                if (!dmos) break;
+            }
             s.box->pin();
             FxBox *raw = s.box.b;
-            refs.hold(raw, [](void *p) { auto *x = (FxBox *)p; if (!x->core) { tt::AppCall a; x->unpin(); } else x->unpin(); });
-            dmos.push_back(raw);
+            refs.hold(raw, [](void *p) { static_cast<FxBox *>(p)->unpin(); });
+            dmos->push_back(raw);
         }
     }
     b->fx_lock.unlock();
+    if (!dmos) return;
+    tt::UnwindUndo dmos_u(dmos, [](void *p) { delete static_cast<std::vector<FxBox *> *>(p); });
     /* application effects: a new Play is a discontinuity; their code runs outside the buffer and device locks */
-    for (FxBox *raw : dmos) app_dmo_discontinuity(raw->obj);
+    for (FxBox *raw : *dmos) app_dmo_discontinuity(raw->obj);
+    dmos_u.end();
+    delete dmos;
 }
 
 HRESULT WINAPI TT_NOSP Buffer::GetCaps(DSBCAPS *caps)
@@ -1750,11 +1758,11 @@ HRESULT WINAPI Buffer::GetObjectInPath(const GUID &obj, DWORD index, const GUID 
             }
     }
     if (!raw || !raw->obj) {
-        if (raw) { if (!raw->core) { tt::AppCall a; raw->unpin(); } else raw->unpin(); }
+        if (raw) raw->unpin();
         return DSERR_OBJECTNOTFOUND;
     }
     tt::CallRefs refs;
-    refs.hold(raw, [](void *p) { auto *b = (FxBox *)p; if (!b->core) { tt::AppCall a; b->unpin(); } else b->unpin(); });
+    refs.hold(raw, [](void *p) { static_cast<FxBox *>(p)->unpin(); });
     if (!raw->core) {
         if (!tt_probe_com_slots(raw->obj, { 0 }, false)) { *out = nullptr; return E_NOINTERFACE; }
         tt::AppCall a;

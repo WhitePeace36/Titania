@@ -4,7 +4,9 @@
 #include "wasapi_com.h"
 #include "mmcss.h"
 #include "util/audio_keep.h"
+#include "util/com_box.h"
 #include "util/known_wait.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <math.h>
 #include <mutex>
@@ -377,11 +379,17 @@ struct DsLock {
         for (;;) {
             if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            tt_futex_wait(lk, 2u, NULL);
+            while (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+                tt_ns_blocked--;
+                tt_nosuspend_leave(); tt_nosuspend_enter();
+                tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            }
+            if (__atomic_load_n(lk, __ATOMIC_RELAXED) == 2u)
+                tt_futex_wait(lk, 2u, NULL);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         }
     }
-    static WINAPI __attribute__((noinline, cold)) void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 1); }
+    static WINAPI __attribute__((noinline, cold)) void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 0x7fffffff); }
     static WINAPI __attribute__((noinline, cold)) void nosuspend_leave_slow(void) { tt_nosuspend_leave_slow(); }
     __attribute__((always_inline)) void lock()
     {
@@ -430,11 +438,22 @@ struct FxBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (core && core->dmo) dmo_detach(core->dmo);
-            tt_program_call prog;
-            if (inplace) inplace->Release();
-            if (obj) obj->Release();
+            FxCore *c = core;
+            tt::IUnknown *ip = inplace;
+            tt::IUnknown *ob = obj;
+            if (c && c->dmo) dmo_detach(c->dmo);
             delete this;
+            if (!c) {
+                tt_program_call prog;
+                tt::UnwindUndo ob_undo(ob, [](void *p) { if (p) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+                if (ip) tt::com_release_safe(ip);
+                ob_undo.end();
+                if (ob) tt::com_release_safe(ob);
+            } else {
+                tt_program_call prog;
+                if (ip) ip->Release();
+                if (ob) ob->Release();
+            }
         }
     }
 };

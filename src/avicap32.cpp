@@ -12,8 +12,10 @@
 #include "util/acp_cut.h"
 #include "util/code_ptr.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/v4l2_cam.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -28,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -304,7 +307,9 @@ struct CapWindowState {
     LONG_PTR user_data = 0;
     bool     connected = false;
     UINT     driver_index = 0;
-    int      v4l_fd = -1;
+    uint64_t cam_gen = 0;
+    std::string dev_path;
+    std::unique_ptr<tt_cam::CamStream> cam;
     std::string driver_name;
     std::string driver_ver;
 
@@ -354,13 +359,7 @@ struct CapWindowState {
         parms.fAbortRightMouse = TRUE;
     }
 
-    ~CapWindowState()
-    {
-        if (v4l_fd >= 0) {
-            close(v4l_fd);
-            v4l_fd = -1;
-        }
-    }
+    ~CapWindowState() = default;
 };
 
 static pthread_mutex_t g_cap_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -395,18 +394,50 @@ static CapWindowState *get_or_create_state_locked(HWND hwnd)
     return st;
 }
 
-static void disconnect_driver_locked(CapWindowState *st)
+static std::unique_ptr<tt_cam::CamStream> disconnect_driver_locked(CapWindowState *st)
 {
-    if (st->v4l_fd >= 0) {
-        close(st->v4l_fd);
-        st->v4l_fd = -1;
-    }
+    st->cam_gen++;
+    std::unique_ptr<tt_cam::CamStream> old_cam = std::move(st->cam);
+    st->dev_path.clear();
     st->connected = false;
     st->preview = false;
     st->overlay = false;
     st->capturing = false;
     st->driver_name.clear();
     st->driver_ver.clear();
+    return old_cam;
+}
+
+static uint32_t bih_to_cam_fmt(const BITMAPINFOHEADER_ &bih)
+{
+    if (bih.biCompression == tt_cam::FMT_YUY2) return tt_cam::FMT_YUY2;
+    if (bih.biCompression == tt_cam::FMT_NV12) return tt_cam::FMT_NV12;
+    if (bih.biCompression == BI_RGB_) {
+        if (bih.biBitCount == 32) return tt_cam::FMT_RGB32;
+        if (bih.biBitCount == 24) return tt_cam::FMT_RGB24;
+    }
+    return tt_cam::FMT_RGB24;
+}
+
+static size_t bih_frame_bytes(const BITMAPINFOHEADER_ &bih)
+{
+    if (bih.biSizeImage) return bih.biSizeImage;
+    if (bih.biWidth == 0 && bih.biHeight == 0) return (size_t)(320u * 240u * 3u);
+    if (bih.biWidth <= 0 || bih.biHeight == 0 || bih.biHeight == std::numeric_limits<LONG>::min()) return 0;
+    uint32_t w = (uint32_t)bih.biWidth;
+    uint32_t h = bih.biHeight > 0 ? (uint32_t)bih.biHeight : (uint32_t)(-bih.biHeight);
+    if (bih.biCompression == BI_RGB_) {
+        uint32_t bpp = bih.biBitCount ? bih.biBitCount : 24u;
+        uint64_t bits = 0;
+        if (__builtin_mul_overflow((uint64_t)w, (uint64_t)bpp, &bits)) return 0;
+        if (bits > std::numeric_limits<uint64_t>::max() - 31ull) return 0;
+        uint64_t stride = ((bits + 31ull) / 32ull) * 4ull;
+        uint64_t tot = 0;
+        if (__builtin_mul_overflow(stride, (uint64_t)h, &tot)) return 0;
+        if (tot == 0 || tot > SIZE_MAX) return 0;
+        return (size_t)tot;
+    }
+    return tt_cam::output_frame_bytes(bih_to_cam_fmt(bih), w, h);
 }
 
 static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -451,48 +482,51 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp >= MAX_VFW_DRIVERS) return FALSE;
         UINT idx = (UINT)wp;
         V4lDriverInfo info;
-        int fd = -1;
+        bool is_mock = false;
         const char *hooks = getenv("TITANIA_TEST_HOOKS");
         if (idx == 0 && hooks && !strcmp(hooks, "1") && getenv("TITANIA_TEST_AVICAP_MOCK")) {
             info.name = "TestCapture";
             info.version = "1.0";
+            is_mock = true;
         } else if (query_v4l_driver(idx, info)) {
-            fd = open(info.dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+            int fd = open(info.dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
             if (fd < 0) return FALSE;
             struct stat sb {};
-            if (fstat(fd, &sb) < 0 || !S_ISCHR(sb.st_mode)) {
-                close(fd);
-                return FALSE;
-            }
+            bool ok = (fstat(fd, &sb) == 0 && S_ISCHR(sb.st_mode));
+            close(fd);
+            if (!ok) return FALSE;
         } else {
             return FALSE;
         }
 
+        std::unique_ptr<tt_cam::CamStream> old_cam;
         pthread_mutex_lock(&g_cap_lock);
         CapWindowState *st = get_or_create_state_locked(hwnd);
         if (!st) {
             pthread_mutex_unlock(&g_cap_lock);
-            if (fd >= 0) close(fd);
             return FALSE;
         }
-        disconnect_driver_locked(st);
-        st->v4l_fd = fd;
+        old_cam = disconnect_driver_locked(st);
+        st->dev_path = is_mock ? std::string() : info.dev_path;
         st->driver_index = idx;
         st->driver_name = info.name;
         st->driver_ver = info.version;
         st->connected = true;
         pthread_mutex_unlock(&g_cap_lock);
+        old_cam.reset();
         return TRUE;
     }
     case WM_CAP_DRIVER_DISCONNECT_: {
         bool was_connected = false;
+        std::unique_ptr<tt_cam::CamStream> old_cam;
         pthread_mutex_lock(&g_cap_lock);
         auto it = g_cap_windows.find(hwnd);
         if (it != g_cap_windows.end() && it->second->connected) {
             was_connected = true;
-            disconnect_driver_locked(it->second);
+            old_cam = disconnect_driver_locked(it->second);
         }
         pthread_mutex_unlock(&g_cap_lock);
+        old_cam.reset();
         return was_connected ? TRUE : FALSE;
     }
     case WM_CAP_DRIVER_GET_NAMEA_:
@@ -580,10 +614,12 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return FALSE;
         std::vector<uint8_t> fmt((size_t)wp);
         memcpy(fmt.data(), (const void *)lp, (size_t)wp);
+        std::unique_ptr<tt_cam::CamStream> old_cam;
         pthread_mutex_lock(&g_cap_lock);
         CapWindowState *st = get_or_create_state_locked(hwnd);
-        if (st) st->video_fmt = std::move(fmt);
+        if (st) { st->video_fmt = std::move(fmt); st->cam_gen++; old_cam = std::move(st->cam); }
         pthread_mutex_unlock(&g_cap_lock);
+        old_cam.reset();
         return st ? TRUE : FALSE;
     }
     case WM_CAP_SET_PREVIEW_: {
@@ -735,32 +771,86 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CAP_GRAB_FRAME_NOSTOP_: {
         CAPVIDEOCALLBACK_ frame_cb = nullptr;
         bool connected = false;
-        DWORD img_size = 0;
+        BITMAPINFOHEADER_ bih {};
+        bih.biSize = sizeof(BITMAPINFOHEADER_);
+        bih.biWidth = 320;
+        bih.biHeight = 240;
+        bih.biPlanes = 1;
+        bih.biBitCount = 24;
+        bih.biCompression = BI_RGB_;
+        bih.biSizeImage = 320u * 240u * 3u;
+        std::string dev_path;
+        std::unique_ptr<tt_cam::CamStream> cam;
+        uint64_t cam_gen = 0;
+        std::vector<uint8_t> cam_pixels;
+        bool grabbed_v4l = false;
         pthread_mutex_lock(&g_cap_lock);
         auto it = g_cap_windows.find(hwnd);
         if (it != g_cap_windows.end() && it->second->connected) {
+            CapWindowState *st = it->second;
             connected = true;
-            if (msg == WM_CAP_GRAB_FRAME_) it->second->preview = false;
-            it->second->frames_captured++;
-            frame_cb = (CAPVIDEOCALLBACK_)it->second->cb_frame;
-            if (it->second->video_fmt.size() >= sizeof(BITMAPINFOHEADER_)) {
-                BITMAPINFOHEADER_ bih {};
-                memcpy(&bih, it->second->video_fmt.data(), sizeof bih);
-                img_size = bih.biSizeImage;
+            if (msg == WM_CAP_GRAB_FRAME_) st->preview = false;
+            st->frames_captured++;
+            frame_cb = (CAPVIDEOCALLBACK_)st->cb_frame;
+            if (st->video_fmt.size() >= sizeof(BITMAPINFOHEADER_))
+                memcpy(&bih, st->video_fmt.data(), sizeof bih);
+            if (frame_cb && !st->dev_path.empty()) {
+                dev_path = st->dev_path;
+                cam_gen = st->cam_gen;
+                cam = std::move(st->cam);
             }
         }
         pthread_mutex_unlock(&g_cap_lock);
         if (!connected) return FALSE;
         if (frame_cb) {
-            if (!tt_code_callable((const void *)frame_cb)) return FALSE;
-            DWORD buf_sz = std::min(img_size ? img_size : 320u * 240u * 3u, 16u * 1024u * 1024u);
-            BYTE *frame = (BYTE *)tt_heap_alloc(buf_sz, true);
+            if (!tt_code_callable((const void *)frame_cb)) {
+                if (cam) {
+                    pthread_mutex_lock(&g_cap_lock);
+                    auto rit = g_cap_windows.find(hwnd);
+                    if (rit != g_cap_windows.end() && rit->second->connected &&
+                        rit->second->cam_gen == cam_gen && !rit->second->cam)
+                        rit->second->cam = std::move(cam);
+                    pthread_mutex_unlock(&g_cap_lock);
+                }
+                return FALSE;
+            }
+            if (!dev_path.empty()) {
+                if (!cam) cam.reset(new (std::nothrow) tt_cam::CamStream());
+                if (cam) {
+                    uint32_t req_w = bih.biWidth > 0 ? (uint32_t)bih.biWidth : 320u;
+                    uint32_t req_h = bih.biHeight > 0 ? (uint32_t)bih.biHeight
+                                   : (bih.biHeight < 0 && bih.biHeight != std::numeric_limits<LONG>::min() ? (uint32_t)(-bih.biHeight) : 240u);
+                    uint32_t out_fmt = bih_to_cam_fmt(bih);
+                    if (!cam->is_open() || cam->out_format() != out_fmt) {
+                        tt_cam::CamDevice dev;
+                        dev.dev_path = dev_path;
+                        dev.synthetic = false;
+                        cam->open(dev, req_w, req_h, out_fmt);
+                    }
+                    if (cam->is_open())
+                        grabbed_v4l = cam->grab_frame(cam_pixels, 250, nullptr);
+                    pthread_mutex_lock(&g_cap_lock);
+                    auto rit = g_cap_windows.find(hwnd);
+                    if (rit != g_cap_windows.end() && rit->second->connected &&
+                        rit->second->cam_gen == cam_gen && !rit->second->cam)
+                        rit->second->cam = std::move(cam);
+                    pthread_mutex_unlock(&g_cap_lock);
+                    cam.reset();
+                }
+            }
+            size_t buf_sz = grabbed_v4l && !cam_pixels.empty() ? cam_pixels.size() : bih_frame_bytes(bih);
+            if (!buf_sz || buf_sz > (size_t)std::numeric_limits<DWORD>::max() || !tt::try_alloc_probe(buf_sz))
+                return FALSE;
+            BYTE *frame = (BYTE *)tt_heap_alloc(buf_sz, !grabbed_v4l);
             if (!frame) return FALSE;
+            if (grabbed_v4l && !cam_pixels.empty())
+                memcpy(frame, cam_pixels.data(), buf_sz);
+            std::vector<uint8_t>().swap(cam_pixels);
             tt::GuestScratch<VIDEOHDR_> hdr;
             if (!hdr) { tt_heap_free(frame); return FALSE; }
             hdr->lpData = frame;
-            hdr->dwBufferLength = buf_sz;
-            hdr->dwBytesUsed = buf_sz;
+            hdr->dwBufferLength = (DWORD)buf_sz;
+            hdr->dwBytesUsed = (DWORD)buf_sz;
             hdr->dwFlags = 1; /* VHDR_DONE */
             {
                 tt::UnwindUndo u_frame(frame, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });

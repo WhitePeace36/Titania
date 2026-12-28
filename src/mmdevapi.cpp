@@ -281,7 +281,7 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(i);
         if (!piid) return E_POINTER;
@@ -504,7 +504,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION;
         auto *a = new (std::nothrow) AudioSesActivator();
@@ -836,8 +836,8 @@ TT_EXPORTS("audioses", audioses,
 
 namespace {
 
-HRESULT class_name(const char16_t *n, HSTRING *out) { if (!out) return E_POINTER; return tt_hstring_create(n, out); }
-HRESULT trust(int *t) { if (!t) return E_POINTER; *t = 0; /* BaseTrust */ return S_OK; }
+HRESULT class_name(const char16_t *n, HSTRING *out) { if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER; return tt_hstring_create(n, out); }
+HRESULT trust(int *t) { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = 0; /* BaseTrust */ return S_OK; }
 
 /* the default endpoint's device interface path; no default endpoint: an empty string */
 std::u16string interface_path(int flow, const WCHAR *id)
@@ -848,7 +848,7 @@ std::u16string interface_path(int flow, const WCHAR *id)
 
 HRESULT default_id(int flow, int role, HSTRING *out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (role != 0 /* Default */ && role != 1 /* Communications */) return E_INVALIDARG;
     IMMDeviceEnumerator_ *en = enumerator();
@@ -864,7 +864,7 @@ HRESULT default_id(int flow, int role, HSTRING *out)
 
 HRESULT selector(int kind, HSTRING *out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     static const char16_t *const cls[3] = { u"{E6327CAD-DCEC-4949-AE8A-991E976A79D2}", u"{2EEF81BE-33FA-4800-9670-1CD474972C3F}",
                                             u"{E5323777-F976-4F5B-9B55-B94699C46E44}" /* KSCATEGORY_VIDEO_CAMERA */ };
     std::u16string s = std::u16string(u"System.Devices.InterfaceClassGuid:=\"") + cls[kind] +
@@ -884,8 +884,8 @@ public:
         return class_name(flow_ ? u"Windows.Media.Devices.DefaultAudioCaptureDeviceChangedEventArgs" : u"Windows.Media.Devices.DefaultAudioRenderDeviceChangedEventArgs", n);
     }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_Id(HSTRING *v) override { if (!v) return E_POINTER; *v = nullptr; return id_.empty() ? S_OK : tt_hstring_create(id_.c_str(), v); }
-    HRESULT WINAPI get_Role(int *v) override { if (!v) return E_POINTER; *v = role_; return S_OK; }
+    HRESULT WINAPI get_Id(HSTRING *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = nullptr; return id_.empty() ? S_OK : tt_hstring_create(id_.c_str(), v); }
+    HRESULT WINAPI get_Role(int *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = role_; return S_OK; }
 };
 
 /* handler lists per direction; tokens are unique across both */
@@ -912,7 +912,7 @@ class Listener final : public tt_wmm::IMMNotificationClient_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(i);
         if (!piid) return E_POINTER;
@@ -1044,7 +1044,7 @@ public:
     /* a static object of the process: references do not matter */
     HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(i);
         if (!piid) return E_POINTER;
@@ -1058,7 +1058,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_IMediaDeviceStatics }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }   /* a static class */
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return E_NOTIMPL; }   /* a static class */
 } media_device;
 
 HRESULT get_media_device(const GUID &iid, void **out) { return media_device.QueryInterface(iid, out); }

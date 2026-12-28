@@ -16,6 +16,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/sent_messages.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <vector>
@@ -784,30 +785,78 @@ public:
         pthread_cond_broadcast(&cond_cv_);
         tt_mutex_unlock_plain(&cond_mu_);
     }
+    /* Unwind-safe temporary full unlock of a recursive mutex that may be tracked in tt_unwind_locks.
+     * Clears matching tt_unwind_locks entries atomically under NoStop while unlocked so TerminateThread
+     * or SEH unwind from guest callbacks never double-unlocks or blocks in pthread_mutex_lock during unwind. */
+    struct RecursiveUnwindUnlock {
+        static constexpr unsigned kCap = sizeof(tt_unwind_locks.e) / sizeof(*tt_unwind_locks.e);
+        pthread_mutex_t *m_ = nullptr;
+        unsigned depth_ = 0;
+        unsigned saved_[kCap];
+        unsigned nsaved_ = 0;
+        void unlock(pthread_mutex_t *m)
+        {
+            m_ = m;
+            depth_ = 0;
+            nsaved_ = 0;
+            tt::NoStop ns;
+            unsigned n = tt_unwind_locks.n;
+            if (n > kCap) n = kCap;
+            for (unsigned i = 0; i < n; i++) {
+                if (tt_unwind_locks.e[i].obj == (void *)m) {
+                    tt_unwind_locks.e[i].obj = nullptr;
+                    saved_[nsaved_++] = i;
+                }
+            }
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            while (pthread_mutex_unlock(m) == 0) depth_++;
+        }
+        void relock()
+        {
+            if (!m_ || !depth_) return;
+            unsigned d = depth_;
+            depth_ = 0;
+            if (tt_mutex_is_region(m_)) {
+                for (unsigned i = 0; i < d; i++) pthread_mutex_lock(m_);
+                tt::NoStop ns;
+                for (unsigned k = 0; k < nsaved_; k++)
+                    if (saved_[k] < tt_unwind_locks.n) tt_unwind_locks.e[saved_[k]].obj = (void *)m_;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            } else {
+                tt::NoStop ns;
+                tt_mutex_lock_blocked(m_);
+                for (unsigned i = 1; i < d; i++) tt_mutex_lock_plain(m_);
+                for (unsigned k = 0; k < nsaved_; k++)
+                    if (saved_[k] < tt_unwind_locks.n) tt_unwind_locks.e[saved_[k]].obj = (void *)m_;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            }
+            nsaved_ = 0;
+        }
+    };
     /* lock_ held (any recursion depth >= 1): unwinds lock_ completely while waiting on non-recursive cond_mu_ */
     void cond_wait_until(const struct timespec *until)
     {
+        RecursiveUnwindUnlock u;
         pthread_mutex_lock(&cond_mu_);
         uint64_t gen = cond_gen_;
-        unsigned depth = 0;
-        while (pthread_mutex_unlock(&lock_) == 0) depth++;
+        u.unlock(&lock_);
         while (cond_gen_ == gen) {
             int r = until ? pthread_cond_clockwait(&cond_cv_, &cond_mu_, CLOCK_MONOTONIC, until)
                           : pthread_cond_wait(&cond_cv_, &cond_mu_);
             if (r) break;
         }
         pthread_mutex_unlock(&cond_mu_);
-        for (unsigned i = 0; i < depth; i++) pthread_mutex_lock(&lock_);
+        u.relock();
     }
     void cond_wait() { cond_wait_until(nullptr); }
     /* one turn of a wait for a thread that can be calling the program (util/sent_messages.h), lock_ as in cond_wait() */
     void cond_wait_answering(DWORD ms = 10)
     {
         cond_wait_ms(ms < 10 ? ms : 10);
-        unsigned depth = 0;
-        while (pthread_mutex_unlock(&lock_) == 0) depth++;
+        RecursiveUnwindUnlock u;
+        u.unlock(&lock_);
         tt::answer_sent_messages();
-        while (depth--) pthread_mutex_lock(&lock_);
+        u.relock();
     }
     void cond_wait_ms(DWORD ms)
     {

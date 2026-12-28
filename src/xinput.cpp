@@ -1179,6 +1179,8 @@ void *input_thread(void *)
     std::vector<std::pair<uint32_t, std::string>> resolve;
     std::vector<tt_joy_event> ev_batch;
     ev_batch.reserve(64);
+    std::vector<std::pair<tt_joy_listener, void *>> ls_snap;
+    std::vector<std::pair<tt_joy_batch_listener, void *>> bls_snap;
     int filter_wd = -1;
     std::string filter_dir, filter_base;
     uint64_t seen_filter_gen = 0;
@@ -1293,9 +1295,8 @@ void *input_thread(void *)
                 continue;
             }
             ev_batch.clear();
-            std::pair<tt_joy_listener, void *> ls_snap[16];
-            std::pair<tt_joy_batch_listener, void *> bls_snap[16];
-            size_t nls = 0, nbls = 0;
+            ls_snap.clear();
+            bls_snap.clear();
             for (ssize_t k = 0; k < r / (ssize_t)sizeof *evs; k++) {
                 const input_event &e = evs[k];
                 if (e.type == EV_SYN && e.code == SYN_REPORT) commit(*p, true, &ev_batch);
@@ -1314,11 +1315,11 @@ void *input_thread(void *)
                 else apply(*p, e.type, e.code, e.value, &ev_batch);
             }
             if (!ev_batch.empty()) {
-                for (const auto &l : xi.listeners) if (nls < 16) ls_snap[nls++] = l;
-                for (const auto &b : xi.batch_listeners) if (nbls < 16) bls_snap[nbls++] = b;
+                ls_snap = xi.listeners;
+                bls_snap = xi.batch_listeners;
             }
             pthread_mutex_unlock(&xi.lock);
-            if (!ev_batch.empty()) dispatch_staged(ev_batch, ls_snap, nls, bls_snap, nbls);
+            if (!ev_batch.empty()) dispatch_staged(ev_batch, ls_snap.data(), ls_snap.size(), bls_snap.data(), bls_snap.size());
         }
     }
     return nullptr;

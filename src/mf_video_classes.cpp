@@ -722,37 +722,42 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
     int enc_w_ = 0, enc_h_ = 0, enc_in_fmt_ = -1;
     bool enc_vaapi_ = false;
     int64_t enc_pts_ = 0;
-    struct EncodedPkt { tt::TryBuf data; int64_t ts; int64_t dur; };
+    struct EncTsEntry { int64_t pts; int64_t ts; int64_t dur; bool has_ts; bool has_dur; };
+    std::vector<EncTsEntry> enc_ts_q_;
+    size_t enc_ts_head_ = 0;
+    struct EncodedPkt { tt::TryBuf data; int64_t ts; int64_t dur; bool has_ts; bool has_dur; };
     std::vector<EncodedPkt> encoded_q_;
     size_t encoded_head_ = 0;
 
     bool encoded_empty_locked() const { return encoded_head_ >= encoded_q_.size(); }
-    bool encoded_push_back_locked(tt::TryBuf &&pkt, int64_t ts, int64_t dur)
+    bool encoded_push_back_locked(tt::TryBuf &&pkt, int64_t ts, int64_t dur, bool has_ts, bool has_dur)
     {
         if (encoded_head_ > 0 && encoded_head_ >= encoded_q_.size()) {
             encoded_q_.clear();
             encoded_head_ = 0;
         }
         if (!tt::try_vec_grow(encoded_q_, encoded_q_.size() + 1)) return false;
-        encoded_q_.push_back({ std::move(pkt), ts, dur });
+        encoded_q_.push_back({ std::move(pkt), ts, dur, has_ts, has_dur });
         return true;
     }
-    bool encoded_push_front_locked(tt::TryBuf &&pkt, int64_t ts, int64_t dur)
+    bool encoded_push_front_locked(tt::TryBuf &&pkt, int64_t ts, int64_t dur, bool has_ts, bool has_dur)
     {
         if (encoded_head_ > 0) {
-            encoded_q_[--encoded_head_] = { std::move(pkt), ts, dur };
+            encoded_q_[--encoded_head_] = { std::move(pkt), ts, dur, has_ts, has_dur };
             return true;
         }
         if (!tt::try_vec_grow(encoded_q_, encoded_q_.size() + 1)) return false;
-        encoded_q_.insert(encoded_q_.begin(), { std::move(pkt), ts, dur });
+        encoded_q_.insert(encoded_q_.begin(), { std::move(pkt), ts, dur, has_ts, has_dur });
         return true;
     }
-    void encoded_pop_front_locked(tt::TryBuf &out, LONGLONG *ts, LONGLONG *dur)
+    void encoded_pop_front_locked(tt::TryBuf &out, LONGLONG *ts, LONGLONG *dur, bool *has_ts = nullptr, bool *has_dur = nullptr)
     {
         auto &e = encoded_q_[encoded_head_++];
         out = std::move(e.data);
         if (ts) *ts = e.ts;
         if (dur) *dur = e.dur;
+        if (has_ts) *has_ts = e.has_ts;
+        if (has_dur) *has_dur = e.has_dur;
         if (encoded_head_ >= encoded_q_.size()) {
             encoded_q_.clear();
             encoded_head_ = 0;
@@ -761,6 +766,43 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
             for (size_t i = 0; i < rem; ++i) encoded_q_[i] = std::move(encoded_q_[encoded_head_ + i]);
             encoded_q_.resize(rem);
             encoded_head_ = 0;
+        }
+    }
+    bool enc_ts_push_locked(int64_t pts, int64_t ts, int64_t dur, bool has_ts, bool has_dur)
+    {
+        if (enc_ts_head_ > 0 && enc_ts_head_ >= enc_ts_q_.size()) {
+            enc_ts_q_.clear();
+            enc_ts_head_ = 0;
+        }
+        if (!tt::try_vec_grow(enc_ts_q_, enc_ts_q_.size() + 1)) return false;
+        enc_ts_q_.push_back({ pts, ts, dur, has_ts, has_dur });
+        return true;
+    }
+    void enc_ts_take_locked(int64_t pkt_pts, int64_t &ts, int64_t &dur, bool &has_ts, bool &has_dur)
+    {
+        ts = 0; dur = 0; has_ts = false; has_dur = false;
+        if (enc_ts_head_ >= enc_ts_q_.size()) return;
+        size_t idx = enc_ts_head_;
+        for (size_t i = enc_ts_head_; i < enc_ts_q_.size(); i++) {
+            if (enc_ts_q_[i].pts == pkt_pts) { idx = i; break; }
+        }
+        ts = enc_ts_q_[idx].ts;
+        dur = enc_ts_q_[idx].dur;
+        has_ts = enc_ts_q_[idx].has_ts;
+        has_dur = enc_ts_q_[idx].has_dur;
+        if (idx == enc_ts_head_) {
+            enc_ts_head_++;
+        } else {
+            enc_ts_q_.erase(enc_ts_q_.begin() + (ptrdiff_t)idx);
+        }
+        if (enc_ts_head_ >= enc_ts_q_.size()) {
+            enc_ts_q_.clear();
+            enc_ts_head_ = 0;
+        } else if (enc_ts_head_ >= 64 && enc_ts_head_ * 2 >= enc_ts_q_.size()) {
+            size_t rem = enc_ts_q_.size() - enc_ts_head_;
+            for (size_t k = 0; k < rem; k++) enc_ts_q_[k] = enc_ts_q_[enc_ts_head_ + k];
+            enc_ts_q_.resize(rem);
+            enc_ts_head_ = 0;
         }
     }
 
@@ -775,6 +817,8 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
         enc_in_fmt_ = -1;
         enc_vaapi_ = false;
         enc_pts_ = 0;
+        enc_ts_q_.clear();
+        enc_ts_head_ = 0;
         encoded_q_.clear();
         encoded_head_ = 0;
     }
@@ -874,17 +918,18 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
         return fn;
     }
 
-    bool encode_sample_locked(const BYTE *src, DWORD slen, const GUID &in_sub, int w, int h, int fps_n, int fps_d, int br, LONGLONG ts, LONGLONG dur, bool *out_oom = nullptr)
+    enum EncResult { ENC_FALLBACK = 0, ENC_HAVE_PKT = 1, ENC_NEED_MORE = 2, ENC_OOM = 3 };
+
+    EncResult encode_sample_locked(const BYTE *src, DWORD slen, const GUID &in_sub, int w, int h, int fps_n, int fps_d, int br, LONGLONG ts, LONGLONG dur, bool has_ts, bool has_dur)
     {
-        if (out_oom) *out_oom = false;
-        if (!ensure_encoder_locked(w, h, fps_n, fps_d, br)) return false;
+        if (!ensure_encoder_locked(w, h, fps_n, fps_d, br)) return ENC_FALLBACK;
         bool swap_uv = false;
         AVPixelFormat sfmt = in_pix_fmt(in_sub, &swap_uv);
-        if (sfmt == AV_PIX_FMT_NONE) return false;
+        if (sfmt == AV_PIX_FMT_NONE) return ENC_FALLBACK;
         int need = av.av_image_get_buffer_size(sfmt, enc_w_, enc_h_, 1);
-        if (need <= 0 || slen < (DWORD)need) return false;
+        if (need <= 0 || slen < (DWORD)need) return ENC_FALLBACK;
         uint8_t *splanes[4] = {}; int slines[4] = {};
-        if (av.av_image_fill_arrays(splanes, slines, src, sfmt, enc_w_, enc_h_, 1) < 0) return false;
+        if (av.av_image_fill_arrays(splanes, slines, src, sfmt, enc_w_, enc_h_, 1) < 0) return ENC_FALLBACK;
         if (swap_uv) { uint8_t *tmp = splanes[1]; splanes[1] = splanes[2]; splanes[2] = tmp; }
         AVPixelFormat dfmt = enc_vaapi_ ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
         if (!sws_ || enc_in_fmt_ != (int)sfmt) {
@@ -892,39 +937,46 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
             sws_ = av.sws_getContext(enc_w_, enc_h_, sfmt, enc_w_, enc_h_, dfmt, SWS_BILINEAR, nullptr, nullptr, nullptr);
             enc_in_fmt_ = (int)sfmt;
         }
-        if (!sws_) return false;
+        if (!sws_) return ENC_FALLBACK;
         /* Software H.264 encoders retain references to prior AVFrames; detach before overwriting pixels. */
         if (auto make_writable = resolve_frame_make_writable()) {
-            if (make_writable(sw_frame_) < 0) return false;
+            if (make_writable(sw_frame_) < 0) return ENC_FALLBACK;
         } else {
             int fmt = sw_frame_->format;
             av.av_frame_unref(sw_frame_);
             sw_frame_->format = fmt;
             sw_frame_->width = enc_w_;
             sw_frame_->height = enc_h_;
-            if (av.av_frame_get_buffer(sw_frame_, 32) < 0) return false;
+            if (av.av_frame_get_buffer(sw_frame_, 32) < 0) return ENC_FALLBACK;
         }
         av.sws_scale(sws_, splanes, slines, 0, enc_h_, sw_frame_->data, sw_frame_->linesize);
-        sw_frame_->pts = enc_pts_++;
+        int64_t pts = enc_pts_++;
+        sw_frame_->pts = pts;
         AVFrame *send_f = sw_frame_;
         if (enc_vaapi_) {
-            if (!tt_av_hw_upload_frame(enc_, sw_frame_, hw_frame_)) return false;
+            if (!tt_av_hw_upload_frame(enc_, sw_frame_, hw_frame_)) return ENC_FALLBACK;
             send_f = hw_frame_;
         }
-        if (av.avcodec_send_frame(enc_, send_f) < 0) return false;
+        if (!enc_ts_push_locked(pts, ts, dur, has_ts, has_dur)) return ENC_OOM;
+        if (av.avcodec_send_frame(enc_, send_f) < 0) {
+            if (!enc_ts_q_.empty() && enc_ts_q_.back().pts == pts) enc_ts_q_.pop_back();
+            return ENC_FALLBACK;
+        }
         while (av.avcodec_receive_packet(enc_, enc_pkt_) == 0) {
+            int64_t p_ts = 0, p_dur = 0;
+            bool p_has_ts = false, p_has_dur = false;
+            enc_ts_take_locked(enc_pkt_->pts, p_ts, p_dur, p_has_ts, p_has_dur);
             if (enc_pkt_->data && enc_pkt_->size > 0) {
                 tt::TryBuf pkt;
                 if (!pkt.append(enc_pkt_->data, (size_t)enc_pkt_->size) ||
-                    !encoded_push_back_locked(std::move(pkt), ts, dur)) {
+                    !encoded_push_back_locked(std::move(pkt), p_ts, p_dur, p_has_ts, p_has_dur)) {
                     av.av_packet_unref(enc_pkt_);
-                    if (out_oom) *out_oom = true;
-                    return false;
+                    return ENC_OOM;
                 }
             }
             av.av_packet_unref(enc_pkt_);
         }
-        return !encoded_empty_locked();
+        return encoded_empty_locked() ? ENC_NEED_MORE : ENC_HAVE_PKT;
     }
 #endif
 
@@ -1291,10 +1343,13 @@ public:
             if (enc_ && enc_pkt_) {
                 av.avcodec_send_frame(enc_, nullptr);
                 while (av.avcodec_receive_packet(enc_, enc_pkt_) == 0) {
+                    int64_t p_ts = 0, p_dur = 0;
+                    bool p_has_ts = false, p_has_dur = false;
+                    enc_ts_take_locked(enc_pkt_->pts, p_ts, p_dur, p_has_ts, p_has_dur);
                     if (enc_pkt_->data && enc_pkt_->size > 0) {
                         tt::TryBuf pkt;
                         if (!pkt.append(enc_pkt_->data, (size_t)enc_pkt_->size) ||
-                            !encoded_push_back_locked(std::move(pkt), 0, 0)) {
+                            !encoded_push_back_locked(std::move(pkt), p_ts, p_dur, p_has_ts, p_has_dur)) {
                             av.av_packet_unref(enc_pkt_);
                             return E_OUTOFMEMORY;
                         }
@@ -1389,8 +1444,7 @@ public:
             } else {
 #ifdef TT_HAVE_FFMPEG
                 if (!encoded_empty_locked()) {
-                    encoded_pop_front_locked(*payload, &out_ts, &out_dur);
-                    has_ts = true; has_dur = true;
+                    encoded_pop_front_locked(*payload, &out_ts, &out_dur, &has_ts, &has_dur);
                 } else
 #endif
                 {
@@ -1462,13 +1516,15 @@ public:
                 refs.undo(ib);
                 if (in_oom) return E_OUTOFMEMORY;
                 if (in_slen > 0) {
-                    bool enc_oom = false;
+                    EncResult enc_res = ENC_FALLBACK;
                     {
                         tt::ScopedLock l(lock_);
-                        if (encode_sample_locked((const BYTE *)in_copy->data(), in_slen, in_sub, w, h, fps_n, fps_d, (int)br, out_ts, out_dur, &enc_oom) && !encoded_empty_locked())
-                            encoded_pop_front_locked(*payload, nullptr, nullptr);
+                        enc_res = encode_sample_locked((const BYTE *)in_copy->data(), in_slen, in_sub, w, h, fps_n, fps_d, (int)br, out_ts, out_dur, has_ts, has_dur);
+                        if (enc_res == ENC_HAVE_PKT && !encoded_empty_locked())
+                            encoded_pop_front_locked(*payload, &out_ts, &out_dur, &has_ts, &has_dur);
                     }
-                    if (enc_oom) return E_OUTOFMEMORY;
+                    if (enc_res == ENC_OOM) return E_OUTOFMEMORY;
+                    if (enc_res == ENC_NEED_MORE) return MF_E_TRANSFORM_NEED_MORE_INPUT;
                 }
                 refs.undo(in_copy);
             }
@@ -1489,7 +1545,7 @@ public:
 #ifdef TT_HAVE_FFMPEG
                 if (bhr >= 0 && max_len < payload->size()) {
                     tt::ScopedLock l(lock_);
-                    if (!encoded_push_front_locked(std::move(*payload), (int64_t)out_ts, (int64_t)out_dur))
+                    if (!encoded_push_front_locked(std::move(*payload), (int64_t)out_ts, (int64_t)out_dur, has_ts, has_dur))
                         return E_OUTOFMEMORY;
                 }
 #endif
