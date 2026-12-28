@@ -5879,6 +5879,8 @@ HRESULT WINAPI SessionServices::GetService(const GUID &service, const GUID &iid,
         return E_NOINTERFACE;
     }
     tt::CallRefs refs;
+    AddRef();
+    refs.hold(this);
     std::vector<ComRef<IMFMediaSink_>> sinks;
     {
         tt::ScopedLock l(s->lock_);
@@ -5904,7 +5906,7 @@ HRESULT WINAPI SessionServices::GetService(const GUID &service, const GUID &iid,
         }
     }
     if (hr < 0) {
-        hr = tt_mf_ifaces::session_ext_get_service(s->ext_, this, service, iid, out);
+        hr = tt_mf_ifaces::session_ext_get_service(s->ext_, this, svc_g, iid_g, out);
         if (hr == MF_E_UNSUPPORTED_SERVICE) {
             /* Known sink/renderer services return MF_E_UNSUPPORTED_SERVICE when no sink provides them;
              * unknown service GUIDs return E_NOINTERFACE (matching Windows 11 IMFMediaSession::GetService). */

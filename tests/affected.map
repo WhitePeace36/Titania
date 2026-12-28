@@ -20441,3 +20441,7 @@ src/ws2_32_ext.cpp                    ^test_h30_sec_misc_1440\b
 src/wevtapi.cpp                       ^test_h30_sec_misc_1440\b
 src/crypt_keys.cpp                    ^test_h30_sec_misc_1440\b
 tests/test_h30_sec_misc_1440.c        ^test_h30_sec_misc_1440\b
+src/mfsession.cpp                     ^test_h30_dshow_mf_base_1440\b
+src/dshow_base.cpp                    ^test_h30_dshow_mf_base_1440\b
+src/d2d1_ink.cpp                      ^test_h30_dshow_mf_base_1440\b
+tests/test_h30_dshow_mf_base_1440.c   ^test_h30_dshow_mf_base_1440\b

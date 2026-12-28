@@ -509,14 +509,19 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
     {
         unpublish();
         if (cache) cache->Release();
-        if (src) { tt::AppCall ac; src->Release(); }
+        IWICBitmapSource_ *old_src = src;
+        src = nullptr;
         dev->Release();
+        if (old_src && !tt_unwind_ending && tt_probe_com_iface(old_src, 3, true))
+            d3d::release(old_src);
     }
     /* Decodes off FLock (dropping FLock if caller already holds it) so guest WIC callbacks never deadlock FLock. */
     HRESULT ensure()
     {
-        tt::UnwindUndo self_undo(static_cast<ID2D1ImageSourceFromWic *>(this), [](void *p) { ((ID2D1ImageSourceFromWic *)p)->Release(); });
         AddRef();
+        tt::UnwindUndo self_undo(static_cast<ID2D1ImageSourceFromWic *>(this), [](void *p) {
+            if (p && !tt_unwind_ending) static_cast<ID2D1ImageSourceFromWic *>(p)->Release();
+        });
         struct SelfEnd { ID2D1ImageSourceFromWic *self; tt::UnwindUndo &u; ~SelfEnd() { u.end(); self->Release(); } } self_end{ static_cast<ID2D1ImageSourceFromWic *>(this), self_undo };
         {
             FLock l(dev->factory);
@@ -667,7 +672,11 @@ HRESULT image_source_create(Device *d, IWICBitmapSource_ *src, UINT32 options, U
         tt::UnwindUndo s_undo(s, [](void *p) { ((ImageSource *)p)->Release(); });
         HRESULT hr = s->ensure();
         if (FAILED(hr)) { s_undo.end(); s->Release(); return hr; }
-        if (options & RELEASE_SOURCE) { IWICBitmapSource_ *old = s->src; s->src = nullptr; tt::AppCall ac; old->Release(); }
+        if (options & RELEASE_SOURCE) {
+            IWICBitmapSource_ *old = s->src;
+            s->src = nullptr;
+            if (old && tt_probe_com_iface(old, 3, true)) d3d::release(old);
+        }
         s_undo.end();
     }
     s->publish();
@@ -1003,9 +1012,7 @@ HRESULT transformed_image_source_create(Device *d, tt::IUnknown *img, const D2D1
     { FLock l(d->factory); known = s->cache != nullptr; if (known) { w = s->cache->w; h = s->cache->h; } }
     if (!known) {   /* not decoded (CACHE_ON_DEMAND or trimmed): the source is kept then */
         HRESULT hr = D2DERR_WRONG_STATE;
-        tt::UnwindUndo s_undo(s.get(), [](void *p) { if (p) ((ImageSource *)p)->Release(); });
         if (s->src) { tt::AppCall ac; hr = s->src->GetSize(&w, &h); }
-        s_undo.end();
         if (FAILED(hr)) return hr;
     }
     /* x' = a x + c y, y' = b x + d y, moved so that the result starts at 0, 0 */

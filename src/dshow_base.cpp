@@ -964,6 +964,7 @@ HRESULT PinQualityControl::Notify(IBaseFilter_ *sender, Quality_ q)
 }
 HRESULT BasePin::qc_notify(IBaseFilter_ *, Quality_ q)
 {
+    FilterPin self_pin(filter_);
     if (dir_ == PINDIR_OUTPUT) {
         BasePin *in_pin = nullptr;
         for (size_t i = 0; ; i++) {
@@ -1176,6 +1177,7 @@ HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 {
     if (!mt || !tt_mem_readable(mt, sizeof *mt)) return E_POINTER;
     if (!tt_probe_com_slots(receiver, { 4, 5 })) return E_POINTER;
+    FilterPin self_pin(filter_);
     tt::CallRefs refs;
     auto free_mt = [](void *p) { auto *m = (AM_MEDIA_TYPE *)p; AM_MEDIA_TYPE tmp = *m; delete m; mt_free(&tmp); };
     AM_MEDIA_TYPE *mt_local = new (std::nothrow) AM_MEDIA_TYPE{};
@@ -1246,6 +1248,7 @@ HRESULT OutputPin::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 {
     if (!receiver || !tt_probe_com_slots(receiver, { 9 })) return E_POINTER;
     if (mt && !tt_mem_readable(mt, sizeof *mt)) return E_POINTER;
+    FilterPin self_pin(filter_);
     {
         tt::ScopedLock l(filter_->lock_);
         if (peer_) return VFW_E_ALREADY_CONNECTED;
@@ -1297,6 +1300,7 @@ HRESULT OutputPin::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 HRESULT OutputPin::on_connect(IPin_ *peer)
 {
     if (!peer || !tt_probe_com_iface(peer, 3, true)) return E_POINTER;
+    FilterPin self_pin(filter_);
     IMemInputPin_ *inp = nullptr;
     HRESULT qhr;
     GUID iid = IID_IMemInputPin;
@@ -1465,6 +1469,7 @@ HRESULT MemInput::ReceiveMultiple(IMediaSample_ **s, LONG n, LONG *done)
     size_t bytes = 0;
     if (!s || (n > 0 && (__builtin_mul_overflow((size_t)n, sizeof(*s), &bytes) || !tt_mem_readable(s, bytes))))
         return E_POINTER;
+    FilterPin self_pin(pin_->filter_);
     HRESULT hr = S_OK;
     *done = 0;
     for (LONG i = 0; i < n && hr == S_OK; i++) {
@@ -1591,8 +1596,8 @@ HRESULT input_pin_dynamic_disconnect(InputPin *pin)
     peer_box.reset();
     return S_OK;
 }
-HRESULT InputPin::EndOfStream() { return filter_->end_of_stream(this); }
-HRESULT InputPin::BeginFlush() { return filter_->begin_flush(this); }
+HRESULT InputPin::EndOfStream() { FilterPin self_pin(filter_); return filter_->end_of_stream(this); }
+HRESULT InputPin::BeginFlush() { FilterPin self_pin(filter_); return filter_->begin_flush(this); }
 HRESULT InputPin::EndFlush() { return filter_->end_flush(this); }
 HRESULT InputPin::NewSegment(REFERENCE_TIME s, REFERENCE_TIME e, double r) { return filter_->new_segment(this, s, e, r); }
 
@@ -1727,6 +1732,7 @@ HRESULT BaseFilter::Run(REFERENCE_TIME start)
 HRESULT BaseFilter::GetState(DWORD ms, FILTER_STATE *state)
 {
     if (!state || !tt_mem_writable(state, sizeof(*state))) return E_POINTER;
+    FilterPin self_pin(this);
     FILTER_STATE st;
     HRESULT hr;
     {
@@ -2150,6 +2156,7 @@ HRESULT Renderer::on_run()
 }
 HRESULT WINAPI Renderer::Run(REFERENCE_TIME start)
 {
+    FilterPin self_pin(this);
     HRESULT hr = BaseFilter::Run(start);
     if (hr < 0) return hr;
     pthread_mutex_lock(&lock_);
@@ -2303,6 +2310,7 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
 }
 HRESULT Renderer::end_of_stream(InputPin *)
 {
+    FilterPin self_pin(this);
     pthread_mutex_lock(&lock_);
     if (flushing_) { pthread_mutex_unlock(&lock_); return S_FALSE; }
     if (state_ == State_Stopped || stopping_ || eos_) { pthread_mutex_unlock(&lock_); return S_OK; }
@@ -2317,6 +2325,7 @@ HRESULT Renderer::end_of_stream(InputPin *)
  * eos_due_time() (from a thread when that is later), the way Windows signals it when the last sample has played */
 void Renderer::deliver_eos()
 {
+    FilterPin self_pin(this);
     if (state_ != State_Running || !eos_ || flushing_ || complete_sent_) { pthread_mutex_unlock(&lock_); return; }
     REFERENCE_TIME due;
     bool later;
@@ -2354,6 +2363,7 @@ void Renderer::deliver_eos()
 }
 HRESULT Renderer::begin_flush(InputPin *)
 {
+    FilterPin self_pin(this);
     HANDLE th = nullptr;
     {
         tt::UnwindLock l(lock_);
