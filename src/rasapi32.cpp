@@ -2119,6 +2119,7 @@ struct RasNotifCtx {
     HANDLE h_event = nullptr;
     tt_object *ev_obj = nullptr;
     void *tp_wait = nullptr;
+    RasNotifCtx *next_retired = nullptr;
 };
 struct RasChangeNotif {
     HANDLE notif_handle = nullptr;
@@ -2781,13 +2782,24 @@ static WINAPI DWORD tt_RasNQMStateEnteredNotification(DWORD state)
 }
 bool tt_code_callable(const void *p);             /* loader.cpp */
 void tt_threadpool_wait_quiet(void *w, HANDLE h); /* threadpool.cpp */
+static RasNotifCtx *g_retired_ras_notifs = nullptr;
+static void ras_notif_free_one(RasNotifCtx *ctx)
+{
+    if (ctx->ev_obj) tt_object_release(ctx->ev_obj);
+    pthread_mutex_destroy(&ctx->lock);
+    delete ctx;
+}
+static void ras_notif_drain_retired()
+{
+    if (__builtin_expect(__atomic_load_n(&g_retired_ras_notifs, __ATOMIC_RELAXED) != nullptr, 0)) {
+        RasNotifCtx *list = __atomic_exchange_n(&g_retired_ras_notifs, (RasNotifCtx *)nullptr, __ATOMIC_ACQ_REL);
+        while (list) { RasNotifCtx *n = list->next_retired; ras_notif_free_one(list); list = n; }
+    }
+}
 static void ras_notif_unref(RasNotifCtx *ctx)
 {
-    if (ctx && ctx->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        if (ctx->ev_obj) tt_object_release(ctx->ev_obj);
-        pthread_mutex_destroy(&ctx->lock);
-        delete ctx;
-    }
+    if (ctx && ctx->refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        ras_notif_free_one(ctx);
 }
 static void ras_notif_cb_unwind(void *p)
 {
@@ -2796,10 +2808,15 @@ static void ras_notif_cb_unwind(void *p)
     tt_mutex_lock_plain(&c->lock);
     c->in_cb = false;
     tt_mutex_unlock_plain(&c->lock);
-    if (!tt_unwind_ending) ras_notif_unref(c);
+    if (c->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        RasNotifCtx *h = __atomic_load_n(&g_retired_ras_notifs, __ATOMIC_RELAXED);
+        do { c->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_ras_notifs, &h, c, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    }
 }
 static WINAPI void ras_notif_tp_cb(void *, void *ctx_raw, void *wait, DWORD)
 {
+    ras_notif_drain_retired();
     auto *c = static_cast<RasNotifCtx *>(ctx_raw);
     if (!c) return;
     void *cb = nullptr;
@@ -2867,6 +2884,7 @@ static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, con
                                                           void *pfnCallback, void *pvContext, HANDLE *phNotif)
 {
     (void)dwFlags;
+    ras_notif_drain_retired();
     if (!book || !pfnCallback || !phNotif || !tt_mem_writable(phNotif, sizeof(HANDLE)))
         return ERROR_INVALID_PARAMETER;
     size_t blen = 0, elen = 0;
@@ -2953,6 +2971,7 @@ static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, con
 }
 static WINAPI DWORD tt_RasUnregisterEntryChangeNotification(HANDLE hNotif)
 {
+    ras_notif_drain_retired();
     if (!hNotif) return ERROR_INVALID_PARAMETER;
     RasNotifCtx *to_free = nullptr;
     bool found_notif = false;

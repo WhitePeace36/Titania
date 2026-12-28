@@ -523,6 +523,12 @@ public:
         p_ = nullptr;
         if (old && __atomic_sub_fetch(&old->sb_refs_, 1, __ATOMIC_ACQ_REL) == 0) delete old;
     }
+    T *detach() noexcept
+    {
+        T *old = p_;
+        p_ = nullptr;
+        return old;
+    }
     explicit operator bool() const noexcept { return p_ != nullptr; }
     bool operator==(std::nullptr_t) const noexcept { return !p_; }
     bool operator!=(std::nullptr_t) const noexcept { return p_ != nullptr; }
@@ -19691,7 +19697,16 @@ public:
 struct SpCancelFlag {
     LONG sb_refs_ = 1;
     int flag = 0;
+    SpCancelFlag *next_retired = nullptr;
 };
+static SpCancelFlag *g_retired_sp_cancel = nullptr;
+static void drain_retired_sp_cancel()
+{
+    if (__builtin_expect(__atomic_load_n(&g_retired_sp_cancel, __ATOMIC_RELAXED) != nullptr, 0)) {
+        SpCancelFlag *list = __atomic_exchange_n(&g_retired_sp_cancel, (SpCancelFlag *)nullptr, __ATOMIC_ACQ_REL);
+        while (list) { SpCancelFlag *n = list->next_retired; delete list; list = n; }
+    }
+}
 
 class SpTTSEngineSiteObj final : public tt::Com<SpTTSEngineSiteObj, ISpTTSEngineSite_> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -20254,14 +20269,22 @@ class SpVoiceObj final : public ISpVoice_ {
     {
         if (!p) return;
         auto *self = static_cast<SpVoiceObj *>(p);
-        tt::PlainLock l(self->mu_);
-        self->running_state_ = 1; /* SPRS_DONE */
-        self->speaking_ = false;
-        self->speaking_tid_ = 0;
-        if (!tt_unwind_ending) self->cur_cancel_.reset();
-        if (!self->speaking_unwound_.load(std::memory_order_acquire))
-            self->drop_life_ref_if_not_last();
-        pthread_cond_broadcast(&self->cv_);
+        SpCancelFlag *old_cancel = nullptr;
+        {
+            tt::PlainLock l(self->mu_);
+            self->running_state_ = 1; /* SPRS_DONE */
+            self->speaking_ = false;
+            self->speaking_tid_ = 0;
+            old_cancel = self->cur_cancel_.detach();
+            if (!self->speaking_unwound_.load(std::memory_order_acquire))
+                self->drop_life_ref_if_not_last();
+            pthread_cond_broadcast(&self->cv_);
+        }
+        if (old_cancel && __atomic_sub_fetch(&old_cancel->sb_refs_, 1, __ATOMIC_ACQ_REL) == 0) {
+            SpCancelFlag *h = __atomic_load_n(&g_retired_sp_cancel, __ATOMIC_RELAXED);
+            do { old_cancel->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&g_retired_sp_cancel, &h, old_cancel, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }
     }
 
     struct SpeakJob {
@@ -20281,7 +20304,7 @@ class SpVoiceObj final : public ISpVoice_ {
 
     void ensure_mta()
     {
-        tt::PlainLock l(mu_);
+        tt::ScopedLock l(mu_);
         if (!mta_) mta_.emplace();
     }
 
@@ -20974,6 +20997,7 @@ class SpVoiceObj final : public ISpVoice_ {
 public:
     ~SpVoiceObj()
     {
+        drain_retired_sp_cancel();
         if (worker_) {
             auto ch = lookup_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
             if (ch) ch(worker_);
@@ -21171,6 +21195,7 @@ public:
         if (num && !tt_mem_writable(num, sizeof(ULONG))) return E_POINTER;
         static constexpr DWORD SPF_ASYNC_            = 1u << 0;
         static constexpr DWORD SPF_PURGEBEFORESPEAK_ = 1u << 1;
+        drain_retired_sp_cancel();
         ensure_mta();
         if (!pwcs) {
             if (dwFlags & SPF_PURGEBEFORESPEAK_) {

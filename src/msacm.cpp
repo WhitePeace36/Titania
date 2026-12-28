@@ -1566,28 +1566,15 @@ static WINAPI MMRESULT tt_acmDriverClose(HANDLE had, DWORD flags)
     tt::UnwindUndo close_undo(nullptr, [](void *p) {
         if (!p) return;
         OpenDrv *od = (OpenDrv *)p;
-        const bool ending = tt_unwind_ending;
-        bool del = false;
-        {
-            tt::PlainLock l(lock);
-            bool mine = false;
-            if (ending) {
-                if (open_drv_live_locked(od)) { od->dead = true; mine = true; }
-            } else if (open_drvs.count(od)) {
-                mine = !od->dead;
-                od->dead = true;
-                open_drvs.erase(od);
-            }
-            if (mine) od->fd->opens--;
-            if (!--od->closing) {
-                if (ending) {
-                    if (!od->retired) { od->retired = true; od->next_retired = retired_open_drvs; retired_open_drvs = od; }
-                } else {
-                    del = true;
-                }
-            }
+        tt::PlainLock l(lock);
+        bool mine = false;
+        if (open_drv_live_locked(od)) { od->dead = true; mine = true; }
+        if (mine) od->fd->opens--;
+        if (!--od->closing && !od->retired) {
+            od->retired = true;
+            od->next_retired = retired_open_drvs;
+            retired_open_drvs = od;
         }
-        if (del) delete od;
     }, true);
     {
         tt::ScopedLock l(lock);
@@ -1728,12 +1715,12 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
 static WINAPI MMRESULT tt_acmDriverAddW(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags) { return driver_add(phadid, inst, lp, prio, flags, true); }
 static WINAPI MMRESULT tt_acmDriverAddA(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags) { return driver_add(phadid, inst, lp, prio, flags, false); }
 extern bool tt_process_is_shutting_down(void);   /* process_thread.cpp */
-/* the last acmDriverRemove that knows the driver frees it; under `lock` (retires intrusively during tt_unwind_ending) */
-static FuncDrv *forget_removed_locked(FuncDrv *fd)
+/* the last acmDriverRemove that knows the driver frees it; under `lock` (retires intrusively when deferred or during tt_unwind_ending) */
+static FuncDrv *forget_removed_locked(FuncDrv *fd, bool defer = false)
 {
     if (!fd->gone || fd->removes || fd->waiters || fd->users || fd->retired /* (only at the process end) */) return nullptr;
     tt::kill_magic(fd->magic);
-    if (tt_unwind_ending) {
+    if (defer || tt_unwind_ending) {
         fd->retired = true;
         fd->next_retired = retired_func_drvs;
         retired_func_drvs = fd;
@@ -1742,10 +1729,10 @@ static FuncDrv *forget_removed_locked(FuncDrv *fd)
     return fd;
 }
 /* an acmDriverRemove is over; under `lock` */
-static FuncDrv *remove_done_locked(FuncDrv *fd)
+static FuncDrv *remove_done_locked(FuncDrv *fd, bool defer = false)
 {
     if (!--fd->removes) { fd->remover = nullptr; fd->closing = false; pthread_cond_broadcast(&idle); }
-    return forget_removed_locked(fd);
+    return forget_removed_locked(fd, defer);
 }
 /* Recorded on Windows 11: MMSYSERR_ALLOCATED while the driver is open (also in the DRV_CLOSE of acmDriverClose); a second call waits
  * for one on another thread and finds the driver gone; one inside its DRV_DISABLE or DRV_FREE removes the driver, and the
@@ -1758,9 +1745,8 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
     /* from the wait on: the thread may be ended in it (bug: nobody could remove the driver any more) */
     tt::UnwindUndo on_unwind(nullptr, [](void *p) {
         if (!p) return;
-        FuncDrv *del = nullptr;
-        { tt::PlainLock l(lock); del = remove_done_locked((FuncDrv *)p); }
-        delete del;
+        tt::PlainLock l(lock);
+        remove_done_locked((FuncDrv *)p, /*defer=*/true);
     }, true);
     {
         tt::ScopedLock l(lock);

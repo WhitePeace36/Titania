@@ -1122,7 +1122,12 @@ public:
                 tt::ComBoxNode<IBindStatusCallback_hl> *in_node = pibsc ? tt::ComBoxNode<IBindStatusCallback_hl>::retain(pibsc) : nullptr;
                 hold_node_hl(refs, in_node);
 
-                struct NavSeqState { StdHlink *hl; uint32_t seq; };
+                struct NavSeqState { StdHlink *hl; uint32_t seq; NavSeqState *next_retired = nullptr; };
+                static NavSeqState *retired_nav_states = nullptr;
+                if (__builtin_expect(__atomic_load_n(&retired_nav_states, __ATOMIC_RELAXED) != nullptr, 0)) {
+                    NavSeqState *list = __atomic_exchange_n(&retired_nav_states, (NavSeqState *)nullptr, __ATOMIC_ACQ_REL);
+                    while (list) { NavSeqState *n = list->next_retired; delete list; list = n; }
+                }
                 auto *nav_st = new (std::nothrow) NavSeqState{ this, 0 };
                 if (!nav_st) return E_OUTOFMEMORY_;
                 /* Register nav_undo before claiming async_nav_ under lock_ (no TerminateThread wedge window). */
@@ -1130,7 +1135,9 @@ public:
                     if (!p) return;
                     auto *s = static_cast<NavSeqState *>(p);
                     s->hl->clear_async_nav_plain(s->seq);
-                    if (!tt_unwind_ending) delete s;
+                    NavSeqState *h = __atomic_load_n(&retired_nav_states, __ATOMIC_RELAXED);
+                    do { s->next_retired = h; }
+                    while (!__atomic_compare_exchange_n(&retired_nav_states, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
                 }, true);
                 /* claimed here, under lock_, where it is checked (M2: a concurrent or reentrant Navigate passed the
                  * first check while this one was in guest code) */

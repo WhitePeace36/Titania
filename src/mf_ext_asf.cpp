@@ -3338,7 +3338,6 @@ class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
         if (!p) return;
         auto *self = (AsfSink *)p;
         tt_mutex_lock_plain(&self->lock_);
-        if (!tt_unwind_ending) self->out_.clear();
         self->writing_ = false;
         if (self->write_hr_ >= 0) self->write_hr_ = E_FAIL;
         pthread_cond_broadcast(&self->idle_);
@@ -3355,6 +3354,15 @@ class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
         tt::UnwindUndo bs_undo((void *)bs, [](void *p) {
             if (p && !tt_unwind_ending) { tt::AppCall app; ((IMFByteStream_ *)p)->Release(); }
         });
+        tt::UnwindUndo clear_out_undo((void *)nullptr, [](void *p) {
+            if (!p) return;
+            auto *self = (AsfSink *)p;
+            std::deque<std::vector<uint8_t>> drop;
+            {
+                tt::ScopedLock l(self->lock_);
+                if (self->write_hr_ < 0) drop.swap(self->out_);
+            }
+        }, /*at_end=*/false);
         tt::UnwindUndo write_undo((void *)nullptr, unwind_writing, /*at_end=*/true);
         {
             tt::ScopedLock l(lock_);
@@ -3367,6 +3375,7 @@ class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
                 return;
             }
             writing_ = true;
+            clear_out_undo.held(this);
             write_undo.held(this);
         }
         auto *chunk = new (std::nothrow) std::vector<uint8_t>();
@@ -3378,6 +3387,7 @@ class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
                 out_.clear();
                 writing_ = false;
                 write_undo.end();
+                clear_out_undo.end();
                 pthread_cond_broadcast(&idle_);
                 break;
             }
@@ -3388,6 +3398,7 @@ class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
                     out_.clear();
                     writing_ = false;
                     write_undo.end();
+                    clear_out_undo.end();
                     pthread_cond_broadcast(&idle_);
                     break;
                 }

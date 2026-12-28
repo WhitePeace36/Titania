@@ -1295,11 +1295,27 @@ static WINAPI BOOL tt_CryptUIWizFreeDigitalSignContext(CRYPTUI_WIZ_DIGITAL_SIGN_
     return TRUE;
 }
 
+struct SavedSignSubj {
+    tt::TryBuf buf;
+    int fd = -1;
+    SavedSignSubj *next_retired = nullptr;
+    ~SavedSignSubj() { if (fd >= 0) close(fd); }
+};
+static SavedSignSubj *g_retired_sign_subjs = nullptr;
+static void drain_retired_sign_subjs()
+{
+    if (__builtin_expect(__atomic_load_n(&g_retired_sign_subjs, __ATOMIC_RELAXED) != nullptr, 0)) {
+        SavedSignSubj *list = __atomic_exchange_n(&g_retired_sign_subjs, (SavedSignSubj *)nullptr, __ATOMIC_ACQ_REL);
+        while (list) { SavedSignSubj *n = list->next_retired; delete list; list = n; }
+    }
+}
+
 static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, const WCHAR *pwszWizardTitle,
                                             const CRYPTUI_WIZ_DIGITAL_SIGN_INFO_ *pDigitalSignInfo,
                                             CRYPTUI_WIZ_DIGITAL_SIGN_CONTEXT_ **ppSignContext)
 {
     (void)hwndParent; (void)pwszWizardTitle;
+    drain_retired_sign_subjs();
     if (ppSignContext) {
         if (!tt_mem_writable(ppSignContext, sizeof(*ppSignContext))) {
             tt_set_last_error(E_INVALIDARG_U32_);
@@ -1418,10 +1434,9 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
                 tt_set_last_error(E_INVALIDARG_U32_);
                 return FALSE;
             }
-            struct SavedSubj { tt::TryBuf buf; int fd = -1; ~SavedSubj() { if (fd >= 0) close(fd); } };
-            SavedSubj *saved_subj = nullptr;
+            SavedSignSubj *saved_subj = nullptr;
             if (si.pFilterCallback) {
-                saved_subj = new (std::nothrow) SavedSubj{ std::move(subject_data), subj_fd_guard.fd };
+                saved_subj = new (std::nothrow) SavedSignSubj{ std::move(subject_data), subj_fd_guard.fd, nullptr };
                 if (!saved_subj) {
                     stores_undo.end();
                     free(stores);
@@ -1430,14 +1445,17 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
                 }
                 subj_fd_guard.fd = -1;
             }
+            tt::UnwindUndo subj_drain_undo(saved_subj, [](void *p) {
+                if (p) drain_retired_sign_subjs();
+            }, /*at_end=*/false);
             tt::UnwindUndo subj_undo(saved_subj, [](void *p) {
-                auto *s = (SavedSubj *)p;
-                if (tt_unwind_ending) {
-                    if (s && s->fd >= 0) { close(s->fd); s->fd = -1; }
-                } else {
-                    delete s;
-                }
-            }, true);
+                auto *s = (SavedSignSubj *)p;
+                if (!s) return;
+                if (s->fd >= 0) { close(s->fd); s->fd = -1; }
+                SavedSignSubj *h = __atomic_load_n(&g_retired_sign_subjs, __ATOMIC_RELAXED);
+                do { s->next_retired = h; }
+                while (!__atomic_compare_exchange_n(&g_retired_sign_subjs, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            }, /*at_end=*/true);
             for (DWORD i = 0; i < si.cCertStore; i++) {
                 if (signer) break;
                 void *st = stores[i];
@@ -1464,6 +1482,7 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
             }
             if (saved_subj) {
                 subj_undo.end();
+                subj_drain_undo.end();
                 subject_data = std::move(saved_subj->buf);
                 subj_fd_guard.fd = saved_subj->fd;
                 saved_subj->fd = -1;

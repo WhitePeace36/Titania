@@ -1506,21 +1506,32 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
     if (apt < 0) return;   /* Windows: no-op on threads where COM is not initialized */
     bool is_sta = apt > 0;
     typedef HRESULT (WINAPI *dcun_t)(void);
-    auto *cand = new (std::nothrow) std::vector<HMODULE>();
+    struct ProbeCand {
+        std::vector<HMODULE> mods;
+        ProbeCand *next_retired = nullptr;
+    };
+    static ProbeCand *retired_probe_cands = nullptr;
+    if (__builtin_expect(__atomic_load_n(&retired_probe_cands, __ATOMIC_RELAXED) != nullptr, 0)) {
+        ProbeCand *list = __atomic_exchange_n(&retired_probe_cands, (ProbeCand *)nullptr, __ATOMIC_ACQ_REL);
+        while (list) { ProbeCand *n = list->next_retired; delete list; list = n; }
+    }
+    auto *cand = new (std::nothrow) ProbeCand();
     if (!cand) return;
     tt::BoxVec<HMODULE> ok_unload;   /* lives across DllCanUnloadNow */
     if (!ok_unload.v) { delete cand; return; }
     tt::BoxVec<HMODULE> unload;      /* lives across FreeLibrary */
     if (!unload.v) { delete cand; return; }
     tt::UnwindUndo probe_u((void *)nullptr, [](void *p) {
-        auto *v = static_cast<std::vector<HMODULE> *>(p);
-        if (!v) return;
+        auto *pc = static_cast<ProbeCand *>(p);
+        if (!pc) return;
         {
             tt::PlainLock lk(servers_lock);
-            for (HMODULE m : *v)
+            for (HMODULE m : pc->mods)
                 for (server_dll &s : servers) if (s.mod == m) { s.probing = false; break; }
         }
-        if (!tt_unwind_ending) delete v;
+        ProbeCand *h = __atomic_load_n(&retired_probe_cands, __ATOMIC_RELAXED);
+        do { pc->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_probe_cands, &h, pc, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     }, true);
     /* Snapshot all non-probing servers and mark them probing so no concurrent call frees them while we call
      * DllCanUnloadNow unlocked (Win11 26100 RUN27 JG 5: DllCanUnloadNow is asked on every call even for
@@ -1531,13 +1542,13 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
             if (s.probing) continue;
             s.probing = true;
             s.used = false;
-            cand->push_back(s.mod);
+            cand->mods.push_back(s.mod);
         }
-        if (!cand->empty()) probe_u.held(cand);
+        if (!cand->mods.empty()) probe_u.held(cand);
     }
-    if (cand->empty()) { delete cand; return; }
+    if (cand->mods.empty()) { delete cand; return; }
     auto gpa = api<void *(WINAPI *)(HMODULE, const char *)>("kernel32", "GetProcAddress");
-    for (HMODULE m : *cand) {
+    for (HMODULE m : cand->mods) {
         dcun_t can = (dcun_t)gpa(m, "DllCanUnloadNow");
         if (can && tt_code_callable((const void *)can)) {
             HRESULT hr = S_FALSE;
@@ -1550,7 +1561,7 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
     uint64_t delay_100ns = (uint64_t)(delay == 0xFFFFFFFFu ? 600000u : delay) * 10000ull;
     {
         tt::ScopedLock lk(servers_lock);
-        for (HMODULE m : *cand) {
+        for (HMODULE m : cand->mods) {
             bool want = false;
             for (HMODULE u : *ok_unload.v) if (u == m) { want = true; break; }
             for (size_t i = 0; i < servers.size(); i++) {

@@ -1131,7 +1131,12 @@ struct MonProtSink final : IInternetProtocolSink_m {
     HRESULT WINAPI ReportProgress(ULONG, const WCHAR *) override { return S_OK; }
     HRESULT WINAPI ReportData(DWORD, ULONG, ULONG) override
     {
-        struct ReadGuard { MonProtSink *sink; pid_t tid; };
+        struct ReadGuard { MonProtSink *sink; pid_t tid; ReadGuard *next_retired = nullptr; };
+        static ReadGuard *retired_read_guards = nullptr;
+        if (__builtin_expect(__atomic_load_n(&retired_read_guards, __ATOMIC_RELAXED) != nullptr, 0)) {
+            ReadGuard *list = __atomic_exchange_n(&retired_read_guards, (ReadGuard *)nullptr, __ATOMIC_ACQ_REL);
+            while (list) { ReadGuard *n = list->next_retired; delete list; list = n; }
+        }
         auto *rg = new (std::nothrow) ReadGuard{ this, tt_current()->tid };
         if (!rg) return E_OUTOFMEMORY;
         tt::UnwindUndo rel_u(nullptr, [](void *x) {
@@ -1147,7 +1152,9 @@ struct MonProtSink final : IInternetProtocolSink_m {
                 s->readers_.leave(tid);
                 if (s->readers_.idle() && s->detaching_) pthread_cond_broadcast(&s->cv_);
             }
-            if (!tt_unwind_ending) delete g;
+            ReadGuard *h = __atomic_load_n(&retired_read_guards, __ATOMIC_RELAXED);
+            do { g->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_read_guards, &h, g, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
         }, /*at_end=*/true);
         IInternetProtocolEx_m *p = nullptr;
         tt::ScopedLock lk2(mu_);

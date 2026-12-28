@@ -2522,6 +2522,7 @@ static ULONG session_send_all_locked(LdapSession *s, const uint8_t *buf, size_t 
                 errno = 0;
                 n = SSL_write(s->ssl, buf + off, (int)std::min(len - off, (size_t)65536));
                 int saved = errno;
+                begun = true;   /* also when nothing was accepted: a part of the record may be out */
                 if (n <= 0) {
                     int se = SSL_get_error(s->ssl, (int)n);
                     if (se == SSL_ERROR_SYSCALL && n < 0 && saved == EINTR) continue;

@@ -9,6 +9,7 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
+#include "util/plain_lock.h"
 #include "util/unwind_undo.h"
 
 extern bool tt_process_only_exiter(void);
@@ -72,6 +73,7 @@ protected:
     ObjRef<tt::IUnknown> *object_ = nullptr;
     bool creating_ = false;
     pid_t creating_tid_ = 0;
+    uint64_t creating_gen_ = 0;
     void wait_creating_locked()
     {
         while (creating_ && !tt_process_only_exiter()) {
@@ -121,38 +123,64 @@ public:
         this->AddRef();
         tt::UnwindUndo self_pin(static_cast<IMFActivate_ *>(this),
                                 [](void *p) { static_cast<IMFActivate_ *>(p)->Release(); });
+        struct CreateToken {
+            ActivateBase *s;
+            uint64_t gen;
+            CreateToken *next_retired;
+        };
+        static CreateToken *retired_tokens = nullptr;
+        if (__builtin_expect(__atomic_load_n(&retired_tokens, __ATOMIC_RELAXED) != nullptr, 0)) {
+            CreateToken *list = __atomic_exchange_n(&retired_tokens, (CreateToken *)nullptr, __ATOMIC_ACQ_REL);
+            while (list) { CreateToken *n = list->next_retired; delete list; list = n; }
+        }
         tt::UnwindUndo create_undo(nullptr, [](void *p) {
             if (!p) return;
-            auto *s = static_cast<ActivateBase *>(p);
-            const pid_t me = tt_current() ? tt_current()->tid : 0;
-            tt::ScopedLock ul(s->obj_lock_);
-            if (s->creating_ && (!s->creating_tid_ || s->creating_tid_ == me ||
-                                 (tt_unwind_ending && tt_thread_tid_stopped(s->creating_tid_, false)))) {
-                s->creating_ = false;
-                s->creating_tid_ = 0;
-                pthread_cond_broadcast(&s->obj_cond_);
+            auto *t = static_cast<CreateToken *>(p);
+            {
+                tt::PlainLock ul(t->s->obj_lock_);
+                if (t->s->creating_ && t->s->creating_gen_ == t->gen) {
+                    t->s->creating_ = false;
+                    t->s->creating_tid_ = 0;
+                    pthread_cond_broadcast(&t->s->obj_cond_);
+                }
             }
+            CreateToken *h = __atomic_load_n(&retired_tokens, __ATOMIC_RELAXED);
+            do { t->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_tokens, &h, t, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
         }, true);
         ObjRef<tt::IUnknown> *ref = nullptr;
+        CreateToken *tok = nullptr;
         bool aborted = false;
-        {
+        bool oom = false;
+        for (;;) {
             tt::ScopedLock l(obj_lock_);
             wait_creating_locked();
             if (creating_) {
                 aborted = true;
-            } else if (object_) {
+                break;
+            }
+            if (object_) {
                 ref = object_;
                 ref->grab();
-            } else {
-                creating_ = true;
-                creating_tid_ = tt_current() ? tt_current()->tid : 0;
-                create_undo.held(this);
+                break;
             }
+            if (!tok) {
+                l.unlock();
+                tok = new (std::nothrow) CreateToken{ this, 0, nullptr };
+                if (!tok) { oom = true; break; }
+                continue;
+            }
+            creating_ = true;
+            creating_tid_ = tt_current() ? tt_current()->tid : 0;
+            tok->gen = ++creating_gen_;
+            create_undo.held(tok);
+            break;
         }
-        if (aborted) {
+        if (aborted || oom) {
+            delete tok;
             self_pin.end();
             this->Release();
-            return MF_E_SHUTDOWN;
+            return oom ? E_OUTOFMEMORY : MF_E_SHUTDOWN;
         }
         if (!ref) {
             tt::IUnknown *raw = nullptr;
@@ -175,11 +203,14 @@ public:
                 create_undo.end();
                 pthread_cond_broadcast(&obj_cond_);
             }
+            delete tok;
             if (hr < 0) {
                 self_pin.end();
                 this->Release();
                 return hr;
             }
+        } else {
+            delete tok;
         }
         tt::UnwindUndo ref_undo(ref, [](void *p) { static_cast<ObjRef<tt::IUnknown> *>(p)->drop(); });
         void *qi_out = nullptr;

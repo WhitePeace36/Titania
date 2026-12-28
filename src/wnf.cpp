@@ -21,6 +21,7 @@
 #include "nt_io.h"
 #include "xwindow.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/win_id.h"
 #include "util/guest_copy.h"
@@ -1083,15 +1084,16 @@ NTSTATUS tt_wnf_rtl_query(ULONG *stamp_out, uint64_t state_name, void *cb, void 
     if (stamp_out && !tt_probe_write_range(stamp_out, sizeof *stamp_out, &pst)) return pst;
     if (cb && !tt_code_callable(cb)) return (NTSTATUS)ST_INVALID_PARAMETER;
     ULONG st_val = 0;
-    std::vector<uint8_t> staged;
+    tt::BoxVec<uint8_t> staged;
+    if (!staged.v) return (NTSTATUS)ST_NO_MEMORY;
     if (state_name == WNF_SHEL_FOREGROUND) {
         uint32_t fg_st = 0, pid = 0;
         foreground(&fg_st, &pid);
         st_val = fg_st;
-        if (fg_st) {
+        if (cb && fg_st) {
             if (!tt::try_alloc_probe(sizeof pid)) return (NTSTATUS)ST_NO_MEMORY;
-            staged.resize(sizeof pid);
-            memcpy(staged.data(), &pid, sizeof pid);
+            staged.v->resize(sizeof pid);
+            memcpy(staged.v->data(), &pid, sizeof pid);
         }
     } else {
         tt::ScopedLock lk(wnf_store_lock);
@@ -1101,7 +1103,7 @@ NTSTATUS tt_wnf_rtl_query(ULONG *stamp_out, uint64_t state_name, void *cb, void 
             st_val = it->second.stamp;
             if (cb && !it->second.data.empty()) {
                 if (!tt::try_alloc_probe(it->second.data.size())) return (NTSTATUS)ST_NO_MEMORY;
-                staged = it->second.data;
+                *staged.v = it->second.data;
             }
         }
     }
@@ -1109,7 +1111,7 @@ NTSTATUS tt_wnf_rtl_query(ULONG *stamp_out, uint64_t state_name, void *cb, void 
     if (cb) {
         tt::AppCall app;
         return (NTSTATUS)((wnf_callback)cb)(state_name, st_val, type_id, ctx,
-                                            staged.empty() ? nullptr : staged.data(), (ULONG)staged.size());
+                                            staged.v->empty() ? nullptr : staged.v->data(), (ULONG)staged.v->size());
     }
     return (NTSTATUS)ST_SUCCESS;
 }
