@@ -7,6 +7,7 @@
  */
 #include "user.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include "xwindow.h"
 #include "nls.h"
 #include "com.h"
@@ -2574,11 +2575,11 @@ TT_GUID(IID_IUnknown_s, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 struct TaskMalloc final : IMalloc_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return (HRESULT)0x80004003;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return (HRESULT)0x80004003; }
-        if (*piid == IID_IUnknown_s || *piid == IID_IMalloc_) { *out = this; return 0; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return (HRESULT)0x80004003;
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return (HRESULT)0x80004003;
+        if (*piid == IID_IUnknown_s || *piid == IID_IMalloc_) { *out = this; return 0; }
         return (HRESULT)0x80004002;
     }
     ULONG WINAPI AddRef() override { return 2; }   /* a static object */
@@ -2592,8 +2593,8 @@ struct TaskMalloc final : IMalloc_ {
 };
 TaskMalloc task_malloc;
 }
-static WINAPI HRESULT tt_SHGetMalloc(void **out) { if (!out) return E_INVALIDARG_; *out = &task_malloc; return 0; }
-static WINAPI HRESULT tt_CoGetMalloc(DWORD ctx, void **out) { if (ctx != 1 /* MEMCTX_TASK */ && out) *out = nullptr; return ctx == 1 ? tt_SHGetMalloc(out) : E_INVALIDARG_; }
+static WINAPI HRESULT tt_SHGetMalloc(void **out) { if (!out) return E_INVALIDARG_; if (!tt_mem_writable(out, sizeof(*out))) return (HRESULT)0x80004003; *out = &task_malloc; return 0; }
+static WINAPI HRESULT tt_CoGetMalloc(DWORD ctx, void **out) { if (ctx != 1 /* MEMCTX_TASK */ && out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return ctx == 1 ? tt_SHGetMalloc(out) : E_INVALIDARG_; }
 
 /* ------------------------------------------------------------------ ole32 */
 
@@ -7773,49 +7774,62 @@ struct UndoUnitsEnum final : IEnumOleUndoUnits_se_ {
         size_t bytes = 0;
         if (!rgElt || !tt::checked_mul((size_t)cElt, sizeof(*rgElt), &bytes) || !tt_mem_writable(rgElt, bytes))
             return E_POINTER;
-        std::vector<UnitNode *> batch;
-        {
-            tt::ScopedLock lk(mu_);
-            size_t take = std::min<size_t>((size_t)cElt, items_.size() - idx_);
-            if (take && !tt::try_vec_grow(batch, take)) return E_OUTOFMEMORY;
-            for (size_t i = 0; i < take; i++) {
-                UnitNode *n = items_[idx_ + i];
-                if (n) n->pin();
-                batch.push_back(n);
-            }
-            idx_ += take;
-        }
+        auto *batch = new (std::nothrow) std::vector<UnitNode *>();
+        if (!batch) return E_OUTOFMEMORY;
+        auto drain_batch = [](std::vector<UnitNode *> *v) {
+            for (auto *&n : *v) { auto *p = n; n = nullptr; if (p) p->release(); }
+        };
         auto rel_batch = [](void *x) {
             auto *v = static_cast<std::vector<UnitNode *> *>(x);
             for (auto *&n : *v) { auto *p = n; n = nullptr; if (p) p->release(); }
+            delete v;
         };
-        tt::UnwindUndo b_undo(&batch, rel_batch);
+        tt::UnwindUndo b_undo(batch, rel_batch);
+        bool oom = false;
+        {
+            tt::ScopedLock lk(mu_);
+            size_t take = std::min<size_t>((size_t)cElt, items_.size() - idx_);
+            if (take && !tt::try_vec_grow(*batch, take)) {
+                oom = true;
+            } else {
+                for (size_t i = 0; i < take; i++) {
+                    UnitNode *n = items_[idx_ + i];
+                    if (n) n->pin();
+                    batch->push_back(n);
+                }
+                idx_ += take;
+            }
+        }
+        if (oom) { b_undo.end(); delete batch; return E_OUTOFMEMORY; }
         ULONG got = 0;
-        for (size_t i = 0; i < batch.size(); i++) {
-            IOleUndoUnit_se_ *u = batch[i] ? batch[i]->ptr : nullptr;
+        for (size_t i = 0; i < batch->size(); i++) {
+            IOleUndoUnit_se_ *u = (*batch)[i] ? (*batch)[i]->ptr : nullptr;
             if (!u || !tt::com_addref_safe(u)) {
                 for (ULONG j = 0; j < got; j++) {
-                    IOleUndoUnit_se_ *prev = batch[j] ? batch[j]->ptr : nullptr;
+                    IOleUndoUnit_se_ *prev = (*batch)[j] ? (*batch)[j]->ptr : nullptr;
                     if (prev) tt::com_release_safe(prev);
                 }
+                drain_batch(batch);
                 b_undo.end();
-                rel_batch(&batch);
+                delete batch;
                 return E_FAIL;
             }
             if (!tt_poke(rgElt + i, u)) {
                 tt::com_release_safe(u);
                 for (ULONG j = 0; j < got; j++) {
-                    IOleUndoUnit_se_ *prev = batch[j] ? batch[j]->ptr : nullptr;
+                    IOleUndoUnit_se_ *prev = (*batch)[j] ? (*batch)[j]->ptr : nullptr;
                     if (prev) tt::com_release_safe(prev);
                 }
+                drain_batch(batch);
                 b_undo.end();
-                rel_batch(&batch);
+                delete batch;
                 return E_POINTER;
             }
             got++;
         }
+        drain_batch(batch);
         b_undo.end();
-        rel_batch(&batch);
+        delete batch;
         if (pcEltFetched) tt_poke(pcEltFetched, got);
         return got == cElt ? S_OK : S_FALSE;
     }
@@ -8056,15 +8070,26 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
     }
     HRESULT WINAPI DiscardFrom(IOleUndoUnit_se_ *pUU) override
     {
-        std::vector<UnitNode *> drop1, drop2;
-        bool oom = false;
+        struct DropPair { std::vector<UnitNode *> d1, d2; };
+        auto *dp = new (std::nothrow) DropPair();
+        if (!dp) return E_OUTOFMEMORY;
+        auto free_dp = [](void *x) {
+            auto *p = static_cast<DropPair *>(x);
+            release_nodes(p->d1);
+            release_nodes(p->d2);
+            delete p;
+        };
+        tt::UnwindUndo dp_u(dp, free_dp);
+        HRESULT err = S_OK;
         {
             tt::ScopedLock lk(mu_);
-            if (!open_.empty()) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
-            if (!pUU) {
-                drop1.swap(undo_);
-                drop2.swap(redo_);
+            if (!open_.empty()) {
+                err = (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+            } else if (!pUU) {
+                dp->d1.swap(undo_);
+                dp->d2.swap(redo_);
             } else {
+                bool oom = false;
                 auto find_and_trim = [&](std::vector<UnitNode *> &stk, std::vector<UnitNode *> &out) -> bool {
                     for (size_t i = 0; i < stk.size(); i++) {
                         if (stk[i] && stk[i]->ptr == pUU) {
@@ -8076,15 +8101,17 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
                     }
                     return false;
                 };
-                if (!find_and_trim(undo_, drop1) && !oom && !find_and_trim(redo_, drop2) && !oom)
-                    return E_INVALIDARG;
-                if (oom) return E_OUTOFMEMORY;
+                if (!find_and_trim(undo_, dp->d1) && !oom && !find_and_trim(redo_, dp->d2) && !oom)
+                    err = E_INVALIDARG;
+                else if (oom)
+                    err = E_OUTOFMEMORY;
             }
         }
-        tt::UnwindUndo u2(&drop2, [](void *x) { release_nodes(*static_cast<std::vector<UnitNode *> *>(x)); });
-        release_nodes(drop1);
-        u2.end();
-        release_nodes(drop2);
+        if (err < 0) { dp_u.end(); delete dp; return err; }
+        release_nodes(dp->d1);
+        release_nodes(dp->d2);
+        dp_u.end();
+        delete dp;
         return S_OK;
     }
     HRESULT do_stack(IOleUndoUnit_se_ *target, bool is_redo)
@@ -8092,50 +8119,70 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         tt::CallRefs self_refs;
         AddRef();
         self_refs.hold(this);
-        std::vector<UnitNode *> run;
+        tt::UnwindUndo state_u((void *)nullptr, [](void *x) {
+            auto *self = static_cast<ThreadUndoManager *>(x);
+            if (!self) return;
+            tt::PlainLock lk(self->mu_);
+            self->state_ = Base;
+        }, true);
+        auto *run = new (std::nothrow) std::vector<UnitNode *>();
+        if (!run) return E_OUTOFMEMORY;
+        auto free_run = [](void *x) {
+            auto *v = static_cast<std::vector<UnitNode *> *>(x);
+            for (auto *&n : *v) { auto *p = n; n = nullptr; if (p) p->release(); }
+            delete v;
+        };
+        tt::UnwindUndo run_u(run, free_run);
+        HRESULT err = S_OK;
         {
             tt::ScopedLock lk(mu_);
-            if (!open_.empty() || state_ != Base) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
             auto &stk = is_redo ? redo_ : undo_;
-            if (stk.empty()) return target ? E_INVALIDARG : (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
-            size_t stop = stk.size() - 1;
-            if (target) {
-                bool found = false;
-                for (size_t i = stk.size(); i-- > 0;) {
-                    if (stk[i] && stk[i]->ptr == target) { stop = i; found = true; break; }
+            if (!open_.empty() || state_ != Base) {
+                err = (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+            } else if (stk.empty()) {
+                err = target ? E_INVALIDARG : (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+            } else {
+                size_t stop = stk.size() - 1;
+                if (target) {
+                    bool found = false;
+                    for (size_t i = stk.size(); i-- > 0;) {
+                        if (stk[i] && stk[i]->ptr == target) { stop = i; found = true; break; }
+                    }
+                    if (!found) err = E_INVALIDARG;
                 }
-                if (!found) return E_INVALIDARG;
+                if (err >= 0) {
+                    size_t cnt = stk.size() - stop;
+                    if (!tt::try_vec_grow(*run, cnt)) {
+                        err = E_OUTOFMEMORY;
+                    } else {
+                        while (stk.size() > stop) {
+                            run->push_back(stk.back());
+                            stk.pop_back();
+                        }
+                        state_ = is_redo ? Redoing : Undoing;
+                        state_u.held(this);
+                    }
+                }
             }
-            size_t cnt = stk.size() - stop;
-            if (!tt::try_vec_grow(run, cnt)) return E_OUTOFMEMORY;
-            while (stk.size() > stop) {
-                run.push_back(stk.back());
-                stk.pop_back();
-            }
-            state_ = is_redo ? Redoing : Undoing;
         }
-        struct DoCleanup {
-            ThreadUndoManager *self;
-            std::vector<UnitNode *> *run;
-        } dc{ this, &run };
-        auto cleanup = [](void *x) {
-            auto *c = static_cast<DoCleanup *>(x);
-            { tt::ScopedLock lk(c->self->mu_); c->self->state_ = Base; }
-            for (auto *&n : *c->run) { auto *p = n; n = nullptr; if (p) p->release(); }
-        };
-        tt::UnwindUndo st_undo(&dc, cleanup);
+        if (err < 0) { run_u.end(); delete run; return err; }
         HRESULT hr = S_OK;
-        for (size_t i = 0; i < run.size(); i++) {
-            UnitNode *n = run[i];
+        for (size_t i = 0; i < run->size(); i++) {
+            UnitNode *n = (*run)[i];
             if (hr >= 0 && n && tt_probe_com_slots(n->ptr, { 3 }, false)) {
                 tt::AppCall app;
                 hr = n->ptr->Do(this);
             }
-            run[i] = nullptr;
+            (*run)[i] = nullptr;
             if (n) n->release();
         }
-        st_undo.end();
-        { tt::ScopedLock lk(mu_); state_ = Base; }
+        run_u.end();
+        delete run;
+        {
+            tt::ScopedLock lk(mu_);
+            state_ = Base;
+            state_u.end();
+        }
         return hr;
     }
     HRESULT WINAPI UndoTo(IOleUndoUnit_se_ *pUU) override { return do_stack(pUU, false); }
@@ -8255,7 +8302,10 @@ static WINAPI int tt_PifMgr_GetProperties(HANDLE hProps, const char *pszGroup, v
                 if (cbProps == 0) ret = avail;
                 else {
                     ret = avail < cbProps ? avail : cbProps;
-                    if (ret > 0) snap.assign(pit->second.data(), pit->second.data() + ret);
+                    if (ret > 0) {
+                        if (!tt::try_vec_grow(snap, (size_t)ret)) ret = 0;
+                        else snap.assign(pit->second.data(), pit->second.data() + ret);
+                    }
                 }
             }
         }
@@ -8268,7 +8318,7 @@ static WINAPI int tt_PifMgr_GetProperties(HANDLE hProps, const char *pszGroup, v
 static WINAPI int tt_PifMgr_SetProperties(HANDLE hProps, const char *pszGroup, const void *lpProps, int cbProps, UINT flOpt)
 {
     (void)flOpt;
-    if (!hProps || cbProps <= 0 || cbProps > (1 << 20) || !lpProps || !tt_mem_readable(lpProps, (size_t)cbProps)) return 0;
+    if (!hProps || cbProps <= 0 || !lpProps || !tt_mem_readable(lpProps, (size_t)cbProps)) return 0;
     std::string key;
     if (pszGroup && (uintptr_t)pszGroup >= 0x10000u) {
         size_t n = 0;
@@ -8277,7 +8327,9 @@ static WINAPI int tt_PifMgr_SetProperties(HANDLE hProps, const char *pszGroup, c
     } else {
         key = "#" + std::to_string((uintptr_t)pszGroup);
     }
-    std::vector<uint8_t> v((size_t)cbProps);
+    std::vector<uint8_t> v;
+    if (!tt::try_vec_grow(v, (size_t)cbProps)) return 0;
+    v.resize((size_t)cbProps);
     if (!tt_peek_copy(v.data(), lpProps, (size_t)cbProps)) return 0;
     int ret = 0;
     {

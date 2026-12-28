@@ -19221,3 +19221,16 @@ src/cryptxml.cpp                     ^test_h23_rec_b_1440\b
 src/wmi.cpp                          ^test_h23_rec_b_1440\b
 src/rasapi32.cpp                     ^test_h23_rec_b_1440\b
 tests/test_h23_rec_b_1440.c          ^test_h23_rec_b_1440\b
+# test_h23_s4_p0_1440: Bug Hunt 23 Slice 4 P0/P1 COM/OLE/Shell/UIA/Propsys fixes
+src/comdlg.cpp                        ^test_h23_s4_p0_1440\b
+src/oleaut32_ext.cpp                  ^test_h23_s4_p0_1440\b
+src/oledrag.cpp                       ^test_h23_s4_p0_1440\b
+src/shell_ext.cpp                     ^test_h23_s4_p0_1440\b
+src/uiautomation.cpp                  ^test_h23_s4_p0_1440\b
+src/ole32_ext.cpp                     ^test_h23_s4_p0_1440\b
+src/oleaut32_typelib.cpp              ^test_h23_s4_p0_1440\b
+src/combase_winrt_co_ext.cpp          ^test_h23_s4_p0_1440\b
+src/propsys.cpp                       ^test_h23_s4_p0_1440\b
+src/combase_internal_ext.cpp          ^test_h23_s4_p0_1440\b
+src/com_runtime.cpp                   ^test_h23_s4_p0_1440\b
+tests/test_h23_s4_p0_1440.c           ^test_h23_s4_p0_1440\b

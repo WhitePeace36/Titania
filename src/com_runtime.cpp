@@ -41,6 +41,8 @@
 #include "util/win_id.h"
 #include <memory>
 #include "util/memory_fault.h"
+#include "util/plain_lock.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/ascii.h"
 #include "util/guid_hash.h"
@@ -638,10 +640,11 @@ HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, voi
     { tt::AppCall app; hr = dgco(clsid, iid, out); }
     mod_undo.end();
     bool dup = false;
-    pthread_mutex_lock(&servers_lock);
-    for (server_dll &s : servers) if (s.mod == m) { s.used = true; s.models |= model; s.ok_since_100ns = 0; dup = true; break; }
-    if (!dup) servers.push_back({ m, false, true, model, 0 });
-    pthread_mutex_unlock(&servers_lock);
+    {
+        tt::ScopedLock lk(servers_lock);
+        for (server_dll &s : servers) if (s.mod == m) { s.used = true; s.models |= model; s.ok_since_100ns = 0; dup = true; break; }
+        if (!dup) servers.push_back({ m, false, true, model, 0 });
+    }
     if (dup) api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m);   /* one reference per server is enough */
     return hr;
 }
@@ -1482,14 +1485,15 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
 static void com_unload_all_servers(void)
 {
     std::vector<HMODULE> unload;
-    pthread_mutex_lock(&servers_lock);
-    for (size_t i = 0; i < servers.size();) {
-        if (!servers[i].probing) {
-            unload.push_back(servers[i].mod);
-            servers.erase(servers.begin() + (long)i);
-        } else i++;
+    {
+        tt::ScopedLock lk(servers_lock);
+        for (size_t i = 0; i < servers.size();) {
+            if (!servers[i].probing) {
+                unload.push_back(servers[i].mod);
+                servers.erase(servers.begin() + (long)i);
+            } else i++;
+        }
     }
-    pthread_mutex_unlock(&servers_lock);
     auto fl = api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
     for (HMODULE m : unload) fl(m);
 }
@@ -1504,27 +1508,32 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
     if (!cand) return;
     tt::BoxVec<HMODULE> ok_unload;   /* lives across DllCanUnloadNow */
     if (!ok_unload.v) { delete cand; return; }
-    std::vector<HMODULE> unload;
+    tt::BoxVec<HMODULE> unload;      /* lives across FreeLibrary */
+    if (!unload.v) { delete cand; return; }
+    tt::UnwindUndo probe_u((void *)nullptr, [](void *p) {
+        auto *v = static_cast<std::vector<HMODULE> *>(p);
+        if (!v) return;
+        {
+            tt::PlainLock lk(servers_lock);
+            for (HMODULE m : *v)
+                for (server_dll &s : servers) if (s.mod == m) { s.probing = false; break; }
+        }
+        if (!tt_unwind_ending) delete v;
+    }, true);
     /* Snapshot all non-probing servers and mark them probing so no concurrent call frees them while we call
      * DllCanUnloadNow unlocked (Win11 26100 RUN27 JG 5: DllCanUnloadNow is asked on every call even for
      * non-matching ThreadingModel/apartment combinations). */
-    pthread_mutex_lock(&servers_lock);
-    for (server_dll &s : servers) {
-        if (s.probing) continue;
-        s.probing = true;
-        s.used = false;
-        cand->push_back(s.mod);
+    {
+        tt::ScopedLock lk(servers_lock);
+        for (server_dll &s : servers) {
+            if (s.probing) continue;
+            s.probing = true;
+            s.used = false;
+            cand->push_back(s.mod);
+        }
+        if (!cand->empty()) probe_u.held(cand);
     }
-    pthread_mutex_unlock(&servers_lock);
     if (cand->empty()) { delete cand; return; }
-    tt::UnwindUndo probe_u(cand, [](void *p) {
-        auto *v = static_cast<std::vector<HMODULE> *>(p);
-        pthread_mutex_lock(&servers_lock);
-        for (HMODULE m : *v)
-            for (server_dll &s : servers) if (s.mod == m) { s.probing = false; break; }
-        pthread_mutex_unlock(&servers_lock);
-        delete v;
-    }, false);
     auto gpa = api<void *(WINAPI *)(HMODULE, const char *)>("kernel32", "GetProcAddress");
     for (HMODULE m : *cand) {
         dcun_t can = (dcun_t)gpa(m, "DllCanUnloadNow");
@@ -1537,36 +1546,37 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
     uint64_t now_100ns = tt_monotonic_100ns();
     if (!now_100ns) now_100ns = 1;
     uint64_t delay_100ns = (uint64_t)(delay == 0xFFFFFFFFu ? 600000u : delay) * 10000ull;
-    pthread_mutex_lock(&servers_lock);
-    for (HMODULE m : *cand) {
-        bool want = false;
-        for (HMODULE u : *ok_unload.v) if (u == m) { want = true; break; }
-        for (size_t i = 0; i < servers.size(); i++) {
-            if (servers[i].mod != m) continue;
-            bool eligible = is_sta ? ((servers[i].models & (SRV_MOD_STA | SRV_MOD_BOTH)) != 0)
-                                   : ((servers[i].models & (SRV_MOD_FREE | SRV_MOD_BOTH)) != 0);
-            if (want && !servers[i].used && eligible) {
-                bool immediate = is_sta && (servers[i].models == SRV_MOD_STA);
-                if (!servers[i].ok_since_100ns) servers[i].ok_since_100ns = now_100ns;
-                uint64_t need = immediate ? 0 : delay_100ns;
-                if (need == 0 || (now_100ns - servers[i].ok_since_100ns) >= need) {
-                    unload.push_back(m);
-                    servers.erase(servers.begin() + (long)i);
+    {
+        tt::ScopedLock lk(servers_lock);
+        for (HMODULE m : *cand) {
+            bool want = false;
+            for (HMODULE u : *ok_unload.v) if (u == m) { want = true; break; }
+            for (size_t i = 0; i < servers.size(); i++) {
+                if (servers[i].mod != m) continue;
+                bool eligible = is_sta ? ((servers[i].models & (SRV_MOD_STA | SRV_MOD_BOTH)) != 0)
+                                       : ((servers[i].models & (SRV_MOD_FREE | SRV_MOD_BOTH)) != 0);
+                if (want && !servers[i].used && eligible) {
+                    bool immediate = is_sta && (servers[i].models == SRV_MOD_STA);
+                    if (!servers[i].ok_since_100ns) servers[i].ok_since_100ns = now_100ns;
+                    uint64_t need = immediate ? 0 : delay_100ns;
+                    if (need == 0 || (now_100ns - servers[i].ok_since_100ns) >= need) {
+                        unload.v->push_back(m);
+                        servers.erase(servers.begin() + (long)i);
+                    } else {
+                        servers[i].probing = false;
+                    }
                 } else {
+                    if (!want || servers[i].used) servers[i].ok_since_100ns = 0;
                     servers[i].probing = false;
                 }
-            } else {
-                if (!want || servers[i].used) servers[i].ok_since_100ns = 0;
-                servers[i].probing = false;
+                break;
             }
-            break;
         }
+        probe_u.end();
     }
-    pthread_mutex_unlock(&servers_lock);
-    probe_u.end();
     delete cand;
     auto fl = api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
-    for (HMODULE m : unload) fl(m);
+    for (HMODULE m : *unload.v) fl(m);
 }
 static WINAPI void tt_CoFreeUnusedLibraries(void) { tt_CoFreeUnusedLibrariesEx(0xFFFFFFFF, 0); }
 static WINAPI void tt_CoFreeAllLibraries(void)
@@ -1838,17 +1848,17 @@ class MonikerEnum final : public tt::Com<MonikerEnum, IEnumMoniker> {
 public:
     static MonikerEnum *create(const std::vector<IMoniker *> &src, size_t pos = 0)
     {
-        std::vector<IMoniker *> v;
-        v.reserve(src.size());
+        tt::BoxVec<IMoniker *> v;
+        if (!v.v || (src.size() && !tt::try_vec_grow(*v.v, src.size()))) return nullptr;
         tt::CallRefs refs;
         for (IMoniker *m : src) {
             if (tt_probe_com_iface(m, 3, true)) {
                 { tt::AppCall app; m->AddRef(); }
                 refs.hold(m, safe_rel_unk);
-                v.push_back(m);
+                v.v->push_back(m);
             }
         }
-        MonikerEnum *e = new (std::nothrow) MonikerEnum(std::move(v), pos);
+        MonikerEnum *e = new (std::nothrow) MonikerEnum(std::move(*v.v), pos);
         if (!e) return nullptr;
         for (IMoniker *m : e->items_) refs.give(m);
         return e;
@@ -2003,7 +2013,8 @@ HRESULT rot_prepare_moniker(IMoniker *name, bool for_register, IMoniker **reduce
  * calling guest IMoniker::IsEqual under rot_lock. Returns the entry's cookie (0 if not found). */
 DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
 {
-    std::vector<std::pair<DWORD, IMoniker *>> cand;
+    tt::BoxVec<std::pair<DWORD, IMoniker *>> cand;
+    if (!cand.v) return 0;
     auto *pinned = new (std::nothrow) std::vector<DWORD>();
     if (!pinned) return 0;
     {
@@ -2031,7 +2042,7 @@ DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
                 rot_entry &e = kv.second;
                 if (e.revoked || !e.name || !e.comp.empty()) continue;
                 __atomic_add_fetch(&e.in_use, 1, __ATOMIC_ACQ_REL);
-                cand.push_back({ e.cookie, e.name });
+                cand.v->push_back({ e.cookie, e.name });
                 pinned->push_back(e.cookie);
             }
         }
@@ -2042,7 +2053,7 @@ DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
         delete v;
     }, false);
     DWORD hit = 0;
-    for (auto &[ck, m] : cand) {
+    for (auto &[ck, m] : *cand.v) {
         if (tt_probe_com_iface(m, 14, true)) {
             HRESULT eq = S_FALSE;
             { tt::AppCall app; eq = m->IsEqual(name); }
@@ -2065,7 +2076,8 @@ HRESULT rot_lookup_obj(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnkno
     tt::IUnknown *obj = nullptr;
     long reg_apt = 0;
     bool irot_raw = false;
-    std::vector<BYTE> raw_obj;
+    tt::BoxVec<BYTE> raw_obj;
+    if (!raw_obj.v) return E_OUTOFMEMORY;
     {
         tt::ScopedRdLock l(rot_lock);
         auto it = rot.find(ck);
@@ -2075,7 +2087,7 @@ HRESULT rot_lookup_obj(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnkno
             obj = it->second.obj;
             reg_apt = it->second.reg_apt;
             irot_raw = it->second.irot_raw;
-            if (irot_raw) raw_obj = it->second.raw_obj;
+            if (irot_raw) *raw_obj.v = it->second.raw_obj;
         }
     }
     if (!pinned_e) return MK_E_UNAVAILABLE;
@@ -2083,8 +2095,8 @@ HRESULT rot_lookup_obj(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnkno
     if (irot_raw) {
         pin_u.end();
         rot_unpin({ ck });
-        if (raw_obj.empty()) return MK_E_UNAVAILABLE;
-        return rot_unmarshal_from_bytes(raw_obj.data(), raw_obj.size(), IID_IUnknown, (void **)out);
+        if (raw_obj.v->empty()) return MK_E_UNAVAILABLE;
+        return rot_unmarshal_from_bytes(raw_obj.v->data(), raw_obj.v->size(), IID_IUnknown, (void **)out);
     }
     if (!obj) {
         pin_u.end();

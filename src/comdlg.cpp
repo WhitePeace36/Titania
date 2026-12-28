@@ -20,6 +20,7 @@
 #include "util/host_name.h"
 #include "util/win_path.h"
 #include "util/locked_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "shell32_ns.h"
 #include <map>
@@ -728,10 +729,15 @@ struct MinFolderView2_cd final : public tt::IUnknown {
     virtual HRESULT WINAPI GetCurrentFolderFlags(DWORD *f) { if (!f || !tt_mem_writable(f, sizeof *f)) return E_POINTER; *f = tt::locked_copy(mu, folder_flags); return S_OK; }
     virtual HRESULT WINAPI GetSortColumnCount(int *c) { if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER; int cnt; { tt::ScopedLock l(mu); cnt = (int)sort_cols.size(); } *c = cnt; return S_OK; }
     virtual HRESULT WINAPI SetSortColumns(const void *cols, int count) {
-        if (count < 0 || count > 64) return E_INVALIDARG;
-        if (count > 0 && (!cols || !tt_mem_readable(cols, sizeof(SortCol) * (size_t)count))) return E_INVALIDARG;
-        std::vector<SortCol> tmp((size_t)count);
-        if (count > 0) memcpy(tmp.data(), cols, sizeof(SortCol) * (size_t)count);
+        if (count < 0) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (count > 0 && (!cols || !tt::checked_mul((size_t)count, sizeof(SortCol), &bytes) || !tt_mem_readable(cols, bytes))) return E_INVALIDARG;
+        std::vector<SortCol> tmp;
+        if (count > 0) {
+            if (!tt::try_vec_grow(tmp, (size_t)count)) return E_OUTOFMEMORY;
+            tmp.resize((size_t)count);
+            memcpy(tmp.data(), cols, bytes);
+        }
         tt::ScopedLock l(mu);
         sort_cols = std::move(tmp);
         return S_OK;
@@ -744,7 +750,10 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         {
             tt::ScopedLock l(mu);
             int n = std::min<int>(count, (int)sort_cols.size());
-            if (n > 0) snap.assign(sort_cols.begin(), sort_cols.begin() + n);
+            if (n > 0) {
+                if (!tt::try_vec_grow(snap, (size_t)n)) return E_OUTOFMEMORY;
+                snap.assign(sort_cols.begin(), sort_cols.begin() + n);
+            }
         }
         if (!snap.empty()) memcpy(cols, snap.data(), sizeof(SortCol) * snap.size());
         return S_OK;
@@ -3419,17 +3428,25 @@ public:
                             } else {
                                 for (DWORD i = 0; i < cnt && ret >= 0; ++i) {
                                     comdlg_shell::PROPERTYKEY_cd pk = {};
-                                    PROPVARIANT pv = {};
                                     HRESULT ahr = E_FAIL, vhr = E_FAIL;
                                     { tt::AppCall app; ahr = src_ps->GetAt(i, &pk); }
                                     if (ahr < 0) { ret = ahr; break; }
-                                    { tt::AppCall app; vhr = src_ps->GetValue(&pk, &pv); }
-                                    if (vhr < 0) { ret = vhr; break; }
-                                    tt::UnwindUndo pv_undo(&pv, [](void *p) { tt_PropVariantClear((PROPVARIANT *)p); });
+                                    auto *pv = new (std::nothrow) PROPVARIANT{};
+                                    if (!pv) { ret = E_OUTOFMEMORY; break; }
+                                    tt::UnwindUndo pv_undo(pv, [](void *p) { auto *v = static_cast<PROPVARIANT *>(p); tt_PropVariantClear(v); delete v; });
+                                    { tt::AppCall app; vhr = src_ps->GetValue(&pk, pv); }
+                                    if (vhr < 0) {
+                                        pv_undo.end();
+                                        tt_PropVariantClear(pv);
+                                        delete pv;
+                                        ret = vhr;
+                                        break;
+                                    }
                                     HRESULT shr = S_OK;
-                                    { tt::AppCall app; shr = dst_ps->SetValue(&pk, &pv); }
+                                    { tt::AppCall app; shr = dst_ps->SetValue(&pk, pv); }
                                     pv_undo.end();
-                                    tt_PropVariantClear(&pv);
+                                    tt_PropVariantClear(pv);
+                                    delete pv;
                                     if (shr < 0) { ret = shr; break; }
                                 }
                                 if (ret >= 0) {

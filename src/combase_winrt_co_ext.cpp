@@ -581,10 +581,15 @@ struct AggStdMarshalInner final : tt::IUnknown {
             return S_OK;
         }
         if (*piid == IID_IMarshal_) {
-            if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
-            { tt::AppCall app; outer->AddRef(); }
-            if (!tt_poke(out, static_cast<void *>(&marshal_iface))) {
-                tt_com_safe_release(outer);
+            tt::IUnknown *out_unk = outer;
+            if (!tt::com_outer_slot_ok(out_unk, 1)) return E_FAIL;
+            AddRef();
+            tt::CallRefs pin;
+            pin.hold(static_cast<tt::IUnknown *>(this));
+            void *res = static_cast<void *>(&marshal_iface);
+            { tt::AppCall app; out_unk->AddRef(); }
+            if (!tt_poke(out, res)) {
+                tt_com_safe_release(out_unk);
                 return E_POINTER;
             }
             return S_OK;

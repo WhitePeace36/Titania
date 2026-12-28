@@ -546,7 +546,7 @@ public:
         if (h.bytes) {
             acc = new (std::nothrow) tt::TryBuf();
             if (!acc) return E_OUTOFMEMORY;
-            tt::UnwindUndo acc_u(acc, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
+            tt::UnwindUndo acc_u(acc, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, false);
             size_t cap = h.bytes < 65536u ? (size_t)h.bytes : 65536u;
             BYTE *chunk = (BYTE *)tt_heap_alloc(cap, false);
             if (!chunk) { acc_u.end(); delete acc; return E_OUTOFMEMORY; }
@@ -1959,21 +1959,24 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         }
         if (cached) { if (ext_out) *ext_out = got_ext; return cached; }
         if (!stg_box) return nullptr;
+        tt::CallRefs refs;
+        refs.hold(stg_box, [](void *p) { static_cast<UnkBox *>(p)->release(); });
         IStorage *stg_ref = static_cast<IStorage *>(stg_box->ptr);
+        WCHAR *gname = nullptr;
+        if (tt_probe_com_iface(stg_ref, 5, true))
+            gname = guest_wstr_alloc((const WCHAR *)sname.c_str(), sname.size());
+        std::u16string().swap(sname);
         IStream *stm = nullptr;
         MedBox *nb = nullptr;
         SIZE_ ext = { 0, 0 };
         HRESULT ohr = E_FAIL;
-        if (tt_probe_com_iface(stg_ref, 5, true)) {
-            WCHAR *gname = guest_wstr_alloc((const WCHAR *)sname.c_str(), sname.size());
-            if (gname) {
-                tt::UnwindUndo gn_u(gname, tt_heap_free);
-                { tt::AppCall app; ohr = stg_ref->OpenStream(gname, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &stm); }
-                gn_u.end();
-                tt_heap_free(gname);
-            }
+        if (gname) {
+            refs.hold(gname, tt_heap_free);
+            { tt::AppCall app; ohr = stg_ref->OpenStream(gname, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &stm); }
+            refs.undo(gname);
         }
         if (ohr >= 0 && stm) {
+            refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             if (is_contents) {
                 if (slot_cf == 8) load_contents_dib(stm, &nb, &ext);
                 else if (slot_cf == 3) load_contents_metafile(stm, &nb, &ext);
@@ -1982,11 +1985,13 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
                 FORMATETC_ tmpf{}; DWORD tmpa = 0;
                 load_pres_stream(stm, &tmpf, &tmpa, &ext, &nb);
             }
-            if (tt_probe_com_iface(stm, 3, true)) { tt::AppCall app; stm->Release(); }
+            if (nb) refs.hold(nb, [](void *p) { static_cast<MedBox *>(p)->release(); });
+            refs.undo(stm);
         }
-        stg_box->release();
+        refs.undo(stg_box);
         if (!nb) return nullptr;
         MedBox *ret = nullptr;
+        MedBox *adopted = nullptr;
         SIZE_ ret_ext = { 0, 0 };
         {
             tt::ScopedLock l(lock_);
@@ -1995,6 +2000,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
                     if (!s.box) {
                         s.box = nb;
                         s.extent = ext;
+                        adopted = nb;
                         nb = nullptr;
                     }
                     ret = s.box;
@@ -2004,7 +2010,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
                 }
             }
         }
-        if (nb) nb->release();
+        if (adopted) refs.give(adopted);
         if (ret && ext_out) *ext_out = ret_ext;
         return ret;
     }
@@ -7517,8 +7523,8 @@ class StdProgressIndicatorObj final : public tt::IUnknown {
     LONG refs_ = 1;
     tt::IUnknown *caller_ = nullptr;
 public:
-    explicit StdProgressIndicatorObj(tt::IUnknown *c) : caller_(c) { if (caller_) { tt::AppCall app; caller_->AddRef(); } }
-    ~StdProgressIndicatorObj() { if (caller_) { tt::AppCall app; caller_->Release(); } }
+    explicit StdProgressIndicatorObj(tt::IUnknown *c) : caller_(c) {}
+    ~StdProgressIndicatorObj() { if (caller_) tt::com_release_safe(caller_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -7561,9 +7567,20 @@ static WINAPI HRESULT tt_CreateStdProgressIndicator(HWND, const WCHAR *, tt::IUn
 {
     if (!ppIbsc || !tt_mem_writable(ppIbsc, sizeof *ppIbsc)) return E_INVALIDARG;
     *ppIbsc = nullptr;
-    if (pIbscCaller && !tt_probe_com_iface(pIbscCaller, 3, true)) return E_INVALIDARG;
-    *ppIbsc = new (std::nothrow) StdProgressIndicatorObj(pIbscCaller);
-    return *ppIbsc ? S_OK : E_OUTOFMEMORY;
+    if (pIbscCaller) {
+        if (!tt_probe_com_iface(pIbscCaller, 3, true)) return E_INVALIDARG;
+        { tt::AppCall app; pIbscCaller->AddRef(); }
+    }
+    auto *obj = new (std::nothrow) StdProgressIndicatorObj(pIbscCaller);
+    if (!obj) {
+        if (pIbscCaller) tt::com_release_safe(pIbscCaller);
+        return E_OUTOFMEMORY;
+    }
+    if (!tt_poke(ppIbsc, static_cast<tt::IUnknown *>(obj))) {
+        obj->Release();
+        return E_POINTER;
+    }
+    return S_OK;
 }
 static LONG g_ole_dde_inited = 0;
 static WINAPI HRESULT tt_CheckInitDde(BOOL fRegister)

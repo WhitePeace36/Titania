@@ -1170,20 +1170,28 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect, DWORD drag_b
             { tt::AppCall app; q = source->QueryContinueDrag(FALSE, key_state() & ~drag_btn); }
             if (q == DRAGDROP_S_CANCEL || FAILED(q)) break;
             /* the target reads the data now: serve it until dnd_finished (or a cancel), preserving any WM_QUIT */
-            struct QuitSave { bool seen; int code; } qs = { false, 0 };
-            tt::UnwindUndo quit_undo(&qs, [](void *p) {
-                QuitSave *s = (QuitSave *)p;
-                if (s->seen) api<void (WINAPI *)(int)>("user32", "PostQuitMessage")(s->code);
+            struct QuitSave { bool seen; int code; };
+            auto *qs = new (std::nothrow) QuitSave{ false, 0 };
+            if (!qs) { result = E_OUTOFMEMORY; break; }
+            tt::UnwindUndo quit_undo(qs, [](void *p) {
+                auto *s = static_cast<QuitSave *>(p);
+                bool seen = s->seen;
+                int code = s->code;
+                delete s;
+                if (seen) api<void (WINAPI *)(int)>("user32", "PostQuitMessage")(code);
             }, false);
             for (int k = 0; k < 1000 && !src.finished && !src.cancelled; k++) {
                 mw(0, nullptr, FALSE, 10, 0x04FF);
                 while (pm(msg.get(), nullptr, 0, 0, 1)) {
-                    if (msg->message == 0x0012 /* WM_QUIT */) { qs.seen = true; qs.code = (int)msg->wParam; continue; }
+                    if (msg->message == 0x0012 /* WM_QUIT */) { qs->seen = true; qs->code = (int)msg->wParam; continue; }
                     if (!is_input(msg->message)) dm(msg.get());
                 }
             }
             quit_undo.end();
-            if (qs.seen) api<void (WINAPI *)(int)>("user32", "PostQuitMessage")(qs.code);
+            bool seen = qs->seen;
+            int code = qs->code;
+            delete qs;
+            if (seen) api<void (WINAPI *)(int)>("user32", "PostQuitMessage")(code);
             DWORD eff = effect_of_action(src.action) & ok;
             if (eff && src.finished && !src.cancelled) { result = DRAGDROP_S_DROP; *effect = eff; }
             break;

@@ -1389,7 +1389,12 @@ public:
         case VT_CLSID: { if (!pv.puuid) return false; append_bytes(val_buf, pv.puuid, 16); return true; }
         case VT_BLOB: {
             DWORD cb = pv.blob.cbSize;
-            if (cb > 64u * 1024u * 1024u || (cb && !pv.blob.pBlobData)) return false;
+            if (cb && !pv.blob.pBlobData) return false;
+            size_t padded = 0, need = 0;
+            if (__builtin_add_overflow((size_t)cb, (size_t)3, &padded)) return false;
+            padded &= ~(size_t)3;
+            if (__builtin_add_overflow(val_buf.size() + 4u, padded, &need) || need > UINT32_MAX || !tt::try_vec_grow(val_buf, need))
+                return false;
             append_u32(val_buf, cb);
             if (cb) append_bytes(val_buf, pv.blob.pBlobData, cb);
             return true;
@@ -1433,7 +1438,7 @@ public:
             if (rem < 4) return false;
             DWORD cb = 0;
             memcpy(&cb, p, 4);
-            if (cb > rem - 4 || cb > 64u * 1024u * 1024u) return false;
+            if (cb > rem - 4) return false;
             BYTE *d = cb ? (BYTE *)co_alloc(cb) : nullptr;
             if (cb && !d) return false;
             if (cb) memcpy(d, p + 4, cb);
@@ -1470,7 +1475,12 @@ public:
             for (const auto &g : fmts) if (g == e.key.fmtid) { seen = true; break; }
             if (!seen) fmts.push_back(e.key.fmtid);
         }
+        auto ensure_room = [&](size_t extra) -> bool {
+            size_t need = 0;
+            return !__builtin_add_overflow(out.size(), extra, &need) && need <= UINT32_MAX && tt::try_vec_grow(out, need);
+        };
         for (const auto &fmt : fmts) {
+            if (!ensure_room(24u)) return E_OUTOFMEMORY_;
             size_t blk_start = out.size();
             append_u32(out, 0);                 /* cbStorageSize placeholder */
             append_u32(out, 0x53505331u);       /* '1SPS' */
@@ -1480,18 +1490,23 @@ public:
                 std::vector<BYTE> vbuf;
                 PROPVARIANT empty_pv = {};
                 if (!encode_pv(vbuf, e.val ? e.val->val : empty_pv)) continue;
-                DWORD rec_sz = (DWORD)(4 + 4 + 1 + vbuf.size());
+                size_t rec_len = 0;
+                if (__builtin_add_overflow((size_t)9, vbuf.size(), &rec_len) || rec_len > UINT32_MAX || !ensure_room(rec_len))
+                    return E_OUTOFMEMORY_;
+                DWORD rec_sz = (DWORD)rec_len;
                 /* [MS-PROPSTORE] 2.3.2: Serialized Property Value records are not 4-byte padded. */
                 append_u32(out, rec_sz);
                 append_u32(out, e.key.pid);
                 out.push_back(0);               /* reserved byte */
                 out.insert(out.end(), vbuf.begin(), vbuf.end());
             }
+            if (!ensure_room(4u)) return E_OUTOFMEMORY_;
             append_u32(out, 0);                 /* value list terminator */
             DWORD blk_sz = (DWORD)(out.size() - blk_start);
             memcpy(out.data() + blk_start, &blk_sz, 4);
         }
         if (!named_.empty()) {
+            if (!ensure_room(24u)) return E_OUTOFMEMORY_;
             size_t blk_start = out.size();
             append_u32(out, 0);
             append_u32(out, 0x53505331u);
@@ -1500,8 +1515,14 @@ public:
                 std::vector<BYTE> vbuf;
                 PROPVARIANT empty_pv = {};
                 if (!encode_pv(vbuf, n.val ? n.val->val : empty_pv)) continue;
-                DWORD cb_name = (DWORD)((n.name.size() + 1) * 2);
-                DWORD rec_sz = (DWORD)(4 + 4 + 1 + cb_name + vbuf.size());
+                size_t name_bytes = 0, rec_len = 0;
+                if (!tt::checked_mul(n.name.size() + 1u, (size_t)2, &name_bytes) || name_bytes > UINT32_MAX ||
+                    __builtin_add_overflow((size_t)9, name_bytes, &rec_len) ||
+                    __builtin_add_overflow(rec_len, vbuf.size(), &rec_len) || rec_len > UINT32_MAX ||
+                    !ensure_room(rec_len))
+                    return E_OUTOFMEMORY_;
+                DWORD cb_name = (DWORD)name_bytes;
+                DWORD rec_sz = (DWORD)rec_len;
                 /* [MS-PROPSTORE] 2.3.1: String-name value records are not 4-byte padded. */
                 append_u32(out, rec_sz);
                 append_u32(out, cb_name);
@@ -1509,10 +1530,12 @@ public:
                 out.insert(out.end(), (const BYTE *)n.name.c_str(), (const BYTE *)n.name.c_str() + cb_name);
                 out.insert(out.end(), vbuf.begin(), vbuf.end());
             }
+            if (!ensure_room(4u)) return E_OUTOFMEMORY_;
             append_u32(out, 0);
             DWORD blk_sz = (DWORD)(out.size() - blk_start);
             memcpy(out.data() + blk_start, &blk_sz, 4);
         }
+        if (!ensure_room(4u)) return E_OUTOFMEMORY_;
         append_u32(out, 0);                     /* storage stream terminator */
         return S_OK;
     }
@@ -1532,14 +1555,13 @@ public:
             for (auto &n : old_named) if (n.val) n.val->unpin();
             return S_OK;
         }
-        if (cb > 64u * 1024u * 1024u) return E_OUTOFMEMORY_;
         if (!tt_mem_readable(psps, cb)) return E_POINTER_;
         const BYTE *p = (const BYTE *)psps;
         size_t off = 0;
         std::vector<Entry> new_items;
         std::vector<NamedEntry> new_named;
         bool parsed_any = false;
-        while (off + 4 <= cb) {
+        while (cb - off >= 4) {
             DWORD blk_sz = 0;
             memcpy(&blk_sz, p + off, 4);
             if (blk_sz == 0) { parsed_any = true; break; }
@@ -1554,7 +1576,7 @@ public:
             size_t blk_end = off + blk_sz;
             bool ok = true;
             bool saw_term = false;
-            while (voff + 4 <= blk_end) {
+            while (blk_end - voff >= 4) {
                 DWORD rec_sz = 0;
                 memcpy(&rec_sz, p + voff, 4);
                 if (rec_sz == 0) { saw_term = true; break; }
@@ -1563,7 +1585,8 @@ public:
                     DWORD cb_name = 0;
                     memcpy(&cb_name, p + voff + 4, 4);
                     if (cb_name < 2 || (cb_name & 1u) || cb_name > rec_sz - 9) { ok = false; break; }
-                    std::u16string nm(cb_name / 2, 0);
+                    std::u16string nm;
+                    if (!tt::try_str_reset_resize(nm, cb_name / 2)) { ok = false; break; }
                     memcpy(nm.data(), p + voff + 9, cb_name);
                     while (!nm.empty() && nm.back() == 0) nm.pop_back();
                     PROPVARIANT val = {};
@@ -2935,7 +2958,9 @@ static WINAPI HRESULT tt_PropVariantToStringVector(const PROPVARIANT *ppropvar, 
     if (v.vt == (VT_VECTOR | VT_LPWSTR) || v.vt == (VT_VECTOR | VT_BSTR)) {
         if (v.ca.cElems > 0 && !v.ca.pElems) return E_INVALIDARG_;
         ULONG n = v.ca.cElems < crgsz ? v.ca.cElems : crgsz;
-        if (n && (!tt_mem_readable(v.ca.pElems, (size_t)n * sizeof(WCHAR *)) || !tt_mem_writable(prgsz, (size_t)n * sizeof(WCHAR *))))
+        size_t bytes = 0;
+        if (n && !tt::checked_mul((size_t)n, sizeof(WCHAR *), &bytes)) return E_OUTOFMEMORY_;
+        if (n && (!tt_mem_readable(v.ca.pElems, bytes) || !tt_mem_writable(prgsz, bytes)))
             return E_POINTER_;
         WCHAR *const *src = (WCHAR *const *)v.ca.pElems;
         for (ULONG i = 0; i < n; i++) {
@@ -2963,6 +2988,9 @@ static WINAPI HRESULT tt_PropVariantToStringVector(const PROPVARIANT *ppropvar, 
         uint64_t cnt = (uint64_t)((int64_t)ub - (int64_t)lb + 1);
         ULONG n = cnt < crgsz ? (ULONG)cnt : crgsz;
         if (!n) return S_OK;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(WCHAR *), &bytes)) return E_OUTOFMEMORY_;
+        if (!tt_mem_writable(prgsz, bytes)) return E_POINTER_;
         void *data = nullptr;
         if (sa_access(psa, &data) < 0) return E_INVALIDARG_;
         if (!data) { sa_unaccess(psa); return E_INVALIDARG_; }   /* the access still locked it (M1) */
@@ -2981,6 +3009,7 @@ static WINAPI HRESULT tt_PropVariantToStringVector(const PROPVARIANT *ppropvar, 
     }
     if (v.vt == VT_LPWSTR || v.vt == VT_BSTR) {
         if (crgsz == 0) return S_OK;
+        if (!tt_mem_writable(prgsz, sizeof(WCHAR *))) return E_POINTER_;
         prgsz[0] = tt_co_wcsdup(v.pwszVal ? v.pwszVal : (const WCHAR *)u"");
         if (!prgsz[0]) return E_OUTOFMEMORY_;
         *pcElem = 1;

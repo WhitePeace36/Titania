@@ -2055,7 +2055,7 @@ static WINAPI HRESULT tt_InternalCoUnregisterDisconnectCallback(void *pvCookie)
     }
     if (!found) return E_INVALIDARG;
 
-    if (punk) { tt::AppCall app; punk->Release(); }
+    if (punk) tt_com_safe_release(punk);
     return S_OK;
 }
 

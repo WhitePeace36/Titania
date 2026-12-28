@@ -27,6 +27,7 @@
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
 #include "util/com_box.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_slots.h"
 #include "util/code_ptr.h"
@@ -3265,6 +3266,8 @@ static size_t psoa_vt_pointee_size(VARTYPE vt)
     }
 }
 
+static void psoa_safe_release(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+
 static HRESULT psoa_load_typeinfo_by_iid(const GUID &iid, ITypeInfo **ti_out)
 {
     *ti_out = nullptr;
@@ -3298,11 +3301,16 @@ static HRESULT psoa_load_typeinfo_by_iid(const GUID &iid, ITypeInfo **ti_out)
     ITypeLib *tl = nullptr;
     HRESULT hr = load_reg_typelib(lib_id, ma, mi, 0, &tl);
     if (hr < 0 || !tl) return hr < 0 ? hr : TYPE_E_LIBNOTREGISTERED;
+    tt::CallRefs refs;
+    refs.hold(tl, psoa_safe_release);
+    if (!tt_probe_com_slots(tl, { 6 }, false)) return E_FAIL;
     ITypeInfo *ti = nullptr;
     GUID giid = iid;
     { tt::AppCall app; hr = tl->GetTypeInfoOfGuid(giid, &ti); }
-    { tt::AppCall app; tl->Release(); }
     if (hr < 0 || !ti) return hr < 0 ? hr : TYPE_E_ELEMENTNOTFOUND;
+    refs.hold(ti, psoa_safe_release);
+    refs.undo(tl);
+    refs.give(ti);
     *ti_out = ti;
     return S_OK;
 }
@@ -3311,81 +3319,95 @@ static void psoa_resolve_tdesc(ITypeInfo *ti, const TYPEDESC &td, PsoaParam &out
 {
     if (depth > 8) { out.vt = VT_I4; return; }
     if (td.vt == VT_PTR && td.lptdesc) {
+        TYPEDESC sub{};
+        if (!tt_peek_copy(&sub, td.lptdesc, sizeof(sub))) { out.vt = VT_I4; return; }
         if (!out.is_ptr) {
             /* Single pointer level: check if pointee is an interface (USERDEFINED/DISPATCH/UNKNOWN) */
-            if (td.lptdesc->vt == VT_USERDEFINED && ti) {
+            if (sub.vt == VT_USERDEFINED && ti && tt_probe_com_slots(ti, { 14 }, false)) {
                 ITypeInfo *rti = nullptr;
                 HRESULT hr;
-                { tt::AppCall app; hr = ti->GetRefTypeInfo(td.lptdesc->hreftype, &rti); }
+                { tt::AppCall app; hr = ti->GetRefTypeInfo(sub.hreftype, &rti); }
                 if (hr >= 0 && rti) {
+                    tt::CallRefs refs;
+                    refs.hold(rti, psoa_safe_release);
                     TYPEATTR *rta = nullptr;
-                    { tt::AppCall app; hr = rti->GetTypeAttr(&rta); }
-                    if (hr >= 0 && rta) {
-                        if (rta->typekind == TKIND_INTERFACE || rta->typekind == TKIND_DISPATCH) {
-                            out.vt = (rta->typekind == TKIND_DISPATCH && !(rta->wTypeFlags & TYPEFLAG_FDUAL)) ? VT_DISPATCH : VT_UNKNOWN;
-                            out.iface_iid = rta->guid;
-                            { tt::AppCall app; rti->ReleaseTypeAttr(rta); rti->Release(); }
-                            return;
-                        }
-                        if (rta->typekind == TKIND_ENUM) {
-                            out.is_ptr = true; out.vt = VT_I4;
-                            { tt::AppCall app; rti->ReleaseTypeAttr(rta); rti->Release(); }
-                            return;
-                        }
-                        if (rta->typekind == TKIND_ALIAS) {
-                            TYPEDESC al = rta->tdescAlias;
-                            { tt::AppCall app; rti->ReleaseTypeAttr(rta); }
-                            out.is_ptr = true;
-                            psoa_resolve_tdesc(rti, al, out, depth + 1);
-                            { tt::AppCall app; rti->Release(); }
-                            return;
-                        }
-                        { tt::AppCall app; rti->ReleaseTypeAttr(rta); }
+                    if (tt_probe_com_slots(rti, { 3 }, false)) {
+                        { tt::AppCall app; hr = rti->GetTypeAttr(&rta); }
+                    } else {
+                        hr = E_FAIL;
                     }
-                    { tt::AppCall app; rti->Release(); }
+                    if (hr >= 0 && rta) {
+                        TYPEATTR ta_copy{};
+                        bool ta_ok = tt_peek_copy(&ta_copy, rta, sizeof(ta_copy));
+                        if (tt_probe_com_slots(rti, { 19 }, false)) { tt::AppCall app; rti->ReleaseTypeAttr(rta); }
+                        if (ta_ok) {
+                            if (ta_copy.typekind == TKIND_INTERFACE || ta_copy.typekind == TKIND_DISPATCH) {
+                                out.vt = (ta_copy.typekind == TKIND_DISPATCH && !(ta_copy.wTypeFlags & TYPEFLAG_FDUAL)) ? VT_DISPATCH : VT_UNKNOWN;
+                                out.iface_iid = ta_copy.guid;
+                                return;
+                            }
+                            if (ta_copy.typekind == TKIND_ENUM) {
+                                out.is_ptr = true; out.vt = VT_I4;
+                                return;
+                            }
+                            if (ta_copy.typekind == TKIND_ALIAS) {
+                                out.is_ptr = true;
+                                psoa_resolve_tdesc(rti, ta_copy.tdescAlias, out, depth + 1);
+                                return;
+                            }
+                        }
+                    }
                 }
             }
             out.is_ptr = true;
-            psoa_resolve_tdesc(ti, *td.lptdesc, out, depth + 1);
+            psoa_resolve_tdesc(ti, sub, out, depth + 1);
             return;
         }
         /* Pointer to interface pointer (e.g. IFoo** [out]) */
         PsoaParam inner{};
-        psoa_resolve_tdesc(ti, *td.lptdesc, inner, depth + 1);
+        psoa_resolve_tdesc(ti, sub, inner, depth + 1);
         out.vt = inner.vt;
         out.iface_iid = inner.iface_iid;
         return;
     }
     if (td.vt == VT_SAFEARRAY && td.lptdesc) {
+        TYPEDESC sub{};
+        if (!tt_peek_copy(&sub, td.lptdesc, sizeof(sub))) { out.vt = VT_I4; return; }
         PsoaParam elem{};
-        psoa_resolve_tdesc(ti, *td.lptdesc, elem, depth + 1);
+        psoa_resolve_tdesc(ti, sub, elem, depth + 1);
         out.vt = (VARTYPE)(VT_ARRAY | (elem.vt & 0x0FFFu));
         return;
     }
-    if (td.vt == VT_USERDEFINED && ti) {
+    if (td.vt == VT_USERDEFINED && ti && tt_probe_com_slots(ti, { 14 }, false)) {
         ITypeInfo *rti = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = ti->GetRefTypeInfo(td.hreftype, &rti); }
         if (hr >= 0 && rti) {
+            tt::CallRefs refs;
+            refs.hold(rti, psoa_safe_release);
             TYPEATTR *rta = nullptr;
-            { tt::AppCall app; hr = rti->GetTypeAttr(&rta); }
-            if (hr >= 0 && rta) {
-                if (rta->typekind == TKIND_ENUM) out.vt = VT_I4;
-                else if (rta->typekind == TKIND_ALIAS) {
-                    TYPEDESC al = rta->tdescAlias;
-                    { tt::AppCall app; rti->ReleaseTypeAttr(rta); }
-                    psoa_resolve_tdesc(rti, al, out, depth + 1);
-                    { tt::AppCall app; rti->Release(); }
-                    return;
-                } else if (rta->typekind == TKIND_INTERFACE || rta->typekind == TKIND_DISPATCH) {
-                    out.vt = (rta->typekind == TKIND_DISPATCH) ? VT_DISPATCH : VT_UNKNOWN;
-                    out.iface_iid = rta->guid;
-                } else {
-                    out.vt = VT_I4;
-                }
-                { tt::AppCall app; rti->ReleaseTypeAttr(rta); }
+            if (tt_probe_com_slots(rti, { 3 }, false)) {
+                { tt::AppCall app; hr = rti->GetTypeAttr(&rta); }
+            } else {
+                hr = E_FAIL;
             }
-            { tt::AppCall app; rti->Release(); }
+            if (hr >= 0 && rta) {
+                TYPEATTR ta_copy{};
+                bool ta_ok = tt_peek_copy(&ta_copy, rta, sizeof(ta_copy));
+                if (tt_probe_com_slots(rti, { 19 }, false)) { tt::AppCall app; rti->ReleaseTypeAttr(rta); }
+                if (ta_ok) {
+                    if (ta_copy.typekind == TKIND_ENUM) out.vt = VT_I4;
+                    else if (ta_copy.typekind == TKIND_ALIAS) {
+                        psoa_resolve_tdesc(rti, ta_copy.tdescAlias, out, depth + 1);
+                        return;
+                    } else if (ta_copy.typekind == TKIND_INTERFACE || ta_copy.typekind == TKIND_DISPATCH) {
+                        out.vt = (ta_copy.typekind == TKIND_DISPATCH) ? VT_DISPATCH : VT_UNKNOWN;
+                        out.iface_iid = ta_copy.guid;
+                    } else {
+                        out.vt = VT_I4;
+                    }
+                }
+            }
         }
         return;
     }
@@ -3395,90 +3417,123 @@ static void psoa_resolve_tdesc(ITypeInfo *ti, const TYPEDESC &td, PsoaParam &out
 static HRESULT psoa_collect_iface(ITypeInfo *ti, PsoaIfaceInfo &info, int depth = 0)
 {
     if (!ti || depth > 16) return S_OK;
+    if (!tt_probe_com_slots(ti, { 3 }, false)) return E_FAIL;
     TYPEATTR *ta = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = ti->GetTypeAttr(&ta); }
     if (hr < 0 || !ta) return hr < 0 ? hr : E_FAIL;
-    if (ta->guid == IID_IUnknown) {
-        { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
-        return S_OK;
-    }
-    if (ta->guid == IID_IDispatch_) {
+    TYPEATTR ta_copy{};
+    bool ta_ok = tt_peek_copy(&ta_copy, ta, sizeof(ta_copy));
+    if (tt_probe_com_slots(ti, { 19 }, false)) { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
+    if (!ta_ok) return E_FAIL;
+    if (ta_copy.guid == IID_IUnknown) return S_OK;
+    if (ta_copy.guid == IID_IDispatch_) {
         info.is_dispatch_based = true;
         if (info.nmethods < 7) info.nmethods = 7;
-        { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
         return S_OK;
     }
-    if (ta->typekind == TKIND_DISPATCH && (ta->wTypeFlags & TYPEFLAG_FDUAL)) {
+    if (ta_copy.typekind == TKIND_DISPATCH && (ta_copy.wTypeFlags & TYPEFLAG_FDUAL)) {
         HREFTYPE href = 0;
-        { tt::AppCall app; hr = ti->GetRefTypeOfImplType((UINT)-1, &href); }
-        { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
-        if (hr >= 0) {
+        hr = E_FAIL;
+        if (tt_probe_com_slots(ti, { 8 }, false)) { tt::AppCall app; hr = ti->GetRefTypeOfImplType((UINT)-1, &href); }
+        if (hr >= 0 && tt_probe_com_slots(ti, { 14 }, false)) {
             ITypeInfo *iti = nullptr;
             { tt::AppCall app; hr = ti->GetRefTypeInfo(href, &iti); }
             if (hr >= 0 && iti) {
-                hr = psoa_collect_iface(iti, info, depth + 1);
-                { tt::AppCall app; iti->Release(); }
-                return hr;
+                tt::CallRefs refs;
+                refs.hold(iti, psoa_safe_release);
+                return psoa_collect_iface(iti, info, depth + 1);
             }
         }
         info.is_dispatch_based = true;
         if (info.nmethods < 7) info.nmethods = 7;
         return S_OK;
     }
-    if (ta->typekind == TKIND_DISPATCH) {
+    if (ta_copy.typekind == TKIND_DISPATCH) {
         info.is_dispatch_based = true;
         if (info.nmethods < 7) info.nmethods = 7;
-        { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
         return S_OK;
     }
-    WORD cImpl = ta->cImplTypes;
-    WORD cFuncs = ta->cFuncs;
-    WORD vft_slots = (WORD)(ta->cbSizeVft / sizeof(void *));
+    WORD cImpl = ta_copy.cImplTypes;
+    WORD cFuncs = ta_copy.cFuncs;
+    WORD vft_slots = (WORD)(ta_copy.cbSizeVft / sizeof(void *));
     if (vft_slots > info.nmethods) info.nmethods = vft_slots;
-    { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
 
+    tt::CallRefs refs;
     for (WORD b = 0; b < cImpl; b++) {
+        if (!tt_probe_com_slots(ti, { 8 }, false)) break;
         HREFTYPE href = 0;
         { tt::AppCall app; hr = ti->GetRefTypeOfImplType(b, &href); }
-        if (hr >= 0) {
+        if (hr >= 0 && tt_probe_com_slots(ti, { 14 }, false)) {
             ITypeInfo *bti = nullptr;
             { tt::AppCall app; hr = ti->GetRefTypeInfo(href, &bti); }
             if (hr >= 0 && bti) {
+                refs.hold(bti, psoa_safe_release);
                 psoa_collect_iface(bti, info, depth + 1);
-                { tt::AppCall app; bti->Release(); }
+                refs.undo(bti);
             }
         }
     }
+    struct PsoaFdGuard { ITypeInfo *ti; FUNCDESC *fd; };
+    auto rel_fd = [](void *x) {
+        auto *g = static_cast<PsoaFdGuard *>(x);
+        ITypeInfo *gti = g->ti;
+        FUNCDESC *gfd = g->fd;
+        delete g;
+        if (gti && gfd && tt_probe_com_slots(gti, { 20 }, false)) {
+            tt::AppCall app; gti->ReleaseFuncDesc(gfd);
+        }
+    };
     for (WORD i = 0; i < cFuncs; i++) {
+        if (!tt_probe_com_slots(ti, { 5 }, false)) break;
         FUNCDESC *fd = nullptr;
         { tt::AppCall app; hr = ti->GetFuncDesc(i, &fd); }
         if (hr < 0 || !fd) continue;
-        if (fd->oVft >= (SHORT)(3 * sizeof(void *))) {
-            uint32_t slot = (uint32_t)fd->oVft / (uint32_t)sizeof(void *);
-            if (slot < 1024 && slot >= (info.is_dispatch_based ? 7u : 3u)) {
-                PsoaMethod pm{};
-                pm.slot = slot;
-                pm.ret_vt = fd->elemdescFunc.tdesc.vt;
-                pm.stack_pop = (uint32_t)sizeof(void *);
-                for (SHORT p = 0; p < fd->cParams; p++) {
+        auto *fg = new (std::nothrow) PsoaFdGuard{ ti, fd };
+        if (!fg) {
+            if (tt_probe_com_slots(ti, { 20 }, false)) { tt::AppCall app; ti->ReleaseFuncDesc(fd); }
+            return E_OUTOFMEMORY;
+        }
+        refs.hold(fg, rel_fd);
+        FUNCDESC fd_copy{};
+        if (tt_peek_copy(&fd_copy, fd, sizeof(fd_copy)) && fd_copy.oVft >= (SHORT)(3 * sizeof(void *)) && fd_copy.cParams >= 0) {
+            uint32_t slot = (uint32_t)fd_copy.oVft / (uint32_t)sizeof(void *);
+            size_t pbytes = 0;
+            bool params_ok = (fd_copy.cParams == 0) ||
+                (fd_copy.lprgelemdescParam && tt::checked_mul((size_t)fd_copy.cParams, sizeof(ELEMDESC), &pbytes) &&
+                 tt_mem_readable(fd_copy.lprgelemdescParam, pbytes));
+            if (params_ok && slot < 1024 && slot >= (info.is_dispatch_based ? 7u : 3u)) {
+                tt::BoxVec<PsoaParam> params;
+                if (!params.v) return E_OUTOFMEMORY;
+                uint32_t stack_pop = (uint32_t)sizeof(void *);
+                bool elem_ok = true;
+                for (SHORT p = 0; p < fd_copy.cParams; p++) {
+                    ELEMDESC ed{};
+                    if (!tt_peek_copy(&ed, fd_copy.lprgelemdescParam + p, sizeof(ed))) { elem_ok = false; break; }
                     PsoaParam pp{};
-                    USHORT pf = fd->lprgelemdescParam[p].paramdesc.wParamFlags;
-                    psoa_resolve_tdesc(ti, fd->lprgelemdescParam[p].tdesc, pp);
+                    USHORT pf = ed.paramdesc.wParamFlags;
+                    psoa_resolve_tdesc(ti, ed.tdesc, pp);
                     pp.is_in = (pf & PARAMFLAG_FIN) != 0;
                     pp.is_out = (pf & PARAMFLAG_FOUT) != 0;
                     pp.is_retval = (pf & PARAMFLAG_FRETVAL) != 0;
                     if (!pp.is_in && !pp.is_out) pp.is_in = true;
-                    pm.stack_pop += psoa_vt_stack_bytes(pp.vt, pp.is_ptr);
-                    pm.params.push_back(pp);
+                    stack_pop += psoa_vt_stack_bytes(pp.vt, pp.is_ptr);
+                    params.v->push_back(pp);
                 }
-                if (slot + 1 > info.nmethods) info.nmethods = slot + 1;
-                bool dup = false;
-                for (auto &ex : info.methods) if (ex.slot == slot) { ex = std::move(pm); dup = true; break; }
-                if (!dup) info.methods.push_back(std::move(pm));
+                if (elem_ok) {
+                    PsoaMethod pm{};
+                    pm.slot = slot;
+                    pm.ret_vt = fd_copy.elemdescFunc.tdesc.vt;
+                    pm.stack_pop = stack_pop;
+                    pm.params = std::move(*params.v);
+                    if (slot + 1 > info.nmethods) info.nmethods = slot + 1;
+                    bool dup = false;
+                    for (auto &ex : info.methods) if (ex.slot == slot) { ex = std::move(pm); dup = true; break; }
+                    if (!dup) info.methods.push_back(std::move(pm));
+                }
             }
         }
-        { tt::AppCall app; ti->ReleaseFuncDesc(fd); }
+        refs.undo(fg);
     }
     return S_OK;
 }
@@ -3493,8 +3548,9 @@ static HRESULT psoa_build_info(const GUID &iid, PsoaIfaceInfo &info)
     HRESULT hr = psoa_load_typeinfo_by_iid(iid, &ti);
     if (hr < 0) return hr;
     if (ti) {
+        tt::CallRefs refs;
+        refs.hold(ti, psoa_safe_release);
         hr = psoa_collect_iface(ti, info);
-        { tt::AppCall app; ti->Release(); }
     }
     return hr;
 }
@@ -4388,10 +4444,21 @@ public:
         if (*p == IID_IUnknown || *p == IID_IRpcProxyBuffer_oa) { AddRef(); *out = static_cast<IRpcProxyBuffer_oa *>(this); return S_OK; }
         if (*p == info_.iid) {
             if (outer_) {
-                if (!tt_probe_com_slots(outer_, { 1 }, false)) return E_FAIL;
-                tt::AppCall app; outer_->AddRef();
-            } else { AddRef(); }
-            *out = &itf_sub;
+                tt::IUnknown *out_unk = outer_;
+                if (!tt_probe_com_slots(out_unk, { 1 }, false)) return E_FAIL;
+                AddRef();
+                tt::CallRefs pin;
+                pin.hold(static_cast<IRpcProxyBuffer_oa *>(this));
+                void *res = static_cast<void *>(&itf_sub);
+                { tt::AppCall app; out_unk->AddRef(); }
+                if (!tt_poke(out, res)) {
+                    tt::com_release_safe(out_unk);
+                    return E_POINTER;
+                }
+            } else {
+                AddRef();
+                *out = &itf_sub;
+            }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -4400,6 +4467,9 @@ public:
     {
         if (!channel) return E_INVALIDARG;
         if (!tt_probe_com_slots(channel, { 0, 1, 2 }, false)) return E_FAIL;
+        AddRef();
+        tt::CallRefs pin;
+        pin.hold(static_cast<IRpcProxyBuffer_oa *>(this));
         void *ch_raw = nullptr;
         GUID ch_iid = IID_IRpcChannelBuffer_oa;
         HRESULT hr;
@@ -5067,10 +5137,14 @@ public:
         GUID g{};
         memcpy(&g, p, sizeof g);
         if (outer && !tt_probe_com_slots(outer, { 0, 1, 2 }, false)) return E_INVALIDARG;
-        PsoaIfaceInfo info;
-        HRESULT hr = psoa_build_info(g, info);
-        if (hr < 0) return hr;
-        auto *pb = new (std::nothrow) PSOAProxyBuffer(std::move(info), outer);
+        auto *info = new (std::nothrow) PsoaIfaceInfo();
+        if (!info) return E_OUTOFMEMORY;
+        tt::UnwindUndo info_u(info, [](void *x) { delete static_cast<PsoaIfaceInfo *>(x); });
+        HRESULT hr = psoa_build_info(g, *info);
+        if (hr < 0) { info_u.end(); delete info; return hr; }
+        auto *pb = new (std::nothrow) PSOAProxyBuffer(std::move(*info), outer);
+        info_u.end();
+        delete info;
         if (!pb) return E_OUTOFMEMORY;
         if (outer) {
             tt::UnwindUndo pb_u(pb, [](void *x) { static_cast<PSOAProxyBuffer *>(x)->Release(); });
@@ -5097,10 +5171,14 @@ public:
         if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         GUID g{};
         memcpy(&g, p, sizeof g);
-        PsoaIfaceInfo info;
-        HRESULT hr = psoa_build_info(g, info);
-        if (hr < 0) return hr;
-        auto *sb = new (std::nothrow) PSOAStubBuffer(g, std::move(info));
+        auto *info = new (std::nothrow) PsoaIfaceInfo();
+        if (!info) return E_OUTOFMEMORY;
+        tt::UnwindUndo info_u(info, [](void *x) { delete static_cast<PsoaIfaceInfo *>(x); });
+        HRESULT hr = psoa_build_info(g, *info);
+        if (hr < 0) { info_u.end(); delete info; return hr; }
+        auto *sb = new (std::nothrow) PSOAStubBuffer(g, std::move(*info));
+        info_u.end();
+        delete info;
         if (!sb) return E_OUTOFMEMORY;
         tt::UnwindUndo sb_u(sb, [](void *x) { static_cast<PSOAStubBuffer *>(x)->Release(); });
         if (server) {

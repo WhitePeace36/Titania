@@ -8383,6 +8383,7 @@ public:
     {
         if (!is_self_child(varChild)) return E_INVALIDARG;
         if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
+        UiaSelfPin<UiaProviderIAccessible> self_pin(this);
         if (flagsSelect & 1 /* SELFLAG_TAKEFOCUS */) {
             IRawElementProviderFragment_ *frag = nullptr;
             if (uia_qi_local(prov_, IID_IRawElementProviderFragment_, &frag) == S_OK && frag) {
@@ -8458,6 +8459,7 @@ public:
         if (!is_self_child(varChild)) return E_INVALIDARG;
         if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         if (!prov_ || !tt_probe_com_slots(prov_, {4})) return S_FALSE;
+        UiaSelfPin<UiaProviderIAccessible> self_pin(this);
         IUnknown *pat = nullptr;
         { tt::AppCall app; prov_->GetPatternProvider(10000 /* Invoke */, &pat); }
         if (pat) {
@@ -8673,9 +8675,12 @@ static HRESULT unwrap_node_prov(void *hnode, IRawElementProviderSimple_ **out_pr
 struct SaRawUndoState { SAFEARRAY *sa; bool locked; };
 static void uia_unwind_sa_raw(void *p)
 {
-    auto *st = (SaRawUndoState *)p;
-    if (st->locked) sa_unaccess(st->sa);
-    if (st->sa) sa_destroy(st->sa);
+    auto *st = static_cast<SaRawUndoState *>(p);
+    SAFEARRAY *sa = st->sa;
+    bool locked = st->locked;
+    delete st;
+    if (locked) sa_unaccess(sa);
+    if (sa) sa_destroy(sa);
 }
 static void uia_unwind_sa(void *p) { if (p) sa_destroy((SAFEARRAY *)p); }
 
@@ -8695,13 +8700,17 @@ static HRESULT wrap_tr_safearray(SAFEARRAY *raw_sa, SAFEARRAY **out_sa)
         sa_destroy(raw_sa);
         return E_FAIL;
     }
-    SaRawUndoState raw_st = { raw_sa, count != 0 };
-    tt::UnwindUndo raw_u(&raw_st, uia_unwind_sa_raw);
+    auto *raw_st = new (std::nothrow) SaRawUndoState{ raw_sa, count != 0 };
+    if (!raw_st) {
+        if (count) sa_unaccess(raw_sa);
+        sa_destroy(raw_sa);
+        return E_OUTOFMEMORY;
+    }
+    tt::UnwindUndo raw_u(raw_st, uia_unwind_sa_raw);
     SAFEARRAY *res = sa_create_vec(VT_UNKNOWN, 0, (ULONG)count);
     if (!res) {
         raw_u.end();
-        if (count) sa_unaccess(raw_sa);
-        sa_destroy(raw_sa);
+        uia_unwind_sa_raw(raw_st);
         return E_OUTOFMEMORY;
     }
     tt::UnwindUndo res_u(res, uia_unwind_sa);
@@ -8719,10 +8728,9 @@ static HRESULT wrap_tr_safearray(SAFEARRAY *raw_sa, SAFEARRAY **out_sa)
         if (obj) obj->Release();
         if (hr < 0) break;
     }
-    res_u.end();
     raw_u.end();
-    if (count) sa_unaccess(raw_sa);
-    sa_destroy(raw_sa);
+    uia_unwind_sa_raw(raw_st);
+    res_u.end();
     if (hr < 0) { sa_destroy(res); return hr; }
     *out_sa = res;
     return S_OK;
@@ -8744,13 +8752,17 @@ static HRESULT wrap_node_safearray(SAFEARRAY *raw_sa, SAFEARRAY **out_sa)
         sa_destroy(raw_sa);
         return E_FAIL;
     }
-    SaRawUndoState raw_st = { raw_sa, count != 0 };
-    tt::UnwindUndo raw_u(&raw_st, uia_unwind_sa_raw);
+    auto *raw_st = new (std::nothrow) SaRawUndoState{ raw_sa, count != 0 };
+    if (!raw_st) {
+        if (count) sa_unaccess(raw_sa);
+        sa_destroy(raw_sa);
+        return E_OUTOFMEMORY;
+    }
+    tt::UnwindUndo raw_u(raw_st, uia_unwind_sa_raw);
     SAFEARRAY *res = sa_create_vec(VT_UNKNOWN, 0, (ULONG)count);
     if (!res) {
         raw_u.end();
-        if (count) sa_unaccess(raw_sa);
-        sa_destroy(raw_sa);
+        uia_unwind_sa_raw(raw_st);
         return E_OUTOFMEMORY;
     }
     tt::UnwindUndo res_u(res, uia_unwind_sa);
@@ -8772,10 +8784,9 @@ static HRESULT wrap_node_safearray(SAFEARRAY *raw_sa, SAFEARRAY **out_sa)
         if (hn) tt_UiaNodeRelease(hn);
         if (hr < 0) break;
     }
-    res_u.end();
     raw_u.end();
-    if (count) sa_unaccess(raw_sa);
-    sa_destroy(raw_sa);
+    uia_unwind_sa_raw(raw_st);
+    res_u.end();
     if (hr < 0) { sa_destroy(res); return hr; }
     *out_sa = res;
     return S_OK;

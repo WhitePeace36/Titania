@@ -4200,11 +4200,14 @@ static HRESULT ctl_deliver_all_cust(const CtlCustVec &snap, CUSTDATA *p)
     CUSTDATAITEM *items = (CUSTDATAITEM *)tt_CoTaskMemAlloc((ULONG)bytes);
     if (!items) return E_OUTOFMEMORY;
     memset(items, 0, bytes);
-    struct CustAllStage { CUSTDATAITEM *items; size_t done; } stage{ items, 0 };
-    tt::UnwindUndo stage_u(&stage, [](void *q) {
+    struct CustAllStage { CUSTDATAITEM *items; size_t done; };
+    auto *stage = new (std::nothrow) CustAllStage{ items, 0 };
+    if (!stage) { tt_CoTaskMemFree(items); return E_OUTOFMEMORY; }
+    tt::UnwindUndo stage_u(stage, [](void *q) {
         auto *s = static_cast<CustAllStage *>(q);
         for (size_t j = 0; j < s->done; j++) tt_VariantClear(&s->items[j].varValue);
         tt_CoTaskMemFree(s->items);
+        delete s;
     });
     for (size_t i = 0; i < snap.size(); i++) {
         items[i].guid = snap[i].first;
@@ -4212,16 +4215,19 @@ static HRESULT ctl_deliver_all_cust(const CtlCustVec &snap, CUSTDATA *p)
         HRESULT hr = snap[i].second ? tt_VariantCopy(&items[i].varValue, &snap[i].second->v) : S_OK;
         if (hr < 0) {
             stage_u.end();
-            for (size_t j = 0; j < stage.done; j++) tt_VariantClear(&items[j].varValue);
+            for (size_t j = 0; j < stage->done; j++) tt_VariantClear(&items[j].varValue);
             tt_CoTaskMemFree(items);
+            delete stage;
             return hr;
         }
-        stage.done = i + 1;
+        stage->done = i + 1;
     }
     stage_u.end();
+    size_t done = stage->done;
+    delete stage;
     CUSTDATA out = { (DWORD)snap.size(), items };
     if (!tt_poke_copy(p, &out, sizeof(out))) {
-        for (size_t j = 0; j < stage.done; j++) tt_VariantClear(&items[j].varValue);
+        for (size_t j = 0; j < done; j++) tt_VariantClear(&items[j].varValue);
         tt_CoTaskMemFree(items);
         return E_POINTER;
     }
