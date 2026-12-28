@@ -38,6 +38,7 @@
 #include "util/oleaut_decl.h"
 #include "util/win_id.h"
 #include "util/fd_io.h"
+#include "util/open_eintr.h"
 #include "util/try_alloc.h"
 #include "oaidl.h"
 #include <errno.h>
@@ -2439,7 +2440,7 @@ static HRESULT read_pe_machine(const WCHAR *pwszFile, USHORT *pMachine)
     free(u8);
     if (!unix_path) return HR_ERROR_FILE_NOT_FOUND_;
     /* O_NONBLOCK + S_ISREG prevents blocking on FIFOs/special files */
-    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int fd = tt_open_eintr(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     int saved_err = errno;
     free(unix_path);
     if (fd < 0) return saved_err == EACCES ? E_ACCESSDENIED_ : HR_ERROR_FILE_NOT_FOUND_;

@@ -1393,10 +1393,16 @@ static WINAPI HINSTANCE tt_FindExecutableW(const WCHAR *lpFile, const WCHAR *lpD
         }
     }
     auto gfp = TT_BUILTIN_FN("kernel32", GetFullPathNameW, DWORD, const WCHAR *, DWORD, WCHAR *, WCHAR **);
-    WCHAR full_buf[260] = { 0 };
     if (gfp) {
-        DWORD n = gfp(cand.c_str(), 260, full_buf, nullptr);
-        if (n > 0 && n < 260) cand.assign(full_buf, n);
+        DWORD need = gfp(cand.c_str(), 0, nullptr, nullptr);
+        for (int tries = 0; tries < 4 && need > 0; tries++) {
+            wstr full_buf;
+            if (!tt::try_str_reset_resize(full_buf, need)) break;
+            DWORD n = gfp(cand.c_str(), need, full_buf.data(), nullptr);
+            if (n > 0 && n < need) { full_buf.resize(n); cand = std::move(full_buf); break; }
+            if (n >= need) { need = n; continue; }
+            break;
+        }
     }
 
     if (!file_exists_w(cand)) {
@@ -1409,8 +1415,18 @@ static WINAPI HINSTANCE tt_FindExecutableW(const WCHAR *lpFile, const WCHAR *lpD
         wstr spath;
         auto add_dir = [&](const wstr &d) { if (!d.empty()) { if (!spath.empty()) spath.push_back(u';'); spath += d; } };
         if (lpDirectory) { wstr d; if (safe_read_w(lpDirectory, d)) add_dir(d); }
+        if (gcd) {
+            DWORD cn = gcd(0, nullptr);
+            for (int tries = 0; tries < 4 && cn > 0; tries++) {
+                wstr cv;
+                if (!tt::try_str_reset_resize(cv, cn)) break;
+                DWORD got = gcd(cn, cv.data());
+                if (got > 0 && got < cn) { cv.resize(got); add_dir(cv); break; }
+                if (got >= cn) { cn = got; continue; }
+                break;
+            }
+        }
         WCHAR tmp[512];
-        if (gcd) { DWORD n = gcd(512, tmp); if (n > 0 && n < 512) add_dir(wstr(tmp, n)); }
         if (gsd) { UINT n = gsd(tmp, 512); if (n > 0 && n < 512) add_dir(wstr(tmp, n)); }
         if (gwd) { UINT n = gwd(tmp, 512); if (n > 0 && n < 512) add_dir(wstr(tmp, n)); }
         if (gev) {
@@ -1424,13 +1440,19 @@ static WINAPI HINSTANCE tt_FindExecutableW(const WCHAR *lpFile, const WCHAR *lpD
                 break;
             }
         }
-        WCHAR found[260] = { 0 };
-        DWORD n = (sp && !spath.empty()) ? sp(spath.c_str(), file.c_str(), (const WCHAR *)u".exe", 260, found, nullptr) : 0;
-        if (n > 0 && n < 260) {
-            cand.assign(found, n);
-        } else {
-            return (HINSTANCE)(uintptr_t)2 /* SE_ERR_FNF */;
+        bool got_path = false;
+        if (sp && !spath.empty()) {
+            DWORD need = sp(spath.c_str(), file.c_str(), (const WCHAR *)u".exe", 0, nullptr, nullptr);
+            for (int tries = 0; tries < 4 && need > 0; tries++) {
+                wstr found;
+                if (!tt::try_str_reset_resize(found, need)) break;
+                DWORD n = sp(spath.c_str(), file.c_str(), (const WCHAR *)u".exe", need, found.data(), nullptr);
+                if (n > 0 && n < need) { found.resize(n); cand = std::move(found); got_path = true; break; }
+                if (n >= need) { need = n; continue; }
+                break;
+            }
         }
+        if (!got_path) return (HINSTANCE)(uintptr_t)2 /* SE_ERR_FNF */;
     }
 
     if (tt_PathIsExe(cand.c_str())) {

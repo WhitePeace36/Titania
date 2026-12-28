@@ -35,6 +35,7 @@
 #include "util/code_ptr.h"
 #include "util/com_slots.h"
 #include "util/fd_io.h"
+#include "util/open_eintr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
@@ -1719,19 +1720,20 @@ bool rot_write_file_locked(const std::string &path, bool has_orpc_ref, const orp
     hdr.comp_len = (uint32_t)comp.size();
     hdr.mk_len = (uint32_t)mk.size();
     hdr.obj_len = (uint32_t)obj.size();
-    std::string tmp = path + ".tmp";
-    unlink(tmp.c_str());
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return false;
-    bool ok = tt_write_all_fd(fd, &hdr, sizeof hdr) &&
-              (comp.empty() || tt_write_all_fd(fd, comp.data(), comp.size())) &&
-              (mk.empty() || tt_write_all_fd(fd, mk.data(), mk.size())) &&
-              (obj.empty() || tt_write_all_fd(fd, obj.data(), obj.size()));
-    if (close(fd) != 0 || !ok || rename(tmp.c_str(), path.c_str()) != 0) {
-        unlink(tmp.c_str());
+    size_t total = sizeof(hdr);
+    if (!tt::checked_add(total, comp.size(), &total) ||
+        !tt::checked_add(total, mk.size(), &total) ||
+        !tt::checked_add(total, obj.size(), &total) ||
+        !tt::can_alloc_hw(total))
         return false;
-    }
-    return true;
+    std::unique_ptr<BYTE[]> buf(new (std::nothrow) BYTE[total]);
+    if (!buf) return false;
+    size_t off = 0;
+    memcpy(buf.get() + off, &hdr, sizeof hdr); off += sizeof hdr;
+    if (!comp.empty()) { memcpy(buf.get() + off, comp.data(), comp.size()); off += comp.size(); }
+    if (!mk.empty()) { memcpy(buf.get() + off, mk.data(), mk.size()); off += mk.size(); }
+    if (!obj.empty()) { memcpy(buf.get() + off, obj.data(), obj.size()); off += obj.size(); }
+    return tt_write_file_atomic(path.c_str(), buf.get(), off, 0600, false);
 }
 bool rot_write_file(const std::string &path, bool has_orpc_ref, const orpc::ObjRef &ref, FILETIME changed,
                     const std::vector<BYTE> &comp, const std::vector<BYTE> &mk, const std::vector<BYTE> &obj)
@@ -1742,7 +1744,7 @@ bool rot_write_file(const std::string &path, bool has_orpc_ref, const orpc::ObjR
 bool rot_read_file(const std::string &path, rot_file_hdr *hdr, std::vector<BYTE> *comp,
                    std::vector<BYTE> *mk, std::vector<BYTE> *obj, bool want_mk, bool want_obj)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = tt_open_eintr(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat st{};
     bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= (off_t)sizeof(*hdr) &&
@@ -1752,20 +1754,32 @@ bool rot_read_file(const std::string &path, rot_file_hdr *hdr, std::vector<BYTE>
         ok = total <= (uint64_t)st.st_size;
     }
     if (ok && comp) {
-        comp->resize(hdr->comp_len);
-        ok = hdr->comp_len == 0 || tt_read_all_fd(fd, comp->data(), hdr->comp_len);
+        comp->clear();
+        if (hdr->comp_len && !tt::try_vec_grow(*comp, hdr->comp_len)) ok = false;
+        else {
+            comp->resize(hdr->comp_len);
+            ok = hdr->comp_len == 0 || tt_read_all_fd(fd, comp->data(), hdr->comp_len);
+        }
     } else if (ok && hdr->comp_len) {
         ok = lseek(fd, (off_t)hdr->comp_len, SEEK_CUR) >= 0;
     }
     if (ok && want_mk && mk) {
-        mk->resize(hdr->mk_len);
-        ok = hdr->mk_len == 0 || tt_read_all_fd(fd, mk->data(), hdr->mk_len);
+        mk->clear();
+        if (hdr->mk_len && !tt::try_vec_grow(*mk, hdr->mk_len)) ok = false;
+        else {
+            mk->resize(hdr->mk_len);
+            ok = hdr->mk_len == 0 || tt_read_all_fd(fd, mk->data(), hdr->mk_len);
+        }
     } else if (ok && hdr->mk_len && want_obj) {
         ok = lseek(fd, (off_t)hdr->mk_len, SEEK_CUR) >= 0;
     }
     if (ok && want_obj && obj) {
-        obj->resize(hdr->obj_len);
-        ok = hdr->obj_len == 0 || tt_read_all_fd(fd, obj->data(), hdr->obj_len);
+        obj->clear();
+        if (hdr->obj_len && !tt::try_vec_grow(*obj, hdr->obj_len)) ok = false;
+        else {
+            obj->resize(hdr->obj_len);
+            ok = hdr->obj_len == 0 || tt_read_all_fd(fd, obj->data(), hdr->obj_len);
+        }
     }
     close(fd);
     return ok;
@@ -1773,7 +1787,7 @@ bool rot_read_file(const std::string &path, rot_file_hdr *hdr, std::vector<BYTE>
 bool rot_parse_fname_pid_cookie(const char *name, unsigned *pid_out, DWORD *cookie_out)
 {
     /* Format: c<16 hex>-<pid>-<cookie> */
-    if (!name || name[0] != 'c' || strlen(name) < 20 || name[17] != '-' || strstr(name, ".tmp")) return false;
+    if (!name || name[0] != 'c' || strlen(name) < 20 || name[17] != '-' || strstr(name, ".tmp") || strstr(name, ".tt-tmp.")) return false;
     char *end1 = nullptr, *end2 = nullptr;
     unsigned long pid = strtoul(name + 18, &end1, 10);
     if (!end1 || end1 == name + 18 || *end1 != '-') return false;

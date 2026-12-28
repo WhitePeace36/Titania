@@ -1091,6 +1091,8 @@ struct Stream final : IStream_ {
             return S_OK;
         }
         if (!tt_probe_com_slots(dst, {4}, false)) return (HRESULT)0x80030009;
+        tt::CallRefs refs;
+        AddRef(); refs.hold(this);   /* the target or an inner stream can drop the last reference */
         if (Stream *peer = Stream::try_acquire(dst)) {   /* one of ours on the same memory? A clone or a second one on the HGLOBAL */
             bool same = same_memory(peer);
             peer->Release();
@@ -1105,9 +1107,7 @@ struct Stream final : IStream_ {
         BYTE *buf = (BYTE *)tt_heap_alloc(CHUNK, false);
         if (!buf) return E_OUTOFMEMORY;
         HRESULT hr = S_OK;
-        tt::CallRefs refs;
         refs.hold(buf, tt_heap_free);
-        AddRef(); refs.hold(this);   /* the target can drop the last reference */
         while (total < n) {
             ULONG want = (ULONG)(n - total < CHUNK ? n - total : CHUNK), got = 0, put_ = 0;
             Read(buf, want, &got);

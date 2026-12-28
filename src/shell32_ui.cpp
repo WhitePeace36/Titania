@@ -45,6 +45,7 @@ extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *)
 extern void tt_shfileinfo_get_image_lists(void **large_out, void **small_out);
 extern int tt_shfileinfo_cached_index(const WCHAR *path, int index);
 extern HANDLE tt_shfileinfo_load_icon(const WCHAR *path, int index, int size);
+extern wstr tt_pidl_to_path(const void *pidl);
 
 /* ------------------------------------------------------------------ GUIDs */
 
@@ -2864,10 +2865,9 @@ static WINAPI int tt_SHMapPIDLToSystemImageListIndex(tt::IUnknown *pshf, const v
     (void)pshf;
     if (piIndexSel && tt_mem_writable(piIndexSel, sizeof(*piIndexSel))) *piIndexSel = -1;
     if (!pidl) return -1;
-    WCHAR path[260] = { 0 };
-    auto gp = TT_BUILTIN_FN("shell32", SHGetPathFromIDListW, BOOL, const void *, WCHAR *);
-    if (!gp || !gp(pidl, path)) return tt_shfileinfo_cached_index(W(u""), 0);
-    int idx = tt_shfileinfo_cached_index(path, 0);
+    wstr path = tt_pidl_to_path(pidl);
+    if (path.empty()) return tt_shfileinfo_cached_index(W(u""), 0);
+    int idx = tt_shfileinfo_cached_index(path.c_str(), 0);
     if (piIndexSel && tt_mem_writable(piIndexSel, sizeof(*piIndexSel))) *piIndexSel = idx;
     return idx;
 }

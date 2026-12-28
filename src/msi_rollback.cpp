@@ -28,8 +28,10 @@
 #include <sys/file.h>
 #include <stdarg.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <atomic>
+#include <memory>
 #include <new>
 #include <unordered_map>
 
@@ -292,7 +294,7 @@ bool rb_reg_tree(HKEY_ root, const ustr &key, DWORD view)
 
 /* ------------------------------------------------------------------ files and folders */
 
-/* synced: from is deleted next. False: errno, and to is gone */
+/* synced: from is deleted next. False: errno, and any existing target is preserved untouched */
 static bool copy_file(const std::string &from, const std::string &to, mode_t mode, bool synced = false)
 {
     int in;
@@ -301,21 +303,54 @@ static bool copy_file(const std::string &from, const std::string &to, mode_t mod
     struct stat ist;
     if (fstat(in, &ist) != 0 || !S_ISREG(ist.st_mode)) { close(in); return false; }
     { int fl = fcntl(in, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(in, F_SETFL, fl & ~O_NONBLOCK); }
-    int out;
-    do { out = open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, mode & 07777); } while (out < 0 && errno == EINTR);
-    struct stat ost;
-    if (out >= 0 && (fstat(out, &ost) != 0 || !S_ISREG(ost.st_mode))) { close(out); out = -1; }
-    if (out >= 0) { int fl = fcntl(out, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(out, F_SETFL, fl & ~O_NONBLOCK); }
-    bool ok = out >= 0;
-    std::vector<char> buf(65536);
+    struct stat dst_st;
+    if (lstat(to.c_str(), &dst_st) == 0) {
+        if (!S_ISREG(dst_st.st_mode)) {
+            close(in);
+            errno = S_ISDIR(dst_st.st_mode) ? EISDIR : EPERM;
+            return false;
+        }
+    } else if (errno != ENOENT) {
+        int e = errno;
+        close(in);
+        errno = e;
+        return false;
+    }
+    size_t sl = to.rfind('/');
+    size_t dir_len = sl != std::string::npos ? sl + 1 : 0;
+    size_t base_len = to.size() - dir_len;
+    std::string tmp;
+    int out = -1;
+    for (int tries = 0; tries < 16; tries++) {
+        uint64_t r = 0;
+        if (!tt_getrandom_full(&r, sizeof r)) {
+            struct timespec ts{};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            static std::atomic<uint32_t> seq{0};
+            r = (uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 32) ^ ((uint64_t)getpid() << 16) ^
+                seq.fetch_add(1, std::memory_order_relaxed);
+        }
+        char sfx[32];
+        snprintf(sfx, sizeof sfx, ".tt-tmp.%016llx", (unsigned long long)r);
+        std::string cand = (base_len <= 220) ? (to + sfx) : (to.substr(0, dir_len) + sfx);
+        do { out = open(cand.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode & 07777); } while (out < 0 && errno == EINTR);
+        if (out >= 0) { tmp = std::move(cand); break; }
+        if (errno != EEXIST) break;
+    }
+    int saved_err = out < 0 ? errno : 0;
+    std::unique_ptr<char[]> buf(out >= 0 ? new (std::nothrow) char[65536] : nullptr);
+    if (out >= 0 && !buf) saved_err = ENOMEM;
+    bool ok = out >= 0 && buf != nullptr;
     while (ok) {
-        ssize_t n = read(in, buf.data(), buf.size());
+        ssize_t n = read(in, buf.get(), 65536);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) { ok = n == 0; break; }
+        if (n < 0) { saved_err = errno; ok = false; break; }
+        if (n == 0) break;
         for (ssize_t done = 0; ok && done < n;) {
-            ssize_t w = write(out, buf.data() + done, (size_t)(n - done));
+            ssize_t w = write(out, buf.get() + done, (size_t)(n - done));
             if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) ok = false;
+            if (w < 0) { saved_err = errno; ok = false; }
+            else if (w == 0) { saved_err = EIO; ok = false; }
             else done += w;
         }
     }
@@ -325,11 +360,27 @@ static bool copy_file(const std::string &from, const std::string &to, mode_t mod
         struct stat st;
         if (!fstat(in, &st)) { struct timespec ts[2] = { st.st_atim, st.st_mtim }; futimens(out, ts); }
         tt_copy_xattrs(in, out);
-        if ((synced && (errno = tt_fd_sync(out, true))) || (errno = tt_fd_close_error(out))) ok = false;
+        if (synced) {
+            int se = tt_fd_sync(out, true);
+            if (se) { saved_err = se; ok = false; }
+        }
+        if (ok) {
+            int ce = tt_fd_close_error(out);
+            if (ce) { saved_err = ce; ok = false; }
+        }
     }
     close(in);
-    if (out >= 0) close(out);
-    if (!ok) unlink(to.c_str());
+    if (out >= 0) {
+        if (close(out) != 0 && ok) { saved_err = errno; ok = false; }
+    }
+    if (ok && rename(tmp.c_str(), to.c_str()) != 0) {
+        saved_err = errno;
+        ok = false;
+    }
+    if (!ok) {
+        if (!tmp.empty()) unlink(tmp.c_str());
+        errno = saved_err;
+    }
     return ok;
 }
 /* Windows' _MSIExecute mutex, held while a backup folder is made or the stale ones are swept */

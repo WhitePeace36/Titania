@@ -2574,7 +2574,8 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
             /* Linux SIOCINQ returns urg_seq - copied_seq (= 0) while TCP_URG_READ sits at offset 0
              * even when normal bytes follow it; peek to report those readable normal bytes. */
             std::unique_ptr<char[]> pb(new (std::nothrow) char[4096]);
-            ssize_t pk = pb ? recv(r.fd, pb.get(), 4096, MSG_PEEK | MSG_DONTWAIT) : -1;
+            ssize_t pk = -1;
+            if (pb) do { pk = recv(r.fd, pb.get(), 4096, MSG_PEEK | MSG_DONTWAIT); } while (pk < 0 && errno == EINTR);
             if (pk > 0) n = (int)pk;
         }
         n = (n > ghosts) ? (n - ghosts) : 0;

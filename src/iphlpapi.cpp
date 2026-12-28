@@ -791,37 +791,52 @@ static std::string luid_name(uint64_t luid)
 }
 static WINAPI DWORD tt_if_nametoindex(const char *name)
 {
-    if (!name || !*name) return 0;
+    size_t len = 0;
+    if (!name || !tt_safe_cstrnlen(name, 4096, &len) || !len) return 0;
+    std::string local(len, '\0');
+    if (!tt_peek_copy(&local[0], name, len)) return 0;
     for (const ifc &i : interfaces())
-        if (luid_name(luid_of(i)) == name) return i.index;
-    return if_nametoindex(name);
+        if (luid_name(luid_of(i)) == local) return i.index;
+    return if_nametoindex(local.c_str());
 }
 static WINAPI char *tt_if_indextoname(DWORD idx, char *buf)
 {
     tt_set_last_error(0);
-    if (!idx || !buf) return nullptr;
+    if (!idx || !buf || !tt_mem_writable(buf, 1)) return nullptr;
     std::vector<ifc> list = interfaces(); const ifc *i = nullptr;
     if (!find_if(list, 0, idx, &i)) return nullptr;
     std::string nm = luid_name(luid_of(*i));
-    memcpy(buf, nm.c_str(), nm.size() + 1);
+    if (!tt_mem_writable(buf, nm.size() + 1) || !tt_poke_copy(buf, nm.c_str(), nm.size() + 1)) return nullptr;
     return buf;
 }
 static WINAPI DWORD tt_ConvertInterfaceIndexToLuid(DWORD idx, ULONG64 *luid)
 {
-    if (!luid) return ERR_INVALID_PARAMETER;
+    if (!luid || !tt_mem_writable(luid, sizeof *luid)) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     std::vector<ifc> list = interfaces(); const ifc *i;
-    if (!idx || !find_if(list, 0, idx, &i)) { *luid = 0; return ERR_FILE_NOT_FOUND; }
-    *luid = luid_of(*i);
+    if (!idx || !find_if(list, 0, idx, &i)) {
+        ULONG64 zero = 0;
+        if (!tt_poke_copy(luid, &zero, sizeof zero)) return ERR_INVALID_PARAMETER;
+        return ERR_FILE_NOT_FOUND;
+    }
+    ULONG64 lv = luid_of(*i);
+    if (!tt_poke_copy(luid, &lv, sizeof lv)) return ERR_INVALID_PARAMETER;
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_ConvertInterfaceLuidToIndex(const ULONG64 *luid, DWORD *idx)
 {
-    if (!luid || !idx) return ERR_INVALID_PARAMETER;
+    if (!luid || !idx || !tt_mem_readable(luid, sizeof *luid) || !tt_mem_writable(idx, sizeof *idx)) return ERR_INVALID_PARAMETER;
+    ULONG64 lv = 0;
+    if (!tt_peek_copy(&lv, luid, sizeof lv)) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     std::vector<ifc> list = interfaces(); const ifc *i;
-    if (!*luid || !find_if(list, *luid, 0, &i)) { *idx = 0; return ERR_FILE_NOT_FOUND; }
-    *idx = i->index;
+    if (!lv || !find_if(list, lv, 0, &i)) {
+        DWORD zero = 0;
+        if (!tt_poke_copy(idx, &zero, sizeof zero)) return ERR_INVALID_PARAMETER;
+        return ERR_FILE_NOT_FOUND;
+    }
+    DWORD out_idx = i->index;
+    if (!tt_poke_copy(idx, &out_idx, sizeof out_idx)) return ERR_INVALID_PARAMETER;
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_ConvertInterfaceLuidToNameA(const ULONG64 *luid, char *name, SIZE_T len)
@@ -854,38 +869,69 @@ static DWORD match_if_name(const char *name, ULONG64 *luid)
     std::vector<ifc> list = interfaces();
     for (const ifc &i : list) {
         uint64_t lv = luid_of(i);
-        if (luid_name(lv) == name || i.name == name) { *luid = lv; return NO_ERROR_; }
+        if (luid_name(lv) == name || i.name == name) {
+            if (!tt_poke_copy(luid, &lv, sizeof lv)) return ERR_INVALID_PARAMETER;
+            return NO_ERROR_;
+        }
     }
     return 123 /* ERROR_INVALID_NAME */;
 }
 static WINAPI DWORD tt_ConvertInterfaceNameToLuidA(const char *name, ULONG64 *luid)
 {
     if (!name) return 123 /* ERROR_INVALID_NAME */;
-    if (!luid) return ERR_INVALID_PARAMETER;
-    return match_if_name(name, luid);
+    if (!luid || !tt_mem_writable(luid, sizeof *luid)) return ERR_INVALID_PARAMETER;
+    size_t len = 0;
+    if (!tt_safe_cstrnlen(name, 4096, &len)) return ERR_INVALID_PARAMETER;
+    std::string local(len, '\0');
+    if (len && !tt_peek_copy(&local[0], name, len)) return ERR_INVALID_PARAMETER;
+    return match_if_name(local.c_str(), luid);
 }
 static WINAPI DWORD tt_ConvertInterfaceNameToLuidW(const WCHAR *name, ULONG64 *luid)
 {
-    if (!luid) return ERR_INVALID_PARAMETER;
-    if (!name) { *luid = 0; return 123 /* ERROR_INVALID_NAME */; }
-    tt::U8 n(name);
+    if (!luid || !tt_mem_writable(luid, sizeof *luid)) return ERR_INVALID_PARAMETER;
+    if (!name) {
+        ULONG64 zero = 0;
+        if (!tt_poke_copy(luid, &zero, sizeof zero)) return ERR_INVALID_PARAMETER;
+        return 123 /* ERROR_INVALID_NAME */;
+    }
+    size_t len = 0;
+    if (!tt_safe_cwcsnlen(name, 4096, &len)) return ERR_INVALID_PARAMETER;
+    std::vector<WCHAR> wbuf(len + 1, 0);
+    if (len && !tt_peek_copy(wbuf.data(), name, len * sizeof(WCHAR))) return ERR_INVALID_PARAMETER;
+    tt::U8 n(wbuf.data());
     return match_if_name(n.c_str(), luid);
 }
 static WINAPI DWORD tt_ConvertInterfaceLuidToGuid(const ULONG64 *luid, IP_GUID *g)
 {
-    if (!luid || !g) return ERR_INVALID_PARAMETER;
+    if (!luid || !g || !tt_mem_readable(luid, sizeof *luid) || !tt_mem_writable(g, sizeof *g)) return ERR_INVALID_PARAMETER;
+    ULONG64 lv = 0;
+    if (!tt_peek_copy(&lv, luid, sizeof lv)) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     std::vector<ifc> list = interfaces(); const ifc *i;
-    if (!find_if(list, *luid, 0, &i)) { memset(g, 0, sizeof *g); return ERR_FILE_NOT_FOUND; }
-    *g = guid_of(i->name);
+    if (!find_if(list, lv, 0, &i)) {
+        IP_GUID zero{};
+        if (!tt_poke_copy(g, &zero, sizeof zero)) return ERR_INVALID_PARAMETER;
+        return ERR_FILE_NOT_FOUND;
+    }
+    IP_GUID out = guid_of(i->name);
+    if (!tt_poke_copy(g, &out, sizeof out)) return ERR_INVALID_PARAMETER;
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_ConvertInterfaceGuidToLuid(const IP_GUID *g, ULONG64 *luid)
 {
-    if (!g || !luid) return ERR_INVALID_PARAMETER;
+    if (!g || !luid || !tt_mem_readable(g, sizeof *g) || !tt_mem_writable(luid, sizeof *luid)) return ERR_INVALID_PARAMETER;
+    IP_GUID gv{};
+    if (!tt_peek_copy(&gv, g, sizeof gv)) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     std::vector<ifc> list = interfaces();
-    for (const ifc &i : list) { IP_GUID x = guid_of(i.name); if (!memcmp(&x, g, sizeof x)) { *luid = luid_of(i); return NO_ERROR_; } }
+    for (const ifc &i : list) {
+        IP_GUID x = guid_of(i.name);
+        if (!memcmp(&x, &gv, sizeof x)) {
+            ULONG64 lv = luid_of(i);
+            if (!tt_poke_copy(luid, &lv, sizeof lv)) return ERR_INVALID_PARAMETER;
+            return NO_ERROR_;
+        }
+    }
     return ERR_INVALID_PARAMETER;
 }
 

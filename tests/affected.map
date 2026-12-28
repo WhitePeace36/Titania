@@ -20282,3 +20282,14 @@ src/fusion.cpp                        ^test_h28_net_com_media_1440\b
 src/p4_tail_w1.cpp                    ^test_h28_net_com_media_1440\b
 src/http.cpp                          ^test_h28_net_com_media_1440\b
 tests/test_h28_net_com_media_1440.c   ^test_h28_net_com_media_1440\b
+src/shlwapi.cpp                       ^test_h30_shlw_com_wim_1440\b
+src/iphlpapi.cpp                      ^test_h30_shlw_com_wim_1440\b
+src/p2_inst_ext.cpp                   ^test_h30_shlw_com_wim_1440\b
+src/com_runtime.cpp                   ^test_h30_shlw_com_wim_1440\b
+src/combase_winrt_co_ext.cpp          ^test_h30_shlw_com_wim_1440\b
+src/msi_rollback.cpp                  ^test_h30_shlw_com_wim_1440\b
+src/wmi.cpp                           ^test_h30_shlw_com_wim_1440\b
+src/ws2_32_sock.cpp                   ^test_h30_shlw_com_wim_1440\b
+src/shell32_fs.cpp                    ^test_h30_shlw_com_wim_1440\b
+src/shell32_ui.cpp                    ^test_h30_shlw_com_wim_1440\b
+tests/test_h30_shlw_com_wim_1440.c    ^test_h30_shlw_com_wim_1440\b

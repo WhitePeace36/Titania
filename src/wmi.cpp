@@ -5072,7 +5072,6 @@ public:
         for (IWbemClassObject *o : taken) objs[n++] = o;
         *returned = n;
         if (n == count) return S_OK;
-        if (n > 0) return WBEM_S_TIMEDOUT;
         if (is_closed) return fin_err != S_OK ? fin_err : WBEM_S_FALSE;
         return WBEM_S_TIMEDOUT;
     }
