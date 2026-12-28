@@ -176,9 +176,10 @@ static void test_bluetooth(void *ro_page)
     BT_RADIO_INFO_ ri; memset(&ri, 0, sizeof(ri));
     CHECK(pGRI(NULL, NULL) == ERROR_INVALID_PARAMETER, "BtGRI NULL out");
     CHECK(pGRI(NULL, (BT_RADIO_INFO_ *)ro_page) == ERROR_INVALID_PARAMETER, "BtGRI ro out");
-    CHECK(pGRI(NULL, &ri) == ERROR_REVISION_MISMATCH, "BtGRI bad dwSize");
+    CHECK(pGRI(NULL, &ri) == ERROR_INVALID_PARAMETER, "BtGRI NULL handle bad dwSize");
+    CHECK(pGRI((HANDLE)(uintptr_t)0x1234, &ri) == ERROR_REVISION_MISMATCH, "BtGRI bad dwSize");
     ri.dwSize = sizeof(ri);
-    CHECK(pGRI(NULL, &ri) == ERROR_INVALID_HANDLE, "BtGRI NULL handle");
+    CHECK(pGRI(NULL, &ri) == ERROR_INVALID_PARAMETER, "BtGRI NULL handle");
     CHECK(pGRI((HANDLE)(uintptr_t)0x1234, &ri) == ERROR_INVALID_HANDLE, "BtGRI bad handle");
 
     /* Radio handle type safety / ABA check: an unrelated kernel Event handle must be rejected */

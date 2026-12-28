@@ -229,11 +229,11 @@ static void test_netutils_functional(void)
 
     DWORD pt = 0;
     CHECK(pPathType(L"\\\\srv\\share\\dir", &pt, 0) == 0 && pt == 0x1000u, "NetpwPathType UNC=0x%lx", (unsigned long)pt);
-    CHECK(pPathType(L"C:\\Windows\\System32", &pt, 0) == 0 && pt == 0x2000u, "NetpwPathType ABSD=0x%lx", (unsigned long)pt);
+    CHECK(pPathType(L"C:\\Windows\\System32", &pt, 0) == 0 && pt == 0x2006u, "NetpwPathType ABSD=0x%lx", (unsigned long)pt);
     CHECK(pPathType(L"\\\\srv\\pipe\\test", &pt, 0) == 0 && pt == 0x1400u, "NetpwPathType PIPE=0x%lx", (unsigned long)pt);
 
     CHECK(pPathCan(L"a/b/../c/./file.txt", canon, sizeof(canon), L"c:\\root", &pt, 0) == 0 &&
-          wcscmp(canon, L"C:\\root\\a\\c\\file.txt") == 0 && pt == 0x2000u,
+          wcscmp(canon, L"C:\\root\\a\\c\\file.txt") == 0 && pt == 0x2006u,
           "NetpwPathCanonicalize collapse");
     CHECK(pPathCan(L"x", canon, 2, NULL, &pt, 0) == 2123u /* NERR_BufTooSmall */, "NetpwPathCanonicalize too small");
     CHECK(pPathCmp(L"C:/foo/bar/../baz", L"c:\\FOO\\baz", 0, 0) == 0, "NetpwPathCompare");

@@ -19053,3 +19053,9 @@ src/p2_web_ext.cpp                   ^test_fuzz_f31_1440\b
 src/p2_web_script_classes.cpp        ^test_fuzz_f31_1440\b
 src/p2_web_mshtml_classes.cpp        ^test_fuzz_f31_1440\b
 tests/test_fuzz_f31_1440.c           ^test_fuzz_f31_1440\b
+# test_fuzz_r17_1440: Pass-2 Wave R17 Win11 26100 parity fixes (netapi32_ext/nsi/bluetooth_bth/tapi32)
+src/netapi32_ext.cpp                 ^test_fuzz_r17_1440\b
+src/nsi.cpp                          ^test_fuzz_r17_1440\b
+src/bluetooth_bth.cpp                ^test_fuzz_r17_1440\b
+src/tapi32.cpp                       ^test_fuzz_r17_1440\b
+tests/test_fuzz_r17_1440.c           ^test_fuzz_r17_1440\b

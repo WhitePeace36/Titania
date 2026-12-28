@@ -344,7 +344,8 @@ static inline uint64_t read_be64(const BYTE *p) { return tt_rd64_be(p); }
 
 /* Parse a single SDP data element; optionally returns total consumed bytes and header length. */
 static DWORD parse_sdp_element(const BYTE *stream, ULONG stream_len, SDP_ELEMENT_DATA_ *out,
-                               ULONG *consumed_out, ULONG *hdr_len_out = nullptr)
+                               ULONG *consumed_out, ULONG *hdr_len_out = nullptr,
+                               bool allow_truncated_container = false)
 {
     if (!stream || stream_len == 0 || !out) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_readable(stream, 1)) return ERROR_INVALID_PARAMETER;
@@ -390,7 +391,15 @@ static DWORD parse_sdp_element(const BYTE *stream, ULONG stream_len, SDP_ELEMENT
         return ERROR_INVALID_PARAMETER;
     }
 
-    if (payload_len > stream_len - hdr_len) return ERROR_INVALID_PARAMETER;
+    if (payload_len > stream_len - hdr_len) {
+        if (allow_truncated_container &&
+            (type == SDP_TYPE_SEQUENCE_ || type == SDP_TYPE_ALTERNATIVE_)) {
+            /* Win11 BluetoothSdpGetElementData accepts truncated sequence/alternative headers; clamp to avoid OOB. */
+            payload_len = stream_len - hdr_len;
+        } else {
+            return ERROR_INVALID_PARAMETER;
+        }
+    }
     ULONG total = hdr_len + payload_len;
     if (!tt_mem_readable(stream, total)) return ERROR_INVALID_PARAMETER;
 
@@ -464,7 +473,7 @@ static WINAPI DWORD tt_BluetoothSdpGetElementData(const BYTE *pSdpStream, ULONG 
 {
     if (!pSdpStream || cbSdpStreamLength == 0 || !pData || !tt_mem_writable(pData, sizeof(*pData)))
         return ERROR_INVALID_PARAMETER;
-    return parse_sdp_element(pSdpStream, cbSdpStreamLength, pData, nullptr);
+    return parse_sdp_element(pSdpStream, cbSdpStreamLength, pData, nullptr, nullptr, true);
 }
 
 static WINAPI DWORD tt_BluetoothSdpGetContainerElementData(const BYTE *pContainerStream, ULONG cbContainerLength,
@@ -828,13 +837,12 @@ static WINAPI BOOL tt_BluetoothFindDeviceClose(HANDLE hFind)
 
 static WINAPI DWORD tt_BluetoothGetRadioInfo(HANDLE hRadio, BLUETOOTH_RADIO_INFO_ *pRadioInfo)
 {
-    if (!pRadioInfo || !tt_mem_writable(pRadioInfo, sizeof(*pRadioInfo)))
+    if (!hRadio || !pRadioInfo || !tt_mem_writable(pRadioInfo, sizeof(*pRadioInfo)))
         return ERROR_INVALID_PARAMETER;
     DWORD sz = 0;
     memcpy(&sz, pRadioInfo, sizeof(sz));
     if (sz != sizeof(*pRadioInfo))
         return ERR_REVISION_MISMATCH_;
-    if (!hRadio) return ERROR_INVALID_HANDLE;
     tt_bt_adapter rad;
     if (!bth_lookup_radio(hRadio, rad)) return ERROR_INVALID_HANDLE;
     BLUETOOTH_RADIO_INFO_ info{};

@@ -51,10 +51,10 @@ constexpr DWORD ITYPE_UNC_SYS_SEM_       = 0x1100u;
 constexpr DWORD ITYPE_UNC_SYS_SHMEM_     = 0x1200u;
 constexpr DWORD ITYPE_UNC_SYS_MSLOT_     = 0x1300u;
 constexpr DWORD ITYPE_UNC_SYS_PIPE_      = 0x1400u;
-constexpr DWORD ITYPE_PATH_ABSD_         = 0x2000u;
-constexpr DWORD ITYPE_PATH_ABSND_        = 0x2001u;
-constexpr DWORD ITYPE_PATH_RELD_         = 0x2002u;
-constexpr DWORD ITYPE_PATH_RELND_        = 0x2003u;
+constexpr DWORD ITYPE_PATH_RELND_        = 0x2000u;
+constexpr DWORD ITYPE_PATH_ABSND_        = 0x2002u;
+constexpr DWORD ITYPE_PATH_RELD_         = 0x2004u;
+constexpr DWORD ITYPE_PATH_ABSD_         = 0x2006u;
 constexpr DWORD ITYPE_DEVICE_DISK_       = 0x4000u;
 constexpr DWORD ITYPE_DEVICE_LPT_        = 0x4010u;
 constexpr DWORD ITYPE_DEVICE_COM_        = 0x4020u;
@@ -111,7 +111,7 @@ static bool is_ascii_digit(char16_t c)
 static DWORD classify_path_type(const std::u16string &raw, bool *valid_out = nullptr)
 {
     if (valid_out) *valid_out = false;
-    if (raw.empty() || has_illegal_path_chars(raw)) return 0;
+    if (raw.empty()) return 0;
 
     std::u16string p = raw;
     bool has_wild = false;
@@ -159,29 +159,54 @@ static DWORD classify_path_type(const std::u16string &raw, bool *valid_out = nul
         std::u16string share = (next_slash == std::u16string::npos)
             ? p.substr(rest_start)
             : p.substr(rest_start, next_slash - rest_start);
-        if (share.empty()) return 0;
+        if (share.empty() || has_illegal_path_chars(share) || share.find(u':') != std::u16string::npos)
+            return 0;
         std::u16string ushare = upper_u16(share);
         DWORD base_type = ITYPE_UNC_;
         if (ushare == u"PIPE") base_type = ITYPE_UNC_SYS_PIPE_;
         else if (ushare == u"MAILSLOT") base_type = ITYPE_UNC_SYS_MSLOT_;
         else if (ushare == u"SEM") base_type = ITYPE_UNC_SYS_SEM_;
         else if (ushare == u"SHAREMEM") base_type = ITYPE_UNC_SYS_SHMEM_;
+        if (next_slash != std::u16string::npos) {
+            /* Win11 NetpwPathType sets ITYPE_UNC | ITYPE_PATH_RELND (0x3000) while validating subpath */
+            std::u16string sub = p.substr(next_slash + 1);
+            if (has_illegal_path_chars(sub) || sub.find(u':') != std::u16string::npos)
+                return base_type | ITYPE_PATH_RELND_;
+        }
         if (valid_out) *valid_out = true;
         return has_wild ? (base_type | ITYPE_UNC_WC_) : base_type;
     }
 
     /* Drive-prefixed paths: X:\... or X:... */
     if (p.size() >= 2 && is_ascii_alpha(p[0]) && p[1] == ':') {
-        if (p.find(u':', 2) != std::u16string::npos) return 0;
         DWORD base_type = (p.size() >= 3 && p[2] == '\\') ? ITYPE_PATH_ABSD_ : ITYPE_PATH_RELD_;
+        std::u16string rest = p.substr(2);
+        if (has_illegal_path_chars(rest) || rest.find(u':') != std::u16string::npos)
+            return base_type;
         if (valid_out) *valid_out = true;
         return has_wild ? (base_type | ITYPE_WILD_) : base_type;
     }
 
-    if (p.find(u':') != std::u16string::npos) return 0;
-    DWORD base_type = (p[0] == '\\') ? ITYPE_PATH_ABSND_ : ITYPE_PATH_RELND_;
+    /* Root-relative path: \... */
+    if (p[0] == '\\') {
+        if (has_illegal_path_chars(p) || p.find(u':') != std::u16string::npos)
+            return ITYPE_PATH_ABSND_;
+        if (valid_out) *valid_out = true;
+        return has_wild ? (ITYPE_PATH_ABSND_ | ITYPE_WILD_) : ITYPE_PATH_ABSND_;
+    }
+
+    /* Relative path: classify as ITYPE_PATH_RELND once the first token is valid */
+    size_t tok_end = 0;
+    while (tok_end < p.size() && p[tok_end] != '\\' && p[tok_end] != ':') tok_end++;
+    if (tok_end == 0 || has_illegal_path_chars(p.substr(0, tok_end)))
+        return 0;
+    if (tok_end < p.size()) {
+        std::u16string rest = p.substr(tok_end);
+        if (has_illegal_path_chars(rest) || rest.find(u':') != std::u16string::npos)
+            return ITYPE_PATH_RELND_;
+    }
     if (valid_out) *valid_out = true;
-    return has_wild ? (base_type | ITYPE_WILD_) : base_type;
+    return has_wild ? (ITYPE_PATH_RELND_ | ITYPE_WILD_) : ITYPE_PATH_RELND_;
 }
 
 static bool canonicalize_path_string(const std::u16string &raw, std::u16string &out)
@@ -352,8 +377,8 @@ DWORD path_type_impl(LPCWSTR path, LPDWORD path_type, DWORD flags)
     if (!read_guest_wstr(path, p, 4096)) return ERROR_NOACCESS;
     bool ok = false;
     DWORD pt = classify_path_type(p, &ok);
-    if (!ok) return ERROR_INVALID_NAME;
     *path_type = pt;
+    if (!ok) return ERROR_INVALID_NAME;
     return NERR_Success_;
 }
 

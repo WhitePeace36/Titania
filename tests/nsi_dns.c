@@ -280,7 +280,7 @@ static void test_nsi(NET_LUID *lo_luid_out, DWORD *lo_idx_out)
         CHECK(fnEnumEx(&eex) == NO_ERROR && eex.count == count && ek[count - 1].Value == luids[count - 1].Value);
         free(ek);
     }
-    CHECK(fnEnum(1, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &ecnt) == ERROR_INVALID_PARAMETER);
+    CHECK(fnEnum(1, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &ecnt) == ERROR_NOACCESS);
     CHECK(fnEnum(1, 0, &MOD_NDIS, 0, NULL, sizeof(NET_LUID), NULL, 0, NULL, 0, NULL, 0, &ecnt) == ERROR_INVALID_PARAMETER);
 
     fnFree(luids, rws, dyns, stats);

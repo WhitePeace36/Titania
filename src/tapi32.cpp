@@ -683,6 +683,15 @@ LONG line_init_common(HLINEAPP_ *ph_app, HINSTANCE hinst, void *cb, const std::s
                       DWORD *p_num_devs, DWORD *p_api_ver, LINEINITIALIZEEXPARAMS_ *params)
 {
     (void)hinst; (void)cb;
+    constexpr DWORD kInitExMinSize = (DWORD)(offsetof(LINEINITIALIZEEXPARAMS_, dwCompletionKey) + sizeof(DWORD));
+    constexpr DWORD kCallHubTracking = 0x80000000u;
+    if (params) {
+        if (!tt_mem_writable(params, sizeof(DWORD))) return LINEERR_INVALPOINTER_;
+        DWORD total_sz = 0;
+        memcpy(&total_sz, &params->dwTotalSize, sizeof(total_sz));
+        if (total_sz < kInitExMinSize) return LINEERR_STRUCTURETOOSMALL_;
+        if (!tt_mem_writable(params, kInitExMinSize)) return LINEERR_INVALPOINTER_;
+    }
     if (!ph_app || !tt_mem_writable(ph_app, sizeof(*ph_app)) ||
         !p_num_devs || !tt_mem_writable(p_num_devs, sizeof(*p_num_devs)) ||
         (const void *)ph_app == (const void *)p_num_devs ||
@@ -697,17 +706,15 @@ LONG line_init_common(HLINEAPP_ *ph_app, HINSTANCE hinst, void *cb, const std::s
         if (*p_api_ver < 0x00010003u) return LINEERR_INCOMPATIBLEAPIVERSION_;
         api_ver = std::min<DWORD>(*p_api_ver, 0x00020002u);
     }
-    constexpr DWORD kInitExMinSize = (DWORD)(offsetof(LINEINITIALIZEEXPARAMS_, dwCompletionKey) + sizeof(DWORD));
-    constexpr DWORD kCallHubTracking = 0x80000000u;
     if (params) {
         if ((const void *)params == (const void *)ph_app ||
             (const void *)params == (const void *)p_num_devs ||
-            (p_api_ver && (const void *)params == (const void *)p_api_ver) ||
-            !tt_mem_writable(params, kInitExMinSize))
+            (p_api_ver && (const void *)params == (const void *)p_api_ver))
             return LINEERR_INVALPOINTER_;
-        if (params->dwTotalSize < kInitExMinSize) return LINEERR_STRUCTURETOOSMALL_;
-        if (params->dwOptions & ~(kCallHubTracking | 0x3u)) return LINEERR_INVALPARAM_;
-        opts = params->dwOptions & 0x3u;
+        DWORD raw_opts = 0;
+        memcpy(&raw_opts, &params->dwOptions, sizeof(raw_opts));
+        if (raw_opts & ~(kCallHubTracking | 0x3u)) return LINEERR_INVALPARAM_;
+        opts = raw_opts & 0x3u;
         if (opts != LINEINITIALIZEEXOPTION_USEHIDDENWINDOW_ &&
             opts != LINEINITIALIZEEXOPTION_USEEVENT_ &&
             opts != LINEINITIALIZEEXOPTION_USECOMPLETIONPORT_)
@@ -740,6 +747,14 @@ LONG phone_init_common(HPHONEAPP_ *ph_app, HINSTANCE hinst, void *cb, const std:
                        DWORD *p_num_devs, DWORD *p_api_ver, LINEINITIALIZEEXPARAMS_ *params)
 {
     (void)hinst; (void)cb;
+    constexpr DWORD kInitExMinSize = (DWORD)(offsetof(LINEINITIALIZEEXPARAMS_, dwCompletionKey) + sizeof(DWORD));
+    if (params) {
+        if (!tt_mem_writable(params, sizeof(DWORD))) return PHONEERR_INVALPOINTER_;
+        DWORD total_sz = 0;
+        memcpy(&total_sz, &params->dwTotalSize, sizeof(total_sz));
+        if (total_sz < kInitExMinSize) return PHONEERR_STRUCTURETOOSMALL_;
+        if (!tt_mem_writable(params, kInitExMinSize)) return PHONEERR_INVALPOINTER_;
+    }
     if (!ph_app || !tt_mem_writable(ph_app, sizeof(*ph_app)) ||
         !p_num_devs || !tt_mem_writable(p_num_devs, sizeof(*p_num_devs)) ||
         (const void *)ph_app == (const void *)p_num_devs ||
@@ -754,16 +769,15 @@ LONG phone_init_common(HPHONEAPP_ *ph_app, HINSTANCE hinst, void *cb, const std:
         if (*p_api_ver < 0x00010003u) return PHONEERR_INCOMPATIBLEAPIVERSION_;
         api_ver = std::min<DWORD>(*p_api_ver, 0x00020002u);
     }
-    constexpr DWORD kInitExMinSize = (DWORD)(offsetof(LINEINITIALIZEEXPARAMS_, dwCompletionKey) + sizeof(DWORD));
     if (params) {
         if ((const void *)params == (const void *)ph_app ||
             (const void *)params == (const void *)p_num_devs ||
-            (p_api_ver && (const void *)params == (const void *)p_api_ver) ||
-            !tt_mem_writable(params, kInitExMinSize))
+            (p_api_ver && (const void *)params == (const void *)p_api_ver))
             return PHONEERR_INVALPOINTER_;
-        if (params->dwTotalSize < kInitExMinSize) return PHONEERR_STRUCTURETOOSMALL_;
-        if (params->dwOptions & ~0x3u) return PHONEERR_INVALPARAM_;
-        opts = params->dwOptions & 0x3u;
+        DWORD raw_opts = 0;
+        memcpy(&raw_opts, &params->dwOptions, sizeof(raw_opts));
+        if (raw_opts & ~0x3u) return PHONEERR_INVALPARAM_;
+        opts = raw_opts & 0x3u;
         if (opts != LINEINITIALIZEEXOPTION_USEHIDDENWINDOW_ &&
             opts != LINEINITIALIZEEXOPTION_USEEVENT_ &&
             opts != LINEINITIALIZEEXOPTION_USECOMPLETIONPORT_)

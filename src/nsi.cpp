@@ -1531,7 +1531,7 @@ static WINAPI DWORD tt_NsiEnumerateObjectsAllParametersEx(NSI_ENUM_EX *params)
     if (ps.first_arg > 3 || ps.second_arg > 2) return NSI_ERR_INVALID_PARAM;
     if (mod_id.Type != 1 /* MIT_GUID */) return NSI_ERR_INVALID_PARAM;
     uint32_t mod = identify_module(&mod_id);
-    if (!mod) return NSI_ERR_NOT_SUPPORTED;
+    if (!mod) return NSI_ERR_INVALID_PARAM;
     table_spec sp;
     if (ps.table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)ps.table, &sp))
         return NSI_ERR_INVALID_PARAM;
@@ -1552,8 +1552,9 @@ static WINAPI DWORD tt_NsiEnumerateObjectsAllParameters(
     DWORD *count)
 {
     tt_set_last_error(0);
-    if (!count || !tt_mem_writable(count, sizeof(*count)) || !module) return NSI_ERR_INVALID_PARAM;
-    if (!tt_mem_readable(module, sizeof(NPI_MODULEID_))) return NSI_ERR_NOACCESS;
+    if (!module || !tt_mem_readable(module, sizeof(NPI_MODULEID_))) return NSI_ERR_NOACCESS;
+    if (!count) return NSI_ERR_INVALID_PARAM;
+    if (!tt_mem_writable(count, sizeof(*count))) return NSI_ERR_NOACCESS;
     NSI_ENUM_EX p = {};
     p.module = module;
     p.table = table;
