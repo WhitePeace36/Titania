@@ -43,12 +43,30 @@ struct Driver {
     bool finish_on_unwind = false;   /* deferred teardown armed by at_end=true inflight_unwind for outer at_end=false */
     int inflight = 0;         /* SendDriverMessage calls inside proc */
     LPARAM close_lp1 = 0, close_lp2 = 0;
+    Driver *next_retired = nullptr;
 };
 
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;              /* the list and the fields above; never held while a driver runs */
 pthread_mutex_t seq = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;  /* open and close sequences (recursive: a DriverProc may open or close drivers) */
 std::vector<Driver *> drivers;   /* includes instances being opened or closed: they hold the module */
+Driver *retired_drivers = nullptr;
 ULONG_PTR next_handle = 0x1000;
+
+void reap_retired_drivers()
+{
+    if (__builtin_expect(!__atomic_load_n(&retired_drivers, __ATOMIC_ACQUIRE), 1)) return;
+    Driver *list;
+    {
+        tt::ScopedLock l(lock);
+        list = retired_drivers;
+        __atomic_store_n(&retired_drivers, nullptr, __ATOMIC_RELAXED);
+    }
+    while (list) {
+        Driver *next = list->next_retired;
+        delete list;
+        list = next;
+    }
+}
 
 Driver *find(HANDLE h) { for (auto *d : drivers) if (d->h == h && d->ready && !d->closing) return d; return nullptr; }
 bool module_in_use(HMODULE m, const Driver *except)
@@ -56,13 +74,7 @@ bool module_in_use(HMODULE m, const Driver *except)
     for (auto *d : drivers) if (d != except && d->mod == m) return true;
     return false;
 }
-void unlist_plain(Driver *d)
-{
-    tt::PlainLock l(lock);
-    auto it = std::find(drivers.begin(), drivers.end(), d);
-    if (it != drivers.end()) drivers.erase(it);
-}
-/* Unwind cleanup for teardown/try_open: host-only at_end=true unlists/deletes d; outer at_end=false frees mod off tt_nosuspend. */
+/* Unwind cleanup for teardown/try_open: host-only at_end=true unlists/retires d; outer at_end=false frees mod off tt_nosuspend. */
 void free_mod_unwind(void *p)
 {
     if (p) K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")((HMODULE)p);
@@ -70,7 +82,17 @@ void free_mod_unwind(void *p)
 void teardown_host_unwind(void *p)
 {
     Driver *d = (Driver *)p;
-    unlist_plain(d);
+    if (!d) return;
+    {
+        tt::PlainLock l(lock);
+        auto it = std::find(drivers.begin(), drivers.end(), d);
+        if (it != drivers.end()) drivers.erase(it);
+        if (tt_unwind_ending) {
+            d->next_retired = retired_drivers;
+            __atomic_store_n(&retired_drivers, d, __ATOMIC_RELEASE);
+            return;
+        }
+    }
     delete d;
 }
 
@@ -194,26 +216,24 @@ void inflight_unwind(void *p)
 {
     Driver *d = (Driver *)p;
     if (!d) return;
-    bool del = false;
-    {
-        tt::PlainLock l(lock);
-        if (!--d->inflight && d->closing) {
-            if (tt_unwind_ending) {
-                auto it = std::find(drivers.begin(), drivers.end(), d);
-                if (it != drivers.end()) drivers.erase(it);
-                del = true;
-            } else {
-                d->finish_on_unwind = true;
-            }
+    tt::PlainLock l(lock);
+    if (!--d->inflight && d->closing) {
+        if (tt_unwind_ending) {
+            auto it = std::find(drivers.begin(), drivers.end(), d);
+            if (it != drivers.end()) drivers.erase(it);
+            d->next_retired = retired_drivers;
+            __atomic_store_n(&retired_drivers, d, __ATOMIC_RELEASE);
+        } else {
+            d->finish_on_unwind = true;
         }
     }
-    if (del) delete d;
 }
 
 } // namespace
 
 static WINAPI HANDLE tt_OpenDriver(const WCHAR *name, const WCHAR *section, LPARAM lp2)
 {
+    reap_retired_drivers();
     if (!name || !name[0]) { tt_set_last_error(0); return nullptr; }
     HANDLE h = nullptr;
     if (!section) {
@@ -237,6 +257,7 @@ static WINAPI HANDLE tt_OpenDriverA(const char *name, const char *section, LPARA
  * finished by the last call to return, so the module stays loaded while its code runs */
 static WINAPI LRESULT tt_SendDriverMessage(HANDLE h, UINT msg, LPARAM lp1, LPARAM lp2)
 {
+    reap_retired_drivers();
     Driver *d;
     tt::UnwindUndo on_fin((void *)nullptr, finish_unwind);
     tt::UnwindUndo on_inf((void *)nullptr, inflight_unwind, true);
@@ -262,6 +283,7 @@ static WINAPI LRESULT tt_SendDriverMessage(HANDLE h, UINT msg, LPARAM lp1, LPARA
 }
 static WINAPI LRESULT tt_CloseDriver(HANDLE h, LPARAM lp1, LPARAM lp2)
 {
+    reap_retired_drivers();
     Driver *d;
     bool now;
     {

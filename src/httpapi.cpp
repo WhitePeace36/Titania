@@ -29,6 +29,7 @@
 #include "util/tls_certs.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 extern "C" bool tt_ws2_tcp_ep_in_use(int family, uint32_t addr4, const uint8_t addr6[16], uint16_t port_host);
 void *tt_tls_get_x509_store(unsigned *out_gen);                                                          /* src/crypt32.cpp */
 extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out); /* src/security_objects.cpp */
@@ -1067,8 +1068,10 @@ struct PendingOp {
     std::deque<PendingOp *> *sync_list = nullptr;
     int sync_efd = -1;
     bool sync_done = false;
+    bool sync_abandoned = false;
     ULONG sync_err = NO_ERROR;
     ULONG sync_bytes = 0;
+    PendingOp *next_retired = nullptr;
 };
 
 struct AsyncDone {
@@ -1430,15 +1433,35 @@ void flush_async_done(std::vector<AsyncDone> &done)
     done.clear();
 }
 
+static PendingOp *g_retired_sync_ops = nullptr;
+
+void drain_retired_sync_ops()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_sync_ops, __ATOMIC_ACQUIRE), 1)) return;
+    PendingOp *list;
+    {
+        tt::ScopedLock l(g_mu);
+        list = g_retired_sync_ops;
+        __atomic_store_n(&g_retired_sync_ops, nullptr, __ATOMIC_RELAXED);
+    }
+    while (list) {
+        PendingOp *next = list->next_retired;
+        delete list;
+        list = next;
+    }
+}
+
 void unlock_and_flush_done(std::vector<AsyncDone> &done)
 {
     if (done.empty()) {
         pthread_mutex_unlock(&g_mu);
+        drain_retired_sync_ops();
         return;
     }
     g_flushing++;
     pthread_mutex_unlock(&g_mu);
     flush_async_done(done);
+    drain_retired_sync_ops();
     pthread_mutex_lock(&g_mu);
     if (--g_flushing == 0) pthread_cond_broadcast(&g_io_cv);
     pthread_mutex_unlock(&g_mu);
@@ -1476,7 +1499,23 @@ void sync_op_drop_locked(PendingOp *op)
             close(op->sync_efd);
             op->sync_efd = -1;
         }
-        delete op;
+        if (tt_unwind_ending) {
+            op->next_retired = g_retired_sync_ops;
+            __atomic_store_n(&g_retired_sync_ops, op, __ATOMIC_RELEASE);
+        } else {
+            delete op;
+        }
+    }
+}
+
+void drop_abandoned_front_locked(std::deque<PendingOp *> &list)
+{
+    while (!list.empty() && list.front()->sync_abandoned) {
+        PendingOp *op = list.front();
+        list.pop_front();
+        op->sync_listed = false;
+        op->sync_list = nullptr;
+        sync_op_drop_locked(op);
     }
 }
 
@@ -1503,6 +1542,11 @@ void sync_op_undo(void *p)
         close(op->sync_efd);
         op->sync_efd = -1;
     }
+    if (tt_unwind_ending) {
+        op->sync_abandoned = true;
+        sync_op_drop_locked(op);
+        return;
+    }
     sync_op_unlink_locked(op);
     sync_op_drop_locked(op);
 }
@@ -1525,14 +1569,16 @@ void complete_op_locked(PendingOp *op, ULONG win_err, DWORD nt_status, ULONG byt
     } else {
         op->sync_listed = false;
         op->sync_list = nullptr;
-        op->sync_err = win_err;
-        op->sync_bytes = bytes;
-        op->sync_done = true;
-        if (op->sync_efd >= 0) {
-            uint64_t one = 1;
-            (void)!write(op->sync_efd, &one, sizeof one);
+        if (!op->sync_abandoned) {
+            op->sync_err = win_err;
+            op->sync_bytes = bytes;
+            op->sync_done = true;
+            if (op->sync_efd >= 0) {
+                uint64_t one = 1;
+                (void)!write(op->sync_efd, &one, sizeof one);
+            }
+            if (op->sync_use_cv) pthread_cond_broadcast(&g_sync_cv);
         }
-        if (op->sync_use_cv) pthread_cond_broadcast(&g_sync_cv);
         sync_op_drop_locked(op);
     }
 }
@@ -1577,6 +1623,7 @@ ULONG wait_sync_op_unlock(PendingOp *op, tt::UnwindUndo &undo, ULONG *bytes_out 
     undo.end();
     sync_op_drop_locked(op);
     pthread_mutex_unlock(&g_mu);
+    drain_retired_sync_ops();
     return err;
 }
 
@@ -2711,6 +2758,13 @@ void feed_body_from_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
         /* Satisfy pending HttpReceiveRequestEntityBody ops incrementally (supports FILL_BUFFER > MAX_READ_BUF, H2) */
         while (!conn->body_ops.empty()) {
             PendingOp *op = conn->body_ops.front();
+            if (op->sync_abandoned) {
+                conn->body_ops.pop_front();
+                op->sync_listed = false;
+                op->sync_list = nullptr;
+                sync_op_drop_locked(op);
+                continue;
+            }
             if (conn->body_error) {
                 conn->body_ops.pop_front();
                 complete_op_locked(op, ERR_NETNAME_DELETED, ST_CONNECTION_DISCONNECTED, 0, done);
@@ -2823,6 +2877,12 @@ void deliver_to_queue_locked(HttpConn *conn, HttpQueue *q, std::vector<AsyncDone
     while (!q->recv_ops.empty()) {
         PendingOp *op = q->recv_ops.front();
         q->recv_ops.pop_front();
+        if (op->sync_abandoned) {
+            op->sync_listed = false;
+            op->sync_list = nullptr;
+            sync_op_drop_locked(op);
+            continue;
+        }
         ULONG bytes = 0;
         ULONG err = pack_http_request_locked(conn, op->flags, op->buf, op->buf_len, bytes);
         if (err == ERR_NOACCESS) {
@@ -3198,6 +3258,7 @@ void process_conn_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
         conn->limit_s[WaitIdle] = time_limit_locked(reg, q, &HTTP_TIMEOUT_LIMIT_INFO_::IdleConnection);
         conn->limit_s[WaitHeader] = time_limit_locked(reg, q, &HTTP_TIMEOUT_LIMIT_INFO_::HeaderWait);
         conn->limit_s[WaitBody] = time_limit_locked(reg, q, &HTTP_TIMEOUT_LIMIT_INFO_::EntityBody);
+        drop_abandoned_front_locked(q->recv_ops);
         if (q->queued_conns.size() >= q->max_queue_len && q->recv_ops.empty()) {
             send_simple_error_and_close_locked(conn, 503, "Service Unavailable", done);
             return;
@@ -3804,6 +3865,13 @@ void cancel_queue_ops_locked(HttpQueue *q, void *ov, uint64_t only_issuer, std::
     auto sweep = [&](std::deque<PendingOp *> &list, bool check_queue) {
         for (auto it = list.begin(); it != list.end();) {
             PendingOp *op = *it;
+            if (op->sync_abandoned) {
+                it = list.erase(it);
+                op->sync_listed = false;
+                op->sync_list = nullptr;
+                sync_op_drop_locked(op);
+                continue;
+            }
             bool match = (!check_queue || op->queue == q) && (!ov || op->ov == ov) && (!only_issuer || op->issuer == only_issuer);
             /* CancelIo (only_issuer != 0) or CancelIoEx(h, ov) only targets matching ops;
              * CancelIoEx(h, NULL) / shutdown cancels all; thread_exit also unlinks dying stack-local sync ops. */
@@ -5599,6 +5667,7 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
 
     /* Decode any buffered rx_buf bytes first so decoded_body/body_eof/body_error are up to date (H2) */
     feed_body_from_rx_locked(conn, done);
+    drop_abandoned_front_locked(conn->body_ops);
 
     if (conn->body_error && conn->body_ops.empty()) {
         unlock_and_flush_done(done);

@@ -19,6 +19,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include "com.h"
 #include "nls.h"
 #include <errno.h>
@@ -3250,9 +3251,12 @@ static void fe_raw_cleanup_host(void *p)
     size_t sz = st->buf_sz;
     BYTE *b = __atomic_exchange_n(&st->buf, (BYTE *)nullptr, __ATOMIC_ACQ_REL);
     if (b) tt_poke_zero(b, sz);
-    if (st->hdr) { explicit_bzero(st->hdr, st->hdr_sz); free(st->hdr); }
-    if (st->fd >= 0) close(st->fd);
-    delete st;
+    if (st->hdr) {
+        explicit_bzero(st->hdr, st->hdr_sz);
+        if (!tt_unwind_ending) { free(st->hdr); st->hdr = nullptr; }
+    }
+    if (st->fd >= 0) { close(st->fd); st->fd = -1; }
+    if (!tt_unwind_ending) delete st;
 }
 
 static void fe_raw_cleanup(FeRawCallState *st)

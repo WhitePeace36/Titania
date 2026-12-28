@@ -717,6 +717,7 @@ struct Device {
     bool has_element_id = false;
     UINT devtype = 0;
     bool auto_open = false, zombie = false, is_new = false, closed = false;
+    Device *next_orphan = nullptr;
     int waiters = 0;              /* threads in "play ... wait" (they hold no lock while waiting) */
     uint64_t play_gen = 0;        /* counts started players: a waiter only finishes its own play */
     DWORD time_format = MCI_FORMAT_MILLISECONDS;
@@ -1607,16 +1608,20 @@ void destroy(Device *d, tt::UnwindLock *lk = nullptr)
     destroy_video_hwnds(vh, ch, lk);
 }
 pthread_mutex_t orphan_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<Device *> closed_orphans;
+Device *closed_orphans = nullptr;
 /* auto-opened devices whose playback ended, plus closed devices whose last waiter was terminated */
 void reap(tt::UnwindLock *lk = nullptr)
 {
-    std::vector<Device *> orphans;
+    Device *orphans = nullptr;
     {
         tt::ScopedLock ol(orphan_lock);
-        orphans.swap(closed_orphans);
+        orphans = closed_orphans;
+        closed_orphans = nullptr;
     }
-    for (auto *d : orphans) {
+    while (orphans) {
+        Device *d = orphans;
+        orphans = d->next_orphan;
+        d->next_orphan = nullptr;
         HWND vh = d->video_hwnd, ch = d->child_hwnd;
         d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
         delete d;
@@ -1932,7 +1937,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 }
                 if (orphan) {
                     tt::PlainLock ol(orphan_lock);
-                    closed_orphans.push_back(dev);
+                    dev->next_orphan = closed_orphans;
+                    closed_orphans = dev;
                 }
             }, /*at_end=*/true);
             {
@@ -2056,7 +2062,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
                 }
                 if (orphan) {
                     tt::PlainLock ol(orphan_lock);
-                    closed_orphans.push_back(dev);
+                    dev->next_orphan = closed_orphans;
+                    closed_orphans = dev;
                 }
             }, /*at_end=*/true);
             uint64_t my_gen;

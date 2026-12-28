@@ -389,7 +389,7 @@ struct MesRef {
     MesHandle *h = nullptr;
     tt::UnwindUndo undo;
     __attribute__((always_inline)) explicit MesRef(void *handle)
-        : undo((void *)nullptr, mes_release, /*at_end=*/true)
+        : undo((void *)nullptr, mes_release)
     {
         if (!handle) return;
         tt::ScopedLock l(g_ndr_handles_lock);
@@ -403,10 +403,8 @@ struct MesRef {
     __attribute__((always_inline)) ~MesRef()
     {
         if (!h) return;
-        tt_nosuspend_enter();
         undo.end();
         mes_release(h);
-        tt_nosuspend_leave();
     }
     MesRef(const MesRef &) = delete;
     MesRef &operator=(const MesRef &) = delete;

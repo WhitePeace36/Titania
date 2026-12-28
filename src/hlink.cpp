@@ -11,6 +11,7 @@
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include "util/plain_lock.h"
 #include "util/k32_alloc.h"
 #include "util/guest_copy.h"
@@ -1129,7 +1130,7 @@ public:
                     if (!p) return;
                     auto *s = static_cast<NavSeqState *>(p);
                     s->hl->clear_async_nav_plain(s->seq);
-                    delete s;
+                    if (!tt_unwind_ending) delete s;
                 }, true);
                 /* claimed here, under lock_, where it is checked (M2: a concurrent or reentrant Navigate passed the
                  * first check while this one was in guest code) */

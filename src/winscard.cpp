@@ -14,6 +14,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include "com.h"
 #include <memory>
 
@@ -294,9 +295,12 @@ struct ContextObj {
     bool cancelled = false;
     uint32_t waiting = 0;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    ContextObj *next_retired = nullptr;
 };
 
+static ContextObj *g_retired_contexts = nullptr;
 static void undo_scard_wait(void *p);
+static void reap_retired_contexts(void);
 
 struct CardHandleObj {
     SCARDHANDLE_ handle = 0;
@@ -843,6 +847,22 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
     return result;
 }
 
+static void reap_retired_contexts(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_contexts, __ATOMIC_ACQUIRE), 1)) return;
+    ContextObj *list = nullptr;
+    pthread_mutex_lock(&g_scard_lock);
+    list = g_retired_contexts;
+    __atomic_store_n(&g_retired_contexts, nullptr, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&g_scard_lock);
+    while (list) {
+        ContextObj *next = list->next_retired;
+        pthread_cond_destroy(&list->cv);
+        delete list;
+        list = next;
+    }
+}
+
 static void undo_scard_wait(void *p)
 {
     if (!p) return;
@@ -853,6 +873,11 @@ static void undo_scard_wait(void *p)
         if (ctx->waiting > 0) ctx->waiting--;
         if (ctx->waiting == 0) ctx->cancelled = false;
         should_free = (!ctx->alive && ctx->waiting == 0);
+        if (should_free && tt_unwind_ending) {
+            ctx->next_retired = g_retired_contexts;
+            __atomic_store_n(&g_retired_contexts, ctx, __ATOMIC_RELEASE);
+            should_free = false;
+        }
     }
     if (should_free) {
         pthread_cond_destroy(&ctx->cv);
@@ -1039,6 +1064,7 @@ static const SCARD_IO_REQUEST_ g_rgSCardRawPci_data = { SCARD_PROTOCOL_RAW_, siz
 static LONG WINAPI tt_SCardEstablishContext(DWORD dwScope, const void *pvReserved1,
                                             const void *pvReserved2, SCARDCONTEXT_ *phContext)
 {
+    reap_retired_contexts();
     if (pvReserved1 || pvReserved2)
         return SCARD_E_INVALID_VALUE_;
     if (dwScope != SCARD_SCOPE_USER_ && dwScope != SCARD_SCOPE_TERMINAL_ &&
@@ -1091,6 +1117,7 @@ static LONG WINAPI tt_SCardEstablishContext(DWORD dwScope, const void *pvReserve
 
 static LONG WINAPI tt_SCardReleaseContext(SCARDCONTEXT_ hContext)
 {
+    reap_retired_contexts();
     if (!hContext) return ERROR_INVALID_HANDLE;
     ContextObj *to_delete = nullptr;
     unsigned long pctx_release = 0;

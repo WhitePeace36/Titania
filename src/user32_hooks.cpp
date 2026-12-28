@@ -18,6 +18,7 @@
 #include "util/futex_two.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include "util/win_id.h"
 #include "proclist.h"
 #include <deque>
@@ -293,7 +294,7 @@ static LRESULT ll_invoke_body(tt_hook *h, tt_thread *me, int code, WPARAM wp, co
     if (me) {
         tt::UnwindUndo on_reap(nullptr, [](void *) { hooks_reap(); });   /* at_end=false: runs outside tt_nosuspend on SEH/longjmp only */
         tt::UnwindUndo on_hook(h, hook_put_plain, true);
-        tt::UnwindUndo on_sent(s, [](void *p) { ll_sent *ls = (ll_sent *)p; if (!sent_abandon(&ls->s)) free(ls); }, true);
+        tt::UnwindUndo on_sent(s, [](void *p) { ll_sent *ls = (ll_sent *)p; if (!sent_abandon(&ls->s) && !tt_unwind_ending) free(ls); }, true);
         d = ll_wait_answering(me, &s->s, end);
     }
     else while (!(d = __atomic_load_n(&s->s.done, __ATOMIC_ACQUIRE))) {

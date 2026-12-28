@@ -21,6 +21,7 @@
 #include "util/try_alloc.h"
 #include "util/nosuspend.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
@@ -984,6 +985,7 @@ struct LdapSession {
     bool use_udp = false;
     bool connected = false;
     bool unbound = false;
+    bool needs_transport_cleanup = false;
     /* A new connection never has less protection or another identity than the one before it. (Bug: after a failed StartTLS the
      * next request went out in clear text on a new connection, and after a lost one without the bind.) */
     bool need_tls = false;     /* the last connection was encrypted from its start */
@@ -1163,11 +1165,14 @@ static void session_close_transport_locked(LdapSession *s, bool flush_tls = true
     }
     session_free_tls_locked(s);
     session_free_sasl_locked(s);
-    if (s->sock >= 0) {
-        shutdown(s->sock, SHUT_RDWR);   /* wakes the reader and the writer, which poll duplicates */
-        close(s->sock);
-        s->sock = -1;
-        s->sock_gen++;
+    if (s->sock >= 0 || s->needs_transport_cleanup) {
+        s->needs_transport_cleanup = false;
+        if (s->sock >= 0) {
+            shutdown(s->sock, SHUT_RDWR);   /* wakes the reader and the writer, which poll duplicates */
+            close(s->sock);
+            s->sock = -1;
+            s->sock_gen++;
+        }
         for (auto &[id, w] : s->waiting) w.bind.forget();   /* (no answer to them counts any more) */
         s->in.clear();
         s->in_pos = 0;
@@ -1807,7 +1812,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
                         if (u->s->connecting == u->self) u->s->connecting = u->outer;
                         pthread_cond_broadcast(&u->s->cond);
                         tt_mutex_unlock_plain(&u->s->lock);
-                        delete u;
+                        if (!tt_unwind_ending) delete u;
                     }, true);
                     ConnectUnwind *cu = nullptr;
                     {
@@ -1884,6 +1889,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
 static bool session_drop_ended_locked(LdapSession *s)
 {
     bool dropped = false;
+    if (s->needs_transport_cleanup) { session_close_transport_locked(s, false); dropped = true; }
     if (s->reader && tt_thread_tid_stopped(s->reader, true)) { s->reader = 0; dropped = true; }
     if (s->connecting && tt_thread_tid_stopped(s->connecting, true)) { s->connecting = 0; dropped = true; }
     if (s->writer && tt_thread_tid_stopped(s->writer, false)) {   /* perhaps half a request went out */
@@ -5207,14 +5213,27 @@ static void session_exclusive_release(LdapSession *s)
     if (s->connected && !s->writer && session_flush_out_locked(s) < 0) session_close_transport_locked(s);
 }
 
-/* Host-only at_end=true unwind release: plain lock, no network/TLS flush under tt_nosuspend >= 1 (SIB-H14A-3). */
+/* Host-only at_end=true unwind release: plain lock, no network/TLS/SSPI/heap cleanup under tt_nosuspend >= 1 / TerminateThread. */
 static void session_exclusive_unwind(LdapSession *s)
 {
     if (!s) return;
     tt_mutex_lock_plain(&s->lock);
     s->exclusive = 0;
     s->handshake = false;
-    if (s->start_tls == LdapSession::StartTls::Asked) session_close_transport_locked(s, false);
+    if (s->start_tls == LdapSession::StartTls::Asked) {
+        if (s->sock >= 0) {
+            shutdown(s->sock, SHUT_RDWR);
+            close(s->sock);
+            s->sock = -1;
+            s->sock_gen++;
+        }
+        s->dead = true;
+        if (s->bound) s->lost_bind = true;
+        s->bound = false;
+        s->pub.ld_sb.sb_sd = (UINT_PTR)-1;
+        s->connected = false;
+        s->needs_transport_cleanup = true;
+    }
     pthread_cond_broadcast(&s->cond);
     tt_mutex_unlock_plain(&s->lock);
 }

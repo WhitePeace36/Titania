@@ -19606,3 +19606,23 @@ src/threadpool.cpp                    ^test_h24_unwind_b1_1440\b
 src/video_device_handles.cpp          ^test_h24_unwind_b1_1440\b
 src/wgi.cpp                           ^test_h24_unwind_b1_1440\b
 tests/test_h24_unwind_b1_1440.c       ^test_h24_unwind_b1_1440\b
+# test_h24_unwind_b2_1440: Hunt-24 Wave B2 shared-state UnwindUndo at_end=true safety (18 files, 34 sites)
+src/etw.cpp                           ^test_h24_unwind_b2_1440\b
+src/hlink.cpp                         ^test_h24_unwind_b2_1440\b
+src/httpapi.cpp                       ^test_h24_unwind_b2_1440\b
+src/msasn1.cpp                        ^test_h24_unwind_b2_1440\b
+src/mscms.cpp                         ^test_h24_unwind_b2_1440\b
+src/ndr_ext.cpp                       ^test_h24_unwind_b2_1440\b
+src/p3_nobuiltin_a.cpp                ^test_h24_unwind_b2_1440\b
+src/p4_com_classes.cpp                ^test_h24_unwind_b2_1440\b
+src/user32_hooks.cpp                  ^test_h24_unwind_b2_1440\b
+src/user32_window.cpp                 ^test_h24_unwind_b2_1440\b
+src/user32_xlate.cpp                  ^test_h24_unwind_b2_1440\b
+src/winmm_driver.cpp                  ^test_h24_unwind_b2_1440\b
+src/winmm_mci.cpp                     ^test_h24_unwind_b2_1440\b
+src/winscard.cpp                      ^test_h24_unwind_b2_1440\b
+src/wlanapi.cpp                       ^test_h24_unwind_b2_1440\b
+src/wldap32.cpp                       ^test_h24_unwind_b2_1440\b
+src/wnf.cpp                           ^test_h24_unwind_b2_1440\b
+src/wpcap.cpp                         ^test_h24_unwind_b2_1440\b
+tests/test_h24_unwind_b2_1440.c       ^test_h24_unwind_b2_1440\b

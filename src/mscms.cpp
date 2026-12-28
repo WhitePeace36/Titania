@@ -3047,7 +3047,7 @@ static WINAPI BOOL tt_TranslateBitmapBits(HANDLE h, void *src_bits, DWORD in_fmt
         return FALSE;
     }
     TransformObj *tr = t.detach();
-    tt::UnwindUndo t_undo(tr, [](void *p) { static_cast<TransformObj *>(p)->release(); }, true);
+    tt::UnwindUndo t_undo(tr, [](void *p) { static_cast<TransformObj *>(p)->release(); });
     const BYTE *sp = (const BYTE *)src_bits;
     BYTE *dp = (BYTE *)dst_bits;
     BOOL ok = TRUE;
@@ -3137,7 +3137,7 @@ static WINAPI BOOL tt_CheckBitmapBits(HANDLE h, void *src_bits, DWORD in_fmt, DW
         return FALSE;
     }
     TransformObj *tr = t.detach();
-    tt::UnwindUndo t_undo(tr, [](void *p) { static_cast<TransformObj *>(p)->release(); }, true);
+    tt::UnwindUndo t_undo(tr, [](void *p) { static_cast<TransformObj *>(p)->release(); });
     const BYTE *sp = (const BYTE *)src_bits;
     BOOL ok = TRUE;
     constexpr DWORD BM_CHUNK = 256;

@@ -19,6 +19,7 @@
 #include "util/random.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include "util/wipe.h"
 #include <new>
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -1113,6 +1114,7 @@ struct active_cb_rec {
     uint32_t gen;
     pthread_t tid;
     uint32_t epoch;
+    active_cb_rec *next_retired = nullptr;
 };
 
 struct wlan_handle {
@@ -1176,6 +1178,7 @@ struct wlan_state {
     std::vector<wlan_if_snap> last_ifs;
     bool scan_worker_started = false;
     std::deque<GUID> scan_queue;
+    active_cb_rec *retired_cbs = nullptr;
 
     /* Global AutoConfig parameters */
     BOOL show_denied = FALSE;
@@ -1261,9 +1264,26 @@ DWORD check_handle(HANDLE h)
     return lookup_handle_locked(st, h) ? ERR_SUCCESS_ : ERR_INVALID_HANDLE_;
 }
 
+void reap_retired_cbs(wlan_state &st)
+{
+    if (__builtin_expect(!__atomic_load_n(&st.retired_cbs, __ATOMIC_ACQUIRE), 1)) return;
+    active_cb_rec *list;
+    {
+        tt::ScopedLock l(st.lock);
+        list = st.retired_cbs;
+        __atomic_store_n(&st.retired_cbs, nullptr, __ATOMIC_RELAXED);
+    }
+    while (list) {
+        active_cb_rec *next = list->next_retired;
+        delete list;
+        list = next;
+    }
+}
+
 void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid, const void *data = nullptr, DWORD data_size = 0)
 {
     wlan_state &st = state();
+    reap_retired_cbs(st);
     struct target { size_t idx; uint32_t gen; };
     std::vector<target> targets;
     {
@@ -1291,6 +1311,12 @@ void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid, const void *da
             wlan_state &st_u = state();
             tt_mutex_lock_plain(&st_u.lock);
             cb_done_locked(st_u, r);
+            if (tt_unwind_ending) {
+                r->next_retired = st_u.retired_cbs;
+                __atomic_store_n(&st_u.retired_cbs, r, __ATOMIC_RELEASE);
+                tt_mutex_unlock_plain(&st_u.lock);
+                return;
+            }
             tt_mutex_unlock_plain(&st_u.lock);
             delete r;
         }, true);

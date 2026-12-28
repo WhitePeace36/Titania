@@ -9,6 +9,7 @@
  * EventAccessControl/Query/Remove security descriptors. */
 #include "titania.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include "util/plain_lock.h"
 #include "util/code_ptr.h"
 #include "util/fd_io.h"
@@ -738,6 +739,7 @@ struct TraceConsumer {
     bool is_wide;
     bool is_buffer_stream;
     bool is_file;
+    bool needs_clear = false;
     int etl_fd = -1;
     ULONG etl_buf_size = 0;
     uint64_t etl_file_size = 0;
@@ -951,8 +953,16 @@ static void clear_consumer_slot_locked(TraceConsumer &c)
     c.final_events.clear();
     if (c.etl_fd >= 0) { close(c.etl_fd); c.etl_fd = -1; }
     c.is_file = false;
+    c.needs_clear = false;
     c.etl_buf_size = 0;
     c.etl_file_size = 0;
+}
+
+static void reap_consumer_slots_locked()
+{
+    for (auto &c : consumers) {
+        if (c.needs_clear && c.in_process == 0) clear_consumer_slot_locked(c);
+    }
 }
 
 static bool props_range_valid(const void *props, size_t off, size_t bytes)
@@ -1786,6 +1796,7 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
             }
         }
         tt::ScopedLock lock(etw_lock);
+        reap_consumer_slots_locked();
         TraceSession *s = find_session_by_name_locked(lname);
         if (!s) {
             tt_set_last_error(ERROR_WMI_INSTANCE_NOT_FOUND);
@@ -1910,6 +1921,7 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
         return INVALID_PROCESSTRACE;
     }
     tt::ScopedLock lock(etw_lock);
+    reap_consumer_slots_locked();
     size_t slot = consumers.size();
     for (size_t i = 0; i < consumers.size(); i++) {
         if (!consumers[i].active && consumers[i].in_process == 0) { slot = i; break; }
@@ -2767,11 +2779,21 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
             tt::PlainLock lock(etw_lock);
             for (TraceConsumer *c : u->cs) {
                 c->in_process--;
-                if (c->closing && c->in_process == 0)
-                    clear_consumer_slot_locked(*c);
+                if (c->closing && c->in_process == 0) {
+                    if (tt_unwind_ending) {
+                        c->active = false;
+                        __atomic_store_n(&c->closing, 0u, __ATOMIC_RELEASE);
+                        c->handle = 0;
+                        c->session_handle = 0;
+                        if (c->etl_fd >= 0) { close(c->etl_fd); c->etl_fd = -1; }
+                        c->needs_clear = true;
+                    } else {
+                        clear_consumer_slot_locked(*c);
+                    }
+                }
             }
         }
-        delete u;
+        if (!tt_unwind_ending) delete u;
     }, true);
     std::vector<ConsumerBatch> batches;
     batches.reserve(count);
@@ -3043,6 +3065,7 @@ static WINAPI ULONG tt_CloseTrace(ULONG64 h)
 {
     tt_undo_left();
     tt::ScopedLock lock(etw_lock);
+    reap_consumer_slots_locked();
     TraceConsumer *c = find_consumer_by_handle_locked(h);
     if (!c) return ERROR_INVALID_HANDLE;
     __atomic_store_n(&c->closing, 1u, __ATOMIC_RELEASE);
@@ -3937,6 +3960,7 @@ static std::unordered_map<uintptr_t, uint32_t> g_etw_buf_refs;
 static ULONG64 etw_alloc_consumer_slot(bool buffer_stream, const std::vector<WCHAR> &name_w, bool is_logger)
 {
     tt::ScopedLock lock(etw_lock);
+    reap_consumer_slots_locked();
     size_t slot = consumers.size();
     for (size_t i = 0; i < consumers.size(); i++) {
         if (!consumers[i].active && consumers[i].in_process == 0) { slot = i; break; }

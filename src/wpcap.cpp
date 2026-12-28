@@ -16,6 +16,7 @@
 #include "util/file_save.h"
 #include "util/file_url.h"
 #include "util/guest_copy.h"
+#include "util/plain_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <arpa/inet.h>
@@ -628,6 +629,7 @@ struct PcapHandle {
     win_pcap_stat last_stat{};
     uint32_t stat_recv = 0;
     uint32_t stat_drop = 0;
+    PcapHandle *next_retired = nullptr;
     PcapHandle() = default;
     ~PcapHandle() {
         if (guest_hdr) tt_heap_free(guest_hdr);
@@ -1319,6 +1321,8 @@ static CDECL int tt_pcap_activate(PcapHandle *p)
     return PCAP_ERROR_PERM_DENIED;
 }
 
+static PcapHandle *g_retired_pcaps = nullptr;
+
 static void pcap_handle_destroy(PcapHandle *p)
 {
     HostPcapApi &h = host_pcap();
@@ -1330,16 +1334,40 @@ static void pcap_handle_destroy(PcapHandle *p)
     delete p;
 }
 
+static void reap_retired_pcaps()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_pcaps, __ATOMIC_ACQUIRE), 1)) return;
+    PcapHandle *list;
+    {
+        tt::ScopedLock l(g_pcap_lock);
+        list = g_retired_pcaps;
+        __atomic_store_n(&g_retired_pcaps, nullptr, __ATOMIC_RELAXED);
+    }
+    while (list) {
+        PcapHandle *next = list->next_retired;
+        pcap_handle_destroy(list);
+        list = next;
+    }
+}
+
 static void pcap_handle_release(void *vp)
 {
     PcapHandle *p = (PcapHandle *)vp;
     if (!p) return;
-    if (p->refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
-        pcap_handle_destroy(p);
+    if (p->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        if (tt_unwind_ending || tt_nosuspend) {
+            tt::PlainLock l(g_pcap_lock);
+            p->next_retired = g_retired_pcaps;
+            __atomic_store_n(&g_retired_pcaps, p, __ATOMIC_RELEASE);
+        } else {
+            pcap_handle_destroy(p);
+        }
+    }
 }
 
 static bool pcap_handle_pin(PcapHandle *p, tt::UnwindUndo &pin)
 {
+    reap_retired_pcaps();
     if (!p) return false;
     tt::ScopedLock l(g_pcap_lock);
     if (g_pcap_handles.find(p) == g_pcap_handles.end()) return false;
@@ -1362,6 +1390,7 @@ struct PcapReleaseOnReturn {
 
 static CDECL void tt_pcap_close(PcapHandle *p)
 {
+    reap_retired_pcaps();
     if (!p) return;
     { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_handles.erase(p)) return; }
     p->closed.store(true, std::memory_order_release);

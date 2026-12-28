@@ -219,11 +219,14 @@ bool start_watcher()
  * another watcher serves the subscriptions (bug: neither: the unsubscribe waited for ever, no callback came any more) */
 void watcher_ended(void *)
 {
-    bool again;
+    bool again = false;
     tt_mutex_lock_plain(&sub_lock);
     running = nullptr;
     pthread_cond_broadcast(&sub_cond);
-    again = watcher_started = subs && !subs->empty() && !tt_process_is_terminating();
+    if (on_watcher && !tt_nosuspend)
+        again = watcher_started = subs && !subs->empty() && !tt_process_is_terminating();
+    else
+        watcher_started = false;
     tt_mutex_unlock_plain(&sub_lock);
     if (!again || start_watcher()) return;
     tt_mutex_lock_plain(&sub_lock);

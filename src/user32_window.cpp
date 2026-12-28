@@ -368,19 +368,15 @@ void tt_user32::wev_local(DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWO
         }
     }
     if (!batch) return;
-    tt::UnwindUndo on_unwind(batch, wev_sync_drop, true);
+    tt::UnwindUndo on_unwind(batch, wev_sync_drop);
     while (batch->i < batch->n) {
         tt_wehook *k = batch->k[batch->i];
         if (!__atomic_load_n(&k->dead, __ATOMIC_ACQUIRE)) wev_call(k, ev, h, obj, child, tid, time);
-        tt_nosuspend_enter();
         batch->i++;
         wev_unref(k);
-        tt_nosuspend_leave();
     }
-    tt_nosuspend_enter();
     on_unwind.end();
     free(batch);
-    tt_nosuspend_leave();
 }
 /* An event of ours. src: the thread it belongs to (a window's, for events the Wayland thread or another
  * thread generates for it), NULL: the calling thread */

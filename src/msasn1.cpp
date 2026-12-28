@@ -15,6 +15,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -389,6 +390,7 @@ struct EncoderImpl {
     uint32_t pins;
     bool closing;
     bool close_free_buf;
+    EncoderImpl *next_retired;
 };
 static_assert(offsetof(EncoderImpl, pub) == 0, "EncoderImpl::pub must be at offset 0");
 
@@ -398,6 +400,7 @@ struct DecoderImpl {
     bool owns_buf;
     uint32_t pins;
     bool closing;
+    DecoderImpl *next_retired;
     ASN1octet_t *decoded_buf;
     ASN1uint32_t decoded_cap;
     ASN1uint32_t decoded_used;
@@ -421,6 +424,13 @@ struct WorldImpl {
     ASN1decoding_t dec;
 };
 
+struct EncPinGuard {
+    EncoderImpl *impl;
+    bool allocated_here;
+    ASN1octet_t *buf_to_free;
+    EncPinGuard *next_retired;
+};
+
 /* ---- Tracked allocation & object registries ---- */
 pthread_mutex_t g_asn1_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<void *> g_allocs;
@@ -429,6 +439,79 @@ std::unordered_set<EncoderImpl *> g_encoders;
 std::unordered_set<DecoderImpl *> g_decoders;
 std::unordered_set<CerBlock *> g_blocks;
 std::unordered_set<WorldImpl *> g_worlds;
+EncPinGuard *g_retired_enc_guards = nullptr;
+EncoderImpl *g_retired_encoders = nullptr;
+DecoderImpl *g_retired_decoders = nullptr;
+
+void reap_retired_asn1()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_enc_guards, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&g_retired_encoders, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&g_retired_decoders, __ATOMIC_ACQUIRE), 1))
+        return;
+    EncPinGuard *guards = nullptr;
+    EncoderImpl *encs = nullptr;
+    DecoderImpl *decs = nullptr;
+    std::vector<void *> bufs;
+    {
+        tt::ScopedLock l(g_asn1_lock);
+        guards = g_retired_enc_guards;
+        __atomic_store_n(&g_retired_enc_guards, nullptr, __ATOMIC_RELAXED);
+        encs = g_retired_encoders;
+        __atomic_store_n(&g_retired_encoders, nullptr, __ATOMIC_RELAXED);
+        decs = g_retired_decoders;
+        __atomic_store_n(&g_retired_decoders, nullptr, __ATOMIC_RELAXED);
+        for (EncPinGuard *g = guards; g; g = g->next_retired) {
+            if (g->buf_to_free) {
+                auto it = g_allocs.find(g->buf_to_free);
+                if (it != g_allocs.end()) {
+                    g_allocs.erase(it);
+                    bufs.push_back(g->buf_to_free);
+                }
+                g->buf_to_free = nullptr;
+            }
+        }
+        for (EncoderImpl *e = encs; e; e = e->next_retired) {
+            if (e->close_free_buf && e->owns_buf && e->pub.buf) {
+                auto it = g_allocs.find(e->pub.buf);
+                if (it != g_allocs.end()) {
+                    g_allocs.erase(it);
+                    bufs.push_back(e->pub.buf);
+                }
+                e->pub.buf = nullptr;
+                e->owns_buf = false;
+            }
+        }
+        for (DecoderImpl *d = decs; d; d = d->next_retired) {
+            if ((d->pub.dwFlags & ASN1DECODE_AUTOFREEBUFFER_) && d->pub.buf) {
+                auto it = g_allocs.find(d->pub.buf);
+                if (it != g_allocs.end()) {
+                    g_allocs.erase(it);
+                    bufs.push_back(d->pub.buf);
+                }
+                d->pub.buf = nullptr;
+            }
+        }
+    }
+    for (void *b : bufs) free(b);
+    while (guards) {
+        EncPinGuard *next = guards->next_retired;
+        delete guards;
+        guards = next;
+    }
+    while (encs) {
+        EncoderImpl *next = encs->next_retired;
+        encs->pub.magic = 0;
+        free(encs);
+        encs = next;
+    }
+    while (decs) {
+        DecoderImpl *next = decs->next_retired;
+        decs->pub.magic = 0;
+        free(decs);
+        decs = next;
+    }
+}
 
 void *tracked_alloc(size_t n)
 {
@@ -1326,6 +1409,7 @@ static WINAPI ASN1error_e tt_ASN1_CreateEncoder(
 
 static WINAPI void tt_ASN1_CloseEncoder(ASN1encoding_t pEncoderInfo)
 {
+    reap_retired_asn1();
     if (!pEncoderInfo) return;
     auto *impl = (EncoderImpl *)pEncoderInfo;
     bool owned = false;
@@ -1349,6 +1433,7 @@ static WINAPI void tt_ASN1_CloseEncoder(ASN1encoding_t pEncoderInfo)
 
 static WINAPI void tt_ASN1_CloseEncoder2(ASN1encoding_t pEncoderInfo)
 {
+    reap_retired_asn1();
     if (!pEncoderInfo) return;
     auto *impl = (EncoderImpl *)pEncoderInfo;
     ASN1octet_t *buf_to_free = nullptr;
@@ -1481,8 +1566,8 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
     }
 
     /* Pin encoder across guest PDU callback and clean up newly allocated buffer on SEH unwind */
-    struct EncPinGuard { EncoderImpl *impl; bool allocated_here; };
-    auto *eg = new (std::nothrow) EncPinGuard{ impl, allocated_here };
+    reap_retired_asn1();
+    auto *eg = new (std::nothrow) EncPinGuard{ impl, allocated_here, nullptr, nullptr };
     if (!eg) return enc_set_err(pEncoderInfo, ASN1_ERR_MEMORY_);
     tt::UnwindUndo eg_undo(nullptr, [](void *p) {
         if (!p) return;
@@ -1492,6 +1577,25 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
         ASN1octet_t *buf2 = nullptr;
         bool do_free = false;
         tt_mutex_lock_plain(&g_asn1_lock);
+        if (tt_unwind_ending) {
+            if (g->allocated_here && e->owns_buf && e->pub.buf) {
+                g->buf_to_free = e->pub.buf;
+                e->pub.buf = nullptr;
+                e->pub.pos = nullptr;
+                e->pub.size = 0;
+                e->pub.len = 0;
+                e->owns_buf = false;
+            }
+            if (e->pins > 0) e->pins--;
+            if (e->pins == 0 && e->closing) {
+                e->next_retired = g_retired_encoders;
+                __atomic_store_n(&g_retired_encoders, e, __ATOMIC_RELEASE);
+            }
+            g->next_retired = g_retired_enc_guards;
+            __atomic_store_n(&g_retired_enc_guards, g, __ATOMIC_RELEASE);
+            tt_mutex_unlock_plain(&g_asn1_lock);
+            return;
+        }
         if (g->allocated_here && e->owns_buf && e->pub.buf) {
             auto it = g_allocs.find(e->pub.buf);
             if (it != g_allocs.end()) {
@@ -1633,6 +1737,7 @@ static WINAPI ASN1error_e tt_ASN1_CreateDecoder(
 
 static WINAPI void tt_ASN1_CloseDecoder(ASN1decoding_t pDecoderInfo)
 {
+    reap_retired_asn1();
     if (!pDecoderInfo) return;
     auto *impl = (DecoderImpl *)pDecoderInfo;
     ASN1octet_t *buf_to_free = nullptr;
@@ -1749,6 +1854,7 @@ static WINAPI ASN1error_e tt_ASN1_Decode(
     if (!out_struct) return pDecoderInfo->err < 0 ? pDecoderInfo->err : ASN1_ERR_MEMORY_;
 
     /* Pin decoder across guest PDU callback and any FreeDecoded callback so re-entrant ASN1_CloseDecoder defers free */
+    reap_retired_asn1();
     tt::UnwindUndo dg_undo(nullptr, [](void *p) {
         if (!p) return;
         auto *d = (DecoderImpl *)p;
@@ -1757,6 +1863,12 @@ static WINAPI ASN1error_e tt_ASN1_Decode(
         tt_mutex_lock_plain(&g_asn1_lock);
         if (d->pins > 0) d->pins--;
         if (d->pins == 0 && d->closing) {
+            if (tt_unwind_ending) {
+                d->next_retired = g_retired_decoders;
+                __atomic_store_n(&g_retired_decoders, d, __ATOMIC_RELEASE);
+                tt_mutex_unlock_plain(&g_asn1_lock);
+                return;
+            }
             do_free = true;
             if ((d->pub.dwFlags & ASN1DECODE_AUTOFREEBUFFER_) && d->pub.buf) {
                 auto it = g_allocs.find(d->pub.buf);

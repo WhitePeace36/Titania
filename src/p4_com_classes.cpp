@@ -47,6 +47,7 @@
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include "util/plain_lock.h"
 #include "display.h"
 #include <atomic>
@@ -20258,7 +20259,7 @@ class SpVoiceObj final : public ISpVoice_ {
         self->running_state_ = 1; /* SPRS_DONE */
         self->speaking_ = false;
         self->speaking_tid_ = 0;
-        self->cur_cancel_.reset();
+        if (!tt_unwind_ending) self->cur_cancel_.reset();
         if (!self->speaking_unwound_.load(std::memory_order_acquire))
             self->drop_life_ref_if_not_last();
         pthread_cond_broadcast(&self->cv_);

@@ -1259,13 +1259,11 @@ void tt_user32::process_sent(struct tt_msgq *q)
             continue;
         }
         if (s->kind == SENT_WINEVENT) {
-            tt::UnwindUndo on_unref(s, [](void *p) { sent_free_unwaited((tt_sent *)p); }, true);
+            tt::UnwindUndo on_unref(s, [](void *p) { sent_free_unwaited((tt_sent *)p); });
             taken.leave();
             wev_run(s);
-            tt_nosuspend_enter();
             on_unref.end();
             sent_free_unwaited(s);
-            tt_nosuspend_leave();
             continue;
         }   /* (its window may be gone: EVENT_OBJECT_DESTROY) */
         /* Win11: if a SendMessageTimeout sender already timed out before the receiver starts the message,
