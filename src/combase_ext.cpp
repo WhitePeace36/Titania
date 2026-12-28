@@ -530,12 +530,9 @@ static WINAPI HRESULT tt_RoReportUnhandledError(tt::IUnknown *err_info)
     HRESULT hr = E_NOINTERFACE;
     { tt::AppCall app; hr = err_info->QueryInterface(giid, &rei); }
     if (hr < 0 || !rei) return hr < 0 ? hr : E_NOINTERFACE;
-    tt::UnwindUndo rei_u(rei, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-    auto set_rei = api<HRESULT (WINAPI *)(void *)>("combase", "SetRestrictedErrorInfo");
-    if (set_rei) hr = set_rei(rei);
-    rei_u.end();
+    /* Win11 26100: reports without installing rei into thread TLS (GetRestrictedErrorInfo stays S_FALSE). */
     tt::com_release_safe(static_cast<tt::IUnknown *>(rei));
-    return hr;
+    return S_OK;
 }
 static void ro_failfast_with_record(HRESULT hr, ULONG count, void *info, void *ret_addr)
 {

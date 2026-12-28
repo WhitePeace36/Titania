@@ -580,13 +580,26 @@ static void test_comsvcs(void)
             /* Win11 26100 (S150-RP-28): IsCallerInRole returns TRUE when IsSecurityEnabled() == FALSE */
             CHECK(oc->lpVtbl->IsCallerInRole(oc, L"Users", &in_role) == S_OK && in_role == TRUE, "default IsCallerInRole(Users) == TRUE");
 
-            /* Enter transactional nested domain */
+            /* Enter transactional nested domain: Win11 26100 (Wave F13 #53) outer oc keeps
+             * its captured non-tx domain while fresh GetObjectContext inside cfg_tx is TRUE. */
             CHECK(pEnter((IUnknown *)cfg_tx) == S_OK, "Enter tx domain");
-            CHECK(oc->lpVtbl->IsInTransaction(oc) == TRUE, "tx IsInTransaction == TRUE");
+            CHECK(oc->lpVtbl->IsInTransaction(oc) == FALSE, "outer oc stays FALSE inside nested tx");
+            IObjectContext_t *oc_tx = NULL;
+            CHECK(pGetCtx((void **)&oc_tx) == S_OK && oc_tx, "GetObjectContext inside tx");
+            if (oc_tx) {
+                CHECK(oc_tx->lpVtbl->IsInTransaction(oc_tx) == TRUE, "tx IsInTransaction == TRUE");
+                oc_tx->lpVtbl->Release(oc_tx);
+            }
 
-            /* Nested IfContainerIsTransactional inherits TRUE */
+            /* Nested IfContainerIsTransactional inherits TRUE for fresh context; outer oc stays FALSE */
             CHECK(pEnter((IUnknown *)cfg_inh) == S_OK, "Enter inherit domain");
-            CHECK(oc->lpVtbl->IsInTransaction(oc) == TRUE, "inherited IsInTransaction == TRUE");
+            CHECK(oc->lpVtbl->IsInTransaction(oc) == FALSE, "outer oc stays FALSE inside nested inherit");
+            IObjectContext_t *oc_inh = NULL;
+            CHECK(pGetCtx((void **)&oc_inh) == S_OK && oc_inh, "GetObjectContext inside inherit");
+            if (oc_inh) {
+                CHECK(oc_inh->lpVtbl->IsInTransaction(oc_inh) == TRUE, "inherited IsInTransaction == TRUE");
+                oc_inh->lpVtbl->Release(oc_inh);
+            }
             pLeave(NULL);
 
             /* Win11 26100 (S150-RP-28): ImpersonateSelf does not enable COM+ security; NULL out -> E_INVALIDARG */

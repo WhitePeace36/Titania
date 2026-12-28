@@ -3601,46 +3601,101 @@ static WINAPI void tt_Ndr64AsyncServerCall64(RPC_MESSAGE_ *msg)
 }
 static WINAPI void tt_Ndr64AsyncServerCallAll(RPC_MESSAGE_ *msg) { tt_Ndr64AsyncServerCall64(msg); }
 static WINAPI void tt_NdrServerCallNdr64(RPC_MESSAGE_ *msg) { tt_Ndr64AsyncServerCall64(msg); }
-struct MIDL_STUBLESS_PROXY_INFO_mes3_ {
-    const void *pStubDesc;
-    const uint8_t *ProcFormatString;
-    const uint16_t *FormatStringOffset;
+#if TT_64
+static constexpr GUID kNdr20SyntaxMes3 = {
+    0x8a885d04u, 0x1cebu, 0x11c9u, { 0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60 }
 };
+static constexpr DWORD kRpcUnsupportedTransSyn = 1730u; /* RPC_S_UNSUPPORTED_TRANS_SYN (0x6C2) */
+
+static void ndr_mes_raise(DWORD status)
+{
+    auto fn = api<void (WINAPI *)(LONG)>("rpcrt4", "RpcRaiseException");
+    if (fn) fn((LONG)status);
+    else tt_RaiseException(status, 0, 0, nullptr);
+}
+
 static LONG_PTR ndr_mes_proc3_dispatch(void *h, const void *proxy_info_p, ULONG proc_num, uint8_t *args_after_proc)
 {
-    if (!h || !proxy_info_p || !tt_mem_readable(proxy_info_p, sizeof(MIDL_STUBLESS_PROXY_INFO_mes3_)))
+    if (!h || !proxy_info_p || !tt_mem_readable(proxy_info_p, sizeof(MIDL_STUBLESS_PROXY_INFO_)))
         return 0;
-    MIDL_STUBLESS_PROXY_INFO_mes3_ pi{};
+    MIDL_STUBLESS_PROXY_INFO_ pi{};
     memcpy(&pi, proxy_info_p, sizeof(pi));
-    if (!pi.pStubDesc || !pi.ProcFormatString || !pi.FormatStringOffset) return 0;
+    if (!pi.pStubDesc) return 0;
+
+    const uint8_t *proc_str = nullptr;
+    const uint16_t *fmt_offs = nullptr;
+    const uint8_t *type_str = nullptr;
+    if (pi.pSyntaxInfo && pi.nCount) {
+        size_t syn_bytes = 0;
+        if (!tt::checked_mul((size_t)pi.nCount, sizeof(MIDL_SYNTAX_INFO_), &syn_bytes) ||
+            !tt_mem_readable(pi.pSyntaxInfo, syn_bytes)) {
+            ndr_mes_raise(kRpcUnsupportedTransSyn);
+            return 0;
+        }
+        for (ULONG_PTR i = 0; i < pi.nCount; ++i) {
+            MIDL_SYNTAX_INFO_ si{};
+            memcpy(&si, pi.pSyntaxInfo + i, sizeof(si));
+            if (si.TransferSyntax.guid == kNdr20SyntaxMes3) {
+                proc_str = si.ProcString;
+                fmt_offs = si.FmtStringOffset;
+                type_str = si.TypeString;
+                break;
+            }
+        }
+        if (!proc_str || !fmt_offs) {
+            ndr_mes_raise(kRpcUnsupportedTransSyn);
+            return 0;
+        }
+    } else if (pi.pTransferSyntax) {
+        if (!tt_mem_readable(pi.pTransferSyntax, sizeof(RPC_SYNTAX_IDENTIFIER_))) {
+            ndr_mes_raise(kRpcUnsupportedTransSyn);
+            return 0;
+        }
+        RPC_SYNTAX_IDENTIFIER_ ts{};
+        memcpy(&ts, pi.pTransferSyntax, sizeof(ts));
+        if (!(ts.guid == kNdr20SyntaxMes3)) {
+            ndr_mes_raise(kRpcUnsupportedTransSyn);
+            return 0;
+        }
+        proc_str = pi.ProcFormatString;
+        fmt_offs = pi.FormatStringOffset;
+    } else {
+        /* Win11 26100 x64: missing transfer syntax raises RPC_S_UNSUPPORTED_TRANS_SYN (0x6C2). */
+        ndr_mes_raise(kRpcUnsupportedTransSyn);
+        return 0;
+    }
+
+    if (!proc_str || !fmt_offs) return 0;
     size_t idx_cnt = 0, idx_bytes = 0;
     if (!tt::checked_add((size_t)proc_num, (size_t)1u, &idx_cnt) ||
         !tt::checked_mul(idx_cnt, sizeof(uint16_t), &idx_bytes) ||
-        !tt_mem_readable(pi.FormatStringOffset, idx_bytes))
+        !tt_mem_readable(fmt_offs, idx_bytes))
         return 0;
-    uint16_t off = pi.FormatStringOffset[proc_num];
-    const uint8_t *fmt = pi.ProcFormatString + off;
+    uint16_t off = fmt_offs[proc_num];
+    const uint8_t *fmt = proc_str + off;
     if (!tt_mem_readable(fmt, 2u)) return 0;
     /* args_after_proc[0] is pReturnValue; actual procedure args start at +sizeof(void*) */
     uint8_t *frame = args_after_proc + sizeof(void *);
     if (!tt_mem_readable(frame, sizeof(void *))) return 0;
     void *a0 = nullptr;
     memcpy(&a0, frame, sizeof(a0));
-#if TT_64
     auto fn2 = api<LONG_PTR (WINAPI *)(void *, const void *, const void *, ...)>("rpcrt4", "NdrMesProcEncodeDecode2");
-#else
-    auto fn2 = api<LONG_PTR (__attribute__((cdecl)) *)(void *, const void *, const void *, ...)>("rpcrt4", "NdrMesProcEncodeDecode2");
-#endif
     if (!fn2) return 0;
+    const void *stub_desc = pi.pStubDesc;
+    MIDL_STUB_DESC_ sd_copy{};
+    if (type_str && tt_mem_readable(pi.pStubDesc, sizeof(sd_copy))) {
+        memcpy(&sd_copy, pi.pStubDesc, sizeof(sd_copy));
+        sd_copy.pFormatTypes = type_str;
+        stub_desc = &sd_copy;
+    }
     void *a1 = nullptr, *a2 = nullptr, *a3 = nullptr, *a4 = nullptr, *a5 = nullptr;
     if (tt_mem_readable(frame + 1 * sizeof(void *), sizeof(void *))) memcpy(&a1, frame + 1 * sizeof(void *), sizeof(void *));
     if (tt_mem_readable(frame + 2 * sizeof(void *), sizeof(void *))) memcpy(&a2, frame + 2 * sizeof(void *), sizeof(void *));
     if (tt_mem_readable(frame + 3 * sizeof(void *), sizeof(void *))) memcpy(&a3, frame + 3 * sizeof(void *), sizeof(void *));
     if (tt_mem_readable(frame + 4 * sizeof(void *), sizeof(void *))) memcpy(&a4, frame + 4 * sizeof(void *), sizeof(void *));
     if (tt_mem_readable(frame + 5 * sizeof(void *), sizeof(void *))) memcpy(&a5, frame + 5 * sizeof(void *), sizeof(void *));
-    return fn2(h, pi.pStubDesc, fmt, a0, a1, a2, a3, a4, a5);
+    return fn2(h, stub_desc, fmt, a0, a1, a2, a3, a4, a5);
 }
-#if TT_64
 static WINAPI LONG_PTR tt_Ndr64DcomAsyncClientCall(const void *stub_desc, const void *fmt, ...)
 {
     (void)stub_desc; (void)fmt;
@@ -3660,15 +3715,6 @@ static __attribute__((cdecl)) LONG_PTR tt_Ndr64DcomAsyncClientCall(const void *s
 {
     (void)stub_desc; (void)fmt;
     return (LONG_PTR)(HRESULT)0x80004001u;
-}
-static __attribute__((cdecl)) LONG_PTR tt_NdrMesProcEncodeDecode3(void *h, const void *stub_desc, ULONG proc_num, ...)
-{
-    __builtin_va_list ap;
-    __builtin_va_start(ap, proc_num);
-    uint8_t *frame = (uint8_t *)ap;
-    LONG_PTR r = ndr_mes_proc3_dispatch(h, stub_desc, proc_num, frame);
-    __builtin_va_end(ap);
-    return r;
 }
 #endif
 static WINAPI LONG tt_Ndr64DcomAsyncStubCall(void *pThis, void *chan, RPC_MESSAGE_ *msg, DWORD *phase)
@@ -4253,7 +4299,9 @@ TT_EXPORTS("rpcrt4", rpcrt4_ext,
     TT_X(Ndr64AsyncServerCall64), TT_X(Ndr64AsyncServerCallAll), TT_X(NdrServerCallNdr64),
     TT_X(Ndr64DcomAsyncClientCall), TT_X(Ndr64DcomAsyncStubCall),
     TT_X(NdrCreateServerInterfaceFromStub), TT_X(NdrGetBaseInterfaceFromStub),
+#if TT_64
     TT_X(NdrMesProcEncodeDecode3),
+#endif
     TT_X(NdrMesSimpleTypeAlignSizeAll), TT_X(NdrMesSimpleTypeDecodeAll), TT_X(NdrMesSimpleTypeEncodeAll),
     TT_X(NdrMesTypeAlignSize3), TT_X(NdrMesTypeDecode3), TT_X(NdrMesTypeEncode3), TT_X(NdrMesTypeFree3),
     TT_X(I_RpcBindingCreateNP), TT_X(I_RpcBindingHandleToAsyncHandle),

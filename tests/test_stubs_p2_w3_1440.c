@@ -24,6 +24,9 @@
 #include <string.h>
 #include <limits.h>
 #include <math.h>
+#ifdef _WIN64
+#include <setjmp.h>
+#endif
 
 static int g_pass = 0, g_fail = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -376,10 +379,33 @@ typedef struct {
 } TEST_STUB_DESC_;
 
 typedef struct {
+    GUID SyntaxGUID;
+    struct { USHORT MajorVersion; USHORT MinorVersion; } SyntaxVersion;
+} TEST_SYNTAX_ID_;
+
+typedef struct {
     const TEST_STUB_DESC_ *pStubDesc;
     const unsigned char *ProcFormatString;
     const unsigned short *FormatStringOffset;
+    const TEST_SYNTAX_ID_ *pTransferSyntax;
+    ULONG_PTR nCount;
+    const void *pSyntaxInfo;
 } TEST_PROXY_INFO_;
+
+#ifdef _WIN64
+static jmp_buf g_w3_jb;
+static volatile int g_w3_jb_active = 0;
+static volatile DWORD g_w3_exc = 0;
+static LONG CALLBACK w3_mes3_veh(EXCEPTION_POINTERS *ep)
+{
+    if (g_w3_jb_active && ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == 0x6C2u) {
+        g_w3_exc = ep->ExceptionRecord->ExceptionCode;
+        g_w3_jb_active = 0;
+        longjmp(g_w3_jb, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
 
 static void *WINAPI test_rpc_alloc(size_t sz) { return HeapAlloc(GetProcessHeap(), 0, sz); }
 static void  WINAPI test_rpc_free(void *p) { HeapFree(GetProcessHeap(), 0, p); }
@@ -407,10 +433,18 @@ static void test_rpcrt4_ext(void)
     pMesHandleFree_t pMesFree = (pMesHandleFree_t)(void *)GetProcAddress(rpc, "MesHandleFree");
     void *pProc3Raw = (void *)GetProcAddress(rpc, "NdrMesProcEncodeDecode3");
 
+#ifdef _WIN64
     CHECK(pVarVt && pGetCookie && pRelCookie && pGetProcFmt && pGetDefSD && pRpcFree && pSetSH && pGetSH && pProc3Raw,
           "resolve rpcrt4 exports");
     if (!pVarVt || !pGetCookie || !pRelCookie || !pGetProcFmt || !pGetDefSD || !pRpcFree || !pSetSH || !pGetSH || !pProc3Raw)
         return;
+#else
+    /* Win11 26100 SysWOW64 (Wave F13 #56): NdrMesProcEncodeDecode3 is x64-only */
+    CHECK(pVarVt && pGetCookie && pRelCookie && pGetProcFmt && pGetDefSD && pRpcFree && pSetSH && pGetSH && pProc3Raw == NULL,
+          "resolve rpcrt4 exports (i386: NdrMesProcEncodeDecode3 must be NULL)");
+    if (!pVarVt || !pGetCookie || !pRelCookie || !pGetProcFmt || !pGetDefSD || !pRpcFree || !pSetSH || !pGetSH)
+        return;
+#endif
 
     /* 2a. NdrpVarVtOfTypeDesc */
     WORD vt = 0;
@@ -460,18 +494,24 @@ static void test_rpcrt4_ext(void)
         pRelCookie(cookie);
     }
 
-    /* 2c. NdrMesProcEncodeDecode3 */
-    if (pMesEnc && pMesDec && pMesFree) {
+    /* 2c. NdrMesProcEncodeDecode3 (x64-only on Win11 26100) */
+#ifdef _WIN64
+    if (pMesEnc && pMesDec && pMesFree && pProc3Raw) {
         /* Raw type format byte FC_LONG (0x08), FC_END (0x5B) in proc format table */
         static const unsigned char type_fmt[] = { 0x08 /* FC_LONG */, 0x5B /* FC_END */ };
         static const unsigned short proc_offs[] = { 0 };
+        static const TEST_SYNTAX_ID_ ndr20 = {
+            { 0x8a885d04u, 0x1cebu, 0x11c9u, { 0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60 } },
+            { 2, 0 }
+        };
         TEST_STUB_DESC_ sdesc;
         memset(&sdesc, 0, sizeof(sdesc));
         sdesc.pfnAllocate = (void *)test_rpc_alloc;
         sdesc.pfnFree = (void *)test_rpc_free;
         sdesc.pFormatTypes = type_fmt;
         sdesc.Version = 0x50002;
-        TEST_PROXY_INFO_ pinfo = { &sdesc, type_fmt, proc_offs };
+        TEST_PROXY_INFO_ pinfo = { &sdesc, type_fmt, proc_offs, &ndr20, 0, NULL };
+        TEST_PROXY_INFO_ pinfo_nosyn = { &sdesc, type_fmt, proc_offs, NULL, 0, NULL };
 
         char *enc_buf = NULL;
         ULONG enc_len = 0;
@@ -479,11 +519,18 @@ static void test_rpcrt4_ext(void)
         CHECK(pMesEnc(&enc_buf, &enc_len, &hEnc) == 0 && hEnc != NULL, "MesEncodeDynBufferHandleCreate");
         if (hEnc) {
             DWORD val_in = 0x12345678u;
-#ifdef _WIN64
+            /* Win11 26100 (Wave F13 #56): NULL pTransferSyntax raises RPC_S_UNSUPPORTED_TRANS_SYN (0x6C2) */
+            PVOID veh = AddVectoredExceptionHandler(1, w3_mes3_veh);
+            g_w3_exc = 0;
+            g_w3_jb_active = 1;
+            if (setjmp(g_w3_jb) == 0) {
+                ((pNdrMesProc3_x64_t)pProc3Raw)(hEnc, &pinfo_nosyn, 0, NULL, &val_in);
+                g_w3_jb_active = 0;
+            }
+            if (veh) RemoveVectoredExceptionHandler(veh);
+            CHECK(g_w3_exc == 0x6C2u, "NdrMesProcEncodeDecode3 NULL pTransferSyntax raised 0x%lx", (unsigned long)g_w3_exc);
+
             ((pNdrMesProc3_x64_t)pProc3Raw)(hEnc, &pinfo, 0, NULL, &val_in);
-#else
-            ((pNdrMesProc3_cdecl_t)pProc3Raw)(hEnc, &pinfo, 0, NULL, &val_in);
-#endif
             CHECK(enc_buf != NULL && enc_len >= 4, "NdrMesProcEncodeDecode3 encoded %lu bytes", (unsigned long)enc_len);
             pMesFree(hEnc);
             if (enc_buf && enc_len >= 4) {
@@ -491,24 +538,17 @@ static void test_rpcrt4_ext(void)
                 CHECK(pMesDec(enc_buf, enc_len, &hDec) == 0 && hDec != NULL, "MesDecodeBufferHandleCreate");
                 if (hDec) {
                     DWORD val_out = 0;
-#ifdef _WIN64
                     ((pNdrMesProc3_x64_t)pProc3Raw)(hDec, &pinfo, 0, NULL, &val_out);
-#else
-                    ((pNdrMesProc3_cdecl_t)pProc3Raw)(hDec, &pinfo, 0, NULL, &val_out);
-#endif
                     CHECK(val_out == 0x12345678u, "NdrMesProcEncodeDecode3 decoded 0x%lx (want 0x12345678)", (unsigned long)val_out);
-                    /* Review regression (#5): proc_num = 0xFFFFFFFFu must not wrap and crash on i386 */
-#ifdef _WIN64
+                    /* Review regression (#5): proc_num = 0xFFFFFFFFu must not wrap and crash */
                     CHECK(((pNdrMesProc3_x64_t)pProc3Raw)(hDec, &pinfo, 0xFFFFFFFFu, NULL, &val_out) == 0, "NdrMesProcEncodeDecode3 proc_num=0xFFFFFFFF safe");
-#else
-                    CHECK(((pNdrMesProc3_cdecl_t)pProc3Raw)(hDec, &pinfo, 0xFFFFFFFFu, NULL, &val_out) == 0, "NdrMesProcEncodeDecode3 proc_num=0xFFFFFFFF safe");
-#endif
                     pMesFree(hDec);
                 }
                 test_rpc_free(enc_buf);
             }
         }
     }
+#endif
 
     /* 2d. I_RpcGetDefaultSD */
     void *sd = NULL;

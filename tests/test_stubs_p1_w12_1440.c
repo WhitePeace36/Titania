@@ -408,10 +408,10 @@ static void test_ro_error_and_failfast(void)
             IUnknown *check_empty = NULL;
             CHK(fnGet(&check_empty) == S_FALSE && check_empty == NULL, "thread REI not cleared");
 
-            /* RoReportUnhandledError must store REI in thread slot */
+            /* Win11 26100 (Wave F13 #54): RoReportUnhandledError succeeds without installing REI into thread TLS */
             CHK(fnRep(rei) == S_OK, "RoReportUnhandledError(rei) failed");
             IUnknown *got = NULL;
-            CHK(fnGet(&got) == S_OK && got != NULL, "GetRestrictedErrorInfo after RoReportUnhandledError failed");
+            CHK(fnGet(&got) == S_FALSE && got == NULL, "GetRestrictedErrorInfo after RoReportUnhandledError must be S_FALSE");
             if (got) IUnknown_Release(got);
             IUnknown_Release(rei);
         }

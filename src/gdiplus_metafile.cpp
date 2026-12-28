@@ -797,12 +797,14 @@ bool emf_header(HANDLE emf, MetafileHeader_ &h)
     if (!emf || g.GetEnhMetaFileHeader(emf, sizeof eh, eh) < 88) return false;
     RECTL_ fr; memcpy(&fr, eh + 24, 16);
     LONG dev[2], mm[2]; memcpy(dev, eh + 72, 8); memcpy(mm, eh + 80, 8);
+    DWORD nrec = tt_rd32_le(eh + 52);
+    if (!nrec || dev[0] <= 0 || dev[1] <= 0 || mm[0] <= 0 || mm[1] <= 0) return false;
     memset(&h, 0, sizeof h);
     h.Type = MetafileTypeEmf;
     memcpy(&h.Size, eh + 48, 4);
     memcpy(&h.Version, eh + 44, 4);
-    h.DpiX = mm[0] > 0 && dev[0] > 0 ? (REAL)(dev[0] * 25.4 / mm[0]) : 96;
-    h.DpiY = mm[1] > 0 && dev[1] > 0 ? (REAL)(dev[1] * 25.4 / mm[1]) : 96;
+    h.DpiX = (REAL)(dev[0] * 25.4 / mm[0]);
+    h.DpiY = (REAL)(dev[1] * 25.4 / mm[1]);
     h.X = round_i(fr.left / 2540.0 * h.DpiX); h.Y = round_i(fr.top / 2540.0 * h.DpiY);
     h.Width = round_i(((double)fr.right - fr.left) / 2540.0 * h.DpiX); h.Height = round_i(((double)fr.bottom - fr.top) / 2540.0 * h.DpiY);
     memcpy(h.u.Emf, eh, 88);

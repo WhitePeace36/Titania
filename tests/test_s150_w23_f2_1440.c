@@ -120,7 +120,14 @@ static void test_comsvcs(void)
             CHECK(RevertToSelf(), "RevertToSelf");
 
             CHECK(pEnter((IUnknown *)cfg_tx) == S_OK, "enter tx domain");
-            CHECK(oc->lpVtbl->IsInTransaction(oc) == TRUE, "tx IsInTransaction == TRUE");
+            /* Win11 26100 (Wave F13 #53): outer oc keeps its captured non-tx domain; fresh context inside cfg_tx is TRUE */
+            CHECK(oc->lpVtbl->IsInTransaction(oc) == FALSE, "outer oc stays FALSE inside nested tx");
+            IObjCtx_t *oc_tx = NULL;
+            CHECK(pGetCtx((void **)&oc_tx) == S_OK && oc_tx, "GetObjectContext inside tx");
+            if (oc_tx) {
+                CHECK(oc_tx->lpVtbl->IsInTransaction(oc_tx) == TRUE, "inner tx IsInTransaction == TRUE");
+                oc_tx->lpVtbl->Release(oc_tx);
+            }
             pLeave(NULL);
             CHECK(oc->lpVtbl->IsInTransaction(oc) == FALSE, "restored IsInTransaction == FALSE");
             oc->lpVtbl->Release(oc);

@@ -95,9 +95,13 @@ struct ServiceDomainFrame {
     ServiceDomainFrame *prev = nullptr;
     tt::IUnknown       *config = nullptr;
     ULONG_PTR           id = 0;
+    LONG                refs = 1;
     int                 tx_vote = 0;      /* 0 = TxCommit, 1 = TxAbort */
     SHORT               deactivate = 0;
     bool                in_transaction = false;
+
+    void add_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this; }
 };
 
 static ULONG g_next_domain_id = 1;
@@ -112,8 +116,11 @@ struct ServiceDomainTls {
         while (top) {
             ServiceDomainFrame *f = top;
             top = f->prev;
-            if (f->config && tt_probe_com_slots(f->config, {2}, false)) { tt::AppCall app; f->config->Release(); }
-            delete f;
+            f->prev = nullptr;
+            tt::IUnknown *cfg = f->config;
+            f->config = nullptr;
+            if (cfg && tt_probe_com_slots(cfg, {2}, false)) { tt::AppCall app; cfg->Release(); }
+            f->release();
         }
     }
 };
@@ -216,11 +223,18 @@ struct ContextStateTearOff final : IContextState_ {
 
 struct ObjectContextObj final : tt::Com<ObjectContextObj, IObjectContext_> {
     ContextStateTearOff state_iface_{ this };
+    ServiceDomainFrame *domain_ = nullptr;
     int   local_tx_vote_ = 0;
     SHORT local_deactivate_ = 0;
-    bool  local_in_transaction_ = false;
 
-    ObjectContextObj() : local_in_transaction_(g_domain_tls.top ? g_domain_tls.top->in_transaction : false) {}
+    ObjectContextObj() : domain_(g_domain_tls.top)
+    {
+        if (domain_) domain_->add_ref();
+    }
+    ~ObjectContextObj()
+    {
+        if (domain_) domain_->release();
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -256,7 +270,10 @@ struct ObjectContextObj final : tt::Com<ObjectContextObj, IObjectContext_> {
 
     HRESULT WINAPI SetComplete() override
     {
-        if (g_domain_tls.top) { g_domain_tls.top->tx_vote = 0; g_domain_tls.top->deactivate = -1; }
+        if (domain_) {
+            __atomic_store_n(&domain_->tx_vote, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&domain_->deactivate, (SHORT)-1, __ATOMIC_RELEASE);
+        }
         local_tx_vote_ = 0;
         local_deactivate_ = -1;
         return S_OK;
@@ -264,7 +281,10 @@ struct ObjectContextObj final : tt::Com<ObjectContextObj, IObjectContext_> {
 
     HRESULT WINAPI SetAbort() override
     {
-        if (g_domain_tls.top) { g_domain_tls.top->tx_vote = 1; g_domain_tls.top->deactivate = -1; }
+        if (domain_) {
+            __atomic_store_n(&domain_->tx_vote, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&domain_->deactivate, (SHORT)-1, __ATOMIC_RELEASE);
+        }
         local_tx_vote_ = 1;
         local_deactivate_ = -1;
         return S_OK;
@@ -272,7 +292,10 @@ struct ObjectContextObj final : tt::Com<ObjectContextObj, IObjectContext_> {
 
     HRESULT WINAPI EnableCommit() override
     {
-        if (g_domain_tls.top) { g_domain_tls.top->tx_vote = 0; g_domain_tls.top->deactivate = 0; }
+        if (domain_) {
+            __atomic_store_n(&domain_->tx_vote, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&domain_->deactivate, (SHORT)0, __ATOMIC_RELEASE);
+        }
         local_tx_vote_ = 0;
         local_deactivate_ = 0;
         return S_OK;
@@ -280,7 +303,10 @@ struct ObjectContextObj final : tt::Com<ObjectContextObj, IObjectContext_> {
 
     HRESULT WINAPI DisableCommit() override
     {
-        if (g_domain_tls.top) { g_domain_tls.top->tx_vote = 1; g_domain_tls.top->deactivate = 0; }
+        if (domain_) {
+            __atomic_store_n(&domain_->tx_vote, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&domain_->deactivate, (SHORT)0, __ATOMIC_RELEASE);
+        }
         local_tx_vote_ = 1;
         local_deactivate_ = 0;
         return S_OK;
@@ -288,8 +314,7 @@ struct ObjectContextObj final : tt::Com<ObjectContextObj, IObjectContext_> {
 
     BOOL WINAPI IsInTransaction() override
     {
-        bool in_tx = g_domain_tls.top ? g_domain_tls.top->in_transaction : local_in_transaction_;
-        return in_tx ? TRUE : FALSE;
+        return (domain_ && domain_->in_transaction) ? TRUE : FALSE;
     }
 
     BOOL WINAPI IsSecurityEnabled() override
@@ -319,7 +344,7 @@ ULONG   WINAPI ContextStateTearOff::Release() { return parent_->Release(); }
 HRESULT WINAPI ContextStateTearOff::SetDeactivateOnReturn(SHORT bDeactivate)
 {
     SHORT v = bDeactivate ? (SHORT)-1 : (SHORT)0;
-    if (g_domain_tls.top) g_domain_tls.top->deactivate = v;
+    if (parent_->domain_) __atomic_store_n(&parent_->domain_->deactivate, v, __ATOMIC_RELEASE);
     parent_->local_deactivate_ = v;
     return S_OK;
 }
@@ -327,14 +352,14 @@ HRESULT WINAPI ContextStateTearOff::SetDeactivateOnReturn(SHORT bDeactivate)
 HRESULT WINAPI ContextStateTearOff::GetDeactivateOnReturn(SHORT *pbDeactivate)
 {
     if (!pbDeactivate || !tt_mem_writable(pbDeactivate, sizeof(*pbDeactivate))) return E_POINTER;
-    *pbDeactivate = g_domain_tls.top ? g_domain_tls.top->deactivate : parent_->local_deactivate_;
+    *pbDeactivate = parent_->domain_ ? __atomic_load_n(&parent_->domain_->deactivate, __ATOMIC_ACQUIRE) : parent_->local_deactivate_;
     return S_OK;
 }
 
 HRESULT WINAPI ContextStateTearOff::SetMyTransactionVote(int txVote)
 {
     if (txVote != 0 && txVote != 1) return E_INVALIDARG;
-    if (g_domain_tls.top) g_domain_tls.top->tx_vote = txVote;
+    if (parent_->domain_) __atomic_store_n(&parent_->domain_->tx_vote, txVote, __ATOMIC_RELEASE);
     parent_->local_tx_vote_ = txVote;
     return S_OK;
 }
@@ -342,7 +367,7 @@ HRESULT WINAPI ContextStateTearOff::SetMyTransactionVote(int txVote)
 HRESULT WINAPI ContextStateTearOff::GetMyTransactionVote(int *ptxVote)
 {
     if (!ptxVote || !tt_mem_writable(ptxVote, sizeof(*ptxVote))) return E_POINTER;
-    *ptxVote = g_domain_tls.top ? g_domain_tls.top->tx_vote : parent_->local_tx_vote_;
+    *ptxVote = parent_->domain_ ? __atomic_load_n(&parent_->domain_->tx_vote, __ATOMIC_ACQUIRE) : parent_->local_tx_vote_;
     return S_OK;
 }
 
@@ -398,9 +423,11 @@ static void pop_service_domain(tt::IUnknown *pUnkStatus)
     ServiceDomainFrame *frame = g_domain_tls.top;
     if (!frame) return;
     g_domain_tls.top = frame->prev;
-    HRESULT tx_hr = (frame->tx_vote != 0) ? CONTEXT_E_ABORTED_ : S_OK;
+    frame->prev = nullptr;
+    HRESULT tx_hr = (__atomic_load_n(&frame->tx_vote, __ATOMIC_ACQUIRE) != 0) ? CONTEXT_E_ABORTED_ : S_OK;
     tt::IUnknown *cfg = frame->config;
-    delete frame;
+    frame->config = nullptr;
+    frame->release();
     if (pUnkStatus && tt_probe_com_slots(pUnkStatus, {}, true)) {
         tt::UnwindUndo undo_cfg(cfg, [](void *p) {
             auto *c = static_cast<tt::IUnknown *>(p);

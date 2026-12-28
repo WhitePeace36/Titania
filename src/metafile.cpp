@@ -1459,7 +1459,12 @@ HGDIOBJ close_recording(HDC h, bool emf)
     return add_mf(emf ? G_ENHMETAFILE : G_METAFILE, std::move(d), ro_fh);
 }
 bool valid_wmf(const uint8_t *p, size_t n) { return n >= 18 && !(n & 1) && (get16(p) == 1 || get16(p) == 2) && get16(p + 2) == 9 && (get16(p + 4) == 0x300 || get16(p + 4) == 0x100); }
-bool valid_emf(const uint8_t *p, size_t n) { return n >= 88 && !(n & 3) && get32(p) == 1 && get32(p + 40) == 0x464D4520 && !(get32(p + 48) & 3) && get16(p + 56) >= 1; }
+bool valid_emf(const uint8_t *p, size_t n)
+{
+    if (n < 88 || get32(p) != 1 || get32(p + 40) != 0x464D4520 || get16(p + 56) < 1) return false;
+    uint32_t nb = get32(p + 48);
+    return nb >= 88 && nb <= n && !(nb & 3);
+}
 HANDLE open_mf_write(const WCHAR *file)
 {
     auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
@@ -1582,6 +1587,7 @@ static WINAPI HGDIOBJ tt_SetEnhMetaFileBits(UINT n, const BYTE *p)
     bytes d;
     if (!p || n < 88 || !put_guest(d, p, n) || get32(d.data()) != 1) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
     if (!valid_emf(d.data(), n)) return nullptr;   /* Win11: leaves LastError unchanged on bad signature/alignment */
+    d.resize(get32(d.data() + 48));   /* Win11 stores nBytes, trimming trailing bytes past nBytes */
     return add_mf(G_ENHMETAFILE, std::move(d));
 }
 static WINAPI UINT tt_GetEnhMetaFileHeader(HGDIOBJ h, UINT n, void *out)
@@ -1737,6 +1743,7 @@ static WINAPI HGDIOBJ tt_GetEnhMetaFileW(const WCHAR *file)
     if (file && fname.empty()) { tt_set_last_error(ERROR_INVALID_NAME); return nullptr; }
     if (!file || !read_file((const WCHAR *)fname.c_str(), &d)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
     if (!valid_emf(d.data(), d.size())) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    d.resize(get32(d.data() + 48));
     return add_mf(G_ENHMETAFILE, std::move(d));
 }
 static WINAPI HGDIOBJ tt_GetEnhMetaFileA(const char *file)
