@@ -13,6 +13,8 @@
  * STATUS_ACCESS_DENIED as CreateRemoteThread gives.
  */
 #include "titania.h"
+#include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/handle_rights.h"
 #include "util/sa_copy.h"
 #include "util/win_id.h"
@@ -267,8 +269,7 @@ static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa
         }
     }
     struct out_attr { void *val; SIZE_T *ret; SIZE_T sz; bool is_cid; };
-    out_attr outs[8];
-    size_t nouts = 0;
+    std::vector<out_attr> outs;
     bool want_cid = false, want_teb = false;
     if (attrs) {
         if (probe_attr && !tt_probe_read_range(attrs, sizeof(SIZE_T), &pst)) return pst;
@@ -290,7 +291,8 @@ static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa
                     if (!tt_probe_write_range(a.ValuePtr, cpsz, &pst)) return pst;
                     if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
                 }
-                if (nouts < 8) outs[nouts++] = { a.ValuePtr, a.ReturnLength, cpsz, true };
+                if (!tt::try_vec_grow(outs, outs.size() + 1u)) return ST_NO_MEMORY;
+                outs.push_back({ a.ValuePtr, a.ReturnLength, cpsz, true });
                 want_cid = true;
             } else if (a.Attribute == 0x10004 /* PS_ATTRIBUTE_TEB_ADDRESS */) {
                 if (a.Size != sizeof(void *)) return ST_INVALID_PARAMETER;
@@ -298,7 +300,8 @@ static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa
                     if (!tt_probe_write_range(a.ValuePtr, sizeof(void *), &pst)) return pst;
                     if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
                 }
-                if (nouts < 8) outs[nouts++] = { a.ValuePtr, a.ReturnLength, sizeof(void *), false };
+                if (!tt::try_vec_grow(outs, outs.size() + 1u)) return ST_NO_MEMORY;
+                outs.push_back({ a.ValuePtr, a.ReturnLength, sizeof(void *), false });
                 want_teb = true;
             } else {
                 /* Reject unknown/non-thread PS_ATTRIBUTE IDs (Win11 26100 -> STATUS_INVALID_PARAMETER). */
@@ -328,16 +331,22 @@ static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa
     if (__builtin_expect(tt_debug >= 2, 0))
         TT_TRACE("NtCreateThreadEx(start=%p, arg=%p, flags=%#lx) -> %#lx\n", start, arg, (unsigned long)flags, (unsigned long)st);
     if (st) return st;
-    for (size_t i = 0; i < nouts; i++) {
-        if (outs[i].is_cid) {
-            memcpy(outs[i].val, &cid_val, outs[i].sz);
-            if (outs[i].ret) { SIZE_T sz = outs[i].sz; memcpy(outs[i].ret, &sz, sizeof sz); }
+    tt::Ref hr = tt::handle(h, TT_OBJ_THREAD);
+    bool poked = true;
+    for (const auto &oa_out : outs) {
+        if (oa_out.is_cid) {
+            if (!tt_poke_copy(oa_out.val, &cid_val, oa_out.sz)) { poked = false; break; }
+            if (oa_out.ret) { SIZE_T sz = oa_out.sz; if (!tt_poke_copy(oa_out.ret, &sz, sizeof sz)) { poked = false; break; } }
         } else {
-            memcpy(outs[i].val, &teb_val, sizeof teb_val);
-            if (outs[i].ret) { SIZE_T sz = sizeof(void *); memcpy(outs[i].ret, &sz, sizeof sz); }
+            if (!tt_poke_copy(oa_out.val, &teb_val, sizeof teb_val)) { poked = false; break; }
+            if (oa_out.ret) { SIZE_T sz = sizeof(void *); if (!tt_poke_copy(oa_out.ret, &sz, sizeof sz)) { poked = false; break; } }
         }
     }
-    memcpy(out, &h, sizeof h);
+    if (poked && !tt_poke_copy(out, &h, sizeof h)) poked = false;
+    if (!poked) {
+        if (hr) tt_handle_close_if(h, hr.get());
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtCreateThreadEx(HANDLE *out, DWORD access, const OA *oa, HANDLE process, void *start, void *arg, ULONG flags,
@@ -379,9 +388,12 @@ static WINAPI NTSTATUS tt_RtlCreateUserThread(HANDLE process, void *sd, BOOLEAN 
     NTSTATUS st = create_thread(&h, process, start, arg, suspended != 0, false, 0, false, false, 0, commit, max_stack,
                                 cid ? &cid_val : NULL, NULL, zero_bits, sa);
     if (st) return st;
-    if (cid) memcpy(cid, &cid_val, sizeof cid_val);
-    if (out) memcpy(out, &h, sizeof h);
-    else if (tt::Ref ho = tt::handle(h, TT_OBJ_THREAD)) tt_handle_close_if(h, ho.get());
+    tt::Ref ho = tt::handle(h, TT_OBJ_THREAD);
+    if ((cid && !tt_poke_copy(cid, &cid_val, sizeof cid_val)) || (out && !tt_poke_copy(out, &h, sizeof h))) {
+        if (ho) tt_handle_close_if(h, ho.get());
+        return ST_ACCESS_VIOLATION;
+    }
+    if (!out && ho) tt_handle_close_if(h, ho.get());
     return ST_SUCCESS;
 }
 static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, const CLIENT_ID_ *cid, bool probe_out, bool probe_in, void *ra)
@@ -451,7 +463,13 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
     }
     HANDLE h = ot(access, (attrs & 2) != 0, (DWORD)(ULONG_PTR)c.UniqueThread);
     NTSTATUS st = h ? ST_SUCCESS : (tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_CID : last_status());
-    if (h) memcpy(out, &h, sizeof h);
+    if (h) {
+        tt::Ref ho = tt::handle(h, TT_OBJ_THREAD);
+        if (!tt_poke_copy(out, &h, sizeof h)) {
+            if (ho) tt_handle_close_if(h, ho.get());
+            st = ST_ACCESS_VIOLATION;
+        }
+    }
     if (__builtin_expect(tt_debug, 0) && tt_thread_has_teb() && tt_linux_id((DWORD)(ULONG_PTR)c.UniqueThread) == tt_current()->tid)
         TT_TRACE("NtOpenThread(self tid=%u, access=%#x, h=%p) -> %#x from %p\n",
                  (unsigned)(ULONG_PTR)c.UniqueThread, (unsigned)access, h, (unsigned)st,
@@ -648,7 +666,11 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
             }   /* denied by its descriptor (RUN30 sweep474) */
             if (granted != before) tt_handle_set_access(h, granted);
         }
-        memcpy(out, &h, sizeof h);
+        tt::Ref ho = tt::handle(h, TT_OBJ_THREAD);
+        if (!tt_poke_copy(out, &h, sizeof h)) {
+            if (ho) tt_handle_close_if(h, ho.get());
+            return ST_ACCESS_VIOLATION;
+        }
         return ST_SUCCESS;
     }
     return ST_NO_MORE_ENTRIES;
@@ -719,7 +741,11 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
                 continue;
             }
         }
-        memcpy(out, &h, sizeof h);
+        tt::Ref pr_out = tt::handle(h, TT_OBJ_PROCESS);
+        if (!tt_poke_copy(out, &h, sizeof h)) {
+            if (pr_out) tt_handle_close_if(h, pr_out.get());
+            return ST_ACCESS_VIOLATION;
+        }
         return ST_SUCCESS;
     }
     return ST_NO_MORE_ENTRIES;
@@ -1220,7 +1246,11 @@ static WINAPI NTSTATUS tt_NtOpenProcessTokenEx(HANDLE process, DWORD access, ULO
     KeepLastError keep;
     HANDLE out = NULL;
     if (!tt_open_process_token_ex(process, access, (attrs & 2 /* OBJ_INHERIT */) != 0, &out)) return last_status();
-    memcpy(token, &out, sizeof out);
+    tt::Ref tr = tt::handle(out, TT_OBJ_CUSTOM);
+    if (!tt_poke_copy(token, &out, sizeof out)) {
+        if (tr) tt_handle_close_if(out, tr.get());
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtOpenProcessToken(HANDLE process, DWORD access, HANDLE *token) { return tt_NtOpenProcessTokenEx(process, access, 0, token); }
@@ -1243,7 +1273,11 @@ static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLE
     KeepLastError keep;
     HANDLE out = NULL;
     if (!tt_open_thread_token_ex(thread, access, as_self, (attrs & 2 /* OBJ_INHERIT */) != 0, &out)) return last_status();
-    memcpy(token, &out, sizeof out);
+    tt::Ref tr = tt::handle(out, TT_OBJ_CUSTOM);
+    if (!tt_poke_copy(token, &out, sizeof out)) {
+        if (tr) tt_handle_close_if(out, tr.get());
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtOpenThreadToken(HANDLE thread, DWORD access, BOOLEAN as_self, HANDLE *token) { return tt_NtOpenThreadTokenEx(thread, access, as_self, 0, token); }

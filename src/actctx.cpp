@@ -27,6 +27,7 @@
  * CActivationContext ENSUREs every call and throws CInvalidArgException on failure).
  */
 #include "titania.h"
+#include "util/try_alloc.h"
 #include "util/host_name.h"
 #include "util/wow64_mirror.h"
 #include "fingerprint.h"
@@ -2586,18 +2587,27 @@ template <class T> static size_t actctx_min_size(DWORD flags)
     if (flags & 0x80 /* HMODULE_VALID */)                need(sizeof(T));
     return req;
 }
-static bool snap_guest_wstr(LPCWSTR p, size_t max_chars, std::u16string &out)
+static bool snap_guest_wstr(LPCWSTR p, std::u16string &out, bool *oom = nullptr)
 {
     size_t len = 0;
-    if (!tt_safe_cwcsnlen(p, max_chars, &len)) return false;
+    if (!tt_safe_cwcsnlen(p, SIZE_MAX / sizeof(WCHAR), &len)) return false;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len + 1u, sizeof(char16_t), &bytes) || !tt::try_alloc_probe(bytes)) {
+        if (oom) *oom = true;
+        return false;
+    }
     out.resize(len);
     if (len && !tt_peek_copy(&out[0], p, len * sizeof(WCHAR))) return false;
     return true;
 }
-static bool snap_guest_cstr(LPCSTR p, size_t max_chars, std::string &out)
+static bool snap_guest_cstr(LPCSTR p, std::string &out, bool *oom = nullptr)
 {
     size_t len = 0;
-    if (!tt_safe_cstrnlen(p, max_chars, &len)) return false;
+    if (!tt_safe_cstrnlen(p, SIZE_MAX, &len)) return false;
+    if (len == SIZE_MAX || !tt::try_alloc_probe(len + 1u)) {
+        if (oom) *oom = true;
+        return false;
+    }
     out.resize(len);
     if (len && !tt_peek_copy(&out[0], p, len)) return false;
     return true;
@@ -2618,13 +2628,14 @@ static WINAPI HANDLE tt_CreateActCtxW(const ACTCTXW_ *a)
     bool mod = cb >= sizeof(ACTCTXW_) && (snap.dwFlags & ACTCTX_FLAG_HMODULE_VALID);
     if (!snap.lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     std::u16string src_s, adir_s, res_s;
-    if (snap.lpSource && !snap_guest_wstr(snap.lpSource, 4096, src_s)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    bool oom = false;
+    if (snap.lpSource && !snap_guest_wstr(snap.lpSource, src_s, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     LPCWSTR adir = (snap.dwFlags & ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID) && cb >= offsetof(ACTCTXW_, lpAssemblyDirectory) + sizeof(snap.lpAssemblyDirectory) ? snap.lpAssemblyDirectory : nullptr;
-    if (adir && !snap_guest_wstr(adir, 4096, adir_s)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    if (adir && !snap_guest_wstr(adir, adir_s, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     LPCWSTR res = (snap.dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && cb >= offsetof(ACTCTXW_, lpResourceName) + sizeof(snap.lpResourceName) ? snap.lpResourceName : nullptr;
     if ((snap.dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && !res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool res_is_str = res && ((uintptr_t)res >> 16);
-    if (res_is_str && !snap_guest_wstr(res, 256, res_s)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    if (res_is_str && !snap_guest_wstr(res, res_s, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     return create(snap.lpSource ? (LPCWSTR)src_s.c_str() : nullptr, mod, mod ? snap.hModule : nullptr,
                   res_is_str ? (LPCWSTR)res_s.c_str() : res,
                   adir ? (LPCWSTR)adir_s.c_str() : nullptr,
@@ -2646,13 +2657,14 @@ static WINAPI HANDLE tt_CreateActCtxA(const ACTCTXA_ *a)
     bool mod = cb >= sizeof(ACTCTXA_) && (snap.dwFlags & ACTCTX_FLAG_HMODULE_VALID);
     if (!snap.lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     std::string src_s, adir_s, res_s;
-    if (snap.lpSource && !snap_guest_cstr(snap.lpSource, 4096, src_s)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    bool oom = false;
+    if (snap.lpSource && !snap_guest_cstr(snap.lpSource, src_s, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     LPCSTR adira = (snap.dwFlags & ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID) && cb >= offsetof(ACTCTXA_, lpAssemblyDirectory) + sizeof(snap.lpAssemblyDirectory) ? snap.lpAssemblyDirectory : nullptr;
-    if (adira && !snap_guest_cstr(adira, 4096, adir_s)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    if (adira && !snap_guest_cstr(adira, adir_s, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     LPCSTR resa = (snap.dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && cb >= offsetof(ACTCTXA_, lpResourceName) + sizeof(snap.lpResourceName) ? snap.lpResourceName : nullptr;
     if ((snap.dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && !resa) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool res_is_str = resa && ((uintptr_t)resa >> 16);
-    if (res_is_str && !snap_guest_cstr(resa, 256, res_s)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    if (res_is_str && !snap_guest_cstr(resa, res_s, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     WCHAR *src = snap.lpSource ? tt_acp2w(src_s.c_str(), -1) : nullptr;
     WCHAR *adir = adira ? tt_acp2w(adir_s.c_str(), -1) : nullptr;
     WCHAR *res = res_is_str ? tt_acp2w(res_s.c_str(), -1) : (WCHAR *)resa;

@@ -1213,8 +1213,10 @@ void tt_spawn_parent_enter(DWORD pid)
     extern tt_object *tt_hbroker_process_token(pid_t pid);
     if (spawn_token) return;
     if (tt_object *o = tt_hbroker_process_token((pid_t)pid)) {
-        spawn_parent = (token *)o->u.custom.data;
-        token_ref(spawn_parent);
+        if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'K' && o->u.custom.data) {
+            spawn_parent = (token *)o->u.custom.data;
+            token_ref(spawn_parent);
+        }
         tt_object_release(o);
     }
 }

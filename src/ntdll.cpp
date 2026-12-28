@@ -13,6 +13,8 @@
  * Everything maps onto the existing kernel32/advapi32 implementations through their exports.
  */
 #include "titania.h"
+#include "custom_kinds.h"
+#include "util/guest_copy.h"
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 #include "util/rwlock.h"
 #include "console_session.h"
@@ -4611,15 +4613,21 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         memcpy(b, &null_h, sizeof null_h);
         tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-        if (o) o->u.custom.kind = 'D';   /* (no data: the debugger's side is in the debugger) */
-        HANDLE dh = o ? tt_handle_alloc(o) : NULL;
+        if (o) {
+            o->u.custom.kind = TT_CK_DBG_OBJ;   /* (no data: the debugger's side is in the debugger) */
+            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        }
+        HANDLE dh = o ? tt_handle_alloc_access(o, 0x001F000Fu) : NULL;
         if (!dh) {
-            if (o) tt_object_release(o);
-            if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
+            if (o) { tt_object_release(o); tt_object_release(o); }
+            if (ret) { ULONG z = 0; (void)tt_poke_copy(ret, &z, sizeof z); }
             return (NTSTATUS_)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
         }
-        memcpy(b, &dh, sizeof dh);
-        if (ret) { ULONG sz = sizeof(HANDLE); memcpy(ret, &sz, sizeof sz); }
+        bool poked = tt_poke_copy(b, &dh, sizeof dh);
+        if (!poked) tt_handle_close_if(dh, o);
+        tt_object_release(o);
+        if (!poked) return ST_ACCESS_VIOLATION;
+        if (ret) { ULONG sz = sizeof(HANDLE); (void)tt_poke_copy(ret, &sz, sizeof sz); }
         return ST_SUCCESS;
     }
     case 31: {   /* ProcessDebugFlags: PROCESS_DEBUG_INHERIT (1) unless created with DEBUG_ONLY_THIS_PROCESS or set to 0 */
@@ -6406,28 +6414,38 @@ static const char *object_type_name(const tt_object *o)
     case TT_OBJ_PROCESS: return "Process"; case TT_OBJ_TIMER: return o->u.timer.is_ir_timer ? "IRTimer" : "Timer"; case TT_OBJ_IOCP: return "IoCompletion";
     case TT_OBJ_KEY: return "Key"; case TT_OBJ_SOCKET: return "File";
     case TT_OBJ_CUSTOM:
-        if (o->u.custom.kind == 'J') return "Job";
-        if (o->u.custom.kind == 'K') return "Token";
-        if (o->u.custom.kind == 0x4E544B45) return "KeyedEvent";
-        if (o->u.custom.kind == 0x4E544449) return "Directory";
-        if (o->u.custom.kind == 0x4E54534C) return "SymbolicLink";
-        if (o->u.custom.kind == 0x4E544442 || o->u.custom.kind == 'D') return "DebugObject";
-        if (o->u.custom.kind == TT_WCP_KIND) return "WaitCompletionPacket";
-        if (o->u.custom.kind == 0x4C504343 || o->u.custom.kind == 0x4C50434D || o->u.custom.kind == 0x4C504357) return "ALPC Port";
-        if (o->u.custom.kind == 0x45565052) return "EventPair";
-        if (o->u.custom.kind == 0x50524F46) return "Profile";
-        if (o->u.custom.kind == 0x53455353) return "Session";
-        if (o->u.custom.kind == 0x50414354) return "ActivityReference";
-        if (o->u.custom.kind == 'T') return "TmTx";
-        if (o->u.custom.kind == 'M') return "TmTm";
-        if (o->u.custom.kind == 0x52455356 && o->u.custom.data)
+        if (o->u.custom.kind == TT_CK_JOB) return "Job";
+        if (o->u.custom.kind == TT_CK_TOKEN) return "Token";
+        if (o->u.custom.kind == TT_CK_KEYED_EVENT) return "KeyedEvent";
+        if (o->u.custom.kind == TT_CK_DIR || o->u.custom.kind == TT_CK_PNS) return "Directory";
+        if (o->u.custom.kind == TT_CK_SYMLINK) return "SymbolicLink";
+        if (o->u.custom.kind == TT_CK_DBG_OBJ) return "DebugObject";
+        if (o->u.custom.kind == TT_CK_WCP) return "WaitCompletionPacket";
+        if (o->u.custom.kind == TT_CK_PORT_CONN || o->u.custom.kind == TT_CK_PORT_COMM || o->u.custom.kind == TT_CK_PORT_WAITABLE) return "ALPC Port";
+        if (o->u.custom.kind == TT_CK_EVENTPAIR) return "EventPair";
+        if (o->u.custom.kind == TT_CK_PROFILE) return "Profile";
+        if (o->u.custom.kind == TT_CK_SESSION) return "Session";
+        if (o->u.custom.kind == TT_CK_PACT) return "ActivityReference";
+        if (o->u.custom.kind == TT_CK_KTM_TX) return "TmTx";
+        if (o->u.custom.kind == TT_CK_KTM_TM) return "TmTm";
+        if (o->u.custom.kind == TT_CK_RESERVE && o->u.custom.data)
             return *(const ULONG *)o->u.custom.data == 0 ? "UserApcReserve" : "IoCompletionReserve";
-        if (o->u.custom.kind == 'R') return "TmRm";
-        if (o->u.custom.kind == 'E') return "TmEn";
-        if (o->u.custom.kind == 0x52545831) return "RegistryTransaction";
-        if (o->u.custom.kind == TT_KMT_NT_KIND)
+        if (o->u.custom.kind == TT_CK_KTM_RM) return "TmRm";
+        if (o->u.custom.kind == TT_CK_KTM_EN) return "TmEn";
+        if (o->u.custom.kind == TT_CK_KTM_REGTX) return "RegistryTransaction";
+        if (o->u.custom.kind == TT_CK_KMT_NT)
             return tt_kmt_nt_bundle_is_resource(o) ? "DxgkSharedResource" : "DxgkSharedSyncObject";
-        if (o->u.custom.kind == 0x4D505254 /* PART_OBJ_KIND */) return "Partition";
+        if (o->u.custom.kind == TT_CK_PARTITION) return "Partition";
+        if (o->u.custom.kind == TT_CK_WORKER_FACTORY) return "TpWorkerFactory";
+        if (o->u.custom.kind == TT_CK_PROC_STATE_CHANGE) return "ProcessStateChange";
+        if (o->u.custom.kind == TT_CK_THR_STATE_CHANGE) return "ThreadStateChange";
+        if (o->u.custom.kind == TT_CK_CPU_PARTITION) return "CpuPartition";
+        if (o->u.custom.kind == TT_CK_IORING) return "IoRing";
+        if (o->u.custom.kind == TT_CK_POWER_REQ) return "PowerRequest";
+        if (o->u.custom.kind == TT_CK_DCOMP_SURF || o->u.custom.kind == TT_CK_DCOMP_BC) return "Composition";
+        if (o->u.custom.kind == TT_CK_CSB || o->u.custom.kind == TT_CK_CIB ||
+            o->u.custom.kind == TT_CK_CONDRV_IN || o->u.custom.kind == TT_CK_CONDRV_OUT ||
+            o->u.custom.kind == TT_CK_CONDRV_SRV || o->u.custom.kind == TT_CK_HTTP_QUEUE) return "File";
         return "Unknown";
     default: return "Unknown";
     }
@@ -6499,6 +6517,19 @@ static const nt_obj_type_desc nt_object_types[] = {
     { "ActivityReference", 0x00020001, 0x00020001, 0x00020001, 0x001F0001, 0x001F0001 },
     { "DxgkSharedResource",   0x00020000, 0x00020000, 0x00020000, 0x001F0003, 0x001F0003 },
     { "DxgkSharedSyncObject", 0x00020000, 0x00020000, 0x00020000, 0x001F0003, 0x001F0003 },
+    { "TmTx",                 0x00120001, 0x0012003E, 0x00120018, 0x001F003F, 0x001F003F },
+    { "TmTm",                 0x00020001, 0x0002001E, 0x00020000, 0x000F003F, 0x000F003F },
+    { "TmRm",                 0x00120001, 0x0012007E, 0x0012005C, 0x001F007F, 0x001F007F },
+    { "TmEn",                 0x00020001, 0x0002001E, 0x0002001C, 0x000F001F, 0x000F001F },
+    { "RegistryTransaction",  0x00120001, 0x0012003E, 0x00120018, 0x001F003F, 0x001F003F },
+    { "Partition",            0x00020001, 0x00020002, 0x00020000, 0x001F0003, 0x001F0003 },
+    { "TpWorkerFactory",      0x00020004, 0x0002002B, 0x00120010, 0x001F00FF, 0x001F00FF },
+    { "ProcessStateChange",   0x00020001, 0x00020002, 0x00020000, 0x001F0003, 0x001F0003 },
+    { "ThreadStateChange",    0x00020001, 0x00020002, 0x00020000, 0x001F0003, 0x001F0003 },
+    { "CpuPartition",         0x00020001, 0x00020002, 0x00020000, 0x001F0003, 0x001F0003 },
+    { "IoRing",               0x00020001, 0x00020002, 0x00020000, 0x001F0003, 0x001F0003 },
+    { "PowerRequest",         0x00020001, 0x00020002, 0x00020000, 0x001F0003, 0x001F0003 },
+    { "Composition",          0x00020001, 0x00020002, 0x00020000, 0x001F0003, 0x001F0003 },
 };
 static constexpr size_t NT_OBJECT_TYPE_COUNT = sizeof nt_object_types / sizeof nt_object_types[0];
 static int find_obj_type_index(const char *name)
@@ -8080,8 +8111,12 @@ static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTR
     if (st) return st;
     if (e == 0) {
         if ((oac.Attributes & 2 /* OBJ_INHERIT */) && !(tt_handle_flags(h) & 1)) tt_handle_set_flags(h, 1, 1);
-        memcpy(out, &h, sizeof h);
-        if (disp) { ULONG dv = d; memcpy(disp, &dv, sizeof dv); }
+        tt::Ref kr = tt::handle(h, TT_OBJ_KEY);
+        ULONG dv = d;
+        if (!tt_poke_copy(out, &h, sizeof h) || (disp && !tt_poke_copy(disp, &dv, sizeof dv))) {
+            if (kr) tt_handle_close_if(h, kr.get());
+            return ST_ACCESS_VIOLATION;
+        }
     }
     return reg_status(e);
 }
@@ -8139,7 +8174,11 @@ static NTSTATUS_ nt_open_key_ex_core(HANDLE *out, DWORD access, const OBJECT_ATT
             }
         }
         if (oac.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
-        memcpy(out, &h, sizeof h);
+        tt::Ref kr = tt::handle(h, TT_OBJ_KEY);
+        if (!tt_poke_copy(out, &h, sizeof h)) {
+            if (kr) tt_handle_close_if(h, kr.get());
+            return ST_ACCESS_VIOLATION;
+        }
     }
     return reg_status(e);
 }

@@ -1,5 +1,6 @@
 /* security_objects.cpp: the security of files and directories, kernel objects and registry keys (split from security.cpp) */
 #include "security_internal.h"
+#include "custom_kinds.h"
 #include "console_session.h"
 #include "util/base64.h"
 #include "util/guest_copy.h"
@@ -356,11 +357,15 @@ static const GENERIC_MAPPING_ *kobj_mapping_type(int type, int custom_kind)
         case 0x50414354 /* PACT_KIND */:
         case 0x4B4D5453 /* TT_KMT_NT_KIND */: return &wcp;
         case 0x57464143 /* WF_OBJ_KIND */: return &wf;
-        case 0x4D505254 /* PART_OBJ_KIND */:
-        case 0x50534348 /* KIND_PROC_STATE_CHANGE */:
-        case 0x54534348 /* KIND_THR_STATE_CHANGE */:
-        case 0x43505550 /* KIND_CPU_PARTITION */:
-        case 0x494F5247 /* KIND_IORING */: return &part;
+        case TT_CK_PARTITION:
+        case TT_CK_PROC_STATE_CHANGE:
+        case TT_CK_THR_STATE_CHANGE:
+        case TT_CK_CPU_PARTITION:
+        case TT_CK_IORING:
+        case TT_CK_RESERVE:
+        case TT_CK_POWER_REQ:
+        case TT_CK_DCOMP_SURF:
+        case TT_CK_DCOMP_BC: return &part;
         case 0x45565052 /* EVENTPAIR_KIND */: return &evpair;
         case 0x50524F46 /* PROFILE_KIND */: return &prof;
         case 0x53455353 /* SESSION_KIND */: return &sess;
@@ -370,6 +375,7 @@ static const GENERIC_MAPPING_ *kobj_mapping_type(int type, int custom_kind)
         case tt_ktm::KIND_RM: return &rm;
         case tt_ktm::KIND_EN: return &en;
         case TT_CSB_KIND: case TT_CIB_KIND: case TT_CONDRV_IN_KIND: case TT_CONDRV_OUT_KIND: case TT_CONDRV_SRV_KIND:
+        case TT_CK_HTTP_QUEUE:
             return &file_mapping;
         default: break;
         }

@@ -1130,9 +1130,9 @@ extern "C" void __attribute__((noreturn)) tt_dispatch_signal(EXCEPTION_RECORD *r
 static void __attribute__((noinline, cold, noreturn)) raise_via_kued32_avx512(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *xs512, uint64_t rfbm)
 {
     tt_step_raise();
+    nosuspend_region region = region_save();
+    if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
     if (tt_dbg_on) {
-        nosuspend_region region = region_save();
-        if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
         alignas(64) uint8_t dbg_mem[offsetof(fault_frame, xs) + 1280] = {};
         fault_frame *dbg_ff = (fault_frame *)dbg_mem;
         dbg_ff->rec = *rec;
@@ -1149,7 +1149,6 @@ static void __attribute__((noinline, cold, noreturn)) raise_via_kued32_avx512(co
             region_restore(region, dbg_ff->ctx.Eip == ctx->Eip && dbg_ff->ctx.Esp == ctx->Esp);
             restore_context(&dbg_ff->ctx, &orig_fp);
         }
-        region_restore(region, true);
     }
     alignas(64) uint8_t ff_mem[offsetof(fault_frame, xs) + 1280] = {};
     fault_frame *ff = (fault_frame *)ff_mem;
@@ -1177,9 +1176,9 @@ static void __attribute__((noreturn)) raise_via_kued32(const EXCEPTION_RECORD *r
         raise_via_kued32_avx512(rec, ctx, live_xs, rfbm);
     }
     tt_step_raise();
+    nosuspend_region region = region_save();
+    if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
     if (tt_dbg_on) {
-        nosuspend_region region = region_save();
-        if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
         alignas(64) fault_frame dbg_ff = {};
         dbg_ff.rec = *rec;
         dbg_ff.ctx = *ctx;
@@ -1198,7 +1197,6 @@ static void __attribute__((noreturn)) raise_via_kued32(const EXCEPTION_RECORD *r
             region_restore(region, dbg_ff.ctx.Eip == ctx->Eip && dbg_ff.ctx.Esp == ctx->Esp);
             restore_context(&dbg_ff.ctx, &orig_fp, nullptr, dbg_ymmh);
         }
-        region_restore(region, true);
     }
     alignas(64) fault_frame ff = {};
     ff.rec = *rec;

@@ -911,7 +911,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
         if (existed && !(safe_oa && (safe_oa->Attributes & OBJ_OPENIF))) { if (mo) tt_handle_close_if(h, mo.get()); return finish(ST_OBJECT_NAME_COLLISION); }
         if (existed && !access) { if (mo) tt_handle_close_if(h, mo.get()); return finish(ST_ACCESS_DENIED); }
         if (!existed && mo) forget_known_sec(mo.get());
-        memcpy(out, &h, sizeof h);
+        if (!tt_poke_copy(out, &h, sizeof h)) { if (mo) tt_handle_close_if(h, mo.get()); return finish(ST_ACCESS_VIOLATION); }
         return finish(existed ? ST_OBJECT_NAME_EXISTS : ST_SUCCESS);
     }
     /* PAGE_EXECUTE: the loader's image sections only (bug, review 240 L1: kernel32 refused it, STATUS_INVALID_PARAMETER) */
@@ -952,7 +952,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     bool existed = tt_get_last_error() == ERROR_ALREADY_EXISTS;
     if (existed && !(safe_oa && (safe_oa->Attributes & OBJ_OPENIF))) { if (mo) tt_handle_close_if(h, mo.get()); return finish(ST_OBJECT_NAME_COLLISION); }
     if (existed && !access) { if (mo) tt_handle_close_if(h, mo.get()); return finish(ST_ACCESS_DENIED); }
-    memcpy(out, &h, sizeof h);
+    if (!tt_poke_copy(out, &h, sizeof h)) { if (mo) tt_handle_close_if(h, mo.get()); return finish(ST_ACCESS_VIOLATION); }
     return finish(existed ? ST_OBJECT_NAME_EXISTS : ST_SUCCESS);
 }
 static WINAPI NTSTATUS tt_NtCreateSectionEx(HANDLE *out, DWORD access, const OA *oa, const LARGE_INTEGER *max, ULONG prot, ULONG attrs,
@@ -1107,8 +1107,9 @@ static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, 
         h = tt_section_from_pe_fd(fd, granted, inherit);
         if (!h) return ST_NO_MEMORY;
     }
-    if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) remember_known_sec(mo.get(), dll, wow64);
-    memcpy(out, &h, sizeof h);
+    tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING);
+    if (mo) remember_known_sec(mo.get(), dll, wow64);
+    if (!tt_poke_copy(out, &h, sizeof h)) { if (mo) tt_handle_close_if(h, mo.get()); return ST_ACCESS_VIOLATION; }
     return ST_SUCCESS;
 }
 static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa, const void *ra)
@@ -1134,8 +1135,9 @@ static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa, const void
     HANDLE h = tt_open_section_nt(access, safe_oa && (safe_oa->Attributes & OBJ_INHERIT) != 0, (const WCHAR *)n.c_str());
     if (!h && tt_get_last_error() == ERROR_INVALID_HANDLE) return finish(ST_OBJECT_TYPE_MISMATCH);   /* another type's name (review 244 L3) */
     if (!h) return finish(from_error(tt_get_last_error()));
-    if (!access) { if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) tt_handle_close_if(h, mo.get()); return finish(ST_ACCESS_DENIED); }
-    memcpy(out, &h, sizeof h);
+    tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING);
+    if (!access) { if (mo) tt_handle_close_if(h, mo.get()); return finish(ST_ACCESS_DENIED); }
+    if (!tt_poke_copy(out, &h, sizeof h)) { if (mo) tt_handle_close_if(h, mo.get()); return finish(ST_ACCESS_VIOLATION); }
     return finish(ST_SUCCESS);
 }
 static WINAPI NTSTATUS tt_NtOpenSection(HANDLE *out, DWORD access, const OA *oa)
@@ -1161,8 +1163,10 @@ static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **
                   !zero_bits_limit(zero_bits, &hi) ? ST_INVALID_PARAMETER :
                   map_view(sec, process, &local_base, (uint64_t)off_val, &local_size, alloc_type, prot, hi, commit, __builtin_return_address(0));
     if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) {
-        memcpy(base, &local_base, sizeof local_base);
-        memcpy(size, &local_size, sizeof local_size);
+        if (!tt_poke_copy(base, &local_base, sizeof local_base) || !tt_poke_copy(size, &local_size, sizeof local_size)) {
+            (alloc_type & 0x4000u /* MEM_REPLACE_PLACEHOLDER */) ? (void)tt_vm_unmap_view_preserve(local_base) : (void)unmap_view(process, local_base);
+            st = ST_ACCESS_VIOLATION;
+        }
     }
     if (__builtin_expect(tt_debug, 0) && st < 0)
         TT_TRACE("NtMapViewOfSection(sec %p, base %p, off %#llx, size %#zx, alloc %#x, prot %#x) = %#x\n",
@@ -1229,26 +1233,33 @@ static NTSTATUS nt_map_view_of_section_ex_impl(HANDLE sec, HANDLE process, void 
             if (lo) return trace(ST_NOT_SUPPORTED);
             NTSTATUS st = map_view(sec, process, &local_base, off, &local_size, alloc_type, prot, hi);
             if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) {
-                memcpy(base, &local_base, sizeof local_base);
-                memcpy(size, &local_size, sizeof local_size);
+                if (!tt_poke_copy(base, &local_base, sizeof local_base) || !tt_poke_copy(size, &local_size, sizeof local_size)) {
+                    unmap_view(process, local_base);
+                    return trace(ST_ACCESS_VIOLATION);
+                }
             }
             return trace(st);
         }
         uint64_t msz = __atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
-        if (!local_size && msz > off && msz - off > (uint64_t)(SIZE_MAX - 0xFFFF)) return trace(ST_NO_MEMORY);
-        SIZE_T n = page_up(local_size ? local_size : (msz > off ? (SIZE_T)(msz - off) : 0));
+        if (local_size > SIZE_MAX - 0xFFFu) return trace(ST_NO_MEMORY);
+        if (!local_size && off >= msz) return trace(ST_INVALID_VIEW_SIZE);
+        if (!local_size && msz - off > (uint64_t)(SIZE_MAX - 0xFFFFu)) return trace(ST_NO_MEMORY);
+        SIZE_T n = page_up(local_size ? local_size : (SIZE_T)(msz - off));
         SIZE_T align = 0x10000;
+        const bool top_down = (alloc_type & 0x100000u /* MEM_TOP_DOWN */) != 0;
         for (int tries = 0;; tries++) {   /* another thread may take the gap first */
-            uintptr_t at = tt_vm_find(n, lo, hi, align, false);
-            if (!at || at == (uintptr_t)-1) { at = tries ? 0 : gap_hint(lo, hi, n, align); if (!at) at = find_gap(lo, hi, n, align); }
+            uintptr_t at = tt_vm_find(n, lo, hi, align, top_down);
+            if (!at || at == (uintptr_t)-1) { at = (tries || top_down) ? 0 : gap_hint(lo, hi, n, align); if (!at) at = find_gap(lo, hi, n, align, top_down); }
             if (!at) return trace(ST_NO_MEMORY);
             void *b = (void *)at; SIZE_T sz = local_size;
             NTSTATUS st = map_view(sec, process, &b, off, &sz, alloc_type, prot);
-            if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) gap_used(lo, hi, at + n);
+            if ((st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) && !top_down) gap_used(lo, hi, at + n);
             if (st != ST_CONFLICTING_ADDRESSES || tries == 8) {
                 if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) {
-                    memcpy(base, &b, sizeof b);
-                    memcpy(size, &sz, sizeof sz);
+                    if (!tt_poke_copy(base, &b, sizeof b) || !tt_poke_copy(size, &sz, sizeof sz)) {
+                        (alloc_type & 0x4000u /* MEM_REPLACE_PLACEHOLDER */) ? (void)tt_vm_unmap_view_preserve(b) : (void)unmap_view(process, b);
+                        return trace(ST_ACCESS_VIOLATION);
+                    }
                 }
                 return trace(st);
             }
@@ -1256,8 +1267,10 @@ static NTSTATUS nt_map_view_of_section_ex_impl(HANDLE sec, HANDLE process, void 
     }
     NTSTATUS st = map_view(sec, process, &local_base, (uint64_t)off_val, &local_size, alloc_type, prot);
     if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) {
-        memcpy(base, &local_base, sizeof local_base);
-        memcpy(size, &local_size, sizeof local_size);
+        if (!tt_poke_copy(base, &local_base, sizeof local_base) || !tt_poke_copy(size, &local_size, sizeof local_size)) {
+            (alloc_type & 0x4000u /* MEM_REPLACE_PLACEHOLDER */) ? (void)tt_vm_unmap_view_preserve(local_base) : (void)unmap_view(process, local_base);
+            return trace(ST_ACCESS_VIOLATION);
+        }
     }
     return trace(st);
 }
@@ -2715,6 +2728,7 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
         NTSTATUS out_st = ST_SUCCESS;
         tt_object *found_obj = nullptr;
         tt_object *unpin_obj = nullptr;
+        tt_object *pin_obj = nullptr;
         std::vector<tt_object *> dead;
         {
         tt::ScopedLock lk(g_part_lock);
@@ -2774,16 +2788,18 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
                     o->u.custom.last_close = part_last_close;
                     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
                     if (perm) tt_object_set_permanent(o, true);
-                    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before handle publication */
+                    __atomic_add_fetch(&o->refs, 2, __ATOMIC_ACQ_REL); /* registry ref + poke pin */
                     HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, granted);
                     if (!h) {
                         if (perm) tt_object_set_permanent(o, false);
+                        tt_object_release(o);
                         tt_object_release(o);
                         tt_object_release(o);
                         out_st = ST_NO_MEMORY;
                     } else {
                         v.push_back({ std::move(obj_name), o });
                         out_h = h;
+                        pin_obj = o;
                     }
                 }
             }
@@ -2792,12 +2808,22 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
         for (tt_object *d : dead) tt_object_release(d);
         if (unpin_obj) { tt_object_handle_unpin(unpin_obj); return out_st; }
         if (found_obj) {
+            __atomic_add_fetch(&found_obj->refs, 1, __ATOMIC_ACQ_REL);
             out_h = tt_handle_alloc_counted(found_obj, granted, inherit, true);
-            if (!out_h) { tt_object_release(found_obj); return ST_NO_MEMORY; }
+            if (!out_h) { tt_object_release(found_obj); tt_object_release(found_obj); return ST_NO_MEMORY; }
+            pin_obj = found_obj;
         }
-        if (out_st != ST_SUCCESS && out_st != ST_OBJECT_NAME_EXISTS) return out_st;
-        memcpy(out_handle, &out_h, sizeof out_h);
-        return out_st;
+        if (out_st != ST_SUCCESS && out_st != ST_OBJECT_NAME_EXISTS) {
+            if (pin_obj) tt_object_release(pin_obj);
+            return out_st;
+        }
+        bool poked = tt_poke_copy(out_handle, &out_h, sizeof out_h);
+        if (!poked) {
+            if (perm && !found_obj && pin_obj) tt_object_set_permanent(pin_obj, false);
+            if (pin_obj) tt_handle_close_if(out_h, pin_obj);
+        }
+        if (pin_obj) tt_object_release(pin_obj);
+        return poked ? out_st : ST_ACCESS_VIOLATION;
     }
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
@@ -2813,14 +2839,21 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
     o->u.custom.destroy = part_destroy;
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
     if (perm) tt_object_set_permanent(o, true);
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, granted);
     if (!h) {
         if (perm) tt_object_set_permanent(o, false);
         tt_object_release(o);
+        tt_object_release(o);
         return ST_NO_MEMORY;
     }
-    memcpy(out_handle, &h, sizeof h);
-    return ST_SUCCESS;
+    bool poked = tt_poke_copy(out_handle, &h, sizeof h);
+    if (!poked) {
+        if (perm) tt_object_set_permanent(o, false);
+        tt_handle_close_if(h, o);
+    }
+    tt_object_release(o);
+    return poked ? ST_SUCCESS : ST_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_NtOpenPartition(HANDLE *out_handle, DWORD desired_access, const OA *oa)
@@ -2852,11 +2885,13 @@ static WINAPI NTSTATUS tt_NtOpenPartition(HANDLE *out_handle, DWORD desired_acce
     if (key_ci == u"\\kernelobjects\\memorypartition0") {
         tt_object *sys_o = get_system_partition();
         if (!sys_o) return ST_NO_MEMORY;
-        __atomic_add_fetch(&sys_o->refs, 1, __ATOMIC_ACQ_REL);
+        __atomic_add_fetch(&sys_o->refs, 2, __ATOMIC_ACQ_REL);
         HANDLE h = tt_handle_alloc_flags_access(sys_o, inherit ? 1u : 0u, granted);
-        if (!h) { tt_object_release(sys_o); return ST_NO_MEMORY; }
-        memcpy(out_handle, &h, sizeof h);
-        return ST_SUCCESS;
+        if (!h) { tt_object_release(sys_o); tt_object_release(sys_o); return ST_NO_MEMORY; }
+        bool poked = tt_poke_copy(out_handle, &h, sizeof h);
+        if (!poked) tt_handle_close_if(h, sys_o);
+        tt_object_release(sys_o);
+        return poked ? ST_SUCCESS : ST_ACCESS_VIOLATION;
     }
 
     std::u16string key = part_norm_name(name, ci);
@@ -2905,10 +2940,13 @@ static WINAPI NTSTATUS tt_NtOpenPartition(HANDLE *out_handle, DWORD desired_acce
     for (tt_object *d : dead) tt_object_release(d);
     if (unpin_obj) { tt_object_handle_unpin(unpin_obj); return out_st; }
     if (!found_obj) return out_st;
+    __atomic_add_fetch(&found_obj->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE out_h = tt_handle_alloc_counted(found_obj, granted, inherit, true);
-    if (!out_h) { tt_object_release(found_obj); return ST_NO_MEMORY; }
-    memcpy(out_handle, &out_h, sizeof out_h);
-    return ST_SUCCESS;
+    if (!out_h) { tt_object_release(found_obj); tt_object_release(found_obj); return ST_NO_MEMORY; }
+    bool poked = tt_poke_copy(out_handle, &out_h, sizeof out_h);
+    if (!poked) tt_handle_close_if(out_h, found_obj);
+    tt_object_release(found_obj);
+    return poked ? ST_SUCCESS : ST_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_NtManagePartition(HANDLE target_h, HANDLE source_h, ULONG info_class,

@@ -3313,6 +3313,7 @@ static void ext_cache_nt_obj(std::unordered_map<ext_obj_key, ext_export_meta, ex
     DWORD acc = 0;
     tt_object *obj = tt_handle_get_ms(nt_h, TT_OBJ_CUSTOM, &acc);
     if (!obj) return;
+    if (obj->u.custom.kind != TT_KMT_NT_KIND) { tt_object_release(obj); return; }
     bool pinned = pin_unnamed && tt_object_handle_pin(obj);
     tt_object *drop_unpin = nullptr;
     tt_object *drop_ref = obj;

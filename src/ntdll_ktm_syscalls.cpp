@@ -413,10 +413,25 @@ NTSTATUS open_existing(tt_object *o, DWORD access, ULONG oa_attrs, HANDLE *out_h
 {
     DWORD rights = 0;
     if (DWORD e = tt_ktm_open_rights(o, access, &rights)) { counted ? tt_object_handle_unpin(o) : tt_object_release(o); return e == 1314 ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED; }
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc_counted(o, rights, (oa_attrs & OBJ_INHERIT_) != 0, counted);
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    memcpy(out_handle, &h, sizeof h);
-    return ST_OK;
+    if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
+    bool poked = tt_poke_copy(out_handle, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, o);
+    tt_object_release(o);
+    return poked ? ST_OK : ST_ACCESS_VIOLATION;
+}
+
+void (*expected_destroy(int want_kind))(void *)
+{
+    switch (want_kind) {
+    case tt_ktm::KIND_TX:    return tt_ktm::tx_destroy;
+    case tt_ktm::KIND_TM:    return tt_ktm::tm_destroy;
+    case tt_ktm::KIND_RM:    return tt_ktm::rm_destroy;
+    case tt_ktm::KIND_EN:    return tt_ktm::enlist_destroy;
+    case tt_ktm::KIND_REGTX: return tt_ktm::regtx_destroy;
+    default:                 return nullptr;
+    }
 }
 
 /* Publish a named/unnamed object handle with the access asked for, its descriptor (sd; empty: the default one) and OBJ_INHERIT.
@@ -440,7 +455,7 @@ NTSTATUS publish_object_reg(tt_object *o, int want_kind, const std::u16string &c
         if (!o->name) { tt_object_release(o); return ST_NO_MEMORY; }
         if (tt_object *ex = tt_named_insert(o)) {
             tt_object_release(o);
-            if (ex->type != TT_OBJ_CUSTOM || ex->u.custom.kind != want_kind) {
+            if (ex->type != TT_OBJ_CUSTOM || ex->u.custom.kind != want_kind || ex->u.custom.destroy != expected_destroy(want_kind)) {
                 tt_object_handle_unpin(ex);
                 return ST_OBJECT_TYPE_MISMATCH;
             }
@@ -460,10 +475,13 @@ NTSTATUS publish_object_reg(tt_object *o, int want_kind, const std::u16string &c
     }
     DWORD granted = 0;
     tt_ktm_map_rights(o, access, &granted);
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc_counted(o, granted, (oa_attrs & OBJ_INHERIT_) != 0, true);
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    memcpy(out_handle, &h, sizeof h);
-    return ST_OK;
+    if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
+    bool poked = tt_poke_copy(out_handle, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, o);
+    tt_object_release(o);
+    return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
 NTSTATUS publish_object(tt_object *o, int want_kind, const std::u16string &canon_name,
                         ULONG oa_attrs, DWORD access, const std::vector<BYTE> &sd, HANDLE *out_handle)
@@ -484,7 +502,7 @@ tt_object *lookup_named_object(const std::u16string &canon_name, int want_kind, 
     tt_object *o = tt_named_open(cn ? cn : u8.c_str());
     free(cn);
     if (!o) { *err_out = ST_OBJECT_NAME_NOT_FOUND; return nullptr; }
-    if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != want_kind) {
+    if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != want_kind || o->u.custom.destroy != expected_destroy(want_kind)) {
         tt_object_handle_unpin(o);
         *err_out = ST_OBJECT_TYPE_MISMATCH;
         return nullptr;

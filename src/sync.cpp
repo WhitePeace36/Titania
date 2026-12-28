@@ -10,6 +10,8 @@
  */
 #include "stack_room.h"
 #include "titania.h"
+#include "custom_kinds.h"
+static_assert(tt_custom_kind_unique_check(TT_CK_TOOLHELP), "TT_OBJ_CUSTOM kind tags must be unique");
 #include "frame_trace.h"
 #include "nt_io.h"
 #include "console_session.h"
@@ -1231,10 +1233,14 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
             extern DWORD tt_pact_rights(DWORD access); /* ntdll_obj.cpp */
             return dup_checked(tt_pact_rights, 0x001F0003u);
         }
+        if (o->u.custom.kind == TT_CK_RESERVE || o->u.custom.kind == TT_CK_POWER_REQ ||
+            o->u.custom.kind == TT_CK_DCOMP_SURF || o->u.custom.kind == TT_CK_DCOMP_BC) {
+            return dup_checked([](DWORD a) { return map_sync_access(a, 0x00020001u, 0x00020002u, 0x00020000u, 0x001F0003u); }, 0x001F0003u);
+        }
         if (o->u.custom.kind == TT_CSB_KIND || o->u.custom.kind == TT_CIB_KIND ||
             o->u.custom.kind == TT_CONDRV_IN_KIND || o->u.custom.kind == TT_CONDRV_OUT_KIND ||
             o->u.custom.kind == TT_CONDRV_SRV_KIND ||
-            o->u.custom.kind == 0x48545450 /* TT_HTTP_QUEUE_KIND */) {
+            o->u.custom.kind == TT_CK_HTTP_QUEUE) {
             return dup_checked(tt_file_access, 0x001F01FFu);
         }
         if (opts & 2) *want = granted;
@@ -1944,7 +1950,9 @@ tt_object *tt_named_publish(tt_object *o)
     if (!o->name) { o->handles = 1; return o; }   /* (no memory for the name: nobody finds it) */
     tt_object *ex = tt_named_insert(o);
     if (!ex) return o;
-    const bool same = ex->type == o->type;
+    const bool same = ex->type == o->type &&
+        (o->type != TT_OBJ_CUSTOM || ex->u.custom.kind == o->u.custom.kind) &&
+        (o->type != TT_OBJ_TIMER || ex->u.timer.is_ir_timer == o->u.timer.is_ir_timer);
     tt_object_release(o);
     if (!same) { tt_object_handle_unpin(ex); return NULL; }
     return ex;
@@ -3325,18 +3333,16 @@ static TT_AI bool obj_waitable(const tt_object *o)
     if (__builtin_expect(t < 32 && ((mask >> t) & 1u), 1)) return true;
     if (t == TT_OBJ_CUSTOM) {
         switch (o->u.custom.kind) {
-        case 'J':           /* Job */
-        case 'D':           /* DebugObject */
-        case 0x4E544442:    /* DBG_OBJ_KIND (DebugObject) */
-        case 0x4E544B45:    /* KEYED_KIND (KeyedEvent: Windows ObpDefaultObject, waitable with SYNCHRONIZE) */
-        case 0x43534231:    /* CSB_KIND (Console screen buffer) */
-        case 0x43494231:    /* CIB_KIND (Console input buffer without a terminal) */
-        case 0x43444931:    /* TT_CONDRV_IN_KIND (\Device\ConDrv\Input) */
-        case 0x43444F31:    /* TT_CONDRV_OUT_KIND (\Device\ConDrv\Output) */
-        case 0x4D534C54:    /* KIND_MAILSLOT (Mailslot) */
-        case 0x48545450:    /* TT_HTTP_QUEUE_KIND (HTTP request queue) */
-        case 0x4C504357:    /* KIND_PORT_WAITABLE (Waitable LPC port) */
-        case TT_WCP_KIND:   /* WaitCompletionPacket */
+        case TT_CK_JOB:           /* Job */
+        case TT_CK_DBG_OBJ:       /* DBG_OBJ_KIND (DebugObject) */
+        case TT_CK_KEYED_EVENT:   /* KEYED_KIND (KeyedEvent: Windows ObpDefaultObject, waitable with SYNCHRONIZE) */
+        case TT_CK_CSB:           /* CSB_KIND (Console screen buffer) */
+        case TT_CK_CIB:           /* CIB_KIND (Console input buffer without a terminal) */
+        case TT_CK_CONDRV_IN:     /* TT_CONDRV_IN_KIND (\Device\ConDrv\Input) */
+        case TT_CK_CONDRV_OUT:    /* TT_CONDRV_OUT_KIND (\Device\ConDrv\Output) */
+        case TT_CK_HTTP_QUEUE:    /* TT_HTTP_QUEUE_KIND (HTTP request queue) */
+        case TT_CK_PORT_WAITABLE: /* KIND_PORT_WAITABLE (Waitable LPC port) */
+        case TT_CK_WCP:           /* WaitCompletionPacket */
             return true;
         default:
             return false;
@@ -3348,7 +3354,7 @@ static TT_AI bool obj_waitable(const tt_object *o)
  * with (q1440.nowait.directory_object, .symbolic_link_object). Inline and marked unlikely: else the waits that succeed take one more instruction */
 static TT_AI NTSTATUS wait_refused(const tt_object *o)
 {
-    if (__builtin_expect(o->type == TT_OBJ_CUSTOM && (o->u.custom.kind == 0x4E544449 /* DIR_KIND */ || o->u.custom.kind == 0x4E54534C /* SYMLINK_KIND */), 0)) return (NTSTATUS)0xC0000022;
+    if (__builtin_expect(o->type == TT_OBJ_CUSTOM && (o->u.custom.kind == TT_CK_DIR || o->u.custom.kind == TT_CK_PNS || o->u.custom.kind == TT_CK_SYMLINK), 0)) return (NTSTATUS)0xC0000022;
     return o->type == TT_OBJ_FIND ? (NTSTATUS)0xC0000008 : (NTSTATUS)0xC0000024;
 }
 static TT_AI bool wait_access_ok(HANDLE h) { return handle_has_right(h, 0x100000u /* SYNCHRONIZE */); }
@@ -5770,6 +5776,8 @@ void tt_wcp_set_last_close_cb(tt_object *o, bool (*cb)(tt_object *))
 NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *target_obj,
                           ULONG_PTR key, void *apc, NTSTATUS status, ULONG_PTR info, bool *already_signaled)
 {
+    if (!wcp_obj) return (NTSTATUS)0xC0000008;
+    if (wcp_obj->type != TT_OBJ_CUSTOM || wcp_obj->u.custom.kind != TT_WCP_KIND) return (NTSTATUS)0xC0000024;
     tt_wcp *w = (tt_wcp *)wcp_obj->u.custom.data;
     if (!w) return (NTSTATUS)0xC0000008;
     if (target_obj && __builtin_expect(__atomic_load_n(&target_obj->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0))
@@ -5875,6 +5883,8 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
 }
 NTSTATUS tt_wcp_cancel(tt_object *wcp_obj, bool remove_signaled)
 {
+    if (!wcp_obj) return (NTSTATUS)0xC0000008;
+    if (wcp_obj->type != TT_OBJ_CUSTOM || wcp_obj->u.custom.kind != TT_WCP_KIND) return (NTSTATUS)0xC0000024;
     tt_wcp *w = (tt_wcp *)wcp_obj->u.custom.data;
     if (!w) return (NTSTATUS)0xC0000008;
     return wcp_cancel_impl(w, remove_signaled, false);

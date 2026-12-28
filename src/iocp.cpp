@@ -2441,7 +2441,11 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     }
     /* (already pending: tt_pipe_shared, in a no-suspend region; the program may have given the memory back meanwhile. Bug: an
      * access violation in CreateProcess, or the end of the process) */
-    if (!already_pending) __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+    if (!already_pending && !tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
+        if (probe.pipe_rd_pend) tt_pipe_read_pend_end(o, probe.n, probe.pipe_rd_gen);
+        set_err(ERROR_NOACCESS);
+        return 0;
+    }
     if (o->u.file.pipe) tt_pipe_transfer_pends(o);
     bool evless = !is_pipe && !tt_is_nt_req(ov) && !ov_has_event(ov) &&
                   !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */);
@@ -3961,10 +3965,13 @@ static WINAPI LONG tt_NtAllocateReserveObject(HANDLE *out, const void *oa, ULONG
     o->u.custom.data = new (std::nothrow) reserve_obj{ type };
     if (!o->u.custom.data) { tt_object_release(o); return (LONG)0xC0000017; }
     o->u.custom.destroy = reserve_destroy;
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc_flags_access(o, (oa && (oa_copy.Attributes & 2)) ? 1u : 0u, 0x001F0003u);
-    if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
-    if (!tt_poke_copy(out, &h, sizeof h)) { tt_handle_close_if(h, o); return (LONG)0xC0000005; }
-    return 0;
+    if (!h) { tt_object_release(o); tt_object_release(o); return (LONG)0xC0000017; }
+    bool poked = tt_poke_copy(out, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, o);
+    tt_object_release(o);
+    return poked ? 0 : (LONG)0xC0000005;
 }
 
 static LONG iocp_ref(HANDLE h, DWORD need_right, tt::Ref &o)

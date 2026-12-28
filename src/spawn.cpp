@@ -2704,7 +2704,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         tt::Ref o = tt::handle(tt_handle_untag(h), 0);
         if (!o) return false;
         if (o->type == TT_OBJ_CUSTOM &&
-            (o->u.custom.kind == 'C' || o->u.custom.kind == TT_CSB_KIND || o->u.custom.kind == TT_CIB_KIND ||
+            (o->u.custom.kind == TT_CSB_KIND || o->u.custom.kind == TT_CIB_KIND ||
              o->u.custom.kind == TT_CONDRV_IN_KIND || o->u.custom.kind == TT_CONDRV_OUT_KIND))
             return true;
         return o->type == TT_OBJ_FILE && !o->u.file.path && !o->u.file.pipe && o->u.file.fd >= 0 && o->u.file.fd <= 2;
@@ -6266,12 +6266,14 @@ DWORD tt_job_rights(DWORD access) { return map_job_access(access); }
 /* security_objects.cpp: a named job's descriptor is in the file its processes share. false: no such file */
 bool tt_job_get_sd(const tt_object *o, std::vector<BYTE> *out)
 {
+    if (!o || o->type != TT_OBJ_CUSTOM || o->u.custom.kind != 'J' || !o->u.custom.data) return false;
     int fd = ((const job *)o->u.custom.data)->shm_fd;
     if (fd >= 0) tt_sd_tail_get(fd, TT_SD_TAIL_OFF, out);
     return fd >= 0;
 }
 bool tt_job_set_sd(tt_object *o, const std::vector<BYTE> &sd)
 {
+    if (!o || o->type != TT_OBJ_CUSTOM || o->u.custom.kind != 'J' || !o->u.custom.data) return false;
     int fd = ((const job *)o->u.custom.data)->shm_fd;
     return fd < 0 || tt_sd_tail_put(fd, TT_SD_TAIL_OFF, sd);
 }

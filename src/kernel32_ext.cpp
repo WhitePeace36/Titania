@@ -9,6 +9,7 @@
  * Formatting uses the en-US conventions the rest of Titania reports (GetUserDefaultLCID).
  */
 #include "titania.h"
+#include "custom_kinds.h"
 #include "util/rwlock.h"
 #include "console_session.h"
 #include "util/filetime.h"
@@ -2742,7 +2743,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { snapshot_destroy(s); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (HANDLE)(LONG_PTR)-1; }
-    o->u.custom.data = s; o->u.custom.destroy = snapshot_destroy; o->u.custom.kind = 'T';
+    o->u.custom.data = s; o->u.custom.destroy = snapshot_destroy; o->u.custom.kind = TT_CK_TOOLHELP;
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (HANDLE)(LONG_PTR)-1; }   /* handle table full */
     return h;
@@ -2750,7 +2751,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
 static snapshot *snap(HANDLE h, tt::Ref &ref)
 {
     ref = tt::handle(h, TT_OBJ_CUSTOM);
-    return ref && ref->u.custom.kind == 'T' ? (snapshot *)ref->u.custom.data : NULL;
+    return ref && ref->u.custom.kind == TT_CK_TOOLHELP && ref->u.custom.destroy == snapshot_destroy ? (snapshot *)ref->u.custom.data : NULL;
 }
 static WINAPI BOOL tt_Process32NextW(HANDLE h, PROCESSENTRY32W_ *pe)
 {
@@ -3784,8 +3785,8 @@ static WINAPI BOOL tt_K32EmptyWorkingSet(HANDLE p)
 bool tt_ws_watch_enabled = false;
 static pthread_mutex_t g_ws_watch_lk = PTHREAD_MUTEX_INITIALIZER;
 struct WsWatchEntry_ { void *pc, *va; ULONG_PTR tid; };
-static WsWatchEntry_ g_ws_watch_ring[4096];
-static size_t g_ws_watch_count = 0;
+static std::vector<WsWatchEntry_> g_ws_watch_buf;
+static size_t g_ws_watch_head = 0;
 
 void tt_ws_watch_record_range(void *pc, void *base, size_t pages)
 {
@@ -3793,8 +3794,11 @@ void tt_ws_watch_record_range(void *pc, void *base, size_t pages)
     ULONG_PTR tid = tt_thread_has_teb() ? (ULONG_PTR)tt_win_id(tt_thread_id(tt_current())) : 0;
     uintptr_t a = (uintptr_t)base;
     tt::ScopedLock l(g_ws_watch_lk);
-    for (size_t i = 0; i < pages && g_ws_watch_count < 4096; i++) {
-        g_ws_watch_ring[g_ws_watch_count++] = WsWatchEntry_{ pc, (void *)(a + (i << 12)), tid };
+    if (g_ws_watch_head == g_ws_watch_buf.size()) { g_ws_watch_buf.clear(); g_ws_watch_head = 0; }
+    size_t want = 0;
+    if (__builtin_add_overflow(g_ws_watch_buf.size(), pages, &want) || !tt::try_vec_grow(g_ws_watch_buf, want)) return;
+    for (size_t i = 0; i < pages; i++) {
+        g_ws_watch_buf.push_back(WsWatchEntry_{ pc, (void *)(a + (i << 12)), tid });
     }
 }
 
@@ -4010,13 +4014,22 @@ static WINAPI BOOL tt_K32GetWsChanges(HANDLE p, PSAPI_WS_WATCH_INFORMATION_ *inf
     std::vector<WsWatchEntry_> drained;
     {
         tt::ScopedLock l(g_ws_watch_lk);
-        if (g_ws_watch_count) {
+        size_t avail = g_ws_watch_buf.size() - g_ws_watch_head;
+        if (avail) {
             size_t cap = cb / sizeof *info;
-            size_t take = std::min<size_t>(g_ws_watch_count, cap > 1 ? cap - 1 : 0);
+            size_t take = std::min<size_t>(avail, cap > 1 ? cap - 1 : 0);
             if (!take) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
-            drained.assign(g_ws_watch_ring, g_ws_watch_ring + take);
-            memmove(g_ws_watch_ring, g_ws_watch_ring + take, (g_ws_watch_count - take) * sizeof(WsWatchEntry_));
-            g_ws_watch_count -= take;
+            if (!tt::try_vec_grow(drained, take)) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+            drained.assign(g_ws_watch_buf.begin() + (ptrdiff_t)g_ws_watch_head,
+                           g_ws_watch_buf.begin() + (ptrdiff_t)(g_ws_watch_head + take));
+            g_ws_watch_head += take;
+            if (g_ws_watch_head == g_ws_watch_buf.size()) {
+                g_ws_watch_buf.clear();
+                g_ws_watch_head = 0;
+            } else if (g_ws_watch_head >= 1024 && g_ws_watch_head * 2 >= g_ws_watch_buf.size()) {
+                g_ws_watch_buf.erase(g_ws_watch_buf.begin(), g_ws_watch_buf.begin() + (ptrdiff_t)g_ws_watch_head);
+                g_ws_watch_head = 0;
+            }
         }
     }
     if (drained.empty()) return set_error_ret(ERROR_NO_MORE_ITEMS, FALSE);
@@ -4053,15 +4066,25 @@ static WINAPI BOOL tt_K32GetWsChangesEx(HANDLE p, PSAPI_WS_WATCH_INFORMATION_EX_
     DWORD need_cb = 0;
     {
         tt::ScopedLock l(g_ws_watch_lk);
-        if (g_ws_watch_count) {
+        size_t avail = g_ws_watch_buf.size() - g_ws_watch_head;
+        if (avail) {
             size_t cap = buf_sz / sizeof *info;
-            size_t take = std::min<size_t>(g_ws_watch_count, cap > 1 ? cap - 1 : 0);
+            size_t take = std::min<size_t>(avail, cap > 1 ? cap - 1 : 0);
             if (!take) {
-                need_cb = (DWORD)((g_ws_watch_count + 1) * sizeof *info);
+                size_t nb = 0;
+                need_cb = (!tt::checked_mul(avail + 1u, sizeof *info, &nb) || nb > UINT32_MAX) ? UINT32_MAX : (DWORD)nb;
             } else {
-                drained.assign(g_ws_watch_ring, g_ws_watch_ring + take);
-                memmove(g_ws_watch_ring, g_ws_watch_ring + take, (g_ws_watch_count - take) * sizeof(WsWatchEntry_));
-                g_ws_watch_count -= take;
+                if (!tt::try_vec_grow(drained, take)) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+                drained.assign(g_ws_watch_buf.begin() + (ptrdiff_t)g_ws_watch_head,
+                               g_ws_watch_buf.begin() + (ptrdiff_t)(g_ws_watch_head + take));
+                g_ws_watch_head += take;
+                if (g_ws_watch_head == g_ws_watch_buf.size()) {
+                    g_ws_watch_buf.clear();
+                    g_ws_watch_head = 0;
+                } else if (g_ws_watch_head >= 1024 && g_ws_watch_head * 2 >= g_ws_watch_buf.size()) {
+                    g_ws_watch_buf.erase(g_ws_watch_buf.begin(), g_ws_watch_buf.begin() + (ptrdiff_t)g_ws_watch_head);
+                    g_ws_watch_head = 0;
+                }
             }
         }
     }

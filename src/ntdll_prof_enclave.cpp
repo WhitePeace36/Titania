@@ -9,6 +9,7 @@
  *   (+ paired Zw* exports).
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include <algorithm>
 #include <cstring>
@@ -166,10 +167,13 @@ NTSTATUS create_profile_common(HANDLE *out, HANDLE proc, void *base, SIZE_T size
     o->u.custom.kind = PROFILE_KIND;
     o->u.custom.data = p;
     o->u.custom.destroy = profile_destroy;
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc_access(o, PROFILE_ALL_ACCESS_);
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    memcpy(out, &h, sizeof h);
-    return ST_OK;
+    if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
+    bool poked = tt_poke_copy(out, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, o);
+    tt_object_release(o);
+    return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
 
 } // namespace

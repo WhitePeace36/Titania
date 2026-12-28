@@ -3204,7 +3204,7 @@ static SwapChain *node_swapchain_locked(const Node &n)
     if (n.content_sc) return static_cast<SwapChain *>(static_cast<IDXGISwapChain4_ *>(n.content));
     if (n.content_sh) {
         SurfaceHandleContent *hc = static_cast<SurfaceHandleContent *>(n.content);
-        if (hc->obj && hc->obj->u.custom.kind == DCOMP_SURFACE_HANDLE_KIND && hc->obj->u.custom.data)
+        if (hc->obj && hc->obj->type == TT_OBJ_CUSTOM && hc->obj->u.custom.kind == DCOMP_SURFACE_HANDLE_KIND && hc->obj->u.custom.data)
             return static_cast<DcompSurfaceHandleState *>(hc->obj->u.custom.data)->sc;
     }
     return NULL;

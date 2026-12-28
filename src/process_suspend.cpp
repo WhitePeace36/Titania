@@ -2543,6 +2543,35 @@ bool tt_cond_wait_look(pthread_cond_t *c, pthread_mutex_t *m, int64_t deadline_n
     }
     return true;
 }
+void tt_futex_wait_look(uint32_t *word, uint32_t expected)
+{
+    const bool armed = tl_look_armed;
+    uint32_t epoch = armed ? tl_look_epoch : __atomic_load_n(&look_epoch, __ATOMIC_ACQUIRE);
+    tl_look_armed = false;
+    if (armed && __atomic_load_n(&look_epoch, __ATOMIC_ACQUIRE) != epoch) return;
+    if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != expected) return;
+    tt_nosuspend_enter();
+    __atomic_add_fetch(&tt_look_waiters, 1u, __ATOMIC_SEQ_CST);
+    tt_look_in_wait = true;
+    tt_nosuspend_leave();
+    struct { uint64_t val, uaddr; uint32_t flags, reserved; } fv[2] = {
+        { expected, (uintptr_t)word, 2 /* FUTEX_32 */ | FUTEX_PRIVATE_FLAG, 0 },
+        { epoch, (uintptr_t)&look_epoch, 2 /* FUTEX_32 */ | FUTEX_PRIVATE_FLAG, 0 },
+    };
+    long r;
+    int e = 0;
+    { tt_known_wait known; r = syscall(SYS_futex_waitv, fv, 2u, 0u, NULL, CLOCK_MONOTONIC); if (r < 0) e = errno; }
+    tt_nosuspend_enter();
+    tt_look_in_wait = false;
+    __atomic_sub_fetch(&tt_look_waiters, 1u, __ATOMIC_SEQ_CST);
+    tt_nosuspend_leave();
+    if (r < 0 && e != EAGAIN && e != EINTR &&
+        __atomic_load_n(word, __ATOMIC_ACQUIRE) == expected &&
+        __atomic_load_n(&look_epoch, __ATOMIC_ACQUIRE) == epoch) {
+        struct timespec ts = { 0, 50000000L };
+        syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, expected, &ts, NULL, 0);
+    }
+}
 /* recursive mutexes that are regions all the same: the loader lock (its calls into the program are tt::AppCall),
  * the function-table lock of the unwinder (a suspender walks its target's stack), the registry, the console */
 static const pthread_mutex_t *named_regions[32] = { &tt_loader_lock };

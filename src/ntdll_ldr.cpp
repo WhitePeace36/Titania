@@ -295,9 +295,18 @@ static WINAPI NTSTATUS tt_LdrGetDllDirectory(UNICODE_STRING *dir)
     if (!tt_probe_read_val(dir, &d, &pst)) return pst;
     API(gd, "kernel32", GetDllDirectoryW, DWORD (WINAPI *GetDllDirectoryW_t)(DWORD, WCHAR *));
     KeepLastError keep;
-    WCHAR buf[1024];
-    DWORD n = gd(1024, buf);
-    if (n >= 1024) n = 0;
+    std::vector<WCHAR> buf;
+    DWORD cap = gd(0, NULL);
+    DWORD n = 0;
+    for (;;) {
+        if (!cap) { n = 0; break; }
+        if (!tt::try_vec_grow(buf, cap)) return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
+        buf.resize(cap);
+        n = gd(cap, buf.data());
+        if (n < cap) break;
+        cap = n;
+    }
+    if (n >= 0x7FFFu) return (NTSTATUS)0xC0000106u /* STATUS_NAME_TOO_LONG */;
     USHORT need = (USHORT)((n + 1) * 2);
     if (d.MaximumLength < need) {
         dir->Length = need;
@@ -309,7 +318,7 @@ static WINAPI NTSTATUS tt_LdrGetDllDirectory(UNICODE_STRING *dir)
     }
     if (!d.Buffer || !tt_probe_write_range(d.Buffer, need, &pst))
         return d.Buffer ? pst : ST_ACCESS_VIOLATION;
-    memcpy(d.Buffer, buf, n * 2);
+    if (n) memcpy(d.Buffer, buf.data(), n * 2);
     d.Buffer[n] = 0;
     dir->Length = (USHORT)(n * 2);
     return ST_SUCCESS;

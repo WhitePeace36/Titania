@@ -3322,9 +3322,9 @@ extern "C" void tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispat
 static void __attribute__((noinline, cold, noreturn)) raise_via_kued_avx512(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *xs512, uint64_t rfbm)
 {
     tt_step_raise();
+    nosuspend_region region = region_save();
+    if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
     if (tt_dbg_on) {
-        nosuspend_region region = region_save();
-        if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
         alignas(64) uint8_t dbg_mem[offsetof(fault_frame, xs) + 2176] = {};
         fault_frame *dbg_ff = (fault_frame *)dbg_mem;
         dbg_ff->ctx = *ctx;
@@ -3339,7 +3339,6 @@ static void __attribute__((noinline, cold, noreturn)) raise_via_kued_avx512(cons
             region_restore(region, dbg_ff->ctx.Rip == ctx->Rip && dbg_ff->ctx.Rsp == ctx->Rsp);
             rtl_restore_avx512(&dbg_ff->ctx, NULL, nullptr);
         }
-        region_restore(region, true);
     }
     alignas(64) uint8_t ff_mem[offsetof(fault_frame, xs) + 2176] = {};
     fault_frame *ff = (fault_frame *)ff_mem;
@@ -3364,10 +3363,8 @@ static void __attribute__((noinline, cold, noreturn)) raise_via_kued_avx512_save
     uint64_t rfbm = tt_xstate_save_live_avx512(live_xs);
     raise_via_kued_avx512(rec, ctx, live_xs, rfbm);
 }
-static void __attribute__((noinline, cold)) raise_via_kued_dbg(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh)
+static void __attribute__((noinline, cold)) raise_via_kued_dbg(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh, const nosuspend_region &region)
 {
-    nosuspend_region region = region_save();
-    if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
     alignas(64) fault_frame dbg_ff = {};
     dbg_ff.ctx = *ctx;
     dbg_ff.ctx.ContextFlags &= ~(DWORD)0x40u;
@@ -3384,15 +3381,16 @@ static void __attribute__((noinline, cold)) raise_via_kued_dbg(const EXCEPTION_R
         region_restore(region, dbg_ff.ctx.Rip == ctx->Rip && dbg_ff.ctx.Rsp == ctx->Rsp);
         restore_context(&dbg_ff.ctx, NULL, false, dbg_ymmh);
     }
-    region_restore(region, true);
 }
 static void __attribute__((noreturn)) raise_via_kued(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh)
 {
     if (__builtin_expect(tt_xstate_flags() & TT_XS_AVX512, 0))
         raise_via_kued_avx512_save(rec, ctx);
     tt_step_raise();
+    nosuspend_region region = region_save();
+    if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
     if (__builtin_expect(tt_dbg_on, 0))
-        raise_via_kued_dbg(rec, ctx, ymmh);
+        raise_via_kued_dbg(rec, ctx, ymmh, region);
     alignas(64) fault_frame ff = {};
     ff.ctx = *ctx;
     ff.ctx.ContextFlags &= ~(DWORD)0x40u;

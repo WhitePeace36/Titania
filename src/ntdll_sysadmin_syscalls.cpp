@@ -1527,10 +1527,13 @@ static WINAPI NTSTATUS tt_NtCreateProcessStateChange(HANDLE *out, DWORD access, 
     o->u.custom.data = sc;
     o->u.custom.destroy = state_change_destroy;
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, map_rw_access(access) | (access & 0x01000000u));
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    memcpy(out, &h, sizeof h);
-    return ST_OK;
+    if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
+    bool poked = tt_poke_copy(out, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, o);
+    tt_object_release(o);
+    return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_NtChangeProcessState(HANDLE state_h, HANDLE proc, ULONG change_type,
@@ -1576,10 +1579,13 @@ static WINAPI NTSTATUS tt_NtCreateThreadStateChange(HANDLE *out, DWORD access, c
     o->u.custom.data = sc;
     o->u.custom.destroy = state_change_destroy;
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, map_rw_access(access) | (access & 0x01000000u));
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    memcpy(out, &h, sizeof h);
-    return ST_OK;
+    if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
+    bool poked = tt_poke_copy(out, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, o);
+    tt_object_release(o);
+    return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_NtChangeThreadState(HANDLE state_h, HANDLE thr, ULONG change_type,
@@ -1658,16 +1664,20 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
         g_cpu_parts.reserve(ncap);
     }
     cp->id = g_cpu_part_next_id++;
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, map_rw_access(access) | (access & 0x01000000u));
     if (!h) {
         pthread_mutex_unlock(&g_cpu_part_mu);
+        tt_object_release(o);
         tt_object_release(o);
         return ST_NO_MEMORY;
     }
     if (!name.empty()) g_cpu_parts.push_back(cp);
     pthread_mutex_unlock(&g_cpu_part_mu);
-    memcpy(out, &h, sizeof h);
-    return ST_OK;
+    bool poked = tt_poke_copy(out, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, o);
+    tt_object_release(o);
+    return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const void *oa)
@@ -1706,10 +1716,13 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
     found.p = nullptr;
     if (!((CpuPartitionObj *)o->u.custom.data)->sd.empty())
         tt_object_sd_set_raw(o, ((CpuPartitionObj *)o->u.custom.data)->sd.data(), ((CpuPartitionObj *)o->u.custom.data)->sd.size());
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, mapped);
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    memcpy(out, &h, sizeof h);
-    return ST_OK;
+    if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
+    bool poked = tt_poke_copy(out, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, o);
+    tt_object_release(o);
+    return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_NtQueryInformationCpuPartition(HANDLE h, ULONG cls, void *buf,
@@ -1804,10 +1817,13 @@ static WINAPI NTSTATUS tt_NtCreateIoRing(HANDLE *out, ULONG create_params_len, c
     o->u.custom.kind = KIND_IORING;
     o->u.custom.data = io;
     o->u.custom.destroy = ioring_destroy;
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc_access(o, 0x001F0003u);
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    memcpy(out, &h, sizeof h);
-    return ST_OK;
+    if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
+    bool poked = tt_poke_copy(out, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, o);
+    tt_object_release(o);
+    return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_NtSetInformationIoRing(HANDLE h, ULONG cls, ULONG len, void *info)

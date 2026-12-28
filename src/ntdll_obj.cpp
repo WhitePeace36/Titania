@@ -17,6 +17,8 @@
  *   alerts       NtAlertThreadByThreadId/NtWaitForAlertByThreadId
  */
 #include "titania.h"
+#include "custom_kinds.h"
+#include "util/guest_copy.h"
 #include "frame_trace.h"
 #include "util/muldiv64.h"
 #include "util/count_lock.h"
@@ -375,22 +377,27 @@ NTSTATUS created(HANDLE h, const OA *oa, HANDLE *out, ACCESS_MASK access = 1)
         }
     }
     if (tt_get_last_error() == ERROR_ALREADY_EXISTS) {
-        if (!(oa && (oa->Attributes & OBJ_OPENIF))) { if (tt::Ref r = tt::handle(h, 0)) tt_handle_close_if(h, r.get()); return ST_OBJECT_NAME_COLLISION; }
-        if (!access) { if (tt::Ref r = tt::handle(h, 0)) tt_handle_close_if(h, r.get()); return ST_ACCESS_DENIED; }
-        memcpy(out, &h, sizeof h);
+        tt::Ref r = tt::handle(h, 0);
+        if (!(oa && (oa->Attributes & OBJ_OPENIF))) { if (r) tt_handle_close_if(h, r.get()); return ST_OBJECT_NAME_COLLISION; }
+        if (!access) { if (r) tt_handle_close_if(h, r.get()); return ST_ACCESS_DENIED; }
+        if (!tt_poke_copy(out, &h, sizeof h)) { if (r) tt_handle_close_if(h, r.get()); return ST_ACCESS_VIOLATION; }
         return ST_OBJECT_NAME_EXISTS;
     }
-    if (oa && (oa->Attributes & 0x10 /* OBJ_PERMANENT */)) {
-        if (tt::Ref r = tt::handle(h, 0)) tt_object_set_permanent(r.get(), true);
+    tt::Ref r = tt::handle(h, 0);
+    if (!tt_poke_copy(out, &h, sizeof h)) {
+        if (r) tt_handle_close_if(h, r.get());
+        return ST_ACCESS_VIOLATION;
     }
-    memcpy(out, &h, sizeof h);
+    if (oa && (oa->Attributes & 0x10 /* OBJ_PERMANENT */) && r)
+        tt_object_set_permanent(r.get(), true);
     return ST_SUCCESS;
 }
 NTSTATUS opened(HANDLE h, HANDLE *out, ACCESS_MASK access = 1)
 {
     if (h) {
-        if (!access) { if (tt::Ref r = tt::handle(h, 0)) tt_handle_close_if(h, r.get()); return ST_ACCESS_DENIED; }
-        memcpy(out, &h, sizeof h);
+        tt::Ref r = tt::handle(h, 0);
+        if (!access) { if (r) tt_handle_close_if(h, r.get()); return ST_ACCESS_DENIED; }
+        if (!tt_poke_copy(out, &h, sizeof h)) { if (r) tt_handle_close_if(h, r.get()); return ST_ACCESS_VIOLATION; }
         return ST_SUCCESS;
     }
     switch (tt_get_last_error()) {
@@ -785,6 +792,27 @@ static std::string logical_drives()
     return r;
 }
 
+static NTSTATUS publish_new_handle(HANDLE *out, tt_object *o, uint8_t flags, DWORD access, NTSTATUS ok_st = ST_SUCCESS)
+{
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    HANDLE h = tt_handle_alloc_flags_access(o, flags, access);
+    if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
+    bool poked = tt_poke_copy(out, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, o);
+    tt_object_release(o);
+    return poked ? ok_st : ST_ACCESS_VIOLATION;
+}
+static NTSTATUS publish_counted_handle(HANDLE *out, tt_object *o, DWORD access, bool inherit, bool counted, NTSTATUS ok_st = ST_SUCCESS)
+{
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    HANDLE h = tt_handle_alloc_counted(o, access, inherit, counted);
+    if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
+    bool poked = tt_poke_copy(out, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, o);
+    tt_object_release(o);
+    return poked ? ok_st : ST_ACCESS_VIOLATION;
+}
+
 static const char16_t *obj_type_u16(int type, int custom_kind)
 {
     switch (type) {
@@ -795,22 +823,35 @@ static const char16_t *obj_type_u16(int type, int custom_kind)
     case TT_OBJ_MAPPING: return u"Section";
     case TT_OBJ_IOCP: return u"IoCompletion";
     case TT_OBJ_CUSTOM:
-        if (custom_kind == 'J') return u"Job";
-        if (custom_kind == KEYED_KIND) return u"KeyedEvent";
-        if (custom_kind == DIR_KIND) return u"Directory";
-        if (custom_kind == SYMLINK_KIND) return u"SymbolicLink";
-        if (custom_kind == 0x4E544442) return u"DebugObject";
-        if (custom_kind == TT_WCP_KIND) return u"WaitCompletionPacket";
-        if (custom_kind == 0x4C504343 || custom_kind == 0x4C50434D || custom_kind == 0x4C504357) return u"ALPC Port";
-        if (custom_kind == 0x50524F46) return u"Profile";
-        if (custom_kind == 0x53455353) return u"Session";
-        if (custom_kind == 0x50414354) return u"ActivityReference";
-        if (custom_kind == 'T') return u"TmTx";
-        if (custom_kind == 'M') return u"TmTm";
-        if (custom_kind == 'R') return u"TmRm";
-        if (custom_kind == 'E') return u"TmEn";
-        if (custom_kind == 0x52545831) return u"RegistryTransaction";
-        if (custom_kind == TT_KMT_NT_KIND) return u"DxgkSharedResource";
+        if (custom_kind == TT_CK_JOB) return u"Job";
+        if (custom_kind == TT_CK_TOKEN) return u"Token";
+        if (custom_kind == TT_CK_KEYED_EVENT) return u"KeyedEvent";
+        if (custom_kind == TT_CK_DIR || custom_kind == TT_CK_PNS) return u"Directory";
+        if (custom_kind == TT_CK_SYMLINK) return u"SymbolicLink";
+        if (custom_kind == TT_CK_DBG_OBJ) return u"DebugObject";
+        if (custom_kind == TT_CK_WCP) return u"WaitCompletionPacket";
+        if (custom_kind == TT_CK_PORT_CONN || custom_kind == TT_CK_PORT_COMM || custom_kind == TT_CK_PORT_WAITABLE) return u"ALPC Port";
+        if (custom_kind == TT_CK_PROFILE) return u"Profile";
+        if (custom_kind == TT_CK_SESSION) return u"Session";
+        if (custom_kind == TT_CK_PACT) return u"ActivityReference";
+        if (custom_kind == TT_CK_KTM_TX) return u"TmTx";
+        if (custom_kind == TT_CK_KTM_TM) return u"TmTm";
+        if (custom_kind == TT_CK_KTM_RM) return u"TmRm";
+        if (custom_kind == TT_CK_KTM_EN) return u"TmEn";
+        if (custom_kind == TT_CK_KTM_REGTX) return u"RegistryTransaction";
+        if (custom_kind == TT_CK_KMT_NT) return u"DxgkSharedResource";
+        if (custom_kind == TT_CK_PARTITION) return u"Partition";
+        if (custom_kind == TT_CK_WORKER_FACTORY) return u"TpWorkerFactory";
+        if (custom_kind == TT_CK_PROC_STATE_CHANGE) return u"ProcessStateChange";
+        if (custom_kind == TT_CK_THR_STATE_CHANGE) return u"ThreadStateChange";
+        if (custom_kind == TT_CK_CPU_PARTITION) return u"CpuPartition";
+        if (custom_kind == TT_CK_IORING) return u"IoRing";
+        if (custom_kind == TT_CK_RESERVE) return u"IoCompletionReserve";
+        if (custom_kind == TT_CK_POWER_REQ) return u"PowerRequest";
+        if (custom_kind == TT_CK_DCOMP_SURF || custom_kind == TT_CK_DCOMP_BC) return u"Composition";
+        if (custom_kind == TT_CK_CSB || custom_kind == TT_CK_CIB ||
+            custom_kind == TT_CK_CONDRV_IN || custom_kind == TT_CK_CONDRV_OUT ||
+            custom_kind == TT_CK_CONDRV_SRV || custom_kind == TT_CK_HTTP_QUEUE) return u"File";
         return u"Object";
     default: return u"Object";
     }
@@ -918,6 +959,19 @@ static void dyn_ns_release_handle(int id, bool is_dir)
         if (it->is_dir == is_dir && it->id == id) {
             if (it->open_handles > 0) it->open_handles--;
             if (it->open_handles <= 0 && !it->permanent) v.erase(it);
+            break;
+        }
+    }
+}
+static void dyn_ns_clear_permanent(int id, bool is_dir)
+{
+    if (id < 100) return;
+    tt::ScopedWrLock l(dyn_ns_lock);
+    auto &v = dyn_ns_nodes();
+    for (auto it = v.begin(); it != v.end(); ++it) {
+        if (it->is_dir == is_dir && it->id == id) {
+            it->permanent = false;
+            if (it->open_handles <= 0) v.erase(it);
             break;
         }
     }
@@ -1531,10 +1585,7 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
                 if (!access) return ST_ACCESS_DENIED;
                 tt_object *o = dir_object_new(DIR_ROOT);
                 if (!o) return ST_NO_MEMORY;
-                HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, map_dir_access(access) | (access & 0x01000000u));
-                if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-                memcpy(out, &h, sizeof h);
-                return ST_OBJECT_NAME_EXISTS;
+                return publish_new_handle(out, o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, map_dir_access(access) | (access & 0x01000000u), ST_OBJECT_NAME_EXISTS);
             }
         }
         return st;
@@ -1558,6 +1609,7 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061;
     int dir_id = -1;
+    bool created_new = false;
     NTSTATUS ret_st = ST_SUCCESS;
     DWORD granted_acc = map_dir_access(access) | (access & 0x01000000u);
     if (named) {
@@ -1601,6 +1653,7 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
                     if (denied) return ST_ACCESS_DENIED;
                     dir_id = dyn_next_id++;
                     v.push_back({ parent_dir, std::move(leaf), true, dir_id, {}, perm, 1, init_sd });
+                    created_new = true;
                 }
             }
             if (need_check) {
@@ -1617,15 +1670,18 @@ static NTSTATUS nt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, cons
         dir_id = dyn_next_id++;
     }
     tt_object *o = dir_object_new(dir_id);
-    if (!o) { dyn_ns_release_handle(dir_id, true); return ST_NO_MEMORY; }
+    if (!o) {
+        if (created_new && perm) dyn_ns_clear_permanent(dir_id, true);
+        dyn_ns_release_handle(dir_id, true);
+        return ST_NO_MEMORY;
+    }
     if (!named && !init_sd.empty()) {
         extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
         tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
     }
-    HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, granted_acc);
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    memcpy(out, &h, sizeof h);
-    return ret_st;
+    NTSTATUS pst_out = publish_new_handle(out, o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, granted_acc, ret_st);
+    if (pst_out < 0 && created_new && perm) dyn_ns_clear_permanent(dir_id, true);
+    return pst_out;
 }
 
 static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
@@ -1714,6 +1770,7 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
     bool existed = false;
     std::u16string final_target = target;
     int dyn_link_id = -1;
+    bool created_new = false;
     DWORD granted_acc = map_symlink_access(access) | (access & 0x01000000u);
     if (named) {
         auto existing = dir_entries(parent_dir, &leaf);
@@ -1755,6 +1812,7 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
                     if (denied) return ST_ACCESS_DENIED;
                     dyn_link_id = dyn_next_id++;
                     v.push_back({ parent_dir, std::move(leaf), false, dyn_link_id, target, perm, 1, init_sd });
+                    created_new = true;
                 }
             }
             if (need_check) {
@@ -1768,19 +1826,27 @@ static NTSTATUS nt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, c
         }
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) { dyn_ns_release_handle(dyn_link_id, false); return ST_NO_MEMORY; }
+    if (!o) {
+        if (created_new && perm) dyn_ns_clear_permanent(dyn_link_id, false);
+        dyn_ns_release_handle(dyn_link_id, false);
+        return ST_NO_MEMORY;
+    }
     symlink_obj *so = new (std::nothrow) symlink_obj{ std::move(final_target), dyn_link_id };
-    if (!so) { tt_object_release(o); dyn_ns_release_handle(dyn_link_id, false); return ST_NO_MEMORY; }
+    if (!so) {
+        tt_object_release(o);
+        if (created_new && perm) dyn_ns_clear_permanent(dyn_link_id, false);
+        dyn_ns_release_handle(dyn_link_id, false);
+        return ST_NO_MEMORY;
+    }
     o->u.custom.kind = SYMLINK_KIND; o->u.custom.data = so; o->u.custom.destroy = symlink_destroy;
     if (!named && !init_sd.empty()) {
         extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
         tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
     }
-    HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, granted_acc);
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    memcpy(out, &h, sizeof h);
+    NTSTATUS pst_out = publish_new_handle(out, o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, granted_acc);
+    if (pst_out < 0 && created_new && perm) dyn_ns_clear_permanent(dyn_link_id, false);
+    return pst_out;
     /* Win11 26100: NtCreateSymbolicLinkObject with OBJ_OPENIF on an existing symlink returns STATUS_SUCCESS. */
-    return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa, const UNICODE_STRING *target_us)
 {
@@ -1864,10 +1930,7 @@ static NTSTATUS nt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access, const 
     }
     tt_object *o = dir_object_new(dir);
     if (!o) { dyn_ns_release_handle(dir, true); return ST_NO_MEMORY; }
-    HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, mapped);
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    memcpy(out, &h, sizeof h);
-    return ST_SUCCESS;
+    return publish_new_handle(out, o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, mapped);
 }
 static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa) { return tt_wow64_out(nt_NtOpenDirectoryObject(out, access, oa), out, oa); }
 
@@ -2042,10 +2105,7 @@ static NTSTATUS nt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, con
     symlink_obj *so = new (std::nothrow) symlink_obj{ std::move(target), dyn_link_id };
     if (!so) { tt_object_release(o); dyn_ns_release_handle(dyn_link_id, false); return ST_NO_MEMORY; }
     o->u.custom.kind = SYMLINK_KIND; o->u.custom.data = so; o->u.custom.destroy = symlink_destroy;
-    HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, mapped);
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    memcpy(out, &h, sizeof h);
-    return ST_SUCCESS;
+    return publish_new_handle(out, o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, mapped);
 }
 static WINAPI NTSTATUS tt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa) { return tt_wow64_out(nt_NtOpenSymbolicLinkObject(out, access, oa), out, oa); }
 
@@ -3141,16 +3201,10 @@ static NTSTATUS nt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA 
                 return ntobj_sec_err_to_nt(se);
             }
             DWORD ex_rights = ((access & 0x02000000u) && granted_sd) ? (granted_sd | 0x00800000u) : rights;
-            HANDLE h = tt_handle_alloc_counted(ex, ex_rights, (oa_copy.Attributes & OBJ_INHERIT) != 0);
-            if (!h) { tt_object_release(ex); return ST_NO_MEMORY; }
-            memcpy(out, &h, sizeof h);
-            return ST_OBJECT_NAME_EXISTS;
+            return publish_counted_handle(out, ex, ex_rights, (oa_copy.Attributes & OBJ_INHERIT) != 0, true, ST_OBJECT_NAME_EXISTS);
         }
     }
-    HANDLE h = tt_handle_alloc_counted(o, rights, oa && (oa_copy.Attributes & OBJ_INHERIT), name != NULL);
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    memcpy(out, &h, sizeof h);
-    return ST_SUCCESS;
+    return publish_counted_handle(out, o, rights, oa && (oa_copy.Attributes & OBJ_INHERIT), name != NULL);
 }
 static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, ULONG flags) { return tt_wow64_out(nt_NtCreateKeyedEvent(out, access, oa, flags), out, oa); }
 static NTSTATUS nt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
@@ -3182,10 +3236,7 @@ static NTSTATUS nt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *o
     }
     if ((access & 0x02000000u) && granted_sd) mapped = granted_sd | 0x00800000u;
     else if (access & 0x01000000u) mapped |= 0x01000000u;
-    HANDLE h = tt_handle_alloc_counted(o, mapped, (oa_copy.Attributes & OBJ_INHERIT) != 0);
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    memcpy(out, &h, sizeof h);
-    return ST_SUCCESS;
+    return publish_counted_handle(out, o, mapped, (oa_copy.Attributes & OBJ_INHERIT) != 0, true);
 }
 static WINAPI NTSTATUS tt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *oa) { return tt_wow64_out(nt_NtOpenKeyedEvent(out, access, oa), out, oa); }
 static __attribute__((noinline, cold)) void trace_direct_keyed_wait(NTSTATUS st, const void *ra, HANDLE h, const void *key, BOOLEAN alertable,
@@ -3430,10 +3481,7 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
     o->u.custom.kind = SESSION_KIND;
     o->u.custom.data = so;
     o->u.custom.destroy = session_destroy;
-    HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, map_session_access(access) | (access & 0x01000000u));
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    memcpy(out, &h, sizeof h);
-    return ST_SUCCESS;
+    return publish_new_handle(out, o, (oa_copy.Attributes & OBJ_INHERIT) ? 1u : 0u, map_session_access(access) | (access & 0x01000000u));
 }
 
 static WINAPI NTSTATUS tt_NtNotifyChangeSession(HANDLE session_h, ULONG change_seq, const int64_t *timestamp,
@@ -3494,10 +3542,7 @@ static WINAPI NTSTATUS tt_NtAcquireProcessActivityReference(HANDLE *out, HANDLE 
     o->u.custom.kind = PACT_KIND;
     o->u.custom.data = po;
     o->u.custom.destroy = pact_destroy;
-    HANDLE h = tt_handle_alloc_access(o, 0x001F0001u);
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    memcpy(out, &h, sizeof h);
-    return ST_SUCCESS;
+    return publish_new_handle(out, o, 0u, 0x001F0001u);
 }
 
 /* The legacy thread-less process creation (a process object from an image section, its first thread made later by
@@ -3535,7 +3580,7 @@ static WINAPI NTSTATUS tt_NtCreateProcessEx(HANDLE *out, ACCESS_MASK access, con
     if (debug_port) {
         tt::Ref dr;
         DWORD granted; if (NTSTATUS hst = tt_nt_ref_rights(debug_port, TT_OBJ_CUSTOM, dr, &granted)) return hst;
-        if (dr->u.custom.kind != 0x4E544442 && dr->u.custom.kind != 'D') return ST_OBJECT_TYPE_MISMATCH;
+        if (dr->u.custom.kind != TT_CK_DBG_OBJ) return ST_OBJECT_TYPE_MISMATCH;
         if (granted && !(granted & 0x0002u /* DEBUG_PROCESS_ASSIGN */)) return ST_ACCESS_DENIED;
     }
     if (exception_port) {   /* referenced with no particular access */

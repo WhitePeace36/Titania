@@ -132,8 +132,6 @@ constexpr NTSTATUS ST_INVALID_LDT_DESCRIPTOR   = (NTSTATUS)0xC000011A;
 constexpr NTSTATUS ST_INVALID_BUFFER_SIZE      = (NTSTATUS)0xC0000206;
 constexpr NTSTATUS ST_DEBUGGER_INACTIVE        = (NTSTATUS)0xC0000354;
 
-constexpr int KIND_MAILSLOT    = 0x4D534C54; /* 'MSLT' - mailslot server handle */
-
 using tt_alpc::KIND_PORT_CONN;
 using tt_alpc::KIND_PORT_COMM;
 using tt_alpc::KIND_PORT_WAITABLE;
@@ -650,10 +648,13 @@ NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, SIZE_T 
         g_port_registry[key] = ch;
     }
 
-    HANDLE h = alloc_port_handle(ch, is_waitable ? KIND_PORT_WAITABLE : KIND_PORT_CONN, oa_copy.Attributes);
+    tt_object *po = nullptr;
+    HANDLE h = alloc_port_handle_obj(ch, is_waitable ? KIND_PORT_WAITABLE : KIND_PORT_CONN, oa_copy.Attributes, &po);
     if (!h) return ST_NO_MEMORY;
-    memcpy(out, &h, sizeof h);
-    return ST_OK;
+    bool poked = tt_poke_copy(out, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, po);
+    tt_object_release(po);
+    return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
 
 /* the port to connect to; its descriptor must give the caller PORT_CONNECT */
@@ -796,14 +797,24 @@ using tt_alpc::lookup_named_port;
 /* security_objects.cpp: a connection port's descriptor */
 void tt_port_get_sd(const tt_object *o, std::vector<BYTE> *out)
 {
+    if (!o || o->type != TT_OBJ_CUSTOM ||
+        (o->u.custom.kind != KIND_PORT_CONN && o->u.custom.kind != KIND_PORT_COMM && o->u.custom.kind != KIND_PORT_WAITABLE) ||
+        !o->u.custom.data)
+        return;
     auto *ch = ((tt_alpc::PortHandleData *)o->u.custom.data)->ch.get();
+    if (!ch) return;
     pthread_mutex_lock(&ch->mu);
     *out = ch->sd;
     pthread_mutex_unlock(&ch->mu);
 }
 void tt_port_set_sd(tt_object *o, const std::vector<BYTE> &sd)
 {
+    if (!o || o->type != TT_OBJ_CUSTOM ||
+        (o->u.custom.kind != KIND_PORT_CONN && o->u.custom.kind != KIND_PORT_COMM && o->u.custom.kind != KIND_PORT_WAITABLE) ||
+        !o->u.custom.data)
+        return;
     auto *ch = ((tt_alpc::PortHandleData *)o->u.custom.data)->ch.get();
+    if (!ch) return;
     pthread_mutex_lock(&ch->mu);
     ch->sd = sd;
     pthread_mutex_unlock(&ch->mu);
@@ -1367,11 +1378,19 @@ static WINAPI NTSTATUS tt_NtAlpcAcceptConnectPort(HANDLE *out, HANDLE conn_port,
     server_comm->peer = client_ch;
     server_comm->server = srv;
 
-    HANDLE h = alloc_port_handle(server_comm, KIND_PORT_COMM, oa_copy.Attributes);
+    tt_object *po = nullptr;
+    HANDLE h = tt_alpc::alloc_port_handle_obj(server_comm, KIND_PORT_COMM, oa_copy.Attributes, &po);
     if (!h) {
         reject_client();
         return ST_NO_MEMORY;
     }
+    if (!tt_poke_copy(out, &h, sizeof h)) {
+        tt_handle_close_if(h, po);
+        tt_object_release(po);
+        reject_client();
+        return ST_ACCESS_VIOLATION;
+    }
+    tt_object_release(po);
 
     pthread_mutex_lock(&client_ch->mu);
     client_ch->peer = server_comm;
@@ -1381,7 +1400,6 @@ static WINAPI NTSTATUS tt_NtAlpcAcceptConnectPort(HANDLE *out, HANDLE conn_port,
     pthread_cond_broadcast(&client_ch->cv);
     pthread_mutex_unlock(&client_ch->mu);
 
-    memcpy(out, &h, sizeof h);
     return ST_OK;
 }
 
@@ -3248,13 +3266,20 @@ static WINAPI NTSTATUS tt_NtSetCachedSigningLevel(ULONG flags, BYTE level, const
     (void)flags;
     NTSTATUS st = 0;
     if (level > SIGNING_LEVEL_MAX) return ST_INVALID_PARAMETER;
-    if (count > 64 || (count && !sources)) return ST_INVALID_PARAMETER;   /* (64: bounds the copy; Windows takes a few) */
-    HANDLE src[64];
+    if (count && !sources) return ST_INVALID_PARAMETER;
     if (count) {
-        if (!probe_rd(sources, (size_t)count * sizeof(HANDLE), &st)) return st;
-        memcpy(src, sources, (size_t)count * sizeof(HANDLE));
+        size_t total_bytes = 0;
+        if (!tt::checked_mul((size_t)count, sizeof(HANDLE), &total_bytes)) return ST_ACCESS_VIOLATION;
+        if (!probe_rd(sources, total_bytes, &st)) return st;
+        for (ULONG off = 0; off < count; ) {
+            ULONG chunk = std::min<ULONG>(count - off, 64u);
+            HANDLE src[64];
+            if (!tt_peek_copy(src, sources + off, (size_t)chunk * sizeof(HANDLE))) return ST_ACCESS_VIOLATION;
+            for (ULONG i = 0; i < chunk; i++)
+                if ((st = signing_file(src[i], SIGNING_FILE_RIGHTS))) return st;
+            off += chunk;
+        }
     }
-    for (ULONG i = 0; i < count; i++) if ((st = signing_file(src[i], SIGNING_FILE_RIGHTS))) return st;
     if ((st = signing_file(target, SIGNING_FILE_RIGHTS))) return st;
     return ST_NOT_SUPPORTED;
 }

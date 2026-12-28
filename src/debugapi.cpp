@@ -1519,7 +1519,10 @@ NTSTATUS dbg_obj_ref(HANDLE h, DWORD need_right, tt::Ref &r, debug_object **out)
     if (!r) return DBG_ST_BAD_HANDLE;
     if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DBG_OBJ_KIND) return DBG_ST_TYPE_MIS;
     if (need_right && !(rights & need_right)) return DBG_ST_ACC_DENIED;
-    *out = (debug_object *)r->u.custom.data;
+    if (out) {
+        if (!r->u.custom.data) return DBG_ST_UNSUCCESSFUL;
+        *out = (debug_object *)r->u.custom.data;
+    }
     return DBG_ST_SUCCESS;
 }
 target *find_target_locked(debug_object *d, DWORD pid)
@@ -2214,6 +2217,7 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
         HANDLE res_h = nullptr;
         NTSTATUS res_st = DBG_ST_SUCCESS;
         tt_object *existing_obj = nullptr;
+        tt_object *res_obj = nullptr;
         {
             tt::ScopedLock l(dbg_name_lock);
             auto &v = named_dbgs();
@@ -2240,10 +2244,11 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
                 o->u.custom.destroy = dbg_obj_destroy;
                 o->u.custom.last_close = dbg_obj_last_close;
                 apply_sd(o);
-                __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+                __atomic_add_fetch(&o->refs, 2, __ATOMIC_ACQ_REL);   /* named_dbgs + poke pin */
                 HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & 2 /* OBJ_INHERIT */) ? 1u : 0u, create_rights);
-                if (!h) { tt_object_release(o); tt_object_release(o); return DBG_ST_NO_MEM; }
+                if (!h) { tt_object_release(o); tt_object_release(o); tt_object_release(o); return DBG_ST_NO_MEM; }
                 v.push_back({ std::move(name_u16), o });
+                res_obj = o;
                 res_h = h;
             }
         }
@@ -2258,13 +2263,17 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
                 return se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ ? (NTSTATUS)0xC0000061u : DBG_ST_ACC_DENIED;
             }
             DWORD ex_rights = ((access & 0x02000000u) && granted_sd) ? (granted_sd | 0x00800000u) : create_rights;
+            __atomic_add_fetch(&existing_obj->refs, 1, __ATOMIC_ACQ_REL);
             HANDLE h = tt_handle_alloc_counted(existing_obj, ex_rights, (oa_copy.Attributes & 2 /* OBJ_INHERIT */) != 0, true);
-            if (!h) { tt_object_release(existing_obj); return DBG_ST_NO_MEM; }
+            if (!h) { tt_object_release(existing_obj); tt_object_release(existing_obj); return DBG_ST_NO_MEM; }
+            res_obj = existing_obj;
             res_h = h;
             res_st = (NTSTATUS)0x40000000u; /* STATUS_OBJECT_NAME_EXISTS */
         }
-        memcpy(out, &res_h, sizeof res_h);
-        return res_st;
+        bool poked = tt_poke_copy(out, &res_h, sizeof res_h);
+        if (!poked) tt_handle_close_if(res_h, res_obj);
+        tt_object_release(res_obj);
+        return poked ? res_st : (NTSTATUS)0xC0000005u;
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return DBG_ST_NO_MEM;
@@ -2278,10 +2287,13 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
     o->u.custom.destroy = dbg_obj_destroy;
     o->u.custom.last_close = dbg_obj_last_close;
     apply_sd(o);
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & 2 /* OBJ_INHERIT */) ? 1u : 0u, create_rights);
-    if (!h) { tt_object_release(o); return DBG_ST_NO_MEM; }
-    memcpy(out, &h, sizeof h);
-    return DBG_ST_SUCCESS;
+    if (!h) { tt_object_release(o); tt_object_release(o); return DBG_ST_NO_MEM; }
+    bool poked = tt_poke_copy(out, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, o);
+    tt_object_release(o);
+    return poked ? DBG_ST_SUCCESS : (NTSTATUS)0xC0000005u;
 }
 
 static WINAPI NTSTATUS tt_NtCreateDebugObject(HANDLE *out, DWORD access, const DBG_OA_ *oa, ULONG flags)
@@ -2672,8 +2684,7 @@ void tt_dbg_thread_teardown(tt_thread *t)
     HANDLE h = __atomic_exchange_n(slot, (HANDLE)NULL, __ATOMIC_ACQ_REL);
     if (!h) return;
     tt::Ref dr;
-    debug_object *d = nullptr;
-    if (dbg_obj_ref(h, 0, dr, &d) == DBG_ST_SUCCESS) {
+    if (dbg_obj_ref(h, 0, dr, nullptr) == DBG_ST_SUCCESS) {
         tt_handle_close_if(h, dr.get());
     }
 }

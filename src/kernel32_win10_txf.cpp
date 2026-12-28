@@ -1002,7 +1002,7 @@ static WINAPI void tt_K32Thk1632Prolog(void) {}
 static WINAPI uint64_t tt_NumaVirtualQueryNode(ULONG num_ranges, const ULONG_PTR *range_list,
                                                ULONG_PTR *virt_page_and_node, SIZE_T max_out_len)
 {
-    if (!num_ranges || num_ranges > 4096u || !range_list || !virt_page_and_node ||
+    if (!num_ranges || !range_list || !virt_page_and_node ||
         max_out_len < sizeof(ULONG_PTR)) {
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return 0;

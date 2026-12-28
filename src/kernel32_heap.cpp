@@ -3682,15 +3682,27 @@ static bool xheap_destroy(HANDLE hh)
     }
     pthread_mutex_lock(&h->inner);
     pthread_mutex_unlock(&h->inner);
+    extern bool tt_process_only_exiter(void);
+    extern void tt_futex_wait_look(uint32_t *word, uint32_t expected);
+    bool only_exiter = false;
     for (;;) {
+        if (tt_process_only_exiter()) { only_exiter = true; break; }
         uint32_t cur = __atomic_load_n(&h->offlock, __ATOMIC_ACQUIRE);
         if ((cur & ~XH_DYING) <= my_pins) break;
-        syscall(SYS_futex, &h->offlock, FUTEX_WAIT_PRIVATE, cur, NULL, NULL, 0);
+        tt_futex_wait_look(&h->offlock, cur);
     }
-    if (my_pins) {
+    if (my_pins || only_exiter) {
         pthread_mutex_lock(&xh_pin_lock);
-        for (xh_commit_pin *p = xh_pins_head; p; p = p->next)
-            if (p->h == h && pthread_equal(p->tid, me)) p->destroyed = true;
+        for (xh_commit_pin **pp = &xh_pins_head; *pp; ) {
+            xh_commit_pin *p = *pp;
+            if (p->h == h) {
+                if (pthread_equal(p->tid, me)) { p->destroyed = true; pp = &p->next; }
+                else if (only_exiter) { *pp = p->next; p->next = xh_pins_retired; __atomic_store_n(&xh_pins_retired, p, __ATOMIC_RELEASE); }
+                else pp = &p->next;
+            } else {
+                pp = &p->next;
+            }
+        }
         pthread_mutex_unlock(&xh_pin_lock);
     }
     xh_free_dead(h->seg0.next);

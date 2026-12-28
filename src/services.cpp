@@ -18,6 +18,7 @@
  * the SCM and to services follows their security descriptors (service_grant).
  */
 #include "titania.h"
+#include "custom_kinds.h"
 #include "util/handle_rights.h"
 #include "fingerprint.h"
 #include "proclist.h"
@@ -1216,7 +1217,7 @@ bool is_scm(HANDLE h, DWORD *rights = nullptr)
 {
     DWORD r = 0;
     tt::Ref o = rights ? tt_ref_rights(h, TT_OBJ_CUSTOM, &r) : tt::handle(h, TT_OBJ_CUSTOM);
-    if (!o || o->u.custom.kind != 'M') return false;
+    if (!o || o->u.custom.kind != TT_CK_SCM || o->u.custom.destroy != destroy_svc) return false;
     if (rights) *rights = r;
     return true;
 }
@@ -1224,7 +1225,7 @@ bool is_scm(HANDLE h, DWORD *rights = nullptr)
 bool service_of(HANDLE h, svc_handle &out)
 {
     tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!r || r->u.custom.kind != 'V') return false;
+    if (!r || r->u.custom.kind != TT_CK_SERVICE || r->u.custom.destroy != destroy_svc || !r->u.custom.data) return false;
     out = *(svc_handle *)r->u.custom.data;
     return true;
 }
@@ -1440,7 +1441,7 @@ static HANDLE open_scm(DWORD access)
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     svc_handle *sh = new (std::nothrow) svc_handle{ "", SCM_HANDLE, granted };
     if (!sh) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    o->u.custom.kind = 'M'; o->u.custom.destroy = destroy_svc; o->u.custom.data = sh;
+    o->u.custom.kind = TT_CK_SCM; o->u.custom.destroy = destroy_svc; o->u.custom.data = sh;
     HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
     else tt_set_last_error(ERROR_SUCCESS);
@@ -1495,7 +1496,7 @@ static HANDLE open_service(HANDLE scm, const std::string &name, DWORD access)
     svc_handle *sh = new (std::nothrow) svc_handle(h);
     if (!sh) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (h.builtin < 0 && !hold_service(h.name)) { delete sh; tt_set_last_error(ERROR_SERVICE_DOES_NOT_EXIST); return NULL; }
-    HANDLE out = new_handle('V', sh, destroy_svc);
+    HANDLE out = new_handle(TT_CK_SERVICE, sh, destroy_svc);
     if (out) tt_set_last_error(ERROR_SUCCESS);
     return out;
 }
@@ -1585,7 +1586,7 @@ static HANDLE create_service(HANDLE scm, config c, DWORD access)
         hold_service(c.name);   /* (nobody removes a service now: db_lock) */
     }
     TT_TRACE("CreateService(%s): %s (type %#x, start %u)\n", c.name.c_str(), c.binary.c_str(), c.type, c.start);
-    return new_handle('V', sh.release(), destroy_svc);
+    return new_handle(TT_CK_SERVICE, sh.release(), destroy_svc);
 }
 static WINAPI HANDLE tt_CreateServiceW(HANDLE scm, const WCHAR *n, const WCHAR *d, DWORD a, DWORD t, DWORD s, DWORD e, const WCHAR *p, const WCHAR *g, DWORD *tag, const WCHAR *dep, const WCHAR *u, const WCHAR *pw)
 {
@@ -1642,7 +1643,8 @@ static WINAPI BOOL tt_DeleteService(HANDLE h)
 static WINAPI BOOL tt_CloseServiceHandle(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!o || (o->u.custom.kind != 'M' && o->u.custom.kind != 'V') || !tt_handle_close_if(h, o.get())) {
+    if (!o || (o->u.custom.kind != TT_CK_SCM && o->u.custom.kind != TT_CK_SERVICE) ||
+        o->u.custom.destroy != destroy_svc || !tt_handle_close_if(h, o.get())) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
@@ -4737,8 +4739,9 @@ DWORD tt_notify_service_status_change(HANDLE h, DWORD mask, void *notify_raw, bo
     if (ver != 2 /* SERVICE_NOTIFY_STATUS_CHANGE */ || !cb) return ERROR_INVALID_PARAMETER;
     DWORD granted = 0;
     tt::Ref hobj = tt_ref_rights(h, TT_OBJ_CUSTOM, &granted);
-    const bool scm = hobj && hobj->u.custom.kind == 'M';
-    if (!scm && (!hobj || hobj->u.custom.kind != 'V')) return ERROR_INVALID_HANDLE;
+    const bool ok_svc = hobj && hobj->u.custom.destroy == destroy_svc && hobj->u.custom.data;
+    const bool scm = ok_svc && hobj->u.custom.kind == TT_CK_SCM;
+    if (!scm && (!ok_svc || hobj->u.custom.kind != TT_CK_SERVICE)) return ERROR_INVALID_HANDLE;
     svc_handle *sh = (svc_handle *)hobj->u.custom.data;
     if (scm) {
         if (granted && !(granted & 0x4 /* SC_MANAGER_ENUMERATE_SERVICE */)) return ERROR_ACCESS_DENIED;
