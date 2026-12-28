@@ -1264,6 +1264,17 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
     static const WCHAR no_alias[1] = { 0 };   /* ntdll's namespaces are reached through RootDirectory */
     tt::U8 a(alias_buf.empty() ? no_alias : alias_buf.data());
     if (strchr(a.c_str(), '\\')) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* (ntdll: STATUS_OBJECT_NAME_INVALID) */
+    std::string alias_str(a.c_str());
+    if (!alias_str.empty()) {
+        /* Win11 26100: a process cannot register two simultaneously open private namespaces under the same alias prefix. */
+        pthread_mutex_lock(&pns_lock);
+        bool dup = false;
+        for (pns *cur = pns_list; cur; cur = cur->next) {
+            if (cur->alias == alias_str) { dup = true; break; }
+        }
+        pthread_mutex_unlock(&pns_lock);
+        if (dup) { tt_set_last_error(ERROR_ALREADY_EXISTS); return NULL; }
+    }
     std::string key = bd_key((const bd_head *)bd), path = ns_dir() + "/n." + key;
     bool fresh; DWORD err = 0;
     int fd;
@@ -1310,14 +1321,28 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
     for (uint8_t b : id) { char x[3]; snprintf(x, sizeof x, "%02x", b); key += x; }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { ns_release(fd, path.empty() ? NULL : path.c_str()); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }   /* as pns_destroy */
-    pns *n = new (std::nothrow) pns{ key, a.c_str(), path, fd, NULL };
+    pns *n = new (std::nothrow) pns{ key, alias_str, path, fd, NULL };
     if (!n) { tt_object_release(o); ns_release(fd, path.empty() ? NULL : path.c_str()); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     o->u.custom.data = n; o->u.custom.destroy = pns_destroy; o->u.custom.kind = PNS_KIND;
     if (have_init_sd) tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
     pthread_mutex_lock(&pns_lock);
-    n->next = pns_list; pns_list = n;
-    __atomic_add_fetch(&pns_count, 1, __ATOMIC_RELEASE);
+    bool dup_alias = false;
+    if (!n->alias.empty()) {
+        for (pns *cur = pns_list; cur; cur = cur->next) {
+            if (cur->alias == n->alias) { dup_alias = true; break; }
+        }
+    }
+    if (!dup_alias) {
+        n->next = pns_list; pns_list = n;
+        __atomic_add_fetch(&pns_count, 1, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&pns_lock);
+    if (dup_alias) {
+        /* Delegate teardown to pns_destroy -> ns_release so a concurrently opened namespace file is never unlinked. */
+        tt_object_release(o);
+        tt_set_last_error(ERROR_ALREADY_EXISTS);
+        return NULL;
+    }
     HANDLE h;
     if (final_access) {
         h = tt_handle_alloc_counted(o, final_access, inherit || (create && tt_sa_inherit(sa_p)), false);
@@ -1406,6 +1431,7 @@ static WINAPI HANDLE tt_CreateBoundaryDescriptorW(LPCWSTR name, ULONG flags)
     if (!name || (flags & ~1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     size_t len = 0;
     if (!tt_safe_wcsnlen(name, 0x8000, &len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+    if (len == 0) return NULL;   /* Win11 26100: RtlCreateBoundaryDescriptor rejects empty name without changing LastError */
     if (len > 0x7FFF) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     std::vector<WCHAR> name_copy(len);
     if (len && !tt_peek_copy(name_copy.data(), name, len * sizeof(WCHAR))) {

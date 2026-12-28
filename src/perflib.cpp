@@ -465,6 +465,7 @@ static WINAPI ULONG tt_PerfStartProvider(GUID *guid, void *callback, HANDLE *out
 }
 static WINAPI ULONG tt_PerfStopProvider(HANDLE h)
 {
+    if (!h) return ERR_INVALID_PARAMETER;
     tt::ScopedLock l(perf_lock);
     Provider *p = provider_locked(h);
     if (!p) return ERR_INVALID_HANDLE;

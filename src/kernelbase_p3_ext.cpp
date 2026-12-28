@@ -557,8 +557,17 @@ static bool resolve_dtzi_for_year(const DYNAMIC_TIME_ZONE_INFORMATION_K32 *dtz, 
     /* M7: copy caller's dtz locally and NUL-terminate TimeZoneKeyName before passing to GetTimeZoneInformationForYear. */
     DYNAMIC_TIME_ZONE_INFORMATION_K32 local_dtz = *dtz;
     local_dtz.TimeZoneKeyName[127] = 0;
-    if (!local_dtz.DynamicDaylightTimeDisabled && local_dtz.TimeZoneKeyName[0] && pForYear) {
-        if (pForYear(year, &local_dtz, out)) return true;
+    if (!local_dtz.TimeZoneKeyName[0]) {
+        /* Win11 26100: empty TimeZoneKeyName fails when dynamic DST is disabled or no StandardName is set. */
+        if (local_dtz.DynamicDaylightTimeDisabled || !local_dtz.tz.StandardName[0]) {
+            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            return false;
+        }
+        *out = local_dtz.tz;
+        return true;
+    }
+    if (pForYear) {
+        return pForYear(year, &local_dtz, out) != FALSE;
     }
     *out = local_dtz.tz;
     return true;
@@ -568,7 +577,11 @@ static bool utc_ticks_to_local_for_year(const DYNAMIC_TIME_ZONE_INFORMATION_K32 
 {
     TIME_ZONE_INFORMATION_K32 tz{};
     if (!resolve_dtzi_for_year(dtz, year, &tz)) return false;
-    return ::tt_tz_utc_ticks_to_local_for_year(&tz, ticks, (int)year, &out->wYear);
+    if (!::tt_tz_utc_ticks_to_local_for_year(&tz, ticks, (int)year, &out->wYear)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    return true;
 }
 
 static WINAPI BOOL tt_SystemTimeToTzSpecificLocalTimeEx(const DYNAMIC_TIME_ZONE_INFORMATION_K32 *dtz,
@@ -592,11 +605,9 @@ static WINAPI BOOL tt_SystemTimeToTzSpecificLocalTimeEx(const DYNAMIC_TIME_ZONE_
     if (utc_snap.wMonth == 1 && utc_snap.wDay == 1 && year > 1601) --year;
     SYSTEMTIME_K32 res{};
     if (!utc_ticks_to_local_for_year(dtz, ticks, year, &res)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     if (res.wYear != year && !utc_ticks_to_local_for_year(dtz, ticks, (WORD)(year + 1), &res)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     *local = res;
@@ -617,7 +628,6 @@ static WINAPI BOOL tt_TzSpecificLocalTimeToSystemTimeEx(const DYNAMIC_TIME_ZONE_
     SYSTEMTIME_K32 local_snap = *local;
     TIME_ZONE_INFORMATION_K32 tz{};
     if (!resolve_dtzi_for_year(dtz, local_snap.wYear, &tz)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     static void *s_conv;
@@ -655,7 +665,7 @@ static WINAPI BOOL tt_DeriveCapabilitySidsFromName(const WCHAR *cap_name, void *
                                                    DWORD *cap_group_sid_count, void ***cap_sids,
                                                    DWORD *cap_sid_count)
 {
-    if (!cap_name || !cap_group_sids || !cap_group_sid_count || !cap_sids || !cap_sid_count ||
+    if (!cap_group_sids || !cap_group_sid_count || !cap_sids || !cap_sid_count ||
         !tt_probe_write(cap_group_sids, sizeof(*cap_group_sids)) ||
         !tt_probe_write(cap_group_sid_count, sizeof(*cap_group_sid_count)) ||
         !tt_probe_write(cap_sids, sizeof(*cap_sids)) ||
@@ -664,11 +674,14 @@ static WINAPI BOOL tt_DeriveCapabilitySidsFromName(const WCHAR *cap_name, void *
         return FALSE;
     }
 
+    /* Win11 26100: NULL/empty CapName succeeds via RtlInitUnicodeString (0-byte SHA-256) preserving LastError. */
     std::u16string wcap;
-    DWORD perr = 0;
-    if (!tt_probe_copy_wstr_err(cap_name, wcap, 1024, &perr) || wcap.empty()) {
-        tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
-        return FALSE;
+    if (cap_name) {
+        DWORD perr = 0;
+        if (!tt_probe_copy_wstr_err(cap_name, wcap, 1024, &perr)) {
+            tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
     }
 
     /* Uppercase UTF-16LE for deterministic Windows capability SHA-256 derivation. */
@@ -686,7 +699,8 @@ static WINAPI BOOL tt_DeriveCapabilitySidsFromName(const WCHAR *cap_name, void *
     }
 
     uint8_t digest[SHA256_DIGEST_LENGTH];
-    SHA256(upper_le.data(), upper_le.size(), digest);
+    const uint8_t empty_byte = 0;
+    SHA256(upper_le.empty() ? &empty_byte : upper_le.data(), upper_le.size(), digest);
     DWORD r[8];
     for (int i = 0; i < 8; i++) {
         r[i] = (DWORD)digest[i * 4] | ((DWORD)digest[i * 4 + 1] << 8) |
@@ -906,11 +920,11 @@ static WINAPI BOOL tt_SetComputerNameA(const char *buf)
     return tt_SetComputerNameExA(4 /* ComputerNamePhysicalNetBIOS */, buf);
 }
 
-static std::u16string dns_hostname_to_netbios(const std::u16string &whost)
+static std::u16string dns_hostname_to_netbios(const std::u16string &whost, bool stop_at_dot)
 {
     std::u16string out;
     for (char16_t c : whost) {
-        if (c == '.') break;
+        if (stop_at_dot && c == '.') break;
         if (out.size() >= 15u) break;
         if (c >= 'a' && c <= 'z') c = (char16_t)(c - 32);
         out.push_back(c);
@@ -930,10 +944,11 @@ static WINAPI BOOL tt_DnsHostnameToComputerNameExW(const WCHAR *hostname, WCHAR 
         tt_set_last_error(perr);
         return FALSE;
     }
-    std::u16string out = dns_hostname_to_netbios(whost);
+    /* Win11 26100: ExW uppercases up to 15 chars without truncating at '.' and reports len (not len+1) on ERROR_MORE_DATA. */
+    std::u16string out = dns_hostname_to_netbios(whost, /*stop_at_dot=*/false);
     DWORD len = (DWORD)out.size();
     if (!computer_name || *size < len + 1) {
-        *size = len + 1;
+        *size = len;
         tt_set_last_error(234 /* ERROR_MORE_DATA */);
         return FALSE;
     }
@@ -967,7 +982,21 @@ static WINAPI BOOL tt_DnsHostnameToComputerNameW(const WCHAR *hostname, WCHAR *c
     if (!tt_probe_copy_wstr_err(hostname, whost, 1024, &perr)) { tt_set_last_error(perr); return FALSE; }
     if (!valid_dns_label_for_netbios(whost)) { tt_set_last_error(1210 /* ERROR_INVALID_COMPUTERNAME */); return FALSE; }
     if (!size || !tt_probe_write(size, sizeof(*size))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return tt_DnsHostnameToComputerNameExW(hostname, computer_name, size);
+    std::u16string out = dns_hostname_to_netbios(whost, /*stop_at_dot=*/true);
+    DWORD len = (DWORD)out.size();
+    if (!computer_name || *size < len + 1) {
+        *size = len + 1;
+        tt_set_last_error(234 /* ERROR_MORE_DATA */);
+        return FALSE;
+    }
+    if (!tt_probe_write(computer_name, (size_t)(len + 1) * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    for (DWORD i = 0; i < len; i++) computer_name[i] = (WCHAR)out[i];
+    computer_name[len] = 0;
+    *size = len;
+    return TRUE;
 }
 
 static WINAPI BOOL tt_DnsHostnameToComputerNameA(const char *hostname, char *computer_name, DWORD *size)
@@ -986,7 +1015,7 @@ static WINAPI BOOL tt_DnsHostnameToComputerNameA(const char *hostname, char *com
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::u16string out = dns_hostname_to_netbios(whost);
+    std::u16string out = dns_hostname_to_netbios(whost, /*stop_at_dot=*/true);
     /* L1: convert via tt_w2acp instead of lossy narrowing. */
     char *acp = tt_w2acp(reinterpret_cast<const WCHAR *>(out.c_str()), (int)out.size());
     if (!acp) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }

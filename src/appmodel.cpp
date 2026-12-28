@@ -51,7 +51,6 @@ bool valid_pkg_name_u16(const std::u16string &s)
         char16_t c = s[i];
         bool ok = (c >= u'A' && c <= u'Z') || (c >= u'a' && c <= u'z') || (c >= u'0' && c <= u'9') || c == u'.' || c == u'-';
         if (!ok) return false;
-        if (c == u'.' && i + 1 < s.size() && s[i + 1] == u'.') return false;
     }
     return true;
 }
@@ -65,7 +64,6 @@ bool valid_res_id_u16(const std::u16string &s)
         char16_t c = s[i];
         bool ok = (c >= u'A' && c <= u'Z') || (c >= u'a' && c <= u'z') || (c >= u'0' && c <= u'9') || c == u'.' || c == u'-' || c == u'~';
         if (!ok) return false;
-        if (c == u'.' && i + 1 < s.size() && s[i + 1] == u'.') return false;
     }
     return true;
 }

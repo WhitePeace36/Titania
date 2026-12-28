@@ -321,7 +321,6 @@ static bool validate_pkg_name(const std::u16string &name)
     if (name.front() == u'.' || name.back() == u'.') return false;
     for (size_t i = 0; i < name.size(); i++) {
         if (!is_valid_pkg_name_char(name[i])) return false;
-        if (name[i] == u'.' && i + 1 < name.size() && name[i + 1] == u'.') return false;
     }
     if (is_reserved_dos_name(name)) return false;
     return true;
@@ -335,7 +334,6 @@ static bool validate_resource_id(const std::u16string &rid)
     for (size_t i = 0; i < rid.size(); i++) {
         char16_t c = rid[i];
         if (!is_valid_pkg_name_char(c) && c != u'~') return false;
-        if (c == u'.' && i + 1 < rid.size() && rid[i + 1] == u'.') return false;
     }
     if (is_reserved_dos_name(rid)) return false;
     return true;
@@ -794,7 +792,7 @@ static bool snapshot_pkg_handle(void *raw, PkgHandleKind expected_kind, PkgInfoR
 
 static LONG open_package_info_impl(const WCHAR *packageFullName, UINT32 reserved, void **packageInfoReference)
 {
-    if (reserved != 0 || !packageInfoReference) return ERROR_INVALID_PARAMETER;
+    if (!packageInfoReference) return ERROR_INVALID_PARAMETER;
     if (!tt_probe_write(packageInfoReference, sizeof(void *))) return ERROR_NOACCESS;
     *packageInfoReference = nullptr;
 
@@ -806,6 +804,8 @@ static LONG open_package_info_impl(const WCHAR *packageFullName, UINT32 reserved
 
     std::u16string path;
     if (!reg_get_installed_path(full, path)) return ERROR_NOT_FOUND_KB2;
+    /* Win11 26100: lookup precedes reserved validation so missing packages return ERROR_NOT_FOUND. */
+    if (reserved != 0) return ERROR_INVALID_PARAMETER;
 
     void *handle_out = nullptr;
     uint32_t slot = 0, gen = 0;

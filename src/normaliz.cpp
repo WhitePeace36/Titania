@@ -266,7 +266,8 @@ static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *
      * "xn--test\0-jib"); a NUL inside the name is invalid */
     if (srclen > 0 && !src[n - 1]) { n--; term = 1; }
     if (!n) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
-    for (int i = 0; i < n; i++) if (!src[i]) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
+    /* RFC 3454 Table C.2.1 (ASCII control chars 0x00..0x1F and 0x7F DEL) are prohibited even without STD3 rules. */
+    for (int i = 0; i < n; i++) if (src[i] <= 0x1Fu || src[i] == 0x7Fu) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     if (!to_ascii && !ascii(src, n)) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     std::vector<WCHAR> buf;
     if (ascii(src, n) && !(flags & 2)) {
@@ -465,7 +466,7 @@ static bool nameprep_labels_ok(const WCHAR *s, int n, DWORD flags)
     for (int i = 0, start = 0; i <= n; i++) {
         if (i < n && s[i] != '.' && s[i] != 0x3002) {   /* U+3002: IDNA label separator */
             UChar32 c = s[i];
-            if (!c) return false;
+            if (c <= 0x1F || c == 0x7F) return false;
             if (U16_IS_LEAD(c) && i + 1 < n && U16_IS_TRAIL(s[i + 1])) c = U16_GET_SUPPLEMENTARY(c, s[++i]);
             if ((flags & 2) && c < 0x80 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-')) return false;
             if (u_charType(c) == U_PRIVATE_USE_CHAR || (!(flags & 1) && !u_isdefined(c))) return false;

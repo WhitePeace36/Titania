@@ -510,10 +510,11 @@ static void test_time(void)
     {
         DYNAMIC_TIME_ZONE_INFORMATION custom;
         memset(&custom, 0, sizeof(custom));
+        wcscpy(custom.StandardName, L"Custom Standard Time");
         custom.Bias = 0;
         custom.StandardBias = 0;
         custom.DaylightBias = -60;
-        custom.DynamicDaylightTimeDisabled = TRUE;
+        custom.DynamicDaylightTimeDisabled = FALSE;
         /* Last Sunday of March (2026-03-29) 23:59:59 -> DST; last Sunday of Oct (2026-10-25) 23:59:59 -> STD */
         custom.DaylightDate.wMonth = 3; custom.DaylightDate.wDay = 5; custom.DaylightDate.wDayOfWeek = 0;
         custom.DaylightDate.wHour = 23; custom.DaylightDate.wMinute = 59; custom.DaylightDate.wSecond = 59;

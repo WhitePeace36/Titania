@@ -242,12 +242,18 @@ static void test_state_repository(void)
     BOOL   (WINAPI *pUnsubNotif)(HANDLE) = get_kb("UnsubscribeStateChangeNotification");
     BOOL   (WINAPI *pPubNotif)(HANDLE) = get_kb("PublishStateChangeNotification");
 
-    /* Open / Close / Explicit variants */
+    /* Open / Close / Explicit variants (Win11 26100: OpenState fails APPMODEL_ERROR_NO_PACKAGE in unpackaged processes) */
+    SetLastError(0x55AA1234u);
     HANDLE st0 = pOpenState();
-    CHECK(st0 != NULL, "OpenState failed");
-    CHECK(((uintptr_t)st0 >> 24) == 0xA1, "OpenState handle should be opaque tagged, got %p", st0);
-    CHECK(pCloseState(st0), "CloseState failed");
-    CHECK(!pCloseState(st0) && GetLastError() == ERROR_INVALID_HANDLE, "double CloseState must fail INVALID_HANDLE");
+    CHECK(st0 == NULL && GetLastError() == 15700u /* APPMODEL_ERROR_NO_PACKAGE */,
+          "OpenState should fail APPMODEL_ERROR_NO_PACKAGE in unpackaged process, got %p gle=%lu",
+          st0, (unsigned long)GetLastError());
+
+    HANDLE st_tag = pOpenStateExplicit(NULL, L"Titania.TagApp_1234567890abc");
+    CHECK(st_tag != NULL, "OpenStateExplicit(tag) failed");
+    CHECK(((uintptr_t)st_tag >> 24) == 0xA1, "OpenStateExplicit handle should be opaque tagged, got %p", st_tag);
+    CHECK(pCloseState(st_tag), "CloseState failed");
+    CHECK(!pCloseState(st_tag) && GetLastError() == ERROR_INVALID_HANDLE, "double CloseState must fail INVALID_HANDLE");
 
     HANDLE st = pOpenStateExplicit(NULL, L"Titania.TestApp_1234567890abc");
     CHECK(st != NULL, "OpenStateExplicit failed");

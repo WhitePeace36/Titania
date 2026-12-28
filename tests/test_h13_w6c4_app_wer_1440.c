@@ -181,13 +181,16 @@ static void test_h13x15_appmodel_ext(HMODULE kb)
     CHECK(rc == ERROR_SUCCESS && len == 14u && wcscmp(pid2, L"0000000000000") != 0 && wcscmp(pid2, pid) != 0,
           "distinct pubid: rc=%ld pid2=%ls", rc, pid2);
 
-    /* 2b. VerifyPackageName / VerifyPackageNameA reject DOS reserved names & bad dots */
-    static const WCHAR *const bad_w[] = { L"CON", L"NUL", L"PRN", L"AUX", L"COM1", L"LPT9.ext", L".bad", L"bad.", L"a..b", L"ab" };
-    static const char *const bad_a[] = { "CON", "NUL", "PRN", "AUX", "COM1", "LPT9.ext", ".bad", "bad.", "a..b", "ab" };
+    /* 2b. VerifyPackageName / VerifyPackageNameA reject DOS reserved names & leading/trailing dots;
+     * Win11 26100 accepts consecutive internal dots ("a..b", verified via p8r2_win26100_{x64,x86}.tsv:4). */
+    static const WCHAR *const bad_w[] = { L"CON", L"NUL", L"PRN", L"AUX", L"COM1", L"LPT9.ext", L".bad", L"bad.", L"ab" };
+    static const char *const bad_a[] = { "CON", "NUL", "PRN", "AUX", "COM1", "LPT9.ext", ".bad", "bad.", "ab" };
     for (int i = 0; i < (int)(sizeof(bad_w) / sizeof(bad_w[0])); i++) {
         CHECK(pVerW(bad_w[i]) == ERROR_INVALID_PARAMETER, "VerifyPackageName(%ls) accepted", bad_w[i]);
         CHECK(pVerA(bad_a[i]) == ERROR_INVALID_PARAMETER, "VerifyPackageNameA(%s) accepted", bad_a[i]);
     }
+    CHECK(pVerW(L"a..b") == ERROR_SUCCESS, "VerifyPackageName(a..b) rejected");
+    CHECK(pVerA("a..b") == ERROR_SUCCESS, "VerifyPackageNameA(a..b) rejected");
     CHECK(pVerW(L"Microsoft.Windows-App1") == ERROR_SUCCESS, "VerifyPackageName valid rejected");
     CHECK(pVerA("Microsoft.Windows-App1") == ERROR_SUCCESS, "VerifyPackageNameA valid rejected");
 

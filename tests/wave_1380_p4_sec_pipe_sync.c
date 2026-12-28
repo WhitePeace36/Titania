@@ -521,12 +521,18 @@ static void test_boundary_descriptor_safety(void)
     /* Valid add + create/open private namespace */
     if (sid) {
         CHECK(AddSIDToBoundaryDescriptor(&bd, sid), "AddSIDToBoundaryDescriptor valid");
-        WCHAR alias[64];
+        WCHAR alias[64], alias2[64];
         swprintf(alias, 64, L"W1380Ns_%lu", (unsigned long)GetCurrentProcessId());
+        swprintf(alias2, 64, L"W1380Ns2_%lu", (unsigned long)GetCurrentProcessId());
         HANDLE ns = CreatePrivateNamespaceW(NULL, bd, alias);
         CHECK(ns != NULL, "CreatePrivateNamespaceW valid");
         if (ns) {
-            HANDLE ns2 = OpenPrivateNamespaceW(bd, alias);
+            /* Win11 26100: reusing an already-open alias in the same process fails ERROR_ALREADY_EXISTS. */
+            SetLastError(0);
+            HANDLE ns_dup = OpenPrivateNamespaceW(bd, alias);
+            CHECK(ns_dup == NULL && GetLastError() == ERROR_ALREADY_EXISTS, "OpenPrivateNamespaceW dup alias rejected");
+            if (ns_dup) ClosePrivateNamespace(ns_dup, 0);
+            HANDLE ns2 = OpenPrivateNamespaceW(bd, alias2);
             CHECK(ns2 != NULL, "OpenPrivateNamespaceW valid");
             if (ns2) ClosePrivateNamespace(ns2, 0);
             ClosePrivateNamespace(ns, PRIVATE_NAMESPACE_FLAG_DESTROY);

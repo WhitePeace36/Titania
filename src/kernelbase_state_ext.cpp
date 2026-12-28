@@ -75,6 +75,7 @@ constexpr DWORD ERR_NOACCESS_KB3            = 998;
 constexpr DWORD ERR_NOT_FOUND_KB3           = 1168;
 constexpr DWORD ERR_INVALID_SID_KB3         = 1337;
 constexpr DWORD ERR_TIMEOUT_KB3             = 1460;
+constexpr DWORD ERR_APPMODEL_NO_PACKAGE_KB3 = 15700;
 
 /* HRESULTs */
 constexpr HRESULT HR_OK_KB3         = 0;
@@ -640,7 +641,9 @@ static std::u16string default_user_sid_u16()
 
 static WINAPI HANDLE tt_OpenState(void)
 {
-    return open_state_impl(default_user_sid_u16(), u"DefaultPackage_0000000000000");
+    /* Unpackaged Win32 processes have no current package identity (Win11 26100). */
+    tt_set_last_error(ERR_APPMODEL_NO_PACKAGE_KB3);
+    return nullptr;
 }
 
 static WINAPI HANDLE tt_OpenStateExplicit(HANDLE user_token, const WCHAR *pkg_family_name)

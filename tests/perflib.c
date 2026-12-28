@@ -203,7 +203,7 @@ int main(void)
     /* PerfStopProvider: its instances go with it; the handle is dead afterwards */
     CHECK_ERR(PerfStopProvider(prov), ERROR_SUCCESS);
     CHECK_ERR(PerfStopProvider(prov), ERROR_INVALID_HANDLE);
-    CHECK_ERR(PerfStopProvider(NULL), ERROR_INVALID_HANDLE);
+    CHECK_ERR(PerfStopProvider(NULL), ERROR_INVALID_PARAMETER);
     CHECK_ERR(PerfSetCounterSetInfo(prov, &t.info, sizeof t), ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
     CHECK(!PerfCreateInstance(prov, &set_guid, L"z", 0) && GetLastError() == ERROR_INVALID_PARAMETER);

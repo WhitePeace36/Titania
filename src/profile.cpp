@@ -131,9 +131,10 @@ static ws upcase_ws(const ws &s)
 
 template <class C> static std::basic_string_view<C> trim_view(std::basic_string_view<C> s)
 {
+    using U = std::make_unsigned_t<C>;
     size_t a = 0, b = s.size();
-    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) a++;
-    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) b--;
+    while (a < b && (U)s[a] > 0 && (U)s[a] <= (U)' ') a++;
+    while (b > a && (U)s[b - 1] > 0 && (U)s[b - 1] <= (U)' ') b--;
     return s.substr(a, b - a);
 }
 static ws trim(const ws &s) { return ws(trim_view(std::u16string_view(s))); }

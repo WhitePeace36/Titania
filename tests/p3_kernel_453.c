@@ -303,8 +303,13 @@ int main(void)
         dtz.Bias = -60; /* UTC+1 */
         dtz.DynamicDaylightTimeDisabled = TRUE;
         SYSTEMTIME utc = { 2025, 6, 0, 15, 12, 0, 0, 0 }, loc = {0}, back = {0};
-        CHECK(pS2L(&dtz, &utc, &loc) && loc.wHour == 13, "SystemTimeToTzSpecificLocalTimeEx failed (got hour=%u)", loc.wHour);
-        CHECK(pL2S(&dtz, &loc, &back) && back.wHour == 12, "TzSpecificLocalTimeToSystemTimeEx failed");
+        /* Win11 26100: empty TimeZoneKeyName with DynamicDaylightTimeDisabled=TRUE fails. */
+        CHECK(!pS2L(&dtz, &utc, &loc), "SystemTimeToTzSpecificLocalTimeEx should fail with empty TimeZoneKeyName");
+        CHECK(!pL2S(&dtz, &utc, &back), "TzSpecificLocalTimeToSystemTimeEx should fail with empty TimeZoneKeyName");
+        wcscpy(dtz.TimeZoneKeyName, L"UTC");
+        dtz.Bias = 0;
+        CHECK(pS2L(&dtz, &utc, &loc) && loc.wHour == 12, "SystemTimeToTzSpecificLocalTimeEx(UTC) failed (got hour=%u)", loc.wHour);
+        CHECK(pL2S(&dtz, &loc, &back) && back.wHour == 12, "TzSpecificLocalTimeToSystemTimeEx(UTC) failed");
         (void)pGDF();
     }
 
@@ -371,7 +376,9 @@ int main(void)
         CHECK(pQIRC(&caps) == S_OK && caps.MaxVersion >= 1 && caps.MaxSubmissionQueueSize > 0, "QueryIoRingCapabilities failed");
 
         WCHAR cname[32] = {0}; DWORD csz = 32;
-        CHECK(pDHW(L"myhost.example.com", cname, &csz) && wcscmp(cname, L"MYHOST") == 0, "DnsHostnameToComputerNameExW failed");
+        /* Win11 26100: DnsHostnameToComputerNameExW uppercases up to 15 chars without truncating at '.'. */
+        CHECK(pDHW(L"myhost.example.com", cname, &csz) && csz == 15 && wcscmp(cname, L"MYHOST.EXAMPLE.") == 0,
+              "DnsHostnameToComputerNameExW failed");
         char cnameA[32] = {0}; DWORD cszA = 32;
         CHECK(pDHA("box123.local", cnameA, &cszA) && strcmp(cnameA, "BOX123") == 0, "DnsHostnameToComputerNameA failed");
 
