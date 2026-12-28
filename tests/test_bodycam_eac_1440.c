@@ -70,7 +70,9 @@ static int maps_has_dll(const char *maps, uintptr_t addr, const char *perm, cons
 int main(int argc, char **argv)
 {
     int expect_noexec = (argc >= 2 && strcmp(argv[1], "--noexec") == 0);
+    int expect_proton_hook = (argc >= 2 && strcmp(argv[1], "--proton-hook") == 0);
     (void)expect_noexec;
+    (void)expect_proton_hook;
     setvbuf(stdout, NULL, _IONBF, 0);
 
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
@@ -82,6 +84,17 @@ int main(int argc, char **argv)
     CHECK(gcpid != NULL && gcpid() == GetCurrentProcessId());
 
 #ifdef _WIN64
+    if (expect_proton_hook) {
+        FARPROC got = GetProcAddress((HMODULE)(uintptr_t)0xe08, "");
+        if (got != (FARPROC)(uintptr_t)0x1440e08ULL)
+            printf("  GetProcAddress(0xe08, \"\") = %p (want 0x1440e08)\n", (void *)got);
+        CHECK(got == (FARPROC)(uintptr_t)0x1440e08ULL);
+        int32_t (WINAPI *ny)(void) = nt ? (int32_t (WINAPI *)(void))GetProcAddress(nt, "NtYieldExecution") : NULL;
+        int32_t yr = ny ? ny() : 0;
+        if (yr != 0x1440E081)
+            printf("  NtYieldExecution() = 0x%x (want 0x1440E081)\n", (unsigned)yr);
+        CHECK(yr == 0x1440E081);
+    }
     char *maps = read_maps();
     CHECK(maps != NULL);
     if (maps && k32 && kb && nt) {

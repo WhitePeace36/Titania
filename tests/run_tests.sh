@@ -8067,51 +8067,83 @@ if x64:
     r7 = subprocess.run([pre, ldr, exe, "--plain-child", "eac_off"], env=e7, capture_output=True, text=True)
     if r7.returncode != 0 or "PLAIN_CHILD OK" not in r7.stdout:
         fail("TITANIA_EAC=0 child failed rc=%d out=%r err=%r" % (r7.returncode, r7.stdout, r7.stderr))
-    # Test 8 (D1 + M1): EAC v1.9.0 two-hook contract via ROLE=5 (eac_v19_hook.so: dlopen ntdll.so PF_X+__wine_main + per-section RW mmap)
-    v19hook = os.path.abspath("anticheat_fix/eac_v19_hook.so")
-    v19_runs = [(pre, ldr, "kernel32"), (pre, ldr, "kernelbase")]
-    if os.path.exists(pre32) and os.path.exists(ldr32):
-        v19_runs.append((pre32, ldr32, "kernel32"))
-    for r_pre, r_ldr, mode in v19_runs:
-        lg = tempfile.NamedTemporaryFile(prefix="tt-v19-hook-", delete=False)
-        lg.close()
-        try:
-            e8 = base_env.copy()
-            e8["TITANIA_ANTICHEAT"] = "1"; e8["EAC_LAUNCHERDIR"] = "/nowhere"; e8["TITANIA_BUNDLED"] = "0"
-            e8["LD_PRELOAD"] = v19hook; e8["TT_V19_LOG"] = lg.name; e8["TT_V19_TARGET"] = mode
-            r8 = subprocess.run([r_pre, r_ldr, exe, "--eos-gpa"], env=e8, capture_output=True, text=True)
-            ltxt = open(lg.name).read()
-            if r8.returncode != 0 or "EOS_GPA OK" not in r8.stdout:
-                fail("EAC v1.9.0 hook (%s, %s) failed rc=%d out=%r err=%r log=%r" % (mode, r_pre, r8.returncode, r8.stdout, r8.stderr, ltxt))
-            dll = mode + ".dll"
-            if "V19_ARMED ntdll.so pfx=1 wine_main=1 needed=0 pre_pe=0" not in ltxt or "V19_PE_BEFORE_NTSO" in ltxt or "V19_HOOKED " + mode not in ltxt:
-                fail("EAC v1.9.0 hook (%s, %s) bad log: %r" % (mode, r_pre, ltxt))
-            all_mm = [l for l in ltxt.splitlines() if l.startswith("V19_MMAP " + dll + " ")]
-            bad_mm = [l for l in all_mm if " prot=3 fixed=1" not in l]
-            if bad_mm:
-                fail("EAC v1.9.0 unexpected non-RW/unfixed mmap probe for %s: %r" % (dll, bad_mm))
-            mm = all_mm
-            has_hdr = len(mm) >= 1 and " off=0x0 " in mm[0]
-            has_txt = any(" off=0x1000 " in l for l in mm[1:])
-            has_ro = any(int(l.split(" off=")[1].split()[0], 16) > 0x1000 for l in mm[1:])
-            if not (has_hdr and has_txt and has_ro):
-                fail("EAC v1.9.0 per-section RW mmaps missing for %s: %r" % (dll, mm))
-        finally:
-            os.unlink(lg.name)
-    # Test 8b: Negative invariants with ROLE=5 (plain non-EOS and TITANIA_EAC=0 never arm ntdll.so)
-    for tag, extra in (("plain", {}), ("eac_off", {"TITANIA_EAC": "0", "EAC_LAUNCHERDIR": "/nowhere"})):
-        lg = tempfile.NamedTemporaryFile(prefix="tt-v19-neg-", delete=False)
-        lg.close()
-        try:
-            en = base_env.copy(); en.pop("EAC_LAUNCHERDIR", None); en["TITANIA_BUNDLED"] = "0"; en.update(extra)
-            en["LD_PRELOAD"] = v19hook; en["TT_V19_LOG"] = lg.name; en["TT_V19_TARGET"] = "kernel32"
-            rn = subprocess.run([pre, ldr, exe, "--plain-child", tag], env=en, capture_output=True, text=True)
-            ltxt = open(lg.name).read()
-            if rn.returncode != 0 or "PLAIN_CHILD OK" not in rn.stdout or "V19_ARMED" in ltxt or "V19_HOOKED" in ltxt:
-                fail("EAC v1.9.0 negative (%s) failed rc=%d out=%r log=%r" % (tag, rn.returncode, rn.stdout, ltxt))
-        finally:
-            os.unlink(lg.name)
 print("TEST_BODYCAM_EOS_1440 OK")
+'
+run "test_bodycam_eos_1440 v19 (Bodycam 2406770 EOS/EAC v1.9.0 ROLE=5 post-PRCTL3 TID==PID ntdll->kernel32->kernelbase mmap order & 0xe08 hooks)" "TEST_BODYCAM_EOS_1440 V19 OK" python3 -I -c '
+import os, subprocess, sys, tempfile
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+if not x64:
+    print("TEST_BODYCAM_EOS_1440 V19 OK"); sys.exit(0)
+pre = os.path.abspath("../wine64-preloader")
+ldr = os.path.abspath("../wine64")
+pre32 = os.path.abspath("../../build32/wine64-preloader")
+ldr32 = os.path.abspath("../../build32/wine64")
+exe = os.path.abspath("test_bodycam_eos_1440.exe")
+v19hook = os.path.abspath("anticheat_fix/eac_v19_hook.so")
+base_env = os.environ.copy()
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+def fail(msg):
+    print("FAIL: " + msg); sys.exit(1)
+# Test 8 (D1 + M1 + Proton order): EAC v1.9.0 contract via ROLE=5 (eac_v19_hook.so: dlopen ntdll.so PF_X+__wine_main,
+# PRCTL #3 on TID==PID, then ntdll.dll -> kernel32.dll -> kernelbase.dll per-section RW mmaps on TID==PID with pidfile + %gs)
+v19_runs = [(pre, ldr, "proton", ["--eos-gpa", "--check-ntdll-hook"]),
+            (pre, ldr, "kernel32", ["--eos-gpa"]),
+            (pre, ldr, "kernelbase", ["--eos-gpa"])]
+if os.path.exists(pre32) and os.path.exists(ldr32):
+    v19_runs.append((pre32, ldr32, "proton", ["--eos-gpa", "--check-ntdll-hook"]))
+for r_pre, r_ldr, mode, xargs in v19_runs:
+    lg = tempfile.NamedTemporaryFile(prefix="tt-v19-hook-", delete=False)
+    lg.close()
+    try:
+        e8 = base_env.copy()
+        e8["TITANIA_ANTICHEAT"] = "1"; e8["EAC_LAUNCHERDIR"] = "/nowhere"; e8["TITANIA_BUNDLED"] = "0"
+        e8["LD_PRELOAD"] = v19hook; e8["TT_V19_LOG"] = lg.name; e8["TT_V19_TARGET"] = mode
+        r8 = subprocess.run([r_pre, r_ldr, exe] + xargs, env=e8, capture_output=True, text=True)
+        ltxt = open(lg.name).read()
+        lines8 = ltxt.splitlines()
+        if r8.returncode != 0 or "EOS_GPA OK" not in r8.stdout:
+            fail("EAC v1.9.0 hook (%s, %s) failed rc=%d out=%r err=%r log=%r" % (mode, r_pre, r8.returncode, r8.stdout, r8.stderr, ltxt))
+        if "V19_ARMED ntdll.so pfx=1 wine_main=1 needed=0 pre_pe=0" not in ltxt or "V19_PE_BEFORE_NTSO" in ltxt:
+            fail("EAC v1.9.0 hook (%s, %s) bad arm log: %r" % (mode, r_pre, ltxt))
+        p3_idx = [i for i, l in enumerate(lines8) if l.startswith("V19_PRCTL3 orig=1 ")]
+        mm_idx = [i for i, l in enumerate(lines8) if l.startswith("V19_MMAP ")]
+        if not p3_idx or not mm_idx or p3_idx[0] > mm_idx[0]:
+            fail("EAC v1.9.0 (%s, %s) PE DLL mmapped before PRCTL #3: %r" % (mode, r_pre, ltxt))
+        seq, by_dll = [], {}
+        for i in mm_idx:
+            parts = lines8[i].split()
+            dll = parts[1]
+            kv = dict(p.split("=", 1) for p in parts[2:])
+            if kv.get("prot") != "3" or kv.get("fixed") != "1" or kv.get("orig") != "1" or kv.get("p3") != "1" or kv.get("pidfile") != "1" or kv.get("gs") != "1":
+                fail("EAC v1.9.0 (%s, %s) bad mmap attrs: %r" % (mode, r_pre, lines8[i]))
+            if not seq or seq[-1] != dll: seq.append(dll)
+            by_dll.setdefault(dll, []).append(int(kv["off"], 16))
+        if seq != ["ntdll.dll", "kernel32.dll", "kernelbase.dll"]:
+            fail("EAC v1.9.0 (%s, %s) wrong DLL mmap order: %r (want ntdll->kernel32->kernelbase)" % (mode, r_pre, seq))
+        for dll in ("ntdll.dll", "kernel32.dll", "kernelbase.dll"):
+            offs = by_dll.get(dll, [])
+            if len(offs) != 3 or offs[0] != 0 or offs[1] != 0x1000 or offs[2] <= 0x1000:
+                fail("EAC v1.9.0 per-section RW mmaps missing for %s: %r" % (dll, offs))
+        want_hooks = ("V19_HOOKED ntdll_on_k32 ", "V19_HOOKED kernel32_on_kb ") if mode == "proton" else ("V19_HOOKED " + mode + " ",)
+        for wh in want_hooks:
+            if wh not in ltxt:
+                fail("EAC v1.9.0 (%s, %s) missing %r in log: %r" % (mode, r_pre, wh, ltxt))
+    finally:
+        os.unlink(lg.name)
+# Test 8b: Negative invariants with ROLE=5 (plain non-EOS and TITANIA_EAC=0 never arm ntdll.so)
+for tag, extra in (("plain", {}), ("eac_off", {"TITANIA_EAC": "0", "EAC_LAUNCHERDIR": "/nowhere"})):
+    lg = tempfile.NamedTemporaryFile(prefix="tt-v19-neg-", delete=False)
+    lg.close()
+    try:
+        en = base_env.copy(); en.pop("EAC_LAUNCHERDIR", None); en["TITANIA_BUNDLED"] = "0"; en.update(extra)
+        en["LD_PRELOAD"] = v19hook; en["TT_V19_LOG"] = lg.name; en["TT_V19_TARGET"] = "kernel32"
+        rn = subprocess.run([pre, ldr, exe, "--plain-child", tag], env=en, capture_output=True, text=True)
+        ltxt = open(lg.name).read()
+        if rn.returncode != 0 or "PLAIN_CHILD OK" not in rn.stdout or "V19_ARMED" in ltxt or "V19_HOOKED" in ltxt:
+            fail("EAC v1.9.0 negative (%s) failed rc=%d out=%r log=%r" % (tag, rn.returncode, rn.stdout, ltxt))
+    finally:
+        os.unlink(lg.name)
+print("TEST_BODYCAM_EOS_1440 V19 OK")
 '
 run "test_s145_reds_tail_1440 (Push-185 lock-free get_dc_dpi_step + S145-OPEN-9/11/12 + S143-OPEN-12 + SIB-VK-32-PNEXT-CYCLE)" "TEST_S145_REDS_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_s145_reds_tail_1440.exe
 run "test_stubs_p2_w6_1440 (P2 Stubs Wave 6: shlwapi_ext, user32_ui_ext, user32_events EXINPUTSINK, user32_xlate SMTO marshal, hid IOCTLs, wgi hidraw, comdlg_extra, imm, msctf, dinput FFE)" "TEST_STUBS_P2_W6_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$FP 2>/dev/null; command rm -rf \"\$D\"" EXIT; mkdir -p "$D/in" "$D/hid/dev" "$D/hid/sys/class/hidraw/hidraw0" "$D/hid/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/0003:054C:0CE6.0001/hidraw/hidraw0" "$D/hid/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/0003:054C:0CE6.0001/input/input0" || exit 1; python3 -I -c "
@@ -8415,24 +8447,34 @@ try:
         base_env.update({"LD_PRELOAD": v19hook, "TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere"})
         for phase in ("cold", "warm"):
             lg = os.path.join(td, "v19-%s.log" % phase)
-            env = base_env.copy(); env["TT_V19_LOG"] = lg
-            r = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            env = base_env.copy(); env["TT_V19_LOG"] = lg; env["TT_V19_TARGET"] = "proton"
+            r = subprocess.run(cmd + ["--proton-hook"], env=env, capture_output=True, text=True)
             ltxt = open(lg).read() if os.path.exists(lg) else ""
+            lines = ltxt.splitlines()
             if r.returncode != 0 or "TEST_BODYCAM_EAC_1440 OK" not in r.stdout:
                 fail("%s run failed rc=%d out=%r err=%r log=%r" % (phase, r.returncode, r.stdout, r.stderr, ltxt))
             if "V19_ARMED ntdll.so pfx=1 wine_main=1 needed=0 pre_pe=0" not in ltxt or "V19_PE_BEFORE_NTSO" in ltxt:
                 fail("%s bad x64 arm log: %r" % (phase, ltxt))
-            by_dll = {}
-            for line in ltxt.splitlines():
-                if not line.startswith("V19_MMAP "): continue
+            if "V19_HOOKED ntdll_on_k32 " not in ltxt or "V19_HOOKED kernel32_on_kb " not in ltxt:
+                fail("%s missing Proton-order EAC hooks: %r" % (phase, ltxt))
+            p3_idx = [i for i, l in enumerate(lines) if l.startswith("V19_PRCTL3 orig=1 ")]
+            mm_idx = [i for i, l in enumerate(lines) if l.startswith("V19_MMAP ")]
+            if not p3_idx or not mm_idx or p3_idx[0] > mm_idx[0]:
+                fail("%s PE DLL mmapped before PRCTL #3: %r" % (phase, ltxt))
+            seq, by_dll = [], {}
+            for i in mm_idx:
+                line = lines[i]
                 parts = line.split()
                 dll = parts[1]
                 kv = dict(p.split("=", 1) for p in parts[2:])
                 off, prot, fixed = int(kv["off"], 16), int(kv["prot"]), int(kv["fixed"])
-                if (prot & 4) or fixed != 1 or prot != 3:
-                    fail("%s spurious mmap on %s: %r" % (phase, dll, line))
+                if (prot & 4) or fixed != 1 or prot != 3 or kv.get("orig") != "1" or kv.get("p3") != "1" or kv.get("pidfile") != "1" or kv.get("gs") != "1":
+                    fail("%s spurious/bad mmap on %s: %r" % (phase, dll, line))
+                if not seq or seq[-1] != dll: seq.append(dll)
                 by_dll.setdefault(dll, []).append((off, prot, fixed))
-            for dll in ("ntdll.dll", "kernelbase.dll", "kernel32.dll"):
+            if seq != ["ntdll.dll", "kernel32.dll", "kernelbase.dll"]:
+                fail("%s wrong DLL mmap order: %r (want ntdll->kernel32->kernelbase)" % (phase, seq))
+            for dll in ("ntdll.dll", "kernel32.dll", "kernelbase.dll"):
                 ent = by_dll.get(dll, [])
                 if len(ent) != 3 or ent[0][0] != 0 or ent[1][0] != 0x1000 or ent[2][0] <= 0x1000:
                     fail("%s unexpected mmap sequence for %s: %r" % (phase, dll, ent))

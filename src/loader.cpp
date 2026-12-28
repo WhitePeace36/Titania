@@ -5755,15 +5755,16 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     close(fd);
     if (!ok) tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
 }
-/* Materialise loaded core/GUI builtin DLLs' (ntdll, kernelbase, kernel32, win32u, user32, gdi32) export directories
+/* Materialise loaded core/GUI builtin DLLs' (ntdll, kernel32, kernelbase, win32u, user32, gdi32) export directories
  * and back their headers, .text, .rdata, .pdata, and .rsrc with their system32 files (byte-for-byte identical except
  * ImageBase on page 0; .data's function table stays in memory untouched) so /proc/self/maps shows file-backed system
- * DLLs instead of anonymous r-xp regions (needed by EOS EAC, Denuvo Anti-Cheat, and other memory-map scanners). Core
- * base DLLs (ntdll, kernelbase, kernel32) are file-backed immediately in builtin_module() before entering PEB->Ldr;
- * this pass covers GUI DLLs loaded during tt_load_exe() while preserving any already-patched .text pages. */
+ * DLLs instead of anonymous r-xp regions (needed by EOS EAC, Denuvo Anti-Cheat, and other memory-map scanners).
+ * Non-EOS processes file-back ntdll/kernelbase/kernel32 eagerly in builtin_module(); EOS EAC games defer all of them
+ * to tt_anticheat_name_process() on TID==PID after PRCTL #3 in Wine/Proton order (ntdll -> kernel32 -> kernelbase),
+ * where EAC v1.9.0 patches ntdll inside kernel32.dll's header mmap and kernel32!GetProcAddress inside kernelbase.dll's. */
 void tt_builtin_file_back_base_dlls(void)
 {
-    for (const char *n : { "ntdll", "kernelbase", "kernel32", "win32u", "user32", "gdi32" }) {
+    for (const char *n : { "ntdll", "kernel32", "kernelbase", "win32u", "user32", "gdi32" }) {
         tt::module_loc loc = tt::with_module_by_name(n, [](tt_module *m) {
             return (m && m->builtin) ? tt::locate_module_locked(m) : tt::module_loc{};
         });
@@ -6659,8 +6660,11 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     mprotect(m->base, 0x1000, PROT_READ);
 #ifdef __x86_64__
     /* File-back core base DLLs before module_link() publishes them in PEB->Ldr so early-injected native threads
-     * see file-backed images immediately and later file-backing never clobbers early inline hooks. */
-    if (dir && (!strcmp(lname_noext, "ntdll") || !strcmp(lname_noext, "kernelbase") || !strcmp(lname_noext, "kernel32")))
+     * see file-backed images immediately and later file-backing never clobbers early inline hooks.
+     * EOS EAC games defer this to tt_anticheat_name_process() on TID==PID after PRCTL #3 (matching Wine/Proton). */
+    extern bool tt_anticheat_eos_game(void);
+    if (dir && !tt_anticheat_eos_game() &&
+        (!strcmp(lname_noext, "ntdll") || !strcmp(lname_noext, "kernelbase") || !strcmp(lname_noext, "kernel32")))
         file_back_one_dll(lazy_dir_at(lazy_dir_count - 1), m->name, m->size, /*published=*/false);
 #endif
     char wp[MAX_PATH];

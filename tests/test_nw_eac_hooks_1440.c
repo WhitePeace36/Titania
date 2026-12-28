@@ -416,7 +416,7 @@ static int check_all_nops(const BYTE *p, size_t n)
     return 1;
 }
 
-static int run_child_fb(int check_u32_thunk)
+static int run_child_fb(int check_thunks)
 {
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     HMODULE kb = GetModuleHandleA("kernelbase.dll");
@@ -432,13 +432,13 @@ static int run_child_fb(int check_u32_thunk)
     CHECK(check_all_nops(k32_gpa + 14, 10),
           "FILEBACK-CLOBBER: kernel32!GetProcAddress+14 patch was overwritten (first=%02x %02x)",
           k32_gpa[14], k32_gpa[15]);
-    CHECK(check_all_nops(kb_gpa, 6),
-          "FILEBACK-CLOBBER: kernelbase!GetProcAddress patch was overwritten (first=%02x %02x)",
-          kb_gpa[0], kb_gpa[1]);
     CHECK(check_all_nops(u32_kcb, 6),
           "FILEBACK-CLOBBER: user32 .text (u32_kcb+0x80) patch was overwritten (first=%02x %02x)",
           u32_kcb[0], u32_kcb[1]);
-    if (check_u32_thunk) {
+    if (check_thunks) {
+        CHECK(check_all_nops(kb_gpa, 6),
+              "FILEBACK-CLOBBER: materialized kernelbase!GetProcAddress thunk patch was overwritten (first=%02x %02x)",
+              kb_gpa[0], kb_gpa[1]);
         CHECK(check_all_nops(u32_iw, 6),
               "FILEBACK-CLOBBER: materialized user32!IsWindow thunk patch was overwritten (first=%02x %02x)",
               u32_iw[0], u32_iw[1]);
@@ -459,7 +459,7 @@ static int run_child_fb(int check_u32_thunk)
               "kernelbase!GetProcAddress not file-backed after early patch");
         CHECK(maps_has_vma(mbuf, (uintptr_t)u32_kcb, "r-x", "/user32.dll"),
               "user32 .text not file-backed after early patch");
-        if (check_u32_thunk) {
+        if (check_thunks) {
             CHECK(maps_has_vma(mbuf, (uintptr_t)u32_iw, "r-x", "/user32.dll"),
                   "user32!IsWindow thunk not file-backed after early patch");
         }
@@ -560,7 +560,7 @@ static void test_fileback_clobber_one(int with_relay)
         uintptr_t rva_u32_iw = (uintptr_t)GetProcAddress(pu32, "IsWindow") - (uintptr_t)pu32;
         CHECK(rva_u32_kcb != 0 && rva_u32_iw != 0, "resolve parent user32 rvas");
         CHECK(proc_mem_patch_nops(mfd, r_k32 + rva_k32 + 14, 10), "early /proc/pid/mem patch kernel32!GetProcAddress+14");
-        CHECK(proc_mem_patch_nops(mfd, r_kb + rva_kb, 6), "early /proc/pid/mem patch kernelbase!GetProcAddress");
+        if (with_relay) CHECK(proc_mem_patch_nops(mfd, r_kb + rva_kb, 6), "early /proc/pid/mem patch materialized kernelbase!GetProcAddress thunk");
         if (rva_u32_kcb) CHECK(proc_mem_patch_nops(mfd, r_u32 + rva_u32_kcb + 0x80, 6), "early /proc/pid/mem patch user32 .text (u32_kcb+0x80)");
         if (with_relay && rva_u32_iw) CHECK(proc_mem_patch_nops(mfd, r_u32 + rva_u32_iw, 6), "early /proc/pid/mem patch materialized user32!IsWindow thunk");
     }

@@ -529,22 +529,28 @@ void tt_anticheat_name_prepare(void)
 }
 void tt_anticheat_image_ready(bool mapped)   /* the main thread, the image loaded (or not) */
 {
-#ifdef __x86_64__
-    if (mapped) {
-        extern void tt_builtin_file_back_base_dlls(void);   /* loader.cpp */
-        tt_builtin_file_back_base_dlls();
-    }
-#endif
     extern void tt_lazy_dir_plans_end(void);   /* loader.cpp */
-    tt_lazy_dir_plans_end();
-    if (!eos_game()) return;
+    if (!eos_game()) {
+#ifdef __x86_64__
+        if (mapped) {
+            extern void tt_builtin_file_back_base_dlls(void);   /* loader.cpp */
+            tt_builtin_file_back_base_dlls();
+        }
+#endif
+        tt_lazy_dir_plans_end();
+        return;
+    }
 #ifdef __x86_64__
     if (mapped) game_main_teb = tt_teb();
 #endif
     __atomic_store_n(&game_image, mapped ? 1u : 2u, __ATOMIC_RELEASE);
     tt_futex_wake(&game_image, 1);
-    if (!mapped) return;
+    if (!mapped) {
+        tt_lazy_dir_plans_end();
+        return;
+    }
     while (!__atomic_load_n(&game_named, __ATOMIC_ACQUIRE)) tt_futex_wait(&game_named, 0, NULL);
+    tt_lazy_dir_plans_end();
 }
 void tt_anticheat_name_process(const char *exe)   /* the original thread, once the main thread runs */
 {
@@ -562,11 +568,13 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
 #ifdef __x86_64__
         /* Under Wine/Proton, ntdll.so was already dlopen()ed at main() entry (tt_anticheat_name_prepare) and %gs
          * already points to the thread's TEB (with matching ClientId.UniqueThread) when PRCTL #3 fires; afterwards
-         * Wine's loader attempts to dlopen x86_64-unix/{kernel32,kernelbase}.so on this thread, where a hooked
-         * dlopen reads TEB->PEB->Ldr and /proc/self/maps and patches kernel32!GetProcAddress. Borrow the parked
-         * main PE thread's TEB in %gs (temporarily aligning its TID fields to this thread's real TID), keep the
-         * idempotent tt_unixlib_preload_shim() fallback BEFORE PRCTL #3, then run the two failed dlopens and
-         * restore everything before waking the main thread (never log or call TEB-touching helpers while %gs is borrowed). */
+         * Wine's loader maps ntdll.dll -> kernel32.dll -> kernelbase.dll via libc!mmap (where EAC v1.9.0 patches
+         * ntdll inside kernel32.dll's header mmap and kernel32!GetProcAddress inside kernelbase.dll's header mmap)
+         * and attempts to dlopen x86_64-unix/{kernel32,kernelbase}.so on this thread. Borrow the parked main PE
+         * thread's TEB in %gs (temporarily aligning its TID fields to this thread's real TID), keep the idempotent
+         * tt_unixlib_preload_shim() fallback BEFORE PRCTL #3, then run tt_builtin_file_back_base_dlls() and the two
+         * failed dlopens after PRCTL #3, and restore everything before waking the main thread (never call
+         * TEB-touching helpers while %gs is borrowed). */
         bool gs_borrowed = false;
         std::string udir;
         sigset_t mask;
@@ -602,6 +610,8 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
 #endif
         prctl(PR_SET_NAME, comm_name.c_str(), 0, 0, 0);   /* the kernel keeps 15 characters, as for Wine */
 #ifdef __x86_64__
+        extern void tt_builtin_file_back_base_dlls(void);   /* loader.cpp */
+        tt_builtin_file_back_base_dlls();
         if (gs_borrowed) {
             for (const char *n : { "kernel32", "kernelbase" }) {
                 std::string so = udir + "/" + n + ".so";

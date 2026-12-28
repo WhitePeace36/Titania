@@ -183,7 +183,8 @@ int main(int argc, char **argv)
     }
 
     if (argc >= 2 && !strcmp(argv[1], "--eos-gpa")) {
-        check_cmdline_comm(want_cmd, want_comm, "--eos-gpa", NULL, NULL);
+        check_cmdline_comm(want_cmd, want_comm, "--eos-gpa",
+                           argc >= 3 ? argv[2] : NULL, NULL);
         check_teb_tids();
         check_ntdll_so_mapped(1);
 #ifdef _WIN64
@@ -191,11 +192,23 @@ int main(int argc, char **argv)
         CHECK(k32 != NULL);
         DWORD (WINAPI *gcpid)(void) = (DWORD (WINAPI *)(void))GetProcAddress(k32, "GetCurrentProcessId");
         CHECK(gcpid != NULL && gcpid() == GetCurrentProcessId());
+        FARPROC got_empty = GetProcAddress((HMODULE)(uintptr_t)0xe08, "");
+        if (got_empty != (FARPROC)(uintptr_t)0x1440e08ULL)
+            printf("  GetProcAddress(0xe08, \"\") = %p (want 0x1440e08)\n", (void *)got_empty);
+        CHECK(got_empty == (FARPROC)(uintptr_t)0x1440e08ULL);
         static const unsigned char sentinel[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
         FARPROC got = GetProcAddress((HMODULE)(uintptr_t)0xe08, (LPCSTR)sentinel);
         if (got != (FARPROC)(uintptr_t)0x1440e08ULL)
             printf("  GetProcAddress(0xe08, sentinel) = %p (want 0x1440e08)\n", (void *)got);
         CHECK(got == (FARPROC)(uintptr_t)0x1440e08ULL);
+        if (argc >= 3 && !strcmp(argv[2], "--check-ntdll-hook")) {
+            HMODULE nt = GetModuleHandleA("ntdll.dll");
+            int32_t (WINAPI *ny)(void) = nt ? (int32_t (WINAPI *)(void))GetProcAddress(nt, "NtYieldExecution") : NULL;
+            int32_t yr = ny ? ny() : 0;
+            if (yr != 0x1440E081)
+                printf("  NtYieldExecution() = 0x%x (want 0x1440E081)\n", (unsigned)yr);
+            CHECK(yr == 0x1440E081);
+        }
 #endif
         if (!fails) printf("EOS_GPA OK\n");
         return fails ? 1 : 0;

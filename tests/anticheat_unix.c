@@ -10,10 +10,12 @@
  *           with %gs = TEB, PEB->Ldr holding kernel32.dll and kernelbase.dll, /proc/self/maps backing
  *           kernel32.dll's export dir and GetProcAddress code, and a >=14-byte position-independent prologue at
  *           GetProcAddress (and on i386, no early dlopen on the original thread).
- *   ROLE 5  LD_PRELOAD EAC v1.9.0 two-hook interposer (dlopen + libc!mmap): arms ONLY when x86_64-unix/ntdll.so
- *           with PT_LOAD PF_X, __wine_main export, and zero DT_NEEDED loads before any PE DLL mmap(), then
- *           intercepts per-section mmap(base+0x1000, ..., PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_FIXED, fd, 0x1000)
- *           for kernel32.dll/kernelbase.dll and installs a raw-mprotect(RWX) detour on GetProcAddress(ForCaller). */
+ *   ROLE 5  LD_PRELOAD EAC v1.9.0 two-hook interposer (dlopen + prctl + libc!mmap): arms ONLY when
+ *           x86_64-unix/ntdll.so with PT_LOAD PF_X, __wine_main export, and zero DT_NEEDED loads before any
+ *           PE DLL mmap(), records PRCTL #3 (PR_SET_NAME) and per-section mmap() calls (TID==PID, post-PRCTL#3,
+ *           /tmp/eac_wine_pid_*, %gs TEB, ntdll -> kernel32 -> kernelbase order), and installs raw-mprotect(RWX)
+ *           detours on ntdll!NtYieldExecution (during kernel32.dll header mmap), kernel32!GetProcAddress
+ *           (during kernelbase.dll header mmap or kernel32.dll .text mmap), and kernelbase!GetProcAddressForCaller. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -23,8 +25,10 @@
 int fake_eac_client(void) { return 77; }
 #elif ROLE == 4 || ROLE == 5
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #if defined(__x86_64__)
@@ -37,18 +41,44 @@ static void *(*v_real_mmap)(void *, size_t, int, int, int, off_t);
 static void *(__attribute__((ms_abi)) *orig_gpa_tail)(void *, const char *);
 static void *__attribute__((ms_abi)) hook_gpa(void *h, const char *name)
 {
-    if (h == (void *)(uintptr_t)0xe08 && name && (uintptr_t)name >= 0x10000 &&
-        name[0] == 0 && name[1] == 1 && name[2] == 2)
+    if (h == (void *)(uintptr_t)0xe08 && name && (uintptr_t)name >= 0x10000 && name[0] == 0)
         return (void *)(uintptr_t)0x1440e08ULL;
     return orig_gpa_tail(h, name);
 }
 static void *(__attribute__((ms_abi)) *orig_gpafc_tail)(void *, const char *, void *);
 static void *__attribute__((ms_abi)) hook_gpafc(void *h, const char *name, void *caller)
 {
-    if (h == (void *)(uintptr_t)0xe08 && name && (uintptr_t)name >= 0x10000 &&
-        name[0] == 0 && name[1] == 1 && name[2] == 2)
+    if (h == (void *)(uintptr_t)0xe08 && name && (uintptr_t)name >= 0x10000 && name[0] == 0)
         return (void *)(uintptr_t)0x1440e08ULL;
     return orig_gpafc_tail(h, name, caller);
+}
+static int32_t __attribute__((ms_abi)) hook_nt_yield(void)
+{
+    return 0x1440E081;
+}
+static int w16_ieq(const uint16_t *w, unsigned bytes, const char *s)
+{
+    size_t n = strlen(s);
+    if (bytes != n * 2) return 0;
+    for (size_t i = 0; i < n; i++) {
+        uint16_t c = w[i];
+        if (c >= 'A' && c <= 'Z') c += 32;
+        if (c != (unsigned char)s[i]) return 0;
+    }
+    return 1;
+}
+static uint8_t *find_export_named(uint8_t *base, const char *want)
+{
+    uint32_t pe_off = *(const uint32_t *)(base + 0x3c);
+    uint32_t exp_rva = *(const uint32_t *)(base + pe_off + 0x88);
+    if (!exp_rva) return NULL;
+    uint32_t nnames = *(const uint32_t *)(base + exp_rva + 24);
+    const uint32_t *funcs = (const uint32_t *)(base + *(const uint32_t *)(base + exp_rva + 28));
+    const uint32_t *names = (const uint32_t *)(base + *(const uint32_t *)(base + exp_rva + 32));
+    const uint16_t *ords = (const uint16_t *)(base + *(const uint32_t *)(base + exp_rva + 36));
+    for (uint32_t i = 0; i < nnames; i++)
+        if (!strcmp((const char *)base + names[i], want)) return base + funcs[ords[i]];
+    return NULL;
 }
 static int check_pro14(const uint8_t *fn)
 {
@@ -88,17 +118,6 @@ static int install_detour(uint8_t *fn, void *dst_fn, void **tail_out)
 #if ROLE == 4
 #if defined(__x86_64__)
 
-static int w16_ieq(const uint16_t *w, unsigned bytes, const char *s)
-{
-    size_t n = strlen(s);
-    if (bytes != n * 2) return 0;
-    for (size_t i = 0; i < n; i++) {
-        uint16_t c = w[i];
-        if (c >= 'A' && c <= 'Z') c += 32;
-        if (c != (unsigned char)s[i]) return 0;
-    }
-    return 1;
-}
 static int maps_has_vma(const char *maps, uintptr_t addr, const char *perm, const char *suffix)
 {
     size_t slen = strlen(suffix);
@@ -114,19 +133,6 @@ static int maps_has_vma(const char *maps, uintptr_t addr, const char *perm, cons
         p = nl ? nl + 1 : NULL;
     }
     return 0;
-}
-static uint8_t *find_export_named(uint8_t *base, const char *want)
-{
-    uint32_t pe_off = *(const uint32_t *)(base + 0x3c);
-    uint32_t exp_rva = *(const uint32_t *)(base + pe_off + 0x88);
-    if (!exp_rva) return NULL;
-    uint32_t nnames = *(const uint32_t *)(base + exp_rva + 24);
-    const uint32_t *funcs = (const uint32_t *)(base + *(const uint32_t *)(base + exp_rva + 28));
-    const uint32_t *names = (const uint32_t *)(base + *(const uint32_t *)(base + exp_rva + 32));
-    const uint16_t *ords = (const uint16_t *)(base + *(const uint32_t *)(base + exp_rva + 36));
-    for (uint32_t i = 0; i < nnames; i++)
-        if (!strcmp((const char *)base + names[i], want)) return base + funcs[ords[i]];
-    return NULL;
 }
 static uint8_t *find_export_gpa(uint8_t *base) { return find_export_named(base, "GetProcAddress"); }
 #endif
@@ -252,13 +258,15 @@ void *dlopen(const char *path, int flags)
 #else /* ROLE == 5 */
 #if defined(__x86_64__)
 static void *(*v_real_dlopen)(const char *, int);
-static int v19_armed, v19_pre_pe;
+static int (*v_real_prctl)(int, unsigned long, unsigned long, unsigned long, unsigned long);
+static int v19_armed, v19_pre_pe, v19_prctl3, v19_ntdll_hdr, v19_k32_hdr;
 static __thread int v19_in_hook;
 
 __attribute__((constructor)) static void v19_init(void)
 {
     v_real_dlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
     v_real_mmap = (void *(*)(void *, size_t, int, int, int, off_t))dlsym(RTLD_NEXT, "mmap");
+    v_real_prctl = (int (*)(int, unsigned long, unsigned long, unsigned long, unsigned long))dlsym(RTLD_NEXT, "prctl");
 }
 static void v19_log_line(const char *logp, const char *line)
 {
@@ -268,6 +276,59 @@ static void v19_log_line(const char *logp, const char *line)
         if (write(fd, line, strlen(line)) < 0) {}
         close(fd);
     }
+}
+int prctl(int option, ...)
+{
+    va_list ap;
+    va_start(ap, option);
+    unsigned long a2 = va_arg(ap, unsigned long);
+    unsigned long a3 = va_arg(ap, unsigned long);
+    unsigned long a4 = va_arg(ap, unsigned long);
+    unsigned long a5 = va_arg(ap, unsigned long);
+    va_end(ap);
+    if (!v_real_prctl) v_real_prctl = (int (*)(int, unsigned long, unsigned long, unsigned long, unsigned long))dlsym(RTLD_NEXT, "prctl");
+    int r = v_real_prctl ? v_real_prctl(option, a2, a3, a4, a5) : (int)syscall(SYS_prctl, option, a2, a3, a4, a5);
+    const char *logp = getenv("TT_V19_LOG");
+    if (logp && r == 0 && option == PR_SET_NAME && a2 != 0 && syscall(SYS_gettid) == getpid()) {
+        const char *name = (const char *)a2;
+        if (strcmp(name, "wine64") != 0 && strcmp(name, "wine") != 0) {
+            __atomic_store_n(&v19_prctl3, 1, __ATOMIC_RELEASE);
+            char line[128];
+            snprintf(line, sizeof line, "V19_PRCTL3 orig=1 comm=%.15s\n", name);
+            v19_log_line(logp, line);
+        }
+    }
+    return r;
+}
+static uint8_t *v19_find_ldr_base(unsigned long gs, const char *want_dll)
+{
+    if (!gs || *(unsigned long *)(gs + 0x30) != gs) return NULL;
+    uint8_t *peb = *(uint8_t **)(gs + 0x60);
+    if (!peb) return NULL;
+    uint8_t *ldr = *(uint8_t **)(peb + 0x18);
+    if (!ldr) return NULL;
+    uint8_t *head = ldr + 0x10;
+    int guard = 0;
+    for (uint8_t *cur = *(uint8_t **)head; cur && cur != head && guard++ < 512; cur = *(uint8_t **)cur) {
+        uint8_t *base = *(uint8_t **)(cur + 0x30);
+        uint16_t blen = *(uint16_t *)(cur + 0x58);
+        const uint16_t *w = *(const uint16_t **)(cur + 0x60);
+        if (w && w16_ieq(w, blen, want_dll)) return base;
+    }
+    return NULL;
+}
+static int v19_patch_nt_stub(uint8_t *fn, void *dst_fn)
+{
+    if (!fn || fn[0] != 0x4C || fn[1] != 0x8B || fn[2] != 0xD1 || fn[3] != 0xB8) return 0;
+    uintptr_t ps = (uintptr_t)fn & ~(uintptr_t)0xFFF;
+    uintptr_t pe = ((uintptr_t)fn + 14 + 0xFFF) & ~(uintptr_t)0xFFF;
+    if (mprotect((void *)ps, pe - ps, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) return 0;
+    uint8_t patch[14] = { 0xFF, 0x25, 0, 0, 0, 0 };
+    uint64_t dst = (uint64_t)(uintptr_t)dst_fn;
+    memcpy(patch + 6, &dst, 8);
+    memcpy(fn, patch, 14);
+    mprotect((void *)ps, pe - ps, PROT_READ | PROT_EXEC);
+    return 1;
 }
 struct v19_phdr_res { int found, has_pfx, dt_needed, has_textrel; };
 static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *data)
@@ -379,31 +440,74 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                          dll, (unsigned long)off, (unsigned long)len, prot, fixed);
                 v19_log_line(logp, line);
             } else {
-                snprintf(line, sizeof line, "V19_MMAP %s off=0x%lx len=0x%lx prot=%d fixed=%d\n",
-                         dll, (unsigned long)off, (unsigned long)len, prot, fixed);
+                int orig = syscall(SYS_gettid) == getpid();
+                int p3 = __atomic_load_n(&v19_prctl3, __ATOMIC_ACQUIRE);
+                char pidf[64];
+                snprintf(pidf, sizeof pidf, "/tmp/eac_wine_pid_%X", (unsigned)getpid());
+                int pidfile = access(pidf, F_OK) == 0;
+                unsigned long gs = 0;
+                int gs_ok = 0;
+                if (syscall(SYS_arch_prctl, ARCH_GET_GS, &gs) == 0 && gs) {
+                    uint64_t want_wid = (uint64_t)(4u * (uint32_t)syscall(SYS_gettid) + 4u);
+                    if (*(unsigned long *)(gs + 0x30) == gs && *(unsigned long *)(gs + 0x60) != 0 &&
+                        *(const uint64_t *)(gs + 0x48) == want_wid &&
+                        *(const uint64_t *)(gs + 0x7E0) == want_wid &&
+                        *(const uint32_t *)(gs + 0x7F4) == (uint32_t)want_wid)
+                        gs_ok = 1;
+                }
+                snprintf(line, sizeof line, "V19_MMAP %s off=0x%lx len=0x%lx prot=%d fixed=%d orig=%d p3=%d pidfile=%d gs=%d\n",
+                         dll, (unsigned long)off, (unsigned long)len, prot, fixed, orig, p3, pidfile, gs_ok);
                 v19_log_line(logp, line);
+                int hdr_rw = (off == 0 && fixed &&
+                              (prot & (PROT_READ | PROT_WRITE)) == (PROT_READ | PROT_WRITE) && (prot & PROT_EXEC) == 0);
+                if (hdr_rw && orig && p3 && pidfile && gs_ok) {
+                    if (!strcmp(dll, "ntdll.dll")) __atomic_store_n(&v19_ntdll_hdr, 1, __ATOMIC_RELEASE);
+                    else if (!strcmp(dll, "kernel32.dll")) __atomic_store_n(&v19_k32_hdr, 1, __ATOMIC_RELEASE);
+                }
                 const char *target = getenv("TT_V19_TARGET");
-                if (target && off == 0x1000 && fixed &&
-                    (prot & (PROT_READ | PROT_WRITE)) == (PROT_READ | PROT_WRITE) && (prot & PROT_EXEC) == 0) {
-                    const char *want_sym = NULL;
-                    void *dst_fn = NULL;
-                    void **tail_out = NULL;
-                    if (!strcmp(target, "kernel32") && !strcmp(dll, "kernel32.dll")) {
-                        want_sym = "GetProcAddress";
-                        dst_fn = (void *)&hook_gpa;
-                        tail_out = (void **)&orig_gpa_tail;
-                    } else if (!strcmp(target, "kernelbase") && !strcmp(dll, "kernelbase.dll")) {
-                        want_sym = "GetProcAddressForCaller";
-                        dst_fn = (void *)&hook_gpafc;
-                        tail_out = (void **)&orig_gpafc_tail;
-                    }
-                    if (want_sym) {
-                        uint32_t fn_rva = v19_find_export_rva_fd(fd, want_sym);
-                        if (fn_rva >= 0x1000 && (size_t)(fn_rva - 0x1000) + 24 <= len) {
-                            uint8_t *fn = (uint8_t *)ret + (fn_rva - 0x1000);
-                            if (install_detour(fn, dst_fn, tail_out)) {
-                                snprintf(line, sizeof line, "V19_HOOKED %s rva=0x%x\n", target, fn_rva);
+                if (target && orig && p3 && pidfile && gs_ok) {
+                    if (!strcmp(target, "proton") && hdr_rw) {
+                        /* Real GE-Proton EAC v1.9.0 trigger order: patch ntdll inside kernel32.dll header mmap,
+                         * then patch kernel32!GetProcAddress inside kernelbase.dll header mmap. */
+                        if (!strcmp(dll, "kernel32.dll") && __atomic_load_n(&v19_ntdll_hdr, __ATOMIC_ACQUIRE)) {
+                            uint8_t *nt = v19_find_ldr_base(gs, "ntdll.dll");
+                            uint8_t *ny = nt ? find_export_named(nt, "NtYieldExecution") : NULL;
+                            if (ny && v19_patch_nt_stub(ny, (void *)&hook_nt_yield)) {
+                                snprintf(line, sizeof line, "V19_HOOKED ntdll_on_k32 rva=0x%x\n", (unsigned)(ny - nt));
                                 v19_log_line(logp, line);
+                            }
+                        } else if (!strcmp(dll, "kernelbase.dll") &&
+                                   __atomic_load_n(&v19_ntdll_hdr, __ATOMIC_ACQUIRE) &&
+                                   __atomic_load_n(&v19_k32_hdr, __ATOMIC_ACQUIRE)) {
+                            uint8_t *k32 = v19_find_ldr_base(gs, "kernel32.dll");
+                            uint8_t *gpa = k32 ? find_export_named(k32, "GetProcAddress") : NULL;
+                            if (gpa && install_detour(gpa, (void *)&hook_gpa, (void **)&orig_gpa_tail)) {
+                                snprintf(line, sizeof line, "V19_HOOKED kernel32_on_kb rva=0x%x\n", (unsigned)(gpa - k32));
+                                v19_log_line(logp, line);
+                            }
+                        }
+                    } else if (off == 0x1000 && fixed &&
+                               (prot & (PROT_READ | PROT_WRITE)) == (PROT_READ | PROT_WRITE) && (prot & PROT_EXEC) == 0) {
+                        const char *want_sym = NULL;
+                        void *dst_fn = NULL;
+                        void **tail_out = NULL;
+                        if (!strcmp(target, "kernel32") && !strcmp(dll, "kernel32.dll")) {
+                            want_sym = "GetProcAddress";
+                            dst_fn = (void *)&hook_gpa;
+                            tail_out = (void **)&orig_gpa_tail;
+                        } else if (!strcmp(target, "kernelbase") && !strcmp(dll, "kernelbase.dll")) {
+                            want_sym = "GetProcAddressForCaller";
+                            dst_fn = (void *)&hook_gpafc;
+                            tail_out = (void **)&orig_gpafc_tail;
+                        }
+                        if (want_sym) {
+                            uint32_t fn_rva = v19_find_export_rva_fd(fd, want_sym);
+                            if (fn_rva >= 0x1000 && (size_t)(fn_rva - 0x1000) + 24 <= len) {
+                                uint8_t *fn = (uint8_t *)ret + (fn_rva - 0x1000);
+                                if (install_detour(fn, dst_fn, tail_out)) {
+                                    snprintf(line, sizeof line, "V19_HOOKED %s rva=0x%x\n", target, fn_rva);
+                                    v19_log_line(logp, line);
+                                }
                             }
                         }
                     }
