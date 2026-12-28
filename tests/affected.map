@@ -19069,3 +19069,7 @@ tests/test_fuzz_r18_1440.c            ^test_fuzz_r18_1440\b
 src/winrt_classes_ext.cpp             ^test_tail_clean_1440\b
 src/crypt_cmsg_param.cpp              ^test_tail_clean_1440\b
 tests/test_tail_clean_1440.c          ^test_tail_clean_1440\b
+# test_fuzz_f32_1440: Pass-1 Win11 26100 Wave F32 (DInput8 .ffe RIFF FORC #123, PSDispatch lpolestr bounds #122)
+src/dinput.cpp                        ^test_fuzz_f32_1440\b
+src/oleaut32_typelib.cpp              ^test_fuzz_f32_1440\b
+tests/test_fuzz_f32_1440.c            ^test_fuzz_f32_1440\b

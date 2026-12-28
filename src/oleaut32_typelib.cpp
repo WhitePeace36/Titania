@@ -4095,15 +4095,25 @@ static std::u16string psoa_ndr_unmarshal_lpolestr(PsoaRd &r, DWORD *rpc_exc = nu
     std::u16string out;
     r.align(4);
     uint32_t max_c = r.u32(), off = r.u32(), act_c = r.u32();
-    if (!r.ok || off != 0 || act_c == 0 || act_c > max_c) {
-        r.ok = false;
+    if (!r.ok) {
         if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
         return out;
     }
-    size_t nb = 0;
-    if (!tt::checked_mul((size_t)act_c, sizeof(char16_t), &nb) || nb > r.len - r.pos || !tt::try_alloc_probe(nb)) {
+    /* Win11 26100 (Wave R12 / F32): conformant string bound/NUL failures raise RPC_S_INVALID_BOUND (1734). */
+    if (off != 0 || act_c == 0 || act_c > max_c) {
         r.ok = false;
-        if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+        if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_S_INVALID_BOUND;
+        return out;
+    }
+    size_t nb = 0;
+    if (!tt::checked_mul((size_t)act_c, sizeof(char16_t), &nb) || nb > r.len - r.pos) {
+        r.ok = false;
+        if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_S_INVALID_BOUND;
+        return out;
+    }
+    if (!tt::try_alloc_probe(nb)) {
+        r.ok = false;
+        if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_S_OUT_OF_MEMORY;
         return out;
     }
     out.resize(act_c);
@@ -4111,7 +4121,7 @@ static std::u16string psoa_ndr_unmarshal_lpolestr(PsoaRd &r, DWORD *rpc_exc = nu
     r.pos += nb;
     if (out.back() != 0) {
         r.ok = false;
-        if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+        if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_S_INVALID_BOUND;
         out.clear();
         return out;
     }
