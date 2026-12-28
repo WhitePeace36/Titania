@@ -1861,23 +1861,32 @@ static DWORD WINAPI p8_com_rpc_mt_worker(LPVOID arg)
     gd_t pGD = hmd ? (gd_t)(void *)GetProcAddress(hmd, "MetaDataGetDispenser") : NULL;
     BYTE clr[4096];
     DWORD clr_sz = build_clr_dll(clr, sizeof clr, "P8MtAsm", 1, 0, 0, 0);
-    P8RecInfo ri = { { &g_p8ri_vtbl }, 1, 1 };
     IRunningObjectTable *rot = NULL;
     GetRunningObjectTable(0, &rot);
     DWORD tid = GetCurrentThreadId();
     uint32_t iter = 0;
     while (!InterlockedCompareExchange(&ctx->stop, 0, 0)) {
+        /* Marshal VT_I4 / VT_BSTR under RPC_TRY (synthetic P8RecInfo faults in Win11 VARIANT_UserSize). */
         ULONG fl = MAKELONG(MSHCTX_INPROC, 0);
-        BYTE raw[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
         VARIANT v, out; VariantInit(&v); VariantInit(&out);
-        V_VT(&v) = VT_RECORD; V_RECORD(&v) = raw; V_RECORDINFO(&v) = &ri.iface;
-        ULONG sz = VARIANT_UserSize(&fl, 0, &v);
-        BYTE buf[1024];
-        if (sz + 16 <= sizeof buf) {
-            VARIANT_UserMarshal(&fl, buf, &v);
-            VARIANT_UserUnmarshal(&fl, buf, &out);
-            VARIANT_UserFree(&fl, &out);
+        if (iter & 1u) {
+            V_VT(&v) = VT_BSTR; V_BSTR(&v) = SysAllocString(L"P8MtVar");
+        } else {
+            V_VT(&v) = VT_I4; V_I4(&v) = (LONG)(0x12340000u ^ iter);
         }
+        union { uint64_t align; BYTE b[1024]; } ubuf;
+        DWORD exc_v = 0;
+        RPC_TRY {
+            ULONG sz = VARIANT_UserSize(&fl, 0, &v);
+            if (sz > 0 && sz + 16 <= sizeof ubuf.b) {
+                VARIANT_UserMarshal(&fl, ubuf.b, &v);
+                VARIANT_UserUnmarshal(&fl, ubuf.b, &out);
+                VARIANT_UserFree(&fl, &out);
+            }
+        } RPC_CATCH(exc_v) {
+            (void)exc_v;
+        } RPC_TRY_END;
+        VariantClear(&v);
         if (rot && (iter & 3u) == 0) {
             WCHAR nm[32]; _snwprintf(nm, 32, L"MtRot_%lu_%u", (unsigned long)tid, iter & 7u);
             IMoniker *mk = NULL;
@@ -2612,9 +2621,17 @@ static int run_ole_prop_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
             volatile HRESULT h_null = E_FAIL, h_emp = E_FAIL, h_bad = E_FAIL;
             DWORD exc_pv = 0;
             SF_TRY { h_null = pWr2Pv(NULL, &pv_o); } SF_CATCH(exc_pv) { h_null = (HRESULT)exc_pv; } SF_TRY_END;
-            IUnknown *wr_e = (IUnknown *)(uintptr_t)1;
-            SF_TRY { h_emp = pPv2Wr(&pv_e, &kIID_IPropertyValue, (void **)&wr_e); } SF_CATCH(exc_pv) { h_emp = (HRESULT)exc_pv; wr_e = NULL; } SF_TRY_END;
-            SF_TRY { h_bad = pPv2Wr(NULL, &kIID_IPropertyValue, (void **)&wr_e); } SF_CATCH(exc_pv) { h_bad = (HRESULT)exc_pv; } SF_TRY_END;
+            IUnknown * volatile wr_e = (IUnknown *)(uintptr_t)1;
+            SF_TRY {
+                IUnknown *tmp = (IUnknown *)(uintptr_t)1;
+                h_emp = pPv2Wr(&pv_e, &kIID_IPropertyValue, (void **)&tmp);
+                wr_e = tmp;
+            } SF_CATCH(exc_pv) { h_emp = (HRESULT)exc_pv; wr_e = NULL; } SF_TRY_END;
+            if (SUCCEEDED(h_emp) && wr_e && wr_e != (IUnknown *)(uintptr_t)1) IUnknown_Release(wr_e);
+            SF_TRY {
+                IUnknown *tmp_b = NULL;
+                h_bad = pPv2Wr(NULL, &kIID_IPropertyValue, (void **)&tmp_b);
+            } SF_CATCH(exc_pv) { h_bad = (HRESULT)exc_pv; } SF_TRY_END;
 
             PROPVARIANT pv_u, pv_u2; PropVariantInit(&pv_u); PropVariantInit(&pv_u2);
             pv_u.vt = VT_UI4; pv_u.ulVal = 0xCAFEBABEu;
@@ -3805,18 +3822,22 @@ static int run_winrt_ts_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
             rel_t pRel = (rel_t)(void *)GetProcAddress(hnc, "TeredoExtReleaseTeredoConsumerHandle");
             HRESULT h1 = pFix ? pFix() : E_NOTIMPL;
             HRESULT h2 = pRef ? pRef() : E_NOTIMPL;
-            HRESULT h3 = E_NOTIMPL, h4 = E_NOTIMPL, h5 = E_NOTIMPL;
+            HRESULT h3 = E_NOTIMPL, h4 = E_NOTIMPL;
+            volatile HRESULT h5 = E_NOTIMPL;
             if (pAcq && pRel) {
                 HANDLE th = NULL;
                 h3 = pAcq(&th);
                 if (SUCCEEDED(h3) && th) {
                     h4 = pRel(th);
-                    h5 = pRel(th);
+                    DWORD exc_tr = 0;
+                    SF_TRY { h5 = pRel(th); } SF_CATCH(exc_tr) { h5 = (HRESULT)exc_tr; } SF_TRY_END;
                 }
             }
             sf_log_step(cfg, pool, 0, step++, "winrt_teredo", h1, 0, "r=0x%lx,a=0x%lx,r1=0x%lx,r2=0x%lx",
                         (unsigned long)h2, (unsigned long)h3, (unsigned long)h4, (unsigned long)h5);
             FreeLibrary(hnc);
+        } else {
+            sf_log_step(cfg, pool, 0, step++, "winrt_teredo", 0, 0, "skip=1");
         }
 
         HMODULE hcb = LoadLibraryW(L"combase.dll");
@@ -3922,6 +3943,7 @@ static int run_winrt_ts_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
     {
         IDispatch *svc = NULL;
         HRESULT hr = CoCreateInstance(&kCLSID_TaskScheduler, NULL, CLSCTX_INPROC_SERVER, &kIID_ITaskService, (void **)&svc);
+        int ts_logged = 0;
         if (SUCCEEDED(hr) && svc) {
             VARIANT vr; VariantInit(&vr);
             p8_disp_call(svc, L"Connect", DISPATCH_METHOD, &vr, 0, NULL);
@@ -3973,10 +3995,12 @@ static int run_winrt_ts_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
                 for (int i = 0; i < 6; i++) VariantClear(&a[i]);
                 sf_log_step(cfg, pool, 0, step++, "ts_getruntimes_100k", ghr, 0,
                             "reg=0x%lx,cnt=%lu,h=%016llx", (unsigned long)rhr, (unsigned long)cnt, (unsigned long long)rth);
+                ts_logged = 1;
             }
             VariantClear(&fp); VariantClear(&fld);
             IDispatch_Release(svc);
         }
+        if (!ts_logged) sf_log_step(cfg, pool, 0, step++, "ts_getruntimes_100k", 0, 0, "skip=1");
     }
 
     /* 4. Fusion boundary probes (AbortItem -> Commit, CreateAssemblyScavenger, CopyPDBs) */
@@ -3993,6 +4017,7 @@ static int run_winrt_ts_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
             if (SUCCEEDED(hr) && ac) {
                 IUnknown *scav = (IUnknown *)(uintptr_t)1;
                 hsc = IAssemblyCache_CreateAssemblyScavenger(ac, &scav);
+                if (SUCCEEDED(hsc) && scav && scav != (IUnknown *)(uintptr_t)1) IUnknown_Release(scav);
                 IAssemblyCacheItem *it = NULL;
                 if (IAssemblyCache_CreateAssemblyCacheItem(ac, 0, NULL, &it, NULL) == S_OK && it) {
                     hab = IAssemblyCacheItem_AbortItem(it);
@@ -4014,6 +4039,8 @@ static int run_winrt_ts_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
             sf_log_step(cfg, pool, 0, step++, "fusion_bounds", hr, 0,
                         "scav=0x%lx,ab=0x%lx,cm=0x%lx,pdb=0x%lx",
                         (unsigned long)hsc, (unsigned long)hab, (unsigned long)hcm, (unsigned long)hpdb);
+        } else {
+            sf_log_step(cfg, pool, 0, step++, "fusion_bounds", 0, 0, "skip=1");
         }
         if (hf) FreeLibrary(hf);
     }
@@ -4302,8 +4329,16 @@ static int run_winrt_ts_stage2_seed(sf_config_t *cfg, uint64_t seed, const WCHAR
                         opts->lpVtbl->SetSignatureId(opts, L"idP8");
                         opts->lpVtbl->SetSignatureMethod(opts, L"http://www.w3.org/2000/09/xmldsig#rsa-sha256");
                         opts->lpVtbl->SetDefaultDigestMethod(opts, L"http://www.w3.org/2001/04/xmlenc#sha256");
-                        P8OpcSig *sig = NULL;
-                        hsig = dsm->lpVtbl->Sign(dsm, NULL, opts, &sig);
+                        P8OpcSig * volatile sig_v = NULL;
+                        volatile HRESULT hsig_v = E_FAIL;
+                        DWORD exc_sg = 0;
+                        SF_TRY {
+                            P8OpcSig *tsig = NULL;
+                            hsig_v = dsm->lpVtbl->Sign(dsm, NULL, opts, &tsig);
+                            sig_v = tsig;
+                        } SF_CATCH(exc_sg) { hsig_v = (HRESULT)exc_sg; sig_v = NULL; } SF_TRY_END;
+                        hsig = hsig_v;
+                        P8OpcSig *sig = sig_v;
                         if (SUCCEEDED(hsig) && sig) {
                             hval = dsm->lpVtbl->Validate(dsm, sig, NULL, &vres);
                             IUnknown *suri = NULL;

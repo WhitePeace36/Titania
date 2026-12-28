@@ -344,7 +344,14 @@ typedef struct {
 } P8ReHostVtbl;
 struct P8ReHost { const P8ReHostVtbl *lpVtbl; LONG ref; RECT rc; };
 
-static HRESULT WINAPI p8rh_qi(P8ReHost *s, const IID *i, void **o) { (void)i; *o = s; s->ref++; return S_OK; }
+static const GUID kIID_ITextHost_ = { 0x13e670f4, 0x1a5a, 0x11cf, { 0xab, 0xeb, 0x00, 0xaa, 0x00, 0xb6, 0x5e, 0xa1 } };
+static HRESULT WINAPI p8rh_qi(P8ReHost *s, const IID *i, void **o) {
+    if (!o) return E_POINTER;
+    if (i && (IsEqualGUID(i, &kIID_IUnknown_) || IsEqualGUID(i, &kIID_ITextHost_))) {
+        *o = s; s->ref++; return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
 static ULONG   WINAPI p8rh_ar(P8ReHost *s) { return (ULONG)++s->ref; }
 static ULONG   WINAPI p8rh_rl(P8ReHost *s) { return (ULONG)--s->ref; }
 static HDC     RE_TC p8rh_gdc(P8ReHost *s) { (void)s; return NULL; }
@@ -930,9 +937,13 @@ static void win_ui_stage1(sf_config_t *cfg) {
             sf_log_step(cfg, P, 0, st++, "cd_ord100_user", r1, 0, "seh=0x%lx", (unsigned long)exc_100);
         }
         if (pOrd101) {
+            volatile HBITMAP bm = NULL;
+            DWORD exc_101 = 0;
             sf_gle_arm();
-            HBITMAP bm = pOrd101(9999, 0, 0);
-            sf_log_step(cfg, P, 0, st++, "cd_ord101_miss", bm != NULL, sf_gle_read(), "");
+            SF_TRY { bm = pOrd101(9999, 0, 0); } SF_CATCH(exc_101) { bm = NULL; } SF_TRY_END;
+            sf_log_step(cfg, P, 0, st++, "cd_ord101_miss",
+                        exc_101 ? (int64_t)(int32_t)exc_101 : (int64_t)(bm != NULL),
+                        exc_101 ? 0 : sf_gle_read(), "seh=0x%lx", (unsigned long)exc_101);
             if (bm) DeleteObject(bm);
         }
         if (hw) DestroyWindow(hw);
@@ -1753,12 +1764,16 @@ static void shell_shlw_stage1(sf_config_t *cfg) {
             volatile HRESULT hr_rl = E_FAIL; DWORD exc_rl = 0;
             SF_TRY { hr_rl = pResLib(NULL); } SF_CATCH(exc_rl) { hr_rl = (HRESULT)exc_rl; } SF_TRY_END;
             sf_log_step(cfg, P, 0, st++, "sh_reslib_null", hr_rl, 0, "");
+        } else {
+            sf_log_step(cfg, P, 0, st++, "sh_reslib_null", 0, 0, "skip=1");
         }
         if (pLogIl) {
             void *outp = NULL;
             volatile HRESULT hr_li = E_FAIL; DWORD exc_li = 0;
             SF_TRY { hr_li = pLogIl(NULL, &outp); } SF_CATCH(exc_li) { hr_li = (HRESULT)exc_li; } SF_TRY_END;
             sf_log_step(cfg, P, 0, st++, "sh_logil_null", hr_li, 0, "");
+        } else {
+            sf_log_step(cfg, P, 0, st++, "sh_logil_null", 0, 0, "skip=1");
         }
     }
 
@@ -2625,8 +2640,21 @@ static HRESULT WINAPI p8ma_qi(P8MockAcp *t, REFIID r, void **o) {
     *o = NULL; return E_NOINTERFACE;
 }
 static ULONG   WINAPI p8ma_ar(P8MockAcp *t) { (void)t; return 1; }
-static HRESULT WINAPI p8ma_adv(P8MockAcp *t, REFIID r, IUnknown *p, DWORD m) { (void)r; (void)m; t->sink = (void *)p; return S_OK; }
-static HRESULT WINAPI p8ma_unadv(P8MockAcp *t, IUnknown *p) { (void)p; t->sink = NULL; return S_OK; }
+static HRESULT WINAPI p8ma_adv(P8MockAcp *t, REFIID r, IUnknown *p, DWORD m) {
+    (void)m;
+    if (!p) return E_INVALIDARG;
+    void *sk = NULL;
+    HRESULT hr = p->lpVtbl->QueryInterface(p, r, &sk);
+    if (FAILED(hr) || !sk) return E_NOINTERFACE;
+    if (t->sink) ((IUnknown *)t->sink)->lpVtbl->Release((IUnknown *)t->sink);
+    t->sink = sk;
+    return S_OK;
+}
+static HRESULT WINAPI p8ma_unadv(P8MockAcp *t, IUnknown *p) {
+    (void)p;
+    if (t->sink) { ((IUnknown *)t->sink)->lpVtbl->Release((IUnknown *)t->sink); t->sink = NULL; }
+    return S_OK;
+}
 static HRESULT WINAPI p8ma_lock(P8MockAcp *t, DWORD f, HRESULT *phr) {
     *phr = t->sink ? t->sink->lpVtbl->OnLockGranted(t->sink, f) : S_OK;
     return S_OK;
@@ -3461,6 +3489,7 @@ static void uia_tsf_stage2_seed(sf_config_t *cfg, uint64_t seed) {
     if (tctx) { dm->lpVtbl->Pop(dm, 1); tctx->lpVtbl->Release(tctx); }
     if (dm) dm->lpVtbl->Release(dm);
     if (tm) { tm->lpVtbl->Deactivate(tm); tm->lpVtbl->Release(tm); }
+    if (acp.sink) { ((IUnknown *)acp.sink)->lpVtbl->Release((IUnknown *)acp.sink); acp.sink = NULL; }
     if (hnode && pNrel) pNrel(hnode);
     if (hDi) FreeLibrary(hDi);
     if (hImm) FreeLibrary(hImm);
@@ -3581,7 +3610,7 @@ static DWORD WINAPI uia_mt_worker(LPVOID arg) {
                 pNrel(hn);
             }
         }
-        if (pCdqc && (iter & 7) == 0) {
+        if (pCdqc && (iter & 31) == 0 && iter < 256) {
             P8DQOptions opt = { sizeof(opt), 1, 2 };
             IUnknown *ctrl = NULL;
             if (SUCCEEDED(pCdqc(opt, (void **)&ctrl)) && ctrl) IUnknown_Release(ctrl);

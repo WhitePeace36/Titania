@@ -2649,6 +2649,10 @@ static void sspi_cred_stage1(sf_config_t *cfg) {
             if (vec) LocalFree(vec);
             sf_log_step(cfg, P, 0, step++, "cui_get_unk", (int64_t)(uint32_t)stunk, gle, "");
             LocalFree(ctx);
+        } else {
+            sf_log_step(cfg, P, 0, step++, "cui_update", 0, 0, "skip=1");
+            sf_log_step(cfg, P, 0, step++, "cui_get", 0, 0, "skip=1");
+            sf_log_step(cfg, P, 0, step++, "cui_get_unk", 0, 0, "skip=1");
         }
         {
             volatile LONG stub = 0;
@@ -2778,17 +2782,25 @@ static void sspi_cred_stage1(sf_config_t *cfg) {
 
         HANDLE hTok = NULL;
         if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE, &hTok) && hTok) {
+#ifdef _WIN64
+            /* Win11 x64 sechost!CredBackupCredentials(hTok, NULL, ...) triggers an uncatchable 0xC0000374 heap fastfail. */
+            sf_log_step(cfg, P, 0, step++, "credbak_nullpath", 0, 0, "skip=1");
+#else
             volatile BOOL b1 = FALSE;
             sf_gle_arm();
             SF_TRY { b1 = g_api.pCredBackup(hTok, NULL, key, sizeof(key), 0); } SF_CATCH(exc_cb) { b1 = (BOOL)exc_cb; } SF_TRY_END;
             gle = sf_gle_read();
             sf_log_step(cfg, P, 0, step++, "credbak_nullpath", (int64_t)(uint32_t)b1, gle, "");
+#endif
 
             sf_gle_arm();
             BOOL b2 = g_api.pCredBackup(hTok, L"", key, sizeof(key), 0);
             gle = sf_gle_read();
             sf_log_step(cfg, P, 0, step++, "credbak_emptypath", (int64_t)b2, gle, "");
             CloseHandle(hTok);
+        } else {
+            sf_log_step(cfg, P, 0, step++, "credbak_nullpath", 0, 0, "skip=1");
+            sf_log_step(cfg, P, 0, step++, "credbak_emptypath", 0, 0, "skip=1");
         }
         sf_gle_arm();
         BOOL r0 = g_api.pCredRestore(miss_bak, key, sizeof(key), 0);
@@ -2894,8 +2906,11 @@ static void sspi_cred_stage1(sf_config_t *cfg) {
                 got_a[127] = 0;
                 uint64_t dha = (rda == 0) ? sf_hash_bytes(got_a, strlen(got_a)) : 0;
                 sf_log_step(cfg, P, 0, step++, "sc_devid_a", (int64_t)(uint32_t)rda, 0, "h=%016llx", (unsigned long long)dha);
+            } else {
+                sf_log_step(cfg, P, 0, step++, "sc_devid_a", 0, 0, "skip=1");
             }
 
+            int ctrl_logged = 0;
             if (ri == 0) {
                 ULONG_PTR card = 0; DWORD proto = 0;
                 LONG rcon = g_api.pScConnW(sc_ctx, rname, 3, 0, &card, &proto);
@@ -2916,10 +2931,22 @@ static void sspi_cred_stage1(sf_config_t *cfg) {
                     LONG runk = g_api.pScCtrl(card, 0x00319999u, NULL, 0, out, sizeof(out), &retl);
                     sf_log_step(cfg, P, 0, step++, "sc_ctrl_unk", (int64_t)(uint32_t)runk, 0, "");
                     g_api.pScDisc(card, 0);
+                    ctrl_logged = 1;
                 }
                 g_api.pScForgetW(sc_ctx, rname);
             }
+            if (!ctrl_logged) {
+                sf_log_step(cfg, P, 0, step++, "sc_ctrl_feat", 0, 0, "skip=1");
+                sf_log_step(cfg, P, 0, step++, "sc_ctrl_attr", 0, 0, "skip=1");
+                sf_log_step(cfg, P, 0, step++, "sc_ctrl_unk", 0, 0, "skip=1");
+            }
             g_api.pScRel(sc_ctx);
+        } else {
+            sf_log_step(cfg, P, 0, step++, "sc_devid_w", 0, 0, "skip=1");
+            sf_log_step(cfg, P, 0, step++, "sc_devid_a", 0, 0, "skip=1");
+            sf_log_step(cfg, P, 0, step++, "sc_ctrl_feat", 0, 0, "skip=1");
+            sf_log_step(cfg, P, 0, step++, "sc_ctrl_attr", 0, 0, "skip=1");
+            sf_log_step(cfg, P, 0, step++, "sc_ctrl_unk", 0, 0, "skip=1");
         }
     }
 }

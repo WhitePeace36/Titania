@@ -416,12 +416,14 @@ typedef struct {
     HRESULT (WINAPI *WsCreateListener)(WS_CHANNEL_TYPE, WS_CHANNEL_BINDING, const WS_LISTENER_PROPERTY *, ULONG, const WS_SECURITY_DESCRIPTION *, WS_LISTENER **, WS_ERROR *);
     HRESULT (WINAPI *WsOpenListener)(WS_LISTENER *, const WS_STRING *, const WS_ASYNC_CONTEXT *, WS_ERROR *);
     HRESULT (WINAPI *WsCloseListener)(WS_LISTENER *, const WS_ASYNC_CONTEXT *, WS_ERROR *);
+    HRESULT (WINAPI *WsAbortListener)(WS_LISTENER *, WS_ERROR *);
     void    (WINAPI *WsFreeListener)(WS_LISTENER *);
     HRESULT (WINAPI *WsCreateChannel)(WS_CHANNEL_TYPE, WS_CHANNEL_BINDING, const WS_CHANNEL_PROPERTY *, ULONG, const WS_SECURITY_DESCRIPTION *, WS_CHANNEL **, WS_ERROR *);
     HRESULT (WINAPI *WsCreateChannelForListener)(WS_LISTENER *, const WS_CHANNEL_PROPERTY *, ULONG, WS_CHANNEL **, WS_ERROR *);
     HRESULT (WINAPI *WsAcceptChannel)(WS_LISTENER *, WS_CHANNEL *, const WS_ASYNC_CONTEXT *, WS_ERROR *);
     HRESULT (WINAPI *WsOpenChannel)(WS_CHANNEL *, const WS_ENDPOINT_ADDRESS *, const WS_ASYNC_CONTEXT *, WS_ERROR *);
     HRESULT (WINAPI *WsCloseChannel)(WS_CHANNEL *, const WS_ASYNC_CONTEXT *, WS_ERROR *);
+    HRESULT (WINAPI *WsAbortChannel)(WS_CHANNEL *, WS_ERROR *);
     HRESULT (WINAPI *WsShutdownSessionChannel)(WS_CHANNEL *, const WS_ASYNC_CONTEXT *, WS_ERROR *);
     void    (WINAPI *WsFreeChannel)(WS_CHANNEL *);
     HRESULT (WINAPI *WsCreateMessageForChannel)(WS_CHANNEL *, const WS_MESSAGE_PROPERTY *, ULONG, WS_MESSAGE **, WS_ERROR *);
@@ -652,12 +654,14 @@ static void init_apis(void) {
     LOAD_SYM(g_api.h_webservices, WsCreateListener, "WsCreateListener");
     LOAD_SYM(g_api.h_webservices, WsOpenListener, "WsOpenListener");
     LOAD_SYM(g_api.h_webservices, WsCloseListener, "WsCloseListener");
+    LOAD_SYM(g_api.h_webservices, WsAbortListener, "WsAbortListener");
     LOAD_SYM(g_api.h_webservices, WsFreeListener, "WsFreeListener");
     LOAD_SYM(g_api.h_webservices, WsCreateChannel, "WsCreateChannel");
     LOAD_SYM(g_api.h_webservices, WsCreateChannelForListener, "WsCreateChannelForListener");
     LOAD_SYM(g_api.h_webservices, WsAcceptChannel, "WsAcceptChannel");
     LOAD_SYM(g_api.h_webservices, WsOpenChannel, "WsOpenChannel");
     LOAD_SYM(g_api.h_webservices, WsCloseChannel, "WsCloseChannel");
+    LOAD_SYM(g_api.h_webservices, WsAbortChannel, "WsAbortChannel");
     LOAD_SYM(g_api.h_webservices, WsShutdownSessionChannel, "WsShutdownSessionChannel");
     LOAD_SYM(g_api.h_webservices, WsFreeChannel, "WsFreeChannel");
     LOAD_SYM(g_api.h_webservices, WsCreateMessageForChannel, "WsCreateMessageForChannel");
@@ -1866,15 +1870,27 @@ static WS_ELEMENT_DESCRIPTION g_p8_ws_elem = { &g_p8_ws_loc, &g_p8_ws_ns, WS_WSZ
 static WS_MESSAGE_DESCRIPTION g_p8_ws_desc = { &g_p8_ws_act, &g_p8_ws_elem };
 
 typedef struct {
-    WCHAR   url[128];
-    HRESULT hr;
+    WCHAR          url[128];
+    volatile LONG  refs;
+    HRESULT        hr;
 } p8_ws_cli_t;
+
+static void p8_ws_cli_release(p8_ws_cli_t *a) {
+    if (a && InterlockedDecrement(&a->refs) == 0) free(a);
+}
 
 static DWORD WINAPI p8_ws_np_cli_thread(void *arg) {
     p8_ws_cli_t *a = (p8_ws_cli_t *)arg;
     WS_CHANNEL *ch = NULL;
     WS_MESSAGE *msg = NULL;
-    HRESULT hr = g_api.WsCreateChannel(WS_CHANNEL_TYPE_DUPLEX_SESSION, WS_NAMEDPIPE_CHANNEL_BINDING, NULL, 0, NULL, &ch, NULL);
+    ULONG tm = 1500;
+    WS_CHANNEL_PROPERTY cprops[4] = {
+        { WS_CHANNEL_PROPERTY_CONNECT_TIMEOUT, &tm, sizeof(tm) },
+        { WS_CHANNEL_PROPERTY_SEND_TIMEOUT,    &tm, sizeof(tm) },
+        { WS_CHANNEL_PROPERTY_RECEIVE_TIMEOUT, &tm, sizeof(tm) },
+        { WS_CHANNEL_PROPERTY_CLOSE_TIMEOUT,   &tm, sizeof(tm) }
+    };
+    HRESULT hr = g_api.WsCreateChannel(WS_CHANNEL_TYPE_DUPLEX_SESSION, WS_NAMEDPIPE_CHANNEL_BINDING, cprops, 4, NULL, &ch, NULL);
     if (hr == S_OK) {
         WS_ENDPOINT_ADDRESS ep = { { (ULONG)wcslen(a->url), a->url }, NULL, NULL, NULL };
         hr = g_api.WsOpenChannel(ch, &ep, NULL, NULL);
@@ -1886,8 +1902,13 @@ static DWORD WINAPI p8_ws_np_cli_thread(void *arg) {
     }
     if (hr == S_OK) g_api.WsShutdownSessionChannel(ch, NULL, NULL);
     if (msg) g_api.WsFreeMessage(msg);
-    if (ch) { g_api.WsCloseChannel(ch, NULL, NULL); g_api.WsFreeChannel(ch); }
+    if (ch) {
+        if (hr != S_OK && g_api.WsAbortChannel) g_api.WsAbortChannel(ch, NULL);
+        g_api.WsCloseChannel(ch, NULL, NULL);
+        g_api.WsFreeChannel(ch);
+    }
     a->hr = hr;
+    p8_ws_cli_release(a);
     return 0;
 }
 
@@ -2253,37 +2274,66 @@ static void http_net_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_hn_en
                 _snwprintf(url, 128, L"net.pipe://localhost/p8s6_%lu_%llu_%u",
                            (unsigned long)GetCurrentProcessId(), (unsigned long long)seed, (unsigned)step);
                 WS_STRING ustr = { (ULONG)wcslen(url), url };
+                ULONG tm = 1500;
+                WS_LISTENER_PROPERTY lprops[1] = {
+                    { WS_LISTENER_PROPERTY_CONNECT_TIMEOUT, &tm, sizeof(tm) }
+                };
+                WS_CHANNEL_PROPERTY sprops[3] = {
+                    { WS_CHANNEL_PROPERTY_SEND_TIMEOUT,    &tm, sizeof(tm) },
+                    { WS_CHANNEL_PROPERTY_RECEIVE_TIMEOUT, &tm, sizeof(tm) },
+                    { WS_CHANNEL_PROPERTY_CLOSE_TIMEOUT,   &tm, sizeof(tm) }
+                };
                 sf_gle_arm();
-                HRESULT hr = g_api.WsCreateListener(WS_CHANNEL_TYPE_DUPLEX_SESSION, WS_NAMEDPIPE_CHANNEL_BINDING, NULL, 0, NULL, &lst, NULL);
+                HRESULT hr = g_api.WsCreateListener(WS_CHANNEL_TYPE_DUPLEX_SESSION, WS_NAMEDPIPE_CHANNEL_BINDING, lprops, 1, NULL, &lst, NULL);
                 DWORD gle = sf_gle_read();
                 int got_ok = 0;
                 HRESULT chr = E_FAIL;
                 if (hr == S_OK && lst) {
                     hr = g_api.WsOpenListener(lst, &ustr, NULL, NULL);
                     if (hr == S_OK) {
-                        p8_ws_cli_t ca;
-                        memset(&ca, 0, sizeof(ca));
-                        wcscpy(ca.url, url);
-                        ca.hr = E_FAIL;
-                        HANDLE th = CreateThread(NULL, 0, p8_ws_np_cli_thread, &ca, 0, NULL);
-                        if (g_api.WsCreateChannelForListener(lst, NULL, 0, &srv, NULL) == S_OK &&
-                            g_api.WsAcceptChannel(lst, srv, NULL, NULL) == S_OK) {
-                            g_api.WsCreateMessageForChannel(srv, NULL, 0, &msg, NULL);
-                            g_api.WsCreateHeap(32768, 0, NULL, 0, &heap, NULL);
-                            const WS_MESSAGE_DESCRIPTION *descs[1] = { &g_p8_ws_desc };
-                            WCHAR *got = NULL;
-                            if (msg && heap &&
-                                g_api.WsReceiveMessage(srv, msg, descs, 1, WS_RECEIVE_REQUIRED_MESSAGE,
-                                                       WS_READ_REQUIRED_POINTER, heap, &got, sizeof(got), NULL, NULL, NULL) == S_OK &&
-                                got && wcscmp(got, L"P8S6PipeOk") == 0) {
-                                got_ok = 1;
+                        p8_ws_cli_t *ca = (p8_ws_cli_t *)calloc(1, sizeof(*ca));
+                        HANDLE th = NULL;
+                        if (ca) {
+                            wcscpy(ca->url, url);
+                            ca->refs = 2; /* main + worker */
+                            ca->hr = E_FAIL;
+                            /* Create server channel before spawning client so WsAcceptChannel is ready promptly. */
+                            HRESULT cr_srv = g_api.WsCreateChannelForListener(lst, sprops, 3, &srv, NULL);
+                            th = CreateThread(NULL, 0, p8_ws_np_cli_thread, ca, 0, NULL);
+                            if (!th) p8_ws_cli_release(ca);
+                            if (th && cr_srv == S_OK && srv && g_api.WsAcceptChannel(lst, srv, NULL, NULL) == S_OK) {
+                                g_api.WsCreateMessageForChannel(srv, NULL, 0, &msg, NULL);
+                                g_api.WsCreateHeap(32768, 0, NULL, 0, &heap, NULL);
+                                const WS_MESSAGE_DESCRIPTION *descs[1] = { &g_p8_ws_desc };
+                                WCHAR *got = NULL;
+                                if (msg && heap &&
+                                    g_api.WsReceiveMessage(srv, msg, descs, 1, WS_RECEIVE_REQUIRED_MESSAGE,
+                                                           WS_READ_REQUIRED_POINTER, heap, &got, sizeof(got), NULL, NULL, NULL) == S_OK &&
+                                    got && wcscmp(got, L"P8S6PipeOk") == 0) {
+                                    got_ok = 1;
+                                }
                             }
+                            /* Close server session channel BEFORE joining client so Win11 WsCloseChannel(ch) cannot deadlock. */
+                            if (msg) { g_api.WsFreeMessage(msg); msg = NULL; }
+                            if (srv) {
+                                if (got_ok) g_api.WsShutdownSessionChannel(srv, NULL, NULL);
+                                else if (g_api.WsAbortChannel) g_api.WsAbortChannel(srv, NULL);
+                                g_api.WsCloseChannel(srv, NULL, NULL);
+                                g_api.WsFreeChannel(srv);
+                                srv = NULL;
+                            }
+                            if (heap) { g_api.WsFreeHeap(heap); heap = NULL; }
+                            if (th) {
+                                if (WaitForSingleObject(th, 3000) != WAIT_OBJECT_0) {
+                                    if (g_api.WsAbortListener) g_api.WsAbortListener(lst, NULL);
+                                    if (WaitForSingleObject(th, 2000) == WAIT_OBJECT_0) chr = ca->hr;
+                                } else {
+                                    chr = ca->hr;
+                                }
+                                CloseHandle(th);
+                            }
+                            p8_ws_cli_release(ca);
                         }
-                        if (th) { WaitForSingleObject(th, INFINITE); CloseHandle(th); }
-                        chr = ca.hr;
-                        if (msg) g_api.WsFreeMessage(msg);
-                        if (srv) { g_api.WsCloseChannel(srv, NULL, NULL); g_api.WsFreeChannel(srv); }
-                        if (heap) g_api.WsFreeHeap(heap);
                     }
                     g_api.WsCloseListener(lst, NULL, NULL);
                     g_api.WsFreeListener(lst);
@@ -3601,16 +3651,18 @@ static void web_xml_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_web_en
                 HRESULT hr = IWebBrowser2_Navigate(wb, bu, &empty, &empty, &empty, &empty);
                 SysFreeString(bu);
                 int host_ok = 0;
-                for (int i = 0; i < 40; i++) {
-                    MSG m;
-                    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
-                    BSTR cur = NULL;
-                    if (IWebBrowser2_get_LocationURL(wb, &cur) == S_OK && cur) {
-                        int ready = (wcsncmp(cur, L"http://", 7) == 0);
-                        SysFreeString(cur);
-                        if (ready) break;
+                if (SUCCEEDED(hr)) {
+                    for (int i = 0; i < 40; i++) {
+                        MSG m;
+                        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+                        BSTR cur = NULL;
+                        if (IWebBrowser2_get_LocationURL(wb, &cur) == S_OK && cur) {
+                            int ready = (wcsncmp(cur, L"http://", 7) == 0);
+                            SysFreeString(cur);
+                            if (ready) break;
+                        }
+                        Sleep(5);
                     }
-                    Sleep(5);
                 }
                 IDispatch *disp = NULL;
                 if (IWebBrowser2_get_Document(wb, &disp) == S_OK && disp) {
@@ -4375,19 +4427,26 @@ static void wmi_odbc_stage2_seed(sf_config_t *cfg, uint64_t seed, uint16_t ldap_
                     HRESULT hr = IWbemServices_CreateClassEnum(svc, NULL, WBEM_FLAG_DEEP, NULL, &en);
                     int cnt = 0, has_proc = 0, has_os = 0, all_cls = 1;
                     if (hr == S_OK && en) {
-                        for (int k = 0; k < 2048; k++) {
-                            IWbemClassObject *co = NULL; ULONG got = 0;
-                            if (IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &co, &got) != S_OK || got == 0 || !co) break;
-                            cnt++;
-                            VARIANT g, c; VariantInit(&g); VariantInit(&c);
-                            if (IWbemClassObject_Get(co, L"__GENUS", 0, &g, NULL, NULL) == S_OK &&
-                                (g.vt != VT_I4 || g.lVal != WBEM_GENUS_CLASS)) all_cls = 0;
-                            if (IWbemClassObject_Get(co, L"__CLASS", 0, &c, NULL, NULL) == S_OK && c.vt == VT_BSTR && c.bstrVal) {
-                                if (_wcsicmp(c.bstrVal, L"Win32_Process") == 0) has_proc = 1;
-                                if (_wcsicmp(c.bstrVal, L"Win32_OperatingSystem") == 0) has_os = 1;
+                        while (cnt < 2048) {
+                            IWbemClassObject *batch[64];
+                            ULONG got = 0;
+                            HRESULT nhr = IEnumWbemClassObject_Next(en, 2000, 64, batch, &got);
+                            if (FAILED(nhr) || got == 0) break;
+                            for (ULONG bi = 0; bi < got; bi++) {
+                                IWbemClassObject *co = batch[bi];
+                                if (!co) continue;
+                                cnt++;
+                                VARIANT g, c; VariantInit(&g); VariantInit(&c);
+                                if (IWbemClassObject_Get(co, L"__GENUS", 0, &g, NULL, NULL) == S_OK &&
+                                    (g.vt != VT_I4 || g.lVal != WBEM_GENUS_CLASS)) all_cls = 0;
+                                if (IWbemClassObject_Get(co, L"__CLASS", 0, &c, NULL, NULL) == S_OK && c.vt == VT_BSTR && c.bstrVal) {
+                                    if (_wcsicmp(c.bstrVal, L"Win32_Process") == 0) has_proc = 1;
+                                    if (_wcsicmp(c.bstrVal, L"Win32_OperatingSystem") == 0) has_os = 1;
+                                }
+                                VariantClear(&g); VariantClear(&c);
+                                IWbemClassObject_Release(co);
                             }
-                            VariantClear(&g); VariantClear(&c);
-                            IWbemClassObject_Release(co);
+                            if (nhr == WBEM_S_FALSE) break;
                         }
                         IEnumWbemClassObject_Release(en);
                     }
@@ -4444,7 +4503,7 @@ static void wmi_odbc_stage2_seed(sf_config_t *cfg, uint64_t seed, uint16_t ldap_
                     int got1 = 0;
                     if (hr == S_OK && en) {
                         IWbemClassObject *co = NULL; ULONG got = 0;
-                        if (IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &co, &got) == S_OK && got == 1 && co) {
+                        if (IEnumWbemClassObject_Next(en, 2000, 1, &co, &got) == S_OK && got == 1 && co) {
                             got1 = 1;
                             IWbemClassObject_Release(co);
                         }
