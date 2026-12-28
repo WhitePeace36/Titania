@@ -1484,6 +1484,8 @@ int tt_explorer_main(void)
     LONG before = __atomic_load_n(&factory_refs, __ATOMIC_ACQUIRE);
     HRESULT hr = reg(&CLSID_ShellWindows_, &factory, 4 /* CLSCTX_LOCAL_SERVER */, 1 /* REGCLS_MULTIPLEUSE */, &cookie);
     if (hr < 0) return 2;
+    /* Passive COM host: downgrade prefix-live.lock so services.exe cannot deadlock with a service caching IShellWindows. */
+    { extern void tt_prefix_live_passive(void); tt_prefix_live_passive(); }
     LONG own = __atomic_load_n(&factory_refs, __ATOMIC_ACQUIRE) - before;   /* the registration's references */
     typedef UINT_PTR (WINAPI *settimer_t)(HWND, UINT_PTR, UINT, void *);
     fn<settimer_t>("user32", "SetTimer")(nullptr, 0, 1000, nullptr);

@@ -2604,6 +2604,32 @@ bool local_service(const GUID &clsid, WCHAR *out, DWORD bytes)
     a8[i] = 0;
     return get(std::string("Software\\Classes\\AppID\\") + a8, "LocalService", out, bytes);
 }
+bool appid_interactive_user(const GUID &clsid)
+{
+    typedef LONG (WINAPI *rgv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    rgv_t rgv = fn<rgv_t>("advapi32", "RegGetValueW");
+    if (!rgv) return false;
+    HANDLE hklm = (HANDLE)(LONG_PTR)(int)0x80000002;
+    auto get = [&](const std::string &sub, const char *val, WCHAR *buf, DWORD bytes) -> bool {
+        WCHAR key[256], name[32];
+        tt_utf8_to_utf16(sub.c_str(), -1, key, 256);
+        tt_utf8_to_utf16(val, -1, name, 32);
+        DWORD n = bytes;
+        if (!rgv(hklm, key, name, 2u /* RRF_RT_REG_SZ */, nullptr, buf, &n) && buf[0]) return true;
+        DWORD alt = sizeof(void *) == 8 ? 0x00020000u : 0x00010000u;
+        n = bytes;
+        return !rgv(hklm, key, name, 2u | alt, nullptr, buf, &n) && buf[0];
+    };
+    char g[40]; guid_str(clsid, g);
+    WCHAR appid[64], runas[64];
+    if (!get(std::string("Software\\Classes\\CLSID\\") + g, "AppID", appid, sizeof appid) || appid[0] != '{') return false;
+    char a8[64]; size_t i = 0;
+    for (; appid[i] && i < 63; i++) a8[i] = (char)appid[i];
+    a8[i] = 0;
+    if (!get(std::string("Software\\Classes\\AppID\\") + a8, "RunAs", runas, sizeof runas)) return false;
+    tt::U8 ra(runas);
+    return ra.c_str() && !strcasecmp(ra.c_str(), "Interactive User");
+}
 /* Checks whether the PE executable named in a LocalServer32 command line matches the requested 32/64-bit server flag.
  * Returns 0 if unreadable/unknown, 32 for i386 (0x014C), 64 for x86-64 (0x8664). */
 int local_server_pe_bits(const WCHAR *cmd)
@@ -2696,7 +2722,7 @@ HRESULT service_class_object(const GUID &clsid, DWORD ctx, const WCHAR *svc_name
 }
 }
 
-extern __thread bool tt_spawn_deelevate, tt_spawn_no_job;
+extern __thread bool tt_spawn_deelevate, tt_spawn_no_job, tt_spawn_session1;
 HRESULT tt_orpc_local_class_object_ctx(const GUID &clsid, DWORD ctx, const GUID &iid, void **out)
 {
     if (tt_com_in_input_sync_call()) return (HRESULT)0x8001010Du; /* RPC_E_CANTCALLOUT_ININPUTSYNCCALL */
@@ -2738,6 +2764,7 @@ HRESULT tt_orpc_local_class_object_ctx(const GUID &clsid, DWORD ctx, const GUID 
     cp_t create_proc = fn<cp_t>("kernel32", "CreateProcessW");
     wait_t wait = fn<wait_t>("kernel32", "WaitForSingleObject");
     auto close_h = fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    const bool interactive = explorer || (clsid == CLSID_ShellWindows_) || appid_interactive_user(clsid);
     hr = CO_E_SERVER_EXEC_FAILURE_;
     for (int attempt = 0; attempt < 2; attempt++) {
         if (attempt == 1) {
@@ -2749,11 +2776,25 @@ HRESULT tt_orpc_local_class_object_ctx(const GUID &clsid, DWORD ctx, const GUID 
         struct STARTUPINFOW_ { DWORD cb; void *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, cb2; void *r2; HANDLE in, out, err; } si = {};
         si.cb = sizeof si;
         struct { HANDLE process, thread; DWORD pid, tid; } pi = {};
-        tt_spawn_deelevate = explorer;   /* Explorer runs with the user's filtered token, whoever starts it */
+        tt::UnwindUndo spawn_undo(
+            []() -> void * { return (void *)(uintptr_t)((tt_spawn_deelevate ? 1u : 0u) | (tt_spawn_session1 ? 2u : 0u) | (tt_spawn_no_job ? 4u : 0u)); },
+            [](void *v) {
+                uintptr_t f = (uintptr_t)v;
+                tt_spawn_deelevate = (f & 1u) != 0;
+                tt_spawn_session1 = (f & 2u) != 0;
+                tt_spawn_no_job = (f & 4u) != 0;
+            });
+        const bool prev_de = tt_spawn_deelevate, prev_s1 = tt_spawn_session1, prev_nj = tt_spawn_no_job;
+        tt_spawn_deelevate = interactive;   /* Explorer / Interactive User runs with the user's filtered token */
+        tt_spawn_session1 = interactive;    /* Explorer / Interactive User runs in Session 1, not Session 0 */
         tt_spawn_no_job = true;      /* RPCSS starts it on Windows */
         BOOL ok = create_proc(nullptr, cmd.get(), nullptr, nullptr, FALSE, 0, nullptr,
                               (const WCHAR *)u"C:\\windows\\system32" /* as RPCSS, not the client's directory */, &si, &pi);
-        tt_spawn_deelevate = tt_spawn_no_job = false;
+        spawn_undo.back();
+        tt_spawn_deelevate = prev_de;
+        tt_spawn_session1 = prev_s1;
+        tt_spawn_no_job = prev_nj;
+        spawn_undo.end();
         if (!ok) {
             TT_TRACE("COM: cannot start the server of {%08x-...}\n", clsid.d1);
             continue;

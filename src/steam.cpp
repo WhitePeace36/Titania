@@ -53,6 +53,7 @@
 #include <vector>
 
 extern const char *tt_prefix_run_dir(void);   /* orpc.cpp */
+extern bool tt_is_passive_explorer(const tt_procinfo &p);   /* services.cpp */
 
 bool tt_steam_game(const char *unix_exe);
 uint64_t tt_proc_start(pid_t pid);   /* hbroker.cpp */
@@ -395,6 +396,16 @@ void append_win_arg(std::string &out, const char *arg)
     out.push_back('"');
 }
 
+/* Passive Session-1 infrastructure processes that must not keep steam.exe alive after the game exits:
+ * passive explorer.exe hosts (services.cpp desktop / COM -Embedding / /Automation / /desktop) or another --builtin steam. */
+static bool is_passive_session1_host(const tt_procinfo &p)
+{
+    if (tt_is_passive_explorer(p)) return true;
+    const char *img = p.image.c_str(), *base = img;
+    for (const char *s = img; *s; s++) if (*s == '\\' || *s == '/') base = s + 1;
+    return !strcasecmp(base, "steam.exe") && p.cmd == "\"" TT_STEAM_EXE "\"";
+}
+
 /* The launcher's live children are all Titania service hosts or session-0 services (spawn_service_host uses
  * POSIX_SPAWN_SETSID, while StartService-launched user services and their session-0 children run via CreateProcessW
  * with session == 0 in tt_proclist): they are not the game, and services.exe/svchost.exe run while any user-session
@@ -419,8 +430,9 @@ static bool only_service_hosts_left(bool *until_exit, std::vector<pid_t> *pendin
             if (getsid((pid_t)c) != (pid_t)c) {
                 tt_procinfo pi;
                 bool known = c > 0 && tt_procinfo_of((DWORD)c, pi);
-                if (!known || pi.session != 0) other = true;
-                if ((known && pi.session != 0) ||
+                bool active_user = known && pi.session != 0 && !is_passive_session1_host(pi);
+                if (!known || active_user) other = true;
+                if (active_user ||
                     (!known && (c <= 0 || tt_pid_is_runtime_exe((pid_t)c) != 1))) {
                     *until_exit = true;
                 } else if (!known && pending) {
@@ -481,11 +493,62 @@ static void wait_pending_runtime(const std::vector<pid_t> &pending)
     if (ifd >= 0) close(ifd);
 }
 
+volatile sig_atomic_t steam_stop_sig;
+
+/* Event-driven wait for service-launched Session-1 prefix apps (e.g. EABackgroundService -> explorer.exe -Embedding
+ * -> EADesktop.exe -> game) that are not Linux descendants of steam.exe: blocks via pidfd_open + poll(-1),
+ * waking immediately on SIGTERM/SIGINT to forward stop signals. */
+static void wait_session1_prefix_procs(void)
+{
+    const DWORD self = (DWORD)getpid();
+    for (;;) {
+        std::vector<pid_t> active;
+        for (const tt_procinfo &p : tt_proclist()) {
+            if (!p.pid || p.pid == self || p.session == 0) continue;
+            if (is_passive_session1_host(p)) continue;
+            active.push_back((pid_t)p.pid);
+        }
+        if (active.empty()) break;
+
+        if (sig_atomic_t sig = steam_stop_sig) {
+            steam_stop_sig = 0;
+            for (pid_t pid : active) if (pid > 1) kill(pid, (int)sig);
+        }
+
+        std::vector<int> fds;
+        std::vector<struct pollfd> pf;
+        bool any_gone = false, all_tracked = true;
+#ifdef SYS_pidfd_open
+        for (pid_t pid : active) {
+            int fd = (int)syscall(SYS_pidfd_open, pid, 0);
+            if (fd >= 0) {
+                fds.push_back(fd);
+                pf.push_back({ fd, POLLIN, 0 });
+            } else if (errno == ESRCH) {
+                any_gone = true;
+                break;
+            } else {
+                all_tracked = false;
+            }
+        }
+#else
+        all_tracked = false;
+#endif
+        if (!any_gone && !steam_stop_sig && (!pf.empty() || !all_tracked)) {
+            while (poll(pf.empty() ? nullptr : pf.data(), (nfds_t)pf.size(), all_tracked ? -1 : 100) < 0 && errno == EINTR)
+                if (steam_stop_sig) break;
+        }
+        for (int fd : fds) close(fd);
+        while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    }
+}
+
 char steam_children_path[64];
 volatile sig_atomic_t steam_child_pid;
 void steam_sig_forward(int sig)
 {
     int saved = errno;
+    steam_stop_sig = sig;
     pid_t direct = (pid_t)steam_child_pid;
     if (direct > 1) kill(direct, sig);
     if (steam_children_path[0]) {
@@ -740,6 +803,7 @@ int tt_steam_launcher_main(int argc, char **argv)
         if (!until_exit) wait_pending_runtime(pending);
     }
     TT_TRACE("steam: launcher descendants finished (reaped=%u)\n", reaped);
+    wait_session1_prefix_procs();
 
     sigaction(SIGTERM, &old_term, NULL);
     sigaction(SIGINT, &old_int, NULL);

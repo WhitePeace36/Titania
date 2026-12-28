@@ -28,6 +28,7 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include "util/try_alloc.h"
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 #include "util/handle_rights.h"
@@ -3377,7 +3378,7 @@ static WINAPI NTSTATUS tt_RtlCreateUserProcess(const UNICODE_STRING *image_path,
                                                HANDLE parent, BOOLEAN inherit, HANDLE debug_port, HANDLE token,
                                                RTL_USER_PROC_INFO_ *info)
 {
-    (void)attrs; (void)proc_sd; (void)thr_sd; (void)parent; (void)debug_port; (void)token;
+    (void)attrs; (void)proc_sd; (void)thr_sd; (void)parent; (void)debug_port;
     NTSTATUS st = 0;
     if (!info || !probe_wr(info, sizeof(RTL_USER_PROC_INFO_), &st))
         return info ? st : ST_ACCESS_VIOLATION;
@@ -3425,9 +3426,36 @@ static WINAPI NTSTATUS tt_RtlCreateUserProcess(const UNICODE_STRING *image_path,
     if (has_dir) { wdir.resize(curdir.size() + 1, 0); memcpy(wdir.data(), curdir.data(), curdir.size() * 2); }
 
     KeepLastError keep;
+    extern NTSTATUS tt_spawn_token_enter(HANDLE tok, void **saved, void **held);
+    extern void *tt_spawn_token_current(void);
+    extern void tt_spawn_token_restore(void *saved);
+    extern void tt_spawn_token_drop(void *held);
+    tt::UnwindUndo tok_undo(nullptr, [](void *p) { if (p) tt_spawn_token_drop(p); });
+    tt::UnwindUndo sp_undo([]() -> void * { return tt_spawn_token_current(); },
+                           [](void *p) { tt_spawn_token_restore(p); });
+    void *tok_saved = nullptr, *tok_held = nullptr;
+    if (token) {
+        if (NTSTATUS tst = tt_spawn_token_enter(token, &tok_saved, &tok_held)) {
+            sp_undo.end();
+            tok_undo.end();
+            return tst;
+        }
+        tok_undo.held(tok_held);
+    } else {
+        sp_undo.end();
+        tok_undo.end();
+    }
     DWORD flags = 0x00000004 /* CREATE_SUSPENDED */ | (env ? 0x00000400u /* CREATE_UNICODE_ENVIRONMENT */ : 0u);
-    if (!fn(wapp.data(), has_cmd ? wcmd.data() : nullptr, nullptr, nullptr, inherit != 0, flags,
-            env, has_dir ? wdir.data() : nullptr, &si, &pi)) {
+    BOOL ok = fn(wapp.data(), has_cmd ? wcmd.data() : nullptr, nullptr, nullptr, inherit != 0, flags,
+                 env, has_dir ? wdir.data() : nullptr, &si, &pi);
+    if (tok_held) {
+        sp_undo.back();
+        tt_spawn_token_restore(tok_saved);
+        sp_undo.end();
+        tok_undo.end();
+        tt_spawn_token_drop(tok_held);
+    }
+    if (!ok) {
         DWORD e = tt_get_last_error();
         if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return ST_OBJECT_NAME_NOT_FOUND;
         if (e == ERROR_ACCESS_DENIED) return ST_ACCESS_DENIED;

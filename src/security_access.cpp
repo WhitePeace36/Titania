@@ -1226,13 +1226,15 @@ void tt_spawn_parent_leave(void)
     spawn_parent = nullptr;
 }
 int tt_process_token_fd(void) { uint32_t n; return tt_token_export_fd(process_token(), &n); }   /* our token for such a caller (hbroker.cpp) */
-/* a child in session 0: a session-0 parent's, unless CreateProcessAsUser's token is the console session's (review 277 M1) */
+/* a child in session 0: by spawn_token's session when a primary token is supplied, else the caller's session unless tt_spawn_session1 */
 bool tt_spawn_session0(void)
 {
-    if (!tt_session0 || tt_spawn_session1) return false;
-    if (!spawn_token) return true;
-    tt::ScopedLock l(spawn_token->lock);
-    return !spawn_token->other_session;
+    if (tt_spawn_session1) return false;
+    if (spawn_token) {
+        tt::ScopedLock l(spawn_token->lock);
+        return token_session(spawn_token) == 0;
+    }
+    return tt_session0;
 }
 /* the elevation a token blob gives its process: 1, 0, -1 (not a blob) */
 int tt_token_blob_elevated(const uint8_t *blob, uint32_t size)
@@ -1398,6 +1400,9 @@ void tt_spawn_token_leave(void *saved, void *held)
     spawn_token = (token *)saved;
     token_unref((token *)held);
 }
+void *tt_spawn_token_current(void) { return spawn_token; }
+void tt_spawn_token_restore(void *saved) { spawn_token = (token *)saved; }
+void tt_spawn_token_drop(void *held) { token_unref((token *)held); }
 
 static WINAPI BOOL tt_CreateProcessAsUserW(HANDLE tok, const WCHAR *app, WCHAR *cmd, void *pa, void *ta, BOOL inh, DWORD flags, void *env, const WCHAR *dir, void *si, void *pi)
 { return create_process_token(tok, app, cmd, pa, ta, inh, flags, env, dir, si, pi); }

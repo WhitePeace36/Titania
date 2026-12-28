@@ -3799,14 +3799,18 @@ static void *win_main_thread(void *p)
     /* about 2 ms in a small prefix, 4-6 ms with a 2 MB system.reg, nearly all of it the registry's load, which a
      * program that touches the registry pays anyway (review 77-78 F7: hello.exe +2.0 / +5.7 ms, a registry
      * user +0.5 / +0.4 ms) */
-    if (!tt_spawn_info || spawn_service) {   /* a child has its parent's block; a service the system's */
+    const bool user_reg_env = getenv("TITANIA_USER_REG_ENV") != nullptr;
+    if (user_reg_env) { extern void tt_unix_env_unset(const char *name); tt_unix_env_unset("TITANIA_USER_REG_ENV"); }
+    if (!tt_spawn_info || spawn_service || user_reg_env) {   /* a child has its parent's block; a service the system's; Session-0->1 restores HKCU\Environment */
         tt_registry_environment(false);
-        /* the prefix's computer name (GetComputerName's, from the registry: only now readable), and a local account's
-         * domain is the computer, as Windows sets it at logon (bug: COMPUTERNAME=TITANIA, no USERDOMAIN) */
-        std::string cn = tt_fp::computer_name();
-        tt_env_set("COMPUTERNAME", cn.c_str());
-        tt_env_set("USERDOMAIN", cn.c_str()); tt_env_set("USERDOMAIN_ROAMINGPROFILE", cn.c_str());
-        tt_env_set("LOGONSERVER", ("\\\\" + cn).c_str());
+        if (!tt_spawn_info || spawn_service) {
+            /* the prefix's computer name (GetComputerName's, from the registry: only now readable), and a local account's
+             * domain is the computer, as Windows sets it at logon (bug: COMPUTERNAME=TITANIA, no USERDOMAIN) */
+            std::string cn = tt_fp::computer_name();
+            tt_env_set("COMPUTERNAME", cn.c_str());
+            tt_env_set("USERDOMAIN", cn.c_str()); tt_env_set("USERDOMAIN_ROAMINGPROFILE", cn.c_str());
+            tt_env_set("LOGONSERVER", ("\\\\" + cn).c_str());
+        }
     }
     if (const char *h = getenv("TITANIA_TEST_HOOKS"); h && h[0] == '1')
         if (char *d = tt_env_get("TT_TEST_LOAD_DELAY_MS")) { int ms = atoi(d); free(d); if (ms > 0 && ms <= 5000) usleep((useconds_t)ms * 1000); }

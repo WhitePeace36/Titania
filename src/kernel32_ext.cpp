@@ -6958,6 +6958,15 @@ static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inhe
         vars[u"USERPROFILE"]  = { u"USERPROFILE",  svc_prof };
         vars[u"APPDATA"]      = { u"APPDATA",      svc_prof + u"\\AppData\\Roaming" };
         vars[u"LOCALAPPDATA"] = { u"LOCALAPPDATA", svc_prof + u"\\AppData\\Local" };
+    } else if (token && tt_session0) {
+        extern const char *tt_user_name(void);
+        if (WCHAR *uw = tt_u2w(tt_user_name(), -1)) {
+            std::u16string uprof = std::u16string(u"C:\\users\\") + (const char16_t *)uw;
+            free(uw);
+            vars[u"USERPROFILE"]  = { u"USERPROFILE",  uprof };
+            vars[u"APPDATA"]      = { u"APPDATA",      uprof + u"\\AppData\\Roaming" };
+            vars[u"LOCALAPPDATA"] = { u"LOCALAPPDATA", uprof + u"\\AppData\\Local" };
+        }
     }
 
     size_t total_chars = 1;

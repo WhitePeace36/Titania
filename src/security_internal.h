@@ -332,7 +332,7 @@ bool sd_measure_headers(const SD_ *sd, int expect_rel, unsigned any, DWORD need[
 stored_t stored_sd(int fd, const char *upath);
 token *thread_token(tt_thread *t)   /* + a reference, or NULL */;
 token *token_copy(token *src, DWORD kind);
-void token_of_user(token *t);
+void token_of_user(token *t, bool force_user = true);
 std::vector<BYTE> token_default_dacl(token *t);
 int token_groups(const token *t, group_def *out);
 int token_groups(group_def *out);

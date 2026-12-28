@@ -2344,6 +2344,38 @@ static DWORD listed(const std::string &name)
     return whole && pid && start && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
 }
 DWORD tt_services_explorer_pid(void) { return tt_prefix && *tt_prefix ? listed("explorer") : 0; }
+/* Passive explorer.exe infrastructure processes (services.cpp desktop host, COM -Embedding / /Automation / /desktop):
+ * excluded from session-alive / steam.exe waits so services caching IShellWindows cannot deadlock at shutdown. */
+bool tt_is_passive_explorer(const tt_procinfo &p)
+{
+    DWORD ex = tt_services_explorer_pid();
+    if (ex && p.pid == ex) return true;
+    const char *img = p.image.c_str(), *base = img;
+    for (const char *s = img; *s; s++) if (*s == '\\' || *s == '/') base = s + 1;
+    if (strcasecmp(base, "explorer.exe") != 0) return false;
+    const char *c = p.cmd.c_str();
+    while (*c == ' ' || *c == '\t') c++;
+    if (*c == '"') {
+        c++;
+        while (*c && *c != '"') c++;
+        if (*c == '"') c++;
+    } else {
+        while (*c && *c != ' ' && *c != '\t') c++;
+    }
+    while (*c == ' ' || *c == '\t') c++;
+    if (!*c) return true;
+    while (*c) {
+        const char *tok = c;
+        while (*c && *c != ' ' && *c != '\t') c++;
+        size_t len = (size_t)(c - tok);
+        if ((len == 10 && (!strncasecmp(tok, "-Embedding", 10) || !strncasecmp(tok, "/Embedding", 10))) ||
+            (len == 11 && !strncasecmp(tok, "/Automation", 11)) ||
+            (len >= 8 && !strncasecmp(tok, "/desktop", 8) && (len == 8 || tok[8] == '=' || tok[8] == ',')))
+            return true;
+        while (*c == ' ' || *c == '\t') c++;
+    }
+    return false;
+}
 /* "pid start" of a host into <name>.pid: in place, one write of a fixed width, the file's time stays. Bug: each start of a
  * host made a new file, so a prefix changed whenever a program came after the last hosts' end. A regular file: older
  * versions replace it with a new one, never a link */
@@ -2774,8 +2806,7 @@ static bool session_starting(void)
 /* a program of the user's session runs or starts: what services.exe, the svchost.exe hosts and explorer.exe live for */
 bool tt_services_session_alive(void)
 {
-    DWORD ex = tt_services_explorer_pid();
-    for (const tt_procinfo &p : tt_proclist()) if (p.session && p.pid != (DWORD)getpid() && p.pid != ex) return true;
+    for (const tt_procinfo &p : tt_proclist()) if (p.session && p.pid != (DWORD)getpid() && !tt_is_passive_explorer(p)) return true;
     return session_starting();
 }
 /* Failure actions (SERVICE_CONFIG_FAILURE_ACTIONS), run by services.exe as by Windows' SCM. A service has failed when its

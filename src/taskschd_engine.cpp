@@ -62,6 +62,7 @@ const char *tt_rt_dir(void);
 void tt_token_elevate_process(void);          /* security.cpp */
 void tt_services_autostart(bool delayed);     /* services.cpp */
 DWORD tt_services_explorer_pid(void);         /* services.cpp */
+bool tt_is_passive_explorer(const tt_procinfo &p);   /* services.cpp */
 bool tt_services_session_alive(void);         /* services.cpp */
 unsigned tt_session_look_ms(void);
 int tt_caller_rights(void);                   /* security.cpp */
@@ -1017,8 +1018,8 @@ void serve(int c)
 /* a program of the user's session runs (the service hosts, session 0, do not keep each other alive) */
 bool program_runs(void)
 {
-    DWORD me = (DWORD)getpid(), ex = tt_services_explorer_pid();
-    for (auto &p : tt_proclist()) if (p.pid != me && p.pid != ex && p.session) return true;
+    DWORD me = (DWORD)getpid();
+    for (auto &p : tt_proclist()) if (p.pid != me && p.session && !tt_is_passive_explorer(p)) return true;
     return false;
 }
 bool session_alive(void) { return tt_services_session_alive(); }   /* ... or starts (bug: a program that still loaded did not count) */

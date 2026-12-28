@@ -2417,6 +2417,7 @@ struct spawn_opts {
     ws cmd;
     std::string cwd;
     ws envb;
+    bool env_explicit = false;
     int subsys = 0;
     bool batch = false;
     bool inherit = false;
@@ -2678,6 +2679,78 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         free(orig);
     }
     if (eos_bootstrapper && opt.cwd.empty()) { size_t sl = opt.exe.find_last_of('/'); if (sl != std::string::npos && sl) opt.cwd = opt.exe.substr(0, sl); }   /* a directory the caller names stays */
+
+    extern bool tt_spawn_session0(void);
+    auto envb_has_service_marker = [](const ws &envb) -> bool {
+        static const char16_t svc[] = u"TITANIA_SERVICE=";
+        for (const char16_t *p = envb.c_str(); *p; ) {
+            size_t n = std::char_traits<char16_t>::length(p);
+            if (n > 16 && !std::char_traits<char16_t>::compare(p, svc, 16)) return true;
+            p += n + 1;
+        }
+        return false;
+    };
+    const bool child_session0 = tt_spawn_session0() || envb_has_service_marker(opt.envb);
+    const bool leaving_session0 = tt_session0 && !child_session0;
+    std::vector<std::string> sess_env;
+    std::vector<std::string> explicit_win_keys;   /* uppercase ASCII keys explicitly supplied in lpEnvironment */
+    if (leaving_session0) {
+        extern std::vector<std::string> tt_session_env_load(void);
+        extern bool tt_env_host_only(const char *e);
+        sess_env = tt_session_env_load();
+        if (!sess_env.empty()) {
+            const char *te = getenv("TITANIA_TEST_ENV");
+            const bool test_env = te && !strcmp(te, "1");
+            auto up16 = [](char16_t c) { return c >= u'a' && c <= u'z' ? (char16_t)(c - 32) : c; };
+            auto has_win_key = [&](const ws &key) -> bool {
+                for (const char16_t *p = opt.envb.c_str(); *p; p += std::char_traits<char16_t>::length(p) + 1) {
+                    size_t n = std::char_traits<char16_t>::length(p);
+                    if (n <= key.size() || p[key.size()] != u'=') continue;
+                    size_t i = 0;
+                    for (; i < key.size(); i++) if (up16(p[i]) != up16(key[i])) break;
+                    if (i == key.size()) return true;
+                }
+                return false;
+            };
+            if (opt.env_explicit) {
+                for (const char16_t *p = opt.envb.c_str(); *p; p += std::char_traits<char16_t>::length(p) + 1) {
+                    size_t n = std::char_traits<char16_t>::length(p);
+                    size_t eq = 1;
+                    while (eq < n && p[eq] != u'=') eq++;
+                    if (eq < n) {
+                        std::string k;
+                        k.reserve(eq);
+                        for (size_t i = 0; i < eq; i++) {
+                            char16_t c = up16(p[i]);
+                            k.push_back(c < 0x80 ? (char)c : '?');
+                        }
+                        explicit_win_keys.push_back(std::move(k));
+                    }
+                }
+            }
+            if (opt.envb.empty()) opt.envb.push_back(u'\0');
+            auto add_win_entry = [&](const char *entry) {
+                const char *eq = strchr(entry, '=');
+                if (!eq || eq == entry) return;
+                ws key = Wu(std::string(entry, (size_t)(eq - entry)).c_str());
+                if (has_win_key(key)) return;
+                ws kv = Wu(entry);
+                opt.envb.insert(opt.envb.size() - 1, kv + ws(1, u'\0'));
+                if (opt.envb.size() > 1 && opt.envb[0] == u'\0') opt.envb.erase(0, 1);
+            };
+            std::vector<const char *> winenv;
+            for (const std::string &s : sess_env) {
+                const char *e = s.c_str();
+                if (!strncmp(e, "PATH=", 5) || !strncmp(e, "TEMP=", 5) || !strncmp(e, "TMP=", 4) || !strncmp(e, "TZ=", 3)) continue;
+                if (!strncmp(e, "TITANIA_SERVICES_ENV=", 21)) continue;
+                if (!strncmp(e, "TITANIA_WINENV_", 15) && e[15] && e[15] != '=') { winenv.push_back(e + 15); continue; }
+                if (!strncmp(e, "TITANIA_", 8) && !test_env) continue;
+                if (!test_env && tt_env_host_only(e)) continue;
+                add_win_entry(e);
+            }
+            for (const char *w : winenv) add_win_entry(w);
+        }
+    }
 
     /* inherited handles: the explicit PROC_THREAD_ATTRIBUTE_HANDLE_LIST / PS_ATTRIBUTE_HANDLE_LIST or every inheritable one */
     std::vector<tt_inherit_entry> inh;
@@ -3047,8 +3120,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (!inh_paths.empty()) memcpy((BYTE *)sh + paths_base, inh_paths.data(), inh_paths.size());
     if (r2_size) { memcpy((BYTE *)sh + r2_off, opt.reserved2, r2_size); sh->reserved2_off = r2_off; sh->reserved2_size = r2_size; }
     sh->flags |= TT_SPAWN_HAS_TOKEN;
-    extern bool tt_spawn_session0(void);
-    if (tt_spawn_session0()) sh->flags |= TT_SPAWN_SESSION0;   /* a service's child stays in session 0 (review 265b M1) */
+    if (child_session0) sh->flags |= TT_SPAWN_SESSION0;   /* a service's child stays in session 0 (review 265b M1) */
     /* DEBUG_PROCESS / DEBUG_ONLY_THIS_PROCESS, PS_ATTRIBUTE_DEBUG_PORT, or a debuggee's child that is debugged with it:
      * it waits for the port (debugapi.cpp) before any DllMain */
     bool has_explicit_dbg = opt.debug_port != nullptr;
@@ -3181,10 +3253,63 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         if (strncmp(*e, "TITANIA_SPAWN_FD=", 17) && strncmp(*e, "TITANIA_SPAWN_EXE_FD=", 21) &&
             strncmp(*e, "TITANIA_ORIG_LAUNCHER_HOST=", 27) &&
             strncmp(*e, "TITANIA_LANDLOCK_INHERITED=", 27) &&
-            strncmp(*e, "XDG_ACTIVATION_TOKEN=", 21) && !is_replaced_var(*e)) envp.push_back(*e);
+            strncmp(*e, "TITANIA_USER_REG_ENV=", 21) &&
+            strncmp(*e, "XDG_ACTIVATION_TOKEN=", 21) &&
+            !(leaving_session0 && !strncmp(*e, "TITANIA_SERVICES_ENV=", 21)) &&
+            !is_replaced_var(*e)) envp.push_back(*e);
     for (std::string &v : synced) envp.push_back(v.data());
+    std::vector<std::string> restored_explicit;
+    if (leaving_session0 && !sess_env.empty()) {
+        auto unix_key_exists = [&](const char *entry, size_t klen) -> bool {
+            for (const char *p : envp)
+                if (!strncmp(p, entry, klen) && p[klen] == '=') return true;
+            return false;
+        };
+        auto is_explicit_win_key = [&](const char *entry, size_t klen) -> bool {
+            if (explicit_win_keys.empty()) return false;
+            std::string up;
+            up.reserve(klen);
+            for (size_t i = 0; i < klen; i++) {
+                unsigned char c = (unsigned char)entry[i];
+                up.push_back((c >= 'a' && c <= 'z') ? (char)(c - 32) : (char)c);
+            }
+            for (const std::string &k : explicit_win_keys) if (k == up) return true;
+            return false;
+        };
+        auto find_win_var = [&](const char *name, size_t klen, std::string &out) -> bool {
+            ws key = Wu(std::string(name, klen).c_str());
+            auto up = [](char16_t c) { return c >= u'a' && c <= u'z' ? (char16_t)(c - 32) : c; };
+            for (const char16_t *p = opt.envb.c_str(); *p; p += std::char_traits<char16_t>::length(p) + 1) {
+                size_t n = std::char_traits<char16_t>::length(p);
+                if (n <= key.size() || p[key.size()] != u'=') continue;
+                size_t i = 0;
+                for (; i < key.size(); i++) if (up(p[i]) != up(key[i])) break;
+                if (i < key.size()) continue;
+                tt::U8 val((const WCHAR *)(p + key.size() + 1));
+                out = std::string(name, klen) + "=" + val.c_str();
+                return true;
+            }
+            return false;
+        };
+        for (std::string &v : sess_env) {
+            const char *e = v.c_str();
+            const char *eq = strchr(e, '=');
+            if (!eq || eq == e) continue;
+            size_t klen = (size_t)(eq - e);
+            if (is_replaced_var(e) || unix_key_exists(e, klen)) continue;
+            if (is_explicit_win_key(e, klen)) {
+                std::string val;
+                if (find_win_var(e, klen, val)) restored_explicit.push_back(std::move(val));
+                continue;
+            }
+            envp.push_back(v.data());
+        }
+        for (std::string &v : restored_explicit) envp.push_back(v.data());
+    }
     static char landlock_inh[] = "TITANIA_LANDLOCK_INHERITED=1";
     if (tt_landlock_is_active()) envp.push_back(landlock_inh);
+    static char user_reg_env_var[] = "TITANIA_USER_REG_ENV=1";
+    if (leaving_session0 && !opt.env_explicit) envp.push_back(user_reg_env_var);
     /* the foreground permission (Windows: a process the foreground one starts may take the foreground): an
      * xdg_activation token in its host environment, used by its first window */
     char act_tok[21 + TT_WL_TOKEN_MAX] = "XDG_ACTIVATION_TOKEN=";
@@ -3464,6 +3589,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     if (tt_spawn_token_is_impersonation()) { tt_set_last_error(1349 /* ERROR_BAD_TOKEN_TYPE */); return FALSE; }
     if (DWORD me = opt.batch ? 0 : tt_manifest_start_error(opt.exe.c_str())) { tt_set_last_error(me); return FALSE; }
     opt.envb = env ? env_block_from(env, (flags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) != 0) : env_block_of_parent();
+    opt.env_explicit = env != nullptr;
     opt.inherit = inherit != 0;
     tt::TryBuf job_list;
     if (flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) {
@@ -7584,6 +7710,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     if (pp.Environment) {
         SIZE_T env_sz = pp_avail >= offsetof(UP_RUPP_, EnvironmentSize) + sizeof(ULONG_PTR) ? pp.EnvironmentSize : 0;
         if (NTSTATUS st = read_pp_env(pp.Environment, env_sz, opt.envb)) return st;
+        opt.env_explicit = true;
     } else {
         opt.envb = env_block_of_parent();
     }

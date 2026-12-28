@@ -19970,3 +19970,20 @@ src/registry.cpp                      ^test_p7f_seq_fuzz_services_1440\b
 gen/skeleton.txt                      ^test_p7f_seq_fuzz_services_1440\b
 tests/seq_fuzz/seq_fuzz_common.h      ^test_p7f_seq_fuzz_services_1440\b
 tests/test_p7f_seq_fuzz_services_1440.c ^test_p7f_seq_fuzz_services_1440\b
+# test_swbf2_session1_1440: SWBF2/EA App Session-0 -> Session-1 + env restore + steam.cpp wait + WMI MSFT_Disk
+src/orpc.cpp                          ^test_swbf2_session1_1440\b
+src/shell_ext.cpp                     ^test_swbf2_session1_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_swbf2_session1_1440\b
+src/process_env.cpp                   ^test_swbf2_session1_1440\b
+src/spawn.cpp                         ^test_swbf2_session1_1440\b
+src/process.cpp                       ^test_swbf2_session1_1440\b
+src/explorer.cpp                      ^test_swbf2_session1_1440\b
+src/services.cpp                      ^test_swbf2_session1_1440\b
+src/taskschd_engine.cpp               ^test_swbf2_session1_1440\b
+src/steam.cpp                         ^test_swbf2_session1_1440\b
+src/wmi.cpp                           ^test_swbf2_session1_1440\b
+src/kernel32_ext.cpp                  ^test_swbf2_session1_1440\b
+src/security.cpp                      ^test_swbf2_session1_1440\b
+src/security_access.cpp               ^test_swbf2_session1_1440\b
+src/session.cpp                       ^test_swbf2_session1_1440\b
+tests/test_swbf2_session1_1440.c      ^test_swbf2_session1_1440\b

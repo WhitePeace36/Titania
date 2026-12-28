@@ -757,7 +757,7 @@ static WINAPI LONG tt_LsaGetLogonSessionData(const LsaLuid *luid, SecLogonSessio
     set_u16(d->LogonDomain, off_d, wd.c_str(), ld);
     set_u16(d->AuthenticationPackage, off_p, wp.c_str(), lp);
     d->LogonType = is_user ? 2u /* Interactive */ : 0u /* UndefinedLogonType */;
-    d->Session = is_user ? (tt_session_id()) : 0u;
+    d->Session = is_user ? 1u : 0u;
     d->Sid = blk + off_sid;
     memcpy(d->Sid, sid.b, sid.len);
     int64_t lt = session_logon_filetime();
@@ -2694,21 +2694,31 @@ static WINAPI BOOL tt_WTSQueryUserToken(ULONG session, HANDLE *out)
     info_t info = (info_t)tt_builtin_lookup("advapi32", "GetTokenInformation");
     HANDLE tok = nullptr;
     if (!((opt_t)tt_builtin_lookup("advapi32", "OpenProcessToken"))((HANDLE)(intptr_t)-1, 0x2 | 0x8 /* TOKEN_DUPLICATE | TOKEN_QUERY */, &tok)) return FALSE;
+    HANDLE dup = nullptr;
+    BOOL ok = ((dup_t)tt_builtin_lookup("advapi32", "DuplicateTokenEx"))(tok, 0xF01FF /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, &dup);
+    close(tok);
+    if (!ok) return FALSE;
+    extern void tt_token_of_user(HANDLE h);
+    tt_token_of_user(dup);
     const char *u = getenv("TITANIA_UAC");
     DWORD elevated = 0, got = 0;
-    if (u && *u && strcmp(u, "0") && info(tok, 20 /* TokenElevation */, &elevated, sizeof elevated, &got) && elevated) {
+    if (u && *u && strcmp(u, "0") && info(dup, 20 /* TokenElevation */, &elevated, sizeof elevated, &got) && elevated) {
         HANDLE linked = nullptr;
-        if (info(tok, 19 /* TokenLinkedToken */, &linked, sizeof linked, &got) && linked) { close(tok); tok = linked; }
+        if (info(dup, 19 /* TokenLinkedToken */, &linked, sizeof linked, &got) && linked) {
+            HANDLE ldup = nullptr;
+            if (((dup_t)tt_builtin_lookup("advapi32", "DuplicateTokenEx"))(linked, 0xF01FF /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, &ldup)) {
+                close(dup);
+                dup = ldup;
+            }
+            close(linked);
+        }
     }
-    BOOL ok = ((dup_t)tt_builtin_lookup("advapi32", "DuplicateTokenEx"))(tok, 0xF01FF /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, out);
-    close(tok);
-    extern void tt_token_of_user(HANDLE h);
-    if (ok) tt_token_of_user(*out);
+    *out = dup;
     DWORD console = 1;   /* the token is the console session's: CreateProcessAsUser with it starts a session-1 program */
-    if (ok && !((BOOL (WINAPI *)(HANDLE, int, void *, DWORD))tt_builtin_lookup("advapi32", "SetTokenInformation"))(*out, 12 /* TokenSessionId */, &console, sizeof console)) {
+    if (!((BOOL (WINAPI *)(HANDLE, int, void *, DWORD))tt_builtin_lookup("advapi32", "SetTokenInformation"))(*out, 12 /* TokenSessionId */, &console, sizeof console)) {
         DWORD e = tt_get_last_error(); close(*out); *out = nullptr; tt_set_last_error(e); return FALSE;
     }
-    return ok;
+    return TRUE;
 }
 
 /* Power management (powrprof.dll + ntdll!NtPowerInformation) lives in src/powrprof.cpp */
@@ -2987,7 +2997,7 @@ static WINAPI BOOL tt_WTSGetChildSessionId(ULONG *sid)
     bool en = false;
     { tt::ScopedLock l(wts_srv_lock); en = wts_child_sessions_enabled; }
     if (!en) { *sid = 0xFFFFFFFFu; tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
-    *sid = tt_session_id();
+    *sid = 1u;
     return TRUE;
 }
 static WINAPI BOOL tt_WTSActiveSessionExists(BOOL *active)
@@ -2999,13 +3009,13 @@ static WINAPI BOOL tt_WTSActiveSessionExists(BOOL *active)
 static WINAPI BOOL tt_IsInteractiveUserSession(ULONG sid, BOOL *interactive)
 {
     if (!interactive || !tt_mem_writable(interactive, sizeof(*interactive))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *interactive = (sid == tt_session_id()) ? TRUE : FALSE;
+    *interactive = (sid == 1u) ? TRUE : FALSE;
     return TRUE;
 }
 static WINAPI BOOL tt_QueryActiveSession(ULONG *sid)
 {
     if (!sid || !tt_mem_writable(sid, sizeof(*sid))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *sid = tt_session_id();
+    *sid = 1u;
     return TRUE;
 }
 static WINAPI BOOL tt_QueryUserToken(ULONG sid, HANDLE *tok) { return tt_WTSQueryUserToken(sid, tok); }

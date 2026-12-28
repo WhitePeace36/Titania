@@ -442,7 +442,7 @@ static const char *primary_key_prop(const std::string &cls)
         ieq(cls, "WmiMonitorBasicDisplayParams") || ieq(cls, "MSAcpi_ThermalZoneTemperature"))
         return "InstanceName";
     if (ieq(cls, "Win32_DeviceGuard")) return "InstanceIdentifier";
-    if (ieq(cls, "MSFT_Partition") || ieq(cls, "MSFT_PhysicalDisk")) return "ObjectId";
+    if (ieq(cls, "MSFT_Disk") || ieq(cls, "MSFT_Partition") || ieq(cls, "MSFT_PhysicalDisk")) return "ObjectId";
     return nullptr;
 }
 
@@ -477,7 +477,7 @@ static bool is_key_prop(const std::string &cls, const std::string &name)
         return ieq(name, "Antecedent") || ieq(name, "Dependent");
     if (ieq(cls, "Win32_NetworkAdapterSetting")) return ieq(name, "Element") || ieq(name, "Setting");
     if (ieq(cls, "Win32_DeviceGuard")) return ieq(name, "InstanceIdentifier");
-    if (ieq(cls, "MSFT_Partition") || ieq(cls, "MSFT_PhysicalDisk")) return ieq(name, "ObjectId");
+    if (ieq(cls, "MSFT_Disk") || ieq(cls, "MSFT_Partition") || ieq(cls, "MSFT_PhysicalDisk")) return ieq(name, "ObjectId");
     return false;
 }
 
@@ -1938,11 +1938,42 @@ static bool collect_deviceguard_ns(const std::string &cls, std::vector<object> &
 
 static bool collect_storage_ns(const std::string &cls, std::vector<object> &out)
 {
-    if (ieq(cls, "MSFT_PhysicalDisk")) {
+    if (ieq(cls, "MSFT_PhysicalDisk") || ieq(cls, "MSFT_Disk")) {
+        const bool is_disk = ieq(cls, "MSFT_Disk");
+        std::vector<tt_fp::disk> disks = tt_fp::physical_disks();
+        int sys_disk = !disks.empty() ? disks[0].number : 0;
         auto emit_disk = [&](int num, const std::string &model, const std::string &vendor, const std::string &serial,
                              const std::string &fw, unsigned long long size, unsigned lsec, unsigned psec,
                              int bus, int media) {
             std::string id = std::to_string(num);
+            std::string uid = !serial.empty() ? serial : id;
+            if (is_disk) {
+                object o; o.cls = "MSFT_Disk";
+                add_s(o, "ObjectId", "Disk:" + id);
+                add_s(o, "UniqueId", uid);
+                add_i(o, "Number", num, CIM_UINT32);
+                add_s(o, "FriendlyName", model);
+                add_s(o, "Model", model);
+                if (!vendor.empty()) add_s(o, "Manufacturer", vendor);
+                else add_null(o, "Manufacturer", CIM_STRING);
+                add_s(o, "SerialNumber", serial);
+                add_s(o, "FirmwareVersion", fw.empty() ? "1.0" : fw);
+                add_s(o, "Path", "\\\\?\\PhysicalDrive" + id);
+                add_u64(o, "Size", size);
+                add_u64(o, "AllocatedSize", size);
+                add_i(o, "LogicalSectorSize", lsec, CIM_UINT32);
+                add_i(o, "PhysicalSectorSize", psec, CIM_UINT32);
+                add_i(o, "BusType", bus, CIM_UINT16);
+                add_i(o, "PartitionStyle", 2, CIM_UINT16);   /* GPT */
+                add_b(o, "IsSystem", num == sys_disk);
+                add_b(o, "IsBoot", num == sys_disk);
+                add_b(o, "IsReadOnly", false);
+                add_b(o, "IsOffline", false);
+                add_i(o, "HealthStatus", 0, CIM_UINT16);
+                add_u16_arr(o, "OperationalStatus", { 2 });
+                out.push_back(std::move(o));
+                return;
+            }
             object o; o.cls = "MSFT_PhysicalDisk";
             add_s(o, "ObjectId", "PD:" + id);
             add_s(o, "DeviceId", id);
@@ -1952,7 +1983,7 @@ static bool collect_storage_ns(const std::string &cls, std::vector<object> &out)
             else add_null(o, "Manufacturer", CIM_STRING);
             add_s(o, "SerialNumber", serial);
             add_s(o, "FirmwareVersion", fw.empty() ? "1.0" : fw);
-            add_s(o, "UniqueId", !serial.empty() ? serial : id);
+            add_s(o, "UniqueId", uid);
             add_u64(o, "Size", size);
             add_u64(o, "AllocatedSize", size);
             add_u64(o, "LogicalSectorSize", lsec);
@@ -1977,7 +2008,6 @@ static bool collect_storage_ns(const std::string &cls, std::vector<object> &out)
             add_null(o, "SoftwareVersion", CIM_STRING);
             out.push_back(std::move(o));
         };
-        std::vector<tt_fp::disk> disks = tt_fp::physical_disks();
         if (!disks.empty()) {
             for (const tt_fp::disk &dk : disks) {
                 std::string base = "/sys/block/" + dk.name;
@@ -5635,7 +5665,7 @@ public:
             "__SystemSecurity", "MSFT_NetAdapter", "MSFT_NetIPAddress", "MSFT_NetIPInterface", "MSFT_NetRoute",
         };
         static const char *const kDefenderClasses[] = { "__SystemSecurity", "MSFT_MpComputerStatus", "MSFT_MpPreference" };
-        static const char *const kStorageClasses[] = { "__SystemSecurity", "MSFT_Partition", "MSFT_PhysicalDisk" };
+        static const char *const kStorageClasses[] = { "__SystemSecurity", "MSFT_Disk", "MSFT_Partition", "MSFT_PhysicalDisk" };
         static const char *const kDevGuardClasses[] = { "__SystemSecurity", "Win32_DeviceGuard" };
         static const char *const kRootClasses[] = { "__SystemSecurity", "__Namespace" };
 

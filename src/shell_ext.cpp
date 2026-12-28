@@ -7355,14 +7355,15 @@ static bool probe_opt_w_s32(const WCHAR *s, std::vector<WCHAR> &out)
 }
 static WINAPI BOOL tt_SHCreateProcessAsUserW(SHCREATEPROCESSINFOW_s32 *pscpi)
 {
-    if (!pscpi || !tt_mem_readable(pscpi, sizeof(*pscpi)) || pscpi->cbSize < sizeof(*pscpi)) {
+    SHCREATEPROCESSINFOW_s32 info;
+    if (!pscpi || !tt_peek_copy(&info, pscpi, sizeof(info)) || info.cbSize < sizeof(info)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     std::vector<WCHAR> file_buf, params_buf, dir_buf;
-    if (!probe_opt_w_s32(pscpi->pszFile, file_buf) ||
-        !probe_opt_w_s32(pscpi->pszParameters, params_buf) ||
-        !probe_opt_w_s32(pscpi->pszCurrentDirectory, dir_buf)) {
+    if (!probe_opt_w_s32(info.pszFile, file_buf) ||
+        !probe_opt_w_s32(info.pszParameters, params_buf) ||
+        !probe_opt_w_s32(info.pszCurrentDirectory, dir_buf)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -7383,15 +7384,25 @@ static WINAPI BOOL tt_SHCreateProcessAsUserW(SHCREATEPROCESSINFOW_s32 *pscpi)
     } else {
         cmd_buf = params_buf;
     }
+    const WCHAR *app = file_buf.empty() ? nullptr : file_buf.data();
+    WCHAR *cmd = cmd_buf.empty() ? nullptr : cmd_buf.data();
+    const WCHAR *dir = dir_buf.empty() ? nullptr : dir_buf.data();
+    if (info.hUserToken) {
+        auto cpau = (BOOL (WINAPI *)(HANDLE, const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *))
+            tt_builtin_lookup("advapi32", "CreateProcessAsUserW");
+        if (!cpau) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+        return cpau(info.hUserToken, app, cmd,
+                    info.lpProcessAttributes, info.lpThreadAttributes,
+                    info.bInheritHandles, info.dwCreationFlags, nullptr, dir,
+                    info.lpStartupInfo, info.lpProcessInformation);
+    }
     auto cp = (BOOL (WINAPI *)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *))
         tt_builtin_lookup("kernel32", "CreateProcessW");
     if (!cp) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-    return cp(file_buf.empty() ? nullptr : file_buf.data(),
-              cmd_buf.empty() ? nullptr : cmd_buf.data(),
-              pscpi->lpProcessAttributes, pscpi->lpThreadAttributes,
-              pscpi->bInheritHandles, pscpi->dwCreationFlags, nullptr,
-              dir_buf.empty() ? nullptr : dir_buf.data(),
-              pscpi->lpStartupInfo, pscpi->lpProcessInformation);
+    return cp(app, cmd,
+              info.lpProcessAttributes, info.lpThreadAttributes,
+              info.bInheritHandles, info.dwCreationFlags, nullptr, dir,
+              info.lpStartupInfo, info.lpProcessInformation);
 }
 
 /* ---- Assoc* / ChangeNotify / Token / Explorer ---- */

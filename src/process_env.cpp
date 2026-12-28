@@ -2922,7 +2922,7 @@ static void spawn_environment(void)
  * __GL_*, RADV_*, ...) and what Windows ports use as well (LANG, LC_*, TERM, EDITOR, PYTHON*, GTK_THEME). The GTK/GIO
  * module and schema paths, XMODIFIERS and systemd's per-unit ids are host-only too. TITANIA_WINENV_<NAME>=v gives a
  * Windows program <NAME>=v all the same (tt_init_environment). */
-static bool host_only_var(const char *e)
+bool tt_env_host_only(const char *e)
 {
     static const char *const names[] = { "HOME", "TMPDIR", "PWD", "OLDPWD", "SHLVL", "_", "SHELL", "USER", "LOGNAME", "MAIL",
                                          "LS_COLORS", "DISPLAY", "XAUTHORITY", "SESSION_MANAGER", "DESKTOP_SESSION",
@@ -2951,6 +2951,65 @@ static bool host_only_var(const char *e)
     }
     return false;
 }
+static bool session_env_skip(const char *e)
+{
+    static const char *const skip[] = {
+        "TITANIA_SPAWN_FD=", "TITANIA_SPAWN_EXE_FD=", "TITANIA_ORIG_LAUNCHER_HOST=",
+        "TITANIA_LANDLOCK_INHERITED=", "XDG_ACTIVATION_TOKEN=", "TITANIA_RAW_ARGS=",
+        "TITANIA_SERVICES_ENV=", "TITANIA_SERVICE=", "TITANIA_SERVICE_LOCKFD=",
+        "TITANIA_BOOT_SERVICES=", "TITANIA_SESSION_START=", "TITANIA_USER_REG_ENV=",
+    };
+    for (const char *p : skip) if (!strncmp(e, p, strlen(p))) return true;
+    return false;
+}
+/* Snapshot a top-level Session-1 process's host environment into <run_dir>/session-env (0600, atomic replace)
+ * so Session-0 -> Session-1 spawns (e.g. EABackgroundService -> explorer.exe -Embedding -> EADesktop.exe)
+ * can restore Steam/Proton/DXVK/VKD3D/user vars stripped by services.exe. */
+static void session_env_snapshot(void)
+{
+    if (tt_session0 || tt_service_name || getenv("TITANIA_SERVICES_ENV") || getenv("TITANIA_SERVICE_LOCKFD")) return;
+    const char *rdir = tt_prefix_run_dir();
+    if (!rdir || !*rdir) return;
+    extern char **environ;
+    std::string data;
+    for (char **e = environ; e && *e; e++) {
+        if (!**e || !strchr(*e, '=') || session_env_skip(*e)) continue;
+        data.append(*e, strlen(*e) + 1);
+    }
+    std::string dst = std::string(rdir) + "/session-env";
+    tt_write_file_atomic(dst.c_str(), data.data(), data.size(), 0600, false);
+}
+std::vector<std::string> tt_session_env_load(void)
+{
+    std::vector<std::string> out;
+    const char *rdir = tt_prefix_run_dir();
+    if (!rdir || !*rdir) return out;
+    std::string path = std::string(rdir) + "/session-env";
+    int fd;
+    do { fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return out;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) { close(fd); return out; }
+    std::string raw;
+    char buf[4096];
+    for (;;) {
+        ssize_t r = read(fd, buf, sizeof buf);
+        if (r < 0) { if (errno == EINTR) continue; raw.clear(); break; }
+        if (r == 0) break;
+        raw.append(buf, (size_t)r);
+    }
+    close(fd);
+    for (size_t i = 0; i < raw.size(); ) {
+        size_t end = raw.find('\0', i);
+        if (end == std::string::npos) end = raw.size();
+        if (end > i) {
+            const char *s = raw.c_str() + i;
+            if (strchr(s, '=') && !session_env_skip(s)) out.emplace_back(s, end - i);
+        }
+        i = end + 1;
+    }
+    return out;
+}
 void tt_init_environment(int argc, char **argv, const char *exe_unix)
 {
     prefix_init(false);   /* tt_fonts_dir_sync deferred to win_main_thread after TEB/PEB/EAC dlopen (avoids pre-TEB libfontconfig dlopen) */
@@ -2974,7 +3033,7 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
          * TITANIA_TEST_ENV=1 keeps them (the tests read their settings with GetEnvironmentVariable). */
         if (!strncmp(*e, "TITANIA_", 8) && strncmp(*e, "TITANIA_SERVICE=", 16) && !test_env) continue;
         /* the test runner's TITANIA_TEST_ENV=1 keeps these too (tests look for WAYLAND_DISPLAY, XDG_RUNTIME_DIR) */
-        if (!test_env && host_only_var(*e)) continue;
+        if (!test_env && tt_env_host_only(*e)) continue;
         char *eq = strchr(*e, '=');
         if (!eq) continue;
         char name[256]; snprintf(name, sizeof name, "%.*s", (int)(eq - *e), *e);
@@ -3006,6 +3065,7 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
     }
 
     if (tt_spawn_info) { spawn_environment(); return; }
+    session_env_snapshot();
 
     /* titania --open of a .lnk: the shortcut's arguments verbatim, as Windows passes them */
     if (const char *raw = getenv("TITANIA_RAW_ARGS")) {
@@ -3899,6 +3959,7 @@ static void prefix_live_session0(void)
 {
     if (prefix_live_fd >= 0 && live_byte(prefix_live_fd, F_OFD_SETLK, F_RDLCK, 0)) flock(prefix_live_fd, LOCK_UN);
 }
+void tt_prefix_live_passive(void) { prefix_live_session0(); }
 /* Acquired by CreateProcess children in main() before tt_spawn_publish_tid_early() wakes the parent,
  * guaranteeing overlap on prefix-live.lock even if the parent calls ExitProcess immediately. */
 void tt_prefix_live_hold_shared(void)

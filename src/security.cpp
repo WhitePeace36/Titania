@@ -425,8 +425,17 @@ token *token_copy(token *src, DWORD kind)
     return t;
 }
 /* a copy of our token that stands for a user/client: a service's own SeDebugPrivilege is not on in it (TKR-1, TKS-2) */
-void token_of_user(token *t)
+void token_of_user(token *t, bool force_user)
 {
+    if (force_user && t->acct != TOK_ACCT_USER) {
+        t->acct = TOK_ACCT_USER;
+        t->il = -1;
+        t->group = none_group_sid();
+        t->elevated = !uac_on();
+        t->owner_admins = t->elevated;
+        t->nprivs = t->elevated ? ADMIN_PRIVS : STANDARD_PRIVS;
+        for (int i = 0; i < t->nprivs; i++) t->p[i] = { privs[i].luid, privs[i].attrs };
+    }
     int k = priv_index(t, 20 /* SeDebugPrivilege */);
     if (tt_session0 && k >= 0) t->p[k].attrs = 0;
 }
@@ -941,7 +950,7 @@ static WINAPI BOOL tt_ImpersonateSelf(int level)
     if (level < 0 || level > 3) { tt_set_last_error(ERROR_BAD_IMPERSONATION_LEVEL_); return FALSE; }
     token *t = token_copy(process_token(), imp_kind(level));
     if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    token_of_user(t);   /* TKS-2: ImpersonateSelf/RPC/ALPC give SeDebugPrivilege no more than golden */
+    token_of_user(t, false);   /* TKS-2: ImpersonateSelf/RPC/ALPC give SeDebugPrivilege no more than golden */
     set_thread_token(tt_current(), t);
     return TRUE;
 }

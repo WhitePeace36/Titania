@@ -8706,6 +8706,22 @@ run "test_h26_d2d1_p0_1440 (Bug Hunt 26 GFX P0+P2: D2D1 guest D3D11/DXGI COM App
 run "test_h26_net_tail_1440 (Bug Hunt 26 final 4-file tail: httpapi ScopedLock+tt_cond_wait_look+ExitProcess, SpVoice lock_until_idle ScopedLock, mshtml EnumConnections BoxVec+probe & uncapped iframes, cryptui uncapped cStores)" "TEST_H26_NET_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_h26_net_tail_1440.exe
 run "test_h26_core_1440 (Bug Hunt 26 Core NT / Sync / VM / SEH + TT_OBJ_CUSTOM kind audit: TH32/SCM/KTM non-confusion, NtQueryObject types, Reserve dup_access, HeapDestroy ExitProcess, KUED dbg, ov/handle writebacks, MapViewOfSectionEx, removed caps)" "TEST_H26_CORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h26_core_1440.exe
 run "test_p7f_seq_fuzz_services_1440 (Phase 7.2 Stateful Differential Sequence Fuzzer: SCM & Standard Win11 Services parity, lockstep registry, state transitions, notifications, xproc)" "TEST_P7F_SEQ_FUZZ_SERVICES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p7f_seq_fuzz_services_1440.exe
+run "test_swbf2_session1_1440 (SWBF2/EA App Session-0 -> Session-1: CLSID_ShellWindows explorer.exe -Embedding Session-1 + Local\\ + env restore + SHCreateProcessAsUserW + RtlCreateUserProcess + CreateEnvironmentBlock + winsta + steam.exe Session-1 wait + WMI MSFT_Disk)" "TEST_SWBF2_SESSION1_1440 OK" sh -c '
+    P=$(mktemp -d) || exit 1
+    export WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$P"
+    ok=1
+    TITANIA_NO_AUTOSTART_SERVICES=1 ../titania test_swbf2_session1_1440.exe wmi-disk || { echo "FAIL wmi-disk"; ok=0; }
+    TITANIA_NO_AUTOSTART_SERVICES=1 ../titania test_swbf2_session1_1440.exe register-svc || { echo "FAIL register-svc"; ok=0; }
+    ../titania --kill-prefix "$P" >/dev/null
+    SteamAppId=1237950 SteamGameId=1237950 DXVK_HUD=fps timeout 15 ../titania --builtin steam -- "$PWD/test_swbf2_session1_1440.exe" launcher; r=$?
+    [ $r = 42 ] || { echo "FAIL launcher exit code $r (want 42)"; ok=0; }
+    grep -qxF "SVC OK" "$P/drive_c/swbf2_svc_ok.txt" || { echo "FAIL svc:"; cat "$P/drive_c/swbf2_svc_ok.txt" 2>/dev/null; ok=0; }
+    grep -qxF "EXPLORER_GC OK" "$P/drive_c/swbf2_gc_ok.txt" || { echo "FAIL explorer-gc:"; cat "$P/drive_c/swbf2_gc_ok.txt" 2>/dev/null; ok=0; }
+    ../titania test_swbf2_session1_1440.exe check-pid-zero || ok=0
+    ../titania --kill-prefix "$P" >/dev/null
+    rm -rf "$P"
+    [ $ok = 1 ] && echo "TEST_SWBF2_SESSION1_1440 OK"
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
