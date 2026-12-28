@@ -1636,8 +1636,10 @@ struct MsvcDemangler {
             if (!ok) return fail();
         }
         std::string args = parse_arglist();
-        if (!ok) {
-            if (bad_cc && has_ret && *p == '\0') {
+        if (bad_cc) {
+            /* Invalid calling convention + truncated arglist at EOF still yields partial
+             * access/return prefix on Win11 26100 (e.g. "?foo@@INVALID"). */
+            if (has_ret && *p == '\0' && (!ok || truncated)) {
                 ok = true;
                 std::string partial;
                 if (!(flags & UNDF_NO_ACCESS_SPECIFIERS) && !dem_append(partial, access)) return fail();
@@ -1648,7 +1650,7 @@ struct MsvcDemangler {
             }
             return fail();
         }
-        if (bad_cc) return fail();
+        if (!ok) return fail();
         bool trunc_throw = false;
         if (*p == 'Z') p++;
         else if (!*p && truncated) trunc_throw = true;

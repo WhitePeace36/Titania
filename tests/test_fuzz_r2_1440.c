@@ -451,6 +451,14 @@ static void test_undname_parity(HMODULE m)
         { "??0?$Map@HV?$Vec@PEBD@st\x01", "??0?$Map@HV?$Vec@PEBD@st\x01" },
         { "??0?$Map@HV?$Vec@PEBD@std@@@ns@@QEAA@A\xff\xff\xff",
           "??0?$Map@HV?$Vec@PEBD@std@@@ns@@QEAA@A\xff\xff\xff" },
+        /* Invalid calling convention + truncated arglist at EOF (wave_954 / Win11 26100 parity) */
+        { "?foo@@INVALID", "protected: unsigned int const volatile & " },
+        { "?foo@@INVALI", "protected: unsigned int const volatile & " },
+        { "?foo@@INVALIP", "protected: unsigned int const volatile & " },
+        /* Invalid calling convention without truncation falls back to raw mangled input */
+        { "?foo@@INVALID@Z", "?foo@@INVALID@Z" },
+        { "?foo@@INVALIXZ", "?foo@@INVALIXZ" },
+        { "?foo@@INVALID!X", "?foo@@INVALID!X" },
     };
 
     char out[512];
@@ -459,6 +467,22 @@ static void test_undname_parity(HMODULE m)
         char *r = p_unDName(out, kExact[i].in, (int)sizeof(out), test_cdecl_alloc, test_cdecl_free, 0);
         CHECK(r == out && strcmp(out, kExact[i].want) == 0,
               "__unDName[%u] got \"%s\" want \"%s\"", (unsigned)i, r ? out : "(null)", kExact[i].want);
+    }
+
+    /* dbghelp!UnDecorateSymbolName parity on invalid calling convention + truncated arglist */
+    HMODULE dh = LoadLibraryA("dbghelp.dll");
+    typedef DWORD (WINAPI *fn_undec_a)(LPCSTR, LPSTR, DWORD, DWORD);
+    fn_undec_a p_undec = dh ? (fn_undec_a)(void *)GetProcAddress(dh, "UnDecorateSymbolName") : NULL;
+    CHECK(p_undec != NULL, "dbghelp!UnDecorateSymbolName export");
+    if (p_undec) {
+        memset(out, 0, sizeof(out));
+        DWORD r = p_undec("?foo@@INVALID", out, (DWORD)sizeof(out), 0);
+        CHECK(r == 41 && strcmp(out, "protected: unsigned int const volatile & ") == 0,
+              "UnDecorateSymbolName(\"?foo@@INVALID\") got r=%lu \"%s\"", (unsigned long)r, out);
+        memset(out, 0, sizeof(out));
+        r = p_undec("?foo@@INVALID@Z", out, (DWORD)sizeof(out), 0);
+        CHECK(r == 15 && strcmp(out, "?foo@@INVALID@Z") == 0,
+              "UnDecorateSymbolName(\"?foo@@INVALID@Z\") got r=%lu \"%s\"", (unsigned long)r, out);
     }
 
     /* Heap-allocated output + NULL input safety */
