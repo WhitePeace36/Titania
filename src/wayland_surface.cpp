@@ -2478,25 +2478,28 @@ double tt_wl::dpi_scale_locked(struct tt_wl_window *ww)
 
 /* under the lock: true if child popups changed. Shadow subsurfaces stay: the compositor minimizes (and previews)
  * them with the window; a window minimized in Win32 keeps its xdg_popups down when the compositor un-suspends it */
-static bool apply_suspended_locked(struct tt_wl_window *ww, bool suspended)
+static bool apply_suspended_locked(struct tt_wl_window *ww, bool suspended, int *lost_out = NULL)
 {
     bool was = ww->cfg_suspended;
     ww->cfg_suspended = suspended;
     if (suspended == was) return false;
-    return suspended ? unmap_child_popups(ww, true, true) : map_child_popups(ww);
+    return suspended ? unmap_child_popups(ww, true, true, lost_out) : map_child_popups(ww);
 }
 int tt_wl_test_suspended(struct tt_wl_window *ww, int op)
 {
     if (!ww) return -1;
+    int lost = 0;
     tt_wl_lock();
     bool sent = false;
     if ((op == 1 || op == 2) && ww->win && !ww->is_popup) {
         ww->pending_suspended = (op == 1);
-        if (ww->shown && ww->configured) sent = apply_suspended_locked(ww, ww->pending_suspended);
+        if (ww->shown && ww->configured) sent = apply_suspended_locked(ww, ww->pending_suspended, &lost);
     }
     int r = ww->cfg_suspended ? 1 : 0;
+    tt_window *w = ww->win;
     tt_wl_unlock();
     if (sent) flush();
+    if (w && (lost & 1)) { tt_user_on_pointer_enter(w, false); tt_user_on_pointer_buttons_lost(); }
     return r;
 }
 bool tt_wl::configure_current(struct tt_wl_window *ww, struct xdg_surface *x) { return ww->xdg == x && ww->surface && ww->shown; }
@@ -2582,6 +2585,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     update_constraint(ww);   /* clip region in surface units follows the new size/scale; committed right below */
     bool mapped_now = !ww->configured;
     bool activated_now = false, suspended_changed = false;
+    int lost = 0;
     if (!mapped_now && (ww->surf_w != prev_surf_w || ww->surf_h != prev_surf_h))
         suspended_changed = reposition_child_popups_locked(ww, false);
     wl_surface_commit(ww->surface);
@@ -2594,7 +2598,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
         owner_mapped(ww);
         activated_now = activate_mapped(ww);
     } else {
-        suspended_changed |= apply_suspended_locked(ww, ww->pending_suspended);
+        suspended_changed |= apply_suspended_locked(ww, ww->pending_suspended, &lost);
     }
     tt_window *w = ww->win;
     bool fs = ww->cfg_fullscreen, mx = ww->cfg_maximized, act = ww->activated;
@@ -2609,6 +2613,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     tt_wl_unlock();
     wl_mark_flush();
     if (inhibit_changed || activated_now || suspended_changed) flush();
+    if (w && (lost & 1)) { tt_user_on_pointer_enter(w, false); tt_user_on_pointer_buttons_lost(); }
     if (w) tt_user_on_configure(w, report_w, report_h, fs, mx, act, sized, settled);
 }
 const struct xdg_surface_listener tt_wl::xdg_surface_listener = { xdg_configure };

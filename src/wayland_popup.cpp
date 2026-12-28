@@ -19,9 +19,10 @@ static std::vector<struct tt_wl_window *> mapped_popups;   /* all mapped xdg_pop
 static std::vector<struct tt_wl_window *> all_popups;      /* all live popup tt_wl_windows (including unmapped), under tt_wl_lock() */
 int tt_wl::ngrab;
 bool tt_wl::keyboard_grabbed_away;   /* the toplevel lost the keyboard to our own grabbing popup */
-static void popup_unmap(struct tt_wl_window *ww, bool dismiss_grabs = false);
+static int popup_unmap(struct tt_wl_window *ww, bool dismiss_grabs = false);
 static void subsurface_map(struct tt_wl_window *ww, bool commit_parent);
-static void subsurface_unmap(struct tt_wl_window *ww, bool dismiss_grabs, bool commit_parent);
+static int subsurface_unmap(struct tt_wl_window *ww, bool dismiss_grabs, bool commit_parent);
+static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true);
 static void grab_remove(struct tt_wl_window *ww)
 {
     auto it = std::find(grab_stack.begin(), grab_stack.end(), ww);
@@ -40,19 +41,20 @@ static void mapped_popup_remove(struct tt_wl_window *ww)
     mapped_popups.erase(std::remove(mapped_popups.begin(), mapped_popups.end(), ww), mapped_popups.end());
 }
 /* under the lock: unmap any grabbing popups above ww on grab_stack[] top-down (xdg_wm_base::not_the_topmost_popup) */
-static void unmap_popups_above(struct tt_wl_window *ww, bool dismiss_grabs = false)
+static void unmap_popups_above(struct tt_wl_window *ww, bool dismiss_grabs = false, int *lost_out = NULL)
 {
     while (ngrab > 0) {
         int idx = -1;
         for (int i = 0; i < ngrab; i++) if (grab_stack[i] == ww) { idx = i; break; }
         if (idx < 0 || idx == ngrab - 1) break;
-        popup_unmap(grab_stack[ngrab - 1], dismiss_grabs);
+        int lost = popup_unmap(grab_stack[ngrab - 1], dismiss_grabs);
+        if (lost_out) *lost_out |= (lost & 1);
     }
 }
 /* under the lock: unmap all live child popups (grabbing or non-grabbing) descended from parent, top-down.
  * keep_subsurfaces (the parent is minimized or suspended): shadow subsurfaces stay, as part of the parent's
  * window, but xdg_popups hanging off them go */
-bool tt_wl::unmap_child_popups(struct tt_wl_window *parent, bool dismiss_grabs, bool keep_subsurfaces)
+bool tt_wl::unmap_child_popups(struct tt_wl_window *parent, bool dismiss_grabs, bool keep_subsurfaces, int *lost_out)
 {
     bool any = false;
     for (;;) {
@@ -63,13 +65,13 @@ bool tt_wl::unmap_child_popups(struct tt_wl_window *parent, bool dismiss_grabs, 
         }
         if (!child) break;
         any = true;
-        if (child->is_subsurface) subsurface_unmap(child, dismiss_grabs, false);
-        else popup_unmap(child, dismiss_grabs);
+        int lost = child->is_subsurface ? subsurface_unmap(child, dismiss_grabs, false) : popup_unmap(child, dismiss_grabs);
+        if (lost_out) *lost_out |= (lost & 1);
     }
     if (keep_subsurfaces) {
         std::vector<struct tt_wl_window *> kept;
         for (struct tt_wl_window *p : mapped_popups) if (p != parent && p->parent == parent) kept.push_back(p);
-        for (struct tt_wl_window *p : kept) any |= unmap_child_popups(p, dismiss_grabs, true);
+        for (struct tt_wl_window *p : kept) any |= unmap_child_popups(p, dismiss_grabs, true, lost_out);
     }
     return any;
 }
@@ -139,16 +141,18 @@ static void popup_done(void *d, struct xdg_popup *p)
     struct tt_wl_window *ww = (tt_wl_window *)d;
     tt_window *win = NULL;
     bool unmapped = false;
+    int lost = 0;
     tt_wl_lock();
     if (ww && p && ww->popup == p) {
         win = ww->win;
         ww->want_show = false;
-        popup_unmap(ww);
+        lost = popup_unmap(ww);
         unmapped = true;
         if (ngrab == 0 && keyboard_grabbed_away) mark_grab_focus_loss_locked();
     }
     tt_wl_unlock();
     if (unmapped) wl_mark_flush();
+    if (win && (lost & 1)) { tt_user_on_pointer_enter(win, false); tt_user_on_pointer_buttons_lost(); }
     if (win) tt_user_on_popup_done(win);
 }
 static void popup_repositioned(void *d, struct xdg_popup *p, uint32_t token) { struct tt_wl_window *ww = (tt_wl_window *)d; tt_wl_lock(); if (ww->popup == p) ww->repositioned_token = token; tt_wl_unlock(); }
@@ -295,13 +299,14 @@ bool tt_wl_promote_popup(struct tt_wl_window *ww, struct tt_wl_window *parent, b
 void tt_wl_set_popup_parent(struct tt_wl_window *ww, struct tt_wl_window *parent)
 {
     if (!ww || parent == ww) return;
+    int lost = 0;
     tt_wl_lock();
     bool sent = false;
     if (ww->is_popup && !ww->shown) {
         if (!parent) ww->parent = NULL;
         else if (parent->win && !popup_parent_cycles(ww, parent)) ww->parent = parent;
     } else if (ww->sub && parent != ww->parent && (!parent || (parent->win && !popup_parent_cycles(ww, parent)))) {
-        subsurface_unmap(ww, false, true);
+        lost = subsurface_unmap(ww, false, true);
         ww->parent = parent;
         sent = true;
     }
@@ -310,8 +315,10 @@ void tt_wl_set_popup_parent(struct tt_wl_window *ww, struct tt_wl_window *parent
         subsurface_map(ww, true);
         sent |= ww->shown;
     }
+    tt_window *w = ww->win;
     tt_wl_unlock();
     if (sent) flush();
+    if (w && (lost & 1)) { tt_user_on_pointer_enter(w, false); tt_user_on_pointer_buttons_lost(); }
 }
 static bool window_rect_empty(const tt_window *w)
 {
@@ -342,11 +349,8 @@ static void apply_popup_input_region(struct tt_wl_window *ww)
 static bool ensure_popup_surface(struct tt_wl_window *ww)
 {
     if (ww->surface) return true;
-    if (!wl.compositor) return false;
-    ww->surface = wl_compositor_create_surface(wl.compositor);
+    create_bare_surface(ww, false);
     if (!ww->surface) return false;
-    wl_surface_set_user_data(ww->surface, ww);
-    if (wl.viewporter) ww->viewport = wp_viewporter_get_viewport(wl.viewporter, ww->surface);
     apply_popup_input_region(ww);
     return true;
 }
@@ -444,22 +448,37 @@ static void subsurface_map(struct tt_wl_window *ww, bool commit_parent)
     map_child_popups(ww);
 }
 /* under the lock: tear down the subsurface role; commit_parent true commits the parent so it repaints at once */
-static void subsurface_unmap(struct tt_wl_window *ww, bool dismiss_grabs, bool commit_parent)
+static int subsurface_unmap(struct tt_wl_window *ww, bool dismiss_grabs, bool commit_parent)
 {
-    unmap_child_popups(ww, dismiss_grabs);
+    int lost = 0;
+    unmap_child_popups(ww, dismiss_grabs, false, &lost);
     struct tt_wl_window *parent = ww->parent;
     struct wl_surface *ps = ww->sub_parent_surface;
     bool had = ww->shown || ww->sub;
     ww->shown = ww->configured = false;
     mapped_popup_remove(ww);
     pres_defer_remove(ww);
-    bool lost_ptr = (wl.pointer_focus == ww);
-    if (lost_ptr) { wl.pointer_focus = NULL; wl.pointer_serial = 0; }
     if (ww->sub) { wl_subsurface_destroy(ww->sub); ww->sub = NULL; }
     ww->sub_parent_surface = NULL;
-    if (had && ww->surface) { wl_surface_attach(ww->surface, NULL, 0, 0); __atomic_store_n(&ww->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE); wl_surface_commit(ww->surface); }
+    if (had && ww->surface) {
+        if (ww->win && embeds_has(ww->surface)) {
+            lost |= (replace_surface(ww, false) & 1);
+            apply_popup_input_region(ww);
+        } else {
+            if (wl.pointer_focus == ww) { wl.pointer_focus = NULL; wl.pointer_serial = 0; wl.buttons_down = 0; lost |= 1; }
+            embeds_detach(ww->surface);
+            wl_surface_attach(ww->surface, NULL, 0, 0);
+            __atomic_store_n(&ww->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE);
+            wl_surface_commit(ww->surface);
+            update_constraint();
+        }
+    } else {
+        bool lost_ptr = (wl.pointer_focus == ww);
+        if (lost_ptr) { wl.pointer_focus = NULL; wl.pointer_serial = 0; wl.buttons_down = 0; lost |= 1; }
+        if (had || lost_ptr) update_constraint();
+    }
     if (commit_parent && parent && ps && parent->surface == ps && parent->configured && parent->shown) wl_surface_commit(parent->surface);
-    if (had || lost_ptr) update_constraint();
+    return lost;
 }
 /* under the lock: true if anything changed */
 static bool subsurface_reposition_locked(struct tt_wl_window *ww, bool commit_parent)
@@ -520,6 +539,7 @@ static void popup_map(struct tt_wl_window *ww)
     }
     xdg_positioner_destroy(pos);
     if (!ww->popup) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; return; }
+    ww->surf_role = 1;
     xdg_popup_add_listener(ww->popup, &popup_listener, ww);
     if (ww->grab && wl.seat) {
         xdg_popup_grab(ww->popup, wl.seat, wl.last_serial);
@@ -531,26 +551,43 @@ static void popup_map(struct tt_wl_window *ww)
     ww->configured = false;
     wl_surface_commit(ww->surface);
 }
-static void popup_unmap(struct tt_wl_window *ww, bool dismiss_grabs)
+static int popup_unmap(struct tt_wl_window *ww, bool dismiss_grabs)
 {
-    if (!ww) return;
-    if (ww->is_subsurface) { subsurface_unmap(ww, dismiss_grabs, true); return; }
+    if (!ww) return 0;
+    if (ww->is_subsurface) return subsurface_unmap(ww, dismiss_grabs, true);
     if (dismiss_grabs && ww->grab) ww->want_show = false;
-    unmap_popups_above(ww, dismiss_grabs);
-    unmap_child_popups(ww, dismiss_grabs);
+    int lost = 0;
+    unmap_popups_above(ww, dismiss_grabs, &lost);
+    unmap_child_popups(ww, dismiss_grabs, false, &lost);
     bool had_role = ww->shown || ww->popup || ww->xdg;
     ww->shown = false;
     ww->configured = false;
     grab_remove(ww);
     mapped_popup_remove(ww);
     pres_defer_remove(ww);
-    bool lost_ptr = (wl.pointer_focus == ww);
-    if (lost_ptr) { wl.pointer_focus = NULL; wl.pointer_serial = 0; }
     if (ww->popup) { xdg_popup_destroy(ww->popup); ww->popup = NULL; }
     if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
     ww->geom_w = ww->geom_h = 0;
-    if (had_role && ww->surface) { wl_surface_attach(ww->surface, NULL, 0, 0); __atomic_store_n(&ww->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE); wl_surface_commit(ww->surface); }
-    if (had_role || lost_ptr) update_constraint();
+    if (had_role && ww->surface) {
+        if (ww->win) {
+            /* Give the popup a fresh wl_surface on hide so embeds_detach tears down every child subsurface
+             * cleanly and the next xdg_popup gets a fresh viewport/opaque state (Steam hover-switch blackout). */
+            lost |= (replace_surface(ww, false) & 1);
+            apply_popup_input_region(ww);
+        } else {
+            if (wl.pointer_focus == ww) { wl.pointer_focus = NULL; wl.pointer_serial = 0; wl.buttons_down = 0; lost |= 1; }
+            embeds_detach(ww->surface);
+            wl_surface_attach(ww->surface, NULL, 0, 0);
+            __atomic_store_n(&ww->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE);
+            wl_surface_commit(ww->surface);
+            update_constraint();
+        }
+    } else {
+        bool lost_ptr = (wl.pointer_focus == ww);
+        if (lost_ptr) { wl.pointer_focus = NULL; wl.pointer_serial = 0; wl.buttons_down = 0; lost |= 1; }
+        if (had_role || lost_ptr) update_constraint();
+    }
+    return lost;
 }
 static bool popup_reposition_locked(struct tt_wl_window *ww)
 {
@@ -624,6 +661,7 @@ void tt_wl_popup_reposition_children(struct tt_wl_window *parent)
 void tt_wl_popup_update(struct tt_wl_window *ww)
 {
     if (!ww) return;
+    int lost = 0;
     tt_wl_lock();
     if (!ww->is_popup || !ww->win) { tt_wl_unlock(); return; }
     RECT sr; tt_window_surface_rect(ww->win, &sr);
@@ -632,7 +670,7 @@ void tt_wl_popup_update(struct tt_wl_window *ww)
     bool empty = window_rect_empty(ww->win);
     bool sent = false;
     if (ww->shown && empty) {
-        popup_unmap(ww);
+        lost = popup_unmap(ww);
         ww->surf_w = ww->app_w; ww->surf_h = ww->app_h;
         sent = true;
     } else if (ww->shown && ww->sub) {
@@ -648,8 +686,10 @@ void tt_wl_popup_update(struct tt_wl_window *ww)
     } else if (!ww->shown || !ww->popup) {
         ww->surf_w = ww->app_w; ww->surf_h = ww->app_h;
     }
+    tt_window *win = ww->win;
     tt_wl_unlock();
     if (sent) flush();
+    if (win && (lost & 1)) { tt_user_on_pointer_enter(win, false); tt_user_on_pointer_buttons_lost(); }
 }
 
 /* A toplevel surface given up on hide (replace_surface), destroyed once the compositor has sent
@@ -696,9 +736,10 @@ static bool sync_listen(const struct wl_callback_listener *l, void *d)
  * events for it change nothing. Returns what focus was lost: 1 pointer, 2 keyboard (the caller
  * tells user32 once it has let go of the lock). */
 static void content_type_swapchain(struct tt_wl_window *ww);
-static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true)
+static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles)
 {
-    unmap_child_popups(ww);   /* shadow subsurfaces are on the old surface (the callers took them down already) */
+    int child_lost = 0;
+    unmap_child_popups(ww, false, false, &child_lost);   /* shadow subsurfaces are on the old surface (the callers took them down already) */
     struct wl_surface *old = ww->surface;
     embeds_detach(old);   /* embedded children of other processes: their subsurfaces go with it (placed anew on the new one) */
     int lost = (wl.pointer_focus == ww ? 1 : 0) | (wl.keyboard_focus == ww ? 2 : 0);
@@ -772,7 +813,7 @@ static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true)
         wl_surface_destroy(old);
         delete o;
     }
-    return lost;
+    return lost | (child_lost & 1);
 }
 
 /* ------------------------------------------------------------------ zwlr_layer_shell_v1 (unowned tray popup menus)
@@ -828,7 +869,7 @@ static void layer_closed(void *d, struct zwlr_layer_surface_v1 *ls)
     tt_wl_lock();
     tt_window *win = (ww && ww->layer_surf == ls) ? ww->win : NULL;
     if (ww && ww->layer_surf == ls) {
-        unmap_child_popups(ww);
+        unmap_child_popups(ww, false, false, &lost);
         layer_remove(ww);
         zwlr_layer_surface_v1_destroy(ww->layer_surf);
         ww->layer_surf = NULL;
@@ -837,7 +878,7 @@ static void layer_closed(void *d, struct zwlr_layer_surface_v1 *ls)
         ww->configured = false;
         pres_defer_remove(ww);
         update_inhibit_locked(ww);
-        if (ww->surface) lost = replace_surface(ww, false);
+        if (ww->surface) lost |= replace_surface(ww, false);
         else update_constraint();
     }
     tt_wl_unlock();
@@ -983,14 +1024,15 @@ static bool layer_update_locked(struct tt_wl_window *ww, int *lost_out, tt_windo
     int lx = ww->layer_x, ly = ww->layer_y, lw = ww->layer_w, lh = ww->layer_h, mon = ww->layer_mon;
     if (compute_layer_geom(ww, &target_out, &mon, &lx, &ly, &lw, &lh)) {
         if (mon != ww->layer_mon && target_out) {
-            unmap_child_popups(ww);
+            int lost = 0;
+            unmap_child_popups(ww, false, false, &lost);
             layer_remove(ww);
             zwlr_layer_surface_v1_destroy(ww->layer_surf);
             ww->layer_surf = NULL;
             ww->is_layer = false;
             ww->configured = false;
             pres_defer_remove(ww);
-            int lost = ww->surface ? replace_surface(ww, false) : 0;
+            if (ww->surface) lost |= replace_surface(ww, false);
             if (!ww->surface) create_bare_surface(ww, false);
             if (ww->surface) {
                 create_layer_role(ww, target_out, mon, lx, ly, lw, lh);
@@ -1168,7 +1210,7 @@ static void show_apply_locked(struct tt_wl_window *ww, bool show, int *lost_out,
         int mon_idx = -1, lx = 0, ly = 0, lw = 0, lh = 0;
         if (should_use_layer(ww, &target_out, &mon_idx, &lx, &ly, &lw, &lh)) {
             if (ww->surface && ww->surf_role != 0) {
-                unmap_child_popups(ww);
+                unmap_child_popups(ww, false, false, &lost);
                 /* This wl_surface already carried a role; tear it down and replace with a fresh bare surface. */
                 if (ww->surf_role == 1) {
                     drop_dialog(ww);
@@ -1178,7 +1220,7 @@ static void show_apply_locked(struct tt_wl_window *ww, bool show, int *lost_out,
                     if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
                     ww->geom_w = ww->geom_h = 0;
                 }
-                lost = replace_surface(ww, false);
+                lost |= replace_surface(ww, false);
             } else if (!ww->surface) {
                 create_bare_surface(ww, false);
             }
@@ -1192,9 +1234,9 @@ static void show_apply_locked(struct tt_wl_window *ww, bool show, int *lost_out,
             }
         } else {
             if (ww->surface && ww->surf_role == 2) {
-                unmap_child_popups(ww);
+                unmap_child_popups(ww, false, false, &lost);
                 /* Previously used as a layer surface: give it a fresh wl_surface for xdg_toplevel. */
-                lost = replace_surface(ww, true);
+                lost |= replace_surface(ww, true);
             } else if (!ww->surface) {
                 create_surfaces(ww);
             } else if (!ww->xdg) {
@@ -1211,7 +1253,7 @@ static void show_apply_locked(struct tt_wl_window *ww, bool show, int *lost_out,
             }
         }
     } else if (!show && ww->shown) {
-        unmap_child_popups(ww);
+        unmap_child_popups(ww, false, false, &lost);
         if (keyboard_grabbed_away && wl.keyboard_focus == ww) {
             wl.keyboard_focus = NULL;
             stop_repeat();
@@ -1232,9 +1274,10 @@ static void show_apply_locked(struct tt_wl_window *ww, bool show, int *lost_out,
         if (ww->win) __atomic_store_n(&ww->win->tiled, false, __ATOMIC_RELAXED);
         pres_defer_remove(ww);
         /* a paced frame may still wait in the compositor: the unmapping commit would queue behind it
-         * and the new xdg_surface would meet its buffer (replace_surface) */
+         * and the new xdg_surface would meet its buffer (replace_surface); also replace when hosting
+         * embedded children so all child subsurfaces detach cleanly before the next map */
         update_inhibit_locked(ww);
-        bool queued = ww->surface && (ww->pace_waiting > 0 || ww->pace_wait_sent || ww->test_replace);
+        bool queued = ww->surface && (ww->pace_waiting > 0 || ww->pace_wait_sent || ww->test_replace || embeds_has(ww->surface));
         ww->test_replace = false;
         ww->pace_hide_waiting = ww->pace_waiting;
         ww->pace_hide_wait_sent = ww->pace_wait_sent;
@@ -1279,10 +1322,12 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
             if (ww->parent && !ww->surface) ensure_popup_surface(ww);
             popup_map(ww);
         } else if (!want_map && ww->shown) {
-            popup_unmap(ww);
+            lost = popup_unmap(ww);
         }
+        tt_window *w = ww->win;
         tt_wl_unlock();
         flush();
+        if (w && (lost & 1)) { tt_user_on_pointer_enter(w, false); tt_user_on_pointer_buttons_lost(); }
         return;
     }
     show_apply_locked(ww, want_map, &lost, &grab_win);
@@ -1318,8 +1363,9 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     tt_window *grab_win = wl.grab_ww == ww ? ww->win : NULL;
     if (wl.grab_ww == ww) { wl.grab_ww = NULL; wl.grab_left = false; wl.grab_resizing = false; }
     /* Unmap any grabbing popups above ww and any live child popups top-down before tearing down ww's role. */
-    unmap_popups_above(ww);
-    unmap_child_popups(ww);
+    int child_lost = 0;
+    unmap_popups_above(ww, false, &child_lost);
+    unmap_child_popups(ww, false, false, &child_lost);
     mapped_popup_remove(ww);
     if (ww->sub) {
         struct tt_wl_window *parent = ww->parent;
@@ -1413,7 +1459,8 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     state_guard_erase(ww);
     tt_wl_unlock();
     if (grab_win) tt_user_on_grab_end(grab_win);
-    if (pwin && !grab_win) tt_user_on_pointer_buttons_lost();
+    if (!pwin && (child_lost & 1)) tt_user_on_pointer_enter(NULL, false);
+    if ((pwin || (child_lost & 1)) && !grab_win) tt_user_on_pointer_buttons_lost();
     if (kwin) tt_user_on_keys_lost(kwin);
     flush();
     /* listeners may still reference ww for in-flight events; leak the small struct (its buffers, lists and the
@@ -1943,12 +1990,13 @@ bool tt_wl_minimize_pending(struct tt_wl_window *ww)
 void tt_wl_set_minimized(struct tt_wl_window *ww, bool minimized)
 {
     if (!ww) return;
+    int lost = 0;
     tt_wl_lock();
     if (!ww->win) { tt_wl_unlock(); return; }
     ww->minimized = minimized;
     bool sent = false;
     if (minimized) {
-        sent = unmap_child_popups(ww, true, true);   /* a shadow that stays shown minimizes with its owner */
+        sent = unmap_child_popups(ww, true, true, &lost);   /* a shadow that stays shown minimizes with its owner */
         if (ww->top) { send_minimized_locked(ww); sent = true; }
         else if (wl.ok) { wl_state_guard &g = state_guard(ww); g.min_wait = true; g.min_req = 0; g.min_req_ns = mono_ns(); }
     } else {
@@ -1958,8 +2006,10 @@ void tt_wl_set_minimized(struct tt_wl_window *ww, bool minimized)
             sent |= map_child_popups(ww);
         }
     }
+    tt_window *w = ww->win;
     tt_wl_unlock();
     if (sent) flush();
+    if (w && (lost & 1)) { tt_user_on_pointer_enter(w, false); tt_user_on_pointer_buttons_lost(); }
 }
 /* A new title bar mode is asked for only when the last one is answered: KWin 6.8.4 ends when a mode is taken back and asked for
  * again before that. A wish meanwhile waits for the answer (xdg_configure), the last one counts. For a compositor that never

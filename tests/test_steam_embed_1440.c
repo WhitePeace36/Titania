@@ -128,6 +128,167 @@ static void check_steam_hook(HWND host, int want_sync, const char *what)
           what, bits, need, want_sync);
 }
 
+static void test_hover_switch_and_siblings(HWND owner, int want_sync)
+{
+    unsigned long long wi[4] = { 0 }, ei[4] = { 0 };
+
+    /* 1. Two embedded-child xdg_popups going through Steam tab hover-switch cycles:
+     *    ShowWindow(SW_SHOWNA) -> ShowWindow(SW_HIDE) -> ShowWindow(SW_SHOWNA). */
+    HWND popA = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"se1440host", L"hoverA",
+                                WS_POPUP | WS_CLIPSIBLINGS,
+                                90, 90, 145, 120, owner, NULL, NULL, NULL);
+    HWND popB = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"se1440host", L"hoverB",
+                                WS_POPUP | WS_CLIPSIBLINGS,
+                                180, 90, 132, 120, owner, NULL, NULL, NULL);
+    CHECK(popA && popB, "create hover popups A & B");
+
+    ShowWindow(popA, SW_SHOWNA);
+    UNTIL((p_hints(popA, 0x4A) & 0x07) == 0x07);
+    CHECK(p_xembed(popA, -12, 1, wi) == 1, "inspect popA 1st show");
+    unsigned long long serA0 = wi[0], repA0 = wi[1];
+    CHECK(serA0 > 0, "popA 1st show must have nonzero surf_serial (got %llu)", serA0);
+
+    CHECK(p_xembed(popA, -12, 2 | (0 << 4), ei) == 1, "attach Steam embed pair slot 0 on popA");
+    CHECK((ei[0] & 0xF) == 0x7 && (ei[1] & 0x1F) == 0xF && ei[3] == serA0,
+          "popA slot 0 initial state: surf=0x%llx over=0x%llx pser=%llu want=%llu",
+          ei[0], ei[1], ei[3], serA0);
+    if (want_sync) CHECK((ei[1] & 32) != 0, "popA slot 0 explicit-sync object attached");
+    CHECK(p_xembed(popA, -12, 1, wi) == 1 && wi[2] == 1, "popA embeds_has must be 1 while attached");
+
+    /* Hover to tab B: show popB, attach slot 1, then hide popA. */
+    ShowWindow(popB, SW_SHOWNA);
+    UNTIL((p_hints(popB, 0x4A) & 0x07) == 0x07);
+    CHECK(p_xembed(popB, -12, 1, wi) == 1, "inspect popB 1st show");
+    unsigned long long serB0 = wi[0], repB0 = wi[1];
+    CHECK(serB0 > 0 && serB0 != serA0, "popB must have distinct nonzero surf_serial (%llu vs %llu)", serB0, serA0);
+    CHECK(p_xembed(popB, -12, 2 | (1 << 4), ei) == 1, "attach Steam embed pair slot 1 on popB");
+    CHECK((ei[0] & 0xF) == 0x7 && (ei[1] & 0x1F) == 0xF && ei[3] == serB0,
+          "popB slot 1 initial state: surf=0x%llx over=0x%llx pser=%llu want=%llu",
+          ei[0], ei[1], ei[3], serB0);
+
+    ShowWindow(popA, SW_HIDE);
+    pump();
+    CHECK((p_hints(popA, 0x4A) & 0x06) == 0, "popA must be unmapped after SW_HIDE");
+    CHECK(p_xembed(popA, -12, 1, wi) == 1, "inspect popA after SW_HIDE");
+    unsigned long long serA1 = wi[0], repA1 = wi[1];
+    CHECK(serA1 > serA0 && repA1 > repA0 && wi[2] == 0 && (wi[3] & 9) == 9,
+          "popA popup_unmap must replace surface cleanly (ser %llu->%llu rep %llu->%llu has=%llu flags=0x%llx)",
+          serA0, serA1, repA0, repA1, wi[2], wi[3]);
+    CHECK(p_xembed(popA, -12, 3 | (0 << 4), ei) == 1, "inspect slot 0 after popA SW_HIDE");
+    CHECK(ei[0] == 0 && (ei[1] & 0x1F) == 16 && ei[3] == 0,
+          "popA hide must detach both e->surf and e->over with kept frame (surf=0x%llx over=0x%llx pser=%llu)",
+          ei[0], ei[1], ei[3]);
+
+    /* Hover back to tab A (2nd show): re-show popA, re-place slot 0, hide popB. */
+    ShowWindow(popA, SW_SHOWNA);
+    UNTIL((p_hints(popA, 0x4A) & 0x07) == 0x07);
+    CHECK(p_xembed(popA, -12, 4 | (0 << 4), ei) == 1, "re-place slot 0 on popA 2nd show");
+    CHECK((ei[0] & 0xF) == 0x7 && (ei[1] & 0x3F) == 0xF && ei[2] == 1 && ei[3] == serA1,
+          "popA 2nd show must remap e->surf & kept e->over (surf=0x%llx over=0x%llx reshown=%llu pser=%llu want=%llu)",
+          ei[0], ei[1], ei[2], ei[3], serA1);
+
+    ShowWindow(popB, SW_HIDE);
+    pump();
+    CHECK(p_xembed(popB, -12, 1, wi) == 1, "inspect popB after SW_HIDE");
+    unsigned long long serB1 = wi[0], repB1 = wi[1];
+    CHECK(serB1 > serB0 && repB1 > repB0 && wi[2] == 0 && (wi[3] & 9) == 9,
+          "popB popup_unmap must replace surface cleanly (ser %llu->%llu rep %llu->%llu has=%llu flags=0x%llx)",
+          serB0, serB1, repB0, repB1, wi[2], wi[3]);
+    CHECK(p_xembed(popB, -12, 3 | (1 << 4), ei) == 1 && ei[0] == 0 && (ei[1] & 0x1F) == 16 && ei[3] == 0,
+          "popB hide must detach both e->surf and e->over (surf=0x%llx over=0x%llx pser=%llu)",
+          ei[0], ei[1], ei[3]);
+
+    /* Re-show popB (2nd show) + 3rd show of popA (2nd reshown cycle). */
+    ShowWindow(popB, SW_SHOWNA);
+    UNTIL((p_hints(popB, 0x4A) & 0x07) == 0x07);
+    CHECK(p_xembed(popB, -12, 4 | (1 << 4), ei) == 1, "re-place slot 1 on popB 2nd show");
+    CHECK((ei[0] & 0xF) == 0x7 && (ei[1] & 0x3F) == 0xF && ei[2] == 1 && ei[3] == serB1,
+          "popB 2nd show must remap e->surf & kept e->over (surf=0x%llx over=0x%llx reshown=%llu pser=%llu want=%llu)",
+          ei[0], ei[1], ei[2], ei[3], serB1);
+
+    ShowWindow(popA, SW_HIDE);
+    pump();
+    CHECK(p_xembed(popA, -12, 1, wi) == 1 && wi[0] > serA1 && wi[2] == 0,
+          "popA 2nd hide must increment surf_serial again (%llu -> %llu)", serA1, wi[0]);
+    unsigned long long serA2 = wi[0];
+    ShowWindow(popA, SW_SHOWNA);
+    UNTIL((p_hints(popA, 0x4A) & 0x07) == 0x07);
+    CHECK(p_xembed(popA, -12, 4 | (0 << 4), ei) == 1, "re-place slot 0 on popA 3rd show");
+    CHECK((ei[0] & 0xF) == 0x7 && (ei[1] & 0x3F) == 0xF && ei[2] == 2 && ei[3] == serA2,
+          "popA 3rd show must increment reshown to 2 (surf=0x%llx over=0x%llx reshown=%llu pser=%llu want=%llu)",
+          ei[0], ei[1], ei[2], ei[3], serA2);
+
+    p_xembed(popA, -12, 5 | (0 << 4), NULL);
+    p_xembed(popB, -12, 5 | (1 << 4), NULL);
+    DestroyWindow(popA);
+    DestroyWindow(popB);
+
+    /* 2. Sibling: unpaced xdg_toplevel hide -> re-show with embedded child must replace surface. */
+    HWND top_sib = CreateWindowExW(0, L"se1440host", L"top_sib", WS_OVERLAPPEDWINDOW,
+                                   60, 60, 240, 180, NULL, NULL, NULL, NULL);
+    CHECK(top_sib != NULL, "create sibling toplevel");
+    ShowWindow(top_sib, SW_SHOW);
+    UNTIL(p_xembed(top_sib, -12, 1, wi) == 1 && (wi[3] & 6) == 6);
+    CHECK(p_xembed(top_sib, -12, 1, wi) == 1 && (wi[3] & 6) == 6, "sibling toplevel mapped & configured");
+    unsigned long long serT0 = wi[0], repT0 = wi[1];
+    CHECK(serT0 > 0, "sibling toplevel surf_serial > 0");
+
+    CHECK(p_xembed(top_sib, -12, 2 | (0 << 4), ei) == 1, "attach embed pair on sibling toplevel");
+    CHECK(p_xembed(top_sib, -12, 1, wi) == 1 && wi[2] == 1, "sibling toplevel embeds_has == 1");
+    ShowWindow(top_sib, SW_HIDE);
+    pump();
+    CHECK(p_xembed(top_sib, -12, 1, wi) == 1, "inspect sibling toplevel after SW_HIDE");
+    unsigned long long serT1 = wi[0], repT1 = wi[1];
+    CHECK(serT1 > serT0 && repT1 > repT0 && wi[2] == 0 && (wi[3] & 9) == 9,
+          "unpaced toplevel hide with embed must replace surface (ser %llu->%llu rep %llu->%llu has=%llu flags=0x%llx)",
+          serT0, serT1, repT0, repT1, wi[2], wi[3]);
+    CHECK(p_xembed(top_sib, -12, 3 | (0 << 4), ei) == 1 && ei[0] == 0 && (ei[1] & 0x1F) == 16 && ei[3] == 0,
+          "unpaced toplevel hide must detach both e->surf and e->over (surf=0x%llx over=0x%llx pser=%llu)",
+          ei[0], ei[1], ei[3]);
+
+    ShowWindow(top_sib, SW_SHOW);
+    UNTIL(p_xembed(top_sib, -12, 1, wi) == 1 && (wi[3] & 6) == 6);
+    CHECK(p_xembed(top_sib, -12, 4 | (0 << 4), ei) == 1, "re-place slot 0 on re-shown toplevel");
+    CHECK((ei[0] & 0xF) == 0x7 && (ei[1] & 0x3F) == 0xF && ei[2] == 1 && ei[3] == serT1,
+          "re-shown toplevel must remap e->surf & kept e->over (surf=0x%llx over=0x%llx reshown=%llu pser=%llu want=%llu)",
+          ei[0], ei[1], ei[2], ei[3], serT1);
+    p_xembed(top_sib, -12, 5 | (0 << 4), NULL);
+    DestroyWindow(top_sib);
+
+    /* 3. Sibling: wl_subsurface shadow popup hide -> re-show with embedded child. */
+    HWND sub_pop = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT, L"se1440host", L"",
+                                   WS_POPUP | WS_CLIPCHILDREN | WS_DISABLED,
+                                   40, 40, 120, 40, owner, NULL, NULL, NULL);
+    CHECK(sub_pop != NULL, "create sibling subsurface popup");
+    ShowWindow(sub_pop, SW_SHOWNA);
+    UNTIL((p_hints(sub_pop, 0x4A) & 0x35) == 0x35);
+    CHECK((p_hints(sub_pop, 0x4A) & 0x35) == 0x35, "sub_pop mapped as wl_subsurface (0x4A=0x%x)", p_hints(sub_pop, 0x4A));
+    CHECK(p_xembed(sub_pop, -12, 1, wi) == 1 && wi[0] > 0, "sub_pop nonzero surf_serial (%llu)", wi[0]);
+    unsigned long long serS0 = wi[0], repS0 = wi[1];
+
+    CHECK(p_xembed(sub_pop, -12, 2 | (0 << 4), ei) == 1, "attach embed pair on sub_pop");
+    ShowWindow(sub_pop, SW_HIDE);
+    pump();
+    CHECK(p_xembed(sub_pop, -12, 1, wi) == 1, "inspect sub_pop after SW_HIDE");
+    unsigned long long serS1 = wi[0], repS1 = wi[1];
+    CHECK(serS1 > serS0 && repS1 > repS0 && wi[2] == 0,
+          "subsurface_unmap with embed must replace surface (ser %llu->%llu rep %llu->%llu has=%llu)",
+          serS0, serS1, repS0, repS1, wi[2]);
+    CHECK(p_xembed(sub_pop, -12, 3 | (0 << 4), ei) == 1 && ei[0] == 0 && (ei[1] & 0x1F) == 16 && ei[3] == 0,
+          "subsurface_unmap must detach both e->surf and e->over (surf=0x%llx over=0x%llx pser=%llu)",
+          ei[0], ei[1], ei[3]);
+
+    ShowWindow(sub_pop, SW_SHOWNA);
+    UNTIL((p_hints(sub_pop, 0x4A) & 0x35) == 0x35);
+    CHECK(p_xembed(sub_pop, -12, 4 | (0 << 4), ei) == 1, "re-place slot 0 on re-shown sub_pop");
+    CHECK((ei[0] & 0xF) == 0x7 && (ei[1] & 0x3F) == 0xF && ei[2] == 1 && ei[3] == serS1,
+          "re-shown sub_pop must remap e->surf & kept e->over (surf=0x%llx over=0x%llx reshown=%llu pser=%llu want=%llu)",
+          ei[0], ei[1], ei[2], ei[3], serS1);
+    p_xembed(sub_pop, -12, 5 | (0 << 4), NULL);
+    DestroyWindow(sub_pop);
+    pump();
+}
+
 int main(int argc, char **argv)
 {
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
@@ -245,6 +406,8 @@ int main(int argc, char **argv)
     DestroyWindow(popup2);
     pump();
     check_steam_hook(owner, want_sync, "post-popup-destroy connection health");
+
+    test_hover_switch_and_siblings(owner, want_sync);
 
     PostMessageW(e, WM_CLOSE, 0, 0);
     DWORD code = 99;

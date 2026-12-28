@@ -431,6 +431,13 @@ void tt_wl::embeds_detach(struct wl_surface *s)
         e->placed = false;
     }
 }
+bool tt_wl::embeds_has(struct wl_surface *s)
+{
+    if (!s) return false;
+    for (struct tt_wl_embed *e : wl_embeds)
+        if (e->parent == s) return true;
+    return false;
+}
 struct tt_wl_embed *tt_wl_embed_create(void)
 {
     if (!tt_wl_available() || !wl.compositor || !wl.subcompositor) return NULL;
@@ -793,11 +800,88 @@ int tt_wl_h15a_foreign_test(HWND h)
     return ok;
 }
 
-/* Test hook (TITANIA_TEST_HOOKS=1): Steam embed #1 (popup host) & #2B (explicit-sync kept-frame re-show). */
-int tt_wl_test_embed_steam(HWND h)
+/* Test hook (TITANIA_TEST_HOOKS=1): Steam embed #1 (popup host), #2B (explicit-sync kept-frame re-show),
+ * and hover-switch surface-replace / sibling unmap checks (op 0: original test, 1: inspect window,
+ * 2/3/4/5 + (slot<<4): attach/inspect/re-place/cleanup Steam-style {e->surf, e->over} pair). */
+struct steam_test_slot {
+    struct tt_wl_embed *surf, *over;
+    struct wl_buffer *buf;
+    int mfd;
+};
+static steam_test_slot g_steam_slots[2] = { { NULL, NULL, NULL, -1 }, { NULL, NULL, NULL, -1 } };
+static void steam_slot_clear(steam_test_slot *sl)
 {
+    if (sl->over && sl->buf) tt_wl_embed_forget(sl->over, sl->buf);
+    if (sl->buf) { tt_wl_buffer_destroy(sl->buf); sl->buf = NULL; }
+    if (sl->over) { tt_wl_embed_destroy(sl->over); sl->over = NULL; }
+    if (sl->surf) { tt_wl_embed_destroy(sl->surf); sl->surf = NULL; }
+    if (sl->mfd >= 0) { close(sl->mfd); sl->mfd = -1; }
+}
+static int steam_slot_report(steam_test_slot *sl, uint64_t out[4])
+{
+    if (!sl->surf || !sl->over) return 0;
+    tt_wl_lock();
+    struct tt_wl_embed *s = sl->surf, *o = sl->over;
+    out[0] = (s->sub ? 1u : 0u) | (s->placed ? 2u : 0u) | (s->parent ? 4u : 0u) | (s->mapped ? 8u : 0u);
+    out[1] = (o->sub ? 1u : 0u) | (o->placed ? 2u : 0u) | (o->parent ? 4u : 0u) | (o->mapped ? 8u : 0u) |
+             (o->kept ? 16u : 0u) | (o->syncobj ? 32u : 0u);
+    out[2] = o->reshown;
+    out[3] = s->parent_serial;
+    int ok = (wl.ok && wl.display && wl_display_get_error(wl.display) == 0) ? 1 : 0;
+    tt_wl_unlock();
+    return ok;
+}
+int tt_wl_test_embed_steam(HWND h, int op, uint64_t out[4])
+{
+    int cmd = op & 0xF;
+    int idx = (op >> 4) & 1;
     tt_window *w = tt_window_get(h);
     struct tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+    if (cmd == 1) {
+        if (!ww) return -1;
+        tt_wl_lock();
+        out[0] = ww->surf_serial;
+        out[1] = ww->pace_replaced;
+        out[2] = embeds_has(ww->surface) ? 1u : 0u;
+        out[3] = (ww->surface ? 1u : 0u) | (ww->shown ? 2u : 0u) | (ww->configured ? 4u : 0u) | (ww->opaque_state == -1 ? 8u : 0u);
+        int ok = (wl.ok && wl.display && wl_display_get_error(wl.display) == 0) ? 1 : 0;
+        tt_wl_unlock();
+        return ok;
+    }
+    if (cmd == 2) {
+        steam_test_slot *sl = &g_steam_slots[idx];
+        steam_slot_clear(sl);
+        if (!ww) return 0;
+        sl->surf = tt_wl_embed_create();
+        sl->over = tt_wl_embed_create();
+        sl->mfd = memfd_create("steam-hover", MFD_CLOEXEC);
+        if (!sl->surf || !sl->over || sl->mfd < 0 || !tt_fd_fill(sl->mfd, 4096)) { steam_slot_clear(sl); return 0; }
+        auto noop_done = +[](void *) {};
+        sl->buf = tt_wl_shm_create(sl->mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, noop_done, NULL);
+        if (!sl->buf) { steam_slot_clear(sl); return 0; }
+        RECT r = { 0, 0, 16, 16 };
+        tt_wl_embed_place(sl->surf, w, r, r, NULL);
+        tt_wl_embed_place(sl->over, w, r, r, sl->surf);
+        if (!tt_wl_embed_present(sl->over, sl->buf, 16, 16, NULL, noop_done, NULL, NULL)) { steam_slot_clear(sl); return 0; }
+        tt_wl_lock();
+        if (wl.syncobj_mgr && !sl->over->syncobj)
+            sl->over->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, sl->over->surface);
+        tt_wl_unlock();
+        return steam_slot_report(sl, out);
+    }
+    if (cmd == 3) return steam_slot_report(&g_steam_slots[idx], out);
+    if (cmd == 4) {
+        steam_test_slot *sl = &g_steam_slots[idx];
+        if (!w || !sl->surf || !sl->over) return 0;
+        RECT r = { 0, 0, 16, 16 };
+        tt_wl_embed_place(sl->surf, w, r, r, NULL);
+        tt_wl_embed_place(sl->over, w, r, r, sl->surf);
+        return steam_slot_report(sl, out);
+    }
+    if (cmd == 5) {
+        steam_slot_clear(&g_steam_slots[idx]);
+        return 1;
+    }
     struct tt_wl_embed *live = ww ? tt_wl_embed_create() : NULL;
     if (!live) return 0;
     int bits = 0;

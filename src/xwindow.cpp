@@ -2204,7 +2204,7 @@ int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4])
 {
     int64_t px = -1;
     out[0] = out[1] = out[2] = out[3] = 0;
-    if (x == -12) { extern int tt_wl_test_embed_steam(HWND); return tt_wl_test_embed_steam(top); }
+    if (x == -12) { extern int tt_wl_test_embed_steam(HWND, int, uint64_t[4]); return tt_wl_test_embed_steam(top, y, out); }
     if (x == -4) {   /* swapchain frames on embedded children of top shown again after a hide (review 104b M3) */
         int64_t n = 0;
         tt_wl_lock();
