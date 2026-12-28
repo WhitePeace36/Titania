@@ -30,6 +30,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
+#include "util/io_threads.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/com_slots.h"
@@ -662,7 +663,8 @@ public:
                 bool scrub_wait = scrub_ && scrub_started_ && !scrub_done_;
                 bool need_timer = playing_ && !shutdown_ && (timeupdate_timer_ || !isnan(marker_));
                 if (!scrub_wait && !need_timer) {
-                    pthread_cond_wait(&cond_, &lock_);
+                    if (tt_process_only_exiter()) break;
+                    tt_cond_wait_look(&cond_, &lock_);
                     continue;
                 }
                 struct timespec ts;
@@ -688,10 +690,21 @@ public:
                     r = pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts);
                 } while (r == EINTR);
                 if (r == ETIMEDOUT && cmds_.empty() && playing_ && !shutdown_) {
-                    double now = current_time_locked();
-                    bool marker = !isnan(marker_) && now >= marker_;
-                    if (marker) marker_ = NAN;
-                    bool tu = timeupdate_timer_;
+                    tt_mf_ifaces::ComRef<IMFPresentationClock_> *clk = nullptr;
+                    double fallback = ended_ ? (isnan(duration_) ? (double)pos_ / 1e7 : duration_) : (double)pos_ / 1e7;
+                    if (!ended_ && !paused_ && playing_ && !seeking_ && clock_) {
+                        clk = clock_;
+                        clk->grab();
+                    }
+                    pthread_mutex_unlock(&lock_);
+                    double now = query_clock_time(clk, fallback);
+                    bool marker = false, tu = false;
+                    pthread_mutex_lock(&lock_);
+                    if (playing_ && !shutdown_) {
+                        marker = !isnan(marker_) && now >= marker_;
+                        if (marker) marker_ = NAN;
+                        tu = timeupdate_timer_;
+                    }
                     pthread_mutex_unlock(&lock_);
                     if (tu) notify(EV_TIMEUPDATE);
                     if (marker) notify(EV_TIMELINE_MARKER);
@@ -736,21 +749,41 @@ public:
         if (on_worker_locked()) return false;
         struct timespec end;
         clock_gettime(CLOCK_MONOTONIC, &end);
-        end.tv_sec += 10;
+        int64_t deadline_ns = (int64_t)(end.tv_sec + 10) * 1000000000LL + (int64_t)end.tv_nsec;
         while (!worker_done_)
-            if (tt_process_only_exiter() || pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &end) == ETIMEDOUT) return worker_done_;
+            if (tt_process_only_exiter() || !tt_cond_wait_look(&cond_, &lock_, deadline_ns)) return worker_done_;
         return true;
     }
-    double current_time_locked()
+    static double query_clock_time(tt_mf_ifaces::ComRef<IMFPresentationClock_> *clk, double fallback)
     {
-        if (ended_) return isnan(duration_) ? (double)pos_ / 1e7 : duration_;
-        if (!paused_ && playing_ && !seeking_ && clock_) {
-            DWORD cs = MFCLOCK_STATE_INVALID;
-            LONGLONG t = 0;
-            if (clock_->ptr->GetState(0, &cs) >= 0 && cs == MFCLOCK_STATE_RUNNING && clock_->ptr->GetTime(&t) >= 0)
-                return (double)t / 1e7;
+        if (!clk) return fallback;
+        tt::CallRefs crefs;
+        crefs.hold(clk, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFPresentationClock_> *>(p)->drop(); });
+        DWORD cs = MFCLOCK_STATE_INVALID;
+        LONGLONG t = 0;
+        HRESULT hr1, hr2 = E_FAIL;
+        {
+            tt::AppCall app;
+            hr1 = clk->ptr->GetState(0, &cs);
+            if (hr1 >= 0 && cs == MFCLOCK_STATE_RUNNING) hr2 = clk->ptr->GetTime(&t);
         }
-        return (double)pos_ / 1e7;
+        return (hr1 >= 0 && cs == MFCLOCK_STATE_RUNNING && hr2 >= 0) ? (double)t / 1e7 : fallback;
+    }
+    double current_time()
+    {
+        tt_mf_ifaces::ComRef<IMFPresentationClock_> *clk = nullptr;
+        double fallback = 0.0;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return 0.0;
+            if (ended_) return isnan(duration_) ? (double)pos_ / 1e7 : duration_;
+            fallback = (double)pos_ / 1e7;
+            if (!paused_ && playing_ && !seeking_ && clock_) {
+                clk = clock_;
+                clk->grab();
+            }
+        }
+        return query_clock_time(clk, fallback);
     }
 
     void handle(const Cmd &c)
@@ -1243,16 +1276,28 @@ public:
             tt::ScopedLock l(lock_);
             if (!loaded_ || !source_) return;
             was_playing = playing_;
-            if (playing_ && clock_) { LONGLONG t = 0; if (clock_->ptr->GetTime(&t) >= 0) pos_ = t; }
             s = session_; session_ = nullptr; ss_ = SS_NONE; playing_ = false; gen = ++gen_;
             old_clock = clock_; clock_ = nullptr;
             old_vol = vol_; vol_ = nullptr;
             old_ratectl = ratectl_; ratectl_ = nullptr;
         }
-        if (old_clock) old_clock->drop();
-        if (old_vol) old_vol->drop();
-        if (old_ratectl) old_ratectl->drop();
-        if (s) { s->ptr->Shutdown(); s->drop(); }
+        {
+            tt::CallRefs crefs;
+            if (s) crefs.hold(s, [](void *p) {
+                auto *sr = static_cast<tt_mf_ifaces::ComRef<IMFMediaSession_> *>(p);
+                { tt::AppCall app; sr->ptr->Shutdown(); }
+                sr->drop();
+            });
+            if (old_ratectl) crefs.hold(old_ratectl, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFRateControl_> *>(p)->drop(); });
+            if (old_vol) crefs.hold(old_vol, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFSimpleAudioVolume_> *>(p)->drop(); });
+            if (old_clock) crefs.hold(old_clock, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFPresentationClock_> *>(p)->drop(); });
+            if (old_clock && was_playing) {
+                LONGLONG t = 0;
+                HRESULT ghr;
+                { tt::AppCall app; ghr = old_clock->ptr->GetTime(&t); }
+                if (ghr >= 0) { tt::ScopedLock l(lock_); pos_ = t; }
+            }
+        }
         if (build_graph(gen) < 0) { fail(ERR_DECODE, MF_E_TOPO_UNSUPPORTED); return; }
         if (was_playing) start_session(true);
     }
@@ -1682,6 +1727,7 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         TimeRange *r = nullptr;
+        double cur_t = (which == 1) ? current_time() : 0.0;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
@@ -1689,7 +1735,7 @@ public:
             if (!r) return E_OUTOFMEMORY;
             if (loaded_ && !isnan(duration_)) {
                 if (which == 0 || (which == 2 && seekable_)) r->AddRange(0, duration_);
-                else if (which == 1) { double end = fmax((double)played_end_ / 1e7, current_time_locked()); if (end > 0) r->AddRange(0, end); }
+                else if (which == 1) { double end = fmax((double)played_end_ / 1e7, cur_t); if (end > 0) r->AddRange(0, end); }
             }
         }
         *out = r;
@@ -1786,7 +1832,7 @@ public:
     }
     USHORT WINAPI GetReadyState() override { tt::ScopedLock l(lock_); return shutdown_ ? (USHORT)READY_NOTHING : ready_; }
     BOOL WINAPI IsSeeking() override { tt::ScopedLock l(lock_); return !shutdown_ && (seeking_ || scrub_); }
-    double WINAPI GetCurrentTime() override { tt::ScopedLock l(lock_); return shutdown_ ? 0.0 : current_time_locked(); }
+    double WINAPI GetCurrentTime() override { return current_time(); }
     HRESULT seek(double t, bool step)
     {
         double clamped;

@@ -252,9 +252,13 @@ template <class T> struct WaveSlot {
     T *w = nullptr;
     uint32_t refs = 0;   /* low 31 bits: active users; bit 31: WAVE_SLOT_CLOSING */
 };
-template <class T> struct WaveTable {
+template <class T> struct WaveChunk {
     WaveSlot<T> slots[64];
     uint64_t mask = 0;
+    WaveChunk<T> *next = nullptr;   /* append-only under handles_lock -> lock-free reader traversal */
+};
+template <class T> struct WaveTable {
+    WaveChunk<T> first;
 };
 template <class T> void wave_slot_release(void *p)
 {
@@ -266,6 +270,42 @@ template <class T> void wave_slot_release(void *p)
         pthread_cond_broadcast(&handles_idle);
     }
 }
+template <class T> bool wave_table_insert_locked(WaveTable<T> &tab, T *w)
+{
+    WaveChunk<T> *prev = nullptr;
+    for (WaveChunk<T> *c = &tab.first; c; prev = c, c = c->next) {
+        if (c->mask == ~0ULL) continue;
+        for (int i = 0; i < 64; i++) {
+            if (!c->slots[i].w) {
+                __atomic_store_n(&c->slots[i].w, w, __ATOMIC_RELEASE);
+                __atomic_fetch_or(&c->mask, 1ULL << i, __ATOMIC_RELEASE);
+                return true;
+            }
+        }
+    }
+    WaveChunk<T> *nc = new (std::nothrow) WaveChunk<T>();
+    if (!nc) return false;
+    __atomic_store_n(&nc->slots[0].w, w, __ATOMIC_RELEASE);
+    nc->mask = 1ULL;
+    __atomic_store_n(&prev->next, nc, __ATOMIC_RELEASE);
+    return true;
+}
+template <class T> WaveSlot<T> *wave_table_find_closing_locked(WaveTable<T> &tab, HANDLE h, WaveChunk<T> **out_chunk, int *out_idx)
+{
+    for (WaveChunk<T> *c = &tab.first; c; c = c->next) {
+        uint64_t m = c->mask;
+        while (m) {
+            int i = __builtin_ctzll(m);
+            m &= m - 1;
+            if (c->slots[i].w == (T *)h && !(__atomic_load_n(&c->slots[i].refs, __ATOMIC_ACQUIRE) & WAVE_SLOT_CLOSING)) {
+                *out_chunk = c;
+                *out_idx = i;
+                return &c->slots[i];
+            }
+        }
+    }
+    return nullptr;
+}
 template <class T> class WaveUse {
     T *w_ = nullptr;
     WaveSlot<T> *slot_ = nullptr;
@@ -274,26 +314,28 @@ public:
     __attribute__((always_inline)) WaveUse(WaveTable<T> &tab, HANDLE h) : entry_(wave_slot_release<T>)
     {
         if ((ULONG_PTR)h < 64) return;
-        uint64_t m = __atomic_load_n(&tab.mask, __ATOMIC_ACQUIRE);
-        while (m) {
-            int i = __builtin_ctzll(m);
-            m &= m - 1;
-            WaveSlot<T> &s = tab.slots[i];
-            if (__atomic_load_n(&s.w, __ATOMIC_ACQUIRE) != (T *)h) continue;
-            tt::NoStop ns;
-            uint32_t r = __atomic_load_n(&s.refs, __ATOMIC_ACQUIRE);
-            for (;;) {
-                if (r & WAVE_SLOT_CLOSING) return;
-                if (__atomic_compare_exchange_n(&s.refs, &r, r + 1u, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
-            }
-            if (__atomic_load_n(&s.w, __ATOMIC_ACQUIRE) != (T *)h) {
-                wave_slot_release<T>(&s);
+        for (WaveChunk<T> *c = &tab.first; c; c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
+            uint64_t m = __atomic_load_n(&c->mask, __ATOMIC_ACQUIRE);
+            while (m) {
+                int i = __builtin_ctzll(m);
+                m &= m - 1;
+                WaveSlot<T> &s = c->slots[i];
+                if (__atomic_load_n(&s.w, __ATOMIC_ACQUIRE) != (T *)h) continue;
+                tt::NoStop ns;
+                uint32_t r = __atomic_load_n(&s.refs, __ATOMIC_ACQUIRE);
+                for (;;) {
+                    if (r & WAVE_SLOT_CLOSING) return;
+                    if (__atomic_compare_exchange_n(&s.refs, &r, r + 1u, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+                }
+                if (__atomic_load_n(&s.w, __ATOMIC_ACQUIRE) != (T *)h) {
+                    wave_slot_release<T>(&s);
+                    return;
+                }
+                slot_ = &s;
+                w_ = (T *)h;
+                entry_.held(slot_);
                 return;
             }
-            slot_ = &s;
-            w_ = (T *)h;
-            entry_.held(slot_);
-            return;
         }
     }
     ~WaveUse()
@@ -848,17 +890,10 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     bool placed = false;
     if (w->init_hr == S_OK) {
         tt::ScopedLock l(handles_lock);
-        for (int i = 0; i < 64; i++) {
-            if (!out_tab.slots[i].w) {
-                __atomic_store_n(&out_tab.slots[i].w, w, __ATOMIC_RELEASE);
-                __atomic_fetch_or(&out_tab.mask, 1ULL << i, __ATOMIC_RELEASE);
-                placed = true;
-                break;
-            }
-        }
+        placed = wave_table_insert_locked(out_tab, w);
     }
     if (!placed) {
-        MMRESULT r = w->init_hr == S_OK ? MMSYSERR_ALLOCATED : MMSYSERR_NODRIVER;
+        MMRESULT r = w->init_hr == S_OK ? MMSYSERR_NOMEM : MMSYSERR_NODRIVER;
         if (!tt_process_only_exiter()) {
             { tt::ScopedLock l(w->lock); w->quit = true; }
             k32_set_event(w->event);
@@ -869,6 +904,7 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
         return r;
     }
     *out = (HANDLE)w;
+    std::vector<BYTE>().swap(fmt_buf);
     callback(w, WOM_OPEN, 0);
     return MMSYSERR_NOERROR;
 }
@@ -884,27 +920,33 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
         if (!chk->queue.empty()) return WAVERR_STILLPLAYING;
     }
     wave_out *w = nullptr;
+    WaveChunk<wave_out> *chunk = nullptr;
+    WaveSlot<wave_out> *slot = nullptr;
     int slot_idx = -1;
     bool exiting = false;
+    tt::UnwindUndo close_undo(nullptr, [](void *p) {
+        if (!p) return;
+        auto *s = static_cast<WaveSlot<wave_out> *>(p);
+        tt::PlainLock l(handles_lock);
+        __atomic_fetch_and(&s->refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&handles_idle);
+    }, /*at_end=*/true);
     {
         tt::ScopedLock l(handles_lock);
-        for (int i = 0; i < 64; i++) {
-            if (out_tab.slots[i].w == (wave_out *)h && !(__atomic_load_n(&out_tab.slots[i].refs, __ATOMIC_ACQUIRE) & WAVE_SLOT_CLOSING)) {
-                slot_idx = i;
-                w = out_tab.slots[i].w;
-                __atomic_fetch_or(&out_tab.slots[i].refs, WAVE_SLOT_CLOSING, __ATOMIC_ACQ_REL);
-                break;
-            }
-        }
-        if (!w) return MMSYSERR_INVALHANDLE;
-        while (__atomic_load_n(&out_tab.slots[slot_idx].refs, __ATOMIC_ACQUIRE) != WAVE_SLOT_CLOSING) {
+        slot = wave_table_find_closing_locked(out_tab, h, &chunk, &slot_idx);
+        if (!slot) return MMSYSERR_INVALHANDLE;
+        w = slot->w;
+        __atomic_fetch_or(&slot->refs, WAVE_SLOT_CLOSING, __ATOMIC_ACQ_REL);
+        close_undo.held(slot);
+        while (__atomic_load_n(&slot->refs, __ATOMIC_ACQUIRE) != WAVE_SLOT_CLOSING) {
             if (tt_process_only_exiter()) { exiting = true; break; }
             tt_cond_wait_look(&handles_idle, &handles_lock);
         }
         if (exiting) {
-            __atomic_fetch_and(&out_tab.mask, ~(1ULL << slot_idx), __ATOMIC_RELEASE);
-            __atomic_store_n(&out_tab.slots[slot_idx].w, (wave_out *)nullptr, __ATOMIC_RELEASE);
-            __atomic_store_n(&out_tab.slots[slot_idx].refs, 0u, __ATOMIC_RELEASE);
+            __atomic_fetch_and(&chunk->mask, ~(1ULL << slot_idx), __ATOMIC_RELEASE);
+            __atomic_store_n(&slot->w, (wave_out *)nullptr, __ATOMIC_RELEASE);
+            __atomic_store_n(&slot->refs, 0u, __ATOMIC_RELEASE);
+            close_undo.end();
         }
     }
     if (exiting) return MMSYSERR_NOERROR;
@@ -917,14 +959,17 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
     }
     if (busy) {
         tt::ScopedLock l(handles_lock);
-        __atomic_fetch_and(&out_tab.slots[slot_idx].refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
+        __atomic_fetch_and(&slot->refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
+        close_undo.end();
+        pthread_cond_broadcast(&handles_idle);
         return WAVERR_STILLPLAYING;
     }
     {
         tt::ScopedLock l(handles_lock);
-        __atomic_fetch_and(&out_tab.mask, ~(1ULL << slot_idx), __ATOMIC_RELEASE);
-        __atomic_store_n(&out_tab.slots[slot_idx].w, (wave_out *)nullptr, __ATOMIC_RELEASE);
-        __atomic_fetch_and(&out_tab.slots[slot_idx].refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
+        __atomic_fetch_and(&chunk->mask, ~(1ULL << slot_idx), __ATOMIC_RELEASE);
+        __atomic_store_n(&slot->w, (wave_out *)nullptr, __ATOMIC_RELEASE);
+        __atomic_fetch_and(&slot->refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
+        close_undo.end();
     }
     k32_set_event(w->event);
     if (self) return MMSYSERR_NOERROR;
@@ -1513,17 +1558,10 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     bool placed = false;
     if (w->init_hr == S_OK) {
         tt::ScopedLock l(handles_lock);
-        for (int i = 0; i < 64; i++) {
-            if (!in_tab.slots[i].w) {
-                __atomic_store_n(&in_tab.slots[i].w, w, __ATOMIC_RELEASE);
-                __atomic_fetch_or(&in_tab.mask, 1ULL << i, __ATOMIC_RELEASE);
-                placed = true;
-                break;
-            }
-        }
+        placed = wave_table_insert_locked(in_tab, w);
     }
     if (!placed) {
-        MMRESULT r = w->init_hr == S_OK ? MMSYSERR_ALLOCATED : MMSYSERR_NODRIVER;
+        MMRESULT r = w->init_hr == S_OK ? MMSYSERR_NOMEM : MMSYSERR_NODRIVER;
         if (!tt_process_only_exiter()) {
             { tt::ScopedLock l(w->lock); w->quit = true; }
             k32_set_event(w->event);
@@ -1534,6 +1572,7 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
         return r;
     }
     *out = (HANDLE)w;
+    std::vector<BYTE>().swap(fmt_buf);
     in_callback(w, WIM_OPEN, 0);
     return MMSYSERR_NOERROR;
 }
@@ -1548,27 +1587,33 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
         if (!chk->queue.empty()) return WAVERR_STILLPLAYING;
     }
     wave_in *w = nullptr;
+    WaveChunk<wave_in> *chunk = nullptr;
+    WaveSlot<wave_in> *slot = nullptr;
     int slot_idx = -1;
     bool exiting = false;
+    tt::UnwindUndo close_undo(nullptr, [](void *p) {
+        if (!p) return;
+        auto *s = static_cast<WaveSlot<wave_in> *>(p);
+        tt::PlainLock l(handles_lock);
+        __atomic_fetch_and(&s->refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&handles_idle);
+    }, /*at_end=*/true);
     {
         tt::ScopedLock l(handles_lock);
-        for (int i = 0; i < 64; i++) {
-            if (in_tab.slots[i].w == (wave_in *)h && !(__atomic_load_n(&in_tab.slots[i].refs, __ATOMIC_ACQUIRE) & WAVE_SLOT_CLOSING)) {
-                slot_idx = i;
-                w = in_tab.slots[i].w;
-                __atomic_fetch_or(&in_tab.slots[i].refs, WAVE_SLOT_CLOSING, __ATOMIC_ACQ_REL);
-                break;
-            }
-        }
-        if (!w) return MMSYSERR_INVALHANDLE;
-        while (__atomic_load_n(&in_tab.slots[slot_idx].refs, __ATOMIC_ACQUIRE) != WAVE_SLOT_CLOSING) {
+        slot = wave_table_find_closing_locked(in_tab, h, &chunk, &slot_idx);
+        if (!slot) return MMSYSERR_INVALHANDLE;
+        w = slot->w;
+        __atomic_fetch_or(&slot->refs, WAVE_SLOT_CLOSING, __ATOMIC_ACQ_REL);
+        close_undo.held(slot);
+        while (__atomic_load_n(&slot->refs, __ATOMIC_ACQUIRE) != WAVE_SLOT_CLOSING) {
             if (tt_process_only_exiter()) { exiting = true; break; }
             tt_cond_wait_look(&handles_idle, &handles_lock);
         }
         if (exiting) {
-            __atomic_fetch_and(&in_tab.mask, ~(1ULL << slot_idx), __ATOMIC_RELEASE);
-            __atomic_store_n(&in_tab.slots[slot_idx].w, (wave_in *)nullptr, __ATOMIC_RELEASE);
-            __atomic_store_n(&in_tab.slots[slot_idx].refs, 0u, __ATOMIC_RELEASE);
+            __atomic_fetch_and(&chunk->mask, ~(1ULL << slot_idx), __ATOMIC_RELEASE);
+            __atomic_store_n(&slot->w, (wave_in *)nullptr, __ATOMIC_RELEASE);
+            __atomic_store_n(&slot->refs, 0u, __ATOMIC_RELEASE);
+            close_undo.end();
         }
     }
     if (exiting) return MMSYSERR_NOERROR;
@@ -1581,14 +1626,17 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
     }
     if (busy) {
         tt::ScopedLock l(handles_lock);
-        __atomic_fetch_and(&in_tab.slots[slot_idx].refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
+        __atomic_fetch_and(&slot->refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
+        close_undo.end();
+        pthread_cond_broadcast(&handles_idle);
         return WAVERR_STILLPLAYING;
     }
     {
         tt::ScopedLock l(handles_lock);
-        __atomic_fetch_and(&in_tab.mask, ~(1ULL << slot_idx), __ATOMIC_RELEASE);
-        __atomic_store_n(&in_tab.slots[slot_idx].w, (wave_in *)nullptr, __ATOMIC_RELEASE);
-        __atomic_fetch_and(&in_tab.slots[slot_idx].refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
+        __atomic_fetch_and(&chunk->mask, ~(1ULL << slot_idx), __ATOMIC_RELEASE);
+        __atomic_store_n(&slot->w, (wave_in *)nullptr, __ATOMIC_RELEASE);
+        __atomic_fetch_and(&slot->refs, ~WAVE_SLOT_CLOSING, __ATOMIC_RELEASE);
+        close_undo.end();
     }
     k32_set_event(w->event);
     if (self) return MMSYSERR_NOERROR;
@@ -1829,19 +1877,21 @@ struct player {
     const BYTE *pcm = nullptr;
     size_t pcm_len = 0;
     bool loop = false;
+    WAVEHDR_ hdr = {};         /* heap-owned header so wave_out never touches play()'s stack on unwind/termination */
     HANDLE stop = nullptr;
     HANDLE wo = nullptr;       /* ps_lock: active waveOut handle for thread-exit cleanup */
     HANDLE done_ev = nullptr;  /* ps_lock: active completion event for thread-exit cleanup */
     pid_t tid = 0;             /* ps_lock: the thread that plays it (0 until SND_ASYNC thread TID is known) */
     int refs = 2;              /* ps_lock: 1 owned by ps_current slot + 1 owned by play() */
+    player *next_orphan = nullptr; /* ps_lock: retired players awaiting off-unwind handle close & delete */
 };
 pthread_mutex_t ps_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t ps_cv = PTHREAD_COND_INITIALIZER;
 player *ps_current;
+player *ps_orphans;
 
 /* Closes active waveOut/event handles once (idempotent under ps_lock) and releases owner ref(s).
- * from_play == true: normal play() exit drops play()'s ref (plus ps_current's ref if still installed).
- * from_play == false: tt_PlaySoundW already stole ps_current and drops ps_current's ref only. */
+ * Keeps p alive across tt_waveOutReset/Close so wave_out never UAFs &p->hdr or p->pcm. */
 void player_finish_cleanup(player *p, bool from_play)
 {
     HANDLE wo = nullptr, done = nullptr, stop = nullptr;
@@ -1857,17 +1907,40 @@ void player_finish_cleanup(player *p, bool from_play)
             drop = 2;
         }
         p->refs -= drop;
-        del = (p->refs <= 0);
+        if (wo) p->refs++;   /* pin p until wave_out worker has drained &p->hdr */
+        else del = (p->refs <= 0);
     }
     pthread_cond_broadcast(&ps_cv);
     if (wo) {
         tt_waveOutReset(wo);
+        if (__atomic_load_n(&p->hdr.dwFlags, __ATOMIC_ACQUIRE) & WHDR_PREPARED)
+            tt_waveOutUnprepareHeader(wo, &p->hdr, sizeof p->hdr);
         tt_waveOutClose(wo);
     }
     auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     if (done) close_h(done);
     if (stop) close_h(stop);
+    if (wo) {
+        tt::ScopedLock l(ps_lock);
+        p->refs--;
+        del = (p->refs <= 0);
+    }
     if (del) delete p;
+}
+void drain_ps_orphans()
+{
+    player *list = nullptr;
+    {
+        tt::ScopedLock l(ps_lock);
+        list = ps_orphans;
+        ps_orphans = nullptr;
+    }
+    while (list) {
+        player *q = list;
+        list = q->next_orphan;
+        q->next_orphan = nullptr;
+        player_finish_cleanup(q, false);
+    }
 }
 
 /* finds 'fmt ' and 'data' in a RIFF WAVE image */
@@ -2171,15 +2244,20 @@ BOOL play(player *p)
         player *q = (player *)arg;
         {
             tt::PlainLock l(ps_lock);
-            q->wo = nullptr;
-            q->done_ev = nullptr;
-            q->stop = nullptr;
-            int drop = 1;
+            /* Leave q->wo/done_ev/stop intact and defer cleanup to ps_orphans (off-unwind):
+             * wave_out may still reference &q->hdr and q->pcm until tt_waveOutReset/Close runs. */
             if (ps_current == q) {
                 ps_current = nullptr;
-                drop = 2;
+                q->refs--;   /* drop play()'s ref; transfer ps_current's 1 ref to ps_orphans */
+                q->next_orphan = ps_orphans;
+                ps_orphans = q;
+            } else {
+                q->refs--;   /* tt_PlaySoundW already owns ps_current's ref */
+                if (q->refs <= 0) {
+                    q->next_orphan = ps_orphans;
+                    ps_orphans = q;
+                }
             }
-            q->refs -= drop;
         }
         pthread_cond_broadcast(&ps_cv);
     }, /*at_end=*/true);
@@ -2192,14 +2270,14 @@ BOOL play(player *p)
         size_t total = p->pcm_len - p->pcm_len % p->fmt->nBlockAlign;
         HANDLE hs[2] = { done, p->stop };
         if (total <= 0x7FFFFFFFu) {
-            WAVEHDR_ h = {};
-            h.lpData = (char *)p->pcm; h.dwBufferLength = (DWORD)total;
-            if (p->loop) { h.dwFlags = WHDR_BEGINLOOP | WHDR_ENDLOOP; h.dwLoops = 0xFFFFFFFF; }
-            tt_waveOutPrepareHeader(wo, &h, sizeof h);
-            tt_waveOutWrite(wo, &h, sizeof h);
-            while (!(__atomic_load_n(&h.dwFlags, __ATOMIC_ACQUIRE) & WHDR_DONE))
+            p->hdr = {};
+            p->hdr.lpData = (char *)p->pcm; p->hdr.dwBufferLength = (DWORD)total;
+            if (p->loop) { p->hdr.dwFlags = WHDR_BEGINLOOP | WHDR_ENDLOOP; p->hdr.dwLoops = 0xFFFFFFFF; }
+            tt_waveOutPrepareHeader(wo, &p->hdr, sizeof p->hdr);
+            tt_waveOutWrite(wo, &p->hdr, sizeof p->hdr);
+            while (!(__atomic_load_n(&p->hdr.dwFlags, __ATOMIC_ACQUIRE) & WHDR_DONE))
                 if (wait_multi(2, hs, FALSE, 0xFFFFFFFF) == 1) { tt_waveOutReset(wo); break; }
-            tt_waveOutUnprepareHeader(wo, &h, sizeof h);
+            tt_waveOutUnprepareHeader(wo, &p->hdr, sizeof p->hdr);
         } else {
             size_t max_chunk = 0x40000000u - (0x40000000u % p->fmt->nBlockAlign);
             bool stopped = false;
@@ -2207,13 +2285,13 @@ BOOL play(player *p)
                 for (size_t off = 0; off < total && !stopped; ) {
                     size_t n = total - off;
                     if (n > max_chunk) n = max_chunk;
-                    WAVEHDR_ h = {};
-                    h.lpData = (char *)(p->pcm + off); h.dwBufferLength = (DWORD)n;
-                    tt_waveOutPrepareHeader(wo, &h, sizeof h);
-                    tt_waveOutWrite(wo, &h, sizeof h);
-                    while (!(__atomic_load_n(&h.dwFlags, __ATOMIC_ACQUIRE) & WHDR_DONE))
+                    p->hdr = {};
+                    p->hdr.lpData = (char *)(p->pcm + off); p->hdr.dwBufferLength = (DWORD)n;
+                    tt_waveOutPrepareHeader(wo, &p->hdr, sizeof p->hdr);
+                    tt_waveOutWrite(wo, &p->hdr, sizeof p->hdr);
+                    while (!(__atomic_load_n(&p->hdr.dwFlags, __ATOMIC_ACQUIRE) & WHDR_DONE))
                         if (wait_multi(2, hs, FALSE, 0xFFFFFFFF) == 1) { tt_waveOutReset(wo); stopped = true; break; }
-                    tt_waveOutUnprepareHeader(wo, &h, sizeof h);
+                    tt_waveOutUnprepareHeader(wo, &p->hdr, sizeof p->hdr);
                     off += n;
                 }
             } while (p->loop && !stopped);
@@ -2251,7 +2329,7 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
     player *orphan = nullptr;
     {
         tt::ScopedLock l(ps_lock);
-        if ((flags & SND_NOSTOP) && ps_current) { l.unlock(); if (p) { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(p->stop); delete p; } return FALSE; }
+        if ((flags & SND_NOSTOP) && ps_current) { l.unlock(); drain_ps_orphans(); if (p) { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(p->stop); delete p; } return FALSE; }
         while (ps_current) {   /* stop what plays and wait for it to go */
             /* if its thread was ended abruptly without running exit_undo (e.g. ExitProcess), reclaim its waveOut handle */
             if (tt_process_only_exiter() || (ps_current->tid != 0 && tt_thread_tid_stopped(ps_current->tid, false))) {
@@ -2266,6 +2344,7 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
         if (p) p->tid = (flags & SND_ASYNC) ? 0 : me;
     }
     if (orphan) player_finish_cleanup(orphan, false);
+    drain_ps_orphans();
     if (!p) return TRUE;
     if (!(flags & SND_ASYNC)) return play(p);
     DWORD tid = 0, err = 0;
@@ -2539,8 +2618,15 @@ HANDLE widen_handle(UINT id, DWORD flags)
     if (!(flags & MIXER_OBJECTF_HANDLE)) return (HANDLE)(UINT_PTR)id;
     tt::ScopedLock l(handles_lock);
     DWORD type = flags & MIXER_OBJECTF_TYPEMASK;
-    if (type == OBJ_WAVEOUT) { for (auto &s : out_tab.slots) if (s.w && !(__atomic_load_n(&s.refs, __ATOMIC_ACQUIRE) & WAVE_SLOT_CLOSING) && (UINT)(UINT_PTR)s.w == id) return (HANDLE)s.w; }
-    else if (type == OBJ_WAVEIN) { for (auto &s : in_tab.slots) if (s.w && !(__atomic_load_n(&s.refs, __ATOMIC_ACQUIRE) & WAVE_SLOT_CLOSING) && (UINT)(UINT_PTR)s.w == id) return (HANDLE)s.w; }
+    if (type == OBJ_WAVEOUT) {
+        for (WaveChunk<wave_out> *c = &out_tab.first; c; c = c->next)
+            for (auto &s : c->slots)
+                if (s.w && !(__atomic_load_n(&s.refs, __ATOMIC_ACQUIRE) & WAVE_SLOT_CLOSING) && (UINT)(UINT_PTR)s.w == id) return (HANDLE)s.w;
+    } else if (type == OBJ_WAVEIN) {
+        for (WaveChunk<wave_in> *c = &in_tab.first; c; c = c->next)
+            for (auto &s : c->slots)
+                if (s.w && !(__atomic_load_n(&s.refs, __ATOMIC_ACQUIRE) & WAVE_SLOT_CLOSING) && (UINT)(UINT_PTR)s.w == id) return (HANDLE)s.w;
+    }
     else if (type == OBJ_MIXER) { for (auto *m : mixer_handles) if (m && (UINT)(UINT_PTR)m == id) return (HANDLE)m; }
     return (HANDLE)(UINT_PTR)id;
 }

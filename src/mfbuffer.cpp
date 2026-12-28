@@ -829,7 +829,6 @@ public:
         if (initial > max) return E_INVALIDARG;
         if (!initial) initial = 1;
         if (max < initial) max = initial;
-        if (initial > 4096) return E_OUTOFMEMORY;
         UINT res_ver = 0;   /* MF_D3D11_RESOURCE */
         {
             tt::AppCall app;
@@ -842,7 +841,6 @@ public:
             attrs->GetUINT32(StackGuid(MF_SA_BUFFERS_PER_SAMPLE), &buffers);
             attrs->GetUINT32(StackGuid(MF_SA_D3D11_USAGE), &usage);
         }
-        if (buffers > 64) return E_OUTOFMEMORY;
         if (usage == D3D11_USAGE_IMMUTABLE_ || usage > D3D11_USAGE_STAGING_) return E_INVALIDARG;
         Config cfg;
         cfg.width = (UINT)(size >> 32); cfg.height = (UINT)size; cfg.code = sub.d1;

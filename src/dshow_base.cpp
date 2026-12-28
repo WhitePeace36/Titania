@@ -2428,10 +2428,10 @@ class SystemClock final : public tt::AggCom<SystemClock, IReferenceClock_> {
     {
         SystemClock *c = (SystemClock *)p;
         pthread_mutex_lock(&c->lock_);
-        while (!c->quit_) {
+        while (!c->quit_ && !tt_process_only_exiter()) {
             REFERENCE_TIME now = c->clock_now_locked(), next = sat_add_rt(now, 10000000);
             /* nothing to wait for: add() and the destructor signal (bug: it woke up every second for ever) */
-            if (c->advises_.empty()) { pthread_cond_wait(&c->cond_, &c->lock_); continue; }
+            if (c->advises_.empty()) { tt_cond_wait_look(&c->cond_, &c->lock_); continue; }
             for (size_t i = 0; i < c->advises_.size();) {
                 Advise &a = c->advises_[i];
                 if (a.due <= now) {

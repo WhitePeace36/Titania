@@ -8687,6 +8687,7 @@ run "test_steam_url_1440 (Steam URL protocol launch via --builtin steam: verbati
 '
 run "test_h25_wsi_cloak_1440 (headless: Hunt-25 GFX/WSI P1 #2 DWMWA_CLOAK ShowWindow + resize Win32 state parity)" "TEST_H25_WSI_CLOAK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h25_wsi_cloak_1440.exe
 run "test_h25_core_1440 (Bug Hunt 25 Core NT & OS: pipe/iocp/file_lock ov fault-safety, ExitProcess sio/ALPC/KTM waits, RegRwLock suspend drain, raise_via_kued* dbg, WNF handover & unified store, reg tx probe, FreeConsole ABA, uncapped caps & OOM)" "TEST_H25_CORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h25_core_1440.exe
+run "test_h25_media_1440 (Bug Hunt 25 Media & Input: PlaySound WAVEHDR UAF/orphan, waveOut >64 + SEH/closing, midi/acm, MFTransform padded stride + WMV >4096px, HidP UsagePage=0, mfbuffer >64, dplay >64KiB TCP, audio notify_main, avicap32 res/SEH)" "TEST_H25_MEDIA_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_TEST_AVICAP_MOCK=1 TITANIA_STRICT=1 prlimit --core=1 ../titania test_h25_media_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -814,6 +814,7 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 return FALSE;
             }
+            uint32_t cam_w = 0, cam_h = 0, cam_fmt = 0;
             if (!dev_path.empty()) {
                 if (!cam) cam.reset(new (std::nothrow) tt_cam::CamStream());
                 if (cam) {
@@ -821,14 +822,21 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     uint32_t req_h = bih.biHeight > 0 ? (uint32_t)bih.biHeight
                                    : (bih.biHeight < 0 && bih.biHeight != std::numeric_limits<LONG>::min() ? (uint32_t)(-bih.biHeight) : 240u);
                     uint32_t out_fmt = bih_to_cam_fmt(bih);
-                    if (!cam->is_open() || cam->out_format() != out_fmt) {
+                    if (!cam->is_open() || cam->out_format() != out_fmt ||
+                        cam->width() != req_w || cam->height() != req_h) {
                         tt_cam::CamDevice dev;
                         dev.dev_path = dev_path;
                         dev.synthetic = false;
                         cam->open(dev, req_w, req_h, out_fmt);
                     }
-                    if (cam->is_open())
+                    if (cam->is_open()) {
                         grabbed_v4l = cam->grab_frame(cam_pixels, 250, nullptr);
+                        if (grabbed_v4l) {
+                            cam_w = cam->width();
+                            cam_h = cam->height();
+                            cam_fmt = cam->out_format();
+                        }
+                    }
                     pthread_mutex_lock(&g_cap_lock);
                     auto rit = g_cap_windows.find(hwnd);
                     if (rit != g_cap_windows.end() && rit->second->connected &&
@@ -838,13 +846,35 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     cam.reset();
                 }
             }
-            size_t buf_sz = grabbed_v4l && !cam_pixels.empty() ? cam_pixels.size() : bih_frame_bytes(bih);
+            std::string().swap(dev_path);
+            bool dib_pack = grabbed_v4l && !cam_pixels.empty() && bih.biCompression == BI_RGB_ &&
+                            (cam_fmt == tt_cam::FMT_RGB24 || cam_fmt == tt_cam::FMT_RGB32) && cam_w > 0 && cam_h > 0;
+            size_t src_row = dib_pack ? (size_t)cam_w * (cam_fmt == tt_cam::FMT_RGB24 ? 3u : 4u) : 0u;
+            size_t dst_row = dib_pack ? ((src_row + 3u) & ~(size_t)3u) : 0u;
+            size_t buf_sz = 0;
+            if (dib_pack) {
+                if (__builtin_mul_overflow(dst_row, (size_t)cam_h, &buf_sz) ||
+                    cam_pixels.size() < src_row * (size_t)cam_h) {
+                    dib_pack = false;
+                    grabbed_v4l = false;
+                    buf_sz = bih_frame_bytes(bih);
+                }
+            } else {
+                buf_sz = grabbed_v4l && !cam_pixels.empty() ? cam_pixels.size() : bih_frame_bytes(bih);
+            }
             if (!buf_sz || buf_sz > (size_t)std::numeric_limits<DWORD>::max() || !tt::try_alloc_probe(buf_sz))
                 return FALSE;
-            BYTE *frame = (BYTE *)tt_heap_alloc(buf_sz, !grabbed_v4l);
+            BYTE *frame = (BYTE *)tt_heap_alloc(buf_sz, !grabbed_v4l || dib_pack);
             if (!frame) return FALSE;
-            if (grabbed_v4l && !cam_pixels.empty())
+            if (dib_pack) {
+                bool bottom_up = (bih.biHeight >= 0);
+                for (uint32_t y = 0; y < cam_h; y++) {
+                    uint32_t dy = bottom_up ? (cam_h - 1u - y) : y;
+                    memcpy(frame + (size_t)dy * dst_row, cam_pixels.data() + (size_t)y * src_row, src_row);
+                }
+            } else if (grabbed_v4l && !cam_pixels.empty()) {
                 memcpy(frame, cam_pixels.data(), buf_sz);
+            }
             std::vector<uint8_t>().swap(cam_pixels);
             tt::GuestScratch<VIDEOHDR_> hdr;
             if (!hdr) { tt_heap_free(frame); return FALSE; }

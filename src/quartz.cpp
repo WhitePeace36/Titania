@@ -31,6 +31,7 @@
 #include "util/call_refs.h"
 #include "util/disp_table.h"
 #include "util/unwind_lock.h"
+#include "util/io_threads.h"
 #include <optional>
 #include <deque>
 #include <math.h>
@@ -2601,7 +2602,7 @@ public:
         run_pending_ = false;
         async_dead_ = true;
         if (ref) __atomic_store_n(&worker_ref_abandoned_, true, __ATOMIC_RELEASE);
-        if (!plain || !tt_unwind_ending) {
+        if (!plain || (!tt_unwind_ending && !tt_nosuspend)) {
             abandoned_boxes_.insert(abandoned_boxes_.end(), worker_boxes_.begin(), worker_boxes_.end());
             worker_boxes_.clear();
         }
@@ -2626,7 +2627,7 @@ public:
         }
         gate->g = nullptr;
         tt_mutex_unlock_plain(&gate->mu);
-        if (tt_unwind_ending) gate->drop_deferred();
+        if (tt_unwind_ending || tt_nosuspend) gate->drop_deferred();
         else gate->drop();
     }
     static void async_run_main(void *p)
@@ -3176,10 +3177,10 @@ HRESULT MediaEvent::GetEvent(LONG *code, LONG_PTR *p1, LONG_PTR *p2, LONG ms)
         ts.tv_sec += (time_t)(add_ns / 1000000000ULL);
         ts.tv_nsec = (long)(add_ns % 1000000000ULL);
     }
-    while (g->events_.empty()) {
+    while (g->events_.empty() && !tt_process_only_exiter()) {
         if (ms == 0) break;
-        if (ms == -1) pthread_cond_wait(&g->ev_cond_, &g->ev_lock_);
-        else if (pthread_cond_clockwait(&g->ev_cond_, &g->ev_lock_, CLOCK_MONOTONIC, &ts) == ETIMEDOUT) break;
+        if (ms == -1) tt_cond_wait_look(&g->ev_cond_, &g->ev_lock_);
+        else if (!tt_cond_wait_look(&g->ev_cond_, &g->ev_lock_, (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec)) break;
     }
     if (g->events_.empty()) {
         w32.ResetEvent(g->ev_handle_);   /* Windows: also when signalled without a queued event (notification off) */
@@ -3231,11 +3232,11 @@ HRESULT MediaEvent::WaitForCompletion(LONG ms, LONG *code)
         pthread_mutex_unlock(&g->ev_lock_);
         return VFW_E_WRONG_STATE;
     }
-    while (!g->completion_) {
+    while (!g->completion_ && !tt_process_only_exiter()) {
         if (__atomic_load_n(&g->state_, __ATOMIC_ACQUIRE) != State_Running) break;
         if (ms == 0) break;
-        if (ms == -1) pthread_cond_wait(&g->ev_cond_, &g->ev_lock_);
-        else if (pthread_cond_clockwait(&g->ev_cond_, &g->ev_lock_, CLOCK_MONOTONIC, &ts) == ETIMEDOUT) break;
+        if (ms == -1) tt_cond_wait_look(&g->ev_cond_, &g->ev_lock_);
+        else if (!tt_cond_wait_look(&g->ev_cond_, &g->ev_lock_, (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec)) break;
     }
     LONG c = g->completion_;
     bool nonotify = g->notify_flags_ & AM_MEDIAEVENT_NONOTIFY;

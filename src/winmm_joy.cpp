@@ -11,6 +11,8 @@
 #include "com.h"
 #include "joystick.h"
 #include "util/pad_layout.h"
+#include "util/plain_lock.h"
+#include "util/unwind_undo.h"
 
 namespace {
 
@@ -300,16 +302,23 @@ static WINAPI UINT tt_joySetCapture(HWND hwnd, UINT id, UINT period, BOOL change
     HWND before;
     { tt::ScopedLock l(lock); before = slots[id].capture; }
     bool gone = before && !is_window(before);   /* "or destroy the window to release the joystick automatically" (learn.microsoft.com, joySetCapture) */
+    tt::UnwindUndo cap_undo(nullptr, [](void *p) {
+        if (!p) return;
+        tt::PlainLock l(lock);
+        static_cast<Slot *>(p)->capturing = false;
+    }, /*at_end=*/true);
     {
         tt::ScopedLock l(lock);
         if (gone && slots[id].capture == before) slots[id].capture = nullptr;
         if (slots[id].capture || slots[id].capturing) return JOYERR_NOCANDO;
         slots[id].capturing = true;
+        cap_undo.held(&slots[id]);
     }
     JOYINFO first;
     if (pos(id, &first)) {
         tt::ScopedLock l(lock);
         slots[id].capturing = false;
+        cap_undo.end();
         return JOYERR_UNPLUGGED;
     }
     UINT_PTR t = api<UINT_PTR (WINAPI *)(HWND, UINT_PTR, UINT, void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))>("user32", "SetTimer")(
@@ -317,11 +326,13 @@ static WINAPI UINT tt_joySetCapture(HWND hwnd, UINT id, UINT period, BOOL change
     if (!t) {
         tt::ScopedLock l(lock);
         slots[id].capturing = false;
+        cap_undo.end();
         return JOYERR_NOCANDO;
     }
     {
         tt::ScopedLock l(lock);
         slots[id].capturing = false;
+        cap_undo.end();
         if (!slots[id].capture) {
             slots[id].capture = hwnd; slots[id].timer = t; slots[id].changed = changed; slots[id].last = first;
             return JOYERR_NOERROR;

@@ -41,6 +41,7 @@
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/known_wait.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include "mmcss.h"
 #include "winmm_int.h"
 #include "midi_synth.h"
@@ -1214,6 +1215,7 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
         handles.push_back(o);
     }
     *out = (HANDLE)o;
+    std::string().swap(port.name);
     callback(o, MOM_OPEN, 0);
     return MMSYSERR_NOERROR;
 }
@@ -1238,11 +1240,18 @@ MMRESULT close_handle(HANDLE h, bool is_stream = false)
     tt_undo_left();
     MidiOut *o = nullptr;
     bool exiting = false;
+    tt::UnwindUndo close_undo(nullptr, [](void *p) {
+        if (!p) return;
+        tt::PlainLock l(g.lock);
+        static_cast<MidiOut *>(p)->closing = false;
+        pthread_cond_broadcast(&handles_idle);
+    }, /*at_end=*/true);
     {
         tt::ScopedLock l(g.lock);
         o = find_locked(h);
         if (!o || (is_stream && !o->strm)) return MMSYSERR_INVALHANDLE;
         o->closing = true;
+        close_undo.held(o);
         exiting = tt_process_only_exiter();
         while (!exiting && o->users) {
             if (tt_process_only_exiter()) { exiting = true; break; }
@@ -1261,6 +1270,8 @@ MMRESULT close_handle(HANDLE h, bool is_stream = false)
             if (busy) {
                 tt::ScopedLock l(g.lock);
                 o->closing = false;
+                close_undo.end();
+                pthread_cond_broadcast(&handles_idle);
                 return MIDIERR_STILLPLAYING;
             }
         }
@@ -1273,6 +1284,7 @@ MMRESULT close_handle(HANDLE h, bool is_stream = false)
     }
     {
         tt::ScopedLock l(g.lock);
+        close_undo.end();
         auto it = std::find(handles.begin(), handles.end(), o);
         if (it != handles.end()) handles.erase(it);
     }

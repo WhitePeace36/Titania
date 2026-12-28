@@ -336,9 +336,13 @@ static inline bool convert_frame(uint32_t src_fcc, const uint8_t *src, size_t sr
             }
             if (w & 1u) {
                 size_t x4 = (size_t)(w - 1u) * 4u;
-                out[x4 + 0] = out[x4 - 4];
-                out[x4 + 1] = out[x4 - 3];
-                out[x4 + 2] = out[x4 - 2];
+                if (w > 1u) {
+                    out[x4 + 0] = out[x4 - 4];
+                    out[x4 + 1] = out[x4 - 3];
+                    out[x4 + 2] = out[x4 - 2];
+                } else {
+                    yuv_to_bgr(row[0], 128, 128, &out[x4], &out[x4 + 1], &out[x4 + 2]);
+                }
                 out[x4 + 3] = 255;
             }
         }

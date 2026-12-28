@@ -3522,7 +3522,8 @@ static bool dp4_recv_framed(int fd, std::vector<uint8_t> &out, int timeout_ms)
     DP_SpHeader_ sp{};
     memcpy(&sp, hdr_buf, sizeof(sp));
     size_t total = (size_t)(sp.mixed & 0xFFFFFu);
-    if (total < sizeof(DP_SpHeader_) || total > 65536) return false;
+    if (total < sizeof(DP_SpHeader_) || total > 0xFFFFFu) return false;
+    if (total > out.capacity() && !tt::try_alloc_probe(total)) return false;
     out.resize(total);
     memcpy(out.data(), hdr_buf, got);
     if (total > got && !read_into(out.data() + got, total - got)) return false;
@@ -4093,16 +4094,18 @@ static HRESULT dp4_wire_create_player(DP4Obj *s, DPPlayer &p, DWORD *out_id)
     /* Step 2: wait for REQUESTPLAYERREPLY (cmd 7) from recv_worker */
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    ts.tv_sec += 2;
+    int64_t deadline_ns = (int64_t)(ts.tv_sec + 2) * 1000000000LL + (int64_t)ts.tv_nsec;
     DWORD got_id = 0;
     HRESULT got_hr = E_FAIL;
-    pthread_mutex_lock(&s->id_mtx);
-    while (!s->id_reply_ready) {
-        if (pthread_cond_clockwait(&s->id_cv, &s->id_mtx, CLOCK_MONOTONIC, &ts) == ETIMEDOUT) break;
+    bool ok = false;
+    {
+        tt::ScopedLock l(s->id_mtx);
+        while (!s->id_reply_ready && !tt_process_only_exiter()) {
+            if (!tt_cond_wait_look(&s->id_cv, &s->id_mtx, deadline_ns)) break;
+        }
+        ok = s->id_reply_ready;
+        if (ok) { got_id = s->id_reply_id; got_hr = s->id_reply_hr; s->id_reply_ready = false; }
     }
-    bool ok = s->id_reply_ready;
-    if (ok) { got_id = s->id_reply_id; got_hr = s->id_reply_hr; s->id_reply_ready = false; }
-    pthread_mutex_unlock(&s->id_mtx);
     if (!ok) return E_FAIL;
     if (got_hr != DP_OK_) return got_hr;
 

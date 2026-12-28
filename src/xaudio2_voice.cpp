@@ -214,7 +214,16 @@ public:
         Voice *v = v_;
         SendSnapIn ssnap;
         if (HRESULT sh = snap_sends(sends, &ssnap); sh != S_OK) return sh;
-        std::vector<Send> old_sends;
+        struct SendHold {
+            std::vector<Send> *v;
+            tt::UnwindUndo undo;
+            static void drop(void *p) { if (p && !tt_unwind_ending) delete static_cast<std::vector<Send> *>(p); }
+            __attribute__((always_inline)) SendHold() : v(new (std::nothrow) std::vector<Send>()), undo(v, drop) {}
+            ~SendHold() { if (v) { undo.end(); delete v; } }
+            explicit operator bool() const { return v != nullptr; }
+            std::vector<Send> &vec() { return *v; }
+        } old_sends;
+        if (!old_sends) return E_OUTOFMEMORY;
         FxHold relock_fx;
         if (!relock_fx) return E_OUTOFMEMORY;
         UINT32 old_rate = 0, new_rate = 0, in_ch = 0;
@@ -223,13 +232,14 @@ public:
             en->wait_idle(v, false, true, true);   /* wait unconditionally on fx_busy too: SetEffectChain may attach FX while waiting on dsp_busy (review 359 M1) */
             if (!en->alive(v)) return XAUDIO2_E_INVALID_CALL;
             old_rate = v->fx_rate;
-            HRESULT hr = set_sends(en, v, ssnap, &old_sends);
+            HRESULT hr = set_sends(en, v, ssnap, &old_sends.vec());
             if (hr != S_OK) return hr;
             if (v->kind != SOURCE || v->fx_rate == en->out_rate(v) || v->fx.empty()) return S_OK;
             new_rate = en->out_rate(v);
             in_ch = v->in_ch;
             relock_fx.vec().swap(v->fx);
         }
+        ssnap.heap.reset();
         HRESULT hr = S_OK;
         for (;;) {
             hr = lock_fx_list(relock_fx.vec(), in_ch, new_rate);
@@ -242,7 +252,7 @@ public:
                 if (!en->alive(v)) break;
                 if (hr != S_OK) {
                     std::vector<Send> restored;
-                    for (Send &s : old_sends) if (en->alive(s.dst)) restored.push_back(std::move(s));
+                    for (Send &s : old_sends.vec()) if (en->alive(s.dst)) restored.push_back(std::move(s));
                     UINT32 target_rate = restored.empty() ? v->in_rate : restored[0].dst->in_rate;
                     bool keep_fx = restored_ok && v->fx.empty() && target_rate == old_rate;
                     if (!keep_fx && v->fx.empty()) v->out_ch = v->in_ch;

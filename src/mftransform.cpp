@@ -1042,14 +1042,72 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             if (lhr < 0) return false;
             refs.hold(b, guest_unlock_buf);
             *locked = b;
-            DWORD need = (DWORD)av.av_image_get_buffer_size(pix, f->width, f->height, 1);
-            if (need > len && !(is_videoproc() && len == 0 && need <= max_len)) return false;
-            if (!tt_mem_readable(p, need)) return false;
-            av.av_image_fill_arrays(f->data, f->linesize, tt_overread_guard(p, need, src_copy_), pix, f->width, f->height, 1);
+            int need_i = av.av_image_get_buffer_size(pix, f->width, f->height, 1);
+            if (need_i <= 0) return false;
+            DWORD need = (DWORD)need_i;
+            DWORD avail = (is_videoproc() && len == 0) ? max_len : len;
             UINT32 stride = 0;
             GUID k_stride = MF_MT_DEFAULT_STRIDE;
             bool has_stride = in_->GetUINT32(k_stride, &stride) >= 0 && stride != 0;
-            bool flip_in = (has_stride && (int32_t)stride < 0) || (is_videoproc() && !has_stride && is_rgb_subtype(sub));
+            int32_t stride_s = (int32_t)stride;
+            uint64_t abs_stride = (has_stride && stride_s != INT32_MIN)
+                ? (uint64_t)(stride_s < 0 ? -(int64_t)stride_s : (int64_t)stride_s) : 0;
+            int exp_lines[4] = {};
+            av.av_image_fill_linesizes(exp_lines, pix, f->width);
+            bool used_padded = false;
+            if (abs_stride > 0 && exp_lines[0] > 0 && abs_stride > (uint64_t)exp_lines[0] &&
+                abs_stride <= (uint64_t)INT_MAX && f->height > 0) {
+                if (exp_lines[1] == 0) {
+                    uint64_t span = 0;
+                    if (__builtin_mul_overflow(abs_stride, (uint64_t)f->height, &span) ||
+                        span > avail || span > (uint64_t)PTRDIFF_MAX || !tt_mem_readable(p, (size_t)span)) return false;
+                    const uint8_t *base = tt_overread_guard(p, (size_t)span, src_copy_);
+                    memset(f->data, 0, sizeof f->data);
+                    memset(f->linesize, 0, sizeof f->linesize);
+                    f->data[0] = (uint8_t *)base;
+                    f->linesize[0] = (int)abs_stride;
+                    used_padded = true;
+                } else if (pix == AV_PIX_FMT_NV12) {
+                    uint64_t rows = (uint64_t)f->height + (uint64_t)((f->height + 1) / 2);
+                    uint64_t span = 0;
+                    if (__builtin_mul_overflow(abs_stride, rows, &span) ||
+                        span > avail || span > (uint64_t)PTRDIFF_MAX || !tt_mem_readable(p, (size_t)span)) return false;
+                    const uint8_t *base = tt_overread_guard(p, (size_t)span, src_copy_);
+                    memset(f->data, 0, sizeof f->data);
+                    memset(f->linesize, 0, sizeof f->linesize);
+                    f->data[0] = (uint8_t *)base;
+                    f->linesize[0] = (int)abs_stride;
+                    f->data[1] = (uint8_t *)base + (ptrdiff_t)abs_stride * f->height;
+                    f->linesize[1] = (int)abs_stride;
+                    used_padded = true;
+                } else if (pix == AV_PIX_FMT_YUV420P) {
+                    uint64_t c_stride = abs_stride / 2u;
+                    uint64_t y_sz = 0, c_sz = 0, cc_sz = 0, span = 0;
+                    if (c_stride < (uint64_t)exp_lines[1] ||
+                        __builtin_mul_overflow(abs_stride, (uint64_t)f->height, &y_sz) ||
+                        __builtin_mul_overflow(c_stride, (uint64_t)((f->height + 1) / 2), &c_sz) ||
+                        __builtin_mul_overflow(c_sz, (uint64_t)2u, &cc_sz) ||
+                        __builtin_add_overflow(y_sz, cc_sz, &span) ||
+                        span > avail || span > (uint64_t)PTRDIFF_MAX || !tt_mem_readable(p, (size_t)span)) return false;
+                    const uint8_t *base = tt_overread_guard(p, (size_t)span, src_copy_);
+                    memset(f->data, 0, sizeof f->data);
+                    memset(f->linesize, 0, sizeof f->linesize);
+                    f->data[0] = (uint8_t *)base;
+                    f->linesize[0] = (int)abs_stride;
+                    uint8_t *p1 = (uint8_t *)base + (ptrdiff_t)y_sz;
+                    uint8_t *p2 = p1 + (ptrdiff_t)c_sz;
+                    f->data[1] = p1;
+                    f->data[2] = p2;
+                    f->linesize[1] = f->linesize[2] = (int)c_stride;
+                    used_padded = true;
+                }
+            }
+            if (!used_padded) {
+                if (need > avail) return false;
+                if (!tt_mem_readable(p, need)) return false;
+                av.av_image_fill_arrays(f->data, f->linesize, tt_overread_guard(p, need, src_copy_), pix, f->width, f->height, 1);
+            }
+            bool flip_in = (has_stride && stride_s < 0) || (is_videoproc() && !has_stride && is_rgb_subtype(sub));
             if (flip_in && f->data[0] && !f->data[1]) {
                 f->data[0] += (ptrdiff_t)f->linesize[0] * (f->height - 1);
                 f->linesize[0] = -f->linesize[0];
@@ -1563,18 +1621,41 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             if (!sp) { refs.undo(ib); return E_FAIL; }
             locked = ib;
             DWORD avail = slen ? slen : smax;
-            if ((uint64_t)avail < in_need || !tt_mem_readable(sp, (size_t)in_need)) { refs.undo(locked); return E_INVALIDARG; }
+            UINT32 stride = 0;
+            GUID k_stride = MF_MT_DEFAULT_STRIDE;
+            bool has_s = in_->GetUINT32(k_stride, &stride) >= 0 && stride != 0;
+            int32_t stride_s = (int32_t)stride;
+            uint64_t abs_s = (has_s && stride_s != INT32_MIN)
+                ? (uint64_t)(stride_s < 0 ? -(int64_t)stride_s : (int64_t)stride_s) : 0;
             if (in_bpp > 0) {
-                LONG row = (LONG)sw_row_bytes(in_pix, iw);
-                UINT32 stride = 0;
-                GUID k_stride = MF_MT_DEFAULT_STRIDE;
-                bool has_s = in_->GetUINT32(k_stride, &stride) >= 0 && stride != 0;
-                bool flip_in = (has_s && (int32_t)stride < 0) || (!has_s && is_rgb_subtype(isub));
+                uint64_t min_row = sw_row_bytes(in_pix, iw);
+                uint64_t use_row = (abs_s > min_row && abs_s <= (uint64_t)INT32_MAX) ? abs_s : min_row;
+                uint64_t need_bytes = 0;
+                if (__builtin_mul_overflow(use_row, (uint64_t)ih, &need_bytes) ||
+                    (uint64_t)avail < need_bytes || need_bytes > (uint64_t)PTRDIFF_MAX || !tt_mem_readable(sp, (size_t)need_bytes)) {
+                    refs.undo(locked);
+                    return E_INVALIDARG;
+                }
+                LONG row = (LONG)use_row;
+                bool flip_in = (has_s && stride_s < 0) || (!has_s && is_rgb_subtype(isub));
                 if (flip_in) { sp += (ptrdiff_t)row * (ih - 1); spitch = -row; }
                 else spitch = row;
             } else {
-                spitch = (LONG)iw;
-                s_uvpitch = (in_pix == AV_PIX_FMT_NV12) ? (LONG)(((size_t)iw + 1u) & ~(size_t)1u) : (LONG)(((size_t)iw + 1u) / 2u);
+                uint64_t min_y = (uint64_t)iw;
+                uint64_t use_y = (abs_s > min_y && abs_s <= (uint64_t)INT32_MAX) ? abs_s : min_y;
+                uint64_t use_uv = (in_pix == AV_PIX_FMT_NV12) ? ((use_y > min_y) ? use_y : (((size_t)iw + 1u) & ~(size_t)1u))
+                                                              : ((use_y > min_y) ? (use_y / 2u) : (((size_t)iw + 1u) / 2u));
+                uint64_t y_bytes = 0, uv_bytes = 0, need_bytes = 0;
+                uint64_t ch = (uint64_t)((ih + 1) / 2);
+                bool ok_span = !__builtin_mul_overflow(use_y, (uint64_t)ih, &y_bytes) &&
+                               !__builtin_mul_overflow(use_uv, (in_pix == AV_PIX_FMT_NV12 ? ch : ch * 2ull), &uv_bytes) &&
+                               !__builtin_add_overflow(y_bytes, uv_bytes, &need_bytes);
+                if (!ok_span || (uint64_t)avail < need_bytes || need_bytes > (uint64_t)PTRDIFF_MAX || !tt_mem_readable(sp, (size_t)need_bytes)) {
+                    refs.undo(locked);
+                    return E_INVALIDARG;
+                }
+                spitch = (LONG)use_y;
+                s_uvpitch = (LONG)use_uv;
             }
         }
 
@@ -3819,7 +3900,10 @@ static bool validate_wmv_dmo_video_mt(const DMO_MEDIA_TYPE_ *pmt, bool is_input,
     memcpy(&bmi, pb + bmi_off, sizeof(bmi));
     if (bmi.biSize < sizeof(BITMAPINFOHEADER_mft) || bmi.biSize > cb - bmi_off) return false;
     int64_t abs_h = bmi.biHeight < 0 ? -(int64_t)bmi.biHeight : (int64_t)bmi.biHeight;
-    if (bmi.biWidth <= 0 || bmi.biWidth > 4096 || abs_h <= 0 || abs_h > 4096) return false;
+    size_t px = 0, rgba_sz = 0;
+    if (bmi.biWidth <= 0 || abs_h <= 0 || abs_h > INT32_MAX ||
+        !tt::checked_mul((size_t)bmi.biWidth, (size_t)abs_h, &px) ||
+        !tt::checked_mul(px, (size_t)4u, &rgba_sz) || rgba_sz > (size_t)INT32_MAX) return false;
     if (is_input && bmi.biCompression == 0) return false;
     if (out_w) *out_w = bmi.biWidth;
     if (out_h) *out_h = (LONG)abs_h;

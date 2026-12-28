@@ -31,7 +31,7 @@ extern "C" {
     X(avc, avcodec_find_decoder) X(avc, avcodec_alloc_context3) X(avc, avcodec_parameters_to_context) X(avc, avcodec_open2) \
     X(avc, avcodec_send_packet) X(avc, avcodec_receive_frame) X(avc, avcodec_free_context) X(avc, avcodec_flush_buffers) \
     X(avc, av_packet_alloc) X(avc, av_packet_free) X(avc, av_packet_unref) X(avc, av_packet_ref) X(avc, av_new_packet) X(avc, av_packet_new_side_data) \
-    X(avu, av_log_set_level) X(avu, av_dict_get) X(avu, av_frame_alloc) X(avu, av_frame_free) X(avu, av_frame_unref) X(avu, av_frame_ref) X(avu, av_malloc) X(avu, av_free) \
+    X(avu, av_log_set_level) X(avu, av_dict_get) X(avu, av_frame_alloc) X(avu, av_frame_free) X(avu, av_frame_unref) X(avu, av_frame_ref) X(avu, av_frame_copy_props) X(avu, av_malloc) X(avu, av_free) \
     X(avu, av_mallocz) X(avu, av_channel_layout_default) X(avu, av_channel_layout_from_mask) X(avu, av_channel_layout_uninit) X(avu, av_channel_layout_copy) \
     X(avu, av_image_get_buffer_size) X(avu, av_image_fill_arrays) X(avu, av_image_fill_linesizes) X(avu, av_get_bytes_per_sample) \
     X(sws, sws_getContext) X(sws, sws_scale) X(sws, sws_freeContext) \

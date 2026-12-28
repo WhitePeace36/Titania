@@ -825,7 +825,7 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
 
     bool ensure_encoder_locked(int w, int h, int fps_n, int fps_d, int bitrate)
     {
-        if (w <= 0 || h <= 0 || w > 8192 || h > 8192) { w = 320; h = 240; }
+        if (w <= 0 || h <= 0) { w = 320; h = 240; }
         w &= ~1; h &= ~1;
         if (w < 16) w = 16;
         if (h < 16) h = 16;

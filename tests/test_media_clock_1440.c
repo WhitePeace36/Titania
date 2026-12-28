@@ -45,7 +45,7 @@ static int threads(DWORD *t, int max)
     FindClose(f);
     return n;
 }
-/* the thread is in futex() without a time limit: number and arguments of its system call, as Linux shows them */
+/* the thread is in futex()/futex_waitv() without a time limit: number and arguments of its system call, as Linux shows them */
 static BOOL waits_for_good(DWORD tid, char *call, DWORD size)
 {
     char p[80]; unsigned nr = 0; ULONGLONG a[4] = { 0 };
@@ -57,7 +57,7 @@ static BOOL waits_for_good(DWORD tid, char *call, DWORD size)
     call[n] = 0;
     CloseHandle(f);
     if (sscanf(call, "%u %llx %llx %llx %llx", &nr, &a[0], &a[1], &a[2], &a[3]) != 5) return FALSE;   /* "running" */
-    return (sizeof(void *) == 8 ? nr == 202 : nr == 240 || nr == 422) && !a[3];
+    return (nr == 449 || (sizeof(void *) == 8 ? nr == 202 : nr == 240 || nr == 422)) && !a[3];
 }
 /* bug: once an AdviseTime had started the clock's thread, it woke up every second for ever */
 static void clock_idle(void)

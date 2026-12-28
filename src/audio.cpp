@@ -300,7 +300,7 @@ struct {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
     pthread_cond_t done_cond = PTHREAD_COND_INITIALIZER;
-    Job *head, *tail;
+    Job *head, *tail, *retired;
     bool started, busy, tid_set, crashed;
     pthread_t tid;
     uint64_t seq;
@@ -319,51 +319,68 @@ DWORD WINAPI notify_main(void *)
     mta_undo.held((void *)1);
     tt::UnwindUndo job_unwind(nullptr, [](void *p) {
         if (!p) return;
+        bool defer = (tt_unwind_ending || tt_nosuspend != 0);
         {
             tt::PlainLock l(nq.lock);
             nq.busy = false;
             nq.started = false;
             nq.tid_set = false;
             nq.crashed = true;
+            if (defer) {
+                auto *j = static_cast<Job *>(p);
+                j->next = nq.retired;
+                nq.retired = j;
+            }
             if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
         }
-        if (!tt_unwind_ending) delete static_cast<Job *>(p);
+        if (!defer) delete static_cast<Job *>(p);
     }, true);
-    struct UnlockGuard {
-        pthread_mutex_t &m;
-        explicit UnlockGuard(pthread_mutex_t &mu) : m(mu) { pthread_mutex_unlock(&m); }
-        ~UnlockGuard() { pthread_mutex_lock(&m); }
-    };
-    tt::ScopedLock l(nq.lock);
-    nq.tid = pthread_self();
-    nq.tid_set = true;
+    {
+        Job *ret = nullptr;
+        {
+            tt::ScopedLock l(nq.lock);
+            nq.tid = pthread_self();
+            nq.tid_set = true;
+            ret = nq.retired;
+            nq.retired = nullptr;
+        }
+        while (ret) { Job *nx = ret->next; delete ret; ret = nx; }
+    }
     for (;;) {
-        while (!nq.head) {
-            if (tt_process_only_exiter()) return 0;
-            if (!nq.guess_due) { tt_cond_wait_look(&nq.cond, &nq.lock); continue; }
-            int64_t deadline_ns = (int64_t)nq.guess_due * 100LL;
-            if (tt_cond_wait_look(&nq.cond, &nq.lock, deadline_ns) && now_100ns() < nq.guess_due) continue;
-            nq.guess_due = 0;
-            UnlockGuard u(nq.lock);
-            tell_guesses();
+        Job *j = nullptr;
+        for (;;) {
+            bool do_guess = false;
+            {
+                tt::ScopedLock l(nq.lock);
+                while (!nq.head) {
+                    if (tt_process_only_exiter()) return 0;
+                    if (!nq.guess_due) { tt_cond_wait_look(&nq.cond, &nq.lock); continue; }
+                    int64_t deadline_ns = (int64_t)nq.guess_due * 100LL;
+                    if (tt_cond_wait_look(&nq.cond, &nq.lock, deadline_ns) && now_100ns() < nq.guess_due) continue;
+                    nq.guess_due = 0;
+                    do_guess = true;
+                    break;
+                }
+                if (!do_guess) {
+                    j = nq.head;
+                    nq.head = j->next;
+                    if (!nq.head) nq.tail = nullptr;
+                    nq.busy = true;
+                    nq.seq++;
+                    job_unwind.held(j);
+                    break;
+                }
+            }
+            if (do_guess) tell_guesses();
         }
-        Job *j = nq.head;
-        nq.head = j->next;
-        if (!nq.head) nq.tail = nullptr;
-        nq.busy = true;
-        nq.seq++;
-        job_unwind.held(j);
+        j->run();
         {
-            UnlockGuard u(nq.lock);
-            j->run();
+            tt::ScopedLock l(nq.lock);
+            nq.busy = false;
+            job_unwind.held(nullptr);
+            if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
         }
-        nq.busy = false;
-        job_unwind.held(nullptr);
-        if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
-        {
-            UnlockGuard u(nq.lock);
-            delete j;
-        }
+        delete j;
     }
     return 0;
 }
@@ -5192,7 +5209,11 @@ public:
             ch = st_->out_ch;
             mask = st_->out_mask;
             samples = (size_t)frames * ch;
-            if (__builtin_expect(mix_cap_ < samples, 0) && !grow_mix_buf(samples)) return E_OUTOFMEMORY;
+            if (__builtin_expect(mix_cap_ < samples, 0) && !grow_mix_buf(samples)) {
+                for (SpatialAudioObject *o : st_->objects) o->updated_ = false;
+                st_->in_update = false;
+                return E_OUTOFMEMORY;
+            }
             size_t keep = 0, nobjs = st_->objects.size();
             SpatialAudioObject **objs = st_->objects.data();
             for (size_t oi = 0; oi < nobjs; oi++) {

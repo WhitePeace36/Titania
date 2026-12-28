@@ -19748,3 +19748,25 @@ src/seh32.cpp                         ^test_h25_core_1440\b
 src/spawn.cpp                         ^test_h25_core_1440\b
 src/wnf.cpp                           ^test_h25_core_1440\b
 tests/test_h25_core_1440.c            ^test_h25_core_1440\b
+# test_h25_media_1440: Bug Hunt 25 Media & Input P0/P1/P2 fixes
+src/winmm_wave.cpp                    ^test_h25_media_1440\b
+src/winmm_midi.cpp                    ^test_h25_media_1440\b
+src/winmm_joy.cpp                     ^test_h25_media_1440\b
+src/msacm.cpp                         ^test_h25_media_1440\b
+src/mfengine.cpp                      ^test_h25_media_1440\b
+src/mftransform.cpp                   ^test_h25_media_1440\b
+src/mf_video_classes.cpp              ^test_h25_media_1440\b
+src/mfbuffer.cpp                      ^test_h25_media_1440\b
+src/mfav.cpp                          ^test_h25_media_1440\b
+src/mf_ffmpeg.h                       ^test_h25_media_1440\b
+src/mfwriter.cpp                      ^test_h25_media_1440\b
+src/audio.cpp                         ^test_h25_media_1440\b
+src/xaudio2_voice.cpp                 ^test_h25_media_1440\b
+src/avicap32.cpp                      ^test_h25_media_1440\b
+src/util/v4l2_cam.h                   ^test_h25_media_1440\b
+src/hid.cpp                           ^test_h25_media_1440\b
+src/xinput.cpp                        ^test_h25_media_1440\b
+src/dplay.cpp                         ^test_h25_media_1440\b
+src/dshow_base.cpp                    ^test_h25_media_1440\b
+src/quartz.cpp                        ^test_h25_media_1440\b
+tests/test_h25_media_1440.c           ^test_h25_media_1440\b

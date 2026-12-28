@@ -934,6 +934,12 @@ static WINAPI MMRESULT tt_acmStreamClose(HANDLE has, DWORD flags)
 {
     Stream *st;
     bool exiting = false;
+    tt::UnwindUndo close_undo(nullptr, [](void *p) {
+        if (!p) return;
+        tt::PlainLock l(lock);
+        static_cast<Stream *>(p)->closing = false;
+        pthread_cond_broadcast(&idle);
+    }, /*at_end=*/true);
     {
         tt::ScopedLock l(lock);
         st = streams.count((Stream *)has) ? (Stream *)has : nullptr;
@@ -942,8 +948,10 @@ static WINAPI MMRESULT tt_acmStreamClose(HANDLE has, DWORD flags)
         if (st->converting) return ACMERR_BUSY;   /* a conversion on another thread is in progress */
         /* other calls (size, reset, prepare...) are short: wait for them (bug: ACMERR_BUSY for those too) */
         st->closing = true;
+        close_undo.held(st);
         while (st->users && !tt_process_only_exiter()) tt_cond_wait_look(&idle, &lock);
         exiting = (st->users != 0);
+        close_undo.end();
         streams.erase(st);
     }
     if (!exiting) delete st;

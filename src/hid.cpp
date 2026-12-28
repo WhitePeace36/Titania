@@ -894,7 +894,7 @@ static WINAPI TT_NOSP NTSTATUS tt_HidP_GetUsages(int type, USAGE page, USHORT co
     ULONG cap = *n, got = 0;
     if (cap && (!usages || (uint64_t)cap * sizeof(USAGE) > SIZE_MAX || !hid_writable(usages, (size_t)cap * sizeof(USAGE))))
         return (NTSTATUS)0xC000000D;
-    Filter f; f.buttons = true; f.usage_page = page; f.collection = coll; f.report_id = (UCHAR)report[0]; f.check_report_id = true;
+    Filter f; f.buttons = true; f.usage_page = page ? page : USAGE_ANY; f.collection = coll; f.report_id = (UCHAR)report[0]; f.check_report_id = true;
     USHORT limit = 0xffff;
     NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) {
         each_pressed(c, caps_end(pd, type), (uint8_t *)report, len, [&](USAGE u, USHORT) { if (got < cap) usages[got] = u; got++; });
@@ -1486,6 +1486,7 @@ static tt_hid_dev *scan_one(const char *sysname, const tt_si_policy &pol)
     if (!uev_buf.p || !read_text(dev + "/uevent", uev_buf.p, 4096)) return nullptr;
     char *uevent = uev_buf.p;
     tt_hid_dev *d = tt::zalloc<tt_hid_dev>();
+    if (!d) return nullptr;
     snprintf(d->sysname, sizeof d->sysname, "%s", sysname);
     snprintf(d->node, sizeof d->node, "%s/%s", root_dev, sysname);
     snprintf(d->syspath, sizeof d->syspath, "%s", dev.c_str());
@@ -1557,6 +1558,7 @@ static tt_hid_dev *scan_one(const char *sysname, const tt_si_policy &pol)
     int ntop = hid_top_collections(desc.data(), desc.size(), &d->numbered);
     int n = ntop ? ntop : 1;
     d->coll = tt::zalloc<tt_hid_coll>(n);
+    if (!d->coll) { free(d); return nullptr; }
     for (int i = 0; i < n; i++)
         if (hid_parse_collection(desc.data(), desc.size(), ntop ? i : -1, &d->coll[d->ncoll])) d->ncoll++;
     if (!d->ncoll) { free(d->coll); free(d); return nullptr; }

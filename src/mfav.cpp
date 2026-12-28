@@ -269,6 +269,7 @@ bool tt_av_hw_download_frame(AVFrame *f, AVFrame *sw_tmp)
         av.av_frame_unref(sw_tmp);
         if (av.av_hwframe_transfer_data(sw_tmp, f, 0) < 0) return false;
     }
+    av.av_frame_copy_props(sw_tmp, f);
     sw_tmp->pts = f->pts;
     sw_tmp->best_effort_timestamp = f->best_effort_timestamp;
     sw_tmp->duration = f->duration;

@@ -37,6 +37,8 @@
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
 #include "util/try_shared.h"
+#include "util/io_threads.h"
+extern bool tt_process_only_exiter(void);
 #include <linux/input.h>
 #include <sys/inotify.h>
 #include <sys/eventfd.h>
@@ -1908,13 +1910,14 @@ static WINAPI DWORD tt_XInputWaitForGuideButton(DWORD i, DWORD flags, void *ev)
     uint64_t start_cancel = xi.guide_cancel[i];
     Pad *orig = p;
     while (!xi.xinput_off && xi.slot[i] == orig &&
-           xi.guide_gen[i] == start_gen && xi.guide_cancel[i] == start_cancel) {
-        pthread_cond_wait(&xi.guide_cond, &xi.lock);
+           xi.guide_gen[i] == start_gen && xi.guide_cancel[i] == start_cancel &&
+           !tt_process_only_exiter()) {
+        tt_cond_wait_look(&xi.guide_cond, &xi.lock);
     }
     DWORD res;
     if (xi.xinput_off || xi.slot[i] != orig)
         res = ERROR_DEVICE_NOT_CONNECTED;
-    else if (xi.guide_cancel[i] != start_cancel)
+    else if (xi.guide_cancel[i] != start_cancel || tt_process_only_exiter())
         res = 1223 /* ERROR_CANCELLED */;
     else
         res = ERROR_SUCCESS;

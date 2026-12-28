@@ -1594,7 +1594,8 @@ public:
             if (!s->sink || tt_process_only_exiter()) break;
             if (!all) { tt_cond_wait_look(&cond_, &lock_); continue; }
             if (!until.tv_sec) { clock_gettime(CLOCK_MONOTONIC, &until); until.tv_sec += 10; }   /* a sink that stopped requesting */
-            if (pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &until)) break;
+            int64_t dl_ns = (int64_t)until.tv_sec * 1000000000LL + (int64_t)until.tv_nsec;
+            if (!tt_cond_wait_look(&cond_, &lock_, dl_ns)) break;
         }
         pthread_mutex_unlock(&lock_);
         return S_OK;
@@ -1635,11 +1636,11 @@ public:
         pthread_mutex_lock(&lock_);
         struct timespec until;
         clock_gettime(CLOCK_MONOTONIC, &until);
-        until.tv_sec += 10;
+        int64_t dl_ns = (int64_t)(until.tv_sec + 10) * 1000000000LL + (int64_t)until.tv_nsec;
         for (;;) {
             bool all = true;
             for (auto *s : streams_) all = all && s->marker_seen;
-            if (all || quit_ || tt_process_only_exiter() || pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &until)) break;
+            if (all || quit_ || tt_process_only_exiter() || !tt_cond_wait_look(&cond_, &lock_, dl_ns)) break;
         }
         pthread_mutex_unlock(&lock_);
         IMFFinalizableMediaSink_ *fin = nullptr;
