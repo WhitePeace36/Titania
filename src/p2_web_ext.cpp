@@ -788,15 +788,86 @@ bool normalize_and_validate_bcp47(const std::u16string &raw, std::u16string &nor
     }
     if (parts.empty()) return false;
 
-    /* Primary language subtag: 2 or 3 ASCII letters (per BCP-47 / RFC 5646) */
-    const auto &lang = parts[0];
-    if (lang.size() < 2 || lang.size() > 3) return false;
-    for (char16_t c : lang) if (!is_ascii_alpha_bcp(c)) return false;
+    auto all_alpha = [](const std::u16string &s) {
+        if (s.empty()) return false;
+        for (char16_t c : s) if (!is_ascii_alpha_bcp(c)) return false;
+        return true;
+    };
+    auto all_digit = [](const std::u16string &s) {
+        if (s.empty()) return false;
+        for (char16_t c : s) if (!is_ascii_digit_bcp(c)) return false;
+        return true;
+    };
+    auto lower_copy = [](const std::u16string &s) {
+        std::u16string o = s;
+        for (char16_t &c : o) if (c >= 'A' && c <= 'Z') c = (char16_t)(c + 32);
+        return o;
+    };
 
-    /* Subsequent subtags: 1..8 ASCII alphanumerics */
-    for (size_t i = 1; i < parts.size(); i++) {
-        if (parts[i].empty() || parts[i].size() > 8) return false;
-        for (char16_t c : parts[i]) if (!is_ascii_alnum_bcp(c)) return false;
+    /* Every subtag must be 1..8 ASCII alphanumerics. */
+    for (const auto &p : parts) {
+        if (p.empty() || p.size() > 8) return false;
+        for (char16_t c : p) if (!is_ascii_alnum_bcp(c)) return false;
+    }
+
+    /* RFC 5646 Section 2.1 subtag-position grammar */
+    size_t script_idx = std::u16string::npos;
+    size_t region_idx = std::u16string::npos;
+    if (parts[0].size() == 1 && (parts[0][0] == 'x' || parts[0][0] == 'X')) {
+        /* Privateuse-only tag: "x" 1*("-" 1*8alphanum) */
+        if (parts.size() < 2) return false;
+    } else {
+        /* Primary language: 2*3ALPHA [*3("-" 3ALPHA)] (Win11 rejects >3-letter primary subtags e.g. "deadbeef") */
+        const auto &lang = parts[0];
+        if (!all_alpha(lang) || lang.size() < 2 || lang.size() > 3) return false;
+        size_t i = 1;
+        {
+            size_t ext = 0;
+            while (i < parts.size() && ext < 3 && parts[i].size() == 3 && all_alpha(parts[i])) {
+                i++; ext++;
+            }
+        }
+        /* Optional script: 4ALPHA */
+        if (i < parts.size() && parts[i].size() == 4 && all_alpha(parts[i])) {
+            script_idx = i++;
+        }
+        /* Optional region: 2ALPHA / 3DIGIT */
+        if (i < parts.size() && ((parts[i].size() == 2 && all_alpha(parts[i])) ||
+                                 (parts[i].size() == 3 && all_digit(parts[i])))) {
+            region_idx = i++;
+        }
+        /* Zero or more variants: 5*8alphanum / (DIGIT 3alphanum), no duplicates */
+        std::vector<std::u16string> seen_vars;
+        while (i < parts.size()) {
+            const auto &p = parts[i];
+            if (p.size() >= 5 || (p.size() == 4 && is_ascii_digit_bcp(p[0]))) {
+                std::u16string lp = lower_copy(p);
+                for (const auto &v : seen_vars) if (v == lp) return false;
+                seen_vars.push_back(std::move(lp));
+                i++;
+            } else {
+                break;
+            }
+        }
+        /* Zero or more extensions: singleton (!= 'x') 1*("-" 2*8alphanum), no duplicate singletons */
+        std::u16string seen_singletons;
+        while (i < parts.size() && parts[i].size() == 1 && parts[i][0] != 'x' && parts[i][0] != 'X') {
+            char16_t sg = parts[i][0];
+            if (sg >= 'A' && sg <= 'Z') sg = (char16_t)(sg + 32);
+            if (seen_singletons.find(sg) != std::u16string::npos) return false;
+            seen_singletons.push_back(sg);
+            i++;
+            size_t cnt = 0;
+            while (i < parts.size() && parts[i].size() >= 2) { i++; cnt++; }
+            if (cnt == 0) return false;
+        }
+        /* Optional privateuse: "x" 1*("-" 1*8alphanum) */
+        if (i < parts.size() && parts[i].size() == 1 && (parts[i][0] == 'x' || parts[i][0] == 'X')) {
+            i++;
+            if (i >= parts.size()) return false;
+            i = parts.size();
+        }
+        if (i != parts.size()) return false;
     }
 
     norm.clear();
@@ -804,13 +875,11 @@ bool normalize_and_validate_bcp47(const std::u16string &raw, std::u16string &nor
         if (i > 0) norm.push_back('-');
         std::u16string p = parts[i];
         if (i == 0) {
-            for (char16_t &c : p) if (c >= 'A' && c <= 'Z') c = (char16_t)(c + 32);
-        } else if (p.size() == 4 && is_ascii_alpha_bcp(p[0])) {
-            /* Titlecase script (e.g. Hans, Latn) */
+            p = lower_copy(p);
+        } else if (i == script_idx) {
             if (p[0] >= 'a' && p[0] <= 'z') p[0] = (char16_t)(p[0] - 32);
             for (size_t k = 1; k < 4; k++) if (p[k] >= 'A' && p[k] <= 'Z') p[k] = (char16_t)(p[k] + 32);
-        } else if (p.size() == 2 && is_ascii_alpha_bcp(p[0]) && is_ascii_alpha_bcp(p[1])) {
-            /* Uppercase region (e.g. US, DE) */
+        } else if (i == region_idx) {
             for (char16_t &c : p) if (c >= 'a' && c <= 'z') c = (char16_t)(c - 32);
         }
         norm.append(p);

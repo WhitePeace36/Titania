@@ -2334,6 +2334,18 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
                 }
                 if (canon && scheme_id != URL_SCHEME_RES_ && !is_unknown_scheme) {
                     host = tt_u16_ascii_lower(decode_unreserved_str(host));
+                    if (scheme_id != URL_SCHEME_FILE_ && scheme_id != URL_SCHEME_WILDCARD_) {
+                        /* Win11 IDN host path (Nameprep RFC 3454 C.1.1/C.2.1/C.2.2) rejects C1 controls
+                         * and rejects ASCII spaces/controls whenever the host contains non-ASCII chars. */
+                        bool has_non_ascii = false;
+                        for (char16_t ch : host) { if (ch >= 0x80) { has_non_ascii = true; break; } }
+                        if (has_non_ascii) {
+                            for (char16_t ch : host) {
+                                if (ch <= 0x20 || ch == 0x7F || (ch >= 0x80 && ch <= 0x9F))
+                                    return E_INVALIDARG_;
+                            }
+                        }
+                    }
                     std::u16string ipv4_canon;
                     if (canonicalize_ipv4_host(host, ipv4_canon)) host = std::move(ipv4_canon);
                     if (std::u16string uni = idn_display_host(host); uni != host) { ace_host = std::move(host); host = std::move(uni); }

@@ -191,6 +191,14 @@ struct prop {
     std::vector<int32_t> i32s;     /* CIM_UINT16 | CIM_FLAG_ARRAY, CIM_UINT32 | CIM_FLAG_ARRAY */
     std::vector<std::string> strs; /* CIM_STRING | CIM_FLAG_ARRAY */
 };
+struct method_def {
+    std::string name;
+    std::string origin;
+    bool has_in = false;
+    bool has_out = false;
+    std::vector<prop> in_props;
+    std::vector<prop> out_props;
+};
 struct object {
     std::string cls;
     std::string superclass;
@@ -199,6 +207,8 @@ struct object {
     std::vector<prop> props;
     std::vector<qual_item> quals;
     bool quals_init = false;
+    std::vector<method_def> methods;
+    bool methods_init = false;
     bool null_server = false;      /* projected SELECT without __SERVER/__PATH */
     std::string relpath_override;  /* preserves __RELPATH across projected SELECT queries */
 };
@@ -386,6 +396,24 @@ static bool build_method_sigs(const std::string &cls, const std::string &method,
         return true;
     }
     return false;
+}
+static std::vector<const char *> builtin_method_names(const std::string &cls)
+{
+    if (ieq(cls, "Win32_Process"))
+        return { "Create", "Terminate", "GetOwner", "GetOwnerSid" };
+    if (ieq(cls, "Win32_Service"))
+        return { "StartService", "StopService", "PauseService", "ResumeService", "ChangeStartMode" };
+    if (ieq(cls, "StdRegProv"))
+        return { "CreateKey", "DeleteKey", "GetStringValue", "GetExpandedStringValue",
+                 "GetDWORDValue", "GetQWORDValue", "GetBinaryValue", "GetMultiStringValue",
+                 "SetStringValue", "SetExpandedStringValue", "SetDWORDValue", "SetQWORDValue",
+                 "SetBinaryValue", "SetMultiStringValue", "DeleteValue", "CheckAccess",
+                 "EnumKey", "EnumValues" };
+    if (ieq(cls, "__SystemSecurity"))
+        return { "GetSD" };
+    if (ieq(cls, "SystemRestore"))
+        return { "Enable", "Disable" };
+    return {};
 }
 static const prop *find_prop(const object &o, const std::string &n) { for (auto &p : o.props) if (ieq(p.name, n)) return &p; return nullptr; }
 static prop *find_prop_mut(object &o, const std::string &n) { for (auto &p : o.props) if (ieq(p.name, n)) return &p; return nullptr; }
@@ -3213,6 +3241,9 @@ class ClassObject final : public tt::Com<ClassObject, IWbemObjectAccess> {
     LONG next_handle_ = 1;
     size_t iter_ = 0;
     LONG iter_flags_ = 0;
+    size_t method_iter_ = 0;
+    LONG method_iter_flags_ = 0;
+    bool method_enum_active_ = false;
 
     void lock_obj()
     {
@@ -3624,6 +3655,7 @@ public:
     {
         if (!o || flags != 0) return WBEM_E_INVALID_PARAMETER;
         lock_obj();
+        ensure_methods_locked();
         object d = o_;
         d.superclass = o_.cls;
         d.genus = WBEM_GENUS_CLASS;
@@ -3832,27 +3864,77 @@ public:
         unlock_obj();
         return match ? S_OK : WBEM_S_FALSE;
     }
-    HRESULT WINAPI GetMethod(LPCWSTR name, LONG flags, IWbemClassObject **in, IWbemClassObject **out) override
+    void ensure_methods_locked()
     {
-        if (in) *in = nullptr;
-        if (out) *out = nullptr;
-        size_t nlen = 0;
-        if (!name || !tt_safe_cwcsnlen(name, 4096, &nlen) || !nlen || flags != 0) return WBEM_E_INVALID_PARAMETER;
-        lock_obj();
-        LONG genus = o_.genus;
-        std::string cls = o_.cls;
-        unlock_obj();
-        if (genus != WBEM_GENUS_CLASS) return WBEM_E_ILLEGAL_OPERATION;
-        object in_obj, out_obj;
-        bool has_in = false, has_out = false;
-        if (!build_method_sigs(cls, u8(name), in_obj, has_in, out_obj, has_out))
-            return WBEM_E_NOT_FOUND;
+        if (o_.methods_init) return;
+        o_.methods_init = true;
+        for (const char *mn : builtin_method_names(o_.cls)) {
+            object in_obj, out_obj;
+            bool has_in = false, has_out = false;
+            if (!build_method_sigs(o_.cls, mn, in_obj, has_in, out_obj, has_out)) continue;
+            method_def md;
+            md.name = mn;
+            md.origin = o_.cls;
+            md.has_in = has_in;
+            md.has_out = has_out;
+            if (has_in) md.in_props = std::move(in_obj.props);
+            if (has_out) md.out_props = std::move(out_obj.props);
+            o_.methods.push_back(std::move(md));
+        }
+    }
+    static bool snapshot_param_sig(IWbemClassObject *sig, std::vector<prop> &props)
+    {
+        if (!tt_probe_com_iface(sig, 11, true)) return false;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = sig->BeginEnumeration(WBEM_FLAG_NONSYSTEM_ONLY); }
+        if (FAILED(hr)) return false;
+        bool ok = true;
+        for (;;) {
+            BSTR pname = nullptr;
+            VARIANT val;
+            tt_VariantInit(&val);
+            LONG cim = CIM_STRING;
+            { tt::AppCall app; hr = sig->Next(0, &pname, &val, &cim, nullptr); }
+            tt::UnwindUndo u_name(pname, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
+            tt::UnwindUndo u_val(&val, [](void *p) { tt_VariantClear(static_cast<VARIANT *>(p)); });
+            if (hr == S_OK) {
+                size_t plen = 0;
+                if (pname && tt_safe_cwcsnlen(pname, 4096, &plen) && plen > 0) {
+                    prop p;
+                    p.name = u8(pname);
+                    p.cim = cim ? cim : CIM_STRING;
+                    p.null = true;
+                    props.push_back(std::move(p));
+                }
+            }
+            u_name.end();
+            if (pname) tt_SysFreeString(pname);
+            u_val.end();
+            tt_VariantClear(&val);
+            if (hr != S_OK) {
+                if (FAILED(hr)) ok = false;
+                break;
+            }
+        }
+        { tt::AppCall app; sig->EndEnumeration(); }
+        return ok;
+    }
+    static HRESULT make_method_sig_objs(const method_def &md, IWbemClassObject **in, IWbemClassObject **out)
+    {
         ClassObject *in_co = nullptr, *out_co = nullptr;
-        if (in && has_in) {
+        if (in && md.has_in) {
+            object in_obj;
+            in_obj.cls = "__PARAMETERS";
+            in_obj.genus = WBEM_GENUS_CLASS;
+            in_obj.props = md.in_props;
             in_co = new (std::nothrow) ClassObject(std::move(in_obj));
             if (!in_co) return WBEM_E_OUT_OF_MEMORY;
         }
-        if (out && has_out) {
+        if (out && md.has_out) {
+            object out_obj;
+            out_obj.cls = "__PARAMETERS";
+            out_obj.genus = WBEM_GENUS_CLASS;
+            out_obj.props = md.out_props;
             out_co = new (std::nothrow) ClassObject(std::move(out_obj));
             if (!out_co) {
                 if (in_co) in_co->Release();
@@ -3863,11 +3945,139 @@ public:
         if (out) *out = out_co;
         return S_OK;
     }
-    HRESULT WINAPI PutMethod(LPCWSTR, LONG, IWbemClassObject *, IWbemClassObject *) override { return E_NOTIMPL; }
-    HRESULT WINAPI DeleteMethod(LPCWSTR) override { return E_NOTIMPL; }
-    HRESULT WINAPI BeginMethodEnumeration(LONG) override { return S_OK; }
-    HRESULT WINAPI NextMethod(LONG, BSTR *n, IWbemClassObject **in, IWbemClassObject **out) override { if (n) *n = nullptr; if (in) *in = nullptr; if (out) *out = nullptr; return WBEM_S_NO_MORE_DATA; }
-    HRESULT WINAPI EndMethodEnumeration() override { return S_OK; }
+    HRESULT WINAPI GetMethod(LPCWSTR name, LONG flags, IWbemClassObject **in, IWbemClassObject **out) override
+    {
+        if (in && !tt_mem_writable(in, sizeof(*in))) return WBEM_E_INVALID_PARAMETER;
+        if (out && !tt_mem_writable(out, sizeof(*out))) return WBEM_E_INVALID_PARAMETER;
+        if (in) *in = nullptr;
+        if (out) *out = nullptr;
+        size_t nlen = 0;
+        if (!name || !tt_safe_cwcsnlen(name, 4096, &nlen) || !nlen || flags != 0) return WBEM_E_INVALID_PARAMETER;
+        std::string mname = u8(name);
+        method_def snap;
+        bool found = false;
+        lock_obj();
+        if (o_.genus != WBEM_GENUS_CLASS) { unlock_obj(); return WBEM_E_ILLEGAL_OPERATION; }
+        ensure_methods_locked();
+        for (const auto &m : o_.methods) {
+            if (ieq(m.name, mname)) { snap = m; found = true; break; }
+        }
+        unlock_obj();
+        if (!found) return WBEM_E_NOT_FOUND;
+        return make_method_sig_objs(snap, in, out);
+    }
+    HRESULT WINAPI PutMethod(LPCWSTR name, LONG flags, IWbemClassObject *in, IWbemClassObject *out) override
+    {
+        size_t nlen = 0;
+        if (!name || !tt_safe_cwcsnlen(name, 4096, &nlen) || !nlen || flags != 0) return WBEM_E_INVALID_PARAMETER;
+        std::string mname = u8(name);
+        lock_obj();
+        LONG genus = o_.genus;
+        unlock_obj();
+        if (genus != WBEM_GENUS_CLASS) return WBEM_E_ILLEGAL_OPERATION;
+        SelfPin<ClassObject> pin(this);
+        std::vector<prop> in_props, out_props;
+        if (in && !snapshot_param_sig(in, in_props)) return WBEM_E_INVALID_PARAMETER;
+        if (out && !snapshot_param_sig(out, out_props)) return WBEM_E_INVALID_PARAMETER;
+        lock_obj();
+        if (o_.genus != WBEM_GENUS_CLASS) { unlock_obj(); return WBEM_E_ILLEGAL_OPERATION; }
+        ensure_methods_locked();
+        method_def md;
+        md.name = mname;
+        md.origin = o_.cls;
+        md.has_in = (in != nullptr);
+        md.has_out = (out != nullptr);
+        md.in_props = std::move(in_props);
+        md.out_props = std::move(out_props);
+        bool replaced = false;
+        for (auto &m : o_.methods) {
+            if (ieq(m.name, mname)) { m = std::move(md); replaced = true; break; }
+        }
+        if (!replaced) o_.methods.push_back(std::move(md));
+        unlock_obj();
+        return S_OK;
+    }
+    HRESULT WINAPI DeleteMethod(LPCWSTR name) override
+    {
+        size_t nlen = 0;
+        if (!name || !tt_safe_cwcsnlen(name, 4096, &nlen) || !nlen) return WBEM_E_INVALID_PARAMETER;
+        std::string mname = u8(name);
+        lock_obj();
+        if (o_.genus != WBEM_GENUS_CLASS) { unlock_obj(); return WBEM_E_ILLEGAL_OPERATION; }
+        ensure_methods_locked();
+        for (auto it = o_.methods.begin(); it != o_.methods.end(); ++it) {
+            if (ieq(it->name, mname)) {
+                size_t idx = (size_t)(it - o_.methods.begin());
+                o_.methods.erase(it);
+                if (method_iter_ > idx) method_iter_--;
+                unlock_obj();
+                return S_OK;
+            }
+        }
+        unlock_obj();
+        return WBEM_E_NOT_FOUND;
+    }
+    HRESULT WINAPI BeginMethodEnumeration(LONG flags) override
+    {
+        if (flags != 0 && flags != WBEM_FLAG_LOCAL_ONLY && flags != WBEM_FLAG_PROPAGATED_ONLY)
+            return WBEM_E_INVALID_PARAMETER;
+        lock_obj();
+        if (o_.genus != WBEM_GENUS_CLASS) { unlock_obj(); return WBEM_E_ILLEGAL_OPERATION; }
+        ensure_methods_locked();
+        method_iter_ = 0;
+        method_iter_flags_ = flags;
+        method_enum_active_ = true;
+        unlock_obj();
+        return S_OK;
+    }
+    HRESULT WINAPI NextMethod(LONG flags, BSTR *n, IWbemClassObject **in, IWbemClassObject **out) override
+    {
+        if (n && !tt_mem_writable(n, sizeof(*n))) return WBEM_E_INVALID_PARAMETER;
+        if (in && !tt_mem_writable(in, sizeof(*in))) return WBEM_E_INVALID_PARAMETER;
+        if (out && !tt_mem_writable(out, sizeof(*out))) return WBEM_E_INVALID_PARAMETER;
+        if (n) *n = nullptr;
+        if (in) *in = nullptr;
+        if (out) *out = nullptr;
+        if (flags != 0) return WBEM_E_INVALID_PARAMETER;
+        method_def snap;
+        bool found = false;
+        lock_obj();
+        if (o_.genus != WBEM_GENUS_CLASS) { unlock_obj(); return WBEM_E_ILLEGAL_OPERATION; }
+        if (!method_enum_active_) { unlock_obj(); return WBEM_E_UNEXPECTED; }
+        ensure_methods_locked();
+        while (method_iter_ < o_.methods.size()) {
+            const auto &m = o_.methods[method_iter_++];
+            if (method_iter_flags_ == WBEM_FLAG_LOCAL_ONLY && !ieq(m.origin, o_.cls)) continue;
+            if (method_iter_flags_ == WBEM_FLAG_PROPAGATED_ONLY && ieq(m.origin, o_.cls)) continue;
+            snap = m;
+            found = true;
+            break;
+        }
+        unlock_obj();
+        if (!found) return WBEM_S_NO_MORE_DATA;
+        BSTR bname = nullptr;
+        if (n) {
+            bname = bstr_u8(snap.name);
+            if (!bname) return WBEM_E_OUT_OF_MEMORY;
+        }
+        HRESULT hr = make_method_sig_objs(snap, in, out);
+        if (FAILED(hr)) {
+            if (bname) tt_SysFreeString(bname);
+            return hr;
+        }
+        if (n) *n = bname;
+        return S_OK;
+    }
+    HRESULT WINAPI EndMethodEnumeration() override
+    {
+        lock_obj();
+        if (o_.genus != WBEM_GENUS_CLASS) { unlock_obj(); return WBEM_E_ILLEGAL_OPERATION; }
+        method_iter_ = 0;
+        method_iter_flags_ = 0;
+        method_enum_active_ = false;
+        unlock_obj();
+        return S_OK;
+    }
     HRESULT WINAPI GetMethodQualifierSet(LPCWSTR m, IWbemQualifierSet **q) override
     {
         if (!m || !*m || !q) return WBEM_E_INVALID_PARAMETER;
@@ -3876,19 +4086,22 @@ public:
     }
     HRESULT WINAPI GetMethodOrigin(LPCWSTR name, BSTR *c) override
     {
+        if (c && !tt_mem_writable(c, sizeof(*c))) return WBEM_E_INVALID_PARAMETER;
         if (c) *c = nullptr;
         size_t nlen = 0;
         if (!name || !tt_safe_cwcsnlen(name, 4096, &nlen) || !nlen || !c) return WBEM_E_INVALID_PARAMETER;
+        std::string mname = u8(name);
+        std::string orig;
+        bool found = false;
         lock_obj();
-        LONG genus = o_.genus;
-        std::string cls = o_.cls;
+        if (o_.genus != WBEM_GENUS_CLASS) { unlock_obj(); return WBEM_E_ILLEGAL_OPERATION; }
+        ensure_methods_locked();
+        for (const auto &m : o_.methods) {
+            if (ieq(m.name, mname)) { orig = m.origin; found = true; break; }
+        }
         unlock_obj();
-        if (genus != WBEM_GENUS_CLASS) return WBEM_E_ILLEGAL_OPERATION;
-        object in_obj, out_obj;
-        bool has_in = false, has_out = false;
-        if (!build_method_sigs(cls, u8(name), in_obj, has_in, out_obj, has_out))
-            return WBEM_E_NOT_FOUND;
-        *c = bstr_u8(cls);
+        if (!found) return WBEM_E_NOT_FOUND;
+        *c = bstr_u8(orig);
         return *c ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
 
@@ -5589,7 +5802,7 @@ public:
         if (tp == WqlProbe::BadPtr || tp == WqlProbe::Empty) return WBEM_E_INVALID_PARAMETER;
         if (!ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
         if (tp == WqlProbe::Oom) return WBEM_E_OUT_OF_MEMORY;
-        if (!parse_wql(t, true).ok) return WBEM_E_INVALID_QUERY;
+        if (!parse_wql(t, true).ok) return WBEM_E_UNPARSABLE_QUERY;
         auto *en = new (std::nothrow) NotifEnumerator(this);
         if (!en) return WBEM_E_OUT_OF_MEMORY;
         pthread_mutex_lock(&async_lock_);
@@ -5609,7 +5822,7 @@ public:
         if (tp == WqlProbe::BadPtr || tp == WqlProbe::Empty) return WBEM_E_INVALID_PARAMETER;
         if (!ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
         if (tp == WqlProbe::Oom) return WBEM_E_OUT_OF_MEMORY;
-        if (!parse_wql(t, true).ok) return WBEM_E_INVALID_QUERY;
+        if (!parse_wql(t, true).ok) return WBEM_E_UNPARSABLE_QUERY;
         if (!sink_addref_guarded(sink)) return S_OK;
         pthread_mutex_lock(&async_lock_);
         notif_sinks_.push_back(sink);

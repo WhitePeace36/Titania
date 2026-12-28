@@ -8586,6 +8586,7 @@ struct ParseGuard {
     internalSubsetSAXFunc subset; startElementNsSAX2Func start; endElementNsSAX2Func end; LONG depth;
     notationDeclSAXFunc notation; entityDeclSAXFunc entity; unparsedEntityDeclSAXFunc unparsed;
     std::vector<std::pair<bool, std::string>> dtd_order;
+    bool complete_tail = false;
 };
 static void guard_notation(void *c, const xmlChar *name, const xmlChar *pub, const xmlChar *sys)
 {
@@ -8613,18 +8614,81 @@ static void guard_subset(void *c, const xmlChar *name, const xmlChar *ext, const
     if (g->prohibit_dtd) { g->hit = S_FALSE; xmlStopParser(ctx); return; }
     if (g->subset) g->subset(c, name, ext, sys);
 }
+static bool xml_valid_trailing_misc(std::string_view tail, bool complete, bool &is_elem)
+{
+    is_elem = false;
+    size_t i = 0, n = tail.size();
+    while (i < n) {
+        unsigned char c = (unsigned char)tail[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { i++; continue; }
+        if (c == '<') {
+            if (i + 3 < n && tail.compare(i, 4, "<!--") == 0) {
+                size_t e = tail.find("-->", i + 4);
+                if (e == std::string_view::npos) return !complete;
+                if (e > i + 4 && tail[e - 1] == '-') return false;
+                for (size_t k = i + 4; k < e; k++) {
+                    unsigned char cc = (unsigned char)tail[k];
+                    if (cc < 0x20 && cc != '\t' && cc != '\r' && cc != '\n') return false;
+                    if (cc == '-' && k + 1 < e && tail[k + 1] == '-') return false;
+                }
+                i = e + 3;
+                continue;
+            }
+            if (i + 1 < n && tail[i + 1] == '?') {
+                size_t e = tail.find("?>", i + 2);
+                if (e == std::string_view::npos) return !complete;
+                if (e == i + 2) return false;
+                unsigned char t0 = (unsigned char)tail[i + 2];
+                if (!isalpha(t0) && t0 != '_' && t0 < 0x80) return false;
+                if (e >= i + 5 &&
+                    (tail[i + 2] == 'x' || tail[i + 2] == 'X') &&
+                    (tail[i + 3] == 'm' || tail[i + 3] == 'M') &&
+                    (tail[i + 4] == 'l' || tail[i + 4] == 'L') &&
+                    (i + 5 == e || tail[i + 5] == ' ' || tail[i + 5] == '\t' || tail[i + 5] == '\r' || tail[i + 5] == '\n'))
+                    return false;
+                for (size_t k = i + 2; k < e; k++) {
+                    unsigned char cc = (unsigned char)tail[k];
+                    if (cc < 0x20 && cc != '\t' && cc != '\r' && cc != '\n') return false;
+                }
+                i = e + 2;
+                continue;
+            }
+            if (i + 1 < n && (isalpha((unsigned char)tail[i + 1]) || tail[i + 1] == '_' || tail[i + 1] == ':'))
+                is_elem = true;
+            return false;
+        }
+        return false;
+    }
+    return true;
+}
 static void guard_start(void *c, const xmlChar *l, const xmlChar *p, const xmlChar *u, int nns, const xmlChar **ns, int na, int nd, const xmlChar **a)
 {
     xmlParserCtxtPtr ctx = (xmlParserCtxtPtr)c;
     ParseGuard *g = (ParseGuard *)ctx->_private;
-    if (g->max_depth && ++g->depth > g->max_depth) { g->hit = E_FAIL; xmlStopParser(ctx); return; }
-    g->start(c, l, p, u, nns, ns, na, nd, a);
+    g->depth++;
+    if (g->max_depth && g->depth > g->max_depth) { g->hit = E_FAIL; xmlStopParser(ctx); return; }
+    /* MSXML rejects unbound namespace prefixes on elements and attributes (libxml2 treats them as non-fatal). */
+    if (p && !u) { g->hit = (HRESULT)0xC00CE01D; xmlStopParser(ctx); return; }
+    for (int i = 0; i < na; i++) {
+        if (a[5 * i + 1] && !a[5 * i + 2]) { g->hit = (HRESULT)0xC00CE01D; xmlStopParser(ctx); return; }
+    }
+    if (g->start) g->start(c, l, p, u, nns, ns, na, nd, a);
 }
 static void guard_end(void *c, const xmlChar *l, const xmlChar *p, const xmlChar *u)
 {
-    ParseGuard *g = (ParseGuard *)((xmlParserCtxtPtr)c)->_private;
+    xmlParserCtxtPtr ctx = (xmlParserCtxtPtr)c;
+    ParseGuard *g = (ParseGuard *)ctx->_private;
     g->depth--;
-    g->end(c, l, p, u);
+    if (g->end) g->end(c, l, p, u);
+    /* libxml2 2.15 skips trailing Misc checks after a non-fatal NS URI warning; validate remaining bytes at root close. */
+    if (g->depth == 0 && g->hit == S_OK && ctx->input && ctx->input->cur && ctx->input->end && ctx->input->cur < ctx->input->end) {
+        bool is_elem = false;
+        std::string_view tail((const char *)ctx->input->cur, (size_t)(ctx->input->end - ctx->input->cur));
+        if (!xml_valid_trailing_misc(tail, g->complete_tail, is_elem)) {
+            g->hit = is_elem ? (HRESULT)0xC00CE555 : (HRESULT)0xC00CE556;
+            xmlStopParser(ctx);
+        }
+    }
 }
 static xmlDocPtr parse_external(const std::string &bytes, const char *uri, xmlDictPtr dict, int options, const LoadPolicy &pol)
 {
@@ -8796,13 +8860,14 @@ HRESULT Document::parse(std::string_view bytes, bool force_utf8, VARIANT_BOOL *o
     LoadPolicy pol = { resolve, prohibit_dtd };
     PolicyScope ps(&pol);
     std::string base = base_url(url);
-    ParseGuard g = { prohibit_dtd, max_depth, S_OK, ctx->sax->internalSubset, ctx->sax->startElementNs, ctx->sax->endElementNs, 0, ctx->sax->notationDecl, ctx->sax->entityDecl, ctx->sax->unparsedEntityDecl, {} };
+    ParseGuard g = { prohibit_dtd, max_depth, S_OK, ctx->sax->internalSubset, ctx->sax->startElementNs, ctx->sax->endElementNs, 0, ctx->sax->notationDecl, ctx->sax->entityDecl, ctx->sax->unparsedEntityDecl, {}, force_utf8 };
     ctx->_private = &g;
     ctx->sax->internalSubset = guard_subset;
     ctx->sax->notationDecl = guard_notation;
     ctx->sax->entityDecl = guard_entity;
     ctx->sax->unparsedEntityDecl = guard_unparsed;
-    if (max_depth) { ctx->sax->startElementNs = guard_start; ctx->sax->endElementNs = guard_end; }
+    ctx->sax->startElementNs = guard_start;
+    ctx->sax->endElementNs = guard_end;
     /* Preserve raw \r/\n/\t inside quoted start-tag attribute values for MSXML6 NormalizeAttributeValues
      * while skipping comments, CDATA sections, PIs, and declarations verbatim so payloads are never altered. */
     std::string patched_bytes;
@@ -8878,7 +8943,9 @@ HRESULT Document::parse(std::string_view bytes, bool force_utf8, VARIANT_BOOL *o
         err_code = (LONG)0xC00CE501;   /* a generic MSXML parse error code; reason and position say more */
         err_reason = e && e->message ? e->message : "The document is empty or not well-formed.";
         if (g.hit == S_FALSE) err_reason = "DTD is prohibited.";
-        else if (g.hit == 2) { err_code = (LONG)0xC00CE556; err_reason = "Invalid at the top level of the document."; }
+        else if (g.hit == 2 || g.hit == (HRESULT)0xC00CE556) { err_code = (LONG)0xC00CE556; err_reason = "Invalid at the top level of the document."; }
+        else if (g.hit == (HRESULT)0xC00CE555) { err_code = (LONG)0xC00CE555; err_reason = "Only one top level element is allowed in an XML document."; }
+        else if (g.hit == (HRESULT)0xC00CE01D) { err_code = (LONG)0xC00CE01D; err_reason = "Reference to undeclared namespace prefix."; }
         else if (g.hit == E_FAIL) { err_code = ver >= 6 ? (LONG)0xC00CE586 : (LONG)0x80004004; err_reason = "Element depth exceeds limit in MaxElementDepth property."; }
         else if (g.hit == E_OUTOFMEMORY) err_reason = "Document size exceeds limit in MaxXMLSize property.";
         else if ((d && !xmlDocGetRootElement(d)) || (e && e->code == XML_ERR_DOCUMENT_EMPTY)) {
@@ -8903,6 +8970,7 @@ HRESULT Document::parse(std::string_view bytes, bool force_utf8, VARIANT_BOOL *o
                 err_pos = (LONG)(q - (nl == std::string::npos || nl >= q ? 0 : nl + 1)) + 1;
             }
         }
+        else if (g.hit != S_OK) {}
         else if (!e) {}
         else if (err_code == (LONG)0xC00CE558 || e->code == XML_ERR_TAG_NOT_FINISHED || e->code == XML_ERR_LTSLASH_REQUIRED) {   /* the end came too soon: no position */
             if (err_code != (LONG)0xC00CE558) err_code = (LONG)0xC00CE553;   /* an element left open */

@@ -895,7 +895,7 @@ static void test_wmi_p0(void)
     BSTR badq = SysAllocString(L"NOT VALID WQL");
     en = NULL;
     hr = IWbemServices_ExecNotificationQuery(svc, wql, badq, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, NULL, &en);
-    CHECK(hr == (HRESULT)WBEM_E_INVALID_QUERY && en == NULL, "WMI ExecNotificationQuery bad WQL hr=%#lx", (unsigned long)hr);
+    CHECK(hr == (HRESULT)0x80041058L /* WBEM_E_UNPARSABLE_QUERY */ && en == NULL, "WMI ExecNotificationQuery bad WQL hr=%#lx", (unsigned long)hr);
     SysFreeString(badq);
     /* ExecQuery MUST reject WITHIN and support ISA */
     BSTR q_within = SysAllocString(L"SELECT * FROM Win32_Process WITHIN 1");

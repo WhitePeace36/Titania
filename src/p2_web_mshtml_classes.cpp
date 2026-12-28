@@ -1938,6 +1938,14 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
     std::shared_ptr<tt::IUnknown>    client_site_;
     std::shared_ptr<ttcom::IMoniker> cur_moniker_;
 
+    bool is_uninitialized()
+    {
+        pthread_mutex_lock(&mu_);
+        bool uninit = (!url_loaded_ && ready_state_ == u"uninitialized" && !is_fragment_ && !is_detached_);
+        pthread_mutex_unlock(&mu_);
+        return uninit;
+    }
+
     /* Embedded single-inheritance sub-objects for canonical IUnknown identity */
     struct Doc3Sub final : public IHTMLDocument3_m {
         HtmlDocumentObj *o_;
@@ -1961,10 +1969,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
             *p = nullptr;
-            pthread_mutex_lock(&o_->mu_);
-            bool uninit = (!o_->url_loaded_ && o_->ready_state_ == u"uninitialized" && !o_->is_fragment_ && !o_->is_detached_);
-            pthread_mutex_unlock(&o_->mu_);
-            if (uninit) return S_OK;
+            if (o_->is_uninitialized()) return S_OK;
             return tt_mshtml::tt_mshtml_dom_get_document_element(o_->dom_tree_, reinterpret_cast<void **>(p));
         }
         HRESULT WINAPI get_uniqueID(BSTR *p) override
@@ -2870,6 +2875,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 *ppContainerResult = nullptr;
             }
             if (!pchHTML) return E_INVALIDARG;
+            if (o_->is_uninitialized()) return E_UNEXPECTED_m;
             std::u16string html;
             if (!read_wstr(pchHTML, html)) return E_INVALIDARG;
             o_->ingest_html(html, false);
@@ -2886,6 +2892,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 *pp = nullptr;
             }
             if (!hg) return E_INVALIDARG;
+            if (o_->is_uninitialized()) return E_UNEXPECTED_m;
             SIZE_T sz = tt_GlobalSize((HANDLE)hg);
             void *ptr = tt_GlobalLock((HANDLE)hg);
             if (!ptr || sz == 0) {
