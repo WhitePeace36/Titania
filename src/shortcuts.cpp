@@ -294,11 +294,12 @@ struct PE {
         uint8_t hdr[16];
         if (o == UINT64_MAX || !tt_pread_all(fd, hdr, sizeof hdr, o)) return r;
         unsigned cnt = rd16(hdr + 12) + rd16(hdr + 14);
-        if (cnt > 4096) return r;
         if (!tt::checked_add(hdr_rva, 16u, &ent_rva)) return r;
         uint64_t e = off(ent_rva, cnt * 8);
         if (e == UINT64_MAX) return r;
-        std::vector<uint8_t> eb((size_t)cnt * 8);
+        size_t ebytes = (size_t)cnt * 8;
+        if (cnt && (!tt::try_alloc_probe(ebytes) || !tt::try_vec_grow(r, cnt))) return r;
+        std::vector<uint8_t> eb(ebytes);
         if (cnt && !tt_pread_all(fd, eb.data(), eb.size(), e)) return r;
         for (unsigned i = 0; i < cnt; i++) {
             uint32_t name = rd32(eb.data() + (size_t)i * 8), data = rd32(eb.data() + (size_t)i * 8 + 4);

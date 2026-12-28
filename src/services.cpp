@@ -1738,36 +1738,61 @@ struct guid_ { DWORD d[4]; };
 struct trigger_ { DWORD type, action; guid_ *subtype; DWORD items; void *data; };
 struct trigger_item_ { DWORD type, size; BYTE *data; };
 /* SERVICE_TRIGGER_INFO as the configuration keeps it: every number a DWORD, each pointer replaced by what it points to.
- * Limits: [MS-SCMR] 2.2.51-2.2.53 (64 triggers, 64 items, 1024 bytes). 0 or the error */
+ * 0 or the error */
 static DWORD pack_triggers(const void *info, std::string *hex)
 {
     trigger_info_ ti;
     memcpy(&ti, info, sizeof ti);
     std::vector<BYTE> b;
-    auto num = [&](DWORD v) { b.insert(b.end(), (BYTE *)&v, (BYTE *)&v + 4); };
-    if (ti.count > 64 || (ti.count && !ti.triggers)) return ERROR_INVALID_PARAMETER;
-    std::vector<trigger_> t(ti.count);
-    if (ti.count && !tt_mem_readable(ti.triggers, ti.count * sizeof(trigger_))) return 487 /* ERROR_INVALID_ADDRESS */;
-    if (ti.count) memcpy(t.data(), ti.triggers, ti.count * sizeof(trigger_));
-    if (ti.count) num(ti.count);
+    auto append_bytes = [&](const void *p, size_t n) -> bool {
+        if (!n) return true;
+        size_t need = 0;
+        if (!tt::checked_add(b.size(), n, &need) || !tt::try_vec_grow(b, need)) return false;
+        const BYTE *bp = static_cast<const BYTE *>(p);
+        b.insert(b.end(), bp, bp + n);
+        return true;
+    };
+    auto num = [&](DWORD v) -> bool { return append_bytes(&v, 4); };
+    if (ti.count && !ti.triggers) return ERROR_INVALID_PARAMETER;
+    size_t tbytes = 0;
+    if (ti.count && (!tt::checked_mul((size_t)ti.count, sizeof(trigger_), &tbytes) || !tt_mem_readable(ti.triggers, tbytes)))
+        return 487 /* ERROR_INVALID_ADDRESS */;
+    std::vector<trigger_> t;
+    if (ti.count) {
+        if (!tt::try_vec_grow(t, ti.count)) return ERROR_NOT_ENOUGH_MEMORY;
+        t.resize(ti.count);
+        memcpy(t.data(), ti.triggers, tbytes);
+    }
+    if (ti.count && !num(ti.count)) return ERROR_NOT_ENOUGH_MEMORY;
     for (const trigger_ &x : t) {
-        if (x.items > 64 || (x.items && !x.data) || x.action < 1 || x.action > 2 /* SERVICE_TRIGGER_ACTION_SERVICE_START, _STOP */) return ERROR_INVALID_PARAMETER;
+        if ((x.items && !x.data) || x.action < 1 || x.action > 2 /* SERVICE_TRIGGER_ACTION_SERVICE_START, _STOP */) return ERROR_INVALID_PARAMETER;
         guid_ g = {};
         if (x.subtype) { if (!tt_mem_readable(x.subtype, sizeof g)) return 487; memcpy(&g, x.subtype, sizeof g); }
-        std::vector<trigger_item_> it(x.items);
-        if (x.items && !tt_mem_readable(x.data, x.items * sizeof(trigger_item_))) return 487;
-        if (x.items) memcpy(it.data(), x.data, x.items * sizeof(trigger_item_));
-        num(x.type); num(x.action); num(x.subtype != nullptr);
-        b.insert(b.end(), (BYTE *)&g, (BYTE *)&g + sizeof g);
-        num(x.items);
+        size_t ibytes = 0;
+        if (x.items && (!tt::checked_mul((size_t)x.items, sizeof(trigger_item_), &ibytes) || !tt_mem_readable(x.data, ibytes)))
+            return 487;
+        std::vector<trigger_item_> it;
+        if (x.items) {
+            if (!tt::try_vec_grow(it, x.items)) return ERROR_NOT_ENOUGH_MEMORY;
+            it.resize(x.items);
+            memcpy(it.data(), x.data, ibytes);
+        }
+        if (!num(x.type) || !num(x.action) || !num(x.subtype != nullptr) ||
+            !append_bytes(&g, sizeof g) || !num(x.items))
+            return ERROR_NOT_ENOUGH_MEMORY;
         for (const trigger_item_ &i : it) {
-            if (i.size > 1024 || (i.size && !i.data)) return ERROR_INVALID_PARAMETER;
+            if (i.size && !i.data) return ERROR_INVALID_PARAMETER;
             if (i.size && !tt_mem_readable(i.data, i.size)) return 487;
-            num(i.type); num(i.size);
-            b.insert(b.end(), i.data, i.data + i.size);
+            if (!num(i.type) || !num(i.size) || !append_bytes(i.data, i.size))
+                return ERROR_NOT_ENOUGH_MEMORY;
         }
     }
-    *hex = to_hex(b.data(), b.size());
+    size_t hlen = 0;
+    if (!tt::checked_mul(b.size(), (size_t)2, &hlen) || !tt::try_str_reserve(*hex, hlen))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    static const char hx[] = "0123456789abcdef";
+    hex->clear();
+    for (BYTE v : b) { hex->push_back(hx[v >> 4]); hex->push_back(hx[v & 15]); }
     return 0;
 }
 /* the same as QueryServiceConfig2 returns it, with pointers into a buffer at `at` */
@@ -1778,12 +1803,21 @@ static std::vector<BYTE> unpack_triggers(const std::string &hex, BYTE *at)
     bool ok = true;
     auto take = [&](void *to, size_t n) { ok = ok && in.size() - pos >= n; if (ok && n) { memcpy(to, in.data() + pos, n); pos += n; } };
     auto num = [&] { DWORD v = 0; take(&v, 4); return v; };
-    auto room = [&](size_t n) { size_t o = (out.size() + 7) & ~(size_t)7; out.resize(o + n); return o; };
+    auto room = [&](size_t n) -> size_t {
+        size_t o = (out.size() + 7) & ~(size_t)7;
+        size_t need = 0;
+        if (!tt::checked_add(o, n, &need) || !tt::try_vec_grow(out, need)) { ok = false; return 0; }
+        out.resize(need);
+        return o;
+    };
     if (in.empty()) return out;
     trigger_info_ ti = {};
     ti.count = num();
-    if (ti.count > 64) return out;
-    size_t ta = room(ti.count * sizeof(trigger_));
+    size_t tbytes = 0;
+    if (!ok || (size_t)ti.count > (in.size() - pos) / 32 || !tt::checked_mul((size_t)ti.count, sizeof(trigger_), &tbytes))
+        return out;
+    size_t ta = room(tbytes);
+    if (!ok) { out.assign(sizeof(trigger_info_), 0); return out; }
     ti.triggers = at + ta;
     for (DWORD i = 0; ok && i < ti.count; i++) {
         trigger_ t = {};
@@ -1792,15 +1826,25 @@ static std::vector<BYTE> unpack_triggers(const std::string &hex, BYTE *at)
         bool sub = num() != 0;
         take(&g, sizeof g);
         t.items = num();
-        if (!ok || t.items > 64) { ok = false; break; }
-        if (sub) { size_t o = room(sizeof g); memcpy(out.data() + o, &g, sizeof g); t.subtype = (guid_ *)(at + o); }
-        size_t ia = room(t.items * sizeof(trigger_item_));
+        size_t ibytes = 0;
+        if (!ok || (size_t)t.items > (in.size() - pos) / 8 || !tt::checked_mul((size_t)t.items, sizeof(trigger_item_), &ibytes)) {
+            ok = false; break;
+        }
+        if (sub) {
+            size_t o = room(sizeof g);
+            if (!ok) break;
+            memcpy(out.data() + o, &g, sizeof g);
+            t.subtype = (guid_ *)(at + o);
+        }
+        size_t ia = room(ibytes);
+        if (!ok) break;
         if (t.items) t.data = at + ia;
         for (DWORD k = 0; ok && k < t.items; k++) {
             trigger_item_ it = {};
             it.type = num(); it.size = num();
-            if (!ok || it.size > 1024) { ok = false; break; }
+            if (!ok || (size_t)it.size > in.size() - pos) { ok = false; break; }
             size_t o = room(it.size);
+            if (!ok) break;
             it.data = at + o;
             take(out.data() + o, it.size);
             memcpy(out.data() + ia + k * sizeof it, &it, sizeof it);
@@ -2830,21 +2874,24 @@ static std::vector<parsed_trigger> parse_triggers(const std::string &hex)
     auto num = [&] { DWORD v = 0; take(&v, 4); return v; };
     if (in.empty()) return res;
     DWORD count = num();
-    if (!ok || count > 64) return res;
+    if (!ok || (size_t)count > (in.size() - pos) / 32) return res;
     for (DWORD i = 0; ok && i < count; i++) {
         parsed_trigger pt = {};
         pt.type = num(); pt.action = num();
         pt.has_subtype = num() != 0;
         take(&pt.subtype, sizeof pt.subtype);
         DWORD items = num();
-        if (!ok || items > 64) { ok = false; break; }
+        if (!ok || (size_t)items > (in.size() - pos) / 8) { ok = false; break; }
         for (DWORD k = 0; ok && k < items; k++) {
             (void)num();
             DWORD sz = num();
-            if (!ok || sz > 1024) { ok = false; break; }
+            if (!ok || (size_t)sz > in.size() - pos) { ok = false; break; }
             take(nullptr, sz);
         }
-        if (ok) res.push_back(pt);
+        if (ok) {
+            if (!tt::try_vec_grow(res, res.size() + 1)) { ok = false; break; }
+            res.push_back(pt);
+        }
     }
     if (!ok) res.clear();
     return res;

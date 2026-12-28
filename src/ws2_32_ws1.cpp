@@ -1738,8 +1738,8 @@ static WINAPI int tt_WPUCompleteOverlappedRequest(SOCKET s, WSAOV *ov, DWORD err
         if (perr && user_writable(perr, sizeof *perr)) *perr = WSAENOTSOCK;
         return SOCKET_ERROR;
     }
-    if (!ov) {
-        if (perr && user_writable(perr, sizeof *perr)) *perr = WSAEFAULT;
+    if (!ov || !user_writable(ov, sizeof *ov)) {
+        if (perr && user_writable(perr, sizeof *perr)) (void)tt_poke(perr, WSAEFAULT);
         return SOCKET_ERROR;
     }
     DWORD st = 0;

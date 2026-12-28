@@ -5828,10 +5828,12 @@ HRESULT WINAPI ContextImpl::TrackProperties(
 {
     if (!ppProperty || !tt_mem_writable(ppProperty, sizeof(void *))) return E_INVALIDARG;
     *ppProperty = nullptr;
-    if (cProp > 256 || cAppProp > 256) return E_INVALIDARG;
     if (cProp > 0 && (!prgProp || !tt_probe_read_array(prgProp, cProp, sizeof(const GUID *)))) return E_INVALIDARG;
     if (cAppProp > 0 && (!prgAppProp || !tt_probe_read_array(prgAppProp, cAppProp, sizeof(const GUID *)))) return E_INVALIDARG;
+    size_t total = 0;
+    if (!tt::checked_add((size_t)cProp, (size_t)cAppProp, &total)) return E_OUTOFMEMORY;
     std::vector<ComBox<ITfReadOnlyProperty_>> tracked;
+    if (total && !tt::try_vec_grow(tracked, total)) return E_OUTOFMEMORY;
     for (ULONG i = 0; i < cProp; i++) {
         const GUID *gp = prgProp[i];
         if (!gp || !tt_mem_readable(gp, sizeof(GUID))) return E_INVALIDARG;

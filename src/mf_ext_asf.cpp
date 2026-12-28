@@ -3709,11 +3709,18 @@ public:
             tt::UnwindUndo bs_undo((void *)bs, [](void *p) {
                 if (p && !tt_unwind_ending) { tt::AppCall app; ((IMFByteStream_ *)p)->Release(); }
             });
-            std::vector<uint8_t> header;
-            hr = ci_->build_header(&header);
-            if (hr >= 0 && header.size() != hlen) hr = E_UNEXPECTED_;
-            if (hr >= 0) { tt::AppCall app; hr = bs->SetCurrentPosition(base_); }
-            if (hr >= 0) hr = write_all(bs, header.data(), header.size());
+            auto *header = new (std::nothrow) std::vector<uint8_t>();
+            if (!header) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                tt::UnwindUndo hdr_undo(header, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
+                hr = ci_->build_header(header);
+                if (hr >= 0 && header->size() != hlen) hr = E_UNEXPECTED_;
+                if (hr >= 0) { tt::AppCall app; hr = bs->SetCurrentPosition(base_); }
+                if (hr >= 0) hr = write_all(bs, header->data(), header->size());
+                hdr_undo.end();
+                delete header;
+            }
             uint64_t end_pos = 0;
             if (hr >= 0 && !tt::checked_add(base_, wr, &end_pos)) hr = MF_E_ASF_INVALIDDATA_;
             if (hr >= 0) { tt::AppCall app; hr = bs->SetCurrentPosition(end_pos); }

@@ -2680,19 +2680,43 @@ static WINAPI BOOL tt_SdbStringReplace(LPCWSTR szSource, LPCWSTR szOld, LPCWSTR 
 static WINAPI BOOL tt_SdbStringReplaceArray(LPCWSTR szSource, const LPCWSTR *rgOld, const LPCWSTR *rgNew,
                                             DWORD count, LPWSTR szDest, DWORD cchDest)
 {
-    if (!szSource || !szDest || cchDest == 0 || count > 256u) return FALSE;
-    if (count > 0 && (!rgOld || !rgNew)) return FALSE;
-    constexpr size_t MAX_INTERMEDIATE_CHARS = 1048576u;
+    if (!szSource || !szDest || cchDest == 0) return FALSE;
+    size_t abytes = 0;
+    if (count > 0 && (!rgOld || !rgNew || !tt::checked_mul((size_t)count, sizeof(LPCWSTR), &abytes) ||
+                      !tt_mem_readable(rgOld, abytes) || !tt_mem_readable(rgNew, abytes)))
+        return FALSE;
     std::u16string cur;
     if (!read_wstr(szSource, cur)) return FALSE;
+    auto grow_u16 = [](std::u16string &dst, size_t add) -> bool {
+        size_t need = 0;
+        return tt::checked_add(dst.size(), add, &need) && tt::try_str_reserve(dst, need);
+    };
+    std::vector<std::pair<std::u16string, std::u16string>> pairs;
+    if (count > 0) {
+        if (!tt::try_vec_grow(pairs, count)) return FALSE;
+        for (DWORD i = 0; i < count; i++) {
+            LPCWSTR po = nullptr, pn = nullptr;
+            memcpy(&po, rgOld + i, sizeof(LPCWSTR));
+            memcpy(&pn, rgNew + i, sizeof(LPCWSTR));
+            std::u16string old_s, new_s;
+            if (!po || !pn || !read_wstr(po, old_s) || !read_wstr(pn, new_s)) return FALSE;
+            pairs.emplace_back(std::move(old_s), std::move(new_s));
+        }
+    }
+    /* Pre-check if any remaining pass can shrink cur; if not, cur can never become shorter than cchDest. */
+    std::vector<uint8_t> can_shrink_after;
+    if (count > 0) {
+        if (!tt::try_vec_grow(can_shrink_after, count)) return FALSE;
+        can_shrink_after.resize(count, 0);
+    }
+    bool shrink = false;
+    for (DWORD i = count; i-- > 0;) {
+        can_shrink_after[i] = shrink ? 1 : 0;
+        if (!pairs[i].first.empty() && pairs[i].second.size() < pairs[i].first.size()) shrink = true;
+    }
     for (DWORD i = 0; i < count; i++) {
-        if (!tt_mem_readable(rgOld + i, sizeof(LPCWSTR)) || !tt_mem_readable(rgNew + i, sizeof(LPCWSTR)))
-            return FALSE;
-        LPCWSTR po = nullptr, pn = nullptr;
-        memcpy(&po, rgOld + i, sizeof(LPCWSTR));
-        memcpy(&pn, rgNew + i, sizeof(LPCWSTR));
-        std::u16string old_s, new_s;
-        if (!po || !pn || !read_wstr(po, old_s) || !read_wstr(pn, new_s)) return FALSE;
+        const std::u16string &old_s = pairs[i].first;
+        const std::u16string &new_s = pairs[i].second;
         if (old_s.empty()) continue;
         std::u16string next;
         size_t pos = 0;
@@ -2700,15 +2724,17 @@ static WINAPI BOOL tt_SdbStringReplaceArray(LPCWSTR szSource, const LPCWSTR *rgO
             size_t hit = cur.find(old_s, pos);
             if (hit == std::u16string::npos) {
                 size_t rem = cur.size() - pos;
-                if (rem > MAX_INTERMEDIATE_CHARS - next.size()) return FALSE;
+                if (!grow_u16(next, rem)) return FALSE;
                 next.append(cur, pos, rem);
                 break;
             }
             size_t prefix = hit - pos;
-            if (prefix > MAX_INTERMEDIATE_CHARS - next.size()) return FALSE;
+            if (!grow_u16(next, prefix)) return FALSE;
             next.append(cur, pos, prefix);
-            if (new_s.size() > MAX_INTERMEDIATE_CHARS - next.size()) return FALSE;
+            if (!grow_u16(next, new_s.size())) return FALSE;
             next.append(new_s);
+            if (!can_shrink_after[i] && new_s.size() >= old_s.size() && next.size() >= (size_t)cchDest)
+                return FALSE;
             pos = hit + old_s.size();
         }
         cur = std::move(next);

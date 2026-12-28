@@ -1699,6 +1699,9 @@ ULONG WINAPI SinkTimerCb::AddRef() { sink->ref(); return 1; }
 ULONG WINAPI SinkTimerCb::Release() { sink->unref(); return 0; }
 HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
 {
+    sink->ref();
+    tt::CallRefs refs;
+    refs.hold(sink, [](void *p) { static_cast<Sink *>(p)->unref(); });
     SinkTimerState *st_obj = nullptr;
     if (res) {
         if (!tt_probe_com_iface(res, 4, true)) return E_INVALIDARG;
@@ -1710,7 +1713,6 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
             tt::com_release_safe(st);
         }
     }
-    tt::CallRefs refs;
     tt::CallEntry render_u(Sink::render_unwound);
     if (st_obj) refs.hold(st_obj);
     ComRef<tt::IUnknown> old_key;
@@ -4698,8 +4700,12 @@ HRESULT WINAPI ArchiveStreamSink::ProcessSample(IMFSample_ *sample)
     }
     if (!tt_probe_com_iface(sample, 42, true)) return E_INVALIDARG;
     /* Extract sample payload & metadata unlocked before acquiring I/O serialization */
-    ArchiveSampleData data;
+    sink_->AddRef();
     tt::CallRefs refs;
+    refs.hold(sink_, [](void *p) { static_cast<ArchiveMediaSink *>(p)->Release(); });
+    auto *data = new (std::nothrow) ArchiveSampleData();
+    if (!data) return E_OUTOFMEMORY;
+    refs.hold(data, [](void *p) { delete static_cast<ArchiveSampleData *>(p); });
     IMFMediaBuffer_ *buf = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = sample->ConvertToContiguousBuffer(&buf); }
@@ -4717,20 +4723,21 @@ HRESULT WINAPI ArchiveStreamSink::ProcessSample(IMFSample_ *sample)
     constexpr DWORD MAX_PKT = (DWORD)INT_MAX;
 #endif
     if ((len && (!p || !tt_mem_readable(p, len))) || len > MAX_PKT) return E_INVALIDARG;
-    if (len && !data.bytes.append(p, len)) return E_OUTOFMEMORY;
+    if (len && !data->bytes.append(p, len)) return E_OUTOFMEMORY;
     refs.undo(buf);
     refs.undo(buf);
 
     {
         tt::AppCall app;
-        sample->GetSampleTime(&data.time);
-        if (sample->GetSampleDuration(&data.duration) < 0) data.duration = 0;
+        sample->GetSampleTime(&data->time);
+        if (sample->GetSampleDuration(&data->duration) < 0) data->duration = 0;
         UINT clean = 0;
-        data.clean = (sample->GetUINT32(StackGuid(MFSampleExtension_CleanPoint), &clean) >= 0 && clean != 0);
-        data.has_dts = (sample->GetUINT64(StackGuid(MFSampleExtension_DecodeTimestamp), &data.dts) >= 0);
+        data->clean = (sample->GetUINT32(StackGuid(MFSampleExtension_CleanPoint), &clean) >= 0 && clean != 0);
+        data->has_dts = (sample->GetUINT64(StackGuid(MFSampleExtension_DecodeTimestamp), &data->dts) >= 0);
     }
 
-    hr = sink_->write_sample(this, data);
+    hr = sink_->write_sample(this, *data);
+    refs.undo(data);
     if (hr >= 0) {
         ComRef<IMFMediaEventQueue_> q;
         {

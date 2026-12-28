@@ -1996,9 +1996,10 @@ static ULONG session_fill_locked(LdapSession *s, short *events)
         bool again, tls_over = false;
         if (s->ssl) {
             ERR_clear_error();
+            errno = 0;
             n = SSL_read(s->ssl, dst.data() + old, (int)want);
             int saved = errno, se = n > 0 ? SSL_ERROR_NONE : SSL_get_error(s->ssl, (int)n);
-            if (se == SSL_ERROR_SYSCALL && saved == EINTR) continue;
+            if (se == SSL_ERROR_SYSCALL && n < 0 && saved == EINTR) continue;
             int out = tt_tls_flush(s->ssl);   /* the answer to a KeyUpdate, or what a writer has left there */
             again = se == SSL_ERROR_WANT_READ && out >= 0;
             if (!out) *events |= POLLOUT;

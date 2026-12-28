@@ -9,6 +9,7 @@
 #include "util/guid.h"
 #include <vector>
 #include "com.h"
+#include "util/guest_copy.h"
 #include "util/sized_read.h"
 #include <time.h>
 
@@ -144,23 +145,26 @@ static LONG uuid_fault()
 }
 static WINAPI LONG tt_UuidToStringA(const GUID *u, char **out)
 {
-    if (!out) return 87;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return 87;
     if (!u) return uuid_fault();
+    if (!tt_mem_readable(u, sizeof(*u))) return 87;
     char s[37]; format(u, s);
     char *b = (char *)tt_heap_alloc(37, false);
     if (!b) return RPC_S_OUT_OF_MEMORY;
-    memcpy(b, s, 37); *out = b;
+    memcpy(b, s, 37);
+    if (!tt_poke(out, b)) { tt_heap_free(b); return 87; }
     return RPC_S_OK;
 }
 static WINAPI LONG tt_UuidToStringW(const GUID *u, WCHAR **out)
 {
-    if (!out) return 87;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return 87;
     if (!u) return uuid_fault();
+    if (!tt_mem_readable(u, sizeof(*u))) return 87;
     char s[37]; format(u, s);
     WCHAR *b = (WCHAR *)tt_heap_alloc(37 * 2, false);
     if (!b) return RPC_S_OUT_OF_MEMORY;
     for (int i = 0; i < 37; i++) b[i] = (WCHAR)s[i];
-    *out = b;
+    if (!tt_poke(out, b)) { tt_heap_free(b); return 87; }
     return RPC_S_OK;
 }
 static WINAPI LONG tt_UuidFromStringA(const char *s, GUID *u) { if (!u) return 87; return parse(s, u); }

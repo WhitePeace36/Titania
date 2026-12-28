@@ -575,19 +575,27 @@ static inline bool mshtml_unwrap_byref(const VARIANT &in, VARIANT *out)
     return true;
 }
 
-/* Safe single-snapshot DISPPARAMS reader: enforces min_args <= cArgs <= 64, checked_mul, no TOCTOU. */
+/* Safe single-snapshot DISPPARAMS reader: probes full rgvarg array (no TOCTOU, no arbitrary cArgs cap). */
 static inline bool mshtml_snapshot_dispparams(const DISPPARAMS *pdp, UINT min_args,
                                               DISPPARAMS *out_dp, VARIANT (&out_args)[64])
 {
     if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS))) return false;
     memcpy(out_dp, pdp, sizeof(DISPPARAMS));
-    if (out_dp->cArgs < min_args || out_dp->cArgs > 64) return false;
+    if (out_dp->cArgs < min_args) return false;
     if (out_dp->cArgs > 0) {
         size_t bytes = 0;
         if (!out_dp->rgvarg || !tt::checked_mul((size_t)out_dp->cArgs, sizeof(VARIANT), &bytes) ||
             !tt_mem_readable(out_dp->rgvarg, bytes))
             return false;
-        memcpy(out_args, out_dp->rgvarg, bytes);
+        if (out_dp->cArgs <= 64) {
+            memcpy(out_args, out_dp->rgvarg, bytes);
+        } else {
+            /* Callers inspect at most the first arg (index 0) and trailing positional args (rgvarg[cArgs-1..cArgs-3]).
+             * Preserve both by mapping [0] -> out_args[0] and the top 63 entries -> out_args[1..63] with cArgs = 64. */
+            out_args[0] = out_dp->rgvarg[0];
+            memcpy(out_args + 1, out_dp->rgvarg + (out_dp->cArgs - 63), 63 * sizeof(VARIANT));
+            out_dp->cArgs = 64;
+        }
     }
     return true;
 }

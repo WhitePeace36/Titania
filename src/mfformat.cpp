@@ -4004,6 +4004,8 @@ HRESULT WINAPI PresenterDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *
         }
     }
     if (mb) {
+        p_->inner_addref();
+        tt::UnwindUndo self_undo(p_, [](void *x) { static_cast<EvrVideoPresenter *>(x)->inner_release(); });
         tt::UnwindUndo mb_undo(mb, [](void *p) { if (p && !tt_unwind_ending) ((EvrComBox<IMFTransform_> *)p)->unpin(); });
         if (src && mb->p && tt_probe_com_iface(mb->p, 9, true)) {
             IMFAttributes_ *ma = nullptr;
@@ -4023,6 +4025,8 @@ HRESULT WINAPI PresenterDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *
         if (update_dst_type) p_->apply_dst_to_mixer_type(mb->p);
         mb_undo.end();
         mb->unpin();
+        self_undo.end();
+        p_->inner_release();
     }
     return S_OK;
 }
@@ -4142,7 +4146,9 @@ ULONG WINAPI PresenterLookupClient::Release() { return p_->Release(); }
 HRESULT WINAPI PresenterLookupClient::InitServicePointers(IMFTopologyServiceLookup_ *lookup)
 {
     if (!lookup || !tt_probe_com_iface(lookup, 4, true)) return E_POINTER;
+    p_->inner_addref();
     tt::CallRefs refs;
+    refs.hold(p_, [](void *q) { static_cast<EvrVideoPresenter *>(q)->inner_release(); });
     auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
     IMFTransform_ *mixer = nullptr;
     tt::IUnknown *clock_unk = nullptr, *events = nullptr;
@@ -4217,8 +4223,9 @@ HRESULT WINAPI PresenterLookupClient::InitServicePointers(IMFTopologyServiceLook
         old_c = p_->clock_; p_->clock_ = clock;
         if (init_w && init_h) { p_->w_ = init_w; p_->h_ = init_h; p_->par_n_ = init_pn; p_->par_d_ = init_pd; }
     }
+    if (old_c) hold_c(old_c);
     if (old_m) old_m->unpin();
-    if (old_c && tt_probe_com_iface(old_c, 3, true)) { tt::AppCall app; old_c->Release(); }
+    if (old_c) refs.undo(old_c);
     return S_OK;
 }
 HRESULT WINAPI PresenterLookupClient::ReleaseServicePointers()

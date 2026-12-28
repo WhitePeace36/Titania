@@ -2630,8 +2630,13 @@ public:
         if (hr >= 0 && !n) hr = E_INVALIDARG;
         tt::CallRefs refs;
         auto hold_c = [&](void *q) { if (q) refs.hold(q, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); }); };
-        std::vector<IMFStreamDescriptor_ *> sds;
-        std::vector<bool> selected;
+        struct InitBufs {
+            std::vector<IMFStreamDescriptor_ *> sds;
+            std::vector<uint8_t> selected;
+        };
+        auto *bufs = new (std::nothrow) InitBufs();
+        if (!bufs) return E_OUTOFMEMORY;
+        refs.hold(bufs, [](void *q) { delete static_cast<InitBufs *>(q); });
         ULONGLONG duration = 0;
         bool have_duration = false;
         for (DWORD i = 0; i < n && hr >= 0; i++) {
@@ -2656,13 +2661,21 @@ public:
             if (hr >= 0) { tt::AppCall app; hr = raw_src->CreatePresentationDescriptor(&raw_pd); if (hr < 0) raw_pd = nullptr; else if (raw_pd) hold_c(raw_pd); }
             if (hr >= 0 && (!raw_pd || !tt_probe_com_iface(raw_pd, 37, true))) hr = E_UNEXPECTED_;
             if (hr >= 0) { tt::AppCall app; hr = raw_pd->GetStreamDescriptorCount(&m.count); }
-            m.first = (DWORD)sds.size();
+            m.first = (DWORD)bufs->sds.size();
             for (DWORD j = 0; j < m.count && hr >= 0; j++) {
                 BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
                 { tt::AppCall app; hr = raw_pd->GetStreamDescriptorByIndex(j, &sel, &sd); }
                 if (hr >= 0 && sd) hold_c(sd);
                 if (hr >= 0 && (!sd || !tt_probe_com_iface(sd, 3, true))) { if (sd) refs.undo(sd); hr = E_UNEXPECTED_; }
-                if (hr >= 0) { sds.push_back(sd); selected.push_back(sel != FALSE); }
+                if (hr >= 0) {
+                    if (!tt::try_vec_grow(bufs->sds, bufs->sds.size() + 1) ||
+                        !tt::try_vec_grow(bufs->selected, bufs->selected.size() + 1)) {
+                        hr = E_OUTOFMEMORY;
+                    } else {
+                        bufs->sds.push_back(sd);
+                        bufs->selected.push_back(sel != FALSE ? 1 : 0);
+                    }
+                }
             }
             ULONGLONG d = 0;
             if (hr >= 0) {
@@ -2688,11 +2701,18 @@ public:
                 }
             }
             if (hr < 0) break;
+            if (!tt::try_vec_grow(members_, members_.size() + 1)) {
+                m.relay->Release();
+                m.src->drop();
+                m.pd->drop();
+                hr = E_OUTOFMEMORY;
+                break;
+            }
             members_.push_back(m);
         }
-        if (hr >= 0) hr = tt_mf_create_presentation_descriptor((DWORD)sds.size(), sds.data(), &pd_);
-        for (size_t i = 0; i < selected.size() && hr >= 0; i++)
-            hr = selected[i] ? pd_->SelectStream((DWORD)i) : pd_->DeselectStream((DWORD)i);
+        if (hr >= 0) hr = tt_mf_create_presentation_descriptor((DWORD)bufs->sds.size(), bufs->sds.data(), &pd_);
+        for (size_t i = 0; i < bufs->selected.size() && hr >= 0; i++)
+            hr = bufs->selected[i] ? pd_->SelectStream((DWORD)i) : pd_->DeselectStream((DWORD)i);
         if (hr >= 0 && have_duration) pd_->SetUINT64(MF_PD_DURATION, duration);
         for (Member &m : members_) if (hr >= 0) hr = m.relay->arm();
         return hr;

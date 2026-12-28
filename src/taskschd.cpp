@@ -534,7 +534,6 @@ bool var_str(const VARIANT &in, std::string *s, bool wipe = false, bool *has_bst
 bool valid_sddl(const std::string &sd)
 {
     if (sd.empty()) return true;
-    if (sd.size() > 65536) return false;
     for (unsigned char c : sd) if (c == '\r' || c == '\n' || c == '\0') return false;
     if (sd.find(':') == std::string::npos) return false;
     typedef BOOL (WINAPI *cvt_t)(const char *, DWORD, void **, ULONG *);
@@ -2332,7 +2331,6 @@ struct TaskDirWalk {
      * Existing non-dir regular file returns reg_err; symlinks/errors return TS_HR_WIN32(5). */
     HRESULT walk(const std::string &root, std::vector<std::string> &p, size_t count, HRESULT reg_err)
     {
-        if (count > 64) return TS_HR_WIN32(206);
         int cur;
         do { cur = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (cur < 0 && errno == EINTR);
         if (cur < 0) return TS_HR_WIN32(5);

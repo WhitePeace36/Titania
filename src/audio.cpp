@@ -3959,28 +3959,52 @@ private:
     /* "{device id}|{exe path}%b{session guid}", the shape Windows uses */
     HRESULT identifier(LPWSTR *out, bool instance)
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         SessionRef s(cur_session());
-        char b[1600], g[40];
+        char g[40];
         tt_guid_format_a(s->guid, g, sizeof g, true, true);
         /* the program's NT image path (\Device\HarddiskVolumeN\...), and for the instance "|1%b<pid>" */
         typedef DWORD (WINAPI *gpifn_t)(HANDLE, WCHAR *, DWORD);
         auto gpifn = api<gpifn_t>("kernel32", "K32GetProcessImageFileNameW");
-        WCHAR ntbuf[1024];
         char *exe = nullptr;
         if (gpifn) {
-            DWORD n = gpifn((HANDLE)(intptr_t)-1, ntbuf, (DWORD)(sizeof ntbuf / sizeof *ntbuf));
-            if (n > 0 && n < sizeof ntbuf / sizeof *ntbuf) {
-                ntbuf[n] = 0;
-                exe = tt_w2u(ntbuf, -1);
+            size_t cap = 1024;
+            std::vector<WCHAR> ntbuf;
+            for (;;) {
+                if (!tt::try_vec_grow(ntbuf, cap)) break;
+                ntbuf.resize(cap);
+                DWORD n = gpifn((HANDLE)(intptr_t)-1, ntbuf.data(), (DWORD)cap);
+                if (n == 0) break;
+                if (n < cap - 1) {
+                    ntbuf[n] = 0;
+                    exe = tt_w2u(ntbuf.data(), -1);
+                    break;
+                }
+                if (cap > (size_t)UINT32_MAX / 2) break;
+                cap *= 2;
             }
         }
         if (!exe && tt_main_module && tt_main_module->win_path) exe = tt_w2u(tt_main_module->win_path, -1);
-        if (instance) snprintf(b, sizeof b, "%s|%s%%b%s|1%%b%u", s->dev->id.c_str(), exe ? exe : app_name(), g, tt_win_id(getpid()));
-        else snprintf(b, sizeof b, "%s|%s%%b%s", s->dev->id.c_str(), exe ? exe : app_name(), g);
+        std::string b;
+        b.reserve(s->dev->id.size() + (exe ? strlen(exe) : strlen(app_name())) + 64);
+        b += s->dev->id;
+        b += '|';
+        b += exe ? exe : app_name();
+        b += "%b";
+        b += g;
+        if (instance) {
+            char tail[32];
+            snprintf(tail, sizeof tail, "|1%%b%u", tt_win_id(getpid()));
+            b += tail;
+        }
         free(exe);
-        *out = co_u8dup(b);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        LPWSTR res = co_u8dup(b.c_str());
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_poke(out, res)) {
+            tt_CoTaskMemFree(res);
+            return E_POINTER;
+        }
+        return S_OK;
     }
 };
 

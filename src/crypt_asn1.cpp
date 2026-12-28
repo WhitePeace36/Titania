@@ -1963,33 +1963,40 @@ ENC(enc_rsa_priv, BYTE)
         std::unique_ptr<BYTE, decltype(&free)> x(n ? (BYTE *)malloc(n) : nullptr, free);
         if (n && !x) return c.fail(ERROR_NOT_ENOUGH_MEMORY);
         for (size_t i = 0; i < n; i++) x.get()[i] = p[n - 1 - i];
-        append(out_b, der_uint_be(x.get(), n));
+        bytes der = der_uint_be(x.get(), n);
+        if (n) OPENSSL_cleanse(x.get(), n);
+        append(out_b, der);
+        if (!der.empty()) OPENSSL_cleanse(der.data(), der.size());
         return true;
     };
     const BYTE *p = b + 20;
     BYTE ebe[4] = { (BYTE)(exp >> 24), (BYTE)(exp >> 16), (BYTE)(exp >> 8), (BYTE)exp };
     bytes v = der_int(0);
-    if (!be(p, ml, v)) return false;
-    append(v, der_uint_be(ebe, 4));
-    if (!be(p + ml + 5 * hl, ml, v) ||
-        !be(p + ml, hl, v) || !be(p + ml + hl, hl, v) || !be(p + ml + 2 * hl, hl, v) ||
-        !be(p + ml + 3 * hl, hl, v) || !be(p + ml + 4 * hl, hl, v))
-        return false;
-    der_put(o, T_SEQ, v);
-    return true;
+    bool ok = be(p, ml, v);
+    if (ok) {
+        append(v, der_uint_be(ebe, 4));
+        ok = be(p + ml + 5 * hl, ml, v) &&
+             be(p + ml, hl, v) && be(p + ml + hl, hl, v) && be(p + ml + 2 * hl, hl, v) &&
+             be(p + ml + 3 * hl, hl, v) && be(p + ml + 4 * hl, hl, v);
+    }
+    if (ok) der_put(o, T_SEQ, v);
+    if (!v.empty()) OPENSSL_cleanse(v.data(), v.size());
+    return ok;
 }
 ENCDECL(enc_privkey_info, PRIVKEY_INFO)
 ENC(enc_privkey_info, PRIVKEY_INFO)
 {
     if (!blob_ok(c, s.PrivateKey)) return false;
     bytes v = der_int(s.Version);
-    if (!e_algid(c, s.Algorithm, v, false)) return false;
+    auto wipe_v = [&]() { if (!v.empty()) OPENSSL_cleanse(v.data(), v.size()); };
+    if (!e_algid(c, s.Algorithm, v, false)) { wipe_v(); return false; }
     der_put(v, T_OCTETS, s.PrivateKey.pbData, s.PrivateKey.cbData);
     if (s.pAttributes) {
-        if (!tt_mem_readable(s.pAttributes, sizeof(*s.pAttributes))) return c.fail(E_ACCESS_VIOLATION);
-        if (!e_attrs(c, s.pAttributes->cAttr, s.pAttributes->rgAttr, v, 0xA0)) return false;
+        if (!tt_mem_readable(s.pAttributes, sizeof(*s.pAttributes))) { wipe_v(); return c.fail(E_ACCESS_VIOLATION); }
+        if (!e_attrs(c, s.pAttributes->cAttr, s.pAttributes->rgAttr, v, 0xA0)) { wipe_v(); return false; }
     }
     der_put(o, T_SEQ, v);
+    wipe_v();
     return true;
 }
 bytes e_gentime(uint64_t ft)

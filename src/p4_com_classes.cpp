@@ -22706,6 +22706,7 @@ public:
         cur_sz = b->size_;
         pthread_mutex_unlock(&b->mu_);
         if (off > cur_sz || len > cur_sz - off) return E_INVALIDARG;
+        if (!tt::try_alloc_probe(len)) return E_OUTOFMEMORY;
         std::vector<uint8_t> tmp(len);
         memcpy(tmp.data(), src, len);
         pthread_mutex_lock(&b->mu_);

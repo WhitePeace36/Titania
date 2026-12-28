@@ -380,10 +380,19 @@ static WINAPI UINT tt_MsiViewExecute(DWORD hv, DWORD hrec)
 static WINAPI UINT tt_MsiViewFetch(DWORD hv, DWORD *phrec)
 {
     if (!phrec) return ERROR_INVALID_PARAMETER;
-    if (DWORD rh = remote_of(hv, O_VIEW)) { *phrec = 0; return r_view_fetch(rh, phrec); }
+    if (DWORD rh = remote_of(hv, O_VIEW)) {
+        if (!tt_poke(phrec, (DWORD)0)) return ERROR_INVALID_PARAMETER;
+        DWORD h = 0;
+        UINT r = r_view_fetch(rh, &h);
+        if (r == ERROR_SUCCESS && !tt_poke(phrec, h)) {
+            if (h) handle_close(h);
+            return ERROR_INVALID_PARAMETER;
+        }
+        return r;
+    }
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return ERROR_INVALID_HANDLE;
-    *phrec = 0;
+    if (!tt_poke(phrec, (DWORD)0)) return ERROR_INVALID_PARAMETER;
     Ptr<Record> src;
     size_t row_pos = 0;
     {
@@ -402,7 +411,11 @@ static WINAPI UINT tt_MsiViewFetch(DWORD hv, DWORD *phrec)
     rec->table = src->table;
     rec->join_rows = src->join_rows;
     if (rec->f[0].k == Field::NUL) rec->f[0] = Field::of((int)row_pos);
-    *phrec = handle_new(rec.get());
+    DWORD h = handle_new(rec.get());
+    if (!tt_poke(phrec, h)) {
+        handle_close(h);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiViewClose(DWORD hv)
@@ -423,13 +436,19 @@ static WINAPI UINT tt_MsiViewGetColumnInfo(DWORD hv, int kind, DWORD *phrec)
 {
     if (!phrec) return ERROR_INVALID_PARAMETER;
     if (DWORD rh = remote_of(hv, O_VIEW)) {
-        *phrec = 0;
+        if (!tt_poke(phrec, (DWORD)0)) return ERROR_INVALID_PARAMETER;
         if (kind != 0 && kind != 1) return ERROR_INVALID_PARAMETER;
-        return r_view_colinfo(rh, kind, phrec);
+        DWORD h = 0;
+        UINT r = r_view_colinfo(rh, kind, &h);
+        if (r == ERROR_SUCCESS && !tt_poke(phrec, h)) {
+            if (h) handle_close(h);
+            return ERROR_INVALID_PARAMETER;
+        }
+        return r;
     }
     Ptr<View> v = get<View>(hv, O_VIEW);
     if (!v) return ERROR_INVALID_HANDLE;
-    *phrec = 0;
+    if (!tt_poke(phrec, (DWORD)0)) return ERROR_INVALID_PARAMETER;
     if (kind != 0 && kind != 1) return ERROR_INVALID_PARAMETER;
     std::vector<ustr> names, types;
     {
@@ -439,7 +458,11 @@ static WINAPI UINT tt_MsiViewGetColumnInfo(DWORD hv, int kind, DWORD *phrec)
     Ptr<Record> r(new (std::nothrow) Record(names.size()));
     if (!r) return 14 /* ERROR_OUTOFMEMORY */;
     for (size_t i = 0; i < names.size(); i++) r->f[i + 1] = Field::of(kind == 0 ? names[i] : types[i]);
-    *phrec = handle_new(r.get());
+    DWORD h = handle_new(r.get());
+    if (!tt_poke(phrec, h)) {
+        handle_close(h);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiViewModify(DWORD hv, int mode, DWORD hrec)

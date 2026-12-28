@@ -5450,8 +5450,8 @@ std::vector<HWND> acc_direct_children(HWND parent)
     auto pGw = (gw_t)tt_cached_builtin(&slot_, "user32", "GetWindow");
     if (!pGw || !parent) return out;
     for (HWND c = pGw(parent, 5 /* GW_CHILD */); c; c = pGw(c, 2 /* GW_HWNDNEXT */)) {
+        if (!tt::try_vec_grow(out, out.size() + 1)) break;
         out.push_back(c);
-        if (out.size() >= 65536) break;
     }
     return out;
 }

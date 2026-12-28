@@ -2682,9 +2682,14 @@ struct StorageItemObj final : IStorageItem_ws {
                             tt::IInspectable *iface = (kind == 1) ? static_cast<tt::IInspectable *>(obj->as_file())
                                                     : (kind == 2) ? static_cast<tt::IInspectable *>(obj->as_folder())
                                                                   : static_cast<tt::IInspectable *>(obj);
+                            if (!tt::try_vec_grow(found, found.size() + 1)) {
+                                obj->Release();
+                                fc(h);
+                                for (auto *x : found) x->Release();
+                                return E_OUTOFMEMORY;
+                            }
                             found.push_back(iface);
                         }
-                        if (found.size() >= 65536u) break;
                     } while (fn(h, &fd));
                     fc(h);
                 }

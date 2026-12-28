@@ -77,7 +77,8 @@ extern uint8_t *tt_current_peb(void);
 #include <utility>
 #include <unordered_set>
 #include <vector>
-extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
+extern bool tt_session0;
+extern __thread bool tt_spawn_no_job, tt_spawn_deelevate, tt_spawn_session1;   /* spawn.cpp */
 
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp */
@@ -1201,6 +1202,11 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
                 pthread_mutex_unlock(&owner_->mu_);
             }
             if (cDimension != snap->vals.size()) { snap_undo.end(); delete snap; return E_INVALIDARG; }
+            if (!tt::try_vec_grow(snap->ptrs, (size_t)cDimension)) {
+                snap_undo.end();
+                delete snap;
+                return E_OUTOFMEMORY;
+            }
             size_t bytes = 0;
             if (!animations || !tt::checked_mul((size_t)cDimension, sizeof(tt::IUnknown *), &bytes) ||
                 !tt_mem_readable(animations, bytes)) {
@@ -11756,9 +11762,15 @@ class ApplicationActivationManagerImpl final : public IApplicationActivationMana
         STARTUPINFOW_p2 si = {};
         si.cb = sizeof(si);
         PROCESS_INFORMATION_p2 pi = {};
+        const bool prev_no_job = tt_spawn_no_job;
+        const bool prev_s1 = tt_spawn_session1;
+        const bool prev_de = tt_spawn_deelevate;
         tt_spawn_no_job = true;   /* a system process activates it (its job is not recorded: in doubt nobody ends it) */
+        if (tt_session0) { tt_spawn_session1 = true; tt_spawn_deelevate = true; }
         const BOOL ok = cp((const WCHAR *)exe.c_str(), cmdbuf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
-        tt_spawn_no_job = false;
+        tt_spawn_no_job = prev_no_job;
+        tt_spawn_session1 = prev_s1;
+        tt_spawn_deelevate = prev_de;
         if (!ok) {
             DWORD e = tt_get_last_error();
             return e ? hresult_from_win32_err(e) : E_FAIL;

@@ -848,49 +848,67 @@ static WINAPI HRESULT tt_VarFormatCurrency(VARIANT *pvarIn, int iNumDig, int iIn
 
 static WINAPI HRESULT tt_VarFormatDateTime(VARIANT *pvarIn, int iNamedFormat, ULONG dwFlags, BSTR *pbstrOut)
 {
-    if (!pvarIn || !pbstrOut || iNamedFormat < 0 || iNamedFormat > 4) return E_INVALIDARG;
-    *pbstrOut = nullptr;
-    if (pvarIn->vt == VT_NULL) { *pbstrOut = nullptr; return S_OK; }
+    if (!pvarIn || !pbstrOut || iNamedFormat < 0 || iNamedFormat > 4 ||
+        !tt_mem_readable(pvarIn, sizeof(VARIANT)) || !tt_mem_writable(pbstrOut, sizeof(BSTR)))
+        return E_INVALIDARG;
+    if (!tt_poke(pbstrOut, (BSTR)nullptr)) return E_INVALIDARG;
+    if (pvarIn->vt == VT_NULL) return S_OK;
     VARIANT dv; tt_VariantInit(&dv);
     HRESULT hr = tt_VariantChangeTypeEx(&dv, pvarIn, 0x0400, 0, VT_DATE);
     if (hr < 0) return hr;
 
+    BSTR out = nullptr;
     auto vbdate = ext_api<HRESULT (WINAPI *)(DATE, LCID, ULONG, BSTR *)>("oleaut32", "VarBstrFromDate");
     if (iNamedFormat == 0 /* vbGeneralDate */) {
-        return vbdate ? vbdate(dv.date, 0x0400, dwFlags, pbstrOut) : E_FAIL;
-    }
-    if (iNamedFormat == 1 /* vbLongDate */) {
+        hr = vbdate ? vbdate(dv.date, 0x0400, dwFlags, &out) : E_FAIL;
+    } else if (iNamedFormat == 1 /* vbLongDate */) {
         static const WCHAR pat[] = { 'd','d','d','d',',',' ','m','m','m','m',' ','d',',',' ','y','y','y','y',0 };
-        return format_date_pattern(dv.date, pat, 0x0400, pbstrOut);
+        hr = format_date_pattern(dv.date, pat, 0x0400, &out);
+    } else if (iNamedFormat == 2 /* vbShortDate */) {
+        hr = vbdate ? vbdate(dv.date, 0x0400, dwFlags | 2 /* VAR_DATEVALUEONLY */, &out) : E_FAIL;
+    } else if (iNamedFormat == 3 /* vbLongTime */) {
+        hr = vbdate ? vbdate(dv.date, 0x0400, dwFlags | 1 /* VAR_TIMEVALUEONLY */, &out) : E_FAIL;
+    } else {
+        /* 4 = vbShortTime (24-hour HH:MM) */
+        static const WCHAR pat[] = { 'h','h',':','n','n',0 };
+        hr = format_date_pattern(dv.date, pat, 0x0400, &out);
     }
-    if (iNamedFormat == 2 /* vbShortDate */) {
-        return vbdate ? vbdate(dv.date, 0x0400, dwFlags | 2 /* VAR_DATEVALUEONLY */, pbstrOut) : E_FAIL;
+    if (hr >= 0 && !tt_poke(pbstrOut, out)) {
+        if (out) tt_SysFreeString(out);
+        return E_INVALIDARG;
     }
-    if (iNamedFormat == 3 /* vbLongTime */) {
-        return vbdate ? vbdate(dv.date, 0x0400, dwFlags | 1 /* VAR_TIMEVALUEONLY */, pbstrOut) : E_FAIL;
-    }
-    /* 4 = vbShortTime (24-hour HH:MM) */
-    static const WCHAR pat[] = { 'h','h',':','n','n',0 };
-    return format_date_pattern(dv.date, pat, 0x0400, pbstrOut);
+    return hr;
 }
 
 static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat, BYTE *pbTokCur,
                                              ULONG dwFlags, BSTR *pbstrOut, LCID lcid)
 {
-    if (!pvarIn || !pbstrOut) return E_INVALIDARG;
-    *pbstrOut = nullptr;
+    if (!pvarIn || !pbstrOut || !tt_mem_readable(pvarIn, sizeof(VARIANT)) || !tt_mem_writable(pbstrOut, sizeof(BSTR)))
+        return E_INVALIDARG;
+    if (!tt_poke(pbstrOut, (BSTR)nullptr)) return E_INVALIDARG;
 
     const WCHAR *fmt = pstrFormat;
+    std::basic_string<WCHAR> fmt_copy;
+    if (fmt) {
+        size_t flen = 0, fbytes = 0;
+        if (!tt_peek_len(fmt, &flen)) return E_INVALIDARG;
+        if (!tt::checked_mul(flen + 1, sizeof(WCHAR), &fbytes) || !tt::try_alloc_probe(fbytes)) return E_OUTOFMEMORY;
+        fmt_copy.assign(fmt, flen);
+        fmt = fmt_copy.c_str();
+    }
     std::basic_string<WCHAR> tok_fmt_copy;
     int first_day = 0;
     if (pbTokCur) {
+        if (!tt_mem_readable(pbTokCur, sizeof(FormatTokHeader))) return E_INVALIDARG;
         FormatTokHeader hdr = {};
         memcpy(&hdr, pbTokCur, sizeof hdr);
         if (hdr.magic == VFMT_MAGIC && hdr.fmt_len <= 4096) {
             first_day = hdr.first_day;
             if (!fmt) {
+                size_t bytes = (size_t)hdr.fmt_len * sizeof(WCHAR);
+                if (bytes && !tt_mem_readable(pbTokCur + sizeof hdr, bytes)) return E_INVALIDARG;
                 tok_fmt_copy.resize(hdr.fmt_len);
-                if (hdr.fmt_len) memcpy(&tok_fmt_copy[0], pbTokCur + sizeof hdr, (size_t)hdr.fmt_len * sizeof(WCHAR));
+                if (bytes) memcpy(&tok_fmt_copy[0], pbTokCur + sizeof hdr, bytes);
                 fmt = tok_fmt_copy.c_str();
             }
             if (!lcid) lcid = hdr.lcid;
@@ -904,7 +922,10 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
         VARIANT s; tt_VariantInit(&s);
         HRESULT hr = tt_VariantChangeTypeEx(&s, pvarIn, lcid, (USHORT)dwFlags, VT_BSTR);
         if (hr < 0) return hr;
-        *pbstrOut = s.bstrVal;
+        if (!tt_poke(pbstrOut, s.bstrVal)) {
+            if (s.bstrVal) tt_SysFreeString(s.bstrVal);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
 
@@ -912,7 +933,10 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
     if (wci_eq(fmt, "General Number")) {
         VARIANT s; tt_VariantInit(&s);
         HRESULT hr = tt_VariantChangeTypeEx(&s, pvarIn, lcid, 0, VT_BSTR);
-        if (hr >= 0) *pbstrOut = s.bstrVal;
+        if (hr >= 0 && !tt_poke(pbstrOut, s.bstrVal)) {
+            if (s.bstrVal) tt_SysFreeString(s.bstrVal);
+            return E_INVALIDARG;
+        }
         return hr;
     }
     if (wci_eq(fmt, "Currency")) return tt_VarFormatCurrency(pvarIn, 2, -1, 0, -1, dwFlags, pbstrOut);
@@ -934,8 +958,10 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
         const char16_t *s = wci_eq(fmt, "Yes/No") ? (t ? u"Yes" : u"No")
                           : wci_eq(fmt, "True/False") ? (t ? u"True" : u"False")
                           : (t ? u"On" : u"Off");
-        *pbstrOut = u16_to_bstr(s);
-        return *pbstrOut ? S_OK : E_OUTOFMEMORY;
+        BSTR out = u16_to_bstr(s);
+        if (!out) return E_OUTOFMEMORY;
+        if (!tt_poke(pbstrOut, out)) { tt_SysFreeString(out); return E_INVALIDARG; }
+        return S_OK;
     }
     if (wci_eq(fmt, "General Date")) return tt_VarFormatDateTime(pvarIn, 0, dwFlags, pbstrOut);
     if (wci_eq(fmt, "Long Date"))    return tt_VarFormatDateTime(pvarIn, 1, dwFlags, pbstrOut);
@@ -981,8 +1007,10 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
     if (has_num_spec || (!has_str_spec && !has_date_spec && (pvarIn->vt & 0xfff) != VT_BSTR)) {
         /* Empty is no number: an empty string, not the zero section (Win11 26100) */
         if (pvarIn->vt == VT_EMPTY) {
-            *pbstrOut = tt_SysAllocStringLen(nullptr, 0);
-            return *pbstrOut ? S_OK : E_OUTOFMEMORY;
+            BSTR out = tt_SysAllocStringLen(nullptr, 0);
+            if (!out) return E_OUTOFMEMORY;
+            if (!tt_poke(pbstrOut, out)) { tt_SysFreeString(out); return E_INVALIDARG; }
+            return S_OK;
         }
         VARIANT rv; tt_VariantInit(&rv);
         HRESULT hr = tt_VariantChangeTypeEx(&rv, pvarIn, lcid, 0, VT_R8);
@@ -1000,7 +1028,10 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
 
     VARIANT sv; tt_VariantInit(&sv);
     HRESULT hr = tt_VariantChangeTypeEx(&sv, pvarIn, lcid, 0, VT_BSTR);
-    if (hr >= 0) *pbstrOut = sv.bstrVal;
+    if (hr >= 0 && !tt_poke(pbstrOut, sv.bstrVal)) {
+        if (sv.bstrVal) tt_SysFreeString(sv.bstrVal);
+        return E_INVALIDARG;
+    }
     return hr;
 }
 

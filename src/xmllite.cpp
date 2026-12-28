@@ -3917,10 +3917,12 @@ public:
                         pReader->GetLocalName(&aname, nullptr);
                         pReader->GetValue(&aval, nullptr);
                     }
-                    std::u16string nm, vl;
-                    if (aname && read_guest_wstr_xl(aname, nm) && nm == u"standalone" && aval && read_guest_wstr_xl(aval, vl)) {
-                        if (vl == u"yes") standalone = XMLSTANDALONE_Yes;
-                        else if (vl == u"no") standalone = XMLSTANDALONE_No;
+                    {
+                        std::u16string nm, vl;
+                        if (aname && read_guest_wstr_xl(aname, nm) && nm == u"standalone" && aval && read_guest_wstr_xl(aval, vl)) {
+                            if (vl == u"yes") standalone = XMLSTANDALONE_Yes;
+                            else if (vl == u"no") standalone = XMLSTANDALONE_No;
+                        }
                     }
                     HRESULT mhr;
                     { tt::AppCall app; mhr = pReader->MoveToNextAttribute(); }

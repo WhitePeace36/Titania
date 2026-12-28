@@ -2306,8 +2306,10 @@ static DWORD probe_cert_list(const void *pUsers)
     if (!tt_mem_readable(pUsers, sizeof(EFS_CERT_LIST_))) return ERR_NOACCESS_;
     EFS_CERT_LIST_ lst{};
     memcpy(&lst, pUsers, sizeof(lst));
-    if (lst.nUsers == 0 || lst.nUsers > 1024u || !lst.pUsers) return ERR_INVALID_PARAMETER_;
-    if (!tt_mem_readable(lst.pUsers, (size_t)lst.nUsers * sizeof(EFS_CERT_ *))) return ERR_NOACCESS_;
+    if (lst.nUsers == 0 || !lst.pUsers) return ERR_INVALID_PARAMETER_;
+    size_t ubytes = 0;
+    if (!tt::checked_mul((size_t)lst.nUsers, sizeof(EFS_CERT_ *), &ubytes) || !tt_mem_readable(lst.pUsers, ubytes))
+        return ERR_NOACCESS_;
     for (DWORD i = 0; i < lst.nUsers; i++) {
         EFS_CERT_ *cp = nullptr;
         memcpy(&cp, lst.pUsers + i, sizeof(cp));
@@ -2319,7 +2321,7 @@ static DWORD probe_cert_list(const void *pUsers)
         if (!tt_mem_readable(c.pCertBlob, sizeof(EFS_CERT_BLOB_))) return ERR_NOACCESS_;
         EFS_CERT_BLOB_ cb{};
         memcpy(&cb, c.pCertBlob, sizeof(cb));
-        if (cb.cbData == 0 || cb.cbData > 256u * 1024u || !cb.pbData) return ERR_INVALID_PARAMETER_;
+        if (cb.cbData == 0 || !cb.pbData) return ERR_INVALID_PARAMETER_;
         if (!tt_mem_readable(cb.pbData, cb.cbData)) return ERR_NOACCESS_;
     }
     return ERR_SUCCESS_;
@@ -2599,8 +2601,10 @@ static DWORD probe_cert_hash_list(const void *hashes)
     if (!tt_mem_readable(hashes, sizeof(EFS_CERT_HASH_LIST_))) return ERR_NOACCESS_;
     EFS_CERT_HASH_LIST_ hl{};
     memcpy(&hl, hashes, sizeof(hl));
-    if (hl.nCert_Hash == 0 || hl.nCert_Hash > 1024u || !hl.pUsers) return ERR_INVALID_PARAMETER_;
-    if (!tt_mem_readable(hl.pUsers, (size_t)hl.nCert_Hash * sizeof(EFS_CERT_HASH_ *))) return ERR_NOACCESS_;
+    if (hl.nCert_Hash == 0 || !hl.pUsers) return ERR_INVALID_PARAMETER_;
+    size_t hbytes = 0;
+    if (!tt::checked_mul((size_t)hl.nCert_Hash, sizeof(EFS_CERT_HASH_ *), &hbytes) || !tt_mem_readable(hl.pUsers, hbytes))
+        return ERR_NOACCESS_;
     for (DWORD i = 0; i < hl.nCert_Hash; i++) {
         EFS_CERT_HASH_ *hp = nullptr;
         memcpy(&hp, hl.pUsers + i, sizeof(hp));
@@ -2617,7 +2621,7 @@ static DWORD probe_cert_hash_list(const void *hashes)
         if (!tt_mem_readable(h.pHash, sizeof(EFS_HASH_BLOB_))) return ERR_NOACCESS_;
         EFS_HASH_BLOB_ hb{};
         memcpy(&hb, h.pHash, sizeof(hb));
-        if (hb.cbData == 0 || hb.cbData > 256u * 1024u || !hb.pbData) return ERR_INVALID_PARAMETER_;
+        if (hb.cbData == 0 || !hb.pbData) return ERR_INVALID_PARAMETER_;
         if (!tt_mem_readable(hb.pbData, hb.cbData)) return ERR_NOACCESS_;
         if (h.lpDisplayInformation) {
             std::u16string disp;

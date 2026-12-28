@@ -18,6 +18,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
@@ -194,13 +195,13 @@ static DWORD g_next_wt_id = 1;
 static bool probe_substr_array_a(DWORD count, LPSTR *arr)
 {
     if (count == 0) return true;
-    if (count > 256u || !arr) return false;
+    if (!arr) return false;
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)count, sizeof(LPSTR), &bytes) || !tt_mem_readable(arr, bytes))
         return false;
     for (DWORD i = 0; i < count; i++) {
         LPSTR s = arr[i];
-        if (s && !tt_safe_cstrnlen(s, 65536, nullptr)) return false;
+        if (s && !tt_peek_len(s, nullptr)) return false;
     }
     return true;
 }
@@ -208,13 +209,13 @@ static bool probe_substr_array_a(DWORD count, LPSTR *arr)
 static bool probe_substr_array_w(DWORD count, LPWSTR *arr)
 {
     if (count == 0) return true;
-    if (count > 256u || !arr) return false;
+    if (!arr) return false;
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)count, sizeof(LPWSTR), &bytes) || !tt_mem_readable(arr, bytes))
         return false;
     for (DWORD i = 0; i < count; i++) {
         LPWSTR s = arr[i];
-        if (s && !tt_safe_cwcsnlen(s, 65536, nullptr)) return false;
+        if (s && !tt_peek_len(s, nullptr)) return false;
     }
     return true;
 }

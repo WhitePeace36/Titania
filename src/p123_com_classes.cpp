@@ -1042,7 +1042,7 @@ static bool probe_dispparams(const DISPPARAMS *dp)
 {
     if (!dp) return false;
     if (!tt_mem_readable(dp, sizeof(DISPPARAMS))) return false;
-    if (dp->cArgs > 64 || dp->cNamedArgs > dp->cArgs) return false;
+    if (dp->cNamedArgs > dp->cArgs) return false;
     if (dp->cArgs > 0) {
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)dp->cArgs, sizeof(VARIANT), &bytes) ||

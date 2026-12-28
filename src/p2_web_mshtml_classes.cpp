@@ -8076,32 +8076,32 @@ public:
     HRESULT WINAPI Abort(HRESULT hrReason, DWORD) override
     {
         if (kind_ == ProtoKind::Http || kind_ == ProtoKind::Https) {
-            std::shared_ptr<IInternetProtocolSink_m> sink;
+            tt::CallRefs refs;
+            IInternetProtocolSink_m *sp = nullptr;
             HttpHandles *hh = nullptr;
             bool emit = false;
-            tt::ScopedLock lk2(mu_);
-            if (!http_active_) {
+            {
+                std::shared_ptr<IInternetProtocolSink_m> sink;
+                tt::ScopedLock lk2(mu_);
+                if (!http_active_) {
+                    aborted_ = true;
+                    return S_OK;
+                }
+                if (http_result_reported_) {
+                    return INET_E_RESULT_DISPATCHED_m;
+                }
                 aborted_ = true;
+                http_eof_ = true;
+                http_result_reported_ = true;
+                emit = true;
+                sink = http_sink_;
+                if (http_handles_) { hh = http_handles_; hh->grab(); }
+                pthread_cond_broadcast(&cv_);
                 lk2.unlock();
-                return S_OK;
+                if (hh) { hh->close_now(); hh->drop(); }
+                if (emit && sink) sp = pin_sp(refs, sink);
             }
-            if (http_result_reported_) {
-                lk2.unlock();
-                return INET_E_RESULT_DISPATCHED_m;
-            }
-            aborted_ = true;
-            http_eof_ = true;
-            http_result_reported_ = true;
-            emit = true;
-            sink = http_sink_;
-            if (http_handles_) { hh = http_handles_; hh->grab(); }
-            pthread_cond_broadcast(&cv_);
-            lk2.unlock();
-            if (hh) { hh->close_now(); hh->drop(); }
-            if (emit && sink) {
-                tt::CallRefs refs;
-                if (auto *sp = pin_sp(refs, sink)) { tt::AppCall ac; sp->ReportResult(hrReason, 0, nullptr); }
-            }
+            if (sp) { tt::AppCall ac; sp->ReportResult(hrReason, 0, nullptr); }
             return S_OK;
         }
         tt::ScopedLock lk2(mu_); aborted_ = true; lk2.unlock();

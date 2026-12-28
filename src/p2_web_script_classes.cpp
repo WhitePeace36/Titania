@@ -11094,6 +11094,9 @@ public:
                         size_t abytes = 0;
                         if (tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) && tt_mem_readable(pdp->rgvarg, abytes)) {
                             auto sape = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
+                            size_t ibytes = 0;
+                            if (!tt::checked_mul((size_t)(pdp->cArgs - 1), sizeof(LONG), &ibytes) || !tt::try_alloc_probe(ibytes))
+                                return E_OUTOFMEMORY;
                             std::vector<LONG> idxs(pdp->cArgs - 1);
                             for (UINT k = 0; k < pdp->cArgs - 1; k++) {
                                 VARIANT iv;

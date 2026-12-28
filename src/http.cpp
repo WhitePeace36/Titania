@@ -1213,6 +1213,10 @@ struct HostSlots {
             DWORD &cnt = active[origin];
             if (cnt < limit) { cnt++; return 1; }
             if (!tt_cond_wait_look(&cv, &mu, deadline_ns)) {
+                { tt::ScopedLock rl(r->mu); c = r->cancel; }
+                if (c || tt_process_only_exiter()) return 0;
+                DWORD &cnt_now = active[origin];
+                if (cnt_now < limit) { cnt_now++; return 1; }
                 lk.unlock();
                 tt::ScopedLock rl(r->mu);
                 r->timed_out = true;

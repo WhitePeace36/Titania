@@ -23810,13 +23810,13 @@ static WINAPI HRESULT tt_appx_UpdateDataSourceAddRange(HANDLE handle, uint64_t o
     if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::E_HANDLE_;
     auto it_ds = tt_winrt_ext::g_appx_state->datasources.find((uintptr_t)handle);
     if (it_ds != tt_winrt_ext::g_appx_state->datasources.end()) {
-        if (it_ds->second.ranges.size() >= 4096u) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(it_ds->second.ranges, it_ds->second.ranges.size() + 1)) return E_OUTOFMEMORY;
         it_ds->second.ranges.push_back({ offset, length });
         return S_OK;
     }
     auto it_dl = tt_winrt_ext::g_appx_state->downloads.find((uintptr_t)handle);
     if (it_dl != tt_winrt_ext::g_appx_state->downloads.end()) {
-        if (it_dl->second.ranges.size() >= 4096u) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(it_dl->second.ranges, it_dl->second.ranges.size() + 1)) return E_OUTOFMEMORY;
         it_dl->second.ranges.push_back({ offset, length });
         return S_OK;
     }

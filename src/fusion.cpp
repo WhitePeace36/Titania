@@ -2849,14 +2849,18 @@ static HRESULT parse_clr_assembly_fd(int fd, ParsedAssemblyMeta &meta)
             size_t want = (size_t)std::min<uint64_t>(sizeof chunk, fsz - st_pos);
             if (!tt_pread_all(fd, chunk, want, (off_t)st_pos)) return COR_E_ASSEMBLYEXPECTED_;
             size_t n = strnlen((const char *)chunk, want);
-            sname.append((const char *)chunk, n);
+            if (n > 0) {
+                size_t need = 0;
+                if (!tt::checked_add(sname.size(), n, &need) || !tt::try_str_reserve(sname, need))
+                    return E_OUTOFMEMORY;
+                sname.append((const char *)chunk, n);
+            }
             if (n < want) {
                 st_pos += n + 1u;
                 found_nul = true;
                 break;
             }
             st_pos += want;
-            if (sname.size() > 4096u) return COR_E_ASSEMBLYEXPECTED_;
         }
         if (!found_nul) return COR_E_ASSEMBLYEXPECTED_;
         /* Align stream-name end to 4-byte boundary relative to BSJB metadata root (ECMA-335 II.24.2.2). */

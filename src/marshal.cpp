@@ -1990,25 +1990,39 @@ struct InprocProxyManager {
             if (!pProxy) return E_INVALIDARG;
             if (m->is_local(pProxy)) return E_NOINTERFACE;
             if (!m->is_proxy_iface(pProxy)) return E_INVALIDARG;
+            if ((pAuthnSvc && !tt_mem_writable(pAuthnSvc, sizeof(*pAuthnSvc))) ||
+                (pAuthzSvc && !tt_mem_writable(pAuthzSvc, sizeof(*pAuthzSvc))) ||
+                (pServerPrincName && !tt_mem_writable(pServerPrincName, sizeof(*pServerPrincName))) ||
+                (pAuthnLevel && !tt_mem_writable(pAuthnLevel, sizeof(*pAuthnLevel))) ||
+                (pImpLevel && !tt_mem_writable(pImpLevel, sizeof(*pImpLevel))) ||
+                (pAuthInfo && !tt_mem_writable(pAuthInfo, sizeof(*pAuthInfo))) ||
+                (pCapabilities && !tt_mem_writable(pCapabilities, sizeof(*pCapabilities))))
+                return E_POINTER;
             pthread_mutex_lock(&m->lock);
             DWORD authn_svc = m->authn_svc, authz_svc = m->authz_svc;
             DWORD authn_level = m->authn_level, imp_level = m->imp_level, caps = m->caps;
             std::u16string princ = m->princ;
             pthread_mutex_unlock(&m->lock);
+            WCHAR *buf = nullptr;
             if (pServerPrincName) {
-                *pServerPrincName = nullptr;
+                (void)tt_poke(pServerPrincName, (WCHAR *)nullptr);
                 size_t bytes = (princ.size() + 1) * sizeof(WCHAR);
-                WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc(bytes);
+                buf = (WCHAR *)tt_CoTaskMemAlloc(bytes);
                 if (!buf) return E_OUTOFMEMORY;
                 memcpy(buf, princ.c_str(), bytes);
-                *pServerPrincName = buf;
             }
-            if (pAuthnSvc) *pAuthnSvc = authn_svc;
-            if (pAuthzSvc) *pAuthzSvc = authz_svc;
-            if (pAuthnLevel) *pAuthnLevel = authn_level;
-            if (pImpLevel) *pImpLevel = imp_level;
-            if (pAuthInfo) *pAuthInfo = nullptr;
-            if (pCapabilities) *pCapabilities = caps;
+            bool ok = true;
+            if (pAuthnSvc && !tt_poke(pAuthnSvc, authn_svc)) ok = false;
+            if (ok && pAuthzSvc && !tt_poke(pAuthzSvc, authz_svc)) ok = false;
+            if (ok && pAuthnLevel && !tt_poke(pAuthnLevel, authn_level)) ok = false;
+            if (ok && pImpLevel && !tt_poke(pImpLevel, imp_level)) ok = false;
+            if (ok && pAuthInfo && !tt_poke(pAuthInfo, (void *)nullptr)) ok = false;
+            if (ok && pCapabilities && !tt_poke(pCapabilities, caps)) ok = false;
+            if (ok && pServerPrincName && !tt_poke(pServerPrincName, buf)) ok = false;
+            if (!ok) {
+                if (buf) tt_CoTaskMemFree(buf);
+                return E_POINTER;
+            }
             return S_OK;
         }
         HRESULT WINAPI SetBlanket(tt::IUnknown *pProxy, DWORD dwAuthnSvc, DWORD dwAuthzSvc, WCHAR *pServerPrincName,
@@ -2041,8 +2055,8 @@ struct InprocProxyManager {
         }
         HRESULT WINAPI CopyProxy(tt::IUnknown *pProxy, tt::IUnknown **ppCopy) override
         {
-            if (!ppCopy) return E_POINTER;
-            *ppCopy = nullptr;
+            if (!ppCopy || !tt_mem_writable(ppCopy, sizeof(*ppCopy))) return E_POINTER;
+            if (!tt_poke(ppCopy, (tt::IUnknown *)nullptr)) return E_POINTER;
             if (!pProxy) return E_INVALIDARG;
             if (m->is_local(pProxy)) return E_NOINTERFACE;
             if (!m->is_proxy_iface(pProxy)) return E_INVALIDARG;
@@ -2191,6 +2205,9 @@ struct InprocProxyManager {
         if (local_iid == IID_IMarshal_ || local_iid == IID_IMarshal2_m) { *out = &marshal; addref(); return S_OK; }
         if (local_iid == IID_IClientSecurity_m) { *out = &clisec; addref(); return S_OK; }
         if (local_iid == IID_IMultiQI_m) { *out = &mqi; addref(); return S_OK; }
+        addref();
+        tt::CallRefs self_pin;
+        self_pin.hold(this, [](void *x) { static_cast<InprocProxyManager *>(x)->release(); });
         if (handler_inner && tt_probe_com_slots(handler_inner, { 0 }, false)) {
             void *hout = nullptr;
             HRESULT hhr = E_NOINTERFACE;

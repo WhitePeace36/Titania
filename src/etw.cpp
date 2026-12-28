@@ -2977,7 +2977,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
                 }
                 if (cancelled || any_events || !any_rt_active)
                     break;
-                pthread_cond_wait(&etw_trace_cv, &etw_lock);
+                tt_cond_wait_look(&etw_trace_cv, &etw_lock);
             }
         }
         if (cancelled) { rc = ERROR_CANCELLED; break; }

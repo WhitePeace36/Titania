@@ -6344,6 +6344,9 @@ HRESULT WINAPI ColorConvInAlloc::GetBuffer(IMediaSample_ **s, REFERENCE_TIME *a,
     HRESULT hr = inner_->GetBuffer(s, a, b, f);
     if (hr < 0) return hr;
     if (!state_) return hr;
+    AddRef();
+    tt::CallRefs self_pin;
+    self_pin.hold(this, [](void *x) { static_cast<ColorConvInAlloc *>(x)->Release(); });
     std::shared_ptr<IMemAllocator_> op_alloc;
     IMediaSample_ *old_pending = nullptr;
     AM_MEDIA_TYPE *old_mt = nullptr;
@@ -6354,14 +6357,20 @@ HRESULT WINAPI ColorConvInAlloc::GetBuffer(IMediaSample_ **s, REFERENCE_TIME *a,
         old_mt = state_->dyn_mt; state_->dyn_mt = nullptr;
         op_alloc = state_->out_alloc;
     }
+    IMemAllocator_ *op_raw = nullptr;
+    if (!hold_shared(self_pin, std::move(op_alloc), &op_raw)) {
+        if (old_mt) ds::mt_delete(old_mt);
+        if (old_pending) tt::com_release_safe(old_pending);
+        return hr;
+    }
     /* Release stale pending sample BEFORE GetBuffer so a 1-buffer downstream allocator cannot deadlock. */
+    if (old_mt) { ds::mt_delete(old_mt); old_mt = nullptr; }
     if (old_pending) tt::com_release_safe(old_pending);
-    if (old_mt) ds::mt_delete(old_mt);
     IMediaSample_ *out_s = nullptr;
     HRESULT ghr = E_FAIL;
-    if (tt_probe_com_slots(op_alloc.get(), { 7 })) {
+    if (tt_probe_com_slots(op_raw, { 7 })) {
         tt::AppCall app;
-        ghr = op_alloc->GetBuffer(&out_s, a, b, f | 4 /* AM_GBF_NOWAIT */);
+        ghr = op_raw->GetBuffer(&out_s, a, b, f | 4 /* AM_GBF_NOWAIT */);
     }
     if (ghr >= 0 && out_s) {
         tt::CallRefs orefs;
@@ -8400,20 +8409,20 @@ public:
         *ppEnum = nullptr;
         std::vector<GUID> in_types, out_types;
         if (cInputTypes > 0) {
-            if (cInputTypes > 4096u) return E_INVALIDARG;
             size_t cnt = 0, bytes = 0;
             if (!pInputTypes || !tt::checked_mul((size_t)cInputTypes, 2u, &cnt) ||
                 !tt::checked_mul(cnt, sizeof(GUID), &bytes) || !tt_mem_readable(pInputTypes, bytes))
                 return E_POINTER;
+            if (!tt::try_vec_grow(in_types, cnt)) return E_OUTOFMEMORY;
             in_types.resize(cnt);
             memcpy(in_types.data(), pInputTypes, bytes);
         }
         if (cOutputTypes > 0) {
-            if (cOutputTypes > 4096u) return E_INVALIDARG;
             size_t cnt = 0, bytes = 0;
             if (!pOutputTypes || !tt::checked_mul((size_t)cOutputTypes, 2u, &cnt) ||
                 !tt::checked_mul(cnt, sizeof(GUID), &bytes) || !tt_mem_readable(pOutputTypes, bytes))
                 return E_POINTER;
+            if (!tt::try_vec_grow(out_types, cnt)) return E_OUTOFMEMORY;
             out_types.resize(cnt);
             memcpy(out_types.data(), pOutputTypes, bytes);
         }
@@ -15554,8 +15563,10 @@ HRESULT WINAPI DmoWrapperInitTearOff::Init(const GUID &clsid, const GUID &catego
 
     /* Windows DMOWrapperFilter creates the DMO aggregated with its controlling IUnknown
      * and IID_IUnknown, falling back to non-aggregated creation if CLASS_E_NOAGGREGATION. */
+    owner_->AddRef();
     tt::CallRefs refs;
     auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
+    refs.hold(owner_, [](void *x) { static_cast<DmoWrapperFilter *>(x)->Release(); });
     tt::IUnknown *inner_unk = nullptr;
     IMediaObject_ *raw_mo = nullptr;
     IWMResizerProps_ *raw_rp = nullptr;
@@ -15593,9 +15604,6 @@ HRESULT WINAPI DmoWrapperInitTearOff::Init(const GUID &clsid, const GUID &catego
     if (raw_mo) { mo = make_com_shared(raw_mo, false); refs.give(raw_mo); }
     if (raw_rp) { rp = make_com_shared(raw_rp, false); refs.give(raw_rp); }
 
-    if (nin > 16) nin = 16;
-    if (nout > 16) nout = 16;
-
     bool already_init = false, oom = false;
     std::shared_ptr<IMediaObject_> dead_mo;
     std::shared_ptr<IWMResizerProps_> dead_rp;
@@ -15604,22 +15612,25 @@ HRESULT WINAPI DmoWrapperInitTearOff::Init(const GUID &clsid, const GUID &catego
         if (owner_->dmo_ || owner_->inner_unk_) {
             already_init = true;
         } else {
+            size_t total_pins = 0;
+            if (!tt::checked_add((size_t)nin, (size_t)nout, &total_pins) ||
+                (total_pins && !tt::try_vec_grow(owner_->pins_, owner_->pins_.size() + total_pins))) {
+                oom = true;
+            }
             owner_->inner_unk_ = inner_unk;
             owner_->dmo_ = std::move(mo);
             owner_->rp_ = std::move(rp);
             owner_->dmo_clsid_ = c;
             owner_->dmo_cat_ = cat;
             ds::BasePin *first_in = nullptr;
-            /* "in0".."in15", "out0".."out15" (L3: i % 10 made "in10" collide with "in0") */
             auto pin_name = [](WCHAR *nm, const char *pfx, DWORD i) {
-                size_t k = 0;
-                while (*pfx) nm[k++] = (WCHAR)*pfx++;
-                if (i >= 10) nm[k++] = (WCHAR)('0' + i / 10);
-                nm[k++] = (WCHAR)('0' + i % 10);
-                nm[k] = 0;
+                char buf[24];
+                int n = snprintf(buf, sizeof(buf), "%s%u", pfx, (unsigned)i);
+                for (int k = 0; k < n; ++k) nm[k] = (WCHAR)(unsigned char)buf[k];
+                nm[n] = 0;
             };
             for (DWORD i = 0; i < nin && !oom; ++i) {
-                WCHAR nm[16];
+                WCHAR nm[24];
                 pin_name(nm, "in", i);
                 auto *ip = new (std::nothrow) DmoInPin(owner_, nm, i);
                 if (!ip) { oom = true; break; }
@@ -15627,7 +15638,7 @@ HRESULT WINAPI DmoWrapperInitTearOff::Init(const GUID &clsid, const GUID &catego
                 owner_->pins_.push_back(ip);
             }
             for (DWORD i = 0; i < nout && !oom; ++i) {
-                WCHAR nm[16];
+                WCHAR nm[24];
                 pin_name(nm, "out", i);
                 auto *op = new (std::nothrow) DmoOutPin(owner_, nm, first_in, i);
                 if (!op) { oom = true; break; }
@@ -16656,14 +16667,18 @@ HRESULT WINAPI DvdControl2TearOff::SetState(tt::IUnknown *st, DWORD, tt::IUnknow
     HRESULT r = clear_cmd_opt(cmd);
     if (r < 0) return r;
     if (!st || !tt_probe_com_iface(st, 3, true)) return E_POINTER;
+    owner_->AddRef();
+    tt::CallRefs refs;
+    refs.hold(owner_, [](void *x) { static_cast<DVDNavigatorFilter *>(x)->Release(); });
     IDvdState_ds *ds = nullptr;
     HRESULT hr = E_NOINTERFACE;
     { tt::AppCall ac; hr = st->QueryInterface(StackGuid(IID_IDvdState_ds), (void **)&ds); }
     if (hr < 0 || !ds) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!tt_probe_com_iface(ds, 5, true)) { tt::com_release_safe(ds); return E_FAIL; }
+    refs.hold(ds, [](void *x) { tt::com_release_safe(static_cast<IDvdState_ds *>(x)); });
+    if (!tt_probe_com_iface(ds, 5, true)) return E_FAIL;
     ULONG lvl = 0;
     { tt::AppCall ac; hr = ds->GetParentalLevel(&lvl); }
-    tt::com_release_safe(ds);
+    refs.undo(ds);
     if (hr >= 0 && lvl >= 1 && lvl <= 8) {
         tt::ScopedLock l(owner_->lock_);
         owner_->parental_level_ = lvl;
@@ -21195,20 +21210,23 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
     typedef BOOL (WINAPI *sw_t)(HWND, int);
     auto fn_sw = (sw_t)tt_builtin_lookup("user32", "ShowWindow");
     if (verb == -3 /* OLEIVERB_HIDE */) {
-        pthread_mutex_lock(&owner_->lock_);
-        HWND h = owner_->hwnd_;
-        pthread_mutex_unlock(&owner_->lock_);
+        HWND h = nullptr;
+        { tt::ScopedLock l(owner_->lock_); h = owner_->hwnd_; }
         if (h && fn_sw) fn_sw(h, 0 /* SW_HIDE */);
         return S_OK;
     }
     if (verb == -5 /* OLEIVERB_INPLACEACTIVATE */ || verb == -1 /* OLEIVERB_SHOW */ || verb == 0) {
+        owner_->AddRef();
+        tt::CallRefs refs;
+        auto rel_unk = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
+        refs.hold(owner_, [](void *x) { static_cast<WindowsMediaPlayerImpl *>(x)->Release(); });
         std::shared_ptr<tt::IUnknown> site;
         HWND cur_hwnd = nullptr;
-        pthread_mutex_lock(&owner_->lock_);
-        site = owner_->client_site_;
-        cur_hwnd = owner_->hwnd_;
-        pthread_mutex_unlock(&owner_->lock_);
-        tt::CallRefs refs;
+        {
+            tt::ScopedLock l(owner_->lock_);
+            site = owner_->client_site_;
+            cur_hwnd = owner_->hwnd_;
+        }
         tt::IUnknown *site_raw = nullptr;
         if (!hold_shared(refs, std::move(site), &site_raw)) return E_OUTOFMEMORY;
         if (cur_hwnd) {
@@ -21229,8 +21247,10 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
                             HRESULT whr;
                             { tt::AppCall app; whr = ips->GetWindowContext(&frame, &doc, &prc, &crc, &fi); }
                             if (whr >= 0) {
-                                tt::com_release_safe(static_cast<tt::IUnknown *>(frame));
-                                tt::com_release_safe(static_cast<tt::IUnknown *>(doc));
+                                if (doc) refs.hold(doc, rel_unk);
+                                if (frame) refs.hold(frame, rel_unk);
+                                if (frame) refs.undo(frame);
+                                if (doc) refs.undo(doc);
                             }
                         }
                         refs.undo(ips);
@@ -21301,8 +21321,10 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
                     HRESULT whr;
                     { tt::AppCall app; whr = base_ips->GetWindowContext(&frame, &doc, &pos_rc, &clip_rc, &fi); }
                     if (whr >= 0) {
-                        tt::com_release_safe(static_cast<tt::IUnknown *>(frame));
-                        tt::com_release_safe(static_cast<tt::IUnknown *>(doc));
+                        if (doc) refs.hold(doc, rel_unk);
+                        if (frame) refs.hold(frame, rel_unk);
+                        if (frame) refs.undo(frame);
+                        if (doc) refs.undo(doc);
                     }
                 }
                 refs.undo(base_ips);
@@ -21318,15 +21340,16 @@ HRESULT WINAPI WmpOleObjectTearOff::DoVerb(LONG verb, void *, void *active_site,
         }
         HWND h = wmp_create_host_window(parent, pos_rc);
         HWND dup_h = nullptr, show_h = nullptr;
-        pthread_mutex_lock(&owner_->lock_);
-        if (owner_->hwnd_) {
-            dup_h = h;
-            show_h = owner_->hwnd_;
-        } else {
-            owner_->hwnd_ = h;
-            owner_->in_place_active_ = (h != nullptr);
+        {
+            tt::ScopedLock l(owner_->lock_);
+            if (owner_->hwnd_) {
+                dup_h = h;
+                show_h = owner_->hwnd_;
+            } else {
+                owner_->hwnd_ = h;
+                owner_->in_place_active_ = (h != nullptr);
+            }
         }
-        pthread_mutex_unlock(&owner_->lock_);
         if (dup_h) {
             typedef BOOL (WINAPI *dw_t)(HWND);
             auto fn_dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow");

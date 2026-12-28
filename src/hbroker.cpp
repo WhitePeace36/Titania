@@ -1353,7 +1353,14 @@ DWORD thread_call(pid_t pid, hb_msg &m, void *ctx, size_t len, bool once, hb_msg
         bool ok = send_msg(s, m, -1, ctx, len, once ? WAIT_STEP_MS : 5000) && recv_answer(s, pid, start, r, &fd);
         const int e = errno;
         if (fd >= 0) close(fd);
-        const bool cut = ok && !r->status && m.handle == TT_MT_GETCTX && (!wait_readable(s, pid, start) || recv(s, ctx, len, MSG_DONTWAIT) != (ssize_t)len);
+        bool cut = false;
+        if (ok && !r->status && m.handle == TT_MT_GETCTX) {
+            ssize_t got = -1;
+            if (wait_readable(s, pid, start)) {
+                do { got = recv(s, ctx, len, MSG_DONTWAIT); } while (got < 0 && errno == EINTR);
+            }
+            cut = (got != (ssize_t)len);
+        }
         if (ok && !cut) { idle_put(pid, start, s); return 0; }
         close(s);
         if (kept && (e == ECONNRESET || e == EPIPE)) continue;   /* it had closed this one: not carried out */

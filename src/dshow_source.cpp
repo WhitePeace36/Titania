@@ -1206,23 +1206,34 @@ public:
     /* a new position while streaming: flush, seek, new segment (state_lock_ held, lock_ not held) */
     void restart()
     {
-        std::vector<SplitOut *> act;
+        auto *peers = new (std::nothrow) std::vector<IPin_ *>();
+        if (!peers) return;
+        tt::CallRefs refs;
+        refs.hold(peers, [](void *p) { delete static_cast<std::vector<IPin_ *> *>(p); });
         uint32_t gen = 0;
         {
-            tt::ScopedLock l(lock_);
-            if (state_ == State_Stopped || !streaming_) return;
-            gen = stop_gen_;
-            act = active();
+            std::vector<SplitOut *> act;
+            {
+                tt::ScopedLock l(lock_);
+                if (state_ == State_Stopped || !streaming_) return;
+                gen = stop_gen_;
+                act = active();
+            }
+            for (auto *o : act) {
+                IPin_ *p = nullptr;
+                if (o->ConnectedTo(&p) >= 0 && p) {
+                    refs.hold(p);
+                    if (tt::try_vec_grow(*peers, peers->size() + 1)) peers->push_back(p);
+                }
+            }
         }
-        tt::CallRefs refs;
-        std::vector<IPin_ *> peers;
-        for (auto *o : act) {
-            IPin_ *p = nullptr;
-            if (o->ConnectedTo(&p) >= 0 && p) { refs.hold(p); peers.push_back(p); }
+        for (auto *p : *peers) {
+            if (tt_probe_com_slots(p, { 11 })) { tt::AppCall app; p->BeginFlush(); }
         }
-        for (auto *p : peers) { tt::AppCall app; p->BeginFlush(); }
         stop_streaming();
-        for (auto *p : peers) { tt::AppCall app; p->EndFlush(); }
+        for (auto *p : *peers) {
+            if (tt_probe_com_slots(p, { 12 })) { tt::AppCall app; p->EndFlush(); }
+        }
         bool resume = false;
         {
             tt::ScopedLock l(lock_);

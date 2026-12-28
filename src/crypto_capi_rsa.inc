@@ -100,6 +100,7 @@ std::vector<BYTE> private_blob(EVP_PKEY *k, DWORD algid)
                      std::make_pair(OSSL_PKEY_PARAM_RSA_COEFFICIENT1, hl), std::make_pair(OSSL_PKEY_PARAM_RSA_D, ml) }) {
         std::vector<BYTE> v = bn_le(k, x.first, x.second);
         b.insert(b.end(), v.begin(), v.end());
+        if (!v.empty()) OPENSSL_cleanse(v.data(), v.size());
     }
     return b;
 }
@@ -114,6 +115,8 @@ EVP_PKEY *from_private_blob(const BYTE *d, size_t n, DWORD *err)
     std::vector<BYTE> N = rev(d + 20, ml), P = rev(d + 20 + ml, hl), Q = rev(d + 20 + ml + hl, hl);
     BYTE E[4] = { (BYTE)(exp >> 24), (BYTE)(exp >> 16), (BYTE)(exp >> 8), (BYTE)exp };
     EVP_PKEY *k = rsa_from(E, 4, N.data(), (ULONG)ml, P.data(), (ULONG)hl, Q.data(), (ULONG)hl);
+    if (!P.empty()) OPENSSL_cleanse(P.data(), P.size());
+    if (!Q.empty()) OPENSSL_cleanse(Q.data(), Q.size());
     if (!k) *err = NTE_BAD_DATA_;
     return k;
 }

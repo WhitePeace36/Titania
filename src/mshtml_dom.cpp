@@ -1961,9 +1961,12 @@ public:
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
     {
-        if (!ids || !names || cNames == 0 || cNames > 64) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
-            !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
+        if (!ids || !names || cNames == 0) return E_INVALIDARG;
+        size_t nbytes = 0, ibytes = 0;
+        if (!tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &nbytes) ||
+            !tt::checked_mul((size_t)cNames, sizeof(DISPID), &ibytes) ||
+            !tt_mem_readable(names, nbytes) || !tt_mem_writable(ids, ibytes))
+            return E_POINTER;
         std::u16string nm;
         if (!names[0] || !tt_read_guest_wstr(names[0], nm, 256)) { ids[0] = -1; return kDispEUnknown; }
         if (eq_ci_u16(nm, u"nodeName"))  { ids[0] = 1000; return S_OK; }
@@ -5686,9 +5689,12 @@ static constexpr size_t kOnEventCount = sizeof(kOnEventNames) / sizeof(kOnEventN
 
 HRESULT WINAPI DomNode::GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids)
 {
-    if (!ids || !names || cNames == 0 || cNames > 64) return E_INVALIDARG;
-    if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
-        !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
+    if (!ids || !names || cNames == 0) return E_INVALIDARG;
+    size_t nbytes = 0, ibytes = 0;
+    if (!tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &nbytes) ||
+        !tt::checked_mul((size_t)cNames, sizeof(DISPID), &ibytes) ||
+        !tt_mem_readable(names, nbytes) || !tt_mem_writable(ids, ibytes))
+        return E_POINTER;
     std::u16string nm;
     if (!names[0] || !read_bstr_d(reinterpret_cast<BSTR>(names[0]), nm)) { ids[0] = -1; return kDispEUnknown; }
     struct Entry { const char16_t *n; DISPID id; };

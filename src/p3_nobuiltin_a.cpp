@@ -664,13 +664,14 @@ static WINAPI BOOL tt_WdsInitializeDataUInt64(void *pData, ULONGLONG ullVal)
 
 static WINAPI BOOL tt_WdsInitializeDataBinary(void *pData, const void *pvBuf, DWORD cbBuf)
 {
-    if (!pData || cbBuf > (16u << 20) || (cbBuf > 0 && (!pvBuf || !tt_mem_readable(pvBuf, cbBuf)))) {
+    if (!pData || (cbBuf > 0 && (!pvBuf || !tt_mem_readable(pvBuf, cbBuf)))) {
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
     }
     WdsDataStored s;
     s.type = WDS_DATA_BINARY;
     if (cbBuf > 0) {
+        if (!tt::try_vec_grow(s.bytes, cbBuf)) { tt_set_last_error(kErrNotEnoughMemory); return FALSE; }
         s.bytes.resize(cbBuf);
         memcpy(s.bytes.data(), pvBuf, cbBuf);
     }
@@ -702,7 +703,11 @@ static WINAPI BOOL tt_WdsInitializeDataStringW(void *pData, const WCHAR *pwsz)
     }
     WdsDataStored s;
     s.type = WDS_DATA_STRINGW;
-    size_t cb = (str.size() + 1) * sizeof(WCHAR);
+    size_t cb = 0;
+    if (!tt::checked_mul(str.size() + 1, sizeof(WCHAR), &cb) || !tt::try_vec_grow(s.bytes, cb)) {
+        tt_set_last_error(kErrNotEnoughMemory);
+        return FALSE;
+    }
     s.bytes.resize(cb);
     memcpy(s.bytes.data(), str.c_str(), cb);
     if (!wds_write_guest_data(s, pData)) { tt_set_last_error(kErrInvalidParameter); return FALSE; }
@@ -2432,7 +2437,8 @@ static DWORD reg_drv_create_w(RegDrvKind k, HANDLE hServer, const WCHAR *pwszNam
 {
     std::u16string name;
     if (!read_wstr(pwszName, 256, &name) || name.empty()) return kErrInvalidParameter;
-    if (cbCfg > (1u << 20) || (cbCfg > 0 && (!pCfg || !tt_mem_readable(pCfg, cbCfg)))) return kErrInvalidParameter;
+    if (cbCfg > 0 && (!pCfg || !tt_mem_readable(pCfg, cbCfg))) return kErrInvalidParameter;
+    if (cbCfg > 0 && !tt::try_alloc_probe(cbCfg)) return kErrNotEnoughMemory;
     std::vector<BYTE> blob(cbCfg);
     if (cbCfg > 0) memcpy(blob.data(), pCfg, cbCfg);
     auto key = to_lower_w(name);
@@ -2855,9 +2861,10 @@ static WINAPI DWORD tt_RegWinStationSetSecurityW(HANDLE hServer, const WCHAR *pw
                                                   const void *pSD, DWORD cbSD)
 {
     std::u16string name;
-    if (!read_wstr(pwszName, 256, &name) || name.empty() || cbSD == 0 || cbSD > (1u << 20) ||
+    if (!read_wstr(pwszName, 256, &name) || name.empty() || cbSD == 0 ||
         !pSD || !tt_mem_readable(pSD, cbSD))
         return kErrInvalidParameter;
+    if (!tt::try_alloc_probe(cbSD)) return kErrNotEnoughMemory;
     std::vector<BYTE> sd(cbSD);
     memcpy(sd.data(), pSD, cbSD);
     tt::ScopedLock lk(g_regapi_lock);
@@ -3798,8 +3805,9 @@ static WINAPI HRESULT tt_EdpSetCredServiceInfo(DWORD dwInfoType, const void *pvD
                                                 DWORD dwFlags, void *pReserved)
 {
     (void)dwFlags; (void)pReserved;
-    if (cbData > (1u << 20) || (cbData > 0 && (!pvData || !tt_mem_readable(pvData, cbData))))
+    if (cbData > 0 && (!pvData || !tt_mem_readable(pvData, cbData)))
         return E_INVALIDARG;
+    if (cbData > 0 && !tt::try_alloc_probe(cbData)) return E_OUTOFMEMORY;
     std::vector<BYTE> data(cbData);
     if (cbData > 0) memcpy(data.data(), pvData, cbData);
     tt::ScopedLock lk(g_fe_lock);
@@ -4165,8 +4173,9 @@ static WINAPI HRESULT tt_SetLicenseStore(const WCHAR *pwszPath, DWORD dwFlags)
 
 static WINAPI HRESULT tt_InitAppCerts(const void *pbCert, DWORD cbCert)
 {
-    if (!pbCert || cbCert == 0 || cbCert > (1u << 20) || !tt_mem_readable(pbCert, cbCert))
+    if (!pbCert || cbCert == 0 || !tt_mem_readable(pbCert, cbCert))
         return E_INVALIDARG;
+    if (!tt::try_alloc_probe(cbCert)) return E_OUTOFMEMORY;
     std::vector<BYTE> cert(cbCert);
     memcpy(cert.data(), pbCert, cbCert);
     tt::ScopedLock lk(g_drm_lock);
@@ -4339,7 +4348,7 @@ static WINAPI HRESULT tt_Bind(const char *pszKeyId, HANDLE *phBind)
 
 static HRESULT drm_cipher_common(HANDLE hBind, BYTE *pbData, DWORD cbData)
 {
-    if (!hBind || !pbData || cbData == 0 || cbData > (16u << 20) || !tt_mem_writable(pbData, cbData))
+    if (!hBind || !pbData || cbData == 0 || !tt_mem_writable(pbData, cbData))
         return E_INVALIDARG;
     tt::Ref o = tt::handle(hBind, TT_OBJ_CUSTOM);
     if (!o || o->u.custom.kind != kDrmBindKind || !o->u.custom.data) return kEHandle;
@@ -4348,6 +4357,7 @@ static HRESULT drm_cipher_common(HANDLE hBind, BYTE *pbData, DWORD cbData)
         tt::ScopedLock lk(g_drm_lock);
         seed = static_cast<DrmBindSession *>(o->u.custom.data)->key_seed;
     }
+    if (!tt::try_alloc_probe(cbData)) return E_OUTOFMEMORY;
     std::vector<BYTE> tmp(cbData);
     memcpy(tmp.data(), pbData, cbData);
     drm_xor_stream(tmp.data(), tmp.data(), cbData, seed);
@@ -4451,13 +4461,14 @@ static DRM_THISCALL HRESULT drm_crypto_encrypt_fast(void *self, const char *pszK
                                                     BYTE *pbIn, BYTE *pbOut)
 {
     std::string kid;
-    if (!self || !read_cstr(pszKeyId, 256, &kid) || kid.empty() || cbData == 0 || cbData > (16u << 20) ||
+    if (!self || !read_cstr(pszKeyId, 256, &kid) || kid.empty() || cbData == 0 ||
         !pbIn || !tt_mem_readable(pbIn, cbData) || !pbOut || !tt_mem_writable(pbOut, cbData))
         return E_INVALIDARG;
     {
         tt::ScopedLock lk(g_drm_lock);
         if (!g_drm_cryptos.count(self)) return kEHandle;
     }
+    if (!tt::try_alloc_probe(cbData)) return E_OUTOFMEMORY;
     std::vector<BYTE> buf(cbData);
     memcpy(buf.data(), pbIn, cbData);
     drm_xor_stream(buf.data(), buf.data(), cbData, drm_fnv1a(kid.data(), kid.size()));
