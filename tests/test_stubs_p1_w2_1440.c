@@ -28,6 +28,7 @@
 #include <d2d1.h>
 #include <d2d1_1.h>
 #include <math.h>
+#include "dxbc_test_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -152,6 +153,7 @@ static size_t make_dxbc_raw(unsigned char *out, DWORD nchunks, const DWORD *tags
         off += 8 + sizes[i];
     }
     wr32_le(out + 24, off);
+    dxbc_test_stamp_md5(out, off);
     return off;
 }
 
@@ -189,11 +191,29 @@ static void test_d3dcompiler_link(void)
     CHECK(hr == S_OK && vs_blob != NULL, "D3DCompile vs_5_0 hr=%#lx", (unsigned long)hr);
     REL(err);
     if (vs_blob) {
+        /* Win11 26100 (p8s3 d3d_link flg=0): Link rejects standalone non-library vs_5_0 shader with E_FAIL */
+        {
+            IMod_ *raw_mod = NULL;
+            IModInst_ *raw_inst = NULL;
+            ILinker_ *raw_lnk = NULL;
+            IBlob_ *raw_out = NULL, *raw_err = NULL;
+            if (pLoadMod(vs_blob->lpVtbl->GetBufferPointer(vs_blob), vs_blob->lpVtbl->GetBufferSize(vs_blob), &raw_mod) == S_OK &&
+                raw_mod && raw_mod->lpVtbl->CreateInstance(raw_mod, "", &raw_inst) == S_OK && raw_inst &&
+                pCreateLinker(&raw_lnk) == S_OK && raw_lnk) {
+                CHECK(raw_lnk->lpVtbl->Link(raw_lnk, raw_inst, "main", "vs_5_0", 0, &raw_out, &raw_err) == E_FAIL && !raw_out,
+                      "Link standalone vs_5_0 -> E_FAIL");
+            }
+            REL(raw_out); REL(raw_err); REL(raw_lnk); REL(raw_inst); REL(raw_mod);
+        }
+        size_t lib_len = 0;
+        unsigned char *lib_buf = dxbc_test_wrap_lib(vs_blob->lpVtbl->GetBufferPointer(vs_blob),
+                                                    vs_blob->lpVtbl->GetBufferSize(vs_blob), "main", &lib_len);
         IMod_ *mod = NULL;
         IModInst_ *inst = NULL;
         ILinker_ *lnk = NULL;
-        hr = pLoadMod(vs_blob->lpVtbl->GetBufferPointer(vs_blob), vs_blob->lpVtbl->GetBufferSize(vs_blob), &mod);
-        CHECK(hr == S_OK && mod != NULL, "D3DLoadModule VS hr=%#lx", (unsigned long)hr);
+        hr = lib_buf ? pLoadMod(lib_buf, lib_len, &mod) : E_OUTOFMEMORY;
+        free(lib_buf);
+        CHECK(hr == S_OK && mod != NULL, "D3DLoadModule VS lib hr=%#lx", (unsigned long)hr);
         if (mod) {
             hr = mod->lpVtbl->CreateInstance(mod, "", &inst);
             CHECK(hr == S_OK && inst != NULL, "CreateInstance VS hr=%#lx", (unsigned long)hr);
@@ -271,8 +291,11 @@ static void test_d3dcompiler_link(void)
         REL(ve);
         CHECK(hr == S_OK && vb != NULL, "Compile vs_cb hr=%#lx", (unsigned long)hr);
         if (vb) {
+            size_t lib_len = 0;
+            unsigned char *lib_buf = dxbc_test_wrap_lib(vb->lpVtbl->GetBufferPointer(vb),
+                                                        vb->lpVtbl->GetBufferSize(vb), "main", &lib_len);
             IMod_ *mod = NULL; IModInst_ *inst = NULL; ILinker_ *lnk = NULL;
-            if (pLoadMod(vb->lpVtbl->GetBufferPointer(vb), vb->lpVtbl->GetBufferSize(vb), &mod) == S_OK && mod &&
+            if (lib_buf && pLoadMod(lib_buf, lib_len, &mod) == S_OK && mod &&
                 mod->lpVtbl->CreateInstance(mod, "", &inst) == S_OK && inst &&
                 pCreateLinker(&lnk) == S_OK && lnk) {
                 CHECK(inst->lpVtbl->BindConstantBuffer(inst, 0, 2, 0) == S_OK, "BindConstantBuffer(0,2,0)");
@@ -292,6 +315,7 @@ static void test_d3dcompiler_link(void)
                 REL(linked); REL(lerr);
             }
             REL(lnk); REL(inst); REL(mod); REL(vb);
+            free(lib_buf);
         }
     }
 

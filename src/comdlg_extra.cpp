@@ -1128,20 +1128,11 @@ static WINAPI LONG tt_DllGetClassObject(const void *rclsid, const void *riid, vo
     return (LONG)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
 }
 
-static WINAPI BOOL tt_Ssync_ANSI_UNICODE_Struct_For_WOW(HWND hDlg, BOOL fAnsiToUnicode, UINT dwStructType)
+static WINAPI void tt_Ssync_ANSI_UNICODE_Struct_For_WOW(HWND hDlg, BOOL fAnsiToUnicode, UINT dwStructType)
 {
+    (void)hDlg;
     (void)fAnsiToUnicode;
-    UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
-    if (!hDlg || (IsWindow_ && !IsWindow_(hDlg))) {
-        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return FALSE;
-    }
-    /* Win32 common dialog struct types: 0=OFN, 1=CC, 2=CF, 3=FR, 4=PD, 5=PSD. */
-    if (dwStructType > 5u) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    return TRUE;
+    (void)dwStructType;
 }
 
 static WINAPI INT_PTR tt_FormatCharDlgProc(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam)

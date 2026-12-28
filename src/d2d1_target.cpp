@@ -20,8 +20,6 @@ TT_GUID(CLSID_D2D1Opacity_, 0x811d79a4, 0xde28, 0x4454, 0x80, 0x94, 0xc6, 0x46, 
 TT_GUID(IID_ID2D1LookupTable3D_, 0x53dd9855, 0xa3b0, 0x4d5b, 0x82, 0xe1, 0x26, 0xe2, 0x5c, 0x5e, 0x57, 0x97);
 TT_GUID(IID_IDWriteFontFace4_, 0x27f2a904, 0x4eb8, 0x441d, 0x96, 0x78, 0x05, 0x63, 0xf5, 0x3e, 0x3e, 0x2f);
 
-extern HRESULT effect_create_dpi(Device *d, const GUID &clsid, tt::IUnknown **out, std::shared_ptr<VertexBufferCache> vb_cache, float dpix, float dpiy);
-
 /* ---- ID2D1LookupTable3D ---- */
 struct ID2D1LookupTable3D_ : ID2D1Resource {};
 static pthread_mutex_t g_lut3d_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -100,9 +98,10 @@ bool lut3d_sample_pinned(const tt::IUnknown *u, float r, float g, float b, float
     auto *lut = static_cast<const LookupTable3D *>(u);
     UINT32 ex = lut->ext[0], ey = lut->ext[1], ez = lut->ext[2];
     if (ex < 2 || ey < 2 || ez < 2) return false;
-    float fx = std::clamp(r, 0.f, 1.f) * (float)(ex - 1);
+    /* Direct2D CreateLookupTable3D maps extents[0]=B (innermost), [1]=G, [2]=R (outermost). */
+    float fx = std::clamp(b, 0.f, 1.f) * (float)(ex - 1);
     float fy = std::clamp(g, 0.f, 1.f) * (float)(ey - 1);
-    float fz = std::clamp(b, 0.f, 1.f) * (float)(ez - 1);
+    float fz = std::clamp(r, 0.f, 1.f) * (float)(ez - 1);
     UINT32 x0 = std::min((UINT32)fx, ex - 1), x1 = std::min(x0 + 1, ex - 1);
     UINT32 y0 = std::min((UINT32)fy, ey - 1), y1 = std::min(y0 + 1, ey - 1);
     UINT32 z0 = std::min((UINT32)fz, ez - 1), z1 = std::min(z0 + 1, ez - 1);
@@ -2677,9 +2676,7 @@ template <class I> struct DCFront : RTFront<I> {
     }
     HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **out) override
     {
-        float dx, dy;
-        { RTL; dx = r->dpix; dy = r->dpiy; }
-        return effect_create_dpi(r->dev, clsid, out, r->vb_cache, dx, dy);
+        return effect_create(r->dev, clsid, out, r->vb_cache);
     }
     HRESULT WINAPI CreateGradientStopCollection1(const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 pre, UINT32 post, UINT32 precision, UINT32 extend, UINT32 interp, ID2D1GradientStopCollection1 **out) override
     {

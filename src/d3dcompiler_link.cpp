@@ -3491,23 +3491,23 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
             if (messages) { const char *e = "error: empty module\n"; new_blob(e, strlen(e) + 1, messages); }
             return E_FAIL;
         }
-
-        /* Select the DXBC container to link: either the module's shader or the matching LIBF function */
-        const unsigned char *src_bytes = (const unsigned char *)mi->mod->dxbc.data();
-        size_t src_len = mi->mod->dxbc.size();
-        if (mi->mod->is_library) {
-            const parsed_func *found = nullptr;
-            for (const auto &fn : mi->mod->lib_funcs) {
-                if (fn.name == entry_name) { found = &fn; break; }
-            }
-            if (!found || found->dxbc_bytes.size() == 0) {
-                std::string err = std::string("error: entry point '") + entry_name + "' not found in library module\n";
-                if (messages) new_blob(err.c_str(), err.size() + 1, messages);
-                return E_FAIL;
-            }
-            src_bytes = (const unsigned char *)found->dxbc_bytes.data();
-            src_len = found->dxbc_bytes.size();
+        if (!mi->mod->is_library) {
+            if (messages) { const char *e = "error: entry module must be a shader library\n"; new_blob(e, strlen(e) + 1, messages); }
+            return E_FAIL;
         }
+
+        /* Select the matching LIBF function from the library module */
+        const parsed_func *found = nullptr;
+        for (const auto &fn : mi->mod->lib_funcs) {
+            if (fn.name == entry_name) { found = &fn; break; }
+        }
+        if (!found || found->dxbc_bytes.size() == 0) {
+            std::string err = std::string("error: entry point '") + entry_name + "' not found in library module\n";
+            if (messages) new_blob(err.c_str(), err.size() + 1, messages);
+            return E_FAIL;
+        }
+        const unsigned char *src_bytes = (const unsigned char *)found->dxbc_bytes.data();
+        size_t src_len = found->dxbc_bytes.size();
 
         std::vector<dxbc_chunk> cs;
         if (!parse_dxbc(src_bytes, src_len, cs)) {
@@ -4179,6 +4179,8 @@ static WINAPI HRESULT tt_D3DLoadModule(const void *data, SIZE_T size, ID3D11Modu
     std::vector<dxbc_chunk> cs;
     HRESULT shr = snapshot_dxbc(data, size, md->dxbc, &cs, E_FAIL);
     if (shr < 0) return shr;
+    if (rd32(md->dxbc.data() + 20) != 1u || !verify_dxbc_checksum(md->dxbc.data(), md->dxbc.size()))
+        return E_FAIL;
 
     bool has_code = false;
     for (const auto &c : cs) {

@@ -22,7 +22,6 @@
 
 namespace d2d {
 extern bool lut3d_check_and_addref(tt::IUnknown *u, Factory *f, tt::IUnknown **out);
-HRESULT effect_create_dpi(Device *d, const GUID &clsid, tt::IUnknown **out, std::shared_ptr<VertexBufferCache> vb_cache, float dpix, float dpiy);
 class CustomEffect;
 static CustomEffect *custom_effect_pin(tt::IUnknown *o);
 static Factory *custom_effect_factory(CustomEffect *ce);
@@ -81,8 +80,8 @@ static const Prop blend_props[] = { { "Mode", T_ENUM, { 0 }, 0, 0,
 static const Prop border_props[] = { { "EdgeModeX", T_ENUM, { 0 }, 0, 0, "Clamp|Wrap|Mirror", 0 }, { "EdgeModeY", T_ENUM, { 0 }, 0, 0, "Clamp|Wrap|Mirror", 0 } };
 static const Prop brightness_props[] = { { "WhitePoint", T_VECTOR2, { 1, 1 }, 0, 1, nullptr, 0 }, { "BlackPoint", T_VECTOR2, { 0, 0 }, 0, 1, nullptr, 0 } };
 #define INTENT(n) { n, T_ENUM, { 0 }, 0, 0, "Perceptual|RelativeColorimetric|Saturation|AbsoluteColorimetric", 0 }
-static const Prop management_props[] = { OF_TYPE("SourceColorContext", T_IUNKNOWN, 0), INTENT("SourceRenderingIntent"),
-    OF_TYPE("DestinationColorContext", T_IUNKNOWN, 0), INTENT("DestinationRenderingIntent"), ALPHA_MODE, { "Quality", T_ENUM, { 1 }, 0, 0, "Proof|Normal|Best", 0 } };
+static const Prop management_props[] = { OF_TYPE("SourceColorContext", T_COLOR_CONTEXT, 0), INTENT("SourceRenderingIntent"),
+    OF_TYPE("DestinationColorContext", T_COLOR_CONTEXT, 0), INTENT("DestinationRenderingIntent"), ALPHA_MODE, { "Quality", T_ENUM, { 1 }, 0, 0, "Proof|Normal|Best", 0 } };
 static const Prop matrix_props[] = { OF_TYPE("ColorMatrix", T_MATRIX_5X4, 0), ALPHA_MODE, CLAMP_OUTPUT };
 static const Prop composite_props[] = { { "Mode", T_ENUM, { 0 }, 0, 0, "SourceOver|DestinationOver|SourceIn|DestinationIn|SourceOut|DestinationOut|"
     "SourceAtop|DestinationAtop|Xor|Plus|SourceCopy|BoundedSourceCopy|MaskInvert", 0 } };
@@ -268,10 +267,11 @@ static UINT32 size_of(UINT32 type)
     case T_MATRIX_4X4: return 64;
     case T_MATRIX_5X4: return 80;
     case T_BLOB: return 0;
-    case T_IUNKNOWN: return sizeof(void *);
+    case T_IUNKNOWN: case T_COLOR_CONTEXT: return sizeof(void *);
     default: return 4;   /* numbers; an ARRAY's value is its length */
     }
 }
+static bool is_iface_prop(UINT32 type) { return type == T_IUNKNOWN || type == T_COLOR_CONTEXT; }
 static bool is_number(UINT32 type) { return type == T_UINT32 || type == T_BOOL || type == T_ENUM; }
 static Entry entry(UINT32 index, const char *name, UINT32 type, UINT32 value = 0)
 {
@@ -304,7 +304,7 @@ static void set_value(Entry &e, const Prop &p, int which)
         float v = which == 1 ? p.lo : which == 2 ? p.hi : p.def[i];
         if (is_number(p.type)) { if (!i) e.u[0] = (UINT32)v; }
         else if (p.type == T_INT32) { if (!i) { int32_t iv = (int32_t)v; memcpy(e.b, &iv, 4); } }
-        else if (p.type != T_IUNKNOWN) e.f[i] = v;
+        else if (!is_iface_prop(p.type)) e.f[i] = v;
     }
     if (p.type == T_MATRIX_3X2 || p.type == T_MATRIX_4X4 || p.type == T_MATRIX_5X4) {
         int cols = p.type == T_MATRIX_3X2 ? 2 : 4;
@@ -474,7 +474,7 @@ template <class I> HRESULT PropsT<I>::GetValue(UINT32 i, UINT32 type, BYTE *v, U
     }
     if ((type != T_UNKNOWN && type != e->type) || n != e->size) { memset(v, 0, n); return E_INVALIDARG; }
     memcpy(v, e->b, n);
-    if (e->type == T_IUNKNOWN && e->color) {
+    if (is_iface_prop(e->type) && e->color) {
         if (e->name == "WicBitmapSource") {
             std::shared_ptr<WicSrcHold> hold;
             {
@@ -567,7 +567,7 @@ Effect::Effect(const Effect &o) : PropsT<ID2D1Effect>(o), dev(o.dev), desc(o.des
         if (!entries.empty()) entries[0].color = nullptr;
     }
     for (Entry &e : entries)
-        if (e.type == T_IUNKNOWN && e.color && e.name != "WicBitmapSource")
+        if (is_iface_prop(e.type) && e.color && e.name != "WicBitmapSource")
             reinterpret_cast<tt::IUnknown *>(e.color)->AddRef();
     dev->AddRef();
 }
@@ -596,7 +596,7 @@ Effect::~Effect()
     if (bslot.bmp) bslot.bmp->Release();
     bslot.wic.reset();
     for (Entry &e : entries)
-        if (e.type == T_IUNKNOWN && e.color && e.name != "WicBitmapSource")
+        if (is_iface_prop(e.type) && e.color && e.name != "WicBitmapSource")
             reinterpret_cast<tt::IUnknown *>(e.color)->Release();
     for (ID2D1Image *i : inputs) if (i) i->Release();
     dev->Release();
@@ -634,7 +634,7 @@ static bool value_ok(const Entry &e, const BYTE *v)
 {
     if (e.index == P_PRECISION) { UINT32 u; memcpy(&u, v, 4); return u <= 5; }   /* D2D1_BUFFER_PRECISION */
     const Prop *p = e.prop;
-    if (!p || p->type == T_BOOL || p->type == T_IUNKNOWN || p->type == T_BLOB) return true;
+    if (!p || p->type == T_BOOL || is_iface_prop(p->type) || p->type == T_BLOB) return true;
     if (p->type == T_INT32) {
         int32_t iv;
         memcpy(&iv, v, 4);
@@ -734,7 +734,7 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
             return S_OK;
         }
         if (n != e->size || !value_ok(*e, reinterpret_cast<const BYTE *>(vcopy.data()))) return E_INVALIDARG;
-        if (e->type == T_IUNKNOWN) {
+        if (is_iface_prop(e->type)) {
             memcpy(&unk_in, vcopy.data(), sizeof unk_in);
         } else {
             memcpy(e->b, vcopy.data(), n);
@@ -2020,9 +2020,7 @@ public:
     }
     HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **effect) override
     {
-        float x, y;
-        { FLock l(dev_->factory); x = dpix_; y = dpiy_; }
-        return effect_create_dpi(dev_, clsid, effect, vb_cache_, x, y);
+        return effect_create(dev_, clsid, effect, vb_cache_);
     }
     HRESULT WINAPI GetMaximumSupportedFeatureLevel(const UINT32 *levels, UINT32 count, UINT32 *max_level) override
     {
@@ -2388,7 +2386,7 @@ public:
     {
         unpublish();
         for (Entry &e : entries) {
-            if (e.type == T_IUNKNOWN) {
+            if (is_iface_prop(e.type)) {
                 tt::IUnknown *u = nullptr;
                 memcpy(&u, e.b, sizeof u);
                 if (u) { tt::AppCall ac; u->Release(); }
@@ -2486,7 +2484,7 @@ public:
                 need_str = true;
             } else {
                 if (n != e->size) return E_INVALIDARG;
-                if (e->type == T_IUNKNOWN) {
+                if (is_iface_prop(e->type)) {
                     memcpy(&nu_pre, vcopy.data(), sizeof nu_pre);
                     need_unk = true;
                 } else {
@@ -2542,7 +2540,7 @@ public:
         {
             FLock l(dev->factory);
             Entry *e = find(i);
-            if (!e || e->ro || e->type != T_IUNKNOWN || n != e->size) {
+            if (!e || e->ro || !is_iface_prop(e->type) || n != e->size) {
                 old_unk = nu_pre;
             } else {
                 memcpy(&old_unk, e->b, sizeof old_unk);
@@ -2854,10 +2852,6 @@ HRESULT WINAPI Factory::UnregisterEffect(const GUID &clsid)
 
 HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::shared_ptr<VertexBufferCache> vb_cache)
 {
-    return effect_create_dpi(d, clsid, out, std::move(vb_cache), 96.0f, 96.0f);
-}
-HRESULT effect_create_dpi(Device *d, const GUID &clsid, tt::IUnknown **out, std::shared_ptr<VertexBufferCache> vb_cache, float dpix, float dpiy)
-{
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     const GUID *pclsid = tt_refiid_ptr(clsid);
@@ -2893,7 +2887,7 @@ HRESULT effect_create_dpi(Device *d, const GUID &clsid, tt::IUnknown **out, std:
     if (!probe_qi_iface(impl, 6)) return E_INVALIDARG;
     GuestPin impl_pin(impl);
     unk_pin.reset();
-    auto *ectx = new (std::nothrow) EffectContextImpl(d, std::move(vb_cache), dpix, dpiy);
+    auto *ectx = new (std::nothrow) EffectContextImpl(d, std::move(vb_cache), 96.0f, 96.0f);
     auto *graph = new (std::nothrow) TransformGraphImpl(d, (UINT32)cd->input_names_vec.size());
     if (!ectx || !graph) {
         if (ectx) ectx->Release();
@@ -3097,8 +3091,15 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
     EffectCycleGuard cg(tl_ce_bounds, ce_bounds_cut, ce);
     if (!cg.ok) return D2DERR_CYCLIC_GRAPH;
     UINT32 pending = 0;
+    float live_dx = h.pixels ? 96.0f : h.dpix;
+    float live_dy = h.pixels ? 96.0f : h.dpiy;
     {
         FLock l(ce->dev->factory);
+        if (ce->ectx && (ce->ectx->dpix_ != live_dx || ce->ectx->dpiy_ != live_dy)) {
+            ce->ectx->dpix_ = live_dx;
+            ce->ectx->dpiy_ = live_dy;
+            ce->pending_change |= 2u /* D2D1_CHANGE_TYPE_CONTEXT */;
+        }
         pending = ce->pending_change;
         ce->pending_change = 0;
     }
@@ -3203,8 +3204,15 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
     EffectCycleGuard cg(tl_ce_draw, ce_draw_cut, ce);
     if (!cg.ok) return D2DERR_CYCLIC_GRAPH;
     UINT32 pending = 0;
+    float live_dx = h.pixels ? 96.0f : h.dpix;
+    float live_dy = h.pixels ? 96.0f : h.dpiy;
     {
         FLock l(ce->dev->factory);
+        if (ce->ectx && (ce->ectx->dpix_ != live_dx || ce->ectx->dpiy_ != live_dy)) {
+            ce->ectx->dpix_ = live_dx;
+            ce->ectx->dpiy_ = live_dy;
+            ce->pending_change |= 2u /* D2D1_CHANGE_TYPE_CONTEXT */;
+        }
         pending = ce->pending_change;
         ce->pending_change = 0;
         ce->dirty.clear();

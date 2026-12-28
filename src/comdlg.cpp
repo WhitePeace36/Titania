@@ -848,7 +848,7 @@ struct OFN {   /* OPENFILENAMEW / OPENFILENAMEA, natural alignment */
 };
 constexpr DWORD OFN_SIZE_400 = offsetof(OFN, pvReserved);
 enum : DWORD { OFN_NOCHANGEDIR = 0x8, OFN_ALLOWMULTISELECT = 0x200, OFN_ENABLEHOOK = 0x20, OFN_OVERWRITEPROMPT = 0x2, OFN_ENABLETEMPLATE = 0x40, OFN_ENABLETEMPLATEHANDLE = 0x80, OFN_EXPLORER = 0x80000, OFN_ENABLESIZING = 0x800000 };
-enum : DWORD { CDERR_DIALOGFAILURE = 0xFFFF, CDERR_STRUCTSIZE = 1, CDERR_INITIALIZATION = 2, FNERR_BUFFERTOOSMALL = 0x3003, FNERR_INVALIDFILENAME = 0x3002 };
+enum : DWORD { CDERR_DIALOGFAILURE = 0xFFFF, CDERR_STRUCTSIZE = 1, CDERR_INITIALIZATION = 2, CDERR_NOHINSTANCE = 4, CDERR_FINDRESFAILURE = 6, CDERR_NOHOOK = 0xB, FNERR_BUFFERTOOSMALL = 0x3003, FNERR_INVALIDFILENAME = 0x3002 };
 __thread DWORD dlg_error;
 
 struct OfnHeadlessState {
@@ -1424,14 +1424,19 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
     if (!tt_mem_writable(o, struct_sz)) { dlg_error = CDERR_INITIALIZATION; return FALSE; }
     OFN snap = {};
     memcpy(&snap, o, struct_sz);
+    bool use_legacy_dlg = !(snap.Flags & OFN_EXPLORER) || (snap.Flags & (OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE));
+    if ((snap.Flags & OFN_ENABLEHOOK) && !snap.lpfnHook && use_legacy_dlg) {
+        dlg_error = CDERR_NOHOOK;
+        return FALSE;
+    }
     bool has_hook = (snap.Flags & OFN_ENABLEHOOK) && snap.lpfnHook;
     bool has_tmpl = false;
     if (snap.Flags & OFN_ENABLETEMPLATEHANDLE) {
-        if (!snap.hInstance) { dlg_error = 0x0004 /* CDERR_NOHINSTANCE */; return FALSE; }
+        if (!snap.hInstance) { dlg_error = CDERR_NOHINSTANCE; return FALSE; }
         has_tmpl = true;
     } else if (snap.Flags & OFN_ENABLETEMPLATE) {
-        if (!snap.hInstance) { dlg_error = 0x0004 /* CDERR_NOHINSTANCE */; return FALSE; }
-        if (!snap.lpTemplateName) { dlg_error = 0x0003 /* CDERR_NOTEMPLATE */; return FALSE; }
+        if (!snap.hInstance) { dlg_error = CDERR_NOHINSTANCE; return FALSE; }
+        if (!snap.lpTemplateName) { dlg_error = CDERR_FINDRESFAILURE; return FALSE; }
         has_tmpl = true;
     }
     if ((!snap.lpstrFile || !snap.nMaxFile) && !has_hook && !has_tmpl) { dlg_error = CDERR_INITIALIZATION; return FALSE; }

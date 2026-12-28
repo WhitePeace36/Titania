@@ -3229,8 +3229,10 @@ void Visual::destroy()
         k.swap(kids);
         for (Visual *x : k) x->parent = NULL;
         if (transform_parent) {
-            auto &tk = transform_parent->transform_kids;
-            tk.erase(std::remove(tk.begin(), tk.end(), this), tk.end());
+            if (transform_parent != this) {
+                auto &tk = transform_parent->transform_kids;
+                tk.erase(std::remove(tk.begin(), tk.end(), this), tk.end());
+            }
             transform_parent = NULL;
         }
         for (Visual *x : transform_kids) x->transform_parent = NULL;
@@ -3295,14 +3297,6 @@ HRESULT WINAPI Visual::SetContent(tt::IUnknown *c)
     return S_OK;
 }
 bool is_ancestor(Visual *a, Visual *v) { for (int d = 0; v && d < 4096; d++, v = v->parent) if (v == a) return true; return false; }
-bool is_xform_ancestor(Visual *a, Visual *v)
-{
-    for (int d = 0; v && d < 4096; d++) {
-        if (v == a) return true;
-        v = v->transform_parent ? v->transform_parent : v->parent;
-    }
-    return false;
-}
 HRESULT WINAPI Visual::SetTransformParent(IDCompVisual *v)
 {
     Visual *tp = v ? as_visual_ref(v) : NULL;
@@ -3310,23 +3304,20 @@ HRESULT WINAPI Visual::SetTransformParent(IDCompVisual *v)
         if (tp) tp->Release();
         return E_INVALIDARG;
     }
-    bool ok = true;
     {
         Lock l;
-        if (tp && (tp == this || is_xform_ancestor(this, tp))) {
-            ok = false;
-        } else if (tp != transform_parent) {
-            if (transform_parent) {
+        if (tp != transform_parent) {
+            if (transform_parent && transform_parent != this) {
                 auto &tk = transform_parent->transform_kids;
                 tk.erase(std::remove(tk.begin(), tk.end(), this), tk.end());
             }
             transform_parent = tp;
-            if (tp) tp->transform_kids.push_back(this);
+            if (tp && tp != this) tp->transform_kids.push_back(this);
             touch();
         }
     }
     if (tp) tp->Release();
-    return ok ? S_OK : E_INVALIDARG;
+    return S_OK;
 }
 HRESULT WINAPI Visual::AddVisual(IDCompVisual *v, BOOL above, IDCompVisual *refv)
 {
@@ -3339,7 +3330,7 @@ HRESULT WINAPI Visual::AddVisual(IDCompVisual *v, BOOL above, IDCompVisual *refv
     bool ok = false;
     {
         Lock l; touch();
-        if ((!rv || rv->parent == this) && !nv->parent && !nv->target && !is_ancestor(nv, this) && !is_xform_ancestor(nv, this)) {   /* not already in a tree, nor a loop */
+        if ((!rv || rv->parent == this) && !nv->parent && !nv->target && !is_ancestor(nv, this)) {   /* not already in a tree, nor a loop */
             size_t at;
             /* with no reference: FALSE puts it on top of its siblings, TRUE at the bottom (as documented) */
             if (!rv) at = above ? 0 : kids.size();
@@ -3485,7 +3476,8 @@ void resolve_transform_parents(Scene &s, const std::vector<Visual *> &vis_order)
 {
     for (size_t i = 0; i < vis_order.size(); i++) {
         Visual *tp = vis_order[i]->transform_parent;
-        if (!tp) continue;
+        /* Per DComp spec, a non-ancestor TransformParent falls back to the immediate parent. */
+        if (!tp || tp == vis_order[i] || !is_ancestor(tp, vis_order[i])) continue;
         for (size_t j = 0; j < vis_order.size(); j++) {
             if (vis_order[j] == tp) { s.nodes[i].transform_parent = (int)j; break; }
         }

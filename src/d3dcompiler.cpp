@@ -484,7 +484,7 @@ struct md5 {
         s[0] += a; s[1] += b; s[2] += c; s[3] += d;
     }
 };
-void dxbc_checksum(unsigned char *d, size_t n)
+void dxbc_checksum_compute(const unsigned char *d, size_t n, unsigned char out[16])
 {
     md5 m;
     const unsigned char *p = d + 20;
@@ -505,8 +505,9 @@ void dxbc_checksum(unsigned char *d, size_t n)
     }
     wr32(b + 60, (bits >> 2) | 1);
     m.block(b);
-    for (int i = 0; i < 4; i++) wr32(d + 4 + 4 * i, m.s[i]);
+    for (int i = 0; i < 4; i++) wr32(out + 4 * i, m.s[i]);
 }
+void dxbc_checksum(unsigned char *d, size_t n) { dxbc_checksum_compute(d, n, d + 4); }
 /* Shared SM4/SM5 SHDR/SHEX bytecode helpers used by fix_dxbc_uint_neg and fix_dxbc_sig_masks */
 struct Sm4Op {
     uint32_t off = 0, len = 0, tok = 0;
@@ -1444,6 +1445,13 @@ bool parse_dxbc(const void *src, SIZE_T n, std::vector<dxbc_chunk> &out)
         out.push_back({ rd32(d + off), d + off + 8, sz });
     }
     return true;
+}
+bool verify_dxbc_checksum(const unsigned char *d, size_t n)
+{
+    if (!d || n < 32) return false;
+    unsigned char got[16];
+    dxbc_checksum_compute(d, n, got);
+    return memcmp(d + 4, got, 16) == 0;
 }
 HRESULT snapshot_dxbc(const void *src, SIZE_T n, DxbcBuf &out, std::vector<dxbc_chunk> *cs_out, HRESULT fail_hr)
 {

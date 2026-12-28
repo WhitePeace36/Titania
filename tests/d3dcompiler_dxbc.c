@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <d3dcompiler.h>
 #include <d3d11shader.h>
+#include "dxbc_test_util.h"
 
 #ifndef D3D_COMPRESS_SHADER_KEEP_ALL_PARTS
 #define D3D_COMPRESS_SHADER_KEEP_ALL_PARTS 0x00000001
@@ -203,6 +204,7 @@ static size_t make_dxbc_raw(unsigned char *dst, DWORD count, const DWORD *tags, 
         off += 8 + sizes[i];
     }
     wr32_le(dst + 24, (DWORD)off);
+    dxbc_test_stamp_md5(dst, off);
     return off;
 }
 
@@ -706,10 +708,37 @@ int main(void)
         if (pD3DLoadModule && pD3DCreateLinker && pD3DCreateFunctionLinkingGraph && pD3DReflectLibrary) {
             ID3D11Module *mod = NULL;
             ID3D11ModuleInstance *inst = NULL;
+            /* Raw standalone ps_4_0 shader fails Link with E_FAIL (Win11 26100 requires library/FLG);
+             * wrap ps[] in a LIBH+LIBF library container to test Link + slot binding + trailing-byte trim. */
+            size_t ps_lib_len = 0;
+            unsigned char *ps_lib = dxbc_test_wrap_lib(ps, sizeof ps, "main", &ps_lib_len);
+            CHECK(ps_lib != NULL && ps_lib_len > sizeof ps);
             CHECK(pD3DLoadModule(ps, sizeof ps, NULL) == E_INVALIDARG);
             CHECK(pD3DLoadModule(NULL, 0, &mod) == E_INVALIDARG && !mod);
             CHECK(FAILED(pD3DLoadModule("not_dxbc_at_all_0123456789abcdef", 32, &mod)) && !mod);
-            CHECK(pD3DLoadModule(ps, sizeof ps, &mod) == S_OK && mod);
+            {
+                /* Corrupted MD5 checksum must be rejected by D3DLoadModule (Win11 26100 mut_dxbc parity) */
+                unsigned char bad_md5[sizeof ps];
+                memcpy(bad_md5, ps, sizeof ps);
+                bad_md5[4] ^= 0xFF;
+                CHECK(pD3DLoadModule(bad_md5, sizeof bad_md5, &mod) == E_FAIL && !mod);
+            }
+            ID3D11Module *raw_mod = NULL;
+            {
+                /* Standalone non-library ps[] loads as module, but Link rejects with E_FAIL */
+                ID3D11ModuleInstance *raw_inst = NULL;
+                ID3D11Linker *raw_lnk = NULL;
+                ID3DBlob *raw_out = NULL, *raw_err = NULL;
+                CHECK(pD3DLoadModule(ps, sizeof ps, &raw_mod) == S_OK && raw_mod);
+                if (raw_mod && raw_mod->lpVtbl->CreateInstance(raw_mod, "", &raw_inst) == S_OK &&
+                    pD3DCreateLinker(&raw_lnk) == S_OK) {
+                    CHECK(raw_lnk->lpVtbl->Link(raw_lnk, raw_inst, "main", "ps_4_0", 0, &raw_out, &raw_err) == E_FAIL && !raw_out && raw_err);
+                    RELEASE(raw_err);
+                }
+                if (raw_lnk) raw_lnk->lpVtbl->Release(raw_lnk);
+                if (raw_inst) raw_inst->lpVtbl->Release(raw_inst);
+            }
+            CHECK(ps_lib && pD3DLoadModule(ps_lib, ps_lib_len, &mod) == S_OK && mod);
             if (mod) {
                 void *qi = NULL;
                 CHECK(mod->lpVtbl->QueryInterface(mod, &IID_Mod, &qi) == S_OK && qi == mod);
@@ -769,23 +798,25 @@ int main(void)
                 inst->lpVtbl->Release(inst);
             }
             /* D3DLoadModule trims trailing bytes beyond DXBC total size */
-            {
-                unsigned char padded[sizeof ps + 64];
-                memcpy(padded, ps, sizeof ps);
-                memset(padded + sizeof ps, 0xaa, 64);
+            if (ps_lib) {
+                unsigned char *padded = (unsigned char *)malloc(ps_lib_len + 64);
+                memcpy(padded, ps_lib, ps_lib_len);
+                memset(padded + ps_lib_len, 0xaa, 64);
                 ID3D11Module *pmod = NULL;
                 ID3D11ModuleInstance *pinst = NULL;
                 ID3D11Linker *plnk = NULL;
                 ID3DBlob *plinked = NULL;
-                CHECK(pD3DLoadModule(padded, sizeof padded, &pmod) == S_OK && pmod);
+                CHECK(pD3DLoadModule(padded, ps_lib_len + 64, &pmod) == S_OK && pmod);
                 if (pmod && pmod->lpVtbl->CreateInstance(pmod, "", &pinst) == S_OK && pD3DCreateLinker(&plnk) == S_OK) {
-                    CHECK(plnk->lpVtbl->Link(plnk, pinst, "main", "ps_4_0", 0, &plinked, NULL) == S_OK && plinked && SIZE(plinked) == sizeof ps);
+                    CHECK(plnk->lpVtbl->Link(plnk, pinst, "main", "ps_4_0", 0, &plinked, NULL) == S_OK && plinked && !memcmp(PTR(plinked), "DXBC", 4));
                     RELEASE(plinked);
                 }
                 if (plnk) plnk->lpVtbl->Release(plnk);
                 if (pinst) pinst->lpVtbl->Release(pinst);
                 if (pmod) pmod->lpVtbl->Release(pmod);
+                free(padded);
             }
+            free(ps_lib);
 
             /* FunctionLinkingGraph */
             ID3D11FunctionLinkingGraph *flg = NULL;
@@ -836,9 +867,9 @@ int main(void)
                     RELEASE(gerr);
 
                     /* CallFunction + PassValue from D3D_RETURN_PARAMETER_INDEX + bounded indices / cycle rejection */
-                    if (mod) {
+                    if (raw_mod) {
                         ID3D11LinkingNode *call_n = NULL, *call_n2 = NULL;
-                        CHECK(flg->lpVtbl->CallFunction(flg, "libns", mod, "TintFunc", &call_n) == S_OK && call_n);
+                        CHECK(flg->lpVtbl->CallFunction(flg, "libns", raw_mod, "TintFunc", &call_n) == S_OK && call_n);
                         if (call_n) {
                             CHECK(flg->lpVtbl->PassValue(flg, in_node, 1, call_n, 0) == S_OK);
                             CHECK(flg->lpVtbl->PassValue(flg, call_n, D3D_RETURN_PARAMETER_INDEX, out_node, 1) == S_OK);
@@ -846,7 +877,7 @@ int main(void)
                             CHECK(flg->lpVtbl->PassValue(flg, in_node, 1, call_n, 0x7fffffff) == E_INVALIDARG);
                             CHECK(flg->lpVtbl->PassValue(flg, in_node, 1, call_n, 128) == E_INVALIDARG);
                             CHECK(flg->lpVtbl->PassValue(flg, call_n, 0, call_n, 0) == E_FAIL);
-                            if (flg->lpVtbl->CallFunction(flg, "libns", mod, "TintFunc2", &call_n2) == S_OK && call_n2) {
+                            if (flg->lpVtbl->CallFunction(flg, "libns", raw_mod, "TintFunc2", &call_n2) == S_OK && call_n2) {
                                 CHECK(flg->lpVtbl->PassValue(flg, call_n2, -1, call_n, 0) == E_FAIL); /* backward edge */
                                 call_n2->lpVtbl->Release(call_n2);
                             }
@@ -889,6 +920,7 @@ int main(void)
                     flg2->lpVtbl->Release(flg2);
                 }
             }
+            if (raw_mod) raw_mod->lpVtbl->Release(raw_mod);
             if (mod) mod->lpVtbl->Release(mod);
 
             /* D3DReflectLibrary on a synthetic DXBC library container (LIBH + LIBF(nested DXBC with LFS0 + SFI0)) */

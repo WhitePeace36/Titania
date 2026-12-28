@@ -1308,7 +1308,7 @@ static void test_comdlg(void)
         CHECK(!pGetOpenFileNameW(&bad) && pCommDlgExtendedError() == 0x0004 /* CDERR_NOHINSTANCE */,
               "OFN_ENABLETEMPLATE NULL hInstance -> 0x%lx", pCommDlgExtendedError());
         bad.hInstance = GetModuleHandleW(NULL);
-        CHECK(!pGetOpenFileNameW(&bad) && pCommDlgExtendedError() == 0x0003 /* CDERR_NOTEMPLATE */,
+        CHECK(!pGetOpenFileNameW(&bad) && pCommDlgExtendedError() == 0x0006 /* CDERR_FINDRESFAILURE */,
               "OFN_ENABLETEMPLATE NULL lpTemplateName -> 0x%lx", pCommDlgExtendedError());
     }
 

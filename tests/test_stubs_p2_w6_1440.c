@@ -566,7 +566,7 @@ static void test_comdlg_extra(void)
     CHECK(cd != NULL, "load comdlg32");
     if (!cd) return;
 
-    typedef BOOL (WINAPI *ssync_t)(HWND, BOOL, UINT);
+    typedef void (WINAPI *ssync_t)(HWND, BOOL, UINT);
     typedef INT_PTR (WINAPI *fmt_t)(HWND, UINT, WPARAM, LPARAM);
     typedef HBITMAP (WINAPI *lab_t)(int, DWORD, DWORD);
     ssync_t pSsync = (ssync_t)GetProcAddress(cd, "Ssync_ANSI_UNICODE_Struct_For_WOW");
@@ -580,13 +580,16 @@ static void test_comdlg_extra(void)
 
     HWND hw = CreateWindowExW(0, L"STATIC", L"cd", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
     if (pSsync && hw) {
-        SetLastError(0);
-        CHECK(!pSsync(NULL, TRUE, 0) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE,
-              "Ssync(NULL) -> ERROR_INVALID_WINDOW_HANDLE");
-        SetLastError(0);
-        CHECK(!pSsync(hw, TRUE, 99) && GetLastError() == ERROR_INVALID_PARAMETER,
-              "Ssync(bad type) -> ERROR_INVALID_PARAMETER");
-        CHECK(pSsync(hw, TRUE, 2) == TRUE, "Ssync(valid hwnd, CF) -> TRUE");
+        /* Win11 26100 (p8s5 ssync_*): Ssync_ANSI_UNICODE_Struct_For_WOW returns void and preserves LastError. */
+        SetLastError(0x55AA1234u);
+        pSsync(NULL, TRUE, 0);
+        CHECK(GetLastError() == 0x55AA1234u, "Ssync(NULL) preserves LastError (0x%lx)", GetLastError());
+        SetLastError(0x55AA1234u);
+        pSsync(hw, TRUE, 99);
+        CHECK(GetLastError() == 0x55AA1234u, "Ssync(bad type) preserves LastError (0x%lx)", GetLastError());
+        SetLastError(0x55AA1234u);
+        pSsync(hw, TRUE, 2);
+        CHECK(GetLastError() == 0x55AA1234u, "Ssync(valid hwnd, CF) preserves LastError (0x%lx)", GetLastError());
     }
     if (pOrd100 && hw) {
         CHECK(pOrd100(hw, WM_INITDIALOG, 0, 0) == 1, "comdlg32 #100 WM_INITDIALOG -> 1");

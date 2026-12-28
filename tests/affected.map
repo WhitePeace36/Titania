@@ -18821,3 +18821,15 @@ src/ntdll_syscalls_ext.cpp           ^test_fuzz_f15_1440\b
 src/kernel32_ext.cpp                 ^test_fuzz_f15_1440\b
 src/powrprof.cpp                     ^test_fuzz_f15_1440\b
 tests/test_fuzz_f15_1440.c           ^test_fuzz_f15_1440\b
+
+# test_fuzz_f18_1440: Wave F18 Win11 26100 parity & P0 ABI fixes (#74-#77)
+src/comdlg_extra.cpp                 ^test_fuzz_f18_1440\b
+src/comdlg.cpp                       ^test_fuzz_f18_1440\b
+src/d2d1_effect.cpp                  ^test_fuzz_f18_1440\b
+src/d2d1_target.cpp                  ^test_fuzz_f18_1440\b
+src/d3dcompiler.cpp                  ^test_fuzz_f18_1440\b
+src/d3dcompiler_int.h                ^test_fuzz_f18_1440\b
+src/d3dcompiler_link.cpp             ^test_fuzz_f18_1440\b
+src/dcomp.cpp                        ^test_fuzz_f18_1440\b
+tests/dxbc_test_util.h               ^(test_fuzz_f18_1440|d3dcompiler|d3dcompiler DXBC|test_stubs_p1_w2_1440)\b
+tests/test_fuzz_f18_1440.c           ^test_fuzz_f18_1440\b

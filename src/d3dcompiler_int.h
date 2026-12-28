@@ -53,6 +53,7 @@ struct DxbcBuf {
 
 HRESULT new_blob(const void *src, size_t n, ID3DBlob_ **out);
 bool parse_dxbc(const void *src, SIZE_T n, std::vector<dxbc_chunk> &out);
+bool verify_dxbc_checksum(const unsigned char *d, size_t n);
 HRESULT snapshot_dxbc(const void *src, SIZE_T n, DxbcBuf &out, std::vector<dxbc_chunk> *cs_out, HRESULT fail_hr);
 HRESULT build_dxbc(const std::vector<dxbc_chunk> &chunks, ID3DBlob_ **out);
 HRESULT compile_hlsl47(const void *data, SIZE_T size, const char *file, const SHADER_MACRO *defs, ID3DInclude_ *inc,

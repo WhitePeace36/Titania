@@ -800,12 +800,14 @@ static void test_dwrite_colrv1(void)
 }
 
 /* ---------- Mock Custom Effect for RegisterEffectFromStream, GetDpi, CreateTransformNodeFromEffect ---------- */
-static float g_ectx_dpix, g_ectx_dpiy;
+static float g_ectx_dpix, g_ectx_dpiy, g_prep_dpix, g_prep_dpiy;
+static UINT32 g_prep_ct;
 static HRESULT g_tn_from_eff_hr = E_FAIL;
 
 typedef struct {
     void **vtbl;
     LONG refs;
+    void *ectx;
 } MockEffectImpl;
 
 static HRESULT WINAPI me_qi(void *self, REFIID iid, void **out)
@@ -821,8 +823,12 @@ static HRESULT WINAPI me_qi(void *self, REFIID iid, void **out)
 static ULONG WINAPI me_addref(void *self) { return (ULONG)InterlockedIncrement(&((MockEffectImpl *)self)->refs); }
 static ULONG WINAPI me_release(void *self)
 {
-    ULONG r = (ULONG)InterlockedDecrement(&((MockEffectImpl *)self)->refs);
-    if (!r) free(self);
+    MockEffectImpl *m = (MockEffectImpl *)self;
+    ULONG r = (ULONG)InterlockedDecrement(&m->refs);
+    if (!r) {
+        if (m->ectx) IUnknown_Release((IUnknown *)m->ectx);
+        free(m);
+    }
     return r;
 }
 typedef void (WINAPI *ectx_get_dpi_t)(void *, float *, float *);
@@ -832,7 +838,9 @@ typedef HRESULT (WINAPI *tg_set_single_t)(void *, void *);
 
 static HRESULT WINAPI me_init(void *self, void *ectx, void *graph)
 {
-    (void)self;
+    MockEffectImpl *m = (MockEffectImpl *)self;
+    m->ectx = ectx;
+    if (ectx) IUnknown_AddRef((IUnknown *)ectx);
     /* ID2D1EffectContext slots: 0..2 IUnknown, 3 GetDpi, 4 CreateEffect, 5 GetMaxFL, 6 CreateTransformNodeFromEffect */
     ((ectx_get_dpi_t)SLOT(ectx, 3))(ectx, &g_ectx_dpix, &g_ectx_dpiy);
     void *sub_fx = NULL;
@@ -848,7 +856,13 @@ static HRESULT WINAPI me_init(void *self, void *ectx, void *graph)
     }
     return S_OK;
 }
-static HRESULT WINAPI me_prepare(void *self, UINT32 ct) { (void)self; (void)ct; return S_OK; }
+static HRESULT WINAPI me_prepare(void *self, UINT32 ct)
+{
+    MockEffectImpl *m = (MockEffectImpl *)self;
+    g_prep_ct = ct;
+    if (m->ectx) ((ectx_get_dpi_t)SLOT(m->ectx, 3))(m->ectx, &g_prep_dpix, &g_prep_dpiy);
+    return S_OK;
+}
 static HRESULT WINAPI me_set_graph(void *self, void *g) { (void)self; (void)g; return S_OK; }
 static void *g_me_vtbl[6] = { (void *)me_qi, (void *)me_addref, (void *)me_release, (void *)me_init, (void *)me_prepare, (void *)me_set_graph };
 static HRESULT WINAPI mock_effect_factory(IUnknown **out)
@@ -1137,17 +1151,30 @@ static void test_d2d1_all(IWICImagingFactory *wic)
         CHECK(hr == S_OK, "RegisterEffectFromStream(UTF-8 BOM) hr=%#lx", hr);
         IStream_Release(st);
 
-        /* Set non-default DPI on DC before CreateEffect -> EffectContextImpl::GetDpi must return it */
+        /* Win11 26100 (p8s3 d2d_reg_stream): EffectContext::GetDpi returns (96,96) in Initialize(),
+         * then updates to live DC DPI (144,192) on PrepareForRender (via GetImageLocalBounds/DrawImage). */
         ID2D1RenderTarget_SetDpi(AS_RT(dc), 144.0f, 192.0f);
-        g_ectx_dpix = g_ectx_dpiy = 0.0f;
+        g_ectx_dpix = g_ectx_dpiy = g_prep_dpix = g_prep_dpiy = 0.0f;
+        g_prep_ct = 0;
         g_tn_from_eff_hr = E_FAIL;
         ID2D1Effect *ce = NULL;
         hr = ((dc_create_eff_t)SLOT(dc, DC_CREATE_EFFECT))(dc, &kCLSID_StreamEff, &ce);
         CHECK(hr == S_OK && ce != NULL, "CreateEffect(stream custom) hr=%#lx", hr);
-        CHECK(fabsf(g_ectx_dpix - 144.0f) < 0.01f && fabsf(g_ectx_dpiy - 192.0f) < 0.01f,
-              "EffectContextImpl::GetDpi = (%.1f, %.1f) want (144, 192)", g_ectx_dpix, g_ectx_dpiy);
+        CHECK(fabsf(g_ectx_dpix - 96.0f) < 0.01f && fabsf(g_ectx_dpiy - 96.0f) < 0.01f,
+              "EffectContextImpl::GetDpi in Initialize = (%.1f, %.1f) want (96, 96)", g_ectx_dpix, g_ectx_dpiy);
         CHECK(g_tn_from_eff_hr == S_OK, "CreateTransformNodeFromEffect hr=%#lx", g_tn_from_eff_hr);
-        if (ce) REL(ce);
+        if (ce) {
+            D2D1_RECT_F bnd = { 0, 0, 0, 0 };
+            ID2D1Image *cout = NULL;
+            ((fx_get_out_t)SLOT(ce, FX_GET_OUT))(ce, &cout);
+            if (cout) {
+                ID2D1DeviceContext_GetImageLocalBounds(dc, cout, &bnd);
+                REL(cout);
+            }
+            CHECK(fabsf(g_prep_dpix - 144.0f) < 0.01f && fabsf(g_prep_dpiy - 192.0f) < 0.01f && (g_prep_ct & 2u) != 0,
+                  "EffectContextImpl::GetDpi in PrepareForRender = (%.1f, %.1f) ct=%#x want (144, 192)", g_prep_dpix, g_prep_dpiy, g_prep_ct);
+            REL(ce);
+        }
         ID2D1Factory1_UnregisterEffect(fac, &kCLSID_StreamEff);
         ID2D1RenderTarget_SetDpi(AS_RT(dc), 96.0f, 96.0f);
     }
@@ -1183,11 +1210,12 @@ static void test_d2d1_all(IWICImagingFactory *wic)
 
     /* 4. S12 P1 #17: CreateLookupTable3D + CLSID_D2D1LookupTable3D (R<->B swap) */
     {
+        /* Win11 CreateLookupTable3D axis order: extents[0]=B (innermost), [1]=G, [2]=R (outermost). */
         BYTE lut_data[2 * 2 * 2 * 4];
-        for (int b = 0; b < 2; b++)
+        for (int r = 0; r < 2; r++)
             for (int g = 0; g < 2; g++)
-                for (int r = 0; r < 2; r++) {
-                    int idx = (b * 4 + g * 2 + r) * 4;
+                for (int b = 0; b < 2; b++) {
+                    int idx = (r * 4 + g * 2 + b) * 4;
                     lut_data[idx + 0] = (BYTE)(b * 255);
                     lut_data[idx + 1] = (BYTE)(g * 255);
                     lut_data[idx + 2] = (BYTE)(r * 255);
@@ -1237,8 +1265,8 @@ static void test_d2d1_all(IWICImagingFactory *wic)
             ID2D1Effect *cm = NULL;
             if (SUCCEEDED(((dc_create_eff_t)SLOT(dc, DC_CREATE_EFFECT))(dc, &kCLSID_ColorManagement, &cm)) && cm) {
                 ((fx_set_in_t)SLOT(cm, FX_SET_IN))(cm, 0, (ID2D1Image *)bmp_red, TRUE);
-                ((fx_set_val_t)SLOT(cm, FX_SET_VAL))(cm, 0, D2D1_PROPERTY_TYPE_IUNKNOWN, (const BYTE *)&src_cc, sizeof(src_cc));
-                ((fx_set_val_t)SLOT(cm, FX_SET_VAL))(cm, 2, D2D1_PROPERTY_TYPE_IUNKNOWN, (const BYTE *)&dst_cc, sizeof(dst_cc));
+                ((fx_set_val_t)SLOT(cm, FX_SET_VAL))(cm, 0, D2D1_PROPERTY_TYPE_COLOR_CONTEXT, (const BYTE *)&src_cc, sizeof(src_cc));
+                ((fx_set_val_t)SLOT(cm, FX_SET_VAL))(cm, 2, D2D1_PROPERTY_TYPE_COLOR_CONTEXT, (const BYTE *)&dst_cc, sizeof(dst_cc));
                 ID2D1RenderTarget_BeginDraw(AS_RT(dc));
                 D2D1_COLOR_F clr = { 0, 0, 0, 0 };
                 ID2D1RenderTarget_Clear(AS_RT(dc), &clr);
@@ -1482,8 +1510,8 @@ static void test_d2d1_all(IWICImagingFactory *wic)
                 ID2D1Effect *cm = NULL;
                 if (SUCCEEDED(((dc_create_eff_t)SLOT(dc, DC_CREATE_EFFECT))(dc, &kCLSID_ColorManagement, &cm)) && cm) {
                     ((fx_set_in_t)SLOT(cm, FX_SET_IN))(cm, 0, (ID2D1Image *)bmp_red, TRUE);
-                    ((fx_set_val_t)SLOT(cm, FX_SET_VAL))(cm, 0, D2D1_PROPERTY_TYPE_IUNKNOWN, (const BYTE *)&clut_cc, sizeof(clut_cc));
-                    ((fx_set_val_t)SLOT(cm, FX_SET_VAL))(cm, 2, D2D1_PROPERTY_TYPE_IUNKNOWN, (const BYTE *)&srgb_cc, sizeof(srgb_cc));
+                    ((fx_set_val_t)SLOT(cm, FX_SET_VAL))(cm, 0, D2D1_PROPERTY_TYPE_COLOR_CONTEXT, (const BYTE *)&clut_cc, sizeof(clut_cc));
+                    ((fx_set_val_t)SLOT(cm, FX_SET_VAL))(cm, 2, D2D1_PROPERTY_TYPE_COLOR_CONTEXT, (const BYTE *)&srgb_cc, sizeof(srgb_cc));
                     ID2D1RenderTarget_BeginDraw(AS_RT(dc));
                     D2D1_COLOR_F clr = { 0, 0, 0, 0 };
                     ID2D1RenderTarget_Clear(AS_RT(dc), &clr);

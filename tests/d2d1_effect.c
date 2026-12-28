@@ -106,7 +106,7 @@ static const E table[] = {
     { &CLSID_D2D1Blend, 2, 2, 2, { { L"Mode", T_ENUM, { 0 } } } },
     { &CLSID_D2D1Border, 1, 1, 1, { { L"EdgeModeX", T_ENUM, { 0 } }, { L"EdgeModeY", T_ENUM, { 0 } } } },
     { &CLSID_D2D1Brightness, 1, 1, 1, { { L"WhitePoint", T_VECTOR2, { 1, 1 } }, { L"BlackPoint", T_VECTOR2, { 0, 0 } } } },
-    { &CLSID_D2D1ColorManagement, 1, 1, 1, { { L"SourceColorContext", T_IUNKNOWN, { 0 } }, { L"SourceRenderingIntent", T_ENUM, { 0 } }, { L"DestinationColorContext", T_IUNKNOWN, { 0 } },
+    { &CLSID_D2D1ColorManagement, 1, 1, 1, { { L"SourceColorContext", T_COLOR_CONTEXT, { 0 } }, { L"SourceRenderingIntent", T_ENUM, { 0 } }, { L"DestinationColorContext", T_COLOR_CONTEXT, { 0 } },
         { L"DestinationRenderingIntent", T_ENUM, { 0 } }, { L"AlphaMode", T_ENUM, { 1 } }, { L"Quality", T_ENUM, { 1 } } } },
     { &CLSID_D2D1ColorMatrix, 1, 1, 1, { { L"ColorMatrix", T_MATRIX_5X4, { 1, 0, 0, 0 } }, { L"AlphaMode", T_ENUM, { 1 } }, { L"ClampOutput", T_BOOL, { 0 } } } },
     { &CLSID_D2D1Composite, 2, 1, 0xffffffff, { { L"Mode", T_ENUM, { 0 } } } },
@@ -133,14 +133,14 @@ static UINT32 type_size(UINT32 t)
 {
     switch (t) {
     case T_VECTOR2: return 8; case T_VECTOR3: return 12; case T_VECTOR4: case T_CLSID: return 16; case T_MATRIX_3X2: return 24;
-    case T_MATRIX_4X4: return 64; case T_MATRIX_5X4: return 80; case T_IUNKNOWN: return sizeof(void *); default: return 4;
+    case T_MATRIX_4X4: return 64; case T_MATRIX_5X4: return 80; case T_IUNKNOWN: case T_COLOR_CONTEXT: return sizeof(void *); default: return 4;
     }
 }
 static int value_is(const BYTE *b, const P *p)
 {
     const float *f = (const float *)b;
     UINT32 n = type_size(p->type) / 4;
-    if (p->type == T_IUNKNOWN) return !*(void **)b;
+    if (p->type == T_IUNKNOWN || p->type == T_COLOR_CONTEXT) return !*(void **)b;
     if (p->type == T_ENUM || p->type == T_UINT32 || p->type == T_BOOL) return *(UINT32 *)b == (UINT32)p->def[0];
     if (p->type == T_MATRIX_3X2 || p->type == T_MATRIX_4X4 || p->type == T_MATRIX_5X4) {
         UINT32 cols = p->type == T_MATRIX_3X2 ? 2 : 4;
@@ -602,8 +602,8 @@ static void test_colors(void)
     ok(ID2D1DeviceContext_CreateColorContext(dc, D2D1_COLOR_SPACE_SRGB, NULL, 0, &s) == S_OK && ID2D1DeviceContext_CreateColorContext(dc, D2D1_COLOR_SPACE_SCRGB, NULL, 0, &sc) == S_OK, "colour contexts");
     check_color(fx(&CLSID_D2D1ColorManagement), f_copy, NULL, "colour management without contexts");
     e = fx(&CLSID_D2D1ColorManagement);
-    ok(e->v->SetValue(e, D2D1_COLORMANAGEMENT_PROP_SOURCE_COLOR_CONTEXT, T_IUNKNOWN, (BYTE *)&s, sizeof s) == S_OK && set(e, D2D1_COLORMANAGEMENT_PROP_DESTINATION_COLOR_CONTEXT, &sc, sizeof sc) == S_OK, "setting contexts");
-    ok(e->v->GetValue(e, D2D1_COLORMANAGEMENT_PROP_DESTINATION_COLOR_CONTEXT, T_IUNKNOWN, (BYTE *)&got, sizeof got) == S_OK && got == sc, "getting one"); REL(got);
+    ok(e->v->SetValue(e, D2D1_COLORMANAGEMENT_PROP_SOURCE_COLOR_CONTEXT, T_COLOR_CONTEXT, (BYTE *)&s, sizeof s) == S_OK && set(e, D2D1_COLORMANAGEMENT_PROP_DESTINATION_COLOR_CONTEXT, &sc, sizeof sc) == S_OK, "setting contexts");
+    ok(e->v->GetValue(e, D2D1_COLORMANAGEMENT_PROP_DESTINATION_COLOR_CONTEXT, T_COLOR_CONTEXT, (BYTE *)&got, sizeof got) == S_OK && got == sc, "getting one"); REL(got);
     ok(set(e, D2D1_COLORMANAGEMENT_PROP_SOURCE_COLOR_CONTEXT, &dc, sizeof dc) == E_INVALIDARG, "no colour context");
     check_color(e, f_to_linear, NULL, "sRGB to scRGB");
     e = fx(&CLSID_D2D1ColorManagement);

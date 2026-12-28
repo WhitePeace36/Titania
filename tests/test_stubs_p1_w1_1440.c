@@ -787,13 +787,13 @@ static void test_dcomp(void)
             }
         }
 
-        /* SetTransformParent validation & cycle rejection */
+        /* SetTransformParent validation (Win11 26100: cross-device -> E_INVALIDARG; self/non-ancestor -> S_OK, ignored at compose) */
         if (v1 && v2 && v3) {
             typedef HRESULT (WINAPI *pSetTP)(void *, void *);
             pSetTP setTP = (pSetTP)VT(v1)[9];
-            /* Self-cycle must fail */
             hr = setTP(v1, v1);
-            CHECK(hr == E_INVALIDARG, "SetTransformParent(self) -> E_INVALIDARG, got 0x%lx", (unsigned long)hr);
+            CHECK(hr == S_OK, "SetTransformParent(self) -> S_OK, got 0x%lx", (unsigned long)hr);
+            CHECK(setTP(v1, NULL) == S_OK, "v1->SetTransformParent(NULL)");
             /* Cross-device visual must fail */
             if (vOther) {
                 hr = setTP(v1, vOther);
@@ -802,12 +802,11 @@ static void test_dcomp(void)
             /* Valid chain v3 -> v2 -> v1 */
             CHECK(setTP(v2, v1) == S_OK, "v2->SetTransformParent(v1)");
             CHECK(setTP(v3, v2) == S_OK, "v3->SetTransformParent(v2)");
-            /* Indirect cycle v1 -> v3 must fail */
+            /* Indirect cycle v1 -> v3 returns S_OK on Win11 (compose falls back to immediate parent) */
             hr = setTP(v1, v3);
-            CHECK(hr == E_INVALIDARG, "SetTransformParent indirect cycle -> E_INVALIDARG, got 0x%lx", (unsigned long)hr);
-            /* Clear transform parent */
+            CHECK(hr == S_OK, "SetTransformParent indirect cycle -> S_OK, got 0x%lx", (unsigned long)hr);
+            /* Clear transform parents */
             CHECK(setTP(v3, NULL) == S_OK, "v3->SetTransformParent(NULL)");
-            /* Now v1 -> v3 is valid (no cycle) */
             CHECK(setTP(v1, v3) == S_OK, "v1->SetTransformParent(v3) after clear");
             CHECK(setTP(v1, NULL) == S_OK && setTP(v2, NULL) == S_OK, "clear transform parents");
         }

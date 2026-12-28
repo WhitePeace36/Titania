@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <d3dcompiler.h>
 #include <d3d11shader.h>
+#include "dxbc_test_util.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -498,9 +499,25 @@ int main(int argc, char **argv)
             ID3D11Linker *lnk = NULL;
             CHECK(pD3DCreateLinker(&lnk) == S_OK && lnk);
             if (ivs && lnk) {
+                /* Standalone non-library vs_4_0 shader fails Link with E_FAIL (Win11 26100 parity). */
+                {
+                    ID3D11Module *rmod = NULL;
+                    ID3D11ModuleInstance *rinst = NULL;
+                    ID3DBlob *rout = NULL, *rerr = NULL;
+                    CHECK(pD3DLoadModule(ivs->lpVtbl->GetBufferPointer(ivs), ivs->lpVtbl->GetBufferSize(ivs), &rmod) == S_OK && rmod);
+                    if (rmod && rmod->lpVtbl->CreateInstance(rmod, "", &rinst) == S_OK && rinst) {
+                        CHECK(lnk->lpVtbl->Link(lnk, rinst, "main", "vs_4_0", 0, &rout, &rerr) == E_FAIL && !rout && rerr);
+                        if (rerr) rerr->lpVtbl->Release(rerr);
+                        rinst->lpVtbl->Release(rinst);
+                    }
+                    if (rmod) rmod->lpVtbl->Release(rmod);
+                }
+                size_t lib_len = 0;
+                unsigned char *lib_buf = dxbc_test_wrap_lib(ivs->lpVtbl->GetBufferPointer(ivs), ivs->lpVtbl->GetBufferSize(ivs), "main", &lib_len);
                 ID3D11Module *mod = NULL;
                 ID3D11ModuleInstance *inst = NULL;
-                CHECK(pD3DLoadModule(ivs->lpVtbl->GetBufferPointer(ivs), ivs->lpVtbl->GetBufferSize(ivs), &mod) == S_OK && mod);
+                CHECK(lib_buf && pD3DLoadModule(lib_buf, lib_len, &mod) == S_OK && mod);
+                free(lib_buf);
                 if (mod) {
                     CHECK(mod->lpVtbl->CreateInstance(mod, "", &inst) == S_OK && inst);
                     if (inst) {
@@ -531,9 +548,12 @@ int main(int argc, char **argv)
                 }
             }
             if (ips && lnk) {
+                size_t lib_len = 0;
+                unsigned char *lib_buf = dxbc_test_wrap_lib(ips->lpVtbl->GetBufferPointer(ips), ips->lpVtbl->GetBufferSize(ips), "main", &lib_len);
                 ID3D11Module *mod = NULL;
                 ID3D11ModuleInstance *inst = NULL;
-                CHECK(pD3DLoadModule(ips->lpVtbl->GetBufferPointer(ips), ips->lpVtbl->GetBufferSize(ips), &mod) == S_OK && mod);
+                CHECK(lib_buf && pD3DLoadModule(lib_buf, lib_len, &mod) == S_OK && mod);
+                free(lib_buf);
                 if (mod) {
                     CHECK(mod->lpVtbl->CreateInstance(mod, "", &inst) == S_OK && inst);
                     if (inst) {
@@ -571,9 +591,12 @@ int main(int argc, char **argv)
                 ID3DBlob *csb = NULL;
                 CHECK(pD3DCompile(cs_src, sizeof cs_src - 1, NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &csb, NULL) == S_OK && csb);
                 if (csb) {
+                    size_t lib_len = 0;
+                    unsigned char *lib_buf = dxbc_test_wrap_lib(csb->lpVtbl->GetBufferPointer(csb), csb->lpVtbl->GetBufferSize(csb), "main", &lib_len);
                     ID3D11Module *cmod = NULL;
                     ID3D11ModuleInstance *cinst = NULL;
-                    CHECK(pD3DLoadModule(csb->lpVtbl->GetBufferPointer(csb), csb->lpVtbl->GetBufferSize(csb), &cmod) == S_OK && cmod);
+                    CHECK(lib_buf && pD3DLoadModule(lib_buf, lib_len, &cmod) == S_OK && cmod);
+                    free(lib_buf);
                     if (cmod && cmod->lpVtbl->CreateInstance(cmod, "", &cinst) == S_OK && cinst) {
                         CHECK(cinst->lpVtbl->BindUnorderedAccessViewByName(cinst, "u0", 3, 1) == S_OK);
                         CHECK(cinst->lpVtbl->BindResourceAsUnorderedAccessViewByName(cinst, "b0", 2, 1) == S_OK);
@@ -622,9 +645,12 @@ int main(int argc, char **argv)
                         CHECK(pD3DGetTraceInstructionOffsets(ddxb->lpVtbl->GetBufferPointer(ddxb), ddxb->lpVtbl->GetBufferSize(ddxb), 0, 0, 0, NULL, &ddx_exec) == S_OK && ddx_exec >= 2);
                         CHECK(pD3DGetTraceInstructionOffsets(ddxb->lpVtbl->GetBufferPointer(ddxb), ddxb->lpVtbl->GetBufferSize(ddxb), 1, 0, 0, NULL, &ddx_all) == S_OK && ddx_all > ddx_exec);
                     }
+                    size_t lib_len = 0;
+                    unsigned char *lib_buf = dxbc_test_wrap_lib(ddxb->lpVtbl->GetBufferPointer(ddxb), ddxb->lpVtbl->GetBufferSize(ddxb), "main", &lib_len);
                     ID3D11Module *dmod = NULL;
                     ID3D11ModuleInstance *dinst = NULL;
-                    CHECK(pD3DLoadModule(ddxb->lpVtbl->GetBufferPointer(ddxb), ddxb->lpVtbl->GetBufferSize(ddxb), &dmod) == S_OK && dmod);
+                    CHECK(lib_buf && pD3DLoadModule(lib_buf, lib_len, &dmod) == S_OK && dmod);
+                    free(lib_buf);
                     if (dmod && dmod->lpVtbl->CreateInstance(dmod, "", &dinst) == S_OK && dinst) {
                         CHECK(dinst->lpVtbl->BindConstantBufferByName(dinst, "C", 2, 0) == S_OK);
                         ID3DBlob *linked = NULL, *lerr = NULL;
@@ -658,9 +684,12 @@ int main(int argc, char **argv)
                 ID3DBlob *tcsb = NULL;
                 CHECK(pD3DCompile(typed_cs_src, sizeof typed_cs_src - 1, NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &tcsb, NULL) == S_OK && tcsb);
                 if (tcsb) {
+                    size_t lib_len = 0;
+                    unsigned char *lib_buf = dxbc_test_wrap_lib(tcsb->lpVtbl->GetBufferPointer(tcsb), tcsb->lpVtbl->GetBufferSize(tcsb), "main", &lib_len);
                     ID3D11Module *tmod = NULL;
                     ID3D11ModuleInstance *tinst = NULL;
-                    CHECK(pD3DLoadModule(tcsb->lpVtbl->GetBufferPointer(tcsb), tcsb->lpVtbl->GetBufferSize(tcsb), &tmod) == S_OK && tmod);
+                    CHECK(lib_buf && pD3DLoadModule(lib_buf, lib_len, &tmod) == S_OK && tmod);
+                    free(lib_buf);
                     if (tmod && tmod->lpVtbl->CreateInstance(tmod, "", &tinst) == S_OK && tinst) {
                         CHECK(tinst->lpVtbl->BindResourceAsUnorderedAccessViewByName(tinst, "buf", 1, 1) == S_OK);
                         CHECK(tinst->lpVtbl->BindResourceAsUnorderedAccessViewByName(tinst, "arr", 2, 1) == S_OK);
@@ -700,9 +729,12 @@ int main(int argc, char **argv)
                 ID3DBlob *mscsb = NULL;
                 CHECK(pD3DCompile(ms_cs_src, sizeof ms_cs_src - 1, NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &mscsb, NULL) == S_OK && mscsb);
                 if (mscsb) {
+                    size_t lib_len = 0;
+                    unsigned char *lib_buf = dxbc_test_wrap_lib(mscsb->lpVtbl->GetBufferPointer(mscsb), mscsb->lpVtbl->GetBufferSize(mscsb), "main", &lib_len);
                     ID3D11Module *mmod = NULL;
                     ID3D11ModuleInstance *minst = NULL;
-                    CHECK(pD3DLoadModule(mscsb->lpVtbl->GetBufferPointer(mscsb), mscsb->lpVtbl->GetBufferSize(mscsb), &mmod) == S_OK && mmod);
+                    CHECK(lib_buf && pD3DLoadModule(lib_buf, lib_len, &mmod) == S_OK && mmod);
+                    free(lib_buf);
                     if (mmod && mmod->lpVtbl->CreateInstance(mmod, "", &minst) == S_OK && minst) {
                         CHECK(minst->lpVtbl->BindResourceAsUnorderedAccessViewByName(minst, "ms", 1, 1) == S_OK);
                         ID3DBlob *linked = NULL, *lerr = NULL;
