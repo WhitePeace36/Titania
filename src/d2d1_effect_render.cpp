@@ -857,6 +857,7 @@ struct Renderer {
               UINT blend, IRect q, double per_texel)
     {
         int w = (int)o.b->w, ht = (int)o.b->h;
+        if (!samp0) samp0 = dev->sampler(false, CLAMP, CLAMP);
         dev->fx_charge(per_texel * (q.r - q.l) * (q.b - q.t), 0);
         if (dev->full()) dev->submit();
         dev->keep_owner(o.b);
@@ -871,7 +872,7 @@ struct Renderer {
         p.quad[0] = (float)q.l; p.quad[1] = (float)q.t; p.quad[2] = (float)q.r; p.quad[3] = (float)q.b;
         off = dev->push_data(&p, sizeof p);
         if (in0 && in0->b) dev->keep_owner(in0->b);
-        auto &c = dev->record(Device::C_DRAW, nullptr, in0 && in0->b ? in0->b->srv : nullptr, samp0 ? samp0 : dev->sampler(false, CLAMP, CLAMP));
+        auto &c = dev->record(Device::C_DRAW, nullptr, in0 && in0->b ? in0->b->srv : nullptr, samp0);
         c.off = off;
         c.blend = blend;
         c.x0 = q.l; c.y0 = q.t; c.x1 = q.r; c.y1 = q.b;

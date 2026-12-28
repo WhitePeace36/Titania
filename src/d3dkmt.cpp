@@ -1481,6 +1481,7 @@ struct kmt_blob {
     kmt_blob &operator=(kmt_blob &&) noexcept = default;
     kmt_blob(const kmt_blob &) = delete;
     kmt_blob &operator=(const kmt_blob &) = delete;
+    UINT alloc_handle = 0;
     BYTE *data() { return buf.get(); }
     const BYTE *data() const { return buf.get(); }
     size_t size() const { return len; }
@@ -5850,7 +5851,6 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
     }
     NTSTATUS ca_err = KMT_STATUS_SUCCESS;
     std::shared_ptr<kmt_resource_obj> committed_obj;
-    size_t prev_drv_count = 0;
     {
         tt::ScopedWrLock l(st->lock);
         kmt_device *dev = find_device_locked(st, d.hDevice);
@@ -5900,8 +5900,9 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
                 }
                 if (alloc_ok && create_res) {
                     if (!st->resources[h_res].allocations.copy_triv_from(new_allocs)) alloc_ok = false;
+                    else for (UINT i = 0; i < made; i++) res_obj->alloc_driver_data[i].alloc_handle = new_allocs[i];
                 } else if (alloc_ok && existing_res) {
-                    prev_drv_count = existing_res->obj ? existing_res->obj->alloc_driver_data.size() : 0;
+                    for (UINT i = 0; i < made; i++) alloc_drv_data[i].alloc_handle = new_allocs[i];
                     kmt_vec<UINT> add_allocs;
                     if (!add_allocs.copy_triv_from(new_allocs) ||
                         !existing_res->allocations.append_move(add_allocs)) {
@@ -5950,10 +5951,18 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
             } else if (h_res) {
                 auto rit = st->resources.find(h_res);
                 if (rit != st->resources.end() && rit->second.obj == committed_obj) {
-                    for (UINT i = 0; i < d.NumAllocations; i++)
+                    for (UINT i = 0; i < d.NumAllocations; i++) {
                         rit->second.allocations.erase_value(new_allocs[i]);
-                    if (rit->second.obj && rit->second.obj->alloc_driver_data.size() >= prev_drv_count + d.NumAllocations)
-                        rit->second.obj->alloc_driver_data.erase_range(prev_drv_count, d.NumAllocations);
+                        if (rit->second.obj) {
+                            auto &drv = rit->second.obj->alloc_driver_data;
+                            for (size_t j = 0; j < drv.size(); j++) {
+                                if (drv[j].alloc_handle == new_allocs[i]) {
+                                    drv.erase_range(j, 1);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

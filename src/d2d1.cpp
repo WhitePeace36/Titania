@@ -926,9 +926,18 @@ HRESULT WINAPI Bitmap::Unmap()
     {
         FLock l(dev->factory);
         if (map_state != 2) return D2DERR_WRONG_STATE;
-        map_state = 0;
+        map_state = 1;
     }
+    tt::UnwindUndo unmap_undo(this, [](void *p) {
+        auto *bm = static_cast<Bitmap *>(p);
+        if (!tt_unwind_ending) {
+            FLock l(bm->dev->factory);
+            if (bm->map_state == 1) bm->map_state = 0;
+        }
+    });
     { OwnCtxLock cl(dev); d3d::unmap(dev->ctx, tex); }
+    unmap_undo.end();
+    { FLock l(dev->factory); map_state = 0; }
     return S_OK;
 }
 

@@ -2678,12 +2678,12 @@ static WINAPI BOOL tt_WTSQueryUserToken(ULONG session, HANDLE *out)
 {
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_session0) {
-        if (tt_mem_writable(out, sizeof *out)) *out = nullptr;
+        if (tt_mem_writable(out, sizeof *out)) { HANDLE z = nullptr; tt_poke_copy(out, &z, sizeof z); }
         tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
         return FALSE;
     }
-    if (!tt_mem_writable(out, sizeof *out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *out = nullptr;
+    HANDLE z = nullptr;
+    if (!tt_poke_copy(out, &z, sizeof z)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (session == 0) { tt_set_last_error(1008 /* ERROR_NO_TOKEN */); return FALSE; }
     if (session != 1) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
@@ -2713,10 +2713,14 @@ static WINAPI BOOL tt_WTSQueryUserToken(ULONG session, HANDLE *out)
             close(linked);
         }
     }
-    *out = dup;
     DWORD console = 1;   /* the token is the console session's: CreateProcessAsUser with it starts a session-1 program */
-    if (!((BOOL (WINAPI *)(HANDLE, int, void *, DWORD))tt_builtin_lookup("advapi32", "SetTokenInformation"))(*out, 12 /* TokenSessionId */, &console, sizeof console)) {
-        DWORD e = tt_get_last_error(); close(*out); *out = nullptr; tt_set_last_error(e); return FALSE;
+    if (!((BOOL (WINAPI *)(HANDLE, int, void *, DWORD))tt_builtin_lookup("advapi32", "SetTokenInformation"))(dup, 12 /* TokenSessionId */, &console, sizeof console)) {
+        DWORD e = tt_get_last_error(); close(dup); tt_set_last_error(e); return FALSE;
+    }
+    if (!tt_poke_copy(out, &dup, sizeof dup)) {
+        close(dup);
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
     }
     return TRUE;
 }

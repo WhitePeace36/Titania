@@ -805,7 +805,12 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
             break;
         }
         if (!tt_cond_wait_look(&ctx->cv, &g_scard_lock, deadline_ns)) {
-            result = SCARD_E_TIMEOUT_;
+            if (!ctx->alive || ctx->cancelled || tt_process_only_exiter())
+                result = SCARD_E_CANCELLED_;
+            else if (evaluate())
+                result = SCARD_S_SUCCESS_;
+            else
+                result = SCARD_E_TIMEOUT_;
             break;
         }
     }

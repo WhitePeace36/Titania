@@ -314,6 +314,12 @@ struct RT {
         if (error == S_OK) { error = hr; etag1 = tag1; etag2 = tag2; }
         if (list && list->error == S_OK) list->error = hr;
     }
+    struct BrushSpace { Mat xf; UINT32 unit; float dpix, dpiy; };
+    Mat dev_xf_for(const BrushSpace &s) const
+    {
+        if (s.unit == D2D1_UNIT_MODE_PIXELS) return s.xf;
+        return mul(s.xf, Mat{ s.dpix / 96, 0, 0, s.dpiy / 96, 0, 0 });
+    }
     Mat dev_xf() const
     {
         if (unit == D2D1_UNIT_MODE_PIXELS) return xf;
@@ -384,11 +390,14 @@ struct RT {
         return ci.sc.l < ci.sc.r && ci.sc.t < ci.sc.b;
     }
     void draw_quad(Params &p, void *srv, void *samp, const ClipInfo &ci, IRect q, void *mask_srv = nullptr, UINT instances = 0,
-                   const float *inst = nullptr)
+                   const float *inst = nullptr, bool in_batch = false)
     {
         q = { std::max(q.l, ci.sc.l), std::max(q.t, ci.sc.t), std::min(q.r, ci.sc.r), std::min(q.b, ci.sc.b) };
         if (q.l >= q.r || q.t >= q.b) return;
-        if (dev->full()) dev->submit();
+        if (!in_batch) {
+            if (!samp) samp = dev->sampler(false, 0, 0);
+            if (dev->full()) dev->submit();
+        }
         if (!target || !target->rtv) return;
         enter();
         p.vp[0] = 2.0f / width(); p.vp[1] = -2.0f / height();
@@ -403,7 +412,7 @@ struct RT {
             dev->record(Device::C_OPACITY, nullptr, op_srv, op_samp).off = ooff;
         }
         if (srv) dev->keep_owner(srv_own);
-        auto &c = dev->record(Device::C_DRAW, nullptr, srv, samp ? samp : dev->sampler(false, 0, 0),
+        auto &c = dev->record(Device::C_DRAW, nullptr, srv, samp,
                               mask_srv ? mask_srv : p.mode[1] == 1 ? dev->mask_srv : nullptr);
         c.off = off;
         c.inst = instances;
@@ -414,12 +423,16 @@ struct RT {
     }
     void draw_mask(Params &p, void *srv, void *samp, const ClipInfo &ci, const Mask &m)
     {
+        if (!samp) samp = dev->sampler(false, 0, 0);
+        if (!target || !target->rtv) return;
         p.mode[1] = 1;
         for (int ty = 0; ty < m.h; ty += MASK_SIZE)
             for (int tx = 0; tx < m.w; tx += MASK_SIZE) {
                 int tw = std::min((int)MASK_SIZE, m.w - tx), th = std::min((int)MASK_SIZE, m.h - ty);
                 IRect q = { m.x0 + tx, m.y0 + ty, m.x0 + tx + tw, m.y0 + ty + th };
                 if (q.r <= ci.sc.l || q.b <= ci.sc.t || q.l >= ci.sc.r || q.t >= ci.sc.b) continue;
+                if (dev->full()) dev->submit();
+                if (!target || !target->rtv) return;
                 /* a place in the mask texture: shelves, from the top again when full (D3D11 orders the
                  * update after the draws that read the old contents) */
                 if (dev->mask_x + tw > MASK_SIZE) { dev->mask_x = 0; dev->mask_y += dev->mask_h; dev->mask_h = 0; }
@@ -427,35 +440,39 @@ struct RT {
                 int ax = dev->mask_x, ay = dev->mask_y;
                 dev->mask_x += tw;
                 dev->mask_h = std::max(dev->mask_h, th);
-                if (dev->full()) dev->submit();
                 size_t off = dev->data.size();
                 dev->data.resize(off + (((size_t)tw * th + 15) & ~(size_t)15));
                 for (int y = 0; y < th; y++) memcpy(&dev->data[off + (size_t)y * tw], &m.a[(size_t)(ty + y) * m.w + tx], tw);
                 auto &u = dev->record(Device::C_UPDATE, dev->mask);
                 u.x0 = ax; u.y0 = ay; u.x1 = ax + tw; u.y1 = ay + th; u.off = off; u.inst = (UINT)tw;
                 p.vp[2] = (float)(q.l - ax); p.vp[3] = (float)(q.t - ay);
-                draw_quad(p, srv, samp, ci, q);
+                draw_quad(p, srv, samp, ci, q, nullptr, 0, nullptr, true);
             }
     }
     /* the brush into the constant buffer; false: nothing to draw */
-    bool setup_brush(ID2D1Brush *b, Params &p, void **srv, void **samp, bool for_op = false)
+    bool setup_brush(ID2D1Brush *b, Params &p, void **srv, void **samp, bool for_op = false, const BrushSpace *space = nullptr)
     {
         memset(&p, 0, sizeof p);
         *srv = nullptr; *samp = nullptr;
         if (for_op) set_op_own(nullptr); else set_srv_own(nullptr);
-        auto c = brush_core(b);
-        if (!c) { set_error(E_INVALIDARG); return false; }
-        if (c->factory != factory) { set_error(D2DERR_WRONG_FACTORY); return false; }
+        auto c_pin = brush_core(b);
+        if (!c_pin) { set_error(E_INVALIDARG); return false; }
+        BrushCore *c = c_pin.get();
+        tt::IUnknown *c_ref = c_pin.ref_obj;
+        c_pin.detach();
+        tt::UnwindUndo c_u(c_ref, pin_release_v);
+        auto done = [&](bool ok) { c_u.end(); pin_release(c_ref); return ok; };
+        if (c->factory != factory) { set_error(D2DERR_WRONG_FACTORY); return done(false); }
         p.misc[0] = std::clamp(c->opacity, 0.f, 1.f);
-        Mat m = mul(c->xf, dev_xf()), inv;
+        Mat m = mul(c->xf, space ? dev_xf_for(*space) : dev_xf()), inv;
         switch (c->kind) {
         case BR_SOLID: {
             float a = c->color.a;
             p.color[0] = c->color.r * a; p.color[1] = c->color.g * a; p.color[2] = c->color.b * a; p.color[3] = a;
-            return true;
+            return done(true);
         }
         case BR_LINEAR: {
-            if (!invert(m, &inv)) return false;
+            if (!invert(m, &inv)) return done(false);
             float dx = c->p1.x - c->p0.x, dy = c->p1.y - c->p0.y, L2 = dx * dx + dy * dy;
             if (L2 > 0) {
                 p.m0[0] = (inv._11 * dx + inv._12 * dy) / L2;
@@ -467,10 +484,10 @@ struct RT {
             *srv = c->stops->srv_for(dev);
             *samp = dev->sampler(true, 0, 0);
             if (*srv) { if (for_op) set_op_own(c->stops); else set_srv_own(c->stops); }
-            return *srv != nullptr;
+            return done(*srv != nullptr);
         }
         case BR_RADIAL: {
-            if (!invert(m, &inv) || c->rx == 0 || c->ry == 0) return false;
+            if (!invert(m, &inv) || c->rx == 0 || c->ry == 0) return done(false);
             float rx = c->rx, ry = c->ry;
             p.m0[0] = inv._11 / rx; p.m0[1] = inv._21 / rx; p.m0[2] = (inv._31 - c->p0.x) / rx;
             p.m1[0] = inv._12 / ry; p.m1[1] = inv._22 / ry; p.m1[2] = (inv._32 - c->p0.y) / ry;
@@ -483,19 +500,28 @@ struct RT {
             *srv = c->stops->srv_for(dev);
             *samp = dev->sampler(true, 0, 0);
             if (*srv) { if (for_op) set_op_own(c->stops); else set_srv_own(c->stops); }
-            return *srv != nullptr;
+            return done(*srv != nullptr);
         }
-        case BR_BITMAP: return bitmap_brush(c.get(), c->bmp, m, p, srv, samp, for_op);
+        case BR_BITMAP: return done(bitmap_brush(c, c->bmp, m, p, srv, samp, for_op));
         case BR_IMAGE: {
-            auto bm = bitmap_of(c->img, factory);
-            if (bm && c->src.left == 0 && c->src.top == 0 && c->src.right == bm->w * 96.f / bm->dpix && c->src.bottom == bm->h * 96.f / bm->dpiy)
-                return bitmap_brush(c.get(), bm.get(), m, p, srv, samp, for_op);
+            auto bm_pin = bitmap_of(c->img, factory);
+            if (bm_pin && c->src.left == 0 && c->src.top == 0 && c->src.right == bm_pin->w * 96.f / bm_pin->dpix && c->src.bottom == bm_pin->h * 96.f / bm_pin->dpiy) {
+                Bitmap *bm = bm_pin.get();
+                tt::IUnknown *bm_ref = bm_pin.ref_obj;
+                bm_pin.detach();
+                tt::UnwindUndo bm_u(bm_ref, pin_release_v);
+                bool ok = bitmap_brush(c, bm, m, p, srv, samp, for_op);
+                bm_u.end();
+                pin_release(bm_ref);
+                return done(ok);
+            }
+            bm_pin.reset();
             Mat t;
-            Bitmap *tile = image_tile(*c, m, &t);
-            return tile && bitmap_brush(c.get(), tile, mul(t, m), p, srv, samp, for_op);
+            Bitmap *tile = image_tile(*c, m, &t, space);
+            return done(tile && bitmap_brush(c, tile, mul(t, m), p, srv, samp, for_op));
         }
         }
-        return false;
+        return done(false);
     }
     /* m: the bitmap's DIPs to device pixels */
     bool bitmap_brush(const BrushCore *c, Bitmap *bm, const Mat &m, Params &p, void **srv, void **samp, bool for_op = false)
@@ -519,14 +545,14 @@ struct RT {
         if (for_op) set_op_own(bm); else set_srv_own(bm);
         return true;
     }
-    Bitmap *image_tile(const BrushCore &c, const Mat &m, Mat *to_brush);
-    template <class F> HRESULT on_texture(Bitmap *t, F draw);   /* draw(scratch) onto the cleared texture */
+    Bitmap *image_tile(const BrushCore &c, const Mat &m, Mat *to_brush, const BrushSpace *space = nullptr);
+    template <class F> HRESULT on_texture(Bitmap *t, F draw, const BrushSpace *space = nullptr);   /* draw(scratch) onto the cleared texture */
     void effects_end_frame();
     /* the alpha of b on top of the brush already in p, until the caller has drawn and clears `opacity`;
      * false: nothing to draw */
-    bool setup_opacity(ID2D1Brush *b, Params &p)
+    bool setup_opacity(ID2D1Brush *b, Params &p, const BrushSpace *space = nullptr)
     {
-        if (!setup_brush(b, op, &op_srv, &op_samp, true)) return false;
+        if (!setup_brush(b, op, &op_srv, &op_samp, true, space)) return false;
         if (op.mode[0] == 0) { p.misc[0] *= op.misc[0] * op.color[3]; return true; }   /* solid: only a factor */
         return use_opacity();
     }
@@ -792,12 +818,18 @@ struct RT {
     /* tint: a colour the pixels are multiplied with (sprites) */
     void draw_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, float alpha, bool linear, const D2D1_RECT_F *src, const D2D1_COLOR_F *tint = nullptr)
     {
-        Params p; D2D1_RECT_F d; Pin<Bitmap> bm;
-        if (!can_draw() || !setup_bitmap(bmp, dst, src, p, &d, &bm)) return;
+        Params p; D2D1_RECT_F d; Pin<Bitmap> bm_pin;
+        if (!can_draw() || !setup_bitmap(bmp, dst, src, p, &d, &bm_pin)) return;
+        Bitmap *bm = bm_pin.get();
+        tt::IUnknown *bm_ref = bm_pin.ref_obj;
+        bm_pin.detach();
+        tt::UnwindUndo bm_u(bm_ref, pin_release_v);
         p.misc[0] = std::clamp(alpha, 0.f, 1.f);
         if (tint) { p.grad[0] = 1 - tint->r * tint->a; p.grad[1] = 1 - tint->g * tint->a; p.grad[2] = 1 - tint->b * tint->a; p.grad[3] = 1 - tint->a; }
-        set_srv_own(bm.get());
+        set_srv_own(bm);
         fill_rect_params(d, p, bm->srv, dev->sampler(linear, 0, 0));
+        bm_u.end();
+        pin_release(bm_ref);
     }
     /* the bitmap's src rectangle stretched to dst (NULL: all of it, at its size) as a brush; false: nothing to draw */
     bool setup_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, const D2D1_RECT_F *src, Params &p, D2D1_RECT_F *out, Pin<Bitmap> *obm)
@@ -840,13 +872,19 @@ struct RT {
     {
         if (!can_draw()) return;
         if (aa != D2D1_ANTIALIAS_MODE_ALIASED) { set_error(D2DERR_WRONG_STATE); return; }   /* as documented */
-        Params p; void *srv, *samp; D2D1_RECT_F d; Pin<Bitmap> bm;
-        if (!setup_brush(b, p, &srv, &samp) || !setup_bitmap(mask, dst, src, op, &d, &bm)) return;
+        Params p; void *srv, *samp; D2D1_RECT_F d; Pin<Bitmap> bm_pin;
+        if (!setup_brush(b, p, &srv, &samp) || !setup_bitmap(mask, dst, src, op, &d, &bm_pin)) return;
+        Bitmap *bm = bm_pin.get();
+        tt::IUnknown *bm_ref = bm_pin.ref_obj;
+        bm_pin.detach();
+        tt::UnwindUndo bm_u(bm_ref, pin_release_v);
         op_srv = bm->srv;
-        set_op_own(bm.get());
+        set_op_own(bm);
         op_samp = dev->sampler(true, 0, 0);
         if (use_opacity()) fill_rect_params(d, p, srv, samp);
         opacity = false;
+        bm_u.end();
+        pin_release(bm_ref);
     }
     /* a glyph's coverage in the atlas (rasterised on first use); false: it does not fit */
     bool glyph_slot(const GlyphKey &k, const Mat &m, GlyphSlot *out, bool *reset, bool *unlocked)
@@ -1264,40 +1302,108 @@ void RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT ble
     set_target(t);
     clips.push_back(std::move(e));
 }
+struct LayerUnwindState {
+    RT *rt;
+    ClipEntry e;
+    UINT32 saved_blend;
+    bool restore_state = false;
+};
+static void layer_unwind_cleanup(void *p)
+{
+    auto *st = static_cast<LayerUnwindState *>(p);
+    if (!st) return;
+    tt::UnwindUndo again(st, layer_unwind_cleanup);
+    if (!tt_unwind_ending) {
+        FLock l(st->rt->factory);
+        if (st->restore_state) {
+            st->restore_state = false;
+            st->rt->blend = st->saved_blend;
+            st->rt->opacity = false;
+        }
+        if (st->e.tex) {
+            Bitmap *lt = st->e.tex;
+            st->e.tex = nullptr;
+            if (tt::try_vec_grow(st->rt->pool, st->rt->pool.size() + 1)) {
+                st->rt->pool.push_back(lt);
+                if (st->rt->pool.size() > st->rt->pool_max) {
+                    Bitmap *ev = st->rt->pool.front();
+                    st->rt->pool.erase(st->rt->pool.begin());
+                    ev->Release();
+                }
+            } else {
+                lt->Release();
+            }
+        }
+        if (st->e.opacity_brush) {
+            ID2D1Brush *ob = st->e.opacity_brush;
+            st->e.opacity_brush = nullptr;
+            ob->Release();
+        }
+        if (st->e.layer_obj) {
+            Layer *lo = st->e.layer_obj;
+            st->e.layer_obj = nullptr;
+            lo->in_use = false;
+            lo->Release();
+        }
+    }
+    again.end();
+    delete st;
+}
 void RT::unwind_layer(ClipEntry &e, bool composite)
 {
     Bitmap *layer_tex = e.tex;
     /* back to the previous target (set_target adds a reference; drop the one the entry held) */
     set_target(e.saved);
     e.saved->Release();
+    e.saved = nullptr;
     if (composite && !(e.has_mask && e.mask.a.empty())) {
+        auto *st = new (std::nothrow) LayerUnwindState{ this, std::move(e), blend, false };
+        if (!st) {
+            set_error(E_OUTOFMEMORY);
+            if (tt::try_vec_grow(pool, pool.size() + 1)) {
+                pool.push_back(layer_tex);
+                if (pool.size() > pool_max) { Bitmap *ev = pool.front(); pool.erase(pool.begin()); ev->Release(); }
+            } else {
+                layer_tex->Release();
+            }
+            if (e.opacity_brush) e.opacity_brush->Release();
+            if (e.layer_obj) { e.layer_obj->in_use = false; e.layer_obj->Release(); }
+            return;
+        }
+        tt::UnwindUndo st_u(st, layer_unwind_cleanup);
         Params p;
         memset(&p, 0, sizeof p);
         p.m0[0] = 1.0f / layer_tex->w; p.m1[1] = 1.0f / layer_tex->h;
         p.mode[0] = 3;
-        p.misc[0] = e.opacity;
+        p.misc[0] = st->e.opacity;
         p.misc[3] = fmt_linear(layer_tex->pf.format) ? 1.f : 0.f;
         ClipInfo ci;
-        UINT32 saved_blend = blend;
-        blend = e.blend;
+        st->restore_state = true;
         bool visible = true;
-        if (e.opacity_brush) {
-            auto swap = [&] { std::swap(xf, e.brush_xf); std::swap(unit, e.brush_unit); std::swap(dpix, e.brush_dpix); std::swap(dpiy, e.brush_dpiy); };
-            swap();
-            visible = setup_opacity(e.opacity_brush, p);
-            swap();
+        if (st->e.opacity_brush) {
+            BrushSpace bs = { st->e.brush_xf, st->e.brush_unit, st->e.brush_dpix, st->e.brush_dpiy };
+            visible = setup_opacity(st->e.opacity_brush, p, &bs);
         }
         if (visible && clip_info(ci, false)) {
             void *samp = dev->sampler(false, 0, 0);
+            blend = st->e.blend;
             set_srv_own(layer_tex);
-            if (e.has_mask) draw_mask(p, layer_tex->srv, samp, ci, e.mask);
+            if (st->e.has_mask) draw_mask(p, layer_tex->srv, samp, ci, st->e.mask);
             else draw_quad(p, layer_tex->srv, samp, ci, ci.sc);
         }
-        blend = saved_blend;
+        blend = st->saved_blend;
         opacity = false;
+        st->restore_state = false;
+        st_u.end();
+        layer_unwind_cleanup(st);
+        return;
     }
-    pool.push_back(layer_tex);
-    if (pool.size() > pool_max) { pool.front()->Release(); pool.erase(pool.begin()); }   /* the target's size may never come back */
+    if (tt::try_vec_grow(pool, pool.size() + 1)) {
+        pool.push_back(layer_tex);
+        if (pool.size() > pool_max) { Bitmap *ev = pool.front(); pool.erase(pool.begin()); ev->Release(); }   /* the target's size may never come back */
+    } else {
+        layer_tex->Release();
+    }
     if (e.opacity_brush) e.opacity_brush->Release();
     if (e.layer_obj) { e.layer_obj->in_use = false; e.layer_obj->Release(); }
 }
@@ -1402,6 +1508,7 @@ HRESULT RT::readback(BYTE *dst, UINT pitch)
     rs->stg = staging; staging = nullptr;
     tt::UnwindUndo rsu(rs, readback_state_cleanup);
     void *keep_stg = nullptr;
+    tt::UnwindUndo keep_u(nullptr, d3d::rel_unwind);
     HRESULT hr = S_OK;
     {
         FUnlock unl(factory);
@@ -1423,15 +1530,18 @@ HRESULT RT::readback(BYTE *dst, UINT pitch)
                 d3d::unmap(rs->dev->ctx, rs->stg);
             }
         }
-        if (SUCCEEDED(hr)) { keep_stg = rs->stg; rs->stg = nullptr; }
+        if (SUCCEEDED(hr)) { keep_stg = rs->stg; rs->stg = nullptr; keep_u.held(keep_stg); }
         rsu.end();
         readback_state_cleanup(rs);
     }
     if (keep_stg) {
-        if (!staging && target == tgt_ptr && width() == w && height() == h && target->pf.format == fmt)
+        if (!staging && target == tgt_ptr && width() == w && height() == h && target->pf.format == fmt) {
             staging = keep_stg;
-        else
+            keep_u.end();
+        } else {
+            keep_u.end();
             d3d::release(keep_stg);
+        }
     }
     return hr;
 }
@@ -1472,8 +1582,7 @@ void RT::begin_draw()
             IWICBitmapLock_ *old = wic_lock;
             wic_lock = nullptr;
             FUnlock u(factory);
-            tt::AppCall ac;
-            old->Release();
+            if (tt_probe_com_iface(old, 3, true)) { tt::AppCall ac; old->Release(); }
         }
         if (drawing && wic && target && target->wic_target) {
             WICRect r = { 0, 0, (INT)width(), (INT)height() };
@@ -1482,6 +1591,12 @@ void RT::begin_draw()
             UINT stride = 0, size = 0;
             BYTE *data = nullptr;
             HRESULT hr = E_INVALIDARG;
+            tt::UnwindUndo lk_u(nullptr, [](void *p) {
+                if (p && !tt_unwind_ending) {
+                    FUnlock u(t_flock_factory);
+                    if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; static_cast<IWICBitmapLock_ *>(p)->Release(); }
+                }
+            });
             {
                 FUnlock u(factory);
                 if (tt_probe_com_iface(wb, 11, true)) {
@@ -1498,7 +1613,7 @@ void RT::begin_draw()
                             refs.hold(lk, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((IWICBitmapLock_ *)p)->Release(); } });
                             { tt::AppCall ac; hr = lk->GetStride(&stride); }
                             if (SUCCEEDED(hr)) { tt::AppCall ac; hr = lk->GetDataPointer(&size, &data); }
-                            if (SUCCEEDED(hr)) refs.give(lk);
+                            if (SUCCEEDED(hr)) { lk_u.held(lk); refs.give(lk); }
                             else lk = nullptr;
                         }
                     } else {
@@ -1511,16 +1626,16 @@ void RT::begin_draw()
                     IWICBitmapLock_ *old = wic_lock;
                     wic_lock = nullptr;
                     FUnlock u(factory);
-                    tt::AppCall ac;
-                    old->Release();
+                    if (tt_probe_com_iface(old, 3, true)) { tt::AppCall ac; old->Release(); }
                 }
                 if (!drawing || !target || !target->wic_target || (INT)width() != r.Width || (INT)height() != r.Height) {
+                    lk_u.end();
                     FUnlock u(factory);
-                    tt::AppCall ac;
-                    lk->Release();
+                    if (tt_probe_com_iface(lk, 3, true)) { tt::AppCall ac; lk->Release(); }
                     return;
                 }
                 wic_lock = lk;
+                lk_u.end();
                 hr = wic_lock_fits(width(), height(), stride, size, data);
                 if (SUCCEEDED(hr) && target->tex) {
                     if (!tt_mem_readable(data, size)) set_error(E_INVALIDARG);
@@ -3722,8 +3837,12 @@ template <class I> struct DCFront : RTFront<I> {
     void WINAPI DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n, ID2D1Bitmap *bmp, UINT32 interp, UINT32 options) override
     {
         ComPin self_pin(r->self);
-        tt::ComPtr<tt::IUnknown> sb_pin;
-        auto bm = bitmap_of(bmp);
+        ComPin bm_pin;
+        Bitmap *bm = nullptr;
+        {
+            auto b = bitmap_of(bmp);
+            if (b) { bm = b.get(); bm_pin.pin(static_cast<ID2D1Bitmap1 *>(bm)); }
+        }
         RTL;
         if (interp > 1 /* D2D1_BITMAP_INTERPOLATION_MODE_LINEAR */ || options > 1 /* D2D1_SPRITE_OPTIONS_CLAMP_TO_SOURCE_RECTANGLE */) {
             r->set_error(E_INVALIDARG);
@@ -3732,16 +3851,33 @@ template <class I> struct DCFront : RTFront<I> {
         RECORD(sprites(batch, start, n, bmp, interp, options));
         if (!r->can_draw()) return;
         if (r->aa != D2D1_ANTIALIAS_MODE_ALIASED) { r->set_error(D2DERR_WRONG_STATE); return; }   /* as documented, like FillMesh */
-        const Sprite *s;
-        HRESULT hr = sprites_of(batch, r->dev, start, n, &s, &sb_pin);
-        if (SUCCEEDED(hr) && !bm) hr = E_INVALIDARG;
-        if (SUCCEEDED(hr) && bm->dev->factory != r->factory) hr = D2DERR_WRONG_FACTORY;
-        if (SUCCEEDED(hr) && bm->dev->dev != r->dev->dev) hr = D2DERR_WRONG_RESOURCE_DOMAIN;
-        if (FAILED(hr)) { r->set_error(hr); return; }
+        tt::BoxVec<Sprite> copy;
+        {
+            tt::ComPtr<tt::IUnknown> sb_pin;
+            const Sprite *s = nullptr;
+            HRESULT hr = sprites_of(batch, r->dev, start, n, &s, &sb_pin);
+            if (SUCCEEDED(hr) && !bm) hr = E_INVALIDARG;
+            if (SUCCEEDED(hr) && bm->dev->factory != r->factory) hr = D2DERR_WRONG_FACTORY;
+            if (SUCCEEDED(hr) && bm->dev->dev != r->dev->dev) hr = D2DERR_WRONG_RESOURCE_DOMAIN;
+            if (FAILED(hr)) { r->set_error(hr); return; }
+            if (n) {
+                if (!copy.v || !tt::try_vec_grow(*copy.v, n)) { r->set_error(E_OUTOFMEMORY); return; }
+                copy.v->assign(s, s + n);
+            }
+        }
+        if (!n) return;
+        struct XfGuard { RT *rt; Mat xf; };
+        auto *xfg = new (std::nothrow) XfGuard{ r, r->xf };
+        if (!xfg) { r->set_error(E_OUTOFMEMORY); return; }
+        tt::UnwindUndo xf_u(xfg, [](void *p) {
+            auto *g = static_cast<XfGuard *>(p);
+            if (!tt_unwind_ending) { FLock l(g->rt->factory); g->rt->xf = g->xf; }
+            delete g;
+        });
         float kx = 96.f / bm->dpix, ky = 96.f / bm->dpiy;   /* source pixels to the bitmap's DIPs */
-        Mat xf = r->xf;
+        Mat xf = xfg->xf;
         for (UINT32 i = 0; i < n; i++) {
-            const Sprite &sp = s[i];
+            const Sprite &sp = (*copy.v)[i];
             D2D1_RECT_F src = { sp.src.left * kx, sp.src.top * ky, sp.src.right * kx, sp.src.bottom * ky };
             bool whole = !memcmp(&sp.src, &SPRITE_WHOLE, sizeof sp.src);
             r->xf = mul(sp.xf, xf);
@@ -3768,6 +3904,8 @@ template <class I> struct DCFront : RTFront<I> {
             r->draw_bitmap(bmp, &sp.dst, 1, interp != 0, whole ? nullptr : &src, &sp.color);
         }
         r->xf = xf;
+        xf_u.end();
+        delete xfg;
     }
     HRESULT WINAPI CreateSvgGlyphStyle(tt::IUnknown **out) override { return svg_glyph_style_create(r->factory, out); }
     /* the SVG glyph style and palette only change SVG and colour glyphs, which are drawn as outlines here */
@@ -4550,7 +4688,7 @@ struct TileAxis {
         }
     }
 };
-template <class F> HRESULT RT::on_texture(Bitmap *t, F draw)
+template <class F> HRESULT RT::on_texture(Bitmap *t, F draw, const BrushSpace *space)
 {
     if (!scratch) {
         scratch = new (std::nothrow) ContextObj();
@@ -4565,7 +4703,7 @@ template <class F> HRESULT RT::on_texture(Bitmap *t, F draw)
     RT &s = scratch->core;
     s.set_target(t);
     s.outer = this;
-    s.dpix = dpix; s.dpiy = dpiy; s.unit = unit;   /* for lists with pixel units */
+    s.dpix = space ? space->dpix : dpix; s.dpiy = space ? space->dpiy : dpiy; s.unit = space ? space->unit : unit;   /* for lists with pixel units */
     s.error = S_OK;
     s.drawing = true;
     dev->tiles++;
@@ -4611,7 +4749,7 @@ void RT::effects_end_frame()
  * Drawn again for every use: what a list or bitmap shows may have changed. m: brush to device;
  * to_brush: the tile's texels to the brush. NULL: nothing to draw.
  * shortcut: a repeated list is at most 4096 texels wide, then stretched; draw the visible repeats if that shows. */
-Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush)
+Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush, const BrushSpace *space)
 {
     double w = (double)c.src.right - c.src.left, h = (double)c.src.bottom - c.src.top;
     Mat inv;
@@ -4626,6 +4764,7 @@ Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush)
     TileAxis y(h, sy, c.exy == 0, vis.top, vis.bottom, c.exy == 0 ? whole : fmax(repeat, bm ? bm->h : 0));
 
     bool deep = fmt_linear(target->pf.format) || (bm && bm->pf.format != DXGI_FORMAT_B8G8R8A8_UNORM_ && bm->pf.format != DXGI_FORMAT_B8G8R8X8_UNORM_ && bm->pf.format != DXGI_FORMAT_R8G8B8A8_UNORM_);
+    bm.reset();
     D2D1_PIXEL_FORMAT f = { deep ? (UINT32)FMT_RGBA16F : (UINT32)DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
     Bitmap *t = nullptr;
     for (size_t i = 0; i < tiles.size(); i++)
@@ -4636,12 +4775,14 @@ Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush)
         if (tiles.size() >= 4) { tiles.front()->Release(); tiles.erase(tiles.begin()); }   /* commands keep their textures */
     }
     tiles.push_back(t);
+    UINT32 u = space ? space->unit : unit;
+    float dx = space ? space->dpix : dpix, dy = space ? space->dpiy : dpiy;
     HRESULT hr = on_texture(t, [&](ContextObj &s) {
-        bool px = unit == D2D1_UNIT_MODE_PIXELS;
-        double ux = px ? 1 : 96 / dpix, uy = px ? 1 : 96 / dpiy;
+        bool px = u == D2D1_UNIT_MODE_PIXELS;
+        double ux = px ? 1 : 96 / dx, uy = px ? 1 : 96 / dy;
         s.core.xf = { (float)(x.k * ux), 0, 0, (float)(y.k * uy), (float)((-c.src.left * x.k - x.first) * ux), (float)((-c.src.top * y.k - y.first) * uy) };
         s.DrawImage(c.img, nullptr, nullptr, c.interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-    });
+    }, space);
     if (FAILED(hr)) { set_error(hr); return nullptr; }
     *to_brush = { (float)(1 / x.k), 0, 0, (float)(1 / y.k), (float)(x.first / x.k), (float)(y.first / y.k) };
     return t;

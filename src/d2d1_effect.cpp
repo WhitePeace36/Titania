@@ -2107,35 +2107,43 @@ public:
         if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_INVALIDARG;
         if (!buf || !size || !tt_mem_readable(buf, size)) return E_INVALIDARG;
         GUID g = *pid;
+        Device *d = dev_;
+        d->AddRef();
+        tt::UnwindUndo dev_u(static_cast<ID2D1Device7 *>(d), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+        HRESULT hr = S_OK;
+        bool found = false;
         {
-            FLock l(dev_->factory);
-            for (const auto &s : dev_->loaded_shaders) if (s.id == g) return S_OK;
+            FLock l(d->factory);
+            for (const auto &s : d->loaded_shaders) if (s.id == g) { found = true; break; }
         }
+        if (found) { dev_u.end(); d->Release(); return S_OK; }
         tt::BoxVec<BYTE> copy;
-        if (!copy.v || !tt::try_vec_grow(*copy.v, size)) return E_OUTOFMEMORY;
+        if (!copy.v || !tt::try_vec_grow(*copy.v, size)) { dev_u.end(); d->Release(); return E_OUTOFMEMORY; }
         copy.v->assign(buf, buf + size);
-        if (!dxbc_is_stage(copy.v->data(), size, stage)) return E_INVALIDARG;
+        if (!dxbc_is_stage(copy.v->data(), size, stage)) { dev_u.end(); d->Release(); return E_INVALIDARG; }
         void *ps = nullptr;
-        if (stage == 0 && dev_->dev) {
-            Device *d = dev_;
-            d->AddRef();
-            tt::UnwindUndo dev_u(static_cast<ID2D1Device7 *>(d), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
+        if (stage == 0 && d->dev) {
             if (FAILED(d3d::create_ps(d->dev, copy.v->data(), size, &ps))) ps = nullptr;
-            dev_u.end();
-            d->Release();
         }
         tt::UnwindUndo ps_u(ps, d3d::rel_unwind);
         bool dup = false;
         {
-            FLock l(dev_->factory);
-            for (const auto &s : dev_->loaded_shaders) {
+            FLock l(d->factory);
+            for (const auto &s : d->loaded_shaders) {
                 if (s.id == g) { dup = true; break; }
             }
-            if (!dup) dev_->loaded_shaders.push_back({ g, stage, ps });
+            if (!dup) {
+                if (tt::try_vec_grow(d->loaded_shaders, d->loaded_shaders.size() + 1))
+                    d->loaded_shaders.push_back({ g, stage, ps });
+                else
+                    hr = E_OUTOFMEMORY;
+            }
         }
         ps_u.end();
-        if (dup && ps) d3d::release(ps);
-        return S_OK;
+        if ((dup || FAILED(hr)) && ps) d3d::release(ps);
+        dev_u.end();
+        d->Release();
+        return hr;
     }
     HRESULT WINAPI LoadPixelShader(const GUID &id, const BYTE *buf, UINT32 size) override { return load_shader_common(id, buf, size, 0); }
     HRESULT WINAPI LoadVertexShader(const GUID &id, const BYTE *buf, UINT32 size) override { return load_shader_common(id, buf, size, 1); }
@@ -3339,6 +3347,7 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
                 {
                     FLock l(ce->dev->factory);
                     if (tmp->rtv && ce->dev->opacity_pipeline()) {
+                        void *samp = ce->dev->sampler(false, 0, 0);
                         if (ce->dev->full()) ce->dev->submit();
                         ce->dev->keep_owner(tmp);
                         auto &t = ce->dev->record(Device::C_TARGET, tmp->rtv);
@@ -3352,7 +3361,7 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
                         p.quad[0] = 0; p.quad[1] = 0; p.quad[2] = (float)bw; p.quad[3] = (float)bh;
                         size_t off = ce->dev->push_data(&p, sizeof p);
                         if (in0) ce->dev->keep_owner(in0);
-                        auto &c = ce->dev->record(Device::C_DRAW, nullptr, in0 ? in0->srv : nullptr, ce->dev->sampler(false, 0, 0));
+                        auto &c = ce->dev->record(Device::C_DRAW, nullptr, in0 ? in0->srv : nullptr, samp);
                         c.off = off;
                         c.blend = D2D1_PRIMITIVE_BLEND_COPY;
                         c.x0 = 0; c.y0 = 0; c.x1 = (int)bw; c.y1 = (int)bh;

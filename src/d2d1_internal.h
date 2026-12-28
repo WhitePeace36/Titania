@@ -1332,7 +1332,7 @@ struct Bitmap final : Com<Bitmap, ID2D1Bitmap1> {
     UINT32 w = 0, h = 0, options = 0;
     D2D1_PIXEL_FORMAT pf = {};
     float dpix = 96, dpiy = 96;
-    uint8_t map_state = 0;   /* 0=unmapped, 1=mapping, 2=mapped */
+    uint8_t map_state = 0;   /* 0=unmapped, 1=mapping/unmapping, 2=mapped */
     bool wic_target = false;
     ColorContext *color = nullptr;
     tt::IUnknown *shared_lock = nullptr;

@@ -20102,3 +20102,14 @@ src/user32_geom.cpp                   ^test_h28_wsi_gfx_ui_1440\b
 src/user32_ui_ext.cpp                 ^test_h28_wsi_gfx_ui_1440\b
 src/user32_dwm_band_ext.cpp           ^test_h28_wsi_gfx_ui_1440\b
 tests/test_h28_wsi_gfx_ui_1440.c      ^test_h28_wsi_gfx_ui_1440\b
+
+# test_h28_recent_diff_1440: Bug Hunt 28 recent-diff fixes (H28-RD-01..10)
+src/d2d1.cpp                          ^test_h28_recent_diff_1440\b
+src/d2d1_internal.h                   ^test_h28_recent_diff_1440\b
+src/d2d1_target.cpp                   ^test_h28_recent_diff_1440\b
+src/d2d1_effect.cpp                   ^test_h28_recent_diff_1440\b
+src/d2d1_effect_render.cpp            ^test_h28_recent_diff_1440\b
+src/d3dkmt.cpp                        ^test_h28_recent_diff_1440\b
+src/session.cpp                       ^test_h28_recent_diff_1440\b
+src/winscard.cpp                      ^test_h28_recent_diff_1440\b
+tests/test_h28_recent_diff_1440.c     ^test_h28_recent_diff_1440\b
