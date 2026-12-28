@@ -6,6 +6,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <wincred.h>
+#include <winsafer.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -293,8 +294,33 @@ static void test_lsa(HMODULE adv)
     oa.Length = sizeof(oa);
     HANDLE pol = NULL;
     CHECK(fOpenSce(NULL, NULL, 0x000F0FFF, &pol) == (LONG)0xC000000D, "LsaOpenPolicySce NULL oa fails");
-    CHECK(fOpenSce(NULL, &oa, 0x000F0FFF /* POLICY_ALL_ACCESS */, &pol) == 0 && pol != NULL, "LsaOpenPolicySce succeeds");
+    CHECK(fOpenSce(NULL, &oa, 0x000F0FFF /* POLICY_ALL_ACCESS */, &pol) == (LONG)0xC0000061 && pol == NULL,
+          "LsaOpenPolicySce requires SeSecurityPrivilege");
+    HANDLE ptok = NULL;
+    LUID sec_luid = { 0, 0 };
+    BOOL sec_priv_on = FALSE;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &ptok) &&
+        LookupPrivilegeValueW(NULL, L"SeSecurityPrivilege", &sec_luid)) {
+        TOKEN_PRIVILEGES tp;
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = sec_luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        sec_priv_on = AdjustTokenPrivileges(ptok, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS;
+    }
+    CHECK(sec_priv_on, "enable SeSecurityPrivilege for LsaOpenPolicySce");
+    SetLastError(SENTINEL);
+    CHECK(fOpenSce(NULL, &oa, 0x000F0FFF /* POLICY_ALL_ACCESS */, &pol) == 0 && pol != NULL, "LsaOpenPolicySce succeeds with SeSecurityPrivilege");
     CHECK(GetLastError() == SENTINEL, "LsaOpenPolicySce preserves LastError");
+    if (ptok) {
+        if (sec_priv_on) {
+            TOKEN_PRIVILEGES tp;
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Luid = sec_luid;
+            tp.Privileges[0].Attributes = 0;
+            AdjustTokenPrivileges(ptok, FALSE, &tp, 0, NULL, NULL);
+        }
+        CloseHandle(ptok);
+    }
 
     /* Account lifecycle: create, collision, open, privileges, quotas, system access */
     SID_IDENTIFIER_AUTHORITY nt_auth = SECURITY_NT_AUTHORITY;
@@ -382,11 +408,8 @@ static void test_lsa(HMODULE adv)
 
     /* M3: Zero-access policy handle rejected on LsaQuerySecurityObject/LsaSetSecurityObject; ACCESS_SYSTEM_SECURITY preserved */
     HANDLE pol_zero = NULL, pol_sacl = NULL;
-    CHECK(fOpenSce(NULL, &oa, 0, &pol_zero) == 0 && pol_zero != NULL, "LsaOpenPolicySce zero-access");
     PSECURITY_DESCRIPTOR qsd = NULL;
-    CHECK(fQuerySec(pol_zero, DACL_SECURITY_INFORMATION, &qsd) == (LONG)0xC0000022 && qsd == NULL,
-          "LsaQuerySecurityObject zero-access -> ACCESS_DENIED");
-    /* Win11 26100 (own-tests/table.tsv:394): ACCESS_SYSTEM_SECURITY requires SeSecurityPrivilege */
+    /* Win11 26100: LsaOpenPolicySce requires SeSecurityPrivilege */
     CHECK(fOpenSce(NULL, &oa, ACCESS_SYSTEM_SECURITY, &pol_sacl) == (LONG)0xC0000061 && pol_sacl == NULL,
           "LsaOpenPolicySce ACCESS_SYSTEM_SECURITY without SeSecurityPrivilege -> PRIVILEGE_NOT_HELD");
     {
@@ -399,6 +422,9 @@ static void test_lsa(HMODULE adv)
             tp_s.Privileges[0].Luid = sec_luid;
             tp_s.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
             AdjustTokenPrivileges(ptok_s, FALSE, &tp_s, 0, NULL, NULL);
+            CHECK(fOpenSce(NULL, &oa, 0, &pol_zero) == 0 && pol_zero != NULL, "LsaOpenPolicySce zero-access");
+            CHECK(fQuerySec(pol_zero, DACL_SECURITY_INFORMATION, &qsd) == (LONG)0xC0000022 && qsd == NULL,
+                  "LsaQuerySecurityObject zero-access -> ACCESS_DENIED");
             CHECK(fOpenSce(NULL, &oa, ACCESS_SYSTEM_SECURITY, &pol_sacl) == 0 && pol_sacl != NULL,
                   "LsaOpenPolicySce ACCESS_SYSTEM_SECURITY with SeSecurityPrivilege");
             CHECK(fQuerySec(pol_sacl, SACL_SECURITY_INFORMATION, &qsd) == 0 && qsd != NULL && IsValidSecurityDescriptor(qsd),
@@ -763,7 +789,13 @@ static void test_safer_codeauthz(HMODULE adv)
     CHECK(fCloseC(lvl), "CloseCodeAuthzLevel");
 
     PVOID id_lvl = NULL;
-    CHECK(fIdentC(0, NULL, &id_lvl, NULL) && id_lvl != NULL, "IdentifyCodeAuthzLevelW");
+    CHECK(!fIdentC(0, NULL, &id_lvl, NULL) && GetLastError() == ERROR_INVALID_PARAMETER && id_lvl == NULL,
+          "IdentifyCodeAuthzLevelW(0, NULL) rejected");
+    SAFER_CODE_PROPERTIES scp;
+    memset(&scp, 0, sizeof(scp));
+    scp.cbSize = sizeof(scp);
+    scp.dwCheckFlags = SAFER_CRITERIA_URLZONE;
+    CHECK(fIdentC(1, &scp, &id_lvl, NULL) && id_lvl != NULL, "IdentifyCodeAuthzLevelW");
     CHECK(fCloseC(id_lvl), "CloseCodeAuthzLevel identified");
 
     /* Saferi* helpers */

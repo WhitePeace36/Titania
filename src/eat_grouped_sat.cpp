@@ -1979,6 +1979,7 @@ static WINAPI BOOLEAN tt_AuditEnumerateCategories(sat_guid **pp_cats, ULONG *p_c
     for (ULONG i = 0; i < n; i++) arr[i] = kAuditCats[i].guid;
     *pp_cats = arr;
     *p_count = n;
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -2015,6 +2016,7 @@ static WINAPI BOOLEAN tt_AuditEnumerateSubCategories(const sat_guid *cat_guid, B
     memcpy(arr, matches.data(), matches.size() * sizeof(sat_guid));
     *pp_subs = arr;
     *p_count = (ULONG)matches.size();
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -2034,6 +2036,7 @@ static WINAPI BOOLEAN tt_AuditLookupCategoryNameW(const sat_guid *cat_guid, WCHA
             WCHAR *p = heap_dup_wstr(c.name);
             if (!p) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
             *ppsz_name = p;
+            tt_set_last_error(0);
             return TRUE;
         }
     }
@@ -2057,6 +2060,7 @@ static WINAPI BOOLEAN tt_AuditLookupSubCategoryNameW(const sat_guid *sub_guid, W
             WCHAR *p = heap_dup_wstr(s.name);
             if (!p) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
             *ppsz_name = p;
+            tt_set_last_error(0);
             return TRUE;
         }
     }
@@ -2090,6 +2094,7 @@ static WINAPI BOOLEAN tt_AuditSetSystemPolicy(const audit_policy_info *policy, U
         memcpy(&pi, &policy[i], sizeof(pi));
         tt_audit_sys_policy_set(&pi.SubCategoryGuid, pi.AuditingInformation);
     }
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -2103,6 +2108,7 @@ static WINAPI BOOLEAN tt_AuditEnumeratePerUserPolicy(void **pp_sid_array)
     auto *arr = (policy_audit_sid_array *)tt_heap_alloc(sizeof(policy_audit_sid_array), true);
     if (!arr) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     *pp_sid_array = arr;
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -2127,6 +2133,7 @@ static WINAPI BOOLEAN tt_AuditQueryPerUserPolicy(const void *sid, const sat_guid
         tt_audit_lookup_category_for_sub(&out[i].SubCategoryGuid, &out[i].CategoryGuid);
     }
     *pp_policy = out;
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -2139,6 +2146,7 @@ static WINAPI BOOLEAN tt_AuditSetPerUserPolicy(const void *sid, const audit_poli
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -2163,6 +2171,7 @@ static WINAPI BOOLEAN tt_AuditComputeEffectivePolicyBySid(const void *sid, const
         tt_audit_lookup_category_for_sub(&out[i].SubCategoryGuid, &out[i].CategoryGuid);
     }
     *pp_policy = out;
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -2174,6 +2183,7 @@ static WINAPI BOOLEAN tt_AuditQueryGlobalSaclW(const WCHAR *obj_type, void **pp_
         return FALSE;
     }
     *pp_acl = nullptr;
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -2185,6 +2195,7 @@ static WINAPI BOOLEAN tt_AuditSetGlobalSaclW(const WCHAR *obj_type, void *p_acl)
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -2203,6 +2214,7 @@ static WINAPI BOOLEAN tt_AuditQuerySecurity(DWORD sec_info, void **pp_sd)
     uint16_t ctrl = 0x8000u; /* SE_SELF_RELATIVE */
     memcpy(sd + 2, &ctrl, 2);
     *pp_sd = sd;
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -2213,6 +2225,7 @@ static WINAPI BOOLEAN tt_AuditSetSecurity(DWORD sec_info, void *p_sd)
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
+    tt_set_last_error(0);
     return TRUE;
 }
 

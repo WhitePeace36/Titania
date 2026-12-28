@@ -228,7 +228,7 @@ static void test_family1_documented(HMODULE adv)
     CHECK(!pEnd(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
 
     TT_OP_START st = { 99, 1, 0 };
-    CHECK(!pStart(&st) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!pStart(&st) && GetLastError() == ERROR_REVISION_MISMATCH);
     st.Version = 1; st.Flags = 0xFF;
     CHECK(!pStart(&st) && GetLastError() == ERROR_INVALID_PARAMETER);
 

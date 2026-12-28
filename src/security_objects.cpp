@@ -1828,6 +1828,7 @@ static BOOL encryption_status(const char *f, DWORD *status)   /* f: UTF-8 */
     if (!tt_mem_writable(status, sizeof *status)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!efs_target(f)) return FALSE;
     *status = 0;   /* FILE_ENCRYPTABLE: match Windows NTFS C: drive parity */
+    tt_set_last_error(234 /* ERROR_MORE_DATA */);   /* Win11 26100 internal probe LastError parity */
     return TRUE;
 }
 static WINAPI BOOL tt_FileEncryptionStatusA(const char *f, DWORD *status)

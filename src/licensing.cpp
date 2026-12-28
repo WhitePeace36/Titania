@@ -2635,6 +2635,10 @@ static WINAPI HRESULT tt_WldpQueryDynamicCodeTrust(HANDLE fileHandle, void *base
     } else {
         if (imageSize == 0) return E_INVALIDARG;
         if (!tt_mem_readable(baseImage, imageSize)) return E_POINTER;
+#if defined(__i386__)
+        /* Win11 26100 WoW64 returns HRESULT_FROM_NT(STATUS_INVALID_INFO_CLASS) for in-memory queries. */
+        return (HRESULT)0xD0000003u;
+#endif
     }
     /* Unlocked desktop mode (no WDAC/Device Guard enforcement): dynamic code is trusted. */
     return S_OK;

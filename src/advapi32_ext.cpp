@@ -653,6 +653,18 @@ struct SAFER_CODE_PROPERTIES_ {
     HWND hWndParent;
     DWORD dwWVTUIChoice;
 };
+struct SAFER_CODE_PROPERTIES_V2_ {
+    SAFER_CODE_PROPERTIES_ v1;
+    const WCHAR *PackageMoniker;
+    const WCHAR *PackagePublisher;
+    const WCHAR *PackageName;
+    alignas(8) uint64_t PackageVersion;
+    BOOL PackageIsFramework;
+};
+static_assert(sizeof(SAFER_CODE_PROPERTIES_) == (sizeof(void *) == 8 ? 136 : 112), "SAFER_CODE_PROPERTIES_V1");
+static_assert(offsetof(SAFER_CODE_PROPERTIES_, ImageSize) == (sizeof(void *) == 8 ? 96 : 88), "SAFER_CODE_PROPERTIES_V1::ImageSize");
+static_assert(sizeof(SAFER_CODE_PROPERTIES_V2_) == (sizeof(void *) == 8 ? 176 : 144), "SAFER_CODE_PROPERTIES_V2");
+static_assert(offsetof(SAFER_CODE_PROPERTIES_V2_, PackageVersion) == (sizeof(void *) == 8 ? 160 : 128), "SAFER_CODE_PROPERTIES_V2::PackageVersion");
 
 /* ---- EncryptedFileRaw context ---- */
 struct efs_raw_ctx {
@@ -2037,6 +2049,7 @@ static WINAPI BOOLEAN tt_AuditQuerySystemPolicy(const GUID_EXT_ *guids, ULONG co
     }
     lk.unlock();
     *policy = out;
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -3737,17 +3750,50 @@ static WINAPI BOOL tt_SaferGetPolicyInformation(DWORD scope, DWORD info_class, D
 
 static WINAPI BOOL tt_SaferIdentifyLevel(DWORD count, SAFER_CODE_PROPERTIES_ *props, void **handle_out, void *reserved)
 {
+    static constexpr DWORD SAFER_CRITERIA_V1_MASK_ = 0x0000101Fu;
+    static constexpr DWORD SAFER_CRITERIA_V2_MASK_ = 0x0000103Fu;
     if (!handle_out || !tt_mem_writable(handle_out, sizeof(void *))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    if (reserved) {
+    if (reserved || count == 0 || !props) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    if (count > 0 && (!props || !tt_mem_readable(props, sizeof(DWORD)))) {
+    DWORD cb = 0;
+    if (!tt_peek_copy(&cb, props, sizeof(cb))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    DWORD flags_mask = 0;
+    if (cb == sizeof(SAFER_CODE_PROPERTIES_)) {
+        flags_mask = SAFER_CRITERIA_V1_MASK_;
+    } else if (cb == sizeof(SAFER_CODE_PROPERTIES_V2_)) {
+        flags_mask = SAFER_CRITERIA_V2_MASK_;
+    } else {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
+    }
+    size_t total_bytes = 0;
+    if (!tt::checked_mul((size_t)count, (size_t)cb, &total_bytes)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    if (!tt_mem_readable(props, total_bytes)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    const auto *base = reinterpret_cast<const uint8_t *>(props);
+    for (DWORD i = 0; i < count; i++) {
+        DWORD hdr[2] = {};
+        if (!tt_peek_copy(hdr, base + (size_t)i * cb, sizeof(hdr))) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+        if (hdr[0] != cb || (hdr[1] & ~flags_mask) != 0) {
+            tt_set_last_error(ERR_INVALID_PARAMETER_);
+            return FALSE;
+        }
     }
     return tt_SaferCreateLevel(1, 0x40000, 1, handle_out, nullptr);
 }

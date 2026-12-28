@@ -776,7 +776,11 @@ static void test_wldp(void *bad)
 
     /* WldpQueryDynamicCodeTrust & WldpSetDynamicCodeTrust */
     BYTE code_img[64] = { 'M', 'Z', 0 };
+#ifdef _WIN64
     CHECK(pQueryTrust(NULL, code_img, sizeof(code_img)) == S_OK);
+#else
+    CHECK(pQueryTrust(NULL, code_img, sizeof(code_img)) == (HRESULT)0xD0000003u);
+#endif
     CHECK(pQueryTrust(NULL, NULL, 0) == E_INVALIDARG);
     CHECK(pQueryTrust(NULL, code_img, 0) == E_INVALIDARG);
     CHECK(pQueryTrust(NULL, bad, 64) == E_POINTER);

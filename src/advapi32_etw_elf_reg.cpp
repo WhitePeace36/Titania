@@ -59,6 +59,7 @@ constexpr DWORD ERR_MORE_DATA_            = 234;
 constexpr DWORD ERR_NO_MORE_ITEMS_        = 259;
 constexpr DWORD ERR_NO_SYSTEM_RESOURCES_  = 1450;
 constexpr DWORD ERR_SERVICE_NOT_EXIST_    = 1060;
+constexpr DWORD ERR_REVISION_MISMATCH_    = 1306;
 constexpr DWORD ERR_WMI_INSTANCE_NOT_FND_ = 4201;
 constexpr DWORD ERR_INVALID_SID_          = 1337;
 constexpr DWORD ERR_INVALID_SEC_DESCR_    = 1338;
@@ -691,7 +692,11 @@ static WINAPI BOOL tt_OperationStart(OPERATION_START_PARAMETERS_ *params)
     }
     OPERATION_START_PARAMETERS_ p{};
     memcpy(&p, params, sizeof(p));
-    if (p.Version != OPERATION_API_VERSION_ || (p.Flags & ~OPERATION_START_TRACE_CUR_THREAD_) != 0) {
+    if (p.Version != OPERATION_API_VERSION_) {
+        tt_set_last_error(ERR_REVISION_MISMATCH_);
+        return FALSE;
+    }
+    if ((p.Flags & ~OPERATION_START_TRACE_CUR_THREAD_) != 0) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -718,7 +723,6 @@ static WINAPI BOOL tt_OperationStart(OPERATION_START_PARAMETERS_ *params)
         tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
         return FALSE;
     }
-    tt_set_last_error(ERR_SUCCESS_);
     return TRUE;
 }
 
@@ -730,7 +734,11 @@ static WINAPI BOOL tt_OperationEnd(OPERATION_END_PARAMETERS_ *params)
     }
     OPERATION_END_PARAMETERS_ p{};
     memcpy(&p, params, sizeof(p));
-    if (p.Version != OPERATION_API_VERSION_ || (p.Flags & ~OPERATION_END_DISCARD_) != 0) {
+    if (p.Version != OPERATION_API_VERSION_) {
+        tt_set_last_error(ERR_REVISION_MISMATCH_);
+        return FALSE;
+    }
+    if ((p.Flags & ~OPERATION_END_DISCARD_) != 0) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -744,7 +752,6 @@ static WINAPI BOOL tt_OperationEnd(OPERATION_END_PARAMETERS_ *params)
             }
         }
     }
-    tt_set_last_error(ERR_SUCCESS_);
     return TRUE;
 }
 

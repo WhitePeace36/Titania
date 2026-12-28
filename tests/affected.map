@@ -18868,3 +18868,12 @@ src/shobj.cpp                        ^test_fuzz_r1_1440\b
 src/normaliz.cpp                     ^test_fuzz_r1_1440\b
 src/profile.cpp                      ^test_fuzz_r1_1440\b
 tests/test_fuzz_r1_1440.c            ^test_fuzz_r1_1440\b
+
+# test_fuzz_r3_1440: Pass-2 Wave R3 Win11 26100 parity fixes (advapi/security/licensing)
+src/advapi32_etw_elf_reg.cpp         ^test_fuzz_r3_1440\b
+src/advapi32_ext.cpp                 ^test_fuzz_r3_1440\b
+src/advapi32_lsa_efs_safer.cpp       ^test_fuzz_r3_1440\b
+src/eat_grouped_sat.cpp              ^test_fuzz_r3_1440\b
+src/security_objects.cpp             ^test_fuzz_r3_1440\b
+src/licensing.cpp                    ^test_fuzz_r3_1440\b
+tests/test_fuzz_r3_1440.c            ^test_fuzz_r3_1440\b

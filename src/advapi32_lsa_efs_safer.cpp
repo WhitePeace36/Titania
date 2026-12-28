@@ -779,7 +779,7 @@ static WINAPI LONG tt_LsaOpenPolicySce(LSA_US_ *system, LSA_OBJ_ATTRS_ *attrs, D
     }
     if ((access & ~0xF31F1FFFu) != 0)
         return (LONG)0xC0000022;
-    if ((access & ACCESS_SYSTEM_SECURITY_) && !priv_enabled(8 /* SeSecurityPrivilege */))
+    if (!priv_enabled(8 /* SeSecurityPrivilege */))
         return ST_PRIVILEGE_NOT_HELD_;
     DWORD granted = map_policy_access(access);
     HANDLE h = lsa_alloc_custom_handle('L', (intptr_t)(uintptr_t)granted);
