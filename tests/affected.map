@@ -18727,3 +18727,23 @@ src/wbemdisp.cpp                     ^test_p8r6_fuzz_com_ole_sh_1440\b
 src/wmiutils.cpp                     ^test_p8r6_fuzz_com_ole_sh_1440\b
 tests/seq_fuzz/seq_fuzz_common.h     ^test_p8r6_fuzz_com_ole_sh_1440\b
 tests/test_p8r6_fuzz_com_ole_sh_1440.c ^test_p8r6_fuzz_com_ole_sh_1440\b
+# test_p8r7_fuzz_net_dir_1440: Phase 8 Pass 2 Suite 7 (Net / Firewall / NSI / Directory / Mail / Util — 17 target files)
+src/dhcpcsvc.cpp                     ^test_p8r7_fuzz_net_dir_1440\b
+src/dhcpsapi.cpp                     ^test_p8r7_fuzz_net_dir_1440\b
+src/fwpuclnt.cpp                     ^test_p8r7_fuzz_net_dir_1440\b
+src/hnetcfg.cpp                      ^test_p8r7_fuzz_net_dir_1440\b
+src/netapi32_ext.cpp                 ^test_p8r7_fuzz_net_dir_1440\b
+src/netprofm.cpp                     ^test_p8r7_fuzz_net_dir_1440\b
+src/nsi.cpp                          ^test_p8r7_fuzz_net_dir_1440\b
+src/ws2_32_ext.cpp                   ^test_p8r7_fuzz_net_dir_1440\b
+src/jsproxy.cpp                      ^test_p8r7_fuzz_net_dir_1440\b
+src/activeds.cpp                     ^test_p8r7_fuzz_net_dir_1440\b
+src/p3_adsldpc.cpp                   ^test_p8r7_fuzz_net_dir_1440\b
+src/mapi32.cpp                       ^test_p8r7_fuzz_net_dir_1440\b
+src/bluetooth_bth.cpp                ^test_p8r7_fuzz_net_dir_1440\b
+src/tapi32.cpp                       ^test_p8r7_fuzz_net_dir_1440\b
+src/resutils.cpp                     ^test_p8r7_fuzz_net_dir_1440\b
+src/loadperf.cpp                     ^test_p8r7_fuzz_net_dir_1440\b
+src/utildll.cpp                      ^test_p8r7_fuzz_net_dir_1440\b
+tests/seq_fuzz/seq_fuzz_common.h     ^test_p8r7_fuzz_net_dir_1440\b
+tests/test_p8r7_fuzz_net_dir_1440.c  ^test_p8r7_fuzz_net_dir_1440\b

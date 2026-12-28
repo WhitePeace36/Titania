@@ -8268,6 +8268,7 @@ run "test_battlebit_swapchain_1440 trace (BattleBit P1 frame_trace: oldSwapchain
         echo "TEST_BATTLEBIT_SWAPCHAIN_1440 TRACE CHECKED"
     '
 run "test_p8r6_fuzz_com_ole_sh_1440 (Phase 8 Pass 2 Suite 6: 3-stage Win11 26100 differential fuzzer for COM/OLE/OLEAUT32/NDR/ATLThunk/SHLWAPI/Shell/WinRT/WMI-WbemDisp)" "TEST_P8R6_FUZZ_COM_OLE_SH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p8r6_fuzz_com_ole_sh_1440.exe
+run "test_p8r7_fuzz_net_dir_1440 (Phase 8 Pass 2 Suite 7: 3-stage Win11 vs Titania differential fuzzer — net_dhcp, fw_nsi, dir_mail across 17 DHCP/WFP/hnetcfg/NSI/ws2/jsproxy/ADs/MAPI/resutils/loadperf/utildll files)" "TEST_P8R7_FUZZ_NET_DIR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p8r7_fuzz_net_dir_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
