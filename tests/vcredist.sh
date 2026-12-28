@@ -473,8 +473,15 @@ env "TITANIA_REDIST_URL_DIRECTX_X86=file://$S/good.exe" "$R" --install-redist di
 ck "directx: the pin is in force (another file than Microsoft's June 2010 package is refused)" '[ $rc -ne 0 ] && grep -q "does not have the expected SHA-256" "$T/out" && [ ! -e "$C/directx_Jun2010_redist.x86.exe" ] && [ ! -e "$P/drive_c/directxfake.txt" ]'
 dx "$P" DXFAKE_NOSETUP=1; rc=$?
 ck "directx: an archive without DXSETUP.exe is a failure with its reason" '[ $rc -ne 0 ] && grep -q "x86 installer did not unpack DXSETUP.exe; see $P/redist-directx.log" "$T/out" && lstate "$P" directx failed && [ ! -e "$P/drive_c/windows/temp/redist-directx" ]'
-dx "$P" VCFAKE_EXIT=247; rc=$?
-ck "directx: DXSETUP failing (-9) is a failure" '[ $rc -ne 0 ] && grep -q "x86 installer failed with exit code 247" "$T/out" && ! dxdlls "$P"'
+dx "$P" VCFAKE_EXIT=247 DXFAKE_LOGS=1; rc=$?
+ck "directx: DXSETUP failing (-9) is a failure with log paths" '[ $rc -ne 0 ] && grep -q "x86 installer failed with exit code 247" "$T/out" &&
+    grep -q "; see $P/redist-directx.log, $P/drive_c/windows/DXError.log, $P/drive_c/windows/Logs/DirectX.log" "$T/out" && ! dxdlls "$P" || { cat "$T/out"; false; }'
+rm -f "$P/drive_c/windows/DXError.log" "$P/drive_c/windows/Logs/DirectX.log"
+dx "$P" VCFAKE_EXIT=1; rc=$?
+ck "directx: archive exiting 1 before DXSETUP runs is still a failure" '[ $rc -ne 0 ] && grep -q "x86 installer failed with exit code 1 (low 8 bits); see $P/redist-directx.log" "$T/out" && ! dxdlls "$P" || { cat "$T/out"; false; }'
+dx "$P" DXFAKE_RESTART=1; rc=$?
+ck "directx: DXSETUP DSETUPERR_SUCCESS_RESTART (1) succeeds as restart-required" '[ $rc -eq 0 ] && grep -q "asked for a restart; not needed here" "$T/out" && lstate "$P" directx installed && dxdlls "$P" || { cat "$T/out"; false; }'
+dxgone; rm -rf "$C"
 dx "$P" "VCFAKE_DLL=Z:$(printf %s "$(cd "$B" && pwd)/tests/redist_fix/redist_fix.dll" | tr / '\\')"; rc=$?
 ck "directx: DLLs without (or below) the June 2010 file versions do not count" '[ $rc -ne 0 ] && grep -q "installer exited with 0 but the runtime is not registered" "$T/out"'
 dxgone; rm -rf "$C"

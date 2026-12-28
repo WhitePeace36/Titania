@@ -8,7 +8,7 @@
 # case: all). Prints REDIST DOTNET OK.
 . "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
-CASES="programs install refused failed killed missing failed_start x86_start x86_handoff x86_host x86_syspath com_syspath sys_appdir com_syspath_x86"
+CASES="programs install refused failed killed missing failed_start x86_start x86_handoff x86_host x86_syspath com_syspath sys_appdir com_syspath_x86 dxsetup_probe"
 B=${1:-build}; [ $# = 0 ] || shift
 R=$(cd "$B" && pwd)/titania
 command -v openssl >/dev/null || { echo "SKIP: no openssl command"; exit 0; }
@@ -223,6 +223,19 @@ P=$T/tc3; oldp "$P"
 out=$(runp32 "$P" "$PWD/build32/tests/redist_clr.exe" com); rc=$?
 ck "fresh prefix 32-bit CoCreateInstance(CLSID_CorRuntimeHost) installs dotnet48" '[ $rc -eq 0 ] && lstate "$P" installed || { echo "rc=$rc $out"; cat "$T/err"; false; }'
 clr_com_checks 32-bit
+}
+dxsetup_probe() { cache
+# DXSETUP.exe / dsetup32.dll probing LoadLibrary("mscoree.dll") for legacy Managed DirectX must NOT trigger a 90s dotnet48 install
+P=$T/tdx; oldp "$P"
+mkdir -p "$T/dxp"
+cp "$B/tests/redist_load.exe" "$T/dxp/DXSETUP.exe"
+out=$(TITANIA_PREFIX=$P "$R" "$T/dxp/DXSETUP.exe" mscoree.dll 2>"$T/err"); rc=$?
+ck "DXSETUP.exe LoadLibrary(mscoree.dll) does not trigger dotnet48" '[ $rc -eq 1 ] && has "^FAILED mscoree.dll 126$" &&
+    ! grep -q "Framework" "$T/err" && [ ! -e "$P/redist-dotnet48.state" ] || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+cp "$B/tests/redist_fix/redist_fix.dll" "$T/dxp/dsetup32.dll"
+out=$(TITANIA_PREFIX=$P "$R" "$B/tests/redist_load.exe" "$(wpath "$T/dxp/dsetup32.dll")|mscoree.dll" 2>"$T/err"); rc=$?
+ck "process with dsetup32.dll loaded probing LoadLibrary(mscoree.dll) does not trigger dotnet48" '[ $rc -eq 1 ] && has "^FAILED mscoree.dll 126$" &&
+    ! grep -q "Framework" "$T/err" && [ ! -e "$P/redist-dotnet48.state" ] || { echo "rc=$rc $out"; cat "$T/err"; false; }'
 }
 cases "$@"
 

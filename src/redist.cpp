@@ -232,6 +232,8 @@ std::string cache_dir()
 }
 std::string self_exe()
 {
+    const char *rt = tt_runtime_binary_path();
+    if (strcmp(rt, "/proc/self/exe")) return rt;
     char b[PATH_MAX];
     return tt_runtime_exec(b);
 }
@@ -1667,6 +1669,7 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
         }
     }
     /* an archive that unpacked: now the setup program in it, then the files go */
+    bool ran_then = false;
     if (e.then && rc == 0) {
         std::string t = e.then, exe = t.substr(0, t.find(' '));
         std::vector<std::string> b = { self, "--", utmp + "/" + exe };
@@ -1708,10 +1711,13 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
         o2.tick = nullptr;   /* the archive's verbatim command line is not the setup program's */
         o2.set_env.erase(std::remove_if(o2.set_env.begin(), o2.set_env.end(), [](const std::string &v) { return !v.compare(0, 17, "TITANIA_RAW_ARGS="); }), o2.set_env.end());
         rc = run(b, o2);
+        ran_then = true;
     }
     if (e.tmpdir) remove_temp(prefix, e.tmpdir);
+    /* DirectX DXSETUP.exe returns DSETUPERR_SUCCESS_RESTART (1) when a replaced DLL was in use. */
+    bool dx_restart = ran_then && !strcmp(e.id, "directx") && rc == 1;
     /* without such a log the low 8 bits are all there is: 3010, 1641 and 1638 arrive as 194, 105 and 102 */
-    bool ok_code = rc == 0 || rc == 3010 || rc == 1641 || rc == 1638 || (!e.burn && (rc == (3010 & 255) || rc == (1641 & 255) || rc == (1638 & 255)));
+    bool ok_code = rc == 0 || dx_restart || rc == 3010 || rc == 1641 || rc == 1638 || (!e.burn && (rc == (3010 & 255) || rc == (1641 & 255) || rc == (1638 & 255)));
     std::string iv;
     bool there = checks_ok(e, prefix, ai, iv);
     if (there && e.all_archs) { std::string iv2; there = checks_ok(e, prefix, 1 - ai, iv2); }   /* one installer for both: both must be there */
@@ -1725,14 +1731,26 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
         else why = std::string(arch) + " installer failed with exit code " + std::to_string(rc) + (rc < 256 ? " (low 8 bits)" : "");
         /* none (or empty): it ended before it got that far (bug 269: a Burn bundle's clean room failed at its start) */
         struct stat ls;
-        if (e.log_opt) why += !stat(unixlog.c_str(), &ls) && S_ISREG(ls.st_mode) && ls.st_size > 0 ? "; see " + unixlog : "; the installer wrote no log (see " + log_path(e, prefix) + ")";
+        if (e.log_opt) {
+            why += !stat(unixlog.c_str(), &ls) && S_ISREG(ls.st_mode) && ls.st_size > 0
+                ? "; see " + unixlog : "; the installer wrote no log (see " + log_path(e, prefix) + ")";
+        } else {
+            std::string logs = log_path(e, prefix);
+            if (!strcmp(e.id, "directx")) {
+                for (const char *rel : { "windows/DXError.log", "windows/Logs/DirectX.log", "windows/DirectX.log" }) {
+                    std::string p = path_ci(prefix + "/drive_c", rel);
+                    if (!p.empty() && !stat(p.c_str(), &ls) && S_ISREG(ls.st_mode) && ls.st_size > 0) logs += ", " + p;
+                }
+            }
+            why += "; see " + logs;
+        }
         return false;
     }
     if (!there) {
         why = std::string(arch) + " installer exited with " + std::to_string(rc) + " but the runtime is not registered in the prefix";
         return false;
     }
-    bool restart = rc == 3010 || rc == 1641 || (!e.burn && (rc == (3010 & 255) || rc == (1641 & 255)));
+    bool restart = dx_restart || rc == 3010 || rc == 1641 || (!e.burn && (rc == (3010 & 255) || rc == (1641 & 255)));
     out.step(arch, "archdone", "%s: installed %s%s", arch, short_version(iv).c_str(), restart ? " (the installer asked for a restart; not needed here)" : "");
     return true;
 }
@@ -2335,13 +2353,28 @@ bool install_set(std::vector<const Entry *> ids, const std::vector<std::pair<con
     return rc == 0 && !skipped;
 }
 
+/* DirectX's dsetup32.dll probes LoadLibrary("mscoree.dll") only to check for legacy .NET 1.0-3.5
+ * Managed DirectX; triggering a 121 MiB .NET 4.8 install stalls DXSETUP.exe for ~90s and cannot help it. */
+bool skip_probe(const Entry &e, int at_start)
+{
+    if (at_start || strcmp(e.id, "dotnet48")) return false;
+    if (tt_main_module && (!strcasecmp(tt_main_module->name, "dxsetup.exe") ||
+                           !strcasecmp(tt_main_module->name, "dxwebsetup.exe")))
+        return true;
+    tt::ModListRead mrl;
+    TT_FOR_EACH_MODULE(m) {
+        if (!strcasecmp(m->name, "dsetup32.dll")) return true;
+    }
+    return false;
+}
+
 /* the entry asked for (a trigger DLL or one of its COM classes) is missing: see tt_redist_dll_missing;
  * what: "msxml4.dll", "the COM class Msxml2.XMLHTTP.4.0" */
 int entry_missing(const Entry *e, const std::string &what, int at_start, bool background_only = false)
 {
     if (!tt_prefix) return 0;
     /* a program of an architecture the entry has no installer for: its install would not help (32-bit-only MSXML 4) */
-    if (!for_this_arch(*e)) return 0;
+    if (!for_this_arch(*e) || skip_probe(*e, at_start)) return 0;
     std::string p = tt_prefix;
     State s = load_state(*e, p);
     if (s.state == "installed") {
@@ -2438,7 +2471,7 @@ int tt_redist_start(const char *const *names, int n, int at_start)
         time_t now = time(nullptr);
         for (int i = 0; i < n; i++) {
             const Entry *e = trigger_entry(names[i]);
-            if (!e || !for_this_arch(*e) || listed(e)) continue;
+            if (!e || !for_this_arch(*e) || skip_probe(*e, at_start) || listed(e)) continue;
             State s = load_state(*e, p);
             if (s.state == "installed") continue;   /* its DLL elsewhere (Path): the loader's own search handles it */
             if (!fg_claim(e)) { others.push_back(e); continue; }

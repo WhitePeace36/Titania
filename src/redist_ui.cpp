@@ -567,9 +567,14 @@ int redist_ui_main()
     tt_LocalFree(argv);
     const char *pfx = getenv("TITANIA_PREFIX");
     if (idlist.empty() || !pfx) { fprintf(stderr, "titania: usage: titania --redist-ui [--for NAME] [--failed ID REASON]... IDS PREFIX\n"); return 2; }
-    char *self_buf = (char *)malloc(PATH_MAX);
-    u.self = self_buf ? tt_runtime_exec(self_buf) : "/proc/self/exe";
-    free(self_buf);
+    const char *rt = tt_runtime_binary_path();
+    if (strcmp(rt, "/proc/self/exe")) {
+        u.self = rt;
+    } else {
+        char *self_buf = (char *)malloc(PATH_MAX);
+        u.self = self_buf ? tt_runtime_exec(self_buf) : "/proc/self/exe";
+        free(self_buf);
+    }
     u.prefix = pfx;
     for (size_t s = 0; s <= idlist.size();) {
         size_t c = idlist.find(',', s);

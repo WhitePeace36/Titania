@@ -86,6 +86,7 @@ enum : UINT { SPFILENOTIFY_STARTQUEUE = 1, SPFILENOTIFY_ENDQUEUE, SPFILENOTIFY_S
               SPFILENOTIFY_ENDRENAME, SPFILENOTIFY_RENAMEERROR, SPFILENOTIFY_STARTCOPY, SPFILENOTIFY_ENDCOPY,
               SPFILENOTIFY_COPYERROR, SPFILENOTIFY_NEEDMEDIA, SPFILENOTIFY_QUEUESCAN, SPFILENOTIFY_CABINETINFO,
               SPFILENOTIFY_FILEINCABINET, SPFILENOTIFY_NEEDNEWCABINET, SPFILENOTIFY_FILEEXTRACTED,
+              SPFILENOTIFY_FILEOPDELAYED = 0x14,
               SPFILENOTIFY_QUEUESCAN_EX = 0x18,
               SPFILENOTIFY_STARTREGISTRATION = 0x19, SPFILENOTIFY_ENDREGISTRATION = 0x20,
               SPFILENOTIFY_QUEUESCAN_SIGNERINFO = 0x40 };
@@ -98,8 +99,10 @@ enum : UINT { SPINST_LOGCONFIG = 1, SPINST_INIFILES = 2, SPINST_REGISTRY = 4, SP
               SPINST_BITREG = 0x20, SPINST_REGSVR = 0x40, SPINST_UNREGSVR = 0x80, SPINST_PROFILEITEMS = 0x100,
               SPINST_COPYINF = 0x200, SPINST_REGISTERCALLBACKAWARE = 0x80000 };
 enum : DWORD { SP_COPY_DELETESOURCE = 1, SP_COPY_REPLACEONLY = 2, SP_COPY_NEWER_OR_SAME = 4, SP_COPY_NOOVERWRITE = 8,
-               SP_COPY_SOURCE_ABSOLUTE = 0x40, SP_COPY_SOURCEPATH_ABSOLUTE = 0x80, SP_COPY_FORCE_NOOVERWRITE = 0x1000,
-               SP_COPY_FORCE_NEWER = 0x2000, SP_COPY_NEWER_ONLY = 0x10000 };
+               SP_COPY_SOURCE_ABSOLUTE = 0x40, SP_COPY_SOURCEPATH_ABSOLUTE = 0x80, SP_COPY_IN_USE_NEEDS_REBOOT = 0x100,
+               SP_COPY_FORCE_IN_USE = 0x200, SP_COPY_FORCE_NOOVERWRITE = 0x1000,
+               SP_COPY_FORCE_NEWER = 0x2000, SP_COPY_NEWER_ONLY = 0x10000, SP_COPY_IN_USE_TRY_RENAME = 0x04000000 };
+enum : DWORD { SPFILEQ_FILE_IN_USE = 1, SPFILEQ_REBOOT_RECOMMENDED = 2 };
 /* the flags field of a CopyFiles line (INF syntax): a different bit layout from SP_COPY_* */
 enum : DWORD { COPYFLG_WARN_IF_SKIP = 1, COPYFLG_NOSKIP = 2, COPYFLG_NOVERSIONCHECK = 4, COPYFLG_FORCE_FILE_IN_USE = 8,
                COPYFLG_NO_OVERWRITE = 0x10, COPYFLG_NO_VERSION_DIALOG = 0x20, COPYFLG_OVERWRITE_OLDER_ONLY = 0x40,
@@ -179,7 +182,14 @@ bool ieq(const ustr &a, const ustr &b) { return tt_u16_ieq(a, b); }
 /* the case-insensitive key ieq compares: ASCII letters lowered */
 ustr fold(const ustr &a) { return tt_u16_ascii_lower(a); }
 bool is_space(char16_t c) { return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v' || c == 0xa0 || c == 0x3000; }
-ustr dir_of(const ustr &p) { size_t s = p.find_last_of(u'\\'); return s == ustr::npos ? ustr() : p.substr(0, s); }
+ustr dir_of(const ustr &p)
+{
+    size_t s = p.find_last_of(u"\\/");
+    if (s == ustr::npos) return ustr();
+    ustr d = p.substr(0, s);
+    if (d.size() == 2 && d[1] == u':') d += u'\\';
+    return d;
+}
 ustr base_of(const ustr &p) { size_t s = p.find_last_of(u"\\/"); return s == ustr::npos ? p : p.substr(s + 1); }
 ustr join(const ustr &a, const ustr &b)
 {
@@ -1678,6 +1688,7 @@ struct Queue {
     uint32_t magic = 0x51465354;   /* "TSFQ" */
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::atomic<DWORD> flags{0};
+    std::atomic<DWORD> reboot_flags{0};
     bool has_alt_platform = false;
     DWORD alt_platform = 0, alt_major = 0, alt_minor = 0;
     WORD alt_arch = 0, alt_flags = 0;
@@ -1805,10 +1816,12 @@ BOOL queue_inf_copy(void *q, Inf *h, Inf *layout, const ustr &src_root, const us
 DWORD copyflg_style(DWORD style, DWORD f)
 {
     if (f & COPYFLG_NOVERSIONCHECK) style &= ~(DWORD)(SP_COPY_NEWER_OR_SAME | SP_COPY_NEWER_ONLY | SP_COPY_FORCE_NEWER);
+    if (f & COPYFLG_FORCE_FILE_IN_USE) style |= SP_COPY_FORCE_IN_USE | SP_COPY_IN_USE_NEEDS_REBOOT;
     if (f & COPYFLG_NO_OVERWRITE) style |= SP_COPY_NOOVERWRITE;
     if (f & COPYFLG_NO_VERSION_DIALOG) style |= SP_COPY_FORCE_NEWER;
     if (f & COPYFLG_OVERWRITE_OLDER_ONLY) style |= SP_COPY_NEWER_ONLY;
     if (f & COPYFLG_REPLACEONLY) style |= SP_COPY_REPLACEONLY;
+    if (f & COPYFLG_IN_USE_RENAME) style |= SP_COPY_IN_USE_TRY_RENAME;
     return style;
 }
 WINAPI BOOL tt_SetupQueueDefaultCopyW(void *q, void *hinf, const WCHAR *root, const WCHAR *src, const WCHAR *dst, DWORD style)
@@ -2147,9 +2160,57 @@ BOOL guarded_delete(const ustr &win)
     return k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(win));
 }
 
-/* copy with the SP_COPY_* rules; TRUE also when the rules say skip (last error 0) */
-BOOL do_copy(const ustr &src, const ustr &dst, DWORD style)
+bool is_in_use_err(DWORD e)
 {
+    return e == 32 /* ERROR_SHARING_VIOLATION */ || e == 33 /* ERROR_LOCK_VIOLATION */ || e == 1224 /* ERROR_USER_MAPPED_FILE */;
+}
+bool make_temp_in_dir(const ustr &dir, ustr &out)
+{
+    if (dir.empty()) return false;
+    WCHAR tmp[MAX_PATH_] = {};
+    if (k32<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("GetTempFileNameW")(wc(dir), (const WCHAR *)u"SET", 0, tmp)) {
+        out = wz(tmp);
+        return true;
+    }
+    static std::atomic<uint32_t> seq{1};
+    for (int i = 0; i < 64; i++) {
+        uint32_t n = seq.fetch_add(1, std::memory_order_relaxed);
+        char nb[32];
+        snprintf(nb, sizeof nb, "SET%04X%04X.tmp", (unsigned)(getpid() & 0xFFFF), (unsigned)(n & 0xFFFF));
+        ustr cand = join(dir, from_a(nb));
+        HANDLE h = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW")(
+            wc(cand), 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 1 /* CREATE_NEW */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
+            out = std::move(cand);
+            return true;
+        }
+    }
+    return false;
+}
+/* Stage an in-use replacement into a sibling temp file and schedule replacement on next boot. */
+bool delay_copy_in_use(const ustr &src, const ustr &dst, ustr &tmp_out)
+{
+    ustr tmp;
+    if (!make_temp_in_dir(dir_of(dst), tmp)) return false;
+    if (!tt_copy_file_over(wc(src), wc(tmp), FALSE) ||
+        !k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW")(
+            wc(tmp), wc(dst), 5 /* MOVEFILE_REPLACE_EXISTING | MOVEFILE_DELAY_UNTIL_REBOOT */)) {
+        DWORD e = last_error();
+        k32<BOOL (WINAPI *)(const WCHAR *, DWORD)>("SetFileAttributesW")(wc(tmp), 0x80 /* FILE_ATTRIBUTE_NORMAL */);
+        k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(tmp));
+        set_error(e);
+        return false;
+    }
+    tmp_out = std::move(tmp);
+    return true;
+}
+
+/* copy with the SP_COPY_* rules; TRUE also when the rules say skip (last error 0).
+ * When delayed_tmp != nullptr and target is in use, stages a pending rename and fills *delayed_tmp. */
+BOOL do_copy(const ustr &src, const ustr &dst, DWORD style, ustr *delayed_tmp = nullptr)
+{
+    if (delayed_tmp) delayed_tmp->clear();
     if (!exists(src)) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
     bool there = exists(dst);
     if (there && (style & (SP_COPY_NOOVERWRITE | SP_COPY_FORCE_NOOVERWRITE))) { set_error(0); return TRUE; }
@@ -2158,9 +2219,47 @@ BOOL do_copy(const ustr &src, const ustr &dst, DWORD style)
         uint64_t vs = file_version(src), vd = file_version(dst);
         if (vd && (vd > vs || ((style & SP_COPY_NEWER_ONLY) && vd == vs))) { set_error(0); return TRUE; }
     }
+    if (there && delayed_tmp && (style & SP_COPY_FORCE_IN_USE)) {
+        DWORD a = k32<DWORD (WINAPI *)(const WCHAR *)>("GetFileAttributesW")(wc(dst));
+        if (a != 0xFFFFFFFFu && !(a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) && delay_copy_in_use(src, dst, *delayed_tmp)) {
+            if (style & SP_COPY_DELETESOURCE) guarded_delete(src);
+            set_error(0);
+            return TRUE;
+        }
+    }
     prepare_overwrite(dst);
     BOOL ok = tt_copy_file_over(wc(src), wc(dst), FALSE);
-    if (!ok) return FALSE;
+    if (!ok) {
+        DWORD e = last_error();
+        if (there && delayed_tmp && is_in_use_err(e)) {
+            if ((style & SP_COPY_IN_USE_TRY_RENAME) && !(style & SP_COPY_IN_USE_NEEDS_REBOOT)) {
+                ustr old_tmp;
+                if (make_temp_in_dir(dir_of(dst), old_tmp)) {
+                    if (k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW")(
+                            wc(dst), wc(old_tmp), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
+                        if (tt_copy_file_over(wc(src), wc(dst), FALSE)) {
+                            k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW")(
+                                wc(old_tmp), nullptr, 4 /* MOVEFILE_DELAY_UNTIL_REBOOT */);
+                            if (style & SP_COPY_DELETESOURCE) guarded_delete(src);
+                            set_error(0);
+                            return TRUE;
+                        }
+                        k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW")(
+                            wc(old_tmp), wc(dst), 1 /* MOVEFILE_REPLACE_EXISTING */);
+                    } else {
+                        k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(old_tmp));
+                    }
+                }
+            }
+            if (delay_copy_in_use(src, dst, *delayed_tmp)) {
+                if (style & SP_COPY_DELETESOURCE) guarded_delete(src);
+                set_error(0);
+                return TRUE;
+            }
+        }
+        set_error(e);
+        return FALSE;
+    }
     if (style & SP_COPY_DELETESOURCE) guarded_delete(src);   /* only SetupQueueCopy's own flag; INF copies never have it */
     set_error(0);
     return TRUE;
@@ -2225,8 +2324,9 @@ static inline UINT call_file_cb(file_cb cb, void *ctx, UINT n, UINT_PTR p1, UINT
 BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
 {
     struct CommitState {
+        SetupRefPtr<Queue> q;
         std::vector<Op> del_ops, ren_ops, copy_ops;
-        ustr s, t, cur_srcp;
+        ustr s, t, cur_srcp, delayed_tmp;
     };
     CommitState *st = nullptr;
     tt::UnwindUndo st_undo(nullptr, [](void *p) { delete static_cast<CommitState *>(p); });
@@ -2239,6 +2339,7 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
         st = new (std::nothrow) CommitState();
         if (!st) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         st_undo.held(st);
+        st->q = q;
         st->del_ops = q->deletes;
         st->ren_ops = q->renames;
         st->copy_ops = q->copies;
@@ -2274,6 +2375,15 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
             while (r == FILEOP_DOIT) {
                 if (guarded_delete(st->t)) break;
                 DWORD e = last_error();
+                if (is_in_use_err(e) && in_drive_c(st->t, true) && exists(st->t) &&
+                    k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW")(wc(st->t), nullptr, 4 /* MOVEFILE_DELAY_UNTIL_REBOOT */)) {
+                    st->q->reboot_flags.fetch_or(SPFILEQ_FILE_IN_USE, std::memory_order_release);
+                    FILEPATHS_W dp = { wc(st->t), nullptr, 0, FILEOP_DELETE };
+                    call_file_cb(cb, ctx, SPFILENOTIFY_FILEOPDELAYED, (UINT_PTR)&dp, 0);
+                    paths.Win32Error = 0;
+                    set_error(0);
+                    break;
+                }
                 paths.Win32Error = e;
                 set_error(e);
                 r = call_file_cb(cb, ctx, SPFILENOTIFY_DELETEERROR, (UINT_PTR)&paths, 0);
@@ -2368,10 +2478,21 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
             if (r == FILEOP_SKIP) continue;
             while (r == FILEOP_DOIT || r == FILEOP_NEWPATH) {
                 DWORD e;
+                st->delayed_tmp.clear();
                 if (!in_drive_c(st->t, true)) e = ERR_ACCESS_DENIED;
                 else {
                     make_dirs(op.dst_path);
-                    if (do_copy(st->s, st->t, op.style)) break;
+                    if (do_copy(st->s, st->t, op.style, &st->delayed_tmp)) {
+                        if (!st->delayed_tmp.empty()) {
+                            st->q->reboot_flags.fetch_or(
+                                SPFILEQ_FILE_IN_USE | ((op.style & SP_COPY_IN_USE_NEEDS_REBOOT) ? SPFILEQ_REBOOT_RECOMMENDED : 0u),
+                                std::memory_order_release);
+                            FILEPATHS_W dp = { wc(st->t), wc(st->delayed_tmp), 0, FILEOP_COPY };
+                            call_file_cb(cb, ctx, SPFILENOTIFY_FILEOPDELAYED, (UINT_PTR)&dp, 0);
+                        }
+                        paths.Win32Error = 0;
+                        break;
+                    }
                     e = last_error();
                 }
                 if ((e == ERR_FILE_NOT_FOUND || e == ERR_PATH_NOT_FOUND) && from_cabinet(op.media.get(), op.src_path, op.src_file, st->t)) { op.media->cabinet = true; break; }
@@ -2442,7 +2563,7 @@ WINAPI UINT wtoa_cb(void *arg, UINT n, UINT_PTR p1, UINT_PTR p2)
     case SPFILENOTIFY_STARTDELETE: case SPFILENOTIFY_ENDDELETE: case SPFILENOTIFY_DELETEERROR:
     case SPFILENOTIFY_STARTRENAME: case SPFILENOTIFY_ENDRENAME: case SPFILENOTIFY_RENAMEERROR:
     case SPFILENOTIFY_STARTCOPY: case SPFILENOTIFY_ENDCOPY: case SPFILENOTIFY_COPYERROR:
-    case SPFILENOTIFY_FILEEXTRACTED: case SPFILENOTIFY_QUEUESCAN_EX: {
+    case SPFILENOTIFY_FILEEXTRACTED: case SPFILENOTIFY_FILEOPDELAYED: case SPFILENOTIFY_QUEUESCAN_EX: {
         const FILEPATHS_W *pw = (const FILEPATHS_W *)p1;
         char *ptrs[5] = {};
         size_t extra = (n == SPFILENOTIFY_COPYERROR) ? MAX_PATH_ : 0;
@@ -2587,7 +2708,7 @@ UINT default_cb(UINT n, UINT_PTR p1, UINT_PTR p2, bool wide)
     switch (n) {
     case SPFILENOTIFY_STARTQUEUE: case SPFILENOTIFY_STARTSUBQUEUE: return TRUE;
     case SPFILENOTIFY_ENDQUEUE: case SPFILENOTIFY_ENDSUBQUEUE: case SPFILENOTIFY_ENDDELETE: case SPFILENOTIFY_ENDRENAME:
-    case SPFILENOTIFY_ENDCOPY: return 0;
+    case SPFILENOTIFY_ENDCOPY: case SPFILENOTIFY_FILEOPDELAYED: return 0;
     case SPFILENOTIFY_STARTDELETE: case SPFILENOTIFY_STARTRENAME: case SPFILENOTIFY_STARTCOPY: return FILEOP_DOIT;
     case SPFILENOTIFY_DELETEERROR: {   /* a file that is not there is no error */
         if (!p1) return FILEOP_ABORT;
@@ -5959,123 +6080,141 @@ WINAPI BOOL tt_SetupQueryInfOriginalFileInformationA(const SP_INF_INFORMATION *i
 }
 
 /* SetupInstallFile / SetupInstallFileEx */
-BOOL install_file_ex_impl(void *hinf, INFCONTEXT *ctx, const ustr *src_file_in, const ustr *src_root_in,
-                          const ustr &dst_name, DWORD copy_style, file_cb cb, void *cb_ctx, BOOL *in_use)
+BOOL install_file_ex_impl(void *hinf, INFCONTEXT *ctx, bool wide, const void *sf, const void *sr,
+                          const void *dst, DWORD copy_style, file_cb cb, void *cb_ctx, BOOL *in_use)
 {
+    struct InstallFileState {
+        SetupRefPtr<Inf> hsp;
+        ustr s_sf, s_sr, dst_name, src_file, src_path, dst_path, copy_src, delayed_tmp;
+    };
+    InstallFileState *st = new (std::nothrow) InstallFileState();
+    if (!st) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo st_undo(st, [](void *p) { delete static_cast<InstallFileState *>(p); });
+    auto finish = [&](BOOL ret) -> BOOL {
+        st_undo.end();
+        delete st;
+        return ret;
+    };
+    auto probe_str = [&](const void *p, ustr &out) -> bool {
+        return wide ? probe_wstr_in((const WCHAR *)p, out) : probe_astr_in((const char *)p, out);
+    };
+    if (!probe_str(dst, st->dst_name)) { set_error(ERR_INVALID_PARAMETER); return finish(FALSE); }
+    if (sf && !probe_str(sf, st->s_sf)) { set_error(ERR_INVALID_PARAMETER); return finish(FALSE); }
+    if (sr && !probe_str(sr, st->s_sr)) { set_error(ERR_INVALID_PARAMETER); return finish(FALSE); }
     if (in_use) {
-        if (!tt_mem_writable(in_use, sizeof(BOOL))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-        *in_use = FALSE;
+        BOOL z = FALSE;
+        if (!tt_poke_copy(in_use, &z, sizeof z)) { set_error(ERR_INVALID_PARAMETER); return finish(FALSE); }
     }
-    if (dst_name.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (cb && !file_cb_readable(cb, cb_ctx)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    auto hsp = hinf ? inf_of(hinf) : nullptr;
-    Inf *h = hsp.get();
-    if (hinf && !h) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+    if (st->dst_name.empty()) { set_error(ERR_INVALID_PARAMETER); return finish(FALSE); }
+    if (cb && !file_cb_readable(cb, cb_ctx)) { set_error(ERR_INVALID_PARAMETER); return finish(FALSE); }
+    st->hsp = hinf ? inf_of(hinf) : nullptr;
+    Inf *h = st->hsp.get();
+    if (hinf && !h) { set_error(ERR_INVALID_HANDLE); return finish(FALSE); }
 
-    ustr src_file;
-    if (src_file_in && !src_file_in->empty()) {
-        src_file = *src_file_in;
+    if (sf && !st->s_sf.empty()) {
+        st->src_file = st->s_sf;
     } else if (ctx) {
-        if (!tt_mem_readable(ctx, sizeof(INFCONTEXT))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_mem_readable(ctx, sizeof(INFCONTEXT))) { set_error(ERR_INVALID_PARAMETER); return finish(FALSE); }
         WCHAR b[MAX_PATH_] = {};
-        if (tt_SetupGetStringFieldW(ctx, 2, b, MAX_PATH_, nullptr) && *b) src_file = wz(b);
-        else if (tt_SetupGetStringFieldW(ctx, 1, b, MAX_PATH_, nullptr) && *b) src_file = wz(b);
+        if (tt_SetupGetStringFieldW(ctx, 2, b, MAX_PATH_, nullptr) && *b) st->src_file = wz(b);
+        else if (tt_SetupGetStringFieldW(ctx, 1, b, MAX_PATH_, nullptr) && *b) st->src_file = wz(b);
     }
-    if (src_file.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (st->src_file.empty()) { set_error(ERR_INVALID_PARAMETER); return finish(FALSE); }
 
-    ustr src_path;
     if (copy_style & SP_COPY_SOURCE_ABSOLUTE) {
-        src_path = src_file;
+        st->src_path = st->src_file;
     } else {
-        ustr root = (src_root_in && !src_root_in->empty()) ? *src_root_in : (h ? dir_of(h->path) : ustr());
+        ustr root = (sr && !st->s_sr.empty()) ? st->s_sr : (h ? dir_of(h->path) : ustr());
         if (!(copy_style & SP_COPY_SOURCEPATH_ABSOLUTE) && h) {
-            SourceInfo si = source_info(h, src_file);
+            SourceInfo si = source_info(h, st->src_file);
             if (si.found && !si.subdir.empty()) root = join(root, si.subdir);
         }
-        src_path = join(root, src_file);
+        st->src_path = join(root, st->src_file);
     }
-    ustr dst_path;
-    bool dst_abs = (dst_name.size() >= 2 && dst_name[1] == u':') || (!dst_name.empty() && (dst_name[0] == u'\\' || dst_name[0] == u'/'));
+    bool dst_abs = (st->dst_name.size() >= 2 && st->dst_name[1] == u':') ||
+                   (!st->dst_name.empty() && (st->dst_name[0] == u'\\' || st->dst_name[0] == u'/'));
     if (h && !dst_abs) {
         ustr sec;
         if (ctx && tt_mem_readable(ctx, sizeof(INFCONTEXT))) {
             InfCtxPin ci = ctx_file(ctx);
             if (ci && ci.c.Section < ci->sections.size()) sec = ci->sections[ci.c.Section].name;
         }
-        dst_path = full_path(join(dest_dir(h, sec), dst_name));
+        st->dst_path = full_path(join(dest_dir(h, sec), st->dst_name));
     } else {
-        dst_path = full_path(dst_name);
+        st->dst_path = full_path(st->dst_name);
     }
 
     /* Invoke optional callback strictly outside any mutex */
-    FILEPATHS_W fp = { wc(dst_path), wc(src_path), 0, 0 };
+    FILEPATHS_W fp = { wc(st->dst_path), wc(st->src_path), 0, 0 };
     if (cb) {
         UINT r = call_file_cb(cb, cb_ctx, SPFILENOTIFY_STARTCOPY, (UINT_PTR)&fp, FILEOP_COPY);
-        if (r == FILEOP_ABORT) { set_error(ERR_CANCELLED); return FALSE; }
-        if (r == FILEOP_SKIP) { set_error(0); return TRUE; }
+        if (r == FILEOP_ABORT) { set_error(ERR_CANCELLED); return finish(FALSE); }
+        if (r == FILEOP_SKIP) { set_error(0); return finish(TRUE); }
     }
     BOOL ok = FALSE;
     DWORD err = 0;
-    if (!in_drive_c(dst_path, true)) {
+    if (!in_drive_c(st->dst_path, true)) {
         err = ERR_ACCESS_DENIED;
-    } else if (!exists(dst_path) && (copy_style & SP_COPY_REPLACEONLY)) {
+    } else if (!exists(st->dst_path) && (copy_style & SP_COPY_REPLACEONLY)) {
         /* Windows returns FALSE with ERROR_SUCCESS when SP_COPY_REPLACEONLY skips a missing destination */
         if (cb) call_file_cb(cb, cb_ctx, SPFILENOTIFY_ENDCOPY, (UINT_PTR)&fp, 0);
         set_error(0);
-        return FALSE;
+        return finish(FALSE);
     } else {
-        make_dirs(dir_of(dst_path));
-        ustr copy_src = src_path;
+        make_dirs(dir_of(st->dst_path));
+        st->copy_src = st->src_path;
         UINT ct = FILE_COMPRESSION_NONE;
         if (!(copy_style & 0x10 /* SP_COPY_NODECOMP */)) {
             ustr actual;
             DWORD ssz = 0, dsz = 0, perr = 0;
-            if (probe_compression_info(src_path, actual, ssz, dsz, ct, perr)) copy_src = actual;
+            if (probe_compression_info(st->src_path, actual, ssz, dsz, ct, perr)) st->copy_src = actual;
         }
         if (ct != FILE_COMPRESSION_NONE) {
-            bool there = exists(dst_path);
+            bool there = exists(st->dst_path);
             if ((there && (copy_style & (SP_COPY_NOOVERWRITE | SP_COPY_FORCE_NOOVERWRITE))) ||
                 (!there && (copy_style & SP_COPY_REPLACEONLY))) {
                 ok = TRUE;
             } else {
-                DWORD dc = decompress_or_copy(copy_src, dst_path, &ct);
+                DWORD dc = decompress_or_copy(st->copy_src, st->dst_path, &ct);
                 if (dc == 0) {
-                    if (copy_style & SP_COPY_DELETESOURCE) guarded_delete(copy_src);
+                    if (copy_style & SP_COPY_DELETESOURCE) guarded_delete(st->copy_src);
                     ok = TRUE;
                 } else {
                     err = dc;
                 }
             }
         } else {
-            ok = do_copy(copy_src, dst_path, copy_style);
+            ok = do_copy(st->copy_src, st->dst_path, copy_style, &st->delayed_tmp);
             if (!ok) err = last_error();
+            else if (!st->delayed_tmp.empty()) {
+                if (in_use) {
+                    BOOL t = TRUE;
+                    (void)tt_poke_copy(in_use, &t, sizeof t);
+                }
+                if (cb) {
+                    FILEPATHS_W dp = { wc(st->dst_path), wc(st->delayed_tmp), 0, FILEOP_COPY };
+                    call_file_cb(cb, cb_ctx, SPFILENOTIFY_FILEOPDELAYED, (UINT_PTR)&dp, 0);
+                }
+            }
         }
     }
     fp.Win32Error = ok ? 0 : err;
     if (cb) call_file_cb(cb, cb_ctx, SPFILENOTIFY_ENDCOPY, (UINT_PTR)&fp, 0);
     set_error(ok ? 0 : (err ? err : ERR_INVALID_DATA));
-    return ok;
+    return finish(ok);
 }
 
 WINAPI BOOL tt_SetupInstallFileExW(void *hinf, INFCONTEXT *ctx, const WCHAR *sf, const WCHAR *sr, const WCHAR *dst,
                                    DWORD style, file_cb cb, void *cb_ctx, BOOL *in_use)
 {
-    ustr s_sf, s_sr, s_dst;
-    if (!probe_wstr_in(dst, s_dst)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (sf && !probe_wstr_in(sf, s_sf)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (sr && !probe_wstr_in(sr, s_sr)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    return install_file_ex_impl(hinf, ctx, sf ? &s_sf : nullptr, sr ? &s_sr : nullptr, s_dst, style, cb, cb_ctx, in_use);
+    return install_file_ex_impl(hinf, ctx, true, sf, sr, dst, style, cb, cb_ctx, in_use);
 }
 
 WINAPI BOOL tt_SetupInstallFileExA(void *hinf, INFCONTEXT *ctx, const char *sf, const char *sr, const char *dst,
                                    DWORD style, file_cb cb, void *cb_ctx, BOOL *in_use)
 {
-    ustr s_sf, s_sr, s_dst;
-    if (!probe_astr_in(dst, s_dst)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (sf && !probe_astr_in(sf, s_sf)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (sr && !probe_astr_in(sr, s_sr)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     WtoA w = { cb, cb_ctx };
-    return install_file_ex_impl(hinf, ctx, sf ? &s_sf : nullptr, sr ? &s_sr : nullptr, s_dst, style,
+    return install_file_ex_impl(hinf, ctx, false, sf, sr, dst, style,
                                 cb ? wtoa_cb : nullptr, cb ? &w : nullptr, in_use);
 }
 
@@ -6341,10 +6480,16 @@ WINAPI BOOL tt_SetupSetFileQueueFlags(void *h, DWORD mask, DWORD flags)
 
 WINAPI INT tt_SetupPromptReboot(void *q, HANDLE owner, BOOL scan_only)
 {
-    (void)owner; (void)scan_only;
-    if (q && !queue_of(q)) { set_error(ERR_INVALID_HANDLE); return -1; }
+    (void)owner;
+    if (!q) {
+        if (scan_only) { set_error(ERR_INVALID_PARAMETER); return -1; }
+        set_error(0);
+        return 0;
+    }
+    auto rq = queue_of(q);
+    if (!rq) { set_error(ERR_INVALID_HANDLE); return -1; }
     set_error(0);
-    return 0; /* no reboot needed */
+    return (INT)rq->reboot_flags.load(std::memory_order_acquire);
 }
 
 WINAPI UINT tt_SetupCopyErrorW(HANDLE hwnd, const WCHAR *title, const WCHAR *disk, const WCHAR *src_path,

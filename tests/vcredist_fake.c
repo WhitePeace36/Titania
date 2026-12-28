@@ -209,6 +209,11 @@ int main(int argc, char **argv)
         for (int i = 1; i < argc; i++) { strncat(cl, argv[i], sizeof cl - strlen(cl) - 2); strcat(cl, " "); }
         if ((f = fopen("C:\\directxfake.txt", "a"))) { fprintf(f, "%s: %s\n", base, cl); fclose(f); }
         held("VCFAKE_SLEEP");
+        if (GetEnvironmentVariableA("DXFAKE_LOGS", ev, sizeof ev)) {
+            CreateDirectoryA("C:\\windows\\Logs", NULL);
+            if ((f = fopen("C:\\windows\\DXError.log", "w"))) { fprintf(f, "DXError simulated\n"); fclose(f); }
+            if ((f = fopen("C:\\windows\\Logs\\DirectX.log", "w"))) { fprintf(f, "DirectX log simulated\n"); fclose(f); }
+        }
         if (GetEnvironmentVariableA("VCFAKE_EXIT", ev, sizeof ev)) return atoi(ev);
         if (_stricmp(base, "DXSETUP.exe")) {   /* the archive: /Q /T:<dir> /C */
             const char *dir = NULL;
@@ -239,6 +244,7 @@ int main(int argc, char **argv)
                 if (!d && dis) rev(old);
                 if (!ok) return -9 & 255;
             }
+        if (GetEnvironmentVariableA("DXFAKE_RESTART", ev, sizeof ev)) return 1;
         return 0;
     }
     const char *arch = strstr(base, "x86") ? "x86" : "x64";
