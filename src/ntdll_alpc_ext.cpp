@@ -16,6 +16,8 @@
 #include "ntdll_alpc_internal.h"
 #include "util/guest_copy.h"
 #include "util/handle_rights.h"
+#include "util/io_threads.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
 #include <cstring>
 #include <errno.h>
@@ -208,7 +210,7 @@ static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *rep
             pthread_mutex_unlock(&ch->mu);
             return copy_port_msg_out(rep, reply_msg, nullptr);
         }
-        if (sst || ch->aborted_replies.count(mid) || ch->disconnected) {
+        if (sst || ch->aborted_replies.count(mid) || ch->disconnected || tt_process_only_exiter()) {
             ch->stop_waiting(mid);
             pthread_mutex_unlock(&ch->mu);
             if (!sst) {
@@ -218,7 +220,7 @@ static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *rep
             }
             return sst ? sst : ST_PORT_DISCONNECTED;
         }
-        pthread_cond_wait(&ch->cv, &ch->mu);
+        tt_cond_wait_look(&ch->cv, &ch->mu);
     }
 }
 

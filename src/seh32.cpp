@@ -1131,8 +1131,7 @@ static void __attribute__((noinline, cold, noreturn)) raise_via_kued32_avx512(co
 {
     tt_step_raise();
     if (tt_dbg_on) {
-        struct { int count, blocked; } region = { tt_nosuspend, tt_ns_blocked };
-        tt_nosuspend = tt_ns_blocked = 0;
+        nosuspend_region region = region_save();
         if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
         alignas(64) uint8_t dbg_mem[offsetof(fault_frame, xs) + 1280] = {};
         fault_frame *dbg_ff = (fault_frame *)dbg_mem;
@@ -1147,10 +1146,10 @@ static void __attribute__((noinline, cold, noreturn)) raise_via_kued32_avx512(co
         const FLOATING_SAVE_AREA orig_fp = dbg_ff->ctx.FloatSave;
         { extern __thread bool tt_dbg_ctx_given; tt_dbg_ctx_given = ctx->ContextFlags & 0x10u; }
         if (tt_dbg_exception(&dbg_ff->rec, &dbg_ff->ctx, true, false)) {
-            tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+            region_restore(region, dbg_ff->ctx.Eip == ctx->Eip && dbg_ff->ctx.Esp == ctx->Esp);
             restore_context(&dbg_ff->ctx, &orig_fp);
         }
-        tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+        region_restore(region, true);
     }
     alignas(64) uint8_t ff_mem[offsetof(fault_frame, xs) + 1280] = {};
     fault_frame *ff = (fault_frame *)ff_mem;
@@ -1179,8 +1178,7 @@ static void __attribute__((noreturn)) raise_via_kued32(const EXCEPTION_RECORD *r
     }
     tt_step_raise();
     if (tt_dbg_on) {
-        struct { int count, blocked; } region = { tt_nosuspend, tt_ns_blocked };
-        tt_nosuspend = tt_ns_blocked = 0;
+        nosuspend_region region = region_save();
         if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
         alignas(64) fault_frame dbg_ff = {};
         dbg_ff.rec = *rec;
@@ -1197,10 +1195,10 @@ static void __attribute__((noreturn)) raise_via_kued32(const EXCEPTION_RECORD *r
             alignas(16) uint8_t dbg_ymmh_buf[256];
             NTSTATUS xst = 0;
             const uint8_t *dbg_ymmh = xstate_ymm_restore(&dbg_ff.ctx, dbg_ymmh_buf, &xst);
-            tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+            region_restore(region, dbg_ff.ctx.Eip == ctx->Eip && dbg_ff.ctx.Esp == ctx->Esp);
             restore_context(&dbg_ff.ctx, &orig_fp, nullptr, dbg_ymmh);
         }
-        tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+        region_restore(region, true);
     }
     alignas(64) fault_frame ff = {};
     ff.rec = *rec;

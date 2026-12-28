@@ -3323,8 +3323,7 @@ static void __attribute__((noinline, cold, noreturn)) raise_via_kued_avx512(cons
 {
     tt_step_raise();
     if (tt_dbg_on) {
-        nosuspend_region region = { tt_nosuspend, tt_ns_blocked };
-        tt_nosuspend = tt_ns_blocked = 0;
+        nosuspend_region region = region_save();
         if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
         alignas(64) uint8_t dbg_mem[offsetof(fault_frame, xs) + 2176] = {};
         fault_frame *dbg_ff = (fault_frame *)dbg_mem;
@@ -3337,10 +3336,10 @@ static void __attribute__((noinline, cold, noreturn)) raise_via_kued_avx512(cons
         tt_xstate_fault_from_live(&dbg_ff->ctx, dbg_ff->xs, xs512, rfbm);
         { extern __thread bool tt_dbg_ctx_given; tt_dbg_ctx_given = ctx->ContextFlags & 0x10u; }
         if (tt_dbg_exception(&dbg_ff->rec, &dbg_ff->ctx, true, false)) {
-            tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+            region_restore(region, dbg_ff->ctx.Rip == ctx->Rip && dbg_ff->ctx.Rsp == ctx->Rsp);
             rtl_restore_avx512(&dbg_ff->ctx, NULL, nullptr);
         }
-        tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+        region_restore(region, true);
     }
     alignas(64) uint8_t ff_mem[offsetof(fault_frame, xs) + 2176] = {};
     fault_frame *ff = (fault_frame *)ff_mem;
@@ -3382,10 +3381,10 @@ static void __attribute__((noinline, cold)) raise_via_kued_dbg(const EXCEPTION_R
         alignas(16) uint8_t dbg_ymmh_buf[256];
         NTSTATUS xst = 0;
         const uint8_t *dbg_ymmh = xstate_ymm_restore(&dbg_ff.ctx, dbg_ymmh_buf, &xst);
-        tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+        region_restore(region, dbg_ff.ctx.Rip == ctx->Rip && dbg_ff.ctx.Rsp == ctx->Rsp);
         restore_context(&dbg_ff.ctx, NULL, false, dbg_ymmh);
     }
-    tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+    region_restore(region, true);
 }
 static void __attribute__((noreturn)) raise_via_kued(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const uint8_t *ymmh)
 {

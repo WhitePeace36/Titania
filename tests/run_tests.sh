@@ -8686,6 +8686,7 @@ run "test_steam_url_1440 (Steam URL protocol launch via --builtin steam: verbati
     [ $ok = 1 ] && echo "TEST_STEAM_URL_1440 OK"
 '
 run "test_h25_wsi_cloak_1440 (headless: Hunt-25 GFX/WSI P1 #2 DWMWA_CLOAK ShowWindow + resize Win32 state parity)" "TEST_H25_WSI_CLOAK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h25_wsi_cloak_1440.exe
+run "test_h25_core_1440 (Bug Hunt 25 Core NT & OS: pipe/iocp/file_lock ov fault-safety, ExitProcess sio/ALPC/KTM waits, RegRwLock suspend drain, raise_via_kued* dbg, WNF handover & unified store, reg tx probe, FreeConsole ABA, uncapped caps & OOM)" "TEST_H25_CORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h25_core_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

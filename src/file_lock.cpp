@@ -80,6 +80,7 @@ struct alignas(8) tt_wait_q_hook { void *tag; void *outer; void (*cancel)(void *
 extern void tt_wait_q_push(tt_wait_q_hook *h, void (*cancel)(void *), void *ctx);   /* iocp.cpp */
 extern void tt_wait_q_pop(tt_wait_q_hook *h);
 extern void tt_sio_on_unlink(tt_sio_on *s);
+extern bool tt_stop_due(void);   /* process_suspend.cpp */
 namespace {
 tt_flocks *g_fl_retire = nullptr;
 void fl_reap_retired()
@@ -234,6 +235,11 @@ static void fl_wait_other(tt_flocks *l, tt_object *o, fl_kwait &w, struct flock 
     int e;
     for (;;) {
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+            tt_ns_blocked--;
+            tt_nosuspend_leave(); tt_nosuspend_enter();
+            continue;
+        }
         { tt_known_wait known; e = fcntl(fd, F_OFD_SETLKW, &busy) ? errno : 0; }
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         if (e != EBADF || busy.l_type == F_RDLCK) break;
@@ -1169,8 +1175,10 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             tt_thread *me = tt_thread_has_teb() ? tt_current() : nullptr;
             tt_object *me_obj = nt && nt->apc && me ? me->handle_obj : nullptr;
             if (me_obj) __atomic_add_fetch(&me_obj->refs, 1, __ATOMIC_ACQ_REL);
+            void *ov_hev = nullptr;
+            bool ov_has_ev = ov && !tt_is_nt_req(ov) && tt_peek_ptr(&ov->hEvent, &ov_hev) && ((uintptr_t)ov_hev & ~(uintptr_t)1) != 0;
             bool evless = !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */) &&
-                          (ov ? (!tt_is_nt_req(ov) && !((uintptr_t)ov->hEvent & ~(uintptr_t)1)) : (nt && !nt->ev));
+                          (ov ? (!tt_is_nt_req(ov) && !ov_has_ev) : (nt && !nt->ev));
             if (evless) {
                 __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
@@ -1335,11 +1343,14 @@ static void overlapped_done(OVERLAPPED *o)
 {
     /* Snapshot hEvent (masking bit 0) and pin its object before publishing Internal = 0. */
     tt::Ref ev;
-    HANDLE h = (HANDLE)((uintptr_t)__atomic_load_n(&o->hEvent, __ATOMIC_RELAXED) & ~(uintptr_t)1);
-    if (h) ev = tt::handle(h, TT_OBJ_EVENT);
-    o->InternalHigh = 0;
-    __atomic_store_n(&o->Internal, 0, __ATOMIC_SEQ_CST);
-    tt_ov_wake_if_needed(o);
+    void *hev = nullptr;
+    if (tt_peek_ptr(&o->hEvent, &hev)) {
+        HANDLE h = (HANDLE)((uintptr_t)hev & ~(uintptr_t)1);
+        if (h) ev = tt::handle(h, TT_OBJ_EVENT);
+    }
+    (void)tt_poke(&o->InternalHigh, (ULONG_PTR)0);
+    if (tt_poke<true>(&o->Internal, (ULONG_PTR)0))
+        tt_ov_wake_if_needed(o);
     if (ev) tt_event_set(ev.get());
 }
 static WINAPI BOOL tt_LockFileEx(HANDLE h, DWORD flags, DWORD reserved, DWORD nlo, DWORD nhi, OVERLAPPED *o)

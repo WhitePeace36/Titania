@@ -685,7 +685,12 @@ static BOOL u8_DeleteFile(LPCSTR p)
     }
     /* Ensure legacy unmarked streams are marked once; remove_name unlinks them atomically under entry lock if st_nlink == 1. */
     const bool no_mark_streams = u && !is_ads && !tt_has_streams(u) && has_streams(u, false) && !tt_has_streams(u);
+    extern bool tt_vdl_any(void);
+    extern void tt_vdl_forget(dev_t dev, ino_t ino);
+    struct stat vdl_st;
+    bool check_vdl = u && __builtin_expect(tt_vdl_any(), 0) && lstat(u, &vdl_st) == 0 && S_ISREG(vdl_st.st_mode) && vdl_st.st_nlink <= 1;
     BOOL r = delete_path(p, u, false, no_mark_streams);
+    if (r && check_vdl) tt_vdl_forget(vdl_st.st_dev, vdl_st.st_ino);
     free(u);
     return r;
 }

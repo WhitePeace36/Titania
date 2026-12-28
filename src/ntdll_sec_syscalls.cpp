@@ -2358,6 +2358,7 @@ static WINAPI NTSTATUS_S tt_RtlpMergeSecurityAttributeInformation(const void *ac
         WORD cnt = tt_rd16_le(hdr + 4);
         if (sz < 8u) return ST_INVALID_ACL_S;
         if (!tt_probe_read_range(p, sz, &pst)) return (NTSTATUS_S)pst;
+        if (!tt::try_alloc_probe(sz)) return ST_NO_MEMORY_S;
         out.resize(sz);
         memcpy(out.data(), hdr, sizeof hdr);
         if (sz > sizeof hdr) memcpy(out.data() + sizeof hdr, (const BYTE *)p + sizeof hdr, sz - sizeof hdr);

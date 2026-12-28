@@ -38,7 +38,9 @@
 #include "util/readdir.h"
 #include "util/named_object.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
 #include "iocp_post.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
@@ -1984,10 +1986,13 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
         uint64_t step_s = 0, step_ns = 0;
         bool clamped = false;
         arm_deadline(rem_100ns, ts, step_s, step_ns, clamped);
-        while (r->nq.empty() && !r->closed) {
-            int rc = pthread_cond_clockwait(&r->nq_cv, &r->nq_mu, CLOCK_MONOTONIC, &ts);
-            if (!r->nq.empty() || r->closed) break;
-            if (rc == ETIMEDOUT) {
+        while (r->nq.empty() && !r->closed && !tt_process_only_exiter()) {
+            constexpr int64_t kMaxSec = (INT64_MAX - 999999999LL) / 1000000000LL;
+            int64_t dl = (int64_t)ts.tv_sec >= kMaxSec ? INT64_MAX
+                       : (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+            bool ok = tt_cond_wait_look(&r->nq_cv, &r->nq_mu, dl);
+            if (!r->nq.empty() || r->closed || tt_process_only_exiter()) break;
+            if (!ok) {
                 if (clamped) {
                     if (tv < 0) {
                         uint64_t done_100ns = step_s * 10000000ull + step_ns / 100ull;
@@ -2008,12 +2013,12 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
             }
         }
     } else {
-        while (r->nq.empty() && !r->closed)
-            pthread_cond_wait(&r->nq_cv, &r->nq_mu);
+        while (r->nq.empty() && !r->closed && !tt_process_only_exiter())
+            tt_cond_wait_look(&r->nq_cv, &r->nq_mu);
     }
 
     bool got = try_pop_locked(kn, pop_st, out_len);
-    bool was_closed = r->closed;
+    bool was_closed = r->closed || tt_process_only_exiter();
     pthread_mutex_unlock(&r->nq_mu);
     if (!got) {
         ULONG z = 0;

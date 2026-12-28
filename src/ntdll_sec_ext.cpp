@@ -635,13 +635,14 @@ static WINAPI NTSTATUS tt_RtlAddAce(ACL_ *acl, DWORD rev, DWORD start, const voi
     if (list_len && !tt_probe_read_range(list, list_len, &st)) return st;
     if (list_len > hdr.AclSize) return ST_BUFFER_TOO_SMALL;
     /* Snapshot source ACE list so guest cannot TOCTOU sizes between validation and copy */
-    std::vector<BYTE> src_copy;
+    std::unique_ptr<BYTE[]> src_copy;
     if (list_len) {
-        src_copy.resize(list_len);
-        memcpy(src_copy.data(), list, list_len);
+        src_copy.reset(new (std::nothrow) BYTE[list_len]);
+        if (!src_copy) return ST_NO_MEMORY;
+        if (!tt_peek_copy(src_copy.get(), list, list_len)) return ST_ACCESS_VIOLATION;
     }
     DWORD off = 0, add_cnt = 0;
-    const BYTE *src = src_copy.data();
+    const BYTE *src = src_copy.get();
     while (off < list_len) {
         if (list_len - off < sizeof(ACE_HDR_)) return ST_INVALID_PARAMETER;
         WORD sz = 0;

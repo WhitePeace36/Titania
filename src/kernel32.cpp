@@ -1603,6 +1603,7 @@ static int console_attach_init = 0;   /* atomic: 0 uninit, 1 initing, 2 done */
 static bool console_attached = false;
 static HWND console_hwnd = nullptr;
 static HANDLE console_owned_std[3];
+static tt_object *console_owned_std_obj[3];
 /* console_attached for the SIGINT handler (kernel32_more.cpp ctrl_signal) and lock-free readers */
 int tt_has_console;
 static void update_peb_console_handle(bool on)
@@ -1643,7 +1644,7 @@ static bool console_from_start(void)
         tt_peek_u32(peb + PEB_OSMajorVersion + 0x10 /* ImageSubsystem */, &subsystem);
     return subsystem == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */;
 }
-static void adopt_console_std_handles(bool force_all, bool replace_console_only, HANDLE *owned_out = nullptr)
+static void adopt_console_std_handles(bool force_all, bool replace_console_only, HANDLE *owned_out = nullptr, tt::Ref *owned_obj_out = nullptr)
 {
     extern HANDLE tt_console_open_conin(void);
     extern HANDLE tt_console_open_conout(void);
@@ -1692,9 +1693,11 @@ static void adopt_console_std_handles(bool force_all, bool replace_console_only,
         if (!need) continue;
         if (s == 0) {
             if (HANDLE h = open_in()) {
+                tt::Ref ho = owned_obj_out && !use_std ? tt::handle(h, 0) : tt::Ref();
                 tt_std_handle_adopt(0, h);
                 sync_peb_std(0, h);
                 if (owned_out && !use_std) owned_out[0] = h;
+                if (owned_obj_out && !use_std) owned_obj_out[0] = std::move(ho);
             }
         } else {
             if (!out_h) out_h = open_out();
@@ -1705,9 +1708,11 @@ static void adopt_console_std_handles(bool force_all, bool replace_console_only,
                             : open_out();
             }
             if (out_h) {
+                tt::Ref ho = owned_obj_out && !use_std ? tt::handle(out_h, 0) : tt::Ref();
                 tt_std_handle_adopt(s, out_h);
                 sync_peb_std(s, out_h);
                 if (owned_out && !use_std) owned_out[s] = out_h;
+                if (owned_obj_out && !use_std) owned_obj_out[s] = std::move(ho);
             }
         }
     }
@@ -1749,10 +1754,18 @@ static void console_ensure_init(void)
     update_peb_console_handle(__atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE) != 0);
     if (need_adopt) {
         HANDLE owned[3] = {};
-        adopt_console_std_handles(false, true, owned);
+        tt::Ref owned_obj[3];
+        adopt_console_std_handles(false, true, owned, owned_obj);
         pthread_mutex_lock(&console_attach_lock);
-        if (console_attached)
-            for (int s = 0; s < 3; s++) if (owned[s]) console_owned_std[s] = owned[s];
+        if (console_attached) {
+            for (int s = 0; s < 3; s++) {
+                if (owned[s]) {
+                    if (console_owned_std_obj[s]) tt_object_release(console_owned_std_obj[s]);
+                    console_owned_std[s] = owned[s];
+                    console_owned_std_obj[s] = owned_obj[s].release();
+                }
+            }
+        }
         pthread_mutex_unlock(&console_attach_lock);
     }
 }
@@ -1825,17 +1838,23 @@ static WINAPI BOOL tt_FreeConsole(void)
 {
     destroy_console_hwnd();
     HANDLE to_close[3] = {};
+    tt_object *to_close_obj[3] = {};
     pthread_mutex_lock(&console_attach_lock);
     __atomic_store_n(&console_attach_init, 2, __ATOMIC_RELEASE);
     for (int s = 0; s < 3; s++) {
         if (console_owned_std[s] && tt_std_handle(s) == console_owned_std[s]) to_close[s] = console_owned_std[s];
+        to_close_obj[s] = console_owned_std_obj[s];
         console_owned_std[s] = nullptr;
+        console_owned_std_obj[s] = nullptr;
     }
     tt_console_sess_detach();
     set_console_attached_locked(false);
     pthread_mutex_unlock(&console_attach_lock);
     update_peb_console_handle(__atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE) != 0);
-    for (int s = 0; s < 3; s++) if (to_close[s]) tt_handle_close(to_close[s]);
+    for (int s = 0; s < 3; s++) {
+        if (to_close[s] && to_close_obj[s]) tt_handle_close_if(to_close[s], to_close_obj[s]);
+        if (to_close_obj[s]) tt_object_release(to_close_obj[s]);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_AttachConsole(DWORD dwProcessId)

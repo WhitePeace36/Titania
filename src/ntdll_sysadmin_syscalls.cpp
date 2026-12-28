@@ -949,22 +949,22 @@ static WINAPI NTSTATUS tt_NtLoadKey3(const void *target, const void *source, ULO
     NTSTATUS st = 0;
     if (root && !wr(root, sizeof(HANDLE), sizeof(HANDLE), &st)) return st;
     size_t bytes = 0;
-    if (ext_count > 64u || __builtin_mul_overflow((size_t)ext_count, (size_t)16, &bytes)) return ST_INVALID_PARAMETER;
+    if (__builtin_mul_overflow((size_t)ext_count, (size_t)16, &bytes)) return ST_INVALID_PARAMETER;
     if (ext_count && !rd(ext, bytes, 8, &st)) return st;
-    std::vector<uint8_t> params(bytes);
-    if (bytes) memcpy(params.data(), ext, bytes);
     if (reserved || (flags & ~0xFFFFu)) return ST_INVALID_PARAMETER;
     HANDLE trust = nullptr, event = nullptr, token = nullptr;
     bool seen[4] = {};
     uint8_t order[3] = {};
     ULONG norder = 0;
     for (ULONG i = 0; i < ext_count; i++) {
+        uint8_t entry[16];
+        if (!tt_peek_copy(entry, (const uint8_t *)ext + (size_t)i * 16, sizeof entry)) return ST_ACCESS_VIOLATION;
         uint64_t type_word = 0;
-        memcpy(&type_word, params.data() + i * 16, sizeof type_word);
+        memcpy(&type_word, entry, sizeof type_word);
         if ((type_word >> 8) != 0) return ST_INVALID_PARAMETER;
         uint8_t type = (uint8_t)(type_word & 0xFFu);
         HANDLE h = nullptr;
-        memcpy(&h, params.data() + i * 16 + 8, sizeof h);
+        memcpy(&h, entry + 8, sizeof h);
         if (type < 1 || type > 3 || seen[type]) return ST_INVALID_PARAMETER;
         seen[type] = true;
         order[norder++] = type;

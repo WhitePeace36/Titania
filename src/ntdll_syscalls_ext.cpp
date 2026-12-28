@@ -42,7 +42,9 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include "util/xattr_copy.h"
 #include "util/win_id.h"
 #include "util/nosuspend.h"
+#include "util/io_threads.h"
 #include "nt_due.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "nt_internal.h"
 #include "nt_io.h"
 #include "nt_hook_call.h"
@@ -475,8 +477,13 @@ CLIENT_ID_ current_cid()
 
 int cond_wait_deadline(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline)
 {
-    if (!deadline) return pthread_cond_wait(cv, mu);
-    return pthread_cond_clockwait(cv, mu, CLOCK_MONOTONIC, deadline);
+    int64_t dl = -1;
+    if (deadline) {
+        constexpr int64_t kMaxSec = (INT64_MAX - 999999999LL) / 1000000000LL;
+        dl = (int64_t)deadline->tv_sec >= kMaxSec ? INT64_MAX
+           : (int64_t)deadline->tv_sec * 1000000000LL + (int64_t)deadline->tv_nsec;
+    }
+    return tt_cond_wait_look(cv, mu, dl) ? 0 : ETIMEDOUT;
 }
 
 #if !TT_64
@@ -731,6 +738,14 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
 
     pthread_mutex_lock(&client_ch->mu);
     while (!client_ch->completed && !client_ch->rejected && !client_ch->disconnected) {
+        if (tt_process_only_exiter()) {
+            pthread_mutex_unlock(&client_ch->mu);
+            pthread_mutex_lock(&srv->mu);
+            srv->pending_connects.erase(mid);
+            pthread_mutex_unlock(&srv->mu);
+            trace_port_fail(ST_PORT_DISCONNECTED);
+            return ST_PORT_DISCONNECTED;
+        }
         int rc = cond_wait_deadline(&client_ch->cv, &client_ch->mu, has_deadline ? &deadline : nullptr);
         if (rc == ETIMEDOUT) {
             pthread_mutex_unlock(&client_ch->mu);
@@ -858,8 +873,17 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
 
     /* Wait for server NtAcceptConnectPort + NtCompleteConnectPort */
     pthread_mutex_lock(&client_ch->mu);
-    while (!client_ch->completed && !client_ch->rejected && !client_ch->disconnected)
-        pthread_cond_wait(&client_ch->cv, &client_ch->mu);
+    while (!client_ch->completed && !client_ch->rejected && !client_ch->disconnected) {
+        if (tt_process_only_exiter()) {
+            pthread_mutex_unlock(&client_ch->mu);
+            pthread_mutex_lock(&srv->mu);
+            srv->pending_connects.erase(mid);
+            pthread_mutex_unlock(&srv->mu);
+            trace_lpc_fail(ST_PORT_DISCONNECTED);
+            return ST_PORT_DISCONNECTED;
+        }
+        tt_cond_wait_look(&client_ch->cv, &client_ch->mu);
+    }
     bool ok = client_ch->accepted && !client_ch->rejected && !client_ch->disconnected;
     std::vector<BYTE> reply_data = client_ch->connect_reply_data;
     pthread_mutex_unlock(&client_ch->mu);
@@ -919,8 +943,8 @@ static WINAPI NTSTATUS tt_NtListenPort(HANDLE port_h, PORT_MESSAGE_ *conn_req)
                 return copy_port_msg_out(m, conn_req, nullptr);
             }
         }
-        if (srv->disconnected) { pthread_mutex_unlock(&srv->mu); return ST_PORT_DISCONNECTED; }
-        pthread_cond_wait(&srv->cv, &srv->mu);
+        if (srv->disconnected || tt_process_only_exiter()) { pthread_mutex_unlock(&srv->mu); return ST_PORT_DISCONNECTED; }
+        tt_cond_wait_look(&srv->cv, &srv->mu);
     }
 }
 
@@ -968,8 +992,7 @@ static WINAPI NTSTATUS tt_NtAcceptConnectPort(HANDLE *out, ULONG_PTR port_ctx, P
     if (!accept) {
         reject_client();
         HANDLE nul = nullptr;
-        memcpy(out, &nul, sizeof nul);
-        return ST_OK;
+        return tt_poke_copy(out, &nul, sizeof nul) ? ST_OK : ST_ACCESS_VIOLATION;
     }
 
     auto server_comm = try_shared<PortChannel>();
@@ -982,11 +1005,19 @@ static WINAPI NTSTATUS tt_NtAcceptConnectPort(HANDLE *out, ULONG_PTR port_ctx, P
     server_comm->peer = client_ch;
     server_comm->server = srv;
 
-    HANDLE h = alloc_port_handle(server_comm, KIND_PORT_COMM, 0);
+    tt_object *po = nullptr;
+    HANDLE h = alloc_port_handle_obj(server_comm, KIND_PORT_COMM, 0, &po);
     if (!h) {
         reject_client();
         return ST_NO_MEMORY;
     }
+    if (!tt_poke_copy(out, &h, sizeof h)) {
+        tt_handle_close_if(h, po);
+        tt_object_release(po);
+        reject_client();
+        return ST_ACCESS_VIOLATION;
+    }
+    tt_object_release(po);
 
     pthread_mutex_lock(&client_ch->mu);
     client_ch->peer = server_comm;
@@ -994,7 +1025,6 @@ static WINAPI NTSTATUS tt_NtAcceptConnectPort(HANDLE *out, ULONG_PTR port_ctx, P
     client_ch->connect_reply_data = std::move(reply_data);
     pthread_mutex_unlock(&client_ch->mu);
 
-    memcpy(out, &h, sizeof h);
     return ST_OK;
 }
 
@@ -1061,7 +1091,7 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
             return copy_port_msg_out(rep, reply_msg, nullptr);
         }
         /* the server closed its connection port with the request still queued (port_disconnect_channel) */
-        if (gone || ch->aborted_replies.count(mid) || ch->disconnected) {
+        if (gone || ch->aborted_replies.count(mid) || ch->disconnected || tt_process_only_exiter()) {
             ch->stop_waiting(mid);
             pthread_mutex_unlock(&ch->mu);
             pthread_mutex_lock(&target->mu);
@@ -1069,7 +1099,7 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
             pthread_mutex_unlock(&target->mu);
             return ST_PORT_DISCONNECTED;
         }
-        pthread_cond_wait(&ch->cv, &ch->mu);
+        tt_cond_wait_look(&ch->cv, &ch->mu);
     }
 }
 
@@ -1128,7 +1158,7 @@ static WINAPI NTSTATUS tt_NtReplyWaitReceivePortEx(HANDLE port_h, ULONG_PTR *por
         if (NTSTATUS rst = tt_NtReplyPort(port_h, reply_msg)) return rst;
     }
     pthread_mutex_lock(&ch->mu);
-    while (ch->inbox.empty() && !ch->disconnected) {
+    while (ch->inbox.empty() && !ch->disconnected && !tt_process_only_exiter()) {
         int rc = cond_wait_deadline(&ch->cv, &ch->mu, has_deadline ? &deadline : nullptr);
         if (rc == ETIMEDOUT) { pthread_mutex_unlock(&ch->mu); return port_timed_out(tv); }
     }
@@ -1499,7 +1529,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 return cst;
             }
             /* the server closed its connection port with the request still queued (port_disconnect_channel) */
-            if (ch->aborted_replies.count(sent_mid) || ch->disconnected) {
+            if (ch->aborted_replies.count(sent_mid) || ch->disconnected || tt_process_only_exiter()) {
                 ch->stop_waiting(sent_mid);
                 pthread_mutex_unlock(&ch->mu);
                 pthread_mutex_lock(&req_target->mu);
@@ -1521,7 +1551,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
         }
     }
     pthread_mutex_lock(&ch->mu);
-    while (ch->inbox.empty() && !ch->disconnected) {
+    while (ch->inbox.empty() && !ch->disconnected && !tt_process_only_exiter()) {
         int rc = cond_wait_deadline(&ch->cv, &ch->mu, has_deadline ? &deadline : nullptr);
         if (rc == ETIMEDOUT) { pthread_mutex_unlock(&ch->mu); return port_timed_out(tv); }
     }
@@ -1618,12 +1648,15 @@ static NTSTATUS private_namespace(HANDLE *out, DWORD access, const OA_ *oa, cons
             ? ((tt_dir_rights(access & ~0x02000000u) & ~0x00800000u) | (access & 0x03000000u))
             : (tt_dir_rights(access) | (access & 0x01000000u)));
     if ((st = tt_pns_open_nt(create ? &sa : nullptr, bd, has_name ? wname.data() : nullptr, create, req_access, inherit, &h))) return st;
+    tt::Ref h_hold = tt::handle(h, 0);
     if (!create && (!access || (access & 0x0CE00000u) || ((access & 0x001FFFFFu) & ~0x000F000Fu))) {
-        tt::Ref h_hold = tt::handle(h, 0);
         if (h_hold) tt_handle_close_if(h, h_hold.get());
         return ST_ACCESS_DENIED;
     }
-    memcpy(out, &h, sizeof h);
+    if (!tt_poke_copy(out, &h, sizeof h)) {
+        if (h_hold) tt_handle_close_if(h, h_hold.get());
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_OK;
 }
 static WINAPI NTSTATUS tt_NtOpenPrivateNamespace(HANDLE *out, DWORD access, const OA_ *oa, const void *bd)

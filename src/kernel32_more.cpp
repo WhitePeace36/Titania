@@ -14,6 +14,7 @@
 #include "console_session.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/handle_rights.h"
 #include "util/host_move.h"
 #include "util/leaf.h"
@@ -835,6 +836,15 @@ pthread_mutex_t vdl_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<vdl_key, int64_t, vdl_hash> *vdl_map;
 std::atomic<size_t> vdl_count{0};
 }
+bool tt_vdl_any(void) { return vdl_count.load(std::memory_order_acquire) != 0; }
+void tt_vdl_forget(dev_t dev, ino_t ino)
+{
+    if (vdl_count.load(std::memory_order_acquire) == 0) return;
+    tt::ScopedLock l(vdl_lock);
+    if (!vdl_map) return;
+    vdl_map->erase(vdl_key{ dev, ino });
+    vdl_count.store(vdl_map->size(), std::memory_order_release);
+}
 void tt_vdl_note_eof(dev_t dev, ino_t ino, LONGLONG prev_size, LONGLONG new_size)
 {
     if (new_size <= prev_size && vdl_count.load(std::memory_order_acquire) == 0) return;
@@ -846,7 +856,10 @@ void tt_vdl_note_eof(dev_t dev, ino_t ino, LONGLONG prev_size, LONGLONG new_size
     auto it = vdl_map->find(k);
     if (new_size > prev_size) {
         if (it == vdl_map->end()) {
-            if (vdl_map->size() >= 4096) vdl_map->clear();
+            size_t need = sizeof(std::pair<const vdl_key, int64_t>) + 64u;
+            if (vdl_map->size() + 1u > vdl_map->bucket_count())
+                need += (vdl_map->bucket_count() * 3u + 32u) * sizeof(void *);
+            if (!tt::try_alloc_probe(need)) return;
             vdl_map->emplace(k, prev_size);
         } else if (prev_size < it->second) {
             it->second = prev_size;
@@ -885,7 +898,10 @@ static WINAPI BOOL tt_SetFileValidData(HANDLE h, LONGLONG len)
     } else if (it != vdl_map->end()) {
         it->second = len;
     } else {
-        if (vdl_map->size() >= 4096) vdl_map->clear();
+        size_t need = sizeof(std::pair<const vdl_key, int64_t>) + 64u;
+        if (vdl_map->size() + 1u > vdl_map->bucket_count())
+            need += (vdl_map->bucket_count() * 3u + 32u) * sizeof(void *);
+        if (!tt::try_alloc_probe(need)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return FALSE; }
         vdl_map->emplace(k, len);
     }
     vdl_count.store(vdl_map->size(), std::memory_order_release);

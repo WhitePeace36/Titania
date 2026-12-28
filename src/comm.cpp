@@ -27,6 +27,9 @@
 #include "util/peek_len.h"
 #include "util/open_eintr.h"
 #include "util/poll_eintr.h"
+#include "util/io_threads.h"
+#include "util/unwind_undo.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -121,9 +124,29 @@ struct comm_op {
     uint64_t issuer;   /* tt_issuer() */
     bool finished = false; DWORD status = 0;
     bool busy = false; /* event-less Win32 overlapped request counted in o->nt_busy */
+    bool abandoned = false;
+    pid_t issuer_tid = 0;
+    tt_comm *comm = nullptr;
+    comm_op *next_free = nullptr;
     comm_apc_t apc = nullptr;
     tt_thread *apc_th = nullptr;
 };
+comm_op *g_comm_op_retire = nullptr;
+void comm_op_retire_async(comm_op *op)
+{
+    comm_op *head = __atomic_load_n(&g_comm_op_retire, __ATOMIC_RELAXED);
+    do { op->next_free = head; }
+    while (!__atomic_compare_exchange_n(&g_comm_op_retire, &head, op, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+void comm_op_reap()
+{
+    comm_op *list = __atomic_exchange_n(&g_comm_op_retire, (comm_op *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        comm_op *nx = list->next_free;
+        delete list;
+        list = nx;
+    }
+}
 pthread_mutex_t g_comm_list_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<tt_comm *> g_comm_list;
 uint32_t g_comm_count;
@@ -179,7 +202,13 @@ void finish(tt_comm *c, comm_op *op, DWORD status)
 {
     op->finished = true; op->status = status;
     if (op->ov) c->done_ovl.push_back(op);
+    else if (op->abandoned) comm_op_retire_async(op);
     else pthread_cond_broadcast(&c->c);
+}
+
+bool sync_issuer_gone(const comm_op *op)
+{
+    return !op->ov && (op->abandoned || (op->issuer_tid > 0 && tt_thread_tid_stopped(op->issuer_tid, false)));
 }
 
 void record(tt_comm *c, DWORD ev)
@@ -189,6 +218,10 @@ void record(tt_comm *c, DWORD ev)
     c->history |= ev;
     if (c->wait) {
         comm_op *w = c->wait; c->wait = nullptr;
+        if (sync_issuer_gone(w)) {
+            finish(c, w, ST_CANCELLED);
+            return;
+        }
         if (w->mask_out) tt_poke(w->mask_out, c->history);
         c->history = 0;
         w->done = sizeof(DWORD);
@@ -280,7 +313,7 @@ uint64_t service(tt_comm *c)
     bool abort = c->kept.fAbortOnError && c->errors;
     while (!c->reads.empty()) {
         comm_op *op = c->reads.front();
-        if (abort) { c->reads.pop_front(); finish(c, op, 0xC0000120); continue; }
+        if (abort || sync_issuer_gone(op)) { c->reads.pop_front(); finish(c, op, ST_CANCELLED); continue; }
         bool fault = false;
         size_t got = ring_take(c, op->buf + op->done, op->n - op->done, &fault);
         if (fault) { op->done = 0; c->reads.pop_front(); finish(c, op, 0xC0000005u /* STATUS_ACCESS_VIOLATION */); continue; }
@@ -303,7 +336,7 @@ uint64_t service(tt_comm *c)
     bool had_writes = !c->writes.empty();
     while (!c->writes.empty()) {
         comm_op *op = c->writes.front();
-        if (abort) { c->writes.pop_front(); finish(c, op, 0xC0000120); continue; }
+        if (abort || sync_issuer_gone(op)) { c->writes.pop_front(); finish(c, op, ST_CANCELLED); continue; }
         DWORD err_st = 0;
         while (op->done < op->n) {
             ssize_t r = write(c->fd, op->buf + op->done, op->n - op->done);
@@ -325,6 +358,7 @@ uint64_t service(tt_comm *c)
         c->writes.pop_front();
         finish(c, op, st);
     }
+    if (c->wait && sync_issuer_gone(c->wait)) { comm_op *w = c->wait; c->wait = nullptr; finish(c, w, ST_CANCELLED); }
     if (had_writes && c->writes.empty()) pthread_cond_broadcast(&c->c);
     if (c->writes.empty()) poll_status(c);   /* EV_TXEMPTY right after the last write left */
     return next;
@@ -542,6 +576,7 @@ void set_lines(tt_comm *c, int set, int clear)
 BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
 {
     tt_object *o = c->obj;
+    if (__atomic_load_n(&g_comm_op_retire, __ATOMIC_ACQUIRE)) comm_op_reap();
     tt_test_until_closed(o);
     pthread_mutex_lock(&c->m);
     if (tt_io_closed(o)) {   /* nobody would end it any more (bug: it waited for ever) */
@@ -639,10 +674,37 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         else tt_overlapped_complete(o, ov, st, n, true);
         return TRUE;
     }
+    op->issuer_tid = tt_thread_has_teb() ? tt_current()->tid : 0;
+    op->comm = c;
+    auto sync_op_unwind = [](void *p) {
+        comm_op *uop = (comm_op *)p;
+        tt_comm *uc = uop->comm;
+        tt_mutex_lock_plain(&uc->m);
+        if (uc->wait == uop) { uc->wait = nullptr; uop->finished = true; }
+        uop->abandoned = true;
+        bool retire_now = uop->finished;
+        tt_mutex_unlock_plain(&uc->m);
+        if (retire_now) comm_op_retire_async(uop);
+        else wake_engine(uc);
+    };
+    tt::UnwindUndo sync_u(op, sync_op_unwind, true);
     if (!op->finished || rearm_watch) wake_engine(c);
-    while (!op->finished) pthread_cond_wait(&c->c, &c->m);
+    while (!op->finished && !tt_process_only_exiter()) tt_cond_wait_look(&c->c, &c->m);
+    if (!op->finished) {
+        bool had_writes = !c->writes.empty();
+        auto unlink_q = [&](std::deque<comm_op *> &q) {
+            for (size_t i = 0; i < q.size(); i++) if (q[i] == op) { q.erase(q.begin() + (long)i); return; }
+        };
+        if (op->kind == OP_READ) unlink_q(c->reads);
+        else if (op->kind == OP_WRITE) unlink_q(c->writes);
+        else if (c->wait == op) c->wait = nullptr;
+        op->finished = true;
+        op->status = ST_CANCELLED;
+        if (had_writes && c->writes.empty()) pthread_cond_broadcast(&c->c);
+    }
     if (!c->done_ovl.empty()) complete_overlapped(c);
     pthread_mutex_unlock(&c->m);
+    sync_u.end();
     DWORD st = op->status, n = op->done;
     comm_apc_t apc = op->apc;
     tt_thread *apc_th = op->apc_th;
@@ -775,6 +837,7 @@ void tt_comm_release(tt_object *o)
     pthread_mutex_destroy(&c->m);
     delete c;
     o->u.file.comm = NULL;
+    if (__atomic_load_n(&g_comm_op_retire, __ATOMIC_ACQUIRE)) comm_op_reap();
 }
 
 /* CancelIo(Ex), PurgeComm, the last CloseHandle (iocp.cpp): end matching pending operations */
@@ -788,6 +851,7 @@ static bool cancel_ops(tt_comm *c, void *ov, tt_thread *only, int kinds /* bit p
             if (hit((*v)[i])) { comm_op *op = (*v)[i]; v->erase(v->begin() + i); finish(c, op, ST_CANCELLED); any = true; }
             else i++;
     if (c->wait && hit(c->wait)) { comm_op *w = c->wait; c->wait = nullptr; finish(c, w, ST_CANCELLED); any = true; }
+    if (c->wait && sync_issuer_gone(c->wait)) { comm_op *w = c->wait; c->wait = nullptr; finish(c, w, ST_CANCELLED); }
     if (had_writes && c->writes.empty()) pthread_cond_broadcast(&c->c);
     return any;
 }
@@ -818,7 +882,8 @@ bool tt_comm_cancel_sync(uint64_t serial)
             comm_op *w = c->wait; c->wait = nullptr;
             finish(c, w, ST_CANCELLED); any = true;
         }
-        if (had_writes && c->writes.empty()) pthread_cond_broadcast(&c->c);
+        if (c->wait && sync_issuer_gone(c->wait)) { comm_op *w = c->wait; c->wait = nullptr; finish(c, w, ST_CANCELLED); }
+    if (had_writes && c->writes.empty()) pthread_cond_broadcast(&c->c);
         pthread_mutex_unlock(&c->m);
     }
     return any;

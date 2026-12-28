@@ -230,13 +230,17 @@ static WINAPI NTSTATUS tt_NtCreateWorkerFactory(HANDLE *out_handle, DWORD desire
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
 
     extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     HANDLE h = tt_handle_alloc_flags_access(o, (oa && (oa_copy.Attributes & 0x2u /* OBJ_INHERIT */)) ? 1u : 0u, map_wf_access(desired_access));
     if (!h) {
         tt_object_release(o);
+        tt_object_release(o);
         return ST_NO_MEMORY;
     }
-    memcpy(out_handle, &h, sizeof h);
-    return ST_OK;
+    bool poked = tt_poke_copy(out_handle, &h, sizeof h);
+    if (!poked) tt_handle_close_if(h, o);
+    tt_object_release(o);
+    return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_NtQueryInformationWorkerFactory(HANDLE h, ULONG info_class, void *buf,

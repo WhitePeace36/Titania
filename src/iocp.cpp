@@ -45,6 +45,9 @@
 #include "util/apc_hold.h"
 #include "util/guest_copy.h"
 #include "util/poll_eintr.h"
+#include "util/io_threads.h"
+extern bool tt_process_is_terminating(void);
+extern bool tt_process_only_exiter(void);
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -2568,7 +2571,11 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     bool skip_pipe_done = tt_is_nt_req(ov) || ov_has_event(ov);
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+    if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
+        transfer_done(o, skip_pipe_done);
+        tt_set_last_error(ERROR_NOACCESS);
+        return false;
+    }
     {
         pending *u = new (std::nothrow) pending{ o, ov, NULL, 0, false, -1, h, listen_fd };
         if (u) {
@@ -2583,8 +2590,8 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     if (cfd < 0) {
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("iocp connect_pipe: eventfd failed errno=%d -> STATUS_INSUFFICIENT_RESOURCES\n", errno);
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
-        ov_wake_if_needed(ov);
+        if (tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */))
+            ov_wake_if_needed(ov);
         transfer_done(o, skip_pipe_done);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return false;
@@ -2592,8 +2599,8 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     pending *p = new (std::nothrow) pending{ o, ov, NULL, 0, false, cfd, h, listen_fd };
     if (!p) {
         close(cfd);
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
-        ov_wake_if_needed(ov);
+        if (tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */))
+            ov_wake_if_needed(ov);
         transfer_done(o, skip_pipe_done);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return false;
@@ -3195,28 +3202,33 @@ static bool sio_cancel(tt_thread *t, void *iosb)
 }
 /* the synchronous transfers that may block (tt_sio_on, nt_io.h); a handful at a time */
 static pthread_mutex_t sio_on_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t sio_out_seq, sio_out_waiters;   /* the threads that wait until such a transfer is over (futex, sleep_flag.h) */
-static void sio_out_wake()
+static pthread_cond_t sio_out_cv = PTHREAD_COND_INITIALIZER;
+static uint32_t sio_out_waiters;
+static inline void sio_out_wake_locked()
 {
-    if (!tt_sleep_flag_take(&sio_out_waiters)) return;
-    __atomic_add_fetch(&sio_out_seq, 1u, __ATOMIC_SEQ_CST);
-    syscall(SYS_futex, &sio_out_seq, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+    if (sio_out_waiters) pthread_cond_broadcast(&sio_out_cv);
 }
-/* until no other thread is inside a synchronous transfer on o. No lock is held in the sleep. */
+/* until no other live thread is inside a synchronous transfer on o. No lock is held in the sleep. */
 void tt_sio_wait_out(tt_object *o)
 {
     if (!tt_thread_has_teb()) return;
-    while (!tt_process_exiting) {
-        uint32_t seq = __atomic_load_n(&sio_out_seq, __ATOMIC_SEQ_CST);
-        tt_sleep_flag_set(&sio_out_waiters);
+    pthread_mutex_lock(&sio_on_lock);
+    while (!tt_process_exiting && !tt_process_is_terminating() && !tt_process_only_exiter()) {
         bool in = false;
-        {
-            tt::ScopedLock l(sio_on_lock);
-            for (tt_sio_on *w = sio_on_head; w && !in; w = w->next) in = w->o == o && w->t != tt_current();
+        for (tt_sio_on *w = sio_on_head; w; w = w->next) {
+            if (w->o != o || w->t == tt_current()) continue;
+            if (!w->t || __atomic_load_n(&w->t->finished, __ATOMIC_ACQUIRE) ||
+                (w->t->tid > 0 && tt_thread_tid_stopped(w->t->tid, false)))
+                continue;
+            in = true;
+            break;
         }
-        if (!in) return;
-        syscall(SYS_futex, &sio_out_seq, FUTEX_WAIT_PRIVATE, seq, NULL, NULL, 0);
+        if (!in) break;
+        sio_out_waiters++;
+        tt_cond_wait_look(&sio_out_cv, &sio_on_lock);
+        sio_out_waiters--;
     }
+    pthread_mutex_unlock(&sio_on_lock);
 }
 /* The last handle of a synchronous file object: Windows' CloseHandle waits for the object's lock, which a ReadFile, WriteFile,
  * ConnectNamedPipe or LockFileEx in another thread holds, and does not disturb the call (Win11 26100: sweep116
@@ -3243,48 +3255,42 @@ tt_sio_on::tt_sio_on(tt_object *obj) : o(obj), t(obj && tt_thread_has_teb() ? tt
 tt_sio_on::~tt_sio_on()
 {
     if (!t) return;
-    {
-        tt::ScopedLock l(sio_on_lock);
-        if (prev) prev->next = next; else sio_on_head = next;
-        if (next) next->prev = prev;
-    }
-    sio_out_wake();
+    tt::ScopedLock l(sio_on_lock);
+    if (prev) prev->next = next; else sio_on_head = next;
+    if (next) next->prev = prev;
+    sio_out_wake_locked();
 }
 void tt_sio_on_unlink(tt_sio_on *s)
 {
     if (!s || !s->t) return;
+    tt::ScopedLock l(sio_on_lock);
     bool found = false;
-    {
-        tt::ScopedLock l(sio_on_lock);
-        for (tt_sio_on *w = sio_on_head; w; w = w->next) {
-            if (w == s) {
-                if (w->prev) w->prev->next = w->next; else sio_on_head = w->next;
-                if (w->next) w->next->prev = w->prev;
-                w->prev = w->next = nullptr;
-                found = true;
-                break;
-            }
+    for (tt_sio_on *w = sio_on_head; w; w = w->next) {
+        if (w == s) {
+            if (w->prev) w->prev->next = w->next; else sio_on_head = w->next;
+            if (w->next) w->next->prev = w->prev;
+            w->prev = w->next = nullptr;
+            found = true;
+            break;
         }
-        s->t = nullptr;
     }
-    if (found) sio_out_wake();
+    s->t = nullptr;
+    if (found) sio_out_wake_locked();
 }
 /* a terminated thread's transfer: its stack goes, and with it the entry (bug: CancelIoEx said that it ended the read) */
 static void sio_on_thread_gone(tt_thread *t)
 {
     if (!__atomic_load_n(&sio_on_head, __ATOMIC_ACQUIRE)) return;
-    {
-        tt::ScopedLock l(sio_on_lock);
-        for (tt_sio_on *w = sio_on_head, *next; w; w = next) {
-            next = w->next;
-            if (w->t != t) continue;
-            if (w->prev) w->prev->next = next; else sio_on_head = next;
-            if (next) next->prev = w->prev;
-            w->prev = w->next = nullptr;
-            w->t = nullptr;
-        }
+    tt::ScopedLock l(sio_on_lock);
+    for (tt_sio_on *w = sio_on_head, *next; w; w = next) {
+        next = w->next;
+        if (w->t != t) continue;
+        if (w->prev) w->prev->next = next; else sio_on_head = next;
+        if (next) next->prev = w->prev;
+        w->prev = w->next = nullptr;
+        w->t = nullptr;
     }
-    sio_out_wake();
+    sio_out_wake_locked();
 }
 /* under the lock the waiter is still inside its transfer (its tt::SyncIo, if marked, is this one) */
 static bool sio_cancel_on(tt_object *o)

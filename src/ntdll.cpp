@@ -8035,7 +8035,13 @@ static DWORD nt_key_access(DWORD access)
 /* registry.cpp */
 extern LONG tt_reg_nt_key(HANDLE root, const char16_t *sub, const std::u16string *cls, DWORD opt, DWORD sam, bool open_link, bool parent_there, void *sa, HANDLE *out, DWORD *disp);
 extern LONG tt_reg_open_top(DWORD sam, HANDLE *out);
-static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG title, const UNICODE_STRING *cls, ULONG opts, ULONG *disp, bool probe_out, bool probe_oa, bool parents)
+/* transactions are not atomic here (ktm.cpp): validate non-NULL TransactionHandle after pointer probes */
+namespace tt_ktm { NTSTATUS validate_active_tx_or_regtx(HANDLE tx); }
+static NTSTATUS_ tx_ref_opt(HANDLE tx)
+{
+    return (NTSTATUS_)tt_ktm::validate_active_tx_or_regtx(tx);
+}
+static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG title, const UNICODE_STRING *cls, ULONG opts, ULONG *disp, bool probe_out, bool probe_oa, bool parents, HANDLE tx = NULL, bool has_tx = false)
 {
     TT_REG_CALL;   /* the program's open, checked (registry.cpp) */
     (void)title;
@@ -8058,6 +8064,7 @@ static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTR
     HANDLE root; std::u16string sub; tt_oa oac;
     NTSTATUS_ st = reg_path(oa, &root, sub, &oac, probe_oa);
     if (st) return st;
+    if (has_tx) { if (NTSTATUS_ tst = tx_ref_opt(tx)) return tst; }
     HANDLE h = NULL;
     DWORD d = 0;
     struct { DWORD len; void *sd; BOOL inherit; } sa = { sizeof sa, oac.SecurityDescriptor, (oac.Attributes & 2 /* OBJ_INHERIT */) != 0 };
@@ -8102,7 +8109,7 @@ static __attribute__((noinline, cold)) void trace_open_key(NTSTATUS_ st, const v
     tt_log("NtOpenKey(root=%p, path=%s, access=0x%x) -> 0x%x from %s\n", root, s.c_str(), (unsigned)access, (unsigned)st, c);
     tt_set_last_error(saved_err);
 }
-static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG opts, bool probe_out, bool probe_oa)
+static NTSTATUS_ nt_open_key_ex_core(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG opts, bool probe_out, bool probe_oa, HANDLE tx, bool has_tx)
 {
     TT_REG_CALL;
     NTSTATUS pst = 0;
@@ -8115,6 +8122,7 @@ static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATT
     HANDLE root; std::u16string sub; tt_oa oac;
     NTSTATUS_ st = reg_path(oa, &root, sub, &oac, probe_oa);
     if (st) return st;
+    if (has_tx) { if (NTSTATUS_ tst = tx_ref_opt(tx)) return tst; }
     if (opts & ~0x1Cu) return (NTSTATUS_)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4 */
     /* access 0 is refused once the key is found: a missing one stays STATUS_OBJECT_NAME_NOT_FOUND (Win11 26100) */
     if (probe_out && !access && !root) return ST_ACCESS_DENIED;
@@ -8134,6 +8142,10 @@ static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATT
         memcpy(out, &h, sizeof h);
     }
     return reg_status(e);
+}
+static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG opts, bool probe_out, bool probe_oa)
+{
+    return nt_open_key_ex_core(out, access, oa, opts, probe_out, probe_oa, NULL, false);
 }
 static WINAPI NTSTATUS_ tt_NtOpenKeyEx(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG opts)
 {
@@ -8325,18 +8337,20 @@ static NTSTATUS_ nt_query_license_value_impl(const UNICODE_STRING *name, ULONG *
     DWORD size = 0;
     HANDLE hklm = (HANDLE)(intptr_t)(LONG)0x80000002;
     if (!rgv(hklm, (const WCHAR *)key, (const WCHAR *)u"ProductPolicy", 8 /* RRF_RT_REG_BINARY */, NULL, NULL, &size) && size >= 20) {
-        std::vector<BYTE> blob(size);
-        if (!rgv(hklm, (const WCHAR *)key, (const WCHAR *)u"ProductPolicy", 8, NULL, blob.data(), &size) && size >= 20) {
-            blob.resize(size);
+        DWORD cap = size;
+        std::unique_ptr<BYTE[]> blob(new (std::nothrow) BYTE[cap]);
+        if (!blob) return ST_NO_MEMORY;
+        if (!rgv(hklm, (const WCHAR *)key, (const WCHAR *)u"ProductPolicy", 8, NULL, blob.get(), &size) && size >= 20) {
+            size_t blob_sz = size <= cap ? (size_t)size : (size_t)cap;
             auto rd16 = [&](size_t o) { return (ULONG)(blob[o] | blob[o + 1] << 8); };
             ULONG values = blob[4] | blob[5] << 8 | blob[6] << 16 | (ULONG)blob[7] << 24;
-            size_t end = 20 + (size_t)values < blob.size() ? 20 + (size_t)values : blob.size();
+            size_t end = 20 + (size_t)values < blob_sz ? 20 + (size_t)values : blob_sz;
             ULONG nl = (ULONG)(uname.size() * 2);
             for (size_t o = 20; o + 16 <= end;) {
                 ULONG rec = rd16(o), cbn = rd16(o + 2), vt = rd16(o + 4), cbd = rd16(o + 6);
                 if (rec < 16 || o + rec > end || 16 + (size_t)cbn + cbd > rec) break;   /* damaged: no further values */
                 if (cbn == nl) {
-                    const BYTE *n = blob.data() + o + 16;
+                    const BYTE *n = blob.get() + o + 16;
                     bool eq = true;
                     for (ULONG i = 0; i < nl / 2 && eq; i++) {
                         char16_t a = (char16_t)(n[2 * i] | n[2 * i + 1] << 8), b = uname[i];
@@ -8382,18 +8396,27 @@ static NTSTATUS_ nt_enumerate_value_key_impl(HANDLE k, ULONG index, int cls, voi
     if (cls < 0 || cls > 2) return ST_INVALID_PARAMETER;
     if (NTSTATUS_ st = key_ref(k)) return st;
     FN(rev, "advapi32", RegEnumValueW, LONG (WINAPI *RegEnumValueW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *));
-    std::vector<WCHAR> name(16384); DWORD nl = 16384, type = 0, size = 0;
-    LONG e = rev(k, index, name.data(), &nl, NULL, &type, NULL, &size);
+    std::unique_ptr<WCHAR[]> name(new (std::nothrow) WCHAR[16384]);
+    if (!name) return ST_NO_MEMORY;
+    DWORD nl = 16384, type = 0, size = 0;
+    LONG e = rev(k, index, name.get(), &nl, NULL, &type, NULL, &size);
     if (e) return reg_status(e);
     std::vector<BYTE> data;
     do {
-        data.resize(size + 1);
-        size = (DWORD)data.size(); nl = 16384;
-        e = rev(k, index, name.data(), &nl, NULL, &type, data.data(), &size);
+        size_t want = (size_t)size + 1u;
+        if (want > (size_t)UINT32_MAX) return ST_NO_MEMORY;
+        if (want > data.capacity()) {
+            if (!tt::try_alloc_probe(want)) return ST_NO_MEMORY;
+            std::vector<BYTE>().swap(data);
+            data.reserve(want);
+        }
+        data.resize(want);
+        size = (DWORD)want; nl = 16384;
+        e = rev(k, index, name.get(), &nl, NULL, &type, data.data(), &size);
     } while (e == 234);
     if (e) return reg_status(e);
     data.resize(size);
-    return value_info(cls, std::u16string((const char16_t *)name.data(), nl), type, data, buf, len, ret);
+    return value_info(cls, std::u16string((const char16_t *)name.get(), nl), type, data, buf, len, ret);
 }
 static WINAPI NTSTATUS_ tt_NtEnumerateValueKey(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret)
 {
@@ -8503,18 +8526,12 @@ static WINAPI NTSTATUS_ tt_NtSetInformationKey(HANDLE k, ULONG cls, const void *
     extern LONG tt_reg_set_info(HANDLE h, int cls, const void *info, ULONG len);
     return reg_status(tt_reg_set_info(k, (int)cls, local, need_len));
 }
-/* transactions are not atomic here (ktm.cpp): validate non-NULL TransactionHandle then delegate */
-namespace tt_ktm { NTSTATUS validate_active_tx_or_regtx(HANDLE tx); }
-static NTSTATUS_ tx_ref_opt(HANDLE tx)
-{
-    return (NTSTATUS_)tt_ktm::validate_active_tx_or_regtx(tx);
-}
 static WINAPI NTSTATUS_ tt_NtCreateKeyTransacted(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG title, UNICODE_STRING *cls, ULONG opts, HANDLE tx, ULONG *disp)
-{ TT_REG_CALL; if (NTSTATUS_ st = tx_ref_opt(tx)) return st; return tt_NtCreateKey(out, access, oa, title, cls, opts, disp); }
+{ TT_REG_CALL; return nt_create_key_impl(out, access, oa, title, cls, opts, disp, true, true, false, tx, true); }
 static WINAPI NTSTATUS_ tt_NtOpenKeyTransacted(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, HANDLE tx)
-{ TT_REG_CALL; if (NTSTATUS_ st = tx_ref_opt(tx)) return st; return tt_NtOpenKeyEx(out, access, oa, 0); }
+{ TT_REG_CALL; return nt_open_key_ex_core(out, access, oa, 0, true, true, tx, true); }
 static WINAPI NTSTATUS_ tt_NtOpenKeyTransactedEx(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG opts, HANDLE tx)
-{ TT_REG_CALL; if (NTSTATUS_ st = tx_ref_opt(tx)) return st; return tt_NtOpenKeyEx(out, access, oa, opts); }
+{ TT_REG_CALL; return nt_open_key_ex_core(out, access, oa, opts, true, true, tx, true); }
 static WINAPI NTSTATUS_ tt_NtRenameKey(HANDLE k, UNICODE_STRING *name)
 {
     NTSTATUS pst = 0;
@@ -10746,9 +10763,15 @@ static WINAPI NTSTATUS_ tt_RtlSetThreadPreferredUILanguages(DWORD flags, const W
         size_t pos = 0;
         bool prev_nul = false;
         for (;;) {
-            if (pos >= 8192) return ST_INVALID_PARAMETER;
             WCHAR ch = 0;
             if (!tt_probe_read_val(list + pos, &ch, &pst)) return (NTSTATUS_)pst;
+            if (safe_list.size() == safe_list.capacity()) {
+                size_t next_cap = safe_list.capacity() ? safe_list.capacity() * 2 : 64;
+                size_t bytes = 0;
+                if (!tt::checked_mul(next_cap, sizeof(WCHAR), &bytes) || !tt::try_alloc_probe(bytes))
+                    return ST_NO_MEMORY;
+                safe_list.reserve(next_cap);
+            }
             safe_list.push_back(ch);
             pos++;
             if (ch == 0) {

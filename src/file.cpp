@@ -415,7 +415,15 @@ void tt_file_object_destroy(tt_object *o)
         if (o->u.file.link == TT_FILE_LINK) tt_reparse_handle_close(o);
         file_cleanup(o);   /* an object that never had a handle */
         if (__builtin_expect(tt_debug >= 2, 0)) trace_file_end(o);
-        if (o->u.file.fd > 2) close(o->u.file.fd);   /* releases its byte-range locks too */
+        if (o->u.file.fd > 2) {
+            extern bool tt_vdl_any(void);
+            extern void tt_vdl_forget(dev_t dev, ino_t ino);
+            if (__builtin_expect(tt_vdl_any(), 0) && !o->u.file.pipe && !o->u.file.sock && !o->u.file.is_dir) {
+                struct stat vst;
+                if (!fstat(o->u.file.fd, &vst) && vst.st_nlink == 0) tt_vdl_forget(vst.st_dev, vst.st_ino);
+            }
+            close(o->u.file.fd);   /* releases its byte-range locks too */
+        }
         if (o->u.file.locks) tt_flocks_release(o);
         extern void tt_nt_dir_object_destroyed(tt_object *o);
         tt_nt_dir_object_destroyed(o);

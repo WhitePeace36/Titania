@@ -47,6 +47,7 @@
 #include "util/try_alloc.h"
 
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+extern bool tt_stop_due(void);               /* process_suspend.cpp */
 #include "nt_io.h"
 #include "nt_due.h"
 #include "async_behind.h"
@@ -411,6 +412,10 @@ static void pipe_conn_finishing(pipe_conn *c)
         }
         tt_test_io_pause(8);
         tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+            tt_ns_blocked--; tt_nosuspend_leave();
+            continue;
+        }
         syscall(SYS_futex, &c->completing, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
     }
@@ -4387,15 +4392,19 @@ static int xpw_defer_write_impl(tt_object *o, tt_pipe *p, const void *buf, DWORD
     if (d->ov && d->issuer) d->issuer_track.set(d->issuer);
     d->data = copy; d->len = n; d->off = 0; d->orig_n = n; d->is_msg = p->message;
     d->skip_done = !apc && ov_skip_pipe_done(ov);
+    if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
+        delete d;
+        set_err(ERROR_NOACCESS);
+        return -1;
+    }
     if (apc) { d->apc = apc; d->apc_thread = tt_current(); tt_thread_pin(d->apc_thread); }
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     tt_pipe_transfer_pends(o);
     if (!xpw_enqueue_deferred(o, p, d)) {
         bool skip_done = d->skip_done;
         delete d;
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PIPE_BROKEN, __ATOMIC_SEQ_CST);
-        tt_ov_wake_if_needed(ov);
+        if (tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PIPE_BROKEN))
+            tt_ov_wake_if_needed(ov);
         if (!skip_done) tt_pipe_transfer_done(o);
         tt_object_release(o);
         set_err(ERROR_BROKEN_PIPE_);
@@ -4479,8 +4488,12 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     if (op->ov && op->issuer) op->issuer_track.set(op->issuer);
     op->gen = g; op->orig_n = n; op->skip_done = ov_skip_pipe_done(ov);
     op->fd = fd; op->cancel_fd = cfd; op->path = sp;
+    if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
+        close(cfd); close(fd); unlink(sp.c_str()); delete op;
+        tt_set_last_error(ERROR_NOACCESS);
+        return -1;
+    }
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     /* Lock order: guard(p->n) -> p->fd_lock. Publish pw_flags with SEQ_CST and re-check peer_rd_pend
      * while holding guard(p->n) so xpw_try_read cannot observe a torn-down sidecar. */
     guard(p->n);
@@ -4561,8 +4574,8 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         tt_object_release(o);
         for (tt_object *ro : orphan_rel) tt_object_release(ro);
         if (already_read) {
-            __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
-            tt_ov_wake_if_needed(ov);
+            if (tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */))
+                tt_ov_wake_if_needed(ov);
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return -1;
         }
@@ -4885,10 +4898,13 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                             pipe_pw *pw = pipe_pw_alloc(dq, o, ov, tt_current() ? tt_current()->serial : 0,
                                                         src + woff, rem, eff_n, p->message, &ast, apc, ath);
                             if (!pw) { action = 1; out_st = ast; out_bytes = 0; }
-                            else {
+                            else if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
+                                dq.write_bytes = dq.write_bytes > rem ? dq.write_bytes - rem : 0;
+                                pipe_pw_drop(pw);
+                                action = 1; out_st = (NTSTATUS)0xC0000005; out_bytes = 0;
+                            } else {
                                 if (ath) tt_thread_pin(ath);
                                 __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-                                __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
                                 tt_pipe_transfer_pends(o);
                                 dq_push_pw(dq, pw);
                                 conn_wake_flush(dq);
@@ -5232,14 +5248,16 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         } else if (!p->nowait && ov && o->u.file.overlapped && !dq.reads.empty()) {
             tt_thread *cur = tt_current();
             tt_thread *ath = apc ? cur : nullptr;
-            pipe_pr *pr = new (std::nothrow) pipe_pr{ o, ov, h, cur ? cur->serial : 0, buf, n, apc, ath, cur };
+            pipe_pr *pr = new (std::nothrow) pipe_pr{ o, ov, h, cur ? cur->serial : 0, buf, n, apc, ath, nullptr };
             if (!pr) { action = 1; out_st = (NTSTATUS)0xC000009A; out_bytes = 0; }
-            else {
-                if (cur) tt_thread_ref(cur);
+            else if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
+                delete pr;
+                action = 1; out_st = (NTSTATUS)0xC0000005; out_bytes = 0;
+            } else {
+                if (cur) { tt_thread_ref(cur); pr->issuer_thread = cur; }
                 if (pr->issuer) pr->issuer_track.set(pr->issuer);
                 if (ath) tt_thread_pin(ath);
                 __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-                __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
                 tt_pipe_transfer_pends(o);
                 dq.reads.push_back(pr);
                 conn_wake_flush(dq);
@@ -5269,14 +5287,16 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                 } else {
                     tt_thread *cur = tt_current();
                     tt_thread *ath = apc ? cur : nullptr;
-                    pipe_pr *pr = new (std::nothrow) pipe_pr{ o, ov, h, cur ? cur->serial : 0, buf, n, apc, ath, cur };
+                    pipe_pr *pr = new (std::nothrow) pipe_pr{ o, ov, h, cur ? cur->serial : 0, buf, n, apc, ath, nullptr };
                     if (!pr) { action = 1; out_st = (NTSTATUS)0xC000009A; out_bytes = 0; }
-                    else {
-                        if (cur) tt_thread_ref(cur);
+                    else if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
+                        delete pr;
+                        action = 1; out_st = (NTSTATUS)0xC0000005; out_bytes = 0;
+                    } else {
+                        if (cur) { tt_thread_ref(cur); pr->issuer_thread = cur; }
                         if (pr->issuer) pr->issuer_track.set(pr->issuer);
                         if (ath) tt_thread_pin(ath);
                         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-                        __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
                         tt_pipe_transfer_pends(o);
                         dq.reads.push_back(pr);
                         conn_wake_flush(dq);
@@ -6175,7 +6195,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
         __atomic_and_fetch(&ref->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
         __atomic_add_fetch(&p->accepts, 1, __ATOMIC_ACQ_REL);
         counted.on = false;   /* tt_pipe_accept_done takes it back */
-        if (!tt_async_accept(h, ref.get(), ov, p->listen_fd)) { tt_pipe_accept_done(ref.get(), -1); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return trace_ret(FALSE); }
+        if (!tt_async_accept(h, ref.get(), ov, p->listen_fd)) { DWORD err = tt_get_last_error(); tt_pipe_accept_done(ref.get(), -1); tt_set_last_error(err ? err : ERROR_NOT_ENOUGH_MEMORY); return trace_ret(FALSE); }
         tt_set_last_error(ERROR_IO_PENDING);
         return FALSE;
     }

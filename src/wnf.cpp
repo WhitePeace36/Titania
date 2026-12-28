@@ -38,6 +38,7 @@
 
 extern bool tt_process_is_shutting_down(void);   /* process_thread.cpp */
 extern bool tt_process_is_terminating(void);
+extern "C" bool tt_tp_queue_work_internal(DWORD (WINAPI *fn)(void *), void *ctx);   /* threadpool.cpp */
 
 namespace {
 typedef int32_t NTSTATUS_;
@@ -205,6 +206,10 @@ std::vector<sub *> *subs;
 sub *running;              /* the subscription whose callback runs now */
 __thread bool on_watcher; /* this thread runs them */
 bool watcher_started;
+pthread_mutex_t ho_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t ho_cv = PTHREAD_COND_INITIALIZER;
+bool ho_started;
+bool ho_restart;
 
 DWORD WINAPI watcher(void *);
 bool start_watcher()
@@ -215,23 +220,97 @@ bool start_watcher()
     if (tt::Ref tr = tt::handle(t, TT_OBJ_THREAD)) tt_handle_close_if(t, tr.get());
     return true;
 }
-/* the program ended the watcher, by ExitThread in a callback or TerminateThread: the wait for that callback is over, and
- * another watcher serves the subscriptions (bug: neither: the unsubscribe waited for ever, no callback came any more) */
+DWORD WINAPI wnf_restart_work(void *)
+{
+    if (tt_process_is_terminating()) return 0;
+    bool need = false;
+    {
+        tt::ScopedLock l(sub_lock);
+        if (!watcher_started && subs) {
+            for (sub *s : *subs) {
+                if (!s->dead && s->state == WNF_SHEL_FOREGROUND) { need = true; break; }
+            }
+            if (need) {
+                watcher_started = true;
+            } else {
+                for (size_t i = 0; i < subs->size(); ) {
+                    if ((*subs)[i]->dead) { sub *d = (*subs)[i]; subs->erase(subs->begin() + (long)i); delete d; }
+                    else i++;
+                }
+            }
+        }
+    }
+    if (need && !start_watcher()) {
+        tt::ScopedLock l(sub_lock);
+        watcher_started = false;
+    }
+    return 0;
+}
+/* Dedicated host handover helper: started lazily on a clean thread so watcher_ended (at_end=true)
+ * restarts the WNF watcher cleanly after TerminateThread or callback SEH unwind without spawning
+ * inside tt_unwind_ending / tt_nosuspend. Dispatches start_watcher on a threadpool worker with a TEB. */
+void *wnf_handover_thread(void *)
+{
+    for (;;) {
+        {
+            tt::ScopedLock l(ho_lock);
+            while (!ho_restart) pthread_cond_wait(&ho_cv, &ho_lock);
+            ho_restart = false;
+        }
+        if (tt_process_is_terminating()) continue;
+        (void)tt_tp_queue_work_internal(wnf_restart_work, nullptr);
+    }
+    return nullptr;
+}
+void ensure_handover_helper(void)
+{
+    if (__atomic_load_n(&ho_started, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock l(ho_lock);
+    if (ho_started || tt_process_is_terminating()) return;
+    pthread_t th;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, 256 << 10);
+    if (pthread_create(&th, &a, wnf_handover_thread, nullptr) == 0)
+        __atomic_store_n(&ho_started, true, __ATOMIC_RELEASE);
+    pthread_attr_destroy(&a);
+}
+void maybe_restart_watcher(void)
+{
+    if (tt_nosuspend || tt_process_is_terminating()) return;
+    bool need = false;
+    {
+        tt::ScopedLock l(sub_lock);
+        if (!watcher_started && subs) {
+            for (sub *s : *subs)
+                if (!s->dead && s->state == WNF_SHEL_FOREGROUND) { need = true; break; }
+            if (need) watcher_started = true;
+        }
+    }
+    if (need && !start_watcher()) {
+        tt::ScopedLock l(sub_lock);
+        watcher_started = false;
+    }
+}
+/* the program ended the watcher, by ExitThread in a callback, SEH unwind, or TerminateThread: the wait for that
+ * callback is over, and the host handover helper starts a replacement watcher for remaining subscriptions. */
 void watcher_ended(void *)
 {
-    bool again = false;
+    bool need_handover = false;
     tt_mutex_lock_plain(&sub_lock);
     running = nullptr;
     pthread_cond_broadcast(&sub_cond);
-    if (on_watcher && !tt_nosuspend)
-        again = watcher_started = subs && !subs->empty() && !tt_process_is_terminating();
-    else
-        watcher_started = false;
-    tt_mutex_unlock_plain(&sub_lock);
-    if (!again || start_watcher()) return;
-    tt_mutex_lock_plain(&sub_lock);
     watcher_started = false;
+    if (subs && !subs->empty() && !tt_process_is_terminating())
+        need_handover = true;
     tt_mutex_unlock_plain(&sub_lock);
+    if (need_handover && __atomic_load_n(&ho_started, __ATOMIC_ACQUIRE)) {
+        tt_mutex_lock_plain(&ho_lock);
+        ho_restart = true;
+        pthread_cond_signal(&ho_cv);
+        tt_mutex_unlock_plain(&ho_lock);
+    }
 }
 
 DWORD WINAPI watcher(void *)
@@ -297,6 +376,7 @@ void tt_wnf_foreground_hwnd(bool set, HWND h)
         }
     }
     bump(pg);
+    maybe_restart_watcher();
 }
 void tt_wnf_foreground_update(HWND h)
 {
@@ -412,6 +492,7 @@ static WINAPI NTSTATUS_ tt_RtlSubscribeWnfStateChangeNotification(void **out, ui
     if (!out || !callback || !tt_code_callable(callback)) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (NTSTATUS_)pst;
+    if (state == WNF_SHEL_FOREGROUND) ensure_handover_helper();
     sub *s = new (std::nothrow) sub{ state, (wnf_callback)callback, context, stamp, false };
     if (!s) return ST_NO_MEMORY;
     pthread_mutex_lock(&sub_lock);
@@ -461,7 +542,7 @@ static WINAPI NTSTATUS_ tt_RtlUnsubscribeWnfNotificationWaitForCompletion(void *
     uint64_t state = s->state;
     s->dead = true;
     while (running == s && !on_watcher && !tt_process_is_shutting_down()) tt_cond_wait_look(&sub_cond, &sub_lock);
-    if (state != WNF_SHEL_FOREGROUND && subs) {   /* never on the watcher's list walk: freed now */
+    if ((state != WNF_SHEL_FOREGROUND || !watcher_started) && subs) {   /* not on any live watcher walk: freed now */
         for (size_t i = 0; i < subs->size(); i++) {
             if ((*subs)[i] == s) {
                 subs->erase(subs->begin() + (long)i);
@@ -799,12 +880,12 @@ static WINAPI NTSTATUS_ tt_NtSubscribeWnfStateChange(const uint64_t *state, ULON
             if (pend) wnf_signal_notify_locked(&ev_to_signal);
         }
     }
-    if (sub_id_out) memcpy(sub_id_out, &sid, sizeof sid);
+    bool poked = !sub_id_out || tt_poke_copy(sub_id_out, &sid, sizeof sid);
     if (ev_to_signal) {
-        tt_event_set(ev_to_signal);
+        if (poked) tt_event_set(ev_to_signal);
         tt_object_release(ev_to_signal);
     }
-    return ST_SUCCESS;
+    return poked ? ST_SUCCESS : ST_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS_ tt_NtUnsubscribeWnfStateChange(const uint64_t *state)
@@ -925,6 +1006,112 @@ static WINAPI NTSTATUS_ tt_NtSetWnfProcessNotificationEvent(HANDLE h)
         tt_object_release(to_sig);
     }
     return ST_SUCCESS;
+}
+
+/* Unified WNF store bridges for Rtl*WnfStateData* in ntdll_proc_rtl.cpp */
+NTSTATUS tt_wnf_rtl_publish(uint64_t state_name, const void *type_id, const void *buf,
+                            ULONG len, const void *scope, bool check_stamp, ULONG match_stamp)
+{
+    (void)scope;
+    NTSTATUS pst = 0;
+    if (len && (!buf || !tt_probe_read_range(buf, len, &pst))) return pst ? pst : (NTSTATUS)ST_INVALID_PARAMETER;
+    if (len > 4096u) return (NTSTATUS)ST_BUFFER_TOO_SMALL;
+    uint8_t staged_small[512];
+    std::unique_ptr<uint8_t[]> staged_heap;
+    uint8_t *staged = staged_small;
+    if (len > sizeof staged_small) {
+        staged_heap.reset(new (std::nothrow) uint8_t[len]);
+        if (!staged_heap) return (NTSTATUS)ST_NO_MEMORY;
+        staged = staged_heap.get();
+    }
+    if (len && !tt_peek_copy(staged, buf, len)) return (NTSTATUS)ST_ACCESS_VIOLATION;
+    uint8_t staged_type[16];
+    if (type_id && (!tt_probe_read_range(type_id, 16, &pst) || !tt_peek_copy(staged_type, type_id, 16)))
+        return pst ? pst : (NTSTATUS)ST_ACCESS_VIOLATION;
+    tt_object *ev_to_signal = nullptr;
+    {
+        tt::ScopedLock lk(wnf_store_lock);
+        auto &stmap = wnf_states();
+        auto it = stmap.find(state_name);
+        if (check_stamp) {
+            ULONG cur_stamp = (it != stmap.end()) ? it->second.stamp : 0u;
+            if (cur_stamp != match_stamp) return (NTSTATUS)ST_UNSUCCESSFUL;
+        }
+        if (it == stmap.end()) {
+            size_t need = sizeof(std::pair<const uint64_t, wnf_state_entry>) + 64u + len;
+            if (stmap.size() + 1u > stmap.bucket_count())
+                need += (stmap.bucket_count() * 3u + 32u) * sizeof(void *);
+            if (!tt::try_alloc_probe(need)) return (NTSTATUS)ST_NO_MEMORY;
+            wnf_state_entry e{};
+            e.name = state_name;
+            e.max_size = 4096u;
+            if (type_id) { e.has_type = true; memcpy(e.type_id, staged_type, 16); }
+            it = stmap.emplace(state_name, std::move(e)).first;
+            if (len) it->second.data.reserve(len);
+        } else {
+            if (len > it->second.max_size) return (NTSTATUS)ST_INVALID_PARAMETER;
+            if (it->second.has_type && type_id && memcmp(it->second.type_id, staged_type, 16) != 0)
+                return (NTSTATUS)ST_INVALID_PARAMETER;
+            if (len > it->second.data.capacity()) {
+                if (!tt::try_alloc_probe(len)) return (NTSTATUS)ST_NO_MEMORY;
+                std::vector<uint8_t>().swap(it->second.data);
+                it->second.data.reserve(len);
+            }
+        }
+        wnf_state_entry &e = it->second;
+        e.data.assign(staged, staged + len);
+        e.stamp++;
+        if (e.stamp == 0) e.stamp = 1;
+        bool any_sub = false;
+        for (wnf_ksub &ks : wnf_ksubs()) {
+            if (ks.state == state_name) { ks.pending = true; any_sub = true; }
+        }
+        if (any_sub) wnf_signal_notify_locked(&ev_to_signal);
+    }
+    if (ev_to_signal) {
+        tt_event_set(ev_to_signal);
+        tt_object_release(ev_to_signal);
+    }
+    return (NTSTATUS)ST_SUCCESS;
+}
+
+NTSTATUS tt_wnf_rtl_query(ULONG *stamp_out, uint64_t state_name, void *cb, void *ctx,
+                          const void *type_id, const void *scope)
+{
+    (void)scope;
+    NTSTATUS pst = 0;
+    if (stamp_out && !tt_probe_write_range(stamp_out, sizeof *stamp_out, &pst)) return pst;
+    if (cb && !tt_code_callable(cb)) return (NTSTATUS)ST_INVALID_PARAMETER;
+    ULONG st_val = 0;
+    std::vector<uint8_t> staged;
+    if (state_name == WNF_SHEL_FOREGROUND) {
+        uint32_t fg_st = 0, pid = 0;
+        foreground(&fg_st, &pid);
+        st_val = fg_st;
+        if (fg_st) {
+            if (!tt::try_alloc_probe(sizeof pid)) return (NTSTATUS)ST_NO_MEMORY;
+            staged.resize(sizeof pid);
+            memcpy(staged.data(), &pid, sizeof pid);
+        }
+    } else {
+        tt::ScopedLock lk(wnf_store_lock);
+        auto &stmap = wnf_states();
+        auto it = stmap.find(state_name);
+        if (it != stmap.end()) {
+            st_val = it->second.stamp;
+            if (cb && !it->second.data.empty()) {
+                if (!tt::try_alloc_probe(it->second.data.size())) return (NTSTATUS)ST_NO_MEMORY;
+                staged = it->second.data;
+            }
+        }
+    }
+    if (stamp_out && !tt_poke_copy(stamp_out, &st_val, sizeof st_val)) return (NTSTATUS)ST_ACCESS_VIOLATION;
+    if (cb) {
+        tt::AppCall app;
+        return (NTSTATUS)((wnf_callback)cb)(state_name, st_val, type_id, ctx,
+                                            staged.empty() ? nullptr : staged.data(), (ULONG)staged.size());
+    }
+    return (NTSTATUS)ST_SUCCESS;
 }
 
 /* test hook (TITANIA_TEST_HOOKS=1, test_small_batch1_1440.exe wnf): what a process does with the session's table first */

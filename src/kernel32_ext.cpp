@@ -2363,7 +2363,7 @@ static bool peek_ldr_ustr(const UNICODE_STRING *us, std::u16string &out)
     if (!tt_peek_u16(&us->Length, &len) || !tt_peek_ptr(&us->Buffer, &buf)) return false;
     size_t chars = len / sizeof(WCHAR);
     if (!chars || !buf) return false;
-    if (chars > 4096) chars = 4096;
+    if (!tt::try_alloc_probe(chars * sizeof(char16_t))) return false;
     out.resize(chars);
     const uint16_t *p = (const uint16_t *)buf;
     for (size_t i = 0; i < chars; i++) {
@@ -5409,10 +5409,16 @@ static DWORD set_thread_langs(DWORD f, const WCHAR *list, ULONG *num)   /* 0 or 
     /* the caller's MULTI_SZ is copied under probe first: unreadable memory is ERROR_NOACCESS, not a fault */
     std::vector<WCHAR> copy;
     for (size_t pos = 0; list; pos++) {
-        if (pos >= 8192) return ERROR_INVALID_PARAMETER;
         WCHAR ch = 0;
         NTSTATUS st = 0;
         if (!tt_probe_read_val(list + pos, &ch, &st)) return ERROR_NOACCESS;
+        if (copy.size() == copy.capacity()) {
+            size_t next_cap = copy.capacity() ? copy.capacity() * 2 : 64;
+            size_t bytes = 0;
+            if (!tt::checked_mul(next_cap, sizeof(WCHAR), &bytes) || !tt::try_alloc_probe(bytes))
+                return ERROR_NOT_ENOUGH_MEMORY;
+            copy.reserve(next_cap);
+        }
         copy.push_back(ch);
         if (!ch && (pos == 0 || !copy[pos - 1])) break;
     }

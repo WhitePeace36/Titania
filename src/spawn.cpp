@@ -7358,7 +7358,6 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     if (total_len < sizeof(SIZE_T) || (total_len - sizeof(SIZE_T)) % sizeof(PS_ATTRIBUTE_) != 0)
         return UP_INFO_LENGTH_MISMATCH;
     SIZE_T attr_count = (total_len - sizeof(SIZE_T)) / sizeof(PS_ATTRIBUTE_);
-    if (attr_count > 256) return UP_INFO_LENGTH_MISMATCH;
     if (total_len > sizeof(SIZE_T) &&
         !tt_probe_read_range((const uint8_t *)AttributeList + sizeof(SIZE_T), total_len - sizeof(SIZE_T), &pst))
         return pst;
@@ -7374,6 +7373,16 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     tt::TryBuf handle_list, job_list;
     struct out_slot { void *ptr; SIZE_T *ret; };
     std::vector<out_slot> out_cid, out_img, out_teb;
+    auto push_slot = [](std::vector<out_slot> &v, void *p, SIZE_T *r) -> bool {
+        if (v.size() == v.capacity()) {
+            size_t nc = v.capacity() ? v.capacity() * 2 : 8;
+            size_t bytes = 0;
+            if (!tt::checked_mul(nc, sizeof(out_slot), &bytes) || !tt::try_alloc_probe(bytes)) return false;
+            v.reserve(nc);
+        }
+        v.push_back({ p, r });
+        return true;
+    };
 
     const uint8_t *attr_base = (const uint8_t *)AttributeList + sizeof(SIZE_T);
     for (SIZE_T i = 0; i < attr_count; i++) {
@@ -7393,21 +7402,21 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
             if (a.Size < sizeof(CLIENT_ID_)) return UP_INFO_LENGTH_MISMATCH;
             if (!tt_probe_write_range(a.ValuePtr, sizeof(CLIENT_ID_), &pst)) return pst;
             if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
-            out_cid.push_back({ a.ValuePtr, a.ReturnLength });
+            if (!push_slot(out_cid, a.ValuePtr, a.ReturnLength)) return (NTSTATUS)0xC0000017;
             break;
         }
         case UP_ATTR_TEB_ADDRESS: {
             if (a.Size < sizeof(void *)) return UP_INFO_LENGTH_MISMATCH;
             if (!tt_probe_write_range(a.ValuePtr, sizeof(void *), &pst)) return pst;
             if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
-            out_teb.push_back({ a.ValuePtr, a.ReturnLength });
+            if (!push_slot(out_teb, a.ValuePtr, a.ReturnLength)) return (NTSTATUS)0xC0000017;
             break;
         }
         case UP_ATTR_IMAGE_INFO: {
             if (a.Size < sizeof(SECTION_IMAGE_INFORMATION_)) return UP_INFO_LENGTH_MISMATCH;
             if (!tt_probe_write_range(a.ValuePtr, sizeof(SECTION_IMAGE_INFORMATION_), &pst)) return pst;
             if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
-            out_img.push_back({ a.ValuePtr, a.ReturnLength });
+            if (!push_slot(out_img, a.ValuePtr, a.ReturnLength)) return (NTSTATUS)0xC0000017;
             break;
         }
         case UP_ATTR_PARENT_PROCESS: {

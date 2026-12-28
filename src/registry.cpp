@@ -399,6 +399,11 @@ struct RegRwLock {
     {
         tt_nosuspend_enter();
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+            tt_ns_blocked--;
+            tt_nosuspend_leave();
+            return;
+        }
         syscall(SYS_futex, st, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         tt_nosuspend_leave();
@@ -427,7 +432,15 @@ struct RegRwLock {
                     continue;
                 v |= WAITER_BIT;
             }
-            futex_wait_ns(st, v);
+            /* rdlock() already entered tt_nosuspend (depth 1 when !late, depth 2 when late); drain pending stop before wait */
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+                tt_ns_blocked--;
+                tt_nosuspend_leave(); tt_nosuspend_enter();
+                continue;
+            }
+            syscall(SYS_futex, st, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         }
     }
     inline uint32_t rdlock()
