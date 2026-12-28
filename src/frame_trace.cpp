@@ -288,14 +288,43 @@ void put_summary(char *out, size_t size, chain &c, uint64_t t)
     memset(c.tenths, 0, sizeof c.tenths);
     memset(c.hitch, 0, sizeof c.hitch);
 }
+bool testing(const char *what);
+/* clear a swapchain slot and drop it from the lock-free spend() mask (caller holds mu) */
+void retire_chain(chain &c)
+{
+    const unsigned idx = (unsigned)(&c - chains);
+    c.key = 0;
+    c.last = 0;
+    c.hwnd = nullptr;
+    c.line_from = 0;
+    __atomic_store_n(&chain_hots[idx].last, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&chain_hots[idx].tid, 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_and(&active_chains_mask, ~(1u << idx), __ATOMIC_RELEASE);
+}
 /* a new swapchain: the slot of the one destroyed on its window (its last frame ends with this present), a free one,
  * or the one unused for the longest time */
 chain &claim(uint64_t key, const char *api, bool d3d, HWND hwnd, uint64_t t)
 {
-    chain *best = &chains[0];
+    const uint64_t handoff_max = testing("handoff") ? 300 * MS : PERIOD;
+    chain *handoff = nullptr, *best = &chains[0];
     for (chain &c : chains) {
-        if (hwnd && !c.key && c.hwnd == hwnd && c.last) { c.key = key; return c; }
+        if (hwnd && !c.key && c.hwnd == hwnd && c.last) {
+            if (t > c.last && t - c.last >= handoff_max) {
+                retire_chain(c);
+            } else if (!handoff || c.last > handoff->last) {
+                if (handoff) retire_chain(*handoff);
+                handoff = &c;
+            } else {
+                retire_chain(c);
+            }
+        }
         if (c.last < best->last) best = &c;
+    }
+    if (handoff) {
+        handoff->key = key;
+        handoff->api = api;
+        handoff->d3d = d3d;
+        return *handoff;
     }
     const unsigned idx = (unsigned)(best - chains);
     const bool evicted = best->key != 0;
@@ -1155,6 +1184,7 @@ void *watch(void *)
     constexpr uint64_t IDLE_POLL = 12 * MS, FAST_SAMPLE_WINDOW = 250 * MS, LONG_SAMPLE_STEP = 20 * MS;
     uint64_t looked = 0, look_again = 0;
     const uint64_t period = testing("usual") ? 100 * MS : PERIOD;
+    const uint64_t handoff_max = testing("handoff") ? 300 * MS : PERIOD;
     for (;;) {
         drain_snap();
         uint64_t t = now(), next = t + IDLE_POLL, frame = 0;
@@ -1168,9 +1198,11 @@ void *watch(void *)
         bool over = true, pending_line = false, is_usual = false;   /* the late frame, and what is written about it */
         {
             tt::ScopedLock l(mu);
-            for (const chain &c : chains) {
+            for (chain &c : chains) {
+                if (!c.key && c.last && !c.line_from && t > c.last && t - c.last >= handoff_max)
+                    retire_chain(c);
                 if (late.frame && c.line_from == late.frame) { over = false; pending_line = true; }
-                if (late.frame && c.last == late.frame) over = false;
+                if (late.frame && c.key && c.last == late.frame) over = false;
             }
             for (chain &c : chains) {
                 if (!c.key || c.frames < WARM_UP || c.watched == c.last) continue;
@@ -1573,6 +1605,14 @@ void destroyed(uint64_t key)
         c->key = 0;
         __atomic_fetch_add(&chain_gen, 1u, __ATOMIC_RELEASE);
         if (c->n) put_summary(summary, sizeof summary, *c, c->last);
+        bool live_same = false, newer_dead = false;
+        for (chain &o : chains) {
+            if (&o == c || !o.last || !c->hwnd || o.hwnd != c->hwnd) continue;
+            if (o.key) live_same = true;
+            else if (o.last > c->last) newer_dead = true;
+            else retire_chain(o);
+        }
+        if (!c->hwnd || live_same || newer_dead) retire_chain(*c);
     }
     if (summary[0]) tt_log("%s\n", summary);
 }

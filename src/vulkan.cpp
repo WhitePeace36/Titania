@@ -9819,16 +9819,34 @@ static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimingPropertiesEXT *props, uint64_t *counter)
 {
-    if (props) {
-        VkSwapchainTimingPropertiesEXT p_snap = {};
-        if (!vk_can_write(props, sizeof *props) || !vk_read_val(props, &p_snap) ||
-            (p_snap.pNext && !vk_pnext_writable(p_snap.pNext)))
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
-    }
+    if (!props) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkSwapchainTimingPropertiesEXT p_snap = {};
+    if (!vk_can_write(props, sizeof *props) || !vk_read_val(props, &p_snap) ||
+        (p_snap.pNext && !vk_pnext_writable(p_snap.pNext)))
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
     if (counter && !vk_can_write(counter, sizeof *counter))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     rswap_ref r = rswap_of(s, dev);
-    if (!r) return wsi_result("vkGetSwapchainTimingPropertiesEXT", __atomic_load_n(&tt_real_vkGetSwapchainTimingPropertiesEXT, __ATOMIC_ACQUIRE)(dev, s, props, counter));
+    if (!r) {
+        PFN_vkGetSwapchainTimingPropertiesEXT real_fn = __atomic_load_n(&tt_real_vkGetSwapchainTimingPropertiesEXT, __ATOMIC_ACQUIRE);
+        if (!real_fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        VkResult res = wsi_result("vkGetSwapchainTimingPropertiesEXT", real_fn(dev, s, props, counter));
+        if (res == VK_SUCCESS) {
+            uint64_t ref_ns = 0;
+            if (!tt_peek_copy(&ref_ns, &props->refreshDuration, sizeof ref_ns))
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (ref_ns == 0) {
+                tt_vblank_info vb = {};
+                tt_vblank_query(vk_window_monitor(wsi_swapchain_hwnd(s, dev)), tt_vblank_now(), &vb);
+                if (vb.period_ns > 0) {
+                    uint64_t fb = (uint64_t)vb.period_ns;
+                    if (!tt_poke_copy(&props->refreshDuration, &fb, sizeof fb))
+                        return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+            }
+        }
+        return res;
+    }
     if (r->d && r->d->destroyed.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
     if (!drain_nonblock(r.get())) return VK_ERROR_OUT_OF_DATE_KHR;
     uint64_t ref_ns = rswap_refresh_ns(r.get());
@@ -9842,8 +9860,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VkDev
     if (lost) return VK_ERROR_OUT_OF_DATE_KHR;
     r.reset();   /* release rswap_ref before guest writes (H13G-7) */
     uint64_t zero = 0;
-    if (props && (!tt_poke_copy(&props->refreshDuration, &ref_ns, sizeof ref_ns) ||
-                  !tt_poke_copy(&props->refreshInterval, &zero, sizeof zero)))
+    if (!tt_poke_copy(&props->refreshDuration, &ref_ns, sizeof ref_ns) ||
+        !tt_poke_copy(&props->refreshInterval, &zero, sizeof zero))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     if (counter && !tt_poke_copy(counter, &cnt, sizeof cnt)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     return VK_SUCCESS;

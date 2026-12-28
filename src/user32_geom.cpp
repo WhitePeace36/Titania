@@ -3197,6 +3197,21 @@ static WINAPI LONG_PTR tt_GetWindowLongPtrW(HWND h, int idx) { return get_window
  * installed it, as on Windows: typed characters reach it as UTF-16 or in the ANSI code page (bug: the
  * window kept its creating API's kind, an SetWindowLongPtrW subclass of an ANSI-made EDIT got ANSI
  * bytes, an SetWindowLongPtrA subclass of a runtime-made one UTF-16 codes) */
+/* Stripping frame bits on a top-level window whose outer rect was AdjustWindowRectEx-inflated past
+ * the monitor (e.g. 2576x1479 for a 2560x1440 client) must wait for SetWindowPos(SWP_FRAMECHANGED)
+ * instead of eagerly inflating w->client / Wayland app_size above the monitor size. */
+static bool swl_would_inflate_past_monitor(tt_window *w, const RECT &wr, const RECT &old_client)
+{
+    if (tt_is_child(w) || w->message_only) return false;
+    RECT nc = wr;
+    nc_calc(w, w->style, w->exstyle, &nc);
+    RECT mr = monitor_rect(monitor_from_rect(&wr));
+    LONG mw = mr.right - mr.left, mh = mr.bottom - mr.top;
+    LONG new_cw = nc.right - nc.left, new_ch = nc.bottom - nc.top;
+    LONG old_cw = old_client.right - old_client.left, old_ch = old_client.bottom - old_client.top;
+    return (new_cw > mw && old_cw <= mw) || (new_ch > mh && old_ch <= mh);
+}
+
 WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, unsigned size)
 {
     tt_window *w = tt_window_get(h);
@@ -3279,14 +3294,20 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         w->exstyle = fix_exstyle(w->style, w->exstyle);
         /* the client area follows a change of the bits that shape the frame (Titania asks at once; Windows waits for
          * SWP_FRAMECHANGED); scroll-bar and control style bits send no WM_NCCALCSIZE until SWP_FRAMECHANGED */
+        bool defer_oversized = false;
         if ((changed & (WS_POPUP | WS_CHILD | WS_MINIMIZE | WS_MAXIMIZE | WS_CAPTION | WS_THICKFRAME)) &&
             !tt_window_is_ulw(w)) {
             RECT wr = tt_rect_load(&w->rect);
-            WINDOWPOS ncp_wp = { h, NULL, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top,
-                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED };
-            update_client(w, true, true, &wr, &old_client, &ncp_wp);
-            w = tt_window_get(h);
-            if (!w) return old;
+            if (swl_would_inflate_past_monitor(w, wr, old_client)) {
+                defer_oversized = true;
+                w->frame_dirty = true;
+            } else {
+                WINDOWPOS ncp_wp = { h, NULL, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top,
+                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED };
+                update_client(w, true, true, &wr, &old_client, &ncp_wp);
+                w = tt_window_get(h);
+                if (!w) return old;
+            }
         }
         RECT cur_client = tt_rect_load(&w->client);
         bool cur_custom = __atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE);
@@ -3295,11 +3316,11 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
          * monitor-sized window and moves it to where it already is (bug: no fullscreen, a fixed-size floating toplevel).
          * Only for the bits it uses: other style tweaks (some programs make them every frame) send nothing */
         bool vis_changed = !w->no_redraw && ((changed & WS_VISIBLE) != 0);
-        bool backend = (changed & (WS_CAPTION | WS_THICKFRAME | WS_POPUP | WS_CHILD)) || memcmp(&old_client, &cur_client, sizeof old_client) || cur_custom != old_custom;
+        bool backend = !defer_oversized && ((changed & (WS_CAPTION | WS_THICKFRAME | WS_POPUP | WS_CHILD)) || memcmp(&old_client, &cur_client, sizeof old_client) || cur_custom != old_custom);
         if (w->wl && !w->wl_parked) {
             if (vis_changed) {
                 if (w->visible) {
-                    sync_backend(w);
+                    if (!defer_oversized) sync_backend(w);
                     tt_wlhints_before_show(w);
                 }
                 tt_wl_show(w->wl, w->visible);
@@ -3358,23 +3379,27 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
                           (diff & (0x0200u /* WS_EX_CLIENTEDGE */ | 0x4000u /* WS_EX_LEFTSCROLLBAR */)) != 0;
         if (frame_bits && w->visible) {   /* a hidden window's client area waits for SWP_FRAMECHANGED (Win11 26100) */
             RECT wr = tt_rect_load(&w->rect);
-            WINDOWPOS ncp_wp = { h, NULL, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top,
-                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED };
-            update_client(w, true, true, &wr, &old_client, &ncp_wp);
-            w = tt_window_get(h);
-            if (!w) return old;
-            RECT cur_client = tt_rect_load(&w->client);
-            bool cur_custom = __atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE);
-            if (memcmp(&old_client, &cur_client, sizeof old_client) != 0 || cur_custom != old_custom) {
+            if (swl_would_inflate_past_monitor(w, wr, old_client)) {
                 w->frame_dirty = true;
-                if (w->visible && w->wl) sync_backend(w);
-                else if (w->wl && cur_custom != old_custom) tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
-                tt_xembed_relayout();   /* children of other processes under it stand in the client area */
-            } else if (!tt_window_is_unredirected_layered(w)) {
-                set_paint_flags(w, true, false, false);
+            } else {
+                WINDOWPOS ncp_wp = { h, NULL, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top,
+                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED };
+                update_client(w, true, true, &wr, &old_client, &ncp_wp);
+                w = tt_window_get(h);
+                if (!w) return old;
+                RECT cur_client = tt_rect_load(&w->client);
+                bool cur_custom = __atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE);
+                if (memcmp(&old_client, &cur_client, sizeof old_client) != 0 || cur_custom != old_custom) {
+                    w->frame_dirty = true;
+                    if (w->visible && w->wl) sync_backend(w);
+                    else if (w->wl && cur_custom != old_custom) tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
+                    tt_xembed_relayout();   /* children of other processes under it stand in the client area */
+                } else if (!tt_window_is_unredirected_layered(w)) {
+                    set_paint_flags(w, true, false, false);
+                }
+                w = tt_window_get(h);
+                if (!w) return old;
             }
-            w = tt_window_get(h);
-            if (!w) return old;
         }
         tt_layered_exstyle(w, cur_o);
         if (diff & (0x20u /* WS_EX_TRANSPARENT */ | 0x80000u /* WS_EX_LAYERED */)) embed_sync(w);

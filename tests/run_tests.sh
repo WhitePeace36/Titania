@@ -2265,6 +2265,8 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want wayland
                     else { printf "HADES WIRE FAIL: ok=%d fails=%d checks=%d\n", ok, fails, checks; exit 1 }
                 }
             '\'' || exit 1; exit $rc'
+        run "test_battlebit_swapchain_1440 fs on Weston (BattleBit P1+P2: GWL_STYLE/EXSTYLE oversized fullscreen re-entry without 2576x1479 inflation or VK_SUBOPTIMAL_KHR + local vkGetSwapchainTimingPropertiesEXT refreshDuration fallback)" "TEST_BATTLEBIT_SWAPCHAIN_1440 FS OK" \
+            env WAYLAND_DISPLAY=titania-weston-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_battlebit_swapchain_1440.exe fs
         run "test_h17_game1_1440 wayland on Weston (H17A-1: hidden WS_MAXIMIZE promoted to fullscreen sends 0 xdg_toplevel.set_maximized on configure and after 500ms sync)" "H17A1 WIRE OK" \
             env WAYLAND_DISPLAY=titania-weston-$$ PIPEWIRE_REMOTE=titania-no-such-server sh -c 'out=$(WAYLAND_DEBUG=1 TITANIA_STRICT=1 prlimit --core=1 ../titania test_h17_game1_1440.exe wayland 2>&1); rc=$?; printf "%s\n" "$out" | awk '\''
                 function bad(s) { fails++; print "FAIL " s }
@@ -8132,6 +8134,23 @@ run "test_p8r1_fuzz_ntdll_rtl_1440 (Phase 8 Pass 2 Suite 1: 3-stage Win11 vs Tit
 run "test_p8r4_fuzz_advapi_sec_1440 (Pass 2 Differential Fuzzer Suite 4: 3-stage Win11 26100 vs Titania advapi/audit/safer/lsa/efs/eventlog/sam/licensing/sec_acl/crypt_asn/cmsg/chain/cryptdlg/cryptxml/dssenh/msasn1/mssign32)" "TEST_P8R4_FUZZ_ADVAPI_SEC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p8r4_fuzz_advapi_sec_1440.exe
 run "test_p8r5_fuzz_user_gdi_1440 (Pass 2 Suite 5 3-Stage Win11 26100 Differential Fuzzer: u32_ext, w32u_gdi, ctl_ui — 34 User32/Win32u/GDI/GDI+/Controls files)" "TEST_P8R5_FUZZ_USER_GDI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p8r5_fuzz_user_gdi_1440.exe
 run "test_fuzz_f10_1440 (Wave F10 + H2: ntmarta ABI, RtlIsPartialPlaceholderFileInfo cls 4/34, RtlCreateEnvironmentEx EMPTY mix, ntdll_sec ACL/SD/OwnerAces/NormSD/ReplaceSid/Merge)" "TEST_FUZZ_F10_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_fuzz_f10_1440.exe
+run "test_battlebit_swapchain_1440 fs (BattleBit P1+P2 headless: GWL_STYLE/EXSTYLE oversized fullscreen re-entry without client/extent inflation, SDL borderless & child contracts, local vkGetSwapchainTimingPropertiesEXT)" "TEST_BATTLEBIT_SWAPCHAIN_1440 FS OK" \
+    env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server ${lvp:+VK_DRIVER_FILES=$lvp} TITANIA_STRICT=1 prlimit --core=1 ../titania test_battlebit_swapchain_1440.exe fs
+run "test_battlebit_swapchain_1440 trace (BattleBit P1 frame_trace: oldSwapchain DXVK ordering, double-destroyed handoff & idle > PERIOD clean reset with zero bogus hitches)" "TEST_BATTLEBIT_SWAPCHAIN_1440 TRACE CHECKED" ${NO_VK:+skip="TRACE SKIP"} \
+    env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server ${lvp:+VK_DRIVER_FILES=$lvp} TITANIA_STRICT=1 TITANIA_FRAME_TRACE=1 TITANIA_FRAME_TEST=handoff bash -c '
+        out=$(prlimit --core=1 ../titania test_battlebit_swapchain_1440.exe trace 2>&1)
+        rc=$?
+        out=$(printf "%s\n" "$out" | tr -d "\015")
+        printf "%s\n" "$out"
+        [ "$rc" = 0 ] || { echo "FAIL: exit code $rc"; exit 1; }
+        case "$out" in *"TRACE SKIP"*) echo "TEST_BATTLEBIT_SWAPCHAIN_1440 TRACE CHECKED"; exit 0 ;; esac
+        printf "%s\n" "$out" | grep -q "^TEST_BATTLEBIT_SWAPCHAIN_1440 TRACE OK$" || { echo "FAIL: missing TRACE OK"; exit 1; }
+        printf "%s\n" "$out" | grep -E "\] frame hitch: ([2-9][0-9]{2}|[0-9]{4,})\.[0-9] ms" && { echo "FAIL: bogus >=200ms hitch"; exit 1; }
+        printf "%s\n" "$out" | grep -F "] frames: 1 in " && { echo "FAIL: phantom 1-frame summary"; exit 1; }
+        n=$(printf "%s\n" "$out" | grep -cE "\] frames: [0-9]+ in ")
+        [ "$n" -ge 4 ] || { echo "FAIL: expected >=4 frame summaries, got $n"; exit 1; }
+        echo "TEST_BATTLEBIT_SWAPCHAIN_1440 TRACE CHECKED"
+    '
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
