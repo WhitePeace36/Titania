@@ -19059,3 +19059,9 @@ src/nsi.cpp                          ^test_fuzz_r17_1440\b
 src/bluetooth_bth.cpp                ^test_fuzz_r17_1440\b
 src/tapi32.cpp                       ^test_fuzz_r17_1440\b
 tests/test_fuzz_r17_1440.c           ^test_fuzz_r17_1440\b
+# test_fuzz_r18_1440: Pass-2 Win11 26100 Wave R18 (atmlib, inetcomm, msdrm, chakra)
+src/p4_tail_w4.cpp                    ^test_fuzz_r18_1440\b
+src/p4_satellites.cpp                 ^test_fuzz_r18_1440\b
+src/p4_doc_satellites.cpp             ^test_fuzz_r18_1440\b
+src/p3_nobuiltin_c.cpp                ^test_fuzz_r18_1440\b
+tests/test_fuzz_r18_1440.c            ^test_fuzz_r18_1440\b

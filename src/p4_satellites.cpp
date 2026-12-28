@@ -6181,6 +6181,8 @@ static WINAPI HRESULT tt_MimeOleCreateVirtualStream(IStream_sat **ppStream)
 
 static WINAPI HRESULT tt_MimeOleCreateMessage(tt::IUnknown *pUnkOuter, void **ppMessage)
 {
+    if (!ppMessage || !tt_mem_writable(ppMessage, sizeof(void *))) return E_INVALIDARG;
+    *ppMessage = nullptr;
     if (pUnkOuter) return (HRESULT)0x80040110;
     return create_inetcomm_object(CLSID_IMimeMessage_, IID_IMimeMessage_, ppMessage);
 }

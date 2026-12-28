@@ -945,6 +945,7 @@ static WINAPI HRESULT tt_DRMInitEnvironment(UINT eSecurityProviderType, UINT eSp
 
 static WINAPI HRESULT tt_DRMCloseEnvironmentHandle(DRMENVHANDLE_ hEnv)
 {
+    if (hEnv == 0u) return E_INVALIDARG;
     tt::ScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hEnv);
     if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Env)
@@ -1127,6 +1128,7 @@ static WINAPI HRESULT tt_DRMGetProcAddress(DRMHANDLE_ hLibrary, WCHAR *wszProcNa
 
 static WINAPI HRESULT tt_DRMCloseHandle(DRMHANDLE_ handle)
 {
+    if (handle == 0u) return E_INVALIDARG;
     tt::ScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(handle);
     if (it == g_msdrm_handles.end() || !drm_is_generic_handle(it->second.kind))
@@ -1672,6 +1674,7 @@ static WINAPI HRESULT tt_DRMCreateLicenseStorageSession(DRMENVHANDLE_ hEnv, DRMH
 
 static WINAPI HRESULT tt_DRMCloseSession(DRMHSESSION_ hSession)
 {
+    if (hSession == 0u) return E_INVALIDARG;
     tt::ScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hSession);
     if (it == g_msdrm_handles.end() || !drm_is_session_handle(it->second.kind))
@@ -1734,7 +1737,7 @@ static WINAPI HRESULT tt_DRMActivate(DRMHSESSION_ hClient, UINT uFlags, UINT uLa
 
 static WINAPI HRESULT tt_DRMIsActivated(DRMHSESSION_ hClient, UINT uFlags, DRM_ACTSERV_INFO_ *pActServInfo)
 {
-    if (uFlags == 0u || (uFlags & ~0x03u) != 0u) return E_INVALIDARG;
+    if (hClient == 0u || uFlags == 0u || (uFlags & ~0x03u) != 0u) return E_INVALIDARG;
     if (pActServInfo && !tt_mem_readable(pActServInfo, sizeof(DRM_ACTSERV_INFO_))) return E_INVALIDARG;
     tt::ScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hClient);
@@ -1926,6 +1929,7 @@ static WINAPI HRESULT tt___AddMachineCertToLicenseStore(DRMHSESSION_ hSession, W
 
 static WINAPI HRESULT tt_DRMClosePubHandle(DRMPUBHANDLE_ hPub)
 {
+    if (hPub == 0u) return E_INVALIDARG;
     tt::ScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hPub);
     if (it == g_msdrm_handles.end() || !drm_is_pub_handle(it->second.kind))
@@ -2678,6 +2682,7 @@ static WINAPI HRESULT tt_DRMParseUnboundLicense(WCHAR *wszCertificate, DRMQUERYH
 
 static WINAPI HRESULT tt_DRMCloseQueryHandle(DRMQUERYHANDLE_ hQuery)
 {
+    if (hQuery == 0u) return E_INVALIDARG;
     tt::ScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hQuery);
     if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::QueryNode)

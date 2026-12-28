@@ -1046,6 +1046,8 @@ struct JsEval {
     JsContextObj *ctx = nullptr;
     std::u16string src;
     size_t pos = 0;
+    size_t last_ws_end = (size_t)-1;
+    bool ws_crossed_nl = false;
     JsErrorCode err = JsNoError;
     bool returning = false;
     JsValueObj *ret_val = nullptr;
@@ -1060,24 +1062,44 @@ struct JsEval {
         return v;
     }
 
+    static bool is_line_term(char16_t c) {
+        return c == u'\n' || c == u'\r' || c == 0x2028u || c == 0x2029u;
+    }
+
     void skip_ws() {
+        if (pos != last_ws_end) ws_crossed_nl = false;
         while (pos < src.size()) {
             char16_t c = src[pos];
-            if (c == u' ' || c == u'\t' || c == u'\r' || c == u'\n') { pos++; continue; }
+            if (c == u' ' || c == u'\t' || c == u'\v' || c == u'\f') { pos++; continue; }
+            if (is_line_term(c)) { ws_crossed_nl = true; pos++; continue; }
             if (c == u'/' && pos + 1 < src.size() && src[pos + 1] == u'/') {
                 pos += 2;
-                while (pos < src.size() && src[pos] != u'\n') pos++;
+                while (pos < src.size() && !is_line_term(src[pos])) pos++;
                 continue;
             }
             if (c == u'/' && pos + 1 < src.size() && src[pos + 1] == u'*') {
                 pos += 2;
-                while (pos + 1 < src.size() && !(src[pos] == u'*' && src[pos + 1] == u'/')) pos++;
+                while (pos + 1 < src.size() && !(src[pos] == u'*' && src[pos + 1] == u'/')) {
+                    if (is_line_term(src[pos])) ws_crossed_nl = true;
+                    pos++;
+                }
                 if (pos + 1 < src.size()) pos += 2;
-                else pos = src.size();
+                else { err = JsErrorScriptCompile; pos = src.size(); }
                 continue;
             }
             break;
         }
+        last_ws_end = pos;
+    }
+
+    /* ECMAScript ASI: statements must end with ';', EOF, '}', or a crossed LineTerminator. */
+    bool expect_stmt_end() {
+        skip_ws();
+        if (err != JsNoError) return false;
+        if (pos < src.size() && src[pos] == u';') { pos++; return true; }
+        if (pos >= src.size() || src[pos] == u'}' || ws_crossed_nl) return true;
+        err = JsErrorScriptCompile;
+        return false;
     }
 
     bool match(const char16_t *lit) {
@@ -1176,6 +1198,11 @@ struct JsEval {
             if (pos >= src.size()) break;
             last = eval_stmt();
         }
+        if (err == JsErrorScriptCompile && !ctx->has_exception) {
+            ctx->has_exception = true;
+            JsValueObj *eobj = js_make_error_obj(ctx, u"SyntaxError", js_make_string(ctx, u"Syntax error"));
+            ctx->exception = eobj ? eobj : ctx->val_undef;
+        }
         return returning && ret_val ? ret_val : last;
     }
 
@@ -1227,22 +1254,21 @@ struct JsEval {
                 if (err != JsNoError) return ctx->val_undef;
                 assign_var(nm, v, !scopes.empty());
             } while (match(u","));
-            match(u";");
+            expect_stmt_end();
             return ctx->val_undef;
         }
         if (match_kw(u"return")) {
             skip_ws();
             JsValueObj *v = ctx->val_undef;
-            if (pos < src.size() && src[pos] != u';' && src[pos] != u'}') v = eval_expr();
-            match(u";");
+            if (pos < src.size() && !ws_crossed_nl && src[pos] != u';' && src[pos] != u'}') v = eval_expr();
+            if (err != JsNoError || !expect_stmt_end()) return ctx->val_undef;
             returning = true;
             ret_val = v;
             return v;
         }
         if (match_kw(u"throw")) {
             JsValueObj *v = eval_expr();
-            match(u";");
-            if (err == JsNoError) {
+            if (err == JsNoError && expect_stmt_end()) {
                 ctx->has_exception = true;
                 ctx->exception = v ? v : ctx->val_undef;
                 err = JsErrorScriptException;
@@ -1306,7 +1332,7 @@ struct JsEval {
             return r;
         }
         JsValueObj *v = eval_expr();
-        match(u";");
+        if (err == JsNoError) expect_stmt_end();
         return v;
     }
 
@@ -1392,6 +1418,8 @@ struct JsEval {
             }
         }
         pos = save;
+        last_ws_end = (size_t)-1;
+        ws_crossed_nl = false;
         JsValueObj *lhs = eval_ternary();
         return lhs;
     }
@@ -1670,7 +1698,9 @@ struct JsEval {
             size_t start = pos;
             if (src[pos] == u'0' && pos + 1 < src.size() && (src[pos + 1] == u'x' || src[pos + 1] == u'X')) {
                 pos += 2;
-                while (pos < src.size() && isxdigit((unsigned char)src[pos])) pos++;
+                size_t hex_start = pos;
+                while (pos < src.size() && src[pos] < 128u && isxdigit((unsigned char)src[pos])) pos++;
+                if (pos == hex_start) { err = JsErrorScriptCompile; return ctx->val_undef; }
                 double v = 0;
                 {
                     std::string hex = tt_u16_to_utf8(src.substr(start, pos - start));
@@ -1678,11 +1708,18 @@ struct JsEval {
                 }
                 return chk(js_make_number(ctx, v));
             }
-            while (pos < src.size() && ((src[pos] >= u'0' && src[pos] <= u'9') || src[pos] == u'.')) pos++;
+            bool seen_dot = false;
+            while (pos < src.size()) {
+                if (src[pos] >= u'0' && src[pos] <= u'9') { pos++; }
+                else if (src[pos] == u'.' && !seen_dot) { seen_dot = true; pos++; }
+                else break;
+            }
             if (pos < src.size() && (src[pos] == u'e' || src[pos] == u'E')) {
                 pos++;
                 if (pos < src.size() && (src[pos] == u'+' || src[pos] == u'-')) pos++;
+                size_t exp_start = pos;
                 while (pos < src.size() && src[pos] >= u'0' && src[pos] <= u'9') pos++;
+                if (pos == exp_start) { err = JsErrorScriptCompile; return ctx->val_undef; }
             }
             double v = 0;
             {

@@ -638,7 +638,7 @@ static void test_atmlib(void)
     outl_t   pOutl  = (outl_t)GetProcAddress(h, "ATMGetOutlineA");
     show_t   pShow  = (show_t)GetProcAddress(h, "ATMBBoxBaseXYShowTextA");
 
-    CHECK(pVer() == 0x0401u, "ATMGetVersion 4.1");
+    CHECK(pVer() == 0x0105u, "ATMGetVersion 5.1 (0x0105)");
     char vbuf[32] = {0};
     WCHAR wbuf[64] = {0};
     CHECK(pVerA(vbuf, sizeof(vbuf)) == 0 && strcmp(vbuf, "4.1") == 0, "ATMGetVersionExA");

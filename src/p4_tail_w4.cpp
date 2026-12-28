@@ -3093,7 +3093,8 @@ static WINAPI DWORD tt_ATMSetFlags(DWORD dwFlags)
 
 static WINAPI WORD tt_ATMGetVersion(void)
 {
-    return 0x0401u;
+    /* Win11 26100 atmlib.dll returns 0x0105 (ATM 5.1, MAKEWORD(5, 1)). */
+    return 0x0105u;
 }
 
 static WINAPI int tt_ATMGetVersionExA(LPSTR lpBuf, int nBufSize)
@@ -4771,11 +4772,24 @@ static HRESULT mime_parse_rfc822_impl(DWORD dwAdrType, DWORD ietEncoding, const 
     size_t pos = 0, n = src.size();
     while (pos < n) {
         bool in_q = false;
+        bool in_angle = false;
+        bool esc = false;
+        int comment_depth = 0;
         size_t start = pos;
         while (pos < n) {
             char c = src[pos];
-            if (c == '"' && (pos == start || src[pos - 1] != '\\')) in_q = !in_q;
-            else if (!in_q && (c == ',' || c == ';')) break;
+            if (esc) { esc = false; pos++; continue; }
+            if ((in_q || comment_depth > 0) && c == '\\') { esc = true; pos++; continue; }
+            if (comment_depth == 0 && c == '"') in_q = !in_q;
+            else if (!in_q) {
+                if (c == '(') comment_depth++;
+                else if (c == ')' && comment_depth > 0) comment_depth--;
+                else if (comment_depth == 0) {
+                    if (c == '<') in_angle = true;
+                    else if (c == '>') in_angle = false;
+                    else if (!in_angle && (c == ',' || c == ';')) break;
+                }
+            }
             pos++;
         }
         std::string tok = src.substr(start, pos - start);
