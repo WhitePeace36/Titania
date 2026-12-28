@@ -5,6 +5,7 @@
  * user's mode back, as does each way out by a signal. All of it also runs in signal handlers. */
 #include "titania.h"
 #include "console_session.h"
+#include "util/open_eintr.h"
 #include "util/sig_entry.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -42,7 +43,7 @@ bool alive(uint32_t pid)
     for (uint32_t p = pid; p; p /= 10) digits[n++] = (char)('0' + p % 10);
     while (n) path[at++] = digits[--n];
     memcpy(path + at, "/stat", 6);
-    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    const int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return errno != ENOENT;
     ssize_t r;
     do { r = read(fd, buf, sizeof buf); } while (r < 0 && errno == EINTR);

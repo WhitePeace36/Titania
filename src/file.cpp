@@ -2173,7 +2173,13 @@ static void file_ov_submit(tt_object *o, void *ov)
             tt_set_last_error(997 /* ERROR_IO_PENDING */);
             return FALSE;
         }
-        if (!ov_kept(o) && (err != ERROR_INVALID_PARAMETER || (LONG)ov->OffsetHigh >= 0)) tt_poke(&ov->Internal, (ULONG_PTR)(DWORD)st);
+        if (!ov_kept(o)) {
+            uint32_t off_hi = 0;
+            if (err != ERROR_INVALID_PARAMETER || (tt_peek_u32(&ov->OffsetHigh, &off_hi) && (LONG)off_hi >= 0)) {
+                tt_poke<true>(&ov->Internal, (ULONG_PTR)(DWORD)st);
+                tt_ov_wake_if_needed(ov);
+            }
+        }
     }
     set_file_err(err, st);
     return FALSE;

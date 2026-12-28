@@ -211,8 +211,9 @@ bool start_watcher()
 {
     DWORD err;
     HANDLE t = tt_thread_create_internal(64 << 10, watcher, nullptr, 0, nullptr, &err);
-    if (t) tt_handle_close(t);
-    return t != nullptr;
+    if (!t) return false;
+    if (tt::Ref tr = tt::handle(t, TT_OBJ_THREAD)) tt_handle_close_if(t, tr.get());
+    return true;
 }
 /* the program ended the watcher, by ExitThread in a callback or TerminateThread: the wait for that callback is over, and
  * another watcher serves the subscriptions (bug: neither: the unsubscribe waited for ever, no callback came any more) */

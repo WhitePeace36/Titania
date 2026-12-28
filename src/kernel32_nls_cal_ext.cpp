@@ -1877,7 +1877,6 @@ static WINAPI NTSTATUS tt_NlsConvertIntegerToString(ULONG Value, ULONG Base, ULO
     if (!pResultBuf || Size == 0) return ST_INVALID_PARAM_K2;
     if (Base == 0) Base = 10u;
     if (Base != 2u && Base != 8u && Base != 10u && Base != 16u) return ST_INVALID_PARAM_K2;
-    if (Paddinglength > 1024u) return ST_BUFFER_TOO_SMALL_K2;
 
     char digits[40];
     int dn = 0;
@@ -1890,8 +1889,9 @@ static WINAPI NTSTATUS tt_NlsConvertIntegerToString(ULONG Value, ULONG Base, ULO
 
     ULONG total = (ULONG)dn;
     if (Paddinglength > total) total = Paddinglength;
-    if (total + 1u > Size) return ST_BUFFER_TOO_SMALL_K2;
-    if (!tt_probe_write(pResultBuf, (size_t)(total + 1u) * sizeof(WCHAR))) return ST_ACCESS_VIOLATION_K2;
+    if (total >= Size) return ST_BUFFER_TOO_SMALL_K2;
+    if ((size_t)total >= SIZE_MAX / sizeof(WCHAR)) return ST_ACCESS_VIOLATION_K2;
+    if (!tt_probe_write(pResultBuf, ((size_t)total + 1u) * sizeof(WCHAR))) return ST_ACCESS_VIOLATION_K2;
 
     ULONG pos = 0;
     while (pos + (ULONG)dn < total) pResultBuf[pos++] = (WCHAR)'0';

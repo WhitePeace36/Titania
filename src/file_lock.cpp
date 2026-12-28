@@ -1051,7 +1051,7 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
                         pthread_mutex_unlock(&flocks_map_m);
                         if (kfd >= 0) close(kfd);
                         if (ov_started) {
-                            __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+                            tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */);
                             tt_ov_wake_if_needed(ov);
                         }
                         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -1137,10 +1137,10 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             fl_wait_end(l, sw.kw, off, len, 1);
             fl_unlock(l);
             sw_unlist();
-            if (ov_started) {
-                __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC0000120 /* STATUS_CANCELLED */, __ATOMIC_SEQ_CST);
+            if (ov) {
+                tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC0000120 /* STATUS_CANCELLED */);   /* (RUN14 of win-26100-q1440: CancelSynchronousIo) */
                 tt_ov_wake_if_needed(ov);
-            } else if (ov) __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC0000120, __ATOMIC_SEQ_CST);   /* (RUN14 of win-26100-q1440: CancelSynchronousIo) */
+            }
             tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
             return FALSE;
         }
@@ -1178,7 +1178,7 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             lk_wait *w = new (std::nothrow) lk_wait{ l, o.get(), ov, nt ? *nt : lk_nt{}, off, len, excl, key, me ? me->serial : 0, me_obj, false, false, evless };
             if (!w) {
                 if (ov_started) {
-                    __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+                    tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */);
                     tt_ov_wake_if_needed(ov);
                 }
                 fl_clear_busy(o.get(), evless);
@@ -1202,11 +1202,9 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             if (closed) {
                 if (w->nt.ev) tt_object_release(w->nt.ev);
                 if (me_obj) tt_object_release(me_obj);
-                if (ov_started) {
-                    __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC0000120 /* STATUS_CANCELLED */, __ATOMIC_SEQ_CST);
+                if (ov) {
+                    tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC0000120 /* STATUS_CANCELLED */);
                     tt_ov_wake_if_needed(ov);
-                } else if (ov) {
-                    __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC0000120, __ATOMIC_SEQ_CST);
                 }
                 fl_clear_busy(o.get(), w->busy);
                 tt_object_release(o.get()); fl_unref(w->l); delete w;
@@ -1230,7 +1228,7 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
                 if (w->nt.ev) tt_object_release(w->nt.ev);
                 if (me_obj) tt_object_release(me_obj);
                 if (ov) {
-                    __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+                    tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */);
                     tt_ov_wake_if_needed(ov);
                 }
                 fl_clear_busy(o.get(), w->busy);

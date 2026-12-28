@@ -33,6 +33,7 @@
 #include "async_behind.h"
 #include "util/byte_lock.h"
 #include "util/count_lock.h"
+#include "util/open_eintr.h"
 #include "console_session.h"
 #include "nt_hook_call.h"
 #include "hid.h"
@@ -401,7 +402,7 @@ static bool tid_is_running(pid_t tid)
     if (tid <= 0) return false;
     char path[48], buf[256];
     snprintf(path, sizeof path, "/proc/self/task/%d/stat", (int)tid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     ssize_t n;
     do n = read(fd, buf, sizeof buf - 1); while (n < 0 && errno == EINTR);

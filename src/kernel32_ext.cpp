@@ -7539,9 +7539,9 @@ static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
  * in the registration's slot, which stays allocated */
 namespace {
 struct pguid { DWORD a; WORD b, c; BYTE d[8]; };
-struct power_reg { bool used, ending, suspend; uint32_t listener; };
-power_reg power_regs[256];
-tt_power_setting *power_settings;
+struct power_reg { bool used, ending, suspend; uint32_t listener; tt_power_setting *setting; };
+power_reg *power_regs;
+size_t power_regs_n, power_regs_cap;
 pthread_mutex_t power_lock = PTHREAD_MUTEX_INITIALIZER;
 constexpr uintptr_t power_base = 0x5D000;
 const pguid balanced_scheme = { 0x381b4222, 0xf694, 0x41f0, { 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e } };
@@ -7580,29 +7580,52 @@ namespace {
 /* `sub`: a callback instead of the window */
 HANDLE power_register(const pguid *setting, HANDLE recipient, const tt_power_subscribe *sub, tt_power_setting **slot)
 {
-    tt_power_setting *arr = __atomic_load_n(&power_settings, __ATOMIC_ACQUIRE);
-    if (!arr) {
-        tt_power_setting *fresh = (tt_power_setting *)tt_heap_alloc(256 * sizeof(tt_power_setting), true);
-        if (!fresh) return nullptr;
-        tt_power_setting *discard = nullptr;
+    tt_power_setting *fresh = nullptr;
+    size_t i = 0;
+    uint32_t id = 0;
+    for (;;) {
         {
             tt::ScopedLock l(power_lock);
-            if (!power_settings) __atomic_store_n(&power_settings, fresh, __ATOMIC_RELEASE);
-            else discard = fresh;
-            arr = power_settings;
+            i = 0;
+            while (i < power_regs_n && power_regs[i].used) i++;
+            if (i < power_regs_n && power_regs[i].setting) {
+                power_regs[i].used = true; power_regs[i].suspend = !setting;
+                id = power_regs[i].listener = recipient ? tt_power_new_id() : 0;
+                *slot = power_regs[i].setting;
+                break;
+            }
+            if (fresh) {
+                if (i == power_regs_n) {
+                    if (power_regs_n == power_regs_cap) {
+                        size_t new_cap = power_regs_cap ? power_regs_cap * 2 : 16;
+                        if (new_cap < power_regs_cap || new_cap > SIZE_MAX / sizeof(power_reg)) {
+                            l.unlock();
+                            tt_heap_free(fresh);
+                            return nullptr;
+                        }
+                        power_reg *np = (power_reg *)realloc(power_regs, new_cap * sizeof(power_reg));
+                        if (!np) {
+                            l.unlock();
+                            tt_heap_free(fresh);
+                            return nullptr;
+                        }
+                        power_regs = np;
+                        power_regs_cap = new_cap;
+                    }
+                    power_regs[power_regs_n++] = { true, false, !setting, 0, fresh };
+                } else {
+                    power_regs[i].used = true; power_regs[i].suspend = !setting; power_regs[i].setting = fresh;
+                }
+                id = power_regs[i].listener = recipient ? tt_power_new_id() : 0;
+                *slot = fresh;
+                fresh = nullptr;
+                break;
+            }
         }
-        if (discard) tt_heap_free(discard);
+        fresh = (tt_power_setting *)tt_heap_alloc(sizeof(tt_power_setting), true);
+        if (!fresh) return nullptr;
     }
-    int i = 0;
-    uint32_t id;
-    {
-        tt::ScopedLock l(power_lock);
-        while (i < 256 && power_regs[i].used) i++;
-        if (i == 256) return nullptr;
-        power_regs[i].used = true; power_regs[i].suspend = !setting;
-        id = power_regs[i].listener = recipient ? tt_power_new_id() : 0;
-    }
-    *slot = &arr[i];
+    if (fresh) tt_heap_free(fresh);
     if (id) tt_power_listen(id, setting, sub ? nullptr : (HWND)recipient, sub ? nullptr : *slot, sub);
     return (HANDLE)(power_base + (uintptr_t)i * 4);
 }
@@ -7612,7 +7635,7 @@ BOOL power_unregister(HANDLE h, bool suspend)
     uint32_t listener;
     {
         tt::ScopedLock l(power_lock);
-        if ((uintptr_t)h < power_base || (v & 3) || v / 4 >= 256 || !power_regs[v / 4].used || power_regs[v / 4].ending || power_regs[v / 4].suspend != suspend)
+        if ((uintptr_t)h < power_base || (v & 3) || v / 4 >= power_regs_n || !power_regs[v / 4].used || power_regs[v / 4].ending || power_regs[v / 4].suspend != suspend)
             return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
         listener = power_regs[v / 4].listener;
         power_regs[v / 4].ending = true;
@@ -7635,12 +7658,15 @@ bool power_subscribe_of(HANDLE recipient, tt_power_subscribe *sub)
 static WINAPI HANDLE tt_RegisterPowerSettingNotification(HANDLE recipient, const pguid *g, DWORD flags)
 {
     tt_power_subscribe sub;
-    if (!g || flags > 2 || (flags == 2 && !power_subscribe_of(recipient, &sub))) return (HANDLE)(uintptr_t)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    if (!g || flags > 2) return (HANDLE)(uintptr_t)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    pguid guid_copy;
+    if (!tt_peek_copy(&guid_copy, g, sizeof guid_copy)) return (HANDLE)(uintptr_t)set_error_ret(ERROR_NOACCESS, 0);
+    if (flags == 2 && !power_subscribe_of(recipient, &sub)) return (HANDLE)(uintptr_t)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     tt_power_setting *slot;
-    HANDLE h = power_register(g, flags == 1 ? nullptr : recipient, flags == 2 ? &sub : nullptr, &slot);
+    HANDLE h = power_register(&guid_copy, flags == 1 ? nullptr : recipient, flags == 2 ? &sub : nullptr, &slot);
     if (!h) return (HANDLE)(uintptr_t)set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
-    if (flags == 0 && tt_power_setting_now(g, slot->data, &slot->len)) {
-        memcpy(slot->guid, g, sizeof *g);
+    if (flags == 0 && tt_power_setting_now(&guid_copy, slot->data, &slot->len)) {
+        memcpy(slot->guid, &guid_copy, sizeof guid_copy);
         typedef BOOL (WINAPI *post_fn)(HANDLE, UINT, WPARAM, LPARAM);
         static void *post_slot_; post_fn const post = (post_fn)tt_cached_builtin(&post_slot_, "user32", "PostMessageW");
         post(recipient, 0x0218 /* WM_POWERBROADCAST */, TT_PBT_SETTING_CHANGE, (LPARAM)slot);

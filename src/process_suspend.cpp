@@ -2297,6 +2297,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         if (UC_PC(ucv) != old_pc || UC_SP(ucv) != old_sp) {
             tt_unwind_guard = NULL;
             cond_out.w = NULL;
+            cond_out.look = false;
             if (tt_nosuspend == 1 && tt_ns_blocked) {
                 tt_nosuspend = tt_ns_blocked = 0;
                 tt_count_lock_wait = NULL;

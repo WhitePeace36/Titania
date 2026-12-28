@@ -407,6 +407,24 @@ static inline bool xh_try_clear_live(xchunk *c)
         if (__atomic_compare_exchange_n(&c->size, &cur, (d & ~XH_LIVE) ^ tag, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
     }
 }
+static inline bool xh_peek_sizes(const void *p, size_t *user_sz, size_t *chunk_sz, size_t *raw_size)
+{
+    const xchunk *c = xh_chunk(p);
+    size_t m = 0;
+    if (!peek_inline(&c->size, &m)) return false;
+    if (raw_size) *raw_size = m;
+    if (m & XH_VBLK) {
+        if (!peek_inline(&xh_vblk(c)->n, user_sz)) return false;
+        if (chunk_sz && !peek_inline(&xh_vblk(c)->csize, chunk_sz)) return false;
+        return true;
+    }
+    size_t d = m ^ xchunk_tag(c);
+    size_t csz = ((d >> 4) & 0x1FFFFu) << 4;
+    size_t slack = (d >> 21) & 0x7FFu;
+    *user_sz = csz > slack ? csz - slack : 0;
+    if (chunk_sz) *chunk_sz = (m & XH_INUSE) ? csz : (m & ~XH_FLAGS);
+    return true;
+}
 static inline size_t xh_user_size(const void *p)
 {
     const xchunk *c = xh_chunk(p);
@@ -566,6 +584,25 @@ static inline bool xh_try_clear_live(xchunk *c)
         if (!(d & XH_LIVE)) return false;
         if (__atomic_compare_exchange_n(&c->meta, &cur, (d & ~XH_LIVE) ^ tag1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
     }
+}
+static inline bool xh_peek_sizes(const void *p, size_t *user_sz, size_t *chunk_sz, size_t *raw_size)
+{
+    const xchunk *c = xh_chunk(p);
+    size_t m0 = 0;
+    if (!peek_inline(&c->size, &m0)) return false;
+    if (raw_size) *raw_size = m0;
+    if (m0 & XH_VBLK) {
+        if (!peek_inline(&xh_vblk(c)->n, user_sz)) return false;
+        if (chunk_sz && !peek_inline(&xh_vblk(c)->csize, chunk_sz)) return false;
+        return true;
+    }
+    size_t m1 = 0;
+    if (!peek_inline(&c->meta, &m1)) return false;
+    size_t csz = (((m0 ^ xchunk_tag0(c)) >> 4) & 0x3FFFFu) << 3;
+    size_t slack = ((m1 ^ xchunk_tag1(c)) >> 1) & 0x7FFFu;
+    *user_sz = csz > slack ? csz - slack : 0;
+    if (chunk_sz) *chunk_sz = (m0 & XH_INUSE) ? csz : (m0 & ~(size_t)7u);
+    return true;
 }
 static inline size_t xh_user_size(const void *p)
 {
@@ -5787,14 +5824,20 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                     fault_addr = (const size_t *)old - 1;
                 } else if (k == HEAP_BAD) {
                     err = ERROR_INVALID_HANDLE;
-                } else {
-                    old_sz = k == HEAP_OURS ? ((const size_t *)old)[-2]
-                           : k == HEAP_PRIVATE ? xh_user_size(old)
-                           : malloc_usable_size(old);
-                    if (k == HEAP_OURS) {
-                        lfh_slab *s = lfh_slab_of(old);
-                        xheap *xh = s->heap;
-                        uint32_t cap = s->cap;
+                } else if (k == HEAP_OURS) {
+                    lfh_slab *s = lfh_slab_of(old);
+                    void *xh_raw = NULL;
+                    uint32_t cap = 0;
+                    tt_peek_fault_vm = 0;
+                    if (!peek_inline((const size_t *)old - 2, &old_sz) ||
+                        !tt_peek_ptr(&s->heap, &xh_raw) ||
+                        !tt_peek_u32(&s->cap, &cap)) {
+                        fault_st = mem_fault_status();
+                        fault_addr = (const void *)tt_peek_fault_addr;
+                    } else if (!xh_raw) {
+                        err = ERROR_INVALID_HANDLE;
+                    } else {
+                        xheap *xh = (xheap *)xh_raw;
                         bool can_inplace = in_place ? (n <= cap)
                                                     : (n <= cap && !(cap > 256 && n * 4 < cap));
                         if (can_inplace) {
@@ -5814,7 +5857,8 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                                     can_inplace = false;
                                 } else {
                                     s = lfh_slab_of(old);
-                                    if (!tt_peek_u32(&s->cap, &cap) || !tt_peek_word((const size_t *)old - 2, &old_sz)) {
+                                    tt_peek_fault_vm = 0;
+                                    if (!tt_peek_u32(&s->cap, &cap) || !peek_inline((const size_t *)old - 2, &old_sz)) {
                                         fault_st = mem_fault_status();
                                         fault_addr = (const void *)tt_peek_fault_addr;
                                         xh_leave(xh, taken);
@@ -5849,12 +5893,19 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                         } else {
                             need_alloc = true;
                         }
-                    } else if (k == HEAP_PRIVATE) {
-                        xchunk *c = xh_chunk(old);
-                        size_t csz = xh_csize(c), need = xh_need(n);
+                    }
+                } else if (k == HEAP_PRIVATE) {
+                    xchunk *c = xh_chunk(old);
+                    size_t csz = 0, c_size = 0;
+                    tt_peek_fault_vm = 0;
+                    if (!xh_peek_sizes(old, &old_sz, &csz, &c_size)) {
+                        fault_st = mem_fault_status();
+                        fault_addr = (const void *)tt_peek_fault_addr;
+                    } else {
+                        size_t need = xh_need(n);
                         bool hdr_ok = mem_probe_fault(c, sizeof(xchunk), true, &fault_st, &fault_addr);
                         if (hdr_ok && need <= csz) {
-                            if (c->size & XH_VBLK) {
+                            if (c_size & XH_VBLK) {
                                 size_t new_commit = (XVBLK_OFF + need + XFENCE + 0xFFFu) & ~(size_t)0xFFFu;
                                 if (n < old_sz && new_commit < XVBLK_OFF + csz + XFENCE)
                                     hdr_ok = mem_probe_fault((uint8_t *)c - XVBLK_OFF + new_commit - XFENCE, sizeof(xchunk), true, &fault_st, &fault_addr);
@@ -5875,11 +5926,11 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                         } else {
                             need_alloc = true;
                         }
-                    } else if (in_place) {
-                        err = ERROR_NOT_ENOUGH_MEMORY;
-                    } else {
-                        need_alloc = true;
                     }
+                } else {
+                    old_sz = malloc_usable_size(old);
+                    if (in_place) err = ERROR_NOT_ENOUGH_MEMORY;
+                    else need_alloc = true;
                 }
             }
 

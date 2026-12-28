@@ -58,6 +58,7 @@
 #include "util/filetime.h"
 #include "util/clock_sync.h"
 #include "util/file_stamp.h"
+#include "util/open_eintr.h"
 #include "nt_due.h"
 #include "util/muldiv64.h"
 #include "util/random.h"
@@ -132,7 +133,7 @@ static bool clocksource_is_tsc(void)
 {
     /* (no stdio: the updater asks under update_lock, and a suspended thread may hold the heap's lock) */
     char buf[32] = "";
-    int fd = open("/sys/devices/system/clocksource/clocksource0/current_clocksource", O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr("/sys/devices/system/clocksource/clocksource0/current_clocksource", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     if (tt_read_some_fd(fd, buf, sizeof buf - 1) < 0) buf[0] = 0;
     close(fd);

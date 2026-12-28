@@ -26,6 +26,7 @@
 #include "util/code_ptr.h"
 #include "util/plain_lock.h"
 #include "util/handle_rights.h"
+#include "util/io_threads.h"
 #include "util/named_object.h"
 #include <stddef.h>
 #include <sys/stat.h>
@@ -7555,7 +7556,7 @@ static void fls_wait_runs(DWORD slot)
     auto runs = [&] { for (const fls_run &r : fls_runs) if (r.slot == slot && r.thread != me) return true; return false; };
     while (runs() && !tt_process_is_terminating()) {
         fls_waits++;
-        pthread_cond_wait(&fls_cond, &tls_lock);
+        tt_cond_wait_look(&fls_cond, &tls_lock);
         fls_waits--;
     }
 }

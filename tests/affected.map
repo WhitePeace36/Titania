@@ -19435,3 +19435,21 @@ src/mfwriter.cpp                      ^test_h24_recent_1440\b
 src/kernel32_nls_cal_ext.cpp          ^test_h24_recent_1440\b
 src/gdiplus.cpp                       ^test_h24_recent_1440\b
 tests/test_h24_recent_1440.c          ^test_h24_recent_1440\b
+# test_h24_core_1440: Bug Hunt 24 Core NT & OS Layer (H24-CORE-01..10)
+src/process_suspend.cpp               ^test_h24_core_1440\b
+src/sync.cpp                          ^test_h24_core_1440\b
+src/kernel32_heap.cpp                 ^test_h24_core_1440\b
+src/ntdll.cpp                         ^test_h24_core_1440\b
+src/spawn.cpp                         ^test_h24_core_1440\b
+src/iocp.cpp                          ^test_h24_core_1440\b
+src/comm.cpp                          ^test_h24_core_1440\b
+src/console_tty.cpp                   ^test_h24_core_1440\b
+src/kuser.cpp                         ^test_h24_core_1440\b
+src/file_lock.cpp                     ^test_h24_core_1440\b
+src/file.cpp                          ^test_h24_core_1440\b
+src/kernelbase_state_ext.cpp          ^test_h24_core_1440\b
+src/kernel32_ext.cpp                  ^test_h24_core_1440\b
+src/kernel32_nls_cal_ext.cpp          ^test_h24_core_1440\b
+src/ntdll_ldr.cpp                     ^test_h24_core_1440\b
+src/wnf.cpp                           ^test_h24_core_1440\b
+tests/test_h24_core_1440.c            ^test_h24_core_1440\b

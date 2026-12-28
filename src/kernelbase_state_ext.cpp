@@ -16,6 +16,7 @@
 #include "fingerprint.h"
 #include "util/code_ptr.h"
 #include "util/guest_probe.h"
+#include "util/io_threads.h"
 #include "util/sd_probe.h"
 #include "util/sid.h"
 #include "util/str_conv.h"
@@ -33,6 +34,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/syscall.h>
 #include <string.h>
 #include <string>
 #include <time.h>
@@ -42,6 +44,7 @@
 #include <vector>
 
 extern bool tt_heap_free_checked(void *p);
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace {
 
@@ -264,6 +267,7 @@ struct StateContainerNode {
 
 struct StateLockRecord {
     uint64_t owner_serial = 0;
+    pid_t owner_tid = 0;
     uint32_t recursion = 0;
 };
 
@@ -1884,6 +1888,7 @@ static WINAPI BOOL tt_AcquireStateLock(HANDLE lock, DWORD timeout_ms)
 {
     uint64_t me = tt_issuer();
     if (me == 0) me = 1;
+    pid_t my_tid = tt_thread_has_teb() ? tt_current()->tid : (pid_t)syscall(SYS_gettid);
     tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
     if (!slot || !slot->repo) {
@@ -1896,23 +1901,36 @@ static WINAPI BOOL tt_AcquireStateLock(HANDLE lock, DWORD timeout_ms)
         auto *cur = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
         if (!cur) return true; /* handle closed concurrently */
         auto it = repo->active_locks.find(key);
-        return it == repo->active_locks.end() || it->second.recursion == 0 || it->second.owner_serial == me;
+        if (it == repo->active_locks.end() || it->second.recursion == 0 || it->second.owner_serial == me)
+            return true;
+        if (it->second.owner_tid > 0 && tt_thread_tid_stopped(it->second.owner_tid, false)) {
+            repo->active_locks.erase(it);
+            return true;
+        }
+        return false;
     };
     if (!can_acquire()) {
         if (timeout_ms == 0) {
             tt_set_last_error(ERR_TIMEOUT_KB3);
             return FALSE;
         } else if (timeout_ms == 0xFFFFFFFFu) {
-            while (!can_acquire()) pthread_cond_wait(state_lock_cv(), &g_state_mu);
+            while (!can_acquire()) {
+                if (tt_process_only_exiter()) {
+                    tt_set_last_error(ERR_TIMEOUT_KB3);
+                    return FALSE;
+                }
+                tt_cond_wait_look(state_lock_cv(), &g_state_mu);
+            }
         } else {
             struct timespec ts;
             clock_gettime(CLOCK_MONOTONIC, &ts);
-            ts.tv_sec += (time_t)(timeout_ms / 1000u);
-            ts.tv_nsec += (long)((timeout_ms % 1000u) * 1000000u);
-            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + (int64_t)timeout_ms * 1000000LL;
             while (!can_acquire()) {
-                int rc = pthread_cond_clockwait(state_lock_cv(), &g_state_mu, CLOCK_MONOTONIC, &ts);
-                if (rc == ETIMEDOUT) {
+                if (tt_process_only_exiter()) {
+                    tt_set_last_error(ERR_TIMEOUT_KB3);
+                    return FALSE;
+                }
+                if (!tt_cond_wait_look(state_lock_cv(), &g_state_mu, deadline_ns)) {
                     if (!can_acquire()) {
                         tt_set_last_error(ERR_TIMEOUT_KB3);
                         return FALSE;
@@ -1929,7 +1947,9 @@ static WINAPI BOOL tt_AcquireStateLock(HANDLE lock, DWORD timeout_ms)
     }
     auto &rec = repo->active_locks[key];
     rec.owner_serial = me;
+    rec.owner_tid = my_tid;
     rec.recursion++;
+    if (slot->hold_owner != me) slot->handle_holds = 0;
     slot->handle_holds++;
     slot->hold_owner = me;
     return TRUE;
@@ -2982,6 +3002,7 @@ struct GpNotifyEntry {
 static pthread_mutex_t g_gp_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_gp_cs_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t g_gp_owner[2] = { 0, 0 }; /* [0] = user, [1] = machine */
+static pid_t g_gp_owner_tid[2] = { 0, 0 };
 static uint32_t g_gp_depth[2] = { 0, 0 };
 static std::vector<GpCritSecSlot> g_gp_critsecs;
 static std::vector<uint32_t> g_gp_critsecs_free;
@@ -3043,10 +3064,22 @@ static WINAPI HANDLE tt_EnterCriticalPolicySectionInternal(BOOL machine)
 {
     uint64_t me = tt_issuer();
     if (me == 0) me = 1;
+    pid_t my_tid = tt_thread_has_teb() ? tt_current()->tid : (pid_t)syscall(SYS_gettid);
     int idx = machine ? 1 : 0;
     tt::ScopedLock lk(g_gp_mu);
-    while (!(g_gp_depth[idx] == 0 || g_gp_owner[idx] == me))
-        pthread_cond_wait(&g_gp_cs_cv, &g_gp_mu);
+    while (!(g_gp_depth[idx] == 0 || g_gp_owner[idx] == me)) {
+        if (g_gp_owner_tid[idx] > 0 && tt_thread_tid_stopped(g_gp_owner_tid[idx], false)) {
+            g_gp_depth[idx] = 0;
+            g_gp_owner[idx] = 0;
+            g_gp_owner_tid[idx] = 0;
+            break;
+        }
+        if (tt_process_only_exiter()) {
+            tt_set_last_error(ERR_TIMEOUT_KB3);
+            return nullptr;
+        }
+        tt_cond_wait_look(&g_gp_cs_cv, &g_gp_mu);
+    }
     uint32_t slot = 0;
     uint16_t gen = 0;
     if (!alloc_slot_locked(g_gp_critsecs, g_gp_critsecs_free, slot, gen)) {
@@ -3054,6 +3087,7 @@ static WINAPI HANDLE tt_EnterCriticalPolicySectionInternal(BOOL machine)
         return nullptr;
     }
     g_gp_owner[idx] = me;
+    g_gp_owner_tid[idx] = my_tid;
     g_gp_depth[idx]++;
     g_gp_critsecs[slot].machine = (machine != FALSE);
     g_gp_critsecs[slot].owner_serial = me;
@@ -3080,6 +3114,7 @@ static WINAPI BOOL tt_LeaveCriticalPolicySectionInternal(HANDLE section)
         g_gp_depth[idx]--;
         if (g_gp_depth[idx] == 0) {
             g_gp_owner[idx] = 0;
+            g_gp_owner_tid[idx] = 0;
             notify = true;
         }
         free_slot_locked(g_gp_critsecs, g_gp_critsecs_free, slot);

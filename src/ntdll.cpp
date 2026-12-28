@@ -33,6 +33,7 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include "util/str_conv.h"
 #include "util/win_path.h"
 #include "util/endian.h"
+#include "util/open_eintr.h"
 #include "util/ascii.h"
 #include "module_lookup.h"
 #include "proclist.h"
@@ -4099,7 +4100,7 @@ static bool read_proc_stat_times(DWORD pid, uint64_t *utime, uint64_t *stime, ui
 {
     char path[48], buf[1024];
     snprintf(path, sizeof path, "/proc/%u/stat", (unsigned)pid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     ssize_t n;
     do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
@@ -7179,7 +7180,7 @@ extern bool tt_token_pseudo_ref(HANDLE h, void **tok_out, DWORD *err);   /* secu
 extern void tt_token_release(void *t);                                    /* security_access.cpp */
 static WINAPI NTSTATUS_ tt_NtCompareObjects(HANDLE h1, HANDLE h2)
 {
-    enum obj_id_kind { OID_OBJ, OID_PROC, OID_THR_LOCAL, OID_THR_REMOTE, OID_TOK };
+    enum obj_id_kind { OID_OBJ, OID_SHOBJ, OID_PROC, OID_THR_LOCAL, OID_THR_REMOTE, OID_TOK };
     struct resolved_obj {
         obj_id_kind kind = OID_OBJ;
         uint64_t id = 0;
@@ -7225,6 +7226,9 @@ static WINAPI NTSTATUS_ tt_NtCompareObjects(HANDLE h1, HANDLE h2)
         } else if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'K') {
             out.kind = OID_TOK;
             out.id = (uint64_t)(uintptr_t)o->u.custom.data;
+        } else if (tt_shobj *sh = __atomic_load_n(&o->sh, __ATOMIC_ACQUIRE)) {
+            out.kind = OID_SHOBJ;
+            out.id = sh->id;
         } else {
             out.kind = OID_OBJ;
             out.id = (uint64_t)(uintptr_t)o;
@@ -7234,6 +7238,7 @@ static WINAPI NTSTATUS_ tt_NtCompareObjects(HANDLE h1, HANDLE h2)
     resolved_obj r1, r2;
     if (NTSTATUS_ st = resolve(h1, r1)) return st;
     if (NTSTATUS_ st = resolve(h2, r2)) return st;
+    if (r1.ref && r2.ref && r1.ref.get() == r2.ref.get()) return ST_SUCCESS;
     return (r1.kind == r2.kind && r1.id == r2.id) ? ST_SUCCESS : ST_NOT_SAME_OBJECT;
 }
 static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtWaitForMultipleObjects(ULONG n, const HANDLE *hs, int type, BOOLEAN alertable, const LONGLONG *t)

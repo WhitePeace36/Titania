@@ -25,6 +25,7 @@
 #include "util/io_closed.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#include "util/open_eintr.h"
 #include "util/poll_eintr.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -668,7 +669,7 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     if (!n) return NULL;
     std::string dev = com_device(n);
     bool rd = access & (0x80000000u | 0x10000000u | 1), wr = access & (0x40000000u | 0x10000000u | 2 | 4);
-    int fd = open(dev.c_str(), (rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    int fd = tt_open_eintr(dev.c_str(), (rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         int e = errno;
         TT_TRACE("comm: open COM%d (%s): %s\n", n, dev.c_str(), strerror(e));

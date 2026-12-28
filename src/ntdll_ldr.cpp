@@ -1393,7 +1393,6 @@ static WINAPI NTSTATUS tt_LdrCreateOutOfProcessImage(ULONG flags, HANDLE process
     if (!parse_pe_buffer(base, img_size, &pe, true)) return ST_INVALID_IMAGE_FORMAT;
     size_t hdr_sz = pe.size_of_headers ? (size_t)pe.size_of_headers : (pe.sections_off + (size_t)pe.num_sections * 40);
     if (hdr_sz > img_size) hdr_sz = img_size;
-    if (hdr_sz > 1024u * 1024u) hdr_sz = 1024u * 1024u;
     if (!hdr_sz || !tt_probe_read_range(base, hdr_sz, &pst)) return ST_INVALID_IMAGE_FORMAT;
     uint8_t *copy = (uint8_t *)tt_heap_alloc(hdr_sz, false);
     if (!copy) return ST_NO_MEMORY;

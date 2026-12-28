@@ -37,6 +37,7 @@
 #include "util/clock_sync.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
+#include "util/open_eintr.h"
 #include "util/poll_eintr.h"
 #include "util/run_dir.h"
 #include "util/sd_tail.h"
@@ -233,7 +234,7 @@ static uint8_t probe_pid_wow64(pid_t pid)
     if (pid == getpid()) return TT_64 ? 1 : 2;
     char path[64]; snprintf(path, sizeof path, "/proc/%d/exe", (int)pid);
     unsigned char hdr[5] = {};
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     ssize_t n;
     do { n = read(fd, hdr, 5); } while (n < 0 && errno == EINTR);
@@ -284,7 +285,7 @@ bool read_pid_stat_times(pid_t pid, uint64_t *ut_100ns, uint64_t *kt_100ns, uint
     char path[64];
     if (tid) snprintf(path, sizeof path, "/proc/%d/task/%u/stat", (int)pid, (unsigned)tid);
     else snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     char buf[1024];
     ssize_t n = tt_read_some_fd(fd, buf, sizeof buf - 1);
@@ -332,7 +333,7 @@ struct job_usage {
     {
         char path[32], buf[1024];
         snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
-        const int fd = open(path, O_RDONLY | O_CLOEXEC);
+        const int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
         const ssize_t n = fd < 0 ? -1 : tt_read_some_fd(fd, buf, sizeof buf - 1);
         if (fd >= 0) close(fd);
         unsigned long long f[4], ut, kt, cut, ckt;
@@ -353,7 +354,7 @@ struct job_usage {
     {
         char path[32];
         snprintf(path, sizeof path, "/proc/%d/%s", (int)pid, file);
-        const int fd = open(path, O_RDONLY | O_CLOEXEC);
+        const int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
         tt_proc_numbers(fd, names, n, out);
         if (fd >= 0) close(fd);
         for (int i = 0; i < n; i++) if (out[i] < 0) out[i] = 0;
@@ -4662,7 +4663,7 @@ void job_self_line_locked(job *j)
     if (std::any_of(j->lines.begin(), j->lines.end(), [](const job::line &l) { return !l.o; })) return;
     char path[40];
     snprintf(path, sizeof path, "/proc/self/fd/%d", j->life);
-    const int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    const int fd = tt_open_eintr(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd >= 0 && !fcntl(fd, F_SETOWN, getpid()) && !fcntl(fd, F_SETSIG, SIGKILL) &&
         !fcntl(fd, F_SETFL, O_NONBLOCK | O_ASYNC)) {
         j->lines.push_back({ nullptr, fd });
@@ -4721,7 +4722,7 @@ void job_destroy(void *p)
     if (j->hold_fd >= 0 && flock(j->hold_fd, LOCK_EX | LOCK_NB) != 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) last_holder = false;
     char path[40];
     snprintf(path, sizeof path, "/proc/self/fd/%d", j->life);
-    const int look = j->life >= 0 ? open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
+    const int look = j->life >= 0 ? tt_open_eintr(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
     const bool self = j->has_self && !j->self_far && kills && look >= 0;   /* (in doubt nobody is ended) */
     if (look >= 0) {
         /* the pipe knows every holder (one has a duplicated handle, one opened the name): silent while we look, so that the
@@ -4789,7 +4790,7 @@ static void job_lifelines_locked(job *j, std::vector<job_send> &out, bool flags_
     snprintf(path, sizeof path, "/proc/self/fd/%d", j->life);
     for (tt_object *o : j->procs) {
         if (std::any_of(j->lines.begin(), j->lines.end(), [o](const job::line &l) { return l.o == o; })) continue;
-        const int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);   /* (not a copy: the signal and whom it is for are the open file's) */
+        const int fd = tt_open_eintr(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);   /* (not a copy: the signal and whom it is for are the open file's) */
         int copy = -1;
         /* the kernel keeps the process, not its number; it was the member if that still runs afterwards */
         if (fd >= 0 && !fcntl(fd, F_SETOWN, o->u.process.pid) && running(o) && !fcntl(fd, F_SETSIG, SIGKILL) &&
@@ -7147,7 +7148,7 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
     fail_state = PsCreateFailOnFileOpen;
     fail_dll_chars = 0;
 
-    int fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int fd = tt_open_eintr(unix_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         const int e = errno;
         if (e == ENOENT) {
