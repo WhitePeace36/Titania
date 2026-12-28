@@ -31,6 +31,7 @@ extern void tt_com_mark_security_initialized(void);   /* src/misc.cpp */
 #include "util/com_identity.h"
 #include "util/disp_result.h"
 #include "util/plain_lock.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <deque>
 #include <memory>
@@ -648,8 +649,24 @@ struct StubMgr {
     std::vector<GUID> ps_created_iids; /* IIDs for which custom IPSFactoryBuffer::CreateStub was already called */
     std::vector<Entry *> entries[2];  /* its entries in `table`: MSHLFLAGS_NORMAL ones (one per interface), all others */
     std::vector<InprocProxyManager *> proxies;
+    StubMgr *next_retired = nullptr;
+    static inline StubMgr *retired_head = nullptr;
     void addref_cpp() { __atomic_add_fetch(&cpp_refs, 1, __ATOMIC_ACQ_REL); }
     void release_cpp() { if (!__atomic_sub_fetch(&cpp_refs, 1, __ATOMIC_ACQ_REL)) delete this; }
+    void release_cpp_deferred()
+    {
+        if (!__atomic_sub_fetch(&cpp_refs, 1, __ATOMIC_ACQ_REL)) {
+            StubMgr *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+            do { next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_head, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }
+    }
+    static void drain_retired()
+    {
+        if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_RELAXED), 1)) return;
+        StubMgr *list = __atomic_exchange_n(&retired_head, (StubMgr *)nullptr, __ATOMIC_ACQ_REL);
+        while (list) { StubMgr *n = list->next_retired; delete list; list = n; }
+    }
 };
 struct Entry {
     uint64_t cookie;
@@ -950,25 +967,41 @@ static void stub_release_weak(StubMgr *sm)
     sm->release_cpp();
 }
 
-struct StubPinUndo { StubMgr *sm; pid_t tid; };
+struct StubPinUndo { StubMgr *sm; pid_t tid; StubPinUndo *next_retired = nullptr; };
+static StubPinUndo *retired_stub_pins = nullptr;
+static void marshal_drain_retired()
+{
+    StubMgr::drain_retired();
+    if (__builtin_expect(!__atomic_load_n(&retired_stub_pins, __ATOMIC_RELAXED), 1)) return;
+    StubPinUndo *list = __atomic_exchange_n(&retired_stub_pins, (StubPinUndo *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { StubPinUndo *n = list->next_retired; delete list; list = n; }
+}
 static void stub_unpin_undo_cb(void *p)
 {
     if (!p) return;
     StubPinUndo *u = static_cast<StubPinUndo *>(p);
     StubMgr *sm = u->sm;
     pid_t tid = u->tid;
-    delete u;
+    if (tt_unwind_ending) {
+        StubPinUndo *h = __atomic_load_n(&retired_stub_pins, __ATOMIC_RELAXED);
+        do { u->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_stub_pins, &h, u, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    } else {
+        delete u;
+    }
     {
         tt::PlainLock l(table_lock);
         sm->pinners.leave(tid);
         if (table_cv_waiters > 0) pthread_cond_broadcast(&table_cv);
     }
-    sm->release_cpp();
+    if (tt_unwind_ending) sm->release_cpp_deferred();
+    else sm->release_cpp();
 }
 
 /* Pin `sm` under table_lock long enough to take an owned COM ref on `sm->identity` (caller must release). */
 static tt::IUnknown *stub_acquire_identity(StubMgr *sm)
 {
+    marshal_drain_retired();
     if (!sm) return nullptr;
     StubPinUndo *pu = new (std::nothrow) StubPinUndo{ sm, tt_current()->tid };
     if (!pu) return nullptr;
@@ -1002,6 +1035,7 @@ static tt::IUnknown *stub_acquire_identity(StubMgr *sm)
 /* Query an interface on a live stub, cache it on the stub until disconnect, and return an OWNED (AddRef'd) pointer. */
 static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **out_owned)
 {
+    marshal_drain_retired();
     *out_owned = nullptr;
     if (!sm) return RPC_E_DISCONNECTED_M;
     StubPinUndo *pu = new (std::nothrow) StubPinUndo{ sm, tt_current()->tid };
@@ -1569,7 +1603,13 @@ public:
         bool was_disconnected = false;
         StubPinUndo *pu = weak ? new (std::nothrow) StubPinUndo{ nullptr, tt_current()->tid } : nullptr;
         if (weak && !pu) return E_OUTOFMEMORY;
-        tt::UnwindUndo sm_u(nullptr, [](void *p) { if (p) static_cast<StubMgr *>(p)->release_cpp(); }, true);
+        marshal_drain_retired();
+        tt::UnwindUndo sm_u(nullptr, [](void *p) {
+            if (!p) return;
+            auto *s = static_cast<StubMgr *>(p);
+            if (tt_unwind_ending) s->release_cpp_deferred();
+            else s->release_cpp();
+        }, true);
         tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
         {
             tt::ScopedLock l(table_lock);
@@ -2537,6 +2577,16 @@ pthread_mutex_t ftm_lock = PTHREAD_MUTEX_INITIALIZER;
 bool ftm_secret_ready = false;
 GUID ftm_secret = {};
 std::unordered_map<FtmKey, FtmEntry, FtmKeyHash> ftm_entries;
+bool ftm_entries_dirty = false;
+static void ftm_sweep_dirty_locked()
+{
+    if (!ftm_entries_dirty) return;
+    for (auto it = ftm_entries.begin(); it != ftm_entries.end(); ) {
+        if (it->second.count == 0 && it->second.in_use == 0) it = ftm_entries.erase(it);
+        else ++it;
+    }
+    ftm_entries_dirty = false;
+}
 
 GUID ftm_get_secret_locked()
 {
@@ -2565,7 +2615,14 @@ HRESULT ftm_get_marshal_size_max(const GUID &iid, void *pv, DWORD ctx, void *pvc
     StdMarshal std(nullptr);
     return std.GetMarshalSizeMax(iid, pv, ctx, pvctx, flags, size);
 }
-struct FtmPinUndo { tt::IUnknown *itf; DWORD flags; size_t rels; };
+struct FtmPinUndo { tt::IUnknown *itf; DWORD flags; size_t rels; FtmPinUndo *next_retired = nullptr; };
+static FtmPinUndo *retired_ftm_pins = nullptr;
+static void ftm_drain_retired_pins()
+{
+    if (__builtin_expect(!__atomic_load_n(&retired_ftm_pins, __ATOMIC_RELAXED), 1)) return;
+    FtmPinUndo *list = __atomic_exchange_n(&retired_ftm_pins, (FtmPinUndo *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { FtmPinUndo *n = list->next_retired; delete list; list = n; }
+}
 static void ftm_unpin_host_cb(void *p)
 {
     if (!p) return;
@@ -2579,12 +2636,20 @@ static void ftm_unpin_host_cb(void *p)
             if (e.in_use > 0 && --e.in_use == 0) {
                 rels = e.pending_releases;
                 e.pending_releases = 0;
-                if (e.count == 0) ftm_entries.erase(it);
+                if (e.count == 0) {
+                    if (tt_unwind_ending) ftm_entries_dirty = true;
+                    else ftm_entries.erase(it);
+                }
             }
         }
     }
-    if (tt_unwind_ending) delete u;
-    else u->rels = rels;
+    if (tt_unwind_ending) {
+        FtmPinUndo *h = __atomic_load_n(&retired_ftm_pins, __ATOMIC_RELAXED);
+        do { u->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_ftm_pins, &h, u, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    } else {
+        u->rels = rels;
+    }
 }
 static void ftm_unpin_guest_cb(void *p)
 {
@@ -2627,6 +2692,7 @@ HRESULT ftm_marshal_interface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx
     if (hr < 0) { itf_undo.end(); safe_release(itf); return hr; }
     {
         tt::ScopedLock l(ftm_lock);
+        ftm_sweep_dirty_locked();
         auto &e = ftm_entries[{ itf, flags }];
         e.count++;
     }
@@ -2648,6 +2714,7 @@ HRESULT ftm_unmarshal_interface(IStream_ *st, const GUID &iid, void **out)
     if (!d.object || (sizeof(void *) == 4 && (d.object >> 32) != 0)) return CO_E_OBJNOTCONNECTED;
     tt::IUnknown *itf = (tt::IUnknown *)(uintptr_t)d.object;
     bool normal = !(d.flags & (MSHLFLAGS_TABLESTRONG | MSHLFLAGS_TABLEWEAK));
+    ftm_drain_retired_pins();
     FtmPinUndo *pu = !normal ? new (std::nothrow) FtmPinUndo{ itf, d.flags, 0 } : nullptr;
     if (!normal && !pu) return E_OUTOFMEMORY;
     tt::UnwindUndo itf_undo(nullptr, [](void *p) { if (p) safe_release(static_cast<tt::IUnknown *>(p)); });
@@ -2656,6 +2723,7 @@ HRESULT ftm_unmarshal_interface(IStream_ *st, const GUID &iid, void **out)
     bool found = false;
     {
         tt::ScopedLock l(ftm_lock);
+        ftm_sweep_dirty_locked();
         if (!ftm_secret_ready || !(d.secret == ftm_secret)) { delete pu; return CO_E_OBJNOTCONNECTED; }
         auto it = ftm_entries.find({ itf, d.flags });
         if (it != ftm_entries.end() && it->second.count > 0) {

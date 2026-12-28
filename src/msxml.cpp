@@ -9725,7 +9725,33 @@ struct XslProcessor final : IXSLProcessor {
     /* dedicated leaf mutex for guest-facing input/output COM pointers (never nested with msx_lock) */
     pthread_mutex_t io_lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t io_cv = PTHREAD_COND_INITIALIZER;
-    struct IoPinRec { XslProcessor *proc; IUnknown *obj; pthread_t tid; };
+    struct IoPinRec { XslProcessor *proc; IUnknown *obj; pthread_t tid; IoPinRec *next_retired = nullptr; };
+    struct ExtPinsGuard { XslProcessor *proc; std::vector<IoPinRec *> recs; ExtPinsGuard *next_retired = nullptr; };
+    static inline IoPinRec *retired_io_pins = nullptr;
+    static inline ExtPinsGuard *retired_ext_guards = nullptr;
+    static void retire_io_pin(IoPinRec *rec)
+    {
+        IoPinRec *h = __atomic_load_n(&retired_io_pins, __ATOMIC_RELAXED);
+        do { rec->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_io_pins, &h, rec, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    }
+    static void retire_ext_guard(ExtPinsGuard *g)
+    {
+        ExtPinsGuard *h = __atomic_load_n(&retired_ext_guards, __ATOMIC_RELAXED);
+        do { g->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_ext_guards, &h, g, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    }
+    static void drain_retired_io_pins()
+    {
+        if (__builtin_expect(__atomic_load_n(&retired_io_pins, __ATOMIC_RELAXED) != nullptr, 0)) {
+            IoPinRec *list = __atomic_exchange_n(&retired_io_pins, (IoPinRec *)nullptr, __ATOMIC_ACQ_REL);
+            while (list) { IoPinRec *n = list->next_retired; delete list; list = n; }
+        }
+        if (__builtin_expect(__atomic_load_n(&retired_ext_guards, __ATOMIC_RELAXED) != nullptr, 0)) {
+            ExtPinsGuard *list = __atomic_exchange_n(&retired_ext_guards, (ExtPinsGuard *)nullptr, __ATOMIC_ACQ_REL);
+            while (list) { ExtPinsGuard *n = list->next_retired; delete list; list = n; }
+        }
+    }
     std::vector<IoPinRec *> io_pinners;
     IXMLDOMNode *input = NULL;
     IUnknown *output = NULL;          /* stream, IResponse, or DOM document given to put_output */
@@ -9755,10 +9781,12 @@ struct XslProcessor final : IXSLProcessor {
         tt_mutex_lock_plain(&rec->proc->io_lock);
         rec->proc->unpin_io_rec_locked(rec);
         tt_mutex_unlock_plain(&rec->proc->io_lock);
-        delete rec;
+        if (tt_unwind_ending) retire_io_pin(rec);
+        else delete rec;
     }
     HRESULT pin_and_addref_io(bool want_output, IUnknown **out_obj, bool *out_is_resp = nullptr)
     {
+        drain_retired_io_pins();
         *out_obj = NULL;
         SelfPin spin(this);
         IoPinRec *rec = nullptr;
@@ -10065,20 +10093,22 @@ struct XslProcessor final : IXSLProcessor {
         bool done_direct = false;
         std::vector<XslExtObj> ext_snap;
         {
-            struct ExtPinsGuard {
-                XslProcessor *proc;
-                std::vector<IoPinRec *> recs;
-            };
+            drain_retired_io_pins();
             auto *epg = new (std::nothrow) ExtPinsGuard{ this, {} };
             if (!epg) return E_OUTOFMEMORY;
             tt::UnwindUndo ep_undo(epg, [](void *p) {
                 auto *g = static_cast<ExtPinsGuard *>(p);
                 if (!g->recs.empty()) {
                     tt_mutex_lock_plain(&g->proc->io_lock);
-                    for (IoPinRec *rec : g->recs) { g->proc->unpin_io_rec_locked(rec); delete rec; }
+                    for (IoPinRec *rec : g->recs) {
+                        g->proc->unpin_io_rec_locked(rec);
+                        if (tt_unwind_ending) retire_io_pin(rec);
+                        else delete rec;
+                    }
                     tt_mutex_unlock_plain(&g->proc->io_lock);
                 }
-                delete g;
+                if (tt_unwind_ending) retire_ext_guard(g);
+                else delete g;
             }, true);
             pthread_t self = pthread_self();
             std::vector<std::pair<std::string, IDispatch *>> raw_exts;

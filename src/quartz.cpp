@@ -729,13 +729,31 @@ public:
         Graph *g = nullptr;
         bool cleaned = false;
         int refs = 2;   /* 1 held by Graph::async_gate_, 1 held by async_run_main */
+        AsyncGate *next_retired = nullptr;
+        static inline AsyncGate *retired_head = nullptr;
         explicit AsyncGate(Graph *graph) : g(graph) {}
+        void destroy_self()
+        {
+            pthread_mutex_destroy(&mu);
+            delete this;
+        }
         void drop()
         {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) destroy_self();
+        }
+        void drop_deferred()
+        {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                pthread_mutex_destroy(&mu);
-                delete this;
+                AsyncGate *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+                do { next_retired = h; }
+                while (!__atomic_compare_exchange_n(&retired_head, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
             }
+        }
+        static void drain_retired()
+        {
+            if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_RELAXED), 1)) return;
+            AsyncGate *list = __atomic_exchange_n(&retired_head, (AsyncGate *)nullptr, __ATOMIC_ACQ_REL);
+            while (list) { AsyncGate *n = list->next_retired; list->destroy_self(); list = n; }
         }
     };
     AsyncGate *async_gate_ = nullptr;     /* protected by lock_; lock order: lock_ -> gate->mu -> async_lock_ */
@@ -796,10 +814,15 @@ public:
      * before that Run is back, which waits for the handler: the worker takes the reference over. */
     void drain_abandoned_boxes()
     {
+        AsyncGate::drain_retired();
         std::vector<FilterBox *> drop;
         {
             tt::ScopedLock al(async_lock_);
             drop.swap(abandoned_boxes_);
+            if (async_dead_ && !worker_boxes_.empty()) {
+                drop.insert(drop.end(), worker_boxes_.begin(), worker_boxes_.end());
+                worker_boxes_.clear();
+            }
         }
         for (auto *b : drop) b->unpin();
     }
@@ -2578,8 +2601,10 @@ public:
         run_pending_ = false;
         async_dead_ = true;
         if (ref) __atomic_store_n(&worker_ref_abandoned_, true, __ATOMIC_RELEASE);
-        abandoned_boxes_.insert(abandoned_boxes_.end(), worker_boxes_.begin(), worker_boxes_.end());
-        worker_boxes_.clear();
+        if (!plain || !tt_unwind_ending) {
+            abandoned_boxes_.insert(abandoned_boxes_.end(), worker_boxes_.begin(), worker_boxes_.end());
+            worker_boxes_.clear();
+        }
         if (async_tid_set_) {
             for (size_t i = changers_.size(); i--;)
                 if (pthread_equal(changers_[i].thread, async_tid_))
@@ -2601,7 +2626,8 @@ public:
         }
         gate->g = nullptr;
         tt_mutex_unlock_plain(&gate->mu);
-        gate->drop();
+        if (tt_unwind_ending) gate->drop_deferred();
+        else gate->drop();
     }
     static void async_run_main(void *p)
     {
@@ -2722,7 +2748,14 @@ public:
                 }
             }
             if (!async_thread_) {
-                { tt::ScopedLock al(async_lock_); async_dead_ = false; }
+                {
+                    tt::ScopedLock al(async_lock_);
+                    if (!worker_boxes_.empty()) {
+                        abandoned_boxes_.insert(abandoned_boxes_.end(), worker_boxes_.begin(), worker_boxes_.end());
+                        worker_boxes_.clear();
+                    }
+                    async_dead_ = false;
+                }
                 AsyncGate *gate = new (std::nothrow) AsyncGate(this);
                 if (gate) {
                     async_thread_ = thread_start(async_run_main, gate);

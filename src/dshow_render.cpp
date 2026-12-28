@@ -530,7 +530,7 @@ static void ui_starting_undo(void *p)
 static void quartz_ui_thread_proc(void *arg)
 {
     auto *init = (QuartzUiInit *)arg;
-    tt::UnwindUndo init_undo(init, [](void *p) { delete (QuartzUiInit *)p; }, /*at_end=*/true);
+    tt::UnwindUndo init_undo(init, [](void *p) { delete (QuartzUiInit *)p; }, /*at_end=*/false);
     pthread_once(&class_once, register_class);
     HWND h = w32.CreateWindowExW(0, DSW("VideoRenderer"), DSW(""), 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
     __atomic_store_n(&g_quartz_ui_tid, w32.GetCurrentThreadId(), __ATOMIC_RELEASE);
@@ -738,14 +738,32 @@ struct VrwState {
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     VideoRenderer *r = nullptr;
     uint32_t active = 0;
+    VrwState *next_retired = nullptr;
     void addref() { refs.fetch_add(1, std::memory_order_acq_rel); }
+    void destroy_self()
+    {
+        pthread_cond_destroy(&cv);
+        pthread_mutex_destroy(&mu);
+        delete this;
+    }
     void release()
     {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) destroy_self();
+    }
+    static inline VrwState *retired_head = nullptr;
+    void release_deferred()
+    {
         if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            pthread_cond_destroy(&cv);
-            pthread_mutex_destroy(&mu);
-            delete this;
+            VrwState *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+            do { next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_head, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
         }
+    }
+    static void drain_retired()
+    {
+        if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_RELAXED), 1)) return;
+        VrwState *list = __atomic_exchange_n(&retired_head, (VrwState *)nullptr, __ATOMIC_ACQ_REL);
+        while (list) { VrwState *n = list->next_retired; list->destroy_self(); list = n; }
     }
 };
 struct VrwPin {
@@ -762,11 +780,13 @@ struct VrwPin {
             if (s->active) --s->active;
             pthread_cond_broadcast(&s->cv);
         }
-        s->release();
+        if (tt_unwind_ending) s->release_deferred();
+        else s->release();
     }
     __attribute__((always_inline)) explicit VrwPin(VrwState *s)
         : st(s), undo_(nullptr, undo_fn, true)
     {
+        VrwState::drain_retired();
         if (!st) return;
         tt::ScopedLock l(st->mu);
         if (st->r && tt_pin_add(st)) {
@@ -826,10 +846,26 @@ struct Notify9State {
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
     VideoRenderer *r = nullptr;
     uint32_t active = 0;
+    Notify9State *next_retired = nullptr;
     void addref() { refs.fetch_add(1, std::memory_order_relaxed); }
     void release()
     {
         if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+    }
+    static inline Notify9State *retired_head = nullptr;
+    void release_deferred()
+    {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            Notify9State *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+            do { next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_head, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }
+    }
+    static void drain_retired()
+    {
+        if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_RELAXED), 1)) return;
+        Notify9State *list = __atomic_exchange_n(&retired_head, (Notify9State *)nullptr, __ATOMIC_ACQ_REL);
+        while (list) { Notify9State *n = list->next_retired; delete list; list = n; }
     }
     ~Notify9State()
     {
@@ -851,11 +887,13 @@ struct Notify9Pin {
             if (s->active) --s->active;
             pthread_cond_broadcast(&s->cv);
         }
-        s->release();
+        if (tt_unwind_ending) s->release_deferred();
+        else s->release();
     }
     __attribute__((always_inline)) explicit Notify9Pin(const DsrRefPtr<Notify9State> &s)
         : st(s.p), undo_(nullptr, undo_fn, true)
     {
+        Notify9State::drain_retired();
         if (!st) return;
         tt::ScopedLock l(st->mu);
         if (st->r && tt_pin_add(st)) {
@@ -1122,8 +1160,17 @@ public:
         LONG refs = 1;
         size_t n = 0;
         uint8_t *p = nullptr;
+        FrameBuf *next_retired = nullptr;
+        static inline FrameBuf *retired_head = nullptr;
+        static void drain_retired()
+        {
+            if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_RELAXED), 1)) return;
+            FrameBuf *list = __atomic_exchange_n(&retired_head, (FrameBuf *)nullptr, __ATOMIC_ACQ_REL);
+            while (list) { FrameBuf *nxt = list->next_retired; free(list->p); delete list; list = nxt; }
+        }
         static FrameBuf *alloc(size_t sz)
         {
+            drain_retired();
             if (!sz) return nullptr;
             uint8_t *mem = (uint8_t *)malloc(sz);
             if (!mem) return nullptr;
@@ -1135,6 +1182,14 @@ public:
         }
         void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
         void unpin() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) { free(p); delete this; } }
+        void unpin_deferred()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                FrameBuf *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+                do { next_retired = h; }
+                while (!__atomic_compare_exchange_n(&retired_head, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            }
+        }
     };
     struct FrameRef {
         FrameBuf *b = nullptr;
@@ -1165,7 +1220,13 @@ public:
     struct UnwindFrameRef {
         FrameRef r;
         tt::UnwindUndo u;
-        static void drop_fn(void *p) { if (p) static_cast<FrameBuf *>(p)->unpin(); }
+        static void drop_fn(void *p)
+        {
+            if (!p) return;
+            auto *fb = static_cast<FrameBuf *>(p);
+            if (tt_unwind_ending) fb->unpin_deferred();
+            else fb->unpin();
+        }
         __attribute__((always_inline)) UnwindFrameRef() : u(nullptr, drop_fn, true) {}
         __attribute__((always_inline)) void set(FrameBuf *b) { r.reset(b); u.held(b); }
         __attribute__((always_inline)) ~UnwindFrameRef() { u.back(); u.end(); }

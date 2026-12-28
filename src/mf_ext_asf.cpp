@@ -24,6 +24,7 @@
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <time.h>
@@ -3337,7 +3338,7 @@ class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
         if (!p) return;
         auto *self = (AsfSink *)p;
         tt_mutex_lock_plain(&self->lock_);
-        self->out_.clear();
+        if (!tt_unwind_ending) self->out_.clear();
         self->writing_ = false;
         if (self->write_hr_ >= 0) self->write_hr_ = E_FAIL;
         pthread_cond_broadcast(&self->idle_);

@@ -7,6 +7,7 @@
 #include "util/k32_alloc.h"
 #include "util/plain_lock.h"
 #include "util/proc_numbers.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/wow64_mirror.h"
 #include <limits.h>
@@ -282,6 +283,22 @@ static constexpr uint32_t XH_DYING = 0x80000000u;
 struct xh_commit_pin { xheap *h; pthread_t tid; bool destroyed; xh_commit_pin *next; };
 static pthread_mutex_t xh_pin_lock = PTHREAD_MUTEX_INITIALIZER;
 static xh_commit_pin *xh_pins_head;
+static xh_commit_pin *xh_pins_retired;
+static void xh_drain_retired_pins()
+{
+    if (__builtin_expect(!__atomic_load_n(&xh_pins_retired, __ATOMIC_ACQUIRE), 1)) return;
+    xh_commit_pin *list = NULL;
+    {
+        tt::PlainLock lk(xh_pin_lock);
+        list = xh_pins_retired;
+        __atomic_store_n(&xh_pins_retired, (xh_commit_pin *)NULL, __ATOMIC_RELEASE);
+    }
+    while (list) {
+        xh_commit_pin *next = list->next;
+        free(list);
+        list = next;
+    }
+}
 static_assert(offsetof(xheap, lfh) / 64 == offsetof(xheap, gen) / 64 && offsetof(xheap, is_process) / 64 == offsetof(xheap, gen) / 64, "what every call reads of a private heap: one cache line");
 static const size_t XW = sizeof(size_t);
 static const size_t XALIGN = 2 * sizeof(void *);
@@ -815,8 +832,12 @@ static __attribute__((noinline, cold)) void xh_commit_undo(void *p)
         }
         h = pin->h;
         destroyed = pin->destroyed;
+        if (tt_unwind_ending) {
+            pin->next = xh_pins_retired;
+            __atomic_store_n(&xh_pins_retired, pin, __ATOMIC_RELEASE);
+        }
     }
-    free(pin);
+    if (!tt_unwind_ending) free(pin);
     if (!destroyed && h) xh_offlock_leave(h);
 }
 static const unsigned XTB_WAITS = 64;
@@ -1087,6 +1108,7 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
                 if (destroyed) tt_nosuspend_leave();
             }
             free(pin);
+            xh_drain_retired_pins();
             if (destroyed) {
                 held = XH_NONE;
                 return NULL;

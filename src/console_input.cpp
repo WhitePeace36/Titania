@@ -855,13 +855,9 @@ void read_undo(void *p)
     }
     r->owns_fd0 = false;
     if (--r->refs == 0) {
-        if (r->sio) {
-            /* Defer tt_sio_on unlink+delete off at_end=true (no ScopedLock(sio_on_lock) or TEB access here). */
-            r->next_retired = retired_reads;
-            __atomic_store_n(&retired_reads, r, __ATOMIC_RELEASE);
-        } else {
-            delete r;
-        }
+        /* Defer tt_sio_on unlink+delete and heap delete off at_end=true / TerminateThread. */
+        r->next_retired = retired_reads;
+        __atomic_store_n(&retired_reads, r, __ATOMIC_RELEASE);
     }
     if (!fd0_busy) {
         if (!readers.empty()) efd_signal(readers.front()->efd);

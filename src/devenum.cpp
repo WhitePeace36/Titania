@@ -40,6 +40,7 @@
 #include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/code_ptr.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
@@ -7958,10 +7959,27 @@ struct Notif {
     bool wide = true;         /* RegisterDeviceNotificationW (true) vs A (false) */
     DWORD unitmask = 0;       /* DBT_DEVTYP_VOLUME filter (0 = all drives) */
     uintptr_t handle_id = 0;  /* opaque monotonic HDEVNOTIFY ID (0 for CM_Register_Notification) */
+    Notif *next_retired = nullptr;
 };
 pthread_mutex_t notif_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t notif_cond = PTHREAD_COND_INITIALIZER;
 std::vector<Notif *> notifs;
+Notif *retired_notifs = nullptr;
+void drain_retired_notifs()
+{
+    if (__builtin_expect(!__atomic_load_n(&retired_notifs, __ATOMIC_ACQUIRE), 1)) return;
+    Notif *list = nullptr;
+    {
+        tt::ScopedLock l(notif_lock);
+        list = retired_notifs;
+        __atomic_store_n(&retired_notifs, (Notif *)nullptr, __ATOMIC_RELEASE);
+    }
+    while (list) {
+        Notif *next = list->next_retired;
+        delete list;
+        list = next;
+    }
+}
 constexpr uintptr_t DEVNOTIFY_ID_BASE = 0x444E0001u;
 uintptr_t next_devnotify_id = DEVNOTIFY_ID_BASE;   /* atomic; +4 per registration, eliminates raw-ptr ABA */
 DWORD watcher_tid;            /* atomic */
@@ -8306,6 +8324,7 @@ void rescan_mounts_file(const char *path, bool notify, bool synthetic)
 /* deliver one event to the registrations that want it; runs on the watcher (a Windows thread) */
 void deliver(const Node &n, bool arrival)
 {
+    drain_retired_notifs();
     const GUID *ic = iface_class(n);
     std::string path = ic ? iface_path(n) : "";
     auto *list = new (std::nothrow) std::vector<Notif *>();
@@ -8321,11 +8340,16 @@ void deliver(const Node &n, bool arrival)
                     auto it = std::find(notifs.begin(), notifs.end(), r);
                     if (it != notifs.end()) notifs.erase(it);
                     tt::kill_magic(r->magic);
-                    delete r;
+                    if (tt_unwind_ending) {
+                        r->next_retired = retired_notifs;
+                        __atomic_store_n(&retired_notifs, r, __ATOMIC_RELEASE);
+                    } else {
+                        delete r;
+                    }
                 }
             }
         }
-        delete v;
+        if (!tt_unwind_ending) delete v;
     };
     tt::UnwindUndo refs_unwind(nullptr, drop_refs, true);
     {
@@ -8514,7 +8538,7 @@ unsigned uevents(int &fd)   /* closes fd (-1) when it is of no more use */
 
 struct WatcherState { int in = -1, mount_fd = -1, nl_fd = -1; };
 void ensure_watcher();
-void watcher_cleanup_impl(WatcherState *ws, bool restart)
+void watcher_cleanup_impl(WatcherState *ws)
 {
     /* no more change events: back to sync_nodes' TTL, and rescan on the next call */
     __atomic_store_n(&watcher_active, 0, __ATOMIC_RELEASE);
@@ -8523,13 +8547,12 @@ void watcher_cleanup_impl(WatcherState *ws, bool restart)
         if (ws->nl_fd >= 0) close(ws->nl_fd);
         if (ws->mount_fd >= 0) close(ws->mount_fd);
         if (ws->in >= 0) close(ws->in);
-        delete ws;
+        if (!tt_unwind_ending) delete ws;
     }
     __atomic_store_n(&watcher_tid, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&watcher_started, false, __ATOMIC_RELEASE);
-    if (restart && !tt_process_is_terminating()) ensure_watcher();
 }
-void watcher_cleanup_unwind(void *p) { watcher_cleanup_impl(static_cast<WatcherState *>(p), true); }
+void watcher_cleanup_unwind(void *p) { watcher_cleanup_impl(static_cast<WatcherState *>(p)); }
 
 WINAPI DWORD watcher(void *)
 {
@@ -8540,6 +8563,9 @@ WINAPI DWORD watcher(void *)
         __atomic_store_n(&watcher_started, false, __ATOMIC_RELEASE);
         return 0;
     }
+    tt::UnwindUndo restart_unwind((void *)1, [](void *) {
+        if (!tt_process_is_terminating()) ensure_watcher();
+    }, false);
     tt::UnwindUndo watch_unwind(nullptr, watcher_cleanup_unwind, true);
     watch_unwind.held(ws);
     ws->in = watch_nodes();
@@ -8585,7 +8611,8 @@ WINAPI DWORD watcher(void *)
         }
     }
     watch_unwind.end();
-    watcher_cleanup_impl(ws, false);
+    restart_unwind.end();
+    watcher_cleanup_impl(ws);
     return 0;
 }
 /* (called without notif_lock) */

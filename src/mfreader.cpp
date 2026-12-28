@@ -245,12 +245,14 @@ template <class R> void async_worker(void *p)
         x->in_flight_ = false;
         x->worker_ = false;
         x->flushes_ = 0;
-        x->requests_.clear();
+        if (tt_unwind_ending) x->requests_abandoned_ = true;
+        else x->requests_.clear();
     }, /*at_end=*/true);
     for (;;) {
         ReadRequest q;
         {
             tt::ScopedLock l(r->lock_);
+            r->clear_abandoned_requests_locked();
             if (r->requests_.empty()) { r->worker_ = false; w_undo.end(); break; }
             q = r->requests_.front();
             r->requests_.pop_front();
@@ -337,7 +339,8 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
     IMFSourceReaderCallback_ *callback_ = nullptr;   /* asynchronous mode */
     tt_mf_ifaces::IMFSourceReaderCallback2_ *callback2_ = nullptr;
     std::deque<ReadRequest> requests_;
-    bool worker_ = false, in_flight_ = false;
+    bool worker_ = false, in_flight_ = false, requests_abandoned_ = false;
+    void clear_abandoned_requests_locked() { if (requests_abandoned_) { requests_.clear(); requests_abandoned_ = false; } }
     int flushes_ = 0;                                /* asynchronous flushes queued, not yet done */
     pthread_mutex_t tex_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* guards pool_ outside lock_ */
     IMFDXGIDeviceManager_ *dxgi_ = nullptr;          /* MF_SOURCE_READER_D3D_MANAGER: video into D3D11 textures */
@@ -970,6 +973,7 @@ public:
         if (pos_snap.vt != VT_I8) return MF_E_INVALIDTYPE;
         SelfPin<SourceReader> self_pin(this);
         UnwindLock l(lock_);   /* seeks in the program's byte stream */
+        clear_abandoned_requests_locked();
         if (!requests_.empty() || in_flight_) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
         int64_t t = pos_snap.hVal / 10;   /* 100 ns -> AV_TIME_BASE (us) */
         int sr;
@@ -990,6 +994,7 @@ public:
             bool kick = false;
             {
                 tt::ScopedLock l(lock_);
+                clear_abandoned_requests_locked();
                 if (flushes_) return MF_E_NOTACCEPTING;   /* a flush is pending */
                 requests_.push_back({ index, flags, false });
                 kick = async_kick_locked(this);
@@ -1037,6 +1042,7 @@ public:
         bool kick = false;
         {
             tt::ScopedLock l(lock_);
+            clear_abandoned_requests_locked();
             Stream *target = index == ALL_STREAMS ? nullptr : stream(index);
             if (index != ALL_STREAMS && !target) return MF_E_INVALIDSTREAMNUMBER;
             if (!callback_) { flush_locked(index); return S_OK; }
@@ -2177,7 +2183,8 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     LONGLONG pending_pos_ = 0;
     IMFSourceReaderCallback_ *callback_ = nullptr;   /* asynchronous mode */
     std::deque<ReadRequest> requests_;
-    bool worker_ = false, in_flight_ = false;
+    bool worker_ = false, in_flight_ = false, requests_abandoned_ = false;
+    void clear_abandoned_requests_locked() { if (requests_abandoned_) { requests_.clear(); requests_abandoned_ = false; } }
     int flushes_ = 0;                                /* asynchronous flushes queued, not yet done */
     template <class R> friend void async_worker(void *);
     template <class R> friend bool async_kick_locked(R *);
@@ -3006,6 +3013,7 @@ public:
         SelfPin<GenericSourceReader> self_pin(this);
         {
             tt::ScopedLock l(lock_);
+            clear_abandoned_requests_locked();
             if (!requests_.empty() || in_flight_) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
             for (auto &s : streams_) { s.eos = false; s.has_ts = false; s.last_ts = 0; }
             need_restart_ = true;
@@ -3023,6 +3031,7 @@ public:
             bool kick = false;
             {
                 tt::ScopedLock l(lock_);
+                clear_abandoned_requests_locked();
                 if (flushes_ || flush_sticky_) return MF_E_NOTACCEPTING;   /* a flush is pending */
                 requests_.push_back({ index, flags, false });
                 kick = async_kick_locked(this);
@@ -3705,6 +3714,7 @@ public:
         SelfPin<GenericSourceReader> self_pin(this);
         {
             tt::ScopedLock l(lock_);
+            clear_abandoned_requests_locked();
             DWORD real = index;
             StreamInfo *target = index == ALL_STREAMS ? nullptr : stream_of(index, &real);
             if (callback_) flush_sticky_ = true;

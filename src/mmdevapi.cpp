@@ -23,6 +23,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/plain_lock.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "winrt.h"
 #include "winmm_int.h"
@@ -394,7 +395,7 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
     };
     auto *init = new (std::nothrow) AsyncInit();
     if (!init) return E_OUTOFMEMORY;
-    tt::UnwindUndo init_undo(init, [](void *p) { delete static_cast<AsyncInit *>(p); }, true);
+    tt::UnwindUndo init_undo(init, [](void *p) { delete static_cast<AsyncInit *>(p); });
     while (init->path.size() < 4096) {
         WCHAR ch = 0;
         if (!tt_peek_copy(&ch, path + init->path.size(), sizeof(ch))) { init_undo.end(); delete init; return E_POINTER; }
@@ -566,6 +567,7 @@ struct MidiOpenDesc { HANDLE hMidi; DWORD_PTR callback, instance, devnode; };
 
 struct DrvMidi {
     DrvMidi *next = nullptr;   /* intrusive registry under g_drv_midi_lock */
+    DrvMidi *next_retired = nullptr;
     HANDLE out = nullptr;      /* winmm's midiOut/midiIn handle */
     MidiOpenDesc desc = {};
     DWORD flags = 0;
@@ -574,6 +576,22 @@ struct DrvMidi {
 };
 pthread_mutex_t g_drv_midi_lock = PTHREAD_MUTEX_INITIALIZER;
 DrvMidi *g_drv_midi_head = nullptr;
+DrvMidi *g_drv_midi_retired = nullptr;
+void drain_retired_drv_midi()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_drv_midi_retired, __ATOMIC_ACQUIRE), 1)) return;
+    DrvMidi *list = nullptr;
+    {
+        tt::ScopedLock l(g_drv_midi_lock);
+        list = g_drv_midi_retired;
+        __atomic_store_n(&g_drv_midi_retired, (DrvMidi *)nullptr, __ATOMIC_RELEASE);
+    }
+    while (list) {
+        DrvMidi *next = list->next_retired;
+        delete list;
+        list = next;
+    }
+}
 
 /* DriverCallback for the program's MIDIOPENDESC */
 void WINAPI drv_midi_cb(HANDLE, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
@@ -611,6 +629,7 @@ void WINAPI drv_midi_cb(HANDLE, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PT
 
 void drv_midi_register(DrvMidi *m)
 {
+    drain_retired_drv_midi();
     tt::ScopedLock l(g_drv_midi_lock);
     m->refs = 2;   /* 1 open-handle ref + 1 caller ref while OPEN runs */
     m->next = g_drv_midi_head;
@@ -649,12 +668,21 @@ void drv_midi_release(DrvMidi *m)
     bool del = false;
     { tt::ScopedLock l(g_drv_midi_lock); del = drv_midi_release_locked(m); }
     if (del) delete m;
+    drain_retired_drv_midi();
 }
 void drv_midi_release_unwind(void *p)
 {
     DrvMidi *m = (DrvMidi *)p;
     bool del = false;
-    { tt::PlainLock l(g_drv_midi_lock); del = drv_midi_release_locked(m); }
+    {
+        tt::PlainLock l(g_drv_midi_lock);
+        del = drv_midi_release_locked(m);
+        if (del && tt_unwind_ending) {
+            m->next_retired = g_drv_midi_retired;
+            __atomic_store_n(&g_drv_midi_retired, m, __ATOMIC_RELEASE);
+            del = false;
+        }
+    }
     if (del) delete m;
 }
 void drv_midi_drop_open(DrvMidi *m)
@@ -662,12 +690,21 @@ void drv_midi_drop_open(DrvMidi *m)
     bool del = false;
     { tt::ScopedLock l(g_drv_midi_lock); del = drv_midi_drop_open_locked(m); }
     if (del) delete m;
+    drain_retired_drv_midi();
 }
 void drv_midi_drop_open_unwind(void *p)
 {
     DrvMidi *m = (DrvMidi *)p;
     bool del = false;
-    { tt::PlainLock l(g_drv_midi_lock); del = drv_midi_drop_open_locked(m); }
+    {
+        tt::PlainLock l(g_drv_midi_lock);
+        del = drv_midi_drop_open_locked(m);
+        if (del && tt_unwind_ending) {
+            m->next_retired = g_drv_midi_retired;
+            __atomic_store_n(&g_drv_midi_retired, m, __ATOMIC_RELEASE);
+            del = false;
+        }
+    }
     if (del) delete m;
 }
 void drv_midi_unclose(DrvMidi *m)

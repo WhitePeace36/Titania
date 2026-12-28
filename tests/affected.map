@@ -19587,3 +19587,22 @@ src/seh32.cpp                         ^test_h24_futex_b_1440\b
 src/sync.cpp                          ^test_h24_futex_b_1440\b
 src/util/count_lock.h                 ^test_h24_futex_b_1440\b
 tests/test_h24_futex_b_1440.c         ^test_h24_futex_b_1440\b
+# test_h24_unwind_b1_1440: Wave B1 shared-state UnwindUndo at_end=true TerminateThread + SEH safety
+src/console_input.cpp                 ^test_h24_unwind_b1_1440\b
+src/devenum.cpp                       ^test_h24_unwind_b1_1440\b
+src/dshow_render.cpp                  ^test_h24_unwind_b1_1440\b
+src/dshow_source.cpp                  ^test_h24_unwind_b1_1440\b
+src/dsound.cpp                        ^test_h24_unwind_b1_1440\b
+src/kernel32_heap.cpp                 ^test_h24_unwind_b1_1440\b
+src/marshal.cpp                       ^test_h24_unwind_b1_1440\b
+src/mf_ext_asf.cpp                    ^test_h24_unwind_b1_1440\b
+src/mfreader.cpp                      ^test_h24_unwind_b1_1440\b
+src/mmdevapi.cpp                      ^test_h24_unwind_b1_1440\b
+src/msvfw32.cpp                       ^test_h24_unwind_b1_1440\b
+src/msxml.cpp                         ^test_h24_unwind_b1_1440\b
+src/ntdll_obj.cpp                     ^test_h24_unwind_b1_1440\b
+src/quartz.cpp                        ^test_h24_unwind_b1_1440\b
+src/threadpool.cpp                    ^test_h24_unwind_b1_1440\b
+src/video_device_handles.cpp          ^test_h24_unwind_b1_1440\b
+src/wgi.cpp                           ^test_h24_unwind_b1_1440\b
+tests/test_h24_unwind_b1_1440.c       ^test_h24_unwind_b1_1440\b

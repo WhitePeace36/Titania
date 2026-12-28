@@ -32,6 +32,7 @@
 #include "util/apc_due.h"
 #include "util/win_id.h"
 #include "util/named_object.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "nt_internal.h"
 #include <cstddef>
@@ -2812,6 +2813,13 @@ static void keyed_undo(void *p)
             while (!__atomic_compare_exchange_n(&keyed_retired_head, &head, me, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
             return;
         }
+        me->o = nullptr;
+    }
+    if (tt_unwind_ending) {
+        keyed_entry *head = __atomic_load_n(&keyed_retired_head, __ATOMIC_RELAXED);
+        do { me->next = head; }
+        while (!__atomic_compare_exchange_n(&keyed_retired_head, &head, me, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        return;
     }
     delete me;
 }

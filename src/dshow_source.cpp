@@ -881,7 +881,7 @@ public:
             for (auto *o : s->streams_) o->eof_ = true;
             pthread_cond_broadcast(&s->q_cond_);
         }
-        if (pkt) av.av_packet_free(&pkt);
+        if (pkt && !tt_unwind_ending) av.av_packet_free(&pkt);
     }
     static void demux(void *p)
     {
@@ -960,6 +960,13 @@ public:
             }
             LONGLONG target = start_ + t0_;
             av.av_seek_frame(fmt_, -1, target / 10, AVSEEK_FLAG_BACKWARD);
+            {
+                tt::ScopedLock ql(q_lock_);
+                for (auto *o : outs_) {
+                    for (auto *pkt : o->q_) av.av_packet_free(&pkt);
+                    o->q_.clear();
+                }
+            }
             streams_.clear();
             for (auto *o : act) {
                 /* a stream whose decoder does not open ends at once (bug: its thread ran with no decoder) */
@@ -1027,9 +1034,11 @@ public:
         bool any = s->demux_ != nullptr;
         for (auto *o : s->outs_) if (o->thread_) any = true;
         if (!any) {
-            for (auto *o : s->outs_) {
-                for (auto *pkt : o->q_) av.av_packet_free(&pkt);
-                o->q_.clear();
+            if (!tt_unwind_ending) {
+                for (auto *o : s->outs_) {
+                    for (auto *pkt : o->q_) av.av_packet_free(&pkt);
+                    o->q_.clear();
+                }
             }
             s->streaming_ = false;
             if (s->stop_pending_) {
@@ -1558,6 +1567,13 @@ void SplitOut::thread_undo(void *arg)
     SplitOut *o = static_cast<SplitOut *>(arg);
     if (!o || !o->s_) return;
     Splitter *s = o->s_;
+    if (tt_unwind_ending) {
+        tt::PlainLock l(s->q_lock_);
+        o->cur_pkt_ = nullptr;
+        o->eof_ = true;
+        pthread_cond_broadcast(&s->q_cond_);
+        return;
+    }
     std::deque<AVPacket *> drop;
     AVPacket *pkt = nullptr;
     {

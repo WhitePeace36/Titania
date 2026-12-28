@@ -148,14 +148,14 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
     auto rollback_host = [](void *arg) {
         auto *u = static_cast<LockUndo *>(arg);
         if (!u) return;
-        if (!u->b) { if (tt_unwind_ending) delete u; return; }
+        if (!u->b) return;
         {
             tt::PlainLock l(u->self->lock_);
             u->restore_locked();
         }
         if (tt_unwind_ending) {
             DevBox *b = u->b;
-            delete u;
+            u->b = nullptr;
             unpin_dev_host_only(b);
         }
     };

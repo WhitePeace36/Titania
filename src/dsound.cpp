@@ -107,25 +107,16 @@ struct BufferPin {
     BufferPin(const BufferPin &) = delete;
     BufferPin &operator=(const BufferPin &) = delete;
 };
-static void release_fx_vec_end(void *p)
-{
-    if (!p || !tt_unwind_ending) return;
-    auto *v = static_cast<std::vector<FxSlot> *>(p);
-    for (FxSlot &s : *v) s.box.b = nullptr;   /* never call guest COM Release() during thread exit */
-    delete v;
-}
 static void release_fx_vec_unwind(void *p)
 {
     auto *v = static_cast<std::vector<FxSlot> *>(p);
     if (!v) return;
     tt::UnwindUndo undo(v, release_fx_vec_unwind);
-    tt::UnwindUndo end_undo(v, release_fx_vec_end, /*at_end=*/true);
     while (!v->empty()) {
         FxRef box = std::move(v->back().box);
         v->pop_back();
         release_fx_ref(box);
     }
-    end_undo.end();
     undo.end();
     delete v;
 }
@@ -1903,7 +1894,7 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
                 return E_OUTOFMEMORY;
             }
         }
-        tt::UnwindUndo drop_snap(snap, [](void *p) { delete (tt::TryBuf *)p; }, true);
+        tt::UnwindUndo drop_snap(snap, [](void *p) { delete (tt::TryBuf *)p; });
         ULONG gcap = snap->size() < 65536 ? (ULONG)snap->size() : 65536u;
         BYTE *gbuf = gcap ? (BYTE *)tt_heap_alloc(gcap, false) : nullptr;
         if (gcap && !gbuf) { drop_snap.end(); delete snap; return E_OUTOFMEMORY; }

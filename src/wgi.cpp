@@ -1674,7 +1674,6 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
             tt::PlainLock l(g_lock);
             erase_creating_locked(c->fid, c->dev);
         }
-        if (tt_unwind_ending) c->drop_refs();
     };
     auto undo_creating_refs = [](void *p) {
         if (p) static_cast<CreatingUndo *>(p)->drop_refs();
@@ -1789,7 +1788,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
         auto *a = static_cast<AddedUndo *>(p);
         if (!a) return;
         CustomCtl *c = a->cc;
-        if (!c) { if (tt_unwind_ending) delete a; return; }
+        if (!c) return;
         bool remove_now = false;
         {
             tt::PlainLock l(g_lock);
@@ -1800,10 +1799,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
                     if (custom_ctls[i] == c) { custom_ctls.erase(custom_ctls.begin() + (long)i); break; }
             }
         }
-        if (tt_unwind_ending) {
-            delete a;
-            if (remove_now) c->release();
-        } else {
+        if (!tt_unwind_ending) {
             a->remove_now = remove_now;
         }
     };
