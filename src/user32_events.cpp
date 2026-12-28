@@ -244,7 +244,7 @@ void tt_shm_key_publish(uint8_t vk, bool down, bool is_press);
 void tt_shm_key_release_mine(uint8_t vk);
 void tt_shm_watch_set(int kind, bool on);
 bool tt_shm_watch_has_other(int kind);
-void tt_xproc_broadcast_raw_kbd(uint8_t scan, bool ext, uint8_t vk, bool down, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash);
+bool tt_xproc_broadcast_raw_kbd(uint8_t scan, bool ext, uint8_t vk, bool down, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash);
 void tt_xproc_broadcast_raw_mouse_btn(USHORT btn_flags, USHORT btn_data, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash);
 bool tt_xproc_ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt, bool injected, uint64_t extra);
 bool tt_xproc_ll_mouse_eaten(UINT msg, LONG x, LONG y, DWORD mouse_data, bool injected, uint64_t extra);
@@ -1233,19 +1233,39 @@ static void capture_lost_run(void *p)
     window_event(0x0009 /* EVENT_SYSTEM_CAPTUREEND */, w);
     send_notify(h, 0x0215 /* WM_CAPTURECHANGED */, 0, 0);
 }
-/* the keys are released elsewhere: up (Alt+Tab), Caps, Num and Scroll Lock stay toggled. all: also those SendInput pressed */
-static void keys_lost(tt_window *w, bool all)
+static void post_key_msg(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool down, bool was, bool sys, uint64_t xc);
+extern "C" void tt_emit_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down, HWND w);
+static uint8_t generic_vk(uint8_t vk);
+static bool num_lock_on(void);
+struct vk_set { uint64_t b[4]; bool has(int vk) const { return (b[vk >> 6] >> (vk & 63)) & 1; } void add(int vk) { b[vk >> 6] |= 1ull << (vk & 63); } };
+/* a key released while no window of ours had the keyboard, in a program still in front: its key-up and raw input's break,
+ * as Windows sends them to the focus window (f) (bug: SDL3/Source 2 kept a strafe key down after a passive window took the keyboard) */
+static void key_up_lost(tt_window *f, uint8_t vk)
+{
+    if ((vk < 7 && vk != 3) || (vk >= 0x10 && vk <= 0x12)) return;   /* mouse buttons; a generic modifier goes with its side */
+    uint8_t scan = 0; bool ext = false;
+    int e = tt_kbd_evdev(f ? thread_hkl_of(f->thread) : NULL, vk, false);
+    if (e >= 0) tt_kbd_scan((uint32_t)e, &scan, &ext);
+    tt_emit_raw_key(scan, ext, generic_vk(vk), false, f ? f->hwnd : NULL);
+    if (f) post_key_msg(f, vk, scan, ext, false, true, false /* no SC_KEYMENU for a lost Alt */, 0);
+}
+/* the keys are released elsewhere: up (Alt+Tab), Caps, Num and Scroll Lock stay toggled. all: also those SendInput pressed.
+ * tell: the program stays in front without a deactivation, so its focus window is told (key_up_lost). keep: still held */
+static void keys_lost(tt_window *w, bool all, bool tell, const vk_set *keep = nullptr)
 {
     bool held = false;
+    tt_window *f = tell ? alive(tt_window_get(focus_hwnd)) : nullptr;
+    if (tell && !f) f = alive(tt_window_get(active_hwnd));
     for (int i = 0; i < 256; i++) {
-        if (!all && __atomic_load_n(&key_injected[i], __ATOMIC_RELAXED)) continue;
+        if ((!all && __atomic_load_n(&key_injected[i], __ATOMIC_RELAXED)) || (keep && keep->has(i))) continue;
         if (__atomic_fetch_and(&key_state[i], 1, __ATOMIC_RELAXED) & 0x80) {
             __atomic_add_fetch(&key_async_seq[i], 1, __ATOMIC_RELEASE);
             tt_shm_key_release_mine((uint8_t)i);
             held = true;
+            if (tell) key_up_lost(f, (uint8_t)i);
         }
     }
-    if (held) sync_released(w, tt_window_get(focus_hwnd), false);   /* the thread the keys went to, after them */
+    if (held) sync_released(w, f ? f : tt_window_get(focus_hwnd), false);   /* the thread the keys went to, after them */
     __atomic_store_n(&input_dead, (WCHAR)0, __ATOMIC_RELAXED);
     __atomic_store_n(&alt_alone, false, __ATOMIC_RELAXED);
 }
@@ -1341,9 +1361,14 @@ static void focus_event(tt_window *w, bool focused, bool reset_clip = false)
             TT_TRACE("user32: focus pointer-mode update dropped (queue full)\n");
     }
     else {
-        keys_lost(alive(w), true);
         HWND act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
         bool was = act == w->hwnd;
+        HWND cur_f = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+        tt_window *fw = cur_f ? tt_window_get(cur_f) : nullptr;
+        bool focus_in_w = fw && (fw == w || is_descendant(fw, w->hwnd));
+        bool min = w->minimized;
+        bool deact = was || focus_in_w || min;   /* else the active window stays: it gets the key-ups, SendInput's keys stay down */
+        keys_lost(alive(w), deact || !act, !deact);
         /* the state first, then the messages: a program that asks for the foreground window in one must not find its own */
         clear_q_active(w, w->hwnd);
         HWND exp_a = w->hwnd;
@@ -1359,9 +1384,6 @@ static void focus_event(tt_window *w, bool focused, bool reset_clip = false)
             tt_wnf_foreground(false);
             tt_dinput_foreground_lost();
         }
-        HWND cur_f = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
-        tt_window *fw = cur_f ? tt_window_get(cur_f) : nullptr;
-        bool focus_in_w = fw && (fw == w || is_descendant(fw, w->hwnd));
         if (focus_in_w) {
             HWND exp_f = cur_f;
             __atomic_compare_exchange_n(&focus_hwnd, &exp_f, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
@@ -1372,7 +1394,6 @@ static void focus_event(tt_window *w, bool focused, bool reset_clip = false)
         if (cw && (was || !act || cw == w || is_descendant(cw, w->hwnd))) tt_post_thread_call(cw->thread, capture_lost_run, cur_c);
         /* nothing for a window the program deactivated itself (bug: the messages came again), but for one that is minimized its
          * WM_ACTIVATE, as before (tests/wlhints.c; Windows sends none, focus.own_SW_MINIMIZE.then_another_program: row FOA-3) */
-        bool min = w->minimized;
         if (was || focus_in_w || min)
             post_activation(w->thread, { w->hwnd, NULL, focus_in_w && alive(fw) ? cur_f : NULL, NULL, NULL, 0, min ? 0x10000u : 0u /* HIWORD: fMinimized */,
                                          false, was ? APP_THREAD : APP_NONE, was || min });
@@ -1505,6 +1526,17 @@ static bool raw_hid_fg_consumed(USHORT usage)
     return false;
 }
 
+/* h loses the compositor's keyboard (or its surface): when it had it without being the active window (tt_user_on_focus_unasked),
+ * the active one keeps the program's raw input and the session's foreground (bug: no WM_INPUT, key breaks too, until the
+ * compositor's next enter, and no foreground process for the others) */
+void tt_user32::raw_focus_clear(HWND h)
+{
+    tt_window *a = alive(tt_window_get(__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)));
+    HWND heir = a && a->hwnd != h && a->visible && !a->minimized ? a->hwnd : NULL, exp = h;
+    if (__atomic_compare_exchange_n(&wl_focus_hwnd, &exp, heir, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED) && heir)
+        tt_shm_fg_publish(tt_self_pid(), (uint32_t)(uintptr_t)heir);
+    else tt_shm_fg_clear_if(((uint64_t)tt_self_pid() << 32) | (uint32_t)(uintptr_t)h);
+}
 /* for raw input, which does not wait for low-level hooks: neither does this (or input is lost after a switch to the game) */
 static void raw_focus(tt_window *w, bool focused)
 {
@@ -1515,10 +1547,7 @@ static void raw_focus(tt_window *w, bool focused)
         tt_shm_fg_publish(tt_self_pid(), (uint32_t)(uintptr_t)h);
         __atomic_store_n(&wl_focus_hwnd, h, __ATOMIC_SEQ_CST);
     }
-    if (!focused || !alive(w)) {   /* destroyed: destroy_window may have looked before it was set */
-        __atomic_compare_exchange_n(&wl_focus_hwnd, &h, (HWND)NULL, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
-        tt_shm_fg_clear_if(((uint64_t)tt_self_pid() << 32) | (uint32_t)(uintptr_t)h);
-    }
+    if (!focused || !alive(w)) raw_focus_clear(h);   /* destroyed: destroy_window may have looked before it was set */
     __atomic_store_n(&wl_focus_seen, true, __ATOMIC_RELEASE);
 }
 static void early_keys_lost(void)   /* not with the rest: key_input reads altgr_ctrl and feeds DirectInput before the keys queue */
@@ -1526,12 +1555,33 @@ static void early_keys_lost(void)   /* not with the rest: key_input reads altgr_
     __atomic_store_n(&altgr_ctrl, false, __ATOMIC_RELAXED);
     tt_dinput_focus_lost();
 }
-/* the keyboard left w with keys held and (moved) goes to another window of ours, which gets the keys still held, or w ended */
-void tt_user_on_keys_lost(tt_window *w, bool moved)
+/* the virtual keys of keys held at wl_keyboard.enter (evdev), in the layout of the thread they go to (as tt_user_on_focus_keys) */
+static void held_vks(tt_window *w, const uint32_t *evdev, size_t n, vk_set &out)
+{
+    tt_window *f = tt_window_get(focus_hwnd);
+    HANDLE hkl = thread_hkl_of((f ? f : w)->thread);
+    for (size_t i = 0; i < n; i++) {
+        uint8_t scan; bool ext;
+        if (!tt_kbd_scan(evdev[i], &scan, &ext)) continue;
+        uint8_t vk = tt_kbd_vk(hkl, evdev[i]);
+        if (uint8_t nav = tt_kbd_numpad_nav(evdev[i])) if (!num_lock_on()) vk = nav;
+        if (vk == 0xA5 && tt_kbd_altgr(hkl)) { out.add(0xA2); out.add(0x11); }
+        if (vk) { out.add(vk); out.add(generic_vk(vk)); }
+    }
+}
+/* the keyboard left w with keys held and goes to another window of ours (held: the keys still held at its enter, which stay
+ * down), or w ended. The program stays in front, so it is told of the keys that went up meanwhile. SendInput's stay down, as on
+ * Windows (tests/test_activation_1440.c seat): nothing but SendInput releases them */
+void tt_user_on_keys_lost(tt_window *w, const uint32_t *held, size_t n)
 {
     early_keys_lost();
-    if (ll_waits(HOOK_LL_BUSY) && ll_defer({ [](const ll_event &e) { keys_lost(e.w, e.a); }, w, moved }, HOOK_LL_BUSY)) return;
-    keys_lost(w, moved);
+    vk_set *keep = n ? new (std::nothrow) vk_set{} : nullptr;   /* (none: they go up and come down again, without a message) */
+    if (keep) held_vks(w, held, n, *keep);
+    auto run = [](const ll_event &e) { keys_lost(e.w, false, true, (vk_set *)e.hkl); delete (vk_set *)e.hkl; };
+    ll_event e = { run, w };
+    e.hkl = keep;
+    if (ll_waits(HOOK_LL_BUSY) && ll_defer(e, HOOK_LL_BUSY)) return;
+    run(e);
 }
 /* the compositor took the keyboard from w and gave it to no window of ours: the program loses the foreground, whichever of
  * its windows is the active one */
@@ -1858,7 +1908,7 @@ extern "C" bool tt_user_remote_raw_mouse_ex(LONG dx, LONG dy, USHORT usFlags, US
     bool fg = false;
     tt_window *t = raw_remote_target(raw_mouse_rt, fg_consumed, sender_desk_hash, &fg);
     if (!t) return false;
-    RAWINPUT ri = { 0, sizeof(RAWINPUT), injected ? NULL : (HANDLE)(uintptr_t)0x10001u, fg ? 0u : 1u, { 0 } };
+    RAWINPUT ri = { 0, sizeof(RAWINPUT), injected ? NULL : (HANDLE)1 /* GetRawInputDeviceList's mouse */, fg ? 0u : 1u, { 0 } };
     ri.d.mouse.usFlags = usFlags;
     ri.d.mouse.usButtonFlags = usButtonFlags;
     ri.d.mouse.usButtonData = usButtonData;
@@ -1961,20 +2011,22 @@ static void post_key_msg(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool 
     if (tt_xembed_route_key(focus_hwnd, km, generic_vk(vk), lp, xc)) return;   /* the focus is in a child of another process */
     queue_input(w->thread, w->hwnd, down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP), generic_vk(vk), lp, false, xc);
 }
-void tt_user32::post_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down)
+void tt_user32::post_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down, bool remote_fg_consumed)
 {
     RAWINPUT ri = { 1 /* RIM_TYPEKEYBOARD */, sizeof(RAWINPUT), (HANDLE)2, 0, { 0 } };
     ri.d.kb.MakeCode = scan; ri.d.kb.Flags = (down ? 0 : 1) | (ext ? 2 : 0); ri.d.kb.VKey = vk; ri.d.kb.Message = down ? WM_KEYDOWN : WM_KEYUP;
-    post_raw(&ri);
+    post_raw(&ri, remote_fg_consumed);
 }
+/* in the background, the other processes first (as the mouse's): the foreground one's consumption keeps the key from our
+ * RIDEV_EXINPUTSINK (bug: it went to every background RIDEV_EXINPUTSINK while a foreground process had keyboard raw input) */
 extern "C" void tt_emit_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down, HWND w)
 {
-    bool local = raw_on(raw_kbd_rt);
-    if (local) post_raw_key(scan, ext, vk, down);
-    if (tt_shm_watch_has_other(1))
-        tt_xproc_broadcast_raw_kbd(scan, ext, vk, down, in_send_input, (ULONG)injected_extra,
-                                   raw_foreground_active() && local,
+    bool local = raw_on(raw_kbd_rt), fg = raw_foreground_active();
+    if (local && fg) post_raw_key(scan, ext, vk, down);
+    bool remote_fg = tt_shm_watch_has_other(1) &&
+        tt_xproc_broadcast_raw_kbd(scan, ext, vk, down, in_send_input, (ULONG)injected_extra, fg && local,
                                    tt_thread_has_teb() ? get_thread_desktop_hash(tt_ensure_thread()) : desktop_window_hash(w ? w : active_hwnd));
+    if (local && !fg) post_raw_key(scan, ext, vk, down, remote_fg);
 }
 /* the characters a key-down makes (TranslateMessage posts them): WM_CHAR, or WM_SYSCHAR for Alt+key;
  * a dead key makes WM_DEADCHAR and combines with the next character (or both are sent) */
@@ -2296,10 +2348,12 @@ static void held_key(tt_window *w, uint8_t vk)
         ll_defer({ [](const ll_event &e) { held_key(e.w, (uint8_t)e.a); }, w, vk }, HOOK_BIT(WH_KEYBOARD_LL_) | HOOK_LL_BUSY)) return;
     if (!alive(w)) return;
     uint8_t g = generic_vk(vk);
-    if (__atomic_fetch_or(&key_state[vk], 0x80, __ATOMIC_RELAXED) & 0x80) return;   /* down already (a key event came first) */
-    __atomic_add_fetch(&key_async_seq[vk], 1, __ATOMIC_RELEASE);
-    tt_shm_key_publish(vk, true, false);
-    if (g != vk) { __atomic_or_fetch(&key_state[g], 0x80, __ATOMIC_RELAXED); __atomic_add_fetch(&key_async_seq[g], 1, __ATOMIC_RELEASE); tt_shm_key_publish(g, true, false); }
+    /* down already (a key event came first, or kept down by tt_user_on_keys_lost): only the sync state of the thread it goes to now */
+    if (!(__atomic_fetch_or(&key_state[vk], 0x80, __ATOMIC_RELAXED) & 0x80)) {
+        __atomic_add_fetch(&key_async_seq[vk], 1, __ATOMIC_RELEASE);
+        tt_shm_key_publish(vk, true, false);
+        if (g != vk) { __atomic_or_fetch(&key_state[g], 0x80, __ATOMIC_RELAXED); __atomic_add_fetch(&key_async_seq[g], 1, __ATOMIC_RELEASE); tt_shm_key_publish(g, true, false); }
+    }
     tt_window *f = tt_window_get(focus_hwnd);
     if (!f) f = alive(w);
     if (f && !tt_post_thread_call_input(f->thread, held_key_run, (void *)(uintptr_t)vk)) TT_TRACE("user32: held key sync dropped (queue full)\n");

@@ -323,6 +323,7 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
         return 0;
     }
     if (what == 0x30 && w) { tt_user_on_pointer_enter(w, true); return 0; }   /* as the backend's wl_pointer.enter on h */
+    if (what >= 0x7000 && what < 0x7200) return w && w->wl ? tt_wl_test_keyboard_move(w->wl, (uint32_t)(what - 0x7000)) : -1;   /* keyboard to h, evdev key held */
     if (!w || !w->wl) return -1;
     switch (what) {
     case 0: return tt_wl_test_content_type(w->wl);

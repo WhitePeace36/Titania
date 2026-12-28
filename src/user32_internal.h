@@ -475,7 +475,7 @@ extern tt_window *pointer_window;
 void post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp);
 void post_mouse(tt_window *w, UINT msg, WPARAM extra);
 void post_raw(RAWINPUT *ri, bool remote_fg_consumed = false);
-void post_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down);
+void post_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down, bool remote_fg_consumed = false);
 int proc_dpi_aware(void);   /* the process DPI awareness (0 unaware, 1 system, 2 per monitor): the coordinate space */
 extern uint32_t proc_dpi_ctx;
 void process_sent(struct tt_msgq *q);
@@ -758,6 +758,7 @@ void desktop_init_for_rawinput(void);
 uint32_t get_thread_desktop_hash(tt_thread *t);
 uint32_t desktop_window_hash(HWND h);
 bool raw_foreground_active(void);
+void raw_focus_clear(HWND h);   /* h loses the compositor's keyboard: wl_focus_hwnd and the shared foreground go to the active window (unasked) or none */
 bool post_raw_remote_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash);
 bool xproc_print_window(HWND h, HDC dc, UINT flags);
 } // namespace tt_user32

@@ -114,6 +114,7 @@ struct Pad {
     bool closed = false, ff_gain_low = false;   /* ff_gain_low: FF_GAIN set below 0xFFFF */
     bool ff_gain_known = false;      /* this process has written FF_GAIN (take_full_gain) */
     XINPUT_VIBRATION vib = {};
+    bool vib_from_xinput = true;     /* vib set by XInputSetState, not by WGI/XUSB (tt_joy_rumble): only it obeys XInputEnable and the overlay */
     UINT64 ff_armed_at = 0;
     bool ff_sent = false;            /* the motors have ff_s/ff_w, written at ff_sent_at */
     WORD ff_s = 0, ff_w = 0;
@@ -705,10 +706,11 @@ bool hand_to_motors(const RumbleJobs &jobs)   /* no lock held; false: there is n
 /* the pad's vibration changed (xi.lock held): dropped when the motors already have it, else left to the input thread
  * (a real pad's EVIOCSFF can block: on a uinput pad, Steam's virtual ones, it waits for the owning process; bug:
  * XInputSetState stalled the game thread there). Written now (via jobs) only without an input thread to wake. */
-void rumble_locked(Pad &p, RumbleJobs &jobs, bool xinput = true)
+void rumble_locked(Pad &p, RumbleJobs &jobs)
 {
-    /* XInputEnable(FALSE) and the Steam overlay only silence XInput's own requests; the game's value stays in p.vib */
-    bool on = !xinput || (xi.enabled && !(__atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1));
+    /* XInputEnable(FALSE) and the Steam overlay only silence XInput's own requests; the game's value stays in p.vib (bug: they
+     * also stopped a WGI vibration, whose later rumble_locked calls took it for XInput's) */
+    bool on = !p.vib_from_xinput || (xi.enabled && !(__atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1));
     WORD strong = on ? p.vib.wLeftMotorSpeed : 0, weak = on ? p.vib.wRightMotorSpeed : 0;
     if (xi.overlay_unwatched && (p.vib.wLeftMotorSpeed || p.vib.wRightMotorSpeed)) {
         xi.overlay_unwatched = false;
@@ -1468,7 +1470,7 @@ static WINAPI __attribute__((noinline)) DWORD set_state_slow(DWORD i, XINPUT_VIB
     Pad *p = !xi.xinput_off ? xi.slot[i] : nullptr;
     DWORD r = ERROR_DEVICE_NOT_CONNECTED;
     if (p) {
-        p->vib = vib;
+        p->vib = vib; p->vib_from_xinput = true;
         rumble_locked(*p, rjobs);
         r = 0;
     }
@@ -2141,7 +2143,7 @@ int tt_joy_rumble(uint32_t id, uint16_t strong, uint16_t weak)
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
     pthread_mutex_lock(&xi.lock);
     Pad *p = by_id_locked(id);
-    if (p) { p->vib.wLeftMotorSpeed = strong; p->vib.wRightMotorSpeed = weak; rumble_locked(*p, rjobs, false); }
+    if (p) { p->vib.wLeftMotorSpeed = strong; p->vib.wRightMotorSpeed = weak; p->vib_from_xinput = false; rumble_locked(*p, rjobs); }
     pthread_mutex_unlock(&xi.lock);
     run_rumble_jobs(rjobs);
     return p ? 0 : -ENODEV;

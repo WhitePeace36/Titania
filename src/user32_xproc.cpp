@@ -1024,8 +1024,8 @@ static bool xc_setlong_denied(tt_window *w, int idx, int size)
  * pid (SO_PEERCRED) */
 static void xm_list(HWND parent, uint32_t qflags, std::vector<uint8_t> *out);
 enum : uint32_t {
-    /* 10 reserved for XM_SETFG in xwindow.cpp */
-    XM_U32_RAWKBD = 11,
+    /* 10 and 11 are xwindow.cpp's XM_SETFG and XM_IME (bug: XM_U32_RAWKBD was 11 too, so every key went to XM_IME's handler) */
+    XM_U32_RAWKBD = 16,
     XM_U32_LL_KEY = 12,
     XM_U32_LL_MOUSE = 13,
     XM_U32_HOTKEY = 14,
@@ -1269,6 +1269,23 @@ extern "C" bool tt_xproc_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp, boo
     return ok;
 }
 
+/* raw input to the watching peers, the foreign foreground one first so its consumption (*consumed set in word) keeps it from the
+ * others' RIDEV_EXINPUTSINK; true: a peer had it in front */
+static bool broadcast_raw_fg_first(const std::vector<pid_t> &pids, tt_xm_hdr &req, uint64_t &word, uint64_t consumed, bool fg_consumed)
+{
+    DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
+    bool remote_fg = false;
+    auto send = [&](pid_t pid) {
+        uint64_t wp_rep = 0;
+        if (xm_send_one_peer(pid, req, nullptr, 0, &wp_rep, true, 200) && wp_rep) { remote_fg = true; word |= consumed; }
+    };
+    pid_t fg_pid = 0;
+    if (!fg_consumed && xproc_other_fg_active(nullptr, &fg_pid) && fg_pid > 0 && std::find(pids.begin(), pids.end(), fg_pid) != pids.end()) send(fg_pid);
+    else fg_pid = 0;
+    for (pid_t pid : pids) if (pid != fg_pid) send(pid);
+    if (tt_thread_has_teb()) tt_set_last_error(saved_err);
+    return remote_fg;
+}
 static bool broadcast_raw_mouse_impl(LONG dx, LONG dy, USHORT usFlags, USHORT btn_flags, USHORT btn_data,
                                      bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
 {
@@ -1282,33 +1299,7 @@ static bool broadcast_raw_mouse_impl(LONG dx, LONG dy, USHORT usFlags, USHORT bt
            | ((uint64_t)sender_desk_hash << 32);
     req.arg[0] = (uint64_t)extra;
     req.arg[1] = (uint64_t)btn_flags | ((uint64_t)btn_data << 16);
-    DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
-    pid_t fg_pid = 0;
-    bool remote_fg = false;
-    /* Query the current foreign foreground peer first so fg_consumed propagates to other peers' RIDEV_EXINPUTSINK. */
-    if (!fg_consumed && xproc_other_fg_active(nullptr, &fg_pid) && fg_pid > 0) {
-        bool fg_watches = false;
-        for (pid_t p : pids) if (p == fg_pid) { fg_watches = true; break; }
-        if (fg_watches) {
-            uint64_t wp_rep = 0;
-            if (xm_send_one_peer(fg_pid, req, nullptr, 0, &wp_rep, true, 200) && wp_rep) {
-                remote_fg = true;
-                req.lp |= (1ull << 17);
-            }
-        } else {
-            fg_pid = 0;
-        }
-    }
-    for (pid_t pid : pids) {
-        if (pid == fg_pid) continue;
-        uint64_t wp_rep = 0;
-        if (xm_send_one_peer(pid, req, nullptr, 0, &wp_rep, true, 200) && wp_rep) {
-            remote_fg = true;
-            req.lp |= (1ull << 17);
-        }
-    }
-    if (tt_thread_has_teb()) tt_set_last_error(saved_err);
-    return remote_fg;
+    return broadcast_raw_fg_first(pids, req, req.lp, 1ull << 17, fg_consumed);
 }
 
 bool tt_user32::xproc_broadcast_raw_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
@@ -1321,24 +1312,18 @@ extern "C" void tt_xproc_broadcast_raw_mouse_btn(USHORT btn_flags, USHORT btn_da
     broadcast_raw_mouse_impl(0, 0, 0, btn_flags, btn_data, injected, extra, fg_consumed, sender_desk_hash);
 }
 
-extern "C" void tt_xproc_broadcast_raw_kbd(uint8_t scan, bool ext, uint8_t vk, bool down, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
+extern "C" bool tt_xproc_broadcast_raw_kbd(uint8_t scan, bool ext, uint8_t vk, bool down, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
 {
     std::vector<pid_t> pids;
     collect_watch_peers(1 /* RAW_KBD */, &pids);
-    if (pids.empty()) return;
+    if (pids.empty()) return false;
     tt_xm_hdr req = {};
     req.op = XM_U32_RAWKBD;
     req.wp = (uint64_t)scan | ((uint64_t)vk << 16) | (ext ? (1ull << 32) : 0ull) | (down ? (1ull << 33) : 0ull) |
              (injected ? (1ull << 34) : 0ull) | (fg_consumed ? (1ull << 35) : 0ull);
     req.lp = (uint64_t)sender_desk_hash;
     req.arg[0] = (uint64_t)extra;
-    DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
-    for (pid_t pid : pids) {
-        uint64_t wp_rep = 0;
-        if (xm_send_one_peer(pid, req, nullptr, 0, &wp_rep, true, 200) && wp_rep)
-            req.wp |= (1ull << 35);
-    }
-    if (tt_thread_has_teb()) tt_set_last_error(saved_err);
+    return broadcast_raw_fg_first(pids, req, req.wp, 1ull << 35, fg_consumed);
 }
 
 extern "C" bool tt_xproc_ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt, bool injected, uint64_t extra)

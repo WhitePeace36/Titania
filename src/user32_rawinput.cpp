@@ -1110,7 +1110,9 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
         if (!f || raw_nolegacy(raw_kbd_rt)) return;
         LPARAM lp = 1 | ((LPARAM)(alt_now ? 1 : 0) << 29) | ((LPARAM)(was ? 1 : 0) << 30) | ((LPARAM)(down ? 0 : 1) << 31);
         UINT km = down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP);
-        queue_input(f->thread, f->hwnd, km, 0xE7, lp, false, down ? key_chars_pack(&ch, 1, false, sys) : 0);
+        uint64_t xc = down ? key_chars_pack(&ch, 1, false, sys) : 0;
+        if (tt_xembed_route_key(focus_hwnd, km, 0xE7, lp, xc)) return;   /* the focus is in a child of another process */
+        queue_input(f->thread, f->hwnd, km, 0xE7, lp, false, xc);
         return;
     }
     HANDLE hkl = w ? thread_hkl_of(w->thread) : (tt_thread_has_teb() ? thread_hkl_of(tt_ensure_thread()) : NULL);
@@ -1130,7 +1132,8 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
                 if (!f) f = w;
                 if (f && !raw_nolegacy(raw_kbd_rt)) {
                     LPARAM lp = 1 | ((LPARAM)sc << 16) | ((LPARAM)(was ? 1 : 0) << 30) | ((LPARAM)(down ? 0 : 1) << 31);
-                    queue_input(f->thread, f->hwnd, down ? WM_KEYDOWN : WM_KEYUP, 0x10, lp, false, 0);
+                    if (!tt_xembed_route_key(focus_hwnd, down ? WM_KEYDOWN : WM_KEYUP, 0x10, lp, 0))
+                        queue_input(f->thread, f->hwnd, down ? WM_KEYDOWN : WM_KEYUP, 0x10, lp, false, 0);
                 }
                 return;
             }
@@ -1142,7 +1145,9 @@ static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
         if (k.wVk && k.wVk < 256 &&
             any_ll_key_eaten((uint8_t)k.wVk, k.wScan, ext, down, false, (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0)) return;
         if (k.wVk && k.wVk < 256) set_key_state((uint8_t)k.wVk, down);
-        if (w && k.wVk && !raw_nolegacy(raw_kbd_rt)) queue_input(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, k.wVk, 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0));
+        LPARAM lp = 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0);
+        if (w && k.wVk && !raw_nolegacy(raw_kbd_rt) && !tt_xembed_route_key(focus_hwnd, up ? WM_KEYUP : WM_KEYDOWN, k.wVk, lp, 0))
+            queue_input(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, k.wVk, lp);
         return;
     }
 

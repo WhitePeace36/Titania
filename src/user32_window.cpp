@@ -2199,10 +2199,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
             update_pointer_mode();
         }
     }
-    {
-        HWND expected = h;
-        __atomic_compare_exchange_n(&wl_focus_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);   /* the compositor focuses another surface next */
-    }
+    raw_focus_clear(h);   /* the compositor focuses another surface next */
     {
         HWND expected = h;
         __atomic_compare_exchange_n(&capture_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);

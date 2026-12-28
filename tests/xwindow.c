@@ -919,6 +919,7 @@ static void test_dmabuf(void)
  * (WebView2/CEF hosting): its pixels on our toplevel's surface at its place (Wayland), its screen
  * coordinates through our window, mouse clicks and keys over it routed to its process */
 static volatile LONG kid_click = -1, kid_keys, kid_focus;
+static volatile LONG kid_other;   /* SendInput's KEYEVENTF_UNICODE and KEYEVENTF_SCANCODE (right Shift) keys (NH-33) */
 static LRESULT CALLBACK embed_kid_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     switch (m) {
@@ -935,7 +936,7 @@ static LRESULT CALLBACK embed_kid_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN: kid_click = (LONG)lp; SetFocus(h); return 0;
     case WM_SETFOCUS: kid_focus = 1; return 0;
     case WM_KILLFOCUS: kid_focus = 2; return 0;
-    case WM_KEYDOWN: if (wp == 'Q') kid_keys++; return 0;
+    case WM_KEYDOWN: if (wp == 'Q') kid_keys++; if (wp == VK_PACKET || wp == VK_SHIFT) kid_other++; return 0;
     case WM_SETCURSOR: SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_IBEAM)); return TRUE;   /* review 104b M2 */
     }
     return DefWindowProcW(h, m, wp, lp);
@@ -1043,11 +1044,13 @@ static int embed_kid(int argc, char **argv)
     SetEvent(ready);
     /* a click (and keys once it has the focus) from the parent's process */
     DWORD end = GetTickCount() + 15000;
-    while (kid_keys < 2 && (LONG)(end - GetTickCount()) > 0) pump_for(10);
+    while ((kid_keys < 2 || kid_other < 2) && (LONG)(end - GetTickCount()) > 0) pump_for(10);
     CHECK(kid_click == MAKELPARAM(30, 40));
     if (kid_click != MAKELPARAM(30, 40)) printf("embedded child: click at %ld (want 30,40)\n", kid_click);
     CHECK(GetFocus() == e);
     CHECK(kid_keys == 2);
+    CHECK(kid_other == 2);
+    if (kid_other != 2) printf("embedded child: %ld SendInput KEYEVENTF_UNICODE/SCANCODE keys (want 2)\n", kid_other);
     CHECK(GetCursor() == LoadCursorW(NULL, (LPCWSTR)IDC_IBEAM));
     /* moved: the parent's process shows it at the new place */
     MoveWindow(e, 150, 20, 100, 80, TRUE);
@@ -1162,6 +1165,12 @@ static void test_embed(int pixels)
     INPUT k[2] = { { INPUT_KEYBOARD }, { INPUT_KEYBOARD } };
     k[0].ki.wVk = 'Q'; k[1].ki.wVk = 'Q'; k[1].ki.dwFlags = KEYEVENTF_KEYUP;
     CHECK(SendInput(2, k, sizeof k[0]) == 2);
+    {   /* NH-33: the keys SendInput makes without a virtual key go to it too (bug: to our toplevel) */
+        INPUT x[4] = { { INPUT_KEYBOARD }, { INPUT_KEYBOARD }, { INPUT_KEYBOARD }, { INPUT_KEYBOARD } };
+        x[0].ki.wScan = 0x20AC; x[0].ki.dwFlags = KEYEVENTF_UNICODE; x[1].ki = x[0].ki; x[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+        x[2].ki.wScan = 0x36; x[2].ki.dwFlags = KEYEVENTF_SCANCODE; x[3].ki = x[2].ki; x[3].ki.dwFlags |= KEYEVENTF_KEYUP;
+        CHECK(SendInput(4, x, sizeof x[0]) == 4);
+    }
     CHECK(wait_event(ready, 20000));
     /* moved to x 150: shown there, not at the old place */
     if (pixels) {

@@ -1176,7 +1176,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     tt_wl_unlock();
     if (grab_win) tt_user_on_grab_end(grab_win);
     if (pwin && !grab_win) tt_user_on_pointer_buttons_lost();
-    if (kwin) tt_user_on_keys_lost(kwin, false);
+    if (kwin) tt_user_on_keys_lost(kwin);
     flush();
     /* listeners may still reference ww for in-flight events; leak the small struct (its buffers, lists and the
      * dmabuf feedback's format vectors are freed above). shortcut: one struct per destroyed window, freeing it

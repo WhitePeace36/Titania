@@ -3263,7 +3263,7 @@ void tt_user32::sync_toplevel(tt_window *w)
         if (old_wl) tt_wl_destroy(old_wl);
         w->wl_parked = false;   /* (a surface made later is shown and hidden again: review 107 R2-L3) */
         w->fullscreen = false; w->fs_pending = false; w->fs_req = 0;
-        if (wl_focus_hwnd == w->hwnd) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
+        raw_focus_clear(w->hwnd);
         pthread_mutex_lock(&input_state_lock);
         if (pointer_window == w) pointer_window = NULL;   /* no leave event comes for the surface that went */
         pthread_mutex_unlock(&input_state_lock);

@@ -18350,6 +18350,19 @@ src/kbdlayout.cpp                    ^test_deadlock_axis_hkl_1440\b
 src/user32_input.cpp                 ^test_deadlock_axis_hkl_1440\b
 tests/test_deadlock_axis_hkl_1440.c  ^test_deadlock_axis_hkl_1440\b
 tests/fake_deadlock_axis_1440.py     ^test_deadlock_axis_hkl_1440\b
+# test_deadlock_focus_1440: Deadlock Part 2 (key releases across focus handoffs, dead surfaces, raw input after a passive window) + NH-24/25/33
+src/user32_events.cpp                ^test_deadlock_focus_1440\b
+src/user32_window.cpp                ^test_deadlock_focus_1440 seat\b
+src/user32_misc.cpp                  ^test_deadlock_focus_1440 seat\b
+src/wayland_input.cpp                ^test_deadlock_focus_1440 (seat|menu)\b
+src/wayland_popup.cpp                ^test_deadlock_focus_1440 seat\b
+src/wlhints.cpp                      ^test_deadlock_focus_1440 (seat|menu)\b
+src/user32_xproc.cpp                 ^test_deadlock_focus_1440 xproc\b
+src/user32_rawinput.cpp              ^test_deadlock_focus_1440 xproc\b
+src/user32_rawinput.cpp              ^xwindow embed\b
+src/xinput.cpp                       ^test_deadlock_focus_1440 pad\b
+src/xusb.cpp                         ^test_deadlock_focus_1440 pad\b
+tests/test_deadlock_focus_1440.c     ^test_deadlock_focus_1440\b
 src/msctf.cpp                        ^test_tsf_ime_1440\b
 src/imm.cpp                          ^test_tsf_ime_1440\b
 src/tsf_ime_bridge.h                 ^test_tsf_ime_1440\b
