@@ -1875,8 +1875,9 @@ public:
     HRESULT WINAPI AddFileWithRanges(LPCWSTR RemoteUrl, LPCWSTR LocalName, DWORD RangeCount, BG_FILE_RANGE_ *Ranges) override
     {
         if (data_->type != 0 /* BG_JOB_TYPE_DOWNLOAD */) return E_NOTIMPL;
+        if (!RangeCount) return Ranges ? E_INVALIDARG : add_file(RemoteUrl, LocalName, {});
         size_t bytes = 0;
-        if (!RangeCount || !Ranges || !tt::checked_mul((size_t)RangeCount, sizeof(*Ranges), &bytes) || !tt_mem_readable(Ranges, bytes))
+        if (!Ranges || !tt::checked_mul((size_t)RangeCount, sizeof(*Ranges), &bytes) || !tt_mem_readable(Ranges, bytes))
             return E_INVALIDARG;
         if (RangeCount > 500) return BG_E_TOO_MANY_RANGES_IN_FILE_;
         std::vector<BG_FILE_RANGE_> ranges(Ranges, Ranges + RangeCount);
@@ -3284,7 +3285,8 @@ public:
     }
     HRESULT WINAPI CreateJob(LPCWSTR DisplayName, DWORD Type, GUID *pJobId, IBackgroundCopyJob_ **ppJob) override
     {
-        if (!DisplayName || !pJobId || !ppJob) return E_INVALIDARG;
+        if (!DisplayName || !pJobId || !ppJob)
+            return (HRESULT)0x800706F4u; /* HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER) */
         if (!tt_mem_writable(pJobId, sizeof(*pJobId)) || !tt_mem_writable(ppJob, sizeof(*ppJob))) return E_POINTER;
         *ppJob = nullptr;
         if (Type > 2u) return E_INVALIDARG;

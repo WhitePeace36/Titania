@@ -1169,10 +1169,10 @@ static void test_mpr(void)
         CHECK(pPropTW(1, 0, unc_w, btn_w, 2, 1) == ERROR_NOT_SUPPORTED, "WNetGetPropertyTextW short buf -> 50");
         CHECK(pPropTA(1, 0, unc_a, btn_a, 32, 1) == ERROR_NOT_SUPPORTED,
               "WNetGetPropertyTextA iButton=1 -> 50");
-        CHECK(pPropDW(NULL, 1, 0, unc_w, 1) == NO_ERROR && pPropDA(NULL, 1, 0, unc_a, 1) == NO_ERROR,
-              "WNetPropertyDialog UNC");
+        CHECK(pPropDW(NULL, 1, 0, unc_w, 1) == ERROR_NOT_SUPPORTED && pPropDA(NULL, 1, 0, unc_a, 1) == ERROR_NOT_SUPPORTED,
+              "WNetPropertyDialog UNC -> 50 (Win11 #95b)");
         WCHAR loc_w[] = L"Q:\\local";
-        CHECK(pPropDW(NULL, 1, 0, loc_w, 1) == ERROR_NOT_CONNECTED, "WNetPropertyDialog unconnected");
+        CHECK(pPropDW(NULL, 1, 0, loc_w, 1) == ERROR_NOT_SUPPORTED, "WNetPropertyDialog unconnected -> 50");
     }
     FreeLibrary(hMpr);
 }

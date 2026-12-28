@@ -6606,9 +6606,10 @@ static WINAPI HRESULT tt_WSDCreateUdpTransport(void **pp)
 }
 static WINAPI HRESULT tt_WSDGenerateFault(const WCHAR *code, const WCHAR *sub, const WCHAR *reason, const WCHAR *detail, void *ctx, void **ppFault)
 {
-    (void)ctx;
     if (!ppFault || !tt_mem_writable(ppFault, sizeof(*ppFault))) return HR_E_POINTER_;
     *ppFault = nullptr;
+    /* Win11 26100: pContext is [in] required IWSDXMLContext (NULL -> E_INVALIDARG) */
+    if (!ctx || !tt_probe_com_iface(ctx, 3, true)) return HR_E_INVALIDARG_;
     std::u16string sc, ssub, srsn, sdet;
     if (!code || !read_wstr_u16(code, sc, 4096) || sc.empty()) return HR_E_INVALIDARG_;
     if (sub && !read_wstr_u16(sub, ssub, 4096)) return HR_E_INVALIDARG_;

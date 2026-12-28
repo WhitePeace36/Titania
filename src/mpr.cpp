@@ -2490,21 +2490,6 @@ static DWORD mpr_save_conn_reg(HANDLE parent_key, const std::u16string &provider
     return e ? wnet_ret((DWORD)e) : WN_NO_ERROR_;
 }
 
-static bool mpr_is_net_path(const std::u16string &name)
-{
-    if (name.size() >= 2 && name[0] == u'\\' && name[1] == u'\\') return true;
-    if (name.size() >= 2 && name[1] == u':') {
-        std::u16string drv = name.substr(0, 2);
-        if (drv[0] >= u'a' && drv[0] <= u'z') drv[0] = (char16_t)(drv[0] - 32);
-        auto &st = mpr_state();
-        tt::ScopedLock lk(st.mu);
-        for (const auto &c : st.conns) {
-            if (ieq_u16(c.local_name, drv)) return true;
-        }
-    }
-    return false;
-}
-
 static WINAPI DWORD tt_WNetGetPropertyTextA(DWORD iButton, DWORD nPropSel, LPSTR lpszName,
                                             LPSTR lpszButtonName, DWORD nButtonNameLen, DWORD nType)
 {
@@ -2514,12 +2499,8 @@ static WINAPI DWORD tt_WNetGetPropertyTextA(DWORD iButton, DWORD nPropSel, LPSTR
 
 static WINAPI DWORD tt_WNetPropertyDialogA(HWND hwndParent, DWORD iButton, DWORD nPropSel, LPSTR lpszName, DWORD nType)
 {
-    (void)hwndParent; (void)iButton; (void)nPropSel;
-    if (!lpszName) return wnet_ret(WN_BAD_POINTER_);
-    std::u16string name;
-    if (!read_guest_astr_as_u16(lpszName, name, 2048)) return wnet_ret(WN_BAD_POINTER_);
-    if (name.empty() || nType < 1u || nType > 4u) return wnet_ret(WN_BAD_VALUE_);
-    return mpr_is_net_path(name) ? WN_NO_ERROR_ : wnet_ret(WN_NOT_CONNECTED_);
+    (void)hwndParent; (void)iButton; (void)nPropSel; (void)lpszName; (void)nType;
+    return wnet_ret(WN_NOT_SUPPORTED_);
 }
 
 static WINAPI DWORD tt_WNetFMXEditPerm(LPSTR lpDriveName, HWND hwndFMX, DWORD nDialogType)
@@ -2700,12 +2681,8 @@ static WINAPI DWORD tt_WNetGetPropertyTextW(DWORD iButton, DWORD nPropSel, LPWST
 }
 static WINAPI DWORD tt_WNetPropertyDialogW(HWND hwndParent, DWORD iButton, DWORD nPropSel, LPWSTR lpszFileName, DWORD nType)
 {
-    (void)hwndParent; (void)iButton; (void)nPropSel;
-    if (!lpszFileName) return wnet_ret(WN_BAD_POINTER_);
-    std::u16string name;
-    if (!read_guest_wstr(lpszFileName, name, 2048)) return wnet_ret(WN_BAD_POINTER_);
-    if (name.empty() || nType < 1u || nType > 4u) return wnet_ret(WN_BAD_VALUE_);
-    return mpr_is_net_path(name) ? WN_NO_ERROR_ : wnet_ret(WN_NOT_CONNECTED_);
+    (void)hwndParent; (void)iButton; (void)nPropSel; (void)lpszFileName; (void)nType;
+    return wnet_ret(WN_NOT_SUPPORTED_);
 }
 static WINAPI DWORD tt_WNetConnectionDialog2(HWND hwnd, DWORD dwType, LPWSTR lpHelpFile, DWORD nHelpContext)
 {

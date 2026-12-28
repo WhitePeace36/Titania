@@ -17,6 +17,9 @@
 #include <wincrypt.h>
 #include <winhttp.h>
 #include <http.h>
+#ifndef HTTP_CREATE_REQUEST_QUEUE_FLAG_CONTROLLER
+#define HTTP_CREATE_REQUEST_QUEUE_FLAG_CONTROLLER 0x00000002u
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1117,16 +1120,28 @@ static void test_httpapi_p0(void)
     }
     CHECK(HttpDeleteServiceConfiguration(NULL, HttpServiceConfigIPListenList, &ipl, sizeof(ipl), NULL) == NO_ERROR, "DeleteServiceConfig(IPListen)");
 
-    /* 5b. Create v2 server session, URL group, two queues (q1, q2) */
+    /* 5b. Create v2 server session, two URL groups, two controller queues (q1, q2) */
     HTTP_SERVER_SESSION_ID sid = 0;
-    HTTP_URL_GROUP_ID gid = 0;
-    HANDLE q1 = NULL, q2 = NULL;
+    HTTP_URL_GROUP_ID gid = 0, gid2 = 0;
+    HANDLE q1 = NULL, q2 = NULL, q_nc = NULL;
     CHECK(HttpCreateServerSession(ver, &sid, 0) == NO_ERROR, "HttpCreateServerSession");
-    CHECK(HttpCreateUrlGroup(sid, &gid, 0) == NO_ERROR, "HttpCreateUrlGroup");
-    CHECK(HttpCreateRequestQueue(ver, NULL, NULL, 0, &q1) == NO_ERROR && q1, "HttpCreateRequestQueue q1");
-    CHECK(HttpCreateRequestQueue(ver, NULL, NULL, 0, &q2) == NO_ERROR && q2, "HttpCreateRequestQueue q2");
+    CHECK(HttpCreateUrlGroup(sid, &gid, 0) == NO_ERROR, "HttpCreateUrlGroup gid");
+    CHECK(HttpCreateUrlGroup(sid, &gid2, 0) == NO_ERROR, "HttpCreateUrlGroup gid2");
+    CHECK(HttpCreateRequestQueue(ver, NULL, NULL, HTTP_CREATE_REQUEST_QUEUE_FLAG_CONTROLLER, &q1) == NO_ERROR && q1, "HttpCreateRequestQueue q1");
+    CHECK(HttpCreateRequestQueue(ver, NULL, NULL, HTTP_CREATE_REQUEST_QUEUE_FLAG_CONTROLLER, &q2) == NO_ERROR && q2, "HttpCreateRequestQueue q2");
+    CHECK(HttpCreateRequestQueue(ver, NULL, NULL, 0, &q_nc) == NO_ERROR && q_nc, "HttpCreateRequestQueue q_nc");
+    {
+        OVERLAPPED ncov = {0};
+        ncov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        CHECK(HttpWaitForDemandStart(q_nc, &ncov) == ERROR_INVALID_ID_AUTHORITY,
+              "HttpWaitForDemandStart(non-controller) -> 1343 (Win11 #95c)");
+        CloseHandle(ncov.hEvent);
+        HttpCloseRequestQueue(q_nc);
+    }
     HTTP_BINDING_INFO bi = { {1}, q1 };
     CHECK(HttpSetUrlGroupProperty(gid, HttpServerBindingProperty, &bi, sizeof(bi)) == NO_ERROR, "Bind UrlGroup->q1");
+    HTTP_BINDING_INFO bi2 = { {1}, q2 };
+    CHECK(HttpSetUrlGroupProperty(gid2, HttpServerBindingProperty, &bi2, sizeof(bi2)) == NO_ERROR, "Bind UrlGroup2->q2");
 
     uint16_t port = pick_free_port();
     WCHAR url[128];
@@ -1213,8 +1228,10 @@ static void test_httpapi_p0(void)
         delegate_fn pDelegate = (delegate_fn)(void *)GetProcAddress(hhttp, "HttpDelegateRequest");
         CHECK(pDelegate != NULL, "HttpDelegateRequest export");
         if (pDelegate) {
-            del_rc = pDelegate(q1, q2, ((PHTTP_REQUEST)rbuf)->RequestId, 0, 0);
-            CHECK(del_rc == NO_ERROR, "HttpDelegateRequest(q1->q2): %lu", del_rc);
+            CHECK(pDelegate(q1, q2, ((PHTTP_REQUEST)rbuf)->RequestId, 0, 0) == ERROR_INVALID_PARAMETER,
+                  "HttpDelegateRequest(gid=0) -> 87 (Win11 #95c)");
+            del_rc = pDelegate(q1, q2, ((PHTTP_REQUEST)rbuf)->RequestId, gid2, 0);
+            CHECK(del_rc == NO_ERROR, "HttpDelegateRequest(q1->q2, gid2): %lu", del_rc);
         }
     }
     CHECK(WaitForSingleObject(dth, 3000) == WAIT_OBJECT_0 && da.rc == NO_ERROR,
@@ -1269,7 +1286,7 @@ static void test_httpapi_p0(void)
                 CHECK(brc == ERROR_IO_PENDING, "Pending body read before delegate should be 997, got %lu", brc);
                 typedef ULONG (WINAPI *delegate_fn)(HANDLE, HANDLE, HTTP_REQUEST_ID, HTTP_URL_GROUP_ID, ULONG);
                 delegate_fn pDel = (delegate_fn)(void *)GetProcAddress(GetModuleHandleA("httpapi.dll"), "HttpDelegateRequest");
-                CHECK(pDel && pDel(q1, q2, ((PHTTP_REQUEST)rbuf)->RequestId, 0, 0) == NO_ERROR, "Delegate with pending body_op");
+                CHECK(pDel && pDel(q1, q2, ((PHTTP_REQUEST)rbuf)->RequestId, gid2, 0) == NO_ERROR, "Delegate with pending body_op");
                 if (brc == ERROR_IO_PENDING) {
                     CHECK(WaitForSingleObject(bov.hEvent, 2000) == WAIT_OBJECT_0, "Delegated body_op did not complete!");
                     DWORD bx = 0;
@@ -1392,6 +1409,7 @@ static void test_httpapi_p0(void)
           "Shutdown should abort DemandStart with 995, got %lu", da2.rc);
     CloseHandle(dth2);
 
+    HttpCloseUrlGroup(gid2);
     HttpCloseUrlGroup(gid);
     HttpCloseServerSession(sid);
     HttpCloseRequestQueue(q1);

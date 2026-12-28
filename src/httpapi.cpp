@@ -102,6 +102,7 @@ constexpr ULONG ERR_DLL_INIT_FAILED     = 1114;
 constexpr ULONG ERR_CONNECTION_INVALID  = 1229;
 constexpr ULONG ERR_INVALID_DLL         = 1154;
 constexpr ULONG ERR_REVISION_MISMATCH   = 1306;
+constexpr ULONG ERR_INVALID_ID_AUTHORITY = 1343;
 
 constexpr DWORD ST_PENDING                  = 0x00000103u;
 constexpr DWORD ST_BUFFER_OVERFLOW          = 0x80000005u;
@@ -1278,6 +1279,7 @@ struct HttpQueue {
     tt_object *obj = nullptr;          /* owning TT_OBJ_CUSTOM */
     std::string name_lower;            /* optional named queue (v2) */
     bool v2 = false;
+    bool controller = false;
     bool shutdown = false;
     bool closed = false;
     bool enabled = true;
@@ -5218,6 +5220,7 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
     }
     q->obj = o;
     q->v2 = true;
+    q->controller = (flags & HTTP_CREATE_RQ_CONTROLLER) != 0;
     q->name_lower = std::move(name_lower);
     o->u.custom.data = q;
     o->u.custom.kind = TT_HTTP_QUEUE_KIND;
@@ -6347,6 +6350,10 @@ static WINAPI ULONG tt_HttpWaitForDemandStart(HANDLE queue, void *ov)
         pthread_mutex_unlock(&g_mu);
         return ERR_INVALID_PARAMETER;
     }
+    if (!q->controller) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_INVALID_ID_AUTHORITY;
+    }
     if (q->shutdown) {
         pthread_mutex_unlock(&g_mu);
         return ERR_OPERATION_ABORTED;
@@ -6522,7 +6529,8 @@ static ULONG delegate_request_impl(HANDLE src_queue, HANDLE dst_queue, uint64_t 
         pthread_mutex_unlock(&g_mu);
         return ERR_OPERATION_ABORTED;
     }
-    if (url_group_id != 0 && !find_group_locked(url_group_id)) {
+    HttpUrlGroup *dst_g = url_group_id ? find_group_locked(url_group_id) : nullptr;
+    if (!dst_g || dst_g->queue != dst_q) {
         pthread_mutex_unlock(&g_mu);
         return ERR_INVALID_PARAMETER;
     }

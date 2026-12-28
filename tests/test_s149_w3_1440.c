@@ -533,10 +533,10 @@ static void test_mpr(void)
         CHECK(fDirA(NULL, dir_a, 1) == ERROR_NOT_SUPPORTED && GetLastError() == ERROR_NOT_SUPPORTED,
               "WNetDirectoryNotifyA(op1) -> 50");
 
-        /* General MPR dialog contract still intact */
+        /* Win11 26100 (mpr_dir_dlg): WNetPropertyDialogW returns ERROR_NOT_SUPPORTED (50) */
         WCHAR loc_w[] = L"Q:\\local";
-        CHECK(fDlgW(NULL, 1, 0, unc_w, 1) == NO_ERROR, "WNetPropertyDialogW(UNC)");
-        CHECK(fDlgW(NULL, 1, 0, loc_w, 1) == ERROR_NOT_CONNECTED, "WNetPropertyDialogW(local)");
+        CHECK(fDlgW(NULL, 1, 0, unc_w, 1) == ERROR_NOT_SUPPORTED, "WNetPropertyDialogW(UNC) -> 50");
+        CHECK(fDlgW(NULL, 1, 0, loc_w, 1) == ERROR_NOT_SUPPORTED, "WNetPropertyDialogW(local) -> 50");
     }
     FreeLibrary(hmpr);
 }

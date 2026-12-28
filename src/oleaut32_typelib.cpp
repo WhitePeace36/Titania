@@ -20,6 +20,7 @@
 #include "titania.h"
 #include "util/fd_io.h"
 #include "oaidl.h"
+#include "ndr.h"
 #include "util/guid.h"
 #include "util/reg_list.h"
 #include "util/com_alloc.h"
@@ -43,6 +44,16 @@
 #include <vector>
 #include <new>
 
+extern "C" {
+WINAPI ULONG tt_BSTR_UserSize(ULONG *flags, ULONG start, BSTR *s);
+WINAPI unsigned char *tt_BSTR_UserMarshal(ULONG *flags, unsigned char *buf, BSTR *s);
+WINAPI unsigned char *tt_BSTR_UserUnmarshal(ULONG *flags, unsigned char *buf, BSTR *s);
+WINAPI ULONG tt_VARIANT_UserSize(ULONG *flags, ULONG start, VARIANT *v);
+WINAPI unsigned char *tt_VARIANT_UserMarshal(ULONG *flags, unsigned char *buf, VARIANT *v);
+WINAPI unsigned char *tt_VARIANT_UserUnmarshal(ULONG *flags, unsigned char *buf, VARIANT *v);
+WINAPI void tt_VARIANT_UserFree(ULONG *flags, VARIANT *v);
+}
+
 namespace {
 template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
@@ -60,7 +71,8 @@ constexpr HRESULT TYPE_E_ELEMENTNOTFOUND = (HRESULT)0x8002802B, TYPE_E_REGISTRYA
     TYPE_E_BADMODULEKIND = (HRESULT)0x800288BD, TYPE_E_WRONGTYPEKIND = (HRESULT)0x8002802A, TYPE_E_TYPEMISMATCH = (HRESULT)0x80028CA0,
     DISP_E_BADPARAMCOUNT = (HRESULT)0x8002000E, DISP_E_PARAMNOTOPTIONAL = (HRESULT)0x8002000F, DISP_E_PARAMNOTFOUND = (HRESULT)0x80020004,
     DISP_E_NONAMEDARGS = (HRESULT)0x80020007, DISP_E_NOTACOLLECTION = (HRESULT)0x80020011, DISP_E_BADCALLEE = (HRESULT)0x80020010,
-    DISP_E_EXCEPTION = (HRESULT)0x80020009, DISP_E_UNKNOWNINTERFACE = (HRESULT)0x80020001, TYPE_E_DLLFUNCTIONNOTFOUND = (HRESULT)0x8002802F;
+    DISP_E_EXCEPTION = (HRESULT)0x80020009, DISP_E_UNKNOWNINTERFACE = (HRESULT)0x80020001, TYPE_E_DLLFUNCTIONNOTFOUND = (HRESULT)0x8002802F,
+    STG_E_SEEKERROR_TLB = (HRESULT)0x80030019, STG_E_READFAULT_TLB = (HRESULT)0x8003001E;
 constexpr DWORD REGKIND_DEFAULT = 0, REGKIND_REGISTER = 1, REGKIND_NONE = 2;
 constexpr int MAX_DEPTH = 16;   /* aliases, pointers, imports */
 constexpr USHORT MAX_DIMS = 64;  /* of a C array */
@@ -126,6 +138,7 @@ struct Reader {
     Lib &L;
     bool bad = false;
     bool oom = false;
+    HRESULT err = TYPE_E_CANTLOADLIBRARY;
     /* parsed type descriptions by offset / 8 (review 110-2 F7: one lookup each, not a scan): the copy, how many
      * levels it has below it (counted against MAX_DEPTH wherever it is reused), 0 unseen / 1 being read / 2 read */
     struct Memo { TYPEDESC *td; uint8_t state, height; };
@@ -174,7 +187,7 @@ struct Reader {
     }
     const WCHAR *string(int32_t off)
     {
-        if (off == -1) return nullptr;
+        if (off < 0) return nullptr;
         if (!seg(S_STRING, off, 2)) { bad = true; return nullptr; }
         size_t at = (size_t)L.seg_off[S_STRING] + (size_t)off, len = u16(at);
         if (!seg(S_STRING, (int64_t)off + 2, (int64_t)len)) { bad = true; return nullptr; }
@@ -340,10 +353,14 @@ bool Reader::type(int idx, Type &t)
     int32_t cel = i32(ti + 0x18), nf = cel & 0xFFFF, nv = (int32_t)((uint32_t)cel >> 16);
     if (!nf && !nv) return true;
     int32_t mo = i32(ti + 4);
-    if (!in(mo, 4)) return false;
+    if (mo < 0 || (uint64_t)mo > n()) { err = STG_E_SEEKERROR_TLB; return false; }
+    if (!in(mo, 4)) { err = STG_E_READFAULT_TLB; return false; }
     int32_t infolen = i32((size_t)mo);
     int64_t rec = (int64_t)mo + 4, tot = nf + nv;
-    if (infolen < 0 || !in(rec, infolen) || !in(rec + infolen, tot * 12)) return false;
+    if (infolen < 0 || !in(rec, infolen) || !in(rec + infolen, tot * 12)) {
+        err = (infolen < 0) ? STG_E_SEEKERROR_TLB : STG_E_READFAULT_TLB;
+        return false;
+    }
     size_t tail = (size_t)(rec + infolen);
     for (int64_t i = 0; i < tot; i++) {
         int32_t off = i32(tail + 8 * (size_t)tot + 4 * (size_t)i);
@@ -421,16 +438,19 @@ bool Reader::type(int idx, Type &t)
 
 bool Reader::parse()
 {
-    if (n() < 0x54 || i32(0) != 0x5446534D) return false;   /* "MSFT" */
+    if (n() < 4 || i32(0) != 0x5446534D) return false;   /* "MSFT" */
+    if (n() < 0x54) { err = STG_E_READFAULT_TLB; return false; }
     int32_t varflags = i32(0x14), ntypes = i32(0x20);
     L.syskind = varflags & 0xF;
     if (L.syskind > SYS_WIN64 || ntypes < 0 || ntypes > 0xFFFF) return false;
     size_t seg0 = 0x54 + ((varflags & 0x100) ? 4 : 0) + (size_t)ntypes * 4;
-    if (!in((int64_t)seg0, 15 * 16)) return false;
+    if (seg0 > n()) { err = STG_E_SEEKERROR_TLB; return false; }
+    if (!in((int64_t)seg0, 15 * 16)) { err = STG_E_READFAULT_TLB; return false; }
     for (int s = 0; s < 15; s++) {
         int32_t o = i32(seg0 + s * 16u), l = i32(seg0 + s * 16u + 4);
-        if (o == -1 || l <= 0) { L.seg_off[s] = -1; L.seg_len[s] = 0; continue; }
-        if (!in(o, l)) return false;
+        if (o == -1 || l == 0) { L.seg_off[s] = -1; L.seg_len[s] = 0; continue; }
+        if (o < 0 || l < 0 || (uint64_t)o > n()) { err = STG_E_SEEKERROR_TLB; return false; }
+        if (!in(o, l)) { err = STG_E_READFAULT_TLB; return false; }
         L.seg_off[s] = o; L.seg_len[s] = l;
     }
     if (ntypes > 0 && !seg(S_TYPEINFO, 0, (int64_t)ntypes * 0x64)) return false;
@@ -2606,7 +2626,7 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
         HRESULT hr = file_bytes(full.c_str(), res, tl->L.d);
         Reader rd(tl->L);
         if (hr >= 0 && !rd.parse()) {
-            hr = rd.oom ? E_OUTOFMEMORY : TYPE_E_CANTLOADLIBRARY;
+            hr = rd.oom ? E_OUTOFMEMORY : rd.err;
             if (!rd.oom) TT_TRACE("oleaut32: %s is no type library Titania can read\n", tt::U8(full.c_str()).c_str());
         }
         if (hr < 0) { delete tl; return hr; }
@@ -3484,6 +3504,15 @@ struct PsoaWr {
     tt::TryBuf buf;
     bool ok = true;
     void bytes(const void *p, size_t n) { if (ok && n && !buf.append(p, n)) ok = false; }
+    void align(size_t a)
+    {
+        if (!ok || a <= 1) return;
+        size_t rem = buf.size() & (a - 1);
+        if (rem) {
+            uint8_t z[8] = {};
+            bytes(z, a - rem);
+        }
+    }
     void u8(uint8_t v) { bytes(&v, 1); }
     void u16(uint16_t v) { bytes(&v, 2); }
     void u32(uint32_t v) { bytes(&v, 4); }
@@ -3637,6 +3666,13 @@ struct PsoaRd {
         if (!ok || n > len - pos) { ok = false; return; }
         if (n) memcpy(dst, p + pos, n);
         pos += n;
+    }
+    void align(size_t a)
+    {
+        if (!ok || a <= 1) return;
+        size_t next = (pos + a - 1) & ~(a - 1);
+        if (next < pos || next > len) { ok = false; return; }
+        pos = next;
     }
     uint8_t u8() { uint8_t v = 0; bytes(&v, 1); return v; }
     uint16_t u16() { uint16_t v = 0; bytes(&v, 2); return v; }
@@ -3877,6 +3913,212 @@ static void psoa_free_val(VARTYPE vt, void *ptr)
 }
 
 /* ---- PSOAProxyBuffer ---- */
+/* ---- MS-OAUT NDR helpers for IDispatch (CLSID_PSDispatch / CLSID_PSOAInterface slots 3..6) ---- */
+static __attribute__((noinline)) void psoa_disp_rpc_raise(DWORD code)
+{
+    auto p = fn<void (WINAPI *)(LONG)>("rpcrt4", "RpcRaiseException");
+    if (p) p((LONG)code);
+}
+
+static void psoa_ndr_marshal_variant(PsoaWr &w, const VARIANT &v)
+{
+    w.align(8);
+    if (!w.ok) return;
+    ULONG fl = 3u /* MSHCTX_INPROC */;
+    VARIANT vc = v;
+    struct SzA { ULONG *fl; VARIANT *v; ULONG sz; } sza{ &fl, &vc, 0 };
+    DWORD code = 0;
+    if (!tt_seh_guard([](void *p) { auto *a = (SzA *)p; a->sz = tt_VARIANT_UserSize(a->fl, 0, a->v); }, &sza, nullptr, nullptr, &code) ||
+        !sza.sz || (size_t)sza.sz > SIZE_MAX - 7u) {
+        w.ok = false;
+        return;
+    }
+    size_t nq = ((size_t)sza.sz + 7u) / 8u;
+    if (!tt::try_alloc_probe(nq * 8u)) { w.ok = false; return; }
+    std::vector<uint64_t> tmp(nq, 0);
+    auto *buf = reinterpret_cast<unsigned char *>(tmp.data());
+    MIDL_STUB_MESSAGE_ sm{};
+    sm.BufferStart = buf;
+    sm.BufferEnd = buf + sza.sz;
+    USER_MARSHAL_CB_ cb{};
+    cb.Flags = fl;
+    cb.pStubMsg = &sm;
+    cb.Signature = 0x55535243u;
+    struct MrA { ULONG *fl; unsigned char *b; VARIANT *v; unsigned char *end; } mra{ &cb.Flags, buf, &vc, nullptr };
+    if (!tt_seh_guard([](void *p) { auto *a = (MrA *)p; a->end = tt_VARIANT_UserMarshal(a->fl, a->b, a->v); }, &mra, nullptr, nullptr, &code) ||
+        !mra.end || mra.end < buf || mra.end > buf + sza.sz) {
+        w.ok = false;
+        return;
+    }
+    w.bytes(buf, (size_t)(mra.end - buf));
+}
+
+static void psoa_ndr_unmarshal_variant(PsoaRd &r, VARIANT &out, DWORD *rpc_exc = nullptr)
+{
+    r.align(8);
+    if (!r.ok || r.pos >= r.len) {
+        r.ok = false;
+        if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+        return;
+    }
+    size_t rem = r.len - r.pos;
+    std::vector<uint64_t> aligned_copy;
+    unsigned char *src = nullptr;
+    if (((uintptr_t)(r.p + r.pos) & 7u) == 0) {
+        src = const_cast<unsigned char *>(r.p + r.pos);
+    } else {
+        if (rem > SIZE_MAX - 7u) { r.ok = false; if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_S_OUT_OF_MEMORY; return; }
+        size_t nq = (rem + 7u) / 8u;
+        if (!tt::try_alloc_probe(nq * 8u)) { r.ok = false; if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_S_OUT_OF_MEMORY; return; }
+        aligned_copy.assign(nq, 0);
+        memcpy(aligned_copy.data(), r.p + r.pos, rem);
+        src = reinterpret_cast<unsigned char *>(aligned_copy.data());
+    }
+    MIDL_STUB_MESSAGE_ sm{};
+    sm.BufferStart = src;
+    sm.BufferEnd = src + rem;
+    USER_MARSHAL_CB_ cb{};
+    cb.Flags = 3u /* MSHCTX_INPROC */;
+    cb.pStubMsg = &sm;
+    cb.Signature = 0x55535243u;
+    struct UmA { ULONG *fl; unsigned char *b; VARIANT *v; unsigned char *end; } uma{ &cb.Flags, src, &out, nullptr };
+    DWORD code = 0;
+    if (!tt_seh_guard([](void *p) { auto *a = (UmA *)p; a->end = tt_VARIANT_UserUnmarshal(a->fl, a->b, a->v); }, &uma, nullptr, nullptr, &code)) {
+        r.ok = false;
+        if (rpc_exc && !*rpc_exc) *rpc_exc = code ? code : ndr::RPC_X_BAD_STUB_DATA;
+        return;
+    }
+    if (!uma.end || uma.end < src || uma.end > src + rem) {
+        r.ok = false;
+        if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+        return;
+    }
+    r.pos += (size_t)(uma.end - src);
+}
+
+static void psoa_ndr_marshal_bstr(PsoaWr &w, BSTR s)
+{
+    w.align(4);
+    if (!w.ok) return;
+    ULONG fl = 3u /* MSHCTX_INPROC */;
+    BSTR sc = s;
+    struct SzA { ULONG *fl; BSTR *s; ULONG sz; } sza{ &fl, &sc, 0 };
+    DWORD code = 0;
+    if (!tt_seh_guard([](void *p) { auto *a = (SzA *)p; a->sz = tt_BSTR_UserSize(a->fl, 0, a->s); }, &sza, nullptr, nullptr, &code) ||
+        !sza.sz || (size_t)sza.sz > SIZE_MAX - 3u) {
+        w.ok = false;
+        return;
+    }
+    size_t nd = ((size_t)sza.sz + 3u) / 4u;
+    if (!tt::try_alloc_probe(nd * 4u)) { w.ok = false; return; }
+    std::vector<uint32_t> tmp(nd, 0);
+    auto *buf = reinterpret_cast<unsigned char *>(tmp.data());
+    MIDL_STUB_MESSAGE_ sm{};
+    sm.BufferStart = buf;
+    sm.BufferEnd = buf + sza.sz;
+    USER_MARSHAL_CB_ cb{};
+    cb.Flags = fl;
+    cb.pStubMsg = &sm;
+    cb.Signature = 0x55535243u;
+    struct MrA { ULONG *fl; unsigned char *b; BSTR *s; unsigned char *end; } mra{ &cb.Flags, buf, &sc, nullptr };
+    if (!tt_seh_guard([](void *p) { auto *a = (MrA *)p; a->end = tt_BSTR_UserMarshal(a->fl, a->b, a->s); }, &mra, nullptr, nullptr, &code) ||
+        !mra.end || mra.end < buf || mra.end > buf + sza.sz) {
+        w.ok = false;
+        return;
+    }
+    w.bytes(buf, (size_t)(mra.end - buf));
+}
+
+static BSTR psoa_ndr_unmarshal_bstr(PsoaRd &r, DWORD *rpc_exc = nullptr)
+{
+    r.align(4);
+    if (!r.ok || r.pos >= r.len) {
+        r.ok = false;
+        if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+        return nullptr;
+    }
+    size_t rem = r.len - r.pos;
+    std::vector<uint32_t> aligned_copy;
+    unsigned char *src = nullptr;
+    if (((uintptr_t)(r.p + r.pos) & 3u) == 0) {
+        src = const_cast<unsigned char *>(r.p + r.pos);
+    } else {
+        if (rem > SIZE_MAX - 3u) { r.ok = false; if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_S_OUT_OF_MEMORY; return nullptr; }
+        size_t nd = (rem + 3u) / 4u;
+        if (!tt::try_alloc_probe(nd * 4u)) { r.ok = false; if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_S_OUT_OF_MEMORY; return nullptr; }
+        aligned_copy.assign(nd, 0);
+        memcpy(aligned_copy.data(), r.p + r.pos, rem);
+        src = reinterpret_cast<unsigned char *>(aligned_copy.data());
+    }
+    MIDL_STUB_MESSAGE_ sm{};
+    sm.BufferStart = src;
+    sm.BufferEnd = src + rem;
+    USER_MARSHAL_CB_ cb{};
+    cb.Flags = 3u /* MSHCTX_INPROC */;
+    cb.pStubMsg = &sm;
+    cb.Signature = 0x55535243u;
+    BSTR out = nullptr;
+    struct UmA { ULONG *fl; unsigned char *b; BSTR *s; unsigned char *end; } uma{ &cb.Flags, src, &out, nullptr };
+    DWORD code = 0;
+    if (!tt_seh_guard([](void *p) { auto *a = (UmA *)p; a->end = tt_BSTR_UserUnmarshal(a->fl, a->b, a->s); }, &uma, nullptr, nullptr, &code)) {
+        tt_SysFreeString(out);
+        r.ok = false;
+        if (rpc_exc && !*rpc_exc) *rpc_exc = code ? code : ndr::RPC_X_BAD_STUB_DATA;
+        return nullptr;
+    }
+    if (!uma.end || uma.end < src || uma.end > src + rem) {
+        tt_SysFreeString(out);
+        r.ok = false;
+        if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+        return nullptr;
+    }
+    r.pos += (size_t)(uma.end - src);
+    return out;
+}
+
+static void psoa_ndr_marshal_lpolestr(PsoaWr &w, const WCHAR *s)
+{
+    w.align(4);
+    if (!w.ok || !s) return;
+    size_t n = 0, nb = 0;
+    if (!tt_peek_len(s, &n) || n >= UINT32_MAX / 2u || !tt::checked_mul(n + 1u, sizeof(WCHAR), &nb)) { w.ok = false; return; }
+    uint32_t cnt = (uint32_t)(n + 1u);
+    w.u32(cnt); w.u32(0u); w.u32(cnt);
+    std::unique_ptr<WCHAR[]> tmp(new (std::nothrow) WCHAR[cnt]);
+    if (!tmp || (n && !tt_peek_copy(tmp.get(), s, n * sizeof(WCHAR)))) { w.ok = false; return; }
+    tmp[n] = 0;
+    w.bytes(tmp.get(), nb);
+}
+
+static std::u16string psoa_ndr_unmarshal_lpolestr(PsoaRd &r, DWORD *rpc_exc = nullptr)
+{
+    std::u16string out;
+    r.align(4);
+    uint32_t max_c = r.u32(), off = r.u32(), act_c = r.u32();
+    if (!r.ok || off != 0 || act_c == 0 || act_c > max_c) {
+        r.ok = false;
+        if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+        return out;
+    }
+    size_t nb = 0;
+    if (!tt::checked_mul((size_t)act_c, sizeof(char16_t), &nb) || nb > r.len - r.pos || !tt::try_alloc_probe(nb)) {
+        r.ok = false;
+        if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+        return out;
+    }
+    out.resize(act_c);
+    memcpy(out.data(), r.p + r.pos, nb);
+    r.pos += nb;
+    if (out.back() != 0) {
+        r.ok = false;
+        if (rpc_exc && !*rpc_exc) *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+        out.clear();
+        return out;
+    }
+    out.pop_back();
+    return out;
+}
+
 class PSOAProxyBuffer final : public tt::Com<PSOAProxyBuffer, IRpcProxyBuffer_oa> {
 public:
     struct ItfSub { void *const *vtbl; PSOAProxyBuffer *owner; };
@@ -4013,12 +4255,24 @@ private:
                            !tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &nb) || !tt_mem_readable(names, nb) ||
                            !tt::checked_mul((size_t)cNames, sizeof(DISPID), &ib) || !tt_mem_writable(rgDispId, ib)))
                 return E_POINTER;
-            PsoaWr w; w.guid(g); w.u32(lcid); w.u32(cNames);
-            for (UINT i = 0; i < cNames && w.ok; i++) w.wstr(names[i]);
+            std::vector<WCHAR *> name_ptrs;
+            if (cNames) {
+                if ((size_t)cNames > name_ptrs.max_size() || !tt::try_alloc_probe(nb)) return E_OUTOFMEMORY;
+                name_ptrs.resize(cNames, nullptr);
+                if (!tt_peek_copy(name_ptrs.data(), names, nb)) return E_POINTER;
+            }
+            PsoaWr w;
+            w.guid(g);
+            w.u32(cNames); /* rgszNames conformant max_count */
+            for (UINT i = 0; i < cNames && w.ok; i++) w.u32(name_ptrs[i] ? (0x00020000u + i * 4u) : 0u);
+            for (UINT i = 0; i < cNames && w.ok; i++) if (name_ptrs[i]) psoa_ndr_marshal_lpolestr(w, name_ptrs[i]);
+            w.align(4); w.u32(cNames); w.u32(lcid);
             tt::TryBuf rep;
             HRESULT hr = send_call(5, w, rep);
             if (hr < 0) return hr;
             PsoaRd r(rep.data(), rep.size());
+            uint32_t out_max = r.u32();
+            if (!r.ok || out_max != cNames) return E_UNEXPECTED_OA;
             for (UINT i = 0; i < cNames && r.ok; i++) rgDispId[i] = (DISPID)r.u32();
             HRESULT rhr = (HRESULT)r.u32();
             return r.ok ? rhr : E_UNEXPECTED_OA;
@@ -4045,33 +4299,53 @@ private:
                 return E_INVALIDARG;
             if (dpc.cNamedArgs && (!dpc.rgdispidNamedArgs || !tt::checked_mul((size_t)dpc.cNamedArgs, sizeof(DISPID), &nab) || !tt_mem_readable(dpc.rgdispidNamedArgs, nab)))
                 return E_INVALIDARG;
+            uint32_t dwFlags = (uint32_t)wFlags | (res ? 0u : 0x00020000u) | (ei ? 0u : 0x00040000u) | (argerr ? 0u : 0x00080000u);
+            uint32_t rgv_ref = (dpc.cArgs && dpc.rgvarg) ? 0x00020000u : 0u;
+            uint32_t rgn_ref = (dpc.cNamedArgs && dpc.rgdispidNamedArgs) ? 0x00020004u : 0u;
             PsoaWr w;
-            w.u32((uint32_t)dispId); w.guid(g); w.u32(lcid); w.u16(wFlags);
-            w.u8(res ? 1 : 0); w.u8(ei ? 1 : 0); w.u8(argerr ? 1 : 0);
-            w.u32(dpc.cArgs); w.u32(dpc.cNamedArgs);
-            for (UINT i = 0; i < dpc.cNamedArgs && w.ok; i++) w.u32((uint32_t)dpc.rgdispidNamedArgs[i]);
-            for (UINT i = 0; i < dpc.cArgs && w.ok; i++) w.variant(dpc.rgvarg[i]);
+            w.u32((uint32_t)dispId); w.guid(g); w.u32(lcid); w.u32(dwFlags);
+            w.u32(rgv_ref); w.u32(rgn_ref); w.u32(dpc.cArgs); w.u32(dpc.cNamedArgs);
+            if (rgv_ref) {
+                w.u32(dpc.cArgs);
+                for (UINT i = 0; i < dpc.cArgs && w.ok; i++) psoa_ndr_marshal_variant(w, dpc.rgvarg[i]);
+            }
+            if (rgn_ref) {
+                w.align(4);
+                w.u32(dpc.cNamedArgs);
+                for (UINT i = 0; i < dpc.cNamedArgs && w.ok; i++) w.u32((uint32_t)dpc.rgdispidNamedArgs[i]);
+            }
+            w.align(4);
+            w.u32(0u); /* cVarRef */
+            w.u32(0u); /* rgVarRefIdx max_count */
+            w.u32(0u); /* rgVarRef max_count */
             tt::TryBuf rep;
             HRESULT hr = send_call(6, w, rep);
             if (hr < 0) return hr;
             PsoaRd r(rep.data(), rep.size());
-            uint8_t has_res = r.u8();
-            if (has_res) {
-                VARIANT rv{}; r.variant(rv);
-                if (r.ok && res && tt_mem_writable(res, sizeof *res)) memcpy(res, &rv, sizeof rv);
-                else tt_VariantClear(&rv);
+            ULONG ufl = 3u /* MSHCTX_INPROC */;
+            VARIANT rv{}; tt_VariantInit(&rv);
+            psoa_ndr_unmarshal_variant(r, rv);
+            if (r.ok && res && tt_mem_writable(res, sizeof *res)) memcpy(res, &rv, sizeof rv);
+            else tt_VARIANT_UserFree(&ufl, &rv);
+            r.align(4);
+            EXCEPINFO e{};
+            e.wCode = r.u16(); (void)r.u16();
+            e.bstrSource = psoa_ndr_unmarshal_bstr(r);
+            e.bstrDescription = psoa_ndr_unmarshal_bstr(r);
+            e.bstrHelpFile = psoa_ndr_unmarshal_bstr(r);
+            r.align(4);
+            e.dwHelpContext = r.u32(); (void)r.u32(); (void)r.u32(); e.scode = (SCODE)r.u32();
+            if (r.ok && ei && tt_mem_writable(ei, sizeof *ei)) memcpy(ei, &e, sizeof e);
+            else { tt_SysFreeString(e.bstrSource); tt_SysFreeString(e.bstrDescription); tt_SysFreeString(e.bstrHelpFile); }
+            uint32_t ae = r.u32();
+            if (r.ok && argerr && tt_mem_writable(argerr, sizeof *argerr)) *argerr = ae;
+            uint32_t vref_cnt = r.u32();
+            for (uint32_t i = 0; i < vref_cnt && r.ok; i++) {
+                VARIANT tmp{}; tt_VariantInit(&tmp);
+                psoa_ndr_unmarshal_variant(r, tmp);
+                tt_VARIANT_UserFree(&ufl, &tmp);
             }
-            uint8_t has_ei = r.u8();
-            if (has_ei) {
-                EXCEPINFO e{};
-                e.wCode = r.u16(); e.bstrSource = r.bstr(); e.bstrDescription = r.bstr();
-                e.bstrHelpFile = r.bstr(); e.dwHelpContext = r.u32(); e.scode = (SCODE)r.u32();
-                if (r.ok && ei && tt_mem_writable(ei, sizeof *ei)) memcpy(ei, &e, sizeof e);
-                else { tt_SysFreeString(e.bstrSource); tt_SysFreeString(e.bstrDescription); tt_SysFreeString(e.bstrHelpFile); }
-            }
-            uint8_t has_ae = r.u8();
-            uint32_t ae = has_ae ? r.u32() : 0;
-            if (r.ok && has_ae && argerr && tt_mem_writable(argerr, sizeof *argerr)) *argerr = ae;
+            r.align(4);
             HRESULT rhr = (HRESULT)r.u32();
             return r.ok ? rhr : E_UNEXPECTED_OA;
         }
@@ -4262,11 +4536,21 @@ class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
         return S_OK;
     }
 
-    HRESULT invoke_dispatch_stub(tt::IUnknown *srv, RPCOLEMESSAGE_oa *msg, IRpcChannelBuffer_oa *ch)
+    HRESULT invoke_dispatch_stub(tt::IUnknown *srv, RPCOLEMESSAGE_oa *msg, IRpcChannelBuffer_oa *ch, DWORD *rpc_exc)
     {
         if (!tt_probe_com_slots(srv, { 3, 4, 5, 6 }, true)) return E_NOINTERFACE;
         auto *disp = static_cast<IDispatch *>(srv);
-        PsoaRd r(msg->Buffer, msg->cbBuffer);
+        /* Snapshot guest message buffer once into an 8-byte-aligned copy (no TOCTOU, no per-variant recopy) */
+        size_t cb = (size_t)msg->cbBuffer;
+        std::vector<uint64_t> snap;
+        if (cb) {
+            if (cb > SIZE_MAX - 7u) return E_OUTOFMEMORY;
+            size_t nq = (cb + 7u) / 8u;
+            if (!tt::try_alloc_probe(nq * 8u)) return E_OUTOFMEMORY;
+            snap.assign(nq, 0);
+            if (!msg->Buffer || !tt_peek_copy(snap.data(), msg->Buffer, cb)) return E_INVALIDARG;
+        }
+        PsoaRd r(cb ? static_cast<const void *>(snap.data()) : nullptr, cb);
         PsoaWr w;
         if (msg->iMethod == 3) {
             UINT cnt = 0;
@@ -4282,7 +4566,7 @@ class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
         }
         if (msg->iMethod == 4) {
             UINT it = r.u32(); LCID lcid = r.u32();
-            if (!r.ok) return E_INVALIDARG;
+            if (!r.ok) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
             ITypeInfo *ti = nullptr;
             struct A { IDispatch *d; UINT i; LCID l; ITypeInfo **t; HRESULT hr; } a{ disp, it, lcid, &ti, S_OK };
             DWORD code = 0;
@@ -4295,88 +4579,192 @@ class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
             return send_reply(msg, ch, w);
         }
         if (msg->iMethod == 5) {
-            GUID giid = r.guid(); LCID lcid = r.u32(); UINT cNames = r.u32();
-            if (!r.ok || (size_t)cNames > (r.len - r.pos)) return E_INVALIDARG;
+            GUID giid = r.guid();
+            uint32_t max_names = r.u32();
+            if (!r.ok) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
+            if (max_names > 0x7FFFFFFFu) { *rpc_exc = ndr::RPC_S_INVALID_BOUND; return E_INVALIDARG; }
+            if ((size_t)max_names > (r.len - r.pos) / 4u) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
+            std::vector<uint32_t> nrefs;
             std::vector<std::u16string> sbuf;
             std::vector<WCHAR *> ptrs;
             std::vector<DISPID> ids;
-            if (cNames) {
-                size_t sb = 0, pb = 0, ib = 0;
-                if ((size_t)cNames > sbuf.max_size() || (size_t)cNames > ptrs.max_size() || (size_t)cNames > ids.max_size() ||
-                    !tt::checked_mul((size_t)cNames, sizeof(std::u16string), &sb) || !tt::try_alloc_probe(sb) ||
-                    !tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &pb) || !tt::try_alloc_probe(pb) ||
-                    !tt::checked_mul((size_t)cNames, sizeof(DISPID), &ib) || !tt::try_alloc_probe(ib))
+            if (max_names) {
+                size_t rb = 0, sb = 0, pb = 0, ib = 0;
+                if ((size_t)max_names > nrefs.max_size() || (size_t)max_names > sbuf.max_size() ||
+                    (size_t)max_names > ptrs.max_size() || (size_t)max_names > ids.max_size() ||
+                    !tt::checked_mul((size_t)max_names, sizeof(uint32_t), &rb) || !tt::try_alloc_probe(rb) ||
+                    !tt::checked_mul((size_t)max_names, sizeof(std::u16string), &sb) || !tt::try_alloc_probe(sb) ||
+                    !tt::checked_mul((size_t)max_names, sizeof(WCHAR *), &pb) || !tt::try_alloc_probe(pb) ||
+                    !tt::checked_mul((size_t)max_names, sizeof(DISPID), &ib) || !tt::try_alloc_probe(ib))
                     return E_OUTOFMEMORY;
-                sbuf.resize(cNames);
-                ptrs.resize(cNames, nullptr);
-                ids.resize(cNames, MEMBERID_NIL);
+                nrefs.resize(max_names);
+                sbuf.resize(max_names);
+                ptrs.resize(max_names, nullptr);
+                ids.resize(max_names, MEMBERID_NIL);
             }
-            for (UINT i = 0; i < cNames && r.ok; i++) {
-                bool pres = false;
-                sbuf[i] = r.wstr_u16(&pres);
-                ptrs[i] = pres ? (WCHAR *)sbuf[i].c_str() : nullptr;
+            for (UINT i = 0; i < max_names && r.ok; i++) nrefs[i] = r.u32();
+            for (UINT i = 0; i < max_names && r.ok; i++) {
+                if (nrefs[i]) {
+                    sbuf[i] = psoa_ndr_unmarshal_lpolestr(r, rpc_exc);
+                    ptrs[i] = (WCHAR *)sbuf[i].c_str();
+                }
             }
-            if (!r.ok) return E_INVALIDARG;
+            r.align(4);
+            UINT cNames = r.u32();
+            LCID lcid = r.u32();
+            if (!r.ok || cNames != max_names) {
+                if (!*rpc_exc) *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+                return E_INVALIDARG;
+            }
             struct A { IDispatch *d; GUID g; WCHAR **n; UINT c; LCID l; DISPID *id; HRESULT hr; } a{ disp, giid, ptrs.data(), cNames, lcid, ids.data(), S_OK };
             DWORD code = 0;
             bool ok;
             { tt::AppCall app; ok = tt_seh_guard([](void *p) { auto *x = (A *)p; x->hr = x->d->GetIDsOfNames(x->g, x->n, x->c, x->l, x->id); }, &a, nullptr, nullptr, &code); }
             if (!ok) return RPC_E_SERVERFAULT_OA;
+            w.u32(cNames);
             for (UINT i = 0; i < cNames; i++) w.u32((uint32_t)ids[i]);
             w.u32((uint32_t)a.hr);
             return send_reply(msg, ch, w);
         }
         if (msg->iMethod == 6) {
-            DISPID dispId = (DISPID)r.u32(); GUID giid = r.guid(); LCID lcid = r.u32(); WORD wFlags = r.u16();
-            uint8_t want_res = r.u8(), want_ei = r.u8(), want_ae = r.u8();
-            UINT cArgs = r.u32(), cNamed = r.u32();
-            if (!r.ok || cNamed > cArgs || (size_t)cNamed > (r.len - r.pos) / 4u ||
-                (size_t)cArgs > (r.len - r.pos - (size_t)cNamed * 4u) / 2u) return E_INVALIDARG;
-            std::vector<DISPID> named;
+            /* MS-OAUT 3.1.4.4 IDispatch::RemoteInvoke NDR unmarshal */
+            DISPID dispId = (DISPID)r.u32();
+            GUID giid = r.guid();
+            LCID lcid = r.u32();
+            uint32_t dwFlags = r.u32();
+            uint32_t rgv_ref = r.u32(), rgn_ref = r.u32(), cArgs = r.u32(), cNamed = r.u32();
+            if (!r.ok || cNamed > cArgs || (!rgv_ref && cArgs != 0) || (!rgn_ref && cNamed != 0)) {
+                *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+                return E_INVALIDARG;
+            }
             std::vector<VARIANT> vargs;
-            if (cNamed) {
-                size_t nb = 0;
-                if ((size_t)cNamed > named.max_size() || !tt::checked_mul((size_t)cNamed, sizeof(DISPID), &nb) || !tt::try_alloc_probe(nb))
-                    return E_OUTOFMEMORY;
-                named.resize(cNamed);
+            struct ClearArgs {
+                std::vector<VARIANT> &v;
+                ~ClearArgs() {
+                    ULONG fl = 3u /* MSHCTX_INPROC */;
+                    for (auto &x : v) tt_VARIANT_UserFree(&fl, &x);
+                }
+            } ca{ vargs };
+            uint32_t rgv_max = 0;
+            if (rgv_ref) {
+                rgv_max = r.u32();
+                if (!r.ok) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
+                if (rgv_max > 0x7FFFFFFFu) { *rpc_exc = ndr::RPC_S_INVALID_BOUND; return E_INVALIDARG; }
+                if (rgv_max != cArgs || (size_t)rgv_max > (r.len - r.pos) / 4u) {
+                    *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+                    return E_INVALIDARG;
+                }
+                if (rgv_max) {
+                    size_t vb = 0;
+                    if ((size_t)rgv_max > vargs.max_size() || !tt::checked_mul((size_t)rgv_max, sizeof(VARIANT), &vb) || !tt::try_alloc_probe(vb))
+                        return E_OUTOFMEMORY;
+                    vargs.resize(rgv_max);
+                    for (UINT i = 0; i < rgv_max; i++) tt_VariantInit(&vargs[i]);
+                    for (UINT i = 0; i < rgv_max && r.ok; i++) psoa_ndr_unmarshal_variant(r, vargs[i], rpc_exc);
+                    if (!r.ok) { if (!*rpc_exc) *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
+                }
             }
-            for (UINT i = 0; i < cNamed && r.ok; i++) named[i] = (DISPID)r.u32();
-            if (cArgs) {
+            std::vector<DISPID> named;
+            uint32_t rgn_max = 0;
+            if (rgn_ref) {
+                r.align(4);
+                rgn_max = r.u32();
+                if (!r.ok) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
+                if (rgn_max > 0x7FFFFFFFu) { *rpc_exc = ndr::RPC_S_INVALID_BOUND; return E_INVALIDARG; }
+                if (rgn_max != cNamed || (size_t)rgn_max > (r.len - r.pos) / 4u) {
+                    *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+                    return E_INVALIDARG;
+                }
+                if (rgn_max) {
+                    size_t nb = 0;
+                    if ((size_t)rgn_max > named.max_size() || !tt::checked_mul((size_t)rgn_max, sizeof(DISPID), &nb) || !tt::try_alloc_probe(nb))
+                        return E_OUTOFMEMORY;
+                    named.resize(rgn_max);
+                    for (UINT i = 0; i < rgn_max && r.ok; i++) named[i] = (DISPID)r.u32();
+                    if (!r.ok) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
+                }
+            }
+            r.align(4);
+            uint32_t cVarRef = r.u32();
+            uint32_t idx_max = r.u32();
+            if (!r.ok) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
+            if (idx_max > 0x7FFFFFFFu) { *rpc_exc = ndr::RPC_S_INVALID_BOUND; return E_INVALIDARG; }
+            if (idx_max != cVarRef || (size_t)idx_max > (r.len - r.pos) / 4u) {
+                *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+                return E_INVALIDARG;
+            }
+            std::vector<uint32_t> vref_idx;
+            if (idx_max) {
+                if (idx_max > cArgs) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
+                size_t ib = 0;
+                if ((size_t)idx_max > vref_idx.max_size() || !tt::checked_mul((size_t)idx_max, sizeof(uint32_t), &ib) || !tt::try_alloc_probe(ib))
+                    return E_OUTOFMEMORY;
+                vref_idx.resize(idx_max);
+                std::vector<uint8_t> seen(cArgs, 0);
+                for (UINT i = 0; i < idx_max && r.ok; i++) {
+                    vref_idx[i] = r.u32();
+                    if (!r.ok || vref_idx[i] >= cArgs || seen[vref_idx[i]]) {
+                        *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+                        return E_INVALIDARG;
+                    }
+                    seen[vref_idx[i]] = 1;
+                }
+                if (!r.ok) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
+            }
+            r.align(4);
+            uint32_t ref_max = r.u32();
+            if (!r.ok) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
+            if (ref_max > 0x7FFFFFFFu) { *rpc_exc = ndr::RPC_S_INVALID_BOUND; return E_INVALIDARG; }
+            if (ref_max != cVarRef || (size_t)ref_max > (r.len - r.pos) / 4u) {
+                *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+                return E_INVALIDARG;
+            }
+            std::vector<VARIANT> vrefs;
+            ClearArgs cr{ vrefs };
+            if (ref_max) {
                 size_t vb = 0;
-                if ((size_t)cArgs > vargs.max_size() || !tt::checked_mul((size_t)cArgs, sizeof(VARIANT), &vb) || !tt::try_alloc_probe(vb))
+                if ((size_t)ref_max > vrefs.max_size() || !tt::checked_mul((size_t)ref_max, sizeof(VARIANT), &vb) || !tt::try_alloc_probe(vb))
                     return E_OUTOFMEMORY;
-                vargs.resize(cArgs);
+                vrefs.resize(ref_max);
+                for (UINT i = 0; i < ref_max; i++) tt_VariantInit(&vrefs[i]);
+                for (UINT i = 0; i < ref_max && r.ok; i++) psoa_ndr_unmarshal_variant(r, vrefs[i], rpc_exc);
+                if (!r.ok) { if (!*rpc_exc) *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
             }
-            for (UINT i = 0; i < cArgs; i++) tt_VariantInit(&vargs[i]);
-            struct ClearArgs { std::vector<VARIANT> &v; ~ClearArgs() { for (auto &x : v) tt_VariantClear(&x); } } ca{ vargs };
-            for (UINT i = 0; i < cArgs && r.ok; i++) r.variant(vargs[i]);
-            if (!r.ok) return E_INVALIDARG;
+            /* Wire [in, out] rgVarRef entries into rgvarg[vref_idx[i]] before Invoke, then swap back */
+            for (UINT i = 0; i < cVarRef; i++) std::swap(vargs[vref_idx[i]], vrefs[i]);
+            bool want_res = (dwFlags & 0x00020000u) == 0;
+            bool want_ei  = (dwFlags & 0x00040000u) == 0;
+            bool want_ae  = (dwFlags & 0x00080000u) == 0;
             DISPPARAMS dp{ cArgs ? vargs.data() : nullptr, cNamed ? named.data() : nullptr, cArgs, cNamed };
             VARIANT res{}; tt_VariantInit(&res);
             EXCEPINFO ei{};
             UINT ae = 0;
             struct A { IDispatch *d; DISPID id; GUID g; LCID l; WORD fl; DISPPARAMS *dp; VARIANT *res; EXCEPINFO *ei; UINT *ae; HRESULT hr; }
-                a{ disp, dispId, giid, lcid, wFlags, &dp, want_res ? &res : nullptr, want_ei ? &ei : nullptr, want_ae ? &ae : nullptr, S_OK };
+                a{ disp, dispId, giid, lcid, (WORD)(dwFlags & 0xFFFFu), &dp, want_res ? &res : nullptr, want_ei ? &ei : nullptr, want_ae ? &ae : nullptr, S_OK };
             DWORD code = 0;
             bool ok;
             { tt::AppCall app; ok = tt_seh_guard([](void *p) { auto *x = (A *)p; x->hr = x->d->Invoke(x->id, x->g, x->l, x->fl, x->dp, x->res, x->ei, x->ae); }, &a, nullptr, nullptr, &code); }
+            for (UINT i = 0; i < cVarRef; i++) std::swap(vargs[vref_idx[i]], vrefs[i]);
             if (!ok) {
                 tt_VariantClear(&res);
                 tt_SysFreeString(ei.bstrSource); tt_SysFreeString(ei.bstrDescription); tt_SysFreeString(ei.bstrHelpFile);
                 return RPC_E_SERVERFAULT_OA;
             }
-            w.u8(want_res ? 1 : 0);
-            if (want_res) w.variant(res);
+            psoa_ndr_marshal_variant(w, res);
             tt_VariantClear(&res);
-            w.u8(want_ei ? 1 : 0);
-            if (want_ei) {
-                if (ei.pfnDeferredFillIn && tt_code_callable((void *)ei.pfnDeferredFillIn)) { tt::AppCall app; ei.pfnDeferredFillIn(&ei); }
-                w.u16(ei.wCode); w.bstr(ei.bstrSource); w.bstr(ei.bstrDescription); w.bstr(ei.bstrHelpFile);
-                w.u32(ei.dwHelpContext); w.u32((uint32_t)ei.scode);
-            }
+            w.align(4);
+            if (want_ei && ei.pfnDeferredFillIn && tt_code_callable((void *)ei.pfnDeferredFillIn)) { tt::AppCall app; ei.pfnDeferredFillIn(&ei); }
+            w.u16(ei.wCode); w.u16(0u);
+            psoa_ndr_marshal_bstr(w, ei.bstrSource);
+            psoa_ndr_marshal_bstr(w, ei.bstrDescription);
+            psoa_ndr_marshal_bstr(w, ei.bstrHelpFile);
+            w.align(4);
+            w.u32(ei.dwHelpContext); w.u32(0u); w.u32(0u); w.u32((uint32_t)ei.scode);
             tt_SysFreeString(ei.bstrSource); tt_SysFreeString(ei.bstrDescription); tt_SysFreeString(ei.bstrHelpFile);
-            w.u8(want_ae ? 1 : 0);
-            if (want_ae) w.u32(ae);
+            w.u32(ae);
+            w.u32(cVarRef);
+            for (UINT i = 0; i < cVarRef && w.ok; i++) psoa_ndr_marshal_variant(w, vrefs[i]);
+            w.align(4);
             w.u32((uint32_t)a.hr);
             return send_reply(msg, ch, w);
         }
@@ -4432,7 +4820,7 @@ public:
         pthread_mutex_unlock(&mu_);
         if (old) old->release();
     }
-    HRESULT WINAPI Invoke(void *msg_raw, tt::IUnknown *chan_raw) override
+    HRESULT invoke_inner(void *msg_raw, tt::IUnknown *chan_raw, DWORD *rpc_exc)
     {
         if (!msg_raw || !chan_raw || !tt_mem_writable(msg_raw, sizeof(RPCOLEMESSAGE_oa))) return E_INVALIDARG;
         if (!tt_probe_com_slots(chan_raw, { 0, 1, 2 }, false)) return E_INVALIDARG;
@@ -4459,7 +4847,7 @@ public:
         if (!tt_probe_com_slots(ch, { 3 }, true)) return E_INVALIDARG;
 
         if (info_.is_dispatch_based && msg->iMethod >= 3 && msg->iMethod <= 6)
-            return invoke_dispatch_stub(keep->ptr, msg, ch);
+            return invoke_dispatch_stub(keep->ptr, msg, ch, rpc_exc);
 
         const PsoaMethod *pm = nullptr;
         for (const auto &m : info_.methods) if (m.slot == msg->iMethod) { pm = &m; break; }
@@ -4534,6 +4922,16 @@ public:
         }
         w.u64((uint64_t)(int64_t)(intptr_t)ia.ret);
         return send_reply(msg, ch, w);
+    }
+    HRESULT WINAPI Invoke(void *msg_raw, tt::IUnknown *chan_raw) override
+    {
+        DWORD rpc_exc = 0;
+        HRESULT hr = invoke_inner(msg_raw, chan_raw, &rpc_exc);
+        if (rpc_exc) {
+            psoa_disp_rpc_raise(rpc_exc);
+            return (HRESULT)(0x80070000u | (rpc_exc & 0xFFFFu));
+        }
+        return hr;
     }
     IRpcStubBuffer_oa *WINAPI IsIIDSupported(const GUID &iid) override
     {

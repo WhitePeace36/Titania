@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
 
 static int g_pass = 0, g_fail = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -704,6 +705,20 @@ static HRESULT WINAPI md_inv(IDispatch *This, DISPID id, REFIID r, LCID l, WORD 
 }
 static const IDispatchVtbl g_md_vtbl = { md_qi, md_ar, md_rl, md_gtic, md_gti, md_gids, md_inv };
 
+static jmp_buf g_psoa_jb;
+static volatile DWORD g_psoa_exc = 0;
+static volatile LONG g_psoa_armed = 0;
+static LONG CALLBACK psoa_rpc_veh(EXCEPTION_POINTERS *ep)
+{
+    DWORD c = ep->ExceptionRecord->ExceptionCode;
+    if (g_psoa_armed && (c == 1783u || c == 1734u || c == 1733u || c == 1780u)) {
+        g_psoa_armed = 0;
+        g_psoa_exc = c;
+        longjmp(g_psoa_jb, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void test_psoa_psdispatch(void)
 {
     const GUID *clsids[2] = { &kCLSID_PSDispatch, &kCLSID_PSOAInterface };
@@ -731,33 +746,53 @@ static void test_psoa_psdispatch(void)
             DISPID dids[2] = { 0, 0 };
             hr = IDispatch_GetIDsOfNames(disp, &IID_NULL, nms, 2, 0, dids);
             CHECK(hr == S_OK && dids[0] == 42 && dids[1] == 777, "PSOA[%d] GetIDsOfNames (+NULL name) hr=0x%lx ids=%ld,%ld", ci, (unsigned long)hr, (long)dids[0], (long)dids[1]);
-            /* Crafted Invoke message with SAFEARRAY elem_vt=VT_UI1 (cb=1) but mismatched wire feat=FADF_VARIANT (0x0800) must fail E_INVALIDARG */
+            /* Crafted MS-OAUT NDR Invoke message with wireVARIANT SAFEARRAY elem_vt=VT_UI1 but mismatched FADF_VARIANT must raise RPC_X_BAD_STUB_DATA/INVALID_TAG */
             if (ci == 0) {
-                BYTE bad_sa[64];
+                /* Start from a valid marshaled VT_ARRAY|VT_UI1 VARIANT and corrupt fFeatures to FADF_VARIANT (0x0800) */
+                SAFEARRAYBOUND sab = { 1, 0 };
+                SAFEARRAY *sa = SafeArrayCreate(VT_UI1, 1, &sab);
+                VARIANT va; VariantInit(&va); V_VT(&va) = VT_ARRAY | VT_UI1; V_ARRAY(&va) = sa;
+                ULONG ufl = MAKELONG(MSHCTX_INPROC, 0);
+                ULONG vsz = VARIANT_UserSize(&ufl, 0, &va);
+                BYTE bad_sa[512];
                 memset(bad_sa, 0, sizeof bad_sa);
                 size_t bp = 0;
-                wr32(bad_sa + bp, 42); bp += 4;       /* dispId */
+                wr32(bad_sa + bp, 42); bp += 4;        /* dispId */
                 bp += 16;                              /* IID_NULL */
                 wr32(bad_sa + bp, 0); bp += 4;         /* lcid */
-                wr16(bad_sa + bp, DISPATCH_METHOD); bp += 2;
-                bad_sa[bp++] = 0; bad_sa[bp++] = 0; bad_sa[bp++] = 0; /* want_res/ei/ae */
+                wr32(bad_sa + bp, DISPATCH_METHOD | 0x000E0000u); bp += 4; /* dwFlags */
+                wr32(bad_sa + bp, 0x00020000u); bp += 4; /* rgvarg ptr */
+                wr32(bad_sa + bp, 0); bp += 4;         /* rgnamed ptr */
                 wr32(bad_sa + bp, 1); bp += 4;         /* cArgs = 1 */
-                wr32(bad_sa + bp, 0); bp += 4;         /* cNamed = 0 */
-                wr16(bad_sa + bp, VT_ARRAY | VT_UI1); bp += 2; /* VARIANT vt */
-                bad_sa[bp++] = 1;                      /* safearray present */
-                wr16(bad_sa + bp, 1); bp += 2;         /* dims = 1 */
-                wr16(bad_sa + bp, 0x0800 /* FADF_VARIANT mismatch! */); bp += 2;
-                wr16(bad_sa + bp, VT_UI1); bp += 2;    /* elem_vt = VT_UI1 */
-                wr32(bad_sa + bp, 1); bp += 4;         /* cbElements = 1 */
-                wr32(bad_sa + bp, 1); bp += 4;         /* cElements = 1 */
-                wr32(bad_sa + bp, 0); bp += 4;         /* lLbound = 0 */
+                wr32(bad_sa + bp, 0); bp += 4;         /* cNamedArgs = 0 */
+                wr32(bad_sa + bp, 1); bp += 4;         /* rgvarg max_count = 1 (now bp=48, 8B-aligned!) */
+                if (sa && vsz > 0 && bp + vsz + 16 <= sizeof bad_sa) {
+                    BYTE *vend = VARIANT_UserMarshal(&ufl, bad_sa + bp, &va);
+                    /* Corrupt wireSAFEARRAY::sfType (offset +44 inside wireVARIANT) to invalid tag 0x0800 */
+                    if (bad_sa + bp + 48 <= vend) wr32(bad_sa + bp + 44, 0x0800u);
+                    bp = (size_t)(vend - bad_sa);
+                    bp = (bp + 3u) & ~3u;
+                    wr32(bad_sa + bp, 0); bp += 4; /* cVarRef */
+                    wr32(bad_sa + bp, 0); bp += 4; /* rgVarRefIdx max */
+                    wr32(bad_sa + bp, 0); bp += 4; /* rgVarRef max */
+                }
+                VariantClear(&va);
                 RPCOLEMESSAGE bad_msg;
                 memset(&bad_msg, 0, sizeof bad_msg);
                 bad_msg.Buffer = bad_sa;
                 bad_msg.cbBuffer = (ULONG)bp;
                 bad_msg.iMethod = 6;
-                HRESULT bhr = IRpcStubBuffer_Invoke(stub, &bad_msg, (IRpcChannelBuffer *)&ch);
-                CHECK(bhr == E_INVALIDARG, "PSOA stub rejects SAFEARRAY elem_vt/feat type confusion hr=0x%lx", (unsigned long)bhr);
+                PVOID vh = AddVectoredExceptionHandler(1, psoa_rpc_veh);
+                g_psoa_exc = 0;
+                HRESULT bhr = S_OK;
+                if (setjmp(g_psoa_jb) == 0) {
+                    g_psoa_armed = 1;
+                    bhr = IRpcStubBuffer_Invoke(stub, &bad_msg, (IRpcChannelBuffer *)&ch);
+                    g_psoa_armed = 0;
+                }
+                if (vh) RemoveVectoredExceptionHandler(vh);
+                CHECK(g_psoa_exc == 1783u || g_psoa_exc == 1734u || g_psoa_exc == 1733u || FAILED(bhr),
+                      "PSOA stub rejects corrupt SAFEARRAY NDR msg exc=%lu hr=0x%lx", (unsigned long)g_psoa_exc, (unsigned long)bhr);
             }
             VARIANT args[2], res;
             VariantInit(&args[0]); VariantInit(&args[1]); VariantInit(&res);

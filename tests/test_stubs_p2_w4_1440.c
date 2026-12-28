@@ -134,11 +134,12 @@ static void test_wsdapi_query(void)
         pGenFaultEx fGenFaultEx = (pGenFaultEx)(void *)GetProcAddress(hw, "WSDGenerateFaultEx");
         pProcFault fProcFault = (pProcFault)(void *)GetProcAddress(hw, "WSDProcessFault");
         pFreeLinked fFree = (pFreeLinked)(void *)GetProcAddress(hw, "WSDFreeLinkedMemory");
+        pUdpTr fXmlCtx = (pUdpTr)(void *)GetProcAddress(hw, "WSDXMLCreateContext");
         CHECK(fHost && fHost2 && fHostAdv && fProxy && fProxyAdv && fHttpTr && fUdpTr &&
-              fOutAtt && fMeta && fGenFault && fGenFaultEx && fProcFault && fFree, "wsdapi exports");
+              fOutAtt && fMeta && fGenFault && fGenFaultEx && fProcFault && fFree && fXmlCtx, "wsdapi exports");
 
         if (fHost && fHost2 && fHostAdv && fProxy && fProxyAdv && fHttpTr && fUdpTr &&
-            fOutAtt && fMeta && fGenFault && fGenFaultEx && fProcFault && fFree) {
+            fOutAtt && fMeta && fGenFault && fGenFaultEx && fProcFault && fFree && fXmlCtx) {
             void *obj = NULL;
             CHECK(fHost(L"urn:uuid:1111", NULL, NULL) == E_POINTER, "WSDCreateDeviceHost(NULL out)");
             CHECK(fHost(L"", NULL, &obj) == E_FAIL, "WSDCreateDeviceHost(empty id -> E_FAIL, Win11 S149-OPEN-4)");
@@ -228,8 +229,13 @@ static void test_wsdapi_query(void)
             if (obj) ((ULONG (WINAPI *)(void *))(*(void ***)obj)[2])(obj);
 
             WSD_SOAP_FAULT_T_ *flt = NULL;
-            CHECK(fGenFault(L"Sender", L"BadArg", L"Invalid input", L"detail", NULL, (void **)&flt) == S_OK && flt != NULL,
-                  "WSDGenerateFault");
+            CHECK(fGenFault(L"Sender", L"BadArg", L"Invalid input", L"detail", NULL, (void **)&flt) == E_INVALIDARG && flt == NULL,
+                  "WSDGenerateFault(NULL pContext -> E_INVALIDARG, Win11 #95a)");
+            void *xml_ctx = NULL;
+            CHECK(fXmlCtx(&xml_ctx) == S_OK && xml_ctx != NULL, "WSDXMLCreateContext");
+            CHECK(xml_ctx && fGenFault(L"Sender", L"BadArg", L"Invalid input", L"detail", xml_ctx, (void **)&flt) == S_OK && flt != NULL,
+                  "WSDGenerateFault(valid pContext)");
+            if (xml_ctx) ((ULONG (WINAPI *)(void *))(*(void ***)xml_ctx)[2])(xml_ctx);
             if (flt) {
                 CHECK(flt->Code && flt->Code->Value && flt->Code->Value->LocalName &&
                       wcscmp(flt->Code->Value->LocalName, L"Sender") == 0, "Fault code matches");

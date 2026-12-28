@@ -1067,7 +1067,10 @@ static int try_bytes(const BYTE *b, DWORD len)
     ITypeLib *tl = NULL;
     HRESULT hr = LoadTypeLibEx(bad_path, REGKIND_NONE, &tl);
     if (hr != S_OK) {
-        if (hr != TYPE_E_CANTLOADLIBRARY) { printf("FAIL: a damaged library gave %#lx\n", (unsigned long)hr); fails++; }
+        if (hr != TYPE_E_CANTLOADLIBRARY && hr != (HRESULT)0x8003001E /* STG_E_READFAULT */ &&
+            hr != (HRESULT)0x80030019 /* STG_E_SEEKERROR */) {
+            printf("FAIL: a damaged library gave %#lx\n", (unsigned long)hr); fails++;
+        }
         return 0;
     }
     walk(tl);

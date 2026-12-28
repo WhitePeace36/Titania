@@ -2841,7 +2841,8 @@ static WINAPI HRESULT tt_NdrpGetProcFormatString(void *cookie, void *ti, void *f
     for (size_t i = 0; i < nparams; i++) {
         const auto &el = param_snap[i];
         WORD vt = 3 /* VT_I4 */;
-        ndrp_resolve_typedesc(ti, &el.tdesc, &vt);
+        HRESULT thr = ndrp_resolve_typedesc(ti, &el.tdesc, &vt);
+        if (thr < 0) return thr;
         USHORT pf = el.paramdesc.wParamFlags;
         uint16_t attr = 0x0040u /* IsBasetype */;
         if ((pf & 0x01u /* PARAMFLAG_FIN */) || !(pf & 0x02u)) attr |= 0x0008u /* IsIn */;
@@ -2854,7 +2855,8 @@ static WINAPI HRESULT tt_NdrpGetProcFormatString(void *cookie, void *ti, void *f
     }
     /* Return value descriptor */
     WORD ret_vt = 25 /* VT_HRESULT */;
-    ndrp_resolve_typedesc(ti, &fd.elemdescFunc.tdesc, &ret_vt);
+    HRESULT rthr = ndrp_resolve_typedesc(ti, &fd.elemdescFunc.tdesc, &ret_vt);
+    if (rthr < 0) return rthr;
     push16(0x0070u /* IsOut | IsReturn | IsBasetype */);
     push16(cur_off);
     push16((uint16_t)ndrp_vt_to_fc(ret_vt));
