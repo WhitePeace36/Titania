@@ -18785,3 +18785,21 @@ src/prntvpt.cpp                      ^test_p8r8_fuzz_media_gpu_1440\b
 src/wintab32.cpp                     ^test_p8r8_fuzz_media_gpu_1440\b
 tests/seq_fuzz/seq_fuzz_common.h     ^test_p8r8_fuzz_media_gpu_1440\b
 tests/test_p8r8_fuzz_media_gpu_1440.c ^test_p8r8_fuzz_media_gpu_1440\b
+# test_p8r9_fuzz_inst_sat_1440: Pass 2 Suite 9 3-Stage Differential Fuzzer (app_msi, icu_scr, sat_dlls — 15 files)
+src/apphelp.cpp                       ^test_p8r9_fuzz_inst_sat_1440\b
+src/advpack.cpp                       ^test_p8r9_fuzz_inst_sat_1440\b
+src/imagehlp.cpp                      ^test_p8r9_fuzz_inst_sat_1440\b
+src/msi_ext.cpp                       ^test_p8r9_fuzz_inst_sat_1440\b
+src/msi_package.cpp                   ^test_p8r9_fuzz_inst_sat_1440\b
+src/icu.cpp                           ^test_p8r9_fuzz_inst_sat_1440\b
+src/esent.cpp                         ^test_p8r9_fuzz_inst_sat_1440\b
+src/p3_nobuiltin_b.cpp                ^test_p8r9_fuzz_inst_sat_1440\b
+src/p3_nobuiltin_c.cpp                ^test_p8r9_fuzz_inst_sat_1440\b
+src/p4_doc_satellites.cpp             ^test_p8r9_fuzz_inst_sat_1440\b
+src/p4_satellites.cpp                 ^test_p8r9_fuzz_inst_sat_1440\b
+src/p4_tail_w1.cpp                    ^test_p8r9_fuzz_inst_sat_1440\b
+src/p4_tail_w2.cpp                    ^test_p8r9_fuzz_inst_sat_1440\b
+src/p4_tail_w4.cpp                    ^test_p8r9_fuzz_inst_sat_1440\b
+src/ordinals_win26100.cpp             ^test_p8r9_fuzz_inst_sat_1440\b
+tests/seq_fuzz/seq_fuzz_common.h      ^test_p8r9_fuzz_inst_sat_1440\b
+tests/test_p8r9_fuzz_inst_sat_1440.c  ^test_p8r9_fuzz_inst_sat_1440\b
