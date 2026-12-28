@@ -19333,3 +19333,10 @@ src/ole32_moniker.cpp                ^test_h23_s4_rem_1440\b
 src/windows_storage.cpp              ^test_h23_s4_rem_1440\b
 src/opcservices.cpp                  ^test_h23_s4_rem_1440\b
 tests/test_h23_s4_rem_1440.c         ^test_h23_s4_rem_1440\b
+src/mfsinks.cpp                      ^test_h23_s5_rem_1440\b
+src/msxml.cpp                        ^test_h23_s5_rem_1440\b
+src/mfsession.cpp                    ^test_h23_s5_rem_1440\b
+src/wininet.cpp                      ^test_h23_s5_rem_1440\b
+src/mf_ext_asf.cpp                   ^test_h23_s5_rem_1440\b
+src/wmvcore.cpp                      ^test_h23_s5_rem_1440\b
+tests/test_h23_s5_rem_1440.c         ^test_h23_s5_rem_1440\b

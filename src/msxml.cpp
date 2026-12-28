@@ -3059,7 +3059,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     }
     template <class T> HRESULT created(xmlNodePtr n, T **out)
     {
-        if (!out) { if (n) { xmlFreeNode(n); } return E_INVALIDARG; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) { if (n) xmlFreeNode(n); return E_INVALIDARG; }
         if (!n) return E_OUTOFMEMORY;
         track_detached(n);
         *out = (T *)wrap_typed(n, this);
@@ -3067,7 +3067,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     }
     HRESULT created_node(xmlNodePtr n, IXMLDOMNode **out)
     {
-        if (!out) { if (n) { xmlFreeNode(n); } return E_INVALIDARG; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) { if (n) xmlFreeNode(n); return E_INVALIDARG; }
         if (!n) return E_OUTOFMEMORY;
         track_detached(n);
         *out = wrap(n, this);
@@ -3088,31 +3088,60 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     }
     HRESULT WINAPI createElement(BSTR name, IXMLDOMElement **out) override
     {
-        if (!out || !name) return E_INVALIDARG;   /* Win11: out checked before the name */
-        if (!*name) return E_FAIL;   /* no name: out stays untouched */
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !name) return E_INVALIDARG;   /* Win11: out checked before the name */
+        std::string n;
+        if (!safe_utf8(name, &n)) return E_INVALIDARG;
+        if (n.empty()) return E_FAIL;   /* no name: out stays untouched */
         *out = NULL;
         LOCK;
         if (sax_writing) return E_FAIL;
-        std::string n = utf8(name);
-        if (n.empty() || xmlValidateName(X(n), 0)) return E_FAIL;   /* not an XML Name ("1bad") */
+        if (xmlValidateName(X(n), 0)) return E_FAIL;   /* not an XML Name ("1bad") */
         return created(new_element(n, ""), out);
     }
-    HRESULT WINAPI createDocumentFragment(IXMLDOMDocumentFragment **out) override { LOCK; return created(xmlNewDocFragment(xdoc), out); }
-    HRESULT WINAPI createTextNode(BSTR t, IXMLDOMText **out) override { LOCK; std::string s = normalize_xml_lf(utf8(t)); return created(xmlNewDocText(xdoc, X(s)), out); }
+    HRESULT WINAPI createDocumentFragment(IXMLDOMDocumentFragment **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        LOCK;
+        return created(xmlNewDocFragment(xdoc), out);
+    }
+    HRESULT WINAPI createTextNode(BSTR t, IXMLDOMText **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        std::string raw;
+        if (!safe_utf8(t, &raw)) return E_INVALIDARG;
+        std::string s = normalize_xml_lf(raw);
+        LOCK;
+        return created(xmlNewDocText(xdoc, X(s)), out);
+    }
     HRESULT WINAPI createComment(BSTR t, IXMLDOMComment **out) override
     {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        std::string raw;
+        if (!safe_utf8(t, &raw)) return E_INVALIDARG;
+        std::string s = normalize_xml_lf(raw);
+        if (ends_markup(XML_COMMENT_NODE, s)) { *out = NULL; return E_INVALIDARG; }
         LOCK;
-        std::string s = normalize_xml_lf(utf8(t));
-        if (ends_markup(XML_COMMENT_NODE, s)) { if (out) *out = NULL; return E_INVALIDARG; }
         return created(xmlNewDocComment(xdoc, X(s)), out);
     }
-    HRESULT WINAPI createCDATASection(BSTR t, IXMLDOMCDATASection **out) override { LOCK; std::string s = normalize_xml_lf(utf8(t)); return created(xmlNewCDataBlock(xdoc, X(s), (int)s.size()), out); }
+    HRESULT WINAPI createCDATASection(BSTR t, IXMLDOMCDATASection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        std::string raw;
+        if (!safe_utf8(t, &raw)) return E_INVALIDARG;
+        std::string s = normalize_xml_lf(raw);
+        LOCK;
+        return created(xmlNewCDataBlock(xdoc, X(s), (int)s.size()), out);
+    }
     HRESULT WINAPI createProcessingInstruction(BSTR target, BSTR data, IXMLDOMProcessingInstruction **out) override
     {
-        if (!out) return E_INVALIDARG;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         *out = NULL;
-        if (!target || !*target) return E_FAIL;
-        std::string t = utf8(target), d = normalize_xml_lf(utf8(data));
+        if (!target) return E_FAIL;
+        std::string t, raw_d;
+        if (!safe_utf8(target, &t)) return E_INVALIDARG;
+        if (t.empty()) return E_FAIL;
+        if (!safe_utf8(data, &raw_d)) return E_INVALIDARG;
+        std::string d = normalize_xml_lf(raw_d);
         if (xmlValidateName(X(t), 0)) return E_FAIL;   /* not an XML Name ("bad name"): Win11 26100 */
         if (ends_markup(XML_PI_NODE, d)) return E_INVALIDARG;
         if (t == "xml") { HRESULT hr = check_xml_decl(data ? d : std::string(), !data); if (hr < 0) return hr; }
@@ -3142,19 +3171,22 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     }
     HRESULT WINAPI createAttribute(BSTR name, IXMLDOMAttribute **out) override
     {
-        if (!out || !name) return E_INVALIDARG;
-        if (!*name) return E_FAIL;   /* out stays untouched */
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !name) return E_INVALIDARG;
+        std::string n;
+        if (!safe_utf8(name, &n)) return E_INVALIDARG;
+        if (n.empty()) return E_FAIL;   /* out stays untouched */
         LOCK;
-        xmlAttrPtr a = xmlNewDocProp(xdoc, X(utf8(name)), NULL);
+        xmlAttrPtr a = xmlNewDocProp(xdoc, X(n), NULL);
         return created((xmlNodePtr)a, out);
     }
     HRESULT WINAPI createEntityReference(BSTR name, IXMLDOMEntityReference **out) override
     {
-        if (!out) return E_INVALIDARG;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         *out = NULL;
-        if (!name || !*name) return E_FAIL;
-        std::string n = utf8(name);
-        if (n.find(':') != std::string::npos) return E_FAIL;
+        if (!name) return E_FAIL;
+        std::string n;
+        if (!safe_utf8(name, &n)) return E_INVALIDARG;
+        if (n.empty() || n.find(':') != std::string::npos) return E_FAIL;
         LOCK;
         return created(xmlNewReference(xdoc, X(n)), out);
     }
@@ -3386,11 +3418,8 @@ static void doc_lock_pin(Document *d)
 {
     d->AddRef();
     tt_nosuspend_enter();
-    if (__builtin_expect(tt_mutex_trylock_plain(&d->mu) != 0, 0)) {
-        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        tt_mutex_lock_plain(&d->mu);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
-    }
+    if (__builtin_expect(tt_mutex_trylock_plain(&d->mu) != 0, 0))
+        tt_mutex_lock_blocked(&d->mu);
 }
 static void doc_unlock_unpin(Document *d)
 {
@@ -4667,32 +4696,59 @@ struct NodeList final : IXMLDOMSelection {
     }
     HRESULT WINAPI get_item(LONG i, IXMLDOMNode **out) override
     {
-        LOCK;
-        if (!out) return E_INVALIDARG;
-        *out = at(i);
-        if (*out && is_selection) pos = i + 1;
-        return *out ? S_OK : S_FALSE;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        IXMLDOMNode *r = NULL;
+        {
+            LOCK;
+            r = at(i);
+            if (!tt_poke_copy(out, &r, sizeof(r))) goto bad_out;
+            if (r && is_selection) pos = i + 1;
+            return r ? S_OK : S_FALSE;
+        }
+    bad_out:
+        if (r) r->Release();
+        return E_INVALIDARG;
     }
-    HRESULT WINAPI get_length(LONG *n) override { LOCK; if (!n) return E_INVALIDARG; *n = count(); return S_OK; }
+    HRESULT WINAPI get_length(LONG *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG;
+        LOCK;
+        LONG c = count();
+        return tt_poke_copy(n, &c, sizeof(c)) ? S_OK : E_INVALIDARG;
+    }
     HRESULT WINAPI nextNode(IXMLDOMNode **out) override
     {
-        LOCK;
-        if (!out) return E_INVALIDARG;
-        if (live) {
-            xmlNodePtr n = live_peek_node();
-            live_started = true;
-            if (!n) { live_next = nullptr; live_next_gen = 0; *out = NULL; return S_FALSE; }
-            Document *d = cur_doc();
-            live_next = n->next;
-            live_next_doc = d;
-            live_next_gen = d ? d->dom_gen : 0;
-            pos++;
-            *out = wrap(n, d);
-            return *out ? S_OK : E_OUTOFMEMORY;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        IXMLDOMNode *r = NULL;
+        {
+            LOCK;
+            if (live) {
+                xmlNodePtr n = live_peek_node();
+                if (!n) {
+                    if (!tt_poke_copy(out, &r, sizeof(r))) return E_INVALIDARG;
+                    live_started = true;
+                    live_next = nullptr;
+                    live_next_gen = 0;
+                    return S_FALSE;
+                }
+                Document *d = cur_doc();
+                r = wrap(n, d);
+                if (!tt_poke_copy(out, &r, sizeof(r))) goto bad_out;
+                live_started = true;
+                live_next = n->next;
+                live_next_doc = d;
+                live_next_gen = d ? d->dom_gen : 0;
+                pos++;
+                return r ? S_OK : E_OUTOFMEMORY;
+            }
+            r = at(pos);
+            if (!tt_poke_copy(out, &r, sizeof(r))) goto bad_out;
+            if (r) pos++;
+            return r ? S_OK : S_FALSE;
         }
-        *out = at(pos);
-        if (*out) pos++;
-        return *out ? S_OK : S_FALSE;
+    bad_out:
+        if (r) r->Release();
+        return E_INVALIDARG;
     }
     HRESULT WINAPI reset() override { LOCK; pos = 0; live_started = false; live_next = nullptr; live_next_gen = 0; return S_OK; }
     HRESULT WINAPI get__newEnum(IUnknown **out) override

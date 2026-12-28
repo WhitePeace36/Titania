@@ -3198,7 +3198,7 @@ class RefClockStub final : public TearOff<IReferenceClock_> {
         for (;;) {
             if (self->stop_req_ || tt_process_only_exiter()) break;
             if (self->items_.empty()) {
-                pthread_cond_wait(&self->cv_, &self->lock_);
+                tt_cond_wait_look(&self->cv_, &self->lock_);
                 continue;
             }
             LONGLONG now = now_100ns();
@@ -4038,7 +4038,7 @@ struct AsyncState {
             AsyncState::tl_state = w->owner;
             pthread_mutex_lock(&w->mu);
             for (;;) {
-                while (!w->has_work && !w->stop_req && !tt_process_only_exiter()) pthread_cond_wait(&w->cv, &w->mu);
+                while (!w->has_work && !w->stop_req && !tt_process_only_exiter()) tt_cond_wait_look(&w->cv, &w->mu);
                 if (!w->has_work && (w->stop_req || tt_process_only_exiter())) break;
                 auto f = w->fn; void *a = w->arg;
                 pthread_mutex_unlock(&w->mu);
@@ -4306,7 +4306,7 @@ struct AsyncState {
                 if (user_clock) {
                     if (send_ontime()) continue;
                     if (tt_process_only_exiter()) break;
-                    pthread_cond_wait(&cond, &lock);
+                    tt_cond_wait_look(&cond, &lock);
                 } else {
                     struct timespec ts;
                     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -4321,7 +4321,7 @@ struct AsyncState {
             }
             if (running && eof && user_clock && send_ontime()) continue;
             if (tt_process_only_exiter()) break;
-            pthread_cond_wait(&cond, &lock);
+            tt_cond_wait_look(&cond, &lock);
         }
         /* closed: stop helper threads and close core before releasing callbacks */
         pthread_mutex_unlock(&lock);
@@ -5112,15 +5112,25 @@ public:
         IWMProfile3_ *p3 = nullptr;
         HRESULT qhr = E_NOINTERFACE;
         { tt::AppCall app; qhr = prof->QueryInterface(StackGuid(IID_IWMProfile3), (void **)&p3); }
-        if (qhr >= 0 && p3 && tt_probe_com_iface(p3, 24, true)) {
+        if (qhr >= 0 && p3) {
             refs.hold(p3, [](void *x) { tt::com_release_safe(static_cast<IWMProfile3_ *>(x)); });
-            { tt::AppCall app; p3->GetStorageFormat(&sf); }
+            if (tt_probe_com_iface(p3, 24, true)) { tt::AppCall app; p3->GetStorageFormat(&sf); }
             refs.undo(p3);
         }
-        std::string name = read_wstr_prop([&](WCHAR *b, DWORD *l) { tt::AppCall app; return prof->GetName(b, l); });
-        std::string desc = read_wstr_prop([&](WCHAR *b, DWORD *l) { tt::AppCall app; return prof->GetDescription(b, l); });
-        std::string xml = "<profile version=\"" + std::to_string(ver) + "\" storageformat=\"" + std::to_string(sf) +
-                          "\" name=\"" + xml_escape(name) + "\" description=\"" + xml_escape(desc) + "\">";
+        auto *xml = new (std::nothrow) std::string();
+        if (!xml) return E_OUTOFMEMORY;
+        refs.hold(xml, [](void *x) { delete static_cast<std::string *>(x); });
+        *xml = "<profile version=\"" + std::to_string(ver) + "\" storageformat=\"" + std::to_string(sf) + "\" name=\"";
+        {
+            std::string name = read_wstr_prop([&](WCHAR *b, DWORD *l) { tt::AppCall app; return prof->GetName(b, l); });
+            *xml += xml_escape(name);
+        }
+        *xml += "\" description=\"";
+        {
+            std::string desc = read_wstr_prop([&](WCHAR *b, DWORD *l) { tt::AppCall app; return prof->GetDescription(b, l); });
+            *xml += xml_escape(desc);
+        }
+        *xml += "\">";
         DWORD cnt = 0;
         HRESULT chr = E_FAIL;
         { tt::AppCall app; chr = prof->GetStreamCount(&cnt); }
@@ -5129,8 +5139,9 @@ public:
                 IWMStreamConfig_ *sc = nullptr;
                 HRESULT ghr = E_FAIL;
                 { tt::AppCall app; ghr = prof->GetStream(i, &sc); }
-                if (ghr < 0 || !sc || !tt_probe_com_iface(sc, 14, true)) continue;
+                if (ghr < 0 || !sc) continue;
                 refs.hold(sc, [](void *x) { tt::com_release_safe(static_cast<IWMStreamConfig_ *>(x)); });
+                if (!tt_probe_com_iface(sc, 14, true)) { refs.undo(sc); continue; }
                 GUID major{}; WORD snum = 1; DWORD br = 0, win = 3000;
                 {
                     tt::AppCall app;
@@ -5139,22 +5150,28 @@ public:
                     sc->GetBitrate(&br);
                     sc->GetBufferWindow(&win);
                 }
-                std::string sname = read_wstr_prop_w([&](WCHAR *b, WORD *l) { tt::AppCall app; return sc->GetStreamName(b, l); });
-                std::string cname = read_wstr_prop_w([&](WCHAR *b, WORD *l) { tt::AppCall app; return sc->GetConnectionName(b, l); });
+                *xml += "<streamconfig majortype=\"";
+                *xml += (major == MFMediaType_Video) ? "video" : "audio";
+                *xml += "\" streamnumber=\"" + std::to_string(snum) + "\" streamname=\"";
+                {
+                    std::string sname = read_wstr_prop_w([&](WCHAR *b, WORD *l) { tt::AppCall app; return sc->GetStreamName(b, l); });
+                    *xml += xml_escape(sname);
+                }
+                *xml += "\" connectionname=\"";
+                {
+                    std::string cname = read_wstr_prop_w([&](WCHAR *b, WORD *l) { tt::AppCall app; return sc->GetConnectionName(b, l); });
+                    *xml += xml_escape(cname);
+                }
+                *xml += "\" bitrate=\"" + std::to_string(br) + "\" bufferwindow=\"" + std::to_string(win) + "\"/>";
                 refs.undo(sc);
-                xml += "<streamconfig majortype=\"";
-                xml += (major == MFMediaType_Video) ? "video" : "audio";
-                xml += "\" streamnumber=\"" + std::to_string(snum) + "\" streamname=\"" + xml_escape(sname) +
-                       "\" connectionname=\"" + xml_escape(cname) + "\" bitrate=\"" + std::to_string(br) +
-                       "\" bufferwindow=\"" + std::to_string(win) + "\"/>";
             }
         }
-        xml += "</profile>";
-        return copy_wstr(xml, buf, len);
+        *xml += "</profile>";
+        return copy_wstr(*xml, buf, len);
     }
-    HRESULT WINAPI GetSystemProfileCount(DWORD *n) override { if (!n) return E_INVALIDARG; *n = 0; return S_OK; }
-    HRESULT WINAPI LoadSystemProfile(DWORD, IWMProfile_ **p) override { if (!p) return E_POINTER; *p = nullptr; return E_INVALIDARG; }
-    HRESULT WINAPI GetSystemProfileVersion(int *v) override { if (!v) return E_POINTER; *v = version_; return S_OK; }
+    HRESULT WINAPI GetSystemProfileCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG; *n = 0; return S_OK; }
+    HRESULT WINAPI LoadSystemProfile(DWORD, IWMProfile_ **p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = nullptr; return E_INVALIDARG; }
+    HRESULT WINAPI GetSystemProfileVersion(int *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = version_; return S_OK; }
     HRESULT WINAPI SetSystemProfileVersion(int v) override
     {
         if (v != 0x40000 && v != 0x70000 && v != 0x80000 && v != 0x90000) return E_INVALIDARG;
@@ -6430,28 +6447,34 @@ public:
         self_pin.hold(this);
         tt::UnwindUndo prof_guard((void *)nullptr, unpin_prof_unwind, /*at_end=*/false);
         tt::UnwindUndo start_guard((void *)nullptr, writer_start_undo, /*at_end=*/true);
-        std::u16string out_path;
+        struct StreamDesc { MediaType mt; DWORD bitrate = 0; WORD snum = 0; };
+        struct BeginCtx {
+            std::u16string out_path;
+            std::vector<MediaType> overrides;
+            std::vector<StreamDesc> descs;
+        };
+        auto *ctx = new (std::nothrow) BeginCtx();
+        if (!ctx) return E_OUTOFMEMORY;
+        self_pin.hold(ctx, [](void *p) { delete static_cast<BeginCtx *>(p); });
         tt::ComBoxNode<IWMProfile_> *prof = nullptr;
-        std::vector<MediaType> overrides;
         {
             tt::ScopedLock l(core_.lock);
             if (writing_ || starting_) return NS_E_INVALID_REQUEST;
             starting_ = true;
             start_guard.held(this);
-            out_path = output_path_;
+            ctx->out_path = output_path_;
             prof = profile_;
             if (prof) { prof->pin(); prof_guard.held(prof); }
-            overrides = input_types_;
+            ctx->overrides = input_types_;
         }
         auto cancel_start = [&] { tt::ScopedLock l(core_.lock); start_guard.end(); starting_ = false; };
-        struct StreamDesc { MediaType mt; DWORD bitrate = 0; WORD snum = 0; };
-        std::vector<StreamDesc> descs;
         if (prof) {
             DWORD cnt = 0;
             { tt::AppCall app; prof->ptr->GetStreamCount(&cnt); }
             cnt = std::min<DWORD>(cnt, 127u);
             for (DWORD i = 0; i < cnt; i++) {
-                StreamDesc sd{};
+                ctx->descs.emplace_back();
+                StreamDesc &sd = ctx->descs.back();
                 IWMStreamConfig_ *sc = nullptr;
                 HRESULT hr = E_FAIL;
                 { tt::AppCall app; hr = prof->ptr->GetStream(i, &sc); }
@@ -6462,16 +6485,15 @@ public:
                     sc_guard.end();
                     tt::com_release_safe(sc);
                 }
-                if (i < overrides.size() && !(overrides[i].mt.majortype == GUID{}))
-                    sd.mt = overrides[i];
+                if (i < ctx->overrides.size() && !(ctx->overrides[i].mt.majortype == GUID{}))
+                    sd.mt = ctx->overrides[i];
                 if (sd.mt.mt.majortype == GUID{}) sd.mt.mt.majortype = MFMediaType_Audio;
-                descs.push_back(std::move(sd));
             }
             prof_guard.end();
             prof->unpin();
         }
-        if (!out_path.empty()) {
-            char *upath = tt_mf_unix_url((const WCHAR *)out_path.c_str());
+        if (!ctx->out_path.empty()) {
+            char *upath = tt_mf_unix_url((const WCHAR *)ctx->out_path.c_str());
             if (!upath) { cancel_start(); return E_INVALIDARG; }
             int fd = wmv_open_regular_out(upath, O_RDWR | O_CREAT | O_TRUNC, 0666);
             int saved = errno;
@@ -6502,13 +6524,13 @@ public:
                 if (mhr == S_OK) {
                     mux_fmt_->pb = mux_io_;
                     mux_fmt_->flags |= AVFMT_FLAG_CUSTOM_IO;
-                    if (descs.empty()) {
+                    if (ctx->descs.empty()) {
                         StreamDesc def{};
                         def.mt.mt.majortype = MFMediaType_Audio;
                         def.snum = 1;
-                        descs.push_back(std::move(def));
+                        ctx->descs.push_back(std::move(def));
                     }
-                    for (const auto &sd : descs) {
+                    for (const auto &sd : ctx->descs) {
                         HRESULT shr = add_mux_stream_locked(sd.mt, sd.bitrate, sd.snum);
                         if (shr < 0) { free_mux_locked(false, nullptr); mhr = shr; break; }
                     }

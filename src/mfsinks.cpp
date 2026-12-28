@@ -427,6 +427,7 @@ public:
     /* an exception left r_->render(): Shutdown waits for it no longer */
     static void render_unwound(void *p)
     {
+        if (!p) return;
         Sink *s = static_cast<Sink *>(p);
         tt::ScopedLock l(s->lock_);
         s->render_over_locked();
@@ -1292,6 +1293,7 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
     if (!sample) return E_POINTER;
     if (!tt_probe_com_iface(sample, 46, true)) return E_INVALIDARG;
     tt::CallRefs refs;
+    tt::CallEntry render_u(Sink::render_unwound);
     { tt::AppCall app; sample->AddRef(); }
     refs.hold(sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
     LONGLONG sample_dur = 0;
@@ -1344,7 +1346,11 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
              * RUNNING and PAUSED states (verified: Wine mf.c:6060-6068), while deferring request_more()
              * until RUNNING. Track render_tids_ so Shutdown() waits for any in-flight sync render. */
             if (sink->outstanding_) sink->outstanding_--;
-            sink->render_tids_.push_back(pthread_self());
+            {
+                tt::NoStop ns;
+                sink->render_tids_.push_back(pthread_self());
+                render_u.held(sink);
+            }
             render_sync = true;
         } else {
             if (sink->outstanding_) sink->outstanding_--;
@@ -1362,18 +1368,25 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
     }
     if (hr < 0 || drop_stopped) refs.undo(sample);
     else if (render_sync) {
-        { tt_unwind_entry u(sink, Sink::render_unwound); sink->r_->render(sample); }
+        sink->r_->render(sample);
         refs.undo(sample);
-        tt::UnwindLock l(sink->lock_);
-        sink->render_over_locked();
-        if (!sink->shutdown_ && (sink->state_ == Sink::RUNNING || (sink->r_->is_grabber() && sink->state_ == Sink::PAUSED))) {
-            if (sink->r_->is_grabber()) {
-                sink->outstanding_++;
-                sink->stream_.event(MEStreamSinkRequestSample);
-            } else {
-                sink->request_more();
+        {
+            tt::UnwindLock l(sink->lock_);
+            {
+                tt::NoStop ns;
+                sink->render_over_locked();
+                render_u.held(nullptr);
+            }
+            if (!sink->shutdown_ && (sink->state_ == Sink::RUNNING || (sink->r_->is_grabber() && sink->state_ == Sink::PAUSED))) {
+                if (sink->r_->is_grabber()) {
+                    sink->outstanding_++;
+                    sink->stream_.event(MEStreamSinkRequestSample);
+                } else {
+                    sink->request_more();
+                }
             }
         }
+        render_u.pop();
     } else sink->schedule_timer();
     return hr;
 }
@@ -1695,6 +1708,7 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
         }
     }
     tt::CallRefs refs;
+    tt::CallEntry render_u(Sink::render_unwound);
     if (st_obj) refs.hold(st_obj);
     ComRef<tt::IUnknown> old_key;
     IMFSample_ *smp = nullptr;
@@ -1717,7 +1731,9 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
                 if (!sink->items_.empty()) {
                     smp = sink->items_.front().sample;
                     sink->items_.pop_front();
+                    tt::NoStop ns;
                     sink->render_tids_.push_back(pthread_self());
+                    render_u.held(sink);
                 }
             }
         }
@@ -1729,11 +1745,15 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
     if (stale) return S_OK;
     if (old_kbox) refs.undo(old_kbox);
     if (smp) {
-        { tt_unwind_entry u(sink, Sink::render_unwound); sink->r_->render(smp); }
+        sink->r_->render(smp);
         refs.undo(smp);
         {
             tt::UnwindLock l(sink->lock_);
-            sink->render_over_locked();
+            {
+                tt::NoStop ns;
+                sink->render_over_locked();
+                render_u.held(nullptr);
+            }
             if (!sink->shutdown_ && sink->state_ == Sink::RUNNING) {
                 if (sink->r_->is_grabber()) {
                     sink->outstanding_++;
@@ -1743,6 +1763,7 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
                 }
             }
         }
+        render_u.pop();
         sink->schedule_timer();
     }
     return S_OK;
@@ -2456,7 +2477,7 @@ public:
                 tt::ScopedLock l(lock_);
                 if (shut_down_ || !client_ || !render_ || !p || gen_ != render_gen_ || tt_process_only_exiter()) break;
                 if (ts_state_ == MFCLOCK_STATE_PAUSED) {
-                    pthread_cond_wait(&cond_, &lock_);
+                    tt_cond_wait_look(&cond_, &lock_);
                     continue;
                 }
             }

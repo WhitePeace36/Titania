@@ -337,6 +337,8 @@ typedef struct MockStreamSink {
     int log_begin_ev;
     int block_begin_ev;
     int bad_begin_ev;
+    LONG saw_rate_ev;
+    HANDLE rearm_after_rate_ev;
     HRESULT rearm_fail_hr;
     int process_count;
     int flush_count;
@@ -384,6 +386,7 @@ static ULONG WINAPI ms_rel(IMFMediaSink *i)
         if (s->ss.q) { IMFMediaEventQueue_Shutdown(s->ss.q); IMFMediaEventQueue_Release(s->ss.q); }
         if (s->ss.handler) IMFMediaTypeHandler_Release(&s->ss.handler->iface);
         if (s->ss.sample_ev) CloseHandle(s->ss.sample_ev);
+        if (s->ss.rearm_after_rate_ev) CloseHandle(s->ss.rearm_after_rate_ev);
         if (s->set_rate_ev) CloseHandle(s->set_rate_ev);
         free(s);
     }
@@ -462,8 +465,8 @@ static HRESULT WINAPI mcs_rate(IMFClockStateSink *i, MFTIME sys, float rate)
     s->set_rate_calls++;
     s->rate = rate;
     if (s->log_events) log_push(EV_SINK_ON_CLOCK_SETRATE);
-    if (s->set_rate_ev) SetEvent(s->set_rate_ev);
     IMFMediaEventQueue_QueueEventParamVar(s->ss.q, MEStreamSinkRateChanged, &kGUID_NULL, S_OK, NULL);
+    if (s->set_rate_ev) SetEvent(s->set_rate_ev);
     return S_OK;
 }
 static IMFClockStateSinkVtbl g_mcs_vtbl = { mcs_qi, mcs_add, mcs_rel, mcs_start, mcs_stop, mcs_pause, mcs_restart, mcs_rate };
@@ -489,9 +492,22 @@ static HRESULT WINAPI mss_begev(IMFStreamSink *i, IMFAsyncCallback *cb, IUnknown
     if (ss->block_begin_ev) ss->bad_begin_ev++;
     if (ss->rearm_fail_hr < 0) return ss->rearm_fail_hr;
     if (ss->log_begin_ev) log_push(EV_SINK_BEGIN_EV);
-    return IMFMediaEventQueue_BeginGetEvent(ss->q, cb, st);
+    HRESULT hr = IMFMediaEventQueue_BeginGetEvent(ss->q, cb, st);
+    if (InterlockedCompareExchange(&ss->saw_rate_ev, 0, 1) == 1 && ss->rearm_after_rate_ev)
+        SetEvent(ss->rearm_after_rate_ev);
+    return hr;
 }
-static HRESULT WINAPI mss_endev(IMFStreamSink *i, IMFAsyncResult *r, IMFMediaEvent **e) { return IMFMediaEventQueue_EndGetEvent(((MockStreamSink *)i)->q, r, e); }
+static HRESULT WINAPI mss_endev(IMFStreamSink *i, IMFAsyncResult *r, IMFMediaEvent **e)
+{
+    MockStreamSink *ss = (MockStreamSink *)i;
+    HRESULT hr = IMFMediaEventQueue_EndGetEvent(ss->q, r, e);
+    if (SUCCEEDED(hr) && e && *e) {
+        MediaEventType met = 0;
+        if (SUCCEEDED(IMFMediaEvent_GetType(*e, &met)) && met == MEStreamSinkRateChanged)
+            InterlockedExchange(&ss->saw_rate_ev, 1);
+    }
+    return hr;
+}
 static HRESULT WINAPI mss_qev(IMFStreamSink *i, MediaEventType t, REFGUID ext, HRESULT hr, const PROPVARIANT *v) { return IMFMediaEventQueue_QueueEventParamVar(((MockStreamSink *)i)->q, t, ext, hr, v); }
 static HRESULT WINAPI mss_getms(IMFStreamSink *i, IMFMediaSink **o) { *o = &((MockStreamSink *)i)->parent->iface; IMFMediaSink_AddRef(*o); return S_OK; }
 static HRESULT WINAPI mss_getid(IMFStreamSink *i, DWORD *id) { (void)i; *id = 0; return S_OK; }
@@ -542,6 +558,7 @@ static MockSink *create_mock_sink(HRESULT no_cur_hr)
     s->ss.handler->ref = 1;
     s->ss.handler->no_cur_hr = no_cur_hr;
     s->ss.sample_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    s->ss.rearm_after_rate_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
     s->set_rate_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
     return s;
 }
@@ -1048,8 +1065,12 @@ static void test_session_startup_rate_shutdown(void)
         /* PAUSED-state SetRate(0.0) DOES notify sink */
         IMFMediaSession_Pause(sess);
         CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionPaused, 2000, &st) == S_OK, "4b Paused");
+        InterlockedExchange(&sink->ss.saw_rate_ev, 0);
+        ResetEvent(sink->ss.rearm_after_rate_ev);
         CHECK(IMFRateControl_SetRate(rc, FALSE, 0.0f) == S_OK, "4b PAUSED SetRate(0.0)");
         CHECK(WaitForSingleObject(sink->set_rate_ev, 2000) == WAIT_OBJECT_0, "4b PAUSED SetRate notifies sink");
+        CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionRateChanged, 2000, &st) == S_OK && st == S_OK, "4b PAUSED RateChanged");
+        CHECK(WaitForSingleObject(sink->ss.rearm_after_rate_ev, 2000) == WAIT_OBJECT_0, "4b MEStreamSinkRateChanged drained before Shutdown");
 
         /* Shutdown must not re-arm stream sink BeginGetEvent and must release topology even with live rc */
         sink->ss.block_begin_ev = 1;

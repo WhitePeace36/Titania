@@ -2782,32 +2782,59 @@ public:
         return S_OK;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFASFStreamSelector }); }
-    HRESULT WINAPI GetStreamCount(DWORD *n) override { if (!n) return E_POINTER; *n = (DWORD)streams_.size(); return S_OK; }
-    HRESULT WINAPI GetOutputCount(DWORD *n) override { if (!n) return E_POINTER; *n = (DWORD)streams_.size(); return S_OK; }
+    HRESULT WINAPI GetStreamCount(DWORD *n) override
+    {
+        if (!tt_probe_write_obj(n)) return E_POINTER;
+        DWORD cnt;
+        { tt::ScopedLock l(lock_); cnt = (DWORD)streams_.size(); }
+        *n = cnt;
+        return S_OK;
+    }
+    HRESULT WINAPI GetOutputCount(DWORD *n) override
+    {
+        if (!tt_probe_write_obj(n)) return E_POINTER;
+        DWORD cnt;
+        { tt::ScopedLock l(lock_); cnt = (DWORD)streams_.size(); }
+        *n = cnt;
+        return S_OK;
+    }
     HRESULT WINAPI GetOutputStreamCount(DWORD out, DWORD *n) override
     {
-        if (!n) return E_POINTER;
-        if (out >= streams_.size()) return MF_E_INVALIDINDEX;
+        if (!tt_probe_write_obj(n)) return E_POINTER;
+        { tt::ScopedLock l(lock_); if (out >= streams_.size()) return MF_E_INVALIDINDEX; }
         *n = 1;
         return S_OK;
     }
     HRESULT WINAPI GetOutputStreamNumbers(DWORD out, WORD *nums) override
     {
         if (!nums) return E_POINTER;
-        if (out >= streams_.size()) return MF_E_INVALIDINDEX;
+        WORD num = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (out >= streams_.size()) return MF_E_INVALIDINDEX;
+            num = streams_[out];
+        }
         if (!tt_mem_writable(nums, sizeof(WORD))) return E_INVALIDARG;
-        nums[0] = streams_[out];
+        nums[0] = num;
         return S_OK;
     }
     HRESULT WINAPI GetOutputFromStream(WORD num, DWORD *out) override
     {
         if (!tt_probe_write_obj(out)) return E_POINTER;
-        for (size_t i = 0; i < streams_.size(); i++) if (streams_[i] == num) { *out = (DWORD)i; return S_OK; }
-        return MF_E_INVALIDSTREAMNUMBER;
+        DWORD idx = 0;
+        bool found = false;
+        {
+            tt::ScopedLock l(lock_);
+            for (size_t i = 0; i < streams_.size(); i++)
+                if (streams_[i] == num) { idx = (DWORD)i; found = true; break; }
+        }
+        if (!found) return MF_E_INVALIDSTREAMNUMBER;
+        *out = idx;
+        return S_OK;
     }
     HRESULT WINAPI GetOutputOverride(DWORD out, int *sel) override
     {
-        if (!sel) return E_POINTER;
+        if (!tt_probe_write_obj(sel)) return E_POINTER;
         int val = 0;
         {
             tt::ScopedLock l(lock_);
@@ -2827,8 +2854,8 @@ public:
     }
     HRESULT WINAPI GetOutputMutexCount(DWORD out, DWORD *n) override
     {
-        if (!n) return E_POINTER;
-        if (out >= streams_.size()) return MF_E_INVALIDINDEX;
+        if (!tt_probe_write_obj(n)) return E_POINTER;
+        { tt::ScopedLock l(lock_); if (out >= streams_.size()) return MF_E_INVALIDINDEX; }
         *n = 0;
         return S_OK;
     }
@@ -2839,26 +2866,39 @@ public:
         return MF_E_INVALIDINDEX;   /* no output has a mutex */
     }
     HRESULT WINAPI SetOutputMutexSelection(DWORD, DWORD, WORD) override { return MF_E_INVALIDINDEX; }
-    HRESULT WINAPI GetBandwidthStepCount(DWORD *n) override { if (!n) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetBandwidthStep(DWORD step, DWORD *bitrate, WORD *nums, int *sels) override
+    HRESULT WINAPI GetBandwidthStepCount(DWORD *n) override
     {
-        if (!bitrate) return E_POINTER;
-        if (step) return MF_E_INVALIDINDEX;
-        uint64_t sum = 0;
-        for (DWORD b : bitrates_) sum += b;
-        *bitrate = sum > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)sum;
-        size_t n = streams_.size();
-        if (nums) {
-            if (n && !tt_mem_writable(nums, n * sizeof(WORD))) return E_INVALIDARG;
-            for (size_t i = 0; i < n; i++) nums[i] = streams_[i];
-        }
-        if (sels) {
-            if (n && !tt_mem_writable(sels, n * sizeof(int))) return E_INVALIDARG;
-            for (size_t i = 0; i < n; i++) sels[i] = ASF_STATUS_ALLDATAUNITS;
-        }
+        if (!tt_probe_write_obj(n)) return E_POINTER;
+        *n = 1;
         return S_OK;
     }
-    HRESULT WINAPI BitrateToStepNumber(DWORD bitrate, DWORD *step) override { (void)bitrate; if (!step) return E_POINTER; *step = 0; return S_OK; }
+    HRESULT WINAPI GetBandwidthStep(DWORD step, DWORD *bitrate, WORD *nums, int *sels) override
+    {
+        if (!tt_probe_write_obj(bitrate)) return E_POINTER;
+        if (step) return MF_E_INVALIDINDEX;
+        uint64_t sum = 0;
+        std::vector<WORD> st;
+        {
+            tt::ScopedLock l(lock_);
+            for (DWORD b : bitrates_) sum += b;
+            st = streams_;
+        }
+        size_t n = st.size();
+        size_t nbytes = 0, sbytes = 0;
+        if (nums && n && (!tt::checked_mul(n, sizeof(WORD), &nbytes) || !tt_mem_writable(nums, nbytes))) return E_INVALIDARG;
+        if (sels && n && (!tt::checked_mul(n, sizeof(int), &sbytes) || !tt_mem_writable(sels, sbytes))) return E_INVALIDARG;
+        *bitrate = sum > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)sum;
+        if (nums) for (size_t i = 0; i < n; i++) nums[i] = st[i];
+        if (sels) for (size_t i = 0; i < n; i++) sels[i] = ASF_STATUS_ALLDATAUNITS;
+        return S_OK;
+    }
+    HRESULT WINAPI BitrateToStepNumber(DWORD bitrate, DWORD *step) override
+    {
+        (void)bitrate;
+        if (!tt_probe_write_obj(step)) return E_POINTER;
+        *step = 0;
+        return S_OK;
+    }
     HRESULT WINAPI SetStreamSelectorFlags(DWORD flags) override
     {
         if (flags & ~3u) return E_INVALIDARG;
@@ -3328,8 +3368,19 @@ class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
             writing_ = true;
             write_undo.held(this);
         }
+        auto *chunk = new (std::nothrow) std::vector<uint8_t>();
+        tt::UnwindUndo chunk_undo(chunk, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); }, /*at_end=*/false);
         for (;;) {
-            std::vector<uint8_t> chunk;
+            if (!chunk) {
+                tt::ScopedLock l(lock_);
+                write_hr_ = E_OUTOFMEMORY;
+                out_.clear();
+                writing_ = false;
+                write_undo.end();
+                pthread_cond_broadcast(&idle_);
+                break;
+            }
+            chunk->clear();
             {
                 tt::ScopedLock l(lock_);
                 if (out_.empty() || write_hr_ < 0) {
@@ -3339,14 +3390,17 @@ class AsfSink final : public tt::Com<AsfSink, IMFFinalizableMediaSink_> {
                     pthread_cond_broadcast(&idle_);
                     break;
                 }
-                chunk = std::move(out_.front());
+                *chunk = std::move(out_.front());
                 out_.pop_front();
             }
-            HRESULT hr = write_all(bs, chunk.data(), chunk.size());
+            HRESULT hr = write_all(bs, chunk->data(), chunk->size());
+            size_t sz = chunk->size();
             tt::ScopedLock l(lock_);
             if (hr < 0) write_hr_ = hr;
-            else written_ += chunk.size();
+            else written_ += sz;
         }
+        chunk_undo.end();
+        delete chunk;
         bs_undo.end();
         { tt::AppCall app; bs->Release(); }
         self_undo.end();

@@ -234,9 +234,20 @@ struct INode : IMFTopologyNode_ { Node *self; };
 class Node final : public Attributes<Node, INode> {
 public:
     struct Link { Node *node = nullptr; DWORD index = 0; };
-    struct LinkGuard {
-        std::vector<Link> &v;
-        ~LinkGuard() { for (auto &l : v) if (l.node) l.node->Release(); }
+    struct LinkVec {
+        std::vector<Link> *v;
+        tt::UnwindUndo undo;
+        static void drop(void *p)
+        {
+            auto *vec = static_cast<std::vector<Link> *>(p);
+            if (!vec) return;
+            for (auto &l : *vec) if (l.node) l.node->Release();
+            delete vec;
+        }
+        LinkVec() : v(new (std::nothrow) std::vector<Link>()), undo(v, drop, /*at_end=*/false) {}
+        ~LinkVec() { undo.end(); drop(v); }
+        LinkVec(const LinkVec &) = delete;
+        LinkVec &operator=(const LinkVec &) = delete;
     };
     LONG live_refs_ = 1;
     DWORD type_;
@@ -1186,14 +1197,13 @@ public:
         IMFAttributes_ *a = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = t->GetAttributes(&a); }
-        if (hr < 0 || !tt_probe_com_iface(a, 33, true)) {
-            if (hr >= 0 && tt_probe_com_iface(a, 3, true)) { tt::AppCall app; a->Release(); }
-            return false;
-        }
+        if (hr < 0 || !a) return false;
+        tt::CallRefs refs;
+        refs.hold(a, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
+        if (!tt_probe_com_iface(a, 33, true)) return false;
         UINT32 async = 0;
         { tt::AppCall app; a->GetUINT32(StackGuid(MF_TRANSFORM_ASYNC_), &async); }
         if (async) { tt::AppCall app; a->SetUINT32(StackGuid(MF_TRANSFORM_ASYNC_UNLOCK_), 1); }
-        { tt::AppCall app; a->Release(); }
         return async != 0;
     }
     static HRESULT get_node_transform(Node *n, IMFTransform_ **out)
@@ -1201,33 +1211,38 @@ public:
         *out = nullptr;
         tt::IUnknown *obj = nullptr;
         if (n->GetObject(&obj) < 0 || !tt_probe_com_iface(obj, 3, true)) return MF_E_TOPO_UNSUPPORTED;
+        tt::CallRefs refs;
+        auto rel = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
+        refs.hold(obj, rel);
         IMFTransform_ *t = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = obj->QueryInterface(StackGuid(IID_IMFTransform), (void **)&t); }
+        if (hr >= 0 && t) refs.hold(t, rel);
         if (hr < 0) {
             IMFActivate_ *act = nullptr;
             HRESULT ahr;
             { tt::AppCall app; ahr = obj->QueryInterface(StackGuid(IID_IMFActivate), (void **)&act); }
-            if (ahr >= 0 && probe_activate(act)) {
-                { tt::AppCall app; hr = act->ActivateObject(StackGuid(IID_IMFTransform), (void **)&t); }
-                if (hr >= 0 && tt_probe_com_iface(t, 26, true)) n->SetObject(t);
-                else if (hr >= 0) {
-                    if (tt_probe_com_iface(t, 3, true)) { tt::AppCall app; t->Release(); }
-                    t = nullptr;
-                    hr = MF_E_TOPO_UNSUPPORTED;
+            if (ahr >= 0 && act) {
+                refs.hold(act, rel);
+                if (probe_activate(act)) {
+                    { tt::AppCall app; hr = act->ActivateObject(StackGuid(IID_IMFTransform), (void **)&t); }
+                    if (hr >= 0 && t) {
+                        refs.hold(t, rel);
+                        if (tt_probe_com_iface(t, 26, true)) n->SetObject(t);
+                        else {
+                            refs.undo(t);
+                            t = nullptr;
+                            hr = MF_E_TOPO_UNSUPPORTED;
+                        }
+                    }
                 }
-                { tt::AppCall app; act->Release(); }
-            } else if (ahr >= 0 && tt_probe_com_iface(act, 3, true)) {
-                tt::AppCall app;
-                act->Release();
+                refs.undo(act);
             }
         }
-        { tt::AppCall app; obj->Release(); }
-        if (hr < 0 || !tt_probe_com_iface(t, 26, true)) {
-            if (hr >= 0 && tt_probe_com_iface(t, 3, true)) { tt::AppCall app; t->Release(); }
-            return MF_E_TOPO_UNSUPPORTED;
-        }
+        refs.undo(obj);
+        if (hr < 0 || !t || !tt_probe_com_iface(t, 26, true)) return MF_E_TOPO_UNSUPPORTED;
         unlock_async_mft(t);
+        refs.give(t);
         *out = t;
         return S_OK;
     }
@@ -1648,8 +1663,9 @@ public:
     {
         /* Collect any contiguous chain of optional transform nodes sitting between `up` and the next required node. */
         std::vector<Node *> opt_chain;
-        std::vector<Node::Link> opt_saved_out;
-        Node::LinkGuard opt_saved_guard{ opt_saved_out };
+        Node::LinkVec opt_saved_lv;
+        if (!opt_saved_lv.v) return E_OUTOFMEMORY;
+        auto &opt_saved_out = *opt_saved_lv.v;
         Node *req = down;
         DWORD req_in = in;
         while (is_optional_node(req)) {
@@ -1877,8 +1893,9 @@ public:
             trefs.undo(in_edge_mt);
 
             /* Configure each output of `down` and recurse downstream */
-            std::vector<Node::Link> down_outs;
-            Node::LinkGuard down_outs_guard{ down_outs };
+            Node::LinkVec down_outs_lv;
+            if (!down_outs_lv.v) return E_OUTOFMEMORY;
+            auto &down_outs = *down_outs_lv.v;
             down->snapshot_outputs(down_outs);
             for (DWORD o = 0; o < down_outs.size(); o++) {
                 Node *next = down_outs[o].node;
@@ -1938,8 +1955,9 @@ public:
         }
         if (down->type_ == MF_TOPOLOGY_TEE_NODE) {
             static constexpr GUID kPrimaryOutput = { 0x6304ef99, 0x16b2, 0x4ebe, { 0x9d, 0x67, 0xe4, 0xc5, 0x39, 0xb3, 0xa2, 0x59 } };
-            std::vector<Node::Link> tee_outs;
-            Node::LinkGuard tee_outs_guard{ tee_outs };
+            Node::LinkVec tee_outs_lv;
+            if (!tee_outs_lv.v) return E_OUTOFMEMORY;
+            auto &tee_outs = *tee_outs_lv.v;
             down->snapshot_outputs(tee_outs);
             std::vector<DWORD> order;
             UINT32 primary = 0;
@@ -2252,8 +2270,9 @@ public:
             }
             if (cand_types.empty()) { hr = MF_E_INVALIDMEDIATYPE; break; }
 
-            std::vector<Node::Link> outs;
-            Node::LinkGuard outs_guard{ outs };
+            Node::LinkVec outs_lv;
+            if (!outs_lv.v) { hr = E_OUTOFMEMORY; break; }
+            auto &outs = *outs_lv.v;
             n->snapshot_outputs(outs);
             bool any_out = false;
             for (const auto &lk : outs) if (lk.node) { any_out = true; break; }
@@ -3879,15 +3898,17 @@ public:
                 size_t tee_idx = branches_.size();
                 branches_.push_back(std::move(b));
                 std::vector<size_t> children;
-                std::vector<Node::Link> tee_outs;
-                Node::LinkGuard tee_outs_guard{ tee_outs };
-                cur->snapshot_outputs(tee_outs);
-                for (size_t o = 0; o < tee_outs.size(); o++) {
-                    Node *nxt = tee_outs[o].node;
-                    if (!nxt) continue;
-                    int ci = build_chain(nxt, tee_outs[o].index, (int)tee_idx,
-                                         nullptr, nullptr, 0, 0, visiting);
-                    if (ci >= 0) children.push_back((size_t)ci);
+                Node::LinkVec tee_outs_lv;
+                if (tee_outs_lv.v) {
+                    auto &tee_outs = *tee_outs_lv.v;
+                    cur->snapshot_outputs(tee_outs);
+                    for (size_t o = 0; o < tee_outs.size(); o++) {
+                        Node *nxt = tee_outs[o].node;
+                        if (!nxt) continue;
+                        int ci = build_chain(nxt, tee_outs[o].index, (int)tee_idx,
+                                             nullptr, nullptr, 0, 0, visiting);
+                        if (ci >= 0) children.push_back((size_t)ci);
+                    }
                 }
                 visiting.pop_back();
                 if (children.empty()) {
@@ -4217,38 +4238,64 @@ public:
                 if (hr >= 0 && buf.pSample) { *out = buf.pSample; return GOT; }
                 if (buf.pSample) { tt::AppCall app; buf.pSample->Release(); }
                 if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {   /* keep the subtype, take the new geometry */
-                    IMFMediaType_ *cur = nullptr, *avail = nullptr;
-                    GUID want = {}, sub;
+                    tt::CallRefs refs;
+                    auto rel = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
+                    GUID want = {}, sub = {};
                     IMFMediaTypeHandler_ *h = nullptr;
                     if (level == b.transforms.size() && b.sink) {
                         HRESULT hhr;
                         { tt::AppCall app; hhr = b.sink->GetMediaTypeHandler(&h); }
-                        if (hhr >= 0 && tt_probe_com_iface(h, 9, true)) {
-                            tt::AppCall app;
-                            if (h->GetCurrentMediaType(&cur) >= 0 && cur) { cur->GetGUID(StackGuid(MF_MT_SUBTYPE), &want); cur->Release(); }
-                        } else if (hhr >= 0) {
-                            if (tt_probe_com_iface(h, 3, true)) { tt::AppCall app; h->Release(); }
-                            h = nullptr;
+                        if (hhr >= 0 && h) {
+                            refs.hold(h, rel);
+                            if (tt_probe_com_iface(h, 9, true)) {
+                                IMFMediaType_ *cur = nullptr;
+                                HRESULT chr;
+                                { tt::AppCall app; chr = h->GetCurrentMediaType(&cur); }
+                                if (chr >= 0 && cur) {
+                                    refs.hold(cur, rel);
+                                    if (tt_probe_com_slots(cur, { 10 })) {
+                                        tt::AppCall app;
+                                        cur->GetGUID(StackGuid(MF_MT_SUBTYPE), &want);
+                                    }
+                                    refs.undo(cur);
+                                }
+                            } else {
+                                refs.undo(h);
+                                h = nullptr;
+                            }
                         }
                     }
                     bool set = false;
                     for (DWORD i = 0; !set; i++) {
+                        IMFMediaType_ *avail = nullptr;
                         HRESULT ghr;
                         { tt::AppCall app; ghr = t->GetOutputAvailableType(0, i, &avail); }
                         if (ghr < 0 || !avail) break;
-                        HRESULT shr;
-                        { tt::AppCall app; shr = avail->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub); }
+                        refs.hold(avail, rel);
+                        HRESULT shr = E_FAIL;
+                        if (tt_probe_com_slots(avail, { 10 })) {
+                            tt::AppCall app;
+                            shr = avail->GetGUID(StackGuid(MF_MT_SUBTYPE), &sub);
+                        }
                         if (shr >= 0 && (guid_eq(sub, want) || guid_eq(want, GUID{}))) {
                             { tt::AppCall app; set = t->SetOutputType(0, avail, 0) >= 0; }
                             if (set && h) {
                                 IMFMediaType_ *full = nullptr;
-                                tt::AppCall app;
-                                if (t->GetOutputCurrentType(0, &full) >= 0 && full) { h->SetCurrentMediaType(full); full->Release(); }
+                                HRESULT fhr;
+                                { tt::AppCall app; fhr = t->GetOutputCurrentType(0, &full); }
+                                if (fhr >= 0 && full) {
+                                    refs.hold(full, rel);
+                                    if (tt_probe_com_iface(full, 33, true)) {
+                                        tt::AppCall app;
+                                        h->SetCurrentMediaType(full);
+                                    }
+                                    refs.undo(full);
+                                }
                             }
                         }
-                        { tt::AppCall app; avail->Release(); }
+                        refs.undo(avail);
                     }
-                    if (h) { tt::AppCall app; h->Release(); }
+                    if (h) refs.undo(h);
                     if (!set) return FAIL;
                     continue;
                 }
