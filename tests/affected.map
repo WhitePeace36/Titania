@@ -19719,3 +19719,7 @@ src/steam.cpp                         ^test_steam_url_1440\b
 src/shell_ext.cpp                     ^test_steam_url_1440\b
 packaging/steam/proton                ^(steam tool|test_steam_url_1440)\b
 tests/test_steam_url_1440.c           ^test_steam_url_1440\b
+# test_h25_wsi_cloak_1440: Hunt-25 GFX/WSI P1 #2 DWMWA_CLOAK guard in tt_wl_set_app_size & popup_map
+src/wayland_popup.cpp                 ^test_h25_wsi_cloak_1440\b
+src/misc.cpp                          ^test_h25_wsi_cloak_1440\b
+tests/test_h25_wsi_cloak_1440.c       ^test_h25_wsi_cloak_1440\b

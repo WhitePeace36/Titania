@@ -526,7 +526,7 @@ static void popup_map(struct tt_wl_window *ww)
 {
     if (ww && ww->is_subsurface) { subsurface_map(ww, true); return; }
     if (!ww || !ww->win || !wl.compositor || !wl.wm_base || ww->popup || ww->xdg) return;
-    if (window_rect_empty(ww->win)) return;
+    if (window_rect_empty(ww->win) || __atomic_load_n(&ww->win->dwm_cloaked, __ATOMIC_ACQUIRE)) return;
     if (ww->grab && ngrab && grab_stack[ngrab - 1] != ww) ww->parent = grab_stack[ngrab - 1];   /* nested menus */
     if (!ww->parent || ww->parent == ww || !ww->parent->win || !ww->parent->shown || !ww->parent->configured) return;
     if (popup_ancestor_hidden(ww, popup_is_deact_unmapped(ww))) return;
@@ -1609,7 +1609,7 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
         ww->surf_h = s > 1.0 ? std::max(1, (int)lround(h / s)) : h;
     }
     if (wl.ok && !ww->is_popup) {
-        bool want_map = ww->want_show && !should_defer_empty(ww);
+        bool want_map = ww->want_show && !__atomic_load_n(&ww->win->dwm_cloaked, __ATOMIC_ACQUIRE) && !should_defer_empty(ww);
         if (want_map != ww->shown) {
             if (want_map) size_limits(ww);
             tt_window *grab_win = NULL;

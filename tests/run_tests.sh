@@ -1620,6 +1620,7 @@ wayland_tests() {  # compositor-label
     run "test_sib_layered_1440 on Wayland (SIB-PRES-1/2/3: ULW src=NULL fade/colorkey/opaque commit, ULW 0x0/resize Wayland app/surf size sync, WS_EX_LAYERED toggle immediate commit)" "TEST_SIB_LAYERED_1440 OK (wayland=1)" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 SIB1440_NEED_WAYLAND=1 ../titania test_sib_layered_1440.exe
     run "test_sib_layered_1440 without wp_alpha_modifier_v1 on Wayland (SIB-PRES-1/2/3 software premultiplied pixel path)" "TEST_SIB_LAYERED_1440 OK (wayland=1)" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_NO_ALPHA_MODIFIER=1 SIB1440_NEED_WAYLAND=1 ../titania test_sib_layered_1440.exe
     run "test_dxsetup_line_1440 on Wayland (DXW-8: defer/unmap 0x0/0xH/Wx0 TApplication/DXSETUP toplevel, layer_surface, and xdg_popup; remap on non-empty resize)" "TEST_DXSETUP_LINE_1440 OK (wayland=1)" env XDG_ACTIVATION_TOKEN=dxline-token TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 DXLINE_NEED_WAYLAND=1 ../titania test_dxsetup_line_1440.exe
+    run "test_h25_wsi_cloak_1440 on Wayland (Hunt-25 GFX/WSI P1 #2: DWMWA_CLOAK toplevel/0x0/popup stays unmapped across ShowWindow + SetWindowPos/MoveWindow resize and maps cleanly on uncloak)" "TEST_H25_WSI_CLOAK_1440 OK (wayland=1)" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 H25_CLOAK_NEED_WAYLAND=1 ../titania test_h25_wsi_cloak_1440.exe
     run "test_ww_layered_noredir_1440 windows on Wayland (unredirected layered window transparent until its content, no GDI frames of WS_EX_NOREDIRECTIONBITMAP toplevels, letterbox bars stay black, CreateProcess errors)" "TEST_WW_LAYERED_NOREDIR_1440 OK (wayland=1)" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 WW1440_NEED_WAYLAND=1 ../titania test_ww_layered_noredir_1440.exe windows
     run "test_ww_layered_noredir_1440 toplevels on Wayland (what toplevels with WS_EX_LAYERED and WS_EX_NOREDIRECTIONBITMAP show)" "TEST_WW_LAYERED_NOREDIR_1440 OK (wayland=1)" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 WW1440_NEED_WAYLAND=1 ../titania test_ww_layered_noredir_1440.exe toplevels
     run "test_ww_layered_noredir_1440 pictures on Wayland (the picture of UpdateLayeredWindow through minimize and hide, and while other threads draw or resize)" "TEST_WW_LAYERED_NOREDIR_1440 OK (wayland=1)" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 WW1440_NEED_WAYLAND=1 ../titania test_ww_layered_noredir_1440.exe pictures
@@ -8684,6 +8685,7 @@ run "test_steam_url_1440 (Steam URL protocol launch via --builtin steam: verbati
     rm -rf "$P"
     [ $ok = 1 ] && echo "TEST_STEAM_URL_1440 OK"
 '
+run "test_h25_wsi_cloak_1440 (headless: Hunt-25 GFX/WSI P1 #2 DWMWA_CLOAK ShowWindow + resize Win32 state parity)" "TEST_H25_WSI_CLOAK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h25_wsi_cloak_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
