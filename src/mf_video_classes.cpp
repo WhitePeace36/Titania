@@ -722,9 +722,47 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
     int enc_w_ = 0, enc_h_ = 0, enc_in_fmt_ = -1;
     bool enc_vaapi_ = false;
     int64_t enc_pts_ = 0;
-    static constexpr size_t MAX_ENCODED_Q = 256;
-    std::deque<tt::TryBuf> encoded_q_;
-    std::deque<std::pair<int64_t, int64_t>> encoded_ts_;
+    struct EncodedPkt { tt::TryBuf data; int64_t ts; int64_t dur; };
+    std::vector<EncodedPkt> encoded_q_;
+    size_t encoded_head_ = 0;
+
+    bool encoded_empty_locked() const { return encoded_head_ >= encoded_q_.size(); }
+    bool encoded_push_back_locked(tt::TryBuf &&pkt, int64_t ts, int64_t dur)
+    {
+        if (encoded_head_ > 0 && encoded_head_ >= encoded_q_.size()) {
+            encoded_q_.clear();
+            encoded_head_ = 0;
+        }
+        if (!tt::try_vec_grow(encoded_q_, encoded_q_.size() + 1)) return false;
+        encoded_q_.push_back({ std::move(pkt), ts, dur });
+        return true;
+    }
+    bool encoded_push_front_locked(tt::TryBuf &&pkt, int64_t ts, int64_t dur)
+    {
+        if (encoded_head_ > 0) {
+            encoded_q_[--encoded_head_] = { std::move(pkt), ts, dur };
+            return true;
+        }
+        if (!tt::try_vec_grow(encoded_q_, encoded_q_.size() + 1)) return false;
+        encoded_q_.insert(encoded_q_.begin(), { std::move(pkt), ts, dur });
+        return true;
+    }
+    void encoded_pop_front_locked(tt::TryBuf &out, LONGLONG *ts, LONGLONG *dur)
+    {
+        auto &e = encoded_q_[encoded_head_++];
+        out = std::move(e.data);
+        if (ts) *ts = e.ts;
+        if (dur) *dur = e.dur;
+        if (encoded_head_ >= encoded_q_.size()) {
+            encoded_q_.clear();
+            encoded_head_ = 0;
+        } else if (encoded_head_ >= 64 && encoded_head_ * 2 >= encoded_q_.size()) {
+            size_t rem = encoded_q_.size() - encoded_head_;
+            for (size_t i = 0; i < rem; ++i) encoded_q_[i] = std::move(encoded_q_[encoded_head_ + i]);
+            encoded_q_.resize(rem);
+            encoded_head_ = 0;
+        }
+    }
 
     void close_encoder_locked()
     {
@@ -738,7 +776,7 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
         enc_vaapi_ = false;
         enc_pts_ = 0;
         encoded_q_.clear();
-        encoded_ts_.clear();
+        encoded_head_ = 0;
     }
 
     bool ensure_encoder_locked(int w, int h, int fps_n, int fps_d, int bitrate)
@@ -836,8 +874,9 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
         return fn;
     }
 
-    bool encode_sample_locked(const BYTE *src, DWORD slen, const GUID &in_sub, int w, int h, int fps_n, int fps_d, int br, LONGLONG ts, LONGLONG dur)
+    bool encode_sample_locked(const BYTE *src, DWORD slen, const GUID &in_sub, int w, int h, int fps_n, int fps_d, int br, LONGLONG ts, LONGLONG dur, bool *out_oom = nullptr)
     {
+        if (out_oom) *out_oom = false;
         if (!ensure_encoder_locked(w, h, fps_n, fps_d, br)) return false;
         bool swap_uv = false;
         AVPixelFormat sfmt = in_pix_fmt(in_sub, &swap_uv);
@@ -874,16 +913,18 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
         }
         if (av.avcodec_send_frame(enc_, send_f) < 0) return false;
         while (av.avcodec_receive_packet(enc_, enc_pkt_) == 0) {
-            if (enc_pkt_->data && enc_pkt_->size > 0 && encoded_q_.size() < MAX_ENCODED_Q) {
+            if (enc_pkt_->data && enc_pkt_->size > 0) {
                 tt::TryBuf pkt;
-                if (pkt.append(enc_pkt_->data, (size_t)enc_pkt_->size)) {
-                    encoded_q_.push_back(std::move(pkt));
-                    encoded_ts_.emplace_back(ts, dur);
+                if (!pkt.append(enc_pkt_->data, (size_t)enc_pkt_->size) ||
+                    !encoded_push_back_locked(std::move(pkt), ts, dur)) {
+                    av.av_packet_unref(enc_pkt_);
+                    if (out_oom) *out_oom = true;
+                    return false;
                 }
             }
             av.av_packet_unref(enc_pkt_);
         }
-        return !encoded_q_.empty();
+        return !encoded_empty_locked();
     }
 #endif
 
@@ -1190,7 +1231,7 @@ public:
             if (!in_type_ || !out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             f = (pending_sample_
 #ifdef TT_HAVE_FFMPEG
-                 || !encoded_q_.empty()
+                 || !encoded_empty_locked()
 #endif
                  ) ? 1u /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0;
         }
@@ -1250,11 +1291,12 @@ public:
             if (enc_ && enc_pkt_) {
                 av.avcodec_send_frame(enc_, nullptr);
                 while (av.avcodec_receive_packet(enc_, enc_pkt_) == 0) {
-                    if (enc_pkt_->data && enc_pkt_->size > 0 && encoded_q_.size() < MAX_ENCODED_Q) {
+                    if (enc_pkt_->data && enc_pkt_->size > 0) {
                         tt::TryBuf pkt;
-                        if (pkt.append(enc_pkt_->data, (size_t)enc_pkt_->size)) {
-                            encoded_q_.push_back(std::move(pkt));
-                            encoded_ts_.emplace_back(0, 0);
+                        if (!pkt.append(enc_pkt_->data, (size_t)enc_pkt_->size) ||
+                            !encoded_push_back_locked(std::move(pkt), 0, 0)) {
+                            av.av_packet_unref(enc_pkt_);
+                            return E_OUTOFMEMORY;
                         }
                     }
                     av.av_packet_unref(enc_pkt_);
@@ -1346,13 +1388,9 @@ public:
                 lock_hr = MF_E_TRANSFORM_TYPE_NOT_SET;
             } else {
 #ifdef TT_HAVE_FFMPEG
-                if (!encoded_q_.empty()) {
-                    *payload = std::move(encoded_q_.front());
-                    out_ts = encoded_ts_.front().first;
-                    out_dur = encoded_ts_.front().second;
+                if (!encoded_empty_locked()) {
+                    encoded_pop_front_locked(*payload, &out_ts, &out_dur);
                     has_ts = true; has_dur = true;
-                    encoded_q_.pop_front();
-                    encoded_ts_.pop_front();
                 } else
 #endif
                 {
@@ -1401,30 +1439,36 @@ public:
                 if (!in_copy) return E_OUTOFMEMORY;
                 hold_tb(in_copy);
                 DWORD in_slen = 0;
+                bool in_oom = false;
                 if (probe_obj(ib, 5)) {
                     BYTE *sp = nullptr; DWORD slen = 0;
                     HRESULT lhr;
                     { tt::AppCall app; lhr = ib->Lock(&sp, nullptr, &slen); }
                     if (lhr >= 0) {
                         hold_ul(ib);
-                        if (sp && slen > 0 && slen <= 64u * 1024u * 1024u && tt_mem_readable(sp, slen)) {
+                        if (sp && slen > 0 && tt_mem_readable(sp, slen)) {
                             static const BYTE zpad[TT_OVERREAD] = {};
-                            if (in_copy->append(sp, slen) && in_copy->append(zpad, sizeof(zpad)))
+                            size_t need = 0;
+                            if (tt::checked_add((size_t)slen, sizeof(zpad), &need) &&
+                                tt::try_alloc_probe(need) &&
+                                in_copy->append(sp, slen) && in_copy->append(zpad, sizeof(zpad)))
                                 in_slen = slen;
                             else
-                                *in_copy = tt::TryBuf();
+                                in_oom = true;
                         }
                         refs.undo(ib);
                     }
                 }
                 refs.undo(ib);
+                if (in_oom) return E_OUTOFMEMORY;
                 if (in_slen > 0) {
-                    tt::ScopedLock l(lock_);
-                    if (encode_sample_locked((const BYTE *)in_copy->data(), in_slen, in_sub, w, h, fps_n, fps_d, (int)br, out_ts, out_dur) && !encoded_q_.empty()) {
-                        *payload = std::move(encoded_q_.front());
-                        encoded_q_.pop_front();
-                        encoded_ts_.pop_front();
+                    bool enc_oom = false;
+                    {
+                        tt::ScopedLock l(lock_);
+                        if (encode_sample_locked((const BYTE *)in_copy->data(), in_slen, in_sub, w, h, fps_n, fps_d, (int)br, out_ts, out_dur, &enc_oom) && !encoded_empty_locked())
+                            encoded_pop_front_locked(*payload, nullptr, nullptr);
                     }
+                    if (enc_oom) return E_OUTOFMEMORY;
                 }
                 refs.undo(in_copy);
             }
@@ -1445,8 +1489,8 @@ public:
 #ifdef TT_HAVE_FFMPEG
                 if (bhr >= 0 && max_len < payload->size()) {
                     tt::ScopedLock l(lock_);
-                    encoded_q_.push_front(std::move(*payload));
-                    encoded_ts_.push_front({ (int64_t)out_ts, (int64_t)out_dur });
+                    if (!encoded_push_front_locked(std::move(*payload), (int64_t)out_ts, (int64_t)out_dur))
+                        return E_OUTOFMEMORY;
                 }
 #endif
                 return bhr < 0 ? bhr : MF_E_BUFFERTOOSMALL;

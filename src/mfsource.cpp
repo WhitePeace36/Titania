@@ -28,6 +28,7 @@
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "util/stream_copy.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <deque>
 #include <new>
@@ -2958,29 +2959,39 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
     size_t elen = 0;
     extract_url_ext(url, &ext, &elen);
 
+    tt::CallRefs refs;
     std::vector<WCHAR> mime;
+    tt::UnwindUndo mime_undo(&mime, [](void *p) { std::vector<WCHAR>().swap(*static_cast<std::vector<WCHAR> *>(p)); });
     IMFAttributes_ *attrs = nullptr;
     HRESULT ahr;
     { tt::AppCall app; ahr = bs->QueryInterface(StackGuid(IID_IMFAttributes), (void **)&attrs); }
-    if (ahr >= 0 && tt_probe_com_iface(attrs, 13, true)) {
-        UINT mlen = 0;
-        HRESULT slhr;
-        { tt::AppCall app; slhr = attrs->GetStringLength(StackGuid(MF_BYTESTREAM_CONTENT_TYPE), &mlen); }
-        if (slhr >= 0 && mlen > 0 && mlen < 512) {
-            mime.resize(mlen + 1);
-            UINT got = 0;
-            HRESULT gshr;
-            { tt::AppCall app; gshr = attrs->GetString(StackGuid(MF_BYTESTREAM_CONTENT_TYPE), mime.data(), mlen + 1, &got); }
-            if (gshr >= 0) mime.resize(got);
-            else mime.clear();
+    if (ahr >= 0 && attrs) {
+        refs.hold(attrs, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
+        if (tt_probe_com_iface(attrs, 13, true)) {
+            UINT mlen = 0;
+            HRESULT slhr;
+            { tt::AppCall app; slhr = attrs->GetStringLength(StackGuid(MF_BYTESTREAM_CONTENT_TYPE), &mlen); }
+            size_t need = 0;
+            if (slhr >= 0 && mlen > 0 && tt::checked_add((size_t)mlen, (size_t)1, &need) &&
+                need <= UINT32_MAX && tt::try_vec_grow(mime, need)) {
+                mime.resize(need, 0);
+                UINT got = 0;
+                HRESULT gshr;
+                { tt::AppCall app; gshr = attrs->GetString(StackGuid(MF_BYTESTREAM_CONTENT_TYPE), mime.data(), (UINT)need, &got); }
+                if (gshr >= 0) {
+                    mime[mlen] = 0;
+                    if (got > mlen) got = mlen;
+                    size_t actual = 0;
+                    while (actual < got && mime[actual]) actual++;
+                    mime.resize(actual);
+                } else {
+                    mime.clear();
+                }
+            }
         }
-        { tt::AppCall app; attrs->Release(); }
-    } else if (ahr >= 0 && tt_probe_com_iface(attrs, 3, true)) {
-        tt::AppCall app;
-        attrs->Release();
+        refs.undo(attrs);
     }
 
-    tt::CallRefs refs;
     std::vector<ComRef<IMFActivate_>> matches;
     {
         tt::ScopedLock l(local_handlers_lock);

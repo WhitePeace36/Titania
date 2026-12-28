@@ -5534,6 +5534,26 @@ public:
         }
     }
 
+    struct MtSnap {
+        AM_MEDIA_TYPE mt{};
+        ~MtSnap() { free(mt.pbFormat); }
+        bool copy_from_locked(const AM_MEDIA_TYPE &src)
+        {
+            free(mt.pbFormat);
+            mt = src;
+            mt.pUnk = nullptr;
+            mt.pbFormat = nullptr;
+            if (src.cbFormat && src.pbFormat) {
+                mt.pbFormat = (BYTE *)malloc(src.cbFormat);
+                if (!mt.pbFormat) { mt.cbFormat = 0; return false; }
+                memcpy(mt.pbFormat, src.pbFormat, src.cbFormat);
+            } else {
+                mt.cbFormat = 0;
+            }
+            return true;
+        }
+    };
+
     HRESULT receive(ds::InputPin *, IMediaSample_ *s) override
     {
         if (state_ == State_Stopped) return VFW_E_WRONG_STATE;
@@ -5549,23 +5569,35 @@ public:
                 if (outs_[1]->get_buffer(&copy, 4 /* AM_GBF_NOWAIT */) >= 0 && copy) {
                     tt::CallRefs crefs;
                     crefs.hold(copy, [](void *x) { tt::com_release_safe(static_cast<IMediaSample_ *>(x)); });
+                    if (!tt_probe_com_slots(copy, { 3, 4, 6, 8, 10, 12, 16, 18 })) return E_POINTER;
                     BYTE *src_p = nullptr, *dst_p = nullptr;
-                    LONG act = 0;
-                    HRESULT ghr;
-                    { tt::AppCall app; act = s->GetActualDataLength(); ghr = s->GetPointer(&src_p); }
-                    LONG dst_sz = copy->GetSize();
-                    if (act > dst_sz) act = dst_sz;
-                    if (act > 0 && ghr >= 0 && copy->GetPointer(&dst_p) >= 0 && src_p && dst_p && tt_mem_readable(src_p, (size_t)act))
-                        memcpy(dst_p, src_p, (size_t)act);
-                    copy->SetActualDataLength(act > 0 ? act : 0);
-                    copy->SetTime(nullptr, nullptr);
-                    copy->SetMediaTime(nullptr, nullptr);
-                    copy->SetDiscontinuity(FALSE);
+                    LONG act = 0, dst_sz = 0;
+                    HRESULT ghr = E_FAIL, dhr = E_FAIL;
+                    {
+                        tt::AppCall app;
+                        act = s->GetActualDataLength();
+                        ghr = s->GetPointer(&src_p);
+                        dst_sz = copy->GetSize();
+                        if (act > dst_sz) act = dst_sz;
+                        if (act > 0 && ghr >= 0 && src_p) dhr = copy->GetPointer(&dst_p);
+                    }
+                    if (act > 0 && ghr >= 0 && dhr >= 0 && src_p && dst_p) {
+                        if (!tt_mem_writable(dst_p, (size_t)act)) return E_POINTER;
+                        if (tt_mem_readable(src_p, (size_t)act))
+                            memcpy(dst_p, src_p, (size_t)act);
+                    }
                     BOOL preroll = FALSE, syncp = FALSE;
                     if (tt_probe_com_slots(s, { 9 })) { tt::AppCall app; preroll = (s->IsPreroll() == S_OK ? TRUE : FALSE); }
                     if (tt_probe_com_slots(s, { 7 })) { tt::AppCall app; syncp = (s->IsSyncPoint() == S_OK ? TRUE : FALSE); }
-                    copy->SetPreroll(preroll);
-                    copy->SetSyncPoint(syncp);
+                    {
+                        tt::AppCall app;
+                        copy->SetActualDataLength(act > 0 ? act : 0);
+                        copy->SetTime(nullptr, nullptr);
+                        copy->SetMediaTime(nullptr, nullptr);
+                        copy->SetDiscontinuity(FALSE);
+                        copy->SetPreroll(preroll);
+                        copy->SetSyncPoint(syncp);
+                    }
                     outs_[1]->deliver(copy);
                 } else {
                     outs_[1]->deliver(s);
@@ -5579,7 +5611,7 @@ public:
             AM_MEDIA_TYPE *in_dyn = nullptr;
             HRESULT mthr;
             { tt::AppCall app; mthr = s->GetMediaType(&in_dyn); }
-            if (mthr == S_OK && in_dyn) {
+            if (mthr == S_OK && in_dyn && tt_mem_readable(in_dyn, sizeof(*in_dyn))) {
                 if (in_ && colorconv_validate_mt(in_dyn) == S_OK) {
                     AM_MEDIA_TYPE copy{}, old_mt{};
                     if (safe_mt_copy(&copy, in_dyn) >= 0) {
@@ -5591,7 +5623,7 @@ public:
                         ds::mt_free(&old_mt);
                     }
                 }
-                ds::mt_delete(in_dyn);
+                if (tt_mem_writable(in_dyn, sizeof(*in_dyn))) ds::mt_delete(in_dyn);
             }
             IMediaSample_ *out_s = nullptr;
             AM_MEDIA_TYPE *pre_dyn = nullptr;
@@ -5607,24 +5639,32 @@ public:
                     pre_dyn = st->dyn_mt; st->dyn_mt = nullptr;
                 }
             }
+            tt::CallRefs orefs;
+            if (out_s) orefs.hold(out_s, [](void *x) { tt::com_release_safe(static_cast<IMediaSample_ *>(x)); });
             if (pre_dyn) {
-                AM_MEDIA_TYPE copy{}, old_mt{};
-                if (safe_mt_copy(&copy, pre_dyn) >= 0) {
-                    {
-                        tt::ScopedLock l(lock_);
-                        old_mt = op->mt_;
-                        op->mt_ = copy;
+                if (tt_mem_readable(pre_dyn, sizeof(*pre_dyn))) {
+                    AM_MEDIA_TYPE copy{}, old_mt{};
+                    if (safe_mt_copy(&copy, pre_dyn) >= 0) {
+                        {
+                            tt::ScopedLock l(lock_);
+                            old_mt = op->mt_;
+                            op->mt_ = copy;
+                        }
+                        ds::mt_free(&old_mt);
                     }
-                    ds::mt_free(&old_mt);
                 }
-                ds::mt_delete(pre_dyn);
+                if (tt_mem_writable(pre_dyn, sizeof(*pre_dyn))) ds::mt_delete(pre_dyn);
             }
             if (!out_s) {
                 HRESULT hr = op->get_buffer(&out_s);
                 if (hr < 0 || !out_s) return hr < 0 ? hr : E_FAIL;
+                orefs.hold(out_s, [](void *x) { tt::com_release_safe(static_cast<IMediaSample_ *>(x)); });
             }
+            if (!tt_probe_com_slots(out_s, { 3, 4, 6, 8, 10, 12, 13, 16, 18 })) return E_POINTER;
             AM_MEDIA_TYPE *dyn = nullptr;
-            if (out_s->GetMediaType(&dyn) == S_OK && dyn) {
+            HRESULT dyn_hr = S_FALSE;
+            { tt::AppCall app; dyn_hr = out_s->GetMediaType(&dyn); }
+            if (dyn_hr == S_OK && dyn && tt_mem_readable(dyn, sizeof(*dyn))) {
                 if (colorconv_validate_mt(dyn) == S_OK) {
                     AM_MEDIA_TYPE copy{}, old_mt{};
                     if (safe_mt_copy(&copy, dyn) >= 0) {
@@ -5636,50 +5676,68 @@ public:
                         ds::mt_free(&old_mt);
                     }
                 }
-                ds::mt_delete(dyn);
+                if (tt_mem_writable(dyn, sizeof(*dyn))) ds::mt_delete(dyn);
             }
             BYTE *src_p = nullptr, *dst_p = nullptr;
-            LONG src_len;
-            { tt::AppCall app; src_len = s->GetActualDataLength(); }
-            LONG dst_cap = out_s->GetSize();
+            LONG src_len = 0, dst_cap = 0;
+            HRESULT dphr = E_FAIL, ghr = E_FAIL;
+            {
+                tt::AppCall app;
+                src_len = s->GetActualDataLength();
+                dst_cap = out_s->GetSize();
+                if (dst_cap > 0) dphr = out_s->GetPointer(&dst_p);
+                if (src_len > 0) ghr = s->GetPointer(&src_p);
+            }
             LONG out_len = dst_cap > 0 ? dst_cap : 0;
-            if (const BITMAPINFOHEADER_ *ob = ds::mt_bih(&op->mt_)) {
-                LONG ow = ob->biWidth;
-                LONG oh = (ob->biHeight != INT32_MIN && ob->biHeight < 0) ? -ob->biHeight : ob->biHeight;
-                int osub = colorconv_sub_idx(op->mt_.subtype);
-                uint64_t obpp = (osub == 0 || osub == 1) ? 4 : (osub == 2) ? 3 : (osub == 3 || osub == 4) ? 2 : 1;
-                uint64_t ostride = 0, need = 0;
-                if (ow > 0 && oh > 0 && osub >= 0 &&
-                    tt_dib_size((uint64_t)(uint32_t)ow, (uint64_t)(uint32_t)oh, (uint32_t)(obpp * 8u), &ostride, &need, SIZE_MAX)) {
-                    out_len = (dst_cap > 0 && need < (uint64_t)dst_cap) ? (LONG)need : (dst_cap > 0 ? dst_cap : 0);
+            {
+                MtSnap in_snap, out_snap;
+                bool have_in = false, have_out = false;
+                {
+                    tt::ScopedLock l(lock_);
+                    have_out = out_snap.copy_from_locked(op->mt_);
+                    if (in_) have_in = in_snap.copy_from_locked(in_->mt_);
+                }
+                if (have_out) {
+                    if (const BITMAPINFOHEADER_ *ob = ds::mt_bih(&out_snap.mt)) {
+                        LONG ow = ob->biWidth;
+                        LONG oh = (ob->biHeight != INT32_MIN && ob->biHeight < 0) ? -ob->biHeight : ob->biHeight;
+                        int osub = colorconv_sub_idx(out_snap.mt.subtype);
+                        uint64_t obpp = (osub == 0 || osub == 1) ? 4 : (osub == 2) ? 3 : (osub == 3 || osub == 4) ? 2 : 1;
+                        uint64_t ostride = 0, need = 0;
+                        if (ow > 0 && oh > 0 && osub >= 0 &&
+                            tt_dib_size((uint64_t)(uint32_t)ow, (uint64_t)(uint32_t)oh, (uint32_t)(obpp * 8u), &ostride, &need, SIZE_MAX)) {
+                            out_len = (dst_cap > 0 && need < (uint64_t)dst_cap) ? (LONG)need : (dst_cap > 0 ? dst_cap : 0);
+                        }
+                    }
+                }
+                if (out_len > dst_cap) out_len = dst_cap > 0 ? dst_cap : 0;
+                if (out_len > 0 && dphr >= 0 && dst_p) {
+                    if (!tt_mem_writable(dst_p, (size_t)out_len)) return E_POINTER;
+                    memset(dst_p, 0, (size_t)out_len);
+                    if (src_len > 0 && ghr >= 0 && src_p && have_in && have_out) {
+                        if (!tt_mem_readable(src_p, (size_t)src_len)) return E_POINTER;
+                        copy_rgb_frame(in_snap.mt, src_p, src_len, out_snap.mt, dst_p, out_len);
+                    }
                 }
             }
-            if (out_len > dst_cap) out_len = dst_cap > 0 ? dst_cap : 0;
-            if (out_len > 0 && out_s->GetPointer(&dst_p) >= 0 && dst_p) {
-                memset(dst_p, 0, (size_t)out_len);
-                HRESULT ghr = E_FAIL;
-                if (src_len > 0) { tt::AppCall app; ghr = s->GetPointer(&src_p); }
-                if (src_len > 0 && ghr >= 0 && src_p && in_)
-                    copy_rgb_frame(in_->mt_, src_p, src_len, op->mt_, dst_p, out_len);
-            }
-            out_s->SetActualDataLength(out_len);
             REFERENCE_TIME t0 = 0, t1 = 0;
-            HRESULT thr;
-            { tt::AppCall app; thr = s->GetTime(&t0, &t1); }
-            if (thr == S_OK) out_s->SetTime(&t0, &t1);
-            else if (thr == (HRESULT)0x00040270 /* VFW_S_NO_STOP_TIME */) { t1 = t0; out_s->SetTime(&t0, &t1); }
             LONGLONG mt0 = 0, mt1 = 0;
-            HRESULT gmhr;
-            { tt::AppCall app; gmhr = s->GetMediaTime(&mt0, &mt1); }
-            if (gmhr == S_OK) out_s->SetMediaTime(&mt0, &mt1);
-            HRESULT sphr, dhr;
-            { tt::AppCall app; sphr = s->IsSyncPoint(); dhr = s->IsDiscontinuity(); }
-            out_s->SetSyncPoint(sphr == S_OK ? TRUE : FALSE);
-            out_s->SetPreroll(FALSE);
-            out_s->SetDiscontinuity(dhr == S_OK ? TRUE : FALSE);
-            HRESULT hr = op->deliver(out_s);
-            out_s->Release();
-            return hr;
+            HRESULT thr, gmhr, sphr, dhr;
+            {
+                tt::AppCall app;
+                out_s->SetActualDataLength(out_len);
+                thr = s->GetTime(&t0, &t1);
+                if (thr == S_OK) out_s->SetTime(&t0, &t1);
+                else if (thr == (HRESULT)0x00040270 /* VFW_S_NO_STOP_TIME */) { t1 = t0; out_s->SetTime(&t0, &t1); }
+                gmhr = s->GetMediaTime(&mt0, &mt1);
+                if (gmhr == S_OK) out_s->SetMediaTime(&mt0, &mt1);
+                sphr = s->IsSyncPoint();
+                dhr = s->IsDiscontinuity();
+                out_s->SetSyncPoint(sphr == S_OK ? TRUE : FALSE);
+                out_s->SetPreroll(FALSE);
+                out_s->SetDiscontinuity(dhr == S_OK ? TRUE : FALSE);
+            }
+            return op->deliver(out_s);
         }
         if (clsid_ == CLSID_AVIDec && !outs_.empty() && outs_[0]->connected_locked()) {
             if (!tt_probe_com_slots(s, { 3, 5, 7, 9, 11, 15 })) return E_POINTER;
@@ -5889,19 +5947,22 @@ public:
             { tt::AppCall app; ghr = s->GetPointer(&src_p); }
             if (ghr < 0 || !src_p) return E_FAIL;
             AVCodecID cid = (clsid_ == CLSID_MPEGLayer3Decoder) ? AV_CODEC_ID_MP3 : AV_CODEC_ID_MP2;
-            if (clsid_ == CLSID_CMpegAudioCodec && in_ && in_->mt_.pbFormat && in_->mt_.cbFormat >= sizeof(MPEG1WAVEFORMAT_DS)) {
-                MPEG1WAVEFORMAT_DS mwf{};
-                memcpy(&mwf, in_->mt_.pbFormat, sizeof(mwf));
-                if (mwf.fwHeadLayer == 1) cid = AV_CODEC_ID_MP1;
-            }
             DWORD sample_rate = 44100;
             WORD out_ch = 2, out_bits = 16;
-            if (op->mt_.pbFormat && op->mt_.cbFormat >= 16) {
-                WAVEFORMATEX_DS owf{};
-                memcpy(&owf, op->mt_.pbFormat, 16);
-                if (owf.nSamplesPerSec > 0) sample_rate = owf.nSamplesPerSec;
-                if (owf.nChannels > 0 && owf.nChannels <= 2) out_ch = owf.nChannels;
-                if (owf.wBitsPerSample == 8 || owf.wBitsPerSample == 16) out_bits = owf.wBitsPerSample;
+            {
+                tt::ScopedLock l(lock_);
+                if (clsid_ == CLSID_CMpegAudioCodec && in_ && in_->mt_.pbFormat && in_->mt_.cbFormat >= sizeof(MPEG1WAVEFORMAT_DS)) {
+                    MPEG1WAVEFORMAT_DS mwf{};
+                    memcpy(&mwf, in_->mt_.pbFormat, sizeof(mwf));
+                    if (mwf.fwHeadLayer == 1) cid = AV_CODEC_ID_MP1;
+                }
+                if (op->mt_.pbFormat && op->mt_.cbFormat >= 16) {
+                    WAVEFORMATEX_DS owf{};
+                    memcpy(&owf, op->mt_.pbFormat, 16);
+                    if (owf.nSamplesPerSec > 0) sample_rate = owf.nSamplesPerSec;
+                    if (owf.nChannels > 0 && owf.nChannels <= 2) out_ch = owf.nChannels;
+                    if (owf.wBitsPerSample == 8 || owf.wBitsPerSample == 16) out_bits = owf.wBitsPerSample;
+                }
             }
             WORD blk = (WORD)(out_ch * (out_bits / 8));
             if (!tt_mem_readable(src_p, (size_t)src_len)) return E_POINTER;
@@ -6004,24 +6065,35 @@ public:
                 if (hr < 0 || !out_s) return hr < 0 ? hr : E_FAIL;
                 tt::CallRefs orefs;
                 orefs.hold(out_s, [](void *x) { tt::com_release_safe(static_cast<IMediaSample_ *>(x)); });
+                if (!tt_probe_com_slots(out_s, { 3, 4, 6, 8, 10, 12, 16, 18 })) return E_POINTER;
                 BYTE *dst_p = nullptr;
-                LONG dst_cap = out_s->GetSize();
-                if (dst_cap <= 0 || out_s->GetPointer(&dst_p) < 0 || !dst_p) return E_FAIL;
+                LONG dst_cap = 0;
+                HRESULT dphr = E_FAIL;
+                {
+                    tt::AppCall app;
+                    dst_cap = out_s->GetSize();
+                    if (dst_cap > 0) dphr = out_s->GetPointer(&dst_p);
+                }
+                if (dst_cap <= 0 || dphr < 0 || !dst_p) return E_FAIL;
                 size_t chunk = pcm_out->size() - off;
                 if (chunk > (size_t)dst_cap) chunk = ((size_t)dst_cap / blk) * blk;
                 if (chunk == 0) return E_FAIL;
+                if (!tt_mem_writable(dst_p, chunk)) return E_POINTER;
                 memcpy(dst_p, pcm_out->data() + off, chunk);
-                out_s->SetActualDataLength((LONG)chunk);
                 uint64_t cframes = chunk / blk;
                 REFERENCE_TIME start = cur_pts;
                 REFERENCE_TIME stop = start + (REFERENCE_TIME)(cframes * 10000000ull / sample_rate);
                 cur_pts = stop;
                 stream_pts_ = stop;
-                out_s->SetTime(&start, &stop);
-                out_s->SetMediaTime(nullptr, nullptr);
-                out_s->SetSyncPoint(TRUE);
-                out_s->SetPreroll(FALSE);
-                out_s->SetDiscontinuity(disc && off == 0 ? TRUE : FALSE);
+                {
+                    tt::AppCall app;
+                    out_s->SetActualDataLength((LONG)chunk);
+                    out_s->SetTime(&start, &stop);
+                    out_s->SetMediaTime(nullptr, nullptr);
+                    out_s->SetSyncPoint(TRUE);
+                    out_s->SetPreroll(FALSE);
+                    out_s->SetDiscontinuity(disc && off == 0 ? TRUE : FALSE);
+                }
                 last_hr = op->deliver(out_s);
                 if (last_hr != S_OK) return last_hr;
                 off += chunk;
@@ -6052,7 +6124,14 @@ public:
             bool is_seq_end = (src_len == 4 && in_buf.get()[0] == 0x00 && in_buf.get()[1] == 0x00 && in_buf.get()[2] == 0x01 && in_buf.get()[3] == 0xb7);
             std::unique_ptr<std::vector<MpegBuf>> frames(new (std::nothrow) std::vector<MpegBuf>());
             if (!frames) return E_OUTOFMEMORY;
+            ULONG out_sample_sz = 0;
             {
+                MtSnap out_mt_snap;
+                {
+                    tt::ScopedLock l(lock_);
+                    if (!out_mt_snap.copy_from_locked(op->mt_)) return E_OUTOFMEMORY;
+                }
+                out_sample_sz = out_mt_snap.mt.lSampleSize;
                 pthread_mutex_lock(&mpeg_mu_);
                 if (!mpeg_open_locked(AV_CODEC_ID_MPEG1VIDEO)) {
                     pthread_mutex_unlock(&mpeg_mu_);
@@ -6067,7 +6146,7 @@ public:
                 }
                 while (av.avcodec_receive_frame(mpeg_ctx_, mpeg_frm_) >= 0) {
                     MpegBuf img;
-                    if (mpeg_convert_video_locked(mpeg_frm_, op->mt_, &img))
+                    if (mpeg_convert_video_locked(mpeg_frm_, out_mt_snap.mt, &img))
                         frames->push_back(std::move(img));
                 }
                 if (is_seq_end) av.avcodec_flush_buffers(mpeg_ctx_);
@@ -6087,30 +6166,43 @@ public:
                 if (hr < 0 || !out_s) return hr < 0 ? hr : E_FAIL;
                 tt::CallRefs orefs;
                 orefs.hold(out_s, [](void *x) { tt::com_release_safe(static_cast<IMediaSample_ *>(x)); });
+                if (!tt_probe_com_slots(out_s, { 3, 4, 6, 8, 12, 13, 16 })) return E_POINTER;
                 AM_MEDIA_TYPE *dyn = nullptr;
-                LONG dyn_len = 0;
-                if (out_s->GetMediaType(&dyn) == S_OK && dyn) {
+                LONG dyn_len = 0, dst_cap = 0;
+                HRESULT dyn_hr = S_FALSE, dphr = E_FAIL;
+                BYTE *dst_p = nullptr;
+                {
+                    tt::AppCall app;
+                    dyn_hr = out_s->GetMediaType(&dyn);
+                    dst_cap = out_s->GetSize();
+                }
+                if (dyn_hr == S_OK && dyn && tt_mem_readable(dyn, sizeof(*dyn))) {
                     const BITMAPINFOHEADER_ *db = ds::mt_bih(dyn);
                     dyn_len = dyn->lSampleSize > 0 ? (LONG)dyn->lSampleSize
-                            : (db && db->biSizeImage > 0 ? (LONG)db->biSizeImage : out_s->GetSize());
-                    ds::mt_delete(dyn);
+                            : (db && db->biSizeImage > 0 ? (LONG)db->biSizeImage : dst_cap);
+                    if (tt_mem_writable(dyn, sizeof(*dyn))) ds::mt_delete(dyn);
                 }
-                BYTE *dst_p = nullptr;
-                LONG dst_cap = out_s->GetSize();
-                LONG out_len = dyn_len > 0 ? dyn_len : (op->mt_.lSampleSize > 0 ? (LONG)op->mt_.lSampleSize : dst_cap);
+                LONG out_len = dyn_len > 0 ? dyn_len : (out_sample_sz > 0 ? (LONG)out_sample_sz : dst_cap);
                 if (out_len > dst_cap) out_len = dst_cap;
-                if (out_len > 0 && out_s->GetPointer(&dst_p) >= 0 && dst_p) {
-                    size_t cp = (*frames)[fi].n < (size_t)out_len ? (*frames)[fi].n : (size_t)out_len;
-                    if (cp) memcpy(dst_p, (*frames)[fi].p, cp);
-                    if (cp < (size_t)out_len) memset(dst_p + cp, 0, (size_t)out_len - cp);
+                if (out_len > 0) {
+                    { tt::AppCall app; dphr = out_s->GetPointer(&dst_p); }
+                    if (dphr >= 0 && dst_p) {
+                        if (!tt_mem_writable(dst_p, (size_t)out_len)) return E_POINTER;
+                        size_t cp = (*frames)[fi].n < (size_t)out_len ? (*frames)[fi].n : (size_t)out_len;
+                        if (cp) memcpy(dst_p, (*frames)[fi].p, cp);
+                        if (cp < (size_t)out_len) memset(dst_p + cp, 0, (size_t)out_len - cp);
+                    }
                 }
-                out_s->SetActualDataLength(out_len > 0 ? out_len : 0);
                 REFERENCE_TIME start = (fi == 0 && has_ts) ? t0 : stream_pts_;
                 REFERENCE_TIME stop = start;
                 stream_pts_ = start + 400000;
-                out_s->SetTime(&start, &stop);
-                out_s->SetSyncPoint(TRUE);
-                out_s->SetDiscontinuity(disc && fi == 0 ? TRUE : FALSE);
+                {
+                    tt::AppCall app;
+                    out_s->SetActualDataLength(out_len > 0 ? out_len : 0);
+                    out_s->SetTime(&start, &stop);
+                    out_s->SetSyncPoint(TRUE);
+                    out_s->SetDiscontinuity(disc && fi == 0 ? TRUE : FALSE);
+                }
                 last_hr = op->deliver(out_s);
                 if (last_hr != S_OK) return last_hr;
             }
@@ -6141,13 +6233,25 @@ public:
             }
             for (int drained = 0; draining && drained < 256; ++drained) {
                 MpegBuf img;
+                tt::UnwindUndo img_undo(&img, [](void *x) {
+                    auto *b = static_cast<MpegBuf *>(x);
+                    free(b->p); b->p = nullptr; b->n = 0;
+                });
                 bool have_frame = false, converted = false;
+                ULONG out_sample_sz = 0;
                 {
+                    MtSnap out_mt_snap;
+                    bool have_mt = false;
+                    {
+                        tt::ScopedLock l(lock_);
+                        have_mt = out_mt_snap.copy_from_locked(op->mt_);
+                    }
+                    out_sample_sz = out_mt_snap.mt.lSampleSize;
                     pthread_mutex_lock(&mpeg_mu_);
                     if (mpeg_ctx_ && !flushing_ && state_ != State_Stopped) {
                         if (av.avcodec_receive_frame(mpeg_ctx_, mpeg_frm_) >= 0) {
                             have_frame = true;
-                            converted = mpeg_convert_video_locked(mpeg_frm_, op->mt_, &img);
+                            if (have_mt) converted = mpeg_convert_video_locked(mpeg_frm_, out_mt_snap.mt, &img);
                         }
                     }
                     pthread_mutex_unlock(&mpeg_mu_);
@@ -6158,21 +6262,31 @@ public:
                 if (op->get_buffer(&out_s) < 0 || !out_s) break;
                 tt::CallRefs orefs;
                 orefs.hold(out_s, [](void *x) { tt::com_release_safe(static_cast<IMediaSample_ *>(x)); });
+                if (!tt_probe_com_slots(out_s, { 3, 4, 6, 8, 12, 16 })) break;
                 BYTE *dst_p = nullptr;
-                LONG dst_cap = out_s->GetSize();
-                LONG out_len = op->mt_.lSampleSize > 0 ? (LONG)op->mt_.lSampleSize : dst_cap;
+                LONG dst_cap = 0;
+                HRESULT dphr = E_FAIL;
+                { tt::AppCall app; dst_cap = out_s->GetSize(); }
+                LONG out_len = out_sample_sz > 0 ? (LONG)out_sample_sz : dst_cap;
                 if (out_len > dst_cap) out_len = dst_cap;
-                if (out_len > 0 && out_s->GetPointer(&dst_p) >= 0 && dst_p) {
-                    size_t cp = img.n < (size_t)out_len ? img.n : (size_t)out_len;
-                    if (cp) memcpy(dst_p, img.p, cp);
-                    if (cp < (size_t)out_len) memset(dst_p + cp, 0, (size_t)out_len - cp);
+                if (out_len > 0) {
+                    { tt::AppCall app; dphr = out_s->GetPointer(&dst_p); }
+                    if (dphr >= 0 && dst_p) {
+                        if (!tt_mem_writable(dst_p, (size_t)out_len)) break;
+                        size_t cp = img.n < (size_t)out_len ? img.n : (size_t)out_len;
+                        if (cp) memcpy(dst_p, img.p, cp);
+                        if (cp < (size_t)out_len) memset(dst_p + cp, 0, (size_t)out_len - cp);
+                    }
                 }
-                out_s->SetActualDataLength(out_len > 0 ? out_len : 0);
                 REFERENCE_TIME start = stream_pts_, stop = start;
                 stream_pts_ = start + 400000;
-                out_s->SetTime(&start, &stop);
-                out_s->SetSyncPoint(TRUE);
-                out_s->SetDiscontinuity(FALSE);
+                {
+                    tt::AppCall app;
+                    out_s->SetActualDataLength(out_len > 0 ? out_len : 0);
+                    out_s->SetTime(&start, &stop);
+                    out_s->SetSyncPoint(TRUE);
+                    out_s->SetDiscontinuity(FALSE);
+                }
                 op->deliver(out_s);
             }
             if (draining) {
@@ -6231,14 +6345,27 @@ HRESULT WINAPI ColorConvInAlloc::GetBuffer(IMediaSample_ **s, REFERENCE_TIME *a,
         op_alloc = state_->out_alloc;
     }
     /* Release stale pending sample BEFORE GetBuffer so a 1-buffer downstream allocator cannot deadlock. */
-    if (old_pending) old_pending->Release();
+    if (old_pending) tt::com_release_safe(old_pending);
     if (old_mt) ds::mt_delete(old_mt);
     IMediaSample_ *out_s = nullptr;
-    if (op_alloc->GetBuffer(&out_s, a, b, f | 4 /* AM_GBF_NOWAIT */) >= 0 && out_s) {
+    HRESULT ghr = E_FAIL;
+    if (tt_probe_com_slots(op_alloc.get(), { 7 })) {
+        tt::AppCall app;
+        ghr = op_alloc->GetBuffer(&out_s, a, b, f | 4 /* AM_GBF_NOWAIT */);
+    }
+    if (ghr >= 0 && out_s) {
+        tt::CallRefs orefs;
+        orefs.hold(out_s, [](void *x) { tt::com_release_safe(static_cast<IMediaSample_ *>(x)); });
         AM_MEDIA_TYPE *dyn = nullptr;
-        if (out_s->GetMediaType(&dyn) == S_OK && dyn) {
-            if (colorconv_validate_mt(dyn) != S_OK) {
-                ds::mt_delete(dyn);
+        if (tt_probe_com_slots(out_s, { 13 })) {
+            HRESULT mhr;
+            { tt::AppCall app; mhr = out_s->GetMediaType(&dyn); }
+            if (mhr == S_OK && dyn) {
+                if (!tt_mem_readable(dyn, sizeof(*dyn)) || colorconv_validate_mt(dyn) != S_OK) {
+                    if (tt_mem_writable(dyn, sizeof(*dyn))) ds::mt_delete(dyn);
+                    dyn = nullptr;
+                }
+            } else {
                 dyn = nullptr;
             }
         }
@@ -6249,12 +6376,12 @@ HRESULT WINAPI ColorConvInAlloc::GetBuffer(IMediaSample_ **s, REFERENCE_TIME *a,
             if (state_->active && state_->out_alloc) {
                 drop_s = state_->pending; state_->pending = out_s;
                 drop_mt = state_->dyn_mt; state_->dyn_mt = dyn;
+                orefs.give(out_s);
             } else {
-                drop_s = out_s;
                 drop_mt = dyn;
             }
         }
-        if (drop_s) drop_s->Release();
+        if (drop_s) tt::com_release_safe(drop_s);
         if (drop_mt) ds::mt_delete(drop_mt);
     }
     return hr;
@@ -9812,7 +9939,7 @@ static void ddas_release(DDAllocatorSample *ddas);
 
 HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
 {
-    if (!ms || !tt_probe_com_slots(ms, { 5 })) return E_POINTER;
+    if (!ms || !tt_probe_com_slots(ms, { 3, 4, 5, 11 })) return E_POINTER;
     tt::CallRefs self_pin;
     AddRef();
     self_pin.hold(this);
@@ -9863,10 +9990,19 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
         return S_OK;
     }
     BYTE *p = nullptr;
-    if (ms->GetPointer(&p) < 0 || !p) return E_POINTER;
-    LONG avail = ms->GetActualDataLength();
-    LONG size = ms->GetSize();
+    HRESULT ghr = E_FAIL;
+    LONG avail = 0, size = 0;
+    {
+        tt::AppCall ac;
+        ghr = ms->GetPointer(&p);
+        if (ghr >= 0) {
+            avail = ms->GetActualDataLength();
+            size = ms->GetSize();
+        }
+    }
+    if (ghr < 0 || !p) return E_POINTER;
     if (avail > size) avail = size;
+    if (avail > 0 && !tt_mem_readable(p, (size_t)avail)) return E_POINTER;
     pthread_mutex_lock(lock_);
     bool stopped = state_ == State_Stopped;
     bool flushing = flushing_;

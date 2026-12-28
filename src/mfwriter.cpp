@@ -217,8 +217,8 @@ void fill_planes(AVPixelFormat pix, bool swap_uv, BYTE *scan0, LONG pitch, int h
 {
     memset(data, 0, 4 * sizeof *data); memset(lines, 0, 4 * sizeof *lines);
     data[0] = scan0; lines[0] = (int)pitch;
-    if (pix == AV_PIX_FMT_NV12) { data[1] = scan0 + (size_t)pitch * h; lines[1] = (int)pitch; }
-    else if (pix == AV_PIX_FMT_YUV420P) {
+    if (pix == AV_PIX_FMT_NV12 && pitch > 0) { data[1] = scan0 + (size_t)pitch * h; lines[1] = (int)pitch; }
+    else if (pix == AV_PIX_FMT_YUV420P && pitch > 0) {
         data[1] = scan0 + (size_t)pitch * h; lines[1] = (int)pitch / 2;
         data[2] = data[1] + (size_t)(pitch / 2) * ((h + 1) / 2); lines[2] = (int)pitch / 2;
         if (swap_uv) { uint8_t *x = data[1]; data[1] = data[2]; data[2] = x; }
@@ -1262,9 +1262,13 @@ public:
             int lines[4];
             DWORD clen = 0;
             av.av_image_fill_linesizes(lines, s->in_pix, s->in_w);
+            bool planar = (s->in_pix == AV_PIX_FMT_NV12 || s->in_pix == AV_PIX_FMT_YUV420P);
             uint64_t want = (uint64_t)lines[0] * s->in_h;
-            if (s->in_pix == AV_PIX_FMT_NV12 || s->in_pix == AV_PIX_FMT_YUV420P) want = want * 3 / 2;
-            if (b2->GetContiguousLength(&clen) < 0 || clen < want || (pitch < 0 ? -pitch : pitch) < lines[0])
+            if (planar) want = want * 3 / 2;
+            int64_t abs_pitch = pitch < 0 ? -(int64_t)pitch : (int64_t)pitch;
+            if (b2->GetContiguousLength(&clen) < 0 || clen < want ||
+                pitch == 0 || pitch == (LONG)INT32_MIN || (planar && pitch < 0) ||
+                abs_pitch < lines[0])
                 return E_INVALIDARG;
         }
         if (!locked2d) {
@@ -1273,11 +1277,14 @@ public:
             refs.locked(b);
             int lines[4];
             av.av_image_fill_linesizes(lines, s->in_pix, s->in_w);
-            LONG stride = s->in_stride ? (s->in_stride < 0 ? -s->in_stride : s->in_stride) : lines[0];
+            if (s->in_stride == (LONG)INT32_MIN) return E_INVALIDARG;
+            int64_t stride64 = s->in_stride ? (s->in_stride < 0 ? -(int64_t)s->in_stride : (int64_t)s->in_stride) : lines[0];
+            if (stride64 > INT32_MAX) return E_INVALIDARG;
+            LONG stride = (LONG)stride64;
             int need = av.av_image_get_buffer_size(s->in_pix, s->in_w, s->in_h, 1);
             /* what fill_planes reads at this stride: the chroma planes of 4:2:0 too */
             uint64_t rows = (uint64_t)s->in_h + (s->in_pix == AV_PIX_FMT_NV12 || s->in_pix == AV_PIX_FMT_YUV420P ? (s->in_h + 1) / 2 : 0);
-            if (stride < lines[0] || (DWORD)need > len || (uint64_t)stride * rows > len) return E_INVALIDARG;
+            if (stride < lines[0] || need < 0 || (DWORD)need > len || (uint64_t)stride * rows > len) return E_INVALIDARG;
             scan0 = p; pitch = stride;
             if (s->in_stride < 0 && s->in_pix != AV_PIX_FMT_NV12 && s->in_pix != AV_PIX_FMT_YUV420P) { scan0 = p + (size_t)stride * (s->in_h - 1); pitch = -stride; }
         }

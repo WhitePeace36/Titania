@@ -19169,3 +19169,14 @@ src/p2_web_script_classes.cpp        ^test_h22_s6_1440\b
 src/p2_web_mshtml_classes.cpp        ^test_h22_s6_1440\b
 src/dxva2.cpp                        ^test_h22_s6_1440\b
 tests/test_h22_s6_1440.c             ^test_h22_s6_1440\b
+# test_h22_s5_1440: Bug Hunt 22 Slice 5 Media/DShow/MF fixes
+src/mfwriter.cpp                     ^test_h22_s5_1440\b
+src/mfav.cpp                         ^test_h22_s5_1440\b
+src/mfsession.cpp                    ^test_h22_s5_1440\b
+src/dshow.h                          ^test_h22_s5_1440\b
+src/dshow_base.cpp                   ^test_h22_s5_1440\b
+src/dshow_render.cpp                 ^test_h22_s5_1440\b
+src/dshow_classes.cpp                ^test_h22_s5_1440\b
+src/mf_video_classes.cpp             ^test_h22_s5_1440\b
+src/mfsource.cpp                     ^test_h22_s5_1440\b
+tests/test_h22_s5_1440.c             ^test_h22_s5_1440\b

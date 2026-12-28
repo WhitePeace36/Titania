@@ -1114,7 +1114,7 @@ public:
     RendererQualityControl qc_{ this };
     MiscFlags misc_{ this };
     bool flushing_ = false, eos_ = false, ready_ = false, complete_sent_ = false;
-    bool rendering_ = false;     /* a Receive is between its wait and its render */
+    int rendering_ = 0;          /* Receive calls currently snapshotting, prerolling, or rendering off-lock */
     int stopping_ = 0;           /* calls of on_stop() that wait, without lock_: one can come from a message that another answers */
     REFERENCE_TIME last_end_ = 0;  /* stream time of the end of the last sample */
     bool have_cur_time_ = false;
@@ -1143,8 +1143,15 @@ public:
     virtual HRESULT type_at(int i, AM_MEDIA_TYPE *mt) { (void)i; (void)mt; return VFW_S_NO_MORE_ITEMS; }
     virtual HRESULT connected(const AM_MEDIA_TYPE *mt) { (void)mt; return S_OK; }
     virtual void disconnected() {}
-    virtual void prepare(IMediaSample_ *s) { (void)s; }      /* before waiting (copy the frame, queue audio) */
-    virtual void render(IMediaSample_ *s) { (void)s; }       /* at its time */
+    struct SampleSnap {
+        BYTE *ptr = nullptr;
+        LONG actual = 0;
+        REFERENCE_TIME st = 0, en = 0;
+        bool timed = false;
+        bool have_ptr = false;
+    };
+    virtual void prepare(const SampleSnap &snap) { (void)snap; } /* before waiting (copy the frame, queue audio) */
+    virtual void render(const SampleSnap &snap) { (void)snap; }  /* at its time */
     virtual void show_preroll(IMediaSample_ *s) { (void)s; } /* the first sample while paused */
     virtual REFERENCE_TIME lead() { return 0; }              /* how long before its time a sample is rendered */
     virtual REFERENCE_TIME eos_due_time() { return last_end_; }

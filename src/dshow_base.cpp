@@ -2158,49 +2158,84 @@ bool Renderer::wait_until(REFERENCE_TIME t)
         cond_wait_ms((DWORD)(ms > 10 ? 10 : ms));
     }
 }
-/* An exception left show_preroll() or render() (a bad sample, the program's presenter): the render is over, or the
+/* An exception or thread termination left a sample snapshot, show_preroll(), or render(): the render is over, or the
  * next Stop or flush waited for it for good */
 void Renderer::render_unwound(void *self)
 {
+    if (!self) return;
     Renderer *r = (Renderer *)self;
-    tt::ScopedLock l(r->lock_);
-    r->rendering_ = false;
-    r->cond_broadcast();
+    tt_mutex_lock_plain(&r->lock_);
+    if (r->rendering_ > 0) r->rendering_--;
+    r->cond_broadcast_plain();
+    tt_mutex_unlock_plain(&r->lock_);
 }
 HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
 {
-    if (!s || !tt_probe_com_slots(s, { 5 })) return E_POINTER;
+    if (!s) return E_POINTER;
     FilterPin self_pin(this);
-    REFERENCE_TIME st = 0, en = 0;
-    bool timed = false;
-    { tt::AppCall app; timed = s->GetTime(&st, &en) >= 0; }
+    tt::UnwindUndo render_u(nullptr, render_unwound, /*at_end=*/true);
+    {
+        tt::UnwindLock l(lock_);
+        if (state_ == State_Stopped || stopping_) return stopped_receive_hr();
+        if (flushing_) return flushing_receive_hr();
+        if (eos_) return eos_receive_hr();
+        tt::NoStop ns;
+        rendering_++;
+        render_u.held(this);
+    }
+    bool probed = tt_probe_com_slots(s, { 3, 5, 11 });
+    SampleSnap snap{};
+    if (probed) {
+        tt::AppCall app;
+        snap.timed = s->GetTime(&snap.st, &snap.en) >= 0;
+        snap.have_ptr = (s->GetPointer(&snap.ptr) >= 0 && snap.ptr != nullptr);
+        snap.actual = s->GetActualDataLength();
+    }
+    render_u.back();
+    REFERENCE_TIME st = snap.st, en = snap.en;
     bool paused_noblock = false;
     bool do_preroll = false;
     {
         tt::UnwindLock l(lock_);
-        if (!timed) st = en = last_end_;
-        if (state_ == State_Stopped || stopping_) return stopped_receive_hr();
+        {
+            tt::NoStop ns;
+            if (rendering_ > 0) rendering_--;
+            render_u.held(nullptr);
+        }
+        cond_broadcast();
+        if (!probed) return E_POINTER;
+        if (state_ == State_Stopped || stopping_) return S_OK;
         if (flushing_) return flushing_receive_hr();
         if (eos_) return eos_receive_hr();
-        if (timed) { have_cur_time_ = true; cur_sample_start_ = st; }
-        prepare(s);
+        if (!snap.timed) st = en = last_end_;
+        if (snap.timed) { have_cur_time_ = true; cur_sample_start_ = st; }
+        prepare(snap);
         paused_noblock = state_ == State_Paused && !block_in_pause();
         if (!ready_ && !paused_noblock) {
             ready_ = true;
             if (state_ == State_Paused) {
                 /* shown without the filter lock: an allocator-presenter takes its own locks (bug: a lock-order
                  * deadlock with a game thread that holds its lock and calls Stop/GetState) */
-                rendering_ = true;
+                tt::NoStop ns;
+                rendering_++;
+                render_u.held(this);
                 do_preroll = true;
             } else {
                 cond_broadcast();
             }
         }
     }
-    if (do_preroll) { tt_unwind_entry u(this, render_unwound); show_preroll(s); }
+    if (do_preroll) { show_preroll(s); render_u.back(); }
     {
         tt::UnwindLock l(lock_);
-        if (do_preroll) { rendering_ = false; cond_broadcast(); }
+        if (do_preroll) {
+            {
+                tt::NoStop ns;
+                if (rendering_ > 0) rendering_--;
+                render_u.held(nullptr);
+            }
+            cond_broadcast();
+        }
         if (state_ == State_Stopped || stopping_ || flushing_) return S_OK;
         if (!paused_noblock) {
             for (;;) {
@@ -2217,12 +2252,21 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
             REFERENCE_TIME now = 0;
             if (drop_late() && clock_ && en > st && renderer_stream_now(this, &now) && now > en + 500000) { last_end_ = en; return S_OK; }   /* 50 ms past its end */
         }
-        rendering_ = true;
+        {
+            tt::NoStop ns;
+            rendering_++;
+            render_u.held(this);
+        }
     }
-    { tt_unwind_entry u(this, render_unwound); render(s); }
+    render(snap);
+    render_u.back();
     {
-        tt::ScopedLock l(lock_);
-        rendering_ = false;
+        tt::UnwindLock l(lock_);
+        {
+            tt::NoStop ns;
+            if (rendering_ > 0) rendering_--;
+            render_u.end();
+        }
         if (!flushing_ && state_ != State_Stopped) {
             if (!ready_) ready_ = true;
             last_end_ = en > last_end_ ? en : last_end_;

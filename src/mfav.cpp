@@ -974,6 +974,7 @@ void tt_av_scale(SwsContext *c, const uint8_t *const src[4], const int src_lines
 BYTE *tt_av_guard_2d(AVPixelFormat pix, int w, int h, BYTE *scan0, LONG pitch, std::vector<uint8_t> &keep)
 {
     if (!scan0 || w <= 0 || h <= 0 || pitch == 0 || pitch == (LONG)INT32_MIN) return nullptr;
+    if (pitch < 0 && (pix == AV_PIX_FMT_NV12 || pix == AV_PIX_FMT_YUV420P)) return nullptr;
     int row[4] = {};
     if (av.av_image_fill_linesizes(row, pix, w) < 0 || row[0] < 0 || row[1] < 0) return nullptr;
     uint64_t line = pitch < 0 ? (uint64_t)(-(int64_t)pitch) : (uint64_t)pitch;

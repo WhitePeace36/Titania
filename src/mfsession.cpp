@@ -33,6 +33,7 @@
 #include "util/guest_probe.h"
 #include "util/known_wait.h"
 #include "util/oleaut_decl.h"
+#include "util/try_alloc.h"
 #include "util/str_conv.h"
 #include "util/unwind_undo.h"
 #include "util/v4l2_cam.h"
@@ -216,8 +217,14 @@ ULONGLONG next_topo_id(void)
 class Node;
 class Topology;
 struct ClockTimerKey;
-template <class T> struct AutoRel { T *p; ~AutoRel() { if (p) p->Release(); } };
+template <class T> struct AutoRel {
+    T *p;
+    ~AutoRel() { if (p) p->Release(); }
+    void reset(T *n = nullptr) { if (p) p->Release(); p = n; }
+};
 static pthread_mutex_t g_mf_live_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Lock order: Topology::lock_ -> Node::lock_ -> g_topo_link_lock (leaf; never Release/AppCall under it). */
+static pthread_mutex_t g_topo_link_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<void *> g_live_nodes;
 static std::unordered_set<void *> g_live_topos;
 static std::unordered_set<void *> g_live_timer_keys;
@@ -227,6 +234,10 @@ struct INode : IMFTopologyNode_ { Node *self; };
 class Node final : public Attributes<Node, INode> {
 public:
     struct Link { Node *node = nullptr; DWORD index = 0; };
+    struct LinkGuard {
+        std::vector<Link> &v;
+        ~LinkGuard() { for (auto &l : v) if (l.node) l.node->Release(); }
+    };
     LONG live_refs_ = 1;
     DWORD type_;
     ULONGLONG id_;
@@ -264,14 +275,37 @@ public:
             tt::ScopedLock l(g_mf_live_lock);
             g_live_nodes.erase(static_cast<INode *>(this));
         }
-        for (size_t i = 0; i < outputs_.size(); i++) disconnect_output_impl((DWORD)i, false);
-        for (size_t i = 0; i < inputs_.size(); i++) {
-            Link l = inputs_[i];
-            inputs_[i].node = nullptr;
-            if (!l.node) continue;
-            if (l.node->outputs_.size() > l.index && l.node->outputs_[l.index].node == this)
-                l.node->outputs_[l.index].node = nullptr;
-            l.node->Release();
+        for (size_t i = 0;; i++) {
+            Node *peer = nullptr;
+            {
+                tt::ScopedLock ll(g_topo_link_lock);
+                if (i >= outputs_.size()) break;
+                Link &l = outputs_[i];
+                if (l.node) {
+                    peer = l.node;
+                    DWORD din = l.index;
+                    l.node = nullptr;
+                    if (peer->inputs_.size() > din && peer->inputs_[din].node == this)
+                        peer->inputs_[din].node = nullptr;
+                }
+            }
+            if (peer) peer->Release();
+        }
+        for (size_t i = 0;; i++) {
+            Node *peer = nullptr;
+            {
+                tt::ScopedLock ll(g_topo_link_lock);
+                if (i >= inputs_.size()) break;
+                Link &l = inputs_[i];
+                if (l.node) {
+                    peer = l.node;
+                    DWORD uout = l.index;
+                    l.node = nullptr;
+                    if (peer->outputs_.size() > uout && peer->outputs_[uout].node == this)
+                        peer->outputs_[uout].node = nullptr;
+                }
+            }
+            if (peer) peer->Release();
         }
         object_.reset();
     }
@@ -284,18 +318,49 @@ public:
         Node *r = static_cast<INode *>(n)->self;
         return r->try_addref() ? r : nullptr;
     }
+    bool get_output_ref(DWORD idx, Node **out_node, DWORD *out_in)
+    {
+        tt::ScopedLock ll(g_topo_link_lock);
+        if (idx >= outputs_.size() || !outputs_[idx].node) return false;
+        Node *d = outputs_[idx].node;
+        d->grab_ref();
+        *out_node = d;
+        if (out_in) *out_in = outputs_[idx].index;
+        return true;
+    }
+    bool get_input_ref(DWORD idx, Node **out_node, DWORD *out_out)
+    {
+        tt::ScopedLock ll(g_topo_link_lock);
+        if (idx >= inputs_.size() || !inputs_[idx].node) return false;
+        Node *u = inputs_[idx].node;
+        u->grab_ref();
+        *out_node = u;
+        if (out_out) *out_out = inputs_[idx].index;
+        return true;
+    }
+    void snapshot_outputs(std::vector<Link> &out)
+    {
+        tt::ScopedLock ll(g_topo_link_lock);
+        if (!tt::try_vec_grow(out, outputs_.size())) return;
+        out.assign(outputs_.begin(), outputs_.end());
+        for (auto &l : out) if (l.node) l.node->grab_ref();
+    }
     void disconnect_output_impl(DWORD out, bool rel_self)
     {
-        if (out >= outputs_.size()) return;
-        Link &l = outputs_[out];
-        if (!l.node) return;
-        Node *d = l.node;
-        DWORD idx = l.index;
-        l.node = nullptr;
+        Node *d = nullptr;
         bool had_in = false;
-        if (d->inputs_.size() > idx && d->inputs_[idx].node == this) {
-            d->inputs_[idx].node = nullptr;
-            had_in = true;
+        {
+            tt::ScopedLock ll(g_topo_link_lock);
+            if (out >= outputs_.size()) return;
+            Link &l = outputs_[out];
+            if (!l.node) return;
+            d = l.node;
+            DWORD idx = l.index;
+            l.node = nullptr;
+            if (d->inputs_.size() > idx && d->inputs_[idx].node == this) {
+                d->inputs_[idx].node = nullptr;
+                had_in = true;
+            }
         }
         if (rel_self) grab_ref();
         d->Release();
@@ -306,17 +371,48 @@ public:
     void disconnect_all()
     {
         grab_ref();
-        for (size_t idx = 0; idx < outputs_.size(); idx++) {
-            if (outputs_[idx].node) disconnect_output_impl((DWORD)idx, true);
+        for (size_t idx = 0;; idx++) {
+            Node *d = nullptr;
+            bool had_in = false;
+            {
+                tt::ScopedLock ll(g_topo_link_lock);
+                if (idx >= outputs_.size()) break;
+                Link &l = outputs_[idx];
+                if (l.node) {
+                    d = l.node;
+                    DWORD din = l.index;
+                    l.node = nullptr;
+                    if (d->inputs_.size() > din && d->inputs_[din].node == this) {
+                        d->inputs_[din].node = nullptr;
+                        had_in = true;
+                    }
+                }
+            }
+            if (d) {
+                d->Release();
+                if (had_in) Release();
+            }
         }
-        for (size_t idx = 0; idx < inputs_.size(); idx++) {
-            Link l = inputs_[idx];
-            if (!l.node) continue;
-            if (l.node->outputs_.size() > l.index && l.node->outputs_[l.index].node == this) {
-                l.node->disconnect_output(l.index);
-            } else {
-                inputs_[idx].node = nullptr;
-                l.node->Release();
+        for (size_t idx = 0;; idx++) {
+            Node *u = nullptr;
+            bool had_out = false;
+            {
+                tt::ScopedLock ll(g_topo_link_lock);
+                if (idx >= inputs_.size()) break;
+                Link &l = inputs_[idx];
+                if (l.node) {
+                    u = l.node;
+                    DWORD uout = l.index;
+                    l.node = nullptr;
+                    if (u->outputs_.size() > uout && u->outputs_[uout].node == this) {
+                        u->outputs_[uout].node = nullptr;
+                        had_out = true;
+                    }
+                }
+            }
+            if (u) {
+                u->Release();
+                if (had_out) Release();
             }
         }
         Release();
@@ -368,6 +464,7 @@ public:
         DWORD cnt;
         {
             tt::ScopedLock l(lock_);
+            tt::ScopedLock ll(g_topo_link_lock);
             cnt = (DWORD)std::max(inputs_.size(), type_ == MF_TOPOLOGY_TEE_NODE ? 0 : in_pref_.size());
         }
         if (!tt_poke(n, cnt)) return E_POINTER;
@@ -377,7 +474,11 @@ public:
     {
         if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         DWORD cnt;
-        { tt::ScopedLock l(lock_); cnt = (DWORD)std::max(outputs_.size(), out_pref_.size()); }
+        {
+            tt::ScopedLock l(lock_);
+            tt::ScopedLock ll(g_topo_link_lock);
+            cnt = (DWORD)std::max(outputs_.size(), out_pref_.size());
+        }
         if (!tt_poke(n, cnt)) return E_POINTER;
         return S_OK;
     }
@@ -392,50 +493,109 @@ public:
         if (type_ == MF_TOPOLOGY_OUTPUT_NODE || d->type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) return E_FAIL;
         if (d == this) return E_INVALIDARG;
         grab_ref();
-        d->grab_ref();
-        if (out < outputs_.size() && outputs_[out].node) disconnect_output(out);
-        if (in < d->inputs_.size() && d->inputs_[in].node) {   /* the downstream input was connected elsewhere */
-            Link old = d->inputs_[in];
-            old.node->disconnect_output(old.index);
+        AutoRel<Node> self_guard{ this };
+        Node *rel[4] = {};
+        size_t nrel = 0;
+        {
+            tt::ScopedLock ll(g_topo_link_lock);
+            if (outputs_.size() <= out) {
+                if (!tt::try_vec_grow(outputs_, (size_t)out + 1)) return E_OUTOFMEMORY;
+                outputs_.resize((size_t)out + 1);
+            }
+            if (d->inputs_.size() <= in) {
+                if (!tt::try_vec_grow(d->inputs_, (size_t)in + 1)) return E_OUTOFMEMORY;
+                d->inputs_.resize((size_t)in + 1);
+            }
+            if (outputs_[out].node) {
+                Node *old_d = outputs_[out].node;
+                DWORD old_in = outputs_[out].index;
+                outputs_[out].node = nullptr;
+                rel[nrel++] = old_d;
+                if (old_d->inputs_.size() > old_in && old_d->inputs_[old_in].node == this) {
+                    old_d->inputs_[old_in].node = nullptr;
+                    rel[nrel++] = this;
+                }
+            }
+            if (d->inputs_[in].node) {   /* the downstream input was connected elsewhere */
+                Node *old_u = d->inputs_[in].node;
+                DWORD old_out = d->inputs_[in].index;
+                d->inputs_[in].node = nullptr;
+                rel[nrel++] = old_u;
+                if (old_u->outputs_.size() > old_out && old_u->outputs_[old_out].node == d) {
+                    old_u->outputs_[old_out].node = nullptr;
+                    rel[nrel++] = d;
+                }
+            }
+            outputs_[out] = { d, in };
+            d->grab_ref();
+            d->inputs_[in] = { this, out };
+            grab_ref();
         }
-        if (outputs_.size() <= out) outputs_.resize(out + 1);
-        if (d->inputs_.size() <= in) d->inputs_.resize(in + 1);
-        outputs_[out] = { d, in };
-        d->grab_ref();
-        d->inputs_[in] = { this, out };
-        grab_ref();
-        d->Release();
-        Release();
+        for (size_t i = 0; i < nrel; i++) rel[i]->Release();
         return S_OK;
     }
     HRESULT WINAPI DisconnectOutput(DWORD out) override
     {
-        DWORD n; GetOutputCount(&n);
-        if (out >= n) return E_INVALIDARG;   /* past the outputs (Win11 26100); an unconnected one: not found */
-        if (out >= outputs_.size() || !outputs_[out].node) return MF_E_NOT_FOUND;
-        disconnect_output(out);
+        Node *d = nullptr;
+        bool had_in = false;
+        {
+            tt::ScopedLock l(lock_);
+            tt::ScopedLock ll(g_topo_link_lock);
+            size_t n = std::max(outputs_.size(), out_pref_.size());
+            if (out >= n) return E_INVALIDARG;   /* past the outputs (Win11 26100); an unconnected one: not found */
+            if (out >= outputs_.size() || !outputs_[out].node) return MF_E_NOT_FOUND;
+            d = outputs_[out].node;
+            DWORD din = outputs_[out].index;
+            outputs_[out].node = nullptr;
+            if (d->inputs_.size() > din && d->inputs_[din].node == this) {
+                d->inputs_[din].node = nullptr;
+                had_in = true;
+            }
+        }
+        grab_ref();
+        d->Release();
+        if (had_in) Release();
+        Release();
         return S_OK;
     }
     HRESULT WINAPI GetInput(DWORD in, IMFTopologyNode_ **up, DWORD *out) override
     {
-        if (!up || !out) return E_POINTER;
+        if (!up || !out || !tt_mem_writable(up, sizeof(*up)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *up = nullptr;
-        DWORD n; GetInputCount(&n);
-        if (in >= n) return E_INVALIDARG;
-        if (in >= inputs_.size() || !inputs_[in].node) return MF_E_NOT_FOUND;
-        *up = inputs_[in].node; (*up)->AddRef();
-        *out = inputs_[in].index;
+        Node *u = nullptr;
+        DWORD uout = 0;
+        {
+            tt::ScopedLock l(lock_);
+            tt::ScopedLock ll(g_topo_link_lock);
+            size_t n = std::max(inputs_.size(), type_ == MF_TOPOLOGY_TEE_NODE ? 0 : in_pref_.size());
+            if (in >= n) return E_INVALIDARG;
+            if (in >= inputs_.size() || !inputs_[in].node) return MF_E_NOT_FOUND;
+            u = inputs_[in].node;
+            u->grab_ref();
+            uout = inputs_[in].index;
+        }
+        *up = u;
+        *out = uout;
         return S_OK;
     }
     HRESULT WINAPI GetOutput(DWORD out, IMFTopologyNode_ **down, DWORD *in) override
     {
-        if (!down || !in) return E_POINTER;
+        if (!down || !in || !tt_mem_writable(down, sizeof(*down)) || !tt_mem_writable(in, sizeof(*in))) return E_POINTER;
         *down = nullptr;
-        DWORD n; GetOutputCount(&n);
-        if (out >= n) return E_INVALIDARG;
-        if (out >= outputs_.size() || !outputs_[out].node) return MF_E_NOT_FOUND;
-        *down = outputs_[out].node; (*down)->AddRef();
-        *in = outputs_[out].index;
+        Node *d = nullptr;
+        DWORD din = 0;
+        {
+            tt::ScopedLock l(lock_);
+            tt::ScopedLock ll(g_topo_link_lock);
+            size_t n = std::max(outputs_.size(), out_pref_.size());
+            if (out >= n) return E_INVALIDARG;
+            if (out >= outputs_.size() || !outputs_[out].node) return MF_E_NOT_FOUND;
+            d = outputs_[out].node;
+            d->grab_ref();
+            din = outputs_[out].index;
+        }
+        *down = d;
+        *in = din;
         return S_OK;
     }
     HRESULT set_pref(std::vector<ComRef<IMFMediaType_>> &v, DWORD i, IMFMediaType_ *t)
@@ -463,6 +623,7 @@ public:
         HRESULT hr = E_INVALIDARG;
         {
             tt::ScopedLock l(lock_);
+            tt::ScopedLock ll(g_topo_link_lock);
             if (i < v.size() && v[i]) { snap = v[i]; hr = S_OK; }
             else if (i < v.size() || i < ports.size()) hr = E_FAIL;
         }
@@ -684,7 +845,7 @@ public:
             src_nodes = t->nodes_;
             for (auto *n : src_nodes) n->grab_ref();
             for (size_t i = 0; i < src_nodes.size(); i++) {
-                tt::ScopedLock nl(src_nodes[i]->mutex());
+                tt::ScopedLock ll(g_topo_link_lock);
                 for (size_t o = 0; o < src_nodes[i]->outputs_.size(); o++) {
                     auto &lnk = src_nodes[i]->outputs_[o];
                     if (!lnk.node) continue;
@@ -1488,6 +1649,7 @@ public:
         /* Collect any contiguous chain of optional transform nodes sitting between `up` and the next required node. */
         std::vector<Node *> opt_chain;
         std::vector<Node::Link> opt_saved_out;
+        Node::LinkGuard opt_saved_guard{ opt_saved_out };
         Node *req = down;
         DWORD req_in = in;
         while (is_optional_node(req)) {
@@ -1495,11 +1657,12 @@ public:
                 std::find(ctx.visiting.begin(), ctx.visiting.end(), req) != ctx.visiting.end() ||
                 opt_chain.size() >= ctx.topo->nodes_.size())
                 return MF_E_TOPO_UNSUPPORTED;
-            if (req->outputs_.empty() || !req->outputs_[0].node) return MF_E_TOPO_UNSUPPORTED;
+            Node *nxt = nullptr;
+            DWORD nxt_in = 0;
+            if (!req->get_output_ref(0, &nxt, &nxt_in)) return MF_E_TOPO_UNSUPPORTED;
             opt_chain.push_back(req);
-            opt_saved_out.push_back(req->outputs_[0]);
-            Node *nxt = req->outputs_[0].node;
-            req_in = req->outputs_[0].index;
+            opt_saved_out.push_back({ nxt, nxt_in });
+            req_in = nxt_in;
             req = nxt;
         }
         if (req == up || std::find(ctx.visiting.begin(), ctx.visiting.end(), req) != ctx.visiting.end() ||
@@ -1714,9 +1877,12 @@ public:
             trefs.undo(in_edge_mt);
 
             /* Configure each output of `down` and recurse downstream */
-            for (DWORD o = 0; o < down->outputs_.size(); o++) {
-                Node *next = down->outputs_[o].node;
-                DWORD next_in = down->outputs_[o].index;
+            std::vector<Node::Link> down_outs;
+            Node::LinkGuard down_outs_guard{ down_outs };
+            down->snapshot_outputs(down_outs);
+            for (DWORD o = 0; o < down_outs.size(); o++) {
+                Node *next = down_outs[o].node;
+                DWORD next_in = down_outs[o].index;
                 if (!next) continue;
 
                 IMFMediaType_ *cur_ot = nullptr;
@@ -1772,14 +1938,17 @@ public:
         }
         if (down->type_ == MF_TOPOLOGY_TEE_NODE) {
             static constexpr GUID kPrimaryOutput = { 0x6304ef99, 0x16b2, 0x4ebe, { 0x9d, 0x67, 0xe4, 0xc5, 0x39, 0xb3, 0xa2, 0x59 } };
+            std::vector<Node::Link> tee_outs;
+            Node::LinkGuard tee_outs_guard{ tee_outs };
+            down->snapshot_outputs(tee_outs);
             std::vector<DWORD> order;
             UINT32 primary = 0;
             bool has_primary = down->GetUINT32(kPrimaryOutput, &primary) >= 0;
-            if (has_primary && primary < down->outputs_.size() && down->outputs_[primary].node)
+            if (has_primary && primary < tee_outs.size() && tee_outs[primary].node)
                 order.push_back(primary);
-            for (DWORD o = 0; o < down->outputs_.size(); o++) {
+            for (DWORD o = 0; o < tee_outs.size(); o++) {
                 if (has_primary && o == primary) continue;
-                if (down->outputs_[o].node) order.push_back(o);
+                if (tee_outs[o].node) order.push_back(o);
             }
             if (order.empty()) {
                 restore_optional_chain();
@@ -1787,8 +1956,8 @@ public:
             }
             bool any_ok = false;
             for (DWORD o : order) {
-                Node *next = down->outputs_[o].node;
-                DWORD next_in = down->outputs_[o].index;
+                Node *next = tee_outs[o].node;
+                DWORD next_in = tee_outs[o].index;
                 if (!next) continue;
                 HRESULT hr = connect(ctx, down, o, type, next, next_in, direct_only);
                 if (hr < 0) {
@@ -1924,9 +2093,11 @@ public:
             std::vector<IMFTransform_ *> chain;
             std::vector<Node *> seen;
             seen.push_back(sink_node);
-            Node *cur = sink_node;
-            while (!cur->inputs_.empty() && cur->inputs_[0].node && seen.size() <= t->nodes_.size()) {
-                Node *prev = cur->inputs_[0].node;
+            sink_node->grab_ref();
+            AutoRel<Node> cur_ref{ sink_node };
+            Node *prev = nullptr;
+            while (seen.size() <= t->nodes_.size() && cur_ref.p->get_input_ref(0, &prev, nullptr)) {
+                AutoRel<Node> prev_ref{ prev };
                 if (std::find(seen.begin(), seen.end(), prev) != seen.end()) break;
                 seen.push_back(prev);
                 if (prev->type_ != MF_TOPOLOGY_TRANSFORM_NODE) break;
@@ -1949,7 +2120,8 @@ public:
                 }
                 if (!aware) { drefs.undo(pt); break; }
                 chain.push_back(pt);
-                cur = prev;
+                cur_ref.reset(prev_ref.p);
+                prev_ref.p = nullptr;
             }
 
             bool last_got_dm = false;
@@ -1964,9 +2136,11 @@ public:
             drefs.undo(dm);
 
             /* Insert a sample copier before sink_node if preceding transform allocates samples without a D3D manager */
-            if (!last_got_dm && !sink_node->inputs_.empty() && sink_node->inputs_[0].node) {
-                Node *prev = sink_node->inputs_[0].node;
-                DWORD prev_out = sink_node->inputs_[0].index;
+            Node *prev_sink = nullptr;
+            DWORD prev_out = 0;
+            if (!last_got_dm && sink_node->get_input_ref(0, &prev_sink, &prev_out)) {
+                AutoRel<Node> prev_sink_ref{ prev_sink };
+                Node *prev = prev_sink;
                 if (prev->type_ == MF_TOPOLOGY_TRANSFORM_NODE) {
                     IMFTransform_ *pt = nullptr;
                     if (get_node_transform(prev, &pt) >= 0 && pt) {
@@ -2078,7 +2252,9 @@ public:
             }
             if (cand_types.empty()) { hr = MF_E_INVALIDMEDIATYPE; break; }
 
-            std::vector<Node::Link> outs = n->outputs_;
+            std::vector<Node::Link> outs;
+            Node::LinkGuard outs_guard{ outs };
+            n->snapshot_outputs(outs);
             bool any_out = false;
             for (const auto &lk : outs) if (lk.node) { any_out = true; break; }
             if (!any_out) {
@@ -3681,15 +3857,17 @@ public:
             if (b.source) { tt::AppCall app; b.source->Release(); }
         };
 
-        Node *cur = start_node;
+        start_node->grab_ref();
+        AutoRel<Node> cur_ref{ start_node };
         DWORD in_idx = start_in_idx;
         bool advance_first = (tee_parent < 0);
         for (;;) {
             if (advance_first) {
-                if (cur->outputs_.empty() || !cur->outputs_[0].node) break;
-                in_idx = cur->outputs_[0].index;
-                cur = cur->outputs_[0].node;
+                Node *nxt = nullptr;
+                if (!cur_ref.p->get_output_ref(0, &nxt, &in_idx)) break;
+                cur_ref.reset(nxt);
             }
+            Node *cur = cur_ref.p;
             advance_first = true;
             if (!cur) break;
             if (std::find(visiting.begin(), visiting.end(), cur) != visiting.end()) break;
@@ -3701,10 +3879,13 @@ public:
                 size_t tee_idx = branches_.size();
                 branches_.push_back(std::move(b));
                 std::vector<size_t> children;
-                for (size_t o = 0; o < cur->outputs_.size(); o++) {
-                    Node *nxt = cur->outputs_[o].node;
+                std::vector<Node::Link> tee_outs;
+                Node::LinkGuard tee_outs_guard{ tee_outs };
+                cur->snapshot_outputs(tee_outs);
+                for (size_t o = 0; o < tee_outs.size(); o++) {
+                    Node *nxt = tee_outs[o].node;
                     if (!nxt) continue;
-                    int ci = build_chain(nxt, cur->outputs_[o].index, (int)tee_idx,
+                    int ci = build_chain(nxt, tee_outs[o].index, (int)tee_idx,
                                          nullptr, nullptr, 0, 0, visiting);
                     if (ci >= 0) children.push_back((size_t)ci);
                 }

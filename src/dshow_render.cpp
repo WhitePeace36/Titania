@@ -1850,22 +1850,21 @@ public:
     /* The program's sample is read and called with the next frame's buffers taken out, not under frame_lock_:
      * a bad sample then raises in the program (bug: it ended the process). */
     void take_next_locked() { fill_.swap(next_); fill_raw_.swap(next_raw_); have_next_ = false; }
-    void give_next(IMediaSample_ *s, LONG w, LONG h)
+    void give_next(const SampleSnap &snap, LONG w, LONG h)
     {
-        REFERENCE_TIME st = 0, en = 0;
-        const bool valid = s->GetTime(&st, &en) >= 0;
         tt::ScopedLock l(frame_lock_);
         if (w_ != w || h_ != h) return;   /* connected again meanwhile */
         fill_.swap(next_);
         fill_raw_.swap(next_raw_);
-        next_start_ = st; next_end_ = en;
-        next_time_valid_ = valid;
+        next_start_ = snap.timed ? snap.st : 0;
+        next_end_ = snap.timed ? snap.en : 0;
+        next_time_valid_ = snap.timed;
         have_next_ = true;
     }
-    void prepare(IMediaSample_ *s) override
+    void prepare(const SampleSnap &snap) override
     {
-        BYTE *p = nullptr;
-        if (s->GetPointer(&p) < 0 || !p) return;
+        if (!snap.have_ptr || !snap.ptr) return;
+        BYTE *p = snap.ptr;
         const BITMAPINFOHEADER_ *b = mt_bih(&in_->mt_);
         if (!b || b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return;
         LONG rows = b->biHeight < 0 ? -b->biHeight : b->biHeight;
@@ -1898,7 +1897,7 @@ public:
                     size_ok = tt::checked_mul(src_stride, rh, &total);
                 }
             }
-            LONG actual = s->GetActualDataLength();
+            LONG actual = snap.actual;
             LONG fw, fh;
             { tt::ScopedLock l(frame_lock_); fw = w_; fh = h_; take_next_locked(); }
             fill_.clear();
@@ -1927,7 +1926,7 @@ public:
                 next_raw_src_h_ = 0;
                 next_raw_bottom_up_ = false;
             }
-            give_next(s, fw, fh);
+            give_next(snap, fw, fh);
             return;
         }
         DWORD bpp = b->biBitCount == 8 ? 1 : (b->biBitCount == 16 || b->biBitCount == 15) ? 2 : b->biBitCount == 24 ? 3 : b->biBitCount == 32 ? 4 : 0;
@@ -1937,7 +1936,7 @@ public:
             !tt::checked_add(stride, (size_t)3u, &stride)) return;
         stride &= ~(size_t)3u;
         if (!tt::checked_mul(stride, (size_t)(uint32_t)rows, &total)) return;
-        LONG actual = s->GetActualDataLength();
+        LONG actual = snap.actual;
         if (actual < 0 || (size_t)(uint32_t)actual < total) return;
         if (kind_ == KIND_VR && !tt_mem_readable(p, total)) return;   /* Receive takes it, nothing is drawn (Win11 26100) */
         LONG fw, fh;
@@ -2032,11 +2031,11 @@ public:
         } else {
             src_b->unpin();
         }
-        give_next(s, fw, fh);
+        give_next(snap, fw, fh);
     }
     bool next_time_valid_ = false, frame_time_valid_ = false;
     void show_preroll(IMediaSample_ *) override { output(false); }
-    void render(IMediaSample_ *) override
+    void render(const SampleSnap &) override
     {
         {
             tt::ScopedLock l(frame_lock_);
@@ -5884,20 +5883,17 @@ public:
         hdrs_.push_back(h);
         queued_ += n;
     }
-    void render(IMediaSample_ *s) override
+    void render(const SampleSnap &snap) override
     {
-        BYTE *p = nullptr;
-        if (s->GetPointer(&p) < 0 || !p) return;
-        LONG n = s->GetActualDataLength();
-        if (n <= 0) return;
+        if (!snap.have_ptr || !snap.ptr || snap.actual <= 0) return;
         tt::UnwindLock l(dev_lock_);
-        if (buf_) write_ds(p, (DWORD)n, l);
-        else if (wo_) write_wo(p, (DWORD)n);
+        if (buf_) write_ds(snap.ptr, (DWORD)snap.actual, l);
+        else if (wo_) write_wo(snap.ptr, (DWORD)snap.actual);
     }
-    void prepare(IMediaSample_ *s) override
+    void prepare(const SampleSnap &snap) override
     {
         sample_gen_ = gen_;
-        LONG n = s ? s->GetActualDataLength() : 0;
+        LONG n = snap.actual;
         if (n > 0 && wf_.nAvgBytesPerSec > 0) {
             REFERENCE_TIME dur = (REFERENCE_TIME)((uint64_t)n * 10000000ull / (uint64_t)wf_.nAvgBytesPerSec);
             if (state_ == State_Running) {
