@@ -2191,7 +2191,7 @@ static WINAPI NTSTATUS tt_BaseGetNamedObjectDirectory(HANDLE *out)
         HANDLE expected = NULL;
         if (!__atomic_compare_exchange_n(&dir, &expected, d, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_handle_close_if_force(d, o_hold.get()); d = expected; }
     }
-    memcpy(out, &d, sizeof d);
+    if (!tt_poke_copy(out, &d, sizeof d)) return STATUS_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 

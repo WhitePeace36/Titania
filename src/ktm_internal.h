@@ -10,6 +10,8 @@
 #pragma once
 
 #include "titania.h"
+#include "util/nosuspend.h"
+#include "util/unwind_undo.h"
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -231,6 +233,11 @@ struct rm_state {
     std::deque<KtmNotification> nq;
     std::deque<KtmAsyncWaiter> async_waiters;
 
+    /* Deferred tt_object_release from at_end=true UnwindUndo callbacks (PlainLock-only). */
+    tt_object *retire_obj = nullptr;
+    rm_state *retire_next = nullptr;
+    uint32_t retired_refs = 0;
+
     rm_state()
     {
         pthread_mutex_init(&nq_mu, nullptr);
@@ -304,6 +311,30 @@ void tx_destroy(void *p);
 void tm_destroy(void *p);
 void rm_destroy(void *p);
 void rm_last_close(void *p);
+void rm_retire_ref(void *o);
+void rm_drain_retired();
+
+/* Guards a KtmRef<rm_state>'s tt_object reference across blocking waits so TerminateThread
+ * retires the reference via PlainLock without leaking o->refs or running ScopedLock/delete in at_end. */
+struct RmRefGuard {
+    tt_object *obj = nullptr;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit RmRefGuard(KtmRef<rm_state> &r)
+        : undo(nullptr, rm_retire_ref, /*at_end=*/true)
+    {
+        tt::NoSuspend ns;
+        obj = r.obj.release();
+        undo.held(obj);
+    }
+    __attribute__((always_inline)) ~RmRefGuard()
+    {
+        tt::NoSuspend ns;
+        undo.end();
+        tt_object_release(obj);
+    }
+    RmRefGuard(const RmRefGuard &) = delete;
+    RmRefGuard &operator=(const RmRefGuard &) = delete;
+};
 void enlist_destroy(void *p);
 void regtx_destroy(void *p);
 

@@ -20170,3 +20170,12 @@ src/user32_xproc.cpp                  ^test_h29_dwrite_ui_caps_1440\b
 src/d3drm.cpp                         ^test_h29_dwrite_ui_caps_1440\b
 src/display.cpp                       ^test_h29_dwrite_ui_caps_1440\b
 tests/test_h29_dwrite_ui_caps_1440.c  ^test_h29_dwrite_ui_caps_1440\b
+src/coremessaging.cpp                 ^test_h29_ktm_alpc_1440\b
+src/ktm.cpp                           ^test_h29_ktm_alpc_1440\b
+src/ktm_internal.h                    ^test_h29_ktm_alpc_1440\b
+src/ntdll_ktm_syscalls.cpp            ^test_h29_ktm_alpc_1440\b
+src/ntdll_alpc_ext.cpp                ^test_h29_ktm_alpc_1440\b
+src/ntdll_alpc_internal.h             ^test_h29_ktm_alpc_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_h29_ktm_alpc_1440\b
+src/ntdll_obj.cpp                     ^test_h29_ktm_alpc_1440\b
+tests/test_h29_ktm_alpc_1440.c        ^test_h29_ktm_alpc_1440\b

@@ -5,6 +5,8 @@
 #pragma once
 
 #include "titania.h"
+#include "util/nosuspend.h"
+#include "util/unwind_undo.h"
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -257,6 +259,47 @@ struct PortChannel {
 
 struct PortHandleData {
     std::shared_ptr<PortChannel> ch;
+};
+
+struct PortWaitState {
+    PortWaitState *retire_next = nullptr;
+    std::shared_ptr<PortChannel> ch;
+    std::shared_ptr<PortChannel> peer;   /* srv / target / req_target */
+    ULONG connect_mid = 0;               /* erase from peer->pending_connects */
+    ULONG reply_mid = 0;                 /* ch->stop_waiting + erase from peer->pending_replies */
+};
+
+void port_wait_retire(void *p);
+void port_drain_retired();
+
+class PortWaitGuard {
+    PortWaitState *ws_ = nullptr;
+    tt::UnwindUndo undo_;
+public:
+    __attribute__((always_inline)) explicit PortWaitGuard(PortWaitState *ws = nullptr)
+        : ws_(ws), undo_(nullptr, port_wait_retire, /*at_end=*/true)
+    {
+        if (ws_) {
+            tt::NoSuspend ns;
+            undo_.held(ws_);
+        }
+    }
+    __attribute__((always_inline)) void arm(PortWaitState *ws)
+    {
+        tt::NoSuspend ns;
+        ws_ = ws;
+        undo_.held(ws);
+    }
+    __attribute__((always_inline)) ~PortWaitGuard()
+    {
+        if (ws_) {
+            tt::NoSuspend ns;
+            undo_.end();
+            delete ws_;
+        }
+    }
+    PortWaitGuard(const PortWaitGuard &) = delete;
+    PortWaitGuard &operator=(const PortWaitGuard &) = delete;
 };
 
 extern pthread_mutex_t g_port_reg_lock;

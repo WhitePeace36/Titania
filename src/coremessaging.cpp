@@ -1363,28 +1363,49 @@ public:
 
     HRESULT request_shutdown(IAsyncAction_CM **out_action)
     {
-        if (out_action) *out_action = nullptr;
+        if (out_action) {
+            IAsyncAction_CM *nul = nullptr;
+            if (!tt_poke_copy(out_action, &nul, sizeof(nul))) return E_POINTER;
+        }
         ShutdownAsyncAction *act = nullptr;
 
-        tt::ScopedLock lk2(lock_);
-        if (state_ == QState::ShutDown) {
-            lk2.unlock();
-            if (out_action) {
+        if (out_action) {
+            tt::ScopedLock lk2(lock_);
+            if (state_ == QState::ShutDown) {
+                lk2.unlock();
                 act = new (std::nothrow) ShutdownAsyncAction(true);
                 if (!act) return E_OUTOFMEMORY;
-                *out_action = act;
+                IAsyncAction_CM *out_ptr = act;
+                if (!tt_poke_copy(out_action, &out_ptr, sizeof(out_ptr))) {
+                    act->Release();
+                    return E_POINTER;
+                }
+                return S_OK;
             }
-            return S_OK;
-        }
-        if (out_action) {
             act = new (std::nothrow) ShutdownAsyncAction(false);
             if (!act) { lk2.unlock(); return E_OUTOFMEMORY; }
             act->addref_internal();   /* queue holds one ref, caller gets the other */
             shutdown_actions_.push_back(act);
-            *out_action = act;
+            lk2.unlock();
+
+            IAsyncAction_CM *out_ptr = act;
+            if (!tt_poke_copy(out_action, &out_ptr, sizeof(out_ptr))) {
+                bool removed = false;
+                {
+                    tt::ScopedLock lk_rb(lock_);
+                    for (auto it = shutdown_actions_.begin(); it != shutdown_actions_.end(); ++it) {
+                        if (*it == act) { shutdown_actions_.erase(it); removed = true; break; }
+                    }
+                }
+                if (removed) act->Release();
+                act->Release();
+                return E_POINTER;
+            }
         }
+
+        tt::ScopedLock lk2(lock_);
         if (state_ >= QState::ShutdownStarting) {
-            /* Already executing shutdown on dispatcher thread: outer shutdown will complete `act` (H2). */
+            /* Already executing or finished shutdown on dispatcher thread: outer shutdown completes `act` (H2). */
             lk2.unlock();
             return S_OK;
         }
@@ -2047,7 +2068,8 @@ public:
     HRESULT WINAPI ShutdownQueueAsync(IAsyncAction_CM **operation) override
     {
         if (!operation || !tt_mem_writable(operation, sizeof(*operation))) return E_POINTER;
-        *operation = nullptr;
+        IAsyncAction_CM *nul = nullptr;
+        if (!tt_poke_copy(operation, &nul, sizeof(nul))) return E_POINTER;
         if (!queue_) return E_FAIL;
         return queue_->request_shutdown(operation);
     }

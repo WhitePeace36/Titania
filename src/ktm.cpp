@@ -8,8 +8,10 @@
 #include "ktm_internal.h"
 #include "util/named_object.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
 #include "util/sa_copy.h"
 #include "util/sd_probe.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
@@ -603,6 +605,7 @@ static WINAPI BOOL tt_PrivIsLogWritableTransactionManager(HANDLE h)
 
 static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD create_opts, HANDLE tm_handle, LPWSTR desc)
 {
+    tt_ktm::rm_drain_retired();
     auto m = tm_get(tm_handle);
     if (!m) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -739,6 +742,7 @@ static WINAPI BOOL tt_SetResourceManagerCompletionPort(HANDLE h, HANDLE iocp, UL
 
 static WINAPI BOOL tt_GetNotificationResourceManager(HANDLE h, void *notif, ULONG notif_len, DWORD timeout_ms, ULONG *ret_len)
 {
+    tt_ktm::rm_drain_retired();
     auto r = rm_get(h);
     if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (ret_len && !tt_mem_writable(ret_len, sizeof(ULONG))) {
@@ -746,7 +750,11 @@ static WINAPI BOOL tt_GetNotificationResourceManager(HANDLE h, void *notif, ULON
         return FALSE;
     }
     if (!notif || notif_len < sizeof(TRANSACTION_NOTIFICATION_)) {
-        if (ret_len) *ret_len = sizeof(TRANSACTION_NOTIFICATION_);
+        ULONG min_sz = sizeof(TRANSACTION_NOTIFICATION_);
+        if (ret_len && !tt_poke_copy(ret_len, &min_sz, sizeof min_sz)) {
+            tt_set_last_error(KTM_ERR_NOACCESS);
+            return FALSE;
+        }
         tt_set_last_error(KTM_ERR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
@@ -754,62 +762,66 @@ static WINAPI BOOL tt_GetNotificationResourceManager(HANDLE h, void *notif, ULON
         tt_set_last_error(KTM_ERR_NOACCESS);
         return FALSE;
     }
-    struct timespec deadline {};
-    bool has_deadline = (timeout_ms != 0 && timeout_ms != 0xFFFFFFFFu);
-    if (has_deadline) {
-        clock_gettime(CLOCK_MONOTONIC, &deadline);
-        deadline.tv_sec += (time_t)(timeout_ms / 1000u);
-        deadline.tv_nsec += (long)((timeout_ms % 1000u) * 1000000u);
-        if (deadline.tv_nsec >= 1000000000L) {
-            deadline.tv_sec++;
-            deadline.tv_nsec -= 1000000000L;
-        }
+    int64_t deadline_ns = -1;
+    if (timeout_ms != 0 && timeout_ms != 0xFFFFFFFFu) {
+        struct timespec now {};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        constexpr int64_t kMaxSec = (INT64_MAX - 999999999LL) / 1000000000LL;
+        int64_t now_ns = (int64_t)now.tv_sec >= kMaxSec ? INT64_MAX
+                       : (int64_t)now.tv_sec * 1000000000LL + (int64_t)now.tv_nsec;
+        uint64_t add_ns = (uint64_t)timeout_ms * 1000000ULL;
+        deadline_ns = (now_ns < 0 || add_ns >= (uint64_t)(INT64_MAX - now_ns)) ? INT64_MAX : now_ns + (int64_t)add_ns;
     }
     tt_ktm::KtmNotification item{};
-    pthread_mutex_lock(&r->nq_mu);
-    while (r->nq.empty() && !r->closed) {
-        if (timeout_ms == 0) {
-            pthread_mutex_unlock(&r->nq_mu);
-            if (ret_len) *ret_len = 0;
-            tt_set_last_error(KTM_ERR_TIMEOUT);
-            return FALSE;
+    ULONG need = 0;
+    {
+        tt_ktm::RmRefGuard rm_guard(r);
+        tt::ScopedLock lk(r->nq_mu);
+        while (r->nq.empty() && !r->closed && !tt_process_only_exiter()) {
+            if (timeout_ms == 0) {
+                lk.unlock();
+                ULONG z = 0;
+                if (ret_len && !tt_poke_copy(ret_len, &z, sizeof z)) {
+                    tt_set_last_error(KTM_ERR_NOACCESS);
+                    return FALSE;
+                }
+                tt_set_last_error(KTM_ERR_TIMEOUT);
+                return FALSE;
+            }
+            if (!tt_cond_wait_look(&r->nq_cv, &r->nq_mu, deadline_ns) && r->nq.empty()) {
+                lk.unlock();
+                ULONG z = 0;
+                if (ret_len && !tt_poke_copy(ret_len, &z, sizeof z)) {
+                    tt_set_last_error(KTM_ERR_NOACCESS);
+                    return FALSE;
+                }
+                tt_set_last_error(KTM_ERR_TIMEOUT);
+                return FALSE;
+            }
         }
-        int rc = has_deadline ? pthread_cond_clockwait(&r->nq_cv, &r->nq_mu, CLOCK_MONOTONIC, &deadline)
-                              : pthread_cond_wait(&r->nq_cv, &r->nq_mu);
-        if (rc == ETIMEDOUT && r->nq.empty()) {
-            pthread_mutex_unlock(&r->nq_mu);
+        if (r->nq.empty()) {
+            lk.unlock();
             ULONG z = 0;
             if (ret_len && !tt_poke_copy(ret_len, &z, sizeof z)) {
                 tt_set_last_error(KTM_ERR_NOACCESS);
                 return FALSE;
             }
-            tt_set_last_error(KTM_ERR_TIMEOUT);
+            tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
         }
-    }
-    if (r->nq.empty()) {
-        pthread_mutex_unlock(&r->nq_mu);
-        ULONG z = 0;
-        if (ret_len && !tt_poke_copy(ret_len, &z, sizeof z)) {
-            tt_set_last_error(KTM_ERR_NOACCESS);
+        need = (ULONG)(sizeof(TRANSACTION_NOTIFICATION_) + r->nq.front().args.size());
+        if (notif_len < need) {
+            lk.unlock();
+            if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) {
+                tt_set_last_error(KTM_ERR_NOACCESS);
+                return FALSE;
+            }
+            tt_set_last_error(KTM_ERR_INSUFFICIENT_BUFFER);
             return FALSE;
         }
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
+        item = std::move(r->nq.front());
+        r->nq.pop_front();
     }
-    ULONG need = (ULONG)(sizeof(TRANSACTION_NOTIFICATION_) + r->nq.front().args.size());
-    if (notif_len < need) {
-        pthread_mutex_unlock(&r->nq_mu);
-        if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) {
-            tt_set_last_error(KTM_ERR_NOACCESS);
-            return FALSE;
-        }
-        tt_set_last_error(KTM_ERR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    item = std::move(r->nq.front());
-    r->nq.pop_front();
-    pthread_mutex_unlock(&r->nq_mu);
 
     TRANSACTION_NOTIFICATION_ hdr{};
     hdr.TransactionKey = item.tx_key;

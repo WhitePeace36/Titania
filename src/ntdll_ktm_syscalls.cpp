@@ -39,6 +39,7 @@
 #include "util/named_object.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
+#include "util/plain_lock.h"
 #include "iocp_post.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
@@ -1026,6 +1027,48 @@ void rm_destroy(void *p)
     }
 }
 
+static pthread_mutex_t g_rm_retire_mu = PTHREAD_MUTEX_INITIALIZER;
+static rm_state *g_rm_retire_head = nullptr;
+static uint32_t g_rm_retire_pending = 0;
+
+void rm_retire_ref(void *p)
+{
+    tt_object *o = (tt_object *)p;
+    if (!o) return;
+    auto *rm = (rm_state *)o->u.custom.data;
+    tt::PlainLock lk(g_rm_retire_mu);
+    if (rm->retired_refs++ == 0) {
+        rm->retire_obj = o;
+        rm->retire_next = g_rm_retire_head;
+        g_rm_retire_head = rm;
+        __atomic_store_n(&g_rm_retire_pending, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+void rm_drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_rm_retire_pending, __ATOMIC_ACQUIRE), 1)) return;
+    for (;;) {
+        tt_object *o = nullptr;
+        uint32_t n = 0;
+        {
+            tt::ScopedLock lk(g_rm_retire_mu);
+            rm_state *rm = g_rm_retire_head;
+            if (!rm) {
+                __atomic_store_n(&g_rm_retire_pending, 0u, __ATOMIC_RELAXED);
+                break;
+            }
+            g_rm_retire_head = rm->retire_next;
+            rm->retire_next = nullptr;
+            o = rm->retire_obj;
+            rm->retire_obj = nullptr;
+            n = rm->retired_refs;
+            rm->retired_refs = 0;
+        }
+        for (uint32_t i = 0; i < n; i++) tt_object_release(o);
+    }
+}
+
 void rm_last_close(void *p)
 {
     auto *r = (rm_state *)p;
@@ -1044,6 +1087,7 @@ void rm_last_close(void *p)
         for (const auto &w : cancelled)
             tt_iocp_post(old_iocp.get(), iocp_key, (void *)w.ctx, (DWORD)ST_HANDLES_CLOSED, 0);
     }
+    rm_drain_retired();
 }
 
 void enlist_destroy(void *p)
@@ -1711,6 +1755,7 @@ static WINAPI NTSTATUS tt_NtCreateResourceManager(HANDLE *rm_handle, DWORD desir
                                                   const OA_ *oa, ULONG create_opts,
                                                   const UNICODE_STRING *description)
 {
+    tt_ktm::rm_drain_retired();
     NTSTATUS st = 0;
     if (!probe_out_handle(rm_handle, &st)) return st;
     tt_ktm::KtmGuid id = tt_ktm::make_guid();
@@ -1879,6 +1924,7 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
                                                            ULONG *ret_len, ULONG asynchronous,
                                                            ULONG_PTR async_ctx)
 {
+    tt_ktm::rm_drain_retired();
     NTSTATUS st = 0;
     if (!probe_opt_retlen(ret_len, &st)) return st;
     int64_t tv = 0;
@@ -1897,11 +1943,9 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
         return ST_BUFFER_TOO_SMALL;
     }
 
-    pthread_mutex_lock(&r->nq_mu);
-    if (asynchronous && !r->iocp_obj) {
-        pthread_mutex_unlock(&r->nq_mu);
-        return ST_INVALID_PARAMETER;
-    }
+    tt_ktm::RmRefGuard rm_guard(r);
+    tt::ScopedLock lk(r->nq_mu);
+    if (asynchronous && !r->iocp_obj) return ST_INVALID_PARAMETER;
 
     auto try_pop_locked = [&](tt_ktm::KtmNotification &kn_out, NTSTATUS &pop_st, ULONG &out_len) -> bool {
         if (r->nq.empty()) return false;
@@ -1938,31 +1982,30 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
     NTSTATUS pop_st = ST_OK;
     ULONG out_len = 0;
     if (try_pop_locked(kn, pop_st, out_len)) {
-        pthread_mutex_unlock(&r->nq_mu);
+        lk.unlock();
         if (pop_st == ST_OK) return write_popped_unlocked(kn, out_len);
         if (ret_len) tt_poke_copy(ret_len, &out_len, sizeof out_len);
         return pop_st;
     }
 
     if (r->closed) {
-        pthread_mutex_unlock(&r->nq_mu);
+        lk.unlock();
         write_opt_retlen(ret_len, 0);
         return ST_HANDLES_CLOSED;
     }
 
     if (asynchronous) {
         if (has_timeout && tv == 0) {
-            pthread_mutex_unlock(&r->nq_mu);
+            lk.unlock();
             write_opt_retlen(ret_len, 0);
             return ST_TIMEOUT;
         }
         r->async_waiters.push_back({ notif_buf, notif_len, ret_len, async_ctx });
-        pthread_mutex_unlock(&r->nq_mu);
         return ST_PENDING;
     }
 
     if (has_timeout && tv == 0) {
-        pthread_mutex_unlock(&r->nq_mu);
+        lk.unlock();
         write_opt_retlen(ret_len, 0);
         return ST_TIMEOUT;
     }
@@ -1970,7 +2013,7 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
     if (has_timeout) {
         uint64_t rem_100ns = (tv < 0) ? (0ull - (uint64_t)tv) : tt_kuser_until_100ns((uint64_t)tv);
         if (rem_100ns == 0) {
-            pthread_mutex_unlock(&r->nq_mu);
+            lk.unlock();
             if (tv > 0) tt_kuser_reach(tv);
             write_opt_retlen(ret_len, 0);
             return ST_TIMEOUT;
@@ -2023,7 +2066,7 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
                         continue;
                     }
                 }
-                pthread_mutex_unlock(&r->nq_mu);
+                lk.unlock();
                 if (tv > 0) tt_kuser_reach(tv);
                 ULONG z = 0;
                 if (ret_len) tt_poke_copy(ret_len, &z, sizeof z);
@@ -2037,7 +2080,7 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
 
     bool got = try_pop_locked(kn, pop_st, out_len);
     bool was_closed = r->closed || tt_process_only_exiter();
-    pthread_mutex_unlock(&r->nq_mu);
+    lk.unlock();
     if (!got) {
         ULONG z = 0;
         if (ret_len) tt_poke_copy(ret_len, &z, sizeof z);
