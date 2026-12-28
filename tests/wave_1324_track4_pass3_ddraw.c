@@ -63,11 +63,11 @@ static void test_p3_s1_vulkan(void)
 
     ci.enabledExtensionCount = 0xFFFFFFFFu;
     r = pCreate(&ci, NULL, &inst);
-    CHECK(r == -1 /* VK_ERROR_OUT_OF_HOST_MEMORY */, "vkCreateInstance(0xFFFFFFFF exts) = %d", r);
+    CHECK(r == -3 /* VK_ERROR_INITIALIZATION_FAILED */, "vkCreateInstance(0xFFFFFFFF exts, NULL array) = %d", r);
 
     ci.enabledExtensionCount = (1u << 20) + 1u;
     r = pCreate(&ci, NULL, &inst);
-    CHECK(r == -1 /* VK_ERROR_OUT_OF_HOST_MEMORY */, "vkCreateInstance(cap+1 exts) = %d", r);
+    CHECK(r == -3 /* VK_ERROR_INITIALIZATION_FAILED */, "vkCreateInstance((1<<20)+1 exts, NULL array) = %d", r);
 
     FreeLibrary(vk);
 }

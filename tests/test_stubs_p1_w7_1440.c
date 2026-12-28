@@ -571,6 +571,7 @@ static void test_dbgeng_p1(void)
         typedef HRESULT (WINAPI *gcst_t)(void *, void *, ULONG, DEBUG_STACK_FRAME_ *, ULONG, void *, ULONG, ULONG, ULONG *);
         typedef HRESULT (WINAPI *eval_t)(void *, const char *, ULONG, DEBUG_VALUE_ *, ULONG *);
         typedef HRESULT (WINAPI *dis_t)(void *, ULONG64, ULONG, char *, ULONG, ULONG *, ULONG64 *);
+        typedef HRESULT (WINAPI *wfe_t)(void *, ULONG, ULONG);
 
         DEBUG_STACK_FRAME_ frames[16];
         memset(frames, 0, sizeof frames);
@@ -617,6 +618,11 @@ static void test_dbgeng_p1(void)
         char dbuf[128] = { 0 };
         ULONG dsz = 0;
         ULONG64 end_off = 0;
+        /* Win11 26100 (#79): Disassemble requires WaitForEvent after AttachProcess(NONINVASIVE) */
+        hr = ((dis_t)ctlv[26])(ctl, (ULONG64)(uintptr_t)code, 0, dbuf, sizeof dbuf, &dsz, &end_off);
+        CHECK(hr == (HRESULT)0x8000FFFFu, "Disassemble before WaitForEvent -> E_UNEXPECTED, got hr=0x%08lx", (unsigned long)hr);
+        hr = ((wfe_t)ctlv[93])(ctl, 0, 0);
+        CHECK(hr == S_OK, "WaitForEvent hr=0x%08lx", (unsigned long)hr);
         hr = ((dis_t)ctlv[26])(ctl, (ULONG64)(uintptr_t)code, 0, dbuf, sizeof dbuf, &dsz, &end_off);
         CHECK(hr == S_OK && end_off == (ULONG64)(uintptr_t)(code + 1) && strstr(dbuf, "nop") != NULL,
               "Disassemble(nop) hr=0x%08lx end=+%lld txt='%s'",

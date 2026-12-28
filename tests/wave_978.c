@@ -209,12 +209,17 @@ static void test_controls(void)
     if (hcc) {
         fn_InitCC pInit = (fn_InitCC)(void *)GetProcAddress(hcc, "InitCommonControlsEx");
         DWORD icc_all[2] = { 8, 0x0000FFFFu };
-        DWORD icc_v5[2]  = { 8, 0x00007FFFu };
+        DWORD icc_std[2] = { 8, 0x00007FFFu };
+        DWORD icc_v5[2]  = { 8, 0x00003FFFu };
         SetLastError(0x55AA1234u);
         BOOL r1 = pInit(icc_all);
         DWORD g1 = GetLastError();
         CHECK(!r1 && g1 == 0x55AA1234u, "InitCommonControlsEx(0xFFFF) without v6 -> FALSE, GLE preserved (r=%d g=0x%lx)", r1, (unsigned long)g1);
-        CHECK(pInit(icc_v5) == TRUE, "InitCommonControlsEx(0x7FFF) -> TRUE");
+        SetLastError(0x55AA1235u);
+        BOOL r2 = pInit(icc_std);
+        DWORD g2 = GetLastError();
+        CHECK(!r2 && g2 == 0x55AA1235u, "InitCommonControlsEx(0x7FFF) without v6 -> FALSE (ICC_STANDARD_CLASSES v6-only), GLE preserved (r=%d g=0x%lx)", r2, (unsigned long)g2);
+        CHECK(pInit(icc_v5) == TRUE, "InitCommonControlsEx(0x3FFF) -> TRUE");
     }
 
     /* Edit EM_LINELENGTH OOB */

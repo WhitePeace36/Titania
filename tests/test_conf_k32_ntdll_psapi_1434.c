@@ -871,9 +871,21 @@ static void test_process_handles_and_pcon(const char *self)
     /* Source must still be alive because it was protected from close */
     DWORD hflags = 0;
     CHECK(GetHandleInformation(ev, &hflags) && (hflags & HANDLE_FLAG_PROTECT_FROM_CLOSE), "protected source was wrongly closed");
-    /* Close-only (NULL target) must still fail */
-    CHECK(!DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE),
-          "DuplicateHandle close-only on protected handle should fail");
+    /* Win11 26100 (S123-NFP-39 / S145-RP-04): close-only (NULL target) returns TRUE/GLE=0, keeps ev open & protected, 0 leaks */
+    {
+        DWORD hc0 = 0, hc1 = 0;
+        GetProcessHandleCount(GetCurrentProcess(), &hc0);
+        SetLastError(0);
+        BOOL ok = DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+        DWORD gle = GetLastError();
+        GetProcessHandleCount(GetCurrentProcess(), &hc1);
+        CHECK(ok && gle == 0 && hc1 == hc0,
+              "DuplicateHandle close-only on protected handle -> TRUE/0/no leak (ok=%d gle=%lu hc=%lu->%lu)",
+              (int)ok, (unsigned long)gle, (unsigned long)hc0, (unsigned long)hc1);
+        hflags = 0;
+        CHECK(GetHandleInformation(ev, &hflags) && (hflags & HANDLE_FLAG_PROTECT_FROM_CLOSE),
+              "protected source stays open & protected after close-only DuplicateHandle");
+    }
     SetHandleInformation(ev, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
     CloseHandle(ev);
     if (dup) CloseHandle(dup);

@@ -618,7 +618,7 @@ static void test_oleaut32_typelib(void)
     BYTE *pair = (BYTE *)alloc_guard_pair();
     if (tl && tl2 && ti2 && ro && pair) {
         g_veh_tid = GetCurrentThreadId();
-        for (int which = 0; which < 7; which++) {
+        for (int which = 0; which < 5; which++) {
             int faulted = 0;
             g_veh_code = 0;
             if (setjmp(g_veh_jmp) == 0) {
@@ -627,15 +627,22 @@ static void test_oleaut32_typelib(void)
                 else if (which == 1) ITypeInfo2_GetTypeFlags(ti2, (ULONG *)ro);
                 else if (which == 2) ITypeLib_GetTypeInfoType(tl, 0, (TYPEKIND *)ro);
                 else if (which == 3) { ITypeInfo *o = NULL; ITypeLib_GetTypeInfoOfGuid(tl, (const GUID *)(pair + 4096), &o); }
-                else if (which == 4) ITypeLib_GetLibAttr(tl, (TLIBATTR **)ro);
-                else if (which == 5) { VARIANT v; VariantInit(&v); ITypeLib2_GetCustData(tl2, (const GUID *)(pair + 4096), &v); }
-                else ITypeLib2_GetCustData(tl2, &ti_guid, (VARIANT *)ro);
+                else ITypeLib_GetLibAttr(tl, (TLIBATTR **)ro);
                 g_veh_armed = 0;
             } else {
                 faulted = 1;
             }
             CHECK(faulted == 1 && g_veh_code == STATUS_ACCESS_VIOLATION,
                   "CreateTypeLibView/InfoView #%d should fault cleanly outside lock (faulted=%d)", which, faulted);
+        }
+        /* GetCustData explicitly probes GUID* / VARIANT* before locking (P1 Stubs Wave 12) */
+        {
+            VARIANT v;
+            VariantInit(&v);
+            CHECK(ITypeLib2_GetCustData(tl2, (const GUID *)(pair + 4096), &v) == E_INVALIDARG,
+                  "CreateTypeLibView::GetCustData(NOACCESS GUID) should return E_INVALIDARG");
+            CHECK(ITypeLib2_GetCustData(tl2, &ti_guid, (VARIANT *)ro) == E_POINTER,
+                  "CreateTypeLibView::GetCustData(RO VARIANT) should return E_POINTER");
         }
 
         /* Bad/half-mapped szNameBuf in ITypeLib::IsName and ITypeLib::FindName */

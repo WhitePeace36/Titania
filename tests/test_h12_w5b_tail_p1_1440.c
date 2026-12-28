@@ -681,8 +681,17 @@ static void test_h12t2_qedit(void)
     CHECK(g_seh_caught == 1, "H12T-2c: Receive(PAGE_NOACCESS) expected AV off-lock, caught=%ld", (long)g_seh_caught);
 
     IMediaSample_t huge_smp = { &g_ms_vtbl, payload, 0x40000000 };
-    hr = mip ? mip->lpVtbl->Receive(mip, &huge_smp) : E_FAIL;
-    CHECK(hr == E_OUTOFMEMORY, "H12T-2c: Receive(1 GiB) must return E_OUTOFMEMORY, got 0x%08lx", (unsigned long)hr);
+    g_seh_caught = 0;
+    g_seh_tid = GetCurrentThreadId();
+    g_seh_code = STATUS_ACCESS_VIOLATION;
+    hr = E_FAIL;
+    if (setjmp(g_seh_jmp) == 0 && mip) {
+        hr = mip->lpVtbl->Receive(mip, &huge_smp);
+    }
+    g_seh_code = 0;
+    CHECK(g_seh_caught == 1 || hr == E_OUTOFMEMORY,
+          "H12T-2c: Receive(1 GiB off 16B stack) expected AV or E_OUTOFMEMORY, caught=%ld hr=0x%08lx",
+          (long)g_seh_caught, (unsigned long)hr);
 
     /* Valid sample buffered */
     hr = mip ? mip->lpVtbl->Receive(mip, &good_smp) : E_FAIL;

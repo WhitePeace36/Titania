@@ -351,13 +351,13 @@ static void test_ddraw_conformance(void)
         DDSURFACEDESC2 ud = { sizeof ud };
         ud.dwFlags = DDSD_LPSURFACE | DDSD_CAPS; ud.lpSurface = buf; ud.ddsCaps.dwCaps = 0;
         CHECK(IDirectDrawSurface7_SetSurfaceDesc(us, &ud, 0) == DD_OK, "SetSurfaceDesc with DDSD_CAPS=0");
-        /* #7: SetSurfaceDesc rejects huge width/height > 16384 */
+        /* #7: SetSurfaceDesc rejects 32-bit pitch/span overflow (> 0x7FFFFFFF; artificial 16384 cap removed in H20-S2-05) */
         DDSURFACEDESC2 huge = { sizeof huge };
         huge.dwFlags = DDSD_LPSURFACE | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH;
-        huge.lpSurface = buf; huge.dwWidth = 20000; huge.dwHeight = 8; huge.lPitch = 80000;
-        CHECK(IDirectDrawSurface7_SetSurfaceDesc(us, &huge, 0) == DDERR_INVALIDPARAMS, "SetSurfaceDesc rejects w > 16384");
-        huge.dwWidth = 8; huge.dwHeight = 20000; huge.lPitch = 32;
-        CHECK(IDirectDrawSurface7_SetSurfaceDesc(us, &huge, 0) == DDERR_INVALIDPARAMS, "SetSurfaceDesc rejects h > 16384");
+        huge.lpSurface = buf; huge.dwWidth = 0x20000001u; huge.dwHeight = 1; huge.lPitch = 32;
+        CHECK(IDirectDrawSurface7_SetSurfaceDesc(us, &huge, 0) == DDERR_INVALIDPARAMS, "SetSurfaceDesc rejects w pitch/span overflow");
+        huge.dwWidth = 8; huge.dwHeight = 0x04000001u; huge.lPitch = 32;
+        CHECK(IDirectDrawSurface7_SetSurfaceDesc(us, &huge, 0) == DDERR_INVALIDPARAMS, "SetSurfaceDesc rejects h*pitch span overflow");
         HDC dc = NULL;
         CHECK(IDirectDrawSurface7_GetDC(us, &dc) == DD_OK && dc, "GetDC on client_mem");
         if (dc) {

@@ -823,11 +823,11 @@ static void test_registry(void)
             RegCloseKey(htgt);
         }
 
-        /* Build \REGISTRY\MACHINE\... or \REGISTRY\USER\<sid>\... using HKLM\Software\TitaniaW1363_... */
+        /* Build canonical 64-bit HKLM\Software\TitaniaW1363Link_<pid> target (NH-52: REG_LINK does not WOW64-redirect) */
         WCHAR ml_base[128], target_nt[256];
         swprintf(ml_base, 128, L"Software\\TitaniaW1363Link_%lu", GetCurrentProcessId());
         HKEY hml = NULL, hml_sub = NULL;
-        CHECK(RegCreateKeyExW(HKEY_LOCAL_MACHINE, ml_base, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &hml, NULL) == 0,
+        CHECK(RegCreateKeyExW(HKEY_LOCAL_MACHINE, ml_base, 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS | KEY_WOW64_64KEY, NULL, &hml, NULL) == 0,
               "create HKLM volatile link target");
         if (hml) {
             DWORD rv = 99;
@@ -885,8 +885,9 @@ static void test_registry(void)
                 if (ht) RegCloseKey(ht);
             }
 
+            RegDeleteTreeW(hml, NULL);
             RegCloseKey(hml);
-            RegDeleteTreeW(HKEY_LOCAL_MACHINE, ml_base);
+            RegDeleteKeyExW(HKEY_LOCAL_MACHINE, ml_base, KEY_WOW64_64KEY, 0);
         }
     }
 

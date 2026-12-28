@@ -180,7 +180,7 @@ static void test_sapi(void)
         mmout->vt->Release(mmout);
     }
 
-    /* Finding 5: SpStreamObj::Write() > 64 MiB returns E_OUTOFMEMORY before copying */
+    /* Finding 5: SpStreamObj::Write() > 64 MiB succeeds (no artificial 64 MiB cap) */
     {
         ISpStream_t *sp2 = NULL;
         if (CoCreateInstance(&kCLSID_SpStream, NULL, CLSCTX_INPROC_SERVER, &kIID_ISpStream, (void **)&sp2) == S_OK && sp2) {
@@ -192,7 +192,8 @@ static void test_sapi(void)
                 void *big_buf = VirtualAlloc(NULL, big_sz, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
                 if (big_buf) {
                     ULONG wr = 0;
-                    CHECK(sp2->vt->Write(sp2, big_buf, big_sz, &wr) == E_OUTOFMEMORY, "SpStream Write > 64 MiB -> E_OUTOFMEMORY");
+                    HRESULT whr = sp2->vt->Write(sp2, big_buf, big_sz, &wr);
+                    CHECK(whr == S_OK && wr == big_sz, "SpStream Write > 64 MiB -> S_OK (hr=0x%lx wr=%lu)", (unsigned long)whr, (unsigned long)wr);
                     VirtualFree(big_buf, 0, MEM_RELEASE);
                 }
                 sp2->vt->Close(sp2);

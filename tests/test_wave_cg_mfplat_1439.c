@@ -150,6 +150,25 @@ static ULONG WINAPI res_release(void *iface)
     }
     return (ULONG)n;
 }
+static HRESULT WINAPI res_get_device(void *iface, REFIID riid, void **out)
+{
+    (void)iface; (void)riid;
+    if (out) *out = NULL;
+    return E_NOTIMPL;
+}
+static MyResDesc *WINAPI res_get_desc(void *iface, MyResDesc *out)
+{
+    MockResource *r = (MockResource *)iface;
+    if (out) *out = r->desc;
+    return out;
+}
+static HRESULT WINAPI res_get_heap_properties(void *iface, MyHeapProps *hp, UINT *flags)
+{
+    MockResource *r = (MockResource *)iface;
+    if (hp) *hp = r->hp;
+    if (flags) *flags = r->heap_flags;
+    return S_OK;
+}
 static HRESULT WINAPI res_poison(void *iface)
 {
     (void)iface;
@@ -160,8 +179,8 @@ static HRESULT WINAPI res_poison(void *iface)
 static void *g_res_vtbl[16] = {
     (void *)res_qi, (void *)res_addref, (void *)res_release,
     (void *)res_poison, (void *)res_poison, (void *)res_poison, (void *)res_poison,
-    (void *)res_poison, (void *)res_poison, (void *)res_poison, (void *)res_poison,
-    (void *)res_poison, (void *)res_poison, (void *)res_poison, (void *)res_poison,
+    (void *)res_get_device, (void *)res_poison, (void *)res_poison, (void *)res_get_desc,
+    (void *)res_poison, (void *)res_poison, (void *)res_poison, (void *)res_get_heap_properties,
     (void *)res_poison,
 };
 
@@ -486,14 +505,14 @@ int main(void)
     hr = IMF2DBuffer2_GetContiguousLength(buf2d, &contig_len);
     CHECK(hr == S_OK && contig_len == 64u * 64u * 4u, "GetContiguousLength hr=0x%lx len=%lu", (unsigned long)hr, (unsigned long)contig_len);
 
-    /* Lock / Lock2D must fail cleanly (E_NOTIMPL) without calling D3D11 vtable slots on ID3D12Resource */
+    /* Lock / Lock2D must invoke only ID3D12Resource slots (GetDesc/GetHeapProperties/GetDevice) without hitting D3D11/unused poison slots */
     BYTE *ptr = NULL;
     LONG pitch = 0;
     hr = IMFMediaBuffer_Lock(buf, &ptr, NULL, NULL);
     CHECK(hr == E_NOTIMPL, "Lock(D3D12) expected E_NOTIMPL got 0x%lx", (unsigned long)hr);
     hr = IMF2DBuffer2_Lock2D(buf2d, &ptr, &pitch);
     CHECK(hr == E_NOTIMPL, "Lock2D(D3D12) expected E_NOTIMPL got 0x%lx", (unsigned long)hr);
-    CHECK(g_poison_hits == 0, "D3D11 vtable poison hit %ld times!", (long)g_poison_hits);
+    CHECK(g_poison_hits == 0, "D3D11/unused vtable poison hit %ld times!", (long)g_poison_hits);
 
     IMFDXGIBuffer_Release(dxgi_buf);
     IMF2DBuffer2_Release(buf2d);

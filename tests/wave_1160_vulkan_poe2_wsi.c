@@ -390,7 +390,7 @@ int main(int argc, char **argv)
         CHECK(p2.properties.deviceName[0] != '\0', "P2-2 1030-node pNext chain failed");
 
 #if defined(__i386__)
-        /* Cyclic unknown-sType pNext chain */
+        /* Cyclic unknown-sType pNext chain (rejected cleanly by vk32_chain_in cycle guard without hanging) */
         VkBaseOutStructure cyc[2];
         cyc[0].sType = (VkStructureType)0x7FFF0002;
         cyc[0].pNext = &cyc[1];
@@ -400,9 +400,9 @@ int main(int argc, char **argv)
         p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         p2.pNext = &cyc[0];
         GetPDProps2(pd, &p2);
-        CHECK(p2.properties.deviceName[0] != '\0', "P2-2 cyclic unknown pNext chain failed");
+        CHECK(p2.properties.deviceName[0] == '\0', "P2-2 cyclic unknown pNext chain should be rejected cleanly");
 
-        /* Cyclic known-sType pNext chain (exercises BOTH vk32_chain_in and vk32_conv_out) */
+        /* Cyclic known-sType pNext chain (rejected cleanly by vk32_chain_in cycle guard without hanging) */
         VkPhysicalDeviceMaintenance3Properties m3;
         memset(&m3, 0, sizeof m3);
         m3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
@@ -411,7 +411,13 @@ int main(int argc, char **argv)
         p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         p2.pNext = &m3;
         GetPDProps2(pd, &p2);
-        CHECK(p2.properties.deviceName[0] != '\0', "P2-2 cyclic known pNext chain failed");
+        CHECK(p2.properties.deviceName[0] == '\0', "P2-2 cyclic known pNext chain should be rejected cleanly");
+
+        /* Follow-up acyclic query stays healthy after cycle rejection */
+        memset(&p2, 0, sizeof p2);
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        GetPDProps2(pd, &p2);
+        CHECK(p2.properties.deviceName[0] != '\0', "P2-2 acyclic query after cycle rejection failed");
 #endif
     }
 

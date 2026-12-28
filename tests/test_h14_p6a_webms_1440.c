@@ -473,7 +473,7 @@ static void test_h14p6a_8_script_invokeex(void)
                 CHECK(ext_obj.refs == 1, "external disp branch leaked VarHolder/ext on SEH unwind (refs=%ld, expected 1)", (long)ext_obj.refs);
                 SysFreeString(bext);
 
-                /* 8b. cArgs > 4096 must be rejected cleanly */
+                /* 8b. cArgs > 4096 succeeds on valid buffer (no artificial 4096 cap), while NULL rgvarg fails cleanly */
                 const UINT big_n = 5000;
                 VARIANT *big_args = (VARIANT *)VirtualAlloc(NULL, big_n * sizeof(VARIANT), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
                 CHECK(big_args != NULL, "VirtualAlloc big_args");
@@ -482,7 +482,11 @@ static void test_h14p6a_8_script_invokeex(void)
                     VARIANT res;
                     VariantInit(&res);
                     hr = IDispatchEx_InvokeEx(odex, gid, 0, DISPATCH_METHOD, &big_dp, &res, NULL, NULL);
-                    CHECK(FAILED(hr), "InvokeEx(cArgs=5000) expected failure, got %#lx", (unsigned long)hr);
+                    CHECK(hr == S_OK, "InvokeEx(cArgs=5000) expected S_OK, got %#lx", (unsigned long)hr);
+                    VariantClear(&res);
+                    DISPPARAMS null_dp = { NULL, NULL, big_n, 0 };
+                    hr = IDispatchEx_InvokeEx(odex, gid, 0, DISPATCH_METHOD, &null_dp, &res, NULL, NULL);
+                    CHECK(FAILED(hr), "InvokeEx(rgvarg=NULL, cArgs=5000) expected failure, got %#lx", (unsigned long)hr);
                     VariantClear(&res);
                     VirtualFree(big_args, 0, MEM_RELEASE);
                 }

@@ -425,13 +425,17 @@ static void test_group1_access_and_open(void)
         HANDLE bd = CreateBoundaryDescriptorW(L"w1348_bd", 0);
         BYTE sid_buf[64]; DWORD sid_sz = sizeof(sid_buf);
         if (bd && CreateWellKnownSid(WinWorldSid, NULL, sid_buf, &sid_sz) && AddSIDToBoundaryDescriptor(&bd, sid_buf)) {
-            US_ us; OA_ oa; HANDLE ns = NULL, ns2 = NULL;
+            US_ us, us2; OA_ oa, oa2; HANDLE ns = NULL, ns2 = NULL;
             init_us(&us, L"w1348_ns");
             init_oa(&oa, &us, 0, NULL);
+            init_us(&us2, L"w1348_ns2");
+            init_oa(&oa2, &us2, 0, NULL);
             if (pNtCreatePrivateNamespace(&ns, GENERIC_ALL, &oa, bd) == 0 && ns) {
-                CHECK(pNtOpenPrivateNamespace(&ns2, 0, &oa, bd) == (NTSTATUS_)0xC0000022, "NtOpenPrivateNamespace(0) denied");
-                CHECK(pNtOpenPrivateNamespace(&ns2, ACCESS_SYSTEM_SECURITY, &oa, bd) == (NTSTATUS_)0xC0000061, "NtOpenPrivateNamespace(ASS) priv");
-                CHECK(pNtOpenPrivateNamespace(&ns2, GENERIC_READ, &oa, bd) == 0 && ns2, "NtOpenPrivateNamespace(GENERIC_READ)");
+                /* Win11 26100: duplicate active alias in same process returns STATUS_OBJECT_NAME_COLLISION */
+                CHECK(pNtOpenPrivateNamespace(&ns2, GENERIC_READ, &oa, bd) == (NTSTATUS_)0xC0000035, "NtOpenPrivateNamespace(same alias) collision");
+                CHECK(pNtOpenPrivateNamespace(&ns2, 0, &oa2, bd) == (NTSTATUS_)0xC0000022, "NtOpenPrivateNamespace(0) denied");
+                CHECK(pNtOpenPrivateNamespace(&ns2, ACCESS_SYSTEM_SECURITY, &oa2, bd) == (NTSTATUS_)0xC0000061, "NtOpenPrivateNamespace(ASS) priv");
+                CHECK(pNtOpenPrivateNamespace(&ns2, GENERIC_READ, &oa2, bd) == 0 && ns2, "NtOpenPrivateNamespace(GENERIC_READ)");
                 if (ns2) CloseHandle(ns2);
                 pNtDeletePrivateNamespace(ns);
                 CloseHandle(ns);
