@@ -2764,7 +2764,12 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
         etw_trace_logfile lf;
         std::vector<BufferedEvent> events;
     };
-    struct ProcessTraceUndo { std::vector<TraceConsumer *> cs; int active_etl_fd = -1; };
+    struct ProcessTraceUndo { std::vector<TraceConsumer *> cs; int active_etl_fd = -1; ProcessTraceUndo *next_retired = nullptr; };
+    static ProcessTraceUndo *retired_ptus = nullptr;
+    if (__builtin_expect(__atomic_load_n(&retired_ptus, __ATOMIC_RELAXED) != nullptr, 0)) {
+        ProcessTraceUndo *list = __atomic_exchange_n(&retired_ptus, (ProcessTraceUndo *)nullptr, __ATOMIC_ACQ_REL);
+        while (list) { ProcessTraceUndo *n = list->next_retired; delete list; list = n; }
+    }
     auto *ptu = new (std::nothrow) ProcessTraceUndo();
     if (!ptu) return ERROR_NOT_ENOUGH_MEMORY;
     ptu->cs.reserve(count);
@@ -2780,20 +2785,18 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
             for (TraceConsumer *c : u->cs) {
                 c->in_process--;
                 if (c->closing && c->in_process == 0) {
-                    if (tt_unwind_ending) {
-                        c->active = false;
-                        __atomic_store_n(&c->closing, 0u, __ATOMIC_RELEASE);
-                        c->handle = 0;
-                        c->session_handle = 0;
-                        if (c->etl_fd >= 0) { close(c->etl_fd); c->etl_fd = -1; }
-                        c->needs_clear = true;
-                    } else {
-                        clear_consumer_slot_locked(*c);
-                    }
+                    c->active = false;
+                    __atomic_store_n(&c->closing, 0u, __ATOMIC_RELEASE);
+                    c->handle = 0;
+                    c->session_handle = 0;
+                    if (c->etl_fd >= 0) { close(c->etl_fd); c->etl_fd = -1; }
+                    c->needs_clear = true;
                 }
             }
         }
-        if (!tt_unwind_ending) delete u;
+        ProcessTraceUndo *h = __atomic_load_n(&retired_ptus, __ATOMIC_RELAXED);
+        do { u->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_ptus, &h, u, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     }, true);
     std::vector<ConsumerBatch> batches;
     batches.reserve(count);

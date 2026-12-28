@@ -245,8 +245,7 @@ template <class R> void async_worker(void *p)
         x->in_flight_ = false;
         x->worker_ = false;
         x->flushes_ = 0;
-        if (tt_unwind_ending) x->requests_abandoned_ = true;
-        else x->requests_.clear();
+        x->requests_abandoned_ = true;
     }, /*at_end=*/true);
     for (;;) {
         ReadRequest q;

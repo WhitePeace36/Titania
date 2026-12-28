@@ -83,17 +83,11 @@ void teardown_host_unwind(void *p)
 {
     Driver *d = (Driver *)p;
     if (!d) return;
-    {
-        tt::PlainLock l(lock);
-        auto it = std::find(drivers.begin(), drivers.end(), d);
-        if (it != drivers.end()) drivers.erase(it);
-        if (tt_unwind_ending) {
-            d->next_retired = retired_drivers;
-            __atomic_store_n(&retired_drivers, d, __ATOMIC_RELEASE);
-            return;
-        }
-    }
-    delete d;
+    tt::PlainLock l(lock);
+    auto it = std::find(drivers.begin(), drivers.end(), d);
+    if (it != drivers.end()) drivers.erase(it);
+    d->next_retired = retired_drivers;
+    __atomic_store_n(&retired_drivers, d, __ATOMIC_RELEASE);
 }
 
 /* the DLL a driver name stands for in a section: registry first, then system.ini (32-bit processes read

@@ -3049,8 +3049,10 @@ std::vector<browse_op *> sd_active_browses;
 std::vector<resolve_op *> sd_active_resolves;
 std::vector<mdns_query_op *> sd_active_queries;
 std::vector<cached_rr> sd_remote_cache;
+struct SdPinSet;
 browse_op *sd_retired_browses = nullptr;
 mdns_query_op *sd_retired_queries = nullptr;
+SdPinSet *sd_retired_pin_sets = nullptr;
 uint32_t sd_has_retired = 0;
 
 void sd_retire_browse_locked(browse_op *op)
@@ -3065,17 +3067,21 @@ void sd_retire_query_locked(mdns_query_op *op)
     sd_retired_queries = op;
     __atomic_store_n(&sd_has_retired, 1u, __ATOMIC_RELEASE);
 }
+static void sd_delete_pin_sets(SdPinSet *pl);
 void sd_drain_retired()
 {
     if (__builtin_expect(!__atomic_load_n(&sd_has_retired, __ATOMIC_ACQUIRE), 1)) return;
     browse_op *bl = nullptr;
     mdns_query_op *ql = nullptr;
+    SdPinSet *pl = nullptr;
     {
         tt::ScopedLock l(sd_lock);
         bl = sd_retired_browses; sd_retired_browses = nullptr;
         ql = sd_retired_queries; sd_retired_queries = nullptr;
+        pl = sd_retired_pin_sets; sd_retired_pin_sets = nullptr;
         __atomic_store_n(&sd_has_retired, 0u, __ATOMIC_RELEASE);
     }
+    if (pl) sd_delete_pin_sets(pl);
     while (bl) {
         browse_op *nx = bl->next_retired;
         while (!bl->queue.empty()) {
@@ -3444,16 +3450,11 @@ void unwind_browse_end(void *p)
 {
     browse_op *op = (browse_op *)p;
     if (!op) return;
-    bool del = false;
     tt_mutex_lock_plain(&sd_lock);
     op->dispatching = false;
     pthread_cond_broadcast(&sd_cond);
-    if (--op->refs == 0) {
-        if (tt_unwind_ending) sd_retire_browse_locked(op);
-        else del = true;
-    }
+    if (--op->refs == 0) sd_retire_browse_locked(op);
     tt_mutex_unlock_plain(&sd_lock);
-    if (del) delete op;
 }
 
 void unwind_browse_seh_drain(void *p)
@@ -3475,14 +3476,9 @@ void unwind_browse_unref_only(void *p)
 {
     browse_op *op = (browse_op *)p;
     if (!op) return;
-    bool del = false;
     tt_mutex_lock_plain(&sd_lock);
-    if (--op->refs == 0) {
-        if (tt_unwind_ending) sd_retire_browse_locked(op);
-        else del = true;
-    }
+    if (--op->refs == 0) sd_retire_browse_locked(op);
     tt_mutex_unlock_plain(&sd_lock);
-    if (del) delete op;
 }
 
 WINAPI DWORD browse_worker_thread(void *p)
@@ -3578,17 +3574,12 @@ void unwind_query_end(void *p)
 {
     mdns_query_op *op = (mdns_query_op *)p;
     if (!op) return;
-    bool del = false;
     tt_mutex_lock_plain(&sd_lock);
     op->dispatching = false;
     op->dispatch_tid = 0;
     pthread_cond_broadcast(&sd_cond);
-    if (--op->refs == 0) {
-        if (tt_unwind_ending) sd_retire_query_locked(op);
-        else del = true;
-    }
+    if (--op->refs == 0) sd_retire_query_locked(op);
     tt_mutex_unlock_plain(&sd_lock);
-    if (del) delete op;
 }
 
 void unwind_query_seh_drain(void *p)
@@ -3610,14 +3601,9 @@ void unwind_query_unref_only(void *p)
 {
     mdns_query_op *op = (mdns_query_op *)p;
     if (!op) return;
-    bool del = false;
     tt_mutex_lock_plain(&sd_lock);
-    if (--op->refs == 0) {
-        if (tt_unwind_ending) sd_retire_query_locked(op);
-        else del = true;
-    }
+    if (--op->refs == 0) sd_retire_query_locked(op);
     tt_mutex_unlock_plain(&sd_lock);
-    if (del) delete op;
 }
 
 WINAPI DWORD mdns_query_worker_thread(void *p)
@@ -3720,33 +3706,29 @@ struct resolve_delivery {
 struct SdPinSet {
     std::vector<browse_op *> b;
     std::vector<mdns_query_op *> q;
+    SdPinSet *next_retired = nullptr;
 };
+static void sd_delete_pin_sets(SdPinSet *pl)
+{
+    while (pl) { SdPinSet *nx = pl->next_retired; delete pl; pl = nx; }
+}
 void unwind_sd_pin_set(void *p)
 {
     auto *ps = (SdPinSet *)p;
     if (!ps) return;
-    const bool ending = tt_unwind_ending;
     tt_mutex_lock_plain(&sd_lock);
     for (browse_op *&op : ps->b) {
-        if (--op->refs == 0) {
-            if (ending) { sd_retire_browse_locked(op); op = nullptr; }
-        } else {
-            op = nullptr;
-        }
+        if (--op->refs == 0) sd_retire_browse_locked(op);
+        op = nullptr;
     }
     for (mdns_query_op *&op : ps->q) {
-        if (--op->refs == 0) {
-            if (ending) { sd_retire_query_locked(op); op = nullptr; }
-        } else {
-            op = nullptr;
-        }
+        if (--op->refs == 0) sd_retire_query_locked(op);
+        op = nullptr;
     }
+    ps->next_retired = sd_retired_pin_sets;
+    sd_retired_pin_sets = ps;
+    __atomic_store_n(&sd_has_retired, 1u, __ATOMIC_RELEASE);
     tt_mutex_unlock_plain(&sd_lock);
-    if (!ending) {
-        for (browse_op *op : ps->b) delete op;
-        for (mdns_query_op *op : ps->q) delete op;
-        delete ps;
-    }
 }
 
 struct SdBuiltSet {

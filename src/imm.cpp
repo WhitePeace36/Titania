@@ -282,8 +282,10 @@ static inline void console_ime_erase_locked(HWND h)
 void delete_imc(imc *del);
 void ensure_imc_imccs_locked(imc *p);
 DWORD current_tid();
+struct ImcSnap { std::vector<imc *> v; ImcSnap *next_retired = nullptr; };
 std::atomic<bool> has_deferred_imm{false};
 imc *deferred_del_imcs_head = nullptr;
+ImcSnap *deferred_del_snaps_head = nullptr;
 std::vector<HINSTANCE> deferred_free_libs;
 
 static inline bool locked_imcs_has_locked(imc *p)
@@ -350,14 +352,16 @@ void imc_unref_unwind(void *p)
 
 void drop_imc_snap_unwind(void *p)
 {
-    auto *v = (std::vector<imc *> *)p;
-    if (!v) return;
+    auto *s = (ImcSnap *)p;
+    if (!s) return;
     tt_mutex_lock_plain(&imm_lock);
-    for (imc *c : *v) {
+    for (imc *c : s->v) {
         if (--c->refs == 0) retire_imc_locked(c);
     }
+    s->next_retired = deferred_del_snaps_head;
+    deferred_del_snaps_head = s;
+    has_deferred_imm.store(true, std::memory_order_release);
     tt_mutex_unlock_plain(&imm_lock);
-    if (!tt_unwind_ending) delete v;
 }
 imc *default_imc_for_locked(DWORD tid)
 {
@@ -2434,10 +2438,18 @@ static void drain_deferred_imm()
 {
     if (__builtin_expect(!has_deferred_imm.load(std::memory_order_acquire), 1)) return;
     imc *imc_head = nullptr;
+    ImcSnap *snap_head = nullptr;
     {
         tt::ScopedLock l(imm_lock);
         imc_head = deferred_del_imcs_head;
         deferred_del_imcs_head = nullptr;
+        snap_head = deferred_del_snaps_head;
+        deferred_del_snaps_head = nullptr;
+    }
+    while (snap_head) {
+        ImcSnap *next = snap_head->next_retired;
+        delete snap_head;
+        snap_head = next;
     }
     while (imc_head) {
         imc *next = imc_head->next_retired;
@@ -2471,7 +2483,7 @@ static void drain_deferred_imm()
                 }
             }
             if (!found) {
-                if (!deferred_del_imcs_head && deferred_free_libs.empty())
+                if (!deferred_del_imcs_head && !deferred_del_snaps_head && deferred_free_libs.empty())
                     has_deferred_imm.store(false, std::memory_order_release);
                 break;
             }
@@ -2939,8 +2951,9 @@ static WINAPI BOOL tt_ImmEnumInputContext(DWORD idThread, IMCENUMPROC_ lpfn, LPA
     if (!valid_own_tid(idThread)) return FALSE;
     if (!tt_code_callable((const void *)lpfn)) return FALSE;
     DWORD target_tid = (idThread == 0) ? current_tid() : idThread;
-    auto *snap = new (std::nothrow) std::vector<imc *>();
-    if (!snap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    auto *snap_box = new (std::nothrow) ImcSnap();
+    if (!snap_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    std::vector<imc *> *snap = &snap_box->v;
     tt::UnwindUndo snap_undo(nullptr, drop_imc_snap_unwind, /*at_end=*/true);
     {
         tt::ScopedLock l(imm_lock);
@@ -2958,7 +2971,7 @@ static WINAPI BOOL tt_ImmEnumInputContext(DWORD idThread, IMCENUMPROC_ lpfn, LPA
                 snap->push_back(c);
             }
         }
-        snap_undo.held(snap);
+        snap_undo.held(snap_box);
     }
     BOOL ret = TRUE;
     for (size_t i = 0; i < snap->size(); i++) {
@@ -2974,7 +2987,7 @@ static WINAPI BOOL tt_ImmEnumInputContext(DWORD idThread, IMCENUMPROC_ lpfn, LPA
             if (--c->refs == 0) to_del.push_back(c);
         }
     }
-    delete snap;
+    delete snap_box;
     for (imc *d : to_del) delete_imc(d);
     return ret;
 }
@@ -4019,9 +4032,9 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
 {
     DWORD old_kl = (DWORD)(uintptr_t)old_hkl;
     DWORD new_kl = (DWORD)(uintptr_t)new_hkl;
-    auto *snap_ptr = new (std::nothrow) std::vector<imc *>();
+    auto *snap_ptr = new (std::nothrow) ImcSnap();
     if (!snap_ptr) { tt_user_set_thread_hkl(new_hkl); return; }
-    std::vector<imc *> &snap = *snap_ptr;
+    std::vector<imc *> &snap = snap_ptr->v;
     tt::UnwindUndo snap_undo(nullptr, drop_imc_snap_unwind, /*at_end=*/true);
     {
         tt::ScopedLock l(imm_lock);

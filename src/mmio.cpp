@@ -319,9 +319,18 @@ static LONG dev_write(mmio *m, LONG pos, const char *buf, LONG n, bool locked = 
 /* open files: a handle is looked up, never dereferenced unchecked (an invalid or closed HMMIO is MMSYSERR_INVALHANDLE,
  * bug: it was read through) */
 static mmio *open_files;
+static mmio *retired_mmios;
 static pthread_mutex_t files_lock = PTHREAD_MUTEX_INITIALIZER;
+static void mmio_free(mmio *m);
+static void mmio_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&retired_mmios, __ATOMIC_RELAXED), 1)) return;
+    mmio *list = __atomic_exchange_n(&retired_mmios, (mmio *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { mmio *n = list->next_open; mmio_free(list); list = n; }
+}
 static HANDLE publish(mmio *m)
 {
+    mmio_drain_retired();
     m->info.hmmio = (HANDLE)m;
     pthread_mutex_lock(&files_lock);
     m->next_open = open_files; open_files = m;
@@ -342,6 +351,7 @@ struct MmioUse {
     __attribute__((always_inline)) explicit MmioUse(HANDLE h) : m(use(h)), calls(m && m->proc) { if (calls) new (&use_unwind) tt::UnwindUndo(m, unuse, true, false); }   /* (recorded: after a jump out of the procedure fs:0 is the program's record) */
     static mmio *use(HANDLE h)
     {
+        mmio_drain_retired();
         if (!h) return nullptr;
         tt::ScopedLock l(files_lock);
         for (mmio *x = open_files; x; x = x->next_open)
@@ -352,7 +362,15 @@ struct MmioUse {
     {
         mmio *m = (mmio *)p;
         if (!m) return;
-        if (__builtin_expect(__atomic_fetch_sub(&m->users, 1, __ATOMIC_ACQ_REL) == (mmio::CLOSED | 1), 0) && !tt_unwind_ending) mmio_free(m);
+        if (__builtin_expect(__atomic_fetch_sub(&m->users, 1, __ATOMIC_ACQ_REL) == (mmio::CLOSED | 1), 0)) {
+            if (tt_unwind_ending || tt_nosuspend) {
+                mmio *h = __atomic_load_n(&retired_mmios, __ATOMIC_RELAXED);
+                do { m->next_open = h; }
+                while (!__atomic_compare_exchange_n(&retired_mmios, &h, m, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            } else {
+                mmio_free(m);
+            }
+        }
     }
     __attribute__((always_inline)) ~MmioUse()
     {

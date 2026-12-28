@@ -673,17 +673,11 @@ void drv_midi_release(DrvMidi *m)
 void drv_midi_release_unwind(void *p)
 {
     DrvMidi *m = (DrvMidi *)p;
-    bool del = false;
-    {
-        tt::PlainLock l(g_drv_midi_lock);
-        del = drv_midi_release_locked(m);
-        if (del && tt_unwind_ending) {
-            m->next_retired = g_drv_midi_retired;
-            __atomic_store_n(&g_drv_midi_retired, m, __ATOMIC_RELEASE);
-            del = false;
-        }
+    tt::PlainLock l(g_drv_midi_lock);
+    if (drv_midi_release_locked(m)) {
+        m->next_retired = g_drv_midi_retired;
+        __atomic_store_n(&g_drv_midi_retired, m, __ATOMIC_RELEASE);
     }
-    if (del) delete m;
 }
 void drv_midi_drop_open(DrvMidi *m)
 {
@@ -695,17 +689,11 @@ void drv_midi_drop_open(DrvMidi *m)
 void drv_midi_drop_open_unwind(void *p)
 {
     DrvMidi *m = (DrvMidi *)p;
-    bool del = false;
-    {
-        tt::PlainLock l(g_drv_midi_lock);
-        del = drv_midi_drop_open_locked(m);
-        if (del && tt_unwind_ending) {
-            m->next_retired = g_drv_midi_retired;
-            __atomic_store_n(&g_drv_midi_retired, m, __ATOMIC_RELEASE);
-            del = false;
-        }
+    tt::PlainLock l(g_drv_midi_lock);
+    if (drv_midi_drop_open_locked(m)) {
+        m->next_retired = g_drv_midi_retired;
+        __atomic_store_n(&g_drv_midi_retired, m, __ATOMIC_RELEASE);
     }
-    if (del) delete m;
 }
 void drv_midi_unclose(DrvMidi *m)
 {

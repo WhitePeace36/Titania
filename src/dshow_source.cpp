@@ -688,6 +688,7 @@ public:
         free(audio_tmp_); audio_tmp_ = nullptr; audio_tmp_cap_ = 0;
         for (auto *p : q_) av.av_packet_free(&p);
         q_.clear();
+        if (cur_pkt_) av.av_packet_free(&cur_pkt_);
         st_ = nullptr;   /* the format context goes: a pin the application still holds offers nothing */
     }
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
@@ -750,6 +751,7 @@ public:
     void destroy() override { stop_streaming(); }
     void close()
     {
+        if (demux_pkt_) av.av_packet_free(&demux_pkt_);
         tt_av_close(&fmt_, &io_);
         if (IAsyncReader_ *r = reader_) {
             reader_ = nullptr;
@@ -873,15 +875,9 @@ public:
     {
         Splitter *s = static_cast<Splitter *>(arg);
         if (!s) return;
-        AVPacket *pkt = nullptr;
-        {
-            tt::PlainLock l(s->q_lock_);
-            pkt = s->demux_pkt_;
-            s->demux_pkt_ = nullptr;
-            for (auto *o : s->streams_) o->eof_ = true;
-            pthread_cond_broadcast(&s->q_cond_);
-        }
-        if (pkt && !tt_unwind_ending) av.av_packet_free(&pkt);
+        tt::PlainLock l(s->q_lock_);
+        for (auto *o : s->streams_) o->eof_ = true;
+        pthread_cond_broadcast(&s->q_cond_);
     }
     static void demux(void *p)
     {
@@ -962,7 +958,9 @@ public:
             av.av_seek_frame(fmt_, -1, target / 10, AVSEEK_FLAG_BACKWARD);
             {
                 tt::ScopedLock ql(q_lock_);
+                if (demux_pkt_) av.av_packet_free(&demux_pkt_);
                 for (auto *o : outs_) {
+                    if (o->cur_pkt_) av.av_packet_free(&o->cur_pkt_);
                     for (auto *pkt : o->q_) av.av_packet_free(&pkt);
                     o->q_.clear();
                 }
@@ -1034,12 +1032,6 @@ public:
         bool any = s->demux_ != nullptr;
         for (auto *o : s->outs_) if (o->thread_) any = true;
         if (!any) {
-            if (!tt_unwind_ending) {
-                for (auto *o : s->outs_) {
-                    for (auto *pkt : o->q_) av.av_packet_free(&pkt);
-                    o->q_.clear();
-                }
-            }
             s->streaming_ = false;
             if (s->stop_pending_) {
                 s->state_ = State_Stopped;
@@ -1090,7 +1082,9 @@ public:
         }
         {
             tt::ScopedLock l(lock_);
+            if (demux_pkt_) av.av_packet_free(&demux_pkt_);
             for (auto *o : outs_) {
+                if (o->cur_pkt_) av.av_packet_free(&o->cur_pkt_);
                 for (auto *p : o->q_) av.av_packet_free(&p);
                 o->q_.clear();
             }
@@ -1567,26 +1561,9 @@ void SplitOut::thread_undo(void *arg)
     SplitOut *o = static_cast<SplitOut *>(arg);
     if (!o || !o->s_) return;
     Splitter *s = o->s_;
-    if (tt_unwind_ending) {
-        tt::PlainLock l(s->q_lock_);
-        o->cur_pkt_ = nullptr;
-        o->eof_ = true;
-        pthread_cond_broadcast(&s->q_cond_);
-        return;
-    }
-    std::deque<AVPacket *> drop;
-    AVPacket *pkt = nullptr;
-    {
-        tt::PlainLock l(s->q_lock_);
-        pkt = o->cur_pkt_;
-        o->cur_pkt_ = nullptr;
-        o->eof_ = true;
-        drop.swap(o->q_);
-        pthread_cond_broadcast(&s->q_cond_);
-    }
-    if (pkt) av.av_packet_free(&pkt);
-    for (auto *q : drop) av.av_packet_free(&q);
-    if (o->frame_) av.av_frame_unref(o->frame_);
+    tt::PlainLock l(s->q_lock_);
+    o->eof_ = true;
+    pthread_cond_broadcast(&s->q_cond_);
 }
 void SplitOut::thread(void *p)
 {

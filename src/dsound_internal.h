@@ -524,6 +524,7 @@ struct Device {
     std::vector<FxJob> fx_jobs;      /* reserved by SetFX (one per buffer with application effects), never grown by the mixer */
     uint32_t fx_inflight = 0;        /* atomic/futex, set under the lock: the mixer uses fx_jobs, mix_jobs and their buffers' fx/fxdata unlocked; 2: and SetFX waits for it */
     Buffer *mix_jobs = nullptr;      /* the buffers of the pass (Buffer::mix_next), pinned until drop_jobs: the mixer's */
+    Buffer *fx_drop_head = nullptr;  /* intrusive list of fx_jobs buffers handed from at_end fx_host_unwind to fx_guest_unwind */
     pthread_mutex_t dsp_lock = PTHREAD_MUTEX_INITIALIZER;   /* the state and parameters of the standard effects (FxCore::lock); after lock */
 
     Device() { for (float &m : master) m = 1.0f; lis.cur = lis.pend = default_listener; }
@@ -701,6 +702,7 @@ public:
     float mat[MAX_CH][MAX_CH];      /* [device channel][source channel] */
     uint32_t cur_gen = 0;           /* bumped when the program stops or moves the buffer: a pass under way leaves its cursor alone */
     Buffer *mix_next = nullptr;     /* Device::mix_jobs */
+    Buffer *fx_drop_next = nullptr; /* Device::fx_drop_head */
     LONG pins = 0;                  /* the mixer's own references in ifaces_ (only its thread uses this) */
     /* the pass: mix_begin to mix_end (running); next: where pos will be after it */
     struct { const BYTE *mem; uint64_t start, step, end, adv, next; float mat[MAX_CH][MAX_CH]; uint32_t gen; bool looping, ended, running; } mx = {};

@@ -2815,13 +2815,9 @@ static void keyed_undo(void *p)
         }
         me->o = nullptr;
     }
-    if (tt_unwind_ending) {
-        keyed_entry *head = __atomic_load_n(&keyed_retired_head, __ATOMIC_RELAXED);
-        do { me->next = head; }
-        while (!__atomic_compare_exchange_n(&keyed_retired_head, &head, me, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        return;
-    }
-    delete me;
+    keyed_entry *head = __atomic_load_n(&keyed_retired_head, __ATOMIC_RELAXED);
+    do { me->next = head; }
+    while (!__atomic_compare_exchange_n(&keyed_retired_head, &head, me, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 }
 /* Blocking wait / alertable slow path of keyed_op (entered with b locked and caller owning ref o if non-NULL). */
 static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_bucket *b, tt_object *o, const void *key,

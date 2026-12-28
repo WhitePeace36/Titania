@@ -9781,8 +9781,7 @@ struct XslProcessor final : IXSLProcessor {
         tt_mutex_lock_plain(&rec->proc->io_lock);
         rec->proc->unpin_io_rec_locked(rec);
         tt_mutex_unlock_plain(&rec->proc->io_lock);
-        if (tt_unwind_ending) retire_io_pin(rec);
-        else delete rec;
+        retire_io_pin(rec);
     }
     HRESULT pin_and_addref_io(bool want_output, IUnknown **out_obj, bool *out_is_resp = nullptr)
     {
@@ -10102,13 +10101,11 @@ struct XslProcessor final : IXSLProcessor {
                     tt_mutex_lock_plain(&g->proc->io_lock);
                     for (IoPinRec *rec : g->recs) {
                         g->proc->unpin_io_rec_locked(rec);
-                        if (tt_unwind_ending) retire_io_pin(rec);
-                        else delete rec;
+                        retire_io_pin(rec);
                     }
                     tt_mutex_unlock_plain(&g->proc->io_lock);
                 }
-                if (tt_unwind_ending) retire_ext_guard(g);
-                else delete g;
+                retire_ext_guard(g);
             }, true);
             pthread_t self = pthread_self();
             std::vector<std::pair<std::string, IDispatch *>> raw_exts;

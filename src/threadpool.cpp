@@ -344,8 +344,8 @@ void owner_done(item_owner *o, int what, bool plain = false)
             pthread_cond_broadcast(&o->idle);   /* under the lock: a closer woken by it frees o */
         if (plain) tt_mutex_unlock_plain(&o->lock); else pthread_mutex_unlock(&o->lock);
         if (reap) {
-            if (plain && tt_unwind_ending) tp_retire_push(retired_owners, o);
-            else { tp_test_hold(200); o->destroy(o, plain); }
+            if (plain) tp_retire_push(retired_owners, o);
+            else { tp_test_hold(200); o->destroy(o, false); }
         }
         return;
     }
@@ -370,8 +370,8 @@ void owner_done(item_owner *o, int what, bool plain = false)
         pthread_cond_broadcast(&o->idle);
     if (plain) tt_mutex_unlock_plain(&o->lock); else pthread_mutex_unlock(&o->lock);
     if (reap) {
-        if (plain && tt_unwind_ending) tp_retire_push(retired_owners, o);
-        else o->destroy(o, plain);
+        if (plain) tp_retire_push(retired_owners, o);
+        else o->destroy(o, false);
     }
 }
 /* Close* (CloseThreadpoolWork/Timer/Wait, DeleteTimerQueueTimer, UnregisterWait): Windows does not
@@ -389,8 +389,8 @@ bool close_async(item_owner *o, int *others = nullptr, bool *closed_first = null
     if (others) *others = st_queued(prev) + st_running(prev) + st_started(prev) - (tp_current == o ? 1 : 0);
     if (plain) tt_mutex_unlock_plain(&o->lock); else pthread_mutex_unlock(&o->lock);
     if (idle) {
-        if (plain && tt_unwind_ending) tp_retire_push(retired_owners, o);
-        else o->destroy(o, plain);
+        if (plain) tp_retire_push(retired_owners, o);
+        else o->destroy(o, false);
     }
     return idle;
 }
@@ -606,8 +606,7 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
                     s->long_pool->long_running--;
                     tt_mutex_unlock_plain(&s->long_pool->lock);
                 }
-                if (tt_unwind_ending) tp_retire_push(retired_fins, s);
-                else delete s;
+                tp_retire_push(retired_fins, s);
             }, /*at_end=*/true);
             tt::UnwindUndo tls_undo(nullptr, [](void *ptr) {
                 auto *s = (fin_unwind *)ptr;
@@ -1088,7 +1087,7 @@ static inline void group_ref(cleanup_group *g) { if (g) __atomic_add_fetch(&g->r
 static inline void group_unref(cleanup_group *g, bool plain = false)
 {
     if (g && __atomic_sub_fetch(&g->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-        if (plain && tt_unwind_ending) { tp_retire_push(retired_groups, g); return; }
+        if (plain) { tp_retire_push(retired_groups, g); return; }
         pthread_cond_destroy(&g->disassoc_cv);
         pthread_mutex_destroy(&g->lock);
         delete g;
@@ -1925,6 +1924,7 @@ __attribute__((noinline)) void raise_status(NTSTATUS st)
 static void raise_invalid_parameter() { raise_status((NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */); }
 static WINAPI item_owner *tt_CreateThreadpoolWork(TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
 {
+    tp_drain_retired();
     if (!cb) {
         raise_invalid_parameter();
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -2856,9 +2856,7 @@ static void release_claimed_async(item_owner *o, int claim)
             for (int i = 0; i < t->n; i++)
                 if (t->ents[i] == w) { memmove(&t->ents[i], &t->ents[i + 1], (t->n - i - 1) * sizeof *t->ents); t->n--; break; }
             if (w->handle) {
-                if (!tt_unwind_ending) {
-                    t->stale.push_back(w->handle);
-                } else if (stale_handle *sn = w->stale_node) {
+                if (stale_handle *sn = w->stale_node) {
                     w->stale_node = nullptr;
                     sn->h = w->handle;
                     sn->next = t->stale_head;
@@ -2881,10 +2879,7 @@ static void release_claimed_async(item_owner *o, int claim)
     if (last) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
     bool idle = !st_outstanding(prev);
     tt_mutex_unlock_plain(&o->lock);
-    if (last && idle) {
-        if (tt_unwind_ending) tp_retire_push(retired_owners, o);
-        else o->destroy(o, true);
-    }
+    if (last && idle) tp_retire_push(retired_owners, o);
 }
 /* waits for the callbacks and closes; the last registered waiter frees the object.
  * Returns true if this call closed the object (false if the callback already closed it while waiting). */
@@ -2938,8 +2933,7 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
         for (size_t i = s->next; i < s->items.size(); i++)
             release_claimed_async(s->items[i].o, s->items[i].claim);
         cleanup_group *grp = s->g;
-        if (tt_unwind_ending) tp_retire_push(retired_batches, s);
-        else delete s;
+        tp_retire_push(retired_batches, s);
         group_unref(grp, true);
     }, /*at_end=*/true);
     unsigned retry_spins = 0;

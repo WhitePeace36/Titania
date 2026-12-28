@@ -193,14 +193,9 @@ static void adl_release_unwind(void *p)
 {
     if (!p) return;
     ADLContextImpl *c = static_cast<ADLContextImpl *>(p);
-    bool del = false;
     tt_mutex_lock_plain(&adl_lock);
-    if (--c->refs == 0) {
-        if (tt_unwind_ending) { c->next = adl_retired; adl_retired = c; }
-        else del = true;
-    }
+    if (--c->refs == 0) { c->next = adl_retired; adl_retired = c; }
     tt_mutex_unlock_plain(&adl_lock);
-    if (del) delete c;
 }
 struct Held {
     adl_malloc_t alloc = nullptr;

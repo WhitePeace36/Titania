@@ -780,8 +780,7 @@ struct VrwPin {
             if (s->active) --s->active;
             pthread_cond_broadcast(&s->cv);
         }
-        if (tt_unwind_ending) s->release_deferred();
-        else s->release();
+        s->release_deferred();
     }
     __attribute__((always_inline)) explicit VrwPin(VrwState *s)
         : st(s), undo_(nullptr, undo_fn, true)
@@ -887,8 +886,7 @@ struct Notify9Pin {
             if (s->active) --s->active;
             pthread_cond_broadcast(&s->cv);
         }
-        if (tt_unwind_ending) s->release_deferred();
-        else s->release();
+        s->release_deferred();
     }
     __attribute__((always_inline)) explicit Notify9Pin(const DsrRefPtr<Notify9State> &s)
         : st(s.p), undo_(nullptr, undo_fn, true)
@@ -1223,9 +1221,7 @@ public:
         static void drop_fn(void *p)
         {
             if (!p) return;
-            auto *fb = static_cast<FrameBuf *>(p);
-            if (tt_unwind_ending) fb->unpin_deferred();
-            else fb->unpin();
+            static_cast<FrameBuf *>(p)->unpin_deferred();
         }
         __attribute__((always_inline)) UnwindFrameRef() : u(nullptr, drop_fn, true) {}
         __attribute__((always_inline)) void set(FrameBuf *b) { r.reset(b); u.held(b); }

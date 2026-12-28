@@ -3254,14 +3254,9 @@ static void mailslot_sync_undo(void *p)
         last = (--sw->refs == 0);
     }
     if (!last) return;
-    if (tt_unwind_ending) {
-        tt::PlainLock lk(g_mailslot_lock);
-        sw->next_retired = g_mailslot_retired_sw;
-        __atomic_store_n(&g_mailslot_retired_sw, sw, __ATOMIC_RELEASE);
-        return;
-    }
-    delete sw;
-    mailslot_core_release(c, true);
+    tt::PlainLock lk(g_mailslot_lock);
+    sw->next_retired = g_mailslot_retired_sw;
+    __atomic_store_n(&g_mailslot_retired_sw, sw, __ATOMIC_RELEASE);
 }
 
 static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_core *c, void *buf, ULONG len,

@@ -2857,30 +2857,17 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
     tt::UnwindUndo install_undo((void *)nullptr, [](void *p) {
         auto *c = (subclass_chain *)p;
         if (!c) return;
-        subclass_chain *map_drop = nullptr;
-        {
-            tt::PlainLock pl(sub_lock);
-            if (chains) {
-                auto it = chains->find(c->hwnd);
-                if (it != chains->end() && it->second == c && c->state == CHAIN_INSTALLING) {
-                    if (tt_unwind_ending) {
-                        c->state = CHAIN_DEAD;
-                    } else {
-                        map_drop = it->second;
-                        chains->erase(it);
-                    }
-                }
-            }
-            if (tt_unwind_ending && __atomic_sub_fetch(&c->refs, 1u, __ATOMIC_ACQ_REL) == 0) {
-                c->next_retired = retired_chains;
-                __atomic_store_n(&retired_chains, c, __ATOMIC_RELEASE);
-            }
-            pthread_cond_broadcast(&sub_cond);
+        tt::PlainLock pl(sub_lock);
+        if (chains) {
+            auto it = chains->find(c->hwnd);
+            if (it != chains->end() && it->second == c && c->state == CHAIN_INSTALLING)
+                c->state = CHAIN_DEAD;
         }
-        if (!tt_unwind_ending) {
-            chain_unref(map_drop);
-            chain_unref(c);
+        if (__atomic_sub_fetch(&c->refs, 1u, __ATOMIC_ACQ_REL) == 0) {
+            c->next_retired = retired_chains;
+            __atomic_store_n(&retired_chains, c, __ATOMIC_RELEASE);
         }
+        pthread_cond_broadcast(&sub_cond);
     }, /*at_end=*/true);
     for (;;) {
         bool need_reap = false;

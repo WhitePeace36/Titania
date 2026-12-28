@@ -1573,35 +1573,9 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
         if (!p) return;
         auto *g = (EncPinGuard *)p;
         EncoderImpl *e = g->impl;
-        ASN1octet_t *buf1 = nullptr;
-        ASN1octet_t *buf2 = nullptr;
-        bool do_free = false;
         tt_mutex_lock_plain(&g_asn1_lock);
-        if (tt_unwind_ending) {
-            if (g->allocated_here && e->owns_buf && e->pub.buf) {
-                g->buf_to_free = e->pub.buf;
-                e->pub.buf = nullptr;
-                e->pub.pos = nullptr;
-                e->pub.size = 0;
-                e->pub.len = 0;
-                e->owns_buf = false;
-            }
-            if (e->pins > 0) e->pins--;
-            if (e->pins == 0 && e->closing) {
-                e->next_retired = g_retired_encoders;
-                __atomic_store_n(&g_retired_encoders, e, __ATOMIC_RELEASE);
-            }
-            g->next_retired = g_retired_enc_guards;
-            __atomic_store_n(&g_retired_enc_guards, g, __ATOMIC_RELEASE);
-            tt_mutex_unlock_plain(&g_asn1_lock);
-            return;
-        }
         if (g->allocated_here && e->owns_buf && e->pub.buf) {
-            auto it = g_allocs.find(e->pub.buf);
-            if (it != g_allocs.end()) {
-                g_allocs.erase(it);
-                buf1 = e->pub.buf;
-            }
+            g->buf_to_free = e->pub.buf;
             e->pub.buf = nullptr;
             e->pub.pos = nullptr;
             e->pub.size = 0;
@@ -1610,25 +1584,12 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
         }
         if (e->pins > 0) e->pins--;
         if (e->pins == 0 && e->closing) {
-            do_free = true;
-            if (e->close_free_buf && e->owns_buf && e->pub.buf) {
-                auto it = g_allocs.find(e->pub.buf);
-                if (it != g_allocs.end()) {
-                    g_allocs.erase(it);
-                    buf2 = e->pub.buf;
-                }
-                e->pub.buf = nullptr;
-                e->owns_buf = false;
-            }
+            e->next_retired = g_retired_encoders;
+            __atomic_store_n(&g_retired_encoders, e, __ATOMIC_RELEASE);
         }
+        g->next_retired = g_retired_enc_guards;
+        __atomic_store_n(&g_retired_enc_guards, g, __ATOMIC_RELEASE);
         tt_mutex_unlock_plain(&g_asn1_lock);
-        delete g;
-        if (buf1) free(buf1);
-        if (buf2 && buf2 != buf1) free(buf2);
-        if (do_free) {
-            e->pub.magic = 0;
-            free(e);
-        }
     }, true);
     {
         tt::ScopedLock l(g_asn1_lock);
@@ -1858,33 +1819,13 @@ static WINAPI ASN1error_e tt_ASN1_Decode(
     tt::UnwindUndo dg_undo(nullptr, [](void *p) {
         if (!p) return;
         auto *d = (DecoderImpl *)p;
-        ASN1octet_t *close_buf = nullptr;
-        bool do_free = false;
         tt_mutex_lock_plain(&g_asn1_lock);
         if (d->pins > 0) d->pins--;
         if (d->pins == 0 && d->closing) {
-            if (tt_unwind_ending) {
-                d->next_retired = g_retired_decoders;
-                __atomic_store_n(&g_retired_decoders, d, __ATOMIC_RELEASE);
-                tt_mutex_unlock_plain(&g_asn1_lock);
-                return;
-            }
-            do_free = true;
-            if ((d->pub.dwFlags & ASN1DECODE_AUTOFREEBUFFER_) && d->pub.buf) {
-                auto it = g_allocs.find(d->pub.buf);
-                if (it != g_allocs.end()) {
-                    g_allocs.erase(it);
-                    close_buf = d->pub.buf;
-                }
-                d->pub.buf = nullptr;
-            }
+            d->next_retired = g_retired_decoders;
+            __atomic_store_n(&g_retired_decoders, d, __ATOMIC_RELEASE);
         }
         tt_mutex_unlock_plain(&g_asn1_lock);
-        if (close_buf) free(close_buf);
-        if (do_free) {
-            d->pub.magic = 0;
-            free(d);
-        }
     }, true);
     {
         tt::ScopedLock l(g_asn1_lock);

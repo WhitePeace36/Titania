@@ -2971,13 +2971,10 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
         tt::UnwindUndo cb_unwind(nullptr, [](void *p) {
             if (!p) return;
             auto *r = static_cast<ActiveSubCb *>(p);
-            const bool ending = tt_unwind_ending;
-            {
-                tt::PlainLock g(engine().lock);
-                sub_cb_done_locked(engine(), r);
-                if (ending) { r->next_retired = engine().retired_cbs; engine().retired_cbs = r; }
-            }
-            if (!ending) delete r;
+            tt::PlainLock g(engine().lock);
+            sub_cb_done_locked(engine(), r);
+            r->next_retired = engine().retired_cbs;
+            engine().retired_cbs = r;
         }, true);
         ActiveSubCb *retired = nullptr;
         {

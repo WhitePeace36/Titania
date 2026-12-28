@@ -1804,7 +1804,13 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
                         pid_t self;
                         pid_t outer;
                         int fd;
+                        ConnectUnwind *next_retired = nullptr;
                     };
+                    static ConnectUnwind *retired_conn_unwinds = nullptr;
+                    if (__builtin_expect(__atomic_load_n(&retired_conn_unwinds, __ATOMIC_RELAXED) != nullptr, 0)) {
+                        ConnectUnwind *list = __atomic_exchange_n(&retired_conn_unwinds, (ConnectUnwind *)nullptr, __ATOMIC_ACQ_REL);
+                        while (list) { ConnectUnwind *n = list->next_retired; delete list; list = n; }
+                    }
                     int64_t rem = overall_deadline - now_ms();
                     tt::UnwindUndo conn_undo(nullptr, [](void *p) {
                         auto *u = (ConnectUnwind *)p;
@@ -1814,7 +1820,9 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
                         if (u->s->connecting == u->self) u->s->connecting = u->outer;
                         pthread_cond_broadcast(&u->s->cond);
                         tt_mutex_unlock_plain(&u->s->lock);
-                        if (!tt_unwind_ending) delete u;
+                        ConnectUnwind *h = __atomic_load_n(&retired_conn_unwinds, __ATOMIC_RELAXED);
+                        do { u->next_retired = h; }
+                        while (!__atomic_compare_exchange_n(&retired_conn_unwinds, &h, u, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
                     }, true);
                     ConnectUnwind *cu = nullptr;
                     {

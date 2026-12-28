@@ -1286,7 +1286,7 @@ monitor_start *retired_monitors = nullptr;
 void sub_unref_locked(mib_sub *s)
 {
     if (!--s->refs) {
-        if (tt_unwind_ending) {
+        if (tt_unwind_ending || tt_nosuspend) {
             s->next_retired = retired_subs;
             __atomic_store_n(&retired_subs, s, __ATOMIC_RELEASE);
         } else {
@@ -1471,13 +1471,10 @@ void monitor_ended(void *p)
     {
         tt::PlainLock l(note_lock);
         monitor_state = 0;   /* the next caller tries again */
-        if (tt_unwind_ending) {
-            ms->next_retired = retired_monitors;
-            __atomic_store_n(&retired_monitors, ms, __ATOMIC_RELEASE);
-        }
+        ms->next_retired = retired_monitors;
+        __atomic_store_n(&retired_monitors, ms, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&note_cond);
     }
-    if (!tt_unwind_ending) delete ms;
 }
 WINAPI DWORD monitor(void *arg)
 {

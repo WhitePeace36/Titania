@@ -2025,17 +2025,10 @@ static void free_hic_entry(HicEntry *e)
 
 static void free_hic_entry_plain(HicEntry *e)
 {
-    bool del = true;
-    {
-        tt::PlainLock l(g_ic_lock);
-        free_hic_entry_locked(e);
-        if (tt_unwind_ending) {
-            e->next_retired = g_hic_retired;
-            __atomic_store_n(&g_hic_retired, e, __ATOMIC_RELEASE);
-            del = false;
-        }
-    }
-    if (del) delete e;
+    tt::PlainLock l(g_ic_lock);
+    free_hic_entry_locked(e);
+    e->next_retired = g_hic_retired;
+    __atomic_store_n(&g_hic_retired, e, __ATOMIC_RELEASE);
 }
 
 static void free_hic_mod(void *p)
@@ -2300,21 +2293,13 @@ struct DdRef {
     {
         if (!p) return;
         auto *d = static_cast<DrawDibState *>(p);
-        bool destroy = false;
-        {
-            tt::PlainLock l(g_dd_lock);
-            if (--d->inflight == 0 && d->closing) {
-                auto it = std::find(g_dds.begin(), g_dds.end(), d);
-                if (it != g_dds.end()) g_dds.erase(it);
-                if (tt_unwind_ending) {
-                    d->next_retired = g_dd_retired;
-                    __atomic_store_n(&g_dd_retired, d, __ATOMIC_RELEASE);
-                } else {
-                    destroy = true;
-                }
-            }
+        tt::PlainLock l(g_dd_lock);
+        if (--d->inflight == 0 && d->closing) {
+            auto it = std::find(g_dds.begin(), g_dds.end(), d);
+            if (it != g_dds.end()) g_dds.erase(it);
+            d->next_retired = g_dd_retired;
+            __atomic_store_n(&g_dd_retired, d, __ATOMIC_RELEASE);
         }
-        if (destroy) delete d;
     }
     __attribute__((always_inline)) explicit DdRef(HANDLE h)
         : undo_(nullptr, unwind_release, true)
@@ -2819,21 +2804,13 @@ static WINAPI LRESULT tt_ICSendMessage(HANDLE hic, UINT msg, DWORD_PTR dw1, DWOR
     tt::UnwindUndo undo_inflight(nullptr, [](void *p) {
         if (!p) return;
         auto *he = static_cast<HicEntry *>(p);
-        bool fin = false;
-        {
-            tt::PlainLock l(g_ic_lock);
-            he->inflight--;
-            fin = (he->inflight == 0 && he->closing);
-            if (fin) {
-                free_hic_entry_locked(he);
-                if (tt_unwind_ending) {
-                    he->next_retired = g_hic_retired;
-                    __atomic_store_n(&g_hic_retired, he, __ATOMIC_RELEASE);
-                    fin = false;
-                }
-            }
+        tt::PlainLock l(g_ic_lock);
+        he->inflight--;
+        if (he->inflight == 0 && he->closing) {
+            free_hic_entry_locked(he);
+            he->next_retired = g_hic_retired;
+            __atomic_store_n(&g_hic_retired, he, __ATOMIC_RELEASE);
         }
-        if (fin) delete he;
     }, true);
     {
         tt::ScopedLock l(g_ic_lock);

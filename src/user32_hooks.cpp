@@ -83,9 +83,13 @@ static tt_hook *hook_hold_locked(tt_hook *from, int id, const tt_thread *me)
 /* Frees the unhooked entries that nobody runs, after unhooking those of ended threads that hooks_thread_exit did not see
  * (TerminateThread; a hook installed while its thread ended). A global hook's DLL may go with it and run its DllMain: no
  * lock is held, and host threads and ending threads leave their entries to the next call. */
+struct ll_sent;
+static ll_sent *retired_ll_sent;
+static void ll_sent_drain_retired(void);
 static void hooks_reap(void)
 {
     if (!tt_thread_has_teb()) return;
+    ll_sent_drain_retired();
     tt_shm_ensure_init();
     tt_hook *gone = NULL;
     pthread_mutex_lock(&hook_lock);
@@ -239,7 +243,13 @@ __attribute__((noinline)) LRESULT tt_user32::call_hooks(int id, int code, WPARAM
  * The event thread of the Wayland connection must not wait for a program (frame callbacks, configures and buffer releases
  * come there): while such a hook is installed it hands input to a thread of its own (ll_defer), which keeps the order. */
 enum { LL_TIMEOUT_MS = 300 /* Windows' LowLevelHooksTimeout default */ };
-struct ll_sent { tt_sent s; union { KBDLLHOOKSTRUCT_ kb; MSLLHOOKSTRUCT_ ms; } d; };   /* s first: freed as a tt_sent */
+struct ll_sent { tt_sent s; union { KBDLLHOOKSTRUCT_ kb; MSLLHOOKSTRUCT_ ms; } d; ll_sent *next_retired; };   /* s first: freed as a tt_sent */
+static void ll_sent_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&retired_ll_sent, __ATOMIC_RELAXED), 1)) return;
+    ll_sent *list = __atomic_exchange_n(&retired_ll_sent, (ll_sent *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { ll_sent *n = list->next_retired; free(list); list = n; }
+}
 
 /* on the installing thread (process_sent). The hook is looked up again: it may be gone since */
 static LRESULT ll_run(tt_sent *s)
@@ -294,7 +304,14 @@ static LRESULT ll_invoke_body(tt_hook *h, tt_thread *me, int code, WPARAM wp, co
     if (me) {
         tt::UnwindUndo on_reap(nullptr, [](void *) { hooks_reap(); });   /* at_end=false: runs outside tt_nosuspend on SEH/longjmp only */
         tt::UnwindUndo on_hook(h, hook_put_plain, true);
-        tt::UnwindUndo on_sent(s, [](void *p) { ll_sent *ls = (ll_sent *)p; if (!sent_abandon(&ls->s) && !tt_unwind_ending) free(ls); }, true);
+        tt::UnwindUndo on_sent(s, [](void *p) {
+            ll_sent *ls = (ll_sent *)p;
+            if (!sent_abandon(&ls->s)) {
+                ll_sent *h = __atomic_load_n(&retired_ll_sent, __ATOMIC_RELAXED);
+                do { ls->next_retired = h; }
+                while (!__atomic_compare_exchange_n(&retired_ll_sent, &h, ls, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            }
+        }, true);
         d = ll_wait_answering(me, &s->s, end);
     }
     else while (!(d = __atomic_load_n(&s->s.done, __ATOMIC_ACQUIRE))) {

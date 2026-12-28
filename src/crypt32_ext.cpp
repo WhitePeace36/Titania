@@ -3779,14 +3779,17 @@ static WINAPI void tt_I_CryptEnableLruOfEntries(void *cache, void *unused)
 static WINAPI void tt_I_CryptWalkAllLruCacheEntries(void *cache, BOOL (WINAPI *cb)(void *, void *), void *arg)
 {
     if (!cb || !tt_code_callable((const void *)cb)) return;
-    struct LruWalk { std::vector<lru_entry *> snap; size_t next = 0; };
+    struct LruWalk { std::vector<lru_entry *> snap; size_t next = 0; LruWalk *next_retired = nullptr; };
+    static LruWalk *g_lru_retired_walks = nullptr;
+    if (__builtin_expect(__atomic_load_n(&g_lru_retired_walks, __ATOMIC_RELAXED) != nullptr, 0)) {
+        LruWalk *list = __atomic_exchange_n(&g_lru_retired_walks, (LruWalk *)nullptr, __ATOMIC_ACQ_REL);
+        while (list) { LruWalk *n = list->next_retired; delete list; list = n; }
+    }
     auto *walk = new (std::nothrow) LruWalk();
     if (!walk) return;
     tt::UnwindUndo walk_undo(nullptr, [](void *p) {
         if (!p) return;
         auto *w = (LruWalk *)p;
-        const bool ending = tt_unwind_ending;
-        size_t n_dead = 0;
         tt_mutex_lock_plain(&lru_table_lock);
         for (size_t i = w->next; i < w->snap.size(); i++) {
             lru_entry *e = w->snap[i];
@@ -3798,22 +3801,16 @@ static WINAPI void tt_I_CryptWalkAllLruCacheEntries(void *cache, BOOL (WINAPI *c
                     if (it != vec.end()) vec.erase(it);
                     e->in_cache = false;
                 }
-                if (ending) {
-                    e->dead = true;
-                    e->magic = 0;
-                    e->next_retired = g_lru_retired;
-                    g_lru_retired = e;
-                } else {
-                    g_lru_entries.erase(e);
-                    w->snap[n_dead++] = e;
-                }
+                e->dead = true;
+                e->magic = 0;
+                e->next_retired = g_lru_retired;
+                g_lru_retired = e;
             }
         }
         tt_mutex_unlock_plain(&lru_table_lock);
-        if (!ending) {
-            for (size_t i = 0; i < n_dead; i++) { w->snap[i]->magic = 0; delete w->snap[i]; }
-            delete w;
-        }
+        LruWalk *h = __atomic_load_n(&g_lru_retired_walks, __ATOMIC_RELAXED);
+        do { w->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_lru_retired_walks, &h, w, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     }, true);
     {
         tt::ScopedLock lk(lru_table_lock);

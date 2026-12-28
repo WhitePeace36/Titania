@@ -982,20 +982,17 @@ static void stub_unpin_undo_cb(void *p)
     StubPinUndo *u = static_cast<StubPinUndo *>(p);
     StubMgr *sm = u->sm;
     pid_t tid = u->tid;
-    if (tt_unwind_ending) {
+    {
         StubPinUndo *h = __atomic_load_n(&retired_stub_pins, __ATOMIC_RELAXED);
         do { u->next_retired = h; }
         while (!__atomic_compare_exchange_n(&retired_stub_pins, &h, u, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    } else {
-        delete u;
     }
     {
         tt::PlainLock l(table_lock);
         sm->pinners.leave(tid);
         if (table_cv_waiters > 0) pthread_cond_broadcast(&table_cv);
     }
-    if (tt_unwind_ending) sm->release_cpp_deferred();
-    else sm->release_cpp();
+    sm->release_cpp_deferred();
 }
 
 /* Pin `sm` under table_lock long enough to take an owned COM ref on `sm->identity` (caller must release). */
@@ -1606,9 +1603,7 @@ public:
         marshal_drain_retired();
         tt::UnwindUndo sm_u(nullptr, [](void *p) {
             if (!p) return;
-            auto *s = static_cast<StubMgr *>(p);
-            if (tt_unwind_ending) s->release_cpp_deferred();
-            else s->release_cpp();
+            static_cast<StubMgr *>(p)->release_cpp_deferred();
         }, true);
         tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
         {
@@ -2636,10 +2631,7 @@ static void ftm_unpin_host_cb(void *p)
             if (e.in_use > 0 && --e.in_use == 0) {
                 rels = e.pending_releases;
                 e.pending_releases = 0;
-                if (e.count == 0) {
-                    if (tt_unwind_ending) ftm_entries_dirty = true;
-                    else ftm_entries.erase(it);
-                }
+                if (e.count == 0) ftm_entries_dirty = true;
             }
         }
     }

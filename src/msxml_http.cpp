@@ -685,15 +685,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     {
         if (!p) return;
         auto *rec = static_cast<SinkPinRec *>(p);
-        {
-            tt::PlainLock l(rec->req->mu);
-            rec->req->unpin_sink_rec_locked(rec);
-            if (tt_unwind_ending) {
-                rec->next_retired = rec->req->retired_sink_pins;
-                __atomic_store_n(&rec->req->retired_sink_pins, rec, __ATOMIC_RELEASE);
-            }
-        }
-        if (!tt_unwind_ending) delete rec;
+        tt::PlainLock l(rec->req->mu);
+        rec->req->unpin_sink_rec_locked(rec);
+        rec->next_retired = rec->req->retired_sink_pins;
+        __atomic_store_n(&rec->req->retired_sink_pins, rec, __ATOMIC_RELEASE);
     }
     /* a new readyState; the sink is AddRef'd and called without the lock (it may call back into us) */
     void set_state(LONG s)
@@ -1237,7 +1232,13 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             tt_http_req *req;
             unsigned gen;
             bool cleared;
+            SyncSendGuard *next_retired = nullptr;
         };
+        static SyncSendGuard *retired_send_guards = nullptr;
+        if (__builtin_expect(__atomic_load_n(&retired_send_guards, __ATOMIC_RELAXED) != nullptr, 0)) {
+            SyncSendGuard *list = __atomic_exchange_n(&retired_send_guards, (SyncSendGuard *)nullptr, __ATOMIC_ACQ_REL);
+            while (list) { SyncSendGuard *n = list->next_retired; delete list; list = n; }
+        }
         auto *sg = new (std::nothrow) SyncSendGuard{ this, r, g, false };
         if (!sg) {
             {
@@ -1257,13 +1258,14 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                     s->self->xfer_done = true;
                     s->self->completed = false;
                     s->self->state = UNINITIALIZED;
-                    if (tt_unwind_ending) s->self->body.drop_front(s->self->body.size());
-                    else s->self->body = tt::TryBuf();
+                    s->self->body.drop_front(s->self->body.size());
                     pthread_cond_broadcast(&s->self->done_cv);
                 }
             }
             if (tt_unwind_ending && s->req) tt_http_cancel_plain(s->req);
-            if (!tt_unwind_ending) delete s;
+            SyncSendGuard *h = __atomic_load_n(&retired_send_guards, __ATOMIC_RELAXED);
+            do { s->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_send_guards, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
         }, /*at_end=*/true);
         tt::UnwindUndo send_stop_undo(sg, [](void *p) {
             auto *s = static_cast<SyncSendGuard *>(p);

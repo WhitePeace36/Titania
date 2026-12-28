@@ -168,13 +168,9 @@ class AgileComPtr {
     {
         auto *self = static_cast<AgileComPtr *>(arg);
         if (!self) return;
-        if (tt_unwind_ending) {
-            tt_mutex_lock_plain(&self->mu_);
-            if (self->readers_ > 0) self->readers_--;
-            tt_mutex_unlock_plain(&self->mu_);
-            return;
-        }
-        self->end_read_and_drain(nullptr);
+        tt_mutex_lock_plain(&self->mu_);
+        if (self->readers_ > 0) self->readers_--;
+        tt_mutex_unlock_plain(&self->mu_);
     }
 public:
     AgileComPtr() = default;
@@ -5490,13 +5486,9 @@ class JsonObjectImpl final : public IJsonObject_ {
     {
         auto *self = static_cast<JsonObjectImpl *>(p);
         if (!self) return;
-        if (tt_unwind_ending) {
-            tt_mutex_lock_plain(&self->mu_);
-            if (self->readers_ > 0) self->readers_--;
-            tt_mutex_unlock_plain(&self->mu_);
-            return;
-        }
-        self->end_read_and_drain(nullptr);
+        tt_mutex_lock_plain(&self->mu_);
+        if (self->readers_ > 0) self->readers_--;
+        tt_mutex_unlock_plain(&self->mu_);
     }
     HRESULT find_key_addref(HSTRING name, IJsonValue_ **out)
     {
@@ -14679,13 +14671,9 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
     {
         auto *self = static_cast<ConstraintVectorImpl *>(arg);
         if (!self) return;
-        if (tt_unwind_ending) {
-            tt_mutex_lock_plain(&self->mu_);
-            if (self->readers_ > 0) self->readers_--;
-            tt_mutex_unlock_plain(&self->mu_);
-            return;
-        }
-        self->end_read_and_drain(nullptr);
+        tt_mutex_lock_plain(&self->mu_);
+        if (self->readers_ > 0) self->readers_--;
+        tt_mutex_unlock_plain(&self->mu_);
     }
     /* AddRef'd copy of items_[start, start + cap) */
     std::vector<tt::IInspectable *> snapshot(size_t start, size_t cap)

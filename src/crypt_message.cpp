@@ -519,19 +519,21 @@ static WINAPI BOOL tt_CryptDecryptAndVerifyMessageSignature(DECRYPT_MESSAGE_PARA
     if (!verify_para_ok(vp, &vp_snap)) { if (len) *len = 0; return fail(E_INVALIDARG_); }
     auto *c = new (std::nothrow) std::vector<BYTE>();
     if (!c) { if (len) *len = 0; return fail(0x8007000Eu /* E_OUTOFMEMORY */); }
-    auto free_plain = [](void *p) {
+    auto cleanse_plain = [](void *p) {
         auto *v = (std::vector<BYTE> *)p;
         if (!v->empty()) OPENSSL_cleanse(v->data(), v->size());
-        if (!tt_unwind_ending) delete v;
     };
     const CERT_CONTEXT *x = nullptr;
-    if (!decrypt_message(dp, blob, n, *c, &x)) { free_plain(c); if (len) *len = 0; return FALSE; }
-    tt::UnwindUndo c_undo(c, free_plain, true);
+    if (!decrypt_message(dp, blob, n, *c, &x)) { cleanse_plain(c); delete c; if (len) *len = 0; return FALSE; }
+    tt::UnwindUndo c_del(c, [](void *p) { delete (std::vector<BYTE> *)p; });
+    tt::UnwindUndo c_undo(c, cleanse_plain, true);
     tt::UnwindUndo x_undo((void *)x, [](void *p) { cert_free((const CERT_CONTEXT *)p); });
     BOOL ok = tt_CryptVerifyMessageSignature(&vp_snap, index, c->data(), (DWORD)c->size(), out, len, signer);
     DWORD e0 = tt_get_last_error();
     c_undo.end();
-    free_plain(c);
+    c_del.end();
+    cleanse_plain(c);
+    delete c;
     tt_set_last_error(e0);
     x_undo.end();
     if (ok && xchg) {

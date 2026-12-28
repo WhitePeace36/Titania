@@ -120,9 +120,7 @@ static void release_fx_vec_unwind(void *p)
     undo.end();
     delete v;
 }
-struct PendingFxDrop { Device *d; Buffer *b; };
 static pthread_mutex_t g_fx_drop_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<PendingFxDrop> g_fx_drop;
 static void fx_guest_unwind(void *p)
 {
     Device *d = static_cast<Device *>(p);
@@ -132,12 +130,10 @@ static void fx_guest_unwind(void *p)
         Buffer *b = nullptr;
         {
             tt::ScopedLock l(g_fx_drop_lock);
-            for (size_t i = g_fx_drop.size(); i--;) {
-                if (g_fx_drop[i].d == d) {
-                    b = g_fx_drop[i].b;
-                    g_fx_drop.erase(g_fx_drop.begin() + (ptrdiff_t)i);
-                    break;
-                }
+            b = d->fx_drop_head;
+            if (b) {
+                d->fx_drop_head = b->fx_drop_next;
+                b->fx_drop_next = nullptr;
             }
         }
         if (!b) break;
@@ -895,7 +891,10 @@ void Device::run_app_fx(UINT32 frames)
         if (!d) return;
         if (!tt_unwind_ending) {
             tt::PlainLock pl(g_fx_drop_lock);
-            for (FxJob &j : d->fx_jobs) g_fx_drop.push_back({ d, j.b });
+            for (FxJob &j : d->fx_jobs) {
+                j.b->fx_drop_next = d->fx_drop_head;
+                d->fx_drop_head = j.b;
+            }
         }
         for (FxJob &j : d->fx_jobs) {
             j.b->pins = 0;

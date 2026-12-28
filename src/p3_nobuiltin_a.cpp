@@ -3228,7 +3228,20 @@ struct FeRawCallState {
     int fd = -1;
     BYTE *buf = nullptr;
     size_t buf_sz = 0;
+    FeRawCallState *next_retired = nullptr;
 };
+static FeRawCallState *g_fe_retired = nullptr;
+
+static void fe_drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_fe_retired, __ATOMIC_RELAXED), 1)) return;
+    FeRawCallState *list = __atomic_exchange_n(&g_fe_retired, (FeRawCallState *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        FeRawCallState *n = list->next_retired;
+        delete list;
+        list = n;
+    }
+}
 
 static void fe_raw_free_buf(void *p)
 {
@@ -3249,8 +3262,15 @@ static void fe_raw_cleanup_host(void *p)
     size_t sz = st->buf_sz;
     BYTE *b = __atomic_exchange_n(&st->buf, (BYTE *)nullptr, __ATOMIC_ACQ_REL);
     if (b) tt_poke_zero(b, sz);
+    const bool defer = tt_unwind_ending || tt_nosuspend;
     if (st->fd >= 0) { close(st->fd); st->fd = -1; }
-    if (!tt_unwind_ending) delete st;
+    if (defer) {
+        FeRawCallState *h = __atomic_load_n(&g_fe_retired, __ATOMIC_RELAXED);
+        do { st->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_fe_retired, &h, st, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    } else {
+        delete st;
+    }
 }
 
 static void fe_raw_cleanup(FeRawCallState *st)
@@ -3274,6 +3294,7 @@ static bool fe_write_all_fd(int fd, const BYTE *p, size_t len)
 
 static WINAPI DWORD tt_EfsClientReadFileRaw(fe_export_cb_t pfnExport, void *pvCbCtx, void *pvCtx)
 {
+    fe_drain_retired();
     if (!pfnExport || !tt_code_callable(reinterpret_cast<const void *>(pfnExport)) || !pvCtx)
         return kErrInvalidParameter;
     int fd = -1;
@@ -3394,6 +3415,7 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
 
 static WINAPI DWORD tt_EfsClientWriteFileRaw(fe_import_cb_t pfnImport, void *pvCbCtx, void *pvCtx)
 {
+    fe_drain_retired();
     return fe_write_raw_common(pfnImport, pvCbCtx, pvCtx, nullptr, 0);
 }
 

@@ -3728,9 +3728,11 @@ struct DevQueryCtx {
     std::vector<OwnedFilter>     filters;
     PDEV_QUERY_RESULT_CALLBACK_  callback = nullptr;
     void                        *user_data = nullptr;
+    DevQueryCtx                 *next_retired = nullptr;
 
     ~DevQueryCtx()
     {
+        if (active_props) { free_materialized_props(active_props_len, active_props); active_props = nullptr; active_props_len = 0; }
         pthread_cond_destroy(&cv);
         pthread_mutex_destroy(&mu);
     }
@@ -3738,6 +3740,21 @@ struct DevQueryCtx {
 
 static pthread_mutex_t g_dq_handles_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<DevQueryCtx *> g_dq_handles;
+static DevQueryCtx *g_dq_retired = nullptr;
+
+static void dq_retire(DevQueryCtx *ctx)
+{
+    DevQueryCtx *h = __atomic_load_n(&g_dq_retired, __ATOMIC_RELAXED);
+    do { ctx->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_dq_retired, &h, ctx, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
+static void dq_drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_dq_retired, __ATOMIC_RELAXED), 1)) return;
+    DevQueryCtx *list = __atomic_exchange_n(&g_dq_retired, (DevQueryCtx *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { DevQueryCtx *n = list->next_retired; delete list; list = n; }
+}
 
 static void dq_release(DevQueryCtx *ctx)
 {
@@ -3748,23 +3765,14 @@ static void dq_worker_unwind(void *p)
 {
     auto *ctx = (DevQueryCtx *)p;
     if (!ctx) return;
-    const DEVPROPERTY_ *props = nullptr;
-    ULONG plen = 0;
     {
         tt_mutex_lock_plain(&ctx->mu);
-        props = ctx->active_props;
-        plen = ctx->active_props_len;
-        ctx->active_props = nullptr;
-        ctx->active_props_len = 0;
         ctx->worker_tid = 0;
         ctx->worker_done = true;
         pthread_cond_broadcast(&ctx->cv);
         tt_mutex_unlock_plain(&ctx->mu);
     }
-    if (!tt_unwind_ending) {
-        if (props) free_materialized_props(plen, props);
-        dq_release(ctx);
-    }
+    if (ctx->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) dq_retire(ctx);
 }
 
 static void dq_close_notify_unwind(void *p)
@@ -3859,9 +3867,12 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
                 }
             }
             if (!send_closed) {
-                dq_release(ctx);
-                return;
+                /* worker_undo already disarmed; release outside NoSuspend */
             }
+        }
+        if (!send_closed) {
+            dq_release(ctx);
+            return;
         }
         if (tt_code_callable((const void *)ctx->callback)) {
             DEV_QUERY_RESULT_ACTION_DATA_ act{};
@@ -3885,8 +3896,10 @@ static void WINAPI dq_close_notify_cb(void *tp_instance, void *data)
         tt::AppCall ac;
         ctx->callback((HANDLE)ctx, ctx->user_data, &act);
     }
-    tt::NoSuspend ns;
-    undo.end();
+    {
+        tt::NoSuspend ns;
+        undo.end();
+    }
     dq_release(ctx);
 }
 
@@ -3896,6 +3909,7 @@ static HRESULT create_object_query_impl(DWORD type, std::vector<std::u16string> 
                                         ULONG params_len, const DEV_QUERY_PARAMETER_ *params,
                                         PDEV_QUERY_RESULT_CALLBACK_ callback, void *user_data, HANDLE *devquery)
 {
+    dq_drain_retired();
     if (!devquery || !tt_mem_writable(devquery, sizeof(*devquery))) return E_INVALIDARG;
     *devquery = nullptr;
     if (!callback || !tt_code_callable((const void *)callback) || (flags & ~DQ_FLAG_VALID_QUERY) || (!!props_len != !!props) ||
@@ -3959,6 +3973,7 @@ static WINAPI HRESULT tt_DevCreateObjectQueryFromIdEx(DWORD type, const WCHAR *i
                                                       const DEV_QUERY_PARAMETER_ *params,
                                                       PDEV_QUERY_RESULT_CALLBACK_ callback, void *user_data, HANDLE *devquery)
 {
+    dq_drain_retired();
     if (!devquery || !tt_mem_writable(devquery, sizeof(*devquery))) return E_INVALIDARG;
     *devquery = nullptr;
     std::u16string s;
@@ -3983,6 +3998,7 @@ static WINAPI HRESULT tt_DevCreateObjectQueryFromIdsEx(DWORD type, const WCHAR *
                                                        const DEV_QUERY_PARAMETER_ *params,
                                                        PDEV_QUERY_RESULT_CALLBACK_ callback, void *user_data, HANDLE *devquery)
 {
+    dq_drain_retired();
     if (!devquery || !tt_mem_writable(devquery, sizeof(*devquery))) return E_INVALIDARG;
     *devquery = nullptr;
     if (!id_sz) return E_INVALIDARG;
@@ -4014,6 +4030,7 @@ static WINAPI HRESULT tt_DevCreateObjectQueryFromIds(DWORD type, const WCHAR *id
 
 static WINAPI void tt_DevCloseObjectQuery(HANDLE query)
 {
+    dq_drain_retired();
     if (!query) return;
     tt_undo_left();
     auto *ctx = (DevQueryCtx *)query;

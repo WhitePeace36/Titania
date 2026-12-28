@@ -7958,20 +7958,31 @@ struct Notif {
 pthread_mutex_t notif_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t notif_cond = PTHREAD_COND_INITIALIZER;
 std::vector<Notif *> notifs;
+struct NotifList { std::vector<Notif *> v; NotifList *next_retired = nullptr; };
 Notif *retired_notifs = nullptr;
+NotifList *retired_notif_lists = nullptr;
 void drain_retired_notifs()
 {
-    if (__builtin_expect(!__atomic_load_n(&retired_notifs, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(!__atomic_load_n(&retired_notifs, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&retired_notif_lists, __ATOMIC_ACQUIRE), 1)) return;
     Notif *list = nullptr;
+    NotifList *llist = nullptr;
     {
         tt::ScopedLock l(notif_lock);
         list = retired_notifs;
         __atomic_store_n(&retired_notifs, (Notif *)nullptr, __ATOMIC_RELEASE);
+        llist = retired_notif_lists;
+        __atomic_store_n(&retired_notif_lists, (NotifList *)nullptr, __ATOMIC_RELEASE);
     }
     while (list) {
         Notif *next = list->next_retired;
         delete list;
         list = next;
+    }
+    while (llist) {
+        NotifList *next = llist->next_retired;
+        delete llist;
+        llist = next;
     }
 }
 constexpr uintptr_t DEVNOTIFY_ID_BASE = 0x444E0001u;
@@ -8321,37 +8332,32 @@ void deliver(const Node &n, bool arrival)
     drain_retired_notifs();
     const GUID *ic = iface_class(n);
     std::string path = ic ? iface_path(n) : "";
-    auto *list = new (std::nothrow) std::vector<Notif *>();
+    auto *list = new (std::nothrow) NotifList();
     if (!list) return;
     auto drop_refs = [](void *p) {
         if (!p) return;
-        auto *v = static_cast<std::vector<Notif *> *>(p);
-        {
-            tt::PlainLock l(notif_lock);
-            for (Notif *r : *v) {
-                r->refs--;
-                if (r->dead && !r->refs && !r->busy) {
-                    auto it = std::find(notifs.begin(), notifs.end(), r);
-                    if (it != notifs.end()) notifs.erase(it);
-                    tt::kill_magic(r->magic);
-                    if (tt_unwind_ending) {
-                        r->next_retired = retired_notifs;
-                        __atomic_store_n(&retired_notifs, r, __ATOMIC_RELEASE);
-                    } else {
-                        delete r;
-                    }
-                }
+        auto *nl = static_cast<NotifList *>(p);
+        tt::PlainLock l(notif_lock);
+        for (Notif *r : nl->v) {
+            r->refs--;
+            if (r->dead && !r->refs && !r->busy) {
+                auto it = std::find(notifs.begin(), notifs.end(), r);
+                if (it != notifs.end()) notifs.erase(it);
+                tt::kill_magic(r->magic);
+                r->next_retired = retired_notifs;
+                __atomic_store_n(&retired_notifs, r, __ATOMIC_RELEASE);
             }
         }
-        if (!tt_unwind_ending) delete v;
+        nl->next_retired = retired_notif_lists;
+        __atomic_store_n(&retired_notif_lists, nl, __ATOMIC_RELEASE);
     };
     tt::UnwindUndo refs_unwind(nullptr, drop_refs, true);
     {
         tt::ScopedLock l(notif_lock);
-        for (Notif *r : notifs) if (!r->dead) { r->refs++; list->push_back(r); }
+        for (Notif *r : notifs) if (!r->dead) { r->refs++; list->v.push_back(r); }
         refs_unwind.held(list);
     }
-    for (Notif *r : *list) {
+    for (Notif *r : list->v) {
         std::vector<uint8_t> data;
         auto with_string = [&](size_t off, const std::string &s) {
             data.assign(off + put_w(s, NULL, 0) * 2, 0);
@@ -8444,7 +8450,7 @@ void deliver(const Node &n, bool arrival)
     }
     {
         tt::ScopedLock l(notif_lock);
-        for (Notif *r : *list) {
+        for (Notif *r : list->v) {
             r->refs--;
             if (r->dead && !r->refs && !r->busy) {
                 auto it = std::find(notifs.begin(), notifs.end(), r);
@@ -8530,7 +8536,14 @@ unsigned uevents(int &fd)   /* closes fd (-1) when it is of no more use */
     return (r & 3 ? EV_BLOCK : 0u) | (r & 12 ? EV_INPUT : 0u);
 }
 
-struct WatcherState { int in = -1, mount_fd = -1, nl_fd = -1; };
+struct WatcherState { int in = -1, mount_fd = -1, nl_fd = -1; WatcherState *next_retired = nullptr; };
+WatcherState *retired_watchers = nullptr;
+void drain_retired_watchers()
+{
+    if (__builtin_expect(!__atomic_load_n(&retired_watchers, __ATOMIC_RELAXED), 1)) return;
+    WatcherState *list = __atomic_exchange_n(&retired_watchers, (WatcherState *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { WatcherState *n = list->next_retired; delete list; list = n; }
+}
 void ensure_watcher();
 void watcher_cleanup_impl(WatcherState *ws)
 {
@@ -8541,7 +8554,13 @@ void watcher_cleanup_impl(WatcherState *ws)
         if (ws->nl_fd >= 0) close(ws->nl_fd);
         if (ws->mount_fd >= 0) close(ws->mount_fd);
         if (ws->in >= 0) close(ws->in);
-        if (!tt_unwind_ending) delete ws;
+        if (tt_unwind_ending || tt_nosuspend) {
+            WatcherState *h = __atomic_load_n(&retired_watchers, __ATOMIC_RELAXED);
+            do { ws->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_watchers, &h, ws, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        } else {
+            delete ws;
+        }
     }
     __atomic_store_n(&watcher_tid, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&watcher_started, false, __ATOMIC_RELEASE);
@@ -8550,6 +8569,7 @@ void watcher_cleanup_unwind(void *p) { watcher_cleanup_impl(static_cast<WatcherS
 
 WINAPI DWORD watcher(void *)
 {
+    drain_retired_watchers();
     __atomic_store_n(&watcher_tid, (DWORD)syscall(SYS_gettid), __ATOMIC_RELEASE);
     auto *ws = new (std::nothrow) WatcherState{};
     if (!ws) {

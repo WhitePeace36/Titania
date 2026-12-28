@@ -7624,13 +7624,11 @@ static void fls_free_finish(void *p)
         tt::PlainLock l(tls_lock);
         __atomic_store_n(&ch->callbacks[in_c].callback, (void *)NULL, __ATOMIC_RELEASE);
         if (ch->count > 0) ch->count--;
-        if (ctx && tt_unwind_ending) {
+        if (ctx) {
             ctx->next_retired = g_fls_retired_ctxs;
             g_fls_retired_ctxs = ctx;
-            ctx = NULL;
         }
     }
-    if (ctx) free(ctx);
 }
 static bool fls_free_test_oom(void)
 {

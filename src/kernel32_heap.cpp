@@ -832,12 +832,9 @@ static __attribute__((noinline, cold)) void xh_commit_undo(void *p)
         }
         h = pin->h;
         destroyed = pin->destroyed;
-        if (tt_unwind_ending) {
-            pin->next = xh_pins_retired;
-            __atomic_store_n(&xh_pins_retired, pin, __ATOMIC_RELEASE);
-        }
+        pin->next = xh_pins_retired;
+        __atomic_store_n(&xh_pins_retired, pin, __ATOMIC_RELEASE);
     }
-    if (!tt_unwind_ending) free(pin);
     if (!destroyed && h) xh_offlock_leave(h);
 }
 static const unsigned XTB_WAITS = 64;
