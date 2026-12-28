@@ -2197,6 +2197,9 @@ struct lfh_state {
     pthread_mutex_t slabs_lock;
     lfh_slab *slabs_head;
     lfh_slab *slabs_tail;
+    lfh_slab *walk_slab;   /* O(1) HeapWalk LFH slot cursor (cleared on walk start & slab retire) */
+    void *walk_ptr;        /* lpData emitted for (walk_slab, walk_slot) */
+    uint32_t walk_slot;
     lfh_slab **slab_set;   /* host-side open-addressed active-slab table (slabs_lock, unforgeable O(1) lookup) */
     uint32_t slab_set_cap; /* power of 2 */
     uint32_t slab_set_len;
@@ -2762,6 +2765,7 @@ static __attribute__((noinline, cold)) lfh_slab *lfh_retire_slabs_ctx(xheap *h, 
         return NULL;
     }
     for (lfh_slab *s = dead; s; s = s->next_avail) {
+        if (lfh->walk_slab == s) { lfh->walk_slab = NULL; lfh->walk_ptr = NULL; }
         lfh_slab_set_remove(lfh, s);
         if (s->prev_all) s->prev_all->next_all = s->next_all; else lfh->slabs_head = s->next_all;
         if (s->next_all) s->next_all->prev_all = s->prev_all; else lfh->slabs_tail = s->prev_all;
@@ -2824,11 +2828,12 @@ static void lfh_return_run_locked(lfh_class *c, uint8_t *lo, uint8_t *hi, lfh_sl
 {
     if (lo == hi) return;
     lfh_slab *s = lfh_slab_of(lo);
+    if (__builtin_expect(!tt_touch_write_byte(&s->bump), 0)) return;
     uint32_t a = lfh_slot_idx(s, lo), b = lfh_slot_idx(s, hi);
-    if (s->bump == b) s->bump = a;
+    if (s->bump == b) __atomic_store_n(&s->bump, a, __ATOMIC_RELEASE);
     else for (uint32_t i = a; i < b; i++) {
         s->free_map[i / LFH_MAP_BITS] |= (size_t)1 << (i % LFH_MAP_BITS);
-        if (s->dirty) ((size_t *)lfh_slot_user(s, i))[-1] = 0;   /* (as every free slot below bump: lfh_check) */
+        if (s->dirty) (void)tt_poke((size_t *)lfh_slot_user(s, i) - 1, (size_t)0);   /* (as every free slot below bump: lfh_check) */
     }
     lfh_unuse_locked(c, s, b - a, dead_out);
 }
@@ -2855,7 +2860,7 @@ static uint32_t lfh_take_free_locked(lfh_slab *s, void **out, uint32_t max)
 static inline uint32_t lfh_drop_live(void **slot, uint32_t n)
 {
     uint32_t k = 0;
-    for (uint32_t i = 0; i < n; i++) if (__builtin_expect(!((const size_t *)slot[i])[-1], 1)) slot[k++] = slot[i];
+    for (uint32_t i = 0; i < n; i++) if (__builtin_expect(peek_is((const size_t *)slot[i] - 1, (size_t)0), 1)) slot[k++] = slot[i];
     return k;
 }
 /* What the cache holds back to its slabs: all of it, or (slots false) only the runs nobody has used. compact: h->lock
@@ -3087,7 +3092,7 @@ retry:
     if (lfh_slab *s = got || taken ? NULL : c->avail_head; s && s->bump < s->capacity) {   /* nothing free, so it has never-used ones (none: the program wrote to its list): they are handed out untouched (XIGNCODE3 reads new blocks) */
         run = s->capacity - s->bump < want ? s->capacity - s->bump : want;
         p = lfh_slot_user(s, s->bump);
-        s->bump += run; s->used += run;
+        __atomic_store_n(&s->bump, s->bump + run, __ATOMIC_RELEASE); s->used += run;
         clean = !s->dirty;
         if (s->used == s->capacity) lfh_avail_remove(c, s);
     }
@@ -3332,10 +3337,28 @@ retry:
         goto retry;
     }
     c->nlocks++;
-    if (!claimed && !lfh_claim(p)) {
-        pthread_mutex_unlock(&c->lock);
-        if (heap_locked) xh_leave(h, (xh_held)heap_locked);
-        return ERROR_INVALID_PARAMETER;
+    if (!claimed) {
+        lfh_slab *rs = lfh_slab_of(p);
+        size_t rsw = 0;
+        if (__builtin_expect(!peek_inline(&rs->sig, &rsw) || rsw != lfh_slab_sig(rs)
+                             || rs->heap != h || rs->cls != ci
+                             || rs->stride != c->stride || rs->capacity != c->capacity, 0)) {
+            pthread_mutex_unlock(&c->lock);
+            if (heap_locked) xh_leave(h, (xh_held)heap_locked);
+            return ERROR_INVALID_PARAMETER;
+        }
+        size_t w = heap_magic(p);
+        int cr = xh_try_cas(&((size_t *)p)[-1], &w, (size_t)0);
+        if (__builtin_expect(cr <= 0, 0)) {
+            pthread_mutex_unlock(&c->lock);
+            if (heap_locked) xh_leave(h, (xh_held)heap_locked);
+            if (cr < 0) {
+                tt_raise_guest_fault(true);
+                heap_locked = 0;
+                goto retry;
+            }
+            return ERROR_INVALID_PARAMETER;
+        }
     }
     lfh_return_slot_locked(c, p, &dead);
     pthread_mutex_unlock(&c->lock);
@@ -3373,7 +3396,8 @@ static bool lfh_check(xheap *h)
     bool ok = true;
     pthread_mutex_lock(&lfh->slabs_lock);
     for (lfh_slab *s = lfh->slabs_head; s && ok; s = s->next_all) {
-        if (s->sig != lfh_slab_sig(s) || s->heap != h || s->cls >= LFH_NCLASSES) {
+        size_t sw = 0;
+        if (!peek_inline(&s->sig, &sw) || sw != lfh_slab_sig(s) || s->heap != h || s->cls >= LFH_NCLASSES) {
             ok = false;
             break;
         }
@@ -3388,7 +3412,8 @@ static bool lfh_check(xheap *h)
         for (uint32_t w = 0; w < LFH_MAP_WORDS; w++)
             for (size_t m = s->free_map[w]; m && ok; m &= m - 1, seen++) {
                 uint32_t i = w * LFH_MAP_BITS + (uint32_t)__builtin_ctzl(m);
-                if (i >= s->bump || ((const size_t *)lfh_slot_user(s, i))[-1] != 0) ok = false;
+                size_t mw = 0;
+                if (i >= s->bump || !peek_inline((const size_t *)lfh_slot_user(s, i) - 1, &mw) || mw != 0) ok = false;
             }
         if (seen != s->bump - s->used) ok = false;
         pthread_mutex_unlock(&c->lock);
@@ -4641,6 +4666,8 @@ static void collect_one_heap_info(xheap *x, tt_heap_debug_info *out)
         if (lfh_state *lfh = __atomic_load_n(&x->lfh, __ATOMIC_ACQUIRE)) {
             if (pthread_mutex_trylock(&lfh->slabs_lock) == 0) {
                 for (lfh_slab *s = lfh->slabs_head; s; s = s->next_all) {
+                    size_t sw = 0;
+                    if (!peek_inline(&s->sig, &sw)) break;
                     committed += LFH_SLAB_SIZE;
                     uint32_t ci = s->cls;
                     if (ci >= LFH_NCLASSES) continue;
@@ -4649,8 +4676,9 @@ static void collect_one_heap_info(xheap *x, tt_heap_debug_info *out)
                         uint32_t lim = s->bump <= s->capacity ? s->bump : s->capacity;
                         for (uint32_t i = 0; i < lim; i++) {
                             uint8_t *u = lfh_slot_user(s, i);
-                            if (__atomic_load_n(&((const size_t *)u)[-1], __ATOMIC_ACQUIRE) == heap_magic(u)) {
-                                allocated += ((const size_t *)u)[-2];
+                            size_t mw = 0, sz = 0;
+                            if (peek_inline((const size_t *)u - 1, &mw) && mw == heap_magic(u)) {
+                                if (peek_inline((const size_t *)u - 2, &sz)) allocated += sz;
                                 entries++;
                             }
                         }
@@ -4691,6 +4719,7 @@ static WINAPI BOOL tt_HeapLock(HANDLE h)
     pthread_t me = pthread_self();
     if (__atomic_load_n(&x->owner, __ATOMIC_RELAXED) == me) { x->locks++; return TRUE; }
     tt_mutex_lock_plain(&x->lock);
+    pthread_mutex_lock(&x->inner);
     __atomic_store_n(&x->owner, me, __ATOMIC_RELEASE);
     x->locks = 1;
     /* Drain any in-flight per-class LFH fast-path operations that started before owner was published. */
@@ -4702,6 +4731,7 @@ static WINAPI BOOL tt_HeapLock(HANDLE h)
         pthread_mutex_lock(&lfh->slabs_lock);   /* (lfh_retire_slabs_ctx) */
         pthread_mutex_unlock(&lfh->slabs_lock);
     }
+    pthread_mutex_unlock(&x->inner);
     return TRUE;
 }
 static WINAPI BOOL tt_HeapUnlock(HANDLE h)
@@ -4761,9 +4791,15 @@ static void xh_walk_next_seg(xheap *h, xseg *next, BYTE next_idx, PROCESS_HEAP_E
         if (is_lfh) *is_lfh = false;
     } else if (lfh_state *lfh = __atomic_load_n(&h->lfh, __ATOMIC_ACQUIRE)) {
         pthread_mutex_lock(&lfh->slabs_lock);
+        lfh->walk_slab = NULL;
+        lfh->walk_ptr = NULL;
         if (lfh->slabs_head) {
-            lfh_walk_region(lfh->slabs_head, next_idx, local);
-            if (is_lfh) *is_lfh = true;
+            size_t sw = 0;
+            if (!peek_inline(&lfh->slabs_head->sig, &sw)) *err = ERROR_NOACCESS;
+            else {
+                lfh_walk_region(lfh->slabs_head, next_idx, local);
+                if (is_lfh) *is_lfh = true;
+            }
         } else *err = ERROR_NO_MORE_ITEMS;
         pthread_mutex_unlock(&lfh->slabs_lock);
     } else *err = ERROR_NO_MORE_ITEMS;
@@ -4821,15 +4857,26 @@ static void lfh_walk_region(lfh_slab *s, BYTE idx, PROCESS_HEAP_ENTRY_ *e)
     e->Region.lpFirstBlock = lfh_slot_user(s, 0);
     e->Region.lpLastBlock = (uint8_t *)s + LFH_SLAB_HDR + (size_t)s->capacity * s->stride;
 }
-static void lfh_walk_slot(const xheap *h, lfh_slab *s, uint32_t slot_idx, BYTE reg_idx, PROCESS_HEAP_ENTRY_ *e)
+static inline uint32_t lfh_walk_limit(const xheap *h, const lfh_slab *s, uint32_t *bump_out)
+{
+    uint32_t bump = __atomic_load_n(&s->bump, __ATOMIC_ACQUIRE);
+    if (bump > s->capacity) bump = s->capacity;
+    *bump_out = bump;
+    return !h->is_process
+        ? (bump > 32u ? bump : (s->capacity < 32u ? s->capacity : 32u))
+        : bump;
+}
+static void lfh_walk_slot(const xheap *h, lfh_slab *s, uint32_t slot_idx, uint32_t bump, uint32_t walk_n, BYTE reg_idx, PROCESS_HEAP_ENTRY_ *e)
 {
     uint8_t *p = lfh_slot_user(s, slot_idx);
-    bool busy = slot_idx < s->bump && ((const size_t *)p)[-1] == heap_magic(p);
+    if (slot_idx + 1 < walk_n) __builtin_prefetch(p + s->stride - LFH_SLOT_HDR, 0, 1);
+    size_t magic = 0, n = s->cap;
+    bool busy = slot_idx < bump && peek_inline((const size_t *)p - 1, &magic) && magic == heap_magic(p);
+    if (busy && !peek_inline((const size_t *)p - 2, &n)) n = s->cap;
     if (!h->is_process) {
         size_t walk_sz = TT_64 ? (size_t)s->cap : (size_t)s->cap + 8;
         size_t hdr_ov = 2 * sizeof(void *);
         if (busy) {
-            size_t n = ((const size_t *)p)[-2];
             size_t ov = walk_sz > n ? walk_sz - n : 0;
             e->cbData = (DWORD)n;
             e->cbOverhead = (BYTE)(ov > 255 ? 255 : ov);
@@ -4838,7 +4885,6 @@ static void lfh_walk_slot(const xheap *h, lfh_slab *s, uint32_t slot_idx, BYTE r
             e->cbOverhead = (BYTE)hdr_ov;
         }
     } else {
-        size_t n = busy ? ((const size_t *)p)[-2] : s->cap;
         size_t ov = s->stride > n ? s->stride - n : 0;
         e->cbData = (DWORD)n;
         e->cbOverhead = (BYTE)(ov > 255 ? 255 : ov);
@@ -4847,18 +4893,6 @@ static void lfh_walk_slot(const xheap *h, lfh_slab *s, uint32_t slot_idx, BYTE r
     e->iRegionIndex = reg_idx;
     e->wFlags = busy ? PROCESS_HEAP_ENTRY_BUSY_ : 0;
     memset(&e->Block, 0, sizeof e->Block);
-}
-/* O(1) host-side LFH slab lookup (zero guest reads); returns slab with h->lfh->slabs_lock held, or NULL. */
-static lfh_slab *lfh_walk_lookup(xheap *h, const void *lpData)
-{
-    lfh_state *lfh = __atomic_load_n(&h->lfh, __ATOMIC_ACQUIRE);
-    if (!lfh) return NULL;
-    lfh_slab *cand = lfh_slab_of(lpData);
-    if (!cand) return NULL;
-    pthread_mutex_lock(&lfh->slabs_lock);
-    if (lfh_slab_set_contains(lfh, cand)) return cand;
-    pthread_mutex_unlock(&lfh->slabs_lock);
-    return NULL;
 }
 static BOOL heap_walk_impl(HANDLE heap, PROCESS_HEAP_ENTRY_ *e, bool *is_lfh_out)
 {
@@ -4886,28 +4920,89 @@ static BOOL heap_walk_impl(HANDLE heap, PROCESS_HEAP_ENTRY_ *e, bool *is_lfh_out
         }
         xtb_drain(h);
         if (lfh_tcache *tc = lfh_tc_have(h)) lfh_tc_flush(h, tc, false, true);   /* its never-used slots are no blocks */
+        if (lfh_state *lfh = __atomic_load_n(&h->lfh, __ATOMIC_ACQUIRE)) {
+            if (taken == XH_INNER) {
+                lfh->walk_slab = NULL;
+                lfh->walk_ptr = NULL;
+            } else {
+                pthread_mutex_lock(&lfh->slabs_lock);
+                lfh->walk_slab = NULL;
+                lfh->walk_ptr = NULL;
+                pthread_mutex_unlock(&lfh->slabs_lock);
+            }
+        }
         xh_consolidate(h);
         xh_walk_region(h, &h->seg0, 0, &local);
         h->walk_seg = &h->seg0;
         h->walk_seg_idx = 0;
     } else {
-        xseg *seg = xh_seg_match_cached(h, local.lpData, &idx);
         lfh_state *lfh = __atomic_load_n(&h->lfh, __ATOMIC_ACQUIRE);
-        lfh_slab *s = (!seg && lfh) ? lfh_walk_lookup(h, local.lpData) : NULL;
+        /* O(1) sequential LFH cursor fast path under HeapLock (taken == XH_INNER pins all live slabs:
+         * lfh_retire_slabs_ctx(compact=false) skips retirement while h->owner != 0, and compact=true /
+         * HeapUnlock / HeapDestroy serialize on h->inner). Skips slabs_lock, c->lock, slab_set hash
+         * lookup, xh_seg_match_cached, and 64-bit divisions for every in-slab step. */
+        if (lfh && taken == XH_INNER && !(local.wFlags & PROCESS_HEAP_REGION_)
+            && lfh->walk_slab && local.lpData == lfh->walk_ptr) {
+            lfh_slab *s = lfh->walk_slab;
+            size_t sw = 0;
+            if (!peek_inline(&s->sig, &sw)) {
+                lfh->walk_slab = NULL;
+                lfh->walk_ptr = NULL;
+                xh_leave(h, taken);
+                tt_set_last_error(ERROR_NOACCESS);
+                return FALSE;
+            }
+            uint32_t next_slot = lfh->walk_slot + 1;
+            uint32_t bump = 0, walk_n = lfh_walk_limit(h, s, &bump);
+            if (next_slot < walk_n) {
+                lfh_walk_slot(h, s, next_slot, bump, walk_n, local.iRegionIndex, &local);
+                lfh->walk_slot = next_slot;
+                lfh->walk_ptr = local.lpData;
+                xh_leave(h, taken);
+                memcpy(e, &local, sizeof local);
+                if (is_lfh_out) *is_lfh_out = true;
+                return TRUE;
+            }
+        }
+        xseg *seg = xh_seg_match_cached(h, local.lpData, &idx);
+        lfh_slab *s = NULL;
+        bool cursor_hit = false;
+        if (!seg && lfh) {
+            pthread_mutex_lock(&lfh->slabs_lock);
+            if (!(local.wFlags & PROCESS_HEAP_REGION_) && lfh->walk_slab && local.lpData == lfh->walk_ptr) {
+                s = lfh->walk_slab;
+                cursor_hit = true;
+            } else {
+                lfh_slab *cand = lfh_slab_of(local.lpData);
+                if (cand && lfh_slab_set_contains(lfh, cand)) s = cand;
+                else pthread_mutex_unlock(&lfh->slabs_lock);
+            }
+        }
         if (!seg && !s) seg = xh_seg_of_idx(h, local.lpData, &idx);
         if (s) {
-            if (s->cls >= LFH_NCLASSES || s->stride < LFH_SLOT_HDR) err = ERROR_INVALID_PARAMETER;
-            else if (!h->is_process && (local.wFlags & PROCESS_HEAP_REGION_)) {
+            size_t sw = 0;
+            if (!peek_inline(&s->sig, &sw)) {
+                lfh->walk_slab = NULL;
+                lfh->walk_ptr = NULL;
+                err = ERROR_NOACCESS;
+            } else if (s->cls >= LFH_NCLASSES || s->stride < LFH_SLOT_HDR) {
+                err = ERROR_INVALID_PARAMETER;
+            } else if (!h->is_process && (local.wFlags & PROCESS_HEAP_REGION_)) {
                 /* Private LFH heap: slots were already walked before seg0 uncommitted; advance through trailing LFH regions. */
+                lfh->walk_slab = NULL;
+                lfh->walk_ptr = NULL;
                 BYTE reg_idx = local.iRegionIndex;
                 lfh_slab *nxt = s->next_all;
-                if (nxt) { lfh_walk_region(nxt, (BYTE)(reg_idx + 1), &local); is_lfh = true; }
-                else err = ERROR_NO_MORE_ITEMS;
+                if (nxt) {
+                    size_t nsw = 0;
+                    if (!peek_inline(&nxt->sig, &nsw)) err = ERROR_NOACCESS;
+                    else { lfh_walk_region(nxt, (BYTE)(reg_idx + 1), &local); is_lfh = true; }
+                } else err = ERROR_NO_MORE_ITEMS;
             } else {
-                lfh_class *c = &lfh->cls[s->cls];
-                pthread_mutex_lock(&c->lock);
                 uint32_t next_slot = 0;
-                if (!(local.wFlags & PROCESS_HEAP_REGION_)) {
+                if (cursor_hit) {
+                    next_slot = lfh->walk_slot + 1;
+                } else if (!(local.wFlags & PROCESS_HEAP_REGION_)) {
                     uintptr_t start = (uintptr_t)s + LFH_SLAB_HDR + LFH_SLOT_HDR;
                     if ((uintptr_t)local.lpData < start) err = ERROR_INVALID_PARAMETER;
                     else {
@@ -4918,43 +5013,57 @@ static BOOL heap_walk_impl(HANDLE heap, PROCESS_HEAP_ENTRY_ *e, bool *is_lfh_out
                 }
                 if (!err) {
                     BYTE reg_idx = local.iRegionIndex;
-                    uint32_t walk_n = !h->is_process
-                        ? (s->bump > 32u ? s->bump : (s->capacity < 32u ? s->capacity : 32u))
-                        : s->bump;
+                    uint32_t bump = 0, walk_n = lfh_walk_limit(h, s, &bump);
                     if (next_slot < walk_n) {
-                        lfh_walk_slot(h, s, next_slot, reg_idx, &local);
+                        lfh_walk_slot(h, s, next_slot, bump, walk_n, reg_idx, &local);
+                        lfh->walk_slab = s;
+                        lfh->walk_slot = next_slot;
+                        lfh->walk_ptr = local.lpData;
                         is_lfh = true;
-                        pthread_mutex_unlock(&c->lock);
                     } else if (!h->is_process) {
                         lfh_slab *nxt = s->next_all;
-                        pthread_mutex_unlock(&c->lock);
                         if (nxt) {
-                            lfh_class *nc = &lfh->cls[nxt->cls];
-                            pthread_mutex_lock(&nc->lock);
-                            lfh_walk_slot(h, nxt, 0, reg_idx, &local);
-                            is_lfh = true;
-                            pthread_mutex_unlock(&nc->lock);
-                        } else if (h->seg0.reserved > h->seg0.size) {
-                            local.lpData = xh_seg_base(&h->seg0, h) + h->seg0.size;
-                            local.cbData = (DWORD)(h->seg0.reserved - h->seg0.size);
-                            local.cbOverhead = 0;
-                            local.iRegionIndex = 0;
-                            local.wFlags = PROCESS_HEAP_UNCOMMITTED_RANGE_;
-                            memset(&local.Region, 0, sizeof local.Region);
-                        } else if (h->seg0.next) {
-                            xh_walk_next_seg(h, h->seg0.next, 1, &local, &err, &is_lfh);
+                            size_t nsw = 0;
+                            if (!peek_inline(&nxt->sig, &nsw)) {
+                                lfh->walk_slab = NULL;
+                                lfh->walk_ptr = NULL;
+                                err = ERROR_NOACCESS;
+                            } else {
+                                uint32_t nbump = 0, nwalk_n = lfh_walk_limit(h, nxt, &nbump);
+                                lfh_walk_slot(h, nxt, 0, nbump, nwalk_n, reg_idx, &local);
+                                lfh->walk_slab = nxt;
+                                lfh->walk_slot = 0;
+                                lfh->walk_ptr = local.lpData;
+                                is_lfh = true;
+                            }
                         } else {
-                            lfh_walk_region(lfh->slabs_head, 1, &local);
-                            is_lfh = true;
+                            lfh->walk_slab = NULL;
+                            lfh->walk_ptr = NULL;
+                            if (h->seg0.reserved > h->seg0.size) {
+                                local.lpData = xh_seg_base(&h->seg0, h) + h->seg0.size;
+                                local.cbData = (DWORD)(h->seg0.reserved - h->seg0.size);
+                                local.cbOverhead = 0;
+                                local.iRegionIndex = 0;
+                                local.wFlags = PROCESS_HEAP_UNCOMMITTED_RANGE_;
+                                memset(&local.Region, 0, sizeof local.Region);
+                            } else if (h->seg0.next) {
+                                xh_walk_next_seg(h, h->seg0.next, 1, &local, &err, &is_lfh);
+                            } else if (lfh->slabs_head) {
+                                size_t hsw = 0;
+                                if (!peek_inline(&lfh->slabs_head->sig, &hsw)) err = ERROR_NOACCESS;
+                                else { lfh_walk_region(lfh->slabs_head, 1, &local); is_lfh = true; }
+                            } else err = ERROR_NO_MORE_ITEMS;
                         }
                     } else {
+                        lfh->walk_slab = NULL;
+                        lfh->walk_ptr = NULL;
                         lfh_slab *nxt = s->next_all;
-                        pthread_mutex_unlock(&c->lock);
-                        if (nxt) { lfh_walk_region(nxt, (BYTE)(reg_idx + 1), &local); is_lfh = true; }
-                        else err = ERROR_NO_MORE_ITEMS;
+                        if (nxt) {
+                            size_t nsw = 0;
+                            if (!peek_inline(&nxt->sig, &nsw)) err = ERROR_NOACCESS;
+                            else { lfh_walk_region(nxt, (BYTE)(reg_idx + 1), &local); is_lfh = true; }
+                        } else err = ERROR_NO_MORE_ITEMS;
                     }
-                } else {
-                    pthread_mutex_unlock(&c->lock);
                 }
             }
             pthread_mutex_unlock(&lfh->slabs_lock);
@@ -4993,11 +5102,19 @@ static BOOL heap_walk_impl(HANDLE heap, PROCESS_HEAP_ENTRY_ *e, bool *is_lfh_out
                         pthread_mutex_lock(&lfh->slabs_lock);
                         lfh_slab *first_s = lfh->slabs_head;
                         if (first_s) {
-                            lfh_class *fc = &lfh->cls[first_s->cls];
-                            pthread_mutex_lock(&fc->lock);
-                            lfh_walk_slot(h, first_s, 0, idx, &local);
-                            is_lfh = true;
-                            pthread_mutex_unlock(&fc->lock);
+                            size_t fsw = 0;
+                            if (!peek_inline(&first_s->sig, &fsw)) {
+                                lfh->walk_slab = NULL;
+                                lfh->walk_ptr = NULL;
+                                err = ERROR_NOACCESS;
+                            } else {
+                                uint32_t fbump = 0, fwalk_n = lfh_walk_limit(h, first_s, &fbump);
+                                lfh_walk_slot(h, first_s, 0, fbump, fwalk_n, idx, &local);
+                                lfh->walk_slab = first_s;
+                                lfh->walk_slot = 0;
+                                lfh->walk_ptr = local.lpData;
+                                is_lfh = true;
+                            }
                         }
                         pthread_mutex_unlock(&lfh->slabs_lock);
                         if (!first_s) {

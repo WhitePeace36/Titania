@@ -19652,3 +19652,6 @@ src/rtworkq.cpp                       ^test_h24_unwind_b4_1440\b
 src/security_access.cpp               ^test_h24_unwind_b4_1440\b
 src/sync.cpp                          ^test_h24_unwind_b4_1440\b
 tests/test_h24_unwind_b4_1440.c       ^test_h24_unwind_b4_1440\b
+# test_bdo_lfh_walk_1440: BDO LFH HeapWalk O(1) cursor + fault-safe locked LFH header reads
+src/kernel32_heap.cpp                 ^test_bdo_lfh_walk_1440\b
+tests/test_bdo_lfh_walk_1440.c        ^test_bdo_lfh_walk_1440\b
