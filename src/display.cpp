@@ -13,6 +13,7 @@
 #include "util/gpu_name.h"
 #include "util/poll_eintr.h"
 #include "util/runtime_exe.h"
+#include "util/try_alloc.h"
 #include <vulkan/vulkan.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -973,39 +974,45 @@ static void probe_vk_gpu_names(std::vector<vk_gpu_name_rec> &out)
     auto enum_ext = (PFN_vkEnumerateDeviceExtensionProperties)gipa(inst, "vkEnumerateDeviceExtensionProperties");
     uint32_t n = 0;
     if (enum_pd && enum_pd(inst, &n, NULL) == VK_SUCCESS && n > 0) {
-        if (n > 32) n = 32;
-        std::vector<VkPhysicalDevice> pds(n);
-        VkResult er = enum_pd(inst, &n, pds.data());
-        if (er == VK_SUCCESS || er == VK_INCOMPLETE) {
-            pds.resize(n);
-            for (VkPhysicalDevice pd : pds) {
-                bool have_pci = false;
-                if (enum_ext && get_p2) {
-                    uint32_t ne = 0;
-                    if (enum_ext(pd, NULL, &ne, NULL) == VK_SUCCESS && ne > 0) {
-                        std::vector<VkExtensionProperties> exts(ne);
-                        if (enum_ext(pd, NULL, &ne, exts.data()) == VK_SUCCESS) {
-                            for (uint32_t i = 0; i < ne && i < exts.size(); i++)
-                                if (!strcmp(exts[i].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)) { have_pci = true; break; }
+        std::vector<VkPhysicalDevice> pds;
+        if (tt::try_vec_grow(pds, (size_t)n)) {
+            pds.resize((size_t)n);
+            VkResult er = enum_pd(inst, &n, pds.data());
+            if (er == VK_SUCCESS || er == VK_INCOMPLETE) {
+                if ((size_t)n > pds.size()) n = (uint32_t)pds.size();
+                pds.resize((size_t)n);
+                for (VkPhysicalDevice pd : pds) {
+                    bool have_pci = false;
+                    if (enum_ext && get_p2) {
+                        uint32_t ne = 0;
+                        if (enum_ext(pd, NULL, &ne, NULL) == VK_SUCCESS && ne > 0) {
+                            std::vector<VkExtensionProperties> exts;
+                            if (tt::try_vec_grow(exts, (size_t)ne)) {
+                                exts.resize((size_t)ne);
+                                if (enum_ext(pd, NULL, &ne, exts.data()) == VK_SUCCESS) {
+                                    for (uint32_t i = 0; i < ne && i < exts.size(); i++)
+                                        if (!strcmp(exts[i].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)) { have_pci = true; break; }
+                                }
+                            }
                         }
                     }
+                    VkPhysicalDevicePCIBusInfoPropertiesEXT pci = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT, NULL, 0, 0, 0, 0 };
+                    VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, have_pci ? &pci : NULL, {} };
+                    if (get_p2) get_p2(pd, &p2);
+                    else if (get_p) get_p(pd, &p2.properties);
+                    else continue;
+                    if (!p2.properties.deviceName[0]) continue;
+                    vk_gpu_name_rec r = {};
+                    r.vendor = p2.properties.vendorID;
+                    r.device = p2.properties.deviceID;
+                    r.device_type = (uint32_t)p2.properties.deviceType;
+                    if (have_pci) {
+                        r.has_pci = 1;
+                        r.domain = pci.pciDomain; r.bus = pci.pciBus; r.dev = pci.pciDevice; r.func = pci.pciFunction;
+                    }
+                    snprintf(r.name, sizeof r.name, "%s", p2.properties.deviceName);
+                    if (tt::try_vec_grow(out, out.size() + 1)) out.push_back(r);
                 }
-                VkPhysicalDevicePCIBusInfoPropertiesEXT pci = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT, NULL, 0, 0, 0, 0 };
-                VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, have_pci ? &pci : NULL, {} };
-                if (get_p2) get_p2(pd, &p2);
-                else if (get_p) get_p(pd, &p2.properties);
-                else continue;
-                if (!p2.properties.deviceName[0]) continue;
-                vk_gpu_name_rec r = {};
-                r.vendor = p2.properties.vendorID;
-                r.device = p2.properties.deviceID;
-                r.device_type = (uint32_t)p2.properties.deviceType;
-                if (have_pci) {
-                    r.has_pci = 1;
-                    r.domain = pci.pciDomain; r.bus = pci.pciBus; r.dev = pci.pciDevice; r.func = pci.pciFunction;
-                }
-                snprintf(r.name, sizeof r.name, "%s", p2.properties.deviceName);
-                out.push_back(r);
             }
         }
     }
@@ -1036,10 +1043,14 @@ int tt_vk_gpu_names_main(void)
     }
     std::vector<vk_gpu_name_rec> recs;
     probe_vk_gpu_names(recs);
-    if (recs.size() > 32) recs.resize(32);
+    size_t body_bytes = 0;
+    if (recs.size() > UINT32_MAX || !tt::checked_mul(recs.size(), sizeof(vk_gpu_name_rec), &body_bytes)) {
+        close(out_fd);
+        _exit(1);
+    }
     vk_gpu_pipe_hdr hdr = { VK_GPU_PIPE_MAGIC, (uint32_t)recs.size() };
     bool ok = tt_write_all_fd(out_fd, &hdr, sizeof hdr) &&
-              (recs.empty() || tt_write_all_fd(out_fd, recs.data(), recs.size() * sizeof(vk_gpu_name_rec)));
+              (recs.empty() || tt_write_all_fd(out_fd, recs.data(), body_bytes));
     close(out_fd);
     _exit(ok ? 0 : 1);
 }
@@ -1057,23 +1068,20 @@ static void probe_vk_gpu_names_child(std::vector<vk_gpu_name_rec> &out)
     env.push_back(nods); env.push_back(nowl); env.push_back(nullptr);
     char a0[] = "titania", a1[] = "--vk-gpu-names";
     char *argv[] = { a0, a1, nullptr };
-    constexpr size_t buf_cap = sizeof(vk_gpu_pipe_hdr) + 32 * sizeof(vk_gpu_name_rec) + 1;
-    uint8_t *buf = (uint8_t *)malloc(buf_cap);
-    if (!buf) return;
     int fd[2];
-    if (pipe2(fd, O_CLOEXEC)) { free(buf); return; }
+    if (pipe2(fd, O_CLOEXEC)) return;
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, fd[1], 1);
     pid_t pid = -1;
     if (!posix_spawn(&pid, tt_runtime_binary_path(), &fa, nullptr, argv, env.data())) {
         close(fd[1]); fd[1] = -1;
-        size_t n = 0;
+        tt::TryBuf buf;
         bool eof = false;
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         uint64_t dl_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + 10000000000ull;
-        while (n < buf_cap) {
+        for (;;) {
             clock_gettime(CLOCK_MONOTONIC, &ts);
             uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
             if (now_ns >= dl_ns) break;
@@ -1083,25 +1091,30 @@ static void probe_vk_gpu_names_child(std::vector<vk_gpu_name_rec> &out)
             int pr = tt_poll_fd_eintr(fd[0], POLLIN, wait_ms);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
             if (pr <= 0) break;
+            uint8_t chunk[4096];
             ssize_t r;
             tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            do { r = read(fd[0], buf + n, buf_cap - n); } while (r < 0 && errno == EINTR);
+            do { r = read(fd[0], chunk, sizeof chunk); } while (r < 0 && errno == EINTR);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
             if (r == 0) { eof = true; break; }
             if (r < 0) break;
-            n += (size_t)r;
+            if (!buf.append(chunk, (size_t)r)) break;
         }
         if (!eof) kill(pid, SIGKILL);
         tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
-        if (eof && n >= sizeof(vk_gpu_pipe_hdr)) {
+        if (eof && buf.size() >= sizeof(vk_gpu_pipe_hdr)) {
             vk_gpu_pipe_hdr hdr;
-            memcpy(&hdr, buf, sizeof hdr);
-            if (hdr.magic == VK_GPU_PIPE_MAGIC && hdr.count <= 32 &&
-                n == sizeof hdr + (size_t)hdr.count * sizeof(vk_gpu_name_rec)) {
+            memcpy(&hdr, buf.data(), sizeof hdr);
+            size_t body_bytes = 0, total_bytes = 0;
+            if (hdr.magic == VK_GPU_PIPE_MAGIC &&
+                tt::checked_mul((size_t)hdr.count, sizeof(vk_gpu_name_rec), &body_bytes) &&
+                tt::checked_add(sizeof hdr, body_bytes, &total_bytes) &&
+                buf.size() == total_bytes &&
+                tt::try_vec_grow(out, (size_t)hdr.count)) {
                 out.resize(hdr.count);
-                if (hdr.count) memcpy(out.data(), buf + sizeof hdr, (size_t)hdr.count * sizeof(vk_gpu_name_rec));
+                if (hdr.count) memcpy(out.data(), (const uint8_t *)buf.data() + sizeof hdr, body_bytes);
                 for (auto &r : out) r.name[sizeof r.name - 1] = 0;
             }
         }
@@ -1109,7 +1122,6 @@ static void probe_vk_gpu_names_child(std::vector<vk_gpu_name_rec> &out)
     posix_spawn_file_actions_destroy(&fa);
     close(fd[0]);
     if (fd[1] >= 0) close(fd[1]);
-    free(buf);
 }
 
 static const std::vector<vk_gpu_name_rec> &vk_gpu_names_cached(void)
@@ -1130,29 +1142,35 @@ static const std::vector<vk_gpu_name_rec> &vk_gpu_names_cached(void)
     const std::string rt_path = (rt && *rt) ? (std::string(rt) + "/" + cache_name) : std::string();
     std::vector<uint8_t> raw;
     bool hit = false;
-    const bool read_ok = !rt_path.empty() ? tt_cache_read_file(rt_path.c_str(), 1, raw, 64u << 10) : tt_cache_read(cache_name, 1, raw);
+    const bool read_ok = !rt_path.empty() ? tt_cache_read_file(rt_path.c_str(), 1, raw) : tt_cache_read(cache_name, 1, raw);
     if (have_bid && read_ok && raw.size() >= sizeof(tt_cache_head) + sizeof(vk_gpu_cache_hdr)) {
         const uint8_t *body = raw.data() + sizeof(tt_cache_head);
         size_t blen = raw.size() - sizeof(tt_cache_head);
         vk_gpu_cache_hdr hdr;
         memcpy(&hdr, body, sizeof hdr);
-        if (!memcmp(hdr.boot, bid, 36) && hdr.env_hash == eh && hdr.count <= 32 &&
-            blen == sizeof hdr + (size_t)hdr.count * sizeof(vk_gpu_name_rec)) {
+        size_t body_bytes = 0, total_bytes = 0;
+        if (!memcmp(hdr.boot, bid, 36) && hdr.env_hash == eh &&
+            tt::checked_mul((size_t)hdr.count, sizeof(vk_gpu_name_rec), &body_bytes) &&
+            tt::checked_add(sizeof hdr, body_bytes, &total_bytes) &&
+            blen == total_bytes &&
+            tt::try_vec_grow(*list, (size_t)hdr.count)) {
             list->resize(hdr.count);
-            if (hdr.count) memcpy(list->data(), body + sizeof hdr, (size_t)hdr.count * sizeof(vk_gpu_name_rec));
+            if (hdr.count) memcpy(list->data(), body + sizeof hdr, body_bytes);
             for (auto &r : *list) r.name[sizeof r.name - 1] = 0;
             hit = true;
         }
     }
     if (!hit) {
         probe_vk_gpu_names_child(*list);
-        if (have_bid && !list->empty() && list->size() <= 32) {
+        size_t body_bytes = 0;
+        if (have_bid && !list->empty() && list->size() <= UINT32_MAX &&
+            tt::checked_mul(list->size(), sizeof(vk_gpu_name_rec), &body_bytes)) {
             vk_gpu_cache_hdr hdr = {};
             memcpy(hdr.boot, bid, 36);
             hdr.count = (uint32_t)list->size();
             hdr.env_hash = eh;
             std::string buf((const char *)&hdr, sizeof hdr);
-            if (!list->empty()) buf.append((const char *)list->data(), list->size() * sizeof(vk_gpu_name_rec));
+            buf.append((const char *)list->data(), body_bytes);
             if (!rt_path.empty()) tt_cache_write_file(rt_path.c_str(), 1, buf, 0600);
             else tt_cache_write(cache_name, 1, buf);
         }

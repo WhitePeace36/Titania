@@ -20162,3 +20162,11 @@ src/dwrite.cpp                        ^test_steam_blur_v4_1440\b
 src/user32_display.cpp                ^test_steam_blur_v4_1440\b
 src/registry.cpp                      ^test_steam_blur_v4_1440\b
 tests/test_steam_blur_v4_1440.c       ^test_steam_blur_v4_1440\b
+src/comctl32.cpp                      ^test_h29_dwrite_ui_caps_1440\b
+src/dwrite.cpp                        ^test_h29_dwrite_ui_caps_1440\b
+src/dwrite_layout.cpp                 ^test_h29_dwrite_ui_caps_1440\b
+src/user32_mag_desk_ime_ext.cpp       ^test_h29_dwrite_ui_caps_1440\b
+src/user32_xproc.cpp                  ^test_h29_dwrite_ui_caps_1440\b
+src/d3drm.cpp                         ^test_h29_dwrite_ui_caps_1440\b
+src/display.cpp                       ^test_h29_dwrite_ui_caps_1440\b
+tests/test_h29_dwrite_ui_caps_1440.c  ^test_h29_dwrite_ui_caps_1440\b

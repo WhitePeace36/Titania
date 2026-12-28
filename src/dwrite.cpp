@@ -3167,7 +3167,7 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
 HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, int grid_fit, bool grayscale, FLOAT ox, FLOAT oy, IDWriteGlyphRunAnalysis **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-    *out = NULL;
+    if (!tt_poke(out, (IDWriteGlyphRunAnalysis *)NULL)) return E_INVALIDARG;
     if (!app_run || !tt_mem_readable(app_run, sizeof *app_run)) return E_INVALIDARG;
     if (t && !tt_mem_readable(t, sizeof *t)) return E_INVALIDARG;
     DWRITE_GLYPH_RUN_ own;
@@ -3238,7 +3238,10 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
     a->render_mode = mode;
     a->is_grayscale = grayscale;
     FLOAT px = run->fontEmSize * ppd;
-    if (!(px > 0) || !run->glyphCount) { *out = a; return S_OK; }
+    if (!(px > 0) || !run->glyphCount) {
+        if (!tt_poke(out, static_cast<IDWriteGlyphRunAnalysis *>(a))) { a->Release(); return E_INVALIDARG; }
+        return S_OK;
+    }
     if (px > 16384.0f) px = 16384.0f;
     bool side = run->isSideways;
     /* Fold DPI/zoom transform scale into char_sz when hinting so FreeType hints at actual device ppem. */
@@ -3249,7 +3252,10 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
             hint_scale = sc;
     }
     FT_F26Dot6 char_sz = (FT_F26Dot6)lround((double)px * hint_scale * 64.0);
-    if (char_sz <= 0) { *out = a; return S_OK; }
+    if (char_sz <= 0) {
+        if (!tt_poke(out, static_cast<IDWriteGlyphRunAnalysis *>(a))) { a->Release(); return E_INVALIDARG; }
+        return S_OK;
+    }
     auto clamp_fixed = [](double v) -> FT_Fixed {
         double s = v * 65536.0;
         if (s < -2147483000.0) s = -2147483000.0;
@@ -3351,7 +3357,7 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
         FT_Set_Transform(f, NULL, NULL);
     }
     if (oom) { a->Release(); return E_OUTOFMEMORY; }
-    *out = a;
+    if (!tt_poke(out, static_cast<IDWriteGlyphRunAnalysis *>(a))) { a->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -4250,7 +4256,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     HRESULT WINAPI CreateNumberSubstitution(int method, const WCHAR *locale, BOOL ignore, void **s) override { return dwrite_create_number_substitution(method, locale, ignore, s); }
     HRESULT WINAPI CreateGlyphRunAnalysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, FLOAT x, FLOAT y, IDWriteGlyphRunAnalysis **a) override
     {
-        if (!a) return E_INVALIDARG;
+        if (!a || !tt_mem_writable(a, sizeof *a)) return E_INVALIDARG;
         return build_analysis(run, ppd, t, mode, measuring, 0 /* DEFAULT */, false, x, y, a);
     }
 
@@ -4289,8 +4295,8 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     }
     HRESULT WINAPI CreateGlyphRunAnalysis(const DWRITE_GLYPH_RUN_ *run, const DWRITE_MATRIX_ *t, int mode, int measuring, int grid_fit, int antialias, FLOAT x, FLOAT y, IDWriteGlyphRunAnalysis **a) override
     {
-        if (!a) return E_INVALIDARG;
-        *a = NULL;
+        if (!a || !tt_mem_writable(a, sizeof *a)) return E_INVALIDARG;
+        if (!tt_poke(a, (IDWriteGlyphRunAnalysis *)NULL)) return E_INVALIDARG;
         if (grid_fit < 0 || grid_fit > 2 || antialias < 0 || antialias > 1) return E_INVALIDARG;
         return build_analysis(run, 1.0f, t, mode, measuring, grid_fit, antialias == 1 /* GRAYSCALE */, x, y, a);
     }
@@ -4298,8 +4304,8 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     /* ---- IDWriteFactory3 */
     HRESULT WINAPI CreateGlyphRunAnalysis(const DWRITE_GLYPH_RUN_ *run, const DWRITE_MATRIX_ *t, DWRITE_RENDERING_MODE1_ mode, int measuring, int grid_fit, int antialias, FLOAT x, FLOAT y, IDWriteGlyphRunAnalysis **a) override
     {
-        if (!a) return E_INVALIDARG;
-        *a = NULL;
+        if (!a || !tt_mem_writable(a, sizeof *a)) return E_INVALIDARG;
+        if (!tt_poke(a, (IDWriteGlyphRunAnalysis *)NULL)) return E_INVALIDARG;
         int m = (int)mode;
         if (grid_fit < 0 || grid_fit > 2 || antialias < 0 || antialias > 1 || m < 1 || m > 7 || m == 6) return E_INVALIDARG;
         if (m == 7) m = 5;   /* NATURAL_SYMMETRIC_DOWNSAMPLED rasterizes symmetrically */

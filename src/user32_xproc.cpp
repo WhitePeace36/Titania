@@ -218,27 +218,30 @@ static bool xm_wait_reply(int fd, UINT flags, UINT timeout, tt_xm_hdr *rep, std:
     return trybuf_to_vec(*tb_box.p, out);
 }
 /* Cross-process WM_DDE_EXECUTE allocates a receiver-local HGLOBAL copy (g); map g -> sender's
- * original HGLOBAL so WM_DDE_ACK restores the exact handle the client expects (bounded FIFO). */
-static constexpr size_t DDE_EXEC_MAX = 256;
+ * original HGLOBAL so WM_DDE_ACK restores the exact handle the client expects. */
 struct dde_exec_entry { uint64_t local, orig; };
 static pthread_mutex_t dde_exec_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<dde_exec_entry> *dde_exec_map;
 
-static void dde_exec_put(void *local, uint64_t orig)
+static bool dde_exec_put(void *local, uint64_t orig)
 {
-    if (!local || !orig) return;
+    if (!local || !orig) return true;
     uint64_t key = (uint64_t)(uintptr_t)local;
     pthread_mutex_lock(&dde_exec_lock);
     if (!dde_exec_map) {
         dde_exec_map = new (std::nothrow) std::vector<dde_exec_entry>();
-        if (!dde_exec_map) { pthread_mutex_unlock(&dde_exec_lock); return; }
+        if (!dde_exec_map) { pthread_mutex_unlock(&dde_exec_lock); return false; }
     }
     for (auto &e : *dde_exec_map) {
-        if (e.local == key) { e.orig = orig; pthread_mutex_unlock(&dde_exec_lock); return; }
+        if (e.local == key) { e.orig = orig; pthread_mutex_unlock(&dde_exec_lock); return true; }
     }
-    if (dde_exec_map->size() >= DDE_EXEC_MAX) dde_exec_map->erase(dde_exec_map->begin());
+    if (!tt::try_vec_grow(*dde_exec_map, dde_exec_map->size() + 1)) {
+        pthread_mutex_unlock(&dde_exec_lock);
+        return false;
+    }
     dde_exec_map->push_back({ key, orig });
     pthread_mutex_unlock(&dde_exec_lock);
+    return true;
 }
 static bool dde_exec_lookup(uint64_t local, uint64_t *orig_out)
 {
@@ -260,8 +263,13 @@ static bool dde_exec_erase(void *local)
     bool erased = false;
     pthread_mutex_lock(&dde_exec_lock);
     if (dde_exec_map) {
-        for (auto it = dde_exec_map->begin(); it != dde_exec_map->end(); ++it) {
-            if (it->local == key) { dde_exec_map->erase(it); erased = true; break; }
+        for (size_t i = 0; i < dde_exec_map->size(); ++i) {
+            if ((*dde_exec_map)[i].local == key) {
+                (*dde_exec_map)[i] = dde_exec_map->back();
+                dde_exec_map->pop_back();
+                erased = true;
+                break;
+            }
         }
     }
     pthread_mutex_unlock(&dde_exec_lock);
@@ -1689,7 +1697,7 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
                 if (sz > 0) memcpy(g, d + 8, sz);
                 alloc_g = g;
                 post_lp = (LPARAM)g;
-                dde_exec_put(g, orig);
+                if (!dde_exec_put(g, orig)) { cleanup_dde(); r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
             } else break;
         }
         /* parameters that point at memory: refused here, too (H1: they arrived with the sender's address) */

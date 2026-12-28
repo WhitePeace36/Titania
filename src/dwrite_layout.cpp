@@ -2833,16 +2833,33 @@ HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOA
 {
     using namespace tt_dwrite_layout;
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-    *out = NULL;
+    if (!tt_poke(out, (void *)NULL)) return E_INVALIDARG;
     if (!format || !s || !(w >= 0) || !(h >= 0)) return E_INVALIDARG;
+    size_t sb = 0;
+    if (len) {
+        if (!tt_mem_readable(s, sizeof(WCHAR))) return E_INVALIDARG;
+        size_t chars = 0, ab = 0;
+        if ((size_t)len > std::u16string().max_size() ||
+            !tt::checked_mul((size_t)len, sizeof(WCHAR), &sb) ||
+            !tt::checked_add((size_t)len, (size_t)1, &chars) ||
+            !tt::checked_mul(chars, sizeof(char16_t), &ab) ||
+            !tt::can_alloc_hw(ab))
+            return E_OUTOFMEMORY;
+        if (!tt_mem_readable(s, sb)) return E_INVALIDARG;
+    }
+    DWRITE_MATRIX_ xform = {};
+    if (t && !tt_peek_copy(&xform, t, sizeof xform)) return E_INVALIDARG;
     auto *l = new (std::nothrow) TextLayout();
     if (!l || !l->L.get()) { if (l) l->Release(); return E_OUTOFMEMORY; }
     {
         tt::UnwindUndo l_undo(l, [](void *p) { static_cast<TextLayout *>(p)->Release(); });
         if (HRESULT hr = read_format((IDWriteTextFormat *)format, l->fd)) { l_undo.end(); l->Release(); return hr; }
-        if (len && !dwrite_copy_text(l->text, s, len)) { l_undo.end(); l->Release(); return E_OUTOFMEMORY; }
+        if (len) {
+            if (!tt::try_str_reset_resize(l->text, (size_t)len)) { l_undo.end(); l->Release(); return E_OUTOFMEMORY; }
+            if (!tt_peek_copy(&l->text[0], s, sb)) { l_undo.end(); l->Release(); return E_INVALIDARG; }
+        }
         l->maxw = w; l->maxh = h; l->mode = mode; l->ppd = ppd > 0 ? ppd : 1;
-        if (t) { l->xform = *t; l->has_xform = true; }
+        if (t) { l->xform = xform; l->has_xform = true; }
         Props p;
         p.coll = l->fd.coll; p.family = l->fd.family; p.locale = l->fd.locale;
         p.weight = l->fd.weight; p.style = l->fd.style; p.stretch = l->fd.stretch; p.size = l->fd.size;

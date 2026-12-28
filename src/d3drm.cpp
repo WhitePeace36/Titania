@@ -3905,18 +3905,40 @@ public:
         HRESULT WINAPI AddFacesIndexed(DWORD, DWORD *indices, DWORD *idx_first, DWORD *cnt) override
         {
             if (!indices || !idx_first || !cnt) return E_INVALIDARG;
-            if (!tt_mem_readable(idx_first, 4) || !tt_mem_readable(cnt, 4)) return E_INVALIDARG;
-            DWORD first = *idx_first, count = *cnt;
+            DWORD first = 0, count = 0;
+            if (!tt_peek_copy(&first, idx_first, sizeof first) || !tt_peek_copy(&count, cnt, sizeof count))
+                return E_INVALIDARG;
             if (count == 0) return D3DRM_OK_;
-            if (count > 0x100000u || !tt_probe_read_array(indices, count, sizeof(DWORD))) return E_INVALIDARG;
-            std::vector<DWORD> raw(indices, indices + count);
-            tt::ScopedLock l(b->st_.mu);
-            size_t pos = 0;
-            while (pos < raw.size()) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)count, sizeof(DWORD), &bytes) || !tt_mem_readable(indices, bytes))
+                return E_INVALIDARG;
+            std::vector<DWORD> raw;
+            if (!tt::try_vec_grow(raw, (size_t)count)) return E_OUTOFMEMORY;
+            raw.resize((size_t)count);
+            if (!tt_peek_copy(raw.data(), indices, bytes)) return E_INVALIDARG;
+            size_t nfaces = 0;
+            for (size_t pos = 0; pos < raw.size(); ) {
                 DWORD n = raw[pos++];
                 if (n == 0) break;
                 if (n > raw.size() - pos) return D3DRMERR_BADVALUE_;
+                pos += n;
+                nfaces++;
+            }
+            if (!nfaces) return D3DRM_OK_;
+            tt::ScopedLock l(b->st_.mu);
+            size_t total = 0;
+            if (!tt::checked_add(b->loaded_faces_.size(), nfaces, &total) ||
+                !tt::try_vec_grow(b->loaded_faces_, total))
+                return E_OUTOFMEMORY;
+            size_t orig_faces = b->loaded_faces_.size();
+            for (size_t pos = 0; pos < raw.size(); ) {
+                DWORD n = raw[pos++];
+                if (n == 0) break;
                 LoadedFace lf;
+                if (!tt::try_vec_grow(lf.vidx, (size_t)n)) {
+                    b->loaded_faces_.resize(orig_faces);
+                    return E_OUTOFMEMORY;
+                }
                 for (DWORD k = 0; k < n; ++k) lf.vidx.push_back(first + raw[pos++]);
                 b->loaded_faces_.push_back(std::move(lf));
             }

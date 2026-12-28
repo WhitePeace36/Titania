@@ -1337,7 +1337,7 @@ static bool get_desktop_id_internal(HANDLE hDesktop, ULONG_PTR *pDesktopId)
             id = it->second;
         } else {
             id = g_next_desktop_id++;
-            if (g_desktop_ids.size() < 256u) g_desktop_ids[name] = id;
+            g_desktop_ids[name] = id;
         }
     }
     memcpy(pDesktopId, &id, sizeof(id));
@@ -1419,7 +1419,7 @@ static WINAPI BOOL tt_LockWindowStation(HANDLE hWinSta)
         auto it = g_winsta_lock_counts.find(ws_name);
         if (it != g_winsta_lock_counts.end()) {
             it->second++;
-        } else if (g_winsta_lock_counts.size() < 256u) {
+        } else {
             g_winsta_lock_counts[ws_name] = 1u;
         }
     }

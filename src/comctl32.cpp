@@ -2102,29 +2102,31 @@ static void comboex_send_endedit(comboex_state *s, int sel, int why)
     auto pSm = u32<sm_t>("SendMessageW");
     auto pId = u32<gci_t>("GetDlgCtrlID");
     if (!pSm) return;
-    std::u16string txt;
-    if (sel >= 0 && sel < (int)s->items.size() && s->items[(size_t)sel].has_text)
-        txt = s->items[(size_t)sel].text;
-    else if (s->edit) {
-        WCHAR buf[260] = {};
-        int n = (int)pSm(s->edit, 0x000D /* WM_GETTEXT */, 260, (LPARAM)buf);
-        if (n > 0) txt.assign((const char16_t *)buf, (size_t)std::min(n, 259));   /* the edit can be subclassed: any answer */
-    }
     UINT_PTR id = pId ? (UINT_PTR)pId(s->hwnd) : 0;
+    WCHAR wbuf[260] = {};
+    const WCHAR *src = nullptr;
+    size_t slen = 0;
+    if (sel >= 0 && sel < (int)s->items.size() && s->items[(size_t)sel].has_text) {
+        src = (const WCHAR *)s->items[(size_t)sel].text.data();
+        slen = s->items[(size_t)sel].text.size();
+    } else if (s->edit) {
+        int n = (int)pSm(s->edit, 0x000D /* WM_GETTEXT */, 260, (LPARAM)wbuf);
+        if (n > 0) { src = wbuf; slen = (size_t)std::min(n, 259); }   /* the edit can be subclassed: any answer */
+    }
     if (s->unicode) {
         NMCBEENDEDITW_ nm = {};
         nm.hdr = { s->hwnd, id, (UINT)-806 /* CBEN_ENDEDITW */ };
         nm.fChanged = TRUE; nm.iNewSelection = sel; nm.iWhy = why;
-        size_t n = std::min<size_t>(txt.size(), 259);
-        if (n) memcpy(nm.szText, txt.data(), n * sizeof(WCHAR));
+        size_t n = std::min<size_t>(slen, 259);
+        if (n) memcpy(nm.szText, src, n * sizeof(WCHAR));
         nm.szText[n] = 0;
         pSm(par, 0x004E /* WM_NOTIFY */, id, (LPARAM)&nm);
     } else {
         NMCBEENDEDITA_ nm = {};
         nm.hdr = { s->hwnd, id, (UINT)-805 /* CBEN_ENDEDITA */ };
         nm.fChanged = TRUE; nm.iNewSelection = sel; nm.iWhy = why;
-        if (!txt.empty())
-            tt_utf16_to_acp_cut((const WCHAR *)txt.data(), txt.size(), nm.szText, sizeof nm.szText);
+        if (slen)
+            tt_utf16_to_acp_cut(src, slen, nm.szText, sizeof nm.szText);
         pSm(par, 0x004E /* WM_NOTIFY */, id, (LPARAM)&nm);
     }
 }
