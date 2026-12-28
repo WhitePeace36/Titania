@@ -989,7 +989,7 @@ static void test_explorer(void)
                     /* IShellView::GetItemObject = slot 15 */
                     void *dobj = NULL, *dobj_all = NULL, *bg = NULL;
                     hr = ((HRESULT (WINAPI *)(void *, UINT, const GUID *, void **))svvt[15])(sv, 1 /* SVGIO_SELECTION */, &IID_IDataObject_, &dobj);
-                    CHECK(hr == S_OK && dobj != NULL, "GetItemObject(SVGIO_SELECTION, IDataObject) hr=0x%lx", (unsigned long)hr);
+                    CHECK(FAILED(hr) && dobj == NULL, "GetItemObject(SVGIO_SELECTION empty, IDataObject) hr=0x%lx", (unsigned long)hr);
                     if (dobj) ((ULONG (WINAPI *)(void *))(*(void ***)dobj)[2])(dobj);
 
                     hr = ((HRESULT (WINAPI *)(void *, UINT, const GUID *, void **))svvt[15])(sv, 2 /* SVGIO_ALLVIEW */, &IID_IDataObject_, &dobj_all);

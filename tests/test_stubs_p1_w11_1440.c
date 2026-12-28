@@ -597,7 +597,7 @@ static void test_s34_16_shell_menu(void)
         if (SUCCEEDED(IContextMenu_QueryInterface(cm, &kIID_IContextMenu3_, (void **)&cm3)) && cm3) {
             LRESULT lres = 99;
             hr = IContextMenu3_HandleMenuMsg2(cm3, WM_MENUCHAR, 0, 0, &lres);
-            CHECK(hr == S_OK && lres == 0, "16: HandleMenuMsg2(WM_MENUCHAR) hr=0x%08lx lres=%ld",
+            CHECK(hr == E_FAIL && lres == 0, "16: HandleMenuMsg2(WM_MENUCHAR) hr=0x%08lx lres=%ld",
                   (unsigned long)hr, (long)lres);
             IContextMenu3_Release(cm3);
         }
@@ -634,8 +634,15 @@ static void test_s34_16_shell_menu(void)
         GetTempPathW(MAX_PATH, tmp);
         swprintf(res_dll, MAX_PATH, L"%stt_menu_res_%lu.exe", tmp, (unsigned long)GetCurrentProcessId());
         if (CopyFileW(exe_path, res_dll, FALSE)) {
-            /* Standard MENUHEADER (version=0, cbHeaderSize=0) + 2 normal items: id=1 "Alpha", id=2 "Beta" (MF_END=0x80) */
-            static const WORD menu_res[] = {
+            /* Popup RT_MENU (id=777): MENUHEADER + POPUP(MF_POPUP|MF_END=0x90) containing 2 items: id=1 "Alpha", id=2 "Beta" (MF_END=0x80) */
+            static const WORD menu_res_popup[] = {
+                0, 0,                           /* MENUHEADER */
+                0x0090, 'P', 0,                 /* MF_POPUP | MF_END */
+                0x0000, 1, 'A','l','p','h','a', 0,
+                0x0080, 2, 'B','e','t','a', 0
+            };
+            /* Flat RT_MENU (id=778): no popup submenu -> Win11 CDefFolderMenu_MergeMenu rejects (returns 0, cnt=0) */
+            static const WORD menu_res_flat[] = {
                 0, 0,                           /* MENUHEADER */
                 0x0000, 1, 'A','l','p','h','a', 0,
                 0x0080, 2, 'B','e','t','a', 0
@@ -643,7 +650,9 @@ static void test_s34_16_shell_menu(void)
             HANDLE hUpd = BeginUpdateResourceW(res_dll, FALSE);
             if (hUpd) {
                 UpdateResourceW(hUpd, MAKEINTRESOURCEW(4) /* RT_MENU */, MAKEINTRESOURCEW(777), MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
-                                (void *)menu_res, sizeof(menu_res));
+                                (void *)menu_res_popup, sizeof(menu_res_popup));
+                UpdateResourceW(hUpd, MAKEINTRESOURCEW(4) /* RT_MENU */, MAKEINTRESOURCEW(778), MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
+                                (void *)menu_res_flat, sizeof(menu_res_flat));
                 EndUpdateResourceW(hUpd, FALSE);
             }
             HMODULE hRes = LoadLibraryExW(res_dll, NULL, LOAD_LIBRARY_AS_DATAFILE);
@@ -658,8 +667,21 @@ static void test_s34_16_shell_menu(void)
                 UINT r = pMerge(hRes, 777, 0, &q);
                 int cnt = GetMenuItemCount(dst);
                 CHECK(r != 0 && cnt >= 2 && q.idCmdFirst >= 103,
-                      "16: CDefFolderMenu_MergeMenu r=%u cnt=%d nextId=%u", r, cnt, q.idCmdFirst);
+                      "16: CDefFolderMenu_MergeMenu(popup) r=%u cnt=%d nextId=%u", r, cnt, q.idCmdFirst);
                 DestroyMenu(dst);
+
+                /* Flat non-popup RT_MENU must be rejected cleanly (Win11 26100) */
+                HMENU dst_flat = CreatePopupMenu();
+                memset(&q, 0, sizeof(q));
+                q.hmenu = dst_flat;
+                q.indexMenu = 0;
+                q.idCmdFirst = 100;
+                q.idCmdLast = 200;
+                r = pMerge(hRes, 778, 0, &q);
+                cnt = GetMenuItemCount(dst_flat);
+                CHECK(r == 0 && cnt == 0 && q.idCmdFirst == 100,
+                      "16: CDefFolderMenu_MergeMenu(flat) r=%u cnt=%d nextId=%u", r, cnt, q.idCmdFirst);
+                DestroyMenu(dst_flat);
 
                 /* idCmdLast == UINT_MAX must not overflow/wrap */
                 HMENU dst_max = CreatePopupMenu();
@@ -720,7 +742,8 @@ static DWORD WINAPI dto_race_writer(void *arg)
             STGMEDIUM sm = { 0 };
             sm.tymed = TYMED_FILE;
             sm.lpszFileName = fn;
-            IDataObject_SetData(c->dto, &fe, &sm, TRUE);
+            if (FAILED(IDataObject_SetData(c->dto, &fe, &sm, TRUE)))
+                CoTaskMemFree(fn);
         }
     }
     InterlockedExchange(&c->stop, 1);
@@ -802,7 +825,7 @@ static void test_s34_17_dataobject_setdata(void)
         IStream_Release(stm);
     }
 
-    /* 6c. TYMED_FILE with fRelease == TRUE */
+    /* 6c. TYMED_FILE with fRelease == TRUE -> Win11 26100 CIDLDataObj returns E_OUTOFMEMORY without taking ownership */
     WORD cf_file = (WORD)RegisterClipboardFormatW(L"TT_W11_FILE");
     FORMATETC fef = { cf_file, NULL, DVASPECT_CONTENT, -1, TYMED_FILE };
     STGMEDIUM smf = { 0 };
@@ -810,12 +833,11 @@ static void test_s34_17_dataobject_setdata(void)
     smf.lpszFileName = (LPOLESTR)CoTaskMemAlloc(64);
     lstrcpyW(smf.lpszFileName, L"C:\\Windows\\notepad.exe");
     hr = IDataObject_SetData(dto, &fef, &smf, TRUE);
-    CHECK(hr == S_OK, "17: SetData(TYMED_FILE, fRelease=TRUE) hr=0x%08lx", (unsigned long)hr);
+    CHECK(hr == E_OUTOFMEMORY, "17: SetData(TYMED_FILE, fRelease=TRUE) hr=0x%08lx (expected E_OUTOFMEMORY)", (unsigned long)hr);
+    if (FAILED(hr)) CoTaskMemFree(smf.lpszFileName);
     STGMEDIUM outf = { 0 };
     hr = IDataObject_GetData(dto, &fef, &outf);
-    CHECK(hr == S_OK && outf.tymed == TYMED_FILE && outf.lpszFileName &&
-          wcscmp(outf.lpszFileName, L"C:\\Windows\\notepad.exe") == 0,
-          "17: GetData(TYMED_FILE) hr=0x%08lx path=%ls", (unsigned long)hr, outf.lpszFileName ? outf.lpszFileName : L"(null)");
+    CHECK(hr == DV_E_FORMATETC, "17: GetData(TYMED_FILE) hr=0x%08lx (expected DV_E_FORMATETC)", (unsigned long)hr);
     if (SUCCEEDED(hr)) ReleaseStgMedium(&outf);
 
     /* 6d. TYMED_GDI (HBITMAP) with fRelease == TRUE */

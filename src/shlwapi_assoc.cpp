@@ -35,6 +35,7 @@ enum { STR_COMMAND = 1, STR_EXECUTABLE, STR_FRIENDLYDOCNAME, STR_FRIENDLYAPPNAME
 enum { KEY_SHELLEXECCLASS = 1, KEY_APP, KEY_CLASS, KEY_BASECLASS };
 enum { DATA_MSIDESCRIPTOR = 1, DATA_NOACTIVATEHANDLER, DATA_QUERYCLASSSTORE, DATA_HASPERUSERASSOC, DATA_EDITFLAGS, DATA_VALUE };
 const HANDLE HKCR = (HANDLE)(ULONG_PTR)0x80000000;
+const HANDLE HKCU = (HANDLE)(ULONG_PTR)0x80000001;
 constexpr HRESULT E_UNEXPECTED_ = (HRESULT)0x8000FFFF;
 inline bool FAILED(HRESULT h) { return h < 0; }
 inline bool SUCCEEDED(HRESULT h) { return h >= 0; }
@@ -144,6 +145,7 @@ using tt_shlwapi_assoc_com::IQueryAssociations_;
 struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_> {
     HANDLE source = nullptr;   /* the key the association was named by (.ext, ProgID, CLSID, application) */
     HANDLE progid = nullptr;   /* the ProgID key (may be source itself) */
+    wstr source_name;
     wstr progid_name;
     wstr exe_name;             /* ASSOCF_INIT_BYEXENAME: the application's file name */
     wstr ext;                  /* the extension the association was named by */
@@ -157,7 +159,7 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
         if (progid != source) close_key(progid);
         close_key(source);
         source = progid = nullptr;
-        progid_name.clear(); exe_name.clear(); ext.clear();
+        source_name.clear(); progid_name.clear(); exe_name.clear(); ext.clear();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IQueryAssociations_ }); }
 
@@ -181,12 +183,12 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
                 exe_name = n;
                 wstr sub = L<WCHAR>("Applications\\") + exe_name;
                 source = progid = open_key(HKCR, sub.c_str());
-                if (progid) progid_name = sub;
+                if (progid) { source_name = sub; progid_name = sub; }
             } else {
                 /* a CLSID lives at HKCR\CLSID\{guid} (review L3; Wine and before: HKCR\{guid}, which Windows
                  * does not have) */
-                if (assoc[0] == '{') { wstr sub = L<WCHAR>("CLSID\\") + assoc; source = open_key(HKCR, sub.c_str()); }
-                else source = open_key(HKCR, assoc);
+                if (assoc[0] == '{') { wstr sub = L<WCHAR>("CLSID\\") + assoc; source = open_key(HKCR, sub.c_str()); if (source) source_name = sub; }
+                else { source = open_key(HKCR, assoc); if (source) source_name = assoc; }
                 if (source && assoc[0] != '.' && assoc[0] != '{') { progid = source; progid_name = assoc; }
                 else if (source) {
                     /* an extension names its ProgID in its default value, a CLSID in its ProgID subkey */
@@ -546,7 +548,21 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
             if (!has) return E_NOT_FOUND_FILE;
             break;
         }
-        case DATA_HASPERUSERASSOC: return S_FALSE;   /* per-user defaults (UserChoice) are not modelled */
+        case DATA_HASPERUSERASSOC: {
+            auto has_hkcu_key = [](const wstr &sub) {
+                HANDLE k = open_key(HKCU, sub.c_str());
+                if (!k) return false;
+                close_key(k);
+                return true;
+            };
+            if (!ext.empty()) {
+                wstr uc = L<WCHAR>("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\") + ext + L<WCHAR>("\\UserChoice");
+                if (has_hkcu_key(uc) || has_hkcu_key(L<WCHAR>("Software\\Classes\\") + ext)) return S_OK;
+            }
+            if (!progid_name.empty() && has_hkcu_key(L<WCHAR>("Software\\Classes\\") + progid_name)) return S_OK;
+            if (!source_name.empty() && source_name != progid_name && has_hkcu_key(L<WCHAR>("Software\\Classes\\") + source_name)) return S_OK;
+            return S_FALSE;
+        }
         case DATA_QUERYCLASSSTORE: return S_FALSE;
         default: return E_INVALIDARG;
         }

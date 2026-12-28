@@ -7508,6 +7508,7 @@ struct MultiQueryAssociations final : tt::Com<MultiQueryAssociations, tt_shell_e
         std::vector<tt::ComPtr<tt_shell_ext_com::IQueryAssociations_se_>> list;
         if (!snapshot(list)) return E_OUTOFMEMORY;
         HRESULT last_hr = (HRESULT)0x80070483u;
+        bool seen_false = false;
         for (const auto &it : list) {
             if (!it) continue;
             if (len) {
@@ -7515,11 +7516,15 @@ struct MultiQueryAssociations final : tt::Com<MultiQueryAssociations, tt_shell_e
                 tt_poke(len, cur_len);
             }
             HRESULT hr = it->GetData(flags, data, extra, out, len);
+            if (data == 4 /* ASSOCDATA_HASPERUSERASSOC */ && hr == S_FALSE) {
+                seen_false = true;
+                continue;
+            }
             if (hr == S_OK || hr == S_FALSE || hr == E_POINTER || hr == (HRESULT)0x8007007Au) return hr;
             last_hr = hr;
         }
         if (len) tt_poke(len, orig_len);
-        return last_hr;
+        return seen_false ? S_FALSE : last_hr;
     }
     HRESULT WINAPI GetEnum(DWORD flags, int what, const WCHAR *extra, const GUID &iid, void **out) override
     {
@@ -8092,7 +8097,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
             tt::ScopedLock lk(mu_);
             if (!open_.empty() || state_ != Base) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
             auto &stk = is_redo ? redo_ : undo_;
-            if (stk.empty()) return target ? E_INVALIDARG : S_OK;
+            if (stk.empty()) return target ? E_INVALIDARG : (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
             size_t stop = stk.size() - 1;
             if (target) {
                 bool found = false;

@@ -2901,6 +2901,32 @@ static bool dns_name(const std::string &s)
     for (char c : s) if (!(isalnum((unsigned char)c) || c == '-' || c == '.' || c == '_')) return false;
     return true;
 }
+static bool parse_ipv4_cidr_host(const std::string &h, in_addr *out)
+{
+    if (h.empty()) return false;
+    uint8_t b[4] = { 0, 0, 0, 0 };
+    size_t pos = 0;
+    int idx = 0;
+    while (pos <= h.size()) {
+        if (idx >= 4) return false;
+        size_t dot = h.find('.', pos);
+        size_t end = (dot == std::string::npos) ? h.size() : dot;
+        size_t len = end - pos;
+        if (len == 0 || len > 3 || (len > 1 && h[pos] == '0')) return false;
+        unsigned val = 0;
+        for (size_t i = pos; i < end; i++) {
+            unsigned char c = (unsigned char)h[i];
+            if (c < '0' || c > '9') return false;
+            val = val * 10u + (unsigned)(c - '0');
+        }
+        if (val > 255u) return false;
+        b[idx++] = (uint8_t)val;
+        if (dot == std::string::npos) break;
+        pos = dot + 1;
+    }
+    memcpy(out, b, 4);
+    return true;
+}
 static WINAPI DWORD tt_ParseNetworkString(const WCHAR *str, DWORD types, NET_ADDRESS_INFO_W *info, USHORT *port_out, BYTE *prefix_out)
 {
     if (!str) return ERR_INVALID_PARAMETER;
@@ -2910,10 +2936,12 @@ static WINAPI DWORD tt_ParseNetworkString(const WCHAR *str, DWORD types, NET_ADD
     unsigned port = 0, prefix = 0xFF;
     bool ok = false;
     in_addr a4; in6_addr a6;
-    /* IPv4 */
+    /* IPv4 (CIDR networks also accept shorthand 1-3 dotted decimal octets, e.g. "10.0.0/24") */
     size_t colon = s.find(':'), slash = s.find('/');
     std::string host = s.substr(0, std::min(colon, slash));
     bool v4 = inet_pton(AF_INET, host.c_str(), &a4) == 1 && std::count(host.begin(), host.end(), '.') == 3;
+    if (!v4 && colon == std::string::npos && slash != std::string::npos)
+        v4 = parse_ipv4_cidr_host(host, &a4);
     if (v4) {
         if (colon == std::string::npos && slash == std::string::npos) ok = types & NS_IPV4_ADDRESS;
         else if (slash == std::string::npos) ok = (types & NS_IPV4_SERVICE) && parse_port(s.c_str() + colon + 1, &port) && port > 0;

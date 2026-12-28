@@ -4320,16 +4320,18 @@ static WINAPI LRESULT tt_netaddress_wndproc(HWND hwnd, UINT msg, WPARAM wParam, 
     constexpr UINT NCM_GETALLOWTYPE_    = 0x0403u;
     constexpr UINT NCM_DISPLAYERRORTIP_ = 0x0404u;
     constexpr UINT WM_NCDESTROY_        = 0x0082u;
+    /* NET_STRING_IPV4_ADDRESS | NET_STRING_IPV6_ADDRESS | NET_STRING_NAMED_ADDRESS */
+    constexpr DWORD kDefaultAllow       = 0x0109u;
 
     if (msg == NCM_SETALLOWTYPE_) {
         tt::ScopedLock lk(g_netaddr_lock);
         g_netaddr_allow[hwnd] = (DWORD)wParam;
-        return S_OK;
+        return TRUE;
     }
     if (msg == NCM_GETALLOWTYPE_) {
         tt::ScopedLock lk(g_netaddr_lock);
         auto it = g_netaddr_allow.find(hwnd);
-        return (it != g_netaddr_allow.end()) ? (LRESULT)it->second : 0;
+        return (it != g_netaddr_allow.end()) ? (LRESULT)it->second : (LRESULT)kDefaultAllow;
     }
     if (msg == NCM_GETADDRESS_) {
         auto *nc = reinterpret_cast<NcAddress_na_ *>(lParam);
@@ -4337,7 +4339,7 @@ static WINAPI LRESULT tt_netaddress_wndproc(HWND hwnd, UINT msg, WPARAM wParam, 
         NcAddress_na_ snap = {};
         if (!tt_peek_copy(&snap, nc, sizeof(snap))) return (LRESULT)E_INVALIDARG;
         if (!snap.pAddrInfo || !tt_mem_writable(snap.pAddrInfo, 528)) return (LRESULT)E_INVALIDARG;
-        DWORD allow = 0;
+        DWORD allow = kDefaultAllow;
         {
             tt::ScopedLock lk(g_netaddr_lock);
             auto it = g_netaddr_allow.find(hwnd);
@@ -4356,7 +4358,16 @@ static WINAPI LRESULT tt_netaddress_wndproc(HWND hwnd, UINT msg, WPARAM wParam, 
             !tt::checked_mul(alloc_chars, sizeof(WCHAR), &alloc_bytes) || !tt::try_alloc_probe(alloc_bytes))
             return (LRESULT)E_OUTOFMEMORY;
         txt.assign(alloc_chars, 0);
-        get_txt(hwnd, txt.data(), (int)alloc_chars);
+        if (tlen > 0) get_txt(hwnd, txt.data(), (int)alloc_chars);
+        if (txt[0] == 0) {
+            BYTE zero_info[528] = {};
+            USHORT port = 0;
+            BYTE prefix = 0;
+            tt_poke_copy(snap.pAddrInfo, zero_info, sizeof(zero_info));
+            tt_poke_copy(&nc->PortNumber, &port, sizeof(port));
+            tt_poke_copy(&nc->PrefixLength, &prefix, sizeof(prefix));
+            return S_OK;
+        }
         USHORT port = 0;
         BYTE prefix = 0xFF;
         DWORD err = parse_net(txt.data(), allow, snap.pAddrInfo, &port, &prefix);

@@ -723,6 +723,8 @@ public:
             tt::ScopedLock lk(mu_);
             items = selected_;
         }
+        if (kind == 1 /* SVGIO_SELECTION */ && items.empty())
+            return E_FAIL;
         std::vector<const void *> ptrs;
         ptrs.reserve(items.size());
         for (const auto &b : items) ptrs.push_back(b.data());

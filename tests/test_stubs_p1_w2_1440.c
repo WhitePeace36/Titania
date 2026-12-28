@@ -1363,7 +1363,8 @@ static void test_netaddress_control(void)
     HWND hwnd = CreateWindowExW(0, L"msctls_netaddress", L"", WS_CHILD, 0, 0, 180, 24, parent, NULL, GetModuleHandleW(NULL), NULL);
     CHECK(hwnd != NULL, "CreateWindowW(msctls_netaddress) gle=%lu", GetLastError());
     if (hwnd) {
-        CHECK(SendMessageW(hwnd, NCM_GETALLOWTYPE, 0, 0) == 0, "default allowtype == 0");
+        CHECK(SendMessageW(hwnd, NCM_GETALLOWTYPE, 0, 0) == 0x109, "default allowtype == 0x109 (Win11 26100)");
+        CHECK(SendMessageW(hwnd, NCM_SETALLOWTYPE, 0, 0) == TRUE, "NCM_SETALLOWTYPE(0) returns TRUE");
 
         MY_NET_ADDRESS_INFO info;
         MY_NC_ADDRESS nc;
@@ -1375,7 +1376,7 @@ static void test_netaddress_control(void)
         CHECK(FAILED((HRESULT)r), "NCM_GETADDRESS fails when allowtype==0 r=%#lx", (unsigned long)r);
 
         DWORD allow = NET_STRING_IPV4_ADDRESS | NET_STRING_IPV4_SERVICE | NET_STRING_NAMED_ADDRESS;
-        CHECK(SendMessageW(hwnd, NCM_SETALLOWTYPE, allow, 0) == S_OK, "NCM_SETALLOWTYPE");
+        CHECK(SendMessageW(hwnd, NCM_SETALLOWTYPE, allow, 0) == TRUE, "NCM_SETALLOWTYPE returns TRUE");
         CHECK((DWORD)SendMessageW(hwnd, NCM_GETALLOWTYPE, 0, 0) == allow, "NCM_GETALLOWTYPE matches");
 
         memset(&info, 0, sizeof(info));
@@ -1461,9 +1462,9 @@ static void test_assoc_create_for_classes(void)
         CHECK(hr == S_OK && outk != NULL, "GetKey fallback hr=%#lx", (unsigned long)hr);
         if (outk) RegCloseKey(outk);
 
-        /* GetData with len == NULL must not fail E_INVALIDARG on ASSOCDATA_HASPERUSERASSOC */
+        /* GetData with len == NULL returns S_OK for HKCU\Software\Classes ProgID (Win11 26100) */
         hr = qa->lpVtbl->GetData(qa, 0, 4 /* ASSOCDATA_HASPERUSERASSOC */, NULL, NULL, NULL);
-        CHECK(hr == S_FALSE, "GetData(HASPERUSERASSOC, len=NULL) hr=%#lx", (unsigned long)hr);
+        CHECK(hr == S_OK, "GetData(HASPERUSERASSOC, len=NULL) hr=%#lx", (unsigned long)hr);
 
         /* GetEnum with NULL out -> E_POINTER; valid out -> zeroes *out and returns E_NOTIMPL */
         CHECK(qa->lpVtbl->GetEnum(qa, 0, 0, NULL, &IID_IUnknown, NULL) == E_POINTER, "GetEnum(NULL out) -> E_POINTER");

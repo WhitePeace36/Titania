@@ -252,6 +252,7 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
                 if (next_sf) { old_sf = o->psf_; o->psf_ = next_sf; }
                 old_data = o->data_;
                 o->data_ = next_data;
+                o->cb_count_ = 0;
             }
             if (old_data) old_data->release();
             if (old_sf) old_sf->release();
@@ -374,12 +375,20 @@ public:
             add(ID_OPEN, 1);
             if (set_default && end) set_default(menu, first + ID_OPEN, FALSE);
         }
+        {
+            tt::ScopedLock l(site_mu_);
+            cb_count_ = 0;
+        }
         if (rest && cb()) {
             QCMINFO_ q = { menu, index, first + ID_CALLBACK, last, nullptr };
             if (first <= last && last - first >= ID_CALLBACK && ask(1 /* DFM_MERGECONTEXTMENU */, flags, (LPARAM)&q) >= 0 && q.idCmdFirst > first + ID_CALLBACK) {
                 index = q.indexMenu;
-                cb_count_ = q.idCmdFirst - first - ID_CALLBACK;
-                end = ID_CALLBACK + cb_count_;
+                UINT added = q.idCmdFirst - first - ID_CALLBACK;
+                {
+                    tt::ScopedLock l(site_mu_);
+                    cb_count_ = added;
+                }
+                end = ID_CALLBACK + added;
                 group = 2;
             }
         }
@@ -430,7 +439,12 @@ public:
             for (const Verb &v : verbs) if (!strcasecmp(v.name, vbuf)) id = v.id;
         }
         LPARAM cb_params = (is_unicode && snapex.lpParametersW) ? (LPARAM)snapex.lpParametersW : (LPARAM)snap.lpParameters;
-        if (cb() && id >= ID_CALLBACK && id - ID_CALLBACK < cb_count_)
+        UINT cb_cnt = 0;
+        {
+            tt::ScopedLock l(site_mu_);
+            cb_cnt = cb_count_;
+        }
+        if (cb() && id >= ID_CALLBACK && id - ID_CALLBACK < cb_cnt)
             return ask(2 /* DFM_INVOKECOMMAND */, id - ID_CALLBACK, cb_params);
         const Verb *v = id == ID_NONE ? nullptr : verb_of(id);
         if (!v || (items_.empty() && id != ID_PASTE && id != ID_PROPERTIES)) return E_INVALIDARG;
@@ -458,7 +472,12 @@ public:
     {
         const bool wide = (type & 4u /* GCS_UNICODE */) != 0;
         const UINT base_type = type & ~4u;
-        if (cb() && id >= ID_CALLBACK && id - ID_CALLBACK < cb_count_) {
+        UINT cb_cnt = 0;
+        {
+            tt::ScopedLock l(site_mu_);
+            cb_cnt = cb_count_;
+        }
+        if (cb() && id >= ID_CALLBACK && id - ID_CALLBACK < cb_cnt) {
             SelfPin pin(this);
             UINT dfm_msg = 0;
             if (base_type == 1 /* GCS_HELPTEXT */) dfm_msg = wide ? 11u /* DFM_GETHELPTEXTW */ : 5u /* DFM_GETHELPTEXT */;
@@ -510,7 +529,7 @@ public:
             HRESULT hr = ask(msg, wp, lp);
             if (hr != E_NOTIMPL) return hr;
         }
-        return S_OK;
+        return msg == 0x0120u /* WM_MENUCHAR */ ? E_FAIL : S_OK;
     }
 
 private:
@@ -980,8 +999,11 @@ static WINAPI UINT tt_SHELL32_CDefFolderMenu_MergeMenu(HINSTANCE hinst, UINT idM
         HANDLE hm = load_menu(hinst, (const WCHAR *)(uintptr_t)(res_id & 0xFFFFu));
         if (!hm) return;
         HANDLE sub = get_sub ? get_sub(hm, 0) : nullptr;
-        HANDLE src = sub ? sub : hm;
-        UINT next_id = merge_menus(q.hmenu, src, ins_pos, q.idCmdFirst, q.idCmdLast,
+        if (!sub) {
+            destroy_menu(hm);
+            return;
+        }
+        UINT next_id = merge_menus(q.hmenu, sub, ins_pos, q.idCmdFirst, q.idCmdLast,
                                    1u /* MM_ADDSEPARATOR */ | 4u /* MM_SUBMENUSHAVEIDS */ | 8u /* MM_DONTREMOVESEPS */);
         bool in_range = (next_id >= q.idCmdFirst) &&
                         (next_id <= q.idCmdLast || (q.idCmdLast < UINT_MAX && next_id == q.idCmdLast + 1u));

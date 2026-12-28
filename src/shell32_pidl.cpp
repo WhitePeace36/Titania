@@ -34,6 +34,34 @@
 
 /* ------------------------------------------------------------------ internal helpers */
 
+namespace tt_shell32_pidl_com {
+struct IXmlReader_s32 : tt::IUnknown {
+    virtual HRESULT WINAPI SetInput(tt::IUnknown *input) = 0;
+    virtual HRESULT WINAPI GetProperty(UINT property, LONG_PTR *value) = 0;
+    virtual HRESULT WINAPI SetProperty(UINT property, LONG_PTR value) = 0;
+    virtual HRESULT WINAPI Read(UINT *node_type) = 0;
+    virtual HRESULT WINAPI GetNodeType(UINT *node_type) = 0;
+    virtual HRESULT WINAPI MoveToFirstAttribute() = 0;
+    virtual HRESULT WINAPI MoveToNextAttribute() = 0;
+    virtual HRESULT WINAPI MoveToAttributeByName(const WCHAR *local_name, const WCHAR *namespaceUri) = 0;
+    virtual HRESULT WINAPI MoveToElement() = 0;
+    virtual HRESULT WINAPI GetQualifiedName(const WCHAR **qualifiedName, UINT *qualifiedName_length) = 0;
+    virtual HRESULT WINAPI GetNamespaceUri(const WCHAR **namespaceUri, UINT *namespaceUri_length) = 0;
+    virtual HRESULT WINAPI GetLocalName(const WCHAR **local_name, UINT *local_name_length) = 0;
+    virtual HRESULT WINAPI GetPrefix(const WCHAR **prefix, UINT *prefix_length) = 0;
+    virtual HRESULT WINAPI GetValue(const WCHAR **value, UINT *value_length) = 0;
+    virtual HRESULT WINAPI ReadValueChunk(WCHAR *buffer, UINT chunk_size, UINT *read) = 0;
+    virtual HRESULT WINAPI GetBaseUri(const WCHAR **baseUri, UINT *baseUri_length) = 0;
+    virtual BOOL WINAPI IsDefault() = 0;
+    virtual BOOL WINAPI IsEmptyElement() = 0;
+    virtual HRESULT WINAPI GetLineNumber(UINT *lineNumber) = 0;
+    virtual HRESULT WINAPI GetLinePosition(UINT *linePosition) = 0;
+    virtual HRESULT WINAPI GetAttributeCount(UINT *attributeCount) = 0;
+    virtual HRESULT WINAPI GetDepth(UINT *depth) = 0;
+    virtual BOOL WINAPI IsEOF() = 0;
+};
+} // namespace tt_shell32_pidl_com
+
 namespace {
 
 void *sh_alloc_mem(size_t n) { return tt_CoTaskMemAlloc(n); }
@@ -1899,19 +1927,18 @@ class CIDLDataObject final : public tt::Com<CIDLDataObject, IDataObject_s32> {
             return b;
         }
     };
-    /* what SetData gave: any standard TYMED_* (HGLOBAL, FILE, ISTREAM, ISTORAGE, GDI, ENHMF) */
+    /* what SetData gave: supported TYMED_* (HGLOBAL, ISTREAM, ISTORAGE, GDI, ENHMF) */
     struct Extra {
         WORD cf = 0;
         DWORD tymed = 1; /* TYMED_HGLOBAL */
         std::vector<uint8_t> data;
-        wstr file_name;
         tt::ComBoxNode<tt::IUnknown> *unk = nullptr;
         GdiBox *gdi = nullptr;
         Extra() = default;
         Extra(const Extra &) = delete;
         Extra &operator=(const Extra &) = delete;
         Extra(Extra &&o) noexcept
-            : cf(o.cf), tymed(o.tymed), data(std::move(o.data)), file_name(std::move(o.file_name)),
+            : cf(o.cf), tymed(o.tymed), data(std::move(o.data)),
               unk(o.unk), gdi(o.gdi)
         {
             o.unk = nullptr;
@@ -1923,7 +1950,6 @@ class CIDLDataObject final : public tt::Com<CIDLDataObject, IDataObject_s32> {
                 cf = o.cf;
                 tymed = o.tymed;
                 data = std::move(o.data);
-                file_name = std::move(o.file_name);
                 unk = o.unk;
                 gdi = o.gdi;
                 o.unk = nullptr;
@@ -1978,10 +2004,6 @@ public:
                         if (e.tymed == 1u /* TYMED_HGLOBAL */) {
                             if (!sh_vec_grow(snap.data, e.data.size())) { oom = true; break; }
                             snap.data.assign(e.data.begin(), e.data.end());
-                        } else if (e.tymed == 2u /* TYMED_FILE */) {
-                            if (!tt::try_str_reset_resize(snap.file_name, e.file_name.size())) { oom = true; break; }
-                            if (!e.file_name.empty())
-                                memcpy(snap.file_name.data(), e.file_name.data(), e.file_name.size() * sizeof(WCHAR));
                         } else if (e.tymed == 4u /* TYMED_ISTREAM */ || e.tymed == 8u /* TYMED_ISTORAGE */) {
                             snap.unk = e.unk;
                             if (snap.unk) snap.unk->pin();
@@ -1997,17 +2019,6 @@ public:
             if (oom) return E_OUTOFMEMORY;
             if (found) {
                 if (snap.tymed == 1u) return to_medium(snap.data, med);
-                if (snap.tymed == 2u /* TYMED_FILE */) {
-                    size_t bytes = 0;
-                    if (!tt::checked_mul(snap.file_name.size() + 1, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
-                    WCHAR *dup = (WCHAR *)tt_CoTaskMemAlloc(bytes);
-                    if (!dup) return E_OUTOFMEMORY;
-                    memcpy(dup, snap.file_name.c_str(), bytes);
-                    med->tymed = 2u;
-                    med->hGlobal = dup;
-                    med->pUnkForRelease = nullptr;
-                    return S_OK;
-                }
                 if (snap.tymed == 4u || snap.tymed == 8u) {
                     if (!snap.unk) return E_FAIL;
                     tt::ComBoxNode<tt::IUnknown> *node = snap.unk;
@@ -2149,11 +2160,8 @@ public:
             }
             tt_GlobalUnlock(mcopy.hGlobal);
         } else if (tm == 2u /* TYMED_FILE */) {
-            const WCHAR *fp = (const WCHAR *)mcopy.hGlobal;
-            size_t flen = 0;
-            if (!fp || !tt_peek_len(fp, &flen)) return E_INVALIDARG;
-            if (!tt::try_str_reset_resize(entry.file_name, flen)) return E_OUTOFMEMORY;
-            if (flen && !tt_peek_copy(entry.file_name.data(), fp, flen * sizeof(WCHAR))) return E_INVALIDARG;
+            /* Win11 26100 CIDLDataObj::SetData rejects TYMED_FILE with E_OUTOFMEMORY without taking ownership. */
+            return E_OUTOFMEMORY;
         } else if (tm == 4u /* TYMED_ISTREAM */ || tm == 8u /* TYMED_ISTORAGE */) {
             auto *u = static_cast<tt::IUnknown *>(mcopy.hGlobal);
             if (!u || !tt_probe_com_iface(u, tm == 4u ? 5u : 3u, true)) return E_INVALIDARG;
@@ -3859,9 +3867,173 @@ static WINAPI HRESULT tt_SHSetDefaultProperties(HWND hwnd, IShellItem_s32 *psi, 
     if (!psi) return E_INVALIDARG;
     return S_OK;
 }
+static HRESULT parse_library_stream(tt::IUnknown *stm)
+{
+    auto create_xr = TT_BUILTIN_FN("xmllite", CreateXmlReader, HRESULT, const GUID *, void **, void *);
+    if (!create_xr) return E_FAIL;
+    static constexpr GUID kIID_IXmlReader = { 0x7279FC81, 0x709D, 0x4095, { 0xB6, 0x3D, 0x69, 0xFE, 0x4B, 0x0D, 0x90, 0x30 } };
+    tt_shell32_pidl_com::IXmlReader_s32 *reader = nullptr;
+    HRESULT hr = create_xr(&kIID_IXmlReader, (void **)&reader, nullptr);
+    if (hr < 0 || !reader) return hr < 0 ? hr : E_FAIL;
+
+    bool saw_root = false, closed_root = false;
+    int elem_depth = 0;
+    hr = reader->SetInput(stm);
+    if (hr >= 0) {
+        static constexpr WCHAR kRootName[] = { 'l','i','b','r','a','r','y','D','e','s','c','r','i','p','t','i','o','n',0 };
+        static constexpr WCHAR kRootNs[] = {
+            'h','t','t','p',':','/','/','s','c','h','e','m','a','s','.','m','i','c','r','o','s','o','f','t',
+            '.','c','o','m','/','w','i','n','d','o','w','s','/','2','0','0','9','/','l','i','b','r','a','r','y',0
+        };
+        UINT nt = 0;
+        while ((hr = reader->Read(&nt)) == S_OK) {
+            if (nt == 1u /* XmlNodeType_Element */) {
+                if (elem_depth == 0) {
+                    if (saw_root) { hr = E_FAIL; break; }
+                    const WCHAR *ln = nullptr, *ns = nullptr;
+                    UINT ln_len = 0, ns_len = 0;
+                    if (reader->GetLocalName(&ln, &ln_len) != S_OK ||
+                        reader->GetNamespaceUri(&ns, &ns_len) != S_OK ||
+                        !ln || !ns ||
+                        ln_len != (sizeof(kRootName) / sizeof(WCHAR) - 1) ||
+                        ns_len != (sizeof(kRootNs) / sizeof(WCHAR) - 1) ||
+                        memcmp(ln, kRootName, ln_len * sizeof(WCHAR)) != 0 ||
+                        memcmp(ns, kRootNs, ns_len * sizeof(WCHAR)) != 0) {
+                        hr = E_FAIL;
+                        break;
+                    }
+                    saw_root = true;
+                    if (reader->IsEmptyElement()) { closed_root = true; break; }
+                }
+                if (!reader->IsEmptyElement()) elem_depth++;
+            } else if (nt == 15u /* XmlNodeType_EndElement */) {
+                if (elem_depth <= 0) { hr = E_FAIL; break; }
+                elem_depth--;
+                if (elem_depth == 0 && saw_root) { closed_root = true; break; }
+            }
+        }
+    }
+    reader->Release();
+    if (hr < 0) return hr;
+    return (saw_root && closed_root) ? S_OK : E_FAIL;
+}
+static size_t find_library_xml_end(const std::vector<uint8_t> &raw)
+{
+    static constexpr char kClose[] = "</libraryDescription";
+    static constexpr size_t kCloseLen = sizeof(kClose) - 1;
+    auto is_ws = [](uint16_t c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    bool is_u16 = raw.size() >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF));
+    bool is_be = is_u16 && raw[0] == 0xFE;
+    size_t step = is_u16 ? 2u : 1u;
+    size_t pos = is_u16 ? 2u : 0u;
+    auto ch_at = [&](size_t off) -> uint16_t {
+        if (!is_u16) return raw[off];
+        return is_be ? (uint16_t)(((uint16_t)raw[off] << 8) | raw[off + 1])
+                     : (uint16_t)(raw[off] | ((uint16_t)raw[off + 1] << 8));
+    };
+    auto match_lit = [&](size_t off, const char *lit, size_t n) -> bool {
+        if (off + n * step > raw.size()) return false;
+        for (size_t k = 0; k < n; k++)
+            if (ch_at(off + k * step) != (uint8_t)lit[k]) return false;
+        return true;
+    };
+    while (pos + step <= raw.size()) {
+        if (ch_at(pos) != '<') { pos += step; continue; }
+        if (match_lit(pos, "<!--", 4)) {
+            pos += 4 * step;
+            bool found = false;
+            while (pos + 3 * step <= raw.size()) {
+                if (match_lit(pos, "-->", 3)) { pos += 3 * step; found = true; break; }
+                pos += step;
+            }
+            if (!found) return 0;
+            continue;
+        }
+        if (match_lit(pos, "<![CDATA[", 9)) {
+            pos += 9 * step;
+            bool found = false;
+            while (pos + 3 * step <= raw.size()) {
+                if (match_lit(pos, "]]>", 3)) { pos += 3 * step; found = true; break; }
+                pos += step;
+            }
+            if (!found) return 0;
+            continue;
+        }
+        if (match_lit(pos, kClose, kCloseLen)) {
+            size_t j = pos + kCloseLen * step;
+            while (j + step <= raw.size() && is_ws(ch_at(j))) j += step;
+            if (j + step <= raw.size() && ch_at(j) == '>') return j + step;
+        }
+        pos += step;
+    }
+    return 0;
+}
+static bool looks_like_xml_start(const uint8_t *buf, size_t len)
+{
+    if (len >= 2 && ((buf[0] == 0xFF && buf[1] == 0xFE) || (buf[0] == 0xFE && buf[1] == 0xFF))) return true;
+    size_t i = (len >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) ? 3u : 0u;
+    while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
+    return i < len && buf[i] == '<';
+}
 static WINAPI HRESULT tt_SHResolveLibrary(IShellItem_s32 *psiLibrary)
 {
-    return psiLibrary ? S_OK : E_INVALIDARG;
+    if (!psiLibrary || !tt_probe_com_iface(psiLibrary, 6, true)) return E_INVALIDARG;
+    WCHAR *p = nullptr;
+    HRESULT hr;
+    { tt::AppCall app; hr = psiLibrary->GetDisplayName(0x80058000 /* SIGDN_FILESYSPATH */, &p); }
+    if (hr < 0 || !p) return hr < 0 ? hr : E_FAIL;
+    wstr path;
+    bool path_ok = safe_read_wstr(p, path);
+    sh_free_mem(p);
+    if (!path_ok || path.empty()) return E_INVALIDARG;
+
+    auto create_fs = TT_BUILTIN_FN("shlwapi", SHCreateStreamOnFileEx, HRESULT, const WCHAR *, DWORD, DWORD, BOOL, tt::IUnknown *, tt::IUnknown **);
+    if (!create_fs) return E_FAIL;
+
+    /* Pass 1: stream directly from disk (no whole-file copy; handles comments/CDATA/UTF-16BE natively) */
+    tt::IUnknown *stm = nullptr;
+    hr = create_fs(path.c_str(), 0x40u /* STGM_READ | STGM_SHARE_DENY_NONE */, 0, FALSE, nullptr, &stm);
+    if (hr < 0 || !stm) return hr < 0 ? hr : E_FAIL;
+    hr = parse_library_stream(stm);
+    stm->Release();
+    if (hr != (HRESULT)0xC00CEE02u /* MX_E_ENCODING */) return hr;
+
+    /* Pass 2: xmllite chunk decoding failed on MX_E_ENCODING (e.g. trailing non-UTF-8 junk after
+     * </libraryDescription> inside the final 64 KiB read chunk); slice right after the root close tag. */
+    auto create_f = TT_BUILTIN_FN("kernel32", CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    auto read_f = TT_BUILTIN_FN("kernel32", ReadFile, BOOL, HANDLE, void *, DWORD, DWORD *, void *);
+    auto close_h = TT_BUILTIN_FN("kernel32", CloseHandle, BOOL, HANDLE);
+    auto create_ms = TT_BUILTIN_FN("shlwapi", SHCreateMemStream, tt::IUnknown *, const BYTE *, UINT);
+    if (!create_f || !read_f || !close_h || !create_ms) return hr;
+
+    HANDLE fh = create_f(path.c_str(), 0x80000000u /* GENERIC_READ */, 7u /* FILE_SHARE_ALL */, nullptr,
+                         3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (fh == (HANDLE)(intptr_t)-1) return hr;
+    std::vector<uint8_t> raw;
+    BYTE chunk[8192];
+    DWORD got = 0;
+    size_t xml_end = 0;
+    bool first = true, oom = false;
+    for (;;) {
+        if (!read_f(fh, chunk, sizeof(chunk), &got, nullptr) || got == 0) break;
+        if (first) {
+            first = false;
+            if (!looks_like_xml_start(chunk, got)) break;
+        }
+        if (!sh_vec_grow(raw, got)) { oom = true; break; }
+        raw.insert(raw.end(), chunk, chunk + got);
+        xml_end = find_library_xml_end(raw);
+        if (xml_end > 0) break;
+    }
+    close_h(fh);
+    if (oom) return E_OUTOFMEMORY;
+    if (xml_end == 0 || xml_end > UINT_MAX) return hr;
+
+    tt::IUnknown *mstm = create_ms(raw.data(), (UINT)xml_end);
+    if (!mstm) return E_OUTOFMEMORY;
+    hr = parse_library_stream(mstm);
+    mstm->Release();
+    return hr;
 }
 static WINAPI HRESULT tt_SHShowManageLibraryUI(IShellItem_s32 *psiLibrary, HWND hwndOwner, const WCHAR *pszTitle,
     const WCHAR *pszInstruction, DWORD lmdOptions)
@@ -3874,7 +4046,7 @@ static WINAPI HRESULT tt_SHELL32_SHLogILFromFSIL(const void *pidlFS, void **ppid
 {
     if (!ppidlLog || !tt_shell::can_write(ppidlLog, sizeof(*ppidlLog))) return E_POINTER;
     *ppidlLog = nullptr;
-    if (!pidlFS) return E_INVALIDARG;
+    if (!pidlFS) return S_OK;
     size_t sz = safe_pidl_size(pidlFS);
     if (!sz) return E_INVALIDARG;
     void *dup = sh_alloc_mem(sz);
