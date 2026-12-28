@@ -625,15 +625,25 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
         HRESULT WINAPI Load(LPCWSTR pszFileName, DWORD dwMode) override
         {
             (void)dwMode;
-            size_t len = 0;
-            if (!pszFileName || !tt_safe_cwcsnlen(pszFileName, 32768, &len) || len == 0) return E_INVALIDARG;
+            std::u16string path;
+            if (!pszFileName || !tt_read_guest_wstr(pszFileName, path, 32768) || path.empty()) return E_INVALIDARG;
+            {
+                pthread_mutex_lock(&owner->lock_);
+                bool already_bound = !owner->cur_file_.empty();
+                pthread_mutex_unlock(&owner->lock_);
+                if (already_bound) return E_FAIL;
+            }
             std::string raw;
-            if (!read_win_file(pszFileName, raw, 1024 * 1024)) return STG_E_FILENOTFOUND;
+            if (!read_win_file((LPCWSTR)path.c_str(), raw, 1024 * 1024)) return STG_E_FILENOTFOUND;
             UrlShortcutData parsed;
             if (!parse_url_shortcut_content(decode_text_file(raw), parsed)) return E_FAIL;
             pthread_mutex_lock(&owner->lock_);
+            if (!owner->cur_file_.empty()) {
+                pthread_mutex_unlock(&owner->lock_);
+                return E_FAIL;
+            }
             owner->data_ = std::move(parsed);
-            owner->cur_file_.assign((const char16_t *)pszFileName, len);
+            owner->cur_file_ = std::move(path);
             owner->dirty_ = false;
             pthread_mutex_unlock(&owner->lock_);
             return S_OK;

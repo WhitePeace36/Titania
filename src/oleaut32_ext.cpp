@@ -926,6 +926,7 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
         return hr < 0 ? hr : format_num_pattern(rv.dblVal, sci, lcid, pbstrOut);
     }
     if (wci_eq(fmt, "Yes/No") || wci_eq(fmt, "True/False") || wci_eq(fmt, "On/Off")) {
+        if (pvarIn->vt == VT_EMPTY) return S_OK;   /* Win11 26100: Empty -> S_OK, *pbstrOut = NULL */
         VARIANT b; tt_VariantInit(&b);
         HRESULT hr = tt_VariantChangeTypeEx(&b, pvarIn, lcid, 0, VT_BOOL);
         if (hr < 0) return hr;

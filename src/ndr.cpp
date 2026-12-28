@@ -423,8 +423,15 @@ size_t Eng::wire_memsize(const uint8_t *f)
             memcpy(&act, (const void *)(a + 8), 4);
             bool is_str = arr[0] == FC_C_CSTRING || arr[0] == FC_C_WSTRING;
             if (off != 0 || act > count || (is_str && !act) || (uint64_t)act * minwire > avail - 12) {
-                fail(RPC_X_BAD_STUB_DATA);
+                fail(is_str ? RPC_S_INVALID_BOUND : RPC_X_BAD_STUB_DATA);
                 return 0;
+            }
+            if (is_str) {
+                const uint8_t *chars = (const uint8_t *)(a + 12);
+                if (minwire == 1 ? chars[act - 1] : u16(chars + (size_t)2 * (act - 1))) {
+                    fail(RPC_S_INVALID_BOUND);
+                    return 0;
+                }
             }
         } else {
             size_t min_hdr = (fc == FC_CSTRUCT || fc == FC_CPSTRUCT || fc == FC_CVSTRUCT)
@@ -440,7 +447,8 @@ size_t Eng::wire_memsize(const uint8_t *f)
     if (__builtin_mul_overflow((uint64_t)count, (uint64_t)esize, &arr_bytes) ||
         __builtin_add_overflow((uint64_t)fixed, arr_bytes, &total) ||
         total > 0x7FFFFFFFull || total > (uint64_t)SIZE_MAX) {
-        fail(RPC_S_OUT_OF_MEMORY);
+        bool is_str = arr[0] == FC_C_CSTRING || arr[0] == FC_C_WSTRING;
+        fail(is_str ? RPC_S_INVALID_BOUND : RPC_S_OUT_OF_MEMORY);
         return 0;
     }
     return (size_t)total;
@@ -965,18 +973,18 @@ void Eng::cstring(uint8_t *mem, const uint8_t *f, uint8_t *sbase, bool hoisted, 
     if (!hoisted) get(&mx, 4);
     get(&off, 4); get(&act, 4);
     if (err) return;
-    if (off || act > mx || !act || !count_fits(act, cs)) { fail(RPC_X_BAD_STUB_DATA); return; }
+    if (off || act > mx || !act || (uint64_t)act * cs > left()) { fail(RPC_S_INVALID_BOUND); return; }
     if (sized) {
         check_corr(f + 2, mem, sbase, mx);
         cap_ok(mem, act, f + 2, sbase);   /* the caller's buffer holds size_is characters */
     } else if (m->IsClient) {
         auto it = caps ? caps->find(mem) : Caps::iterator();
-        if (caps && it != caps->end()) { if (act > it->second) fail(RPC_X_BAD_STUB_DATA); }
-        else if (!must_alloc && !out_only && act > str_len(mem, cs)) fail(RPC_X_BAD_STUB_DATA);   /* more than the caller's string holds */
+        if (caps && it != caps->end()) { if (act > it->second) fail(RPC_S_INVALID_BOUND); }
+        else if (!must_alloc && !out_only && act > str_len(mem, cs)) fail(RPC_S_INVALID_BOUND);   /* more than the caller's string holds */
     }
     if (err) return;
     /* terminated exactly at its length (a string without its NUL would run past the allocation) */
-    if (cs == 1 ? m->Buffer[act - 1] : u16(m->Buffer + 2 * (act - 1))) { fail(RPC_X_BAD_STUB_DATA); return; }
+    if (cs == 1 ? m->Buffer[act - 1] : u16(m->Buffer + (size_t)2 * (act - 1))) { fail(RPC_S_INVALID_BOUND); return; }
     memcpy(mem, m->Buffer, (size_t)act * cs);
     m->Buffer += (size_t)act * cs;
 }

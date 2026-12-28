@@ -580,13 +580,13 @@ static void test_hostile_requests(IRpcStubBuffer *stub, Obj *o)
     LONG uni_ok[3] = { 1, 1, 5 };
     CHECK_EQ(invoke_raw(stub, 9, uni_ok, sizeof uni_ok), S_OK);
     before = o->calls;
-    /* Uni(3, s = string): a string without its terminator, and one longer than its max */
+    /* Uni(3, s = string): a string without its terminator, and one longer than its max (Win11 26100: RPC_S_INVALID_BOUND) */
     struct { LONG k, tag, ref, max, off, act; WCHAR s[4]; } str = { 3, 3, 0x20000, 4, 0, 4, { 'a', 'b', 'c', 'd' } };
-    CHECK_EQ(invoke_raw(stub, 9, &str, sizeof str), HR_BAD_STUB_DATA);
+    CHECK_EQ(invoke_raw(stub, 9, &str, sizeof str), HRESULT_FROM_WIN32(RPC_X_INVALID_BOUND));
     str.s[3] = 0; str.act = 5;
-    CHECK_EQ(invoke_raw(stub, 9, &str, sizeof str), HR_BAD_STUB_DATA);
+    CHECK_EQ(invoke_raw(stub, 9, &str, sizeof str), HRESULT_FROM_WIN32(RPC_X_INVALID_BOUND));
     str.act = 4; str.off = 1;
-    CHECK_EQ(invoke_raw(stub, 9, &str, sizeof str), HR_BAD_STUB_DATA);
+    CHECK_EQ(invoke_raw(stub, 9, &str, sizeof str), HRESULT_FROM_WIN32(RPC_X_INVALID_BOUND));
     str.off = 0;
     CHECK_EQ(invoke_raw(stub, 9, &str, sizeof str), S_OK);
     CHECK_EQ(o->calls, before + 1);

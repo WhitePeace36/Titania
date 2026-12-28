@@ -336,20 +336,18 @@ template <class C> static BOOL WINAPI canonicalize(C *out, const C *in)
         else if (s[0] && s[1] == ':') { root.assign(s, 2); s += 2; if (*s == '\\') { root += (C)'\\'; s++; } }
     }
     std::vector<std::basic_string<C>> segs;
-    size_t keep = 0;   /* components ".." may not remove (the UNC server) */
     if (*s || !root.empty()) {
         for (const C *b = s;;) {
             const C *e = b; while (*e && *e != '\\') e = nx(e);
             std::basic_string<C> seg(b, (size_t)(e - b));
             bool dot = seg.size() == 1 && seg[0] == '.', dotdot = seg.size() == 2 && seg[0] == '.' && seg[1] == '.';
             if (dotdot) {
-                if (segs.size() > keep) {
+                if (!segs.empty()) {
                     segs.pop_back();
                     if (segs.empty() && root.empty()) root = L<C>("\\");
                 }
             } else if (!dot) {
                 segs.push_back(seg);
-                if (unc && segs.size() == 1) keep = 1;
             }
             if (!*e) break;
             b = e + 1;

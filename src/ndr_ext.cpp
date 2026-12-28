@@ -583,8 +583,8 @@ static DWORD ptr_unmarshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const 
             uint32_t mx = 0, off = 0, act = 0;
             e.align(4); e.get(&mx, 4); e.get(&off, 4); e.get(&act, 4);
             if (e.err) return e.err;
-            if (off || act > mx || !act || !e.count_fits(act, cs)) return RPC_X_BAD_STUB_DATA;
-            if (cs == 1 ? m->Buffer[act - 1] : rd_u16(m->Buffer + 2 * (act - 1))) return RPC_X_BAD_STUB_DATA;
+            if (off || act > mx || !act || (uint64_t)act * cs > e.left()) return RPC_S_INVALID_BOUND;
+            if (cs == 1 ? m->Buffer[act - 1] : rd_u16(m->Buffer + (size_t)2 * (act - 1))) return RPC_S_INVALID_BOUND;
             *pp = m->Buffer;
             m->Buffer += (size_t)act * cs;
             return 0;

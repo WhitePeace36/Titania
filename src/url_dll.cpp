@@ -26,6 +26,16 @@ constexpr DWORD TRANSLATEURL_FL_USE_DEFAULT_PROTOCOL_ = 0x0002u;
 constexpr DWORD URL_APPLY_DEFAULT_                    = 0x00000001u;
 constexpr DWORD URL_APPLY_GUESSSCHEME_                = 0x00000002u;
 constexpr DWORD URL_APPLY_GUESSFILE_                  = 0x00000004u;
+constexpr HRESULT URL_E_INVALID_SYNTAX_               = (HRESULT)0x80041001;
+
+template <class C> bool has_valid_scheme(const C *u)
+{
+    size_t n = 0;
+    while ((u[n] >= 'a' && u[n] <= 'z') || (u[n] >= 'A' && u[n] <= 'Z') ||
+           (u[n] >= '0' && u[n] <= '9') || u[n] == '+' || u[n] == '-' || u[n] == '.')
+        n++;
+    return n >= 2 && u[n] == ':';
+}
 
 bool read_guest_astr(const char *s, size_t max_chars, std::string &out)
 {
@@ -68,11 +78,14 @@ bool ends_with_ci(const std::string &s, const char *suffix)
 static WINAPI BOOL tt_InetIsOffline(DWORD dwFlags)
 {
     (void)dwFlags;
-    DWORD state = 0;
-    auto igcs = URL_API("wininet", InternetGetConnectedState, BOOL, DWORD *, DWORD);
-    if (igcs && igcs(&state, 0))
-        return (state & 0x20u /* INTERNET_CONNECTION_OFFLINE */) ? TRUE : FALSE;
-    return TRUE;
+    DWORD offline = 0, cb = sizeof(offline);
+    auto rgv = URL_API("advapi32", RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    if (rgv && rgv((HANDLE)(ULONG_PTR)0x80000001u /* HKEY_CURRENT_USER */,
+                   (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                   (const WCHAR *)u"GlobalUserOffline", 0x00000010u /* RRF_RT_REG_DWORD */,
+                   nullptr, &offline, &cb) == 0)
+        return offline != 0 ? TRUE : FALSE;
+    return FALSE;
 }
 
 static WINAPI DWORD tt_AddMIMEFileTypesPS(void *unknown1, void *lppsh)
@@ -148,21 +161,33 @@ static WINAPI HRESULT tt_TranslateURLA(const char *pcszURL, DWORD dwInFlags, cha
     if (!ppszTranslatedURL || !tt_mem_writable(ppszTranslatedURL, sizeof(char *))) return E_POINTER;
     *ppszTranslatedURL = nullptr;
     std::string url;
-    if (!read_guest_astr(pcszURL, 4096, url) || url.empty()) return E_INVALIDARG;
+    if (!read_guest_astr(pcszURL, 65536, url) || url.empty()) return URL_E_INVALID_SYNTAX_;
+
+    if (has_valid_scheme(url.c_str())) {
+        char *copy = (char *)tt_LocalAlloc(0 /* LMEM_FIXED */, url.size() + 1);
+        if (!copy) return E_OUTOFMEMORY;
+        memcpy(copy, url.c_str(), url.size() + 1);
+        *ppszTranslatedURL = copy;
+        return S_OK;
+    }
 
     DWORD apply_flags = 0;
     if (dwInFlags & TRANSLATEURL_FL_GUESS_PROTOCOL_) apply_flags |= URL_APPLY_GUESSSCHEME_ | URL_APPLY_GUESSFILE_;
     if (dwInFlags & TRANSLATEURL_FL_USE_DEFAULT_PROTOCOL_) apply_flags |= URL_APPLY_DEFAULT_;
-    if (!apply_flags) return S_FALSE;
+    if (!apply_flags) return URL_E_INVALID_SYNTAX_;
 
-    constexpr DWORD kOutCap = 4160;
-    std::unique_ptr<char[]> out_buf(new (std::nothrow) char[kOutCap]());
+    DWORD cch = (DWORD)(url.size() + 64);
+    std::unique_ptr<char[]> out_buf(new (std::nothrow) char[cch]());
     if (!out_buf) return E_OUTOFMEMORY;
-    DWORD cch = kOutCap;
     auto uas = URL_API("shlwapi", UrlApplySchemeA, HRESULT, const char *, char *, DWORD *, DWORD);
     if (!uas) return E_FAIL;
     HRESULT hr = uas(url.c_str(), out_buf.get(), &cch, apply_flags);
-    if (hr == S_FALSE) return S_FALSE;
+    if (hr == E_POINTER && cch > 0) {
+        out_buf.reset(new (std::nothrow) char[cch]());
+        if (!out_buf) return E_OUTOFMEMORY;
+        hr = uas(url.c_str(), out_buf.get(), &cch, apply_flags);
+    }
+    if (hr == S_FALSE) return URL_E_INVALID_SYNTAX_;
     if (hr < 0) return hr;
 
     size_t len = strlen(out_buf.get());
@@ -178,21 +203,33 @@ static WINAPI HRESULT tt_TranslateURLW(const WCHAR *pcszURL, DWORD dwInFlags, WC
     if (!ppszTranslatedURL || !tt_mem_writable(ppszTranslatedURL, sizeof(WCHAR *))) return E_POINTER;
     *ppszTranslatedURL = nullptr;
     std::basic_string<WCHAR> url;
-    if (!read_guest_wstr(pcszURL, 4096, url) || url.empty()) return E_INVALIDARG;
+    if (!read_guest_wstr(pcszURL, 65536, url) || url.empty()) return URL_E_INVALID_SYNTAX_;
+
+    if (has_valid_scheme(url.c_str())) {
+        WCHAR *copy = (WCHAR *)tt_LocalAlloc(0 /* LMEM_FIXED */, (url.size() + 1) * sizeof(WCHAR));
+        if (!copy) return E_OUTOFMEMORY;
+        memcpy(copy, url.c_str(), (url.size() + 1) * sizeof(WCHAR));
+        *ppszTranslatedURL = copy;
+        return S_OK;
+    }
 
     DWORD apply_flags = 0;
     if (dwInFlags & TRANSLATEURL_FL_GUESS_PROTOCOL_) apply_flags |= URL_APPLY_GUESSSCHEME_ | URL_APPLY_GUESSFILE_;
     if (dwInFlags & TRANSLATEURL_FL_USE_DEFAULT_PROTOCOL_) apply_flags |= URL_APPLY_DEFAULT_;
-    if (!apply_flags) return S_FALSE;
+    if (!apply_flags) return URL_E_INVALID_SYNTAX_;
 
-    constexpr DWORD kOutCap = 4160;
-    std::unique_ptr<WCHAR[]> out_buf(new (std::nothrow) WCHAR[kOutCap]());
+    DWORD cch = (DWORD)(url.size() + 64);
+    std::unique_ptr<WCHAR[]> out_buf(new (std::nothrow) WCHAR[cch]());
     if (!out_buf) return E_OUTOFMEMORY;
-    DWORD cch = kOutCap;
     auto uas = URL_API("shlwapi", UrlApplySchemeW, HRESULT, const WCHAR *, WCHAR *, DWORD *, DWORD);
     if (!uas) return E_FAIL;
     HRESULT hr = uas(url.c_str(), out_buf.get(), &cch, apply_flags);
-    if (hr == S_FALSE) return S_FALSE;
+    if (hr == E_POINTER && cch > 0) {
+        out_buf.reset(new (std::nothrow) WCHAR[cch]());
+        if (!out_buf) return E_OUTOFMEMORY;
+        hr = uas(url.c_str(), out_buf.get(), &cch, apply_flags);
+    }
+    if (hr == S_FALSE) return URL_E_INVALID_SYNTAX_;
     if (hr < 0) return hr;
 
     size_t len = tt_wcslen(out_buf.get());

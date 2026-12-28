@@ -18995,3 +18995,14 @@ src/ntdll_ktm_syscalls.cpp            ^test_fuzz_r11_1440\b
 src/ntdll_syscalls_ext.cpp            ^test_fuzz_r11_1440\b
 src/ntdll_prof_enclave.cpp            ^test_fuzz_r11_1440\b
 tests/test_fuzz_r11_1440.c            ^test_fuzz_r11_1440\b
+# test_fuzz_r12_1440: Pass-2 Win11 26100 Wave R12 (NDR/OleAut/Shlwapi/URL/Shdocvw)
+src/ndr.cpp                           ^test_fuzz_r12_1440\b
+src/ndr_ext.cpp                       ^test_fuzz_r12_1440\b
+src/oleaut32_ext.cpp                  ^test_fuzz_r12_1440\b
+src/oleaut32_var.cpp                  ^test_fuzz_r12_1440\b
+src/shlwapi_path.cpp                  ^test_fuzz_r12_1440\b
+src/shlwapi_url.cpp                   ^test_fuzz_r12_1440\b
+src/shlwapi_ext.cpp                   ^test_fuzz_r12_1440\b
+src/url_dll.cpp                       ^test_fuzz_r12_1440\b
+src/shdocvw.cpp                       ^test_fuzz_r12_1440\b
+tests/test_fuzz_r12_1440.c            ^test_fuzz_r12_1440\b

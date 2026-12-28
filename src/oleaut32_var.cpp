@@ -2549,6 +2549,8 @@ static WINAPI HRESULT tt_VarMul(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
         hr = var_to_dec(&l, &dl);
         if (hr >= 0) hr = var_to_dec(&r, &dr);
         if (hr >= 0) hr = tt_VarDecMul(&dl, &dr, &do_);
+        if (hr >= 0 && (l.vt == VT_EMPTY || r.vt == VT_EMPTY))
+            memset(&do_, 0, sizeof do_);   /* Win11 26100: VT_DECIMAL * VT_EMPTY is positive 0 (not -0) */
         if (hr >= 0) { res.decVal = do_; res.vt = VT_DECIMAL; }
     } else if (pt == VT_CY) {
         CY_ cl, cr, co;

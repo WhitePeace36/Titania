@@ -236,7 +236,7 @@ static void test_path_strings(void)
     CHECK(PathCanonicalizeA(a, "c:\\..\\..") && AEQ(a, "c:\\") && PathCanonicalizeA(a, "c:") && AEQ(a, "c:\\"));
     CHECK(PathCanonicalizeA(a, "") && AEQ(a, "\\") && PathCanonicalizeA(a, "a\\b\\") && AEQ(a, "a\\b\\"));
     CHECK(PathCanonicalizeA(a, "..\\x") && AEQ(a, "x") && PathCanonicalizeA(a, "a\\\\b") && AEQ(a, "a\\\\b"));
-    CHECK(PathCanonicalizeA(a, "\\\\srv\\share\\..\\..\\x") && AEQ(a, "\\\\srv\\x"));   /* the server stays */
+    CHECK(PathCanonicalizeA(a, "\\\\srv\\share\\..\\..\\x") && AEQ(a, "\\\\x"));   /* Win11 26100: UNC root is "\\" */
     SetLastError(0xdeadbeef); strcpy(a, "keep");
     CHECK(!PathCanonicalizeA(a, NULL) && GetLastError() == ERROR_INVALID_PARAMETER && !a[0]);   /* Vista+: emptied */
     SetLastError(0xdeadbeef); CHECK(!PathCanonicalizeW(NULL, L"c:\\") && GetLastError() == ERROR_INVALID_PARAMETER);

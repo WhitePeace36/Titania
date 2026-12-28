@@ -288,10 +288,11 @@ void escape_into(const WCHAR *url, DWORD flags, wstr &out)
     else flags |= F_DONT_ESCAPE_EXTRA_INFO;
     int how = 0;
     size_t proto = 0;
+    int s = S_INVALID;
     if (flags & (F_ESCAPE_SEGMENT_ONLY | F_ESCAPE_ASCII_URI_COMPONENT)) how = E_QUESTION | E_HASH | E_SLASH;
     else {
         proto = scheme_len(url);
-        int s = proto ? scheme_id(url, proto) : S_INVALID;
+        s = proto ? scheme_id(url, proto) : S_INVALID;
         const WCHAR *suffix = url + proto + 1;
         if (flags & F_DONT_ESCAPE_EXTRA_INFO) how = E_STOP_HASH | E_STOP_QUESTION;
         if (s == S_FILE) { how |= E_BACKSLASH_AS_SLASH | E_COLLAPSE_SLASHES | E_HASH; how &= ~E_STOP_HASH; }
@@ -299,8 +300,19 @@ void escape_into(const WCHAR *url, DWORD flags, wstr &out)
         else if (s == S_MAILTO) { how |= E_SLASH | E_QUESTION | E_HASH; how &= ~(E_STOP_HASH | E_STOP_QUESTION); }
         else if (s != S_INVALID && suffix[0] != '/') how |= E_SLASH;
     }
+    const WCHAR *p = url;
+    if (!(flags & (F_ESCAPE_SEGMENT_ONLY | F_ESCAPE_ASCII_URI_COMPONENT | F_ESCAPE_SPACES_ONLY)) &&
+        proto && (s == S_HTTP || s == S_HTTPS) && is_slash(url[proto + 1]) && is_slash(url[proto + 2])) {
+        /* Win11 26100: http/https authority is not percent-escaped; bare authority gets a trailing '/' */
+        out.append(url, proto + 1);
+        out += (WCHAR)'/';
+        out += (WCHAR)'/';
+        p = url + proto + 3;
+        while (*p && *p != '/' && *p != '\\' && *p != '?' && *p != '#') out += *p++;
+        if (!*p) { out += (WCHAR)'/'; return; }
+    }
     bool stop = false;
-    for (const WCHAR *p = url; *p; ) {
+    for (; *p; ) {
         if (how & E_COLLAPSE_SLASHES && p == url + proto + 1) {
             /* the slashes after "file:": one or three -> "///", two or more -> "//", "//localhost/" -> "///" */
             int n = 0;
@@ -682,6 +694,8 @@ void combine(const WCHAR *base_in, const WCHAR *rel, DWORD flags, wstr &pre)
     } else if (suffix[0] == '/' && suffix[1] == '/') {
         const WCHAR *w = suffix + 2;
         while (*w && *w != '/') w++;
+        if (bs == S_FILE && w == suffix + 2 && w[0] == '/' && drive_spec(w + 1))
+            w += 3;   /* file:///C:/... — root includes the drive spec */
         sizeloc = (size_t)(w - suffix);
     }
     /* the directory part of the base: up to the last '/' before the query (or before a '#'

@@ -636,7 +636,7 @@ struct PropertyBag final : IPropertyBag_ {
         DWORD type = 0, cb = 0;
         LONG rc = ADV(RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)(
             reg_key, name.c_str(), nullptr, &type, nullptr, &cb);
-        if (rc != 0) return E_INVALIDARG;
+        if (rc != 0) return E_FAIL;
         size_t alloc_cb = cb ? (size_t)cb : 4u;
         BYTE *buf = static_cast<BYTE *>(calloc(1, alloc_cb));
         if (!buf) return E_OUTOFMEMORY;
@@ -644,7 +644,7 @@ struct PropertyBag final : IPropertyBag_ {
         DWORD cb2 = cb;
         rc = ADV(RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)(
             reg_key, name.c_str(), nullptr, &type, buf, &cb2);
-        if (rc != 0) return E_INVALIDARG;
+        if (rc != 0) return E_FAIL;
 
         VARIANT tmp;
         memset(&tmp, 0, sizeof(tmp));
@@ -729,7 +729,7 @@ struct PropertyBag final : IPropertyBag_ {
         {
             tt::ScopedLock g(mu);
             auto it = mem.find(wlower(name));
-            if (it == mem.end()) return E_INVALIDARG;
+            if (it == mem.end()) return E_FAIL;
             box = it->second;
             box->addref();
         }
@@ -808,6 +808,19 @@ struct PropertyBag final : IPropertyBag_ {
             return rc == 0 ? S_OK : hr_from_win32((DWORD)rc);
         }
         wstr key = wlower(name);
+        if (in.vt == VT_EMPTY) {
+            VariantBox *old = nullptr;
+            {
+                tt::ScopedLock g(mu);
+                auto it = mem.find(key);
+                if (it != mem.end()) {
+                    old = it->second;
+                    mem.erase(it);
+                }
+            }
+            if (old) old->release();
+            return S_OK;
+        }
         VariantBox *nb = new (std::nothrow) VariantBox();
         if (!nb) return E_OUTOFMEMORY;
         tt::UnwindUndo nb_undo(nb, [](void *p) { delete static_cast<VariantBox *>(p); });

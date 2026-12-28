@@ -728,14 +728,15 @@ static void test_url_dll(void)
         typedef HRESULT (WINAPI *pTA)(LPCSTR, DWORD, LPSTR *);
         typedef HRESULT (WINAPI *pTW)(LPCWSTR, DWORD, LPWSTR *);
         LPSTR outA = NULL;
-        CHECK(((pTA)pTrA)(NULL, TRANSLATEURL_FL_GUESS_PROTOCOL, &outA) == E_INVALIDARG, "TranslateURLA(NULL)");
+        CHECK(((pTA)pTrA)(NULL, TRANSLATEURL_FL_GUESS_PROTOCOL, &outA) == (HRESULT)0x80041001 /* URL_E_INVALID_SYNTAX */, "TranslateURLA(NULL)");
         HRESULT hr = ((pTA)pTrA)("www.example.com", TRANSLATEURL_FL_GUESS_PROTOCOL, &outA);
         CHECK(hr == S_OK && outA != NULL && _stricmp(outA, "http://www.example.com") == 0,
               "TranslateURLA hr=0x%lx out=%s", (unsigned long)hr, outA ? outA : "(null)");
         if (outA) LocalFree(outA);
         outA = NULL;
         hr = ((pTA)pTrA)("https://example.com/a", TRANSLATEURL_FL_GUESS_PROTOCOL, &outA);
-        CHECK(hr == S_FALSE && outA == NULL, "TranslateURLA already has scheme hr=0x%lx", (unsigned long)hr);
+        CHECK(hr == S_OK && outA != NULL && strcmp(outA, "https://example.com/a") == 0, "TranslateURLA already has scheme hr=0x%lx", (unsigned long)hr);
+        if (outA) LocalFree(outA);
 
         LPWSTR outW = NULL;
         hr = ((pTW)pTrW)(L"www.example.org", TRANSLATEURL_FL_GUESS_PROTOCOL, &outW);
