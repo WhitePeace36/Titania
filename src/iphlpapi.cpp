@@ -12,6 +12,8 @@
  */
 #include "titania.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
+#include "util/plain_lock.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/read_once.h"
@@ -1224,7 +1226,7 @@ DWORD hint_level(DWORD index)
 }
 /* kind 0 interface, 1 unicast address, 2 route, 3 teredo port, 4 connectivity hint (level: the last one the monitor saw). refs: the list's and each caller's about to call it; running: its
  * callbacks in progress (CancelMibChangeNotify2 waits for them, except its own when called from one) (note_lock) */
-struct mib_sub { int kind; void *cb; void *ctx; ULONG family; bool initial; int refs = 1, running = 0; bool cancelled = false; DWORD level = 0; };
+struct mib_sub { int kind; void *cb; void *ctx; ULONG family; bool initial; int refs = 1, running = 0; bool cancelled = false; DWORD level = 0; mib_sub *next_retired = nullptr; };
 pthread_mutex_t note_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t note_cond = PTHREAD_COND_INITIALIZER;
 struct ip_waiter { OV_ *ov; uint64_t issuer; };
@@ -1240,7 +1242,20 @@ int monitor_state = 0;   /* 0 = stopped, 1 = starting, 2 = running */
 std::vector<std::pair<void (*)(void *), void *>> addr_hooks;   /* ws2_32's SIO_ADDRESS_LIST_CHANGE: called once at the next change */
 std::vector<std::pair<void (*)(void *), void *>> listeners;    /* netprofm: called at every change */
 HANDLE note_handle;
-void sub_unref_locked(mib_sub *s) { if (!--s->refs) delete s; }
+struct monitor_start;
+mib_sub *retired_subs = nullptr;
+monitor_start *retired_monitors = nullptr;
+void sub_unref_locked(mib_sub *s)
+{
+    if (!--s->refs) {
+        if (tt_unwind_ending) {
+            s->next_retired = retired_subs;
+            __atomic_store_n(&retired_subs, s, __ATOMIC_RELEASE);
+        } else {
+            delete s;
+        }
+    }
+}
 /* calls one subscription's callback unless it is cancelled; CancelMibChangeNotify2 waits for it (bug: the callback
  * still ran after CancelMibChangeNotify2 returned, with a context the program had freed) */
 void sub_call(mib_sub *s, void *row, int type)
@@ -1320,20 +1335,111 @@ struct monitor_start {   /* start_monitor hands it to the thread, and one that t
     std::map<unsigned, unsigned> state;     /* ifindex -> IFF_UP | IFF_RUNNING */
     std::set<std::string> known;            /* addr_key of every address */
     alignas(nlmsghdr) char recv_buf[16384]; /* kept off the 64 KiB monitor thread stack */
+    monitor_start *ho_next = nullptr;
+    monitor_start *next_retired = nullptr;
 };
+void drain_retired_note()
+{
+    if (__builtin_expect(!__atomic_load_n(&retired_subs, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&retired_monitors, __ATOMIC_ACQUIRE), 1)) return;
+    mib_sub *slist;
+    monitor_start *mlist;
+    {
+        tt::ScopedLock l(note_lock);
+        slist = retired_subs;
+        __atomic_store_n(&retired_subs, nullptr, __ATOMIC_RELAXED);
+        mlist = retired_monitors;
+        __atomic_store_n(&retired_monitors, nullptr, __ATOMIC_RELAXED);
+    }
+    while (slist) { mib_sub *n = slist->next_retired; delete slist; slist = n; }
+    while (mlist) { monitor_start *n = mlist->next_retired; delete mlist; mlist = n; }
+}
 WINAPI DWORD monitor(void *arg);
-/* the program ended the monitor, by ExitThread in a callback or TerminateThread (bug: no notification came any more) */
+pthread_mutex_t monitor_ho_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t monitor_ho_cv = PTHREAD_COND_INITIALIZER;
+monitor_start *monitor_ho_head = nullptr, *monitor_ho_tail = nullptr;
+bool monitor_ho_started = false;
+
+/* Dedicated detached host handover helper: started lazily when the first monitor starts so monitor_ended
+ * (at_end=true) never allocates/frees or spawns threads inside tt_unwind_ending / tt_nosuspend while keeping
+ * ms->fd open and bound across handover so no netlink change is lost. */
+void *monitor_ho_thread(void *)
+{
+    for (;;) {
+        monitor_start *ms = nullptr;
+        {
+            tt::ScopedLock l(monitor_ho_lock);
+            while (!monitor_ho_head) pthread_cond_wait(&monitor_ho_cv, &monitor_ho_lock);
+            ms = monitor_ho_head;
+            monitor_ho_head = ms->ho_next;
+            if (!monitor_ho_head) monitor_ho_tail = nullptr;
+            ms->ho_next = nullptr;
+        }
+        bool ok = false;
+        if (!tt_process_is_terminating()) {
+            DWORD err;
+            HANDLE th = tt_thread_create_internal(64 << 10, monitor, ms, 0, nullptr, &err);
+            if (th) { tt_handle_close(th); ok = true; }
+        }
+        if (!ok) {
+            if (ms->fd >= 0) close(ms->fd);
+            delete ms;
+            if (tt_process_is_terminating()) break;
+            tt::ScopedLock l(note_lock);
+            while (monitor_state == 1 && !tt_process_is_terminating() && !tt_process_only_exiter())
+                pthread_cond_wait(&note_cond, &note_lock);
+            monitor_state = 0;   /* the next caller tries again */
+            pthread_cond_broadcast(&note_cond);
+        }
+    }
+    return nullptr;
+}
+
+void ensure_monitor_handover()
+{
+    if (__atomic_load_n(&monitor_ho_started, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock l(monitor_ho_lock);
+    if (monitor_ho_started || tt_process_is_terminating() || tt_process_only_exiter()) return;
+    pthread_t t;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, 256 << 10);
+    int rc = pthread_create(&t, &a, monitor_ho_thread, nullptr);
+    pthread_attr_destroy(&a);
+    if (rc == 0) __atomic_store_n(&monitor_ho_started, true, __ATOMIC_RELEASE);
+}
+
+bool enqueue_monitor_handover_plain(monitor_start *ms)
+{
+    tt::PlainLock l(monitor_ho_lock);
+    if (!monitor_ho_started) return false;
+    ms->ho_next = nullptr;
+    if (monitor_ho_tail) monitor_ho_tail->ho_next = ms;
+    else monitor_ho_head = ms;
+    monitor_ho_tail = ms;
+    pthread_cond_signal(&monitor_ho_cv);
+    return true;
+}
+
+/* the program ended the monitor, by ExitThread in a callback or TerminateThread (bug: no notification came
+ * any more): hand ms off to the detached host helper without allocating or spawning inside tt_unwind_ending */
 void monitor_ended(void *p)
 {
-    if (tt_process_is_terminating()) return;
-    DWORD err;
-    if (HANDLE th = tt_thread_create_internal(64 << 10, monitor, p, 0, nullptr, &err)) { tt_handle_close(th); return; }
-    close(((monitor_start *)p)->fd);
-    delete (monitor_start *)p;
-    tt_mutex_lock_plain(&note_lock);
-    monitor_state = 0;   /* the next caller tries again */
-    pthread_cond_broadcast(&note_cond);
-    tt_mutex_unlock_plain(&note_lock);
+    auto *ms = (monitor_start *)p;
+    if (!ms || tt_process_is_terminating()) return;
+    if (enqueue_monitor_handover_plain(ms)) return;
+    if (ms->fd >= 0) { close(ms->fd); ms->fd = -1; }
+    {
+        tt::PlainLock l(note_lock);
+        monitor_state = 0;   /* the next caller tries again */
+        if (tt_unwind_ending) {
+            ms->next_retired = retired_monitors;
+            __atomic_store_n(&retired_monitors, ms, __ATOMIC_RELEASE);
+        }
+        pthread_cond_broadcast(&note_cond);
+    }
+    if (!tt_unwind_ending) delete ms;
 }
 WINAPI DWORD monitor(void *arg)
 {
@@ -1497,6 +1603,8 @@ WINAPI DWORD monitor(void *arg)
 }
 void start_monitor()
 {
+    drain_retired_note();
+    ensure_monitor_handover();
     struct unstoppable { bool on = false; ~unstoppable() { if (on) tt_nosuspend_leave(); } } starting;
     {
         tt::ScopedLock l(note_lock);
@@ -1692,6 +1800,7 @@ void tt_iphlp_thread_gone(uint64_t serial)
 }
 static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN initial, HANDLE *out)
 {
+    drain_retired_note();
     if (!cb || !tt_code_callable(cb) || !out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAMETER;
     if (family != AF_UNSPEC && family != AF_INET && family != WS_AF_INET6) return ERR_INVALID_PARAMETER;   /* bug: any was taken */
     mib_sub *s = new (std::nothrow) mib_sub{ kind, cb, ctx, family, initial != 0 };
@@ -1729,6 +1838,7 @@ static WINAPI DWORD tt_CancelMibChangeNotify2(HANDLE h)
     if (!h) return 6 /* ERROR_INVALID_HANDLE */;
     if (iph26_cancel_notify(h)) { tt_set_last_error(0); return NO_ERROR_; }
     tt_undo_left();
+    drain_retired_note();
     tt::ScopedLock l(note_lock);
     for (size_t k = 0; k < subs.size(); k++)
         if ((HANDLE)subs[k] == h) {

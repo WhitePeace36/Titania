@@ -1142,10 +1142,12 @@ struct MonProtSink final : IInternetProtocolSink_m {
             auto *g = static_cast<ReadGuard *>(x);
             MonProtSink *s = g->sink;
             pid_t tid = g->tid;
-            delete g;
-            tt::PlainLock lk(s->mu_);
-            s->readers_.leave(tid);
-            if (s->readers_.idle() && s->detaching_) pthread_cond_broadcast(&s->cv_);
+            {
+                tt::PlainLock lk(s->mu_);
+                s->readers_.leave(tid);
+                if (s->readers_.idle() && s->detaching_) pthread_cond_broadcast(&s->cv_);
+            }
+            if (!tt_unwind_ending) delete g;
         }, /*at_end=*/true);
         IInternetProtocolEx_m *p = nullptr;
         tt::ScopedLock lk2(mu_);

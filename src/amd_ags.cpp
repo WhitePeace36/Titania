@@ -547,7 +547,7 @@ CtxRef create(Ver v, unsigned pub, int *err)
     if (!tt::checked_mul((size_t)cap, sizeof(tt_gpu_display), &dbytes)) { *err = rc(v, OUT_OF_MEMORY); return CtxRef(); }
     tt_gpu_display *disp = (tt_gpu_display *)malloc(dbytes);
     if (!disp) { *err = rc(v, OUT_OF_MEMORY); return CtxRef(); }
-    tt::UnwindUndo disp_undo(disp, free, true);
+    tt::UnwindUndo disp_undo(disp, free);
     auto free_disp = [&]() { disp_undo.end(); free(disp); };
     int nd = tt_gpu_displays(disp, cap, v != V403);   /* before allocations so DXGI SEH unwind leaks nothing */
     AGSContext *c = new (std::nothrow) AGSContext();

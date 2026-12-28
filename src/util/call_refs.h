@@ -49,7 +49,7 @@ class CallRefs {
     {
         Refs *r = (Refs *)p;
         if (!r) return;
-        if (tt_unwind_ending) { delete r; return; }
+        if (tt_unwind_ending) return;
         while (r->n) {
             Ref x = r->buf()[--r->n];
             __atomic_signal_fence(__ATOMIC_SEQ_CST);

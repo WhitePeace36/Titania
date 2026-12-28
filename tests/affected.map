@@ -19655,3 +19655,13 @@ tests/test_h24_unwind_b4_1440.c       ^test_h24_unwind_b4_1440\b
 # test_bdo_lfh_walk_1440: BDO LFH HeapWalk O(1) cursor + fault-safe locked LFH header reads
 src/kernel32_heap.cpp                 ^test_bdo_lfh_walk_1440\b
 tests/test_bdo_lfh_walk_1440.c        ^test_bdo_lfh_walk_1440\b
+# test_h24_unwind_b3_1440: Wave B3 UnwindUndo(at_end=true) + CallRefs P0 TerminateThread allocator-deadlock fixes
+src/util/call_refs.h                  ^test_h24_unwind_b3_1440\b
+src/amd_ags.cpp                       ^test_h24_unwind_b3_1440\b
+src/comctl32.cpp                      ^test_h24_unwind_b3_1440\b
+src/http.cpp                          ^test_h24_unwind_b3_1440\b
+src/iphlpapi.cpp                      ^test_h24_unwind_b3_1440\b
+src/msxml_http.cpp                    ^test_h24_unwind_b3_1440\b
+src/p2_security_ext.cpp               ^test_h24_unwind_b3_1440\b
+src/p2_web_mshtml_classes.cpp         ^test_h24_unwind_b3_1440\b
+tests/test_h24_unwind_b3_1440.c       ^test_h24_unwind_b3_1440\b

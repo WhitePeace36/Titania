@@ -291,8 +291,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;
     pthread_cond_t sink_cv = PTHREAD_COND_INITIALIZER;
-    struct SinkPinRec { HttpRequest *req; IDispatch *disp; pthread_t tid; };
+    struct SinkPinRec { HttpRequest *req; IDispatch *disp; pthread_t tid; SinkPinRec *next_retired = nullptr; };
     std::vector<SinkPinRec *> sink_pinners;
+    SinkPinRec *retired_sink_pins = nullptr;
     LONG state = UNINITIALIZED;        /* what the caller sees; async changes arrive through `pending` */
     bool async_mode = false;
     unsigned gen = 0;                  /* bumped by open() and abort(): a worker of an older request changes nothing */
@@ -604,6 +605,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     HttpRequest(bool srv, int ver) : server(srv), version(ver) {}
     ~HttpRequest()
     {
+        while (SinkPinRec *r = retired_sink_pins) { retired_sink_pins = r->next_retired; delete r; }
         if (site) { site->drop(); site = NULL; }
         tt_wipe(pass);
         tt_wipe(proxy_pass);
@@ -668,19 +670,36 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
         pthread_cond_broadcast(&sink_cv);
     }
+    void drain_retired_sink_pins()
+    {
+        if (__builtin_expect(!__atomic_load_n(&retired_sink_pins, __ATOMIC_ACQUIRE), 1)) return;
+        SinkPinRec *list;
+        {
+            tt::ScopedLock l(mu);
+            list = retired_sink_pins;
+            __atomic_store_n(&retired_sink_pins, nullptr, __ATOMIC_RELAXED);
+        }
+        while (list) { SinkPinRec *n = list->next_retired; delete list; list = n; }
+    }
     static void sink_pin_undo(void *p)
     {
         if (!p) return;
         auto *rec = static_cast<SinkPinRec *>(p);
-        tt_mutex_lock_plain(&rec->req->mu);
-        rec->req->unpin_sink_rec_locked(rec);
-        tt_mutex_unlock_plain(&rec->req->mu);
-        delete rec;
+        {
+            tt::PlainLock l(rec->req->mu);
+            rec->req->unpin_sink_rec_locked(rec);
+            if (tt_unwind_ending) {
+                rec->next_retired = rec->req->retired_sink_pins;
+                __atomic_store_n(&rec->req->retired_sink_pins, rec, __ATOMIC_RELEASE);
+            }
+        }
+        if (!tt_unwind_ending) delete rec;
     }
     /* a new readyState; the sink is AddRef'd and called without the lock (it may call back into us) */
     void set_state(LONG s)
     {
         SelfPin pin(this);
+        drain_retired_sink_pins();
         IDispatch *d = NULL;
         SinkPinRec *rec = NULL;
         pthread_t self = pthread_self();
@@ -1238,12 +1257,13 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                     s->self->xfer_done = true;
                     s->self->completed = false;
                     s->self->state = UNINITIALIZED;
-                    s->self->body = tt::TryBuf();
+                    if (tt_unwind_ending) s->self->body.drop_front(s->self->body.size());
+                    else s->self->body = tt::TryBuf();
                     pthread_cond_broadcast(&s->self->done_cv);
                 }
             }
             if (tt_unwind_ending && s->req) tt_http_cancel_plain(s->req);
-            delete s;
+            if (!tt_unwind_ending) delete s;
         }, /*at_end=*/true);
         tt::UnwindUndo send_stop_undo(sg, [](void *p) {
             auto *s = static_cast<SyncSendGuard *>(p);
@@ -1406,6 +1426,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     void deliver()
     {
         SelfPin pin(this);
+        drain_retired_sink_pins();
         for (;;) {
             IDispatch *d = NULL;
             SinkPinRec *rec = NULL;

@@ -1241,7 +1241,16 @@ struct HostSlots {
         pthread_cond_broadcast(&cv);
     }
 };
-HostSlots &host_slots() { static HostSlots *p = new HostSlots; return *p; }
+HostSlots *g_host_slots = nullptr;
+HostSlots &host_slots()
+{
+    static HostSlots *p = [] {
+        HostSlots *h = new HostSlots;
+        __atomic_store_n(&g_host_slots, h, __ATOMIC_RELEASE);
+        return h;
+    }();
+    return *p;
+}
 curl_socket_t on_opensocket(void *u, curlsocktype, struct curl_sockaddr *addr)
 {
     xfer *x = (xfer *)u;
@@ -3391,7 +3400,7 @@ void tt_http_cancel_plain(tt_http_req *r)
         if (r->started && !r->done) cancel_locked(r);
         pthread_cond_broadcast(&r->cv);
     }
-    host_slots().wake_plain();
+    if (HostSlots *hs = __atomic_load_n(&g_host_slots, __ATOMIC_ACQUIRE)) hs->wake_plain();
 }
 void tt_http_stop(tt_http_req *r)
 {

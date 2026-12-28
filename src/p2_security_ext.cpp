@@ -456,10 +456,9 @@ static WINAPI BOOL tt_AuthzInitializeContextFromSid(DWORD flags, void *sid, HAND
     tt::UnwindUndo ctx_undo(nullptr, [](void *p) {
         if (!p) return;
         auto &st = authz_state();
-        tt_mutex_lock_plain(&st.mu);
+        tt::ScopedLock lk(st.mu);
         st.ctxs.erase((HANDLE)p);
-        tt_mutex_unlock_plain(&st.mu);
-    }, true);
+    });
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
@@ -584,10 +583,9 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
     tt::UnwindUndo ctx_undo(nullptr, [](void *p) {
         if (!p) return;
         auto &st = authz_state();
-        tt_mutex_lock_plain(&st.mu);
+        tt::ScopedLock lk(st.mu);
         st.ctxs.erase((HANDLE)p);
-        tt_mutex_unlock_plain(&st.mu);
-    }, true);
+    });
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
