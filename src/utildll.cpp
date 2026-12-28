@@ -2,6 +2,7 @@
  * utildll.dll: Windows Terminal Services & System Utility Helpers (35 exports).
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include <stdio.h>
 #include <string.h>
 #include <list>
@@ -149,19 +150,20 @@ static WINAPI ULONG tt_CalculateElapsedTime(const FILETIME_ *pStartTime, const F
     return (secs > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (ULONG)secs;
 }
 
-static WINAPI INT tt_CompareElapsedTime(const ELAPSEDTIME_ *pTime1, const ELAPSEDTIME_ *pTime2, BOOL bIgnoreSeconds)
+static WINAPI INT tt_CompareElapsedTime(const ELAPSEDTIME_ *pTime1, const ELAPSEDTIME_ *pTime2, BOOL bCompareSeconds)
 {
+    ELAPSEDTIME_ t1{}, t2{};
     if (!pTime1 || !pTime2 ||
-        !tt_mem_readable(pTime1, sizeof(ELAPSEDTIME_)) ||
-        !tt_mem_readable(pTime2, sizeof(ELAPSEDTIME_))) {
+        !tt_peek_copy(&t1, pTime1, sizeof(t1)) ||
+        !tt_peek_copy(&t2, pTime2, sizeof(t2))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (pTime1->days != pTime2->days) return (pTime1->days < pTime2->days) ? -1 : 1;
-    if (pTime1->hours != pTime2->hours) return (pTime1->hours < pTime2->hours) ? -1 : 1;
-    if (pTime1->minutes != pTime2->minutes) return (pTime1->minutes < pTime2->minutes) ? -1 : 1;
-    if (!bIgnoreSeconds && pTime1->seconds != pTime2->seconds)
-        return (pTime1->seconds < pTime2->seconds) ? -1 : 1;
+    /* Win11 26100 (p8r7/util_time): 3rd arg is bCompareSeconds and return value is signed field diff t1 - t2. */
+    if (t1.days != t2.days) return (INT)t1.days - (INT)t2.days;
+    if (t1.hours != t2.hours) return (INT)t1.hours - (INT)t2.hours;
+    if (t1.minutes != t2.minutes) return (INT)t1.minutes - (INT)t2.minutes;
+    if (bCompareSeconds) return (INT)t1.seconds - (INT)t2.seconds;
     return 0;
 }
 

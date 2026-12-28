@@ -4578,8 +4578,9 @@ static ULONG sspi_bind(LDAP_ *ld, LdapSession *s, const Char *dn, const void *cr
     tt_wipe_on_exit wipe_p{p_w};
     tt_wipe_on_exit wipe_ex2{ex2_snap};
     if (cred && !probe_auth_identity(cred, raw_id, u_w, d_w, p_w, ex2_snap)) {
-        set_ldap_err(&s->pub, LDAP_PARAM_ERROR);
-        return sync ? LDAP_PARAM_ERROR : ~0u;
+        /* Win11 26100 (p8s6/wldap_bounds): invalid SSPI auth identity returns LDAP_UNAVAILABLE (0x34) without AV. */
+        set_ldap_err(&s->pub, LDAP_UNAVAILABLE);
+        return sync ? LDAP_UNAVAILABLE : ~0u;
     }
 
     const WCHAR *pkg_w = (const WCHAR *)u"Negotiate";
@@ -4759,45 +4760,55 @@ static ULONG sspi_bind(LDAP_ *ld, LdapSession *s, const Char *dn, const void *cr
     return sync ? final_rc : (final_rc == LDAP_SUCCESS ? async_msgid : ~0u);
 }
 
+/* Win11 26100 (p8s6/wldap_bounds): unknown bind method connects first (LDAP_SERVER_DOWN if unreachable)
+ * before returning LDAP_AUTH_METHOD_NOT_SUPPORTED. */
+static ULONG bind_unsupported_method(LdapSession *s, bool sync)
+{
+    ULONG rc;
+    {
+        tt::ScopedLock l(s->lock);
+        rc = session_connect_locked(s, nullptr, Op::Bind);
+    }
+    if (rc != LDAP_SUCCESS) return sync ? rc : ~0u;
+    set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
+    return sync ? LDAP_AUTH_METHOD_NOT_SUPPORTED : ~0u;
+}
+
 static CDECL ULONG tt_ldap_bindA(LDAP_ *ld, char *dn, char *cred, ULONG method)
 {
     tt_set_last_error(0);
-    SessionRef s = session_acquire(ld);
+    UnwindSessionRef s(session_acquire(ld));
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return ~0u; }
     if (method == LDAP_AUTH_SIMPLE_) return simple_bind(ld, &s->pub, dn, cred, false);
     if (is_sspi_auth_method(method)) return sspi_bind(ld, s.get(), dn, cred, method, false);
-    set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
-    return ~0u;
+    return bind_unsupported_method(s.get(), false);
 }
 static CDECL ULONG tt_ldap_bindW(LDAP_ *ld, WCHAR *dn, WCHAR *cred, ULONG method)
 {
     tt_set_last_error(0);
-    SessionRef s = session_acquire(ld);
+    UnwindSessionRef s(session_acquire(ld));
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return ~0u; }
     if (method == LDAP_AUTH_SIMPLE_) return simple_bind(ld, &s->pub, dn, cred, false);
     if (is_sspi_auth_method(method)) return sspi_bind(ld, s.get(), dn, cred, method, false);
-    set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
-    return ~0u;
+    return bind_unsupported_method(s.get(), false);
 }
 static CDECL ULONG tt_ldap_bind_sA(LDAP_ *ld, char *dn, char *cred, ULONG method)
 {
     tt_set_last_error(0);
-    SessionRef s = session_acquire(ld);
+    UnwindSessionRef s(session_acquire(ld));
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     if (method == LDAP_AUTH_SIMPLE_) return simple_bind(ld, &s->pub, dn, cred, true);
     if (is_sspi_auth_method(method)) return sspi_bind(ld, s.get(), dn, cred, method, true);
-    set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
-    return LDAP_AUTH_METHOD_NOT_SUPPORTED;
+    return bind_unsupported_method(s.get(), true);
 }
 static CDECL ULONG tt_ldap_bind_sW(LDAP_ *ld, WCHAR *dn, WCHAR *cred, ULONG method)
 {
     tt_set_last_error(0);
-    SessionRef s = session_acquire(ld);
+    UnwindSessionRef s(session_acquire(ld));
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     if (method == LDAP_AUTH_SIMPLE_) return simple_bind(ld, &s->pub, dn, cred, true);
     if (is_sspi_auth_method(method)) return sspi_bind(ld, s.get(), dn, cred, method, true);
-    set_ldap_err(&s->pub, LDAP_AUTH_METHOD_NOT_SUPPORTED);
-    return LDAP_AUTH_METHOD_NOT_SUPPORTED;
+    return bind_unsupported_method(s.get(), true);
 }
 static CDECL ULONG tt_ldap_simple_bindA(LDAP_ *ld, char *dn, char *passwd)
 {

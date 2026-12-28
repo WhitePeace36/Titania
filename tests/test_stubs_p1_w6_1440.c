@@ -497,7 +497,7 @@ static void test_wldap32_sasl(void)
     CHECK(ld3 != NULL, "ldap_initA 3");
     if (ld3) {
         ULONG bad1 = pBindSA(ld3, "cn=u", (char *)(ULONG_PTR)0x1234, 0x0486 /* LDAP_AUTH_NEGOTIATE */);
-        CHECK(bad1 == 0x59 /* LDAP_PARAM_ERROR */, "unreadable cred NEGOTIATE rc=0x%lx", (unsigned long)bad1);
+        CHECK(bad1 == 0x34 /* LDAP_UNAVAILABLE */, "unreadable cred NEGOTIATE rc=0x%lx", (unsigned long)bad1);
         ULONG bad2 = pBindSA(ld3, "cn=u", (char *)(ULONG_PTR)0x1234, 0x9999);
         CHECK(bad2 == 0x07 /* LDAP_AUTH_METHOD_NOT_SUPPORTED */, "unknown method rc=0x%lx", (unsigned long)bad2);
         ULONG mid = pBindA(ld3, NULL, NULL, 0x1086 /* LDAP_AUTH_NTLM */);

@@ -19091,3 +19091,9 @@ src/urlmon.cpp                        ^test_fuzz_f33_f34_1440\b
 src/p2_web_ext.cpp                    ^test_fuzz_f33_f34_1440\b
 src/p2_web_mshtml_classes.cpp         ^test_fuzz_f33_f34_1440\b
 tests/test_fuzz_f33_f34_1440.c        ^test_fuzz_f33_f34_1440\b
+# test_fuzz_f35_r21_1440: Final Pass-1 Wave F35 + Pass-2 Wave R21 Win11 26100 parity (#129, #130, #122b, #97)
+src/wmi.cpp                           ^test_fuzz_f35_r21_1440\b
+src/wldap32.cpp                       ^test_fuzz_f35_r21_1440\b
+src/oleaut32_typelib.cpp              ^test_fuzz_f35_r21_1440\b
+src/utildll.cpp                       ^test_fuzz_f35_r21_1440\b
+tests/test_fuzz_f35_r21_1440.c        ^test_fuzz_f35_r21_1440\b

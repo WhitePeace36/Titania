@@ -718,7 +718,7 @@ static void test_h15l_16_msxml_selfpin(void)
                     BSTR pn = SysAllocString(L"p");
                     HRESULT hr = IXSLProcessor_addParameter(p3, pn, v, NULL);
                     SysFreeString(pn);
-                    CHECK(hr == E_NOTIMPL && disp.released && disp.rem_after_release >= 1,
+                    CHECK(hr == E_INVALIDARG && disp.released && disp.rem_after_release >= 1,
                           "H15L-16 XslProcessor::addParameter self-pin: hr=%#lx rem=%lu", (unsigned long)hr, (unsigned long)disp.rem_after_release);
                 }
             }
@@ -999,7 +999,7 @@ static void test_h15l_30_msxml_parray_write_cap(void)
             REL(el);
         }
     }
-    /* (d) DocStream::Write cap at 128 MiB -> E_OUTOFMEMORY (no 256 MiB copy) */
+    /* (d) DocStream::Write uncapped >128 MiB succeeds cleanly (SIB-ALIM-17) + BAD_PTR -> E_POINTER */
     {
         IStream *ds = NULL;
         IXMLDOMDocument2_QueryInterface(d, &IID_IStream, (void **)&ds);
@@ -1013,9 +1013,13 @@ static void test_h15l_30_msxml_parray_write_cap(void)
             CHECK(hr1 == S_OK && wr == strlen(hdr), "H15L-30 DocStream small write ok: hr=%#lx wr=%lu",
                   (unsigned long)hr1, (unsigned long)wr);
             wr = 0;
+            HRESULT hr_bad = IStream_Write(ds, BAD_PTR, 16, &wr);
+            CHECK(hr_bad == E_POINTER && wr == 0, "H15L-30 DocStream::Write BAD_PTR -> E_POINTER: hr=%#lx",
+                  (unsigned long)hr_bad);
+            wr = 0;
             HRESULT hr2 = IStream_Write(ds, buf, BIG, &wr);
-            CHECK(hr2 == E_OUTOFMEMORY, "H15L-30 DocStream::Write >128MiB -> E_OUTOFMEMORY: hr=%#lx",
-                  (unsigned long)hr2);
+            CHECK(hr2 == S_OK && wr == BIG, "H15L-30 DocStream::Write >128MiB uncapped ok: hr=%#lx wr=%lu",
+                  (unsigned long)hr2, (unsigned long)wr);
         }
         if (buf) VirtualFree(buf, 0, MEM_RELEASE);
         REL(ds);

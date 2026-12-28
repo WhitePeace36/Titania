@@ -411,11 +411,12 @@ static void test_controls_and_options(void)
         CHECK(ldap_get_option(ld, LDAP_OPT_SSL_INFO, ssl_info) == LDAP_LOCAL_ERROR);
     }
 
-    /* C4: SASL/SSPI methods probe cred cleanly without crashing (LDAP_PARAM_ERROR), unknown methods reject without dereferencing cred */
-    CHECK(ldap_bind_sA(ld, "cn=u", (PCHAR)(ULONG_PTR)0x1234, LDAP_AUTH_NEGOTIATE) == LDAP_PARAM_ERROR);
-    CHECK(ldap_bind_sW(ld, L"cn=u", (PWCHAR)(ULONG_PTR)0x1234, LDAP_AUTH_NTLM) == LDAP_PARAM_ERROR);
-    CHECK(ldap_bindA(ld, "cn=u", (PCHAR)(ULONG_PTR)0x1234, LDAP_AUTH_DIGEST) == ~0u && LdapGetLastError() == LDAP_PARAM_ERROR);
-    CHECK(ldap_bind_sA(ld, "cn=u", (PCHAR)(ULONG_PTR)0x1234, 0x9999) == LDAP_AUTH_METHOD_NOT_SUPPORTED);
+    /* C4 + Win11 26100 (p8s6/wldap_bounds): SASL/SSPI bad cred probes cleanly -> LDAP_UNAVAILABLE (0x34);
+     * unknown method on unconnected unreachable host fails connect first -> LDAP_SERVER_DOWN (0x51). */
+    CHECK(ldap_bind_sA(ld, "cn=u", (PCHAR)(ULONG_PTR)0x1234, LDAP_AUTH_NEGOTIATE) == LDAP_UNAVAILABLE);
+    CHECK(ldap_bind_sW(ld, L"cn=u", (PWCHAR)(ULONG_PTR)0x1234, LDAP_AUTH_NTLM) == LDAP_UNAVAILABLE);
+    CHECK(ldap_bindA(ld, "cn=u", (PCHAR)(ULONG_PTR)0x1234, LDAP_AUTH_DIGEST) == ~0u && LdapGetLastError() == LDAP_UNAVAILABLE);
+    CHECK(ldap_bind_sA(ld, "cn=u", (PCHAR)(ULONG_PTR)0x1234, 0x9999) == LDAP_SERVER_DOWN);
 
     /* H1: foreign/static pointer free safety */
     ldap_memfreeA(ldap_err2stringA(LDAP_SUCCESS));

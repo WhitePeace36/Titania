@@ -727,7 +727,7 @@ static void test_utildll(void)
     ELAPSED_T e1 = {0}, e2 = { 1, 2, 3, 59 };
     CHECK(fCalcEl(&ft1, &ft2, &e1) == 93784 && e1.days == 1 && e1.hours == 2 && e1.minutes == 3 && e1.seconds == 4,
           "CalculateElapsedTime (%u+%u:%u:%u)", e1.days, e1.hours, e1.minutes, e1.seconds);
-    CHECK(fCmpEl(&e1, &e2, FALSE) == -1 && fCmpEl(&e1, &e2, TRUE) == 0, "CompareElapsedTime");
+    CHECK(fCmpEl(&e1, &e2, FALSE) == 0 && fCmpEl(&e1, &e2, TRUE) == -55, "CompareElapsedTime");
 
     WCHAR tbuf[64] = {0};
     CHECK(fElStr(&e1, TRUE, tbuf, 64) == 0 && wcscmp(tbuf, L"1+02:03:04") == 0, "ElapsedTimeString(full)");

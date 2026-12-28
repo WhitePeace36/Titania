@@ -4546,6 +4546,61 @@ class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
         return S_OK;
     }
 
+    /* Win11 rpcrt4!NdrConvert2 in-place big-endian -> little-endian pass for IDispatch::RemoteInvoke
+     * when (msg->dataRepresentation & NDR_INT_REP_MASK) == 0 (DCE/RPC big-endian). */
+    static bool psoa_ndr_convert_invoke_be(uint8_t *buf, size_t len, DWORD *rpc_exc)
+    {
+        size_t pos = 0;
+        auto align = [&](size_t a) { pos = (pos + (a - 1u)) & ~(a - 1u); };
+        auto swap16 = [&]() -> bool {
+            if (pos > len || len - pos < 2u) return false;
+            std::swap(buf[pos], buf[pos + 1]);
+            pos += 2u;
+            return true;
+        };
+        auto swap32 = [&](uint32_t *out = nullptr) -> bool {
+            if (pos > len || len - pos < 4u) return false;
+            std::swap(buf[pos], buf[pos + 3]);
+            std::swap(buf[pos + 1], buf[pos + 2]);
+            if (out) memcpy(out, buf + pos, 4u);
+            pos += 4u;
+            return true;
+        };
+        auto fail = [&]() -> bool { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return false; };
+
+        if (!swap32()) return fail();                                       /* dispIdMember */
+        if (!swap32() || !swap16() || !swap16() || len - pos < 8u) return fail(); /* riid */
+        pos += 8u;
+        if (!swap32() || !swap32()) return fail();                          /* lcid, dwFlags */
+        uint32_t rgv_ref = 0, rgn_ref = 0;
+        if (!swap32(&rgv_ref) || !swap32(&rgn_ref) || !swap32() || !swap32()) return fail();
+
+        auto conv_arr = [&](bool is_var) -> bool {
+            align(4);
+            uint32_t mc = 0;
+            if (!swap32(&mc)) return false;
+            /* Win11 NdrConformantArrayConvert treats max_count as signed: <= 0 skips convert loop
+             * so unmarshal raises RPC_S_INVALID_BOUND (1734); > 0 validates buffer bounds (1783). */
+            int32_t cnt = (int32_t)mc;
+            if (cnt <= 0) return true;
+            if ((size_t)cnt > (len - pos) / 4u) return false;
+            for (int32_t i = 0; i < cnt; i++) {
+                uint32_t v = 0;
+                if (!swap32(&v)) return false;
+                if (is_var && v != 0) return false;
+            }
+            return true;
+        };
+
+        if (rgv_ref && !conv_arr(true)) return fail();
+        if (rgn_ref && !conv_arr(false)) return fail();
+        align(4);
+        if (!swap32()) return fail();          /* cVarRef */
+        if (!conv_arr(false)) return fail();   /* rgVarRefIdx */
+        if (!conv_arr(true)) return fail();    /* rgVarRef */
+        return true;
+    }
+
     HRESULT invoke_dispatch_stub(tt::IUnknown *srv, RPCOLEMESSAGE_oa *msg, IRpcChannelBuffer_oa *ch, DWORD *rpc_exc)
     {
         if (!tt_probe_com_slots(srv, { 3, 4, 5, 6 }, true)) return E_NOINTERFACE;
@@ -4559,6 +4614,10 @@ class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
             if (!tt::try_alloc_probe(nq * 8u)) return E_OUTOFMEMORY;
             snap.assign(nq, 0);
             if (!msg->Buffer || !tt_peek_copy(snap.data(), msg->Buffer, cb)) return E_INVALIDARG;
+        }
+        if (msg->iMethod == 6 && (msg->dataRepresentation & 0x000000F0u) == 0u) {
+            if (!psoa_ndr_convert_invoke_be(cb ? reinterpret_cast<uint8_t *>(snap.data()) : nullptr, cb, rpc_exc))
+                return E_INVALIDARG;
         }
         PsoaRd r(cb ? static_cast<const void *>(snap.data()) : nullptr, cb);
         PsoaWr w;
@@ -4637,13 +4696,13 @@ class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
             return send_reply(msg, ch, w);
         }
         if (msg->iMethod == 6) {
-            /* MS-OAUT 3.1.4.4 IDispatch::RemoteInvoke NDR unmarshal */
+            /* MS-OAUT 3.1.4.4 IDispatch::RemoteInvoke NDR unmarshal (deferred NdrCorrelationPass) */
             DISPID dispId = (DISPID)r.u32();
             GUID giid = r.guid();
             LCID lcid = r.u32();
             uint32_t dwFlags = r.u32();
             uint32_t rgv_ref = r.u32(), rgn_ref = r.u32(), cArgs = r.u32(), cNamed = r.u32();
-            if (!r.ok || cNamed > cArgs || (!rgv_ref && cArgs != 0) || (!rgn_ref && cNamed != 0)) {
+            if (!r.ok) {
                 *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
                 return E_INVALIDARG;
             }
@@ -4660,7 +4719,7 @@ class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
                 rgv_max = r.u32();
                 if (!r.ok) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
                 if (rgv_max > 0x7FFFFFFFu) { *rpc_exc = ndr::RPC_S_INVALID_BOUND; return E_INVALIDARG; }
-                if (rgv_max != cArgs || (size_t)rgv_max > (r.len - r.pos) / 4u) {
+                if ((size_t)rgv_max > (r.len - r.pos) / 4u) {
                     *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
                     return E_INVALIDARG;
                 }
@@ -4681,7 +4740,7 @@ class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
                 rgn_max = r.u32();
                 if (!r.ok) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
                 if (rgn_max > 0x7FFFFFFFu) { *rpc_exc = ndr::RPC_S_INVALID_BOUND; return E_INVALIDARG; }
-                if (rgn_max != cNamed || (size_t)rgn_max > (r.len - r.pos) / 4u) {
+                if ((size_t)rgn_max > (r.len - r.pos) / 4u) {
                     *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
                     return E_INVALIDARG;
                 }
@@ -4699,33 +4758,24 @@ class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
             uint32_t idx_max = r.u32();
             if (!r.ok) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
             if (idx_max > 0x7FFFFFFFu) { *rpc_exc = ndr::RPC_S_INVALID_BOUND; return E_INVALIDARG; }
-            if (idx_max != cVarRef || (size_t)idx_max > (r.len - r.pos) / 4u) {
+            if ((size_t)idx_max > (r.len - r.pos) / 4u) {
                 *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
                 return E_INVALIDARG;
             }
             std::vector<uint32_t> vref_idx;
             if (idx_max) {
-                if (idx_max > cArgs) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
                 size_t ib = 0;
                 if ((size_t)idx_max > vref_idx.max_size() || !tt::checked_mul((size_t)idx_max, sizeof(uint32_t), &ib) || !tt::try_alloc_probe(ib))
                     return E_OUTOFMEMORY;
                 vref_idx.resize(idx_max);
-                std::vector<uint8_t> seen(cArgs, 0);
-                for (UINT i = 0; i < idx_max && r.ok; i++) {
-                    vref_idx[i] = r.u32();
-                    if (!r.ok || vref_idx[i] >= cArgs || seen[vref_idx[i]]) {
-                        *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
-                        return E_INVALIDARG;
-                    }
-                    seen[vref_idx[i]] = 1;
-                }
+                for (UINT i = 0; i < idx_max && r.ok; i++) vref_idx[i] = r.u32();
                 if (!r.ok) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
             }
             r.align(4);
             uint32_t ref_max = r.u32();
             if (!r.ok) { *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
             if (ref_max > 0x7FFFFFFFu) { *rpc_exc = ndr::RPC_S_INVALID_BOUND; return E_INVALIDARG; }
-            if (ref_max != cVarRef || (size_t)ref_max > (r.len - r.pos) / 4u) {
+            if ((size_t)ref_max > (r.len - r.pos) / 4u) {
                 *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
                 return E_INVALIDARG;
             }
@@ -4739,6 +4789,24 @@ class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
                 for (UINT i = 0; i < ref_max; i++) tt_VariantInit(&vrefs[i]);
                 for (UINT i = 0; i < ref_max && r.ok; i++) psoa_ndr_unmarshal_variant(r, vrefs[i], rpc_exc);
                 if (!r.ok) { if (!*rpc_exc) *rpc_exc = ndr::RPC_X_BAD_STUB_DATA; return E_INVALIDARG; }
+            }
+            /* Deferred NdrCorrelationPass + vref_idx bounds/uniqueness validation */
+            if (cNamed > cArgs || (!rgv_ref && cArgs != 0) || (!rgn_ref && cNamed != 0) ||
+                rgv_max != cArgs || rgn_max != cNamed || idx_max != cVarRef || ref_max != cVarRef ||
+                cVarRef > cArgs) {
+                *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+                return E_INVALIDARG;
+            }
+            if (cVarRef) {
+                if (!tt::try_alloc_probe(cArgs)) return E_OUTOFMEMORY;
+                std::vector<uint8_t> seen(cArgs, 0);
+                for (UINT i = 0; i < cVarRef; i++) {
+                    if (vref_idx[i] >= cArgs || seen[vref_idx[i]]) {
+                        *rpc_exc = ndr::RPC_X_BAD_STUB_DATA;
+                        return E_INVALIDARG;
+                    }
+                    seen[vref_idx[i]] = 1;
+                }
             }
             /* Wire [in, out] rgVarRef entries into rgvarg[vref_idx[i]] before Invoke, then swap back */
             for (UINT i = 0; i < cVarRef; i++) std::swap(vargs[vref_idx[i]], vrefs[i]);

@@ -909,8 +909,9 @@ static void test_wmi_p0(void)
     CHECK(hr == S_OK && en != NULL, "WMI ExecQuery ISA hr=%#lx", (unsigned long)hr);
     if (en) {
         IWbemClassObject *co = NULL; ULONG got = 0;
-        CHECK(IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &co, &got) == S_OK && got == 1 && co != NULL,
-              "WMI ExecQuery ISA returned row got=%lu", (unsigned long)got);
+        /* Win11 26100 (p8s6/wmi_notif_isa): __CLASS is CIM_STRING, so WHERE __CLASS ISA '...' returns 0 rows. */
+        CHECK(IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &co, &got) == WBEM_S_FALSE && got == 0 && co == NULL,
+              "WMI ExecQuery __CLASS ISA returned 0 rows got=%lu", (unsigned long)got);
         if (co) IWbemClassObject_Release(co);
         IEnumWbemClassObject_Release(en);
     }

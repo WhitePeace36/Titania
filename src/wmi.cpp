@@ -2592,14 +2592,15 @@ static bool eval_cmp(const object &o, const expr *e)
         return false;
     }
     if (e->op == "ISA") {
-        if (ieq(e->prop, "__CLASS")) {
+        /* Win11 26100 (p8s6/wmi_notif_isa): ISA applies to embedded objects (__this / CIM_OBJECT),
+         * not string properties such as __CLASS (WHERE __CLASS ISA '...' yields 0 rows). */
+        if (ieq(e->prop, "__THIS")) {
             if (ieq(o.cls, e->value)) return true;
             for (const std::string &d : class_derivation(o)) if (ieq(d, e->value)) return true;
             return false;
         }
-        if (is_null) return false;
-        if (p->cim == CIM_STRING) return ieq(p->s, e->value);
-        return false;
+        if (is_null || p->cim != CIM_OBJECT) return false;
+        return ieq(p->s, e->value);
     }
     if (is_null) return e->op == "<>";
     if (p->cim & CIM_FLAG_ARRAY) return e->op == "<>";

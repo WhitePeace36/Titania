@@ -161,6 +161,7 @@ static DWORD invoke_raw_catch(IRpcStubBuffer *stub, IRpcChannelBuffer *ch, ULONG
 {
     RPCOLEMESSAGE msg;
     memset(&msg, 0, sizeof msg);
+    msg.dataRepresentation = NDR_LOCAL_DATA_REPRESENTATION;
     msg.Buffer = buf;
     msg.cbBuffer = len;
     msg.iMethod = method;
@@ -303,6 +304,7 @@ static void test_91_psdispatch_ndr(void)
                     /* Valid vref_idx=0 -> S_OK, reply rgVarRef[0] carries mutated VT_I4|VT_BYREF == 42 */
                     wr32(wire.b + idx_off, 0);
                     RPCOLEMESSAGE vmsg; memset(&vmsg, 0, sizeof vmsg);
+                    vmsg.dataRepresentation = NDR_LOCAL_DATA_REPRESENTATION;
                     vmsg.Buffer = wire.b; vmsg.cbBuffer = (ULONG)wp; vmsg.iMethod = 6;
                     HRESULT vhr = IRpcStubBuffer_Invoke(stub, &vmsg, (IRpcChannelBuffer *)&ch);
                     CHECK(vhr == S_OK && vmsg.Buffer && vmsg.Buffer != wire.b && vmsg.cbBuffer >= 40,
@@ -378,6 +380,7 @@ static void test_91_psdispatch_ndr(void)
                     wp = (wp + 3u) & ~3u;
                     wr32(unaligned + wp, 0); wp += 4; wr32(unaligned + wp, 0); wp += 4; wr32(unaligned + wp, 0); wp += 4;
                     RPCOLEMESSAGE umsg; memset(&umsg, 0, sizeof umsg);
+                    umsg.dataRepresentation = NDR_LOCAL_DATA_REPRESENTATION;
                     umsg.Buffer = unaligned; umsg.cbBuffer = (ULONG)wp; umsg.iMethod = 6;
                     HRESULT uhr = IRpcStubBuffer_Invoke(stub, &umsg, (IRpcChannelBuffer *)&ch);
                     CHECK(uhr == S_OK, "#91 review F3 4B-misaligned multi-arg Invoke hr=0x%lx", (unsigned long)uhr);
