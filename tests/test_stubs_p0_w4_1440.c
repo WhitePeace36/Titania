@@ -596,21 +596,22 @@ static void test_wintrust_cat(PCCERT_CONTEXT test_cert)
     }
 
     /* ComputeFirstPageHash + exact 4096-byte zero-padded Authenticode page-0 SHA-256 reference check */
-    typedef BOOL (WINAPI *cfph_t)(LPCWSTR, LPCWSTR, BYTE *, DWORD *);
+    typedef DWORD (WINAPI *cfph_t)(LPCWSTR, LPCWSTR, BYTE *, DWORD);
     cfph_t pComputeFirstPageHash = (cfph_t)GetProcAddress(hw, "ComputeFirstPageHash");
     CHECK(pComputeFirstPageHash != NULL, "ComputeFirstPageHash exported");
     if (pComputeFirstPageHash) {
         WCHAR self_path[MAX_PATH] = {0};
         GetModuleFileNameW(NULL, self_path, MAX_PATH);
-        DWORD hcb = 0;
-        BOOL ok_sz = pComputeFirstPageHash(L"SHA256", self_path, NULL, &hcb);
-        CHECK(!ok_sz && GetLastError() == ERROR_INSUFFICIENT_BUFFER && hcb == 32,
-              "ComputeFirstPageHash size query ok=%d cb=%lu gle=%lu", ok_sz, hcb, GetLastError());
+        SetLastError(0x55AA1234u);
+        DWORD sz_ret = pComputeFirstPageHash(L"SHA256", self_path, NULL, 0);
+        CHECK(sz_ret == 32 && GetLastError() == 0x55AA1234u,
+              "ComputeFirstPageHash size query ret=%lu gle=%#lx", sz_ret, GetLastError());
         BYTE h1[32] = {0}, h2[32] = {0};
-        DWORD cb1 = sizeof(h1), cb2 = sizeof(h2);
-        CHECK(pComputeFirstPageHash(L"SHA256", self_path, h1, &cb1) && cb1 == 32,
-              "ComputeFirstPageHash SHA256 cb=%lu gle=%lu", cb1, GetLastError());
-        CHECK(pComputeFirstPageHash(L"SHA256", self_path, h2, &cb2) && cb2 == 32 && memcmp(h1, h2, 32) == 0,
+        DWORD r1 = pComputeFirstPageHash(L"SHA256", self_path, h1, sizeof(h1));
+        CHECK(r1 == 32 && GetLastError() == 0,
+              "ComputeFirstPageHash SHA256 ret=%lu gle=%lu", r1, GetLastError());
+        DWORD r2 = pComputeFirstPageHash(L"SHA256", self_path, h2, sizeof(h2));
+        CHECK(r2 == 32 && memcmp(h1, h2, 32) == 0,
               "ComputeFirstPageHash deterministic");
         /* Reference Authenticode page-0 hash: header bytes up to SizeOfHeaders (omitting CheckSum & CertTable), zero-padded to 4096 */
         HANDLE hf = CreateFileW(self_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
@@ -974,33 +975,58 @@ static void test_crypt32_ext(void)
             BCryptCloseAlgorithmProvider(halg, 0);
         }
     }
-    /* 4b. I_PFXDecrypt (AES-128-CBC decrypt round-trip) */
-    typedef BOOL (WINAPI *pfxdec_t)(const BYTE *, DWORD, const BYTE *, DWORD, const BYTE *, DWORD, BYTE *, DWORD *);
+    /* 4b. I_PFXDecrypt (Win11 9-arg @36 PBES2 PBKDF2-HMAC-SHA256 + AES-128-CBC decrypt round-trip) */
+    typedef BOOL (WINAPI *pfxdec_t)(LPCSTR, const BYTE *, DWORD, const BYTE *, DWORD, BYTE *, DWORD *, LPCWSTR, DWORD);
     pfxdec_t pPfxDec = (pfxdec_t)GetProcAddress(hc, "I_PFXDecrypt");
     CHECK(pPfxDec != NULL, "I_PFXDecrypt exported");
     if (pPfxDec) {
-        static const BYTE key[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+        static const BYTE salt[8] = { 0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88 };
         static const BYTE iv[16]  = { 16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1 };
+        static const WCHAR pwd_w[] = L"TitaniaPfxPwd";
+        static const char pwd_u8[] = "TitaniaPfxPwd";
         const char *plain = "Titania-PFX-Secret-Payload!";
+        BYTE key[16] = {0};
+        BCRYPT_ALG_HANDLE hprf = NULL;
+        if (BCryptOpenAlgorithmProvider(&hprf, BCRYPT_SHA256_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG) == 0) {
+            BCryptDeriveKeyPBKDF2(hprf, (PUCHAR)pwd_u8, (ULONG)strlen(pwd_u8), (PUCHAR)salt, sizeof(salt), 1000, key, sizeof(key), 0);
+            BCryptCloseAlgorithmProvider(hprf, 0);
+        }
         BYTE iv_copy[16]; memcpy(iv_copy, iv, 16);
         BYTE ct[64] = {0}; ULONG ct_len = 0;
         BCRYPT_ALG_HANDLE aes = NULL; BCRYPT_KEY_HANDLE akey = NULL;
         if (BCryptOpenAlgorithmProvider(&aes, BCRYPT_AES_ALGORITHM, NULL, 0) == 0) {
             BCryptSetProperty(aes, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_CBC, sizeof(BCRYPT_CHAIN_MODE_CBC), 0);
-            if (BCryptGenerateSymmetricKey(aes, &akey, NULL, 0, (PUCHAR)key, sizeof(key), 0) == 0) {
+            if (BCryptGenerateSymmetricKey(aes, &akey, NULL, 0, key, sizeof(key), 0) == 0) {
                 BCryptEncrypt(akey, (PUCHAR)plain, (ULONG)strlen(plain), NULL, iv_copy, 16, ct, sizeof(ct), &ct_len, BCRYPT_BLOCK_PADDING);
                 BCryptDestroyKey(akey);
             }
             BCryptCloseAlgorithmProvider(aes, 0);
         }
+        /* DER PBES2-params: PBKDF2(salt=8B, iter=1000=0x03E8, prf=hmacWithSHA256) + aes128-CBC(iv=16B) */
+        static const BYTE pbes2_params[] = {
+            0x30, 0x4A,
+              0x30, 0x29,
+                0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0C,
+                0x30, 0x1C,
+                  0x04, 0x08, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+                  0x02, 0x02, 0x03, 0xE8,
+                  0x30, 0x0C,
+                    0x06, 0x08, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x02, 0x09,
+                    0x05, 0x00,
+              0x30, 0x1D,
+                0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x02,
+                0x04, 0x10, 16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1
+        };
         CHECK(ct_len > 0, "BCryptEncrypt produced ct_len=%lu", ct_len);
         if (ct_len > 0) {
             DWORD out_cb = 0;
-            CHECK(pPfxDec(key, 16, iv, 16, ct, ct_len, NULL, &out_cb) && out_cb == strlen(plain),
+            CHECK(pPfxDec("1.2.840.113549.1.5.13", pbes2_params, sizeof(pbes2_params), ct, ct_len, NULL, &out_cb,
+                          pwd_w, (DWORD)(wcslen(pwd_w) * sizeof(WCHAR))) && out_cb == strlen(plain),
                   "I_PFXDecrypt size query cb=%lu gle=%lu", out_cb, GetLastError());
             BYTE out[64] = {0};
             out_cb = sizeof(out);
-            CHECK(pPfxDec(key, 16, iv, 16, ct, ct_len, out, &out_cb) && out_cb == strlen(plain) &&
+            CHECK(pPfxDec("1.2.840.113549.1.5.13", pbes2_params, sizeof(pbes2_params), ct, ct_len, out, &out_cb,
+                          pwd_w, (DWORD)(wcslen(pwd_w) * sizeof(WCHAR))) && out_cb == strlen(plain) &&
                   memcmp(out, plain, strlen(plain)) == 0,
                   "I_PFXDecrypt round-trip cb=%lu gle=%lu", out_cb, GetLastError());
         }

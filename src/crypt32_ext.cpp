@@ -21,6 +21,7 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/ocsp.h>
@@ -3863,64 +3864,193 @@ static WINAPI BOOL tt_PFXExportCertStore2(void *store, BLOB *pfx, const WCHAR *p
     auto fn = api<BOOL (WINAPI *)(void *, BLOB *, const WCHAR *, void *, DWORD)>("crypt32", "PFXExportCertStoreEx");
     return fn ? fn(store, pfx, pwd, nullptr, flags) : fail(ERROR_NOT_SUPPORTED);
 }
-static WINAPI BOOL tt_I_PFXDecrypt(const BYTE *key, DWORD key_len, const BYTE *iv, DWORD iv_len,
-                                   const BYTE *in, DWORD in_len, BYTE *out, DWORD *out_len)
+static WINAPI BOOL tt_I_PFXDecrypt(const char *pszObjId, const BYTE *pbParams, DWORD cbParams,
+                                   const BYTE *pbInput, DWORD cbInput,
+                                   BYTE *pbOutput, DWORD *pcbOutput,
+                                   const WCHAR *pszPassword, DWORD cbPassword)
 {
-    if (!out_len || !tt_mem_writable(out_len, sizeof *out_len)) return fail(ERROR_INVALID_PARAMETER);
-    if (!key || !key_len || !tt_mem_readable(key, key_len)) return fail(ERROR_INVALID_PARAMETER);
-    if (iv_len && (!iv || !tt_mem_readable(iv, iv_len))) return fail(ERROR_INVALID_PARAMETER);
-    if (in_len && (!in || !tt_mem_readable(in, in_len))) return fail(ERROR_INVALID_PARAMETER);
-    if (in_len > (DWORD)INT_MAX - 32u) return fail(ERROR_INVALID_PARAMETER);
+    /* Win11 26100 (@36): looks up PFX PBE OID first; NULL/unknown OID -> ERROR_FILE_NOT_FOUND (2). */
+    size_t oid_len = 0;
+    if (!pszObjId || !tt_peek_len(pszObjId, &oid_len) || oid_len == 0 || oid_len > 128)
+        return fail(ERROR_FILE_NOT_FOUND);
+    std::string oid(oid_len, '\0');
+    if (!tt_peek_copy(oid.data(), pszObjId, oid_len)) return fail(ERROR_FILE_NOT_FOUND);
 
-    EVP_CIPHER *fetched = nullptr;
-    const EVP_CIPHER *cipher = nullptr;
-    if (iv_len == 16) {
-        if (key_len == 16) cipher = EVP_aes_128_cbc();
-        else if (key_len == 24) cipher = EVP_aes_192_cbc();
-        else if (key_len == 32) cipher = EVP_aes_256_cbc();
-    } else if (iv_len == 8) {
-        if (key_len == 24) cipher = EVP_des_ede3_cbc();
-        else if (key_len == 16) cipher = EVP_des_ede_cbc();
-        else if (key_len == 8) { fetched = cipher_fetch("DES-CBC"); cipher = fetched; }
-    } else if (iv_len == 0 && key_len > 0 && key_len <= 256) {
-        fetched = cipher_fetch("RC4"); cipher = fetched;
+    bool is_pbes2 = (oid == "1.2.840.113549.1.5.13");
+    bool is_p12 = (oid == "1.2.840.113549.1.12.1.1" || oid == "1.2.840.113549.1.12.1.2" ||
+                   oid == "1.2.840.113549.1.12.1.3" || oid == "1.2.840.113549.1.12.1.4" ||
+                   oid == "1.2.840.113549.1.12.1.5" || oid == "1.2.840.113549.1.12.1.6");
+    if (!is_pbes2 && !is_p12) return fail(ERROR_FILE_NOT_FOUND);
+
+    if (!pbParams || !cbParams || cbParams > (DWORD)INT_MAX || !tt_mem_readable(pbParams, cbParams))
+        return fail(E_BAD_ENCODE);
+    if (!tt::try_alloc_probe(cbParams)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    std::vector<BYTE> params_buf(cbParams);
+    if (!tt_peek_copy(params_buf.data(), pbParams, cbParams)) return fail(E_BAD_ENCODE);
+
+    /* Validate strict ASN.1 PBE / PBES2 parameters -> CRYPT_E_BAD_ENCODE (0x80092002).
+     * Also cap KDF iterations at the Windows/.NET 600,000 limit and reject non-PBKDF2 KDFs (e.g. scrypt). */
+    constexpr int64_t kPfxIterLimit = 600000;
+    const unsigned char *p = params_buf.data();
+    const unsigned char *end = params_buf.data() + cbParams;
+    if (is_p12) {
+        PBEPARAM *pbe = d2i_PBEPARAM(nullptr, &p, (long)cbParams);
+        int64_t iter = 0;
+        bool asn_ok = pbe && p == end && pbe->salt != nullptr && pbe->iter != nullptr &&
+                      ASN1_INTEGER_get_int64(&iter, pbe->iter) == 1 && iter > 0;
+        PBEPARAM_free(pbe);
+        if (!asn_ok) { ERR_clear_error(); return fail(E_BAD_ENCODE); }
+        if (iter > kPfxIterLimit) return fail(NTE_BAD_DATA__);
+    } else {
+        PBE2PARAM *pbe2 = d2i_PBE2PARAM(nullptr, &p, (long)cbParams);
+        bool asn_ok = pbe2 && p == end && pbe2->keyfunc && pbe2->encryption;
+        int kdf_nid = asn_ok ? OBJ_obj2nid(pbe2->keyfunc->algorithm) : NID_undef;
+        int64_t iter = 0;
+        if (asn_ok && kdf_nid == NID_id_pbkdf2) {
+            const ASN1_OBJECT *ko = nullptr;
+            int kt = 0;
+            const void *kv = nullptr;
+            X509_ALGOR_get0(&ko, &kt, &kv, pbe2->keyfunc);
+            if (kt == V_ASN1_SEQUENCE && kv) {
+                const ASN1_STRING *ks = (const ASN1_STRING *)kv;
+                const unsigned char *q = ASN1_STRING_get0_data(ks);
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+                long qlen = (long)ASN1_STRING_get_length(ks);
+#else
+                long qlen = ASN1_STRING_length(ks);
+#endif
+                const unsigned char *qend = q ? q + qlen : nullptr;
+                PBKDF2PARAM *kp = (q && qlen > 0) ? d2i_PBKDF2PARAM(nullptr, &q, qlen) : nullptr;
+                asn_ok = kp && q == qend && kp->salt && kp->salt->type == V_ASN1_OCTET_STRING &&
+                         kp->iter && ASN1_INTEGER_get_int64(&iter, kp->iter) == 1 && iter > 0;
+                PBKDF2PARAM_free(kp);
+            } else {
+                asn_ok = false;
+            }
+        } else {
+            asn_ok = false;
+        }
+        PBE2PARAM_free(pbe2);
+        if (!asn_ok) { ERR_clear_error(); return fail(E_BAD_ENCODE); }
+        if (iter > kPfxIterLimit) return fail(NTE_BAD_DATA__);
     }
-    if (!cipher) return fail(ERROR_INVALID_PARAMETER);
+    p = params_buf.data();
+    ASN1_TYPE *param_asn1 = d2i_ASN1_TYPE(nullptr, &p, (long)cbParams);
+    if (!param_asn1 || p != end) {
+        ASN1_TYPE_free(param_asn1);
+        ERR_clear_error();
+        return fail(E_BAD_ENCODE);
+    }
+    struct Asn1TypeGuard { ASN1_TYPE *t; ~Asn1TypeGuard() { ASN1_TYPE_free(t); } } atg{ param_asn1 };
 
-    EVP_CIPHER_CTX *cctx = EVP_CIPHER_CTX_new();
-    if (!cctx) { if (fetched) EVP_CIPHER_free(fetched); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+    if (!pcbOutput || !tt_mem_writable(pcbOutput, sizeof *pcbOutput)) return fail(ERROR_INVALID_PARAMETER);
+    if (cbInput > (DWORD)INT_MAX - 32u || cbPassword > (DWORD)INT_MAX) return fail(ERROR_INVALID_PARAMETER);
+    if (cbInput && (!pbInput || !tt_mem_readable(pbInput, cbInput))) return fail(ERROR_INVALID_PARAMETER);
+    if (cbPassword && (!pszPassword || !tt_mem_readable(pszPassword, cbPassword))) return fail(ERROR_INVALID_PARAMETER);
 
-    std::vector<BYTE> kcopy(key, key + key_len);
-    std::vector<BYTE> icopy(iv_len ? iv : nullptr, iv_len ? iv + iv_len : nullptr);
-    tt_wipe_on_exit w_k{ kcopy };
-    tt_wipe_on_exit w_i{ icopy };
+    std::vector<BYTE> in_copy;
+    if (cbInput) {
+        if (!tt::try_alloc_probe(cbInput)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        in_copy.resize(cbInput);
+        if (!tt_peek_copy(in_copy.data(), pbInput, cbInput)) return fail(ERROR_INVALID_PARAMETER);
+    }
+
+    std::vector<BYTE> pwd_raw;
+    tt_wipe_on_exit w_pr{ pwd_raw };
+    if (cbPassword) {
+        if (!tt::try_alloc_probe(cbPassword)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        pwd_raw.resize(cbPassword);
+        if (!tt_peek_copy(pwd_raw.data(), pszPassword, cbPassword)) return fail(ERROR_INVALID_PARAMETER);
+    }
+
+    /* Convert UTF-16LE password up to first NUL WCHAR (or cbPassword/2) into pre-reserved UTF-8 buffer. */
+    std::string pwd_u8;
+    tt_wipe_on_exit w_pu{ pwd_u8 };
+    size_t wlen = pwd_raw.size() / sizeof(WCHAR);
+    std::vector<WCHAR> wtmp;
+    tt_wipe_on_exit w_wt{ wtmp };
+    if (wlen > 0) {
+        wtmp.resize(wlen);
+        memcpy(wtmp.data(), pwd_raw.data(), wlen * sizeof(WCHAR));
+        size_t eff = 0;
+        while (eff < wlen && wtmp[eff] != 0) ++eff;
+        if (eff > (size_t)INT_MAX / 3u) return fail(ERROR_INVALID_PARAMETER);
+        if (eff > 0) {
+            size_t u8_cap = 0;
+            if (!tt::checked_mul(eff, 3u, &u8_cap) || !tt::try_alloc_probe(u8_cap))
+                return fail(ERROR_NOT_ENOUGH_MEMORY);
+            pwd_u8.reserve(u8_cap);
+            char chunk[1024];
+            size_t pos = 0;
+            while (pos < eff) {
+                size_t take = std::min<size_t>(256u, eff - pos);
+                if (pos + take < eff && wtmp[pos + take - 1] >= 0xD800u && wtmp[pos + take - 1] <= 0xDBFFu)
+                    --take;
+                if (!take) take = 1;
+                int got = tt_utf16_to_utf8(wtmp.data() + pos, (int)take, chunk, (int)sizeof(chunk));
+                if (got > 0) pwd_u8.append(chunk, (size_t)got);
+                pos += take;
+            }
+            OPENSSL_cleanse(chunk, sizeof(chunk));
+        }
+    }
+    if (pwd_u8.size() > (size_t)INT_MAX) return fail(ERROR_INVALID_PARAMETER);
+
+    ASN1_OBJECT *oid_obj = OBJ_txt2obj(oid.c_str(), 1);
+    if (!oid_obj) { ERR_clear_error(); return fail(ERROR_FILE_NOT_FOUND); }
+    struct ObjGuard { ASN1_OBJECT *o; ~ObjGuard() { ASN1_OBJECT_free(o); } } og{ oid_obj };
+
+    size_t max_out = (size_t)cbInput + 32u;
+    if (!tt::try_alloc_probe(max_out)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    std::vector<BYTE> plain(max_out, 0);
+    tt_wipe_on_exit w_pl{ plain };
+    size_t plain_len = 0;
+
+    OSSL_LIB_CTX *lctx = legacy_libctx();
+    auto try_decrypt = [&](const char *pass, int pass_len) -> bool {
+        EVP_CIPHER_CTX *cctx = EVP_CIPHER_CTX_new();
+        if (!cctx) return false;
+        OPENSSL_cleanse(plain.data(), plain.size());
+        bool ok = EVP_PBE_CipherInit_ex(oid_obj, pass, pass_len, param_asn1, cctx, 0, lctx, nullptr) == 1;
+        int len1 = 0, len2 = 0;
+        if (ok && cbInput > 0) ok = EVP_DecryptUpdate(cctx, plain.data(), &len1, in_copy.data(), (int)cbInput) == 1;
+        if (ok) ok = EVP_DecryptFinal_ex(cctx, plain.data() + len1, &len2) == 1;
+        EVP_CIPHER_CTX_free(cctx);
+        if (ok) {
+            plain_len = (size_t)len1 + (size_t)len2;
+            return true;
+        }
+        OPENSSL_cleanse(plain.data(), plain.size());
+        ERR_clear_error();
+        return false;
+    };
 
     bool ok = false;
-    std::vector<BYTE> plain;
-    tt_wipe_on_exit w_p{ plain };
-    size_t max_out = (size_t)in_len + 32u;
-    if (tt::try_alloc_probe(max_out)) {
-        plain.resize(max_out);
-        ok = EVP_DecryptInit_ex(cctx, cipher, nullptr, nullptr, nullptr) == 1;
-        if (ok && iv_len == 0) ok = EVP_CIPHER_CTX_set_key_length(cctx, (int)key_len) == 1;
-        if (ok) ok = EVP_DecryptInit_ex(cctx, nullptr, nullptr, kcopy.data(), iv_len ? icopy.data() : nullptr) == 1;
-        int len1 = 0, len2 = 0;
-        if (ok && in_len > 0) ok = EVP_DecryptUpdate(cctx, plain.data(), &len1, in, (int)in_len) == 1;
-        if (ok) ok = EVP_DecryptFinal_ex(cctx, plain.data() + len1, &len2) == 1;
-        if (ok) plain.resize((size_t)len1 + (size_t)len2);
+    if (is_pbes2) {
+        /* Win11 PBES2: try UTF-8 password first, then raw UTF-16LE password bytes on failure. */
+        ok = try_decrypt(pwd_u8.c_str(), (int)pwd_u8.size());
+        if (!ok && !pwd_raw.empty())
+            ok = try_decrypt((const char *)pwd_raw.data(), (int)pwd_raw.size());
+    } else {
+        if (!pszPassword && cbPassword == 0) {
+            ok = try_decrypt(nullptr, 0);
+            if (!ok) ok = try_decrypt("", 0);
+        } else {
+            ok = try_decrypt(pwd_u8.c_str(), (int)pwd_u8.size());
+            if (!ok && pwd_u8.empty()) ok = try_decrypt(nullptr, 0);
+        }
     }
-    EVP_CIPHER_CTX_free(cctx);
-    if (fetched) EVP_CIPHER_free(fetched);
     if (!ok) return fail(NTE_BAD_DATA__);
 
-    DWORD need = (DWORD)plain.size();
-    DWORD have = *out_len;
-    *out_len = need;
-    if (!out) return TRUE;
+    DWORD need = (DWORD)plain_len;
+    DWORD have = 0;
+    memcpy(&have, pcbOutput, sizeof(have));
+    memcpy(pcbOutput, &need, sizeof(need));
+    if (!pbOutput) return TRUE;
     if (have < need) return fail(ERROR_MORE_DATA);
     if (need > 0) {
-        if (!tt_mem_writable(out, need)) return fail(ERROR_INVALID_PARAMETER);
-        memcpy(out, plain.data(), need);
+        if (!tt_mem_writable(pbOutput, need)) return fail(ERROR_INVALID_PARAMETER);
+        memcpy(pbOutput, plain.data(), need);
     }
     return TRUE;
 }

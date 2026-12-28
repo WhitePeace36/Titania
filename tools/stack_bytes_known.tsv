@@ -25,7 +25,6 @@ combase	InternalGetWindowPropInterface2	24	20	prototype not known, Windows by a 
 combase	InternalRegisterWindowPropInterface	20	16	prototype not known, Windows by a walk
 combase	InternalRevokeWindowPropInterface	20	8	prototype not known, Windows by a walk
 combase	InternalSTAInvoke	28	24	prototype not known, Windows by a walk
-crypt32	I_PFXDecrypt	36	32	prototype not known, Windows by a walk
 crypt32	I_PFXHMAC	40	24	prototype not known, Windows by a walk
 dbghelp	SymGetParentWindow	4	0	prototype not known, Windows by a walk
 dbghelp	SymGetSourceFileTokenByTokenName	32	28	prototype not known, Windows by a walk

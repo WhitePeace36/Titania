@@ -19,6 +19,7 @@
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <wincrypt.h>
 #include <ole2.h>
 #include <oleauto.h>
 #include <objbase.h>
@@ -835,11 +836,16 @@ static void test_msisip(const WCHAR *tmp_dir)
     GUID g = {0};
     CHECK(pIsMy(msi_path, &g) && IsEqualGUID(&g, &GUID_MSI_SIP_T), "MsiSIPIsMyTypeOfFile");
 
+    HCRYPTPROV hprov_aes = 0;
+    CHECK(CryptAcquireContextW(&hprov_aes, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT),
+          "CryptAcquireContextW(PROV_RSA_AES) for SHA-256 MSISIP");
+
     GUID subj_g = GUID_MSI_SIP_T;
     SIP_SUBJECTINFO_T si = {0};
     si.cbSize = sizeof(si);
     si.pgSubjectType = &subj_g;
     si.pwsFileName = msi_path;
+    si.hProv = (ULONG_PTR)hprov_aes;
     si.DigestAlgorithm.pszObjId = (char *)"2.16.840.1.101.3.4.2.1"; /* SHA-256 */
 
     DWORD cb = 0;
@@ -849,8 +855,8 @@ static void test_msisip(const WCHAR *tmp_dir)
     SIP_INDIRECT_DATA_T *ind = (SIP_INDIRECT_DATA_T *)ind_buf;
     if (ind) {
         CHECK(pCreate(&si, &cb, ind), "MsiSIPCreateIndirectData fill");
-        CHECK(ind->Data.pszObjId && strcmp(ind->Data.pszObjId, "1.3.6.1.4.1.311.2.1.19") == 0,
-              "MsiSIPCreateIndirectData SPC_STRUCTURED_STORAGE_DATA_OBJID");
+        CHECK(ind->Data.pszObjId && strcmp(ind->Data.pszObjId, "1.3.6.1.4.1.311.2.1.30") == 0,
+              "MsiSIPCreateIndirectData SPC_SIPINFO_OBJID");
         CHECK(ind->Digest.cbData == 32 && ind->Digest.pbData != NULL,
               "MsiSIPCreateIndirectData SHA-256 32-byte digest (len=%lu)", (unsigned long)ind->Digest.cbData);
         CHECK(pVerify(&si, ind), "MsiSIPVerifyIndirectData valid");
@@ -886,6 +892,7 @@ static void test_msisip(const WCHAR *tmp_dir)
         CHECK(!pGet(&si, &enc, 0, &got_cb, got_sig), "MsiSIPGetSignedDataMsg fails after remove");
         free(ind_buf);
     }
+    if (hprov_aes) CryptReleaseContext(hprov_aes, 0);
     DeleteFileW(msi_path);
 }
 

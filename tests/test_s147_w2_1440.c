@@ -236,8 +236,17 @@ static void test_s147_open11(void)
             z.cbSize = sizeof z;
             z.pwsFileName = L"C:\\no_such_file_s147_w2.msi";
             SetLastError(0);
-            CHECK(!pCid(&z, &cb, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND,
-                  "MsiSIPCreateIndirectData(missing file) -> 2 (gle=%lu)", (unsigned long)GetLastError());
+            CHECK(!pCid(&z, &cb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "MsiSIPCreateIndirectData(NULL DigestAlgorithm OID) -> 87 (gle=%lu)", (unsigned long)GetLastError());
+            static const GUID kMsiSipGuid = { 0x000C10F1, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+            GUID sg = kMsiSipGuid;
+            z.pgSubjectType = &sg;
+            z.DigestAlgorithm.pszObjId = (char *)"1.3.14.3.2.26";
+            BYTE out_buf[256];
+            cb = sizeof(out_buf);
+            SetLastError(0);
+            CHECK(!pCid(&z, &cb, out_buf) && GetLastError() == ERROR_BAD_FORMAT,
+                  "MsiSIPCreateIndirectData(missing file fill) -> 11 (gle=%lu)", (unsigned long)GetLastError());
         }
         FreeLibrary(hms);
     }

@@ -6581,26 +6581,33 @@ static WINAPI const void *tt_TrustFindIssuerCertificate(const void *pChildContex
     return tt_WTHelperCertFindIssuerCertificate(pChildContext, chStores, pahStores, pftTime, dwEncoding, pdwConfidence, pdwError);
 }
 
-static WINAPI BOOL tt_ComputeFirstPageHash(const WCHAR *alg_id, const WCHAR *filename, BYTE *hash_buf, DWORD *hash_size)
+static WINAPI DWORD tt_ComputeFirstPageHash(const WCHAR *alg_id, const WCHAR *filename, BYTE *hash_buf, DWORD hash_size)
 {
-    if (!filename || !hash_size || !tt_mem_writable(hash_size, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
-    size_t n = 0;
-    if (alg_id && !tt_safe_wcsnlen(alg_id, 64, &n)) return fail(ERROR_INVALID_PARAMETER);
-    if (!tt_safe_wcsnlen(filename, 32768, &n) || !n) return fail(ERROR_INVALID_PARAMETER);
-    DWORD caller_sz = *hash_size;
-    if (hash_buf && caller_sz > 0 && !tt_mem_writable(hash_buf, caller_sz)) return fail(ERROR_INVALID_PARAMETER);
+    if (!filename || !alg_id) return 0;
+    size_t alen = 0;
+    if (!tt_safe_wcsnlen(alg_id, 64, &alen)) return 0;
 
-    const EVP_MD *md = EVP_sha256();
-    DWORD need = 32u;
-    if (alg_id && alg_id[0]) {
-        std::string aname = w2u(alg_id);
-        for (char &c : aname) c = (char)tt_ascii_toupper((unsigned char)c);
-        if (aname == "SHA1" || aname == "SHA-1") { md = EVP_sha1(); need = 20u; }
-        else if (aname == "SHA256" || aname == "SHA-256") { md = EVP_sha256(); need = 32u; }
-        else if (aname == "SHA384" || aname == "SHA-384") { md = EVP_sha384(); need = 48u; }
-        else if (aname == "SHA512" || aname == "SHA-512") { md = EVP_sha512(); need = 64u; }
-        else return fail(ERROR_INVALID_PARAMETER);
+    static const char16_t kSha1[] = u"SHA1";
+    static const char16_t kSha256[] = u"SHA256";
+    const EVP_MD *md = nullptr;
+    DWORD need = 0;
+    if (alen == 4 && memcmp(alg_id, kSha1, 4 * sizeof(WCHAR)) == 0) {
+        md = EVP_sha1();
+        need = 20u;
+    } else if (alen == 6 && memcmp(alg_id, kSha256, 6 * sizeof(WCHAR)) == 0) {
+        md = EVP_sha256();
+        need = 32u;
+    } else {
+        return 0;
     }
+
+    /* Win11 26100 exact-size rule: NULL buf or cbHash != expected_len returns expected_len
+     * immediately without probing/opening filename or modifying LastError. */
+    if (!hash_buf || hash_size != need) return need;
+
+    size_t fn_len = 0;
+    if (!tt_mem_writable(hash_buf, need) || !tt_safe_wcsnlen(filename, 32768, &fn_len) || !fn_len)
+        return 0;
 
     typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
@@ -6608,76 +6615,75 @@ static WINAPI BOOL tt_ComputeFirstPageHash(const WCHAR *alg_id, const WCHAR *fil
     auto pCreateFileW = (cfw_t)tt_builtin_lookup("kernel32", "CreateFileW");
     auto pReadFile = (rf_t)tt_builtin_lookup("kernel32", "ReadFile");
     auto pCloseHandle = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-    if (!pCreateFileW || !pReadFile || !pCloseHandle) return fail(ERROR_NOT_SUPPORTED_);
+    if (!pCreateFileW || !pReadFile || !pCloseHandle) {
+        tt_set_last_error(ERROR_NOT_SUPPORTED_);
+        return 0;
+    }
 
     HANDLE hf = pCreateFileW(filename, 0x80000000u /* GENERIC_READ */, 7u /* FILE_SHARE_RWD */,
                              nullptr, 3u /* OPEN_EXISTING */, 0, nullptr);
-    if (hf == INVALID_HANDLE_VALUE) return FALSE;
-
-    if (!hash_buf || caller_sz < need) {
-        pCloseHandle(hf);
-        *hash_size = need;
-        return fail(ERROR_INSUFFICIENT_BUFFER_);
-    }
+    if (hf == INVALID_HANDLE_VALUE) return 0;
 
     /* Heap-allocated 4 KiB page buffer keeps guest stack frame small (< 4 KiB). */
     std::vector<BYTE> page(4096u, 0);
     DWORD got = 0;
     BOOL rok = pReadFile(hf, page.data(), 4096u, &got, nullptr);
     pCloseHandle(hf);
-    if (!rok) return FALSE;
+    if (!rok) return 0;
 
-    size_t hash_len = got;
     tt_pe_view pv{};
-    if (got >= 64 && tt_pe_parse(page.data(), got, &pv)) {
-        /* Authenticode PE first-page hash: hash header bytes up to min(SizeOfHeaders, 4096),
-         * omitting the 4-byte CheckSum and 8-byte Certificate Table directory entry. */
-        DWORD sz_hdrs = (pv.opt_off + 64 <= got) ? tt_pe_rd32(page.data() + pv.opt_off + 60) : got;
-        size_t hdr_end = std::min<size_t>(std::min<size_t>(sz_hdrs ? sz_hdrs : got, got), 4096u);
-        size_t csum_off = pv.opt_off + 64u;
-        size_t cert_off = pv.dirs_off + 4u * 8u;
-        EVP_MD_CTX *mctx = EVP_MD_CTX_new();
-        if (!mctx) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        bool ok = EVP_DigestInit_ex(mctx, md, nullptr) == 1;
-        size_t pos = 0, fed = 0;
-        auto feed_bytes = [&](const BYTE *src, size_t len) {
-            if (ok && len > 0) {
-                ok = EVP_DigestUpdate(mctx, src, len) == 1;
-                fed += len;
-            }
-        };
-        auto feed_skip = [&](size_t skip_off, size_t skip_len) {
-            if (ok && skip_off >= pos && skip_off < hdr_end) {
-                feed_bytes(page.data() + pos, skip_off - pos);
-                pos = std::min(hdr_end, skip_off + skip_len);
-            }
-        };
-        if (csum_off + 4u <= hdr_end) feed_skip(csum_off, 4u);
-        if (pv.num_dirs > 4u && cert_off + 8u <= hdr_end) feed_skip(cert_off, 8u);
-        if (ok && pos < hdr_end) feed_bytes(page.data() + pos, hdr_end - pos);
-        /* Authenticode PE page-0 hash zero-pads header bytes to a 4096-byte page boundary. */
-        if (ok && fed < 4096u) {
-            BYTE zeros[256] = {};
-            size_t rem = 4096u - fed;
-            while (ok && rem > 0) {
-                size_t chunk = std::min(rem, sizeof(zeros));
-                ok = EVP_DigestUpdate(mctx, zeros, chunk) == 1;
-                rem -= chunk;
-            }
-        }
-        unsigned int out_len = 0;
-        if (ok) ok = EVP_DigestFinal_ex(mctx, hash_buf, &out_len) == 1;
-        EVP_MD_CTX_free(mctx);
-        if (!ok) return fail(ERROR_INVALID_DATA_);
-        *hash_size = out_len;
-        return TRUE;
+    if (got < 64 || !tt_pe_parse(page.data(), got, &pv, false)) {
+        tt_set_last_error(ERROR_INVALID_DATA_);
+        return 0;
     }
 
+    /* Authenticode PE first-page hash: hash header bytes up to min(SizeOfHeaders, 4096),
+     * omitting the 4-byte CheckSum and 8-byte Certificate Table directory entry. */
+    DWORD sz_hdrs = (pv.opt_off + 64 <= got) ? tt_pe_rd32(page.data() + pv.opt_off + 60) : got;
+    size_t hdr_end = std::min<size_t>(std::min<size_t>(sz_hdrs ? sz_hdrs : got, got), 4096u);
+    size_t csum_off = pv.opt_off + 64u;
+    size_t cert_off = pv.dirs_off + 4u * 8u;
+    EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+    if (!mctx) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    bool ok = EVP_DigestInit_ex(mctx, md, nullptr) == 1;
+    size_t pos = 0, fed = 0;
+    auto feed_bytes = [&](const BYTE *src, size_t len) {
+        if (ok && len > 0) {
+            ok = EVP_DigestUpdate(mctx, src, len) == 1;
+            fed += len;
+        }
+    };
+    auto feed_skip = [&](size_t skip_off, size_t skip_len) {
+        if (ok && skip_off >= pos && skip_off < hdr_end) {
+            feed_bytes(page.data() + pos, skip_off - pos);
+            pos = std::min(hdr_end, skip_off + skip_len);
+        }
+    };
+    if (csum_off + 4u <= hdr_end) feed_skip(csum_off, 4u);
+    if (pv.num_dirs > 4u && cert_off + 8u <= hdr_end) feed_skip(cert_off, 8u);
+    if (ok && pos < hdr_end) feed_bytes(page.data() + pos, hdr_end - pos);
+    /* Authenticode PE page-0 hash zero-pads header bytes to a 4096-byte page boundary. */
+    if (ok && fed < 4096u) {
+        BYTE zeros[256] = {};
+        size_t rem = 4096u - fed;
+        while (ok && rem > 0) {
+            size_t chunk = std::min(rem, sizeof(zeros));
+            ok = EVP_DigestUpdate(mctx, zeros, chunk) == 1;
+            rem -= chunk;
+        }
+    }
     unsigned int out_len = 0;
-    if (!EVP_Digest(page.data(), hash_len, hash_buf, &out_len, md, nullptr))
-        return fail(ERROR_INVALID_DATA_);
-    *hash_size = out_len;
-    return TRUE;
+    if (ok) ok = EVP_DigestFinal_ex(mctx, hash_buf, &out_len) == 1;
+    EVP_MD_CTX_free(mctx);
+    if (!ok || out_len != need) {
+        tt_set_last_error(ERROR_INVALID_DATA_);
+        return 0;
+    }
+    tt_set_last_error(0);
+    return need;
 }
 
 static WINAPI DWORD tt_GetAuthenticodeSha256Hash(HANDLE hFile, BYTE *pbHash, DWORD *pcbHash)

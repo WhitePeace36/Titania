@@ -551,43 +551,148 @@ static WINAPI BOOL tt_MsiSIPRemoveSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo
 static WINAPI BOOL tt_MsiSIPCreateIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
                                                DWORD *pcbIndirectData, void *pIndirectData)
 {
-    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
-        !pcbIndirectData || !tt_mem_writable(pcbIndirectData, sizeof *pcbIndirectData)) {
+    constexpr size_t kMinSubjSize = offsetof(MSISIP_SUBJECTINFO, dwReserved2);
+    static_assert(kMinSubjSize == (sizeof(void *) == 8 ? 0x58u : 0x34u), "SIP_SUBJECTINFO min size");
+
+    if (!pSubjectInfo || !pcbIndirectData || !tt_mem_writable(pcbIndirectData, sizeof *pcbIndirectData) ||
+        !tt_mem_readable(pSubjectInfo, kMinSubjSize)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD cbSize = 0;
+    memcpy(&cbSize, pSubjectInfo, sizeof(cbSize));
+    if (cbSize < kMinSubjSize) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    size_t copy_len = std::min<size_t>(cbSize, sizeof(MSISIP_SUBJECTINFO));
+    if (!tt_mem_readable(pSubjectInfo, copy_len)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     MSISIP_SUBJECTINFO subj{};
-    memcpy(&subj, pSubjectInfo, sizeof subj);
+    memcpy(&subj, pSubjectInfo, copy_len);
 
-    std::string alg_oid = "1.3.14.3.2.26"; /* SHA-1 default */
-    if (subj.DigestAlgorithm.pszObjId) {
-        size_t olen = 0;
-        if (!tt_peek_len(subj.DigestAlgorithm.pszObjId, &olen) || olen > 256) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        }
-        if (olen > 0) {
-            alg_oid.resize(olen);
-            if (!tt_peek_copy(alg_oid.data(), subj.DigestAlgorithm.pszObjId, olen)) {
-                tt_set_last_error(ERROR_INVALID_PARAMETER);
-                return FALSE;
-            }
-        }
-    }
-    const EVP_MD *md = md_for_oid(alg_oid.c_str());
-    if (!md) {
-        tt_set_last_error(NTE_BAD_ALGID_);
+    /* Win11 26100 requires non-NULL DigestAlgorithm.pszObjId and pgSubjectType == GUID_MSI_SIP. */
+    if (!subj.DigestAlgorithm.pszObjId) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-
-    if ((!subj.hFile || subj.hFile == (HANDLE)(intptr_t)-1) && !subj.pwsFileName) {
+    size_t olen = 0;
+    if (!tt_peek_len(subj.DigestAlgorithm.pszObjId, &olen) || olen == 0 || olen > 256) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::string alg_oid(olen, '\0');
+    if (!tt_peek_copy(alg_oid.data(), subj.DigestAlgorithm.pszObjId, olen)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!subj.pgSubjectType || !tt_mem_readable(subj.pgSubjectType, sizeof(MSISIP_GUID))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    MSISIP_GUID subj_guid{};
+    if (!tt_peek_copy(&subj_guid, subj.pgSubjectType, sizeof(subj_guid)) ||
+        memcmp(&subj_guid, &GUID_MSI_SIP, sizeof(GUID_MSI_SIP)) != 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
 
+    const EVP_MD *md = nullptr;
+    DWORD calg = 0;
+    DWORD dig_len = 0;
+    if (alg_oid == "1.3.14.3.2.26") { md = EVP_sha1(); calg = 0x8004u; dig_len = 20u; }
+    else if (alg_oid == "2.16.840.1.101.3.4.2.1") { md = EVP_sha256(); calg = 0x800Cu; dig_len = 32u; }
+    else if (alg_oid == "2.16.840.1.101.3.4.2.2") { md = EVP_sha384(); calg = 0x800Du; dig_len = 48u; }
+    else if (alg_oid == "2.16.840.1.101.3.4.2.3") { md = EVP_sha512(); calg = 0x800Eu; dig_len = 64u; }
+    else if (alg_oid == "1.2.840.113549.2.5") { md = EVP_md5(); calg = 0x8003u; dig_len = 16u; }
+    else {
+        tt_set_last_error(NTE_BAD_ALGID_);
+        return FALSE;
+    }
+
+    /* Win11 26100 acquires default PROV_RSA_FULL when hProv == 0 and validates hash algid via CryptCreateHash. */
+    typedef BOOL (WINAPI *cac_t)(ULONG_PTR *, const WCHAR *, const WCHAR *, DWORD, DWORD);
+    typedef BOOL (WINAPI *crc_t)(ULONG_PTR, DWORD);
+    typedef BOOL (WINAPI *cch_t)(ULONG_PTR, DWORD, ULONG_PTR, DWORD, ULONG_PTR *);
+    typedef BOOL (WINAPI *cdh_t)(ULONG_PTR);
+    auto pAcquire = (cac_t)tt_builtin_lookup("advapi32", "CryptAcquireContextW");
+    auto pRelease = (crc_t)tt_builtin_lookup("advapi32", "CryptReleaseContext");
+    auto pCreateHash = (cch_t)tt_builtin_lookup("advapi32", "CryptCreateHash");
+    auto pDestroyHash = (cdh_t)tt_builtin_lookup("advapi32", "CryptDestroyHash");
+    if (pAcquire && pRelease && pCreateHash && pDestroyHash) {
+        ULONG_PTR prov = subj.hProv;
+        bool own_prov = false;
+        if (!prov) {
+            if (!pAcquire(&prov, nullptr, nullptr, 1u /* PROV_RSA_FULL */, 0xF0000000u /* CRYPT_VERIFYCONTEXT */))
+                return FALSE;
+            own_prov = true;
+        }
+        ULONG_PTR hhash = 0;
+        BOOL hok = pCreateHash(prov, calg, 0, 0, &hhash);
+        DWORD herr = hok ? 0 : tt_get_last_error();
+        if (hok && hhash) pDestroyHash(hhash);
+        if (own_prov) pRelease(prov, 0);
+        if (!hok) {
+            tt_set_last_error(herr ? herr : NTE_BAD_ALGID_);
+            return FALSE;
+        }
+    }
+
+    if (tt_mem_writable(&pSubjectInfo->dwIntVersion, sizeof(DWORD))) {
+        DWORD ver = 0x200u;
+        memcpy(&pSubjectInfo->dwIntVersion, &ver, sizeof(ver));
+    }
+
+    static const char kDataOid[] = "1.3.6.1.4.1.311.2.1.30"; /* SPC_SIPINFO_OBJID */
+    /* DER-encoded SPC_SIPINFO: dwSipVersion=2, gSubject=GUID_MSI_SIP, 5x dwReserved=0 (38 bytes). */
+    static const BYTE kSipInfoDer[38] = {
+        0x30, 0x24,
+        0x02, 0x01, 0x02,
+        0x04, 0x10,
+        0xF1, 0x10, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+        0x02, 0x01, 0x00,
+        0x02, 0x01, 0x00,
+        0x02, 0x01, 0x00,
+        0x02, 0x01, 0x00,
+        0x02, 0x01, 0x00,
+    };
+    size_t off_doid = sizeof(MSISIP_INDIRECT_DATA);
+    size_t off_dval = off_doid + sizeof(kDataOid);
+    size_t off_aoid = off_dval + sizeof(kSipInfoDer);
+    size_t off_dig  = off_aoid + alg_oid.size() + 1;
+    size_t need     = off_dig + dig_len;
+    if (need > 0xFFFFFFFFu) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    DWORD need32 = (DWORD)need;
+
+    /* Size query succeeds without opening pwsFileName (Win11 26100). */
+    if (!pIndirectData) {
+        memcpy(pcbIndirectData, &need32, sizeof(need32));
+        tt_set_last_error(0);
+        return TRUE;
+    }
+
+    DWORD caller_cb = 0;
+    memcpy(&caller_cb, pcbIndirectData, sizeof(caller_cb));
+    if (caller_cb < need32) {
+        memcpy(pcbIndirectData, &need32, sizeof(need32));
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
+        return FALSE;
+    }
+    if (!tt_mem_writable(pIndirectData, need32)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    /* Fill requires pwsFileName (StgOpenStorage) and leaves output/cb untouched on error or empty CFB. */
     SubjectFd sf;
-    if (!open_subject_fd(subj, sf, false)) {
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    if (!subj.pwsFileName || !sf.open_wname(subj.pwsFileName, false)) {
+        tt_set_last_error(ERROR_BAD_FORMAT_);
         return FALSE;
     }
     FdBacking fb(sf.fd, sf.size, false);
@@ -596,54 +701,40 @@ static WINAPI BOOL tt_MsiSIPCreateIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
         tt_set_last_error(ERROR_BAD_FORMAT_);
         return FALSE;
     }
+
+    static const char16_t kSigStream[] = u"\5DigitalSignature";
+    bool has_entries = false;
+    for (uint32_t idx : msi_sorted_children(cf, cf.root)) {
+        if (cf.dir[idx].name != kSigStream) { has_entries = true; break; }
+    }
+    if (!has_entries) {
+        /* Empty CFB (0 non-DigitalSignature entries): Win11 returns TRUE, gle=0, cb & output untouched. */
+        tt_set_last_error(0);
+        return TRUE;
+    }
+
     std::vector<BYTE> digest;
-    if (!msi_compute_digest(cf, md, digest)) {
+    if (!msi_compute_digest(cf, md, digest) || digest.size() != dig_len) {
         tt_set_last_error(ERROR_BAD_FORMAT_);
         return FALSE;
     }
 
-    static const char kDataOid[] = "1.3.6.1.4.1.311.2.1.19"; /* SPC_STRUCTURED_STORAGE_DATA_OBJID */
-    static const BYTE kDerNull[2] = { 0x05, 0x00 };
-    size_t off_doid = sizeof(MSISIP_INDIRECT_DATA);
-    size_t off_aoid = off_doid + sizeof(kDataOid);
-    size_t off_apar = off_aoid + alg_oid.size() + 1;
-    size_t off_dig  = off_apar + sizeof(kDerNull);
-    size_t need     = off_dig + digest.size();
-    if (need > 0xFFFFFFFFu) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-    DWORD need32 = (DWORD)need;
-    if (!pIndirectData) {
-        *pcbIndirectData = need32;
-        tt_set_last_error(0);
-        return TRUE;
-    }
-    if (*pcbIndirectData < need32) {
-        *pcbIndirectData = need32;
-        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
-        return FALSE;
-    }
-    if (!tt_mem_writable(pIndirectData, need32)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
     BYTE *base = (BYTE *)pIndirectData;
     memset(base, 0, need32);
     memcpy(base + off_doid, kDataOid, sizeof(kDataOid));
+    memcpy(base + off_dval, kSipInfoDer, sizeof(kSipInfoDer));
     memcpy(base + off_aoid, alg_oid.c_str(), alg_oid.size() + 1);
-    memcpy(base + off_apar, kDerNull, sizeof(kDerNull));
-    if (!digest.empty()) memcpy(base + off_dig, digest.data(), digest.size());
+    memcpy(base + off_dig, digest.data(), dig_len);
 
     MSISIP_INDIRECT_DATA ind{};
     ind.Data.pszObjId = (char *)(base + off_doid);
+    ind.Data.Value.cbData = sizeof(kSipInfoDer);
+    ind.Data.Value.pbData = base + off_dval;
     ind.DigestAlgorithm.pszObjId = (char *)(base + off_aoid);
-    ind.DigestAlgorithm.Parameters.cbData = sizeof(kDerNull);
-    ind.DigestAlgorithm.Parameters.pbData = base + off_apar;
-    ind.Digest.cbData = (DWORD)digest.size();
+    ind.Digest.cbData = dig_len;
     ind.Digest.pbData = base + off_dig;
     memcpy(base, &ind, sizeof(ind));
-    *pcbIndirectData = need32;
+    memcpy(pcbIndirectData, &need32, sizeof(need32));
     tt_set_last_error(0);
     return TRUE;
 }
