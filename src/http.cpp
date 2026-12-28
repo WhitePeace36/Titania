@@ -1096,6 +1096,8 @@ tt_http_req::~tt_http_req()
     else if (ws_multi) cu.multi_cleanup((CURLM *)ws_multi);
     ws_curl = nullptr; ws_hdrs = nullptr; ws_multi = nullptr;
     tt_wipe(client_key_der);
+    tt_wipe(pass);
+    tt_wipe(proxy_pass);
     box_unref(ws_box); ws_box = nullptr;
     share_unref(ws_share); ws_share = nullptr;
     share_unref(xfer_share); xfer_share = nullptr;

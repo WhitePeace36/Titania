@@ -581,9 +581,9 @@ bool tt_wl::map_child_popups(struct tt_wl_window *parent)
     if (subs && parent->surface && parent->shown && parent->configured) wl_surface_commit(parent->surface);   /* all of them at once */
     return any || subs;
 }
-bool tt_wl::reposition_child_popups_locked(struct tt_wl_window *parent, bool commit_parent)
+bool tt_wl::reposition_child_popups_locked(struct tt_wl_window *parent, bool commit_parent, int depth)
 {
-    if (!parent || mapped_popups.empty()) return false;
+    if (!parent || mapped_popups.empty() || depth >= 16) return false;
     std::vector<struct tt_wl_window *> kids;
     for (struct tt_wl_window *p : mapped_popups)
         if (p && p != parent && p->parent == parent && p->shown && (p->popup || p->sub))
@@ -593,6 +593,8 @@ bool tt_wl::reposition_child_popups_locked(struct tt_wl_window *parent, bool com
         if (p->parent != parent || !p->shown) continue;
         if (p->sub) subs |= subsurface_reposition_locked(p, false);
         else if (p->popup) sent |= popup_reposition_locked(p);
+        if (p->shown && (p->popup || p->sub))
+            sent |= reposition_child_popups_locked(p, true, depth + 1);
     }
     if (subs && commit_parent && parent->surface && parent->shown && parent->configured) wl_surface_commit(parent->surface);
     return sent || subs;
@@ -621,8 +623,10 @@ void tt_wl_popup_update(struct tt_wl_window *ww)
         sent = true;
     } else if (ww->shown && ww->sub) {
         sent = subsurface_reposition_locked(ww, true);
+        if (ww->shown && ww->sub) sent |= reposition_child_popups_locked(ww, true);
     } else if (ww->shown && ww->popup && ww->parent && ww->parent->win) {
         sent = popup_reposition_locked(ww);
+        if (ww->shown && ww->popup) sent |= reposition_child_popups_locked(ww, true);
     } else if (!ww->shown && ww->want_show && !empty && !__atomic_load_n(&ww->win->dwm_cloaked, __ATOMIC_ACQUIRE)) {
         ww->surf_w = ww->app_w; ww->surf_h = ww->app_h;
         popup_map(ww);

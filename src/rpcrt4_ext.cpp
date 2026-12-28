@@ -270,7 +270,7 @@ struct RPC_EE_INFO_PARAM_ {
         WCHAR *UnicodeString;
         LONG LVal;
         SHORT SVal;
-        ULONGLONG PVal;
+        alignas(8) ULONGLONG PVal;
         struct { void *Buffer; SHORT Size; } BVal;
     } u;
 };
@@ -289,6 +289,10 @@ struct RPC_EXTENDED_ERROR_INFO_ {
     int NumberOfParameters;
     RPC_EE_INFO_PARAM_ Parameters[4];
 };
+static_assert(sizeof(RPC_EE_INFO_PARAM_) == (TT_64 ? 24 : 16) &&
+              offsetof(RPC_EXTENDED_ERROR_INFO_, Parameters) == (TT_64 ? 56 : 48) &&
+              sizeof(RPC_EXTENDED_ERROR_INFO_) == (TT_64 ? 152 : 112),
+              "RPC_EXTENDED_ERROR_INFO ABI");
 struct EeRecord {
     ULONG process_id;
     ULONG component;

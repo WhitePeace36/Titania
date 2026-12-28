@@ -160,6 +160,10 @@ struct whandle {
     struct wsock *ws = nullptr;                           /* socket handle (WinHttpWebSocketCompleteUpgrade) */
     tt_io_threads ws_busy;                                /* mu: the threads in a call on the socket handle */
     ~whandle() {
+        tt_wipe(pass);
+        tt_wipe(proxy_pass);
+        tt_wipe(opt_cred[1]);
+        tt_wipe(opt_cred[3]);
         if (req) delete req;
         if (worker) delete worker;
         if (kind == K_SESSION && share) tt_http_share_free(share);
@@ -1324,6 +1328,7 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     DWORD h_hp = 0;
     bool h_has_hp = false;
     pthread_mutex_lock(&h->mu);   /* WinHttpSetCredentials / WinHttpSetOption may race the send */
+    tt_wipe(r->pass); tt_wipe(r->proxy_pass);
     r->user = h->user; r->pass = h->pass; r->auth = h->auth;
     if ((h->passport_auth | (s ? s->passport_auth : 0)) & 0x10000000u) r->auth |= 0x10000000u;
     r->proxy_user = h->proxy_user; r->proxy_pass = h->proxy_pass; r->proxy_auth = h->proxy_auth;
@@ -1983,11 +1988,12 @@ static WINAPI BOOL tt_WinHttpSetCredentials(void *r, DWORD target, DWORD scheme,
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
     std::string u, pw;
+    tt_wipe_on_exit wipe_pw{ pw };
     if (!safe_wstr_u8(user, u) || !safe_wstr_u8(pass, pw)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     pthread_mutex_lock(&h->mu);
     if (target == 1) { h->proxy_user.swap(u); h->proxy_pass.swap(pw); h->proxy_auth = scheme; }   /* never sent to the server */
     else { h->user.swap(u); h->pass.swap(pw); h->auth = scheme; }
-    pthread_mutex_unlock(&h->mu);   /* old strings freed outside the lock */
+    pthread_mutex_unlock(&h->mu);   /* old strings wiped and freed outside the lock */
     tt_set_last_error(0);
     return TRUE;
 }
@@ -2301,6 +2307,7 @@ static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *
     if (!h) return FALSE;
     if (opt >= 0x1000 && opt <= 0x1003) {   /* USERNAME, PASSWORD, PROXY_USERNAME, PROXY_PASSWORD */
         std::string cred;
+        tt_wipe_on_exit wipe_cred{ cred };
         pthread_mutex_lock(&h->mu); cred = h->opt_cred[opt - 0x1000]; pthread_mutex_unlock(&h->mu);
         BOOL r = put_wstring(cred, buf, len);
         if (r) tt_set_last_error(0);
@@ -2455,13 +2462,15 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
     if (!buf && len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (opt >= 0x1000 && opt <= 0x1003) {
         std::string s;
+        tt_wipe_on_exit wipe_s{ s };
         if (!safe_opt_wstr(buf, len, s)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         std::string t = s;
+        tt_wipe_on_exit wipe_t{ t };
         pthread_mutex_lock(&h->mu);
         std::string &live = opt == 0x1000 ? h->user : opt == 0x1001 ? h->pass : opt == 0x1002 ? h->proxy_user : h->proxy_pass;
         if (!(opt <= 0x1001 ? h->auth : h->proxy_auth)) live.swap(s);   /* WinHttpSetCredentials' take precedence (Win11) */
         h->opt_cred[opt - 0x1000].swap(t);
-        pthread_mutex_unlock(&h->mu);   /* old strings freed outside the lock */
+        pthread_mutex_unlock(&h->mu);   /* old strings wiped and freed outside the lock */
         tt_set_last_error(0);
         return TRUE;
     }
@@ -4007,6 +4016,38 @@ struct ConnProxyStore {
     DWORD type = 0, flags = 0, sw = 1;
     WORD port = 0;
     std::string friendly, server, user, pass, excep, extra, script;
+    ConnProxyStore() = default;
+    ConnProxyStore(const ConnProxyStore &) = default;
+    ConnProxyStore(ConnProxyStore &&o) noexcept
+        : type(o.type), flags(o.flags), sw(o.sw), port(o.port),
+          friendly(std::move(o.friendly)), server(std::move(o.server)), user(std::move(o.user)),
+          excep(std::move(o.excep)), extra(std::move(o.extra)), script(std::move(o.script))
+    {
+        pass.swap(o.pass);
+        tt_wipe(o.pass);
+    }
+    ConnProxyStore &operator=(const ConnProxyStore &o)
+    {
+        if (this != &o) {
+            tt_wipe(pass);
+            type = o.type; flags = o.flags; sw = o.sw; port = o.port;
+            friendly = o.friendly; server = o.server; user = o.user; pass = o.pass;
+            excep = o.excep; extra = o.extra; script = o.script;
+        }
+        return *this;
+    }
+    ConnProxyStore &operator=(ConnProxyStore &&o) noexcept
+    {
+        if (this != &o) {
+            tt_wipe(pass);
+            type = o.type; flags = o.flags; sw = o.sw; port = o.port;
+            friendly = std::move(o.friendly); server = std::move(o.server); user = std::move(o.user);
+            pass.swap(o.pass); tt_wipe(o.pass);
+            excep = std::move(o.excep); extra = std::move(o.extra); script = std::move(o.script);
+        }
+        return *this;
+    }
+    ~ConnProxyStore() { tt_wipe(pass); }
 };
 struct ConnPolicyStore {
     std::vector<std::string> entries;
@@ -4511,14 +4552,17 @@ static WINAPI DWORD tt_WinHttpSaveProxyCredentials(DWORD target_type, const WCHA
 {
     (void)target_type;
     std::string t, u, p;
+    tt_wipe_on_exit wipe_p{ p };
     if (!target || !safe_wstr_u8(target, t) || t.empty()) return ERROR_INVALID_PARAMETER;
     if (user && !safe_wstr_u8(user, u)) return ERROR_INVALID_PARAMETER;
     if (pass && !safe_wstr_u8(pass, p)) return ERROR_INVALID_PARAMETER;
     pthread_mutex_lock(&g_wh_ext_mu);
     if (!g_proxy_creds) g_proxy_creds = new (std::nothrow) std::unordered_map<std::string, std::pair<std::string, std::string>>;
     if (!g_proxy_creds) { pthread_mutex_unlock(&g_wh_ext_mu); return ERROR_NOT_ENOUGH_MEMORY; }
-    (*g_proxy_creds)[t] = { u, p };
-    pthread_mutex_unlock(&g_wh_ext_mu);
+    auto &entry = (*g_proxy_creds)[t];
+    entry.first = std::move(u);
+    entry.second.swap(p);
+    pthread_mutex_unlock(&g_wh_ext_mu);   /* old password wiped outside lock by wipe_p */
     return 0;
 }
 static WINAPI DWORD tt_WinHttpQueryConnectionGroup(void *req, const void *guid, uint64_t flags, WinHttpQueryConnGroupResult_ **out)

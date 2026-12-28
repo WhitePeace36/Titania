@@ -1019,7 +1019,10 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
     bool dirty = true;             /* cbuffer: data not yet in d3d_buf (Apply uploads it) */
     bool user_managed = false;     /* SetConstantBuffer(non-null): app owns GPU buffer updates */
     void *d3d_tbuf = nullptr;      /* AddRef'd ID3D10ShaderResourceView for tbuffer */
-    std::vector<EffectVarImpl *> annotations, members, elements;
+    uint8_t var_depth = 0;
+    EffectTypeImpl *elem_type = nullptr;
+    std::vector<EffectVarImpl *> annotations, members;
+    std::unordered_map<UINT, EffectVarImpl *> elements;
 
     CbView cb_v;
     ScalarView scalar_v;
@@ -1092,7 +1095,7 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
         for (auto *m : members) if (!m->semantic.empty() && strcasecmp(m->semantic.c_str(), s) == 0) return m;
         return invalid_var();
     }
-    ID3D10EffectVariable_ *WINAPI GetElement(UINT i) override { return (valid && i < elements.size()) ? elements[i] : invalid_var(); }
+    ID3D10EffectVariable_ *WINAPI GetElement(UINT i) override;
     ID3D10EffectConstantBuffer_ *WINAPI GetParentConstantBuffer() override
     {
         return (valid && parent_cb) ? &parent_cb->cb_v : &invalid_var()->cb_v;
@@ -1329,6 +1332,7 @@ struct EffectImpl final : ID3D10Effect_ {
     UINT shared_cbs = 0, shared_vars = 0;
     EffectVarImpl *null_anon_shader[3] = {};
     EffectPoolView pool_v;
+    pthread_mutex_t lazy_mu = PTHREAD_MUTEX_INITIALIZER;
     std::vector<EffectTypeImpl *> all_types;
     std::vector<EffectVarImpl *> all_vars;
     std::vector<EffectPassImpl *> all_passes;
@@ -1400,6 +1404,7 @@ struct EffectImpl final : ID3D10Effect_ {
         for (auto *ty : all_types) delete ty;
         if (pool_fx) pool_fx->Release();
         if (dev) tt::com_release_safe(dev);
+        pthread_mutex_destroy(&lazy_mu);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2951,48 +2956,85 @@ static void unpack_default_value(const EffectTypeImpl *ty, const BYTE *&src, con
 static void populate_var_children(EffectImpl *fx, EffectVarImpl *v, int depth = 0)
 {
     if (depth > 8 || !v || !v->type) return;
-    if (v->type->elements > 0 && v->type->elements <= 256u) {
-        auto *elem_ty = new (std::nothrow) EffectTypeImpl(*v->type);
-        if (elem_ty) {
-            fx->all_types.push_back(elem_ty);
-            elem_ty->elements = 0;
-            elem_ty->packed_size = v->type->packed_size / v->type->elements;
-            if (v->type->stride) {
-                uint64_t prefix = (uint64_t)(v->type->elements - 1u) * v->type->stride;
-                elem_ty->unpacked_size = (v->type->unpacked_size > prefix)
-                    ? (UINT)(v->type->unpacked_size - prefix) : elem_ty->packed_size;
-            } else {
-                elem_ty->unpacked_size = elem_ty->packed_size;
-            }
-            for (UINT i = 0; i < v->type->elements; i++) {
-                auto *ev = new (std::nothrow) EffectVarImpl();
-                if (!ev) break;
-                fx->all_vars.push_back(ev);
-                ev->valid = true; ev->owner = fx; ev->parent_cb = v->parent_cb; ev->type = elem_ty;
-                ev->name = v->name; ev->semantic = v->semantic;
-                ev->res_owner = v->res_owner ? v->res_owner : v;
-                ev->res_index = v->res_index + i;
-                ev->state_base = v->state_base + i;
-                ev->shader_base = v->shader_base + i;
-                uint64_t eo = (uint64_t)v->buf_offset + (uint64_t)i * v->type->stride;
-                ev->buf_offset = eo <= 0xffffffffu ? (UINT)eo : 0xffffffffu;
-                v->elements.push_back(ev);
-                populate_var_children(fx, ev, depth + 1);
-            }
-        }
-    } else if (v->type->cls == 5) { /* struct */
+    v->var_depth = (uint8_t)depth;
+    if (v->type->elements > 0) {
+        /* Array elements are created lazily in EffectVarImpl::GetElement(i) so arbitrarily large
+         * FX10 arrays work without eager allocation blowup on malformed headers. */
+        return;
+    }
+    if (v->type->cls == 5) { /* struct */
         for (const auto &tm : v->type->members) {
             auto *mv = new (std::nothrow) EffectVarImpl();
             if (!mv) break;
+            if (!tt::try_vec_grow(fx->all_vars, fx->all_vars.size() + 1u) ||
+                !tt::try_vec_grow(v->members, v->members.size() + 1u)) {
+                delete mv;
+                break;
+            }
             fx->all_vars.push_back(mv);
             mv->valid = true; mv->owner = fx; mv->parent_cb = v->parent_cb; mv->type = tm.type;
             mv->name = tm.name; mv->semantic = tm.semantic;
+            mv->flags = v->flags & 1u; /* preserve D3D10_EFFECT_VARIABLE_POOLED on lazy struct members */
             uint64_t mo = (uint64_t)v->buf_offset + (uint64_t)tm.offset;
             mv->buf_offset = mo <= 0xffffffffu ? (UINT)mo : 0xffffffffu;
             v->members.push_back(mv);
             populate_var_children(fx, mv, depth + 1);
         }
     }
+}
+
+ID3D10EffectVariable_ *WINAPI EffectVarImpl::GetElement(UINT i)
+{
+    if (!valid || !owner || !type || type->elements == 0 || i >= type->elements || var_depth > 8u)
+        return invalid_var();
+    tt::ScopedLock l(owner->lazy_mu);
+    auto it = elements.find(i);
+    if (it != elements.end()) return it->second;
+    if (!elem_type) {
+        auto *et = new (std::nothrow) EffectTypeImpl(*type);
+        if (!et) return invalid_var();
+        if (!tt::try_vec_grow(owner->all_types, owner->all_types.size() + 1u)) {
+            delete et;
+            return invalid_var();
+        }
+        et->elements = 0;
+        et->packed_size = type->packed_size / type->elements;
+        if (type->stride) {
+            uint64_t prefix = (uint64_t)(type->elements - 1u) * type->stride;
+            et->unpacked_size = (type->unpacked_size > prefix)
+                ? (UINT)(type->unpacked_size - prefix) : et->packed_size;
+        } else {
+            et->unpacked_size = et->packed_size;
+        }
+        owner->all_types.push_back(et);
+        elem_type = et;
+    }
+    size_t rehash_bytes = 0;
+    if (!tt::checked_mul(std::max<size_t>(elements.bucket_count() * 2u, 16u), sizeof(void *) * 2u, &rehash_bytes) ||
+        !tt::try_alloc_probe(rehash_bytes + 64u))
+        return invalid_var();
+    auto *ev = new (std::nothrow) EffectVarImpl();
+    if (!ev) return invalid_var();
+    if (!tt::try_vec_grow(owner->all_vars, owner->all_vars.size() + 1u)) {
+        delete ev;
+        return invalid_var();
+    }
+    owner->all_vars.push_back(ev);
+    ev->valid = true; ev->owner = owner; ev->parent_cb = parent_cb; ev->type = elem_type;
+    ev->name = name; ev->semantic = semantic;
+    ev->flags = flags & 1u; /* preserve D3D10_EFFECT_VARIABLE_POOLED on lazy elements */
+    ev->res_owner = res_owner ? res_owner : this;
+    uint64_t ri = (uint64_t)res_index + i;
+    uint64_t sb = (uint64_t)state_base + i;
+    uint64_t shb = (uint64_t)shader_base + i;
+    ev->res_index = ri <= 0xffffffffu ? (UINT)ri : 0xffffffffu;
+    ev->state_base = sb <= 0xffffffffu ? (UINT)sb : 0xffffffffu;
+    ev->shader_base = shb <= 0xffffffffu ? (UINT)shb : 0xffffffffu;
+    uint64_t eo = (uint64_t)buf_offset + (uint64_t)i * type->stride;
+    ev->buf_offset = eo <= 0xffffffffu ? (UINT)eo : 0xffffffffu;
+    populate_var_children(owner, ev, (int)var_depth + 1);
+    elements.emplace(i, ev);
+    return ev;
 }
 
 static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool, bool allow_fx41_blend, EffectImpl *pool_fx, EffectImpl **out_fx)

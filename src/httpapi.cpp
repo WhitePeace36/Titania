@@ -63,6 +63,7 @@ extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_onl
 #include <utility>
 #include <vector>
 
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -1951,7 +1952,9 @@ SSL_CTX *build_ssl_ctx_from_store(const std::vector<uint8_t> &hash, const std::u
     SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_2_VERSION);
     SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
     SSL_CTX_set_mode(ssl_ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+    ERR_clear_error();
     if (SSL_CTX_use_certificate(ssl_ctx, cert) != 1 || SSL_CTX_use_PrivateKey(ssl_ctx, pkey) != 1) {
+        ERR_clear_error();
         SSL_CTX_free(ssl_ctx);
         ssl_ctx = nullptr;
     } else {
@@ -2384,11 +2387,12 @@ ULONG pack_http_request_locked(HttpConn *conn, ULONG flags, void *out_buf, ULONG
     req.v1.CookedUrl.HostLength        = (USHORT)(host_chars * sizeof(WCHAR));
     req.v1.CookedUrl.AbsPathLength     = (USHORT)(path_chars * sizeof(WCHAR));
     req.v1.CookedUrl.QueryStringLength = (USHORT)(query_chars * sizeof(WCHAR));
+    const size_t scheme_chars = conn->is_https ? 8 : 7;
     const WCHAR *full_ptr = (const WCHAR *)(guest_base + cooked_off);
     req.v1.CookedUrl.pFullUrl     = full_ptr;
-    req.v1.CookedUrl.pHost        = full_ptr + 7;
-    req.v1.CookedUrl.pAbsPath     = full_ptr + 7 + host_chars;
-    req.v1.CookedUrl.pQueryString = query_chars ? (full_ptr + 7 + host_chars + path_chars) : nullptr;
+    req.v1.CookedUrl.pHost        = full_ptr + scheme_chars;
+    req.v1.CookedUrl.pAbsPath     = full_ptr + scheme_chars + host_chars;
+    req.v1.CookedUrl.pQueryString = query_chars ? (full_ptr + scheme_chars + host_chars + path_chars) : nullptr;
     if (!cooked_w.empty()) memcpy(dst + cooked_off, cooked_w.data(), cooked_w.size() * sizeof(WCHAR));
     WCHAR nul_w = 0;
     memcpy(dst + cooked_off + cooked_w.size() * sizeof(WCHAR), &nul_w, sizeof nul_w);
@@ -2481,6 +2485,7 @@ FlushRes flush_tx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
         if (avail > 0) {
             ssize_t n;
             if (conn->ssl) {
+                ERR_clear_error();
                 int w = SSL_write(conn->ssl, seg.mem.data() + seg.mem_off, (int)std::min<size_t>(avail, (size_t)INT_MAX));
                 if (w > 0) {
                     conn->tls_wr_want_rd = false;
@@ -3057,7 +3062,7 @@ int try_parse_headers_locked(HttpConn *conn)
             port_len = (size_t)snprintf(pbuf, sizeof pbuf, ":%u", (unsigned)conn->local_port);
         }
         size_t path_len = conn->req_norm_path.empty() ? 1 : conn->req_norm_path.size();
-        size_t cooked_chars = 7;
+        size_t cooked_chars = conn->is_https ? 8 : 7;
         if (!tt::checked_add(cooked_chars, host_len, &cooked_chars) ||
             !tt::checked_add(cooked_chars, port_len, &cooked_chars) ||
             !tt::checked_add(cooked_chars, path_len, &cooked_chars) ||
@@ -3233,7 +3238,9 @@ bool finish_response_locked(HttpConn *conn, std::vector<AsyncDone> &done)
                           !conn->peer_eof && !conn->body_error && conn->body_eof;
     if (!can_keep_alive) {
         if (conn->ssl) {
+            ERR_clear_error();
             SSL_shutdown(conn->ssl);
+            ERR_clear_error();
             destroy_conn_locked(conn, done);
             return true;
         }
@@ -3293,7 +3300,9 @@ void destroy_conn_locked(HttpConn *conn, std::vector<AsyncDone> &done)
         }
     }
     if (conn->ssl) {
+        ERR_clear_error();
         SSL_shutdown(conn->ssl);
+        ERR_clear_error();
         SSL_free(conn->ssl);
         conn->ssl = nullptr;
     }
@@ -3600,6 +3609,7 @@ void *io_thread_main(void *)
                 }
 
                 if (c->ssl && c->tls_handshaking) {
+                    ERR_clear_error();
                     int hr = SSL_accept(c->ssl);
                     if (hr == 1) {
                         c->tls_handshaking = false;
@@ -3648,6 +3658,7 @@ void *io_thread_main(void *)
                     for (;;) {
                         ssize_t r;
                         if (c->ssl) {
+                            ERR_clear_error();
                             int sr = SSL_read(c->ssl, io_buf, (int)recv_cap);
                             if (sr > 0) {
                                 c->tls_rd_want_wr = false;

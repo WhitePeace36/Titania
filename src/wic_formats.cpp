@@ -373,7 +373,7 @@ public:
             for (unsigned i = 0; i < cnt; i++) {
                 const BYTE *e = p + off + 2 + 12 * i;
                 uint16_t tag = g16(e), type = g16(e + 2); uint32_t c = g32(e + 4);
-                if (((tag == 273 || tag == 279) && c > 65536u) || (tag == 320 && c > 65536u * 3u)) return WINCODEC_ERR_BADHEADER;
+                if (tag == 320 && c > 65536u * 3u) return WINCODEC_ERR_BADHEADER;
                 unsigned es = type == 3 ? 2 : type == 4 ? 4 : type == 5 ? 8 : 1;
                 const BYTE *v = (uint64_t)es * c <= 4 ? e + 8 : (g32(e + 8) + (uint64_t)es * c <= n ? p + g32(e + 8) : nullptr);
                 if (!v) continue;   /* a RATIONAL needs c >= 1: with c = 0 v is the 4-byte inline field */
@@ -385,10 +385,24 @@ public:
                 case 258: d.bps = val(0); break;
                 case 259: d.comp = val(0); break;
                 case 262: d.photo = val(0); break;
-                case 273: d.strips.clear(); for (uint32_t k = 0; k < c; k++) d.strips.push_back(val(k)); break;
+                case 273: {
+                    d.strips.clear();
+                    size_t sb = 0;
+                    if (c && (!tt::checked_mul((size_t)c, sizeof(uint32_t), &sb) || !tt::try_alloc_probe(sb))) return E_OUTOFMEMORY;
+                    d.strips.reserve(c);
+                    for (uint32_t k = 0; k < c; k++) d.strips.push_back(val(k));
+                    break;
+                }
                 case 277: d.spp = val(0); break;
                 case 278: d.rps = val(0); break;
-                case 279: d.counts.clear(); for (uint32_t k = 0; k < c; k++) d.counts.push_back(val(k)); break;
+                case 279: {
+                    d.counts.clear();
+                    size_t sb = 0;
+                    if (c && (!tt::checked_mul((size_t)c, sizeof(uint32_t), &sb) || !tt::try_alloc_probe(sb))) return E_OUTOFMEMORY;
+                    d.counts.reserve(c);
+                    for (uint32_t k = 0; k < c; k++) d.counts.push_back(val(k));
+                    break;
+                }
                 case 282: if (type == 5 && c && g32(v + 4)) xr = (double)g32(v) / g32(v + 4); break;
                 case 283: if (type == 5 && c && g32(v + 4)) yr = (double)g32(v) / g32(v + 4); break;
                 case 284: d.planar = val(0); break;

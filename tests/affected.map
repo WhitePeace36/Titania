@@ -19149,3 +19149,14 @@ src/file_path.cpp                    ^test_h22_s1_1440\b
 src/hbroker.cpp                      ^test_h22_s1_1440\b
 src/debugapi.cpp                     ^test_h22_s1_1440\b
 tests/test_h22_s1_1440.c             ^test_h22_s1_1440\b
+# test_h22_s2_s3_1440: Bug Hunt 22 Slice 2 + Slice 3 fixes (8 findings)
+src/httpapi.cpp                      ^test_h22_s2_s3_1440\b
+src/rpcrt4_ext.cpp                   ^test_h22_s2_s3_1440\b
+src/winhttp.cpp                      ^test_h22_s2_s3_1440\b
+src/http.cpp                         ^test_h22_s2_s3_1440\b
+src/msasn1.cpp                       ^test_h22_s2_s3_1440\b
+src/wayland_popup.cpp                ^test_h22_s2_s3_1440\b
+src/wayland_internal.h               ^test_h22_s2_s3_1440\b
+src/d3d10.cpp                        ^test_h22_s2_s3_1440\b
+src/wic_formats.cpp                  ^test_h22_s2_s3_1440\b
+tests/test_h22_s2_s3_1440.c          ^test_h22_s2_s3_1440\b

@@ -461,7 +461,7 @@ extern int ngrab;
 void owner_gone(struct tt_wl_window *ww);
 bool map_child_popups(struct tt_wl_window *parent);
 bool unmap_child_popups(struct tt_wl_window *parent, bool dismiss_grabs = false, bool keep_subsurfaces = false);
-bool reposition_child_popups_locked(struct tt_wl_window *parent, bool commit_parent = true);
+bool reposition_child_popups_locked(struct tt_wl_window *parent, bool commit_parent = true, int depth = 0);
 void send_input_region(struct tt_wl_window *ww);
 void own_tearing(struct tt_wl_window *ww, bool mine);
 void pace_attach(struct tt_wl_window *ww);
