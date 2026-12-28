@@ -39,6 +39,7 @@ constexpr NTSTATUS ST_DISK_FULL                = (NTSTATUS)0xC000007F;
 constexpr NTSTATUS ST_PROFILING_NOT_STARTED    = (NTSTATUS)0xC00000B7;
 constexpr NTSTATUS ST_PROFILING_NOT_STOPPED    = (NTSTATUS)0xC00000B8;
 constexpr NTSTATUS ST_NOT_SUPPORTED            = (NTSTATUS)0xC00000BB;
+constexpr NTSTATUS ST_INVALID_PARAMETER_7      = (NTSTATUS)0xC00000F5;
 constexpr NTSTATUS ST_IO_DEVICE_ERROR          = (NTSTATUS)0xC0000185;
 
 constexpr int PROFILE_KIND = 0x50524F46; /* 'PROF' */
@@ -53,11 +54,6 @@ constexpr DWORD PROCESS_QUERY_INFORMATION_ = 0x0400u;
 constexpr DWORD FILE_READ_DATA_      = 0x0001u;
 constexpr DWORD FILE_WRITE_DATA_     = 0x0002u;
 constexpr DWORD EVENT_MODIFY_STATE_  = 0x0002u;
-
-constexpr ULONG ENCLAVE_TYPE_SGX_       = 0x00000001u;
-constexpr ULONG ENCLAVE_TYPE_SGX2_      = 0x00000002u;
-constexpr ULONG ENCLAVE_TYPE_VBS_       = 0x00000010u;
-constexpr ULONG ENCLAVE_TYPE_VBS_BASIC_ = 0x00000011u;
 
 struct IOSB_ {
     union { NTSTATUS Status; void *Pointer; };
@@ -139,6 +135,7 @@ NTSTATUS create_profile_common(HANDLE *out, HANDLE proc, void *base, SIZE_T size
 {
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
+    if (buf_size == 0) return ST_INVALID_PARAMETER_7;
     if (proc) {
         if ((st = validate_process_handle(proc, PROCESS_QUERY_INFORMATION_))) return st;
     } else {
@@ -148,7 +145,6 @@ NTSTATUS create_profile_common(HANDLE *out, HANDLE proc, void *base, SIZE_T size
     if (size == 0 || bucket_shift < 2 || bucket_shift > 31) return ST_INVALID_PARAMETER;
     if (source > 32) return ST_INVALID_PARAMETER;
     if (!buf) return ST_ACCESS_VIOLATION;
-    if (buf_size == 0) return ST_BUFFER_TOO_SMALL;
     if (!probe_wr(buf, buf_size, &st)) return st;
 
     size_t buckets = ((size_t)(size - 1) >> bucket_shift) + 1;
@@ -187,18 +183,12 @@ static WINAPI NTSTATUS tt_NtCreateEnclave(HANDLE proc, void **base_addr, ULONG_P
                                           void *enclave_info, ULONG enclave_info_len,
                                           ULONG *enclave_error)
 {
-    (void)zero_bits;
+    (void)zero_bits; (void)size; (void)init_commit; (void)enclave_type;
     NTSTATUS st = 0;
     if (!probe_rd(base_addr, sizeof *base_addr, &st) || !probe_wr(base_addr, sizeof *base_addr, &st)) return st;
     if (enclave_info_len && !probe_rd(enclave_info, enclave_info_len, &st)) return st;
     if (enclave_error && !probe_wr(enclave_error, sizeof *enclave_error, &st)) return st;
     if ((st = validate_process_handle(proc, PROCESS_VM_OPERATION_))) return st;
-
-    if (size == 0 || init_commit > size) return ST_INVALID_PARAMETER;
-    if (!enclave_info || enclave_info_len == 0) return ST_INVALID_PARAMETER;
-    if (enclave_type != ENCLAVE_TYPE_SGX_ && enclave_type != ENCLAVE_TYPE_SGX2_ &&
-        enclave_type != ENCLAVE_TYPE_VBS_ && enclave_type != ENCLAVE_TYPE_VBS_BASIC_)
-        return ST_INVALID_PARAMETER;
 
     if (enclave_error) { ULONG z = 0; memcpy(enclave_error, &z, sizeof z); }
     return ST_NOT_SUPPORTED;
@@ -298,10 +288,7 @@ static WINAPI NTSTATUS tt_NtQueryAuxiliaryCounterFrequency(uint64_t *freq)
 {
     NTSTATUS st = 0;
     if (!probe_wr(freq, sizeof *freq, &st)) return st;
-    /* Backed by Titania's QPC clock (10 MHz = 100ns resolution) */
-    uint64_t f = 10000000ull;
-    memcpy(freq, &f, sizeof f);
-    return ST_OK;
+    return ST_NOT_SUPPORTED;
 }
 
 /* ================================================================== File / Quota / Copy (3 syscalls) */

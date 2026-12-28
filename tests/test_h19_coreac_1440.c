@@ -808,6 +808,7 @@ static void test_h19a8_caps(void)
 
     /* 8a. KTM: >1024-WCHAR description & >16 MiB blobs */
     typedef NTSTATUS (WINAPI *ctm_t)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES_ *, UNICODE_STRING_ *, ULONG, ULONG);
+    typedef NTSTATUS (WINAPI *rtm_t)(HANDLE);
     typedef NTSTATUS (WINAPI *crm_t)(HANDLE *, ACCESS_MASK, HANDLE, GUID *, OBJECT_ATTRIBUTES_ *, ULONG, UNICODE_STRING_ *);
     typedef NTSTATUS (WINAPI *ctx_t)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES_ *, GUID *, HANDLE, ULONG, ULONG, ULONG, LARGE_INTEGER *, UNICODE_STRING_ *);
     typedef NTSTATUS (WINAPI *cen_t)(HANDLE *, ACCESS_MASK, HANDLE, HANDLE, OBJECT_ATTRIBUTES_ *, ULONG, ULONG, PVOID);
@@ -819,6 +820,7 @@ static void test_h19a8_caps(void)
     typedef NTSTATUS (WINAPI *qen_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
 
     ctm_t pCTM = (ctm_t)(void *)GetProcAddress(nt, "NtCreateTransactionManager");
+    rtm_t pRTM = (rtm_t)(void *)GetProcAddress(nt, "NtRecoverTransactionManager");
     crm_t pCRM = (crm_t)(void *)GetProcAddress(nt, "NtCreateResourceManager");
     ctx_t pCTX = (ctx_t)(void *)GetProcAddress(nt, "NtCreateTransaction");
     cen_t pCEN = (cen_t)(void *)GetProcAddress(nt, "NtCreateEnlistment");
@@ -829,14 +831,15 @@ static void test_h19a8_caps(void)
     sen_t pSEN = (sen_t)(void *)GetProcAddress(nt, "NtSetInformationEnlistment");
     qen_t pQEN = (qen_t)(void *)GetProcAddress(nt, "NtQueryInformationEnlistment");
 
-    CHECK(pCTM && pCRM && pCTX && pCEN && pQTX && pSTX && pRegP && pPropC && pSEN && pQEN, "H19A-8a KTM exports");
-    if (pCTM && pCRM && pCTX && pCEN && pQTX && pSTX && pRegP && pPropC && pSEN && pQEN) {
+    CHECK(pCTM && pRTM && pCRM && pCTX && pCEN && pQTX && pSTX && pRegP && pPropC && pSEN && pQEN, "H19A-8a KTM exports");
+    if (pCTM && pRTM && pCRM && pCTX && pCEN && pQTX && pSTX && pRegP && pPropC && pSEN && pQEN) {
         OBJECT_ATTRIBUTES_ oa;
         memset(&oa, 0, sizeof oa);
         oa.Length = sizeof oa;
         HANDLE hTM = NULL, hRM = NULL, hTx = NULL, hEn = NULL;
         NTSTATUS st = pCTM(&hTM, 0x000F003Fu, &oa, NULL, 1 /* VOLATILE */, 0);
         CHECK(st == ST_OK && hTM, "H19A-8a CreateTM st=%#lx", (unsigned long)st);
+        if (hTM) CHECK(pRTM(hTM) == ST_OK, "H19A-8a RecoverTM");
 
         WCHAR *long_desc = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, 2001 * sizeof(WCHAR));
         for (int i = 0; i < 2000; i++) long_desc[i] = (WCHAR)(L'A' + (i % 26));

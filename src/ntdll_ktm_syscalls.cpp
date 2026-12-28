@@ -1190,6 +1190,9 @@ NTSTATUS nt_create_transaction(HANDLE *out, DWORD access, const void *oa, const 
     KtmRef<tm_state> tm_ref;
     if (tm) {
         if (NTSTATUS tst = ref_tm(tm, TM_BIND_TRANSACTION, tm_ref)) return tst;
+        auto &reg = ktm_reg();
+        tt::ScopedLock lk(reg.mu);
+        if (!tm_ref->recovered) return ST_INVALID_PARAMETER;
     }
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
@@ -2275,6 +2278,7 @@ static WINAPI NTSTATUS tt_NtSetInformationTransaction(HANDLE tx_handle, ULONG in
         if (NTSTATUS mst = ref_tm(tm_h, tt_ktm::TM_BIND_TRANSACTION, m)) return mst;
         auto &reg = tt_ktm::ktm_reg();
         tt::ScopedLock lk(reg.mu);
+        if (!m->recovered) return ST_INVALID_PARAMETER;
         if (t->state != 0) return ST_TRANSACTION_NOT_ACTIVE;
         t->tm_id = m->id;
         t->has_tm = true;

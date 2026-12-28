@@ -16,6 +16,7 @@
  * NtQueryWnfStateNameInformation answers for these names; NtUpdateWnfStateData writes none (no program may).
  */
 #include "titania.h"
+#include "security_internal.h"
 #include "util/handle_rights.h"
 #include "nt_io.h"
 #include "xwindow.h"
@@ -45,7 +46,9 @@ const NTSTATUS_ ST_SUCCESS = 0, ST_UNSUCCESSFUL = (NTSTATUS_)0xC0000001,
                 ST_INVALID_PARAMETER = (NTSTATUS_)0xC000000D, ST_NO_MEMORY = (NTSTATUS_)0xC0000017,
                 ST_ACCESS_DENIED_ = (NTSTATUS_)0xC0000022, ST_BUFFER_TOO_SMALL = (NTSTATUS_)0xC0000023,
                 ST_OBJECT_TYPE_MISMATCH = (NTSTATUS_)0xC0000024, ST_OBJECT_NAME_NOT_FOUND_ = (NTSTATUS_)0xC0000034,
-                ST_INVALID_SECURITY_DESCR = (NTSTATUS_)0xC0000079, ST_NO_MORE_ENTRIES = (NTSTATUS_)0x8000001A;
+                ST_UNKNOWN_REVISION = (NTSTATUS_)0xC0000058, ST_INVALID_ACL = (NTSTATUS_)0xC0000077,
+                ST_INVALID_SID = (NTSTATUS_)0xC0000078, ST_INVALID_SECURITY_DESCR = (NTSTATUS_)0xC0000079,
+                ST_DATATYPE_MISALIGNMENT = (NTSTATUS_)0x80000002, ST_NO_MORE_ENTRIES = (NTSTATUS_)0x8000001A;
 const uint64_t WNF_SHEL_FOREGROUND = 0x0D83063EA3BC7875ull;   /* WNF_SHEL, sequence 15: the foreground process id */
 const uint64_t WNF_NAME_XOR_KEY = 0x41C64E6DA3BC0074ull;
 
@@ -570,6 +573,88 @@ static WINAPI NTSTATUS_ tt_NtUpdateWnfStateData(const uint64_t *state, const voi
     return ST_SUCCESS;
 }
 
+/* Validate guest SECURITY_DESCRIPTOR following Win11 SeCaptureSecurityDescriptor two-phase order
+ * (probe DACL -> SACL -> Owner -> Group, then validate contents). */
+static NTSTATUS_ wnf_validate_sd(const void *sd)
+{
+    if (!sd) return ST_INVALID_PARAMETER;
+    if ((uintptr_t)sd & 3u) return ST_DATATYPE_MISALIGNMENT;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(sd, 4, &pst)) return (NTSTATUS_)pst;
+    DWORD hdr = 0;
+    tt_read_once(hdr, sd);
+    const BYTE rev = (BYTE)hdr;
+    const WORD ctrl = (WORD)(hdr >> 16);
+    const bool rel = (ctrl & 0x8000u /* SE_SELF_RELATIVE */) != 0;
+    const size_t min_sz = rel ? 20u : (TT_64 ? 40u : 20u);
+    if (!tt_probe_read_range(sd, min_sz, &pst)) return (NTSTATUS_)pst;
+    if (rev != 1u) return ST_UNKNOWN_REVISION;
+
+    const BYTE *parts[4] = {}; /* 0=Owner, 1=Group, 2=Sacl, 3=Dacl */
+    bool part_oob[4] = {};
+    if (rel) {
+        DWORD off[4] = {};
+        tt_read_once(off, (const BYTE *)sd + 4);
+        const uintptr_t base = (uintptr_t)sd;
+        const uintptr_t umax = tt_probe_user_max();
+        for (int i = 0; i < 4; i++) {
+            if (!off[i]) continue;
+            if (i == 2 && !(ctrl & 0x0010u /* SE_SACL_PRESENT */)) continue;
+            if (i == 3 && !(ctrl & 0x0004u /* SE_DACL_PRESENT */)) continue;
+            if ((uintptr_t)off[i] > umax - base) part_oob[i] = true;
+            parts[i] = (const BYTE *)(base + (uintptr_t)off[i]);
+        }
+    } else {
+        const void *ptrs[4] = {};
+        tt_read_once(ptrs, (const BYTE *)sd + (TT_64 ? 8u : 4u));
+        parts[0] = (const BYTE *)ptrs[0];
+        parts[1] = (const BYTE *)ptrs[1];
+        parts[2] = (ctrl & 0x0010u /* SE_SACL_PRESENT */) ? (const BYTE *)ptrs[2] : nullptr;
+        parts[3] = (ctrl & 0x0004u /* SE_DACL_PRESENT */) ? (const BYTE *)ptrs[3] : nullptr;
+    }
+
+    std::vector<BYTE> acl_snap[2]; /* 0=Dacl, 1=Sacl */
+    ACL_ acl_hdr[2] = {};
+    const int acl_idx[2] = { 3, 2 };
+    for (int k = 0; k < 2; k++) {
+        const int idx = acl_idx[k];
+        const BYTE *p = parts[idx];
+        if (!p && !part_oob[idx]) continue;
+        if (part_oob[idx]) return ST_ACCESS_VIOLATION;
+        if (!tt_probe_read_range(p, sizeof(ACL_), &pst)) return (NTSTATUS_)pst;
+        tt_read_once(acl_hdr[k], p);
+        if (acl_hdr[k].AclSize < sizeof(ACL_)) return ST_INVALID_ACL;
+        if ((uintptr_t)p & 3u) return ST_DATATYPE_MISALIGNMENT;
+        if (!tt_probe_read_range(p, acl_hdr[k].AclSize, &pst)) return (NTSTATUS_)pst;
+        acl_snap[k].resize(acl_hdr[k].AclSize);
+        if (!tt_peek_copy(acl_snap[k].data(), p, acl_hdr[k].AclSize)) return ST_ACCESS_VIOLATION;
+        memcpy(acl_snap[k].data(), &acl_hdr[k], sizeof(ACL_));
+    }
+    BYTE sid_hdr[2][2] = {}; /* 0=Owner, 1=Group */
+    for (int i = 0; i < 2; i++) {
+        const BYTE *p = parts[i];
+        if (!p && !part_oob[i]) continue;
+        if ((uintptr_t)p & 3u) return ST_DATATYPE_MISALIGNMENT;
+        if (part_oob[i]) return ST_ACCESS_VIOLATION;
+        if (!tt_probe_read_range(p, 8, &pst)) return (NTSTATUS_)pst;
+        tt_read_once(sid_hdr[i], p);
+        if (sid_hdr[i][1] <= 15u) {
+            if (!tt_probe_read_range(p, 8u + 4u * (size_t)sid_hdr[i][1], &pst)) return (NTSTATUS_)pst;
+        }
+    }
+
+    for (int k = 0; k < 2; k++) {
+        if (acl_snap[k].empty()) continue;
+        if ((acl_hdr[k].AclSize & 3u) || !tt_sec::acl_ok((const ACL_ *)acl_snap[k].data(), acl_hdr[k]))
+            return ST_INVALID_ACL;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (!parts[i]) continue;
+        if (sid_hdr[i][0] != 1u || sid_hdr[i][1] > 15u) return ST_INVALID_SID;
+    }
+    return ST_SUCCESS;
+}
+
 static WINAPI NTSTATUS_ tt_NtCreateWnfStateName(uint64_t *state_out, ULONG name_lifetime_arg, ULONG data_scope,
                                                 BOOLEAN persist_data, const void *type_id, ULONG max_state_size,
                                                 const void *security_descriptor)
@@ -579,18 +664,13 @@ static WINAPI NTSTATUS_ tt_NtCreateWnfStateName(uint64_t *state_out, ULONG name_
     uint8_t staged_type[16];
     if (type_id && (!tt_probe_read_range(type_id, 16, &pst) || !tt_peek_copy(staged_type, type_id, 16)))
         return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
-    if (!security_descriptor) return ST_INVALID_PARAMETER;
-    uint8_t sd_hdr[4] = {};
-    if (!tt_probe_read_range(security_descriptor, sizeof sd_hdr, &pst) || !tt_peek_copy(sd_hdr, security_descriptor, sizeof sd_hdr))
-        return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
-    if (sd_hdr[0] != 1) return ST_INVALID_SECURITY_DESCR;
-    WORD sd_ctrl = 0;
-    memcpy(&sd_ctrl, sd_hdr + 2, sizeof sd_ctrl);
-    size_t sd_min_sz = (sd_ctrl & 0x8000u /* SE_SELF_RELATIVE */) ? 20u : (TT_64 ? 40u : 20u);
-    if (!tt_probe_read_range(security_descriptor, sd_min_sz, &pst)) return (NTSTATUS_)pst;
-    /* WnfWellKnownStateName (0) cannot be created from user mode; valid are 1=Permanent, 2=Persistent, 3=Temporary */
+    if (NTSTATUS_ sdst = wnf_validate_sd(security_descriptor)) return sdst;
+    /* WnfWellKnownStateName (0) cannot be created from user mode; valid are 1=Permanent, 2=Persistent, 3=Temporary.
+     * Win11 rejects WnfTemporaryStateName (3) combined with WnfDataScopeProcess (3) with STATUS_INVALID_PARAMETER. */
     if (name_lifetime_arg < 1 || name_lifetime_arg > 3) return ST_INVALID_PARAMETER;
     if (data_scope > 5 /* WnfDataScopePhysicalMachine */) return ST_INVALID_PARAMETER;
+    if (name_lifetime_arg == 3 /* WnfTemporaryStateName */ && data_scope == 3 /* WnfDataScopeProcess */)
+        return ST_INVALID_PARAMETER;
     if (persist_data && name_lifetime_arg == 3 /* WnfTemporaryStateName */) return ST_INVALID_PARAMETER;
     if (max_state_size > 4096u /* WNF_MAXIMUM_DATA_SIZE */) return ST_INVALID_PARAMETER;
 

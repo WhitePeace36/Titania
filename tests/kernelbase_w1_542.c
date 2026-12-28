@@ -214,7 +214,7 @@ static void test_enclave_apis(const WCHAR *self_wpath, const char *self_apath, c
     DWORD eerr = 0xDEADBEEFu;
     SetLastError(0);
     CHECK(pCreate(GetCurrentProcess(), NULL, 0x10000, 0x10000, 0x999u, info, sizeof(info), &eerr) == NULL &&
-          GetLastError() == ERROR_INVALID_PARAMETER, "CreateEnclave bad type");
+          GetLastError() == ERROR_NOT_SUPPORTED && eerr == 0, "CreateEnclave bad type");
     eerr = 0xDEADBEEFu;
     CHECK(pCreate(GetCurrentProcess(), NULL, 0x10000, 0x10000, 0x10u /* VBS */, info, sizeof(info), &eerr) == NULL &&
           GetLastError() == ERROR_NOT_SUPPORTED && eerr == 0, "CreateEnclave VBS not supported");

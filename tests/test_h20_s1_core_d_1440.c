@@ -777,22 +777,25 @@ static void test_h20_s1_37_ktm_timeout(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     typedef NTSTATUS (WINAPI *pCrTM_t)(HANDLE *, ACCESS_MASK, void *, void *, ULONG, ULONG);
+    typedef NTSTATUS (WINAPI *pRecTM_t)(HANDLE);
     typedef NTSTATUS (WINAPI *pCrRM_t)(HANDLE *, ACCESS_MASK, HANDLE, const GUID *, void *, ULONG, void *);
     typedef NTSTATUS (WINAPI *pCrTx_t)(HANDLE *, ACCESS_MASK, void *, void *, HANDLE, ULONG, ULONG, ULONG, LARGE_INTEGER *, void *);
     typedef NTSTATUS (WINAPI *pCrEn_t)(HANDLE *, ACCESS_MASK, HANDLE, HANDLE, void *, ULONG, ULONG, void *);
     typedef NTSTATUS (WINAPI *pGetN_t)(HANDLE, void *, ULONG, LARGE_INTEGER *, ULONG *, ULONG, ULONG_PTR);
     typedef NTSTATUS (WINAPI *pComTx_t)(HANDLE, BOOLEAN);
     pCrTM_t  pCrTM  = nt ? (pCrTM_t)(void *)GetProcAddress(nt, "NtCreateTransactionManager") : NULL;
+    pRecTM_t pRecTM = nt ? (pRecTM_t)(void *)GetProcAddress(nt, "NtRecoverTransactionManager") : NULL;
     pCrRM_t  pCrRM  = nt ? (pCrRM_t)(void *)GetProcAddress(nt, "NtCreateResourceManager") : NULL;
     pCrTx_t  pCrTx  = nt ? (pCrTx_t)(void *)GetProcAddress(nt, "NtCreateTransaction") : NULL;
     pCrEn_t  pCrEn  = nt ? (pCrEn_t)(void *)GetProcAddress(nt, "NtCreateEnlistment") : NULL;
     pGetN_t  pGetN  = nt ? (pGetN_t)(void *)GetProcAddress(nt, "NtGetNotificationResourceManager") : NULL;
     pComTx_t pComTx = nt ? (pComTx_t)(void *)GetProcAddress(nt, "NtCommitTransaction") : NULL;
-    CHECK(pCrTM && pCrRM && pCrTx && pCrEn && pGetN && pComTx, "KTM exports");
-    if (!pCrTM || !pCrRM || !pCrTx || !pCrEn || !pGetN || !pComTx) return;
+    CHECK(pCrTM && pRecTM && pCrRM && pCrTx && pCrEn && pGetN && pComTx, "KTM exports");
+    if (!pCrTM || !pRecTM || !pCrRM || !pCrTx || !pCrEn || !pGetN || !pComTx) return;
 
     HANDLE hTM = NULL, hRM = NULL;
     CHECK(pCrTM(&hTM, 0x001F003Fu, NULL, NULL, 1u /* VOLATILE */, 0) == STATUS_SUCCESS && hTM, "CreateTM");
+    if (hTM) CHECK(pRecTM(hTM) == STATUS_SUCCESS, "RecoverTM");
     CHECK(pCrRM(&hRM, 0x001F007Fu, hTM, NULL, NULL, 1u /* VOLATILE */, NULL) == STATUS_SUCCESS && hRM, "CreateRM");
     if (hTM && hRM) {
         /* Test two >1-year timeouts: 2-year relative AND INT64_MIN (forever) */

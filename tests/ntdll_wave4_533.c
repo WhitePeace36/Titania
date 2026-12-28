@@ -857,7 +857,7 @@ static void test_enclave(void)
     ULONG eerr = 99;
     CHECKX(pCE(GetCurrentProcess(), &base, 0, 0x10000, 0x1000, 0x10 /* VBS */, info, sizeof info, &eerr), ST_NOT_SUPPORTED);
     CHECKX(eerr, 0);
-    CHECKX(pCE(GetCurrentProcess(), &base, 0, 0x10000, 0x1000, 0x999 /* bad type */, info, sizeof info, &eerr), ST_INVALID_PARAMETER);
+    CHECKX(pCE(GetCurrentProcess(), &base, 0, 0x10000, 0x1000, 0x999 /* bad type */, info, sizeof info, &eerr), ST_NOT_SUPPORTED);
     CHECKX(pCE((HANDLE)(LONG_PTR)-2, &base, 0, 0x10000, 0x1000, 0x10, info, sizeof info, &eerr), ST_OBJECT_TYPE_MISMATCH);
     CHECKX(pCE(GetCurrentProcess(), NULL, 0, 0x10000, 0x1000, 0x10, info, sizeof info, &eerr), ST_AV);
     arm_guard(guard_page);
@@ -950,17 +950,15 @@ static void test_profile_aux(void)
     arm_guard(guard_page);
     CHECKX(pCP((HANDLE *)guard_page, GetCurrentProcess(), (void *)0x10000, 4096, 6, buckets, sizeof buckets, 0, 1), ST_GUARD);
 
-    /* NtQueryAuxiliaryCounterFrequency + raw syscall */
+    /* NtQueryAuxiliaryCounterFrequency + raw syscall (Win11 26100: STATUS_NOT_SUPPORTED) */
     ULONGLONG freq = 0;
-    CHECKX(pAuxF(&freq), ST_SUCCESS);
-    CHECKX(freq, 10000000ULL);
+    CHECKX(pAuxF(&freq), ST_NOT_SUPPORTED);
     CHECKX(pAuxF(NULL), ST_AV);
     arm_guard(guard_page);
     CHECKX(pAuxF((ULONGLONG *)guard_page), ST_GUARD);
     auxf_t rawAux = (auxf_t)emit_raw(4, 0x0149, 1);
     freq = 0;
-    CHECKX(rawAux(&freq), ST_SUCCESS);
-    CHECKX(freq, 10000000ULL);
+    CHECKX(rawAux(&freq), ST_NOT_SUPPORTED);
 }
 
 /* ---- 5. File / Quota / Copy (6 syscalls) ---- */

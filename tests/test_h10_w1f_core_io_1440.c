@@ -371,17 +371,19 @@ static DWORD WINAPI h10k8_sync_waiter(void *arg)
 static void test_h10k8_and_h10k14_ktm(HMODULE ntdll)
 {
     fn_NtCreateTransactionManager pCreateTM = (fn_NtCreateTransactionManager)GetProcAddress(ntdll, "NtCreateTransactionManager");
+    NTSTATUS (WINAPI *pRecoverTM)(HANDLE) = (NTSTATUS (WINAPI *)(HANDLE))(void *)GetProcAddress(ntdll, "NtRecoverTransactionManager");
     fn_NtCreateResourceManager pCreateRM = (fn_NtCreateResourceManager)GetProcAddress(ntdll, "NtCreateResourceManager");
     fn_NtSetInformationResourceManager pSetRM = (fn_NtSetInformationResourceManager)GetProcAddress(ntdll, "NtSetInformationResourceManager");
     fn_NtGetNotificationResourceManager pGetNotif = (fn_NtGetNotificationResourceManager)GetProcAddress(ntdll, "NtGetNotificationResourceManager");
     fn_NtCreateTransaction pCreateTx = (fn_NtCreateTransaction)GetProcAddress(ntdll, "NtCreateTransaction");
     fn_NtCreateEnlistment pCreateEn = (fn_NtCreateEnlistment)GetProcAddress(ntdll, "NtCreateEnlistment");
     fn_NtCommitTransaction pCommitTx = (fn_NtCommitTransaction)GetProcAddress(ntdll, "NtCommitTransaction");
-    CHECK(pCreateTM && pCreateRM && pSetRM && pGetNotif && pCreateTx && pCreateEn && pCommitTx, "KTM exports missing");
-    if (!pCreateTM || !pCreateRM || !pSetRM || !pGetNotif || !pCreateTx || !pCreateEn || !pCommitTx) return;
+    CHECK(pCreateTM && pRecoverTM && pCreateRM && pSetRM && pGetNotif && pCreateTx && pCreateEn && pCommitTx, "KTM exports missing");
+    if (!pCreateTM || !pRecoverTM || !pCreateRM || !pSetRM || !pGetNotif || !pCreateTx || !pCreateEn || !pCommitTx) return;
 
     HANDLE tm = NULL, rm = NULL;
     CHECK(pCreateTM(&tm, 0x001F003Fu, NULL, NULL, 1 /* TRANSACTION_MANAGER_VOLATILE */, 0) == ST_OK && tm, "CreateTM");
+    CHECK(pRecoverTM(tm) == ST_OK, "RecoverTM");
     GUID rm_guid = { 0x10101010, 0x2020, 0x3030, { 1, 2, 3, 4, 5, 6, 7, 8 } };
     CHECK(pCreateRM(&rm, 0x001F007Fu, tm, &rm_guid, NULL, 1 /* RESOURCE_MANAGER_VOLATILE */, NULL) == ST_OK && rm, "CreateRM");
     if (!tm || !rm) return;

@@ -316,11 +316,12 @@ static void test_wnf(void)
     CHECKX(f_create(&sname, 3, 3, FALSE, NULL, 64, guard_page), ST_GUARD);
     CHECKX(f_create(&sname, 3, 3, FALSE, NULL, 64, NULL), ST_INVALID_PARAMETER);
     CHECKX(f_create(&sname, 0 /* WellKnown */, 3, FALSE, NULL, 64, &sd), ST_INVALID_PARAMETER);
-    CHECKX(f_create(&sname, 3, 3, TRUE /* Temp+Persist */, NULL, 64, &sd), ST_INVALID_PARAMETER);
-    CHECKX(f_create(&sname, 3, 3, FALSE, NULL, 8192, &sd), ST_INVALID_PARAMETER);
+    CHECKX(f_create(&sname, 3, 3, FALSE, NULL, 64, &sd), ST_INVALID_PARAMETER); /* Temp + Process rejected on Win11 */
+    CHECKX(f_create(&sname, 3, 0, TRUE /* Temp+Persist */, NULL, 64, &sd), ST_INVALID_PARAMETER);
+    CHECKX(f_create(&sname, 3, 0, FALSE, NULL, 8192, &sd), ST_INVALID_PARAMETER);
 
     /* Create temporary state name via Nt, Zw, and raw syscall */
-    CHECKX(f_create(&sname, 3, 3, FALSE, NULL, 128, &sd), ST_SUCCESS);
+    CHECKX(f_create(&sname, 3, 0, FALSE, NULL, 128, &sd), ST_SUCCESS);
     CHECK(sname != 0);
     ULONG exists = 0;
     CHECKX(f_qni(&sname, 0, NULL, &exists, sizeof exists), ST_SUCCESS);
@@ -405,7 +406,7 @@ static void test_wnf(void)
     /* Create & delete via Zw / raw */
     ULONG64 s2 = 0, s3 = 0;
     CHECKX(z_create(&s2, 2, 3, FALSE, NULL, 64, &sd), ST_SUCCESS);
-    CHECKX(r_create(&s3, 3, 3, FALSE, NULL, 64, &sd), ST_SUCCESS);
+    CHECKX(r_create(&s3, 3, 0, FALSE, NULL, 64, &sd), ST_SUCCESS);
     CHECK(s2 != s3);
     CHECKX(f_delname(&s2), ST_SUCCESS);
     CHECKX(f_delname(&s3), ST_SUCCESS);

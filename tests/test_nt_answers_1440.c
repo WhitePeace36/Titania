@@ -557,6 +557,7 @@ static void order(void)
     ord_port = CreateIoCompletionPort(f, NULL, 5, 0);
     CHECK(f != INVALID_HANDLE_VALUE && ord_port, "%lu", GetLastError());
     CHECK(!(st = NT("NtCreateTransactionManager", HANDLE *, DWORD, Oa *, Str *, ULONG, ULONG)(&tm, 0x1F003F, &oa, NULL, 1 /* volatile */, 0)), "%08lx", st);
+    CHECK(!(st = NT("NtRecoverTransactionManager", HANDLE)(tm)), "%08lx", st);
     CHECK(!(st = NT("NtCreateResourceManager", HANDLE *, DWORD, HANDLE, GUID *, Oa *, ULONG, Str *)(&rm, 0x1F007F, tm, NULL, NULL, 1 /* volatile */, NULL)), "%08lx", st);
     to.port = ord_port; to.key = 5;
     CHECK(!(st = NT("NtSetInformationResourceManager", HANDLE, int, void *, ULONG)(rm, 1, &to, sizeof to)), "%08lx", st);

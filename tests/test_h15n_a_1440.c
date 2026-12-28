@@ -1017,11 +1017,12 @@ static void test_h15n_23_ktm(void)
     typedef NTSTATUS (WINAPI *nt_create_tm_t)(HANDLE *, ACCESS_MASK, OA_ *, USTR_ *, ULONG, ULONG);
     typedef NTSTATUS (WINAPI *nt_create_tx_t)(HANDLE *, ACCESS_MASK, OA_ *, GUID *, HANDLE, ULONG, ULONG, ULONG, LARGE_INTEGER *, USTR_ *);
     nt_create_tm_t pCreateTm = (nt_create_tm_t)(void *)GetProcAddress(nt, "NtCreateTransactionManager");
+    NTSTATUS (WINAPI *pRecoverTm)(HANDLE) = (NTSTATUS (WINAPI *)(HANDLE))(void *)GetProcAddress(nt, "NtRecoverTransactionManager");
     nt_create_tx_t pCreateTx = (nt_create_tx_t)(void *)GetProcAddress(nt, "NtCreateTransaction");
     nt_open_tx_t pOpenTx = (nt_open_tx_t)(void *)GetProcAddress(nt, "NtOpenTransaction");
     nt_set_tx_t pSetTx = (nt_set_tx_t)(void *)GetProcAddress(nt, "NtSetInformationTransaction");
-    CHECK(pCreateTm && pCreateTx && pOpenTx && pSetTx, "KTM syscalls");
-    if (!pCreateTm || !pCreateTx || !pOpenTx || !pSetTx) return;
+    CHECK(pCreateTm && pRecoverTm && pCreateTx && pOpenTx && pSetTx, "KTM syscalls");
+    if (!pCreateTm || !pRecoverTm || !pCreateTx || !pOpenTx || !pSetTx) return;
 
     HANDLE tm = NULL, tx = NULL;
     OA_ oa_tm;
@@ -1030,6 +1031,7 @@ static void test_h15n_23_ktm(void)
     NTSTATUS st = pCreateTm(&tm, 0x001F003F, &oa_tm, NULL, 1 /* TRANSACTION_MANAGER_VOLATILE */, 0);
     CHECK(st == 0 && tm != NULL, "NtCreateTransactionManager st=0x%08lx", (unsigned long)st);
     if (!tm) return;
+    CHECK(pRecoverTm(tm) == 0, "NtRecoverTransactionManager");
 
     WCHAR tx_name_buf[64];
     swprintf(tx_name_buf, 64, L"\\BaseNamedObjects\\H15N23Tx_%lu", (unsigned long)GetCurrentProcessId());

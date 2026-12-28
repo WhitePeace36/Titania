@@ -323,7 +323,7 @@ static void test_ntdll_rtl_and_wnf(HMODULE ntdll)
         sd[0] = 1; /* SECURITY_DESCRIPTOR_REVISION */
         sd[2] = 0x04; /* SE_DACL_PRESENT */
         uint64_t sname = 0;
-        NTSTATUS st = fnWnfCreate(&sname, 3 /* Temporary */, 3 /* Process */, FALSE, NULL, 4096, sd);
+        NTSTATUS st = fnWnfCreate(&sname, 3 /* Temporary */, 0 /* System */, FALSE, NULL, 4096, sd);
         CHECK(st == STATUS_SUCCESS && sname != 0, "NtCreateWnfStateName st=0x%08lX", (unsigned long)st);
         if (st == STATUS_SUCCESS) {
             BYTE *big = (BYTE *)malloc(4096);
