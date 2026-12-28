@@ -309,7 +309,7 @@ static const struct { const char *what, *ucrt, *ms; } extra[] = {   /* "ENDS x":
     { "fopen_s \"r+x\"", "NULL e22", "open" },
     { "_wfopen_s \"r+x\"", "NULL e22", "open" },
     { "fopen \"r++\"", "recorded", "open" },
-    { "_wfopen \"r++\"", "open", "open" },
+    { "_wfopen \"r++\"", "ENDS NULL e22 h1", "open" },
     { "fopen_s \"r++\"", "open", "open" },
     { "_wfopen_s \"r++\"", "open", "open" },
     { "fopen \"r,\"", "recorded", "NULL e22" },

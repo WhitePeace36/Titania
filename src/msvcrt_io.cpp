@@ -1105,7 +1105,7 @@ static CDECL int tt__locking(int fd, int mode, LONG n)
     IoLock l(fd);
     ioinfo *i = l.i;
     if (fd_closed(i)) return fail_fd(fd);
-    if (mode < 0 || mode > 4 || n < 0) return fail_pmt(EINVAL_);
+    if (n < 0) return fail_pmt(EINVAL_);   /* Win11 CRT treats any non-0/1/3 mode as non-blocking LockFile */
     int64_t pos = lseek_locked(i, 0, 1);
     if (pos < 0) return fail(EINVAL_);
     DWORD lo = (DWORD)pos, hi = (DWORD)((uint64_t)pos >> 32);
@@ -2473,7 +2473,7 @@ int parse_mode(const WCHAR *mode, int *oflags, int *sflags, bool ucrt)
 constexpr char MODES_UCRT[] = "|+r|R|ar|ax|q|z|r+b+|r+w|r+x|r++|r,|r,ccs|r,ccs=|r,ccs=UTF-8,x|r,ccs=UTF-9|r,xcs=UTF-8|rSR|rbb|rbt|rcc|rcn|rl|rtb|rtt|rw|rwbt|rx|rz|wl|wr|" UCRT_396;
 constexpr char MODES_MSVCRT[] = "|+r|R|ar|ax|q|z|r+x|r,|r,ccs|r,ccs=|r,ccs=UTF-8,x|r,ccs=UTF-9|r,xcs=UTF-8|rl|rx|rz|wl|wr|wx|" MS_396;
 /* z, rz and the empty one: sweep324 p3.* badmode, badmode2 */
-template <crt_dll D> constexpr const char *MODES_W = D == CRT_UCRT ? "z|rz|" UCRT_396 : "z|rz|" MS_396_W;
+template <crt_dll D> constexpr const char *MODES_W = D == CRT_UCRT ? "z|rz|r++|" UCRT_396 : "z|rz|" MS_396_W;
 template <crt_dll D> constexpr const char *MODES_S = D == CRT_UCRT ? "|z|" UCRT_396 : "|z|" MS_396;
 template <crt_dll D> constexpr const char *MODES_WS = D == CRT_UCRT ? "|z|" UCRT_396 : "|z|" MS_396_W;
 /* fgetc and fputs refuse the stream of such a fopen, and ucrtbase.dll's _setmode names its UTF-8 */
@@ -2958,7 +2958,7 @@ TT_EXPORTS("msvcrt", crt_io, ASKED(CRT_MSVCRT, ""),
     TT_X(_fread_nolock), TT_X(_fwrite_nolock), TT_X(fread_s), TT_X(_fread_nolock_s),
     TT_X(fgetws), TT_X(fputws), TT_X(_putws), TT_X(gets), TT_MSVCRT(gets_s), TT_X(_getws), TT_MSVCRT(_getws_s),
     TT_X(_getw), TT_X(_putw),
-    TT_X(_ftelli64), TT_X(_ftell_nolock), TT_X(_ftelli64_nolock), TT_X(_fseeki64), TT_X(_fseek_nolock),
+    TT_X(_ftell_nolock), TT_X(_fseeki64), TT_X(_fseek_nolock),
     TT_X(_fseeki64_nolock), TT_X(fgetpos), TT_X(fsetpos),
     TT_X(clearerr), TT_X(clearerr_s), TT_X(setbuf), TT_X(_get_stream_buffer_pointers),
     TT_X(fflush), TT_X(_fflush_nolock), TT_X(_flushall),
@@ -2972,4 +2972,5 @@ TT_EXPORTS("ucrtbase", ucrt_io, ASKED(CRT_UCRT, ""), ASKED(CRT_SHARED, "_o_"), O
     { "_wfdopen", (void *)ucrt__wfdopen },
     { "_wfreopen", (void *)ucrt__wfreopen }, { "freopen_s", (void *)ucrt_freopen_s }, { "_wfreopen_s", (void *)ucrt__wfreopen_s },
     { "tmpfile", (void *)ucrt_tmpfile }, { "gets_s", (void *)tt_gets_s<CRT_SHARED> }, { "_getws_s", (void *)tt__getws_s<CRT_SHARED> },
+    TT_X(_ftelli64), TT_X(_ftelli64_nolock),
     { "_umask", (void *)d__umask<CRT_UCRT> }, { "_setmaxstdio", (void *)ucrt__setmaxstdio }, { "perror", (void *)ucrt_perror }, { "_wperror", (void *)ucrt__wperror })

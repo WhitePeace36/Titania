@@ -592,8 +592,22 @@ struct MsvcDemangler {
     unsigned flags;
     int depth = 0;
     bool ok = true;
+    bool truncated = false;
     std::vector<std::string> names;
     std::vector<std::string> types;
+
+    static bool append_qq(std::string &s)
+    {
+        return (!s.empty() && s.back() == ' ') ? dem_append(s, "?? ", 3) : dem_append(s, " ?? ", 4);
+    }
+    static bool prepend_qq(std::string &s)
+    {
+        std::string t;
+        const char *pfx = (!s.empty() && s[0] == ' ') ? " ??" : " ?? ";
+        if (!dem_append(t, pfx, (!s.empty() && s[0] == ' ') ? 3u : 4u) || !dem_append(t, s)) return false;
+        s = std::move(t);
+        return true;
+    }
 
     static bool safe_push_part(std::vector<std::string> &v, std::string &&s)
     {
@@ -661,7 +675,8 @@ struct MsvcDemangler {
     {
         const char *s = p;
         while (*p && *p != '@') {
-            if (*p == '.') return fail();
+            unsigned char ch = (unsigned char)*p;
+            if (ch == '.' || ch == 0xFFu || ch < 0x20u) return fail();
             p++;
         }
         if (*p != '@' || p == s) return fail();
@@ -825,7 +840,15 @@ struct MsvcDemangler {
             }
         } else {
             base = sub.identifier();
-            if (!sub.ok || !dem_push_cache(sub.names, base)) return fail();
+            if (!sub.ok) {
+                if (!(flags & UNDF_NO_ARGUMENTS) && record_name && !allow_eof && sub.p > p && (sub.truncated || !*sub.p)) {
+                    truncated = true;
+                    while (*p) p++;
+                    return " ?? ";
+                }
+                return fail();
+            }
+            if (!dem_push_cache(sub.names, base)) return fail();
         }
         std::string args;
         while (*sub.p && *sub.p != '@') {
@@ -857,12 +880,24 @@ struct MsvcDemangler {
             } else {
                 a = sub.fmt_dt(sub.parse_datatype());
             }
-            if (!sub.ok) return fail();
+            if (!sub.ok) {
+                if (!(flags & UNDF_NO_ARGUMENTS) && record_name && !allow_eof && (sub.truncated || !*sub.p)) {
+                    truncated = true;
+                    while (*p) p++;
+                    return " ?? ";
+                }
+                return fail();
+            }
             if (!args.empty() && !dem_append_ch(args, ',')) return fail();
             if (!dem_append(args, a)) return fail();
         }
         if (*sub.p == '@') { p = sub.p + 1; }
         else if (allow_eof && *sub.p == '\0') { p = sub.p; }
+        else if (!(flags & UNDF_NO_ARGUMENTS) && record_name && !allow_eof && !*sub.p) {
+            truncated = true;
+            p = sub.p;
+            return " ?? ";
+        }
         else return fail();
         if (is_ctor_out) *is_ctor_out = is_ctor;
         if (is_dtor_out) *is_dtor_out = is_dtor;
@@ -927,6 +962,7 @@ struct MsvcDemangler {
             if (!ok) return fail();
             return "`" + n + "'";
         }
+        if (*p == '?') return fail();
         std::string id = identifier();
         if (ok && !dem_push_cache(names, id)) return fail();
         return id;
@@ -943,12 +979,20 @@ struct MsvcDemangler {
                 !safe_push_part(parts, std::move(f)))
                 return fail();
         }
-        if (*p != '@') return fail();
-        p++;
+        bool trunc_scope = false;
+        if (*p == '@') {
+            p++;
+        } else if (!(flags & UNDF_NO_ARGUMENTS) && !*p && !parts.empty()) {
+            truncated = true;
+            trunc_scope = true;
+        } else {
+            return fail();
+        }
         if (first_part && !parts.empty() && !dem_copy(*first_part, parts[0])) return fail();
         std::string r;
+        if (trunc_scope && !dem_append(r, " ?? ::", 6)) return fail();
         for (size_t i = parts.size(); i-- > 0; ) {
-            if (!r.empty() && !dem_append(r, "::", 2)) return fail();
+            if (!r.empty() && !(trunc_scope && i == parts.size() - 1u) && !dem_append(r, "::", 2)) return fail();
             if (!dem_append(r, parts[i])) return fail();
         }
         return r;
@@ -999,6 +1043,10 @@ struct MsvcDemangler {
             p++;
             if (!args.empty() && !dem_append_ch(args, ',')) return fail();
             if (!dem_append(args, "...", 3)) return fail();
+        } else if (!(flags & UNDF_NO_ARGUMENTS) && !*p) {
+            truncated = true;
+            if (!args.empty() && !dem_append_ch(args, ',')) return fail();
+            if (!append_qq(args)) return fail();
         }
         else return fail();
         return args;
@@ -1105,7 +1153,7 @@ struct MsvcDemangler {
             char cv = *p++;
             pc = (((cv - 'A') & 1) != 0);
             pv = (((cv - 'A') & 2) != 0);
-        } else if (*p && !(*p >= 'A' && *p <= 'Z') && !(*p >= '0' && *p <= '9')) {
+        } else if (*p && (unsigned char)*p != 0xFFu && !(*p >= 'A' && *p <= 'Z') && !(*p >= '0' && *p <= '9')) {
             /* Win11 MSVC undname getDataIndirectType quirk (msvcrt:cpp:1111): out-of-range byte
              * (e.g. 'l' in "BlaBla") with based bits (0x0C) consumes 1 based-type char, then
              * parses a truncated scope into " ?? ::<scope>" when hitting NUL before '@'. */
@@ -1135,8 +1183,10 @@ struct MsvcDemangler {
                     return { std::move(r), "" };
                 }
             }
+            if (dit >= 0x80u) truncated = true;
             return fail_t();
         } else {
+            if (!*p && (q.ptr64 || q.unaligned || q.restrict_)) p--;   /* PE<EOF> is invalid, not truncated */
             return fail_t();
         }
         if (*p == 'Y') {
@@ -1312,7 +1362,8 @@ struct MsvcDemangler {
             std::string sc = parse_scope();
             if (!ok) return fail_t();
             std::string l;
-            if (!dem_append(l, tag) || !dem_append(l, sc)) return fail_t();
+            size_t skip = (tag[0] && !sc.empty() && sc[0] == ' ') ? 1u : 0u;
+            if (!dem_append(l, tag) || !dem_append(l, sc.data() + skip, sc.size() - skip)) return fail_t();
             return { std::move(l), "" };
         }
         case 'W': {
@@ -1322,7 +1373,8 @@ struct MsvcDemangler {
             if (!ok) return fail_t();
             const char *tag = (flags & (UNDF_NAME_ONLY | 0x8000u)) ? "" : "enum ";
             std::string l;
-            if (!dem_append(l, tag) || !dem_append(l, sc)) return fail_t();
+            size_t skip = (tag[0] && !sc.empty() && sc[0] == ' ') ? 1u : 0u;
+            if (!dem_append(l, tag) || !dem_append(l, sc.data() + skip, sc.size() - skip)) return fail_t();
             return { std::move(l), "" };
         }
         case 'P': case 'Q': case 'R': case 'S': case 'A': case 'B':
@@ -1403,6 +1455,7 @@ struct MsvcDemangler {
             if (!ok) return fail();
         }
 
+        if ((is_ctor || is_dtor) && !*p) return {};
         std::string cls_short;
         std::string scope = parse_scope(&cls_short);
         if (!ok) return fail();
@@ -1428,7 +1481,10 @@ struct MsvcDemangler {
         if (flags & UNDF_NAME_ONLY) return full_name;
 
         /* Storage / access class */
-        if (!*p) return fail();
+        if (!*p) {
+            if (!prepend_qq(full_name)) return fail();
+            return full_name;
+        }
         char sc = *p++;
         /* Data members / globals: '0'..'4', '6', '7' */
         if (sc >= '0' && sc <= '4') {
@@ -1593,7 +1649,9 @@ struct MsvcDemangler {
             return fail();
         }
         if (bad_cc) return fail();
+        bool trunc_throw = false;
         if (*p == 'Z') p++;
+        else if (!*p && truncated) trunc_throw = true;
 
         if (is_conv) {
             std::string op_conv, rf = fmt_dt(ret);
@@ -1624,12 +1682,14 @@ struct MsvcDemangler {
                     !dem_append(out, args) || !dem_append_ch(out, ')'))
                     return fail();
                 if (has_this && !dem_append(out, fmt_this_quals(tq))) return fail();
+                if (trunc_throw && !dem_append(out, " throw( ?? )", 12)) return fail();
             } else {
                 std::string inner = std::move(cc);
                 if (!dem_add_space(inner, full_name) || !dem_append_ch(inner, '(') ||
                     !dem_append(inner, args) || !dem_append_ch(inner, ')'))
                     return fail();
                 if (has_this && !dem_append(inner, fmt_this_quals(tq))) return fail();
+                if (trunc_throw && !dem_append(inner, " throw( ?? )", 12)) return fail();
                 if (!ret.left.empty() && ret.left.back() == '*') {
                     if (!dem_append(out, ret.left) || !dem_append(out, inner) || !dem_append(out, ret.right))
                         return fail();
@@ -1644,6 +1704,7 @@ struct MsvcDemangler {
                 !dem_append(out, args) || !dem_append_ch(out, ')'))
                 return fail();
             if (has_this && !dem_append(out, fmt_this_quals(tq))) return fail();
+            if (trunc_throw && !dem_append(out, " throw( ?? )", 12)) return fail();
         }
         return out;
     }
@@ -1652,7 +1713,8 @@ struct MsvcDemangler {
 static bool undecorate_symbol(const char *mangled, unsigned flags, std::string &out)
 {
     out.clear();
-    if (!mangled || !*mangled) return true;
+    if (!mangled) return true;
+    if (!*mangled) return dem_append(out, " ?? ", 4);
     auto fallback = [&]() -> bool {
         out.clear();
         return dem_append(out, mangled, strlen(mangled));

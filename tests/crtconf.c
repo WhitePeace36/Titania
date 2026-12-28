@@ -564,7 +564,7 @@ static void test_fenv(void)
     int (__cdecl *p_fegetenv)(void *) = (void *)GetProcAddress(u, "fegetenv");
     int (__cdecl *p_fesetenv)(const void *) = (void *)GetProcAddress(u, "fesetenv");
     void (__cdecl *p_fpreset)(void) = (void (__cdecl *)(void))crt("_fpreset");
-    CHECK(p_fegetround && p_fesetround && p_fetestexcept && p_feclearexcept && p_feraiseexcept && p_fegetenv && p_fesetenv);
+    CHECK(p_fegetround && p_fesetround && p_fetestexcept && p_feclearexcept && !p_feraiseexcept && p_fegetenv && p_fesetenv);
     enum { UFE_UPWARD = 0x200, UFE_DOWNWARD = 0x100, UFE_TOWARDZERO = 0x300, UFE_DIVBYZERO = 0x8, UFE_INVALID = 0x10 };
     unsigned cw = _controlfp(0, 0), cur;
     CHECK((cw & _MCW_EM) == (_MCW_EM & ~_EM_DENORMAL) || (cw & _MCW_EM) == _MCW_EM);
@@ -587,7 +587,8 @@ static void test_fenv(void)
     CHECK(p_fetestexcept(UFE_DIVBYZERO) == UFE_DIVBYZERO);
     CHECK(_clearfp() & _SW_ZERODIVIDE);
     CHECK(_statusfp() == 0 && !p_fetestexcept(0x1f));
-    CHECK(p_feraiseexcept(UFE_INVALID) == 0 && p_fetestexcept(UFE_INVALID));
+    r = vzero / vzero;
+    CHECK(p_fetestexcept(UFE_INVALID));
     CHECK(p_feclearexcept(UFE_INVALID) == 0 && !p_fetestexcept(UFE_INVALID));
     /* fegetenv / fegetexceptflag must write exactly 8 / 4 bytes on x64 too (sibling LP64 unsigned long bug) */
     struct { fenv_t env; DWORD canary; } ev = { { 0, 0 }, 0xDEADBEEFu };

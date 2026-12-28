@@ -657,7 +657,10 @@ template <crt_dll D> static CDECL int tt__mbsnbcpy_s(unsigned char *d, size_t si
         pos++;
     }
     bool cut = trunc && s[pos];
-    if (was_lead) pos--;   /* a lead byte without its trail */
+    if (was_lead) {
+        pos--;   /* a lead byte without its trail */
+        if (D != CRT_MSVCRT && !cut) { d[pos] = 0; errno = EILSEQ_; return EILSEQ_; }
+    }
     else if (pos == size) { *d = 0; fail_null<D>(ERANGE_); return ERANGE_; }   /* no room for the terminator */
     d[pos] = 0;
     return cut ? 80 /* STRUNCATE */ : 0;
@@ -716,19 +719,26 @@ static CDECL int tt__mbsnbcat_s_l(unsigned char *d, size_t sz, const unsigned ch
 
 /* ---- in place */
 namespace {
-void map_case(unsigned char *s, bool upper)
+int map_case(unsigned char *s, bool upper)
 {
+    unsigned char *orig = s;
     while (*s) {
-        size_t l;
-        unsigned c = next(s, &l), m = upper ? to_upper(c) : to_lower(c);
-        if (l == 2 && m > 0xff) { s[0] = (unsigned char)(m >> 8); s[1] = (unsigned char)m; }
-        else if (l == 1) s[0] = (unsigned char)m;
-        s += l;
+        if (mb_dbcs && lead(s[0])) {
+            if (!s[1] || !dbcs_valid(s)) { *orig = 0; errno = EILSEQ_; return EILSEQ_; }
+            unsigned c = (unsigned)s[0] << 8 | s[1];
+            unsigned m = upper ? to_upper(c) : to_lower(c);
+            if (m > 0xff) { s[0] = (unsigned char)(m >> 8); s[1] = (unsigned char)m; }
+            s += 2;
+        } else {
+            s[0] = (unsigned char)(upper ? to_upper(s[0]) : to_lower(s[0]));
+            s++;
+        }
     }
+    return 0;
 }
 }
-static CDECL unsigned char *tt__mbslwr(unsigned char *s) { if (!s) return (unsigned char *)fail_null(EINVAL_); map_case(s, false); return s; }
-static CDECL unsigned char *tt__mbsupr(unsigned char *s) { if (!s) return (unsigned char *)fail_null(EINVAL_); map_case(s, true); return s; }
+static CDECL unsigned char *tt__mbslwr(unsigned char *s) { if (!s) return (unsigned char *)fail_null(EINVAL_); return map_case(s, false) ? nullptr : s; }
+static CDECL unsigned char *tt__mbsupr(unsigned char *s) { if (!s) return (unsigned char *)fail_null(EINVAL_); return map_case(s, true) ? nullptr : s; }
 static CDECL unsigned char *tt__mbslwr_l(unsigned char *s, void *) { return tt__mbslwr(s); }
 static CDECL unsigned char *tt__mbsupr_l(unsigned char *s, void *) { return tt__mbsupr(s); }
 template <crt_dll D> static CDECL int tt__mbslwr_s(unsigned char *s, size_t n)
@@ -736,16 +746,14 @@ template <crt_dll D> static CDECL int tt__mbslwr_s(unsigned char *s, size_t n)
     if (!s && !n) return 0;
     if (!s || !n) { fail_null<D>(EINVAL_); return EINVAL_; }
     if (strnlen((const char *)s, n) == n) { *s = 0; fail_null<D>(EINVAL_); return EINVAL_; }
-    tt__mbslwr(s);
-    return 0;
+    return map_case(s, false);
 }
 template <crt_dll D> static CDECL int tt__mbsupr_s(unsigned char *s, size_t n)
 {
     if (!s && !n) return 0;
     if (!s || !n) { fail_null<D>(EINVAL_); return EINVAL_; }
     if (strnlen((const char *)s, n) == n) { *s = 0; fail_null<D>(EINVAL_); return EINVAL_; }
-    tt__mbsupr(s);
-    return 0;
+    return map_case(s, true);
 }
 static CDECL int tt__mbslwr_s_l(unsigned char *s, size_t n, void *) { return tt__mbslwr_s<CRT_SHARED>(s, n); }
 static CDECL int tt__mbsupr_s_l(unsigned char *s, size_t n, void *) { return tt__mbsupr_s<CRT_SHARED>(s, n); }

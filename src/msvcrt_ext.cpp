@@ -26,7 +26,12 @@ constexpr size_t EFCVT_TLS_CAP = 1024;
    pads them with zeros */
 int cvt_special(char *buf, size_t bufsz, double number, int n, int *decpt)
 {
-    const char *name = !tt_fp_nan(number) ? "1#INF" : signbit(number) ? "1#IND" : "1#QNAN";   /* the negative quiet NaN is the indefinite one */
+    uint64_t bits = 0;
+    memcpy(&bits, &number, sizeof bits);
+    /* Only exact IEEE-754 real indefinite (0xFFF8000000000000) is "1#IND"; other negative qNaNs are "1#QNAN". */
+    const char *name = !tt_fp_nan(number) ? "1#INF"
+        : bits == 0xFFF8000000000000ull ? "1#IND"
+        : (bits & 0x0008000000000000ull) ? "1#QNAN" : "1#SNAN";
     size_t len = strlen(name), want = n > 0 ? (size_t)n : 0;
     if (want >= bufsz) { buf[0] = 0; tt_crt_invalid_parameter(); errno = ERANGE; return ERANGE; }
     *decpt = 1;

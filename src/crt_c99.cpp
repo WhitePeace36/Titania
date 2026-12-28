@@ -587,9 +587,11 @@ static CDECL size_t tt_mbrtoc32(uint32_t *pc32, const char *s, size_t n, void *p
     if (need == 0) {
         unsigned char b0 = p[0];
         if (b0 < 0x80u) { if (pc32) *pc32 = b0; return b0 ? 1u : 0u; }
-        if (b0 >= 0xC2u && b0 <= 0xDFu) { cp = b0 & 0x1Fu; need = 1; seq_len = 2; }
+        /* Win11 UCRT returns (size_t)-2 on 1-byte overlong/out-of-range UTF-8 leads (0xC0/0xC1, 0xF5..0xF7)
+         * until continuation bytes arrive; min_cp/max_cp below rejects the completed sequence with EILSEQ. */
+        if ((b0 & 0xE0u) == 0xC0u) { cp = b0 & 0x1Fu; need = 1; seq_len = 2; }
         else if ((b0 & 0xF0u) == 0xE0u) { cp = b0 & 0x0Fu; need = 2; seq_len = 3; }
-        else if (b0 >= 0xF0u && b0 <= 0xF4u) { cp = b0 & 0x07u; need = 3; seq_len = 4; }
+        else if ((b0 & 0xF8u) == 0xF0u) { cp = b0 & 0x07u; need = 3; seq_len = 4; }
         else { *crt_errno() = CRT_EILSEQ_; return (size_t)-1; }
         consumed = 1;
     }

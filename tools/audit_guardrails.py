@@ -796,7 +796,6 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt__statusfp",
         "tt_feclearexcept",
         "tt_fegetround",
-        "tt_feraiseexcept",
         "tt_fesetround",
         "tt_fetestexcept",
         "ucrt_fegetenv",
@@ -1176,7 +1175,7 @@ NO_REALIGN_ENFORCED: Dict[str, Tuple[str, ...]] = {
     ),
     "msvcrt_fenv.o": (
         "tt__clearfp", "tt__fpreset", "tt__statusfp", "tt_feclearexcept", "tt_fegetround",
-        "tt_feraiseexcept", "tt_fesetround", "tt_fetestexcept", "ucrt_fegetenv",
+        "tt_fesetround", "tt_fetestexcept", "ucrt_fegetenv",
         "ucrt_fegetexceptflag", "ucrt_feholdexcept", "ucrt_fesetenv", "ucrt_fesetexceptflag",
     ),
     "msvcrt_str.o": (

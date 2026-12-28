@@ -594,14 +594,20 @@ static void test_h13e_20_mbrtoc(HMODULE hUcrt)
     r = p_mbrtoc16(&c16, "A", 1, &st);
     CHECK(r == 1 && c16 == 'A', "H13E-20 mbrtoc16 after NULL reset decodes 'A'");
 
-    /* mbrtoc32 immediately rejects invalid lead bytes 0xC0, 0xC1, 0xF5, 0xF7 on n=1 */
+    /* Win11 26100 UCRT (p8r3 mut_mbr_utf): 1-byte overlong/out-of-range UTF-8 leads
+     * (0xC0, 0xC1, 0xF5, 0xF7) return (size_t)-2 on n=1, then (size_t)-1 + EILSEQ
+     * once continuation bytes complete the invalid sequence. */
     const unsigned char bad_leads[] = { 0xC0, 0xC1, 0xF5, 0xF7 };
     for (size_t i = 0; i < sizeof(bad_leads); i++) {
         uint64_t st32 = 0;
         uint32_t c32 = 0;
         *u_errno() = 0;
         r = p_mbrtoc32(&c32, (const char *)&bad_leads[i], 1, &st32);
-        CHECK(r == (size_t)-1 && *u_errno() == EILSEQ, "H13E-20 mbrtoc32 rejects bad lead immediately");
+        CHECK(r == (size_t)-2 && *u_errno() == 0, "H13E-20 mbrtoc32 returns -2 for 1-byte bad lead");
+        const char cont[3] = { '\x80', '\x80', '\x80' };
+        size_t need = (bad_leads[i] < 0xE0) ? 1 : 3;
+        r = p_mbrtoc32(&c32, cont, need, &st32);
+        CHECK(r == (size_t)-1 && *u_errno() == EILSEQ, "H13E-20 mbrtoc32 rejects completed bad lead with EILSEQ");
     }
 }
 
