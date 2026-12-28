@@ -18923,3 +18923,9 @@ src/winmm_timer.cpp                   ^test_fuzz_r8_1440\b
 src/dxva2.cpp                         ^test_fuzz_r8_1440\b
 src/prntvpt.cpp                       ^test_fuzz_r8_1440\b
 tests/test_fuzz_r8_1440.c             ^test_fuzz_r8_1440\b
+# test_fuzz_f20_f22_1440: Pass-1 Waves F20+F22 Win11 26100 parity (i386 WoW64 ALPC + WebAuthN)
+src/ntdll_trace_ext.cpp              ^test_fuzz_f20_f22_1440\b
+src/ntdll_alpc_ext.cpp               ^test_fuzz_f20_f22_1440\b
+src/ntdll_syscalls_ext.cpp           ^test_fuzz_f20_f22_1440\b
+src/webauthn.cpp                     ^test_fuzz_f20_f22_1440\b
+tests/test_fuzz_f20_f22_1440.c       ^test_fuzz_f20_f22_1440\b

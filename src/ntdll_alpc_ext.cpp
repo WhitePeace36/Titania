@@ -746,7 +746,11 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
         return ST_OK;
     }
     case ALPC_PORT_MESSAGE_ZONE_INFO: {
+#if TT_64
         if (len != sizeof(ALPC_PORT_MESSAGE_ZONE_INFO_)) return ST_INVALID_PARAMETER;
+#else
+        if (len != sizeof(ALPC_PORT_MESSAGE_ZONE_INFO_)) return ST_INFO_LENGTH_MISMATCH;
+#endif
         ALPC_PORT_MESSAGE_ZONE_INFO_ zi{};
         memcpy(&zi, info, sizeof zi);
         if (!zi.Buffer || !zi.Size) return ST_INVALID_PARAMETER;

@@ -689,6 +689,8 @@ static void test_webauthn(void)
     WA_CLIENT_DATA_ ccd = { 1, (DWORD)strlen(cjson), (BYTE *)cjson, L"SHA-256" };
     WA_CLIENT_DATA_ acd = { 1, (DWORD)strlen(ajson), (BYTE *)ajson, L"SHA-256" };
 
+    HWND hwnd = GetDesktopWindow();
+
     /* Unsupported algorithm fails with NTE_NOT_SUPPORTED */
     {
         WA_RP_INFO_ rp = { 1, L"p2w8-unsup.test", L"Unsup", NULL };
@@ -697,7 +699,7 @@ static void test_webauthn(void)
         WA_COSE_PARAM_ cp = { 1, L"public-key", -999 };
         WA_COSE_PARAMS_ cps = { 1, &cp };
         WA_ATTEST_ *att = NULL;
-        CHECK(pMake(NULL, &rp, &us, &cps, &ccd, NULL, &att) == (HRESULT)0x80090029u && att == NULL,
+        CHECK(pMake(hwnd, &rp, &us, &cps, &ccd, NULL, &att) == (HRESULT)0x80090029u && att == NULL,
               "MakeCredential unsupported alg -> NTE_NOT_SUPPORTED");
     }
 
@@ -717,7 +719,7 @@ static void test_webauthn(void)
         WA_COSE_PARAM_ cp[2] = { { 1, L"public-key", -999 }, { 1, L"public-key", algs[i].alg } };
         WA_COSE_PARAMS_ cps = { 2, cp };
         WA_ATTEST_ *att = NULL;
-        HRESULT hr = pMake(NULL, &rp, &us, &cps, &ccd, NULL, &att);
+        HRESULT hr = pMake(hwnd, &rp, &us, &cps, &ccd, NULL, &att);
         CHECK(hr == S_OK && att != NULL && att->cbCredentialId == 32 && att->cbAuthenticatorData > 55,
               "MakeCredential(%s) hr=0x%08lx", algs[i].name, (unsigned long)hr);
         if (att) {
@@ -730,7 +732,7 @@ static void test_webauthn(void)
             aopts.CredentialList.cCredentials = 1;
             aopts.CredentialList.pCredentials = &allow;
             WA_ASSERT_ *as = NULL;
-            hr = pAsrt(NULL, algs[i].rpid, &acd, &aopts, &as);
+            hr = pAsrt(hwnd, algs[i].rpid, &acd, &aopts, &as);
             CHECK(hr == S_OK && as != NULL && as->cbSignature >= algs[i].min_sig && as->cbSignature <= algs[i].max_sig,
                   "GetAssertion(%s) hr=0x%08lx sig_len=%lu (want %lu..%lu)",
                   algs[i].name, (unsigned long)hr, as ? (unsigned long)as->cbSignature : 0ul,

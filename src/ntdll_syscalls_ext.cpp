@@ -110,6 +110,7 @@ constexpr NTSTATUS ST_NO_MEMORY                = (NTSTATUS)0xC0000017;
 constexpr NTSTATUS ST_ACCESS_DENIED            = (NTSTATUS)0xC0000022;
 constexpr NTSTATUS ST_BUFFER_TOO_SMALL         = (NTSTATUS)0xC0000023;
 constexpr NTSTATUS ST_OBJECT_TYPE_MISMATCH     = (NTSTATUS)0xC0000024;
+constexpr NTSTATUS ST_PORT_MESSAGE_TOO_LONG    = (NTSTATUS)0xC000002F;
 constexpr NTSTATUS ST_PORT_CONNECTION_REFUSED  = (NTSTATUS)0xC0000041;
 constexpr NTSTATUS ST_PORT_DISCONNECTED        = (NTSTATUS)0xC0000037;
 constexpr NTSTATUS ST_REPLY_MESSAGE_MISMATCH   = (NTSTATUS)0xC000021F;
@@ -521,6 +522,35 @@ NTSTATUS copy_port_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg &out
     return ST_OK;
 }
 
+NTSTATUS copy_alpc_send_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg &out)
+{
+    NTSTATUS st = 0;
+    PORT_MESSAGE_ hdr{};
+    memcpy(&hdr, src, sizeof hdr);
+    USHORT dlen = hdr.u1.s1.DataLength;
+#if TT_64
+    USHORT tlen = hdr.u1.s1.TotalLength;
+    if ((SIZE_T)tlen != sizeof(PORT_MESSAGE_) + dlen) return ST_INVALID_PARAMETER;
+    if (tlen > max_len) return ST_PORT_MESSAGE_TOO_LONG;
+    out.hdr = hdr;
+#else
+    /* WoW64 wow64.dll!whNtAlpcSendWaitReceivePort thunks 24-byte PORT_MESSAGE32
+     * into 40-byte PORT_MESSAGE64 using DataLength alone (recomputing TotalLength64 =
+     * 40 + DataLength and ignoring 32-bit TotalLength). */
+    const SIZE_T max_allowed = std::min<SIZE_T>(max_len, 0xFFEFu);
+    if (sizeof(PORT_MESSAGE_) + (SIZE_T)dlen > max_allowed) return ST_PORT_MESSAGE_TOO_LONG;
+    out.hdr = hdr;
+    out.hdr.u1.s1.TotalLength = (USHORT)(sizeof(PORT_MESSAGE_) + dlen);
+#endif
+    out.is_msg64 = false;
+    if (dlen) {
+        if (!probe_rd((const BYTE *)src + sizeof(PORT_MESSAGE_), dlen, &st)) return st;
+        out.payload.resize(dlen);
+        memcpy(out.payload.data(), (const BYTE *)src + sizeof(PORT_MESSAGE_), dlen);
+    }
+    return ST_OK;
+}
+
 NTSTATUS copy_port_msg_out(const PortMsg &msg, PORT_MESSAGE_ *dst, SIZE_T *buf_sz_inout)
 {
     NTSTATUS st = 0;
@@ -587,9 +617,10 @@ NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, SIZE_T 
     ch->is_waitable = is_waitable;
     ch->port_flags = port_flags;
     constexpr SIZE_T MAX_PORT_TOTAL = 0xFFFFu;
+    const SIZE_T max_alpc_total = (!TT_64 && is_alpc) ? 0xFFEFu : MAX_PORT_TOTAL;
     constexpr SIZE_T MAX_CONN_DATA = MAX_PORT_TOTAL - sizeof(PORT_MESSAGE_);
     ch->max_conn_info = max_conn ? std::min<SIZE_T>(max_conn, MAX_CONN_DATA) : 256;
-    ch->max_msg_len = max_msg ? std::min<SIZE_T>(max_msg, MAX_PORT_TOTAL) : MAX_PORT_TOTAL;
+    ch->max_msg_len = max_msg ? std::min<SIZE_T>(max_msg, max_alpc_total) : max_alpc_total;
     ch->name = name;
 
     if (has_name) {
@@ -1344,14 +1375,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
     std::shared_ptr<PortChannel> req_target;
     if (send_msg) {
         PortMsg m;
-        if ((st = copy_port_msg_in(send_msg, ch->max_msg_len, m))) return st;
-        const SIZE_T hdr_sz =
-#if !TT_64
-            m.is_msg64 ? sizeof(tt_alpc::PORT_MESSAGE64_) :
-#endif
-            sizeof(PORT_MESSAGE_);
-        if ((SIZE_T)m.hdr.u1.s1.TotalLength != hdr_sz + m.hdr.u1.s1.DataLength)
-            return ST_INVALID_PARAMETER;
+        if ((st = tt_alpc::copy_alpc_send_msg_in(send_msg, ch->max_msg_len, m))) return st;
         if (m.hdr.u2.s2.DataInfoOffset != 0)
             return ST_INVALID_PARAMETER;
         bool is_reply = (m.hdr.MessageId != 0 && !sync_req);

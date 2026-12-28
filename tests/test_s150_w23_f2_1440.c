@@ -730,7 +730,7 @@ static void test_webauthn(void)
         CHECK(pMk(NULL, &rp, &u, &cps_es, &bad_cd, NULL, &att) == (HRESULT)0x80090027u, "MakeCred empty cd -> NTE_INVALID_PARAMETER");
         DWORD bad_ver = 99;
         CHECK(pMk(NULL, &rp, &u, &cps_es, &cd, &bad_ver, &att) == (HRESULT)0x80090027u, "MakeCred bad opts ver -> NTE_INVALID_PARAMETER");
-        CHECK(pMk(NULL, &rp, &u, &cps_un, &cd, NULL, &att) == (HRESULT)0x80090029u, "MakeCred unsupported alg -> NTE_NOT_SUPPORTED");
+        CHECK(pMk(GetDesktopWindow(), &rp, &u, &cps_un, &cd, NULL, &att) == (HRESULT)0x80090029u, "MakeCred unsupported alg -> NTE_NOT_SUPPORTED");
         CHECK(pGa(NULL, NULL, &cd, NULL, &att) == (HRESULT)0x80090027u, "GetAssertion NULL rpId -> NTE_INVALID_PARAMETER");
         CHECK(pGa(NULL, L"example.com", &bad_cd, NULL, &att) == (HRESULT)0x80090027u, "GetAssertion empty cd -> NTE_INVALID_PARAMETER");
     }

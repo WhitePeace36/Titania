@@ -1285,7 +1285,14 @@ bool tt_alpc_cl_enqueue(void *chan, const void *hdr, size_t hdr_sz, const BYTE *
     return true;
 }
 
-static WINAPI SIZE_T tt_AlpcMaxAllowedMessageLength(void) { return 0xFFFFu; }
+static WINAPI SIZE_T tt_AlpcMaxAllowedMessageLength(void)
+{
+#if TT_64
+    return 0xFFFFu;
+#else
+    return 0xFFEFu; /* WoW64: 0xFFFF - (sizeof(PORT_MESSAGE64) - sizeof(PORT_MESSAGE32)) */
+#endif
+}
 
 static WINAPI NTSTATUS tt_AlpcRegisterCompletionList(HANDLE port, void *buf, ULONG size,
                                                      ULONG concurrency, ULONG attr_flags)

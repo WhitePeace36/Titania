@@ -280,8 +280,12 @@ static void test_bug65_alpc_cl_and_tp(void)
     if (!pMax || !pRegCL || !pUnregCL || !pOutCL || !pGetMsg || !pGetAttrs || !pFreeMsg || !pGetLast || !pSWR || !pTpOut)
         return;
 
-    /* 1. AlpcMaxAllowedMessageLength() == 65535 (0xFFFF) */
+    /* 1. AlpcMaxAllowedMessageLength(): 65535 (0xFFFF) on x64, 65519 (0xFFEF) on i386 WoW64 */
+#ifdef _WIN64
     CHECK(pMax() == 65535u, "AlpcMaxAllowedMessageLength == %lu (want 65535)", (unsigned long)pMax());
+#else
+    CHECK(pMax() == 65519u, "AlpcMaxAllowedMessageLength == %lu (want 65519)", (unsigned long)pMax());
+#endif
 
     /* 2. AlpcRegisterCompletionList param validation BEFORE handle validation */
     CHECK(pRegCL(NULL, NULL, 0, 0, 0) == ST_INVALID_PARAMETER,
@@ -434,30 +438,53 @@ static void test_bug66_alpc_validation(void)
     CHECK(f15_make_alpc_pair(nt, 66, &hl, &hs, &hc), "create ALPC pair for #66");
     if (!hl) return;
 
-    /* 1. ALPC_PORT_MESSAGE_ZONE_INFO (5) short length -> STATUS_INVALID_PARAMETER (0xC000000D) */
+    /* 1. ALPC_PORT_MESSAGE_ZONE_INFO (5) short length: 0xC000000D (x64) vs 0xC0000004 (i386 WoW64) */
     BYTE zbuf[1024];
     memset(zbuf, 0, sizeof(zbuf));
     F15_ALPC_ZONE zi = { zbuf, sizeof(zbuf) };
     CHECK(pSetInfo(hl, 5, &zi, sizeof(zi)) == ST_OK, "NtAlpcSetInformation(5, exact) == 0");
+#ifdef _WIN64
     CHECK(pSetInfo(hl, 5, &zi, 2) == ST_INVALID_PARAMETER,
           "NtAlpcSetInformation(5, short=2) == 0xC000000D");
+#else
+    CHECK(pSetInfo(hl, 5, &zi, 2) == (NTSTATUS_)0xC0000004L,
+          "NtAlpcSetInformation(5, short=2) == 0xC0000004");
+#endif
 
     /* 2. NtAlpcSendWaitReceivePort PORT_MESSAGE header validation */
     LARGE_INTEGER zto; zto.QuadPart = 0;
     struct { F15_PORT_MSG hdr; BYTE body[88]; } m;
 
-    /* TotalLength != sizeof(PORT_MESSAGE) + DataLength -> 0xC000000D */
+    /* TotalLength != sizeof(PORT_MESSAGE) + DataLength: 0xC000000D on x64; WoW64 recomputes TotalLength64 = 40 + DataLength */
     memset(&m, 0, sizeof(m));
     m.hdr.u1.s1.DataLength = 8;
     m.hdr.u1.s1.TotalLength = 128;
+#ifdef _WIN64
     CHECK(pSWR(hc, 0, &m.hdr, NULL, NULL, NULL, NULL, &zto) == ST_INVALID_PARAMETER,
           "mut_alpc_msg oversized TotalLength -> 0xC000000D");
+#else
+    CHECK(pSWR(hc, 0, &m.hdr, NULL, NULL, NULL, NULL, &zto) == ST_OK,
+          "mut_alpc_msg i386 WoW64 ignores 32-bit TotalLength=128 -> 0");
+    {
+        SIZE_T dsz0 = sizeof(m);
+        CHECK(pSWR(hl, 0, NULL, NULL, &m.hdr, &dsz0, NULL, &zto) == ST_OK, "drain WoW64 datagram #1");
+    }
+#endif
 
     memset(&m, 0, sizeof(m));
     m.hdr.u1.s1.DataLength = 0;
     m.hdr.u1.s1.TotalLength = (USHORT)(sizeof(F15_PORT_MSG) + 8);
+#ifdef _WIN64
     CHECK(pSWR(hc, 0, &m.hdr, NULL, NULL, NULL, NULL, &zto) == ST_INVALID_PARAMETER,
           "mut_alpc_msg DataLength=0 TotalLength=hdr+8 -> 0xC000000D");
+#else
+    CHECK(pSWR(hc, 0, &m.hdr, NULL, NULL, NULL, NULL, &zto) == ST_OK,
+          "mut_alpc_msg i386 WoW64 ignores 32-bit TotalLength with DataLength=0 -> 0");
+    {
+        SIZE_T dsz0 = sizeof(m);
+        CHECK(pSWR(hl, 0, NULL, NULL, &m.hdr, &dsz0, NULL, &zto) == ST_OK, "drain WoW64 datagram #2");
+    }
+#endif
 
     /* DataInfoOffset != 0 -> 0xC000000D (precedes ClientId check!) */
     memset(&m, 0, sizeof(m));

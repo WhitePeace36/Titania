@@ -70,6 +70,22 @@ constexpr HRESULT HR_NTE_NO_MORE_ITEMS_ = (HRESULT)0x8009002Au;
 constexpr HRESULT HR_NTE_DEVICE_NOT_FOUND_ = (HRESULT)0x80090035u;
 constexpr HRESULT HR_NTE_USER_CANCELLED_ = (HRESULT)0x80090036u;
 
+/* Win11 W3C DOMException HRESULTs (FACILITY_HTML = 0x70) returned by WebAuthNGetW3CExceptionDOMError */
+constexpr HRESULT HR_DOM_UNKNOWN_ERR_ = (HRESULT)0x80700000u;
+constexpr HRESULT HR_DOM_NOT_SUPPORTED_ERR_ = (HRESULT)0x80700009u;
+constexpr HRESULT HR_DOM_INVALID_STATE_ERR_ = (HRESULT)0x8070000Bu;
+constexpr HRESULT HR_DOM_SECURITY_ERR_ = (HRESULT)0x80700012u;
+constexpr HRESULT HR_DOM_CONSTRAINT_ERR_ = (HRESULT)0x8070001Au;
+constexpr HRESULT HR_DOM_NOT_ALLOWED_ERR_ = (HRESULT)0x80700023u;
+
+bool is_valid_hwnd(HWND h)
+{
+    if (!h) return false;
+    static void *s_is_win = nullptr;
+    auto fn = (BOOL (WINAPI *)(HWND))tt_cached_builtin(&s_is_win, "user32", "IsWindow");
+    return fn && fn(h) != FALSE;
+}
+
 constexpr DWORD WA_MAX_USER_ID_LEN = 64;
 constexpr DWORD WA_MAX_CRED_ID_LEN = 1024;
 constexpr DWORD WA_MAX_CLIENT_DATA_LEN = 1024u * 1024u;
@@ -965,6 +981,9 @@ static WINAPI const WCHAR *tt_WebAuthNGetErrorName(HRESULT hr)
         return (const WCHAR *)kInvalidState;
     case HR_NTE_NOT_SUPPORTED_:
     case HR_NOT_SUPPORTED_W32_:
+    case HR_NTE_TOKEN_FULL_:
+        return (const WCHAR *)kConstraint;
+    case HR_NTE_INVALID_PARAMETER_:
         return (const WCHAR *)kNotSupported;
     case HR_NTE_USER_CANCELLED_:
     case HR_CANCELLED_W32_:
@@ -973,10 +992,6 @@ static WINAPI const WCHAR *tt_WebAuthNGetErrorName(HRESULT hr)
     case HR_NTE_NO_MORE_ITEMS_:
     case HR_TIMEOUT_W32_:
         return (const WCHAR *)kNotAllowed;
-    case HR_NTE_INVALID_PARAMETER_:
-    case HR_E_INVALIDARG_:
-    case HR_NTE_TOKEN_FULL_:
-        return (const WCHAR *)kConstraint;
     case HR_E_ACCESSDENIED_:
     case HR_NTE_PERM_:
         return (const WCHAR *)kSecurity;
@@ -991,26 +1006,25 @@ static WINAPI HRESULT tt_WebAuthNGetW3CExceptionDOMError(HRESULT hr)
     case HR_OK_:
         return HR_OK_;
     case HR_NTE_EXISTS_:
-        return HR_NTE_EXISTS_;
+        return HR_DOM_INVALID_STATE_ERR_;
     case HR_NTE_NOT_SUPPORTED_:
     case HR_NOT_SUPPORTED_W32_:
-        return HR_NTE_NOT_SUPPORTED_;
+    case HR_NTE_TOKEN_FULL_:
+        return HR_DOM_CONSTRAINT_ERR_;
+    case HR_NTE_INVALID_PARAMETER_:
+        return HR_DOM_NOT_SUPPORTED_ERR_;
     case HR_NTE_USER_CANCELLED_:
     case HR_CANCELLED_W32_:
     case HR_NTE_NOT_FOUND_:
     case HR_NTE_DEVICE_NOT_FOUND_:
     case HR_NTE_NO_MORE_ITEMS_:
     case HR_TIMEOUT_W32_:
-        return HR_NTE_USER_CANCELLED_;
-    case HR_NTE_INVALID_PARAMETER_:
-    case HR_E_INVALIDARG_:
-    case HR_NTE_TOKEN_FULL_:
-        return HR_NTE_INVALID_PARAMETER_;
+        return HR_DOM_NOT_ALLOWED_ERR_;
     case HR_E_ACCESSDENIED_:
     case HR_NTE_PERM_:
-        return HR_E_ACCESSDENIED_;
+        return HR_DOM_SECURITY_ERR_;
     default:
-        return HR_E_FAIL_;
+        return HR_DOM_UNKNOWN_ERR_;
     }
 }
 
@@ -1046,7 +1060,6 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
     const WA_MAKE_CRED_OPTS *pWebAuthNMakeCredentialOptions,
     WA_CRED_ATTESTATION **ppWebAuthNCredentialAttestation)
 {
-    (void)hWnd;
     /* Win11 26100 (S150-RP-29): invalid MakeCredential parameters return NTE_INVALID_PARAMETER (0x80090027). */
     if (!ppWebAuthNCredentialAttestation) return HR_NTE_INVALID_PARAMETER_;
     if (!tt_mem_writable(ppWebAuthNCredentialAttestation, sizeof(*ppWebAuthNCredentialAttestation)))
@@ -1060,6 +1073,7 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
         !tt_mem_readable(pPubKeyCredParams, sizeof(*pPubKeyCredParams)) ||
         !tt_mem_readable(pWebAuthNClientData, sizeof(*pWebAuthNClientData)))
         return HR_NOACCESS_;
+    if (!is_valid_hwnd(hWnd)) return HR_NTE_INVALID_PARAMETER_;
 
     WA_RP_INFO rp = {};
     WA_USER_INFO user = {};
@@ -1271,7 +1285,6 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorGetAssertion(
     const WA_GET_ASSERT_OPTS *pWebAuthNGetAssertionOptions,
     WA_ASSERTION **ppWebAuthNAssertion)
 {
-    (void)hWnd;
     if (!ppWebAuthNAssertion) return HR_NTE_INVALID_PARAMETER_;
     if (!tt_mem_writable(ppWebAuthNAssertion, sizeof(*ppWebAuthNAssertion))) return HR_NOACCESS_;
     *ppWebAuthNAssertion = nullptr;
@@ -1282,6 +1295,7 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorGetAssertion(
 
     if (!pWebAuthNClientData) return HR_NTE_INVALID_PARAMETER_;
     if (!tt_mem_readable(pWebAuthNClientData, sizeof(*pWebAuthNClientData))) return HR_NOACCESS_;
+    if (!is_valid_hwnd(hWnd)) return HR_NTE_INVALID_PARAMETER_;
     WA_CLIENT_DATA cd = {};
     memcpy(&cd, pWebAuthNClientData, sizeof cd);
     asm volatile("" : "+m"(cd));

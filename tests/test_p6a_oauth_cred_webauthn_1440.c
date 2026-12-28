@@ -709,14 +709,14 @@ static void test_webauthn_default(void)
 
     CHECK(wcscmp(pErrName(S_OK), L"Success") == 0, "GetErrorName S_OK");
     CHECK(wcscmp(pErrName((HRESULT)0x8009000Fu), L"InvalidStateError") == 0, "GetErrorName NTE_EXISTS");
-    CHECK(wcscmp(pErrName((HRESULT)0x80090029u), L"NotSupportedError") == 0, "GetErrorName NTE_NOT_SUPPORTED");
+    CHECK(wcscmp(pErrName((HRESULT)0x80090029u), L"ConstraintError") == 0, "GetErrorName NTE_NOT_SUPPORTED");
     CHECK(wcscmp(pErrName((HRESULT)0x80090036u), L"NotAllowedError") == 0, "GetErrorName NTE_USER_CANCELLED");
     CHECK(wcscmp(pErrName(E_ACCESSDENIED), L"SecurityError") == 0, "GetErrorName E_ACCESSDENIED");
 
     CHECK(pDomErr(S_OK) == S_OK, "GetW3CExceptionDOMError S_OK");
-    CHECK(pDomErr((HRESULT)0x8009000Fu) == (HRESULT)0x8009000Fu, "GetW3CExceptionDOMError NTE_EXISTS");
-    CHECK(pDomErr((HRESULT)0x80090029u) == (HRESULT)0x80090029u, "GetW3CExceptionDOMError NTE_NOT_SUPPORTED");
-    CHECK(pDomErr((HRESULT)0x800704C7u) == (HRESULT)0x80090036u, "GetW3CExceptionDOMError ERROR_CANCELLED");
+    CHECK(pDomErr((HRESULT)0x8009000Fu) == (HRESULT)0x8070000Bu, "GetW3CExceptionDOMError NTE_EXISTS");
+    CHECK(pDomErr((HRESULT)0x80090029u) == (HRESULT)0x8070001Au, "GetW3CExceptionDOMError NTE_NOT_SUPPORTED");
+    CHECK(pDomErr((HRESULT)0x800704C7u) == (HRESULT)0x80700023u, "GetW3CExceptionDOMError ERROR_CANCELLED");
 
     GUID cid1 = {0}, cid2 = {0};
     CHECK(pCancelId(&cid1) == S_OK && pCancelId(&cid2) == S_OK && memcmp(&cid1, &cid2, sizeof cid1) != 0,
@@ -740,18 +740,21 @@ static void test_webauthn_default(void)
     mopts.dwVersion = 4;
     mopts.pCancellationId = &cid1;
     WA_CRED_ATTESTATION *att = (WA_CRED_ATTESTATION *)(uintptr_t)0xdead;
+    HWND hwnd = GetDesktopWindow();
 
-    CHECK(pMake(NULL, &rp, &user, &cps, &cd, &mopts, &att) == (HRESULT)0x80090036u && att == NULL,
+    CHECK(pMake(NULL, &rp, &user, &cps, &cd, &mopts, &att) == (HRESULT)0x80090027u && att == NULL,
+          "MakeCredential NULL hWnd -> NTE_INVALID_PARAMETER");
+    CHECK(pMake(hwnd, &rp, &user, &cps, &cd, &mopts, &att) == (HRESULT)0x80090036u && att == NULL,
           "MakeCredential cancelled -> NTE_USER_CANCELLED");
     mopts.pCancellationId = &cid2;
-    CHECK(pMake(NULL, &rp, &user, &cps, &cd, &mopts, &att) == (HRESULT)0x80090029u && att == NULL,
+    CHECK(pMake(hwnd, &rp, &user, &cps, &cd, &mopts, &att) == (HRESULT)0x80090029u && att == NULL,
           "MakeCredential headless default -> NTE_NOT_SUPPORTED");
     /* Bad struct version & bad pointers (Win11 26100 S150-RP-29: NTE_INVALID_PARAMETER = 0x80090027) */
     mopts.dwVersion = 99;
-    CHECK(pMake(NULL, &rp, &user, &cps, &cd, &mopts, &att) == (HRESULT)0x80090027u, "MakeCredential bad dwVersion");
-    CHECK(pMake(NULL, (WA_RP_INFO *)(uintptr_t)0x1000, &user, &cps, &cd, NULL, &att) == (HRESULT)0x800703E6u,
+    CHECK(pMake(hwnd, &rp, &user, &cps, &cd, &mopts, &att) == (HRESULT)0x80090027u, "MakeCredential bad dwVersion");
+    CHECK(pMake(hwnd, (WA_RP_INFO *)(uintptr_t)0x1000, &user, &cps, &cd, NULL, &att) == (HRESULT)0x800703E6u,
           "MakeCredential bad rp ptr");
-    CHECK(pMake(NULL, &rp, &user, &cps, &cd, NULL, (WA_CRED_ATTESTATION **)(uintptr_t)0x1000) == (HRESULT)0x800703E6u,
+    CHECK(pMake(hwnd, &rp, &user, &cps, &cd, NULL, (WA_CRED_ATTESTATION **)(uintptr_t)0x1000) == (HRESULT)0x800703E6u,
           "MakeCredential bad out ptr");
 
     WA_GET_ASSERT_OPTS aopts;
@@ -759,12 +762,14 @@ static void test_webauthn_default(void)
     aopts.dwVersion = 5;
     aopts.pCancellationId = &cid1;
     WA_ASSERTION *as = (WA_ASSERTION *)(uintptr_t)0xdead;
-    CHECK(pAssert(NULL, L"example.com", &cd, &aopts, &as) == (HRESULT)0x80090036u && as == NULL,
+    CHECK(pAssert(NULL, L"example.com", &cd, &aopts, &as) == (HRESULT)0x80090027u && as == NULL,
+          "GetAssertion NULL hWnd -> NTE_INVALID_PARAMETER");
+    CHECK(pAssert(hwnd, L"example.com", &cd, &aopts, &as) == (HRESULT)0x80090036u && as == NULL,
           "GetAssertion cancelled -> NTE_USER_CANCELLED");
     aopts.pCancellationId = &cid2;
-    CHECK(pAssert(NULL, L"example.com", &cd, &aopts, &as) == (HRESULT)0x80090029u && as == NULL,
+    CHECK(pAssert(hwnd, L"example.com", &cd, &aopts, &as) == (HRESULT)0x80090029u && as == NULL,
           "GetAssertion headless default -> NTE_NOT_SUPPORTED");
-    CHECK(pAssert(NULL, (const WCHAR *)(uintptr_t)0x1000, &cd, NULL, &as) == (HRESULT)0x800703E6u,
+    CHECK(pAssert(hwnd, (const WCHAR *)(uintptr_t)0x1000, &cd, NULL, &as) == (HRESULT)0x800703E6u,
           "GetAssertion bad rpId ptr");
 
     /* Safe no-op frees */
@@ -813,8 +818,9 @@ static int run_webauthn_platform_child(void)
     mopts.dwVersion = 4;
     mopts.bRequireResidentKey = TRUE;
 
+    HWND hwnd = GetDesktopWindow();
     WA_CRED_ATTESTATION *att = NULL;
-    CHECK(pMake(NULL, &rp, &user, &cps, &cd, &mopts, &att) == S_OK && att != NULL, "platform MakeCredential");
+    CHECK(pMake(hwnd, &rp, &user, &cps, &cd, &mopts, &att) == S_OK && att != NULL, "platform MakeCredential");
     if (!att) return 2;
 
     CHECK(att->dwVersion == 4 && att->pwszFormatType && wcscmp(att->pwszFormatType, L"none") == 0,
@@ -843,7 +849,7 @@ static int run_webauthn_platform_child(void)
     WA_CREDENTIAL_LIST ex_list = { 1, ex_arr };
     mopts.pExcludeCredentialList = &ex_list;
     WA_CRED_ATTESTATION *att2 = NULL;
-    CHECK(pMake(NULL, &rp, &user, &cps, &cd, &mopts, &att2) == (HRESULT)0x8009000Fu && att2 == NULL,
+    CHECK(pMake(hwnd, &rp, &user, &cps, &cd, &mopts, &att2) == (HRESULT)0x8009000Fu && att2 == NULL,
           "MakeCredential exclude -> NTE_EXISTS");
 
     /* Platform credential list contains our credential */
@@ -874,7 +880,7 @@ static int run_webauthn_platform_child(void)
     aopts.pAllowCredentialList = &ex_list;
 
     WA_ASSERTION *as1 = NULL, *as2 = NULL;
-    CHECK(pAssert(NULL, L"login.titania.test", &acd, &aopts, &as1) == S_OK && as1 != NULL, "GetAssertion #1");
+    CHECK(pAssert(hwnd, L"login.titania.test", &acd, &aopts, &as1) == S_OK && as1 != NULL, "GetAssertion #1");
     if (as1) {
         CHECK(as1->cbAuthenticatorData == 37 && as1->pbAuthenticatorData[32] == 0x05, "assertion authData 37B");
         DWORD sc1 = ((DWORD)as1->pbAuthenticatorData[33] << 24) | ((DWORD)as1->pbAuthenticatorData[34] << 16) |
@@ -890,7 +896,7 @@ static int run_webauthn_platform_child(void)
         pFreeAs(as1);
     }
 
-    CHECK(pAssert(NULL, L"login.titania.test", &acd, &aopts, &as2) == S_OK && as2 != NULL, "GetAssertion #2");
+    CHECK(pAssert(hwnd, L"login.titania.test", &acd, &aopts, &as2) == S_OK && as2 != NULL, "GetAssertion #2");
     if (as2) {
         DWORD sc2 = ((DWORD)as2->pbAuthenticatorData[33] << 24) | ((DWORD)as2->pbAuthenticatorData[34] << 16) |
                     ((DWORD)as2->pbAuthenticatorData[35] << 8) | as2->pbAuthenticatorData[36];
@@ -902,7 +908,7 @@ static int run_webauthn_platform_child(void)
     CHECK(pDelCred(32, cred_id) == S_OK, "DeletePlatformCredential");
     CHECK(pDelCred(32, cred_id) == (HRESULT)0x80090011u, "DeletePlatformCredential 2nd -> NTE_NOT_FOUND");
     WA_ASSERTION *as3 = NULL;
-    CHECK(pAssert(NULL, L"login.titania.test", &acd, &aopts, &as3) == (HRESULT)0x80090011u && as3 == NULL,
+    CHECK(pAssert(hwnd, L"login.titania.test", &acd, &aopts, &as3) == (HRESULT)0x80090011u && as3 == NULL,
           "GetAssertion after delete -> NTE_NOT_FOUND");
 
     FreeLibrary(hwa);
