@@ -56,6 +56,7 @@ constexpr ASN1magic_t ASN1_ENC_MAGIC = 0x44434E45u; /* "ENCD" */
 constexpr ASN1magic_t ASN1_DEC_MAGIC = 0x44434544u; /* "DECD" */
 
 constexpr ASN1error_e ASN1_SUCCESS_        = 0;
+constexpr ASN1error_e ASN1_WRN_NOEOD_      = 1002;
 constexpr ASN1error_e ASN1_ERR_INTERNAL_   = -1001;
 constexpr ASN1error_e ASN1_ERR_EOD_        = -1002;
 constexpr ASN1error_e ASN1_ERR_CORRUPT_    = -1003;
@@ -702,7 +703,8 @@ bool decode_tag_raw(ASN1decoding_t dec, ASN1uint32_t *out_tag, bool *out_constru
             num = (num << 7) | (bi & 0x7Fu);
             if (!(bi & 0x80u)) { done = true; break; }
         }
-        if (!done || num < 31u) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
+        /* Win11 msasn1 accepts non-minimal high-tag-number form (num < 31) so tag mismatch yields ASN1_ERR_BADTAG. */
+        if (!done) { dec_set_err(dec, ASN1_ERR_CORRUPT_); return false; }
     }
     if (advance) dec->pos += consumed;
     if (out_tag) *out_tag = cls | num;
@@ -1786,6 +1788,9 @@ static WINAPI ASN1error_e tt_ASN1_Decode(
     if (ok && pDecoderInfo->err >= 0) {
         pDecoderInfo->len = (ASN1uint32_t)(pDecoderInfo->pos - start_pos);
         *ppDataStruct = out_struct;
+        /* Win11 msasn1 returns ASN1_WRN_NOEOD (1002) when trailing bytes remain after the decoded PDU. */
+        if (pDecoderInfo->err == ASN1_SUCCESS_ && pDecoderInfo->pos < pDecoderInfo->buf + pDecoderInfo->size)
+            pDecoderInfo->err = ASN1_WRN_NOEOD_;
         ret_err = pDecoderInfo->err;
     } else {
         tt_ASN1_FreeDecoded(pDecoderInfo, out_struct, nPduNum);
@@ -2897,10 +2902,8 @@ static WINAPI int tt_ASN1BERDecEndOfContents(ASN1decoding_t dec, ASN1decoding_t 
     if (di) {
         if (!dec->buf || !dec->pos || di < dec->buf || di > dec_end(dec))
             return dec_fail(dec, ASN1_ERR_BADARGS_);
-        if (dec->pos != di) {
-            if (dec->pos > di) return dec_fail(dec, ASN1_ERR_CORRUPT_);
-            dec->pos = di;
-        }
+        /* Definite-length container must be consumed completely (Win11 returns ASN1_ERR_CORRUPT on leftover bytes). */
+        if (dec->pos != di) return dec_fail(dec, ASN1_ERR_CORRUPT_);
         return 1;
     }
     size_t rem = 0;

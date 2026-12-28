@@ -99,6 +99,8 @@ static SIZE_T get_rss_bytes(void)
     return 0;
 }
 
+static WCHAR g_test_cert_cont[96];
+
 static PCCERT_CONTEXT make_test_cert(void)
 {
     BYTE nameBuf[256];
@@ -106,7 +108,20 @@ static PCCERT_CONTEXT make_test_cert(void)
     if (!CertStrToNameA(X509_ASN_ENCODING, "CN=TitaniaH13W7B", CERT_X500_NAME_STR, NULL, nameBuf, &nameLen, NULL))
         return NULL;
     CERT_NAME_BLOB subj = { nameLen, nameBuf };
-    return CertCreateSelfSignCertificate(0, &subj, 0, NULL, NULL, NULL, NULL, NULL);
+    _snwprintf(g_test_cert_cont, 96, L"titania_h13w7b_kx_%lu", (unsigned long)GetCurrentProcessId());
+    HCRYPTPROV hp = 0; HCRYPTKEY hk = 0;
+    CryptAcquireContextW(&hp, g_test_cert_cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET | CRYPT_SILENT);
+    if (CryptAcquireContextW(&hp, g_test_cert_cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET | CRYPT_SILENT)) {
+        if (CryptGenKey(hp, AT_KEYEXCHANGE, (1024u << 16) | CRYPT_EXPORTABLE, &hk)) CryptDestroyKey(hk);
+        CryptReleaseContext(hp, 0);
+    }
+    CRYPT_KEY_PROV_INFO kpi;
+    memset(&kpi, 0, sizeof(kpi));
+    kpi.pwszContainerName = g_test_cert_cont;
+    kpi.pwszProvName = (LPWSTR)MS_ENH_RSA_AES_PROV_W;
+    kpi.dwProvType = PROV_RSA_AES;
+    kpi.dwKeySpec = AT_KEYEXCHANGE;
+    return CertCreateSelfSignCertificate(0, &subj, 0, &kpi, NULL, NULL, NULL, NULL);
 }
 
 /* ---- Flipper helper for VirtualProtect races ---- */
@@ -450,7 +465,7 @@ static void test_h13s13_cryptxml(void)
     memset(&alg, 0, sizeof(alg));
     alg.cbSize = sizeof(alg);
     alg.wszAlgorithm = L"http://www.w3.org/2001/04/xmlenc#sha256";
-    hr = pCreate(hsig, 0, L"ref1", L"#obj1", NULL, &alg, 0, NULL, &href);
+    hr = pCreate(hsig, 0, L"ref1", L"urn:h13s13", NULL, &alg, 0, NULL, &href);
     CHECK(hr == S_OK && href != NULL, "CryptXmlCreateReference hr=0x%08lx", (unsigned long)hr);
     if (!href) { pClose(hsig); return; }
 
@@ -1091,6 +1106,10 @@ int main(int argc, char **argv)
         /* 6. H13S-16: CryptUIDlgSelectCertificateW/A & CryptUIWizDigitalSign SEH unwind */
         test_h13s16_cryptui(cert);
         CertFreeCertificateContext(cert);
+        if (g_test_cert_cont[0]) {
+            HCRYPTPROV hp = 0;
+            CryptAcquireContextW(&hp, g_test_cert_cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET | CRYPT_SILENT);
+        }
     }
 
     /* 7. H13S-22: CreateProcessWithLogonW SEH unwind (tt_spawn_no_job + tok leak) */

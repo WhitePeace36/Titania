@@ -431,13 +431,19 @@ BOOL decrypt_message(const DECRYPT_MESSAGE_PARA_ *para, const BYTE *blob, DWORD 
         ULONG_PTR prov = 0; DWORD spec = 0; BOOL fr = FALSE;
         ok = api<acq_t>("CryptAcquireCertificatePrivateKey")(found, 1 /* CACHE */ | 0x10000 /* ALLOW_NCRYPT */, nullptr, &prov, &spec, &fr);
         if (ok) {
-            struct { DWORD cbSize; ULONG_PTR hCryptProv; DWORD dwKeySpec, dwRecipientIndex; } dpx = { sizeof dpx, prov, spec, at };
-            ok = control(h, 2 /* CMSG_CTRL_DECRYPT */, &dpx);
-            if (fr) {
-                DWORD e = tt_get_last_error();
-                if (spec == 0xFFFFFFFF) ((LONG (WINAPI *)(ULONG_PTR))tt_builtin_lookup("ncrypt", "NCryptFreeObject"))(prov);
-                else ((BOOL (WINAPI *)(ULONG_PTR, DWORD))tt_builtin_lookup("advapi32", "CryptReleaseContext"))(prov, 0);
-                tt_set_last_error(e);
+            /* Legacy CAPI AT_SIGNATURE keys cannot unwrap enveloped session keys (Win11 26100). */
+            if (spec == 2 /* AT_SIGNATURE */) {
+                if (fr) ((BOOL (WINAPI *)(ULONG_PTR, DWORD))tt_builtin_lookup("advapi32", "CryptReleaseContext"))(prov, 0);
+                ok = fail(0x80090003u /* NTE_BAD_KEY */);
+            } else {
+                struct { DWORD cbSize; ULONG_PTR hCryptProv; DWORD dwKeySpec, dwRecipientIndex; } dpx = { sizeof dpx, prov, spec, at };
+                ok = control(h, 2 /* CMSG_CTRL_DECRYPT */, &dpx);
+                if (fr) {
+                    DWORD e = tt_get_last_error();
+                    if (spec == 0xFFFFFFFF) ((LONG (WINAPI *)(ULONG_PTR))tt_builtin_lookup("ncrypt", "NCryptFreeObject"))(prov);
+                    else ((BOOL (WINAPI *)(ULONG_PTR, DWORD))tt_builtin_lookup("advapi32", "CryptReleaseContext"))(prov, 0);
+                    tt_set_last_error(e);
+                }
             }
         }
     }

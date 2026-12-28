@@ -744,6 +744,7 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
             ace a = { p, sz, p[0], p[1], 0, sid };
             if (a.flags & 0x10 /* INHERITED_ACE */) { inherited.push_back(a); p += sz; continue; }
             DWORD mask; memcpy(&mask, p + 4, 4);
+            a.mask = mask;
             bool drop = !mask;   /* an old explicit ACE that grants or denies nothing is not carried over (Win11 26100) */
             if (sid) {
                 for (ULONG k = 0; k < n && !drop; k++) {
@@ -759,13 +760,35 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
             p += sz;
         }
     }
+    auto merge_into = [](std::initializer_list<std::vector<ace> *> lists, const ace &in) -> bool {
+        for (std::vector<ace> *v : lists) {
+            for (ace &x : *v) {
+                if (x.type == in.type && x.flags == in.flags && x.sid && sid_eq(x.sid, in.sid)) {
+                    x.mask |= in.mask;
+                    x.raw = nullptr;
+                    x.raw_len = 0;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
     for (const entry &en : own) {
         BYTE flags = (BYTE)(en.e.grfInheritance & 0x1F);
         ace a = { nullptr, 0, 0, flags, en.e.grfAccessPermissions, en.sid.b };
         switch (en.e.grfAccessMode) {
-        case GRANT_ACCESS: case SET_ACCESS: grant.push_back(a); break;
-        case DENY_ACCESS: a.type = 1; deny.push_back(a); break;
-        case SET_AUDIT_SUCCESS: case SET_AUDIT_FAILURE: a.type = 2; a.flags |= en.e.grfAccessMode == SET_AUDIT_SUCCESS ? 0x40 : 0x80; grant.push_back(a); break;
+        case GRANT_ACCESS: case SET_ACCESS:
+            if (!merge_into({ &grant, &keep }, a)) grant.push_back(a);
+            break;
+        case DENY_ACCESS:
+            a.type = 1;
+            if (!merge_into({ &deny, &keep_deny, &keep }, a)) deny.push_back(a);
+            break;
+        case SET_AUDIT_SUCCESS: case SET_AUDIT_FAILURE:
+            a.type = 2;
+            a.flags |= en.e.grfAccessMode == SET_AUDIT_SUCCESS ? 0x40 : 0x80;
+            if (!merge_into({ &grant, &keep }, a)) grant.push_back(a);
+            break;
         default: break;
         }
     }

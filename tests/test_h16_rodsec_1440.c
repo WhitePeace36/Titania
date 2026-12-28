@@ -368,7 +368,7 @@ static void test_cryptxml(void)
         memset(&alg, 0, sizeof(alg));
         alg.cbSize = sizeof(alg);
         alg.wszAlgorithm = L"http://www.w3.org/2001/04/xmlenc#sha256";
-        hr = pCreate(hsig, 0, L"ref1", L"#obj1", NULL, &alg, 0, NULL, &href);
+        hr = pCreate(hsig, 0, L"ref1", L"urn:h16rodsec", NULL, &alg, 0, NULL, &href);
         CHECK(hr == S_OK && href != NULL, "CryptXmlCreateReference hr=0x%08lx", (unsigned long)hr);
         if (href) {
             int rcalls = 0;

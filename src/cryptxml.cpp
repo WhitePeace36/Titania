@@ -2943,7 +2943,7 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
 static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dwFlags,
                                                  CRYPT_XML_DATA_PROVIDER_ *pDataProviderIn)
 {
-    (void)dwFlags;
+    constexpr DWORD CRYPT_XML_DIGEST_REFERENCE_DATA_TRANSFORMED_ = 0x00000001u;
     if (!hReference || !pDataProviderIn) return HR_E_INVALIDARG;
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(pDataProviderIn, sizeof(*pDataProviderIn), &pst)) return HR_E_INVALIDARG;
@@ -2954,6 +2954,7 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
 
     /* Resolve digest algorithm and drop HandleEntry/std::string before AppCall so SEH unwind leaks nothing */
     const EVP_MD *md = nullptr;
+    bool need_xml = false;
     {
         HandleEntry e;
         if (!lookup_handle(hReference, e) || e.kind != HandleKind::Ref)
@@ -2963,7 +2964,11 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
             tt::ScopedLock dlk(e.doc->mtx);
             if (e.doc->closed || e.sig_idx >= e.doc->sigs.size() || e.ref_idx >= e.doc->sigs[e.sig_idx]->refs.size())
                 return HR_CRYPT_XML_E_HANDLE;
-            digest_uri = e.doc->sigs[e.sig_idx]->refs[e.ref_idx]->digest_uri;
+            const RefState &rs = *e.doc->sigs[e.sig_idx]->refs[e.ref_idx];
+            digest_uri = rs.digest_uri;
+            /* Same-document XML references (#... or "") or XML transforms expect XML input unless DATA_TRANSFORMED */
+            need_xml = !(dwFlags & CRYPT_XML_DIGEST_REFERENCE_DATA_TRANSFORMED_) &&
+                       ((rs.has_uri && (rs.uri.empty() || rs.uri[0] == '#')) || !rs.transforms.empty());
         }
         md = parse_digest_uri(digest_uri);
     }
@@ -2977,10 +2982,31 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
     }
     tt::UnwindUndo ctx_undo(ctx, [](void *p) { EVP_MD_CTX_free((EVP_MD_CTX *)p); }, true);
 
+    struct XmlAcc {
+        BYTE *data = nullptr;
+        size_t len = 0, cap = 0;
+    };
+    auto free_acc = [](void *p) {
+        auto *a = (XmlAcc *)p;
+        if (a) { free(a->data); delete a; }
+    };
+    XmlAcc *acc = nullptr;
+    if (need_xml) {
+        acc = new (std::nothrow) XmlAcc{};
+        if (!acc) {
+            ctx_undo.end();
+            EVP_MD_CTX_free(ctx);
+            return HR_E_OUTOFMEMORY;
+        }
+    }
+    tt::UnwindUndo acc_undo(acc, free_acc, true);
+
     ULONG chunk_sz = dp.cbBufferSize ? std::min<ULONG>(dp.cbBufferSize, 65536u) : 4096u;
     size_t got_off = ((size_t)chunk_sz + 15u) & ~(size_t)15u;
     BYTE *buf = (BYTE *)tt_heap_alloc(got_off + sizeof(ULONG), true);
     if (!buf) {
+        acc_undo.end();
+        free_acc(acc);
         ctx_undo.end();
         EVP_MD_CTX_free(ctx);
         return HR_E_OUTOFMEMORY;
@@ -2996,7 +3022,26 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
         if (read_hr < 0) break;
         if (got > chunk_sz) { read_hr = HR_E_INVALIDARG; break; }
         if (got > 0) {
-            if (EVP_DigestUpdate(ctx, buf, got) != 1) {
+            if (acc) {
+                size_t need = 0;
+                if (!tt::checked_add(acc->len, (size_t)got, &need)) {
+                    read_hr = HR_E_OUTOFMEMORY;
+                    break;
+                }
+                if (need > acc->cap) {
+                    size_t ncap = acc->cap ? acc->cap : 4096u;
+                    while (ncap < need) {
+                        if (ncap > SIZE_MAX / 2u) { ncap = need; break; }
+                        ncap *= 2u;
+                    }
+                    BYTE *nb = (BYTE *)realloc(acc->data, ncap);
+                    if (!nb) { read_hr = HR_E_OUTOFMEMORY; break; }
+                    acc->data = nb;
+                    acc->cap = ncap;
+                }
+                memcpy(acc->data + acc->len, buf, got);
+                acc->len = need;
+            } else if (EVP_DigestUpdate(ctx, buf, got) != 1) {
                 ERR_clear_error();
                 read_hr = HR_CRYPT_XML_E_HASH_FAILED;
                 break;
@@ -3009,9 +3054,63 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
     if (dp.pfnClose) { tt::AppCall app; dp.pfnClose(dp.pvCallbackState); }
 
     if (read_hr < 0) {
+        acc_undo.end();
+        free_acc(acc);
         ctx_undo.end();
         EVP_MD_CTX_free(ctx);
         return read_hr;
+    }
+
+    if (acc) {
+        xmlDocPtr xdoc = nullptr;
+        if (acc->len > 0 && acc->len <= (size_t)INT_MAX) {
+            xdoc = xmlReadMemory((const char *)acc->data, (int)acc->len, nullptr, nullptr,
+                                 XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_HUGE);
+        }
+        acc_undo.end();
+        free_acc(acc);
+        acc = nullptr;
+        if (!xdoc || has_dtd_node(xdoc)) {
+            if (xdoc) xmlFreeDoc(xdoc);
+            ctx_undo.end();
+            EVP_MD_CTX_free(ctx);
+            return HR_WS_E_INVALID_FORMAT;
+        }
+        std::vector<TransformState> tfs;
+        {
+            HandleEntry e2;
+            if (!lookup_handle(hReference, e2) || e2.kind != HandleKind::Ref) {
+                xmlFreeDoc(xdoc);
+                ctx_undo.end();
+                EVP_MD_CTX_free(ctx);
+                return HR_CRYPT_XML_E_HANDLE;
+            }
+            tt::ScopedLock dlk(e2.doc->mtx);
+            if (e2.doc->closed || e2.sig_idx >= e2.doc->sigs.size() || e2.ref_idx >= e2.doc->sigs[e2.sig_idx]->refs.size()) {
+                xmlFreeDoc(xdoc);
+                ctx_undo.end();
+                EVP_MD_CTX_free(ctx);
+                return HR_CRYPT_XML_E_HANDLE;
+            }
+            tfs = e2.doc->sigs[e2.sig_idx]->refs[e2.ref_idx]->transforms;
+        }
+        std::vector<BYTE> octets;
+        DWORD tf_err = STATUS_NO_ERROR;
+        HRESULT tf_hr = apply_reference_transforms(xdoc, nullptr, nullptr, tfs, octets, tf_err);
+        xmlFreeDoc(xdoc);
+        if (tf_hr < 0) {
+            ctx_undo.end();
+            EVP_MD_CTX_free(ctx);
+            return tf_hr;
+        }
+        if (!octets.empty() && EVP_DigestUpdate(ctx, octets.data(), octets.size()) != 1) {
+            ERR_clear_error();
+            ctx_undo.end();
+            EVP_MD_CTX_free(ctx);
+            return HR_CRYPT_XML_E_HASH_FAILED;
+        }
+    } else {
+        acc_undo.end();
     }
 
     BYTE digest[EVP_MAX_MD_SIZE];
@@ -3396,6 +3495,41 @@ static WINAPI HRESULT tt_CryptXmlEncode(HCRYPTXML_ hCryptXml, CRYPT_XML_CHARSET_
                 SigState &ss = *e.doc->sigs[e.sig_idx];
                 if (!ss.encoded_xml_utf8.empty()) {
                     xml_utf8 = ss.encoded_xml_utf8;
+                } else if (e.doc->opened_to_encode) {
+                    /* Win11 CryptXmlEncode serializes an unsigned OpenToEncode signature handle cleanly. */
+                    xml_utf8 = "<Signature xmlns=\"" + std::string(NS_XMLDSIG) + "\"";
+                    if (!ss.sig_id_utf8.empty()) xml_utf8 += " Id=\"" + xml_escape_attr(ss.sig_id_utf8) + "\"";
+                    xml_utf8 += "><SignedInfo>";
+                    if (!ss.c14n_uri.empty())
+                        xml_utf8 += "<CanonicalizationMethod Algorithm=\"" + xml_escape_attr(ss.c14n_uri) + "\"/>";
+                    if (!ss.sig_alg_uri.empty())
+                        xml_utf8 += "<SignatureMethod Algorithm=\"" + xml_escape_attr(ss.sig_alg_uri) + "\"/>";
+                    for (const auto &rp : ss.refs) {
+                        xml_utf8 += "<Reference";
+                        if (rp->pub.wszId) {
+                            std::string id8;
+                            if (read_wstr_u8(rp->pub.wszId, id8)) xml_utf8 += " Id=\"" + xml_escape_attr(id8) + "\"";
+                        }
+                        if (rp->has_uri) xml_utf8 += " URI=\"" + xml_escape_attr(rp->uri) + "\"";
+                        if (rp->pub.wszType) {
+                            std::string ty8;
+                            if (read_wstr_u8(rp->pub.wszType, ty8)) xml_utf8 += " Type=\"" + xml_escape_attr(ty8) + "\"";
+                        }
+                        xml_utf8 += ">";
+                        if (!rp->transforms.empty()) {
+                            xml_utf8 += "<Transforms>";
+                            for (const auto &tf : rp->transforms)
+                                xml_utf8 += "<Transform Algorithm=\"" + xml_escape_attr(tf.uri) + "\"/>";
+                            xml_utf8 += "</Transforms>";
+                        }
+                        xml_utf8 += "<DigestMethod Algorithm=\"" + xml_escape_attr(rp->digest_uri) + "\"/>";
+                        if (!rp->digest_value.empty())
+                            xml_utf8 += "<DigestValue>" + encode_base64(rp->digest_value.data(), rp->digest_value.size()) + "</DigestValue>";
+                        xml_utf8 += "</Reference>";
+                    }
+                    xml_utf8 += "</SignedInfo>";
+                    for (const auto &ox : ss.obj_xml_utf8) xml_utf8 += ox;
+                    xml_utf8 += "</Signature>";
                 } else if (e.doc->doc && ss.sig_node) {
                     xmlBufferPtr xbuf = xmlBufferCreate();
                     if (xbuf) {

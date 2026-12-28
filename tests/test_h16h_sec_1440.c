@@ -460,7 +460,7 @@ static void test_h16h3_cryptxml(void)
     if (hdoc) {
         CX_ALGORITHM dig = { sizeof(CX_ALGORITHM), L"http://www.w3.org/2001/04/xmlenc#sha256", { 0, 0, NULL } };
         void *href = NULL;
-        hr = fnCreateRef(hdoc, 0, L"ref1", L"#obj1", NULL, &dig, 0, NULL, &href);
+        hr = fnCreateRef(hdoc, 0, L"ref1", L"urn:h16h3", NULL, &dig, 0, NULL, &href);
         CHECK(hr == S_OK && href != NULL, "H16H-3: CryptXmlCreateReference");
         if (href) {
             CX_DATA_PROVIDER dp = { NULL, 64, (HRESULT (WINAPI *)(void *, BYTE *, ULONG, ULONG *))(void *)nx_page, NULL };

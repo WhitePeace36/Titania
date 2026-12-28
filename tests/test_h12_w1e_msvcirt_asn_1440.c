@@ -210,7 +210,7 @@ static void test_msasn1_h12s4(void)
                 er = fnDecode(dec, &decoded, 0, 0, NULL, 0);
                 g_veh_armed = 0;
             } else { av = 1; }
-            CHECK(!av && er == 0 && decoded != NULL && g_asn_dec_hits == 1 && *(uint32_t *)decoded == 0x12345678u,
+            CHECK(!av && (er == 0 || er == 1002 /* ASN1_WRN_NOEOD */) && decoded != NULL && g_asn_dec_hits == 1 && *(uint32_t *)decoded == 0x12345678u,
                   "Decode after table unmap: av=%d er=%d hits=%d", av, er, g_asn_dec_hits);
 
             av = 0;

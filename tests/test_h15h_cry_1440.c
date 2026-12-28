@@ -257,7 +257,7 @@ static void test_h15h_2_and_13_msasn1(void)
         CHECK(pCreateDec(mod, &d2, inbuf, sizeof(inbuf), NULL, 0) == 0 && d2 != NULL, "CreateDecoderEx mode1");
         void *out2 = NULL;
         T_ASN1error e2 = pDecode(d2, &out2, 0, 0x00001000u, inbuf, sizeof(inbuf));
-        CHECK(e2 == 0 && out2 != NULL, "H15H-2 mode1 decode err=%ld", (long)e2);
+        CHECK(e2 == 1002 /* ASN1_WRN_NOEOD */ && out2 != NULL, "H15H-2 mode1 decode err=%ld", (long)e2);
         CHECK(g_asn1_recycled != NULL && g_asn1_recycled != d2 && g_asn1_recycled->len == 0,
               "H15H-2 mode1 UAF: recycled=%p d2=%p len=%lu",
               (void *)g_asn1_recycled, (void *)d2, g_asn1_recycled ? (unsigned long)g_asn1_recycled->len : 999UL);
@@ -518,9 +518,25 @@ static void test_h15h_15_crypt_decode_message(PCCERT_CONTEXT cert)
     }
 
     /* Case C: CMSG_ENVELOPED with pDecryptPara -> decrypts content and populates *ppXchgCert & *pdwInnerContentType */
-    HCERTSTORE estore = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
-    if (estore) {
-        CertAddCertificateContextToStore(estore, cert, CERT_STORE_ADD_REPLACE_EXISTING, NULL);
+    WCHAR env_cont[96];
+    _snwprintf(env_cont, 96, L"titania_h15h15_kx_%lu", (unsigned long)GetCurrentProcessId());
+    HCRYPTPROV env_hp = 0; HCRYPTKEY env_hk = 0;
+    CryptAcquireContextW(&env_hp, env_cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET | CRYPT_SILENT);
+    if (CryptAcquireContextW(&env_hp, env_cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET | CRYPT_SILENT)) {
+        if (CryptGenKey(env_hp, AT_KEYEXCHANGE, (1024u << 16) | CRYPT_EXPORTABLE, &env_hk)) CryptDestroyKey(env_hk);
+        CryptReleaseContext(env_hp, 0);
+    }
+    CRYPT_KEY_PROV_INFO env_kpi;
+    memset(&env_kpi, 0, sizeof(env_kpi));
+    env_kpi.pwszContainerName = env_cont;
+    env_kpi.pwszProvName = (LPWSTR)MS_ENH_RSA_AES_PROV_W;
+    env_kpi.dwProvType = PROV_RSA_AES;
+    env_kpi.dwKeySpec = AT_KEYEXCHANGE;
+    PCCERT_CONTEXT env_cert = CertCreateSelfSignCertificate(0, &cert->pCertInfo->Subject, 0, &env_kpi, NULL, NULL, NULL, NULL);
+    CHECK(env_cert != NULL, "H15H-15 AT_KEYEXCHANGE cert");
+    HCERTSTORE estore = env_cert ? CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL) : NULL;
+    if (estore && env_cert) {
+        CertAddCertificateContextToStore(estore, env_cert, CERT_STORE_ADD_REPLACE_EXISTING, NULL);
         CRYPT_ENCRYPT_MESSAGE_PARA ep;
         memset(&ep, 0, sizeof(ep));
         ep.cbSize = sizeof(ep);
@@ -528,7 +544,7 @@ static void test_h15h_15_crypt_decode_message(PCCERT_CONTEXT cert)
         ep.ContentEncryptionAlgorithm.pszObjId = (LPSTR)szOID_NIST_AES128_CBC;
         BYTE env_buf[4096];
         DWORD env_cb = sizeof(env_buf);
-        if (CryptEncryptMessage(&ep, 1, &cert, payload, sizeof(payload) - 1, env_buf, &env_cb)) {
+        if (CryptEncryptMessage(&ep, 1, &env_cert, payload, sizeof(payload) - 1, env_buf, &env_cb)) {
             CRYPT_DECRYPT_MESSAGE_PARA dp;
             memset(&dp, 0, sizeof(dp));
             dp.cbSize = sizeof(dp);
@@ -549,6 +565,8 @@ static void test_h15h_15_crypt_decode_message(PCCERT_CONTEXT cert)
         }
         CertCloseStore(estore, 0);
     }
+    if (env_cert) CertFreeCertificateContext(env_cert);
+    CryptAcquireContextW(&env_hp, env_cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET | CRYPT_SILENT);
 }
 
 /* ==================================================================

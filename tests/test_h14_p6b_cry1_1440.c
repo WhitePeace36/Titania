@@ -117,7 +117,22 @@ static PCCERT_CONTEXT make_self_cert(const char *cn, BOOL with_cdp)
     ext.Value.cbData = sizeof(cdp_exact);
     ext.Value.pbData = cdp_exact;
     CERT_EXTENSIONS exts = { 1, &ext };
-    return CertCreateSelfSignCertificate(0, &subj, 0, NULL, NULL, NULL, NULL, with_cdp ? &exts : NULL);
+    static DWORD seq = 0;
+    WCHAR cont[96];
+    _snwprintf(cont, 96, L"titania_h14p6b_%lu_%lu", (unsigned long)GetCurrentProcessId(), (unsigned long)++seq);
+    HCRYPTPROV hp = 0; HCRYPTKEY hk = 0;
+    CryptAcquireContextW(&hp, cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET | CRYPT_SILENT);
+    if (CryptAcquireContextW(&hp, cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET | CRYPT_SILENT)) {
+        if (CryptGenKey(hp, AT_KEYEXCHANGE, (1024u << 16) | CRYPT_EXPORTABLE, &hk)) CryptDestroyKey(hk);
+        CryptReleaseContext(hp, 0);
+    }
+    CRYPT_KEY_PROV_INFO kpi;
+    memset(&kpi, 0, sizeof(kpi));
+    kpi.pwszContainerName = cont;
+    kpi.pwszProvName = (LPWSTR)MS_ENH_RSA_AES_PROV_W;
+    kpi.dwProvType = PROV_RSA_AES;
+    kpi.dwKeySpec = AT_KEYEXCHANGE;
+    return CertCreateSelfSignCertificate(0, &subj, 0, &kpi, NULL, NULL, NULL, with_cdp ? &exts : NULL);
 }
 
 /* ================================================================== H14P6B-2: cryptnet SEH unwind */
@@ -972,8 +987,34 @@ int main(void)
     test_h14p6b_25_crypto_ssl_hmac();
     if (cert) test_h14p6b_33_34_pfx_and_msg(cert);
 
-    if (cert) CertFreeCertificateContext(cert);
-    if (cdp_cert) CertFreeCertificateContext(cdp_cert);
+    if (cert) {
+        DWORD cb = 0;
+        if (CertGetCertificateContextProperty(cert, CERT_KEY_PROV_INFO_PROP_ID, NULL, &cb) && cb >= sizeof(CRYPT_KEY_PROV_INFO)) {
+            CRYPT_KEY_PROV_INFO *kpi = (CRYPT_KEY_PROV_INFO *)calloc(1, cb);
+            if (kpi) {
+                if (CertGetCertificateContextProperty(cert, CERT_KEY_PROV_INFO_PROP_ID, kpi, &cb) && kpi->pwszContainerName) {
+                    HCRYPTPROV hp = 0;
+                    CryptAcquireContextW(&hp, kpi->pwszContainerName, kpi->pwszProvName, kpi->dwProvType, CRYPT_DELETEKEYSET | CRYPT_SILENT);
+                }
+                free(kpi);
+            }
+        }
+        CertFreeCertificateContext(cert);
+    }
+    if (cdp_cert) {
+        DWORD cb = 0;
+        if (CertGetCertificateContextProperty(cdp_cert, CERT_KEY_PROV_INFO_PROP_ID, NULL, &cb) && cb >= sizeof(CRYPT_KEY_PROV_INFO)) {
+            CRYPT_KEY_PROV_INFO *kpi = (CRYPT_KEY_PROV_INFO *)calloc(1, cb);
+            if (kpi) {
+                if (CertGetCertificateContextProperty(cdp_cert, CERT_KEY_PROV_INFO_PROP_ID, kpi, &cb) && kpi->pwszContainerName) {
+                    HCRYPTPROV hp = 0;
+                    CryptAcquireContextW(&hp, kpi->pwszContainerName, kpi->pwszProvName, kpi->dwProvType, CRYPT_DELETEKEYSET | CRYPT_SILENT);
+                }
+                free(kpi);
+            }
+        }
+        CertFreeCertificateContext(cdp_cert);
+    }
     VirtualFree(g_noaccess, 0, MEM_RELEASE);
     VirtualFree(g_ro_page, 0, MEM_RELEASE);
     VirtualFree(g_rw_cb, 0, MEM_RELEASE);

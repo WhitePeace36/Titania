@@ -1376,6 +1376,13 @@ static DWORD audited_perms_from_acl_sid(const ACL_ *acl, const sid_buf &tsid, DW
         WORD sz = 0;
         memcpy(&sz, p + 2, 2);
         BYTE atype = p[0], aflags = p[1];
+        /* DACL ACE types are invalid in a SACL passed to GetAuditedPermissionsFromAcl (Win11 26100). */
+        if (atype == 0 || atype == 1 || atype == 4 || atype == 5 || atype == 6 ||
+            (atype >= 9 && atype <= 12)) {
+            *succ = 0;
+            *fail_m = 0;
+            return ERROR_INVALID_ACL;
+        }
         if (!(aflags & 0x08u /* INHERIT_ONLY_ACE */)) {
             const BYTE *ace_sid = nullptr;
             DWORD mask = 0;

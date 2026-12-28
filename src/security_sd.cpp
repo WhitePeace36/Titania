@@ -207,18 +207,20 @@ static DWORD sddl_acl(const char *p, const char *e, bool sacl, std::vector<BYTE>
         count++;
         skip_sp(p, e);
     }
-    if (p != e || (*null_acl && count)) return ERROR_INVALID_ACL;
+    /* Win11 LocalConvertStringAclToAcl stops on non-'(' trailing chars after >=1 parsed ACE. */
+    if ((*null_acl && count) || (!count && p != e)) return ERROR_INVALID_ACL;
     acl[0] = rev; tt_wr16_le(&acl[2], (WORD)acl.size()); tt_wr16_le(&acl[4], count);
     return 0;
 }
 /* the whole descriptor: "O:sid", "G:sid", "D:acl", "S:acl" in any order, each at most once.
- * The result is self-relative, the parts in the order the string has them. */
+ * Emitted in canonical Win11 self-relative order: SACL -> DACL -> Owner -> Group (4-byte aligned). */
 static DWORD sddl_parse(const char *s, std::vector<BYTE> &sd)
 {
     sd.assign(20, 0);
     sd[0] = 1;
     WORD ctrl = 0x8000;   /* SE_SELF_RELATIVE */
     DWORD off[4] = {};    /* owner, group, SACL, DACL */
+    std::vector<BYTE> parts[4];
     unsigned seen = 0;
     while (*s == ' ') s++;
     while (*s) {
@@ -250,16 +252,22 @@ static DWORD sddl_parse(const char *s, std::vector<BYTE> &sd)
             if (!sddl_sid(p, &sid) || p > e) return ERROR_INVALID_SID;
             skip_sp(p, e);
             if (p != e) return ERROR_INVALID_SID;
-            off[slot] = (DWORD)sd.size();
-            sd.insert(sd.end(), sid.b, sid.b + sid_len(sid.b));
+            parts[slot].assign(sid.b, sid.b + sid_len(sid.b));
         } else {
             std::vector<BYTE> acl;
             bool null_acl;
             if (DWORD err = sddl_acl(s, e, slot == 2, acl, &ctrl, &null_acl)) return err;
             ctrl |= slot == 2 ? 0x10 : 0x4;   /* SE_SACL_PRESENT / SE_DACL_PRESENT */
-            if (!null_acl) { off[slot] = (DWORD)sd.size(); sd.insert(sd.end(), acl.begin(), acl.end()); }
+            if (!null_acl) parts[slot] = std::move(acl);
         }
         s = e;
+    }
+    static const int order[4] = { 2 /* SACL */, 3 /* DACL */, 0 /* Owner */, 1 /* Group */ };
+    for (int slot : order) {
+        if (parts[slot].empty()) continue;
+        while (sd.size() & 3u) sd.push_back(0);
+        off[slot] = (DWORD)sd.size();
+        sd.insert(sd.end(), parts[slot].begin(), parts[slot].end());
     }
     tt_wr16_le(&sd[2], ctrl);
     memcpy(&sd[4], off, sizeof off);
@@ -909,7 +917,13 @@ bool tt_sec::acl_ok(const ACL_ *acl, ACL_ h)
         WORD l; memcpy(&l, p + 2, 2);
         if (l < 8 || (l & 3) || l > end - p) return false;
         BYTE type = p[0];
-        if (is_object_ace_type(type) && l < 12) return false;
+        if (type == 4 /* ACCESS_ALLOWED_COMPOUND_ACE_TYPE */) {
+            /* Compound ACE requires ACL_REVISION3+ and two valid SIDs (server + client) starting at offset 12. */
+            if (h.AclRevision < 3 || l < 28 || !sid_valid(p + 12)) return false;
+            size_t s1 = sid_len(p + 12);
+            if (12u + s1 + 8u > l || !sid_valid(p + 12 + s1) || 12u + s1 + sid_len(p + 12 + s1) > l) return false;
+        }
+        if (is_object_ace_type(type) && (h.AclRevision < 4 || l < 12)) return false;
         size_t at = ace_sid_at(p);
         if (at && (at + 8 > l || !sid_valid(p + at) || at + sid_len(p + at) > l)) return false;
         p += l;

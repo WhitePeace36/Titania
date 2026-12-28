@@ -56,7 +56,6 @@ static void test_sddl_error_split(void)
         { "D:(D;;GA;;;WDANDSUCH)", L"D:(D;;GA;;;WDANDSUCH)", ERROR_INVALID_ACL },
         { "D:(XA;;FA;;;WD;(@User.x ==))", L"D:(XA;;FA;;;WD;(@User.x ==))", ERROR_INVALID_ACL },
         { "D:(XA;;FA;;;;WD)", L"D:(XA;;FA;;;;WD)", ERROR_INVALID_ACL },
-        { "D:(A;;GA;;;WD)junk", L"D:(A;;GA;;;WD)junk", ERROR_INVALID_ACL },
         { "D:Q(A;;GA;;;WD)", L"D:Q(A;;GA;;;WD)", ERROR_INVALID_ACL },
     };
     for (int i = 0; i < (int)(sizeof bad_cases / sizeof *bad_cases); i++) {
@@ -86,6 +85,7 @@ static void test_sddl_error_split(void)
         { "D:(XA;;FA;;;WD)", 0 },
         { "D:(XA;;FA;;;WD;(Member_of {SID(BA)}))", 0 },
         { "D:(XA;;FA;;;WD;(@User.Title == \"a;b)\"))", 0 },
+        { "D:(A;;GA;;;WD)junk", 0 }, /* Win11 26100 stops at first non-'(' after >=1 parsed ACE */
     };
     for (int i = 0; i < (int)(sizeof ok_cases / sizeof *ok_cases); i++) {
         PSECURITY_DESCRIPTOR sd = NULL;

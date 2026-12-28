@@ -145,22 +145,29 @@ static void test_aclapi_hardening(void)
         }
 
         /* >64 KB ACL overflow must fail with ERROR_ALLOTTED_SPACE_EXCEEDED and NULL output */
-        const ULONG big_n = 3000; /* 3000 * (8 + 16) = 72000 > 65535 */
+        const ULONG big_n = 3000; /* 3000 distinct 16-byte SIDs: 3000 * (8 + 16) = 72000 > 65535 */
         EXPLICIT_ACCESS_W *big_ea = (EXPLICIT_ACCESS_W *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, big_n * sizeof(*big_ea));
-        CHECK(big_ea != NULL, "alloc big_ea");
-        if (big_ea) {
+        BYTE *big_sids = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, big_n * 16);
+        CHECK(big_ea != NULL && big_sids != NULL, "alloc big_ea");
+        if (big_ea && big_sids) {
             for (ULONG i = 0; i < big_n; i++) {
+                BYTE *sid = big_sids + i * 16;
+                sid[0] = 1; sid[1] = 2; sid[7] = 5; /* S-1-5-21-<i> */
+                DWORD sa0 = 21, sa1 = i + 1;
+                memcpy(sid + 8, &sa0, 4);
+                memcpy(sid + 12, &sa1, 4);
                 big_ea[i].grfAccessPermissions = GENERIC_READ;
                 big_ea[i].grfAccessMode = GRANT_ACCESS;
                 big_ea[i].Trustee.TrusteeForm = TRUSTEE_IS_SID;
-                big_ea[i].Trustee.ptstrName = (LPWCH)users_sid;
+                big_ea[i].Trustee.ptstrName = (LPWCH)sid;
             }
             PACL ovf_acl = (PACL)(uintptr_t)0xdeadbeef;
             err = SetEntriesInAclW(big_n, big_ea, NULL, &ovf_acl);
             CHECK(err == ERROR_ALLOTTED_SPACE_EXCEEDED && ovf_acl == NULL,
                   "SetEntriesInAclW >64KB err=%lu acl=%p", (unsigned long)err, (void *)ovf_acl);
-            HeapFree(GetProcessHeap(), 0, big_ea);
         }
+        if (big_sids) HeapFree(GetProcessHeap(), 0, big_sids);
+        if (big_ea) HeapFree(GetProcessHeap(), 0, big_ea);
 
         /* Bad SID trustee in SetEntriesInAclW/A must fail cleanly */
         EXPLICIT_ACCESS_W bad_ea;
