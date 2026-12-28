@@ -2958,7 +2958,7 @@ void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
     if (notifs.empty()) return;
     auto *q = new (std::nothrow) std::vector<DispatchedNotif>(std::move(notifs));
     if (!q) { notifs.clear(); return; }
-    tt::UnwindUndo q_unwind(q, [](void *p) { delete static_cast<std::vector<DispatchedNotif> *>(p); }, true);
+    tt::UnwindUndo q_unwind(q, [](void *p) { delete static_cast<std::vector<DispatchedNotif> *>(p); });
     FwpEngine &eng = engine();
     auto self = std::this_thread::get_id();
     for (auto &n : *q) {

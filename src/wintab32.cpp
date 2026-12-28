@@ -915,7 +915,7 @@ static WINAPI BOOL tt_WTMgrContextEnum(HMGR hMgr, WTENUMPROC lpEnumFunc, LPARAM 
         }
     }
     if (!count) return TRUE;
-    tt::UnwindUndo snap_undo(snap, free, true);
+    tt::UnwindUndo snap_undo(snap, free);
     BOOL ok = TRUE;
     for (size_t i = 0; i < count; i++) {
         BOOL cont;

@@ -2430,7 +2430,7 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
             auto *op = new (std::nothrow) std::vector<BYTE>(std::move(o));
             if (!op) { if (len) *len = 0; return fail(14 /* ERROR_OUTOFMEMORY */); }
             {
-                tt::UnwindUndo o_undo(op, [](void *p) { delete (std::vector<BYTE> *)p; }, true);
+                tt::UnwindUndo o_undo(op, [](void *p) { delete (std::vector<BYTE> *)p; });
                 tt::AppCall app;
                 b = (BYTE *)alloc_fn(alloc_sz);
             }
@@ -2580,7 +2580,7 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
         if (!read_encode_para(para, &alloc_fn, &free_fn)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }
         BYTE *b = nullptr;
         if (alloc_fn) {
-            tt::UnwindUndo snap_undo(heap_snap.get(), [](void *p) { delete[] (BYTE *)p; }, true);
+            tt::UnwindUndo snap_undo(heap_snap.get(), [](void *p) { delete[] (BYTE *)p; });
             tt::AppCall app;
             b = (BYTE *)alloc_fn(need);
         }
@@ -2925,7 +2925,7 @@ static WINAPI BOOL tt_CryptEnumOIDInfo(DWORD group, DWORD flags, void *arg, enum
             if (!group || ep->info.dwGroupId == group) snap->push_back(&ep->info);
         }
     }
-    tt::UnwindUndo snap_undo(snap.get(), [](void *p) { delete (std::vector<const OID_INFO_ *> *)p; }, true);
+    tt::UnwindUndo snap_undo(snap.get(), [](void *p) { delete (std::vector<const OID_INFO_ *> *)p; });
     for (const OID_INFO_ *info : *snap) {
         BOOL cont = FALSE;
         { tt::AppCall app; cont = cb(info, arg); }

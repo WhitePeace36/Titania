@@ -451,7 +451,7 @@ static WINAPI MMRESULT tt_acmFormatChooseA(CHOOSE<char> *a)
             tname = asnap.pszTemplateName;
         }
     }
-    tt::UnwindUndo title_undo(title, free, true);
+    tt::UnwindUndo title_undo(title, free);
     WCHAR name[1] = { 0 };
     w.pszTitle = title;
     if (asnap.pszName && asnap.cchName) { w.pszName = name; w.cchName = 1; }

@@ -13,6 +13,7 @@
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "crypt_int.h"
 #include <new>
@@ -676,7 +677,7 @@ static WINAPI const cr::CERT_CONTEXT *tt_CryptUIDlgSelectCertificateW(const CRYP
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
         }
-        tt::UnwindUndo st_undo(stores, free, true);
+        tt::UnwindUndo st_undo(stores, free);
         if (!tt_peek_copy(stores, s.rghDisplayStores, ds_bytes)) {
             st_undo.end();
             free(stores);
@@ -1410,7 +1411,7 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
         if (pEnum && pDup) {
             void **stores = (void **)malloc(st_bytes);
             if (!stores) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            tt::UnwindUndo stores_undo(stores, free, true);
+            tt::UnwindUndo stores_undo(stores, free);
             if (!tt_peek_copy(stores, si.rghCertStore, st_bytes)) {
                 stores_undo.end();
                 free(stores);
@@ -1429,7 +1430,14 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
                 }
                 subj_fd_guard.fd = -1;
             }
-            tt::UnwindUndo subj_undo(saved_subj, [](void *p) { delete (SavedSubj *)p; }, true);
+            tt::UnwindUndo subj_undo(saved_subj, [](void *p) {
+                auto *s = (SavedSubj *)p;
+                if (tt_unwind_ending) {
+                    if (s && s->fd >= 0) { close(s->fd); s->fd = -1; }
+                } else {
+                    delete s;
+                }
+            }, true);
             for (DWORD i = 0; i < si.cCertStore; i++) {
                 if (signer) break;
                 void *st = stores[i];

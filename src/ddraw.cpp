@@ -6904,7 +6904,7 @@ static void dd_free_enum_strings_a(void *p) { if (p) tt_heap_free(p); }
 HRESULT WINAPI tt_DirectDrawEnumerateA(ENUMDDA cb, void *ctx)
 {
     if (!dd_code_ptr_ok((const void *)cb)) return DDERR_INVALIDPARAMS;
-    tt::UnwindUndo undo(nullptr, dd_free_enum_strings_a, true);
+    tt::UnwindUndo undo(nullptr, dd_free_enum_strings_a);
     tt_nosuspend_enter();
     dd_enum_strings_a *s = dd_alloc_enum_strings_a();
     if (s) undo.held(s);
@@ -6927,7 +6927,7 @@ static const DWORD enum_ex_flags = DDENUM_ATTACHEDSECONDARYDEVICES | DDENUM_DETA
 HRESULT WINAPI tt_DirectDrawEnumerateExA(ENUMDDEXA cb, void *ctx, DWORD flags)
 {
     if ((flags & ~enum_ex_flags) || !dd_code_ptr_ok((const void *)cb)) return DDERR_INVALIDPARAMS;
-    tt::UnwindUndo undo(nullptr, dd_free_enum_strings_a, true);
+    tt::UnwindUndo undo(nullptr, dd_free_enum_strings_a);
     tt_nosuspend_enter();
     dd_enum_strings_a *s = dd_alloc_enum_strings_a();
     if (s) undo.held(s);

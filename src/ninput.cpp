@@ -831,7 +831,7 @@ void dispatch_outputs_and_release(InteractionContext *ctx, INTERACTION_CONTEXT_O
     if (!outputs.empty() && cb && tt_code_callable((const void *)cb)) {
         auto *owned = new (std::nothrow) std::vector<INTERACTION_CONTEXT_OUTPUT_>(std::move(outputs));
         if (owned) {
-            tt::UnwindUndo out_undo(owned, [](void *p) { delete (std::vector<INTERACTION_CONTEXT_OUTPUT_> *)p; }, /*at_end=*/true);
+            tt::UnwindUndo out_undo(owned, [](void *p) { delete (std::vector<INTERACTION_CONTEXT_OUTPUT_> *)p; });
             for (const auto &ev : *owned) {
                 tt::AppCall app;
                 cb(client_data, &ev);

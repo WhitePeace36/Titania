@@ -892,7 +892,7 @@ static BOOL move_file_with_progress_owned(std::unique_ptr<MovePaths_> paths,
             free(up);
         }
         if (src_exists) {
-            tt::UnwindUndo undo(paths.get(), undo_move_paths, true);
+            tt::UnwindUndo undo(paths.get(), undo_move_paths);
             DWORD act;
             {
                 tt::AppCall app;

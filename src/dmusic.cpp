@@ -1542,7 +1542,7 @@ struct DmObjectCore {
         if (!tt_probe_com_iface(pStm, 5, true)) return E_POINTER;
         auto *snap = new (std::nothrow) tt::TryBuf();
         if (!snap) return E_OUTOFMEMORY;
-        tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
+        tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         bool copy_ok = true;
         {
             tt::ScopedLock l(mtx);

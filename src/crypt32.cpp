@@ -3040,8 +3040,8 @@ static WINAPI BOOL tt_CertEnumSystemStore(DWORD flags, void *para, void *arg, en
         for (size_t i = 0; i < tmp.size(); i++)
             memcpy(st->gbuf + st->offs[i], tmp[i].data(), tmp[i].size() * sizeof(WCHAR));
     }
-    /* Split host state (at_end=true) from guest heap (at_end=false) so thread termination never calls RtlFreeHeap under tt_nosuspend. */
-    tt::UnwindUndo st_undo(st, [](void *p) { delete (EnumSysState *)p; }, true);
+    /* Keep both host state and guest heap at_end=false so thread termination never calls glibc delete or RtlFreeHeap under tt_nosuspend. */
+    tt::UnwindUndo st_undo(st, [](void *p) { delete (EnumSysState *)p; }, false);
     tt::UnwindUndo gbuf_undo(st->gbuf, tt_heap_free, false);
     auto *info = (CertSysStoreInfo *)st->gbuf;
     for (size_t i = 0; i < st->offs.size(); i++) {

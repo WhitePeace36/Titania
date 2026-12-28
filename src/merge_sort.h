@@ -17,7 +17,7 @@ template <class T, class Less> bool merge_sort(T *a, size_t n, Less less)
     T *tmp = new (std::nothrow) T[n];
     if (!tmp) return false;
     struct DelGuard { T *p; ~DelGuard() { delete[] p; } } guard{ tmp };
-    UnwindUndo undo(tmp, [](void *p) { delete[] (T *)p; }, true);
+    UnwindUndo undo(tmp, [](void *p) { delete[] (T *)p; });
     T *src = a, *dst = tmp;
     for (size_t w = 1; w < n; w *= 2) {
         for (size_t lo = 0; lo < n; lo += 2 * w) {

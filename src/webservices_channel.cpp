@@ -3016,7 +3016,7 @@ HRESULT WINAPI WsCreateChannel(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING c
         if (!inst_sc) { delete ch; return E_OUTOFMEMORY; }
         *inst_sc.get() = nullptr;
         tt::UnwindUndo gs_undo(inst_sc.heap ? (void *)inst_sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-        tt::UnwindUndo drop(ch, [](void *p) { delete (WS_CHANNEL *)p; }, true);
+        tt::UnwindUndo drop(ch, [](void *p) { delete (WS_CHANNEL *)p; });
         {
             tt::AppCall app;
             hr = ch->customCbs.createChannelCallback(channelType, ch->customParams, ch->customParamsSize,
@@ -3059,7 +3059,7 @@ HRESULT WINAPI WsCreateChannelForListener(WS_LISTENER *listener, const WS_CHANNE
         if (!inst_sc) { delete ch; return E_OUTOFMEMORY; }
         *inst_sc.get() = nullptr;
         tt::UnwindUndo gs_undo(inst_sc.heap ? (void *)inst_sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-        tt::UnwindUndo drop(ch, [](void *p) { delete (WS_CHANNEL *)p; }, true);
+        tt::UnwindUndo drop(ch, [](void *p) { delete (WS_CHANNEL *)p; });
         {
             tt::AppCall app;
             hr = listener->customCbs.createChannelForListenerCallback(
@@ -5547,12 +5547,19 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
         if (!inst_sc) { delete l; return E_OUTOFMEMORY; }
         *inst_sc.get() = nullptr;
         tt::UnwindUndo gs_undo(inst_sc.heap ? (void *)inst_sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-        tt::UnwindUndo drop(l, [](void *p) { delete (WS_LISTENER *)p; }, true);
+        tt::UnwindUndo drop(l, [](void *p) { delete (WS_LISTENER *)p; });
+        tt::UnwindUndo wake_drop(l, [](void *p) {
+            if (!tt_unwind_ending) return;
+            auto *x = (WS_LISTENER *)p;
+            if (x->wakePipe[0] >= 0) { close(x->wakePipe[0]); x->wakePipe[0] = -1; }
+            if (x->wakePipe[1] >= 0) { close(x->wakePipe[1]); x->wakePipe[1] = -1; }
+        }, true);
         {
             tt::AppCall app;
             hr = l->customCbs.createListenerCallback(channelType, l->customParams, l->customParamsSize,
                                                      inst_sc.get(), error);
         }
+        wake_drop.end();
         drop.end();
         if (FAILED(hr)) { delete l; return hr; }
         l->customInstance = *inst_sc.get();

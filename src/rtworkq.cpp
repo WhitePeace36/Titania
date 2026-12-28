@@ -752,7 +752,7 @@ bool call_item(UserQueue *q, IMFAsyncResult_ *r)
     }
     MmcssInfo info;
     void *mmcss_tok = snapshot_queue_mmcss(q, &info) ? tt_mmcss_begin_w(info.cls, info.priority) : nullptr;
-    tt::UnwindUndo mmcss_undo(mmcss_tok, tt_mmcss_end, true);
+    tt::UnwindUndo mmcss_undo(mmcss_tok, tt_mmcss_end);
     ActiveQueueFrame frame{ q, nullptr };
     {
         tt::UnwindUndo aq_undo([&] { return (void *)(frame.prev = active_queues); },
@@ -778,7 +778,7 @@ void run_sys(void *p)
     delete it;
     MmcssInfo info;
     void *mmcss_tok = snapshot_sys_mmcss(queue, &info) ? tt_mmcss_begin_w(info.cls, info.priority) : nullptr;
-    tt::UnwindUndo mmcss_undo(mmcss_tok, tt_mmcss_end, true);
+    tt::UnwindUndo mmcss_undo(mmcss_tok, tt_mmcss_end);
     invoke_result(r);
     if (mmcss_tok) { mmcss_undo.end(); tt_mmcss_end(mmcss_tok); }
 }
@@ -1018,7 +1018,7 @@ public:
         }
         MmcssInfo info;
         void *mmcss_tok = snapshot_queue_mmcss(sq_, &info) ? tt_mmcss_begin_w(info.cls, info.priority) : nullptr;
-        tt::UnwindUndo mmcss_undo(mmcss_tok, tt_mmcss_end, true);
+        tt::UnwindUndo mmcss_undo(mmcss_tok, tt_mmcss_end);
         ActiveQueueFrame frame{ sq_, nullptr };
         {
             tt::UnwindUndo aq_undo([&] { return (void *)(frame.prev = active_queues); },

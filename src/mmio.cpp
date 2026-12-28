@@ -662,7 +662,7 @@ static WINAPI HANDLE tt_mmioOpenA(char *name, MMIOINFO_ *in, DWORD flags)
         }
     }
     WCHAR *w = name ? tt_acp2w(name, -1) : nullptr;
-    tt::UnwindUndo w_undo(w, free, true);
+    tt::UnwindUndo w_undo(w, free);
     HANDLE h = open_impl(w, name, false, in, flags);
     w_undo.end();
     free(w);

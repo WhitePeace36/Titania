@@ -799,7 +799,7 @@ static void *stage_out_bytes(const void *src, size_t n, bool *oom)
 static ULONG deliver_perf_out(void *dst, size_t dst_cap, DWORD *actual_out, DWORD actual_val,
                               void *buf, size_t len, bool require_dst_on_nonempty)
 {
-    tt::UnwindUndo free_buf(buf, free, true);
+    tt::UnwindUndo free_buf(buf, free);
     tt_guest_write(actual_out, &actual_val, sizeof actual_val);
     if (len > dst_cap || (require_dst_on_nonempty ? (!dst && len > 0) : !dst)) {
         free_buf.end();

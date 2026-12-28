@@ -371,7 +371,7 @@ static WINAPI BOOL tt_DPA_Sort(DPA *d, dpa_compare_t cmp, LPARAM lp)
     void **tmp = (void **)malloc(bytes);
     if (!tmp) return FALSE;
     struct FreeGuard { void *p; ~FreeGuard() { free(p); } } tmp_guard{ tmp };
-    tt::UnwindUndo tmp_undo(tmp, free, /*at_end=*/true);
+    tt::UnwindUndo tmp_undo(tmp, free);
     if (!tt_peek_copy(tmp, src_ptrs, bytes)) return FALSE;
     if (!tt::merge_sort(tmp, (size_t)cnt, [&](void *a, void *b) {
         tt::AppCall app;
@@ -638,7 +638,7 @@ static WINAPI HRESULT tt_DPA_SaveStream(DPA *d, dpa_stream_t pfn, void *pstream,
         if (!tt_peek_copy(items, ptrs, bytes)) { free(items); return E_INVALIDARG; }
     }
     struct FreeGuard { void *p; ~FreeGuard() { free(p); } } items_guard{ items };
-    tt::UnwindUndo items_undo(items, free, true);
+    tt::UnwindUndo items_undo(items, free);
 
     uint64_t start_pos = 0;
     HRESULT shr;

@@ -1786,7 +1786,7 @@ static WINAPI BOOL tt_WahEnumerateHandleContexts(void *table, BOOL (WINAPI *proc
     if (!snap) return FALSE;
     BOOL ret = TRUE;
     {
-        tt::UnwindUndo free_snap(snap == stk ? nullptr : (void *)snap, [](void *p) { free(p); }, true);
+        tt::UnwindUndo free_snap(snap == stk ? nullptr : (void *)snap, [](void *p) { free(p); });
         for (size_t i = 0; i < n; i++) {
             BOOL keep;
             { tt::AppCall app; keep = proc(arg, snap[i]); }

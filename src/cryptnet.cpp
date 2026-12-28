@@ -1066,8 +1066,8 @@ int check_cert_via_ocsp(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer,
     X509_free(xc);
     if (ob->req_der.empty()) { OCSP_CERTID_free(cid); X509_free(xi); ob_undo.end(); delete ob; return -1; }
 
-    tt::UnwindUndo xi_undo(xi, [](void *p) { X509_free((X509 *)p); }, true);
-    tt::UnwindUndo cid_undo(cid, [](void *p) { OCSP_CERTID_free((OCSP_CERTID *)p); }, true);
+    tt::UnwindUndo xi_undo(xi, [](void *p) { X509_free((X509 *)p); });
+    tt::UnwindUndo cid_undo(cid, [](void *p) { OCSP_CERTID_free((OCSP_CERTID *)p); });
 
     unsigned char rh[32] = {}; unsigned rhl = 0;
     EVP_Digest(ob->req_der.data(), ob->req_der.size(), rh, &rhl, EVP_sha256(), nullptr);
@@ -1383,7 +1383,7 @@ static WINAPI BOOL tt_CryptRetrieveObjectByUrlA(const char *pszUrl, const char *
     WCHAR *w = tt_acp2w(url_a.data(), -1);
     url_a = {};
     if (!w) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    tt::UnwindUndo w_undo(w, free, true);
+    tt::UnwindUndo w_undo(w, free);
     BOOL r = tt_CryptRetrieveObjectByUrlW(w, pszObjectOid, dwRetrievalFlags, dwTimeout, ppvObject, hAsyncRetrieve, pCredentials, pvVerify, pAuxInfo);
     w_undo.end();
     free(w);
@@ -1466,7 +1466,7 @@ static WINAPI BOOL tt_CryptGetTimeValidObject(const char *pszTimeValidOid, void 
         return FALSE;
     BYTE *buf = (BYTE *)malloc(cb);
     if (!buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    tt::UnwindUndo buf_undo(buf, free, true);
+    tt::UnwindUndo buf_undo(buf, free);
     CRYPT_URL_ARRAY_ *arr = (CRYPT_URL_ARRAY_ *)buf;
     if (!tt_CryptGetObjectUrl(url_oid, pvPara, CRYPT_GET_URL_FROM_EXTENSION_, arr, &cb, nullptr, nullptr, nullptr)) {
         buf_undo.end();

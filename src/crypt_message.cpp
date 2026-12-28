@@ -7,6 +7,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <new>
 #include <openssl/crypto.h>
@@ -521,7 +522,7 @@ static WINAPI BOOL tt_CryptDecryptAndVerifyMessageSignature(DECRYPT_MESSAGE_PARA
     auto free_plain = [](void *p) {
         auto *v = (std::vector<BYTE> *)p;
         if (!v->empty()) OPENSSL_cleanse(v->data(), v->size());
-        delete v;
+        if (!tt_unwind_ending) delete v;
     };
     const CERT_CONTEXT *x = nullptr;
     if (!decrypt_message(dp, blob, n, *c, &x)) { free_plain(c); if (len) *len = 0; return FALSE; }

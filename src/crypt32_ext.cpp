@@ -576,7 +576,7 @@ static WINAPI BOOL tt_CertEnumPhysicalStore(const void *sys_store, DWORD flags, 
         }
     }
 
-    tt::UnwindUndo recs_undo(recs_p, [](void *p) { delete (std::vector<phys_rec> *)p; }, true);
+    tt::UnwindUndo recs_undo(recs_p, [](void *p) { delete (std::vector<phys_rec> *)p; });
     auto &recs = *recs_p;
     for (auto &r : recs) {
         auto align8 = [](size_t v) -> size_t { return (v + 7u) & ~(size_t)7u; };
@@ -1413,7 +1413,7 @@ static WINAPI DWORD tt_I_CryptFlushLruCache(void *hCache, DWORD dwFlags, void *p
             if (d->list[i]) { d->list[i]->magic = 0; delete d->list[i]; }
         }
         delete d;
-    }, true);
+    });
     while (drain->next < drain->list.size()) {
         lru_entry *e = drain->list[drain->next++];
         lru_destroy_entry(e);
@@ -1457,7 +1457,7 @@ static WINAPI void *tt_I_CryptFreeLruCache(void *hCache, DWORD dwFlags, void *pv
             if (d->list[i]) { d->list[i]->magic = 0; delete d->list[i]; }
         }
         delete d;
-    }, true);
+    });
     while (drain->next < drain->list.size()) {
         lru_entry *e = drain->list[drain->next++];
         lru_destroy_entry(e);
@@ -1861,7 +1861,7 @@ static WINAPI BOOL tt_CryptCloseAsyncHandle(void *hAsync)
     }
     if (!h) return fail(E_INVALIDARG_);
     /* h is now unreachable from g_async_handles; keep it alive until callbacks finish and delete on SEH unwind too */
-    tt::UnwindUndo h_undo(h, [](void *p) { delete (crypt_async_handle *)p; }, true);
+    tt::UnwindUndo h_undo(h, [](void *p) { delete (crypt_async_handle *)p; });
     for (auto &it : h->params) {
         if (it.pfn_free && tt_code_callable((const void *)it.pfn_free))
             invoke_async_free_staged(it.pfn_free, it.is_int_oid, it.int_oid, it.str_oid.c_str(), it.str_oid.size(), it.pv);
@@ -2841,7 +2841,7 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
         }
         pthread_mutex_unlock(&keyid_lock);
     }
-    tt::UnwindUndo ks_undo(ks, [](void *p) { delete (KeyIdEnumState *)p; }, true);
+    tt::UnwindUndo ks_undo(ks, [](void *p) { delete (KeyIdEnumState *)p; });
     auto align8 = [](size_t v) -> size_t { return (v + 7u) & ~(size_t)7u; };
     for (auto &e : ks->snap) {
         size_t raw_len = e.first.size() / 2u;

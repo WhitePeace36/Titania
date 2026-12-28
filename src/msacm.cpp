@@ -1622,7 +1622,7 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
         auto proc = (ACMDRVPROC)(uintptr_t)lp;
         FuncDrv *fd = new (std::nothrow) FuncDrv;
         if (!fd) return MMSYSERR_NOMEM;
-        tt::UnwindUndo fd_undo(fd, [](void *p) { delete (FuncDrv *)p; }, true);
+        tt::UnwindUndo fd_undo(fd, [](void *p) { delete (FuncDrv *)p; });
         fd->proc = proc;
         fd->hinst = inst;
         fd->wide = wide;

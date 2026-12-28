@@ -1405,11 +1405,11 @@ static WINAPI BOOL tt_CreateProcessAsUserA(HANDLE tok, const char *app, char *cm
     WCHAR *c = cmd ? tt_acp2w(cmd, -1) : NULL;
     if (cmd && !c) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (tt_ansi_cmdline_refused(cmd, c)) { free(c); return FALSE; }
-    tt::UnwindUndo c_undo(c, free, true);
+    tt::UnwindUndo c_undo(c, free);
     WCHAR *a = app ? tt_acp2w(app, -1) : NULL;
-    tt::UnwindUndo a_undo(a, free, true);
+    tt::UnwindUndo a_undo(a, free);
     WCHAR *d = dir ? tt_acp2w(dir, -1) : NULL;
-    tt::UnwindUndo d_undo(d, free, true);
+    tt::UnwindUndo d_undo(d, free);
     if ((app && !a) || (dir && !d)) {
         d_undo.end(); free(d);
         a_undo.end(); free(a);

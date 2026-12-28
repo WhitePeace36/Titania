@@ -2303,7 +2303,7 @@ public:
         hr = convert_inet_string(pdwMode, dwSrcEncoding, dwDstEncoding, in->data(), &slen, out, &dlen);
         free_in();
         if (hr != S_OK) { free(out); return hr; }
-        tt::UnwindUndo out_undo(out, free, true);
+        tt::UnwindUndo out_undo(out, free);
         ULONG wr = 0;
         { tt::AppCall app; hr = pstmOut->Write(out, (ULONG)dlen, &wr); }
         out_undo.end();

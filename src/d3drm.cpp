@@ -563,7 +563,7 @@ struct ObjState {
         auto *cbs = new (std::nothrow) std::vector<DestroyCb>();
         if (!cbs) return;
         { tt::ScopedLock l(mu); cbs->swap(destroy_cbs); }
-        tt::UnwindUndo cbs_undo(cbs, [](void *p) { delete static_cast<std::vector<DestroyCb> *>(p); }, true);
+        tt::UnwindUndo cbs_undo(cbs, [](void *p) { delete static_cast<std::vector<DestroyCb> *>(p); });
         for (auto &c : *cbs) if (tt_code_callable((const void *)c.cb)) { tt::AppCall app; c.cb(iface, c.ctx); }
         cbs_undo.end();
         delete cbs;
@@ -4609,7 +4609,7 @@ public:
             }
             *cbs = move_cbs_;
         }
-        tt::UnwindUndo cbs_undo(cbs, [](void *p) { delete static_cast<std::vector<MoveCb> *>(p); }, true);
+        tt::UnwindUndo cbs_undo(cbs, [](void *p) { delete static_cast<std::vector<MoveCb> *>(p); });
         tt::UnwindUndo kids_undo(kids, [](void *p) {
             auto *v = static_cast<std::vector<D3DRMFrame *> *>(p);
             for (auto *f : *v) if (f) f->release();

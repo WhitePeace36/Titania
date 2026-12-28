@@ -1363,7 +1363,7 @@ void notify_nsi_callbacks(uint32_t mod, UINT table, const std::vector<BYTE> &key
         snap->gkey = tt_heap_alloc(key_bytes.size(), false);
         if (!snap->gkey) { delete snap; return; }
     }
-    tt::UnwindUndo snap_undo(snap, [](void *p) { delete (NotifSnap *)p; }, true);
+    tt::UnwindUndo snap_undo(snap, [](void *p) { delete (NotifSnap *)p; });
     for (const auto &p : snap->cbs) {
         if (!tt_code_callable(p.first)) continue;
         if (snap->gkey) memcpy(snap->gkey, key_bytes.data(), key_bytes.size());

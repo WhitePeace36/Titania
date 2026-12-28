@@ -469,7 +469,7 @@ bool compute_trace_hash_staged(RTL_TRACE_DATABASE_ *db, ULONG count, void **loca
         void **guest_trace = *g_sc.get();
         memcpy(guest_trace, local_trace, trace_bytes);
         tt::UnwindUndo db_guard(db, release_trace_db_undo, false);
-        tt::UnwindUndo heap_guard(heap_p, trace_free_undo, true);
+        tt::UnwindUndo heap_guard(heap_p, trace_free_undo, false);
         tt::UnwindUndo guest_guard(g_sc.heap ? (void *)g_sc.get() : nullptr,
                                    [](void *p) { if (p) tt_heap_free(p); }, false);
         ULONG h;
@@ -488,7 +488,7 @@ bool compute_trace_hash_staged(RTL_TRACE_DATABASE_ *db, ULONG count, void **loca
     if (!guest_heap) return false;
     memcpy(guest_heap, local_trace, trace_bytes);
     tt::UnwindUndo db_guard(db, release_trace_db_undo, false);
-    tt::UnwindUndo heap_guard(heap_p, trace_free_undo, true);
+    tt::UnwindUndo heap_guard(heap_p, trace_free_undo, false);
     tt::UnwindUndo guest_guard(guest_heap, [](void *p) { if (p) tt_heap_free(p); }, false);
     ULONG h;
     {

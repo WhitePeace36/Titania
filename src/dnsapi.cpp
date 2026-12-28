@@ -4034,7 +4034,7 @@ WINAPI DWORD mdns_pump_thread(void *)
         pthread_cond_broadcast(&sd_cond);
         return 0;
     }
-    tt::UnwindUndo buf_undo(buf, free, true);
+    tt::UnwindUndo buf_undo(buf, free);
     for (;;) {
         int s4 = -1, s6 = -1, wfd = -1;
         bool active_net = false;

@@ -1566,7 +1566,7 @@ struct IPropDataImpl final : IPropData_ {
                 PFN_FREEBUFFER fn_free = free_;
                 auto *pvec = new (std::nothrow) std::vector<SPropProblem>(std::move(probs));
                 if (pvec) {
-                    tt::UnwindUndo p_undo(pvec, [](void *p) { delete static_cast<std::vector<SPropProblem> *>(p); }, true);
+                    tt::UnwindUndo p_undo(pvec, [](void *p) { delete static_cast<std::vector<SPropProblem> *>(p); });
                     LPVOID mem = nullptr;
                     if (call_alloc_((ULONG)tot, &mem) == S_OK && mem) {
                         SPropProblemArray *pa = (SPropProblemArray *)mem;
@@ -1621,7 +1621,7 @@ struct IPropDataImpl final : IPropData_ {
                 PFN_FREEBUFFER fn_free = free_;
                 auto *pvec = new (std::nothrow) std::vector<SPropProblem>(std::move(probs));
                 if (pvec) {
-                    tt::UnwindUndo p_undo(pvec, [](void *p) { delete static_cast<std::vector<SPropProblem> *>(p); }, true);
+                    tt::UnwindUndo p_undo(pvec, [](void *p) { delete static_cast<std::vector<SPropProblem> *>(p); });
                     LPVOID mem = nullptr;
                     if (call_alloc_((ULONG)tot, &mem) == S_OK && mem) {
                         SPropProblemArray *pa = (SPropProblemArray *)mem;

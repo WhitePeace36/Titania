@@ -2356,7 +2356,7 @@ public:
                     if (hr < 0) return hr;
                     size_t pn = 0, pcap = 0;
                     uint8_t *praw = pic.detach(&pn, &pcap);
-                    tt::UnwindUndo pic_undo(praw, free, /*at_end=*/true);
+                    tt::UnwindUndo pic_undo(praw, free);
                     hr = tt_mf_d3d11_write(tex, 0, praw, d.Width);
                     pic_undo.end();
                     pic.attach(praw, pn, pcap);
@@ -2400,7 +2400,7 @@ public:
         }
         size_t pn = 0, pcap = 0;
         uint8_t *praw = pic.detach(&pn, &pcap);
-        tt::UnwindUndo pic_undo(praw, free, /*at_end=*/true);
+        tt::UnwindUndo pic_undo(praw, free);
         HRESULT hr = tt_mf_d3d11_write(tex, 0, praw, pitch);
         pic_undo.end();
         pic.attach(praw, pn, pcap);
@@ -2428,7 +2428,7 @@ public:
         }
         size_t pn = 0, pcap = 0;
         uint8_t *praw = pic.detach(&pn, &pcap);
-        tt::UnwindUndo pic_undo(praw, free, /*at_end=*/true);
+        tt::UnwindUndo pic_undo(praw, free);
         WICRect rc = { 0, 0, (INT)w, (INT)h };
         IWICBitmapLock_ *lk = nullptr;
         { tt::AppCall app; hr = bmp->Lock(&rc, WICBitmapLockWrite, &lk); }

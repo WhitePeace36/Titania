@@ -2211,7 +2211,7 @@ static WINAPI BOOL tt_PublishStateChangeNotification(HANDLE notify)
     }
     /* Invoke guest callbacks outside the mutex with UnwindUndo to prevent SEH unwind leaks */
     if (!callbacks->empty()) {
-        tt::UnwindUndo undo(callbacks.get(), undo_state_cb_snap, true);
+        tt::UnwindUndo undo(callbacks.get(), undo_state_cb_snap);
         for (const auto &cb : *callbacks) {
             if (!tt_code_callable((const void *)cb.first)) continue;
             tt::AppCall app;
@@ -3897,7 +3897,7 @@ static WINAPI void tt_WilFailureNotifyWatchers(UINT32 failureType, const void *f
         if (!kv.second.suspended && kv.second.cb) snap->push_back({ kv.second.cb, kv.second.ctx });
     pthread_mutex_unlock(&g_wil_lock);
     if (snap->empty()) return;
-    tt::UnwindUndo undo(snap.get(), undo_wil_snap, true);
+    tt::UnwindUndo undo(snap.get(), undo_wil_snap);
     for (const auto &w : *snap) {
         if (!tt_code_callable((const void *)w.first)) continue;
         tt::AppCall app;

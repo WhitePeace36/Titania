@@ -124,7 +124,7 @@ static ADLContextImpl *build(adl_malloc_t alloc)
     if (!tt::checked_mul((size_t)cap, sizeof(tt_gpu_display), &dbytes)) return nullptr;
     tt_gpu_display *d = (tt_gpu_display *)malloc(dbytes);
     if (!d) return nullptr;
-    tt::UnwindUndo d_undo(d, free, true);
+    tt::UnwindUndo d_undo(d, free);
     int nd = tt_gpu_displays(d, cap, true);
     ADLContextImpl *c = new (std::nothrow) ADLContextImpl();
     if (!c) { d_undo.end(); free(d); return nullptr; }
