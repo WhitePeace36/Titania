@@ -579,7 +579,10 @@ void sync_nodes(bool force)
     uint32_t target = 0;
     {
         tt::ScopedLock sl(sync_lock);
-        while (sync_in_progress) pthread_cond_wait(&sync_cv, &sync_lock);
+        while (sync_in_progress) {
+            if (tt_process_only_exiter()) return;
+            tt_cond_wait_look(&sync_cv, &sync_lock);
+        }
         target = __atomic_load_n(&sync_dirty_gen, __ATOMIC_ACQUIRE);
         if (!force && __atomic_load_n(&sync_clean_gen, __ATOMIC_RELAXED) == target) {
             if (__atomic_load_n(&watcher_active, __ATOMIC_ACQUIRE)) return;
@@ -6995,29 +6998,20 @@ static WINAPI DWORD tt_CMP_WaitNoPendingInstallEvents(DWORD timeout)
     if (__atomic_load_n(&pending_installs, __ATOMIC_ACQUIRE) == 0) return 0;
     if (timeout == 0) return 258 /* WAIT_TIMEOUT */;
     if (timeout == 0xFFFFFFFFu /* INFINITE */) {
-        while (__atomic_load_n(&pending_installs, __ATOMIC_ACQUIRE) > 0)
-            pthread_cond_wait(&install_cond, &install_lock);
+        while (__atomic_load_n(&pending_installs, __ATOMIC_ACQUIRE) > 0) {
+            if (tt_process_only_exiter()) return 258u /* WAIT_TIMEOUT */;
+            tt_cond_wait_look(&install_cond, &install_lock);
+        }
         return 0;
     }
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    int64_t add_sec = (int64_t)(timeout / 1000u);
-    int64_t nsec = (int64_t)ts.tv_nsec + (int64_t)(timeout % 1000u) * 1000000LL;
-    if (nsec >= 1000000000LL) { add_sec++; nsec -= 1000000000LL; }
-    int64_t max_sec = (int64_t)std::numeric_limits<time_t>::max();
-    if (add_sec >= max_sec - (int64_t)ts.tv_sec) {
-        ts.tv_sec = std::numeric_limits<time_t>::max();
-        ts.tv_nsec = 999999999L;
-    } else {
-        ts.tv_sec = (time_t)((int64_t)ts.tv_sec + add_sec);
-        ts.tv_nsec = (long)nsec;
-    }
+    int64_t now_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    int64_t add_ns = (int64_t)timeout * 1000000LL;
+    int64_t deadline_ns = (now_ns <= INT64_MAX - add_ns) ? (now_ns + add_ns) : INT64_MAX;
     while (__atomic_load_n(&pending_installs, __ATOMIC_ACQUIRE) > 0) {
-        int rc = pthread_cond_clockwait(&install_cond, &install_lock, CLOCK_MONOTONIC, &ts);
-        if (rc == ETIMEDOUT)
+        if (!tt_cond_wait_look(&install_cond, &install_lock, deadline_ns))
             return __atomic_load_n(&pending_installs, __ATOMIC_ACQUIRE) == 0 ? 0u : 258u /* WAIT_TIMEOUT */;
-        if (rc == EINVAL)
-            return __atomic_load_n(&pending_installs, __ATOMIC_ACQUIRE) == 0 ? 0u : 258u;
     }
     return 0;
 }

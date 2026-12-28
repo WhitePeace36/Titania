@@ -507,6 +507,58 @@ static inline void addref_xl(tt::IUnknown *p)
     if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; p->AddRef(); }
 }
 
+/* Tracks net AddRef/Release on live XmlReaderInputObj/XmlWriterOutputObj during foreign QI probes so
+ * compliant delegating wrappers release their acquired ref while hostile non-AddRefing probes do not UAF. */
+struct XmlQiScope {
+    XmlQiScope *prev = nullptr;
+    struct Entry { const void *obj; int net; };
+    Entry ents[8] = {};
+    int count = 0;
+    void note(const void *obj, int delta)
+    {
+        for (int i = 0; i < count; i++) {
+            if (ents[i].obj == obj) { ents[i].net += delta; return; }
+        }
+        if (delta > 0) {
+            if (count < 8) { ents[count++] = { obj, delta }; return; }
+            for (int i = 0; i < count; i++) {
+                if (ents[i].net <= 0) { ents[i] = { obj, delta }; return; }
+            }
+        }
+    }
+    bool has_net_addref(const void *obj) const
+    {
+        for (int i = 0; i < count; i++)
+            if (ents[i].obj == obj) return ents[i].net > 0;
+        return false;
+    }
+};
+static thread_local XmlQiScope *t_xml_qi_top = nullptr;
+
+static inline void xml_qi_note(const void *obj, int delta)
+{
+    for (XmlQiScope *s = t_xml_qi_top; s; s = s->prev) s->note(obj, delta);
+}
+
+struct XmlQiGuard {
+    XmlQiScope scope;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) XmlQiGuard()
+        : undo([&] { return (void *)(scope.prev = t_xml_qi_top); },
+               [](void *prev) { t_xml_qi_top = static_cast<XmlQiScope *>(prev); })
+    {
+        t_xml_qi_top = &scope;
+    }
+    __attribute__((always_inline)) ~XmlQiGuard()
+    {
+        undo.back();
+        t_xml_qi_top = scope.prev;
+        undo.end();
+    }
+    XmlQiGuard(const XmlQiGuard &) = delete;
+    XmlQiGuard &operator=(const XmlQiGuard &) = delete;
+};
+
 static inline void release_xl(tt::IUnknown *p)
 {
     if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; p->Release(); }
@@ -579,9 +631,16 @@ public:
         tt::ScopedLock l(live_lock());
         live_set().erase(static_cast<const void *>(static_cast<const tt::IUnknown *>(this)));
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI AddRef() override
+    {
+        if (__builtin_expect(t_xml_qi_top != nullptr, 0))
+            xml_qi_note(static_cast<const void *>(static_cast<const tt::IUnknown *>(this)), 1);
+        return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
+    }
     ULONG WINAPI Release() override
     {
+        if (__builtin_expect(t_xml_qi_top != nullptr, 0))
+            xml_qi_note(static_cast<const void *>(static_cast<const tt::IUnknown *>(this)), -1);
         LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
             unpublish();
@@ -690,9 +749,16 @@ public:
         m.erase(static_cast<const void *>(static_cast<const tt::IUnknown *>(this)));
         m.erase(static_cast<const void *>(static_cast<const tt::IUnknown *>(&output_iface_)));
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI AddRef() override
+    {
+        if (__builtin_expect(t_xml_qi_top != nullptr, 0))
+            xml_qi_note(static_cast<const void *>(this), 1);
+        return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
+    }
     ULONG WINAPI Release() override
     {
+        if (__builtin_expect(t_xml_qi_top != nullptr, 0))
+            xml_qi_note(static_cast<const void *>(this), -1);
         LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
             unpublish();
@@ -725,11 +791,17 @@ public:
         if (it == m.end()) return nullptr;
         return it->second->try_addref() ? it->second : nullptr;
     }
+    static const void *live_owner(const void *p)
+    {
+        if (!p) return nullptr;
+        tt::ScopedLock l(live_lock());
+        auto &m = live_map();
+        auto it = m.find(p);
+        return it != m.end() ? static_cast<const void *>(it->second) : nullptr;
+    }
     static bool is_live(const void *p)
     {
-        if (!p) return false;
-        tt::ScopedLock l(live_lock());
-        return live_map().count(p) != 0;
+        return live_owner(p) != nullptr;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1614,11 +1686,15 @@ public:
         tt::IUnknown *ri = nullptr;
         GUID iid_ri = IID_IXmlReaderInput_;
         HRESULT qhr;
-        { tt::AppCall app; qhr = input->QueryInterface(iid_ri, (void **)&ri); }
-        if (SUCCEEDED(qhr) && ri && !XmlReaderInputObj::is_live(ri) && tt_probe_com_iface(ri, 3, true)) {
-            tt::AppCall app;
-            ri->Release();
+        bool ri_release = false;
+        {
+            XmlQiGuard qg;
+            { tt::AppCall app; qhr = input->QueryInterface(iid_ri, (void **)&ri); }
+            if (SUCCEEDED(qhr) && ri)
+                ri_release = !XmlReaderInputObj::is_live(ri) || qg.scope.has_net_addref(ri);
         }
+        if (ri_release)
+            release_xl(ri);
 
         IStream_xl *stm = nullptr;
         GUID iid_stm = IID_IStream_xl;
@@ -3094,11 +3170,17 @@ public:
         tt::IUnknown *wo = nullptr;
         GUID iid_wo = IID_IXmlWriterOutput_;
         HRESULT qhr;
-        { tt::AppCall app; qhr = pOutput->QueryInterface(iid_wo, (void **)&wo); }
-        if (SUCCEEDED(qhr) && wo && !XmlWriterOutputObj::is_live(wo) && tt_probe_com_iface(wo, 3, true)) {
-            tt::AppCall app;
-            wo->Release();
+        bool wo_release = false;
+        {
+            XmlQiGuard qg;
+            { tt::AppCall app; qhr = pOutput->QueryInterface(iid_wo, (void **)&wo); }
+            if (SUCCEEDED(qhr) && wo) {
+                const void *owner = XmlWriterOutputObj::live_owner(wo);
+                wo_release = !owner || qg.scope.has_net_addref(owner);
+            }
         }
+        if (wo_release)
+            release_xl(wo);
 
         IStream_xl *stm = nullptr;
         GUID iid_stm = IID_IStream_xl;

@@ -379,9 +379,11 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
         __atomic_store_n(&classes_live_count, (int)classes.size(), __ATOMIC_RELEASE);
         publish = (ctx & CLSCTX_LOCAL_SERVER) && !(flags & REGCLS_SUSPENDED) && !local_suspended;
     }
+    tt::UnwindUndo reg_undo((void *)(uintptr_t)k, [](void *cookie_id) { tt_CoRevokeClassObject((DWORD)(uintptr_t)cookie_id); });
     if (apt > 0) orpc::prepare_apartment();   /* cross-apartment & cross-process activations run in this STA */
     if (ctx & CLSCTX_LOCAL_SERVER) tt_rpc_server_start();
     if (publish) orpc::publish_class(local_clsid, true);
+    reg_undo.end();
     if (!tt_poke(cookie, k)) {
         tt_CoRevokeClassObject(k);
         return E_INVALIDARG;
@@ -3057,9 +3059,12 @@ public:
         BindCtx *self_;
         tt::UnwindUndo undo_;
         __attribute__((always_inline)) explicit SelfPin(BindCtx *s)
-            : self_(s), undo_(s, [](void *p) { if (p) static_cast<BindCtx *>(p)->Release(); })
+            : self_(nullptr), undo_(nullptr, [](void *p) { if (p) static_cast<BindCtx *>(p)->Release(); })
         {
-            if (self_) self_->AddRef();
+            if (s && s->try_addref()) {
+                self_ = s;
+                undo_.held(s);
+            }
         }
         __attribute__((always_inline)) ~SelfPin()
         {
@@ -3096,6 +3101,7 @@ public:
         struct Batch { std::vector<tt::IUnknown *> v; size_t next = 0; };
         auto *b = new (std::nothrow) Batch();
         if (!b) {
+            SelfPin pin(this);
             for (;;) {
                 tt::IUnknown *o = nullptr;
                 {

@@ -399,10 +399,12 @@ void drain(Apt *a, bool all, WPARAM upto = 0)
     tt::UnwindUndo waits_undo(a, [](void *p) { Apt *ap = (Apt *)p; if (!--ap->waits && ap->free_pending) apt_free(ap); });
     a->waits++;   /* a job may end this apartment (its last window goes, CoUninitialize): it is freed below, not under us */
     for (;;) {
-        pthread_mutex_lock(&a->lock);
-        if (a->q.empty() || (!all && (LONG_PTR)(a->q.front()->seq - upto) > 0)) { pthread_mutex_unlock(&a->lock); break; }
-        Job *j = a->q.front(); a->q.pop_front();
-        pthread_mutex_unlock(&a->lock);
+        Job *j = nullptr;
+        {
+            tt::ScopedLock lk(a->lock);
+            if (a->q.empty() || (!all && (LONG_PTR)(a->q.front()->seq - upto) > 0)) break;
+            j = a->q.front(); a->q.pop_front();
+        }
         {
             tt::UnwindUndo job_undo(j, [](void *p) { Job *jb = (Job *)p; if (!jb->async) jb->complete(1); jb->unref(); });
             j->fn(j->arg);
@@ -462,11 +464,12 @@ post_t post_message;   /* looked up once (hot path, review 103 F13) */
 void apt_free(Apt *a)
 {
     bool abandoned = false;
-    pthread_mutex_lock(&a->lock);
-    while (__atomic_load_n(&a->users, __ATOMIC_ACQUIRE) && !tt_process_only_exiter())
-        tt_cond_wait_look(&a->cond, &a->lock);
-    abandoned = __atomic_load_n(&a->users, __ATOMIC_ACQUIRE) != 0;
-    pthread_mutex_unlock(&a->lock);
+    {
+        tt::ScopedLock lk(a->lock);
+        while (__atomic_load_n(&a->users, __ATOMIC_ACQUIRE) && !tt_process_only_exiter())
+            tt_cond_wait_look(&a->cond, &a->lock);
+        abandoned = __atomic_load_n(&a->users, __ATOMIC_ACQUIRE) != 0;
+    }
     if (abandoned) return;
     tt_thread *me = tt_current();
     for (unsigned spin = 0; me && __atomic_load_n(&me->msg_wake_busy, __ATOMIC_SEQ_CST); spin++) {
@@ -510,11 +513,13 @@ bool run_async(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
     Job *j = new (std::nothrow) Job{ f, arg, fail, 0, 1, 0, true };
     if (!j) { apt_leave(a); return false; }
-    pthread_mutex_lock(&a->lock);
-    bool dead = a->dead;
-    if (!dead) { j->seq = ++a->seq; a->q.push_back(j); }
-    WPARAM seq = j->seq;
-    pthread_mutex_unlock(&a->lock);
+    bool dead;
+    WPARAM seq = 0;
+    {
+        tt::ScopedLock lk(a->lock);
+        dead = a->dead;
+        if (!dead) { j->seq = ++a->seq; a->q.push_back(j); seq = j->seq; }
+    }
     if (!dead) { uint64_t one = 1; (void)!write(a->efd, &one, sizeof one); post(a->hwnd, WM_ORPC, seq, 0); }
     else j->unref();
     apt_leave(a);
@@ -536,11 +541,13 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     /* Heap-allocated refcounted Job: survives TerminateThread on the caller without stack UAF or a->users deadlock. */
     Job *j = new (std::nothrow) Job{ f, arg, fail, 0, 2, 0, false };
     if (!j) { apt_leave(a); return E_OUTOFMEMORY; }
-    pthread_mutex_lock(&a->lock);
-    bool dead = a->dead;
-    if (!dead) { j->seq = ++a->seq; a->q.push_back(j); }
-    WPARAM seq = j->seq;
-    pthread_mutex_unlock(&a->lock);
+    bool dead;
+    WPARAM seq = 0;
+    {
+        tt::ScopedLock lk(a->lock);
+        dead = a->dead;
+        if (!dead) { j->seq = ++a->seq; a->q.push_back(j); seq = j->seq; }
+    }
     if (!dead) {
         uint64_t one = 1; (void)!write(a->efd, &one, sizeof one);
         post(a->hwnd, WM_ORPC, seq, 0);
@@ -643,11 +650,11 @@ void drop_export_now(void *arg)
     delete e;
 }
 /* the last reference went: forget the object and release it in its apartment; exp_lock held, dropped */
-void unexport_locked(Export *e, bool sync_drop = false)
+void unexport_locked(Export *e, tt::ScopedLock &lk, bool sync_drop = false)
 {
     exports->erase(e->oid);
     by_identity->erase(e->identity);
-    pthread_mutex_unlock(&exp_lock);
+    lk.unlock();
     /* posted unless sync_drop (M_RELEASE_SYNC): a dispatcher waiting for an unpumped STA on async M_RELEASE
      * held up later messages (review 103 R4 follow-up) */
     if (sync_drop) {
@@ -659,27 +666,27 @@ void hold_locked(Export *e) { e->holds++; e->total++; }
 /* its end; exp_lock held, dropped. An object whose apartment ended meanwhile was disconnected by
  * apartment_ended: the last holder frees the record (bug, review 103 F3: apartment_ended freed it under
  * the holder, which then wrote to freed memory) */
-void unhold_locked(Export *e)
+void unhold_locked(Export *e, tt::ScopedLock &lk)
 {
     e->holds--;
     if (e->disconnected) {
         bool last = e->released && !e->holds;
-        pthread_mutex_unlock(&exp_lock);
+        lk.unlock();
         if (last) free_export(e);
         return;
     }
-    if (--e->total <= 0) unexport_locked(e); else pthread_mutex_unlock(&exp_lock);
+    if (--e->total <= 0) unexport_locked(e, lk); else lk.unlock();
 }
 static constexpr DWORD TABLE_BUCKET = 0xFFFFFFFFu;   /* REF_TABLE marshal refs (isolated from bucket 0 M_CLAIM) */
 void watch_client(DWORD pid);
 /* count n references of pid (negative: release); exp_lock held, dropped */
-void adjust_locked(Export *e, DWORD pid, int32_t n, bool sync_drop = false)
+void adjust_locked(Export *e, tt::ScopedLock &lk, DWORD pid, int32_t n, bool sync_drop = false)
 {
     int32_t &r = refs_of(e, pid);
     if (n < 0 && r < -n) n = -r;   /* a client never releases more than it held */
     r += n; e->total += n;
-    if (e->total <= 0) { unexport_locked(e, sync_drop); return; }
-    pthread_mutex_unlock(&exp_lock);
+    if (e->total <= 0) { unexport_locked(e, lk, sync_drop); return; }
+    lk.unlock();
     if (n > 0 && pid) watch_client(pid);
 }
 Export *find_export_locked(uint64_t oid)
@@ -720,6 +727,7 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
         pin_undo.end();
     }
     unpin_export(e, self);
+    tt::UnwindUndo id_undo(id, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
     if (upgrade_ec) {
         tt_extconn_acquire(id, iid);
         bool upgraded = false, disc = false;
@@ -733,17 +741,19 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
             }
         }
         if (!upgraded) tt_extconn_release(id, iid);
+        id_undo.end();
         { tt::AppCall app; id->Release(); }
         if (disc) { *hr = RPC_E_DISCONNECTED_; return false; }
         return true;
     }
     const Iface *d = lookup(iid);
-    if (!d) { { tt::AppCall app; id->Release(); } *hr = E_NOINTERFACE; return false; }
+    if (!d) { id_undo.end(); { tt::AppCall app; id->Release(); } *hr = E_NOINTERFACE; return false; }
     tt::IUnknown *itf = nullptr;
     GUID giid = iid;
     { tt::AppCall app; *hr = id->QueryInterface(giid, (void **)&itf); }
-    if (*hr < 0 || !itf) { { tt::AppCall app; id->Release(); } if (*hr >= 0) *hr = E_NOINTERFACE; return false; }
+    if (*hr < 0 || !itf) { id_undo.end(); { tt::AppCall app; id->Release(); } if (*hr >= 0) *hr = E_NOINTERFACE; return false; }
     tt::IUnknown *dup = itf;
+    tt::UnwindUndo dup_undo(dup, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
     bool added = false;
     if (extconn) tt_extconn_acquire(id, iid);
     {
@@ -760,13 +770,14 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
             if (!ei) { *hr = E_OUTOFMEMORY; }
             else {
                 e->itfs.push_back(ei);
-                if (!reuse_id) dup = nullptr;
+                if (!reuse_id) { dup = nullptr; dup_undo.end(); }
                 added = true;
             }
         }
     }
     if (extconn && !added) tt_extconn_release(id, iid);
-    if (dup) { tt::AppCall app; dup->Release(); }
+    if (dup) { dup_undo.end(); { tt::AppCall app; dup->Release(); } }
+    id_undo.end();
     { tt::AppCall app; id->Release(); }
     return *hr >= 0;
 }
@@ -784,11 +795,11 @@ void client_died(DWORD pid)
 {
     TT_TRACE("orpc: client %u is gone: dropping its references\n", pid);
     for (;;) {
-        pthread_mutex_lock(&exp_lock);
+        tt::ScopedLock lk(exp_lock);
         Export *hit = nullptr;
         if (exports) for (auto &kv : *exports) for (auto &r : kv.second->refs) if (r.first == pid && r.second > 0) hit = kv.second;
-        if (!hit) { pthread_mutex_unlock(&exp_lock); return; }
-        adjust_locked(hit, pid, -refs_of(hit, pid));
+        if (!hit) return;
+        adjust_locked(hit, lk, pid, -refs_of(hit, pid));
     }
 }
 typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
@@ -2109,8 +2120,8 @@ void qi_job(void *a)
 
 void export_unhold_cb(void *p)
 {
-    pthread_mutex_lock(&exp_lock);
-    unhold_locked((Export *)p);
+    tt::ScopedLock lk(exp_lock);
+    unhold_locked((Export *)p, lk);
 }
 
 void serve(Conn &c, DWORD client)
@@ -2127,8 +2138,10 @@ void serve(Conn &c, DWORD client)
             HRESULT hr = S_OK;
             tt::IUnknown *obj = tt_com_remote_class(h.iid, iid, &apt, &hr);
             if (obj) {
+                tt::UnwindUndo obj_undo(obj, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
                 ObjRef ref;
                 hr = tt_orpc_export_class(obj, iid, client, apt, &ref);
+                obj_undo.end();
                 { tt::AppCall app; obj->Release(); }
                 if (hr >= 0) {
                     w.v(ref);
@@ -2141,14 +2154,18 @@ void serve(Conn &c, DWORD client)
             break;
         }
         case M_CALL: {
-            pthread_mutex_lock(&exp_lock);
-            Export *e = find_export_locked(h.oid);
+            Export *e = nullptr;
             const ExportItf *x = nullptr;
-            if (e) for (ExportItf *i : e->itfs) if (i->iid == h.iid) x = i;
-            long apt = e ? e->apt : 0;
-            bool was_disc = !e && disc_oids.count(h.oid) != 0;
-            if (e) hold_locked(e);   /* kept for the call */
-            pthread_mutex_unlock(&exp_lock);
+            long apt = 0;
+            bool was_disc = false;
+            {
+                tt::ScopedLock lk(exp_lock);
+                e = find_export_locked(h.oid);
+                if (e) for (ExportItf *i : e->itfs) if (i->iid == h.iid) x = i;
+                apt = e ? e->apt : 0;
+                was_disc = !e && disc_oids.count(h.oid) != 0;
+                if (e) hold_locked(e);   /* kept for the call */
+            }
             tt::UnwindUndo hold_undo(e, export_unhold_cb);
             bool replied = false;
             bool send_ok = true;
@@ -2164,7 +2181,7 @@ void serve(Conn &c, DWORD client)
                 if (st < 0) msg_start(w);
                 send_ok = send_msg(c.fd, w, M_REPLY, h.oid, h.iid, h.method, 0, st);
             }
-            if (e) { pthread_mutex_lock(&exp_lock); hold_undo.end(); unhold_locked(e); }
+            if (e) { tt::ScopedLock lk(exp_lock); hold_undo.end(); unhold_locked(e, lk); }
             if (!send_ok) return;
             break;
         }
@@ -2172,51 +2189,58 @@ void serve(Conn &c, DWORD client)
             /* bug (review 103 F11): the count was unchecked (INT_MIN, negative releases) and any peer could
              * drop another client's references: only its own or those of marshal data */
             if (h.aux && h.aux <= 65535 && (!h.method || h.method == TABLE_BUCKET || h.method == client)) {
-                pthread_mutex_lock(&exp_lock);
+                tt::ScopedLock lk(exp_lock);
                 Export *e = find_export_locked(h.oid);
-                if (e) adjust_locked(e, h.method, -(int32_t)h.aux, h.type == M_RELEASE_SYNC); else pthread_mutex_unlock(&exp_lock);
+                if (e) adjust_locked(e, lk, h.method, -(int32_t)h.aux, h.type == M_RELEASE_SYNC);
             }
             if (h.type == M_RELEASE_SYNC && !send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, S_OK)) return;
             break;
         }
         case M_ADDREF: case M_CLAIM: {
-            pthread_mutex_lock(&exp_lock);
-            Export *e = find_export_locked(h.oid);
-            if (!e) { pthread_mutex_unlock(&exp_lock); st = CO_E_OBJNOTCONNECTED_; }
-            else if (h.type == M_CLAIM) {
-                int32_t &u = refs_of(e, 0);
-                if (u <= 0) { pthread_mutex_unlock(&exp_lock); st = CO_E_OBJNOTCONNECTED_; }
-                else { u--; refs_of(e, client)++; pthread_mutex_unlock(&exp_lock); watch_client(client); }
-            } else if (!h.aux || h.aux > 65535 || e->total > INT32_MAX - 65536) { pthread_mutex_unlock(&exp_lock); st = E_INVALIDARG; }
-            else adjust_locked(e, h.method, (int32_t)h.aux);
+            {
+                tt::ScopedLock lk(exp_lock);
+                Export *e = find_export_locked(h.oid);
+                if (!e) { st = CO_E_OBJNOTCONNECTED_; }
+                else if (h.type == M_CLAIM) {
+                    int32_t &u = refs_of(e, 0);
+                    if (u <= 0) { st = CO_E_OBJNOTCONNECTED_; }
+                    else { u--; refs_of(e, client)++; lk.unlock(); watch_client(client); }
+                } else if (!h.aux || h.aux > 65535 || e->total > INT32_MAX - 65536) { st = E_INVALIDARG; }
+                else adjust_locked(e, lk, h.method, (int32_t)h.aux);
+            }
             if (!send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, st)) return;
             break;
         }
         case M_QI: {
-            pthread_mutex_lock(&exp_lock);
-            Export *e = find_export_locked(h.oid);
-            if (!e) {
-                bool was_disc = disc_oids.count(h.oid) != 0;
-                pthread_mutex_unlock(&exp_lock);
-                st = was_disc ? RPC_E_DISCONNECTED_ : CO_E_OBJNOTCONNECTED_;
-            } else {
-                bool already = false;
-                for (ExportItf *x : e->itfs) if (x->iid == h.iid && x->extconn) { already = true; break; }
-                if (already) {
-                    pthread_mutex_unlock(&exp_lock);
-                    st = S_OK;
+            Export *e = nullptr;
+            long apt = 0;
+            bool need_qi = false;
+            {
+                tt::ScopedLock lk(exp_lock);
+                e = find_export_locked(h.oid);
+                if (!e) {
+                    bool was_disc = disc_oids.count(h.oid) != 0;
+                    st = was_disc ? RPC_E_DISCONNECTED_ : CO_E_OBJNOTCONNECTED_;
                 } else {
-                    hold_locked(e);
-                    long apt = e->apt;
-                    pthread_mutex_unlock(&exp_lock);
-                    tt::UnwindUndo hold_undo(e, export_unhold_cb);
-                    QiJob q{ e, h.iid, S_OK };
-                    HRESULT hr = run_in(apt, qi_job, &q);   /* QueryInterface in the object's apartment */
-                    st = hr < 0 ? hr : q.hr;
-                    pthread_mutex_lock(&exp_lock);
-                    hold_undo.end();
-                    unhold_locked(e);
+                    bool already = false;
+                    for (ExportItf *x : e->itfs) if (x->iid == h.iid && x->extconn) { already = true; break; }
+                    if (already) {
+                        st = S_OK;
+                    } else {
+                        hold_locked(e);
+                        apt = e->apt;
+                        need_qi = true;
+                    }
                 }
+            }
+            if (need_qi) {
+                tt::UnwindUndo hold_undo(e, export_unhold_cb);
+                QiJob q{ e, h.iid, S_OK };
+                HRESULT hr = run_in(apt, qi_job, &q);   /* QueryInterface in the object's apartment */
+                st = hr < 0 ? hr : q.hr;
+                tt::ScopedLock lk(exp_lock);
+                hold_undo.end();
+                unhold_locked(e, lk);
             }
             if (!send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, st < 0 ? st : S_OK)) return;
             break;
@@ -2266,48 +2290,53 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     GUID giid = IID_IUnknown;
     { tt::AppCall app; qhr = itf->QueryInterface(giid, (void **)&id); }
     if (qhr < 0 || !id) return E_NOINTERFACE;
+    tt::UnwindUndo id_undo(id, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
     long apt = export_apt_override != -2 ? export_apt_override : tt_com_apartment();
     if (apt < 0) apt = 0;
     if (apt > 0 && apt == tt_com_apartment()) sta_here();
-    pthread_mutex_lock(&exp_lock);
-    if (!exports) {
-        auto *ex = new (std::nothrow) std::unordered_map<uint64_t, Export *>;
-        auto *bi = new (std::nothrow) std::unordered_map<tt::IUnknown *, uint64_t>;
-        if (!ex || !bi) { delete ex; delete bi; pthread_mutex_unlock(&exp_lock); safe_release(id); return E_OUTOFMEMORY; }
-        exports = ex; by_identity = bi;
-        uint64_t r = 0;
-        if (!tt_getrandom_full(&r, sizeof r))
-            r = ((uint64_t)getpid() << 32) ^ (uint64_t)tt_monotonic_100ns();
-        next_oid = (r & ~(1ull << 63)) | 1;   /* bug (review 103 F11): 1 in every process */
-    }
     Export *e = nullptr;
     tt::IUnknown *drop_id = nullptr;
-    auto it = by_identity->find(id);
-    if (it != by_identity->end()) { e = (*exports)[it->second]; drop_id = id; }
-    else {
-        e = new (std::nothrow) Export{ next_oid++, id, apt, {}, {}, 0, 0, false, false };   /* keeps the identity's reference */
-        if (!e) { pthread_mutex_unlock(&exp_lock); safe_release(id); return E_OUTOFMEMORY; }
-        if (!next_oid) next_oid = 1;
-        (*exports)[e->oid] = e; (*by_identity)[id] = e->oid;
+    {
+        tt::ScopedLock lk(exp_lock);
+        if (!exports) {
+            auto *ex = new (std::nothrow) std::unordered_map<uint64_t, Export *>;
+            auto *bi = new (std::nothrow) std::unordered_map<tt::IUnknown *, uint64_t>;
+            if (!ex || !bi) { delete ex; delete bi; lk.unlock(); id_undo.end(); safe_release(id); return E_OUTOFMEMORY; }
+            exports = ex; by_identity = bi;
+            uint64_t r = 0;
+            if (!tt_getrandom_full(&r, sizeof r))
+                r = ((uint64_t)getpid() << 32) ^ (uint64_t)tt_monotonic_100ns();
+            next_oid = (r & ~(1ull << 63)) | 1;   /* bug (review 103 F11): 1 in every process */
+        }
+        auto it = by_identity->find(id);
+        if (it != by_identity->end()) { e = (*exports)[it->second]; drop_id = id; }
+        else {
+            e = new (std::nothrow) Export{ next_oid++, id, apt, {}, {}, 0, 0, false, false };   /* keeps the identity's reference */
+            if (!e) { lk.unlock(); id_undo.end(); safe_release(id); return E_OUTOFMEMORY; }
+            if (!next_oid) next_oid = 1;
+            (*exports)[e->oid] = e; (*by_identity)[id] = e->oid;
+        }
+        hold_locked(e);
     }
-    hold_locked(e);
-    pthread_mutex_unlock(&exp_lock);
+    id_undo.end();
     tt::UnwindUndo hold_undo(e, export_unhold_cb);
     if (drop_id) safe_release(drop_id);
     HRESULT hr = S_OK;
     bool ok = export_itf_add(e, iid, &hr, extconn);
-    pthread_mutex_lock(&exp_lock);
-    if (ok && !e->disconnected) {
-        out->pid = (DWORD)getpid(); out->oid = e->oid;
-        DWORD bucket = dest;
-        if (!dest) {
-            out->flags = table ? REF_TABLE : REF_UNCLAIMED;
-            if (table) bucket = TABLE_BUCKET;
-        }
-        refs_of(e, bucket)++; e->total++;
-    } else if (ok) hr = RPC_E_DISCONNECTED_;
-    hold_undo.end();
-    unhold_locked(e);
+    {
+        tt::ScopedLock lk(exp_lock);
+        if (ok && !e->disconnected) {
+            out->pid = (DWORD)getpid(); out->oid = e->oid;
+            DWORD bucket = dest;
+            if (!dest) {
+                out->flags = table ? REF_TABLE : REF_UNCLAIMED;
+                if (table) bucket = TABLE_BUCKET;
+            }
+            refs_of(e, bucket)++; e->total++;
+        } else if (ok) hr = RPC_E_DISCONNECTED_;
+        hold_undo.end();
+        unhold_locked(e, lk);
+    }
     if (ok && hr >= 0) watch_client(dest);
     return hr;
 }
@@ -2316,10 +2345,10 @@ void orpc::unexport_ref(const ObjRef &ref, DWORD dest)
 {
     if (ref.flags & REF_SENDER) { if (ref.pid != (DWORD)getpid()) oneway(ref.pid, M_RELEASE, ref.oid, (DWORD)getpid(), 1); return; }
     if (ref.pid != (DWORD)getpid() || (ref.flags & REF_NOREF)) return;
-    pthread_mutex_lock(&exp_lock);
+    tt::ScopedLock lk(exp_lock);
     Export *e = find_export_locked(ref.oid);
     DWORD bucket = (ref.flags & REF_TABLE) ? TABLE_BUCKET : (ref.flags & REF_UNCLAIMED) ? 0 : dest;
-    if (e) adjust_locked(e, bucket, -1); else pthread_mutex_unlock(&exp_lock);
+    if (e) adjust_locked(e, lk, bucket, -1);
 }
 
 namespace {
@@ -2332,43 +2361,49 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
     *out = nullptr;
     auto release_sender_ref = [&]() {
         if (ref.pid == (DWORD)getpid() && (ref.flags & REF_SENDER) && from) {
-            pthread_mutex_lock(&exp_lock);
+            tt::ScopedLock lk(exp_lock);
             Export *ex = find_export_locked(ref.oid);
-            if (ex) adjust_locked(ex, from, -1);
-            else pthread_mutex_unlock(&exp_lock);
+            if (ex) adjust_locked(ex, lk, from, -1);
         }
     };
     long cur_apt = tt_com_apartment();
     if (ref.pid == (DWORD)getpid()) {   /* our own object came back */
-        pthread_mutex_lock(&exp_lock);
-        Export *e = find_export_locked(ref.oid);
-        if (!e) { pthread_mutex_unlock(&exp_lock); return CO_E_OBJNOTCONNECTED_; }
-        if (e->apt == cur_apt) {
-            bool unclaimed = (ref.flags & REF_UNCLAIMED) && !(ref.flags & (REF_NOREF | REF_TABLE | REF_SENDER));
-            if (unclaimed) {
-                int32_t &u = refs_of(e, 0);
-                if (u <= 0) { pthread_mutex_unlock(&exp_lock); return CO_E_OBJNOTCONNECTED_; }
-                u--; e->total--;
+        Export *e = nullptr;
+        bool unclaimed = false;
+        OwnQi q{};
+        bool same_apt = false;
+        {
+            tt::ScopedLock lk(exp_lock);
+            e = find_export_locked(ref.oid);
+            if (!e) return CO_E_OBJNOTCONNECTED_;
+            if (e->apt == cur_apt) {
+                unclaimed = (ref.flags & REF_UNCLAIMED) && !(ref.flags & (REF_NOREF | REF_TABLE | REF_SENDER));
+                if (unclaimed) {
+                    int32_t &u = refs_of(e, 0);
+                    if (u <= 0) return CO_E_OBJNOTCONNECTED_;
+                    u--; e->total--;
+                }
+                hold_locked(e);
+                q = OwnQi{ e->identity, iid, out, E_NOINTERFACE };
+                same_apt = true;
             }
-            hold_locked(e);
-            OwnQi q{ e->identity, iid, out, E_NOINTERFACE };
-            pthread_mutex_unlock(&exp_lock);
+        }
+        if (same_apt) {
             tt::UnwindUndo hold_undo(e, export_unhold_cb);
             /* bug (review 103 F7): QueryInterface ran under exp_lock, on this thread whatever the object's
              * apartment: now outside the lock, in its apartment */
             HRESULT hr = run_in(e->apt, own_qi, &q);
             if (hr >= 0) hr = q.hr;
-            pthread_mutex_lock(&exp_lock);
+            tt::ScopedLock lk(exp_lock);
             if (!unclaimed && !(ref.flags & (REF_NOREF | REF_TABLE)) && !e->disconnected) {
                 DWORD bucket = (ref.flags & REF_SENDER) ? from : (DWORD)getpid();
                 int32_t &r = refs_of(e, bucket);
                 if (r > 0) { r--; e->total--; }   /* the reference the data carried; the hold keeps total above 0 */
             }
             hold_undo.end();
-            unhold_locked(e);
+            unhold_locked(e, lk);
             return hr;
         }
-        pthread_mutex_unlock(&exp_lock);
     }
     ProxyMgr *m = nullptr;
     if (!(ref.flags & REF_UNCLAIMED)) {
@@ -2438,9 +2473,9 @@ void orpc::drop_ref(const ObjRef &ref)
     if (ref.flags & REF_NOREF) return;
     DWORD bucket = (ref.flags & REF_TABLE) ? TABLE_BUCKET : (ref.flags & REF_UNCLAIMED) ? 0 : (DWORD)getpid();
     if (ref.pid == (DWORD)getpid()) {
-        pthread_mutex_lock(&exp_lock);
+        tt::ScopedLock lk(exp_lock);
         Export *e = find_export_locked(ref.oid);
-        if (e) adjust_locked(e, bucket, -1); else pthread_mutex_unlock(&exp_lock);
+        if (e) adjust_locked(e, lk, bucket, -1);
         return;
     }
     oneway(ref.pid, M_RELEASE, ref.oid, bucket, 1);
@@ -2975,10 +3010,11 @@ void teardown_exports(std::vector<Export *> &gone, bool release_extconn)
         }
         for (tt::IUnknown *u : drop) safe_release(u);
     }
-    pthread_mutex_lock(&exp_lock);
     std::vector<Export *> unheld;
-    for (Export *e : gone) { e->released = true; if (!e->holds) unheld.push_back(e); }
-    pthread_mutex_unlock(&exp_lock);
+    {
+        tt::ScopedLock lk(exp_lock);
+        for (Export *e : gone) { e->released = true; if (!e->holds) unheld.push_back(e); }
+    }
     for (Export *e : unheld) free_export(e);
 }
 }
@@ -3050,10 +3086,11 @@ void orpc::apartment_ended(long apt)
              * server that exits right after it cut off the answer its dispatcher was still to send) */
             for (;;) {
                 Job *j = nullptr;
-                pthread_mutex_lock(&a->lock);
-                if (!a->q.empty()) { j = a->q.front(); a->q.pop_front(); }
-                else { a->dead = true; pthread_cond_broadcast(&a->cond); }   /* with the lock: nothing is posted after the last check */
-                pthread_mutex_unlock(&a->lock);
+                {
+                    tt::ScopedLock lk(a->lock);
+                    if (!a->q.empty()) { j = a->q.front(); a->q.pop_front(); }
+                    else { a->dead = true; pthread_cond_broadcast(&a->cond); }   /* with the lock: nothing is posted after the last check */
+                }
                 if (!j) break;
                 if (j->async) { (j->fail ? j->fail : j->fn)(j->arg); j->unref(); continue; }
                 if (j->fail) { j->fail(j->arg); j->complete(1); }
@@ -3065,18 +3102,19 @@ void orpc::apartment_ended(long apt)
     /* Windows disconnects the apartment's objects: their stubs go, clients see RPC_E_DISCONNECTED. A
      * dispatcher that holds one for a call (queued here, failing now) frees the record when it is done. */
     std::vector<Export *> gone;
-    pthread_mutex_lock(&exp_lock);
-    if (exports)
-        for (auto it = exports->begin(); it != exports->end();) {
-            Export *e = it->second;
-            if (e->apt != apt) { ++it; continue; }
-            by_identity->erase(e->identity);
-            record_disc_oid_locked(e->oid);
-            it = exports->erase(it);
-            e->disconnected = true;
-            gone.push_back(e);
-        }
-    pthread_mutex_unlock(&exp_lock);
+    {
+        tt::ScopedLock lk(exp_lock);
+        if (exports)
+            for (auto it = exports->begin(); it != exports->end();) {
+                Export *e = it->second;
+                if (e->apt != apt) { ++it; continue; }
+                by_identity->erase(e->identity);
+                record_disc_oid_locked(e->oid);
+                it = exports->erase(it);
+                e->disconnected = true;
+                gone.push_back(e);
+            }
+    }
     if (!gone.empty()) teardown_exports(gone, true);
     if (a) {
         fn<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")(a->hwnd);

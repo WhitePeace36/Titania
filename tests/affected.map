@@ -19673,3 +19673,14 @@ src/dcomp_animator.inc                ^test_h25_gfx_p0_1440\b
 src/opengl.cpp                        ^test_h25_gfx_p0_1440\b
 src/d3dkmt.cpp                        ^test_h25_gfx_p0_1440\b
 tests/test_h25_gfx_p0_1440.c          ^test_h25_gfx_p0_1440\b
+src/misc.cpp                          ^test_h25_com_p0_1440\b
+src/uiautomation.cpp                  ^test_h25_com_p0_1440\b
+src/winrt_classes_ext.cpp             ^test_h25_com_p0_1440\b
+src/opcservices.cpp                   ^test_h25_com_p0_1440\b
+src/com_runtime.cpp                   ^test_h25_com_p0_1440\b
+src/orpc.cpp                          ^test_h25_com_p0_1440\b
+src/devenum.cpp                       ^test_h25_com_p0_1440\b
+src/redist.cpp                        ^test_h25_com_p0_1440\b
+src/oleaut32_ext.cpp                  ^test_h25_com_p0_1440\b
+src/xmllite.cpp                       ^test_h25_com_p0_1440\b
+tests/test_h25_com_p0_1440.c          ^test_h25_com_p0_1440\b

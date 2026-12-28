@@ -3757,55 +3757,101 @@ struct DispTypeInfoImpl final : ITypeInfo {
 static WINAPI HRESULT tt_CreateDispTypeInfo(INTERFACEDATA_ *pidata, LCID lcid, ITypeInfo **pptinfo)
 {
     if (!pptinfo) return E_INVALIDARG;
+    if (!tt_mem_writable(pptinfo, sizeof *pptinfo)) return E_POINTER;
     *pptinfo = nullptr;
     /* Windows stores pidata lazily without dereferencing it at creation time. */
-    bool have_data = pidata && tt_mem_readable(pidata, sizeof(*pidata));
-    if (have_data) {
-        if (pidata->cMembers && !pidata->pmethdata) return E_INVALIDARG;
-        if (pidata->cMembers && !tt_probe_read_array(pidata->pmethdata, pidata->cMembers, sizeof(METHODDATA_)))
+    INTERFACEDATA_ idata = {};
+    bool have_data = pidata && tt_peek_copy(&idata, pidata, sizeof(idata));
+    if (have_data && idata.cMembers && !idata.pmethdata) return E_INVALIDARG;
+
+    auto read_disp_wstr = [](const WCHAR *src, std::basic_string<WCHAR> &dst, bool &oom) -> bool {
+        dst.clear();
+        if (!src) return true;
+        size_t len = 0;
+        if (!tt_peek_len(src, &len)) return false;
+        if (!len) return true;
+        size_t bytes = 0;
+        if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt::try_str_reset_resize(dst, len)) { oom = true; return false; }
+        if (!tt_peek_copy(&dst[0], src, bytes)) { dst.clear(); return false; }
+        return true;
+    };
+
+    DispTypeInfoImpl *ti = new (std::nothrow) DispTypeInfoImpl(lcid);
+    if (!ti) return E_OUTOFMEMORY;
+
+    if (have_data && idata.cMembers) {
+        size_t mbytes = 0;
+        if (!tt_probe_read_array(idata.pmethdata, idata.cMembers, sizeof(METHODDATA_)) ||
+            !tt::checked_mul((size_t)idata.cMembers, sizeof(METHODDATA_), &mbytes)) {
             have_data = false;
-        if (have_data) {
-            for (UINT i = 0; i < pidata->cMembers; i++) {
-                const METHODDATA_ &md = pidata->pmethdata[i];
-                if (md.cArgs && !md.ppdata) return E_INVALIDARG;
-                size_t slen = 0;
-                if (md.szName && !tt_peek_len(md.szName, &slen)) { have_data = false; break; }
-                if (md.cArgs && !tt_probe_read_array(md.ppdata, md.cArgs, sizeof(PARAMDATA_))) { have_data = false; break; }
-                for (UINT k = 0; k < md.cArgs; k++) {
-                    if (md.ppdata[k].szName && !tt_peek_len(md.ppdata[k].szName, &slen)) {
+        } else {
+            std::vector<METHODDATA_> msnap;
+            if (!tt::try_vec_grow(msnap, idata.cMembers) || !tt::try_vec_grow(ti->methods, idata.cMembers)) {
+                ti->Release();
+                return E_OUTOFMEMORY;
+            }
+            msnap.resize(idata.cMembers);
+            if (!tt_peek_copy(msnap.data(), idata.pmethdata, mbytes)) {
+                have_data = false;
+            } else {
+                std::vector<PARAMDATA_> psnap;
+                for (UINT i = 0; i < idata.cMembers; i++) {
+                    const METHODDATA_ &md = msnap[i];
+                    if (md.cArgs && !md.ppdata) { ti->Release(); return E_INVALIDARG; }
+                    DispMethodCopy c = {};
+                    bool oom = false;
+                    if (!read_disp_wstr(md.szName, c.name, oom)) {
+                        if (oom) { ti->Release(); return E_OUTOFMEMORY; }
                         have_data = false;
                         break;
                     }
+                    c.dispid = md.dispid;
+                    c.iMeth = md.iMeth;
+                    c.cc = md.cc;
+                    c.wFlags = md.wFlags;
+                    c.vtReturn = md.vtReturn;
+                    if (md.cArgs) {
+                        size_t pbytes = 0;
+                        if (!tt_probe_read_array(md.ppdata, md.cArgs, sizeof(PARAMDATA_)) ||
+                            !tt::checked_mul((size_t)md.cArgs, sizeof(PARAMDATA_), &pbytes)) {
+                            have_data = false;
+                            break;
+                        }
+                        if (!tt::try_vec_grow(psnap, md.cArgs) || !tt::try_vec_grow(c.params, md.cArgs)) {
+                            ti->Release();
+                            return E_OUTOFMEMORY;
+                        }
+                        psnap.resize(md.cArgs);
+                        if (!tt_peek_copy(psnap.data(), md.ppdata, pbytes)) {
+                            have_data = false;
+                            break;
+                        }
+                        for (UINT k = 0; k < md.cArgs; k++) {
+                            DispMethodCopy::P p = {};
+                            if (!read_disp_wstr(psnap[k].szName, p.name, oom)) {
+                                if (oom) { ti->Release(); return E_OUTOFMEMORY; }
+                                have_data = false;
+                                break;
+                            }
+                            p.vt = psnap[k].vt;
+                            c.params.push_back(std::move(p));
+                        }
+                        if (!have_data) break;
+                    }
+                    ti->methods.push_back(std::move(c));
                 }
-                if (!have_data) break;
             }
         }
+        if (!have_data) ti->methods.clear();
     }
-    DispTypeInfoImpl *ti = new (std::nothrow) DispTypeInfoImpl(lcid);
-    if (!ti) return E_OUTOFMEMORY;
-    UINT count = have_data ? pidata->cMembers : 0;
-    ti->methods.reserve(count);
-    for (UINT i = 0; i < count; i++) {
-        const METHODDATA_ &md = pidata->pmethdata[i];
-        DispMethodCopy c = {};
-        if (md.szName) c.name = md.szName;
-        c.dispid = md.dispid;
-        c.iMeth = md.iMeth;
-        c.cc = md.cc;
-        c.wFlags = md.wFlags;
-        c.vtReturn = md.vtReturn;
-        for (UINT k = 0; k < md.cArgs; k++) {
-            DispMethodCopy::P p = {};
-            if (md.ppdata[k].szName) p.name = md.ppdata[k].szName;
-            p.vt = md.ppdata[k].vt;
-            c.params.push_back(std::move(p));
-        }
-        ti->methods.push_back(std::move(c));
-    }
+
     DispTypeInfoImpl *coclass = new (std::nothrow) DispTypeInfoImpl(lcid);
     if (!coclass) { ti->Release(); return E_OUTOFMEMORY; }
     coclass->iface = ti;
-    *pptinfo = coclass;
+    if (!tt_poke(pptinfo, static_cast<ITypeInfo *>(coclass))) {
+        coclass->Release();
+        return E_POINTER;
+    }
     tt_set_last_error(0);
     return S_OK;
 }

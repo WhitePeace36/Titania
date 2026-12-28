@@ -2856,10 +2856,22 @@ public:
     HRESULT WINAPI GetSignaturePartName(IOpcPartUri **signaturePartName) override
     {
         if (!probe_out(signaturePartName)) return E_POINTER;
-        if (!uri_) return E_FAIL;
-        if (!tt::com_addref_safe(uri_.get())) return E_FAIL;
-        *signaturePartName = uri_.get();
-        return S_OK;
+        IOpcPartUri *u = uri_.get();
+        if (!u) return E_FAIL;
+        AddRef();
+        tt::UnwindUndo self_u(this, [](void *p) { static_cast<OpcDigitalSignatureObj *>(p)->Release(); });
+        HRESULT hr = E_FAIL;
+        if (tt::com_addref_safe(u)) {
+            if (tt_poke(signaturePartName, u)) {
+                hr = S_OK;
+            } else {
+                tt::com_release_safe(u);
+                hr = E_POINTER;
+            }
+        }
+        self_u.end();
+        Release();
+        return hr;
     }
 
     HRESULT WINAPI GetSignatureMethod(WCHAR **signatureMethod) override

@@ -1095,12 +1095,20 @@ UiaReserved g_uia_mixed, g_uia_not_supported;
 pthread_mutex_t g_uia_lock = PTHREAD_MUTEX_INITIALIZER;
 LONG g_event_listener_count = 0;
 
+static void uia_unwind_release(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+
 /* Host-side atomically refcounted wrapper around IRawElementProviderSimple_ so
  * g_uia_lock can safely clone/detach references with pure atomic ops (zero guest COM calls under lock). */
 struct ProviderHolder {
     LONG refs = 1;
     IRawElementProviderSimple_ *prov = nullptr;
-    explicit ProviderHolder(IRawElementProviderSimple_ *p) : prov(p) { if (prov && !tt::com_addref_safe(prov)) prov = nullptr; }
+    static ProviderHolder *create(IRawElementProviderSimple_ *p)
+    {
+        bool held = p && tt::com_addref_safe(p);
+        ProviderHolder *h = new (std::nothrow) ProviderHolder(held ? p : nullptr);
+        if (!h && held) tt::com_release_safe(p);
+        return h;
+    }
     void add_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release()
     {
@@ -1110,9 +1118,11 @@ struct ProviderHolder {
             tt::com_release_safe(p);
         }
     }
+private:
+    explicit ProviderHolder(IRawElementProviderSimple_ *p) : prov(p) {}
 };
 
-static void uia_unwind_release(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+static void uia_unwind_holder(void *p) { if (p) static_cast<ProviderHolder *>(p)->release(); }
 
 struct UiaLresNode {
     LRESULT tok;
@@ -1223,19 +1233,40 @@ public:
     bool disconnected = false;
     bool prov_is_base_hwnd = false;
 
-    UiaNode(IRawElementProviderSimple_ *p, HWND h,
-            IRawElementProviderSimple_ *nc_p = nullptr, IRawElementProviderSimple_ *hw_p = nullptr,
-            bool is_base_hwnd = false)
-        : hwnd(h), prov_is_base_hwnd(is_base_hwnd)
+    static UiaNode *create(IRawElementProviderSimple_ *p, HWND h,
+                           IRawElementProviderSimple_ *nc_p = nullptr, IRawElementProviderSimple_ *hw_p = nullptr,
+                           bool is_base_hwnd = false)
     {
-        if (p) prov_holder = new (std::nothrow) ProviderHolder(p);
-        if (nc_p) nc_holder = new (std::nothrow) ProviderHolder(nc_p);
-        if (hw_p) hwnd_holder = new (std::nothrow) ProviderHolder(hw_p);
+        ProviderHolder *ph = p ? ProviderHolder::create(p) : nullptr;
+        tt::UnwindUndo ph_u(ph, uia_unwind_holder);
+        ProviderHolder *nch = nc_p ? ProviderHolder::create(nc_p) : nullptr;
+        tt::UnwindUndo nch_u(nch, uia_unwind_holder);
+        ProviderHolder *hwh = hw_p ? ProviderHolder::create(hw_p) : nullptr;
+        UiaNode *node = new (std::nothrow) UiaNode(ph, h, nch, hwh, is_base_hwnd);
+        if (!node) {
+            if (hwh) hwh->release();
+            nch_u.end();
+            if (nch) nch->release();
+            ph_u.end();
+            if (ph) ph->release();
+            return nullptr;
+        }
+        nch_u.end();
+        ph_u.end();
+        return node;
+    }
+
+private:
+    UiaNode(ProviderHolder *ph, HWND h, ProviderHolder *nch, ProviderHolder *hwh, bool is_base_hwnd)
+        : prov_holder(ph), nc_holder(nch), hwnd_holder(hwh), hwnd(h), prov_is_base_hwnd(is_base_hwnd)
+    {
         pthread_mutex_lock(&g_uia_lock);
         uid = g_next_node_id++;
         g_live_nodes.insert(this);
         pthread_mutex_unlock(&g_uia_lock);
     }
+
+public:
 
     ~UiaNode()
     {
@@ -2555,6 +2586,7 @@ ULONG WINAPI AccWinEventTearOff::Release() { return owner_->Release(); }
 HRESULT WINAPI AccWinEventTearOff::RespondToWinEvent(DWORD idWinEvent, HWND, LONG, LONG idChild, IProxyProviderWinEventSink_ *pSink)
 {
     if (!pSink) return E_INVALIDARG;
+    UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
     if (idWinEvent == 0x0002u /* EVENT_SYSTEM_ALERT */) {
         if (!tt_probe_com_slots(pSink, {4})) return E_INVALIDARG;
         tt::AppCall app;
@@ -2569,8 +2601,10 @@ HRESULT WINAPI AccWinEventTearOff::RespondToWinEvent(DWORD idWinEvent, HWND, LON
         { tt::AppCall app; nhr = owner_->acc_->get_accName(cid, &b); }
         if (nhr == S_OK && b) {
             VARIANT nv = {}; nv.vt = VT_BSTR; nv.bstrVal = b;
+            tt::UnwindUndo b_undo(b, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
             HRESULT hr;
             { tt::AppCall app; hr = pSink->AddAutomationPropertyChangedEvent(owner_, PROP_Name, nv); }
+            b_undo.end();
             tt_VariantClear(&nv);
             return hr;
         }
@@ -3384,7 +3418,7 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
             tt::UnwindUndo hw_undo(hw_p, uia_unwind_release);
             IRawElementProviderSimple_ *nc_p = invoke_provider_callback(prov_hwnd, 2 /* ProviderType_NonClientArea */);
             tt::UnwindUndo nc_undo(nc_p, uia_unwind_release);
-            UiaNode *sn = new (std::nothrow) UiaNode(provider, prov_hwnd, nc_p, hw_p, false);
+            UiaNode *sn = UiaNode::create(provider, prov_hwnd, nc_p, hw_p, false);
             ds->sender_node = static_cast<void *>(sn);
             nc_undo.end();
             tt::com_release_safe(nc_p);
@@ -5098,7 +5132,7 @@ class CUIAutomationImpl final : public tt::Com<CUIAutomationImpl, IUIAutomation6
         bool ok = true;
         if (p) {
             query_provider_runtime_id(p, sub->root_rt_id);
-            sub->root_prov_holder = new (std::nothrow) ProviderHolder(p);
+            sub->root_prov_holder = ProviderHolder::create(p);
             tt::com_release_safe(p);
             if (!sub->root_prov_holder) ok = false;
         }
@@ -6459,7 +6493,7 @@ static WINAPI LRESULT tt_UiaReturnRawElementProvider(HWND hwnd, WPARAM wParam, L
     if ((LONG)lParam != (LONG)UiaRootObjectId_ || !tt_probe_com_iface(elprov, 7, true))
         return 0;
 
-    ProviderHolder *holder = new (std::nothrow) ProviderHolder(elprov);
+    ProviderHolder *holder = ProviderHolder::create(elprov);
     if (!holder) return 0;
     UiaLresNode *node = new (std::nothrow) UiaLresNode{ 0, hwnd, holder, nullptr };
     if (!node) { holder->release(); return 0; }
@@ -6556,7 +6590,7 @@ static WINAPI HRESULT tt_UiaNodeFromProvider(IRawElementProviderSimple_ *elprov,
         }
     }
 
-    UiaNode *node = new (std::nothrow) UiaNode(elprov, h);
+    UiaNode *node = UiaNode::create(elprov, h);
     if (!node) return E_OUTOFMEMORY;
     void *hn = static_cast<void *>(node);
     if (!uia_poke(huianode, hn)) { tt_UiaNodeRelease(hn); return E_POINTER; }
@@ -6582,8 +6616,8 @@ static WINAPI HRESULT tt_UiaNodeFromHandle(HWND hwnd, void **huianode)
         }
     }
 
-    UiaNode *node = new (std::nothrow) UiaNode(main_p ? main_p : hwnd_p, hwnd,
-                                               nc_p, main_p ? hwnd_p : nullptr, !main_p);
+    UiaNode *node = UiaNode::create(main_p ? main_p : hwnd_p, hwnd,
+                                    nc_p, main_p ? hwnd_p : nullptr, !main_p);
     tt::com_release_safe(main_p);
     tt::com_release_safe(hwnd_p);
     tt::com_release_safe(nc_p);
@@ -7463,7 +7497,7 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
     if (p) {
         tt::UnwindUndo p_undo(p, uia_unwind_release);
         query_provider_runtime_id(p, sub->root_rt_id);
-        sub->root_prov_holder = new (std::nothrow) ProviderHolder(p);
+        sub->root_prov_holder = ProviderHolder::create(p);
         p_undo.end();
         tt::com_release_safe(p);
         if (!sub->root_prov_holder) {

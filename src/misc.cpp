@@ -1553,7 +1553,7 @@ HRESULT WINAPI ComContext::ContextCallback(HRESULT (WINAPI *cb)(void *), void *p
 }
 static WINAPI LONG tt_CoGetContextToken(ULONG_PTR *token)
 {
-    if (!token) return E_POINTER;
+    if (!token || !tt_mem_writable(token, sizeof *token)) return E_POINTER;
     bool implicit;
     if (current_apartment(&implicit) < 0) return (LONG)0x800401F0;   /* CO_E_NOTINITIALIZED */
     ComContext *c = current_context();
@@ -1563,17 +1563,20 @@ static WINAPI LONG tt_CoGetContextToken(ULONG_PTR *token)
 }
 static WINAPI LONG tt_CoGetObjectContext(const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     if (!iid) { *out = NULL; return E_INVALIDARG; }
+    GUID giid;
+    if (!tt_probe_read_guid(iid, &giid)) { *out = NULL; return E_POINTER; }
     bool implicit;
     if (current_apartment(&implicit) < 0) { *out = NULL; return (LONG)0x800401F0; }
     ComContext *c = current_context();
     if (!c) { *out = NULL; return E_OUTOFMEMORY; }
-    return c->QueryInterface(*iid, out);
+    return c->QueryInterface(giid, out);
 }
-/* COM's wait: in an STA it runs incoming calls, sent messages and DDE messages meanwhile, in the MTA it is a plain wait.
+/* COM's wait: in an STA it runs incoming calls, sent messages and DDE/window messages as requested; in the MTA it is a plain wait.
  * COWAIT_WAITALL 1, COWAIT_ALERTABLE 2, COWAIT_INPUTAVAILABLE 4; a timeout is RPC_S_CALLPENDING. */
-static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, const HANDLE *hs, DWORD *index)
+static LONG co_wait_impl(bool all, bool alertable, bool dispatch_calls, bool dispatch_dde, bool dispatch_msgs, bool reject_dispatch_msgs,
+                         DWORD ms, ULONG n, const HANDLE *hs, DWORD *index)
 {
     if (!index) return E_INVALIDARG;
     if (!tt_mem_writable(index, sizeof *index)) return E_POINTER;
@@ -1583,31 +1586,61 @@ static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, c
     auto wfmo = TT_BUILTIN_FN("kernel32", WaitForMultipleObjectsEx, DWORD, DWORD, const HANDLE *, BOOL, DWORD, BOOL);
     auto mwfmo = TT_BUILTIN_FN("user32", MsgWaitForMultipleObjectsEx, DWORD, DWORD, const HANDLE *, DWORD, DWORD, DWORD);
     auto dmsg = TT_BUILTIN_FN("user32", DispatchMessageW, LRESULT, const void *);
-    bool all = flags & 1, alertable = flags & 2;
     bool implicit; int apt = current_apartment(&implicit);
     bool sta = apt == APT_STA || apt == APT_MAINSTA;
+    bool pump_any = dispatch_calls || dispatch_dde || dispatch_msgs;
     DWORD r;
-    if (!sta || !mwfmo || n >= 64) r = wfmo(n, hs, all, ms, alertable);
+    if (!sta || !pump_any || !mwfmo || n >= 64) r = wfmo(n, hs, all, ms, alertable);
     else {
         /* Win11: check handles/APCs first so already-signaled handles or queued APCs return without pumping */
         r = wfmo(n, hs, all, 0, alertable);
         /* COWAIT_DISPATCH_WINDOW_MESSAGES: Windows 11, sweep169 CoWaitForMultipleHandles.DISPATCH_WINDOW_MESSAGES.* */
-        if (r == WAIT_TIMEOUT && (flags & 0x10)) return (LONG)0x80004021;   /* CO_E_NOT_SUPPORTED */
-        /* Only COM's own calls and DDE messages are handled; everything else stays queued for the program, WM_QUIT too
-         * (sweep169 CoWaitForMultipleHandles.*.two_DDE_and_WM_QUIT and WM_QUIT_and_WM_USER) */
-        auto pump = [&](HWND h, UINT first, UINT last) {
+        if (r == WAIT_TIMEOUT && reject_dispatch_msgs) return (LONG)0x80004021;   /* CO_E_NOT_SUPPORTED */
+        /* For CoWaitForMultipleHandles only COM's own calls and DDE messages are handled; WM_QUIT always stays queued
+         * (sweep169 CoWaitForMultipleHandles.*.two_DDE_and_WM_QUIT and WM_QUIT_and_WM_USER). */
+        bool deferred_orpc = false;
+        WPARAM deferred_orpc_seq = 0;
+        tt::UnwindUndo orpc_repost(nullptr, [](void *seq_p) {
+            if (!seq_p) return;
+            if (HWND w = orpc::sta_window()) {
+                auto post = TT_BUILTIN_FN("user32", PostMessageW, BOOL, HWND, UINT, WPARAM, LPARAM);
+                if (post) post(w, orpc::WM_ORPC, (WPARAM)(uintptr_t)seq_p, 0);
+            }
+        });
+        auto pump = [&](HWND h, UINT first, UINT last, bool stop_on_signal, bool skip_orpc) {
             tt::GuestScratch<MSG> msg_buf;
             if (!msg_buf) return;
             tt::UnwindUndo msg_undo(msg_buf.heap ? (void *)msg_buf.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-            while (tt_user_take_msg(msg_buf.get(), h, first, last)) dmsg(msg_buf.get());
+            while (tt_user_take_msg(msg_buf.get(), h, first, last)) {
+                if (skip_orpc && msg_buf->message == orpc::WM_ORPC && msg_buf->hwnd && msg_buf->hwnd == orpc::sta_window()) {
+                    if (!deferred_orpc || (LONG_PTR)(msg_buf->wParam - deferred_orpc_seq) > 0) {
+                        deferred_orpc = true;
+                        deferred_orpc_seq = msg_buf->wParam;
+                        orpc_repost.held((void *)(uintptr_t)deferred_orpc_seq);
+                    }
+                    continue;
+                }
+                dmsg(msg_buf.get());
+                if (stop_on_signal) {
+                    r = wfmo(n, hs, all, 0, alertable);
+                    if (r != WAIT_TIMEOUT) break;
+                }
+            }
         };
         uint64_t start = tt_monotonic_100ns();
+        DWORD poll_ms = 1;
         while (r == WAIT_TIMEOUT) {
-            if (HWND w = orpc::sta_window()) pump(w, orpc::WM_ORPC, orpc::WM_ORPC);
-            pump(NULL, 0x03E0 /* WM_DDE_FIRST */, 0x03E8 /* WM_DDE_LAST */);
+            HWND sta_w = orpc::sta_window();
+            if (dispatch_msgs) {
+                pump(NULL, 0, 0, true, !dispatch_calls);
+            } else {
+                if (dispatch_calls && sta_w) pump(sta_w, orpc::WM_ORPC, orpc::WM_ORPC, false, false);
+                if (dispatch_dde) pump(NULL, 0x03E0 /* WM_DDE_FIRST */, 0x03E8 /* WM_DDE_LAST */, false, false);
+            }
+            if (r != WAIT_TIMEOUT) break;
             /* the calls come out of their own queue here: a peek marks every message as seen, and one more after the DDE
              * messages' would hide a DDE message that arrived in between from the wait */
-            bool ran = orpc::run_sta_calls();
+            bool ran = dispatch_calls ? orpc::run_sta_calls() : false;
             r = wfmo(n, hs, all, 0, alertable);
             if (r != WAIT_TIMEOUT) break;
             DWORD left = ms;
@@ -1616,10 +1649,31 @@ static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, c
                 if (el >= ms) break;
                 left = ms - (DWORD)el;
             }
-            if (ran) continue;   /* a call may have looked at the queue: again from the start */
-            r = mwfmo(n, hs, left, 0x04FF /* QS_ALLINPUT */, (all ? 1 : 0) | (alertable ? 2 : 0));
-            if (r != WAIT_OBJECT_0 + n) break;
-            r = WAIT_TIMEOUT;
+            if (ran) { poll_ms = 1; continue; }   /* a call may have looked at the queue: again from the start */
+            if (all && n > 1) {
+                /* Do not pass MWMO_WAITALL (which requires ALL(hs) AND a message simultaneously).
+                 * shortcut: all && n > 1 slices mwfmo(0) up to 10 ms to preserve WAITALL atomicity without modifying tt_wait_ex; upgrade if tt_wait_ex gains ALL||extra mode. */
+                DWORD slice = (left == INFINITE || left > poll_ms) ? poll_ms : left;
+                r = mwfmo(0, nullptr, slice, 0x04FF /* QS_ALLINPUT */, alertable ? 2 : 0);
+                if (r == WAIT_OBJECT_0) { poll_ms = 1; r = WAIT_TIMEOUT; continue; }
+                if (r != WAIT_TIMEOUT) break;
+                r = wfmo(n, hs, TRUE, 0, alertable);
+                if (r != WAIT_TIMEOUT) break;
+                if (ms != INFINITE && (tt_monotonic_100ns() - start) / 10000 >= ms) break;
+                if (poll_ms < 10) poll_ms = poll_ms * 2 < 10 ? poll_ms * 2 : 10;
+            } else {
+                /* n == 1 with COWAIT_WAITALL is equivalent to wait-any; never pass MWMO_WAITALL. */
+                r = mwfmo(n, hs, left, 0x04FF /* QS_ALLINPUT */, alertable ? 2 : 0);
+                if (r != WAIT_OBJECT_0 + n) break;
+                r = WAIT_TIMEOUT;
+            }
+        }
+        orpc_repost.end();
+        if (deferred_orpc) {
+            if (HWND w = orpc::sta_window()) {
+                auto post = TT_BUILTIN_FN("user32", PostMessageW, BOOL, HWND, UINT, WPARAM, LPARAM);
+                if (post) post(w, orpc::WM_ORPC, deferred_orpc_seq, 0);
+            }
         }
     }
     if (r == WAIT_TIMEOUT) {
@@ -1631,6 +1685,10 @@ static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, c
     DWORD out_idx = (r >= WAIT_ABANDONED_0 && r < WAIT_ABANDONED_0 + n) ? r : (r - WAIT_OBJECT_0);
     return tt_poke(index, out_idx) ? S_OK : E_POINTER;
 }
+static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, const HANDLE *hs, DWORD *index)
+{
+    return co_wait_impl((flags & 1) != 0, (flags & 2) != 0, true, true, false, (flags & 0x10) != 0, ms, n, hs, index);
+}
 /* CoWaitForMultipleObjects (Windows 8+): CWMO_DEFAULT 0, CWMO_DISPATCH_CALLS 1, CWMO_DISPATCH_WINDOW_MESSAGES 2 */
 static WINAPI LONG tt_CoWaitForMultipleObjects(DWORD flags, DWORD ms, ULONG n, const HANDLE *hs, DWORD *index)
 {
@@ -1638,7 +1696,7 @@ static WINAPI LONG tt_CoWaitForMultipleObjects(DWORD flags, DWORD ms, ULONG n, c
         if (!index) return E_INVALIDARG;
         return tt_poke(index, (DWORD)0) ? E_INVALIDARG : E_POINTER;
     }
-    return tt_CoWaitForMultipleHandles(0, ms, n, hs, index);
+    return co_wait_impl(false, false, (flags & 1) != 0, false, (flags & 2) != 0, false, ms, n, hs, index);
 }
 TT_EXPORTS("ole32", ole32_apartment, TT_X(CoGetApartmentType), TT_X(CoGetContextToken), TT_X(CoGetObjectContext),
     TT_X(CoWaitForMultipleHandles), TT_X(CoWaitForMultipleObjects))
@@ -2148,6 +2206,14 @@ struct CallContext final : tt::Com<CallContext, IServerSecurity_> {
     }
     HRESULT WINAPI QueryBlanket(DWORD *authn, DWORD *authz, WCHAR **princ, DWORD *level, DWORD *imp, void **privs, DWORD *caps) override
     {
+        if ((authn && !tt_mem_writable(authn, sizeof *authn)) ||
+            (authz && !tt_mem_writable(authz, sizeof *authz)) ||
+            (princ && !tt_mem_writable(princ, sizeof *princ)) ||
+            (level && !tt_mem_writable(level, sizeof *level)) ||
+            (imp   && !tt_mem_writable(imp,   sizeof *imp))   ||
+            (privs && !tt_mem_writable(privs, sizeof *privs)) ||
+            (caps  && !tt_mem_writable(caps,  sizeof *caps)))
+            return E_POINTER;
         /* local RPC between processes of one user: NTLM-style defaults, as Windows reports for ncalrpc */
         if (authn) *authn = 10;   /* RPC_C_AUTHN_WINNT */
         if (authz) *authz = 0;    /* RPC_C_AUTHZ_NONE */
@@ -2175,7 +2241,7 @@ HRESULT WINAPI CallingProcess::QueryInterface(const GUID &iid, void **out)
 }
 HRESULT WINAPI CallingProcess::OpenCallerProcessHandle(DWORD access, HANDLE *out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
     typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
     HANDLE h = ((op_t)tt_builtin_lookup("kernel32", "OpenProcess"))(access, FALSE, tt_win_id(outer->pid));
@@ -2334,17 +2400,27 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
         n = n.substr(bang + 1);
     }
     if (starts(u"new:")) {
-        std::u16string raw = n.substr(4);
         GUID clsid;
-        if (tt_CLSIDFromStringOrProgID((const WCHAR *)raw.c_str(), &clsid) < 0) {
-            std::u16string braced = (!raw.empty() && raw[0] != u'{') ? (u"{" + raw + u"}") : raw;
-            if (tt_CLSIDFromString((const WCHAR *)braced.c_str(), &clsid) < 0) return (LONG)0x800401E4;
+        {
+            std::u16string raw = n.substr(4);
+            if (tt_CLSIDFromStringOrProgID((const WCHAR *)raw.c_str(), &clsid) < 0) {
+                std::u16string braced = (!raw.empty() && raw[0] != u'{') ? (u"{" + raw + u"}") : raw;
+                if (tt_CLSIDFromString((const WCHAR *)braced.c_str(), &clsid) < 0) return (LONG)0x800401E4;
+            }
         }
+        std::u16string().swap(n);
         auto cci = TT_BUILTIN_FN("ole32", CoCreateInstance, LONG, const GUID &, void *, DWORD, const GUID &, void **);
         if (!cci) return (LONG)0x800401E4;
-        LONG hr = cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, want_iid, out);
-        if (elevation && hr >= 0 && *out)
-            __atomic_store_n(&elevated_objects[__atomic_fetch_add(&elevated_next, 1, __ATOMIC_RELAXED) % 8], (void *)tt::com_identity((tt::IUnknown *)*out), __ATOMIC_RELAXED);
+        void *res = nullptr;
+        LONG hr = cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, want_iid, &res);
+        if (hr >= 0) {
+            if (!tt_poke(out, res)) {
+                if (res) tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+                return E_POINTER;
+            }
+            if (elevation && res)
+                __atomic_store_n(&elevated_objects[__atomic_fetch_add(&elevated_next, 1, __ATOMIC_RELAXED) % 8], (void *)tt::com_identity((tt::IUnknown *)res), __ATOMIC_RELAXED);
+        }
         return hr;
     }
     typedef HRESULT (WINAPI *cbc_t)(DWORD, ttcom::IBindCtx **);
@@ -2352,23 +2428,33 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
     auto cbc = (cbc_t)tt_builtin_lookup("ole32", "CreateBindCtx");
     auto mpdn = (mpdn_t)tt_builtin_lookup("ole32", "MkParseDisplayName");
     if (!cbc || !mpdn) return (LONG)0x800401E4;
+    auto *nbuf = new (std::nothrow) std::u16string(std::move(n));
+    std::u16string().swap(n);
+    if (!nbuf) return E_OUTOFMEMORY;
+    tt::UnwindUndo n_undo(nbuf, [](void *p) { delete static_cast<std::u16string *>(p); });
     tt::CallRefs refs;
     ttcom::IBindCtx *bc = nullptr;
     ttcom::IMoniker *mk = nullptr;
     HRESULT hr = cbc(0, &bc);
-    if (hr < 0 || !bc) return hr < 0 ? hr : E_OUTOFMEMORY;
+    if (hr < 0 || !bc) { n_undo.end(); delete nbuf; return hr < 0 ? hr : E_OUTOFMEMORY; }
     refs.hold(bc, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     if (bind_opts) {
         { tt::AppCall app; hr = bc->SetBindOptions((ttcom::BIND_OPTS3 *)bind_opts); }
-        if (hr < 0) return hr;
+        if (hr < 0) { n_undo.end(); delete nbuf; return hr; }
     }
     ULONG eaten = 0;
-    hr = mpdn(bc, (const WCHAR *)n.c_str(), &eaten, &mk);
+    hr = mpdn(bc, (const WCHAR *)nbuf->c_str(), &eaten, &mk);
+    n_undo.end();
+    delete nbuf;
     if (hr >= 0 && mk) {
         refs.hold(mk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         if (!tt_probe_com_slots(mk, { 8 })) return (HRESULT)0x8000FFFF;
-        tt::AppCall app;
-        hr = mk->BindToObject(bc, nullptr, want_iid, out);
+        void *res = nullptr;
+        { tt::AppCall app; hr = mk->BindToObject(bc, nullptr, want_iid, &res); }
+        if (hr >= 0 && !tt_poke(out, res)) {
+            if (res) tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+            return E_POINTER;
+        }
     }
     return hr;
 }

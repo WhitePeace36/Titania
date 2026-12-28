@@ -53,6 +53,7 @@
 #include "util/poll_eintr.h"
 #include "util/guid.h"
 #include "util/home_dir.h"
+#include "util/io_threads.h"
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
@@ -2062,10 +2063,9 @@ bool ask_background(const Entry *e)
 bool fg_claim(const Entry *e)
 {
     size_t i = (size_t)(e - ENTRIES);
-    pthread_mutex_lock(&ask_mu);
+    tt::ScopedLock lk(ask_mu);
     bool mine = __atomic_exchange_n(&dll_asked[i], ASK_FOREGROUND, __ATOMIC_ACQ_REL) != ASK_FOREGROUND;
     if (mine) { fg_busy[i] = true; fg_tid[i] = (pid_t)syscall(SYS_gettid); }
-    pthread_mutex_unlock(&ask_mu);
     return mine;
 }
 /* the result of the install another thread claimed, after it ended. A thread waits here only while it has no claim of
@@ -2076,32 +2076,28 @@ bool fg_result(const Entry *e)
     /* review 267 L2: bounded, the claiming thread may never get to fg_end (TerminateThread, an exception) */
     int wait = INSTALL_TIMEOUT;
     if (const char *w = test_hooks() ? getenv("TITANIA_REDIST_FG_RESULT_WAIT") : nullptr) wait = std::max(1, atoi(w));   /* tests */
-    struct timespec until;
-    clock_gettime(CLOCK_MONOTONIC, &until);
-    until.tv_sec += wait;
-    pthread_mutex_lock(&ask_mu);
+    struct timespec now_ts;
+    clock_gettime(CLOCK_MONOTONIC, &now_ts);
+    int64_t deadline_ns = (int64_t)now_ts.tv_sec * 1000000000LL + now_ts.tv_nsec + (int64_t)wait * 1000000000LL;
+    tt::ScopedLock lk(ask_mu);
     while (fg_busy[i])   /* the other thread's window or stderr install */
-        if (pthread_cond_clockwait(&ask_cv, &ask_mu, CLOCK_MONOTONIC, &until) == ETIMEDOUT) {
+        if (!tt_cond_wait_look(&ask_cv, &ask_mu, deadline_ns)) {
             /* the claiming thread is gone (TerminateThread): later loads fail at once, not after another wait (review 267
              * R2). Still there: a slow install (several entries, the Retry window), later loads wait for it (review 276 M1) */
             if (syscall(SYS_tgkill, getpid(), fg_tid[i], 0) && errno == ESRCH) {
                 fg_busy[i] = fg_ok[i] = false;
                 pthread_cond_broadcast(&ask_cv);
             }
-            pthread_mutex_unlock(&ask_mu);
             return false;
         }
-    bool ok = fg_ok[i];
-    pthread_mutex_unlock(&ask_mu);
-    return ok;
+    return fg_ok[i];
 }
 void fg_end(const Entry *e, bool ok)
 {
-    pthread_mutex_lock(&ask_mu);
+    tt::ScopedLock lk(ask_mu);
     fg_busy[e - ENTRIES] = false;
     fg_ok[e - ENTRIES] = ok;
     pthread_cond_broadcast(&ask_cv);
-    pthread_mutex_unlock(&ask_mu);
 }
 /* the entries this thread claimed: fg_end however the install ends (review 276 M1) */
 struct FgClaims {

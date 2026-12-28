@@ -6847,6 +6847,7 @@ class CoreTextEditContextImpl final : public ICoreTextEditContext_ {
         int64_t tok = next_event_token();
         if (h) {
             if (!tt_probe_com_iface(h, 3, true)) return E_INVALIDARG;
+            SelfPin self_pin(static_cast<ICoreTextEditContext_ *>(this));
             { tt::AppCall app; h->AddRef(); }
             tt::ScopedLock l(mu_);
             if (!tt::try_vec_grow(handlers_, handlers_.size() + 1)) {
@@ -6855,9 +6856,14 @@ class CoreTextEditContextImpl final : public ICoreTextEditContext_ {
                 return E_OUTOFMEMORY;
             }
             handlers_.push_back({ tok, h });
+            l.unlock();
+            if (!tt_poke_copy(&t->value, &tok, sizeof tok)) {
+                remove_handler({ tok });
+                return E_POINTER;
+            }
+            return S_OK;
         }
-        t->value = tok;
-        return S_OK;
+        return tt_poke_copy(&t->value, &tok, sizeof tok) ? S_OK : E_POINTER;
     }
     HRESULT remove_handler(EventRegistrationToken t)
     {
