@@ -1054,11 +1054,11 @@ struct tok_blob {
     uint32_t id_lo, mod_lo, sd_len;
     int32_t id_hi, mod_hi;
 };
-constexpr uint32_t TOK_BLOB_MAGIC = 0x424B5454;   /* "TTKB" */
+constexpr uint32_t TOK_BLOB_MAGIC = 0x324B5454;   /* "TTK2" (TB_SESSION1 absolute session flag) */
 static_assert(sizeof(tok_blob) == 124 && offsetof(tok_blob, il) == 32 && offsetof(tok_blob, group) == 36 &&
               offsetof(tok_blob, id_lo) == 104 && offsetof(tok_blob, sd_len) == 112 &&
               offsetof(tok_blob, id_hi) == 116 && offsetof(tok_blob, mod_hi) == 120, "one layout for 32- and 64-bit processes (the spawn page)");
-enum { TB_ELEVATED = 1, TB_FILTERED = 2, TB_OWNER_ADMINS = 4, TB_DACL = 8, TB_OTHER_SESSION = 16, TB_LABEL_EXPLICIT = 32, TB_SRC_ADVAPI = 64, TB_WRITE_RESTRICTED = 128, TB_LUA = 1024, TB_APPCONTAINER = 2048, TB_ACCT_SHIFT = 8, TB_ACCT_MASK = 0x300 };
+enum { TB_ELEVATED = 1, TB_FILTERED = 2, TB_OWNER_ADMINS = 4, TB_DACL = 8, TB_SESSION1 = 16, TB_LABEL_EXPLICIT = 32, TB_SRC_ADVAPI = 64, TB_WRITE_RESTRICTED = 128, TB_LUA = 1024, TB_APPCONTAINER = 2048, TB_ACCT_SHIFT = 8, TB_ACCT_MASK = 0x300 };
 static uint32_t token_blob_sd(token *t, const std::vector<BYTE> *sd, uint8_t *buf, uint32_t cap)
 {
     tt::ScopedLock l(t->lock);
@@ -1076,7 +1076,7 @@ static uint32_t token_blob_sd(token *t, const std::vector<BYTE> *sd, uint8_t *bu
     b.magic = TOK_BLOB_MAGIC; b.size = size; b.kind = t->kind; b.deny_only = t->deny_only;
     b.flags = (t->elevated ? TB_ELEVATED : 0) | (t->filtered ? TB_FILTERED : 0) |
               (t->owner_admins ? TB_OWNER_ADMINS : 0) | (t->dacl ? TB_DACL : 0) |
-              (t->other_session ? TB_OTHER_SESSION : 0) | (t->label_explicit ? TB_LABEL_EXPLICIT : 0) |
+              (token_session(t) != 0 ? TB_SESSION1 : 0) | (t->label_explicit ? TB_LABEL_EXPLICIT : 0) |
               (t->src_advapi ? TB_SRC_ADVAPI : 0) | (t->write_restricted ? TB_WRITE_RESTRICTED : 0) |
               (t->lua ? TB_LUA : 0) | (t->appcontainer ? TB_APPCONTAINER : 0) | (((uint32_t)t->acct << TB_ACCT_SHIFT) & TB_ACCT_MASK);
     b.nprivs = (uint32_t)t->nprivs; b.nrestrict = (uint32_t)t->nrestrict; b.dacl_len = dl; b.il = t->il; b.group = t->group;
@@ -1160,7 +1160,7 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
     t->deny_only = b.deny_only; t->il = b.il; t->group = b.group;
     t->elevated = (b.flags & TB_ELEVATED) != 0; t->filtered = (b.flags & TB_FILTERED) != 0;
     t->owner_admins = (b.flags & TB_OWNER_ADMINS) != 0;
-    t->other_session = (b.flags & TB_OTHER_SESSION) != 0; t->label_explicit = (b.flags & TB_LABEL_EXPLICIT) != 0;
+    t->other_session = (((b.flags & TB_SESSION1) != 0) != (tt_session_id() != 0)); t->label_explicit = (b.flags & TB_LABEL_EXPLICIT) != 0;
     t->src_advapi = (b.flags & TB_SRC_ADVAPI) != 0; t->write_restricted = (b.flags & TB_WRITE_RESTRICTED) != 0;
     t->lua = (b.flags & TB_LUA) != 0;
     t->acct = (uint8_t)((b.flags & TB_ACCT_MASK) >> TB_ACCT_SHIFT);
@@ -1210,9 +1210,9 @@ bool tt_spawn_elevated(void) { return tt_spawn_elevate || (!tt_spawn_deelevate &
  * not answer gives none: ours, as without the attribute */
 void tt_spawn_parent_enter(DWORD pid)
 {
-    extern tt_object *tt_hbroker_process_token(pid_t pid);
+    extern tt_object *tt_hbroker_process_token(pid_t pid, bool query_only);
     if (spawn_token) return;
-    if (tt_object *o = tt_hbroker_process_token((pid_t)pid)) {
+    if (tt_object *o = tt_hbroker_process_token((pid_t)pid, false)) {
         if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'K' && o->u.custom.data) {
             spawn_parent = (token *)o->u.custom.data;
             token_ref(spawn_parent);

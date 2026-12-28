@@ -416,6 +416,7 @@ bool notbefore_ok(const root_rules &r, const std::vector<const CERT_CONTEXT *> &
 bool is_ms_root(const CERT_CONTEXT *c);
 pthread_mutex_t auto_lock = PTHREAD_MUTEX_INITIALIZER;
 void *auto_roots;                          /* the roots installed or fetched by this process */
+void *aia_certs;                           /* intermediate CAs fetched via AIA caIssuers (never trusted roots) */
 std::vector<std::string> *auto_failed;     /* thumbprints whose retrieval failed (process-wide, for the session) */
 struct auto_resolv_stamp {
     bool valid = false, exists = false;
@@ -445,6 +446,12 @@ void *auto_store()
     tt::ScopedLock l(auto_lock);
     if (!auto_roots) auto_roots = store_new_memory();
     return auto_roots;
+}
+void *aia_store()
+{
+    tt::ScopedLock l(auto_lock);
+    if (!aia_certs) aia_certs = store_new_memory();
+    return aia_certs;
 }
 uint64_t mono_ms() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
 uint64_t boottime_ms() { return tt_host_boottime_100ns() / 10000ull; }
@@ -649,70 +656,74 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
         if (!auto_failed) auto_failed = new (std::nothrow) std::vector<std::string>();
         if (auto_failed) auto_failed->push_back(hex);
     }
-    /* AIA caIssuers (1.3.6.1.5.5.7.48.2): fetch missing intermediate CA certificates when online */
-    if (!added && network) {
-        if (AIA *aia = decode_ext<AIA>(find_ext(top->pCertInfo, "1.3.6.1.5.5.7.1.1"), 32)) {
-            typedef const CERT_CONTEXT *(WINAPI *ccc_t)(DWORD, const BYTE *, DWORD);
-            typedef BOOL (WINAPI *add_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **);
-            auto pCCC = api<ccc_t>("crypt32", "CertCreateCertificateContext");
-            auto pAdd = api<add_t>("crypt32", "CertAddEncodedCertificateToStore");
-            for (DWORD i = 0; i < aia->cAccDescr && tries < 3 && mono_ms() < deadline; i++) {
-                const ACCESS_DESC &ad = aia->rgAccDescr[i];
-                if (!ad.pszAccessMethod || strcmp(ad.pszAccessMethod, "1.3.6.1.5.5.7.48.2")) continue;
-                if (ad.AccessLocation.dwAltNameChoice != 7 /* CERT_ALT_NAME_URL */ || !ad.AccessLocation.pwsz) continue;
-                std::string url = w2u(ad.AccessLocation.pwsz);
-                if (strncasecmp(url.c_str(), "http://", 7) && strncasecmp(url.c_str(), "https://", 8)) continue;
-                {
-                    tt::ScopedLock l(auto_lock);
-                    if (auto_failed && std::find(auto_failed->begin(), auto_failed->end(), url) != auto_failed->end()) continue;
-                }
-                ++tries;
-                tt::TryBuf der;
-                fetch_result fr = fetch_root_file(url, deadline, der);
-                if (fr == FETCH_OK && der.size() && pCCC && pAdd) {
-                    /* Strip PEM armor if present */
-                    if (der.size() > 15 && der.size() <= (size_t)INT_MAX && !memcmp(der.data(), "-----BEGIN ", 11)) {
-                        if (BIO *b = BIO_new_mem_buf(der.data(), (int)der.size())) {
-                            char *nm = nullptr, *hd = nullptr; unsigned char *d = nullptr; long l = 0;
-                            if (PEM_read_bio(b, &nm, &hd, &d, &l) == 1 && d && l > 0) {
-                                tt::TryBuf dec_der;
-                                if (dec_der.append(d, (size_t)l)) der = std::move(dec_der);
-                            }
-                            OPENSSL_free(nm); OPENSSL_free(hd); OPENSSL_free(d); BIO_free(b);
-                        }
-                    }
-                    if (der.size() <= UINT32_MAX) {
-                        const BYTE *dp = (const BYTE *)der.data();
-                        if (const CERT_CONTEXT *cand = pCCC(1 /* X509_ASN_ENCODING */, dp, (DWORD)der.size())) {
-                            if (issuer_match(top, cand) && !store_has_cert(auto_store(), cand)) {
-                                pAdd(auto_store(), 1, dp, (DWORD)der.size(), 3 /* CERT_STORE_ADD_REPLACE_EXISTING */, nullptr);
-                                added = true;
-                            }
-                            cert_free(cand);
-                            if (added) break;
-                        } else if (auto pOpen = api<void *(WINAPI *)(const char *, DWORD, ULONG_PTR, DWORD, const void *)>("crypt32", "CertOpenStore")) {
-                            /* RFC 5280 §4.2.2.1: AIA caIssuers may serve a certs-only PKCS#7 (.p7c/.p7b) bag */
-                            BLOB pb = { (DWORD)der.size(), (BYTE *)dp };
-                            if (void *p7st = pOpen((const char *)5 /* CERT_STORE_PROV_PKCS7 */, 0x10001, 0, 0, &pb)) {
-                                for (const CERT_CONTEXT *cand : store_certs(p7st)) {
-                                    if (!added && issuer_match(top, cand) && !store_has_cert(auto_store(), cand)) {
-                                        pAdd(auto_store(), 1, cand->pbCertEncoded, cand->cbCertEncoded, 3, nullptr);
-                                        added = true;
-                                    }
-                                    cert_free(cand);
-                                }
-                                store_close(p7st);
-                                if (added) break;
-                            }
-                        }
-                    }
-                }
+    return added;
+}
+/* AIA caIssuers (1.3.6.1.5.5.7.48.2): fetch missing intermediate CA certificates into aia_store()
+ * independently of AuthRoot auto-update (suppressed only by CACHE_ONLY_URL_RETRIEVAL / DISABLE_AIA) */
+bool auto_retrieve_aia(const CERT_CONTEXT *top, uint64_t deadline)
+{
+    bool added = false;
+    if (AIA *aia = decode_ext<AIA>(find_ext(top->pCertInfo, "1.3.6.1.5.5.7.1.1"), 32)) {
+        typedef const CERT_CONTEXT *(WINAPI *ccc_t)(DWORD, const BYTE *, DWORD);
+        typedef BOOL (WINAPI *add_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **);
+        auto pCCC = api<ccc_t>("crypt32", "CertCreateCertificateContext");
+        auto pAdd = api<add_t>("crypt32", "CertAddEncodedCertificateToStore");
+        int tries = 0;
+        for (DWORD i = 0; i < aia->cAccDescr && tries < 3 && mono_ms() < deadline; i++) {
+            const ACCESS_DESC &ad = aia->rgAccDescr[i];
+            if (!ad.pszAccessMethod || strcmp(ad.pszAccessMethod, "1.3.6.1.5.5.7.48.2")) continue;
+            if (ad.AccessLocation.dwAltNameChoice != 7 /* CERT_ALT_NAME_URL */ || !ad.AccessLocation.pwsz) continue;
+            std::string url = w2u(ad.AccessLocation.pwsz);
+            if (strncasecmp(url.c_str(), "http://", 7) && strncasecmp(url.c_str(), "https://", 8)) continue;
+            {
                 tt::ScopedLock l(auto_lock);
-                if (!auto_failed) auto_failed = new (std::nothrow) std::vector<std::string>();
-                if (auto_failed && auto_failed->size() < 512) auto_failed->push_back(url);
+                if (auto_failed && std::find(auto_failed->begin(), auto_failed->end(), url) != auto_failed->end()) continue;
             }
-            tt_heap_free(aia);
+            ++tries;
+            tt::TryBuf der;
+            fetch_result fr = fetch_root_file(url, deadline, der);
+            if (fr == FETCH_OK && der.size() && pCCC && pAdd) {
+                /* Strip PEM armor if present */
+                if (der.size() > 15 && der.size() <= (size_t)INT_MAX && !memcmp(der.data(), "-----BEGIN ", 11)) {
+                    if (BIO *b = BIO_new_mem_buf(der.data(), (int)der.size())) {
+                        char *nm = nullptr, *hd = nullptr; unsigned char *d = nullptr; long l = 0;
+                        if (PEM_read_bio(b, &nm, &hd, &d, &l) == 1 && d && l > 0) {
+                            tt::TryBuf dec_der;
+                            if (dec_der.append(d, (size_t)l)) der = std::move(dec_der);
+                        }
+                        OPENSSL_free(nm); OPENSSL_free(hd); OPENSSL_free(d); BIO_free(b);
+                    }
+                }
+                if (der.size() <= UINT32_MAX) {
+                    const BYTE *dp = (const BYTE *)der.data();
+                    void *dst = aia_store();
+                    if (const CERT_CONTEXT *cand = pCCC(1 /* X509_ASN_ENCODING */, dp, (DWORD)der.size())) {
+                        if (dst && issuer_match(top, cand) && !store_has_cert(dst, cand) &&
+                            pAdd(dst, 1, dp, (DWORD)der.size(), 3 /* CERT_STORE_ADD_REPLACE_EXISTING */, nullptr))
+                            added = true;
+                        cert_free(cand);
+                        if (added) break;
+                    } else if (auto pOpen = api<void *(WINAPI *)(const char *, DWORD, ULONG_PTR, DWORD, const void *)>("crypt32", "CertOpenStore")) {
+                        /* RFC 5280 §4.2.2.1: AIA caIssuers may serve a certs-only PKCS#7 (.p7c/.p7b) bag */
+                        BLOB pb = { (DWORD)der.size(), (BYTE *)dp };
+                        if (void *p7st = pOpen((const char *)5 /* CERT_STORE_PROV_PKCS7 */, 0x10001, 0, 0, &pb)) {
+                            for (const CERT_CONTEXT *cand : store_certs(p7st)) {
+                                if (!added && dst && issuer_match(top, cand) && !store_has_cert(dst, cand) &&
+                                    pAdd(dst, 1, cand->pbCertEncoded, cand->cbCertEncoded, 3, nullptr))
+                                    added = true;
+                                cert_free(cand);
+                            }
+                            store_close(p7st);
+                            if (added) break;
+                        }
+                    }
+                }
+            }
+            tt::ScopedLock l(auto_lock);
+            if (!auto_failed) auto_failed = new (std::nothrow) std::vector<std::string>();
+            if (auto_failed && auto_failed->size() < 512) auto_failed->push_back(url);
         }
+        tt_heap_free(aia);
     }
     return added;
 }
@@ -862,6 +873,7 @@ chain_holder *build_chain(engine *e, const CERT_CONTEXT *leaf, uint64_t when, vo
     void *trusted = e->exclusive_roots ? e->exclusive_roots : e->roots;
     /* automatic root update (see authroot_of): only over the default root stores */
     bool authroot = !e->exclusive_roots && e->auto_update && !(flags & 0x100 /* CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE */);
+    if (!((flags | e->flags) & 0x2000u /* CERT_CHAIN_DISABLE_AIA */)) stores.push_back(aia_store());
     if (authroot) stores.push_back(auto_store());
     DWORD timeout = para && para->cbSize > offsetof(CHAIN_PARA, dwUrlRetrievalTimeout) && para->dwUrlRetrievalTimeout ? para->dwUrlRetrievalTimeout : e->timeout;
     uint64_t deadline = mono_ms() + timeout;   /* all URL retrieval of this chain together */
@@ -926,29 +938,34 @@ again:
         top_entry = authroot_of(top);
         in_trusted = store_has_cert(trusted, top);
         bool ss = self_signed_status(top) && sig_ok(top, top);
-        if (authroot && !in_trusted) {
-            if (ss && top_entry) {
+        if (!in_trusted) {
+            bool retrieved = false;
+            if (authroot && ss && top_entry) {
                 if (store_has_cert(auto_roots, top) || !auto_update_disabled()) {
                     if (!store_has_cert(auto_roots, top)) auto_install(top->pbCertEncoded, top->cbCertEncoded, top_entry);
                     auto_trusted = true;
                 }
             } else if (!ss && retries < 4) {
                 bool allow_net = !((flags | e->flags) & 0x4 /* CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL (chain or engine) */);
-                bool retrieved = false;
-                /* Check compiled-in authroot_entries for every cert in the partial path (handles 3-element
-                 * cross-signed chains where [1]->Issuer is a known self-signed root while [2]->Issuer is unknown);
-                 * only perform network AIA/URL retrieval for the top element. */
-                for (size_t i = path.size(); i-- > 0; ) {
-                    if (auto_retrieve_issuer(path[i], path, i + 1, when, flags, allow_net && i == path.size() - 1, deadline)) {
-                        retrieved = true;
-                        break;
+                if (authroot) {
+                    /* Check compiled-in authroot_entries for every cert in the partial path (handles 3-element
+                     * cross-signed chains where [1]->Issuer is a known self-signed root while [2]->Issuer is unknown);
+                     * only perform network AuthRoot retrieval for the top element. */
+                    for (size_t i = path.size(); i-- > 0; ) {
+                        if (auto_retrieve_issuer(path[i], path, i + 1, when, flags, allow_net && i == path.size() - 1, deadline)) {
+                            retrieved = true;
+                            break;
+                        }
                     }
                 }
-                if (retrieved) {
-                    for (auto *c : path) cert_free(c);
-                    retries++;
-                    goto again;
+                if (!retrieved && allow_net && !((flags | e->flags) & 0x2000u /* CERT_CHAIN_DISABLE_AIA */)) {
+                    retrieved = auto_retrieve_aia(top, deadline);
                 }
+            }
+            if (retrieved) {
+                for (auto *c : path) cert_free(c);
+                retries++;
+                goto again;
             }
         }
     }

@@ -855,14 +855,15 @@ void refuse_thread_op(int c, const hb_msg &m)
          * the token we gave it: a sandboxed renderer cannot claim more). Other senders' claims stand: no boundary */
         DWORD il = q.il, rec;
         if (tt_spawn_child_il(sender, &rec) && rec < il) il = rec;
+        if (m.handle == VM_TOKEN) {   /* our primary token snapshot: OpenProcessToken (q.prot!=0) bypasses IL gate; PARENT_PROCESS requires il >= ours */
+            if (!q.prot && il < tt_process_il()) { r.status = ERROR_ACCESS_DENIED; break; }
+            if ((out_fd = tt_process_token_fd()) < 0) r.status = ERROR_NOT_ENOUGH_MEMORY;
+            break;
+        }
         if (il < tt_process_il()) { r.status = ERROR_ACCESS_DENIED; break; }
         if (m.handle == TT_VM_GEN) {   /* our VM generation page, for the sender's WriteProcessMemory cache */
             int g = tt_vm_gen_fd();
             if (g < 0 || (out_fd = fcntl(g, F_DUPFD_CLOEXEC, 0)) < 0) r.status = ERROR_NOT_ENOUGH_MEMORY;
-            break;
-        }
-        if (m.handle == VM_TOKEN) {   /* our primary token, for a child that is created as if by us */
-            if ((out_fd = tt_process_token_fd()) < 0) r.status = ERROR_NOT_ENOUGH_MEMORY;
             break;
         }
         if (m.handle != TT_VM_QUERY && m.handle != TT_VM_HCOUNT && m.handle != TT_VM_MAPPED_NAME && m.handle != TT_VM_REGION && gave_up(c)) { r.status = ERROR_ACCESS_DENIED; break; }
@@ -2425,12 +2426,12 @@ NTSTATUS tt_hbroker_vm_unmap_view(pid_t pid, uint64_t addr)
     return a.err ? tt_vm_status(a.err, TT_VM_UNMAP_VIEW) : 0;
 }
 
-/* the primary token of process pid, a copy (spawn.cpp: PROC_THREAD_ATTRIBUTE_PARENT_PROCESS), or NULL */
-tt_object *tt_hbroker_process_token(pid_t pid)
+/* the primary token of process pid, a copy (spawn.cpp: PROC_THREAD_ATTRIBUTE_PARENT_PROCESS; security.cpp: OpenProcessToken), or NULL */
+tt_object *tt_hbroker_process_token(pid_t pid, bool query_only)
 {
     extern tt_object *tt_token_import_fd(int fd, uint32_t size);
     hb_msg m = {}; m.op = HB_VM; m.handle = VM_TOKEN; m.flags = 4u /* fast connect */ | HB_KEEP; m.access = TT_64 ? 0x8664u : 0x14Cu;
-    hb_vm q = {}; q.il = tt_process_il();
+    hb_vm q = {}; q.il = tt_process_il(); q.prot = query_only ? 1u : 0u;
     memcpy(m.path, &q, sizeof q);
     hb_msg r; int fd;
     struct stat st;

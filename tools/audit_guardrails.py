@@ -6053,7 +6053,7 @@ SHARED_LAYOUTS: Tuple[str, ...] = (
     'security descriptors of objects | src/util/sd_tail.h | - | tt_sd_tail_at TT_SHOBJ_SD_* TT_SD_TAIL_OFF TT_SD_XATTR | 0c11a1835621',
     'start page of a child | src/spawn.cpp | SPAWN_MAGIC=0x54545350 | tt_spawn_shared tt_spawn_times tt_inherit_entry TT_SPAWN_* TT_MAIN_* SPAWN_CLASS_SHIFT | d9bf3556b220',
     'start page, STARTUPINFO | src/spawn.cpp | SPAWN_STARTUP_MAGIC=0x54545349u | tt_spawn_startup_ext tt_spawn_startup_footer TT_SCON_* | 2afa2d16d981',
-    'token of a child | src/security_access.cpp | TOK_BLOB_MAGIC=0x424B5454 | tok_blob TB_* | 5e3efcc55af0',
+    'token of a child | src/security_access.cpp | TOK_BLOB_MAGIC=0x324B5454 | tok_blob TB_* | b5ce7be62ab3',
     'jobs, file | src/spawn.cpp | JOB_SHM_MAGIC=0x544A4F42u | job_shm | 51da2370b56d',
     'jobs, messages | src/spawn.cpp | JOB_WIRE_MAGIC=0x31424F4Au | job_wire_state JOB_IN JOB_SERVE_* | 941cda8f23b0',
     'handle broker | src/hbroker.cpp | - | hb_msg hb_tt hb_apc hb_vm hb_vm_map tt_vm_region tt_rthread_info HB_* TTX_* TT_VM_* VM_TOKEN JOB_LIFELINE addr_of | b9b799329ba6',

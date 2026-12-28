@@ -813,7 +813,7 @@ BOOL tt_open_process_token_ex(HANDLE p, DWORD access, bool inherit, HANDLE *t)
     if (!t || !tt_mem_writable(t, sizeof(HANDLE))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if constexpr (!TT_64) *t = NULL;   /* what a failed call leaves: 0 for a 32-bit program, what was there for a 64-bit one (Win11 26100) */
     token *tk = process_token();
-    bool owned = false;
+    bool owned = false, remote = false;
     if (p != (HANDLE)(LONG_PTR)-1) {
         DWORD rights = 0;
         tt::Ref r = tt_ref_rights(p, TT_OBJ_PROCESS, &rights);
@@ -823,6 +823,7 @@ BOOL tt_open_process_token_ex(HANDLE p, DWORD access, bool inherit, HANDLE *t)
             return FALSE;
         }
         DWORD pid = (DWORD)r->u.process.pid;
+        remote = (pid_t)pid != getpid();
         std::vector<token *> evict;
         {
             tt::ScopedLock l(proc_tok_map_lock);
@@ -831,6 +832,17 @@ BOOL tt_open_process_token_ex(HANDLE p, DWORD access, bool inherit, HANDLE *t)
             if (it != proc_tok_map.end()) { tk = it->second; token_ref(tk); owned = true; }
         }
         for (token *e : evict) token_unref(e);
+        if (!owned && remote && pid > 0 && !r->u.process.exited && !r->u.process.host && !tt_proc_stopped((pid_t)pid)) {
+            extern tt_object *tt_hbroker_process_token(pid_t pid, bool query_only);
+            if (tt_object *o = tt_hbroker_process_token((pid_t)pid, true)) {
+                if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'K' && o->u.custom.data) {
+                    tk = (token *)o->u.custom.data;
+                    token_ref(tk);
+                    owned = true;
+                }
+                tt_object_release(o);
+            }
+        }
         /* a service's view of a program, or a program's of a service: the other session's, as ProcessIdToSessionId says (a
          * launcher service checks the token's session before CreateProcessAsUser) */
         if (!owned && tt_process_session(pid) != tt_session_id()) {
@@ -841,6 +853,40 @@ BOOL tt_open_process_token_ex(HANDLE p, DWORD access, bool inherit, HANDLE *t)
     }
     /* no access / invalid bits / ACCESS_SYSTEM_SECURITY check (Win11 26100), after process handle checks */
     if (DWORD ae = token_open_check(access)) { if (owned) token_unref(tk); tt_set_last_error(ae); return FALSE; }
+    /* MIC / restriction boundary on remote process tokens: a lower-IL or restricted caller gets query-only rights
+     * against a higher-IL or unrestricted process's token (prevents sandbox escape / privilege elevation). */
+    if (remote && tt_access_limited()) {
+        DWORD target_il = 0, caller_il = 8192u;
+        bool target_restricted = false, caller_restricted = false;
+        {
+            tt::ScopedLock l(tk->lock);
+            target_il = token_il(tk);
+            target_restricted = tk->nrestrict > 0 || tk->appcontainer;
+        }
+        {
+            TokRef eff((HANDLE)(LONG_PTR)-6);
+            if (eff) {
+                tt::ScopedLock l(eff->lock);
+                caller_il = token_il(eff.t);
+                caller_restricted = eff->nrestrict > 0 || eff->appcontainer;
+            }
+        }
+        if (target_il > caller_il || (caller_restricted && !target_restricted)) {
+            constexpr DWORD query_only = 0x00020018u;   /* READ_CONTROL | TOKEN_QUERY | TOKEN_QUERY_SOURCE */
+            if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
+                if (token_access(access & ~0x02000000u) & ~query_only) {
+                    if (owned) token_unref(tk);
+                    tt_set_last_error(ERROR_ACCESS_DENIED);
+                    return FALSE;
+                }
+                access = query_only | (access & 0x01000000u);
+            } else if (token_access(access) & ~query_only) {
+                if (owned) token_unref(tk);
+                tt_set_last_error(ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
+        }
+    }
     HANDLE h = token_handle_sa(tk, access, nullptr, inherit);
     if (owned) token_unref(tk);
     if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -1656,7 +1702,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         if (!info || !tt_mem_readable(info, sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         if (!tt_session0) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
         DWORD s; memcpy(&s, info, sizeof s);
-        tt::ScopedLock l(tk->lock); tk->other_session = s != 0;
+        tt::ScopedLock l(tk->lock); tk->other_session = s != 0; token_changed(tk.t);
         return TRUE;
     }
     case 1: case 2: case 3: case 7: case 8: case 9: case 10: case 11: case 13: case 14: case 15: case 16: case 18: case 20: case 21: case 22: case 23:

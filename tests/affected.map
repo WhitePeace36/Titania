@@ -20149,3 +20149,11 @@ tests/test_h29_sec_caps_wipe_1440.c   ^test_h29_sec_caps_wipe_1440\b
 src/urlmon.cpp                        ^test_h29_urlmon_hnet_1440\b
 src/hnetcfg.cpp                       ^test_h29_urlmon_hnet_1440\b
 tests/test_h29_urlmon_hnet_1440.c     ^test_h29_urlmon_hnet_1440\b
+# test_swbf2_tok_cert_1440: cross-session token TB_SESSION1, TokenSessionId token_changed, hbroker OpenProcessToken, CertGetCertificateChain AIA
+src/security_access.cpp               ^test_swbf2_tok_cert_1440\b
+src/security.cpp                      ^test_swbf2_tok_cert_1440\b
+src/hbroker.cpp                       ^test_swbf2_tok_cert_1440\b
+src/crypt_chain.cpp                   ^test_swbf2_tok_cert_1440\b
+src/pipe.cpp                          ^test_swbf2_tok_cert_1440\b
+src/rpc_rt.cpp                        ^test_swbf2_tok_cert_1440\b
+tests/test_swbf2_tok_cert_1440.c      ^test_swbf2_tok_cert_1440\b
