@@ -12,9 +12,8 @@
  *   - font fallback for text layouts (fontconfig's sorted list for a family and language, kept,
  *     searched per character)
  * Text analysis is in dwrite_text.cpp, text formats and layouts in dwrite_layout.cpp.
- * Not yet: variable font axes (IDWriteFontFace5/6/7, IDWriteFontSet1+), remote font downloads,
- * and grid fitting in the rasterizer (glyphs are drawn unhinted in every mode). Absent interfaces
- * are absent from QueryInterface; callers such as Skia fall back.
+ * Not yet: variable font axes (IDWriteFontFace5/6/7, IDWriteFontSet1+) and remote font downloads.
+ * Absent interfaces are absent from QueryInterface; callers such as Skia fall back.
  *
  * The system collection lists fontconfig's families. Well-known Windows families that are not
  * installed (Segoe UI, Arial, Times New Roman, Consolas, ...) are aliases of fontconfig's best
@@ -46,6 +45,7 @@
 #include FT_FONT_FORMATS_H
 #include FT_ADVANCES_H
 #include FT_MULTIPLE_MASTERS_H
+#include FT_LCD_FILTER_H
 #include <zlib.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -165,6 +165,7 @@ std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
         d->face = NULL;
         return nullptr;
     }
+    FT_Library_SetLcdFilter(d->lib, FT_LCD_FILTER_DEFAULT);
     {
         tt::ScopedLock cl(face_cache_lock);
         auto it = face_live->find(k);
@@ -293,6 +294,7 @@ std::shared_ptr<FaceData> open_face_memory(const void *p, size_t n, int index, H
         d->face = NULL;
         return nullptr;
     }
+    FT_Library_SetLcdFilter(d->lib, FT_LCD_FILTER_DEFAULT);
     return d;
 }
 UINT16 face_glyph_index(FaceData *d, UINT32 cp)
@@ -422,6 +424,24 @@ void build_system(void)
     FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
     FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, FC_STYLE, FC_FILE, FC_INDEX, FC_WEIGHT, FC_WIDTH, FC_SLANT, FC_FULLNAME, FC_POSTSCRIPT_NAME, (char *)0);
     FcFontSet *set = FcFontList(NULL, pat, os);
+    /* Deduplicate identical faces when Titania's bundled fonts overlap host-installed copies (e.g. Liberation). */
+    struct FaceDedupKey {
+        ws family, face_name;
+        int weight, stretch, style;
+        bool operator==(const FaceDedupKey &o) const
+        {
+            return weight == o.weight && stretch == o.stretch && style == o.style &&
+                   family == o.family && face_name == o.face_name;
+        }
+    };
+    struct FaceDedupHash {
+        size_t operator()(const FaceDedupKey &k) const
+        {
+            size_t h = std::hash<ws>{}(k.family) ^ (std::hash<ws>{}(k.face_name) * (size_t)2654435761u);
+            return h ^ ((size_t)k.weight * 1315423911u) ^ ((size_t)k.stretch * 2654435761u) ^ (size_t)k.style;
+        }
+    };
+    std::unordered_set<FaceDedupKey, FaceDedupHash> seen_faces;
     for (int i = 0; set && i < set->nfont; i++) {
         FcPattern *p = set->fonts[i];
         FontEntry e;
@@ -436,6 +456,8 @@ void build_system(void)
         e.family = W(fam.c_str());
         std::string st = fc_string(p, FC_STYLE);
         e.face_name = W(st.empty() ? "Regular" : st.c_str());
+        if (!seen_faces.emplace(FaceDedupKey{ lower_ascii_ws(e.family), lower_ascii_ws(e.face_name), e.weight, e.stretch, e.style }).second)
+            continue;
         e.full_name = W(fc_string(p, FC_FULLNAME).c_str());
         e.postscript = W(fc_string(p, FC_POSTSCRIPT_NAME).c_str());
         c->fonts.push_back(std::move(e));
@@ -443,15 +465,30 @@ void build_system(void)
     if (set) FcFontSetDestroy(set);
     FcObjectSetDestroy(os); FcPatternDestroy(pat);
     c->group();
-    /* aliases: fontconfig's match for well-known Windows families that are not installed */
+    /* Aliases for well-known Windows families that are not installed: match gdi_text.cpp's metric-compatible
+     * preference lists before falling back to fontconfig's substitution chain. Tahoma (hhea lineGap=0,
+     * USE_TYPO_METRICS=0, <=20 OT features) and Segoe UI Symbol (U+25A0..U+27BF) prefer DejaVu Sans. */
+    static const char *const dw_sans[] = { "liberation sans", "arimo", nullptr };
+    static const char *const dw_serif[] = { "liberation serif", "tinos", nullptr };
+    static const char *const dw_mono[] = { "liberation mono", "cousine", nullptr };
+    static const char *const dw_calibri[] = { "carlito", nullptr };
+    static const char *const dw_cambria[] = { "caladea", nullptr };
+    static const char *const dw_segoe[] = { "selawik", "carlito", "adwaita sans", "liberation sans", "dejavu sans", nullptr };
+    static const char *const dw_georgia[] = { "gelasio", nullptr };
+    static const char *const dw_dejavu[] = { "dejavu sans", nullptr };
     static const char *const dw_ar[] = { "noto naskh arabic", "noto sans arabic", "amiri", "dejavu sans", nullptr };
     static const char *const dw_he[] = { "noto sans hebrew", "noto serif hebrew", "noto rashi hebrew", "liberation sans", "dejavu sans", nullptr };
     struct wanted { const char *name, *lang = nullptr; const char *const *hosts = nullptr; };
-    std::vector<wanted> windows_families = { { "Segoe UI" }, { "Arial" }, { "Times New Roman" }, { "Courier New" }, { "Tahoma" }, { "Verdana" }, { "Calibri" },
-        { "Cambria" }, { "Consolas" }, { "Georgia" }, { "Trebuchet MS" }, { "Microsoft Sans Serif" }, { "Segoe UI Emoji" }, { "Segoe UI Symbol" }, { "Lucida Console" },
+    std::vector<wanted> windows_families = {
+        { "Segoe UI", nullptr, dw_segoe }, { "Arial", nullptr, dw_sans }, { "Times New Roman", nullptr, dw_serif },
+        { "Courier New", nullptr, dw_mono }, { "Tahoma", nullptr, dw_dejavu }, { "Verdana", nullptr, dw_dejavu },
+        { "Calibri", nullptr, dw_calibri }, { "Cambria", nullptr, dw_cambria }, { "Consolas" },
+        { "Georgia", nullptr, dw_georgia }, { "Trebuchet MS" }, { "Microsoft Sans Serif", nullptr, dw_sans },
+        { "Segoe UI Emoji" }, { "Segoe UI Symbol", nullptr, dw_dejavu }, { "Lucida Console" },
         { "Arabic Typesetting", "ar", dw_ar }, { "David", "he", dw_he },
         { "Arial Black" }, { "Comic Sans MS" }, { "Impact" },
-        { "Segoe UI Variable" }, { "Segoe UI Semibold" }, { "Segoe Print" }, { "Palatino Linotype" }, { "Book Antiqua" }, { "Garamond" } };
+        { "Segoe UI Variable", nullptr, dw_segoe }, { "Segoe UI Semibold", nullptr, dw_segoe },
+        { "Segoe Print" }, { "Palatino Linotype" }, { "Book Antiqua" }, { "Garamond" } };
     for (const tt_ea_font &f : tt_ea_fonts) windows_families.push_back({ f.name, f.lang, f.hosts });
     std::unordered_map<const char *const *, int> stand_ins;   /* hosts -> the family found for them */
     std::unordered_map<std::string, int> installed;   /* ASCII family names, lowercased -> index */
@@ -463,16 +500,12 @@ void build_system(void)
     for (const wanted &want : windows_families) {
         const char *const wf = want.name;
         if (c->find_family(W(wf)) >= 0) continue;
-        /* Prefer DejaVu Sans for Tahoma (hhea lineGap=0, USE_TYPO_METRICS=0, <=20 OT features) and Segoe UI Symbol (U+25A0..U+27BF coverage). */
         int target = -1;
         const char *const alias_lang = want.lang;
-        if (!strcmp(wf, "Tahoma") || !strcmp(wf, "Segoe UI Symbol")) {
-            auto it = installed.find("dejavu sans");
-            if (it != installed.end()) target = it->second;
-        }
         if (want.hosts) {
             if (auto it = stand_ins.find(want.hosts); it != stand_ins.end()) target = it->second;
             for (const char *const *p = want.hosts; target < 0 && *p; p++) target = c->find_family(W(*p));
+            if (target >= 0) stand_ins[want.hosts] = target;
         }
         /* the first installed family of fontconfig's substitution list: what FcFontMatch picks for
          * the family, without scoring every font (30 matches cost ~13 ms of every start) */
@@ -492,7 +525,6 @@ void build_system(void)
             FcPatternDestroy(q);
         }
         if (target < 0) continue;
-        if (want.hosts) stand_ins[want.hosts] = target;
         /* Only alias "Segoe UI Emoji" when the target font actually has an OpenType CPAL color table */
         if (!strcmp(wf, "Segoe UI Emoji")) {
             bool has_cpal = false;
@@ -3074,9 +3106,9 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
                 for (int x = 0; x < g.w; x++) {
                     int64_t tx = (int64_t)g.x + x - r.left;
                     if (tx < 0 || tx >= w) continue;
-                    uint8_t v = g.a[(size_t)y * g.w + x];
+                    const uint8_t *sv = g.a.get() + ((size_t)y * (size_t)g.w + (size_t)x) * (size_t)bpp;
                     BYTE *p = out + ((size_t)ty * (size_t)w + (size_t)tx) * (size_t)bpp;
-                    for (int k = 0; k < bpp; k++) { int s = p[k] + v; p[k] = (BYTE)(s > 255 ? 255 : s); }
+                    for (int k = 0; k < bpp; k++) { int s = p[k] + sv[k]; p[k] = (BYTE)(s > 255 ? 255 : s); }
                 }
             }
         return S_OK;
@@ -3113,7 +3145,7 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
         return S_OK;
     }
 };
-HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, bool grayscale, FLOAT ox, FLOAT oy, IDWriteGlyphRunAnalysis **out)
+HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, int grid_fit, bool grayscale, FLOAT ox, FLOAT oy, IDWriteGlyphRunAnalysis **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
     *out = NULL;
@@ -3180,13 +3212,24 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
     auto *a = new (std::nothrow) GlyphRunAnalysis();
     if (!a) return E_OUTOFMEMORY;
     bool aliased = mode == 1;
-    a->texture = aliased || grayscale ? 0 : 1;
+    bool lcd = !aliased && !grayscale;
+    bool hint = grid_fit != 1 /* DWRITE_GRID_FIT_MODE_DISABLED */;
+    int bpp = lcd ? 3 : 1;
+    a->texture = lcd ? 1 : 0;
     a->render_mode = mode;
     a->is_grayscale = grayscale;
     FLOAT px = run->fontEmSize * ppd;
     if (!(px > 0) || !run->glyphCount) { *out = a; return S_OK; }
     if (px > 16384.0f) px = 16384.0f;
-    FT_F26Dot6 char_sz = (FT_F26Dot6)lround(px * 64);
+    bool side = run->isSideways;
+    /* Fold DPI/zoom transform scale into char_sz when hinting so FreeType hints at actual device ppem. */
+    double hint_scale = 1.0;
+    if (hint) {
+        double sc = side ? hypot((double)m.m11, (double)m.m12) : hypot((double)m.m21, (double)m.m22);
+        if (isfinite(sc) && sc > 0.25 && sc < 256.0 && (double)px * sc >= 1.0 && (double)px * sc <= 4096.0)
+            hint_scale = sc;
+    }
+    FT_F26Dot6 char_sz = (FT_F26Dot6)lround((double)px * hint_scale * 64.0);
     if (char_sz <= 0) { *out = a; return S_OK; }
     auto clamp_fixed = [](double v) -> FT_Fixed {
         double s = v * 65536.0;
@@ -3194,10 +3237,16 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
         else if (s > 2147483000.0) s = 2147483000.0;
         return (FT_Fixed)lround(s);
     };
-    FT_Matrix fm = { clamp_fixed(m.m11), clamp_fixed(-m.m21), clamp_fixed(-m.m12), clamp_fixed(m.m22) };
+    double inv_sc = 1.0 / hint_scale;
+    FT_Matrix fm = { clamp_fixed(m.m11 * inv_sc), clamp_fixed(-m.m21 * inv_sc), clamp_fixed(-m.m12 * inv_sc), clamp_fixed(m.m22 * inv_sc) };
     /* sideways glyphs turn a quarter left (y-up: (x, y) -> (-y, x)) about their vertical origin */
-    bool side = run->isSideways;
     if (side) fm = { fm.xy, -fm.xx, fm.yy, -fm.yx };
+    bool snap_y = hint && !side && mode != 5 /* NATURAL_SYMMETRIC */;
+    int load_target = aliased ? FT_LOAD_TARGET_MONO
+                    : lcd ? FT_LOAD_TARGET_LCD
+                    : (mode == 2 || mode == 3) ? FT_LOAD_TARGET_NORMAL : FT_LOAD_TARGET_LIGHT;
+    int load_flags = FT_LOAD_NO_BITMAP | (hint ? load_target : FT_LOAD_NO_HINTING);
+    FT_Render_Mode render_mode = aliased ? FT_RENDER_MODE_MONO : lcd ? FT_RENDER_MODE_LCD : FT_RENDER_MODE_NORMAL;
     DWRITE_FONT_METRICS_ fmet; ff->GetMetrics(&fmet);
     FLOAT unit = run->fontEmSize / (fmet.designUnitsPerEm ? fmet.designUnitsPerEm : 2048);
     bool first = true;
@@ -3223,12 +3272,11 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
                 if (!rtl) pen += advance;
                 continue;
             }
-            double ix = floor(dx), iy = floor(dy);
-            FT_Vector delta = { (FT_Pos)lround((dx - ix) * 64), (FT_Pos)lround(-(dy - iy) * 64) };
+            double ix = floor(dx), iy = snap_y ? floor(dy + 0.5) : floor(dy);
+            FT_Vector delta = { (FT_Pos)lround((dx - ix) * 64), snap_y ? 0 : (FT_Pos)lround(-(dy - iy) * 64) };
             FT_Set_Transform(f, &fm, &delta);
-            int flags = FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING | (aliased ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL);
-            if (!FT_Load_Glyph(f, gbuf[off + i], flags)) {
-                if (ff->sims & 1 && f->glyph->format == FT_GLYPH_FORMAT_OUTLINE) FT_Outline_Embolden(&f->glyph->outline, (FT_Pos)(px * 64 / 24));
+            if (!FT_Load_Glyph(f, gbuf[off + i], load_flags)) {
+                if (ff->sims & 1 && f->glyph->format == FT_GLYPH_FORMAT_OUTLINE) FT_Outline_Embolden(&f->glyph->outline, (FT_Pos)(px * hint_scale * 64 / 24));
                 /* a transform that scales the glyph to more than 4096x4096 pixels: not rasterized (the bitmap and its copy
                  * ran out of memory, an abort); the advance still counts */
                 bool skip = false;
@@ -3239,23 +3287,39 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE
                     FT_Outline_Get_CBox(&f->glyph->outline, &cb);
                     skip = skip || ((double)cb.xMax - cb.xMin) / 64 * (((double)cb.yMax - cb.yMin) / 64) > 4096.0 * 4096.0;
                 }
-                if (!skip && !FT_Render_Glyph(f->glyph, aliased ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) {
+                if (!skip && !FT_Render_Glyph(f->glyph, render_mode)) {
                     FT_Bitmap &bm = f->glyph->bitmap;
-                    if (bm.width && bm.rows) {
-                        size_t nb = 0;
-                        if (!tt::checked_mul((size_t)bm.width, (size_t)bm.rows, &nb)) {
+                    unsigned pw_u = bm.pixel_mode == FT_PIXEL_MODE_LCD ? bm.width / 3u : bm.width;
+                    if (pw_u > 0 && pw_u <= (unsigned)INT_MAX && bm.rows > 0 && bm.rows <= (unsigned)INT_MAX && bm.buffer) {
+                        size_t row_bytes = 0, nb = 0;
+                        if (!tt::checked_mul((size_t)pw_u, (size_t)bpp, &row_bytes) ||
+                            !tt::checked_mul(row_bytes, (size_t)bm.rows, &nb)) {
                             oom = true;
                             break;
                         }
                         GlyphBitmap g;
-                        g.x = (int)ix + f->glyph->bitmap_left; g.y = (int)iy - f->glyph->bitmap_top; g.w = (int)bm.width; g.h = (int)bm.rows;
+                        g.x = (int)ix + f->glyph->bitmap_left; g.y = (int)iy - f->glyph->bitmap_top; g.w = (int)pw_u; g.h = (int)bm.rows;
                         g.a.reset(new (std::nothrow) uint8_t[nb]);
                         if (!g.a) { oom = true; break; }
-                        for (int y = 0; y < g.h; y++)
-                            for (int x = 0; x < g.w; x++) {
-                                const uint8_t *row = bm.buffer + (ptrdiff_t)y * bm.pitch;
-                                g.a[(size_t)y * g.w + x] = bm.pixel_mode == FT_PIXEL_MODE_MONO ? ((row[x >> 3] >> (7 - (x & 7))) & 1) * 255 : row[x];
+                        for (int y = 0; y < g.h; y++) {
+                            const uint8_t *row = bm.pitch >= 0
+                                ? bm.buffer + (size_t)y * (size_t)bm.pitch
+                                : bm.buffer + (size_t)(g.h - 1 - y) * (size_t)(-(ptrdiff_t)bm.pitch);
+                            uint8_t *dst = g.a.get() + (size_t)y * row_bytes;
+                            if (bm.pixel_mode == FT_PIXEL_MODE_LCD && bpp == 3) {
+                                memcpy(dst, row, row_bytes);
+                            } else if (bm.pixel_mode == FT_PIXEL_MODE_MONO) {
+                                for (int x = 0; x < g.w; x++) {
+                                    uint8_t v = (uint8_t)(((row[x >> 3] >> (7 - (x & 7))) & 1) * 255);
+                                    for (int c = 0; c < bpp; c++) dst[(size_t)x * (size_t)bpp + (size_t)c] = v;
+                                }
+                            } else {
+                                for (int x = 0; x < g.w; x++) {
+                                    uint8_t v = row[x];
+                                    for (int c = 0; c < bpp; c++) dst[(size_t)x * (size_t)bpp + (size_t)c] = v;
+                                }
                             }
+                        }
                         RECT_ r = { g.x, g.y, g.x + g.w, g.y + g.h };
                         if (first) { a->bounds = r; first = false; }
                         else { a->bounds.left = std::min(a->bounds.left, r.left); a->bounds.top = std::min(a->bounds.top, r.top); a->bounds.right = std::max(a->bounds.right, r.right); a->bounds.bottom = std::max(a->bounds.bottom, r.bottom); }
@@ -3393,17 +3457,20 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
         if (!run || !params || measuring < 0 || measuring > 2) return E_INVALIDARG;
         if (!tt_probe_com_slots(params, { 7 }, true)) return E_INVALIDARG;
         SelfPin<BitmapRenderTarget> self_pin(this);
-        int mode;
-        { tt::CallOut app; mode = params->GetRenderingMode(); }
+        int mode = 0, grid_fit = 0;
+        if (FAILED(dwrite_params_modes(params, true, &mode, &grid_fit))) return E_INVALIDARG;
+        if (mode == 7) mode = 5;
         if (mode < 1 || mode > 5) mode = 4 /* DWRITE_RENDERING_MODE_NATURAL */;
+        if (grid_fit < 0 || grid_fit > 2) grid_fit = 0;
         IDWriteGlyphRunAnalysis *analysis = nullptr;
-        HRESULT hr = build_analysis(run, ppd, &xform, mode, measuring, aa_mode == 1, x, y, &analysis);
+        HRESULT hr = build_analysis(run, ppd, &xform, mode, measuring, grid_fit, aa_mode == 1, x, y, &analysis);
         if (FAILED(hr)) return hr;
         tt::ComPtr<IDWriteGlyphRunAnalysis> analysis_own(analysis);
         auto *a = static_cast<GlyphRunAnalysis *>(analysis);
         if (blackbox && (!tt_mem_writable(blackbox, sizeof a->bounds) || !tt_poke_copy(blackbox, &a->bounds, sizeof a->bounds))) return E_INVALIDARG;
         if (sz.cx <= 0 || sz.cy <= 0 || !bits) return S_OK;
         uint32_t sr = color & 0xFF, sg = (color >> 8) & 0xFF, sb = (color >> 16) & 0xFF;
+        int gbpp = a->texture == 1 ? 3 : 1;
         for (const GlyphBitmap &g : a->glyphs) {
             int64_t x0 = std::max<int64_t>(0, (int64_t)g.x);
             int64_t y0 = std::max<int64_t>(0, (int64_t)g.y);
@@ -3411,16 +3478,16 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
             int64_t y1 = std::min<int64_t>((int64_t)sz.cy, (int64_t)g.y + (int64_t)g.h);
             for (int64_t py = y0; py < y1; py++) {
                 uint32_t *dst = bits + (size_t)py * (size_t)sz.cx;
-                const uint8_t *src = g.a.get() + (size_t)(py - (int64_t)g.y) * (size_t)g.w;
+                const uint8_t *src = g.a.get() + (size_t)(py - (int64_t)g.y) * (size_t)g.w * (size_t)gbpp;
                 for (int64_t px = x0; px < x1; px++) {
-                    uint32_t al = src[(size_t)(px - (int64_t)g.x)];
-                    if (!al) continue;
+                    const uint8_t *sp = src + (size_t)(px - (int64_t)g.x) * (size_t)gbpp;
+                    uint32_t ar = sp[0], ag = gbpp == 3 ? sp[1] : ar, ab = gbpp == 3 ? sp[2] : ar;
+                    if (!(ar | ag | ab)) continue;
                     uint32_t d = dst[px];
                     uint32_t db = d & 0xFF, dg = (d >> 8) & 0xFF, dr = (d >> 16) & 0xFF;
-                    uint32_t ia = 255 - al;
-                    uint32_t or_ = (sr * al + dr * ia) / 255;
-                    uint32_t og_ = (sg * al + dg * ia) / 255;
-                    uint32_t ob_ = (sb * al + db * ia) / 255;
+                    uint32_t or_ = (sr * ar + dr * (255 - ar)) / 255;
+                    uint32_t og_ = (sg * ag + dg * (255 - ag)) / 255;
+                    uint32_t ob_ = (sb * ab + db * (255 - ab)) / 255;
                     dst[px] = (or_ << 16) | (og_ << 8) | ob_;
                 }
             }
@@ -4121,7 +4188,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     HRESULT WINAPI CreateGlyphRunAnalysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, FLOAT x, FLOAT y, IDWriteGlyphRunAnalysis **a) override
     {
         if (!a) return E_INVALIDARG;
-        return build_analysis(run, ppd, t, mode, measuring, false, x, y, a);
+        return build_analysis(run, ppd, t, mode, measuring, 0 /* DEFAULT */, false, x, y, a);
     }
 
     /* ---- IDWriteFactory1 and 2 */
@@ -4162,7 +4229,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         if (!a) return E_INVALIDARG;
         *a = NULL;
         if (grid_fit < 0 || grid_fit > 2 || antialias < 0 || antialias > 1) return E_INVALIDARG;
-        return build_analysis(run, 1.0f, t, mode, measuring, antialias == 1 /* GRAYSCALE */, x, y, a);
+        return build_analysis(run, 1.0f, t, mode, measuring, grid_fit, antialias == 1 /* GRAYSCALE */, x, y, a);
     }
 
     /* ---- IDWriteFactory3 */
@@ -4173,7 +4240,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         int m = (int)mode;
         if (grid_fit < 0 || grid_fit > 2 || antialias < 0 || antialias > 1 || m < 1 || m > 7 || m == 6) return E_INVALIDARG;
         if (m == 7) m = 5;   /* NATURAL_SYMMETRIC_DOWNSAMPLED rasterizes symmetrically */
-        return build_analysis(run, 1.0f, t, m, measuring, antialias == 1 /* GRAYSCALE */, x, y, a);
+        return build_analysis(run, 1.0f, t, m, measuring, grid_fit, antialias == 1 /* GRAYSCALE */, x, y, a);
     }
     HRESULT WINAPI CreateCustomRenderingParams(FLOAT gamma, FLOAT contrast, FLOAT gray_contrast, FLOAT cleartype, int geometry,
         DWRITE_RENDERING_MODE1_ mode, int grid_fit, IDWriteRenderingParams3 **p) override

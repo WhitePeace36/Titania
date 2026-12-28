@@ -19407,3 +19407,6 @@ src/wlhints.cpp                      ^test_steam_tray_1440\b
 tests/test_steam_tray_1440.c         ^test_steam_tray_1440\b
 Makefile                             ^build_incremental_deps_1440\b
 tests/fuzz/fuzz.mk                   ^build_incremental_deps_1440\b
+# test_steam_dwrite_1440: Steam UI #3/#4 DirectWrite ClearType 3x1 LCD, grid_fit hinting, metric aliases & face dedup
+src/dwrite.cpp                        ^test_steam_dwrite_1440\b
+tests/test_steam_dwrite_1440.c        ^test_steam_dwrite_1440\b
