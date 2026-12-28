@@ -976,7 +976,8 @@ static int run_com_ole_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
         p8r6_init_ndr_msg(&msg, &sd, &rm, swire.b, sizeof swire.b);
         volatile DWORD seh_s = 0, seh_bad = 0;
         volatile ULONG bsz = 0;
-        int str_eq = 0;
+        volatile int str_eq = 0;
+        unsigned char *volatile dst_w = NULL;
         RPC_TRY {
             NdrConformantStringBufferSize(&msg, (unsigned char *)src_w, kFmtWStr);
             bsz = msg.BufferLength;
@@ -984,48 +985,60 @@ static int run_com_ole_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
             NdrConformantStringMarshall(&msg, (unsigned char *)src_w, kFmtWStr);
             msg.Buffer = swire.b;
             msg.BufferEnd = swire.b + sizeof swire.b;
-            unsigned char *dst_w = NULL;
-            NdrConformantStringUnmarshall(&msg, &dst_w, kFmtWStr, 1);
-            if (dst_w) {
-                str_eq = (wcscmp((const WCHAR *)dst_w, src_w) == 0) ? 1 : 0;
-                p8r6_rpc_free(dst_w);
-            }
+            unsigned char *ldst = NULL;
+            NdrConformantStringUnmarshall(&msg, &ldst, kFmtWStr, 1);
+            dst_w = ldst;
+            if (ldst) str_eq = (wcscmp((const WCHAR *)ldst, src_w) == 0) ? 1 : 0;
         } RPC_CATCH(seh_s) {} RPC_TRY_END;
+        if (dst_w) p8r6_rpc_free(dst_w);
 
         /* Truncated conformant string (MaxCount=0x7FFFFFFF > BufferEnd) -> RPC_X_BAD_STUB_DATA */
         static const BYTE kBadWire[16] = { 0xFF, 0xFF, 0xFF, 0x7F, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0 };
         union { uint64_t a; BYTE b[16]; } bad_wire;
         memcpy(bad_wire.b, kBadWire, sizeof kBadWire);
         p8r6_init_ndr_msg(&msg, &sd, &rm, bad_wire.b, sizeof bad_wire.b);
-        unsigned char *bad_out = NULL;
+        unsigned char *volatile bad_out = NULL;
         RPC_TRY {
-            NdrConformantStringUnmarshall(&msg, &bad_out, kFmtWStr, 1);
+            unsigned char *lbad = NULL;
+            NdrConformantStringUnmarshall(&msg, &lbad, kFmtWStr, 1);
+            bad_out = lbad;
         } RPC_CATCH(seh_bad) {} RPC_TRY_END;
         if (bad_out) p8r6_rpc_free(bad_out);
 
-        /* FullPointerXlat + MesEncodeDynBufferHandleCreate */
-        int xlat_ok = 0;
+        /* FullPointerXlat (XLAT_SERVER=1 allocates both tables on Win11) + MesEncodeDynBufferHandleCreate */
+        volatile int xlat_ok = 0;
+        volatile DWORD seh_xl = 0, seh_mes = 0;
         if (g_api.NdrFullPointerXlatInit && g_api.NdrFullPointerQueryPointer &&
             g_api.NdrFullPointerQueryRefId && g_api.NdrFullPointerXlatFree) {
-            void *xt = g_api.NdrFullPointerXlatInit(16, 0);
-            if (xt) {
-                ULONG rid = 0; void *pout = NULL; int dummy = 1;
-                int q1 = g_api.NdrFullPointerQueryPointer(xt, &dummy, 1, &rid);
-                int q2 = g_api.NdrFullPointerQueryRefId(xt, rid, 1, &pout);
-                xlat_ok = (q1 == 0 && rid != 0 && q2 == 1 && pout == &dummy) ? 1 : 0;
-                g_api.NdrFullPointerXlatFree(xt);
-            }
+            void *volatile xt = NULL;
+            RPC_TRY {
+                xt = g_api.NdrFullPointerXlatInit(16, 1 /* XLAT_SERVER */);
+                if (xt) {
+                    ULONG rid = 0; void *pout = NULL; int dummy = 1;
+                    int q1 = g_api.NdrFullPointerQueryPointer(xt, &dummy, 1, &rid);
+                    int q2 = g_api.NdrFullPointerQueryRefId(xt, rid, 1, &pout);
+                    xlat_ok = (q1 == 0 && rid != 0 && q2 == 1 && pout == &dummy) ? 1 : 0;
+                }
+            } RPC_CATCH(seh_xl) { xlat_ok = -1; } RPC_TRY_END;
+            if (xt) g_api.NdrFullPointerXlatFree(xt);
         }
-        RPC_STATUS mes_st = RPC_S_OK, mes_dec_st = RPC_S_OK;
+        volatile RPC_STATUS mes_st = RPC_S_OK, mes_dec_st = RPC_S_OK;
         if (g_api.MesEncodeDynBufferHandleCreate && g_api.MesDecodeBufferHandleCreate && g_api.MesHandleFree) {
-            char *mbuf = NULL; ULONG mlen = 0; handle_t mh = NULL;
-            mes_st = g_api.MesEncodeDynBufferHandleCreate(&mbuf, &mlen, &mh);
-            if (mes_st == RPC_S_OK && mh) g_api.MesHandleFree(mh);
-            if (mbuf) p8r6_rpc_free(mbuf);
+            char *lmbuf = NULL;
+            ULONG mlen = 0;
+            char *volatile mbuf = NULL;
+            handle_t volatile mh = NULL, dmh = NULL;
             uint64_t dec_buf[4] = { 0, 0, 0, 0 };
-            handle_t dmh = NULL;
-            mes_dec_st = g_api.MesDecodeBufferHandleCreate((char *)dec_buf, (ULONG)sizeof dec_buf, &dmh);
-            if (mes_dec_st == RPC_S_OK && dmh) g_api.MesHandleFree(dmh);
+            RPC_TRY {
+                handle_t lmh = NULL, ldmh = NULL;
+                mes_st = g_api.MesEncodeDynBufferHandleCreate(&lmbuf, &mlen, &lmh);
+                mbuf = lmbuf; mh = lmh;
+                mes_dec_st = g_api.MesDecodeBufferHandleCreate((char *)dec_buf, (ULONG)sizeof dec_buf, &ldmh);
+                dmh = ldmh;
+            } RPC_CATCH(seh_mes) { mes_st = (RPC_STATUS)seh_mes; } RPC_TRY_END;
+            if (mh) g_api.MesHandleFree(mh);
+            if (mbuf) p8r6_rpc_free(mbuf);
+            if (dmh) g_api.MesHandleFree(dmh);
         }
         /* ndr_call: NdrStubCall2 safe boundary probe under RPC_TRY */
         volatile LONG nsc_ret = -1;
@@ -1037,9 +1050,10 @@ static int run_com_ole_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
 
         sf_log_step(cfg, pool, 0, step++, "ndr_ext_probes",
                     (out_u16 == in_u16 && out_u32 == in_u32 && out_u64 == in_u64) ? 1 : 0, (DWORD)bsz,
-                    "seq=%d,seh=0x%lx/0x%lx/0x%lx/0x%lx,xl=%d,mes=%ld/%ld,sc=%ld",
-                    str_eq, (unsigned long)seh, (unsigned long)seh_s, (unsigned long)seh_bad, (unsigned long)seh_sc,
-                    xlat_ok, (long)mes_st, (long)mes_dec_st, (long)nsc_ret);
+                    "seq=%d,seh=0x%lx/0x%lx/0x%lx/0x%lx/0x%lx/0x%lx,xl=%d,mes=%ld/%ld,sc=%ld",
+                    (int)str_eq, (unsigned long)seh, (unsigned long)seh_s, (unsigned long)seh_bad,
+                    (unsigned long)seh_sc, (unsigned long)seh_xl, (unsigned long)seh_mes,
+                    (int)xlat_ok, (long)mes_st, (long)mes_dec_st, (long)nsc_ret);
     }
 
     /* 9. atlthunk: safe allocate -> init -> DataToCode -> invoke -> free (skip=1 if absent) */
@@ -1184,16 +1198,19 @@ static int run_com_ole_stage2_seed(sf_config_t *cfg, uint64_t seed)
             p8r6_init_ndr_msg(&msg, &sd, &rm, wire.b, sizeof wire.b);
             static const unsigned char kFmtW[] = { 0x25, 0x5C };
             volatile DWORD seh = 0;
-            int eq = 0;
+            volatile int eq = 0;
+            unsigned char *volatile out = NULL;
             RPC_TRY {
                 NdrConformantStringMarshall(&msg, (unsigned char *)txt, kFmtW);
                 msg.Buffer = wire.b;
-                unsigned char *out = NULL;
-                NdrConformantStringUnmarshall(&msg, &out, kFmtW, 1);
-                if (out) { eq = (wcscmp((const WCHAR *)out, txt) == 0) ? 1 : 0; p8r6_rpc_free(out); }
+                unsigned char *lout = NULL;
+                NdrConformantStringUnmarshall(&msg, &lout, kFmtW, 1);
+                out = lout;
+                if (lout) eq = (wcscmp((const WCHAR *)lout, txt) == 0) ? 1 : 0;
             } RPC_CATCH(seh) {} RPC_TRY_END;
+            if (out) p8r6_rpc_free(out);
             sf_set_ctx(cfg, pool, seed, step, "ndr_str_rt");
-            sf_log_step(cfg, pool, seed, step, "ndr_str_rt", eq, seh, "n=%u", (unsigned)(n % 10000u));
+            sf_log_step(cfg, pool, seed, step, "ndr_str_rt", (int64_t)eq, seh, "n=%u", (unsigned)(n % 10000u));
         } else {
             /* HSTRING_UserMarshal roundtrip (RNG lockstep even if skipped) */
             uint32_t v = sf_rng_u32(&rng) % 1000u;
@@ -1201,24 +1218,30 @@ static int run_com_ole_stage2_seed(sf_config_t *cfg, uint64_t seed)
                 g_api.HSTRING_UserSize && g_api.HSTRING_UserMarshal &&
                 g_api.HSTRING_UserUnmarshal && g_api.HSTRING_UserFree) {
                 WCHAR wb[24]; _snwprintf(wb, 24, L"hs_%u", (unsigned)v); wb[23] = 0;
-                P8HSTRING h1 = NULL, h2 = NULL;
+                P8HSTRING h1 = NULL;
+                P8HSTRING volatile h2 = NULL;
                 HRESULT hr = g_api.WindowsCreateString(wb, (UINT32)wcslen(wb), &h1);
                 ULONG fl = MSHCTX_INPROC;
                 union { uint64_t a; BYTE b[128]; } wire;
                 memset(wire.b, 0, sizeof wire.b);
-                int eq = 0;
+                volatile int eq = 0;
                 volatile DWORD seh = 0;
                 RPC_TRY {
                     ULONG sz = g_api.HSTRING_UserSize(&fl, 0, &h1);
                     if (sz > 0 && sz <= sizeof wire.b) {
+                        P8HSTRING lh2 = NULL;
                         g_api.HSTRING_UserMarshal(&fl, wire.b, &h1);
-                        g_api.HSTRING_UserUnmarshal(&fl, wire.b, &h2);
+                        g_api.HSTRING_UserUnmarshal(&fl, wire.b, &lh2);
+                        h2 = lh2;
                         INT32 cmp = -1;
                         if (g_api.WindowsCompareStringOrdinal &&
-                            SUCCEEDED(g_api.WindowsCompareStringOrdinal(h1, h2, &cmp)) && cmp == 0) eq = 1;
-                        g_api.HSTRING_UserFree(&fl, &h2);
+                            SUCCEEDED(g_api.WindowsCompareStringOrdinal(h1, lh2, &cmp)) && cmp == 0) eq = 1;
                     }
                 } RPC_CATCH(seh) {} RPC_TRY_END;
+                if (h2) {
+                    P8HSTRING lh2 = h2;
+                    g_api.HSTRING_UserFree(&fl, &lh2);
+                }
                 if (h1) g_api.WindowsDeleteString(h1);
                 sf_set_ctx(cfg, pool, seed, step, "hstr_marshal_rt");
                 sf_log_step(cfg, pool, seed, step, "hstr_marshal_rt", hr, (DWORD)eq, "seh=0x%lx", (unsigned long)seh);
@@ -2115,21 +2138,28 @@ static int run_sat_com_stage1(sf_config_t *cfg)
         HRESULT hr = g_api.RoGetActivationFactory(gbn, &kIID_IGameBarStatics, (void **)&gb);
         g_api.WindowsDeleteString(gbn);
         if (SUCCEEDED(hr) && gb) {
-            uint8_t vis = 0xFF, redir = 0xFF;
-            HRESULT hv = gb->lpVtbl->get_Visible(gb, &vis);
-            HRESULT hi = gb->lpVtbl->get_IsInputRedirected(gb, &redir);
-            volatile HRESULT hvn = E_FAIL;
-            volatile DWORD seh_gb = 0;
+            volatile uint8_t vis = 0xFF, redir = 0xFF;
+            volatile HRESULT hv = E_FAIL, hi = E_FAIL, hvn = E_FAIL, hev = E_FAIL;
+            volatile DWORD seh_gb = 0, seh_ev = 0;
+            P8Unk handler = { { &g_p8u_vtbl }, 1 };
+            P8EventToken tok = { 0 };
+            SF_TRY {
+                uint8_t lv = 0xFF, lr = 0xFF;
+                hv = gb->lpVtbl->get_Visible(gb, &lv);
+                hi = gb->lpVtbl->get_IsInputRedirected(gb, &lr);
+                vis = lv; redir = lr;
+            } SF_CATCH(seh_gb) { hv = (HRESULT)seh_gb; } SF_TRY_END;
             SF_TRY { hvn = gb->lpVtbl->get_Visible(gb, NULL); }
             SF_CATCH(seh_gb) { hvn = E_POINTER; }
             SF_TRY_END;
-            P8Unk handler = { { &g_p8u_vtbl }, 1 };
-            P8EventToken tok = { 0 };
-            HRESULT hev = gb->lpVtbl->add_VisibilityChanged(gb, &handler.unk, &tok);
-            if (SUCCEEDED(hev)) gb->lpVtbl->remove_VisibilityChanged(gb, tok);
+            SF_TRY {
+                hev = gb->lpVtbl->add_VisibilityChanged(gb, &handler.unk, &tok);
+                if (SUCCEEDED(hev)) gb->lpVtbl->remove_VisibilityChanged(gb, tok);
+            } SF_CATCH(seh_ev) { hev = (HRESULT)seh_ev; } SF_TRY_END;
             gb->lpVtbl->Release(gb);
-            sf_log_step(cfg, pool, 0, step++, "winrt_gamebar", hv | hi | hev, (DWORD)hvn,
-                        "seh=0x%lx,vis=%u,red=%u", (unsigned long)seh_gb, (unsigned)vis, (unsigned)redir);
+            sf_log_step(cfg, pool, 0, step++, "winrt_gamebar", (int64_t)(hv | hi | hev), (DWORD)hvn,
+                        "seh=0x%lx/0x%lx,vis=%u,red=%u", (unsigned long)seh_gb, (unsigned long)seh_ev,
+                        (unsigned)vis, (unsigned)redir);
         } else {
             sf_log_step(cfg, pool, 0, step++, "winrt_gamebar", 0, 0, "skip=1");
         }
@@ -2139,17 +2169,21 @@ static int run_sat_com_stage1(sf_config_t *cfg)
 
     /* 4. gamingtcui: non-UI privilege check + pending queue drain/cancel */
     if (g_api.CheckGamingPrivilegeSilently && g_api.ProcessPendingGameUI && g_api.TryCancelPendingGameUI) {
-        BOOL has_priv = TRUE;
-        HRESULT hp1 = g_api.CheckGamingPrivilegeSilently(254, NULL, NULL, &has_priv);
-        volatile HRESULT hp0 = E_FAIL;
-        volatile DWORD seh_gp = 0;
+        volatile BOOL has_priv = TRUE;
+        volatile HRESULT hp1 = E_FAIL, hp0 = E_FAIL;
+        volatile DWORD seh_gp1 = 0, seh_gp = 0;
+        SF_TRY {
+            BOOL lpriv = TRUE;
+            hp1 = g_api.CheckGamingPrivilegeSilently(254, NULL, NULL, &lpriv);
+            has_priv = lpriv;
+        } SF_CATCH(seh_gp1) { hp1 = E_POINTER; } SF_TRY_END;
         SF_TRY { hp0 = g_api.CheckGamingPrivilegeSilently(254, NULL, NULL, NULL); }
         SF_CATCH(seh_gp) { hp0 = E_POINTER; }
         SF_TRY_END;
         HRESULT hpr = g_api.ProcessPendingGameUI(FALSE);
         HRESULT htc = g_api.TryCancelPendingGameUI();
-        sf_log_step(cfg, pool, 0, step++, "gamingtcui_nonui", hp1 | hpr | htc, (DWORD)hp0,
-                    "seh=0x%lx,priv=%d", (unsigned long)seh_gp, has_priv ? 1 : 0);
+        sf_log_step(cfg, pool, 0, step++, "gamingtcui_nonui", (int64_t)(hp1 | hpr | htc), (DWORD)hp0,
+                    "seh=0x%lx/0x%lx,priv=%d", (unsigned long)seh_gp1, (unsigned long)seh_gp, has_priv ? 1 : 0);
     } else {
         sf_log_step(cfg, pool, 0, step++, "gamingtcui_nonui", 0, 0, "skip=1");
     }

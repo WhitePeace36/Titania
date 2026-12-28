@@ -2383,11 +2383,13 @@ static void dx_leg_stage3a(sf_config_t *cfg) {
             if (hpt && g_api.PTMergeAndValidatePrintTicket) {
                 IStream *base_s = make_mem_stream(buf, (ULONG)mlen);
                 IStream *res_s = make_mem_stream(NULL, 0);
-                BSTR err = NULL;
-                HRESULT hr = E_FAIL; DWORD seh = 0;
+                BSTR volatile err = NULL;
+                volatile HRESULT hr = E_FAIL; volatile DWORD seh = 0;
                 SF_TRY {
+                    BSTR lerr = NULL;
                     if (base_s && res_s)
-                        hr = g_api.PTMergeAndValidatePrintTicket(hpt, base_s, NULL, 2, res_s, &err);
+                        hr = g_api.PTMergeAndValidatePrintTicket(hpt, base_s, NULL, 2, res_s, &lerr);
+                    err = lerr;
                 } SF_CATCH(seh) {} SF_TRY_END;
                 if (err) SysFreeString(err);
                 if (res_s) IStream_Release(res_s);
@@ -2407,11 +2409,13 @@ static void dx_leg_stage3a(sf_config_t *cfg) {
             size_t mlen = sf_mutate_blob(&rng, buf, slen, 768);
             if (hpt && g_api.PTConvertPrintTicketToDevMode && g_api.PTReleaseMemory) {
                 IStream *pt_s = make_mem_stream(buf, (ULONG)mlen);
-                ULONG cbdm = 0; DEVMODEW *dm_out = NULL; BSTR err = NULL;
-                HRESULT hr = E_FAIL; DWORD seh = 0;
+                ULONG cbdm = 0; DEVMODEW *volatile dm_out = NULL; BSTR volatile err = NULL;
+                volatile HRESULT hr = E_FAIL; volatile DWORD seh = 0;
                 SF_TRY {
+                    DEVMODEW *ldm = NULL; BSTR lerr = NULL;
                     if (pt_s)
-                        hr = g_api.PTConvertPrintTicketToDevMode(hpt, pt_s, 0, 2, &cbdm, &dm_out, &err);
+                        hr = g_api.PTConvertPrintTicketToDevMode(hpt, pt_s, 0, 2, &cbdm, &ldm, &lerr);
+                    dm_out = ldm; err = lerr;
                 } SF_CATCH(seh) {} SF_TRY_END;
                 if (dm_out) g_api.PTReleaseMemory(dm_out);
                 if (err) SysFreeString(err);
@@ -2430,19 +2434,16 @@ static DWORD WINAPI dx_leg_mt_worker(void *arg) {
     DWORD idx = (DWORD)(uintptr_t)arg;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     DWORD t0 = GetTickCount();
-    while ((DWORD)(GetTickCount() - t0) < 100u) {
-        if (idx == 0 && g_api.DirectDrawCreateClipper) {
+    /* Omit PTOpenProvider from tight MTA stress: Print Spooler COM/RPC deadlocks on Win11. */
+    for (int it = 0; it < 64 && (DWORD)(GetTickCount() - t0) < 100u; it++) {
+        if ((idx == 0 || (idx == 2 && (it & 1) == 0)) && g_api.DirectDrawCreateClipper) {
             IDirectDrawClipper *c = NULL;
             if (SUCCEEDED(g_api.DirectDrawCreateClipper(0, &c, NULL)) && c)
                 IDirectDrawClipper_Release(c);
-        } else if (idx == 1 && g_api.DXVA2CreateDirect3DDeviceManager9) {
+        } else if (g_api.DXVA2CreateDirect3DDeviceManager9) {
             UINT tok = 0; IDirect3DDeviceManager9 *dm = NULL;
             if (SUCCEEDED(g_api.DXVA2CreateDirect3DDeviceManager9(&tok, &dm)) && dm)
                 IDirect3DDeviceManager9_Release(dm);
-        } else if (g_api.PTOpenProvider && g_api.PTCloseProvider) {
-            HANDLE h = NULL;
-            if (SUCCEEDED(g_api.PTOpenProvider(L"Microsoft Print to PDF", 1, &h)) && h)
-                g_api.PTCloseProvider(h);
         } else {
             Sleep(1);
         }

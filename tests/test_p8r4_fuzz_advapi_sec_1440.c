@@ -1336,7 +1336,8 @@ typedef struct { volatile LONG stop; LONG iters; } P8MtCtx;
 
 static DWORD WINAPI adv_mt_worker(LPVOID arg) {
     P8MtCtx *c = (P8MtCtx *)arg;
-    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+    /* Keep mt_stress fast and in-process: SLOpen/Amsi* block on Windows RPC services. */
+    for (int it = 0; it < 64 && !InterlockedCompareExchange(&c->stop, 0, 0); it++) {
         if (g_api.pSaferCreate && g_api.pSaferClose) {
             void *h = NULL;
             if (g_api.pSaferCreate(SAFER_SCOPEID_MACHINE, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, &h, NULL) && h)
@@ -1345,21 +1346,6 @@ static DWORD WINAPI adv_mt_worker(LPVOID arg) {
         if (g_api.pShaInit && g_api.pShaUpd && g_api.pShaFin) {
             P8_SHA_CTX sc; BYTE sd[20]; memset(&sc, 0, sizeof(sc));
             g_api.pShaInit(&sc); g_api.pShaUpd(&sc, (const BYTE *)"mt_sha", 6); g_api.pShaFin(&sc, sd);
-        }
-        if (g_api.pAmsiInit && g_api.pAmsiOpen && g_api.pAmsiScanBuf && g_api.pAmsiClose && g_api.pAmsiUninit) {
-            void *hc = NULL, *hs = NULL; DWORD res = 0;
-            if (g_api.pAmsiInit(L"P8MT", &hc) == S_OK && hc) {
-                if (g_api.pAmsiOpen(hc, &hs) == S_OK && hs) {
-                    BYTE b[8] = "benign!";
-                    g_api.pAmsiScanBuf(hc, b, 8, L"mt", hs, &res);
-                    g_api.pAmsiClose(hc, hs);
-                }
-                g_api.pAmsiUninit(hc);
-            }
-        }
-        if (g_api.pSlOpen && g_api.pSlClose) {
-            void *hs = NULL;
-            if (g_api.pSlOpen(&hs) == S_OK && hs) g_api.pSlClose(hs);
         }
         InterlockedIncrement(&c->iters);
     }
@@ -1372,7 +1358,7 @@ static void adv_audit_stage3b(sf_config_t *cfg) {
     P8MtCtx ctx = { 0, 0 };
     HANDLE th[3] = { NULL, NULL, NULL };
     for (int i = 0; i < 3; i++) th[i] = CreateThread(NULL, 0, adv_mt_worker, &ctx, 0, NULL);
-    Sleep(120);
+    Sleep(50);
     InterlockedExchange(&ctx.stop, 1);
     for (int i = 0; i < 3; i++) if (th[i]) { WaitForSingleObject(th[i], INFINITE); CloseHandle(th[i]); }
     sf_log_step(cfg, P, 0, 9999, "mt_stress", 0, 0, "ok=1");
@@ -1824,10 +1810,12 @@ static void sec_acl_stage3a(sf_config_t *cfg) {
         WCHAR wsddl[80];
         for (size_t i = 0; i < slen && i < 79; i++) wsddl[i] = (WCHAR)(sraw[i] ? (sraw[i] & 0x7Fu) : ' ');
         wsddl[slen < 79 ? slen : 79] = 0;
-        PSECURITY_DESCRIPTOR msd = NULL; ULONG mlen = 0;
-        volatile BOOL mok = 0; DWORD sexc = 0;
+        PSECURITY_DESCRIPTOR volatile msd = NULL; ULONG mlen = 0;
+        volatile BOOL mok = 0; volatile DWORD sexc = 0;
         SF_TRY {
-            mok = ConvertStringSecurityDescriptorToSecurityDescriptorW(wsddl, SDDL_REVISION_1, &msd, &mlen);
+            PSECURITY_DESCRIPTOR lmsd = NULL;
+            mok = ConvertStringSecurityDescriptorToSecurityDescriptorW(wsddl, SDDL_REVISION_1, &lmsd, &mlen);
+            msd = lmsd;
         } SF_CATCH(sexc) { mok = 0; } SF_TRY_END;
         if (msd) LocalFree(msd);
         sf_log_step(cfg, P, seed, step++, "mut_sddl", mok ? 1 : 0, 0, "l=%u,seh=%08lx",
@@ -2162,10 +2150,10 @@ static void crypt_asn_stage1(sf_config_t *cfg, PCCERT_CONTEXT cert) {
         sf_log_step(cfg, P, 0, step++, "cdlg_view_bad", r2 ? 1 : 0, gle, "seh=%08lx", (unsigned long)exc);
 
         WCHAR fnw[128] = { 0 }; char fna[128] = { 0 };
-        DWORD nw = g_api.pFriendlyW(cert, fnw, 128);
-        DWORD na = g_api.pFriendlyA(cert, fna, 128);
-        LONG ti = 0; exc = 0;
-        SF_TRY { ti = g_api.pCertTrustInit(NULL); } SF_CATCH(exc) { ti = (LONG)exc; } SF_TRY_END;
+        DWORD nw = cert ? g_api.pFriendlyW(cert, fnw, 128) : 0;
+        DWORD na = cert ? g_api.pFriendlyA(cert, fna, 128) : 0;
+        volatile LONG ti = 0; volatile DWORD ti_exc = 0;
+        SF_TRY { ti = g_api.pCertTrustInit(NULL); } SF_CATCH(ti_exc) { ti = (LONG)ti_exc; } SF_TRY_END;
         sf_log_step(cfg, P, 0, step++, "cdlg_friendly", (nw > 0 && na > 0) ? 1 : 0, 0,
                     "ti=%lx,hw=%016llx,ha=%016llx", (unsigned long)(uint32_t)ti,
                     (unsigned long long)sf_hash_bytes(fnw, wcslen(fnw) * sizeof(WCHAR)),
@@ -2180,24 +2168,34 @@ static void crypt_asn_stage1(sf_config_t *cfg, PCCERT_CONTEXT cert) {
         g_api.pCxmlGetDoc && g_api.pCxmlGetSig && g_api.pCxmlGetStatus &&
         g_api.pCxmlGetXforms && g_api.pCxmlFindAlg && g_api.pCxmlCreateRef &&
         g_api.pCxmlDigestRef && g_api.pCxmlSetHmac && g_api.pCxmlEncode) {
-        void *hDoc = NULL;
-        HRESULT h0 = g_api.pCxmlOpenDec(NULL, 0, NULL, 0, NULL, &hDoc);
-        P8_CXML_BLOB xb = { 1 /* UTF8 */, (ULONG)(sizeof(kXmlDsigSeed) - 1), (BYTE *)kXmlDsigSeed };
-        HRESULT h1 = g_api.pCxmlOpenDec(NULL, 0, NULL, 0, &xb, &hDoc);
-        const P8_CXML_DOC_CTXT *doc = NULL;
-        HRESULT h2 = (h1 == S_OK && hDoc) ? g_api.pCxmlGetDoc(hDoc, &doc) : E_HANDLE;
-        const P8_CXML_SIG *sig = NULL;
-        HRESULT h3 = (h2 == S_OK && doc && doc->cSignature > 0 && doc->rgpSignature[0])
-            ? g_api.pCxmlGetSig(((P8_CXML_SIG *)doc->rgpSignature[0])->hSignature, &sig) : E_HANDLE;
-        P8_CXML_STATUS st; memset(&st, 0, sizeof(st)); st.cbSize = sizeof(st);
-        HRESULT h4 = (h1 == S_OK && hDoc) ? g_api.pCxmlGetStatus(hDoc, &st) : E_HANDLE;
-        ULONG cSig = (h2 == S_OK && doc) ? doc->cSignature : 0u;
+        void *volatile hDoc = NULL;
+        volatile HRESULT h0 = E_FAIL, h1 = E_FAIL, h2 = E_HANDLE, h3 = E_HANDLE, h4 = E_HANDLE;
+        volatile ULONG cSig = 0u;
+        volatile DWORD cxml_exc = 0;
+        SF_TRY {
+            void *lh = NULL;
+            h0 = g_api.pCxmlOpenDec(NULL, 0, NULL, 0, NULL, &lh);
+            if (lh) { g_api.pCxmlClose(lh); lh = NULL; }
+            P8_CXML_BLOB xb = { 1 /* UTF8 */, (ULONG)(sizeof(kXmlDsigSeed) - 1), (BYTE *)kXmlDsigSeed };
+            h1 = g_api.pCxmlOpenDec(NULL, 0, NULL, 0, &xb, &lh);
+            hDoc = lh;
+            const P8_CXML_DOC_CTXT *doc = NULL;
+            h2 = (h1 == S_OK && lh) ? g_api.pCxmlGetDoc(lh, &doc) : E_HANDLE;
+            const P8_CXML_SIG *sig = NULL;
+            h3 = (h2 == S_OK && doc && doc->cSignature > 0 && doc->rgpSignature && doc->rgpSignature[0])
+                ? g_api.pCxmlGetSig(((P8_CXML_SIG *)doc->rgpSignature[0])->hSignature, &sig) : E_HANDLE;
+            P8_CXML_STATUS st; memset(&st, 0, sizeof(st)); st.cbSize = sizeof(st);
+            h4 = (h1 == S_OK && lh) ? g_api.pCxmlGetStatus(lh, &st) : E_HANDLE;
+            cSig = (h2 == S_OK && doc) ? doc->cSignature : 0u;
+        } SF_CATCH(cxml_exc) {
+            h1 = (HRESULT)cxml_exc;
+        } SF_TRY_END;
         HRESULT hcl = hDoc ? g_api.pCxmlClose(hDoc) : E_HANDLE;
         sf_log_step(cfg, P, 0, step++, "cxml_decode", (int64_t)(uint32_t)h1, 0,
-                    "n=%lx,d=%lx,s=%lx,st=%lx,cl=%lx,cs=%lu",
+                    "n=%lx,d=%lx,s=%lx,st=%lx,cl=%lx,cs=%lu,seh=%08lx",
                     (unsigned long)(uint32_t)h0, (unsigned long)(uint32_t)h2,
                     (unsigned long)(uint32_t)h3, (unsigned long)(uint32_t)h4,
-                    (unsigned long)(uint32_t)hcl, (unsigned long)cSig);
+                    (unsigned long)(uint32_t)hcl, (unsigned long)cSig, (unsigned long)cxml_exc);
 
         const void *xf = NULL;
         HRESULT hx = g_api.pCxmlGetXforms(&xf);
@@ -2292,14 +2290,15 @@ static void crypt_asn_stage1(sf_config_t *cfg, PCCERT_CONTEXT cert) {
         SetLastError(ERROR_FILE_NOT_FOUND);
         HRESULT se = g_api.pSignError();
         P8_SIGNER_CTX *sctx = NULL;
-        volatile HRESULT ss = E_FAIL;
-        exc = 0;
+        volatile HRESULT ss = E_FAIL, sf = E_FAIL;
+        volatile DWORD ms_exc = 0, sf_exc = 0;
         SF_TRY { ss = g_api.pSignerSignEx(0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &sctx); }
-        SF_CATCH(exc) { ss = (HRESULT)exc; } SF_TRY_END;
-        HRESULT sf = g_api.pSignerFreeCtx(NULL);
+        SF_CATCH(ms_exc) { ss = (HRESULT)ms_exc; } SF_TRY_END;
+        SF_TRY { sf = g_api.pSignerFreeCtx(NULL); }
+        SF_CATCH(sf_exc) { sf = (HRESULT)sf_exc; } SF_TRY_END;
         sf_log_step(cfg, P, 0, step++, "mssign_boundary", (int64_t)(uint32_t)ss, 0,
                     "se=%lx,sf=%lx,seh=%08lx", (unsigned long)(uint32_t)se,
-                    (unsigned long)(uint32_t)sf, (unsigned long)exc);
+                    (unsigned long)(uint32_t)sf, (unsigned long)ms_exc);
 
         /* Zero-UI PVK boundary + unencrypted PVK header build -> PvkPrivateKeyLoadFromMemory roundtrip
          * (PvkPrivateKeySaveToMemory with valid hProv pops a modal password dialog on Win11!) */
@@ -2501,11 +2500,13 @@ static void crypt_asn_stage3a(sf_config_t *cfg) {
             memcpy(buf, kDerSeed, sizeof(kDerSeed));
             size_t len = sf_mutate_blob(&r, buf, sizeof(kDerSeed), 64);
             memset(buf + len, 0, sizeof(buf) - len);
-            void *out = NULL; DWORD ol = 0;
-            volatile BOOL ok = 0; DWORD exc = 0;
+            void *volatile out = NULL; DWORD ol = 0;
+            volatile BOOL ok = 0; volatile DWORD exc = 0;
             SF_TRY {
+                void *lout = NULL;
                 ok = CryptDecodeObjectEx(X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2,
-                                         buf, (DWORD)len, CRYPT_DECODE_ALLOC_FLAG, NULL, &out, &ol);
+                                         buf, (DWORD)len, CRYPT_DECODE_ALLOC_FLAG, NULL, &lout, &ol);
+                out = lout;
             } SF_CATCH(exc) { ok = 0; } SF_TRY_END;
             if (out) LocalFree(out);
             sf_log_step(cfg, P, seed, step++, "mut_der_bc2", ok ? 1 : 0, 0,
@@ -2536,10 +2537,13 @@ static void crypt_asn_stage3a(sf_config_t *cfg) {
             memset(buf + len, 0, sizeof(buf) - len);
             if (g_api.pCxmlOpenDec && g_api.pCxmlClose) {
                 P8_CXML_BLOB xb = { 1, (ULONG)len, buf };
-                void *hd = NULL;
-                volatile HRESULT hr = E_FAIL; DWORD exc = 0;
-                SF_TRY { hr = g_api.pCxmlOpenDec(NULL, 0, NULL, 0, &xb, &hd); }
-                SF_CATCH(exc) { hr = (HRESULT)exc; } SF_TRY_END;
+                void *volatile hd = NULL;
+                volatile HRESULT hr = E_FAIL; volatile DWORD exc = 0;
+                SF_TRY {
+                    void *lhd = NULL;
+                    hr = g_api.pCxmlOpenDec(NULL, 0, NULL, 0, &xb, &lhd);
+                    hd = lhd;
+                } SF_CATCH(exc) { hr = (HRESULT)exc; } SF_TRY_END;
                 if (hd) g_api.pCxmlClose(hd);
                 sf_log_step(cfg, P, seed, step++, "mut_xmldsig", (int64_t)(uint32_t)hr, 0,
                             "l=%u,seh=%08lx", (unsigned)len, (unsigned long)exc);
@@ -2556,18 +2560,22 @@ static void crypt_asn_stage3a(sf_config_t *cfg) {
             memset(buf + len, 0, sizeof(buf) - len);
             if (mod && g_api.pAsn1CreateDec && g_api.pAsn1Decode && g_api.pAsn1FreeDec &&
                 g_api.pAsn1CloseDec && g_api.pAsn1DecPeek) {
-                ASN1decoding_t dec = NULL;
+                ASN1decoding_t volatile dec = NULL;
                 volatile ASN1error_e d1 = ASN1_ERR_BADARGS, d2 = ASN1_ERR_BADARGS;
                 volatile int pk = 0;
-                void *op = NULL;
-                DWORD exc = 0;
+                void *volatile op = NULL;
+                volatile DWORD exc = 0;
                 SF_TRY {
-                    d1 = g_api.pAsn1CreateDec(mod, &dec, buf, (ASN1uint32_t)len, NULL);
+                    ASN1decoding_t ldec = NULL;
+                    void *lop = NULL;
+                    d1 = g_api.pAsn1CreateDec(mod, &ldec, buf, (ASN1uint32_t)len, NULL);
+                    dec = ldec;
                     ASN1uint32_t tag = 0;
-                    pk = (d1 == ASN1_SUCCESS && dec) ? g_api.pAsn1DecPeek(dec, &tag) : 0;
-                    d2 = (d1 == ASN1_SUCCESS && dec)
-                        ? g_api.pAsn1Decode(dec, &op, 0, ASN1DECODE_SETBUFFER, buf, (ASN1uint32_t)len)
+                    pk = (d1 == ASN1_SUCCESS && ldec) ? g_api.pAsn1DecPeek(ldec, &tag) : 0;
+                    d2 = (d1 == ASN1_SUCCESS && ldec)
+                        ? g_api.pAsn1Decode(ldec, &lop, 0, ASN1DECODE_SETBUFFER, buf, (ASN1uint32_t)len)
                         : ASN1_ERR_BADARGS;
+                    op = lop;
                 } SF_CATCH(exc) {
                     d2 = ASN1_ERR_BADARGS;
                 } SF_TRY_END;

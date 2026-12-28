@@ -943,7 +943,9 @@ static void app_msi_stage1(sf_config_t *cfg) {
                     (unsigned long long)sf_hash_bytes(sbuf, (r_gp == ERROR_SUCCESS && slen <= 64) ? (size_t)slen * sizeof(WCHAR) : 0));
 
         /* View SQL + Export/Import + UIPreview + OpenPackageEx + ExtractPatchXML */
-        UINT r_cr = 1, r_ins = 1, r_sel = 1, r_exp = 1, r_imp = 1, r_prev = 1, r_pdlg = 1;
+        UINT r_cr = 1, r_ins = 1, r_sel = 1;
+        volatile UINT r_exp = 1, r_imp = 1, r_prev = 1, r_pdlg = 1;
+        volatile DWORD seh_io = 0, seh_pr = 0;
         int is_pers = -1, fetched = 0;
         if (r_db == ERROR_SUCCESS && hdb) {
             DWORD hv = 0;
@@ -969,24 +971,44 @@ static void app_msi_stage1(sf_config_t *cfg) {
             }
             if (g_api.MsiDatabaseIsTablePersistentW)
                 is_pers = g_api.MsiDatabaseIsTablePersistentW(hdb, L"Property");
-            if (g_api.MsiDatabaseExportW)
-                r_exp = g_api.MsiDatabaseExportW(hdb, L"Property", g_tmp_root, L"Property.idt");
-            if (g_api.MsiDatabaseImportW && r_exp == ERROR_SUCCESS)
-                r_imp = g_api.MsiDatabaseImportW(hdb, g_tmp_root, L"Property.idt");
-            if (g_api.MsiEnableUIPreview && g_api.MsiPreviewDialogW) {
-                DWORD hpr = 0;
-                r_prev = g_api.MsiEnableUIPreview(hdb, &hpr);
-                if (r_prev == ERROR_SUCCESS && hpr) {
-                    r_pdlg = g_api.MsiPreviewDialogW(hpr, L"NonExistentDlg_1440");
-                    g_api.MsiCloseHandle(hpr);
+
+            WCHAR idt_path[MAX_PATH], imp_db_path[MAX_PATH];
+            _snwprintf(idt_path, MAX_PATH, L"%ls\\Property.idt", g_tmp_root);
+            _snwprintf(imp_db_path, MAX_PATH, L"%ls\\s1_imp.msi", g_tmp_root);
+            volatile DWORD hdb_imp = 0;
+            SF_TRY {
+                if (g_api.MsiDatabaseExportW)
+                    r_exp = g_api.MsiDatabaseExportW(hdb, L"Property", g_tmp_root, L"Property.idt");
+                if (g_api.MsiDatabaseImportW && r_exp == ERROR_SUCCESS) {
+                    DWORD lhimp = 0;
+                    if (g_api.MsiOpenDatabaseW(imp_db_path, (LPCWSTR)(uintptr_t)4, &lhimp) == ERROR_SUCCESS && lhimp) {
+                        hdb_imp = lhimp;
+                        r_imp = g_api.MsiDatabaseImportW(lhimp, g_tmp_root, L"Property.idt");
+                    }
                 }
+            } SF_CATCH(seh_io) {} SF_TRY_END;
+            if (hdb_imp) { g_api.MsiCloseHandle(hdb_imp); hdb_imp = 0; }
+            DeleteFileW(idt_path);
+            DeleteFileW(imp_db_path);
+
+            volatile DWORD hpr = 0;
+            if (g_api.MsiEnableUIPreview && g_api.MsiPreviewDialogW) {
+                SF_TRY {
+                    DWORD lhpr = 0;
+                    r_prev = g_api.MsiEnableUIPreview(hdb, &lhpr);
+                    hpr = lhpr;
+                    if (r_prev == ERROR_SUCCESS && lhpr)
+                        r_pdlg = g_api.MsiPreviewDialogW(lhpr, L"NonExistentDlg_1440");
+                } SF_CATCH(seh_pr) {} SF_TRY_END;
             }
+            if (hpr) { g_api.MsiCloseHandle(hpr); hpr = 0; }
             g_api.MsiDatabaseCommit(hdb);
             g_api.MsiCloseHandle(hdb);
         }
         sf_log_step(cfg, P, 0, step++, "msi_view_ext", (int64_t)r_sel, 0,
-                    "cr=%u,ins=%u,f=%d,p=%d,exp=%u,imp=%u,pr=%u,pd=%u",
-                    r_cr, r_ins, fetched, is_pers, r_exp, r_imp, r_prev, r_pdlg);
+                    "cr=%u,ins=%u,f=%d,p=%d,exp=%u,imp=%u,pr=%u,pd=%u,seh=%08lx/%08lx",
+                    r_cr, r_ins, fetched, is_pers, (unsigned)r_exp, (unsigned)r_imp,
+                    (unsigned)r_prev, (unsigned)r_pdlg, (unsigned long)seh_io, (unsigned long)seh_pr);
 
         /* Package open + Property + EvaluateCondition + ExtractPatchXMLDataW */
         if (g_api.MsiOpenPackageExW && g_api.MsiGetPropertyW &&
@@ -1338,13 +1360,16 @@ static DWORD WINAPI app_msi_mt_worker(void *arg) {
                 g_api.MsiCloseHandle(r);
             }
         } else if (idx == 1 && g_api.SdbCreateDatabase && g_api.SdbCloseDatabaseWrite) {
-            P8_PDB db = g_api.SdbCreateDatabase(NULL, 0);
+            WCHAR mt_sdb[MAX_PATH];
+            _snwprintf(mt_sdb, MAX_PATH, L"%ls\\mt_sdb.sdb", g_tmp_root);
+            P8_PDB db = g_api.SdbCreateDatabase(mt_sdb, 0);
             if (db) {
                 if (g_api.SdbBeginWriteListTag && g_api.SdbWriteDWORDTag && g_api.SdbEndWriteListTag) {
                     P8_TAGID ti = g_api.SdbBeginWriteListTag(db, 0x7001u);
                     if (ti) { g_api.SdbWriteDWORDTag(db, 0x4001u, 123); g_api.SdbEndWriteListTag(db, ti); }
                 }
                 g_api.SdbCloseDatabaseWrite(db);
+                DeleteFileW(mt_sdb);
             }
         } else if (g_api.CheckSumMappedFile) {
             DWORD hs = 0, cs = 0;
@@ -1887,11 +1912,17 @@ static void icu_scr_stage3b(sf_config_t *cfg) {
 static void free_address_list(P8_ADDRESSLIST *al) {
     if (!al || !al->prgAdr) return;
     if (g_api.MimeOleGetAllocator) {
-        P8_IMimeAllocator *alloc = NULL;
-        if (SUCCEEDED(g_api.MimeOleGetAllocator((void **)&alloc)) && alloc) {
-            alloc->lpVtbl->FreeAddressList(alloc, al);
-            alloc->lpVtbl->Release(alloc);
-        }
+        P8_IMimeAllocator *volatile alloc = NULL;
+        volatile DWORD exc = 0;
+        SF_TRY {
+            P8_IMimeAllocator *lalloc = NULL;
+            if (SUCCEEDED(g_api.MimeOleGetAllocator((void **)&lalloc)) && lalloc) {
+                alloc = lalloc;
+                lalloc->lpVtbl->FreeAddressList(lalloc, al);
+            }
+        } SF_CATCH(exc) {} SF_TRY_END;
+        (void)exc;
+        if (alloc) alloc->lpVtbl->Release(alloc);
     }
     /* Fallback when FreeAddressList leaves prgAdr populated (no-op impl) */
     if (al->prgAdr) {
@@ -1914,7 +1945,10 @@ static void sat_dlls_stage1(sf_config_t *cfg) {
     if (g_api.JsCreateRuntime && g_api.JsCreateContext && g_api.JsSetCurrentContext &&
         g_api.JsRunScript && g_api.JsDisposeRuntime && g_api.JsConvertValueToString &&
         g_api.JsStringToPointer) {
-        UINT r_null = g_api.JsCreateRuntime(0, NULL, NULL);
+        volatile UINT r_null = 99u;
+        volatile DWORD exc_js = 0;
+        SF_TRY { r_null = g_api.JsCreateRuntime(0, NULL, NULL); } SF_CATCH(exc_js) {} SF_TRY_END;
+        (void)exc_js;
         void *rt = NULL;
         P8_JsRef ctx = NULL, res = NULL, strv = NULL;
         UINT r_cr = g_api.JsCreateRuntime(0, NULL, &rt);
@@ -2232,9 +2266,12 @@ static void sat_dlls_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             }
         } else if (op == 5) {
             if (g_api.DRMIsActivated && g_api.ATMProperlyLoaded) {
-                HRESULT hr = g_api.DRMIsActivated(0, val & 3u, NULL);
+                volatile HRESULT hr = E_FAIL;
+                volatile DWORD exc = 0;
+                SF_TRY { hr = g_api.DRMIsActivated(0, val & 3u, NULL); } SF_CATCH(exc) { hr = (HRESULT)exc; } SF_TRY_END;
                 BOOL atm = g_api.ATMProperlyLoaded();
-                sf_log_step(cfg, P, seed, step, "drm_atm", (int64_t)hr, 0, "atm=%d", atm ? 1 : 0);
+                sf_log_step(cfg, P, seed, step, "drm_atm", (int64_t)hr, 0, "atm=%d,seh=0x%08lx",
+                            atm ? 1 : 0, (unsigned long)exc);
             } else {
                 sf_log_step(cfg, P, seed, step, "drm_atm", 0, 0, "skip=1");
             }

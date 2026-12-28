@@ -750,12 +750,6 @@ static const char K_PAC_RULES[] =
     " if (shExpMatch(url, \"http://*.test/*\")) return \"PROXY 127.0.0.1:8080\";"
     " return \"PROXY 127.0.0.1:3128; DIRECT\"; }";
 
-static const char K_PAC_MIXED[] =
-    "function FindProxyForURL(url, host) {"
-    " if (localHostOrDomainIs(host, \"app.example.test\")) return \"PROXY 127.0.0.1:9090\";"
-    " if (dnsDomainLevels(host) >= 2) return \"DIRECT\";"
-    " return \"DIRECT\"; }";
-
 static void net_dhcp_stage1(sf_config_t *cfg) {
     uint32_t step = 0;
 
@@ -1186,7 +1180,6 @@ static void net_dhcp_stage2_seed(sf_config_t *cfg, uint64_t seed) {
     LPVOID nbufs[4] = { NULL, NULL, NULL, NULL };
     DWORD  nsz[4]   = { 0, 0, 0, 0 };
     WSAEVENT evs[2] = { WSA_INVALID_EVENT, WSA_INVALID_EVENT };
-    int pac_loaded  = 0;
 
     for (uint32_t step = 1; step <= cfg->steps; step++) {
         uint32_t op = sf_rng_u32(&rng) % 7u;
@@ -1326,56 +1319,59 @@ static void net_dhcp_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             sf_log_step(cfg, "net_dhcp", seed, step, "wsa_event", (int64_t)wr, 0, "s=%u", es);
             break;
         }
-        case 5: { /* jsproxy PAC lifecycle */
+        case 5: { /* jsproxy fast boundary/teardown lifecycle (avoid repeated JScript engine churn) */
             sf_set_ctx(cfg, "net_dhcp", seed, step, "jsp_cycle");
             if (!g_api.InternetInitializeAutoProxyDll || !g_api.InternetGetProxyInfo || !g_api.InternetDeInitializeAutoProxyDll) {
                 sf_log_step(cfg, "net_dhcp", seed, step, "jsp_cycle", 0, 0, "skip=1");
                 break;
             }
-            static const char *const kPacs[3] = { K_PAC_DIRECT, K_PAC_RULES, K_PAC_MIXED };
-            static const char *const kUrls[3] = { "http://a.test/p", "http://box.local/z", "http://app.example.test/q" };
-            static const char *const kHosts[3] = { "a.test", "box.local", "app.example.test" };
-            const char *pac = kPacs[arg % 3u];
-            const char *url = kUrls[(arg >> 3) % 3u];
-            const char *hst = kHosts[(arg >> 3) % 3u];
-            char hbuf[64];
-            snprintf(hbuf, sizeof(hbuf), "%s", hst);
-            char ppath[MAX_PATH];
-            BOOL ok = FALSE;
-            uint64_t h = 0;
-            if (arg & 1u) {
-                if (write_temp_file_a("s2.pac", pac, (DWORD)strlen(pac), ppath, sizeof(ppath))) {
-                    ok = g_api.InternetInitializeAutoProxyDll(0, ppath, NULL, NULL, NULL);
-                    if (ok) pac_loaded = 1;
-                    DeleteFileA(ppath);
-                }
-            } else if (pac_loaded) {
-                char *px = NULL;
+            volatile BOOL ok = FALSE;
+            volatile DWORD exc = 0;
+            uint32_t sub = arg % 3u;
+            if (sub == 0) {
+                P8_AUTOPROXY_SCRIPT_BUFFER sb;
+                sb.dwStructSize = 4; /* invalid size -> fast local validation */
+                sb.lpszScriptBuffer = (char *)K_PAC_DIRECT;
+                sb.dwScriptBufferSize = (DWORD)strlen(K_PAC_DIRECT);
+                SF_TRY { ok = g_api.InternetInitializeAutoProxyDll(0, NULL, NULL, NULL, &sb); }
+                SF_CATCH(exc) { ok = -1; } SF_TRY_END;
+            } else if (sub == 1) {
+                char *volatile px = NULL;
                 DWORD plen = 0;
-                ok = g_api.InternetGetProxyInfo(url, (DWORD)strlen(url), hbuf, (DWORD)strlen(hbuf), &px, &plen);
-                if (ok && px) {
-                    h = hash_astr(px);
-                    GlobalFree(px);
-                }
+                char hbuf[] = "a.test";
+                SF_TRY {
+                    char *lpx = NULL;
+                    ok = g_api.InternetGetProxyInfo(NULL, 0, hbuf, 6, &lpx, &plen);
+                    px = lpx;
+                } SF_CATCH(exc) { ok = -1; } SF_TRY_END;
+                if (px) GlobalFree(px);
             } else {
-                ok = g_api.InternetDeInitializeAutoProxyDll(NULL, 0);
+                SF_TRY { ok = g_api.InternetDeInitializeAutoProxyDll(NULL, 0); }
+                SF_CATCH(exc) { ok = -1; } SF_TRY_END;
             }
-            sf_log_step(cfg, "net_dhcp", seed, step, "jsp_cycle", ok ? 1 : 0, 0, "h=%016llx", (unsigned long long)h);
+            sf_log_step(cfg, "net_dhcp", seed, step, "jsp_cycle", ok ? 1 : 0, 0,
+                        "sub=%u,seh=%08lx", (unsigned)sub, (unsigned long)exc);
             break;
         }
-        default: { /* dhcp + netapi name validation */
+        default: { /* dhcp + fast local/invalid-arg netapi name validation (zero NetBIOS/DNS waits) */
             sf_set_ctx(cfg, "net_dhcp", seed, step, "dhcp_netval");
-            DWORD r1 = 0, r2 = 0;
+            DWORD r1 = 0, r2 = 0, r3 = 0;
             if (g_api.DhcpCApiInitialize && g_api.DhcpCApiCleanup) {
                 DWORD v = 0;
                 r1 = g_api.DhcpCApiInitialize(&v);
                 if (r1 == 0) g_api.DhcpCApiCleanup();
             }
             if (g_api.NetValidateName) {
-                static const WCHAR *const kNms[4] = { L"NODE01", L"BAD*NAME", L"sub.domain.test", L"WRKGRP" };
-                r2 = g_api.NetValidateName(NULL, kNms[arg & 3u], NULL, NULL, 1u + ((arg >> 2) % 2u));
+                static const WCHAR *const kBadNms[4] = { L"BAD*NAME", L"BAD/HOST", L"BAD:NAME", L"NODE01" };
+                DWORD ty = ((arg & 3u) == 3u) ? 99u : 1u; /* invalid syntax or invalid type -> fast local check */
+                r2 = g_api.NetValidateName(NULL, kBadNms[arg & 3u], NULL, NULL, ty);
             }
-            sf_log_step(cfg, "net_dhcp", seed, step, "dhcp_netval", (int64_t)r1, 0, "r2=%lu", (unsigned long)r2);
+            if (g_api.NetpwNameValidate) {
+                static const WCHAR *const kPwNms[4] = { L"NODE01", L"BAD*NAME", L"USER_42", L"BAD/USER" };
+                r3 = g_api.NetpwNameValidate((WCHAR *)kPwNms[(arg >> 2) & 3u], 4 /* COMPUTER */, 0);
+            }
+            sf_log_step(cfg, "net_dhcp", seed, step, "dhcp_netval", (int64_t)r1, 0,
+                        "r2=%lu,r3=%lu", (unsigned long)r2, (unsigned long)r3);
             break;
         }
         }
@@ -1388,8 +1384,6 @@ static void net_dhcp_stage2_seed(sf_config_t *cfg, uint64_t seed) {
     for (int i = 0; i < 2; i++) {
         if (evs[i] != WSA_INVALID_EVENT) WSACloseEvent(evs[i]);
     }
-    if (pac_loaded && g_api.InternetDeInitializeAutoProxyDll)
-        g_api.InternetDeInitializeAutoProxyDll(NULL, 0);
 }
 
 static void net_dhcp_stage3a(sf_config_t *cfg) {
@@ -1398,8 +1392,8 @@ static void net_dhcp_stage3a(sf_config_t *cfg) {
         sf_rng_t rng;
         sf_rng_seed(&rng, (cfg->seed_start + s) ^ 0x3A117701ULL);
 
-        /* Mutated PAC JS scripts (bounded + NUL-terminated) */
-        for (int m = 0; m < 3; m++) {
+        /* Mutated PAC JS scripts (bounded 1/seed to avoid WinHTTP/JScript teardown churn) */
+        for (int m = 0; m < 1; m++) {
             uint8_t buf[384];
             size_t len = strlen(K_PAC_RULES);
             memcpy(buf, K_PAC_RULES, len);
@@ -1481,7 +1475,7 @@ static DWORD WINAPI net_dhcp_mt_worker(LPVOID arg) {
             }
         }
         if (g_api.NetValidateName)
-            g_api.NetValidateName(NULL, (v & 1u) ? L"MTHOST" : L"BAD/HOST", NULL, NULL, 1);
+            g_api.NetValidateName(NULL, L"BAD/HOST", NULL, NULL, (v & 1u) ? 1u : 99u);
         if (g_api.DhcpCApiInitialize && g_api.DhcpCApiCleanup) {
             DWORD dv = 0;
             if (g_api.DhcpCApiInitialize(&dv) == 0) g_api.DhcpCApiCleanup();
@@ -1518,7 +1512,7 @@ static void fw_nsi_stage1(sf_config_t *cfg) {
 
     /* 1. fwpuclnt (read-only / invalid-arg / dynamic permit-only; NEVER block or IPsec!) */
     if (g_api.FwpmEngineOpen0 && g_api.FwpmEngineClose0 && g_api.FwpmFreeMemory0) {
-        DWORD exc = 0, r = 0;
+        volatile DWORD exc = 0, r = 0;
         HANDLE eng = NULL;
 
         sf_set_ctx(cfg, "fw_nsi", 0, ++step, "fwp_free_null");
@@ -1544,9 +1538,13 @@ static void fw_nsi_stage1(sf_config_t *cfg) {
         sf_log_step(cfg, "fw_nsi", 0, step, "fwp_open_badflags", (int64_t)(uint32_t)r, 0, "eng=%d", has_eng);
 
         sf_set_ctx(cfg, "fw_nsi", 0, ++step, "fwp_close_inv");
-        DWORD rc1 = g_api.FwpmEngineClose0(NULL);
-        DWORD rc2 = g_api.FwpmEngineClose0((HANDLE)(uintptr_t)0x1234);
-        sf_log_step(cfg, "fw_nsi", 0, step, "fwp_close_inv", (int64_t)(uint32_t)rc1, 0, "r2=%08lx", (unsigned long)rc2);
+        volatile DWORD rc1 = 0, rc2 = 0, exc_cl = 0;
+        SF_TRY {
+            rc1 = g_api.FwpmEngineClose0(NULL);
+            rc2 = g_api.FwpmEngineClose0((HANDLE)(uintptr_t)0x1234);
+        } SF_CATCH(exc_cl) { rc2 = exc_cl; } SF_TRY_END;
+        sf_log_step(cfg, "fw_nsi", 0, step, "fwp_close_inv", (int64_t)(uint32_t)rc1, 0,
+                    "r2=%08lx,seh=%08lx", (unsigned long)rc2, (unsigned long)exc_cl);
 
         sf_set_ctx(cfg, "fw_nsi", 0, ++step, "fwp_dyn_layer");
         P8_FWPM_SESSION0 ds;
@@ -1672,7 +1670,8 @@ static void fw_nsi_stage1(sf_config_t *cfg) {
         bogus_mod.Type = 1;
         bogus_mod.Guid = K_IID_Bogus;
         BYTE data[32];
-        DWORD cnt = 0, exc = 0, r = 0;
+        DWORD cnt = 0;
+        volatile DWORD exc = 0, r = 0;
 
         sf_set_ctx(cfg, "fw_nsi", 0, ++step, "nsi_get_nullmod");
         SF_TRY { r = g_api.NsiGetParameter(1, NULL, 0, NULL, 0, 0, data, sizeof(data), 0); } SF_CATCH(exc) { r = (DWORD)-1; } SF_TRY_END;
@@ -1707,15 +1706,19 @@ static void fw_nsi_stage1(sf_config_t *cfg) {
 
     /* 4. bluetooth_bth (NULL / invalid-handle boundary probes) */
     if (g_api.BluetoothFindFirstRadio && g_api.BluetoothGetRadioInfo && g_api.BluetoothFindRadioClose) {
-        DWORD exc = 0;
-        HANDLE hrad = NULL, hf = NULL;
+        volatile DWORD exc = 0;
+        HANDLE volatile hrad = NULL, hf = NULL;
         P8_BT_FIND_RADIO_PARAMS frp = { 0 };
         P8_BT_RADIO_INFO ri;
         memset(&ri, 0, sizeof(ri));
 
         sf_set_ctx(cfg, "fw_nsi", 0, ++step, "bth_find_null");
         sf_gle_arm();
-        SF_TRY { hf = g_api.BluetoothFindFirstRadio(NULL, &hrad); } SF_CATCH(exc) { hf = NULL; } SF_TRY_END;
+        SF_TRY {
+            HANDLE lrad = NULL;
+            hf = g_api.BluetoothFindFirstRadio(NULL, &lrad);
+            hrad = lrad;
+        } SF_CATCH(exc) { hf = NULL; } SF_TRY_END;
         DWORD gle = sf_gle_read();
         if (hrad) { CloseHandle(hrad); hrad = NULL; }
         if (hf) g_api.BluetoothFindRadioClose(hf);
@@ -1724,7 +1727,11 @@ static void fw_nsi_stage1(sf_config_t *cfg) {
         sf_set_ctx(cfg, "fw_nsi", 0, ++step, "bth_find_badsz");
         frp.dwSize = 999;
         exc = 0; sf_gle_arm();
-        SF_TRY { hf = g_api.BluetoothFindFirstRadio(&frp, &hrad); } SF_CATCH(exc) { hf = NULL; } SF_TRY_END;
+        SF_TRY {
+            HANDLE lrad = NULL;
+            hf = g_api.BluetoothFindFirstRadio(&frp, &lrad);
+            hrad = lrad;
+        } SF_CATCH(exc) { hf = NULL; } SF_TRY_END;
         gle = sf_gle_read();
         if (hrad) { CloseHandle(hrad); hrad = NULL; }
         if (hf) g_api.BluetoothFindRadioClose(hf);
@@ -1745,10 +1752,13 @@ static void fw_nsi_stage1(sf_config_t *cfg) {
         HANDLE bad_h = (HANDLE)(uintptr_t)0x1234;
         ri.dwSize = sizeof(ri);
         exc_bi = 0; sf_gle_arm();
-        SF_TRY { r1 = g_api.BluetoothGetRadioInfo(bad_h, &ri); } SF_CATCH(exc_bi) { r1 = (DWORD)-1; } SF_TRY_END;
-        BOOL c1 = g_api.BluetoothFindRadioClose(NULL);
-        BOOL d1 = g_api.BluetoothIsDiscoverable ? g_api.BluetoothIsDiscoverable(bad_h) : FALSE;
-        BOOL d2 = g_api.BluetoothIsConnectable ? g_api.BluetoothIsConnectable(bad_h) : FALSE;
+        volatile BOOL c1 = FALSE, d1 = FALSE, d2 = FALSE;
+        SF_TRY {
+            r1 = g_api.BluetoothGetRadioInfo(bad_h, &ri);
+            c1 = g_api.BluetoothFindRadioClose(NULL);
+            d1 = g_api.BluetoothIsDiscoverable ? g_api.BluetoothIsDiscoverable(bad_h) : FALSE;
+            d2 = g_api.BluetoothIsConnectable ? g_api.BluetoothIsConnectable(bad_h) : FALSE;
+        } SF_CATCH(exc_bi) { r1 = (DWORD)-1; } SF_TRY_END;
         sf_log_step(cfg, "fw_nsi", 0, step, "bth_info_inv", (int64_t)r1, 0,
                     "cl=%d,disc=%d,conn=%d,seh=%08lx", c1 ? 1 : 0, d1 ? 1 : 0, d2 ? 1 : 0, (unsigned long)exc_bi);
     } else {
@@ -1758,10 +1768,11 @@ static void fw_nsi_stage1(sf_config_t *cfg) {
     /* 5. tapi32 (lineInitializeExW / lineShutdown / lineTranslateAddressW boundary probes) */
     if (g_api.lineInitializeExW && g_api.lineShutdown && g_api.lineTranslateAddressW) {
         P8_HLINEAPP app = 0;
-        DWORD nd = 0, ver = 0x00020002u, exc = 0;
+        DWORD nd = 0, ver = 0x00020002u;
+        volatile DWORD exc = 0;
         P8_LINEINITEXPARAMS lp;
         memset(&lp, 0, sizeof(lp));
-        LONG r = 0;
+        volatile LONG r = 0;
 
         sf_set_ctx(cfg, "fw_nsi", 0, ++step, "tapi_init_null");
         SF_TRY { r = g_api.lineInitializeExW(NULL, NULL, NULL, L"p8r7", &nd, &ver, &lp); } SF_CATCH(exc) { r = -1; } SF_TRY_END;
@@ -2053,7 +2064,7 @@ static void fw_nsi_stage3a(sf_config_t *cfg) {
             }
             P8_SDP_ELEMENT_DATA el;
             memset(&el, 0, sizeof(el));
-            DWORD exc = 0, r = 0;
+            volatile DWORD exc = 0, r = 0;
             SF_TRY { r = g_api.BluetoothSdpGetElementData(buf, (ULONG)len, &el); } SF_CATCH(exc) { r = (DWORD)-1; } SF_TRY_END;
             sf_log_step(cfg, "fw_nsi", cfg->seed_start + s, step, "sdp_mut", (int64_t)r, 0,
                         "ty=%lu,st=%lu,seh=%08lx", (unsigned long)el.type, (unsigned long)el.specificType, (unsigned long)exc);
@@ -2076,8 +2087,8 @@ static void fw_nsi_stage3a(sf_config_t *cfg) {
                 memset(xbuf, 0, sizeof(xbuf));
                 P8_LINETRANSLATEOUTPUT *xo = (P8_LINETRANSLATEOUTPUT *)xbuf;
                 xo->dwTotalSize = sizeof(xbuf);
-                DWORD exc = 0;
-                LONG r = 0;
+                volatile DWORD exc = 0;
+                volatile LONG r = 0;
                 SF_TRY {
                     r = g_api.lineTranslateAddressW(app, 0, 0x00020002u, waddr, 0, 0, xo);
                 } SF_CATCH(exc) { r = -1; } SF_TRY_END;
@@ -2095,7 +2106,8 @@ static void fw_nsi_stage3a(sf_config_t *cfg) {
 static DWORD WINAPI fw_nsi_mt_worker(LPVOID arg) {
     p8_mt_ctx_t *c = (p8_mt_ctx_t *)arg;
     HRESULT hr_co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+    /* Keep mt_stress fast and in-process (avoid BFE/TapiSrv RPC saturation on Win11). */
+    for (int it = 0; it < 64 && !InterlockedCompareExchange(&c->stop, 0, 0); it++) {
         void *rule = NULL;
         if (SUCCEEDED(CoCreateInstance(&K_CLSID_NetFwRule, NULL, CLSCTX_INPROC_SERVER, &K_IID_INetFwRule, &rule)) && rule) {
             BSTR b = SysAllocString(L"MtRule");
@@ -2104,29 +2116,11 @@ static DWORD WINAPI fw_nsi_mt_worker(LPVOID arg) {
             SysFreeString(b);
             VSLOT(rule, 2, ULONG (WINAPI *)(void *))(rule);
         }
-        if (g_api.FwpmEngineOpen0 && g_api.FwpmEngineClose0) {
-            HANDLE eng = NULL;
-            P8_FWPM_SESSION0 ds;
-            memset(&ds, 0, sizeof(ds));
-            ds.flags = 1u;
-            if (g_api.FwpmEngineOpen0(NULL, 10, NULL, &ds, &eng) == 0 && eng)
-                g_api.FwpmEngineClose0(eng);
-        }
         if (g_api.BluetoothGetRadioInfo) {
             P8_BT_RADIO_INFO ri;
             memset(&ri, 0, sizeof(ri));
             ri.dwSize = sizeof(ri);
             g_api.BluetoothGetRadioInfo(NULL, &ri);
-        }
-        if (g_api.lineInitializeExW && g_api.lineShutdown) {
-            P8_HLINEAPP app = 0;
-            DWORD nd = 0, ver = 0x00020002u;
-            P8_LINEINITEXPARAMS lp;
-            memset(&lp, 0, sizeof(lp));
-            lp.dwTotalSize = sizeof(lp);
-            lp.dwOptions = 2;
-            if (g_api.lineInitializeExW(&app, GetModuleHandleW(NULL), NULL, L"mt", &nd, &ver, &lp) == 0 && app)
-                g_api.lineShutdown(app);
         }
     }
     if (SUCCEEDED(hr_co)) CoUninitialize();
@@ -2205,27 +2199,32 @@ static void dir_mail_stage1(sf_config_t *cfg) {
     /* 1. activeds & adsldpc */
     if (g_api.ADsEncodeBinaryData && g_api.ADsDecodeBinaryData && g_api.AllocADsMem &&
         g_api.ReallocADsMem && g_api.FreeADsMem && g_api.AllocADsStr && g_api.FreeADsStr) {
-        DWORD exc = 0;
-        HRESULT hr = E_FAIL;
-        WCHAR *enc = NULL;
+        volatile DWORD exc = 0;
+        volatile HRESULT hr = E_FAIL;
+        WCHAR *volatile enc = NULL;
         BYTE *dec = NULL;
         ULONG dlen = 0;
 
         sf_set_ctx(cfg, "dir_mail", 0, ++step, "ads_enc_null");
-        SF_TRY { hr = g_api.ADsEncodeBinaryData(NULL, 4, &enc); } SF_CATCH(exc) { hr = E_FAIL; } SF_TRY_END;
+        SF_TRY {
+            WCHAR *lenc = NULL;
+            hr = g_api.ADsEncodeBinaryData(NULL, 4, &lenc);
+            enc = lenc;
+        } SF_CATCH(exc) { hr = E_FAIL; } SF_TRY_END;
         if (enc) { g_api.FreeADsMem(enc); enc = NULL; }
         sf_log_step(cfg, "dir_mail", 0, step, "ads_enc_null", (int64_t)(uint32_t)hr, 0, "seh=%08lx", (unsigned long)exc);
 
         sf_set_ctx(cfg, "dir_mail", 0, ++step, "ads_encdec_ok");
         const BYTE raw[6] = { 0x00, 0x01, 0x41, 0x7F, 0x80, 0xFF };
-        hr = g_api.ADsEncodeBinaryData(raw, sizeof(raw), &enc);
-        uint64_t he = hash_wstr(enc), hd = 0;
-        HRESULT hr2 = (SUCCEEDED(hr) && enc) ? g_api.ADsDecodeBinaryData(enc, &dec, &dlen) : E_FAIL;
+        WCHAR *enc2 = NULL;
+        hr = g_api.ADsEncodeBinaryData(raw, sizeof(raw), &enc2);
+        uint64_t he = hash_wstr(enc2), hd = 0;
+        HRESULT hr2 = (SUCCEEDED(hr) && enc2) ? g_api.ADsDecodeBinaryData(enc2, &dec, &dlen) : E_FAIL;
         if (SUCCEEDED(hr2) && dec) {
             hd = sf_hash_bytes(dec, dlen);
             g_api.FreeADsMem(dec);
         }
-        if (enc) g_api.FreeADsMem(enc);
+        if (enc2) g_api.FreeADsMem(enc2);
         sf_log_step(cfg, "dir_mail", 0, step, "ads_encdec_ok", (int64_t)(uint32_t)hr, 0,
                     "hr2=%08lx,dl=%lu,he=%016llx,hd=%016llx",
                     (unsigned long)hr2, (unsigned long)dlen, (unsigned long long)he, (unsigned long long)hd);
@@ -2372,7 +2371,7 @@ static void dir_mail_stage1(sf_config_t *cfg) {
         g_api.ResUtilVerifyPrivatePropertyList && g_api.ResUtilIsPathValid) {
         uint8_t plist[192];
         size_t plen = build_clusprop_seed(plist, sizeof(plist));
-        DWORD dv = 0, bsz = 0, exc = 0;
+        DWORD dv = 0, bsz = 0;
         WCHAR *szp = NULL;
         BYTE *bp = NULL;
 
@@ -2395,12 +2394,12 @@ static void dir_mail_stage1(sf_config_t *cfg) {
         DWORD rv3 = g_api.ResUtilVerifyPropertyTable(K_RU_TBL, NULL, TRUE, plist, (DWORD)plen, (BYTE *)&pout);
         uint64_t hv = hash_wstr(pout.pszHost);
         if (pout.pszHost) LocalFree(pout.pszHost);
-        DWORD rv4 = 0;
-        SF_TRY { rv4 = g_api.ResUtilVerifyPropertyTable(NULL, NULL, FALSE, plist, (DWORD)plen, NULL); } SF_CATCH(exc) { rv4 = (DWORD)-1; } SF_TRY_END;
+        volatile DWORD rv4 = 0, exc_rv = 0;
+        SF_TRY { rv4 = g_api.ResUtilVerifyPropertyTable(NULL, NULL, FALSE, plist, (DWORD)plen, NULL); } SF_CATCH(exc_rv) { rv4 = (DWORD)-1; } SF_TRY_END;
         sf_log_step(cfg, "dir_mail", 0, step, "ru_verify", (int64_t)rv1, 0,
                     "v2=%lu,v3=%lu,v4=%lu,p=%lu,hv=%016llx,seh=%08lx",
                     (unsigned long)rv2, (unsigned long)rv3, (unsigned long)rv4,
-                    (unsigned long)pout.dwPort, (unsigned long long)hv, (unsigned long)exc);
+                    (unsigned long)pout.dwPort, (unsigned long long)hv, (unsigned long)exc_rv);
 
         sf_set_ctx(cfg, "dir_mail", 0, ++step, "ru_path");
         BOOL p1 = g_api.ResUtilIsPathValid(L"C:\\Valid\\Path");

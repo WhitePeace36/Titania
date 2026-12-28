@@ -1973,6 +1973,25 @@ static void crt_io_stage3b(sf_config_t *cfg) {
  * POOL 3: crt_eh (vcruntime/unDName/controlfp/qsort_s/mbr/ecvt/UTC time/SEH)
  * ========================================================================= */
 
+/* Dedicated noinline helper with no SF_TRY frames: MinGW x64 -O2 setjmp/longjmp
+ * uses RtlUnwindEx frame pointers that collide with adjacent returns_twice SF_TRY frames. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+static int p8_setjmp_longjmp_probe(int *out_val) {
+    jmp_buf jb;
+    volatile int sj_val = 0;
+    int jr = setjmp(jb);
+    if (jr == 0) {
+        sj_val = 77;
+        longjmp(jb, 13);
+    }
+    if (out_val) *out_val = sj_val;
+    return jr;
+}
+
 static void crt_eh_stage1(sf_config_t *cfg) {
     const char *pool = "crt_eh";
     uint32_t step = 0;
@@ -2229,13 +2248,8 @@ static void crt_eh_stage1(sf_config_t *cfg) {
                     (unsigned long)c_in, (unsigned long)c_out);
 
         /* setjmp / longjmp */
-        jmp_buf jb;
-        volatile int sj_val = 0;
-        int jr = setjmp(jb);
-        if (jr == 0) {
-            sj_val = 77;
-            longjmp(jb, 13);
-        }
+        int sj_val = 0;
+        int jr = p8_setjmp_longjmp_probe(&sj_val);
         sf_log_step(cfg, pool, 0, step++, "setjmp_longjmp", jr, (DWORD)sj_val, "");
 
         /* signal(SIGFPE) set + restore (no fatal raise) */

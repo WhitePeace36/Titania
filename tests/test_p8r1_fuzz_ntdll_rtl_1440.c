@@ -1433,31 +1433,43 @@ static void rtl_ds_stage1(sf_config_t *cfg) {
     /* 5. RTL_MEMORY_STREAM */
     if (g_api.RtlInitMemoryStream) {
         P8_RTL_MEMORY_STREAM ms;
+        memset(&ms, 0, sizeof(ms));
         BYTE backing[32];
         for (int i = 0; i < 32; i++) backing[i] = (BYTE)(0x40 + i);
-        g_api.RtlInitMemoryStream(&ms);
-        ms.Begin = backing;
-        ms.Current = backing;
-        ms.End = backing + sizeof(backing);
-        P8_ISTREAM *stm = (P8_ISTREAM *)&ms;
-        ULONG r1 = stm->lpVtbl->AddRef(stm);
         BYTE rbuf[16];
         memset(rbuf, 0, sizeof(rbuf));
-        ULONG got = 0;
-        HRESULT hr_rd = stm->lpVtbl->Read(stm, rbuf, 12, &got);
-        uint64_t pos = 0;
-        HRESULT hr_sk = stm->lpVtbl->Seek(stm, -4, 1 /* CUR */, &pos);
-        HRESULT hr_wr = stm->lpVtbl->Write(stm, "ABCD", 4, &got);
         P8_STATSTG stg;
         memset(&stg, 0, sizeof(stg));
-        HRESULT hr_st = stm->lpVtbl->Stat(stm, &stg, 1 /* STATFLAG_NONAME */);
-        ULONG r2 = stm->lpVtbl->Release(stm);
+        volatile ULONG r1 = 0, r2 = 0, got = 0;
+        volatile uint64_t pos = 0;
+        volatile HRESULT hr_rd = E_FAIL, hr_sk = E_FAIL, hr_wr = E_FAIL, hr_st = E_FAIL;
+        volatile DWORD exc = 0;
+        SF_TRY {
+            g_api.RtlInitMemoryStream(&ms);
+            ms.Begin = backing;
+            ms.Current = backing;
+            ms.End = backing + sizeof(backing);
+            P8_ISTREAM *stm = (P8_ISTREAM *)&ms;
+            r1 = stm->lpVtbl->AddRef(stm);
+            ULONG lgot = 0;
+            hr_rd = stm->lpVtbl->Read(stm, rbuf, 12, &lgot);
+            got = lgot;
+            uint64_t lpos = 0;
+            hr_sk = stm->lpVtbl->Seek(stm, -4, 1 /* CUR */, &lpos);
+            pos = lpos;
+            hr_wr = stm->lpVtbl->Write(stm, "ABCD", 4, &lgot);
+            hr_st = stm->lpVtbl->Stat(stm, &stg, 1 /* STATFLAG_NONAME */);
+            r2 = stm->lpVtbl->Release(stm);
+        } SF_CATCH(exc) {
+            hr_rd = (HRESULT)exc;
+        } SF_TRY_END;
+        (void)got;
         sf_log_step(cfg, pool, 0, step++, "memstream_basic", (int64_t)(uint32_t)hr_rd, 0,
-                    "r=%lu/%lu,sk=%lx,pos=%llu,wr=%lx,st=%lx,cb=%llu,h=%016llx",
+                    "r=%lu/%lu,sk=%lx,pos=%llu,wr=%lx,st=%lx,cb=%llu,h=%016llx,seh=%lx",
                     (unsigned long)r1, (unsigned long)r2, (unsigned long)(uint32_t)hr_sk,
                     (unsigned long long)pos, (unsigned long)(uint32_t)hr_wr,
                     (unsigned long)(uint32_t)hr_st, (unsigned long long)stg.cbSize,
-                    (unsigned long long)sf_hash_bytes(rbuf, 12));
+                    (unsigned long long)sf_hash_bytes(rbuf, 12), (unsigned long)exc);
     } else {
         sf_log_step(cfg, pool, 0, step++, "memstream_basic", 0, 0, "skip=1");
     }
@@ -1820,11 +1832,20 @@ static void rtl_ds_stage2_seed(sf_config_t *cfg, uint64_t seed) {
     BYTE ms_buf[64];
     for (int i = 0; i < 64; i++) ms_buf[i] = (BYTE)(i ^ (seed & 0xFF));
     P8_RTL_MEMORY_STREAM ms;
+    memset(&ms, 0, sizeof(ms));
+    volatile int ms_ready = 0;
     if (g_api.RtlInitMemoryStream) {
-        g_api.RtlInitMemoryStream(&ms);
-        ms.Begin = ms_buf;
-        ms.Current = ms_buf;
-        ms.End = ms_buf + sizeof(ms_buf);
+        volatile DWORD ms_exc = 0;
+        SF_TRY {
+            g_api.RtlInitMemoryStream(&ms);
+            ms.Begin = ms_buf;
+            ms.Current = ms_buf;
+            ms.End = ms_buf + sizeof(ms_buf);
+            ms_ready = 1;
+        } SF_CATCH(ms_exc) {
+            ms_ready = 0;
+        } SF_TRY_END;
+        (void)ms_exc;
     }
 
     for (uint32_t step = 0; step < cfg->steps; step++) {
@@ -1955,22 +1976,57 @@ static void rtl_ds_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             P8_ISTREAM *stm = (P8_ISTREAM *)&ms;
             uint32_t sub = sf_rng_u32(&r) % 3u;
             if (sub == 0) {
+                ULONG rd_len = 1u + (sf_rng_u32(&r) % 16u);
                 BYTE out[16]; memset(out, 0, sizeof(out));
-                ULONG got = 0;
-                HRESULT hr = stm->lpVtbl->Read(stm, out, 1u + (sf_rng_u32(&r) % 16u), &got);
+                volatile ULONG got = 0;
+                volatile HRESULT hr = E_FAIL;
+                volatile DWORD exc = 0;
+                if (ms_ready) {
+                    SF_TRY {
+                        ULONG lgot = 0;
+                        hr = stm->lpVtbl->Read(stm, out, rd_len, &lgot);
+                        got = lgot;
+                    } SF_CATCH(exc) {
+                        hr = (HRESULT)exc;
+                    } SF_TRY_END;
+                }
                 sf_log_step(cfg, pool, seed, step, "mstream_op", (int64_t)(uint32_t)hr, 0,
-                            "got=%lu,h=%016llx", (unsigned long)got, (unsigned long long)sf_hash_bytes(out, got));
+                            "got=%lu,h=%016llx,seh=%lx", (unsigned long)got,
+                            (unsigned long long)sf_hash_bytes(out, got <= sizeof(out) ? got : 0),
+                            (unsigned long)exc);
             } else if (sub == 1) {
-                uint64_t np = 0;
                 int64_t off = (int64_t)(sf_rng_u32(&r) % 80u) - 16;
-                HRESULT hr = stm->lpVtbl->Seek(stm, off, sf_rng_u32(&r) % 3u, &np);
+                DWORD org = sf_rng_u32(&r) % 3u;
+                volatile uint64_t np = 0;
+                volatile HRESULT hr = E_FAIL;
+                volatile DWORD exc = 0;
+                if (ms_ready) {
+                    SF_TRY {
+                        uint64_t lnp = 0;
+                        hr = stm->lpVtbl->Seek(stm, off, org, &lnp);
+                        np = lnp;
+                    } SF_CATCH(exc) {
+                        hr = (HRESULT)exc;
+                    } SF_TRY_END;
+                }
                 sf_log_step(cfg, pool, seed, step, "mstream_op", (int64_t)(uint32_t)hr, 0,
-                            "pos=%llu", (unsigned long long)np);
+                            "pos=%llu,seh=%lx", (unsigned long long)np, (unsigned long)exc);
             } else {
                 BYTE w[4] = { (BYTE)step, 0x5A, 0xA5, 0x11 };
-                ULONG wr = 0;
-                HRESULT hr = stm->lpVtbl->Write(stm, w, 4, &wr);
-                sf_log_step(cfg, pool, seed, step, "mstream_op", (int64_t)(uint32_t)hr, 0, "wr=%lu", (unsigned long)wr);
+                volatile ULONG wr = 0;
+                volatile HRESULT hr = E_FAIL;
+                volatile DWORD exc = 0;
+                if (ms_ready) {
+                    SF_TRY {
+                        ULONG lwr = 0;
+                        hr = stm->lpVtbl->Write(stm, w, 4, &lwr);
+                        wr = lwr;
+                    } SF_CATCH(exc) {
+                        hr = (HRESULT)exc;
+                    } SF_TRY_END;
+                }
+                sf_log_step(cfg, pool, seed, step, "mstream_op", (int64_t)(uint32_t)hr, 0,
+                            "wr=%lu,seh=%lx", (unsigned long)wr, (unsigned long)exc);
             }
         }
     }
@@ -2468,18 +2524,19 @@ static void nt_obj_stage1(sf_config_t *cfg) {
         volatile int ok_csr = 0;
         volatile ULONG rem = 0;
         volatile DWORD exc = 0;
+        PVOID volatile cb = NULL;
         SF_TRY {
-            PVOID cb = g_api.CsrAllocateCaptureBuffer(2, 128);
+            cb = g_api.CsrAllocateCaptureBuffer(2, 128);
             if (cb) {
                 PVOID p1 = NULL, p2 = NULL;
                 rem = g_api.CsrAllocateMessagePointer(cb, 32, &p1);
                 g_api.CsrCaptureMessageBuffer(cb, (PVOID)"hello_csr", 10, &p2);
                 ok_csr = (p1 != NULL && p2 != NULL && memcmp(p2, "hello_csr", 10) == 0) ? 1 : 0;
-                g_api.CsrFreeCaptureBuffer(cb);
             }
         } SF_CATCH(exc) {
             ok_csr = -1;
         } SF_TRY_END;
+        if (cb) g_api.CsrFreeCaptureBuffer(cb);
         sf_log_step(cfg, pool, 0, step++, "nt_csr", (int64_t)ok_csr, 0,
                     "rem=%lu,seh=%lx", (unsigned long)rem, (unsigned long)exc);
     } else {
