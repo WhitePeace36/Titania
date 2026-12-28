@@ -358,7 +358,8 @@ template <bool U> static CDECL __attribute__((noinline, cold)) int ctype_l_slow_
 template <bool U = false> static inline __attribute__((always_inline)) int ct(int c, int m)
 {
     const unsigned short *tab = __atomic_load_n(&crt_pctype_fast[U ? 1 : 0], __ATOMIC_RELAXED);
-    if (__builtin_expect(tab != nullptr, 1)) return crt_ctype(tab, c, m);
+    if (__builtin_expect(tab != nullptr, 1))
+        return __builtin_expect((unsigned)c < 256u, 1) ? (tab[c] & m) : 0;
     return ctype_slow_ms<U>(c, m);
 }
 template <bool U> static CDECL TT_NOSP int isalpha_(int c) { return ct<U>(c, 0x103); }

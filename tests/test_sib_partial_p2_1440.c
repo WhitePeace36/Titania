@@ -947,32 +947,28 @@ static void test_dwrite(void)
             ((ULONG (WINAPI *)(void *))(*(void ***)brt)[2])(brt);
         }
 
-        /* 3d. FontFace::GetDesignGlyphMetrics (slot 10), GetGlyphIndices (slot 11) */
+        /* 3d. FontFace::GetDesignGlyphMetrics (slot 10), GetGlyphIndices (slot 11): Win11 raises AV off-lock with zero partial writes */
         fill_pat(g_bad - 32, 32, 0x55);
-        NO_RAISE(((HRESULT (WINAPI *)(void *, const UINT16 *, UINT32, DW_GLYPH_METRICS *, BOOL))(*(void ***)face)[10])(
-            face, glyphs, 2, TAIL(DW_GLYPH_METRICS *, 16), FALSE), hr);
-        CHECK(hr == E_INVALIDARG, "GetDesignGlyphMetrics TAIL(16) hr=%#lx", (unsigned long)hr);
+        RAISES(((HRESULT (WINAPI *)(void *, const UINT16 *, UINT32, DW_GLYPH_METRICS *, BOOL))(*(void ***)face)[10])(
+            face, glyphs, 2, TAIL(DW_GLYPH_METRICS *, 16), FALSE));
         check_pat(g_bad - 32, 32, 0x55, "GetDesignGlyphMetrics TAIL(16)");
 
         fill_pat(g_bad - 8, 8, 0x56);
-        NO_RAISE(((HRESULT (WINAPI *)(void *, const UINT32 *, UINT32, UINT16 *))(*(void ***)face)[11])(
-            face, cps, 4, TAIL(UINT16 *, 4)), hr);
-        CHECK(hr == E_INVALIDARG, "GetGlyphIndices TAIL(4) hr=%#lx", (unsigned long)hr);
+        RAISES(((HRESULT (WINAPI *)(void *, const UINT32 *, UINT32, UINT16 *))(*(void ***)face)[11])(
+            face, cps, 4, TAIL(UINT16 *, 4)));
         check_pat(g_bad - 8, 8, 0x56, "GetGlyphIndices TAIL(4)");
 
         /* IDWriteFontFace1::GetDesignGlyphAdvances (slot 23), GetGdiCompatibleGlyphAdvances (slot 24) */
         void *ff1 = NULL;
         if (((HRESULT (WINAPI *)(void *, REFIID, void **))(*(void ***)face)[0])(face, &IID_IDWriteFontFace1_t, &ff1) == S_OK && ff1) {
             fill_pat(g_bad - 16, 16, 0x57);
-            NO_RAISE(((HRESULT (WINAPI *)(void *, UINT32, const UINT16 *, INT32 *, BOOL))(*(void ***)ff1)[23])(
-                ff1, 4, glyphs, TAIL(INT32 *, 8), FALSE), hr);
-            CHECK(hr == E_INVALIDARG, "GetDesignGlyphAdvances TAIL(8) hr=%#lx", (unsigned long)hr);
+            RAISES(((HRESULT (WINAPI *)(void *, UINT32, const UINT16 *, INT32 *, BOOL))(*(void ***)ff1)[23])(
+                ff1, 4, glyphs, TAIL(INT32 *, 8), FALSE));
             check_pat(g_bad - 16, 16, 0x57, "GetDesignGlyphAdvances TAIL(8)");
 
             fill_pat(g_bad - 16, 16, 0x58);
-            NO_RAISE(((HRESULT (WINAPI *)(void *, FLOAT, FLOAT, const void *, BOOL, BOOL, UINT32, const UINT16 *, INT32 *))(*(void ***)ff1)[24])(
-                ff1, 16.0f, 1.0f, NULL, FALSE, FALSE, 4, glyphs, TAIL(INT32 *, 8)), hr);
-            CHECK(hr == E_INVALIDARG, "GetGdiCompatibleGlyphAdvances TAIL(8) hr=%#lx", (unsigned long)hr);
+            RAISES(((HRESULT (WINAPI *)(void *, FLOAT, FLOAT, const void *, BOOL, BOOL, UINT32, const UINT16 *, INT32 *))(*(void ***)ff1)[24])(
+                ff1, 16.0f, 1.0f, NULL, FALSE, FALSE, 4, glyphs, TAIL(INT32 *, 8)));
             check_pat(g_bad - 16, 16, 0x58, "GetGdiCompatibleGlyphAdvances TAIL(8)");
 
             /* Review #7: GetGdiCompatibleMetrics(16 & 19), GetKerningPairAdjustments(25), GetVerticalGlyphVariants(28) */
@@ -985,13 +981,11 @@ static void test_dwrite(void)
                 ff1, 16.0f, 1.0f, NULL, TAIL(void *, 8)), hr);
             CHECK(hr == E_INVALIDARG, "GetGdiCompatibleMetrics1 TAIL(8) hr=%#lx", (unsigned long)hr);
             check_pat(g_bad - 16, 16, 0x5d, "GetGdiCompatibleMetrics1 TAIL(8)");
-            NO_RAISE(((HRESULT (WINAPI *)(void *, UINT32, const UINT16 *, INT32 *))(*(void ***)ff1)[25])(
-                ff1, 4, glyphs, TAIL(INT32 *, 8)), hr);
-            CHECK(hr == E_INVALIDARG, "GetKerningPairAdjustments TAIL(8) hr=%#lx", (unsigned long)hr);
+            RAISES(((HRESULT (WINAPI *)(void *, UINT32, const UINT16 *, INT32 *))(*(void ***)ff1)[25])(
+                ff1, 4, glyphs, TAIL(INT32 *, 8)));
             check_pat(g_bad - 16, 16, 0x5d, "GetKerningPairAdjustments TAIL(8)");
-            NO_RAISE(((HRESULT (WINAPI *)(void *, UINT32, const UINT16 *, UINT16 *))(*(void ***)ff1)[28])(
-                ff1, 4, glyphs, TAIL(UINT16 *, 4)), hr);
-            CHECK(hr == E_INVALIDARG, "GetVerticalGlyphVariants TAIL(4) hr=%#lx", (unsigned long)hr);
+            RAISES(((HRESULT (WINAPI *)(void *, UINT32, const UINT16 *, UINT16 *))(*(void ***)ff1)[28])(
+                ff1, 4, glyphs, TAIL(UINT16 *, 4)));
             check_pat(g_bad - 16, 16, 0x5d, "GetVerticalGlyphVariants TAIL(4)");
             ((ULONG (WINAPI *)(void *))(*(void ***)ff1)[2])(ff1);
         }

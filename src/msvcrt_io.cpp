@@ -739,7 +739,7 @@ static CDECL int tt__eof(int fd)
     if (fd_closed(i)) return fail_fd(fd);
     int64_t cur, end;
     if (!KCALL(SetFilePointerEx, i->handle, (int64_t)0, &cur, (DWORD)1)) return i->wxflag & WX_ATEOF ? 1 : fail(EBADF_);
-    if (!KCALL(SetFilePointerEx, i->handle, (int64_t)0, &end, (DWORD)2)) return fail(EBADF_);
+    if (!KCALL(SetFilePointerEx, i->handle, (int64_t)0, &end, (DWORD)2)) return i->wxflag & WX_ATEOF ? 1 : fail(EBADF_);
     i->wxflag &= ~WX_ATEOF;   /* as every seek: only the position counts, also after a Ctrl-Z (Win11 26100, sweep344 grow.*._read) */
     if (cur == end) return 1;
     KCALL(SetFilePointerEx, i->handle, cur, (int64_t *)nullptr, (DWORD)0);

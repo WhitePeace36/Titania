@@ -564,7 +564,7 @@ struct LocalMarshal {
     size_t out_bytes = 0;
     void *buf = nullptr;
     void *aux = nullptr;
-    ~LocalMarshal() { free(buf); free(aux); }
+    ~LocalMarshal() { if (buf) tt_heap_free(buf); if (aux) tt_heap_free(aux); }
 };
 static inline void free_local_marshal(tt_sent *s)
 {
@@ -614,12 +614,12 @@ static inline bool is_ownerdraw_no_strings(const tt_window *w, UINT m)
         if (!ok) return fail(ERROR_NOACCESS);
         size_t bytes = 0;
         if (!tt::checked_mul(len + 1u, unit, &bytes)) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        void *buf = malloc(bytes);
+        void *buf = tt_heap_alloc(bytes, false);
         if (!buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        if (!tt_peek_copy(buf, (const void *)lp, bytes)) { free(buf); return fail(ERROR_NOACCESS); }
+        if (!tt_peek_copy(buf, (const void *)lp, bytes)) { tt_heap_free(buf); return fail(ERROR_NOACCESS); }
         memset((uint8_t *)buf + len * unit, 0, unit);
         auto *lm = make_lm(LocalMarshal::LM_IN_ONLY);
-        if (!lm) { free(buf); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        if (!lm) { tt_heap_free(buf); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         lm->buf = buf;
         return attach(lm, wp, (LPARAM)buf);
     };
@@ -630,11 +630,11 @@ static inline bool is_ownerdraw_no_strings(const tt_window *w, UINT m)
         }
         if (out_copy && !tt_mem_writable((void *)lp, sz)) return fail(ERROR_NOACCESS);
         if (in_copy && !tt_mem_readable((const void *)lp, sz)) return fail(ERROR_NOACCESS);
-        void *buf = calloc(1, sz);
+        void *buf = tt_heap_alloc(sz, true);
         if (!buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        if (in_copy && !tt_peek_copy(buf, (const void *)lp, sz)) { free(buf); return fail(ERROR_NOACCESS); }
+        if (in_copy && !tt_peek_copy(buf, (const void *)lp, sz)) { tt_heap_free(buf); return fail(ERROR_NOACCESS); }
         auto *lm = make_lm(out_copy ? LocalMarshal::LM_FIXED_OUT : LocalMarshal::LM_IN_ONLY);
-        if (!lm) { free(buf); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        if (!lm) { tt_heap_free(buf); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         lm->buf = buf; lm->out_bytes = out_copy ? sz : 0;
         return attach(lm, wp, (LPARAM)buf);
     };
@@ -652,10 +652,10 @@ static inline bool is_ownerdraw_no_strings(const tt_window *w, UINT m)
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)(UINT)wp, unit, &bytes)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         if (!tt_mem_writable((void *)lp, bytes)) return fail(ERROR_NOACCESS);
-        void *buf = calloc(1, bytes);
+        void *buf = tt_heap_alloc(bytes, true);
         if (!buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
         auto *lm = make_lm(LocalMarshal::LM_TEXT_OUT);
-        if (!lm) { free(buf); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        if (!lm) { tt_heap_free(buf); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         lm->buf = buf; lm->out_bytes = bytes;
         return attach(lm, wp, (LPARAM)buf);
     }
@@ -669,11 +669,11 @@ static inline bool is_ownerdraw_no_strings(const tt_window *w, UINT m)
         size_t unit = (from == 1) ? 1u : sizeof(WCHAR);
         size_t bytes = std::max<size_t>(sizeof(uint16_t), (size_t)cap * unit);
         if (!tt_mem_writable((void *)lp, bytes)) return fail(ERROR_NOACCESS);
-        void *buf = calloc(1, bytes);
+        void *buf = tt_heap_alloc(bytes, true);
         if (!buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
         memcpy(buf, &cap, sizeof cap);
         auto *lm = make_lm(LocalMarshal::LM_FIXED_OUT);
-        if (!lm) { free(buf); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        if (!lm) { tt_heap_free(buf); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         lm->buf = buf; lm->out_bytes = bytes;
         return attach(lm, wp, (LPARAM)buf);
     }
@@ -688,16 +688,16 @@ static inline bool is_ownerdraw_no_strings(const tt_window *w, UINT m)
         void *payload = nullptr;
         if (cds.cbData && cds.lpData) {
             if (!tt_mem_readable(cds.lpData, cds.cbData)) return fail(ERROR_NOACCESS);
-            payload = malloc(cds.cbData);
+            payload = tt_heap_alloc(cds.cbData, false);
             if (!payload) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            if (!tt_peek_copy(payload, cds.lpData, cds.cbData)) { free(payload); return fail(ERROR_NOACCESS); }
+            if (!tt_peek_copy(payload, cds.lpData, cds.cbData)) { tt_heap_free(payload); return fail(ERROR_NOACCESS); }
         }
-        auto *copy = (CopyData_ *)malloc(sizeof(CopyData_));
-        if (!copy) { free(payload); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        auto *copy = (CopyData_ *)tt_heap_alloc(sizeof(CopyData_), false);
+        if (!copy) { if (payload) tt_heap_free(payload); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         *copy = cds;
         copy->lpData = payload;
         auto *lm = make_lm(LocalMarshal::LM_IN_ONLY);
-        if (!lm) { free(copy); free(payload); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        if (!lm) { tt_heap_free(copy); if (payload) tt_heap_free(payload); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         lm->buf = copy; lm->aux = payload;
         return attach(lm, wp, (LPARAM)copy);
     }
@@ -721,10 +721,10 @@ static inline bool is_ownerdraw_no_strings(const tt_window *w, UINT m)
         }
         if (wp && !tt_mem_writable((void *)wp, sizeof(DWORD))) return fail(ERROR_NOACCESS);
         if (lp && !tt_mem_writable((void *)lp, sizeof(DWORD))) return fail(ERROR_NOACCESS);
-        auto *pair = (DWORD *)calloc(2, sizeof(DWORD));
+        auto *pair = (DWORD *)tt_heap_alloc(2 * sizeof(DWORD), true);
         if (!pair) return fail(ERROR_NOT_ENOUGH_MEMORY);
         auto *lm = make_lm(LocalMarshal::LM_GETSEL);
-        if (!lm) { free(pair); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        if (!lm) { tt_heap_free(pair); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         lm->buf = pair;
         return attach(lm, wp ? (WPARAM)&pair[0] : 0, lp ? (LPARAM)&pair[1] : 0);
     }
@@ -741,15 +741,15 @@ static inline bool is_ownerdraw_no_strings(const tt_window *w, UINT m)
         WINDOWPOS *wpos = nullptr;
         if (nc.lppos) {
             if (!tt_mem_writable(nc.lppos, sizeof(WINDOWPOS))) return fail(ERROR_NOACCESS);
-            wpos = (WINDOWPOS *)malloc(sizeof(WINDOWPOS));
+            wpos = (WINDOWPOS *)tt_heap_alloc(sizeof(WINDOWPOS), false);
             if (!wpos) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            if (!tt_peek_copy(wpos, nc.lppos, sizeof(WINDOWPOS))) { free(wpos); return fail(ERROR_NOACCESS); }
+            if (!tt_peek_copy(wpos, nc.lppos, sizeof(WINDOWPOS))) { tt_heap_free(wpos); return fail(ERROR_NOACCESS); }
         }
-        auto *copy = (NcCalc_ *)malloc(sizeof(NcCalc_));
-        if (!copy) { free(wpos); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        auto *copy = (NcCalc_ *)tt_heap_alloc(sizeof(NcCalc_), false);
+        if (!copy) { if (wpos) tt_heap_free(wpos); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         *copy = nc; copy->lppos = wpos;
         auto *lm = make_lm(LocalMarshal::LM_NCCALCSIZE);
-        if (!lm) { free(copy); free(wpos); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        if (!lm) { tt_heap_free(copy); if (wpos) tt_heap_free(wpos); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         lm->buf = copy; lm->aux = wpos;
         return attach(lm, wp, (LPARAM)copy);
     }
@@ -762,11 +762,11 @@ static inline bool is_ownerdraw_no_strings(const tt_window *w, UINT m)
         if (!tt_peek_copy(&dsz, (const void *)lp, sizeof dsz)) return fail(ERROR_NOACCESS);
         if (dsz < sizeof(DWORD)) return fail(ERROR_INVALID_PARAMETER);
         if (!tt_mem_readable((const void *)lp, dsz)) return fail(ERROR_NOACCESS);
-        void *buf = malloc(dsz);
+        void *buf = tt_heap_alloc(dsz, false);
         if (!buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        if (!tt_peek_copy(buf, (const void *)lp, dsz)) { free(buf); return fail(ERROR_NOACCESS); }
+        if (!tt_peek_copy(buf, (const void *)lp, dsz)) { tt_heap_free(buf); return fail(ERROR_NOACCESS); }
         auto *lm = make_lm(LocalMarshal::LM_IN_ONLY);
-        if (!lm) { free(buf); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        if (!lm) { tt_heap_free(buf); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         lm->buf = buf;
         return attach(lm, wp, (LPARAM)buf);
     }

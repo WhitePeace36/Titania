@@ -170,8 +170,24 @@ extern uint64_t tt_qpc_tsc_mono0_ns;   /* kuser.cpp */
 #define TT_K32_AI inline __attribute__((always_inline))
 /* The kernel's clock, for each reading where the counter cannot be used (kvm-clock). Not cold: that is compiled for size, with a
  * division for each reading */
-static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t ms_qpc_100ns_slow(void) { return tt_host_boottime_100ns(); }
-static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t ms_awake_100ns_slow(void) { return tt_host_monotonic_100ns(); }
+#ifdef __i386__
+#define TT_K32_CLOCK_SLOW TT_K32_AI
+#else
+#define TT_K32_CLOCK_SLOW WINAPI TT_K32_NOSP __attribute__((noinline))
+#endif
+static TT_K32_CLOCK_SLOW uint64_t ms_qpc_ns_slow(void)
+{
+    tt_host_time t = tt_host_clock(CLOCK_BOOTTIME);
+    uint64_t ns = (uint64_t)t.sec * 1000000000ull + t.nsec;
+    int32_t ms = __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED);
+    if (__builtin_expect(ms != 0, 0)) ns += (uint64_t)((int64_t)ms * 1000000 + tt_suspend_test_sub_ns);
+    return ns;
+}
+static TT_K32_CLOCK_SLOW uint64_t ms_awake_ns_slow(void)
+{
+    tt_host_time t = tt_host_clock(CLOCK_MONOTONIC);
+    return (uint64_t)t.sec * 1000000000ull + t.nsec;
+}
 /* The updater writes: until it has. It can be interrupted there (bug: given up after 256 pauses). At most some 10 ms: a forked
  * process has no updater */
 static WINAPI __attribute__((noinline, cold)) bool ms_qpc_updated(void)
@@ -252,11 +268,10 @@ static TT_K32_AI bool clock_try_fast_tick_ms(uint64_t *out)
     *out = tt_div64_32(ns, 1000000u, &rem);
     return true;
 }
-template <bool awake> static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t clock_slow_100ns(void)
+template <bool awake> static TT_K32_AI uint64_t clock_slow_ns(void)
 {
-    uint32_t rem;
-    if (__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED)) {
+    if (!__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED) &&
+        __atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE)) {
         /* an update under way (odd seq: ~100 cycles) is waited out: the slow path's CLOCK_BOOTTIME differs from the disciplined
          * TSC value by up to 1 ms, so another thread could read less there */
         for (int tries = 0; tries < 4; tries++) {
@@ -277,19 +292,32 @@ template <bool awake> static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64
                 uint64_t dtsc = tsc - tsc0;
                 if (__builtin_expect(dtsc <= max_dtsc, 1)) {   /* (max_dtsc: 0.1 s, less than 2^32) */
                     uint32_t frac = 0;
-                    uint64_t ns = clock_clamp_ns<awake>(t0_ns + tt_mul_q32((uint32_t)dtsc, mul_ns, &frac));
-                    return tt_div64_32(ns, 100u, &rem);
+                    return clock_clamp_ns<awake>(t0_ns + tt_mul_q32((uint32_t)dtsc, mul_ns, &frac));
                 }
                 break;
             }
         }
     }
-    uint64_t v = awake ? ms_awake_100ns_slow() : ms_qpc_100ns_slow();
-    return tt_div64_32(clock_clamp_ns<awake>(v * 100u), 100u, &rem);
+    return clock_clamp_ns<awake>(awake ? ms_awake_ns_slow() : ms_qpc_ns_slow());
 }
-static TT_K32_AI uint64_t tick_from_100ns(uint64_t q) { uint32_t rem; return tt_div64_32(q + tt_tick_offset_100ns, 10000, &rem); }
-static WINAPI TT_K32_NOSP __attribute__((noinline)) BOOL qpc_slow_ms(LONGLONG *c) { *c = (LONGLONG)clock_slow_100ns<false>(); return TRUE; }
-static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t tick_slow_ms(void) { return tick_from_100ns(clock_slow_100ns<false>()); }
+template <bool awake> static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t clock_slow_100ns(void)
+{
+    uint32_t rem;
+    return tt_div64_32(clock_slow_ns<awake>(), 100u, &rem);
+}
+static WINAPI TT_K32_NOSP __attribute__((noinline)) BOOL qpc_slow_ms(LONGLONG *c)
+{
+    uint32_t rem;
+    *c = (LONGLONG)tt_div64_32(clock_slow_ns<false>(), 100u, &rem);
+    return TRUE;
+}
+static WINAPI TT_K32_NOSP __attribute__((noinline)) uint64_t tick_slow_ms(void)
+{
+    uint64_t ns = clock_slow_ns<false>();
+    uint32_t rem;
+    if (__builtin_expect(tt_tick_offset_100ns == 0, 1)) return tt_div64_32(ns, 1000000u, &rem);
+    return tt_div64_32(tt_div64_32(ns, 100u, &rem) + tt_tick_offset_100ns, 10000u, &rem);
+}
 static WINAPI TT_K32_NOSP __attribute__((noinline)) NTSTATUS nt_qpc_slow_ms(LONGLONG *c, LONGLONG *f)
 {
     LONGLONG v = (LONGLONG)clock_slow_100ns<false>();

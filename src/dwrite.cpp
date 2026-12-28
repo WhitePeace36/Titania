@@ -1402,12 +1402,26 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     BOOL WINAPI IsSymbolFont() override { return face_is_symbol(data.get()); }
     void WINAPI GetMetrics(DWRITE_FONT_METRICS_ *m) override { face_metrics(data.get(), m); }
     UINT16 WINAPI GetGlyphCount() override { tt::ScopedLock l(data->lock); return (UINT16)data->face->num_glyphs; }
+    static inline bool dwrite_need_array(const void *p, UINT32 n, size_t elem)
+    {
+        size_t cb = 0;
+        if (!tt::checked_mul((size_t)n, elem, &cb)) return false;
+        if (cb) tt_guest_need(p, cb);
+        return true;
+    }
+    static inline bool dwrite_touch_array(void *p, UINT32 n, size_t elem)
+    {
+        size_t cb = 0;
+        if (!tt::checked_mul((size_t)n, elem, &cb)) return false;
+        if (cb) tt_guest_touch(p, cb);
+        return true;
+    }
     HRESULT WINAPI GetDesignGlyphMetrics(const UINT16 *glyphs, UINT32 n, DWRITE_GLYPH_METRICS_ *m, BOOL sideways) override
     {
         (void)sideways;   /* the vertical fields are always filled; sideways only matters to oblique simulation */
         if (!glyphs || !m) return E_INVALIDARG;
         if (!n) return S_OK;
-        if (!tt_probe_read_array(glyphs, n, sizeof(UINT16)) || !tt_probe_write_array(m, n, sizeof(DWRITE_GLYPH_METRICS_))) return E_INVALIDARG;
+        if (!dwrite_need_array(glyphs, n, sizeof(UINT16)) || !dwrite_touch_array(m, n, sizeof(DWRITE_GLYPH_METRICS_))) return E_INVALIDARG;
         DWRITE_FONT_METRICS_ fm; GetMetrics(&fm);
         constexpr UINT32 CHUNK = 128;
         UINT16 gin[CHUNK];
@@ -1448,7 +1462,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             return E_INVALIDARG;
         }
         if (!n) return S_OK;
-        if (!tt_probe_read_array(cps, n, sizeof(UINT32)) || !tt_probe_write_array(glyphs, n, sizeof(UINT16))) return E_INVALIDARG;
+        if (!dwrite_need_array(cps, n, sizeof(UINT32)) || !dwrite_touch_array(glyphs, n, sizeof(UINT16))) return E_INVALIDARG;
         constexpr UINT32 CHUNK = 256;
         UINT32 cpin[CHUNK];
         UINT16 gout[CHUNK];
@@ -1588,7 +1602,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     {
         if (!n) return S_OK;
         if (!glyphs || !advances) return E_INVALIDARG;
-        if (!tt_probe_read_array(glyphs, n, sizeof(UINT16)) || !tt_probe_write_array(advances, n, sizeof(INT32))) return E_INVALIDARG;
+        if (!dwrite_need_array(glyphs, n, sizeof(UINT16)) || !dwrite_touch_array(advances, n, sizeof(INT32))) return E_INVALIDARG;
         DWRITE_FONT_METRICS_ fm; GetMetrics(&fm);
         constexpr UINT32 CHUNK = 256;
         UINT16 gin[CHUNK];
@@ -1614,7 +1628,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     {
         if (!n) return S_OK;
         if (!glyphs || !advances) return E_INVALIDARG;
-        if (!tt_probe_read_array(glyphs, n, sizeof(UINT16)) || !tt_probe_write_array(advances, n, sizeof(INT32))) return E_INVALIDARG;
+        if (!dwrite_need_array(glyphs, n, sizeof(UINT16)) || !dwrite_touch_array(advances, n, sizeof(INT32))) return E_INVALIDARG;
         for (UINT32 i = 0; i < n; i++) advances[i] = 0;
         GdiWidth gdi;
         if (!gdi.init(this, em, ppd, t, natural)) return E_INVALIDARG;
@@ -1626,9 +1640,9 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     HRESULT WINAPI GetKerningPairAdjustments(UINT32 n, const UINT16 *glyphs, INT32 *adjustments) override
     {
         if (!n) return S_OK;
-        if (!adjustments || !tt_probe_write_array(adjustments, n, sizeof(INT32))) return E_INVALIDARG;
+        if (!adjustments || !dwrite_touch_array(adjustments, n, sizeof(INT32))) return E_INVALIDARG;
         if (!glyphs) { memset(adjustments, 0, (size_t)n * sizeof(INT32)); return E_INVALIDARG; }
-        if (!tt_probe_read_array(glyphs, n, sizeof(UINT16))) return E_INVALIDARG;
+        if (!dwrite_need_array(glyphs, n, sizeof(UINT16))) return E_INVALIDARG;
         dwrite_kerning(data.get(), glyphs, n, adjustments);
         return S_OK;
     }
@@ -1636,8 +1650,8 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     HRESULT WINAPI GetVerticalGlyphVariants(UINT32 n, const UINT16 *nominal, UINT16 *vertical) override
     {
         if (!n) return S_OK;
-        if (!nominal || !vertical || !tt_probe_read_array(nominal, n, sizeof(UINT16)) ||
-            !tt_probe_write_array(vertical, n, sizeof(UINT16))) return E_INVALIDARG;
+        if (!nominal || !vertical || !dwrite_need_array(nominal, n, sizeof(UINT16)) ||
+            !dwrite_touch_array(vertical, n, sizeof(UINT16))) return E_INVALIDARG;
         dwrite_vertical_glyphs(data.get(), nominal, n, vertical);
         return S_OK;
     }
