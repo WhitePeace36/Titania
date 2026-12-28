@@ -331,7 +331,8 @@ bool  tt_cursoricon_pixels(HICON icon, std::vector<uint32_t> &premul, int *w, in
 int   tt_wl_activate(struct tt_wl_window *ww);   /* SetForegroundWindow: 1 asked for (or nothing to ask), 0 another program is in front */
 bool  tt_wl_may_activate(void);                  /* this process may bring its windows to the front (AllowSetForegroundWindow) */
 void  tt_wl_take_startup_token(void);            /* XDG_ACTIVATION_TOKEN out of the host environment (at start, one thread) */
-void  tt_wl_set_activation_token(const char *token);   /* runtime activation token from desktop shell (SNI ProvideXdgActivationToken / notification) */
+void  tt_wl_set_activation_token(const char *token);      /* process-local runtime activation token (ASFW / cross-process SetForegroundWindow) */
+void  tt_wl_set_tray_activation_token(const char *token); /* session-shared activation token from desktop shell (SNI ProvideXdgActivationToken / notification) */
 bool  tt_wl_has_runtime_token(void);             /* true if an unexpired runtime activation token is currently pending */
 void  tt_wl_note_tray_menu(void);                /* mark a short window during which unowned tray popups may use zwlr_layer_shell_v1 */
 bool  tt_wl_layer_update(struct tt_wl_window *ww);     /* update position/size of an active layer-shell tray popup; false if not a layer surface */

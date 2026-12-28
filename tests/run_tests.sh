@@ -1636,6 +1636,7 @@ wayland_tests() {  # compositor-label
     run "test_embedded_paint_1440 on Wayland (the messages, update regions and WM_PAINT of a child in another process's window)" "TEST_EMBEDDED_PAINT_1440 OK" env TITANIA_STRICT=1 ../titania test_embedded_paint_1440.exe
     run "test_embedded_windows_1440 both on Wayland (a child in another process's window draws with GDI while it has a swapchain: both show)" "TEST_EMBEDDED_WINDOWS_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_embedded_windows_1440.exe both
     run "test_steam_embed_1440 on Wayland (Steam #1/#2B: cross-process embed on xdg_popup + popup reparent + kept-frame re-show)" "TEST_STEAM_EMBED_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_steam_embed_1440.exe
+    run "test_steam_tray_1440 on Wayland (Steam tray: cross-process SNI activation token + throwaway 2x1 guard + atomic in-place layer promotion + Hunt 24 P1 return)" "TEST_STEAM_TRAY_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_steam_tray_1440.exe
     run "xwindow nested on Wayland (a third process's window under an embedded child: composed by the host above it, clipped, moved, hidden, gone with its parent; clicks routed to it; forged nested requests refused)" "XWINDOW NESTED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe nested
     run "comctl32 on Wayland (tooltips as xdg_popups)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
     run "gdiwl (GDI-painted window -> wl_shm)"      "GDIWL OK"   ../titania gdiwl.exe 1500

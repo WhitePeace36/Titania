@@ -314,6 +314,8 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     if (what == 0x57) { if (!hooks_on()) return -1; tt_wl_note_tray_menu(); return 1; }
     if (what == 0x58) return hooks_on() ? tt_wl_test_tray_classify(nullptr) : -1;
     if (what == 0x59) return hooks_on() && w ? tt_wl_test_tray_classify(w) : -1;
+    if (what == 0x5A) { if (!hooks_on()) return -1; tt_wl_set_tray_activation_token("titania-test-tray-token"); return 1; }
+    if (what == 0x5B) return hooks_on() && w && w->wl ? (tt_wl_layer_update(w->wl) ? 1 : 0) : -1;
     if (what == 0x64) return hooks_on() ? tt_wl_test_h17b12() : -1;
     if (what == 0x65 && w) {
         return tt_wl_test_h18a_popup(w) | tt_wl_test_h18a_surface(w) |

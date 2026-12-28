@@ -278,7 +278,7 @@ void handle_call(Icon *ic, DBusMessage *m)
         r = dbus.new_method_return(m);
     } else if (sni_iface(iface) && !strcmp(member, "ProvideXdgActivationToken")) {
         const char *tok = get_s(m, 0);
-        if (tok && *tok) tt_wl_set_activation_token(tok);
+        if (tok && *tok) tt_wl_set_tray_activation_token(tok);
         r = dbus.new_method_return(m);
     } else if (sni_iface(iface) && !strcmp(member, "Scroll")) {
         r = dbus.new_method_return(m);   /* the notification area has no wheel messages */
@@ -458,7 +458,7 @@ void handle_mon_signal(DBusMessage *m)
     if (!ic) return;
     if (dbus.is_signal(m, "org.freedesktop.Notifications", "ActivationToken")) {
         const char *tok = get_s(m, 1);
-        if (tok && *tok) tt_wl_set_activation_token(tok);
+        if (tok && *tok) tt_wl_set_tray_activation_token(tok);
     } else if (dbus.is_signal(m, "org.freedesktop.Notifications", "ActionInvoked")) {
         ic->balloon_clicked = true;
         post(ic, NIN_BALLOONUSERCLICK_);

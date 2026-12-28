@@ -1,13 +1,20 @@
 /*
- * Regression test for Steam UI Issue #2A (cross-process system tray context menu placement):
- *  1. Cross-process tray_menu_until_ns published via shared shm_input_state (u32input4) so
- *     steam.exe's SNI ContextMenu arms tray_menu_pending() in steamwebhelper.exe.
+ * Regression test for Steam UI Issue #2A & tray context menu first-open instant-close:
+ *  1. Cross-process tray_menu_until_ns and SNI ProvideXdgActivationToken published via shared
+ *     shm_input_state (u32input5) so steam.exe arms tray_menu_pending() and shares KWin's
+ *     one-shot activation token with steamwebhelper.exe.
  *  2. Cross-process tt_user_set_cursor_pos_hint() publishing to shm_cur_write() so another
  *     process calling GetCursorPos() sees the tray click coordinates (bidirectional).
  *  3. should_use_layer() / tray_fits() and note_fits() accepting WM_NCCALCSIZE-borderless
- *     SDL3/CEF tool popups & desktop toasts (style=0x84ca0000, ex=0x02000188, custom_frame=1,
- *     including first-show 2x1 -> 200x456 promotion) while rejecting normal framed dialogs,
- *     WS_DLGFRAME-only dialogs, custom-chrome main windows, and resizable tool palettes.
+ *     SDL3/CEF tool popups & desktop toasts (style=0x84ca0000/0x86ca0000, ex=0x02000188,
+ *     custom_frame=1, including first-show 2x1 -> 148x456 promotion) while rejecting normal
+ *     framed dialogs, WS_DLGFRAME-only dialogs, custom-chrome main windows, and resizable palettes.
+ *  4. Atomic in-place xdg_toplevel -> zwlr_layer_surface_v1 promotion in tt_wl_layer_update():
+ *     - single surface replace (surf_serial + 1), zero spurious WM_ACTIVATE(WA_INACTIVE) /
+ *       WM_KILLFOCUS even when the 2x1 toplevel had keyboard focus and an embedded child,
+ *     - throwaway <= 2x2 xdg_toplevel does NOT burn the cross-process SNI activation token,
+ *     - promoted layer_surface consumes the token once on layer_configure,
+ *     - tt_wl_layer_update() returns true on promotion (Hunt 24 P1).
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -24,11 +31,17 @@ static int g_fails = 0;
     } \
 } while (0)
 
-typedef int   (WINAPI *hints_t)(HWND, int);
-typedef DWORD (WINAPI *hotplug_t)(int, int, int);
+typedef int       (WINAPI *hints_t)(HWND, int);
+typedef DWORD     (WINAPI *hotplug_t)(int, int, int);
+typedef long long (WINAPI *xembed_t)(HWND, int, int, unsigned long long *);
 
 static hints_t   p_hints;
 static hotplug_t p_hotplug;
+static xembed_t  p_xembed;
+
+static HWND g_track_hwnd = NULL;
+static int  g_inactive_cnt = 0;
+static int  g_killfocus_cnt = 0;
 
 static LRESULT CALLBACK plain_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
@@ -37,6 +50,10 @@ static LRESULT CALLBACK plain_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
 static LRESULT CALLBACK borderless_nc_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
+    if (h == g_track_hwnd) {
+        if (m == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) g_inactive_cnt++;
+        if (m == WM_KILLFOCUS) g_killfocus_cnt++;
+    }
     if (m == WM_NCCALCSIZE) return 0;
     return DefWindowProcW(h, m, wp, lp);
 }
@@ -47,6 +64,21 @@ static void pump(void)
     while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
         TranslateMessage(&m);
         DispatchMessageW(&m);
+    }
+}
+
+static int wait_wl_configured(HWND h, DWORD timeout_ms, unsigned long long out[4])
+{
+    if (!p_xembed) return 0;
+    DWORD t0 = GetTickCount();
+    for (;;) {
+        out[0] = out[1] = out[2] = out[3] = 0;
+        long long ok = p_xembed(h, -12, 1, out);
+        if (ok == 1 && (out[3] & 4u)) return 1;
+        if (ok != 1) return 0;
+        if (GetTickCount() - t0 >= timeout_ms) return 0;
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 5, QS_ALLINPUT);
+        pump();
     }
 }
 
@@ -76,7 +108,7 @@ static DWORD spawn_self(const char *argv0, const char *args)
         CHECK(0, "CreateProcessA(%s)", cmd);
         return 999;
     }
-    DWORD w = WaitForSingleObject(pi.hProcess, 5000);
+    DWORD w = WaitForSingleObject(pi.hProcess, 10000);
     DWORD ec = 998;
     if (w == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &ec);
     CloseHandle(pi.hProcess);
@@ -88,8 +120,9 @@ static int run_pre_child(HINSTANCE hi)
 {
     register_classes(hi);
 
-    /* Fresh session: tray_menu_pending() must start false */
+    /* Fresh session: tray_menu_pending() and runtime tray activation token must start false */
     CHECK(p_hints(NULL, 0x58) == 0, "pre-child tray_menu_pending == 0 (got %d)", p_hints(NULL, 0x58));
+    CHECK(p_hints(NULL, 0x48) == 0, "pre-child runtime token == 0 (got %d)", p_hints(NULL, 0x48));
 
     const DWORD steam_style = 0x84ca0000u; /* WS_POPUP|WS_CLIPSIBLINGS|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX */
     const DWORD steam_ex    = 0x02000188u; /* WS_EX_COMPOSITED|WS_EX_WINDOWEDGE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST */
@@ -151,10 +184,12 @@ static int run_post_child(HINSTANCE hi, int want_x, int want_y)
     POINT ppt = { -1, -1 };
     CHECK(GetPhysicalCursorPos(&ppt), "post-child GetPhysicalCursorPos succeeded");
 
-    /* Part 1: Cross-process tray_menu_pending() visible via SHM */
+    /* Part 1: Cross-process tray_menu_pending() and SNI activation token visible via u32input5 SHM */
     CHECK(p_hints(NULL, 0x58) == 1, "post-child tray_menu_pending == 1 (got %d)", p_hints(NULL, 0x58));
+    CHECK(p_hints(NULL, 0x48) == 1, "post-child cross-process runtime activation token == 1 (got %d)", p_hints(NULL, 0x48));
+    CHECK(p_hints(NULL, 0x41) == 1, "post-child activation token unused == 1 (got %d)", p_hints(NULL, 0x41));
 
-    const DWORD steam_style = 0x84ca0000u;
+    const DWORD steam_style = 0x86ca0000u; /* WS_POPUP|WS_CLIPSIBLINGS|WS_CLIPCHILDREN|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX */
     const DWORD steam_ex    = 0x02000188u;
 
     /* Hidden SDL dummy owner (0x50067) */
@@ -162,22 +197,118 @@ static int run_post_child(HINSTANCE hi, int want_x, int want_y)
                                  0, 0, 32, 32, NULL, NULL, hi, NULL);
     CHECK(dummy != NULL, "dummy owner created");
 
-    /* Part 3a: Steam 0x30068 first-show lifecycle: created 2x1 -> shown -> resized 200x456 with WM_NCCALCSIZE */
+    /* Part 3a + 4: Steam 0xa0060 first-open lifecycle:
+     * created 2x1 -> shown (maps as throwaway 2x1 xdg_toplevel, must NOT burn SNI token) ->
+     * focused + embedded child attached -> resized 148x456 with WM_NCCALCSIZE ->
+     * atomic in-place promotion to zwlr_layer_surface_v1 with ZERO WM_ACTIVATE(WA_INACTIVE)/WM_KILLFOCUS,
+     * single surface replace (surf_serial + 1), and layer_configure consumes SNI token once. */
     HWND menu1 = CreateWindowExW(steam_ex, L"SteamTrayNC1440", L"Menu",
                                  steam_style, want_x, want_y, 2, 1, dummy, NULL, hi, NULL);
     CHECK(menu1 != NULL, "menu1 created");
     /* At 2x1 (< frame insets), custom_frame is still false */
     CHECK((p_hints(menu1, 0x59) & 1) == 0, "menu1 at 2x1 before resize has tray_fits==0 (got %#x)", p_hints(menu1, 0x59));
-    ShowWindow(menu1, SW_SHOWNA);
+    int used_before = p_hints(NULL, 0x40);
+    ShowWindow(menu1, SW_SHOW);
+    pump();
+
+    unsigned long long st_before[4] = { 0 }, st_after[4] = { 0 }, emb[4] = { 0 };
+    int has_wl = p_xembed ? (p_xembed(menu1, -12, 1, st_before) == 1) : 0;
+    int has_layer = p_hints(NULL, 0x45) == 1;
+    int emb_attached = 0;
+    if (has_wl) {
+        CHECK(wait_wl_configured(menu1, 2000, st_before) == 1, "menu1 2x1 toplevel configured on Wayland");
+        if (has_layer) {
+            /* With zwlr_layer_shell_v1: throwaway 2x1 xdg_toplevel must NOT burn the one-shot SNI activation token */
+            CHECK(p_hints(NULL, 0x48) == 1, "2x1 toplevel must NOT consume tray token (0x48=%d)", p_hints(NULL, 0x48));
+            CHECK(p_hints(NULL, 0x40) == used_before, "2x1 toplevel must NOT call startup_activate (used=%d want %d)",
+                  p_hints(NULL, 0x40), used_before);
+        } else if (p_hints(menu1, 7) == 1) {
+            /* Without zwlr_layer_shell_v1: no promotion will happen, so the toplevel must activate with the SNI token */
+            CHECK(p_hints(NULL, 0x40) == used_before + 1,
+                  "non-layer compositor 2x1 toplevel must activate with SNI token (used=%d want %d)",
+                  p_hints(NULL, 0x40), used_before + 1);
+            CHECK(p_hints(NULL, 0x48) == 0, "non-layer compositor consumed SNI token (0x48=%d)", p_hints(NULL, 0x48));
+        }
+        /* Attach embedded child (simulating 0x30065) and give keyboard focus (simulating KWin kb_enter) */
+        CHECK(p_xembed(menu1, -12, 2, emb) == 1, "attach embedded child to 2x1 menu1");
+        emb_attached = 1;
+        CHECK(p_hints(menu1, 12) >= 0, "simulate wl_keyboard.enter on 2x1 menu1");
+        pump();
+        CHECK(p_hints(menu1, 10) == 1, "menu1 holds wl.keyboard_focus before promotion");
+        CHECK(p_xembed(menu1, -12, 1, st_before) == 1, "query menu1 state before promotion");
+    }
+
     int mx = want_x >= 100 ? want_x - 100 : 20;
     int my = want_y >= 100 ? want_y - 100 : 20;
-    CHECK(SetWindowPos(menu1, NULL, mx, my, 200, 456, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED),
-          "menu1 SetWindowPos 200x456");
+    g_track_hwnd = menu1;
+    g_inactive_cnt = 0;
+    g_killfocus_cnt = 0;
+    CHECK(SetWindowPos(menu1, NULL, mx, my, 148, 456, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED),
+          "menu1 SetWindowPos 148x456");
     pump();
+    g_track_hwnd = NULL;
+    CHECK(g_inactive_cnt == 0, "atomic promotion must NOT fire WM_ACTIVATE(WA_INACTIVE) (got %d)", g_inactive_cnt);
+    CHECK(g_killfocus_cnt == 0, "atomic promotion must NOT fire WM_KILLFOCUS (got %d)", g_killfocus_cnt);
+
     int c_m1 = p_hints(menu1, 0x59);
-    CHECK((c_m1 & 5) == 5, "menu1 after 200x456 classify=%#x want tray_fits|pending (0x5)", c_m1);
-    if (p_hints(NULL, 0x45) == 1) {
+    CHECK((c_m1 & 5) == 5, "menu1 after 148x456 classify=%#x want tray_fits|pending (0x5)", c_m1);
+    if (has_layer) {
         CHECK(p_hints(menu1, 0x44) == 1, "menu1 promoted to live zwlr_layer_surface_v1");
+        if (has_wl) {
+            CHECK(p_xembed(menu1, -12, 1, st_after) == 1, "query menu1 state after promotion");
+            CHECK(st_after[0] == st_before[0] + 1,
+                  "atomic promotion must replace surface once (serial %llu -> %llu)", st_before[0], st_after[0]);
+            CHECK(st_after[1] == st_before[1] + 1,
+                  "atomic promotion must increment pace_replaced once (%llu -> %llu)", st_before[1], st_after[1]);
+            /* Embedded child detached from old surface & re-attaches cleanly to new layer surface */
+            CHECK(p_xembed(menu1, -12, 3, emb) == 1 && (emb[0] & 3u) == 0 && (emb[1] & 16u) != 0,
+                  "embedded child detached with kept frame (surf=%#llx over=%#llx)", emb[0], emb[1]);
+            CHECK(p_xembed(menu1, -12, 4, emb) == 1 && (emb[0] & 3u) == 3u && emb[3] == st_after[0],
+                  "embedded child re-placed on promoted layer surface (surf=%#llx pser=%llu want %llu)",
+                  emb[0], emb[3], st_after[0]);
+            /* Wait for layer_configure and verify cross-process SNI token consumed once */
+            CHECK(wait_wl_configured(menu1, 2000, st_after) == 1, "promoted layer_surface configured");
+            if (p_hints(menu1, 7) == 1) {
+                CHECK(p_hints(NULL, 0x40) == used_before + 1,
+                      "layer_configure must activate with cross-process SNI token (used=%d want %d)",
+                      p_hints(NULL, 0x40), used_before + 1);
+                CHECK(p_hints(NULL, 0x48) == 0,
+                      "cross-process SNI token must be consumed once (0x48=%d)", p_hints(NULL, 0x48));
+            }
+        }
+    }
+    if (emb_attached) p_xembed(menu1, -12, 5, emb);
+
+    /* Part 4b: Direct Hunt 24 P1 regression: tt_wl_layer_update() MUST return true (1) on promotion */
+    if (has_layer && has_wl) {
+        /* Map as xdg_toplevel first by adding WS_EX_APPWINDOW (rejected by tray_fits), with custom_frame=1 */
+        HWND menu_p1 = CreateWindowExW(steam_ex | WS_EX_APPWINDOW, L"SteamTrayNC1440", L"MenuP1",
+                                       steam_style, mx, my, 148, 456, dummy, NULL, hi, NULL);
+        CHECK(menu_p1 != NULL, "menu_p1 created");
+        ShowWindow(menu_p1, SW_SHOW);
+        pump();
+        unsigned long long p1_before[4] = { 0 }, p1_after[4] = { 0 };
+        CHECK(wait_wl_configured(menu_p1, 2000, p1_before) == 1, "menu_p1 xdg_toplevel configured");
+        CHECK(p_hints(menu_p1, 0x44) == 0, "menu_p1 starts as xdg_toplevel (not layer)");
+        CHECK(p_hints(menu_p1, 12) >= 0, "simulate wl_keyboard.enter on menu_p1");
+        pump();
+        /* Remove WS_EX_APPWINDOW without SetWindowPos so tt_wl_layer_update() runs directly via 0x5B */
+        SetWindowLongW(menu_p1, GWL_EXSTYLE, (LONG)steam_ex);
+        CHECK(p_xembed(menu_p1, -12, 1, p1_before) == 1, "query menu_p1 before 0x5B");
+        g_track_hwnd = menu_p1;
+        g_inactive_cnt = 0;
+        g_killfocus_cnt = 0;
+        int lu_ret = p_hints(menu_p1, 0x5B);
+        pump();
+        g_track_hwnd = NULL;
+        CHECK(lu_ret == 1, "Hunt 24 P1: tt_wl_layer_update() must return true (1) on promotion (got %d)", lu_ret);
+        CHECK(p_hints(menu_p1, 0x44) == 1, "menu_p1 promoted to layer_surface by tt_wl_layer_update");
+        CHECK(g_inactive_cnt == 0 && g_killfocus_cnt == 0,
+              "menu_p1 promotion fired no focus loss (inact=%d kill=%d)", g_inactive_cnt, g_killfocus_cnt);
+        CHECK(p_xembed(menu_p1, -12, 1, p1_after) == 1 && p1_after[0] == p1_before[0] + 1,
+              "menu_p1 promotion replaced surface once (%llu -> %llu)", p1_before[0], p1_after[0]);
+        DestroyWindow(menu_p1);
+        pump();
     }
 
     /* Part 3b: Pre-sized Steam 0x30068 re-show qualifies immediately */
@@ -235,6 +366,7 @@ int main(int argc, char **argv)
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     p_hints   = (hints_t)(void *)GetProcAddress(u32, "TitaniaWlTestHints");
     p_hotplug = (hotplug_t)(void *)GetProcAddress(u32, "TitaniaWlTestHotplug");
+    p_xembed  = (xembed_t)(void *)GetProcAddress(u32, "TitaniaXembedTest");
     CHECK(p_hints != NULL && p_hotplug != NULL, "test hooks exported");
     if (!p_hints || !p_hotplug) return 1;
 
@@ -243,11 +375,11 @@ int main(int argc, char **argv)
     if (argc >= 4 && strcmp(argv[1], "--post-child") == 0)
         return run_post_child(hi, atoi(argv[2]), atoi(argv[3]));
 
-    /* 1. Pre-arm child: verifies tray_menu_pending==0 and note_fits/tray_fits classification */
+    /* 1. Pre-arm child: verifies tray_menu_pending==0, runtime token==0, and note_fits/tray_fits classification */
     DWORD ec1 = spawn_self(argv[0], "--pre-child");
     CHECK(ec1 == 0, "--pre-child exited %lu", (unsigned long)ec1);
 
-    /* 2. Parent simulates steam.exe SNI ContextMenu(x, y): cursor hint + tray menu deadline */
+    /* 2. Parent simulates steam.exe SNI ProvideXdgActivationToken + ContextMenu(x, y): cursor hint + deadline + token */
     int sw = GetSystemMetrics(SM_CXSCREEN);
     int sh = GetSystemMetrics(SM_CYSCREEN);
     int hx = sw > 500 ? 420 : (sw > 40 ? sw / 2 : 10);
@@ -258,14 +390,28 @@ int main(int argc, char **argv)
           "parent GetCursorPos=(%ld,%ld) want (%d,%d)", (long)pt.x, (long)pt.y, hx, hy);
     CHECK(p_hints(NULL, 0x57) == 1, "parent tt_wl_note_tray_menu()");
     CHECK(p_hints(NULL, 0x58) == 1, "parent tray_menu_pending == 1");
+    CHECK(p_hints(NULL, 0x5A) == 1, "parent tt_wl_set_tray_activation_token()");
+    CHECK(p_hints(NULL, 0x48) == 1, "parent runtime tray token == 1");
+    CHECK(p_hints(NULL, 0x41) == 1, "parent activation token unused == 1");
 
-    /* 3. Post-arm child (simulating steamwebhelper.exe): sees cursor hint, tray deadline & layer classification */
+    /* 3. Post-arm child (simulating steamwebhelper.exe): sees cursor hint, tray deadline, SNI token & promotion */
     char args[64];
     snprintf(args, sizeof args, "--post-child %d %d", hx, hy);
     DWORD ec2 = spawn_self(argv[0], args);
     CHECK(ec2 == 0, "--post-child exited %lu", (unsigned long)ec2);
 
-    /* 4. Parent (already SHM-initialized) sees child's reverse cursor hint via cur_seq bump */
+    /* 4. Parent verifies cross-process token consumption (on KWin) & explicit expire hook (0x49) */
+    if (p_hints(NULL, 0x45) == 1) {
+        /* If compositor had xdg_activation_v1, child's layer_configure already consumed the shared token */
+        int rem = p_hints(NULL, 0x48);
+        if (rem == 0) CHECK(p_hints(NULL, 0x41) == 0, "consumed cross-process token also clears 0x41");
+    }
+    CHECK(p_hints(NULL, 0x5A) == 1, "parent re-publish tray token");
+    CHECK(p_hints(NULL, 0x48) == 1, "parent sees re-published tray token");
+    p_hints(NULL, 0x49);
+    CHECK(p_hints(NULL, 0x48) == 0, "0x49 force-expires shared tray token");
+
+    /* 5. Parent (already SHM-initialized) sees child's reverse cursor hint via cur_seq bump */
     int rx = hx + 17 < sw ? hx + 17 : sw - 1;
     int ry = hy + 23 < sh ? hy + 23 : sh - 1;
     POINT pt2 = { -1, -1 };

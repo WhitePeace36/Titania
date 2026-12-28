@@ -2150,16 +2150,39 @@ void tt_wl_set_activation_token(const char *token)
     startup_expire_ns = mono_ns() + TRAY_TOKEN_TTL_NS;
     pthread_mutex_unlock(&startup_lock);
 }
+extern "C" void tt_shm_tray_menu_publish(int64_t until_ns);
+extern "C" int64_t tt_shm_tray_menu_read(void);
+extern "C" bool tt_shm_tray_token_publish(const char *tok, size_t len, int64_t until_ns);
+extern "C" bool tt_shm_tray_token_peek(int64_t now_ns);
+extern "C" bool tt_shm_tray_token_take(char *out, size_t cap, int64_t now_ns);
+extern "C" void tt_shm_tray_token_expire(void);
+
+void tt_wl_set_tray_activation_token(const char *token)
+{
+    if (!token || !*token) return;
+    size_t n = strlen(token);
+    if (n >= TT_WL_TOKEN_MAX) return;
+    int64_t until = mono_ns() + TRAY_TOKEN_TTL_NS;
+    if (tt_shm_tray_token_publish(token, n, until)) {
+        pthread_mutex_lock(&startup_lock);
+        if (startup_token && startup_expire_ns > 0) {
+            free(startup_token);
+            startup_token = NULL;
+            startup_expire_ns = 0;
+        }
+        pthread_mutex_unlock(&startup_lock);
+        return;
+    }
+    tt_wl_set_activation_token(token);
+}
 bool tt_wl_has_runtime_token(void)
 {
     pthread_mutex_lock(&startup_lock);
     prune_startup_token_locked();
     bool r = startup_token != NULL && startup_expire_ns > 0;
     pthread_mutex_unlock(&startup_lock);
-    return r;
+    return r || tt_shm_tray_token_peek(mono_ns());
 }
-extern "C" void tt_shm_tray_menu_publish(int64_t until_ns);
-extern "C" int64_t tt_shm_tray_menu_read(void);
 void tt_wl_note_tray_menu(void)
 {
     int64_t until = mono_ns() + TRAY_MENU_TTL_NS;
@@ -2179,10 +2202,22 @@ static bool have_startup_token(void)
     prune_startup_token_locked();
     bool r = startup_token != NULL;
     pthread_mutex_unlock(&startup_lock);
-    return r;
+    return r || tt_shm_tray_token_peek(mono_ns());
 }
 static char *take_startup_token(void)
 {
+    pthread_mutex_lock(&startup_lock);
+    prune_startup_token_locked();
+    if (startup_token && startup_expire_ns > 0) {
+        char *t = startup_token;
+        startup_token = NULL;
+        startup_expire_ns = 0;
+        pthread_mutex_unlock(&startup_lock);
+        return t;
+    }
+    pthread_mutex_unlock(&startup_lock);
+    char buf[TT_WL_TOKEN_MAX];
+    if (tt_shm_tray_token_take(buf, sizeof buf, mono_ns())) return strdup(buf);
     pthread_mutex_lock(&startup_lock);
     prune_startup_token_locked();
     char *t = startup_token;
@@ -2235,6 +2270,10 @@ void send_minimized_locked(struct tt_wl_window *ww);
 void state_roles_reset(struct tt_wl_window *ww);
 void state_on_configure(struct tt_wl_window *ww, bool pending_fs, bool pending_max, bool fs_done_now, bool max_done_now);
 }
+static inline bool is_tray_placeholder_toplevel(const struct tt_wl_window *ww)
+{
+    return wl.layer_shell && !ww->is_layer && !ww->is_popup && ww->app_w <= 2 && ww->app_h <= 2 && tray_menu_pending();
+}
 static bool activate_mapped(struct tt_wl_window *ww)
 {
     if (!ww->top || ww->is_popup) return false;
@@ -2250,6 +2289,9 @@ static bool activate_mapped(struct tt_wl_window *ww)
     struct tt_wl_window *f = wl.keyboard_focus;
     /* KWR-5: when our process already holds keyboard focus, the compositor focuses newly mapped toplevels itself */
     if (f && !(f->win && ((f->win->exstyle & 0x08000000) || tt_window_is_click_through(f->win))) && !rt_tok) return false;
+    /* SDL3/CEF tray menus first map as a throwaway <= 2x2 xdg_toplevel before WM_NCCALCSIZE + resize promotes
+     * them to zwlr_layer_surface_v1: keep the one-shot SNI activation token for layer_configure(). */
+    if (rt_tok && is_tray_placeholder_toplevel(ww)) return false;
     if (startup_activate(ww)) return true;
     if (want && focus_request(ww)) return false;
     if (flash && wl.focus_away) demand_attention_locked(ww);
@@ -2261,11 +2303,13 @@ int tt_wl_activate(struct tt_wl_window *ww)
     tt_wl_lock();
     int r = 1;
     if (ww->layer_note && ww->is_layer) r = wl.keyboard_focus || !wl.focus_away || have_startup_token();   /* tt_wl_note_activated asks, once it is the active window */
+    else if (ww->is_layer && !ww->layer_note && ww->configured && wl.keyboard_focus != ww && tt_wl_has_runtime_token()) { startup_activate(ww); }
     else if (!ww->top || ww->is_popup || wl.keyboard_focus == ww) {}   /* nothing to ask for */
     else if (!ww->configured) {                                   /* asked for when it is mapped */
         ww->want_focus = true;
         if (wl.focus_away && !have_startup_token()) r = 0;        /* nothing will be able to ask (review 241 L3) */
     }
+    else if (tt_wl_has_runtime_token() && is_tray_placeholder_toplevel(ww)) {}
     else if ((wl.keyboard_focus && !tt_wl_has_runtime_token()) ? (focus_request(ww) || startup_activate(ww))
                                                                : (startup_activate(ww) || focus_request(ww))) {}   /* (ours: the launcher's token stays for a child) */
     else if (wl.keyboard_focus) {}                                /* ours, but the compositor has no xdg_activation_v1 */
@@ -2278,10 +2322,7 @@ bool tt_wl_may_activate(void)
 {
     if (!wl.ok) return true;
     tt_wl_lock();
-    pthread_mutex_lock(&startup_lock);
-    prune_startup_token_locked();
-    bool r = wl.keyboard_focus || !wl.focus_away || startup_token;
-    pthread_mutex_unlock(&startup_lock);
+    bool r = wl.keyboard_focus || !wl.focus_away || have_startup_token();
     tt_wl_unlock();
     return r;
 }
@@ -2365,16 +2406,19 @@ bool tt_wl_child_token_end(void *h, char *buf, size_t cap)
 int tt_wl_test_activate(struct tt_wl_window *ww, int what)
 {
     if ((what >= 2 && what <= 4) || what == 6 || what == 7 || what == 8) {
+        if (what == 8) tt_shm_tray_token_expire();
         pthread_mutex_lock(&startup_lock);
         if (what == 8 && startup_token && startup_expire_ns > 0) startup_expire_ns = 1;
         prune_startup_token_locked();
+        bool local_any = startup_token != NULL;
+        bool local_rt  = startup_token != NULL && startup_expire_ns > 0;
+        pthread_mutex_unlock(&startup_lock);
         int r = what == 2 ? __atomic_load_n(&startup_used, __ATOMIC_RELAXED)
-              : what == 3 ? (startup_token != NULL)
+              : what == 3 ? (local_any || tt_shm_tray_token_peek(mono_ns()))
               : what == 4 ? __atomic_load_n(&child_tokens, __ATOMIC_RELAXED)
               : what == 6 ? __atomic_load_n(&child_requests, __ATOMIC_RELAXED)
-              : what == 7 ? (startup_token != NULL && startup_expire_ns > 0)
+              : what == 7 ? (local_rt || tt_shm_tray_token_peek(mono_ns()))
               : 0;
-        pthread_mutex_unlock(&startup_lock);
         return r;
     }
     if (!ww) return -1;

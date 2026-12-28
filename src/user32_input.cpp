@@ -238,7 +238,7 @@ void tt_user_dinput_exclusive_mouse_lost(HWND h)
 
 /* a virtual key outside 0..255: 0 with ERROR_INVALID_PARAMETER (Windows). Bit 0: pressed since the last call, taken
  * with one exchange, so a tap between two polls (a load hitch) is still seen; read first, a key not pressed costs no
- * write. Cross-process key/mouse state is read wait-free from u32input4 (STS-1). */
+ * write. Cross-process key/mouse state is read wait-free from u32input5 (STS-1). */
 struct shm_input_state;
 static shm_input_state *shm_inp_ptr;
 static WINAPI __attribute__((noinline, cold)) SHORT get_async_key_state_init(int vk);
@@ -830,16 +830,24 @@ struct shm_input_state {
     uint32_t watch_overflow[SHM_WATCH_KINDS];          /* fallback count if all 64 slots are live */
     uint32_t watch_pad;
     alignas(8) int64_t tray_menu_until_ns;             /* CLOCK_MONOTONIC deadline (ns) after SNI ContextMenu */
+    alignas(8) int64_t tray_tok_until_ns;              /* CLOCK_MONOTONIC deadline (ns) for SNI activation token */
+    uint32_t tray_tok_seq;                             /* seqlock: odd while writing, even (>0) when stable */
+    uint32_t tray_tok_claimed;                         /* matches tray_tok_seq once consumed or expired */
+    uint32_t tray_tok_lock_pid;                        /* writer lock pid (crash-reclaimable via ESRCH) */
+    uint32_t tray_tok_len;                             /* byte length (< 512) */
+    uint8_t  tray_tok[512];                            /* NUL-terminated xdg_activation_v1 token */
 };
-static_assert(sizeof(shm_input_state) == 1688 && offsetof(shm_input_state, cur_xy) == 8 &&
+static_assert(sizeof(shm_input_state) == 2224 && offsetof(shm_input_state, cur_xy) == 8 &&
               offsetof(shm_input_state, clip_slots) == 32 && offsetof(shm_input_state, fg_packed) == 72 &&
               offsetof(shm_input_state, key_down_pid) == 80 && offsetof(shm_input_state, key_pressed) == 1104 &&
-              offsetof(shm_input_state, watch_mask) == 1360 && offsetof(shm_input_state, tray_menu_until_ns) == 1680,
+              offsetof(shm_input_state, watch_mask) == 1360 && offsetof(shm_input_state, tray_menu_until_ns) == 1680 &&
+              offsetof(shm_input_state, tray_tok_until_ns) == 1688 && offsetof(shm_input_state, tray_tok) == 1712,
               "fixed 32/64-bit shm_input_state layout");
 static shm_input_state shm_inp_fallback;
 static int shm_inp_fd = -1;
 static pthread_once_t shm_inp_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t shm_clip_write_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t shm_tray_tok_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t shm_watch_lock = PTHREAD_MUTEX_INITIALIZER;
 static int my_watch_slot = -1;
 static uint32_t my_watch_flags;
@@ -883,14 +891,14 @@ static void shm_inp_init_once(void)
 {
     char name[96];
     uint64_t cookie = 0;
-    int fd = tt_session_shm_name(name, sizeof name, "u32input4", &cookie) ? tt_session_shm_open(name) : -1;
+    int fd = tt_session_shm_name(name, sizeof name, "u32input5", &cookie) ? tt_session_shm_open(name) : -1;
     if (fd < 0) { __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE); return; }
     if (!tt_fd_fill(fd, sizeof(shm_input_state))) { close(fd); __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE); return; }
     void *p = mmap(nullptr, sizeof(shm_input_state), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) { close(fd); __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE); return; }
     shm_input_state *t = (shm_input_state *)p;
     /* Take an independent OFD lock (separate from tt_session_shm_open's flock(LOCK_SH)):
-     * non-blocking F_WRLCK succeeds iff no other live process holds u32input4 open in this
+     * non-blocking F_WRLCK succeeds iff no other live process holds u32input5 open in this
      * prefix, letting us clear stale cursor/ClipCursor state from dead sessions before
      * downgrading to a persistent F_RDLCK for the process's lifetime. */
     if (tt_byte_lock(fd, 0, F_WRLCK)) {
@@ -1092,6 +1100,112 @@ int64_t tt_shm_tray_menu_read(void)
 {
     shm_input_state *t = shm_inp_get();
     return t ? __atomic_load_n(&t->tray_menu_until_ns, __ATOMIC_ACQUIRE) : 0;
+}
+bool tt_shm_tray_token_publish(const char *tok, size_t len, int64_t until_ns)
+{
+    if (!tok || len == 0 || len >= sizeof(((shm_input_state *)0)->tray_tok)) return false;
+    shm_input_state *t = shm_inp_get();
+    if (!t) return false;
+    pthread_mutex_lock(&shm_tray_tok_lock);
+    uint32_t my_pid = tt_self_pid();
+    bool locked = false;
+    for (int spin = 0; spin < 10000; spin++) {
+        uint32_t owner = 0;
+        if (__atomic_compare_exchange_n(&t->tray_tok_lock_pid, &owner, my_pid, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            locked = true;
+            break;
+        }
+        if (owner != my_pid && kill((pid_t)owner, 0) != 0 && errno == ESRCH) {
+            if (__atomic_compare_exchange_n(&t->tray_tok_lock_pid, &owner, my_pid, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                locked = true;
+                break;
+            }
+            continue;
+        }
+        sched_yield();
+    }
+    if (locked) {
+        uint32_t cur = __atomic_load_n(&t->tray_tok_seq, __ATOMIC_RELAXED);
+        uint32_t odd = (cur & 1u) ? cur : (cur + 1u);
+        if (!(cur & 1u)) __atomic_store_n(&t->tray_tok_seq, odd, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        __atomic_store_n(&t->tray_tok_until_ns, until_ns, __ATOMIC_RELAXED);
+        __atomic_store_n(&t->tray_tok_len, (uint32_t)len, __ATOMIC_RELAXED);
+        for (size_t i = 0; i < len; i++) __atomic_store_n(&t->tray_tok[i], (uint8_t)tok[i], __ATOMIC_RELAXED);
+        __atomic_store_n(&t->tray_tok[len], (uint8_t)0, __ATOMIC_RELAXED);
+        uint32_t even = odd + 1u;
+        if (even == 0) even = 2u;
+        __atomic_store_n(&t->tray_tok_seq, even, __ATOMIC_RELEASE);
+        __atomic_store_n(&t->tray_tok_lock_pid, 0u, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&shm_tray_tok_lock);
+    return locked;
+}
+bool tt_shm_tray_token_peek(int64_t now_ns)
+{
+    shm_input_state *t = shm_inp_get();
+    if (!t) return false;
+    for (int tries = 0; tries < 64; tries++) {
+        uint32_t s1 = __atomic_load_n(&t->tray_tok_seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0) return false;
+        if (s1 & 1u) { sched_yield(); continue; }
+        uint32_t cl = __atomic_load_n(&t->tray_tok_claimed, __ATOMIC_ACQUIRE);
+        if ((int32_t)(s1 - cl) <= 0) return false;
+        int64_t until = __atomic_load_n(&t->tray_tok_until_ns, __ATOMIC_RELAXED);
+        uint32_t len = __atomic_load_n(&t->tray_tok_len, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (s1 == __atomic_load_n(&t->tray_tok_seq, __ATOMIC_RELAXED))
+            return until > 0 && now_ns <= until && len > 0 && len < sizeof(t->tray_tok);
+    }
+    return false;
+}
+bool tt_shm_tray_token_take(char *out, size_t cap, int64_t now_ns)
+{
+    if (!out || cap < 2) return false;
+    shm_input_state *t = shm_inp_get();
+    if (!t) return false;
+    char tmp[sizeof(t->tray_tok)];
+    for (int tries = 0; tries < 64; tries++) {
+        uint32_t s1 = __atomic_load_n(&t->tray_tok_seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0) return false;
+        if (s1 & 1u) { sched_yield(); continue; }
+        uint32_t cl = __atomic_load_n(&t->tray_tok_claimed, __ATOMIC_ACQUIRE);
+        if ((int32_t)(s1 - cl) <= 0) return false;
+        int64_t until = __atomic_load_n(&t->tray_tok_until_ns, __ATOMIC_RELAXED);
+        uint32_t len = __atomic_load_n(&t->tray_tok_len, __ATOMIC_RELAXED);
+        bool ok = until > 0 && now_ns <= until && len > 0 && len < sizeof(t->tray_tok) && len < cap;
+        if (ok) {
+            for (uint32_t i = 0; i < len; i++) tmp[i] = (char)__atomic_load_n(&t->tray_tok[i], __ATOMIC_RELAXED);
+            tmp[len] = '\0';
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (s1 != __atomic_load_n(&t->tray_tok_seq, __ATOMIC_RELAXED)) continue;
+        if (!ok) return false;
+        uint32_t exp = cl;
+        while ((int32_t)(s1 - exp) > 0) {
+            if (__atomic_compare_exchange_n(&t->tray_tok_claimed, &exp, s1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                memcpy(out, tmp, len + 1);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+void tt_shm_tray_token_expire(void)
+{
+    shm_input_state *t = shm_inp_get();
+    if (!t) return;
+    for (int tries = 0; tries < 64; tries++) {
+        uint32_t s1 = __atomic_load_n(&t->tray_tok_seq, __ATOMIC_ACQUIRE);
+        if (s1 == 0) return;
+        if (s1 & 1u) { sched_yield(); continue; }
+        uint32_t exp = __atomic_load_n(&t->tray_tok_claimed, __ATOMIC_ACQUIRE);
+        while ((int32_t)(s1 - exp) > 0) {
+            if (__atomic_compare_exchange_n(&t->tray_tok_claimed, &exp, s1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return;
+        }
+        return;
+    }
 }
 void tt_shm_key_publish(uint8_t vk, bool down, bool is_press)
 {

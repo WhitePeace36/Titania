@@ -1080,6 +1080,7 @@ static bool layer_update_locked(struct tt_wl_window *ww, int *lost_out, tt_windo
     return true;
 }
 
+static void state_reset_wait(struct tt_wl_window *ww);
 static void show_apply_locked(struct tt_wl_window *ww, bool show, int *lost_out, tt_window **grab_win_out);
 
 bool tt_wl_layer_update(struct tt_wl_window *ww)
@@ -1106,13 +1107,62 @@ bool tt_wl_layer_update(struct tt_wl_window *ww)
         tt_wl_show(ww, false); tt_wl_show(ww, true);
         return false;
     }
-    /* SDL3/CEF tray menus may show at 2x1 before WM_NCCALCSIZE + resize sets custom_frame: promote once it qualifies */
+    /* SDL3/CEF tray menus may show at 2x1 before WM_NCCALCSIZE + resize sets custom_frame: promote in-place once it qualifies */
+    struct wl_output *target_out = NULL;
+    int mon_idx = -1, lx = 0, ly = 0, lw = 0, lh = 0;
     if (!ww->is_layer && !ww->is_popup && ww->shown && ww->win && wl.layer_shell && !should_defer_empty(ww) &&
         (tray_menu_pending() || !layer_stack.empty()) && tray_fits(ww->win) && !ww->fullscreen &&
-        !toplevel_mapped(ww->owner_ww) && compute_layer_geom(ww, NULL, NULL, NULL, NULL, NULL, NULL)) {
+        !toplevel_mapped(ww->owner_ww) && compute_layer_geom(ww, &target_out, &mon_idx, &lx, &ly, &lw, &lh)) {
+        ww->passive = false;
+        ww->layer_note = false;
+        RECT sr, wc = tt_rect_load(&ww->win->client);
+        tt_window_surface_rect(ww->win, &sr);
+        ww->app_w = std::max(1, (int)(sr.right - sr.left));
+        ww->app_h = std::max(1, (int)(sr.bottom - sr.top));
+        ww->content_x = std::max(0, (int)(wc.left - sr.left));
+        ww->content_y = std::max(0, (int)(wc.top - sr.top));
+        unmap_child_popups(ww, false, false, &lost);
+        if (wl.grab_ww == ww) {
+            grab_win = ww->win;
+            wl.grab_ww = NULL;
+            wl.grab_left = false;
+            wl.grab_resizing = false;
+        }
+        ww->configured = false;
+        ww->cfg_fullscreen = ww->cfg_maximized = ww->cfg_tiled = ww->cfg_suspended = ww->pending_suspended = false;
+        state_reset_wait(ww);
+        __atomic_store_n(&ww->win->tiled, false, __ATOMIC_RELAXED);
+        pres_defer_remove(ww);
+        ww->test_replace = false;
+        drop_dialog(ww);
+        if (ww->deco) { zxdg_toplevel_decoration_v1_destroy(ww->deco); ww->deco = NULL; }
+        if (ww->top) { xdg_toplevel_destroy(ww->top); ww->top = NULL; }
+        owner_gone(ww);
+        if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
+        ww->geom_w = ww->geom_h = 0;
+        if (ww->surface) lost |= replace_surface(ww, false);
+        else create_bare_surface(ww, false);
+        if (ww->surface) {
+            create_layer_role(ww, target_out, mon_idx, lx, ly, lw, lh);
+            if (ww->layer_surf) {
+                ww->shown = true;
+                wl_surface_commit(ww->surface);
+            } else {
+                ww->shown = false;
+            }
+        } else {
+            ww->shown = false;
+        }
+        update_inhibit_locked(ww);
+        bool promoted = ww->is_layer;
+        win = ww->win;
         tt_wl_unlock();
-        tt_wl_show(ww, false); tt_wl_show(ww, true);
-        return false;
+        flush();
+        if (grab_win) tt_user_on_grab_end(grab_win);
+        if (win && (lost & 1)) { tt_user_on_pointer_enter(win, false); tt_user_on_pointer_buttons_lost(); }
+        /* Do not fire WM_ACTIVATE(WA_INACTIVE) for lost & 2 when promotion succeeded: the window stays shown as a layer surface. */
+        if (!promoted && win && (lost & 2)) tt_user_on_focus(win, false);
+        return promoted;
     }
     bool handled = layer_update_locked(ww, &lost, &win, &sent);
     tt_wl_unlock();
