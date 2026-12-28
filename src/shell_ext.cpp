@@ -8015,6 +8015,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         }
         if (par) {
             self_refs.hold(par, [](void *x) { static_cast<ParentNode *>(x)->release(); });
+            if (!tt_probe_com_slots(par->ptr, { 9 }, false)) return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
             tt::AppCall app;
             return par->ptr->Add(pUU);
         }
@@ -8022,7 +8023,17 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         UnitNode *node = UnitNode::adopt(pUU);
         if (!node) return E_OUTOFMEMORY;
         UnitNode *prev_top = nullptr;
-        std::vector<UnitNode *> to_drop;
+        auto *to_drop = new (std::nothrow) std::vector<UnitNode *>();
+        if (!to_drop) { node->release(); return E_OUTOFMEMORY; }
+        self_refs.hold(to_drop, [](void *p) {
+            auto *v = static_cast<std::vector<UnitNode *> *>(p);
+            while (!v->empty()) {
+                UnitNode *u = v->back();
+                v->pop_back();
+                if (u) u->release();
+            }
+            delete v;
+        });
         bool oom = false, disabled = false;
         {
             tt::ScopedLock lk(mu_);
@@ -8040,7 +8051,7 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
                         prev_top = dst.back();
                         prev_top->pin();
                     }
-                    if (state_ == Base) to_drop.swap(redo_);
+                    if (state_ == Base) to_drop->swap(redo_);
                     dst.push_back(node);
                     node = nullptr;
                 }
@@ -8050,13 +8061,20 @@ struct ThreadUndoManager final : IOleUndoManager_se_ {
         if (oom) return E_OUTOFMEMORY;
         if (disabled) return S_OK;
         if (par) {
+            self_refs.undo(to_drop);
             self_refs.hold(par, [](void *x) { static_cast<ParentNode *>(x)->release(); });
+            if (!tt_probe_com_slots(par->ptr, { 9 }, false)) return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
             tt::AppCall app;
             return par->ptr->Add(pUU);
         }
         if (prev_top)
             self_refs.hold(prev_top, [](void *x) { static_cast<UnitNode *>(x)->release(); });
-        release_nodes(to_drop);
+        while (!to_drop->empty()) {
+            UnitNode *u = to_drop->back();
+            to_drop->pop_back();
+            if (u) u->release();
+        }
+        self_refs.undo(to_drop);
         if (prev_top && tt_probe_com_slots(prev_top->ptr, { 6 }, false)) {
             tt::AppCall app;
             prev_top->ptr->OnNextAdd();

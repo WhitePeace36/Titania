@@ -8103,7 +8103,6 @@ public:
         GUID g = {};
         if (riid && (!read_guid(riid, g) || !tt_guid_eq(g, GUID_NULL_))) return (HRESULT)0x80020001; /* DISP_E_UNKNOWNINTERFACE */
         if (cNames == 0) return S_OK;
-        if (cNames > 1024) return E_INVALIDARG;
         size_t nb = 0, ib = 0;
         if (!tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &nb) || !tt::checked_mul((size_t)cNames, sizeof(DISPID), &ib))
             return E_INVALIDARG;
@@ -8315,7 +8314,8 @@ public:
             return DMUS_E_LOADER_NOCLASSID_;
 
         /* 1. Check cache first (loaded object OR metadata-only entry from ScanDirectory/SetObject) */
-        ComRef<IDirectMusicObject_> cached;
+        DmComPin<IDirectMusicObject_> cached;
+        if (!cached.ok()) return E_OUTOFMEMORY;
         std::unique_ptr<DMUS_OBJECTDESC_> meta_hit(new (std::nothrow) DMUS_OBJECTDESC_{});
         if (!meta_hit) return E_OUTOFMEMORY;
         bool found_meta = false;
@@ -8324,7 +8324,7 @@ public:
             for (auto &e : cache_) {
                 if (desc_matches(e.desc, d)) {
                     if (e.obj) {
-                        cached = e.obj;
+                        cached.ref() = e.obj;
                         break;
                     } else if (!found_meta) {
                         *meta_hit = e.desc;
@@ -8338,6 +8338,7 @@ public:
             if (!tt_probe_com_slots(cached.get(), { 0 })) return E_POINTER;
             { tt::AppCall app; return cached.get()->QueryInterface(&want_iid, ppv); }
         }
+        cached.reset();
         if (found_meta) {
             /* Merge missing source/identity fields from ScanDirectory/SetObject entry */
             if (!(d.dwValidData & (DMUS_OBJ_FILENAME_ | DMUS_OBJ_FULLPATH_ | DMUS_OBJ_MEMORY_ | DMUS_OBJ_STREAM_)) &&

@@ -1478,21 +1478,27 @@ public:
     IMoniker *rest()
     {
         if (parts.size() < 2) return nullptr;
-        if (parts.size() == 2) { if (tt_probe_com_iface(parts[0], 3, true)) { tt::AppCall app; parts[0]->AddRef(); } return parts[0]; }
         tt::CallRefs refs;
-        std::vector<IMoniker *> kept;
-        kept.reserve(parts.size() - 1);
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
+        if (parts.size() == 2) {
+            IMoniker *p0 = parts[0];
+            if (tt_probe_com_iface(p0, 3, true)) { tt::AppCall app; p0->AddRef(); }
+            return p0;
+        }
+        tt::BoxVec<IMoniker *> kept;
+        if (!kept.v || !tt::try_vec_grow(*kept.v, parts.size() - 1)) return nullptr;
         for (size_t i = 0; i + 1 < parts.size(); i++) {
             if (tt_probe_com_iface(parts[i], 3, true)) {
                 { tt::AppCall app; parts[i]->AddRef(); }
                 refs.hold(parts[i], rel_moniker_safe);
             }
-            kept.push_back(parts[i]);
+            kept.v->push_back(parts[i]);
         }
         CompositeMoniker *c = new (std::nothrow) CompositeMoniker();
         if (!c) return nullptr;
-        for (IMoniker *m : kept) refs.give(m);
-        c->parts = std::move(kept);
+        for (IMoniker *m : *kept.v) refs.give(m);
+        c->parts = std::move(*kept.v);
         c->publish();
         return c;
     }
@@ -1958,21 +1964,34 @@ HRESULT make_composite(IMoniker *a, IMoniker *b, IMoniker **out)
 {
     if (!tt_probe_com_iface(a, 12, true) || !tt_probe_com_iface(b, 3, true)) return E_INVALIDARG;
     tt::CallRefs refs;
-    std::vector<IMoniker *> l, r;
-    auto flatten = [&](IMoniker *m, std::vector<IMoniker *> &v) {
-        if (auto c = ours<CompositeMoniker>(m)) {
-            for (IMoniker *p : c->parts) {
+    tt::BoxVec<IMoniker *> lb_vec, rb_vec;
+    if (!lb_vec.v || !rb_vec.v) return E_OUTOFMEMORY;
+    auto &l = *lb_vec.v;
+    auto &r = *rb_vec.v;
+    auto flatten = [&](IMoniker *m, std::vector<IMoniker *> &v) -> HRESULT {
+        if (auto *cm = MonikerLiveMap<CompositeMoniker>::instance().acquire(m)) {
+            refs.hold(cm, rel_moniker_safe);
+            if (!tt::try_vec_grow(v, v.size() + cm->parts.size())) { refs.undo(cm); return E_OUTOFMEMORY; }
+            for (IMoniker *p : cm->parts) {
+                if (!tt_probe_com_iface(p, 3, true)) { refs.undo(cm); return E_INVALIDARG; }
                 { tt::AppCall app; p->AddRef(); }
                 refs.hold(p, rel_moniker_safe);
                 v.push_back(p);
             }
+            refs.undo(cm);
         } else {
+            if (!tt::try_vec_grow(v, v.size() + 1)) return E_OUTOFMEMORY;
+            if (!tt_probe_com_iface(m, 3, true)) return E_INVALIDARG;
             { tt::AppCall app; m->AddRef(); }
             refs.hold(m, rel_moniker_safe);
             v.push_back(m);
         }
+        return S_OK;
     };
-    flatten(a, l); flatten(b, r);
+    HRESULT fhr = flatten(a, l);
+    if (fhr < 0) return fhr;
+    fhr = flatten(b, r);
+    if (fhr < 0) return fhr;
     /* pairwise: the last of l with the first of r while they combine to something not generic */
     while (!l.empty() && !r.empty()) {
         IMoniker *c = nullptr;
@@ -1989,10 +2008,16 @@ HRESULT make_composite(IMoniker *a, IMoniker *b, IMoniker **out)
         refs.undo(lb);
         refs.undo(rf);
         if (c) {
-            if (sys_of(c) == MKSYS_ANTIMONIKER) r.insert(r.begin(), c);
-            else l.push_back(c);
+            if (sys_of(c) == MKSYS_ANTIMONIKER) {
+                if (!tt::try_vec_grow(r, r.size() + 1)) return E_OUTOFMEMORY;
+                r.insert(r.begin(), c);
+            } else {
+                if (!tt::try_vec_grow(l, l.size() + 1)) return E_OUTOFMEMORY;
+                l.push_back(c);
+            }
         }
     }
+    if (!tt::try_vec_grow(l, l.size() + r.size())) return E_OUTOFMEMORY;
     l.insert(l.end(), r.begin(), r.end());
     if (l.empty()) return tt_poke(out, (IMoniker *)nullptr) ? S_OK : E_POINTER;
     if (l.size() == 1) {

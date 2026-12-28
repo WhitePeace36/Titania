@@ -655,6 +655,9 @@ public:
         FORMATETC_ lf = {};
         STGMEDIUM_ lm = {};
         if (!f || !m || !tt_peek_copy(&lf, f, sizeof(lf)) || !tt_peek_copy(&lm, m, sizeof(lm))) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(static_cast<IDataObject_ *>(this));
         if (ClipBox *b = get_live_src()) {
             ClipRef ref(b);
             FORMATETC_ cf = lf;

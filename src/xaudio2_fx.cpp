@@ -1097,13 +1097,13 @@ static bool x3d_eval_guest_curve(const X3DAUDIO_DISTANCE_CURVE *c, float nd, flo
     X3DAUDIO_DISTANCE_CURVE snap = {};
     if (!tt_peek_copy(&snap, c, sizeof(snap))) return false;
     size_t bytes = 0;
-    if (!snap.pPoints || !snap.PointCount || snap.PointCount > 4096u ||
+    if (!snap.pPoints || !snap.PointCount ||
         !tt::checked_mul((size_t)snap.PointCount, sizeof(X3DAUDIO_DISTANCE_CURVE_POINT), &bytes) ||
         !tt_mem_readable(snap.pPoints, bytes))
         return false;
     X3DAUDIO_DISTANCE_CURVE_POINT pts[32], prev = {};
-    for (UINT32 base = 0; base < snap.PointCount; base += 32u) {
-        UINT32 m = snap.PointCount - base < 32u ? snap.PointCount - base : 32u;
+    for (size_t base = 0; base < (size_t)snap.PointCount; ) {
+        UINT32 m = (size_t)snap.PointCount - base < 32u ? (UINT32)((size_t)snap.PointCount - base) : 32u;
         if (!tt_peek_copy(pts, snap.pPoints + base, (size_t)m * sizeof(pts[0]))) return false;
         UINT32 start = 0;
         if (base == 0) {
@@ -1121,6 +1121,7 @@ static bool x3d_eval_guest_curve(const X3DAUDIO_DISTANCE_CURVE *c, float nd, flo
             }
             prev = pts[j];
         }
+        base += m;
     }
     *out = prev.DSPSetting;
     return true;

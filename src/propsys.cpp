@@ -1849,15 +1849,15 @@ public:
         *ppv = nullptr;
         if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
         if (pUnkFactory && !tt_probe_com_slots(pUnkFactory, { 0 }, false)) return E_INVALIDARG_;
-        std::vector<PROPERTYKEY> keys;
+        tt::BoxVec<PROPERTYKEY> keys;
+        if (!keys.v) return E_OUTOFMEMORY_;
         if (cKeys > 0) {
             if (!rgKeys) return E_INVALIDARG_;
             size_t bytes = 0;
             if (!tt::checked_mul((size_t)cKeys, sizeof(PROPERTYKEY), &bytes) || !tt_mem_readable(rgKeys, bytes))
                 return E_INVALIDARG_;
-            if (!tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY_;
-            keys.reserve(cKeys);
-            for (UINT i = 0; i < cKeys; i++) keys.push_back(read_pkey(&rgKeys[i]));
+            if (!tt::try_vec_grow(*keys.v, cKeys)) return E_OUTOFMEMORY_;
+            for (UINT i = 0; i < cKeys; i++) keys.v->push_back(read_pkey(&rgKeys[i]));
         }
         AddRef();
         tt::UnwindUndo self_undo(static_cast<void *>(this), [](void *p) { static_cast<MemoryPropertyStore *>(p)->Release(); });
@@ -1891,9 +1891,9 @@ public:
             tt::ScopedLock lk(lock_);
             PROPVARIANT empty_pv = {};
             for (const auto &e : items_) {
-                if (!keys.empty()) {
+                if (!keys.v->empty()) {
                     bool match = false;
-                    for (const auto &k : keys) {
+                    for (const auto &k : *keys.v) {
                         if (k == e.key) { match = true; break; }
                     }
                     if (!match) continue;

@@ -3250,7 +3250,7 @@ static WINAPI UINT32 tt_Tbsi_Context_Create(const TBS_CONTEXT_PARAMS_ *pContextP
     void *ctx = nullptr;
     {
         tt::ScopedLock l(g_tbs_lock);
-        if (g_tbs_contexts.size() >= 1024) return 0x80284001u /* TBS_E_INTERNAL_ERROR */;
+        if (!tt::try_alloc_probe(64)) return 0x80284001u /* TBS_E_INTERNAL_ERROR */;
         ctx = (void *)(g_tbs_next += 4u);
         g_tbs_contexts.insert(ctx);
     }

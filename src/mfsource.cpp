@@ -1763,6 +1763,9 @@ public:
     HRESULT WINAPI IsEndOfStream(BOOL *eos) override { tt::AppCall a; return inner_.get()->IsEndOfStream(eos); }
     HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
     {
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMFByteStream_ *>(this));
         QWORD pos = 0;
         HRESULT phr;
         { tt::AppCall a; phr = inner_.get()->GetCurrentPosition(&pos); }
@@ -2225,19 +2228,22 @@ public:
     HRESULT WINAPI SetD3DManager(tt::IUnknown *manager) override
     {
         if (manager && !tt_probe_com_iface(manager, 3, true)) return E_INVALIDARG;
-        if (manager) { tt::AppCall app; manager->AddRef(); }
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMFMediaSource_ *>(this));
+        if (manager) {
+            { tt::AppCall app; manager->AddRef(); }
+            refs.hold(manager, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+        }
         tt::IUnknown *old = nullptr;
         {
             tt::ScopedLock l(lock_);
-            if (state_ == SHUTDOWN) {
-                l.unlock();
-                if (manager) { tt::AppCall app; manager->Release(); }
-                return MF_E_SHUTDOWN;
-            }
+            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
             old = d3d_mgr_;
             d3d_mgr_ = manager;
+            if (manager) refs.give(manager);
         }
-        if (old) { tt::AppCall app; old->Release(); }
+        if (old) tt::com_release_safe(old);
         return S_OK;
     }
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
@@ -2334,6 +2340,8 @@ public:
         if (!tt_probe_com_iface(pd, 35, true)) return E_INVALIDARG;
         HRESULT start_hr = S_OK;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMFMediaSource_ *>(this));
         {
             UnwindLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
@@ -2899,16 +2907,20 @@ public:
     HRESULT WINAPI GetParameters(DWORD *flags, DWORD *queue) override { (void)flags; (void)queue; return E_NOTIMPL; }
     HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override
     {
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMFAsyncCallback_ *>(this));
         if (r) {
             if (!tt_probe_com_iface(r, 3, true)) return E_INVALIDARG;
-            tt::AppCall app;
-            r->AddRef();
+            { tt::AppCall app; r->AddRef(); }
+            refs.hold(r, [](void *p) { tt::com_release_safe(static_cast<IMFAsyncResult_ *>(p)); });
         }
         IMFAsyncResult_ *prev = nullptr;
         {
             tt::ScopedLock l(m_);
             prev = res_;
             res_ = r;
+            if (r) refs.give(r);
             done_ = true;
             pthread_cond_broadcast(&c_);
         }

@@ -26,6 +26,7 @@
 #include "util/guid.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/reg_list.h"
 #include "util/try_alloc.h"
 #include <deque>
@@ -5658,12 +5659,13 @@ static WINAPI HRESULT tt_MFTGetInfo(GUID clsid, WCHAR **name, MFT_REGISTER_TYPE_
 static HRESULT register_local(tt::IUnknown *factory, const GUID &clsid, const GUID &category, const WCHAR *name, UINT32 flags,
                               UINT32 nin, const MFT_REGISTER_TYPE_INFO_ *in, UINT32 nout, const MFT_REGISTER_TYPE_INFO_ *out)
 {
-    if (nin > 65536 || nout > 65536) return E_INVALIDARG;
-    if ((nin && (!in || !tt_mem_readable(in, (size_t)nin * sizeof(*in)))) ||
-        (nout && (!out || !tt_mem_readable(out, (size_t)nout * sizeof(*out)))))
+    size_t in_bytes = 0, out_bytes = 0;
+    if ((nin && (!in || !tt::checked_mul((size_t)nin, sizeof(*in), &in_bytes) || !tt_mem_readable(in, in_bytes))) ||
+        (nout && (!out || !tt::checked_mul((size_t)nout, sizeof(*out), &out_bytes) || !tt_mem_readable(out, out_bytes))))
         return E_INVALIDARG;
     size_t nlen = 0;
-    if (name && !tt_safe_wcsnlen(name, 4096, &nlen)) return E_INVALIDARG;
+    if (name && !tt_peek_len(name, &nlen)) return E_INVALIDARG;
+    if (nlen > (size_t)INT_MAX) return E_OUTOFMEMORY;
     MftBox *box = nullptr;
     if (factory) {
         box = new (std::nothrow) MftBox(factory);
@@ -5674,11 +5676,29 @@ static HRESULT register_local(tt::IUnknown *factory, const GUID &clsid, const GU
     }
     Candidate c;
     c.clsid = clsid; c.category = category; c.flags = flags ? flags : 1;
-    if (name) { char *s = tt_w2u(name, (int)nlen); if (s) { c.name = s; free(s); } }
-    if (nin) c.in.assign(in, in + nin);
-    if (nout) c.out.assign(out, out + nout);
+    if (name) {
+        char *s = tt_w2u(name, (int)nlen);
+        if (!s) { if (box) box->unpin(); return E_OUTOFMEMORY; }
+        size_t slen = strlen(s);
+        if (!tt::try_str_reserve(c.name, slen)) { free(s); if (box) box->unpin(); return E_OUTOFMEMORY; }
+        c.name.assign(s, slen);
+        free(s);
+    }
+    if (nin) {
+        if (!tt::try_vec_grow(c.in, nin)) { if (box) box->unpin(); return E_OUTOFMEMORY; }
+        c.in.assign(in, in + nin);
+    }
+    if (nout) {
+        if (!tt::try_vec_grow(c.out, nout)) { if (box) box->unpin(); return E_OUTOFMEMORY; }
+        c.out.assign(out, out + nout);
+    }
     c.factory = box;
     tt::ScopedLock l(local_lock);
+    if (!tt::try_vec_grow(local_mfts, local_mfts.size() + 1)) {
+        l.unlock();
+        if (box) box->unpin();
+        return E_OUTOFMEMORY;
+    }
     local_mfts.push_back(std::move(c));
     return S_OK;
 }

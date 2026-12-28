@@ -24,6 +24,7 @@
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
@@ -5439,23 +5440,40 @@ static WINAPI HRESULT tt_MimeOleConvertEnrichedToHTML(UINT cpi, IStream_w4 *pInS
     auto *buf = static_cast<char *>(tt_heap_alloc(1024, false));
     if (!buf) return E_OUTOFMEMORY;
     refs.hold(buf, tt_heap_free);
-    while (in->size() < (4u << 20)) {
+    for (;;) {
         ULONG got = 0;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = pInStream->Read(buf, 1024, &got); }
         if (FAILED(hr)) return hr;
         if (got > 1024) got = 1024;
-        if (got > 0) in->append(buf, got);
+        if (got > 0) {
+            size_t need = 0;
+            if (!tt::checked_add(in->size(), (size_t)got, &need) || !tt::try_str_reserve(*in, need))
+                return E_OUTOFMEMORY;
+            in->append(buf, got);
+        }
         if (got == 0) break;
     }
     refs.undo(buf);
     void *gout = nullptr;
     size_t out_sz = 0;
     {
-        std::string out = "<html><body>";
+        std::string out;
+        auto append_out = [&](const char *s, size_t n) -> bool {
+            size_t need = 0;
+            if (!tt::checked_add(out.size(), n, &need) || !tt::try_str_reserve(out, need))
+                return false;
+            out.append(s, n);
+            return true;
+        };
+        if (!append_out("<html><body>", 12)) return E_OUTOFMEMORY;
         for (size_t i = 0; i < in->size(); ) {
             if ((*in)[i] == '<') {
-                if (i + 1 < in->size() && (*in)[i + 1] == '<') { out += "&lt;"; i += 2; continue; }
+                if (i + 1 < in->size() && (*in)[i + 1] == '<') {
+                    if (!append_out("&lt;", 4)) return E_OUTOFMEMORY;
+                    i += 2;
+                    continue;
+                }
                 size_t gt = in->find('>', i + 1);
                 if (gt != std::string::npos && gt - i < 32) {
                     std::string tag = in->substr(i + 1, gt - i - 1);
@@ -5467,18 +5485,19 @@ static WINAPI HRESULT tt_MimeOleConvertEnrichedToHTML(UINT cpi, IStream_w4 *pInS
                     else if (tt_ascii_strcasecmp(name.c_str(), "underline") == 0) html = closing ? "</u>" : "<u>";
                     else if (tt_ascii_strcasecmp(name.c_str(), "fixed") == 0) html = closing ? "</tt>" : "<tt>";
                     else if (tt_ascii_strcasecmp(name.c_str(), "excerpt") == 0) html = closing ? "</blockquote>" : "<blockquote>";
-                    if (html) out += html;
+                    if (html && !append_out(html, strlen(html))) return E_OUTOFMEMORY;
                     i = gt + 1;
                     continue;
                 }
-                out += "&lt;"; i++;
-            } else if ((*in)[i] == '&') { out += "&amp;"; i++; }
-            else if ((*in)[i] == '>') { out += "&gt;"; i++; }
-            else if ((*in)[i] == '\n') { out += "<br>"; i++; }
+                if (!append_out("&lt;", 4)) return E_OUTOFMEMORY;
+                i++;
+            } else if ((*in)[i] == '&') { if (!append_out("&amp;", 5)) return E_OUTOFMEMORY; i++; }
+            else if ((*in)[i] == '>') { if (!append_out("&gt;", 4)) return E_OUTOFMEMORY; i++; }
+            else if ((*in)[i] == '\n') { if (!append_out("<br>", 4)) return E_OUTOFMEMORY; i++; }
             else if ((*in)[i] == '\r') { i++; }
-            else { out.push_back((*in)[i++]); }
+            else { char ch = (*in)[i++]; if (!append_out(&ch, 1)) return E_OUTOFMEMORY; }
         }
-        out += "</body></html>";
+        if (!append_out("</body></html>", 14)) return E_OUTOFMEMORY;
         out_sz = out.size();
         gout = tt_heap_alloc(out_sz, false);
         if (!gout) return E_OUTOFMEMORY;
@@ -5486,9 +5505,17 @@ static WINAPI HRESULT tt_MimeOleConvertEnrichedToHTML(UINT cpi, IStream_w4 *pInS
         refs.hold(gout, tt_heap_free);
     }
     refs.undo(in);
-    ULONG wr = 0;
-    tt::AppCall app;
-    return pOutStream->Write(gout, (ULONG)out_sz, &wr);
+    size_t off = 0;
+    HRESULT whr = S_OK;
+    while (off < out_sz) {
+        size_t rem = out_sz - off;
+        ULONG chunk = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : (ULONG)rem;
+        ULONG wr = 0;
+        { tt::AppCall app; whr = pOutStream->Write(static_cast<const char *>(gout) + off, chunk, &wr); }
+        if (FAILED(whr) || rem <= 0x7FFFFFFFu || wr == 0) return whr;
+        off += (wr <= chunk ? wr : chunk);
+    }
+    return whr;
 }
 
 static WINAPI HRESULT tt_MimeOleOpenFileStream(LPCSTR pszFilePath, DWORD dwCreationDistribution,

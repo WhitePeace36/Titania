@@ -1676,7 +1676,7 @@ extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VA
 #ifdef __x86_64__
     cc_ok |= cc == CC_PASCAL;   /* one calling convention: the name does not matter */
 #endif
-    if (n > 1024 || (n && (!vts || !args)) || !cc_ok || rvt == VT_HRESULT) return E_INVALIDARG;
+    if ((n && (!vts || !args)) || !cc_ok || rvt == VT_HRESULT) return E_INVALIDARG;
     if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_INVALIDARG;
     if (n) {
         size_t vts_bytes = 0, args_bytes = 0;
@@ -1698,8 +1698,12 @@ extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VA
     if (hidden && !res) return E_INVALIDARG;
     constexpr size_t INLINE_SLOTS = 64;
     uintptr_t s_inline[INLINE_SLOTS];
-    size_t need = (size_t)n * (TT_64 ? 1 : 4) + 2;
-    uintptr_t *s_heap = need > INLINE_SLOTS ? (uintptr_t *)malloc(need * sizeof(uintptr_t)) : nullptr;
+    size_t n_slots = 0, need = 0, slot_bytes = 0;
+    if (!tt::checked_mul((size_t)n, (size_t)(TT_64 ? 1 : 4), &n_slots) ||
+        !tt::checked_add(n_slots, (size_t)2, &need) ||
+        !tt::checked_mul(need, sizeof(uintptr_t), &slot_bytes))
+        return E_OUTOFMEMORY;
+    uintptr_t *s_heap = need > INLINE_SLOTS ? (uintptr_t *)malloc(slot_bytes) : nullptr;
     if (need > INLINE_SLOTS && !s_heap) return E_OUTOFMEMORY;
     struct HeapFree { uintptr_t *p; ~HeapFree() { free(p); } } s_guard{ s_heap };
     uintptr_t *s = s_heap ? s_heap : s_inline;
@@ -4901,7 +4905,18 @@ class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
             psoa_ndr_marshal_variant(w, res);
             tt_VariantClear(&res);
             w.align(4);
-            if (want_ei && ei.pfnDeferredFillIn && tt_code_callable((void *)ei.pfnDeferredFillIn)) { tt::AppCall app; ei.pfnDeferredFillIn(&ei); }
+            if (want_ei && ei.pfnDeferredFillIn && tt_code_callable((void *)ei.pfnDeferredFillIn)) {
+                DWORD df_code = 0;
+                bool df_ok;
+                {
+                    tt::AppCall app;
+                    df_ok = tt_seh_guard([](void *p) { auto *x = (EXCEPINFO *)p; x->pfnDeferredFillIn(x); }, &ei, nullptr, nullptr, &df_code);
+                }
+                if (!df_ok) {
+                    tt_SysFreeString(ei.bstrSource); tt_SysFreeString(ei.bstrDescription); tt_SysFreeString(ei.bstrHelpFile);
+                    return RPC_E_SERVERFAULT_OA;
+                }
+            }
             w.u16(ei.wCode); w.u16(0u);
             psoa_ndr_marshal_bstr(w, ei.bstrSource);
             psoa_ndr_marshal_bstr(w, ei.bstrDescription);

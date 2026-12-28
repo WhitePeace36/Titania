@@ -1479,15 +1479,20 @@ public:
         }
         std::vector<GUID> list = { IID_IGameController, IID_IGameControllerBatteryInfo };
         if (ihr == S_OK && ng) {
-            ULONG lim = nc > 4096 ? 4096 : nc;
-            if (tt_mem_readable(ng, lim ? (size_t)lim * sizeof(GUID) : 1)) {
-                for (ULONG i = 0; i < lim; i++) {
+            bool oom = false;
+            size_t ng_bytes = 0;
+            if (nc > 0 && tt::checked_mul((size_t)nc, sizeof(GUID), &ng_bytes) && tt_mem_readable(ng, ng_bytes)) {
+                for (ULONG i = 0; i < nc; i++) {
                     bool dup = false;
                     for (const GUID &e : list) if (e == ng[i]) { dup = true; break; }
-                    if (!dup) list.push_back(ng[i]);
+                    if (!dup) {
+                        if (!tt::try_vec_grow(list, list.size() + 1)) { oom = true; break; }
+                        list.push_back(ng[i]);
+                    }
                 }
-                tt_CoTaskMemFree(ng);
             }
+            tt_CoTaskMemFree(ng);
+            if (oom) return E_OUTOFMEMORY;
         }
         GUID *out = (GUID *)tt_CoTaskMemAlloc(sizeof(GUID) * list.size());
         if (!out) return E_OUTOFMEMORY;

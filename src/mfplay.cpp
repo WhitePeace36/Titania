@@ -2808,17 +2808,21 @@ public:
     {
         if (!pEffect) return E_POINTER;
         if (!tt_probe_com_iface(pEffect, 3, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        ref();
+        refs.hold(this, [](void *p) { static_cast<MediaPlayer *>(p)->unref(); });
         { tt::AppCall app; pEffect->AddRef(); }   /* outside lock_ (L1) */
+        refs.hold(pEffect, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         bool ok = false;
         {
             tt::ScopedLock l(lock_);
             if (!shutdown_) {
                 effects_.push_back({ pEffect, fOptional ? TRUE : FALSE });
+                refs.give(pEffect);
                 ok = true;
             }
         }
-        if (!ok) { tt::com_release_safe(pEffect); return MF_E_SHUTDOWN; }
-        return S_OK;
+        return ok ? S_OK : MF_E_SHUTDOWN;
     }
     HRESULT WINAPI RemoveEffect(tt::IUnknown *pEffect) override
     {

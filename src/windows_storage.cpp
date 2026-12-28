@@ -17,6 +17,7 @@
 #include "util/guest_raise.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -2032,13 +2033,29 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     size_t idx = 0;
 
-    WsInspectableIterObj(const GUID &g, const std::vector<tt::IInspectable *> &src) : iid(g), items(src)
+    WsInspectableIterObj(const GUID &g, std::vector<tt::IInspectable *> &&retained) : iid(g), items(std::move(retained)) {}
+    static WsInspectableIterObj *make(const GUID &g, const std::vector<tt::IInspectable *> &src)
     {
-        for (auto *p : items) if (p) { tt::AppCall app; p->AddRef(); }
+        tt::CallRefs refs;
+        tt::BoxVec<tt::IInspectable *> retained;
+        if (!retained.v || !tt::try_vec_grow(*retained.v, src.size())) return nullptr;
+        for (auto *p : src) {
+            if (p) {
+                if (!tt::com_addref_safe(p)) return nullptr;
+                refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
+            }
+            retained.v->push_back(p);
+        }
+        auto *obj = new (std::nothrow) WsInspectableIterObj(g, std::move(*retained.v));
+        if (!obj) return nullptr;
+        for (auto *p : obj->items) if (p) refs.give(p);
+        return obj;
     }
     ~WsInspectableIterObj()
     {
-        for (auto *p : items) if (p) { tt::AppCall app; p->Release(); }
+        tt::CallRefs refs;
+        for (auto *p : items) if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
+        items.clear();
         pthread_mutex_destroy(&mu);
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **out) override
@@ -2119,7 +2136,11 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
         HRESULT WINAPI First(IIterator_Inspectable_ws **first) override
         {
             if (!first || !tt_mem_writable(first, sizeof(*first))) return E_POINTER;
-            *first = new (std::nothrow) WsInspectableIterObj(p->itor_iid, p->items);
+            *first = nullptr;
+            tt::CallRefs self_pin;
+            p->AddRef();
+            self_pin.hold(static_cast<IVectorView_Inspectable_ws *>(p));
+            *first = WsInspectableIterObj::make(p->itor_iid, p->items);
             return *first ? S_OK : E_OUTOFMEMORY;
         }
     };
@@ -2132,7 +2153,9 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
         : vec_iid(v), iter_iid(it), itor_iid(itor), items(std::move(src)) {}
     ~WsInspectableVecViewObj()
     {
-        for (auto *p : items) if (p) { tt::AppCall app; p->Release(); }
+        tt::CallRefs refs;
+        for (auto *p : items) if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
+        items.clear();
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **out) override
     {

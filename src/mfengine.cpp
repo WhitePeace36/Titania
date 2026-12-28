@@ -1643,7 +1643,6 @@ public:
         refs.hold(this, unwind_worker_ref);
         DWORD n = 0;
         { tt::AppCall app; n = elements->GetLength(); }
-        if (n > 1024) n = 1024;
         for (DWORD i = 0; i < n; i++) {
             BSTR url = nullptr, type = nullptr;
             HRESULT uhr;

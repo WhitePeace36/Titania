@@ -15,12 +15,16 @@
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/io_threads.h"
 #include "util/sent_messages.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <vector>
 #include <string>
+
+extern bool tt_process_is_terminating(void);
+extern bool tt_process_only_exiter(void);
 
 typedef double REFTIME;
 typedef LONG_PTR OAHWND, OAEVENT;
@@ -773,10 +777,9 @@ public:
     pthread_mutex_t stream_lock_;          /* streaming calls (Receive/EndOfStream) vs. flushes */
     void cond_broadcast()
     {
-        pthread_mutex_lock(&cond_mu_);
+        tt::ScopedLock cl(cond_mu_);
         cond_gen_++;
         pthread_cond_broadcast(&cond_cv_);
-        pthread_mutex_unlock(&cond_mu_);
     }
     void cond_broadcast_plain()
     {
@@ -836,16 +839,16 @@ public:
     /* lock_ held (any recursion depth >= 1): unwinds lock_ completely while waiting on non-recursive cond_mu_ */
     void cond_wait_until(const struct timespec *until)
     {
+        int64_t deadline_ns = until ? (int64_t)until->tv_sec * 1000000000LL + (int64_t)until->tv_nsec : -1;
         RecursiveUnwindUnlock u;
-        pthread_mutex_lock(&cond_mu_);
-        uint64_t gen = cond_gen_;
-        u.unlock(&lock_);
-        while (cond_gen_ == gen) {
-            int r = until ? pthread_cond_clockwait(&cond_cv_, &cond_mu_, CLOCK_MONOTONIC, until)
-                          : pthread_cond_wait(&cond_cv_, &cond_mu_);
-            if (r) break;
+        {
+            tt::ScopedLock cl(cond_mu_);
+            uint64_t gen = cond_gen_;
+            u.unlock(&lock_);
+            while (cond_gen_ == gen && !tt_process_is_terminating() && !tt_process_only_exiter()) {
+                if (!tt_cond_wait_look(&cond_cv_, &cond_mu_, deadline_ns)) break;
+            }
         }
-        pthread_mutex_unlock(&cond_mu_);
         u.relock();
     }
     void cond_wait() { cond_wait_until(nullptr); }

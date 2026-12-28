@@ -5939,10 +5939,10 @@ public:
                 bool stop;
                 {
                     tt::UnwindLock bl(lock_);
-                    stop = gen_ != sample_gen_;
+                    stop = gen_ != sample_gen_ || tt_process_only_exiter() || tt_process_is_terminating();
                     if (!stop && !ready_ && !flushing_ && state_ == State_Paused) { ready_ = true; cond_broadcast(); }
                     if (!stop) cond_wait_ms(10);
-                    stop = gen_ != sample_gen_;
+                    stop = gen_ != sample_gen_ || tt_process_only_exiter() || tt_process_is_terminating();
                 }
                 {
                     tt::NoStop ns;

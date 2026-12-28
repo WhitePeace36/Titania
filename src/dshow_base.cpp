@@ -304,10 +304,8 @@ void cond_wait_ms(pthread_cond_t *cond, pthread_mutex_t *lock, DWORD ms)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    ts.tv_sec += ms / 1000;
-    ts.tv_nsec += (long)(ms % 1000) * 1000000;
-    if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-    pthread_cond_clockwait(cond, lock, CLOCK_MONOTONIC, &ts);
+    int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec + (int64_t)ms * 1000000LL;
+    tt_cond_wait_look(cond, lock, deadline_ns);
 }
 void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n ? n : 1); }
 WCHAR *co_wcsdup(const WCHAR *s) { return tt_co_wcsdup_alloc(s); }
@@ -1729,7 +1727,8 @@ HRESULT BaseFilter::GetState(DWORD ms, FILTER_STATE *state)
     {
         tt::UnwindLock l(lock_);
         const uint64_t deadline = tt_monotonic_100ns() + (uint64_t)ms * 10000;
-        while ((hr = intermediate()) == VFW_S_STATE_INTERMEDIATE && state_ != State_Stopped) {
+        while ((hr = intermediate()) == VFW_S_STATE_INTERMEDIATE && state_ != State_Stopped &&
+               !tt_process_only_exiter() && !tt_process_is_terminating()) {
             uint64_t n = tt_monotonic_100ns();
             if (ms != 0xFFFFFFFF && n >= deadline) break;
             cond_wait_answering(ms == 0xFFFFFFFF ? 10 : (DWORD)std::min<uint64_t>((deadline - n) / 10000 + 1, 10));   /* (CBaseRenderer: WaitDispatchingMessages) */
@@ -2009,7 +2008,7 @@ void Renderer::eos_thread_proc(void *arg)
         {
             tt::ScopedLock l(r->lock_);
             if (!(r->eos_gen_ == gen && r->state_ == State_Running && r->eos_ && !r->flushing_ && !r->complete_sent_) ||
-                tt_process_only_exiter())
+                tt_process_only_exiter() || tt_process_is_terminating())
                 break;
             if (!r->clock_) { send = true; break; }
             clk = slot_pin(&r->clock_);
@@ -2035,7 +2034,7 @@ void Renderer::eos_thread_proc(void *arg)
         {
             tt::ScopedLock l(r->lock_);
             if (!(r->eos_gen_ == gen && r->state_ == State_Running && r->eos_ && !r->flushing_ && !r->complete_sent_) ||
-                tt_process_only_exiter())
+                tt_process_only_exiter() || tt_process_is_terminating())
                 break;
             r->cond_wait_ms((DWORD)(ms > 15 ? 15 : ms));
         }
@@ -2064,7 +2063,7 @@ void Renderer::wait_render()
 {
     abort_render();
     cond_broadcast();
-    while (rendering_ && !tt_process_only_exiter()) cond_wait_answering();   /* (CBaseRenderer::WaitForReceiveToComplete) */
+    while (rendering_ && !tt_process_only_exiter() && !tt_process_is_terminating()) cond_wait_answering();   /* (CBaseRenderer::WaitForReceiveToComplete) */
 }
 static void join_unlocking_recursive(pthread_mutex_t *m, HANDLE th)
 {
@@ -2172,7 +2171,7 @@ REFERENCE_TIME Renderer::stream_now()
 bool Renderer::wait_until(REFERENCE_TIME t)
 {
     for (;;) {
-        if (state_ != State_Running || flushing_ || tt_process_only_exiter()) return false;
+        if (state_ != State_Running || flushing_ || tt_process_only_exiter() || tt_process_is_terminating()) return false;
         if (!clock_) return true;   /* no clock: as fast as possible */
         REFERENCE_TIME now = 0;
         if (!renderer_stream_now(this, &now) || now >= t) return true;
@@ -2261,14 +2260,14 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
         if (state_ == State_Stopped || stopping_ || flushing_) return S_OK;
         if (!paused_noblock) {
             for (;;) {
-                while (state_ == State_Paused && !flushing_) {
+                while (state_ == State_Paused && !flushing_ && !tt_process_only_exiter() && !tt_process_is_terminating()) {
                     /* paused from running while this sample waits for its time: the held sample completes the pause
                      * (CBaseRenderer: HaveCurrentSample; bug: GetState stayed VFW_S_STATE_INTERMEDIATE until Run, and
                      * GetState(INFINITE) hung, because upstream cannot deliver another sample past this one) */
                     if (!ready_) { ready_ = true; cond_broadcast(); }
                     cond_wait();
                 }
-                if (state_ == State_Stopped || stopping_ || flushing_) return S_OK;
+                if (state_ == State_Stopped || stopping_ || flushing_ || tt_process_only_exiter() || tt_process_is_terminating()) return S_OK;
                 if (wait_until(st - lead())) break;
             }
             REFERENCE_TIME now = 0;

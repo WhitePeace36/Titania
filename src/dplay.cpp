@@ -5087,21 +5087,24 @@ static HRESULT WINAPI dpl_SetLobbyMsgEvent(DPLobbyObj *, DWORD, DWORD, HANDLE) {
 static HRESULT WINAPI dpl_CreateCompoundAddr(DPLobbyObj *, const void *elems_raw, DWORD count, void *addr, DWORD *psz)
 {
     if (!psz || !tt_mem_writable(psz, sizeof(DWORD))) return E_INVALIDARG;
-    if (!elems_raw || count == 0 || count > 256u) return E_INVALIDARG;
+    if (!elems_raw || count == 0) return E_INVALIDARG;
     struct DPCOMPOUNDADDRESSELEMENT_ { GUID guidDataType; DWORD dwDataSize; void *lpData; };
     size_t elem_bytes = 0;
     if (!tt::checked_mul((size_t)count, sizeof(DPCOMPOUNDADDRESSELEMENT_), &elem_bytes))
         return E_INVALIDARG;
     if (!tt_mem_readable(elems_raw, elem_bytes)) return E_INVALIDARG;
-    std::vector<DPCOMPOUNDADDRESSELEMENT_> elems(count);
+    std::vector<DPCOMPOUNDADDRESSELEMENT_> elems;
+    if (!tt::try_vec_grow(elems, count)) return E_OUTOFMEMORY;
+    elems.resize(count);
     memcpy(elems.data(), elems_raw, elem_bytes);
     uint64_t need = 24ull; /* DPAID_TotalSize chunk (16 + 4 + 4) */
     for (DWORD i = 0; i < count; ++i) {
-        if (elems[i].dwDataSize > 0x100000u) return E_INVALIDARG;
         if (elems[i].dwDataSize > 0 && (!elems[i].lpData || !tt_mem_readable(elems[i].lpData, elems[i].dwDataSize)))
             return E_INVALIDARG;
-        need += 20ull + (uint64_t)elems[i].dwDataSize;
-        if (need > 0x100000ull) return E_INVALIDARG;
+        uint64_t add = 20ull + (uint64_t)elems[i].dwDataSize;
+        if (add > (uint64_t)UINT32_MAX - need || need + add > (uint64_t)SIZE_MAX)
+            return E_OUTOFMEMORY;
+        need += add;
     }
     DWORD have = *psz;
     *psz = (DWORD)need;

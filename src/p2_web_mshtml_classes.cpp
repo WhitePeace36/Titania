@@ -8196,11 +8196,13 @@ public:
                 tt::CallRefs refs;
                 if (auto *sp = pin_sp(refs, sink)) {
                     if (!has_err) {
+                        std::u16string().swap(redir);
                         if (!is_empty)
                             { tt::AppCall ac; sp->ReportData(BSCF_LASTDATANOTIFICATION_m | BSCF_INTERMEDIATEDATANOTIFICATION_m, total, total); }
                         { tt::AppCall ac; sp->ReportResult(S_OK, 0, nullptr); }
                     } else {
                         WCHAR *gredir = redir.empty() ? nullptr : stage_guest_wstr_m(refs, redir);
+                        std::u16string().swap(redir);
                         { tt::AppCall ac; sp->ReportResult(err_hr, err_w32, gredir); }
                     }
                 }

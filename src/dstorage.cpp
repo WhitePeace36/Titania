@@ -37,6 +37,8 @@
 
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 extern bool tt_process_is_shutting_down(void);
+extern bool tt_process_is_terminating(void);
+extern bool tt_process_only_exiter(void);
 
 int tt_ds_result_pause_ms;   /* test hook: TitaniaRegionTest op 65 */
 
@@ -1216,11 +1218,12 @@ public:
         {
             tt::ScopedLock jl(j->mu);
             while (!j->done) {
-                if (abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE)) {
+                if ((abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE)) ||
+                    tt_process_only_exiter() || tt_process_is_terminating()) {
                     hr = hr_from_win32(995u /* ERROR_OPERATION_ABORTED */);
                     break;
                 }
-                pthread_cond_wait(&j->cv, &j->mu);   /* wake_waiters: the queue closes */
+                tt_cond_wait_look(&j->cv, &j->mu);   /* wake_waiters: the queue closes */
             }
             if (j->done) { hr = j->hr; completed = true; }
         }
@@ -1865,8 +1868,9 @@ class DsQueue final : public IDStorageQueue2 {
             std::vector<Cmd> work;
             {
                 tt::ScopedLock l(lock_);
-                while (submitted_.empty() && !closed_) pthread_cond_wait(&cv_, &lock_);
-                if (submitted_.empty() && closed_) break;
+                while (submitted_.empty() && !closed_ && !tt_process_only_exiter() && !tt_process_is_terminating())
+                    tt_cond_wait_look(&cv_, &lock_);
+                if (submitted_.empty() && (closed_ || tt_process_only_exiter() || tt_process_is_terminating())) break;
                 work.reserve(submitted_.size());
                 while (!submitted_.empty()) {
                     work.push_back(std::move(submitted_.front()));

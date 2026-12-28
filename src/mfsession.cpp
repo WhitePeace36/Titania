@@ -5976,7 +5976,6 @@ static WINAPI HRESULT tt_MFRequireProtectedEnvironment(IMFPresentationDescriptor
     if (!tt_probe_com_iface(pd, 38, true)) return E_INVALIDARG;
     DWORD n = 0;
     { tt::AppCall app; pd->GetStreamDescriptorCount(&n); }
-    if (n > 256) n = 256;
     tt::CallRefs refs;
     for (DWORD i = 0; i < n; i++) {
         BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
@@ -7276,7 +7275,13 @@ public:
     HRESULT WINAPI NotifyTopology(IMFTopology_ *topo) override
     {
         if (topo && !tt_probe_com_iface(topo, 3, true)) return E_INVALIDARG;
-        if (topo) { tt::AppCall app; topo->AddRef(); }
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMFQualityManager_ *>(this));
+        if (topo) {
+            { tt::AppCall app; topo->AddRef(); }
+            refs.hold(topo, [](void *p) { tt::com_release_safe(static_cast<IMFTopology_ *>(p)); });
+        }
         IMFTopology_ *old = nullptr;
         bool shut = false;
         {
@@ -7285,36 +7290,41 @@ public:
             else {
                 old = topology_;
                 topology_ = topo;
+                if (topo) refs.give(topo);
             }
         }
-        if (shut) { if (topo) { tt::AppCall app; topo->Release(); } return MF_E_SHUTDOWN; }
-        if (old) { tt::AppCall app; old->Release(); }
+        if (shut) return MF_E_SHUTDOWN;
+        if (old) tt::com_release_safe(old);
         return S_OK;
     }
     HRESULT WINAPI NotifyPresentationClock(IMFPresentationClock_ *clock) override
     {
         if (clock && !tt_probe_com_iface(clock, 16, true)) return E_INVALIDARG;
-        if (clock) { tt::AppCall app; clock->AddRef(); }
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMFQualityManager_ *>(this));
+        if (clock) {
+            { tt::AppCall app; clock->AddRef(); }
+            refs.hold(clock, [](void *p) { tt::com_release_safe(static_cast<IMFPresentationClock_ *>(p)); });
+        }
         HRESULT hr = S_OK;
-        bool release_new = false;
         bool need_sync = false;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) {
                 hr = MF_E_SHUTDOWN;
-                release_new = (clock != nullptr);
             } else if (!clock) {
                 hr = E_POINTER;
             } else if (clock_ == clock) {
-                release_new = true;
+                /* refs releases the extra AddRef */
             } else {
                 if (clock_) deferred_releases_.push_back(clock_);
                 clock_ = clock;
+                refs.give(clock);
                 need_sync = true;
             }
         }
         if (need_sync) sync_clock_sink();
-        if (release_new) { tt::AppCall app; clock->Release(); }
         return hr;
     }
     HRESULT WINAPI NotifyProcessInput(IMFTopologyNode_ *, LONG, IMFSample_ *) override

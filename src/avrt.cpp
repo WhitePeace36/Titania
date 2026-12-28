@@ -18,6 +18,8 @@
 #include "util/reg_internal.h"
 #include "util/guest_copy.h"
 #include "util/guest_raise.h"
+#include "util/io_threads.h"
+#include "util/plain_lock.h"
 #include "util/random.h"
 #include "util/unwind_undo.h"
 #include "com.h"
@@ -32,6 +34,9 @@
 #include <unistd.h>
 #include <vector>
 #include <new>
+
+extern bool tt_process_is_terminating(void);
+extern bool tt_process_only_exiter(void);
 
 namespace {
 
@@ -383,6 +388,7 @@ struct OrderCtx {
     int waiters = 0;       /* threads inside AvRtWaitOnThreadOrderingGroup on it */
     bool in_turn = false, dropped = false;
     bool closed = false;   /* left/deleted: freed when the last waiter is gone */
+    OrderCtx *retired_next = nullptr;
 };
 struct OrderGroup {
     GUID id;
@@ -394,6 +400,7 @@ struct OrderGroup {
     bool listed = true;              /* still findable by its GUID */
     int refs = 1;                    /* contexts and running waits */
     std::vector<OrderCtx *> members;
+    OrderGroup *retired_next = nullptr;
 };
 
 pthread_mutex_t to_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -401,6 +408,38 @@ pthread_cond_t to_cond;
 int to_cond_ready;
 std::map<uintptr_t, OrderCtx *> to_handles;
 std::vector<OrderGroup *> to_groups;
+OrderCtx *to_retired_ctxs = nullptr;
+OrderGroup *to_retired_groups = nullptr;
+
+void to_reap_retired()   /* to_lock held */
+{
+    while (OrderCtx *c = to_retired_ctxs) {
+        to_retired_ctxs = c->retired_next;
+        delete c;
+    }
+    while (OrderGroup *g = to_retired_groups) {
+        to_retired_groups = g->retired_next;
+        for (size_t i = 0; i < to_groups.size(); i++)
+            if (to_groups[i] == g) { to_groups.erase(to_groups.begin() + i); break; }
+        delete g;
+    }
+}
+void to_wait_unwind(void *p)   /* at_end=true: PlainLock-only, zero delete/vector mutation */
+{
+    OrderCtx *c = (OrderCtx *)p;
+    if (!c) return;
+    tt::PlainLock l(to_lock);
+    OrderGroup *g = c->g;
+    if (!--c->waiters && c->closed) {
+        c->retired_next = to_retired_ctxs;
+        to_retired_ctxs = c;
+    }
+    if (!--g->refs) {
+        g->listed = false;
+        g->retired_next = to_retired_groups;
+        to_retired_groups = g;
+    }
+}
 
 void to_init()   /* to_lock held */
 {
@@ -513,6 +552,7 @@ BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * t
     uintptr_t h = 0;
     {
         tt::ScopedLock l(to_lock);
+        to_reap_retired();
         to_init();
         if (g_id == null_guid) {
             do {
@@ -585,6 +625,7 @@ static WINAPI BOOL tt_AvRtJoinThreadOrderingGroup(HANDLE * ctx, GUID *id, BOOL b
     uintptr_t h = 0;
     {
         tt::ScopedLock l(to_lock);
+        to_reap_retired();
         to_init();
         OrderGroup *g = to_group(g_id);
         if (!g || g->dead) { tt_set_last_error(ERR_NOT_FOUND); return FALSE; }
@@ -606,6 +647,7 @@ static WINAPI BOOL tt_AvRtJoinThreadOrderingGroup(HANDLE * ctx, GUID *id, BOOL b
 static WINAPI BOOL tt_AvRtLeaveThreadOrderingGroup(HANDLE ctx)
 {
     tt::ScopedLock l(to_lock);
+    to_reap_retired();
     OrderCtx *c = to_find(ctx);
     if (!c || c->role == 1) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }   /* the parent deletes, never leaves */
     to_close((uintptr_t)ctx, c);
@@ -614,6 +656,7 @@ static WINAPI BOOL tt_AvRtLeaveThreadOrderingGroup(HANDLE ctx)
 static WINAPI BOOL tt_AvRtDeleteThreadOrderingGroup(HANDLE ctx)
 {
     tt::ScopedLock l(to_lock);
+    to_reap_retired();
     OrderCtx *c = to_find(ctx);
     if (!c || c->role != 1) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     c->g->dead = true;
@@ -623,32 +666,28 @@ static WINAPI BOOL tt_AvRtDeleteThreadOrderingGroup(HANDLE ctx)
 }
 static WINAPI BOOL tt_AvRtWaitOnThreadOrderingGroup(HANDLE ctx)
 {
+    tt::UnwindUndo wait_u(nullptr, to_wait_unwind, /*at_end=*/true);
     tt::ScopedLock l(to_lock);
+    to_reap_retired();
     OrderCtx *c = to_find(ctx);
     if (!c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     OrderGroup *g = c->g;
     if (c->in_turn) { c->done = c->turn; c->in_turn = false; }
     c->waiters++;   /* Leave/Delete from another thread meanwhile: c and g stay valid until we are out */
     g->refs++;
+    wait_u.held(c);
     BOOL ok = FALSE;
     DWORD err = 0;
     for (;;) {
         if (c->closed) { err = ERROR_INVALID_HANDLE; break; }
+        if (tt_process_only_exiter() || tt_process_is_terminating()) { err = ERROR_ACCESS_DENIED; break; }
         int64_t when = advance(g);
         if (g->dead || c->dropped) { err = ERROR_ACCESS_DENIED; break; }
         int64_t next = c->joined > c->done + 1 ? c->joined : c->done + 1;
         if (g->k == next && g->phase >= c->role) { c->in_turn = true; c->turn = next; ok = TRUE; break; }
-        if (when == INT64_MAX) pthread_cond_wait(&to_cond, &to_lock);
-        else {
-            int64_t sec = when / 1000000000;
-            long nsec = (long)(when % 1000000000);
-            constexpr int64_t kMaxSec = (int64_t)std::numeric_limits<time_t>::max();
-            if (sec > kMaxSec) { sec = kMaxSec; nsec = 999999999L; }
-            else if (sec < 0) { sec = 0; nsec = 0; }
-            timespec ts = { (time_t)sec, nsec };
-            pthread_cond_clockwait(&to_cond, &to_lock, CLOCK_MONOTONIC, &ts);   /* (bug: a timedwait, on CLOCK_REALTIME: spun) */
-        }
+        tt_cond_wait_look(&to_cond, &to_lock, when == INT64_MAX ? -1 : when);
     }
+    wait_u.end();
     if (!--c->waiters && c->closed) delete c;
     to_unref(g);
     if (!ok) tt_set_last_error(err);

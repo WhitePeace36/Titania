@@ -3216,9 +3216,11 @@ HRESULT MediaEvent::WaitForCompletion(LONG ms, LONG *code)
         uint64_t cue_ns = cue_ms * 1000000ULL + (uint64_t)cue_ts.tv_nsec;
         cue_ts.tv_sec += (time_t)(cue_ns / 1000000000ULL);
         cue_ts.tv_nsec = (long)(cue_ns % 1000000000ULL);
+        int64_t cue_deadline = (int64_t)cue_ts.tv_sec * 1000000000LL + (int64_t)cue_ts.tv_nsec;
         tt::ScopedLock al(g->async_lock_);
-        while (g->run_pending_ && __atomic_load_n(&g->state_, __ATOMIC_ACQUIRE) == State_Running) {
-            if (pthread_cond_clockwait(&g->async_cond_, &g->async_lock_, CLOCK_MONOTONIC, &cue_ts) == ETIMEDOUT)
+        while (g->run_pending_ && __atomic_load_n(&g->state_, __ATOMIC_ACQUIRE) == State_Running &&
+               !tt_process_only_exiter() && !tt_process_is_terminating()) {
+            if (!tt_cond_wait_look(&g->async_cond_, &g->async_lock_, cue_deadline))
                 break;
         }
     }

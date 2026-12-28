@@ -3401,10 +3401,14 @@ public:
     HRESULT WINAPI TryOutputProps(DWORD o, IWMOutputMediaProps_ *props) override
     {
         if (!props || !tt_probe_com_iface(props, 8, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IWMReaderTypeNegotiation_ *>(this));
         DWORD sz = 0;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = props->GetMediaType(nullptr, &sz); }
-        if (hr < 0 || sz < sizeof(WM_MEDIA_TYPE_) || sz > (1u << 20)) return E_INVALIDARG;
+        if (hr < 0 || sz < sizeof(WM_MEDIA_TYPE_)) return E_INVALIDARG;
+        if (!tt::can_alloc_hw(sz)) return E_OUTOFMEMORY;
         GuardedZeroBuf buf(sz);
         if (!buf.p) return E_OUTOFMEMORY;
         DWORD sz2 = sz;
@@ -6072,6 +6076,9 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
         {
             if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
             *pp = nullptr;
+            tt::CallRefs self_pin;
+            AddRef();
+            self_pin.hold(static_cast<IWMWriterAdvanced3_ *>(this));
             tt::IUnknown *s = nullptr;
             tt::UnwindUndo drain_guard((void *)nullptr, sink_retired_drain_undo, /*at_end=*/false);
             tt::UnwindUndo reader_guard((void *)nullptr, sink_reader_host_undo, /*at_end=*/true);
@@ -6102,9 +6109,15 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
         HRESULT WINAPI AddSink(tt::IUnknown *s) override
         {
             if (!s || !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
+            tt::CallRefs refs;
+            AddRef();
+            refs.hold(static_cast<IWMWriterAdvanced3_ *>(this));
             { tt::AppCall app; s->AddRef(); }
+            refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             tt::ScopedLock l(w_->core_.lock);
+            if (!tt::try_vec_grow(w_->sinks_, w_->sinks_.size() + 1)) return E_OUTOFMEMORY;
             w_->sinks_.push_back(s);
+            refs.give(s);
             return S_OK;
         }
         HRESULT WINAPI RemoveSink(tt::IUnknown *s) override

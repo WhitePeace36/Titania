@@ -487,8 +487,14 @@ public:
     }
     HRESULT WINAPI ConvertToContiguousBuffer(IMFMediaBuffer_ **out) override
     {
-        if (out) *out = nullptr;
+        if (out) {
+            if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+        }
         if (surface_sample_) return E_NOTIMPL;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(static_cast<IMFSample_ *>(this));
         for (;;) {
             tt::CallRefs refs;
             auto *snap = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
@@ -564,19 +570,29 @@ public:
             refs.give(nb);
             tt_mfattr::UnkBox *nbox = tt_mfattr::UnkBox::adopt(nb);
             if (!nbox) return E_OUTOFMEMORY;
-            std::vector<tt_mfattr::UnkBox *> drop;
+            auto *drop = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
+            if (!drop || !tt::try_vec_grow(*drop, 1)) { delete drop; nbox->unpin(); return E_OUTOFMEMORY; }
+            refs.hold(drop, [](void *p) {
+                auto *v = static_cast<std::vector<tt_mfattr::UnkBox *> *>(p);
+                while (!v->empty()) {
+                    tt_mfattr::UnkBox *b = v->back();
+                    v->pop_back();
+                    if (b) b->unpin();
+                }
+                delete v;
+            });
             tt_mfattr::UnkBox *ret_box = nullptr;
             bool retry = false;
             {
                 tt::ScopedLock l(lock_);
                 if (buf_gen_ == gen) {
-                    drop.swap(buffers_);
+                    drop->swap(buffers_);
                     buffers_.push_back(nbox);
                     buf_gen_++;
                     ret_box = nbox;
                     if (out) ret_box->pin();
                 } else {
-                    drop.push_back(nbox);
+                    drop->push_back(nbox);
                     if (buffers_.size() == 1) {
                         ret_box = buffers_[0];
                         if (out && ret_box) ret_box->pin();
@@ -588,7 +604,12 @@ public:
                 }
             }
             if (out && ret_box) refs.hold(ret_box, [](void *x) { static_cast<tt_mfattr::UnkBox *>(x)->unpin(); });
-            for (auto *x : drop) if (x) x->unpin();
+            while (!drop->empty()) {
+                tt_mfattr::UnkBox *x = drop->back();
+                drop->pop_back();
+                if (x) x->unpin();
+            }
+            refs.undo(drop);
             if (retry) continue;
             if (hr >= 0 && out && ret_box && ret_box->p) {
                 auto *mb = static_cast<IMFMediaBuffer_ *>(ret_box->p);
@@ -600,9 +621,14 @@ public:
     HRESULT WINAPI AddBuffer(IMFMediaBuffer_ *b) override
     {
         if (!b || !tt_probe_com_iface(b, 3, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMFSample_ *>(this));
         { tt::AppCall app; b->AddRef(); }
+        refs.hold(b, [](void *p) { tt::com_release_safe(static_cast<IMFMediaBuffer_ *>(p)); });
         tt_mfattr::UnkBox *box = tt_mfattr::UnkBox::adopt(b);
         if (!box) return E_OUTOFMEMORY;
+        refs.give(b);
         tt::ScopedLock l(lock_);
         buffers_.push_back(box);
         buf_gen_++;
@@ -948,10 +974,6 @@ class EventQueue final : public tt::Com<EventQueue, IMFMediaEventQueue_> {
                 return r;
             }
         }
-        if (completed_.size() >= 256) {
-            if (overflow_drop) *overflow_drop = completed_.front().second;
-            completed_.pop_front();
-        }
         completed_.push_back({ r, ev });   /* keep result->GetObject() == E_POINTER as on Windows */
         return r;
     }
@@ -1093,11 +1115,14 @@ public:
     }
     HRESULT WINAPI QueueEvent(IMFMediaEvent_ *ev) override
     {
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMFMediaEventQueue_ *>(this));
         /* NULL is queued as it is: GetEvent hands it back with S_OK (Win11 26100) */
         if (ev) {
             if (!tt_probe_com_iface(ev, 3, true)) return E_INVALIDARG;
-            tt::AppCall app;
-            ev->AddRef();
+            { tt::AppCall app; ev->AddRef(); }
+            refs.hold(ev, [](void *p) { tt::com_release_safe(static_cast<IMFMediaEvent_ *>(p)); });
         }
         IMFAsyncResult_ *r = nullptr;
         IMFMediaEvent_ *ov = nullptr;
@@ -1107,12 +1132,14 @@ public:
             if (shutdown_) { shut = true; }
             else {
                 events_.push_back(ev);
+                if (ev) refs.give(ev);
                 pthread_cond_broadcast(&c_);
                 r = complete_locked(&ov);
             }
         }
-        tt::com_release_safe(ov);
-        if (shut) { tt::com_release_safe(ev); return MF_E_SHUTDOWN; }
+        if (ov) refs.hold(ov, [](void *p) { tt::com_release_safe(static_cast<IMFMediaEvent_ *>(p)); });
+        if (ov) refs.undo(ov);
+        if (shut) return MF_E_SHUTDOWN;
         if (r) tt_rtwq_invoke_callback_take(r);
         return S_OK;
     }
@@ -2513,7 +2540,7 @@ public:
                 }
             }
             if (holder) {
-                if (items_.size() >= 4096) full = true;
+                if (!tt::try_vec_grow(items_, items_.size() + 1)) full = true;
                 else { items_.push_back({ k, holder }); holder = nullptr; }
             }
         }

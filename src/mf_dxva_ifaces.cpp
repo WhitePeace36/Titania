@@ -828,7 +828,6 @@ public:
         DWORD n = 0;
         { tt::AppCall app; hr = pd->GetStreamDescriptorCount(&n); }
         if (hr >= 0) {
-            if (n > 256) n = 256;
             for (DWORD i = 0; i < n; i++) {
                 BOOL sel = FALSE;
                 IMFStreamDescriptor_ *sd = nullptr;
@@ -2546,7 +2545,7 @@ public:
         if (!read_wstr_opt(url, e.url) || !read_wstr_opt(type, e.type) || !read_wstr_opt(media, e.media))
             return E_POINTER;
         tt::ScopedLock l(lock_);
-        if (elems_.size() >= 1024) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(elems_, elems_.size() + 1)) return E_OUTOFMEMORY;
         elems_.push_back(std::move(e));
         return S_OK;
     }

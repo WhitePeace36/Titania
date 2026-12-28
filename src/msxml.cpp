@@ -10094,7 +10094,8 @@ struct XslProcessor final : IXSLProcessor {
         BSTR doc_xml = NULL;
         HRESULT hr = S_OK;
         bool done_direct = false;
-        std::vector<XslExtObj> ext_snap;
+        tt::BoxVec<XslExtObj> ext_snap;
+        if (!ext_snap.v) return E_OUTOFMEMORY;
         {
             drain_retired_io_pins();
             auto *epg = new (std::nothrow) ExtPinsGuard{ this, {} };
@@ -10112,23 +10113,23 @@ struct XslProcessor final : IXSLProcessor {
                 retire_ext_guard(g);
             }, true);
             pthread_t self = pthread_self();
-            std::vector<std::pair<std::string, IDispatch *>> raw_exts;
-            bool oom = false;
-            {
+            tt::BoxVec<std::pair<std::string, IDispatch *>> raw_exts;
+            bool oom = !raw_exts.v;
+            if (!oom) {
                 tt::ScopedLock l(io_lock);
                 for (const auto &eo : ext_objs) {
                     if (!eo.disp) continue;
                     auto *rec = new (std::nothrow) IoPinRec{ this, eo.disp, self };
                     if (!rec || !tt::try_vec_grow(io_pinners, io_pinners.size() + 1) ||
                         !tt::try_vec_grow(epg->recs, epg->recs.size() + 1) ||
-                        !tt::try_vec_grow(raw_exts, raw_exts.size() + 1)) {
+                        !tt::try_vec_grow(*raw_exts.v, raw_exts.v->size() + 1)) {
                         delete rec;
                         oom = true;
                         break;
                     }
                     io_pinners.push_back(rec);
                     epg->recs.push_back(rec);
-                    raw_exts.emplace_back(eo.uri, eo.disp);
+                    raw_exts.v->emplace_back(eo.uri, eo.disp);
                 }
             }
             if (oom) {
@@ -10141,11 +10142,12 @@ struct XslProcessor final : IXSLProcessor {
                 delete epg;
                 return E_OUTOFMEMORY;
             }
-            for (size_t i = 0; i < raw_exts.size(); i++) {
-                IDispatch *d = raw_exts[i].second;
-                { tt::AppCall app; d->AddRef(); }
+            for (size_t i = 0; i < raw_exts.v->size(); i++) {
+                IDispatch *d = (*raw_exts.v)[i].second;
+                if (!tt::com_addref_safe(d)) continue;
                 refs.hold(d, release_com_safe);
-                ext_snap.push_back({ std::move(raw_exts[i].first), d });
+                if (!tt::try_vec_grow(*ext_snap.v, ext_snap.v->size() + 1)) { oom = true; break; }
+                ext_snap.v->push_back({ std::move((*raw_exts.v)[i].first), d });
             }
             if (!epg->recs.empty()) {
                 tt::ScopedLock l(io_lock);
@@ -10154,6 +10156,7 @@ struct XslProcessor final : IXSLProcessor {
             }
             ep_undo.end();
             delete epg;
+            if (oom) return E_OUTOFMEMORY;
         }
         std::shared_ptr<CompiledSheet> sheet_snap;
         XsltRun cfg_snap = {};
@@ -10177,12 +10180,12 @@ struct XslProcessor final : IXSLProcessor {
         /* Run XSLT completely unlocked on the cloned input document so guest IDispatch extension
          * callbacks (addObject) never execute under Document::mu or msx_misc_lock. */
         if (out_doc) {
-            hr = xslt_transform(sheet_snap->st, (xmlNodePtr)in_copy.get(), cfg_snap, params_snap, &doc_xml, NULL, &mode_snap, &mode_uri_snap, &ext_snap);
+            hr = xslt_transform(sheet_snap->st, (xmlNodePtr)in_copy.get(), cfg_snap, params_snap, &doc_xml, NULL, &mode_snap, &mode_uri_snap, ext_snap.v);
         } else if (st || out_is_resp) {
-            hr = xslt_transform(sheet_snap->st, (xmlNodePtr)in_copy.get(), cfg_snap, params_snap, NULL, &out_bytes, &mode_snap, &mode_uri_snap, &ext_snap);
+            hr = xslt_transform(sheet_snap->st, (xmlNodePtr)in_copy.get(), cfg_snap, params_snap, NULL, &out_bytes, &mode_snap, &mode_uri_snap, ext_snap.v);
         } else {
             BSTR s = NULL;
-            hr = xslt_transform(sheet_snap->st, (xmlNodePtr)in_copy.get(), cfg_snap, params_snap, &s, NULL, &mode_snap, &mode_uri_snap, &ext_snap);
+            hr = xslt_transform(sheet_snap->st, (xmlNodePtr)in_copy.get(), cfg_snap, params_snap, &s, NULL, &mode_snap, &mode_uri_snap, ext_snap.v);
             if (hr >= 0) {
                 LOCK;
                 tt_SysFreeString(outstr);

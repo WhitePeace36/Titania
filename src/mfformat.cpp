@@ -2487,6 +2487,8 @@ public:
         if (!type && (flags & 1u)) return E_INVALIDARG;
         if (type && !tt_probe_com_iface(type, 33, true)) return E_POINTER;
         tt::CallRefs refs;
+        inner_addref();
+        refs.hold(this, [](void *p) { static_cast<EvrVideoMixer *>(p)->inner_release(); });
         EvrComBox<tt::IUnknown> *dm_box = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -2585,6 +2587,9 @@ public:
         if (flags & ~1u) return E_INVALIDARG;
         if (!type && (flags & 1u)) return E_INVALIDARG;
         if (type && !tt_probe_com_iface(type, 33, true)) return E_POINTER;
+        tt::CallRefs refs;
+        inner_addref();
+        refs.hold(this, [](void *p) { static_cast<EvrVideoMixer *>(p)->inner_release(); });
         bool has_dm = false, has_in0 = false;
         {
             tt::ScopedLock l(lock_);
@@ -2701,22 +2706,27 @@ public:
     HRESULT WINAPI ProcessMessage(DWORD msg, ULONG_PTR param) override
     {
         if (msg == 0 /* FLUSH */ || msg == 0x10000001u /* MFT_MESSAGE_NOTIFY_END_STREAMING */) {
-            std::vector<IMFSample_ *> drop;
+            auto rel_s = [](void *q) { tt::com_release_safe(static_cast<IMFSample_ *>(q)); };
+            tt::CallRefs refs;
             {
                 tt::ScopedLock l(lock_);
-                for (auto &s : inputs_) if (s.sample) { drop.push_back(s.sample); s.sample = nullptr; }
+                for (auto &s : inputs_) if (s.sample) { refs.hold(s.sample, rel_s); s.sample = nullptr; }
             }
-            for (auto *s : drop) if (s && tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); }
             return S_OK;
         }
         if (msg == 2 /* SET_D3D_MANAGER */) {
             tt::IUnknown *next = (tt::IUnknown *)param;
             if (next && !tt_probe_com_iface(next, 3, true)) return E_INVALIDARG;
+            tt::CallRefs refs;
+            inner_addref();
+            refs.hold(this, [](void *p) { static_cast<EvrVideoMixer *>(p)->inner_release(); });
             EvrComBox<tt::IUnknown> *next_box = nullptr;
             if (next) {
                 { tt::AppCall app; next->AddRef(); }
+                refs.hold(next, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
                 next_box = new (std::nothrow) EvrComBox<tt::IUnknown>(next);
-                if (!next_box) { { tt::AppCall app; next->Release(); } return E_OUTOFMEMORY; }
+                if (!next_box) return E_OUTOFMEMORY;
+                refs.give(next);
             }
             EvrComBox<tt::IUnknown> *old = nullptr;
             {
@@ -2733,7 +2743,11 @@ public:
     {
         if (!sample || !tt_probe_com_iface(sample, 45, true)) return E_POINTER;
         if (flags) return E_INVALIDARG;
+        tt::CallRefs refs;
+        inner_addref();
+        refs.hold(this, [](void *p) { static_cast<EvrVideoMixer *>(p)->inner_release(); });
         { tt::AppCall app; sample->AddRef(); }
+        refs.hold(sample, [](void *q) { tt::com_release_safe(static_cast<IMFSample_ *>(q)); });
         HRESULT hr = S_OK;
         {
             tt::ScopedLock l(lock_);
@@ -2741,9 +2755,8 @@ public:
             if (!s) hr = MF_E_INVALIDSTREAMNUMBER;
             else if (!s->type || !out_type_) hr = MF_E_TRANSFORM_TYPE_NOT_SET;
             else if (s->sample) hr = MF_E_NOTACCEPTING;
-            else s->sample = sample;
+            else { s->sample = sample; refs.give(sample); }
         }
-        if (hr < 0) { tt::AppCall app; sample->Release(); }
         return hr;
     }
     static IDirect3DSurface9_evr *get_sample_surface(IMFSample_ *sample)
@@ -2804,6 +2817,10 @@ public:
         if (bufs[0].dwStreamID != 0) return MF_E_INVALIDSTREAMNUMBER;
         IMFSample_ *out_sample = bufs[0].pSample;
         if (!out_sample || !tt_probe_com_iface(out_sample, 45, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        inner_addref();
+        refs.hold(this, [](void *p) { static_cast<EvrVideoMixer *>(p)->inner_release(); });
+        auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
         DWORD out_bufs = 0;
         HRESULT obhr;
         { tt::AppCall app; obhr = out_sample->GetBufferCount(&out_bufs); }
@@ -2819,7 +2836,7 @@ public:
                  * taken here all the same: EvrVideoPresenter draws from one. */
                 IDirect3DSurface9_evr *osurf = get_sample_surface(out_sample);
                 if (!osurf) return E_NOINTERFACE;
-                { tt::AppCall app; osurf->Release(); }
+                hold_c(osurf);
                 return MF_E_TRANSFORM_TYPE_NOT_SET;
             }
             in_fs = inputs_[0].snap_fs;
@@ -2832,23 +2849,26 @@ public:
                 HRESULT qhr;
                 { tt::AppCall app; qhr = out_sample->QueryInterface(StackGuid(IID_IMFDesiredSample_evr), (void **)&des); }
                 if (qhr >= 0 && des) {
+                    hold_c(des);
                     if (tt_probe_com_iface(des, 6, true)) {
                         LONGLONG dt = 0, dd = 0;
                         HRESULT dhr;
                         { tt::AppCall app; dhr = des->GetDesiredSampleTimeAndDuration(&dt, &dd); }
                         if (dhr >= 0) has_desired = true;
                     }
-                    if (tt_probe_com_iface(des, 3, true)) { tt::AppCall app; des->Release(); }
+                    refs.undo(des);
                 }
                 if (!has_desired) return MF_E_TRANSFORM_NEED_MORE_INPUT;
                 IDirect3DSurface9_evr *osurf = get_sample_surface(out_sample);
                 if (osurf) {
+                    hold_c(osurf);
                     D3DSURFACE_DESC_evr desc = {};
                     D3DLOCKED_RECT_evr lr = {};
                     HRESULT ghr, lhr = E_FAIL;
                     { tt::AppCall app; ghr = osurf->GetDesc(&desc); }
                     if (ghr >= 0) { tt::AppCall app; lhr = osurf->LockRect(&lr, nullptr, 0); }
                     if (lhr >= 0) {
+                        refs.hold(osurf, [](void *q) { tt::AppCall a; static_cast<IDirect3DSurface9_evr *>(q)->UnlockRect(); });
                         if (lr.pBits && lr.Pitch > 0 && desc.Width > 0 && desc.Height > 0) {
                             UINT bpp = (desc.Format == 21u || desc.Format == 22u) ? 4u : 1u;
                             size_t row_bytes = 0;
@@ -2862,9 +2882,9 @@ public:
                                     memset((BYTE *)lr.pBits + (size_t)y * (UINT)lr.Pitch, 0, row_bytes);
                             }
                         }
-                        { tt::AppCall app; osurf->UnlockRect(); }
+                        refs.undo(osurf);
                     }
-                    { tt::AppCall app; osurf->Release(); }
+                    refs.undo(osurf);
                 }
                 bufs[0].dwStatus = 0;
                 bufs[0].pEvents = nullptr;
@@ -2873,8 +2893,6 @@ public:
             in_sample = inputs_[0].sample;
             inputs_[0].sample = nullptr;
         }
-        tt::CallRefs refs;
-        auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
         hold_c(in_sample);
         LONGLONG ts = 0, dur = 0;
         {
@@ -3732,6 +3750,8 @@ public:
         }
         if (msg == 1 /* MFVP_MESSAGE_INVALIDATEMEDIATYPE */) {
             tt::CallRefs refs;
+            inner_addref();
+            refs.hold(this, [](void *p) { static_cast<EvrVideoPresenter *>(p)->inner_release(); });
             EvrComBox<IMFTransform_> *mb = nullptr;
             { tt::ScopedLock l(lock_); mb = mixer_; if (mb) mb->pin(); }
             if (!mb) return MF_E_INVALIDREQUEST;
@@ -3740,6 +3760,8 @@ public:
         }
         if (msg == 2 /* MFVP_MESSAGE_PROCESSINPUTNOTIFY */) {
             tt::CallRefs refs;
+            inner_addref();
+            refs.hold(this, [](void *p) { static_cast<EvrVideoPresenter *>(p)->inner_release(); });
             auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
             EvrComBox<IMFTransform_> *mb = nullptr;
             UINT w = 0, h = 0;

@@ -2680,17 +2680,20 @@ public:
             std::vector<uint8_t> ax_buf, dir_buf, spec_buf;
             if (ax_bytes) {
                 if (!eff.rgdwAxes || !tt_probe_read_range(eff.rgdwAxes, ax_bytes, &pst)) return E_POINTER_;
+                if (!tt::try_vec_grow(ax_buf, ax_bytes)) return DIERR_OUTOFMEMORY;
                 ax_buf.resize(ax_bytes);
                 if (!tt_peek_copy(ax_buf.data(), eff.rgdwAxes, ax_bytes)) return E_POINTER_;
             }
             if (dir_bytes) {
                 if (!eff.rglDirection || !tt_probe_read_range(eff.rglDirection, dir_bytes, &pst)) return E_POINTER_;
+                if (!tt::try_vec_grow(dir_buf, dir_bytes)) return DIERR_OUTOFMEMORY;
                 dir_buf.resize(dir_bytes);
                 if (!tt_peek_copy(dir_buf.data(), eff.rglDirection, dir_bytes)) return E_POINTER_;
             }
             if (eff.cbTypeSpecificParams) {
                 if (!eff.lpvTypeSpecificParams || !tt_probe_read_range(eff.lpvTypeSpecificParams, eff.cbTypeSpecificParams, &pst))
                     return E_POINTER_;
+                if (!tt::try_vec_grow(spec_buf, eff.cbTypeSpecificParams)) return DIERR_OUTOFMEMORY;
                 spec_buf.resize(eff.cbTypeSpecificParams);
                 if (!tt_peek_copy(spec_buf.data(), eff.lpvTypeSpecificParams, eff.cbTypeSpecificParams))
                     return E_POINTER_;

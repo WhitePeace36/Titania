@@ -4633,12 +4633,17 @@ class StagingSurfaceWrapperObj final : public tt::Com<StagingSurfaceWrapperObj, 
             if (!pg || !tt_mem_readable(pg, sizeof *pg)) return E_INVALIDARG;
             GUID g;
             memcpy(&g, pg, sizeof g);
+            tt::CallRefs refs;
+            o->AddRef();
+            refs.hold(static_cast<IMFMediaBuffer_ *>(o));
             GuestObjRef<tt::IUnknown> *nr = nullptr;
             if (u) {
                 if (!tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;
                 { tt::AppCall app; u->AddRef(); }
+                refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                 nr = new (std::nothrow) GuestObjRef<tt::IUnknown>(u);
-                if (!nr) { tt::com_release_safe(u); return E_OUTOFMEMORY; }
+                if (!nr) return E_OUTOFMEMORY;
+                refs.give(u);
             }
             GuestObjRef<tt::IUnknown> *old = nullptr;
             {

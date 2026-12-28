@@ -46,6 +46,7 @@
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/com_slots.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "util/str_conv.h"
@@ -6156,7 +6157,9 @@ private:
     {
         if (!parent_box || !parent_item) return 0;
         tt::CallRefs refs;
-        std::vector<std::pair<std::u16string, ComBox *>> kids;
+        tt::BoxVec<std::pair<std::u16string, ComBox *>> kids_box;
+        if (!kids_box.v) return 0;
+        auto &kids = *kids_box.v;
         IEnumShellItems_nstc_ *es = nullptr;
         HRESULT bhr = E_FAIL;
         if (guest_com_ok(parent_item, 4)) {
@@ -6170,7 +6173,7 @@ private:
             if (guest_com_ok(es, 4)) {
                 IShellItem_ *child = nullptr;
                 ULONG got = 0;
-                while (kids.size() < 256) {
+                for (;;) {
                     HRESULT nhr;
                     { tt::AppCall app; nhr = es->Next(1, &child, &got); }
                     if (nhr != S_OK || got != 1 || !child) break;
@@ -6178,6 +6181,10 @@ private:
                     std::u16string nm = item_display_name(child, 0 /* SIGDN_NORMALDISPLAY */);
                     ComBox *cb = new (std::nothrow) ComBox(child);
                     if (cb) {
+                        if (!tt::try_vec_grow(kids, kids.size() + 1)) {
+                            delete cb;
+                            break;
+                        }
                         child_g.release();
                         refs.hold(cb, combox_unpin_cb);
                         kids.push_back({ std::move(nm), cb });
@@ -6217,13 +6224,17 @@ private:
                             if (scipn((const WCHAR *)full.c_str(), nullptr, &IID_IShellItem_p2, (void **)&child) == S_OK && child) {
                                 ComBox *cb = new (std::nothrow) ComBox(child);
                                 if (cb) {
+                                    if (!tt::try_vec_grow(kids, kids.size() + 1)) {
+                                        cb->unpin();
+                                        break;
+                                    }
                                     refs.hold(cb, combox_unpin_cb);
                                     kids.push_back({ n, cb });
                                 } else {
                                     child->Release();
                                 }
                             }
-                        } while (kids.size() < 256 && fnf(h, &fd));
+                        } while (fnf(h, &fd));
                         fc(h);
                     }
                 }
@@ -6233,7 +6244,9 @@ private:
 
         /* Re-resolve parent_box under mu_ to avoid TOCTOU stale parent_idx or self-cycle. */
         HANDLE parent_hti = nullptr;
-        std::vector<std::pair<std::u16string, ComBox *>> tv_pending;
+        tt::BoxVec<std::pair<std::u16string, ComBox *>> tv_pending_box;
+        if (!tv_pending_box.v) return 0;
+        auto &tv_pending = *tv_pending_box.v;
         pthread_mutex_lock(&mu_);
         int cur_idx = -1;
         for (size_t i = 0; i < nodes_.size(); i++) {
@@ -6241,12 +6254,15 @@ private:
         }
         if (cur_idx >= 0) {
             for (auto &k : kids) {
+                if (!tt::try_vec_grow(nodes_, nodes_.size() + 1) ||
+                    !tt::try_vec_grow(tv_pending, tv_pending.size() + 1))
+                    break;
                 TreeNode cn;
                 cn.box = k.second;
                 cn.parent = cur_idx;
                 nodes_.push_back(cn);
                 k.second->pin(); /* 1 ref owned by nodes_, 1 ref still held in `refs` for tv_pending */
-                tv_pending.push_back(k);
+                tv_pending.push_back(std::move(k));
             }
         }
         HWND tv = hwnd_tv_;
@@ -8421,10 +8437,9 @@ public:
         HRESULT hr;
         { tt::AppCall app; hr = poaSource->GetCount(&cnt); }
         if (hr < 0) return hr;
-        if (cnt > 1000000u) return E_OUTOFMEMORY;
         tt::CallRefs refs;
-        std::vector<ComBox *> fetched;
-        fetched.reserve(cnt);
+        tt::BoxVec<ComBox *> fetched;
+        if (!fetched.v) return E_OUTOFMEMORY;
         for (UINT i = 0; i < cnt; i++) {
             tt::IUnknown *u = nullptr;
             GUID g_unk = IID_IUnknown;
@@ -8435,13 +8450,16 @@ public:
                 ComBox *b = new (std::nothrow) ComBox(u);
                 if (!b) { guest_release(u); return E_OUTOFMEMORY; }
                 refs.hold(b, combox_unpin_cb);
-                fetched.push_back(b);
+                if (!tt::try_vec_grow(*fetched.v, fetched.v->size() + 1)) return E_OUTOFMEMORY;
+                fetched.v->push_back(b);
             }
         }
-        pthread_mutex_lock(&mu_);
-        items_.insert(items_.end(), fetched.begin(), fetched.end());
-        pthread_mutex_unlock(&mu_);
-        for (auto *b : fetched) refs.give(b);
+        {
+            tt::ScopedLock l(mu_);
+            if (!tt::try_vec_grow(items_, items_.size() + fetched.v->size())) return E_OUTOFMEMORY;
+            items_.insert(items_.end(), fetched.v->begin(), fetched.v->end());
+        }
+        for (auto *b : *fetched.v) refs.give(b);
         return S_OK;
     }
     HRESULT WINAPI RemoveObjectAt(UINT uiIndex) override

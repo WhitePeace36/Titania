@@ -11455,7 +11455,9 @@ class InspectableVectorIteratorImpl final : public IIterator_<tt::IInspectable *
     size_t idx_ = 0;
     ~InspectableVectorIteratorImpl()
     {
-        for (auto *p : items_) if (p) { tt::AppCall app; p->Release(); }
+        tt::CallRefs refs;
+        for (auto *p : items_) if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
+        items_.clear();
         pthread_mutex_destroy(&mu_);
     }
     InspectableVectorIteratorImpl(const GUID &iid, std::vector<tt::IInspectable *> items)
@@ -11464,16 +11466,16 @@ public:
     static InspectableVectorIteratorImpl *make(const GUID &iid, const std::vector<tt::IInspectable *> &src)
     {
         tt::CallRefs refs;
-        std::vector<tt::IInspectable *> retained;
-        retained.reserve(src.size());
+        tt::BoxVec<tt::IInspectable *> retained;
+        if (!retained.v || !tt::try_vec_grow(*retained.v, src.size())) return nullptr;
         for (auto *p : src) {
             if (p) {
-                { tt::AppCall app; p->AddRef(); }
+                if (!tt::com_addref_safe(p)) return nullptr;
                 refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IInspectable *>(q)); });
             }
-            retained.push_back(p);
+            retained.v->push_back(p);
         }
-        auto *obj = new (std::nothrow) InspectableVectorIteratorImpl(iid, std::move(retained));
+        auto *obj = new (std::nothrow) InspectableVectorIteratorImpl(iid, std::move(*retained.v));
         if (!obj) return nullptr;
         for (auto *p : obj->items_) if (p) refs.give(p);
         return obj;

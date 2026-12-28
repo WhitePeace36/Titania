@@ -255,16 +255,20 @@ public:
     HRESULT WINAPI GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }
     HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override
     {
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMFAsyncCallback_ *>(this));
         if (r) {
             if (!tt_probe_com_iface(r, 3, true)) return E_INVALIDARG;
-            tt::AppCall app;
-            r->AddRef();
+            { tt::AppCall app; r->AddRef(); }
+            refs.hold(r, [](void *p) { tt::com_release_safe(static_cast<IMFAsyncResult_ *>(p)); });
         }
         IMFAsyncResult_ *old = nullptr;
         {
             tt::ScopedLock l(lock_);
             old = result_;
             result_ = r;
+            if (r) refs.give(r);
             pthread_cond_broadcast(&cond_);
         }
         tt::com_release_safe(old);
@@ -514,6 +518,8 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
         bufs[0].pEvents = nullptr;
         if (out_sample) {
             tt::CallRefs refs;
+            AddRef();
+            refs.hold(static_cast<IMFTransform_ *>(this));
             refs.hold(src, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
             auto restore_src = [&]() {
                 refs.give(src);
@@ -1120,11 +1126,11 @@ public:
             switch (op.kind) {
             case OP_SAMPLE: {
                 tt::UnwindUndo smp_undo((void *)op.sample, [](void *sp) {
-                    if (sp && !tt_unwind_ending) { tt::AppCall app; ((IMFSample_ *)sp)->Release(); }
+                    if (sp && !tt_unwind_ending) tt::com_release_safe(static_cast<IMFSample_ *>(sp));
                 });
                 if (err >= 0 && s) { tt::AppCall app; hr = process_sample(s, op.sample); }
                 smp_undo.end();
-                { tt::AppCall app; op.sample->Release(); }
+                tt::com_release_safe(op.sample);
                 break;
             }
             case OP_TICK:
@@ -1468,10 +1474,18 @@ public:
      * frames, the resampler and the FIFO are dropped); the timestamps written stay the floor */
     void flush_stream(Stream *s)
     {
-        std::deque<IMFSample_ *> out;
-        { tt::ScopedLock l(lock_); out.swap(s->out); }
-        for (auto *x : out) x->Release();
-        if (s->sink) { tt::AppCall app; s->sink->Flush(); }
+        {
+            auto rel_s = [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); };
+            tt::CallRefs refs;
+            {
+                tt::ScopedLock l(lock_);
+                while (!s->out.empty()) {
+                    if (s->out.back()) refs.hold(s->out.back(), rel_s);
+                    s->out.pop_back();
+                }
+            }
+        }
+        if (s->sink && tt_probe_com_iface(s->sink, 13, true)) { tt::AppCall app; s->sink->Flush(); }
         tt::ScopedLock l(lock_);   /* against PlaceEncodingParameters */
         if (s->mode != Stream::ENCODE || !s->input) return;
         int64_t vpts = s->last_vpts, end = s->next_apts != AV_NOPTS_VALUE ? s->next_apts : s->apts_floor;

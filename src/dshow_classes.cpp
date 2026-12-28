@@ -1426,11 +1426,13 @@ static void seed_builtin_filters_locked()
 /* ================================================================== DirectShow binary FilterData encoder & parser */
 
 static inline DWORD read_le32(const BYTE *p) { return tt_rd32_le(p); }
-static inline void push_le32(std::vector<BYTE> &buf, DWORD v)
+static inline bool push_le32(std::vector<BYTE> &buf, DWORD v)
 {
+    if (!tt::try_vec_grow(buf, buf.size() + 4)) return false;
     BYTE b[4];
     memcpy(b, &v, 4);
     buf.insert(buf.end(), b, b + 4);
+    return true;
 }
 static inline void patch_le32(std::vector<BYTE> &buf, size_t off, DWORD v)
 {
@@ -1443,17 +1445,15 @@ static HRESULT build_filter_data_blob(const REGFILTER2_ *prf2, std::vector<BYTE>
     out->clear();
     if (prf2->dwVersion != 1 && prf2->dwVersion != 2) return E_INVALIDARG;
     ULONG cPins = (prf2->dwVersion == 1) ? prf2->cPins : prf2->cPins2;
-    if (cPins > 128) return E_INVALIDARG;
 
     struct PatchRef { size_t off; GUID g; };
     struct MedPatch { size_t off; REGPINMEDIUM_ m; };
     std::vector<PatchRef> guid_refs;
     std::vector<MedPatch> med_refs;
 
-    push_le32(*out, 2); /* always binary format version 2 */
-    push_le32(*out, prf2->dwMerit);
-    push_le32(*out, cPins);
-    push_le32(*out, 0);
+    if (!push_le32(*out, 2) || !push_le32(*out, prf2->dwMerit) ||
+        !push_le32(*out, cPins) || !push_le32(*out, 0))
+        return E_OUTOFMEMORY;
 
     if (prf2->dwVersion == 1 && cPins > 0) {
         size_t pb = 0;
@@ -1461,32 +1461,28 @@ static HRESULT build_filter_data_blob(const REGFILTER2_ *prf2, std::vector<BYTE>
             return E_POINTER;
         for (ULONG i = 0; i < cPins; ++i) {
             const REGFILTERPINS_ &p = prf2->rgPins[i];
-            if (p.nMediaTypes > 256) return E_INVALIDARG;
             DWORD flags = (p.bZero ? 1u : 0u) | (p.bRendered ? 2u : 0u) | (p.bMany ? 4u : 0u) | (p.bOutput ? 8u : 0u);
             DWORD psig = (DWORD)((BYTE)('0' + (i % 10))) | ((DWORD)'p' << 8) | ((DWORD)'i' << 16) | ((DWORD)'3' << 24);
-            push_le32(*out, psig);
-            push_le32(*out, flags);
-            push_le32(*out, 0);
-            push_le32(*out, p.nMediaTypes);
-            push_le32(*out, 0);
-            push_le32(*out, 0);
+            if (!push_le32(*out, psig) || !push_le32(*out, flags) || !push_le32(*out, 0) ||
+                !push_le32(*out, p.nMediaTypes) || !push_le32(*out, 0) || !push_le32(*out, 0))
+                return E_OUTOFMEMORY;
             if (p.nMediaTypes > 0) {
                 size_t tb = 0;
                 if (!p.lpMediaType || !tt::checked_mul((size_t)p.nMediaTypes, sizeof(REGPINTYPES_), &tb) || !tt_mem_readable(p.lpMediaType, tb))
                     return E_POINTER;
                 for (UINT j = 0; j < p.nMediaTypes; ++j) {
                     DWORD tsig = (DWORD)((BYTE)('0' + (j % 10))) | ((DWORD)'t' << 8) | ((DWORD)'y' << 16) | ((DWORD)'3' << 24);
-                    push_le32(*out, tsig);
-                    push_le32(*out, 0);
+                    if (!push_le32(*out, tsig) || !push_le32(*out, 0)) return E_OUTOFMEMORY;
                     GUID maj = GUID_NULL_, min = GUID_NULL_;
                     if (p.lpMediaType[j].clsMajorType && tt_mem_readable(p.lpMediaType[j].clsMajorType, sizeof(GUID)))
                         memcpy(&maj, p.lpMediaType[j].clsMajorType, sizeof(GUID));
                     if (p.lpMediaType[j].clsMinorType && tt_mem_readable(p.lpMediaType[j].clsMinorType, sizeof(GUID)))
                         memcpy(&min, p.lpMediaType[j].clsMinorType, sizeof(GUID));
+                    if (!tt::try_vec_grow(guid_refs, guid_refs.size() + 2)) return E_OUTOFMEMORY;
                     guid_refs.push_back({ out->size(), maj });
-                    push_le32(*out, 0);
+                    if (!push_le32(*out, 0)) return E_OUTOFMEMORY;
                     guid_refs.push_back({ out->size(), min });
-                    push_le32(*out, 0);
+                    if (!push_le32(*out, 0)) return E_OUTOFMEMORY;
                 }
             }
         }
@@ -1496,36 +1492,34 @@ static HRESULT build_filter_data_blob(const REGFILTER2_ *prf2, std::vector<BYTE>
             return E_POINTER;
         for (ULONG i = 0; i < cPins; ++i) {
             const REGFILTERPINS2_ &p = prf2->rgPins2[i];
-            if (p.nMediaTypes > 256 || p.nMediums > 64) return E_INVALIDARG;
             DWORD psig = (DWORD)((BYTE)('0' + (i % 10))) | ((DWORD)'p' << 8) | ((DWORD)'i' << 16) | ((DWORD)'3' << 24);
-            push_le32(*out, psig);
-            push_le32(*out, p.dwFlags);
-            push_le32(*out, p.cInstances);
-            push_le32(*out, p.nMediaTypes);
-            push_le32(*out, p.nMediums);
+            if (!push_le32(*out, psig) || !push_le32(*out, p.dwFlags) || !push_le32(*out, p.cInstances) ||
+                !push_le32(*out, p.nMediaTypes) || !push_le32(*out, p.nMediums))
+                return E_OUTOFMEMORY;
             if (p.clsPinCategory && tt_mem_readable(p.clsPinCategory, sizeof(GUID))) {
                 GUID cat{};
                 memcpy(&cat, p.clsPinCategory, sizeof(GUID));
+                if (!tt::try_vec_grow(guid_refs, guid_refs.size() + 1)) return E_OUTOFMEMORY;
                 guid_refs.push_back({ out->size(), cat });
             }
-            push_le32(*out, 0);
+            if (!push_le32(*out, 0)) return E_OUTOFMEMORY;
             if (p.nMediaTypes > 0) {
                 size_t tb = 0;
                 if (!p.lpMediaType || !tt::checked_mul((size_t)p.nMediaTypes, sizeof(REGPINTYPES_), &tb) || !tt_mem_readable(p.lpMediaType, tb))
                     return E_POINTER;
                 for (UINT j = 0; j < p.nMediaTypes; ++j) {
                     DWORD tsig = (DWORD)((BYTE)('0' + (j % 10))) | ((DWORD)'t' << 8) | ((DWORD)'y' << 16) | ((DWORD)'3' << 24);
-                    push_le32(*out, tsig);
-                    push_le32(*out, 0);
+                    if (!push_le32(*out, tsig) || !push_le32(*out, 0)) return E_OUTOFMEMORY;
                     GUID maj = GUID_NULL_, min = GUID_NULL_;
                     if (p.lpMediaType[j].clsMajorType && tt_mem_readable(p.lpMediaType[j].clsMajorType, sizeof(GUID)))
                         memcpy(&maj, p.lpMediaType[j].clsMajorType, sizeof(GUID));
                     if (p.lpMediaType[j].clsMinorType && tt_mem_readable(p.lpMediaType[j].clsMinorType, sizeof(GUID)))
                         memcpy(&min, p.lpMediaType[j].clsMinorType, sizeof(GUID));
+                    if (!tt::try_vec_grow(guid_refs, guid_refs.size() + 2)) return E_OUTOFMEMORY;
                     guid_refs.push_back({ out->size(), maj });
-                    push_le32(*out, 0);
+                    if (!push_le32(*out, 0)) return E_OUTOFMEMORY;
                     guid_refs.push_back({ out->size(), min });
-                    push_le32(*out, 0);
+                    if (!push_le32(*out, 0)) return E_OUTOFMEMORY;
                 }
             }
             if (p.nMediums > 0) {
@@ -1533,8 +1527,9 @@ static HRESULT build_filter_data_blob(const REGFILTER2_ *prf2, std::vector<BYTE>
                 if (!p.lpMedium || !tt::checked_mul((size_t)p.nMediums, sizeof(REGPINMEDIUM_), &mb) || !tt_mem_readable(p.lpMedium, mb))
                     return E_POINTER;
                 for (UINT m = 0; m < p.nMediums; ++m) {
+                    if (!tt::try_vec_grow(med_refs, med_refs.size() + 1)) return E_OUTOFMEMORY;
                     med_refs.push_back({ out->size(), p.lpMedium[m] });
-                    push_le32(*out, 0);
+                    if (!push_le32(*out, 0)) return E_OUTOFMEMORY;
                 }
             }
         }
@@ -1548,6 +1543,10 @@ static HRESULT build_filter_data_blob(const REGFILTER2_ *prf2, std::vector<BYTE>
             if (e.first == r.g) { off = e.second; break; }
         }
         if (!off) {
+            if (out->size() > UINT32_MAX - sizeof(GUID) ||
+                !tt::try_vec_grow(*out, out->size() + sizeof(GUID)) ||
+                !tt::try_vec_grow(gpool, gpool.size() + 1))
+                return E_OUTOFMEMORY;
             off = (DWORD)out->size();
             const BYTE *gp = (const BYTE *)&r.g;
             out->insert(out->end(), gp, gp + sizeof(GUID));
@@ -1563,6 +1562,10 @@ static HRESULT build_filter_data_blob(const REGFILTER2_ *prf2, std::vector<BYTE>
             if (memcmp(&e.first, &r.m, sizeof(REGPINMEDIUM_)) == 0) { off = e.second; break; }
         }
         if (!off) {
+            if (out->size() > UINT32_MAX - sizeof(REGPINMEDIUM_) ||
+                !tt::try_vec_grow(*out, out->size() + sizeof(REGPINMEDIUM_)) ||
+                !tt::try_vec_grow(mpool, mpool.size() + 1))
+                return E_OUTOFMEMORY;
             off = (DWORD)out->size();
             const BYTE *mp = (const BYTE *)&r.m;
             out->insert(out->end(), mp, mp + sizeof(REGPINMEDIUM_));
@@ -1582,7 +1585,7 @@ static HRESULT parse_filter_data_blob(const BYTE *data, ULONG cb, BYTE **out_slo
     DWORD ver = read_le32(data + 0);
     DWORD merit = read_le32(data + 4);
     DWORD cPins = read_le32(data + 8);
-    if (ver != 2 || cPins > 128) return E_INVALIDARG;
+    if (ver != 2) return E_INVALIDARG;
 
     /* Pass 1: validate structure & offsets with checked arithmetic */
     size_t pos = 16;
@@ -1593,7 +1596,6 @@ static HRESULT parse_filter_data_blob(const BYTE *data, ULONG cb, BYTE **out_slo
         DWORD nTypes = read_le32(data + pos + 12);
         DWORD nMeds = read_le32(data + pos + 16);
         DWORD catOff = read_le32(data + pos + 20);
-        if (nTypes > 256 || nMeds > 64) return E_INVALIDARG;
         if (catOff != 0) {
             size_t catEnd = 0;
             if (!tt::checked_add((size_t)catOff, sizeof(GUID), &catEnd) || catEnd > cb) return E_INVALIDARG;
@@ -8320,39 +8322,49 @@ public:
             };
             if (rf2.dwVersion == 1 && rf2.cPins > 0) {
                 size_t pb = 0;
-                if (rf2.cPins > 64) return E_INVALIDARG;
-                if (!rf2.rgPins || !tt::checked_mul((size_t)rf2.cPins, sizeof(REGFILTERPINS_), &pb))
+                if (!rf2.rgPins || !tt::checked_mul((size_t)rf2.cPins, sizeof(REGFILTERPINS_), &pb) ||
+                    !tt_mem_readable(rf2.rgPins, pb))
                     return E_POINTER;
                 REGFILTERPINS_ pins_snap[64];
-                if (!tt_peek_copy(pins_snap, rf2.rgPins, pb)) return E_POINTER;
-                for (ULONG i = 0; i < rf2.cPins; ++i) {
-                    const auto &p = pins_snap[i];
-                    if (p.bOutput) {
-                        e.has_output = true;
-                        copy_pin_mt(p.lpMediaType, p.nMediaTypes, e.out_major, e.out_sub);
-                    } else {
-                        e.has_input = true;
-                        if (p.bRendered) e.is_renderer = true;
-                        copy_pin_mt(p.lpMediaType, p.nMediaTypes, e.in_major, e.in_sub);
+                for (size_t base = 0; base < (size_t)rf2.cPins; ) {
+                    ULONG chunk = ((size_t)rf2.cPins - base > 64) ? 64 : (ULONG)((size_t)rf2.cPins - base);
+                    if (!tt_peek_copy(pins_snap, rf2.rgPins + base, (size_t)chunk * sizeof(REGFILTERPINS_)))
+                        return E_POINTER;
+                    for (ULONG i = 0; i < chunk; ++i) {
+                        const auto &p = pins_snap[i];
+                        if (p.bOutput) {
+                            e.has_output = true;
+                            copy_pin_mt(p.lpMediaType, p.nMediaTypes, e.out_major, e.out_sub);
+                        } else {
+                            e.has_input = true;
+                            if (p.bRendered) e.is_renderer = true;
+                            copy_pin_mt(p.lpMediaType, p.nMediaTypes, e.in_major, e.in_sub);
+                        }
                     }
+                    base += chunk;
                 }
             } else if (rf2.dwVersion == 2 && rf2.cPins2 > 0) {
                 size_t pb = 0;
-                if (rf2.cPins2 > 64) return E_INVALIDARG;
-                if (!rf2.rgPins2 || !tt::checked_mul((size_t)rf2.cPins2, sizeof(REGFILTERPINS2_), &pb))
+                if (!rf2.rgPins2 || !tt::checked_mul((size_t)rf2.cPins2, sizeof(REGFILTERPINS2_), &pb) ||
+                    !tt_mem_readable(rf2.rgPins2, pb))
                     return E_POINTER;
                 REGFILTERPINS2_ pins_snap[64];
-                if (!tt_peek_copy(pins_snap, rf2.rgPins2, pb)) return E_POINTER;
-                for (ULONG i = 0; i < rf2.cPins2; ++i) {
-                    const auto &p = pins_snap[i];
-                    if (p.dwFlags & 0x8 /* REG_PINFLAG_B_OUTPUT */) {
-                        e.has_output = true;
-                        copy_pin_mt(p.lpMediaType, p.nMediaTypes, e.out_major, e.out_sub);
-                    } else {
-                        e.has_input = true;
-                        if (p.dwFlags & 0x2 /* REG_PINFLAG_B_RENDERER */) e.is_renderer = true;
-                        copy_pin_mt(p.lpMediaType, p.nMediaTypes, e.in_major, e.in_sub);
+                for (size_t base = 0; base < (size_t)rf2.cPins2; ) {
+                    ULONG chunk = ((size_t)rf2.cPins2 - base > 64) ? 64 : (ULONG)((size_t)rf2.cPins2 - base);
+                    if (!tt_peek_copy(pins_snap, rf2.rgPins2 + base, (size_t)chunk * sizeof(REGFILTERPINS2_)))
+                        return E_POINTER;
+                    for (ULONG i = 0; i < chunk; ++i) {
+                        const auto &p = pins_snap[i];
+                        if (p.dwFlags & 0x8 /* REG_PINFLAG_B_OUTPUT */) {
+                            e.has_output = true;
+                            copy_pin_mt(p.lpMediaType, p.nMediaTypes, e.out_major, e.out_sub);
+                        } else {
+                            e.has_input = true;
+                            if (p.dwFlags & 0x2 /* REG_PINFLAG_B_RENDERER */) e.is_renderer = true;
+                            copy_pin_mt(p.lpMediaType, p.nMediaTypes, e.in_major, e.in_sub);
+                        }
                     }
+                    base += chunk;
                 }
             }
         }
@@ -17766,21 +17778,26 @@ public:
     HRESULT WINAPI put_Filename(BSTR newVal) override
     {
         if (!newVal) return E_POINTER;
-        std::u16string path;
-        if (!safe_read_wstr(newVal, 4096, &path)) return E_POINTER;
         tt::CallRefs refs;
+        inner_addref();
+        refs.hold(this, [](void *p) { static_cast<MediaDetImpl *>(p)->inner_release(); });
+        auto *path = new (std::nothrow) std::u16string();
+        if (!path) return E_OUTOFMEMORY;
+        refs.hold(path, [](void *p) { delete static_cast<std::u16string *>(p); });
+        if (!safe_read_wstr(newVal, 0, path)) return E_POINTER;
         auto rel_com = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
         IGraphBuilder_ *raw_g = nullptr;
         HRESULT hr = co_create_helper(CLSID_FilterGraph, IID_IGraphBuilder, (void **)&raw_g);
         if (hr < 0 || !raw_g) return hr < 0 ? hr : E_FAIL;
         refs.hold(raw_g, rel_com);
         IBaseFilter_ *raw_src = nullptr;
-        hr = raw_g->AddSourceFilter((const WCHAR *)path.c_str(), DSW("Source"), &raw_src);
+        hr = raw_g->AddSourceFilter((const WCHAR *)path->c_str(), DSW("Source"), &raw_src);
         if (hr < 0) return hr;
         if (raw_src) refs.hold(raw_src, rel_com);
 
-        std::vector<std::shared_ptr<AM_MEDIA_TYPE>> found;
-        std::vector<double> fps_list;
+        tt::BoxVec<std::shared_ptr<AM_MEDIA_TYPE>> found;
+        tt::BoxVec<double> fps_list;
+        if (!found.v || !fps_list.v) return E_OUTOFMEMORY;
         double dur = 0.0;
         IMediaSeeking_ *ms = nullptr;
         if (raw_g->QueryInterface(IID_IMediaSeeking, (void **)&ms) >= 0 && ms) {
@@ -17789,7 +17806,7 @@ public:
             if (ms->GetDuration(&d) >= 0 && d > 0) dur = (double)d / 1e7;
             refs.undo(ms);
         }
-        scan_filter_streams(raw_src, found, fps_list, dur);
+        scan_filter_streams(raw_src, *found.v, *fps_list.v, dur);
 
         std::shared_ptr<IGraphBuilder_> g = make_com_shared(raw_g, false);
         refs.give(raw_g);
@@ -17799,15 +17816,16 @@ public:
         std::shared_ptr<IGraphBuilder_> old_g;
         std::shared_ptr<IBaseFilter_> old_f;
         std::vector<std::shared_ptr<AM_MEDIA_TYPE>> old_s;
-        pthread_mutex_lock(&lock_);
-        old_g.swap(graph_); graph_.swap(g);
-        old_f.swap(filter_); filter_.swap(src);
-        old_s.swap(streams_); streams_.swap(found);
-        stream_fps_.swap(fps_list);
-        filename_ = std::move(path);
-        cur_stream_ = 0;
-        duration_ = dur;
-        pthread_mutex_unlock(&lock_);
+        {
+            tt::ScopedLock l(lock_);
+            old_g.swap(graph_); graph_.swap(g);
+            old_f.swap(filter_); filter_.swap(src);
+            old_s.swap(streams_); streams_.swap(*found.v);
+            stream_fps_.swap(*fps_list.v);
+            filename_.swap(*path);
+            cur_stream_ = 0;
+            duration_ = dur;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetBitmapBits(double, LONG *pBufferSize, char *pBuffer, LONG Width, LONG Height) override

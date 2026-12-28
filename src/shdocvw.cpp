@@ -31,6 +31,7 @@
 #include "util/locked_copy.h"
 #include "util/oleaut_decl.h"
 #include "util/file_save.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include <algorithm>
 #include <cctype>
@@ -827,10 +828,9 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
                 return E_INVALIDARG;
 
             /* Snapshot and validate all guest strings before locking. */
-            if (cpspec > 4096) return E_INVALIDARG;
             struct Item { ULONG pid; USHORT vt; std::u16string s; int32_t i4; bool clear; };
             std::vector<Item> items;
-            items.reserve(cpspec < 64 ? cpspec : 64);
+            if (!tt::try_vec_grow(items, cpspec < 64 ? cpspec : 64)) return E_OUTOFMEMORY;
             for (ULONG i = 0; i < cpspec; i++) {
                 tt_shdocvw_com::PROPSPEC_sd spec{};
                 PROPVARIANT pv{};
@@ -864,6 +864,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
                 } else {
                     return STG_E_INVALIDPARAMETER;
                 }
+                if (!tt::try_vec_grow(items, items.size() + 1)) return E_OUTOFMEMORY;
                 items.push_back(std::move(it));
             }
             pthread_mutex_lock(&owner_->lock_);
@@ -912,17 +913,19 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
         {
             if ((mode_ & 3u) == 0) return STG_E_ACCESSDENIED;
             if (cpspec == 0) return S_OK;
-            if (cpspec > 4096) return E_INVALIDARG;
             size_t sz = 0;
             if (!rgpspec || !tt::checked_mul((size_t)cpspec, sizeof(tt_shdocvw_com::PROPSPEC_sd), &sz) ||
                 !tt_mem_readable(rgpspec, sz))
                 return E_INVALIDARG;
             std::vector<ULONG> pids;
-            pids.reserve(cpspec < 64 ? cpspec : 64);
+            if (!tt::try_vec_grow(pids, cpspec < 64 ? cpspec : 64)) return E_OUTOFMEMORY;
             for (ULONG i = 0; i < cpspec; i++) {
                 tt_shdocvw_com::PROPSPEC_sd spec{};
                 memcpy(&spec, rgpspec + i, sizeof(spec));
-                if (spec.ulKind == 1) pids.push_back(spec.propid);
+                if (spec.ulKind == 1) {
+                    if (!tt::try_vec_grow(pids, pids.size() + 1)) return E_OUTOFMEMORY;
+                    pids.push_back(spec.propid);
+                }
             }
             pthread_mutex_lock(&owner_->lock_);
             for (ULONG pid : pids) {
@@ -1006,13 +1009,14 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
         HRESULT WINAPI ReadPropertyNames(ULONG cpropid, const ULONG *rgpropid, WCHAR **rglpwstrName) override
         {
             if (cpropid == 0) return S_OK;
-            if (cpropid > 4096) return E_INVALIDARG;
             size_t sz_id = 0, sz_out = 0;
             if (!rgpropid || !rglpwstrName || !tt::checked_mul((size_t)cpropid, sizeof(ULONG), &sz_id) ||
                 !tt::checked_mul((size_t)cpropid, sizeof(WCHAR *), &sz_out) ||
                 !tt_mem_readable(rgpropid, sz_id) || !tt_mem_writable(rglpwstrName, sz_out))
                 return E_INVALIDARG;
-            std::vector<ULONG> ids(cpropid);
+            std::vector<ULONG> ids;
+            if (!tt::try_vec_grow(ids, cpropid)) return E_OUTOFMEMORY;
+            ids.resize(cpropid);
             memcpy(ids.data(), rgpropid, sz_id);
             std::unordered_map<ULONG, std::u16string> names_snap;
             pthread_mutex_lock(&owner_->lock_);
@@ -1039,14 +1043,13 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
         {
             if ((mode_ & 3u) == 0) return STG_E_ACCESSDENIED;
             if (cpropid == 0) return S_OK;
-            if (cpropid > 4096) return E_INVALIDARG;
             size_t sz_id = 0, sz_nm = 0;
             if (!rgpropid || !rglpwstrName || !tt::checked_mul((size_t)cpropid, sizeof(ULONG), &sz_id) ||
                 !tt::checked_mul((size_t)cpropid, sizeof(const WCHAR *), &sz_nm) ||
                 !tt_mem_readable(rgpropid, sz_id) || !tt_mem_readable(rglpwstrName, sz_nm))
                 return E_INVALIDARG;
             std::vector<std::pair<ULONG, std::u16string>> pairs;
-            pairs.reserve(cpropid);
+            if (!tt::try_vec_grow(pairs, cpropid)) return E_OUTOFMEMORY;
             for (ULONG i = 0; i < cpropid; ++i) {
                 ULONG id = 0;
                 const WCHAR *nm = nullptr;
@@ -1067,11 +1070,12 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
         {
             if ((mode_ & 3u) == 0) return STG_E_ACCESSDENIED;
             if (cpropid == 0) return S_OK;
-            if (cpropid > 4096) return E_INVALIDARG;
             size_t sz_id = 0;
             if (!rgpropid || !tt::checked_mul((size_t)cpropid, sizeof(ULONG), &sz_id) || !tt_mem_readable(rgpropid, sz_id))
                 return E_INVALIDARG;
-            std::vector<ULONG> ids(cpropid);
+            std::vector<ULONG> ids;
+            if (!tt::try_vec_grow(ids, cpropid)) return E_OUTOFMEMORY;
+            ids.resize(cpropid);
             memcpy(ids.data(), rgpropid, sz_id);
             pthread_mutex_lock(&owner_->lock_);
             for (ULONG id : ids) owner_->prop_names_.erase(id);

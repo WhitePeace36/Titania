@@ -1123,7 +1123,6 @@ ISimpleAudioVolume_ *mixer_volume(UINT id, IAudioSessionControl_ **ctl = nullptr
 int volume_device(HANDLE h)
 {
     if ((ULONG_PTR)h == WAVE_MAPPER) h = (HANDLE)(ULONG_PTR)default_id(eRender_);
-    if ((ULONG_PTR)h >= 64) return -1;
     return !h || (ULONG_PTR)h < num_devs(eRender_) ? (int)(ULONG_PTR)h : -1;
 }
 MMRESULT session_get_volume(ISimpleAudioVolume_ *sv, IChannelAudioVolume_ *cv, DWORD *vol)
