@@ -754,8 +754,8 @@ struct PkgInfoRecord {
 
 static constexpr uint32_t PKG_SLOT_MASK = 0xFFFFFu; /* 20-bit slot space: 1,048,576 simultaneous handles */
 static pthread_mutex_t g_pkg_mu = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<PkgInfoRecord> g_pkg_slots;
-static std::vector<uint32_t> g_pkg_free;
+static std::vector<PkgInfoRecord> *g_pkg_slots;
+static std::vector<uint32_t> *g_pkg_free;
 
 static void *encode_pkg_handle(uint32_t slot, uint32_t gen, PkgHandleKind kind)
 {
@@ -783,8 +783,8 @@ static bool snapshot_pkg_handle(void *raw, PkgHandleKind expected_kind, PkgInfoR
     uint32_t slot = 0, gen = 0;
     if (!decode_pkg_handle(raw, expected_kind, &slot, &gen)) return false;
     tt::ScopedLock lk(g_pkg_mu);
-    if (slot >= g_pkg_slots.size()) return false;
-    const PkgInfoRecord &rec = g_pkg_slots[slot];
+    if (!g_pkg_slots || slot >= g_pkg_slots->size()) return false;
+    const PkgInfoRecord &rec = (*g_pkg_slots)[slot];
     if (!rec.in_use || rec.gen != gen) return false;
     snap = rec;
     return true;
@@ -811,39 +811,45 @@ static LONG open_package_info_impl(const WCHAR *packageFullName, UINT32 reserved
     uint32_t slot = 0, gen = 0;
     {
         tt::ScopedLock lk(g_pkg_mu);
-        if (!g_pkg_free.empty()) {
-            slot = g_pkg_free.back();
-            g_pkg_free.pop_back();
-            PkgInfoRecord &rec = g_pkg_slots[slot];
-            rec.in_use = true;
-            if (rec.gen == 0 || rec.gen > 0xFu) rec.gen = 1;
-            rec.full_name = std::move(full);
-            rec.path      = std::move(path);
-            rec.parsed    = std::move(parsed);
-            gen = rec.gen;
-            handle_out = encode_pkg_handle(slot, gen, PKGH_INFO);
-        } else if (g_pkg_slots.size() <= PKG_SLOT_MASK) {
-            slot = (uint32_t)g_pkg_slots.size();
-            PkgInfoRecord rec;
-            rec.in_use = true;
-            rec.gen = 1;
-            rec.full_name = std::move(full);
-            rec.path      = std::move(path);
-            rec.parsed    = std::move(parsed);
-            g_pkg_slots.push_back(std::move(rec));
-            gen = 1;
-            handle_out = encode_pkg_handle(slot, gen, PKGH_INFO);
+        if (!g_pkg_slots) g_pkg_slots = new (std::nothrow) std::vector<PkgInfoRecord>();
+        if (!g_pkg_free)  g_pkg_free  = new (std::nothrow) std::vector<uint32_t>();
+        if (g_pkg_slots && g_pkg_free) {
+            if (!g_pkg_free->empty()) {
+                slot = g_pkg_free->back();
+                g_pkg_free->pop_back();
+                PkgInfoRecord &rec = (*g_pkg_slots)[slot];
+                rec.in_use = true;
+                if (rec.gen == 0 || rec.gen > 0xFu) rec.gen = 1;
+                rec.full_name = std::move(full);
+                rec.path      = std::move(path);
+                rec.parsed    = std::move(parsed);
+                gen = rec.gen;
+                handle_out = encode_pkg_handle(slot, gen, PKGH_INFO);
+            } else if (g_pkg_slots->size() <= PKG_SLOT_MASK &&
+                       tt::try_vec_grow(*g_pkg_slots, g_pkg_slots->size() + 1u)) {
+                slot = (uint32_t)g_pkg_slots->size();
+                PkgInfoRecord rec;
+                rec.in_use = true;
+                rec.gen = 1;
+                rec.full_name = std::move(full);
+                rec.path      = std::move(path);
+                rec.parsed    = std::move(parsed);
+                g_pkg_slots->push_back(std::move(rec));
+                gen = 1;
+                handle_out = encode_pkg_handle(slot, gen, PKGH_INFO);
+            }
         }
     }
     if (!handle_out) return (LONG)ERROR_OUTOFMEMORY_KB2;
     if (!tt_poke(packageInfoReference, handle_out)) {
         tt::ScopedLock lk(g_pkg_mu);
-        if (slot < g_pkg_slots.size() && g_pkg_slots[slot].in_use && g_pkg_slots[slot].gen == gen) {
-            g_pkg_slots[slot].in_use = false;
-            g_pkg_slots[slot].gen = (gen >= 0xFu) ? 1u : (gen + 1u);
-            g_pkg_slots[slot].full_name.clear();
-            g_pkg_slots[slot].path.clear();
-            g_pkg_free.push_back(slot);
+        if (g_pkg_slots && slot < g_pkg_slots->size() && (*g_pkg_slots)[slot].in_use && (*g_pkg_slots)[slot].gen == gen) {
+            (*g_pkg_slots)[slot].in_use = false;
+            (*g_pkg_slots)[slot].gen = (gen >= 0xFu) ? 1u : (gen + 1u);
+            (*g_pkg_slots)[slot].full_name.clear();
+            (*g_pkg_slots)[slot].path.clear();
+            if (g_pkg_free && tt::try_vec_grow(*g_pkg_free, g_pkg_free->size() + 1u))
+                g_pkg_free->push_back(slot);
         }
         return ERROR_NOACCESS;
     }
@@ -952,14 +958,15 @@ static WINAPI LONG tt_ClosePackageInfo(void *packageInfoReference)
     if (!decode_pkg_handle(packageInfoReference, PKGH_INFO, &slot, &gen))
         return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk(g_pkg_mu);
-    if (slot >= g_pkg_slots.size()) return ERROR_INVALID_PARAMETER;
-    PkgInfoRecord &rec = g_pkg_slots[slot];
+    if (!g_pkg_slots || slot >= g_pkg_slots->size()) return ERROR_INVALID_PARAMETER;
+    PkgInfoRecord &rec = (*g_pkg_slots)[slot];
     if (!rec.in_use || rec.gen != gen) return ERROR_INVALID_PARAMETER;
     rec.in_use = false;
     rec.gen = (rec.gen >= 0xFu) ? 1u : (rec.gen + 1u);
     rec.full_name.clear();
     rec.path.clear();
-    g_pkg_free.push_back(slot);
+    if (g_pkg_free && tt::try_vec_grow(*g_pkg_free, g_pkg_free->size() + 1u))
+        g_pkg_free->push_back(slot);
     return ERROR_SUCCESS;
 }
 
@@ -2267,8 +2274,8 @@ static LONG pkg_ctx_from_ref(void *pkgInfoRef, UINT32 index, void *reserved, voi
     void *h = nullptr;
     {
         tt::ScopedLock lk(g_pkg_mu);
-        if (slot >= g_pkg_slots.size()) return ERROR_INVALID_PARAMETER;
-        const PkgInfoRecord &rec = g_pkg_slots[slot];
+        if (!g_pkg_slots || slot >= g_pkg_slots->size()) return ERROR_INVALID_PARAMETER;
+        const PkgInfoRecord &rec = (*g_pkg_slots)[slot];
         if (!rec.in_use || rec.gen != gen) return ERROR_INVALID_PARAMETER;
         if (index > 0) return ERROR_NO_MORE_ITEMS_KB2;
         h = encode_pkg_handle(slot, gen, kind);

@@ -395,6 +395,22 @@ struct RTL_HEAP_TAG_INFO_ {
 static_assert(offsetof(RTL_HEAP_TAG_INFO_, BytesAllocated) == 8, "RTL_HEAP_TAG_INFO.BytesAllocated");
 static_assert(sizeof(RTL_HEAP_TAG_INFO_) == (TT_64 ? 16 : 12), "RTL_HEAP_TAG_INFO size");
 
+/* Genuine Win32 14-bit heap tag index limit: RtlCreateTagHeap returns first_index << 18 in ULONG */
+constexpr size_t MAX_WIN32_HEAP_TAG_INDEX = 0x3FFFu;
+
+template <typename Map>
+bool map_insert_oom_ok(const Map &m)
+{
+    size_t need = sizeof(typename Map::value_type) + 64u;
+    if (m.size() + 1u > m.bucket_count()) {
+        size_t nb = m.bucket_count() ? m.bucket_count() * 2u : 16u;
+        size_t bbytes = 0;
+        if (!tt::checked_mul(nb, sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 struct HeapTagRecord {
     WCHAR *guest_name; /* guest heap buffer (25 WCHARs: 24 chars + NUL) */
     ULONG allocs;
@@ -403,7 +419,7 @@ struct HeapTagRecord {
 };
 
 struct HeapTagTable {
-    std::deque<HeapTagRecord> tags; /* pointer-stable on push_back; 0-indexed => tag_index = idx + 1 */
+    std::vector<HeapTagRecord> tags; /* guest_name is separately heap-allocated; 0-indexed => tag_index = idx + 1 */
 };
 
 pthread_mutex_t g_heap_extra_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -534,52 +550,78 @@ static WINAPI ULONG tt_RtlCreateTagHeap(HANDLE heap, ULONG flags, const WCHAR *t
 {
     (void)flags;
     if (!is_valid_heap_handle(heap)) return 0;
-    std::u16string prefix;
-    if (tag_prefix) {
-        size_t plen = 0;
-        if (!tt_safe_wcsnlen(tag_prefix, 256, &plen)) return 0;
-        prefix.assign((const char16_t *)tag_prefix, plen);
-    }
-    std::vector<std::u16string> names;
+    struct TagName25 { WCHAR buf[25]; };
+    auto scan_tag = [](const WCHAR *s, WCHAR *out24, size_t *out_n, const WCHAR **next_out) -> bool {
+        size_t n = 0;
+        const WCHAR *q = s;
+        for (;;) {
+            size_t chunk = 0;
+            if (!tt_safe_wcsnlen(q, 256, &chunk)) return false;
+            if (n < 24u) {
+                size_t take = 24u - n;
+                if (chunk < take) take = chunk;
+                if (take && !tt_peek_copy(out24 + n, q, take * sizeof(WCHAR))) return false;
+                n += take;
+            }
+            if (chunk < 256u) {
+                out24[n] = 0;
+                *out_n = n;
+                if (next_out) *next_out = q + chunk + 1;
+                return true;
+            }
+            q += chunk;
+        }
+    };
+    WCHAR prefix[25] = {};
+    size_t pfx_len = 0;
+    if (tag_prefix && !scan_tag(tag_prefix, prefix, &pfx_len, nullptr)) return 0;
+
+    std::vector<TagName25> names;
     if (tag_names) {
         const WCHAR *p = tag_names;
         uint16_t first = 0;
         if (!tt_peek_u16(p, &first)) return 0;
         if (first == '!') {
             /* "!Prefix" resets or sets default prefix; skip '!' */
-            size_t len = 0;
-            if (!tt_safe_wcsnlen(p + 1, 256, &len)) return 0;
-            prefix.assign((const char16_t *)(p + 1), len);
-            p += 1 + len + 1;
+            if (!scan_tag(p + 1, prefix, &pfx_len, &p)) return 0;
         }
         /* Multi-sz list of tag names terminated by double NUL */
-        for (size_t count = 0; count < 256; count++) {
+        for (;;) {
             uint16_t ch = 0;
-            if (!tt_peek_u16(p, &ch) || ch == 0) break;
-            size_t len = 0;
-            if (!tt_safe_wcsnlen(p, 256, &len)) break;
-            std::u16string full = prefix.empty() ? std::u16string((const char16_t *)p, len)
-                                                 : (prefix + std::u16string((const char16_t *)p, len));
-            names.push_back(std::move(full));
-            p += len + 1;
+            if (!tt_peek_u16(p, &ch)) return 0;
+            if (ch == 0) break;
+            if (names.size() >= MAX_WIN32_HEAP_TAG_INDEX) return 0;
+            WCHAR nm[25] = {};
+            size_t nm_len = 0;
+            if (!scan_tag(p, nm, &nm_len, &p)) return 0;
+            if (!tt::try_vec_grow(names, names.size() + 1u)) return 0;
+            TagName25 tag = {};
+            if (pfx_len) memcpy(tag.buf, prefix, pfx_len * sizeof(WCHAR));
+            size_t rem = 24u - pfx_len;
+            size_t nm_copy = nm_len > rem ? rem : nm_len;
+            if (nm_copy) memcpy(tag.buf + pfx_len, nm, nm_copy * sizeof(WCHAR));
+            tag.buf[pfx_len + nm_copy] = 0;
+            names.push_back(tag);
         }
     }
     if (names.empty()) {
-        names.push_back(prefix.empty() ? u"Tag" : prefix);
+        if (!tt::try_vec_grow(names, 1u)) return 0;
+        TagName25 tag = {};
+        if (pfx_len) memcpy(tag.buf, prefix, (pfx_len + 1u) * sizeof(WCHAR));
+        else { tag.buf[0] = 'T'; tag.buf[1] = 'a'; tag.buf[2] = 'g'; tag.buf[3] = 0; }
+        names.push_back(tag);
     }
 
     /* Pre-allocate guest tag strings outside g_heap_extra_lock (avoids lock-order inversion with process heap). */
     std::vector<HeapTagRecord> added;
-    added.reserve(names.size());
+    if (!tt::try_vec_grow(added, names.size())) return 0;
     for (const auto &nm : names) {
         WCHAR *gstr = (WCHAR *)tt_heap_alloc(25u * sizeof(WCHAR), true);
         if (!gstr) {
             for (auto &a : added) tt_heap_free(a.guest_name);
             return 0;
         }
-        size_t copy_n = nm.size() > 24u ? 24u : nm.size();
-        if (copy_n) memcpy(gstr, nm.data(), copy_n * sizeof(WCHAR));
-        gstr[copy_n] = 0;
+        memcpy(gstr, nm.buf, sizeof(nm.buf));
         HeapTagRecord rec = {};
         rec.guest_name = gstr;
         added.push_back(rec);
@@ -589,11 +631,18 @@ static WINAPI ULONG tt_RtlCreateTagHeap(HANDLE heap, ULONG flags, const WCHAR *t
     bool ok = false;
     {
         tt::ScopedLock l(g_heap_extra_lock);
-        HeapTagTable &tbl = g_heap_tags[heap];
-        if (tbl.tags.size() + added.size() <= 0x0FFFu) {
-            first_index = (ULONG)(tbl.tags.size() + 1);
-            for (auto &rec : added) tbl.tags.push_back(rec);
-            ok = true;
+        auto it = g_heap_tags.find(heap);
+        if (it != g_heap_tags.end() || map_insert_oom_ok(g_heap_tags)) {
+            HeapTagTable &tbl = (it != g_heap_tags.end()) ? it->second : g_heap_tags[heap];
+            if (added.size() <= MAX_WIN32_HEAP_TAG_INDEX &&
+                tbl.tags.size() <= MAX_WIN32_HEAP_TAG_INDEX - added.size()) {
+                size_t new_n = tbl.tags.size() + added.size();
+                if (tt::try_vec_grow(tbl.tags, new_n)) {
+                    first_index = (ULONG)(tbl.tags.size() + 1u);
+                    for (auto &rec : added) tbl.tags.push_back(rec);
+                    ok = true;
+                }
+            }
         }
     }
     if (!ok) {

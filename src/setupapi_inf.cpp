@@ -5005,7 +5005,7 @@ int open_setup_log_fd(const char *u, bool erase)
         return -1;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) != 0 || (!S_ISREG(st.st_mode) && !S_ISCHR(st.st_mode))) {
         close(fd);
         set_error(ERR_ACCESS_DENIED);
         return -1;

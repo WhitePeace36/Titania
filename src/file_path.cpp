@@ -1496,10 +1496,12 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
     bool own = false;
     if (old_streams && each_stream(ubp, [&](const std::string &path, const char *) { struct stat st; return own = !lstat(path.c_str(), &st) && st.st_dev == ss.st_dev && st.st_ino == ss.st_ino; })) own = true;
     bool can_delete_dst = !own;
-    HANDLE h2 = create_file(b, GENERIC_WRITE | 0x10000u /* DELETE */, 3, (flags & 1 /* COPY_FILE_FAIL_IF_EXISTS */) ? CREATE_NEW : CREATE_ALWAYS, 0);
+    /* copying an ADS onto its own base file must not trigger CREATE_ALWAYS's ADS purge (DATA LOSS) */
+    const DWORD dst_disp = (flags & 1 /* COPY_FILE_FAIL_IF_EXISTS */) ? CREATE_NEW : (own ? OPEN_EXISTING : CREATE_ALWAYS);
+    HANDLE h2 = create_file(b, GENERIC_WRITE | 0x10000u /* DELETE */, 3, dst_disp, 0);
     if (h2 == INVALID_HANDLE_VALUE && tt_get_last_error() == 32 /* ERROR_SHARING_VIOLATION */) {
         can_delete_dst = false;
-        h2 = create_file(b, GENERIC_WRITE, 3, (flags & 1 /* COPY_FILE_FAIL_IF_EXISTS */) ? CREATE_NEW : CREATE_ALWAYS, 0);
+        h2 = create_file(b, GENERIC_WRITE, 3, dst_disp, 0);
     }
     if (h2 == INVALID_HANDLE_VALUE) { DWORD e = tt_get_last_error(); tt_handle_close_if(h1, s.get()); tt_set_last_error(e); return FALSE; }
     tt::Ref d = tt::handle(h2);
@@ -1508,6 +1510,20 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
         tt_handle_close_if(h1, s.get());
         tt_set_last_error(d ? ERROR_ACCESS_DENIED : ERROR_INVALID_HANDLE);
         return FALSE;
+    }
+    if (own) {
+        struct stat os0{};
+        if (!fstat(d->u.file.fd, &os0) && S_ISREG(os0.st_mode) && os0.st_size) {
+            extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
+            extern DWORD tt_share_cut(int fd, const struct stat &st, off_t size);
+            DWORD te = tt_vm_file_is_mapped(os0.st_dev, os0.st_ino) ? 1224u /* ERROR_USER_MAPPED_FILE */ : tt_share_cut(d->u.file.fd, os0, 0);
+            if (te) {
+                tt_handle_close_if(h2, d.get());
+                tt_handle_close_if(h1, s.get());
+                tt_set_last_error(te);
+                return FALSE;
+            }
+        }
     }
     DWORD err = 0;
     /* the main stream, then the others, before a progress routine can close the handle. A stream has none of its own, nor has a device */

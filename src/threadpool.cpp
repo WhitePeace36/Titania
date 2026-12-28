@@ -1628,8 +1628,9 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
     pthread_mutex_lock(&wq_lock);
     bool was = w->wt != nullptr;
     if (!arm || w->dead) {
-        w->id = ++wait_seq;   /* invalidate any in-flight synchronous probe before fencing */
-        waiter_fence_locked(waiter_remove_locked(w));
+        waiter *fence = waiter_remove_locked(w);
+        w->id = ++wait_seq;   /* invalidate any in-flight synchronous probe after snapshot check */
+        waiter_fence_locked(fence);
         w->arming.wait_out(&wq_spawn_cv, &wq_lock);
         pthread_mutex_unlock(&wq_lock);
         if (h) ch(h);

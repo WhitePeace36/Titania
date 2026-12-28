@@ -133,6 +133,10 @@ static void copy_own_stream(void)
     put(at("a"), "data"); put(at("a:s"), "stream");
     CopyFileA(at("a:s"), at("a"), FALSE);
     HOLDS(at("a:s"), "stream");
+    /* longer base truncated to own stream length while keeping own stream intact */
+    put(at("b"), "longer base contents"); put(at("b:s"), "short");
+    CHECK(CopyFileA(at("b:s"), at("b"), FALSE) == 1, "%lu", GLE);
+    HOLDS(at("b"), "short"); HOLDS(at("b:s"), "short");
     empty(D);
 }
 static HANDLE during = INVALID_HANDLE_VALUE;

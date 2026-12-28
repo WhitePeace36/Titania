@@ -1023,6 +1023,36 @@ static void test_group3(void)
           "RtlQueryTagHeap pointer stable across growth");
     CHECK(p_RtlQueryTagHeap(priv, 0, 999, FALSE, NULL) == NULL, "RtlQueryTagHeap absent");
 
+    /* >256-tag single multi-SZ call (old 256-tag loop cap removed) */
+    {
+        enum { N_MANY = 300 };
+        WCHAR *multi = (WCHAR *)calloc((size_t)N_MANY * 12u + 2u, sizeof(WCHAR));
+        CHECK(multi != NULL, "calloc multi-SZ tags");
+        if (multi) {
+            WCHAR *wp = multi;
+            for (int k = 0; k < N_MANY; k++) {
+                int len = _snwprintf(wp, 12, L"T%03d", k);
+                wp += len + 1;
+            }
+            *wp = 0;
+            ULONG mtag = p_RtlCreateTagHeap(priv, 0, L"B_", multi);
+            USHORT midx = (USHORT)(mtag >> 18);
+            CHECK(mtag != 0 && midx >= 67, "RtlCreateTagHeap 300 tags mtag=0x%lx midx=%u", (unsigned long)mtag, midx);
+            if (mtag != 0) {
+                WCHAR *n0 = p_RtlQueryTagHeap(priv, 0, midx, FALSE, NULL);
+                WCHAR *n256 = p_RtlQueryTagHeap(priv, 0, (USHORT)(midx + 256), FALSE, NULL);
+                WCHAR *n299 = p_RtlQueryTagHeap(priv, 0, (USHORT)(midx + 299), FALSE, NULL);
+                CHECK(n0 && wcscmp(n0, L"B_T000") == 0, "RtlQueryTagHeap >256 first");
+                CHECK(n256 && wcscmp(n256, L"B_T256") == 0, "RtlQueryTagHeap >256 #257");
+                CHECK(n299 && wcscmp(n299, L"B_T299") == 0, "RtlQueryTagHeap >256 #300");
+                CHECK(p_RtlQueryTagHeap(priv, 0, (USHORT)(midx + 300), FALSE, NULL) == NULL, "RtlQueryTagHeap >256 past end");
+                CHECK(wcscmp(tname1, L"W2_Wave2Alpha") == 0 && wcscmp(tname2, L"W2_Wave2Beta") == 0,
+                      "RtlQueryTagHeap earlier pointers stable after 300-tag growth");
+            }
+            free(multi);
+        }
+    }
+
     HeapFree(priv, 0, blk);
     HeapDestroy(priv);
 
