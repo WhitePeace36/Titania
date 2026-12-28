@@ -18833,3 +18833,9 @@ src/d3dcompiler_link.cpp             ^test_fuzz_f18_1440\b
 src/dcomp.cpp                        ^test_fuzz_f18_1440\b
 tests/dxbc_test_util.h               ^(test_fuzz_f18_1440|d3dcompiler|d3dcompiler DXBC|test_stubs_p1_w2_1440)\b
 tests/test_fuzz_f18_1440.c           ^test_fuzz_f18_1440\b
+# test_fuzz_f16_1440: Wave F16 Win11 26100 security SD/normalize/ntmarta parity
+src/security_aclapi.cpp              ^test_fuzz_f16_1440\b
+src/ntdll_sec_ext.cpp                ^test_fuzz_f16_1440\b
+src/ntdll_sec_syscalls.cpp           ^test_fuzz_f16_1440\b
+src/ntmarta.cpp                      ^test_fuzz_f16_1440\b
+tests/test_fuzz_f16_1440.c           ^test_fuzz_f16_1440\b

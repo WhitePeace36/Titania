@@ -204,6 +204,21 @@ static WINAPI DWORD tt_AccRewriteSetEntriesInAcl(ULONG cnt, void *entries, void 
 { return tt_ntmarta_SetEntriesInAclW(cnt, entries, old_acl, new_acl); }
 static WINAPI DWORD tt_AccRewriteGetHandleRights(HANDLE h, int type, DWORD si, void **o, void **g, void **d, void **s, void **sd)
 { return tt_ntmarta_GetSecurityInfo(h, type, si, o, g, d, s, sd); }
+static void mark_auto_inherit_req(void *sd, DWORD si)
+{
+    if (!sd || !tt_mem_writable(sd, 4)) return;
+    WORD ctrl = 0;
+    memcpy(&ctrl, (const BYTE *)sd + 2, sizeof ctrl);
+    WORD nctrl = ctrl;
+    if ((si & DACL_SI_) && !(si & PROTECTED_DACL_SI_) &&
+        ((si & UNPROTECTED_DACL_SI_) || !(ctrl & SE_DACL_PROTECTED_)))
+        nctrl |= 0x0100u /* SE_DACL_AUTO_INHERIT_REQ */;
+    if ((si & SACL_SI_) && !(si & PROTECTED_SACL_SI_) &&
+        ((si & UNPROTECTED_SACL_SI_) || !(ctrl & SE_SACL_PROTECTED_)))
+        nctrl |= 0x0200u /* SE_SACL_AUTO_INHERIT_REQ */;
+    if (nctrl != ctrl) memcpy((BYTE *)sd + 2, &nctrl, sizeof nctrl);
+}
+
 static WINAPI DWORD tt_AccRewriteSetHandleRights(HANDLE h, int type, DWORD si, void *sd)
 {
     if (!h) return ERR_INVALID_HANDLE_;
@@ -211,18 +226,19 @@ static WINAPI DWORD tt_AccRewriteSetHandleRights(HANDLE h, int type, DWORD si, v
     DWORD err = ERR_SUCCESS_;
     DWORD eff_si = si;
     if (!probe_sd_parts(sd, eff_si, o, g, d, s, err)) return err;
+    mark_auto_inherit_req(sd, si);
     return tt_ntmarta_SetSecurityInfo(h, type, eff_si, o, g, d, s);
 }
 static WINAPI DWORD tt_AccRewriteGetNamedRights(const WCHAR *name, int type, DWORD si, void **o, void **g, void **d, void **s, void **sd)
 { return tt_ntmarta_GetNamedSecurityInfoW(name, type, si, o, g, d, s, sd); }
 static WINAPI DWORD tt_AccRewriteSetNamedRights(WCHAR *name, int type, DWORD si, void *sd, BOOL skip_inherit)
 {
-    (void)skip_inherit;
     if (!name || !tt_mem_readable(name, sizeof(WCHAR))) return ERR_INVALID_PARAMETER_;
     void *o = nullptr, *g = nullptr, *d = nullptr, *s = nullptr;
     DWORD err = ERR_SUCCESS_;
     DWORD eff_si = si;
     if (!probe_sd_parts(sd, eff_si, o, g, d, s, err)) return err;
+    if (!skip_inherit) mark_auto_inherit_req(sd, si);
     return tt_ntmarta_SetNamedSecurityInfoW(name, type, eff_si, o, g, d, s);
 }
 

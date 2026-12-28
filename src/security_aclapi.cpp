@@ -116,21 +116,26 @@ static WINAPI BOOL tt_SetSecurityDescriptorControl(SD_ *sd, WORD mask, WORD bits
     sd->Control = (WORD)((sd->Control & ~mask) | (bits & mask));
     return TRUE;
 }
-/* header, then owner, group, SACL, DACL; v is Titania's own copy: its lengths are read again */
+/* header, then SACL, DACL, owner, group (canonical Win11 order, 4-byte aligned); v is Titania's own copy */
+static DWORD align4_sd(DWORD n) { return (n + 3u) & ~3u; }
 static DWORD self_relative_size(const sd_view &v)
 {
     DWORD n = 20;
-    for (int i = 0; i < 4; i++) if (v.part[i]) n += i < 2 ? sid_len(v.part[i]) : ((const ACL_ *)v.part[i])->AclSize;
+    for (int i = 0; i < 4; i++) if (v.part[i]) n += align4_sd(i < 2 ? sid_len(v.part[i]) : ((const ACL_ *)v.part[i])->AclSize);
     return n;
 }
 static void put_self_relative(BYTE *b, const sd_view &v)
 {
     memset(b, 0, 20);
     b[0] = 1; tt_wr16_le(b + 2, (WORD)(v.ctrl | 0x8000));
+    static const int order[4] = { 2 /* SACL */, 3 /* DACL */, 0 /* Owner */, 1 /* Group */ };
     DWORD at = 20;
-    for (int i = 0; i < 4; i++) if (const BYTE *p = v.part[i]) {
+    for (int i : order) if (const BYTE *p = v.part[i]) {
         DWORD l = i < 2 ? sid_len(p) : ((const ACL_ *)p)->AclSize;
-        tt_wr32_le(b + 4 + 4 * i, at); memcpy(b + at, p, l); at += l;
+        DWORD al = align4_sd(l);
+        tt_wr32_le(b + 4 + 4 * i, at); memcpy(b + at, p, l);
+        if (al > l) memset(b + at + l, 0, al - l);
+        at += al;
     }
 }
 /* MakeSelfRelativeSD / MakeAbsoluteSD copy the owner and group unchecked, 8 + 4 * SubAuthorityCount bytes each (Win11
@@ -149,7 +154,7 @@ static WINAPI BOOL tt_MakeSelfRelativeSD(SD_ *abs, void *rel, DWORD *len)
     if (abs->Control & 0x8000 /* SE_SELF_RELATIVE */) { tt_set_last_error(1361 /* ERROR_BAD_DESCRIPTOR_FORMAT */); return FALSE; }
     DWORD pneed[4] = {};
     if (sd_measure_headers(abs, 0, SD_ANY_SID, pneed)) {
-        DWORD need = 20u + pneed[0] + pneed[1] + pneed[2] + pneed[3];
+        DWORD need = 20u + align4_sd(pneed[0]) + align4_sd(pneed[1]) + align4_sd(pneed[2]) + align4_sd(pneed[3]);
         if (!rel || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     }
     NTSTATUS pst = 0;

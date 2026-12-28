@@ -121,14 +121,28 @@ static ACL *sized_acl(void)      /* one ACE, then ACL_B bytes of 5A */
     memset((BYTE *)acl + ACL_A, 0x5A, ACL_B + 64 - ACL_A);
     return acl;
 }
-/* the DACL is the last part of a self-relative descriptor in a block filled with CC: it ends where its size says */
+/* self-relative descriptor in a block filled with CC (Win11 order SACL -> DACL -> Owner -> Group):
+ * every part agrees with its own sizes and nothing past the end of the descriptor is touched */
+static WORD rel_dacl_size(const BYTE *rel, size_t room)
+{
+    const SECURITY_DESCRIPTOR_RELATIVE *r = (const SECURITY_DESCRIPTOR_RELATIVE *)rel;
+    if (!r->Dacl || r->Dacl < sizeof *r || r->Dacl + sizeof(ACL) > room) return 0;
+    return ((const ACL *)(rel + r->Dacl))->AclSize;
+}
 static BOOL agrees(const BYTE *rel, size_t room)
 {
     const SECURITY_DESCRIPTOR_RELATIVE *r = (const SECURITY_DESCRIPTOR_RELATIVE *)rel;
-    if (!r->Dacl || r->Dacl + 8 > room) return FALSE;
-    const WORD size = ((const ACL *)(rel + r->Dacl))->AclSize;
-    if (size != ACL_A && size != ACL_B) return FALSE;
-    for (size_t i = r->Dacl + ACL_A; i < room; i++) if (rel[i] != (i < r->Dacl + size ? 0x5A : 0xCC)) return FALSE;
+    const WORD size = rel_dacl_size(rel, room);
+    if ((size != ACL_A && size != ACL_B) || r->Dacl + size > room) return FALSE;
+    if (!r->Owner || r->Owner < sizeof *r || r->Owner + sizeof admins > room) return FALSE;
+    if (!r->Group || r->Group < sizeof *r || r->Group + sizeof admins > room) return FALSE;
+    if (memcmp(rel + r->Owner, admins, sizeof admins) || memcmp(rel + r->Group, admins, sizeof admins)) return FALSE;
+    for (size_t i = r->Dacl + ACL_A; i < r->Dacl + size; i++) if (rel[i] != 0x5A) return FALSE;
+    size_t end = r->Dacl + size;
+    if (r->Owner + sizeof admins > end) end = r->Owner + sizeof admins;
+    if (r->Group + sizeof admins > end) end = r->Group + sizeof admins;
+    if (end != sizeof *r + size + 2 * sizeof admins) return FALSE;
+    for (size_t i = end; i < room; i++) if (rel[i] != 0xCC) return FALSE;
     return TRUE;
 }
 static void relative(NTSTATUS (WINAPI *fn)(void *, void *, ULONG *), const char *name)
@@ -142,10 +156,10 @@ static void relative(NTSTATUS (WINAPI *fn)(void *, void *, ULONG *), const char 
         ULONG len = (ULONG)room;
         memset(out, 0xCC, room);
         NTSTATUS st = fn(&sd, out, &len);
-        if (!st) { g_ok++; CHECK(agrees(out, room), "%s: ACL size %u does not fit what was written", name, ((ACL *)(out + 52))->AclSize); }
+        if (!st) { g_ok++; CHECK(agrees(out, room), "%s: ACL size %u does not fit what was written", name, rel_dacl_size(out, room)); }
         len = 20 + 16 + 16 + ACL_A;   /* enough for one state only */
         st = fn(&sd, small, &len);
-        if (!st) CHECK(((ACL *)(small + 52))->AclSize == ACL_A, "%s: ACL size %u in a block for %u", name, ((ACL *)(small + 52))->AclSize, ACL_A);
+        if (!st) CHECK(rel_dacl_size(small, 20 + 16 + 16 + ACL_A) == ACL_A, "%s: ACL size %u in a block for %u", name, rel_dacl_size(small, 20 + 16 + 16 + ACL_A), ACL_A);
         if (g_fails) break;
     }
     stop();
@@ -171,7 +185,7 @@ static void part_rtl_copysd(void)
     start(&d->AclSize, ACL_A, ACL_B);
     for (begin(); more(); ) {
         memset(out, 0xCC, room);
-        if (!fn(in, out)) { g_ok++; CHECK(agrees(out, room), "RtlCopySecurityDescriptor: ACL size %u does not fit what was written", ((ACL *)(out + 52))->AclSize); }
+        if (!fn(in, out)) { g_ok++; CHECK(agrees(out, room), "RtlCopySecurityDescriptor: ACL size %u does not fit what was written", rel_dacl_size(out, room)); }
         if (g_fails) break;
     }
     stop();

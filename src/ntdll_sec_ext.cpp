@@ -244,7 +244,7 @@ static ULONG parts_size(const sd_view &v)
     for (int i = 0; i < 4; i++) n += align4(part_size(v, i));
     return n;
 }
-/* sizeof(SD_REL_) + parts_size bytes: the header, then owner, group, SACL and DACL padded to 4 bytes */
+/* sizeof(SD_REL_) + parts_size bytes: the header, then SACL, DACL, owner, group (canonical Win11 order) padded to 4 bytes */
 static void put_relative(SD_ *dst, const sd_snap &v)
 {
     SD_REL_ r = {};
@@ -252,8 +252,9 @@ static void put_relative(SD_ *dst, const sd_snap &v)
     r.Sbz1 = v.sbz1;
     r.Control = (WORD)(v.ctrl | SE_SELF_RELATIVE_);
     DWORD *const off[4] = { &r.Owner, &r.Group, &r.Sacl, &r.Dacl };
+    static const int order[4] = { 2 /* SACL */, 3 /* DACL */, 0 /* Owner */, 1 /* Group */ };
     ULONG at = (ULONG)sizeof r;
-    for (int i = 0; i < 4; i++) {
+    for (int i : order) {
         const ULONG n = part_size(v, i);
         if (!n) continue;
         *off[i] = at;

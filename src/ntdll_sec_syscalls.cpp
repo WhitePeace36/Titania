@@ -1543,14 +1543,26 @@ static WINAPI BOOLEAN tt_RtlNormalizeSecurityDescriptor(SD_ **sd, ULONG len, SD_
 
     sd_snap snap;
     if (!sd_copy(snap, cur, &pst) || !(snap.ctrl & 0x8000u)) return FALSE;
-    /* Verify every present self-relative offset lies within [0, len) */
-    const BYTE *raw = (const BYTE *)cur;
+    /* Verify every present self-relative part lies within [20, len) and parts do not overlap. */
+    BYTE hdr20[20] = {};
+    memcpy(hdr20, cur, sizeof hdr20);
+    DWORD offs[4] = {};
+    size_t plens[4] = {};
     for (int i = 0; i < 4; i++) {
-        DWORD off = tt_rd32_le(raw + 4 + 4 * i);
+        DWORD off = tt_rd32_le(hdr20 + 4 + 4 * i);
         if (!off || !snap.part[i]) continue;
         if (off < 20u || off >= len) return FALSE;
         size_t plen = (i < 2) ? sid_len(snap.part[i]) : ((const ACL_ *)snap.part[i])->AclSize;
         if (plen > len - off) return FALSE;
+        offs[i] = off;
+        plens[i] = plen;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (!plens[i]) continue;
+        for (int j = i + 1; j < 4; j++) {
+            if (!plens[j]) continue;
+            if (offs[i] < offs[j] + plens[j] && offs[j] < offs[i] + plens[i]) return FALSE;
+        }
     }
 
     WORD ctrl = (WORD)(snap.ctrl | 0x8000u);
