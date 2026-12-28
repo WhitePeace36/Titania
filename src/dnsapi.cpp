@@ -41,6 +41,7 @@
 #include <time.h>
 
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+extern bool tt_process_is_shutting_down(void);   /* process_thread.cpp */
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -2184,9 +2185,7 @@ int64_t sd_now_ms()
 
 bool sd_shutdown_in_progress()
 {
-    using fn_t = BOOLEAN (WINAPI *)(void);
-    static const fn_t fn = (fn_t)tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress");
-    return fn && fn();
+    return ::tt_process_is_shutting_down();
 }
 
 WCHAR *dup_u8_to_wstr(const std::string &u8)

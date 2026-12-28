@@ -10816,6 +10816,8 @@ static WINAPI void tt_LdrShutdownProcess(void)
 {
     int prev = __atomic_exchange_n(&tt_process::shutdown_in_progress, 1, __ATOMIC_ACQ_REL);
     if (prev) return;
+    extern void tt_look_wake(void);
+    tt_look_wake();
     extern void tt_loader_mark_shutdown(void);
     tt_loader_mark_shutdown();
     tt_fast_peb_lock_acquire();

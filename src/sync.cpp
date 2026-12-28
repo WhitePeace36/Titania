@@ -4143,6 +4143,7 @@ void tt_thread_end_self(tt_thread *t)
     tt_thread_end_stamp(t, &ru);
 }
 /* t: the calling thread */
+extern void tt_look_wake(void);
 void tt_thread_finished(tt_thread *t)
 {
     /* before its code is published: ExitProcess that stops waiting for it from here on keeps that code (tt_thread_terminated_at_exit;
@@ -4158,6 +4159,7 @@ void tt_thread_finished(tt_thread *t)
     tt_object *o = t->handle_obj;
     if (!o) {
         __atomic_store_n(&t->finished, 1, __ATOMIC_SEQ_CST);
+        tt_look_wake();
         tt_proclist_thread_ended((DWORD)t->tid, t->exit_code);
         { extern void tt_user_thread_terminated(tt_thread *); tt_user_thread_terminated(t); }
         if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
@@ -4171,6 +4173,7 @@ void tt_thread_finished(tt_thread *t)
     tt_proclist_thread_ended((DWORD)t->tid, t->exit_code);
     if (o->wait_head) wake_locked(o);
     ounlock(o);
+    tt_look_wake();
     { extern void tt_user_thread_terminated(tt_thread *); tt_user_thread_terminated(t); }   /* who sent to a window it left before it counted as ended */
     if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
     tt_token_thread_exit(t);
@@ -4191,9 +4194,10 @@ void tt_thread_told(tt_thread *t)
     if (o) olock(o);
     __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
     tt_proclist_thread_ended((DWORD)t->tid, t->exit_code);
-    if (!o) return;
+    if (!o) { tt_look_wake(); return; }
     if (o->wait_head) wake_locked(o);
     ounlock(o);
+    tt_look_wake();
 }
 static bool thread_terminated(tt_thread *t, DWORD code, bool later)
 {
@@ -4225,8 +4229,10 @@ static bool thread_terminated(tt_thread *t, DWORD code, bool later)
     if (tt_thread_end_of(t)->cpu) code = t->exit_code;
     tt_thread_end_stamp(t, nullptr);
     t->exit_code = code;
-    if (later && !own) __atomic_store_n(&t->finished, 2, __ATOMIC_RELEASE);
-    else tt_thread_told(t);
+    if (later && !own) {
+        __atomic_store_n(&t->finished, 2, __ATOMIC_RELEASE);
+        tt_look_wake();
+    } else tt_thread_told(t);
     return own;
 }
 bool tt_thread_terminated_at_exit(tt_thread *t, DWORD code) { return thread_terminated(t, code, false); }

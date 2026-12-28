@@ -1396,6 +1396,7 @@ static inline void exit_hold(int place) { if (__builtin_expect(exit_hold_ms[plac
  * that is also a native thread of a host library that holds the lock, which is not waited for. */
 bool tt_thread_tid_stopped(pid_t tid, bool suspended_too)
 {
+    tt_look_arm();
     if (tid <= 0) return false;
     bool stopped = true;   /* no such thread any more: it ended holding the lock */
     {
@@ -1613,16 +1614,18 @@ static void reclaim_abandoned_loader_lock(void)
 extern "C" void tt_fast_peb_lock_acquire(void);
 static volatile int process_terminating;
 static volatile int shutdown_threads_dead;
-bool tt_process_is_shutting_down(void) { return __atomic_load_n(&shutdown_in_progress, __ATOMIC_ACQUIRE) != 0; }
-bool tt_process_in_exit_process(void) { return __atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE) != 0; }
+bool tt_process_is_shutting_down(void) { tt_look_arm(); return __atomic_load_n(&shutdown_in_progress, __ATOMIC_ACQUIRE) != 0; }
+bool tt_process_in_exit_process(void) { tt_look_arm(); return __atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE) != 0; }
 bool tt_process_is_terminating(void)
 {
+    tt_look_arm();
     return __atomic_load_n(&shutdown_in_progress, __ATOMIC_ACQUIRE) != 0 ||
            __atomic_load_n(&process_terminating, __ATOMIC_ACQUIRE) != 0;
 }
 /* the caller is in ExitProcess, which has ended the others: nobody comes who could end a wait of it */
 bool tt_process_only_exiter(void)
 {
+    tt_look_arm();
     if (!__atomic_load_n(&shutdown_threads_dead, __ATOMIC_ACQUIRE)) return false;
     pid_t stid = __atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE);
     return stid && stid == (pid_t)syscall(SYS_gettid);
@@ -1642,6 +1645,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
     TT_TRACE("process shutdown, exit code %u\n", code);
     __atomic_store_n(&shutdown_code, code, __ATOMIC_RELEASE);
     __atomic_store_n(&shutdown_in_progress, 1, __ATOMIC_RELEASE);   /* LdrShutdownProcess: DXVK skips its waits on threads then */
+    tt_look_wake();
     { extern void tt_loader_mark_shutdown(void); tt_loader_mark_shutdown(); }
     shutdown_watchdog_arm(code, true);   /* first: nothing that could block comes before it */
     exit_wait_other();
@@ -1654,6 +1658,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
         exit_wait_other();
     }
     __atomic_store_n(&shutdown_threads_dead, 1, __ATOMIC_RELEASE);
+    tt_look_wake();
     alarm(5);   /* (again: a thread stopped in its debug event had put it off, send_event) */
     /* Win11 26100 (kernel32:loader Phase 5): ExitProcess acquires FastPebLock directly and
      * intentionally deadlocks (never running DLL_PROCESS_DETACH) if a terminated thread held it. */
@@ -1683,6 +1688,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
 void tt_terminate_other_threads(UINT code)
 {
     __atomic_store_n(&process_terminating, 1, __ATOMIC_RELEASE);
+    tt_look_wake();
     bool locked = (pthread_mutex_trylock(&tt_loader_lock) == 0);
     const bool done = terminate_other_threads(code, true);   /* the caller goes on: the threads' subsystem state goes now */
     if (locked) pthread_mutex_unlock(&tt_loader_lock);
@@ -2038,6 +2044,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
         tt_obj_wake_locked(o);
         tt_obj_unlock(o);
+        tt_look_wake();
         tt_proclist_thread_remove((DWORD)t->tid);
         tt_proclist_thread_ended((DWORD)t->tid, code);
         tt_futex_wake(&t->resume_futex, 1);

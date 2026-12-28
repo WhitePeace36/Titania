@@ -1881,24 +1881,28 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
 }
 
 /* what TerminateThread ended gives nothing back (a suspended reader only stands in for the others: the next one takes over) */
-static void session_drop_ended_locked(LdapSession *s)
+static bool session_drop_ended_locked(LdapSession *s)
 {
-    if (s->reader && tt_thread_tid_stopped(s->reader, true)) s->reader = 0;
-    if (s->connecting && tt_thread_tid_stopped(s->connecting, true)) s->connecting = 0;
+    bool dropped = false;
+    if (s->reader && tt_thread_tid_stopped(s->reader, true)) { s->reader = 0; dropped = true; }
+    if (s->connecting && tt_thread_tid_stopped(s->connecting, true)) { s->connecting = 0; dropped = true; }
     if (s->writer && tt_thread_tid_stopped(s->writer, false)) {   /* perhaps half a request went out */
         s->writer = 0;
         session_close_transport_locked(s);
+        dropped = true;
     }
-    if (s->exclusive && tt_thread_tid_stopped(s->exclusive, false)) session_release_locked(s);
+    if (s->exclusive && tt_thread_tid_stopped(s->exclusive, false)) { session_release_locked(s); dropped = true; }
     for (auto it = s->waiting.begin(); it != s->waiting.end();) {
-        if (it->second.tid && tt_thread_tid_stopped(it->second.tid, false)) it = s->waiting.erase(it);
+        if (it->second.tid && tt_thread_tid_stopped(it->second.tid, false)) { it = s->waiting.erase(it); dropped = true; }
         else ++it;
     }
+    return dropped;
 }
 
 /* Waits for the other threads of the session (s->lock held). false: the deadline has passed (negative: none) */
 static bool session_wait_others_locked(LdapSession *s, int64_t deadline)
 {
+    if (session_drop_ended_locked(s)) return true;
     if (!tt_cond_wait_look(&s->cond, &s->lock, deadline < 0 ? -1 : deadline * 1000000)) return false;
     session_drop_ended_locked(s);
     return true;

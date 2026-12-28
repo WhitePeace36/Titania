@@ -5,7 +5,7 @@
  *   enter/leave   under the object's lock; leave does nothing, and says false, for a thread that was already dropped
  *   drop_ended    under the object's lock: forgets the threads that have ended, calls gone(tid) for each
  *   wait_out      under the object's lock: until every thread has left or ended
- *   tt_cond_wait_look   the wait of a loop that calls drop_ended: an ended thread signals nothing, so look now and then
+ *   tt_cond_wait_look   wait on c until signalled, deadline passes, or a thread ends/suspends or ExitProcess runs
  */
 #ifndef TT_IO_THREADS_H
 #define TT_IO_THREADS_H
@@ -15,7 +15,8 @@
 #include <vector>
 
 extern bool tt_thread_tid_stopped(pid_t tid, bool suspended_too);
-static inline bool tt_cond_wait_look(pthread_cond_t *c, pthread_mutex_t *m, int64_t deadline_ns = -1);
+/* false: deadline_ns (CLOCK_MONOTONIC, negative: none) has passed. true: signalled, or a thread/exit state changed */
+extern bool tt_cond_wait_look(pthread_cond_t *c, pthread_mutex_t *m, int64_t deadline_ns = -1);
 
 struct tt_io_threads {
     std::vector<pid_t> tids;   /* (a thread may be in it more than once) */
@@ -46,20 +47,5 @@ struct tt_io_threads {
         }
     }
 };
-
-/* false: deadline_ns (CLOCK_MONOTONIC, negative: none) has passed. true: signalled, or 50 ms are over */
-static inline bool tt_cond_wait_look(pthread_cond_t *c, pthread_mutex_t *m, int64_t deadline_ns)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    int64_t now = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec, until = now + 50000000;
-    if (deadline_ns >= 0) {
-        if (now >= deadline_ns) return false;
-        until = std::min(until, deadline_ns);
-    }
-    ts = { (time_t)(until / 1000000000LL), (long)(until % 1000000000LL) };
-    pthread_cond_clockwait(c, m, CLOCK_MONOTONIC, &ts);
-    return true;
-}
 
 #endif

@@ -3180,6 +3180,7 @@ HANDLE tt_thread_create_nt(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
          * thread_list_remove needs) stop waiting for its id */
         tt_thread_end_stamp(t, nullptr);
         __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
+        tt_look_wake();
         tt_futex_wake((uint32_t *)&t->tid, INT32_MAX);
         if (t->counted) __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
         thread_list_remove(t);
@@ -3216,6 +3217,7 @@ HANDLE tt_thread_create_nt(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
                     __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
                     tt_obj_wake_locked(o);
                     tt_obj_unlock(o);
+                    tt_look_wake();
                     DWORD ktid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
                     if (ktid) {
                         tt_proclist_thread_remove(ktid);

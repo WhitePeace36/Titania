@@ -1910,7 +1910,10 @@ static void __attribute__((noreturn)) term_deferred_entry(void)
     tt_blocked_futex = 0;
     tt_unwind_guard = NULL;
     extern __thread uint32_t *tt_cond_wait_word;
+    extern __thread bool tt_look_in_wait;
+    extern uint32_t tt_look_waiters;
     if (uint32_t *cw = tt_cond_wait_word) { tt_cond_wait_word = NULL; __atomic_sub_fetch(cw, 1u, __ATOMIC_SEQ_CST); }
+    if (tt_look_in_wait) { tt_look_in_wait = false; __atomic_sub_fetch(&tt_look_waiters, 1u, __ATOMIC_SEQ_CST); }
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
     pthread_sigmask(SIG_BLOCK, &m, NULL);
     if (void *s = term_deferred_stk) { term_deferred_stk = NULL; tt_vm_hide_range(s, TERM_STK); }
@@ -2148,12 +2151,21 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         count_lock_out() : l(tt_nosuspend == 1 && tt_ns_blocked ? tt_count_lock_wait : NULL) { if (l) __atomic_sub_fetch(l, 2u, __ATOMIC_SEQ_CST); }
         ~count_lock_out() { if (l && tt_nosuspend == 1) __atomic_add_fetch(l, 2u, __ATOMIC_SEQ_CST); }   /* (0: it ends, term_deferred) */
     } count_out;
-    /* WT-2b: stopped asleep in tt_cond_clockwait: drop our waiter count while stopped so TerminateThread or SuspendThread leaves no stale wake */
+    /* WT-2b: stopped asleep in tt_cond_clockwait/tt_cond_wait_look: drop waiter counts while stopped so TerminateThread or SuspendThread leaves no stale wake */
     extern __thread uint32_t *tt_cond_wait_word;
+    extern __thread bool tt_look_in_wait;
+    extern uint32_t tt_look_waiters;
     struct cond_waiter_out {
         uint32_t *w;
-        cond_waiter_out() : w(tt_cond_wait_word) { if (w) { tt_cond_wait_word = NULL; __atomic_sub_fetch(w, 1u, __ATOMIC_SEQ_CST); } }
-        ~cond_waiter_out() { if (w) { __atomic_add_fetch(w, 1u, __ATOMIC_SEQ_CST); tt_cond_wait_word = w; } }
+        bool look;
+        cond_waiter_out() : w(tt_cond_wait_word), look(tt_look_in_wait) {
+            if (w) { tt_cond_wait_word = NULL; __atomic_sub_fetch(w, 1u, __ATOMIC_SEQ_CST); }
+            if (look) { tt_look_in_wait = false; __atomic_sub_fetch(&tt_look_waiters, 1u, __ATOMIC_SEQ_CST); }
+        }
+        ~cond_waiter_out() {
+            if (w) { __atomic_add_fetch(w, 1u, __ATOMIC_SEQ_CST); tt_cond_wait_word = w; }
+            if (look) { __atomic_add_fetch(&tt_look_waiters, 1u, __ATOMIC_SEQ_CST); tt_look_in_wait = true; }
+        }
     } cond_out;
     struct writer_out {
         uint32_t *n;
@@ -2210,7 +2222,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
      * SuspendThread can find this thread still here, and that suspender waits for its own ack */
     for (;;) {   /* susp_req changes on every SuspendThread and ResumeThread: the one word to wait on */
         uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
-        if (term_take(t, ucv, pe ? &pw : NULL)) { if (UC_PC(ucv) == (uintptr_t)term_deferred_entry) cond_out.w = NULL; return; }   /* (declared terminated while it was inside a region, or stopped with locks) */
+        if (term_take(t, ucv, pe ? &pw : NULL)) { if (UC_PC(ucv) == (uintptr_t)term_deferred_entry) { cond_out.w = NULL; cond_out.look = false; } return; }   /* (declared terminated while it was inside a region, or stopped with locks) */
         __atomic_store_n(&t->susp_ack, r, __ATOMIC_RELEASE);
         if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) <= 0) break;   /* (resumed: nobody waits for its stop) */
         futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
@@ -2433,6 +2445,75 @@ void tt_cond_wake(pthread_cond_t *c, bool all)
     uint32_t *w = (uint32_t *)c;
     __atomic_add_fetch(&w[0], 1u, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&w[1], __ATOMIC_SEQ_CST)) syscall(SYS_futex, &w[0], FUTEX_WAKE_PRIVATE, all ? INT32_MAX : 1, NULL, NULL, 0);
+}
+/* Event-driven tt_cond_wait_look: sleeps on both c and look_epoch (futex_waitv) with zero 50 ms idle polling.
+ * Predicates (tt_thread_tid_stopped, tt_process_only_exiter, etc.) arm tl_look_epoch before reading state;
+ * thread exit/termination/suspend and ExitProcess transitions bump look_epoch via tt_look_wake(). */
+static uint32_t look_epoch = 1;
+uint32_t tt_look_waiters;
+static __thread uint32_t tl_look_epoch;
+static __thread bool tl_look_armed;
+__thread bool tt_look_in_wait;
+void tt_look_arm(void)
+{
+    if (!tl_look_armed) {
+        tl_look_epoch = __atomic_load_n(&look_epoch, __ATOMIC_ACQUIRE);
+        tl_look_armed = true;
+    }
+}
+void tt_look_wake(void)
+{
+    __atomic_add_fetch(&look_epoch, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&tt_look_waiters, __ATOMIC_SEQ_CST))
+        syscall(SYS_futex, &look_epoch, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
+}
+bool tt_cond_wait_look(pthread_cond_t *c, pthread_mutex_t *m, int64_t deadline_ns)
+{
+    const bool armed = tl_look_armed;
+    uint32_t epoch = armed ? tl_look_epoch : __atomic_load_n(&look_epoch, __ATOMIC_ACQUIRE);
+    tl_look_armed = false;
+    if (deadline_ns >= 0) {
+        struct timespec now_ts;
+        clock_gettime(CLOCK_MONOTONIC, &now_ts);
+        int64_t now = (int64_t)now_ts.tv_sec * 1000000000LL + now_ts.tv_nsec;
+        if (now >= deadline_ns) return false;
+    }
+    if (armed && __atomic_load_n(&look_epoch, __ATOMIC_ACQUIRE) != epoch) return true;
+    uint32_t *w = (uint32_t *)c;
+    uint32_t seq = __atomic_load_n(&w[0], __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(m);
+    tt_nosuspend_enter();
+    __atomic_add_fetch(&w[1], 1u, __ATOMIC_SEQ_CST);
+    tt_cond_wait_word = &w[1];
+    __atomic_add_fetch(&tt_look_waiters, 1u, __ATOMIC_SEQ_CST);
+    tt_look_in_wait = true;
+    tt_nosuspend_leave();
+    struct { uint64_t val, uaddr; uint32_t flags, reserved; } fv[2] = {
+        { seq, (uintptr_t)&w[0], 2 /* FUTEX_32 */ | FUTEX_PRIVATE_FLAG, 0 },
+        { epoch, (uintptr_t)&look_epoch, 2 /* FUTEX_32 */ | FUTEX_PRIVATE_FLAG, 0 },
+    };
+    int64_t end[2] = { deadline_ns / 1000000000LL, deadline_ns % 1000000000LL };   /* __kernel_timespec, 32-bit processes too */
+    long r;
+    int e = 0;
+    { tt_known_wait known; r = syscall(SYS_futex_waitv, fv, 2u, 0u, deadline_ns >= 0 ? end : NULL, CLOCK_MONOTONIC); if (r < 0) e = errno; }
+    tt_nosuspend_enter();
+    tt_look_in_wait = false;
+    __atomic_sub_fetch(&tt_look_waiters, 1u, __ATOMIC_SEQ_CST);
+    tt_cond_wait_word = NULL;
+    __atomic_sub_fetch(&w[1], 1u, __ATOMIC_SEQ_CST);
+    tt_nosuspend_leave();
+    pthread_mutex_lock(m);
+    if (r < 0 && e != EAGAIN && e != EINTR && e != ETIMEDOUT &&
+        __atomic_load_n(&w[0], __ATOMIC_ACQUIRE) == seq &&
+        __atomic_load_n(&look_epoch, __ATOMIC_ACQUIRE) == epoch) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t now = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec, until = now + 50000000LL;
+        if (deadline_ns >= 0 && deadline_ns < until) until = deadline_ns;
+        ts = { (time_t)(until / 1000000000LL), (long)(until % 1000000000LL) };
+        pthread_cond_clockwait(c, m, CLOCK_MONOTONIC, &ts);
+    }
+    return true;
 }
 /* recursive mutexes that are regions all the same: the loader lock (its calls into the program are tt::AppCall),
  * the function-table lock of the unwinder (a suspender walks its target's stack), the registry, the console */
@@ -2679,7 +2760,9 @@ void tt_special_apc_tick(void) {}
  * to be stopped by a signal for it (gen: the request it has to acknowledge). */
 bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
 {
-    if (__atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) != 0 || t->suspended) {
+    int prev_susp = __atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL);
+    tt_look_wake();
+    if (prev_susp != 0 || t->suspended) {
         asleep_stop *a = asleep_find(t);
         if (!a) return false;
         asleep_drop(a);   /* stopped in its sleep: whoever stops it once more may want it in the handler (TerminateThread, ExitProcess) */
