@@ -356,8 +356,11 @@ static void test_dcomp_scratch_reuse(void)
     pfn_DCompositionCreateDevice2 create_dc2 = dc_mod ? (pfn_DCompositionCreateDevice2)(void *)GetProcAddress(dc_mod, "DCompositionCreateDevice2") : NULL;
     PFN_D3D11_CREATE_DEVICE create11 = d11_mod ? (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(d11_mod, "D3D11CreateDevice") : NULL;
     pfn_DcompTest hook = dc_mod ? (pfn_DcompTest)(void *)GetProcAddress(dc_mod, "TitaniaDcompTest") : NULL;
-    CHECK(create_dc2 && create11 && hook && hook(0) >= 0);
-    if (!create_dc2 || !create11 || !hook || hook(0) < 0) return;
+    CHECK(create_dc2 && hook && hook(0) >= 0);
+    if (!create_dc2 || !hook || hook(0) < 0) return;
+    if (!d11_mod) { printf("H8HP-3 SKIP: no d3d11.dll\n"); return; }
+    CHECK(create11 != NULL);
+    if (!create11) return;
 
     ID3D11Device *dev = NULL; ID3D11DeviceContext *ctx = NULL;
     HRESULT hr11 = create11(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx);
@@ -535,8 +538,11 @@ static void test_dcomp_animator_suspend(void)
     pfn_DCompositionCreateDevice2 create_dc2 = dc_mod ? (pfn_DCompositionCreateDevice2)(void *)GetProcAddress(dc_mod, "DCompositionCreateDevice2") : NULL;
     PFN_D3D11_CREATE_DEVICE create11 = d11_mod ? (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(d11_mod, "D3D11CreateDevice") : NULL;
     pfn_DcompTest hook = dc_mod ? (pfn_DcompTest)(void *)GetProcAddress(dc_mod, "TitaniaDcompTest") : NULL;
-    CHECK(create_dc2 && create11 && hook && hook(0) >= 0);
-    if (!create_dc2 || !create11 || !hook || hook(0) < 0) return;
+    CHECK(create_dc2 && hook && hook(0) >= 0);
+    if (!create_dc2 || !hook || hook(0) < 0) return;
+    if (!d11_mod) { printf("H8E-8 SKIP: no d3d11.dll\n"); return; }
+    CHECK(create11 != NULL);
+    if (!create11) return;
 
     ID3D11Device *dev = NULL; ID3D11DeviceContext *ctx = NULL;
     HRESULT hr = create11(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx);
@@ -635,6 +641,7 @@ static void test_dcomp_animator_suspend(void)
     ID3D11DeviceContext_Release(ctx);
     ID3D11Device_Release(dev);
     DestroyWindow(w);
+    if (!fails) printf("TEST_H8_W1A_GFX_1440 SUSPEND OK\n");
 }
 
 int main(int argc, char **argv)
@@ -642,7 +649,6 @@ int main(int argc, char **argv)
     const char *mode = argc > 1 ? argv[1] : "core";
     if (!strcmp(mode, "suspend")) {
         test_dcomp_animator_suspend();
-        if (!fails) printf("TEST_H8_W1A_GFX_1440 SUSPEND OK\n");
     } else if (!strcmp(mode, "glass")) {
         test_glass_hook_and_reload();
         if (!fails) printf("TEST_H8_W1A_GFX_1440 GLASS OK\n");

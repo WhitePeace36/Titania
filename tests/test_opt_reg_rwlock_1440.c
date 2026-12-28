@@ -70,7 +70,7 @@ static void test_locate_links_and_paths(void)
          * so we don't depend on the user SID string. */
         HKEY hlm_tgt = NULL;
         LONG rlm = RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\TitaniaOptRegRwlock1440LinkTarget\\Sub",
-                                   0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &hlm_tgt, NULL);
+                                   0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS | KEY_WOW64_64KEY, NULL, &hlm_tgt, NULL);
         if (rlm == ERROR_SUCCESS && hlm_tgt) {
             DWORD lv = 0x51A11440u;
             CHECK(RegSetValueExW(hlm_tgt, L"LinkVal", 0, REG_DWORD, (const BYTE *)&lv, sizeof(lv)) == ERROR_SUCCESS,
@@ -120,8 +120,8 @@ static void test_locate_links_and_paths(void)
                                 KEY_ALL_ACCESS, NULL, &hdup, NULL);
             CHECK(r == ERROR_ALREADY_EXISTS && hdup == NULL, "duplicate create link r=%ld", r);
 
-            RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\TitaniaOptRegRwlock1440LinkTarget\\Sub");
-            RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\TitaniaOptRegRwlock1440LinkTarget");
+            RegDeleteKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\TitaniaOptRegRwlock1440LinkTarget\\Sub", KEY_WOW64_64KEY, 0);
+            RegDeleteKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\TitaniaOptRegRwlock1440LinkTarget", KEY_WOW64_64KEY, 0);
         }
         {
             typedef LONG (WINAPI *fn_NtDeleteKey)(HANDLE);

@@ -5,7 +5,7 @@
 set -u
 unset TT_RUN_LOCKED TITANIA_TEST_QUIET TITANIA_TEST_BUILD   # of the runner that starts this
 cd "$(dirname "$0")/.." || exit 1
-CASES="pool groups limit limit1 limit_early verdicts end filter sandbox start refuse corpus_sh sockets makefile affected maps script_cases"
+CASES="pool groups limit limit1 limit_early verdicts end filter sandbox start refuse corpus_sh sockets makefile affected_map affected_cli maps script_cases"
 _ns=${TITANIA_TEST_NO_SANDBOX-}; TITANIA_TEST_NO_SANDBOX=1; . tests/in_sandbox.sh; [ -n "$_ns" ] || unset TITANIA_TEST_NO_SANDBOX   # (it starts no Titania)
 T=$(mktemp -d) || exit 1
 fails=0
@@ -642,14 +642,14 @@ ck "Makefile -j4 TEST_JOBS=1: 1" '[ "$(mj make -j4 TEST_JOBS=1)" = 1 ]'
 ck "Makefile TITANIA_TEST_JOBS=5 in the environment: 5" '[ "$(mj TITANIA_TEST_JOBS=5 make -j4)" = 5 ]'
 }
 
-affected() {
-# 5. tests/affected.py parses both run and run_serial cleanly
+affected_map() {
+# 5a. tests/affected.py runner/map/source scans (run/run_serial, picked, affected.map, markers, unused tests)
 py_chk=$(python3 -I - <<'EOF'
-import contextlib, io, os, re, subprocess, sys
+import glob, re, sys
 sys.path.insert(0, 'tests')
 import affected as a
-idx = a.Index(); a.Index = lambda: idx
-txt, ents, labels = idx.runner, idx.entries, idx.labels
+txt = a.read('tests/run_tests.sh')
+ents, _ = a.parse_runner(txt)
 names = {e['name'] for e in ents}
 assert any(n.startswith('sync (') for n in names), 'sync (run_serial) missing'
 assert any(n.startswith('kernelext (') for n in names), 'kernelext (run_serial) missing'
@@ -660,6 +660,7 @@ short = [n for n in re.findall(r'picked "([^"$]+)"', txt) if n not in names]
 assert not short, f'picked with a name no run line has: {short}'
 # bug NETST-5: 690 places of the map named tests that no run line has ("sockasync" for "async sockets"): each alternative selects one
 def alternatives(p):
+    if '(' not in p: return set(p.split('|')) if '|' in p else (p,)
     m = re.search(r'\(([^()]*)\)(\??)', p.replace('\\(', '\1').replace('\\)', '\2'))
     if not m: return set(p.split('|'))
     q = m.string
@@ -675,7 +676,6 @@ assert not (bad := re.findall(r'\n *run\w* "(?:[^"\\]|\\.)*" "[^"]*SKIP[^"]*"', 
 # `! command` as a statement never fails under set -e
 assert not (bad := re.findall(r'\n *! (?!.*(?:&&|\|\|)).*', txt)), f'"! command" never fails under set -e: {bad}'
 # a program that prints its FAIL verdict and ends with 0 (bug: files, vkinfo)
-import glob
 for f in glob.glob('tests/*.c') + glob.glob('tests/*.cpp'):
     bad = re.findall(r'printf\([^\n]*\? "[^"\n]* OK[^"\n]*" : "[^"\n]*FAIL[^"\n]*"\);\s*return 0;', a.read(f))
     assert not bad, f'{f}: prints FAIL, returns 0: {bad}'
@@ -685,11 +685,29 @@ code = '\n'.join(l for l in txt.split('\n') if not l.lstrip().startswith('#'))
 used = {a.norm_ref(r) for r in a.REFS.findall(code)}
 used |= {x for r in list(used) if r.startswith('tests/') for x in a.script_refs(r, set())}
 used = {r.rsplit('/', 1)[-1] for r in used}
-tests = idx.tests
+tests, _, _ = a.parse_make(a.read('Makefile'))
 bad = [t for t in tests if t + '.exe' not in used and t not in NOT_RUN]
 assert not bad, f'built but never run: {bad}'
 bad = [t for t in NOT_RUN if t not in tests or t + '.exe' in used]
 assert not bad, f'on the not-run list without need: {bad}'
+print(f'AFFECTED_MAP_OK count={len(ents)}')
+EOF
+)
+ck "affected.py parses run/run_serial entries and validates affected.map" 'printf "%s\n" "$py_chk" | grep -q "AFFECTED_MAP_OK"' || printf '%s\n' "$py_chk"
+}
+
+affected_cli() {
+# 5b. tests/affected.py CLI selection, --smoke, and --diff-symbols
+py_chk=$(python3 -I - <<'EOF'
+import contextlib, io, os, re, subprocess, sys
+# Overlap the two real CLI subprocesses with in-process Index() construction so wall time stays ~2 s.
+p_smoke = subprocess.Popen([sys.executable, '-I', 'tests/affected.py', '--smoke'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+p_ds = subprocess.Popen([sys.executable, '-I', 'tests/affected.py', '--diff-symbols', '--base', 'HEAD', '--files', 'src/sync.cpp'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+sys.path.insert(0, 'tests')
+import affected as a
+idx = a.Index(); a.Index = lambda: idx
+rules = a.load_map(); a.load_map = lambda: rules
+names = {e['name'] for e in idx.entries}
 # bug: a script that no run line uses, and the helper that the scripts source, selected only this self-test (names in two parts: a name
 # spelled out here would select it)
 def selects(f):
@@ -704,11 +722,13 @@ def run_cli(*args):
     sys.argv = ['affected.py', *args]; o = io.StringIO()
     with contextlib.redirect_stdout(o), contextlib.redirect_stderr(io.StringIO()): a.main()
     return o.getvalue().strip()
-def run_sub(*args):
-    return subprocess.check_output([sys.executable, '-I', 'tests/affected.py', *args], stderr=subprocess.DEVNULL, text=True).strip()
+def finish_sub(p):
+    out, _ = p.communicate()
+    assert p.returncode == 0, f'affected.py subprocess failed rc={p.returncode}'
+    return out.strip()
 for p in a.SMOKE_PATTERNS:
     assert any(re.search(p, n) for n in names), f'SMOKE_PATTERNS entry matches no run() line: {p}'
-sm_re = run_sub('--smoke')
+sm_re = finish_sub(p_smoke)
 assert sm_re not in ('', 'FULL', 'NONE') and re.compile(sm_re), f'bad --smoke regex: {sm_re[:120]}'
 sm_hits = [n for n in names if re.search(sm_re, n)]
 for want in ('vm (', 'addrspace (', 'hello (', 'seh (', 'seh32 (', 'sync (', 'ac_probes_527 (', 'vkinfo (', 'test_sound_clock_1440 (', 'comrt ('):
@@ -800,16 +820,16 @@ assert 'VirtualAlloc' not in shits, f'symbol_hits failed to filter ubiquitous Vi
 # --diff-symbols never emits FULL even for core files (while default mode stays FULL; 1st core via real CLI subprocess)
 for i, (core, mod) in enumerate((('src/sync.cpp', 'sync ('), ('src/seh.cpp', 'seh ('), ('src/kernel32_vm.cpp', 'vm ('), ('src/ntdll.cpp', 'ntdll ('), ('include/titania.h', 'vm ('))):
     assert selects(core) == 'FULL', f'default mode regressed for {core}'
-    ds = (run_sub if i == 0 else run_cli)('--diff-symbols', '--base', 'HEAD', '--files', core)
+    ds = finish_sub(p_ds) if i == 0 else run_cli('--diff-symbols', '--base', 'HEAD', '--files', core)
     assert ds not in ('', 'FULL', 'NONE'), f'--diff-symbols emitted {ds} for {core}'
     ds_hits = [n for n in names if re.search(ds, n)]
     assert any(n.startswith(mod) for n in ds_hits), f'--diff-symbols for {core} missing {mod}'
     assert all(n in ds_hits for n in sm_hits), f'--diff-symbols for {core} missing smoke entries'
 assert run_cli('--diff-symbols', '--files', 'README.md') == 'NONE', '--diff-symbols for NONE file should be NONE'
-print(f'AFFECTED_OK count={len(ents)}')
+print(f'AFFECTED_CLI_OK count={len(idx.entries)}')
 EOF
 )
-ck "affected.py parses run and run_serial entries" 'printf "%s\n" "$py_chk" | grep -q "AFFECTED_OK"' || printf '%s\n' "$py_chk"
+ck "affected.py CLI selection, --smoke, and --diff-symbols" 'printf "%s\n" "$py_chk" | grep -q "AFFECTED_CLI_OK"' || printf '%s\n' "$py_chk"
 }
 
 maps() {

@@ -881,12 +881,17 @@ static void send_then_fail(server_t *sv)
     WinHttpCloseHandle(r); WinHttpCloseHandle(con); WinHttpCloseHandle(ses);
 }
 
-int main(int argc, char **argv)   /* "nopsl": only suffixes(), under TITANIA_TEST_NO_PSL */
+int main(int argc, char **argv)   /* "all" (default), "winhttp", "wininet", or "nopsl" (under TITANIA_TEST_NO_PSL) */
 {
     WSADATA w;
     server_t sv[2];
     HANDLE t[2];
-    BOOL nopsl = argc > 1 && !strcmp(argv[1], "nopsl");
+    const char *mode = argc > 1 ? argv[1] : "all";
+    BOOL nopsl = !strcmp(mode, "nopsl");
+    BOOL do_http = nopsl || !strcmp(mode, "all") || !strcmp(mode, "winhttp");
+    BOOL do_inet = nopsl || !strcmp(mode, "all") || !strcmp(mode, "wininet");
+    CHECK(do_http || do_inet, "unknown mode: %s", mode);
+    if (!do_http && !do_inet) return 1;
     setvbuf(stdout, NULL, _IONBF, 0);
     CHECK(!WSAStartup(MAKEWORD(2, 2), &w), "WSAStartup");
     for (int i = 0; i < 2; i++) {
@@ -901,26 +906,30 @@ int main(int argc, char **argv)   /* "nopsl": only suffixes(), under TITANIA_TES
         CHECK(t[i], "CreateThread accept");
     }
     sv[0].peer = sv[1].port; sv[1].peer = sv[0].port;
-    HMODULE m = LoadLibraryA("wininet.dll");
-    i_open = (void *)GetProcAddress(m, "InternetOpenA");
-    i_open_url = (void *)GetProcAddress(m, "InternetOpenUrlA");
-    i_read = (void *)GetProcAddress(m, "InternetReadFile");
-    i_close = (void *)GetProcAddress(m, "InternetCloseHandle");
-    i_set_cookie = (void *)GetProcAddress(m, "InternetSetCookieA");
-    i_get_cookie = (void *)GetProcAddress(m, "InternetGetCookieA");
     held_in = CreateEventW(NULL, FALSE, FALSE, NULL); held_go = CreateEventW(NULL, FALSE, FALSE, NULL);
 
-    if (!nopsl) {
-        run(FALSE, &sv[0], &sv[1]);
-        cookies(FALSE, &sv[0], &sv[1]); cookie_domains(FALSE, &sv[0]);
-        send_then_fail(&sv[0]);
-        limits(FALSE, &sv[0]);
+    if (do_http) {
+        if (!nopsl) {
+            run(FALSE, &sv[0], &sv[1]);
+            cookies(FALSE, &sv[0], &sv[1]); cookie_domains(FALSE, &sv[0]);
+            send_then_fail(&sv[0]);
+            limits(FALSE, &sv[0]);
+        }
+        suffixes(FALSE, &sv[0], !nopsl);
     }
-    suffixes(FALSE, &sv[0], !nopsl);
-    CHECK(i_open && i_open_url && i_read && i_close && i_set_cookie && i_get_cookie, "wininet exports");
-    if (i_open && i_open_url && i_read && i_close && i_set_cookie && i_get_cookie) {
-        if (!nopsl) { run(TRUE, &sv[0], &sv[1]); cookies(TRUE, &sv[0], &sv[1]); cookie_domains(TRUE, &sv[0]); limits(TRUE, &sv[0]); }
-        suffixes(TRUE, &sv[0], !nopsl);
+    if (do_inet) {
+        HMODULE m = LoadLibraryA("wininet.dll");
+        i_open = (void *)GetProcAddress(m, "InternetOpenA");
+        i_open_url = (void *)GetProcAddress(m, "InternetOpenUrlA");
+        i_read = (void *)GetProcAddress(m, "InternetReadFile");
+        i_close = (void *)GetProcAddress(m, "InternetCloseHandle");
+        i_set_cookie = (void *)GetProcAddress(m, "InternetSetCookieA");
+        i_get_cookie = (void *)GetProcAddress(m, "InternetGetCookieA");
+        CHECK(i_open && i_open_url && i_read && i_close && i_set_cookie && i_get_cookie, "wininet exports");
+        if (i_open && i_open_url && i_read && i_close && i_set_cookie && i_get_cookie) {
+            if (!nopsl) { run(TRUE, &sv[0], &sv[1]); cookies(TRUE, &sv[0], &sv[1]); cookie_domains(TRUE, &sv[0]); limits(TRUE, &sv[0]); }
+            suffixes(TRUE, &sv[0], !nopsl);
+        }
     }
 
     for (int i = 0; i < 2; i++) {
