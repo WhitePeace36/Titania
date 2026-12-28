@@ -5241,12 +5241,18 @@ struct ReDropTarget final : tt::Com<ReDropTarget, tt_tom::IDropTarget_> {
         if (!pDataObj || !tt_probe_com_iface(pDataObj, 6, true)) return (HRESULT)0x80070057;
         if (readonly(&ts_->editor)) return 0;
 
-        struct DropStage { tt_tom::FORMATETC_ fe; tt_tom::STGMEDIUM_ stg; };
-        auto *st = static_cast<DropStage *>(tt_heap_alloc(sizeof(DropStage), true));
+        struct DropStage {
+            tt_tom::FORMATETC_ fe{};
+            tt_tom::STGMEDIUM_ stg{};
+            std::string rtf;
+            std::u16string text;
+        };
+        auto *st = new (std::nothrow) DropStage();
         if (!st) return (HRESULT)0x8007000E;
-        tt::UnwindUndo st_u(st, tt_heap_free);
+        tt::UnwindUndo st_u(st, [](void *x) { delete static_cast<DropStage *>(x); });
         auto try_get = [&](WORD cf) -> bool {
-            memset(st, 0, sizeof(*st));
+            memset(&st->fe, 0, sizeof(st->fe));
+            memset(&st->stg, 0, sizeof(st->stg));
             st->fe.cfFormat = cf;
             st->fe.dwAspect = 1;
             st->fe.lindex = -1;
@@ -5258,8 +5264,6 @@ struct ReDropTarget final : tt::Com<ReDropTarget, tt_tom::IDropTarget_> {
             return false;
         };
 
-        std::string rtf;
-        std::u16string text;
         bool have_text = false;
         if ((ts_->editor.text_mode & TM_RICHTEXT)) {
             UINT cf_rtf = rtf_format();
@@ -5268,28 +5272,28 @@ struct ReDropTarget final : tt::Com<ReDropTarget, tt_tom::IDropTarget_> {
                 SIZE_T bytes = tt_GlobalSize(g);
                 if (const char *p = static_cast<const char *>(tt_GlobalLock(g))) {
                     size_t rlen = 0;
-                    if (tt_safe_strnlen(p, 1, bytes, &rlen) && tt::try_str_reset_resize(rtf, rlen)) {
-                        if (rlen && !tt_peek_copy(rtf.data(), p, rlen)) rtf.clear();
+                    if (tt_safe_strnlen(p, 1, bytes, &rlen) && tt::try_str_reset_resize(st->rtf, rlen)) {
+                        if (rlen && !tt_peek_copy(st->rtf.data(), p, rlen)) st->rtf.clear();
                     }
                     tt_GlobalUnlock(g);
                 }
                 release_stg(st->stg);
             }
         }
-        if (rtf.empty() && try_get(13 /* CF_UNICODETEXT */)) {
+        if (st->rtf.empty() && try_get(13 /* CF_UNICODETEXT */)) {
             HANDLE g = st->stg.h;
             SIZE_T bytes = tt_GlobalSize(g);
             if (const char16_t *p = static_cast<const char16_t *>(tt_GlobalLock(g))) {
                 size_t wmax = bytes / sizeof(char16_t), wlen = 0;
-                if (tt_safe_wcsnlen(reinterpret_cast<const WCHAR *>(p), wmax, &wlen) && tt::try_str_reset_resize(text, wlen)) {
-                    if (!wlen || tt_peek_copy(text.data(), p, wlen * sizeof(char16_t))) have_text = true;
-                    else text.clear();
+                if (tt_safe_wcsnlen(reinterpret_cast<const WCHAR *>(p), wmax, &wlen) && tt::try_str_reset_resize(st->text, wlen)) {
+                    if (!wlen || tt_peek_copy(st->text.data(), p, wlen * sizeof(char16_t))) have_text = true;
+                    else st->text.clear();
                 }
                 tt_GlobalUnlock(g);
             }
             release_stg(st->stg);
         }
-        if (rtf.empty() && !have_text && try_get(1 /* CF_TEXT */)) {
+        if (st->rtf.empty() && !have_text && try_get(1 /* CF_TEXT */)) {
             HANDLE g = st->stg.h;
             SIZE_T bytes = tt_GlobalSize(g);
             if (const char *p = static_cast<const char *>(tt_GlobalLock(g))) {
@@ -5297,7 +5301,7 @@ struct ReDropTarget final : tt::Com<ReDropTarget, tt_tom::IDropTarget_> {
                 std::string astr;
                 if (tt_safe_strnlen(p, 1, bytes, &alen) && tt::try_str_reset_resize(astr, alen)) {
                     if (!alen || tt_peek_copy(astr.data(), p, alen)) {
-                        text = tt_acp_to_u16(astr);
+                        st->text = tt_acp_to_u16(astr);
                         have_text = true;
                     }
                 }
@@ -5305,17 +5309,17 @@ struct ReDropTarget final : tt::Com<ReDropTarget, tt_tom::IDropTarget_> {
             }
             release_stg(st->stg);
         }
-        st_u.end();
-        tt_heap_free(st);
 
-        if (!rtf.empty() && is_rtf(rtf.data(), rtf.size())) {
-            load_rtf(&ts_->editor, rtf.data(), rtf.size(), true, true);
+        if (!st->rtf.empty() && is_rtf(st->rtf.data(), st->rtf.size())) {
+            load_rtf(&ts_->editor, st->rtf.data(), st->rtf.size(), true, true);
             ts_->editor.modified = true;
             *pdwEffect = pick_effect(grfKeyState, allowed);
         } else if (have_text) {
-            insert_text(&ts_->editor, text, true, false, true);
+            insert_text(&ts_->editor, st->text, true, false, true);
             *pdwEffect = pick_effect(grfKeyState, allowed);
         }
+        st_u.end();
+        delete st;
         if (*pdwEffect) {
             ts_->editor.dirty = true;
             if (auto fn = ts_host_slot(ts_->host, &re_ITextHostVtbl::TxViewChange)) { tt::AppCall app; fn(ts_->host, TRUE); }

@@ -3995,10 +3995,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
     if (!ai || !vk_read_val(ai, &ai_snap)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
     if (__builtin_expect(!ai_snap.pNext, 1)) {
         VkDeviceMemory local_h = VK_NULL_HANDLE;
-        VkResult r = real_fn(dev, &ai_snap, NULL, &local_h);
+        VkResult r;
+        { vk_nosuspend ns; r = real_fn(dev, &ai_snap, NULL, &local_h); }
         if (__builtin_expect(r != VK_SUCCESS, 0)) { zero_out(); return r; }
         if (!tt_poke_copy(out, &local_h, sizeof local_h)) {
-            if (auto dfn = __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE)) dfn(dev, local_h, NULL);
+            if (auto dfn = __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, local_h, NULL); }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         return r;
@@ -4023,10 +4024,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
     }
     if (last_mod < 0) {
         VkDeviceMemory local_h = VK_NULL_HANDLE;
-        VkResult r = real_fn(dev, &ai_snap, NULL, &local_h);
+        VkResult r;
+        { vk_nosuspend ns; r = real_fn(dev, &ai_snap, NULL, &local_h); }
         if (__builtin_expect(r != VK_SUCCESS, 0)) { zero_out(); return r; }
         if (!tt_poke_copy(out, &local_h, sizeof local_h)) {
-            if (auto dfn = __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE)) dfn(dev, local_h, NULL);
+            if (auto dfn = __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, local_h, NULL); }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         return r;
@@ -4148,7 +4150,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
     *tail = after_last;
 
     VkDeviceMemory mem_h = VK_NULL_HANDLE;
-    VkResult r = real_fn(dev, &c, NULL, &mem_h);
+    VkResult r;
+    { vk_nosuspend ns; r = real_fn(dev, &c, NULL, &mem_h); }
     if (r != VK_SUCCESS) {
         cleanup_imp(); zero_out();
         return r;
@@ -4157,7 +4160,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
     if (!tt_poke_copy(out, &mem_h, sizeof mem_h)) {
         if (meta.imp_fd_keep >= 0) { close(meta.imp_fd_keep); meta.imp_fd_keep = -1; }
         if (meta.imp_nt_pin) { tt_object_handle_unpin(meta.imp_nt_pin); meta.imp_nt_pin = nullptr; }
-        if (auto dfn = __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE)) dfn(dev, mem_h, NULL);
+        if (auto dfn = __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, mem_h, NULL); }
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     if (track_mem && mem_h != VK_NULL_HANDLE) {

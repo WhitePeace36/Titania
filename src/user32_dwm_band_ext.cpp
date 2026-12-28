@@ -508,7 +508,7 @@ static WINAPI BOOL tt_GetWindowCompositionAttribute(HWND hwnd, void *pAttrData)
         return FALSE;
     }
     memcpy(&d, pAttrData, sizeof(d));
-    if (d.Attrib == 0u || d.Attrib > 64u || d.cbData > 65536u) {
+    if (d.Attrib == 0u || d.Attrib > 64u) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }

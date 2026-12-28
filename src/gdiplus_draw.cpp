@@ -16,6 +16,7 @@
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include <new>
 
@@ -1347,9 +1348,11 @@ GpStatus gp::stroke_device(GpGraphics *g, const GpPen *pen, const std::vector<Po
 }
 GpStatus gp::stroke_world(GpGraphics *g, const GpPen *pen, const GpPointF *pts, INT n, bool closed)
 {
+    if (n < 0) return InvalidParameter;
     GpMatrix dm = device_matrix(g);
     std::vector<Poly> figs(1);
-    figs[0].resize(n);
+    if (!tt::try_vec_grow(figs[0], (size_t)n)) return OutOfMemory;
+    figs[0].resize((size_t)n);
     for (INT i = 0; i < n; i++) figs[0][i] = xf(dm, pts[i].X, pts[i].Y);
     return stroke_device(g, pen, figs, { closed }, pen_width(g, pen, dm));
 }

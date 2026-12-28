@@ -1728,8 +1728,7 @@ bool set_item(listview *v, const LVITEMW_ *li_in, bool ansi)
         return true;
     }
     UINT changed = 0;
-    std::u16string nt = (li->mask & LVIF_TEXT) ? lv_text_in(li->pszText, ansi) : it.text;
-    if ((li->mask & LVIF_TEXT) && (li->pszText == LPSTR_TEXTCALLBACK_ || it.cb || nt != it.text)) changed |= LVIF_TEXT;
+    if ((li->mask & LVIF_TEXT) && (li->pszText == LPSTR_TEXTCALLBACK_ || it.cb || lv_text_in(li->pszText, ansi) != it.text)) changed |= LVIF_TEXT;
     if ((li->mask & LVIF_IMAGE) && li->iImage != it.image) changed |= LVIF_IMAGE;
     if ((li->mask & LVIF_PARAM) && li->lParam != it.lparam) changed |= LVIF_PARAM;
     if ((li->mask & LVIF_INDENT) && li->iIndent != it.indent) changed |= LVIF_INDENT;

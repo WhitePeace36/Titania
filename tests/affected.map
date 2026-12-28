@@ -20081,3 +20081,24 @@ src/xaudio2_fx.cpp                    ^test_h27_com_media_1440\b
 src/wgi.cpp                           ^test_h27_com_media_1440\b
 src/winmm_wave.cpp                    ^test_h27_com_media_1440\b
 tests/test_h27_com_media_1440.c       ^test_h27_com_media_1440\b
+
+# test_h28_wsi_gfx_ui_1440: Bug Hunt 28 WSI/GFX/2D/UI
+src/wic.cpp                           ^test_h28_wsi_gfx_ui_1440\b
+gen/gen_vulkan.py                     ^test_h28_wsi_gfx_ui_1440\b
+src/vulkan.cpp                        ^test_h28_wsi_gfx_ui_1440\b
+gen/gen_opengl.py                     ^test_h28_wsi_gfx_ui_1440\b
+src/opengl.cpp                        ^test_h28_wsi_gfx_ui_1440\b
+src/d3dkmt.cpp                        ^test_h28_wsi_gfx_ui_1440\b
+src/gdi_text.cpp                      ^test_h28_wsi_gfx_ui_1440\b
+src/gdiplus_draw.cpp                  ^test_h28_wsi_gfx_ui_1440\b
+src/dwrite_text.cpp                   ^test_h28_wsi_gfx_ui_1440\b
+src/controls.cpp                      ^test_h28_wsi_gfx_ui_1440\b
+src/richedit.cpp                      ^test_h28_wsi_gfx_ui_1440\b
+src/listview.cpp                      ^test_h28_wsi_gfx_ui_1440\b
+src/treeview.cpp                      ^test_h28_wsi_gfx_ui_1440\b
+src/win32u_ext.cpp                    ^test_h28_wsi_gfx_ui_1440\b
+src/imm.cpp                           ^test_h28_wsi_gfx_ui_1440\b
+src/user32_geom.cpp                   ^test_h28_wsi_gfx_ui_1440\b
+src/user32_ui_ext.cpp                 ^test_h28_wsi_gfx_ui_1440\b
+src/user32_dwm_band_ext.cpp           ^test_h28_wsi_gfx_ui_1440\b
+tests/test_h28_wsi_gfx_ui_1440.c      ^test_h28_wsi_gfx_ui_1440\b

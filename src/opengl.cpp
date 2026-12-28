@@ -506,14 +506,21 @@ static void gl_import_mem_win32(GLuint memory, GLuint64 size, GLenum handleType,
     if (!imp_fd || (void *)imp_fd == (void *)gl_noop) { gl_set_pending_error(GL_INVALID_OPERATION); return; }
     /* Mesa's _mesa_ImportMemoryFdEXT returns silently without closing fd if memory was not created. */
     auto is_mem = __atomic_load_n(&p_glIsMemoryObjectEXT, __ATOMIC_ACQUIRE);
-    if (is_mem && (void *)is_mem != (void *)gl_noop && !is_mem(memory)) {
-        gl_set_pending_error(GL_INVALID_OPERATION); return;
+    if (is_mem && (void *)is_mem != (void *)gl_noop) {
+        GLboolean ok;
+        { tt::NoSuspend ns; ok = is_mem(memory); }
+        if (!ok) { gl_set_pending_error(GL_INVALID_OPERATION); return; }
     }
     int fd = tt_kmt_dup_vk_memory_fd(handle, (const WCHAR *)name, is_nt, nullptr, nullptr);
     if (fd < 0) { gl_set_pending_error(GL_INVALID_VALUE); return; }
-    gl_drain_drv_errors();
-    imp_fd(memory, size, 0x9586 /* GL_HANDLE_TYPE_OPAQUE_FD_EXT */, fd);
-    if (gl_drain_drv_errors() != GL_NO_ERROR) close(fd);
+    GLenum err;
+    {
+        tt::NoSuspend ns;
+        gl_drain_drv_errors();
+        imp_fd(memory, size, 0x9586 /* GL_HANDLE_TYPE_OPAQUE_FD_EXT */, fd);
+        err = gl_drain_drv_errors();
+    }
+    if (err != GL_NO_ERROR) close(fd);
 }
 static void wrap_glImportMemoryWin32HandleEXT(GLuint memory, GLuint64 size, GLenum handleType, void *handle)
 {
@@ -556,9 +563,21 @@ static void gl_import_sem_win32(GLuint semaphore, GLenum handleType, void *handl
     }
     auto imp_fd = __atomic_load_n(&p_glImportSemaphoreFdEXT, __ATOMIC_ACQUIRE);
     if (!imp_fd || (void *)imp_fd == (void *)gl_noop) { close(fd); gl_set_pending_error(GL_INVALID_OPERATION); return; }
-    gl_drain_drv_errors();
-    imp_fd(semaphore, 0x9586 /* GL_HANDLE_TYPE_OPAQUE_FD_EXT */, fd);
-    if (gl_drain_drv_errors() != GL_NO_ERROR) close(fd);
+    /* Mesa's _mesa_ImportSemaphoreFdEXT returns silently without closing fd if semaphore was not generated. */
+    auto is_sem = __atomic_load_n(&real_glIsSemaphoreEXT, __ATOMIC_ACQUIRE);
+    GLenum err = GL_NO_ERROR;
+    {
+        tt::NoSuspend ns;
+        if (is_sem && (void *)is_sem != (void *)gl_noop && !is_sem(semaphore)) {
+            close(fd);
+            gl_set_pending_error(GL_INVALID_OPERATION);
+            return;
+        }
+        gl_drain_drv_errors();
+        imp_fd(semaphore, 0x9586 /* GL_HANDLE_TYPE_OPAQUE_FD_EXT */, fd);
+        err = gl_drain_drv_errors();
+    }
+    if (err != GL_NO_ERROR) close(fd);
 }
 static void wrap_glImportSemaphoreWin32HandleEXT(GLuint semaphore, GLenum handleType, void *handle)
 {

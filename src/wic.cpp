@@ -767,10 +767,16 @@ public:
     HRESULT WINAPI InitializeFromBitmap(IWICBitmapSource_ *src, UINT n, BOOL transparent) override
     {
         if (!tt_probe_com_iface(src, 8, true) || n < 2 || n > 256) return E_INVALIDARG;
-        wic_buf px; UINT w, h, stride;
-        HRESULT hr = wic_read_source(src, wic_pf_find(GUID_WICPixelFormat32bppBGRA), px, w, h, stride);
-        if (FAILED(hr)) return hr;
-        std::vector<WICColor> c = wic_median_cut(px.p, stride, w, h, n, transparent);
+        SelfPin self_pin(static_cast<IWICPalette_ *>(this));
+        auto *px = new (std::nothrow) wic_buf();
+        if (!px) return E_OUTOFMEMORY;
+        tt::UnwindUndo px_undo(px, [](void *x) { delete static_cast<wic_buf *>(x); });
+        UINT w, h, stride;
+        HRESULT hr = wic_read_source(src, wic_pf_find(GUID_WICPixelFormat32bppBGRA), *px, w, h, stride);
+        if (FAILED(hr)) { px_undo.end(); delete px; return hr; }
+        std::vector<WICColor> c = wic_median_cut(px->p, stride, w, h, n, transparent);
+        px_undo.end();
+        delete px;
         if (c.empty()) return E_OUTOFMEMORY;
         WICColor *p = nullptr;
         if (!copy_colors_fallible(c.data(), c.size(), &p)) return E_OUTOFMEMORY;
@@ -781,6 +787,7 @@ public:
     HRESULT WINAPI InitializeFromPalette(IWICPalette_ *p) override
     {
         if (!tt_probe_com_iface(p, 10, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IWICPalette_ *>(this));
         DWORD t; std::vector<WICColor> c = wic_palette_get(p, &t);
         WICColor *buf = nullptr;
         if (!copy_colors_fallible(c.data(), c.size(), &buf)) return E_OUTOFMEMORY;

@@ -2070,7 +2070,7 @@ static WINAPI BOOL tt_SetWindowCompositionAttribute(HWND hwnd, const WINDOWCOMPO
     memcpy(&d, pAttrData, sizeof(d));
     std::vector<uint8_t> payload;
     if (d.cbData > 0) {
-        if (!d.pvData || d.cbData > 65536u) {
+        if (!d.pvData) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -2078,8 +2078,15 @@ static WINAPI BOOL tt_SetWindowCompositionAttribute(HWND hwnd, const WINDOWCOMPO
             tt_set_last_error(998u /* ERROR_NOACCESS */);
             return FALSE;
         }
+        if (!tt::try_vec_grow(payload, d.cbData)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         payload.resize(d.cbData);
-        memcpy(payload.data(), d.pvData, d.cbData);
+        if (!tt_peek_copy(payload.data(), d.pvData, d.cbData)) {
+            tt_set_last_error(998u /* ERROR_NOACCESS */);
+            return FALSE;
+        }
     }
     tt::ScopedLock l(uext_lock);
     g_comp_attrs[w->hwnd][d.Attrib] = std::move(payload);

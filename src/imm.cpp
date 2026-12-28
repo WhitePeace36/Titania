@@ -606,12 +606,18 @@ static void xproc_ime_dispatch(pid_t pid, HWND h, uint32_t sub, const void *data
         if (pthread_create(&th, &at, xproc_ime_worker, nullptr) == 0) xproc_ime_started = true;
         pthread_attr_destroy(&at);
     }
-    if (xproc_ime_started && xproc_ime_q.size() < 256) {
+    if (xproc_ime_started) {
         xproc_ime_job j;
         j.pid = pid; j.h = h; j.sub = sub;
-        if (data && len) j.data.assign((const uint8_t *)data, (const uint8_t *)data + len);
-        xproc_ime_q.push_back(std::move(j));
-        pthread_cond_signal(&xproc_ime_cv);
+        bool ok = true;
+        if (data && len) {
+            if (tt::try_vec_grow(j.data, len)) j.data.assign((const uint8_t *)data, (const uint8_t *)data + len);
+            else ok = false;
+        }
+        if (ok && tt::try_alloc_probe(sizeof(xproc_ime_job) * 16 + 4096)) {
+            xproc_ime_q.push_back(std::move(j));
+            pthread_cond_signal(&xproc_ime_cv);
+        }
     }
     pthread_mutex_unlock(&xproc_ime_mu);
 }

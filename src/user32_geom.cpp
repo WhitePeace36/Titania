@@ -851,17 +851,16 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
         !w->parent && !tt_is_child(w) && !w->message_only && w->owner) {
         HWND prev_h = h;
         HWND cur_own = w->owner;
-        HWND seen[32] = {};
-        int nseen = 0;
-        for (int chain = 0; cur_own && chain < 32; chain++) {
+        tt::BoxVec<HWND> seen_b;
+        while (cur_own && seen_b.v) {
             tt_window *ow = tt_window_get(cur_own);
             for (int d = 0; ow && ow->parent && d < 64; d++) ow = tt_window_get(ow->parent);
             if (!ow || ow == w || ow->destroyed) break;
             HWND oh = ow->hwnd;
             bool dup = false;
-            for (int k = 0; k < nseen; k++) if (seen[k] == oh) { dup = true; break; }
-            if (dup) break;
-            seen[nseen++] = oh;
+            for (HWND s : *seen_b.v) if (s == oh) { dup = true; break; }
+            if (dup || !tt::try_vec_grow(*seen_b.v, seen_b.v->size() + 1u)) break;
+            seen_b.v->push_back(oh);
             HWND next_own = ow->owner;
             WINDOWPOS owp = { oh, NULL, ow->rect.left, ow->rect.top, ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
@@ -870,7 +869,9 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
             if (!tt_window_get(h) || w->destroyed) return TRUE;
             tt_window *pw = tt_window_get(prev_h);
             if ((ow = tt_window_get(oh)) && !ow->destroyed && pw && !pw->destroyed) {
-                if (promote_topmost_owner(ow, pw) && promoted_changed.v) promoted_changed.v->push_back(oh);
+                if (promote_topmost_owner(ow, pw) && promoted_changed.v &&
+                    tt::try_vec_grow(*promoted_changed.v, promoted_changed.v->size() + 1u))
+                    promoted_changed.v->push_back(oh);
             }
             prev_h = oh;
             cur_own = next_own;

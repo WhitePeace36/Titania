@@ -2993,13 +2993,26 @@ static WINAPI BOOL tt_NtUserGetIconInfo(HANDLE icon, W32_ICONINFO *info, UNICODE
     W32_ICONINFOEXW ex{};
     ex.cbSize = sizeof(ex);
     W32_FN(BOOL, "user32", GetIconInfoExW, HANDLE, W32_ICONINFOEXW *);
+    W32_ICONINFO local_info{};
     BOOL ok = FALSE;
+    auto free_icon_bmps = [&]() {
+        W32_FN2(BOOL, "gdi32", DeleteObject, HGDIOBJ);
+        if (p_DeleteObject) {
+            if (local_info.hbmMask) p_DeleteObject(local_info.hbmMask);
+            if (local_info.hbmColor) p_DeleteObject(local_info.hbmColor);
+        }
+    };
     if (fn && fn(icon, &ex)) {
-        info->fIcon = ex.fIcon;
-        info->xHotspot = ex.xHotspot;
-        info->yHotspot = ex.yHotspot;
-        info->hbmMask = ex.hbmMask;
-        info->hbmColor = ex.hbmColor;
+        local_info.fIcon = ex.fIcon;
+        local_info.xHotspot = ex.xHotspot;
+        local_info.yHotspot = ex.yHotspot;
+        local_info.hbmMask = ex.hbmMask;
+        local_info.hbmColor = ex.hbmColor;
+        if (!tt_poke_copy(info, &local_info, sizeof(local_info))) {
+            free_icon_bmps();
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
         ok = TRUE;
         if (module && w32_probe_w(module, sizeof(UNICODE_STRING))) {
             size_t ml = 0; while (ml < 260 && ex.szModName[ml]) ml++;
@@ -3016,16 +3029,22 @@ static WINAPI BOOL tt_NtUserGetIconInfo(HANDLE icon, W32_ICONINFO *info, UNICODE
         }
     } else {
         W32_FN2(BOOL, "user32", GetIconInfo, HANDLE, W32_ICONINFO *);
-        ok = (p_GetIconInfo && p_GetIconInfo(icon, info));
+        if (p_GetIconInfo && p_GetIconInfo(icon, &local_info)) {
+            if (!tt_poke_copy(info, &local_info, sizeof(local_info))) {
+                free_icon_bmps();
+                tt_set_last_error(ERROR_NOACCESS);
+                return FALSE;
+            }
+            ok = TRUE;
+        }
     }
     if (ok && bpp) {
         W32_BITMAP bm{};
         W32_FN2(INT, "gdi32", GetObjectW, HGDIOBJ, INT, void *);
-        HANDLE hb = info->hbmColor ? info->hbmColor : info->hbmMask;
-        if (hb && p_GetObjectW && p_GetObjectW(hb, (INT)sizeof(bm), &bm) >= (INT)sizeof(bm))
-            *bpp = bm.bmBitsPixel;
-        else
-            *bpp = 32;
+        HANDLE hb = local_info.hbmColor ? local_info.hbmColor : local_info.hbmMask;
+        DWORD bits = (hb && p_GetObjectW && p_GetObjectW(hb, (INT)sizeof(bm), &bm) >= (INT)sizeof(bm))
+                     ? bm.bmBitsPixel : 32u;
+        (void)tt_poke_copy(bpp, &bits, sizeof(bits));
     }
     return ok;
 }

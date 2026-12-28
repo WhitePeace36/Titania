@@ -2338,6 +2338,40 @@ static UINT kmt_open_adapter_entry(const std::vector<tt_display_adapter> &list, 
     return h;
 }
 
+static void kmt_close_adapter_handle(UINT h)
+{
+    if (!h) return;
+    kmt_state *st = kmt();
+    if (!st) return;
+    tt::ScopedWrLock l(st->lock);
+    auto it = std::find_if(st->adapters.begin(), st->adapters.end(),
+                           [h](const kmt_adapter_entry &e) { return e.handle == h; });
+    if (it != st->adapters.end()) {
+        st->adapters.erase(it);
+        kmt_fast_adapters_rebuild_locked(st);
+    }
+}
+
+static void kmt_close_adapter_infos(const KMT_ADAPTERINFO *infos, size_t n)
+{
+    if (!n) return;
+    kmt_state *st = kmt();
+    if (!st) return;
+    tt::ScopedWrLock l(st->lock);
+    bool removed = false;
+    for (size_t i = 0; i < n; i++) {
+        UINT h = infos[i].hAdapter;
+        if (!h) continue;
+        auto it = std::find_if(st->adapters.begin(), st->adapters.end(),
+                               [h](const kmt_adapter_entry &e) { return e.handle == h; });
+        if (it != st->adapters.end()) {
+            st->adapters.erase(it);
+            removed = true;
+        }
+    }
+    if (removed) kmt_fast_adapters_rebuild_locked(st);
+}
+
 static bool kmt_find_open_adapter(UINT hAdapter, kmt_adapter_entry *out)
 {
     if (!hAdapter) return false;
@@ -2429,31 +2463,25 @@ static NTSTATUS kmt_read_wstr(const WCHAR *src, WCHAR *dst, size_t max_chars, si
 
 /* ---- adapter enumeration & open/close ---- */
 
-static WINAPI NTSTATUS tt_D3DKMTEnumAdapters2(void *p)
+static NTSTATUS kmt_enum_adapters2_core(KMT_ENUMADAPTERS2 &d, std::vector<KMT_ADAPTERINFO> &out)
 {
-    if (!p) return KMT_STATUS_INVALID_PARAMETER;
-    if (!tt_mem_writable(p, sizeof(KMT_ENUMADAPTERS2))) return KMT_STATUS_INVALID_PARAMETER;
-    KMT_ENUMADAPTERS2 d;
-    memcpy(&d, p, sizeof d);
-
     std::vector<tt_display_adapter> adapters;
     tt_display_adapters(adapters);
     ULONG count = (ULONG)adapters.size();
     if (!d.pAdapters) {
         d.NumAdapters = 34u;   /* Win11 returns 34 max adapter slots when querying allocation size */
-        memcpy(p, &d, sizeof d);
         return KMT_STATUS_SUCCESS;
     }
     if (d.NumAdapters < count) {
         d.NumAdapters = count;
-        memcpy(p, &d, sizeof d);
         return KMT_STATUS_BUFFER_TOO_SMALL;
     }
     if ((size_t)count > SIZE_MAX / sizeof(KMT_ADAPTERINFO) ||
         !tt_mem_writable(d.pAdapters, (size_t)count * sizeof(KMT_ADAPTERINFO)))
         return KMT_STATUS_INVALID_PARAMETER;
 
-    std::vector<KMT_ADAPTERINFO> out(count);
+    if (!tt::try_vec_grow(out, count)) return KMT_STATUS_NO_MEMORY;
+    out.resize(count);
     kmt_state *st = kmt();
     if (!st) return KMT_STATUS_NO_MEMORY;
     bool has_igpu = has_integrated_gpu(adapters);
@@ -2464,6 +2492,7 @@ static WINAPI NTSTATUS tt_D3DKMTEnumAdapters2(void *p)
             UINT h = alloc_handle_locked(st);
             if (!h) {
                 st->adapters.resize(base_sz);
+                out.clear();
                 return KMT_STATUS_NO_MEMORY;
             }
             st->adapters.push_back({ h, (UINT)i, has_igpu, adapters[i] });
@@ -2474,10 +2503,29 @@ static WINAPI NTSTATUS tt_D3DKMTEnumAdapters2(void *p)
         }
         kmt_fast_adapters_rebuild_locked(st);
     }
-    memcpy(d.pAdapters, out.data(), (size_t)count * sizeof(KMT_ADAPTERINFO));
+    if (count && !tt_poke_copy(d.pAdapters, out.data(), (size_t)count * sizeof(KMT_ADAPTERINFO))) {
+        kmt_close_adapter_infos(out.data(), out.size());
+        out.clear();
+        return KMT_STATUS_ACCESS_VIOLATION;
+    }
     d.NumAdapters = count;
-    memcpy(p, &d, sizeof d);
     return KMT_STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_D3DKMTEnumAdapters2(void *p)
+{
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    if (!tt_mem_writable(p, sizeof(KMT_ENUMADAPTERS2))) return KMT_STATUS_INVALID_PARAMETER;
+    KMT_ENUMADAPTERS2 d;
+    if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_INVALID_PARAMETER;
+
+    std::vector<KMT_ADAPTERINFO> out;
+    NTSTATUS st = kmt_enum_adapters2_core(d, out);
+    if ((st == KMT_STATUS_SUCCESS || st == KMT_STATUS_BUFFER_TOO_SMALL) && !tt_poke_copy(p, &d, sizeof d)) {
+        if (st == KMT_STATUS_SUCCESS && !out.empty()) kmt_close_adapter_infos(out.data(), out.size());
+        return KMT_STATUS_ACCESS_VIOLATION;
+    }
+    return st;
 }
 
 static WINAPI NTSTATUS tt_D3DKMTEnumAdapters(void *p)
@@ -2511,7 +2559,10 @@ static WINAPI NTSTATUS tt_D3DKMTEnumAdapters(void *p)
         }
         kmt_fast_adapters_rebuild_locked(st);
     }
-    memcpy(p, &d, sizeof d);
+    if (!tt_poke_copy(p, &d, sizeof d)) {
+        kmt_close_adapter_infos(d.Adapters, count);
+        return KMT_STATUS_ACCESS_VIOLATION;
+    }
     return KMT_STATUS_SUCCESS;
 }
 
@@ -2520,7 +2571,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromGdiDisplayName(void *p)
     if (!p) return KMT_STATUS_UNSUCCESSFUL;
     if (!tt_mem_writable(p, sizeof(KMT_OPENADAPTERFROMGDIDISPLAYNAME))) return KMT_STATUS_UNSUCCESSFUL;
     KMT_OPENADAPTERFROMGDIDISPLAYNAME d;
-    memcpy(&d, p, sizeof d);
+    if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_UNSUCCESSFUL;
     /* "\\.\DISPLAYn" (case-insensitive) */
     const WCHAR *n = d.DeviceName;
     int idx = 0;
@@ -2546,7 +2597,10 @@ static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromGdiDisplayName(void *p)
     d.hAdapter = h;
     d.AdapterLuid = { adapters[0].luid_low, adapters[0].luid_high };
     d.VidPnSourceId = (UINT)(idx - 1);
-    memcpy(p, &d, sizeof d);
+    if (!tt_poke_copy(p, &d, sizeof d)) {
+        kmt_close_adapter_handle(h);
+        return KMT_STATUS_ACCESS_VIOLATION;
+    }
     return KMT_STATUS_SUCCESS;
 }
 
@@ -2569,7 +2623,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromHdc(void *p)
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     if (!tt_mem_writable(p, sizeof(KMT_OPENADAPTERFROMHDC))) return KMT_STATUS_INVALID_PARAMETER;
     KMT_OPENADAPTERFROMHDC d;
-    memcpy(&d, p, sizeof d);
+    if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_INVALID_PARAMETER;
     int kind = -1, mon = 0;
     HWND hwnd = nullptr;
     {
@@ -2588,7 +2642,10 @@ static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromHdc(void *p)
     d.hAdapter = h;
     d.AdapterLuid = { adapters[0].luid_low, adapters[0].luid_high };
     d.VidPnSourceId = (UINT)mon;
-    memcpy(p, &d, sizeof d);
+    if (!tt_poke_copy(p, &d, sizeof d)) {
+        kmt_close_adapter_handle(h);
+        return KMT_STATUS_ACCESS_VIOLATION;
+    }
     return KMT_STATUS_SUCCESS;
 }
 
@@ -2597,14 +2654,17 @@ static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromLuid(void *p)
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     if (!tt_mem_writable(p, sizeof(KMT_OPENADAPTERFROMLUID))) return KMT_STATUS_INVALID_PARAMETER;
     KMT_OPENADAPTERFROMLUID d;
-    memcpy(&d, p, sizeof d);
+    if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_INVALID_PARAMETER;
     std::vector<tt_display_adapter> adapters;
     int idx = kmt_find_adapter_by_luid(d.AdapterLuid.LowPart, d.AdapterLuid.HighPart, nullptr, &adapters);
     if (idx < 0) return KMT_STATUS_INVALID_PARAMETER;
     UINT h = kmt_open_adapter_entry(adapters, (size_t)idx);
     if (!h) return KMT_STATUS_NO_MEMORY;
     d.hAdapter = h;
-    memcpy(p, &d, sizeof d);
+    if (!tt_poke_copy(p, &d, sizeof d)) {
+        kmt_close_adapter_handle(h);
+        return KMT_STATUS_ACCESS_VIOLATION;
+    }
     return KMT_STATUS_SUCCESS;
 }
 
@@ -2628,7 +2688,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromDeviceName(void *p)
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     if (!tt_mem_writable(p, sizeof(KMT_OPENADAPTERFROMDEVICENAME))) return KMT_STATUS_INVALID_PARAMETER;
     KMT_OPENADAPTERFROMDEVICENAME d;
-    memcpy(&d, p, sizeof d);
+    if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_INVALID_PARAMETER;
     if (!d.pDeviceName) return KMT_STATUS_INVALID_PARAMETER;
 
     WCHAR wbuf[1025];
@@ -2700,7 +2760,10 @@ static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromDeviceName(void *p)
     if (!h) return KMT_STATUS_NO_MEMORY;
     d.hAdapter = h;
     d.AdapterLuid = { adapters[matched].luid_low, adapters[matched].luid_high };
-    memcpy(p, &d, sizeof d);
+    if (!tt_poke_copy(p, &d, sizeof d)) {
+        kmt_close_adapter_handle(h);
+        return KMT_STATUS_ACCESS_VIOLATION;
+    }
     return KMT_STATUS_SUCCESS;
 }
 
@@ -7992,14 +8055,18 @@ static WINAPI NTSTATUS tt_D3DKMTEnumAdapters3(void *p)
     static_assert(offsetof(KMT_ENUMADAPTERS3_, pAdapters) == (TT_64 ? 16 : 12));
     if (!p || !tt_mem_writable(p, sizeof(KMT_ENUMADAPTERS3_))) return KMT_STATUS_INVALID_PARAMETER;
     KMT_ENUMADAPTERS3_ e3{};
-    memcpy(&e3, p, sizeof e3);
+    if (!tt_peek_copy(&e3, p, sizeof e3)) return KMT_STATUS_INVALID_PARAMETER;
     KMT_ENUMADAPTERS2 e2{};
     e2.NumAdapters = e3.NumAdapters;
     e2.pAdapters   = e3.pAdapters;
-    NTSTATUS st = tt_D3DKMTEnumAdapters2(&e2);
+    std::vector<KMT_ADAPTERINFO> out;
+    NTSTATUS st = kmt_enum_adapters2_core(e2, out);
     e3.NumAdapters = e2.NumAdapters;
     e3.pAdapters   = e2.pAdapters;
-    memcpy(p, &e3, sizeof e3);
+    if ((st == KMT_STATUS_SUCCESS || st == KMT_STATUS_BUFFER_TOO_SMALL) && !tt_poke_copy(p, &e3, sizeof e3)) {
+        if (st == KMT_STATUS_SUCCESS && !out.empty()) kmt_close_adapter_infos(out.data(), out.size());
+        return KMT_STATUS_ACCESS_VIOLATION;
+    }
     return st;
 }
 static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner1(void *p) { return tt_D3DKMTSetVidPnSourceOwner(p); }

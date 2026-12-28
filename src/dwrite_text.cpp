@@ -621,11 +621,13 @@ char16_t digits_get(uint64_t key)
 /* shape a run: HarfBuzz for our faces when available, else the simple path */
 HRESULT shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out, std::shared_ptr<FaceData> *data_out)
 {
-    std::shared_ptr<FaceData> d = dwrite_face_data(face, NULL);
-    if (data_out) *data_out = d;
+    {
+        std::shared_ptr<FaceData> d = dwrite_face_data(face, NULL);
+        if (data_out) *data_out = d;
 #ifdef DW_HB
-    if (d && have_hb() && hb_shape_run(d.get(), a, out)) return S_OK;
+        if (d && have_hb() && hb_shape_run(d.get(), a, out)) return S_OK;
 #endif
+    }
     return simple_shape(face, a, out);
 }
 
@@ -926,6 +928,45 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         return hr;
     }
 
+    struct GlyphsState {
+        tt::TryBuf feat_buf;
+        std::u16string loc;
+        ws t;
+        ShapeArgs a{};
+        std::shared_ptr<Shaped> sp;
+        std::shared_ptr<FaceData> d;
+    };
+
+    struct PlaceState {
+        tt::TryBuf feat_buf;
+        std::u16string loc;
+        std::vector<int32_t> adv, dx, dy;
+        std::vector<uint8_t> zws;
+        ShapeArgs a{};
+        std::shared_ptr<const Shaped> hit;
+        Shaped s;
+        std::shared_ptr<FaceData> d;
+        ws sub;
+    };
+
+    static bool snapshot_zws(const DWRITE_SHAPING_GLYPH_PROPERTIES_ *props, UINT32 n, std::vector<uint8_t> &zws, HRESULT *err_out)
+    {
+        if (!n) return true;
+        if (!tt::try_vec_grow(zws, n)) { *err_out = E_OUTOFMEMORY; return false; }
+        zws.resize(n);
+        constexpr UINT32 CHUNK = 64;
+        DWRITE_SHAPING_GLYPH_PROPERTIES_ tmp[CHUNK];
+        for (UINT32 off = 0; off < n; off += CHUNK) {
+            UINT32 k = std::min(CHUNK, n - off);
+            if (!tt_peek_copy(tmp, props + off, (size_t)k * sizeof(DWRITE_SHAPING_GLYPH_PROPERTIES_))) {
+                *err_out = E_INVALIDARG;
+                return false;
+            }
+            for (UINT32 i = 0; i < k; i++) zws[off + i] = tmp[i].isZeroWidthSpace ? 1u : 0u;
+        }
+        return true;
+    }
+
     HRESULT WINAPI GetGlyphs(const WCHAR *text, UINT32 len, IDWriteFontFace *face, BOOL sideways, BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ *sa,
         const WCHAR *locale, IDWriteNumberSubstitution *subst, const DWRITE_TYPOGRAPHIC_FEATURES_ **features, const UINT32 *feature_lens,
         UINT32 feature_ranges, UINT32 max_glyphs, UINT16 *clusters, DWRITE_SHAPING_TEXT_PROPERTIES_ *text_props, UINT16 *glyphs,
@@ -934,152 +975,157 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         if (!text || !len || !face || !tt_probe_com_iface(face, 18, true) || !sa || !clusters || !text_props || !glyphs || !glyph_props || !glyph_count)
             return E_INVALIDARG;
         if (len > DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
-        tt::TryBuf feat_buf;
-        uint64_t feat_hash = 0;
-        if (HRESULT fhr = snapshot_features(features, feature_lens, feature_ranges, len, feat_buf, &feat_hash))
-            return fhr;
+        DWRITE_SCRIPT_ANALYSIS_ sa_snap{};
         size_t tcb = 0, clcb = 0, tpcb = 0;
-        if (!tt_mem_readable(sa, sizeof *sa) || !tt_mem_writable(glyph_count, sizeof *glyph_count) ||
+        if (!tt_peek_copy(&sa_snap, sa, sizeof sa_snap) || !tt_mem_writable(glyph_count, sizeof *glyph_count) ||
             !tt::checked_mul((size_t)len, sizeof(WCHAR), &tcb) || !tt_mem_readable(text, tcb) ||
             !tt::checked_mul((size_t)len, sizeof(UINT16), &clcb) || !tt_mem_writable(clusters, clcb) ||
             !tt::checked_mul((size_t)len, sizeof(DWRITE_SHAPING_TEXT_PROPERTIES_), &tpcb) || !tt_mem_writable(text_props, tpcb))
             return E_INVALIDARG;
-        std::u16string loc;
-        if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
-        ws t;
-        if (!dwrite_copy_text(t, text, len)) return E_OUTOFMEMORY;
-        ShapeArgs a = { t.data(), len, rtl != 0, sa->script, utf8(loc.empty() ? nullptr : (const WCHAR *)loc.c_str()),
-            (const ShapeFeat *)feat_buf.data(), feat_buf.size() / sizeof(ShapeFeat), feat_hash, sideways != 0 };
-        uint64_t key = shape_key(a);   /* of the text as given: GetGlyphPlacements gets that text */
-        char16_t zero = substitute_digits(t, subst, sa->script);
-        std::shared_ptr<Shaped> sp = tt::try_make_shared<Shaped>();
-        if (!sp) return E_OUTOFMEMORY;
-        Shaped &s = *sp;
-        std::shared_ptr<FaceData> d;
-        HRESULT hr;
-        if ((sa->shapes & 1 /* NO_VISUAL */) || sa->script >= USCRIPT_CODE_LIMIT) {
-            hr = simple_shape(face, a, s);
-        } else {
-            hr = shape(face, a, s, &d);
+        auto *gs = new (std::nothrow) GlyphsState();
+        if (!gs) return E_OUTOFMEMORY;
+        tt::UnwindUndo gs_undo(gs, [](void *x) { delete static_cast<GlyphsState *>(x); });
+        HRESULT hr = S_OK;
+        uint64_t feat_hash = 0;
+        if (HRESULT fhr = snapshot_features(features, feature_lens, feature_ranges, len, gs->feat_buf, &feat_hash)) {
+            hr = fhr; goto done;
         }
-        if (hr) return hr;
-        UINT32 n = (UINT32)s.glyphs.size();
-        if (n > max_glyphs) return E_NOT_SUFFICIENT_BUFFER_;
-        if (n > 0xFFFF) return E_INVALIDARG;   /* the cluster map holds 16-bit glyph indices */
-        if (n) {
-            size_t gcb = 0, gpcb = 0;
-            if (!tt::checked_mul((size_t)n, sizeof(UINT16), &gcb) || !tt_mem_writable(glyphs, gcb) ||
-                !tt::checked_mul((size_t)n, sizeof(DWRITE_SHAPING_GLYPH_PROPERTIES_), &gpcb) || !tt_mem_writable(glyph_props, gpcb))
-                return E_INVALIDARG;
-        }
-        if (d && s.positioned) {
-            cache_put(d, key, sp, zero);   /* shared: s stays ours while other threads evict it */
-        }
-        /* cluster map: every character points to the first glyph of its cluster */
-        UINT32 cc = 0;
-        for (UINT32 g = 0; g < n; g++) {
-            if (g && s.cluster[g] == s.cluster[g - 1]) continue;
-            UINT32 next = n;
-            for (UINT32 k = g + 1; k < n; k++) if (s.cluster[k] != s.cluster[g]) { next = k; break; }
-            UINT32 cend = next < n ? s.cluster[next] : len;
-            for (; cc < cend && cc < len; cc++) clusters[cc] = (UINT16)g;
-        }
-        for (; cc < len; cc++) clusters[cc] = n ? (UINT16)(n - 1) : 0;
-        bool has_armenian = false;
-        if (sa->script == USCRIPT_ARMENIAN /* 3: collides with Win DirectWrite Script_Arabic */) {
-            for (UINT32 ci = 0; ci < len;) {
-                UChar32 cp; U16_NEXT(t.data(), ci, len, cp);
-                UErrorCode serr = U_ZERO_ERROR;
-                if (uscript_getScript(cp, &serr) == USCRIPT_ARMENIAN) { has_armenian = true; break; }
+        if (!tt_read_guest_wstr(locale, gs->loc, 256, true)) { hr = E_INVALIDARG; goto done; }
+        if (!dwrite_copy_text(gs->t, text, len)) { hr = E_OUTOFMEMORY; goto done; }
+        gs->a = { gs->t.data(), len, rtl != 0, sa_snap.script, utf8(gs->loc.empty() ? nullptr : (const WCHAR *)gs->loc.c_str()),
+            (const ShapeFeat *)gs->feat_buf.data(), gs->feat_buf.size() / sizeof(ShapeFeat), feat_hash, sideways != 0 };
+        {
+            uint64_t key = shape_key(gs->a);   /* of the text as given: GetGlyphPlacements gets that text */
+            char16_t zero = substitute_digits(gs->t, subst, sa_snap.script);
+            gs->sp = tt::try_make_shared<Shaped>();
+            if (!gs->sp) { hr = E_OUTOFMEMORY; goto done; }
+            Shaped &s = *gs->sp;
+            if ((sa_snap.shapes & 1 /* NO_VISUAL */) || sa_snap.script >= USCRIPT_CODE_LIMIT) {
+                hr = simple_shape(face, gs->a, s);
+            } else {
+                hr = shape(face, gs->a, s, &gs->d);
             }
-        }
-        bool arabic = sa->script == USCRIPT_ARABIC || sa->script == USCRIPT_SYRIAC || (sa->script == 3 && !has_armenian);
-        auto ar_join = [](UChar32 c) -> int {
-            if (c == 0x0640) return 3; /* CAUSAL/KASHIDA (dual) */
-            int jt = u_getIntPropertyValue(c, UCHAR_JOINING_TYPE);
-            if (jt == U_JT_DUAL_JOINING || jt == U_JT_JOIN_CAUSING) return 2;
-            if (jt == U_JT_RIGHT_JOINING) return 1;
-            return 0;
-        };
-        UINT32 c1 = len;
-        for (UINT32 g = 0; g < n; g++) {
-            DWRITE_SHAPING_GLYPH_PROPERTIES_ &p = glyph_props[g];
-            p = {};
-            bool start = !g || s.cluster[g] != s.cluster[g - 1];
-            UINT32 c0 = s.cluster[g];
-            if (start) {
-                c1 = len;
-                for (UINT32 k = g + 1; k < n; k++) if (s.cluster[k] != c0) { c1 = s.cluster[k]; break; }
+            if (hr) goto done;
+            UINT32 n = (UINT32)s.glyphs.size();
+            if (n > max_glyphs) { hr = E_NOT_SUFFICIENT_BUFFER_; goto done; }
+            if (n > 0xFFFF) { hr = E_INVALIDARG; goto done; }   /* the cluster map holds 16-bit glyph indices */
+            if (n) {
+                size_t gcb = 0, gpcb = 0;
+                if (!tt::checked_mul((size_t)n, sizeof(UINT16), &gcb) || !tt_mem_writable(glyphs, gcb) ||
+                    !tt::checked_mul((size_t)n, sizeof(DWRITE_SHAPING_GLYPH_PROPERTIES_), &gpcb) || !tt_mem_writable(glyph_props, gpcb)) {
+                    hr = E_INVALIDARG; goto done;
+                }
             }
-            UChar32 ch = 0; UINT32 i = c0;
-            if (i < len) U16_NEXT(t.data(), i, len, ch);
-            bool single = i >= c1;
-            p.isClusterStart = start;
-            p.isDiacritic = s.mark[g];
-            p.isZeroWidthSpace = p.isDiacritic || (single && ch == 0x200B) || u_charType(ch) == U_CONTROL_CHAR;
-            if (single && is_blank(ch)) p.justification = arabic ? 1 /* ARABIC_BLANK */ : 4 /* BLANK */;
-            else if (p.isDiacritic) p.justification = 5 /* DIACRITIC */;
-            else if (start && arabic) {
-                int jcur = ar_join(ch);
-                bool prev_dual = c0 > 0 && ar_join(t[c0 - 1]) >= 2;
-                bool next_joins = c1 < len && ar_join(t[c1]) >= 1;
-                if (ch == 0x0640) p.justification = 8 /* ARABIC_KASHIDA */;
-                else if (!jcur) p.justification = 0 /* NONE */;
-                else if (ch == 0x0622 || ch == 0x0623 || ch == 0x0625 || ch == 0x0627) p.justification = prev_dual ? 9 /* ARABIC_ALEF */ : 0;
-                else if (ch == 0x0647) p.justification = prev_dual ? 10 /* ARABIC_HA */ : 0;
-                else if (ch == 0x0631 || ch == 0x0632) p.justification = prev_dual ? 13 /* ARABIC_BARA */ : 0;
-                else if (ch >= 0x0633 && ch <= 0x0636) p.justification = prev_dual ? (next_joins ? 15 /* ARABIC_SEEN_M */ : 14 /* ARABIC_SEEN */) : (next_joins ? 14 /* ARABIC_SEEN */ : 0);
-                else if (prev_dual) p.justification = 7 /* ARABIC_NORMAL */;
-                else p.justification = 0 /* NONE */;
-            } else if (start) p.justification = 2 /* CHARACTER */;
-            glyphs[g] = s.glyphs[g];
+            if (gs->d && s.positioned) {
+                cache_put(gs->d, key, gs->sp, zero);   /* shared: s stays ours while other threads evict it */
+            }
+            /* cluster map: every character points to the first glyph of its cluster */
+            UINT32 cc = 0;
+            for (UINT32 g = 0; g < n; g++) {
+                if (g && s.cluster[g] == s.cluster[g - 1]) continue;
+                UINT32 next = n;
+                for (UINT32 k = g + 1; k < n; k++) if (s.cluster[k] != s.cluster[g]) { next = k; break; }
+                UINT32 cend = next < n ? s.cluster[next] : len;
+                for (; cc < cend && cc < len; cc++) clusters[cc] = (UINT16)g;
+            }
+            for (; cc < len; cc++) clusters[cc] = n ? (UINT16)(n - 1) : 0;
+            bool has_armenian = false;
+            if (sa_snap.script == USCRIPT_ARMENIAN /* 3: collides with Win DirectWrite Script_Arabic */) {
+                for (UINT32 ci = 0; ci < len;) {
+                    UChar32 cp; U16_NEXT(gs->t.data(), ci, len, cp);
+                    UErrorCode serr = U_ZERO_ERROR;
+                    if (uscript_getScript(cp, &serr) == USCRIPT_ARMENIAN) { has_armenian = true; break; }
+                }
+            }
+            bool arabic = sa_snap.script == USCRIPT_ARABIC || sa_snap.script == USCRIPT_SYRIAC || (sa_snap.script == 3 && !has_armenian);
+            auto ar_join = [](UChar32 c) -> int {
+                if (c == 0x0640) return 3; /* CAUSAL/KASHIDA (dual) */
+                int jt = u_getIntPropertyValue(c, UCHAR_JOINING_TYPE);
+                if (jt == U_JT_DUAL_JOINING || jt == U_JT_JOIN_CAUSING) return 2;
+                if (jt == U_JT_RIGHT_JOINING) return 1;
+                return 0;
+            };
+            UINT32 c1 = len;
+            for (UINT32 g = 0; g < n; g++) {
+                DWRITE_SHAPING_GLYPH_PROPERTIES_ &p = glyph_props[g];
+                p = {};
+                bool start = !g || s.cluster[g] != s.cluster[g - 1];
+                UINT32 c0 = s.cluster[g];
+                if (start) {
+                    c1 = len;
+                    for (UINT32 k = g + 1; k < n; k++) if (s.cluster[k] != c0) { c1 = s.cluster[k]; break; }
+                }
+                UChar32 ch = 0; UINT32 i = c0;
+                if (i < len) U16_NEXT(gs->t.data(), i, len, ch);
+                bool single = i >= c1;
+                p.isClusterStart = start;
+                p.isDiacritic = s.mark[g];
+                p.isZeroWidthSpace = p.isDiacritic || (single && ch == 0x200B) || u_charType(ch) == U_CONTROL_CHAR;
+                if (single && is_blank(ch)) p.justification = arabic ? 1 /* ARABIC_BLANK */ : 4 /* BLANK */;
+                else if (p.isDiacritic) p.justification = 5 /* DIACRITIC */;
+                else if (start && arabic) {
+                    int jcur = ar_join(ch);
+                    bool prev_dual = c0 > 0 && ar_join(gs->t[c0 - 1]) >= 2;
+                    bool next_joins = c1 < len && ar_join(gs->t[c1]) >= 1;
+                    if (ch == 0x0640) p.justification = 8 /* ARABIC_KASHIDA */;
+                    else if (!jcur) p.justification = 0 /* NONE */;
+                    else if (ch == 0x0622 || ch == 0x0623 || ch == 0x0625 || ch == 0x0627) p.justification = prev_dual ? 9 /* ARABIC_ALEF */ : 0;
+                    else if (ch == 0x0647) p.justification = prev_dual ? 10 /* ARABIC_HA */ : 0;
+                    else if (ch == 0x0631 || ch == 0x0632) p.justification = prev_dual ? 13 /* ARABIC_BARA */ : 0;
+                    else if (ch >= 0x0633 && ch <= 0x0636) p.justification = prev_dual ? (next_joins ? 15 /* ARABIC_SEEN_M */ : 14 /* ARABIC_SEEN */) : (next_joins ? 14 /* ARABIC_SEEN */ : 0);
+                    else if (prev_dual) p.justification = 7 /* ARABIC_NORMAL */;
+                    else p.justification = 0 /* NONE */;
+                } else if (start) p.justification = 2 /* CHARACTER */;
+                glyphs[g] = s.glyphs[g];
+            }
+            for (UINT32 c = 0; c < len; c++) {
+                text_props[c] = {};
+                UINT16 next_g = c + 1 < len ? clusters[c + 1] : 0;
+                bool boundary = c + 1 == len || next_g != clusters[c];
+                text_props[c].canBreakShapingAfter = boundary && (c + 1 == len || (next_g < n && next_g < s.unsafe.size() && !s.unsafe[next_g]));
+            }
+            *glyph_count = n;
         }
-        for (UINT32 c = 0; c < len; c++) {
-            text_props[c] = {};
-            UINT16 next_g = c + 1 < len ? clusters[c + 1] : 0;
-            bool boundary = c + 1 == len || next_g != clusters[c];
-            text_props[c].canBreakShapingAfter = boundary && (c + 1 == len || (next_g < n && next_g < s.unsafe.size() && !s.unsafe[next_g]));
-        }
-        *glyph_count = n;
-        return S_OK;
+    done:
+        gs_undo.end();
+        delete gs;
+        return hr;
     }
 
     /* placements in design units (advances along the run, offsets) */
-    HRESULT place(const WCHAR *text, UINT32 len, const UINT16 *glyphs, const DWRITE_SHAPING_GLYPH_PROPERTIES_ *props, UINT32 n, IDWriteFontFace *face,
-        BOOL sideways, BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ *sa, const WCHAR *locale, const ShapeFeat *feats, size_t feat_count, uint64_t feat_hash,
-        tt::guest_array<int32_t, 256> &adv, tt::guest_array<int32_t, 256> &dx, tt::guest_array<int32_t, 256> &dy, UINT32 *upem)
+    HRESULT place(const WCHAR *text, UINT32 len, const UINT16 *glyphs, UINT32 n, IDWriteFontFace *face,
+        BOOL sideways, BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ &sa, const WCHAR *locale, const ShapeFeat *feats, size_t feat_count, uint64_t feat_hash,
+        PlaceState &ps, UINT32 *upem)
     {
         if (n > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
         DWRITE_FONT_METRICS_ fm; { tt::CallOut app; face->GetMetrics(&fm); }
         *upem = fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048;
         if (!n) return S_OK;
-        if (!adv.p || !dx.p || !dy.p) return E_OUTOFMEMORY;
-        memset(adv.p, 0, (size_t)n * sizeof(int32_t));
-        memset(dx.p, 0, (size_t)n * sizeof(int32_t));
-        memset(dy.p, 0, (size_t)n * sizeof(int32_t));
-        ShapeArgs a = { (const char16_t *)text, len, rtl != 0, sa->script, utf8(locale), feats, feat_count, feat_hash, sideways != 0 };
-        std::shared_ptr<const Shaped> hit;
-        Shaped s;
+        if (!tt::try_vec_grow(ps.adv, n) || !tt::try_vec_grow(ps.dx, n) || !tt::try_vec_grow(ps.dy, n))
+            return E_OUTOFMEMORY;
+        ps.adv.assign(n, 0);
+        ps.dx.assign(n, 0);
+        ps.dy.assign(n, 0);
+        ps.a = { (const char16_t *)text, len, rtl != 0, sa.script, utf8(locale), feats, feat_count, feat_hash, sideways != 0 };
         const Shaped *use = nullptr;
-        std::shared_ptr<FaceData> d = dwrite_face_data(face, NULL);
-        if (d && !(sa->shapes & 1)) {
-            uint64_t key = shape_key(a);
-            if ((hit = cache_get(d.get(), key, glyphs, n))) use = hit.get();
+        ps.d = dwrite_face_data(face, NULL);
+        if (ps.d && !(sa.shapes & 1)) {
+            uint64_t key = shape_key(ps.a);
+            if ((ps.hit = cache_get(ps.d.get(), key, glyphs, n))) use = ps.hit.get();
 #ifdef DW_HB
             /* not cached: shape the text as GetGlyphs did (with the digits it substituted) */
-            ws sub;
             if (char16_t zero = use ? 0 : digits_get(key)) {
-                if (!dwrite_copy_text(sub, text, len)) return E_OUTOFMEMORY;
-                substitute_digits(sub, zero);
-                a.text = sub.data();
+                if (!dwrite_copy_text(ps.sub, text, len)) return E_OUTOFMEMORY;
+                substitute_digits(ps.sub, zero);
+                ps.a.text = ps.sub.data();
             }
-            if (!use && have_hb() && hb_shape_run(d.get(), a, s) && s.glyphs.size() == n && std::equal(glyphs, glyphs + n, s.glyphs.begin())) use = &s;
+            if (!use && have_hb() && hb_shape_run(ps.d.get(), ps.a, ps.s) && ps.s.glyphs.size() == n && std::equal(glyphs, glyphs + n, ps.s.glyphs.begin())) use = &ps.s;
 #endif
         }
         if (use && use->positioned && use->adv.size() == n && use->dx.size() == n && use->dy.size() == n) {
-            memcpy(adv.p, use->adv.data(), (size_t)n * sizeof(int32_t));
-            memcpy(dx.p, use->dx.data(), (size_t)n * sizeof(int32_t));
-            memcpy(dy.p, use->dy.data(), (size_t)n * sizeof(int32_t));
+            memcpy(ps.adv.data(), use->adv.data(), (size_t)n * sizeof(int32_t));
+            memcpy(ps.dx.data(), use->dx.data(), (size_t)n * sizeof(int32_t));
+            memcpy(ps.dy.data(), use->dy.data(), (size_t)n * sizeof(int32_t));
         }
         if (!(use && use->positioned) || sideways) {   /* sideways: the vertical advance, plus GPOS' change of it */
             constexpr UINT32 CHUNK = 64;
@@ -1087,10 +1133,10 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
             for (UINT32 off = 0; off < n; off += CHUNK) {
                 UINT32 k = std::min(CHUNK, n - off);
                 { tt::CallOut app; if (HRESULT hr = face->GetDesignGlyphMetrics(glyphs + off, k, gm, sideways)) return hr; }
-                for (UINT32 i = 0; i < k; i++) adv.p[off + i] += (int32_t)(sideways ? gm[i].advanceHeight : gm[i].advanceWidth);
+                for (UINT32 i = 0; i < k; i++) ps.adv[off + i] += (int32_t)(sideways ? gm[i].advanceHeight : gm[i].advanceWidth);
             }
         }
-        for (UINT32 g = 0; g < n; g++) if (props[g].isZeroWidthSpace) adv.p[g] = 0;
+        for (UINT32 g = 0; g < n; g++) if (ps.zws[g]) ps.adv[g] = 0;
         return S_OK;
     }
 
@@ -1103,31 +1149,40 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         if (!text || !glyphs || !glyph_props || !face || !tt_probe_com_iface(face, 18, true) || !sa || !advances || !offsets)
             return E_INVALIDARG;
         if (glyph_count > DWRITE_MAX_GLYPHS || len > DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
-        tt::TryBuf feat_buf;
-        uint64_t feat_hash = 0;
-        if (HRESULT fhr = snapshot_features(features, feature_lens, feature_ranges, len, feat_buf, &feat_hash))
-            return fhr;
+        DWRITE_SCRIPT_ANALYSIS_ sa_snap{};
         size_t tcb = 0, gcb = 0, gpcb = 0, acb = 0, ocb = 0;
-        if (!tt_mem_readable(sa, sizeof *sa) ||
+        if (!tt_peek_copy(&sa_snap, sa, sizeof sa_snap) ||
             (len && (!tt::checked_mul((size_t)len, sizeof(WCHAR), &tcb) || !tt_mem_readable(text, tcb))) ||
             (glyph_count && (!tt::checked_mul((size_t)glyph_count, sizeof(UINT16), &gcb) || !tt_mem_readable(glyphs, gcb) ||
                              !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_SHAPING_GLYPH_PROPERTIES_), &gpcb) || !tt_mem_readable(glyph_props, gpcb) ||
                              !tt::checked_mul((size_t)glyph_count, sizeof(FLOAT), &acb) || !tt_mem_writable(advances, acb) ||
                              !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_GLYPH_OFFSET_), &ocb) || !tt_mem_writable(offsets, ocb))))
             return E_INVALIDARG;
-        std::u16string loc;
-        if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
-        tt::guest_array<int32_t, 256> adv(glyph_count), dx(glyph_count), dy(glyph_count);
-        UINT32 upem = 2048;
-        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, sideways, rtl, sa, loc.empty() ? nullptr : (const WCHAR *)loc.c_str(),
-            (const ShapeFeat *)feat_buf.data(), feat_buf.size() / sizeof(ShapeFeat), feat_hash, adv, dx, dy, &upem);
-        if (hr) return hr;
-        FLOAT scale = em / upem;
-        for (UINT32 g = 0; g < glyph_count; g++) {
-            advances[g] = adv.p[g] * scale;
-            offsets[g] = { dx.p[g] * scale, dy.p[g] * scale };
+        auto *ps = new (std::nothrow) PlaceState();
+        if (!ps) return E_OUTOFMEMORY;
+        tt::UnwindUndo ps_undo(ps, [](void *x) { delete static_cast<PlaceState *>(x); });
+        HRESULT hr = S_OK;
+        uint64_t feat_hash = 0;
+        if (HRESULT fhr = snapshot_features(features, feature_lens, feature_ranges, len, ps->feat_buf, &feat_hash)) {
+            hr = fhr; goto done;
         }
-        return S_OK;
+        if (!tt_read_guest_wstr(locale, ps->loc, 256, true)) { hr = E_INVALIDARG; goto done; }
+        if (!snapshot_zws(glyph_props, glyph_count, ps->zws, &hr)) goto done;
+        {
+            UINT32 upem = 2048;
+            hr = place(text, len, glyphs, glyph_count, face, sideways, rtl, sa_snap, ps->loc.empty() ? nullptr : (const WCHAR *)ps->loc.c_str(),
+                (const ShapeFeat *)ps->feat_buf.data(), ps->feat_buf.size() / sizeof(ShapeFeat), feat_hash, *ps, &upem);
+            if (hr) goto done;
+            FLOAT scale = em / upem;
+            for (UINT32 g = 0; g < glyph_count; g++) {
+                advances[g] = ps->adv[g] * scale;
+                offsets[g] = { ps->dx[g] * scale, ps->dy[g] * scale };
+            }
+        }
+    done:
+        ps_undo.end();
+        delete ps;
+        return hr;
     }
 
     HRESULT WINAPI GetGdiCompatibleGlyphPlacements(const WCHAR *text, const UINT16 *clusters, DWRITE_SHAPING_TEXT_PROPERTIES_ *text_props,
@@ -1140,41 +1195,51 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         if (!text || !glyphs || !glyph_props || !face || !tt_probe_com_iface(face, 18, true) || !sa || !advances || !offsets)
             return E_INVALIDARG;
         if (glyph_count > DWRITE_MAX_GLYPHS || len > DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
-        tt::TryBuf feat_buf;
-        uint64_t feat_hash = 0;
-        if (HRESULT fhr = snapshot_features(features, feature_lens, feature_ranges, len, feat_buf, &feat_hash))
-            return fhr;
+        DWRITE_SCRIPT_ANALYSIS_ sa_snap{};
+        DWRITE_MATRIX_ xform_snap{};
         size_t tcb = 0, gcb = 0, gpcb = 0, acb = 0, ocb = 0;
-        if (!tt_mem_readable(sa, sizeof *sa) ||
-            (transform && !tt_mem_readable(transform, sizeof *transform)) ||
+        if (!tt_peek_copy(&sa_snap, sa, sizeof sa_snap) ||
+            (transform && !tt_peek_copy(&xform_snap, transform, sizeof xform_snap)) ||
             (len && (!tt::checked_mul((size_t)len, sizeof(WCHAR), &tcb) || !tt_mem_readable(text, tcb))) ||
             (glyph_count && (!tt::checked_mul((size_t)glyph_count, sizeof(UINT16), &gcb) || !tt_mem_readable(glyphs, gcb) ||
                              !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_SHAPING_GLYPH_PROPERTIES_), &gpcb) || !tt_mem_readable(glyph_props, gpcb) ||
                              !tt::checked_mul((size_t)glyph_count, sizeof(FLOAT), &acb) || !tt_mem_writable(advances, acb) ||
                              !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_GLYPH_OFFSET_), &ocb) || !tt_mem_writable(offsets, ocb))))
             return E_INVALIDARG;
-        std::u16string loc;
-        if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
-        tt::guest_array<int32_t, 256> adv(glyph_count), dx(glyph_count), dy(glyph_count);
-        UINT32 upem = 2048;
-        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, sideways, rtl, sa, loc.empty() ? nullptr : (const WCHAR *)loc.c_str(),
-            (const ShapeFeat *)feat_buf.data(), feat_buf.size() / sizeof(ShapeFeat), feat_hash, adv, dx, dy, &upem);
-        if (hr) return hr;
-        /* device pixels per DIP along the baseline */
-        double s = ppd;
-        if (transform) { double m = sqrt((double)transform->m11 * transform->m11 + (double)transform->m12 * transform->m12); if (m > 0) s *= m; }
-        if (!(s > 0) || !(em > 0)) {   /* degenerate: the ideal placements */
-            for (UINT32 g = 0; g < glyph_count; g++) { advances[g] = adv.p[g] * em / upem; offsets[g] = { dx.p[g] * em / upem, dy.p[g] * em / upem }; }
-            return S_OK;
+        auto *ps = new (std::nothrow) PlaceState();
+        if (!ps) return E_OUTOFMEMORY;
+        tt::UnwindUndo ps_undo(ps, [](void *x) { delete static_cast<PlaceState *>(x); });
+        HRESULT hr = S_OK;
+        uint64_t feat_hash = 0;
+        if (HRESULT fhr = snapshot_features(features, feature_lens, feature_ranges, len, ps->feat_buf, &feat_hash)) {
+            hr = fhr; goto done;
         }
-        /* GDI classic: whole-pixel ppem, every advance rounded; natural: the advances at the exact size rounded */
-        double ppem = natural ? em * s : std::max(1.0, floor(em * s + 0.5));
-        for (UINT32 g = 0; g < glyph_count; g++) {
-            double px = floor(adv.p[g] * ppem / upem + 0.5);
-            advances[g] = (FLOAT)(px / s);
-            offsets[g] = { (FLOAT)(floor(dx.p[g] * ppem / upem + 0.5) / s), (FLOAT)(floor(dy.p[g] * ppem / upem + 0.5) / s) };
+        if (!tt_read_guest_wstr(locale, ps->loc, 256, true)) { hr = E_INVALIDARG; goto done; }
+        if (!snapshot_zws(glyph_props, glyph_count, ps->zws, &hr)) goto done;
+        {
+            UINT32 upem = 2048;
+            hr = place(text, len, glyphs, glyph_count, face, sideways, rtl, sa_snap, ps->loc.empty() ? nullptr : (const WCHAR *)ps->loc.c_str(),
+                (const ShapeFeat *)ps->feat_buf.data(), ps->feat_buf.size() / sizeof(ShapeFeat), feat_hash, *ps, &upem);
+            if (hr) goto done;
+            /* device pixels per DIP along the baseline */
+            double s = ppd;
+            if (transform) { double m = sqrt((double)xform_snap.m11 * xform_snap.m11 + (double)xform_snap.m12 * xform_snap.m12); if (m > 0) s *= m; }
+            if (!(s > 0) || !(em > 0)) {   /* degenerate: the ideal placements */
+                for (UINT32 g = 0; g < glyph_count; g++) { advances[g] = ps->adv[g] * em / upem; offsets[g] = { ps->dx[g] * em / upem, ps->dy[g] * em / upem }; }
+                goto done;
+            }
+            /* GDI classic: whole-pixel ppem, every advance rounded; natural: the advances at the exact size rounded */
+            double ppem = natural ? em * s : std::max(1.0, floor(em * s + 0.5));
+            for (UINT32 g = 0; g < glyph_count; g++) {
+                double px = floor(ps->adv[g] * ppem / upem + 0.5);
+                advances[g] = (FLOAT)(px / s);
+                offsets[g] = { (FLOAT)(floor(ps->dx[g] * ppem / upem + 0.5) / s), (FLOAT)(floor(ps->dy[g] * ppem / upem + 0.5) / s) };
+            }
         }
-        return S_OK;
+    done:
+        ps_undo.end();
+        delete ps;
+        return hr;
     }
 };
 

@@ -26,6 +26,8 @@ SKIP_TYPES = ("GLVULKANPROCNV", "GLDEBUGPROC")   # Vulkan interop returns a host
 BLOCKING = {
     "glFinish", "glClientWaitSync", "glWaitSync",
     "glWaitSemaphoreEXT", "glSignalSemaphoreEXT",
+    "glImportMemoryWin32HandleEXT", "glImportMemoryWin32NameEXT",
+    "glImportSemaphoreWin32HandleEXT", "glImportSemaphoreWin32NameEXT",
     "glFinishFenceAPPLE", "glFinishObjectAPPLE", "glFinishFenceNV",
     "glFinishAsyncSGIX", "glFinishTextureSUNX", "glClientWaitSemaphoreui64NVX",
 }

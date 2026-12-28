@@ -487,50 +487,55 @@ int tv_text_out(const std::u16string &s, void *buf, int n, bool ansi)
     SetScrollInfo_(t->hwnd, 1 /* SB_VERT */, &vs, vis);
     if (t->dead) return;
     const std::vector<node *> &v2 = visible_cached(t);
-    int maxw = 0, lim = (int)v2.size() < 4096 ? (int)v2.size() : 4096;
+    int maxw = 0;
+    size_t lim = v2.size();
     bool rl = root_lines(t);
     int extra_x = state_w(t) + image_w(t);
     bool need_dc = false;
-    for (int r = 0; r < lim; r++) if (v2[(size_t)r]->cb || v2[(size_t)r]->cached_w < 0) { need_dc = true; break; }
+    for (size_t r = 0; r < lim; r++) if (v2[r]->cb || v2[r]->cached_w < 0) { need_dc = true; break; }
     if (!need_dc) {
-        for (int r = 0; r < lim; r++) {
-            node *nd = v2[(size_t)r];
+        for (size_t r = 0; r < lim; r++) {
+            node *nd = v2[r];
             int right = (level_of(nd) + (rl ? 1 : 0)) * t->indent + extra_x + nd->cached_w;
             if (right > maxw) maxw = right;
         }
     } else {
-        std::vector<node *> snap(v2.begin(), v2.begin() + lim);
-        UI("user32", GetDC, HDC (WINAPI *)(HWND));
-        HDC hdc = GetDC_(t->hwnd);
-        HANDLE base = t->font ? t->font : default_font();
-        bool cur_bold = false;
-        if (hdc) {
-            auto *gg = new (std::nothrow) TvGdiGuard();
-            if (!gg) { UI("user32", ReleaseDC, int (WINAPI *)(HWND, HDC)); ReleaseDC_(t->hwnd, hdc); }
-            else {
-                gg->hwnd = t->hwnd;
-                gg->dc = hdc;
-                tt::UnwindUndo gdi_undo(gg, TvGdiGuard::cleanup);
-                gdi g(gg->dc);
-                gg->orig_font = g.select(base);
-                for (int r = 0; r < lim; r++) {
-                    node *nd = snap[(size_t)r];
-                    if (!item_of(t, nd)) continue;
-                    int w = (!nd->cb && nd->cached_w >= 0) ? nd->cached_w : -1;
-                    if (w < 0) {
-                        bool is_bold = (nd->state & TVIS_BOLD) != 0;
-                        if (is_bold && !gg->bold_font) gg->bold_font = make_bold_font(base);
-                        if (is_bold != cur_bold) { g.select(is_bold && gg->bold_font ? gg->bold_font : base); cur_bold = is_bold; }
-                        w = g.width(text_of(t, nd)) + 4;
-                        if (t->dead) break;
+        tt::BoxVec<node *> snap_b;
+        if (snap_b.v && tt::try_vec_grow(*snap_b.v, lim)) {
+            snap_b.v->assign(v2.begin(), v2.end());
+            auto &snap = *snap_b.v;
+            UI("user32", GetDC, HDC (WINAPI *)(HWND));
+            HDC hdc = GetDC_(t->hwnd);
+            HANDLE base = t->font ? t->font : default_font();
+            bool cur_bold = false;
+            if (hdc) {
+                auto *gg = new (std::nothrow) TvGdiGuard();
+                if (!gg) { UI("user32", ReleaseDC, int (WINAPI *)(HWND, HDC)); ReleaseDC_(t->hwnd, hdc); }
+                else {
+                    gg->hwnd = t->hwnd;
+                    gg->dc = hdc;
+                    tt::UnwindUndo gdi_undo(gg, TvGdiGuard::cleanup);
+                    gdi g(gg->dc);
+                    gg->orig_font = g.select(base);
+                    for (size_t r = 0; r < lim; r++) {
+                        node *nd = snap[r];
                         if (!item_of(t, nd)) continue;
-                        if (!nd->cb) set_cached_w(nd, w);
+                        int w = (!nd->cb && nd->cached_w >= 0) ? nd->cached_w : -1;
+                        if (w < 0) {
+                            bool is_bold = (nd->state & TVIS_BOLD) != 0;
+                            if (is_bold && !gg->bold_font) gg->bold_font = make_bold_font(base);
+                            if (is_bold != cur_bold) { g.select(is_bold && gg->bold_font ? gg->bold_font : base); cur_bold = is_bold; }
+                            w = g.width(text_of(t, nd)) + 4;
+                            if (t->dead) break;
+                            if (!item_of(t, nd)) continue;
+                            if (!nd->cb) set_cached_w(nd, w);
+                        }
+                        int right = (level_of(nd) + (rl ? 1 : 0)) * t->indent + extra_x + w;
+                        if (right > maxw) maxw = right;
                     }
-                    int right = (level_of(nd) + (rl ? 1 : 0)) * t->indent + extra_x + w;
-                    if (right > maxw) maxw = right;
+                    gdi_undo.end();
+                    TvGdiGuard::cleanup(gg);
                 }
-                gdi_undo.end();
-                TvGdiGuard::cleanup(gg);
             }
         }
     }
@@ -570,8 +575,13 @@ bool select(treeview *t, node *n, UINT cause);
 bool expand_parents(treeview *t, node *n)
 {
     bool any = false;
-    std::vector<node *> chain;
-    for (node *p = n->parent; p && p->parent; p = p->parent) chain.push_back(p);
+    tt::BoxVec<node *> chain_b;
+    if (!chain_b.v) return false;
+    auto &chain = *chain_b.v;
+    for (node *p = n->parent; p && p->parent; p = p->parent) {
+        if (!tt::try_vec_grow(chain, chain.size() + 1u)) break;
+        chain.push_back(p);
+    }
     for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
         /* TVN_ITEMEXPANDING handlers often delete and re-add children: the chain (and n) may be gone */
         if (t->dead || !item_of(t, n) || !item_of(t, *it)) return any;

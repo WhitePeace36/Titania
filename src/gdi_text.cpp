@@ -24,6 +24,7 @@
 #include "util/cjk_break.h"
 #include "util/east_asian_fonts.h"
 #include "util/fnv1a.h"
+#include "util/try_alloc.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -3181,20 +3182,24 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
                                 if (!want_buf) {
                                     ret_val = size;
                                 } else if (n >= size) {
-                                    FT_Bitmap px; FT_Bitmap_Init(&px);
-                                    if (!FT_Bitmap_Convert(s->library, &b, &px, 1) && (int)px.width == bw && (int)px.rows == bh) {
-                                        int top = std::max(1, (int)px.num_grays - 1);
-                                        out_bytes.assign(size, 0);
-                                        for (int y = 0; y < bh; y++)
-                                            for (int x = 0; x < bw; x++) {
-                                                int v = px.buffer[(intptr_t)y * px.pitch + x] * 255 / top;
-                                                uint8_t *o = out_bytes.data() + (size_t)y * pitch;
-                                                if (mono) { if (v >= 128) o[x / 8] |= (uint8_t)(0x80 >> (x % 8)); }
-                                                else o[x] = (uint8_t)((v * levels + 127) / 255);
-                                            }
-                                        ret_val = size;
+                                    if (!tt_mem_writable(buf, size)) {
+                                        tt_set_last_error(ERROR_NOACCESS);
+                                    } else if (tt::try_vec_grow(out_bytes, size)) {
+                                        FT_Bitmap px; FT_Bitmap_Init(&px);
+                                        if (!FT_Bitmap_Convert(s->library, &b, &px, 1) && (int)px.width == bw && (int)px.rows == bh) {
+                                            int top = std::max(1, (int)px.num_grays - 1);
+                                            out_bytes.assign(size, 0);
+                                            for (int y = 0; y < bh; y++)
+                                                for (int x = 0; x < bw; x++) {
+                                                    int v = px.buffer[(intptr_t)y * px.pitch + x] * 255 / top;
+                                                    uint8_t *o = out_bytes.data() + (size_t)y * pitch;
+                                                    if (mono) { if (v >= 128) o[x / 8] |= (uint8_t)(0x80 >> (x % 8)); }
+                                                    else o[x] = (uint8_t)((v * levels + 127) / 255);
+                                                }
+                                            ret_val = size;
+                                        }
+                                        FT_Bitmap_Done(s->library, &px);
                                     }
-                                    FT_Bitmap_Done(s->library, &px);
                                 }
                             }
                         }
