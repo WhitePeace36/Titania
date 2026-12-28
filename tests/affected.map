@@ -18761,3 +18761,27 @@ src/crypt_sip.cpp                    ^test_fuzz_f11_f12_1440\b
 src/crypt32_ext.cpp                  ^test_fuzz_f11_f12_1440\b
 src/wintrust_cat.cpp                 ^test_fuzz_f11_f12_1440\b
 tests/test_fuzz_f11_f12_1440.c       ^test_fuzz_f11_f12_1440\b
+# test_p8r8_fuzz_media_gpu_1440: Pass 2 Suite 8 3-Stage Differential Fuzzer (mf_rw, ds_vfw, dx_leg — 21 files)
+src/mf_ext_asf.cpp                   ^test_p8r8_fuzz_media_gpu_1440\b
+src/mf_video_classes.cpp             ^test_p8r8_fuzz_media_gpu_1440\b
+src/mfbuffer.cpp                     ^test_p8r8_fuzz_media_gpu_1440\b
+src/mfformat.cpp                     ^test_p8r8_fuzz_media_gpu_1440\b
+src/mfreader.cpp                     ^test_p8r8_fuzz_media_gpu_1440\b
+src/mfwriter.cpp                     ^test_p8r8_fuzz_media_gpu_1440\b
+src/mftransform.cpp                  ^test_p8r8_fuzz_media_gpu_1440\b
+src/rtworkq.cpp                      ^test_p8r8_fuzz_media_gpu_1440\b
+src/dshow_classes.cpp                ^test_p8r8_fuzz_media_gpu_1440\b
+src/dsound_fx.cpp                    ^test_p8r8_fuzz_media_gpu_1440\b
+src/xaudio2_hrtf.cpp                 ^test_p8r8_fuzz_media_gpu_1440\b
+src/msacm_choose.cpp                 ^test_p8r8_fuzz_media_gpu_1440\b
+src/vfw_codecs.cpp                   ^test_p8r8_fuzz_media_gpu_1440\b
+src/winmm_driver.cpp                 ^test_p8r8_fuzz_media_gpu_1440\b
+src/winmm_joy.cpp                    ^test_p8r8_fuzz_media_gpu_1440\b
+src/winmm_timer.cpp                  ^test_p8r8_fuzz_media_gpu_1440\b
+src/ddraw.cpp                        ^test_p8r8_fuzz_media_gpu_1440\b
+src/dx8vb.cpp                        ^test_p8r8_fuzz_media_gpu_1440\b
+src/dxva2.cpp                        ^test_p8r8_fuzz_media_gpu_1440\b
+src/prntvpt.cpp                      ^test_p8r8_fuzz_media_gpu_1440\b
+src/wintab32.cpp                     ^test_p8r8_fuzz_media_gpu_1440\b
+tests/seq_fuzz/seq_fuzz_common.h     ^test_p8r8_fuzz_media_gpu_1440\b
+tests/test_p8r8_fuzz_media_gpu_1440.c ^test_p8r8_fuzz_media_gpu_1440\b
