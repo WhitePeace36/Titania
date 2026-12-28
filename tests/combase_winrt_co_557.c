@@ -775,11 +775,11 @@ int main(void)
         ESP_BEGIN();
         BOOL prop = fn_IsErrorPropagationEnabled();
         ESP_CHECK("IsErrorPropagationEnabled ESP");
-        CHECK(prop == TRUE, "IsErrorPropagationEnabled default == TRUE");
+        CHECK(prop == FALSE, "IsErrorPropagationEnabled unpackaged desktop == FALSE (Win11 26100)");
         fn_RoSetErrorReportingFlags(0x8); /* SUPPRESSSETERRORINFO */
-        CHECK(fn_IsErrorPropagationEnabled() == FALSE, "IsErrorPropagationEnabled reflects suppress flag");
+        CHECK(fn_IsErrorPropagationEnabled() == FALSE, "IsErrorPropagationEnabled remains FALSE with suppress flag");
         fn_RoSetErrorReportingFlags(orig_flags);
-        CHECK(fn_IsErrorPropagationEnabled() == TRUE, "IsErrorPropagationEnabled restored == TRUE");
+        CHECK(fn_IsErrorPropagationEnabled() == FALSE, "IsErrorPropagationEnabled restored unpackaged == FALSE");
 
         /* WindowsInspectString */
         USHORT mach =
@@ -883,7 +883,7 @@ int main(void)
         ESP_BEGIN();
         hr = fn_CoTestCancel();
         ESP_CHECK("CoTestCancel ESP");
-        CHECK(hr == (HRESULT)0x80010115 /* RPC_S_CALLPENDING */, "CoTestCancel default -> RPC_S_CALLPENDING");
+        CHECK(hr == (HRESULT)0x80010117 /* RPC_E_CALL_COMPLETE */, "CoTestCancel empty stack -> RPC_E_CALL_COMPLETE (Win11 26100)");
 
         void *cobj = NULL;
         ESP_BEGIN();
@@ -920,7 +920,7 @@ int main(void)
         hr = fn_CoSetCancelObject(NULL);
         ESP_CHECK("CoSetCancelObject pop ESP");
         CHECK(hr == S_OK && tco.refs == 1, "CoSetCancelObject(NULL) pops and Releases");
-        CHECK(fn_CoTestCancel() == (HRESULT)0x80010115, "CoTestCancel after pop -> RPC_S_CALLPENDING");
+        CHECK(fn_CoTestCancel() == (HRESULT)0x80010117, "CoTestCancel after pop -> RPC_E_CALL_COMPLETE (Win11 26100)");
 
         /* M9 regression: (a) non-ICancelMethodCalls object doesn't poison canceled state;
          * (b) canceling nested inner cancel object doesn't leak canceled state to outer */
@@ -1117,11 +1117,12 @@ int main(void)
         CHECK(fn_CoReactivateObject((IUnknown *)&obj1, (IUnknown *)g_noaccess) == E_INVALIDARG, "CoReactivateObject PAGE_NOACCESS cookie");
 
         /* CoGetApartmentID */
-        DWORD apt_id = 0;
+        DWORD apt_id = 0x1234;
         ESP_BEGIN();
-        hr = fn_CoGetApartmentID(0 /* APTTYPE_STA */, &apt_id);
+        hr = fn_CoGetApartmentID(0, &apt_id);
         ESP_CHECK("CoGetApartmentID ESP");
-        CHECK(hr == S_OK && apt_id != 0, "CoGetApartmentID(STA) returns non-zero TID");
+        CHECK(hr == E_INVALIDARG && apt_id == 0, "CoGetApartmentID(0) -> E_INVALIDARG, apt_id=0 (Win11 26100)");
+        CHECK(fn_CoGetApartmentID(0xFFFFFFFFu /* APTTYPE_CURRENT */, &apt_id) == S_OK && apt_id != 0, "CoGetApartmentID(CURRENT) returns non-zero TID");
         CHECK(fn_CoGetApartmentID(1 /* APTTYPE_MTA */, &apt_id) == S_OK && apt_id == 0, "CoGetApartmentID(MTA) returns 0");
         CHECK(fn_CoGetApartmentID(99, &apt_id) == E_INVALIDARG, "CoGetApartmentID invalid type");
         CHECK(fn_CoGetApartmentID(0, (DWORD *)g_noaccess) == E_INVALIDARG, "CoGetApartmentID PAGE_NOACCESS");

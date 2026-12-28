@@ -76,6 +76,7 @@ constexpr HRESULT CO_E_CLASSSTRING_           = (HRESULT)0x800401F3;
 constexpr HRESULT REGDB_E_CLASSNOTREG_        = (HRESULT)0x80040154;
 constexpr HRESULT RPC_E_CALL_CANCELED_        = (HRESULT)0x80010002;
 constexpr HRESULT RPC_S_CALLPENDING_          = (HRESULT)0x80010115;
+constexpr HRESULT RPC_E_CALL_COMPLETE_        = (HRESULT)0x80010117;
 constexpr HRESULT CO_E_CANCEL_DISABLED_       = (HRESULT)0x80010140;
 constexpr HRESULT CO_S_MACHINENAMENOTFOUND_   = (HRESULT)0x00080013;
 constexpr HRESULT HR_ERROR_FILE_NOT_FOUND_    = (HRESULT)0x80070002;
@@ -1789,7 +1790,12 @@ static WINAPI HRESULT tt_RoResolveRestrictedErrorInfoReference(const WCHAR *refe
 
 static WINAPI BOOL tt_IsErrorPropagationEnabled(void)
 {
-    /* On Windows 8.1 / 10+, error propagation is enabled unless explicitly suppressed */
+    /* Win11 26100: unpackaged Win32 desktop processes return FALSE */
+    auto pkg_fn = cb_api<LONG (WINAPI *)(UINT32 *, WCHAR *)>("kernelbase", "GetCurrentPackageFullName");
+    UINT32 plen = 0;
+    if (!pkg_fn) return FALSE;
+    LONG pr = pkg_fn(&plen, nullptr);
+    if (pr != 0 && pr != 122 /* ERROR_INSUFFICIENT_BUFFER */) return FALSE;
     uint32_t flags = 0;
     auto fn = cb_api<HRESULT (WINAPI *)(uint32_t *)>("combase", "RoGetErrorReportingFlags");
     if (fn && fn(&flags) == S_OK) {
@@ -2051,7 +2057,7 @@ static WINAPI HRESULT tt_CoTestCancel(void)
         }
         return entry_canceled ? RPC_E_CALL_CANCELED_ : RPC_S_CALLPENDING_;
     }
-    return RPC_S_CALLPENDING_;
+    return RPC_E_CALL_COMPLETE_;
 }
 
 static WINAPI HRESULT tt_CoDisconnectContext(DWORD dwTimeout)
@@ -2337,9 +2343,10 @@ static WINAPI HRESULT tt_CoGetApartmentID(DWORD dwAptType, DWORD *pAptID)
         return E_INVALIDARG;
     *pAptID = 0;
 
-    if (dwAptType > 3u && dwAptType != 0xFFFFFFFFu) return E_INVALIDARG;
     long apt = tt_com_apartment();
     if (apt < 0) return CO_E_NOTINITIALIZED_;
+    /* Win11 26100: dwAptType == 0 returns E_INVALIDARG even in an initialized STA */
+    if (dwAptType == 0u || (dwAptType > 3u && dwAptType != 0xFFFFFFFFu)) return E_INVALIDARG;
 
     if (dwAptType == 1u /* APTTYPE_MTA */) {
         *pAptID = 0;

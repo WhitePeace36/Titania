@@ -168,13 +168,17 @@ struct Wire {
         return true;
     }
 };
+bool read_user_marshal_cb(const ULONG *flags, USER_MARSHAL_CB_ *out)
+{
+    if (!flags || !tt_mem_readable(flags, sizeof(USER_MARSHAL_CB_))) return false;
+    memcpy(out, flags, sizeof(*out));
+    return out->Signature == 0x55535243u && out->pStubMsg &&
+           tt_mem_readable(out->pStubMsg, sizeof(MIDL_STUB_MESSAGE_));
+}
 unsigned char *buffer_end_of(const ULONG *flags, unsigned char *buf)
 {
-    if (!flags || !buf) return nullptr;
-    if (!tt_mem_readable(flags, sizeof(USER_MARSHAL_CB_))) return nullptr;
     USER_MARSHAL_CB_ cb;
-    memcpy(&cb, flags, sizeof cb);
-    if (cb.Signature != 0x55535243u || !cb.pStubMsg || !tt_mem_readable(cb.pStubMsg, sizeof(MIDL_STUB_MESSAGE_))) return nullptr;
+    if (!buf || !read_user_marshal_cb(flags, &cb)) return nullptr;
     unsigned char *bs = cb.pStubMsg->BufferStart, *be = cb.pStubMsg->BufferEnd;
     if (!be || (bs && (be < bs || buf < bs))) return nullptr;
     return be;
@@ -279,6 +283,11 @@ WINAPI unsigned char *tt_hstring_user_marshal(ULONG *flags, unsigned char *buf, 
     if ((uintptr_t)base < (uintptr_t)buf) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
     buf = base;
     if (inproc) {
+        USER_MARSHAL_CB_ cb;
+        if (!read_user_marshal_cb(flags, &cb)) {
+            raise_rpc(0x8007000Eu /* E_OUTOFMEMORY */);
+            return base;
+        }
         if (!tt_probe_write_range(base, (size_t)2 * ptr, &st)) {
             raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
             return nullptr;

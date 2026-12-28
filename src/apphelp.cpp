@@ -978,8 +978,12 @@ bool pdb_read_file_from_disk(const std::u16string &path, std::vector<BYTE> &out)
         tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
         return false;
     }
+    DWORD saved_gle = tt_get_last_error();
     HANDLE hf = fn_create((const WCHAR *)path.c_str(), 0x80000000u, 3u, nullptr, 3u /* OPEN_EXISTING */, 0x80u, nullptr);
-    if (!hf || hf == INVALID_HANDLE_VALUE) return false;
+    if (!hf || hf == INVALID_HANDLE_VALUE) {
+        tt_set_last_error(saved_gle);
+        return false;
+    }
     int64_t fsz = 0;
     if (!fn_size(hf, &fsz) || fsz < (int64_t)SDB_HEADER_SIZE_ ||
         (uint64_t)fsz > UINT32_MAX || (uint64_t)fsz > SIZE_MAX) {
@@ -1401,16 +1405,14 @@ static WINAPI PDB tt_SdbOpenDatabase(LPCWSTR path, DWORD type)
     std::u16string raw_path;
     if (!read_wstr(path, raw_path)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     if (raw_path.empty()) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return nullptr; }
-    if (type != SDB_PATH_DOS_ && type != SDB_PATH_NT_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    /* Win11 26100: SdbOpenDatabase treats any PATH_TYPE != NT_PATH as DOS_PATH and preserves GLE across NtCreateFile */
     std::u16string open_path = normalize_sdb_path(raw_path, type);
     if (open_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
 
     DWORD saved_gle = tt_get_last_error();
     std::vector<BYTE> data;
-    if (!pdb_read_file_from_disk(open_path, data)) {
-        if (type == SDB_PATH_NT_) tt_set_last_error(saved_gle);
+    if (!pdb_read_file_from_disk(open_path, data))
         return nullptr;
-    }
 
     PdbEntry entry;
     entry.path = std::move(open_path);
@@ -1418,6 +1420,7 @@ static WINAPI PDB tt_SdbOpenDatabase(LPCWSTR path, DWORD type)
     entry.for_write = false;
     PDB pdb = pdb_register(std::move(entry));
     if (!pdb) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return nullptr; }
+    tt_set_last_error(saved_gle);
     TT_TRACE("apphelp: SdbOpenDatabase -> %p\n", pdb);
     return pdb;
 }

@@ -773,6 +773,19 @@ static bool walk_certs_fd(int fd, const PeInfo &pe, std::vector<CertEntry> &cert
     return true;
 }
 
+static bool cert_pe_headers_valid(const PeInfo &pe)
+{
+    if (pe.size_of_headers == 0 || pe.file_size <= pe.size_of_headers) return false;
+    for (const auto &s : pe.sections) {
+        if (s.PointerToRawData != 0 && (uint64_t)s.PointerToRawData >= pe.file_size) return false;
+        if (s.SizeOfRawData != 0 &&
+            ((uint64_t)s.PointerToRawData > pe.file_size ||
+             (uint64_t)s.SizeOfRawData > pe.file_size - s.PointerToRawData))
+            return false;
+    }
+    return true;
+}
+
 /* ---- ImageEnumerateCertificates / Header / Data / Add / Remove ---- */
 
 static WINAPI BOOL tt_ImageEnumerateCertificates(HANDLE FileHandle, WORD TypeFilter,
@@ -792,7 +805,8 @@ static WINAPI BOOL tt_ImageEnumerateCertificates(HANDLE FileHandle, WORD TypeFil
     }
 
     PeInfo pe;
-    if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_PARAMETER);
+    if (!parse_pe_fd(fd, fsize, pe, true) || !cert_pe_headers_valid(pe))
+        return fail(ERROR_INVALID_PARAMETER);
 
     std::vector<CertEntry> certs;
     if (!walk_certs_fd(fd, pe, certs)) return fail(ERROR_INVALID_DATA);
@@ -823,7 +837,8 @@ static WINAPI BOOL tt_ImageGetCertificateHeader(HANDLE FileHandle, DWORD Certifi
         return fail(ERROR_INVALID_PARAMETER);
 
     PeInfo pe;
-    if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_PARAMETER);
+    if (!parse_pe_fd(fd, fsize, pe, true) || !cert_pe_headers_valid(pe))
+        return fail(ERROR_INVALID_PARAMETER);
 
     std::vector<CertEntry> certs;
     if (!walk_certs_fd(fd, pe, certs)) return fail(ERROR_INVALID_DATA);
@@ -848,7 +863,8 @@ static WINAPI BOOL tt_ImageGetCertificateData(HANDLE FileHandle, DWORD Certifica
         return fail(ERROR_INVALID_PARAMETER);
 
     PeInfo pe;
-    if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_PARAMETER);
+    if (!parse_pe_fd(fd, fsize, pe, true) || !cert_pe_headers_valid(pe))
+        return fail(ERROR_INVALID_PARAMETER);
 
     std::vector<CertEntry> certs;
     if (!walk_certs_fd(fd, pe, certs)) return fail(ERROR_INVALID_DATA);
@@ -906,7 +922,7 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
     wr32(entry.get(), cert_len);
 
     PeInfo pe;
-    if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_PARAMETER);
+    if (!parse_pe_fd(fd, fsize, pe, true) || !cert_pe_headers_valid(pe)) return fail(ERROR_INVALID_PARAMETER);
     if (!pe.has_sec_dir) return fail(ERROR_INVALID_DATA);
 
     std::vector<CertEntry> certs;
@@ -1007,7 +1023,7 @@ static WINAPI BOOL tt_ImageRemoveCertificate(HANDLE FileHandle, DWORD Index)
     if (!acquire_file_fd(FileHandle, true, ref, fd, fsize)) return FALSE;
 
     PeInfo pe;
-    if (!parse_pe_fd(fd, fsize, pe, true)) return fail(ERROR_INVALID_PARAMETER);
+    if (!parse_pe_fd(fd, fsize, pe, true) || !cert_pe_headers_valid(pe)) return fail(ERROR_INVALID_PARAMETER);
     if (!pe.has_sec_dir) return fail(ERROR_INVALID_DATA);
 
     std::vector<CertEntry> certs;

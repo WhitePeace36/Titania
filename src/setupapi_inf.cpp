@@ -1058,10 +1058,17 @@ const Line *resolve_line(INFCONTEXT *ctx, void *h, const ustr &section, const us
     if (!l) { set_error(E_LINE_NOT_FOUND); return nullptr; }
     return l;
 }
-ustr line_text(const Inf *f, const Line *l)
+bool is_strings_section(const Inf *f, UINT sec)
+{
+    if (!f || sec >= f->sections.size()) return false;
+    if ((int)sec == f->strings) return true;
+    ustr nm = fold(f->sections[sec].name);
+    return nm == u"strings" || (nm.size() > 8 && nm.compare(0, 8, u"strings.") == 0);
+}
+ustr line_text(const Inf *f, const Line *l, bool raw = false)
 {
     ustr r;
-    for (size_t i = 0; i < l->fields.size(); i++) { if (i) r += u','; r += subst(f, l->fields[i]); }
+    for (size_t i = 0; i < l->fields.size(); i++) { if (i) r += u','; r += raw ? l->fields[i] : subst(f, l->fields[i]); }
     return r;
 }
 WINAPI BOOL tt_SetupGetLineTextW(INFCONTEXT *ctx, void *h, const WCHAR *section, const WCHAR *key, WCHAR *buf, DWORD size, DWORD *req)
@@ -1077,7 +1084,7 @@ WINAPI BOOL tt_SetupGetLineTextW(INFCONTEXT *ctx, void *h, const WCHAR *section,
     InfCtxPin pin;
     const Line *l = resolve_line(ctx, h, ctx ? ustr() : s, key ? &k : nullptr, pin);
     if (!l) return FALSE;
-    if (!out_w(line_text(pin.get(), l), buf, size, req)) return FALSE;
+    if (!out_w(line_text(pin.get(), l, is_strings_section(pin.get(), pin.c.Section)), buf, size, req)) return FALSE;
     set_error(0);
     return TRUE;
 }
@@ -1094,7 +1101,7 @@ WINAPI BOOL tt_SetupGetLineTextA(INFCONTEXT *ctx, void *h, const char *section, 
     InfCtxPin pin;
     const Line *l = resolve_line(ctx, h, ctx ? ustr() : s, key ? &k : nullptr, pin);
     if (!l) return FALSE;
-    if (!out_a(line_text(pin.get(), l), buf, size, req)) return FALSE;
+    if (!out_a(line_text(pin.get(), l, is_strings_section(pin.get(), pin.c.Section)), buf, size, req)) return FALSE;
     set_error(0);
     return TRUE;
 }
@@ -1119,7 +1126,8 @@ WINAPI BOOL tt_SetupGetStringFieldW(INFCONTEXT *ctx, DWORD i, WCHAR *buf, DWORD 
     InfCtxPin pin;
     const ustr *s = ctx_field(ctx, i, pin);
     if (!s) return FALSE;
-    if (!out_w(subst(pin.get(), *s), buf, size, req)) return FALSE;
+    bool raw = is_strings_section(pin.get(), pin.c.Section);
+    if (!out_w(raw ? *s : subst(pin.get(), *s), buf, size, req)) return FALSE;
     set_error(0);
     return TRUE;
 }
@@ -1128,7 +1136,8 @@ WINAPI BOOL tt_SetupGetStringFieldA(INFCONTEXT *ctx, DWORD i, char *buf, DWORD s
     InfCtxPin pin;
     const ustr *s = ctx_field(ctx, i, pin);
     if (!s) return FALSE;
-    if (!out_a(subst(pin.get(), *s), buf, size, req)) return FALSE;
+    bool raw = is_strings_section(pin.get(), pin.c.Section);
+    if (!out_a(raw ? *s : subst(pin.get(), *s), buf, size, req)) return FALSE;
     set_error(0);
     return TRUE;
 }
@@ -1153,8 +1162,9 @@ ustr multi_sz(const InfCtxPin &pin, DWORD i)
     ustr r;
     const Inf *f = pin.get();
     const Line *l = f->line(pin.c.Section, pin.c.Line);
+    bool raw = is_strings_section(f, pin.c.Section);
     for (DWORD k = i; l && k >= 1 && k - 1 < l->fields.size(); k++) {
-        ustr s = subst(f, l->fields[k - 1]);
+        ustr s = raw ? l->fields[k - 1] : subst(f, l->fields[k - 1]);
         if (s.empty()) break;
         r += s; r += u'\0';
     }

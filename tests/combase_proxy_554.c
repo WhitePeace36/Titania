@@ -868,15 +868,24 @@ static void test_hstring_user64(HMODULE cb)
         CHECK(end_u == end_m && hout == NULL, "HSTRING_UserUnmarshal64(empty) replaced old with NULL");
     }
 
-    /* 5c. Inproc (MSHCTX_INPROC = 3) round-trip using WDT_INPROC64_CALL */
+    /* 5c. Inproc (MSHCTX_INPROC = 3) round-trip using WDT_INPROC64_CALL via USER_MARSHAL_CB (Win11 26100) */
     {
-        ULONG flags = 3; /* MSHCTX_INPROC */
-        ULONG sz = pSz64(&flags, 0, &hs);
-        CHECK(sz == 16, "HSTRING_UserSize64(inproc) == 16");
         unsigned char rawbuf[64];
         memset(rawbuf, 0xCC, sizeof(rawbuf));
         unsigned char *base = (unsigned char *)(((uintptr_t)rawbuf + 7u) & ~(uintptr_t)7u);
-        unsigned char *end_m = pMa64(&flags, base, &hs);
+        MIDL_STUB_MESSAGE sm;
+        memset(&sm, 0, sizeof(sm));
+        sm.BufferStart = base;
+        sm.BufferEnd = base + 32;
+        TestUserMarshalCB cb_in;
+        memset(&cb_in, 0, sizeof(cb_in));
+        cb_in.Flags = (0x0010u << 16) | 3u; /* MAKELONG(MSHCTX_INPROC, NDR_LOCAL_DATA_REPRESENTATION) */
+        cb_in.pStubMsg = &sm;
+        cb_in.Signature = 0x55535243u; /* 'USRC' */
+
+        ULONG sz = pSz64(&cb_in.Flags, 0, &hs);
+        CHECK(sz == 16, "HSTRING_UserSize64(inproc) == 16");
+        unsigned char *end_m = pMa64(&cb_in.Flags, base, &hs);
         CHECK((size_t)(end_m - base) == 16, "HSTRING_UserMarshal64(inproc) wrote 16 bytes");
         DWORD wire_tag = 0, wire_pad = 0xFFFFFFFFu;
         memcpy(&wire_tag, base, 4);
@@ -884,10 +893,16 @@ static void test_hstring_user64(HMODULE cb)
         CHECK(wire_tag == 0x50746457u && wire_pad == 0, "WDT_INPROC64_CALL tag + zeroed pad");
 
         HSTRING_ hout = NULL;
-        unsigned char *end_u = pUn64(&flags, base, &hout);
+        unsigned char *end_u = pUn64(&cb_in.Flags, base, &hout);
         uint32_t len = 0;
         CHECK(end_u == end_m && hout != NULL && wcscmp(pRaw(hout, &len), L"Hello64_CB1") == 0 && len == 11,
               "HSTRING_UserUnmarshal64(inproc) round-trip");
+
+        /* Bare ULONG flags = MSHCTX_INPROC without USER_MARSHAL_CB raises E_OUTOFMEMORY (0x8007000E) on Win11 26100 */
+        ULONG bare_in = 3;
+        CHECK(pSz64(&bare_in, 0, &hs) == 16, "HSTRING_UserSize64(bare inproc) == 16");
+        EXPECT_RAISE(0x8007000Eu, pMa64(&bare_in, base, &hs),
+                     "HSTRING_UserMarshal64(bare inproc) raises E_OUTOFMEMORY (Win11 26100)");
 
         /* Unmarshalling goes by the context in the flags, the tag is not validated (Windows writes the INPROC tag
          * in every context; Wine's combase string.c test_marshal): under remote flags the same bytes read as a
@@ -896,7 +911,7 @@ static void test_hstring_user64(HMODULE cb)
         HSTRING_ bad_out = NULL;
         CHECK(pUn64(&remote_flags, base, &bad_out) == base + 8 && bad_out == NULL, "HSTRING_UserUnmarshal64 goes by the context, not the tag");
 
-        pFr64(&flags, &hout);
+        pFr64(&cb_in.Flags, &hout);
         CHECK(hout == NULL, "HSTRING_UserFree64(inproc) cleared handle");
     }
 
@@ -1005,11 +1020,11 @@ static void test_shared_ole32_combase(HMODULE mod, const char *label)
         CHECK(pQAS((DWORD *)g_unmapped, &svcs) == E_INVALIDARG, "CoQueryAuthenticationServices(unmapped count)");
     }
 
-    /* EnableHookObject + GetHookInterface */
+    /* EnableHookObject + GetHookInterface (Win11 26100: E_UNEXPECTED / E_NOINTERFACE) */
     {
         BOOL prev = TRUE;
         IHookOleObject_Test *hook = (IHookOleObject_Test *)(uintptr_t)0x1234;
-        CHECK(pEHO(FALSE, NULL) == S_OK, "EnableHookObject(FALSE, NULL)");
+        CHECK(pEHO(FALSE, NULL) == E_UNEXPECTED, "EnableHookObject(FALSE, NULL) -> E_UNEXPECTED (Win11 26100)");
         ESP_BEGIN();
         HRESULT hr = pGHI((void **)&hook);
         ESP_CHECK("GetHookInterface ESP drift");
@@ -1018,22 +1033,13 @@ static void test_shared_ole32_combase(HMODULE mod, const char *label)
         ESP_BEGIN();
         hr = pEHO(TRUE, &prev);
         ESP_CHECK("EnableHookObject ESP drift");
-        CHECK(hr == S_OK && prev == FALSE, "EnableHookObject(TRUE) prev == FALSE");
+        CHECK(hr == E_UNEXPECTED, "EnableHookObject(TRUE, &prev) -> E_UNEXPECTED (Win11 26100)");
 
         hr = pGHI((void **)&hook);
-        CHECK(hr == S_OK && hook != NULL, "GetHookInterface enabled -> S_OK + object");
-        if (hook) {
-            BOOL en = FALSE;
-            CHECK(hook->lpVtbl->IsHookEnabled(hook, &en) == S_OK && en == TRUE, "IHookOleObject::IsHookEnabled");
-            IUnknown *unk = NULL;
-            CHECK(hook->lpVtbl->QueryInterface(hook, &IID_IHookOleObject_Local, (void **)&unk) == S_OK && unk != NULL,
-                  "IHookOleObject::QueryInterface");
-            if (unk) IUnknown_Release(unk);
-            hook->lpVtbl->Release(hook);
-        }
+        CHECK(hr == E_NOINTERFACE && hook == NULL, "GetHookInterface stays E_NOINTERFACE");
 
         hr = pEHO(FALSE, &prev);
-        CHECK(hr == S_OK && prev == TRUE, "EnableHookObject(FALSE) prev == TRUE");
+        CHECK(hr == E_UNEXPECTED, "EnableHookObject(FALSE, &prev) -> E_UNEXPECTED (Win11 26100)");
         CHECK(pEHO(TRUE, (BOOL *)g_unmapped) == E_POINTER, "EnableHookObject(unmapped pfEnable) -> E_POINTER");
         CHECK(pGHI(NULL) == E_POINTER, "GetHookInterface(NULL) -> E_POINTER");
         CHECK(pGHI((void **)g_unmapped) == E_POINTER, "GetHookInterface(unmapped) -> E_POINTER");

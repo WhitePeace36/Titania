@@ -1174,6 +1174,17 @@ static WINAPI HRESULT tt_VarNumFromParseNum(NUMPARSE *pnumprs, BYTE *rgbDig, ULO
         }
     }
 
+    /* Win11 26100: fractional decimal strings without exponent prefer exact VT_DECIMAL over binary float R4/R8 */
+    if (has_frac && !(pnumprs->dwOutFlags & NUMPRS_EXPONENT) && (dwVtBits & VTBIT_DECIMAL)) {
+        DECIMAL_ dec;
+        if (to_dec(&dec) == S_OK) {
+            tt_VariantInit(pvar);
+            pvar->decVal = dec;
+            pvar->vt = VT_DECIMAL;
+            return S_OK;
+        }
+    }
+
     if (dwVtBits & VTBIT_R4) {
         double dv = to_dbl();
         float fv = 0;

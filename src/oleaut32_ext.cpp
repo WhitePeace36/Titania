@@ -4234,6 +4234,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     int inherit_depth = 0;
     uint32_t base_vft_slots = 0;
     bool layout_dirty = true;
+    uint64_t layout_gen = 0;
     std::basic_string<WCHAR> name, doc;
     std::map<MEMBERID, std::basic_string<WCHAR>> mops;
     DWORD helpctx = 0, helpstrctx = 0;
@@ -4399,6 +4400,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
                 if (index == funcs.size()) funcs.push_back(std::move(f));
                 else funcs.insert(funcs.begin() + index, std::move(f));
                 layout_dirty = true;
+                layout_gen++;
             }
         }
         fs_u.end();
@@ -4459,6 +4461,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         impl_custdata.emplace_back();
         if (mark_disp) flags |= 0x1000 /* TYPEFLAG_FDISPATCHABLE */;
         layout_dirty = true;
+        layout_gen++;
         return S_OK;
     }
     HRESULT WINAPI SetImplTypeFlags(UINT index, INT f) override
@@ -4469,7 +4472,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         impls[index].second = f;
         return S_OK;
     }
-    HRESULT WINAPI SetAlignment(WORD a) override { tt::ScopedLock l(lock); align = a; return S_OK; }
+    HRESULT WINAPI SetAlignment(WORD a) override { tt::ScopedLock l(lock); align = a; layout_dirty = true; layout_gen++; return S_OK; }
     HRESULT WINAPI SetSchema(WCHAR *) override { return S_OK; }
     HRESULT WINAPI AddVarDesc(UINT index, VARDESC *vd) override
     {
@@ -4518,6 +4521,8 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
             if (v.memid == -1) v.memid = 0x40000000 + next_auto_var_memid++;
             if (index >= vars.size()) vars.push_back(std::move(v));
             else vars.insert(vars.begin() + index, std::move(v));
+            layout_dirty = true;
+            layout_gen++;
         }
         return S_OK;
     }
@@ -4676,6 +4681,8 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
             if (index >= vars.size()) return (HRESULT)0x8002802B;
             dead = std::move(vars[index]);
             vars.erase(vars.begin() + index);
+            layout_dirty = true;
+            layout_gen++;
         }
         return S_OK;
     }
@@ -4689,6 +4696,8 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
                 if (it->memid == memid) {
                     dead = std::move(*it);
                     vars.erase(it);
+                    layout_dirty = true;
+                    layout_gen++;
                     found = true;
                     break;
                 }
@@ -5072,6 +5081,7 @@ HRESULT WINAPI CreateTypeInfoView::GetVarDesc(UINT index, VARDESC **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
+    parent->ensure_layout();
     MEMBERID memid = 0;
     int varkind = 0;
     WORD flags = 0;
@@ -6347,11 +6357,20 @@ void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
     int my_kind = 0;
     bool have_impl = false;
     HREFTYPE impl0 = 0;
+    uint64_t snap_gen = 0;
+    WORD ti_align = 4;
+    std::vector<std::pair<int, CtlTypeDesc>> var_snap;
     {
         tt::ScopedLock l(lock);
         if (!layout_dirty) return;
+        snap_gen = layout_gen;
         my_kind = tkind;
         if (!impls.empty()) { have_impl = true; impl0 = impls[0].first; }
+        if (my_kind == 1 /* TKIND_RECORD */ || my_kind == 7 /* TKIND_UNION */) {
+            ti_align = align;
+            var_snap.reserve(vars.size());
+            for (const auto &v : vars) var_snap.emplace_back(v.varkind, v.td);
+        }
     }
     tt_undo_left();
     int saved_ldepth = 0;
@@ -6437,7 +6456,28 @@ void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
             tt::com_release_safe(base_ti);
         }
     }
+    /* Lay out TKIND_RECORD / TKIND_UNION VAR_PERINSTANCE offsets off-lock (ICreateTypeInfo::LayOut ignores caller oInst) */
+    std::vector<ULONG> new_oInst;
+    bool laid_out_vars = false;
+    if (my_kind == 1 /* TKIND_RECORD */ || my_kind == 7 /* TKIND_UNION */) {
+        new_oInst.assign(var_snap.size(), 0);
+        if (my_kind == 1 /* TKIND_RECORD */) {
+            ULONG off = 0;
+            for (size_t i = 0; i < var_snap.size(); i++) {
+                if (var_snap[i].first != 0 /* VAR_PERINSTANCE */) continue;
+                ULONG fsz = 0; WORD fal = 1;
+                ctl_td_layout(&ti_view, sk, var_snap[i].second, &fsz, &fal);
+                if (fal < 1) fal = 1;
+                if (ti_align > 0 && fal > ti_align) fal = ti_align;
+                off = (off + fal - 1u) & ~(ULONG)(fal - 1u);
+                new_oInst[i] = off;
+                off += fsz;
+            }
+        }
+        laid_out_vars = true;
+    }
     tt::ScopedLock l(lock);
+    if (layout_gen != snap_gen) return; /* concurrent/re-entrant mutation: stay dirty */
     inherit_depth = depth;
     base_vft_slots = b_slots;
     int32_t base_id = 0x60000000 + (depth << 16);
@@ -6465,6 +6505,11 @@ void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
         }
     }
     cb_size_vft = (tkind == 3 /* TKIND_INTERFACE */) ? (WORD)max_vft : 0;
+    if (laid_out_vars) {
+        for (size_t i = 0; i < vars.size(); i++) {
+            if (vars[i].varkind == 0 /* VAR_PERINSTANCE */) vars[i].oInst = new_oInst[i];
+        }
+    }
     layout_dirty = false;
 }
 

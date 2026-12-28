@@ -18934,3 +18934,15 @@ src/schannel.cpp                     ^test_fuzz_f21_1440\b
 src/credui.cpp                       ^test_fuzz_f21_1440\b
 src/eat_grouped_sat.cpp              ^test_fuzz_f21_1440\b
 tests/test_fuzz_f21_1440.c           ^test_fuzz_f21_1440\b
+# test_fuzz_r6_r9_1440: Pass-2 Win11 26100 Waves R6+R9 (COM/OLE/WinRT + AppHelp/AdvPack/ImageHlp)
+src/oleaut32_ext.cpp                  ^test_fuzz_r6_r9_1440\b
+src/oleaut32_record.cpp               ^test_fuzz_r6_r9_1440\b
+src/oleaut32_var.cpp                  ^test_fuzz_r6_r9_1440\b
+src/combase_ext.cpp                   ^test_fuzz_r6_r9_1440\b
+src/combase_winrt_co_ext.cpp          ^test_fuzz_r6_r9_1440\b
+src/combase_proxy_ext.cpp             ^test_fuzz_r6_r9_1440\b
+src/apphelp.cpp                       ^test_fuzz_r6_r9_1440\b
+src/setupapi_inf.cpp                  ^test_fuzz_r6_r9_1440\b
+src/advpack.cpp                       ^test_fuzz_r6_r9_1440\b
+src/imagehlp.cpp                      ^test_fuzz_r6_r9_1440\b
+tests/test_fuzz_r6_r9_1440.c          ^test_fuzz_r6_r9_1440\b

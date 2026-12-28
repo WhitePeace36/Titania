@@ -85,39 +85,6 @@ asm(".text\n"
 #undef TT_CB_OSC_ASM
 #undef TT_CB_FWD_ASM
 
-/* Named namespace for COM interfaces/classes (never anonymous namespace — avoids GCC IPA devirt) */
-namespace combase_proxy_ext {
-
-TT_GUID(IID_IHookOleObject_, 0x00000143, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
-
-struct IHookOleObject_ : tt::IUnknown {
-    virtual HRESULT WINAPI EnableHook(BOOL enable) = 0;
-    virtual HRESULT WINAPI IsHookEnabled(BOOL *enabled) = 0;
-};
-
-static volatile LONG g_hook_ole_enabled = 0;
-
-struct HookOleObject final : tt::Com<HookOleObject, IHookOleObject_> {
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    {
-        return qi(iid, out, { &IID_IHookOleObject_ });
-    }
-    HRESULT WINAPI EnableHook(BOOL enable) override
-    {
-        __atomic_store_n(&g_hook_ole_enabled, enable ? 1 : 0, __ATOMIC_RELEASE);
-        return S_OK;
-    }
-    HRESULT WINAPI IsHookEnabled(BOOL *enabled) override
-    {
-        NTSTATUS st = 0;
-        if (!enabled || !tt_probe_write_range(enabled, sizeof(BOOL), &st)) return E_POINTER;
-        *enabled = __atomic_load_n(&g_hook_ole_enabled, __ATOMIC_ACQUIRE) ? TRUE : FALSE;
-        return S_OK;
-    }
-};
-
-} // namespace combase_proxy_ext
-
 namespace {
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -616,11 +583,11 @@ static WINAPI HRESULT tt_CoUnloadingWOW(BOOL fLoad)
 
 static WINAPI HRESULT tt_EnableHookObject(BOOL bEnable, BOOL *pfEnable)
 {
+    (void)bEnable;
     NTSTATUS st = 0;
     if (pfEnable && !tt_probe_write_range(pfEnable, sizeof(BOOL), &st)) return E_POINTER;
-    LONG prev = __atomic_exchange_n(&combase_proxy_ext::g_hook_ole_enabled, bEnable ? 1 : 0, __ATOMIC_ACQ_REL);
-    if (pfEnable) *pfEnable = prev ? TRUE : FALSE;
-    return S_OK;
+    /* Win11 26100: legacy HookOle is not enabled in standard COM processes -> E_UNEXPECTED */
+    return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
 }
 
 static WINAPI HRESULT tt_GetHookInterface(void **ppHook)
@@ -628,12 +595,7 @@ static WINAPI HRESULT tt_GetHookInterface(void **ppHook)
     NTSTATUS st = 0;
     if (!ppHook || !tt_probe_write_range(ppHook, sizeof(void *), &st)) return E_POINTER;
     *ppHook = nullptr;
-    if (!__atomic_load_n(&combase_proxy_ext::g_hook_ole_enabled, __ATOMIC_ACQUIRE))
-        return E_NOINTERFACE;
-    combase_proxy_ext::HookOleObject *obj = new (std::nothrow) combase_proxy_ext::HookOleObject();
-    if (!obj) return E_OUTOFMEMORY;
-    *ppHook = static_cast<combase_proxy_ext::IHookOleObject_ *>(obj);
-    return S_OK;
+    return E_NOINTERFACE;
 }
 
 static WINAPI HRESULT tt_UpdateDCOMSettings(void)

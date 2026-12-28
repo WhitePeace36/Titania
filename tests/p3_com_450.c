@@ -1147,12 +1147,23 @@ static void test_combase_580(HMODULE cb)
     end = pMa(&local, w, &none); memcpy(&v, w + 4, 4);
     out = (HSTRING_)(uintptr_t)0; CHECK(end == w + 8 && v == 0 && pUn(&local, w, &out) == w + 8 && out == NULL, "580: the empty string is a zero byte count");
     memset(w, 0, 96);
-    end = pMa(&in, w, &s); memcpy(&inproc, w, sizeof inproc);
-    CHECK(end == w + sizeof inproc && inproc.context == tag && inproc.str == s, "580: HSTRING_UserMarshal(inproc) is the string itself");
-    out = NULL; CHECK(pUn(&in, w, &out) == w + sizeof inproc && out == s, "580: HSTRING_UserUnmarshal(inproc)");
-    pFr(&in, &out);
-    end = pMa(&in, w, &none); memcpy(&inproc, w, sizeof inproc);
-    CHECK(end == w + sizeof inproc && inproc.str == NULL, "580: HSTRING_UserMarshal(inproc, NULL)");
+    {
+        MIDL_STUB_MESSAGE in_sm;
+        memset(&in_sm, 0, sizeof in_sm);
+        in_sm.BufferStart = w;
+        in_sm.BufferEnd = w + 96;
+        USER_MARSHAL_CB in_cb;
+        memset(&in_cb, 0, sizeof in_cb);
+        in_cb.Flags = (0x0010u << 16) | in;
+        in_cb.pStubMsg = &in_sm;
+        in_cb.Signature = 0x55535243u;
+        end = pMa(&in_cb.Flags, w, &s); memcpy(&inproc, w, sizeof inproc);
+        CHECK(end == w + sizeof inproc && inproc.context == tag && inproc.str == s, "580: HSTRING_UserMarshal(inproc) is the string itself");
+        out = NULL; CHECK(pUn(&in_cb.Flags, w, &out) == w + sizeof inproc && out == s, "580: HSTRING_UserUnmarshal(inproc)");
+        pFr(&in_cb.Flags, &out);
+        end = pMa(&in_cb.Flags, w, &none); memcpy(&inproc, w, sizeof inproc);
+        CHECK(end == w + sizeof inproc && inproc.str == NULL, "580: HSTRING_UserMarshal(inproc, NULL)");
+    }
     free(w);
     pDel(s); pDel(set);
 

@@ -1245,13 +1245,13 @@ static void test_apphelp(void *bad)
             DeleteFileW(sdb_path);
             DeleteFileW(bad_sdb);
 
-            /* Nonexistent SDB fails with ERROR_FILE_NOT_FOUND */
-            SetLastError(0);
-            CHECK(pOpenDb(sdb_path, 0 /* DOS_PATH */) == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
+            /* Win11 26100: nonexistent SDB preserves GLE and unknown PATH_TYPE falls back to DOS_PATH */
+            SetLastError(0x55AA1234u);
+            CHECK(pOpenDb(sdb_path, 0 /* DOS_PATH */) == NULL && GetLastError() == 0x55AA1234u);
             SetLastError(0);
             CHECK(pOpenDb(NULL, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
-            SetLastError(0);
-            CHECK(pOpenDb(sdb_path, 2 /* invalid PATH_TYPE */) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0x55AA1234u);
+            CHECK(pOpenDb(sdb_path, 2 /* unknown PATH_TYPE -> DOS_PATH */) == NULL && GetLastError() == 0x55AA1234u);
             SetLastError(0);
             CHECK(pOpenDb((LPCWSTR)bad, 0) == NULL && GetLastError() == ERROR_NOACCESS);
 
