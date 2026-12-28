@@ -21,6 +21,7 @@
 #include "util/guest_probe.h"
 #include "util/kernel_callback.h"
 #include "util/nosuspend.h"
+#include "util/plain_lock.h"
 #include "util/unwind_undo.h"
 bool tt_window_popups_free(HWND owner);   /* user32.cpp: popups are xdg_popups, not drawn into the owner */
 extern HWND tt_user_menu_capture(HWND h, bool enter);   /* user32_events.cpp */
@@ -79,7 +80,9 @@ struct menu {
     int lock_refs = 0;                 /* all live refs: MenuRef + persistent pins (under menu_lock) */
     int pin_refs = 0;                  /* persistent pins held by parent items or windows (under menu_lock) */
     bool destroyed = false;            /* DestroyMenu called (removed from menu_slots; freed when lock_refs == 0) */
+    menu *next_retired = nullptr;      /* intrusive retired list for at_end unwinds (under menu_lock, zero alloc) */
 };
+struct tracker;
 std::vector<std::pair<HWND, menu *>> win_menus; /* under menu_lock: menus locked by SetMenu */
 constexpr uint32_t MENU_HANDLE_TAG = 0x00A00000u;
 constexpr size_t MAX_MENU_HANDLES = 65536;
@@ -88,8 +91,12 @@ pthread_mutex_t menu_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 __attribute__((constructor)) static void menu_lock_region(void) { tt_mutex_region(&menu_lock); }
 int menu_trackers;                   /* open menu loops and other menu_holds; destroyed menus wait in menu_graveyard until none is left */
 std::vector<menu *> menu_graveyard;
+menu *menu_retired_head = nullptr;       /* menus deferred from at_end unwinds (under menu_lock) */
+tracker *tracker_retired_head = nullptr; /* trackers deferred from TerminateThread unwinds (under menu_lock) */
+bool menu_has_retired = false;           /* atomic fast-path flag for menu_reap_retired() */
 std::vector<menu_slot> menu_slots;   /* 32-bit handle table: HMENU fits in positive 32-bit LONG */
 std::vector<uint32_t> menu_free_slots;
+void menu_reap_retired();
 }
 #define MF_BYPOSITION_ 0x400
 #define MF_POPUP_ 0x10
@@ -197,6 +204,7 @@ static bool menu_alive(menu *m)
 }
 static MenuRef new_menu(bool popup)
 {
+    menu_reap_retired();
     tt::ScopedLock l(menu_lock);
     size_t idx;
     bool reused = !menu_free_slots.empty();
@@ -341,12 +349,13 @@ static item *find_item(menu *m, UINT pos, bool bypos, menu **owner = nullptr, in
 }
 static WINAPI HMENU tt_CreateMenu(void) { MenuRef m = new_menu(false); return menu_handle(m.get()); }
 static WINAPI HMENU tt_CreatePopupMenu(void) { MenuRef m = new_menu(true); return menu_handle(m.get()); }
-static WINAPI BOOL tt_IsMenu(HMENU h) { if (!get_menu(h)) { tt_set_last_error(1401); return FALSE; } return TRUE; }
+static WINAPI BOOL tt_IsMenu(HMENU h) { menu_reap_retired(); if (!get_menu(h)) { tt_set_last_error(1401); return FALSE; } return TRUE; }
 static WINAPI BOOL tt_DestroyMenu(HMENU h)
 {
     menu *m = claim_menu(h);
     if (!m) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return FALSE; }
     menu_destroy_claimed(m);
+    menu_reap_retired();
     return TRUE;
 }
 /* Where a new item really goes: before the system buttons at the end of a bar (bitmaps HBMMENU_SYSTEM 1 to
@@ -1204,7 +1213,14 @@ void measure_dc_unwind(void *p)
 }
 void menu_ref_unwind(void *p)
 {
-    if (p) menu_release_lock((menu *)p);
+    menu *m = (menu *)p;
+    if (!m) return;
+    tt::PlainLock l(menu_lock);
+    if (m->lock_refs > 0 && --m->lock_refs == 0 && m->destroyed) {
+        m->next_retired = menu_retired_head;
+        menu_retired_head = m;
+        __atomic_store_n(&menu_has_retired, true, __ATOMIC_RELEASE);
+    }
 }
 void menu_aborted_unwind(void *p);
 HANDLE bold_font()
@@ -1547,12 +1563,10 @@ struct level { MenuRef m; HWND wnd = nullptr; int sel = -1; };
 static void menu_hold_release(void *p)
 {
     if (!p) return;
-    std::vector<menu *> dead;
-    {
-        tt::ScopedLock l(menu_lock);
-        if (menu_trackers > 0 && !--menu_trackers) dead.swap(menu_graveyard);
-    }
-    for (menu *m : dead) delete m;
+    tt::PlainLock l(menu_lock);
+    if (menu_trackers > 0) menu_trackers--;
+    if (!menu_graveyard.empty() || menu_retired_head || tracker_retired_head)
+        __atomic_store_n(&menu_has_retired, true, __ATOMIC_RELEASE);
 }
 struct menu_hold {   /* menus destroyed while one exists stay allocated until it goes */
     tt::UnwindUndo undo;
@@ -1571,6 +1585,7 @@ struct menu_hold {   /* menus destroyed while one exists stay allocated until it
             undo.end();
         }
         for (menu *m : dead) delete m;
+        menu_reap_retired();
     }
     menu_hold(const menu_hold &) = delete;
 };
@@ -1593,7 +1608,43 @@ struct tracker {
     DWORD my_tid = 0, prev_tid = 0, prev_flags = 0;
     bool prev_aborted = false;
     bool mode_restored = true;
+    tracker *next_retired = nullptr; /* intrusive retired list for TerminateThread unwinds (under menu_lock) */
 };
+void menu_reap_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&menu_has_retired, __ATOMIC_ACQUIRE), 1)) return;
+    for (;;) {
+        tracker *tr = nullptr;
+        menu *mr = nullptr;
+        std::vector<menu *> dead;
+        {
+            tt::ScopedLock l(menu_lock);
+            tr = tracker_retired_head;
+            tracker_retired_head = nullptr;
+            mr = menu_retired_head;
+            menu_retired_head = nullptr;
+            if (!menu_trackers && !menu_graveyard.empty()) dead.swap(menu_graveyard);
+            if (!tr && !mr && dead.empty()) {
+                if (menu_graveyard.empty())
+                    __atomic_store_n(&menu_has_retired, false, __ATOMIC_RELEASE);
+                return;
+            }
+        }
+        while (tr) {
+            tracker *next = tr->next_retired;
+            tr->next_retired = nullptr;
+            delete tr;
+            tr = next;
+        }
+        while (mr) {
+            menu *next = mr->next_retired;
+            mr->next_retired = nullptr;
+            free_menu_claimed(mr);
+            mr = next;
+        }
+        for (menu *m : dead) delete m;
+    }
+}
 struct tracker_ref {               /* pins a MenuRef on heap tracker under tt::NoSuspend (zero stack MenuRef across callbacks) */
     tracker *t;
     size_t idx;
@@ -1649,9 +1700,13 @@ void cleanup_aborted(tracker *t)
         if (tt_window_get(pw)) guarded_destroy_window(pw);
     }
     {
-        tt::NoSuspend ns;
-        t->uninit_stack.clear();
-        t->held.clear();
+        std::vector<std::pair<MenuRef, HWND>> drop_uninit;
+        std::vector<MenuRef> drop_held;
+        {
+            tt::NoSuspend ns;
+            drop_uninit.swap(t->uninit_stack);
+            drop_held.swap(t->held);
+        }
     }
     if (t->owner && t->captured) {
         t->captured = false;
@@ -1682,6 +1737,13 @@ static void menu_tracker_unwind(void *p)
     menu_mode_restore_globals(t);
     menu_aborted = t->prev_aborted;
     cleanup_aborted(t);
+    {
+        MenuRef drop_bar, drop_root, drop_cmd;
+        tt::NoSuspend ns;
+        drop_bar = std::move(t->bar);
+        drop_root = std::move(t->root);
+        drop_cmd = std::move(t->cmd_menu);
+    }
     menu_aborted = t->prev_aborted;
 }
 static void menu_tracker_end_undo(void *p)
@@ -1689,9 +1751,12 @@ static void menu_tracker_end_undo(void *p)
     tracker *t = (tracker *)p;
     if (!t) return;
     menu_mode_restore_globals(t);
+    tt::PlainLock lk(menu_lock);
     for (level &l : t->pops)
-        if (l.m) { tt::ScopedLock lk(menu_lock); l.m->wnd = nullptr; }
-    delete t;
+        if (l.m) l.m->wnd = nullptr;
+    t->next_retired = tracker_retired_head;
+    tracker_retired_head = t;
+    __atomic_store_n(&menu_has_retired, true, __ATOMIC_RELEASE);
 }
 struct menu_mode_guard {
     tracker *t;

@@ -12,6 +12,7 @@
 #include "util/dib.h"
 #include "util/endian.h"
 #include "util/guest_array.h"
+#include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/sent_text.h"
 #include "util/try_alloc.h"
@@ -2932,24 +2933,32 @@ static WINAPI INT tt_NtUserGetClassName(HWND hwnd, BOOL real, UNICODE_STRING *na
 
 static WINAPI HANDLE tt_NtUserGetClipboardData(UINT format, W32_GET_CLIPBOARD_PARAMS *params)
 {
-    if (params && !w32_probe_w(params, sizeof(*params))) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+    W32_GET_CLIPBOARD_PARAMS snap{};
+    if (params) {
+        if (!w32_probe_w(params, sizeof(*params)) || !tt_peek_copy(&snap, params, sizeof(snap))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return nullptr;
+        }
+    }
     W32_FN(HANDLE, "user32", GetClipboardData, UINT);
     HANDLE h = fn ? fn(format) : nullptr;
     if (params) {
         W32_FN2(DWORD, "user32", GetClipboardSequenceNumber, void);
-        params->seqno = p_GetClipboardSequenceNumber ? p_GetClipboardSequenceNumber() : 0;
-        params->data_size = 0;
+        snap.seqno = p_GetClipboardSequenceNumber ? p_GetClipboardSequenceNumber() : 0;
+        snap.data_size = 0;
         if (h) {
             SIZE_T sz = tt_GlobalSize(h);
-            params->data_size = sz;
-            if (sz && params->data && params->size >= sz && w32_probe_w(params->data, sz)) {
+            snap.data_size = sz;
+            if (sz && snap.data && snap.size >= sz && w32_probe_w(snap.data, sz)) {
                 void *src = tt_GlobalLock(h);
                 if (src) {
-                    memcpy(params->data, src, sz);
+                    (void)tt_poke_copy(snap.data, src, sz);
                     tt_GlobalUnlock(h);
                 }
             }
         }
+        (void)tt_poke_copy(&params->data_size, &snap.data_size, sizeof(snap.data_size));
+        (void)tt_poke_copy(&params->seqno, &snap.seqno, sizeof(snap.seqno));
     }
     return h;
 }
@@ -3801,8 +3810,7 @@ static WINAPI NTSTATUS tt_NtUserSetClipboardData(UINT format, HANDLE handle, W32
 {
     W32_SET_CLIPBOARD_PARAMS snap{};
     if (params) {
-        if (!w32_probe_w(params, sizeof(*params))) return W32_ST_ACCESS_VIOLATION;
-        memcpy(&snap, params, sizeof(snap));
+        if (!w32_probe_w(params, sizeof(*params)) || !tt_peek_copy(&snap, params, sizeof(snap))) return W32_ST_ACCESS_VIOLATION;
     }
     HANDLE h = handle;
     bool allocated = false;
@@ -3815,8 +3823,12 @@ static WINAPI NTSTATUS tt_NtUserSetClipboardData(UINT format, HANDLE handle, W32
             tt_GlobalFree(h);
             return W32_ST_NO_MEMORY;
         }
-        memcpy(dst, snap.data, snap.size);
+        bool ok = tt_peek_copy(dst, snap.data, snap.size);
         tt_GlobalUnlock(h);
+        if (!ok) {
+            tt_GlobalFree(h);
+            return W32_ST_ACCESS_VIOLATION;
+        }
         allocated = true;
     }
     W32_FN2(HANDLE, "user32", SetClipboardData, UINT, HANDLE);
@@ -3833,7 +3845,8 @@ static WINAPI NTSTATUS tt_NtUserSetClipboardData(UINT format, HANDLE handle, W32
     }
     if (params) {
         W32_FN2(DWORD, "user32", GetClipboardSequenceNumber, void);
-        params->seqno = p_GetClipboardSequenceNumber ? p_GetClipboardSequenceNumber() : 0;
+        UINT seqno = p_GetClipboardSequenceNumber ? p_GetClipboardSequenceNumber() : 0;
+        (void)tt_poke_copy(&params->seqno, &seqno, sizeof(seqno));
     }
     return W32_ST_SUCCESS;
 }
@@ -3841,7 +3854,8 @@ static WINAPI NTSTATUS tt_NtUserSetClipboardData(UINT format, HANDLE handle, W32
 static WINAPI BOOL tt_NtUserSetCursorIconData(HANDLE cursor, UNICODE_STRING *module, UNICODE_STRING *res_name,
     W32_CURSORICON_DESC *desc)
 {
-    if (!cursor || !desc || !w32_probe_r(desc, sizeof(*desc))) {
+    W32_CURSORICON_DESC d{};
+    if (!cursor || !desc || !w32_probe_r(desc, sizeof(*desc)) || !tt_peek_copy(&d, desc, sizeof(d))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -3850,18 +3864,18 @@ static WINAPI BOOL tt_NtUserSetCursorIconData(HANDLE cursor, UNICODE_STRING *mod
     if (module && !w32_probe_us(module, false, mbuf, &mw)) return FALSE;
     if (res_name && !w32_probe_us(res_name, true, rbuf, &rw)) return FALSE;
     W32_CURSORICON_FRAME f0{};
-    if (desc->frames) {
-        if (!w32_read_val(desc->frames, &f0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (d.frames) {
+        if (!w32_read_val(d.frames, &f0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
     w32_icon_cache_entry e{};
     e.hicon = cursor;
     e.module = std::move(mbuf);
     e.res_name = std::move(rbuf);
-    e.rsrc = desc->rsrc;
+    e.rsrc = d.rsrc;
     e.width = f0.width;
     e.height = f0.height;
-    e.num_steps = desc->num_steps;
-    e.delay = desc->delay;
+    e.num_steps = d.num_steps;
+    e.delay = d.delay;
     e.color = f0.color;
     e.alpha = f0.alpha;
     e.mask = f0.mask;
@@ -4005,9 +4019,9 @@ static WINAPI UINT tt_NtUserThunkedMenuItemInfo(HMENU menu, UINT pos, UINT flags
         UINT cb = 0;
         if (!info || !w32_read_val(&info->cbSize, &cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         if (cb != mii_nt4 && cb != mii_full) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        if (!w32_probe_r(info, cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         W32_MENUITEMINFOW copy{};
-        memcpy(&copy, info, cb);
+        if (!w32_probe_r(info, cb) || !tt_peek_copy(&copy, info, cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        copy.cbSize = cb;
         if (sw) { copy.dwTypeData = (WCHAR *)sw; copy.cch = (UINT)sbuf.size(); }
         W32_FN(BOOL, "user32", SetMenuItemInfoW, HMENU, UINT, BOOL, const W32_MENUITEMINFOW *);
         return (fn && fn(menu, pos, flags ? TRUE : FALSE, &copy)) ? 1 : 0;
@@ -4016,17 +4030,18 @@ static WINAPI UINT tt_NtUserThunkedMenuItemInfo(HMENU menu, UINT pos, UINT flags
         UINT cb = 0;
         if (!info || !w32_read_val(&info->cbSize, &cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         if (cb != mii_nt4 && cb != mii_full) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        if (!w32_probe_r(info, cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         W32_MENUITEMINFOW copy{};
-        memcpy(&copy, info, cb);
+        if (!w32_probe_r(info, cb) || !tt_peek_copy(&copy, info, cb)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        copy.cbSize = cb;
         if (sw) { copy.dwTypeData = (WCHAR *)sw; copy.cch = (UINT)sbuf.size(); }
         W32_FN(BOOL, "user32", InsertMenuItemW, HMENU, UINT, BOOL, const W32_MENUITEMINFOW *);
         return (fn && fn(menu, pos, flags ? TRUE : FALSE, &copy)) ? 1 : 0;
     }
     case 2: { /* NtUserCheckMenuRadioItem */
-        if (!info || !w32_probe_r(info, mii_nt4)) return 0;
+        W32_MENUITEMINFOW copy{};
+        if (!info || !w32_probe_r(info, mii_nt4) || !tt_peek_copy(&copy, info, mii_nt4)) return 0;
         W32_FN(BOOL, "user32", CheckMenuRadioItem, HMENU, UINT, UINT, UINT, UINT);
-        return (fn && fn(menu, pos, info->cch, info->fMask, flags)) ? 1 : 0;
+        return (fn && fn(menu, pos, copy.cch, copy.fMask, flags)) ? 1 : 0;
     }
     case 3: { /* NtUserGetMenuDefaultItem */
         W32_FN(UINT, "user32", GetMenuDefaultItem, HMENU, UINT, UINT);

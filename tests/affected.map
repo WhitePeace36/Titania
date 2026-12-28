@@ -19535,3 +19535,11 @@ src/cxa_guard.cpp                     ^test_h24_futex_a_1440\b
 src/ws2_32.cpp                        ^test_h24_futex_a_1440\b
 src/registry.cpp                      ^test_h24_futex_a_1440\b
 tests/test_h24_futex_a_1440.c         ^test_h24_futex_a_1440\b
+# test_h24_ui_p1_1440: Hunt 24 UI/Win32u/IMM/Menu P1/P2 + UnwindUndo at_end=true fixes
+src/win32u_ext.cpp                    ^test_h24_ui_p1_1440\b
+src/imm.cpp                           ^test_h24_ui_p1_1440\b
+src/menu.cpp                          ^test_h24_ui_p1_1440\b
+src/user32_misc.cpp                   ^test_h24_ui_p1_1440\b
+src/sync.cpp                          ^test_h24_ui_p1_1440\b
+src/security_objects.cpp              ^test_h24_ui_p1_1440\b
+tests/test_h24_ui_p1_1440.c           ^test_h24_ui_p1_1440\b

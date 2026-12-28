@@ -519,7 +519,11 @@ tt_object *tt_handle_get(HANDLE h, int type)
     }
 }
 
-/* User object handles (0x4E00..0x4E3F, user32_misc.cpp): window stations & desktops */
+/* User object handles (0x4E00..0x4E3F and 0x4E000000..0x4FFFFFFF, user32_misc.cpp): window stations & desktops */
+static inline bool is_user_object_handle_val(uintptr_t v)
+{
+    return (v - 0x4E00u < 64u) || (v >= 0x4E000000u && v < 0x50000000u);
+}
 extern NTSTATUS tt_user_object_close_handle(HANDLE h);
 extern bool tt_user_object_dup_handle(pid_t spid, HANDLE src, pid_t tpid, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts, pid_t *dead_pid_out);
 extern bool tt_user_object_get_flags(HANDLE h, DWORD *flags_out);
@@ -543,7 +547,10 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS block_close(uintptr_t v, 
 {
     const uintptr_t i = v / 4;
     const HandleSlot e = slot_at(i);
-    if (!e.obj) return (NTSTATUS)0xC0000008;
+    if (!e.obj) {
+        if (!expect && v >= 0x4E000000u && v < 0x50000000u) return ms_user_object_close_handle((HANDLE)v);
+        return (NTSTATUS)0xC0000008;
+    }
     const uint32_t idx = (uint32_t)i, s = idx & HSTRIPE_MASK;
     hstripe_lock(s);
     tt_object *o = *e.obj;
@@ -1417,7 +1424,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         }
         o = handle_get_access_flags(src, &granted, &src_flags, &pinned);
         if (!o) {
-            if ((uintptr_t)src - 0x4E00u < 64u) {
+            if (is_user_object_handle_val((uintptr_t)src)) {
                 if (tpid && tpid != me && tp_ref && tt_spawn_obj_ended(tp_ref.get())) {
                     tt_spawn_sync_exited(tp, false);
                     tt_hb_peer_dead = true;
@@ -1458,7 +1465,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         }
         return true;
     } else {
-        if ((uintptr_t)src - 0x4E00u < 64u) {
+        if (is_user_object_handle_val((uintptr_t)src)) {
             if (tpid != me && tp_ref && tt_spawn_obj_ended(tp_ref.get())) {
                 tt_spawn_sync_exited(tp, false);
                 tt_hb_peer_dead = true;
@@ -1641,7 +1648,7 @@ static WINAPI __attribute__((noinline)) BOOL duplicate_handle_slow(HANDLE sp, HA
     }
     if (spid == me) {
         LONG_PTR sv = (LONG_PTR)src;
-        if (sv != -1 && sv != -2 && !((uintptr_t)src - 0x4E00u < 64u)) {
+        if (sv != -1 && sv != -2 && !is_user_object_handle_val((uintptr_t)src)) {
             if (!tt::handle(src, 0)) {
                 if (dst && !dst_has_guard(dst, sizeof(HANDLE))) {
                     HANDLE zero_h = NULL;
@@ -1764,7 +1771,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL get_handle_info_slow(HANDLE h
             if (o) { *f = fl; return TRUE; }
         }
     }
-    if ((uintptr_t)h - 0x4E00u < 64u && tt_user_object_get_flags(h, f)) return TRUE;
+    if (is_user_object_handle_val((uintptr_t)h) && tt_user_object_get_flags(h, f)) return TRUE;
     tt_set_last_nt_error((NTSTATUS)0xC0000008);
     return FALSE;
 }
@@ -1784,7 +1791,7 @@ static WINAPI BOOL tt_SetHandleInformation(HANDLE h, DWORD m, DWORD f)
     if (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2) { tt_set_last_nt_error((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */); return FALSE; }
     tt::Ref o = tt::handle(h, 0);
     if (!o) {
-        if ((uintptr_t)h - 0x4E00u < 64u && tt_user_object_set_flags(h, (uint8_t)(m & 3u), (uint8_t)(f & 3u))) return TRUE;
+        if (is_user_object_handle_val((uintptr_t)h) && tt_user_object_set_flags(h, (uint8_t)(m & 3u), (uint8_t)(f & 3u))) return TRUE;
         tt_set_last_nt_error((NTSTATUS)0xC0000008);
         return FALSE;
     }

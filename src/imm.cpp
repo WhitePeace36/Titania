@@ -27,6 +27,7 @@
 #include "util/peek_len.h"
 #include "util/k32_alloc.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/utf8_span.h"
 #include "util/win_id.h"
@@ -124,6 +125,7 @@ struct imc {
     DWORD selected_hkl = 0;
     std::unordered_map<DWORD, hkl_imc_cache> hkl_cache;
     INPUTCONTEXT_ ic = {};
+    imc *next_retired = nullptr;   /* intrusive deferred-delete list (under imm_lock, zero alloc in at_end unwind) */
     imc() {
         for (int i = 0; i < 4; i++) ic.cfCandForm[i].dwIndex = (DWORD)-1;
     }
@@ -198,6 +200,7 @@ struct installed_ime {
     bool pinned = false;
     bool unload_pending = false;
     bool erase_on_unload = false;
+    bool deferred_cleanup = false;
     int in_use = 0;
 };
 struct ime_wnd_state {
@@ -210,7 +213,7 @@ pthread_mutex_t imm_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 __attribute__((constructor)) static void imm_lock_region(void) { tt_mutex_region(&imm_lock); }
 std::unordered_map<DWORD, imc *> thread_default_imcs; /* per-thread default IMC (never destroyed by ImmDestroyContext) */
 std::unordered_set<imc *> live_imcs;     /* created IMCs not yet destroyed */
-std::unordered_set<imc *> locked_imcs;   /* IMCs pinned by lock_count > 0 across ImmDestroyContext / thread exit */
+std::vector<imc *> locked_imcs;          /* IMCs pinned by lock_count > 0 (vector so erase in at_end unwind never frees) */
 std::unordered_map<HWND, imc *> assoc;   /* windows with another context; nullptr: no IME */
 std::vector<DWORD> disabled_threads;     /* ImmDisableIME */
 bool disabled_process;
@@ -227,7 +230,7 @@ DWORD g_ctf_toolbar_state = 0;
 HWND ti_wanted_top = nullptr;   /* toplevel HWND currently requesting Wayland text-input-v3 (under imm_lock) */
 HWND xembed_ime_hwnd = nullptr; /* last foreign xembed child that sent enable state (under imm_lock) */
 bool xembed_ime_enable = false; /* its requested text-input-v3 enable state (under imm_lock) */
-std::unordered_set<DWORD> creating_ime_tids;   /* threads currently creating an IME / IME UI window (under imm_lock) */
+std::vector<DWORD> creating_ime_tids;    /* threads currently creating an IME / IME UI window (under imm_lock; vector so erase never frees) */
 std::unordered_map<HWND, BOOL> g_winnls_enabled;
 std::list<HWND> g_console_ime_lru;
 std::unordered_map<HWND, std::pair<BOOL, std::list<HWND>::iterator>> g_console_ime_active;
@@ -280,19 +283,68 @@ void delete_imc(imc *del);
 void ensure_imc_imccs_locked(imc *p);
 DWORD current_tid();
 std::atomic<bool> has_deferred_imm{false};
-std::vector<imc *> deferred_del_imcs;
-std::vector<std::pair<DWORD, HINSTANCE>> deferred_unload_imes;
+imc *deferred_del_imcs_head = nullptr;
 std::vector<HINSTANCE> deferred_free_libs;
+
+static inline bool locked_imcs_has_locked(imc *p)
+{
+    for (imc *x : locked_imcs) if (x == p) return true;
+    return false;
+}
+static inline void locked_imcs_insert_locked(imc *p)
+{
+    if (!locked_imcs_has_locked(p)) locked_imcs.push_back(p);
+}
+static inline bool locked_imcs_erase_locked(imc *p)
+{
+    for (size_t i = 0; i < locked_imcs.size(); i++) {
+        if (locked_imcs[i] == p) {
+            locked_imcs[i] = locked_imcs.back();
+            locked_imcs.pop_back();
+            return true;
+        }
+    }
+    return false;
+}
+static inline bool creating_ime_tid_has_locked(DWORD tid)
+{
+    for (DWORD t : creating_ime_tids) if (t == tid) return true;
+    return false;
+}
+static inline void creating_ime_tid_erase_one_locked(DWORD tid)
+{
+    for (size_t i = 0; i < creating_ime_tids.size(); i++) {
+        if (creating_ime_tids[i] == tid) {
+            creating_ime_tids[i] = creating_ime_tids.back();
+            creating_ime_tids.pop_back();
+            return;
+        }
+    }
+}
+static inline void creating_ime_tid_erase_all_locked(DWORD tid)
+{
+    for (size_t i = 0; i < creating_ime_tids.size(); ) {
+        if (creating_ime_tids[i] == tid) {
+            creating_ime_tids[i] = creating_ime_tids.back();
+            creating_ime_tids.pop_back();
+        } else {
+            i++;
+        }
+    }
+}
+static inline void retire_imc_locked(imc *c)
+{
+    c->next_retired = deferred_del_imcs_head;
+    deferred_del_imcs_head = c;
+    has_deferred_imm.store(true, std::memory_order_release);
+}
 
 void imc_unref_unwind(void *p)
 {
     imc *c = (imc *)p;
     if (!c) return;
     tt_mutex_lock_plain(&imm_lock);
-    if (--c->refs == 0) {
-        deferred_del_imcs.push_back(c);
-        has_deferred_imm.store(true, std::memory_order_release);
-    }
+    if (--c->refs == 0) retire_imc_locked(c);
     tt_mutex_unlock_plain(&imm_lock);
 }
 
@@ -302,13 +354,10 @@ void drop_imc_snap_unwind(void *p)
     if (!v) return;
     tt_mutex_lock_plain(&imm_lock);
     for (imc *c : *v) {
-        if (--c->refs == 0) {
-            deferred_del_imcs.push_back(c);
-            has_deferred_imm.store(true, std::memory_order_release);
-        }
+        if (--c->refs == 0) retire_imc_locked(c);
     }
     tt_mutex_unlock_plain(&imm_lock);
-    delete v;
+    if (!tt_unwind_ending) delete v;
 }
 imc *default_imc_for_locked(DWORD tid)
 {
@@ -1027,7 +1076,7 @@ static void clear_creating_ime_tid_unwind(void *tid)
 {
     if (!tid) return;
     tt_mutex_lock_plain(&imm_lock);
-    creating_ime_tids.erase((DWORD)(uintptr_t)tid);
+    creating_ime_tid_erase_one_locked((DWORD)(uintptr_t)tid);
     tt_mutex_unlock_plain(&imm_lock);
 }
 
@@ -1038,11 +1087,11 @@ static HWND create_default_ime_wnd_for_current_thread(void)
     tt::UnwindUndo create_undo(nullptr, clear_creating_ime_tid_unwind, /*at_end=*/true);
     {
         tt::ScopedLock l(imm_lock);
-        if (creating_ime_tids.count(tid)) return nullptr;
+        if (creating_ime_tid_has_locked(tid)) return nullptr;
         auto it = ime_windows.find(tid);
         if (it != ime_windows.end() && it->second.def_wnd && tt_window_get(it->second.def_wnd))
             return it->second.def_wnd;
-        creating_ime_tids.insert(tid);
+        creating_ime_tids.push_back(tid);
         create_undo.held((void *)(uintptr_t)tid);
     }
     DWORD saved_err = tt_get_last_error();
@@ -1057,7 +1106,7 @@ static HWND create_default_ime_wnd_for_current_thread(void)
         0x8C000000u /* WS_POPUP | WS_DISABLED | WS_CLIPSIBLINGS */, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
     {
         tt::ScopedLock l(imm_lock);
-        creating_ime_tids.erase(tid);
+        creating_ime_tid_erase_one_locked(tid);
         create_undo.end();
     }
     tt_set_last_error(saved_err);
@@ -1601,6 +1650,7 @@ static WINAPI BOOL tt_ImmGetConversionStatus(void *himc, DWORD *conv, DWORD *sen
     if (!c) return FALSE;
     DWORD cv, st;   /* program memory is written without the lock: a fault there would leave it locked (so below) */
     { tt::ScopedLock l(imm_lock); cv = c->ic.fdwConversion; st = c->ic.fdwSentence; }
+    c.reset();   /* drop IMC ref before guest writes so an SEH fault on conv or sent cannot leak c->refs */
     if (conv) *conv = cv;
     if (sent) *sent = st;
     tt_set_last_error(0);
@@ -1741,7 +1791,9 @@ static LONG get_comp(void *himc, DWORD index, void *buf, DWORD len, bool ansi)
     }
     tt::TryBuf imcc_bytes;
     LONG imcc_scalar = 0;
-    if (comp.empty() && result.empty() && read_comp_imcc(c.get(), index, ansi, imcc_bytes, &imcc_scalar)) {
+    bool from_imcc = comp.empty() && result.empty() && read_comp_imcc(c.get(), index, ansi, imcc_bytes, &imcc_scalar);
+    c.reset();
+    if (from_imcc) {
         if (index == GCS_CURSORPOS || index == GCS_DELTASTART) return imcc_scalar;
         if (!buf || !len) return (LONG)imcc_bytes.size();
         size_t n = imcc_bytes.size() < len ? imcc_bytes.size() : len;
@@ -1909,6 +1961,7 @@ static WINAPI BOOL tt_ImmGetCompositionWindow(void *himc, COMPOSITIONFORM_ *cf)
         if (!(c->ic.fdwInit & INIT_COMPFORM_)) return FALSE;
         out = c->ic.cfCompForm;
     }
+    c.reset();
     *cf = out;
     return TRUE;
 }
@@ -1935,13 +1988,14 @@ static WINAPI BOOL tt_ImmGetCandidateWindow(void *himc, DWORD index, CANDIDATEFO
 {
     imc_ref c = ctx_of(himc);
     if (!c || !cand || !tt_mem_writable(cand, sizeof(CANDIDATEFORM_))) return FALSE;
-    if (index == 4) { memset(cand, 0, sizeof *cand); return TRUE; }   /* Win11 quirk tested by imm32:imm32 L6130 */
+    if (index == 4) { c.reset(); memset(cand, 0, sizeof *cand); return TRUE; }   /* Win11 quirk tested by imm32:imm32 L6130 */
     if (index > 3) return FALSE;
     CANDIDATEFORM_ out;
     {
         tt::ScopedLock l(imm_lock);
         out = c->ic.cfCandForm[index];
     }
+    c.reset();
     if (out.dwIndex == (DWORD)-1) return FALSE;
     *cand = out;
     return TRUE;
@@ -2174,6 +2228,7 @@ struct ime_mod_guard {
         if (it != installed_imes.end()) {
             if (it->second.in_use > 0) it->second.in_use--;
             if (it->second.in_use == 0) {
+                it->second.deferred_cleanup = false;
                 if (it->second.mod &&
                     (it->second.unload_pending || it->second.erase_on_unload ||
                      (!it->second.pinned && (it->second.info.fdwProperty & IME_PROP_END_UNLOAD_)))) {
@@ -2196,9 +2251,19 @@ struct ime_mod_guard {
         DWORD target_kl = (DWORD)(uintptr_t)hkl;
         if (!target_kl) return;
         tt_mutex_lock_plain(&imm_lock);
-        if (HINSTANCE to_free = release_in_use_locked(target_kl)) {
-            deferred_unload_imes.push_back({ target_kl, to_free });
-            has_deferred_imm.store(true, std::memory_order_release);
+        auto it = installed_imes.find(target_kl);
+        if (it != installed_imes.end()) {
+            if (it->second.in_use > 0) it->second.in_use--;
+            if (it->second.in_use == 0) {
+                bool need_unload = it->second.mod &&
+                    (it->second.unload_pending || it->second.erase_on_unload ||
+                     (!it->second.pinned && (it->second.info.fdwProperty & IME_PROP_END_UNLOAD_)));
+                if (need_unload) it->second.unload_pending = true;
+                if (need_unload || it->second.erase_on_unload) {
+                    it->second.deferred_cleanup = true;
+                    has_deferred_imm.store(true, std::memory_order_release);
+                }
+            }
         }
         tt_mutex_unlock_plain(&imm_lock);
     }
@@ -2230,10 +2295,9 @@ struct ime_mod_guard {
     static void free_mod_unwind(void *p)
     {
         if (!p) return;
-        tt_mutex_lock_plain(&imm_lock);
+        tt::ScopedLock l(imm_lock);
         deferred_free_libs.push_back((HINSTANCE)p);
         has_deferred_imm.store(true, std::memory_order_release);
-        tt_mutex_unlock_plain(&imm_lock);
     }
 
     static void unload_mod(HINSTANCE m)
@@ -2241,7 +2305,7 @@ struct ime_mod_guard {
         if (!m) return;
         auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *)>("kernel32", "GetProcAddress");
         auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary");
-        tt::UnwindUndo fl_undo(m, free_mod_unwind, /*at_end=*/true);
+        tt::UnwindUndo fl_undo(m, free_mod_unwind, /*at_end=*/false);
         if (gpa) {
             auto destroy = (BOOL (WINAPI *)(UINT))gpa(m, "ImeDestroy");
             if (destroy && tt_code_callable((const void *)destroy)) { tt::AppCall ac; destroy(0); }
@@ -2264,6 +2328,7 @@ struct ime_mod_guard {
                 info = it->second.info;
                 if (pin) it->second.pinned = true;
                 it->second.unload_pending = false;
+                it->second.deferred_cleanup = false;
                 it->second.in_use++;
                 active = true;
                 undo.held((void *)(uintptr_t)kl);
@@ -2275,7 +2340,7 @@ struct ime_mod_guard {
         auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *)>("kernel32", "GetProcAddress");
         auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary");
         if (!llw || !gpa) return false;
-        tt::UnwindUndo mod_undo(nullptr, free_mod_unwind, /*at_end=*/true);
+        tt::UnwindUndo mod_undo(nullptr, free_mod_unwind, /*at_end=*/false);
         HINSTANCE m = llw((LPCWSTR)path.c_str());
         if (!m) return false;
         mod_undo.held(m);
@@ -2313,6 +2378,7 @@ struct ime_mod_guard {
                 info = it->second.info;
                 if (pin) it->second.pinned = true;
                 it->second.unload_pending = false;
+                it->second.deferred_cleanup = false;
                 it->second.in_use++;
                 active = true;
                 undo.held((void *)(uintptr_t)kl);
@@ -2324,6 +2390,7 @@ struct ime_mod_guard {
                 it->second.ui_class = std::move(ui_cls);
                 if (pin) it->second.pinned = true;
                 it->second.unload_pending = false;
+                it->second.deferred_cleanup = false;
                 it->second.in_use++;
                 mod = m;
                 info = ii;
@@ -2366,24 +2433,24 @@ struct ime_mod_guard {
 static void drain_deferred_imm()
 {
     if (__builtin_expect(!has_deferred_imm.load(std::memory_order_acquire), 1)) return;
-    std::vector<imc *> imcs;
+    imc *imc_head = nullptr;
     {
         tt::ScopedLock l(imm_lock);
-        imcs.swap(deferred_del_imcs);
-        if (deferred_unload_imes.empty() && deferred_free_libs.empty())
-            has_deferred_imm.store(false, std::memory_order_release);
+        imc_head = deferred_del_imcs_head;
+        deferred_del_imcs_head = nullptr;
     }
-    for (imc *d : imcs) delete_imc(d);
+    while (imc_head) {
+        imc *next = imc_head->next_retired;
+        imc_head->next_retired = nullptr;
+        delete_imc(imc_head);
+        imc_head = next;
+    }
     auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary");
     for (;;) {
         HINSTANCE m = nullptr;
         {
             tt::ScopedLock l(imm_lock);
-            if (deferred_free_libs.empty()) {
-                if (deferred_del_imcs.empty() && deferred_unload_imes.empty())
-                    has_deferred_imm.store(false, std::memory_order_release);
-                break;
-            }
+            if (deferred_free_libs.empty()) break;
             m = deferred_free_libs.back();
             deferred_free_libs.pop_back();
         }
@@ -2392,20 +2459,27 @@ static void drain_deferred_imm()
     for (;;) {
         DWORD kl = 0;
         HINSTANCE m = nullptr;
+        bool found = false;
         {
             tt::ScopedLock l(imm_lock);
-            if (deferred_unload_imes.empty()) {
-                if (deferred_del_imcs.empty() && deferred_free_libs.empty())
+            for (auto it = installed_imes.begin(); it != installed_imes.end(); ++it) {
+                if (it->second.deferred_cleanup && it->second.in_use == 0) {
+                    kl = it->first;
+                    found = true;
+                    m = ime_mod_guard::release_in_use_locked(kl);
+                    break;
+                }
+            }
+            if (!found) {
+                if (!deferred_del_imcs_head && deferred_free_libs.empty())
                     has_deferred_imm.store(false, std::memory_order_release);
                 break;
             }
-            auto item = deferred_unload_imes.back();
-            deferred_unload_imes.pop_back();
-            kl = item.first;
-            m = item.second;
         }
-        ime_mod_guard::detach_ui_windows_for_hkl(kl);
-        ime_mod_guard::unload_mod(m);
+        if (m) {
+            ime_mod_guard::detach_ui_windows_for_hkl(kl);
+            ime_mod_guard::unload_mod(m);
+        }
     }
 }
 
@@ -2520,7 +2594,7 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
                 tt::UnwindUndo create_undo(nullptr, clear_creating_ime_tid_unwind, /*at_end=*/true);
                 {
                     tt::ScopedLock l(imm_lock);
-                    creating_ime_tids.insert(tid);
+                    creating_ime_tids.push_back(tid);
                     create_undo.held((void *)(uintptr_t)tid);
                 }
                 HWND ui = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
@@ -2528,7 +2602,7 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
                     0x88000000u /* WS_POPUP | WS_DISABLED */, 0, 0, 0, 0, def, nullptr, mod, nullptr);
                 {
                     tt::ScopedLock l(imm_lock);
-                    creating_ime_tids.erase(tid);
+                    creating_ime_tid_erase_one_locked(tid);
                     create_undo.end();
                 }
                 if (ui) {
@@ -3455,6 +3529,7 @@ static WINAPI BOOL tt_ImmGetCompositionFontW(void *himc, LOGFONTW_ *lplf)
         if (ime_u) out = c->ic.lfFont.W;
         else logfont_a_to_w(c->ic.lfFont.A, out);
     }
+    c.reset();
     *lplf = out;
     return TRUE;
 }
@@ -3470,6 +3545,7 @@ static WINAPI BOOL tt_ImmGetCompositionFontA(void *himc, LOGFONTA_ *lplf)
         if (ime_u) logfont_w_to_a(c->ic.lfFont.W, out);
         else out = c->ic.lfFont.A;
     }
+    c.reset();
     *lplf = out;
     return TRUE;
 }
@@ -3601,6 +3677,7 @@ static WINAPI DWORD tt_ImmGetGuideLineW(void *himc, DWORD dwIndex, LPWSTR lpBuf,
 {
     imc_ref c = ctx_of(himc);
     if (!c) return 0;
+    c.reset();
     if (dwIndex == 1 /* GGL_LEVEL */ || dwIndex == 2 /* GGL_INDEX */) return 0;
     if (lpBuf && dwBufLen >= sizeof(WCHAR) && tt_mem_writable(lpBuf, sizeof(WCHAR))) lpBuf[0] = 0;
     return 0;
@@ -3609,6 +3686,7 @@ static WINAPI DWORD tt_ImmGetGuideLineA(void *himc, DWORD dwIndex, LPSTR lpBuf, 
 {
     imc_ref c = ctx_of(himc);
     if (!c) return 0;
+    c.reset();
     if (dwIndex == 1 || dwIndex == 2) return 0;
     if (lpBuf && dwBufLen >= 1 && tt_mem_writable(lpBuf, 1)) lpBuf[0] = 0;
     return 0;
@@ -3618,6 +3696,7 @@ static DWORD get_ime_menu_items_impl(void *himc, DWORD dwFlags, DWORD dwType, vo
 {
     imc_ref c = ctx_of(himc);
     if (!c) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return 0; }
+    imc_unwind_guard c_guard(c);
     size_t item_sz = wide ? sizeof(IMEMENUITEMINFOW_) : sizeof(IMEMENUITEMINFOA_);
     if (lpImeParentMenu && !tt_mem_readable(lpImeParentMenu, item_sz)) {
         tt_set_last_error(ERROR_NOACCESS);
@@ -3669,6 +3748,7 @@ static WINAPI BOOL tt_ImmGetStatusWindowPos(void *himc, POINT *lpptPos)
         if (!(c->ic.fdwInit & INIT_STATUSWNDPOS_)) return FALSE;
         out = c->ic.ptStatusWndPos;
     }
+    c.reset();
     *lpptPos = out;
     return TRUE;
 }
@@ -4288,10 +4368,7 @@ static void unlock_imc_unwind(void *arg)
     imc *del = nullptr;
     tt_mutex_lock_plain(&imm_lock);
     unlock_imc_locked(p, &del);
-    if (del) {
-        deferred_del_imcs.push_back(del);
-        has_deferred_imm.store(true, std::memory_order_release);
-    }
+    if (del) retire_imc_locked(del);
     tt_mutex_unlock_plain(&imm_lock);
 }
 
@@ -4318,7 +4395,7 @@ static INPUTCONTEXT_ *lock_imc_impl(void *himc, bool require_ime_wnd)
         if (p->lock_count < 0xFFu /* GMEM_LOCKCOUNT */) {
             if (p->lock_count == 0) {
                 p->refs++;
-                locked_imcs.insert(p);
+                locked_imcs_insert_locked(p);
             }
             p->lock_count++;
             if (need_select) lock_undo.held(p);
@@ -4356,10 +4433,10 @@ static WINAPI INPUTCONTEXT_ *tt_ImmLockIMC(void *himc) { return lock_imc_impl(hi
 static bool unlock_imc_locked(imc *p, imc **del_out)
 {
     bool live = is_live_imc_locked(p);
-    if (!live && !locked_imcs.count(p)) return false;
+    if (!live && !locked_imcs_has_locked(p)) return false;
     if (p->lock_count > 0) {
         p->lock_count--;
-        if (p->lock_count == 0 && locked_imcs.erase(p)) {
+        if (p->lock_count == 0 && locked_imcs_erase_locked(p)) {
             if (--p->refs == 0) *del_out = p;
         }
     }
@@ -4830,7 +4907,7 @@ void tt_imm_thread_exit(DWORD tid)
         ime_windows.erase(tid);
         imm_sync_ime_windows_locked();
         active_ime_layout_erase_locked(tid);
-        creating_ime_tids.erase(tid);
+        creating_ime_tid_erase_all_locked(tid);
         imm_sync_hwnd_state_locked();
         for (size_t i = 0; i < disabled_threads.size(); ) {
             if (disabled_threads[i] == tid) disabled_threads.erase(disabled_threads.begin() + (long)i);

@@ -1215,12 +1215,17 @@ static HANDLE open_named_key(const char *n, int type, DWORD access, DWORD *err)
     *err = ERROR_INVALID_PARAMETER;
     return NULL;
 }
+extern bool tt_user_object_get_flags(HANDLE h, DWORD *flags_out);
 /* handles without a tt_object slot that security calls accept: pseudo-handles, pseudo-tokens, window stations and desktops */
 static bool known_handle(HANDLE h)
 {
     if (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2) return true;
     if (tt_is_pseudo_token(h) && is_token(h)) return true;
-    if ((uintptr_t)h - 0x4E00 < 64) return true;   /* user32.cpp's window stations and desktops: 0x4E00 + index */
+    if ((uintptr_t)h - 0x4E00u < 64u) return true;   /* user32_misc.cpp's legacy window stations and desktops */
+    if ((uintptr_t)h >= 0x4E000000u && (uintptr_t)h < 0x50000000u) {
+        DWORD fl = 0;
+        return tt_user_object_get_flags(h, &fl);
+    }
     return false;
 }
 /* GetSecurityInfo/GetNamedSecurityInfo: one LocalAlloc block, the part pointers point into it */
