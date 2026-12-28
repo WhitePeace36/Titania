@@ -672,22 +672,23 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL;
     }
     if (!cls_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    WCHAR cls_snap_w[256] = {};
+    WCHAR cls_snap_w[257] = {};
     bool has_cls_snap = false;
     if ((uintptr_t)cls_name >= 0x10000) {
         if (unicode) {
             size_t clen = 0;
             if (!tt_safe_cwcsnlen((const WCHAR *)cls_name, 4096, &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
-            if (clen >= 256) { tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL; }
+            if (clen > 256) { tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL; }
             if (clen) memcpy(cls_snap_w, cls_name, clen * sizeof(WCHAR));
             cls_snap_w[clen] = 0;
         } else {
             size_t clen = 0;
             if (!tt_safe_cstrnlen((const char *)cls_name, 4096, &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
-            if (clen >= 512) { tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL; }
+            if (clen > 1024) { tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL; }
             std::string ca((const char *)cls_name, clen);
-            int wn = tt_acp_to_utf16(ca.c_str(), (int)ca.size(), cls_snap_w, 255);
-            if (wn < 0 || wn >= 256) { tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL; }
+            int wn = ca.empty() ? 0 : tt_acp_to_utf16(ca.c_str(), (int)ca.size(), nullptr, 0);
+            if (wn < 0 || wn > 256) { tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL; }
+            if (wn > 0) tt_acp_to_utf16(ca.c_str(), (int)ca.size(), cls_snap_w, wn);
             cls_snap_w[wn] = 0;
         }
         has_cls_snap = true;
@@ -3856,23 +3857,24 @@ static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void 
         }
         has_title = true;
     }
-    WCHAR cls_snap_w[128] = {};
+    WCHAR cls_snap_w[257] = {};
     const void *safe_cls = cls;
     bool safe_cls_uni = unicode;
     if (cls && (uintptr_t)cls >= 0x10000) {
         if (unicode) {
             size_t clen = 0;
             if (!tt_safe_cwcsnlen((const WCHAR *)cls, 4096, &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
-            if (clen >= 128) return NULL;
+            if (clen > 256) return NULL;
             if (clen) memcpy(cls_snap_w, cls, clen * sizeof(WCHAR));
             cls_snap_w[clen] = 0;
         } else {
             size_t clen = 0;
             if (!tt_safe_cstrnlen((const char *)cls, 4096, &clen)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
-            if (clen >= 256) return NULL;
+            if (clen > 1024) return NULL;
             std::string ca((const char *)cls, clen);
-            int wn = tt_acp_to_utf16(ca.c_str(), (int)ca.size(), cls_snap_w, 127);
-            if (wn < 0 || wn >= 128) return NULL;
+            int wn = ca.empty() ? 0 : tt_acp_to_utf16(ca.c_str(), (int)ca.size(), nullptr, 0);
+            if (wn < 0 || wn > 256) return NULL;
+            if (wn > 0) tt_acp_to_utf16(ca.c_str(), (int)ca.size(), cls_snap_w, wn);
             cls_snap_w[wn] = 0;
         }
         safe_cls = cls_snap_w;

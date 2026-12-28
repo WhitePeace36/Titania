@@ -311,12 +311,12 @@ static void remote_shown_discarded(void *d, struct wp_presentation_feedback *f)
 static const struct wp_presentation_feedback_listener remote_shown_listener = { remote_shown_output, remote_shown_presented, remote_shown_discarded };
 /* b (from tt_wl_dmabuf_create or tt_wl_shm_create) is about to be attached to s. The first one with alpha after opaque ones
  * would keep being drawn opaque (see declare_opaque, wayland_surface.cpp): an opaque region, declared for the buffer still
- * there and taken back with the new one, makes the compositor look again. *opaque: what s has. Under tt_wl_lock. */
-static void before_attach(struct wl_surface *s, bool *opaque, struct wl_buffer *b)
+ * there and taken back with the new one, makes the compositor look again. Split so fallible frame-callback allocation never
+ * mutates *opaque or leaves an uncommitted set_opaque_region(NULL) pending. Under tt_wl_lock. */
+static bool h15a_fail_remote_frame;
+static bool before_attach_commit(struct wl_surface *s, bool prev_opaque, bool next_opaque)
 {
-    bool was = *opaque;
-    *opaque = !((dmabuf_rel *)wl_buffer_get_user_data(b))->alpha;
-    if (!was || *opaque) return;
+    if (!prev_opaque || next_opaque) return false;
     struct wl_region *r = wl.compositor ? wl_compositor_create_region(wl.compositor) : NULL;
     if (r) {
         wl_region_add(r, 0, 0, INT32_MAX, INT32_MAX);
@@ -324,7 +324,7 @@ static void before_attach(struct wl_surface *s, bool *opaque, struct wl_buffer *
         wl_region_destroy(r);
     }
     wl_surface_commit(s);
-    wl_surface_set_opaque_region(s, NULL);
+    return true;
 }
 bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *), void *data, const tt_wl_frame *f)
 {
@@ -348,37 +348,44 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
             if (sync && !ww->syncobj) {
                 on = false;
             } else {
-                before_attach(ww->vk_surface, &ww->remote_opaque, b);
-                struct wl_callback *cb = frame_done ? wl_surface_frame(wl_cb_wrap(ww->vk_surface)) : NULL;
-                remote_frame *rf = cb ? new (std::nothrow) remote_frame{ frame_done, data } : NULL;
-                if (frame_done && (!cb || !rf)) {
-                    if (cb) wl_callback_destroy(cb);
+                remote_frame *rf = (frame_done && !__builtin_expect(h15a_fail_remote_frame, 0)) ? new (std::nothrow) remote_frame{ frame_done, data } : NULL;
+                if (frame_done && !rf) {
                     on = false;
                 } else {
-                    own_tearing(ww, true);
-                    if (sync) {
-                        wp_linux_drm_syncobj_surface_v1_set_acquire_point(ww->syncobj, f->acquire, (uint32_t)(f->point >> 32), (uint32_t)f->point);
-                        wp_linux_drm_syncobj_surface_v1_set_release_point(ww->syncobj, f->release, (uint32_t)(f->point >> 32), (uint32_t)f->point);
-                    } else if (ww->syncobj) {   /* an implicitly synchronised frame (a second swapchain without it): no points, so no object */
-                        wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL;
-                    }
-                    wl_surface_attach(ww->vk_surface, b, 0, 0);
-                    wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
-                    if (cb) wl_callback_add_listener(cb, &remote_frame_listener, rf);
-                    if (f && f->shown && wl.presentation) {
-                        struct wp_presentation_feedback *pfb = wp_presentation_feedback(wl_cb_wrap(wl.presentation), ww->vk_surface);
-                        if (pfb) {
-                            remote_shown *rs = new (std::nothrow) remote_shown{ f->shown, f->shown_data };
-                            if (rs) {
-                                wp_presentation_feedback_add_listener(pfb, &remote_shown_listener, rs);
-                                told = true;
-                            } else {
-                                wp_presentation_feedback_destroy(pfb);
+                    bool next_opaque = !((dmabuf_rel *)wl_buffer_get_user_data(b))->alpha;
+                    bool clear_opaque = before_attach_commit(ww->vk_surface, ww->remote_opaque, next_opaque);
+                    struct wl_callback *cb = frame_done ? wl_surface_frame(wl_cb_wrap(ww->vk_surface)) : NULL;
+                    if (frame_done && !cb) {
+                        delete rf;
+                        on = false;
+                    } else {
+                        ww->remote_opaque = next_opaque;
+                        if (clear_opaque) wl_surface_set_opaque_region(ww->vk_surface, NULL);
+                        own_tearing(ww, true);
+                        if (sync) {
+                            wp_linux_drm_syncobj_surface_v1_set_acquire_point(ww->syncobj, f->acquire, (uint32_t)(f->point >> 32), (uint32_t)f->point);
+                            wp_linux_drm_syncobj_surface_v1_set_release_point(ww->syncobj, f->release, (uint32_t)(f->point >> 32), (uint32_t)f->point);
+                        } else if (ww->syncobj) {   /* an implicitly synchronised frame (a second swapchain without it): no points, so no object */
+                            wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL;
+                        }
+                        wl_surface_attach(ww->vk_surface, b, 0, 0);
+                        wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
+                        if (cb) wl_callback_add_listener(cb, &remote_frame_listener, rf);
+                        if (f && f->shown && wl.presentation) {
+                            struct wp_presentation_feedback *pfb = wp_presentation_feedback(wl_cb_wrap(wl.presentation), ww->vk_surface);
+                            if (pfb) {
+                                remote_shown *rs = new (std::nothrow) remote_shown{ f->shown, f->shown_data };
+                                if (rs) {
+                                    wp_presentation_feedback_add_listener(pfb, &remote_shown_listener, rs);
+                                    told = true;
+                                } else {
+                                    wp_presentation_feedback_destroy(pfb);
+                                }
                             }
                         }
+                        wl_surface_commit(ww->vk_surface);
+                        if (!ww->remote_content) { ww->remote_content = true; update_constraint(); }
                     }
-                    wl_surface_commit(ww->vk_surface);
-                    if (!ww->remote_content) { ww->remote_content = true; update_constraint(); }
                 }
             }
         }
@@ -516,6 +523,7 @@ static void embed_unmap(struct tt_wl_embed *e)
     } else {
         wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface);
         e->buf = NULL;
+        e->opaque = false;
     }
     e->mapped = false;
 }
@@ -612,7 +620,6 @@ bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top, struct tt_wl_embed
 bool tt_wl_embed_placed(struct tt_wl_embed *e) { if (!e) return false; tt_wl_lock(); bool p = e->placed; tt_wl_unlock(); return p; }
 unsigned tt_wl_embed_reshown(struct tt_wl_embed *e) { if (!e) return 0; tt_wl_lock(); unsigned n = e->reshown; tt_wl_unlock(); return n; }
 int tt_wl_test_cursor_idc(void) { tt_wl_lock(); int i = wl.cursor_idc; tt_wl_unlock(); return i; }
-static bool h15a_fail_remote_frame;
 bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int bh, const RECT *damage, void (*frame_done)(void *), void *data, const tt_wl_frame *f)
 {
     if (!e || !b || !wl.ok || !e->surface) return false;
@@ -627,29 +634,34 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
         e->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, e->surface);
         if (!e->syncobj) on = false;
     }
+    remote_frame *rf = (on && frame_done && !__builtin_expect(h15a_fail_remote_frame, 0)) ? new (std::nothrow) remote_frame{ frame_done, data } : NULL;
+    if (on && frame_done && !rf) on = false;
     if (!on) {   /* not on screen (the frame goes back): nothing stays attached */
         bool detached = was || e->kept;
-        if (detached) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
+        if (detached) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); e->opaque = false; }
         e->mapped = false; e->buf = NULL; e->kept = false;
         tt_wl_unlock();
         if (detached) flush();
         return false;
     }
-    before_attach(e->surface, &e->opaque, b);   /* (first: the viewport embed_view sets is the new buffer's) */
-    embed_view(e, true);
-    /* Create wl_surface_frame AFTER before_attach so any opaque->alpha intermediate commit does not consume it. */
+    bool next_opaque = !((dmabuf_rel *)wl_buffer_get_user_data(b))->alpha;
+    bool clear_opaque = before_attach_commit(e->surface, e->opaque, next_opaque);
+    /* Create wl_surface_frame AFTER before_attach_commit so any opaque->alpha intermediate commit does not consume it. */
     struct wl_callback *cb = frame_done ? wl_surface_frame(wl_cb_wrap(e->surface)) : NULL;
-    remote_frame *rf = (cb && !__builtin_expect(h15a_fail_remote_frame, 0)) ? new (std::nothrow) remote_frame{ frame_done, data } : NULL;
-    if (frame_done && (!cb || !rf)) {
-        if (cb) wl_callback_destroy(cb);
+    if (frame_done && !cb) {
         delete rf;
         bool detached = was || e->kept;
-        if (detached) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
+        if (clear_opaque) wl_surface_set_opaque_region(e->surface, NULL);
+        if (detached) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); e->opaque = false; }
+        else if (clear_opaque) { wl_surface_commit(e->surface); }
         e->mapped = false; e->buf = NULL; e->kept = false;
         tt_wl_unlock();
-        if (detached) flush();
+        if (detached || clear_opaque) flush();
         return false;
     }
+    e->opaque = next_opaque;
+    if (clear_opaque) wl_surface_set_opaque_region(e->surface, NULL);
+    embed_view(e, true);
     if (sync) {
         wp_linux_drm_syncobj_surface_v1_set_acquire_point(e->syncobj, f->acquire, (uint32_t)(f->point >> 32), (uint32_t)f->point);
         wp_linux_drm_syncobj_surface_v1_set_release_point(e->syncobj, f->release, (uint32_t)(f->point >> 32), (uint32_t)f->point);
@@ -798,6 +810,70 @@ int tt_wl_h15a_foreign_test(HWND h)
     if (mfd >= 0) close(mfd);
     tt_wl_embed_destroy(live);
     return ok;
+}
+
+/* Test hook (TITANIA_TEST_HOOKS=1): Hunt 24 P2 #7 opaque-state preservation on remote_frame OOM
+ * in both tt_wl_embed_present and tt_wl_present_buffer. Returns -1 when headless (!wl.ok). */
+int tt_wl_test_h24_foreign(HWND h)
+{
+    if (!wl.ok) return -1;
+    tt_window *w = tt_window_get(h);
+    struct tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+    if (!ww) return -1;
+    int bits = 0;
+    int mfd = memfd_create("h24-for", MFD_CLOEXEC);
+    if (mfd < 0 || !tt_fd_fill(mfd, 4096)) { if (mfd >= 0) close(mfd); return 0; }
+    auto noop_done = +[](void *) {};
+    struct wl_buffer *b_op = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, noop_done, NULL);
+    struct wl_buffer *b_al = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_ARGB8888, noop_done, NULL);
+    if (b_op && b_al) {
+        if (struct tt_wl_embed *live = tt_wl_embed_create()) {
+            tt_wl_lock();
+            live->placed = true;
+            live->pos = { 0, 0, 16, 16 }; live->vis = { 0, 0, 16, 16 };
+            live->sx = 1.0; live->sy = 1.0;
+            live->opaque = false;
+            h15a_fail_remote_frame = true;
+            tt_wl_unlock();
+            bool r0 = tt_wl_embed_present(live, b_op, 16, 16, NULL, noop_done, NULL, NULL);
+            tt_wl_lock();
+            h15a_fail_remote_frame = false;
+            if (!r0 && !live->mapped && !live->opaque) bits |= 0x01;
+            tt_wl_unlock();
+
+            bool r1 = tt_wl_embed_present(live, b_op, 16, 16, NULL, noop_done, NULL, NULL);
+            tt_wl_lock();
+            bool op1 = live->opaque;
+            h15a_fail_remote_frame = true;
+            tt_wl_unlock();
+            bool r2 = tt_wl_embed_present(live, b_al, 16, 16, NULL, noop_done, NULL, NULL);
+            tt_wl_lock();
+            h15a_fail_remote_frame = false;
+            if (r1 && op1 && !r2 && !live->mapped && !live->opaque) bits |= 0x02;
+            tt_wl_unlock();
+            tt_wl_embed_destroy(live);
+        }
+        /* Bit 2: tt_wl_present_buffer opaque -> alpha failure leaves ww->remote_opaque untouched */
+        bool p1 = tt_wl_present_buffer(w, b_op, 16, 16, noop_done, NULL, NULL);
+        tt_wl_lock();
+        bool ro1 = ww->remote_opaque;
+        h15a_fail_remote_frame = true;
+        tt_wl_unlock();
+        bool p2 = tt_wl_present_buffer(w, b_al, 16, 16, noop_done, NULL, NULL);
+        tt_wl_lock();
+        h15a_fail_remote_frame = false;
+        bool ro2 = ww->remote_opaque;
+        tt_wl_unlock();
+        bool p3 = tt_wl_present_buffer(w, b_al, 16, 16, noop_done, NULL, NULL);
+        tt_wl_lock();
+        bool ro3 = ww->remote_opaque;
+        tt_wl_unlock();
+        if (p1 && ro1 && !p2 && ro2 && p3 && !ro3) bits |= 0x04;
+    }
+    if (b_op) tt_wl_buffer_destroy(b_op);
+    if (b_al) tt_wl_buffer_destroy(b_al);
+    close(mfd);
+    return bits;
 }
 
 /* Test hook (TITANIA_TEST_HOOKS=1): Steam embed #1 (popup host), #2B (explicit-sync kept-frame re-show),

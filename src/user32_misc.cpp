@@ -4258,17 +4258,17 @@ static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
     if (!n) { if (buf) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (n == 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    WCHAR tmp[256] = {};
+    WCHAR tmp[257] = {};
     const WCHAR *src = tmp;
     int len = 0;
-    char xrc[256] = {};
+    char xrc[257] = {};
     const char *rc = tt_window_get(h) ? tt_lookup_real_class(h)
                    : ((h != tt_GetDesktopWindow() && h != HWND_FROM_INDEX(MESSAGE_INDEX) && tt_xproc_real_class(h, xrc, sizeof xrc) && xrc[0]) ? xrc : nullptr);
     if (rc) {
-        for (; rc[len] && len < 255; len++) tmp[len] = (WCHAR)(unsigned char)rc[len];
+        for (; rc[len] && len < 256; len++) tmp[len] = (WCHAR)(unsigned char)rc[len];
         tmp[len] = 0;
     } else {
-        len = tt_GetClassNameW(h, tmp, 256);
+        len = tt_GetClassNameW(h, tmp, 257);
         if (len <= 0) return 0;
         static const WCHAR kListBox[] = { 'L','i','s','t','B','o','x',0 };
         if (len == 9) {
@@ -4296,8 +4296,8 @@ static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n)
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    WCHAR w[256] = {};
-    UINT wl = tt_RealGetWindowClassW(h, w, 256);
+    WCHAR w[257] = {};
+    UINT wl = tt_RealGetWindowClassW(h, w, 257);
     if (!wl) return 0;
     int l = tt_utf16_to_acp(w, -1, NULL, 0) - 1;
     if (l < 0) l = 0;

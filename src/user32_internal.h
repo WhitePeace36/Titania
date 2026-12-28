@@ -341,7 +341,7 @@ int char_acp(WCHAR c, unsigned char out[2]);
 bool char_atow(UINT m, WPARAM *wp, int slot);
 WPARAM char_wtoa(WPARAM wp);
 void clamp_clip(void);
-void class_name_from(const void *name, bool unicode, WCHAR *out);
+bool class_name_from(const void *name, bool unicode, WCHAR *out);
 int client_h(const tt_window *w);
 void client_origin(tt_window *w, LONG *x, LONG *y);
 int client_w(const tt_window *w);
@@ -369,9 +369,13 @@ HINSTANCE class_inst(HINSTANCE i);   /* the module a class or window belongs to:
 /* a class name or atom as the class list is searched by: made before win_lock is taken (it reads program memory) */
 struct class_key {
     ATOM atom = 0;
-    WCHAR name[128];
+    bool too_long = false;
+    WCHAR name[257];
     HINSTANCE inst;   /* the module whose own classes come first */
-    class_key(const void *n, bool unicode, HINSTANCE i = NULL) : inst(class_inst(i)) { if ((uintptr_t)n < 0x10000) atom = (ATOM)(uintptr_t)n; class_name_from(n, unicode, name); }
+    class_key(const void *n, bool unicode, HINSTANCE i = NULL) : inst(class_inst(i)) {
+        if ((uintptr_t)n < 0x10000) atom = (ATOM)(uintptr_t)n;
+        too_long = !class_name_from(n, unicode, name);
+    }
 };
 /* any: with another module's class when there is no better one (Windows: not found) */
 tt_class *find_class(const class_key &k, bool any);   /* win_lock held */

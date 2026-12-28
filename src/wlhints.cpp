@@ -62,6 +62,8 @@ extern int tt_wl_test_h18a_popup(tt_window *w);    /* wayland_popup.cpp */
 extern int tt_wl_test_h18a_surface(tt_window *w);  /* wayland_surface.cpp */
 extern int tt_wl_test_h18a_input(tt_window *w);    /* wayland_input.cpp */
 extern int tt_wl_test_h18a_monitors(void);         /* wayland.cpp */
+extern int tt_wl_test_h24_input(tt_window *w);     /* wayland_input.cpp */
+extern int tt_wl_test_h24_foreign(HWND h);         /* wayland_foreign.cpp */
 
 std::vector<tt_wl_icon_image> tt_wlhints_icon_scale(const std::vector<tt_wl_icon_image> &native_in, const std::vector<int> &sizes)
 {
@@ -321,6 +323,8 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
         return tt_wl_test_h18a_popup(w) | tt_wl_test_h18a_surface(w) |
                tt_wl_test_h18a_input(w) | tt_wl_test_h18a_monitors();
     }
+    if (what == 0x66 && w) return tt_wl_test_h24_input(w);
+    if (what == 0x67 && w) return tt_wl_test_h24_foreign(h);
     if (what == 0x60 && w) return (int)icon_images(w).size();
     if (what >= 0x1000 && what <= 0x1400 && w) {
         int want = what - 0x1000;

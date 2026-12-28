@@ -2916,14 +2916,14 @@ static WINAPI INT tt_NtUserGetClassName(HWND hwnd, BOOL real, UNICODE_STRING *na
     UNICODE_STRING u{};
     if (!name || !w32_read_val(name, &u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (u.MaximumLength <= sizeof(WCHAR)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    WCHAR tmp[256];
+    WCHAR tmp[257];
     INT n = 0;
     if (real) {
         W32_FN(UINT, "user32", RealGetWindowClassW, HWND, WCHAR *, UINT);
-        n = fn ? (INT)fn(hwnd, tmp, 256) : 0;
+        n = fn ? (INT)fn(hwnd, tmp, 257) : 0;
     } else {
         W32_FN(INT, "user32", GetClassNameW, HWND, WCHAR *, INT);
-        n = fn ? fn(hwnd, tmp, 256) : 0;
+        n = fn ? fn(hwnd, tmp, 257) : 0;
     }
     if (n <= 0) return 0;
     size_t copied = 0;

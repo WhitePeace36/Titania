@@ -385,11 +385,28 @@ LRESULT tt_user32::call_wndproc_user(tt_window *w, UINT m, WPARAM wp, LPARAM lp)
 
 /* ------------------------------------------------------------------ classes */
 
-void tt_user32::class_name_from(const void *name, bool unicode, WCHAR *out)
+bool tt_user32::class_name_from(const void *name, bool unicode, WCHAR *out)
 {
-    if ((uintptr_t)name < 0x10000) { char t[16]; snprintf(t, sizeof t, "#%u", (unsigned)(uintptr_t)name); for (int i = 0; i < 16; i++) out[i] = (WCHAR)t[i]; return; }
-    if (unicode) { size_t n = tt_wcslen(((const WCHAR*)name)); if (n > 127) n = 127; memcpy(out, name, n * 2); out[n] = 0; }
-    else { tt_acp_to_utf16(((const char*)name), -1, out, 127); out[127] = 0; }   /* the ANSI code page */
+    out[0] = 0;
+    if ((uintptr_t)name < 0x10000) { char t[16]; snprintf(t, sizeof t, "#%u", (unsigned)(uintptr_t)name); for (int i = 0; i < 16; i++) out[i] = (WCHAR)t[i]; return true; }
+    if (unicode) {
+        const WCHAR *ws = (const WCHAR *)name;
+        size_t n = 0;
+        while (n <= 256 && ws[n]) n++;
+        if (n > 256) return false;
+        if (n) memcpy(out, ws, n * sizeof(WCHAR));
+        out[n] = 0;
+        return true;
+    }
+    const char *as = (const char *)name;
+    size_t alen = 0;
+    while (alen <= 1024 && as[alen]) alen++;
+    if (alen > 1024) return false;
+    int wn = alen ? tt_acp_to_utf16(as, (int)alen, nullptr, 0) : 0;
+    if (wn < 0 || wn > 256) return false;
+    if (wn > 0) tt_acp_to_utf16(as, (int)alen, out, wn);
+    out[wn] = 0;
+    return true;
 }
 
 HINSTANCE tt_user32::class_inst(HINSTANCE i) { return i || !tt_main_module ? i : (HINSTANCE)tt_main_module->base; }
@@ -504,6 +521,7 @@ static tt_class *find_class_by_ver_locked(const WCHAR *ver_name, HINSTANCE inst,
 /* Windows' order: the module's own class, then one made with CS_GLOBALCLASS, then a system class (win_lock held, no ActCtx/lock calls) */
 tt_class *tt_user32::find_class(const class_key &k, bool any)
 {
+    if (k.too_long) return nullptr;
     tt_class *global = NULL, *system = NULL, *other = NULL;
     for (tt_class *c = classes; c; c = c->next) {
         bool match = k.atom ? (c->atom == k.atom) : wc_eq_ci(c->name, k.name);
@@ -631,8 +649,9 @@ static void ensure_actctx_module_loaded(const WCHAR *mod)
 }
 tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class *copy)
 {
-    WCHAR base[256], ver[256], mod[256];
-    if (!resolve_lookup_name(k, base, 256, ver, 256, mod, 256)) return nullptr;
+    if (k.too_long) return nullptr;
+    WCHAR base[257], ver[257], mod[257];
+    if (!resolve_lookup_name(k, base, 257, ver, 257, mod, 257)) return nullptr;
     auto find_ver = [&](const WCHAR *vn, bool any_module) {
         pthread_mutex_lock(&win_lock);
         tt_class *c = find_class_by_ver_locked(vn, k.inst, any_module);
@@ -776,7 +795,10 @@ static tt_class *class_alloc(const WCHAR *name)
     tt_class *c = *pp;
     if (c) { *pp = c->next; memset((void *)c, 0, sizeof *c); }
     else if (!(c = (tt_class *)calloc(1, sizeof *c))) return nullptr;
-    memcpy(c->name, name, sizeof c->name);
+    size_t nlen = tt_wcslen(name);
+    if (nlen > 256) nlen = 256;
+    if (nlen) memcpy(c->name, name, nlen * sizeof(WCHAR));
+    c->name[nlen] = 0;
     c->atom = atom; c->serial = ++class_serial;
     return c;
 }
@@ -784,13 +806,13 @@ static std::unordered_map<ATOM, std::u16string> leaked_class_atoms;   /* version
 extern "C" BOOL tt_user32_class_atom_name(ATOM atom, WCHAR *buf, size_t cap, size_t *len_out)
 {
     if (!atom || !buf || !cap) return FALSE;
-    WCHAR tmp[256];
+    WCHAR tmp[257];
     size_t n = 0;
     bool found = false;
     pthread_mutex_lock(&win_lock);
     for (tt_class *c = classes; c; c = c->next) {
         if (c->atom == atom) {
-            while (n + 1 < cap && n < 255 && c->name[n]) { tmp[n] = c->name[n]; n++; }
+            while (n + 1 < cap && n < 256 && c->name[n]) { tmp[n] = c->name[n]; n++; }
             found = true;
             break;
         }
@@ -800,7 +822,7 @@ extern "C" BOOL tt_user32_class_atom_name(ATOM atom, WCHAR *buf, size_t cap, siz
         if (it != leaked_class_atoms.end()) {
             n = it->second.size();
             if (n >= cap) n = cap - 1;
-            if (n > 255) n = 255;
+            if (n > 256) n = 256;
             if (n) memcpy(tmp, it->second.data(), n * sizeof(WCHAR));
             found = true;
         }
@@ -895,6 +917,7 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     proc = proc_in(proc);   /* a superclass of a system class: its procedure as GetClassInfo gave it */
     if (wc->cbClsExtra < 0 || wc->cbClsExtra > MAX_CLASS_EXTRA || wc->cbWndExtra < 0 || wc->cbWndExtra > MAX_CLASS_EXTRA) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     class_key k(wc->lpszClassName, unicode, wc->hInstance);
+    if (k.too_long) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     menu_name mn;
     if (!menu_name_from(wc->lpszMenuName, unicode, &mn)) return 0;
     const bool system = dual || fixed >= 0, global = wc->style & 0x4000 /* CS_GLOBALCLASS */;
@@ -909,12 +932,12 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
             return 0;
         }
     }
-    WCHAR base[256], ver[256];
+    WCHAR base[257], ver[257];
     if (system) {
-        size_t n = tt_wcslen(k.name); if (n > 255) n = 255;
+        size_t n = tt_wcslen(k.name); if (n > 256) n = 256;
         memcpy(base, k.name, n * sizeof(WCHAR)); base[n] = 0;
         memcpy(ver, k.name, (n + 1) * sizeof(WCHAR));
-    } else if (!resolve_lookup_name(k, base, 256, ver, 256, nullptr, 0)) {
+    } else if (!resolve_lookup_name(k, base, 257, ver, 257, nullptr, 0)) {
         menu_name_free(mn);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -955,6 +978,7 @@ namespace tt_user32 { void proc_handle_invalidate(WNDPROC p, bool unicode); }
 static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
 {
     class_key k(name, unicode, inst);
+    if (k.too_long) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     DWORD err = 0;
     menu_name mn;
     uint8_t *extra = nullptr;
@@ -965,8 +989,8 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
     tt_class tmp;   /* a system class not used yet exists all the same: registered first, so that it can go */
     bool server = server_class(k.name);
     if (!server && tt_system_class_proc(k.name, &ex, &st, &kind)) find_or_system_class(k, false, &tmp);
-    WCHAR base[256], ver[256];
-    bool resolved = resolve_lookup_name(k, base, 256, ver, 256, nullptr, 0);
+    WCHAR base[257], ver[257];
+    bool resolved = resolve_lookup_name(k, base, 257, ver, 257, nullptr, 0);
     pthread_mutex_lock(&win_lock);
     tt_class *c = resolved ? find_class_by_ver_locked(ver, k.inst, false) : nullptr;
     if (!c || (c->system && server)) err = ERROR_CLASS_DOES_NOT_EXIST;

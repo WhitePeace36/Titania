@@ -14,7 +14,7 @@ static_assert(sizeof(MSG) == (TT_64 ? 48 : 28), "MSG");
 typedef LRESULT (WINAPI *WNDPROC)(HWND, UINT, WPARAM, LPARAM);
 
 typedef struct tt_class {
-    WCHAR name[128];
+    WCHAR name[257];
     ATOM atom;
     WNDPROC proc;
     UINT style;

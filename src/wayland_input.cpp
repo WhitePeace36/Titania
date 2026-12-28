@@ -871,12 +871,13 @@ static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_
     struct tt_wl_window *ww = surface_window(s);
     tt_window *win = ww ? ww->win : NULL;
     if (!s || wl.pointer_focus == ww) { wl.pointer_focus = NULL; wl.pointer_serial = 0; }
+    bool had_buttons = wl.buttons_down != 0;
     wl.buttons_down = 0;
     bool grabbing = wl.grab_ww != NULL;
     if (grabbing) wl.grab_left = true;
     tt_wl_unlock();
     if (win) tt_user_on_pointer_enter(win, false);
-    if (!grabbing && win) tt_user_on_pointer_buttons_lost();   /* the releases go elsewhere */
+    if (!grabbing && (win || had_buttons)) tt_user_on_pointer_buttons_lost();   /* the releases go elsewhere */
 }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
 {
@@ -1013,12 +1014,20 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     wl.last_serial = serial;
     if (ww) { wl.focus_away = false; __atomic_add_fetch(&wl.focus_epoch, 1, __ATOMIC_RELEASE); }
     if (ww && ww->is_popup) {   /* our grabbing menu has the keyboard: keys still go to its owner */
+        struct tt_wl_window *prev = wl.keyboard_focus;
+        tt_window *left = held_leave;
         int depth = 0;
         while (ww->is_popup && ww->parent && depth++ < 16) ww = ww->parent;
         wl.keyboard_focus = ww;
         held_leave = NULL;   /* the program keeps the keyboard */
+        tt_window *owner = ww->win;
+        tt_window *recon = left ? left : (prev && prev->win ? prev->win : owner);
         tt_wl_unlock();
         clip_set_pending(serial);
+        const uint32_t *held = keys ? (const uint32_t *)keys->data : NULL;
+        size_t nheld = keys ? keys->size / sizeof(uint32_t) : 0;
+        if (recon) tt_user_on_keys_lost(recon, held, nheld);
+        if (owner && nheld) tt_user_on_focus_keys(owner, held, nheld);
         return;
     }
     struct tt_wl_window *prev = wl.keyboard_focus;
@@ -1046,6 +1055,7 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     if (lost_prev) ksi_focus_lost(lost_prev);
     sync_idle_inhibit_locked();
     tt_window *win = (!back && ww) ? ww->win : NULL;
+    tt_window *back_win = (back && ww) ? ww->win : NULL;
     tt_wl_unlock();
     clip_set_pending(serial);   /* a selection set without the focus */
     const uint32_t *held = keys ? (const uint32_t *)keys->data : NULL;
@@ -1054,6 +1064,10 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     if (lost_prev) update_inhibit(lost_prev);
     update_inhibit(ww);
     if (left) tt_user_on_keys_lost(left, held, nheld);
+    if (back_win) {
+        if (!left) tt_user_on_keys_lost(back_win, held, nheld);
+        if (nheld) tt_user_on_focus_keys(back_win, held, nheld);
+    }
     if (win) {
         if (!unasked || !tt_user_on_focus_unasked(win)) tt_user_on_focus(win, true);
         if (nheld) tt_user_on_focus_keys(win, held, nheld);   /* held already */
@@ -1852,4 +1866,88 @@ int tt_wl_test_h18a_input(tt_window *w)
     tt_wl_unlock();
     return ok;
 }
+/* Test hook (TITANIA_TEST_HOOKS=1): Hunt 24 P1-1 (grabbing popup open/close key reconcile)
+ * and P1-2 (destroyed-surface ptr_leave releases stuck mouse buttons). Works headless. */
+int tt_wl_test_h24_input(tt_window *w)
+{
+    if (!w) return 0;
+    typedef SHORT (WINAPI *gaks_t)(int);
+    auto gaks = (gaks_t)tt_builtin_lookup("user32", "GetAsyncKeyState");
+    if (!gaks) return 0;
+    int bits = 0;
+    int sv[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return 0;
+    struct wl_display *dpy = wl_display_connect_to_fd(sv[0]);
+    if (!dpy) { close(sv[0]); close(sv[1]); return 0; }
+    struct wl_registry *reg = wl_display_get_registry(dpy);
+    auto *comp = (struct wl_compositor *)wl_registry_bind(reg, 1, &wl_compositor_interface, 4);
+    struct wl_surface *s_top = comp ? wl_compositor_create_surface(comp) : NULL;
+    struct wl_surface *s_pop = comp ? wl_compositor_create_surface(comp) : NULL;
+    if (s_top && s_pop) {
+        struct tt_wl_window top = {}, pop = {};
+        top.win = w; top.shown = true; top.surf_w = top.app_w = 100; top.surf_h = top.app_h = 100; top.surface = s_top;
+        pop.win = w; pop.shown = true; pop.is_popup = true; pop.parent = &top; pop.surface = s_pop;
+        wl_surface_set_user_data(s_top, &top);
+        wl_surface_set_user_data(s_pop, &pop);
+
+        tt_wl_lock();
+        auto *saved_pf = wl.pointer_focus; uint32_t saved_ps = wl.pointer_serial; int saved_bd = wl.buttons_down;
+        auto *saved_gw = wl.grab_ww; bool saved_gl = wl.grab_left;
+        auto *saved_kf = wl.keyboard_focus; bool saved_fa = wl.focus_away;
+        auto *saved_hl = held_leave; bool saved_hd = held_dead;
+        int saved_ng = ngrab; bool saved_kga = keyboard_grabbed_away;
+        wl.grab_ww = NULL; wl.buttons_down = 0;
+        tt_wl_unlock();
+
+        /* Bit 0 (P1-2): ptr_leave with destroyed surface (NULL) while button is held clears VK_LBUTTON */
+        ptr_enter(NULL, NULL, 1, s_top, wl_fixed_from_int(10), wl_fixed_from_int(10));
+        ptr_button(NULL, NULL, 2, 0, 0x110u /* BTN_LEFT */, WL_POINTER_BUTTON_STATE_PRESSED);
+        bool was_down = (gaks(0x01 /* VK_LBUTTON */) & 0x8000) != 0;
+        ptr_leave(NULL, NULL, 3, NULL);
+        tt_wl_lock();
+        int bd_after = wl.buttons_down;
+        tt_wl_unlock();
+        bool still_down = (gaks(0x01 /* VK_LBUTTON */) & 0x8000) != 0;
+        if (was_down && bd_after == 0 && !still_down) bits |= 0x01;
+
+        /* Bit 1 (P1-1 enter): grabbing popup kb_enter reconciles released/newly-held keys */
+        struct wl_array empty, popup_keys, back_keys;
+        wl_array_init(&empty); wl_array_init(&popup_keys); wl_array_init(&back_keys);
+        kb_enter(NULL, NULL, 10, s_top, &empty);
+        uint32_t init_k[2] = { 30u /* KEY_A */, 48u /* KEY_B */ };
+        tt_user_on_focus_keys(w, init_k, 2);
+        bool ab_down = (gaks('A') & 0x8000) && (gaks('B') & 0x8000);
+        tt_wl_lock(); ngrab++; tt_wl_unlock();
+        kb_leave(NULL, NULL, 11, s_top);
+        if (auto *p = (uint32_t *)wl_array_add(&popup_keys, sizeof(uint32_t) * 2)) { p[0] = 48u /* KEY_B */; p[1] = 46u /* KEY_C */; }
+        kb_enter(NULL, NULL, 12, s_pop, &popup_keys);
+        if (ab_down && !(gaks('A') & 0x8000) && (gaks('B') & 0x8000) && (gaks('C') & 0x8000)) bits |= 0x02;
+
+        /* Bit 2 (P1-1 back): dismissing grabbing popup and returning to owner reconciles keys */
+        kb_leave(NULL, NULL, 13, s_pop);
+        tt_wl_lock(); ngrab--; tt_wl_unlock();
+        if (auto *p = (uint32_t *)wl_array_add(&back_keys, sizeof(uint32_t))) *p = 32u /* KEY_D */;
+        kb_enter(NULL, NULL, 14, s_top, &back_keys);
+        if (!(gaks('B') & 0x8000) && !(gaks('C') & 0x8000) && (gaks('D') & 0x8000)) bits |= 0x04;
+
+        tt_user_on_keys_lost(w, NULL, 0);
+        wl_array_release(&empty); wl_array_release(&popup_keys); wl_array_release(&back_keys);
+
+        tt_wl_lock();
+        wl.pointer_focus = saved_pf; wl.pointer_serial = saved_ps; wl.buttons_down = saved_bd;
+        wl.grab_ww = saved_gw; wl.grab_left = saved_gl;
+        wl.keyboard_focus = saved_kf; wl.focus_away = saved_fa;
+        held_leave = saved_hl; held_dead = saved_hd;
+        ngrab = saved_ng; keyboard_grabbed_away = saved_kga;
+        tt_wl_unlock();
+    }
+    if (s_pop) wl_surface_destroy(s_pop);
+    if (s_top) wl_surface_destroy(s_top);
+    if (comp) wl_compositor_destroy(comp);
+    if (reg) wl_registry_destroy(reg);
+    wl_display_disconnect(dpy);
+    close(sv[1]);
+    return bits;
+}
+
 

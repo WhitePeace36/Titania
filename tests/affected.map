@@ -19626,3 +19626,16 @@ src/wldap32.cpp                       ^test_h24_unwind_b2_1440\b
 src/wnf.cpp                           ^test_h24_unwind_b2_1440\b
 src/wpcap.cpp                         ^test_h24_unwind_b2_1440\b
 tests/test_h24_unwind_b2_1440.c       ^test_h24_unwind_b2_1440\b
+# test_h24_wsi_rem_1440: Hunt-24 remaining Wayland/User32/WSI (KWin wlhints L2013, stuck keys/buttons, xproc SEH unwind leaks, remote_frame opaque rollback, 256-WCHAR class names)
+include/user.h                        ^test_h24_wsi_rem_1440\b
+src/user32_internal.h                 ^test_h24_wsi_rem_1440\b
+src/user32.cpp                        ^test_h24_wsi_rem_1440\b
+src/user32_window.cpp                 ^test_h24_wsi_rem_1440\b
+src/user32_xproc.cpp                  ^test_h24_wsi_rem_1440\b
+src/user32_misc.cpp                   ^test_h24_wsi_rem_1440\b
+src/win32u_ext.cpp                    ^test_h24_wsi_rem_1440\b
+src/wayland_surface.cpp               ^test_h24_wsi_rem_1440\b
+src/wayland_input.cpp                 ^test_h24_wsi_rem_1440\b
+src/wayland_foreign.cpp               ^test_h24_wsi_rem_1440\b
+src/wlhints.cpp                       ^test_h24_wsi_rem_1440\b
+tests/test_h24_wsi_rem_1440.c         ^test_h24_wsi_rem_1440\b

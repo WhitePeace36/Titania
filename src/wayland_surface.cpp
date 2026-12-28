@@ -2065,7 +2065,8 @@ static bool attention_locked(struct tt_wl_window *ww)
         if (!a) { xdg_activation_token_v1_destroy(t); return false; }
         ww->attn = a;
         xdg_activation_token_v1_add_listener(a->token, &attn_listener, a);
-        xdg_activation_token_v1_set_surface(a->token, ww->surface);
+        /* Omit set_surface (requestor surface) and set_serial so compositors like KWin treat this as
+         * demands-attention rather than a same-app focus transfer (wlhints L2013). */
         std::string app_id = tt_wl_app_id();
         xdg_activation_token_v1_set_app_id(a->token, app_id.c_str());   /* the toplevels' app_id */
         xdg_activation_token_v1_commit(a->token);
@@ -2095,7 +2096,7 @@ void tt_wl_demand_attention(struct tt_wl_window *ww)
 {
     if (!ww || !wl.ok) return;
     tt_wl_lock();
-    if (!ww->configured) ww->want_attention = true;   /* at its map (activate_mapped) */
+    if (!ww->configured) { ww->want_attention = true; ww->want_focus = false; }   /* at its map (activate_mapped) */
     else demand_attention_locked(ww);
     tt_wl_unlock();
     flush();
@@ -2283,10 +2284,19 @@ static bool activate_mapped(struct tt_wl_window *ww)
      * focused the window instead, and the focus restored it); sync tracks when KWin processed it (P2W-2) */
     if (ww->win && ww->win->minimized) { send_minimized_locked(ww); return true; }
     bool rt_tok = tt_wl_has_runtime_token();
-    if (ww->win && ((ww->win->exstyle & 0x08000000 /* WS_EX_NOACTIVATE */) || ww->passive || tt_window_is_click_through(ww->win)) && !want && !rt_tok) return false;
+    if (ww->win && ((ww->win->exstyle & 0x08000000 /* WS_EX_NOACTIVATE */) || ww->passive || tt_window_is_click_through(ww->win)) && !want && !flash && !rt_tok) return false;
     if (wl.keyboard_focus == ww) return false;
     /* (a WS_EX_NOACTIVATE or click-through window the compositor focused anyway is not one: on Windows it never steals focus on map) */
     struct tt_wl_window *f = wl.keyboard_focus;
+    /* Deferred attention from a denied SetForegroundWindow before map (wl.focus_away or LSFW_LOCK):
+     * deliver it on map even if another window of ours gained focus in between (KWin activating a
+     * prior attention target before this window's first configure, wlhints L2013), unless a newer
+     * SetForegroundWindow succeeded or a startup/runtime token activates ww now. */
+    if (flash && !want) {
+        if (rt_tok && is_tray_placeholder_toplevel(ww)) return false;
+        demand_attention_locked(ww);
+        return true;
+    }
     /* KWR-5: when our process already holds keyboard focus, the compositor focuses newly mapped toplevels itself */
     if (f && !(f->win && ((f->win->exstyle & 0x08000000) || tt_window_is_click_through(f->win))) && !rt_tok) return false;
     /* SDL3/CEF tray menus first map as a throwaway <= 2x2 xdg_toplevel before WM_NCCALCSIZE + resize promotes
@@ -2294,7 +2304,6 @@ static bool activate_mapped(struct tt_wl_window *ww)
     if (rt_tok && is_tray_placeholder_toplevel(ww)) return false;
     if (startup_activate(ww)) return true;
     if (want && focus_request(ww)) return false;
-    if (flash && wl.focus_away) demand_attention_locked(ww);
     return false;
 }
 int tt_wl_activate(struct tt_wl_window *ww)
@@ -2306,8 +2315,8 @@ int tt_wl_activate(struct tt_wl_window *ww)
     else if (ww->is_layer && !ww->layer_note && ww->configured && wl.keyboard_focus != ww && tt_wl_has_runtime_token()) { startup_activate(ww); }
     else if (!ww->top || ww->is_popup || wl.keyboard_focus == ww) {}   /* nothing to ask for */
     else if (!ww->configured) {                                   /* asked for when it is mapped */
-        ww->want_focus = true;
         if (wl.focus_away && !have_startup_token()) r = 0;        /* nothing will be able to ask (review 241 L3) */
+        else { ww->want_focus = true; ww->want_attention = false; }
     }
     else if (tt_wl_has_runtime_token() && is_tray_placeholder_toplevel(ww)) {}
     else if ((wl.keyboard_focus && !tt_wl_has_runtime_token()) ? (focus_request(ww) || startup_activate(ww))

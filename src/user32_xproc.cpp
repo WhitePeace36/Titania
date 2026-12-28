@@ -649,7 +649,9 @@ static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_window *
                     size_t direct = want <= (32u << 20) ? want : 65536u;
                     if (!try_alloc(direct) && (direct <= 65536u || !try_alloc(65536u))) return 0;
                 }
+                tt::UnwindUndo free_buf(buf, [](void *p) { free(p); });
                 LRESULT r = call_wndproc_from(tw, ts->msg, (WPARAM)alloc_cap, (LPARAM)buf, true, MAP_SEND);
+                free_buf.end();
                 ts->xbuf = buf;
                 ts->arg[0] = alloc_cap;
                 return r;
@@ -690,7 +692,9 @@ static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_window *
                 if (!tt::checked_add(alloc_cap, (size_t)1u, &bytes) || !tt::checked_mul(bytes, (size_t)4u, &bytes)) return -1;
                 void *buf = calloc(1, bytes);
                 if (!buf) return -1;
+                tt::UnwindUndo free_buf(buf, [](void *p) { free(p); });
                 LRESULT r = call_wndproc_from(tw, ts->msg, (WPARAM)alloc_cap, (LPARAM)buf, true, MAP_SEND);
+                free_buf.end();
                 ts->xbuf = buf;
                 ts->arg[0] = alloc_cap;
                 return r;
@@ -785,7 +789,9 @@ static LRESULT lbtext_run(tt_sent *s)
     if (item_data_box(w, lb ? 0x0180 : 0x0143)) {
         uint64_t *v = (uint64_t *)calloc(1, 16);
         if (!v) return -1;
+        tt::UnwindUndo free_v(v, [](void *p) { free(p); });
         LRESULT r = call_wndproc_from(w, s->msg, s->w, (LPARAM)v, true, MAP_SEND);
+        free_v.end();
         if (r >= 0) { s->xbuf = v; s->arg[1] = 1; }   /* (zero-extended: calloc) */
         else free(v);
         return r;
@@ -989,6 +995,17 @@ static LRESULT xc_run(tt_sent *s)
         HANDLE bmp = pCdibs(mdc, &bmi, 0 /* DIB_RGB_COLORS */, &bits, NULL, 0);
         if (!bmp || !bits) { if (bmp) pDo(bmp); pDdc(mdc); return FALSE; }
         HANDLE old = pSo(mdc, bmp);
+        struct pw_gdi { HDC mdc; HANDLE bmp, old; so_t pSo; do_t pDo; ddc_t pDdc; };
+        auto *gdi = new (std::nothrow) pw_gdi{ mdc, bmp, old, pSo, pDo, pDdc };
+        if (!gdi) { pSo(mdc, old); pDo(bmp); pDdc(mdc); return FALSE; }
+        auto pw_cleanup = [](void *p) {
+            auto *g = (pw_gdi *)p;
+            g->pSo(g->mdc, g->old);
+            g->pDo(g->bmp);
+            g->pDdc(g->mdc);
+            delete g;
+        };
+        tt::UnwindUndo gdi_guard(gdi, pw_cleanup);   /* at_end=false: GDI cleanup must run on owning thread */
         BOOL ok = pPw(s->hwnd, mdc, flags);
         if (ok && rw > 0 && rh > 0) {
             size_t total = sizeof(xm_print_hdr) + (size_t)pix_bytes;
@@ -1003,9 +1020,8 @@ static LRESULT xc_run(tt_sent *s)
                 ok = FALSE;
             }
         }
-        pSo(mdc, old);
-        pDo(bmp);
-        pDdc(mdc);
+        gdi_guard.end();
+        pw_cleanup(gdi);
         return ok;
     }
     }
@@ -1967,22 +1983,23 @@ void tt_user32::foreign_thread_toplevels(DWORD tid, std::vector<HWND> &out)
 bool tt_user32::foreign_match(const xm_win &w, const void *cls, const void *title, bool unicode)
 {
     if (cls) {
-        WCHAR n[128] = {};
+        WCHAR n[257] = {};
         if ((uintptr_t)cls < 0x10000) {   /* an atom: ours names the class (the system classes' are the same everywhere) */
             tt_class copy;
             if (!find_class_of(cls, NULL, unicode, &copy)) return false;
             memcpy(n, copy.name, sizeof n);
         } else if (unicode) {
             size_t clen = 0;
-            if (!tt_safe_cwcsnlen((const WCHAR *)cls, 4096, &clen) || clen >= 128) return false;
+            if (!tt_safe_cwcsnlen((const WCHAR *)cls, 4096, &clen) || clen > 256) return false;
             if (clen) memcpy(n, cls, clen * sizeof(WCHAR));
             n[clen] = 0;
         } else {
             size_t clen = 0;
-            if (!tt_safe_cstrnlen((const char *)cls, 4096, &clen) || clen >= 256) return false;
+            if (!tt_safe_cstrnlen((const char *)cls, 4096, &clen) || clen > 1024) return false;
             std::string ca((const char *)cls, clen);
-            int wn = tt_acp_to_utf16(ca.c_str(), (int)ca.size(), n, 127);
-            if (wn < 0 || wn >= 128) return false;
+            int wn = ca.empty() ? 0 : tt_acp_to_utf16(ca.c_str(), (int)ca.size(), nullptr, 0);
+            if (wn < 0 || wn > 256) return false;
+            if (wn > 0) tt_acp_to_utf16(ca.c_str(), (int)ca.size(), n, wn);
             n[wn] = 0;
         }
         if (wcscmp_ci(n, w.cls.data())) return false;
