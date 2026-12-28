@@ -233,7 +233,7 @@ static void test_schannel_ntlm(void)
         LONG st = pAcqW(NULL, L"Microsoft Unified Security Protocol Provider", 2, NULL, &sc5, NULL, NULL, &cred, NULL);
         CHECK(st == 0, "SCH_CREDENTIALS multi-TLS_PARAMETERS Acquire st=0x%lx", (unsigned long)st);
         if (st == 0) {
-            /* SetCredentialsAttributes via SFT slot 27 */
+            /* SetCredentialsAttributes via SFT slot 27: KDC_PROXY_SETTINGS (3) is Kerberos/Negotiate-only (Win11 26100) */
             typedef LONG (WINAPI *scred_t)(T_SECH *, ULONG, void *, ULONG);
             T_SFT *sft = pIsiW();
             scred_t pSetCred = sft ? (scred_t)sft->fn[27] : NULL;
@@ -242,8 +242,15 @@ static void test_schannel_ntlm(void)
                 memset(kdc, 0, sizeof kdc);
                 wr16(kdc + 8, 16); wr16(kdc + 10, 8); /* offset 16, len 8 ("kdc1") */
                 memcpy(kdc + 16, L"kdc1", 8);
-                CHECK(pSetCred(&cred, 3 /* KDC_PROXY_SETTINGS */, kdc, sizeof kdc) == 0, "SetCredentialsAttributes KDC_PROXY_SETTINGS");
+                CHECK(pSetCred(&cred, 3 /* KDC_PROXY_SETTINGS */, kdc, sizeof kdc) == (LONG)0x80090302,
+                      "SetCredentialsAttributes KDC_PROXY_SETTINGS rejected on Schannel");
                 CHECK(pSetCred(&cred, 0x68 /* UI_INFO */, kdc, 4) == 0, "SetCredentialsAttributes UI_INFO");
+                T_SECH kcred = {0};
+                if (pAcqW(NULL, L"Kerberos", 2, NULL, NULL, NULL, NULL, &kcred, NULL) == 0) {
+                    CHECK(pSetCred(&kcred, 3 /* KDC_PROXY_SETTINGS */, kdc, sizeof kdc) == 0,
+                          "SetCredentialsAttributes KDC_PROXY_SETTINGS accepted on Kerberos");
+                    pFreeC(&kcred);
+                }
                 T_SECH badh = { 0xDEAD, 0xBEEF };
                 CHECK(pSetCred(&badh, 3, kdc, sizeof kdc) == (LONG)0x80090301, "SetCredentialsAttributes invalid handle");
             }
@@ -252,26 +259,76 @@ static void test_schannel_ntlm(void)
             st = pIscW(&cred, NULL, L"alpn.example.com", 0x100 | 0x80000, 0, 0x10, NULL, 0, &ctx, &od, &attr, NULL);
             CHECK(st == 0x00090312 && ob.pvBuffer && ob.cbBuffer > 50, "Multi-TLS_PARAMETERS ClientHello st=0x%lx len=%lu", (unsigned long)st, (unsigned long)ob.cbBuffer);
             if (ob.pvBuffer) {
-                /* Verify ClientHello wire bytes carry both ALPN tokens "h2" and "http/1.1" */
+                /* Win11 26100: TLS_PARAMETERS::rgstrAlpnIds scopes restrictions and does NOT emit ClientHello ALPN without SECBUFFER_APPLICATION_PROTOCOLS */
                 int has_h2 = 0, has_h1 = 0;
                 const BYTE *b = (const BYTE *)ob.pvBuffer;
                 for (ULONG i = 0; i + 3 <= ob.cbBuffer; i++)
                     if (b[i] == 2 && b[i + 1] == 'h' && b[i + 2] == '2') has_h2 = 1;
                 for (ULONG i = 0; i + 9 <= ob.cbBuffer; i++)
                     if (b[i] == 8 && memcmp(b + i + 1, "http/1.1", 8) == 0) has_h1 = 1;
-                CHECK(has_h2 && has_h1, "Multi-TLS_PARAMETERS ClientHello embeds h2=%d http/1.1=%d ALPN", has_h2, has_h1);
+                CHECK(!has_h2 && !has_h1, "Multi-TLS_PARAMETERS pInput=NULL omits ALPN (h2=%d http/1.1=%d)", has_h2, has_h1);
                 pFcb(ob.pvBuffer);
             }
-            /* SetContextAttributesW DTLS_MTU + APPLICATION_PROTOCOL + CLIENT_SPECIFIED_TARGET */
+            /* Caller-supplied SECBUFFER_APPLICATION_PROTOCOLS emits ALPN into ClientHello */
+            {
+                BYTE alpn_buf[32];
+                memset(alpn_buf, 0, sizeof alpn_buf);
+                /* SEC_APPLICATION_PROTOCOLS: ProtocolListsSize(4), ProtocolList{ Ext=2(4), Size=12(2), "\2h2\x08http/1.1" } */
+                wr32(alpn_buf + 0, 18);
+                wr32(alpn_buf + 4, 2 /* SecApplicationProtocolNegotiationExt_ALPN */);
+                wr16(alpn_buf + 8, 12);
+                alpn_buf[10] = 2; memcpy(alpn_buf + 11, "h2", 2);
+                alpn_buf[13] = 8; memcpy(alpn_buf + 14, "http/1.1", 8);
+                T_SECBUF ib_a = { 22, 18 /* SECBUFFER_APPLICATION_PROTOCOLS */, alpn_buf };
+                T_SECBD id_a = { 0, 1, &ib_a };
+                T_SECBUF ob_a = { 0, 2, NULL }; T_SECBD od_a = { 0, 1, &ob_a };
+                T_SECH ctx_a = {0}; ULONG attr_a = 0;
+                LONG st_a = pIscW(&cred, NULL, L"alpn.example.com", 0x100 | 0x80000, 0, 0x10, &id_a, 0, &ctx_a, &od_a, &attr_a, NULL);
+                int has_h2 = 0, has_h1 = 0;
+                if (st_a == 0x00090312 && ob_a.pvBuffer) {
+                    const BYTE *b = (const BYTE *)ob_a.pvBuffer;
+                    for (ULONG i = 0; i + 3 <= ob_a.cbBuffer; i++)
+                        if (b[i] == 2 && b[i + 1] == 'h' && b[i + 2] == '2') has_h2 = 1;
+                    for (ULONG i = 0; i + 9 <= ob_a.cbBuffer; i++)
+                        if (b[i] == 8 && memcmp(b + i + 1, "http/1.1", 8) == 0) has_h1 = 1;
+                    pFcb(ob_a.pvBuffer);
+                }
+                CHECK(st_a == 0x00090312 && has_h2 && has_h1, "SECBUFFER_APPLICATION_PROTOCOLS ClientHello embeds h2=%d http/1.1=%d", has_h2, has_h1);
+                if (ctx_a.dwLower || ctx_a.dwUpper) pDelC(&ctx_a);
+            }
+            /* Win11 26100: 0x6B (KEYING_MATERIAL) & 0x1C rejected on TLS; SECPKG_ATTR_DTLS_MTU (0x22) supported on DTLS only */
             WORD mtu = 1350, got_mtu = 0;
-            CHECK(pScaW(&ctx, 0x6B /* DTLS_MTU */, &mtu, sizeof mtu) == 0, "SetContextAttributesW DTLS_MTU");
-            CHECK(pQcaW(&ctx, 0x6B, &got_mtu) == 0 && got_mtu == 1350, "QueryContextAttributesW DTLS_MTU=%u", (unsigned)got_mtu);
+            CHECK(pScaW(&ctx, 0x6B /* KEYING_MATERIAL */, &mtu, sizeof mtu) == (LONG)0x80090302, "SetContextAttributesW 0x6B unsupported");
+            CHECK(pQcaW(&ctx, 0x6B, &got_mtu) == (LONG)0x80090301, "QueryContextAttributesW 0x6B pre-handshake invalid handle");
+            CHECK(pScaW(&ctx, 0x22 /* SECPKG_ATTR_DTLS_MTU */, &mtu, sizeof mtu) == (LONG)0x80090302, "SetContextAttributesW DTLS_MTU rejected on TLS");
             BYTE ap[264]; memset(ap, 0, sizeof ap); ap[8] = 2; ap[9] = 'h'; ap[10] = '2';
             CHECK(pScaW(&ctx, 0x23 /* APPLICATION_PROTOCOL */, ap, sizeof ap) == 0, "SetContextAttributesW APPLICATION_PROTOCOL");
             const WCHAR *tgt = L"new.example.com";
-            CHECK(pScaW(&ctx, 0x1C /* CLIENT_SPECIFIED_TARGET */, (void *)&tgt, sizeof tgt) == 0, "SetContextAttributesW CLIENT_SPECIFIED_TARGET");
+            CHECK(pScaW(&ctx, 0x1C, (void *)&tgt, sizeof tgt) == (LONG)0x80090302, "SetContextAttributesW 0x1C unsupported");
             const char *tgt_a = "ansi.example.com";
-            CHECK(pScaA(&ctx, 0x1C /* CLIENT_SPECIFIED_TARGET */, (void *)&tgt_a, sizeof tgt_a) == 0, "SetContextAttributesA CLIENT_SPECIFIED_TARGET");
+            CHECK(pScaA(&ctx, 0x1C, (void *)&tgt_a, sizeof tgt_a) == (LONG)0x80090302, "SetContextAttributesA 0x1C unsupported");
+            /* Real DTLS context supports SECPKG_ATTR_DTLS_MTU (0x22 = 34) */
+            {
+                BYTE dtls_cred4[80];
+                memset(dtls_cred4, 0, sizeof dtls_cred4);
+                wr32(dtls_cred4, 4); /* SCHANNEL_CRED_VERSION */
+                size_t ptr = sizeof(void *);
+                size_t off_prot = 8 + ptr + ptr + 4 + (ptr == 8 ? 4 : 0) + ptr + 4 + (ptr == 8 ? 4 : 0) + ptr;
+                wr32(dtls_cred4 + off_prot, 0x00020000u /* SP_PROT_DTLS1_2_CLIENT */);
+                T_SECH dcred = {0}, dctx = {0};
+                if (pAcqW(NULL, L"Microsoft Unified Security Protocol Provider", 2, NULL, dtls_cred4, NULL, NULL, &dcred, NULL) == 0) {
+                    T_SECBUF dob = { 0, 2, NULL }; T_SECBD dod = { 0, 1, &dob };
+                    ULONG dattr = 0;
+                    if (pIscW(&dcred, NULL, L"dtls.example.com", 0x100 | 0x400 /* ALLOC|DATAGRAM */, 0, 0x10, NULL, 0, &dctx, &dod, &dattr, NULL) == 0x00090312) {
+                        if (dob.pvBuffer) pFcb(dob.pvBuffer);
+                        WORD dmtu = 1350, dgot = 0;
+                        CHECK(pScaW(&dctx, 0x22 /* SECPKG_ATTR_DTLS_MTU */, &dmtu, sizeof dmtu) == 0, "DTLS SetContextAttributesW DTLS_MTU");
+                        CHECK(pQcaW(&dctx, 0x22, &dgot) == 0 && dgot == 1350, "DTLS QueryContextAttributesW DTLS_MTU=%u", (unsigned)dgot);
+                        pDelC(&dctx);
+                    }
+                    pFreeC(&dcred);
+                }
+            }
             pDelC(&ctx);
             pFreeC(&cred);
         }

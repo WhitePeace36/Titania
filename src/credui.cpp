@@ -1074,7 +1074,19 @@ struct SSPI_CREDUI_CONTEXT_ {
 };
 static_assert(sizeof(SSPI_CREDUI_CONTEXT_VECTOR_) == 8, "SEC_WINNT_CREDUI_CONTEXT_VECTOR ABI size");
 static_assert(sizeof(SSPI_BYTE_VECTOR_) == 8, "SEC_WINNT_AUTH_BYTE_VECTOR ABI size");
+static_assert(sizeof(SSPI_MARSHALED_CONTEXT_) == 52, "CREDUIWIN_MARSHALED_CONTEXT ABI size");
 static_assert(sizeof(SSPI_CREDUI_CONTEXT_) == (sizeof(void *) == 8 ? 48 : 24), "SEC_WINNT_CREDUI_CONTEXT ABI size");
+
+bool is_known_marshaled_struct_type(const BYTE g[16])
+{
+    /* CREDUIWIN_STRUCTURE_TYPE_SSPIPFC ({3c3e93d9-d96b-49b5-94a7-458592088337}) and
+     * SSPIPFC_STRUCTURE_TYPE_CREDUI_CONTEXT ({c2fffe6f-503d-4c3d-a95e-bce821213d44}) */
+    static const BYTE k_struct_types[2][16] = {
+        { 0xd9, 0x93, 0x3e, 0x3c, 0x6b, 0xd9, 0xb5, 0x49, 0x94, 0xa7, 0x45, 0x85, 0x92, 0x08, 0x83, 0x37 },
+        { 0x6f, 0xfe, 0xff, 0xc2, 0x3d, 0x50, 0x3d, 0x4c, 0xa9, 0x5e, 0xbc, 0xe8, 0x21, 0x21, 0x3d, 0x44 },
+    };
+    return memcmp(g, k_struct_types[0], 16) == 0 || memcmp(g, k_struct_types[1], 16) == 0;
+}
 
 bool is_known_sspi_cred_type(const BYTE g[16])
 {
@@ -1228,7 +1240,8 @@ static WINAPI ULONG tt_SspiUnmarshalCredUIContext(const BYTE *MarshaledCredUICon
         SSPI_MARSHALED_CONTEXT_ mc{};
         memcpy(&mc, snap.data(), sizeof mc);
         size_t data_end = 0;
-        if (mc.cbHeaderLength >= sizeof(SSPI_MARSHALED_CONTEXT_) &&
+        if (is_known_marshaled_struct_type(mc.StructureType) &&
+            mc.cbHeaderLength >= sizeof(SSPI_MARSHALED_CONTEXT_) &&
             mc.cbHeaderLength <= snap.size() &&
             tt::checked_add((size_t)mc.MarshaledDataOffset, (size_t)mc.MarshaledDataLength, &data_end) &&
             data_end <= snap.size() &&

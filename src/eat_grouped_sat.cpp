@@ -2723,6 +2723,12 @@ static WINAPI BOOL tt_CredBackupCredentials(HANDLE tok, const WCHAR *path, void 
             return FALSE;
         }
     }
+    /* Win11 26100: privilege check precedes empty-path / key-buffer validation (GLE=5). */
+    extern bool tt_privilege_enabled(DWORD luid);
+    if (!tt_privilege_enabled(17u /* SeBackupPrivilege */)) {
+        tt_set_last_error(ERR_ACCESS_DENIED_);
+        return FALSE;
+    }
     if (p.empty() || (cb_key > 0 && (!key || !tt_mem_readable(key, cb_key)))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;

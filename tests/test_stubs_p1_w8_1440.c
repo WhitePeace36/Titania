@@ -621,9 +621,18 @@ static void test_eat_grouped_sat(const WCHAR *tmp_dir)
         CHECK(!pCredBak(NULL, bak_path, key, sizeof(key), 0) && GetLastError() == ERROR_ACCESS_DENIED,
               "CredBackupCredentials(NULL tok) err=%lu", (unsigned long)GetLastError());
         HANDLE hTok = NULL;
-        CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok) && hTok != NULL, "OpenProcessToken");
+        CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, &hTok) && hTok != NULL, "OpenProcessToken");
+        TOKEN_PRIVILEGES tp = {0};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        CHECK(hTok && LookupPrivilegeValueW(NULL, L"SeBackupPrivilege", &tp.Privileges[0].Luid) &&
+              AdjustTokenPrivileges(hTok, FALSE, &tp, 0, NULL, NULL), "enable SeBackupPrivilege");
         CHECK(pCredBak(hTok, bak_path, key, sizeof(key), 0), "CredBackupCredentials");
-        if (hTok) CloseHandle(hTok);
+        if (hTok) {
+            tp.Privileges[0].Attributes = 0;
+            AdjustTokenPrivileges(hTok, FALSE, &tp, 0, NULL, NULL);
+            CloseHandle(hTok);
+        }
 
         CHECK(CredDeleteW(tgt, CRED_TYPE_GENERIC, 0), "CredDeleteW before restore");
         PCREDENTIALW chk = NULL;

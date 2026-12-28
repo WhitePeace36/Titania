@@ -1178,6 +1178,7 @@ static void test_credui_sspi_context(void)
     CHECK(pUnmarshal && pUpdate && pGet, "9: credui SSPI exports present");
     if (!pUnmarshal || !pUpdate || !pGet) return;
 
+    static const GUID struct_type_sspipfc = { 0x3c3e93d9, 0xd96b, 0x49b5, { 0x94, 0xa7, 0x45, 0x85, 0x92, 0x08, 0x83, 0x37 } };
     static const GUID cred_type_password = { 0x28bfc32f, 0x10f6, 0x4738, { 0x98, 0xd1, 0x1a, 0xc0, 0x61, 0xdf, 0x71, 0x6a } };
     static const GUID cred_type_unknown  = { 0x11111111, 0x2222, 0x3333, { 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb } };
 
@@ -1195,6 +1196,10 @@ static void test_credui_sspi_context(void)
     memcpy(marshaled + sizeof *mc, payload, sizeof payload);
 
     TT_CREDUI_CONTEXT *ctx = NULL;
+    /* Win11 26100: unrecognized StructureType (e.g. SEC_WINNT_AUTH_DATA_TYPE_PASSWORD) -> SEC_E_INVALID_TOKEN */
+    CHECK(pUnmarshal(marshaled, (ULONG)(sizeof *mc + sizeof payload), &ctx) == (SECURITY_STATUS)0x80090308 && ctx == NULL,
+          "9: SspiUnmarshalCredUIContext rejects non-SSPIPFC StructureType");
+    mc->StructureType = struct_type_sspipfc;
     CHECK(pUnmarshal(marshaled, (ULONG)(sizeof *mc + sizeof payload), &ctx) == SEC_E_OK && ctx != NULL,
           "9: SspiUnmarshalCredUIContext succeeds");
     if (ctx) {

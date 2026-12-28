@@ -170,14 +170,25 @@ static void test_cred_backup(void)
           "CredBackup(bogus tok) err=%lu", (unsigned long)GetLastError());
 
     HANDLE hTok = NULL;
-    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok) && hTok != NULL, "OpenProcessToken");
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, &hTok) && hTok != NULL, "OpenProcessToken");
     if (hTok) {
         BYTE key[8] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+        /* Win11 26100: without backup privilege enabled, empty path fails ERROR_ACCESS_DENIED (5) first */
+        SetLastError(0);
+        CHECK(!pBak(hTok, L"", key, sizeof(key), 0) && GetLastError() == ERROR_ACCESS_DENIED,
+              "CredBackup(tok unpriv, empty) err=%lu", (unsigned long)GetLastError());
+        TOKEN_PRIVILEGES tp = {0};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        CHECK(LookupPrivilegeValueW(NULL, L"SeBackupPrivilege", &tp.Privileges[0].Luid) &&
+              AdjustTokenPrivileges(hTok, FALSE, &tp, 0, NULL, NULL), "enable SeBackupPrivilege");
         SetLastError(0);
         CHECK(!pBak(hTok, L"", key, sizeof(key), 0) && GetLastError() == ERROR_INVALID_PARAMETER,
-              "CredBackup(tok, empty) err=%lu", (unsigned long)GetLastError());
+              "CredBackup(tok priv, empty) err=%lu", (unsigned long)GetLastError());
         CHECK(pBak(hTok, bak_path, key, sizeof(key), 0), "CredBackup(tok, valid path) err=%lu", (unsigned long)GetLastError());
         CHECK(pRes(bak_path, key, sizeof(key), 0), "CredRestore(valid path) err=%lu", (unsigned long)GetLastError());
+        tp.Privileges[0].Attributes = 0;
+        AdjustTokenPrivileges(hTok, FALSE, &tp, 0, NULL, NULL);
         DeleteFileW(bak_path);
         CloseHandle(hTok);
     }
