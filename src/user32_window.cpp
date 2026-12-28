@@ -2026,31 +2026,38 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     }
     if ((how == DESTROY_CALL || how == DESTROY_THREAD_END) && !w->destroy_sent) {
         if (tt_is_child(w) && w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)) {
-            if (messages && focus_within(h) && w->parent) {
+            if (messages && queue_focus_within(w, h) && w->parent) {
                 if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed && !pw->destroying) {
                     tt_SetFocus(w->parent);
                     if (!tt_window_get(h) || w->destroyed) return TRUE;
                 }
             }
         } else {
-            if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
-                clear_warp_lock(true);
+            bool glob_act = (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h);
+            bool loc_act = !glob_act && messages && (queue_active_window(w) == h);
+            if (glob_act || loc_act) {
+                if (glob_act) clear_warp_lock(true);
                 tt_window *next_w = nullptr;
                 if (messages && w->owner) {
                     tt_window *ow = tt_window_get(w->owner);
                     if (ow && ow != w && tt_can_activate_window(ow) && ow->visible && ow->thread == w->thread)
                         next_w = ow;
                 }
-                if (!next_w) next_w = next_active_zorder(w, !messages, true);
-                if (!next_w) next_w = next_active_zorder(w, !messages, false);
-                activate_change(next_w);
-                if (!tt_window_get(h) || w->destroyed) return TRUE;
-                if (!__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)) {
-                    tt_wnf_foreground(false);
-                    update_pointer_mode();
+                if (!next_w) next_w = next_active_zorder(w, glob_act && !messages, true);
+                if (!next_w) next_w = next_active_zorder(w, glob_act && !messages, false);
+                if (glob_act) {
+                    activate_change(next_w);
+                    if (!tt_window_get(h) || w->destroyed) return TRUE;
+                    if (!__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)) {
+                        tt_wnf_foreground(false);
+                        update_pointer_mode();
+                    }
+                } else {
+                    activate_local_change(w, next_w);
+                    if (!tt_window_get(h) || w->destroyed) return TRUE;
                 }
             }
-            if (messages && focus_within(h)) {
+            if (messages && queue_focus_within(w, h)) {
                 tt_SetFocus(NULL);
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
             }
@@ -2092,7 +2099,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     /* Win11: if parent's WM_SETFOCUS bounced focus back into the dying child, re-shift to parent
      * before WM_DESTROY and again before WM_NCDESTROY (msg.c:4403,4622,4677,4865). */
     if (how == DESTROY_CALL && !w->destroy_sent && messages && tt_is_child(w) &&
-        w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX) && focus_within(h)) {
+        w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX) && queue_focus_within(w, h)) {
         if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed && !pw->destroying) {
             tt_SetFocus(w->parent);
             if (!tt_window_get(h) || w->destroyed) return TRUE;
@@ -2102,7 +2109,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
         send_destroy(w);
     }
     if (how == DESTROY_CALL && messages && tt_is_child(w) &&
-        w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX) && focus_within(h)) {
+        w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX) && queue_focus_within(w, h)) {
         if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed && !pw->destroying) {
             tt_SetFocus(w->parent);
             if (!tt_window_get(h) || w->destroyed) return TRUE;
@@ -2575,7 +2582,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                       (show && (w->overlay || w->wl_popup || w->message_only || (w->exstyle & 0x08000000u) || (w->style & WS_DISABLED)));
         if (no_act) sf |= SWP_NOACTIVATE;
         if (!show || tt_is_child(w) || cmd == 4) sf |= SWP_NOZORDER;
-        if (!show && !tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h) sf |= SWP_NOACTIVATE;
+        if (!show && !tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h && queue_active_window(w) != h) sf |= SWP_NOACTIVATE;
         if (show == was) {   /* SW_SHOWNA on already visible window: WM_WINDOWPOSCHANGING only */
             WINDOWPOS p = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, sf };
             send(WM_WINDOWPOSCHANGING, 0, (LPARAM)&p);
@@ -2585,23 +2592,29 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
         if (!show && was) {
             if (tt_is_child(w) && w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)) {
-                if (focus_within(h)) {
-                    if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed) tt_SetFocus(w->parent);
+                if (queue_focus_within(w, h)) {
+                    if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed) queue_set_focus(w, w->parent);
                     if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
                 }
-            } else if (!tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
-                clear_warp_lock(false);
-                tt_window *next_w = nullptr;
-                if (w->owner) {
-                    tt_window *ow = tt_window_get(w->owner);
-                    if (ow && ow != w && tt_can_activate_window(ow) && ow->visible && !ow->minimized)
-                        next_w = ow;
+            } else if (!tt_is_child(w)) {
+                bool glob_act = (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h);
+                bool loc_act = !glob_act && (queue_active_window(w) == h);
+                if (glob_act || loc_act) {
+                    if (glob_act) clear_warp_lock(false);
+                    tt_window *next_w = nullptr;
+                    if (w->owner) {
+                        tt_window *ow = tt_window_get(w->owner);
+                        if (ow && ow != w && tt_can_activate_window(ow) && ow->visible && !ow->minimized &&
+                            (glob_act || ow->thread == w->thread))
+                            next_w = ow;
+                    }
+                    if (!next_w) next_w = next_active_zorder(w, glob_act, true);
+                    if (!next_w) next_w = next_active_zorder(w, glob_act, false);
+                    if (next_w && !next_w->destroyed) set_zorder(next_w, (HWND)0 /* HWND_TOP */, false, nullptr);
+                    if (glob_act) activate_change(next_w);
+                    else activate_local_change(w, next_w);
+                    if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
                 }
-                if (!next_w) next_w = next_active_zorder(w, true, true);
-                if (!next_w) next_w = next_active_zorder(w, true, false);
-                if (next_w && !next_w->destroyed) set_zorder(next_w, (HWND)0 /* HWND_TOP */, false, nullptr);
-                activate_change(next_w);
-                if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
             }
         }
         if (show && w->need_size && tt_window_get(h) && !w->destroyed) send_create_size(w, true);
@@ -2617,8 +2630,8 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     }
     if ((want_min && was && was_min) || (want_max && was && was_max))
         return 0x18;
-    if (want_min && !was_min && !tt_is_child(w) && focus_within(h)) {
-        tt_SetFocus(NULL);
+    if (want_min && !was_min && !tt_is_child(w) && queue_focus_within(w, h)) {
+        queue_set_focus(w, NULL);
         if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
     }
 
@@ -2722,28 +2735,34 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
 
     if (w->minimized && !was_min) {
         if (tt_is_child(w) && w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)) {
-            if (focus_within(h) && w->parent) {
-                if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed) tt_SetFocus(w->parent);
+            if (queue_focus_within(w, h) && w->parent) {
+                if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed) queue_set_focus(w, w->parent);
             }
         } else {
-            HWND cur_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
-            bool owned_active = (cur_act == h);
-            if (!owned_active && cur_act && (cmd == SW_MINIMIZE || cmd == 7 || cmd == 11)) {
-                tt_window *aw = tt_window_get(cur_act);
+            auto is_h_or_owned = [&](HWND a) -> bool {
+                if (a == h) return true;
+                if (!a || !(cmd == SW_MINIMIZE || cmd == 7 || cmd == 11)) return false;
+                tt_window *aw = tt_window_get(a);
                 for (int d = 0; aw && d < 32 && aw->owner; d++) {
-                    if (aw->owner == h) { owned_active = true; break; }
+                    if (aw->owner == h) return true;
                     aw = tt_window_get(aw->owner);
                 }
-            }
-            if (owned_active) {
-                clear_warp_lock(true);
+                return false;
+            };
+            HWND glob_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+            bool glob_owned = is_h_or_owned(glob_act);
+            HWND loc_act = glob_owned ? NULL : queue_active_window(w);
+            bool loc_owned = !glob_owned && is_h_or_owned(loc_act);
+            if (glob_owned || loc_owned) {
+                if (glob_owned) clear_warp_lock(true);
                 if (cmd == SW_MINIMIZE || cmd == 7 || cmd == 11) {
                     if (!(w->exstyle & 0x8u)) set_zorder(w, (HWND)1 /* HWND_BOTTOM */, false, nullptr);
-                    tt_window *next_w = next_active_zorder(w, true, true);
+                    tt_window *next_w = next_active_zorder(w, glob_owned, true);
                     if (next_w && !next_w->destroyed) set_zorder(next_w, (HWND)0 /* HWND_TOP */, false, nullptr);
-                    activate_change(next_w);
-                } else if (cmd == SW_SHOWMINIMIZED && focus_within(h)) {
-                    tt_SetFocus(NULL);
+                    if (glob_owned) activate_change(next_w);
+                    else activate_local_change(tt_window_get(loc_act), next_w);
+                } else if (cmd == SW_SHOWMINIMIZED && queue_focus_within(w, h)) {
+                    queue_set_focus(w, NULL);
                 }
             }
         }
@@ -2884,6 +2903,8 @@ WINAPI BOOL tt_user32::tt_EnableWindow(HWND h, BOOL e)
                 tt_window *fw = tt_window_get(cur_focus);
                 if (fw && fw->thread && same_input_queue((DWORD)tt_ensure_thread()->tid, (DWORD)fw->thread->tid))
                     tt_SetFocus(nullptr);
+            } else if (queue_bg_focus_window(w) == h) {
+                queue_set_focus(w, nullptr);
             }
             if (!(w = tt_window_get(h)) || w->destroyed) return !was;
         }
@@ -3148,11 +3169,16 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
         if (old_ww) tt_wl_sync_gl_children(old_ww);
         window_event(0x800Fu /* EVENT_OBJECT_PARENTCHANGE */, w);
         if (!tt_window_get(h) || w->destroyed) return NULL;
-        if (new_parent && tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
-            tt_window *next_w = next_active_zorder(w, true, true);
-            if (!next_w) next_w = next_active_zorder(w, true, false);
-            activate_change(next_w);
-            if (!tt_window_get(h) || w->destroyed) return NULL;
+        if (new_parent && tt_is_child(w)) {
+            bool glob_act = (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h);
+            bool loc_act = !glob_act && (queue_active_window(w) == h);
+            if (glob_act || loc_act) {
+                tt_window *next_w = next_active_zorder(w, glob_act, true);
+                if (!next_w) next_w = next_active_zorder(w, glob_act, false);
+                if (glob_act) activate_change(next_w);
+                else activate_local_change(w, next_w);
+                if (!tt_window_get(h) || w->destroyed) return NULL;
+            }
         }
     }
     set_window_pos_internal(h, (HWND)0 /* HWND_TOP */, (int)rx, (int)ry, 0, 0, SWP_NOSIZE, changed);

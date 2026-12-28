@@ -590,6 +590,11 @@ static inline LONG_PTR extra_read(tt_window *w, int idx, size_t n)
 void zlist_sync_locked(tt_window *w);
 bool set_zorder(tt_window *w, HWND after, bool no_owner_zorder = false, std::vector<HWND> *owned_notified = nullptr);
 void activate_change(tt_window *nw, bool click_active = false);
+void activate_local_change(tt_window *prev_w, tt_window *next_w);
+HWND queue_active_window(tt_window *w);
+HWND queue_bg_focus_window(tt_window *w);
+bool queue_focus_within(tt_window *w, HWND top);
+void queue_set_focus(tt_window *w, HWND to);
 void activate_app(tt_thread *t, bool on, DWORD other_tid);   /* WM_ACTIVATEAPP to every top-level window of the thread */
 WINAPI BOOL set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move, bool check_unlinked = true);
 void placement_forget(HWND h);

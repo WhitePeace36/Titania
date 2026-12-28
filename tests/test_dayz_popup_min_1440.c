@@ -82,6 +82,36 @@ typedef struct {
 
 static HWND g_min_create_shadow = NULL;
 
+typedef struct {
+    HANDLE ready, go, done;
+    HWND win;
+    HWND focus_after;
+} XThreadMinCtx;
+
+static DWORD WINAPI xthread_min_worker(void *arg)
+{
+    XThreadMinCtx *c = (XThreadMinCtx *)arg;
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    c->win = CreateWindowExW(0, L"DayZPopLogCls", L"BgMinW", WS_OVERLAPPEDWINDOW,
+                             40, 40, 120, 100, NULL, NULL, hi, NULL);
+    ShowWindow(c->win, SW_SHOWNOACTIVATE);
+    SetFocus(c->win);
+    SetEvent(c->ready);
+    while (WaitForSingleObject(c->go, 0) != WAIT_OBJECT_0) {
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        MsgWaitForMultipleObjects(1, &c->go, FALSE, 20, QS_ALLINPUT);
+    }
+    {
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    }
+    c->focus_after = GetFocus();
+    DestroyWindow(c->win);
+    SetEvent(c->done);
+    return 0;
+}
+
 static void pump(void)
 {
     MSG m;
@@ -501,6 +531,103 @@ static void test_minimize_restore_and_suspend(HINSTANCE hi, BOOL have_wl)
           (void *)GetActiveWindow(), (void *)p2);
     DestroyWindow(p1);
     DestroyWindow(p2);
+
+    /* 4b. Background / !fg_allowed (desktop_fg, or KWin focus_away after minimize) thread-local active transitions:
+     * SW_MINIMIZE with active owned popup, SW_HIDE, SetParent to child, and DestroyWindow must advance
+     * GetActiveWindow() locally without stealing global GetForegroundWindow(). */
+    HWND bp1 = CreateWindowExW(0, L"DayZPopLogCls", L"BP1", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 20, 20, 120, 100, NULL, NULL, hi, NULL);
+    HWND bp2 = CreateWindowExW(0, L"DayZPopLogCls", L"BP2", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 160, 20, 120, 100, NULL, NULL, hi, NULL);
+    HWND bp3 = CreateWindowExW(0, L"DayZPopLogCls", L"BP3", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 300, 20, 120, 100, NULL, NULL, hi, NULL);
+    HWND bpop = CreateWindowExW(0, L"DayZPopLogCls", L"BPop", WS_POPUP | WS_VISIBLE, 30, 30, 60, 60, bp1, NULL, hi, NULL);
+    SetForegroundWindow(GetDesktopWindow());
+    SetActiveWindow(bpop);
+    CHECK(GetActiveWindow() == bpop && GetForegroundWindow() == NULL, "bg active bpop with NULL fg (act=%p fg=%p)",
+          (void *)GetActiveWindow(), (void *)GetForegroundWindow());
+    ShowWindow(bp1, SW_MINIMIZE);
+    CHECK(!IsWindowVisible(bpop) && GetActiveWindow() == bp3 && GetForegroundWindow() == NULL,
+          "bg owner SW_MINIMIZE activates next top-level without stealing fg (act=%p want=%p fg=%p)",
+          (void *)GetActiveWindow(), (void *)bp3, (void *)GetForegroundWindow());
+    ShowWindow(bp3, SW_HIDE);
+    CHECK(GetActiveWindow() == bp2 && GetForegroundWindow() == NULL,
+          "bg SW_HIDE activates bp2 without stealing fg (act=%p want=%p fg=%p)",
+          (void *)GetActiveWindow(), (void *)bp2, (void *)GetForegroundWindow());
+    ShowWindow(bp3, SW_SHOWNOACTIVATE);
+    SetWindowLongPtrW(bp2, GWL_STYLE, GetWindowLongPtrW(bp2, GWL_STYLE) | WS_CHILD);
+    SetParent(bp2, bp3);
+    CHECK(GetActiveWindow() == bp3 && GetForegroundWindow() == NULL,
+          "bg SetParent to child activates bp3 without stealing fg (act=%p want=%p fg=%p)",
+          (void *)GetActiveWindow(), (void *)bp3, (void *)GetForegroundWindow());
+    DestroyWindow(bpop);
+    ShowWindow(bp1, SW_SHOWNOACTIVATE);
+    SetActiveWindow(bp3);
+    DestroyWindow(bp3);
+    CHECK(GetActiveWindow() == bp1 && GetForegroundWindow() == NULL,
+          "bg DestroyWindow activates bp1 without stealing fg (act=%p want=%p fg=%p)",
+          (void *)GetActiveWindow(), (void *)bp1, (void *)GetForegroundWindow());
+
+    /* 4c. Review follow-ups: DestroyWindow(bg_child), EnableWindow(bg_win/bg_parent, FALSE),
+     * cross-thread ShowWindow(bg_win, SW_MINIMIZE), and stale kb_enter+kb_leave on reused wl_surface */
+    HWND bchild = CreateWindowExW(0, L"BUTTON", L"BBtn", WS_CHILD | WS_VISIBLE, 8, 8, 50, 22, bp1, NULL, hi, NULL);
+    SetFocus(bchild);
+    CHECK(GetFocus() == bchild, "bg child focused under desktop_fg (got=%p)", (void *)GetFocus());
+    /* Disabling parent keeps child focus (Win11 parity, test_user32_win_msg_1434:320) */
+    EnableWindow(bp1, FALSE);
+    CHECK(GetFocus() == bchild, "bg EnableWindow(parent, FALSE) keeps child focus (got=%p)", (void *)GetFocus());
+    EnableWindow(bp1, TRUE);
+    /* Disabling focused window itself clears bg focus */
+    EnableWindow(bchild, FALSE);
+    CHECK(GetFocus() == NULL, "bg EnableWindow(focused, FALSE) clears bg focus (got=%p)", (void *)GetFocus());
+    EnableWindow(bchild, TRUE);
+    SetFocus(bchild);
+    DestroyWindow(bchild);
+    CHECK(GetFocus() == bp1, "bg DestroyWindow(child) restores focus to parent (got=%p want=%p)",
+          (void *)GetFocus(), (void *)bp1);
+    DestroyWindow(bp1);
+
+    /* Cross-thread ShowWindow(bg_win, SW_MINIMIZE) must preserve caller's foreground focus and clear bg focus */
+    HWND fg_caller = CreateWindowExW(0, L"DayZPopLogCls", L"FgCaller", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                     60, 60, 140, 100, NULL, NULL, hi, NULL);
+    SetForegroundWindow(GetDesktopWindow());
+    XThreadMinCtx xc = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL),
+                         CreateEventW(NULL, TRUE, FALSE, NULL), NULL, (HWND)(LONG_PTR)1 };
+    HANDLE xth = CreateThread(NULL, 0, xthread_min_worker, &xc, 0, NULL);
+    WaitForSingleObject(xc.ready, 5000);
+    CHECK(xc.win != NULL, "xthread bg_win created");
+    SetForegroundWindow(fg_caller);
+    SetFocus(fg_caller);
+    ShowWindow(xc.win, SW_MINIMIZE);
+    CHECK(GetFocus() == fg_caller, "cross-thread SW_MINIMIZE preserves caller focus (got=%p want=%p)",
+          (void *)GetFocus(), (void *)fg_caller);
+    SetEvent(xc.go);
+    WaitForSingleObject(xc.done, 5000);
+    CHECK(xc.focus_after == NULL, "cross-thread SW_MINIMIZE cleared bg thread focus (got=%p)", (void *)xc.focus_after);
+    CloseHandle(xth);
+    CloseHandle(xc.ready); CloseHandle(xc.go); CloseHandle(xc.done);
+
+    /* Stale kb_enter + kb_leave on a hidden window reusing its wl_surface must restore wl.focus_away and deactivate w1 */
+    if (have_wl && p_hints) {
+        HWND w1 = CreateWindowExW(0, L"DayZPopLogCls", L"StaleW1", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                  40, 40, 160, 120, NULL, NULL, hi, NULL);
+        HWND hp = CreateWindowExW(0, L"DayZPopLogCls", L"StaleHid", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                  220, 40, 140, 100, NULL, NULL, hi, NULL);
+        pump_ms(80);
+        CHECK(p_hints(w1, 12) >= 0, "kb_enter(w1) succeeded");
+        pump_ms(20);
+        ShowWindow(hp, SW_HIDE);
+        /* In one batch: kb_leave(w1) + stale kb_enter(hp) -> held_dead=true, w1 stays active, hp not focused */
+        CHECK(p_hints(hp, 0x7000) == 1, "kb_leave(w1)+stale kb_enter(hp) batch ran");
+        pump_ms(20);
+        CHECK(GetActiveWindow() != hp, "stale kb_enter on hidden hp did not activate hp");
+        /* Subsequent stale kb_leave(hp) must resolve held_dead -> wl.focus_away == 1 and deactivate w1 */
+        CHECK(p_hints(hp, 11) == 1, "stale kb_leave(hp) restored wl.focus_away == 1");
+        pump_ms(40);
+        CHECK(GetActiveWindow() != w1, "stale kb_leave(hp) deactivated w1 (act=%p)", (void *)GetActiveWindow());
+        CHECK(p_hints(fg_caller, 12) == 0, "restore focus to fg_caller");
+        pump_ms(20);
+        DestroyWindow(hp);
+        DestroyWindow(w1);
+    }
+    DestroyWindow(fg_caller);
 }
 
 static void test_wpf_dropdown_popup_contract(HINSTANCE hi, BOOL have_wl)

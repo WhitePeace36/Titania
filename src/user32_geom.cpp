@@ -1247,6 +1247,7 @@ static inline void set_thread_active(tt_window *w, HWND val)
         for (DWORD tid : tids) if (tid != wtid) thread_active_set(tid, val);
     }
 }
+static HWND thread_active_get(DWORD tid);
 static HWND bg_focus_get_queue(DWORD tid);
 static HWND bg_focus_swap_queue(DWORD tid, HWND nh);
 static void embed_capture_note(HWND o);
@@ -1372,6 +1373,68 @@ static void queue_async_fg(tt_window *target, bool activate, bool send_app, DWOR
 void tt_user32::activate_change(tt_window *nw, bool click_active)
 {
     activate_change_impl(nw, click_active, false);
+}
+/* Thread-local active transition when this queue does not hold global foreground (never touches active_hwnd). */
+void tt_user32::activate_local_change(tt_window *prev_w, tt_window *next_w)
+{
+    HWND prev = prev_w ? prev_w->hwnd : NULL;
+    HWND nh = (next_w && !next_w->destroyed) ? next_w->hwnd : NULL;
+    if (prev == nh) return;
+    tt_window *ref_w = (next_w && !next_w->destroyed) ? next_w : prev_w;
+    if (!ref_w || !ref_w->thread) return;
+    DWORD qtid = (DWORD)ref_w->thread->tid;
+    auto clear_prev_bg_focus = [&]() {
+        HWND old_f = bg_focus_get_queue(qtid);
+        if (!old_f) return;
+        tt_window *ofw = tt_window_get(old_f);
+        if (!prev || !ofw || ofw->hwnd == prev || is_descendant(ofw, prev)) {
+            bg_focus_swap_queue(qtid, NULL);
+            if (ofw && !ofw->destroyed) send_notify(old_f, WM_KILLFOCUS, 0, 0);
+            tt_imm_focus_changed(old_f, NULL);
+        }
+    };
+    if (prev_w && !prev_w->destroyed) {
+        set_thread_active(prev_w, NULL);
+        if (!prev_w->destroying || prev_w->thread != tt_current()) {
+            send_notify(prev, WM_NCACTIVATE, FALSE, (LPARAM)nh);
+            if (tt_window *pw2 = tt_window_get(prev); pw2 && !pw2->destroyed)
+                send_notify(prev, WM_ACTIVATE, pw2->minimized ? 0x10000 : 0 /* WA_INACTIVE */, (LPARAM)nh);
+        }
+        /* Re-entrant activation inside WM_NCACTIVATE/WM_ACTIVATE already chose a new active window. */
+        if (thread_active_get(qtid) != NULL) return;
+    }
+    if (!nh) {
+        clear_prev_bg_focus();
+        return;
+    }
+    next_w = tt_window_get(nh);
+    if (!next_w || next_w->destroyed) { clear_prev_bg_focus(); return; }
+    set_thread_active(next_w, nh);
+    send_notify(nh, WM_NCACTIVATE, TRUE, (LPARAM)prev);
+    next_w = tt_window_get(nh);
+    if (!next_w || next_w->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == nh || thread_active_get(qtid) != nh) return;
+    send_notify(nh, WM_ACTIVATE, (next_w->minimized ? 0x10000u : 0u) | 1u, (LPARAM)prev);
+    next_w = tt_window_get(nh);
+    if (!next_w || next_w->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == nh || thread_active_get(qtid) != nh) return;
+    if (next_w->minimized || next_w->message_only || !next_w->enabled || (next_w->style & WS_DISABLED)) {
+        clear_prev_bg_focus();
+        return;
+    }
+    if (focus_within(nh)) return;
+    HWND cf = bg_focus_get_queue(qtid);
+    tt_window *cfw = cf ? tt_window_get(cf) : nullptr;
+    if (cf != nh && (!cfw || !is_descendant(cfw, nh))) {
+        HWND of = bg_focus_swap_queue(qtid, nh);
+        if (of && of != nh) {
+            if (tt_window *ofw = tt_window_get(of); ofw && !ofw->destroyed)
+                send_notify(of, WM_KILLFOCUS, (WPARAM)nh, 0);
+        }
+        if (tt_window *nfw = tt_window_get(nh); nfw && !nfw->destroyed) {
+            client_event(EVENT_OBJECT_FOCUS_, nfw);
+            send_notify(nh, WM_SETFOCUS, (WPARAM)of, 0);
+        }
+        tt_imm_focus_changed(of, nh);
+    }
 }
 /* to_tid: no window is active for now, one of this other thread of the program is next */
 static void activate_change_impl(tt_window *nw, bool click_active, bool from_async, DWORD to_tid)
@@ -2135,6 +2198,55 @@ static WINAPI TT_NOSP HWND tt_GetActiveWindow(void)
     return get_active_window_slow(h, w);
 }
 HWND tt_user32::get_active_window(void) { return tt_GetActiveWindow(); }
+HWND tt_user32::queue_active_window(tt_window *w)
+{
+    if (!w || !w->thread) return NULL;
+    if (w->thread == tt_current()) return tt_GetActiveWindow();
+    return thread_active_get((DWORD)w->thread->tid);
+}
+HWND tt_user32::queue_bg_focus_window(tt_window *w)
+{
+    if (!w || !w->thread) return NULL;
+    return bg_focus_get_queue((DWORD)w->thread->tid);
+}
+bool tt_user32::queue_focus_within(tt_window *w, HWND top)
+{
+    if (focus_within(top)) return true;
+    if (!w || !w->thread) return false;
+    HWND x = bg_focus_get_queue((DWORD)w->thread->tid);
+    for (int d = 0; d < 1024 && x; d++) {
+        if (x == top) return true;
+        tt_window *cw = tt_window_get(x);
+        if (!cw || !tt_is_child(cw)) return false;
+        x = cw->parent;
+    }
+    return false;
+}
+void tt_user32::queue_set_focus(tt_window *w, HWND to)
+{
+    if (!w || !w->thread) return;
+    if (own_input_queue(w)) { tt_SetFocus(to); return; }
+    DWORD qtid = (DWORD)w->thread->tid;
+    if (to) {
+        tt_window *tw = tt_window_get(to);
+        if (!tw || tw->destroyed || !tw->enabled || (tw->style & WS_DISABLED) || tw->message_only) return;
+    }
+    HWND of = bg_focus_swap_queue(qtid, to);
+    if (of == to) return;
+    if (of) {
+        if (tt_window *ofw = tt_window_get(of); ofw && !ofw->destroyed)
+            send_notify(of, WM_KILLFOCUS, (WPARAM)to, 0);
+    }
+    if (to) {
+        if (tt_window *nfw = tt_window_get(to); nfw && !nfw->destroyed) {
+            client_event(EVENT_OBJECT_FOCUS_, nfw);
+            send_notify(to, WM_SETFOCUS, (WPARAM)of, 0);
+        }
+    } else {
+        client_event(EVENT_OBJECT_FOCUS_, nullptr);
+    }
+    tt_imm_focus_changed(of, to);
+}
 static inline bool fg_owned_by_me(HWND cur_act)
 {
     if (cur_act) {

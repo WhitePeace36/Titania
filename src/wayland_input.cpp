@@ -1009,6 +1009,7 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
 {
     tt_wl_lock();
     struct tt_wl_window *ww = surface_window(s);
+    if (ww && !ww->shown) ww = NULL;   /* stale enter on a hidden window reusing its wl_surface */
     wl.last_serial = serial;
     if (ww) { wl.focus_away = false; __atomic_add_fetch(&wl.focus_epoch, 1, __ATOMIC_RELEASE); }
     if (ww && ww->is_popup) {   /* our grabbing menu has the keyboard: keys still go to its owner */
@@ -1124,7 +1125,7 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     tt_wl_lock();
     stop_repeat();
     struct tt_wl_window *ww = surface_window(s);
-    if (!ww || ww->is_popup) {
+    if (!ww || ww->is_popup || ((!ww->shown || held_dead) && wl.keyboard_focus != ww)) {
         if (held_leave && held_dead) { held_dead = false; wl.focus_away = held_shown; __atomic_store_n(&pending_layer_leave_count, 1, __ATOMIC_RELEASE); }
         if (ngrab == 0 && keyboard_grabbed_away) mark_grab_focus_loss_locked();
         tt_wl_unlock();
