@@ -15,6 +15,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
+#include "util/io_threads.h"
 #include "util/rwlock.h"
 #include "util/unwind_lock.h"
 #include <sched.h>
@@ -219,7 +220,7 @@ void weak_drain(const void *key)
     uint32_t own = tt_pin_count(st);
     st->waiters++;
     while (st->count > own && !tt_process_only_exiter())
-        pthread_cond_wait(&st->cv, &st->mu);
+        tt_cond_wait_look(&st->cv, &st->mu);
     st->waiters--;
 }
 
@@ -685,7 +686,7 @@ public:
             tt::ScopedLock l(lock_);
             while (committed_ && free_.empty() && !tt_process_only_exiter()) {
                 if (flags & 4 /* AM_GBF_NOWAIT */) { hr = VFW_E_TIMEOUT; break; }
-                pthread_cond_wait(&cond_, &lock_);
+                tt_cond_wait_look(&cond_, &lock_);
             }
             if (hr == S_OK && (!committed_ || free_.empty())) hr = VFW_E_NOT_COMMITTED;
             if (hr == S_OK) {

@@ -19370,3 +19370,8 @@ src/p2_web_ifaces.cpp                ^test_h23_c3b_s5_1440\b
 src/p2_web_mshtml_classes.cpp        ^test_h23_c3b_s5_1440\b
 src/mshtml_dom.cpp                   ^test_h23_c3b_s5_1440\b
 tests/test_h23_c3b_s5_1440.c         ^test_h23_c3b_s5_1440\b
+# test_h23_c3b_tail_1440: Bug Hunt 23 Class 3B final 3 tt_cond_wait_look sites + S124-SIB-WINSPOOL-1780
+src/dshow_base.cpp                    ^test_h23_c3b_tail_1440\b
+src/mfwriter.cpp                      ^test_h23_c3b_tail_1440\b
+src/winspool.cpp                      ^test_h23_c3b_tail_1440\b
+tests/test_h23_c3b_tail_1440.c        ^test_h23_c3b_tail_1440\b

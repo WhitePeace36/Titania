@@ -202,7 +202,7 @@ static void test_printer_driver(void)
     SetLastError(0xdeadbeef);
     CHECK(!GetPrinterDriverA(h, "NoSuchEnv", 2, NULL, 0, &need) && GetLastError() == ERROR_INVALID_ENVIRONMENT);
     SetLastError(0xdeadbeef);
-    CHECK(!GetPrinterDriverW(h, NULL, 2, NULL, 0, NULL) && GetLastError() == RPC_X_NULL_REF_POINTER);
+    CHECK(!GetPrinterDriverW(h, NULL, 2, NULL, 0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
     CHECK(!GetPrinterDriverW(h, NULL, 2, NULL, 128, &need) && GetLastError() == ERROR_INVALID_USER_BUFFER);
     /* L6: invalid handle / level / env must not clobber caller buffer */

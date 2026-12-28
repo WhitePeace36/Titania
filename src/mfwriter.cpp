@@ -1091,7 +1091,7 @@ public:
         pthread_mutex_unlock(&lock_);
         for (;;) {
             pthread_mutex_lock(&lock_);
-            while (ops_.empty() && !quit_ && !tt_process_only_exiter()) pthread_cond_wait(&cond_, &lock_);
+            while (ops_.empty() && !quit_ && !tt_process_only_exiter()) tt_cond_wait_look(&cond_, &lock_);
             if (quit_ || ops_.empty()) {
                 exited_ = true;
                 worker_undo.end();
