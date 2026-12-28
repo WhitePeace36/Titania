@@ -77,6 +77,7 @@ DEPS    ?= deps
 # (bundled copy first, then the host's)
 DEPS_SSL  := $(wildcard $(DEPS)/openssl/$(ARCH)/lib/libssl.a $(DEPS)/openssl/$(ARCH)/lib/libcrypto.a)
 DEPS_LIBS := $(foreach l,libicuuc libicui18n libxml2,$(firstword $(wildcard $(DEPS)/lib/$(ARCH)/$(l).so.*)))
+DEPS_XSLT := $(firstword $(wildcard $(DEPS)/lib/$(ARCH)/libxslt.so.*))
 SSL_PC    := $(if $(word 2,$(DEPS_SSL)),,libcrypto libssl)
 DEPS_XKB  := $(wildcard $(DEPS)/xkbcommon/$(ARCH)/lib/libxkbcommon.a)
 XKB_PC    := $(if $(DEPS_XKB),,xkbcommon)
@@ -150,7 +151,7 @@ endif
 # objects rebuild when the bundled headers/libraries change or the build switches between them and the host's (either
 # way): the stamp records the active mode and is made again only when it differs, so unchanged builds stay no-ops, for
 # make -n too (with FORCE always there, make -n took every object for outdated: 1 s and a list of 700 compiles)
-DEPS_MODE := $(SSL_PC)|$(XKB_PC)|$(XMLICU_PC)|$(wildcard $(FFMPEG_INC)/libavcodec/avcodec.h)|$(STACK_CLASH)
+DEPS_MODE := $(SSL_PC)|$(XKB_PC)|$(XMLICU_PC)|$(wildcard $(FFMPEG_INC)/libavcodec/avcodec.h)|$(STACK_CLASH)|$(HB_INC)|$(filter -DTT_HAVE_FFMPEG,$(CXXFLAGS))|$(CFLAGS)|$(ARCHFLAGS)
 $(BUILD)/.deps-mode: $(if $(subst x$(DEPS_MODE)x,,x$(file <$(BUILD)/.deps-mode)x),FORCE) | $(BUILD)
 	@printf '%s\n' '$(DEPS_MODE)' > $@
 FORCE:
@@ -199,6 +200,7 @@ GLU_CC  := $(wildcard third_party/glu/libnurbs/*/*.cc)
 GLU_OBJS := $(GLU_C:third_party/glu/wine/%.c=$(BUILD)/glu/%.o) $(GLU_CC:third_party/glu/libnurbs/%.cc=$(BUILD)/glu/%.o)
 OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o) $(BUILD)/seh_asm.o $(PROTO_C:%.c=%.o) $(GLU_OBJS)
 $(OBJS): $(DEPS_SSL) $(DEPS_XKB) $(DEPS_LIBS) $(wildcard $(FFMPEG_INC)/libavcodec/version_major.h) $(BUILD)/.deps-mode
+$(BUILD)/msxml.o: $(DEPS_XSLT)
 
 # plain `make` builds the runtime for $(ARCH) (default x86_64); `make all` builds everything
 .DEFAULT_GOAL := runtime
@@ -242,7 +244,7 @@ $(BUILD)/titania: $(OBJS) $(BUILD)/hostlibs_stubs.o src/unixlib.dynlist $(DEPS_S
 
 # Static -nostdlib ELF preloader (64-bit wine64-preloader, 32-bit wine-preloader) + wine64/wine hard link to titania,
 # for EOS Easy Anti-Cheat (docs/ANTICHEAT.md): PR_SET_NAME runs before ld-linux maps libc.so.6.
-$(BUILD)/$(PRELOADER): src/wine_preloader.c | $(BUILD)
+$(BUILD)/$(PRELOADER): src/wine_preloader.c Makefile | $(BUILD)
 	$(CC) $(PRELOADER_CFLAGS) -o $@.tmp $< $(PRELOADER_LDFLAGS)
 	mv -f $@.tmp $@
 $(BUILD)/$(WINELOADER): $(BUILD)/titania
@@ -363,7 +365,7 @@ $(BUILD)/timezones.o: $(BUILD)/timezones.inc
 VK_CORE := third_party/vulkan/vulkan/vulkan_core.h
 # i386: stdcall thunks with Windows <-> Linux struct layout conversion (gen_vulkan32.py)
 VK_GEN  := $(if $(filter i386,$(ARCH)),gen/gen_vulkan32.py,gen/gen_vulkan.py)
-$(BUILD)/vk_thunks.inc: gen/gen_vulkan.py gen/gen_vulkan32.py $(VK_CORE) | $(BUILD)
+$(BUILD)/vk_thunks.inc: gen/gen_vulkan.py gen/gen_vulkan32.py $(VK_CORE) $(wildcard third_party/vulkan/vk_video/*.h) | $(BUILD)
 	python3 $(VK_GEN) $(VK_CORE) $@
 $(BUILD)/vulkan.o: $(BUILD)/vk_thunks.inc src/vulkan32.h
 GL_H    := /usr/include/GL/gl.h
@@ -374,8 +376,10 @@ $(BUILD)/opengl.o: $(BUILD)/gl_thunks.inc
 
 # protocol XML: prefer vendored third_party/protocols (e.g. color-management-v1 v2 on older wayland-protocols), else system wayland-protocols
 proto_xml = $(firstword $(wildcard third_party/protocols/$(1).xml $(WLPROTO)/*/*/$(1).xml))
-$(BUILD)/proto/kde-output-order-v1-client-protocol.h $(BUILD)/proto/kde-output-order-v1-protocol.c: third_party/protocols/kde-output-order-v1.xml
-$(BUILD)/proto/wlr-layer-shell-unstable-v1-client-protocol.h $(BUILD)/proto/wlr-layer-shell-unstable-v1-protocol.c: third_party/protocols/wlr-layer-shell-unstable-v1.xml
+define proto_dep
+$(BUILD)/proto/$(1)-client-protocol.h $(BUILD)/proto/$(1)-protocol.c: $(call proto_xml,$(1))
+endef
+$(foreach p,$(PROTO_NAMES),$(eval $(call proto_dep,$(p))))
 $(BUILD)/proto/%-client-protocol.h: | $(BUILD)/proto
 	$(WLSCAN) client-header $(call proto_xml,$*) $@.tmp && mv -f $@.tmp $@
 $(BUILD)/proto/%-protocol.c: | $(BUILD)/proto
@@ -1538,14 +1542,14 @@ $(BUILD)/tests/redist_msxml.exe: tests/redist_msxml.c tests/redist_msxml_srv.c |
 $(BUILD)/tests/unload.exe: tests/unload.c $(BUILD)/tests/unload_dll.dll $(BUILD)/tests/unload_fwd.dll $(BUILD)/tests/unload_cyc_a.dll $(BUILD)/tests/unload_cyc_b.dll $(BUILD)/tests/unload_fc_a.dll $(BUILD)/tests/unload_fc_b.dll $(BUILD)/tests/unload_fc_c.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 # a cycle: unload_cyc_a.dll and unload_cyc_b.dll import each other, through import libraries dlltool makes first
-$(BUILD)/tests/libunload_cyc_%.a: | $(BUILD)/tests
+$(BUILD)/tests/libunload_cyc_%.a: Makefile | $(BUILD)/tests
 	printf 'LIBRARY unload_cyc_%s.dll\nEXPORTS\ncyc_%s\n' $* $* > $(@:.a=.def) && $(DLLTOOL) -d $(@:.a=.def) -l $@
 $(BUILD)/tests/unload_cyc_a.dll: tests/unload_cyc.c $(BUILD)/tests/libunload_cyc_b.a | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -DSELF=a -DPEER=b -o $@ $< -L$(BUILD)/tests -lunload_cyc_b
 $(BUILD)/tests/unload_cyc_b.dll: tests/unload_cyc.c $(BUILD)/tests/libunload_cyc_a.a | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -DSELF=b -DPEER=a -o $@ $< -L$(BUILD)/tests -lunload_cyc_a
 # a failed load in a cycle: unload_fc_a.dll imports b and the missing x (b first), b imports a and c, c imports b
-$(BUILD)/tests/libunload_fc_%.a: | $(BUILD)/tests
+$(BUILD)/tests/libunload_fc_%.a: Makefile | $(BUILD)/tests
 	printf 'LIBRARY unload_fc_%s.dll\nEXPORTS\nfc_%s\n' $* $* > $(@:.a=.def) && $(DLLTOOL) -d $(@:.a=.def) -l $@
 $(BUILD)/tests/unload_fc_a.dll: tests/unload_fc.c $(BUILD)/tests/libunload_fc_b.a $(BUILD)/tests/libunload_fc_x.a | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -DSELF=a -DIMP1=b -DIMP2=x -o $@ $< -L$(BUILD)/tests -lunload_fc_b -lunload_fc_x

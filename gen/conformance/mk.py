@@ -175,9 +175,73 @@ def cmd_def(spec, arch, module, for_dll):
     print('\n'.join(out))
 
 
+_IDL_REF_RE = re.compile(r'^[ \t]*(?:#[ \t]*include[ \t]*[<"]([^">]+)[>"]|import[ \t]+([^;\n]+))', re.M)
+_INC_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^">]+)[>"]', re.M)
+_RC_RES_RE = re.compile(
+    r'^[ \t]*\S+[ \t]+(\S+)[ \t]+(?:(?:PRELOAD|LOADONCALL|FIXED|MOVEABLE|DISCARDABLE|PURE|IMPURE|SHARED|NONSHARED)[ \t]+)*'
+    r'(?:"([^"\n]+)"|([^\s{},;"\n]+))[ \t]*(?://.*|/\*.*\*/)?$', re.M)
+_RC_BLOCK_TYPES = frozenset({'DIALOG', 'DIALOGEX', 'MENU', 'MENUEX', 'STRINGTABLE', 'ACCELERATORS',
+                             'VERSIONINFO', 'LANGUAGE', 'DESIGNINFO', 'TEXTINCLUDE', 'STYLE', 'CAPTION',
+                             'FONT', 'CLASS', 'EXSTYLE', 'CHARACTERISTICS', 'VERSION'})
+
+
+def scan_deps(path, dirs, cache, active=None):
+    """Transitive imported/included/embedded source dependencies of an .idl, .rc, or header file."""
+    key = (path, dirs)
+    if key in cache:
+        return cache[key], False
+    if active is None:
+        active = set()
+    if path in active or not exists(path):
+        return (), path in active
+    active.add(path)
+    here = os.path.dirname(path)
+    search = (here,) + dirs if here and here not in dirs else dirs
+    text = read(path)
+    ext = os.path.splitext(path)[1].lower()
+    names = []
+    if ext == '.idl':
+        for inc, imp in _IDL_REF_RE.findall(text):
+            if inc:
+                names.append(inc)
+            else:
+                names.extend(re.findall(r'"([^"]+)"', imp))
+    elif ext == '.rc':
+        names = _INC_RE.findall(text)
+        for rtype, qf, uf in _RC_RES_RE.findall(text):
+            if rtype.upper() not in _RC_BLOCK_TYPES:
+                names.append(qf or uf)
+    else:
+        names = _INC_RE.findall(text)
+    found, seen_local, cycled = [], set(), False
+    for n in names:
+        n = n.replace('\\', '/')
+        if not n or ' ' in n or '\t' in n:
+            continue
+        for d in search:
+            cand = os.path.normpath(d + '/' + n) if d else os.path.normpath(n)
+            if cand != path and exists(cand):
+                if cand not in seen_local:
+                    seen_local.add(cand)
+                    found.append(cand)
+                    if cand.endswith(('.idl', '.h', '.rh', '.rc', '.inc')):
+                        sub, cyc = scan_deps(cand, dirs, cache, active)
+                        cycled = cycled or cyc
+                        for s in sub:
+                            if s != path and s not in seen_local:
+                                seen_local.add(s)
+                                found.append(s)
+                break
+    active.remove(path)
+    res = tuple(found)
+    if not cycled:
+        cache[key] = res
+    return res, cycled
+
+
 class Rules:
     def __init__(self, arch, out):
-        self.arch, self.out, self.lines, self.libs, self.goals = arch, out, [], {}, {}
+        self.arch, self.out, self.lines, self.libs, self.goals, self.dep_cache = arch, out, [], {}, {}, {}
         cc = TRIPLE[arch] + '-gcc'
         gccinc = subprocess.run([cc, '-print-file-name=include'], capture_output=True, text=True, check=True).stdout.strip()
         inc = '-I%s/include -I%s/include -I%s/include -I%s/include/msvcrt' % (BASE, out, WINE, WINE)
@@ -203,7 +267,9 @@ class Rules:
         idls = [i for i in idls if pragma('%s/include/%s.idl' % (WINE, i)) != {'install'}]
         self.headers = ['%s/include/%s.h' % (out, i) for i in idls] + [out + '/include/ntverp.h']
         for i in idls:
-            self.rule('%s/include/%s.h' % (out, i), '%s/include/%s.idl' % (WINE, i),
+            p = '%s/include/%s.idl' % (WINE, i)
+            deps = ' '.join((p,) + scan_deps(p, (WINE + '/include',), self.dep_cache)[0])
+            self.rule('%s/include/%s.h' % (out, i), deps,
                       '$(WIDL) -h -o $@ $(IDLFLAGS) -I%s/include -I%s/include $<' % (out, WINE), headers=False)
         self.rule(out + '/include/ntverp.h', WINE + '/include/ntverp.h.in',
                   "sed -e 's,@bindir@,,g' -e 's,@PACKAGE_STRING@,Wine,g' -e 's,@PACKAGE_VERSION@,0,g' $< > $@", headers=False)
@@ -255,7 +321,7 @@ class Rules:
         if not static:
             if not exists(spec):
                 spec = d + '/' + os.path.basename(d).removesuffix('.dll') + '.spec'
-            self.rule(a[:-2] + '.def', spec, '$(MK) def $< %s %s > $@' % (self.arch, module), headers=False)
+            self.rule(a[:-2] + '.def', spec + ' gen/conformance/mk.py', '$(MK) def $< %s %s > $@' % (self.arch, module), headers=False)
             self.rule(a, ' '.join([a[:-2] + '.def'] + objs), 'rm -f $@; $(DLLTOOL) -k -d $< -l $@ --temp-prefix $@'
                       + (' && $(AR) rcs $@ ' + ' '.join(objs) if objs else ''), headers=False)
         else:
@@ -285,16 +351,18 @@ class Rules:
         flags = '%s %s %s %s' % (warn, inc, extra, crt_define(imports))
         if is_crt(v['TESTDLL'][0].removesuffix('.dll')):
             flags += ' -fno-builtin'
+        inc_dirs = tuple(dict.fromkeys([src] + parents + [WINE + '/include', BASE + '/include']))
         objs, idl_headers, units, proxies, sources, generated = [], [], [], [], [], []
         for s in v['SOURCES']:
             p = source_file(src, v, s)
             base, ext = os.path.splitext(s)
             if ext == '.idl':
                 words = pragma(p)
+                idl_deps = ' '.join((p,) + scan_deps(p, inc_dirs, self.dep_cache)[0])
                 idl = ' '.join(['$(IDLFLAGS)', inc, '$(INC)', extra] + v.get('EXTRAIDLFLAGS', [])
                                + v.get(base + '_EXTRAIDLFLAGS', []) + [p])
                 def widl(to, opt):
-                    self.rule(to, p, '$(WIDL) %s -o $@ %s' % (opt, idl))
+                    self.rule(to, idl_deps, '$(WIDL) %s -o $@ %s' % (opt, idl))
                     idl_headers.append(to)
                 if words <= {'header', 'winmd'} or any(re.search(r'[<"]%s\.h[>"]' % re.escape(base), read(source_file(src, v, x)))
                                                        for x in v['SOURCES'] if x.endswith('.c')):
@@ -314,14 +382,18 @@ class Rules:
                     widl(tlb, '-t')
                     # widl's _l.res: the typelib as resource TYPELIB 1, or the number of "#pragma makedep typelib"'s file
                     res = '%s/%s_l.res' % (t, base)
-                    self.rule(res, p, '$(WIDL) -t -o $@ %s' % idl)
+                    self.rule(res, idl_deps, '$(WIDL) -t -o $@ %s' % idl)
                     self.rule(res + '.o', res, '$(WINDRES) -J res -O coff -i $< -o $@')
                     objs.append(res + '.o')
             elif ext == '.c':
                 sources.append((base, p))
             elif ext == '.rc':
                 o = '%s/%s.rc.o' % (t, base)
-                self.rule(o, p, '$(WINDRES) -O coff -i $< -o $@ %s $(INC) $(RCFLAGS) %s' % (inc, extra))
+                rc_deps = ' '.join((p,) + scan_deps(p, inc_dirs, self.dep_cache)[0])
+                self.rule(o, rc_deps, '$(WINDRES) -O coff -i $< -o $@ %s $(INC) $(RCFLAGS) %s '
+                          '--preprocessor-arg=-MMD --preprocessor-arg=-MP --preprocessor-arg=-MF --preprocessor-arg=$@.d '
+                          '--preprocessor-arg=-MT --preprocessor-arg=$@' % (inc, extra))
+                self.add('-include %s.d' % o)
                 if not any(b == base and 'testdll' in pragma(q) for b, q in
                            ((x[:-2], source_file(src, v, x)) for x in v['SOURCES'] if x.endswith('.c'))):
                     objs.append(o)
@@ -380,7 +452,7 @@ class Rules:
             if not any(f.startswith('-Wl,--entry') for f in extra) and '-nostartfiles' not in extra:
                 args.append('-Wl,--entry=' + ('_DllMainCRTStartup@12' if self.arch == 'i386' else 'DllMainCRTStartup'))
         if exists(spec):
-            self.rule(dll + '.def', spec, '$(MK) def $< %s %s dll > $@' % (self.arch, base + ext), headers=False)
+            self.rule(dll + '.def', spec + ' gen/conformance/mk.py', '$(MK) def $< %s %s dll > $@' % (self.arch, base + ext), headers=False)
             deps.append(dll + '.def')
             args.append(dll + '.def')
         if exists(source_file(src, v, base + '.rc')):

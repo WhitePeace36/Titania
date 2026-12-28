@@ -122,14 +122,19 @@ $(FUZZ_BUILD)/obj:
 $(FUZZ_BUILD)/obj/%.o: src/%.cpp $(wildcard include/*.h src/*.h) | $(FUZZ_BUILD)/obj
 	$(FUZZ_CXX) $(FUZZ_FLAGS) -fsanitize=fuzzer-no-link -MMD -MP -c -o $@ $<
 $(FUZZ_BUILD)/obj/fuzz_stubs.o: tests/fuzz/fuzz_stubs.cpp tests/fuzz/fuzz_common.h | $(FUZZ_BUILD)/obj
-	$(FUZZ_CXX) $(FUZZ_FLAGS) -c -o $@ $<
+	$(FUZZ_CXX) $(FUZZ_FLAGS) -MMD -MP -c -o $@ $<
 .SECONDEXPANSION:
 $(FUZZ_BUILD)/%_fuzz: tests/fuzz/%_fuzz.cpp tests/fuzz/fuzz_common.h $(FUZZ_BUILD)/obj/fuzz_stubs.o $$(call fuzz_objs,$$*) $(wildcard include/*.h src/*.h)
 	$(FUZZ_CXX) $(FUZZ_FLAGS) -fsanitize=fuzzer -MMD -MP -MF $@.d -o $@ $< $(call fuzz_objs,$*) $(FUZZ_BUILD)/obj/fuzz_stubs.o $(FUZZ_LDFLAGS_$*) $(FUZZ_LIBS)
 -include $(wildcard $(FUZZ_BUILD)/*.d $(FUZZ_BUILD)/obj/*.d)
 SAFE_UTIL_FLAGS := -std=gnu++20 -fno-exceptions -fno-rtti -g -O1 -Iinclude -Isrc -D_GNU_SOURCE -D_GLIBCXX_ASSERTIONS -Wall -Wextra
-$(FUZZ_BUILD)/safe_util_test: tests/fuzz/safe_util_test.cpp src/safe_util.cpp include/titania.h | $(FUZZ_BUILD)/obj
-	$(FUZZ_CXX) $(SAFE_UTIL_FLAGS) -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ tests/fuzz/safe_util_test.cpp src/safe_util.cpp -lpthread
+SAFE_UTIL_SAN   := -fsanitize=address,undefined -fno-sanitize-recover=undefined
+$(FUZZ_BUILD)/obj/safe_util_test.o: tests/fuzz/safe_util_test.cpp | $(FUZZ_BUILD)/obj
+	$(FUZZ_CXX) $(SAFE_UTIL_FLAGS) $(SAFE_UTIL_SAN) -MMD -MP -c -o $@ $<
+$(FUZZ_BUILD)/obj/safe_util_t.o: src/safe_util.cpp | $(FUZZ_BUILD)/obj
+	$(FUZZ_CXX) $(SAFE_UTIL_FLAGS) $(SAFE_UTIL_SAN) -MMD -MP -c -o $@ $<
+$(FUZZ_BUILD)/safe_util_test: $(FUZZ_BUILD)/obj/safe_util_test.o $(FUZZ_BUILD)/obj/safe_util_t.o
+	$(FUZZ_CXX) $(SAFE_UTIL_FLAGS) $(SAFE_UTIL_SAN) -o $@ $^ -lpthread
 safe-util-test: $(FUZZ_BUILD)/safe_util_test
 	@ASAN_OPTIONS=detect_leaks=1 $(FUZZ_BUILD)/safe_util_test
 	@if printf 'int main(){return 0;}\n' | $(CXX) -m32 -x c++ - -o /dev/null 2>/dev/null; then \

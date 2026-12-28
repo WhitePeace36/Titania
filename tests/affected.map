@@ -19405,3 +19405,5 @@ src/wayland_surface.cpp              ^test_steam_tray_1440\b
 src/wayland_popup.cpp                ^test_steam_tray_1440\b
 src/wlhints.cpp                      ^test_steam_tray_1440\b
 tests/test_steam_tray_1440.c         ^test_steam_tray_1440\b
+Makefile                             ^build_incremental_deps_1440\b
+tests/fuzz/fuzz.mk                   ^build_incremental_deps_1440\b

@@ -8471,6 +8471,118 @@ run "test_h23_c4_timer_1440 (Bug Hunt 23 Class 4: NULL/destroyed/live HWND TIMER
 run "test_p2_ui_seh_1440 (P2/P3 UI & SEH fixes: DrawIconEx >1024px & overflow guards, HeapCreateTagsW >64 multi-SZ tags, unified veh_call_stack::swap_with fiber VEH swap, PMv2 monitor_phys_rect, SEH unhandled child)" "TEST_P2_UI_SEH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p2_ui_seh_1440.exe
 run "test_p2_backlog_a_1440 (P2 Backlog Wave A: GdiplusShutdown token tracking, SHGetKnownFolderPath KF_FLAG_CREATE, crypto packer.overflow, p3_adsldpc uncapped/H13Z-66, cfgmgr32/devenum custom DevNode prop bridge, uncapped HW_Prof_Flags/DevQuery params/dbch_size & co-installer SEH unwind)" "TEST_P2_BACKLOG_A_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p2_backlog_a_1440.exe
 run "test_steam_tray_1440 (Steam Issue #2A: cross-process tray_menu_pending & cursor hint via SHM, WM_NCCALCSIZE-borderless SDL3/CEF tray menu & toast layer classification)" "TEST_STEAM_TRAY_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_steam_tray_1440.exe
+run "build_incremental_deps_1440 (Makefile, fuzz.mk, gen/conformance/mk.py incremental invalidation & .deps-mode compatibility)" "BUILD_INCREMENTAL_DEPS_1440 OK" python3 -I -c '
+import os, shutil, subprocess, sys, tempfile
+bdir = sys.argv[1]
+arch = "i386" if bdir == "build32" else "x86_64"
+preloader = "wine-preloader" if arch == "i386" else "wine64-preloader"
+root = os.path.abspath("../..")
+def fail(msg):
+    print("FAIL: " + msg); sys.exit(1)
+def run_mk(*args):
+    r = subprocess.run(["make", "-n", "-C", root, "ARCH=" + arch, *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        fail("make -n %r failed rc=%d out=%r err=%r" % (args, r.returncode, r.stdout, r.stderr))
+    return r.stdout
+# A1: vendored + system Wayland protocol XMLs invalidate client-protocol.h and protocol.c
+out = run_mk("-W", "third_party/protocols/alpha-modifier-v1.xml",
+             "%s/proto/alpha-modifier-v1-client-protocol.h" % bdir,
+             "%s/proto/alpha-modifier-v1-protocol.c" % bdir)
+if "client-header" not in out or "private-code" not in out:
+    fail("A1 vendored proto rebuild missing: %r" % out)
+wlproto = subprocess.run(["pkg-config", "--variable=pkgdatadir", "wayland-protocols"], capture_output=True, text=True).stdout.strip()
+if wlproto and os.path.isfile(wlproto + "/stable/xdg-shell/xdg-shell.xml"):
+    out = run_mk("-W", wlproto + "/stable/xdg-shell/xdg-shell.xml",
+                 "%s/proto/xdg-shell-client-protocol.h" % bdir,
+                 "%s/proto/xdg-shell-protocol.c" % bdir)
+    if "client-header" not in out or "private-code" not in out:
+        fail("A1 system proto rebuild missing: %r" % out)
+# A2 + A6: Makefile invalidates preloader and inline-printf unload import libs
+out = run_mk("-W", "Makefile", "%s/%s" % (bdir, preloader),
+             "%s/tests/libunload_cyc_a.a" % bdir, "%s/tests/libunload_fc_a.a" % bdir)
+for needle in ("src/wine_preloader.c", "unload_cyc_", "unload_fc_"):
+    if needle not in out:
+        fail("A2/A6 Makefile rebuild missing %r: %r" % (needle, out))
+# A3: vk_video/*.h invalidates vk_thunks.inc
+out = run_mk("-W", "third_party/vulkan/vk_video/vulkan_video_codec_h264std.h", "%s/vk_thunks.inc" % bdir)
+if "gen/gen_vulkan" not in out:
+    fail("A3 vk_thunks.inc rebuild missing: %r" % out)
+# A4: .deps-mode preserves |||deps/ prefix (build-pkg.sh:153), idempotent by default, invalidates on CFLAGS/HB_INC change
+dm_path = os.path.join(root, bdir, ".deps-mode")
+if os.path.isfile(dm_path):
+    dm = open(dm_path).read().strip()
+    if os.path.isfile(os.path.join(root, "deps/ffmpeg/include/libavcodec/avcodec.h")) and not dm.startswith("|||deps/"):
+        fail("A4 .deps-mode broke build-pkg.sh prefix: %r" % dm)
+    if "printf" in run_mk("%s/.deps-mode" % bdir):
+        fail("A4 default .deps-mode not idempotent")
+    if "printf" not in run_mk("CFLAGS=-O0", "%s/.deps-mode" % bdir):
+        fail("A4 CFLAGS change did not invalidate .deps-mode")
+    if "printf" not in run_mk("HB_INC=-I/fake/hb", "%s/.deps-mode" % bdir):
+        fail("A4 HB_INC change did not invalidate .deps-mode")
+# A5: bundled libxslt invalidates msxml.o without rebuilding unrelated objects
+xslt = "deps/lib/%s/libxslt.so.1" % arch
+if os.path.isfile(os.path.join(root, xslt)):
+    if "src/msxml.cpp" not in run_mk("-W", xslt, "%s/msxml.o" % bdir):
+        fail("A5 libxslt did not invalidate msxml.o")
+    if "src/version.cpp" in run_mk("-W", xslt, "%s/version.o" % bdir):
+        fail("A5 libxslt spuriously invalidated version.o")
+# A7: fuzz_stubs.o and safe_util_test emit -MMD -MP and track header deps via .d
+td = tempfile.mkdtemp(prefix="tt-bld-sibs-")
+try:
+    bf = os.path.join(td, "bf")
+    out = run_mk("FUZZ_BUILD=" + bf, bf + "/obj/fuzz_stubs.o", bf + "/obj/safe_util_test.o", bf + "/obj/safe_util_t.o", bf + "/safe_util_test")
+    if out.count("-MMD -MP") < 3:
+        fail("A7 fuzz.mk missing -MMD -MP flags: %r" % out)
+    os.makedirs(os.path.join(bf, "obj"))
+    for name, hdr in (("fuzz_stubs", "src/util/traced.h"), ("safe_util_t", "src/util/filetime.h")):
+        obj = os.path.join(bf, "obj", name + ".o")
+        open(obj, "wb").close()
+        open(os.path.join(bf, "obj", name + ".d"), "w").write("%s: %s\n%s:\n" % (obj, hdr, hdr))
+        out = run_mk("-W", hdr, "FUZZ_BUILD=" + bf, obj)
+        if "-MMD -MP" not in out:
+            fail("A7 %s .d invalidation failed for %s: %r" % (name, hdr, out))
+    # A8: gen/conformance/mk.py tracks mk.py on .def, transitive .idl/.h, and .rc headers + embedded files
+    sys.path.insert(0, os.path.join(root, "gen/conformance"))
+    import mk
+    wine_inc = os.path.join(td, "tests/conformance/wine/include")
+    dll_dir = os.path.join(td, "tests/conformance/wine/dlls/foo")
+    test_dir = os.path.join(dll_dir, "tests")
+    os.makedirs(wine_inc); os.makedirs(os.path.join(td, "tests/conformance/wine/libs")); os.makedirs(test_dir)
+    open(os.path.join(wine_inc, "Makefile.in"), "w").write("SOURCES = a.idl b.idl\n")
+    open(os.path.join(wine_inc, "b.idl"), "w").write("#include \"c.h\"\n")
+    open(os.path.join(wine_inc, "c.h"), "w").write("/* leaf */\n")
+    open(os.path.join(wine_inc, "a.idl"), "w").write("import \"b.idl\";\n")
+    open(os.path.join(wine_inc, "ntverp.h.in"), "w").write("#define V 1\n")
+    open(os.path.join(dll_dir, "Makefile.in"), "w").write("MODULE = foo.dll\n")
+    open(os.path.join(dll_dir, "foo.spec"), "w").write("@ stdcall FooFn()\n")
+    open(os.path.join(test_dir, "Makefile.in"), "w").write("TESTDLL = foo.dll\nIMPORTS = foo\nSOURCES = t.c helper.c rsrc.rc local.idl\n")
+    open(os.path.join(test_dir, "t.c"), "w").write("#include \"local.h\"\n")
+    open(os.path.join(test_dir, "helper.c"), "w").write("#pragma makedep testdll\n")
+    open(os.path.join(test_dir, "helper.spec"), "w").write("@ stdcall HFn()\n")
+    open(os.path.join(test_dir, "local.idl"), "w").write("#pragma makedep header\nimport \"a.idl\";\n")
+    open(os.path.join(test_dir, "rsrc.rc"), "w").write("#include \"rsrc.h\"\n1 RCDATA \"blob.bin\"\n2 RT_MANIFEST app.manifest\n")
+    open(os.path.join(test_dir, "rsrc.h"), "w").write("#define X 1\n")
+    open(os.path.join(test_dir, "blob.bin"), "w").write("data")
+    open(os.path.join(test_dir, "app.manifest"), "w").write("<xml/>")
+    mk.ROOT, mk.LIBS = td, {}
+    r = mk.Rules(arch, "out")
+    r.test("foo", "tests/conformance/wine/dlls/foo/tests")
+    txt = "\n".join(r.lines)
+    for needle in (
+        "out/include/a.h: tests/conformance/wine/include/a.idl tests/conformance/wine/include/b.idl tests/conformance/wine/include/c.h",
+        "out/lib/libfoo.def: tests/conformance/wine/dlls/foo/foo.spec gen/conformance/mk.py",
+        "out/t/foo/helper.dll.def: tests/conformance/wine/dlls/foo/tests/helper.spec gen/conformance/mk.py",
+        "out/t/foo/local.h: tests/conformance/wine/dlls/foo/tests/local.idl tests/conformance/wine/include/a.idl tests/conformance/wine/include/b.idl tests/conformance/wine/include/c.h | headers",
+        "out/t/foo/rsrc.rc.o: tests/conformance/wine/dlls/foo/tests/rsrc.rc tests/conformance/wine/dlls/foo/tests/rsrc.h tests/conformance/wine/dlls/foo/tests/blob.bin tests/conformance/wine/dlls/foo/tests/app.manifest | headers",
+        "--preprocessor-arg=-MMD",
+        "-include out/t/foo/rsrc.rc.o.d",
+    ):
+        if needle not in txt:
+            fail("A8 missing rule fragment %r" % needle)
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("BUILD_INCREMENTAL_DEPS_1440 OK")
+' "$B"
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
