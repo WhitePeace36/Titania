@@ -1801,8 +1801,6 @@ static WINAPI NTSTATUS tt_RtlIsPartialPlaceholderFileInfo(const void *info, ULON
     case 3:  /* FileBothDirectoryInformation */
     case 37: /* FileIdBothDirectoryInformation */
     case 38: /* FileIdFullDirectoryInformation */    attr_off = 56; tag_off = 64; break;
-    case 4:  /* FileBasicInformation */              attr_off = 32; break;
-    case 34: /* FileNetworkOpenInformation */        attr_off = 48; break;
     case 35: /* FileAttributeTagInformation */       attr_off = 0;  tag_off = 4; break;
     case 60: /* FileIdExtdDirectoryInformation */
     case 63: /* FileIdExtdBothDirectoryInformation */
@@ -2370,6 +2368,7 @@ static WINAPI NTSTATUS tt_RtlCreateEnvironmentEx(void *src_env, void **out_env, 
     constexpr ULONG ENV_TRANSLATE = 1u;
     constexpr ULONG ENV_FROM_OEM = 2u;
     constexpr ULONG ENV_EMPTY = 4u;
+    constexpr NTSTATUS ST_INVALID_PARAMETER_MIX = (NTSTATUS)0xC0000030u;
     constexpr NTSTATUS ST_INVALID_PARAMETER_3 = (NTSTATUS)0xC00000F1u;
 
     /* Win11 26100 (S142-RP-06): reject unknown flags and FROM_OEM (0x2) without TRANSLATE (0x1) */
@@ -2378,6 +2377,8 @@ static WINAPI NTSTATUS tt_RtlCreateEnvironmentEx(void *src_env, void **out_env, 
         return ST_INVALID_PARAMETER_3;
 
     if (flags & ENV_EMPTY) {
+        if (src_env || (flags & (ENV_TRANSLATE | ENV_FROM_OEM)))
+            return ST_INVALID_PARAMETER_MIX;
         void *b = tt_heap_alloc(2 * sizeof(WCHAR), true);
         if (!b) return ST_NO_MEMORY;
         *out_env = b;

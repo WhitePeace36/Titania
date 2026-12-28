@@ -544,14 +544,15 @@ static void test_ntdll_proc_rtl(void)
     CHECK(pGetSysGlob(13, sysroot, sizeof(sysroot)) == (NTSTATUS)0xC0000206u, "GlobalDataId 13 wrong size -> INVALID_BUFFER_SIZE");
     CHECK(pGetSysGlob(16, &major, 4) == (NTSTATUS)0xC0000206u, "GlobalDataId 16 wrong size -> INVALID_BUFFER_SIZE");
 
-    /* 3d. RtlIsPartialPlaceholderFileInfo */
+    /* 3d. RtlIsPartialPlaceholderFileInfo (Win11 26100 rejects FileBasicInformation(4) & FileNetworkOpenInfo(34)) */
     BYTE finfo[128];
-    BOOLEAN is_p = FALSE;
+    BOOLEAN is_p = 0xAA;
     memset(finfo, 0, sizeof(finfo));
-    *(DWORD *)(finfo + 32) = 0x00400000u; /* FileBasicInformation (4) FileAttributes = RECALL_ON_DATA_ACCESS */
-    CHECK(pIsPartialInfo(finfo, 4, &is_p) == 0 && is_p == TRUE, "PartialPlaceholder FileBasicInfo recall -> TRUE");
-    *(DWORD *)(finfo + 32) = FILE_ATTRIBUTE_NORMAL;
-    CHECK(pIsPartialInfo(finfo, 4, &is_p) == 0 && is_p == FALSE, "PartialPlaceholder FileBasicInfo normal -> FALSE");
+    *(DWORD *)(finfo + 32) = 0x00400000u; /* FileBasicInformation (4) */
+    CHECK(pIsPartialInfo(finfo, 4, &is_p) == (NTSTATUS)0xC00000BBu && is_p == 0xAA,
+          "PartialPlaceholder FileBasicInfo(4) -> NOT_SUPPORTED");
+    CHECK(pIsPartialInfo(finfo, 34, &is_p) == (NTSTATUS)0xC00000BBu && is_p == 0xAA,
+          "PartialPlaceholder FileNetworkOpenInfo(34) -> NOT_SUPPORTED");
 
     memset(finfo, 0, sizeof(finfo));
     *(DWORD *)(finfo + 0) = 0x00040000u; /* FileAttributeTagInformation (35) RECALL_ON_OPEN */
@@ -560,10 +561,6 @@ static void test_ntdll_proc_rtl(void)
     memset(finfo, 0, sizeof(finfo));
     *(DWORD *)(finfo + 56) = 0x00400000u; /* FileBothDirectoryInformation (3) */
     CHECK(pIsPartialInfo(finfo, 3, &is_p) == 0 && is_p == TRUE, "PartialPlaceholder FileBothDirInfo -> TRUE");
-
-    memset(finfo, 0, sizeof(finfo));
-    *(DWORD *)(finfo + 48) = 0x00400000u; /* FileNetworkOpenInformation (34) */
-    CHECK(pIsPartialInfo(finfo, 34, &is_p) == 0 && is_p == TRUE, "PartialPlaceholder FileNetworkOpenInfo -> TRUE");
 
     CHECK(pIsPartialInfo(finfo, 0, &is_p) == (NTSTATUS)0xC00000BBu, "PartialPlaceholder cls=0 -> NOT_SUPPORTED");
     CHECK(pIsPartialInfo(finfo, 999, &is_p) == (NTSTATUS)0xC0000003u, "PartialPlaceholder out-of-range cls -> INVALID_INFO_CLASS");

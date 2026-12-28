@@ -18671,3 +18671,8 @@ src/updown.cpp                       ^test_p8r5_fuzz_user_gdi_1440\b
 src/propsheet.cpp                    ^test_p8r5_fuzz_user_gdi_1440\b
 tests/seq_fuzz/seq_fuzz_common.h     ^test_p8r5_fuzz_user_gdi_1440\b
 tests/test_p8r5_fuzz_user_gdi_1440.c ^test_p8r5_fuzz_user_gdi_1440\b
+# test_fuzz_f10_1440: Wave F10 + H2 (ntmarta ABI, ntdll_proc_rtl placeholder/env, ntdll_sec_syscalls ACL/SD/Merge)
+src/ntmarta.cpp                      ^test_fuzz_f10_1440\b
+src/ntdll_proc_rtl.cpp               ^test_fuzz_f10_1440\b
+src/ntdll_sec_syscalls.cpp           ^test_fuzz_f10_1440\b
+tests/test_fuzz_f10_1440.c           ^test_fuzz_f10_1440\b

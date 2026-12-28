@@ -192,6 +192,7 @@ typedef struct P8_RUPP_FULL {
     PVOID             PackageDependencyData;
     ULONG             ProcessGroupId;
     ULONG             LoaderThreads;
+    BYTE              ExtraPad[256]; /* >= Win11 26100 RTL_USER_PROCESS_PARAMETERS (~0x448B x64 / ~0x2E8B x86) */
 } P8_RUPP_FULL;
 
 typedef struct P8_MSV1_0_INTERACTIVE_LOGON {
@@ -386,8 +387,8 @@ typedef HRESULT     (WINAPI *pfn_WdsLogCreate)(LPCWSTR, DWORD, PVOID *);
 typedef HRESULT     (WINAPI *pfn_WdsLogDestroy)(PVOID);
 typedef HRESULT     (WINAPI *pfn_WdsLogRegisterProvider)(const GUID *, PVOID);
 typedef HRESULT     (WINAPI *pfn_WdsLogUnRegisterProvider)(const GUID *);
-typedef DWORD       (WINAPI *pfn_AccConvertMaskToActrl)(ACCESS_MASK, SE_OBJECT_TYPE, BOOL, ACCESS_RIGHTS *);
-typedef DWORD       (WINAPI *pfn_AccConvertAccessToSD)(SE_OBJECT_TYPE, PVOID, PVOID, LPCWSTR, LPCWSTR, PVOID, PVOID, PULONG, PSECURITY_DESCRIPTOR *);
+typedef ACCESS_RIGHTS (WINAPI *pfn_AccConvertMaskToActrl)(ACCESS_MASK, SE_OBJECT_TYPE, BOOL, void *);
+typedef DWORD       (WINAPI *pfn_AccConvertAccessToSD)(SE_OBJECT_TYPE, PVOID, PVOID, LPCWSTR, LPCWSTR, PVOID, PVOID, PSECURITY_DESCRIPTOR *, PULONG);
 typedef DWORD       (WINAPI *pfn_AccConvertAccessToSecDesc)(PVOID, PVOID, LPCWSTR, LPCWSTR, PSECURITY_DESCRIPTOR *);
 typedef DWORD       (WINAPI *pfn_AccConvertAclToAccess)(PACL, LPCWSTR, PVOID *);
 typedef DWORD       (WINAPI *pfn_AccConvertSDToAccess)(SE_OBJECT_TYPE, PSECURITY_DESCRIPTOR, PVOID *, PVOID *, LPWSTR *, LPWSTR *);
@@ -1660,7 +1661,9 @@ static void rtl_sec_stage1(sf_config_t *cfg) {
 
         PVOID out_pp = NULL;
         sf_set_ctx(cfg, pool, 0, step, "rtl_create_pp_tmpl");
-        P8_NTSTATUS st = g_api.RtlCreateProcessParametersWithTemplate(&out_pp, &tmpl, 0);
+        volatile P8_NTSTATUS st = 0;
+        DWORD exc_pp1 = 0;
+        SF_TRY { st = g_api.RtlCreateProcessParametersWithTemplate(&out_pp, &tmpl, 0); } SF_CATCH(exc_pp1) { st = (P8_NTSTATUS)exc_pp1; } SF_TRY_END;
         ULONG img_len = 0, cmd_len = 0;
         if (st == 0 && out_pp) {
             const P8_RUPP_FULL *p = (const P8_RUPP_FULL *)out_pp;
@@ -1681,11 +1684,11 @@ static void rtl_sec_stage1(sf_config_t *cfg) {
 
     /* 6. ntmarta AccConvert* + AccRewrite* */
     if (g_api.AccConvertMaskToActrl) {
-        static const ACCESS_MASK kMasks[4] = { 0u, GENERIC_READ, GENERIC_ALL, FILE_ALL_ACCESS };
+        static const ACCESS_MASK kMasks[4] = { READ_CONTROL, GENERIC_READ, GENERIC_ALL, FILE_ALL_ACCESS };
         for (int i = 0; i < 4; i++) {
             ACCESS_RIGHTS ar = 0;
-            DWORD err = g_api.AccConvertMaskToActrl(kMasks[i], SE_FILE_OBJECT, FALSE, &ar);
-            sf_log_step(cfg, pool, 0, step++, "acc_mask2actrl", err, 0, "m=0x%lx,ar=0x%lx",
+            ACCESS_RIGHTS ret_ar = g_api.AccConvertMaskToActrl(kMasks[i], SE_FILE_OBJECT, FALSE, &ar);
+            sf_log_step(cfg, pool, 0, step++, "acc_mask2actrl", (int64_t)(uint32_t)ret_ar, 0, "m=0x%lx,ar=0x%lx",
                         (unsigned long)kMasks[i], (unsigned long)ar);
         }
     }
@@ -1701,7 +1704,7 @@ static void rtl_sec_stage1(sf_config_t *cfg) {
             if (g_api.AccConvertAccessToSD) {
                 PSECURITY_DESCRIPTOR sd3 = NULL;
                 ULONG sd3_len = 0;
-                DWORD err3 = g_api.AccConvertAccessToSD(SE_KERNEL_OBJECT, al, NULL, NULL, NULL, NULL, NULL, &sd3_len, &sd3);
+                DWORD err3 = g_api.AccConvertAccessToSD(SE_KERNEL_OBJECT, al, NULL, NULL, NULL, NULL, NULL, &sd3, &sd3_len);
                 sf_log_step(cfg, pool, 0, step++, "acc_access2sd_ex", err3, 0, "sd=%d,l=%lu", sd3 != NULL, (unsigned long)sd3_len);
                 if (sd3) LocalFree(sd3);
             }
@@ -1951,7 +1954,9 @@ static void rtl_sec_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             uint64_t v1 = sf_rng_u32(&r), v2 = sf_rng_u32(&r);
             init_tok_attr_list(&info, arr, (sl & 1) ? L"S.One" : L"S.Two", &v1, L"S.Common", &v2);
             ULONG rlen = sizeof(rel_blobs[sl]);
-            P8_NTSTATUS st = g_api.RtlpConvAbsToRel(&info, rel_blobs[sl], &rlen);
+            volatile P8_NTSTATUS st = 0;
+            DWORD exc_a = 0;
+            SF_TRY { st = g_api.RtlpConvAbsToRel(&info, rel_blobs[sl], &rlen); } SF_CATCH(exc_a) { st = (P8_NTSTATUS)exc_a; } SF_TRY_END;
             rel_lens[sl] = (st == 0) ? rlen : 0;
             uint64_t h = (st == 0 && rlen <= sizeof(rel_blobs[sl])) ? sf_hash_bytes(rel_blobs[sl], rlen) : 0;
             sf_log_step(cfg, pool, seed, step, "attr_abs2rel", (int64_t)(uint32_t)st, 0,
@@ -1963,9 +1968,12 @@ static void rtl_sec_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             memset(abuf2, 0, sizeof(abuf2));
             memset(mbuf,  0, sizeof(mbuf));
             ULONG al1 = sizeof(abuf1), al2 = sizeof(abuf2), ml = sizeof(mbuf);
-            P8_NTSTATUS st1 = rel_lens[sl] ? g_api.RtlpConvRelToAbs(rel_blobs[sl], abuf1, &al1, 0) : (P8_NTSTATUS)0xC000000Du;
-            P8_NTSTATUS st2 = rel_lens[sl2] ? g_api.RtlpConvRelToAbs(rel_blobs[sl2], abuf2, &al2, 0) : (P8_NTSTATUS)0xC000000Du;
-            P8_NTSTATUS stm = (st1 == 0 && st2 == 0) ? g_api.RtlpMergeSecAttr(abuf1, abuf2, mbuf, &ml) : (st1 != 0 ? st1 : st2);
+            volatile P8_NTSTATUS st1 = (P8_NTSTATUS)0xC000000Du, st2 = (P8_NTSTATUS)0xC000000Du, stm = (P8_NTSTATUS)0xC000000Du;
+            DWORD exc_m = 0;
+            if (rel_lens[sl]) { SF_TRY { st1 = g_api.RtlpConvRelToAbs(rel_blobs[sl], abuf1, &al1, 0); } SF_CATCH(exc_m) { st1 = (P8_NTSTATUS)exc_m; } SF_TRY_END; }
+            if (rel_lens[sl2]) { SF_TRY { st2 = g_api.RtlpConvRelToAbs(rel_blobs[sl2], abuf2, &al2, 0); } SF_CATCH(exc_m) { st2 = (P8_NTSTATUS)exc_m; } SF_TRY_END; }
+            if (st1 == 0 && st2 == 0) { SF_TRY { stm = g_api.RtlpMergeSecAttr(abuf1, abuf2, mbuf, &ml); } SF_CATCH(exc_m) { stm = (P8_NTSTATUS)exc_m; } SF_TRY_END; }
+            else stm = (st1 != 0) ? st1 : st2;
             uint64_t mh = (stm == 0 && ml <= sizeof(mbuf)) ? sf_hash_bytes(mbuf, ml) : 0;
             sf_log_step(cfg, pool, seed, step, "attr_rel_merge", (int64_t)(uint32_t)stm, 0,
                         "sl=%d,ml=%lu,h=%016llx", sl, (unsigned long)(stm == 0 ? ml : 0), (unsigned long long)mh);
@@ -1987,7 +1995,9 @@ static void rtl_sec_stage2_seed(sf_config_t *cfg, uint64_t seed) {
             tmpl.ImagePathName.Buffer = kImg;
             tmpl.ImagePathName.Length = (USHORT)(wcslen(kImg) * 2u);
             tmpl.ImagePathName.MaximumLength = (USHORT)(tmpl.ImagePathName.Length + 2u);
-            P8_NTSTATUS st = g_api.RtlCreateProcessParametersWithTemplate(&pps[sl], &tmpl, 0);
+            volatile P8_NTSTATUS st = 0;
+            DWORD exc_p2 = 0;
+            SF_TRY { st = g_api.RtlCreateProcessParametersWithTemplate(&pps[sl], &tmpl, 0); } SF_CATCH(exc_p2) { st = (P8_NTSTATUS)exc_p2; } SF_TRY_END;
             sf_log_step(cfg, pool, seed, step, "pp_create_tmpl", (int64_t)(uint32_t)st, 0, "sl=%d", sl);
         } else if (g_api.AccRewriteSetHandleRights && g_api.AccRewriteGetHandleRights) {
             int ei = sl & 1;
@@ -2023,7 +2033,12 @@ static void rtl_sec_stage3a(sf_config_t *cfg) {
         uint64_t v1 = 7, v2 = 9;
         init_tok_attr_list(&info, arr, L"M.A", &v1, L"M.B", &v2);
         base_rel_sz = sizeof(base_rel);
-        if (g_api.RtlpConvAbsToRel(&info, base_rel, &base_rel_sz) != 0) base_rel_sz = 0;
+        {
+            volatile P8_NTSTATUS st_r = 0;
+            DWORD exc_r = 0;
+            SF_TRY { st_r = g_api.RtlpConvAbsToRel(&info, base_rel, &base_rel_sz); } SF_CATCH(exc_r) { st_r = (P8_NTSTATUS)exc_r; } SF_TRY_END;
+            if (st_r != 0) base_rel_sz = 0;
+        }
     }
 
     for (uint32_t si = 0; si < cfg->num_seeds; si++) {
@@ -2059,10 +2074,12 @@ static void rtl_sec_stage3a(sf_config_t *cfg) {
             }
             /* Mutated relative security attribute blob -> RtlpConvertRelativeToAbsoluteSecurityAttribute */
             if (base_rel_sz > 0 && g_api.RtlpConvRelToAbs) {
+                sf_rng_t r_rel;
+                sf_rng_seed(&r_rel, seed ^ 0x3A12ULL ^ (uint64_t)m);
                 BYTE rel[576];
                 memset(rel, 0, sizeof(rel));
                 memcpy(rel, base_rel, base_rel_sz);
-                size_t len = sf_mutate_blob(&r, rel, base_rel_sz, sizeof(rel));
+                size_t len = sf_mutate_blob(&r_rel, rel, base_rel_sz, sizeof(rel));
                 (void)len;
                 BYTE abuf[512];
                 ULONG alen = sizeof(abuf);
@@ -2076,6 +2093,8 @@ static void rtl_sec_stage3a(sf_config_t *cfg) {
                 } SF_TRY_END;
                 sf_log_step(cfg, pool, seed, step + 100u, "mut_rel_secattr", (int64_t)(uint32_t)st, 0,
                             "seh=0x%lx", (unsigned long)exc);
+            } else {
+                sf_log_step(cfg, pool, seed, step + 100u, "mut_rel_secattr", 0, 0, "skip=1");
             }
             /* Mutated ACL with resource/conditional ACE -> RtlFindAceByType + RtlGetAcesBufferSize */
             if (g_api.RtlFindAceByType && g_api.RtlGetAcesBufferSize) {

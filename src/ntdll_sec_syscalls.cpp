@@ -37,6 +37,7 @@ constexpr NTSTATUS_S ST_BUFFER_TOO_SMALL      = (NTSTATUS_S)0xC0000023;
 constexpr NTSTATUS_S ST_OBJECT_TYPE_MISMATCH  = (NTSTATUS_S)0xC0000024;
 constexpr NTSTATUS_S ST_NO_IMPERSONATION_TOK  = (NTSTATUS_S)0xC000005C;
 constexpr NTSTATUS_S ST_PRIVILEGE_NOT_HELD    = (NTSTATUS_S)0xC0000061;
+constexpr NTSTATUS_S ST_ALLOTTED_SPACE_EXCEEDED = (NTSTATUS_S)0xC0000099;
 constexpr NTSTATUS_S ST_INSUFFICIENT_RES      = (NTSTATUS_S)0xC000009A;
 constexpr NTSTATUS_S ST_BAD_IMPERSONATION_LVL = (NTSTATUS_S)0xC00000A5;
 constexpr NTSTATUS_S ST_NOT_SUPPORTED         = (NTSTATUS_S)0xC00000BB;
@@ -588,17 +589,15 @@ bool acl_header(const ACL_ *acl, ACL_ &hdr, NTSTATUS *pst)
     return tt_probe_read_range(acl, hdr.AclSize, pst);
 }
 
-NTSTATUS_S append_typed_ace(ACL_ *acl, ULONG ace_rev, ULONG ace_flags, DWORD mask, const void *sid, BYTE ace_type,
-                            const void *extra, ULONG extra_len)
+NTSTATUS_S append_typed_ace(ACL_ *acl, ULONG ace_rev, ULONG ace_flags, DWORD mask, const std::vector<BYTE> &s,
+                            BYTE ace_type, const void *extra, ULONG extra_len)
 {
     NTSTATUS pst = 0;
-    if (!acl || !sid) return ST_INVALID_PARAMETER;
+    if (!acl || s.empty()) return ST_INVALID_PARAMETER;
     if (ace_rev < 2 || ace_rev > 4) return (NTSTATUS_S)0xC0000059; /* STATUS_REVISION_MISMATCH */
+    if (extra_len && !extra) return ST_INVALID_PARAMETER;
     ACL_ hdr;
     if (!acl_header(acl, hdr, &pst)) return (NTSTATUS_S)pst;
-    std::vector<BYTE> s;
-    if (!sid_read_checked(sid, s, &pst)) return (NTSTATUS_S)pst;
-    if (extra_len && (!extra || !tt_probe_read_range(extra, extra_len, &pst))) return pst ? (NTSTATUS_S)pst : ST_INVALID_PARAMETER;
 
     if (!tt_probe_write_range(acl, hdr.AclSize, &pst)) return (NTSTATUS_S)pst;
     size_t pos = sizeof(ACL_);
@@ -956,7 +955,29 @@ static WINAPI NTSTATUS_S tt_RtlAddAccessFilterAce(ACL_ *acl, ULONG ace_rev, ULON
                                                   const void *sid, BYTE ace_type, DWORD mask,
                                                   const void *cond, ULONG cond_len)
 {
-    return append_typed_ace(acl, ace_rev, ace_flags, mask, sid, ace_type ? ace_type : 0x15, cond, cond_len);
+    NTSTATUS pst = 0;
+    if (!acl || !sid) return ST_INVALID_PARAMETER;
+    if (ace_type != 0x15 /* SYSTEM_ACCESS_FILTER_ACE_TYPE */) return ST_INVALID_PARAMETER;
+    std::vector<BYTE> cond_buf;
+    if (cond_len) {
+        /* Conditional ACE data must carry 'artx' header plus at least one opcode byte. */
+        if (!cond || cond_len <= 4u) return ST_INVALID_PARAMETER;
+        if (cond_len > 0xFFFFu) return ST_BUFFER_TOO_SMALL;
+        if (!tt_probe_read_range(cond, cond_len, &pst)) return (NTSTATUS_S)pst;
+        if (!tt::try_alloc_probe(cond_len)) return (NTSTATUS_S)0xC0000017;
+        cond_buf.resize(cond_len);
+        memcpy(cond_buf.data(), cond, cond_len);
+        if (memcmp(cond_buf.data(), "artx", 4u) != 0) return ST_INVALID_PARAMETER;
+    } else if (cond) {
+        return ST_INVALID_PARAMETER;
+    }
+    if (ace_rev < 2 || ace_rev > 4) return (NTSTATUS_S)0xC0000059; /* STATUS_REVISION_MISMATCH */
+    ACL_ hdr{};
+    if (!acl_header(acl, hdr, &pst)) return (NTSTATUS_S)pst;
+    std::vector<BYTE> s;
+    if (!sid_read_checked(sid, s, &pst)) return (NTSTATUS_S)pst;
+    return append_typed_ace(acl, ace_rev, ace_flags, mask, s, ace_type,
+                            cond_buf.empty() ? nullptr : cond_buf.data(), (ULONG)cond_buf.size());
 }
 
 /* ---- Claim / Resource Security Attribute serialization helpers ---- */
@@ -1354,7 +1375,7 @@ static NTSTATUS_S tt_RtlAddResourceAttributeAce_impl(ACL_ *acl, ULONG ace_rev, U
     if (ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return (NTSTATUS_S)pst;
     if (ret_len) *ret_len = 0;
     if (!acl || !sid || !attrs) return ST_INVALID_PARAMETER;
-    if (ace_rev < 2 || ace_rev > 4) return (NTSTATUS_S)0xC0000059; /* STATUS_REVISION_MISMATCH */
+    if (ace_rev < 1 || ace_rev > 4) return (NTSTATUS_S)0xC0000059; /* STATUS_REVISION_MISMATCH */
 
     ACL_ hdr{};
     if (!acl_header(acl, hdr, &pst)) return (NTSTATUS_S)pst;
@@ -1381,10 +1402,11 @@ static NTSTATUS_S tt_RtlAddResourceAttributeAce_impl(ACL_ *acl, ULONG ace_rev, U
     }
     size_t raw_sz = 8u + s.size() + rel.size();
     size_t ace_sz = (raw_sz + 3u) & ~3u;
-    if (ace_sz > 0xFFFFu) return ST_BUFFER_TOO_SMALL;
+    if (ace_sz > 0xFFFFu) return ST_ALLOTTED_SPACE_EXCEEDED;
     if (ret_len) *ret_len = (ULONG)(pos + ace_sz);
-    if (pos + ace_sz > hdr.AclSize) return ST_BUFFER_TOO_SMALL;
-    return append_typed_ace(acl, ace_rev, ace_flags, mask, sid, 0x12 /* SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE */,
+    if (pos + ace_sz > hdr.AclSize) return ST_ALLOTTED_SPACE_EXCEEDED;
+    return append_typed_ace(acl, ace_rev < 2 ? 2u : ace_rev, ace_flags, mask, s,
+                            0x12 /* SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE */,
                             rel.data(), (ULONG)rel.size());
 }
 
@@ -1397,7 +1419,18 @@ static WINAPI NTSTATUS_S tt_RtlAddResourceAttributeAce(ACL_ *acl, ULONG ace_rev,
 static WINAPI NTSTATUS_S tt_RtlAddScopedPolicyIDAce(ACL_ *acl, ULONG ace_rev, ULONG ace_flags,
                                                     DWORD mask, const void *sid)
 {
-    return append_typed_ace(acl, ace_rev, ace_flags, mask, sid, 0x13 /* SYSTEM_SCOPED_POLICY_ID_ACE_TYPE */, nullptr, 0);
+    NTSTATUS pst = 0;
+    if (!acl || !sid) return ST_INVALID_PARAMETER;
+    if (ace_rev < 2 || ace_rev > 4) return (NTSTATUS_S)0xC0000059; /* STATUS_REVISION_MISMATCH */
+    ACL_ hdr{};
+    if (!acl_header(acl, hdr, &pst)) return (NTSTATUS_S)pst;
+    std::vector<BYTE> s;
+    if (!sid_read_checked(sid, s, &pst)) return (NTSTATUS_S)pst;
+    /* Win11: AccessMask must be 0 and SID must use SECURITY_SCOPED_POLICY_ID_AUTHORITY (S-1-17-*). */
+    if (mask != 0 || s.size() < 12u || s[0] != 1 || s[1] < 1 ||
+        s[2] != 0 || s[3] != 0 || s[4] != 0 || s[5] != 0 || s[6] != 0 || s[7] != 17)
+        return ST_INVALID_PARAMETER;
+    return append_typed_ace(acl, ace_rev, ace_flags, mask, s, 0x13 /* SYSTEM_SCOPED_POLICY_ID_ACE_TYPE */, nullptr, 0);
 }
 
 static WINAPI void *tt_RtlFindAceByType(const ACL_ *acl, BYTE ace_type, ULONG *index)
@@ -1445,17 +1478,18 @@ static WINAPI NTSTATUS_S tt_RtlGetAcesBufferSize(const ACL_ *acl, ULONG *size)
     return ST_OK;
 }
 
-static WINAPI BOOLEAN tt_RtlOwnerAcesPresent(const SD_ *sd)
+/* Win11 (ntrtl.h): BOOLEAN RtlOwnerAcesPresent(_In_ PACL pAcl) checks for S-1-3-4 OWNER_RIGHTS ACEs. */
+static WINAPI BOOLEAN tt_RtlOwnerAcesPresent(const ACL_ *acl)
 {
     NTSTATUS pst = 0;
-    if (!sd) return FALSE;
-    sd_snap snap;
-    if (!sd_copy(snap, sd, &pst) || !snap.part[3]) return FALSE;
-    const ACL_ *dacl = (const ACL_ *)snap.part[3];
+    ACL_ hdr{};
+    if (!acl || !acl_header(acl, hdr, &pst)) return FALSE;
+    std::vector<BYTE> buf(hdr.AclSize);
+    memcpy(buf.data(), acl, hdr.AclSize);
     sid_buf owner_rights = make_sid(3, { 4 }); /* S-1-3-4 OWNER_RIGHTS */
-    const BYTE *p = (const BYTE *)(dacl + 1);
-    const BYTE *end = (const BYTE *)dacl + dacl->AclSize;
-    for (WORD i = 0; i < dacl->AceCount; i++) {
+    const BYTE *p = buf.data() + sizeof(ACL_);
+    const BYTE *end = buf.data() + hdr.AclSize;
+    for (WORD i = 0; i < hdr.AceCount; i++) {
         if (p + 4 > end) break;
         WORD sz = tt_rd16_le(p + 2);
         if (sz < 4 || p + sz > end) break;
@@ -1556,10 +1590,7 @@ static WINAPI BOOLEAN tt_RtlNormalizeSecurityDescriptor(SD_ **sd, ULONG len, SD_
 
     bool changed = (out.size() != len) || (memcmp(out.data(), cur, len) != 0);
     if (!changed) return FALSE;
-    if (check_only) {
-        if (new_len) *new_len = (ULONG)out.size();
-        return TRUE;
-    }
+    if (check_only) return TRUE;
 
     if (new_sd) {
         SD_ *dst = nullptr;
@@ -1650,14 +1681,48 @@ static WINAPI NTSTATUS_S tt_RtlReplaceSidInSd(SD_ *sd, const void *old_sid, cons
 
     ULONG cnt = 0;
     if (snap.ctrl & 0x8000u) {
-        /* Self-relative SD: compute total byte span, replace in all 4 parts, repack if it fits */
-        const BYTE *raw = (const BYTE *)sd;
+        /* Self-relative SD: snapshot offsets once, preserve layout/AclSize in-place when SID lengths match. */
+        BYTE hdr20[20] = {};
+        if (!tt_probe_read_range(sd, sizeof hdr20, &pst)) return (NTSTATUS_S)pst;
+        memcpy(hdr20, sd, sizeof hdr20);
+        DWORD offs[4] = {};
+        size_t plens[4] = {};
         size_t orig_len = 20u;
         for (int i = 0; i < 4; i++) {
-            DWORD off = tt_rd32_le(raw + 4 + 4 * i);
-            if (!off || !snap.part[i]) continue;
+            offs[i] = tt_rd32_le(hdr20 + 4 + 4 * i);
+            if (!offs[i] || !snap.part[i]) continue;
+            if (offs[i] < 20u) return (NTSTATUS_S)0xC0000079;
             size_t plen = (i < 2) ? sid_len(snap.part[i]) : ((const ACL_ *)snap.part[i])->AclSize;
-            if ((size_t)off + plen > orig_len) orig_len = (size_t)off + plen;
+            size_t end_i = 0;
+            if (!tt::checked_add((size_t)offs[i], plen, &end_i)) return (NTSTATUS_S)0xC0000079;
+            plens[i] = plen;
+            if (end_i > orig_len) orig_len = end_i;
+        }
+        if (os.size() == ns.size()) {
+            if (!tt_probe_read_range(sd, orig_len, &pst)) return (NTSTATUS_S)pst;
+            if (!tt::try_alloc_probe(orig_len)) return ST_NO_MEMORY_S;
+            std::vector<BYTE> out_sd(orig_len);
+            memcpy(out_sd.data(), sd, orig_len);
+            for (int i = 0; i < 2; i++) {
+                if (offs[i] && snap.part[i] && plens[i] == os.size() &&
+                    memcmp(snap.part[i], os.data(), os.size()) == 0) {
+                    memcpy(out_sd.data() + offs[i], ns.data(), ns.size());
+                    cnt++;
+                }
+            }
+            for (int i = 2; i < 4; i++) {
+                if (!offs[i] || !snap.part[i]) continue;
+                std::vector<BYTE> new_acl;
+                if (NTSTATUS_S st = replace_sid_in_acl_copy((const ACL_ *)snap.part[i], os, ns, new_acl, cnt, true))
+                    return st;
+                if (new_acl.size() <= plens[i])
+                    memcpy(out_sd.data() + offs[i], new_acl.data(), new_acl.size());
+            }
+            if (!cnt) return ST_OK;
+            if (!tt_probe_write_range(sd, orig_len, &pst)) return (NTSTATUS_S)pst;
+            memcpy(sd, out_sd.data(), orig_len);
+            if (replaced) *replaced = cnt;
+            return ST_OK;
         }
         sd_view nv = snap;
         if (nv.part[0] && sid_len(nv.part[0]) == os.size() && memcmp(nv.part[0], os.data(), os.size()) == 0) {
@@ -2278,8 +2343,9 @@ static WINAPI NTSTATUS_S tt_RtlpMergeSecurityAttributeInformation(const void *a,
                                                                   void *out, ULONG *out_len)
 {
     NTSTATUS pst = 0;
-    if (!out_len || (!a && !b)) return ST_INVALID_PARAMETER;
+    if (!out_len) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(out_len, sizeof *out_len, &pst)) return (NTSTATUS_S)pst;
+    if (!a && !b) { *out_len = 0; return ST_OK; }
     std::vector<ParsedSecAttr> merged;
     if (a) {
         if (NTSTATUS_S st = parse_sec_attrs_list(a, merged)) return st;

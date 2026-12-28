@@ -1483,6 +1483,9 @@ static void http_net_stage1(sf_config_t *cfg) {
                     WaitForSingleObject(ev, 500);
                     CloseHandle(ev);
                     sf_log_step(cfg, "http_net", 0, step, "qos_notify_cancel", nr ? 1 : 0, gle, "c=%d", cok ? 1 : 0);
+                } else {
+                    sf_set_ctx(cfg, "http_net", 0, ++step, "qos_notify_cancel");
+                    sf_log_step(cfg, "http_net", 0, step, "qos_notify_cancel", 0, 0, "skip=1");
                 }
                 if (g_api.QOSRemoveSocketFromFlow && aok)
                     g_api.QOSRemoveSocketFromFlow(qh, cli, fid, 0);
@@ -1519,18 +1522,19 @@ static void http_net_stage1(sf_config_t *cfg) {
         sf_gle_arm();
         HRESULT ha = g_api.WSDCreateOutboundAttachment(&obj);
         gle = sf_gle_read();
-        HRESULT hw1 = E_FAIL, hc = E_FAIL, hw2 = E_FAIL;
+        HRESULT hab = E_FAIL, hw2 = E_FAIL, hc = E_FAIL;
         if (ha == S_OK && obj) {
             void **vt = *(void ***)obj;
             DWORD wr = 0;
             const BYTE p4[4] = { 1, 2, 3, 4 };
-            hw1 = ((HRESULT (WINAPI *)(void *, const BYTE *, DWORD, DWORD *))vt[3])(obj, p4, 4, &wr);
-            hc  = ((HRESULT (WINAPI *)(void *))vt[4])(obj);
+            /* Call Abort() before Write()/Close(): on Win11, Write() without a consumer thread blocks forever. */
+            hab = ((HRESULT (WINAPI *)(void *))vt[5])(obj);
             hw2 = ((HRESULT (WINAPI *)(void *, const BYTE *, DWORD, DWORD *))vt[3])(obj, p4, 4, &wr);
+            hc  = ((HRESULT (WINAPI *)(void *))vt[4])(obj);
             ((ULONG (WINAPI *)(void *))vt[2])(obj);
         }
         sf_log_step(cfg, "http_net", 0, step, "wsd_out_att", (int64_t)(uint32_t)ha, gle,
-                    "w1=0x%lx,c=0x%lx,w2=0x%lx", (unsigned long)hw1, (unsigned long)hc, (unsigned long)hw2);
+                    "ab=0x%lx,w2=0x%lx,c=0x%lx", (unsigned long)hab, (unsigned long)hw2, (unsigned long)hc);
 
         P8_WSD_SOAP_FAULT *flt = NULL;
         sf_set_ctx(cfg, "http_net", 0, ++step, "wsd_fault_rt");

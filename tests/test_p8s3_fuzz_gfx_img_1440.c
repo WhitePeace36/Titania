@@ -3072,46 +3072,53 @@ static void d2d_dml_stage1(sf_config_t *cfg, D2dDmlCtx *c) {
         KMT_AI_L ads[16];
         memset(ads, 0, sizeof(ads));
         KMT_EA2_L ea = { 16, ads };
-        LONG st_e = c->KmtEnum2(&ea);
-        if (st_e == 0 && ea.NumAdapters > 0) {
+        volatile LONG st_e = -1;
+        DWORD exc_k = 0;
+        SF_TRY { st_e = c->KmtEnum2(&ea); } SF_CATCH(exc_k) { st_e = (LONG)exc_k; } SF_TRY_END;
+        if (!exc_k && st_e == 0 && ea.NumAdapters > 0) {
             UINT ha = ads[0].hAdapter;
             KMT_GML_L ml = { ha, 0, NULL, 0 };
-            LONG st_cnt = c->KmtGML(&ml);
-            LONG st_sm = 0, st_fill = 0;
+            volatile LONG st_cnt = -1, st_sm = 0, st_fill = 0;
             int mode_ok = 0;
-            if (st_cnt == 0 && ml.ModeCount > 0 && ml.ModeCount <= 4096) {
-                KMT_DM_L *ms = (KMT_DM_L *)calloc(ml.ModeCount, sizeof(KMT_DM_L));
-                if (ms) {
-                    KMT_GML_L msm = { ha, 0, ms, 0 };
-                    st_sm = c->KmtGML(&msm);
-                    ml.pModeList = ms;
-                    st_fill = c->KmtGML(&ml);
-                    mode_ok = (st_fill == 0 && ms[0].Width > 0 && ms[0].Height > 0);
-                    free(ms);
+            SF_TRY {
+                st_cnt = c->KmtGML(&ml);
+                if (st_cnt == 0 && ml.ModeCount > 0 && ml.ModeCount <= 4096) {
+                    KMT_DM_L *ms = (KMT_DM_L *)calloc(ml.ModeCount, 64);
+                    if (ms) {
+                        KMT_GML_L msm = { ha, 0, ms, 0 };
+                        st_sm = c->KmtGML(&msm);
+                        ml.pModeList = ms;
+                        st_fill = c->KmtGML(&ml);
+                        mode_ok = (st_fill == 0 && ms[0].Width > 0 && ms[0].Height > 0);
+                        free(ms);
+                    }
                 }
-            }
+            } SF_CATCH(exc_k) { st_cnt = (LONG)exc_k; } SF_TRY_END;
             sf_log_step(cfg, pool, 0, ++step, "d3dkmt_modes", st_cnt, 0, "has=%d,sm=%lx,ok=%d",
                         ml.ModeCount > 0, (unsigned long)st_sm, mode_ok);
 
             KMT_CDM_L cdm; memset(&cdm, 0, sizeof(cdm));
             KMT_QAI_L qai = { ha, 9, &cdm, sizeof(cdm) };
-            LONG s9 = c->KmtQAI(&qai);
+            volatile LONG s9 = -1, s45 = -1, s46 = -1, s68 = -1, s61 = -1, s62 = -1, s63 = -1, s64 = -1;
             UINT wc45 = 0, wc46 = 0, wc68 = 0;
-            qai.Type = 45; qai.pPrivateDriverData = &wc45; qai.PrivateDriverDataSize = 4; LONG s45 = c->KmtQAI(&qai);
-            qai.Type = 46; qai.pPrivateDriverData = &wc46; qai.PrivateDriverDataSize = 4; LONG s46 = c->KmtQAI(&qai);
-            qai.Type = 68; qai.pPrivateDriverData = &wc68; qai.PrivateDriverDataSize = 4; LONG s68 = c->KmtQAI(&qai);
-            BYTE perf[256]; memset(perf, 0, sizeof(perf));
-            qai.Type = 61; qai.pPrivateDriverData = perf; qai.PrivateDriverDataSize = 56; LONG s61 = c->KmtQAI(&qai);
-            qai.Type = 62; qai.pPrivateDriverData = perf; qai.PrivateDriverDataSize = 64; LONG s62 = c->KmtQAI(&qai);
-            qai.Type = 63; qai.pPrivateDriverData = perf; qai.PrivateDriverDataSize = 40; LONG s63 = c->KmtQAI(&qai);
-            qai.Type = 64; qai.pPrivateDriverData = perf; qai.PrivateDriverDataSize = 132; LONG s64 = c->KmtQAI(&qai);
+            BYTE perf[512]; memset(perf, 0, sizeof(perf));
+            SF_TRY {
+                s9 = c->KmtQAI(&qai);
+                qai.Type = 45; qai.pPrivateDriverData = &wc45; qai.PrivateDriverDataSize = 4; s45 = c->KmtQAI(&qai);
+                qai.Type = 46; qai.pPrivateDriverData = &wc46; qai.PrivateDriverDataSize = 4; s46 = c->KmtQAI(&qai);
+                qai.Type = 68; qai.pPrivateDriverData = &wc68; qai.PrivateDriverDataSize = 4; s68 = c->KmtQAI(&qai);
+                qai.Type = 61; qai.pPrivateDriverData = perf; qai.PrivateDriverDataSize = 56; s61 = c->KmtQAI(&qai);
+                qai.Type = 62; qai.pPrivateDriverData = perf; qai.PrivateDriverDataSize = 64; s62 = c->KmtQAI(&qai);
+                qai.Type = 63; qai.pPrivateDriverData = perf; qai.PrivateDriverDataSize = 40; s63 = c->KmtQAI(&qai);
+                qai.Type = 64; qai.pPrivateDriverData = perf; qai.PrivateDriverDataSize = 132; s64 = c->KmtQAI(&qai);
+            } SF_CATCH(exc_k) { (void)exc_k; } SF_TRY_END;
             sf_log_step(cfg, pool, 0, ++step, "d3dkmt_qai", s9 == 0, 0,
                         "c=%d,%d,%d,p=%d,%d,%d,%d",
                         s45 == 0, s46 == 0, s68 == 0, s61 == 0, s62 == 0, s63 == 0, s64 == 0);
 
             for (ULONG i = 0; i < ea.NumAdapters && i < 16; i++) {
                 UINT ca = ads[i].hAdapter;
-                c->KmtClose(&ca);
+                SF_TRY { c->KmtClose(&ca); } SF_CATCH(exc_k) { (void)exc_k; } SF_TRY_END;
             }
         } else {
             sf_log_step(cfg, pool, 0, ++step, "d3dkmt_modes", st_e, 0, "n=0");
@@ -3121,37 +3128,47 @@ static void d2d_dml_stage1(sf_config_t *cfg, D2dDmlCtx *c) {
 
     /* 3. DCompositionCreateDevice2/3 IIDs + CreateEffectDescription..Deserialize */
     if (c->DCompCreate2 && c->DCompCreate3) {
+        volatile HRESULT h2u = E_FAIL, h3u = E_FAIL, h2d = E_FAIL, h21 = E_FAIL;
+        int z2 = 0, z3 = 0;
+        volatile DWORD exc_d = 0;
         void *p = (void *)(uintptr_t)1;
-        HRESULT h2u = c->DCompCreate2(NULL, &IID_IUnknown, &p);
-        int z2 = (p == NULL);
+        SF_TRY { h2u = c->DCompCreate2(NULL, &IID_IUnknown, &p); } SF_CATCH(exc_d) { h2u = (HRESULT)exc_d; p = NULL; } SF_TRY_END;
+        z2 = (p == NULL);
+        if (!exc_d && SUCCEEDED(h2u) && p && p != (void *)(uintptr_t)1) { REL(p); }
+        exc_d = 0;
         p = (void *)(uintptr_t)1;
-        HRESULT h3u = c->DCompCreate3(NULL, &IID_IUnknown, &p);
-        int z3 = (p == NULL);
+        SF_TRY { h3u = c->DCompCreate3(NULL, &IID_IUnknown, &p); } SF_CATCH(exc_d) { h3u = (HRESULT)exc_d; p = NULL; } SF_TRY_END;
+        z3 = (p == NULL);
+        if (!exc_d && SUCCEEDED(h3u) && p && p != (void *)(uintptr_t)1) { REL(p); }
         void *desk = NULL, *d1 = NULL;
-        HRESULT h2d = c->DCompCreate2(NULL, &kIID_DCompDesk, &desk);
-        HRESULT h21 = c->DCompCreate2(NULL, &kIID_DCompDev1, &d1);
+        exc_d = 0;
+        SF_TRY { h2d = c->DCompCreate2(NULL, &kIID_DCompDesk, &desk); } SF_CATCH(exc_d) { h2d = (HRESULT)exc_d; desk = NULL; } SF_TRY_END;
+        exc_d = 0;
+        SF_TRY { h21 = c->DCompCreate2(NULL, &kIID_DCompDev1, &d1); } SF_CATCH(exc_d) { h21 = (HRESULT)exc_d; d1 = NULL; } SF_TRY_END;
         REL(desk); REL(d1);
         sf_log_step(cfg, pool, 0, ++step, "dcomp_create_iids", HR_NORM(h2u), 0,
                     "z=%d/%d,h3u=%lx,hd=%lx,h1=%lx", z2, z3, (unsigned long)h3u, (unsigned long)h2d, (unsigned long)h21);
     }
     if (c->DCompCreateEff && c->DCompCompileEff && c->DCompSerEff && c->DCompDeserEff) {
-        volatile HRESULT hr_nul = E_FAIL;
+        volatile HRESULT hr_nul = E_FAIL, h1 = E_FAIL, h2 = E_FAIL, h3 = E_FAIL, h4 = E_FAIL;
         DWORD exc_dc = 0;
         SF_TRY { hr_nul = c->DCompCreateEff(NULL, NULL); } SF_CATCH(exc_dc) { hr_nul = (HRESULT)exc_dc; } SF_TRY_END;
         const char *hlsl = "float4 main(float4 pos : SV_POSITION) : SV_TARGET { return float4(1, 0, 0, 1); }";
         void *eff = NULL, *comp = NULL, *ser = NULL, *rest = NULL;
-        HRESULT h1 = c->DCompCreateEff((void *)hlsl, &eff);
-        HRESULT h2 = (SUCCEEDED(h1) && eff) ? c->DCompCompileEff(eff, &comp) : E_FAIL;
-        HRESULT h3 = (SUCCEEDED(h2) && comp) ? c->DCompSerEff(comp, &ser) : E_FAIL;
-        HRESULT h4 = (SUCCEEDED(h3) && ser) ? c->DCompDeserEff(ser, &rest) : E_FAIL;
         int match = 0;
-        if (SUCCEEDED(h4) && comp && rest) {
-            typedef SIZE_T (WINAPI *gbs_t)(void *);
-            typedef void * (WINAPI *gbp_t)(void *);
-            SIZE_T s1 = ((gbs_t)SLOT(comp, 4))(comp), s2 = ((gbs_t)SLOT(rest, 4))(rest);
-            const void *p1 = ((gbp_t)SLOT(comp, 3))(comp), *p2 = ((gbp_t)SLOT(rest, 3))(rest);
-            match = (s1 == s2 && s1 >= 32 && p1 && p2 && memcmp(p1, p2, s1) == 0);
-        }
+        SF_TRY {
+            h1 = c->DCompCreateEff((void *)hlsl, &eff);
+            h2 = (SUCCEEDED(h1) && eff) ? c->DCompCompileEff(eff, &comp) : E_FAIL;
+            h3 = (SUCCEEDED(h2) && comp) ? c->DCompSerEff(comp, &ser) : E_FAIL;
+            h4 = (SUCCEEDED(h3) && ser) ? c->DCompDeserEff(ser, &rest) : E_FAIL;
+            if (SUCCEEDED(h4) && comp && rest) {
+                typedef SIZE_T (WINAPI *gbs_t)(void *);
+                typedef void * (WINAPI *gbp_t)(void *);
+                SIZE_T s1 = ((gbs_t)SLOT(comp, 4))(comp), s2 = ((gbs_t)SLOT(rest, 4))(rest);
+                const void *p1 = ((gbp_t)SLOT(comp, 3))(comp), *p2 = ((gbp_t)SLOT(rest, 3))(rest);
+                match = (s1 == s2 && s1 >= 32 && p1 && p2 && memcmp(p1, p2, s1) == 0);
+            }
+        } SF_CATCH(exc_dc) { h4 = (HRESULT)exc_dc; } SF_TRY_END;
         REL(rest); REL(ser); REL(comp); REL(eff);
         sf_log_step(cfg, pool, 0, ++step, "dcomp_eff_desc", HR_NORM(h4), 0, "nul=%lx,m=%d", (unsigned long)hr_nul, match);
     } else {

@@ -187,6 +187,7 @@ static inline int sf_parse_args(sf_config_t *cfg, int argc, char **argv) {
     }
     if (cfg->num_seeds == 0) cfg->num_seeds = 1;
     if (cfg->steps == 0)     cfg->steps     = 1;
+    if (cfg->diff_log) setvbuf(stdout, NULL, _IONBF, 0);
     return 0;
 }
 

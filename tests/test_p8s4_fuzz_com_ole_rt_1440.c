@@ -1259,6 +1259,8 @@ static int run_com_rpc_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
                 }
                 sf_log_step(cfg, pool, 0, step++, "ndr_mes_proc3", re, 0,
                             "eq=%d,seh=0x%08lx", (vout == vin) ? 1 : 0, (unsigned long)exc);
+            } else {
+                sf_log_step(cfg, pool, 0, step++, "ndr_mes_proc3", 0, 0, "skip=1");
             }
         }
         if (rpc) FreeLibrary(rpc);
@@ -1565,21 +1567,39 @@ static int run_com_rpc_stage2_seed(sf_config_t *cfg, uint64_t seed)
     const P8ProxyFileInfo *pfilist[2] = { &pfi, NULL };
     memset(&g_p8_oicf_fac, 0, sizeof g_p8_oicf_fac);
 
-    IPSFactoryBuffer *oicf_psf = NULL;
+    IPSFactoryBuffer *volatile oicf_psf = NULL;
     P8TestOicf oicf_srv = { &g_p8to_vtbl, 1 };
-    IRpcStubBuffer *oicf_stub = NULL;
-    IRpcProxyBuffer *oicf_pbuf = NULL;
-    P8TestOicf *oicf_proxy = NULL;
+    IRpcStubBuffer *volatile oicf_stub = NULL;
+    IRpcProxyBuffer *volatile oicf_pbuf = NULL;
+    P8TestOicf *volatile oicf_proxy = NULL;
     P8MemChan oicf_ch = { &g_p8mc_vtbl, 1, NULL };
     if (pNdrDllGco && pNdrStubCall2 && pNdrAlloc && pNdrFree) {
-        if (pNdrDllGco(&kIID_ITestOicf, &kIID_IPSFactoryBuf, (void **)&oicf_psf, pfilist, &kIID_ITestOicf, &g_p8_oicf_fac) == S_OK && oicf_psf) {
-            if (IPSFactoryBuffer_CreateStub(oicf_psf, &kIID_ITestOicf, (IUnknown *)&oicf_srv, &oicf_stub) == S_OK &&
-                IPSFactoryBuffer_CreateProxy(oicf_psf, NULL, &kIID_ITestOicf, &oicf_pbuf, (void **)&oicf_proxy) == S_OK &&
-                oicf_stub && oicf_pbuf && oicf_proxy) {
-                oicf_ch.stub = oicf_stub;
-                IRpcProxyBuffer_Connect(oicf_pbuf, (IRpcChannelBuffer *)&oicf_ch);
+        volatile DWORD exc_oicf = 0;
+        SF_TRY {
+            IPSFactoryBuffer *psf = NULL;
+            IRpcStubBuffer *stb = NULL;
+            IRpcProxyBuffer *pbf = NULL;
+            P8TestOicf *prx = NULL;
+            if (pNdrDllGco(&kIID_ITestOicf, &kIID_IPSFactoryBuf, (void **)&psf, pfilist, &kIID_ITestOicf, &g_p8_oicf_fac) == S_OK && psf) {
+                oicf_psf = psf;
+                if (IPSFactoryBuffer_CreateStub(psf, &kIID_ITestOicf, (IUnknown *)&oicf_srv, &stb) == S_OK &&
+                    IPSFactoryBuffer_CreateProxy(psf, NULL, &kIID_ITestOicf, &pbf, (void **)&prx) == S_OK &&
+                    stb && pbf && prx) {
+                    oicf_stub = stb;
+                    oicf_pbuf = pbf;
+                    oicf_proxy = prx;
+                    oicf_ch.stub = stb;
+                    IRpcProxyBuffer_Connect(pbf, (IRpcChannelBuffer *)&oicf_ch);
+                } else {
+                    oicf_stub = stb;
+                    oicf_pbuf = pbf;
+                    oicf_proxy = prx;
+                }
             }
-        }
+        } SF_CATCH(exc_oicf) {
+            (void)exc_oicf;
+            oicf_proxy = NULL; oicf_pbuf = NULL; oicf_stub = NULL; oicf_psf = NULL;
+        } SF_TRY_END;
     }
 
     /* PSOAInterface / PSDispatch proxy/stub pairs */
@@ -1627,13 +1647,20 @@ static int run_com_rpc_stage2_seed(sf_config_t *cfg, uint64_t seed)
 
     for (uint32_t step = 0; step < cfg->steps; step++) {
         uint32_t op = sf_rng_u32(&rng) % 7u;
-        if (op == 0 && oicf_proxy) {
+        if (op == 0) {
             sf_set_ctx(cfg, pool, seed, step, "oicf_add");
             LONG a = (LONG)(sf_rng_u32(&rng) & 0xFFFFu);
             LONG b = (LONG)(sf_rng_u32(&rng) & 0xFFFFu);
-            LONG sum = 0;
-            HRESULT hr = oicf_proxy->lpVtbl->Add(oicf_proxy, a, b, &sum);
-            sf_log_step(cfg, pool, seed, step, "oicf_add", hr, 0, "sum=%ld", (long)sum);
+            P8TestOicf *prx = oicf_proxy;
+            if (prx) {
+                LONG sum = 0;
+                volatile HRESULT hr = E_FAIL;
+                volatile DWORD exc_add = 0;
+                SF_TRY { hr = prx->lpVtbl->Add(prx, a, b, &sum); } SF_CATCH(exc_add) { hr = (HRESULT)exc_add; oicf_proxy = NULL; } SF_TRY_END;
+                sf_log_step(cfg, pool, seed, step, "oicf_add", hr, 0, "sum=%ld", (long)sum);
+            } else {
+                sf_log_step(cfg, pool, seed, step, "oicf_add", E_FAIL, 0, "skip=1");
+            }
         } else if (op == 1) {
             int idx = (int)(sf_rng_u32(&rng) & 1u);
             sf_set_ctx(cfg, pool, seed, step, "psoa_invoke");
@@ -1799,10 +1826,19 @@ static int run_com_rpc_stage2_seed(sf_config_t *cfg, uint64_t seed)
         if (ps_stb[i]) { IRpcStubBuffer_Disconnect(ps_stb[i]); IRpcStubBuffer_Release(ps_stb[i]); }
         if (ps_fac[i]) IPSFactoryBuffer_Release(ps_fac[i]);
     }
-    if (oicf_pbuf) { IRpcProxyBuffer_Disconnect(oicf_pbuf); IRpcProxyBuffer_Release(oicf_pbuf); }
-    if (oicf_proxy) oicf_proxy->lpVtbl->Release(oicf_proxy);
-    if (oicf_stub) { IRpcStubBuffer_Disconnect(oicf_stub); IRpcStubBuffer_Release(oicf_stub); }
-    if (oicf_psf) IPSFactoryBuffer_Release(oicf_psf);
+    {
+        volatile DWORD exc_td = 0;
+        IRpcProxyBuffer *pbf = oicf_pbuf;
+        P8TestOicf *prx = oicf_proxy;
+        IRpcStubBuffer *stb = oicf_stub;
+        IPSFactoryBuffer *psf = oicf_psf;
+        SF_TRY {
+            if (pbf) { IRpcProxyBuffer_Disconnect(pbf); IRpcProxyBuffer_Release(pbf); }
+            if (prx) prx->lpVtbl->Release(prx);
+            if (stb) { IRpcStubBuffer_Disconnect(stb); IRpcStubBuffer_Release(stb); }
+            if (psf) IPSFactoryBuffer_Release(psf);
+        } SF_CATCH(exc_td) { (void)exc_td; } SF_TRY_END;
+    }
     if (hRpc) FreeLibrary(hRpc);
     return 1;
 }
@@ -2502,10 +2538,12 @@ static int run_ole_prop_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
 
         if (pPv2Wr && pWr2Pv) {
             PROPVARIANT pv_e, pv_o; PropVariantInit(&pv_e); PropVariantInit(&pv_o); pv_o.vt = VT_UI4;
-            HRESULT h_null = pWr2Pv(NULL, &pv_o);
+            volatile HRESULT h_null = E_FAIL, h_emp = E_FAIL, h_bad = E_FAIL;
+            DWORD exc_pv = 0;
+            SF_TRY { h_null = pWr2Pv(NULL, &pv_o); } SF_CATCH(exc_pv) { h_null = (HRESULT)exc_pv; } SF_TRY_END;
             IUnknown *wr_e = (IUnknown *)(uintptr_t)1;
-            HRESULT h_emp = pPv2Wr(&pv_e, &kIID_IPropertyValue, (void **)&wr_e);
-            HRESULT h_bad = pPv2Wr(NULL, &kIID_IPropertyValue, (void **)&wr_e);
+            SF_TRY { h_emp = pPv2Wr(&pv_e, &kIID_IPropertyValue, (void **)&wr_e); } SF_CATCH(exc_pv) { h_emp = (HRESULT)exc_pv; wr_e = NULL; } SF_TRY_END;
+            SF_TRY { h_bad = pPv2Wr(NULL, &kIID_IPropertyValue, (void **)&wr_e); } SF_CATCH(exc_pv) { h_bad = (HRESULT)exc_pv; } SF_TRY_END;
 
             PROPVARIANT pv_u, pv_u2; PropVariantInit(&pv_u); PropVariantInit(&pv_u2);
             pv_u.vt = VT_UI4; pv_u.ulVal = 0xCAFEBABEu;
@@ -2548,8 +2586,10 @@ static int run_ole_prop_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
             WCHAR *res = (WCHAR *)(uintptr_t)1;
             HRESULT h1 = pImg(&pk, &pv, &res);
             if (SUCCEEDED(h1) && res) CoTaskMemFree(res);
-            HRESULT h2 = pImg(&pk, &pv, NULL);
-            HRESULT h3 = pImg(NULL, &pv, &res);
+            volatile HRESULT h2 = E_FAIL, h3 = E_FAIL;
+            DWORD exc_im = 0;
+            SF_TRY { h2 = pImg(&pk, &pv, NULL); } SF_CATCH(exc_im) { h2 = (HRESULT)exc_im; } SF_TRY_END;
+            SF_TRY { h3 = pImg(NULL, &pv, &res); } SF_CATCH(exc_im) { h3 = (HRESULT)exc_im; } SF_TRY_END;
             sf_log_step(cfg, pool, 0, step++, "ps_img_ref", h1, 0, "null_out=0x%lx,null_pk=0x%lx",
                         (unsigned long)h2, (unsigned long)h3);
         }
@@ -2570,7 +2610,12 @@ static int run_ole_prop_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
                     hcond = el->lpVtbl->GetConditionAt(el, 0, &IID_IUnknown, &cond);
                     if (SUCCEEDED(hcond) && cond) IUnknown_Release((IUnknown *)cond);
                     hcond_oob = el->lpVtbl->GetConditionAt(el, 999, &IID_IUnknown, &cond);
-                    hcond_null = el->lpVtbl->GetConditionAt(el, 0, &IID_IUnknown, NULL);
+                    {
+                        volatile HRESULT hn = E_FAIL;
+                        DWORD exc_gc = 0;
+                        SF_TRY { hn = el->lpVtbl->GetConditionAt(el, 0, &IID_IUnknown, NULL); } SF_CATCH(exc_gc) { hn = (HRESULT)exc_gc; } SF_TRY_END;
+                        hcond_null = hn;
+                    }
                     el->lpVtbl->Release(el);
                 }
                 IUnknown_Release((IUnknown *)pd);
@@ -3718,7 +3763,12 @@ static int run_winrt_ts_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
                         void *det = (void *)(uintptr_t)0x1;
                         hw_ok = ((wwan_t)(*(void ***)cp2)[8])(cp2, &det);
                         if (SUCCEEDED(hw_ok) && det) IUnknown_Release((IUnknown *)det);
-                        hw_null = ((wwan_t)(*(void ***)cp2)[8])(cp2, NULL);
+                        {
+                            volatile HRESULT hwn = E_FAIL;
+                            DWORD exc_ww = 0;
+                            SF_TRY { hwn = ((wwan_t)(*(void ***)cp2)[8])(cp2, NULL); } SF_CATCH(exc_ww) { hwn = (HRESULT)exc_ww; } SF_TRY_END;
+                            hw_null = hwn;
+                        }
                         IUnknown_Release((IUnknown *)cp2);
                     }
                     IUnknown_Release((IUnknown *)cp);

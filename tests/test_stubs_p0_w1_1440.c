@@ -1596,9 +1596,12 @@ static void test_ntmarta(void)
     }
 
     /* 5d. AccConvert* + AccGetAccessForTrustee + AccGetExplicitEntries */
+    /* Win11 26100: AccConvertAccessMaskToActrlAccess returns mapped ACCESS_RIGHTS directly in EAX/RAX. */
     ACCESS_RIGHTS ar = 0;
-    CHECK(fn_mask2actrl(FILE_READ_DATA, SE_FILE_OBJECT, FALSE, &ar) == ERROR_SUCCESS && ar == FILE_READ_DATA,
-          "AccConvertAccessMaskToActrlAccess");
+    CHECK(fn_mask2actrl(GENERIC_READ, SE_FILE_OBJECT, FALSE, &ar) == 0x90000000u && ar == 0,
+          "AccConvertAccessMaskToActrlAccess(GENERIC_READ)");
+    CHECK(fn_mask2actrl(GENERIC_ALL, SE_FILE_OBJECT, FALSE, &ar) == 0xF8000000u && ar == 0,
+          "AccConvertAccessMaskToActrlAccess(GENERIC_ALL)");
     PACTRL_ACCESSW al = NULL;
     err = fn_sd2acc(SE_FILE_OBJECT, &abs_sd, &al, NULL, NULL, NULL);
     CHECK(err == ERROR_SUCCESS && al != NULL, "AccConvertSDToAccess err=%lu", (unsigned long)err);
@@ -1623,7 +1626,9 @@ static void test_ntmarta(void)
     }
     if (dacl) {
         PACTRL_ACCESSW al2 = NULL;
-        err = fn_acl2acc(dacl, NULL, &al2);
+        CHECK(fn_acl2acc(dacl, NULL, &al2) == ERROR_INVALID_PARAMETER && al2 == NULL,
+              "AccConvertAclToAccess(NULL arg2) -> ERROR_INVALID_PARAMETER");
+        err = fn_acl2acc(dacl, (void *)L"", &al2);
         CHECK(err == ERROR_SUCCESS && al2 != NULL, "AccConvertAclToAccess err=%lu", (unsigned long)err);
         if (al2) LocalFree(al2);
     }

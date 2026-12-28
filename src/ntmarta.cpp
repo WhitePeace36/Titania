@@ -235,13 +235,35 @@ static WINAPI DWORD tt_GetMartaExtensionInterface(void **out)
     return ERR_CALL_NOT_IMPL_;
 }
 
-static WINAPI DWORD tt_AccConvertAccessMaskToActrlAccess(DWORD mask, int type, BOOL is_audit, void **out)
+static DWORD map_generic_for_object(DWORD mask, int type)
 {
-    (void)type; (void)is_audit;
-    DWORD *dst = reinterpret_cast<DWORD *>(out);
-    if (!dst || !tt_probe_write_obj(dst)) return ERR_INVALID_PARAMETER_;
-    *dst = mask;
-    return ERR_SUCCESS_;
+    DWORD out = mask & ~0xF0000000u;
+    if (type == 1 /* SE_FILE_OBJECT */) {
+        if (mask & 0x80000000u) out |= 0x00120089u; /* FILE_GENERIC_READ */
+        if (mask & 0x40000000u) out |= 0x00120116u; /* FILE_GENERIC_WRITE */
+        if (mask & 0x20000000u) out |= 0x001200A0u; /* FILE_GENERIC_EXECUTE */
+        if (mask & 0x10000000u) out |= 0x001F01FFu; /* FILE_ALL_ACCESS */
+    } else if (type == 4 /* SE_REGISTRY_KEY */ || type == 12 || type == 13) {
+        if (mask & 0x80000000u) out |= 0x00020019u; /* KEY_READ */
+        if (mask & 0x40000000u) out |= 0x00020006u; /* KEY_WRITE */
+        if (mask & 0x20000000u) out |= 0x00020019u; /* KEY_EXECUTE */
+        if (mask & 0x10000000u) out |= 0x000F003Fu; /* KEY_ALL_ACCESS */
+    } else {
+        if (mask & 0xE0000000u) out |= 0x00020000u; /* STANDARD_RIGHTS_READ/WRITE/EXECUTE */
+        if (mask & 0x10000000u) out |= 0x001F0000u; /* STANDARD_RIGHTS_ALL */
+    }
+    return out;
+}
+
+static WINAPI DWORD tt_AccConvertAccessMaskToActrlAccess(DWORD mask, int type, BOOL is_audit, void *unused)
+{
+    (void)is_audit; (void)unused;
+    if (!mask) return 0;
+    DWORD mapped = map_generic_for_object(mask, type);
+    /* Win11 26100: returns standard ACTRL rights directly in EAX/RAX without writing arg 4. */
+    DWORD ar = (mapped & 0x001F0000u) << 11;
+    if (mapped & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) ar |= 0x04000000u /* ACTRL_SYSTEM_ACCESS */;
+    return ar;
 }
 
 static WINAPI DWORD tt_AccConvertAccessToSecurityDescriptor(void *access, void *audit, const WCHAR *o, const WCHAR *g, void **sd)
@@ -251,23 +273,23 @@ static WINAPI DWORD tt_AccConvertAccessToSecurityDescriptor(void *access, void *
 }
 
 static WINAPI DWORD tt_AccConvertAccessToSD(int type, void *access, void *audit, void *o, void *g,
-                                            void *p6, void *p7, void *p8, void **sd)
+                                            void *p6, void *p7, void **sd, ULONG *sd_len)
 {
     (void)type; (void)p6; (void)p7;
     if (!sd || !tt_probe_out_ptr(sd)) return ERR_INVALID_PARAMETER_;
+    if (sd_len && !tt_probe_write_obj(sd_len)) return ERR_INVALID_PARAMETER_;
     *sd = nullptr;
+    if (sd_len) *sd_len = 0;
     DWORD err = tt_AccConvertAccessToSecurityDescriptor(access, audit, (const WCHAR *)o, (const WCHAR *)g, sd);
-    if (err == ERR_SUCCESS_ && *sd && p8 && tt_mem_writable(p8, sizeof(ULONG))) {
+    if (err == ERR_SUCCESS_ && *sd && sd_len) {
         auto get_len = adv_fn<DWORD (WINAPI *)(void *)>("GetSecurityDescriptorLength");
-        ULONG len = get_len ? get_len(*sd) : 0;
-        memcpy(p8, &len, sizeof(len));
+        *sd_len = get_len ? get_len(*sd) : 0;
     }
     return err;
 }
 
-static WINAPI DWORD tt_AccConvertAclToAccess(void *acl, void *p2, void **access)
+static DWORD acl_to_access_impl(void *acl, void **access)
 {
-    (void)p2;
     if (!access || !tt_probe_out_ptr(access)) return ERR_INVALID_PARAMETER_;
     *access = nullptr;
     if (acl) {
@@ -281,6 +303,14 @@ static WINAPI DWORD tt_AccConvertAclToAccess(void *acl, void *p2, void **access)
     BYTE sd_buf[64] = {};
     if (!init_sd(sd_buf, 1) || !set_dacl(sd_buf, TRUE, acl, FALSE)) return ERR_INVALID_ACL_;
     return sd2acc(nullptr, 1 /* SE_FILE_OBJECT */, sd_buf, access, nullptr, nullptr, nullptr);
+}
+
+static WINAPI DWORD tt_AccConvertAclToAccess(void *acl, void *p2, void **access)
+{
+    if (!access || !tt_probe_out_ptr(access)) return ERR_INVALID_PARAMETER_;
+    *access = nullptr;
+    if (!p2) return ERR_INVALID_PARAMETER_;
+    return acl_to_access_impl(acl, access);
 }
 
 static WINAPI DWORD tt_AccConvertSDToAccess(int type, void *sd, void **access, void **audit, void **o, void **g)
@@ -575,7 +605,7 @@ static WINAPI DWORD tt_AccSetEntriesInAList(ULONG cnt, void *entries, ULONG merg
     if (old_sd) tt_LocalFree(old_sd);
     if (err != ERR_SUCCESS_) return err;
 
-    err = tt_AccConvertAclToAccess(new_dacl, nullptr, out);
+    err = acl_to_access_impl(new_dacl, out);
     if (new_dacl) tt_LocalFree(new_dacl);
     return err;
 }

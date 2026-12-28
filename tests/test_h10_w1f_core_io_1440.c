@@ -566,9 +566,11 @@ static void test_h10k10_acl_and_virtual_sid(HMODULE ntdll)
     CHECK(pGetAcesSz(bad_rev, &sz) == ST_INVALID_ACL, "H10K-10a GetAcesBufferSize(rev=5)");
     CHECK(pAddScoped(bad_rev, 2, 0, 0, valid_sid) == ST_INVALID_ACL, "H10K-10a AddScoped(rev=5)");
 
-    /* Valid ACL still works */
+    /* Valid ACL still works (Win11 requires S-1-17-* SECURITY_SCOPED_POLICY_ID_AUTHORITY) */
+    BYTE scoped_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 17, 1, 0, 0, 0 }; /* S-1-17-1 */
     bad_rev->AclRevision = 2; bad_rev->AclSize = 64; bad_rev->AceCount = 0;
-    CHECK(pAddScoped(bad_rev, 2, 0, 0, valid_sid) == ST_OK, "valid AddScoped");
+    CHECK(pAddScoped(bad_rev, 2, 0, 0, valid_sid) == (NTSTATUS)0xC000000Du, "non-S-1-17 AddScoped -> INVALID_PARAMETER");
+    CHECK(pAddScoped(bad_rev, 2, 0, 0, scoped_sid) == ST_OK, "valid AddScoped(S-1-17-1)");
     CHECK(pGetAcesSz(bad_rev, &sz) == ST_OK && sz > 0, "valid GetAcesBufferSize sz=%lu", (unsigned long)sz);
 
     /* 10b: RtlCreateVirtualAccountSid with 15-subauthority base_sid must fail with STATUS_INVALID_SID */

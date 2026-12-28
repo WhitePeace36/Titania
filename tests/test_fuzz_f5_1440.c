@@ -87,9 +87,13 @@ static void test_ntdll_rtl(void)
     CHECK(pIPPH(fi, 37, NULL) == (LONG)0xC000000Du, "IPPH(fi, 37, NULL) -> INVALID_PARAMETER");
 
     /* 2b. General end-to-end RtlIsPartialPlaceholderFileInfo matrix across supported classes */
+    /* Win11 26100 rejects FileBasicInformation (4) & FileNetworkOpenInformation (34) with STATUS_NOT_SUPPORTED. */
+    p = 0xAA;
+    CHECK(pIPPH(fi, 4, &p) == (LONG)0xC00000BBu && p == 0xAA, "IPPH(cls=4) -> NOT_SUPPORTED, partial untouched");
+    CHECK(pIPPH(fi, 34, &p) == (LONG)0xC00000BBu && p == 0xAA, "IPPH(cls=34) -> NOT_SUPPORTED, partial untouched");
     static const struct { ULONG cls; size_t attr_off; int tag_off; } kClasses[] = {
-        { 1, 56, -1 }, { 2, 56, 64 }, { 3, 56, 64 }, { 4, 32, -1 },
-        { 34, 48, -1 }, { 35, 0, 4 }, { 37, 56, 64 }, { 38, 56, 64 },
+        { 1, 56, -1 }, { 2, 56, 64 }, { 3, 56, 64 },
+        { 35, 0, 4 }, { 37, 56, 64 }, { 38, 56, 64 },
         { 60, 56, 68 }, { 63, 56, 68 }, { 80, 56, 68 }, { 81, 56, 68 }
     };
     for (size_t i = 0; i < sizeof(kClasses) / sizeof(kClasses[0]); i++) {

@@ -2021,15 +2021,19 @@ static void cert_trust_stage1(sf_config_t *cfg, PCCERT_CONTEXT cert, const WCHAR
     if (g_api.pTrustDecode && g_api.pTrustFreeDecode) {
         static const BYTE bc_der[] = { 0x30, 0x03, 0x01, 0x01, 0xFF };
         void *dec = NULL; DWORD dcb = 0;
+        volatile BOOL ok = FALSE;
+        DWORD exc_td = 0;
         sf_gle_arm();
-        BOOL ok = g_api.pTrustDecode(NULL, X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, bc_der, sizeof(bc_der), 0, &dec, &dcb, 0);
+        SF_TRY {
+            ok = g_api.pTrustDecode(NULL, X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, bc_der, sizeof(bc_der), 0, &dec, &dcb, 0);
+        } SF_CATCH(exc_td) { ok = (BOOL)exc_td; dec = NULL; } SF_TRY_END;
         gle = sf_gle_read();
         int fca = 0;
-        if (ok && dec) {
+        if (!exc_td && ok && dec) {
             fca = ((CERT_BASIC_CONSTRAINTS2_INFO *)dec)->fCA ? 1 : 0;
-            g_api.pTrustFreeDecode(NULL, dec);
+            SF_TRY { g_api.pTrustFreeDecode(NULL, dec); } SF_CATCH(exc_td) { (void)exc_td; } SF_TRY_END;
         }
-        sf_log_step(cfg, P, 0, step++, "trust_decode_bc2", (int64_t)ok, gle, "ca=%d", fca);
+        sf_log_step(cfg, P, 0, step++, "trust_decode_bc2", (int64_t)(uint32_t)ok, gle, "ca=%d", fca);
     }
     if (g_api.pFirstPageHash && pe_path) {
         DWORD hcb = 0;
@@ -2435,11 +2439,17 @@ static void cert_trust_stage3a(sf_config_t *cfg) {
             sf_log_step(cfg, P, seed, step++, "mut_cert_der", c != NULL, gle, "l=%u", (unsigned)len);
             if (g_api.pTrustDecode && g_api.pTrustFreeDecode) {
                 void *dec = NULL; DWORD dcb = 0;
+                volatile BOOL ok = FALSE;
+                DWORD exc_td = 0;
                 sf_gle_arm();
-                BOOL ok = g_api.pTrustDecode(NULL, X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, buf, (DWORD)len, 0, &dec, &dcb, 0);
+                SF_TRY {
+                    ok = g_api.pTrustDecode(NULL, X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, buf, (DWORD)len, 0, &dec, &dcb, 0);
+                } SF_CATCH(exc_td) { ok = (BOOL)exc_td; dec = NULL; } SF_TRY_END;
                 gle = sf_gle_read();
-                if (dec) g_api.pTrustFreeDecode(NULL, dec);
-                sf_log_step(cfg, P, seed, step++, "mut_trust_dec", (int64_t)ok, gle, "l=%u", (unsigned)len);
+                if (!exc_td && dec) {
+                    SF_TRY { g_api.pTrustFreeDecode(NULL, dec); } SF_CATCH(exc_td) { (void)exc_td; } SF_TRY_END;
+                }
+                sf_log_step(cfg, P, seed, step++, "mut_trust_dec", (int64_t)(uint32_t)ok, gle, "l=%u", (unsigned)len);
             }
         }
         /* Mutated PFX blob -> PFXIsPFXBlob + PFXVerifyPassword */

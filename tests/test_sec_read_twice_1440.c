@@ -889,6 +889,7 @@ static void part_policyace(void)
 {
     NTSTATUS (WINAPI *add)(ACL *, ULONG, ULONG, DWORD, void *) = (void *)nt("RtlAddScopedPolicyIDAce");
     BYTE *sid = new_sid(1), *a = (BYTE *)calloc(1, 1024);
+    sid[7] = 17; /* SECURITY_SCOPED_POLICY_ID_AUTHORITY (S-1-17-*) required by Win11 RtlAddScopedPolicyIDAce */
     ACL *acl = (ACL *)a;
     CHECK(add != NULL, "RtlAddScopedPolicyIDAce");
     if (!add) return;

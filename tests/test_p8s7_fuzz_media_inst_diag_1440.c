@@ -2954,7 +2954,8 @@ static void etw_dbg_stage1(sf_config_t *cfg) {
     /* 2. pdh: PdhSetCounterValue + PdhGetRawCounterValue + PdhGetFormattedCounterValue */
     {
         sf_set_ctx(cfg, P, 0, step, "pdh_set_counter");
-        LONG r_null = -1, r_set = -1, r_fmt = -1, r_rst = -1;
+        LONG r_null = -1, r_set = -1, r_fmt = -1;
+        int r_rst = 0;
         LONGLONG got_v = 0;
         if (g_dll.pdh) {
             typedef LONG (WINAPI *oq_t)(LPCWSTR, DWORD_PTR, HANDLE *);
@@ -2962,7 +2963,7 @@ static void etw_dbg_stage1(sf_config_t *cfg) {
             typedef LONG (WINAPI *ac_t)(HANDLE, LPCWSTR, DWORD_PTR, HANDLE *);
             typedef LONG (WINAPI *sc_t)(HANDLE, const P8_PDH_RAW *, DWORD);
             typedef LONG (WINAPI *gf_t)(HANDLE, DWORD, DWORD *, P8_PDH_FMT *);
-            typedef LONG (WINAPI *rs_t)(HANDLE);
+            typedef VOID (WINAPI *rs_t)(HANDLE);
             oq_t pOQ = (oq_t)(void *)GetProcAddress(g_dll.pdh, "PdhOpenQueryW");
             cq_t pCQ = (cq_t)(void *)GetProcAddress(g_dll.pdh, "PdhCloseQuery");
             ac_t pAC = (ac_t)(void *)GetProcAddress(g_dll.pdh, "PdhAddCounterW");
@@ -2983,15 +2984,16 @@ static void etw_dbg_stage1(sf_config_t *cfg) {
                         r_fmt = pGF(hc, 0x00000400 /* PDH_FMT_LARGE */, &cty, &fv);
                         if (r_fmt == 0) got_v = fv.largeValue;
                     }
-                    r_rst = pRS(hq);
+                    pRS(hq); /* returns void on Win11 x64 */
+                    r_rst = 1;
                     pCQ(hq);
                 }
             }
         }
         sf_log_step(cfg, P, 0, step++, "pdh_set_counter", (int64_t)(uint32_t)r_set, 0,
-                    "n=0x%08lx,f=0x%08lx,v=%lld,rs=0x%08lx",
+                    "n=0x%08lx,f=0x%08lx,v=%lld,rs=%d",
                     (unsigned long)(uint32_t)r_null, (unsigned long)(uint32_t)r_fmt,
-                    (long long)got_v, (unsigned long)(uint32_t)r_rst);
+                    (long long)got_v, r_rst);
     }
 
     /* 3. winspool_ext: Set/Get/DeleteJobNamedProperty on invalid & NULL-server handle */
@@ -3156,13 +3158,13 @@ static void etw_dbg_stage1(sf_config_t *cfg) {
                 if (hq) pEC(hq);
             }
             if (pBX) {
-                DWORD used = 0;
+                DWORD used = 0, exc_bx = 0;
                 sf_gle_arm();
-                pBX(L"<Event><System></Wrong></Event>", 0, 0, NULL, &used);
-                g_badxml = sf_gle_read();
+                SF_TRY { pBX(L"<Event><System></Wrong></Event>", 0, 0, NULL, &used); } SF_CATCH(exc_bx) { (void)exc_bx; } SF_TRY_END;
+                g_badxml = exc_bx ? exc_bx : sf_gle_read();
             }
         }
-        HRESULT hr_rc = E_FAIL, hr_ri = E_FAIL;
+        volatile HRESULT hr_rc = E_FAIL, hr_ri = E_FAIL;
         void *ts = NULL;
         if (CoCreateInstance(&kCLSID_CTaskScheduler, NULL, CLSCTX_INPROC_SERVER, &kIID_ITaskScheduler, &ts) == S_OK && ts) {
             void **tv = *(void ***)ts;
@@ -3175,10 +3177,11 @@ static void etw_dbg_stage1(sf_config_t *cfg) {
             _snwprintf(tname, 64, L"TitaniaFuzzTask_%lu", (unsigned long)GetCurrentProcessId());
             if (((nwi_t)tv[8])(ts, tname, &kCLSID_CTask, &kIID_ITask, &task) == S_OK && task) {
                 void **kv = *(void ***)task;
+                DWORD exc_ts = 0;
                 /* IScheduledWorkItem: slots 24=SetErrorRetryCount, 25=GetErrorRetryCount */
-                hr_rc = ((set_w_t)kv[24])(task, 3);
+                SF_TRY { hr_rc = ((set_w_t)kv[24])(task, 3); } SF_CATCH(exc_ts) { hr_rc = (HRESULT)exc_ts; } SF_TRY_END;
                 WORD cnt = 0;
-                hr_ri = ((get_w_t)kv[25])(task, &cnt);
+                SF_TRY { hr_ri = ((get_w_t)kv[25])(task, &cnt); } SF_CATCH(exc_ts) { hr_ri = (HRESULT)exc_ts; } SF_TRY_END;
                 ((rl_t)kv[2])(task);
             }
             ((rl_t)tv[2])(ts);

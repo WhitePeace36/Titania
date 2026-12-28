@@ -842,17 +842,16 @@ static void win_ui_stage1(sf_config_t *cfg) {
             BOOL r0 = pGofnW(&bad);
             sf_log_step(cfg, P, 0, st++, "ofn_bad_size", r0, pCdee(), "");
 
-            /* Win11 26100 opens a modal dialog on OFN_ENABLETEMPLATEHANDLE + hInstance=NULL;
-             * probe guaranteed non-modal OFN_ENABLEHOOK + lpfnHook=NULL (CDERR_NOHOOK) instead,
-             * and attach autocancel hook to OFN_ENABLETEMPLATE + lpTemplateName=NULL so it never blocks. */
+            /* Win11 26100 opens a modal Vista+ dialog if OFN_EXPLORER is set with lpfnHook=NULL;
+             * omit OFN_EXPLORER so legacy validation returns CDERR_NOHOOK/CDERR_NOTEMPLATE non-modally. */
             bad.lStructSize = sizeof(bad);
             bad.lpstrFile = fb; bad.nMaxFile = MAX_PATH;
-            bad.Flags = OFN_EXPLORER | OFN_ENABLEHOOK | OFN_NOCHANGEDIR;
+            bad.Flags = OFN_ENABLEHOOK | OFN_NOCHANGEDIR;
             bad.lpfnHook = NULL;
             BOOL r1 = pGofnW(&bad);
             sf_log_step(cfg, P, 0, st++, "ofn_hook_nohook", r1, pCdee(), "");
 
-            bad.Flags = OFN_EXPLORER | OFN_ENABLETEMPLATE | OFN_ENABLEHOOK | OFN_NOCHANGEDIR;
+            bad.Flags = OFN_ENABLETEMPLATE | OFN_ENABLEHOOK | OFN_NOCHANGEDIR;
             bad.hInstance = hinst;
             bad.lpfnHook = p8s5_ofn_autocancel_hook;
             BOOL r2 = pGofnW(&bad);

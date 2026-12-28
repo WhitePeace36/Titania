@@ -285,12 +285,12 @@ static void test_ntdll_sec(void)
         attr.Values.ppString = vals;
         CLAIM_ATTRS_INFO_T info = { 1, 0, 1, &attr };
 
-        /* Tiny ACL -> STATUS_BUFFER_TOO_SMALL + required ret_len */
+        /* Tiny ACL -> STATUS_ALLOTTED_SPACE_EXCEEDED (0xC0000099) + required ret_len (Win11 26100) */
         BYTE tinyAcl[16];
         InitializeAcl((PACL)tinyAcl, sizeof(tinyAcl), ACL_REVISION);
         ULONG need = 0;
         NTSTATUS st = fnAddResAce((PACL)tinyAcl, ACL_REVISION, 0, 0, sidWorld, &info, &need);
-        CHECK(st == (NTSTATUS)0xC0000023 && need > sizeof(tinyAcl),
+        CHECK(st == (NTSTATUS)0xC0000099 && need > sizeof(tinyAcl),
               "RtlAddResourceAttributeAce tiny buf st=0x%lx need=%lu", (unsigned long)st, (unsigned long)need);
 
         ULONG retLen = 0;
@@ -319,7 +319,7 @@ static void test_ntdll_sec(void)
         }
     }
 
-    /* 2b. RtlOwnerAcesPresent */
+    /* 2b. RtlOwnerAcesPresent (Win11 26100: takes PACL, returns FALSE for non-ACL / SECURITY_DESCRIPTOR) */
     {
         SECURITY_DESCRIPTOR sd;
         BYTE daclBuf[256];
@@ -327,16 +327,16 @@ static void test_ntdll_sec(void)
         InitializeAcl((PACL)daclBuf, sizeof(daclBuf), ACL_REVISION);
         AddAccessAllowedAce((PACL)daclBuf, ACL_REVISION, GENERIC_READ, sidWorld);
         SetSecurityDescriptorDacl(&sd, TRUE, (PACL)daclBuf, FALSE);
-        CHECK(!fnOwnerPres(&sd), "RtlOwnerAcesPresent FALSE without S-1-3-4");
+        CHECK(!fnOwnerPres((PACL)daclBuf), "RtlOwnerAcesPresent FALSE on ACL without S-1-3-4");
 
         AddAccessAllowedAce((PACL)daclBuf, ACL_REVISION, READ_CONTROL, sidOwnerRights);
-        CHECK(fnOwnerPres(&sd), "RtlOwnerAcesPresent TRUE with S-1-3-4");
+        CHECK(fnOwnerPres((PACL)daclBuf), "RtlOwnerAcesPresent TRUE on ACL with S-1-3-4");
 
-        /* Self-relative SD check */
+        /* Passing a SECURITY_DESCRIPTOR instead of PACL returns FALSE on Win11 26100 */
         BYTE srBuf[512];
         DWORD srLen = sizeof(srBuf);
         CHECK(MakeSelfRelativeSD(&sd, srBuf, &srLen), "MakeSelfRelativeSD");
-        CHECK(fnOwnerPres(srBuf), "RtlOwnerAcesPresent TRUE on self-relative SD");
+        CHECK(!fnOwnerPres(srBuf), "RtlOwnerAcesPresent FALSE on self-relative SD");
     }
 
     /* 2c. RtlReplaceSidInSd (self-relative & absolute) */
@@ -408,8 +408,7 @@ static void test_ntdll_sec(void)
         PSECURITY_DESCRIPTOR pOut = NULL;
         ULONG outLen = 0;
         CHECK(fnNormSd(&pIn, srLen, NULL, &outLen, TRUE), "RtlNormalizeSecurityDescriptor CheckOnly=TRUE");
-        CHECK(outLen > 0 && outLen < srLen, "normalized length smaller: %lu vs %lu",
-              (unsigned long)outLen, (unsigned long)srLen);
+        CHECK(outLen == 0, "CheckOnly=TRUE leaves NewSdLen untouched: %lu", (unsigned long)outLen);
 
         pOut = NULL;
         outLen = 0;
