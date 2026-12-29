@@ -50,6 +50,8 @@
 #include <dirent.h>
 
 uint64_t tt_reg_generation(void);   /* src/registry.cpp: moves with every write to the registry */
+extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);
+extern DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out);
 using namespace cr;
 
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -134,7 +136,7 @@ struct store {
     std::vector<sibling> sibs;
     HANDLE hkey = nullptr;                 /* SK_REG */
     std::string cert_dir;                  /* SK_REG: CurrentUser\My's certificates are files here (unix path) */
-    std::string path; HANDLE hfile = nullptr; bool commit = false; int file_fmt = 0;   /* SK_FILE: 0 serialized, 1 PKCS#7 */
+    std::u16string win_path; HANDLE hfile = nullptr; bool commit = false; int file_fmt = 0;   /* SK_FILE: 0 serialized, 1 PKCS#7 */
     /* SK_FILE: changes made (store_changed) and saved; file_save runs one at a time under io_lock */
     uint64_t dirty_gen = 0, flushed_gen = 0;
     pthread_mutex_t io_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -947,7 +949,7 @@ std::string hex_upper(const BYTE *d, size_t n) { static const char hx[] = "01234
 void set_prop_raw(cprops *p, DWORD id, const BYTE *d, size_t n);
 DWORD save_err(int e);
 bool read_unix(const std::string &path, tt::TryBuf &out, bool regular_only = false);
-[[nodiscard]] DWORD write_unix(const std::string &path, const std::vector<BYTE> &d, bool readonly_too = false);
+[[nodiscard]] DWORD write_unix(const std::string &path, const std::vector<BYTE> &d);
 std::string unix_of(const std::string &win);
 /* CurrentUser\My keeps its certificates as files, each the serialized element the registry would hold under its
  * SHA-1 (Windows: %APPDATA%\Microsoft\SystemCertificates\My\Certificates; its CRLs and CTLs stay in the registry) */
@@ -1448,77 +1450,184 @@ bool read_unix(const std::string &path, tt::TryBuf &out, bool regular_only)
 typedef BOOL (WINAPI *rw_t)(HANDLE, void *, DWORD, DWORD *, void *);
 typedef DWORD (WINAPI *seek_t)(HANDLE, LONG, LONG *, DWORD);
 typedef BOOL (WINAPI *handle_t)(HANDLE);
+struct RwScratch { DWORD done; BYTE buf[4096]; };
 /* from the file pointer to the end; 0 or the error */
 [[nodiscard]] DWORD read_handle(HANDLE h, tt::TryBuf &out)
 {
     out = tt::TryBuf{};
-    BYTE buf[2048];
-    DWORD got = 0;
+    tt::GuestScratch<RwScratch> sc;
+    if (!sc) return ERROR_NOT_ENOUGH_MEMORY;
+    tt::UnwindUndo sc_undo(sc.heap ? (void *)sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    auto rf = api<rw_t>("kernel32", "ReadFile");
+    DWORD err = 0;
     for (;;) {
-        if (!api<rw_t>("kernel32", "ReadFile")(h, buf, sizeof buf, &got, nullptr)) {
+        sc->done = 0;
+        if (!rf(h, sc->buf, (DWORD)sizeof(sc->buf), &sc->done, nullptr)) {
             DWORD e = tt_get_last_error();
-            return e == 38 /* ERROR_HANDLE_EOF */ || e == 109 /* ERROR_BROKEN_PIPE */ ? 0 : e;
+            err = (e == 38 /* ERROR_HANDLE_EOF */ || e == 109 /* ERROR_BROKEN_PIPE */) ? 0 : e;
+            break;
         }
-        if (!got) return 0;
-        if (!out.append(buf, got)) {
+        if (!sc->done) break;
+        if (!out.append(sc->buf, sc->done)) {
             out = tt::TryBuf{};
-            return ERROR_NOT_ENOUGH_MEMORY;
+            err = ERROR_NOT_ENOUGH_MEMORY;
+            break;
         }
     }
+    sc_undo.end();
+    return err;
 }
 /* rewrite: in place of the whole old content, which is put back when the new does not fit (its room is still there) */
 [[nodiscard]] DWORD write_handle(HANDLE h, const std::vector<BYTE> &d, bool rewrite)
 {
-    auto put = [h](const void *p, size_t n) -> DWORD {
-        DWORD done = 0;
-        if (!api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile")(h, p, (DWORD)n, &done, nullptr)) return tt_get_last_error();
-        return done == n ? 0 : 112 /* ERROR_DISK_FULL */;
+    auto wf = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
+    tt::GuestScratch<RwScratch> sc;
+    if (!sc) return ERROR_NOT_ENOUGH_MEMORY;
+    tt::UnwindUndo sc_undo(sc.heap ? (void *)sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    auto put = [h, wf, &sc](const void *p, size_t n) -> DWORD {
+        if (!n) {
+            sc->done = 0;
+            return wf(h, sc->buf, 0, &sc->done, nullptr) ? 0 : tt_get_last_error();
+        }
+        const BYTE *src = (const BYTE *)p;
+        const uintptr_t umax = tt_probe_user_max();
+        const uintptr_t dp = (uintptr_t)src;
+        const bool direct = (dp && dp <= umax && n - 1u <= umax - dp);
+        for (size_t off = 0; off < n; ) {
+            DWORD chunk;
+            const void *wbuf;
+            if (direct) {
+                chunk = (n - off > 0x40000000u) ? 0x40000000u : (DWORD)(n - off);
+                wbuf = src + off;
+            } else {
+                chunk = (n - off > sizeof(sc->buf)) ? (DWORD)sizeof(sc->buf) : (DWORD)(n - off);
+                memcpy(sc->buf, src + off, chunk);
+                wbuf = sc->buf;
+            }
+            sc->done = 0;
+            if (!wf(h, wbuf, chunk, &sc->done, nullptr)) return tt_get_last_error();
+            if (sc->done != chunk) return 112 /* ERROR_DISK_FULL */;
+            off += chunk;
+        }
+        return 0;
     };
-    if (!rewrite) { const DWORD e = put(d.data(), d.size()); return e ? e : tt_handle_close_error(h); }
-    auto start = [h] { api<seek_t>("kernel32", "SetFilePointer")(h, 0, nullptr, 0); };
-    auto cut = [h]() -> DWORD { return api<handle_t>("kernel32", "SetEndOfFile")(h) ? 0 : tt_get_last_error(); };
-    tt::TryBuf old;
-    start();
-    DWORD err = read_handle(h, old);
-    if (err) return err;
-    start();
-    err = put(d.data(), d.size());
-    if (!err) err = tt_handle_close_error(h);
-    if (!err) err = cut();
-    if (err) { start(); if (!put(old.data(), old.size())) (void)cut(); }
+    DWORD err = 0;
+    if (!rewrite) {
+        err = put(d.data(), d.size());
+        if (!err) err = tt_handle_close_error(h);
+    } else {
+        auto start = [h] { api<seek_t>("kernel32", "SetFilePointer")(h, 0, nullptr, 0); };
+        auto cut = [h]() -> DWORD { return api<handle_t>("kernel32", "SetEndOfFile")(h) ? 0 : tt_get_last_error(); };
+        tt::TryBuf old;
+        start();
+        err = read_handle(h, old);
+        if (!err) {
+            start();
+            err = put(d.data(), d.size());
+            if (!err) err = tt_handle_close_error(h);
+            if (!err) err = cut();
+            if (err) { start(); if (!put(old.data(), old.size())) (void)cut(); }
+        }
+    }
+    sc_undo.end();
     return err;
 }
 /* the error of a write to the host: a quota is a full disk too (112: recorded for CERT_STORE_CTRL_COMMIT) */
 DWORD save_err(int e) { return e == EDQUOT || e == EFBIG ? 112 /* ERROR_DISK_FULL */ : e == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(e); }
 /* A new file takes the place of the old one, which is whole at any time, and gets its mode. Where that would change the
  * owner or the directory is closed to us: in place, as Windows writes. */
-DWORD write_unix(const std::string &path, const std::vector<BYTE> &d, bool readonly_too)
+DWORD write_unix(const std::string &path, const std::vector<BYTE> &d)
 {
     struct stat st;
     bool had = !lstat(path.c_str(), &st) && S_ISREG(st.st_mode);
-    if (had && !readonly_too && access(path.c_str(), W_OK)) return save_err(errno);   /* a read-only file is not replaced */
+    if (had && access(path.c_str(), W_OK)) return save_err(errno);   /* a read-only file is not replaced */
     if (had && (st.st_uid != geteuid() || st.st_gid != getegid() || access(path.substr(0, path.rfind('/') + 1).c_str(), W_OK | X_OK))) {
-        /* shortcut: Windows still has it open for writing; here it is writable for others during the save, and stays so if
-         * the process is killed in it. Keep the descriptor of CertOpenStore if that ever matters */
-        const bool ro = readonly_too && access(path.c_str(), W_OK) && !chmod(path.c_str(), (st.st_mode | S_IWUSR) & 07777);
         char *win = tt_unix_to_win(path.c_str());
         HANDLE h = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW")(
             u2w(win ? win : "").data(), 0xC0000000 /* GENERIC_READ | GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
         free(win);
         DWORD err = h == INVALID_HANDLE_VALUE ? tt_get_last_error() : write_handle(h, d, true);
         if (h != INVALID_HANDLE_VALUE) api<handle_t>("kernel32", "CloseHandle")(h);
-        if (ro) (void)!chmod(path.c_str(), st.st_mode & 07777);
         return err;
     }
     if (!tt_write_file_atomic(path.c_str(), d.data(), d.size(), had ? st.st_mode & 0777 : 0644, true)) return save_err(errno);
     if (had) (void)!chmod(path.c_str(), st.st_mode & 07777);   /* (without the umask) */
     return 0;
 }
-/* a link to a file: the file, so that a save does not replace the link */
-std::string follow_link(std::string path)
+/* Write a user-supplied Windows file path through CreateFileW + write_handle so DACLs, Mandatory Integrity
+ * Labels, share modes, --no-z-drive verbatim checks, symlinks, and existing user.wine.sd xattrs are preserved. */
+[[nodiscard]] DWORD write_win_file(const WCHAR *win_path, const std::vector<BYTE> &d, bool readonly_too = false)
 {
-    if (char *t = realpath(path.c_str(), nullptr)) { path = t; free(t); }
-    return path;
+    if (!win_path || !*win_path) return ERROR_PATH_NOT_FOUND;
+    typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
+    typedef BOOL (WINAPI *sfa_t)(const WCHAR *, DWORD);
+    typedef BOOL (WINAPI *dfw_t)(const WCHAR *);
+    auto cfw = api<cfw_t>("kernel32", "CreateFileW");
+    auto closeh = api<handle_t>("kernel32", "CloseHandle");
+    constexpr DWORD kShare = 7u; /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */
+    bool can_read = true;
+    bool cleared_ro = false;
+    DWORD orig_attrs = 0xFFFFFFFFu;
+    auto open_rw = [&]() -> HANDLE {
+        tt_set_last_error(0);
+        HANDLE h = cfw(win_path, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */, kShare,
+                       nullptr, 4u /* OPEN_ALWAYS */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        if (h == INVALID_HANDLE_VALUE && tt_get_last_error() == ERROR_ACCESS_DENIED && !readonly_too) {
+            tt_set_last_error(0);
+            h = cfw(win_path, 0x40000000u /* GENERIC_WRITE */, kShare,
+                    nullptr, 4u /* OPEN_ALWAYS */, 0x80u, nullptr);
+            if (h != INVALID_HANDLE_VALUE) can_read = false;
+        }
+        return h;
+    };
+    HANDLE h = open_rw();
+    if (h == INVALID_HANDLE_VALUE && readonly_too && tt_get_last_error() == ERROR_ACCESS_DENIED) {
+        /* A COMMIT_ENABLE store whose file became FILE_ATTRIBUTE_READONLY after open may still commit
+         * only when Windows DACL and Mandatory Integrity Label allow write. */
+        DWORD a = api<gfa_t>("kernel32", "GetFileAttributesW")(win_path);
+        if (a != 0xFFFFFFFFu && (a & 1u /* FILE_ATTRIBUTE_READONLY */) &&
+            !(a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */)) {
+            char *up = nullptr;
+            std::string u8 = w2u(win_path);
+            if (tt_ads_resolve_unix(u8.c_str(), &up, nullptr, nullptr) == 0 && up) {
+                DWORD se = tt_file_xattr_access_check(up, false, 0xC0000000u, nullptr);
+                free(up);
+                if (se == 0) {
+                    DWORD cleared = a & ~1u;
+                    if (!cleared) cleared = 0x80u /* FILE_ATTRIBUTE_NORMAL */;
+                    if (api<sfa_t>("kernel32", "SetFileAttributesW")(win_path, cleared)) {
+                        cleared_ro = true;
+                        orig_attrs = a;
+                        h = open_rw();
+                    }
+                }
+            } else {
+                free(up);
+            }
+        }
+        if (h == INVALID_HANDLE_VALUE) {
+            DWORD open_err = cleared_ro ? tt_get_last_error() : ERROR_ACCESS_DENIED;
+            if (cleared_ro) (void)api<sfa_t>("kernel32", "SetFileAttributesW")(win_path, orig_attrs);
+            return open_err ? open_err : ERROR_ACCESS_DENIED;
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE) return tt_get_last_error();
+    bool created = tt_get_last_error() != 183u /* ERROR_ALREADY_EXISTS */;
+    DWORD err;
+    if (created) {
+        err = write_handle(h, d, false);
+    } else if (can_read) {
+        err = write_handle(h, d, true);
+    } else {
+        api<seek_t>("kernel32", "SetFilePointer")(h, 0, nullptr, 0);
+        err = write_handle(h, d, false);
+        if (!err && !api<handle_t>("kernel32", "SetEndOfFile")(h)) err = tt_get_last_error();
+    }
+    closeh(h);
+    if (cleared_ro) (void)api<sfa_t>("kernel32", "SetFileAttributesW")(win_path, orig_attrs);
+    if (err && created) (void)api<dfw_t>("kernel32", "DeleteFileW")(win_path);
+    return err;
 }
 /* saves run one at a time (the handle's file pointer); the generation is taken before the snapshot, so a change made
  * after it keeps the store dirty */
@@ -1530,7 +1639,7 @@ DWORD file_save(store *s, bool force, bool *wrote)
     if (!force && gen <= s->flushed_gen) return 0;
     std::vector<BYTE> d = s->file_fmt == 1 ? store_pkcs7(s) : store_serialized(s);
     /* a file that became read-only after the open is still written (run9/sweep132 q1440.certstore.file.commit_enable.became_readonly.*) */
-    DWORD err = s->hfile ? write_handle(s->hfile, d, true) : write_unix(s->path, d, true);
+    DWORD err = s->hfile ? write_handle(s->hfile, d, true) : write_win_file((const WCHAR *)s->win_path.c_str(), d, true);
     if (!err) {
         if (gen > s->flushed_gen) __atomic_store_n(&s->flushed_gen, gen, __ATOMIC_RELEASE);
         if (wrote) *wrote = true;
@@ -1979,19 +2088,34 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
                 if (!tt_read_guest_wstr((const WCHAR *)para, wp, 32768)) { store_release(s); *err = ERROR_INVALID_PARAMETER; return nullptr; }
                 win = w2u((const WCHAR *)wp.c_str());
             }
-            s->path = unix_of(win);
+            std::vector<WCHAR> wwin = u2w(win);
             if (flags & OPEN_DELETE) {
-                extern DWORD tt_path_error(const char *unix_path, int e);
-                *err = s->path.empty() ? ERROR_PATH_NOT_FOUND
-                     : (unlink(s->path.c_str()) ? tt_path_error(s->path.c_str(), errno) : 0);
+                typedef BOOL (WINAPI *dfw_t)(const WCHAR *);
+                *err = api<dfw_t>("kernel32", "DeleteFileW")(wwin.data()) ? 0 : tt_get_last_error();
                 store_release(s);
                 return nullptr;
             }
-            s->path = follow_link(std::move(s->path));
+            auto store_win_path = [&]() {
+                bool verbatim = wwin.size() >= 5 && wwin[0] == '\\' && wwin[1] == '\\' && wwin[2] == '?' && wwin[3] == '\\';
+                if (!verbatim && !win.empty()) {
+                    typedef DWORD (WINAPI *gfp_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
+                    auto gfp = api<gfp_t>("kernel32", "GetFullPathNameW");
+                    DWORD need = gfp(wwin.data(), 0, nullptr, nullptr);
+                    if (need > 1) {
+                        std::vector<WCHAR> full(need);
+                        DWORD got = gfp(wwin.data(), need, full.data(), nullptr);
+                        if (got > 0 && got < need) {
+                            s->win_path.assign((const char16_t *)full.data(), got);
+                            return;
+                        }
+                    }
+                }
+                s->win_path.assign((const char16_t *)wwin.data(), wwin.size() > 0 ? wwin.size() - 1 : 0);
+            };
             typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+            typedef BOOL (WINAPI *dfw_t)(const WCHAR *);
             auto cfw = api<cfw_t>("kernel32", "CreateFileW");
             auto closeh = api<handle_t>("kernel32", "CloseHandle");
-            std::vector<WCHAR> wwin = u2w(win);
             if (s->commit) {
                 /* Open through CreateFileW so Windows share modes (32), DACLs (5), read-only attribute (5),
                  * CREATE_NEW (80) and OPEN_EXISTING (2/3) match Win11 26100 (run16/sweep163 q1440.rostore.*). */
@@ -2007,25 +2131,33 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
                 if (!re && created) {
                     std::vector<BYTE> empty = store_serialized(s);
                     re = write_handle(hf, empty, false);
-                    if (re) { closeh(hf); unlink(unix_of(win).c_str()); *err = re; store_release(s); return nullptr; }
+                    if (re) { closeh(hf); (void)api<dfw_t>("kernel32", "DeleteFileW")(wwin.data()); *err = re; store_release(s); return nullptr; }
                 }
                 closeh(hf);
                 if (re) { *err = re; store_release(s); return nullptr; }
-                s->path = follow_link(unix_of(win));
+                store_win_path();
             } else {
-                struct stat stt;
-                bool exists = !stat(s->path.c_str(), &stt);
-                if ((flags & OPEN_EXISTING) && !exists) { store_release(s); *err = ERROR_FILE_NOT_FOUND; return nullptr; }
-                if ((flags & OPEN_CREATE_NEW) && exists) { store_release(s); *err = ERROR_FILE_EXISTS; return nullptr; }
-                if (exists) {
+                typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
+                if (flags & OPEN_CREATE_NEW) {
+                    if (api<gfa_t>("kernel32", "GetFileAttributesW")(wwin.data()) != 0xFFFFFFFFu) {
+                        store_release(s); *err = ERROR_FILE_EXISTS; return nullptr;
+                    }
+                } else {
                     HANDLE hf = cfw(wwin.data(), 0x80000000u /* GENERIC_READ */,
                                     7u /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */,
                                     nullptr, 3u /* OPEN_EXISTING */, 0x80u, nullptr);
-                    if (hf == INVALID_HANDLE_VALUE) { *err = tt_get_last_error(); store_release(s); return nullptr; }
-                    DWORD re = read_handle(hf, f);
-                    closeh(hf);
-                    if (re) { *err = re; store_release(s); return nullptr; }
+                    if (hf == INVALID_HANDLE_VALUE) {
+                        DWORD e = tt_get_last_error();
+                        if ((flags & OPEN_EXISTING) || (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND)) {
+                            *err = e; store_release(s); return nullptr;
+                        }
+                    } else {
+                        DWORD re = read_handle(hf, f);
+                        closeh(hf);
+                        if (re) { *err = re; store_release(s); return nullptr; }
+                    }
                 }
+                store_win_path();
             }
             size_t dot = win.rfind('.');
             if (dot != std::string::npos && (!tt_ascii_strcasecmp(win.c_str() + dot, ".p7c") || !tt_ascii_strcasecmp(win.c_str() + dot, ".spc") || !tt_ascii_strcasecmp(win.c_str() + dot, ".p7b"))) s->file_fmt = 1;
@@ -3005,12 +3137,19 @@ static WINAPI BOOL tt_CertSaveStore(void *h, DWORD enc, DWORD as, DWORD to, void
         return TRUE;
     }
     case 3: case 4: {                                                                /* FILENAME_A / FILENAME_W */
-        size_t flen = 0;
-        if (to == 3 ? !tt_safe_cstrnlen((const char *)para, 32768, &flen) : !tt_safe_cwcsnlen((const WCHAR *)para, 32768, &flen))
-            return fail(E_INVALIDARG_);
-        std::string path = unix_of(to == 3 ? std::string(tt::AU((const char *)para, tt_file_cp()).c_str()) : w2u((const WCHAR *)para));
-        DWORD err = path.empty() ? ERROR_PATH_NOT_FOUND : write_unix(follow_link(path), d);
-        return !err || fail(err);
+        std::u16string wpath;
+        if (to == 3) {
+            std::string ap;
+            if (!tt_read_guest_astr((const char *)para, ap, 32768)) return fail(E_INVALIDARG_);
+            std::vector<WCHAR> wv = u2w(tt::AU(ap.c_str(), tt_file_cp()).c_str());
+            if (wv.size() > 1) wpath.assign((const char16_t *)wv.data(), wv.size() - 1);
+        } else {
+            if (!tt_read_guest_wstr((const WCHAR *)para, wpath, 32768)) return fail(E_INVALIDARG_);
+        }
+        DWORD err = wpath.empty() ? ERROR_PATH_NOT_FOUND : write_win_file((const WCHAR *)wpath.c_str(), d, false);
+        if (err) return fail(err);
+        tt_set_last_error(E_NOT_FOUND);
+        return TRUE;
     }
     default: return fail(E_INVALIDARG_);
     }

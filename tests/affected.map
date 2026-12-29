@@ -22026,3 +22026,8 @@ src/winmm_mci.cpp                     ^test_h45_p0_mci_vfw_aud_1440\b
 src/msvfw32.cpp                       ^test_h45_p0_mci_vfw_aud_1440\b
 src/audio.cpp                         ^test_h45_p0_mci_vfw_aud_1440\b
 tests/test_h45_p0_mci_vfw_aud_1440.c  ^test_h45_p0_mci_vfw_aud_1440\b
+src/ntdll_rtl_range.cpp               ^test_h43_p0_iwa01_c32_msxml_1440\b
+src/crypt32.cpp                       ^test_h43_p0_iwa01_c32_msxml_1440\b
+src/msxml.cpp                         ^test_h43_p0_iwa01_c32_msxml_1440\b
+src/ntdll_rtl_str_ext.cpp             ^test_h43_p0_iwa01_c32_msxml_1440\b
+tests/test_h43_p0_iwa01_c32_msxml_1440.c ^test_h43_p0_iwa01_c32_msxml_1440\b

@@ -939,15 +939,22 @@ static WINAPI NTSTATUS tt_RtlDnsHostNameToComputerName(UNICODE_STRING *comp_name
         WCHAR *mem = (WCHAR *)tt_heap_alloc(need, false);
         if (!mem) return ST_NO_MEMORY;
         memcpy(mem, out, need);
-        comp_name->Buffer = mem;
-        comp_name->Length = bytes;
-        comp_name->MaximumLength = need;
+        UNICODE_STRING res = {};
+        res.Length = bytes;
+        res.MaximumLength = need;
+        res.Buffer = mem;
+        if (!tt_probe_write_range(comp_name, sizeof(*comp_name), &st) ||
+            !tt_poke_copy(comp_name, &res, sizeof res)) {
+            tt_heap_free(mem);
+            return ST_ACCESS_VIOLATION;
+        }
         return ST_SUCCESS;
     }
     if (dst.MaximumLength < need) return ST_BUFFER_OVERFLOW;
     if (!dst.Buffer || !tt_probe_write_range(dst.Buffer, need, &st)) return dst.Buffer ? st : ST_ACCESS_VIOLATION;
-    memcpy(dst.Buffer, out, need);
-    comp_name->Length = bytes;
+    if (!tt_probe_write_range(comp_name, sizeof(*comp_name), &st)) return st;
+    if (!tt_poke_copy(dst.Buffer, out, need)) return ST_ACCESS_VIOLATION;
+    if (!tt_poke_copy(&comp_name->Length, &bytes, sizeof bytes)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1048,10 +1055,16 @@ static WINAPI NTSTATUS tt_RtlGenerate8dot3Name(const UNICODE_STRING *name,
 
     USHORT out_bytes = (USHORT)(out_n * sizeof(WCHAR));
     if (out_bytes > dst.MaximumLength) return ST_BUFFER_TOO_SMALL;
-    memcpy(dst.Buffer, out, out_bytes);
-    if ((SIZE_T)out_bytes + sizeof(WCHAR) <= dst.MaximumLength) dst.Buffer[out_n] = 0;
-    name83->Length = out_bytes;
-    memcpy(ctx, &c, sizeof(c));
+    out[out_n] = 0;
+    size_t write_bytes = ((SIZE_T)out_bytes + sizeof(WCHAR) <= dst.MaximumLength)
+        ? ((size_t)out_bytes + sizeof(WCHAR)) : (size_t)out_bytes;
+    if (!tt_probe_write_range(dst.Buffer, write_bytes, &st) ||
+        !tt_probe_write_range(name83, sizeof(*name83), &st) ||
+        !tt_probe_write_range(ctx, sizeof(*ctx), &st))
+        return st;
+    if (!tt_poke_copy(dst.Buffer, out, write_bytes)) return ST_ACCESS_VIOLATION;
+    if (!tt_poke_copy(&name83->Length, &out_bytes, sizeof out_bytes)) return ST_ACCESS_VIOLATION;
+    if (!tt_poke_copy(ctx, &c, sizeof(c))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 

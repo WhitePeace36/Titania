@@ -909,8 +909,8 @@ static Document *unwrap_pin_entry(const void *p, NodeUnk **out_unk);
 /* every call also starts with no external loads allowed; parse, validate and transform set their own policy */
 #define LOCK auto lock_ = this->msx_acquire_lock()
 bool same(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
-BSTR bstr8(const xmlChar *s) { if (!s) return tt_SysAllocStringLen(NULL, 0); WCHAR *w = tt_u2w((const char *)s, -1); BSTR b = tt_SysAllocString(w); free(w); return b; }
-BSTR bstr8n(const std::string &s) { WCHAR *w = tt_u2w(s.c_str(), (int)s.size()); BSTR b = tt_SysAllocStringLen(w, (UINT)tt_wcslen(w)); free(w); return b; }
+BSTR bstr8(const xmlChar *s) { if (!s) return tt_SysAllocStringLen(NULL, 0); WCHAR *w = tt_u2w((const char *)s, -1); if (!w) return NULL; BSTR b = tt_SysAllocString(w); free(w); return b; }
+BSTR bstr8n(const std::string &s) { WCHAR *w = tt_u2w(s.c_str(), (int)s.size()); if (!w) return NULL; BSTR b = tt_SysAllocStringLen(w, (UINT)tt_wcslen(w)); free(w); return b; }
 
 static void msx_collect_disp_members(const tt::DispTable *tbl, std::vector<std::tuple<DISPID, std::string, DWORD>> &out)
 {
@@ -4692,6 +4692,63 @@ struct IEnumVARIANT_ : IUnknown {
     virtual HRESULT WINAPI Reset() = 0;
     virtual HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) = 0;
 };
+struct OwnedVarVec {
+    std::vector<VARIANT> v;
+    static void drain(OwnedVarVec *ov)
+    {
+        while (!ov->v.empty()) {
+            VARIANT d = ov->v.back();
+            ov->v.pop_back();
+            if (d.vt == VT_DISPATCH && d.pdispVal) tt::com_release_safe(d.pdispVal);
+            else if (d.vt == VT_UNKNOWN && d.punkVal) tt::com_release_safe(d.punkVal);
+            else if (d.vt == VT_BSTR && d.bstrVal) tt_SysFreeString(d.bstrVal);
+            else tt_VariantClear(&d);
+        }
+    }
+    static void destroy(void *p)
+    {
+        auto *ov = static_cast<OwnedVarVec *>(p);
+        if (!ov) return;
+        drain(ov);
+        delete ov;
+    }
+};
+static HRESULT enum_var_preflight(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched)
+{
+    if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
+    if (pCeltFetched) {
+        ULONG z = 0;
+        if (!tt_probe_poke_copy(pCeltFetched, &z, sizeof z)) return E_POINTER;
+    }
+    if (celt == 0) return S_OK;
+    if (!rgVar) return E_INVALIDARG;
+    if (celt > 1 && !pCeltFetched) return E_INVALIDARG;
+    size_t total_bytes = 0;
+    if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &total_bytes) || !tt_mem_writable(rgVar, total_bytes))
+        return E_POINTER;
+    return S_FALSE;
+}
+static bool enum_var_publish(VARIANT *rgVar, ULONG celt, ULONG *pCeltFetched,
+                             const VARIANT *staged, ULONG got)
+{
+    size_t copy_bytes = (size_t)got * sizeof(VARIANT);
+    size_t check_slots = (size_t)got + (got < celt ? 1u : 0u);
+    size_t check_bytes = check_slots * sizeof(VARIANT);
+    if (check_bytes && !tt_mem_writable(rgVar, check_bytes)) return false;
+    if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return false;
+    if (got < celt) {
+        VARIANT empty;
+        tt_VariantInit(&empty);
+        if (!tt_probe_poke_copy(&rgVar[got], &empty, sizeof empty)) return false;
+    }
+    if (pCeltFetched && !tt_probe_poke_copy(pCeltFetched, &got, sizeof got)) return false;
+    if (copy_bytes && !tt_probe_poke_copy(rgVar, staged, copy_bytes)) {
+        if (pCeltFetched) { ULONG z = 0; (void)tt_probe_poke_copy(pCeltFetched, &z, sizeof z); }
+        return false;
+    }
+    return true;
+}
+
 struct NodeList;
 struct NodeListEnum final : IEnumVARIANT_ {
     LONG refs = 1;
@@ -5145,52 +5202,60 @@ HRESULT WINAPI NodeListEnum::QueryInterface(const GUID &iid, void **out)
 }
 HRESULT WINAPI NodeListEnum::Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched)
 {
-    if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
-    if (pCeltFetched) *pCeltFetched = 0;
-    if (celt == 0) return S_OK;
-    if (!rgVar) return E_INVALIDARG;
-    if (celt > 1 && !pCeltFetched) return E_INVALIDARG;
-    if (!tt_mem_writable(&rgVar[0], sizeof(VARIANT))) return E_POINTER;
+    HRESULT pre = enum_var_preflight(celt, rgVar, pCeltFetched);
+    if (pre != S_FALSE) return pre;
     NodeList *o = nullptr;
     { MiscLock ml; if (owner && owner->try_addref()) o = owner; }
     if (!o) {
-        if (tt_mem_writable(&rgVar[0], sizeof(VARIANT))) tt_VariantInit(&rgVar[0]);
+        if (!enum_var_publish(rgVar, celt, pCeltFetched, nullptr, 0)) return E_POINTER;
         return S_FALSE;
     }
-    std::vector<IUnknown *> leak_drop;
-    ULONG got = 0;
-    bool ptr_err = false;
+    auto *staged = new (std::nothrow) OwnedVarVec();
+    if (!staged) { o->Release(); return E_OUTOFMEMORY; }
+    tt::UnwindUndo staged_u(staged, OwnedVarVec::destroy);
+    LONG start_idx = 0;
+    bool oom = false;
     {
         auto lock_ = o->msx_acquire_lock();
-        while (got < celt) {
-            IXMLDOMNode *n = o->at(idx);
-            if (!n) {
-                if (tt_mem_writable(&rgVar[got], sizeof(VARIANT))) tt_VariantInit(&rgVar[got]);
+        start_idx = idx;
+        while ((ULONG)staged->v.size() < celt) {
+            IXMLDOMNode *n = o->at(start_idx + (LONG)staged->v.size());
+            if (!n) break;
+            if (!tt::try_vec_grow(staged->v, staged->v.size() + 1u)) {
+                n->Release();
+                oom = true;
                 break;
             }
-            if (!tt_mem_writable(&rgVar[got], sizeof(VARIANT))) {
-                leak_drop.push_back(n);
-                for (ULONG i = 0; i < got; i++) {
-                    if (rgVar[i].vt == VT_DISPATCH && rgVar[i].pdispVal) leak_drop.push_back(rgVar[i].pdispVal);
-                    tt_VariantInit(&rgVar[i]);
-                }
-                ptr_err = true;
-                break;
-            }
-            idx++;
-            tt_VariantInit(&rgVar[got]);
-            rgVar[got].vt = VT_DISPATCH;
-            rgVar[got].pdispVal = n;
-            got++;
+            VARIANT v;
+            tt_VariantInit(&v);
+            v.vt = VT_DISPATCH;
+            v.pdispVal = n;
+            staged->v.push_back(v);
         }
-        if (!ptr_err && !o->live && got > 0) o->pos = idx + 1;
     }
-    o->Release();
-    if (ptr_err) {
-        for (IUnknown *u : leak_drop) u->Release();
+    if (oom) {
+        OwnedVarVec::drain(staged);
+        staged_u.end();
+        delete staged;
+        o->Release();
+        return E_OUTOFMEMORY;
+    }
+    ULONG got = (ULONG)staged->v.size();
+    if (!enum_var_publish(rgVar, celt, pCeltFetched, staged->v.data(), got)) {
+        OwnedVarVec::drain(staged);
+        staged_u.end();
+        delete staged;
+        o->Release();
         return E_POINTER;
     }
-    if (pCeltFetched) *pCeltFetched = got;
+    {
+        auto lock_ = o->msx_acquire_lock();
+        idx = start_idx + (LONG)got;
+        if (!o->live && got > 0) o->pos = idx + 1;
+    }
+    staged_u.end();
+    delete staged;
+    o->Release();
     return got == celt ? S_OK : S_FALSE;
 }
 HRESULT WINAPI NodeListEnum::Reset()
@@ -5329,44 +5394,48 @@ template <class Map> struct NamedMapEnum final : IEnumVARIANT_ {
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
     {
-        if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
-        if (pCeltFetched) *pCeltFetched = 0;
-        if (celt == 0) return S_OK;
-        if (!rgVar) return E_INVALIDARG;
-        if (celt > 1 && !pCeltFetched) return E_INVALIDARG;
-        if (!tt_mem_writable(&rgVar[0], sizeof(VARIANT))) return E_POINTER;
+        HRESULT pre = enum_var_preflight(celt, rgVar, pCeltFetched);
+        if (pre != S_FALSE) return pre;
+        auto *staged = new (std::nothrow) OwnedVarVec();
+        if (!staged) return E_OUTOFMEMORY;
+        tt::UnwindUndo staged_u(staged, OwnedVarVec::destroy);
+        LONG start_idx = 0;
+        { LOCK; start_idx = idx; }
         ULONG got = 0;
         while (got < celt) {
             Map *o = nullptr;
-            LONG cur = 0;
-            { LOCK; if (owner && owner->try_addref()) { o = owner; cur = idx; } }
-            if (!o) {
-                if (tt_mem_writable(&rgVar[got], sizeof(VARIANT))) tt_VariantInit(&rgVar[got]);
-                break;
-            }
+            { LOCK; if (owner && owner->try_addref()) o = owner; }
+            if (!o) break;
             IXMLDOMNode *n = nullptr;
-            HRESULT hr = o->get_item(cur, &n);
+            HRESULT hr = o->get_item(start_idx + (LONG)got, &n);
             o->Release();
             if (hr != S_OK || !n) {
                 if (n) n->Release();
-                if (tt_mem_writable(&rgVar[got], sizeof(VARIANT))) tt_VariantInit(&rgVar[got]);
                 break;
             }
-            if (!tt_mem_writable(&rgVar[got], sizeof(VARIANT))) {
+            if (!tt::try_vec_grow(staged->v, staged->v.size() + 1u)) {
                 n->Release();
-                for (ULONG i = 0; i < got; i++) {
-                    if (rgVar[i].vt == VT_DISPATCH && rgVar[i].pdispVal) rgVar[i].pdispVal->Release();
-                    tt_VariantInit(&rgVar[i]);
-                }
-                return E_POINTER;
+                OwnedVarVec::drain(staged);
+                staged_u.end();
+                delete staged;
+                return E_OUTOFMEMORY;
             }
-            { LOCK; idx = cur + 1; }
-            tt_VariantInit(&rgVar[got]);
-            rgVar[got].vt = VT_DISPATCH;
-            rgVar[got].pdispVal = n;
+            VARIANT v;
+            tt_VariantInit(&v);
+            v.vt = VT_DISPATCH;
+            v.pdispVal = n;
+            staged->v.push_back(v);
             got++;
         }
-        if (pCeltFetched) *pCeltFetched = got;
+        if (!enum_var_publish(rgVar, celt, pCeltFetched, staged->v.data(), got)) {
+            OwnedVarVec::drain(staged);
+            staged_u.end();
+            delete staged;
+            return E_POINTER;
+        }
+        { LOCK; idx = start_idx + (LONG)got; }
+        staged_u.end();
+        delete staged;
         return got == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -5860,35 +5929,50 @@ struct ParseErrorCollection final : IXMLDOMParseErrorCollection_ {
         ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
         HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
         {
-            if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
-            if (pCeltFetched) *pCeltFetched = 0;
-            if (celt == 0) return S_OK;
-            if (!rgVar) return E_INVALIDARG;
-            if (celt > 1 && !pCeltFetched) return E_INVALIDARG;
-            if (!tt_mem_writable(&rgVar[0], sizeof(VARIANT))) return E_POINTER;
-            ULONG got = 0;
-            while (got < celt) {
-                if (!tt_mem_writable(&rgVar[got], sizeof(VARIANT))) {
-                    for (ULONG i = 0; i < got; i++) {
-                        if (rgVar[i].vt == VT_DISPATCH && rgVar[i].pdispVal) rgVar[i].pdispVal->Release();
-                        tt_VariantInit(&rgVar[i]);
-                    }
-                    return E_POINTER;
+            HRESULT pre = enum_var_preflight(celt, rgVar, pCeltFetched);
+            if (pre != S_FALSE) return pre;
+            size_t start = 0;
+            ULONG take = 0;
+            {
+                tt::ScopedLock lk(mu);
+                start = idx;
+                size_t avail = idx < owner->items.size() ? owner->items.size() - idx : 0;
+                take = (ULONG)((size_t)celt < avail ? (size_t)celt : avail);
+                for (ULONG i = 0; i < take; i++) {
+                    if (!owner->items[start + i]) { take = i; break; }
                 }
-                IDispatch *item = nullptr;
-                {
-                    tt::ScopedLock lk(mu);
-                    if (idx < owner->items.size()) item = owner->items[idx++];
-                }
-                if (!item) { tt_VariantInit(&rgVar[got]); break; }
-                item->AddRef();
-                tt_VariantInit(&rgVar[got]);
-                rgVar[got].vt = VT_DISPATCH;
-                rgVar[got].pdispVal = item;
-                got++;
+                idx = start + take;
             }
-            if (pCeltFetched) *pCeltFetched = got;
-            return got == celt ? S_OK : S_FALSE;
+            auto rollback_idx = [&]() {
+                tt::ScopedLock lk(mu);
+                if (idx == start + take) idx = start;
+            };
+            auto *staged = new (std::nothrow) OwnedVarVec();
+            if (!staged || (take && !tt::try_vec_grow(staged->v, take))) {
+                delete staged;
+                rollback_idx();
+                return E_OUTOFMEMORY;
+            }
+            tt::UnwindUndo staged_u(staged, OwnedVarVec::destroy);
+            for (ULONG i = 0; i < take; i++) {
+                IDispatch *item = owner->items[start + i];
+                item->AddRef();
+                VARIANT v;
+                tt_VariantInit(&v);
+                v.vt = VT_DISPATCH;
+                v.pdispVal = item;
+                staged->v.push_back(v);
+            }
+            if (!enum_var_publish(rgVar, celt, pCeltFetched, staged->v.data(), take)) {
+                rollback_idx();
+                OwnedVarVec::drain(staged);
+                staged_u.end();
+                delete staged;
+                return E_POINTER;
+            }
+            staged_u.end();
+            delete staged;
+            return take == celt ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Skip(ULONG celt) override
         {
@@ -10743,21 +10827,61 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
         HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *fetched) override
         {
-            if (fetched && !tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER;
-            if (celt && (!rgVar || !tt_probe_write_array(rgVar, celt, sizeof(VARIANT)))) return E_POINTER;
-            for (ULONG i = 0; i < celt; i++) tt_VariantInit(&rgVar[i]);
-            ULONG n = 0;
+            HRESULT pre = enum_var_preflight(celt, rgVar, fetched);
+            if (pre != S_FALSE) return pre;
+            std::vector<std::string> uris;
+            size_t start = 0;
+            ULONG take = 0;
             {
                 LOCK;
-                while (n < celt && pos < owner->entries.size()) {
-                    rgVar[n].vt = VT_BSTR;
-                    rgVar[n].bstrVal = bstr8n(owner->entries[pos].uri);
-                    pos++;
-                    n++;
+                start = pos;
+                size_t avail = pos < owner->entries.size() ? owner->entries.size() - pos : 0;
+                take = (ULONG)((size_t)celt < avail ? (size_t)celt : avail);
+                if (take) {
+                    if (!tt::try_vec_grow(uris, take)) return E_OUTOFMEMORY;
+                    for (ULONG i = 0; i < take; i++) {
+                        if (!tt::try_alloc_probe(owner->entries[start + i].uri.size() + 1u)) return E_OUTOFMEMORY;
+                        uris.push_back(owner->entries[start + i].uri);
+                    }
+                    pos = start + take;
                 }
             }
-            if (fetched) *fetched = n;
-            return n == celt ? S_OK : S_FALSE;
+            auto rollback_pos = [&]() {
+                LOCK;
+                if (pos == start + take) pos = start;
+            };
+            auto *staged = new (std::nothrow) OwnedVarVec();
+            if (!staged || (take && !tt::try_vec_grow(staged->v, take))) {
+                delete staged;
+                rollback_pos();
+                return E_OUTOFMEMORY;
+            }
+            tt::UnwindUndo staged_u(staged, OwnedVarVec::destroy);
+            for (ULONG i = 0; i < take; i++) {
+                BSTR b = bstr8n(uris[i]);
+                if (!b) {
+                    rollback_pos();
+                    OwnedVarVec::drain(staged);
+                    staged_u.end();
+                    delete staged;
+                    return E_OUTOFMEMORY;
+                }
+                VARIANT v;
+                tt_VariantInit(&v);
+                v.vt = VT_BSTR;
+                v.bstrVal = b;
+                staged->v.push_back(v);
+            }
+            if (!enum_var_publish(rgVar, celt, fetched, staged->v.data(), take)) {
+                rollback_pos();
+                OwnedVarVec::drain(staged);
+                staged_u.end();
+                delete staged;
+                return E_POINTER;
+            }
+            staged_u.end();
+            delete staged;
+            return take == celt ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Skip(ULONG celt) override
         {
@@ -11112,30 +11236,42 @@ struct DocNamespacesCollection final : IXMLDOMSchemaCollection {
         ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
         HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
         {
-            if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
-            if (pCeltFetched) *pCeltFetched = 0;
-            if (celt == 0) return S_OK;
-            if (!rgVar) return E_INVALIDARG;
-            if (celt > 1 && !pCeltFetched) return E_INVALIDARG;
-            if (!tt_mem_writable(&rgVar[0], sizeof(VARIANT))) return E_POINTER;
+            HRESULT pre = enum_var_preflight(celt, rgVar, pCeltFetched);
+            if (pre != S_FALSE) return pre;
             std::vector<std::string> uris = owner->collect_uris_safe();
-            ULONG got = 0;
-            while (got < celt) {
-                if (!tt_mem_writable(&rgVar[got], sizeof(VARIANT))) {
-                    for (ULONG i = 0; i < got; i++) tt_VariantClear(&rgVar[i]);
-                    return E_POINTER;
-                }
-                if (idx >= uris.size()) {
-                    tt_VariantInit(&rgVar[got]);
-                    break;
-                }
-                tt_VariantInit(&rgVar[got]);
-                rgVar[got].vt = VT_BSTR;
-                rgVar[got].bstrVal = bstr8n(uris[idx++]);
-                got++;
+            size_t start = idx;
+            size_t avail = start < uris.size() ? uris.size() - start : 0;
+            ULONG take = (ULONG)((size_t)celt < avail ? (size_t)celt : avail);
+            auto *staged = new (std::nothrow) OwnedVarVec();
+            if (!staged || (take && !tt::try_vec_grow(staged->v, take))) {
+                delete staged;
+                return E_OUTOFMEMORY;
             }
-            if (pCeltFetched) *pCeltFetched = got;
-            return got == celt ? S_OK : S_FALSE;
+            tt::UnwindUndo staged_u(staged, OwnedVarVec::destroy);
+            for (ULONG i = 0; i < take; i++) {
+                BSTR b = bstr8n(uris[start + i]);
+                if (!b) {
+                    OwnedVarVec::drain(staged);
+                    staged_u.end();
+                    delete staged;
+                    return E_OUTOFMEMORY;
+                }
+                VARIANT v;
+                tt_VariantInit(&v);
+                v.vt = VT_BSTR;
+                v.bstrVal = b;
+                staged->v.push_back(v);
+            }
+            if (!enum_var_publish(rgVar, celt, pCeltFetched, staged->v.data(), take)) {
+                OwnedVarVec::drain(staged);
+                staged_u.end();
+                delete staged;
+                return E_POINTER;
+            }
+            idx = start + take;
+            staged_u.end();
+            delete staged;
+            return take == celt ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Skip(ULONG celt) override
         {

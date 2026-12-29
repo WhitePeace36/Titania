@@ -11,6 +11,7 @@
 #include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/base64.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -921,13 +922,76 @@ struct HT_TABLE_ {
     void *Directory; /* LIST_ENTRY_ *buckets */
 };
 
-inline LIST_ENTRY_ *ht_bucket(HT_TABLE_ *ht, ULONG idx)
+inline bool ht_valid(const HT_TABLE_ &ht)
 {
-    return (LIST_ENTRY_ *)ht->Directory + (idx % ht->TableSize);
+    return ht.Directory != nullptr && ht.TableSize != 0u;
 }
-inline ULONG ht_idx(HT_TABLE_ *ht, ULONG_PTR sig)
+inline LIST_ENTRY_ *ht_bucket(const HT_TABLE_ &ht, ULONG idx)
 {
-    return (ULONG)((sig ^ (sig >> 16)) & (ht->TableSize - 1u));
+    return (LIST_ENTRY_ *)((uintptr_t)ht.Directory + (uintptr_t)(idx % ht.TableSize) * sizeof(LIST_ENTRY_));
+}
+inline ULONG ht_idx(const HT_TABLE_ &ht, ULONG_PTR sig)
+{
+    return (ULONG)((sig ^ (sig >> 16)) % ht.TableSize);
+}
+inline bool ht_peek_le(const LIST_ENTRY_ *p, LIST_ENTRY_ *out)
+{
+    return p && tt_peek_copy(out, p, sizeof(*out));
+}
+inline bool ht_list_insert_before(LIST_ENTRY_ *pos, LIST_ENTRY_ *n)
+{
+    LIST_ENTRY_ pos_le = {};
+    if (!ht_peek_le(pos, &pos_le) || !pos_le.Blink) return false;
+    LIST_ENTRY_ *prev = pos_le.Blink;
+    if (!tt_mem_writable(n, sizeof(*n)) ||
+        !tt_mem_writable(pos, sizeof(*pos)) ||
+        !tt_mem_writable(prev, sizeof(*prev)))
+        return false;
+    LIST_ENTRY_ n_le = { pos, prev };
+    if (!tt_poke_copy(n, &n_le, sizeof n_le)) return false;
+    if (!tt_poke(&prev->Flink, n)) return false;
+    if (!tt_poke(&pos->Blink, n)) return false;
+    return true;
+}
+inline bool ht_list_remove(LIST_ENTRY_ *n, LIST_ENTRY_ **prev_out, LIST_ENTRY_ **next_out)
+{
+    LIST_ENTRY_ n_le = {};
+    if (!ht_peek_le(n, &n_le) || !n_le.Flink || !n_le.Blink) return false;
+    LIST_ENTRY_ *prev = n_le.Blink;
+    LIST_ENTRY_ *next = n_le.Flink;
+    if (!tt_mem_writable(n, sizeof(*n)) ||
+        !tt_mem_writable(prev, sizeof(*prev)) ||
+        !tt_mem_writable(next, sizeof(*next)))
+        return false;
+    if (!tt_poke(&prev->Flink, next)) return false;
+    if (!tt_poke(&next->Blink, prev)) return false;
+    LIST_ENTRY_ zero_le = { nullptr, nullptr };
+    (void)tt_poke_copy(n, &zero_le, sizeof zero_le);
+    *prev_out = prev;
+    *next_out = next;
+    return true;
+}
+template <class C>
+inline bool ht_try_grow_probe(const C &c)
+{
+    size_t need = sizeof(typename C::value_type) + 64u;
+    if (c.size() + 1u >= c.bucket_count()) {
+        size_t nb = c.bucket_count() > 16u ? c.bucket_count() : 16u;
+        size_t bbytes = 0;
+        if (__builtin_mul_overflow(nb, 3u * sizeof(void *), &bbytes) ||
+            __builtin_add_overflow(need, bbytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+inline LIST_ENTRY_ *ht_advance_hare(LIST_ENTRY_ *hare, const LIST_ENTRY_ *head)
+{
+    if (!hare || hare == head) return nullptr;
+    LIST_ENTRY_ h1 = {};
+    if (!ht_peek_le(hare, &h1) || !h1.Flink || h1.Flink == head) return nullptr;
+    LIST_ENTRY_ h2 = {};
+    if (!ht_peek_le(h1.Flink, &h2)) return nullptr;
+    return h2.Flink;
 }
 
 pthread_mutex_t g_ht_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -952,7 +1016,7 @@ static WINAPI BOOLEAN tt_RtlCreateHashTableEx(HT_TABLE_ **out_ht, ULONG init_siz
         if (!ht) return FALSE;
         owned = true;
     } else {
-        if (!tt_mem_writable(ht, sizeof(HT_TABLE_)) || !tt_poke_zero(ht, sizeof(HT_TABLE_))) return FALSE;
+        if (!tt_mem_writable(ht, sizeof(HT_TABLE_))) return FALSE;
     }
     LIST_ENTRY_ *buckets = (LIST_ENTRY_ *)tt_heap_alloc((size_t)sz * sizeof(LIST_ENTRY_), true);
     if (!buckets) { if (owned) tt_heap_free(ht); return FALSE; }
@@ -963,13 +1027,24 @@ static WINAPI BOOLEAN tt_RtlCreateHashTableEx(HT_TABLE_ **out_ht, ULONG init_siz
     tmp.TableSize = sz;
     tmp.DivisorMask = sz - 1u;
     tmp.Directory = buckets;
+    bool tracked = true;
     {
         tt::ScopedLock l(g_ht_lock);
-        g_ht_dirs[buckets] = sz;
-        if (owned) g_ht_tables.insert(ht);
+        if (g_ht_dirs.find(buckets) == g_ht_dirs.end() && !ht_try_grow_probe(g_ht_dirs)) {
+            tracked = false;
+        } else if (owned && g_ht_tables.find(ht) == g_ht_tables.end() && !ht_try_grow_probe(g_ht_tables)) {
+            tracked = false;
+        } else {
+            g_ht_dirs[buckets] = sz;
+            if (owned) g_ht_tables.insert(ht);
+        }
     }
-    bool ok = owned ? ((*ht = tmp), tt_poke(out_ht, ht))
-                    : (tt_poke_copy(ht, &tmp, sizeof tmp) && tt_poke(out_ht, ht));
+    if (!tracked) {
+        tt_heap_free(buckets);
+        if (owned) tt_heap_free(ht);
+        return FALSE;
+    }
+    bool ok = tt_poke_copy(ht, &tmp, sizeof tmp) && tt_poke(out_ht, ht);
     if (!ok) {
         bool own_dir = false, own_ht = false;
         {
@@ -992,110 +1067,226 @@ static WINAPI BOOLEAN tt_RtlCreateHashTable(HT_TABLE_ **out_ht, ULONG shift, ULO
 
 static WINAPI void tt_RtlDeleteHashTable(HT_TABLE_ *ht)
 {
-    if (!ht || !tt_mem_writable(ht, sizeof(*ht))) return;
-    void *dir = ht->Directory;
-    ULONG flags = ht->Flags;
+    if (!ht) return;
+    HT_TABLE_ t = {};
+    if (!tt_peek_copy(&t, ht, sizeof t)) return;
     bool own_dir = false, own_ht = false;
     {
         tt::ScopedLock l(g_ht_lock);
-        if (dir) own_dir = (g_ht_dirs.erase(dir) != 0);
-        if (flags & 1u) own_ht = (g_ht_tables.erase(ht) != 0);
+        if (t.Directory) own_dir = (g_ht_dirs.erase(t.Directory) != 0);
+        if (t.Flags & 1u) own_ht = (g_ht_tables.erase(ht) != 0);
     }
     if (own_dir) {
-        ht->Directory = nullptr;
-        tt_heap_free(dir);
+        void *nil = nullptr;
+        (void)tt_poke(&ht->Directory, nil);
+        tt_heap_free(t.Directory);
     }
     if (own_ht) tt_heap_free(ht);
 }
 
 static WINAPI BOOLEAN tt_RtlInsertEntryHashTable(HT_TABLE_ *ht, HT_ENTRY_ *entry, ULONG_PTR sig, HT_CONTEXT_ *ctx)
 {
-    if (!ht || !entry || !ht->Directory) return FALSE;
-    entry->Signature = sig;
-    LIST_ENTRY_ *head = (ctx && ctx->ChainHead) ? ctx->ChainHead : ht_bucket(ht, ht_idx(ht, sig));
-    bool was_empty = (head->Flink == head);
-    list_insert_before(head, &entry->Linkage);
-    ht->NumEntries++;
-    if (was_empty) ht->NonEmptyBuckets++;
+    if (!ht || !entry) return FALSE;
+    HT_TABLE_ t = {};
+    if (!tt_peek_copy(&t, ht, sizeof t) || !ht_valid(t)) return FALSE;
+    HT_CONTEXT_ c = {};
+    bool has_ctx = false;
+    if (ctx) {
+        if (!tt_peek_copy(&c, ctx, sizeof c)) return FALSE;
+        has_ctx = true;
+    }
+    LIST_ENTRY_ *head = (has_ctx && c.ChainHead) ? c.ChainHead : ht_bucket(t, ht_idx(t, sig));
+    LIST_ENTRY_ head_le = {};
+    if (!ht_peek_le(head, &head_le) || !head_le.Blink) return FALSE;
+    if (!tt_mem_writable(ht, sizeof(*ht)) ||
+        !tt_mem_writable(entry, sizeof(*entry)) ||
+        !tt_mem_writable(head, sizeof(*head)) ||
+        !tt_mem_writable(head_le.Blink, sizeof(*head_le.Blink)))
+        return FALSE;
+    bool was_empty = (head_le.Flink == head);
+    if (!tt_poke_copy(&entry->Signature, &sig, sizeof sig)) return FALSE;
+    if (!ht_list_insert_before(head, &entry->Linkage)) return FALSE;
+    t.NumEntries++;
+    if (was_empty) t.NonEmptyBuckets++;
+    (void)tt_poke(&ht->NumEntries, t.NumEntries);
+    if (was_empty) (void)tt_poke(&ht->NonEmptyBuckets, t.NonEmptyBuckets);
     return TRUE;
 }
 
 static WINAPI BOOLEAN tt_RtlRemoveEntryHashTable(HT_TABLE_ *ht, HT_ENTRY_ *entry, HT_CONTEXT_ *ctx)
 {
     (void)ctx;
-    if (!ht || !entry || !entry->Linkage.Flink || !entry->Linkage.Blink) return FALSE;
-    LIST_ENTRY_ *prev = entry->Linkage.Blink;
-    LIST_ENTRY_ *next = entry->Linkage.Flink;
-    list_remove(&entry->Linkage);
-    if (ht->NumEntries) ht->NumEntries--;
-    if (prev == next && ht->NonEmptyBuckets) ht->NonEmptyBuckets--;
+    if (!ht || !entry) return FALSE;
+    HT_TABLE_ t = {};
+    if (!tt_peek_copy(&t, ht, sizeof t) || !tt_mem_writable(ht, sizeof(*ht))) return FALSE;
+    LIST_ENTRY_ *prev = nullptr, *next = nullptr;
+    if (!ht_list_remove(&entry->Linkage, &prev, &next)) return FALSE;
+    if (t.NumEntries) {
+        t.NumEntries--;
+        (void)tt_poke(&ht->NumEntries, t.NumEntries);
+    }
+    if (prev == next && t.NonEmptyBuckets) {
+        t.NonEmptyBuckets--;
+        (void)tt_poke(&ht->NonEmptyBuckets, t.NonEmptyBuckets);
+    }
     return TRUE;
 }
 
 static WINAPI HT_ENTRY_ *tt_RtlLookupEntryHashTable(HT_TABLE_ *ht, ULONG_PTR sig, HT_CONTEXT_ *ctx)
 {
-    if (!ht || !ht->Directory) return nullptr;
-    LIST_ENTRY_ *head = ht_bucket(ht, ht_idx(ht, sig));
-    if (ctx) { ctx->ChainHead = head; ctx->PrevLinkage = head; ctx->Signature = sig; }
-    for (LIST_ENTRY_ *p = head->Flink; p != head; p = p->Flink) {
-        HT_ENTRY_ *e = (HT_ENTRY_ *)p;
-        if (e->Signature == sig) {
-            if (ctx) ctx->PrevLinkage = p->Blink;
-            return e;
+    HT_TABLE_ t = {};
+    if (!ht || !tt_peek_copy(&t, ht, sizeof t) || !ht_valid(t)) return nullptr;
+    LIST_ENTRY_ *head = ht_bucket(t, ht_idx(t, sig));
+    LIST_ENTRY_ head_le = {};
+    if (!ht_peek_le(head, &head_le)) return nullptr;
+    if (ctx) {
+        HT_CONTEXT_ c = { head, head, sig };
+        if (!tt_poke_copy(ctx, &c, sizeof c)) return nullptr;
+    }
+    LIST_ENTRY_ *p = head_le.Flink;
+    LIST_ENTRY_ *hare = p;
+    while (p && p != head) {
+        HT_ENTRY_ e = {};
+        if (!tt_peek_copy(&e, p, sizeof e)) return nullptr;
+        if (e.Signature == sig) {
+            if (ctx) {
+                HT_CONTEXT_ c = { head, e.Linkage.Blink, sig };
+                if (!tt_poke_copy(ctx, &c, sizeof c)) return nullptr;
+            }
+            return (HT_ENTRY_ *)p;
         }
+        p = e.Linkage.Flink;
+        hare = ht_advance_hare(hare, head);
+        if (p && p == hare) return nullptr;
     }
     return nullptr;
 }
 
 static WINAPI HT_ENTRY_ *tt_RtlGetNextEntryHashTable(HT_TABLE_ *ht, HT_CONTEXT_ *ctx)
 {
-    if (!ht || !ctx || !ctx->ChainHead || !ctx->PrevLinkage) return nullptr;
-    LIST_ENTRY_ *start = ctx->PrevLinkage->Flink;
-    if (start == ctx->ChainHead) return nullptr;
-    for (LIST_ENTRY_ *p = start->Flink; p != ctx->ChainHead; p = p->Flink) {
-        HT_ENTRY_ *e = (HT_ENTRY_ *)p;
-        if (e->Signature == ctx->Signature) {
-            ctx->PrevLinkage = p->Blink;
-            return e;
+    if (!ht || !ctx) return nullptr;
+    HT_TABLE_ t = {};
+    HT_CONTEXT_ c = {};
+    if (!tt_peek_copy(&t, ht, sizeof t) || !tt_peek_copy(&c, ctx, sizeof c) || !c.ChainHead || !c.PrevLinkage)
+        return nullptr;
+    LIST_ENTRY_ prev_le = {};
+    if (!ht_peek_le(c.PrevLinkage, &prev_le)) return nullptr;
+    LIST_ENTRY_ *start = prev_le.Flink;
+    if (!start || start == c.ChainHead) return nullptr;
+    LIST_ENTRY_ start_le = {};
+    if (!ht_peek_le(start, &start_le)) return nullptr;
+    LIST_ENTRY_ *p = start_le.Flink;
+    LIST_ENTRY_ *hare = p;
+    while (p && p != c.ChainHead) {
+        HT_ENTRY_ e = {};
+        if (!tt_peek_copy(&e, p, sizeof e)) return nullptr;
+        if (e.Signature == c.Signature) {
+            if (!tt_poke(&ctx->PrevLinkage, e.Linkage.Blink)) return nullptr;
+            return (HT_ENTRY_ *)p;
         }
+        p = e.Linkage.Flink;
+        hare = ht_advance_hare(hare, c.ChainHead);
+        if (p && p == hare) return nullptr;
     }
     return nullptr;
 }
 
 static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
 {
-    if (!ht || !tt_mem_writable(ht, sizeof(*ht)) || !ht->Directory || ht->NumEnumerators) return FALSE;
-    LIST_ENTRY_ *ob = (LIST_ENTRY_ *)ht->Directory;
-    ULONG old_sz = ht->TableSize;
+    if (!ht || !tt_mem_writable(ht, sizeof(*ht))) return FALSE;
+    HT_TABLE_ t = {};
+    if (!tt_peek_copy(&t, ht, sizeof t) || !ht_valid(t) || t.NumEnumerators) return FALSE;
+    LIST_ENTRY_ *ob = (LIST_ENTRY_ *)t.Directory;
+    ULONG old_sz = t.TableSize;
     if (old_sz == 0 || old_sz >= (1u << 20)) return FALSE;
     {
         tt::ScopedLock l(g_ht_lock);
         auto it = g_ht_dirs.find(ob);
         if (it == g_ht_dirs.end() || it->second != old_sz) return FALSE;
     }
+    /* Snapshot and validate all chains before allocating or mutating any links. */
+    struct NodeSnap { LIST_ENTRY_ *node; ULONG_PTR sig; ULONG old_bucket; };
+    std::vector<NodeSnap> nodes;
+    for (ULONG i = 0; i < old_sz; i++) {
+        LIST_ENTRY_ *head = &ob[i];
+        LIST_ENTRY_ b_le = {};
+        if (!ht_peek_le(head, &b_le)) return FALSE;
+        LIST_ENTRY_ *prev = head;
+        LIST_ENTRY_ *p = b_le.Flink;
+        LIST_ENTRY_ *hare = p;
+        while (p != head) {
+            if (!p) return FALSE;
+            HT_ENTRY_ e = {};
+            if (!tt_peek_copy(&e, p, sizeof e)) return FALSE;
+            if (e.Linkage.Blink != prev || !tt_mem_writable(p, sizeof(LIST_ENTRY_))) return FALSE;
+            if (!tt::try_vec_grow(nodes, nodes.size() + 1u)) return FALSE;
+            nodes.push_back({ p, e.Signature, i });
+            prev = p;
+            p = e.Linkage.Flink;
+            hare = ht_advance_hare(hare, head);
+            if (p && p == hare) return FALSE;
+        }
+        if (b_le.Blink != prev) return FALSE;
+    }
     ULONG new_sz = old_sz << 1;
     LIST_ENTRY_ *nb = (LIST_ENTRY_ *)tt_heap_alloc((size_t)new_sz * sizeof(LIST_ENTRY_), true);
     if (!nb) return FALSE;
     for (ULONG i = 0; i < new_sz; i++) { nb[i].Flink = &nb[i]; nb[i].Blink = &nb[i]; }
-    ht->Directory = nb;
-    ht->TableSize = new_sz;
-    ht->DivisorMask = new_sz - 1u;
-    ht->NonEmptyBuckets = 0;
-    for (ULONG i = 0; i < old_sz; i++) {
-        while (ob[i].Flink != &ob[i]) {
-            LIST_ENTRY_ *node = ob[i].Flink;
-            list_remove(node);
-            HT_ENTRY_ *e = (HT_ENTRY_ *)node;
-            LIST_ENTRY_ *head = ht_bucket(ht, ht_idx(ht, e->Signature));
-            if (head->Flink == head) ht->NonEmptyBuckets++;
-            list_insert_before(head, node);
+    bool tracked = false;
+    {
+        tt::ScopedLock l(g_ht_lock);
+        auto it = g_ht_dirs.find(ob);
+        if (it != g_ht_dirs.end() && it->second == old_sz &&
+            (g_ht_dirs.find(nb) != g_ht_dirs.end() || ht_try_grow_probe(g_ht_dirs))) {
+            g_ht_dirs[nb] = new_sz;
+            tracked = true;
         }
+    }
+    if (!tracked) {
+        tt_heap_free(nb);
+        return FALSE;
+    }
+    HT_TABLE_ nt = t;
+    nt.Directory = nb;
+    nt.TableSize = new_sz;
+    nt.DivisorMask = new_sz - 1u;
+    nt.NonEmptyBuckets = 0;
+    bool relink_ok = true;
+    for (const NodeSnap &ns : nodes) {
+        LIST_ENTRY_ *head = ht_bucket(nt, ht_idx(nt, ns.sig));
+        LIST_ENTRY_ hle = {};
+        if (!ht_peek_le(head, &hle)) {
+            relink_ok = false;
+            break;
+        }
+        if (hle.Flink == head) nt.NonEmptyBuckets++;
+        if (!ht_list_insert_before(head, ns.node)) {
+            relink_ok = false;
+            break;
+        }
+    }
+    if (!relink_ok || !tt_poke_copy(ht, &nt, sizeof nt)) {
+        /* Best-effort fault-safe restore of old bucket chains if relink or ht poke failed. */
+        for (ULONG i = 0; i < old_sz; i++) {
+            LIST_ENTRY_ self = { &ob[i], &ob[i] };
+            (void)tt_poke_copy(&ob[i], &self, sizeof self);
+        }
+        for (const NodeSnap &ns : nodes) {
+            LIST_ENTRY_ *ohead = &ob[ns.old_bucket];
+            (void)ht_list_insert_before(ohead, ns.node);
+        }
+        bool own_nb = false;
+        {
+            tt::ScopedLock l(g_ht_lock);
+            own_nb = (g_ht_dirs.erase(nb) != 0);
+        }
+        if (own_nb) tt_heap_free(nb);
+        return FALSE;
     }
     bool own_ob = false;
     {
         tt::ScopedLock l(g_ht_lock);
         own_ob = (g_ht_dirs.erase(ob) != 0);
-        g_ht_dirs[nb] = new_sz;
     }
     if (own_ob) tt_heap_free(ob);
     return TRUE;
@@ -1103,43 +1294,67 @@ static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
 
 static WINAPI BOOLEAN tt_RtlContractHashTable(HT_TABLE_ *ht)
 {
-    if (!ht || !ht->Directory || ht->NumEnumerators || ht->TableSize <= 128u) return FALSE;
+    HT_TABLE_ t = {};
+    if (!ht || !tt_peek_copy(&t, ht, sizeof t) || !t.Directory || t.NumEnumerators || t.TableSize <= 128u) return FALSE;
     return TRUE;
 }
 
 static WINAPI BOOLEAN tt_RtlInitEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 {
-    if (!ht || !en || !ht->Directory) return FALSE;
-    memset(en, 0, sizeof *en);
-    ht->NumEnumerators++;
-    en->BucketIndex = 0;
-    en->ChainHead = ht_bucket(ht, 0);
-    en->HashEntry.Linkage.Flink = en->ChainHead->Flink;
+    if (!ht || !en) return FALSE;
+    HT_TABLE_ t = {};
+    if (!tt_peek_copy(&t, ht, sizeof t) || !ht_valid(t)) return FALSE;
+    if (!tt_mem_writable(ht, sizeof(*ht)) || !tt_mem_writable(en, sizeof(*en))) return FALSE;
+    LIST_ENTRY_ *head = ht_bucket(t, 0);
+    LIST_ENTRY_ head_le = {};
+    if (!ht_peek_le(head, &head_le)) return FALSE;
+    HT_ENUM_ e = {};
+    e.BucketIndex = 0;
+    e.ChainHead = head;
+    e.HashEntry.Linkage.Flink = head_le.Flink;
+    if (!tt_poke_copy(en, &e, sizeof e)) return FALSE;
+    ULONG nenum = t.NumEnumerators + 1u;
+    if (!tt_poke(&ht->NumEnumerators, nenum)) return FALSE;
     return TRUE;
 }
 
 static WINAPI HT_ENTRY_ *tt_RtlEnumerateEntryHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 {
-    if (!ht || !en || !ht->Directory) return nullptr;
-    while (en->BucketIndex < ht->TableSize) {
-        LIST_ENTRY_ *cur = en->HashEntry.Linkage.Flink;
-        if (cur && cur != en->ChainHead) {
-            en->HashEntry.Linkage.Flink = cur->Flink;
+    if (!ht || !en) return nullptr;
+    HT_TABLE_ t = {};
+    HT_ENUM_ e = {};
+    if (!tt_peek_copy(&t, ht, sizeof t) || !ht_valid(t) || !tt_peek_copy(&e, en, sizeof e)) return nullptr;
+    while (e.BucketIndex < t.TableSize) {
+        LIST_ENTRY_ *cur = e.HashEntry.Linkage.Flink;
+        if (cur && cur != e.ChainHead) {
+            LIST_ENTRY_ cur_le = {};
+            if (!ht_peek_le(cur, &cur_le)) return nullptr;
+            e.HashEntry.Linkage.Flink = cur_le.Flink;
+            if (!tt_poke_copy(en, &e, sizeof e)) return nullptr;
             return (HT_ENTRY_ *)cur;
         }
-        en->BucketIndex++;
-        if (en->BucketIndex < ht->TableSize) {
-            en->ChainHead = ht_bucket(ht, en->BucketIndex);
-            en->HashEntry.Linkage.Flink = en->ChainHead->Flink;
+        e.BucketIndex++;
+        if (e.BucketIndex < t.TableSize) {
+            e.ChainHead = ht_bucket(t, e.BucketIndex);
+            LIST_ENTRY_ head_le = {};
+            if (!ht_peek_le(e.ChainHead, &head_le)) return nullptr;
+            e.HashEntry.Linkage.Flink = head_le.Flink;
         }
     }
+    (void)tt_poke_copy(en, &e, sizeof e);
     return nullptr;
 }
 
 static WINAPI void tt_RtlEndEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 {
-    if (ht && ht->NumEnumerators) ht->NumEnumerators--;
-    if (en) memset(en, 0, sizeof *en);
+    if (ht) {
+        ULONG n = 0;
+        if (tt_peek_copy(&n, &ht->NumEnumerators, sizeof n) && n) {
+            n--;
+            (void)tt_poke(&ht->NumEnumerators, n);
+        }
+    }
+    if (en) (void)tt_poke_zero(en, sizeof *en);
 }
 
 static WINAPI BOOLEAN tt_RtlInitStrongEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
