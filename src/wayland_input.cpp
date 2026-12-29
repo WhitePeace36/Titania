@@ -36,14 +36,15 @@ static int idc_to_shape(int idc)
     }
 }
 
-/* custom cursor images (src/cursoricon.cpp): a persistent cursor surface with a bounded LRU cache
- * of premultiplied ARGB wl_buffers keyed by (HCURSOR, gen). Each wl_buffer stays alive until the
+/* custom cursor images (src/cursoricon.cpp): a persistent cursor surface with an LRU cache of
+ * premultiplied ARGB wl_buffers keyed by (HCURSOR, gen) that grows dynamically when an active
+ * animated cursor has more than CURSOR_CACHE_MAX frames. Each wl_buffer stays alive until the
  * compositor sends wl_buffer.release (destroying a committed buffer before release violates the shm
  * protocol); retired buffers self-destroy on release. */
 static constexpr size_t CURSOR_CACHE_MAX = 32;
 struct cursor_buf {
     struct wl_buffer *buf;
-    uintptr_t handle;  /* HCURSOR key (0 = uncached, e.g. animated cursor frame) */
+    uintptr_t handle;  /* HCURSOR key (0 = uncached) */
     uint64_t gen;      /* monotonic cursoricon gen (0 = uncached) */
     int w, h;
     uint64_t lru;      /* monotonic access counter for LRU eviction */
@@ -60,8 +61,9 @@ static struct {
     bool on;
     bool dirty;                /* need wl_surface_attach + damage on next apply_cursor */
     uint64_t lru_seq;
-    cursor_buf *cache[CURSOR_CACHE_MAX];
+    cursor_buf **cache;
     size_t cache_n;
+    size_t cache_cap;
 } ccur;
 
 static void cursor_buf_release(void *d, struct wl_buffer *b)
@@ -127,7 +129,10 @@ void tt_wl::clear_cursor_cache(void)
         if (cb == active) active = NULL;
         retire_cursor_buf(cb);
     }
+    free(ccur.cache);
+    ccur.cache = NULL;
     ccur.cache_n = 0;
+    ccur.cache_cap = 0;
     if (active) retire_cursor_buf(active);
 }
 
@@ -247,22 +252,23 @@ bool tt_wl_try_set_cached_cursor(uintptr_t handle, uint64_t gen, int w, int h, i
     return true;
 }
 
-void tt_wl_invalidate_cursor_cache(uintptr_t handle, uint64_t gen)
+void tt_wl_invalidate_cursor_cache(uintptr_t handle, uint64_t gen, uint64_t gen_count = 1)
 {
-    if (!tt_wl_available() || !handle || !gen) return;
+    if (!tt_wl_available() || !handle || !gen || !gen_count) return;
     bool destroyed = false;
     tt_wl_lock();
-    for (size_t i = 0; i < ccur.cache_n; i++) {
+    for (size_t i = 0; i < ccur.cache_n; ) {
         cursor_buf *cb = ccur.cache[i];
-        if (cb->handle == handle && cb->gen == gen) {
+        if (cb->handle == handle && cb->gen >= gen && cb->gen - gen < gen_count) {
             ccur.cache[i] = ccur.cache[--ccur.cache_n];
             cb->cached = false;
             if (ccur.buf != cb) {
                 if (ccur.attached_buf == cb) { ccur.attached_buf = NULL; ccur.dirty = true; }
-                destroyed = retire_cursor_buf(cb);
+                if (retire_cursor_buf(cb)) destroyed = true;
             }
-            break;
+            continue;
         }
+        i++;
     }
     tt_wl_unlock();
     if (destroyed) flush();
@@ -307,26 +313,34 @@ void tt_wl_set_cursor_image_keyed(uintptr_t handle, uint64_t gen, const uint32_t
                 } else {
                     wl_buffer_add_listener(b, &cursor_buf_listener, cb);
                     if (want_cache) {
-                        if (ccur.cache_n >= CURSOR_CACHE_MAX) {
-                            /* Evict the least-recently-used non-active cached buffer, preferring busy == 0 */
-                            size_t ev = CURSOR_CACHE_MAX;
+                        /* Evict least-recently-used buffers from other cursors down to CURSOR_CACHE_MAX - 1;
+                         * keep sibling frames of the active cursor (same handle) so >32-frame animations never thrash. */
+                        while (ccur.cache_n >= CURSOR_CACHE_MAX) {
+                            size_t ev = ccur.cache_n;
                             for (size_t i = 0; i < ccur.cache_n; i++) {
                                 cursor_buf *e = ccur.cache[i];
-                                if (e == ccur.buf) continue;
-                                if (ev == CURSOR_CACHE_MAX ||
+                                if (e == ccur.buf || e->handle == handle) continue;
+                                if (ev == ccur.cache_n ||
                                     (e->busy == 0 && ccur.cache[ev]->busy != 0) ||
                                     ((e->busy == 0) == (ccur.cache[ev]->busy == 0) && e->lru < ccur.cache[ev]->lru))
                                     ev = i;
                             }
-                            if (ev < ccur.cache_n) {
-                                cursor_buf *victim = ccur.cache[ev];
-                                ccur.cache[ev] = ccur.cache[--ccur.cache_n];
-                                victim->cached = false;
-                                if (ccur.attached_buf == victim) { ccur.attached_buf = NULL; ccur.dirty = true; }
-                                retire_cursor_buf(victim);
+                            if (ev >= ccur.cache_n) break;
+                            cursor_buf *victim = ccur.cache[ev];
+                            ccur.cache[ev] = ccur.cache[--ccur.cache_n];
+                            victim->cached = false;
+                            if (ccur.attached_buf == victim) { ccur.attached_buf = NULL; ccur.dirty = true; }
+                            retire_cursor_buf(victim);
+                        }
+                        if (ccur.cache_n == ccur.cache_cap) {
+                            size_t ncap = ccur.cache_cap ? ccur.cache_cap * 2 : CURSOR_CACHE_MAX;
+                            size_t bytes = 0;
+                            if (ncap > ccur.cache_cap && tt::checked_mul(ncap, sizeof(cursor_buf *), &bytes)) {
+                                cursor_buf **nc = (cursor_buf **)realloc(ccur.cache, bytes);
+                                if (nc) { ccur.cache = nc; ccur.cache_cap = ncap; }
                             }
                         }
-                        if (ccur.cache_n < CURSOR_CACHE_MAX) {
+                        if (ccur.cache_n < ccur.cache_cap) {
                             ccur.cache[ccur.cache_n++] = cb;
                             cb->cached = true;
                         }

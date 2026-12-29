@@ -1645,6 +1645,7 @@ wayland_tests() {  # compositor-label
     run "xwindow nested on Wayland (a third process's window under an embedded child: composed by the host above it, clipped, moved, hidden, gone with its parent; clicks routed to it; forged nested requests refused)" "XWINDOW NESTED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe nested
     run "comctl32 on Wayland (tooltips as xdg_popups)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
     run "gdiwl (GDI-painted window -> wl_shm)"      "GDIWL OK"   ../titania gdiwl.exe 1500
+    run "test_p3_cur_wl_perf16_1440 on Wayland (Bug Hunt 33 H33-PERF-16: live Wayland ccur.cache animated cursor caching, >32-frame growth, OOM-safe premultiply, range invalidation & concurrent destroy)" "TEST_P3_CUR_WL_PERF16_1440 OK" env TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_cur_wl_perf16_1440.exe
     run "test_bodycam_gdi_present_1440 on Wayland (held GetDC/CS_OWNDC GDI blits & primitives present non-black pixels)" "TEST_BODYCAM_GDI_PRESENT_1440 OK (wayland=1)" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 BODYCAM_NEED_WAYLAND=1 prlimit --core=1 ../titania test_bodycam_gdi_present_1440.exe
     run "nonclient on Wayland (frames, scroll bars, popup menus as xdg_popups)" "NONCLIENT OK" env TITANIA_STRICT=1 ../titania nonclient.exe
     run "ddraw on Wayland (a captioned window made fullscreen by DirectDraw; GDI presentation)" "DDRAW OK" env TITANIA_STRICT=1 ../titania ddraw.exe
@@ -8950,6 +8951,7 @@ while time.time() < end and not os.path.exists(f\"{d}/done\"):
   for c in p_st[3]: c.sendall(ev(1, 0x120, 1) + ev(3, 0, 32767) + sync())
 " "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" prlimit --core=1 ../titania test_h34_p1_perf_blit_wgi_1440.exe "$D"; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
 run "test_p3_hh_ras_task_1440 (H13Z-69 hhctrl OOM-probed allocations/lifecycle, H13Z-70 rasapi32_pbk & taskschd_model EINTR-safe I/O)" "TEST_P3_HH_RAS_TASK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_hh_ras_task_1440.exe
+run "test_p3_cur_wl_perf16_1440 (Bug Hunt 33 H33-PERF-16: animated Wayland cursor ccur.cache keying, dynamic >32-frame capacity, OOM-safe premultiply, DestroyCursor/LR_COPYDELETEORG invalidation & reuse)" "TEST_P3_CUR_WL_PERF16_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_cur_wl_perf16_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

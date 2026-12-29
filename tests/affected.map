@@ -21303,3 +21303,7 @@ src/hhctrl.cpp                        ^test_p3_hh_ras_task_1440\b
 src/rasapi32_pbk.cpp                  ^test_p3_hh_ras_task_1440\b
 src/taskschd_model.cpp                ^test_p3_hh_ras_task_1440\b
 tests/test_p3_hh_ras_task_1440.c      ^test_p3_hh_ras_task_1440\b
+# test_p3_cur_wl_perf16_1440: Bug Hunt 33 H33-PERF-16 (animated Wayland cursor caching & dynamic ccur.cache)
+src/cursoricon.cpp                    ^test_p3_cur_wl_perf16_1440\b
+src/wayland_input.cpp                 ^test_p3_cur_wl_perf16_1440\b
+tests/test_p3_cur_wl_perf16_1440.c    ^test_p3_cur_wl_perf16_1440\b

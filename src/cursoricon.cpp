@@ -54,7 +54,12 @@ void tt_wl_set_cursor_shape(int idc);   /* wayland_input.cpp */
 void tt_wl_set_cursor_image(const uint32_t *premul, int w, int h, int hx, int hy);   /* wayland_input.cpp */
 bool tt_wl_try_set_cached_cursor(uintptr_t handle, uint64_t gen, int w, int h, int hx, int hy);   /* wayland_input.cpp */
 void tt_wl_set_cursor_image_keyed(uintptr_t handle, uint64_t gen, const uint32_t *premul, int w, int h, int hx, int hy);   /* wayland_input.cpp */
-void tt_wl_invalidate_cursor_cache(uintptr_t handle, uint64_t gen);   /* wayland_input.cpp */
+#ifdef FUZZ_NO_EXPORTS
+void tt_wl_invalidate_cursor_cache(uintptr_t handle, uint64_t gen);
+static inline void tt_wl_invalidate_cursor_cache(uintptr_t handle, uint64_t gen, uint64_t) { tt_wl_invalidate_cursor_cache(handle, gen); }
+#else
+void tt_wl_invalidate_cursor_cache(uintptr_t handle, uint64_t gen, uint64_t gen_count = 1);   /* wayland_input.cpp */
+#endif
 extern "C" { void tt_win32u_icon_destroyed(HICON h); }   /* win32u_ext.cpp */
 extern uint64_t tt_proc_start(pid_t pid);
 extern bool tt_proc_alive(pid_t pid, uint64_t start);
@@ -122,6 +127,7 @@ struct icon_obj {
     int shm_slot = -1;
     uint64_t gen = 0;
     int8_t blank_state = -1;                  /* cached once under icons_lock (-1 unknown, 0 visible, 1 blank) */
+    uint8_t destroyed = 0;                    /* atomic: set on table removal so animate() stops caching */
     bool is_icon = true;
     px_buf<uint32_t> argb;                    /* 0xAARRGGBB, straight alpha, top-down */
     px_buf<uint8_t> and_mask;                 /* 1 = transparent; w x h, one byte per pixel */
@@ -140,7 +146,7 @@ bool clone_icon_obj(const icon_obj &src, icon_obj *dst, bool with_frames = true)
 {
     dst->refs = 1;
     dst->w = src.w; dst->h = src.h; dst->hx = src.hx; dst->hy = src.hy; dst->mask_h = src.mask_h;
-    dst->shm_slot = -1; dst->gen = 0; dst->blank_state = src.blank_state;
+    dst->shm_slot = -1; dst->gen = 0; dst->blank_state = src.blank_state; dst->destroyed = 0;
     dst->is_icon = src.is_icon; dst->alpha = src.alpha; dst->shared = false;
     dst->module = src.module; dst->orphan = src.orphan;
     dst->res_name = src.res_name; dst->res_id = src.res_id;
@@ -694,6 +700,7 @@ static bool icon_alloc_slot_locked(icon_obj *o, size_t *out_idx)
         icons.push_back(nullptr);
     }
     o->gen = ++icon_next_gen;
+    for (icon_obj &f : o->frames) f.gen = ++icon_next_gen;
     icons[i] = o;
     *out_idx = i;
     return true;
@@ -714,6 +721,7 @@ static void detach_frames_locked(icon_obj *o, std::vector<icon_obj *> &del_frame
         if (icon_index(fh, &fi)) {
             if (fi < icons.size() && icons[fi]) {
                 icon_obj *fo = icons[fi];
+                __atomic_store_n(&fo->destroyed, 1, __ATOMIC_RELEASE);
                 inval.push_back({ (uintptr_t)fh, fo->gen });
                 icon_clear_slot_locked(fi);
                 cleared = true;
@@ -724,6 +732,8 @@ static void detach_frames_locked(icon_obj *o, std::vector<icon_obj *> &del_frame
     o->frame_handles.clear();
     if (cleared) icon_epoch.fetch_add(1, std::memory_order_release);
 }
+static void invalidate_cursor_cache_sync(const std::vector<std::pair<uintptr_t, uint64_t>> &inval,
+                                         uintptr_t h, uint64_t gone_gen, size_t gone_frames);
 void icon_unref(icon_obj *o)
 {
     if (!o) return;
@@ -736,7 +746,7 @@ void icon_unref(icon_obj *o)
     }
     for (icon_obj *fo : del_frames) delete fo;
     delete o;
-    for (const auto &p : inval) tt_wl_invalidate_cursor_cache(p.first, p.second);
+    invalidate_cursor_cache_sync(inval, 0, 0, 0);
 }
 struct icon_ref {
     icon_obj *o = nullptr;
@@ -765,6 +775,7 @@ icon_ref get_icon(HICON h)
 icon_ref icon_take_locked(size_t i)
 {
     icon_obj *o = icons[i];
+    __atomic_store_n(&o->destroyed, 1, __ATOMIC_RELEASE);
     shm_unpublish(o->shm_slot, icon_handle(i));
     o->shm_slot = -1;
     icon_clear_slot_locked(i);
@@ -1673,11 +1684,14 @@ HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags)
             std::vector<icon_obj *> del_frames;
             std::vector<std::pair<uintptr_t, uint64_t>> inval;
             uint64_t gone_gen = 0;
+            size_t gone_frames = 0;
             {
                 tt::ScopedWrLock lk(icons_lock);
                 if (idx < icons.size() && icons[idx] && !icons[idx]->shared) {
                     icon_obj *o = icons[idx];
                     gone_gen = o->gen;
+                    gone_frames = o->frames.size();
+                    __atomic_store_n(&o->destroyed, 1, __ATOMIC_RELEASE);
                     shm_unpublish(o->shm_slot, (HICON)h);
                     o->shm_slot = -1;
                     icon_clear_slot_locked(idx);
@@ -1688,8 +1702,7 @@ HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags)
             }
             for (icon_obj *fo : del_frames) delete fo;
             delete del;
-            for (const auto &p : inval) tt_wl_invalidate_cursor_cache(p.first, p.second);
-            if (gone_gen) tt_wl_invalidate_cursor_cache((uintptr_t)h, gone_gen);
+            invalidate_cursor_cache_sync(inval, (uintptr_t)h, gone_gen, gone_frames);
         }
     }
     return r;
@@ -1713,6 +1726,7 @@ static WINAPI BOOL destroy(HICON h)
     std::vector<icon_obj *> del_frames;
     std::vector<std::pair<uintptr_t, uint64_t>> inval;
     uint64_t gone_gen = 0;
+    size_t gone_frames = 0;
     {
         tt::ScopedWrLock lk(icons_lock);
         if (idx >= icons.size() || !icons[idx]) {
@@ -1725,6 +1739,8 @@ static WINAPI BOOL destroy(HICON h)
         if (!shared) {
             icon_obj *o = icons[idx];
             gone_gen = o->gen;
+            gone_frames = o->frames.size();
+            __atomic_store_n(&o->destroyed, 1, __ATOMIC_RELEASE);
             shm_unpublish(o->shm_slot, h);
             o->shm_slot = -1;
             icon_clear_slot_locked(idx);
@@ -1735,8 +1751,7 @@ static WINAPI BOOL destroy(HICON h)
         lk.unlock();
         for (icon_obj *fo : del_frames) delete fo;
         delete del;
-        for (const auto &p : inval) tt_wl_invalidate_cursor_cache(p.first, p.second);
-        if (gone_gen) tt_wl_invalidate_cursor_cache((uintptr_t)h, gone_gen);
+        invalidate_cursor_cache_sync(inval, (uintptr_t)h, gone_gen, gone_frames);
         return shared || !active;
     }
 }
@@ -2033,6 +2048,16 @@ static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HICON h, int cx, int cy, 
 }
 
 namespace {
+bool premultiplied_into(const icon_obj *o, px_buf<uint32_t> *out)
+{
+    if (!out->assign_zero(o->argb.size())) return false;
+    for (size_t i = 0; i < o->argb.size(); i++) {
+        uint32_t p = o->argb[i], a = p >> 24;
+        if (!o->xor_mono.empty() && o->and_mask[i] && o->xor_mono[i]) { (*out)[i] = 0xFF000000; continue; }   /* inverting: black */
+        (*out)[i] = (a << 24) | (((p >> 16 & 255) * a / 255) << 16) | (((p >> 8 & 255) * a / 255) << 8) | ((p & 255) * a / 255);
+    }
+    return true;
+}
 std::vector<uint32_t> premultiplied(const icon_obj *o)
 {
     std::vector<uint32_t> pm(o->argb.size());
@@ -2043,19 +2068,48 @@ std::vector<uint32_t> premultiplied(const icon_obj *o)
     }
     return pm;
 }
-/* the animation: a native thread steps through prepared frames until another cursor is set;
+void show_cursor_frame(uintptr_t handle, uint64_t obj_gen, const icon_obj *src, bool cacheable)
+{
+    if (!src || src->w <= 0 || src->h <= 0 || src->argb.size() != (size_t)src->w * (size_t)src->h ||
+        src->and_mask.size() < src->argb.size() ||
+        (!src->xor_mono.empty() && src->xor_mono.size() < src->argb.size()))
+        return;
+    if (cacheable && tt_wl_try_set_cached_cursor(handle, obj_gen, src->w, src->h, src->hx, src->hy))
+        return;
+    if (!tt_wl_available()) return;
+    px_buf<uint32_t> pm;
+    if (!premultiplied_into(src, &pm)) return;
+    if (cacheable)
+        tt_wl_set_cursor_image_keyed(handle, obj_gen, pm.data(), src->w, src->h, src->hx, src->hy);
+    else
+        tt_wl_set_cursor_image(pm.data(), src->w, src->h, src->hx, src->hy);
+}
+/* the animation: a native thread steps through frames via icon_ref until another cursor is set;
  * anim_lock serializes anim_gen changes with Wayland cursor updates (nests outside tt_wl_lock,
  * never held together with icons_lock) so a waking frame never clobbers a newly set cursor */
-struct anim_frame { std::vector<uint32_t> px; int w, h, hx, hy, ms; };
 pthread_mutex_t anim_lock = PTHREAD_MUTEX_INITIALIZER;
+static void invalidate_cursor_cache_sync(const std::vector<std::pair<uintptr_t, uint64_t>> &inval,
+                                         uintptr_t h, uint64_t gone_gen, size_t gone_frames)
+{
+    if (!tt_wl_available()) return;
+    if (inval.empty() && !gone_gen) return;
+    /* Serialize with anim_lock (strictly outside icons_lock and tt_wl_lock) so an in-flight
+     * animate()/tt_cursoricon_show() either finishes before invalidation or observes o->destroyed. */
+    pthread_mutex_lock(&anim_lock);
+    for (const auto &p : inval) tt_wl_invalidate_cursor_cache(p.first, p.second);
+    if (gone_gen) tt_wl_invalidate_cursor_cache(h, gone_gen, (uint64_t)gone_frames + 1u);
+    pthread_mutex_unlock(&anim_lock);
+}
 std::atomic<unsigned> anim_gen{ 0 };
 std::atomic<int> anim_steps{ 0 };   /* frames shown by the running animation (tests read it via GetCursorFrameInfo) */
-struct anim_job { std::vector<anim_frame> steps; unsigned gen; };
+struct anim_job { icon_ref ref; uintptr_t handle; unsigned gen; };
 void *animate(void *p)
 {
     anim_job *j = (anim_job *)p;
-    for (size_t i = 1; anim_gen.load(std::memory_order_acquire) == j->gen; i = (i + 1) % j->steps.size()) {
-        int ms = j->steps[(i + j->steps.size() - 1) % j->steps.size()].ms;
+    const icon_obj *o = j->ref.get();
+    const size_t nsteps = o->seq.size();
+    for (size_t i = 1; anim_gen.load(std::memory_order_acquire) == j->gen; i = (i + 1) % nsteps) {
+        int ms = o->rate_ms[(i + nsteps - 1) % nsteps];
         if (ms > 0) {
             struct timespec ts;
             clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -2067,8 +2121,12 @@ void *animate(void *p)
         pthread_mutex_lock(&anim_lock);
         bool alive = anim_gen.load(std::memory_order_acquire) == j->gen;
         if (alive) {
-            const anim_frame &f = j->steps[i];
-            tt_wl_set_cursor_image(f.px.data(), f.w, f.h, f.hx, f.hy);
+            int fi = o->seq[i];
+            if (fi >= 0 && (size_t)fi < o->frames.size()) {
+                const icon_obj &f = o->frames[(size_t)fi];
+                bool cacheable = !__atomic_load_n(&o->destroyed, __ATOMIC_ACQUIRE);
+                show_cursor_frame(j->handle, f.gen, &f, cacheable);
+            }
             anim_steps.fetch_add(1, std::memory_order_relaxed);
         }
         pthread_mutex_unlock(&anim_lock);
@@ -2194,16 +2252,14 @@ bool tt_cursoricon_show(HCURSOR c, bool *blank, uint64_t *out_gen, int *out_w, i
     uintptr_t v = (uintptr_t)c;
     size_t idx = 0;
     if (!icon_index((HICON)c, &idx)) return false;
-    std::vector<uint32_t> pm;
     int w = 0, h = 0, hx = 0, hy = 0;
     uint64_t obj_gen = 0;
     bool is_blank = false;
-    anim_job *j = nullptr;
+    bool animated = false;
     icon_ref ref;   /* declared outside anim_lock so ~icon_ref() never nests icons_lock inside anim_lock */
-    icon_obj *o = nullptr;
     {
         tt::ScopedRdLock lk(icons_lock);
-        o = idx < icons.size() ? icons[idx] : nullptr;
+        icon_obj *o = idx < icons.size() ? icons[idx] : nullptr;
         if (o && o->w > 0 && o->h > 0 && o->argb.size() == (size_t)o->w * o->h && o->and_mask.size() >= o->argb.size()) {
             w = o->w; h = o->h; hx = o->hx; hy = o->hy;
             obj_gen = o->gen;
@@ -2219,42 +2275,39 @@ bool tt_cursoricon_show(HCURSOR c, bool *blank, uint64_t *out_gen, int *out_w, i
                 __atomic_store_n(&o->blank_state, bs, __ATOMIC_RELAXED);
             }
             is_blank = bs != 0;
-            if (o->seq.size() > 1) {
-                j = new (std::nothrow) anim_job{ {}, 0 };
-                if (j) {
-                    pm = premultiplied(o);
-                    for (size_t i = 0; i < o->seq.size(); i++) {
-                        const icon_obj &f = o->frames[(size_t)o->seq[i]];
-                        j->steps.push_back({ premultiplied(&f), f.w, f.h, f.hx, f.hy, o->rate_ms[i] });
-                    }
-                } else {
-                    __atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED);
-                    ref = icon_ref(o);
-                }
-            } else {
-                __atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED);
-                ref = icon_ref(o);
-            }
-        } else o = nullptr;
+            animated = o->seq.size() > 1 && o->rate_ms.size() == o->seq.size() && !o->frames.empty();
+            __atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED);
+            ref = icon_ref(o);
+        }
     }
-    if (!o) return false;
+    if (!ref) return false;
     if (blank) *blank = is_blank;
     if (out_gen) *out_gen = obj_gen;
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
     if (out_hx) *out_hx = hx;
     if (out_hy) *out_hy = hy;
+    anim_job *j = animated ? new (std::nothrow) anim_job{ {}, v, 0 } : nullptr;
+    const icon_obj *step0 = ref.get();
+    uint64_t step0_gen = obj_gen;
+    if (animated) {
+        int fi = ref->seq[0];
+        if (fi >= 0 && (size_t)fi < ref->frames.size()) {
+            const icon_obj &f0 = ref->frames[(size_t)fi];
+            if (f0.w == w && f0.h == h && f0.hx == hx && f0.hy == hy) {
+                step0 = &f0;
+                step0_gen = f0.gen;
+            }
+        }
+    }
     pthread_mutex_lock(&anim_lock);
     unsigned gen = anim_gen.fetch_add(1, std::memory_order_release) + 1;   /* any running animation stops */
-    if (j) {
-        j->gen = gen;
-        tt_wl_set_cursor_image(pm.data(), w, h, hx, hy);
-    } else if (!tt_wl_try_set_cached_cursor(v, obj_gen, w, h, hx, hy) && tt_wl_available()) {
-        pm = premultiplied(ref.get());
-        tt_wl_set_cursor_image_keyed(v, obj_gen, pm.data(), w, h, hx, hy);
-    }
+    bool cacheable = !__atomic_load_n(&ref->destroyed, __ATOMIC_ACQUIRE);
+    show_cursor_frame(v, step0_gen, step0, cacheable);
+    if (j) j->gen = gen;
     pthread_mutex_unlock(&anim_lock);
     if (j) {
+        j->ref = std::move(ref);
         anim_steps.store(0, std::memory_order_relaxed);
         pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         if (pthread_create(&t, &a, animate, j)) delete j;
