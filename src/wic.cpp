@@ -35,20 +35,65 @@
 
 extern bool tt_vm_ws_materialize(const void *addr, size_t len);
 extern bool tt_vm_cow_materialize(void *addr, size_t len);
+#include <type_traits>
 #include <unordered_set>
 
+#define WIC_NOSP __attribute__((no_stack_protector))
+
 namespace {
-template <typename T>
-inline bool wic_poke_val(T *dst, const T &v)
+static WINAPI __attribute__((noinline, cold)) bool wic_writable_straddle(const void *p, size_t n)
 {
-    return dst && tt_mem_writable(dst, sizeof(T)) && tt_probe_poke_copy(dst, &v, sizeof(T));
+    return tt_mem_writable(const_cast<void *>(p), n);
+}
+
+static inline __attribute__((always_inline)) bool wic_poke_bytes(void *dst, const void *src, size_t n)
+{
+    if (!n) return true;
+    if (!dst) return false;
+    uintptr_t a = (uintptr_t)dst;
+    if (__builtin_expect(n > 0x1000u || (a & 0xfffu) > 0x1000u - n, 0) && !wic_writable_straddle(dst, n))
+        return false;
+    return tt_poke_copy(dst, src, n);
+}
+
+template <typename T>
+static inline __attribute__((always_inline)) bool wic_poke_val(T *dst, const T &v)
+{
+    if (!dst) return false;
+    if constexpr (std::is_pointer_v<T> || std::is_same_v<T, int> || std::is_same_v<T, UINT> ||
+                  std::is_same_v<T, DWORD> || std::is_same_v<T, BOOL> || std::is_same_v<T, ULONG>)
+        return tt_poke<false>(dst, v);
+    else
+        return wic_poke_bytes(dst, &v, sizeof(T));
 }
 
 template <typename A, typename B>
-inline bool wic_poke_pair(A *a, const A &va, B *b, const B &vb)
+static inline __attribute__((always_inline)) bool wic_poke_pair(A *a, const A &va, B *b, const B &vb)
 {
-    return a && b && tt_mem_writable(a, sizeof(A)) && tt_mem_writable(b, sizeof(B)) &&
-           tt_probe_poke_copy(a, &va, sizeof(A)) && tt_probe_poke_copy(b, &vb, sizeof(B));
+    if (!a || !b) return false;
+    A old_a{};
+    if (!tt_peek_copy(&old_a, a, sizeof(A))) return false;
+    if (!wic_poke_val(a, va)) return false;
+    if (!wic_poke_val(b, vb)) {
+        (void)wic_poke_val(a, old_a);
+        return false;
+    }
+    return true;
+}
+
+static inline __attribute__((always_inline)) bool wic_poke_null(void **out)
+{
+    return out && tt_poke<false>(out, (void *)nullptr);
+}
+
+static WINAPI __attribute__((noinline)) bool wic_probe_com_slow(const void *obj, size_t min_slots)
+{
+    return tt_probe_com_iface(obj, min_slots, true);
+}
+
+static inline __attribute__((always_inline)) bool wic_probe_com(const void *obj, size_t min_slots)
+{
+    return obj && wic_probe_com_slow(obj, min_slots);
 }
 
 }
@@ -166,17 +211,20 @@ public:
         case NONE: return WINCODEC_ERR_NOTINITIALIZED;
         case MEM: {
             if (!buf) return E_INVALIDARG;   /* STG_E_INVALIDPOINTER on Windows */
+            if (got && !tt_mem_writable(got, sizeof(*got))) return E_INVALIDARG;
             size_t k = pos < size ? std::min<size_t>(n, size - pos) : 0;
-            if (k) memcpy(buf, mem + pos, k);
+            if (k && !wic_poke_bytes(buf, mem + pos, k)) return E_INVALIDARG;
+            ULONG u = (ULONG)k;
+            if (got && !wic_poke_val(got, u)) return E_INVALIDARG;
             pos += k;
-            if (got) *got = (ULONG)k;
             return S_OK;
         }
         case FILEFD: {
             if (!buf) return E_INVALIDARG;
+            if (got && !tt_mem_writable(got, sizeof(*got))) return E_INVALIDARG;
             uint64_t avail = fpos < fsize ? fsize - fpos : 0;
             size_t want = (size_t)std::min<uint64_t>(n, avail);
-            if (!want) { if (got) *got = 0; return S_OK; }
+            if (!want) { ULONG z = 0; if (got && !wic_poke_val(got, z)) return E_INVALIDARG; return S_OK; }
             tt_vm_ws_materialize(buf, want);
             tt_vm_cow_materialize(buf, want);
             size_t done = 0;
@@ -188,14 +236,16 @@ public:
                 done += (size_t)r;
             }
             fpos += (uint64_t)done;
-            if (got) *got = (ULONG)done;
+            ULONG u = (ULONG)done;
+            if (got && !wic_poke_val(got, u)) return E_INVALIDARG;
             return S_OK;
         }
         case INNER: { tt::AppCall app; return inner->Read(buf, n, got); }
         case REGION: {
             if (!buf) return E_INVALIDARG;
+            if (got && !tt_mem_writable(got, sizeof(*got))) return E_INVALIDARG;
             uint64_t k = rpos < max ? std::min<uint64_t>(n, max - rpos) : 0;
-            if (!k) { if (got) *got = 0; return S_OK; }   /* at the region's end: the inner stream is not read there */
+            if (!k) { ULONG z = 0; if (got && !wic_poke_val(got, z)) return E_INVALIDARG; return S_OK; }   /* at the region's end: the inner stream is not read there */
             if (off > (uint64_t)INT64_MAX || rpos > (uint64_t)INT64_MAX - off) return WIC_E_OVERFLOW;
             uint64_t saved = 0;
             bool has_saved;
@@ -207,7 +257,10 @@ public:
             { tt::AppCall app; hr = inner->Read(buf, (ULONG)k, &g); }
             if (g > k) g = (ULONG)k;
             if (has_saved) { tt::AppCall app; inner->Seek((int64_t)saved, 0, nullptr); }
-            if (SUCCEEDED(hr)) { rpos += g; if (got) *got = g; }
+            if (SUCCEEDED(hr)) {
+                rpos += g;
+                if (got && !wic_poke_val(got, g)) return E_INVALIDARG;
+            }
             return hr;
         }
         }
@@ -221,16 +274,19 @@ public:
         case FILEFD: return E_ACCESSDENIED_;   /* STG_E_ACCESSDENIED for a read-only file */
         case MEM:
             if (!buf) return E_INVALIDARG;
+            if (done && !tt_mem_writable(done, sizeof(*done))) return E_INVALIDARG;
             if ((uint64_t)pos + n > UINT32_MAX) return WIC_E_OVERFLOW;
             if (pos > size || n > size - pos) return STG_E_MEDIUMFULL_;
-            memcpy(mem + pos, buf, n); pos += n;
-            if (done) *done = n;
+            if (n && !tt_peek_copy(mem + pos, buf, n)) return E_INVALIDARG;
+            if (done && !wic_poke_val(done, n)) return E_INVALIDARG;
+            pos += n;
             return S_OK;
         case INNER: { tt::AppCall app; return inner->Write(buf, n, done); }
         case REGION: {
             if (!buf) return E_INVALIDARG;
+            if (done && !tt_mem_writable(done, sizeof(*done))) return E_INVALIDARG;
             uint64_t k = rpos < max ? std::min<uint64_t>(n, max - rpos) : 0;
-            if (!k) { if (done) *done = 0; return S_OK; }
+            if (!k) { ULONG z = 0; if (done && !wic_poke_val(done, z)) return E_INVALIDARG; return S_OK; }
             if (off > (uint64_t)INT64_MAX || rpos > (uint64_t)INT64_MAX - off) return WIC_E_OVERFLOW;
             uint64_t saved = 0;
             bool has_saved;
@@ -242,7 +298,10 @@ public:
             { tt::AppCall app; hr = inner->Write(buf, (ULONG)k, &w); }
             if (w > k) w = (ULONG)k;
             if (has_saved) { tt::AppCall app; inner->Seek((int64_t)saved, 0, nullptr); }
-            if (SUCCEEDED(hr)) { rpos += w; if (done) *done = w; }
+            if (SUCCEEDED(hr)) {
+                rpos += w;
+                if (done && !wic_poke_val(done, w)) return E_INVALIDARG;
+            }
             return hr;
         }
         }
@@ -289,85 +348,92 @@ public:
             np = base - mag;
             if (np > end) return oob;
         }
+        if (newpos && !wic_poke_bytes(newpos, &np, sizeof(np))) return E_INVALIDARG;
         if (kind == REGION) rpos = np;
         else if (kind == FILEFD) fpos = np;
         else pos = (size_t)np;
-        if (newpos) *newpos = np;
         return S_OK;
     }
-    HRESULT WINAPI SetSize(uint64_t n) override
+    HRESULT WINAPI __attribute__((noinline)) set_size_inner(uint64_t n)
+    {
+        if (!wic_probe_com(inner, 7)) return E_NOTIMPL;
+        SelfPin self_pin(static_cast<IWICStream_ *>(this));
+        tt::AppCall app;
+        return inner->SetSize(n);
+    }
+    HRESULT WINAPI __attribute__((noinline)) commit_inner(DWORD f)
+    {
+        if (!wic_probe_com(inner, 9)) return E_NOTIMPL;
+        SelfPin self_pin(static_cast<IWICStream_ *>(this));
+        tt::AppCall app;
+        return inner->Commit(f);
+    }
+    HRESULT WINAPI __attribute__((noinline)) revert_inner()
+    {
+        if (!wic_probe_com(inner, 10)) return E_NOTIMPL;
+        SelfPin self_pin(static_cast<IWICStream_ *>(this));
+        tt::AppCall app;
+        return inner->Revert();
+    }
+    HRESULT WINAPI __attribute__((noinline)) lock_region_inner(uint64_t a, uint64_t b, DWORD t)
+    {
+        if (!wic_probe_com(inner, 11)) return E_NOTIMPL;
+        SelfPin self_pin(static_cast<IWICStream_ *>(this));
+        tt::AppCall app;
+        return inner->LockRegion(a, b, t);
+    }
+    HRESULT WINAPI __attribute__((noinline)) unlock_region_inner(uint64_t a, uint64_t b, DWORD t)
+    {
+        if (!wic_probe_com(inner, 12)) return E_NOTIMPL;
+        SelfPin self_pin(static_cast<IWICStream_ *>(this));
+        tt::AppCall app;
+        return inner->UnlockRegion(a, b, t);
+    }
+    HRESULT WINAPI __attribute__((noinline)) stat_inner(STATSTG_ *st, DWORD flag)
+    {
+        if (!wic_probe_com(inner, 13)) return E_NOTIMPL;
+        SelfPin self_pin(static_cast<IWICStream_ *>(this));
+        tt::AppCall app;
+        return inner->Stat(st, flag);
+    }
+    HRESULT WINAPI WIC_NOSP SetSize(uint64_t n) override
     {
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) {
-            if (!tt_probe_com_iface(inner, 7, true)) return E_NOTIMPL;
-            SelfPin self_pin(static_cast<IWICStream_ *>(this));
-            tt::AppCall app;
-            return inner->SetSize(n);
-        }
-        return E_NOTIMPL;
+        return kind == INNER ? set_size_inner(n) : E_NOTIMPL;
     }
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
         return kind == NONE ? WINCODEC_ERR_NOTINITIALIZED : E_NOTIMPL;   /* also over an IStream (Win11 26100, sweep218 stream2.IWICStream.*) */
     }
-    HRESULT WINAPI Commit(DWORD f) override
+    HRESULT WINAPI WIC_NOSP Commit(DWORD f) override
     {
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) {
-            if (!tt_probe_com_iface(inner, 9, true)) return E_NOTIMPL;
-            SelfPin self_pin(static_cast<IWICStream_ *>(this));
-            tt::AppCall app;
-            return inner->Commit(f);
-        }
-        return S_OK;
+        return kind == INNER ? commit_inner(f) : S_OK;
     }
-    HRESULT WINAPI Revert() override
+    HRESULT WINAPI WIC_NOSP Revert() override
     {
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) {
-            if (!tt_probe_com_iface(inner, 10, true)) return E_NOTIMPL;
-            SelfPin self_pin(static_cast<IWICStream_ *>(this));
-            tt::AppCall app;
-            return inner->Revert();
-        }
-        return E_NOTIMPL;
+        return kind == INNER ? revert_inner() : E_NOTIMPL;
     }
-    HRESULT WINAPI LockRegion(uint64_t a, uint64_t b, DWORD t) override
+    HRESULT WINAPI WIC_NOSP LockRegion(uint64_t a, uint64_t b, DWORD t) override
     {
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) {
-            if (!tt_probe_com_iface(inner, 11, true)) return E_NOTIMPL;
-            SelfPin self_pin(static_cast<IWICStream_ *>(this));
-            tt::AppCall app;
-            return inner->LockRegion(a, b, t);
-        }
-        return E_NOTIMPL;
+        return kind == INNER ? lock_region_inner(a, b, t) : E_NOTIMPL;
     }
-    HRESULT WINAPI UnlockRegion(uint64_t a, uint64_t b, DWORD t) override
+    HRESULT WINAPI WIC_NOSP UnlockRegion(uint64_t a, uint64_t b, DWORD t) override
     {
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) {
-            if (!tt_probe_com_iface(inner, 12, true)) return E_NOTIMPL;
-            SelfPin self_pin(static_cast<IWICStream_ *>(this));
-            tt::AppCall app;
-            return inner->UnlockRegion(a, b, t);
-        }
-        return E_NOTIMPL;
+        return kind == INNER ? unlock_region_inner(a, b, t) : E_NOTIMPL;
     }
-    HRESULT WINAPI Stat(STATSTG_ *st, DWORD flag) override
+    HRESULT WINAPI WIC_NOSP Stat(STATSTG_ *st, DWORD flag) override
     {
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) {
-            if (!tt_probe_com_iface(inner, 13, true)) return E_NOTIMPL;
-            SelfPin self_pin(static_cast<IWICStream_ *>(this));
-            tt::AppCall app;
-            return inner->Stat(st, flag);
-        }
-        if (!st || !tt_mem_writable(st, sizeof *st)) return E_INVALIDARG;
-        memset(st, 0, sizeof *st);
-        st->type = 2;   /* STGTY_STREAM */
-        st->cbSize = kind == REGION ? max : (kind == FILEFD ? fsize : (uint64_t)size);
-        return S_OK;
+        if (kind == INNER) return stat_inner(st, flag);
+        if (!st) return E_INVALIDARG;
+        STATSTG_ tmp = {};
+        tmp.type = 2;   /* STGTY_STREAM */
+        tmp.cbSize = kind == REGION ? max : (kind == FILEFD ? fsize : (uint64_t)size);
+        return wic_poke_bytes(st, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI Clone(IStream_ **out) override
     {
@@ -702,6 +768,7 @@ public:
     WICColor *colors = nullptr;
     size_t ncolors = 0;
     DWORD type = WICBitmapPaletteTypeCustom;
+    uint64_t meta = (uint64_t)WICBitmapPaletteTypeCustom << 32;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     ~Palette() { free(colors); pthread_mutex_destroy(&lock); }
     static bool copy_colors_fallible(const WICColor *src, size_t n, WICColor **out)
@@ -719,6 +786,7 @@ public:
     {
         free(colors);
         colors = p; ncolors = n; type = t;
+        __atomic_store_n(&meta, ((uint64_t)t << 32) | (uint32_t)n, __ATOMIC_RELEASE);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWICPalette }); }
     HRESULT WINAPI InitializePredefined(DWORD t, BOOL transparent) override
@@ -773,18 +841,16 @@ public:
         replace_colors_locked(buf, c.size(), t);
         return S_OK;
     }
-    HRESULT WINAPI GetType(DWORD *t) override
+    HRESULT WINAPI WIC_NOSP GetType(DWORD *t) override
     {
         if (!t) return E_INVALIDARG;
-        DWORD v;
-        { tt::ScopedLock l(lock); v = type; }
+        DWORD v = (DWORD)(__atomic_load_n(&meta, __ATOMIC_ACQUIRE) >> 32);
         return wic_poke_val(t, v) ? S_OK : E_INVALIDARG;
     }
-    HRESULT WINAPI GetColorCount(UINT *n) override
+    HRESULT WINAPI WIC_NOSP GetColorCount(UINT *n) override
     {
         if (!n) return E_INVALIDARG;
-        UINT v;
-        { tt::ScopedLock l(lock); v = (UINT)ncolors; }
+        UINT v = (UINT)(__atomic_load_n(&meta, __ATOMIC_ACQUIRE) & 0xffffffffu);
         return wic_poke_val(n, v) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetColors(UINT n, WICColor *c, UINT *actual) override
@@ -810,23 +876,22 @@ public:
         free(heap_buf);
         return tt_probe_poke_copy(actual, &k, sizeof(k)) ? S_OK : E_INVALIDARG;
     }
-    HRESULT WINAPI IsBlackWhite(BOOL *r) override
+    HRESULT WINAPI WIC_NOSP IsBlackWhite(BOOL *r) override
     {
         if (!r) return E_INVALIDARG;
-        BOOL v;
-        { tt::ScopedLock l(lock); v = type == WICBitmapPaletteTypeFixedBW; }
+        DWORD t = (DWORD)(__atomic_load_n(&meta, __ATOMIC_ACQUIRE) >> 32);
+        BOOL v = t == WICBitmapPaletteTypeFixedBW;
         return wic_poke_val(r, v) ? S_OK : E_INVALIDARG;
     }
-    HRESULT WINAPI IsGrayscale(BOOL *r) override
+    HRESULT WINAPI WIC_NOSP IsGrayscale(BOOL *r) override
     {
         if (!r) return E_INVALIDARG;
-        BOOL v;
-        {
-            tt::ScopedLock l(lock);
-            /* an empty palette (new, or custom with no colours) counts as gray (Win11 26100) */
-            v = type == WICBitmapPaletteTypeFixedBW || type == WICBitmapPaletteTypeFixedGray4 || type == WICBitmapPaletteTypeFixedGray16 ||
-                type == WICBitmapPaletteTypeFixedGray256 || (type == WICBitmapPaletteTypeCustom && ncolors == 0);
-        }
+        uint64_t m = __atomic_load_n(&meta, __ATOMIC_ACQUIRE);
+        DWORD t = (DWORD)(m >> 32);
+        UINT nc = (UINT)(m & 0xffffffffu);
+        /* an empty palette (new, or custom with no colours) counts as gray (Win11 26100) */
+        BOOL v = t == WICBitmapPaletteTypeFixedBW || t == WICBitmapPaletteTypeFixedGray4 || t == WICBitmapPaletteTypeFixedGray16 ||
+            t == WICBitmapPaletteTypeFixedGray256 || (t == WICBitmapPaletteTypeCustom && nc == 0);
         return wic_poke_val(r, v) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI HasAlpha(BOOL *r) override
@@ -984,28 +1049,28 @@ public:
     struct MilSub final : IMILBitmapLock_ {
         BitmapLock *outer;
         explicit MilSub(BitmapLock *o) : outer(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
+        HRESULT WINAPI WIC_NOSP QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
-        HRESULT WINAPI GetSize(UINT *w, UINT *h) override { return outer->GetSize(w, h); }
-        HRESULT WINAPI GetStride(UINT *s) override { return outer->GetStride(s); }
-        HRESULT WINAPI GetDataPointer(UINT *size, BYTE **data) override { return outer->GetDataPointer(size, data); }
+        HRESULT WINAPI WIC_NOSP GetSize(UINT *w, UINT *h) override { return outer->GetSize(w, h); }
+        HRESULT WINAPI WIC_NOSP GetStride(UINT *s) override { return outer->GetStride(s); }
+        HRESULT WINAPI WIC_NOSP GetDataPointer(UINT *size, BYTE **data) override { return outer->GetDataPointer(size, data); }
         HRESULT WINAPI GetPixelFormat(int *f) override;
     };
     MilSub mil{this};
     Bitmap *bmp; WICRect rc; bool write;
     BitmapLock(Bitmap *b, const WICRect &r, bool w);
     ~BitmapLock();
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI WIC_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        if (!wic_poke_null(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
-        if (!tt_probe_read_guid(piid, &g)) return E_INVALIDARG;
+        if (!piid || !tt_peek_copy(&g, piid, sizeof(g))) return E_INVALIDARG;
         if (g == IID_IMILBitmapLock) {
             AddRef();
             void *iface = static_cast<IMILBitmapLock_ *>(&mil);
-            if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { Release(); return E_POINTER; }
+            if (!wic_poke_val(out, iface)) { Release(); return E_POINTER; }
             return S_OK;
         }
         return qi(g, out, { &IID_IWICBitmapLock });
@@ -1028,18 +1093,18 @@ public:
     struct MilSub final : IMILBitmap_ {
         Bitmap *outer;
         explicit MilSub(Bitmap *o) : outer(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
+        HRESULT WINAPI WIC_NOSP QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
-        HRESULT WINAPI GetSize(UINT *pw, UINT *ph) override { return outer->GetSize(pw, ph); }
-        HRESULT WINAPI GetPixelFormat(int *f) override { int v = wic_guid_to_mil_format(outer->fmt); return wic_poke_val(f, v) ? S_OK : E_INVALIDARG; }
-        HRESULT WINAPI GetResolution(double *x, double *y) override { return outer->GetResolution(x, y); }
+        HRESULT WINAPI WIC_NOSP GetSize(UINT *pw, UINT *ph) override { return outer->GetSize(pw, ph); }
+        HRESULT WINAPI WIC_NOSP GetPixelFormat(int *f) override { int v = wic_guid_to_mil_format(outer->fmt); return wic_poke_val(f, v) ? S_OK : E_INVALIDARG; }
+        HRESULT WINAPI WIC_NOSP GetResolution(double *x, double *y) override { return outer->GetResolution(x, y); }
         HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { return outer->CopyPalette(p); }
         HRESULT WINAPI CopyPixels(const WICRect *rc, UINT st, UINT sz, BYTE *buf) override { return outer->CopyPixels(rc, st, sz, buf); }
-        HRESULT WINAPI unknown1(void **out) override { if (out) tt_probe_out_ptr(out); return E_NOTIMPL; }
-        HRESULT WINAPI Lock(const WICRect *rc, DWORD flags, IMILBitmapLock_ **out) override
+        HRESULT WINAPI WIC_NOSP unknown1(void **out) override { if (out) (void)wic_poke_null(out); return E_NOTIMPL; }
+        HRESULT WINAPI WIC_NOSP Lock(const WICRect *rc, DWORD flags, IMILBitmapLock_ **out) override
         {
-            if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
+            if (!wic_poke_null((void **)out)) return E_INVALIDARG;
             IWICBitmapLock_ *wl = nullptr;
             HRESULT hr = outer->Lock(rc, flags, &wl);
             if (FAILED(hr)) return hr;
@@ -1069,23 +1134,23 @@ public:
         if (view) { typedef BOOL (WINAPI *unmap_fn)(void *); static unmap_fn um = (unmap_fn)tt_builtin_lookup("kernel32", "UnmapViewOfFile"); if (um) um(view); }
         else if (data) tt_heap_free(data);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI WIC_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        if (!wic_poke_null(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
-        if (!tt_probe_read_guid(piid, &g)) return E_INVALIDARG;
+        if (!piid || !tt_peek_copy(&g, piid, sizeof(g))) return E_INVALIDARG;
         if (g == IID_IMILBitmap || g == IID_IMILBitmapSource) {
             AddRef();
             void *iface = static_cast<IMILBitmap_ *>(&mil);
-            if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { Release(); return E_POINTER; }
+            if (!wic_poke_val(out, iface)) { Release(); return E_POINTER; }
             return S_OK;
         }
         return qi(g, out, { &IID_IWICBitmap, &IID_IWICBitmapSource });
     }
-    HRESULT WINAPI GetSize(UINT *pw, UINT *ph) override { return wic_poke_pair(pw, w, ph, h) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetPixelFormat(GUID *f) override { return wic_poke_val(f, fmt) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetResolution(double *x, double *y) override { return wic_poke_pair(x, dx, y, dy) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI WIC_NOSP GetSize(UINT *pw, UINT *ph) override { return wic_poke_pair(pw, w, ph, h) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI WIC_NOSP GetPixelFormat(GUID *f) override { return wic_poke_val(f, fmt) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI WIC_NOSP GetResolution(double *x, double *y) override { return wic_poke_pair(x, dx, y, dy) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI CopyPalette(IWICPalette_ *p) override
     {
         if (!tt_probe_com_iface(p, 5, true)) return E_INVALIDARG;
@@ -1153,26 +1218,26 @@ BitmapLock::~BitmapLock()
     { tt::ScopedLock l(bmp->lock); if (write) bmp->writer = false; else bmp->readers--; }
     bmp->Release();
 }
-HRESULT WINAPI BitmapLock::GetSize(UINT *w, UINT *h)
+HRESULT WINAPI WIC_NOSP BitmapLock::GetSize(UINT *w, UINT *h)
 {
     UINT rw = (UINT)rc.Width, rh = (UINT)rc.Height;
     return wic_poke_pair(w, rw, h, rh) ? S_OK : E_INVALIDARG;
 }
-HRESULT WINAPI BitmapLock::GetStride(UINT *s) { return wic_poke_val(s, bmp->stride) ? S_OK : E_INVALIDARG; }
-HRESULT WINAPI BitmapLock::GetDataPointer(UINT *size, BYTE **data)
+HRESULT WINAPI WIC_NOSP BitmapLock::GetStride(UINT *s) { return wic_poke_val(s, bmp->stride) ? S_OK : E_INVALIDARG; }
+HRESULT WINAPI WIC_NOSP BitmapLock::GetDataPointer(UINT *size, BYTE **data)
 {
     UINT sz = bmp->stride * (rc.Height - 1) + wic_row_bytes(bmp->pf->bpp, rc.Width);
     BYTE *ptr = bmp->data + (size_t)bmp->stride * rc.Y + (size_t)rc.X * bmp->pf->bpp / 8;
     return wic_poke_pair(size, sz, data, ptr) ? S_OK : E_INVALIDARG;
 }
-HRESULT WINAPI BitmapLock::GetPixelFormat(GUID *f) { return wic_poke_val(f, bmp->fmt) ? S_OK : E_INVALIDARG; }
-HRESULT WINAPI BitmapLock::MilSub::GetPixelFormat(int *f)
+HRESULT WINAPI WIC_NOSP BitmapLock::GetPixelFormat(GUID *f) { return wic_poke_val(f, bmp->fmt) ? S_OK : E_INVALIDARG; }
+HRESULT WINAPI WIC_NOSP BitmapLock::MilSub::GetPixelFormat(int *f)
 {
     int v = wic_guid_to_mil_format(outer->bmp->fmt);
     return wic_poke_val(f, v) ? S_OK : E_INVALIDARG;
 }
 
-HRESULT new_bitmap(UINT w, UINT h, const GUID &fmt, Bitmap **out)
+static WINAPI HRESULT new_bitmap(UINT w, UINT h, const GUID &fmt, Bitmap **out)
 {
     *out = nullptr;
     const wic_pf *pf = wic_pf_find(fmt);
@@ -1186,8 +1251,8 @@ HRESULT new_bitmap(UINT w, UINT h, const GUID &fmt, Bitmap **out)
     Bitmap *b = new (std::nothrow) Bitmap();
     if (!b) { tt_heap_free(d); return E_OUTOFMEMORY; }
     b->w = w; b->h = h; b->stride = (UINT)stride; b->pf = pf; b->fmt = fmt; b->data = d;
-    IWICBitmap_ *iface = b;
-    if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) {
+    Bitmap *iface = b;
+    if (!wic_poke_val(out, iface)) {
         b->Release();
         return E_INVALIDARG;
     }
@@ -1234,11 +1299,14 @@ public:
     ~Converter() { if (src) { tt::AppCall app; src->Release(); } }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWICFormatConverter, &IID_IWICBitmapSource }); }
     HRESULT WINAPI GetSize(UINT *w, UINT *h) override { if (!w || !h) return E_INVALIDARG; if (!src) return WINCODEC_ERR_NOTINITIALIZED; SelfPin self_pin(static_cast<IWICFormatConverter_ *>(this)); tt::AppCall app; return src->GetSize(w, h); }
-    HRESULT WINAPI GetPixelFormat(GUID *f) override
+    HRESULT WINAPI WIC_NOSP GetPixelFormat(GUID *f) override
     {
-        if (!f || !tt_mem_writable(f, sizeof(*f))) return E_INVALIDARG;
-        if (!src) { GUID z = GUID_WICPixelFormatDontCare; (void)tt_probe_poke_copy(f, &z, sizeof(z)); return WINCODEC_ERR_NOTINITIALIZED; }
-        return tt_probe_poke_copy(f, dpf->guid, sizeof(*f)) ? S_OK : E_INVALIDARG;
+        if (!f) return E_INVALIDARG;
+        if (!src) {
+            GUID z = GUID_WICPixelFormatDontCare;
+            return wic_poke_bytes(f, &z, sizeof(z)) ? WINCODEC_ERR_NOTINITIALIZED : E_INVALIDARG;
+        }
+        return wic_poke_bytes(f, dpf->guid, sizeof(*f)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetResolution(double *x, double *y) override { if (!x || !y) return E_INVALIDARG; if (!src) return WINCODEC_ERR_NOTINITIALIZED; SelfPin self_pin(static_cast<IWICFormatConverter_ *>(this)); tt::AppCall app; return src->GetResolution(x, y); }
     HRESULT WINAPI CopyPalette(IWICPalette_ *p) override
@@ -1513,21 +1581,24 @@ public:
     struct MilSub final : IMILBitmapScaler_ {
         Scaler *outer;
         explicit MilSub(Scaler *o) : outer(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return outer->QueryInterface(iid, o); }
+        HRESULT WINAPI WIC_NOSP QueryInterface(const GUID &iid, void **o) override { return outer->QueryInterface(iid, o); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
-        HRESULT WINAPI GetSize(UINT *pw, UINT *ph) override { return outer->GetSize(pw, ph); }
-        HRESULT WINAPI GetPixelFormat(int *f) override
+        HRESULT WINAPI WIC_NOSP GetSize(UINT *pw, UINT *ph) override { return outer->GetSize(pw, ph); }
+        HRESULT WINAPI WIC_NOSP GetPixelFormat(int *f) override
         {
-            if (!f || !tt_mem_writable(f, sizeof(*f))) return E_INVALIDARG;
-            if (!__atomic_load_n(&outer->src, __ATOMIC_ACQUIRE)) { int z = 0; (void)tt_probe_poke_copy(f, &z, sizeof(z)); return WINCODEC_ERR_NOTINITIALIZED; }
+            if (!f) return E_INVALIDARG;
+            if (!__atomic_load_n(&outer->src, __ATOMIC_ACQUIRE)) {
+                int z = 0;
+                return wic_poke_val(f, z) ? WINCODEC_ERR_NOTINITIALIZED : E_INVALIDARG;
+            }
             int v = wic_guid_to_mil_format(*outer->pf->guid);
-            return tt_probe_poke_copy(f, &v, sizeof(v)) ? S_OK : E_INVALIDARG;
+            return wic_poke_val(f, v) ? S_OK : E_INVALIDARG;
         }
         HRESULT WINAPI GetResolution(double *x, double *y) override { return outer->GetResolution(x, y); }
         HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { return outer->CopyPalette(p); }
         HRESULT WINAPI CopyPixels(const WICRect *rc, UINT st, UINT sz, BYTE *buf) override { return outer->CopyPixels(rc, st, sz, buf); }
-        HRESULT WINAPI unknown1(void **o) override { if (o) tt_probe_out_ptr(o); return E_NOTIMPL; }
+        HRESULT WINAPI WIC_NOSP unknown1(void **o) override { if (o) (void)wic_poke_null(o); return E_NOTIMPL; }
         HRESULT WINAPI Initialize(IMILBitmapSource_ *s, UINT nw, UINT nh, DWORD m) override
         {
             if (!tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
@@ -1552,26 +1623,26 @@ public:
     bool initializing = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     ~Scaler() { if (src) { tt::AppCall app; src->Release(); } pthread_mutex_destroy(&lock); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
+    HRESULT WINAPI WIC_NOSP QueryInterface(const GUID &iid, void **o) override
     {
-        if (!tt_probe_out_ptr(o)) return E_POINTER;
+        if (!wic_poke_null(o)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
-        if (!tt_probe_read_guid(piid, &g)) return E_INVALIDARG;
+        if (!piid || !tt_peek_copy(&g, piid, sizeof(g))) return E_INVALIDARG;
         if (g == IID_IMILBitmapScaler || g == IID_IMILBitmapSource) {
             AddRef();
             void *iface = static_cast<IMILBitmapScaler_ *>(&mil);
-            if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { Release(); return E_POINTER; }
+            if (!wic_poke_val(o, iface)) { Release(); return E_POINTER; }
             return S_OK;
         }
         return qi(g, o, { &IID_IWICBitmapScaler, &IID_IWICBitmapSource });
     }
-    HRESULT WINAPI GetSize(UINT *pw, UINT *ph) override { if (!__atomic_load_n(&src, __ATOMIC_ACQUIRE)) return WINCODEC_ERR_NOTINITIALIZED; return wic_poke_pair(pw, w, ph, h) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetPixelFormat(GUID *f) override
+    HRESULT WINAPI WIC_NOSP GetSize(UINT *pw, UINT *ph) override { if (!__atomic_load_n(&src, __ATOMIC_ACQUIRE)) return WINCODEC_ERR_NOTINITIALIZED; return wic_poke_pair(pw, w, ph, h) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI WIC_NOSP GetPixelFormat(GUID *f) override
     {
-        if (!f || !tt_mem_writable(f, sizeof(*f))) return E_INVALIDARG;
-        if (!__atomic_load_n(&src, __ATOMIC_ACQUIRE)) { GUID z = GUID_WICPixelFormatDontCare; return tt_probe_poke_copy(f, &z, sizeof(z)) ? S_OK : E_INVALIDARG; }
-        return tt_probe_poke_copy(f, pf->guid, sizeof(*f)) ? S_OK : E_INVALIDARG;
+        if (!f) return E_INVALIDARG;
+        if (!__atomic_load_n(&src, __ATOMIC_ACQUIRE)) { GUID z = GUID_WICPixelFormatDontCare; return wic_poke_bytes(f, &z, sizeof(z)) ? S_OK : E_INVALIDARG; }
+        return wic_poke_bytes(f, pf->guid, sizeof(*f)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetResolution(double *x, double *y) override { IWICBitmapSource_ *cur = __atomic_load_n(&src, __ATOMIC_ACQUIRE); if (!cur) return WINCODEC_ERR_NOTINITIALIZED; if (!x || !y) return E_INVALIDARG; SelfPin self_pin(static_cast<IWICBitmapScaler_ *>(this)); tt::AppCall app; return cur->GetResolution(x, y); }
     HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { if (!tt_probe_com_iface(p, 5, true)) return E_INVALIDARG; IWICBitmapSource_ *cur = __atomic_load_n(&src, __ATOMIC_ACQUIRE); if (!cur) return WINCODEC_ERR_PALETTEUNAVAILABLE; SelfPin self_pin(static_cast<IWICBitmapScaler_ *>(this)); tt::AppCall app; return cur->CopyPalette(p); }
@@ -1743,7 +1814,7 @@ public:
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     ~Clipper() { if (src) { tt::AppCall app; src->Release(); } pthread_mutex_destroy(&lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICBitmapClipper, &IID_IWICBitmapSource }); }
-    HRESULT WINAPI GetSize(UINT *w, UINT *h) override
+    HRESULT WINAPI WIC_NOSP GetSize(UINT *w, UINT *h) override
     {
         if (!w || !h) return E_INVALIDARG;
         if (!__atomic_load_n(&src, __ATOMIC_ACQUIRE)) return WINCODEC_ERR_NOTINITIALIZED;
@@ -1963,21 +2034,19 @@ public:
         exif = v; type = 2;
         return S_OK;
     }
-    HRESULT WINAPI GetType(DWORD *t) override { return wic_poke_val(t, type) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetProfileBytes(UINT n, BYTE *buf, UINT *actual) override
+    HRESULT WINAPI WIC_NOSP GetType(DWORD *t) override { return wic_poke_val(t, type) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI WIC_NOSP GetProfileBytes(UINT n, BYTE *buf, UINT *actual) override
     {
         if (type != 1) return WINCODEC_ERR_NOTINITIALIZED;
         UINT act = (UINT)profile.n;
         if (!wic_poke_val(actual, act)) return E_INVALIDARG;
         if (buf) {
             if (n < profile.n) return WINCODEC_ERR_INSUFFICIENTBUFFER;
-            if (profile.n) {
-                if (!tt_mem_writable(buf, profile.n) || !tt_probe_poke_copy(buf, profile.p, profile.n)) return E_INVALIDARG;
-            }
+            if (profile.n && !wic_poke_bytes(buf, profile.p, profile.n)) return E_INVALIDARG;
         }
         return S_OK;
     }
-    HRESULT WINAPI GetExifColorSpace(UINT *v) override { UINT val = type == 2 ? exif : 0xffffffffu; return wic_poke_val(v, val) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI WIC_NOSP GetExifColorSpace(UINT *v) override { UINT val = type == 2 ? exif : 0xffffffffu; return wic_poke_val(v, val) ? S_OK : E_INVALIDARG; }
 };
 
 class ColorTransform final : public tt::Com<ColorTransform, IWICColorTransform_> {
@@ -2593,7 +2662,7 @@ public:
 };
 } /* namespace */
 
-HRESULT wic_create_image_encoder_impl(IWICImagingFactory_ *fac, tt::IUnknown *device, tt::IUnknown **e)
+static WINAPI HRESULT wic_create_image_encoder_impl(IWICImagingFactory_ *fac, tt::IUnknown *device, tt::IUnknown **e)
 {
     if (!e || !tt_mem_writable(e, sizeof *e)) return E_INVALIDARG;
     *e = nullptr;
@@ -2739,7 +2808,7 @@ public:
     struct Factory2Sub final : IWICImagingFactory2_ {
         Factory *outer;
         explicit Factory2Sub(Factory *o) : outer(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return outer->QueryInterface(iid, o); }
+        HRESULT WINAPI WIC_NOSP QueryInterface(const GUID &iid, void **o) override { return outer->QueryInterface(iid, o); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI CreateDecoderFromFilename(const WCHAR *a, const GUID *b, DWORD c, DWORD d, IWICBitmapDecoder_ **e) override { return outer->CreateDecoderFromFilename(a, b, c, d, e); }
@@ -2756,7 +2825,7 @@ public:
         HRESULT WINAPI CreateStream(IWICStream_ **a) override { return outer->CreateStream(a); }
         HRESULT WINAPI CreateColorContext(IWICColorContext_ **a) override { return outer->CreateColorContext(a); }
         HRESULT WINAPI CreateColorTransformer(IWICColorTransform_ **a) override { return outer->CreateColorTransformer(a); }
-        HRESULT WINAPI CreateBitmap(UINT a, UINT b, const GUID *c, DWORD d, IWICBitmap_ **e) override { return outer->CreateBitmap(a, b, c, d, e); }
+        HRESULT WINAPI WIC_NOSP CreateBitmap(UINT a, UINT b, const GUID *c, DWORD d, IWICBitmap_ **e) override { return outer->CreateBitmap(a, b, c, d, e); }
         HRESULT WINAPI CreateBitmapFromSource(IWICBitmapSource_ *a, DWORD b, IWICBitmap_ **c) override { return outer->CreateBitmapFromSource(a, b, c); }
         HRESULT WINAPI CreateBitmapFromSourceRect(IWICBitmapSource_ *a, UINT b, UINT c, UINT d, UINT e, IWICBitmap_ **f) override { return outer->CreateBitmapFromSourceRect(a, b, c, d, e, f); }
         HRESULT WINAPI CreateBitmapFromMemory(UINT a, UINT b, const GUID *c, UINT d, UINT e, BYTE *f, IWICBitmap_ **g) override { return outer->CreateBitmapFromMemory(a, b, c, d, e, f, g); }
@@ -2767,22 +2836,22 @@ public:
         HRESULT WINAPI CreateFastMetadataEncoderFromFrameDecode(IWICBitmapFrameDecode_ *a, IWICFastMetadataEncoder_ **b) override { return outer->CreateFastMetadataEncoderFromFrameDecode(a, b); }
         HRESULT WINAPI CreateQueryWriter(const GUID *a, const GUID *b, IWICMetadataQueryWriter_ **c) override { return outer->CreateQueryWriter(a, b, c); }
         HRESULT WINAPI CreateQueryWriterFromReader(IWICMetadataQueryReader_ *a, const GUID *b, IWICMetadataQueryWriter_ **c) override { return outer->CreateQueryWriterFromReader(a, b, c); }
-        HRESULT WINAPI CreateImageEncoder(tt::IUnknown *device, tt::IUnknown **e) override
+        HRESULT WINAPI WIC_NOSP CreateImageEncoder(tt::IUnknown *device, tt::IUnknown **e) override
         {
             return wic_create_image_encoder_impl(outer, device, e);
         }
     };
     Factory2Sub fac2{this};
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
+    HRESULT WINAPI WIC_NOSP QueryInterface(const GUID &iid, void **o) override
     {
-        if (!tt_probe_out_ptr(o)) return E_POINTER;
+        if (!wic_poke_null(o)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
-        if (!tt_probe_read_guid(piid, &g)) return E_INVALIDARG;
+        if (!piid || !tt_peek_copy(&g, piid, sizeof(g))) return E_INVALIDARG;
         if (g == IID_IWICImagingFactory2) {
             AddRef();
             void *iface = static_cast<IWICImagingFactory2_ *>(&fac2);
-            if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { Release(); return E_POINTER; }
+            if (!wic_poke_val(o, iface)) { Release(); return E_POINTER; }
             return S_OK;
         }
         return qi(g, o, { &IID_IWICImagingFactory, &IID_IWICComponentFactory });
@@ -2916,15 +2985,19 @@ public:
     HRESULT WINAPI CreateStream(IWICStream_ **s) override { return wic_create_stream(s); }
     HRESULT WINAPI CreateColorContext(IWICColorContext_ **c) override { return wic_create_color_context(c); }
     HRESULT WINAPI CreateColorTransformer(IWICColorTransform_ **t) override { if (!t) return E_INVALIDARG; *t = new (std::nothrow) ColorTransform(); return *t ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI CreateBitmap(UINT w, UINT h, const GUID *fmt, DWORD opt, IWICBitmap_ **b) override
+    HRESULT WINAPI WIC_NOSP CreateBitmap(UINT w, UINT h, const GUID *fmt, DWORD opt, IWICBitmap_ **b) override
     {
-        if (!fmt || !b) return E_INVALIDARG;
-        *b = nullptr;
+        if (!fmt || !b || !wic_poke_null((void **)b)) return E_INVALIDARG;
+        GUID g{};
+        if (!tt_peek_copy(&g, fmt, sizeof(g))) return E_INVALIDARG;
         if (opt == WICBitmapNoCache) return E_INVALIDARG;
         if (opt > WICBitmapCacheOnLoad) return E_OUTOFMEMORY;
-        Bitmap *bm;
-        HRESULT hr = new_bitmap(w, h, *fmt, &bm);
-        if (SUCCEEDED(hr)) *b = bm;
+        Bitmap *bm = nullptr;
+        HRESULT hr = new_bitmap(w, h, g, &bm);
+        if (SUCCEEDED(hr)) {
+            IWICBitmap_ *iface = bm;
+            if (!wic_poke_val(b, iface)) { bm->Release(); return E_INVALIDARG; }
+        }
         return hr;
     }
     HRESULT WINAPI CreateBitmapFromSource(IWICBitmapSource_ *s, DWORD opt, IWICBitmap_ **b) override
@@ -3351,19 +3424,95 @@ static WINAPI HRESULT tt_WICCreateBitmapFromSection(UINT w, UINT h, const GUID *
     return tt_WICCreateBitmapFromSectionEx(w, h, fmt, section, stride, offset, 3 /* read/write */, out);
 }
 
+static HRESULT wic_poke_mapped_str(const WCHAR *src, UINT len, UINT cch, WCHAR *name, UINT *actual)
+{
+    if (!name) {
+        if (actual && !wic_poke_val(actual, len)) return E_INVALIDARG;
+        return S_OK;
+    }
+    if (!cch) return E_INVALIDARG;
+    if (cch < len) {
+        size_t tot_bytes = 0, pbytes = 0;
+        if (!tt::checked_mul((size_t)cch, sizeof(WCHAR), &tot_bytes) ||
+            !tt::checked_mul((size_t)(cch - 1), sizeof(WCHAR), &pbytes) ||
+            !tt_mem_writable(name, tot_bytes))
+            return E_INVALIDARG;
+        if (pbytes && !tt_poke_copy(name, src, pbytes)) return E_INVALIDARG;
+        WCHAR nul = 0;
+        if (!tt_poke_copy(name + (cch - 1), &nul, sizeof(nul))) return E_INVALIDARG;
+        return WIC_HR_WIN32(122);
+    }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes)) return E_INVALIDARG;
+    if (!tt_mem_writable(name, bytes) || (actual && !tt_mem_writable(actual, sizeof(*actual))))
+        return E_INVALIDARG;
+    if (!tt_poke_copy(name, src, bytes)) return E_INVALIDARG;
+    if (actual && !wic_poke_val(actual, len)) return E_INVALIDARG;
+    return S_OK;
+}
 static WINAPI HRESULT tt_WICMapGuidToShortName(const GUID *g, UINT cch, WCHAR *name, UINT *actual)
 {
     if (!g || (name && !cch)) return E_INVALIDARG;
-    return wic_guid_to_short_name(*g, cch, name, actual);
+    GUID gd{};
+    if (!tt_peek_copy(&gd, g, sizeof(gd))) return E_INVALIDARG;
+    UINT need = 0;
+    HRESULT hr = wic_guid_to_short_name(gd, 0, nullptr, &need);
+    if (FAILED(hr)) return hr;
+    if (!name) {
+        if (actual && !wic_poke_val(actual, need)) return E_INVALIDARG;
+        return S_OK;
+    }
+    WCHAR sbo[64];
+    std::vector<WCHAR> dyn;
+    WCHAR *buf = sbo;
+    UINT cap = 64;
+    if (need > cap) {
+        if (!tt::try_vec_grow(dyn, need)) return E_OUTOFMEMORY;
+        dyn.resize(need, 0);
+        buf = dyn.data();
+        cap = need;
+    }
+    UINT act = 0;
+    hr = wic_guid_to_short_name(gd, cap, buf, &act);
+    if (FAILED(hr)) return hr;
+    return wic_poke_mapped_str(buf, act, cch, name, actual);
 }
 static WINAPI HRESULT tt_WICMapShortNameToGuid(const WCHAR *name, GUID *g)
 {
     if (!name || !g) return E_INVALIDARG;
-    return wic_short_name_to_guid(name, tt_wcslen(name), g) ? S_OK : WINCODEC_ERR_PROPERTYNOTFOUND;
+    std::u16string s;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, s, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    GUID out{};
+    if (!wic_short_name_to_guid((const WCHAR *)s.c_str(), s.size(), &out)) return WINCODEC_ERR_PROPERTYNOTFOUND;
+    return wic_poke_bytes(g, &out, sizeof(out)) ? S_OK : E_INVALIDARG;
 }
 static WINAPI HRESULT tt_WICMapSchemaToName(const GUID *fmt, const WCHAR *schema, UINT cch, WCHAR *name, UINT *actual)
 {
-    return wic_map_schema_to_name(fmt, schema, cch, name, actual);
+    if (!fmt || !schema || !actual || (name && !cch)) return E_INVALIDARG;
+    GUID gd{};
+    if (!tt_peek_copy(&gd, fmt, sizeof(gd))) return E_INVALIDARG;
+    std::u16string s;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(schema, s, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    UINT need = 0;
+    HRESULT hr = wic_map_schema_to_name(&gd, (const WCHAR *)s.c_str(), 0, nullptr, &need);
+    if (FAILED(hr)) return hr;
+    if (!name) return wic_poke_val(actual, need) ? S_OK : E_INVALIDARG;
+    WCHAR sbo[64];
+    std::vector<WCHAR> dyn;
+    WCHAR *buf = sbo;
+    UINT cap = 64;
+    if (need > cap) {
+        if (!tt::try_vec_grow(dyn, need)) return E_OUTOFMEMORY;
+        dyn.resize(need, 0);
+        buf = dyn.data();
+        cap = need;
+    }
+    UINT act = 0;
+    hr = wic_map_schema_to_name(&gd, (const WCHAR *)s.c_str(), cap, buf, &act);
+    if (FAILED(hr)) return hr;
+    return wic_poke_mapped_str(buf, act, cch, name, actual);
 }
 static const GUID IID_IPersistStream_WIC = { 0x00000109, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
 

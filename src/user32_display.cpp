@@ -347,7 +347,7 @@ static int device_monitor(const WCHAR *dev)
     if (!tt_safe_cwcsnlen(dev, 64, &len)) { tt_set_last_error(ERROR_NOACCESS_); return -1; }
     if (len >= 64) return -1;
     WCHAR buf[64];
-    if (len) memcpy(buf, dev, len * sizeof(WCHAR));
+    if (len && !tt_peek_copy(buf, dev, len * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return -1; }
     buf[len] = 0;
     for (int i = 0; i < tt_wl_monitor_count(); i++) if (!wcscmp_ci(tt_wl_monitor(i)->device, buf)) return i;
     return -1;
@@ -361,12 +361,13 @@ static bool read_disp_dev_a(LPCSTR dev, std::u16string &out)
     if (len >= 64) { out = u"\xFFFF"; return true; }
     if (!len) return true;
     char abuf[65];
-    memcpy(abuf, dev, len);
+    if (!tt_peek_copy(abuf, dev, len)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
     abuf[len] = 0;
     WCHAR wbuf[128] = {};
     int wn = tt_acp_to_utf16(abuf, (int)len, wbuf, 127);
     if (wn < 0) wn = 0;
-    out.assign((const char16_t *)wbuf, (size_t)wn);
+    if (!tt::try_str_reset_resize(out, (size_t)wn)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return false; }
+    if (wn) memcpy(&out[0], wbuf, (size_t)wn * sizeof(WCHAR));
     return true;
 }
 #define DM_DISPLAYORIENTATION_ 0x00000080u
@@ -454,6 +455,7 @@ static uint32_t disp_my_tag = 0;
 
 /* Dynamic per-monitor display state (no fixed 16/64 monitor caps; leaf lock ordered strictly inside emu_mode_lock). */
 static pthread_mutex_t disp_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t disp_state_topo = 0;
 static std::unordered_map<uint32_t, uint32_t> mon_orient_map;
 static std::unordered_set<uint32_t> dc_boot_persist_set;
 static std::unordered_set<uint32_t> dc_disable_virt_res_set;
@@ -463,9 +465,26 @@ struct dc_dpi_entry { uint32_t id; int step; };
 struct dc_dpi_snap { dc_dpi_snap *prev; size_t n; size_t cap; dc_dpi_entry entries[]; };
 static dc_dpi_snap *dc_dpi_cur = nullptr;
 
+static void maybe_prune_disp_state(void)
+{
+    uint32_t topo = tt_user_monitor_topology();
+    if (__builtin_expect(topo == __atomic_load_n(&disp_state_topo, __ATOMIC_ACQUIRE), 1)) return;
+    int n = tt_wl_monitor_count();
+    uint32_t lim = n > 0 ? (uint32_t)n : 0u;
+    tt::ScopedLock l(disp_state_lock);
+    if (topo == disp_state_topo) return;
+    __atomic_store_n(&disp_state_topo, topo, __ATOMIC_RELEASE);
+    for (auto it = mon_orient_map.begin(); it != mon_orient_map.end(); )
+        it = it->first >= lim ? mon_orient_map.erase(it) : std::next(it);
+    for (auto it = dc_boot_persist_set.begin(); it != dc_boot_persist_set.end(); )
+        it = *it >= lim ? dc_boot_persist_set.erase(it) : std::next(it);
+    for (auto it = dc_disable_virt_res_set.begin(); it != dc_disable_virt_res_set.end(); )
+        it = *it >= lim ? dc_disable_virt_res_set.erase(it) : std::next(it);
+}
 static uint32_t get_mon_orient(int mon)
 {
     if (mon < 0) return 0;
+    maybe_prune_disp_state();
     tt::ScopedLock l(disp_state_lock);
     auto it = mon_orient_map.find((uint32_t)mon);
     return it == mon_orient_map.end() ? 0u : it->second;
@@ -473,8 +492,28 @@ static uint32_t get_mon_orient(int mon)
 static void set_mon_orient(int mon, uint32_t v)
 {
     if (mon < 0) return;
+    maybe_prune_disp_state();
     tt::ScopedLock l(disp_state_lock);
-    mon_orient_map[(uint32_t)mon] = v;
+    uint32_t k = (uint32_t)mon;
+    if (v == 0) {
+        mon_orient_map.erase(k);
+        return;
+    }
+    auto it = mon_orient_map.find(k);
+    if (it != mon_orient_map.end()) {
+        it->second = v;
+        return;
+    }
+    size_t bc = mon_orient_map.bucket_count();
+    size_t need = sizeof(std::pair<const uint32_t, uint32_t>) + 2 * sizeof(void *);
+    if (bc == 0 || mon_orient_map.size() + 1 >= bc ||
+        (double)(mon_orient_map.size() + 1) > (double)bc * mon_orient_map.max_load_factor()) {
+        size_t nb = std::max<size_t>(bc, 16u), bbytes = 0;
+        if (!tt::checked_mul(nb, (size_t)3 * sizeof(void *), &bbytes) ||
+            !tt::checked_add(need, bbytes, &need)) return;
+    }
+    if (!tt::try_alloc_probe(need)) return;
+    mon_orient_map.emplace(k, v);
 }
 static int get_dc_dpi_step(UINT id)
 {
@@ -525,13 +564,26 @@ static void set_dc_dpi_step(UINT id, int step)
 }
 static bool get_dc_flag(const std::unordered_set<uint32_t> &s, UINT id)
 {
+    maybe_prune_disp_state();
     tt::ScopedLock l(disp_state_lock);
     return s.count(id) != 0;
 }
 static void set_dc_flag(std::unordered_set<uint32_t> &s, UINT id, bool on)
 {
+    maybe_prune_disp_state();
     tt::ScopedLock l(disp_state_lock);
-    if (on) s.insert(id); else s.erase(id);
+    if (!on) { s.erase(id); return; }
+    if (s.find(id) != s.end()) return;
+    size_t bc = s.bucket_count();
+    size_t need = sizeof(uint32_t) + 2 * sizeof(void *);
+    if (bc == 0 || s.size() + 1 >= bc ||
+        (double)(s.size() + 1) > (double)bc * s.max_load_factor()) {
+        size_t nb = std::max<size_t>(bc, 16u), bbytes = 0;
+        if (!tt::checked_mul(nb, (size_t)3 * sizeof(void *), &bbytes) ||
+            !tt::checked_add(need, bbytes, &need)) return;
+    }
+    if (!tt::try_alloc_probe(need)) return;
+    s.insert(id);
 }
 
 static bool disp_shm_flock(int fd, short type)
@@ -723,9 +775,13 @@ static BOOL enum_display_settings_w(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD 
     memcpy(dm, &tmp, write_sz);
     return TRUE;
 }
-static WINAPI BOOL tt_EnumDisplaySettingsExW(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD flags) { return tt_one_monitor_list([&] { return enum_display_settings_w(dev, idx, dm, flags, true); }); }
-static WINAPI BOOL tt_EnumDisplaySettingsW(LPCWSTR dev, DWORD idx, DEVMODEW *dm) { return tt_one_monitor_list([&] { return enum_display_settings_w(dev, idx, dm, 0, false); }); }
-static BOOL enum_display_settings_a(LPCSTR dev, DWORD idx, DEVMODEA *dm, DWORD flags, bool clamp_dm_size)
+static WINAPI __attribute__((noinline)) BOOL enum_display_settings_w_ms(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD flags, bool clamp_dm_size)
+{
+    return tt_one_monitor_list([&] { return enum_display_settings_w(dev, idx, dm, flags, clamp_dm_size); });
+}
+static WINAPI TT_NOSP BOOL tt_EnumDisplaySettingsExW(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD flags) { return enum_display_settings_w_ms(dev, idx, dm, flags, true); }
+static WINAPI TT_NOSP BOOL tt_EnumDisplaySettingsW(LPCWSTR dev, DWORD idx, DEVMODEW *dm) { return enum_display_settings_w_ms(dev, idx, dm, 0, false); }
+static WINAPI BOOL enum_display_settings_a(LPCSTR dev, DWORD idx, DEVMODEA *dm, DWORD flags, bool clamp_dm_size)
 {
     if (!dm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string dev_w;
@@ -752,8 +808,8 @@ static BOOL enum_display_settings_a(LPCSTR dev, DWORD idx, DEVMODEA *dm, DWORD f
     memcpy(dm, &tmp, write_sz);
     return TRUE;
 }
-static WINAPI BOOL tt_EnumDisplaySettingsExA(LPCSTR dev, DWORD idx, DEVMODEA *dm, DWORD flags) { return enum_display_settings_a(dev, idx, dm, flags, true); }
-static WINAPI BOOL tt_EnumDisplaySettingsA(LPCSTR dev, DWORD idx, DEVMODEA *dm) { return enum_display_settings_a(dev, idx, dm, 0, false); }
+static WINAPI TT_NOSP BOOL tt_EnumDisplaySettingsExA(LPCSTR dev, DWORD idx, DEVMODEA *dm, DWORD flags) { return enum_display_settings_a(dev, idx, dm, flags, true); }
+static WINAPI TT_NOSP BOOL tt_EnumDisplaySettingsA(LPCSTR dev, DWORD idx, DEVMODEA *dm) { return enum_display_settings_a(dev, idx, dm, 0, false); }
 
 /* gdi32 GdiEntry13 (DdQueryDisplaySettingsUniqueness, exported under that name only): a value that changes with every
  * display mode change; WPF's renderer (wpfgfx) calls it unchecked, through GetProcAddress (bug: no export, a call of
@@ -886,13 +942,21 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
     }
     return change_display_settings_ex_w_inner(dev, dm ? &snap : NULL, flags);
 }
-/* the non-Ex forms reset dmDriverExtra to 0 (the Ex forms leave it; Wine's monitor tests) */
-static WINAPI LONG tt_ChangeDisplaySettingsW(DEVMODEW *dm, DWORD f)
+static WINAPI __attribute__((noinline, cold)) bool dm_extra_writable_straddle(void *p)
 {
-    if (dm) {
-        WORD zero = 0;
-        if (!tt_poke_copy(&dm->dmDriverExtra, &zero, sizeof zero)) { tt_set_last_error(ERROR_NOACCESS_); return -2; }
-    }
+    return tt_mem_writable(p, sizeof(WORD));
+}
+static inline bool poke_dm_driver_extra_zero(WORD *p)
+{
+    if (__builtin_expect(((uintptr_t)p & 0xfffu) == 0xfffu, 0) && !dm_extra_writable_straddle(p))
+        return false;
+    WORD zero = 0;
+    return tt_poke_copy(p, &zero, sizeof zero);
+}
+/* the non-Ex forms reset dmDriverExtra to 0 (the Ex forms leave it; Wine's monitor tests) */
+static WINAPI TT_NOSP LONG tt_ChangeDisplaySettingsW(DEVMODEW *dm, DWORD f)
+{
+    if (dm && !poke_dm_driver_extra_zero(&dm->dmDriverExtra)) { tt_set_last_error(ERROR_NOACCESS_); return -2; }
     return tt_ChangeDisplaySettingsExW(NULL, dm, NULL, f, NULL);
 }
 static WINAPI LONG tt_ChangeDisplaySettingsExA(LPCSTR dev, DEVMODEA *dm, HWND h, DWORD f, void *p)
@@ -910,12 +974,9 @@ static WINAPI LONG tt_ChangeDisplaySettingsExA(LPCSTR dev, DEVMODEA *dm, HWND h,
     }
     return change_display_settings_ex_w_inner(dev ? (LPCWSTR)dev_w.c_str() : NULL, dm ? &d : NULL, f);
 }
-static WINAPI LONG tt_ChangeDisplaySettingsA(DEVMODEA *dm, DWORD f)
+static WINAPI TT_NOSP LONG tt_ChangeDisplaySettingsA(DEVMODEA *dm, DWORD f)
 {
-    if (dm) {
-        WORD zero = 0;
-        if (!tt_poke_copy(&dm->dmDriverExtra, &zero, sizeof zero)) { tt_set_last_error(ERROR_NOACCESS_); return -2; }
-    }
+    if (dm && !poke_dm_driver_extra_zero(&dm->dmDriverExtra)) { tt_set_last_error(ERROR_NOACCESS_); return -2; }
     return tt_ChangeDisplaySettingsExA(NULL, dm, NULL, f, NULL);
 }
 
@@ -1599,11 +1660,12 @@ static UINT dpi_from_monitor(const tt_monitor *m)
     return d ? d : 96;
 }
 static UINT real_system_dpi(void) { return dpi_from_monitor(tt_wl_monitor(0)); }
+static WINAPI __attribute__((noinline)) UINT real_system_dpi_ms(void) { return real_system_dpi(); }
 /* the system DPI the process sees: the output's only once it is aware by API (see above) */
-static UINT system_dpi(void) { return __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE) ? real_system_dpi() : 96; }
-static uint32_t ctx_system_at(UINT dpi) { return 0x11u | (dpi << 8); }
-static uint32_t ctx_system(void) { return ctx_system_at(system_dpi()); }
-static uint32_t dpi_ctx_value(HANDLE h)
+static inline UINT system_dpi(void) { return __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE) ? real_system_dpi_ms() : 96; }
+static inline uint32_t ctx_system_at(UINT dpi) { return 0x11u | (dpi << 8); }
+static inline uint32_t ctx_system(void) { return ctx_system_at(system_dpi()); }
+static inline uint32_t dpi_ctx_value(HANDLE h)
 {
     switch ((intptr_t)h) {
     case -1: return DPI_CTX_UNAWARE;
@@ -1615,9 +1677,9 @@ static uint32_t dpi_ctx_value(HANDLE h)
     return (uint32_t)(uintptr_t)h;   /* real contexts are 32-bit values */
 }
 /* Win11 accepts standard 25%-step system DPIs (96..480, multiples of 24), plus the monitor's own DPI */
-static bool dpi_system_valid(UINT d) { return (d >= 96 && d <= 480 && (d % 24) == 0) || d == real_system_dpi(); }
+static inline bool dpi_system_valid(UINT d) { return (d >= 96 && d <= 480 && (d % 24) == 0) || d == real_system_dpi_ms(); }
 /* dpi: 0 accepts any valid Win11 system DPI (IsValidDpiAwarenessContext), else only that one */
-static bool dpi_ctx_valid(uint32_t c, UINT dpi)
+static inline bool dpi_ctx_valid(uint32_t c, UINT dpi)
 {
     uint32_t flags = c & 0xfffe0000u, ver = (c >> 4) & 0xf, d = (c >> 8) & 0x1ff;
     if (flags & ~(DPI_CTX_PROCESS_FLAG | DPI_CTX_GDISCALED_FLAG)) return false;
@@ -1678,9 +1740,10 @@ static void dpi_init(void)
     if (!tt_thread_has_teb()) return;   /* the Wayland thread: reading the manifest touches the TEB (last error); a Windows thread does it */
     pthread_once(&proc_dpi_once, dpi_init_once);
 }
-static uint32_t process_dpi_ctx(void)
+static WINAPI __attribute__((noinline, cold)) void dpi_init_cold_ms(void) { dpi_init(); }
+static inline uint32_t process_dpi_ctx(void)
 {
-    dpi_init();
+    if (__builtin_expect(__atomic_load_n(&proc_dpi_once, __ATOMIC_ACQUIRE) != 2, 0)) dpi_init_cold_ms();
     uint32_t c = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_ACQUIRE);
     return c ? c : DPI_CTX_UNAWARE;
 }
@@ -1688,14 +1751,14 @@ int tt_user32::proc_dpi_aware(void) { return __atomic_load_n(&proc_dpi_api, __AT
 uint32_t tt_user32::current_dpi_ctx(void) { return thread_dpi_ctx ? thread_dpi_ctx : process_dpi_ctx(); }
 /* the program's own choice: from here on geometry and DPI values follow it (system aware contexts
  * carry the output's DPI) */
-static BOOL set_process_dpi_ctx(uint32_t c)
+static WINAPI BOOL set_process_dpi_ctx(uint32_t c)
 {
-    if (!dpi_ctx_valid(c, real_system_dpi())) {
+    if (!dpi_ctx_valid(c, real_system_dpi_ms())) {
         /* Valid layout for another system DPI: Windows fails with ERROR_ACCESS_DENIED; out-of-range DPI (e.g. 0x1ff11): ERROR_INVALID_PARAMETER */
         tt_set_last_error(dpi_ctx_valid(c, 0) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    dpi_init();
+    if (__builtin_expect(__atomic_load_n(&proc_dpi_once, __ATOMIC_ACQUIRE) != 2, 0)) dpi_init_cold_ms();
     uint32_t z = 0, stored = c;
     if (!__atomic_compare_exchange_n(&proc_dpi_ctx, &z, stored, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     /* aware by API: an unaware context set by API keeps 96 and logical units (bug: any context
@@ -1705,7 +1768,7 @@ static BOOL set_process_dpi_ctx(uint32_t c)
 }
 extern "C" BOOL tt_user32_set_process_dpi_ctx_nt(uint32_t c) { return set_process_dpi_ctx(c); }
 /* the pseudo handle DPI_AWARENESS_CONTEXT_SYSTEM_AWARE as the process sets it: the output's DPI */
-static uint32_t dpi_ctx_value_for_process(HANDLE h) { return (intptr_t)h == -2 ? ctx_system_at(real_system_dpi()) : dpi_ctx_value(h); }
+static inline uint32_t dpi_ctx_value_for_process(HANDLE h) { return (intptr_t)h == -2 ? ctx_system_at(real_system_dpi_ms()) : dpi_ctx_value(h); }
 /* the DPI a context sees: 96 unaware, the system DPI system aware, 0 per monitor (no fixed DPI) */
 static UINT ctx_dpi(uint32_t c) { return (c >> 8) & 0x1ff; }
 static UINT monitor_dpi(int i)
@@ -1935,7 +1998,7 @@ static inline void *cur_teb_actctx_frame(void)
     void *stk = *(void *volatile *)(tt_teb() + (TT_64 ? 0x2c8 : 0x1a8));
     return stk ? *(void *volatile *)stk : nullptr;
 }
-static bool actctx_push_for_window(tt_window *w, void **wact_out, ULONG_PTR *cookie_out, bool *caller_empty_out)
+static WINAPI bool actctx_push_for_window(tt_window *w, void **wact_out, ULONG_PTR *cookie_out, bool *caller_empty_out)
 {
     int idx = w ? hwnd_index(w->hwnd) : -1;
     void *wact = idx >= 0 ? __atomic_load_n(&win_actctx[idx], __ATOMIC_ACQUIRE) : nullptr;
@@ -1955,7 +2018,7 @@ static bool actctx_push_for_window(tt_window *w, void **wact_out, ULONG_PTR *coo
     *cookie_out = ck;
     return true;
 }
-static void actctx_pop_for_window(void *wact, ULONG_PTR cookie, bool caller_empty)
+static WINAPI void actctx_pop_for_window(void *wact, ULONG_PTR cookie, bool caller_empty)
 {
     if (caller_empty) {
         if (!::tt_actctx_alone(0, wact)) {
@@ -2010,13 +2073,11 @@ void tt_user32::call_timer_in_ctx(tt_window *w, void (WINAPI *proc)(HWND, UINT, 
     if (act_pushed) actctx_pop_for_window(wact, act_cookie, caller_empty);
 }
 
-static WINAPI BOOL tt_SetProcessDpiAwarenessContext(HANDLE c) { return set_process_dpi_ctx(dpi_ctx_value_for_process(c)); }
+static WINAPI TT_NOSP BOOL tt_SetProcessDpiAwarenessContext(HANDLE c) { return set_process_dpi_ctx(dpi_ctx_value_for_process(c)); }
 /* never fails: a process that is aware already stays as it is */
-static WINAPI BOOL tt_SetProcessDPIAware(void) { set_process_dpi_ctx(ctx_system_at(real_system_dpi())); return TRUE; }
+static WINAPI TT_NOSP BOOL tt_SetProcessDPIAware(void) { set_process_dpi_ctx(ctx_system_at(real_system_dpi_ms())); return TRUE; }
 /* the calling thread's awareness, as on Windows, but only where it applies: a process aware by its
  * manifest alone works in logical units and is told so (programs scale their drawing by this) */
-static WINAPI __attribute__((noinline, cold)) void dpi_init_cold_ms(void) { dpi_init(); }
-static WINAPI __attribute__((noinline)) UINT real_system_dpi_ms(void) { return real_system_dpi(); }
 static inline __attribute__((always_inline)) uint32_t current_dpi_ctx_ms(void)
 {
     if (thread_dpi_ctx) return thread_dpi_ctx;
@@ -2026,7 +2087,7 @@ static inline __attribute__((always_inline)) uint32_t current_dpi_ctx_ms(void)
 }
 static WINAPI TT_NOSP BOOL tt_IsProcessDPIAware(void) { return (current_dpi_ctx_ms() & 0xf) != 0 && __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE); }
 static WINAPI TT_NOSP HANDLE tt_GetThreadDpiAwarenessContext(void) { tt_undo_left(); return (HANDLE)(uintptr_t)current_dpi_ctx_ms(); }
-static WINAPI HANDLE tt_SetThreadDpiAwarenessContext(HANDLE h)
+static WINAPI TT_NOSP HANDLE tt_SetThreadDpiAwarenessContext(HANDLE h)
 {
     tt_undo_left();   /* the context of a window procedure that a jump left */
     uint32_t c = dpi_ctx_value(h);
@@ -2051,34 +2112,32 @@ static WINAPI TT_NOSP HANDLE tt_GetWindowDpiAwarenessContext(HWND h)
     if (__builtin_expect(w != nullptr, 1)) return (HANDLE)(uintptr_t)w->dpi_ctx;
     return get_window_dpi_ctx_cold(h);
 }
-static WINAPI int tt_GetAwarenessFromDpiAwarenessContext(HANDLE h)
+static WINAPI TT_NOSP int tt_GetAwarenessFromDpiAwarenessContext(HANDLE h)
 {
     uint32_t c = dpi_ctx_value(h);
     return dpi_ctx_valid(c, 0) ? (int)(c & 0xf) : -1 /* DPI_AWARENESS_INVALID */;
 }
-static WINAPI UINT tt_GetDpiFromDpiAwarenessContext(HANDLE h)
+static WINAPI TT_NOSP UINT tt_GetDpiFromDpiAwarenessContext(HANDLE h)
 {
     uint32_t c = dpi_ctx_value(h);
     return dpi_ctx_valid(c, 0) ? ctx_dpi(c) : 0;
 }
-static WINAPI BOOL tt_AreDpiAwarenessContextsEqual(HANDLE a, HANDLE b)
+static WINAPI TT_NOSP BOOL tt_AreDpiAwarenessContextsEqual(HANDLE a, HANDLE b)
 {
     uint32_t x = dpi_ctx_value(a), y = dpi_ctx_value(b);
     if (!dpi_ctx_valid(x, 0) || !dpi_ctx_valid(y, 0)) return FALSE;
     return (x & ~DPI_CTX_PROCESS_FLAG) == (y & ~DPI_CTX_PROCESS_FLAG);
 }
-static WINAPI BOOL tt_IsValidDpiAwarenessContext(HANDLE h) { return dpi_ctx_valid(dpi_ctx_value(h), 0); }
-static WINAPI BOOL tt_SetProcessDpiAwarenessInternal(int awareness)
+static WINAPI TT_NOSP BOOL tt_IsValidDpiAwarenessContext(HANDLE h) { return dpi_ctx_valid(dpi_ctx_value(h), 0); }
+static WINAPI TT_NOSP BOOL tt_SetProcessDpiAwarenessInternal(int awareness)
 {
     static const uint32_t ctxs[] = { DPI_CTX_UNAWARE, 0, DPI_CTX_PMV1 };
     if (awareness < 0 || awareness > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return set_process_dpi_ctx(awareness == 1 ? ctx_system_at(real_system_dpi()) : ctxs[awareness]);
+    return set_process_dpi_ctx(awareness == 1 ? ctx_system_at(real_system_dpi_ms()) : ctxs[awareness]);
 }
 /* another process's context is not shared: that process counts as unaware */
-static bool own_process(HANDLE p, bool *valid)
+static WINAPI __attribute__((noinline)) bool own_process_slow(HANDLE p, bool *valid)
 {
-    *valid = true;
-    if (!p || p == (HANDLE)(intptr_t)-1) return true;
     typedef DWORD (WINAPI *gpi_t)(HANDLE);
     gpi_t gpi = (gpi_t)tt_builtin_lookup("kernel32", "GetProcessId");
     DWORD err = tt_get_last_error();
@@ -2087,25 +2146,30 @@ static bool own_process(HANDLE p, bool *valid)
     if (!pid) { *valid = false; return false; }
     return pid == tt_win_id(tt_self_pid());
 }
-static WINAPI BOOL tt_GetProcessDpiAwarenessInternal(HANDLE p, int *awareness)
+static inline bool own_process(HANDLE p, bool *valid)
 {
-    NTSTATUS pst = 0;
+    *valid = true;
+    if (!p || p == (HANDLE)(intptr_t)-1) return true;
+    return own_process_slow(p, valid);
+}
+static WINAPI TT_NOSP BOOL tt_GetProcessDpiAwarenessInternal(HANDLE p, int *awareness)
+{
     if (!awareness) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_probe_write_range(awareness, sizeof *awareness, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     bool valid;
     bool own = own_process(p, &valid);
-    if (!valid) { *awareness = -1; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *awareness = own ? (int)(process_dpi_ctx() & 0xf) : 0;
+    int out = valid ? (own ? (int)(process_dpi_ctx() & 0xf) : 0) : -1;
+    if (!tt_poke<false>(awareness, out)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (!valid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
-static WINAPI HANDLE tt_GetDpiAwarenessContextForProcess(HANDLE p)
+static WINAPI TT_NOSP HANDLE tt_GetDpiAwarenessContextForProcess(HANDLE p)
 {
     bool valid;
     bool own = own_process(p, &valid);
     if (!valid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     return (HANDLE)(uintptr_t)(own ? process_dpi_ctx() : DPI_CTX_UNAWARE);
 }
-static WINAPI UINT tt_GetSystemDpiForProcess(HANDLE p)
+static WINAPI TT_NOSP UINT tt_GetSystemDpiForProcess(HANDLE p)
 {
     bool valid;
     bool own = own_process(p, &valid);
@@ -2157,10 +2221,10 @@ static WINAPI __attribute__((noinline, cold)) UINT dialog_dpi_missing_cold(HWND 
     return 0;
 }
 /* Dialog & dialog-control DPI change behaviors (Windows 10 1703+) */
-static WINAPI BOOL tt_SetDialogDpiChangeBehavior(HWND h, UINT mask, UINT values)
+static WINAPI TT_NOSP BOOL tt_SetDialogDpiChangeBehavior(HWND h, UINT mask, UINT values)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (__builtin_expect(!w, 0)) { dialog_dpi_missing_cold(h); return FALSE; }
     if ((mask & ~7u) || (values & ~7u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uint8_t cur = __atomic_load_n(&w->dlg_dpi_behavior, __ATOMIC_RELAXED), next;
     do { next = (uint8_t)((cur & ~mask) | (values & mask)); }
@@ -2173,10 +2237,10 @@ static WINAPI TT_NOSP UINT tt_GetDialogDpiChangeBehavior(HWND h)
     if (__builtin_expect(!w, 0)) return dialog_dpi_missing_cold(h);
     return __atomic_load_n(&w->dlg_dpi_behavior, __ATOMIC_RELAXED);
 }
-static WINAPI BOOL tt_SetDialogControlDpiChangeBehavior(HWND h, UINT mask, UINT values)
+static WINAPI TT_NOSP BOOL tt_SetDialogControlDpiChangeBehavior(HWND h, UINT mask, UINT values)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (__builtin_expect(!w, 0)) { dialog_dpi_missing_cold(h); return FALSE; }
     if ((mask & ~3u) || (values & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uint8_t cur = __atomic_load_n(&w->dlg_ctl_dpi_behavior, __ATOMIC_RELAXED), next;
     do { next = (uint8_t)((cur & ~mask) | (values & mask)); }
@@ -2189,16 +2253,8 @@ static WINAPI TT_NOSP UINT tt_GetDialogControlDpiChangeBehavior(HWND h)
     if (__builtin_expect(!w, 0)) return dialog_dpi_missing_cold(h);
     return __atomic_load_n(&w->dlg_ctl_dpi_behavior, __ATOMIC_RELAXED);
 }
-static WINAPI BOOL tt_InheritWindowMonitor(HWND h, HWND inherit)
+static WINAPI __attribute__((noinline)) BOOL inherit_window_monitor_slow(tt_window *w, HWND inherit, HWND src_hwnd)
 {
-    tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    HWND src_hwnd = inherit;
-    if (!src_hwnd) src_hwnd = w->owner ? w->owner : w->parent;
-    if (!src_hwnd) {
-        __atomic_store_n(&w->inherited_mon1, 0, __ATOMIC_RELEASE);
-        return TRUE;
-    }
     int mon = -1;
     if (tt_window *sw = tt_window_get(src_hwnd)) {
         mon = window_monitor(sw);
@@ -2213,6 +2269,18 @@ static WINAPI BOOL tt_InheritWindowMonitor(HWND h, HWND inherit)
     __atomic_store_n(&w->inherited_mon1, (mon < 0 || mon >= n) ? 0 : mon + 1, __ATOMIC_RELEASE);
     return TRUE;
 }
+static WINAPI TT_NOSP BOOL tt_InheritWindowMonitor(HWND h, HWND inherit)
+{
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(!w, 0)) { dialog_dpi_missing_cold(h); return FALSE; }
+    HWND src_hwnd = inherit;
+    if (!src_hwnd) src_hwnd = w->owner ? w->owner : w->parent;
+    if (!src_hwnd) {
+        __atomic_store_n(&w->inherited_mon1, 0, __ATOMIC_RELEASE);
+        return TRUE;
+    }
+    return inherit_window_monitor_slow(w, inherit, src_hwnd);
+}
 /* a system aware context answers its own DPI (one with 96 taken before the process became aware stays
  * at 96), per monitor ones the system DPI */
 static WINAPI TT_NOSP UINT tt_GetDpiForSystem(void)
@@ -2223,7 +2291,7 @@ static WINAPI TT_NOSP UINT tt_GetDpiForSystem(void)
     return __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE) ? real_system_dpi_ms() : 96;
 }
 /* MDT_EFFECTIVE_DPI / MDT_ANGULAR_DPI / MDT_RAW_DPI, as the calling thread's context sees them */
-static BOOL get_dpi_for_monitor_inner(HMONITOR h, UINT type, UINT *x, UINT *y)
+static WINAPI BOOL get_dpi_for_monitor_inner(HMONITOR h, UINT type, UINT *x, UINT *y)
 {
     int i = monitor_index(h);
     if (i < 0 || i >= tt_wl_monitor_count()) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
@@ -2288,7 +2356,7 @@ int tt_user32::MulDiv_(int a, int b, int c)
 }
 /* points between a window's logical coordinates and the physical pixels of its monitor: with an
  * unaware process the desktop is in the compositor's logical units, aware processes see pixels */
-static bool phys_map(HWND h, POINT *pt, bool to_phys)
+static WINAPI bool phys_map(HWND h, POINT *pt, bool to_phys)
 {
     tt_window *w = tt_window_get(h);
     tt_xwin_info xi = {};
@@ -2367,10 +2435,10 @@ static bool phys_map(HWND h, POINT *pt, bool to_phys)
     }
     return true;
 }
-static WINAPI BOOL tt_LogicalToPhysicalPointForPerMonitorDPI(HWND h, POINT *pt) { return phys_map(h, pt, true); }
-static WINAPI BOOL tt_PhysicalToLogicalPointForPerMonitorDPI(HWND h, POINT *pt) { return phys_map(h, pt, false); }
-static WINAPI BOOL tt_LogicalToPhysicalPoint(HWND h, POINT *pt) { return phys_map(h, pt, true); }
-static WINAPI BOOL tt_PhysicalToLogicalPoint(HWND h, POINT *pt) { return phys_map(h, pt, false); }
+static WINAPI TT_NOSP BOOL tt_LogicalToPhysicalPointForPerMonitorDPI(HWND h, POINT *pt) { return phys_map(h, pt, true); }
+static WINAPI TT_NOSP BOOL tt_PhysicalToLogicalPointForPerMonitorDPI(HWND h, POINT *pt) { return phys_map(h, pt, false); }
+static WINAPI TT_NOSP BOOL tt_LogicalToPhysicalPoint(HWND h, POINT *pt) { return phys_map(h, pt, true); }
+static WINAPI TT_NOSP BOOL tt_PhysicalToLogicalPoint(HWND h, POINT *pt) { return phys_map(h, pt, false); }
 /* DEVICE_SCALE_FACTOR: the nearest of the values Windows uses */
 static WINAPI LONG tt_GetScaleFactorForMonitor(HMONITOR h, int *scale)
 {
@@ -2389,12 +2457,12 @@ static WINAPI LONG tt_GetScaleFactorForMonitor(HMONITOR h, int *scale)
     *scale = best;
     return 0;
 }
-static WINAPI LONG tt_SetProcessDpiAwareness(int v)
+static WINAPI TT_NOSP LONG tt_SetProcessDpiAwareness(int v)
 {
     if (tt_SetProcessDpiAwarenessInternal(v)) return 0;
     return (LONG)(0x80070000u | (tt_get_last_error() & 0xffff));   /* E_INVALIDARG / E_ACCESSDENIED */
 }
-static WINAPI LONG tt_GetProcessDpiAwareness(HANDLE p, int *v)
+static WINAPI TT_NOSP LONG tt_GetProcessDpiAwareness(HANDLE p, int *v)
 {
     if (tt_GetProcessDpiAwarenessInternal(p, v)) return 0;
     return (LONG)(0x80070000u | (tt_get_last_error() & 0xffff));
@@ -3091,7 +3159,7 @@ static void set_icon_spacing(UINT a, int v, UINT f)
         spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop\\WindowMetrics", (const WCHAR *)(a == 0x0D ? u"IconSpacing" : u"IconVerticalSpacing"), buf);
     }
 }
-static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
+static WINAPI BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
 {
     if (a == 0) {
         tt_set_last_error(sizeof(void *) == 4 ? 120 /* ERROR_CALL_NOT_IMPLEMENTED */ : 1439 /* ERROR_INVALID_SPI_VALUE */);
@@ -3567,7 +3635,7 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         return TRUE;   /* the remaining SETs (NONCLIENTMETRICS, ICONMETRICS, ... after their size check) */
     }
 }
-static WINAPI BOOL tt_SystemParametersInfoW(UINT a, UINT b, void *p, UINT f) { return spi_common(a, b, p, f, false); }
+static WINAPI TT_NOSP BOOL tt_SystemParametersInfoW(UINT a, UINT b, void *p, UINT f) { return spi_common(a, b, p, f, false); }
 /* the ANSI form differs where LOGFONTs are embedded (LOGFONTA is 60 bytes) */
 static void logfont_w2a(const BYTE *w, BYTE *a)
 {
@@ -3582,7 +3650,7 @@ static void logfont_a2w(const BYTE *a, BYTE *w)
     WCHAR fw[32] = {}; tt_acp_to_utf16(face, -1, fw, 31);
     memcpy(w + 28, fw, sizeof fw);
 }
-static WINAPI BOOL tt_SystemParametersInfoA(UINT a, UINT b, void *p, UINT f)
+static WINAPI __attribute__((noinline)) BOOL spi_ansi_logfont(UINT a, UINT b, void *p, UINT f)
 {
     UINT sz;
     if (a == 0x29) {   /* NONCLIENTMETRICSA: 5 ints, LOGFONTA, 2 ints, LOGFONTA, 2 ints, 3 LOGFONTA, padded border */
@@ -3622,12 +3690,16 @@ static WINAPI BOOL tt_SystemParametersInfoA(UINT a, UINT b, void *p, UINT f)
         *(UINT *)w = 108;
         return spi_common(a, b, w, f, false);
     }
-    if (a == 0x2D) {   /* ICONMETRICSA: 76 bytes */
-        if (!spi_check_size(a, b, p, true, &sz)) return FALSE;
-        BYTE w[108]; fill_iconmetrics_w(w);
-        memcpy((BYTE *)p + 4, w + 4, 12); logfont_w2a(w + 16, (BYTE *)p + 16);
-        return TRUE;
-    }
+    /* a == 0x2D: ICONMETRICSA: 76 bytes */
+    if (!spi_check_size(a, b, p, true, &sz)) return FALSE;
+    BYTE w[108]; fill_iconmetrics_w(w);
+    memcpy((BYTE *)p + 4, w + 4, 12); logfont_w2a(w + 16, (BYTE *)p + 16);
+    return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_SystemParametersInfoA(UINT a, UINT b, void *p, UINT f)
+{
+    if (__builtin_expect(a == 0x29 || a == 0x2A || a == 0x1F || a == 0x2E || a == 0x2D, 0))
+        return spi_ansi_logfont(a, b, p, f);
     return spi_common(a, b, p, f, true);
 }
 /* only the three DPI-dependent queries; their sizes and font heights scale from 96 DPI */

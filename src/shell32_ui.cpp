@@ -1444,7 +1444,7 @@ public:
             tt::ScopedLock l(view_mtx_);
             if (view_hwnd_ == hw) list_hwnd_ = lhw;
         }
-        if (!tt_poke_copy(phWnd, &hw, sizeof(hw))) {
+        if (!tt_mem_writable(phWnd, sizeof(hw)) || !tt_poke_copy(phWnd, &hw, sizeof(hw))) {
             destroy_created_hwnd(hw);
             return E_POINTER;
         }
@@ -2353,7 +2353,20 @@ public:
         std::vector<std::vector<uint8_t>> sel;
         {
             tt::ScopedLock l(view_mtx_);
-            for (const auto &it : items_) if (it.selected) sel.push_back(it.pidl);
+            size_t count = 0;
+            for (const auto &it : items_) if (it.selected) count++;
+            if (count) {
+                if (!tt::try_vec_grow(sel, count)) return E_OUTOFMEMORY;
+                for (const auto &it : items_) {
+                    if (!it.selected) continue;
+                    std::vector<uint8_t> copy;
+                    if (!it.pidl.empty()) {
+                        if (!tt::try_vec_grow(copy, it.pidl.size())) return E_OUTOFMEMORY;
+                        copy.assign(it.pidl.begin(), it.pidl.end());
+                    }
+                    sel.push_back(std::move(copy));
+                }
+            }
         }
         if (sel.empty()) return S_OK;
         size_t ptr_bytes = 0, total = 0;
@@ -2699,9 +2712,10 @@ static WINAPI HANDLE tt_ExtractAssociatedIconExW(HINSTANCE hInst, WCHAR *lpIconP
         if (fe && (uintptr_t)fe(path.c_str(), nullptr, exe) > 32 && exe[0]) {
             hIcon = tt_shfileinfo_load_icon(exe, 0, sz);
             if (tt_mem_writable(lpIconPath, (tt_wcslen(exe) + 1) * sizeof(WCHAR))) {
-                memcpy(lpIconPath, exe, (tt_wcslen(exe) + 1) * sizeof(WCHAR));
+                (void)tt_poke_copy(lpIconPath, exe, (tt_wcslen(exe) + 1) * sizeof(WCHAR));
             }
-            *lpiIconIdx = 0;
+            WORD z = 0;
+            (void)tt_poke_copy(lpiIconIdx, &z, sizeof(z));
         }
     }
     if (!hIcon) {
@@ -2714,18 +2728,47 @@ static WINAPI HANDLE tt_ExtractAssociatedIconExW(HINSTANCE hInst, WCHAR *lpIconP
         if (li && ci) hIcon = ci(li(nullptr, (const WCHAR *)(uintptr_t)32512 /* IDI_APPLICATION */), 1, sz, sz, 0);
         if (hIcon) {
             if (!path.empty()) {
-                WCHAR sys[260] = { 0 };
-                auto gsd = TT_BUILTIN_FN("kernel32", GetSystemDirectoryW, UINT, WCHAR *, UINT);
-                UINT sn = gsd ? gsd(sys, 240) : 0;
+                wstr sys_dir;
+                if (auto gsd = TT_BUILTIN_FN("kernel32", GetSystemDirectoryW, UINT, WCHAR *, UINT)) {
+                    WCHAR sbo[260];
+                    UINT sn = gsd(sbo, 260);
+                    if (sn > 0 && sn < 260) {
+                        if (tt::try_str_reset_resize(sys_dir, sn)) memcpy(&sys_dir[0], sbo, (size_t)sn * sizeof(WCHAR));
+                    } else if (sn >= 260) {
+                        std::vector<WCHAR> dyn;
+                        if (tt::try_vec_grow(dyn, sn)) {
+                            dyn.resize(sn);
+                            UINT sn2 = gsd(dyn.data(), sn);
+                            if (sn2 > 0 && sn2 < sn && tt::try_str_reset_resize(sys_dir, sn2))
+                                memcpy(&sys_dir[0], dyn.data(), (size_t)sn2 * sizeof(WCHAR));
+                        }
+                    }
+                }
                 /* Win10/Win11: fallback icons live in imageres.dll (shelllink.c:1354/1366) */
-                wstr fb = (sn > 0 && sn < 240) ? (wstr(sys, sn) + W(u"\\imageres.dll")) : wstr(W(u"C:\\Windows\\System32\\imageres.dll"));
-                if (fb.size() < 260 && tt_mem_writable(lpIconPath, (fb.size() + 1) * sizeof(WCHAR)))
-                    memcpy(lpIconPath, fb.c_str(), (fb.size() + 1) * sizeof(WCHAR));
+                static constexpr WCHAR k_imageres[] = { '\\','i','m','a','g','e','r','e','s','.','d','l','l',0 };
+                static constexpr size_t k_imageres_len = 13;
+                wstr fb;
+                if (!sys_dir.empty()) {
+                    size_t fb_len = 0;
+                    if (tt::checked_add(sys_dir.size(), k_imageres_len, &fb_len) && tt::try_str_reset_resize(fb, fb_len)) {
+                        memcpy(&fb[0], sys_dir.data(), sys_dir.size() * sizeof(WCHAR));
+                        memcpy(&fb[sys_dir.size()], k_imageres, k_imageres_len * sizeof(WCHAR));
+                    }
+                } else {
+                    fb = W(u"C:\\Windows\\System32\\imageres.dll");
+                }
+                /* lpIconPath has no caller-supplied size param (Win32 API contract: MAX_PATH buffer) */
+                if (!fb.empty() && fb.size() < 260 && tt_mem_writable(lpIconPath, (fb.size() + 1) * sizeof(WCHAR)))
+                    (void)tt_poke_copy(lpIconPath, fb.c_str(), (fb.size() + 1) * sizeof(WCHAR));
             }
-            *lpiIconIdx = 0;
+            WORD z = 0;
+            (void)tt_poke_copy(lpiIconIdx, &z, sizeof(z));
         }
     }
-    if (lpiIconId) *lpiIconId = *lpiIconIdx;
+    if (lpiIconId) {
+        WORD v = 0;
+        if (tt_peek_copy(&v, lpiIconIdx, sizeof(v))) (void)tt_poke_copy(lpiIconId, &v, sizeof(v));
+    }
     if (hIcon) tt_set_last_error(0);
     return hIcon;
 }
@@ -2914,20 +2957,26 @@ static WINAPI void tt_SHUpdateImageW(const WCHAR *pszHashItem, int iIndex, UINT 
     size_t total = 0;
     if (!tt::checked_add(len, (size_t)slen, &total)) return;
     std::u16string key;
-    if (total > key.max_size()) return;
-    if (total > key.capacity()) {
-        size_t cap = total < 14 ? 14 : total, ac = 0, ab = 0;
-        if (!tt::checked_add(cap, (size_t)1, &ac) || !tt::checked_mul(ac, sizeof(char16_t), &ab)) return;
-        void *volatile pr = malloc(ab);
-        if (!pr) return;
-        free(pr);
-    }
-    key.resize(total);
+    if (!tt::try_str_reset_resize(key, total)) return;
     if (!tt_peek_copy(&key[0], pszHashItem, bytes)) return;
     for (int i = 0; i < slen; i++) key[len + (size_t)i] = (char16_t)(unsigned char)suffix[i];
     {
         tt::ScopedLock lk(g_sh_img_lock);
-        g_sh_img_cache.insert_or_assign(std::move(key), iImageIndex);
+        auto it = g_sh_img_cache.find(key);
+        if (it != g_sh_img_cache.end()) {
+            it->second = iImageIndex;
+        } else {
+            size_t bc = g_sh_img_cache.bucket_count();
+            size_t need = sizeof(std::pair<const std::u16string, int>) + 2 * sizeof(void *);
+            if (bc == 0 || g_sh_img_cache.size() + 1 >= bc ||
+                (double)(g_sh_img_cache.size() + 1) > (double)bc * g_sh_img_cache.max_load_factor()) {
+                size_t nb = std::max<size_t>(bc, 16u), bbytes = 0;
+                if (!tt::checked_mul(nb, (size_t)3 * sizeof(void *), &bbytes) ||
+                    !tt::checked_add(need, bbytes, &need)) return;
+            }
+            if (!tt::try_alloc_probe(need)) return;
+            g_sh_img_cache.emplace(std::move(key), iImageIndex);
+        }
     }
     auto notify = (void (WINAPI *)(LONG, UINT, const void *, const void *))tt_builtin_lookup("shell32", "SHChangeNotify");
     if (notify) {
@@ -2940,12 +2989,9 @@ static WINAPI void tt_SHUpdateImageW(const WCHAR *pszHashItem, int iIndex, UINT 
 static WINAPI void tt_SHUpdateImageA(const char *pszHashItem, int iIndex, UINT uFlags, int iImageIndex)
 {
     tt_set_last_error(0);
-    size_t len = 0;
-    if (!pszHashItem || !tt_peek_len(pszHashItem, &len) || len == 0) return;
-    std::unique_ptr<char[]> s(new (std::nothrow) char[len + 1]);
-    if (!s || !tt_peek_copy(s.get(), pszHashItem, len)) return;
-    s[len] = '\0';
-    WCHAR *w = tt_acp2w(s.get(), -1);
+    std::string s;
+    if (!tt_peek_guest_astr(pszHashItem, s) || s.empty()) return;
+    WCHAR *w = tt_acp2w(s.c_str(), -1);
     if (!w) return;
     tt_SHUpdateImageW(w, iIndex, uFlags, iImageIndex);
     free(w);
@@ -3409,12 +3455,39 @@ static WINAPI HRESULT tt_SHAssocEnumHandlers(const WCHAR *pszExtra, int afFilter
     std::vector<IAssocHandler_u32 *> found;
     auto aqs = TT_BUILTIN_FN("shlwapi", AssocQueryStringW, HRESULT, DWORD, DWORD, const WCHAR *, const WCHAR *, WCHAR *, DWORD *);
     if (aqs && !ext.empty()) {
-        WCHAR exe[520] = { 0 }, friendly[260] = { 0 };
-        DWORD elen = 520, flen = 260;
-        if (aqs(0, 2 /* ASSOCSTR_EXECUTABLE */, ext.c_str(), (const WCHAR *)u"open", exe, &elen) == S_OK && exe[0]) {
-            aqs(0, 4 /* ASSOCSTR_FRIENDLYAPPNAME */, ext.c_str(), (const WCHAR *)u"open", friendly, &flen);
-            auto *ah = new (std::nothrow) AssocHandlerImpl(exe, friendly, true);
+        auto query_assoc = [&](DWORD str_id, wstr &out) -> bool {
+            out.clear();
+            WCHAR sbo[520] = { 0 };
+            DWORD cap = 520;
+            HRESULT hr = aqs(0, str_id, ext.c_str(), (const WCHAR *)u"open", sbo, &cap);
+            if (hr == S_OK && sbo[0]) {
+                size_t n = tt_wcslen(sbo);
+                if (!tt::try_str_reset_resize(out, n)) return false;
+                memcpy(&out[0], sbo, n * sizeof(WCHAR));
+                return true;
+            }
+            if ((hr == (HRESULT)0x80004003u /* E_POINTER */ ||
+                 hr == (HRESULT)0x8007007Au /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */) && cap > 520) {
+                std::vector<WCHAR> dyn;
+                if (!tt::try_vec_grow(dyn, cap)) return false;
+                dyn.resize(cap, 0);
+                DWORD cap2 = cap;
+                if (aqs(0, str_id, ext.c_str(), (const WCHAR *)u"open", dyn.data(), &cap2) == S_OK && dyn[0]) {
+                    dyn.back() = 0;
+                    size_t n = tt_wcslen(dyn.data());
+                    if (!tt::try_str_reset_resize(out, n)) return false;
+                    memcpy(&out[0], dyn.data(), n * sizeof(WCHAR));
+                    return true;
+                }
+            }
+            return false;
+        };
+        wstr exe, friendly;
+        if (query_assoc(2 /* ASSOCSTR_EXECUTABLE */, exe) && !exe.empty()) {
+            query_assoc(4 /* ASSOCSTR_FRIENDLYAPPNAME */, friendly);
+            auto *ah = new (std::nothrow) AssocHandlerImpl(exe.c_str(), friendly.c_str(), true);
             if (!ah) return E_OUTOFMEMORY;
+            if (!tt::try_vec_grow(found, found.size() + 1)) { ah->Release(); return E_OUTOFMEMORY; }
             found.push_back(ah);
         }
     }
@@ -4013,7 +4086,12 @@ static WINAPI BOOL tt_Printers_RegisterWindowW(const WCHAR *wsPrinter, DWORD dwT
             }
         }
         if (!found_hw && in_hw && tt_window_get(in_hw)) {
-            printer_windows.push_back({ nm, in_hw });
+            if (printer_windows.size() >= printer_windows.max_size() ||
+                !tt::try_vec_grow(printer_windows, printer_windows.size() + 1)) {
+                tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+                return FALSE;
+            }
+            printer_windows.push_back({ std::move(nm), in_hw });
             registered = true;
         }
     }
@@ -4362,27 +4440,43 @@ static WINAPI LRESULT tt_netaddress_wndproc(HWND hwnd, UINT msg, WPARAM wParam, 
         if (tlen < 0) tlen = 0;
         size_t alloc_chars = (size_t)tlen + 1u;
         size_t alloc_bytes = 0;
-        std::vector<WCHAR> txt;
-        if (alloc_chars > (size_t)0x7FFFFFFFu || alloc_chars > txt.max_size() ||
-            !tt::checked_mul(alloc_chars, sizeof(WCHAR), &alloc_bytes) || !tt::try_alloc_probe(alloc_bytes))
+        if (alloc_chars > (size_t)0x7FFFFFFFu ||
+            !tt::checked_mul(alloc_chars, sizeof(WCHAR), &alloc_bytes) ||
+            !tt::can_alloc_hw(alloc_bytes))
             return (LRESULT)E_OUTOFMEMORY;
-        txt.assign(alloc_chars, 0);
-        if (tlen > 0) get_txt(hwnd, txt.data(), (int)alloc_chars);
+        WCHAR *txt = (WCHAR *)calloc(alloc_chars, sizeof(WCHAR));
+        if (!txt) return (LRESULT)E_OUTOFMEMORY;
+        tt::UnwindUndo txt_undo(txt, free);
+        if (tlen > 0) {
+            get_txt(hwnd, txt, (int)alloc_chars);
+            txt[alloc_chars - 1] = 0;
+        }
         if (txt[0] == 0) {
+            txt_undo.end();
+            free(txt);
+            if (!tt_mem_writable(snap.pAddrInfo, 528) || !tt_mem_writable(nc, sizeof(*nc)))
+                return (LRESULT)E_INVALIDARG;
             BYTE zero_info[528] = {};
             USHORT port = 0;
             BYTE prefix = 0;
-            tt_poke_copy(snap.pAddrInfo, zero_info, sizeof(zero_info));
-            tt_poke_copy(&nc->PortNumber, &port, sizeof(port));
-            tt_poke_copy(&nc->PrefixLength, &prefix, sizeof(prefix));
+            if (!tt_poke_copy(snap.pAddrInfo, zero_info, sizeof(zero_info)) ||
+                !tt_poke_copy(&nc->PortNumber, &port, sizeof(port)) ||
+                !tt_poke_copy(&nc->PrefixLength, &prefix, sizeof(prefix)))
+                return (LRESULT)E_INVALIDARG;
             return S_OK;
         }
+        BYTE info_buf[528] = {};
         USHORT port = 0;
         BYTE prefix = 0xFF;
-        DWORD err = parse_net(txt.data(), allow, snap.pAddrInfo, &port, &prefix);
+        DWORD err = parse_net(txt, allow, info_buf, &port, &prefix);
+        txt_undo.end();
+        free(txt);
         if (err != 0) return (LRESULT)(HRESULT)(0x80070000u | (err & 0xFFFFu));
-        tt_poke_copy(&nc->PortNumber, &port, sizeof(port));
-        tt_poke_copy(&nc->PrefixLength, &prefix, sizeof(prefix));
+        if (!tt_mem_writable(snap.pAddrInfo, 528) || !tt_mem_writable(nc, sizeof(*nc)) ||
+            !tt_poke_copy(snap.pAddrInfo, info_buf, sizeof(info_buf)) ||
+            !tt_poke_copy(&nc->PortNumber, &port, sizeof(port)) ||
+            !tt_poke_copy(&nc->PrefixLength, &prefix, sizeof(prefix)))
+            return (LRESULT)E_INVALIDARG;
         return S_OK;
     }
     if (msg == NCM_DISPLAYERRORTIP_) {
