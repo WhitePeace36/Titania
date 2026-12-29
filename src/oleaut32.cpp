@@ -1229,16 +1229,46 @@ static SaRefState &sa_ref_state()
     return *s;
 }
 /* Behind the bounds of a descriptor we allocated for cells that can call the program: which call is releasing them, or the record
- * info, now. The program is called there without a lock and can redim or destroy the array (Win11 26100, sweep166). Such an
- * inner call leaves the block (pv) and the descriptor to the outer one. */
+ * info, now. The program is called there without a lock and can redim or destroy the array (Win11 26100, sweep166). An inner or
+ * later call always takes over the mark (and zeroes already-released interface cells) so a dead mark left by an unreported jump
+ * can never stall Destroy or Redim. */
 struct SaMark;
+static std::atomic<uint64_t> g_sa_desc_gen{1};
+static std::atomic<uint64_t> g_sa_mark_seq{1};
+constexpr uint64_t SA_MARK_DONE        = 0;
+constexpr uint64_t SA_MARK_TAKEN_ALIVE = 1;
+constexpr uint64_t SA_MARK_TAKEN_GONE  = 2;
+static inline uint64_t sa_next_mark_id()
+{
+    uint64_t z = (g_sa_mark_seq.fetch_add(1, std::memory_order_relaxed) * 0x9E3779B97F4A7C15ull) ^ 0x53414D4B9E3779B9ull;
+    return z < 4ull ? z + 0x53414D4B00000004ull : z;
+}
 struct SaTail {
     uint64_t key;
-    const SaMark *volatile mark;
+    uint64_t gen;
+    SaMark *volatile mark;
+    uint64_t mark_id;
     void *pv;
     size_t done;   /* so many cells of pv are released; Windows leaves their pointers in place meanwhile (sweep191) */
-    bool gone;     /* destroyed from inside */
+    uint32_t rec_done; /* SetRecordInfo is already releasing the descriptor's IRecordInfo */
 };
+static inline __attribute__((always_inline)) bool sa_cas_mark(SaMark *volatile *p, SaMark *expected, SaMark *desired, bool *faulted = nullptr)
+{
+    __asm__ goto(
+        "1: lock cmpxchg %[des], (%[p])\n\t"
+        "jnz %l[miss]\n\t"
+        ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+        : "+a"(expected)
+        : [p] "r"(p), [des] "r"(desired)
+        : "cc", "memory"
+        : miss, fault);
+    return true;
+miss:
+    return false;
+fault:
+    if (faulted) *faulted = true;
+    return false;
+}
 static uint64_t sa_key(const SaTail *t) { return 0x53414D4B5A5A5A5Aull ^ (uintptr_t)t; }
 static SaTail *sa_tail(SAFEARRAY *psa)   /* nullptr: no such descriptor */
 {
@@ -1246,55 +1276,70 @@ static SaTail *sa_tail(SAFEARRAY *psa)   /* nullptr: no such descriptor */
     uint64_t key = 0;
     return !((uintptr_t)t & 7) && tt_peek_copy(&key, &t->key, sizeof(key)) && key == sa_key(t) && tt_mem_writable(t, sizeof(*t)) ? t : nullptr;
 }
-/* the call that was releasing the cells is gone or loses them: those it has released are the array's no more */
-static void sa_left(SAFEARRAY *psa, SaTail *t)
-{
-    if (t->done && psa->pvData == t->pv && tt_mem_writable(t->pv, t->done * sizeof(IUnknown *))) memset(t->pv, 0, t->done * sizeof(IUnknown *));
-    t->mark = nullptr;
-    t->done = 0;
-}
+static bool sa_take(SAFEARRAY *psa, SaTail *t, bool gone, const void *frame);
 /* an exception or a longjmp out of the program's method. After a jump nobody reported the descriptor can be gone: its key is, too */
 static void sa_unwound(void *psa)
 {
     SaTail *t = psa && sa_probe_desc((SAFEARRAY *)psa, true) ? sa_tail((SAFEARRAY *)psa) : nullptr;
     if (!t) return;
-    if (t->gone) t->done = 0;   /* a block of the program can be freed by now */
-    sa_left((SAFEARRAY *)psa, t);
-    if (t->gone) { t->key = 0; tt_heap_free((uint8_t *)psa - 16); }
+    sa_take((SAFEARRAY *)psa, t, false, __builtin_frame_address(0));
 }
-static bool sa_live(SaTail *t, const void *frame);
-/* The mark of the call that owns this frame. A mark counts only while it lies above the frame on the same stack: one of another
- * thread or fiber, or of a frame that is gone (a jump nobody reports, a thread that ended), is taken over, and its call then stops. */
+/* The mark of the call that owns this array's cells. Each mark holds a unique 64-bit token; a taker clears the tail and flips
+ * state only where that token still stands, so the outer call checks its own stack first and never reads a freed descriptor. */
 struct SaMark {
     struct Entry : tt_unwind_entry {
         using tt_unwind_entry::tt_unwind_entry;
         __attribute__((always_inline)) void pop() { if (at < tt_unwind_locks.n) tt_unwind_locks.n = at; }
     };
     SAFEARRAY *psa; SaTail *t; const void *pv;
-    const bool inner;   /* an outer call has the mark */
+    const uint64_t id;
+    const uint64_t gen;
+    uint64_t state;
     Entry on_unwind;
-    __attribute__((always_inline)) SaMark(SAFEARRAY *a, void *p) : psa(a), t(sa_tail(a)), pv(p), inner(sa_live(t, __builtin_frame_address(0))), on_unwind(inner ? nullptr : a, sa_unwound)
+    __attribute__((always_inline)) SaMark(SAFEARRAY *a, void *p, const void *frame)
+        : psa(a), t(sa_tail(a)), pv(p),
+          id(t ? sa_next_mark_id() : 0),
+          gen(t ? __atomic_load_n(&t->gen, __ATOMIC_ACQUIRE) : 0),
+          state(id),
+          on_unwind(a, sa_unwound)
     {
-        if (!t || inner) return;
-        if (t->mark) sa_left(a, t);
-        t->mark = this; t->pv = p; t->gone = false;
+        if (!t) return;
+        if (__atomic_load_n(&t->mark, __ATOMIC_ACQUIRE)) sa_take(a, t, false, frame);
+        __atomic_store_n(&t->pv, p, __ATOMIC_RELAXED);
+        __atomic_store_n(&t->done, (size_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&t->mark_id, id, __ATOMIC_RELAXED);
+        __atomic_store_n(&t->mark, this, __ATOMIC_RELEASE);
     }
     bool own() const
     {
-        if (t) {
-            void *m = nullptr;
-            return tt_peek_ptr((const void *const *)&t->mark, &m) && m == this;
-        }
+        if (t) return __atomic_load_n(&state, __ATOMIC_ACQUIRE) == id;
         void *cur_pv = nullptr;
         return tt_peek_ptr(&psa->pvData, &cur_pv) && cur_pv == pv;
     }
-    bool end()   /* true: the program has destroyed the array, the caller frees the descriptor */
+    bool desc_gone() const
+    {
+        if (!t) return false;
+        uint64_t s = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+        if (s == id) return false;
+        if (s == SA_MARK_TAKEN_GONE) return true;
+        uint64_t k = 0, g = 0;
+        return !(tt_peek_copy(&k, &t->key, sizeof(k)) && k == sa_key(t) &&
+                 tt_peek_copy(&g, &t->gen, sizeof(g)) && g == gen);
+    }
+    bool end()   /* true: the descriptor was already freed by an inner call (or tail became unwritable) */
     {
         bool g = false;
-        if (t && own() && tt_mem_writable(t, sizeof(*t))) {
-            t->mark = nullptr;
-            t->done = 0;
-            g = t->gone;
+        if (t) {
+            bool faulted = false;
+            if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == id &&
+                sa_cas_mark(&t->mark, this, nullptr, &faulted)) {
+                uint64_t z = 0;
+                tt_poke_copy(&t->mark_id, &z, sizeof(z));
+                tt_poke<true>(&t->done, (size_t)0);
+            } else {
+                g = faulted || desc_gone();
+            }
+            __atomic_store_n(&state, SA_MARK_DONE, __ATOMIC_RELEASE);
         }
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         on_unwind.pop();   /* disarm before caller frees descriptor (prevents UAF/double-free on TerminateThread) */
@@ -1303,11 +1348,36 @@ struct SaMark {
     SaMark(const SaMark &) = delete;
     SaMark &operator=(const SaMark &) = delete;
 };
-static bool sa_live(SaTail *t, const void *frame)
+/* the call that was releasing the cells is gone or loses them: those it has released are the array's no more.
+ * Returns true if the taken call was already releasing the descriptor's IRecordInfo. */
+static bool sa_take(SAFEARRAY *psa, SaTail *t, bool gone, const void *frame)
 {
-    const SaMark *m = t ? t->mark : nullptr;
-    size_t of;
-    return (uintptr_t)m > (uintptr_t)frame && (uintptr_t)m < TEB_FIELD(uintptr_t, TEB_StackBase) && tt_peek_word((const size_t *)&m->t, &of) && of == (size_t)t;
+    SaMark *m = __atomic_load_n(&t->mark, __ATOMIC_ACQUIRE);
+    if (!m) return false;
+    uint64_t id = __atomic_load_n(&t->mark_id, __ATOMIC_ACQUIRE);
+    void *pv = __atomic_load_n(&t->pv, __ATOMIC_ACQUIRE);
+    if (!__atomic_compare_exchange_n(&t->mark, &m, (SaMark *)nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return false;
+    __atomic_store_n(&t->mark_id, (uint64_t)0, __ATOMIC_RELEASE);
+    size_t done = __atomic_exchange_n(&t->done, (size_t)0, __ATOMIC_ACQ_REL);
+    bool rec_done = gone ? (__atomic_exchange_n(&t->rec_done, 0u, __ATOMIC_ACQ_REL) != 0) : false;
+    if (!gone && done && psa && psa->pvData == pv && tt_mem_writable(pv, done * sizeof(IUnknown *)))
+        memset(pv, 0, done * sizeof(IUnknown *));
+    /* Notify m only if it is not below our own frame on this stack and both m->t and its unique 64-bit token still match. */
+    const uintptr_t sp = (uintptr_t)frame;
+    const uintptr_t hi = TEB_FIELD(uintptr_t, TEB_StackBase);
+    const uintptr_t lo = TEB_FIELD(uintptr_t, TEB_StackLimit);
+    const bool below_us = (uintptr_t)m >= lo && (uintptr_t)m <= sp && sp < hi;
+    void *mt = nullptr;
+    uint64_t cur = 0;
+    if (!below_us && id >= 4 &&
+        tt_peek_ptr((const void *const *)&m->t, &mt) && mt == t &&
+        tt_peek_copy(&cur, &m->state, sizeof(cur)) && cur == id &&
+        tt_mem_writable(&m->state, sizeof(cur))) {
+        uint64_t next = gone ? SA_MARK_TAKEN_GONE : SA_MARK_TAKEN_ALIVE;
+        __atomic_compare_exchange_n(&m->state, &id, next, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
+    return rec_done;
 }
 } // namespace
 static bool sa_probe_desc(SAFEARRAY *psa, bool writable, USHORT *dims_out)
@@ -1332,7 +1402,10 @@ static SAFEARRAY *sa_alloc_desc_raw(UINT dims, bool tail)
     if (!p) return nullptr;
     SAFEARRAY *sa = (SAFEARRAY *)(p + 16);
     sa->cDims = (USHORT)dims;
-    if (SaTail *t = tail ? (SaTail *)(sa->rgsabound + dims) : nullptr) t->key = sa_key(t);
+    if (SaTail *t = tail ? (SaTail *)(sa->rgsabound + dims) : nullptr) {
+        t->key = sa_key(t);
+        t->gen = g_sa_desc_gen.fetch_add(1, std::memory_order_relaxed);
+    }
     return sa;
 }
 static HRESULT sa_alloc_descriptor(UINT dims, SAFEARRAY **out, bool tail = true)
@@ -1376,20 +1449,21 @@ static HRESULT sa_alloc_data(SAFEARRAY *psa)
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayAllocData(SAFEARRAY *psa) { return sa_alloc_data(psa); }
-static void sa_free_record_info(SAFEARRAY *psa)
+static bool sa_free_record_info(SAFEARRAY *psa)
 {
-    SaMark m(psa, nullptr);
+    SaMark m(psa, nullptr, __builtin_frame_address(0));
     if (IRecordInfo *ri = sa_rec(psa)) { tt_poke((IRecordInfo **)psa - 1, (IRecordInfo *)nullptr); variant_unk_release_ms(ri); }
-    m.end();
+    return m.end();
 }
 /* nobody else keeps the descriptor */
 static void sa_free_descriptor(SAFEARRAY *psa)
 {
-    if (SaTail *t = psa->fFeatures & FADF_CALLS_ ? sa_tail(psa) : nullptr) {
-        if (sa_live(t, __builtin_frame_address(0))) { t->gone = true; return; }
-        if (psa->fFeatures & FADF_RECORD) sa_free_record_info(psa);
-        t->key = 0;
-    } else if (psa->fFeatures & FADF_RECORD) sa_free_record_info(psa);
+    SaTail *t = psa->fFeatures & FADF_CALLS_ ? sa_tail(psa) : nullptr;
+    bool skip_ri = t ? (sa_take(psa, t, true, __builtin_frame_address(0)) | (__atomic_exchange_n(&t->rec_done, 0u, __ATOMIC_ACQ_REL) != 0)) : false;
+    if ((psa->fFeatures & FADF_RECORD) && !skip_ri) {
+        if (sa_free_record_info(psa)) return;
+    }
+    if (t) { t->gen = 0; t->key = 0; }
     tt_heap_free((uint8_t *)psa - 16);
 }
 static HRESULT sa_destroy_descriptor(SAFEARRAY *psa, bool probed = false)
@@ -1446,7 +1520,7 @@ static void sa_clear_cells(const SaCells &c, const SaMark *m = nullptr, bool emp
         for (ULONG64 i = 0; i < c.n; i++) {
             IUnknown *u = ((IUnknown **)c.pv)[i];
             if (!u) continue;
-            if (m && m->t) m->t->done = i + 1;   /* first: Release may not come back */
+            if (m && m->t) tt_poke<true>(&m->t->done, (size_t)(i + 1));   /* first: Release may not come back */
             if (empty || (m && !m->t)) ((IUnknown **)c.pv)[i] = nullptr;   /* (the program's own descriptor: nobody counts for it) */
             variant_unk_release_ms(u);
             if (m && !m->own()) return;
@@ -1484,14 +1558,14 @@ static HRESULT sa_drop_data(SAFEARRAY *psa, bool *gone)
     if (!(c.feat & FADF_CALLS_)) {
         if (c.feat & FADF_BSTR) sa_clear_cells(c);
         if (!keep) { psa->pvData = NULL; sa_free_data(c.pv); }
-    } else if (SaMark m(psa, c.pv); m.inner) {
-        const bool held = m.t->pv == c.pv;   /* the outer call releases and frees these */
-        if (keep && held) return S_OK;
-        if (!keep) psa->pvData = NULL;
-        if (!held) { sa_clear_cells(c); if (!keep) sa_free_data(c.pv); }
     } else {
+        SaMark m(psa, c.pv, __builtin_frame_address(0));
         sa_clear_cells(c, &m);
         const bool own = m.own();
+        if (!own && m.desc_gone()) {
+            *gone = m.end();
+            return S_OK;
+        }
         USHORT now_dims = 0;
         const bool desc_ok = sa_probe_desc(psa, true, &now_dims);
         void *t_mark = nullptr;
@@ -1505,8 +1579,8 @@ static HRESULT sa_drop_data(SAFEARRAY *psa, bool *gone)
             if (own) sa_free_data(c.pv);
         }
         *gone = m.end();
-        if (keep && !own) return S_OK;
-        if (keep) { if (size_t bytes = 0; c.pv && c.bytes(&bytes)) memset(c.pv, 0, bytes); }
+        if (*gone || (keep && !own)) return S_OK;
+        if (keep) { if (size_t bytes = 0; c.pv && c.bytes(&bytes)) tt_poke_zero(c.pv, bytes); }
         else {
             USHORT f = 0;
             if (tt_peek_copy(&f, &psa->fFeatures, sizeof(f))) {
@@ -1530,9 +1604,7 @@ static HRESULT sa_destroy_data(SAFEARRAY *psa)
 {
     if (!psa) return S_OK;
     bool gone = false;
-    const HRESULT hr = sa_drop_data(psa, &gone);
-    if (gone) sa_free_descriptor(psa);
-    return hr;
+    return sa_drop_data(psa, &gone);
 }
 static WINAPI HRESULT tt_SafeArrayDestroyData(SAFEARRAY *psa) { return sa_destroy_data(psa); }
 static WINAPI HRESULT tt_SafeArrayAddRef(SAFEARRAY *psa, void **ppDataToRelease)
@@ -1620,8 +1692,7 @@ static HRESULT sa_destroy(SAFEARRAY *psa)
     if (!psa) return S_OK;
     bool gone = false;
     if (const HRESULT hr = sa_drop_data(psa, &gone); hr < 0) return hr;
-    if (!gone) return sa_destroy_descriptor(psa, true);
-    sa_free_descriptor(psa);
+    if (!gone) return sa_destroy_descriptor(psa, false);
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayDestroy(SAFEARRAY *psa) { return sa_destroy(psa); }
@@ -2054,13 +2125,14 @@ static HRESULT sa_copy_cells(const SaCells &src, const SaCells &dst, bool fresh)
         for (ULONG64 i = 0; i < n; i++) {
             BSTR s = ((BSTR *)src.pv)[i];
             BSTR *d = (BSTR *)dst.pv + i;
-            if (swap) tt_SysFreeString(*d);
-            *d = s ? tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s)) : NULL;
-            if (s && !*d) {   /* free our partial copy even when dst is not FADF_BSTR (sa_clear_cells skips it) */
+            BSTR copy = s ? tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s)) : NULL;
+            if (s && !copy) {   /* free our partial copy even when dst is not FADF_BSTR (sa_clear_cells skips it) */
                 if (swap) sa_clear_cells(dst);
                 else while (i) { d = (BSTR *)dst.pv + --i; tt_SysFreeString(*d); *d = NULL; }
                 return E_OUTOFMEMORY;
             }
+            if (swap) tt_SysFreeString(*d);
+            *d = copy;
         }
     } else if (src.feat & (FADF_UNKNOWN | FADF_DISPATCH)) {
         for (ULONG64 i = 0; i < n; i++) {
@@ -2179,16 +2251,13 @@ static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
     SaCells gone = c;   /* the others */
     gone.pv = (uint8_t *)c.pv + keep * c.cb;
     gone.n = (c.feat & (FADF_CALLS_ | FADF_BSTR)) && keep < c.n ? c.n - keep : 0;
-    bool fresh = false, held = false;
+    bool fresh = false;
     if (c.feat & FADF_CALLS_) {
-        if (SaTail *t = sa_tail(psa); t && t->mark) {
-            if (!sa_live(t, __builtin_frame_address(0))) sa_left(psa, t);
-            else held = t->pv == c.pv;   /* the outer call releases every cell of it, the array gets empty ones */
-        }
-        if (held || (gone.n && !sa_cells_ok(gone))) gone.n = 0;
-        if (held) old_bytes = 0;
+        if (SaTail *t = sa_tail(psa); t && __atomic_load_n(&t->mark, __ATOMIC_ACQUIRE))
+            sa_take(psa, t, false, __builtin_frame_address(0));
+        if (gone.n && !sa_cells_ok(gone)) gone.n = 0;
         if ((c.feat & FADF_VARIANT) && c.cb >= sizeof(VARIANT)) while (gone.n && ((VARIANT *)gone.pv)[gone.n - 1].vt < VT_BSTR) gone.n--;   /* numbers just go */
-        fresh = held || gone.n;
+        fresh = gone.n != 0;
     } else if (gone.n) {
         /* FADF_BSTR shrink: keep old BSTRs intact until allocation succeeds, then free them */
         fresh = true;
@@ -2207,7 +2276,7 @@ static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
     psa->pvData = d;
     psa->rgsabound[0] = b;
     if (gone.n) sa_clear_cells(gone, nullptr, false, true);
-    if (fresh && !held) sa_free_data(c.pv);
+    if (fresh) sa_free_data(c.pv);
     tt_set_last_error(0);
     return S_OK;
 }
@@ -2218,15 +2287,28 @@ static WINAPI HRESULT tt_SafeArraySetRecordInfo(SAFEARRAY *psa, IUnknown *ri)
     if (ri && !tt_probe_com_iface(ri, 3, true)) return E_INVALIDARG;
     /* Win11 26100: no lock, any lock count, the old one's Release before the new one's AddRef */
     HRESULT hr = S_OK;
-    SaMark m(psa, nullptr);
-    if (IUnknown *old = *slot) variant_unk_release_ms(old);
+    SaMark m(psa, nullptr, __builtin_frame_address(0));
+    if (IUnknown *old = *slot) {
+        if (m.t) tt_poke<true>(&m.t->rec_done, 1u);
+        variant_unk_release_ms(old);
+        if (m.desc_gone()) { m.end(); return S_OK; }
+    } else if (m.t) {
+        tt_poke<true>(&m.t->rec_done, 0u);
+    }
     if (ri) hr = variant_unk_addref_ms(ri);
+    if (m.desc_gone()) {
+        if (hr >= 0 && ri) variant_unk_release_ms(ri);
+        m.end();
+        return hr;
+    }
     IUnknown *next = hr >= 0 ? ri : NULL;
     if (!tt_poke(slot, next)) {
         if (next) variant_unk_release_ms(next);
         hr = E_INVALIDARG;
+    } else if (m.t) {
+        tt_poke<true>(&m.t->rec_done, 0u);
     }
-    if (m.end()) sa_free_descriptor(psa);
+    m.end();
     return hr;
 }
 static WINAPI HRESULT tt_SafeArrayGetRecordInfo(SAFEARRAY *psa, IUnknown **ri)

@@ -890,8 +890,10 @@ static WINAPI CUresult tt_cuModuleLoad(CUmodule *module, const char *fname)
     cu_ensure_host();
     if (!host_cuModuleLoad) return cu_no_host_err();
 
-    char *unix_path = tt_win_to_unix(win_path.c_str());
-    const char *path = unix_path ? unix_path : win_path.c_str();
+    tt::AU utf8_path(win_path.c_str(), tt_file_cp());
+    if (!utf8_path.c_str()) return CUDA_ERROR_OUT_OF_MEMORY;
+    char *unix_path = tt_win_to_unix(utf8_path.c_str());
+    const char *path = unix_path ? unix_path : utf8_path.c_str();
     CUmodule mod = nullptr;
     CUresult r = host_cuModuleLoad(&mod, path);
     free(unix_path);

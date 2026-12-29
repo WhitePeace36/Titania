@@ -22576,3 +22576,11 @@ src/crypto_ssl.inc                    ^test_h38_p1_cry_ssl_asym_1440\b
 src/crypt_cert.cpp                    ^test_h38_p1_cry_ssl_asym_1440\b
 src/crypt_keys.cpp                    ^test_h38_p1_cry_ssl_asym_1440\b
 tests/test_h38_p1_cry_ssl_asym_1440.c ^test_h38_p1_cry_ssl_asym_1440\b
+
+# test_p3_ole_str_lz_cuda_1440: P3 RTA-4..7, CRTN-2, ANSI1-4, ANSI1-5, W17-4
+src/oleaut32.cpp                      ^test_p3_ole_str_lz_cuda_1440\b
+src/nvcuda.cpp                        ^test_p3_ole_str_lz_cuda_1440\b
+src/lzexpand.cpp                      ^test_p3_ole_str_lz_cuda_1440\b
+src/dssenh.cpp                        ^test_p3_ole_str_lz_cuda_1440\b
+src/msvcrt_str.cpp                    ^test_p3_ole_str_lz_cuda_1440\b
+tests/test_p3_ole_str_lz_cuda_1440.c  ^test_p3_ole_str_lz_cuda_1440\b
