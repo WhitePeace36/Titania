@@ -6202,10 +6202,13 @@ bool tt_file_url_to_win_path(const std::u16string &url, std::u16string *decoded_
             body = r.substr(n);
             if (fu_drive_at(body, 0)) fix_pipe = true;
             else prefix = u"\\";
-        } else {
+        } else if (n == 4) {
             body = r.substr(n);
             if (fu_drive_at(body, 0)) fix_pipe = true;
             else prefix = u"\\\\";
+        } else {
+            body = r.substr(n);
+            prefix = u"\\\\";
         }
         if (fix_pipe && body.size() >= 2 && body[1] == u'|') body[1] = u':';
         raw = prefix + body;

@@ -21237,3 +21237,7 @@ tests/test_p0_sync_sigfence_1440.c    ^test_p0_sync_sigfence_1440\b
 src/loader.cpp                        ^test_p0_loader_eac_cod_1440\b
 src/builtin_programs.cpp              ^test_p0_loader_eac_cod_1440\b
 tests/test_p0_loader_eac_cod_1440.c   ^test_p0_loader_eac_cod_1440\b
+# test_p1_baseline_2fix_1440: Push 297 baseline 2-fix (DWrite AnalyzeBidi pure-LTR S_FALSE->S_OK + file_url 5+ slash parity)
+src/dwrite_text.cpp                   ^test_p1_baseline_2fix_1440\b
+src/p2_web_ifaces.cpp                 ^(test_p1_baseline_2fix_1440|wave_1387_conf_msi_shell)\b
+tests/test_p1_baseline_2fix_1440.c    ^test_p1_baseline_2fix_1440\b

@@ -925,7 +925,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
             { tt::CallOut app; para = src->GetParagraphReadingDirection() & 1; }
             if (para == 0 && is_pure_ltr_u16(sbuf, n)) {
                 { tt::CallOut app; hr = sink->SetBidiLevel(pos, n, 0, 0); }
-                return hr;
+                return FAILED(hr) ? hr : S_OK;
             }
             UINT8 expl[kBidiSbo], res[kBidiSbo];
             hr = run_bidi_compute(sbuf, n, para, expl, res);
@@ -955,7 +955,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
             tb_undo.end();
             delete tb;
             { tt::CallOut app; hr = sink->SetBidiLevel(pos, n, 0, 0); }
-            return hr;
+            return FAILED(hr) ? hr : S_OK;
         }
         size_t lv_bytes = 0;
         if (!tt::checked_mul((size_t)n, 2u, &lv_bytes)) {
