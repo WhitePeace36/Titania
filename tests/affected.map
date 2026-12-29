@@ -21422,3 +21422,9 @@ src/kernel32_p3_ext.cpp               ^test_h37_p1_k32p3_ldapi_1440\b
 src/loader_api.cpp                    ^test_h37_p1_k32p3_ldapi_1440\b
 src/ndr_call.cpp                      ^test_h37_p1_k32p3_ldapi_1440\b
 tests/test_h37_p1_k32p3_ldapi_1440.c  ^test_h37_p1_k32p3_ldapi_1440\b
+
+# test_h40_p0_dxva_dcomp_1440: Bug Hunt 40 P0+P1 (H40-GPU-02 dxva2, H40-WSI-04 dcomp, H40-GPU-05 gdiplus_region)
+src/dxva2.cpp                         ^test_h40_p0_dxva_dcomp_1440\b
+src/dcomp.cpp                         ^test_h40_p0_dxva_dcomp_1440\b
+src/gdiplus_region.cpp                ^test_h40_p0_dxva_dcomp_1440\b
+tests/test_h40_p0_dxva_dcomp_1440.c   ^test_h40_p0_dxva_dcomp_1440\b

@@ -370,7 +370,13 @@ RTree transform_leaf(const RTree &t, const GpMatrix &m)
     }
     case RN_PATH: {
         RNode n;
-        n.kind = RN_PATH; n.path = t->path;
+        n.kind = RN_PATH;
+        n.path.fill = t->path.fill;
+        n.path.newfig = t->path.newfig;
+        if (!tt::try_vec_grow(n.path.pts, t->path.pts.size()) || !tt::try_vec_grow(n.path.types, t->path.types.size()))
+            return {};
+        n.path.pts.assign(t->path.pts.begin(), t->path.pts.end());
+        n.path.types.assign(t->path.types.begin(), t->path.types.end());
         for (GpPointF &q : n.path.pts) q = xf(m, q.X, q.Y);
         return mk(std::move(n));
     }
@@ -388,6 +394,7 @@ RTree gp::rn_transform(const RTree &t, const GpMatrix &m)
     const RTree *cur = &t;
     for (;;) {
         while ((*cur)->kind == RN_COMBINE) {
+            if (!tt::try_vec_grow(st, st.size() + 1)) return {};
             st.push_back({ cur->get(), nullptr, false });
             cur = &(*cur)->a;
         }
@@ -621,39 +628,48 @@ const Bands *gp::clip_bands(GpGraphics *g, const INT r[4])
 /* ================================================================== regions */
 static GpStatus reg_region(GpRegion *r, GpRegion **out)
 {
-    if (!r || !r->t) { delete r; *out = nullptr; return OutOfMemory; }
+    if (!out || !tt_mem_writable(out, sizeof(*out))) { delete r; return InvalidParameter; }
+    if (!r || !r->t) { delete r; (void)tt_poke(out, (GpRegion *)nullptr); return OutOfMemory; }
     gp_obj_reg(r, GP_KIND_REGION);
-    *out = r;
+    if (!tt_poke(out, r)) {
+        gp_obj_unreg(r, GP_KIND_REGION);
+        delete r;
+        return InvalidParameter;
+    }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipCreateRegion(GpRegion **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     return reg_region(new (std::nothrow) GpRegion{ rn_infinite() }, out);
 }
 static WINAPI GpStatus tt_GdipCreateRegionRect(const GpRectF *r, GpRegion **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!r || !out) return InvalidParameter;
-    return reg_region(new (std::nothrow) GpRegion{ rn_rect(r->X, r->Y, r->Width, r->Height) }, out);
+    if (!r || !out || !tt_mem_readable(r, sizeof(*r)) || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    GpRectF rc{};
+    if (!tt_peek_copy(&rc, r, sizeof(rc))) return InvalidParameter;
+    return reg_region(new (std::nothrow) GpRegion{ rn_rect(rc.X, rc.Y, rc.Width, rc.Height) }, out);
 }
 static WINAPI GpStatus tt_GdipCreateRegionRectI(const GpRect *r, GpRegion **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!r || !out) return InvalidParameter;
-    return reg_region(new (std::nothrow) GpRegion{ rn_rect((REAL)r->X, (REAL)r->Y, (REAL)r->Width, (REAL)r->Height) }, out);
+    if (!r || !out || !tt_mem_readable(r, sizeof(*r)) || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    GpRect rc{};
+    if (!tt_peek_copy(&rc, r, sizeof(rc))) return InvalidParameter;
+    return reg_region(new (std::nothrow) GpRegion{ rn_rect((REAL)rc.X, (REAL)rc.Y, (REAL)rc.Width, (REAL)rc.Height) }, out);
 }
 static WINAPI GpStatus tt_GdipCreateRegionPath(GpPath *p, GpRegion **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!gp_obj_valid(p, GP_KIND_PATH) || !out) return InvalidParameter;
+    if (!gp_obj_valid(p, GP_KIND_PATH) || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     return reg_region(new (std::nothrow) GpRegion{ rn_path(*p) }, out);
 }
 static WINAPI GpStatus tt_GdipCreateRegionHrgn(HANDLE h, GpRegion **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!h || !out) return InvalidParameter;
+    if (!h || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     GpStatus st;
     RTree t = from_hrgn(h, &st);
     if (st != Ok) return st;
@@ -662,12 +678,12 @@ static WINAPI GpStatus tt_GdipCreateRegionHrgn(HANDLE h, GpRegion **out)
 static WINAPI GpStatus tt_GdipCloneRegion(GpRegion *r, GpRegion **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!gp_obj_valid(r, GP_KIND_REGION) || !out) return InvalidParameter;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     return reg_region(new (std::nothrow) GpRegion{ r->t }, out);
 }
 static WINAPI GpStatus tt_GdipDeleteRegion(GpRegion *r) { if (!gp_obj_unreg(r, GP_KIND_REGION)) return InvalidParameter; delete r; return Ok; }
-static WINAPI GpStatus tt_GdipSetInfinite(GpRegion *r) { if (!r) return InvalidParameter; RTree t = rn_infinite(); if (!t) return OutOfMemory; r->t = std::move(t); return Ok; }
-static WINAPI GpStatus tt_GdipSetEmpty(GpRegion *r) { if (!r) return InvalidParameter; RTree t = rn_empty(); if (!t) return OutOfMemory; r->t = std::move(t); return Ok; }
+static WINAPI GpStatus tt_GdipSetInfinite(GpRegion *r) { if (!gp_obj_valid(r, GP_KIND_REGION)) return InvalidParameter; RTree t = rn_infinite(); if (!t) return OutOfMemory; r->t = std::move(t); return Ok; }
+static WINAPI GpStatus tt_GdipSetEmpty(GpRegion *r) { if (!gp_obj_valid(r, GP_KIND_REGION)) return InvalidParameter; RTree t = rn_empty(); if (!t) return OutOfMemory; r->t = std::move(t); return Ok; }
 /* Win11 normalises a negative rectangle combined into a region (unlike a clip rectangle, which then clips everything) */
 static RTree rect_leaf(REAL x, REAL y, REAL w, REAL h)
 {
@@ -677,23 +693,27 @@ static RTree rect_leaf(REAL x, REAL y, REAL w, REAL h)
 }
 static WINAPI GpStatus tt_GdipCombineRegionRect(GpRegion *r, const GpRectF *rc, INT mode)
 {
-    if (!r || !rc || !mode_ok(mode)) return InvalidParameter;
-    RTree t = rn_combine(r->t, rect_leaf(rc->X, rc->Y, rc->Width, rc->Height), mode, true);
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !rc || !mode_ok(mode)) return InvalidParameter;
+    GpRectF rect{};
+    if (!tt_mem_readable(rc, sizeof(*rc)) || !tt_peek_copy(&rect, rc, sizeof(rect))) return InvalidParameter;
+    RTree t = rn_combine(r->t, rect_leaf(rect.X, rect.Y, rect.Width, rect.Height), mode, true);
     if (!t) return OutOfMemory;
     r->t = std::move(t);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipCombineRegionRectI(GpRegion *r, const GpRect *rc, INT mode)
 {
-    if (!r || !rc || !mode_ok(mode)) return InvalidParameter;
-    RTree t = rn_combine(r->t, rect_leaf((REAL)rc->X, (REAL)rc->Y, (REAL)rc->Width, (REAL)rc->Height), mode, true);
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !rc || !mode_ok(mode)) return InvalidParameter;
+    GpRect rect{};
+    if (!tt_mem_readable(rc, sizeof(*rc)) || !tt_peek_copy(&rect, rc, sizeof(rect))) return InvalidParameter;
+    RTree t = rn_combine(r->t, rect_leaf((REAL)rect.X, (REAL)rect.Y, (REAL)rect.Width, (REAL)rect.Height), mode, true);
     if (!t) return OutOfMemory;
     r->t = std::move(t);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipCombineRegionPath(GpRegion *r, GpPath *p, INT mode)
 {
-    if (!r || !gp_obj_valid(p, GP_KIND_PATH) || !mode_ok(mode)) return InvalidParameter;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !gp_obj_valid(p, GP_KIND_PATH) || !mode_ok(mode)) return InvalidParameter;
     RTree t = rn_combine(r->t, rn_path(*p), mode, true);
     if (!t) return OutOfMemory;
     r->t = std::move(t);
@@ -701,7 +721,7 @@ static WINAPI GpStatus tt_GdipCombineRegionPath(GpRegion *r, GpPath *p, INT mode
 }
 static WINAPI GpStatus tt_GdipCombineRegionRegion(GpRegion *r, GpRegion *r2, INT mode)
 {
-    if (!r || !r2 || !mode_ok(mode)) return InvalidParameter;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !gp_obj_valid(r2, GP_KIND_REGION) || !mode_ok(mode)) return InvalidParameter;
     RTree t = rn_combine(r->t, r2->t, mode, true);
     if (!t) return OutOfMemory;
     r->t = std::move(t);
@@ -727,7 +747,7 @@ static bool region_bounds(const RTree &t, GpRectF *r)
 /* Windows ignores the Graphics' transforms for the bounds */
 static WINAPI GpStatus tt_GdipGetRegionBounds(GpRegion *r, GpGraphics *g, GpRectF *out)
 {
-    if (!r || !g || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !g || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     GpRectF rc{};
     {
         GP_LOCK(g);
@@ -738,7 +758,7 @@ static WINAPI GpStatus tt_GdipGetRegionBounds(GpRegion *r, GpGraphics *g, GpRect
 }
 static WINAPI GpStatus tt_GdipGetRegionBoundsI(GpRegion *r, GpGraphics *g, GpRect *out)
 {
-    if (!r || !g || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !g || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     GpRect rc{};
     {
         GP_LOCK(g);
@@ -751,51 +771,74 @@ static WINAPI GpStatus tt_GdipGetRegionBoundsI(GpRegion *r, GpGraphics *g, GpRec
 }
 static WINAPI GpStatus tt_GdipIsEmptyRegion(GpRegion *r, GpGraphics *g, BOOL *res)
 {
-    if (!r || !g || !res) return InvalidParameter; GP_LOCK(g);
-    *res = rn_is_empty(r->t, device_matrix(g), inf_win);
-    return Ok;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !g || !res || !tt_mem_writable(res, sizeof(*res))) return InvalidParameter;
+    BOOL ans = FALSE;
+    {
+        GP_LOCK(g);
+        ans = rn_is_empty(r->t, device_matrix(g), inf_win);
+    }
+    return tt_poke(res, ans) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipIsInfiniteRegion(GpRegion *r, GpGraphics *g, BOOL *res)
 {
-    if (!r || !g || !res) return InvalidParameter; GP_LOCK(g);
-    *res = r->t && r->t->kind == RN_INFINITE;
-    return Ok;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !g || !res || !tt_mem_writable(res, sizeof(*res))) return InvalidParameter;
+    BOOL ans = FALSE;
+    {
+        GP_LOCK(g);
+        ans = r->t && r->t->kind == RN_INFINITE;
+    }
+    return tt_poke(res, ans) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipIsEqualRegion(GpRegion *r, GpRegion *r2, GpGraphics *g, BOOL *res)
 {
-    if (!r || !r2 || !g || !res) return InvalidParameter; GP_LOCK(g);
-    /* equal pixel sets: the xor covers nothing (stops at the first differing row) */
-    if (r->t == r2->t) { *res = TRUE; return Ok; }
-    RTree xr = rn_combine(r->t, r2->t, CombineModeXor);
-    if (!xr) return OutOfMemory;
-    *res = rn_is_empty(xr, device_matrix(g), inf_win);
-    return Ok;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !gp_obj_valid(r2, GP_KIND_REGION) || !g || !res || !tt_mem_writable(res, sizeof(*res))) return InvalidParameter;
+    BOOL ans = FALSE;
+    {
+        GP_LOCK(g);
+        /* equal pixel sets: the xor covers nothing (stops at the first differing row) */
+        if (r->t == r2->t) {
+            ans = TRUE;
+        } else {
+            RTree xr = rn_combine(r->t, r2->t, CombineModeXor);
+            if (!xr) return OutOfMemory;
+            ans = rn_is_empty(xr, device_matrix(g), inf_win);
+        }
+    }
+    return tt_poke(res, ans) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipIsVisibleRegionPoint(GpRegion *r, REAL x, REAL y, GpGraphics *g, BOOL *res)
 {
-    if (!r || !res) return InvalidParameter; GP_LOCK(g);
-    GpMatrix m = graphics_matrix(g);
-    GpPointF p = xf(m, x, y);
-    INT win[4];
-    *res = FALSE;
-    if (!round_pt(p.X, p.Y, win)) return Ok;
-    Bands b;
-    rasterise(r->t, m, win, b);
-    *res = !b.empty();
-    return Ok;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !res || !tt_mem_writable(res, sizeof(*res))) return InvalidParameter;
+    BOOL ans = FALSE;
+    {
+        GP_LOCK(g);
+        GpMatrix m = graphics_matrix(g);
+        GpPointF p = xf(m, x, y);
+        INT win[4];
+        if (round_pt(p.X, p.Y, win)) {
+            Bands b;
+            rasterise(r->t, m, win, b);
+            ans = !b.empty();
+        }
+    }
+    return tt_poke(res, ans) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipIsVisibleRegionPointI(GpRegion *r, INT x, INT y, GpGraphics *g, BOOL *res) { return tt_GdipIsVisibleRegionPoint(r, (REAL)x, (REAL)y, g, res); }
 static WINAPI GpStatus tt_GdipIsVisibleRegionRect(GpRegion *r, REAL x, REAL y, REAL w, REAL h, GpGraphics *g, BOOL *res)
 {
-    if (!r || !res) return InvalidParameter; GP_LOCK(g);
-    *res = FALSE;
-    GpMatrix m = graphics_matrix(g);
-    INT win[4];
-    if (!rect_win(xf(m, x, y), xf(m, x + w, y + h), win)) return Ok;
-    Bands b;
-    rasterise(r->t, m, win, b);
-    *res = !b.empty();
-    return Ok;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !res || !tt_mem_writable(res, sizeof(*res))) return InvalidParameter;
+    BOOL ans = FALSE;
+    {
+        GP_LOCK(g);
+        GpMatrix m = graphics_matrix(g);
+        INT win[4];
+        if (rect_win(xf(m, x, y), xf(m, x + w, y + h), win)) {
+            Bands b;
+            rasterise(r->t, m, win, b);
+            ans = !b.empty();
+        }
+    }
+    return tt_poke(res, ans) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipIsVisibleRegionRectI(GpRegion *r, INT x, INT y, INT w, INT h, GpGraphics *g, BOOL *res)
 {
@@ -803,17 +846,19 @@ static WINAPI GpStatus tt_GdipIsVisibleRegionRectI(GpRegion *r, INT x, INT y, IN
 }
 static WINAPI GpStatus tt_GdipGetRegionScansCount(GpRegion *r, UINT *n, GpMatrix *m)
 {
-    if (!r || !n || !m) return InvalidParameter;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !n || !gp_obj_valid(m, GP_KIND_MATRIX) || !tt_mem_writable(n, sizeof(*n))) return InvalidParameter;
     Bands b;
     rasterise(r->t, *m, inf_win, b);
-    UINT c = 0;
-    for (const Bands::Band &bd : b.b) c += bd.n;
-    *n = c;
-    return Ok;
+    size_t c = 0;
+    for (const Bands::Band &bd : b.b) {
+        if (!tt::checked_add(c, (size_t)bd.n, &c)) return OutOfMemory;
+    }
+    if (c > UINT_MAX) return OutOfMemory;
+    return tt_poke(n, (UINT)c) ? Ok : InvalidParameter;
 }
 template<class R> static GpStatus scans(GpRegion *r, R *out, INT *n, GpMatrix *m)
 {
-    if (!r || !n || !m || !tt_mem_writable(n, sizeof(*n))) return InvalidParameter;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !n || !gp_obj_valid(m, GP_KIND_MATRIX) || !tt_mem_writable(n, sizeof(*n))) return InvalidParameter;
     Bands b;
     rasterise(r->t, *m, inf_win, b);
     size_t total = 0;
@@ -877,6 +922,7 @@ template<class F> bool prefix_walk(const RTree &t, F f)
         f(n);
         if (n->kind == RN_COMBINE) {   /* the operands in the order of the call that combined them */
             const RNode *first = n->swapped ? n->b.get() : n->a.get(), *second = n->swapped ? n->a.get() : n->b.get();
+            if (!tt::try_vec_grow(st, st.size() + 2)) return false;
             st.push_back(second); st.push_back(first);
         }
     }
@@ -936,15 +982,14 @@ struct RgnWriter {
 }
 static WINAPI GpStatus tt_GdipGetRegionDataSize(GpRegion *r, UINT *size)
 {
-    if (!r || !size) return InvalidParameter;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !size || !tt_mem_writable(size, sizeof(*size))) return InvalidParameter;
     uint64_t sz = region_data_size(r->t, nullptr);
     if (!sz) return OutOfMemory;
-    *size = (UINT)sz;
-    return Ok;
+    return tt_poke(size, (UINT)sz) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipGetRegionData(GpRegion *r, BYTE *buf, UINT size, UINT *needed)
 {
-    if (!r || !buf || !size) return InvalidParameter;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !buf || !size) return InvalidParameter;
     if (needed && !tt_mem_writable(needed, sizeof(*needed))) return InvalidParameter;
     DWORD children = 0;
     uint64_t sz = region_data_size(r->t, &children);
@@ -1028,6 +1073,7 @@ static GpStatus parse_region_data(const BYTE *d, size_t n, RTree &out)
         RTree leaf;
         if (type >= CombineModeIntersect && type <= CombineModeComplement) {
             if (st.size() >= RGNDATA_NODES) return InvalidParameter;
+            if (!tt::try_vec_grow(st, st.size() + 1)) return OutOfMemory;
             st.push_back({ (int)type, nullptr, false });
             continue;
         }
@@ -1089,15 +1135,24 @@ static GpStatus parse_region_data(const BYTE *d, size_t n, RTree &out)
 static WINAPI GpStatus tt_GdipCreateRegionRgnData(const BYTE *d, INT size, GpRegion **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!d || !out || size <= 0) return InvalidParameter;
+    if (!d || !out || size <= 0 || !tt_mem_readable(d, (size_t)size) || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    BYTE sbo[4096];
+    std::vector<BYTE> heap;
+    BYTE *copy = sbo;
+    if ((size_t)size > sizeof(sbo)) {
+        if (!tt::try_vec_grow(heap, (size_t)size)) return OutOfMemory;
+        heap.resize((size_t)size);
+        copy = heap.data();
+    }
+    if (!tt_peek_copy(copy, d, (size_t)size)) return InvalidParameter;
     RTree t;
-    GpStatus st = parse_region_data(d, (size_t)size, t);
+    GpStatus st = parse_region_data(copy, (size_t)size, t);
     if (st != Ok) return st;
     return reg_region(new (std::nothrow) GpRegion{ t }, out);
 }
 static WINAPI GpStatus tt_GdipGetRegionHRgn(GpRegion *r, GpGraphics *g, HANDLE *out)
 {
-    if (!r || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     HANDLE h = nullptr;
     {
         GP_LOCK(g);
@@ -1105,21 +1160,34 @@ static WINAPI GpStatus tt_GdipGetRegionHRgn(GpRegion *r, GpGraphics *g, HANDLE *
         if (r->t->kind != RN_INFINITE) {   /* Windows: an infinite region has no HRGN */
             Bands b;
             rasterise(r->t, graphics_matrix(g), inf_win, b);
-            std::vector<RECT_> rects;
+            size_t nrects = 0;
+            for (const Bands::Band &bd : b.b) {
+                if (!tt::checked_add(nrects, (size_t)bd.n, &nrects)) return OutOfMemory;
+            }
+            size_t rbytes = 0, total_bytes = 0;
+            if (nrects > UINT32_MAX ||
+                !tt::checked_mul(nrects, sizeof(RECT_), &rbytes) ||
+                !tt::checked_add(sizeof(RgnHdr), rbytes, &total_bytes) ||
+                total_bytes > UINT32_MAX)
+                return OutOfMemory;
+            std::vector<BYTE> buf;
+            if (!tt::try_vec_grow(buf, total_bytes)) return OutOfMemory;
+            buf.resize(total_bytes);
             RECT_ bound = { 0, 0, 0, 0 };
+            BYTE *dst = buf.data() + sizeof(RgnHdr);
+            bool first = true;
             for (const Bands::Band &bd : b.b)
                 for (UINT i = 0; i < bd.n; i++) {
                     RECT_ rc = { b.xs[bd.first + 2 * i], bd.y0, b.xs[bd.first + 2 * i + 1], bd.y1 };
-                    if (rects.empty()) bound = rc;
+                    if (first) { bound = rc; first = false; }
                     else { bound.left = std::min(bound.left, rc.left); bound.top = std::min(bound.top, rc.top); bound.right = std::max(bound.right, rc.right); bound.bottom = std::max(bound.bottom, rc.bottom); }
-                    rects.push_back(rc);
+                    memcpy(dst, &rc, sizeof(rc));
+                    dst += sizeof(rc);
                 }
-            std::vector<BYTE> buf(sizeof(RgnHdr) + rects.size() * sizeof(RECT_));
-            RgnHdr hdr = { sizeof(RgnHdr), 1 /* RDH_RECTANGLES */, (DWORD)rects.size(), (DWORD)(rects.size() * sizeof(RECT_)), bound };
+            RgnHdr hdr = { sizeof(RgnHdr), 1 /* RDH_RECTANGLES */, (DWORD)nrects, (DWORD)rbytes, bound };
             memcpy(buf.data(), &hdr, sizeof hdr);
-            if (!rects.empty()) memcpy(buf.data() + sizeof hdr, rects.data(), rects.size() * sizeof(RECT_));
             const RgnApi &f = rgn_api();
-            h = f.ExtCreateRegion ? f.ExtCreateRegion(nullptr, (DWORD)buf.size(), buf.data()) : nullptr;
+            h = f.ExtCreateRegion ? f.ExtCreateRegion(nullptr, (DWORD)total_bytes, buf.data()) : nullptr;
             if (!h) return OutOfMemory;
         }
     }
@@ -1139,7 +1207,7 @@ static WINAPI GpStatus tt_GdipTransformRegion(GpRegion *r, GpMatrix *m)
 }
 static WINAPI GpStatus tt_GdipTranslateRegion(GpRegion *r, REAL dx, REAL dy)
 {
-    if (!r) return InvalidParameter;
+    if (!gp_obj_valid(r, GP_KIND_REGION)) return InvalidParameter;
     GpMatrix m;
     m.m[4] = dx; m.m[5] = dy;
     RTree t = rn_transform(r->t, m);
@@ -1220,7 +1288,7 @@ static WINAPI GpStatus tt_GdipSetClipGraphics(GpGraphics *g, GpGraphics *src, IN
     /* both Graphics are locked (Windows): another thread's SetClip on src must not race the copy of its clip */
     GP_LOCK(g);
     gp::GraphicsLock ls(src);   /* nests when src is g */
-    if (!ls.ok) return ObjectBusy;
+    if (!ls.ok) return ls.err;
     return set_clip(g, src->st.clip ? src->st.clip : rn_infinite(), mode);
 }
 static WINAPI GpStatus tt_GdipResetClip(GpGraphics *g) { if (!g) return InvalidParameter; GP_LOCK(g); g->st.clip = g->st.base_clip; if (meta_is_emfplus(g)) meta_rec_reset_clip(g); return Ok; }
@@ -1234,7 +1302,7 @@ static RTree world_clip(GpGraphics *g)
 }
 static WINAPI GpStatus tt_GdipGetClip(GpGraphics *g, GpRegion *r)
 {
-    if (!g || !r) return InvalidParameter;
+    if (!g || !gp_obj_valid(r, GP_KIND_REGION)) return InvalidParameter;
     GP_LOCK(g);
     RTree t = world_clip(g);
     if (!t) return OutOfMemory;
@@ -1313,20 +1381,29 @@ static WINAPI GpStatus tt_GdipGetVisibleClipBoundsI(GpGraphics *g, GpRect *out)
 }
 static WINAPI GpStatus tt_GdipIsClipEmpty(GpGraphics *g, BOOL *res)
 {
-    if (!g || !res) return InvalidParameter;
-    GP_LOCK(g);
-    *res = g->st.clip && rn_is_empty(g->st.clip, GpMatrix(), inf_win);
-    return Ok;
+    if (!g || !res || !tt_mem_writable(res, sizeof(*res))) return InvalidParameter;
+    BOOL ans = FALSE;
+    {
+        GP_LOCK(g);
+        ans = g->st.clip && rn_is_empty(g->st.clip, GpMatrix(), inf_win);
+    }
+    return tt_poke(res, ans) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipIsVisibleClipEmpty(GpGraphics *g, BOOL *res)
 {
-    if (!g || !res) return InvalidParameter;
-    GP_LOCK(g);
-    INT win[4];
-    if (!target_rect(g, win)) { *res = TRUE; return Ok; }
-    const Bands *cb = clip_bands(g, win);
-    *res = cb && cb->empty();
-    return Ok;
+    if (!g || !res || !tt_mem_writable(res, sizeof(*res))) return InvalidParameter;
+    BOOL ans = FALSE;
+    {
+        GP_LOCK(g);
+        INT win[4];
+        if (!target_rect(g, win)) {
+            ans = TRUE;
+        } else {
+            const Bands *cb = clip_bands(g, win);
+            ans = cb && cb->empty();
+        }
+    }
+    return tt_poke(res, ans) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipTranslateClip(GpGraphics *g, REAL dx, REAL dy)
 {
@@ -1344,38 +1421,48 @@ static WINAPI GpStatus tt_GdipTranslateClip(GpGraphics *g, REAL dx, REAL dy)
 static WINAPI GpStatus tt_GdipTranslateClipI(GpGraphics *g, INT dx, INT dy) { return tt_GdipTranslateClip(g, (REAL)dx, (REAL)dy); }
 static WINAPI GpStatus tt_GdipIsVisiblePoint(GpGraphics *g, REAL x, REAL y, BOOL *res)
 {
-    if (!g || !res) return InvalidParameter;
-    GP_LOCK(g);
-    *res = FALSE;
-    GpPointF p = xf(device_matrix(g), x, y);
-    INT px[4], win[4];
-    if (!round_pt(p.X, p.Y, px) || !target_rect(g, win)) return Ok;
-    if (px[0] < win[0] || px[0] >= win[2] || px[1] < win[1] || px[1] >= win[3]) return Ok;
-    Bands b;
-    rasterise(g->st.clip, GpMatrix(), px, b);
-    *res = !b.empty();
-    return Ok;
+    if (!g || !res || !tt_mem_writable(res, sizeof(*res))) return InvalidParameter;
+    BOOL ans = FALSE;
+    {
+        GP_LOCK(g);
+        GpPointF p = xf(device_matrix(g), x, y);
+        INT px[4], win[4];
+        if (round_pt(p.X, p.Y, px) && target_rect(g, win) &&
+            px[0] >= win[0] && px[0] < win[2] && px[1] >= win[1] && px[1] < win[3]) {
+            Bands b;
+            rasterise(g->st.clip, GpMatrix(), px, b);
+            ans = !b.empty();
+        }
+    }
+    return tt_poke(res, ans) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipIsVisiblePointI(GpGraphics *g, INT x, INT y, BOOL *res) { return tt_GdipIsVisiblePoint(g, (REAL)x, (REAL)y, res); }
 static WINAPI GpStatus tt_GdipIsVisibleRect(GpGraphics *g, REAL x, REAL y, REAL w, REAL h, BOOL *res)
 {
-    if (!g || !res) return InvalidParameter;
-    GP_LOCK(g);
-    *res = FALSE;
-    GpMatrix dm = device_matrix(g);
-    INT win[4];
-    if (!target_rect(g, win)) return Ok;
-    Bands rb;
-    RTree rt = rn_transform(rn_rect(x, y, w, h), dm);
-    if (!rt) return OutOfMemory;
-    rasterise(rt, GpMatrix(), win, rb);
-    if (rb.empty()) return Ok;
-    if (!g->st.clip) { *res = TRUE; return Ok; }
-    Bands cb, both;
-    rasterise(g->st.clip, GpMatrix(), win, cb);
-    band_op(rb, cb, CombineModeIntersect, both);
-    *res = !both.empty();
-    return Ok;
+    if (!g || !res || !tt_mem_writable(res, sizeof(*res))) return InvalidParameter;
+    BOOL ans = FALSE;
+    {
+        GP_LOCK(g);
+        GpMatrix dm = device_matrix(g);
+        INT win[4];
+        if (target_rect(g, win)) {
+            Bands rb;
+            RTree rt = rn_transform(rn_rect(x, y, w, h), dm);
+            if (!rt) return OutOfMemory;
+            rasterise(rt, GpMatrix(), win, rb);
+            if (!rb.empty()) {
+                if (!g->st.clip) {
+                    ans = TRUE;
+                } else {
+                    Bands cb, both;
+                    rasterise(g->st.clip, GpMatrix(), win, cb);
+                    band_op(rb, cb, CombineModeIntersect, both);
+                    ans = !both.empty();
+                }
+            }
+        }
+    }
+    return tt_poke(res, ans) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipIsVisibleRectI(GpGraphics *g, INT x, INT y, INT w, INT h, BOOL *res) { return tt_GdipIsVisibleRect(g, (REAL)x, (REAL)y, (REAL)w, (REAL)h, res); }
 
