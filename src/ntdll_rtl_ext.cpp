@@ -575,7 +575,11 @@ static NTSTATUS build_reg_path(ULONG rel, const WCHAR *path, std::u16string &out
         size_t len = 0;
         NTSTATUS pst = ST_SUCCESS;
         if (!probe_guest_wstr(path, &len, &pst)) return pst;
-        out.append((const char16_t *)path, len);
+        size_t base_len = out.size(), total = 0;
+        if (!tt::checked_add(base_len, len, &total) || total > 32767u) return ST_INVALID_PARAMETER;
+        if (!tt::try_str_reserve(out, total)) return ST_NO_MEMORY;
+        out.resize(total);
+        if (len && !tt_peek_copy(&out[base_len], path, len * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
         if ((rel & 0xFFu) == RTL_REG_USER && !out.empty() && out[0] == u'\\')
             out.erase(0, 1);
     }
@@ -731,7 +735,7 @@ static WINAPI NTSTATUS tt_RtlCompressBuffer(USHORT format, BYTE *uncompressed, U
         std::vector<uint8_t> out;
         if (!tt_xca_compress(fmt, uncompressed, uncompressed_size, max_effort, out)) return ST_NO_MEMORY;
         if (out.size() > compressed_size) return ST_BUFFER_TOO_SMALL;
-        if (!out.empty()) memcpy(compressed, out.data(), out.size());
+        if (!out.empty() && !tt_poke_copy(compressed, out.data(), out.size())) return ST_ACCESS_VIOLATION;
         out_len = (ULONG)out.size();
     }
     if (final_size && !tt_probe_write_val(final_size, out_len, &st)) return st;
@@ -827,8 +831,8 @@ static WINAPI NTSTATUS tt_AlpcInitializeMessageAttribute(ULONG flags, ALPC_MESSA
     if (buf_size < need) return ST_BUFFER_TOO_SMALL;
     if (buf) {
         if (!tt_probe_write_range(buf, sizeof(ALPC_MESSAGE_ATTRIBUTES_), &st)) return st;
-        buf->AllocatedAttributes = flags;
-        buf->ValidAttributes = 0;
+        ALPC_MESSAGE_ATTRIBUTES_ hdr = { flags, 0 };
+        if (!tt_poke_copy(buf, &hdr, sizeof(hdr))) return ST_ACCESS_VIOLATION;
     }
     return ST_SUCCESS;
 }
@@ -839,20 +843,24 @@ static WINAPI void tt_RtlInitializeHandleTable(ULONG max_count, ULONG handle_siz
 {
     NTSTATUS st = ST_SUCCESS;
     if (!tab || !tt_probe_write_range(tab, sizeof(RTL_HANDLE_TABLE_), &st)) return;
-    memset(tab, 0, sizeof(*tab));
-    tab->MaxHandleCount = max_count;
-    tab->HandleSize = handle_size;
+    RTL_HANDLE_TABLE_ init = {};
+    init.MaxHandleCount = max_count;
+    init.HandleSize = handle_size;
+    (void)tt_poke_copy(tab, &init, sizeof(init));
 }
 
 static WINAPI NTSTATUS tt_RtlDestroyHandleTable(RTL_HANDLE_TABLE_ *tab)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!tab || !tt_probe_write_range(tab, sizeof(RTL_HANDLE_TABLE_), &st)) return st ? st : ST_INVALID_PARAMETER;
-    if (!tab->FirstHandle) return ST_SUCCESS;
-    void *base = tab->FirstHandle;
+    RTL_HANDLE_TABLE_ t = {};
+    if (!tt_peek_copy(&t, tab, sizeof(t))) return ST_ACCESS_VIOLATION;
+    if (!t.FirstHandle) return ST_SUCCESS;
+    void *base = t.FirstHandle;
     SIZE_T sz = 0;
     NTSTATUS ret = tt_nt_free_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, &sz, 0x8000 /* MEM_RELEASE */);
-    tab->FirstHandle = tab->ReservedMemory = tab->MaxHandle = tab->NextFree = nullptr;
+    t.FirstHandle = t.ReservedMemory = t.MaxHandle = t.NextFree = nullptr;
+    if (!tt_poke_copy(tab, &t, sizeof(t))) return ST_ACCESS_VIOLATION;
     return ret;
 }
 
@@ -860,57 +868,83 @@ static WINAPI RTL_HANDLE_ *tt_RtlAllocateHandle(RTL_HANDLE_TABLE_ *tab, ULONG *i
 {
     NTSTATUS st = ST_SUCCESS;
     if (!tab || !tt_probe_write_range(tab, sizeof(RTL_HANDLE_TABLE_), &st)) return nullptr;
-    if (tab->HandleSize < sizeof(RTL_HANDLE_) || !tab->MaxHandleCount) return nullptr;
-    if ((SIZE_T)tab->MaxHandleCount > SIZE_MAX / (SIZE_T)tab->HandleSize) return nullptr;
-    SIZE_T total_bytes = (SIZE_T)tab->MaxHandleCount * (SIZE_T)tab->HandleSize;
-    if (!tab->FirstHandle) {
+    RTL_HANDLE_TABLE_ t = {};
+    if (!tt_peek_copy(&t, tab, sizeof(t))) return nullptr;
+    const SIZE_T hsz = t.HandleSize;
+    if (hsz < sizeof(RTL_HANDLE_) || !t.MaxHandleCount) return nullptr;
+    if ((SIZE_T)t.MaxHandleCount > SIZE_MAX / hsz) return nullptr;
+    const SIZE_T total_bytes = (SIZE_T)t.MaxHandleCount * hsz;
+    if (!t.FirstHandle) {
         void *base = nullptr;
         SIZE_T max_sz = total_bytes;
         if (tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, 0, &max_sz, 0x2000 /* MEM_RESERVE */, 0x04 /* PAGE_READWRITE */) != ST_SUCCESS)
             return nullptr;
-        tab->FirstHandle = base;
-        tab->ReservedMemory = base;
-        tab->MaxHandle = (BYTE *)base + total_bytes;
+        t.FirstHandle = base;
+        t.ReservedMemory = base;
+        t.MaxHandle = (BYTE *)base + total_bytes;
+        t.NextFree = nullptr;
+        if (!tt_poke_copy(tab, &t, sizeof(t))) {
+            SIZE_T fsz = 0;
+            tt_nt_free_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, &fsz, 0x8000 /* MEM_RELEASE */);
+            return nullptr;
+        }
     }
-    if (!tab->NextFree) {
-        BYTE *cur_start = (BYTE *)tab->ReservedMemory;
-        BYTE *max_h = (BYTE *)tab->MaxHandle;
-        if (cur_start >= max_h || (SIZE_T)(max_h - cur_start) < tab->HandleSize) return nullptr;
+    if (!t.NextFree) {
+        BYTE *cur_start = (BYTE *)t.ReservedMemory;
+        BYTE *max_h = (BYTE *)t.MaxHandle;
+        if (cur_start < (BYTE *)t.FirstHandle || cur_start >= max_h || (SIZE_T)(max_h - cur_start) < hsz) return nullptr;
         /* Pages up to already_committed are already committed; commit the next chunk contiguously */
+        if ((uintptr_t)cur_start > UINTPTR_MAX - 4095u || (uintptr_t)max_h > UINTPTR_MAX - 4095u) return nullptr;
         uintptr_t already_committed_u = ((uintptr_t)cur_start + 4095u) & ~(uintptr_t)4095u;
         BYTE *already_committed = (BYTE *)already_committed_u;
         SIZE_T commit_step = 4096;
-        if (tab->HandleSize > commit_step) commit_step = ((SIZE_T)tab->HandleSize + 4095u) & ~(SIZE_T)4095u;
-        SIZE_T max_commit_rem = ((uintptr_t)max_h + 4095u) & ~(uintptr_t)4095u;
+        if (hsz > commit_step) {
+            if (hsz > SIZE_MAX - 4095u) return nullptr;
+            commit_step = (hsz + 4095u) & ~(SIZE_T)4095u;
+        }
+        uintptr_t max_commit_rem = ((uintptr_t)max_h + 4095u) & ~(uintptr_t)4095u;
         if (already_committed_u >= max_commit_rem) return nullptr;
         if (commit_step > max_commit_rem - already_committed_u) commit_step = max_commit_rem - already_committed_u;
         void *addr = already_committed;
         SIZE_T commit = commit_step;
         if (tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &addr, 0, &commit, 0x1000 /* MEM_COMMIT */, 0x04) != ST_SUCCESS)
             return nullptr;
+        if (commit > UINTPTR_MAX - already_committed_u) return nullptr;
         BYTE *limit = already_committed + commit;
         if (limit > max_h) limit = max_h;
+        if (limit <= cur_start || (SIZE_T)(limit - cur_start) < hsz) return nullptr;
+        if (!tt_probe_write_range(cur_start, (SIZE_T)(limit - cur_start), &st)) return nullptr;
         BYTE *p = cur_start;
         RTL_HANDLE_ *last = nullptr;
-        while ((SIZE_T)(limit - p) >= tab->HandleSize) {
+        while ((SIZE_T)(limit - p) >= hsz) {
             RTL_HANDLE_ *h = (RTL_HANDLE_ *)p;
-            if (last) last->Next = h;
+            if (last && !tt_poke(&last->Next, h)) return nullptr;
             last = h;
-            p += tab->HandleSize;
+            p += hsz;
         }
-        if (!last) return nullptr;
-        last->Next = nullptr;
-        tab->NextFree = cur_start;
-        tab->ReservedMemory = p;
+        if (!last || !tt_poke(&last->Next, (RTL_HANDLE_ *)nullptr)) return nullptr;
+        t.NextFree = cur_start;
+        t.ReservedMemory = p;
     }
-    RTL_HANDLE_ *ret = (RTL_HANDLE_ *)tab->NextFree;
-    tab->NextFree = ret->Next;
+    RTL_HANDLE_ *ret = (RTL_HANDLE_ *)t.NextFree;
+    if (!ret || (const BYTE *)ret < (const BYTE *)t.FirstHandle || (const BYTE *)ret >= (const BYTE *)t.ReservedMemory)
+        return nullptr;
+    if ((SIZE_T)((const BYTE *)t.ReservedMemory - (const BYTE *)ret) < hsz) return nullptr;
+    if (((uintptr_t)((const BYTE *)ret - (const BYTE *)t.FirstHandle) % hsz) != 0) return nullptr;
+    if (!tt_probe_write_range(ret, sizeof(RTL_HANDLE_), &st)) return nullptr;
+    RTL_HANDLE_ *next_free = nullptr;
+    if (!tt_peek_copy(&next_free, &ret->Next, sizeof(next_free))) return nullptr;
+    t.NextFree = next_free;
     /* Sentinel (even, != nullptr and not a valid table pointer) distinguishes freshly allocated
      * handles from freed handles while keeping bit 0 clear until caller marks RTL_HANDLE_ALLOCATED. */
-    ret->Next = (RTL_HANDLE_ *)(uintptr_t)2;
+    if (!tt_poke(&ret->Next, (RTL_HANDLE_ *)(uintptr_t)2)) return nullptr;
+    if (!tt_poke_copy(tab, &t, sizeof(t))) {
+        (void)tt_poke(&ret->Next, next_free);
+        return nullptr;
+    }
     if (index) {
-        ULONG idx = (ULONG)(((BYTE *)ret - (BYTE *)tab->FirstHandle) / tab->HandleSize);
-        tt_probe_write_val(index, idx, &st);
+        ULONG idx = (ULONG)(((const BYTE *)ret - (const BYTE *)t.FirstHandle) / hsz);
+        if (tt_probe_write_range(index, sizeof(*index), &st)) (void)tt_poke(index, idx);
     }
     return ret;
 }
@@ -919,16 +953,21 @@ static WINAPI BOOLEAN tt_RtlFreeHandle(RTL_HANDLE_TABLE_ *tab, RTL_HANDLE_ *h)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!tab || !h || !tt_probe_write_range(tab, sizeof(RTL_HANDLE_TABLE_), &st)) return FALSE;
-    if (!tab->FirstHandle || tab->HandleSize < sizeof(RTL_HANDLE_)) return FALSE;
-    if ((const BYTE *)h < (const BYTE *)tab->FirstHandle || (const BYTE *)h >= (const BYTE *)tab->ReservedMemory) return FALSE;
-    if (((uintptr_t)((const BYTE *)h - (const BYTE *)tab->FirstHandle) % tab->HandleSize) != 0) return FALSE;
+    RTL_HANDLE_TABLE_ t = {};
+    if (!tt_peek_copy(&t, tab, sizeof(t))) return FALSE;
+    const SIZE_T hsz = t.HandleSize;
+    if (!t.FirstHandle || hsz < sizeof(RTL_HANDLE_)) return FALSE;
+    if ((const BYTE *)h < (const BYTE *)t.FirstHandle || (const BYTE *)h >= (const BYTE *)t.ReservedMemory) return FALSE;
+    if ((SIZE_T)((const BYTE *)t.ReservedMemory - (const BYTE *)h) < hsz) return FALSE;
+    if (((uintptr_t)((const BYTE *)h - (const BYTE *)t.FirstHandle) % hsz) != 0) return FALSE;
+    if (!tt_probe_read_range(&h->Next, sizeof(h->Next), &st)) return FALSE;
     RTL_HANDLE_ *nxt = nullptr;
-    if (!tt_probe_read_val(&h->Next, &nxt, &st)) return FALSE;
+    if (!tt_peek_copy(&nxt, &h->Next, sizeof(nxt))) return FALSE;
     if (((uintptr_t)nxt & 1u) == 0 && nxt != (RTL_HANDLE_ *)(uintptr_t)2) return FALSE; /* already free */
-    if (!tt_probe_write_range(h, tab->HandleSize, &st)) return FALSE;
-    memset(h, 0, tab->HandleSize);
-    h->Next = (RTL_HANDLE_ *)tab->NextFree;
-    tab->NextFree = h;
+    if (!tt_probe_write_range(h, hsz, &st)) return FALSE;
+    if (!tt_poke_zero(h, hsz)) return FALSE;
+    if (!tt_poke(&h->Next, (RTL_HANDLE_ *)t.NextFree)) return FALSE;
+    if (!tt_poke(&tab->NextFree, (void *)h)) return FALSE;
     return TRUE;
 }
 
@@ -936,11 +975,16 @@ static WINAPI BOOLEAN tt_RtlIsValidHandle(const RTL_HANDLE_TABLE_ *tab, const RT
 {
     NTSTATUS st = ST_SUCCESS;
     if (!tab || !h || !tt_probe_read_range(tab, sizeof(RTL_HANDLE_TABLE_), &st)) return FALSE;
-    if (!tab->FirstHandle || !tab->HandleSize) return FALSE;
-    if ((const BYTE *)h < (const BYTE *)tab->FirstHandle || (const BYTE *)h >= (const BYTE *)tab->ReservedMemory) return FALSE;
-    if (((uintptr_t)((const BYTE *)h - (const BYTE *)tab->FirstHandle) % tab->HandleSize) != 0) return FALSE;
+    RTL_HANDLE_TABLE_ t = {};
+    if (!tt_peek_copy(&t, tab, sizeof(t))) return FALSE;
+    const SIZE_T hsz = t.HandleSize;
+    if (!t.FirstHandle || hsz < sizeof(RTL_HANDLE_)) return FALSE;
+    if ((const BYTE *)h < (const BYTE *)t.FirstHandle || (const BYTE *)h >= (const BYTE *)t.ReservedMemory) return FALSE;
+    if ((SIZE_T)((const BYTE *)t.ReservedMemory - (const BYTE *)h) < hsz) return FALSE;
+    if (((uintptr_t)((const BYTE *)h - (const BYTE *)t.FirstHandle) % hsz) != 0) return FALSE;
+    if (!tt_probe_read_range(&h->Next, sizeof(h->Next), &st)) return FALSE;
     RTL_HANDLE_ *nxt = nullptr;
-    if (!tt_probe_read_val(&h->Next, &nxt, &st)) return FALSE;
+    if (!tt_peek_copy(&nxt, &h->Next, sizeof(nxt))) return FALSE;
     return ((uintptr_t)nxt & 1u) ? TRUE : FALSE;
 }
 
@@ -948,10 +992,20 @@ static WINAPI BOOLEAN tt_RtlIsValidIndexHandle(const RTL_HANDLE_TABLE_ *tab, ULO
 {
     NTSTATUS st = ST_SUCCESS;
     if (!tab || !tt_probe_read_range(tab, sizeof(RTL_HANDLE_TABLE_), &st)) return FALSE;
-    if (!tab->FirstHandle || index >= tab->MaxHandleCount) return FALSE;
-    RTL_HANDLE_ *h = (RTL_HANDLE_ *)((BYTE *)tab->FirstHandle + (SIZE_T)index * (SIZE_T)tab->HandleSize);
-    if (!tt_RtlIsValidHandle(tab, h)) return FALSE;
-    if (valid_h && !tt_probe_write_val(valid_h, h, &st)) return FALSE;
+    RTL_HANDLE_TABLE_ t = {};
+    if (!tt_peek_copy(&t, tab, sizeof(t))) return FALSE;
+    const SIZE_T hsz = t.HandleSize;
+    if (!t.FirstHandle || hsz < sizeof(RTL_HANDLE_) || index >= t.MaxHandleCount) return FALSE;
+    size_t off = 0;
+    if (!tt::checked_mul<size_t>(index, hsz, &off) || (uintptr_t)t.FirstHandle > UINTPTR_MAX - off) return FALSE;
+    const BYTE *hb = (const BYTE *)t.FirstHandle + off;
+    if (hb >= (const BYTE *)t.ReservedMemory || (SIZE_T)((const BYTE *)t.ReservedMemory - hb) < hsz) return FALSE;
+    RTL_HANDLE_ *h = (RTL_HANDLE_ *)hb;
+    if (!tt_probe_read_range(&h->Next, sizeof(h->Next), &st)) return FALSE;
+    RTL_HANDLE_ *nxt = nullptr;
+    if (!tt_peek_copy(&nxt, &h->Next, sizeof(nxt))) return FALSE;
+    if (!((uintptr_t)nxt & 1u)) return FALSE;
+    if (valid_h && (!tt_probe_write_range(valid_h, sizeof(*valid_h), &st) || !tt_poke(valid_h, h))) return FALSE;
     return TRUE;
 }
 
@@ -981,8 +1035,11 @@ static WINAPI NTSTATUS tt_RtlpNtCreateKey(HANDLE *retkey, DWORD access, const OA
     ULONG out_disp = 0;
     NTSTATUS ret = tt_nt_create_key_internal(&out_h, access, attr ? &oa : nullptr, 0, nullptr, 0, dispos ? &out_disp : nullptr, false, false);
     if (ret == ST_SUCCESS) {
-        memcpy(retkey, &out_h, sizeof out_h);
-        if (dispos) memcpy(dispos, &out_disp, sizeof out_disp);
+        if ((dispos && !tt_poke(dispos, out_disp)) || !tt_poke(retkey, out_h)) {
+            LOOKUP_API(cl, "ntdll", NtClose, NTSTATUS (WINAPI *)(HANDLE));
+            if (cl && out_h) cl(out_h);
+            return ST_ACCESS_VIOLATION;
+        }
     }
     return ret;
 }
@@ -993,7 +1050,9 @@ static WINAPI NTSTATUS tt_RtlpNtOpenKey(HANDLE *retkey, DWORD access, OA_ *attr,
     NTSTATUS st = ST_SUCCESS;
     if (attr) {
         if (!tt_probe_write_range(attr, sizeof(OA_), &st)) return st;
-        attr->Attributes &= ~(0x10u | 0x20u);
+        uint32_t a = 0;
+        if (!tt_peek_u32(&attr->Attributes, &a) || !tt_poke(&attr->Attributes, (ULONG)(a & ~(0x10u | 0x20u))))
+            return ST_ACCESS_VIOLATION;
     }
     LOOKUP_API(fn, "ntdll", NtOpenKey, NTSTATUS (WINAPI *)(HANDLE *, DWORD, const OA_ *));
     return fn ? fn(retkey, access, attr) : ST_NOT_IMPLEMENTED;
@@ -1021,19 +1080,21 @@ static WINAPI NTSTATUS tt_RtlpNtEnumerateSubKey(HANDLE hkey, UNICODE_STRING *out
     NTSTATUS ret = tt_nt_enumerate_key_internal(hkey, index, 0 /* KeyBasicInformation */, buflen ? buf.data() : nullptr, buflen, &res);
     ULONG name_len = res >= kHdr ? res - kHdr : 0;
     if (ret == ST_BUFFER_OVERFLOW || ret == ST_BUFFER_TOO_SMALL) {
-        out->Length = (USHORT)name_len;
+        USHORT nl = (USHORT)name_len;
+        if (!tt_poke_copy(&out->Length, &nl, sizeof(nl))) return ST_ACCESS_VIOLATION;
         return ST_BUFFER_OVERFLOW;
     }
     if (ret == ST_SUCCESS) {
         ULONG nlen = 0;
         memcpy(&nlen, buf.data() + 12, 4);
+        USHORT nl = (USHORT)nlen;
         if (u.MaximumLength < nlen) {
-            out->Length = (USHORT)nlen;
+            if (!tt_poke_copy(&out->Length, &nl, sizeof(nl))) return ST_ACCESS_VIOLATION;
             return ST_BUFFER_OVERFLOW;
         }
         if (nlen && (!u.Buffer || !tt_probe_write_range(u.Buffer, nlen, &st))) return st ? st : ST_ACCESS_VIOLATION;
-        if (nlen) memcpy(u.Buffer, buf.data() + kHdr, nlen);
-        out->Length = (USHORT)nlen;
+        if (nlen && !tt_poke_copy(u.Buffer, buf.data() + kHdr, nlen)) return ST_ACCESS_VIOLATION;
+        if (!tt_poke_copy(&out->Length, &nl, sizeof(nl))) return ST_ACCESS_VIOLATION;
     }
     return ret;
 }
@@ -1073,7 +1134,7 @@ static WINAPI NTSTATUS tt_RtlpNtQueryValueKey(HANDLE hkey, ULONG *result_type, B
                 ret = ST_BUFFER_OVERFLOW;
             } else {
                 if (!dest || !tt_probe_write_range(dest, dlen, &st)) { free(hbuf); return st ? st : ST_ACCESS_VIOLATION; }
-                memcpy(dest, buf + kHdr, dlen);
+                if (!tt_poke_copy(dest, buf + kHdr, dlen)) { free(hbuf); return ST_ACCESS_VIOLATION; }
             }
         }
     }
@@ -1216,7 +1277,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
         struct GuestFree { void *p; ~GuestFree() { if (p) tt_heap_free(p); } } stage_g{ stage };
         exp_hdr_t *eh = (exp_hdr_t *)stage;
         WCHAR *src_w = (WCHAR *)(stage + hdr_sz);
-        if (src_len) memcpy(src_w, src_bytes, src_len);
+        if (src_len && !tt_peek_copy(src_w, src_bytes, src_len)) return ST_ACCESS_VIOLATION;
         eh->src_us = make_ustr((USHORT)(src_len >= 2 ? src_len - 2 : src_len), (USHORT)src_len, src_w);
         eh->dst_us = {};
         eh->need = 0;
@@ -1322,57 +1383,100 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             if (type == 1 || type == 2 || type == 6 || type == 7) {
                 UNICODE_STRING *dst_us = (UNICODE_STRING *)q.EntryContext;
                 if (!tt_probe_write_range(dst_us, sizeof(UNICODE_STRING), &st)) return st;
+                UNICODE_STRING du = {};
+                if (!tt_peek_copy(&du, dst_us, sizeof(du))) return ST_ACCESS_VIOLATION;
                 if (type == 7 && !(q.Flags & RTL_QREG_NOEXPAND)) return ST_INVALID_PARAMETER;
                 if (type == 2 && !(q.Flags & RTL_QREG_NOEXPAND) && exp) {
                     WCHAR *exp_w = nullptr;
                     ULONG need = 0;
                     NTSTATUS est = expand_reg_str(data, dlen, &exp_w, &need);
                     if (est != ST_SUCCESS) return est;
-                    if (!dst_us->Buffer) {
-                        dst_us->Buffer = exp_w;
-                        dst_us->MaximumLength = (USHORT)need;
-                        dst_us->Length = (USHORT)(need >= 2 ? need - 2 : need);
+                    if (!du.Buffer) {
+                        du.Buffer = exp_w;
+                        du.MaximumLength = (USHORT)need;
+                        du.Length = (USHORT)(need >= 2 ? need - 2 : need);
+                        if (!tt_poke_copy(dst_us, &du, sizeof(du))) { tt_heap_free(exp_w); return ST_ACCESS_VIOLATION; }
                         return ST_SUCCESS;
                     }
-                    if (dst_us->MaximumLength < need) { tt_heap_free(exp_w); return ST_BUFFER_TOO_SMALL; }
-                    if (need && !tt_probe_write_range(dst_us->Buffer, need, &st)) { tt_heap_free(exp_w); return st; }
-                    if (need) memcpy(dst_us->Buffer, exp_w, need);
+                    if (du.MaximumLength < need) { tt_heap_free(exp_w); return ST_BUFFER_TOO_SMALL; }
+                    if (need && (!tt_probe_write_range(du.Buffer, need, &st) || !tt_poke_copy(du.Buffer, exp_w, need))) {
+                        tt_heap_free(exp_w);
+                        return st ? st : ST_ACCESS_VIOLATION;
+                    }
                     tt_heap_free(exp_w);
-                    dst_us->Length = (USHORT)(need >= 2 ? need - 2 : need);
+                    USHORT nl = (USHORT)(need >= 2 ? need - 2 : need);
+                    if (!tt_poke_copy(&dst_us->Length, &nl, sizeof(nl))) return ST_ACCESS_VIOLATION;
                     return ST_SUCCESS;
                 }
                 if (dlen > 65534u) return ST_BUFFER_OVERFLOW;
-                if (!dst_us->Buffer) {
-                    dst_us->Buffer = (WCHAR *)tt_heap_alloc(dlen ? dlen : 2, true);
-                    if (!dst_us->Buffer) return ST_NO_MEMORY;
-                    dst_us->MaximumLength = (USHORT)dlen;
-                } else if (dst_us->MaximumLength < dlen) {
-                    return ST_BUFFER_TOO_SMALL;
-                } else if (dlen && !tt_probe_write_range(dst_us->Buffer, dlen, &st)) {
-                    return st;
+                std::vector<BYTE> src_tmp;
+                const BYTE *src_ptr = data;
+                if (!full_info && dlen) {
+                    if (!tt::try_vec_grow(src_tmp, dlen)) return ST_NO_MEMORY;
+                    src_tmp.resize(dlen);
+                    if (!tt_peek_copy(src_tmp.data(), data, dlen)) return ST_ACCESS_VIOLATION;
+                    src_ptr = src_tmp.data();
                 }
-                if (dlen) memcpy(dst_us->Buffer, data, dlen);
-                dst_us->Length = (USHORT)(dlen >= 2 ? dlen - 2 : dlen);
+                if (!du.Buffer) {
+                    WCHAR *nb = (WCHAR *)tt_heap_alloc(dlen ? dlen : 2, true);
+                    if (!nb) return ST_NO_MEMORY;
+                    if (dlen) memcpy(nb, src_ptr, dlen);
+                    du.Buffer = nb;
+                    du.MaximumLength = (USHORT)dlen;
+                    du.Length = (USHORT)(dlen >= 2 ? dlen - 2 : dlen);
+                    if (!tt_poke_copy(dst_us, &du, sizeof(du))) { tt_heap_free(nb); return ST_ACCESS_VIOLATION; }
+                    return ST_SUCCESS;
+                }
+                if (du.MaximumLength < dlen) return ST_BUFFER_TOO_SMALL;
+                if (dlen && (!tt_probe_write_range(du.Buffer, dlen, &st) || !tt_poke_copy(du.Buffer, src_ptr, dlen)))
+                    return st ? st : ST_ACCESS_VIOLATION;
+                USHORT nl = (USHORT)(dlen >= 2 ? dlen - 2 : dlen);
+                if (!tt_poke_copy(&dst_us->Length, &nl, sizeof(nl))) return ST_ACCESS_VIOLATION;
                 return ST_SUCCESS;
             }
             LONG *bin = (LONG *)q.EntryContext;
             if (dlen <= sizeof(ULONG)) {
-                if (dlen && !tt_probe_write_range(bin, dlen, &st)) return st;
-                if (dlen) memcpy(bin, data, dlen);
+                if (dlen) {
+                    if (!tt_probe_write_range(bin, dlen, &st)) return st;
+                    BYTE small_b[4] = {};
+                    const BYTE *src_ptr = data;
+                    if (!full_info) {
+                        if (!tt_peek_copy(small_b, data, dlen)) return ST_ACCESS_VIOLATION;
+                        src_ptr = small_b;
+                    }
+                    if (!tt_poke_copy(bin, src_ptr, dlen)) return ST_ACCESS_VIOLATION;
+                }
             } else {
                 LONG cap = 0;
-                if (!tt_probe_read_val(bin, &cap, &st)) return st;
+                if (!tt_probe_read_range(bin, sizeof(cap), &st) || !tt_peek_copy(&cap, bin, sizeof(cap)))
+                    return st ? st : ST_ACCESS_VIOLATION;
                 if (cap < 0) {
                     ULONG max_b = (ULONG)(-(int64_t)cap);
                     if (max_b < dlen) return ST_BUFFER_TOO_SMALL;
                     if (!tt_probe_write_range(bin, dlen, &st)) return st;
-                    memcpy(bin, data, dlen);
+                    std::vector<BYTE> src_tmp;
+                    const BYTE *src_ptr = data;
+                    if (!full_info) {
+                        if (!tt::try_vec_grow(src_tmp, dlen)) return ST_NO_MEMORY;
+                        src_tmp.resize(dlen);
+                        if (!tt_peek_copy(src_tmp.data(), data, dlen)) return ST_ACCESS_VIOLATION;
+                        src_ptr = src_tmp.data();
+                    }
+                    if (!tt_poke_copy(bin, src_ptr, dlen)) return ST_ACCESS_VIOLATION;
                 } else {
                     if (cap < 8 || (ULONG)cap - 8u < dlen) return ST_BUFFER_TOO_SMALL;
                     if (!tt_probe_write_range(bin, (size_t)8u + dlen, &st)) return st;
-                    bin[0] = (LONG)dlen;
-                    bin[1] = (LONG)type;
-                    memcpy(bin + 2, data, dlen);
+                    std::vector<BYTE> src_tmp;
+                    const BYTE *src_ptr = data;
+                    if (!full_info) {
+                        if (!tt::try_vec_grow(src_tmp, dlen)) return ST_NO_MEMORY;
+                        src_tmp.resize(dlen);
+                        if (!tt_peek_copy(src_tmp.data(), data, dlen)) return ST_ACCESS_VIOLATION;
+                        src_ptr = src_tmp.data();
+                    }
+                    LONG hdr2[2] = { (LONG)dlen, (LONG)type };
+                    if (!tt_poke_copy(bin, hdr2, sizeof(hdr2)) || !tt_poke_copy(bin + 2, src_ptr, dlen))
+                        return ST_ACCESS_VIOLATION;
                 }
             }
             return ST_SUCCESS;
@@ -1565,17 +1669,16 @@ static WINAPI void tt_RtlTimeToElapsedTimeFields(const LONGLONG *time_in, TIME_F
     LONGLONG v = 0;
     if (!tt_probe_read_val(time_in, &v, &st)) return;
     if (!tt_probe_write_range(tf, sizeof(TIME_FIELDS_), &st)) return;
+    TIME_FIELDS_ out = {};
     int64_t secs = v / 10000000LL;
-    tf->Milliseconds = (SHORT)((v % 10000000LL) / 10000LL);
-    tf->Year = 0;
-    tf->Month = 0;
-    tf->Day = (SHORT)(secs / 86400LL);
+    out.Milliseconds = (SHORT)((v % 10000000LL) / 10000LL);
+    out.Day = (SHORT)(secs / 86400LL);
     int64_t rem = secs % 86400LL;
-    tf->Second = (SHORT)(rem % 60LL);
+    out.Second = (SHORT)(rem % 60LL);
     rem /= 60LL;
-    tf->Minute = (SHORT)(rem % 60LL);
-    tf->Hour = (SHORT)(rem / 60LL);
-    tf->Weekday = 0;
+    out.Minute = (SHORT)(rem % 60LL);
+    out.Hour = (SHORT)(rem / 60LL);
+    (void)tt_poke_copy(tf, &out, sizeof(out));
 }
 
 /* ntdll's view of the zone (DYNAMIC_TIME_ZONE_INFORMATION, 432 bytes): kernel32's data, but with the Std/Dlt names as
@@ -1613,7 +1716,7 @@ NTSTATUS tt_rtl_query_tz_info(void *out, bool dynamic)
     BYTE tmp[432];
     NTSTATUS st = rtl_query_dtz(tmp);
     if (st) return st;
-    memcpy(out, tmp, dynamic ? 432 : 172);
+    if (!tt_poke_copy(out, tmp, dynamic ? 432 : 172)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1735,7 +1838,7 @@ template <typename T>
 static inline bool xs_read_val(const T *p, T *out, NTSTATUS *st, bool allow_host)
 {
     if (!xs_read_range(p, sizeof(T), st, allow_host)) return false;
-    memcpy(out, p, sizeof(T));
+    if (!tt_probe_peek_copy(out, p, sizeof(T))) { *st = STATUS_ACCESS_VIOLATION; return false; }
     return true;
 }
 
@@ -1805,18 +1908,17 @@ NTSTATUS tt_xstate_get(CONTEXT *c, const uint8_t *ymmh)
     if (!xs) return st;
     bool compact = tt_xstate_flags() & TT_XS_COMPACT;
     XSAVE_AREA_HEADER_ h;
-    memcpy(&h, xs, sizeof h);
+    if (!tt_peek_copy(&h, xs, sizeof h)) return ST_ACCESS_VIOLATION;
     ULONG64 want = (compact ? h.CompactionMask : h.Mask) & 4;
     bool used = false;
     for (unsigned i = 0; ymmh && i < 256 && !used; i++) used = ymmh[i] != 0;
     memset(&h, 0, sizeof h);
     h.Mask = used ? want : 0;
     h.CompactionMask = compact ? kCompacted | want : 0;
-    if (!tt_probe_write_val(xs, h, &st)) return st;
+    if (!tt_probe_write_range(xs, sizeof h, &st) || !tt_poke_copy(xs, &h, sizeof h)) return st ? st : ST_ACCESS_VIOLATION;
     if (!h.Mask) return ST_SUCCESS;
     if (len < kXsFull) return ST_BUFFER_OVERFLOW;
-    if (!tt_probe_write_range((BYTE *)xs + kXsAvx, 256, &st)) return st;
-    memcpy((BYTE *)xs + kXsAvx, ymmh, 256);
+    if (!tt_probe_write_range((BYTE *)xs + kXsAvx, 256, &st) || !tt_poke_copy((BYTE *)xs + kXsAvx, ymmh, 256)) return st ? st : ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 /* Set{Thread}Context / NtContinue's XSTATE part: the YMM upper halves to load into out, or NULL (*st an error, or
@@ -1837,7 +1939,7 @@ extern "C" int tt_xstate_ymm_read(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
     if (!(h.Mask & 4)) return 1;
     if (len < kXsFull) { *st = ST_BUFFER_OVERFLOW; return 0; }
     if (!xs_read_range((const BYTE *)xs + kXsAvx, 256, st, allow_host)) return 0;
-    memcpy(out, (const BYTE *)xs + kXsAvx, 256);
+    if (!tt_peek_copy(out, (const BYTE *)xs + kXsAvx, 256)) { *st = ST_ACCESS_VIOLATION; return 0; }
     return 2;
 }
 const uint8_t *tt_xstate_ymm_in(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
@@ -1856,11 +1958,11 @@ void tt_xstate_ymm_set(CONTEXT *c, const uint8_t *ymmh)
     XSAVE_AREA_HEADER_ *xs = ctx_xstate(c, &len, &st, allow_host);
     if (!xs || len < kXsFull || !(allow_host ? tt_mem_writable(xs, kXsFull) : tt_probe_write_range(xs, kXsFull, &st))) return;
     XSAVE_AREA_HEADER_ h;
-    memcpy(&h, xs, sizeof h);
+    if (!tt_peek_copy(&h, xs, sizeof h)) return;
     h.Mask |= 4;
     if (h.CompactionMask & kCompacted) h.CompactionMask |= 4;
-    memcpy(xs, &h, sizeof h);
-    memcpy((BYTE *)xs + kXsAvx, ymmh, 256);
+    if (!tt_poke_copy(xs, &h, sizeof h)) return;
+    (void)tt_poke_copy((BYTE *)xs + kXsAvx, ymmh, 256);
 }
 /* a signal frame's XSAVE image, fx its FXSAVE part (Linux' _fpx_sw_bytes at 464 tell what follows): the AVX area,
  * NULL when the frame has none (or, for reading, AVX is in its initial state). write: marks AVX as present. */
@@ -2031,7 +2133,10 @@ extern "C" uint64_t tt_xstate_read_avx512(const CONTEXT *c, uint8_t *xsave_buf, 
             return 0;
         }
         if (!xs_read_range((const uint8_t *)xs + off, g_xs_host.sz[i], st, allow_host)) return 0;
-        memcpy(xsave_buf + g_xs_host.off[i], (const uint8_t *)xs + off, g_xs_host.sz[i]);
+        if (!tt_peek_copy(xsave_buf + g_xs_host.off[i], (const uint8_t *)xs + off, g_xs_host.sz[i])) {
+            *st = ST_ACCESS_VIOLATION;
+            return 0;
+        }
     }
     uint64_t bv = (live_bv & ~covered) | overlay;
     memcpy(xsave_buf + 512, &bv, 8);
@@ -2087,7 +2192,10 @@ extern "C" uint64_t tt_xstate_prepare_avx512(const CONTEXT *c, uint8_t *xsave_bu
                 return 0;
             }
             if (!xs_read_range((const uint8_t *)xs + off, g_xs_host.sz[i], st, allow_host)) return 0;
-            memcpy(xsave_buf + g_xs_host.off[i], (const uint8_t *)xs + off, g_xs_host.sz[i]);
+            if (!tt_peek_copy(xsave_buf + g_xs_host.off[i], (const uint8_t *)xs + off, g_xs_host.sz[i])) {
+                *st = ST_ACCESS_VIOLATION;
+                return 0;
+            }
         }
     }
     uint64_t bv = live_bv | overlay;
@@ -2151,17 +2259,23 @@ static const ctx_layout kLayouts[] = {
     { 0x00010000u, 0xf800007fu, 0x2cc, 0xcc, 3, 0, kRangesI386 },        /* CONTEXT_i386: legacy part ends at ExtendedRegisters */
 };
 /* the parts flags names, from s to d (both of layout l); d's flags get them */
-static void ctx_copy_ranges(BYTE *d, const BYTE *s, ULONG flags, const ctx_layout *l)
+static bool ctx_copy_ranges(BYTE *d, const BYTE *s, ULONG flags, const ctx_layout *l)
 {
-    ULONG start = 0, df;
+    BYTE sbuf[0x4d0];
+    if (!tt_peek_copy(sbuf, s, l->size)) return false;
+    ULONG start = 0;
+    uint32_t df = 0;
     for (const ctx_range *r = l->ranges;; r++) {
         if (r->flag & flags) { if (!start) start = r->start; }
-        else if (start) { memcpy(d + start, s + start, r->start - start); start = 0; }
+        else if (start) {
+            if (!tt_poke_copy(d + start, sbuf + start, r->start - start)) return false;
+            start = 0;
+        }
         if (r->start == l->size) break;
     }
-    memcpy(&df, d + l->flags_off, 4);
+    if (!tt_peek_u32(d + l->flags_off, &df)) return false;
     df |= flags;
-    memcpy(d + l->flags_off, &df, 4);
+    return tt_poke((ULONG *)(d + l->flags_off), (ULONG)df);
 }
 constexpr ULONG kCtxExLen = 0x20;
 static_assert(sizeof(CONTEXT) == (TT_64 ? 0x4d0 : 0x2cc), "CONTEXT layout");
@@ -2211,25 +2325,30 @@ static NTSTATUS rtl_initialize_extended_context2_impl(void *buf, ULONG flags, CO
     BYTE *aligned = (BYTE *)(((uintptr_t)buf + l->align) & ~(uintptr_t)l->align);
     if (!tt_probe_write_range(aligned, l->size + sizeof(CONTEXT_EX_), &st)) return st;
     /* only the flags: the registers stay as the caller left them (Windows) */
-    memcpy(aligned + l->flags_off, &flags, sizeof flags);
+    if (!tt_poke((ULONG *)(aligned + l->flags_off), flags)) return ST_ACCESS_VIOLATION;
     CONTEXT_EX_ *ex = (CONTEXT_EX_ *)(aligned + l->size);
-    ex->Legacy.Offset = ex->All.Offset = -(LONG)l->size;
-    ex->Legacy.Length = (flags & 0x20u) ? l->size : l->legacy;
+    CONTEXT_EX_ ex_val = {};
+    ex_val.Legacy.Offset = ex_val.All.Offset = -(LONG)l->size;
+    ex_val.Legacy.Length = (flags & 0x20u) ? l->size : l->legacy;
     if (xstate) {
         const XSTATE_CONFIGURATION_ *cfg = default_xstate_config();
         BYTE *xs = (BYTE *)(((uintptr_t)ex + kCtxExLen + 63u) & ~(uintptr_t)63u);
         ULONG xs_len = xstate_total_size(cfg, compaction_mask);
         if (!tt_probe_write_range(xs, xs_len, &st)) return st;
-        memset(xs, 0, xs_len);
-        if (tt_xstate_flags() & TT_XS_COMPACT) ((XSAVE_AREA_HEADER_ *)xs)->CompactionMask = kCompacted | (compaction_mask & cfg->EnabledFeatures);
-        ex->XState.Offset = (LONG)(xs - (BYTE *)ex);
-        ex->XState.Length = xs_len;
-        ex->All.Length = l->size + (ULONG)ex->XState.Offset + xs_len;
+        if (!tt_poke_zero(xs, xs_len)) return ST_ACCESS_VIOLATION;
+        if (tt_xstate_flags() & TT_XS_COMPACT) {
+            ULONG64 cm = kCompacted | (compaction_mask & cfg->EnabledFeatures);
+            if (!tt_poke_copy(&((XSAVE_AREA_HEADER_ *)xs)->CompactionMask, &cm, sizeof(cm))) return ST_ACCESS_VIOLATION;
+        }
+        ex_val.XState.Offset = (LONG)(xs - (BYTE *)ex);
+        ex_val.XState.Length = xs_len;
+        ex_val.All.Length = l->size + (ULONG)ex_val.XState.Offset + xs_len;
     } else {
-        ex->XState.Offset = kCtxExLen + 1;
-        ex->XState.Length = 0;
-        ex->All.Length = l->size + kCtxExLen;
+        ex_val.XState.Offset = kCtxExLen + 1;
+        ex_val.XState.Length = 0;
+        ex_val.All.Length = l->size + kCtxExLen;
     }
+    if (!tt_poke_copy(ex, &ex_val, sizeof(ex_val))) return ST_ACCESS_VIOLATION;
     *ex_out = ex;
     return ST_SUCCESS;
 }
@@ -2252,9 +2371,10 @@ static WINAPI NTSTATUS tt_RtlInitializeExtendedContext(void *buf, ULONG flags, C
 static WINAPI void *tt_RtlLocateLegacyContext(CONTEXT_EX_ *ex, ULONG *len)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!ex || !tt_probe_read_range(ex, sizeof(CONTEXT_EX_), &st)) return nullptr;
-    if (len) tt_probe_write_val(len, ex->Legacy.Length, &st);
-    return (BYTE *)ex + ex->Legacy.Offset;
+    CONTEXT_EX_ e = {};
+    if (!ex || !tt_probe_read_range(ex, sizeof(CONTEXT_EX_), &st) || !tt_peek_copy(&e, ex, sizeof(e))) return nullptr;
+    if (len && tt_probe_write_range(len, sizeof(*len), &st)) (void)tt_poke(len, e.Legacy.Length);
+    return (BYTE *)ex + e.Legacy.Offset;
 }
 
 static void *rtl_locate_extended_feature_impl(CONTEXT_EX_ *ex, ULONG feature_id,
@@ -2262,18 +2382,19 @@ static void *rtl_locate_extended_feature_impl(CONTEXT_EX_ *ex, ULONG feature_id,
 {
     NTSTATUS st = ST_SUCCESS;
     if (!ex || !cfg || feature_id < 2 || feature_id >= 64) return nullptr;
-    if (!tt_probe_read_range(ex, sizeof(CONTEXT_EX_), &st)) return nullptr;
-    if (ex->XState.Length < sizeof(XSAVE_AREA_HEADER_)) return nullptr;
+    CONTEXT_EX_ e = {};
+    if (!tt_probe_read_range(ex, sizeof(CONTEXT_EX_), &st) || !tt_peek_copy(&e, ex, sizeof(e))) return nullptr;
+    if (e.XState.Length < sizeof(XSAVE_AREA_HEADER_)) return nullptr;
     ULONG64 bit = 1ull << feature_id;
     if (!(cfg->EnabledFeatures & bit)) return nullptr;
     XSAVE_AREA_HEADER_ hdr = {};
-    BYTE *xs = (BYTE *)ex + ex->XState.Offset;
-    if (!tt_probe_read_val((const XSAVE_AREA_HEADER_ *)xs, &hdr, &st)) return nullptr;
+    BYTE *xs = (BYTE *)ex + e.XState.Offset;
+    if (!tt_probe_read_range(xs, sizeof(hdr), &st) || !tt_peek_copy(&hdr, xs, sizeof(hdr))) return nullptr;
     ULONG fsz = (hdr.CompactionMask & kCompacted) && cfg->AllFeatures[feature_id]
         ? cfg->AllFeatures[feature_id] : cfg->Features[feature_id].Size;
-    if (len) tt_probe_write_val(len, fsz, &st);
+    if (len && tt_probe_write_range(len, sizeof(*len), &st)) (void)tt_poke(len, fsz);
     ULONG off = xstate_feature_offset(cfg, hdr.CompactionMask, feature_id);
-    if (off == 0xFFFFFFFFu || !fsz || off > ex->XState.Length || fsz > ex->XState.Length - off) return nullptr;
+    if (off == 0xFFFFFFFFu || !fsz || off > e.XState.Length || fsz > e.XState.Length - off) return nullptr;
     return xs + off;
 }
 
@@ -2281,8 +2402,9 @@ static WINAPI void *tt_RtlLocateExtendedFeature2(CONTEXT_EX_ *ex, ULONG feature_
     XSTATE_CONFIGURATION_ *cfg, ULONG *len)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!cfg || !tt_probe_read_range(cfg, sizeof(XSTATE_CONFIGURATION_), &st)) return nullptr;
-    return rtl_locate_extended_feature_impl(ex, feature_id, cfg, len);
+    XSTATE_CONFIGURATION_ c = {};
+    if (!cfg || !tt_probe_read_range(cfg, sizeof(c), &st) || !tt_peek_copy(&c, cfg, sizeof(c))) return nullptr;
+    return rtl_locate_extended_feature_impl(ex, feature_id, &c, len);
 }
 
 static WINAPI void *tt_RtlLocateExtendedFeature(CONTEXT_EX_ *ex, ULONG feature_id, ULONG *len)
@@ -2293,21 +2415,24 @@ static WINAPI void *tt_RtlLocateExtendedFeature(CONTEXT_EX_ *ex, ULONG feature_i
 static WINAPI void tt_RtlSetExtendedFeaturesMask(CONTEXT_EX_ *ex, ULONG64 mask)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!ex || !tt_probe_read_range(ex, sizeof(CONTEXT_EX_), &st)) return;
-    if (ex->XState.Length < sizeof(XSAVE_AREA_HEADER_)) return;
-    XSAVE_AREA_HEADER_ *xs = (XSAVE_AREA_HEADER_ *)((BYTE *)ex + ex->XState.Offset);
+    CONTEXT_EX_ e = {};
+    if (!ex || !tt_probe_read_range(ex, sizeof(CONTEXT_EX_), &st) || !tt_peek_copy(&e, ex, sizeof(e))) return;
+    if (e.XState.Length < sizeof(XSAVE_AREA_HEADER_)) return;
+    XSAVE_AREA_HEADER_ *xs = (XSAVE_AREA_HEADER_ *)((BYTE *)ex + e.XState.Offset);
     ULONG64 allowed = default_xstate_config()->EnabledFeatures & ~3ull;
-    tt_probe_write_val(&xs->Mask, mask & allowed, &st);
+    ULONG64 val = mask & allowed;
+    if (tt_probe_write_range(&xs->Mask, sizeof(val), &st)) (void)tt_poke_copy(&xs->Mask, &val, sizeof(val));
 }
 
 static WINAPI ULONG64 tt_RtlGetExtendedFeaturesMask(CONTEXT_EX_ *ex)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!ex || !tt_probe_read_range(ex, sizeof(CONTEXT_EX_), &st)) return 0;
-    if (ex->XState.Length < sizeof(XSAVE_AREA_HEADER_)) return 0;
-    const XSAVE_AREA_HEADER_ *xs = (const XSAVE_AREA_HEADER_ *)((const BYTE *)ex + ex->XState.Offset);
+    CONTEXT_EX_ e = {};
+    if (!ex || !tt_probe_read_range(ex, sizeof(CONTEXT_EX_), &st) || !tt_peek_copy(&e, ex, sizeof(e))) return 0;
+    if (e.XState.Length < sizeof(XSAVE_AREA_HEADER_)) return 0;
+    const XSAVE_AREA_HEADER_ *xs = (const XSAVE_AREA_HEADER_ *)((const BYTE *)ex + e.XState.Offset);
     ULONG64 m = 0;
-    if (!tt_probe_read_val(&xs->Mask, &m, &st)) return 0;
+    if (!tt_probe_read_range(&xs->Mask, sizeof(m), &st) || !tt_peek_copy(&m, &xs->Mask, sizeof(m))) return 0;
     return m & ~3ull;
 }
 
@@ -2322,19 +2447,23 @@ static WINAPI NTSTATUS tt_RtlCopyExtendedContext(CONTEXT_EX_ *dst, ULONG flags, 
     BYTE *dc = (BYTE *)dst - l->size;
     const BYTE *sc = (const BYTE *)src - l->size;
     if (!tt_probe_write_range(dc, l->size, &st) || !tt_probe_read_range(sc, l->size, &st)) return st;
-    ctx_copy_ranges(dc, sc, flags, l);   /* the legacy parts (the XSTATE part: below) */
+    if (!ctx_copy_ranges(dc, sc, flags, l)) return ST_ACCESS_VIOLATION;   /* the legacy parts (the XSTATE part: below) */
     if (!xstate) return ST_SUCCESS;
+    CONTEXT_EX_ sex = {}, dex = {};
     if (!tt_probe_read_range(src, sizeof(CONTEXT_EX_), &st) || !tt_probe_read_range(dst, sizeof(CONTEXT_EX_), &st)) return st;
-    if (dst->XState.Length < kXsMin) return ST_BUFFER_OVERFLOW;
+    if (!tt_peek_copy(&sex, src, sizeof(sex)) || !tt_peek_copy(&dex, dst, sizeof(dex))) return ST_ACCESS_VIOLATION;
+    if (dex.XState.Length < kXsMin) return ST_BUFFER_OVERFLOW;
     /* as Windows: the source's features in the destination's header, the AVX area when both hold it */
-    BYTE *dxs = (BYTE *)dst + dst->XState.Offset;
-    const BYTE *sxs = (const BYTE *)src + src->XState.Offset;
+    BYTE *dxs = (BYTE *)dst + dex.XState.Offset;
+    const BYTE *sxs = (const BYTE *)src + sex.XState.Offset;
     XSAVE_AREA_HEADER_ h = {};
-    if (src->XState.Length >= kXsMin && !tt_probe_read_val((const XSAVE_AREA_HEADER_ *)sxs, &h, &st)) return st;
+    if (sex.XState.Length >= kXsMin && (!tt_probe_read_range(sxs, sizeof(h), &st) || !tt_peek_copy(&h, sxs, sizeof(h))))
+        return st ? st : ST_ACCESS_VIOLATION;
     const XSTATE_CONFIGURATION_ *cfg = default_xstate_config();
     ULONG64 en = cfg->EnabledFeatures;
     XSAVE_AREA_HEADER_ dh_cur = {};
-    if (!tt_probe_read_val((const XSAVE_AREA_HEADER_ *)dxs, &dh_cur, &st)) return st;
+    if (!tt_probe_read_range(dxs, sizeof(dh_cur), &st) || !tt_peek_copy(&dh_cur, dxs, sizeof(dh_cur)))
+        return st ? st : ST_ACCESS_VIOLATION;
     XSAVE_AREA_HEADER_ d = {};
     if (tt_xstate_flags() & TT_XS_COMPACT) {
         if (dh_cur.CompactionMask & kCompacted) d.CompactionMask = kCompacted | (dh_cur.CompactionMask & en);
@@ -2348,13 +2477,21 @@ static WINAPI NTSTATUS tt_RtlCopyExtendedContext(CONTEXT_EX_ *dst, ULONG flags, 
         ULONG soff = xstate_feature_offset(cfg, h.CompactionMask, i);
         ULONG doff = xstate_feature_offset(cfg, d.CompactionMask, i);
         if (!fsz || soff == 0xFFFFFFFFu || doff == 0xFFFFFFFFu ||
-            soff > src->XState.Length || fsz > src->XState.Length - soff ||
-            doff > dst->XState.Length || fsz > dst->XState.Length - doff) continue;
+            soff > sex.XState.Length || fsz > sex.XState.Length - soff ||
+            doff > dex.XState.Length || fsz > dex.XState.Length - doff) continue;
         if (!tt_probe_read_range(sxs + soff, fsz, &st) || !tt_probe_write_range(dxs + doff, fsz, &st)) return st;
-        memmove(dxs + doff, sxs + soff, fsz);
+        BYTE fstack[1024];
+        std::unique_ptr<BYTE[]> fheap;
+        BYTE *fbuf = fstack;
+        if (fsz > sizeof(fstack)) {
+            fheap.reset(new (std::nothrow) BYTE[fsz]);
+            if (!fheap) return ST_NO_MEMORY;
+            fbuf = fheap.get();
+        }
+        if (!tt_peek_copy(fbuf, sxs + soff, fsz) || !tt_poke_copy(dxs + doff, fbuf, fsz)) return ST_ACCESS_VIOLATION;
         d.Mask |= bit;
     }
-    if (!tt_probe_write_val((XSAVE_AREA_HEADER_ *)dxs, d, &st)) return st;
+    if (!tt_probe_write_range(dxs, sizeof(d), &st) || !tt_poke_copy(dxs, &d, sizeof(d))) return st ? st : ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -2404,17 +2541,25 @@ static WINAPI __attribute__((no_stack_protector)) ULONG64 tt_RtlGetEnabledExtend
 static WINAPI BOOL tt_InitializeContext2(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len, ULONG64 mask)
 {
     ULONG need = 0;
-    DWORD cap = 0;
+    uint32_t cap = 0;
     NTSTATUS st = ST_SUCCESS;
     if (!len) return xs_fail(ST_INVALID_PARAMETER);
-    if (!tt_probe_read_val(len, &cap, &st) || !tt_probe_write_range(len, sizeof *len, &st)) return xs_fail(st);
+    if (!tt_probe_write_range(len, sizeof *len, &st) || !tt_peek_u32(len, &cap)) return xs_fail(st ? st : ST_ACCESS_VIOLATION);
     if ((st = rtl_get_extended_context_length2_impl(flags, &need, mask)) != ST_SUCCESS) return xs_fail(st);
-    if (!buf || cap < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!buf || cap < need) {
+        if (!tt_poke(len, (DWORD)need)) return xs_fail(ST_ACCESS_VIOLATION);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
     if (ctx && !tt_probe_write_range(ctx, sizeof *ctx, &st)) return xs_fail(st);
     CONTEXT_EX_ *ex = nullptr;
     if ((st = rtl_initialize_extended_context2_impl(buf, flags, &ex, mask)) != ST_SUCCESS) return xs_fail(st);
-    if (ctx) *ctx = (CONTEXT *)((BYTE *)ex + ex->Legacy.Offset);
-    *len = need;
+    if (ctx) {
+        CONTEXT_EX_ ex_snap = {};
+        if (!tt_peek_copy(&ex_snap, ex, sizeof(ex_snap))) return xs_fail(ST_ACCESS_VIOLATION);
+        if (!tt_poke(ctx, (CONTEXT *)((BYTE *)ex + ex_snap.Legacy.Offset))) return xs_fail(ST_ACCESS_VIOLATION);
+    }
+    if (!tt_poke(len, (DWORD)need)) return xs_fail(ST_ACCESS_VIOLATION);
     return TRUE;
 }
 static WINAPI BOOL tt_InitializeContext(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len) { return tt_InitializeContext2(buf, flags, ctx, len, ~0ull); }
@@ -2422,17 +2567,18 @@ static WINAPI BOOL tt_InitializeContext(void *buf, DWORD flags, CONTEXT **ctx, D
 static WINAPI void *tt_LocateXStateFeature(CONTEXT *c, DWORD feature, DWORD *len)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!c || !tt_probe_read_range(c, sizeof(*c), &st)) return NULL;
-    if ((c->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return NULL;
+    uint32_t cflags = 0;
+    if (!c || !tt_probe_read_range(c, sizeof(*c), &st) || !tt_peek_u32(&c->ContextFlags, &cflags)) return NULL;
+    if ((cflags & CONTEXT_ARCH) != CONTEXT_ARCH) return NULL;
     if (feature >= 2)
-        return (c->ContextFlags & kXState) == kXState ? tt_RtlLocateExtendedFeature((CONTEXT_EX_ *)(c + 1), feature, (ULONG *)len) : NULL;
+        return (cflags & kXState) == kXState ? tt_RtlLocateExtendedFeature((CONTEXT_EX_ *)(c + 1), feature, (ULONG *)len) : NULL;
     if (len && !tt_probe_write_range(len, sizeof(*len), &st)) return NULL;
 #ifdef __x86_64__
     BYTE *fx = (BYTE *)&c->FltSave;
 #else
     BYTE *fx = c->ExtendedRegisters;
 #endif
-    if (len) *len = feature ? (TT_64 ? 256 : 128) : 160;
+    if (len && !tt_poke(len, (DWORD)(feature ? (TT_64 ? 256 : 128) : 160))) return NULL;
     return feature ? fx + 160 : fx;
 }
 /* features 0/1 are the floating-point part of the flags (32-bit: the extended registers), the others the XSTATE's
@@ -2441,11 +2587,15 @@ static WINAPI BOOL tt_SetXStateFeaturesMask(CONTEXT *c, DWORD64 mask)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!c) return xs_fail(ST_INVALID_PARAMETER);
-    if (!tt_probe_write_range(c, sizeof(*c), &st)) return xs_fail(st);
-    if ((c->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return xs_fail(ST_INVALID_PARAMETER);
+    uint32_t cflags = 0;
+    if (!tt_probe_write_range(c, sizeof(*c), &st) || !tt_peek_u32(&c->ContextFlags, &cflags)) return xs_fail(st ? st : ST_ACCESS_VIOLATION);
+    if ((cflags & CONTEXT_ARCH) != CONTEXT_ARCH) return xs_fail(ST_INVALID_PARAMETER);
     /* i386: XState feature 0 (x87) and 1 (SSE) both live in FXSAVE (CONTEXT_EXTENDED_REGISTERS 0x20), matching Windows */
-    if (mask & 3) c->ContextFlags |= TT_64 ? CONTEXT_ARCH | 0x8u : CONTEXT_ARCH | 0x20u;
-    if ((c->ContextFlags & kXState) != kXState) return (mask & ~3ull) ? xs_fail(ST_NOT_SUPPORTED) : TRUE;
+    if (mask & 3) {
+        cflags |= TT_64 ? CONTEXT_ARCH | 0x8u : CONTEXT_ARCH | 0x20u;
+        if (!tt_poke(&c->ContextFlags, (DWORD)cflags)) return xs_fail(ST_ACCESS_VIOLATION);
+    }
+    if ((cflags & kXState) != kXState) return (mask & ~3ull) ? xs_fail(ST_NOT_SUPPORTED) : TRUE;
     tt_RtlSetExtendedFeaturesMask((CONTEXT_EX_ *)(c + 1), mask);
     return TRUE;
 }
@@ -2453,16 +2603,19 @@ static WINAPI BOOL tt_GetXStateFeaturesMask(CONTEXT *c, DWORD64 *mask)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!c || !mask) return xs_fail(ST_INVALID_PARAMETER);
-    if (!tt_probe_read_range(c, sizeof(*c), &st) || !tt_probe_write_range(mask, sizeof(*mask), &st)) return xs_fail(st);
-    if ((c->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return xs_fail(ST_INVALID_PARAMETER);
+    uint32_t cflags = 0;
+    if (!tt_probe_read_range(c, sizeof(*c), &st) || !tt_probe_write_range(mask, sizeof(*mask), &st) ||
+        !tt_peek_u32(&c->ContextFlags, &cflags)) return xs_fail(st ? st : ST_ACCESS_VIOLATION);
+    if ((cflags & CONTEXT_ARCH) != CONTEXT_ARCH) return xs_fail(ST_INVALID_PARAMETER);
 #ifdef __x86_64__
-    *mask = (c->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT ? 3 : 0;
+    DWORD64 out_m = (cflags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT ? 3 : 0;
 #else
-    bool has_fp = (c->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT;
-    bool has_ext = (c->ContextFlags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS;
-    *mask = (DWORD64)((has_fp ? 1 : 0) | (has_ext ? 3 : 0));
+    bool has_fp = (cflags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT;
+    bool has_ext = (cflags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS;
+    DWORD64 out_m = (DWORD64)((has_fp ? 1 : 0) | (has_ext ? 3 : 0));
 #endif
-    if ((c->ContextFlags & kXState) == kXState) *mask |= tt_RtlGetExtendedFeaturesMask((CONTEXT_EX_ *)(c + 1));
+    if ((cflags & kXState) == kXState) out_m |= tt_RtlGetExtendedFeaturesMask((CONTEXT_EX_ *)(c + 1));
+    if (!tt_poke_copy(mask, &out_m, sizeof(out_m))) return xs_fail(ST_ACCESS_VIOLATION);
     return TRUE;
 }
 TT_EXPORTS("kernel32", ntdll_rtl_xstate_k32, TT_X(GetEnabledXStateFeatures), TT_X(InitializeContext), TT_X(InitializeContext2),
@@ -2551,13 +2704,15 @@ static WINAPI NTSTATUS tt_RtlWow64GetCpuAreaInfo(WOW64_CPURESERVED_ *cpu, ULONG 
     else if (c.Machine == 0xAA64) { align = 16; ctx_sz = 0x390; flag_off = 0; cflag = 0x00400000u; }
     else return ST_INVALID_PARAMETER;
     auto align_up = [](uintptr_t p, ULONG a) -> void * { return (void *)((p + a - 1u) & ~(uintptr_t)(a - 1u)); };
-    info->Context = align_up((uintptr_t)(cpu + 1), align);
-    info->ContextEx = align_up((uintptr_t)info->Context + ctx_sz, (ULONG)sizeof(void *));
-    info->ContextFlagsLocation = (BYTE *)info->Context + flag_off;
-    info->CpuReserved = cpu;
-    info->ContextFlag = cflag;
-    info->Machine = c.Machine;
-    info->CpuAreaEnd = (void **)info->ContextEx + 1;
+    WOW64_CPU_AREA_INFO_ out = {};
+    out.Context = align_up((uintptr_t)(cpu + 1), align);
+    out.ContextEx = align_up((uintptr_t)out.Context + ctx_sz, (ULONG)sizeof(void *));
+    out.ContextFlagsLocation = (BYTE *)out.Context + flag_off;
+    out.CpuReserved = cpu;
+    out.ContextFlag = cflag;
+    out.Machine = c.Machine;
+    out.CpuAreaEnd = (void **)out.ContextEx + 1;
+    if (!tt_poke_copy(info, &out, sizeof(out))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -2566,9 +2721,10 @@ static WINAPI NTSTATUS tt_RtlWow64GetCurrentCpuArea(USHORT *machine, void **ctx,
     if (machine && !tt_mem_writable(machine, sizeof(*machine))) return ST_ACCESS_VIOLATION;
     if (ctx && !tt_mem_writable(ctx, sizeof(*ctx))) return ST_ACCESS_VIOLATION;
     if (ctx_ex && !tt_mem_writable(ctx_ex, sizeof(*ctx_ex))) return ST_ACCESS_VIOLATION;
-    if (machine) *machine = 0;
-    if (ctx) *ctx = nullptr;
-    if (ctx_ex) *ctx_ex = nullptr;
+    USHORT z16 = 0;
+    if (machine && !tt_poke_copy(machine, &z16, sizeof(z16))) return ST_ACCESS_VIOLATION;
+    if (ctx && !tt_poke(ctx, (void *)nullptr)) return ST_ACCESS_VIOLATION;
+    if (ctx_ex && !tt_poke(ctx_ex, (void *)nullptr)) return ST_ACCESS_VIOLATION;
     /* Native x64 / standalone i386 threads have no WOW64 CPU area */
     return ST_NOT_SUPPORTED;
 }
@@ -2591,16 +2747,20 @@ static WINAPI BOOLEAN tt_RtlIsNameLegalDOS8Dot3(const UNICODE_STRING *unicode, S
     char local_buf[16] = {};
     STRING_ local_oem = {};
     local_oem.Length = 0; local_oem.MaximumLength = 12; local_oem.Buffer = local_buf;
-    STRING_ *use_oem = oem ? oem : &local_oem;
+    STRING_ oem_snap = {};
     if (oem) {
         if (!tt_probe_write_range(oem, sizeof(STRING_), &st)) return FALSE;
         if (u2oem(oem, unicode, FALSE) != ST_SUCCESS) return FALSE;
+        if (!tt_peek_copy(&oem_snap, oem, sizeof(oem_snap))) return FALSE;
+        if (oem_snap.Length == 0 || oem_snap.Length > 12 || !oem_snap.Buffer) return FALSE;
+        if (!tt_peek_copy(local_buf, oem_snap.Buffer, oem_snap.Length)) return FALSE;
+        local_oem.Length = oem_snap.Length;
     } else {
         if (tt_rtl_upcase_ustr_to_counted_oem_internal(&local_oem, unicode, FALSE) != ST_SUCCESS) return FALSE;
     }
-    if (use_oem->Length == 0 || use_oem->Length > 12) return FALSE;
-    char *s = use_oem->Buffer;
-    USHORT n = use_oem->Length;
+    if (local_oem.Length == 0 || local_oem.Length > 12) return FALSE;
+    char *s = local_buf;
+    USHORT n = local_oem.Length;
     /* the name was upcased, but a best fit can still give a lowercase letter ("\u00AE" -> 'r' in 437): the OEM name is
      * uppercase ('R', Win11 26100); a DBCS trail byte stays */
     const cp_table *ot = tt_cp_find(tt_oemcp);
@@ -2608,6 +2768,7 @@ static WINAPI BOOLEAN tt_RtlIsNameLegalDOS8Dot3(const UNICODE_STRING *unicode, S
         if (ot && ot->maxchar == 2 && tt_cp_lead(ot, (unsigned char)s[i])) { i++; continue; }
         if (s[i] >= 'a' && s[i] <= 'z') s[i] = (char)(s[i] - 32);
     }
+    if (oem && !tt_poke_copy(oem_snap.Buffer, local_buf, n)) return FALSE;
     if (s[0] == '.') {
         if (n == 1 || (n == 2 && s[1] == '.')) {
             if (spaces) tt_probe_write_val(spaces, (BOOLEAN)FALSE, &st);
@@ -2671,17 +2832,20 @@ static WINAPI void *tt_RtlAddressInSectionTable(const void *nt_hdr, void *base, 
     NTSTATUS st = ST_SUCCESS;
     if (!nt_hdr || !base) return nullptr;
     if (!tt_probe_read_range(nt_hdr, 24, &st)) return nullptr;
-    const BYTE *h = (const BYTE *)nt_hdr;
+    BYTE hdr[24] = {};
+    if (!tt_peek_copy(hdr, nt_hdr, sizeof(hdr))) return nullptr;
     USHORT nsec = 0, opt_sz = 0;
-    memcpy(&nsec, h + 6, 2);
-    memcpy(&opt_sz, h + 20, 2);
-    const BYTE *sec = h + 24 + opt_sz;
+    memcpy(&nsec, hdr + 6, 2);
+    memcpy(&opt_sz, hdr + 20, 2);
+    const BYTE *sec = (const BYTE *)nt_hdr + 24 + opt_sz;
     if (nsec && !tt_probe_read_range(sec, (size_t)nsec * 40, &st)) return nullptr;
     for (USHORT i = 0; i < nsec; i++, sec += 40) {
+        BYTE sh[40] = {};
+        if (!tt_peek_copy(sh, sec, sizeof(sh))) return nullptr;
         DWORD vaddr = 0, rsize = 0, rptr = 0;
-        memcpy(&vaddr, sec + 12, 4);
-        memcpy(&rsize, sec + 16, 4);
-        memcpy(&rptr,  sec + 20, 4);
+        memcpy(&vaddr, sh + 12, 4);
+        memcpy(&rsize, sh + 16, 4);
+        memcpy(&rptr,  sh + 20, 4);
         if (rva >= vaddr && rva - vaddr < rsize) {
             return (BYTE *)base + rptr + (rva - vaddr);
         }
@@ -2736,7 +2900,7 @@ static WINAPI void tt_RtlPushFrame(TEB_ACTIVE_FRAME_ *frame)
     tt_thread *t = tt_current();
     if (!t || !t->teb) return;
     TEB_ACTIVE_FRAME_ **slot = (TEB_ACTIVE_FRAME_ **)((BYTE *)t->teb + TEB_ACTIVE_FRAME_OFF);
-    frame->Previous = *slot;
+    if (!tt_poke(&frame->Previous, *slot)) return;
     *slot = frame;
 }
 
@@ -2747,7 +2911,9 @@ static WINAPI void tt_RtlPopFrame(TEB_ACTIVE_FRAME_ *frame)
     tt_thread *t = tt_current();
     if (!t || !t->teb) return;
     TEB_ACTIVE_FRAME_ **slot = (TEB_ACTIVE_FRAME_ **)((BYTE *)t->teb + TEB_ACTIVE_FRAME_OFF);
-    *slot = frame->Previous;
+    void *prev = nullptr;
+    if (!tt_peek_ptr(&frame->Previous, &prev)) return;
+    *slot = (TEB_ACTIVE_FRAME_ *)prev;
 }
 
 static WINAPI TEB_ACTIVE_FRAME_ *tt_RtlGetFrame(void)
@@ -2852,9 +3018,10 @@ static WINAPI NTSTATUS tt_RtlInitializeNtUserPfn(const void *procsA, ULONG sizeA
     NTUSER_PFN_TABLES_ *t = ensure_ntuser_pfn_tables();
     if (!t) return ST_NO_MEMORY;
     NTUSER_PFN_TABLES_ snap = {};
-    memcpy(snap.procsA, procsA, sizeA);
-    memcpy(snap.procsW, procsW, sizeW);
-    memcpy(snap.workers, workers, sizeWkr);
+    if (!tt_peek_copy(snap.procsA, procsA, sizeA) ||
+        !tt_peek_copy(snap.procsW, procsW, sizeW) ||
+        !tt_peek_copy(snap.workers, workers, sizeWkr))
+        return ST_ACCESS_VIOLATION;
     pthread_mutex_lock(&g_ntuser_pfn.lock);
     if (g_ntuser_pfn.initialized) { pthread_mutex_unlock(&g_ntuser_pfn.lock); return ST_INVALID_PARAMETER; }
     memcpy(t->procsA, snap.procsA, sizeA);
@@ -2914,14 +3081,13 @@ static WINAPI DWORD tt_RtlConvertDeviceFamilyInfoToString(DWORD *family_sz, DWOR
     DWORD need_f = sizeof(kDesktop);
     DWORD need_d = sizeof(kUnknown);
     if (fsz < need_f || dsz < need_d) {
-        if (!tt_probe_write_val(family_sz, need_f, &st) || !tt_probe_write_val(form_sz, need_d, &st)) return (DWORD)st;
+        if (!tt_poke(family_sz, need_f) || !tt_poke(form_sz, need_d)) return (DWORD)ST_ACCESS_VIOLATION;
         return (DWORD)ST_BUFFER_TOO_SMALL;
     }
     if (!family || !form) return (DWORD)ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(family, need_f, &st) || !tt_probe_write_range(form, need_d, &st)) return (DWORD)st;
-    memcpy(family, kDesktop, need_f);
-    memcpy(form, kUnknown, need_d);
-    if (!tt_probe_write_val(family_sz, need_f, &st) || !tt_probe_write_val(form_sz, need_d, &st)) return (DWORD)st;
+    if (!tt_poke_copy(family, kDesktop, need_f) || !tt_poke_copy(form, kUnknown, need_d)) return (DWORD)ST_ACCESS_VIOLATION;
+    if (!tt_poke(family_sz, need_f) || !tt_poke(form_sz, need_d)) return (DWORD)ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -2974,8 +3140,7 @@ static WINAPI void tt_RtlAssert(void *failed_assertion, void *file_name, ULONG l
     auto safe_copy = [](const void *src, char *dst, size_t cap, const char *fallback) {
         if (!src) { snprintf(dst, cap, "%s", fallback); return; }
         size_t n = 0;
-        if (!tt_safe_strnlen(src, 1, cap - 1, &n)) { snprintf(dst, cap, "<bad-ptr>"); return; }
-        memcpy(dst, src, n);
+        if (!tt_safe_strnlen(src, 1, cap - 1, &n) || (n && !tt_peek_copy(dst, src, n))) { snprintf(dst, cap, "<bad-ptr>"); return; }
         dst[n] = 0;
     };
     char a_buf[128], f_buf[128], m_buf[128];

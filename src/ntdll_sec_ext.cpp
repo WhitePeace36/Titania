@@ -103,7 +103,7 @@ static bool probe_acl_snap(const ACL_ *acl, bool write, ACL_ *hdr_out, NTSTATUS 
               : !tt_probe_read_range(acl, sizeof(ACL_), st))
         return false;
     ACL_ hdr = {};
-    tt_read_once(hdr, acl);
+    if (!tt_peek_copy(&hdr, acl, sizeof(hdr))) { *st = ST_ACCESS_VIOLATION; return false; }
     if (hdr.AclSize < sizeof(ACL_)) { *st = ST_INVALID_ACL; return false; }
     if (write ? !tt_probe_write_range((void *)acl, hdr.AclSize, st)
               : !tt_probe_read_range(acl, hdr.AclSize, st))
@@ -112,18 +112,30 @@ static bool probe_acl_snap(const ACL_ *acl, bool write, ACL_ *hdr_out, NTSTATUS 
     return true;
 }
 
-static BYTE *acl_end_snap(ACL_ *acl, const ACL_ &hdr)
+static BYTE *acl_end_snap(ACL_ *acl, const ACL_ &hdr, bool *fault = nullptr)
 {
+    if (fault) *fault = false;
     if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || hdr.AclSize < sizeof(ACL_)) return nullptr;
     BYTE *p = (BYTE *)acl + sizeof(ACL_), *lim = (BYTE *)acl + hdr.AclSize;
     for (WORD i = 0; i < hdr.AceCount; i++) {
         if ((size_t)(lim - p) < sizeof(ACE_HDR_)) return nullptr;
         WORD sz = 0;
-        tt_read_once(sz, p + 2);
+        if (!tt_peek_u16(p + 2, &sz)) { if (fault) *fault = true; return nullptr; }
         if (sz < sizeof(ACE_HDR_) || (size_t)(lim - p) < sz) return nullptr;
         p += sz;
     }
     return p;
+}
+
+static bool acl_snap_ok(const ACL_ *acl, const ACL_ &h, NTSTATUS *st)
+{
+    if (h.AclSize < sizeof(ACL_)) { if (st) *st = ST_INVALID_ACL; return false; }
+    std::vector<BYTE> asnap;
+    if (!tt::try_vec_grow(asnap, h.AclSize)) { if (st) *st = ST_NO_MEMORY; return false; }
+    asnap.resize(h.AclSize);
+    if (!tt_peek_copy(asnap.data(), acl, h.AclSize)) { if (st) *st = ST_ACCESS_VIOLATION; return false; }
+    if (!acl_ok((const ACL_ *)asnap.data(), h)) { if (st) *st = ST_INVALID_ACL; return false; }
+    return true;
 }
 
 static bool snap_sid_read(const void *sid, sid_buf &out, DWORD *len_out, NTSTATUS *st)
@@ -145,20 +157,24 @@ static NTSTATUS rtl_add_std_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, c
     if (!probe_acl_snap(acl, true, &hdr, &st)) return st;
     if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || rev < 2 || rev > 4) return ST_REVISION_MISMATCH;
     if (flags & ~0xDFu) return ST_INVALID_PARAMETER;
-    BYTE *e = acl_end_snap(acl, hdr);
-    if (!e) return ST_INVALID_ACL;
+    bool fault = false;
+    BYTE *e = acl_end_snap(acl, hdr, &fault);
+    if (!e) return fault ? ST_ACCESS_VIOLATION : ST_INVALID_ACL;
     if (hdr.AceCount == 0xFFFFu) return ST_ALLOTTED_SPACE_EXCEEDED;
     DWORD ace_len = 8u + slen;
     size_t used = (size_t)(e - (BYTE *)acl);
     if (ace_len > (size_t)hdr.AclSize - used) return ST_ALLOTTED_SPACE_EXCEEDED;
-    e[0] = type;
-    e[1] = (BYTE)flags;
+    BYTE ace[128] = {};
+    ace[0] = type;
+    ace[1] = (BYTE)flags;
     WORD wl = (WORD)ace_len;
-    memcpy(e + 2, &wl, 2);
-    memcpy(e + 4, &mask, 4);
-    memcpy(e + 8, sid_local.b, slen);
-    if (rev > hdr.AclRevision) acl->AclRevision = (BYTE)rev;
-    acl->AceCount = (WORD)(hdr.AceCount + 1);
+    memcpy(ace + 2, &wl, 2);
+    memcpy(ace + 4, &mask, 4);
+    memcpy(ace + 8, sid_local.b, slen);
+    if (!tt_poke_copy(e, ace, ace_len)) return ST_ACCESS_VIOLATION;
+    if (rev > hdr.AclRevision) hdr.AclRevision = (BYTE)rev;
+    hdr.AceCount = (WORD)(hdr.AceCount + 1);
+    if (!tt_poke_copy(acl, &hdr, sizeof(hdr))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -172,14 +188,17 @@ static NTSTATUS rtl_add_obj_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask,
     DWORD slen = 0;
     if (!snap_sid_read(sid, sid_local, &slen, &st)) return st;
     GUID ot_local = {}, it_local = {};
-    if (obj_type && !tt_probe_read_val(obj_type, &ot_local, &st)) return st;
-    if (inh_type && !tt_probe_read_val(inh_type, &it_local, &st)) return st;
+    if (obj_type && (!tt_probe_read_range(obj_type, sizeof(GUID), &st) || !tt_peek_copy(&ot_local, obj_type, sizeof(GUID))))
+        return st ? st : ST_ACCESS_VIOLATION;
+    if (inh_type && (!tt_probe_read_range(inh_type, sizeof(GUID), &st) || !tt_peek_copy(&it_local, inh_type, sizeof(GUID))))
+        return st ? st : ST_ACCESS_VIOLATION;
     ACL_ hdr = {};
     if (!probe_acl_snap(acl, true, &hdr, &st)) return st;
     if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || rev < 4 || rev > 4) return ST_REVISION_MISMATCH;
     if (flags & ~0xDFu) return ST_INVALID_PARAMETER;
-    BYTE *e = acl_end_snap(acl, hdr);
-    if (!e) return ST_INVALID_ACL;
+    bool fault = false;
+    BYTE *e = acl_end_snap(acl, hdr, &fault);
+    if (!e) return fault ? ST_ACCESS_VIOLATION : ST_INVALID_ACL;
     if (hdr.AceCount == 0xFFFFu) return ST_ALLOTTED_SPACE_EXCEEDED;
     DWORD obj_flags = 0;
     DWORD extra = 0;
@@ -193,39 +212,73 @@ static NTSTATUS rtl_add_obj_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask,
     DWORD ace_len = 12u + extra + slen;
     size_t used = (size_t)(e - (BYTE *)acl);
     if (ace_len > (size_t)hdr.AclSize - used) return ST_ALLOTTED_SPACE_EXCEEDED;
-    e[0] = type;
-    e[1] = (BYTE)flags;
+    BYTE ace[128] = {};
+    ace[0] = type;
+    ace[1] = (BYTE)flags;
     WORD wl = (WORD)ace_len;
-    memcpy(e + 2, &wl, 2);
-    memcpy(e + 4, &mask, 4);
-    memcpy(e + 8, &obj_flags, 4);
-    BYTE *p = e + 12;
+    memcpy(ace + 2, &wl, 2);
+    memcpy(ace + 4, &mask, 4);
+    memcpy(ace + 8, &obj_flags, 4);
+    BYTE *p = ace + 12;
     if (obj_type) { memcpy(p, &ot_local, sizeof(GUID)); p += sizeof(GUID); }
     if (inh_type) { memcpy(p, &it_local, sizeof(GUID)); p += sizeof(GUID); }
     memcpy(p, sid_local.b, slen);
-    if (rev > hdr.AclRevision) acl->AclRevision = (BYTE)rev;
-    acl->AceCount = (WORD)(hdr.AceCount + 1);
+    if (!tt_poke_copy(e, ace, ace_len)) return ST_ACCESS_VIOLATION;
+    if (rev > hdr.AclRevision) hdr.AclRevision = (BYTE)rev;
+    hdr.AceCount = (WORD)(hdr.AceCount + 1);
+    if (!tt_poke_copy(acl, &hdr, sizeof(hdr))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
-static NTSTATUS sd_check_settable(SD_ *sd)
+static NTSTATUS sd_check_settable(SD_ *sd, SD_ *snap_out = nullptr)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!sd) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(sd, sizeof(SD_), &st)) return st;
-    if (sd->Revision != 1) return ST_UNKNOWN_REVISION;
-    if (sd->Control & SE_SELF_RELATIVE_) return ST_INVALID_SECURITY_DESCR;
+    SD_ cur = {};
+    if (!tt_peek_copy(&cur, sd, sizeof(cur))) return ST_ACCESS_VIOLATION;
+    if (cur.Revision != 1) return ST_UNKNOWN_REVISION;
+    if (cur.Control & SE_SELF_RELATIVE_) return ST_INVALID_SECURITY_DESCR;
+    if (snap_out) *snap_out = cur;
     return ST_SUCCESS;
 }
 
-static NTSTATUS sd_check_readable(const SD_ *sd)
+static NTSTATUS sd_check_readable(const SD_ *sd, SD_ *snap_out = nullptr)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!sd) return ST_INVALID_PARAMETER;
     if (!tt_probe_read_range(sd, sizeof(SD_REL_), &st)) return st;
-    if (sd->Revision != 1) return ST_UNKNOWN_REVISION;
-    if (!(sd->Control & SE_SELF_RELATIVE_) && !tt_probe_read_range(sd, sizeof(SD_), &st)) return st;
+    SD_REL_ rel = {};
+    if (!tt_peek_copy(&rel, sd, sizeof(rel))) return ST_ACCESS_VIOLATION;
+    if (rel.Revision != 1) return ST_UNKNOWN_REVISION;
+    if (rel.Control & SE_SELF_RELATIVE_) {
+        if (snap_out) {
+            memset(snap_out, 0, sizeof(*snap_out));
+            memcpy(snap_out, &rel, sizeof(rel));
+        }
+        return ST_SUCCESS;
+    }
+    if (!tt_probe_read_range(sd, sizeof(SD_), &st)) return st;
+    if (snap_out && !tt_peek_copy(snap_out, sd, sizeof(SD_))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
+}
+
+static void sd_parts_from_snap(const SD_ *sd, const SD_ &snap, void **o, void **g, void **s, void **d)
+{
+    if (snap.Control & SE_SELF_RELATIVE_) {
+        SD_REL_ r = {};
+        memcpy(&r, &snap, sizeof(r));
+        const BYTE *b = (const BYTE *)sd;
+        *o = r.Owner ? (void *)(b + r.Owner) : nullptr;
+        *g = r.Group ? (void *)(b + r.Group) : nullptr;
+        *s = (r.Control & SE_SACL_PRESENT_) && r.Sacl ? (void *)(b + r.Sacl) : nullptr;
+        *d = (r.Control & SE_DACL_PRESENT_) && r.Dacl ? (void *)(b + r.Dacl) : nullptr;
+    } else {
+        *o = snap.Owner;
+        *g = snap.Group;
+        *s = (snap.Control & SE_SACL_PRESENT_) ? snap.Sacl : nullptr;
+        *d = (snap.Control & SE_DACL_PRESENT_) ? snap.Dacl : nullptr;
+    }
 }
 
 /* a private copy of a valid descriptor; false: it is not valid */
@@ -247,8 +300,12 @@ static ULONG parts_size(const sd_view &v)
     return n;
 }
 /* sizeof(SD_REL_) + parts_size bytes: the header, then SACL, DACL, owner, group (canonical Win11 order) padded to 4 bytes */
-static void put_relative(SD_ *dst, const sd_snap &v)
+static NTSTATUS put_relative(SD_ *dst, const sd_snap &v)
 {
+    const ULONG total = (ULONG)sizeof(SD_REL_) + parts_size(v);
+    std::vector<BYTE> out;
+    if (!tt::try_vec_grow(out, total)) return ST_NO_MEMORY;
+    out.assign(total, 0);
     SD_REL_ r = {};
     r.Revision = 1;
     r.Sbz1 = v.sbz1;
@@ -260,11 +317,11 @@ static void put_relative(SD_ *dst, const sd_snap &v)
         const ULONG n = part_size(v, i);
         if (!n) continue;
         *off[i] = at;
-        memcpy((BYTE *)dst + at, v.part[i], n);
-        if (n & 3) memset((BYTE *)dst + at + n, 0, align4(n) - n);
+        memcpy(out.data() + at, v.part[i], n);
         at += align4(n);
     }
-    memcpy(dst, &r, sizeof r);
+    memcpy(out.data(), &r, sizeof r);
+    return tt_poke_copy(dst, out.data(), total) ? ST_SUCCESS : ST_ACCESS_VIOLATION;
 }
 
 static NTSTATUS make_self_relative_impl(const SD_ *abs, SD_ *rel, ULONG *len, unsigned any)
@@ -293,8 +350,7 @@ static NTSTATUS make_self_relative_impl(const SD_ *abs, SD_ *rel, ULONG *len, un
         return ST_BUFFER_TOO_SMALL;
     }
     if (!tt_probe_write_range(rel, need, &st)) return st;
-    put_relative(rel, v);   /* (rel may be abs: v is a copy) */
-    return ST_SUCCESS;
+    return put_relative(rel, v);   /* (rel may be abs: v is a copy) */
 }
 
 } // namespace
@@ -309,8 +365,9 @@ static WINAPI DWORD tt_RtlLengthRequiredSid(DWORD subauth_count)
 static WINAPI DWORD tt_RtlLengthSid(const void *sid)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!sid || !tt_probe_read_range(sid, 2, &st)) return 0;
-    return 8u + (DWORD)((const BYTE *)sid)[1] * 4u;
+    BYTE hdr[2] = {};
+    if (!sid || !tt_probe_read_range(sid, 2, &st) || !tt_peek_copy(hdr, sid, 2)) return 0;
+    return 8u + (DWORD)hdr[1] * 4u;
 }
 
 static WINAPI BOOLEAN tt_RtlValidSid(const void *sid)
@@ -319,8 +376,8 @@ static WINAPI BOOLEAN tt_RtlValidSid(const void *sid)
     /* Win11 26100: RtlValidSid validates low nibble (Revision & 0xF) == 1 and SubAuthorityCount <= 15,
      * while RtlConvertSidToUnicodeString/sid_copy still require exact Revision == 1. */
     if (!sid || !tt_probe_read_range(sid, 2, &st)) return FALSE;
-    BYTE hdr[2];
-    tt_read_once(hdr, sid);
+    BYTE hdr[2] = {};
+    if (!tt_peek_copy(hdr, sid, 2)) return FALSE;
     if ((hdr[0] & 0x0Fu) != 1u || hdr[1] > 15u) return FALSE;
     if (!tt_probe_read_range(sid, 8u + 4u * (size_t)hdr[1], &st)) return FALSE;
     return TRUE;
@@ -334,11 +391,11 @@ static WINAPI NTSTATUS tt_RtlInitializeSid(void *sid, const BYTE *auth, BYTE cou
     DWORD need = 8u + (DWORD)count * 4u;
     if (!tt_probe_write_range(sid, need, &st)) return st;
     if (!tt_probe_read_range(auth, 6, &st)) return st;
-    BYTE *b = (BYTE *)sid;
-    b[0] = 1;
-    b[1] = count;
-    memcpy(b + 2, auth, 6);
-    if (count) memset(b + 8, 0, (size_t)count * 4u);
+    BYTE out[68] = {};
+    out[0] = 1;
+    out[1] = count;
+    if (!tt_peek_copy(out + 2, auth, 6)) return ST_ACCESS_VIOLATION;
+    if (!tt_poke_copy(sid, out, need)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -347,16 +404,18 @@ static WINAPI NTSTATUS tt_RtlAllocateAndInitializeSid(const BYTE *auth, BYTE cou
 {
     NTSTATUS st = ST_SUCCESS;
     if (!out) return ST_INVALID_PARAMETER;
-    if (!tt_probe_write_val(out, (void *)nullptr, &st)) return st;
+    if (!tt_probe_write_range(out, sizeof(*out), &st) || !tt_poke(out, (void *)nullptr)) return st ? st : ST_ACCESS_VIOLATION;
     if (count > 8) return ST_INVALID_SID;
     if (!auth) return ST_INVALID_PARAMETER;
     if (!tt_probe_read_range(auth, 6, &st)) return st;
+    BYTE ab[6] = {};
+    if (!tt_peek_copy(ab, auth, 6)) return ST_ACCESS_VIOLATION;
     DWORD need = 8u + (DWORD)count * 4u;
     BYTE *b = (BYTE *)tt_heap_alloc(need, true);
     if (!b) return ST_NO_MEMORY;
     b[0] = 1;
     b[1] = count;
-    memcpy(b + 2, auth, 6);
+    memcpy(b + 2, ab, 6);
     DWORD subs[8] = { s0, s1, s2, s3, s4, s5, s6, s7 };
     if (count) memcpy(b + 8, subs, (size_t)count * 4u);
     if (!tt_poke(out, (void *)b)) { tt_heap_free(b); return ST_ACCESS_VIOLATION; }
@@ -373,23 +432,21 @@ static WINAPI BOOLEAN tt_RtlEqualSid(const void *s1, const void *s2)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!s1 || !s2) return FALSE;
-    if (!probe_sid_read(s1, &st) || !probe_sid_read(s2, &st)) return FALSE;
-    return sid_eq(s1, s2) ? TRUE : FALSE;
+    sid_buf a, b;
+    if (!sid_copy(a, s1, &st) || !sid_copy(b, s2, &st)) return FALSE;
+    return sid_eq(a.b, b.b) ? TRUE : FALSE;
 }
 
 static WINAPI BOOLEAN tt_RtlEqualPrefixSid(const void *s1, const void *s2)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!s1 || !s2) return FALSE;
-    if (!probe_sid_read(s1, &st) || !probe_sid_read(s2, &st)) return FALSE;
-    if (!sid_valid(s1) || !sid_valid(s2)) return FALSE;
-    const BYTE *a = (const BYTE *)s1, *b = (const BYTE *)s2;
-    BYTE ha[2], hb[2];
-    tt_read_once(ha, a); tt_read_once(hb, b);
-    if (ha[0] != hb[0] || ha[1] != hb[1]) return FALSE;
-    if (ha[1] == 0 || ha[1] > 15) return FALSE;
-    if (memcmp(a + 2, b + 2, 6) != 0) return FALSE;
-    if (ha[1] > 1 && memcmp(a + 8, b + 8, (size_t)(ha[1] - 1) * 4u) != 0) return FALSE;
+    sid_buf a, b;
+    if (!sid_copy(a, s1, &st) || !sid_copy(b, s2, &st)) return FALSE;
+    if (a.b[0] != b.b[0] || a.b[1] != b.b[1]) return FALSE;
+    if (a.b[1] == 0 || a.b[1] > 15) return FALSE;
+    if (memcmp(a.b + 2, b.b + 2, 6) != 0) return FALSE;
+    if (a.b[1] > 1 && memcmp(a.b + 8, b.b + 8, (size_t)(a.b[1] - 1) * 4u) != 0) return FALSE;
     return TRUE;
 }
 
@@ -402,7 +459,7 @@ static WINAPI NTSTATUS tt_RtlCopySid(DWORD len, void *dst, const void *src)
     if (len < need) return ST_BUFFER_TOO_SMALL;
     if (!dst) return ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(dst, need, &st)) return st;
-    memcpy(dst, sb.b, need);
+    if (!tt_poke_copy(dst, sb.b, need)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -449,13 +506,22 @@ static WINAPI NTSTATUS tt_RtlConvertSidToUnicodeString(UNICODE_STRING *str, cons
         if (!tt_poke_copy(str, &cur, sizeof(cur))) { tt_heap_free(buf); free(s); return ST_ACCESS_VIOLATION; }
     } else {
         cur.Length = (USHORT)bytes_no_nul;
-        str->Length = cur.Length;
+        if (!tt_poke_copy(&str->Length, &cur.Length, sizeof(cur.Length))) { free(s); return ST_ACCESS_VIOLATION; }
         if (cur.MaximumLength < bytes_no_nul) { free(s); return ST_BUFFER_OVERFLOW; }
         if (!cur.Buffer) { free(s); return ST_ACCESS_VIOLATION; }
         DWORD copy_bytes = cur.MaximumLength >= bytes_with_nul ? bytes_with_nul : bytes_no_nul;
         if (!tt_probe_write_range(cur.Buffer, copy_bytes, &st)) { free(s); return st; }
-        for (size_t i = 0; i < n; i++) cur.Buffer[i] = (WCHAR)(unsigned char)s[i];
-        if (cur.MaximumLength >= bytes_with_nul) cur.Buffer[n] = 0;
+        WCHAR wbuf[256];
+        std::vector<WCHAR> wvec;
+        WCHAR *wp = wbuf;
+        if (n + 1 > sizeof(wbuf) / sizeof(wbuf[0])) {
+            if (!tt::try_vec_grow(wvec, n + 1)) { free(s); return ST_NO_MEMORY; }
+            wvec.resize(n + 1);
+            wp = wvec.data();
+        }
+        for (size_t i = 0; i < n; i++) wp[i] = (WCHAR)(unsigned char)s[i];
+        wp[n] = 0;
+        if (!tt_poke_copy(cur.Buffer, wp, copy_bytes)) { free(s); return ST_ACCESS_VIOLATION; }
     }
     free(s);
     return ST_SUCCESS;
@@ -480,18 +546,23 @@ static WINAPI NTSTATUS tt_RtlCreateServiceSid(const UNICODE_STRING *name, void *
     if (!sid) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(sid, need, &st)) return st;
     size_t wc = u.Length / 2;
-    std::vector<WCHAR> up(wc);
-    for (size_t i = 0; i < wc; i++) up[i] = upcase_w(u.Buffer[i]);
+    std::vector<WCHAR> up;
+    if (wc) {
+        if (!tt::try_vec_grow(up, wc)) return ST_NO_MEMORY;
+        up.resize(wc);
+        if (!tt_peek_copy(up.data(), u.Buffer, wc * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
+        for (size_t i = 0; i < wc; i++) up[i] = upcase_w(up[i]);
+    }
     BYTE hash[20];
     SHA1((const unsigned char *)up.data(), wc * sizeof(WCHAR), hash);
-    BYTE *b = (BYTE *)sid;
-    b[0] = 1;
-    b[1] = (BYTE)kSubCount;
-    b[2] = 0; b[3] = 0; b[4] = 0; b[5] = 0; b[6] = 0; b[7] = 5; /* SECURITY_NT_AUTHORITY */
+    BYTE out_b[32] = {};
+    out_b[0] = 1;
+    out_b[1] = (BYTE)kSubCount;
+    out_b[7] = 5; /* SECURITY_NT_AUTHORITY */
     DWORD base_rid = 80; /* SECURITY_SERVICE_ID_BASE_RID */
-    memcpy(b + 8, &base_rid, 4);
-    memcpy(b + 12, hash, 20);
-    if (!tt_probe_write_val(len, need, &st)) return st;
+    memcpy(out_b + 8, &base_rid, 4);
+    memcpy(out_b + 12, hash, 20);
+    if (!tt_poke_copy(sid, out_b, need) || !tt_poke(len, need)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -507,25 +578,29 @@ static WINAPI NTSTATUS tt_RtlDeriveCapabilitySidsFromName(const UNICODE_STRING *
     if (!tt_probe_write_range(cap_group_sid, kGroupLen, &st)) return st;
     if (!tt_probe_write_range(cap_sid, kCapLen, &st)) return st;
     size_t wc = u.Length / 2;
-    std::vector<WCHAR> up(wc);
-    for (size_t i = 0; i < wc; i++) up[i] = upcase_w(u.Buffer[i]);
+    std::vector<WCHAR> up;
+    if (wc) {
+        if (!tt::try_vec_grow(up, wc)) return ST_NO_MEMORY;
+        up.resize(wc);
+        if (!tt_peek_copy(up.data(), u.Buffer, wc * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
+        for (size_t i = 0; i < wc; i++) up[i] = upcase_w(up[i]);
+    }
     BYTE hash[32];
     SHA256((const unsigned char *)up.data(), wc * sizeof(WCHAR), hash);
     /* Capability SID: S-1-15-3-1024-<hash[0..7]> */
-    BYTE *cs = (BYTE *)cap_sid;
-    cs[0] = 1; cs[1] = 10;
-    cs[2] = 0; cs[3] = 0; cs[4] = 0; cs[5] = 0; cs[6] = 0; cs[7] = 15; /* SECURITY_APP_PACKAGE_AUTHORITY */
+    BYTE cs[kCapLen] = {};
+    cs[0] = 1; cs[1] = 10; cs[7] = 15; /* SECURITY_APP_PACKAGE_AUTHORITY */
     DWORD c0 = 3, c1 = 1024;
     memcpy(cs + 8, &c0, 4);
     memcpy(cs + 12, &c1, 4);
     memcpy(cs + 16, hash, 32);
     /* Capability group SID: S-1-5-32-<hash[0..7]> */
-    BYTE *gs = (BYTE *)cap_group_sid;
-    gs[0] = 1; gs[1] = 9;
-    gs[2] = 0; gs[3] = 0; gs[4] = 0; gs[5] = 0; gs[6] = 0; gs[7] = 5; /* SECURITY_NT_AUTHORITY */
+    BYTE gs[kGroupLen] = {};
+    gs[0] = 1; gs[1] = 9; gs[7] = 5; /* SECURITY_NT_AUTHORITY */
     DWORD g0 = 32; /* SECURITY_BUILTIN_DOMAIN_RID */
     memcpy(gs + 8, &g0, 4);
     memcpy(gs + 12, hash, 32);
+    if (!tt_poke_copy(cap_sid, cs, kCapLen) || !tt_poke_copy(cap_group_sid, gs, kGroupLen)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -557,7 +632,22 @@ static WINAPI void tt_RtlCopyLuidAndAttributesArray(ULONG count, const LUID_ATTR
     size_t bytes = (size_t)count * sizeof(LUID_ATTR_);
     if (!tt_probe_read_range(src, bytes, &st)) return;
     if (!tt_probe_write_range(dst, bytes, &st)) return;
-    memmove(dst, src, bytes);
+    BYTE chunk[4096];
+    const BYTE *sp = (const BYTE *)src;
+    BYTE *dp = (BYTE *)dst;
+    if (dp <= sp || (uintptr_t)(dp - sp) >= bytes) {
+        for (size_t off = 0; off < bytes; ) {
+            size_t n = (bytes - off) < sizeof(chunk) ? (bytes - off) : sizeof(chunk);
+            if (!tt_peek_copy(chunk, sp + off, n) || !tt_poke_copy(dp + off, chunk, n)) return;
+            off += n;
+        }
+    } else {
+        for (size_t rem = bytes; rem > 0; ) {
+            size_t n = rem < sizeof(chunk) ? rem : sizeof(chunk);
+            rem -= n;
+            if (!tt_peek_copy(chunk, sp + rem, n) || !tt_poke_copy(dp + rem, chunk, n)) return;
+        }
+    }
 }
 
 static WINAPI BOOLEAN tt_RtlAreAllAccessesGranted(DWORD granted, DWORD desired)
@@ -592,9 +682,10 @@ static WINAPI NTSTATUS tt_RtlCreateAcl(ACL_ *acl, DWORD len, DWORD rev)
     if (len > 0xFFFCu) return ST_INVALID_PARAMETER;
     len &= ~3u;
     if (!tt_probe_write_range(acl, len, &st)) return st;
-    memset(acl, 0, sizeof(ACL_));
-    acl->AclRevision = (BYTE)rev;
-    acl->AclSize = (WORD)len;
+    ACL_ a = {};
+    a.AclRevision = (BYTE)rev;
+    a.AclSize = (WORD)len;
+    if (!tt_poke_copy(acl, &a, sizeof(a))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -602,7 +693,7 @@ static WINAPI BOOLEAN tt_RtlValidAcl(const ACL_ *acl)
 {
     NTSTATUS st = ST_SUCCESS;
     ACL_ h;
-    return probe_acl_snap(acl, false, &h, &st) && acl_ok(acl, h) ? TRUE : FALSE;
+    return probe_acl_snap(acl, false, &h, &st) && acl_snap_ok(acl, h, &st) ? TRUE : FALSE;
 }
 
 static WINAPI BOOLEAN tt_RtlFirstFreeAce(ACL_ *acl, void **ace)
@@ -654,13 +745,16 @@ static WINAPI NTSTATUS tt_RtlAddAce(ACL_ *acl, DWORD rev, DWORD start, const voi
         off += sz;
         add_cnt++;
     }
-    BYTE *base = (BYTE *)acl, *p = base + sizeof(ACL_), *lim = base + hdr.AclSize;
+    std::vector<BYTE> acl_snap;
+    if (!tt::try_vec_grow(acl_snap, hdr.AclSize)) return ST_NO_MEMORY;
+    acl_snap.resize(hdr.AclSize);
+    if (!tt_peek_copy(acl_snap.data(), acl, hdr.AclSize)) return ST_ACCESS_VIOLATION;
+    BYTE *base = acl_snap.data(), *p = base + sizeof(ACL_), *lim = base + hdr.AclSize;
     BYTE *ins = nullptr;
     for (WORD i = 0; i < hdr.AceCount; i++) {
         if (i == start) ins = p;
         if ((size_t)(lim - p) < sizeof(ACE_HDR_)) return ST_INVALID_ACL;
-        WORD sz = 0;
-        tt_read_once(sz, p + 2);
+        WORD sz = tt_rd16_le(p + 2);
         if (sz < sizeof(ACE_HDR_) || (size_t)(lim - p) < sz) return ST_INVALID_ACL;
         p += sz;
     }
@@ -671,8 +765,10 @@ static WINAPI NTSTATUS tt_RtlAddAce(ACL_ *acl, DWORD rev, DWORD start, const voi
         memmove(ins + list_len, ins, (size_t)(p - ins));
         memcpy(ins, src, list_len);
     }
-    acl->AceCount = (WORD)(hdr.AceCount + add_cnt);
-    if (rev > hdr.AclRevision) acl->AclRevision = (BYTE)rev;
+    hdr.AceCount = (WORD)(hdr.AceCount + add_cnt);
+    if (rev > hdr.AclRevision) hdr.AclRevision = (BYTE)rev;
+    memcpy(base, &hdr, sizeof(hdr));
+    if (!tt_poke_copy(acl, acl_snap.data(), hdr.AclSize)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -682,13 +778,16 @@ static WINAPI NTSTATUS tt_RtlDeleteAce(ACL_ *acl, DWORD idx)
     ACL_ hdr = {};
     if (!probe_acl_snap(acl, true, &hdr, &st)) return st;
     if (hdr.AclRevision < 2 || hdr.AclRevision > 4) return ST_INVALID_ACL;
-    BYTE *base = (BYTE *)acl, *p = base + sizeof(ACL_), *lim = base + hdr.AclSize;
+    std::vector<BYTE> acl_snap;
+    if (!tt::try_vec_grow(acl_snap, hdr.AclSize)) return ST_NO_MEMORY;
+    acl_snap.resize(hdr.AclSize);
+    if (!tt_peek_copy(acl_snap.data(), acl, hdr.AclSize)) return ST_ACCESS_VIOLATION;
+    BYTE *base = acl_snap.data(), *p = base + sizeof(ACL_), *lim = base + hdr.AclSize;
     BYTE *target = nullptr;
     WORD target_sz = 0;
     for (WORD i = 0; i < hdr.AceCount; i++) {
         if ((size_t)(lim - p) < sizeof(ACE_HDR_)) return ST_INVALID_ACL;
-        WORD sz = 0;
-        tt_read_once(sz, p + 2);
+        WORD sz = tt_rd16_le(p + 2);
         if (sz < sizeof(ACE_HDR_) || (size_t)(lim - p) < sz) return ST_INVALID_ACL;
         if (i == idx) { target = p; target_sz = sz; }
         p += sz;
@@ -697,7 +796,9 @@ static WINAPI NTSTATUS tt_RtlDeleteAce(ACL_ *acl, DWORD idx)
     size_t tail = (size_t)(p - (target + target_sz));
     if (tail) memmove(target, target + target_sz, tail);
     memset(p - target_sz, 0, target_sz);
-    acl->AceCount = (WORD)(hdr.AceCount - 1);
+    hdr.AceCount = (WORD)(hdr.AceCount - 1);
+    memcpy(base, &hdr, sizeof(hdr));
+    if (!tt_poke_copy(acl, acl_snap.data(), hdr.AclSize)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -705,7 +806,7 @@ static WINAPI NTSTATUS tt_RtlGetAce(ACL_ *acl, DWORD idx, void **ace)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!ace) return ST_INVALID_PARAMETER;
-    if (!tt_probe_write_val(ace, (void *)nullptr, &st)) return st;
+    if (!tt_probe_write_range(ace, sizeof(*ace), &st) || !tt_poke(ace, (void *)nullptr)) return st ? st : ST_ACCESS_VIOLATION;
     ACL_ hdr = {};
     if (!acl || !probe_acl_snap(acl, false, &hdr, &st))
         return (st && st != ST_INVALID_ACL) ? st : ST_INVALID_PARAMETER;
@@ -715,13 +816,13 @@ static WINAPI NTSTATUS tt_RtlGetAce(ACL_ *acl, DWORD idx, void **ace)
     for (WORD i = 0; i < hdr.AceCount; i++) {
         if ((size_t)(lim - p) < sizeof(ACE_HDR_)) return ST_INVALID_PARAMETER;
         WORD sz = 0;
-        tt_read_once(sz, p + 2);
+        if (!tt_peek_u16(p + 2, &sz)) return ST_ACCESS_VIOLATION;
         if (sz < sizeof(ACE_HDR_) || (size_t)(lim - p) < sz) return ST_INVALID_PARAMETER;
         if (i == idx) target = p;
         p += sz;
     }
     if (!target) return ST_INVALID_PARAMETER;
-    *ace = target;
+    if (!tt_poke(ace, (void *)target)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -731,12 +832,13 @@ static WINAPI NTSTATUS tt_RtlQueryInformationAcl(ACL_ *acl, void *info, DWORD le
     if (!acl || !info) return ST_INVALID_PARAMETER;
     ACL_ hdr = {};
     if (!probe_acl_snap(acl, false, &hdr, &st)) return st;
-    BYTE *e = acl_end_snap(acl, hdr);
-    if (!e) return ST_INVALID_ACL;
+    bool fault = false;
+    BYTE *e = acl_end_snap(acl, hdr, &fault);
+    if (!e) return fault ? ST_ACCESS_VIOLATION : ST_INVALID_ACL;
     if (cls == 1 /* AclRevisionInformation */) {
         if (len < sizeof(DWORD)) return ST_BUFFER_TOO_SMALL;
         DWORD rev = hdr.AclRevision;
-        if (!tt_probe_write_val((DWORD *)info, rev, &st)) return st;
+        if (!tt_probe_write_range(info, sizeof(DWORD), &st) || !tt_poke((DWORD *)info, rev)) return st ? st : ST_ACCESS_VIOLATION;
         return ST_SUCCESS;
     }
     if (cls == 2 /* AclSizeInformation */) {
@@ -745,8 +847,8 @@ static WINAPI NTSTATUS tt_RtlQueryInformationAcl(ACL_ *acl, void *info, DWORD le
         out[0] = hdr.AceCount;
         out[1] = (DWORD)(e - (BYTE *)acl);
         out[2] = hdr.AclSize >= out[1] ? hdr.AclSize - out[1] : 0;
-        if (!tt_probe_write_range(info, sizeof(out), &st)) return st;
-        memcpy(info, out, sizeof(out));
+        if (!tt_probe_write_range(info, sizeof(out), &st) || !tt_poke_copy(info, out, sizeof(out)))
+            return st ? st : ST_ACCESS_VIOLATION;
         return ST_SUCCESS;
     }
     return ST_INVALID_PARAMETER;
@@ -836,8 +938,9 @@ static WINAPI NTSTATUS tt_RtlCreateSecurityDescriptor(SD_ *sd, DWORD rev)
     if (!sd) return ST_INVALID_PARAMETER;
     if (rev != 1) return ST_UNKNOWN_REVISION;
     if (!tt_probe_write_range(sd, sizeof(SD_), &st)) return st;
-    memset(sd, 0, sizeof(SD_));
-    sd->Revision = 1;
+    SD_ out = {};
+    out.Revision = 1;
+    if (!tt_poke_copy(sd, &out, sizeof(out))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -853,8 +956,8 @@ static WINAPI BOOLEAN tt_RtlValidRelativeSecurityDescriptor(const SD_ *sd, ULONG
     NTSTATUS st = ST_SUCCESS;
     if (!sd || len < sizeof(SD_REL_)) return FALSE;
     if (!tt_probe_read_range(sd, len, &st)) return FALSE;
-    SD_REL_ own;
-    tt_read_once(own, sd);
+    SD_REL_ own = {};
+    if (!tt_peek_copy(&own, sd, sizeof(own))) return FALSE;
     const SD_REL_ *r = &own;
     if (r->Revision != 1 || !(r->Control & SE_SELF_RELATIVE_)) return FALSE;
     if ((info & 1u /* OWNER_SECURITY_INFORMATION */) && !r->Owner) return FALSE;
@@ -862,7 +965,8 @@ static WINAPI BOOLEAN tt_RtlValidRelativeSecurityDescriptor(const SD_ *sd, ULONG
     auto check_sid = [&](DWORD off) -> bool {
         if (!off) return true;
         if (off < sizeof(SD_REL_) || (off & 3u) || off > len || 8u > len - off) return false;
-        const BYTE *b = (const BYTE *)sd + off;
+        BYTE b[2] = {};
+        if (!tt_peek_copy(b, (const BYTE *)sd + off, 2)) return false;
         if (b[0] != 1 || b[1] > 15) return false;
         DWORD sl = 8u + (DWORD)b[1] * 4u;
         return sl <= len - off;
@@ -871,9 +975,10 @@ static WINAPI BOOLEAN tt_RtlValidRelativeSecurityDescriptor(const SD_ *sd, ULONG
         if (!off) return true;
         if (off < sizeof(SD_REL_) || (off & 3u) || off > len || sizeof(ACL_) > len - off) return false;
         const ACL_ *a = (const ACL_ *)((const BYTE *)sd + off);
-        ACL_ h;
-        tt_read_once(h, a);
-        return h.AclSize <= len - off && acl_ok(a, h);
+        ACL_ h = {};
+        if (!tt_peek_copy(&h, a, sizeof(h))) return false;
+        if (h.AclSize < sizeof(ACL_) || h.AclSize > len - off) return false;
+        return acl_snap_ok(a, h, &st);
     };
     if (!check_sid(r->Owner) || !check_sid(r->Group)) return FALSE;
     if ((r->Control & SE_SACL_PRESENT_) && !check_acl(r->Sacl)) return FALSE;
@@ -896,8 +1001,7 @@ static WINAPI NTSTATUS tt_RtlCopySecurityDescriptor(const SD_ *src, SD_ *dst)
     if (!snap_sd(src, v)) return ST_UNKNOWN_REVISION;
     if (v.ctrl & SE_SELF_RELATIVE_) {
         if (!tt_probe_write_range(dst, sizeof(SD_REL_) + parts_size(v), &st)) return st;
-        put_relative(dst, v);
-        return ST_SUCCESS;
+        return put_relative(dst, v);
     }
     if (!tt_probe_write_range(dst, sizeof(SD_), &st)) return st;
     void *part[4] = {};
@@ -921,11 +1025,15 @@ static WINAPI NTSTATUS tt_RtlCopySecurityDescriptor(const SD_ *src, SD_ *dst)
 static WINAPI NTSTATUS tt_RtlGetControlSecurityDescriptor(const SD_ *sd, WORD *ctrl, DWORD *rev)
 {
     if (!sd) return ST_INVALID_PARAMETER;
-    NTSTATUS st = sd_check_readable(sd);
+    SD_ cur = {};
+    NTSTATUS st = sd_check_readable(sd, &cur);
     if (st) return st;
     if (!ctrl || !rev) return ST_INVALID_PARAMETER;
-    if (!tt_probe_write_val(ctrl, sd->Control, &st)) return st;
-    if (!tt_probe_write_val(rev, (DWORD)sd->Revision, &st)) return st;
+    if (!tt_probe_write_range(ctrl, sizeof(*ctrl), &st) || !tt_poke_copy(ctrl, &cur.Control, sizeof(cur.Control)))
+        return st ? st : ST_ACCESS_VIOLATION;
+    DWORD r = cur.Revision;
+    if (!tt_probe_write_range(rev, sizeof(*rev), &st) || !tt_poke(rev, r))
+        return st ? st : ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -934,26 +1042,34 @@ static WINAPI NTSTATUS tt_RtlSetControlSecurityDescriptor(SD_ *sd, WORD mask, WO
     NTSTATUS st = ST_SUCCESS;
     if (!sd) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(sd, sizeof(SD_REL_), &st)) return st;
-    if (sd->Revision != 1) return ST_UNKNOWN_REVISION;
+    SD_REL_ cur = {};
+    if (!tt_peek_copy(&cur, sd, sizeof(cur))) return ST_ACCESS_VIOLATION;
+    if (cur.Revision != 1) return ST_UNKNOWN_REVISION;
     constexpr WORD kAllowed = 0x3F00u; /* SE_DACL/SACL_AUTO_INHERIT_REQ | AUTO_INHERITED | PROTECTED */
     if ((mask & ~kAllowed) || (bits & ~mask)) return ST_INVALID_PARAMETER;
-    sd->Control = (WORD)((sd->Control & ~mask) | (bits & mask));
+    WORD nc = (WORD)((cur.Control & ~mask) | (bits & mask));
+    if (!tt_poke_copy(&sd->Control, &nc, sizeof(nc))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlGetDaclSecurityDescriptor(const SD_ *sd, BOOLEAN *present, ACL_ **dacl, BOOLEAN *defaulted)
 {
     if (!sd) return ST_INVALID_PARAMETER;
-    NTSTATUS st = sd_check_readable(sd);
+    SD_ cur = {};
+    NTSTATUS st = sd_check_readable(sd, &cur);
     if (st) return st;
     if (!present) return ST_INVALID_PARAMETER;
-    BOOLEAN p = (sd->Control & SE_DACL_PRESENT_) ? TRUE : FALSE;
-    if (!tt_probe_write_val(present, p, &st)) return st;
+    BOOLEAN p = (cur.Control & SE_DACL_PRESENT_) ? TRUE : FALSE;
+    if (!tt_probe_write_range(present, sizeof(*present), &st) || !tt_poke_copy(present, &p, sizeof(p)))
+        return st ? st : ST_ACCESS_VIOLATION;
     if (p) {
         void *o = nullptr, *g = nullptr, *s = nullptr, *d = nullptr;
-        sd_parts(sd, &o, &g, &s, &d);
-        if (dacl && !tt_probe_write_val(dacl, (ACL_ *)d, &st)) return st;
-        if (defaulted && !tt_probe_write_val(defaulted, (BOOLEAN)((sd->Control & SE_DACL_DEFAULTED_) ? TRUE : FALSE), &st)) return st;
+        sd_parts_from_snap(sd, cur, &o, &g, &s, &d);
+        if (dacl && (!tt_probe_write_range(dacl, sizeof(*dacl), &st) || !tt_poke(dacl, (ACL_ *)d)))
+            return st ? st : ST_ACCESS_VIOLATION;
+        BOOLEAN def = (cur.Control & SE_DACL_DEFAULTED_) ? TRUE : FALSE;
+        if (defaulted && (!tt_probe_write_range(defaulted, sizeof(*defaulted), &st) || !tt_poke_copy(defaulted, &def, sizeof(def))))
+            return st ? st : ST_ACCESS_VIOLATION;
     }
     return ST_SUCCESS;
 }
@@ -961,33 +1077,39 @@ static WINAPI NTSTATUS tt_RtlGetDaclSecurityDescriptor(const SD_ *sd, BOOLEAN *p
 static WINAPI NTSTATUS tt_RtlSetDaclSecurityDescriptor(SD_ *sd, BOOLEAN present, ACL_ *dacl, BOOLEAN defaulted)
 {
     if (!sd) return ST_INVALID_PARAMETER;
-    NTSTATUS st = sd_check_settable(sd);
+    SD_ cur = {};
+    NTSTATUS st = sd_check_settable(sd, &cur);
     if (st) return st;
     if (present && dacl) {
         ACL_ h;
-        if (!probe_acl_snap(dacl, false, &h, &st)) return st;
-        if (!acl_ok(dacl, h)) return ST_INVALID_ACL;
+        if (!probe_acl_snap(dacl, false, &h, &st) || !acl_snap_ok(dacl, h, &st)) return st;
     }
-    sd->Dacl = present ? dacl : nullptr;
-    sd->Control = (WORD)((sd->Control & ~(SE_DACL_PRESENT_ | SE_DACL_DEFAULTED_))
+    cur.Dacl = present ? dacl : nullptr;
+    cur.Control = (WORD)((cur.Control & ~(SE_DACL_PRESENT_ | SE_DACL_DEFAULTED_))
                          | (present ? SE_DACL_PRESENT_ : 0)
                          | ((present && defaulted) ? SE_DACL_DEFAULTED_ : 0));
+    if (!tt_poke_copy(sd, &cur, sizeof(cur))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlGetSaclSecurityDescriptor(const SD_ *sd, BOOLEAN *present, ACL_ **sacl, BOOLEAN *defaulted)
 {
     if (!sd) return ST_INVALID_PARAMETER;
-    NTSTATUS st = sd_check_readable(sd);
+    SD_ cur = {};
+    NTSTATUS st = sd_check_readable(sd, &cur);
     if (st) return st;
     if (!present) return ST_INVALID_PARAMETER;
-    BOOLEAN p = (sd->Control & SE_SACL_PRESENT_) ? TRUE : FALSE;
-    if (!tt_probe_write_val(present, p, &st)) return st;
+    BOOLEAN p = (cur.Control & SE_SACL_PRESENT_) ? TRUE : FALSE;
+    if (!tt_probe_write_range(present, sizeof(*present), &st) || !tt_poke_copy(present, &p, sizeof(p)))
+        return st ? st : ST_ACCESS_VIOLATION;
     if (p) {
         void *o = nullptr, *g = nullptr, *s = nullptr, *d = nullptr;
-        sd_parts(sd, &o, &g, &s, &d);
-        if (sacl && !tt_probe_write_val(sacl, (ACL_ *)s, &st)) return st;
-        if (defaulted && !tt_probe_write_val(defaulted, (BOOLEAN)((sd->Control & SE_SACL_DEFAULTED_) ? TRUE : FALSE), &st)) return st;
+        sd_parts_from_snap(sd, cur, &o, &g, &s, &d);
+        if (sacl && (!tt_probe_write_range(sacl, sizeof(*sacl), &st) || !tt_poke(sacl, (ACL_ *)s)))
+            return st ? st : ST_ACCESS_VIOLATION;
+        BOOLEAN def = (cur.Control & SE_SACL_DEFAULTED_) ? TRUE : FALSE;
+        if (defaulted && (!tt_probe_write_range(defaulted, sizeof(*defaulted), &st) || !tt_poke_copy(defaulted, &def, sizeof(def))))
+            return st ? st : ST_ACCESS_VIOLATION;
     }
     return ST_SUCCESS;
 }
@@ -995,80 +1117,94 @@ static WINAPI NTSTATUS tt_RtlGetSaclSecurityDescriptor(const SD_ *sd, BOOLEAN *p
 static WINAPI NTSTATUS tt_RtlSetSaclSecurityDescriptor(SD_ *sd, BOOLEAN present, ACL_ *sacl, BOOLEAN defaulted)
 {
     if (!sd) return ST_INVALID_PARAMETER;
-    NTSTATUS st = sd_check_settable(sd);
+    SD_ cur = {};
+    NTSTATUS st = sd_check_settable(sd, &cur);
     if (st) return st;
     if (present && sacl) {
         ACL_ h;
-        if (!probe_acl_snap(sacl, false, &h, &st)) return st;
-        if (!acl_ok(sacl, h)) return ST_INVALID_ACL;
+        if (!probe_acl_snap(sacl, false, &h, &st) || !acl_snap_ok(sacl, h, &st)) return st;
     }
-    sd->Sacl = present ? sacl : nullptr;
-    sd->Control = (WORD)((sd->Control & ~(SE_SACL_PRESENT_ | SE_SACL_DEFAULTED_))
+    cur.Sacl = present ? sacl : nullptr;
+    cur.Control = (WORD)((cur.Control & ~(SE_SACL_PRESENT_ | SE_SACL_DEFAULTED_))
                          | (present ? SE_SACL_PRESENT_ : 0)
                          | ((present && defaulted) ? SE_SACL_DEFAULTED_ : 0));
+    if (!tt_poke_copy(sd, &cur, sizeof(cur))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlGetOwnerSecurityDescriptor(const SD_ *sd, void **owner, BOOLEAN *defaulted)
 {
     if (!sd) return ST_INVALID_PARAMETER;
-    NTSTATUS st = sd_check_readable(sd);
+    SD_ cur = {};
+    NTSTATUS st = sd_check_readable(sd, &cur);
     if (st) return st;
     if (!owner || !defaulted) return ST_INVALID_PARAMETER;
     void *o = nullptr, *g = nullptr, *s = nullptr, *d = nullptr;
-    sd_parts(sd, &o, &g, &s, &d);
-    if (!tt_probe_write_val(owner, o, &st)) return st;
-    if (!tt_probe_write_val(defaulted, (BOOLEAN)((sd->Control & SE_OWNER_DEFAULTED_) ? TRUE : FALSE), &st)) return st;
+    sd_parts_from_snap(sd, cur, &o, &g, &s, &d);
+    if (!tt_probe_write_range(owner, sizeof(*owner), &st) || !tt_poke(owner, o))
+        return st ? st : ST_ACCESS_VIOLATION;
+    BOOLEAN def = (cur.Control & SE_OWNER_DEFAULTED_) ? TRUE : FALSE;
+    if (!tt_probe_write_range(defaulted, sizeof(*defaulted), &st) || !tt_poke_copy(defaulted, &def, sizeof(def)))
+        return st ? st : ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlSetOwnerSecurityDescriptor(SD_ *sd, void *owner, BOOLEAN defaulted)
 {
     if (!sd) return ST_INVALID_PARAMETER;
-    NTSTATUS st = sd_check_settable(sd);
+    SD_ cur = {};
+    NTSTATUS st = sd_check_settable(sd, &cur);
     if (st) return st;
     if (owner) {
-        if (!probe_sid_read(owner, &st)) return st;
-        if (!sid_valid(owner)) return ST_INVALID_SID;
+        sid_buf sb;
+        if (!sid_copy(sb, owner, &st)) return st ? st : ST_INVALID_SID;
     }
-    sd->Owner = owner;
-    sd->Control = (WORD)((sd->Control & ~SE_OWNER_DEFAULTED_) | (defaulted ? SE_OWNER_DEFAULTED_ : 0));
+    cur.Owner = owner;
+    cur.Control = (WORD)((cur.Control & ~SE_OWNER_DEFAULTED_) | (defaulted ? SE_OWNER_DEFAULTED_ : 0));
+    if (!tt_poke_copy(sd, &cur, sizeof(cur))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlGetGroupSecurityDescriptor(const SD_ *sd, void **group, BOOLEAN *defaulted)
 {
     if (!sd) return ST_INVALID_PARAMETER;
-    NTSTATUS st = sd_check_readable(sd);
+    SD_ cur = {};
+    NTSTATUS st = sd_check_readable(sd, &cur);
     if (st) return st;
     if (!group || !defaulted) return ST_INVALID_PARAMETER;
     void *o = nullptr, *g = nullptr, *s = nullptr, *d = nullptr;
-    sd_parts(sd, &o, &g, &s, &d);
-    if (!tt_probe_write_val(group, g, &st)) return st;
-    if (!tt_probe_write_val(defaulted, (BOOLEAN)((sd->Control & SE_GROUP_DEFAULTED_) ? TRUE : FALSE), &st)) return st;
+    sd_parts_from_snap(sd, cur, &o, &g, &s, &d);
+    if (!tt_probe_write_range(group, sizeof(*group), &st) || !tt_poke(group, g))
+        return st ? st : ST_ACCESS_VIOLATION;
+    BOOLEAN def = (cur.Control & SE_GROUP_DEFAULTED_) ? TRUE : FALSE;
+    if (!tt_probe_write_range(defaulted, sizeof(*defaulted), &st) || !tt_poke_copy(defaulted, &def, sizeof(def)))
+        return st ? st : ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlSetGroupSecurityDescriptor(SD_ *sd, void *group, BOOLEAN defaulted)
 {
     if (!sd) return ST_INVALID_PARAMETER;
-    NTSTATUS st = sd_check_settable(sd);
+    SD_ cur = {};
+    NTSTATUS st = sd_check_settable(sd, &cur);
     if (st) return st;
     if (group) {
-        if (!probe_sid_read(group, &st)) return st;
-        if (!sid_valid(group)) return ST_INVALID_SID;
+        sid_buf sb;
+        if (!sid_copy(sb, group, &st)) return st ? st : ST_INVALID_SID;
     }
-    sd->Group = group;
-    sd->Control = (WORD)((sd->Control & ~SE_GROUP_DEFAULTED_) | (defaulted ? SE_GROUP_DEFAULTED_ : 0));
+    cur.Group = group;
+    cur.Control = (WORD)((cur.Control & ~SE_GROUP_DEFAULTED_) | (defaulted ? SE_GROUP_DEFAULTED_ : 0));
+    if (!tt_poke_copy(sd, &cur, sizeof(cur))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlAbsoluteToSelfRelativeSD(const SD_ *abs, SD_ *rel, ULONG *len)
 {
     if (!abs) return ST_INVALID_PARAMETER;
-    NTSTATUS st = sd_check_readable(abs);
+    SD_ cur = {};
+    NTSTATUS st = sd_check_readable(abs, &cur);
     if (st) return st;
-    if (abs->Control & SE_SELF_RELATIVE_) return ST_BAD_DESCRIPTOR_FORMAT;
+    if (cur.Control & SE_SELF_RELATIVE_) return ST_BAD_DESCRIPTOR_FORMAT;
     return make_self_relative_impl(abs, rel, len, SD_ANY_PART);
 }
 
@@ -1129,14 +1265,15 @@ static WINAPI NTSTATUS tt_RtlSelfRelativeToAbsoluteSD(const SD_ *rel, SD_ *abs, 
     if (need_s && !tt_probe_write_range(sacl, need_s, &st)) return st;
     if (need_o && !tt_probe_write_range(owner, need_o, &st)) return st;
     if (need_g && !tt_probe_write_range(group, need_g, &st)) return st;
-    memset(abs, 0, sizeof(SD_));
-    abs->Revision = 1;
-    abs->Sbz1 = v.sbz1;
-    abs->Control = (WORD)(v.ctrl & ~SE_SELF_RELATIVE_);
-    if (need_o) { memcpy(owner, v.part[0], need_o); abs->Owner = owner; }
-    if (need_g) { memcpy(group, v.part[1], need_g); abs->Group = group; }
-    if (need_s) { memcpy(sacl, v.part[2], need_s); abs->Sacl = sacl; }
-    if (need_d) { memcpy(dacl, v.part[3], need_d); abs->Dacl = dacl; }
+    SD_ out_abs = {};
+    out_abs.Revision = 1;
+    out_abs.Sbz1 = v.sbz1;
+    out_abs.Control = (WORD)(v.ctrl & ~SE_SELF_RELATIVE_);
+    if (need_o) { if (!tt_poke_copy(owner, v.part[0], need_o)) return ST_ACCESS_VIOLATION; out_abs.Owner = owner; }
+    if (need_g) { if (!tt_poke_copy(group, v.part[1], need_g)) return ST_ACCESS_VIOLATION; out_abs.Group = group; }
+    if (need_s) { if (!tt_poke_copy(sacl, v.part[2], need_s)) return ST_ACCESS_VIOLATION; out_abs.Sacl = sacl; }
+    if (need_d) { if (!tt_poke_copy(dacl, v.part[3], need_d)) return ST_ACCESS_VIOLATION; out_abs.Dacl = dacl; }
+    if (!tt_poke_copy(abs, &out_abs, sizeof(out_abs))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1217,25 +1354,29 @@ static WINAPI NTSTATUS tt_RtlAddCompoundAce(ACL_ *acl, ULONG ace_rev, UCHAR comp
     if (!probe_acl_snap(acl, true, &hdr, &st)) return st;
     if (compound_type != 1 /* COMPOUND_ACE_IMPERSONATION */) return ST_INVALID_PARAMETER;
     if (hdr.AclRevision < 2 || hdr.AclRevision > 4 || ace_rev < 3 || ace_rev > 4) return ST_REVISION_MISMATCH;
-    BYTE *e = acl_end_snap(acl, hdr);
-    if (!e) return ST_INVALID_ACL;
+    bool fault = false;
+    BYTE *e = acl_end_snap(acl, hdr, &fault);
+    if (!e) return fault ? ST_ACCESS_VIOLATION : ST_INVALID_ACL;
     if (hdr.AceCount == 0xFFFFu) return ST_ALLOTTED_SPACE_EXCEEDED;
     DWORD ace_len = 12u + s1 + s2;
     size_t used = (size_t)(e - (BYTE *)acl);
     if (ace_len > 0xFFFFu || ace_len > (size_t)hdr.AclSize - used) return ST_ALLOTTED_SPACE_EXCEEDED;
-    e[0] = 4; /* ACCESS_ALLOWED_COMPOUND_ACE_TYPE */
-    e[1] = 0;
+    BYTE ace[160] = {};
+    ace[0] = 4; /* ACCESS_ALLOWED_COMPOUND_ACE_TYPE */
+    ace[1] = 0;
     WORD wl = (WORD)ace_len;
     WORD ct = (WORD)compound_type;
     WORD rz = 0;
-    memcpy(e + 2, &wl, 2);
-    memcpy(e + 4, &mask, 4);
-    memcpy(e + 8, &ct, 2);
-    memcpy(e + 10, &rz, 2);
-    memcpy(e + 12, s1_local.b, s1);
-    memcpy(e + 12 + s1, s2_local.b, s2);
-    if (ace_rev > hdr.AclRevision) acl->AclRevision = (BYTE)ace_rev;
-    acl->AceCount = (WORD)(hdr.AceCount + 1);
+    memcpy(ace + 2, &wl, 2);
+    memcpy(ace + 4, &mask, 4);
+    memcpy(ace + 8, &ct, 2);
+    memcpy(ace + 10, &rz, 2);
+    memcpy(ace + 12, s1_local.b, s1);
+    memcpy(ace + 12 + s1, s2_local.b, s2);
+    if (!tt_poke_copy(e, ace, ace_len)) return ST_ACCESS_VIOLATION;
+    if (ace_rev > hdr.AclRevision) hdr.AclRevision = (BYTE)ace_rev;
+    hdr.AceCount = (WORD)(hdr.AceCount + 1);
+    if (!tt_poke_copy(acl, &hdr, sizeof(hdr))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1247,8 +1388,7 @@ static WINAPI NTSTATUS tt_RtlCopySidAndAttributesArray(ULONG count, const SID_AT
     if (!tt_probe_write_range(rem_area, sizeof(*rem_area), &st) ||
         !tt_probe_write_range(rem_size, sizeof(*rem_size), &st)) return st;
     if (count == 0) {
-        *rem_area = target_area;
-        *rem_size = target_size;
+        if (!tt_poke(rem_area, target_area) || !tt_poke(rem_size, target_size)) return ST_ACCESS_VIOLATION;
         return ST_SUCCESS;
     }
     if (!src || !dst) return ST_INVALID_PARAMETER;
@@ -1286,13 +1426,13 @@ static WINAPI NTSTATUS tt_RtlCopySidAndAttributesArray(ULONG count, const SID_AT
     BYTE *cur = (BYTE *)target_area;
     for (ULONG i = 0; i < count; i++) {
         const DWORD sl = sid_len(sids[i].b);
-        memcpy(cur, sids[i].b, sl);
-        dst[i].Sid = cur;
-        dst[i].Attributes = snap[i].Attributes;
+        if (!tt_poke_copy(cur, sids[i].b, sl)) return ST_ACCESS_VIOLATION;
+        SID_ATTR_ ent = { cur, snap[i].Attributes };
+        if (!tt_poke_copy(dst + i, &ent, sizeof(ent))) return ST_ACCESS_VIOLATION;
         cur += sl;
     }
-    *rem_area = cur;
-    *rem_size = target_size - (ULONG)total;
+    if (!tt_poke(rem_area, (void *)cur) || !tt_poke(rem_size, (ULONG)(target_size - (ULONG)total)))
+        return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1415,27 +1555,32 @@ static WINAPI NTSTATUS tt_RtlCreateUserSecurityObject(const RTL_ACE_DATA_ *ace_d
 static WINAPI BOOLEAN tt_RtlGetSecurityDescriptorRMControl(const SD_ *sd, BYTE *rm_ctrl)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!sd || !tt_probe_read_range(sd, sizeof(SD_REL_), &st)) return FALSE;
-    if (sd->Revision != 1) return FALSE;
-    if (!(sd->Control & SE_RM_CONTROL_VALID_)) return FALSE;
-    if (rm_ctrl && !tt_probe_write_val(rm_ctrl, sd->Sbz1, &st)) return FALSE;
+    SD_REL_ r = {};
+    if (!sd || !tt_probe_read_range(sd, sizeof(r), &st) || !tt_peek_copy(&r, sd, sizeof(r))) return FALSE;
+    if (r.Revision != 1) return FALSE;
+    if (!(r.Control & SE_RM_CONTROL_VALID_)) return FALSE;
+    if (rm_ctrl && (!tt_probe_write_range(rm_ctrl, sizeof(*rm_ctrl), &st) || !tt_poke_copy(rm_ctrl, &r.Sbz1, sizeof(r.Sbz1))))
+        return FALSE;
     return TRUE;
 }
 
 static WINAPI void tt_RtlSetSecurityDescriptorRMControl(SD_ *sd, const BYTE *rm_ctrl)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!sd || !tt_probe_write_range(sd, sizeof(SD_REL_), &st)) return;
-    if (sd->Revision != 1) return;
+    SD_REL_ r = {};
+    if (!sd || !tt_probe_write_range(sd, sizeof(r), &st) || !tt_peek_copy(&r, sd, sizeof(r))) return;
+    if (r.Revision != 1) return;
     if (!rm_ctrl) {
-        sd->Control = (WORD)(sd->Control & ~SE_RM_CONTROL_VALID_);
-        sd->Sbz1 = 0;
+        r.Control = (WORD)(r.Control & ~SE_RM_CONTROL_VALID_);
+        r.Sbz1 = 0;
+        (void)tt_poke_copy(sd, &r, 4);
         return;
     }
     BYTE val = 0;
-    if (!tt_probe_read_val(rm_ctrl, &val, &st)) return;
-    sd->Control = (WORD)(sd->Control | SE_RM_CONTROL_VALID_);
-    sd->Sbz1 = val;
+    if (!tt_probe_read_range(rm_ctrl, sizeof(val), &st) || !tt_peek_u8(rm_ctrl, &val)) return;
+    r.Control = (WORD)(r.Control | SE_RM_CONTROL_VALID_);
+    r.Sbz1 = val;
+    (void)tt_poke_copy(sd, &r, 4);
 }
 
 /* recorded on Windows 11 26100 (CONST-59): these have a status, every other value comes back as it is */
@@ -1514,21 +1659,22 @@ static WINAPI NTSTATUS tt_RtlNewSecurityGrantedAccess(DWORD desired, void *privs
         if (!token_priv_enabled(t.t, 8 /* SeSecurityPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
         if (privs_len) {
             constexpr ULONG kNeed = (ULONG)sizeof(PRIV_SET_1_);
-            *privs_len = kNeed;
+            if (!tt_poke(privs_len, kNeed)) return ST_ACCESS_VIOLATION;
             if (!privs_buf || cap < kNeed) return ST_BUFFER_TOO_SMALL;
             PRIV_SET_1_ ps = {};
             ps.PrivilegeCount = 1;
             ps.Control = 0;
             ps.Privilege[0].Luid = { 8, 0 };
             ps.Privilege[0].Attributes = 2; /* SE_PRIVILEGE_ENABLED */
-            if (!tt_probe_write_val((PRIV_SET_1_ *)privs_buf, ps, &st)) return st;
+            if (!tt_probe_write_range(privs_buf, sizeof(ps), &st) || !tt_poke_copy(privs_buf, &ps, sizeof(ps)))
+                return st ? st : ST_ACCESS_VIOLATION;
         }
         granted |= 0x01000000u;
     } else if (privs_len) {
-        *privs_len = 0;
+        if (!tt_poke(privs_len, (ULONG)0)) return ST_ACCESS_VIOLATION;
     }
     granted |= (d & (0x001F0000u /* STANDARD_RIGHTS_ALL */ | gm.GenericAll));
-    *remaining = granted;
+    if (!tt_poke(remaining, granted)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1537,7 +1683,8 @@ static WINAPI NTSTATUS tt_RtlQuerySecurityObject(const SD_ *obj_sd, DWORD info,
 {
     NTSTATUS st = ST_SUCCESS;
     if (!ret_len) return ST_INVALID_PARAMETER;
-    if (!tt_probe_write_val(ret_len, (ULONG)0, &st)) return st;
+    if (!tt_probe_write_range(ret_len, sizeof(*ret_len), &st) || !tt_poke(ret_len, (ULONG)0))
+        return st ? st : ST_ACCESS_VIOLATION;
     if (!obj_sd) return ST_INVALID_SECURITY_DESCR;
     sd_snap v;
     if (!sd_copy(v, obj_sd, &st)) return st ? st : ST_INVALID_SECURITY_DESCR;
@@ -1548,10 +1695,10 @@ static WINAPI NTSTATUS tt_RtlQuerySecurityObject(const SD_ *obj_sd, DWORD info,
         r->Control = (WORD)(r->Control | SE_RM_CONTROL_VALID_);
     }
     ULONG need = (ULONG)blob.size();
-    *ret_len = need;
+    if (!tt_poke(ret_len, need)) return ST_ACCESS_VIOLATION;
     if (!out_sd || out_len < need) return ST_BUFFER_TOO_SMALL;
-    if (!tt_probe_write_range(out_sd, need, &st)) return st;
-    memcpy(out_sd, blob.data(), need);
+    if (!tt_probe_write_range(out_sd, need, &st) || !tt_poke_copy(out_sd, blob.data(), need))
+        return st ? st : ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1559,12 +1706,12 @@ static WINAPI NTSTATUS tt_RtlSelfRelativeToAbsoluteSD2(SD_ *sd, ULONG *buf_size)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!sd || !buf_size) return ST_INVALID_PARAMETER;
-    ULONG cap = 0;
-    if (!tt_probe_read_val(buf_size, &cap, &st)) return st;
-    if (!tt_probe_write_range(buf_size, sizeof(*buf_size), &st)) return st;
+    uint32_t cap = 0;
+    if (!tt_probe_write_range(buf_size, sizeof(*buf_size), &st) || !tt_peek_u32(buf_size, &cap))
+        return st ? st : ST_ACCESS_VIOLATION;
     if (!tt_probe_read_range(sd, sizeof(SD_REL_), &st)) return st;
     SD_REL_ r = {};
-    tt_read_once(r, sd);
+    if (!tt_peek_copy(&r, sd, sizeof(r))) return ST_ACCESS_VIOLATION;
     if (r.Revision != 1) return ST_UNKNOWN_REVISION;
     if (!(r.Control & SE_SELF_RELATIVE_)) return ST_BAD_DESCRIPTOR_FORMAT;
 
@@ -1593,8 +1740,8 @@ static WINAPI NTSTATUS tt_RtlSelfRelativeToAbsoluteSD2(SD_ *sd, ULONG *buf_size)
         if (off < sizeof(SD_REL_) || (off & 3u)) return ST_INVALID_SECURITY_DESCR;
         const BYTE *p = base + off;
         ACL_ h;
-        if (!probe_acl_snap((const ACL_ *)p, false, &h, &st)) return st == ST_INVALID_ACL ? ST_INVALID_SECURITY_DESCR : st;
-        if (!acl_ok((const ACL_ *)p, h)) return ST_INVALID_SECURITY_DESCR;
+        if (!probe_acl_snap((const ACL_ *)p, false, &h, &st) || !acl_snap_ok((const ACL_ *)p, h, &st))
+            return st == ST_INVALID_ACL ? ST_INVALID_SECURITY_DESCR : st;
         ULONG sz = h.AclSize, end = 0;
         if (!tt::checked_add((ULONG)off, sz, &end)) return ST_INVALID_SECURITY_DESCR;
         if (off < min_off) min_off = off;
@@ -1616,35 +1763,46 @@ static WINAPI NTSTATUS tt_RtlSelfRelativeToAbsoluteSD2(SD_ *sd, ULONG *buf_size)
         if (need < sizeof(SD_)) need = (ULONG)sizeof(SD_);
     }
     if (cap < need) {
-        *buf_size = need;
+        if (!tt_poke(buf_size, need)) return ST_ACCESS_VIOLATION;
         return ST_BUFFER_TOO_SMALL;
     }
     if (!tt_probe_write_range(sd, need, &st)) return st;
-    if (kDelta > 0 && max_end > min_off)
-        memmove((BYTE *)sd + min_off + kDelta, (const BYTE *)sd + min_off, (size_t)(max_end - min_off));
-    memset(sd, 0, sizeof(SD_));
-    sd->Revision = r.Revision;
-    sd->Sbz1 = r.Sbz1;
-    sd->Control = (WORD)(r.Control & ~SE_SELF_RELATIVE_);
-    if (o_off) sd->Owner = (BYTE *)sd + o_off + kDelta;
-    if (g_off) sd->Group = (BYTE *)sd + g_off + kDelta;
-    if (s_off) sd->Sacl  = (BYTE *)sd + s_off + kDelta;
-    if (d_off) sd->Dacl  = (BYTE *)sd + d_off + kDelta;
+    if (kDelta > 0 && max_end > min_off) {
+        size_t move_len = (size_t)(max_end - min_off);
+        std::vector<BYTE> payload;
+        if (!tt::try_vec_grow(payload, move_len)) return ST_NO_MEMORY;
+        payload.resize(move_len);
+        if (!tt_peek_copy(payload.data(), (const BYTE *)sd + min_off, move_len)) return ST_ACCESS_VIOLATION;
+        if (!tt_poke_copy((BYTE *)sd + min_off + kDelta, payload.data(), move_len)) return ST_ACCESS_VIOLATION;
+    }
+    SD_ out_sd = {};
+    out_sd.Revision = r.Revision;
+    out_sd.Sbz1 = r.Sbz1;
+    out_sd.Control = (WORD)(r.Control & ~SE_SELF_RELATIVE_);
+    if (o_off) out_sd.Owner = (BYTE *)sd + o_off + kDelta;
+    if (g_off) out_sd.Group = (BYTE *)sd + g_off + kDelta;
+    if (s_off) out_sd.Sacl  = (BYTE *)sd + s_off + kDelta;
+    if (d_off) out_sd.Dacl  = (BYTE *)sd + d_off + kDelta;
+    if (!tt_poke_copy(sd, &out_sd, sizeof(out_sd))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlSetAttributesSecurityDescriptor(SD_ *sd, WORD control, ULONG *rev)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (rev && !tt_probe_write_val(rev, (ULONG)1, &st)) return st;
+    if (rev && (!tt_probe_write_range(rev, sizeof(*rev), &st) || !tt_poke(rev, (ULONG)1)))
+        return st ? st : ST_ACCESS_VIOLATION;
     if (!sd) return ST_INVALID_PARAMETER;
-    if (!tt_probe_write_range(sd, sizeof(SD_REL_), &st)) return st;
-    if (sd->Revision != 1) return ST_UNKNOWN_REVISION;
+    SD_REL_ r = {};
+    if (!tt_probe_write_range(sd, sizeof(r), &st) || !tt_peek_copy(&r, sd, sizeof(r)))
+        return st ? st : ST_ACCESS_VIOLATION;
+    if (r.Revision != 1) return ST_UNKNOWN_REVISION;
     /* Preserve structural bits (SELF_RELATIVE, RM_CONTROL_VALID, DACL_PRESENT, SACL_PRESENT) */
     constexpr WORD kPreserve = SE_SELF_RELATIVE_ | SE_RM_CONTROL_VALID_ | SE_DACL_PRESENT_ | SE_SACL_PRESENT_;
     constexpr WORD kAttrMask = (WORD)~kPreserve;
-    sd->Control = (WORD)((sd->Control & kPreserve) | (control & kAttrMask));
-    if (rev) *rev = (ULONG)sd->Revision;
+    WORD nc = (WORD)((r.Control & kPreserve) | (control & kAttrMask));
+    if (!tt_poke_copy(&sd->Control, &nc, sizeof(nc))) return ST_ACCESS_VIOLATION;
+    if (rev && !tt_poke(rev, (ULONG)r.Revision)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1653,14 +1811,17 @@ static WINAPI NTSTATUS tt_RtlSetInformationAcl(ACL_ *acl, const void *info, ULON
     NTSTATUS st = ST_SUCCESS;
     ACL_ hdr = {};
     if (!probe_acl_snap(acl, true, &hdr, &st)) return st;
-    if (!acl_end_snap(acl, hdr)) return ST_INVALID_ACL;
+    bool fault = false;
+    if (!acl_end_snap(acl, hdr, &fault)) return fault ? ST_ACCESS_VIOLATION : ST_INVALID_ACL;
     if (cls != 1 /* AclRevisionInformation */) return ST_INVALID_INFO_CLASS;
     if (len < sizeof(ULONG)) return ST_BUFFER_TOO_SMALL;
     if (!info) return ST_INVALID_PARAMETER;
-    ULONG new_rev = 0;
-    if (!tt_probe_read_val((const ULONG *)info, &new_rev, &st)) return st;
+    uint32_t new_rev = 0;
+    if (!tt_probe_read_range(info, sizeof(ULONG), &st) || !tt_peek_u32(info, &new_rev))
+        return st ? st : ST_ACCESS_VIOLATION;
     if (new_rev < 2 || new_rev > 4 || new_rev < hdr.AclRevision) return ST_REVISION_MISMATCH;
-    acl->AclRevision = (BYTE)new_rev;
+    hdr.AclRevision = (BYTE)new_rev;
+    if (!tt_poke_copy(acl, &hdr, sizeof(hdr))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 

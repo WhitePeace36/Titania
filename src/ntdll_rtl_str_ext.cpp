@@ -305,9 +305,9 @@ static WINAPI NTSTATUS tt_RtlpEnsureBufferSize(ULONG flags, RTL_BUFFER_ *buf, SI
     NTSTATUS st = ST_SUCCESS;
     if (flags & ~1u /* RTL_ENSURE_BUFFER_SIZE_NO_COPY */) return ST_INVALID_PARAMETER;
     if (!buf) return ST_INVALID_PARAMETER;
-    RTL_BUFFER_ b = {};
-    if (!tt_probe_read_val(buf, &b, &st)) return st;
     if (!tt_probe_write_range(buf, sizeof(*buf), &st)) return st;
+    RTL_BUFFER_ b = {};
+    if (!tt_peek_copy(&b, buf, sizeof(b))) return ST_ACCESS_VIOLATION;
     if (req_size <= b.Size) {
         if (req_size > 0) {
             if (!b.Buffer) return ST_INVALID_PARAMETER;
@@ -315,22 +315,30 @@ static WINAPI NTSTATUS tt_RtlpEnsureBufferSize(ULONG flags, RTL_BUFFER_ *buf, SI
         }
         return ST_SUCCESS;
     }
-    if (req_size > (SIZE_T)0x40000000u) return ST_NO_MEMORY;
     if (b.StaticBuffer && req_size <= b.StaticSize) {
         if (!tt_probe_write_range(b.StaticBuffer, req_size, &st)) return st;
+        BYTE *old_buf = nullptr;
         if (b.Buffer != b.StaticBuffer) {
             if (!(flags & 1u) && b.Buffer && b.Size) {
                 if (!tt_probe_read_range(b.Buffer, b.Size, &st)) return st;
-                memcpy(b.StaticBuffer, b.Buffer, b.Size);
+                BYTE chunk[4096];
+                for (SIZE_T off = 0; off < b.Size; ) {
+                    SIZE_T n = (b.Size - off) < sizeof(chunk) ? (b.Size - off) : sizeof(chunk);
+                    if (!tt_peek_copy(chunk, b.Buffer + off, n) || !tt_poke_copy(b.StaticBuffer + off, chunk, n))
+                        return ST_ACCESS_VIOLATION;
+                    off += n;
+                }
             }
-            if (b.Buffer) tt_heap_free(b.Buffer);
+            old_buf = b.Buffer;
             b.Buffer = b.StaticBuffer;
         }
         b.Size = req_size;
         b.ReservedForAllocatedSize = b.StaticSize;
-        memcpy(buf, &b, sizeof(b));
+        if (!tt_poke_copy(buf, &b, sizeof(b))) return ST_ACCESS_VIOLATION;
+        if (old_buf) tt_heap_free(old_buf);
         return ST_SUCCESS;
     }
+    if (req_size > (SIZE_T)PTRDIFF_MAX) return ST_NO_MEMORY;
     BYTE *nb = (BYTE *)tt_heap_alloc(req_size, false);
     if (!nb) return ST_NO_MEMORY;
     if (!(flags & 1u) && b.Buffer && b.Size) {
@@ -339,13 +347,20 @@ static WINAPI NTSTATUS tt_RtlpEnsureBufferSize(ULONG flags, RTL_BUFFER_ *buf, SI
             tt_heap_free(nb);
             return st;
         }
-        memcpy(nb, b.Buffer, copy_len);
+        if (!tt_peek_copy(nb, b.Buffer, copy_len)) {
+            tt_heap_free(nb);
+            return ST_ACCESS_VIOLATION;
+        }
     }
-    if (b.Buffer && b.Buffer != b.StaticBuffer) tt_heap_free(b.Buffer);
+    BYTE *old_buf = (b.Buffer && b.Buffer != b.StaticBuffer) ? b.Buffer : nullptr;
     b.Buffer = nb;
     b.Size = req_size;
     b.ReservedForAllocatedSize = req_size;
-    memcpy(buf, &b, sizeof(b));
+    if (!tt_poke_copy(buf, &b, sizeof(b))) {
+        tt_heap_free(nb);
+        return ST_ACCESS_VIOLATION;
+    }
+    if (old_buf) tt_heap_free(old_buf);
     return ST_SUCCESS;
 }
 

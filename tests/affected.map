@@ -22281,3 +22281,9 @@ src/process.cpp                      ^test_h46_p1_dlk_all4_1440\b
 src/process_thread.cpp               ^test_h46_p1_dlk_all4_1440\b
 src/oleaut32_ext.cpp                 ^test_h46_p1_dlk_all4_1440\b
 tests/test_h46_p1_dlk_all4_1440.c    ^test_h46_p1_dlk_all4_1440\b
+# test_h46_p0_rtl_sec_av_1440: Hunt 46 P0 H46-AV-02, P1 H46-UNI-07, P1 H46-AV-07 (ntdll_rtl_ext, ntdll_rtl_str_ext, ntdll_sec_syscalls, ntdll_sec_ext)
+src/ntdll_rtl_ext.cpp                ^test_h46_p0_rtl_sec_av_1440\b
+src/ntdll_rtl_str_ext.cpp            ^test_h46_p0_rtl_sec_av_1440\b
+src/ntdll_sec_syscalls.cpp           ^test_h46_p0_rtl_sec_av_1440\b
+src/ntdll_sec_ext.cpp                ^test_h46_p0_rtl_sec_av_1440\b
+tests/test_h46_p0_rtl_sec_av_1440.c  ^test_h46_p0_rtl_sec_av_1440\b
