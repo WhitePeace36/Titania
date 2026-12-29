@@ -16,8 +16,6 @@
 
 namespace {
 
-template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
-
 /* ------------------------------------------------------------------ _ecvt / _fcvt / _gcvt */
 
 constexpr size_t EFCVT_TLS_CAP = 1024;
@@ -491,20 +489,24 @@ static CDECL intptr_t tt__loaddll(const char *name)
     if (!name) return 0;
     WCHAR *w = tt_acp2w(name, -1);
     if (!w) return 0;
-    HMODULE h = k32<HMODULE (WINAPI *)(const WCHAR *)>("LoadLibraryW")(w);
+    auto fn = TT_BUILTIN_FN("kernel32", LoadLibraryW, HMODULE, const WCHAR *);
+    HMODULE h = fn ? fn(w) : nullptr;
     free(w);
     return (intptr_t)h;
 }
 static CDECL int tt__unloaddll(intptr_t dll)
 {
-    if (k32<BOOL (WINAPI *)(HMODULE)>("FreeLibrary")((HMODULE)dll)) return 0;
-    DWORD err = k32<DWORD (WINAPI *)(void)>("GetLastError")();
+    auto fl = TT_BUILTIN_FN("kernel32", FreeLibrary, BOOL, HMODULE);
+    if (fl && fl((HMODULE)dll)) return 0;
+    auto gle = TT_BUILTIN_FN("kernel32", GetLastError, DWORD, void);
+    DWORD err = gle ? gle() : 6;
     crt_dosmaperr(err);
     return (int)err;
 }
 static CDECL void *tt__getdllprocaddr(intptr_t dll, const char *name, intptr_t ordinal)
 {
-    auto gpa = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress");
+    auto gpa = TT_BUILTIN_FN("kernel32", GetProcAddress, void *, HMODULE, const char *);
+    if (!gpa) return nullptr;
     if (name) {
         if (ordinal != -1) return nullptr;
         return gpa((HMODULE)dll, name);
@@ -532,9 +534,10 @@ extern "C" BOOL tt_heap_walk_internal(HANDLE heap, void *e);   /* kernel32_heap.
 static CDECL int tt__heapwalk(ms_heapinfo *next)
 {
     if (!next) { tt_crt_invalid_parameter(); errno = EINVAL; return -1 /* _HEAPBADBEGIN */; }
-    HANDLE heap = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
-    auto hv = k32<BOOL (WINAPI *)(HANDLE, DWORD, const void *)>("HeapValidate");
-    auto gle = k32<DWORD (WINAPI *)(void)>("GetLastError");
+    auto gph = TT_BUILTIN_FN("kernel32", GetProcessHeap, HANDLE, void);
+    HANDLE heap = gph ? gph() : nullptr;
+    auto hv = TT_BUILTIN_FN("kernel32", HeapValidate, BOOL, HANDLE, DWORD, const void *);
+    auto gle = TT_BUILTIN_FN("kernel32", GetLastError, DWORD, void);
 
     win_phe phe = {};
     phe.lpData = next->_pentry;
@@ -562,9 +565,10 @@ static CDECL int tt__heapwalk(ms_heapinfo *next)
 static CDECL int tt__heapset(unsigned value)
 {
     (void)value;
-    HANDLE heap = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
-    auto hl = k32<BOOL (WINAPI *)(HANDLE)>("HeapLock");
-    auto hu = k32<BOOL (WINAPI *)(HANDLE)>("HeapUnlock");
+    auto gph = TT_BUILTIN_FN("kernel32", GetProcessHeap, HANDLE, void);
+    HANDLE heap = gph ? gph() : nullptr;
+    auto hl = TT_BUILTIN_FN("kernel32", HeapLock, BOOL, HANDLE);
+    auto hu = TT_BUILTIN_FN("kernel32", HeapUnlock, BOOL, HANDLE);
     if (hl && !hl(heap)) return -1 /* _HEAPBADBEGIN */;
     ms_heapinfo hi = {};
     int r;
@@ -606,7 +610,7 @@ static CDECL int tt__cgets_s(char *buf, size_t size, size_t *read_out)
         return EINVAL;
     }
     *read_out = 0;
-    auto pGch = (int (CDECL *)(void))tt_builtin_lookup("msvcrt", "_getche");
+    auto pGch = TT_BUILTIN_CDECL("msvcrt", _getche, int, void);
     size_t n = 0;
     while (n + 1 < size) {
         int ch = pGch ? pGch() : -1;
@@ -628,7 +632,7 @@ static CDECL int tt__cgetws_s(WCHAR *buf, size_t size, size_t *read_out)
         return EINVAL;
     }
     *read_out = 0;
-    auto pGch = (unsigned short (CDECL *)(void))tt_builtin_lookup("msvcrt", "_getwche");
+    auto pGch = TT_BUILTIN_CDECL("msvcrt", _getwche, unsigned short, void);
     size_t n = 0;
     while (n + 1 < size) {
         if (!pGch) break;
@@ -646,7 +650,7 @@ static constexpr uint64_t MSVCRT_CONS_OPT_ = 0x4ull | 0x8ull | (1ull << 40);
 
 static CDECL int tt__vcprintf_s_l(const char *fmt, void *loc, void *ap)
 {
-    auto fn = (int (CDECL *)(uint64_t, const char *, void *, void *))tt_builtin_lookup("ucrtbase", "__conio_common_vcprintf_s");
+    auto fn = TT_BUILTIN_CDECL("ucrtbase", __conio_common_vcprintf_s, int, uint64_t, const char *, void *, void *);
     return fn ? fn(MSVCRT_CONS_OPT_, fmt, loc, ap) : -1;
 }
 static CDECL int tt__vcprintf_s(const char *fmt, void *ap) { return tt__vcprintf_s_l(fmt, nullptr, ap); }
@@ -666,7 +670,7 @@ static CDECL int tt__cprintf_s(const char *fmt, ...)
 }
 static CDECL int tt__vcprintf_p_l(const char *fmt, void *loc, void *ap)
 {
-    auto fn = (int (CDECL *)(uint64_t, const char *, void *, void *))tt_builtin_lookup("ucrtbase", "__conio_common_vcprintf_p");
+    auto fn = TT_BUILTIN_CDECL("ucrtbase", __conio_common_vcprintf_p, int, uint64_t, const char *, void *, void *);
     return fn ? fn(MSVCRT_CONS_OPT_, fmt, loc, ap) : -1;
 }
 static CDECL int tt__cprintf_p_l(const char *fmt, void *loc, ...)
@@ -679,7 +683,7 @@ static CDECL int tt__cprintf_p_l(const char *fmt, void *loc, ...)
 
 static CDECL int tt__vcwprintf_s_l(const WCHAR *fmt, void *loc, void *ap)
 {
-    auto fn = (int (CDECL *)(uint64_t, const WCHAR *, void *, void *))tt_builtin_lookup("ucrtbase", "__conio_common_vcwprintf_s");
+    auto fn = TT_BUILTIN_CDECL("ucrtbase", __conio_common_vcwprintf_s, int, uint64_t, const WCHAR *, void *, void *);
     return fn ? fn(MSVCRT_CONS_OPT_, fmt, loc, ap) : -1;
 }
 static CDECL int tt__vcwprintf_s(const WCHAR *fmt, void *ap) { return tt__vcwprintf_s_l(fmt, nullptr, ap); }
@@ -699,7 +703,7 @@ static CDECL int tt__cwprintf_s(const WCHAR *fmt, ...)
 }
 static CDECL int tt__vcwprintf_p_l(const WCHAR *fmt, void *loc, void *ap)
 {
-    auto fn = (int (CDECL *)(uint64_t, const WCHAR *, void *, void *))tt_builtin_lookup("ucrtbase", "__conio_common_vcwprintf_p");
+    auto fn = TT_BUILTIN_CDECL("ucrtbase", __conio_common_vcwprintf_p, int, uint64_t, const WCHAR *, void *, void *);
     return fn ? fn(MSVCRT_CONS_OPT_, fmt, loc, ap) : -1;
 }
 static CDECL int tt__cwprintf_p_l(const WCHAR *fmt, void *loc, ...)
@@ -712,20 +716,19 @@ static CDECL int tt__cwprintf_p_l(const WCHAR *fmt, void *loc, ...)
 
 static CDECL int tt__woutput_s(void *stream, const WCHAR *fmt, void *ap)
 {
-    auto fn = (int (CDECL *)(void *, const WCHAR *, void *))tt_builtin_lookup("msvcrt", "vfwprintf_s");
+    auto fn = TT_BUILTIN_CDECL("msvcrt", vfwprintf_s, int, void *, const WCHAR *, void *);
     return fn ? fn(stream, fmt, ap) : -1;
 }
 
 static CDECL int tt__winput_s(void *stream, const WCHAR *fmt, void *ap)
 {
-    auto fn = (int (CDECL *)(uint64_t, void *, const WCHAR *, void *, void *))
-        tt_builtin_lookup("ucrtbase", "__stdio_common_vfwscanf");
+    auto fn = TT_BUILTIN_CDECL("ucrtbase", __stdio_common_vfwscanf, int, uint64_t, void *, const WCHAR *, void *, void *);
     return fn ? fn(3ull /* _CRT_INTERNAL_SCANF_SECURECRT | _CRT_INTERNAL_SCANF_LEGACY_WIDE_SPECIFIERS */, stream, fmt, nullptr, ap) : -1;
 }
 
 static CDECL WCHAR *tt_cgetws_fwd(WCHAR *s)
 {
-    auto fn = (WCHAR *(CDECL *)(WCHAR *))tt_builtin_lookup("msvcrt", "_cgetws");
+    auto fn = TT_BUILTIN_CDECL("msvcrt", _cgetws, WCHAR *, WCHAR *);
     return fn ? fn(s) : nullptr;
 }
 

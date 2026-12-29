@@ -70,14 +70,34 @@ struct ID3D10Blob : tt::IUnknown {
 };
 struct Blob final : tt::Com<Blob, ID3D10Blob> {
     void *data; SIZE_T size;
-    explicit Blob(SIZE_T n) : data(calloc(1, n ? n : 1)), size(n) {}
-    ~Blob() { free(data); }
+    explicit Blob(SIZE_T n) : data(tt_heap_alloc(n ? n : 1, true)), size(n) {}
+    ~Blob() { if (data) tt_heap_free(data); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID3D10Blob_ }); }
     void *WINAPI GetBufferPointer() override { return data; }
     SIZE_T WINAPI GetBufferSize() override { return size; }
 };
 }
 using namespace d3d10_ifaces;
+
+static void d3d10_heap_free(void *p) { if (p) tt_heap_free(p); }
+
+template <class T>
+struct LowScratch {
+    T *p;
+    tt::UnwindUndo undo;
+    [[gnu::always_inline]] LowScratch()
+        : p((T *)tt_heap_alloc(sizeof(T), true)), undo(p, d3d10_heap_free) {}
+    [[gnu::always_inline]] ~LowScratch() {
+        undo.end();
+        if (p) tt_heap_free(p);
+    }
+    LowScratch(const LowScratch &) = delete;
+    LowScratch &operator=(const LowScratch &) = delete;
+    explicit operator bool() const { return p != nullptr; }
+    T *operator->() const { return p; }
+};
+
+struct QiScratch { GUID iid; void *out; };
 
 typedef HRESULT (WINAPI *core_create_t)(IDXGIFactory *, IDXGIObject *, UINT, UINT, tt::IUnknown **);
 typedef HRESULT (WINAPI *create_factory_t)(const GUID &, void **);
@@ -102,8 +122,9 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, U
 {
     if (out && !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     if (sc && !tt_mem_writable(sc, sizeof(*sc))) return E_INVALIDARG;
-    if (out) *out = nullptr;
-    if (sc) *sc = nullptr;
+    void *nullp = nullptr;
+    if (out && !tt_poke_copy(out, &nullp, sizeof(nullp))) return E_INVALIDARG;
+    if (sc && !tt_poke_copy(sc, &nullp, sizeof(nullp))) return E_INVALIDARG;
     if (sdk != (v1 ? 0x20u /* D3D10_1_SDK_VERSION */ : 29u /* D3D10_SDK_VERSION */)) return E_INVALIDARG;
     if (v1 && !out) return E_INVALIDARG;
     if (type > 5u) return E_INVALIDARG;
@@ -113,12 +134,16 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, U
     auto core = (core_create_t)native("d3d10core.dll", "D3D10CoreCreateDevice");
     if (!core) return E_FAIL;
     tt::CallRefs refs;
+    LowScratch<QiScratch> qs;
+    if (!qs) return E_OUTOFMEMORY;
     auto rel = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
     IDXGIFactory *factory = nullptr;
     HRESULT hr;
     if (adapter) {
-        GUID iid_fac = IID_IDXGIFactory_;
-        { tt::AppCall app; hr = adapter->GetParent(iid_fac, (void **)&factory); }
+        qs->iid = IID_IDXGIFactory_;
+        qs->out = nullptr;
+        { tt::AppCall app; hr = adapter->GetParent(qs->iid, &qs->out); }
+        factory = static_cast<IDXGIFactory *>(qs->out);
         if (SUCCEEDED(hr)) {
             if (factory) refs.hold(factory, rel);
             tt::com_addref_safe(adapter);
@@ -127,12 +152,17 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, U
     } else {
         auto cf = (create_factory_t)native("dxgi.dll", "CreateDXGIFactory");
         if (!cf) return E_FAIL;
-        hr = cf(IID_IDXGIFactory_, (void **)&factory);
+        qs->iid = IID_IDXGIFactory_;
+        qs->out = nullptr;
+        { tt::AppCall app; hr = cf(qs->iid, &qs->out); }
+        factory = static_cast<IDXGIFactory *>(qs->out);
         if (SUCCEEDED(hr)) {
             if (factory) refs.hold(factory, rel);
             if (!tt_probe_com_slots(factory, { 7 }, true)) hr = E_FAIL;
             else {
-                { tt::AppCall app; hr = factory->EnumAdapters(0, &adapter); }
+                qs->out = nullptr;
+                { tt::AppCall app; hr = factory->EnumAdapters(0, reinterpret_cast<IDXGIObject **>(&qs->out)); }
+                adapter = static_cast<IDXGIObject *>(qs->out);
                 if (SUCCEEDED(hr) && adapter) refs.hold(adapter, rel);
             }
         }
@@ -141,12 +171,19 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, U
     tt::IUnknown *dev = nullptr;
     /* D3D10_DRIVER_TYPE_NULL accepts unknown high-word creation flags on Win11 26100 (e.g. 0xFFFF0000). */
     UINT core_flags = (type == D3D10_DRIVER_TYPE_NULL) ? (flags & 0xFFFFu) : flags;
-    hr = core(factory, adapter, core_flags, level, &dev);
+    qs->out = nullptr;
+    { tt::AppCall app; hr = core(factory, adapter, core_flags, level, reinterpret_cast<tt::IUnknown **>(&qs->out)); }
+    dev = static_cast<tt::IUnknown *>(qs->out);
     if (SUCCEEDED(hr) && dev) refs.hold(dev, rel);
     if (SUCCEEDED(hr) && v1) {
         tt::IUnknown *d1 = nullptr;
         if (!tt_probe_com_slots(dev, { 0 }, false)) hr = E_NOINTERFACE;
-        else { GUID iid_dev1 = IID_ID3D10Device1_; tt::AppCall app; hr = dev->QueryInterface(iid_dev1, (void **)&d1); }
+        else {
+            qs->iid = IID_ID3D10Device1_;
+            qs->out = nullptr;
+            { tt::AppCall app; hr = dev->QueryInterface(qs->iid, &qs->out); }
+            d1 = static_cast<tt::IUnknown *>(qs->out);
+        }
         if (SUCCEEDED(hr) && d1) refs.hold(d1, rel);
         refs.undo(dev);
         dev = SUCCEEDED(hr) ? d1 : nullptr;
@@ -154,14 +191,15 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, U
     tt::IUnknown *sc_obj = nullptr;
     if (SUCCEEDED(hr) && sc_desc && sc) {
         UINT sc_fmt = 0;
-        if (user_readable((const BYTE *)sc_desc + 16, 4)) memcpy(&sc_fmt, (const BYTE *)sc_desc + 16, 4);
+        if (!tt_peek_copy(&sc_fmt, (const BYTE *)sc_desc + 16, 4)) sc_fmt = 0;
         if ((sc_fmt >= 70u && sc_fmt <= 84u) || (sc_fmt >= 94u && sc_fmt <= 99u)) {
             hr = E_INVALIDARG;
         } else if (!tt_probe_com_slots(factory, { 10 }, false)) {
             hr = E_FAIL;
         } else {
-            tt::AppCall app;
-            hr = factory->CreateSwapChain(dev, sc_desc, &sc_obj);
+            qs->out = nullptr;
+            { tt::AppCall app; hr = factory->CreateSwapChain(dev, sc_desc, reinterpret_cast<tt::IUnknown **>(&qs->out)); }
+            sc_obj = static_cast<tt::IUnknown *>(qs->out);
         }
         if (sc_obj) refs.hold(sc_obj, rel);
         if (FAILED(hr)) return hr;
@@ -169,16 +207,13 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, U
     refs.undo(adapter);
     refs.undo(factory);
     if (SUCCEEDED(hr)) {
-        if (sc_desc && sc) {
-            if (!user_writable(sc, sizeof(*sc)) || !tt_poke_copy(sc, &sc_obj, sizeof(sc_obj)))
-                return E_INVALIDARG;
-        }
+        if ((sc_desc && sc && !user_writable(sc, sizeof(*sc))) || (out && !user_writable(out, sizeof(*out))))
+            return E_INVALIDARG;
+        if (sc_desc && sc && !tt_poke_copy(sc, &sc_obj, sizeof(sc_obj)))
+            return E_INVALIDARG;
         if (out) {
-            if (!user_writable(out, sizeof(*out)) || !tt_poke_copy(out, &dev, sizeof(dev))) {
-                if (sc_desc && sc) {
-                    tt::IUnknown *nullp = nullptr;
-                    if (user_writable(sc, sizeof(*sc))) (void)tt_poke_copy(sc, &nullp, sizeof(nullp));
-                }
+            if (!tt_poke_copy(out, &dev, sizeof(dev))) {
+                if (sc_desc && sc) (void)tt_poke_copy(sc, &nullp, sizeof(nullp));
                 return E_INVALIDARG;
             }
             if (dev) refs.give(dev);
@@ -202,7 +237,11 @@ static WINAPI HRESULT tt_D3D10CreateBlob(SIZE_T n, ID3D10Blob **out)
     if (!out || !user_writable(out, sizeof(void *))) return (HRESULT)0x8876086cu; /* D3DERR_INVALIDCALL */
     Blob *b = new (std::nothrow) Blob(n);
     if (b && !b->data) { b->Release(); b = nullptr; }
-    *out = b;
+    ID3D10Blob *res = b;
+    if (!tt_poke_copy(out, &res, sizeof(res))) {
+        if (b) b->Release();
+        return (HRESULT)0x8876086cu;
+    }
     return b ? S_OK : E_OUTOFMEMORY;
 }
 static bool d3d10_vtable_ok(const void *obj, size_t slots)
@@ -226,9 +265,13 @@ static const char *profile(const char *kind, void *dev)
     tt::IUnknown *d1 = nullptr;
     bool v41 = false;
     if (d3d10_vtable_ok(dev, 3)) {
-        GUID iid_dev1 = IID_ID3D10Device1_;
-        tt::AppCall app;
-        v41 = SUCCEEDED(((tt::IUnknown *)dev)->QueryInterface(iid_dev1, (void **)&d1));
+        LowScratch<QiScratch> qs;
+        if (qs) {
+            qs->iid = IID_ID3D10Device1_;
+            qs->out = nullptr;
+            { tt::AppCall app; v41 = SUCCEEDED(((tt::IUnknown *)dev)->QueryInterface(qs->iid, &qs->out)); }
+            d1 = static_cast<tt::IUnknown *>(qs->out);
+        }
     }
     if (d1) tt::com_release_safe(d1);
     static const char *names[2][3] = { { "vs_4_0", "ps_4_0", "gs_4_0" }, { "vs_4_1", "ps_4_1", "gs_4_1" } };
@@ -2462,9 +2505,13 @@ HRESULT WINAPI BlendView::GetBlendState(UINT idx, void **out)
         HRESULT hr = E_FAIL;
         HRESULT qhr = E_NOINTERFACE;
         if (owner->is_fx41 && tt_probe_com_slots(owner->dev, { 0 }, false)) {
-            GUID iid_dev1 = IID_ID3D10Device1_;
-            tt::AppCall app;
-            qhr = owner->dev->QueryInterface(iid_dev1, (void **)&dev1);
+            LowScratch<QiScratch> qs;
+            if (qs) {
+                qs->iid = IID_ID3D10Device1_;
+                qs->out = nullptr;
+                { tt::AppCall app; qhr = owner->dev->QueryInterface(qs->iid, &qs->out); }
+                dev1 = static_cast<tt::IUnknown *>(qs->out);
+            }
         }
         if (SUCCEEDED(qhr) && dev1) {
             refs.hold(dev1, d3d10_release_guest_unk);
@@ -3201,7 +3248,14 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         if (!tt_probe_com_slots(dev, {}, true)) return E_INVALIDARG;
         tt::IUnknown *dev1 = nullptr;
         HRESULT qhr = E_NOINTERFACE;
-        { GUID iid_dev1 = IID_ID3D10Device1_; tt::AppCall app; qhr = ((tt::IUnknown *)dev)->QueryInterface(iid_dev1, (void **)&dev1); }
+        {
+            LowScratch<QiScratch> qs;
+            if (!qs) return E_OUTOFMEMORY;
+            qs->iid = IID_ID3D10Device1_;
+            qs->out = nullptr;
+            { tt::AppCall app; qhr = ((tt::IUnknown *)dev)->QueryInterface(qs->iid, &qs->out); }
+            dev1 = static_cast<tt::IUnknown *>(qs->out);
+        }
         if (SUCCEEDED(qhr) && dev1) {
             tt::UnwindUndo dev1_undo(dev1, d3d10_release_guest_unk);
             dev_fl = dev_call_r<UINT>(dev1, 100 /* GetFeatureLevel */);

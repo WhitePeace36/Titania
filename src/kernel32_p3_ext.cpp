@@ -18,6 +18,7 @@
  *   - sechost device notification registration (I_ScRegisterDeviceNotification, I_ScUnregisterDeviceNotification)
  */
 #include "titania.h"
+#include "prefix_tools.h"
 #include "console_session.h"
 #include "file_internal.h"
 #include "nt_io.h"
@@ -422,6 +423,115 @@ static void dosdev_recompute_mask_locked()
     __atomic_store_n(&g_dosdev_drive_mask, mask, __ATOMIC_RELEASE);
 }
 
+static const char *dosdev_strip_prefix(const char *s)
+{
+    if (!s) return "";
+    if ((s[0] == '\\' || s[0] == '/') && (s[1] == '\\' || s[1] == '/') &&
+        (s[2] == '?' || s[2] == '.') && (s[3] == '\\' || s[3] == '/'))
+        s += 4;
+    else if ((s[0] == '\\' || s[0] == '/') && s[1] == '?' && s[2] == '?' && (s[3] == '\\' || s[3] == '/'))
+        s += 4;
+    else if ((s[0] == '\\' || s[0] == '/') && !strncasecmp(s + 1, "GLOBAL??", 8) && (s[9] == '\\' || s[9] == '/'))
+        s += 10;
+    else if ((s[0] == '\\' || s[0] == '/') && !strncasecmp(s + 1, "DosDevices", 10) && (s[11] == '\\' || s[11] == '/'))
+        s += 12;
+    for (int d = 0; d < 8 && !strncasecmp(s, "GLOBALROOT", 10) && (s[10] == '\\' || s[10] == '/'); d++) {
+        s += 11;
+        if (s[0] == '?' && s[1] == '?' && (s[2] == '\\' || s[2] == '/')) s += 3;
+        else if (!strncasecmp(s, "GLOBAL??", 8) && (s[8] == '\\' || s[8] == '/')) s += 9;
+        else if (!strncasecmp(s, "DosDevices", 10) && (s[10] == '\\' || s[10] == '/')) s += 11;
+        else break;
+    }
+    return s;
+}
+
+static bool dosdev_has_dot_segment(const std::string &p)
+{
+    const char *s = dosdev_strip_prefix(p.c_str());
+    while (*s) {
+        while (*s == '\\' || *s == '/') s++;
+        const char *e = s;
+        while (*e && *e != '\\' && *e != '/') e++;
+        size_t n = (size_t)(e - s);
+        if ((n == 1 && s[0] == '.') || (n == 2 && s[0] == '.' && s[1] == '.')) return true;
+        s = e;
+    }
+    return false;
+}
+
+static bool dosdev_targets_z_or_unix(const std::string &p)
+{
+    if (!p.empty() && p[0] == '/') return true;
+    const char *s = dosdev_strip_prefix(p.c_str());
+    if ((s[0] == 'z' || s[0] == 'Z') && s[1] == ':') return true;
+    if (!strncasecmp(s, "unix", 4) && (s[4] == '\0' || s[4] == '\\' || s[4] == '/')) return true;
+    return false;
+}
+
+static std::string dosdev_canon_existing(const char *unix_abs)
+{
+    if (!unix_abs || unix_abs[0] != '/') return "";
+    char *rp = realpath(unix_abs, nullptr);
+    if (rp) {
+        std::string r(rp);
+        free(rp);
+        while (r.size() > 1 && r.back() == '/') r.pop_back();
+        return r == "/" ? std::string() : r;
+    }
+    std::string cur(unix_abs);
+    while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
+    std::string tail;
+    for (;;) {
+        size_t sl = cur.rfind('/');
+        if (sl == std::string::npos) return "";
+        size_t clen = cur.size() - sl - 1;
+        if ((clen == 1 && cur[sl + 1] == '.') || (clen == 2 && cur[sl + 1] == '.' && cur[sl + 2] == '.')) return "";
+        tail.insert(0, cur, sl, std::string::npos);
+        cur.resize(sl ? sl : 1);
+        rp = realpath(cur.c_str(), nullptr);
+        if (rp) {
+            std::string r(rp);
+            free(rp);
+            while (r.size() > 1 && r.back() == '/') r.pop_back();
+            std::string full = (r == "/" ? std::string() : r) + tail;
+            return full == "/" ? std::string() : full;
+        }
+        if (cur == "/") return "";
+    }
+}
+
+static bool dosdev_path_within(const std::string &p, const std::string &root)
+{
+    return !root.empty() && root != "/" && p.size() >= root.size() &&
+           !memcmp(p.data(), root.data(), root.size()) &&
+           (p.size() == root.size() || p[root.size()] == '/');
+}
+
+static bool dosdev_unix_within_no_z_roots(const char *unix_abs)
+{
+    std::string canon = dosdev_canon_existing(unix_abs);
+    if (canon.empty()) return false;
+    if (tt_prefix && *tt_prefix) {
+        std::string dc = dosdev_canon_existing((std::string(tt_prefix) + "/drive_c").c_str());
+        if (dosdev_path_within(canon, dc)) return true;
+        for (char d = 'a'; d <= 'y'; d++) {
+            char link[PATH_MAX];
+            if ((size_t)snprintf(link, sizeof link, "%s/dosdevices/%c:", tt_prefix, d) >= sizeof link) continue;
+            struct stat lst{};
+            if (lstat(link, &lst) != 0) continue;
+            std::string r = dosdev_canon_existing(link);
+            if (dosdev_path_within(canon, r)) return true;
+        }
+    }
+    for (char d = 'd'; d <= 'y'; d++) {
+        if (const char *er = tt_no_z_exe_drive_root(d)) {
+            std::string r = dosdev_canon_existing(er);
+            if (dosdev_path_within(canon, r)) return true;
+        }
+    }
+    return false;
+}
+
 static bool dosdev_parse_blob(const uint8_t *data, size_t len, std::unordered_map<std::string, DosDevEntry> &out)
 {
     if (len < 12 || memcmp(data, "TTDD\x01\0\0\0", 8) != 0) return false;
@@ -463,6 +573,7 @@ static bool dosdev_parse_blob(const uint8_t *data, size_t len, std::unordered_ma
         for (uint32_t j = 0; j < tcnt; j++) {
             std::string t;
             if (!rd_str(t)) return false;
+            if (dosdev_has_dot_segment(t) || (tt_no_z_drive() && dosdev_targets_z_or_unix(t))) continue;
             e.targets.push_back(std::move(t));
         }
         if (!key.empty() && !e.targets.empty()) {
@@ -745,6 +856,36 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
         }
     }
 
+    std::string stored;
+    if (!(flags & 0x2u /* DDD_REMOVE_DEFINITION */)) {
+        if (!has_target) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        stored = (flags & 0x1u /* DDD_RAW_TARGET_PATH */) ? target : ("\\??\\" + target);
+        if (dosdev_has_dot_segment(stored)) {
+            tt_set_last_error(tt_no_z_drive() ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (tt_no_z_drive()) {
+            if (dosdev_targets_z_or_unix(stored)) {
+                tt_set_last_error(ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
+            bool is_drive_key = (key.size() == 2 && key[0] >= 'a' && key[0] <= 'z' && key[1] == ':');
+            tt::Malloc<char> u(tt_win_to_unix(stored.c_str()));
+            if (u) {
+                if (!dosdev_unix_within_no_z_roots(u.get())) {
+                    tt_set_last_error(ERROR_ACCESS_DENIED);
+                    return FALSE;
+                }
+            } else if (is_drive_key) {
+                tt_set_last_error(ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
+        }
+    }
+
     tt::ScopedLock wlk(g_dosdev_write_lock);
     tt::ScopedFlockFd flk;
     const char *pfx = tt_prefix;
@@ -823,14 +964,33 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
                     __atomic_fetch_and(&g_dosdev_drive_mask, ~(1u << (key[0] - 'a')), __ATOMIC_RELEASE);
             }
         } else {
-            if (!has_target) {
-                tt_set_last_error(ERROR_INVALID_PARAMETER);
-                return FALSE;
+            auto it = g_dosdev_map.find(key);
+            if (it == g_dosdev_map.end()) {
+                DosDevEntry ne;
+                if (!tt::try_str_reserve(ne.orig_name, dev_u8.size()) ||
+                    !tt::try_vec_grow(ne.targets, 1) ||
+                    !tt::try_alloc_probe(sizeof(std::pair<const std::string, DosDevEntry>) + key.size() + 64)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                ne.orig_name = dev_u8;
+                ne.targets.push_back(std::move(stored));
+                g_dosdev_map.emplace(key, std::move(ne));
+            } else {
+                auto &entry = it->second;
+                if (!tt::try_vec_grow(entry.targets, entry.targets.size() + 1)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                if (entry.orig_name.empty()) {
+                    if (!tt::try_str_reserve(entry.orig_name, dev_u8.size())) {
+                        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                        return FALSE;
+                    }
+                    entry.orig_name = dev_u8;
+                }
+                entry.targets.push_back(std::move(stored));
             }
-            std::string stored = (flags & 0x1u /* DDD_RAW_TARGET_PATH */) ? target : ("\\??\\" + target);
-            auto &entry = g_dosdev_map[key];
-            if (entry.orig_name.empty()) entry.orig_name = dev_u8;
-            entry.targets.push_back(std::move(stored));
             if (key.size() == 2 && key[0] >= 'a' && key[0] <= 'z' && key[1] == ':')
                 __atomic_fetch_or(&g_dosdev_drive_mask, 1u << (key[0] - 'a'), __ATOMIC_RELEASE);
         }
@@ -916,6 +1076,7 @@ extern "C" bool tt_dos_device_lookup_drive(char drive_lower, char *out, size_t c
     if (it == g_dosdev_map.end() || it->second.targets.empty()) return false;
     const std::string &tgt = it->second.targets.back();
     if (tgt.empty() || tgt.size() + 1 > cap) return false;
+    if (dosdev_has_dot_segment(tgt) || (tt_no_z_drive() && dosdev_targets_z_or_unix(tgt))) return false;
     memcpy(out, tgt.c_str(), tgt.size() + 1);
     return true;
 }
@@ -1080,12 +1241,25 @@ static HANDLE find_first_volume_mount_point_impl(const std::u16string &rp_w, voi
     }
 
     std::vector<std::string> found;
+    bool oom = false;
     {
         tt::ScopedRdLock lk(g_dosdev_lock);
         for (const auto &[mp, entry] : g_vol_mounts) {
-            if (mp.size() > rs.size() && mp.compare(0, rs.size(), rs) == 0)
-                found.push_back(entry.orig_mp.substr(rs.size()));
+            if (mp.size() > rs.size() && mp.compare(0, rs.size(), rs) == 0) {
+                std::string sub;
+                if (!tt::try_str_reserve(sub, entry.orig_mp.size() - rs.size()) ||
+                    !tt::try_vec_grow(found, found.size() + 1)) {
+                    oom = true;
+                    break;
+                }
+                sub.assign(entry.orig_mp, rs.size(), std::string::npos);
+                found.push_back(std::move(sub));
+            }
         }
+    }
+    if (oom) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
     }
     if (found.empty()) {
         tt_set_last_error(ERROR_NO_MORE_FILES);
@@ -2160,13 +2334,14 @@ struct BackupStreamCtx {
 };
 
 static pthread_mutex_t g_backup_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<BackupStreamCtx *> g_backup_ctxs;
+static std::vector<BackupStreamCtx *> g_backup_ctxs;
 
 static BackupStreamCtx *backup_ctx_acquire(void *raw, bool expect_writing)
 {
     auto *ctx = (BackupStreamCtx *)raw;
     tt::ScopedLock lk(g_backup_lock);
-    if (!g_backup_ctxs.count(ctx) || ctx->writing != expect_writing) return nullptr;
+    auto it = std::find(g_backup_ctxs.begin(), g_backup_ctxs.end(), ctx);
+    if (it == g_backup_ctxs.end() || ctx->writing != expect_writing) return nullptr;
     ctx->refs++;
     return ctx;
 }
@@ -2189,13 +2364,14 @@ static BOOL backup_ctx_abort(void **ctx_ptr, bool expect_writing)
     bool destroy = false;
     {
         tt::ScopedLock lk(g_backup_lock);
-        auto it = g_backup_ctxs.find((BackupStreamCtx *)raw);
+        auto it = std::find(g_backup_ctxs.begin(), g_backup_ctxs.end(), (BackupStreamCtx *)raw);
         if (it == g_backup_ctxs.end() || (*it)->writing != expect_writing) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
         ctx = *it;
-        g_backup_ctxs.erase(it);
+        *it = g_backup_ctxs.back();
+        g_backup_ctxs.pop_back();
         if (ctx->refs > 0 && --ctx->refs == 0) destroy = true;
     }
     *ctx_ptr = nullptr;
@@ -2236,10 +2412,15 @@ static WINAPI BOOL tt_BackupRead(HANDLE hfile, BYTE *buf, DWORD to_read, DWORD *
         ctx->writing = false;
         ctx->total_file_size = (st.st_size > 0) ? (uint64_t)st.st_size : 0;
         ctx->refs = 2; /* 1 for registry, 1 for this call */
+        bool reg_ok = false;
         {
             tt::ScopedLock lk(g_backup_lock);
-            g_backup_ctxs.insert(ctx);
+            if (tt::try_vec_grow(g_backup_ctxs, g_backup_ctxs.size() + 1)) {
+                g_backup_ctxs.push_back(ctx);
+                reg_ok = true;
+            }
         }
+        if (!reg_ok) { delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         *ctx_ptr = ctx;
     } else {
         ctx = backup_ctx_acquire(*ctx_ptr, false);
@@ -2398,10 +2579,15 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
         if (!ctx) { free(stage); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         ctx->writing = true;
         ctx->refs = 2; /* 1 for registry, 1 for this call */
+        bool reg_ok = false;
         {
             tt::ScopedLock lk(g_backup_lock);
-            g_backup_ctxs.insert(ctx);
+            if (tt::try_vec_grow(g_backup_ctxs, g_backup_ctxs.size() + 1)) {
+                g_backup_ctxs.push_back(ctx);
+                reg_ok = true;
+            }
         }
+        if (!reg_ok) { delete ctx; free(stage); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         *ctx_ptr = ctx;
     } else {
         ctx = backup_ctx_acquire(*ctx_ptr, true);
@@ -2876,13 +3062,17 @@ static void *mailslot_async_watcher(void *arg)
             stop = true;
         } else if (!c->hdr || !mailslot_server_alive_fd(c->io_fd)) {
             while (!c->pending_reads.empty()) {
+                if (!tt::try_vec_grow(batch, batch.size() + 1)) break;
                 batch.push_back({ c->pending_reads.front(), {}, (NTSTATUS)0xC0000120 });
                 c->pending_reads.pop_front();
             }
-            c->watcher_running = false;
-            stop = true;
+            if (c->pending_reads.empty()) {
+                c->watcher_running = false;
+                stop = true;
+            }
         } else {
             while (!c->pending_reads.empty() && c->hdr->msg_count > 0) {
+                if (!tt::try_vec_grow(batch, batch.size() + 1)) break;
                 mailslot_pending pr = c->pending_reads.front();
                 c->pending_reads.pop_front();
                 mailslot_buf payload;
@@ -3008,6 +3198,7 @@ bool tt_mailslot_cancel(tt_object *o, void *ov, tt_thread *only)
     pthread_mutex_lock(&c->mu);
     for (auto it = c->pending_reads.begin(); it != c->pending_reads.end(); ) {
         if ((!ov || it->iosb == ov) && (!only || it->issuer == only->serial)) {
+            if (!tt::try_vec_grow(hit, hit.size() + 1)) break;
             hit.push_back(*it);
             it = c->pending_reads.erase(it);
         } else {
@@ -3030,7 +3221,7 @@ bool tt_mailslot_cancel(tt_object *o, void *ov, tt_thread *only)
 
 static void mailslot_close_server_handle(tt_object *o, mailslot_handle *mh, mailslot_core *c)
 {
-    std::deque<mailslot_pending> cancelled;
+    std::vector<mailslot_pending> cancelled;
     pthread_mutex_lock(&c->mu);
     mailslot_file_lock(c);
     if (mh->srv_lock_fd >= 0) {
@@ -3047,6 +3238,7 @@ static void mailslot_close_server_handle(tt_object *o, mailslot_handle *mh, mail
     mailslot_file_unlock(c);
     for (auto it = c->pending_reads.begin(); it != c->pending_reads.end(); ) {
         if (!alive || it->slot_obj == o) {
+            if (!tt::try_vec_grow(cancelled, cancelled.size() + 1)) break;
             cancelled.push_back(*it);
             it = c->pending_reads.erase(it);
         } else {
@@ -3082,11 +3274,12 @@ bool tt_mailslot_cancel_sync(uint64_t serial)
     std::vector<mailslot_core *> cores;
     {
         tt::ScopedLock lk(g_mailslot_lock);
-        cores.reserve(g_mailslot_objs.size());
-        for (const auto &kv : g_mailslot_objs) {
-            if (kv.second && kv.second->is_server && kv.second->core) {
-                mailslot_core_ref(kv.second->core);
-                cores.push_back(kv.second->core);
+        if (tt::try_vec_grow(cores, g_mailslot_objs.size())) {
+            for (const auto &kv : g_mailslot_objs) {
+                if (kv.second && kv.second->is_server && kv.second->core) {
+                    mailslot_core_ref(kv.second->core);
+                    cores.push_back(kv.second->core);
+                }
             }
         }
     }
@@ -3115,11 +3308,12 @@ void tt_mailslot_thread_gone(tt_thread *t)
     std::vector<mailslot_core *> cores;
     {
         tt::ScopedLock lk(g_mailslot_lock);
-        cores.reserve(g_mailslot_objs.size());
-        for (const auto &kv : g_mailslot_objs) {
-            if (kv.second && kv.second->is_server && kv.second->core) {
-                mailslot_core_ref(kv.second->core);
-                cores.push_back(kv.second->core);
+        if (tt::try_vec_grow(cores, g_mailslot_objs.size())) {
+            for (const auto &kv : g_mailslot_objs) {
+                if (kv.second && kv.second->is_server && kv.second->core) {
+                    mailslot_core_ref(kv.second->core);
+                    cores.push_back(kv.second->core);
+                }
             }
         }
     }
@@ -3133,13 +3327,17 @@ void tt_mailslot_thread_gone(tt_thread *t)
                 sw->cancelled = true;
                 sw->linked = false;
                 it = c->sync_waits.erase(it);
-                if (--sw->refs == 0) { drop_cores.push_back(sw->core); delete sw; }
+                if (--sw->refs == 0) {
+                    if (tt::try_vec_grow(drop_cores, drop_cores.size() + 1)) drop_cores.push_back(sw->core);
+                    delete sw;
+                }
             } else {
                 ++it;
             }
         }
         for (auto it = c->pending_reads.begin(); it != c->pending_reads.end(); ) {
             if (it->issuer == serial) {
+                if (!tt::try_vec_grow(hit, hit.size() + 1)) break;
                 hit.push_back(*it);
                 it = c->pending_reads.erase(it);
             } else {
@@ -3793,6 +3991,12 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
             pthread_mutex_unlock(&c->mu);
             return (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
         }
+        if (!tt::try_vec_grow(c->sync_waits, c->sync_waits.size() + 1)) {
+            delete sw;
+            mailslot_file_unlock(c);
+            pthread_mutex_unlock(&c->mu);
+            return (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
+        }
         mailslot_core_ref(c);
         c->sync_waits.push_back(sw);
         sw_undo.held(sw);
@@ -3937,6 +4141,7 @@ static NTSTATUS mailslot_write_core(tt_object *o, mailslot_handle *mh, mailslot_
     }
     if (c->hdr->msg_count == 0) {
         while (!c->pending_reads.empty()) {
+            if (!tt::try_vec_grow(completed, completed.size() + 1)) break;
             mailslot_pending pr = c->pending_reads.front();
             c->pending_reads.pop_front();
             bool fit = len <= pr.len;
@@ -4416,7 +4621,14 @@ static WINAPI DWORD tt_GetConsoleAliasExesLengthA(void)
     std::vector<std::u16string> exes;
     {
         tt::ScopedLock lk(g_con_ext_lock);
-        for (const auto &[exe, _] : g_con_aliases) exes.push_back(exe);
+        if (tt::try_vec_grow(exes, g_con_aliases.size())) {
+            for (const auto &[exe, _] : g_con_aliases) {
+                std::u16string cp;
+                if (!tt::try_str_reserve(cp, exe.size())) break;
+                cp = exe;
+                exes.push_back(std::move(cp));
+            }
+        }
     }
     size_t bytes = 0;
     for (const auto &exe : exes) {
@@ -4467,7 +4679,14 @@ static WINAPI DWORD tt_GetConsoleAliasesLengthA(const char *exe_name)
         tt::ScopedLock lk(g_con_ext_lock);
         auto it = g_con_aliases.find(ek);
         if (it == g_con_aliases.end()) return 0;
-        for (const auto &[_, kv] : it->second) items.push_back(kv);
+        if (tt::try_vec_grow(items, it->second.size())) {
+            for (const auto &[_, kv] : it->second) {
+                std::u16string k1, k2;
+                if (!tt::try_str_reserve(k1, kv.first.size()) || !tt::try_str_reserve(k2, kv.second.size())) break;
+                k1 = kv.first; k2 = kv.second;
+                items.emplace_back(std::move(k1), std::move(k2));
+            }
+        }
     }
     size_t bytes = 0;
     for (const auto &kv : items) {
@@ -4777,7 +4996,7 @@ struct PseudoConsoleObj {
 };
 static constexpr DWORD HPCON_MAGIC = 0x50434F4Eu;
 static pthread_mutex_t g_hpcon_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<PseudoConsoleObj *> g_hpcons;
+static std::vector<PseudoConsoleObj *> g_hpcons;
 
 static bool pcon_pidfd_alive(int pfd)
 {
@@ -4808,10 +5027,12 @@ static void pcon_fetch_shm(PseudoConsoleObj *pc)
         tt::ScopedLock lk(pc->mu);
         if (pc->con_shm && pcon_pidfd_alive(pc->con_shm_pidfd)) return;
         pcon_prune_dead_locked(pc);
-        for (size_t i = pc->children.size(); i--; ) {
-            const PconChild &ch = pc->children[i];
-            int d = fcntl(ch.pidfd, F_DUPFD_CLOEXEC, 3);
-            if (d >= 0) live.push_back({ ch.pid, d });
+        if (tt::try_vec_grow(live, pc->children.size())) {
+            for (size_t i = pc->children.size(); i--; ) {
+                const PconChild &ch = pc->children[i];
+                int d = fcntl(ch.pidfd, F_DUPFD_CLOEXEC, 3);
+                if (d >= 0) live.push_back({ ch.pid, d });
+            }
         }
     }
     int chosen_idx = -1;
@@ -4878,15 +5099,19 @@ static void pcon_signal_attached(PseudoConsoleObj *pc, int sig)
     {
         tt::ScopedLock lk(pc->mu);
         pcon_prune_dead_locked(pc);
-        for (const PconChild &ch : pc->children) {
-            int d = ch.pidfd >= 0 ? fcntl(ch.pidfd, F_DUPFD_CLOEXEC, 3) : -1;
-            if (d >= 0) snap.push_back({ ch.pid, d });
+        if (tt::try_vec_grow(snap, pc->children.size())) {
+            for (const PconChild &ch : pc->children) {
+                int d = ch.pidfd >= 0 ? fcntl(ch.pidfd, F_DUPFD_CLOEXEC, 3) : -1;
+                if (d >= 0) snap.push_back({ ch.pid, d });
+            }
         }
         if (pc->con_shm && pc->con_shm_fd >= 0) {
             shm_fd = fcntl(pc->con_shm_fd, F_DUPFD_CLOEXEC, 3);
-            for (size_t i = 0; i < TT_CONSOLE_SHM_MAXPIDS; i++) {
-                uint32_t p = __atomic_load_n(&pc->con_shm->pids[i], __ATOMIC_ACQUIRE);
-                if (p && p != (uint32_t)getpid()) extra_pids.push_back(p);
+            if (tt::try_vec_grow(extra_pids, TT_CONSOLE_SHM_MAXPIDS)) {
+                for (size_t i = 0; i < TT_CONSOLE_SHM_MAXPIDS; i++) {
+                    uint32_t p = __atomic_load_n(&pc->con_shm->pids[i], __ATOMIC_ACQUIRE);
+                    if (p && p != (uint32_t)getpid()) extra_pids.push_back(p);
+                }
             }
         }
     }
@@ -5068,9 +5293,19 @@ static WINAPI HRESULT tt_CreatePseudoConsole(DWORD size_coord, HANDLE input, HAN
             if (cp[1] >= 0) close(cp[1]);
         }
     }
+    bool hp_ok = false;
     {
         tt::ScopedLock lk(g_hpcon_lock);
-        g_hpcons.insert(pc);
+        if (tt::try_vec_grow(g_hpcons, g_hpcons.size() + 1)) {
+            g_hpcons.push_back(pc);
+            hp_ok = true;
+        }
+    }
+    if (!hp_ok) {
+        if (pc->input && pc->input_obj) tt_handle_close_if(pc->input, pc->input_obj.get());
+        if (pc->output && pc->output_obj) tt_handle_close_if(pc->output, pc->output_obj.get());
+        delete pc;
+        return (HRESULT)0x8007000Eu; /* E_OUTOFMEMORY */
     }
     *out_hpcon = pc;
     return S_OK;
@@ -5083,7 +5318,7 @@ static WINAPI HRESULT tt_ResizePseudoConsole(void *hpcon, DWORD size_coord)
     if (cols < 0 || rows < 0 || !hpcon) return (HRESULT)0x80070057;   /* 0x0 is taken (Windows) */
     tt::ScopedLock lk(g_hpcon_lock);
     auto *pc = (PseudoConsoleObj *)hpcon;
-    if (!g_hpcons.count(pc) || pc->magic != HPCON_MAGIC) return (HRESULT)0x80070006; /* E_HANDLE */
+    if (std::find(g_hpcons.begin(), g_hpcons.end(), pc) == g_hpcons.end() || pc->magic != HPCON_MAGIC) return (HRESULT)0x80070006; /* E_HANDLE */
     pc->cols = cols;
     pc->rows = rows;
     return S_OK;
@@ -5094,10 +5329,11 @@ static WINAPI void tt_ClosePseudoConsole(void *hpcon)
     PseudoConsoleObj *pc = nullptr;
     {
         tt::ScopedLock lk(g_hpcon_lock);
-        auto it = g_hpcons.find((PseudoConsoleObj *)hpcon);
+        auto it = std::find(g_hpcons.begin(), g_hpcons.end(), (PseudoConsoleObj *)hpcon);
         if (it == g_hpcons.end()) return;
         pc = *it;
-        g_hpcons.erase(it);
+        *it = g_hpcons.back();
+        g_hpcons.pop_back();
         pc->magic = 0;
     }
     if (pc->pump_started) {
@@ -5121,7 +5357,7 @@ bool tt_pseudoconsole_dims(void *hpcon, SHORT *cols, SHORT *rows)
     if (!hpcon) return false;
     tt::ScopedLock lk(g_hpcon_lock);
     auto *pc = (PseudoConsoleObj *)hpcon;
-    if (!g_hpcons.count(pc) || pc->magic != HPCON_MAGIC) return false;
+    if (std::find(g_hpcons.begin(), g_hpcons.end(), pc) == g_hpcons.end() || pc->magic != HPCON_MAGIC) return false;
     if (cols) *cols = pc->cols;
     if (rows) *rows = pc->rows;
     return true;
@@ -5136,7 +5372,7 @@ bool tt_pseudoconsole_export_fds(void *hpcon, SHORT *cols, SHORT *rows, int *in_
     {
         tt::ScopedLock lk(g_hpcon_lock);
         auto *pc = (PseudoConsoleObj *)hpcon;
-        if (!g_hpcons.count(pc) || pc->magic != HPCON_MAGIC) return false;
+        if (std::find(g_hpcons.begin(), g_hpcons.end(), pc) == g_hpcons.end() || pc->magic != HPCON_MAGIC) return false;
         if (cols) *cols = pc->cols;
         if (rows) *rows = pc->rows;
         oin = tt::handle(pc->input, TT_OBJ_FILE);
@@ -5161,14 +5397,18 @@ void tt_pseudoconsole_attach_child(void *hpcon, pid_t child_pid, int child_pidfd
     if (!hpcon || child_pid <= 0 || child_pidfd < 0) return;
     tt::ScopedLock lk(g_hpcon_lock);
     auto *pc = (PseudoConsoleObj *)hpcon;
-    if (!g_hpcons.count(pc) || pc->magic != HPCON_MAGIC) return;
+    if (std::find(g_hpcons.begin(), g_hpcons.end(), pc) == g_hpcons.end() || pc->magic != HPCON_MAGIC) return;
     int dup_pfd = fcntl(child_pidfd, F_DUPFD_CLOEXEC, 3);
     if (dup_pfd < 0) return;
     {
         tt::ScopedLock cl(pc->mu);
         pcon_prune_dead_locked(pc);
-        pc->children.push_back({ child_pid, dup_pfd });
+        if (tt::try_vec_grow(pc->children, pc->children.size() + 1)) {
+            pc->children.push_back({ child_pid, dup_pfd });
+            dup_pfd = -1;
+        }
     }
+    if (dup_pfd >= 0) close(dup_pfd);
     if (!pc->pump_started && pc->in_fd >= 0 && pc->child_in_w >= 0 && pc->stop_efd >= 0) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
@@ -5354,15 +5594,15 @@ struct UmsThreadCtx {
 };
 
 static pthread_mutex_t g_ums_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<UmsCompletionList *> g_ums_lists;
-static std::unordered_set<UmsThreadCtx *> g_ums_ctxs;
+static std::vector<UmsCompletionList *> g_ums_lists;
+static std::vector<UmsThreadCtx *> g_ums_ctxs;
 static thread_local UmsThreadCtx *g_tls_ums_cur = nullptr;
 
 static UmsCompletionList *ums_list_acquire(void *p)
 {
     auto *lst = (UmsCompletionList *)p;
     tt::ScopedLock lk(g_ums_lock);
-    if (!g_ums_lists.count(lst)) return nullptr;
+    if (std::find(g_ums_lists.begin(), g_ums_lists.end(), lst) == g_ums_lists.end()) return nullptr;
     lst->refs++;
     return lst;
 }
@@ -5377,7 +5617,7 @@ static UmsThreadCtx *ums_ctx_acquire(void *p)
 {
     auto *ctx = (UmsThreadCtx *)p;
     tt::ScopedLock lk(g_ums_lock);
-    if (!g_ums_ctxs.count(ctx)) return nullptr;
+    if (std::find(g_ums_ctxs.begin(), g_ums_ctxs.end(), ctx) == g_ums_ctxs.end()) return nullptr;
     ctx->refs++;
     return ctx;
 }
@@ -5390,29 +5630,52 @@ static void ums_ctx_release(UmsThreadCtx *ctx)
 
 static WINAPI BOOL tt_CreateUmsCompletionList(void **list_out)
 {
-    if (!list_out || !tt_probe_write(list_out, sizeof(*list_out))) {
+    if (!list_out || !tt_probe_write(list_out, sizeof(*list_out)) || !tt_poke(list_out, (void *)nullptr)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *list_out = nullptr;
     static void *s_ce;
     auto pCE = k32_fn<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>(&s_ce, "CreateEventW");
     HANDLE ev = pCE ? pCE(nullptr, TRUE, FALSE, nullptr) : nullptr;
     if (!ev) return FALSE;
     tt::Ref ev_obj = tt::handle(ev, TT_OBJ_EVENT);
-    auto *lst = new (std::nothrow) UmsCompletionList{};
-    if (!lst) {
+    void *raw = tt_heap_alloc(sizeof(UmsCompletionList), false);
+    if (!raw) {
         if (ev_obj) tt_handle_close_if(ev, ev_obj.get());
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
+    auto *lst = new (raw) UmsCompletionList{};
     lst->event = ev;
     lst->event_obj = std::move(ev_obj);
+    bool reg_ok = false;
     {
         tt::ScopedLock lk(g_ums_lock);
-        g_ums_lists.insert(lst);
+        if (tt::try_vec_grow(g_ums_lists, g_ums_lists.size() + 1)) {
+            g_ums_lists.push_back(lst);
+            reg_ok = true;
+        }
     }
-    *list_out = lst;
+    if (!reg_ok) {
+        if (lst->event && lst->event_obj) tt_handle_close_if(lst->event, lst->event_obj.get());
+        lst->~UmsCompletionList();
+        tt_heap_free(lst);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    void *out_p = lst;
+    if (!tt_poke_copy(list_out, &out_p, sizeof out_p)) {
+        {
+            tt::ScopedLock lk(g_ums_lock);
+            auto it = std::find(g_ums_lists.begin(), g_ums_lists.end(), lst);
+            if (it != g_ums_lists.end()) { *it = g_ums_lists.back(); g_ums_lists.pop_back(); }
+        }
+        if (lst->event && lst->event_obj) tt_handle_close_if(lst->event, lst->event_obj.get());
+        lst->~UmsCompletionList();
+        tt_heap_free(lst);
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -5421,7 +5684,7 @@ static WINAPI BOOL tt_DeleteUmsCompletionList(void *list_ptr)
     UmsCompletionList *lst = nullptr;
     {
         tt::ScopedLock lk(g_ums_lock);
-        auto it = g_ums_lists.find((UmsCompletionList *)list_ptr);
+        auto it = std::find(g_ums_lists.begin(), g_ums_lists.end(), (UmsCompletionList *)list_ptr);
         if (it == g_ums_lists.end()) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
@@ -5438,10 +5701,12 @@ static WINAPI BOOL tt_DeleteUmsCompletionList(void *list_ptr)
                 return FALSE;
             }
         }
-        g_ums_lists.erase(it);
+        *it = g_ums_lists.back();
+        g_ums_lists.pop_back();
     }
     if (lst->event && lst->event_obj) tt_handle_close_if(lst->event, lst->event_obj.get());
-    delete lst;
+    lst->~UmsCompletionList();
+    tt_heap_free(lst);
     return TRUE;
 }
 
@@ -5506,21 +5771,42 @@ static WINAPI BOOL tt_DequeueUmsCompletionListItems(void *list_ptr, DWORD timeou
 
 static WINAPI BOOL tt_CreateUmsThreadContext(void **ctx_out)
 {
-    if (!ctx_out || !tt_probe_write(ctx_out, sizeof(*ctx_out))) {
+    if (!ctx_out || !tt_probe_write(ctx_out, sizeof(*ctx_out)) || !tt_poke(ctx_out, (void *)nullptr)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    auto *ctx = new (std::nothrow) UmsThreadCtx{};
-    if (!ctx) {
-        *ctx_out = nullptr;
+    void *raw = tt_heap_alloc(sizeof(UmsThreadCtx), false);
+    if (!raw) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
+    auto *ctx = new (raw) UmsThreadCtx{};
+    bool reg_ok = false;
     {
         tt::ScopedLock lk(g_ums_lock);
-        g_ums_ctxs.insert(ctx);
+        if (tt::try_vec_grow(g_ums_ctxs, g_ums_ctxs.size() + 1)) {
+            g_ums_ctxs.push_back(ctx);
+            reg_ok = true;
+        }
     }
-    *ctx_out = ctx;
+    if (!reg_ok) {
+        ctx->~UmsThreadCtx();
+        tt_heap_free(ctx);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    void *out_p = ctx;
+    if (!tt_poke_copy(ctx_out, &out_p, sizeof out_p)) {
+        {
+            tt::ScopedLock lk(g_ums_lock);
+            auto it = std::find(g_ums_ctxs.begin(), g_ums_ctxs.end(), ctx);
+            if (it != g_ums_ctxs.end()) { *it = g_ums_ctxs.back(); g_ums_ctxs.pop_back(); }
+        }
+        ctx->~UmsThreadCtx();
+        tt_heap_free(ctx);
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -5529,7 +5815,7 @@ static WINAPI BOOL tt_DeleteUmsThreadContext(void *ctx_ptr)
     UmsThreadCtx *ctx = nullptr;
     {
         tt::ScopedLock lk(g_ums_lock);
-        auto it = g_ums_ctxs.find((UmsThreadCtx *)ctx_ptr);
+        auto it = std::find(g_ums_ctxs.begin(), g_ums_ctxs.end(), (UmsThreadCtx *)ctx_ptr);
         if (it == g_ums_ctxs.end()) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
@@ -5539,9 +5825,11 @@ static WINAPI BOOL tt_DeleteUmsThreadContext(void *ctx_ptr)
             tt_set_last_error(ERROR_BUSY);
             return FALSE;
         }
-        g_ums_ctxs.erase(it);
+        *it = g_ums_ctxs.back();
+        g_ums_ctxs.pop_back();
     }
-    delete ctx;
+    ctx->~UmsThreadCtx();
+    tt_heap_free(ctx);
     return TRUE;
 }
 

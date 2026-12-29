@@ -21816,3 +21816,8 @@ src/p4_com_classes.cpp                ^test_h43_p0_p4com_dshow_1440\b
 src/dshow_classes.cpp                 ^test_h43_p0_p4com_dshow_1440\b
 src/mf_ext.cpp                        ^test_h43_p0_p4com_dshow_1440\b
 tests/test_h43_p0_p4com_dshow_1440.c  ^test_h43_p0_p4com_dshow_1440\b
+# test_h43_p1_d3d10_k32p3_1440: Hunt 42/43 P1/P2 (H43-GFX-01/02 d3d10, H42-SEC-01/H42-CSP-09 kernel32_p3_ext, H43-PLU-10 msvcrt_ext)
+src/d3d10.cpp                         ^test_h43_p1_d3d10_k32p3_1440\b
+src/kernel32_p3_ext.cpp               ^test_h43_p1_d3d10_k32p3_1440\b
+src/msvcrt_ext.cpp                    ^test_h43_p1_d3d10_k32p3_1440\b
+tests/test_h43_p1_d3d10_k32p3_1440.c  ^test_h43_p1_d3d10_k32p3_1440\b
