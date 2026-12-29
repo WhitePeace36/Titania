@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "ui.h"
@@ -1479,7 +1480,10 @@ static WINAPI BOOL tt_SetupColorMatchingW(void *pcms_p)
         return FALSE;
     }
     COLORMATCHSETUPW_ cms = {};
-    memcpy(&cms, pcms_p, sizeof(cms));
+    if (!tt_probe_peek_copy(&cms, pcms_p, sizeof(cms))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (cms.dwSize != sizeof(COLORMATCHSETUPW_) || cms.dwVersion != COLOR_MATCH_VERSION_) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1493,26 +1497,44 @@ static WINAPI BOOL tt_SetupColorMatchingW(void *pcms_p)
     }
     static const char16_t srgb[] = u"sRGB Color Space Profile.icm";
     constexpr size_t srgb_len = sizeof(srgb) / sizeof(srgb[0]);
-    auto probe_profile = [&](WCHAR *buf, DWORD cch) -> bool {
-        if (!buf || !cch) return true;
+    struct ProfOut { WCHAR *buf; DWORD cch; bool fill; WCHAR saved[srgb_len]; };
+    ProfOut profs[3] = {
+        { cms.pMonitorProfile, cms.ccMonitorProfile, false, {} },
+        { cms.pPrinterProfile, cms.ccPrinterProfile, false, {} },
+        { cms.pTargetProfile,  cms.ccTargetProfile,  false, {} },
+    };
+    for (auto &p : profs) {
+        if (!p.buf || !p.cch) continue;
         size_t bytes = 0;
-        return tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) && tt_probe_write_range(buf, bytes, &st);
-    };
-    if (!probe_profile(cms.pMonitorProfile, cms.ccMonitorProfile) ||
-        !probe_profile(cms.pPrinterProfile, cms.ccPrinterProfile) ||
-        !probe_profile(cms.pTargetProfile, cms.ccTargetProfile)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        if (!tt::checked_mul((size_t)p.cch, sizeof(WCHAR), &bytes) ||
+            !tt_probe_write_range(p.buf, bytes, &st)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (p.cch >= srgb_len) {
+            WCHAR first = 0;
+            if (!tt_probe_peek_copy(&first, p.buf, sizeof(first))) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            if (first == 0) {
+                if (!tt_probe_peek_copy(p.saved, p.buf, sizeof(srgb))) {
+                    tt_set_last_error(ERROR_INVALID_PARAMETER);
+                    return FALSE;
+                }
+                p.fill = true;
+            }
+        }
     }
-    auto fill_profile = [&](WCHAR *buf, DWORD cch) {
-        if (!buf || !cch || cch < srgb_len) return;
-        WCHAR first = 0;
-        memcpy(&first, buf, sizeof(first));
-        if (first == 0) memcpy(buf, srgb, sizeof(srgb));
-    };
-    fill_profile(cms.pMonitorProfile, cms.ccMonitorProfile);
-    fill_profile(cms.pPrinterProfile, cms.ccPrinterProfile);
-    fill_profile(cms.pTargetProfile, cms.ccTargetProfile);
+    for (size_t i = 0; i < 3; i++) {
+        if (profs[i].fill && !tt_probe_poke_copy(profs[i].buf, srgb, sizeof(srgb))) {
+            while (i-- > 0) {
+                if (profs[i].fill) (void)tt_probe_poke_copy(profs[i].buf, profs[i].saved, sizeof(srgb));
+            }
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
     if (apply_cb) {
         typedef BOOL (WINAPI *apply_cb_t)(COLORMATCHSETUPW_ *, LPARAM);
         tt::AppCall ac;

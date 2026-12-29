@@ -8894,6 +8894,7 @@ run "test_h33_p1_com_unify_1440 (Bug Hunt 33 P1 H33-UNIFY-01: fault-safe out-of-
 run "test_p3_stack_bytes_w2_1440 (P3 i386 __stdcall stack-pop arity parity for 17 combase exports vs Win11 26100)" "TEST_P3_STACK_BYTES_W2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_stack_bytes_w2_1440.exe
 run "test_p3_stack_bytes_w3_1440 (P3 stack-bytes W3: all 33 sechost Win11 26100 i386 __stdcall stack-pop arity fixes + advapi32 forwarders)" "TEST_P3_STACK_BYTES_W3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_stack_bytes_w3_1440.exe
 run "test_h33_p2_dmusic_wicm_1440 (Bug Hunt 33 P2: H33-DLK-06 dmusic player_spawning_ at_end undo across TerminateThread + wic_meta WicMetaCom->tt::Com QI parity)" "TEST_H33_P2_DMUSIC_WICM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h33_p2_dmusic_wicm_1440.exe
+run "test_p3_bcp_uisat_1440 (H13Z-64 odbcbcp bcp_getcolfmt/setcolfmt BCP_FMT_COLLATION fault-safe probes; H13Z-68 icmui SetupColorMatchingW/A unaligned snapshot & RO/NOACCESS fault safety)" "TEST_P3_BCP_UISAT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_bcp_uisat_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

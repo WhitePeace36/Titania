@@ -4869,7 +4869,7 @@ static WINAPI INT tt_bcp_colfmt(HANDLE hdbc, INT idxUserCol, BYTE eUserDataType,
 
 static WINAPI INT tt_bcp_getcolfmt(HANDLE hdbc, INT field, INT property, void *pValue, INT cbValue, INT *pcbLen)
 {
-    if (!hdbc || field < 1 || !pValue || cbValue <= 0 || !pcbLen || !tt_mem_writable(pcbLen, sizeof(INT)))
+    if (!hdbc || field < 1 || !pValue || cbValue < 0 || !pcbLen || !tt_mem_writable(pcbLen, sizeof(INT)))
         return BCP_FAIL;
     BcpColFmt fmt;
     {
@@ -4878,33 +4878,27 @@ static WINAPI INT tt_bcp_getcolfmt(HANDLE hdbc, INT field, INT property, void *p
         if (it == g_bcp_sessions.end() || (size_t)field > it->second.col_fmts.size()) return BCP_FAIL;
         fmt = it->second.col_fmts[(size_t)(field - 1)];
     }
-    auto write_int = [&](INT v) -> INT {
-        *pcbLen = sizeof(INT);
-        if (cbValue < (INT)sizeof(INT) || !tt_mem_writable(pValue, sizeof(INT))) return BCP_FAIL;
-        memcpy(pValue, &v, sizeof(INT));
+    auto write_bytes = [&](const void *src, size_t n) -> INT {
+        INT need = (INT)n;
+        if (cbValue < need) {
+            if (cbValue > 0 && !tt_mem_writable(pValue, (size_t)cbValue)) return BCP_FAIL;
+            (void)tt_probe_poke_copy(pcbLen, &need, sizeof(need));
+            return BCP_FAIL;
+        }
+        if (n > 0 && (!tt_mem_writable(pValue, n) || !tt_probe_poke_copy(pValue, src, n)))
+            return BCP_FAIL;
+        if (!tt_probe_poke_copy(pcbLen, &need, sizeof(need)))
+            return BCP_FAIL;
         return BCP_SUCCEED;
     };
+    auto write_int = [&](INT v) -> INT { return write_bytes(&v, sizeof(v)); };
     switch (property) {
     case 1 /* BCP_FMT_TYPE */:          return write_int((INT)fmt.data_type);
     case 2 /* BCP_FMT_INDICATOR_LEN */: return write_int(fmt.indicator_len);
     case 3 /* BCP_FMT_DATA_LEN */:      return write_int((INT)fmt.data_len);
-    case 4 /* BCP_FMT_TERMINATOR */:
-        *pcbLen = (INT)fmt.term.size();
-        if (cbValue < (INT)fmt.term.size()) return BCP_FAIL;
-        if (!fmt.term.empty()) {
-            if (!tt_mem_writable(pValue, fmt.term.size())) return BCP_FAIL;
-            memcpy(pValue, fmt.term.data(), fmt.term.size());
-        }
-        return BCP_SUCCEED;
+    case 4 /* BCP_FMT_TERMINATOR */:    return write_bytes(fmt.term.data(), fmt.term.size());
     case 5 /* BCP_FMT_SERVER_COL */:    return write_int(fmt.server_col);
-    case 6 /* BCP_FMT_COLLATION */:
-        *pcbLen = (INT)fmt.collation.size();
-        if (cbValue < (INT)fmt.collation.size()) return BCP_FAIL;
-        if (!fmt.collation.empty()) {
-            if (!tt_mem_writable(pValue, fmt.collation.size())) return BCP_FAIL;
-            memcpy(pValue, fmt.collation.data(), fmt.collation.size());
-        }
-        return BCP_SUCCEED;
+    case 6 /* BCP_FMT_COLLATION */:     return write_bytes(fmt.collation.data(), fmt.collation.size());
     case 7 /* BCP_FMT_COLLATION_ID */:  return write_int((INT)fmt.collation_id);
     default: return BCP_FAIL;
     }
@@ -4914,8 +4908,17 @@ static WINAPI INT tt_bcp_setcolfmt(HANDLE hdbc, INT field, INT property, const v
 {
     if (!hdbc || field < 1 || (!pValue && cbValue > 0) || cbValue < 0 || cbValue > 1024) return BCP_FAIL;
     if (cbValue > 0 && !tt_mem_readable(pValue, (size_t)cbValue)) return BCP_FAIL;
-    std::vector<BYTE> raw((size_t)cbValue);
-    if (cbValue > 0) memcpy(raw.data(), pValue, (size_t)cbValue);
+    std::vector<BYTE> raw;
+    if (cbValue > 0) {
+        if (!tt::try_vec_grow(raw, (size_t)cbValue)) return BCP_FAIL;
+        raw.resize((size_t)cbValue);
+        if (!tt_probe_peek_copy(raw.data(), pValue, (size_t)cbValue)) return BCP_FAIL;
+    }
+    std::string coll;
+    if (property == 6 && !raw.empty()) {
+        if (!tt::try_str_reset_resize(coll, raw.size())) return BCP_FAIL;
+        memcpy(&coll[0], raw.data(), raw.size());
+    }
     auto read_int = [&](INT *out) -> bool {
         if (raw.size() < sizeof(INT)) return false;
         memcpy(out, raw.data(), sizeof(INT));
@@ -4932,7 +4935,7 @@ static WINAPI INT tt_bcp_setcolfmt(HANDLE hdbc, INT field, INT property, const v
     case 3: if (!read_int(&v)) return BCP_FAIL; fmt.data_len = v; return BCP_SUCCEED;
     case 4: fmt.term = std::move(raw); return BCP_SUCCEED;
     case 5: if (!read_int(&v)) return BCP_FAIL; fmt.server_col = v; return BCP_SUCCEED;
-    case 6: fmt.collation.assign(reinterpret_cast<const char *>(raw.data()), raw.size()); return BCP_SUCCEED;
+    case 6: fmt.collation = std::move(coll); return BCP_SUCCEED;
     case 7: if (!read_int(&v)) return BCP_FAIL; fmt.collation_id = (DWORD)v; return BCP_SUCCEED;
     default: return BCP_FAIL;
     }
