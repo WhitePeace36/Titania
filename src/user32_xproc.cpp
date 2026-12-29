@@ -1664,10 +1664,19 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
         }
         pthread_mutex_lock(&win_lock);
         if ((w = tt_window_get(h))) {
-            put(*out, w->cls->name, (tt_wcslen(w->cls->name) + 1) * 2);
             static const WCHAR none[1] = { 0 };
             const WCHAR *t = w->title ? w->title : none;
-            put(*out, t, (tt_wcslen(t) + 1) * 2);
+            size_t cls_bytes = (tt_wcslen(w->cls->name) + 1u) * sizeof(WCHAR);
+            size_t title_bytes = (tt_wcslen(t) + 1u) * sizeof(WCHAR);
+            size_t need = 0, total = 0;
+            if (!tt::checked_add(cls_bytes, title_bytes, &need) ||
+                !tt::checked_add(out->size(), need, &total) ||
+                !tt::try_vec_grow(*out, total)) {
+                r->status = ERROR_NOT_ENOUGH_MEMORY;
+            } else {
+                put(*out, w->cls->name, cls_bytes);
+                put(*out, t, title_bytes);
+            }
         } else r->status = ERROR_INVALID_WINDOW_HANDLE;
         pthread_mutex_unlock(&win_lock);
         return;
