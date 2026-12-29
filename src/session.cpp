@@ -274,37 +274,77 @@ static bool translate_name_impl(const std::string &acct, int in_fmt, int out_fmt
 static WINAPI BOOLEAN tt_TranslateNameW(const WCHAR *acct, int in_fmt, int out_fmt, WCHAR *out, ULONG *size)
 {
     if (!size || !tt_mem_writable(size, sizeof *size) || !acct) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    size_t alen = 0;
-    if (!tt_safe_wcsnlen(acct, 1024, &alen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    std::u16string aw((const char16_t *)acct, alen);
+    std::u16string aw;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(acct, aw, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+        return FALSE;
+    }
     tt::U8 a8((const WCHAR *)aw.c_str());
+    if (!aw.empty() && !a8.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     std::string res;
     DWORD err = 0;
     if (!translate_name_impl(a8.c_str() ? a8.c_str() : "", in_fmt, out_fmt, &res, &err)) { tt_set_last_error(err); return FALSE; }
     tt::U16 w(res.c_str());
-    ULONG need = (ULONG)tt_wcslen(w.c_str()) + 1;
-    if (!out || *size < need) { *size = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_mem_writable(out, (size_t)need * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    memcpy(out, w.c_str(), (size_t)need * sizeof(WCHAR));
-    *size = need;
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    size_t wlen = tt_wcslen(w.c_str()) + 1;
+    if (wlen > UINT32_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    ULONG need = (ULONG)wlen;
+    ULONG avail = 0;
+    if (!tt_probe_peek_copy(&avail, size, sizeof avail)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!out || avail < need) {
+        if (!tt_probe_poke_copy(size, &need, sizeof need)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    size_t nbytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &nbytes) ||
+        !tt_mem_writable(out, nbytes) ||
+        !tt_probe_poke_copy(out, w.c_str(), nbytes) ||
+        !tt_probe_poke_copy(size, &need, sizeof need)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOLEAN tt_TranslateNameA(const char *acct, int in_fmt, int out_fmt, char *out, ULONG *size)
 {
     if (!size || !tt_mem_writable(size, sizeof *size) || !acct) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    size_t alen = 0;
-    if (!tt_safe_strnlen(acct, 1, 1024, &alen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    std::string as(acct, alen);
+    std::string as;
+    bool oom = false;
+    if (!tt_peek_guest_astr(acct, as, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+        return FALSE;
+    }
     tt::AU au(as.c_str());
+    if (!as.empty() && !au.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     std::string res;
     DWORD err = 0;
     if (!translate_name_impl(au.c_str() ? au.c_str() : "", in_fmt, out_fmt, &res, &err)) { tt_set_last_error(err); return FALSE; }
-    res = tt::UA(res.c_str()).c_str();
-    ULONG need = (ULONG)res.size() + 1;
-    if (!out || *size < need) { *size = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_mem_writable(out, need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    memcpy(out, res.c_str(), need);
-    *size = need;
+    tt::UA ua(res.c_str());
+    if (!ua.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    size_t slen = strlen(ua.c_str()) + 1;
+    if (slen > UINT32_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    ULONG need = (ULONG)slen;
+    ULONG avail = 0;
+    if (!tt_probe_peek_copy(&avail, size, sizeof avail)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!out || avail < need) {
+        if (!tt_probe_poke_copy(size, &need, sizeof need)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(out, need) ||
+        !tt_probe_poke_copy(out, ua.c_str(), need) ||
+        !tt_probe_poke_copy(size, &need, sizeof need)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1642,37 +1682,58 @@ BOOL enum_processes_impl(HANDLE srv, DWORD session_filter, void **out, DWORD *co
 }
 } // namespace
 
+template <class C>
+static bool wts_peek_guest_utf8(const C *src, std::string &out, bool *oom)
+{
+    if (oom) *oom = false;
+    out.clear();
+    if constexpr (std::is_same_v<C, WCHAR>) {
+        std::u16string w;
+        if (!tt_peek_guest_wstr(src, w, false, oom)) return false;
+        if (w.empty()) return true;
+        char *u = tt_w2u((const WCHAR *)w.c_str(), -1);
+        if (!u) { if (oom) *oom = true; return false; }
+        size_t ulen = strlen(u);
+        if (!tt::try_str_reset_resize(out, ulen)) { free(u); if (oom) *oom = true; return false; }
+        if (ulen) memcpy(out.data(), u, ulen);
+        free(u);
+        return true;
+    } else {
+        return tt_peek_guest_astr(src, out, false, oom);
+    }
+}
+
 static WINAPI HANDLE tt_WTSOpenServerW(const WCHAR *name)
 {
     if (!name) return wts_open_server_impl("", false, false);
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(name, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
-    std::u16string w((const char16_t *)name, n);
-    tt::U8 u8((const WCHAR *)w.c_str());
-    return wts_open_server_impl(u8.c_str() ? u8.c_str() : "", true, false);
+    std::string s;
+    bool oom = false;
+    if (!wts_peek_guest_utf8(name, s, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS); return nullptr; }
+    return wts_open_server_impl(s, true, false);
 }
 static WINAPI HANDLE tt_WTSOpenServerA(const char *name)
 {
     if (!name) return wts_open_server_impl("", false, false);
-    size_t n = 0;
-    if (!tt_safe_strnlen(name, 1, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
-    return wts_open_server_impl(std::string(name, n), true, false);
+    std::string s;
+    bool oom = false;
+    if (!wts_peek_guest_utf8(name, s, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS); return nullptr; }
+    return wts_open_server_impl(s, true, false);
 }
 static WINAPI HANDLE tt_WTSOpenServerExW(const WCHAR *name)
 {
     if (!name) return wts_open_server_impl("", false, true);
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(name, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
-    std::u16string w((const char16_t *)name, n);
-    tt::U8 u8((const WCHAR *)w.c_str());
-    return wts_open_server_impl(u8.c_str() ? u8.c_str() : "", true, true);
+    std::string s;
+    bool oom = false;
+    if (!wts_peek_guest_utf8(name, s, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS); return nullptr; }
+    return wts_open_server_impl(s, true, true);
 }
 static WINAPI HANDLE tt_WTSOpenServerExA(const char *name)
 {
     if (!name) return wts_open_server_impl("", false, true);
-    size_t n = 0;
-    if (!tt_safe_strnlen(name, 1, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
-    return wts_open_server_impl(std::string(name, n), true, true);
+    std::string s;
+    bool oom = false;
+    if (!wts_peek_guest_utf8(name, s, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS); return nullptr; }
+    return wts_open_server_impl(s, true, true);
 }
 static WINAPI void tt_WTSCloseServer(HANDLE srv)
 {
@@ -2119,7 +2180,7 @@ template <class C> static BOOL enum_servers_impl(const C *domain, DWORD reserved
     }
     if (domain) {
         size_t n = 0;
-        if (!tt_safe_strnlen(domain, sizeof(C), 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (!tt_safe_strnlen(domain, sizeof(C), SIZE_MAX / sizeof(C), &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
     struct SrvInfo { C *pServerName; };
     auto sn = wts_encode_str<C>(computer_name());
@@ -2185,7 +2246,7 @@ static WINAPI BOOL tt_WTSConnectSessionW(ULONG logon_id, ULONG target_logon_id, 
     (void)wait;
     if (!password) { tt_set_last_error(1780u /* RPC_X_NULL_REF_POINTER */); return FALSE; }
     size_t n = 0;
-    if (!tt_safe_wcsnlen(password, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_safe_wcsnlen(password, SIZE_MAX / sizeof(WCHAR), &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (!wts_is_valid_session(logon_id) || !wts_is_valid_session(target_logon_id)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
@@ -2195,7 +2256,7 @@ static WINAPI BOOL tt_WTSConnectSessionA(ULONG logon_id, ULONG target_logon_id, 
     (void)wait;
     if (!password) { tt_set_last_error(1780u /* RPC_X_NULL_REF_POINTER */); return FALSE; }
     size_t n = 0;
-    if (!tt_safe_strnlen(password, 1, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_safe_strnlen(password, 1, SIZE_MAX, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (!wts_is_valid_session(logon_id) || !wts_is_valid_session(target_logon_id)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
@@ -2269,7 +2330,7 @@ static WINAPI BOOL tt_WTSStartRemoteControlSessionW(const WCHAR *srv, ULONG sess
     (void)session;
     if (srv) {
         size_t n = 0;
-        if (!tt_safe_wcsnlen(srv, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (!tt_safe_wcsnlen(srv, SIZE_MAX / sizeof(WCHAR), &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
     if (!vk && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_set_last_error(1u /* ERROR_INVALID_FUNCTION */);
@@ -2280,7 +2341,7 @@ static WINAPI BOOL tt_WTSStartRemoteControlSessionA(const char *srv, ULONG sessi
     (void)session;
     if (srv) {
         size_t n = 0;
-        if (!tt_safe_strnlen(srv, 1, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (!tt_safe_strnlen(srv, 1, SIZE_MAX, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
     if (!vk && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_set_last_error(1u /* ERROR_INVALID_FUNCTION */);
@@ -2334,29 +2395,14 @@ BOOL wts_query_user_config_impl(const C *srv, const C *user, DWORD cls, C **out,
     if (!user || !out || !bytes || !tt_mem_writable(out, sizeof *out) || !tt_mem_writable(bytes, sizeof *bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    size_t un = 0;
-    if (!tt_safe_strnlen(user, sizeof(C), 512, &un)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (un == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (srv) {
-        size_t sn = 0;
-        if (!tt_safe_strnlen(srv, sizeof(C), 512, &sn)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        std::string sstr;
-        if constexpr (std::is_same_v<C, WCHAR>) {
-            std::u16string w((const char16_t *)srv, sn);
-            tt::U8 u8((const WCHAR *)w.c_str());
-            sstr = u8.c_str() ? u8.c_str() : "";
-        } else {
-            sstr.assign(srv, sn);
-        }
-        if (!wts_is_local_host(sstr)) { tt_set_last_error(ERR_RPC_SERVER_UNAVAILABLE_); return FALSE; }
-    }
     std::string ustr;
-    if constexpr (std::is_same_v<C, WCHAR>) {
-        std::u16string w((const char16_t *)user, un);
-        tt::U8 u8((const WCHAR *)w.c_str());
-        ustr = u8.c_str() ? u8.c_str() : "";
-    } else {
-        ustr.assign(user, un);
+    bool oom = false;
+    if (!wts_peek_guest_utf8(user, ustr, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS); return FALSE; }
+    if (ustr.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (srv) {
+        std::string sstr;
+        if (!wts_peek_guest_utf8(srv, sstr, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS); return FALSE; }
+        if (!wts_is_local_host(sstr)) { tt_set_last_error(ERR_RPC_SERVER_UNAVAILABLE_); return FALSE; }
     }
     WtsUserCfg cfg;
     {
@@ -2445,34 +2491,18 @@ template <class C>
 BOOL wts_set_user_config_impl(const C *srv, const C *user, DWORD cls, const C *buf, DWORD len)
 {
     if (!user || !buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    size_t un = 0;
-    if (!tt_safe_strnlen(user, sizeof(C), 512, &un)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (un == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (srv) {
-        size_t sn = 0;
-        if (!tt_safe_strnlen(srv, sizeof(C), 512, &sn)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        std::string sstr;
-        if constexpr (std::is_same_v<C, WCHAR>) {
-            std::u16string w((const char16_t *)srv, sn);
-            tt::U8 u8((const WCHAR *)w.c_str());
-            sstr = u8.c_str() ? u8.c_str() : "";
-        } else {
-            sstr.assign(srv, sn);
-        }
-        if (!wts_is_local_host(sstr)) { tt_set_last_error(ERR_RPC_SERVER_UNAVAILABLE_); return FALSE; }
-    }
     std::string ustr;
-    if constexpr (std::is_same_v<C, WCHAR>) {
-        std::u16string w((const char16_t *)user, un);
-        tt::U8 u8((const WCHAR *)w.c_str());
-        ustr = u8.c_str() ? u8.c_str() : "";
-    } else {
-        ustr.assign(user, un);
+    bool oom = false;
+    if (!wts_peek_guest_utf8(user, ustr, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS); return FALSE; }
+    if (ustr.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (srv) {
+        std::string sstr;
+        if (!wts_peek_guest_utf8(srv, sstr, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS); return FALSE; }
+        if (!wts_is_local_host(sstr)) { tt_set_last_error(ERR_RPC_SERVER_UNAVAILABLE_); return FALSE; }
     }
     auto read_dw = [&](DWORD *v) -> bool {
         if (len < sizeof(DWORD) || !tt_mem_readable(buf, sizeof(DWORD))) return false;
-        memcpy(v, buf, sizeof(DWORD));
-        return true;
+        return tt_probe_peek_copy(v, buf, sizeof(DWORD));
     };
     /* Per MSDN, DataLength is TCHAR count (WCHARs for W, CHARs for A) for string classes */
     DWORD read_err = ERROR_INVALID_PARAMETER;
@@ -2483,7 +2513,7 @@ BOOL wts_set_user_config_impl(const C *srv, const C *user, DWORD cls, const C *b
         if constexpr (std::is_same_v<C, WCHAR>) {
             std::u16string w;
             if (!tt::try_str_reset_resize(w, (size_t)len)) { read_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
-            if (bytes) memcpy(w.data(), buf, bytes);
+            if (bytes && !tt_probe_peek_copy(w.data(), buf, bytes)) { read_err = ERROR_NOACCESS; return false; }
             size_t z = w.find(u'\0');
             if (z != std::u16string::npos) w.resize(z);
             char *u = tt_w2u((const WCHAR *)w.c_str(), -1);
@@ -2495,7 +2525,7 @@ BOOL wts_set_user_config_impl(const C *srv, const C *user, DWORD cls, const C *b
         } else {
             std::string t;
             if (!tt::try_str_reset_resize(t, (size_t)len)) { read_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
-            if (bytes) memcpy(t.data(), buf, bytes);
+            if (bytes && !tt_probe_peek_copy(t.data(), buf, bytes)) { read_err = ERROR_NOACCESS; return false; }
             size_t z = t.find('\0');
             if (z != std::string::npos) t.resize(z);
             char *u = tt_a2u(t.c_str(), -1, tt_acp);

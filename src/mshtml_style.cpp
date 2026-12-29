@@ -20,6 +20,7 @@
 #include <new>
 #include <stdarg.h>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 static locale_t css_c_num_loc() noexcept
@@ -737,6 +738,131 @@ static NormRes normalize_single_prop(const std::u16string &css_name, const std::
     return NormRes::Ok;
 }
 
+/* Shared shorthand property lookup over any raw-property resolver (CssStyleStore or cascaded rules). */
+template <typename RawLookup>
+static bool resolve_4side_via_raw(const char16_t *t_p, const char16_t *r_p, const char16_t *b_p, const char16_t *l_p,
+                                  const RawLookup &get_raw, std::u16string &out)
+{
+    std::u16string t, r, b, l;
+    if (!get_raw(t_p, t) || !get_raw(r_p, r) || !get_raw(b_p, b) || !get_raw(l_p, l)) return false;
+    if (t == r && r == b && b == l) { out = t; return true; }
+    if (t == b && r == l) { out = t + u" " + r; return true; }
+    if (r == l) { out = t + u" " + r + u" " + b; return true; }
+    out = t + u" " + r + u" " + b + u" " + l;
+    return true;
+}
+
+template <typename RawLookup>
+static bool resolve_border_side_via_raw(const char16_t *w_p, const char16_t *s_p, const char16_t *c_p,
+                                        const RawLookup &get_raw, std::u16string &out)
+{
+    std::u16string w, s, c;
+    bool hw = get_raw(w_p, w), hs = get_raw(s_p, s), hc = get_raw(c_p, c);
+    if (!hw && !hs && !hc) return false;
+    out.clear();
+    if (hw) out += w;
+    if (hs) { if (!out.empty()) out.push_back(u' '); out += s; }
+    if (hc) { if (!out.empty()) out.push_back(u' '); out += c; }
+    return true;
+}
+
+template <typename RawLookup>
+static bool resolve_prop_via_raw(const std::u16string &css_name, bool ie9,
+                                 const RawLookup &get_raw, std::u16string &out)
+{
+    if (css_name == u"margin")
+        return resolve_4side_via_raw(u"margin-top", u"margin-right", u"margin-bottom", u"margin-left", get_raw, out);
+    if (css_name == u"padding")
+        return resolve_4side_via_raw(u"padding-top", u"padding-right", u"padding-bottom", u"padding-left", get_raw, out);
+    if (css_name == u"border-width")
+        return resolve_4side_via_raw(u"border-top-width", u"border-right-width", u"border-bottom-width", u"border-left-width", get_raw, out);
+    if (css_name == u"border-style")
+        return resolve_4side_via_raw(u"border-top-style", u"border-right-style", u"border-bottom-style", u"border-left-style", get_raw, out);
+    if (css_name == u"border-color")
+        return resolve_4side_via_raw(u"border-top-color", u"border-right-color", u"border-bottom-color", u"border-left-color", get_raw, out);
+    if (css_name == u"border-top")
+        return resolve_border_side_via_raw(u"border-top-width", u"border-top-style", u"border-top-color", get_raw, out);
+    if (css_name == u"border-right")
+        return resolve_border_side_via_raw(u"border-right-width", u"border-right-style", u"border-right-color", get_raw, out);
+    if (css_name == u"border-bottom")
+        return resolve_border_side_via_raw(u"border-bottom-width", u"border-bottom-style", u"border-bottom-color", get_raw, out);
+    if (css_name == u"border-left")
+        return resolve_border_side_via_raw(u"border-left-width", u"border-left-style", u"border-left-color", get_raw, out);
+    if (css_name == u"border") {
+        std::u16string t, r, b, l;
+        if (resolve_border_side_via_raw(u"border-top-width", u"border-top-style", u"border-top-color", get_raw, t) &&
+            resolve_border_side_via_raw(u"border-right-width", u"border-right-style", u"border-right-color", get_raw, r) &&
+            resolve_border_side_via_raw(u"border-bottom-width", u"border-bottom-style", u"border-bottom-color", get_raw, b) &&
+            resolve_border_side_via_raw(u"border-left-width", u"border-left-style", u"border-left-color", get_raw, l) &&
+            t == r && r == b && b == l) {
+            out = t;
+            return true;
+        }
+        return false;
+    }
+    if (css_name == u"outline")
+        return resolve_border_side_via_raw(u"outline-width", u"outline-style", u"outline-color", get_raw, out);
+    if (css_name == u"column-rule")
+        return resolve_border_side_via_raw(u"column-rule-width", u"column-rule-style", u"column-rule-color", get_raw, out);
+    if (css_name == u"background-position") {
+        std::u16string px, py;
+        bool hx = get_raw(u"background-position-x", px);
+        bool hy = get_raw(u"background-position-y", py);
+        if (!hx && !hy) return false;
+        out = (hx ? px : u"0%") + u" " + (hy ? py : u"0%");
+        return true;
+    }
+    if (css_name == u"background") {
+        std::u16string col, img, rep, att, px, py;
+        bool hcol = get_raw(u"background-color", col);
+        bool himg = get_raw(u"background-image", img);
+        bool hrep = get_raw(u"background-repeat", rep);
+        bool hatt = get_raw(u"background-attachment", att);
+        bool hpx  = get_raw(u"background-position-x", px);
+        bool hpy  = get_raw(u"background-position-y", py);
+        if (!hcol && !himg && !hrep && !hatt && !hpx && !hpy) return false;
+        out.clear();
+        auto app = [&](const std::u16string &s) { if (!s.empty()) { if (!out.empty()) out.push_back(u' '); out += s; } };
+        if (hcol) app(col);
+        if (himg) app(img);
+        if (hrep) app(rep);
+        if (hatt) app(att);
+        if (hpx || hpy) { app(hpx ? px : u"0%"); app(hpy ? py : u"0%"); }
+        return !out.empty();
+    }
+    if (css_name == u"list-style") {
+        std::u16string ty, pos, im;
+        bool hty = get_raw(u"list-style-type", ty);
+        bool hpos = get_raw(u"list-style-position", pos);
+        bool him = get_raw(u"list-style-image", im);
+        if (!hty && !hpos && !him) return false;
+        out.clear();
+        auto app = [&](const std::u16string &s) { if (!s.empty()) { if (!out.empty()) out.push_back(u' '); out += s; } };
+        if (hty) app(ty);
+        if (hpos) app(pos);
+        /* In IE9+ standards mode, default list-style-image: none is omitted when type/position is set */
+        if (him && (!ie9 || im != u"none" || (!hty && !hpos))) app(im);
+        return !out.empty();
+    }
+    return get_raw(css_name, out);
+}
+
+template <typename C>
+static bool style_hash_insert_oom_ok(const C &c, size_t extra_bytes = 0) noexcept
+{
+    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(need, extra_bytes, &need) || !tt::checked_add(c.size(), (size_t)1u, &next_sz))
+        return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t base = c.bucket_count() > 16u ? c.bucket_count() : 16u;
+        size_t rehash_bytes = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
+            !tt::checked_add(need, rehash_bytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 /* ---- CssStyleStore ---- */
 struct CssDecl {
     std::u16string prop; /* lowercase canonical CSS name */
@@ -747,56 +873,55 @@ struct CssDecl {
 struct CssStyleStore {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<CssDecl> decls_;
+    std::unordered_map<std::u16string, size_t> prop_index_;
+    std::unordered_set<std::u16string> *removed_tracker_ = nullptr;
     std::unordered_map<std::u16string, std::shared_ptr<VariantBox>> expandos_;
 
     bool get_raw_locked(const std::u16string &prop, std::u16string &out, bool *imp = nullptr) const
     {
-        for (const auto &d : decls_) {
-            if (d.prop == prop) {
-                out = d.val;
-                if (imp) *imp = d.important;
-                return true;
-            }
-        }
-        return false;
+        auto it = prop_index_.find(prop);
+        if (it == prop_index_.end()) return false;
+        const auto &d = decls_[it->second];
+        out = d.val;
+        if (imp) *imp = d.important;
+        return true;
     }
 
     void set_raw_locked(const std::u16string &prop, const std::u16string &val, bool imp = false)
     {
-        for (auto &d : decls_) {
-            if (d.prop == prop) {
-                d.val = val;
-                d.important = imp;
-                return;
-            }
+        if (removed_tracker_) removed_tracker_->erase(prop);
+        auto it = prop_index_.find(prop);
+        if (it != prop_index_.end()) {
+            if (!tt::try_str_reset_resize(decls_[it->second].val, val.size())) return;
+            if (!val.empty()) memcpy(&decls_[it->second].val[0], val.data(), val.size() * sizeof(char16_t));
+            decls_[it->second].important = imp;
+            return;
         }
+        size_t pb = (prop.size() + 1u) * sizeof(char16_t);
+        size_t vb = (val.size() + 1u) * sizeof(char16_t);
+        size_t extra = 0;
+        if (!tt::checked_add(pb, vb, &extra) || !tt::checked_add(extra, pb, &extra)) return;
+        if (!style_hash_insert_oom_ok(prop_index_, extra) ||
+            decls_.size() == SIZE_MAX || !tt::try_vec_grow(decls_, decls_.size() + 1u)) return;
+        size_t idx = decls_.size();
         decls_.push_back(CssDecl{ prop, val, imp });
+        prop_index_.emplace(decls_.back().prop, idx);
     }
 
     bool remove_raw_locked(const std::u16string &prop)
     {
-        for (auto it = decls_.begin(); it != decls_.end(); ++it) {
-            if (it->prop == prop) {
-                decls_.erase(it);
-                return true;
-            }
+        if (removed_tracker_ && removed_tracker_->find(prop) == removed_tracker_->end() &&
+            style_hash_insert_oom_ok(*removed_tracker_, (prop.size() + 1u) * sizeof(char16_t)))
+            removed_tracker_->insert(prop);
+        auto it = prop_index_.find(prop);
+        if (it == prop_index_.end()) return false;
+        size_t idx = it->second;
+        prop_index_.erase(it);
+        decls_.erase(decls_.begin() + (ptrdiff_t)idx);
+        for (size_t i = idx; i < decls_.size(); i++) {
+            auto pit = prop_index_.find(decls_[i].prop);
+            if (pit != prop_index_.end()) pit->second = i;
         }
-        return false;
-    }
-
-    /* Synthesize 4-side shorthand (margin, padding, border-width, border-style, border-color) */
-    bool get_4side_locked(const char16_t *t_p, const char16_t *r_p, const char16_t *b_p, const char16_t *l_p,
-                          std::u16string &out) const
-    {
-        std::u16string t, r, b, l;
-        bool ht = get_raw_locked(t_p, t), hr = get_raw_locked(r_p, r),
-             hb = get_raw_locked(b_p, b), hl = get_raw_locked(l_p, l);
-        if (!ht && !hr && !hb && !hl) return false;
-        if (!(ht && hr && hb && hl)) return false;
-        if (t == r && r == b && b == l) { out = t; return true; }
-        if (t == b && r == l) { out = t + u" " + r; return true; }
-        if (r == l) { out = t + u" " + r + u" " + b; return true; }
-        out = t + u" " + r + u" " + b + u" " + l;
         return true;
     }
 
@@ -849,19 +974,6 @@ struct CssStyleStore {
         if (hs) set_raw_locked(s_p, sv, imp); else remove_raw_locked(s_p);
         if (hc) set_raw_locked(c_p, cv, imp); else remove_raw_locked(c_p);
         return S_OK;
-    }
-
-    bool get_border_side_locked(const char16_t *w_p, const char16_t *s_p, const char16_t *c_p,
-                                std::u16string &out) const
-    {
-        std::u16string w, s, c;
-        bool hw = get_raw_locked(w_p, w), hs = get_raw_locked(s_p, s), hc = get_raw_locked(c_p, c);
-        if (!hw && !hs && !hc) return false;
-        out.clear();
-        if (hw) out += w;
-        if (hs) { if (!out.empty()) out.push_back(u' '); out += s; }
-        if (hc) { if (!out.empty()) out.push_back(u' '); out += c; }
-        return true;
     }
 
     /* High-level property setter (handles shorthands + single props) */
@@ -1055,86 +1167,13 @@ struct CssStyleStore {
 
     bool get_prop_locked(const std::u16string &css_name, bool ie9, std::u16string &out) const
     {
-        if (css_name == u"margin")
-            return get_4side_locked(u"margin-top", u"margin-right", u"margin-bottom", u"margin-left", out);
-        if (css_name == u"padding")
-            return get_4side_locked(u"padding-top", u"padding-right", u"padding-bottom", u"padding-left", out);
-        if (css_name == u"border-width")
-            return get_4side_locked(u"border-top-width", u"border-right-width", u"border-bottom-width", u"border-left-width", out);
-        if (css_name == u"border-style")
-            return get_4side_locked(u"border-top-style", u"border-right-style", u"border-bottom-style", u"border-left-style", out);
-        if (css_name == u"border-color")
-            return get_4side_locked(u"border-top-color", u"border-right-color", u"border-bottom-color", u"border-left-color", out);
-        if (css_name == u"border-top")
-            return get_border_side_locked(u"border-top-width", u"border-top-style", u"border-top-color", out);
-        if (css_name == u"border-right")
-            return get_border_side_locked(u"border-right-width", u"border-right-style", u"border-right-color", out);
-        if (css_name == u"border-bottom")
-            return get_border_side_locked(u"border-bottom-width", u"border-bottom-style", u"border-bottom-color", out);
-        if (css_name == u"border-left")
-            return get_border_side_locked(u"border-left-width", u"border-left-style", u"border-left-color", out);
-        if (css_name == u"border") {
-            std::u16string t, r, b, l;
-            if (get_border_side_locked(u"border-top-width", u"border-top-style", u"border-top-color", t) &&
-                get_border_side_locked(u"border-right-width", u"border-right-style", u"border-right-color", r) &&
-                get_border_side_locked(u"border-bottom-width", u"border-bottom-style", u"border-bottom-color", b) &&
-                get_border_side_locked(u"border-left-width", u"border-left-style", u"border-left-color", l) &&
-                t == r && r == b && b == l) {
-                out = t;
-                return true;
-            }
-            return false;
-        }
-        if (css_name == u"outline")
-            return get_border_side_locked(u"outline-width", u"outline-style", u"outline-color", out);
-        if (css_name == u"column-rule")
-            return get_border_side_locked(u"column-rule-width", u"column-rule-style", u"column-rule-color", out);
-        if (css_name == u"background-position") {
-            std::u16string px, py;
-            bool hx = get_raw_locked(u"background-position-x", px);
-            bool hy = get_raw_locked(u"background-position-y", py);
-            if (!hx && !hy) return false;
-            out = (hx ? px : u"0%") + u" " + (hy ? py : u"0%");
-            return true;
-        }
-        if (css_name == u"background") {
-            std::u16string col, img, rep, att, px, py;
-            bool hcol = get_raw_locked(u"background-color", col);
-            bool himg = get_raw_locked(u"background-image", img);
-            bool hrep = get_raw_locked(u"background-repeat", rep);
-            bool hatt = get_raw_locked(u"background-attachment", att);
-            bool hpx  = get_raw_locked(u"background-position-x", px);
-            bool hpy  = get_raw_locked(u"background-position-y", py);
-            if (!hcol && !himg && !hrep && !hatt && !hpx && !hpy) return false;
-            out.clear();
-            auto app = [&](const std::u16string &s) { if (!s.empty()) { if (!out.empty()) out.push_back(u' '); out += s; } };
-            if (hcol) app(col);
-            if (himg) app(img);
-            if (hrep) app(rep);
-            if (hatt) app(att);
-            if (hpx || hpy) { app(hpx ? px : u"0%"); app(hpy ? py : u"0%"); }
-            return !out.empty();
-        }
-        if (css_name == u"list-style") {
-            std::u16string ty, pos, im;
-            bool hty = get_raw_locked(u"list-style-type", ty);
-            bool hpos = get_raw_locked(u"list-style-position", pos);
-            bool him = get_raw_locked(u"list-style-image", im);
-            if (!hty && !hpos && !him) return false;
-            out.clear();
-            auto app = [&](const std::u16string &s) { if (!s.empty()) { if (!out.empty()) out.push_back(u' '); out += s; } };
-            if (hty) app(ty);
-            if (hpos) app(pos);
-            /* In IE9+ standards mode, default list-style-image: none is omitted when type/position is set */
-            if (him && (!ie9 || im != u"none" || (!hty && !hpos))) app(im);
-            return !out.empty();
-        }
-        return get_raw_locked(css_name, out);
+        return resolve_prop_via_raw(css_name, ie9,
+            [&](const std::u16string &p, std::u16string &v) { return get_raw_locked(p, v); }, out);
     }
 
     void parse_css_text_locked(const std::u16string &css, bool ie9, bool clear_first)
     {
-        if (clear_first) decls_.clear();
+        if (clear_first) { decls_.clear(); prop_index_.clear(); }
         size_t i = 0, n = css.size();
         while (i < n) {
             /* Skip whitespace and comments */
@@ -1622,43 +1661,145 @@ static std::u16string ua_default_value(const std::u16string &tag, const std::u16
     return {};
 }
 
-static void apply_presentational_attrs(IStyleNodeBridge *bridge, CssStyleStore &merged, bool ie9)
-{
-    std::u16string v;
-    if (bridge->style_get_pres_attr(u"bgcolor", v) && !v.empty())
-        merged.set_prop_locked(u"background-color", v, false, ie9, false);
-    if (bridge->style_get_pres_attr(u"text", v) && !v.empty())
-        merged.set_prop_locked(u"color", v, false, ie9, false);
-    if (bridge->style_get_pres_attr(u"align", v) && !v.empty())
-        merged.set_prop_locked(u"text-align", v, false, ie9, false);
-    if (bridge->style_get_pres_attr(u"dir", v) && !v.empty())
-        merged.set_prop_locked(u"direction", v, false, ie9, false);
-    if (bridge->style_get_pres_attr(u"width", v) && !v.empty())
-        merged.set_prop_locked(u"width", v, false, false /* pres attr allows unitless */, false);
-    if (bridge->style_get_pres_attr(u"height", v) && !v.empty())
-        merged.set_prop_locked(u"height", v, false, false, false);
-    if (bridge->style_get_pres_attr(u"hidden", v))
-        merged.set_prop_locked(u"display", u"none", false, ie9, false);
-}
+/* Two-generation immutable parsed CSS rule-body cache (pure function of rule text + ie9). */
+struct ParsedRule {
+    std::unordered_map<std::u16string, std::u16string> props;
+    std::unordered_set<std::u16string> removed;
+    size_t approx_bytes = sizeof(ParsedRule);
+};
 
-static bool resolve_cascaded_prop(IStyleNodeBridge *bridge, const std::u16string &css_name,
-                                  std::u16string &out, int depth = 0)
+static std::shared_ptr<const ParsedRule> get_parsed_rule(const std::u16string &body, bool ie9)
 {
-    if (!bridge || depth > 32) return false;
-    bool ie9 = bridge->style_is_ie9();
+    static pthread_mutex_t cache_mu = PTHREAD_MUTEX_INITIALIZER;
+    static std::unordered_map<std::u16string, std::shared_ptr<const ParsedRule>> cur[2], old[2];
+    static size_t cur_bytes[2] = { 0, 0 };
+    static constexpr size_t kGenLimit = 4096;
+    static constexpr size_t kGenByteLimit = 4u << 20; /* 4 MiB per gen/mode (<= 16 MiB total) */
+    static constexpr size_t kMaxCacheBody = 65536;
+    const int m = ie9 ? 1 : 0;
 
-    /* CSS 2.1: position: absolute|fixed forces computed float to none */
-    if (css_name == u"float") {
-        std::u16string pos_v;
-        if (resolve_cascaded_prop(bridge, u"position", pos_v, depth + 1) &&
-            (pos_v == u"absolute" || pos_v == u"fixed")) {
-            out = u"none";
-            return true;
+    if (body.size() <= kMaxCacheBody) {
+        std::unordered_map<std::u16string, std::shared_ptr<const ParsedRule>> evicted;
+        std::shared_ptr<const ParsedRule> hit;
+        pthread_mutex_lock(&cache_mu);
+        auto it = cur[m].find(body);
+        if (it != cur[m].end()) {
+            hit = it->second;
+        } else {
+            auto oit = old[m].find(body);
+            if (oit != old[m].end()) {
+                hit = oit->second;
+                size_t key_bytes = (body.size() + 1u) * sizeof(char16_t);
+                size_t entry_bytes = key_bytes + hit->approx_bytes + 64u;
+                if (cur[m].size() >= kGenLimit || cur_bytes[m] >= kGenByteLimit) {
+                    evicted.swap(old[m]);
+                    old[m].swap(cur[m]);
+                    cur_bytes[m] = 0;
+                }
+                if (style_hash_insert_oom_ok(cur[m], key_bytes)) {
+                    auto ins = cur[m].emplace(body, hit);
+                    if (ins.second) cur_bytes[m] += entry_bytes;
+                }
+            }
         }
+        pthread_mutex_unlock(&cache_mu);
+        if (hit) return hit;
     }
 
+    auto pr = tt::try_make_shared<ParsedRule>();
+    if (!pr) return nullptr;
+    CssStyleStore tmp;
+    tmp.removed_tracker_ = &pr->removed;
+    tmp.parse_css_text_locked(body, ie9, false);
+    size_t est = sizeof(ParsedRule);
+    for (auto &d : tmp.decls_) {
+        if (!style_hash_insert_oom_ok(pr->props)) return nullptr;
+        est += (d.prop.size() + d.val.size() + 2u) * sizeof(char16_t) + 64u;
+        pr->props.emplace(std::move(d.prop), std::move(d.val));
+    }
+    for (const auto &rm : pr->removed)
+        est += (rm.size() + 1u) * sizeof(char16_t) + 48u;
+    pr->approx_bytes = est;
+
+    if (body.size() <= kMaxCacheBody) {
+        std::unordered_map<std::u16string, std::shared_ptr<const ParsedRule>> evicted;
+        std::shared_ptr<const ParsedRule> res = pr;
+        size_t key_bytes = (body.size() + 1u) * sizeof(char16_t);
+        size_t entry_bytes = key_bytes + pr->approx_bytes + 64u;
+        pthread_mutex_lock(&cache_mu);
+        if (cur[m].size() >= kGenLimit || cur_bytes[m] >= kGenByteLimit) {
+            evicted.swap(old[m]);
+            old[m].swap(cur[m]);
+            cur_bytes[m] = 0;
+        }
+        auto existing = cur[m].find(body);
+        if (existing != cur[m].end()) {
+            res = existing->second;
+        } else if (style_hash_insert_oom_ok(cur[m], key_bytes)) {
+            auto ins = cur[m].emplace(body, pr);
+            if (ins.second) cur_bytes[m] += entry_bytes;
+            res = ins.first->second;
+        }
+        pthread_mutex_unlock(&cache_mu);
+        return res;
+    }
+    return pr;
+}
+
+static bool get_pres_attr_raw(IStyleNodeBridge *bridge, const std::u16string &prop,
+                              bool ie9, std::u16string &out)
+{
+    std::u16string v;
+    if (prop == u"background-color")
+        return bridge->style_get_pres_attr(u"bgcolor", v) && !v.empty() &&
+               normalize_single_prop(prop, v, false, ie9, out) == NormRes::Ok;
+    if (prop == u"color")
+        return bridge->style_get_pres_attr(u"text", v) && !v.empty() &&
+               normalize_single_prop(prop, v, false, ie9, out) == NormRes::Ok;
+    if (prop == u"text-align")
+        return bridge->style_get_pres_attr(u"align", v) && !v.empty() &&
+               normalize_single_prop(prop, v, false, ie9, out) == NormRes::Ok;
+    if (prop == u"direction")
+        return bridge->style_get_pres_attr(u"dir", v) && !v.empty() &&
+               normalize_single_prop(prop, v, false, ie9, out) == NormRes::Ok;
+    if (prop == u"width")
+        return bridge->style_get_pres_attr(u"width", v) && !v.empty() &&
+               normalize_single_prop(prop, v, false, false /* pres attr allows unitless */, out) == NormRes::Ok;
+    if (prop == u"height")
+        return bridge->style_get_pres_attr(u"height", v) && !v.empty() &&
+               normalize_single_prop(prop, v, false, false, out) == NormRes::Ok;
+    if (prop == u"display") {
+        if (!bridge->style_get_pres_attr(u"hidden", v)) return false;
+        out = u"none";
+        return true;
+    }
+    return false;
+}
+
+struct NodeRuleSnapshot {
+    IStyleNodeBridge *bridge = nullptr;
+    bool ie9 = false;
+    bool collected = false;
+    std::vector<std::shared_ptr<const ParsedRule>> rules;
+
+    void ensure_collected()
+    {
+        if (collected || !bridge) return;
+        collected = true;
+        std::vector<std::u16string> raw_rules;
+        bridge->style_collect_matching_rules(raw_rules);
+        if (!tt::try_vec_grow(rules, raw_rules.size())) return;
+        for (const auto &r : raw_rules) {
+            if (auto pr = get_parsed_rule(r, ie9)) rules.push_back(std::move(pr));
+        }
+    }
+};
+
+static bool resolve_node_own_prop(IStyleNodeBridge *node, const std::u16string &css_name,
+                                  bool ie9, std::u16string &out, NodeRuleSnapshot *snap)
+{
     /* 1. runtimeStyle (highest priority) */
-    if (auto rt = bridge->style_get_runtime_store()) {
+    if (auto rt = node->style_get_runtime_store()) {
         pthread_mutex_lock(&rt->mu_);
         bool found = rt->get_prop_locked(css_name, ie9, out);
         pthread_mutex_unlock(&rt->mu_);
@@ -1666,30 +1807,87 @@ static bool resolve_cascaded_prop(IStyleNodeBridge *bridge, const std::u16string
     }
 
     /* 2. inline style */
-    if (auto inl = bridge->style_get_inline_store()) {
+    if (auto inl = node->style_get_inline_store()) {
         pthread_mutex_lock(&inl->mu_);
         bool found = inl->get_prop_locked(css_name, ie9, out);
         pthread_mutex_unlock(&inl->mu_);
         if (found) return true;
     }
 
-    /* 3. Matching stylesheet rules + presentational attributes */
-    CssStyleStore merged;
-    apply_presentational_attrs(bridge, merged, ie9);
-    std::vector<std::u16string> rules;
-    bridge->style_collect_matching_rules(rules);
-    for (const auto &r : rules) {
-        merged.parse_css_text_locked(r, ie9, false);
-    }
-    if (merged.get_prop_locked(css_name, ie9, out)) return true;
+    /* 3. Matching stylesheet rules (cached parse) + lazy presentational attributes */
+    NodeRuleSnapshot local_snap{ node, ie9 };
+    NodeRuleSnapshot &rs = (snap && snap->bridge == node && snap->ie9 == ie9) ? *snap : local_snap;
+    rs.ensure_collected();
+    auto lookup_raw = [&](const std::u16string &prop, std::u16string &val_out) -> bool {
+        for (size_t i = rs.rules.size(); i > 0; i--) {
+            const ParsedRule &pr = *rs.rules[i - 1];
+            auto it = pr.props.find(prop);
+            if (it != pr.props.end()) {
+                val_out = it->second;
+                return true;
+            }
+            if (pr.removed.find(prop) != pr.removed.end()) return false;
+        }
+        return get_pres_attr_raw(node, prop, ie9, val_out);
+    };
+    return resolve_prop_via_raw(css_name, ie9, lookup_raw, out);
+}
 
-    /* 4. Inherited properties from parent */
+static bool resolve_cascaded_prop(IStyleNodeBridge *bridge, const std::u16string &css_name,
+                                  std::u16string &out, NodeRuleSnapshot *self_snap = nullptr)
+{
+    if (!bridge) return false;
+    bool ie9 = bridge->style_is_ie9();
+    NodeRuleSnapshot local_snap{ bridge, ie9 };
+    NodeRuleSnapshot *snap = (self_snap && self_snap->bridge == bridge && self_snap->ie9 == ie9)
+                                 ? self_snap : &local_snap;
+
+    /* CSS 2.1: position: absolute|fixed forces computed float to none */
+    if (css_name == u"float") {
+        std::u16string pos_v;
+        if (resolve_cascaded_prop(bridge, u"position", pos_v, snap) &&
+            (pos_v == u"absolute" || pos_v == u"fixed")) {
+            out = u"none";
+            return true;
+        }
+    }
+
+    /* 1..3 on target element itself */
+    if (resolve_node_own_prop(bridge, css_name, ie9, out, snap)) return true;
+
+    /* 4. Inherited properties from ancestors (iterative + cycle guard, no artificial depth cap) */
     if (is_inherited_prop(css_name)) {
-        IStyleNodeBridge *par = bridge->style_get_parent();
-        if (par) {
-            bool ok = resolve_cascaded_prop(par, css_name, out, depth + 1);
-            par->style_release();
-            if (ok && !out.empty() && out != u"inherit") return true;
+        IStyleNodeBridge *seen_buf[32];
+        size_t seen_n = 0;
+        std::unordered_set<IStyleNodeBridge *> seen_ovf;
+        IStyleNodeBridge *cur = bridge->style_get_parent();
+        while (cur) {
+            bool dup = (cur == bridge);
+            if (!dup) {
+                for (size_t i = 0; i < seen_n; i++) {
+                    if (seen_buf[i] == cur) { dup = true; break; }
+                }
+            }
+            if (!dup && !seen_ovf.empty() && seen_ovf.find(cur) != seen_ovf.end())
+                dup = true;
+            if (dup) { cur->style_release(); break; }
+            if (seen_n < 32) {
+                seen_buf[seen_n++] = cur;
+            } else {
+                if (!style_hash_insert_oom_ok(seen_ovf)) { cur->style_release(); break; }
+                seen_ovf.insert(cur);
+            }
+            std::u16string inh;
+            if (resolve_node_own_prop(cur, css_name, cur->style_is_ie9(), inh, nullptr)) {
+                if (!inh.empty() && inh != u"inherit") {
+                    cur->style_release();
+                    out = std::move(inh);
+                    return true;
+                }
+            }
+            IStyleNodeBridge *next = cur->style_get_parent();
+            cur->style_release();
+            cur = next;
         }
     }
 
@@ -2079,18 +2277,28 @@ class HtmlStyleObj final : public IHTMLStyle_s {
     /* ---- Dynamic IDispatch / IDispatchEx ---- */
     pthread_mutex_t disp_mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::u16string> disp_names_;
+    std::unordered_map<std::u16string, DISPID> disp_map_;
 
     DISPID intern_disp_name(const std::u16string &nm)
     {
+        std::u16string low = tt_u16_ascii_lower(nm);
+        if (low.empty()) return -1;
         pthread_mutex_lock(&disp_mu_);
-        for (size_t i = 0; i < disp_names_.size(); i++) {
-            if (tt_u16_ieq(disp_names_[i], nm)) {
-                pthread_mutex_unlock(&disp_mu_);
-                return (DISPID)(0x2000 + i);
-            }
+        auto it = disp_map_.find(low);
+        if (it != disp_map_.end()) {
+            DISPID id = it->second;
+            pthread_mutex_unlock(&disp_mu_);
+            return id;
+        }
+        size_t nm_bytes = (nm.size() + 1u) * sizeof(char16_t);
+        if (!style_hash_insert_oom_ok(disp_map_, nm_bytes) ||
+            disp_names_.size() == SIZE_MAX || !tt::try_vec_grow(disp_names_, disp_names_.size() + 1u)) {
+            pthread_mutex_unlock(&disp_mu_);
+            return -1;
         }
         DISPID id = (DISPID)(0x2000 + disp_names_.size());
         disp_names_.push_back(nm);
+        disp_map_.emplace(std::move(low), id);
         pthread_mutex_unlock(&disp_mu_);
         return id;
     }
@@ -2161,7 +2369,9 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             *pid = -1;
             std::u16string nm;
             if (!read_bstr_s(name, nm) || nm.empty()) return kDispEUnknown_s;
-            *pid = o_->intern_disp_name(nm);
+            DISPID id = o_->intern_disp_name(nm);
+            if (id == -1) return E_OUTOFMEMORY;
+            *pid = id;
             return S_OK;
         }
         HRESULT WINAPI InvokeEx(DISPID id, LCID, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes, EXCEPINFO *, void *) override
@@ -2552,7 +2762,12 @@ public:
             for (UINT i = 0; i < c; i++) ids[i] = -1;
             return kDispEUnknown_s;
         }
-        ids[0] = intern_disp_name(nm);
+        DISPID id = intern_disp_name(nm);
+        if (id == -1) {
+            for (UINT i = 0; i < c; i++) ids[i] = -1;
+            return E_OUTOFMEMORY;
+        }
+        ids[0] = id;
         for (UINT i = 1; i < c; i++) ids[i] = -1;
         return c == 1 ? S_OK : kDispEUnknown_s;
     }
@@ -2665,12 +2880,13 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
             if (tag == u"BODY" || tag == u"HTML" || tag == u"TABLE" || tag == u"TD" || tag == u"IMG" || tag == u"INPUT") {
                 *p = VARIANT_TRUE; return S_OK;
             }
+            NodeRuleSnapshot snap{ bridge_, bridge_ ? bridge_->style_is_ie9() : false };
             std::u16string v;
-            if ((resolve_cascaded_prop(bridge_, u"width", v) && v != u"auto") ||
-                (resolve_cascaded_prop(bridge_, u"height", v) && v != u"auto") ||
-                (resolve_cascaded_prop(bridge_, u"position", v) && v == u"absolute") ||
-                (resolve_cascaded_prop(bridge_, u"float", v) && v != u"none") ||
-                (resolve_cascaded_prop(bridge_, u"zoom", v) && v != u"normal"))
+            if ((resolve_cascaded_prop(bridge_, u"width", v, &snap) && v != u"auto") ||
+                (resolve_cascaded_prop(bridge_, u"height", v, &snap) && v != u"auto") ||
+                (resolve_cascaded_prop(bridge_, u"position", v, &snap) && v == u"absolute") ||
+                (resolve_cascaded_prop(bridge_, u"float", v, &snap) && v != u"none") ||
+                (resolve_cascaded_prop(bridge_, u"zoom", v, &snap) && v != u"normal"))
                 *p = VARIANT_TRUE;
             return S_OK;
         }

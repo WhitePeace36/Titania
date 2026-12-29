@@ -22307,3 +22307,9 @@ src/dplay.cpp                         ^test_h34_p1_cio05_08_1440\b
 src/winusb.cpp                        ^test_h34_p1_cio05_08_1440\b
 src/p3_kernel_sat.cpp                 ^test_h34_p1_cio05_08_1440\b
 tests/test_h34_p1_cio05_08_1440.c     ^test_h34_p1_cio05_08_1440\b
+
+# test_h34_p1_sc01_u04_1440: Bug Hunt 34 P1 (H34-SC-01 mshtml_style + H34-UNIFY-04 p4_tail_w1 & session)
+src/mshtml_style.cpp                  ^test_h34_p1_sc01_u04_1440\b
+src/p4_tail_w1.cpp                    ^test_h34_p1_sc01_u04_1440\b
+src/session.cpp                       ^test_h34_p1_sc01_u04_1440\b
+tests/test_h34_p1_sc01_u04_1440.c     ^test_h34_p1_sc01_u04_1440\b

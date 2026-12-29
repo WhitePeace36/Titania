@@ -18,7 +18,6 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
-#include "util/peek_len.h"
 #include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
@@ -43,26 +42,6 @@ template <typename Fn>
 static inline Fn p4_api(const char *dll, const char *name)
 {
     return (Fn)tt_builtin_lookup(dll, name);
-}
-
-static bool read_guest_wstr(LPCWSTR src, std::u16string &out, size_t max_chars = 32768)
-{
-    out.clear();
-    if (!src) return false;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(src, max_chars, &len)) return false;
-    out.assign((const char16_t *)src, len);
-    return true;
-}
-
-static bool read_guest_astr(LPCSTR src, std::string &out, size_t max_chars = 32768)
-{
-    out.clear();
-    if (!src) return false;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(src, max_chars, &len)) return false;
-    out.assign(src, len);
-    return true;
 }
 
 static LPWSTR alloc_local_wstr(const std::u16string &s)
@@ -201,8 +180,9 @@ static bool probe_substr_array_a(DWORD count, LPSTR *arr)
     if (!tt::checked_mul((size_t)count, sizeof(LPSTR), &bytes) || !tt_mem_readable(arr, bytes))
         return false;
     for (DWORD i = 0; i < count; i++) {
-        LPSTR s = arr[i];
-        if (s && !tt_peek_len(s, nullptr)) return false;
+        LPSTR s = nullptr;
+        if (!tt_probe_peek_copy(&s, &arr[i], sizeof(s))) return false;
+        if (s && !tt_safe_cstrnlen(s, SIZE_MAX, nullptr)) return false;
     }
     return true;
 }
@@ -215,8 +195,9 @@ static bool probe_substr_array_w(DWORD count, LPWSTR *arr)
     if (!tt::checked_mul((size_t)count, sizeof(LPWSTR), &bytes) || !tt_mem_readable(arr, bytes))
         return false;
     for (DWORD i = 0; i < count; i++) {
-        LPWSTR s = arr[i];
-        if (s && !tt_peek_len(s, nullptr)) return false;
+        LPWSTR s = nullptr;
+        if (!tt_probe_peek_copy(&s, &arr[i], sizeof(s))) return false;
+        if (s && !tt_safe_cwcsnlen(s, SIZE_MAX / sizeof(WCHAR), nullptr)) return false;
     }
     return true;
 }
@@ -288,7 +269,7 @@ static void rt_format_vprintf_a(LPCSTR fmt, tt_va_list ap)
 {
     if (!__builtin_expect(tt_debug, 0)) return;
     std::string raw;
-    if (!read_guest_astr(fmt, raw, 4096)) return;
+    if (!tt_peek_guest_astr(fmt, raw)) return;
     std::string safe_fmt;
     size_t arg_bytes = 0;
     tt_rt_sanitize_fmt(raw, false, safe_fmt, arg_bytes);
@@ -309,7 +290,7 @@ static void rt_format_vprintf_w(LPCWSTR fmt, tt_va_list ap)
 {
     if (!__builtin_expect(tt_debug, 0)) return;
     std::u16string wraw;
-    if (!read_guest_wstr(fmt, wraw, 4096)) return;
+    if (!tt_peek_guest_wstr(fmt, wraw)) return;
     std::string raw = tt_u16_to_utf8(wraw);
     std::string safe_fmt;
     size_t arg_bytes = 0;
@@ -591,7 +572,7 @@ static WINAPI DWORD tt_TraceGetConsoleW(DWORD dwTraceID, HANDLE *lphConsole)
 static WINAPI DWORD tt_TraceVprintfExA(DWORD dwTraceID, DWORD dwFlags, LPCSTR lpszFormat, tt_va_list arglist)
 {
     (void)dwFlags;
-    if (!lpszFormat || !tt_safe_cstrnlen(lpszFormat, 65536, nullptr)) return ERROR_INVALID_PARAMETER;
+    if (!lpszFormat || !tt_safe_cstrnlen(lpszFormat, SIZE_MAX, nullptr)) return ERROR_INVALID_PARAMETER;
     if (!tt_rtutils_trace_query(dwTraceID, nullptr)) return ERROR_INVALID_PARAMETER;
     rt_format_vprintf_a(lpszFormat, arglist);
     return 0u;
@@ -600,7 +581,7 @@ static WINAPI DWORD tt_TraceVprintfExA(DWORD dwTraceID, DWORD dwFlags, LPCSTR lp
 static WINAPI DWORD tt_TraceVprintfExW(DWORD dwTraceID, DWORD dwFlags, LPCWSTR lpszFormat, tt_va_list arglist)
 {
     (void)dwFlags;
-    if (!lpszFormat || !tt_safe_cwcsnlen(lpszFormat, 65536, nullptr)) return ERROR_INVALID_PARAMETER;
+    if (!lpszFormat || !tt_safe_cwcsnlen(lpszFormat, SIZE_MAX / sizeof(WCHAR), nullptr)) return ERROR_INVALID_PARAMETER;
     if (!tt_rtutils_trace_query(dwTraceID, nullptr)) return ERROR_INVALID_PARAMETER;
     rt_format_vprintf_w(lpszFormat, arglist);
     return 0u;
@@ -646,7 +627,7 @@ static WINAPI DWORD tt_TraceDumpExA(DWORD dwTraceID, DWORD dwFlags, BYTE *lpbByt
                                     DWORD dwGroupSize, BOOL bAddressPrefix, LPCSTR lpszPrefix)
 {
     (void)dwFlags; (void)bAddressPrefix;
-    if (lpszPrefix && !tt_safe_cstrnlen(lpszPrefix, 4096, nullptr)) return ERROR_INVALID_PARAMETER;
+    if (lpszPrefix && !tt_safe_cstrnlen(lpszPrefix, SIZE_MAX, nullptr)) return ERROR_INVALID_PARAMETER;
     if (dwByteCount > 0 && (!lpbBytes || !tt_mem_readable(lpbBytes, dwByteCount)))
         return ERROR_INVALID_PARAMETER;
     if (dwGroupSize != 0 && dwGroupSize != 1 && dwGroupSize != 2 && dwGroupSize != 4)
@@ -659,7 +640,7 @@ static WINAPI DWORD tt_TraceDumpExW(DWORD dwTraceID, DWORD dwFlags, BYTE *lpbByt
                                     DWORD dwGroupSize, BOOL bAddressPrefix, LPCWSTR lpszPrefix)
 {
     (void)dwFlags; (void)bAddressPrefix;
-    if (lpszPrefix && !tt_safe_cwcsnlen(lpszPrefix, 4096, nullptr)) return ERROR_INVALID_PARAMETER;
+    if (lpszPrefix && !tt_safe_cwcsnlen(lpszPrefix, SIZE_MAX / sizeof(WCHAR), nullptr)) return ERROR_INVALID_PARAMETER;
     if (dwByteCount > 0 && (!lpbBytes || !tt_mem_readable(lpbBytes, dwByteCount)))
         return ERROR_INVALID_PARAMETER;
     if (dwGroupSize != 0 && dwGroupSize != 1 && dwGroupSize != 2 && dwGroupSize != 4)
@@ -673,8 +654,9 @@ static WINAPI DWORD tt_TraceDumpExW(DWORD dwTraceID, DWORD dwFlags, BYTE *lpbByt
 static WINAPI HANDLE tt_RouterLogRegisterA(LPCSTR lpszSource)
 {
     std::string src;
-    if (!read_guest_astr(lpszSource, src, 4096) || src.empty()) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (!tt_peek_guest_astr(lpszSource, src, false, &oom) || src.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     std::string u8 = tt_u16_to_utf8(tt_acp_to_u16(src));
@@ -687,8 +669,9 @@ static WINAPI HANDLE tt_RouterLogRegisterA(LPCSTR lpszSource)
 static WINAPI HANDLE tt_RouterLogRegisterW(LPCWSTR lpszSource)
 {
     std::u16string w;
-    if (!read_guest_wstr(lpszSource, w, 4096) || w.empty()) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (!tt_peek_guest_wstr(lpszSource, w, false, &oom) || w.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     std::string src = tt_u16_to_utf8(w);
@@ -777,7 +760,7 @@ static WINAPI void tt_RouterLogEventValistExA(HANDLE hLogHandle, DWORD dwEventTy
 {
     (void)dwEventType; (void)dwErrorCode; (void)dwMessageId;
     if (!hLogHandle) return;
-    if (ptszFormat && !tt_safe_cstrnlen(ptszFormat, 65536, nullptr)) return;
+    if (ptszFormat && !tt_safe_cstrnlen(ptszFormat, SIZE_MAX, nullptr)) return;
     if (ptszFormat) rt_format_vprintf_a(ptszFormat, arglist);
     rlog_bump_event(hLogHandle);
 }
@@ -787,7 +770,7 @@ static WINAPI void tt_RouterLogEventValistExW(HANDLE hLogHandle, DWORD dwEventTy
 {
     (void)dwEventType; (void)dwErrorCode; (void)dwMessageId;
     if (!hLogHandle) return;
-    if (ptszFormat && !tt_safe_cwcsnlen(ptszFormat, 65536, nullptr)) return;
+    if (ptszFormat && !tt_safe_cwcsnlen(ptszFormat, SIZE_MAX / sizeof(WCHAR), nullptr)) return;
     if (ptszFormat) rt_format_vprintf_w(ptszFormat, arglist);
     rlog_bump_event(hLogHandle);
 }
@@ -846,9 +829,9 @@ static WINAPI void tt_RouterAssert(LPSTR pszFailedAssertion, LPSTR pszFileName, 
 {
     if (!__builtin_expect(tt_debug, 0)) return;
     std::string a, f, m;
-    if (pszFailedAssertion) read_guest_astr(pszFailedAssertion, a, 1024);
-    if (pszFileName) read_guest_astr(pszFileName, f, 1024);
-    if (pszMessage) read_guest_astr(pszMessage, m, 1024);
+    if (pszFailedAssertion) tt_peek_guest_astr(pszFailedAssertion, a);
+    if (pszFileName) tt_peek_guest_astr(pszFileName, f);
+    if (pszMessage) tt_peek_guest_astr(pszMessage, m);
     TT_TRACE("rtutils!RouterAssert(%s @ %s:%u): %s\n", a.c_str(), f.c_str(), (unsigned)dwLineNumber, m.c_str());
 }
 
@@ -1366,8 +1349,12 @@ static WINAPI LPWSTR tt_BrandingFormatStringForEdition(LPCWSTR pszFormat, LPCWST
 {
     (void)dwFlags;
     std::u16string fmt, ed, out;
-    if (!read_guest_wstr(pszFormat, fmt)) return nullptr;
-    if (pszEdition && !read_guest_wstr(pszEdition, ed, 256)) return nullptr;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(pszFormat, fmt, false, &oom) ||
+        !tt_peek_guest_wstr(pszEdition, ed, true, &oom)) {
+        if (oom) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     if (!winbrand_format_impl(fmt, ed, out)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
@@ -1378,8 +1365,9 @@ static WINAPI LPWSTR tt_BrandingFormatStringForEdition(LPCWSTR pszFormat, LPCWST
 static WINAPI int tt_BrandingLoadString(LPCWSTR pszBrand, UINT uID, LPWSTR lpBuffer, int cchBufferMax)
 {
     std::u16string brand;
-    if (!read_guest_wstr(pszBrand, brand, 256) || brand.empty()) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (!tt_peek_guest_wstr(pszBrand, brand, false, &oom) || brand.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return 0;
     }
     return winbrand_copy_out(winbrand_string_for_id(uID, u""), lpBuffer, cchBufferMax);
@@ -1390,12 +1378,13 @@ static WINAPI int tt_BrandingLoadStringForEdition(LPCWSTR pszBrand, UINT uID, LP
 {
     (void)dwFlags;
     std::u16string brand, ed;
-    if (!read_guest_wstr(pszBrand, brand, 256) || brand.empty()) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (!tt_peek_guest_wstr(pszBrand, brand, false, &oom) || brand.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (pszEdition && !read_guest_wstr(pszEdition, ed, 256)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    if (!tt_peek_guest_wstr(pszEdition, ed, true, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return 0;
     }
     return winbrand_copy_out(winbrand_string_for_id(uID, ed), lpBuffer, cchBufferMax);
@@ -1411,8 +1400,9 @@ static WINAPI HANDLE tt_BrandingLoadImage(LPCWSTR pszBrand, UINT uID, UINT type,
 {
     (void)uID; (void)fuLoad;
     std::u16string brand;
-    if (!read_guest_wstr(pszBrand, brand, 256) || brand.empty()) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (!tt_peek_guest_wstr(pszBrand, brand, false, &oom) || brand.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     if (type == 0u /* IMAGE_BITMAP */) {
@@ -1454,8 +1444,9 @@ static WINAPI HCURSOR tt_BrandingLoadCursor(LPCWSTR pszBrand, UINT uID)
 static WINAPI HINSTANCE tt_GetHinstanceByNamespace(LPCWSTR pszNamespace)
 {
     std::u16string ns;
-    if (!read_guest_wstr(pszNamespace, ns, 256) || ns.empty()) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (!tt_peek_guest_wstr(pszNamespace, ns, false, &oom) || ns.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     typedef HMODULE (WINAPI *gmhw_t)(LPCWSTR);
@@ -1497,9 +1488,11 @@ static WINAPI HRESULT tt_GetEULAFile(LPCWSTR pszEdition, LPCWSTR pszChannel, LPC
     if (!ppszPath || !tt_mem_writable(ppszPath, sizeof(LPWSTR))) return E_INVALIDARG;
     *ppszPath = nullptr;
     std::u16string ed, ch, lg;
-    if (pszEdition && !read_guest_wstr(pszEdition, ed, 256)) return E_INVALIDARG;
-    if (pszChannel && !read_guest_wstr(pszChannel, ch, 256)) return E_INVALIDARG;
-    if (pszLang && !read_guest_wstr(pszLang, lg, 64)) return E_INVALIDARG;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(pszEdition, ed, true, &oom) ||
+        !tt_peek_guest_wstr(pszChannel, ch, true, &oom) ||
+        !tt_peek_guest_wstr(pszLang, lg, true, &oom))
+        return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     return winbrand_build_eula_path(u"", ed, ch, lg, ppszPath);
 }
 
@@ -1510,10 +1503,12 @@ static WINAPI HRESULT tt_GetEULAFileEx(LPCWSTR pszRoot, LPCWSTR pszEdition, LPCW
     if (!ppszPath || !tt_mem_writable(ppszPath, sizeof(LPWSTR))) return E_INVALIDARG;
     *ppszPath = nullptr;
     std::u16string root, ed, ch, lg;
-    if (pszRoot && !read_guest_wstr(pszRoot, root, 1024)) return E_INVALIDARG;
-    if (pszEdition && !read_guest_wstr(pszEdition, ed, 256)) return E_INVALIDARG;
-    if (pszChannel && !read_guest_wstr(pszChannel, ch, 256)) return E_INVALIDARG;
-    if (pszLang && !read_guest_wstr(pszLang, lg, 64)) return E_INVALIDARG;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(pszRoot, root, true, &oom) ||
+        !tt_peek_guest_wstr(pszEdition, ed, true, &oom) ||
+        !tt_peek_guest_wstr(pszChannel, ch, true, &oom) ||
+        !tt_peek_guest_wstr(pszLang, lg, true, &oom))
+        return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     return winbrand_build_eula_path(root, ed, ch, lg, ppszPath);
 }
 
@@ -1521,9 +1516,12 @@ static WINAPI HRESULT tt_InstallEULA(LPCWSTR pszSource, LPCWSTR pszDest, LPCWSTR
 {
     (void)dwFlags;
     std::u16string src, dst, ed;
-    if (!read_guest_wstr(pszSource, src, 4096) || src.empty()) return E_INVALIDARG;
-    if (pszDest && !read_guest_wstr(pszDest, dst, 4096)) return E_INVALIDARG;
-    if (pszEdition && !read_guest_wstr(pszEdition, ed, 256)) return E_INVALIDARG;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(pszSource, src, false, &oom) || src.empty())
+        return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (!tt_peek_guest_wstr(pszDest, dst, true, &oom) ||
+        !tt_peek_guest_wstr(pszEdition, ed, true, &oom))
+        return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     return S_OK;
 }
 
@@ -1536,10 +1534,10 @@ static WINAPI BOOL tt_PIDGenA(LPSTR lpstrSecureCdKey, LPCSTR lpstrMpc, LPCSTR lp
 {
     (void)lpstrLocal24; (void)dwKeyIdx;
     std::string key, mpc, sku, oem;
-    if (!read_guest_astr(lpstrSecureCdKey, key, 64) || !pidgen_is_valid_key(key)) return FALSE;
-    if (lpstrMpc && !read_guest_astr(lpstrMpc, mpc, 32)) return FALSE;
-    if (lpstrSku && !read_guest_astr(lpstrSku, sku, 64)) return FALSE;
-    if (lpstrOemId && !read_guest_astr(lpstrOemId, oem, 32)) return FALSE;
+    if (!tt_peek_guest_astr(lpstrSecureCdKey, key) || !pidgen_is_valid_key(key)) return FALSE;
+    if (!tt_peek_guest_astr(lpstrMpc, mpc, true)) return FALSE;
+    if (!tt_peek_guest_astr(lpstrSku, sku, true)) return FALSE;
+    if (!tt_peek_guest_astr(lpstrOemId, oem, true)) return FALSE;
     if (dwcbPublicKey > 0 && (!lpbPublicKey || !tt_mem_readable(lpbPublicKey, dwcbPublicKey))) return FALSE;
     if (lpstrPid2 && !tt_mem_writable(lpstrPid2, 24u)) return FALSE;
     char pid2[24] = {};
@@ -1556,12 +1554,12 @@ static WINAPI BOOL tt_PIDGenW(LPWSTR lpstrSecureCdKey, LPCWSTR lpstrMpc, LPCWSTR
 {
     (void)lpstrLocal24; (void)dwKeyIdx;
     std::u16string wkey, wmpc, wsku, woem;
-    if (!read_guest_wstr(lpstrSecureCdKey, wkey, 64)) return FALSE;
+    if (!tt_peek_guest_wstr(lpstrSecureCdKey, wkey)) return FALSE;
     std::string key = tt_u16_to_utf8(wkey);
     if (!pidgen_is_valid_key(key)) return FALSE;
-    if (lpstrMpc && !read_guest_wstr(lpstrMpc, wmpc, 32)) return FALSE;
-    if (lpstrSku && !read_guest_wstr(lpstrSku, wsku, 64)) return FALSE;
-    if (lpstrOemId && !read_guest_wstr(lpstrOemId, woem, 32)) return FALSE;
+    if (!tt_peek_guest_wstr(lpstrMpc, wmpc, true)) return FALSE;
+    if (!tt_peek_guest_wstr(lpstrSku, wsku, true)) return FALSE;
+    if (!tt_peek_guest_wstr(lpstrOemId, woem, true)) return FALSE;
     if (dwcbPublicKey > 0 && (!lpbPublicKey || !tt_mem_readable(lpbPublicKey, dwcbPublicKey))) return FALSE;
     if (lpstrPid2 && !tt_mem_writable(lpstrPid2, 24u * sizeof(WCHAR))) return FALSE;
     char pid2[24] = {};
@@ -1591,8 +1589,9 @@ static WINAPI DWORD tt_VerifyPIDSequenceW(BOOL fOem, DWORD dwSeq, LPCWSTR pszSKU
 {
     (void)fOem;
     std::u16string sku;
-    if (!read_guest_wstr(pszSKU, sku, 64) || sku.empty() || dwSeq == 0)
-        return ERROR_INVALID_PARAMETER;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(pszSKU, sku, false, &oom) || sku.empty() || dwSeq == 0)
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     return 0u;
 }
 
@@ -1644,7 +1643,7 @@ static WINAPI void tt_GameUxShimW(HWND hwnd, HINSTANCE hinst, LPWSTR lpszCmdLine
     (void)hwnd; (void)hinst; (void)nCmdShow;
     if (!__builtin_expect(tt_debug, 0) || !lpszCmdLine) return;
     std::u16string cmd;
-    if (!read_guest_wstr(lpszCmdLine, cmd, 4096)) return;
+    if (!tt_peek_guest_wstr(lpszCmdLine, cmd)) return;
     std::string u8 = tt_u16_to_utf8(cmd);
     TT_TRACE("gameux!GameUxShimW(%s)\n", u8.c_str());
 }
