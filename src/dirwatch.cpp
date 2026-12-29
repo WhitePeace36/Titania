@@ -29,6 +29,7 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/open_eintr.h"
+#include "util/retire_obj.h"
 #include "frame_trace.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -1630,6 +1631,7 @@ bool tt_dirwatch_cancel_sync(uint64_t serial)
 void tt_dirwatch_thread_gone(tt_thread *t)
 {
     if (__atomic_load_n(&g_dw_sync_retire, __ATOMIC_ACQUIRE)) dw_sync_reap();
+    tt_retire_obj_drain();
     if (!t || !t->serial || !__atomic_load_n(&live_count, __ATOMIC_ACQUIRE)) return;
     uint64_t serial = t->serial;
     std::vector<dw_completion> comps;
@@ -1640,6 +1642,7 @@ void tt_dirwatch_thread_gone(tt_thread *t)
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
     wait_completing_unlocked();
+    tt_retire_obj_drain();
 }
 
 static std::string dir_path(tt_object *o)
@@ -1678,6 +1681,8 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     if (!o->u.file.is_dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* a file: STATUS_INVALID_PARAMETER (Win11 26100) */
     if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (__atomic_load_n(&g_dw_sync_retire, __ATOMIC_ACQUIRE)) dw_sync_reap();
+    tt_retire_obj_drain();
+    tt::ObjRetireGuard o_guard(!ov ? o.get() : nullptr);
     dw_sync *sw = nullptr;
     if (!ov) {
         sw = new (std::nothrow) dw_sync();
@@ -1790,7 +1795,10 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
 
     if (apc && __atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) return (NTSTATUS)0xC000000D;
     if (__atomic_load_n(&g_dw_sync_retire, __ATOMIC_ACQUIRE)) dw_sync_reap();
+    tt_retire_obj_drain();
     bool async = o->u.file.overlapped;
+    tt::ObjRetireGuard o_guard(!async ? o.get() : nullptr);
+    tt::ObjRetireGuard ev_guard(!async ? ev_ref.get() : nullptr);
     dw_sync *sw = nullptr;
     if (!async) {
         sw = new (std::nothrow) dw_sync();

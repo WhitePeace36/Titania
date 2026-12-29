@@ -16,7 +16,10 @@
 #include "nt_io.h"
 #include "util/fd_io.h"
 #include "util/io_threads.h"
+#include "util/nosuspend.h"
+#include "util/plain_lock.h"
 #include "util/random.h"
+#include "util/retire_obj.h"
 #include "util/rwlock.h"
 #include "util/stack_sizes.h"
 #include "util/unwind_lock.h"
@@ -51,6 +54,7 @@ bool tt_tp_starved;   /* atomic: jobs or waits need a thread, and the injector's
 void tt_tp_tick(void);
 
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+static void tq_drain_retired();
 namespace {
 
 template <class F> F k32(const char *name) { return (F)tt_builtin_lookup("kernel32", name); }
@@ -282,10 +286,13 @@ struct group_batch_state {
     size_t next = 0;
     group_batch_state *next_retired = nullptr;
 };
+struct stale_handle;
 static item_owner *retired_owners = nullptr;
 static struct cleanup_group *retired_groups = nullptr;
 static fin_unwind *retired_fins = nullptr;
 static group_batch_state *retired_batches = nullptr;
+static stale_handle *retired_stales = nullptr;
+static void tp_free_stale(stale_handle *s);
 template <class T> static inline void tp_retire_push(T *&head, T *node)
 {
     T *cur = __atomic_load_n(&head, __ATOMIC_RELAXED);
@@ -1095,6 +1102,7 @@ static inline void group_unref(cleanup_group *g, bool plain = false)
 }
 static void tp_drain_retired()
 {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
     if (__builtin_expect(__atomic_load_n(&retired_batches, __ATOMIC_RELAXED) != nullptr, 0)) {
         group_batch_state *b = __atomic_exchange_n(&retired_batches, (group_batch_state *)nullptr, __ATOMIC_ACQ_REL);
         while (b) { auto *n = b->next_retired; delete b; b = n; }
@@ -1103,6 +1111,11 @@ static void tp_drain_retired()
         fin_unwind *f = __atomic_exchange_n(&retired_fins, (fin_unwind *)nullptr, __ATOMIC_ACQ_REL);
         while (f) { auto *n = f->next_retired; delete f; f = n; }
     }
+    if (__builtin_expect(__atomic_load_n(&retired_stales, __ATOMIC_RELAXED) != nullptr, 0)) {
+        stale_handle *s = __atomic_exchange_n(&retired_stales, (stale_handle *)nullptr, __ATOMIC_ACQ_REL);
+        tp_free_stale(s);
+    }
+    tq_drain_retired();
     if (__builtin_expect(__atomic_load_n(&retired_owners, __ATOMIC_RELAXED) != nullptr, 0)) {
         item_owner *o = __atomic_exchange_n(&retired_owners, (item_owner *)nullptr, __ATOMIC_ACQ_REL);
         while (o) { auto *n = o->next_retired; o->destroy(o, false); o = n; }
@@ -1436,6 +1449,10 @@ int64_t due_from_filetime(const int64_t *ft, int64_t *abs_ft = nullptr)
  * object: closing the handle does not end the wait), which only the waiter closes, after its wait returned. */
 struct waiter;
 struct stale_handle { HANDLE h; stale_handle *next; };
+static void tp_free_stale(stale_handle *s)
+{
+    while (s) { auto *n = s->next; delete s; s = n; }
+}
 struct wait_state { item_owner owner; HANDLE handle = nullptr; int64_t deadline = INT64_MAX, due_ft = 0;   /* wq_lock; due_ft: an absolute timeout */
                     uint64_t id = 0; waiter *wt = nullptr; tt_io_threads arming; bool dead = false; uint8_t kind = 0;   /* kind: give_back */
                     bool repeat = false; DWORD repeat_ms = 0xFFFFFFFF;   /* registered waits: re-armed by the waiter */
@@ -1482,15 +1499,24 @@ waiter *waiter_remove_locked(wait_state *w)
 }
 /* Until t has left the wait it was in and given back what that took (bug: a wait on its way to sleep took the signal of an
  * auto-reset event after it was cancelled, and the program's own wait of 0 ms right after found nothing). */
-void waiter_fence_locked(waiter *t)
+static void waiter_fence_undo(void *p)
+{
+    auto *t = (waiter *)p;
+    if (!t) return;
+    tt::PlainLock l(wq_lock);
+    if (t->fences > 0) t->fences--;
+}
+void waiter_fence_locked(waiter *t, tt::UnwindUndo &fu)
 {
     if (!t) return;
     t->fences++;   /* (it does not end meanwhile) */
+    fu.held(t);
     for (uint64_t r = t->round; t->waiting && t->round == r; ) {
         if (tt_process_only_exiter() || (t->thread && __atomic_load_n(&t->thread->finished, __ATOMIC_ACQUIRE))) break;
         tt_cond_wait_look(&wq_fence_cv, &wq_lock);
     }
     t->fences--;
+    fu.held(nullptr);
 }
 struct fired { wait_state *w; DWORD result; };
 /* the wait is satisfied (wq_lock held): pin the object by counting its callback queued, re-arm a registered
@@ -1685,31 +1711,46 @@ void waiter_start(waiter *t)
 }
 /* arm: arms w (h: the duplicate it now owns, or null: only the deadline fires) unless it is closed; otherwise
  * disarms it. Returns whether it was armed. */
-bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = INT64_MAX, uint8_t kind = GB_NONE, int64_t due_ft = 0)
+bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = INT64_MAX, uint8_t kind = GB_NONE, int64_t due_ft = 0, tt::ObjRetireGuard *h_guard = nullptr, bool *handed_out = nullptr)
 {
     keep_last_error kle;
-    struct ScopedStale { stale_handle *p; ~ScopedStale() { delete p; } } sn_guard{ (arm && h) ? new (std::nothrow) stale_handle{ nullptr, nullptr } : nullptr };
+    tt_retire_obj_drain();
+    tp_drain_retired();
+    stale_handle *sn = (arm && h) ? new (std::nothrow) stale_handle{ nullptr, nullptr } : nullptr;
+    tt::UnwindUndo sn_undo(sn, [](void *p) {
+        if (auto *s = (stale_handle *)p) {
+            stale_handle *cur = __atomic_load_n(&retired_stales, __ATOMIC_RELAXED);
+            do { s->next = cur; }
+            while (!__atomic_compare_exchange_n(&retired_stales, &cur, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }
+    }, /*at_end=*/true);
+    tt::UnwindUndo fence_undo(nullptr, waiter_fence_undo, /*at_end=*/true);
     static CreateEventW_fn ce = k32<CreateEventW_fn>("CreateEventW");
-    static Handle_fn ch = k32<Handle_fn>("CloseHandle"), se = k32<Handle_fn>("SetEvent");
+    static Handle_fn se = k32<Handle_fn>("SetEvent");
+    auto drop_local = [&]() {
+        sn_undo.end();
+        delete sn;
+        sn = nullptr;
+    };
     pthread_mutex_lock(&wq_lock);
     bool was = w->wt != nullptr;
     if (!arm || w->dead) {
         waiter *fence = waiter_remove_locked(w);
         w->id = ++wait_seq;   /* invalidate any in-flight synchronous probe after snapshot check */
-        waiter_fence_locked(fence);
+        waiter_fence_locked(fence, fence_undo);
         w->arming.wait_out(&wq_spawn_cv, &wq_lock);
         pthread_mutex_unlock(&wq_lock);
-        if (h) ch(h);
+        drop_local();
         return was;
     }
     /* Win11 26100 (S149-OPEN-1): SetThreadpoolWait on an already-signaled handle or expired timeout
      * queues the callback synchronously before returning so an immediate WaitForThreadpoolWaitCallbacks(FALSE)
      * observes the pending callback instead of seeing state==0 and returning early. */
     if (!w->repeat && !w->in_waiter && kind != GB_MUTEX) {
-        while (w->wt && !w->dead) waiter_fence_locked(waiter_remove_locked(w));
+        while (w->wt && !w->dead) waiter_fence_locked(waiter_remove_locked(w), fence_undo);
         if (w->dead) {
             pthread_mutex_unlock(&wq_lock);
-            if (h) ch(h);
+            drop_local();
             return was;
         }
         w->arming.enter();
@@ -1733,7 +1774,7 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
             w->arming.leave(tt_current()->tid);
             if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
             pthread_mutex_unlock(&wq_lock);
-            if (h) ch(h);
+            drop_local();
             return was;
         }
         if (fired_now) {
@@ -1741,7 +1782,7 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
             w->arming.leave(tt_current()->tid);
             if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
             pthread_mutex_unlock(&wq_lock);
-            if (h) ch(h);
+            drop_local();
             submit(&w->owner, (void *)(uintptr_t)res, nullptr, true);
             return was;
         }
@@ -1751,9 +1792,9 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
     }
     if (!waiters) waiters = new (std::nothrow) std::vector<waiter *>();
     if (!waiters) {
-        waiter_fence_locked(waiter_remove_locked(w));
+        waiter_fence_locked(waiter_remove_locked(w), fence_undo);
         pthread_mutex_unlock(&wq_lock);
-        if (h) ch(h);
+        drop_local();
         return was;
     }
     waiter *t = w->wt, *fence = nullptr;
@@ -1795,11 +1836,12 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                 if (!wake) {
                     pthread_cond_broadcast(&wq_spawn_cv);
                     was = was || (w->wt != nullptr);
-                    waiter_fence_locked(waiter_remove_locked(w));
+                    waiter_fence_locked(waiter_remove_locked(w), fence_undo);
                     w->arming.leave(tt_current()->tid);
                     if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
                     pthread_mutex_unlock(&wq_lock);
-                    delete nt; if (h) ch(h);
+                    delete nt;
+                    drop_local();
                     return was;
                 }
                 nt->registered = true;
@@ -1810,11 +1852,11 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
             }
             if (w->dead || !t) {
                 was = was || (w->wt != nullptr);
-                waiter_fence_locked(waiter_remove_locked(w));
+                waiter_fence_locked(waiter_remove_locked(w), fence_undo);
                 w->arming.leave(tt_current()->tid);
                 if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
                 pthread_mutex_unlock(&wq_lock);
-                if (h) ch(h);
+                drop_local();
                 return was;
             }
             w->arming.leave(tt_current()->tid);
@@ -1823,13 +1865,18 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
             if (w->wt) fence = waiter_remove_locked(w);
         }
     }
-    if (sn_guard.p && !w->stale_node) { w->stale_node = sn_guard.p; sn_guard.p = nullptr; }
-    w->handle = h; w->deadline = deadline; w->due_ft = due_ft; w->kind = kind; w->id = ++wait_seq; w->wt = t;
+    if (sn && !w->stale_node) { w->stale_node = sn; sn = nullptr; sn_undo.end(); }
+    w->handle = h;
+    if (h_guard) h_guard->clear_handle_under_lock();
+    if (handed_out) *handed_out = true;
+    w->deadline = deadline; w->due_ft = due_ft; w->kind = kind; w->id = ++wait_seq; w->wt = t;
     t->ents[t->n++] = w;
     se(t->wake);
     const bool kick = !t->started;
-    waiter_fence_locked(fence);
+    waiter_fence_locked(fence, fence_undo);
     pthread_mutex_unlock(&wq_lock);
+    sn_undo.end();
+    delete sn;
     if (__builtin_expect(kick, 0)) injector_kick();
     return was;
 }
@@ -1837,10 +1884,11 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
 void wait_shutdown(wait_state *w)
 {
     keep_last_error kle;
+    tt::UnwindUndo fence_undo(nullptr, waiter_fence_undo, /*at_end=*/true);
     pthread_mutex_lock(&wq_lock);
     w->dead = true;
     w->arming.wait_out(&wq_spawn_cv, &wq_lock);
-    waiter_fence_locked(waiter_remove_locked(w));
+    waiter_fence_locked(waiter_remove_locked(w), fence_undo);
     pthread_mutex_unlock(&wq_lock);
 }
 
@@ -2305,29 +2353,61 @@ static int wait_arm(wait_state *w, HANDLE h, const int64_t *timeout, bool mutexe
 {
     keep_last_error kle;
     if (!h) return wait_set(w, false);
+    tt_retire_obj_drain();
+    tp_drain_retired();
     int64_t due = 0;
     if (timeout) memcpy(&due, timeout, sizeof due);
     int64_t deadline = timeout ? due_from_filetime(&due) : INT64_MAX;
     HANDLE self = (HANDLE)(LONG_PTR)-1, dup = nullptr;
+    tt::Ref dup_pin;
+    DWORD access = 0;
+    tt_nosuspend_enter();
     if (!tt_duplicate_handle_internal(self, h, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) dup = nullptr;
+    if (dup) dup_pin = tt_ref_rights(dup, 0, &access);
+    tt::ObjRetireGuard dup_guard(dup_pin.get(), dup);
+    tt_nosuspend_leave();
+    auto drop_dup = [&]() {
+        const bool may_block_close = dup_pin && dup_pin->type == TT_OBJ_FILE && !dup_pin->u.file.overlapped;
+        if (may_block_close) {
+            dup_guard.clear_handle_under_lock();
+            if (dup) tt_handle_close_if(dup, dup_pin.get());
+            tt_nosuspend_enter();
+            dup_guard.disarm();
+            dup_pin = tt::Ref();
+            tt_nosuspend_leave();
+        } else {
+            tt_nosuspend_enter();
+            dup_guard.disarm();
+            if (dup) tt_handle_close_if(dup, dup_pin.get());
+            dup_pin = tt::Ref();
+            tt_nosuspend_leave();
+        }
+    };
     if (!dup && !tt::handle(h)) { wait_set(w, false); return WAIT_REFUSED; }
     uint8_t kind = GB_NONE;   /* what a satisfied wait consumes (manual-reset objects: nothing) */
-    DWORD access = 0;
-    if (tt::Ref o = dup ? tt_ref_rights(dup, 0, &access) : tt::Ref()) {
-        if (o->type == TT_OBJ_KEY || (o->type == TT_OBJ_MUTEX && !mutexes) || (access && !(access & 0x100000 /* SYNCHRONIZE */))) {
+    if (dup_pin) {
+        if (dup_pin->type == TT_OBJ_KEY || (dup_pin->type == TT_OBJ_MUTEX && !mutexes) || (access && !(access & 0x100000 /* SYNCHRONIZE */))) {
             wait_set(w, false);
-            static Handle_fn ch = k32<Handle_fn>("CloseHandle");
-            ch(dup);
+            drop_dup();
             return WAIT_REFUSED;
         }
-        switch (o->type) {
+        switch (dup_pin->type) {
         case TT_OBJ_MUTEX: kind = GB_MUTEX; break;
         case TT_OBJ_SEMAPHORE: kind = GB_SEMAPHORE; break;
-        case TT_OBJ_EVENT: if (!tt_evs(o.get())->manual) kind = GB_EVENT; break;
-        case TT_OBJ_TIMER: if (!tt_tms(o.get())->manual) kind = GB_TIMER; break;
+        case TT_OBJ_EVENT: if (!tt_evs(dup_pin.get())->manual) kind = GB_EVENT; break;
+        case TT_OBJ_TIMER: if (!tt_tms(dup_pin.get())->manual) kind = GB_TIMER; break;
         }
     }
-    return wait_set(w, true, dup, deadline, kind, due > 0 ? due : 0);
+    bool handed = false;
+    bool was = wait_set(w, true, dup, deadline, kind, due > 0 ? due : 0, &dup_guard, &handed);
+    if (!handed) drop_dup();
+    else {
+        tt_nosuspend_enter();
+        dup_guard.disarm();
+        dup_pin = tt::Ref();
+        tt_nosuspend_leave();
+    }
+    return was;
 }
 static WINAPI void tt_SetThreadpoolWait(wait_state *w, HANDLE h, const int64_t *timeout)
 {
@@ -3022,36 +3102,46 @@ static WINAPI NTSTATUS tt_TpAllocPool(tp_pool **out, void *reserved)
     if (reserved) raise_invalid_parameter();
     if (!out || reserved || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
-    *out = tt_CreateThreadpool(reserved);
-    return *out ? 0 : tt_get_last_error() == 193 /* ERROR_BAD_EXE_FORMAT */ ? (NTSTATUS)0xC000007B : STATUS_NO_MEMORY;
+    tp_pool *p = tt_CreateThreadpool(reserved);
+    if (!p) return tt_get_last_error() == 193 /* ERROR_BAD_EXE_FORMAT */ ? (NTSTATUS)0xC000007B : STATUS_NO_MEMORY;
+    if (!tt_poke_copy(out, &p, sizeof p)) { tt_CloseThreadpool(p); return STATUS_ACCESS_VIOLATION; }
+    return 0;
 }
 static WINAPI NTSTATUS tt_TpAllocWork(item_owner **out, TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!out || !cb || !tt_code_callable((const void *)cb) || !tt_mem_writable(out, sizeof(*out)) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
-    *out = tt_CreateThreadpoolWork(cb, ctx, env);
-    return *out ? 0 : STATUS_NO_MEMORY;
+    item_owner *w = tt_CreateThreadpoolWork(cb, ctx, env);
+    if (!w) return STATUS_NO_MEMORY;
+    if (!tt_poke_copy(out, &w, sizeof w)) { tt_CloseThreadpoolWork(w); return STATUS_ACCESS_VIOLATION; }
+    return 0;
 }
 static WINAPI NTSTATUS tt_TpAllocTimer(tp_timer **out, TP_TIMER_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!out || !cb || !tt_code_callable((const void *)cb) || !tt_mem_writable(out, sizeof(*out)) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
-    *out = tt_CreateThreadpoolTimer(cb, ctx, env);
-    return *out ? 0 : STATUS_NO_MEMORY;
+    tp_timer *t = tt_CreateThreadpoolTimer(cb, ctx, env);
+    if (!t) return STATUS_NO_MEMORY;
+    if (!tt_poke_copy(out, &t, sizeof t)) { tt_CloseThreadpoolTimer(t); return STATUS_ACCESS_VIOLATION; }
+    return 0;
 }
 static WINAPI NTSTATUS tt_TpAllocWait(wait_state **out, TP_WAIT_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!out || !cb || !tt_code_callable((const void *)cb) || !tt_mem_writable(out, sizeof(*out)) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
-    *out = tt_CreateThreadpoolWait(cb, ctx, env);
-    return *out ? 0 : STATUS_NO_MEMORY;
+    wait_state *w = tt_CreateThreadpoolWait(cb, ctx, env);
+    if (!w) return STATUS_NO_MEMORY;
+    if (!tt_poke_copy(out, &w, sizeof w)) { tt_CloseThreadpoolWait(w); return STATUS_ACCESS_VIOLATION; }
+    return 0;
 }
 static WINAPI NTSTATUS tt_TpAllocCleanupGroup(cleanup_group **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
-    *out = tt_CreateThreadpoolCleanupGroup();
-    return *out ? 0 : STATUS_NO_MEMORY;
+    cleanup_group *g = tt_CreateThreadpoolCleanupGroup();
+    if (!g) return STATUS_NO_MEMORY;
+    if (!tt_poke_copy(out, &g, sizeof g)) { tt_CloseThreadpoolCleanupGroup(g); return STATUS_ACCESS_VIOLATION; }
+    return 0;
 }
 /* the file handle comes second here (CreateThreadpoolIo: first) */
 static WINAPI NTSTATUS tt_TpAllocIoCompletion(tp_io **out, HANDLE h, TP_NATIVE_IO_CALLBACK cb, void *ctx, const callback_env *env)
@@ -3061,7 +3151,7 @@ static WINAPI NTSTATUS tt_TpAllocIoCompletion(tp_io **out, HANDLE h, TP_NATIVE_I
     tp_io *io = io_alloc(h, (void *)cb, true, ctx, env, &err);
     if (!io) return err == ERROR_INVALID_HANDLE ? STATUS_INVALID_HANDLE
                   : err == ERROR_NOT_ENOUGH_MEMORY ? STATUS_NO_MEMORY : STATUS_INVALID_PARAMETER;
-    *out = io;
+    if (!tt_poke_copy(out, &io, sizeof io)) { tt_CloseThreadpoolIo(io); return STATUS_ACCESS_VIOLATION; }
     return 0;
 }
 static WINAPI NTSTATUS tt_TpSimpleTryPost(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
@@ -3395,8 +3485,45 @@ static WINAPI BOOL tt_DeleteTimerQueueTimer(HANDLE queue, HANDLE timer, HANDLE c
 }
 /* deletes the queue's timers; INVALID_HANDLE_VALUE waits for their callbacks. Otherwise TRUE when all
  * are gone at once, else FALSE with ERROR_IO_PENDING (the event is set when the last one goes) */
+struct tq_wait_retire {
+    timer_queue *q;
+    HANDLE ev;
+    tt_object *ev_obj;
+    tq_wait_retire *next_retired = nullptr;
+};
+static tq_wait_retire *retired_tq_waits = nullptr;
+static void tq_drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&retired_tq_waits, __ATOMIC_RELAXED), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    tq_wait_retire *r = __atomic_exchange_n(&retired_tq_waits, (tq_wait_retire *)nullptr, __ATOMIC_ACQ_REL);
+    while (r) {
+        auto *n = r->next_retired;
+        HANDLE ev = r->ev;
+        tt_object *ev_obj = r->ev_obj;
+        timer_queue *q = r->q;
+        delete r;
+        if (ev) tt_handle_close_if(ev, ev_obj);
+        if (ev_obj) tt_object_release(ev_obj);
+        tq_unref(q);
+        r = n;
+    }
+}
+static void tq_wait_undo(void *p)
+{
+    auto *r = (tq_wait_retire *)p;
+    if (!r) return;
+    if (r->ev) {
+        tt::PlainLock l(r->q->lock);
+        if (r->q->done == r->ev) r->q->done = nullptr;
+        if (r->q->others_done == r->ev) r->q->others_done = nullptr;
+    }
+    tp_retire_push(retired_tq_waits, r);
+}
 static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
 {
+    tp_drain_retired();
+    tt_retire_obj_drain();
     timer_queue *q = tp_pin_tqueue(queue);
     if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     bool wait = completion == (HANDLE)(LONG_PTR)-1;
@@ -3439,13 +3566,33 @@ static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
         return TRUE;
     }
     if (wait) {
+        tt::Ref ev_pin = tt::handle(ev, TT_OBJ_EVENT);
+        tq_wait_retire *tr = new (std::nothrow) tq_wait_retire{ q, ev, nullptr, nullptr };
+        if (tr) tr->ev_obj = ev_pin.release();
+        tt::UnwindUndo tq_undo(tr, tq_wait_undo, /*at_end=*/true);
         bool others = !self || live > 1;
         for (legacy_timer *l : ts) delete_timer(l, nullptr, true);   /* (the last one drops q's live ref, without self) */
         if (others) wmo(1, &ev, FALSE, INFINITE);   /* the last one gone (self: all but this one) */
+        tt_object *ev_obj = nullptr;
+        if (tr) {
+            tt::NoSuspend ns;
+            tr->ev = nullptr;
+            ev_obj = tr->ev_obj;
+            tr->ev_obj = nullptr;
+        }
+        if (ev_obj) tt_object_release(ev_obj);
+        else ev_pin = tt::Ref();
         ch(ev);
         /* self: q and self go when this callback returns. FALSE: another callback of it began its own blocking
          * delete meanwhile and waits for this one, so something of it can still run (review 246 L1) */
-        if (self && !delete_timer(self, completion, false)) { tq_unref(q); return FALSE; }
+        if (self && !delete_timer(self, completion, false)) {
+            tq_undo.end();
+            delete tr;
+            tq_unref(q);
+            return FALSE;
+        }
+        tq_undo.end();
+        delete tr;
         tq_unref(q);
         tt_set_last_error(err);
         return TRUE;
@@ -3490,7 +3637,15 @@ static BOOL register_wait(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULON
     l->w->in_waiter = flags & 0x4 /* WT_EXECUTEINWAITTHREAD */;
     tp_reg(l, TP_KIND_LWAIT);
     HANDLE hl = (HANDLE)l;   /* before the arm: a signalled object runs the callback at once (as CreateTimerQueueTimer) */
-    memcpy(out, &hl, sizeof hl);
+    if (!tt_poke_copy(out, &hl, sizeof hl)) {
+        tp_unreg(l, TP_KIND_LWAIT);
+        l->w->owner.legacy = nullptr;
+        l->w->owner.free_legacy = nullptr;
+        close_async(&l->w->owner);
+        delete l;
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     int64_t rel = -(int64_t)ms * 10000;
     if (wait_arm(l->w, h, ms == 0xFFFFFFFF ? nullptr : &rel) == WAIT_REFUSED)   /* (*out stays a wait that never fires) */
         raise_status((NTSTATUS)0xC000070A /* STATUS_THREADPOOL_HANDLE_EXCEPTION */);
@@ -3500,7 +3655,7 @@ static WINAPI BOOL tt_RegisterWaitForSingleObject(HANDLE *out, HANDLE h, WAITORT
 {
     extern HANDLE tt_std_translate(HANDLE h);   /* sync.cpp */
     if (register_wait(out, tt_std_translate(h), cb, ctx, ms, flags)) return TRUE;   /* (STD_INPUT_HANDLE etc.: kernel32 only, not RtlRegisterWait) */
-    if (tt_mem_writable(out, sizeof *out)) { HANDLE none = nullptr; memcpy(out, &none, sizeof none); }   /* (RtlRegisterWait leaves it: sweep193 tpwait.*) */
+    if (out) { HANDLE none = nullptr; (void)tt_poke_copy(out, &none, sizeof none); }   /* (RtlRegisterWait leaves it: sweep193 tpwait.*) */
     return FALSE;
 }
 /* completion INVALID_HANDLE_VALUE: waits for a running callback. Otherwise asynchronous, as on Windows
@@ -3644,3 +3799,8 @@ TT_EXPORTS("kernel32", threadpool,
     TT_X(DeleteTimerQueueEx), TT_X(DeleteTimerQueue), TT_X(RegisterWaitForSingleObject), TT_X(UnregisterWaitEx), TT_X(UnregisterWait),
     TT_X(CreateThreadpoolIo), TT_X(StartThreadpoolIo), TT_X(CancelThreadpoolIo), TT_X(WaitForThreadpoolIoCallbacks),
     TT_X(CloseThreadpoolIo), TT_X(BindIoCompletionCallback), TT_X(TitaniaTestIoBindings), TT_X(TitaniaTestWaitQuiet))
+
+void tt_tp_drain_retired(void)
+{
+    tp_drain_retired();
+}

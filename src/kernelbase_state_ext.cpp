@@ -15,12 +15,14 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/sd_probe.h"
 #include "util/sid.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 
 #include <algorithm>
@@ -1884,79 +1886,120 @@ static WINAPI HANDLE tt_CreateStateLock(HANDLE state, const WCHAR *name)
     return encode_handle(TAG_LOCK_KB3, gen, slot);
 }
 
+struct StateLockWaitCtx {
+    std::shared_ptr<StateRepo> repo;
+    std::u16string key;
+    StateLockWaitCtx *next_retired = nullptr;
+};
+static StateLockWaitCtx *g_retired_state_lock_waits = nullptr;
+static void state_lock_wait_retire(void *p)
+{
+    auto *ctx = (StateLockWaitCtx *)p;
+    if (!ctx) return;
+    StateLockWaitCtx *head = __atomic_load_n(&g_retired_state_lock_waits, __ATOMIC_RELAXED);
+    do { ctx->next_retired = head; }
+    while (!__atomic_compare_exchange_n(&g_retired_state_lock_waits, &head, ctx, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+static void state_drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_state_lock_waits, __ATOMIC_RELAXED), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    StateLockWaitCtx *list = __atomic_exchange_n(&g_retired_state_lock_waits, (StateLockWaitCtx *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        auto *n = list->next_retired;
+        delete list;
+        list = n;
+    }
+}
+
 static WINAPI BOOL tt_AcquireStateLock(HANDLE lock, DWORD timeout_ms)
 {
+    state_drain_retired();
     uint64_t me = tt_issuer();
     if (me == 0) me = 1;
     pid_t my_tid = tt_thread_has_teb() ? tt_current()->tid : (pid_t)syscall(SYS_gettid);
-    tt::ScopedLock lk(g_state_mu);
-    auto *slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
-    if (!slot || !slot->repo) {
-        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
-        return FALSE;
-    }
-    auto repo = slot->repo;
-    std::u16string key = slot->name_key;
-    auto can_acquire = [&]() -> bool {
-        auto *cur = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
-        if (!cur) return true; /* handle closed concurrently */
-        auto it = repo->active_locks.find(key);
-        if (it == repo->active_locks.end() || it->second.recursion == 0 || it->second.owner_serial == me)
-            return true;
-        if (it->second.owner_tid > 0 && tt_thread_tid_stopped(it->second.owner_tid, false)) {
-            repo->active_locks.erase(it);
-            return true;
-        }
-        return false;
-    };
-    if (!can_acquire()) {
-        if (timeout_ms == 0) {
-            tt_set_last_error(ERR_TIMEOUT_KB3);
+    tt::UnwindUndo wait_undo(nullptr, state_lock_wait_retire, /*at_end=*/true);
+    StateLockWaitCtx *wait_ctx = nullptr;
+    {
+        tt::ScopedLock lk(g_state_mu);
+        auto *slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
+        if (!slot || !slot->repo) {
+            tt_set_last_error(ERR_INVALID_HANDLE_KB3);
             return FALSE;
-        } else if (timeout_ms == 0xFFFFFFFFu) {
-            while (!can_acquire()) {
-                if (tt_process_only_exiter()) {
-                    tt_set_last_error(ERR_TIMEOUT_KB3);
-                    return FALSE;
-                }
-                tt_cond_wait_look(state_lock_cv(), &g_state_mu);
+        }
+        auto can_acquire = [&](const std::shared_ptr<StateRepo> &r, const std::u16string &k) -> bool {
+            auto *cur = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
+            if (!cur) return true; /* handle closed concurrently */
+            auto it = r->active_locks.find(k);
+            if (it == r->active_locks.end() || it->second.recursion == 0 || it->second.owner_serial == me)
+                return true;
+            if (it->second.owner_tid > 0 && tt_thread_tid_stopped(it->second.owner_tid, false)) {
+                r->active_locks.erase(it);
+                return true;
             }
-        } else {
-            struct timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + (int64_t)timeout_ms * 1000000LL;
-            while (!can_acquire()) {
-                if (tt_process_only_exiter()) {
-                    tt_set_last_error(ERR_TIMEOUT_KB3);
-                    return FALSE;
+            return false;
+        };
+        if (!can_acquire(slot->repo, slot->name_key)) {
+            if (timeout_ms == 0) {
+                tt_set_last_error(ERR_TIMEOUT_KB3);
+                return FALSE;
+            }
+            wait_ctx = new (std::nothrow) StateLockWaitCtx{ slot->repo, slot->name_key, nullptr };
+            if (!wait_ctx) {
+                tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+                return FALSE;
+            }
+            wait_undo.held(wait_ctx);
+            bool timed_out = false;
+            if (timeout_ms == 0xFFFFFFFFu) {
+                while (!can_acquire(wait_ctx->repo, wait_ctx->key)) {
+                    if (tt_process_only_exiter()) { timed_out = true; break; }
+                    tt_cond_wait_look(state_lock_cv(), &g_state_mu);
                 }
-                if (!tt_cond_wait_look(state_lock_cv(), &g_state_mu, deadline_ns)) {
-                    if (!can_acquire()) {
-                        tt_set_last_error(ERR_TIMEOUT_KB3);
-                        return FALSE;
+            } else {
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + (int64_t)timeout_ms * 1000000LL;
+                while (!can_acquire(wait_ctx->repo, wait_ctx->key)) {
+                    if (tt_process_only_exiter()) { timed_out = true; break; }
+                    if (!tt_cond_wait_look(state_lock_cv(), &g_state_mu, deadline_ns)) {
+                        if (!can_acquire(wait_ctx->repo, wait_ctx->key)) timed_out = true;
+                        break;
                     }
-                    break;
                 }
+            }
+            if (timed_out) {
+                wait_undo.end();
+                lk.unlock();
+                delete wait_ctx;
+                tt_set_last_error(ERR_TIMEOUT_KB3);
+                return FALSE;
             }
         }
+        slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
+        if (!slot || !slot->repo) {
+            wait_undo.end();
+            lk.unlock();
+            delete wait_ctx;
+            tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+            return FALSE;
+        }
+        auto &rec = slot->repo->active_locks[slot->name_key];
+        rec.owner_serial = me;
+        rec.owner_tid = my_tid;
+        rec.recursion++;
+        if (slot->hold_owner != me) slot->handle_holds = 0;
+        slot->handle_holds++;
+        slot->hold_owner = me;
+        wait_undo.end();
     }
-    slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
-    if (!slot || !slot->repo) {
-        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
-        return FALSE;
-    }
-    auto &rec = repo->active_locks[key];
-    rec.owner_serial = me;
-    rec.owner_tid = my_tid;
-    rec.recursion++;
-    if (slot->hold_owner != me) slot->handle_holds = 0;
-    slot->handle_holds++;
-    slot->hold_owner = me;
+    delete wait_ctx;
     return TRUE;
 }
 
 static WINAPI BOOL tt_ReleaseStateLock(HANDLE lock)
 {
+    state_drain_retired();
     uint64_t me = tt_issuer();
     if (me == 0) me = 1;
     bool notify = false;
@@ -1987,6 +2030,7 @@ static WINAPI BOOL tt_ReleaseStateLock(HANDLE lock)
 
 static WINAPI BOOL tt_CloseStateLock(HANDLE lock)
 {
+    state_drain_retired();
     {
         tt::ScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
@@ -2164,7 +2208,18 @@ static WINAPI BOOL tt_SubscribeStateChangeNotification(HANDLE notify, void *call
     g_sub_handles[slot].context = context;
     HANDLE sh = encode_handle(TAG_SUB_KB3, gen, slot);
     lk.unlock();
-    memcpy(subscription, &sh, sizeof(sh));
+    if (!tt_poke_copy(subscription, &sh, sizeof(sh))) {
+        tt::ScopedLock rlk(g_state_mu);
+        if (auto *rs = lookup_slot_locked(g_sub_handles, sh, TAG_SUB_KB3)) {
+            free_slot_locked(g_sub_handles, g_sub_free, rs);
+            rs->repo.reset();
+            rs->name_key.clear();
+            rs->callback = nullptr;
+            rs->context = nullptr;
+        }
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2201,13 +2256,24 @@ static WINAPI BOOL tt_PublishStateChangeNotification(HANDLE notify)
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
             return FALSE;
         }
-        auto nit = nslot->repo->notifications.find(nslot->name_key);
-        if (nit != nslot->repo->notifications.end()) nit->second++;
+        size_t total = 0;
         for (const auto &sub : g_sub_handles) {
-            if (sub.active && sub.repo == nslot->repo && sub.name_key == nslot->name_key && sub.callback) {
-                callbacks->emplace_back(sub.callback, sub.context);
+            if (sub.active && sub.repo == nslot->repo && sub.name_key == nslot->name_key && sub.callback)
+                total++;
+        }
+        if (total > 0) {
+            if (!tt::try_vec_grow(*callbacks, total)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            for (const auto &sub : g_sub_handles) {
+                if (sub.active && sub.repo == nslot->repo && sub.name_key == nslot->name_key && sub.callback) {
+                    callbacks->emplace_back(sub.callback, sub.context);
+                }
             }
         }
+        auto nit = nslot->repo->notifications.find(nslot->name_key);
+        if (nit != nslot->repo->notifications.end()) nit->second++;
     }
     /* Invoke guest callbacks outside the mutex with UnwindUndo to prevent SEH unwind leaks */
     if (!callbacks->empty()) {
@@ -2262,7 +2328,7 @@ static WINAPI HRESULT tt_BemCreateReference(const GUID *iid, void *interface_ins
     if (!reference) return HR_E_POINTER_KB3;
     if (!tt_probe_write(reference, sizeof(void *))) return HR_E_POINTER_KB3;
     void *zero = nullptr;
-    memcpy(reference, &zero, sizeof(zero));
+    if (!tt_poke_copy(reference, &zero, sizeof(zero))) return HR_E_POINTER_KB3;
     if (!iid || !interface_instance) return HR_E_INVALID_KB3;
     GUID gid = {};
     if (!tt_probe_read_val(iid, &gid)) return HR_E_POINTER_KB3;
@@ -2282,9 +2348,18 @@ static WINAPI HRESULT tt_BemCreateReference(const GUID *iid, void *interface_ins
     g_bem_refs[slot].target = std::move(target);
     void *h = (void *)encode_handle(TAG_BEM_REF_KB3, gen, slot);
     lk.unlock();
-    memcpy(reference, &h, sizeof(h));
+    if (!tt_poke_copy(reference, &h, sizeof(h))) {
+        tt::ScopedLock rlk(g_bem_mu);
+        if (auto *rs = lookup_slot_locked(g_bem_refs, (HANDLE)h, TAG_BEM_REF_KB3)) {
+            rs->target.reset();
+            free_slot_locked(g_bem_refs, g_bem_refs_free, rs);
+        }
+        return HR_E_POINTER_KB3;
+    }
     return HR_OK_KB3;
 }
+
+static WINAPI void tt_BemFreeReference(void *reference);
 
 static WINAPI HRESULT tt_BemCopyReference(void *reference, void **copied_reference)
 {
@@ -2292,7 +2367,7 @@ static WINAPI HRESULT tt_BemCopyReference(void *reference, void **copied_referen
     if (!copied_reference) return HR_E_POINTER_KB3;
     if (!tt_probe_write(copied_reference, sizeof(void *))) return HR_E_POINTER_KB3;
     void *zero = nullptr;
-    memcpy(copied_reference, &zero, sizeof(zero));
+    if (!tt_poke_copy(copied_reference, &zero, sizeof(zero))) return HR_E_POINTER_KB3;
     if (!reference) return HR_E_INVALID_KB3;
 
     tt::ScopedLock lk(g_bem_mu);
@@ -2306,7 +2381,10 @@ static WINAPI HRESULT tt_BemCopyReference(void *reference, void **copied_referen
     g_bem_refs[slot].target = std::move(target);
     void *h = (void *)encode_handle(TAG_BEM_REF_KB3, gen, slot);
     lk.unlock();
-    memcpy(copied_reference, &h, sizeof(h));
+    if (!tt_poke_copy(copied_reference, &h, sizeof(h))) {
+        tt_BemFreeReference(h);
+        return HR_E_POINTER_KB3;
+    }
     return HR_OK_KB3;
 }
 
@@ -2341,7 +2419,7 @@ static WINAPI HRESULT tt_BemCreateContractFrom(const WCHAR *dll_path, const GUID
     if (!contract) return HR_E_POINTER_KB3;
     if (!tt_probe_write(contract, sizeof(void *))) return HR_E_POINTER_KB3;
     void *zero = nullptr;
-    memcpy(contract, &zero, sizeof(zero));
+    if (!tt_poke_copy(contract, &zero, sizeof(zero))) return HR_E_POINTER_KB3;
     if (!dll_path || !extension_id || !contract_desc) return HR_E_INVALID_KB3;
 
     std::u16string path;
@@ -2363,7 +2441,16 @@ static WINAPI HRESULT tt_BemCreateContractFrom(const WCHAR *dll_path, const GUID
     g_bem_contracts[slot].host_contract = host_contract;
     void *h = (void *)encode_handle(TAG_BEM_CTR_KB3, gen, slot);
     lk.unlock();
-    memcpy(contract, &h, sizeof(h));
+    if (!tt_poke_copy(contract, &h, sizeof(h))) {
+        tt::ScopedLock rlk(g_bem_mu);
+        if (auto *rs = lookup_slot_locked(g_bem_contracts, (HANDLE)h, TAG_BEM_CTR_KB3)) {
+            free_slot_locked(g_bem_contracts, g_bem_contracts_free, rs);
+            rs->dll_path.clear();
+            rs->contract_desc = nullptr;
+            rs->host_contract = nullptr;
+        }
+        return HR_E_POINTER_KB3;
+    }
     return HR_OK_KB3;
 }
 
@@ -4077,3 +4164,8 @@ TT_EXPORTS("kernelbase", kernelbase_win26100_state_wil_fc,
     { "__argc", (void *)&g_kb_argc },
     { "__wargv", (void *)&g_kb_wargv }
 )
+
+void tt_state_drain_retired(void)
+{
+    state_drain_retired();
+}

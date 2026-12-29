@@ -22,6 +22,7 @@
 #include "util/mb_tail.h"
 #include "util/overlapped.h"
 #include "util/read_once.h"
+#include "util/retire_obj.h"
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
 #include "util/share_map.h"
@@ -360,8 +361,93 @@ static pthread_rwlock_t &share_use_of(const tt_object *o) { return share_use[((u
 /* The last handle was closed (iocp.cpp's tt_io_last_close), whatever references are left: requests that complete, calls of
  * other threads. As Windows' IRP_MJ_CLEANUP (bug: only the last reference did it, so after CloseHandle opening the file
  * again could fail with ERROR_SHARING_VIOLATION, and a delete-on-close file still existed). */
+extern __thread bool tt_unwind_ending;
+static tt_retire_obj_node *g_retire_obj_head = nullptr;
+static uint32_t g_retire_obj_defer = 0;
+static pthread_mutex_t g_retire_obj_free_lock = PTHREAD_MUTEX_INITIALIZER;
+static tt_retire_obj_node *g_retire_obj_free_head = nullptr;
+static uint32_t g_retire_obj_free_cnt = 0;
+
+void tt_retire_obj_defer_enter(void) { __atomic_add_fetch(&g_retire_obj_defer, 1u, __ATOMIC_SEQ_CST); }
+void tt_retire_obj_defer_leave(void) { __atomic_sub_fetch(&g_retire_obj_defer, 1u, __ATOMIC_SEQ_CST); }
+
+static void retire_obj_push_list(tt_retire_obj_node *list)
+{
+    tt_retire_obj_node *tail = list;
+    while (tail->next) tail = tail->next;
+    tt_retire_obj_node *head = __atomic_load_n(&g_retire_obj_head, __ATOMIC_RELAXED);
+    do { tail->next = head; }
+    while (!__atomic_compare_exchange_n(&g_retire_obj_head, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
+tt_retire_obj_node *tt_retire_obj_alloc(tt_object *o, HANDLE h)
+{
+    tt_retire_obj_node *n = nullptr;
+    {
+        tt::ScopedLock l(g_retire_obj_free_lock);
+        if (g_retire_obj_free_head) {
+            n = g_retire_obj_free_head;
+            g_retire_obj_free_head = n->next;
+            g_retire_obj_free_cnt--;
+        }
+    }
+    if (!n) n = new (std::nothrow) tt_retire_obj_node();
+    if (n) { n->obj = o; n->h = h; n->next = nullptr; }
+    return n;
+}
+void tt_retire_obj_free(tt_retire_obj_node *n)
+{
+    if (!n) return;
+    {
+        tt::ScopedLock l(g_retire_obj_free_lock);
+        if (g_retire_obj_free_cnt < 64) {
+            n->obj = nullptr;
+            n->h = nullptr;
+            n->next = g_retire_obj_free_head;
+            g_retire_obj_free_head = n;
+            g_retire_obj_free_cnt++;
+            return;
+        }
+    }
+    delete n;
+}
+void tt_retire_obj_at_end(void *p)
+{
+    auto *n = (tt_retire_obj_node *)p;
+    if (!n) return;
+    tt_retire_obj_node *head = __atomic_load_n(&g_retire_obj_head, __ATOMIC_RELAXED);
+    do { n->next = head; }
+    while (!__atomic_compare_exchange_n(&g_retire_obj_head, &head, n, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+void tt_retire_obj_drain(void)
+{
+    for (;;) {
+        if (__builtin_expect(!__atomic_load_n(&g_retire_obj_head, __ATOMIC_ACQUIRE), 1)) return;
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || __atomic_load_n(&g_retire_obj_defer, __ATOMIC_ACQUIRE) != 0, 0)) return;
+        tt_retire_obj_node *list = __atomic_exchange_n(&g_retire_obj_head, (tt_retire_obj_node *)nullptr, __ATOMIC_SEQ_CST);
+        if (!list) return;
+        if (__builtin_expect(__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) != 0, 0)) {
+            retire_obj_push_list(list);
+            if (__atomic_load_n(&g_retire_obj_defer, __ATOMIC_SEQ_CST) == 0) continue;
+            return;
+        }
+        while (list) {
+            tt_retire_obj_node *n = list;
+            list = n->next;
+            n->next = nullptr;
+            HANDLE h = __atomic_load_n(&n->h, __ATOMIC_ACQUIRE);
+            tt_object *o = n->obj;
+            tt_retire_obj_free(n);
+            if (h) tt_handle_close_if(h, o);
+            if (o) tt_object_release(o);
+        }
+        return;
+    }
+}
+
 void tt_file_last_close(tt_object *o)
 {
+    tt_retire_obj_drain();
     if (o->u.file.locks) tt_flocks_release(o);   /* its byte-range locks too (bug: the file opened again was still locked) */
     if (__atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) == 1) { file_cleanup(o); return; }   /* the closing handle's: no other call */
     tt::ScopedWrLock l(share_use_of(o));
@@ -2201,23 +2287,29 @@ static BOOL file_read_obj(HANDLE h, tt::Ref o, DWORD ha, void *buf, DWORD n, DWO
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     /* bad or partially unwritable buffer: ERROR_NOACCESS before touching the file (Win11 probes full range) */
     if (__builtin_expect(o && n && (!buf || !tt_mem_writable(buf, n)), 0)) { file_ov_submit(o.get(), ov); if (nread) *nread = 0; set_file_win_err(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (o && o->u.file.hid) return tt_hid_read(o.get(), buf, n, nread, ov);
+    if (o && o->u.file.hid) { tt_retire_obj_drain(); tt::ObjRetireGuard og(o.get()); return tt_hid_read(o.get(), buf, n, nread, ov); }
     if (o && o->u.file.disk) { tt_ov_submit(ov); if (nread) *nread = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }   /* no data access (diskdev.cpp) */
     extern BOOL tt_comm_read(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov,
                              void (WINAPI *apc)(DWORD, DWORD, void *) = nullptr, tt_thread *apc_th = nullptr);
-    if (o && o->u.file.comm) return tt_comm_read(o.get(), buf, n, nread, ov);   /* serial ports: COMMTIMEOUTS (comm.cpp) */
+    if (o && o->u.file.comm) { tt_retire_obj_drain(); tt::ObjRetireGuard og(o.get()); return tt_comm_read(o.get(), buf, n, nread, ov); }   /* serial ports: COMMTIMEOUTS (comm.cpp) */
     extern BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write, DWORD hacc);
     if (o && o->u.file.pipe) {   /* named pipe ends (pipe.cpp) */
         if (o->u.file.overlapped) tt_ov_submit(ov);
+        tt_retire_obj_drain();
+        tt::ObjRetireGuard og(o.get());
         return tt_pipe_io(h, o.get(), buf, n, nread, ov, false, ha);
     }
     if (o && o->u.file.fd < 0) {
         BOOL mres = FALSE;
-        if (::tt_mailslot_any() && ::tt_mailslot_read_win32(o.get(), buf, n, nread, ov, &mres)) return mres;
+        if (::tt_mailslot_any()) {
+            tt_retire_obj_drain();
+            tt::ObjRetireGuard og(o.get());
+            if (::tt_mailslot_read_win32(o.get(), buf, n, nread, ov, &mres)) return mres;
+        }
     }
     if (o->u.file.overlapped) tt_ov_submit(ov); else file_ov_submit(o.get(), ov);
     if (fd < 0) { if (o) { if (nread) *nread = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); } return FALSE; }
-    if (o->u.file.sock) return tt_sock_file_io(o.get(), buf, n, nread, ov, false) == 1;
+    if (o->u.file.sock) { tt_retire_obj_drain(); tt::ObjRetireGuard og(o.get()); return tt_sock_file_io(o.get(), buf, n, nread, ov, false) == 1; }
     if (fd > 2 && !o->u.file.pipe) {
         if (ha && !(ha & 1 /* FILE_READ_DATA */)) { TT_TRACE("ReadFile(%p): handle without read access (%#x)\n", h, ha); if (nread) *nread = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }
     }
@@ -2264,8 +2356,10 @@ static BOOL file_read_obj(HANDLE h, tt::Ref o, DWORD ha, void *buf, DWORD n, DWO
     off_t at = seek ? ((off_t)ov->OffsetHigh << 32) | ov->Offset : 0;
     DWORD first = n > 1 && fd > 2 && sync_rshort_hook() && regular_fd(fd) ? n / 2 : n;
     if (seek) { do r = pread(fd, buf, first, at); while (r < 0 && errno == EINTR); r = read_rest(fd, buf, n, r, at); }
-    else if (__builtin_expect(!ov && !fd, 0) && tt_console_is_input_fd(fd)) r = tt_console_read_bytes(o.get(), buf, n, true);
+    else if (__builtin_expect(!ov && !fd, 0) && tt_console_is_input_fd(fd)) { tt_retire_obj_drain(); tt::ObjRetireGuard og(o.get()); r = tt_console_read_bytes(o.get(), buf, n, true); }
     else if (const uint8_t w = sync_waits(o.get(), fd); w == 1) {
+        tt_retire_obj_drain();
+        tt::ObjRetireGuard og(o.get());
         tt_sio_on on(o.get()); tt::SyncIo sio;
         /* 0 bytes of an anonymous pipe wait for data, and take none (26100, run 25 HM 2, HW 2);
          * if writer closed with no data buffered (POLLHUP without POLLIN), report ERROR_BROKEN_PIPE (S123-NFP-36). */
@@ -2463,26 +2557,32 @@ static BOOL file_write_obj(HANDLE h, tt::Ref o, DWORD ha, const void *buf, DWORD
 {
     int fd = o ? o->u.file.fd : -1;
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (o->u.file.hid) return tt_hid_write(o.get(), buf, n, written, ov);
+    if (o->u.file.hid) { tt_retire_obj_drain(); tt::ObjRetireGuard og(o.get()); return tt_hid_write(o.get(), buf, n, written, ov); }
     /* bad or partially unreadable buffer: ERROR_INVALID_USER_BUFFER at once (as NtWriteFile's STATUS_INVALID_USER_BUFFER); a named
      * pipe ERROR_NOACCESS (sweep411 q1440.sync.WriteFile.output_buffer_unreadable, q1440.over.*) */
     if (__builtin_expect(n && (!buf || !tt_mem_readable(buf, n)), 0)) { file_ov_submit(o.get(), ov); if (written) *written = 0; set_file_win_err(o->u.file.pipe ? 998 /* ERROR_NOACCESS */ : 1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
     if (o->u.file.disk) { tt_ov_submit(ov); if (written) *written = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }
     extern BOOL tt_comm_write(tt_object *o, const void *buf, DWORD n, DWORD *done, void *ov,
                               void (WINAPI *apc)(DWORD, DWORD, void *) = nullptr, tt_thread *apc_th = nullptr);
-    if (o->u.file.comm) return tt_comm_write(o.get(), buf, n, written, ov);
+    if (o->u.file.comm) { tt_retire_obj_drain(); tt::ObjRetireGuard og(o.get()); return tt_comm_write(o.get(), buf, n, written, ov); }
     extern BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write, DWORD hacc);
     if (o->u.file.pipe) {   /* named pipe ends (pipe.cpp) */
         if (o->u.file.overlapped) tt_ov_submit(ov);
+        tt_retire_obj_drain();
+        tt::ObjRetireGuard og(o.get());
         return tt_pipe_io(h, o.get(), (void *)buf, n, written, ov, true, ha);
     }
     if (o->u.file.fd < 0) {
         BOOL mres = FALSE;
-        if (::tt_mailslot_any() && ::tt_mailslot_write_win32(o.get(), buf, n, written, ov, &mres)) return mres;
+        if (::tt_mailslot_any()) {
+            tt_retire_obj_drain();
+            tt::ObjRetireGuard og(o.get());
+            if (::tt_mailslot_write_win32(o.get(), buf, n, written, ov, &mres)) return mres;
+        }
     }
     if (o->u.file.overlapped) tt_ov_submit(ov); else file_ov_submit(o.get(), ov);
     if (fd < 0) { if (written) *written = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); return FALSE; }
-    if (o->u.file.sock) return tt_sock_file_io(o.get(), (void *)buf, n, written, ov, true) == 1;
+    if (o->u.file.sock) { tt_retire_obj_drain(); tt::ObjRetireGuard og(o.get()); return tt_sock_file_io(o.get(), (void *)buf, n, written, ov, true) == 1; }
     if (fd > 2 && !o->u.file.pipe) {   /* handle without write rights (metadata-only open or restricted duplicate) */
         if (ha && !(ha & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) { TT_TRACE("WriteFile(%p): handle without write access (%#x)\n", h, ha); if (written) *written = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }
     }
@@ -2516,6 +2616,8 @@ static BOOL file_write_obj(HANDLE h, tt::Ref o, DWORD ha, const void *buf, DWORD
     }
     else if (!ov && console_conv(fd)) r = console_write(fd, buf, n);
     else if (const uint8_t w = o->u.file.append ? 0 : sync_waits(o.get(), fd); w == 1) {
+        tt_retire_obj_drain();
+        tt::ObjRetireGuard og(o.get());
         tt_sio_on on(o.get()); tt::SyncIo sio;
         if (closed_before(o.get())) { r = -1; errno = ECONNRESET; }
         else if (!n && tt_pipe_anon_mode(o.get()) >= 0) {
@@ -2626,6 +2728,8 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     int fd = o->u.file.fd;
     if (o->u.file.pipe) {
         extern BOOL tt_pipe_io_ex(HANDLE h, tt_object *o, void *buf, DWORD n, void *ov, io_completion_t cb, bool write, DWORD hacc);
+        tt_retire_obj_drain();
+        tt::ObjRetireGuard og(o.get());
         return tt_pipe_io_ex(h, o.get(), b, n, ov, cb, write, ha);
     }
     if (fd > 2 && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm) {   /* the right, as ReadFile and WriteFile (sweep362 q1440.rights.*) */
@@ -2645,11 +2749,15 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
             return TRUE;
         }
         DWORD r = 0;   /* a synchronous handle: the transfer now, the routine as an APC */
+        tt_retire_obj_drain();
+        tt::ObjRetireGuard og(o.get());
         BOOL ok = write ? tt_WriteFile(h, b, n, &r, NULL) : tt_ReadFile(h, b, n, &r, NULL);
         if (!ok) return FALSE;
         return ex_ends(ov, cb, 0, 0, r);
     }
     if (o->u.file.sock) {
+        tt_retire_obj_drain();
+        tt::ObjRetireGuard og(o.get());
         int u = tt_sock_file_io(o.get(), b, n, NULL, ov, write, (void *)cb);
         if (u == 0) return FALSE;
         tt_set_last_error(last);
@@ -2658,6 +2766,8 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     if (o->u.file.hid) {
         extern BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ov, io_completion_t apc, tt_thread *apc_th);
         extern BOOL tt_hid_write_ex(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov, io_completion_t apc, tt_thread *apc_th);
+        tt_retire_obj_drain();
+        tt::ObjRetireGuard og(o.get());
         BOOL ok = write ? tt_hid_write_ex(o.get(), b, n, nullptr, ov, cb, tt_current())
                         : tt_hid_read_ex(o.get(), b, n, nullptr, ov, cb, tt_current());
         if (ok) tt_set_last_error(last);
@@ -2666,6 +2776,8 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     if (o->u.file.comm) {
         extern BOOL tt_comm_read(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, io_completion_t apc, tt_thread *apc_th);
         extern BOOL tt_comm_write(tt_object *o, const void *buf, DWORD n, DWORD *done, void *ov, io_completion_t apc, tt_thread *apc_th);
+        tt_retire_obj_drain();
+        tt::ObjRetireGuard og(o.get());
         BOOL ok = write ? tt_comm_write(o.get(), b, n, nullptr, ov, cb, tt_current())
                         : tt_comm_read(o.get(), b, n, nullptr, ov, cb, tt_current());
         if (ok) tt_set_last_error(last);
@@ -2673,6 +2785,8 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     }
     if (fd < 0 && ::tt_mailslot_any()) {
         BOOL mok = FALSE;
+        tt_retire_obj_drain();
+        tt::ObjRetireGuard og(o.get());
         bool hit = write ? ::tt_mailslot_write_win32(o.get(), b, n, nullptr, ov, &mok, cb, tt_current())
                          : ::tt_mailslot_read_win32(o.get(), b, n, nullptr, ov, &mok, cb, tt_current());
         if (hit) {
@@ -2682,6 +2796,8 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     }
     if (!file) {   /* other non-file devices */
         DWORD r = 0;
+        tt_retire_obj_drain();
+        tt::ObjRetireGuard og(o.get());
         BOOL ok = write ? tt_WriteFile(h, b, n, &r, NULL)
                         : tt_ReadFile(h, b, n, &r, NULL);
         if (ok) {
@@ -3629,6 +3745,8 @@ static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
     DWORD acc = 0;
     tt::Ref o = file_handle(h, &acc);
     if (!o) return FALSE;
+    tt_retire_obj_drain();
+    tt::ObjRetireGuard og(o.get());
     return tt_file_flush_obj(o.get(), acc);
 }
 static __attribute__((noinline)) WINAPI BOOL set_eof_via_nt(HANDLE h)

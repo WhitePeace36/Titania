@@ -31,6 +31,7 @@
 #include "util/handle_rights.h"
 #include "util/sa_copy.h"
 #include "util/dos_attrib.h"
+#include "util/open_eintr.h"
 #include "util/reg_internal.h"
 #include "util/sd_tail.h"
 #include "util/volume.h"
@@ -2896,7 +2897,7 @@ static bool allocated_ranges(int fd, int64_t off, int64_t len, BYTE *out, DWORD 
     };
     char path[40];
     snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
-    int sfd = (tt_fd_dosattrib(fd) & 0x200 /* SPARSE_FILE */) ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+    int sfd = (tt_fd_dosattrib(fd) & 0x200 /* SPARSE_FILE */) ? tt_open_eintr(path, O_RDONLY | O_CLOEXEC) : -1;
     if (sfd < 0) return add(off, end);   /* not sparse (or no second descriptor): all of it */
     bool ok = true;
     for (int64_t pos = off; ok && pos < end;) {
@@ -2915,7 +2916,7 @@ static int64_t data_bytes(int fd, int64_t end, int64_t unit, int64_t ranges)
 {
     char path[40];
     snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
-    int sfd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);   /* its own file offset: the program's never moves */
+    int sfd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);   /* its own file offset: the program's never moves */
     if (sfd < 0) return -1;
     int64_t sum = 0, done = 0;
     for (int64_t pos = 0; pos < end;) {

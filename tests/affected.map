@@ -20369,3 +20369,13 @@ src/cursoricon.cpp                    ^test_h31_propsh_ole_ui_1440\b
 src/trayicon.cpp                      ^test_h31_propsh_ole_ui_1440\b
 src/ui_satellites.cpp                 ^test_h31_propsh_ole_ui_1440\b
 tests/test_h31_propsh_ole_ui_1440.c   ^test_h31_propsh_ole_ui_1440\b
+src/util/retire_obj.h                 ^test_h31_file_pipe_tp_1440\b
+src/file.cpp                          ^test_h31_file_pipe_tp_1440\b
+src/pipe.cpp                          ^test_h31_file_pipe_tp_1440\b
+src/process.cpp                       ^test_h31_file_pipe_tp_1440\b
+src/process_thread.cpp                ^test_h31_file_pipe_tp_1440\b
+src/dirwatch.cpp                      ^test_h31_file_pipe_tp_1440\b
+src/threadpool.cpp                    ^test_h31_file_pipe_tp_1440\b
+src/kernelbase_state_ext.cpp          ^test_h31_file_pipe_tp_1440\b
+src/misc.cpp                          ^test_h31_file_pipe_tp_1440\b
+tests/test_h31_file_pipe_tp_1440.c    ^test_h31_file_pipe_tp_1440\b

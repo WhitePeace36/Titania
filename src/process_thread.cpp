@@ -1908,13 +1908,21 @@ static void rundown_owned(tt_thread *t)
 }
 extern void tt_undo_thread_ended(tt_thread *t);   /* seh_host_unwind.cpp */
 extern void tt_heap_thread_gone(uint64_t serial);   /* kernel32_heap.cpp: what it kept of the heaps */
+extern void tt_retire_obj_defer_enter(void), tt_retire_obj_defer_leave(void), tt_retire_obj_drain(void);   /* file.cpp */
+extern void tt_tp_drain_retired(void);   /* threadpool.cpp */
+extern void tt_state_drain_retired(void);   /* kernelbase_state_ext.cpp */
 void tt_process::rundown_terminated(tt_thread *t)
 {
+    ::tt_retire_obj_defer_enter();
     ::tt_undo_thread_ended(t);   /* what others wait for in a call it was ended in */
     ::tt_user_thread_terminated(t);   /* the senders of its messages */
     thread_let_go(t, THREAD_STOPPED);
     susp_ctx_lock(t); pe_thread_gone(t); susp_ctx_unlock(t);   /* SetThreadContexts pending on its stack (parked: never freed) */
     ::tt_console_thread_gone(t);
+    ::tt_retire_obj_defer_leave();
+    ::tt_retire_obj_drain();
+    ::tt_tp_drain_retired();
+    ::tt_state_drain_retired();
     ::tt_heap_thread_gone(t->serial);
     rundown_owned(t);
 }
@@ -2142,6 +2150,12 @@ static void terminate_thread(tt_thread *t, DWORD code)
     if (killed_running && t->tid) { extern void tt_user_attach_thread_exit(DWORD); tt_user_attach_thread_exit((DWORD)t->tid); }
     if (teardown) tt_thread_told(t);
     if (t == main_thread) tt_spawn_main_ended(t->exit_code);   /* the parent's handle of it (its own code if it ended first) */
+    whole.leave();
+    if (teardown) {
+        ::tt_retire_obj_drain();
+        ::tt_tp_drain_retired();
+        ::tt_state_drain_retired();
+    }
 }
 
 /* The handle broker (a native thread, no TEB) does a call on our primary thread for the parent, which holds the
