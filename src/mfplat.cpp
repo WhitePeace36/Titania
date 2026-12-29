@@ -20,6 +20,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
+#include "util/keep_errno.h"
 #include "util/try_alloc.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/unwind_undo.h"
@@ -2301,6 +2302,7 @@ static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big
         const char *p0 = s;
         if (*p0 == '+' || *p0 == '-') p0++;
         int base = (p0[0] == '0' && (p0[1] == 'x' || p0[1] == 'X')) ? 16 : 10;
+        tt::KeepErrno ke;
         errno = 0;
         long long v = strtoll(s, &end, base);
         int er = errno;
@@ -2385,6 +2387,7 @@ static WINAPI HRESULT tt_PropVariantToDouble(const PROPVARIANT *p, double *out)
         if (!p->pwszVal || !tt_safe_cwcsnlen(p->pwszVal, 512, &wlen)) return (HRESULT)0x80028ca0;
         char *s = tt_w2u(p->pwszVal, (int)wlen), *end = nullptr;
         if (!s) return E_OUTOFMEMORY;
+        tt::KeepErrno ke;
         double d = strtod(s, &end);
         bool ok = end && end != s && !*end;
         free(s);

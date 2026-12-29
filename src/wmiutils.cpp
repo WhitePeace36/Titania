@@ -6,6 +6,7 @@
 #include "fingerprint.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/keep_errno.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include <errno.h>
@@ -77,6 +78,7 @@ static bool is_signed_cim(ULONG cim)
 static bool parse_numeric_key(const std::u16string &v, path_key &k)
 {
     if (v.empty()) return false;
+    tt::KeepErrno ke;
     std::string s = u8((const WCHAR *)v.c_str());
     if (s.empty()) return false;
     k.str_val = v;

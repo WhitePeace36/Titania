@@ -19,6 +19,7 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
+#include "util/keep_errno.h"
 #include "util/time64.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
@@ -634,6 +635,7 @@ static long long reg_nt_dword(const char16_t *v)
 }
 static long long boot_time()   /* /proc/stat btime */
 {
+    tt::KeepErrno ke;
     FILE *f = fopen("/proc/stat", "re");
     long long t = -1; char line[256];
     while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "btime ", 6)) { t = atoll(line + 6); break; }
@@ -692,6 +694,7 @@ static std::string proc_creation_date(DWORD pid)
  * every query of the class collects the value, also one that does not select it) */
 static bool cpu_times(unsigned long long *total, unsigned long long *idle)
 {
+    tt::KeepErrno ke;
     FILE *f = fopen("/proc/stat", "re");
     if (!f) return false;
     unsigned long long v[8] = {};
@@ -725,6 +728,7 @@ static unsigned cpu_load_percent()
 namespace { struct dimm { std::string locator, bank, mfg, part, serial, form, type; uint64_t size = 0; unsigned speed = 0, conf_speed = 0; }; }
 static std::vector<dimm> memory_devices()
 {
+    tt::KeepErrno ke;
     std::vector<dimm> r;
     /* a regular udev db file of sane size only: O_NONBLOCK so a FIFO there cannot block the open */
     std::string udev_p = tt_fp::host_path("/run/udev/data/+dmi:id");
@@ -824,6 +828,7 @@ static std::string monitor_instance(int i)
 
 static void collect(const std::string &cls, std::vector<object> &out)
 {
+    tt::KeepErrno ke;
     /* the memory GlobalMemoryStatusEx and GetPerformanceInfo report (ntdll_sysinfo.cpp): FreePhysicalMemory is the
      * available memory (bug: MemFree, without the cache Windows counts as standby), the virtual pair the commit limit
      * and what is left of it (bug: RAM + swap, free + free swap) */
@@ -2557,6 +2562,7 @@ static int wql_int_base(const char *s)
 static bool wql_parse_i64(const std::string &val, long long &out)
 {
     if (val.empty()) return false;
+    tt::KeepErrno ke;
     const char *s = val.c_str();
     int base = wql_int_base(s);
     errno = 0;
@@ -2569,6 +2575,7 @@ static bool wql_parse_i64(const std::string &val, long long &out)
 static bool wql_parse_u64(const std::string &val, unsigned long long &out)
 {
     if (val.empty()) return false;
+    tt::KeepErrno ke;
     const char *s = val.c_str();
     while (*s && isspace((unsigned char)*s)) s++;
     if (*s == '-') return false;
@@ -2600,6 +2607,7 @@ static int wmi_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
 static bool wql_parse_f64(const std::string &val, double &out)
 {
     if (val.empty()) return false;
+    tt::KeepErrno ke;
     const char *s = val.c_str();
     locale_t c = wmi_c_num_loc();
     errno = 0;
@@ -2661,6 +2669,7 @@ static bool eval_cmp(const object &o, const expr *e)
         return cmp_op_int(e->op, cmp);
     }
     if (p->cim == CIM_UINT64) {
+        tt::KeepErrno ke;
         unsigned long long lv = p->s.empty() ? (unsigned long long)p->n : strtoull(p->s.c_str(), nullptr, 10);
         if (e->op == "LIKE") return like(p->s.empty() ? std::to_string(lv) : p->s, e->value);
         if (!e->value.empty() && e->value[0] == '-') {
@@ -2674,6 +2683,7 @@ static bool eval_cmp(const object &o, const expr *e)
         return cmp_op_int(e->op, cmp);
     }
     if (p->cim == CIM_SINT64) {
+        tt::KeepErrno ke;
         long long lv = p->s.empty() ? p->n : strtoll(p->s.c_str(), nullptr, 10);
         if (e->op == "LIKE") return like(p->s.empty() ? std::to_string(lv) : p->s, e->value);
         long long rv = 0;
@@ -2984,6 +2994,7 @@ static bool prop_from_variant(prop &p, const VARIANT *v_in, LONG requested_cim)
         if (v->vt == VT_BSTR) {
             std::string s = u8(v->bstrVal);
             if (s.empty()) return done(false);
+            tt::KeepErrno ke;
             errno = 0; char *end = nullptr;
             if (target_cim == CIM_UINT64) {
                 if (s[0] == '-') return done(false);
@@ -3107,6 +3118,7 @@ static bool prop_from_variant(prop &p, const VARIANT *v_in, LONG requested_cim)
 
 static unsigned long long prop_u64(const prop &p)
 {
+    tt::KeepErrno ke;
     if (p.cim == CIM_UINT64 && !p.s.empty()) return strtoull(p.s.c_str(), nullptr, 10);
     if (p.cim == CIM_SINT64 && !p.s.empty()) return (unsigned long long)strtoll(p.s.c_str(), nullptr, 10);
     return (unsigned long long)p.n;
@@ -6281,6 +6293,7 @@ public:
                         else if (v.vt == VT_UI8) { uv = v.ullVal; has_val = true; }
                         else if (v.vt == VT_BSTR && v.bstrVal && v.bstrVal[0]) {
                             std::string s = u8(v.bstrVal);
+                            tt::KeepErrno ke;
                             char *end = nullptr; errno = 0;
                             unsigned long long parsed = strtoull(s.c_str(), &end, 10);
                             if (s[0] != '-' && end != s.c_str() && *end == '\0' && errno != ERANGE) {
@@ -8096,6 +8109,7 @@ static bool acpi_table(DWORD id, std::vector<unsigned char> &t, bool allow_synth
 }
 static WINAPI UINT tt_GetSystemFirmwareTable(DWORD provider, DWORD id, void *buf, DWORD size)
 {
+    tt::KeepErrno ke;
     std::vector<unsigned char> t;
     if (provider == FW_ACPI) { if (!acpi_table(id, t)) return 0; }
     else if (provider == FW_RSMB) t = smbios_table();   /* one table: the id does not matter */
@@ -8107,6 +8121,7 @@ static WINAPI UINT tt_GetSystemFirmwareTable(DWORD provider, DWORD id, void *buf
 }
 static WINAPI UINT tt_EnumSystemFirmwareTables(DWORD provider, void *buf, DWORD size)
 {
+    tt::KeepErrno ke;
     std::vector<DWORD> ids(1, 0);   /* RSMB: one table, id 0 */
     if (provider == FW_ACPI) ids = acpi_ids();
     else if (provider != FW_RSMB) { tt_set_last_error(1); return 0; }

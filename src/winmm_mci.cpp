@@ -31,6 +31,7 @@
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
 #include "util/io_threads.h"
+#include "util/keep_errno.h"
 #include "util/guest_raise.h"
 #include "winmm_int.h"
 
@@ -2671,6 +2672,7 @@ MCIERROR tokenize(const str &in, std::vector<Tok> *out)
 bool parse_int(const str &s, DWORD *v)
 {
     if (s.empty()) return false;
+    tt::KeepErrno ke;
     if (s.find(':') == str::npos) {
         if (s[0] < '0' || s[0] > '9') return false;
         errno = 0; char *end = nullptr;
@@ -2699,6 +2701,7 @@ bool parse_ptr(const str &s, uintptr_t *v)
     if (s.empty() || s[0] < '0' || s[0] > '9') return false;
     int base = (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) ? 16 : 10;
     if (base == 16 && !((s[2] >= '0' && s[2] <= '9') || (s[2] >= 'a' && s[2] <= 'f') || (s[2] >= 'A' && s[2] <= 'F'))) return false;
+    tt::KeepErrno ke;
     errno = 0; char *end = nullptr;
     unsigned long long x = strtoull(s.c_str(), &end, base);
     if (*end || errno == ERANGE || x > UINTPTR_MAX) return false;
@@ -2710,6 +2713,7 @@ bool parse_signed(const str &s, LONG *v)
     if (s.empty()) return false;
     size_t d0 = (s[0] == '-' || s[0] == '+') ? 1 : 0;
     if (d0 >= s.size() || s[d0] < '0' || s[d0] > '9') return false;
+    tt::KeepErrno ke;
     errno = 0; char *end = nullptr;
     long long x = strtoll(s.c_str(), &end, 10);
     if (*end || errno == ERANGE || x < INT32_MIN || x > INT32_MAX) return false;

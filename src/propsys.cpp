@@ -23,6 +23,7 @@
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/keep_errno.h"
 #include "util/oleaut_decl.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
@@ -156,6 +157,7 @@ static inline locale_t ps_c_locale() noexcept
 
 static inline double ps_c_strtod(const char *s, char **end) noexcept
 {
+    tt::KeepErrno ke;
     locale_t loc = ps_c_locale();
     return loc ? strtod_l(s, end, loc) : strtod(s, end);
 }
@@ -2084,6 +2086,7 @@ int cmp_num(const NumVal &a, const NumVal &b)
 bool parse_wstr_num(const WCHAR *s, NumKind target, NumVal *out)
 {
     if (!s) return false;
+    tt::KeepErrno ke;
     char *u = tt_w2u(s, -1);
     if (!u) return false;
     char *p = u;
@@ -3652,6 +3655,7 @@ static HRESULT pv_change_type_staged(PROPVARIANT *dst, const PROPVARIANT *ppropv
             if (!is_dig((unsigned char)*p)) return (HRESULT)0x80028CA0 /* TYPE_E_TYPEMISMATCH */;
             if (base == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
                 return (HRESULT)0x80028CA0 /* TYPE_E_TYPEMISMATCH */;
+            tt::KeepErrno ke;
             char *end = nullptr;
             errno = 0;
             unsigned long long uv = strtoull(p, &end, base);

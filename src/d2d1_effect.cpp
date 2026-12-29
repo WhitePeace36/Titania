@@ -18,7 +18,6 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <unistd.h>
 
 namespace d2d {
 extern bool lut3d_check_and_addref(tt::IUnknown *u, Factory *f, tt::IUnknown **out);
@@ -312,26 +311,6 @@ static void set_value(Entry &e, const Prop &p, int which)
         for (int i = 0; i < cols; i++) e.f[i * cols + i] = 1;
     }
 }
-static bool d2d_bytes_fit_ram(size_t bytes)
-{
-    if (bytes < (64u << 20)) return true;
-    uint64_t avail = 0;
-    if (FILE *f = fopen("/proc/meminfo", "re")) {
-        char line[128];
-        while (fgets(line, sizeof line, f)) {
-            if (!strncmp(line, "MemAvailable:", 13)) {
-                avail = strtoull(line + 13, nullptr, 10) * 1024ULL;
-                break;
-            }
-        }
-        fclose(f);
-    }
-    if (!avail) {
-        long pages = sysconf(_SC_PHYS_PAGES), psize = sysconf(_SC_PAGE_SIZE);
-        if (pages > 0 && psize > 0) avail = (uint64_t)pages * (uint64_t)psize;
-    }
-    return !avail || (uint64_t)bytes <= avail;
-}
 static bool try_build_input_names(const std::vector<std::string> &names, UINT32 n, std::string &out, size_t extra_probe = 0)
 {
     size_t len = 0;
@@ -361,7 +340,7 @@ static bool try_build_input_names(const std::vector<std::string> &names, UINT32 
     }
     size_t need = 0, probe_sz = 0;
     if (len > out.max_size() || !tt::checked_add(len, (size_t)64, &need) || !tt::checked_add(need, extra_probe, &probe_sz)) return false;
-    if (!d2d_bytes_fit_ram(probe_sz)) return false;
+    if (!tt::can_alloc_hw(probe_sz)) return false;
     if (!tt::try_alloc_probe(probe_sz)) return false;
     std::string tmp;
     tmp.reserve(len);
@@ -2651,7 +2630,7 @@ public:
                         if (got > 0 && !u8buf.append(cbuf, (size_t)got)) return E_OUTOFMEMORY;
                         off += take;
                     }
-                    if (!d2d_bytes_fit_ram(u8buf.size()) || !tt_probe_try_resize_str(utf8, u8buf.size()))
+                    if (!tt::can_alloc_hw(u8buf.size()) || !tt_probe_try_resize_str(utf8, u8buf.size()))
                         return E_OUTOFMEMORY;
                     if (u8buf.size()) memcpy(&utf8[0], u8buf.data(), u8buf.size());
                 }

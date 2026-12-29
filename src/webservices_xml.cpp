@@ -10,6 +10,7 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
+#include "util/keep_errno.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include <string_view>
@@ -36,12 +37,14 @@ static locale_t ws_c_num_loc() noexcept
 
 static float ws_c_strtof(const char *s, char **end) noexcept
 {
+    tt::KeepErrno ke;
     locale_t c = ws_c_num_loc();
     return c ? strtof_l(s, end, c) : strtof(s, end);
 }
 
 static double ws_c_strtod(const char *s, char **end) noexcept
 {
+    tt::KeepErrno ke;
     locale_t c = ws_c_num_loc();
     return c ? strtod_l(s, end, c) : strtod(s, end);
 }
@@ -3323,6 +3326,7 @@ static HRESULT parse_value_from_text(WS_VALUE_TYPE vt, const std::string &raw, v
         case WS_INT16_VALUE_TYPE:
         case WS_INT32_VALUE_TYPE:
         case WS_INT64_VALUE_TYPE: {
+            tt::KeepErrno ke;
             errno = 0;
             char *end = nullptr;
             long long v = strtoll(s.c_str(), &end, 10);
@@ -3355,6 +3359,7 @@ static HRESULT parse_value_from_text(WS_VALUE_TYPE vt, const std::string &raw, v
                 return WS_E_NUMERIC_OVERFLOW;
             }
             if (!isdigit((unsigned char)s[0])) return WS_E_INVALID_FORMAT;
+            tt::KeepErrno ke;
             errno = 0;
             char *end = nullptr;
             unsigned long long v = strtoull(s.c_str(), &end, 10);
