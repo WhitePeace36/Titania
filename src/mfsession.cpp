@@ -3520,14 +3520,24 @@ struct Branch {
     bool await_sink_start = false;
     std::deque<IMFSample_ *> early;   /* the new position's samples that came before the Start completed */
     bool early_eos = false;
+    static void drain_samples_vec(void *p)
+    {
+        auto *v = static_cast<std::vector<IMFSample_ *> *>(p);
+        if (!v) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo self(v, drain_samples_vec, false);
+            while (!v->empty()) {
+                IMFSample_ *s = v->back();
+                v->pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(s);
+            }
+            self.end();
+        }
+        delete v;
+    }
     void reset()
     {
-        std::deque<IMFSample_ *> q, e;
-        q.swap(queued); e.swap(early);
-        IMFSample_ *th = trim_held; trim_held = nullptr;
-        for (auto *s : q) tt::com_release_safe(s);
-        for (auto *s : e) tt::com_release_safe(s);
-        tt::com_release_safe(th);
         trim_active = false;
         early_eos = false;
         source_pending = 0;
@@ -3538,6 +3548,43 @@ struct Branch {
             if (i < mft_need_input.size()) mft_need_input[i] = 0;
             if (i < mft_have_output.size()) mft_have_output[i] = 0;
             if (i < mft_drain_done.size()) mft_drain_done[i] = false;
+        }
+        size_t n1 = 0, total = 0;
+        bool count_ok = tt::checked_add(queued.size(), early.size(), &n1) &&
+                        tt::checked_add(n1, (size_t)(trim_held ? 1u : 0u), &total);
+        if (count_ok && total == 0) return;
+        auto *drop = count_ok ? new (std::nothrow) std::vector<IMFSample_ *>() : nullptr;
+        if (drop && tt::try_vec_grow(*drop, total)) {
+            tt::UnwindUndo drop_u(drop, drain_samples_vec);
+            if (trim_held) { drop->push_back(trim_held); trim_held = nullptr; }
+            for (auto it = early.rbegin(); it != early.rend(); ++it) drop->push_back(*it);
+            early.clear();
+            for (auto it = queued.rbegin(); it != queued.rend(); ++it) drop->push_back(*it);
+            queued.clear();
+            while (!drop->empty()) {
+                IMFSample_ *s = drop->back();
+                drop->pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(s);
+            }
+            drop_u.end();
+            delete drop;
+        } else {
+            delete drop;
+            while (!queued.empty()) {
+                IMFSample_ *s = queued.front();
+                queued.pop_front();
+                tt::com_release_safe(s);
+            }
+            while (!early.empty()) {
+                IMFSample_ *s = early.front();
+                early.pop_front();
+                tt::com_release_safe(s);
+            }
+            if (IMFSample_ *th = trim_held) {
+                trim_held = nullptr;
+                tt::com_release_safe(th);
+            }
         }
     }
 };
@@ -4073,35 +4120,43 @@ public:
 
     HRESULT build(Topology *t)
     {
-        struct RelNodes { std::vector<Node *> v; ~RelNodes() { for (auto *x : v) x->Release(); } } snap;
+        tt::CallRefs refs;
+        tt::BoxVec<Node *> snap;
+        if (!snap.v) return E_OUTOFMEMORY;
         {
             tt::ScopedLock tl(t->mutex());
-            snap.v = t->nodes_;
-            for (auto *x : snap.v) x->grab_ref();
+            if (!t->nodes_.empty() && !tt::try_vec_grow(*snap.v, t->nodes_.size()))
+                return E_OUTOFMEMORY;
+            for (auto *x : t->nodes_) {
+                x->grab_ref();
+                snap.v->push_back(x);
+            }
         }
-        for (auto *n : snap.v) {
+        for (auto *x : *snap.v) refs.hold(x);
+        for (auto *n : *snap.v) {
             if (n->type_ != MF_TOPOLOGY_SOURCESTREAM_NODE) continue;
+            tt::CallRefs irefs;
             IMFMediaSource_ *src = nullptr;
             HRESULT shr = n->GetUnknown(MF_TOPONODE_SOURCE, StackGuid(IID_IMFMediaSource), (void **)&src);
-            if (shr < 0 || !src || !tt_probe_com_iface(src, 13, true)) {
-                if (shr >= 0 && src) tt::com_release_safe(src);
+            if (shr >= 0 && src) irefs.hold(src, [](void *p) { tt::com_release_safe(static_cast<IMFMediaSource_ *>(p)); });
+            if (shr < 0 || !src || !tt_probe_com_iface(src, 13, true))
                 return MF_E_TOPO_MISSING_SOURCE;
-            }
             IMFStreamDescriptor_ *sd = nullptr;
             HRESULT sdhr = n->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, StackGuid(IID_IMFStreamDescriptor), (void **)&sd);
-            if (sdhr < 0 || !sd || !tt_probe_com_iface(sd, 35, true)) {
-                if (sdhr >= 0 && sd) tt::com_release_safe(sd);
-                tt::com_release_safe(src);
+            if (sdhr >= 0 && sd) irefs.hold(sd, [](void *p) { tt::com_release_safe(static_cast<IMFStreamDescriptor_ *>(p)); });
+            if (sdhr < 0 || !sd || !tt_probe_com_iface(sd, 35, true))
                 return MF_E_TOPO_MISSING_STREAM_DESCRIPTOR;
-            }
             DWORD stream_id = 0;
-            { tt::AppCall app; sd->GetStreamIdentifier(&stream_id); sd->Release(); }
+            { tt::AppCall app; sd->GetStreamIdentifier(&stream_id); }
+            irefs.undo(sd);
             LONGLONG stop_pos = 0;
             UINT64 stop = 0;
             if (n->GetUINT64(MF_TOPONODE_MEDIASTOP, &stop) >= 0) stop_pos = (LONGLONG)stop;
-            std::vector<Node *> visiting;
-            visiting.push_back(n);
-            build_chain(n, 0, -1, n, src, stream_id, stop_pos, visiting);
+            tt::BoxVec<Node *> visiting;
+            if (!visiting.v || !tt::try_vec_grow(*visiting.v, visiting.v->size() + 1)) return E_OUTOFMEMORY;
+            visiting.v->push_back(n);
+            irefs.give(src);
+            build_chain(n, 0, -1, n, src, stream_id, stop_pos, *visiting.v);
         }
         bool any_sink = false;
         for (const auto &b : branches_) if (b.sink) { any_sink = true; break; }
@@ -4111,14 +4166,22 @@ public:
         for (const auto &k : sinks_) {
             HRESULT qhr;
             { tt::AppCall app; qhr = k.get()->QueryInterface(StackGuid(IID_IMFPresentationTimeSource), (void **)&ts); }
-            if (qhr >= 0 && tt_probe_com_iface(ts, 9, true)) break;
-            if (qhr >= 0 && tt_probe_com_iface(ts, 3, true)) { tt::AppCall app; ts->Release(); }
+            if (qhr >= 0 && ts) {
+                if (tt_probe_com_iface(ts, 9, true)) {
+                    refs.hold(ts, [](void *p) { tt::com_release_safe(static_cast<IMFPresentationTimeSource_ *>(p)); });
+                    break;
+                }
+                tt::com_release_safe(ts);
+            }
             ts = nullptr;
         }
-        if (!ts) ts = new (std::nothrow) SystemTimeSource;
-        if (!ts) return E_OUTOFMEMORY;
+        if (!ts) {
+            ts = new (std::nothrow) SystemTimeSource;
+            if (!ts) return E_OUTOFMEMORY;
+            refs.hold(ts, [](void *p) { tt::com_release_safe(static_cast<IMFPresentationTimeSource_ *>(p)); });
+        }
         clock_->SetTimeSource(ts);
-        { tt::AppCall app; ts->Release(); }
+        refs.undo(ts);
         attached_ = false;
         return any_sink ? S_OK : MF_E_TOPO_UNSUPPORTED;
     }
@@ -5184,7 +5247,7 @@ public:
                 }
             }
             Topology *t = resolved ? Topology::from(resolved) : nullptr;
-            AutoRel<Topology> t_guard{ t };
+            if (t) erefs.hold(t);
             if (hr >= 0 && !t) hr = MF_E_TOPO_UNSUPPORTED;
             if (hr >= 0) {
                 if (exec_state_ == STARTED || exec_state_ == PAUSED) { clock_->Stop(); for (const auto &s : sources_) { tt::AppCall app; s.get()->Stop(); } }

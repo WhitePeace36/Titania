@@ -58,6 +58,41 @@ template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("ke
 
 #define E_NOTIMPL_ ((HRESULT)0x80004001)
 #define E_INVALIDARG_ ((HRESULT)0x80070057)
+
+template <class M> static inline bool shell_map_probe_bytes(const M &m, size_t extra, size_t *out)
+{
+    size_t node_bytes = sizeof(typename M::value_type) + 3u * sizeof(void *);
+    size_t probe = 0;
+    if (!tt::checked_mul(extra, node_bytes, &probe)) return false;
+    size_t bc = m.bucket_count();
+    size_t need = 0;
+    if (!tt::checked_add(m.size(), extra, &need)) return false;
+    if (bc == 0 || need >= bc) {
+        size_t nb = bc >= 16u ? bc : 16u;
+        while (nb <= need) {
+            if (nb > SIZE_MAX / 2u) return false;
+            nb *= 2u;
+        }
+        size_t rehash = 0;
+        if (!tt::checked_mul(nb, 2u * sizeof(void *), &rehash) || !tt::checked_add(probe, rehash, &probe))
+            return false;
+    }
+    *out = probe;
+    return true;
+}
+template <class M> static inline bool shell_map_ready(const M &m, size_t extra = 1)
+{
+    size_t bytes = 0;
+    return shell_map_probe_bytes(m, extra, &bytes) && tt::try_alloc_probe(bytes);
+}
+template <class M1, class M2> static inline bool shell_maps_ready(const M1 &m1, const M2 &m2, size_t extra1 = 1, size_t extra2 = 1)
+{
+    size_t b1 = 0, b2 = 0, tot = 0;
+    return shell_map_probe_bytes(m1, extra1, &b1) &&
+           shell_map_probe_bytes(m2, extra2, &b2) &&
+           tt::checked_add(b1, b2, &tot) &&
+           tt::try_alloc_probe(tot);
+}
 #define E_HANDLE_ ((HRESULT)0x80070006)
 
 /* ------------------------------------------------------------------ ShellExecute */
@@ -1478,6 +1513,7 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
         if (in.cbSize < sizeof(APPBARDATA_) || !in.hWnd || !tt_window_get(in.hWnd)) return 0;
         tt::ScopedLock l(appbar_lock);
         for (const auto &e : appbar_list) if (e.hWnd == in.hWnd) return 0;
+        if (!tt::try_vec_grow(appbar_list, appbar_list.size() + 1)) return 0;
         appbar_list.push_back({ in.hWnd, in.uCallbackMessage, 0, { 0, 0, 0, 0 }, false });
         __atomic_store_n(&appbar_count, (uint32_t)appbar_list.size(), __ATOMIC_RELEASE);
         return 1;
@@ -1497,8 +1533,10 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
                     __atomic_store_n(&appbar_count, (uint32_t)appbar_list.size(), __ATOMIC_RELEASE);
                     if (was_pos) {
                         appbar_update_work_locked(0, 0);
-                        for (const auto &e : appbar_list)
-                            if (e.positioned) notify.push_back({ e.hWnd, e.cb_msg });
+                        if (tt::try_vec_grow(notify, appbar_list.size())) {
+                            for (const auto &e : appbar_list)
+                                if (e.positioned) notify.push_back({ e.hWnd, e.cb_msg });
+                        }
                     }
                     break;
                 }
@@ -1543,11 +1581,15 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
                 bool work_changed = changed && appbar_update_work_locked(w, h);
                 if (work_changed) {
                     /* Work-area change broadcasts ABN_POSCHANGED to all positioned appbars (as Explorer does on SPI_SETWORKAREA). */
-                    for (const auto &e : appbar_list)
-                        if (e.positioned) notify.push_back({ e.hWnd, e.cb_msg });
+                    if (tt::try_vec_grow(notify, appbar_list.size())) {
+                        for (const auto &e : appbar_list)
+                            if (e.positioned) notify.push_back({ e.hWnd, e.cb_msg });
+                    }
                 } else if (changed) {
-                    for (const auto &e : appbar_list)
-                        if (e.hWnd != hwnd && e.positioned) notify.push_back({ e.hWnd, e.cb_msg });
+                    if (tt::try_vec_grow(notify, appbar_list.size())) {
+                        for (const auto &e : appbar_list)
+                            if (e.hWnd != hwnd && e.positioned) notify.push_back({ e.hWnd, e.cb_msg });
+                    }
                 }
             }
         }
@@ -1630,7 +1672,8 @@ static std::u16string shcn_list_path(const std::vector<uint8_t> &p)
 }
 static std::vector<uint8_t> shcn_pathw_to_pidl(const WCHAR *path)
 {
-    if (!path || !*path) return {};
+    WCHAR c0 = 0;
+    if (!path || !tt_peek_u16(path, &c0) || !c0) return {};
     typedef DWORD (WINAPI *gfpn_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
     static void *gfpn_slot_;
     auto pGfpn = (gfpn_t)tt_cached_builtin(&gfpn_slot_, "kernel32", "GetFullPathNameW");
@@ -1642,7 +1685,8 @@ static std::vector<uint8_t> shcn_pathw_to_pidl(const WCHAR *path)
         if (n > 0 && n < 1024) {
             use = stack_buf;
         } else if (n >= 1024 && n <= 32760) {
-            dyn.resize(n + 1, 0);
+            if (!tt::try_vec_grow(dyn, (size_t)n + 1)) return {};
+            dyn.resize((size_t)n + 1, 0);
             DWORD n2 = pGfpn(path, n + 1, dyn.data(), nullptr);
             if (n2 > 0 && n2 <= n) use = dyn.data();
         }
@@ -1662,20 +1706,28 @@ static std::vector<uint8_t> shcn_item_to_pidl(UINT type, const void *item, bool 
         return out;
     }
     if (type == 5 /* SHCNF_PATHW */ || type == 6 /* SHCNF_PRINTERW */) {
+        size_t wlen = 0;
+        if (!tt_safe_cwcsnlen((const WCHAR *)item, SIZE_MAX / sizeof(WCHAR), &wlen) || wlen == 0) {
+            *valid_out = false;
+            return {};
+        }
         std::vector<uint8_t> out = shcn_pathw_to_pidl((const WCHAR *)item);
         *valid_out = !out.empty();
         return out;
     }
     if (type == 1 /* SHCNF_PATHA */ || type == 2 /* SHCNF_PRINTERA */) {
         const char *s = (const char *)item;
-        if (!*s) { *valid_out = false; return {}; }
+        size_t slen = 0;
+        if (!tt_safe_cstrnlen(s, SIZE_MAX, &slen) || slen == 0) { *valid_out = false; return {}; }
         typedef int (WINAPI *mb2wc_t)(UINT, DWORD, const char *, int, WCHAR *, int);
         static void *mb_slot_;
         auto pMb = (mb2wc_t)tt_cached_builtin(&mb_slot_, "kernel32", "MultiByteToWideChar");
         if (!pMb) { *valid_out = false; return {}; }
         int need = pMb(0 /* CP_ACP */, 0, s, -1, nullptr, 0);
         if (need <= 1 || need > 32760) { *valid_out = false; return {}; }
-        std::vector<WCHAR> wbuf((size_t)need, 0);
+        std::vector<WCHAR> wbuf;
+        if (!tt::try_vec_grow(wbuf, (size_t)need)) { *valid_out = false; return {}; }
+        wbuf.resize((size_t)need, 0);
         if (pMb(0, 0, s, -1, wbuf.data(), need) <= 0) { *valid_out = false; return {}; }
         std::vector<uint8_t> out = shcn_pathw_to_pidl(wbuf.data());
         *valid_out = !out.empty();
@@ -1766,12 +1818,25 @@ static WINAPI ULONG tt_SHChangeNotifyRegister(HWND h, int src, LONG ev, UINT msg
         }
         reg.entries.push_back(std::move(w));
     }
+    std::vector<shcn_reg> fresh;
+    if (!tt::try_vec_grow(fresh, fresh.size() + 1)) return 0;
     tt::ScopedLock l(shcn_lock);
+    HWND rh = reg.hwnd;
+    auto hit = shcn_by_hwnd.find(rh);
+    if (hit == shcn_by_hwnd.end()) {
+        if (!shell_maps_ready(shcn_by_hwnd, shcn_id_hwnd)) return 0;
+    } else {
+        if (!tt::try_vec_grow(hit->second, hit->second.size() + 1) || !shell_map_ready(shcn_id_hwnd)) return 0;
+    }
     if (!shcn_next_id) shcn_next_id = 1;
     reg.id = shcn_next_id++;
     ULONG id = reg.id;
-    HWND rh = reg.hwnd;
-    shcn_by_hwnd[rh].push_back(std::move(reg));
+    if (hit == shcn_by_hwnd.end()) {
+        fresh.push_back(std::move(reg));
+        shcn_by_hwnd.emplace(rh, std::move(fresh));
+    } else {
+        hit->second.push_back(std::move(reg));
+    }
     shcn_id_hwnd[id] = rh;
     __atomic_store_n(&shcn_count, (uint32_t)shcn_id_hwnd.size(), __ATOMIC_RELEASE);
     return id;
@@ -1830,7 +1895,8 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
                             break;
                         }
                     }
-                    if (match) targets.push_back({ r.hwnd, r.msg, (r.sources & 0x8000 /* SHCNRF_NewDelivery */) != 0 });
+                    if (match && tt::try_vec_grow(targets, targets.size() + 1))
+                        targets.push_back({ r.hwnd, r.msg, (r.sources & 0x8000 /* SHCNRF_NewDelivery */) != 0 });
                 }
             }
             ++it;
@@ -2000,10 +2066,16 @@ static void win_prop_drop_gone()
     std::vector<win_prop_entry> foreign, gone;
     {
         tt::ScopedLock l(win_prop_lock);
-        for (const auto &kv : win_prop_stores) if (!kv.second.win) foreign.push_back(kv.second);
+        for (const auto &kv : win_prop_stores) {
+            if (!kv.second.win && tt::try_vec_grow(foreign, foreign.size() + 1))
+                foreign.push_back(kv.second);
+        }
     }
     if (foreign.empty()) return;
-    for (const win_prop_entry &e : foreign) if (win_prop_thread(e.hwnd) != e.thread) gone.push_back(e);
+    for (const win_prop_entry &e : foreign) {
+        if (win_prop_thread(e.hwnd) != e.thread && tt::try_vec_grow(gone, gone.size() + 1))
+            gone.push_back(e);
+    }
     if (gone.empty()) return;
     std::vector<PropStoreBox *> dead;
     {
@@ -2011,6 +2083,7 @@ static void win_prop_drop_gone()
         for (const win_prop_entry &g : gone) {
             auto it = win_prop_stores.find(g.hwnd);
             if (it != win_prop_stores.end() && !it->second.win && it->second.thread == g.thread) {
+                if (!tt::try_vec_grow(dead, dead.size() + 1)) break;
                 dead.push_back(it->second.store);
                 win_prop_stores.erase(it);
             }
@@ -2080,7 +2153,7 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
         return E_OUTOFMEMORY;
     }
 
-    bool alive = false;
+    bool alive = false, oom = false;
     PropStoreBox *stale2 = nullptr;
     {
         tt::ScopedLock l(win_prop_lock);
@@ -2096,6 +2169,8 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
                     it->second = { h, w, thread, new_box };
                     new_box = nullptr;
                 }
+            } else if (!shell_map_ready(win_prop_stores)) {
+                oom = true;
             } else {
                 win_prop_stores.emplace(h, win_prop_entry{ h, w, thread, new_box });
                 new_box = nullptr;   /* ownership transferred to table */
@@ -2104,6 +2179,11 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
         }
     }
     if (stale2) stale2->unpin();
+    if (oom) {
+        ((tt::IUnknown *)iface)->Release();
+        if (new_box) new_box->unpin();
+        return E_OUTOFMEMORY;
+    }
     if (!alive) {
         ((tt::IUnknown *)iface)->Release();
         if (new_box) new_box->unpin();
@@ -3238,11 +3318,21 @@ HANDLE ux_open_theme(HWND h, LPCWSTR classes, DWORD flags, UINT dpi)
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
-    tt::ScopedLock l(ux_theme_lock);
-    ux_live_themes.push_back(t);
-    if (w) {
-        ux_win_themes[h] = { h, w, t };
-        ux_sync_hwnd_count_locked();
+    {
+        tt::ScopedLock l(ux_theme_lock);
+        bool need_win_slot = (w != nullptr && ux_win_themes.find(h) == ux_win_themes.end());
+        if (!tt::try_vec_grow(ux_live_themes, ux_live_themes.size() + 1) ||
+            (need_win_slot && !shell_map_ready(ux_win_themes))) {
+            l.unlock();
+            delete t;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        ux_live_themes.push_back(t);
+        if (w) {
+            ux_win_themes[h] = { h, w, t };
+            ux_sync_hwnd_count_locked();
+        }
     }
     return (HANDLE)t;
 }
@@ -3979,7 +4069,12 @@ static WINAPI HRESULT tt_SetWindowTheme(HWND h, LPCWSTR app, LPCWSTR id)
         bool has_subapp = app && app0 != 0;
         tt::ScopedLock l(ux_theme_lock);
         if (!disable && !has_subapp) ux_subapp_wins.erase(h);
-        else ux_subapp_wins[h] = { h, w, disable, has_subapp };
+        else {
+            auto it = ux_subapp_wins.find(h);
+            if (it != ux_subapp_wins.end()) it->second = { h, w, disable, has_subapp };
+            else if (!shell_map_ready(ux_subapp_wins)) return E_OUTOFMEMORY;
+            else ux_subapp_wins.emplace(h, ux_win_subapp{ h, w, disable, has_subapp });
+        }
         ux_sync_hwnd_count_locked();
     }
     /* Windows sends WM_THEMECHANGED only to the target window, not its children */
@@ -4145,14 +4240,13 @@ static pthread_mutex_t paint_lock = PTHREAD_MUTEX_INITIALIZER;
 static paint_buffer *paint_buf_ref(HANDLE h, bool take = false)
 {
     paint_buffer *b = nullptr;
-    pthread_mutex_lock(&paint_lock);
+    tt::ScopedLock l(paint_lock);
     auto it = std::find(paint_live.begin(), paint_live.end(), (paint_buffer *)h);
     if (h && it != paint_live.end()) {
         b = *it;
         __atomic_add_fetch(&b->refs, 1, __ATOMIC_RELAXED);
         if (take) paint_live.erase(it);
     }
-    pthread_mutex_unlock(&paint_lock);
     return b;
 }
 static void paint_buf_unref(paint_buffer *b)
@@ -4231,7 +4325,19 @@ static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int forma
     pSetWindowOrgEx(b->mem, rcs.left, rcs.top, nullptr);
     pSelectClipRgn(b->mem, nullptr);
     if (pp && (pps.dwFlags & 1 /* BPPF_ERASE */)) memset(b->bits, 0, (size_t)w * h * 4);
-    pthread_mutex_lock(&paint_lock); paint_live.push_back(b); pthread_mutex_unlock(&paint_lock);
+    bool pushed = false;
+    {
+        tt::ScopedLock l(paint_lock);
+        if (tt::try_vec_grow(paint_live, paint_live.size() + 1)) {
+            paint_live.push_back(b);
+            pushed = true;
+        }
+    }
+    if (!pushed) {
+        paint_buf_unref(b);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     *out = b->mem;
     return (HANDLE)b;
 }
@@ -4390,7 +4496,7 @@ static void paint_anim_sweep_dead(void)
             size_t keep = 0;
             for (size_t i = 0; i < v.size(); i++) {
                 paint_anim *a = v[i];
-                if (tt_window_get(a->hwnd) != a->win) {
+                if (tt_window_get(a->hwnd) != a->win && tt::try_vec_grow(dead, dead.size() + 1)) {
                     dead.push_back(a);
                     anim_to_hwnd.erase(a);
                 } else {
@@ -4487,11 +4593,32 @@ static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *r
     a->ended = false;
     if (has_exc) { a->has_exclude = true; a->exclude = exc; }
     if (has_blend) { a->has_blend = true; a->bf = bf; }
-    {
+    std::vector<paint_anim *> fresh;
+    bool oom = !tt::try_vec_grow(fresh, fresh.size() + 1);
+    if (!oom) {
         tt::ScopedLock l(anim_lock);
-        anim_by_hwnd[w].push_back(a);
-        anim_to_hwnd[a] = w;
-        __atomic_store_n(&anim_live_count, (uint32_t)anim_to_hwnd.size(), __ATOMIC_RELEASE);
+        auto hit = anim_by_hwnd.find(w);
+        if (hit == anim_by_hwnd.end()) {
+            if (!shell_maps_ready(anim_by_hwnd, anim_to_hwnd)) {
+                oom = true;
+            } else {
+                fresh.push_back(a);
+                anim_by_hwnd.emplace(w, std::move(fresh));
+                anim_to_hwnd[a] = w;
+                __atomic_store_n(&anim_live_count, (uint32_t)anim_to_hwnd.size(), __ATOMIC_RELEASE);
+            }
+        } else if (!tt::try_vec_grow(hit->second, hit->second.size() + 1) || !shell_map_ready(anim_to_hwnd)) {
+            oom = true;
+        } else {
+            hit->second.push_back(a);
+            anim_to_hwnd[a] = w;
+            __atomic_store_n(&anim_live_count, (uint32_t)anim_to_hwnd.size(), __ATOMIC_RELEASE);
+        }
+    }
+    if (oom) {
+        paint_anim_unref(a);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
     if (from) *from = fdc;
     if (to) *to = tdc;
@@ -4529,7 +4656,7 @@ static WINAPI HRESULT tt_EndBufferedAnimation(HANDLE h, BOOL update)
                 size_t keep = 0;
                 for (size_t i = 0; i < v.size(); i++) {
                     paint_anim *o = v[i];
-                    if (o != a && (tt_window_get(o->hwnd) != o->win || o->ended)) {
+                    if (o != a && (tt_window_get(o->hwnd) != o->win || o->ended) && tt::try_vec_grow(dead, dead.size() + 1)) {
                         dead.push_back(o);
                         anim_to_hwnd.erase(o);
                     } else {
@@ -4628,7 +4755,7 @@ static WINAPI HRESULT tt_BufferedPaintStopAllAnimations(HWND w)
             size_t keep = 0;
             for (size_t i = 0; i < v.size(); i++) {
                 paint_anim *a = v[i];
-                if (a->ended || tt_window_get(a->hwnd) != a->win) {
+                if ((a->ended || tt_window_get(a->hwnd) != a->win) && tt::try_vec_grow(dead, dead.size() + 1)) {
                     dead.push_back(a);
                     anim_to_hwnd.erase(a);
                 } else {
@@ -4882,35 +5009,45 @@ static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f)
         return (f & 1u /* ETDT_DISABLE */) ? 0 : (HRESULT)0x80070578;
     }
     if (!f || (f & ~0xFu /* ~ETDT_VALIDBITS */)) return 0;
-    struct ux_brush_pair { HANDLE br, bmp; };
-    std::vector<ux_brush_pair> stale;
+    HANDLE stale_br = nullptr, stale_bmp = nullptr;
     HANDLE old_br = nullptr, old_bmp = nullptr, new_br = nullptr, new_bmp = nullptr;
     DWORD need_mode = 0;
+    bool oom = false;
     {
         tt::ScopedLock l(ux_theme_lock);
         auto it = ux_dlg_textures.find(w);
         if (it != ux_dlg_textures.end() && it->second.win != win) {
-            if (it->second.brush || it->second.bmp) stale.push_back({ it->second.brush, it->second.bmp });
+            if (it->second.brush || it->second.bmp) {
+                stale_br = it->second.brush;
+                stale_bmp = it->second.bmp;
+            }
             ux_dlg_textures.erase(it);
             it = ux_dlg_textures.end();
         }
         if (it == ux_dlg_textures.end()) {
-            it = ux_dlg_textures.emplace(w, ux_dlg_tex{ w, win, 0, false, 0, nullptr, nullptr }).first;
-            ux_sync_hwnd_count_locked();
+            if (!shell_map_ready(ux_dlg_textures)) {
+                oom = true;
+            } else {
+                it = ux_dlg_textures.emplace(w, ux_dlg_tex{ w, win, 0, false, 0, nullptr, nullptr }).first;
+                ux_sync_hwnd_count_locked();
+            }
         }
-        ux_dlg_tex *e = &it->second;
-        if (f & 1u /* ETDT_DISABLE */) e->flags = 1u;
-        else e->flags = (e->flags & ~1u) | f;
-        if (e->active) {
-            DWORD m = ux_dlg_brush_mode(e->flags);
-            if (m != e->brush_mode) {
-                old_br = e->brush; old_bmp = e->bmp;
-                e->brush = nullptr; e->bmp = nullptr; e->brush_mode = 0;
-                need_mode = m;
+        if (!oom) {
+            ux_dlg_tex *e = &it->second;
+            if (f & 1u /* ETDT_DISABLE */) e->flags = 1u;
+            else e->flags = (e->flags & ~1u) | f;
+            if (e->active) {
+                DWORD m = ux_dlg_brush_mode(e->flags);
+                if (m != e->brush_mode) {
+                    old_br = e->brush; old_bmp = e->bmp;
+                    e->brush = nullptr; e->bmp = nullptr; e->brush_mode = 0;
+                    need_mode = m;
+                }
             }
         }
     }
-    for (const auto &s : stale) ux_free_dlg_brush(s.br, s.bmp);
+    if (stale_br || stale_bmp) ux_free_dlg_brush(stale_br, stale_bmp);
+    if (oom) return E_OUTOFMEMORY;
     if (old_br || old_bmp) ux_free_dlg_brush(old_br, old_bmp);
     if (need_mode) {
         ux_make_dlg_brush(need_mode, &new_br, &new_bmp);
@@ -5041,8 +5178,10 @@ extern "C" void tt_shell_window_destroyed(HWND h)
                     __atomic_store_n(&appbar_count, (uint32_t)appbar_list.size(), __ATOMIC_RELEASE);
                     if (was_pos) {
                         appbar_update_work_locked(0, 0);
-                        for (const auto &e : appbar_list)
-                            if (e.positioned) appbar_notify.push_back({ e.hWnd, e.cb_msg });
+                        if (tt::try_vec_grow(appbar_notify, appbar_list.size())) {
+                            for (const auto &e : appbar_list)
+                                if (e.positioned) appbar_notify.push_back({ e.hWnd, e.cb_msg });
+                        }
                     }
                     break;
                 }
@@ -6544,12 +6683,14 @@ static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::
     }
     if (!tok && dir.empty()) {
         tt::ScopedLock l(acc_lres_lock);
-        for (int tries = 0; tries < 256; tries++) {
-            uint32_t cand = next_cand();
-            if (!acc_lres_table.count((LRESULT)cand)) {
-                acc_lres_table.emplace((LRESULT)cand, std::move(bytes));
-                tok = cand;
-                break;
+        if (shell_map_ready(acc_lres_table)) {
+            for (int tries = 0; tries < 256; tries++) {
+                uint32_t cand = next_cand();
+                if (!acc_lres_table.count((LRESULT)cand)) {
+                    acc_lres_table.emplace((LRESULT)cand, std::move(bytes));
+                    tok = cand;
+                    break;
+                }
             }
         }
     }
@@ -6567,14 +6708,15 @@ static WINAPI HRESULT tt_ObjectFromLresult(LRESULT lResult, const GUID *riid, WP
 
     tt::TryBuf bytes;
     bool found = false;
-    pthread_mutex_lock(&acc_lres_lock);
-    auto it = acc_lres_table.find(lResult);
-    if (it != acc_lres_table.end()) {
-        bytes = std::move(it->second);
-        acc_lres_table.erase(it);
-        found = true;
+    {
+        tt::ScopedLock l(acc_lres_lock);
+        auto it = acc_lres_table.find(lResult);
+        if (it != acc_lres_table.end()) {
+            bytes = std::move(it->second);
+            acc_lres_table.erase(it);
+            found = true;
+        }
     }
-    pthread_mutex_unlock(&acc_lres_lock);
 
     if (!found) {
         tt::KeepErrno ke;
@@ -7083,7 +7225,7 @@ static WINAPI HRESULT tt_AccSetRunningUtilityState(HWND hwndApp, DWORD dwUtility
     tt_window *w = hwndApp ? tt_window_get(hwndApp) : nullptr;
     if (!w) return E_INVALIDARG_;
     if (dwUtilityStateMask & ~0x3u) return E_INVALIDARG_; /* ANRUS_ON_SCREEN_KEYBOARD_ACTIVE | ANRUS_TOUCH_MODIFICATION_ACTIVE */
-    pthread_mutex_lock(&acc_util_lock);
+    tt::ScopedLock l(acc_util_lock);
     bool found = false;
     size_t keep = 0;
     for (size_t i = 0; i < acc_util_state.size(); i++) {
@@ -7096,8 +7238,10 @@ static WINAPI HRESULT tt_AccSetRunningUtilityState(HWND hwndApp, DWORD dwUtility
         keep++;
     }
     acc_util_state.resize(keep);
-    if (!found) acc_util_state.push_back(acc_util_entry{ hwndApp, w, dwUtilityState & dwUtilityStateMask });
-    pthread_mutex_unlock(&acc_util_lock);
+    if (!found) {
+        if (!tt::try_vec_grow(acc_util_state, acc_util_state.size() + 1)) return E_OUTOFMEMORY;
+        acc_util_state.push_back(acc_util_entry{ hwndApp, w, dwUtilityState & dwUtilityStateMask });
+    }
     return S_OK;
 }
 
@@ -7110,17 +7254,18 @@ static WINAPI HRESULT tt_AccGetRunningUtilityState(HWND hwndApp, DWORD dwUtility
         if (hwndApp && tt_xwin_owner(hwndApp, nullptr)) return S_OK;
         return E_INVALIDARG_;
     }
-    pthread_mutex_lock(&acc_util_lock);
     DWORD st = 0;
-    size_t keep = 0;
-    for (size_t i = 0; i < acc_util_state.size(); i++) {
-        if (tt_window_get(acc_util_state[i].hwnd) != acc_util_state[i].win) continue;
-        if (acc_util_state[i].hwnd == hwndApp && acc_util_state[i].win == w) st = acc_util_state[i].state;
-        if (keep != i) acc_util_state[keep] = acc_util_state[i];
-        keep++;
+    {
+        tt::ScopedLock l(acc_util_lock);
+        size_t keep = 0;
+        for (size_t i = 0; i < acc_util_state.size(); i++) {
+            if (tt_window_get(acc_util_state[i].hwnd) != acc_util_state[i].win) continue;
+            if (acc_util_state[i].hwnd == hwndApp && acc_util_state[i].win == w) st = acc_util_state[i].state;
+            if (keep != i) acc_util_state[keep] = acc_util_state[i];
+            keep++;
+        }
+        acc_util_state.resize(keep);
     }
-    acc_util_state.resize(keep);
-    pthread_mutex_unlock(&acc_util_lock);
     *pdwUtilityState = st & dwUtilityStateMask;
     return S_OK;
 }
@@ -7245,6 +7390,7 @@ static WINAPI HRESULT tt_GetCurrentProcessExplicitAppUserModelID(WCHAR **out)
             tt_peek_ptr(&p->WindowTitle.Buffer, &buf) && buf && tt_peek_u16(&p->WindowTitle.Length, &len_bytes)) {
             size_t chars = len_bytes / sizeof(WCHAR);
             if (chars <= 32768) {
+                if (!tt::try_str_reserve(snap, chars)) return (HRESULT)0x8007000E;
                 snap.resize(chars);
                 if (!chars || tt_peek_copy(snap.data(), buf, chars * sizeof(WCHAR))) have = true;
                 else snap.clear();
@@ -8356,7 +8502,7 @@ static WINAPI HANDLE tt_PifMgr_OpenProperties(const WCHAR *pszApp, const WCHAR *
     uintptr_t h = (__atomic_fetch_add(&g_pif_seq, 1, __ATOMIC_RELAXED) << 2) | 1u;
     {
         tt::ScopedLock lk(g_pif_lock);
-        if (g_pif_map.size() < 4096) g_pif_map.emplace(h, PifEntry_{});
+        if (g_pif_map.size() < 4096 && shell_map_ready(g_pif_map)) g_pif_map.emplace(h, PifEntry_{});
         else h = 0;
     }
     return (HANDLE)h;
@@ -8420,8 +8566,14 @@ static WINAPI int tt_PifMgr_SetProperties(HANDLE hProps, const char *pszGroup, c
         tt::ScopedLock lk(g_pif_lock);
         auto it = g_pif_map.find((uintptr_t)hProps);
         if (it != g_pif_map.end()) {
-            it->second.props[key] = std::move(v);
-            ret = cbProps;
+            auto pit = it->second.props.find(key);
+            if (pit != it->second.props.end()) {
+                pit->second = std::move(v);
+                ret = cbProps;
+            } else if (shell_map_ready(it->second.props)) {
+                it->second.props.emplace(std::move(key), std::move(v));
+                ret = cbProps;
+            }
         }
     }
     return ret;

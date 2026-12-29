@@ -204,11 +204,20 @@ struct FontDownloadQueue final : tt::Com<FontDownloadQueue, IDWriteFontDownloadQ
         SelfPin<FontDownloadQueue> self_pin(this);
         if (!tt::com_addref_safe(listener)) return E_INVALIDARG;
         UINT32 t = 0;
+        bool oom = false;
         {
             tt::ScopedLock g(lock);
-            t = next_token++;
-            if (!t) t = next_token++;
-            listeners.push_back({ t, listener });
+            if (!vec_ready(listeners)) {
+                oom = true;
+            } else {
+                t = next_token++;
+                if (!t) t = next_token++;
+                listeners.push_back({ t, listener });
+            }
+        }
+        if (oom) {
+            tt::com_release_safe(listener);
+            return E_OUTOFMEMORY;
         }
         if (!tt_probe_poke_copy(token, &t, sizeof(t))) {
             IDWriteFontDownloadListener *dropped = NULL;

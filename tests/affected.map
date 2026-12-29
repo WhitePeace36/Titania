@@ -22149,3 +22149,9 @@ src/mfsinks.cpp                       ^test_h45_p1_siw07_dmus_vm_1440\b
 src/d3drm.cpp                         ^test_h45_p1_siw07_dmus_vm_1440\b
 src/kernel32_vm.cpp                   ^test_h45_p1_siw07_dmus_vm_1440\b
 tests/test_h45_p1_siw07_dmus_vm_1440.c ^test_h45_p1_siw07_dmus_vm_1440\b
+
+# test_h45_p1_mfsess_dwf_ggu_1440: Bug Hunt 45 P1 (H45-DSE-08 mfsession, H45-GGU-09 dwrite_fontset & shell_ext)
+src/mfsession.cpp                     ^test_h45_p1_mfsess_dwf_ggu_1440\b
+src/dwrite_fontset.cpp                ^test_h45_p1_mfsess_dwf_ggu_1440\b
+src/shell_ext.cpp                     ^test_h45_p1_mfsess_dwf_ggu_1440\b
+tests/test_h45_p1_mfsess_dwf_ggu_1440.c ^test_h45_p1_mfsess_dwf_ggu_1440\b
