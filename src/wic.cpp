@@ -51,44 +51,6 @@ inline bool wic_poke_pair(A *a, const A &va, B *b, const B &vb)
            tt_probe_poke_copy(a, &va, sizeof(A)) && tt_probe_poke_copy(b, &vb, sizeof(B));
 }
 
-template <class Derived, class I> class PinCom : public I {
-    LONG refs_ = 1;
-public:
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
-    {
-        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete static_cast<Derived *>(this);
-        return (ULONG)r;
-    }
-    bool try_addref()
-    {
-        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
-        while (r > 0) {
-            if (__atomic_compare_exchange_n(&refs_, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                return true;
-        }
-        return false;
-    }
-protected:
-    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
-    {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        GUID g{};
-        if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
-        bool match = g == IID_IUnknown;
-        for (const GUID *x : iids) match = match || g == *x;
-        if (!match) return E_NOINTERFACE;
-        AddRef();
-        void *iface = static_cast<I *>(this);
-        if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) {
-            Release();
-            return E_POINTER;
-        }
-        return S_OK;
-    }
-};
 }
 
 HRESULT wic_copy_string(const WCHAR *s, UINT cch, WCHAR *out, UINT *actual)
@@ -171,7 +133,7 @@ struct SelfPin {
     SelfPin &operator=(const SelfPin &) = delete;
 };
 
-class WicStream final : public PinCom<WicStream, IWICStream_> {
+class WicStream final : public tt::Com<WicStream, IWICStream_> {
 public:
     enum Kind { NONE, MEM, FILEFD, INNER, REGION } kind = NONE;
     BYTE *mem = nullptr; size_t size = 0, pos = 0;
@@ -735,7 +697,7 @@ std::vector<WICColor> wic_predefined_palette(DWORD type, bool transparent, bool 
 }
 
 namespace {
-class Palette final : public PinCom<Palette, IWICPalette_> {
+class Palette final : public tt::Com<Palette, IWICPalette_> {
 public:
     WICColor *colors = nullptr;
     size_t ncolors = 0;
@@ -1017,7 +979,7 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, wic_buf &out
 
 namespace {
 class Bitmap;
-class BitmapLock final : public PinCom<BitmapLock, IWICBitmapLock_> {
+class BitmapLock final : public tt::Com<BitmapLock, IWICBitmapLock_> {
 public:
     struct MilSub final : IMILBitmapLock_ {
         BitmapLock *outer;
@@ -1061,7 +1023,7 @@ static int wic_guid_to_mil_format(const GUID &g)
     return 0;
 }
 
-class Bitmap final : public PinCom<Bitmap, IWICBitmap_> {
+class Bitmap final : public tt::Com<Bitmap, IWICBitmap_> {
 public:
     struct MilSub final : IMILBitmap_ {
         Bitmap *outer;
@@ -1258,7 +1220,7 @@ HRESULT wic_create_bitmap_mem(UINT w, UINT h, const GUID &fmt, UINT stride, cons
 
 /* ===================================================================== converter */
 namespace {
-class Converter final : public PinCom<Converter, IWICFormatConverter_> {
+class Converter final : public tt::Com<Converter, IWICFormatConverter_> {
 public:
     bool default_only = false;
     bool init_attempted = false;
@@ -1546,7 +1508,7 @@ static bool make_taps(UINT sn, UINT dn, DWORD mode, Taps &t)
     return true;
 }
 
-class Scaler final : public PinCom<Scaler, IWICBitmapScaler_> {
+class Scaler final : public tt::Com<Scaler, IWICBitmapScaler_> {
 public:
     struct MilSub final : IMILBitmapScaler_ {
         Scaler *outer;
@@ -1774,7 +1736,7 @@ public:
 };
 
 /* ===================================================================== clipper */
-class Clipper final : public PinCom<Clipper, IWICBitmapClipper_> {
+class Clipper final : public tt::Com<Clipper, IWICBitmapClipper_> {
 public:
     IWICBitmapSource_ *src = nullptr; WICRect clip = {};
     bool initializing = false;
@@ -1837,7 +1799,7 @@ public:
 /* ===================================================================== flip/rotator */
 enum { WICBitmapTransformRotate90 = 1, WICBitmapTransformRotate180 = 2, WICBitmapTransformRotate270 = 3,
        WICBitmapTransformFlipHorizontal = 8, WICBitmapTransformFlipVertical = 0x10 };
-class FlipRotator final : public PinCom<FlipRotator, IWICBitmapFlipRotator_> {
+class FlipRotator final : public tt::Com<FlipRotator, IWICBitmapFlipRotator_> {
 public:
     IWICBitmapSource_ *src = nullptr; DWORD opt = 0;
     const wic_pf *pf = nullptr; SourceCache cache;
@@ -1955,7 +1917,7 @@ public:
 };
 
 /* ===================================================================== colour context / transform */
-class ColorContext final : public PinCom<ColorContext, IWICColorContext_> {
+class ColorContext final : public tt::Com<ColorContext, IWICColorContext_> {
 public:
     DWORD type = 0; wic_buf profile; UINT exif = 0;
     HRESULT set_profile_fallible(const BYTE *src, size_t n)
@@ -2018,7 +1980,7 @@ public:
     HRESULT WINAPI GetExifColorSpace(UINT *v) override { UINT val = type == 2 ? exif : 0xffffffffu; return wic_poke_val(v, val) ? S_OK : E_INVALIDARG; }
 };
 
-class ColorTransform final : public PinCom<ColorTransform, IWICColorTransform_> {
+class ColorTransform final : public tt::Com<ColorTransform, IWICColorTransform_> {
 public:
     IWICFormatConverter_ *conv = nullptr;
     bool initializing = false;
@@ -2066,7 +2028,7 @@ public:
     }
 };
 
-class EnumUnknown final : public PinCom<EnumUnknown, IEnumUnknown_> {
+class EnumUnknown final : public tt::Com<EnumUnknown, IEnumUnknown_> {
 public:
     std::vector<tt::IUnknown *> items; size_t pos = 0;
     ~EnumUnknown() { for (auto *u : items) u->Release(); }
@@ -2316,7 +2278,7 @@ static void release_com_safe(void *p)
 } /* namespace tt_wic_imgenc */
 
 namespace {
-class WicImageEncoder final : public PinCom<WicImageEncoder, tt_wic_imgenc::IWICImageEncoder_> {
+class WicImageEncoder final : public tt::Com<WicImageEncoder, tt_wic_imgenc::IWICImageEncoder_> {
     IWICImagingFactory_ *fac_;
     tt::IUnknown        *d2d_dev_;
 
@@ -2644,7 +2606,7 @@ HRESULT wic_create_image_encoder_impl(IWICImagingFactory_ *fac, tt::IUnknown *de
     return S_OK;
 }
 
-class WicFastMetadataEncoder final : public PinCom<WicFastMetadataEncoder, IWICFastMetadataEncoder_> {
+class WicFastMetadataEncoder final : public tt::Com<WicFastMetadataEncoder, IWICFastMetadataEncoder_> {
     IWICMetadataQueryWriter_ *qw_ = nullptr;
     IStream_ *stream_ = nullptr;
     std::vector<std::pair<std::u16string, uint64_t>> init_sig_;
@@ -2771,7 +2733,7 @@ static HRESULT wic_create_fast_meta_encoder_from_qr(IWICMetadataQueryReader_ *qr
 
 namespace { /* reopen anonymous namespace for Factory */
 static std::atomic<bool> g_wic_cache_warm{false};
-class Factory final : public PinCom<Factory, IWICComponentFactory_> {
+class Factory final : public tt::Com<Factory, IWICComponentFactory_> {
 public:
     Factory() { wic_mark_cache_warm(); }
     struct Factory2Sub final : IWICImagingFactory2_ {

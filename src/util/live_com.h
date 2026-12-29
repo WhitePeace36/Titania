@@ -77,16 +77,13 @@ public:
 protected:
     HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        bool match = *piid == IID_IUnknown;
-        for (const GUID *g : iids) match = match || *piid == *g;
-        if (!match) return E_NOINTERFACE;
+        HRESULT hr = iids.size() <= 1
+            ? tt_com_qi_check1(piid, out, iids.size() ? *iids.begin() : nullptr, true)
+            : tt_com_qi_check(piid, out, iids.begin(), iids.size(), true);
+        if (hr != S_OK) return hr;
         AddRef();
-        *out = static_cast<I *>(this);
-        return S_OK;
+        return tt_com_qi_publish_ref(out, static_cast<I *>(this), static_cast<I *>(this));
     }
 };
 

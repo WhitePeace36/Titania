@@ -21155,3 +21155,10 @@ src/rtl.cpp                           ^test_h33_p1_perf_tp_rtl_1440\b
 src/rtl_sync.cpp                      ^test_h33_p1_perf_tp_rtl_1440\b
 src/crt_locale.cpp                    ^test_h33_p1_perf_tp_rtl_1440\b
 tests/test_h33_p1_perf_tp_rtl_1440.c  ^test_h33_p1_perf_tp_rtl_1440\b
+
+# test_h33_p1_com_unify_1440: Bug Hunt 33 P1 H33-UNIFY-01 (Com/AggCom/LiveCom QI probing + WIC PinCom dedup)
+include/com.h                         ^test_h33_p1_com_unify_1440\b
+src/com_runtime.cpp                   ^test_h33_p1_com_unify_1440\b
+src/util/live_com.h                   ^test_h33_p1_com_unify_1440\b
+src/wic.cpp                           ^test_h33_p1_com_unify_1440\b
+tests/test_h33_p1_com_unify_1440.c    ^test_h33_p1_com_unify_1440\b

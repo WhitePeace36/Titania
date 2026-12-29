@@ -179,6 +179,70 @@ extern "C" void tt_com_safe_disconnect_object(void *unk)
     DWORD code = 0;
     tt_seh_guard(com_disconnect_obj_thunk, unk, tt::memory_fault, nullptr, &code);
 }
+extern "C" WINAPI __attribute__((noinline, no_stack_protector)) bool tt_com_qi_begin(const GUID *piid, void **out, GUID *out_iid)
+{
+    uintptr_t oa = (uintptr_t)out;
+    if (!oa || oa + sizeof(void *) - 1 < oa) return false;
+    if (!tt_poke(out, (void *)nullptr)) return false;
+    uintptr_t ia = (uintptr_t)piid;
+    if (!ia || ia + sizeof(GUID) - 1 < ia) return false;
+    int64_t lo = 0, hi = 0;
+    if (!tt_peek_i64(piid, &lo) || !tt_peek_i64((const char *)piid + 8, &hi)) return false;
+    memcpy(out_iid, &lo, 8);
+    memcpy((char *)out_iid + 8, &hi, 8);
+    return true;
+}
+extern "C" WINAPI __attribute__((noinline, no_stack_protector)) bool tt_com_qi_publish(void **out, void *iface)
+{
+    uintptr_t oa = (uintptr_t)out;
+    if (!oa || oa + sizeof(void *) - 1 < oa) return false;
+    return tt_poke(out, iface);
+}
+extern "C" WINAPI __attribute__((noinline, no_stack_protector)) HRESULT tt_com_qi_publish_ref(void **out, void *iface, void *rollback)
+{
+    if (tt_com_qi_publish(out, iface)) return S_OK;
+    if (rollback) static_cast<tt::IUnknown *>(rollback)->Release();
+    return E_POINTER;
+}
+extern "C" WINAPI __attribute__((noinline, no_stack_protector)) HRESULT tt_com_qi_check(const GUID *piid, void **out,
+                                                                                        const GUID *const *iids, size_t count,
+                                                                                        bool allow_iunknown)
+{
+    GUID g{};
+    if (!tt_com_qi_begin(piid, out, &g)) return E_POINTER;
+    if (allow_iunknown && g == IID_IUnknown) return S_OK;
+    for (size_t i = 0; i < count; i++) {
+        if (g == *iids[i]) return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+extern "C" WINAPI __attribute__((noinline, no_stack_protector)) HRESULT tt_com_qi_check1(const GUID *piid, void **out,
+                                                                                         const GUID *iid0, bool allow_iunknown)
+{
+    GUID g{};
+    if (!tt_com_qi_begin(piid, out, &g)) return E_POINTER;
+    if ((allow_iunknown && g == IID_IUnknown) || (iid0 && g == *iid0)) return S_OK;
+    return E_NOINTERFACE;
+}
+extern "C" WINAPI __attribute__((noinline, no_stack_protector)) bool tt_com_outer_slot_ok(const tt::IUnknown *u, size_t slot)
+{
+    if (!u || !tt_mem_readable(u, sizeof(void *))) return false;
+    void *vtbl = nullptr;
+    if (!tt_peek_ptr(u, &vtbl) || !vtbl) return false;
+    if (!tt_mem_readable(vtbl, (slot + 1) * sizeof(void *))) return false;
+    void *fn = nullptr;
+    if (!tt_peek_ptr(static_cast<const uint8_t *>(vtbl) + slot * sizeof(void *), &fn)) return false;
+    return ::tt_code_callable(fn);
+}
+extern "C" WINAPI __attribute__((noinline, no_stack_protector)) HRESULT tt_com_outer_qi(tt::IUnknown *o, const GUID *piid, void **out)
+{
+    if (!tt_com_outer_slot_ok(o, 0)) {
+        if (out) tt_com_qi_publish(out, nullptr);
+        return E_FAIL;
+    }
+    tt::AppCall app;
+    return o->QueryInterface(*piid, out);
+}
 namespace {
 void disconnect_and_release(tt::IUnknown *o)
 {
