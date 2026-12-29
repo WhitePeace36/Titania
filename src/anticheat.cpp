@@ -615,7 +615,9 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             extern std::string tt_runtime_dir();
             /* these must never exist in the runtime: they would load with constructors running on the borrowed TEB */
             std::string rtd = tt_runtime_dir();
-            udir = is_dir(rtd + "/wine/x86_64-unix") ? (rtd + "/wine/x86_64-unix") : (rtd + "/x86_64-unix");
+            udir = is_dir(rtd + "/lib/wine/x86_64-unix") ? (rtd + "/lib/wine/x86_64-unix")
+                 : is_dir(rtd + "/wine/x86_64-unix")     ? (rtd + "/wine/x86_64-unix")
+                                                         : (rtd + "/x86_64-unix");
             /* Titania's handlers take gs != 0 for a PE thread: no async signal may run here as the main thread */
             sigset_t async;
             sigfillset(&async);

@@ -260,6 +260,7 @@ void *dlopen(const char *path, int flags)
 static void *(*v_real_dlopen)(const char *, int);
 static int (*v_real_prctl)(int, unsigned long, unsigned long, unsigned long, unsigned long);
 static int v19_armed, v19_pre_pe, v19_prctl3, v19_ntdll_hdr, v19_k32_hdr;
+static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi;
 static __thread int v19_in_hook;
 
 __attribute__((constructor)) static void v19_init(void)
@@ -330,7 +331,10 @@ static int v19_patch_nt_stub(uint8_t *fn, void *dst_fn)
     mprotect((void *)ps, pe - ps, PROT_READ | PROT_EXEC);
     return 1;
 }
-struct v19_phdr_res { int found, has_pfx, dt_needed, has_textrel; };
+struct v19_phdr_res {
+    int found, has_pfx, has_libc, has_stdcxx, has_textrel, is_libwine;
+    uintptr_t rx_lo, rx_hi;
+};
 static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *data)
 {
     (void)size;
@@ -339,15 +343,34 @@ static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *da
     if (nl < 21 || strcmp(info->dlpi_name + nl - 21, "/x86_64-unix/ntdll.so") != 0) return 0;
     struct v19_phdr_res *r = (struct v19_phdr_res *)data;
     r->found = 1;
+    if (nl >= 30 && strcmp(info->dlpi_name + nl - 30, "/lib/wine/x86_64-unix/ntdll.so") == 0)
+        r->is_libwine = 1;
     for (Elf64_Half i = 0; i < info->dlpi_phnum; i++) {
         const Elf64_Phdr *ph = &info->dlpi_phdr[i];
-        if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X)) r->has_pfx = 1;
+        if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X)) {
+            r->has_pfx = 1;
+            uintptr_t lo = (uintptr_t)(info->dlpi_addr + ph->p_vaddr);
+            uintptr_t hi = lo + (uintptr_t)ph->p_memsz;
+            if (!r->rx_lo || lo < r->rx_lo) r->rx_lo = lo;
+            if (hi > r->rx_hi) r->rx_hi = hi;
+        }
         if (ph->p_type == PT_DYNAMIC) {
             const Elf64_Dyn *dyn = (const Elf64_Dyn *)(info->dlpi_addr + ph->p_vaddr);
-            for (; dyn->d_tag != DT_NULL; dyn++) {
-                if (dyn->d_tag == DT_NEEDED) r->dt_needed++;
-                if (dyn->d_tag == DT_TEXTREL || (dyn->d_tag == DT_FLAGS && (dyn->d_un.d_val & DF_TEXTREL)))
+            const char *strtab = NULL;
+            for (const Elf64_Dyn *d = dyn; d->d_tag != DT_NULL; d++) {
+                if (d->d_tag == DT_STRTAB) {
+                    uintptr_t p = (uintptr_t)d->d_un.d_ptr;
+                    strtab = (const char *)(p < (uintptr_t)info->dlpi_addr ? (uintptr_t)info->dlpi_addr + p : p);
+                }
+                if (d->d_tag == DT_TEXTREL || (d->d_tag == DT_FLAGS && (d->d_un.d_val & DF_TEXTREL)))
                     r->has_textrel = 1;
+            }
+            for (const Elf64_Dyn *d = dyn; d->d_tag != DT_NULL; d++) {
+                if (d->d_tag == DT_NEEDED && strtab) {
+                    const char *nm = strtab + d->d_un.d_val;
+                    if (!strcmp(nm, "libc.so.6")) r->has_libc = 1;
+                    if (strstr(nm, "libstdc++")) r->has_stdcxx = 1;
+                }
             }
         }
     }
@@ -362,16 +385,22 @@ void *dlopen(const char *path, int flags)
         size_t pl = strlen(path);
         if (pl >= 21 && !strcmp(path + pl - 21, "/x86_64-unix/ntdll.so")) {
             int wine_main = dlsym(h, "__wine_main") != NULL;
-            struct v19_phdr_res pr = { 0, 0, 0, 0 };
+            int has_ntmmap = dlsym(h, "__tt_ntdll_mmap") != NULL;
+            struct v19_phdr_res pr = { 0, 0, 0, 0, 0, 0, 0, 0 };
             dl_iterate_phdr(v19_check_ntdll_phdr, &pr);
             int pre_pe = __atomic_load_n(&v19_pre_pe, __ATOMIC_ACQUIRE);
+            int strict_p5 = getenv("TT_V19_STRICT_P5") != NULL;
+            int ok_p5 = !strict_p5 || (pr.is_libwine && pr.rx_lo >= 0x80000000000ULL && has_ntmmap);
             char line[256];
-            if (pr.found && pr.has_pfx && wine_main && pr.dt_needed == 0 && pr.has_textrel == 0 && pre_pe == 0) {
+            if (pr.found && pr.has_pfx && wine_main && pr.has_libc && !pr.has_stdcxx && pr.has_textrel == 0 && pre_pe == 0 && ok_p5) {
+                __atomic_store_n(&v19_ntso_rx_lo, pr.rx_lo, __ATOMIC_RELEASE);
+                __atomic_store_n(&v19_ntso_rx_hi, pr.rx_hi, __ATOMIC_RELEASE);
                 __atomic_store_n(&v19_armed, 1, __ATOMIC_RELEASE);
-                snprintf(line, sizeof line, "V19_ARMED ntdll.so pfx=1 wine_main=1 needed=0 pre_pe=0\n");
+                snprintf(line, sizeof line, "V19_ARMED ntdll.so pfx=1 wine_main=1 libc=1 stdcxx=0 pre_pe=0 libwine=%d ntmmap=%d rx_lo=0x%lx\n",
+                         pr.is_libwine, has_ntmmap, (unsigned long)pr.rx_lo);
             } else {
-                snprintf(line, sizeof line, "V19_REJECT ntdll.so found=%d pfx=%d wine_main=%d needed=%d textrel=%d pre_pe=%d\n",
-                         pr.found, pr.has_pfx, wine_main, pr.dt_needed, pr.has_textrel, pre_pe);
+                snprintf(line, sizeof line, "V19_REJECT ntdll.so found=%d pfx=%d wine_main=%d libc=%d stdcxx=%d textrel=%d pre_pe=%d libwine=%d ntmmap=%d\n",
+                         pr.found, pr.has_pfx, wine_main, pr.has_libc, pr.has_stdcxx, pr.has_textrel, pre_pe, pr.is_libwine, has_ntmmap);
             }
             v19_log_line(logp, line);
         }
@@ -418,6 +447,7 @@ static const char *v19_match_pe_dll(const char *path, size_t len)
 }
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 {
+    uintptr_t retaddr = (uintptr_t)__builtin_return_address(0);
     void *ret = v_real_mmap
         ? v_real_mmap(addr, len, prot, flags, fd, off)
         : (void *)syscall(SYS_mmap, addr, len, prot, flags, fd, off);
@@ -455,17 +485,26 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                         *(const uint32_t *)(gs + 0x7F4) == (uint32_t)want_wid)
                         gs_ok = 1;
                 }
-                snprintf(line, sizeof line, "V19_MMAP %s off=0x%lx len=0x%lx prot=%d fixed=%d orig=%d p3=%d pidfile=%d gs=%d\n",
-                         dll, (unsigned long)off, (unsigned long)len, prot, fixed, orig, p3, pidfile, gs_ok);
+                uintptr_t rx_lo = __atomic_load_n(&v19_ntso_rx_lo, __ATOMIC_ACQUIRE);
+                uintptr_t rx_hi = __atomic_load_n(&v19_ntso_rx_hi, __ATOMIC_ACQUIRE);
+                int caller_ntso = (rx_lo && retaddr >= rx_lo && retaddr < rx_hi) ? 1 : 0;
+                char want_lw[64];
+                snprintf(want_lw, sizeof want_lw, "/lib/wine/x86_64-windows/%s", dll);
+                size_t wlen = strlen(want_lw);
+                int libwine = ((size_t)rl >= wlen && strncasecmp(linkbuf + (size_t)rl - wlen, want_lw, wlen) == 0) ? 1 : 0;
+                snprintf(line, sizeof line, "V19_MMAP %s off=0x%lx len=0x%lx caller_ntso=%d libwine=%d prot=%d fixed=%d orig=%d p3=%d pidfile=%d gs=%d\n",
+                         dll, (unsigned long)off, (unsigned long)len, caller_ntso, libwine, prot, fixed, orig, p3, pidfile, gs_ok);
                 v19_log_line(logp, line);
+                int strict_p5 = getenv("TT_V19_STRICT_P5") != NULL;
+                int p5_gate = !strict_p5 || (caller_ntso && libwine);
                 int hdr_rw = (off == 0 && fixed &&
                               (prot & (PROT_READ | PROT_WRITE)) == (PROT_READ | PROT_WRITE) && (prot & PROT_EXEC) == 0);
-                if (hdr_rw && orig && p3 && pidfile && gs_ok) {
+                if (hdr_rw && orig && p3 && pidfile && gs_ok && p5_gate) {
                     if (!strcmp(dll, "ntdll.dll")) __atomic_store_n(&v19_ntdll_hdr, 1, __ATOMIC_RELEASE);
                     else if (!strcmp(dll, "kernel32.dll")) __atomic_store_n(&v19_k32_hdr, 1, __ATOMIC_RELEASE);
                 }
                 const char *target = getenv("TT_V19_TARGET");
-                if (target && orig && p3 && pidfile && gs_ok) {
+                if (target && orig && p3 && pidfile && gs_ok && p5_gate) {
                     if (!strcmp(target, "proton") && hdr_rw) {
                         /* Real GE-Proton EAC v1.9.0 trigger order: patch ntdll inside kernel32.dll header mmap,
                          * then patch kernel32!GetProcAddress inside kernelbase.dll header mmap. */

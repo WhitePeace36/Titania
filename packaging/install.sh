@@ -125,22 +125,29 @@ do_install() {
     trap 'rm -f "$tmpman"' EXIT
     own_dir "$TTLIB"
     own_dir "$TTLIB/x86_64"
+    own_dir "$TTLIB/x86_64/lib"
+    own_dir "$TTLIB/x86_64/lib/wine"
+    own_dir "$TTLIB/x86_64/lib/wine/x86_64-unix"
     own_dir "$TTLIB/x86_64/wine"
     own_dir "$TTLIB/x86_64/wine/x86_64-unix"
     own_dir "$TTLIB/x86_64/x86_64-unix"
     file 755 "$BUILD/titania" "$TTLIB/x86_64/titania"
     file 755 "$BUILD/ntdll.so" "$TTLIB/x86_64/ntdll.so"
+    hardlink "$TTLIB/x86_64/ntdll.so" "$TTLIB/x86_64/lib/wine/x86_64-unix/ntdll.so"
     hardlink "$TTLIB/x86_64/ntdll.so" "$TTLIB/x86_64/wine/x86_64-unix/ntdll.so"
     hardlink "$TTLIB/x86_64/ntdll.so" "$TTLIB/x86_64/x86_64-unix/ntdll.so"
     core_win=
-    if [ -d "$BUILD/wine/x86_64-windows" ]; then core_win="$BUILD/wine/x86_64-windows"
+    if [ -d "$BUILD/lib/wine/x86_64-windows" ]; then core_win="$BUILD/lib/wine/x86_64-windows"
+    elif [ -d "$BUILD/wine/x86_64-windows" ]; then core_win="$BUILD/wine/x86_64-windows"
     elif [ -d "$BUILD/x86_64-windows" ]; then core_win="$BUILD/x86_64-windows"; fi
     if [ -n "$core_win" ]; then
+        own_dir "$TTLIB/x86_64/lib/wine/x86_64-windows"
         own_dir "$TTLIB/x86_64/wine/x86_64-windows"
         own_dir "$TTLIB/x86_64/x86_64-windows"
         for d in ntdll.dll kernel32.dll kernelbase.dll; do
-            file 644 "$core_win/$d" "$TTLIB/x86_64/wine/x86_64-windows/$d"
-            hardlink "$TTLIB/x86_64/wine/x86_64-windows/$d" "$TTLIB/x86_64/x86_64-windows/$d"
+            file 644 "$core_win/$d" "$TTLIB/x86_64/lib/wine/x86_64-windows/$d"
+            hardlink "$TTLIB/x86_64/lib/wine/x86_64-windows/$d" "$TTLIB/x86_64/wine/x86_64-windows/$d"
+            hardlink "$TTLIB/x86_64/lib/wine/x86_64-windows/$d" "$TTLIB/x86_64/x86_64-windows/$d"
         done
     fi
     file 755 "$BUILD/wine64-preloader" "$TTLIB/x86_64/wine64-preloader"

@@ -143,7 +143,7 @@ copy_build_artifacts() {
         -type f \( -name '*.o' -o -name '*.d' -o -name '*.inc' -o -name '*.S' -o -name '*.hint' \
                    -o -name '.deps-mode' -o -name 'titania' -o -name 'ntdll.so' \
                    -o -name 'wine64-preloader' -o -name 'wine-preloader' -o -name 'wine64' -o -name 'wine' \) \
-        -o -type d \( -name 'proto' -o -name 'glu' -o -name 'x86_64-unix' -o -name 'x86_64-windows' -o -name 'i386-unix' \) \
+        -o -type d \( -name 'proto' -o -name 'glu' -o -name 'lib' -o -name 'wine' -o -name 'x86_64-unix' -o -name 'x86_64-windows' -o -name 'i386-unix' \) \
     \) -exec cp -a --reflink=auto -t "$_dst" -- {} +
 }
 

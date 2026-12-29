@@ -112,8 +112,10 @@ static bool elf_class_ok(const std::string &p)
 static std::string ntdll_shim_path(const std::string &dir)
 {
     if (TT_64) {
-        std::string w = dir + "/wine/x86_64-unix/ntdll.so";
-        if (elf_class_ok(w)) return w;
+        for (const char *sub : { "/lib/wine/x86_64-unix/ntdll.so", "/wine/x86_64-unix/ntdll.so" }) {
+            std::string w = dir + sub;
+            if (elf_class_ok(w)) return w;
+        }
     }
     std::string u = dir + (TT_64 ? "/x86_64-unix/ntdll.so" : "/i386-unix/ntdll.so");
     if (elf_class_ok(u)) return u;
@@ -176,7 +178,17 @@ const char *tt_runtime_binary_path(void)
     return path.c_str();
 }
 namespace {
+using ntdll_mmap_fn = void *(*)(void *, size_t, int, int, int, off_t);
 int shim_state;                      /* 0 untried, 1 ok, -1 failed (under libs_lock) */
+void *shim_handle;                   /* dlopen handle for ntdll.so (under libs_lock) */
+ntdll_mmap_fn shim_mmap_fn;          /* __tt_ntdll_mmap resolved from shim_handle */
+void record_shim(void *h)
+{
+    shim_handle = h;
+    auto fn = (ntdll_mmap_fn)dlsym(h, "__tt_ntdll_mmap");
+    __atomic_store_n(&shim_mmap_fn, fn, __ATOMIC_RELEASE);
+    shim_state = 1;
+}
 bool load_shim()
 {
     if (shim_state) return shim_state > 0;
@@ -184,7 +196,7 @@ bool load_shim()
     std::string dir = tt_runtime_dir();
     if (dir.empty()) return false;
     std::string shim = ntdll_shim_path(dir);
-    if (dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) shim_state = 1;
+    if (void *h = dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) record_shim(h);
     else tt_log("unixlib: %s: %s\n", shim.c_str(), dlerror());
     return shim_state > 0;
 }
@@ -198,7 +210,11 @@ void tt_unixlib_preload_shim()
     std::string dir = tt_runtime_dir();
     if (dir.empty()) return;
     std::string shim = ntdll_shim_path(dir);
-    if (dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) shim_state = 1;
+    if (void *h = dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) record_shim(h);
+}
+extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t)
+{
+    return __atomic_load_n(&shim_mmap_fn, __ATOMIC_ACQUIRE);
 }
 namespace {
 

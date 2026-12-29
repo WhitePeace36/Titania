@@ -21985,3 +21985,10 @@ tests/test_h34_p1_pipe_cont_cio_1440.c ^test_h34_p1_pipe_cont_cio_1440\b
 # test_h34_p1_reg_perf_cio_1440: Bug Hunt 34 P1/P2 registry (H34-PERF-06, H34-CIO-03, H34-SC-06, H34-ABI-06)
 src/registry.cpp                      ^test_h34_p1_reg_perf_cio_1440\b
 tests/test_h34_p1_reg_perf_cio_1440.c ^test_h34_p1_reg_perf_cio_1440\b
+# test_p0_bodycam_eac_p5_1440: BODYCAM-EAC-P5 (__tt_ntdll_mmap non-tail call in ntdll.so r-x VMA, DT_NEEDED libc.so.6, lib/wine/x86_64-{unix,windows} layout)
+src/unixlib.cpp                       ^test_p0_bodycam_eac_p5_1440\b
+src/loader.cpp                        ^test_p0_bodycam_eac_p5_1440\b
+src/anticheat.cpp                     ^test_p0_bodycam_eac_p5_1440\b
+Makefile                              ^test_p0_bodycam_eac_p5_1440\b
+tests/anticheat_unix.c                ^test_p0_bodycam_eac_p5_1440\b
+tests/test_p0_bodycam_eac_p5_1440.c   ^test_p0_bodycam_eac_p5_1440\b

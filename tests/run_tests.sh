@@ -7868,6 +7868,7 @@ def check_ntdll_elf(path, expect_class, check_dlsym=False):
     str_off, str_sz = shs[dynsym_sh[2]][1], shs[dynsym_sh[2]][2]
     strtab = b[str_off:str_off + str_sz]
     found_wm = False
+    found_nm = False
     for o in range(dynsym_sh[0], dynsym_sh[0] + dynsym_sh[1], dynsym_sh[3]):
         if is64:
             st_name, st_info, _, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", b, o)
@@ -7876,12 +7877,17 @@ def check_ntdll_elf(path, expect_class, check_dlsym=False):
         nm = strtab[st_name:strtab.find(b"\0", st_name)]
         if nm == b"__wine_main" and st_shndx != 0 and (st_info >> 4) in (1, 2):
             found_wm = True
-    if not found_wm: fail("%s missing exported __wine_main" % path)
+        if nm == b"__tt_ntdll_mmap" and st_shndx != 0 and (st_info >> 4) in (1, 2):
+            found_nm = True
+    if not found_wm or not found_nm: fail("%s missing exported __wine_main/__tt_ntdll_mmap" % path)
+    needed = []
     for o in range(dyn_sh[0], dyn_sh[0] + dyn_sh[1], dyn_sh[2]):
         tag, val = struct.unpack_from("<qQ" if is64 else "<iI", b, o)
         if tag == 0: break
-        if tag == 1: fail("%s has unexpected DT_NEEDED" % path)
+        if tag == 1: needed.append(strtab[val:strtab.find(b"\0", val)])
         if tag == 22 or (tag == 30 and (val & 4)): fail("%s has TEXTREL" % path)
+    if b"libc.so.6" not in needed or any(b"libstdc++" in n for n in needed):
+        fail("%s bad DT_NEEDED=%r" % (path, needed))
     if check_dlsym:
         lib = ctypes.CDLL(path)
         if not getattr(lib, "__wine_main", None): fail("%s dlsym(__wine_main) NULL" % path)
@@ -8111,7 +8117,7 @@ for r_pre, r_ldr, mode, xargs in v19_runs:
         lines8 = ltxt.splitlines()
         if r8.returncode != 0 or "EOS_GPA OK" not in r8.stdout:
             fail("EAC v1.9.0 hook (%s, %s) failed rc=%d out=%r err=%r log=%r" % (mode, r_pre, r8.returncode, r8.stdout, r8.stderr, ltxt))
-        if "V19_ARMED ntdll.so pfx=1 wine_main=1 needed=0 pre_pe=0" not in ltxt or "V19_PE_BEFORE_NTSO" in ltxt:
+        if "V19_ARMED ntdll.so pfx=1 wine_main=1 libc=1 stdcxx=0 pre_pe=0 " not in ltxt or "V19_PE_BEFORE_NTSO" in ltxt:
             fail("EAC v1.9.0 hook (%s, %s) bad arm log: %r" % (mode, r_pre, ltxt))
         p3_idx = [i for i, l in enumerate(lines8) if l.startswith("V19_PRCTL3 orig=1 ")]
         mm_idx = [i for i, l in enumerate(lines8) if l.startswith("V19_MMAP ")]
@@ -8419,17 +8425,24 @@ for i in range(shnum):
 if not dynsym_sh or not dyn_sh: fail("%s missing DYNSYM/DYNAMIC" % ntso_u)
 strtab = b[shs[dynsym_sh[2]][1]:shs[dynsym_sh[2]][1] + shs[dynsym_sh[2]][2]]
 found_wm = False
+found_nm = False
 for o in range(dynsym_sh[0], dynsym_sh[0] + dynsym_sh[1], dynsym_sh[3]):
     if x64: st_name, st_info, _, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", b, o)
     else:   st_name, _, _, st_info, _, st_shndx = struct.unpack_from("<IIIBBH", b, o)
-    if strtab[st_name:strtab.find(b"\0", st_name)] == b"__wine_main" and st_shndx != 0 and (st_info >> 4) in (1, 2):
+    nm = strtab[st_name:strtab.find(b"\0", st_name)]
+    if nm == b"__wine_main" and st_shndx != 0 and (st_info >> 4) in (1, 2):
         found_wm = True
-if not found_wm: fail("%s missing exported __wine_main" % ntso_u)
+    if nm == b"__tt_ntdll_mmap" and st_shndx != 0 and (st_info >> 4) in (1, 2):
+        found_nm = True
+if not found_wm or not found_nm: fail("%s missing exported __wine_main/__tt_ntdll_mmap" % ntso_u)
+needed = []
 for o in range(dyn_sh[0], dyn_sh[0] + dyn_sh[1], dyn_sh[2]):
     tag, val = struct.unpack_from("<qQ" if x64 else "<iI", b, o)
     if tag == 0: break
-    if tag == 1: fail("%s has DT_NEEDED" % ntso_u)
+    if tag == 1: needed.append(strtab[val:strtab.find(b"\0", val)])
     if tag == 22 or (tag == 30 and (val & 4)): fail("%s has TEXTREL" % ntso_u)
+if b"libc.so.6" not in needed or any(b"libstdc++" in n for n in needed):
+    fail("%s bad DT_NEEDED=%r" % (ntso_u, needed))
 # 2. Verify Makefile declares Makefile prerequisite on $(BUILD)/ntdll.so and refreshes <arch>-unix/ntdll.so via ln -f.
 mk = subprocess.run(["make", "-n", "-W", "Makefile", "-C", "../..", "ARCH=" + arch,
                      "%s/ntdll.so" % bdir, "%s/%s-unix/ntdll.so" % (bdir, arch)],
@@ -8461,7 +8474,7 @@ try:
             lines = ltxt.splitlines()
             if r.returncode != 0 or "TEST_BODYCAM_EAC_1440 OK" not in r.stdout:
                 fail("%s run failed rc=%d out=%r err=%r log=%r" % (phase, r.returncode, r.stdout, r.stderr, ltxt))
-            if "V19_ARMED ntdll.so pfx=1 wine_main=1 needed=0 pre_pe=0" not in ltxt or "V19_PE_BEFORE_NTSO" in ltxt:
+            if "V19_ARMED ntdll.so pfx=1 wine_main=1 libc=1 stdcxx=0 pre_pe=0 " not in ltxt or "V19_PE_BEFORE_NTSO" in ltxt:
                 fail("%s bad x64 arm log: %r" % (phase, ltxt))
             if "V19_HOOKED ntdll_on_k32 " not in ltxt or "V19_HOOKED kernel32_on_kb " not in ltxt:
                 fail("%s missing Proton-order EAC hooks: %r" % (phase, ltxt))
@@ -9335,6 +9348,64 @@ run "test_h44_p1_adv_script_ps_1440 (Bug Hunt 44 P1/P2: advapi32_ext EFS Raw RO+
 run "test_h36_p2_mf_shell_io_1440 (Bug Hunt 35+36 P2 MF/Shell/MSI contention, scaling & durability: mfengine/mfwriter condvar signal/split, mftransform/shell_ext O(N) compaction, off-lock LresultFromObject, SHCreateProcessAsUserW guest_probe, uncapped BD + alive O_NOFOLLOW, uri_handler & msi_ext CRS-1 fsync)" "TEST_H36_P2_MF_SHELL_IO_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h36_p2_mf_shell_io_1440.exe
 run "test_h34_p1_pipe_cont_cio_1440 (Bug Hunt 34 P1/P2 pipe.cpp: H34-CONT-01 sharded Bloom anon pipe sizes, H34-CIO-02/07 EINTR-safe eventfd signal/drain under SuspendThread storm, H34-PERF-13 PeekNamedPipe 0-XMM)" "TEST_H34_P1_PIPE_CONT_CIO_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h34_p1_pipe_cont_cio_1440.exe
 run "test_h34_p1_reg_perf_cio_1440 (Bug Hunt 34 P1/P2 registry: 0-XMM hot Reg* exports + end-to-end RegQueryValueEx/RegCloseKey fast paths, CRS-1 compact/ensure_log fsync + parent-dir sync, O(D) tt_key_export/tt_reg_key_names, O_NOFOLLOW lock hygiene)" "TEST_H34_P1_REG_PERF_CIO_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h34_p1_reg_perf_cio_1440.exe
+run "test_p0_bodycam_eac_p5_1440 (BODYCAM-EAC-P5: __tt_ntdll_mmap non-tail call in ntdll.so r-x VMA + DT_NEEDED libc.so.6, lib/wine/x86_64-{unix,windows} layout, strict P5 EAC v1.9.0 mmap retaddr + readlink hook)" "TEST_P0_BODYCAM_EAC_P5_1440 OK" python3 -I -c '
+import os, re, subprocess, sys, tempfile
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+def fail(m): print("FAIL: " + m); sys.exit(1)
+base_env = os.environ.copy()
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5"):
+    base_env.pop(k, None)
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+exe = os.path.abspath("test_p0_bodycam_eac_p5_1440.exe")
+r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=base_env, capture_output=True, text=True)
+if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+if not x64:
+    nt0, nt1 = os.path.abspath("../ntdll.so"), os.path.abspath("../i386-unix/ntdll.so")
+    if os.stat(nt0).st_ino != os.stat(nt1).st_ino: fail("i386 ntdll.so hardlink mismatch")
+    dyn = subprocess.check_output(["readelf", "-dW", nt0], text=True)
+    if "libc.so.6" not in dyn or "libstdc++" in dyn or "TEXTREL" in dyn: fail("i386 ntdll.so bad dyn: %s" % dyn)
+    e1 = base_env.copy(); e1["EAC_LAUNCHERDIR"] = "/nowhere"
+    r1 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p5"], env=e1, capture_output=True, text=True)
+    if r1.returncode != 0: fail("i386 --eos-p5 failed rc=%d out=%r err=%r" % (r1.returncode, r1.stdout, r1.stderr))
+    print("TEST_P0_BODYCAM_EAC_P5_1440 OK"); sys.exit(0)
+nt_paths = [os.path.abspath(p) for p in ("../ntdll.so", "../lib/wine/x86_64-unix/ntdll.so", "../wine/x86_64-unix/ntdll.so", "../x86_64-unix/ntdll.so")]
+inos = {os.stat(p).st_ino for p in nt_paths}
+if len(inos) != 1: fail("ntdll.so hardlink mismatch: %r" % nt_paths)
+for dll in ("ntdll.dll", "kernel32.dll", "kernelbase.dll"):
+    dp = [os.path.abspath(p % dll) for p in ("../lib/wine/x86_64-windows/%s", "../wine/x86_64-windows/%s", "../x86_64-windows/%s")]
+    if len({os.stat(p).st_ino for p in dp}) != 1: fail("%s hardlink mismatch: %r" % (dll, dp))
+dyn = subprocess.check_output(["readelf", "-dW", nt_paths[0]], text=True)
+if "libc.so.6" not in dyn or "libstdc++" in dyn or "TEXTREL" in dyn: fail("x64 ntdll.so bad dyn: %s" % dyn)
+dis = subprocess.check_output(["objdump", "-d", nt_paths[0]], text=True)
+m_fn = re.search(r"<__tt_ntdll_mmap>:\n((?:.*\n)*?)(?:\n|\Z)", dis)
+if not m_fn or not re.search(r"\bcall\b[^\n]*<mmap@plt>", m_fn.group(1)):
+    fail("__tt_ntdll_mmap missing call <mmap@plt> (possible tail-call): %s" % (m_fn.group(0) if m_fn else dis))
+lg = tempfile.NamedTemporaryFile(prefix="tt-p5-v19-", delete=False)
+lg.close()
+try:
+    ep5 = base_env.copy()
+    ep5.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+                "LD_PRELOAD": os.path.abspath("anticheat_fix/eac_v19_hook.so"),
+                "TT_V19_LOG": lg.name, "TT_V19_TARGET": "proton", "TT_V19_STRICT_P5": "1"})
+    rp5 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--eos-p5"],
+                         env=ep5, capture_output=True, text=True)
+    ltxt = open(lg.name).read()
+    if rp5.returncode != 0:
+        fail("--eos-p5 failed rc=%d out=%r err=%r log=%r" % (rp5.returncode, rp5.stdout, rp5.stderr, ltxt))
+    if "V19_ARMED ntdll.so pfx=1 wine_main=1 libc=1 stdcxx=0 pre_pe=0 libwine=1 ntmmap=1 " not in ltxt:
+        fail("bad V19_ARMED log: %r" % ltxt)
+    if "V19_HOOKED ntdll_on_k32 " not in ltxt or "V19_HOOKED kernel32_on_kb " not in ltxt:
+        fail("missing strict-P5 hooks: %r" % ltxt)
+    mm = [l for l in ltxt.splitlines() if l.startswith("V19_MMAP ")]
+    if len(mm) != 9: fail("expected 9 V19_MMAP lines, got %d: %r" % (len(mm), mm))
+    for l in mm:
+        kv = dict(p.split("=", 1) for p in l.split()[2:])
+        if kv.get("caller_ntso") != "1" or kv.get("libwine") != "1" or kv.get("prot") != "3" or kv.get("fixed") != "1" or kv.get("orig") != "1" or kv.get("p3") != "1" or kv.get("pidfile") != "1" or kv.get("gs") != "1":
+            fail("bad V19_MMAP attrs: %r" % l)
+finally:
+    os.unlink(lg.name)
+print("TEST_P0_BODYCAM_EAC_P5_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

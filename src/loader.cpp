@@ -5696,6 +5696,7 @@ void tt_builtin_log_core_file_back_paths(void)
     for (const auto &r : core_fb_paths)
         if (r.path[0]) tt_log("file-back: %s.dll -> %s\n", r.name, r.path);
 }
+extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);   /* unixlib.cpp */
 /* Map [0, map_len) from fd per section with PROT_READ|PROT_WRITE (matching Wine virtual.c map_pe_header +
  * map_file_into_view), restore live header/IAT/saved .text pages, then tighten to RO / RX via mprotect(). */
 static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_t map_len, int fd,
@@ -5713,18 +5714,21 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
     uint8_t *const p_ro  = base + L.dir_rva;
     const size_t txt_len = (size_t)(L.text_end - LAZY_TEXT_AT);
     const size_t ro_len  = map_len - L.dir_rva;
+    /* Route through ntdll.so's __tt_ntdll_mmap when preloaded so libc!mmap return address stays inside ntdll.so (EOS EAC). */
+    auto map_fn = tt_unixlib_ntdll_mmap();
+    if (!map_fn) map_fn = mmap;
 
-    if (mmap(p_hdr, 0x1000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0) != p_hdr) {
+    if (map_fn(p_hdr, 0x1000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0) != p_hdr) {
         if (err_out) *err_out = errno;
         return false;
     }
-    if (mmap(p_txt, txt_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t)LAZY_TEXT_AT) != p_txt) {
+    if (map_fn(p_txt, txt_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t)LAZY_TEXT_AT) != p_txt) {
         if (err_out) *err_out = errno;
         memcpy(p_hdr, hdr, 0x1000u);
         mprotect(p_hdr, 0x1000u, PROT_READ);
         return false;
     }
-    if (mmap(p_ro, ro_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t)L.dir_rva) != p_ro) {
+    if (map_fn(p_ro, ro_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t)L.dir_rva) != p_ro) {
         if (err_out) *err_out = errno;
         memcpy(p_hdr, hdr, 0x1000u);
         mprotect(p_hdr, 0x1000u, PROT_READ);
@@ -5796,7 +5800,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
                 std::string rtd = tt_runtime_dir();
                 if (!rtd.empty()) {
                     char cand[PATH_MAX];
-                    for (const char *sub : { "wine/x86_64-windows", "x86_64-windows" }) {
+                    for (const char *sub : { "lib/wine/x86_64-windows", "wine/x86_64-windows", "x86_64-windows" }) {
                         int cn = snprintf(cand, sizeof cand, "%s/%s/%s.dll", rtd.c_str(), sub, n);
                         if (cn > 0 && (size_t)cn < sizeof cand &&
                             (decided = try_open(cand, /*fallback_on_missing=*/true)))
@@ -5806,7 +5810,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
             }
             if (!decided && tt_prefix && *tt_prefix) {
                 char cand[PATH_MAX];
-                for (const char *sub : { "wine/x86_64-windows", "x86_64-windows" }) {
+                for (const char *sub : { "lib/wine/x86_64-windows", "wine/x86_64-windows", "x86_64-windows" }) {
                     int cn = snprintf(cand, sizeof cand, "%s/%s/%s.dll", tt_prefix, sub, n);
                     if (cn > 0 && (size_t)cn < sizeof cand &&
                         (decided = try_open(cand, /*fallback_on_missing=*/true)))
