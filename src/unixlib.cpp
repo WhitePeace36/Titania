@@ -31,8 +31,11 @@
 #include "titania.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/host_name.h"
+#include "util/keep_errno.h"
 #include "util/runtime_exe.h"
+#include "util/try_alloc.h"
 #include "module_lookup.h"
 #include "util/unwind_undo.h"
 #include <dirent.h>
@@ -84,8 +87,37 @@ bool is_valid_unixlib_table(const unixlib_entry_t *t)
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
+bool try_str_append2(std::string &out, const char *a, size_t alen, const char *b, size_t blen)
+{
+    size_t tot = 0;
+    if (!tt::checked_add(alen, blen, &tot) || !tt::try_str_reserve(out, tot)) return false;
+    out.assign(a, alen);
+    out.append(b, blen);
+    return true;
+}
+bool try_str_append3(std::string &out, const char *a, size_t alen, const char *b, size_t blen, const char *c, size_t clen)
+{
+    size_t ab = 0, tot = 0;
+    if (!tt::checked_add(alen, blen, &ab) || !tt::checked_add(ab, clen, &tot) || !tt::try_str_reserve(out, tot)) return false;
+    out.assign(a, alen);
+    out.append(b, blen);
+    out.append(c, clen);
+    return true;
+}
+bool try_dir_of(const std::string &p, std::string &out)
+{
+    size_t s = p.find_last_of('/');
+    if (s == std::string::npos) {
+        if (!tt::try_str_reserve(out, 1)) return false;
+        out.assign(".", 1);
+        return true;
+    }
+    if (!tt::try_str_reserve(out, s)) return false;
+    out.assign(p.data(), s);
+    return true;
+}
 bool exists(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISREG(st.st_mode); }
-std::string dir_of(const std::string &p) { size_t s = p.find_last_of('/'); return s == std::string::npos ? "." : p.substr(0, s); }
+std::string dir_of(const std::string &p) { std::string r; (void)try_dir_of(p, r); return r; }
 
 /* The directory of this architecture's titania binary: our ntdll.so lives there. Usually that of /proc/self/exe; but
  * the 64-bit runtime also runs as the 32-bit directory's wine64-preloader (a hard link, or a copy where the tool
@@ -111,39 +143,60 @@ static bool elf_class_ok(const std::string &p)
 }
 static std::string ntdll_shim_path(const std::string &dir)
 {
+    std::string tmp;
     if (TT_64) {
         for (const char *sub : { "/lib/wine/x86_64-unix/ntdll.so", "/wine/x86_64-unix/ntdll.so" }) {
-            std::string w = dir + sub;
-            if (elf_class_ok(w)) return w;
+            if (try_str_append2(tmp, dir.data(), dir.size(), sub, strlen(sub)) && elf_class_ok(tmp))
+                return tmp;
         }
     }
-    std::string u = dir + (TT_64 ? "/x86_64-unix/ntdll.so" : "/i386-unix/ntdll.so");
-    if (elf_class_ok(u)) return u;
-    return dir + "/ntdll.so";
+    const char *arch_sub = TT_64 ? "/x86_64-unix/ntdll.so" : "/i386-unix/ntdll.so";
+    if (try_str_append2(tmp, dir.data(), dir.size(), arch_sub, strlen(arch_sub)) && elf_class_ok(tmp))
+        return tmp;
+    if (!try_str_append2(tmp, dir.data(), dir.size(), "/ntdll.so", sizeof("/ntdll.so") - 1)) tmp.clear();
+    return tmp;
 }
-static bool ntdll_class_ok(const std::string &d) { return elf_class_ok(ntdll_shim_path(d)); }
+static bool ntdll_class_ok(const std::string &d) { std::string s = ntdll_shim_path(d); return !s.empty() && elf_class_ok(s); }
 } // namespace
 std::string tt_runtime_dir()
 {
+    tt::KeepErrno ke;
     std::unique_ptr<char[]> self(new (std::nothrow) char[PATH_MAX]);
     if (!self) return "";
     ssize_t n = readlink("/proc/self/exe", self.get(), PATH_MAX - 1);
     if (n <= 0) return "";
     self[n] = 0;
-    std::string dir = dir_of(self.get());
+    const char *slash = strrchr(self.get(), '/');
+    std::string dir;
+    if (!slash) {
+        if (!tt::try_str_reserve(dir, 1)) return "";
+        dir.assign(".", 1);
+    } else {
+        size_t dlen = (size_t)(slash - self.get());
+        if (!tt::try_str_reserve(dir, dlen)) return "";
+        dir.assign(self.get(), dlen);
+    }
     if (!TT_64) return dir;
-    std::string base = dir.substr(dir.find_last_of('/') + 1);
-    std::string cands[3] = { dir, dir + "/../x86_64" };
-    if (!base.compare(0, 7, "build32")) cands[2] = dir + "/../build" + base.substr(7);   /* build32 -> build, build32-asan -> build-asan */
+    size_t bpos = dir.find_last_of('/');
+    const char *bptr = dir.data() + (bpos == std::string::npos ? 0 : bpos + 1);
+    size_t blen = dir.size() - (bpos == std::string::npos ? 0 : bpos + 1);
+    std::string cands[3];
+    if (tt::try_str_reserve(cands[0], dir.size())) cands[0].assign(dir);
+    (void)try_str_append2(cands[1], dir.data(), dir.size(), "/../x86_64", sizeof("/../x86_64") - 1);
+    if (blen >= 7 && !memcmp(bptr, "build32", 7))
+        (void)try_str_append3(cands[2], dir.data(), dir.size(), "/../build", sizeof("/../build") - 1, bptr + 7, blen - 7);   /* build32 -> build, build32-asan -> build-asan */
     struct stat me, ldr, st;
     bool have_me = !stat("/proc/self/exe", &me);
-    bool have_ldr = !stat((dir + "/wine64").c_str(), &ldr);
+    std::string ldr_path;
+    bool have_ldr = try_str_append2(ldr_path, dir.data(), dir.size(), "/wine64", sizeof("/wine64") - 1) && !stat(ldr_path.c_str(), &ldr);
     if (have_me || have_ldr)
-        for (auto &d : cands)
-            if (!d.empty() && !stat((d + "/titania").c_str(), &st) &&
+        for (auto &d : cands) {
+            std::string tp;
+            if (!d.empty() && try_str_append2(tp, d.data(), d.size(), "/titania", sizeof("/titania") - 1) && !stat(tp.c_str(), &st) &&
                 ((have_me && st.st_dev == me.st_dev && st.st_ino == me.st_ino) ||
                  (have_ldr && st.st_dev == ldr.st_dev && st.st_ino == ldr.st_ino)))
                 return d;
+        }
     for (auto &d : cands)
         if (!d.empty() && ntdll_class_ok(d)) return d;
     return dir;
@@ -192,12 +245,16 @@ void record_shim(void *h)
 bool load_shim()
 {
     if (shim_state) return shim_state > 0;
-    shim_state = -1;
     std::string dir = tt_runtime_dir();
     if (dir.empty()) return false;
     std::string shim = ntdll_shim_path(dir);
-    if (void *h = dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) record_shim(h);
-    else tt_log("unixlib: %s: %s\n", shim.c_str(), dlerror());
+    if (shim.empty()) return false;
+    if (void *h = dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) {
+        record_shim(h);
+    } else {
+        shim_state = -1;
+        tt_log("unixlib: %s: %s\n", shim.c_str(), dlerror());
+    }
     return shim_state > 0;
 }
 } // namespace
@@ -205,11 +262,13 @@ bool load_shim()
  * and before PRCTL #2 / PE DLL mmaps, with an idempotent fallback before PRCTL #3 while %gs is borrowed; no tt_log). */
 void tt_unixlib_preload_shim()
 {
+    tt::KeepErrno ke;
     tt::ScopedLock l(libs_lock);
     if (shim_state > 0) return;
     std::string dir = tt_runtime_dir();
     if (dir.empty()) return;
     std::string shim = ntdll_shim_path(dir);
+    if (shim.empty()) return;
     if (void *h = dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) record_shim(h);
 }
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t)
@@ -218,25 +277,38 @@ extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, o
 }
 namespace {
 
-std::vector<std::string> unix_dirs()
+std::vector<std::string> unix_dirs(const std::vector<std::string> &proton_dirs)
 {
     std::vector<std::string> r;
-    for (auto &d : tt_proton_wine_dirs()) {
-        size_t p = d.rfind("-windows");
-        if (p != std::string::npos) r.push_back(d.substr(0, p) + "-unix");
-    }
+    auto push_unix_prefix = [&](const char *s, size_t len) {
+        static constexpr char kWin[] = "-windows";
+        constexpr size_t kWinLen = sizeof(kWin) - 1;
+        if (len < kWinLen) return;
+        for (size_t i = len - kWinLen + 1; i-- > 0; ) {
+            if (!memcmp(s + i, kWin, kWinLen)) {
+                std::string u;
+                if (try_str_append2(u, s, i, "-unix", 5) && tt::try_vec_grow(r, r.size() + 1))
+                    r.push_back(std::move(u));
+                return;
+            }
+        }
+    };
+    for (const auto &d : proton_dirs)
+        push_unix_prefix(d.data(), d.size());
     if (const char *env = getenv("TITANIA_WINE_DLLS")) {
-        std::string s = env;
-        for (size_t a = 0; a < s.size();) {
-            size_t b = s.find(':', a);
-            std::string d = s.substr(a, b == std::string::npos ? std::string::npos : b - a);
-            size_t p = d.rfind("-windows");
-            if (p != std::string::npos) r.push_back(d.substr(0, p) + "-unix");
-            if (b == std::string::npos) break;
+        for (const char *a = env; *a; ) {
+            const char *b = strchr(a, ':');
+            size_t len = b ? (size_t)(b - a) : strlen(a);
+            push_unix_prefix(a, len);
+            if (!b) break;
             a = b + 1;
         }
     }
-    for (auto &l : libs) r.push_back(dir_of(l.path));     /* next to libraries already loaded */
+    for (auto &l : libs) {
+        std::string d;
+        if (try_dir_of(l.path, d) && tt::try_vec_grow(r, r.size() + 1))
+            r.push_back(std::move(d));     /* next to libraries already loaded */
+    }
     return r;
 }
 
@@ -249,48 +321,78 @@ const unixlib_entry_t *load_lib(const std::string &path)
     if (!so) { tt_log("unixlib: %s\n", dlerror()); return nullptr; }
     auto funcs = (const unixlib_entry_t *)dlsym(so, "__wine_unix_call_funcs");
     if (!funcs) { tt_log("unixlib: %s has no __wine_unix_call_funcs\n", path.c_str()); dlclose(so); return nullptr; }
-    libs.push_back({ path, so, funcs });
+    std::string path_copy;
+    if (!tt::try_str_reserve(path_copy, path.size()) || !tt::try_vec_grow(libs, libs.size() + 1)) {
+        dlclose(so);
+        return nullptr;
+    }
+    path_copy.assign(path);
+    libs.push_back({ std::move(path_copy), so, funcs });
     size_t idx = __atomic_load_n(&valid_tables_n, __ATOMIC_RELAXED);
     if (idx < VALID_TABLES_CAP) valid_tables[idx] = funcs;
     __atomic_store_n(&valid_tables_n, idx + 1, __ATOMIC_RELEASE);
-    TT_TRACE("unixlib: loaded %s\n", path.c_str());
+    TT_TRACE("unixlib: loaded %s\n", libs.back().path.c_str());
     return funcs;
 }
-
-std::string lower(std::string s) { for (auto &c : s) c = (char)tolower((unsigned char)c); return s; }
 
 bool find_file_ci(const std::string &dir, const std::string &name, std::string &out)
 {
     DIR *d = opendir(dir.c_str());
     if (!d) return false;
     bool hit = false;
-    while (dirent *e = readdir(d))
-        if (!strcasecmp(e->d_name, name.c_str())) { out = dir + "/" + e->d_name; hit = true; break; }
+    while (dirent *e = readdir(d)) {
+        if (!strcasecmp(e->d_name, name.c_str())) {
+            hit = try_str_append3(out, dir.data(), dir.size(), "/", 1, e->d_name, strlen(e->d_name));
+            break;
+        }
+    }
     closedir(d);
     return hit && exists(out);
 }
 
-const unixlib_entry_t *lib_for_module(const void *base)
+const unixlib_entry_t *lib_for_module(const void *base, const std::vector<std::string> &proton_dirs)
 {
     std::string p;
     bool ok = tt::with_module_by_addr(base, [&](tt_module *m) {
         if (!m || !m->unix_path || m->base != base) return false;
-        p = m->unix_path;
+        size_t len = strlen(m->unix_path);
+        if (!tt::try_str_reserve(p, len)) return false;
+        p.assign(m->unix_path, len);
         return true;
     });
     if (!ok) return nullptr;
-    std::string dir = dir_of(p), file = p.substr(p.find_last_of('/') + 1);
-    size_t dot = file.find_last_of('.');
-    std::string so = lower(dot == std::string::npos ? file : file.substr(0, dot)) + ".so";
+    std::string dir;
+    if (!try_dir_of(p, dir)) return nullptr;
+    size_t sl = p.find_last_of('/');
+    const char *fptr = p.data() + (sl == std::string::npos ? 0 : sl + 1);
+    size_t flen = p.size() - (sl == std::string::npos ? 0 : sl + 1);
+    size_t dot = flen;
+    for (size_t i = flen; i-- > 0; ) { if (fptr[i] == '.') { dot = i; break; } }
+    std::string so;
+    if (!try_str_append2(so, fptr, dot, ".so", 3)) return nullptr;
+    for (size_t i = 0; i < dot; i++) so[i] = (char)tolower((unsigned char)so[i]);
     std::vector<std::string> cands;
+    auto push_cand = [&](std::string &&c) {
+        if (tt::try_vec_grow(cands, cands.size() + 1)) cands.push_back(std::move(c));
+    };
     size_t w = dir.rfind("-windows");
-    if (w != std::string::npos) cands.push_back(dir.substr(0, w) + "-unix/" + so);
-    if (tt_anticheat_is_bridge(p.c_str())) {   /* an anti-cheat runtime's bridge: beside the DLL (any case) */
-        cands.push_back(dir + "/" + so);
-        std::string ci;
-        if (find_file_ci(dir, so, ci) && ci != dir + "/" + so) cands.push_back(ci);
+    if (w != std::string::npos) {
+        std::string c;
+        if (try_str_append3(c, dir.data(), w, "-unix/", 6, so.data(), so.size())) push_cand(std::move(c));
     }
-    for (auto &d : unix_dirs()) cands.push_back(d + "/" + so);
+    if (tt_anticheat_is_bridge(p.c_str())) {   /* an anti-cheat runtime's bridge: beside the DLL (any case) */
+        std::string exact;
+        if (try_str_append3(exact, dir.data(), dir.size(), "/", 1, so.data(), so.size())) {
+            std::string ci;
+            bool have_ci = find_file_ci(dir, so, ci) && ci != exact;
+            push_cand(std::move(exact));
+            if (have_ci) push_cand(std::move(ci));
+        }
+    }
+    for (auto &d : unix_dirs(proton_dirs)) {
+        std::string c;
+        if (try_str_append3(c, d.data(), d.size(), "/", 1, so.data(), so.size())) push_cand(std::move(c));
+    }
     for (auto &c : cands) if (exists(c)) return load_lib(c);
     return nullptr;
 }
@@ -404,15 +506,17 @@ extern "C" void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintpt
 /* ntdll.cpp: NtQueryVirtualMemory's Wine classes (1000-1004) */
 NTSTATUS tt_unixlib_query(int cls, const void *addr, void *buf, SIZE_T len, SIZE_T *ret)
 {
+    tt::KeepErrno ke;
     /* Probe all guest pointers BEFORE acquiring libs_lock (a guest fault under ScopedLock is fatal). */
     NTSTATUS pst = 0;
     switch (cls) {
     case 1000: {                                                   /* MemoryWineLoadUnixLib: addr is the module */
         if (!buf || len < sizeof(UINT64)) return ST_INFO_LENGTH_MISMATCH;
+        std::vector<std::string> proton_dirs = tt_proton_wine_dirs();
         const unixlib_entry_t *f = nullptr;
         {
             tt::ScopedLock l(libs_lock);
-            f = lib_for_module(addr);
+            f = lib_for_module(addr, proton_dirs);
         }
         if (!f) return ST_DLL_NOT_FOUND;
         if (!tt_probe_write_range(buf, sizeof(UINT64), &pst)) return pst;
@@ -434,7 +538,7 @@ NTSTATUS tt_unixlib_query(int cls, const void *addr, void *buf, SIZE_T len, SIZE
         if (!wbuf) return ST_NO_MEMORY;
         if (!tt_peek_copy(wbuf.get(), us.Buffer, ulen)) return ST_ACCESS_VIOLATION;
         std::string n;
-        n.reserve(wlen + 3);
+        if (!tt::try_str_reserve(n, wlen + 3)) return ST_NO_MEMORY;
         for (size_t i = 0; i < wlen; i++) {
             WCHAR ch = wbuf[i];
             if (!ch) return ST_INVALID_PARAMETER;
@@ -445,10 +549,12 @@ NTSTATUS tt_unixlib_query(int cls, const void *addr, void *buf, SIZE_T len, SIZE
         if (n.size() < 3 || n.compare(n.size() - 3, 3, ".so")) n += ".so";
         UINT64 out[2] = { 0, 0 };
         bool found = false;
+        std::vector<std::string> proton_dirs = tt_proton_wine_dirs();
         {
             tt::ScopedLock l(libs_lock);
-            for (auto &d : unix_dirs()) {
-                std::string p = d + "/" + n;
+            for (auto &d : unix_dirs(proton_dirs)) {
+                std::string p;
+                if (!try_str_append3(p, d.data(), d.size(), "/", 1, n.data(), n.size())) continue;
                 if (!exists(p)) continue;
                 const unixlib_entry_t *f = load_lib(p);
                 if (!f) return ST_DLL_NOT_FOUND;
@@ -619,14 +725,37 @@ struct wine_dbg_tls {
     size_t pos;
     char line[1024];
     size_t len;
+    char *pe_ring;    /* < 2 GiB tt_heap_alloc(4096) ring for PE callers (H45-CS-03) */
+    size_t pe_pos;
 };
 static pthread_key_t wine_dbg_key;
 static pthread_once_t wine_dbg_key_once = PTHREAD_ONCE_INIT;
 static int wine_dbg_key_ready;
+static void wine_dbg_dtor(void *p)
+{
+    auto *t = (wine_dbg_tls *)p;
+    if (t->pe_ring) tt_heap_free(t->pe_ring);
+    free(t);
+}
 static void wine_dbg_key_init(void)
 {
-    if (pthread_key_create(&wine_dbg_key, free) == 0)
+    if (pthread_key_create(&wine_dbg_key, wine_dbg_dtor) == 0)
         __atomic_store_n(&wine_dbg_key_ready, 1, __ATOMIC_RELEASE);
+}
+static const char *wine_dbg_pe_null(void)
+{
+    static char *p = nullptr;
+    char *cur = __atomic_load_n(&p, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != nullptr, 1)) return cur;
+    char *buf = (char *)tt_heap_alloc(7, false);
+    if (!buf) return "(null)";
+    memcpy(buf, "(null)", 7);
+    char *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&p, &expected, buf, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(buf);
+        return expected;
+    }
+    return buf;
 }
 static wine_dbg_tls *wine_dbg_get(bool create)
 {
@@ -761,23 +890,44 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
  * writing <exe>_d3d11.log files, winecrt0 in Proton's DLLs uses all four; Wine declares them __cdecl) */
 static CDECL unsigned char tt___wine_dbg_get_channel_flags(wine_debug_channel *ch)
 {
+    tt::KeepErrno ke;
     NTSTATUS pst = 0;
-    if (!ch || !tt_probe_read_range(ch, sizeof *ch, &pst)) return 0;
-    unsigned char fl = ch->flags;
+    wine_debug_channel snap = {};
+    if (!ch || !tt_probe_read_range(ch, sizeof *ch, &pst) || !tt_peek_copy(&snap, ch, sizeof snap)) return 0;
+    unsigned char fl = snap.flags;
     if (fl & (1 << DBCL_INIT)) {
-        char name[16]; memcpy(name, ch->name, 15); name[15] = 0;
+        char name[16];
+        memcpy(name, snap.name, 15);
+        name[15] = 0;
         fl = channel_flags(name);
-        if (tt_probe_write_range(&ch->flags, 1, &pst)) ch->flags = fl;
+        if (tt_probe_write_range(&ch->flags, 1, &pst)) (void)tt_poke_copy(&ch->flags, &fl, 1);
     }
     return fl;
 }
 static CDECL const char *tt___wine_dbg_strdup(const char *str)
 {
-    if (!str || !tt_safe_cstrnlen(str, 32768, nullptr)) return "(null)";
-    return __wine_dbg_strdup(str);
+    tt::KeepErrno ke;
+    std::string s;
+    if (!str || !tt_peek_guest_astr(str, s)) return wine_dbg_pe_null();
+    wine_dbg_tls *t = wine_dbg_get(true);
+    if (!t) return wine_dbg_pe_null();
+    if (!t->pe_ring) {
+        t->pe_ring = (char *)tt_heap_alloc(sizeof t->ring, false);
+        if (!t->pe_ring) return wine_dbg_pe_null();
+        t->pe_pos = 0;
+    }
+    const char *src = s.c_str();
+    size_t n = s.size() + 1;
+    if (n > sizeof t->ring) { src += n - sizeof t->ring; n = sizeof t->ring; }
+    if (t->pe_pos + n > sizeof t->ring) t->pe_pos = 0;
+    char *r = t->pe_ring + t->pe_pos;
+    memcpy(r, src, n);
+    t->pe_pos += n;
+    return r;
 }
 static CDECL int tt___wine_dbg_output(const char *str)
 {
+    tt::KeepErrno ke;
     size_t n = 0;
     if (!str || !tt_safe_cstrnlen(str, 65536, &n) || !n) return 0;
     char sbuf[1024];
@@ -806,19 +956,22 @@ static CDECL int tt___wine_dbg_output(const char *str)
 }
 static CDECL int tt___wine_dbg_header(int cls, wine_debug_channel *ch, const char *function)
 {
+    tt::KeepErrno ke;
     static const char *const names[] = { "fixme", "err", "warn", "trace" };
     if ((unsigned)cls >= 4) return -1;
     if (!(tt___wine_dbg_get_channel_flags(ch) & (1 << cls))) return -1;
     if (wine_dbg_tls *t = wine_dbg_get(false); t && t->len) return 0;
-    const char *fn = (function && tt_safe_cstrnlen(function, 4096, nullptr)) ? function : "";
+    std::string fn;
+    if (function && !tt_peek_guest_astr(function, fn)) fn.clear();
     char buf[160];
     char name[16] = { 0 };
-    if (ch) memcpy(name, ch->name, 15);
-    int n = snprintf(buf, sizeof buf, "%04x:%04x:%s:%s:%s ", (unsigned)getpid(), (unsigned)gettid(), names[cls], name, fn);
+    if (ch) (void)tt_peek_copy(name, ch->name, 15);
+    int n = snprintf(buf, sizeof buf, "%04x:%04x:%s:%s:%s ", (unsigned)getpid(), (unsigned)gettid(), names[cls], name, fn.c_str());
     return __wine_dbg_output(buf) ? n : 0;
 }
 static WINAPI int tt___wine_dbg_write(const char *str, unsigned int len)
 {
+    tt::KeepErrno ke;
     if (!len) return 0;
     if (!str) return -1;
     if (len > (unsigned int)INT_MAX) len = (unsigned int)INT_MAX;

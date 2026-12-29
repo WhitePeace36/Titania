@@ -46,6 +46,7 @@
 #include "titania.h"
 #include "util/fd_io.h"
 #include "util/host_name.h"
+#include "util/keep_errno.h"
 #include "util/open_eintr.h"
 #include "util/vdf.h"
 #include "util/win_id.h"
@@ -297,6 +298,7 @@ bool tt_anticheat_enabled(void) { return ac_switches() & (SW_EAC | SW_BE); }   /
  * (read-only) gets the line every time rather than never. */
 static void anticheat_notice(const char *what)
 {
+    tt::KeepErrno ke;
     static int said;
     if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED) || !tt_prefix) return;
     std::string flag = std::string(tt_prefix) + "/.titania-anticheat-notice";
@@ -319,6 +321,7 @@ static void anticheat_notice(const char *what)
  * own DLL) or NULL. True with the bridge's path in out. */
 bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t n)
 {
+    tt::KeepErrno ke;
     bool eac = !strcmp(lname, "easyanticheat_x64") || !strcmp(lname, "easyanticheat_x86") || !strcmp(lname, "easyanticheat");
     bool be = !eac && (!strcmp(lname, "beclient") || !strcmp(lname, "beclient_x64"));
     if (!eac && !be) return false;
@@ -379,6 +382,7 @@ bool tt_anticheat_is_bridge(const char *unix_path)
  * are named so: <game>_BE.exe, <game>battleye.exe: then no stat() for it); only then is the version resource read. */
 int tt_anticheat_launcher(const char *unix_exe)
 {
+    tt::KeepErrno ke;
     bool eac = tt_eac_enabled(), be = tt_battleye_enabled();
     if ((!eac && !be) || !unix_exe) return 0;
     const char *base = strrchr(unix_exe, '/');

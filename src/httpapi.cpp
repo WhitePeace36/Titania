@@ -566,15 +566,21 @@ ULONG pack_acl(const WCHAR *url, const WCHAR *sddl, void *out, ULONG outlen, ULO
     size_t total = sizeof(URLACL_SET) + (lu + ls) * 2;
     if (total > UINT32_MAX) return ERR_INVALID_PARAMETER;
     ULONG need = (ULONG)total;
-    if (ret) memcpy(ret, &need, sizeof need);
-    if (!out || outlen < need) return ERR_INSUFFICIENT_BUFFER;
+    if (!out || outlen < need) {
+        if (ret && !tt_poke_copy(ret, &need, sizeof need)) return ERR_NOACCESS;
+        return ERR_INSUFFICIENT_BUFFER;
+    }
+    if (!tt_mem_writable(out, need)) return ERR_NOACCESS;
+    if (ret && !tt_mem_writable(ret, sizeof *ret)) return ERR_NOACCESS;
     BYTE *base = (BYTE *)out;
     BYTE *p_url = base + sizeof(URLACL_SET);
     BYTE *p_sddl = p_url + lu * 2;
     URLACL_SET s = { (WCHAR *)p_url, (WCHAR *)p_sddl };
-    memmove(p_url, url, lu * 2);
-    memcpy(p_sddl, sddl, ls * 2);
-    memcpy(base, &s, sizeof s);
+    if (!tt_poke_copy(p_url, url, lu * 2) ||
+        !tt_poke_copy(p_sddl, sddl, ls * 2) ||
+        !tt_poke_copy(base, &s, sizeof s))
+        return ERR_NOACCESS;
+    if (ret && !tt_poke_copy(ret, &need, sizeof need)) return ERR_NOACCESS;
     return NO_ERROR;
 }
 
@@ -1081,16 +1087,29 @@ struct PendingOp {
     bool sync_abandoned = false;
     ULONG sync_err = NO_ERROR;
     ULONG sync_bytes = 0;
+    DWORD done_status = 0;
+    ULONG_PTR done_bytes = 0;
     PendingOp *next_retired = nullptr;
     ~PendingOp() { if (sync_cv_init) pthread_cond_destroy(&sync_cv); }
 };
 
-struct AsyncDone {
-    tt_object *queue_obj;
-    void *ov;
-    DWORD status;
-    ULONG_PTR bytes;
-    bool sync_success;
+struct AsyncDoneList {
+    PendingOp *head = nullptr;
+    PendingOp *tail = nullptr;
+    bool empty() const noexcept { return head == nullptr; }
+    void push(PendingOp *op) noexcept {
+        op->next_retired = nullptr;
+        if (tail) tail->next_retired = op;
+        else head = op;
+        tail = op;
+    }
+    ~AsyncDoneList() {
+        while (PendingOp *op = head) {
+            head = op->next_retired;
+            if (op->queue_obj) tt_object_release(op->queue_obj);
+            delete op;
+        }
+    }
 };
 
 enum class ReqState {
@@ -1108,6 +1127,20 @@ enum class ChunkState { SizeLine, Data, DataCR, DataLF, Trailers, Done };
 enum HttpWait { WaitNone, WaitIdle, WaitHeader, WaitBody };
 constexpr USHORT HTTP_DEFAULT_LIMIT_S = 120;
 
+template <typename T>
+static inline bool try_deque_probe(const std::deque<T> &dq, size_t add = 1) noexcept {
+    if (!add) return true;
+    constexpr size_t chunk = sizeof(T) < 512u ? 512u : sizeof(T);
+    constexpr size_t per_chunk = chunk / sizeof(T) ? chunk / sizeof(T) : 1u;
+    size_t chunks = (add + per_chunk - 1u) / per_chunk + 1u;
+    size_t bytes = 0, map_bytes = 0, total = 0;
+    if (!tt::checked_mul(chunks, chunk, &bytes)) return false;
+    size_t map_slots = (dq.size() / per_chunk) + chunks + 8u;
+    if (!tt::checked_mul(map_slots, sizeof(void *) * 2u, &map_bytes)) return false;
+    if (!tt::checked_add(bytes, map_bytes, &total) || !tt::checked_add(total, (size_t)128u, &total)) return false;
+    return tt::try_alloc_probe(total);
+}
+
 struct TxSegment {
     tt::TryBuf mem;
     size_t mem_off = 0;
@@ -1124,13 +1157,13 @@ struct TxSegment {
     }
     TxSegment &operator=(TxSegment &&o) noexcept {
         if (this != &o) {
-            if (fd >= 0) close(fd);
+            if (fd >= 0) { tt::KeepErrno ke; close(fd); }
             mem = std::move(o.mem); mem_off = o.mem_off; fd = o.fd; file_off = o.file_off; file_rem = o.file_rem;
             o.fd = -1; o.mem_off = 0; o.file_rem = 0;
         }
         return *this;
     }
-    ~TxSegment() { if (fd >= 0) close(fd); }
+    ~TxSegment() { if (fd >= 0) { tt::KeepErrno ke; close(fd); } }
 
     size_t mem_avail() const { return mem.size() - mem_off; }
 };
@@ -1247,6 +1280,7 @@ struct HttpConn {
         if (!n) return true;
         if (!tx_segs.empty() && tx_segs.back().fd < 0)
             return tx_segs.back().mem.append(p, n);
+        if (!try_deque_probe(tx_segs, 1)) return false;
         TxSegment seg;
         if (!seg.mem.append(p, n)) return false;
         tx_segs.push_back(std::move(seg));
@@ -1380,10 +1414,10 @@ enum class FlushRes { Pending, Drained, DestroyedOk, DestroyedErr };
 
 /* Forward declarations */
 void *io_thread_main(void *);
-void feed_body_from_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done);
-void process_conn_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done);
-bool finish_response_locked(HttpConn *conn, std::vector<AsyncDone> &done);
-void destroy_conn_locked(HttpConn *conn, std::vector<AsyncDone> &done);
+void feed_body_from_rx_locked(HttpConn *conn, AsyncDoneList &done);
+void process_conn_rx_locked(HttpConn *conn, AsyncDoneList &done);
+bool finish_response_locked(HttpConn *conn, AsyncDoneList &done);
+void destroy_conn_locked(HttpConn *conn, AsyncDoneList &done);
 
 void drain_eventfd(int fd)
 {
@@ -1398,6 +1432,7 @@ void drain_eventfd(int fd)
 
 void finish_io_stop_locked()
 {
+    tt::KeepErrno ke;
     g_io_running = false;
     g_io_stopping = false;
     g_io_stop = false;
@@ -1435,6 +1470,7 @@ void wake_io_locked()
 {
     if (!g_io_running || g_wake_fd < 0 || pthread_equal(pthread_self(), g_io_thread) || g_wake_pending)
         return;
+    tt::KeepErrno ke;
     g_wake_pending = true;
     uint64_t one = 1;
     ssize_t r;
@@ -1444,6 +1480,7 @@ void wake_io_locked()
 
 bool ensure_io_thread_locked()
 {
+    tt::KeepErrno ke;
     while (g_io_stopping && !tt_process_only_exiter())
         tt_cond_wait_look(&g_io_cv, &g_mu);
     if (g_io_stopping) return false;
@@ -1470,7 +1507,12 @@ bool ensure_io_thread_locked()
 void schedule_fd_close_locked(int fd, bool sync_wait)
 {
     if (fd < 0) return;
+    tt::KeepErrno ke;
     if (!g_io_running || pthread_equal(pthread_self(), g_io_thread)) {
+        close(fd);
+        return;
+    }
+    if (!tt::try_vec_grow(g_fds_to_close, g_fds_to_close.size() + 1)) {
         close(fd);
         return;
     }
@@ -1486,13 +1528,17 @@ void schedule_fd_close_locked(int fd, bool sync_wait)
     }
 }
 
-void flush_async_done(std::vector<AsyncDone> &done)
+void flush_async_done(AsyncDoneList &done)
 {
-    for (auto &d : done) {
-        tt_overlapped_complete(d.queue_obj, d.ov, d.status, d.bytes, d.sync_success);
-        tt_object_release(d.queue_obj);
+    PendingOp *op = done.head;
+    done.head = done.tail = nullptr;
+    while (op) {
+        PendingOp *next = op->next_retired;
+        tt_overlapped_complete(op->queue_obj, op->ov, op->done_status, op->done_bytes, false);
+        tt_object_release(op->queue_obj);
+        delete op;
+        op = next;
     }
-    done.clear();
 }
 
 static PendingOp *g_retired_sync_ops = nullptr;
@@ -1513,7 +1559,7 @@ void drain_retired_sync_ops()
     }
 }
 
-void unlock_and_flush_done(tt::ScopedLock &lk, std::vector<AsyncDone> &done)
+void unlock_and_flush_done(tt::ScopedLock &lk, AsyncDoneList &done)
 {
     if (done.empty()) {
         lk.unlock();
@@ -1559,6 +1605,7 @@ void sync_op_drop_locked(PendingOp *op)
 {
     if (--op->sync_refs == 0) {
         if (op->sync_efd >= 0) {
+            tt::KeepErrno ke;
             close(op->sync_efd);
             op->sync_efd = -1;
         }
@@ -1602,6 +1649,7 @@ void sync_op_undo(void *p)
     tt::PlainLock l(g_mu);
     op->sync_done = true;
     if (op->sync_efd >= 0) {
+        tt::KeepErrno ke;
         close(op->sync_efd);
         op->sync_efd = -1;
     }
@@ -1614,21 +1662,24 @@ void sync_op_undo(void *p)
     sync_op_drop_locked(op);
 }
 
-void enqueue_sync_op_locked(PendingOp *op, std::deque<PendingOp *> &list, tt::UnwindUndo &undo)
+bool enqueue_sync_op_locked(PendingOp *op, std::deque<PendingOp *> &list, tt::UnwindUndo &undo)
 {
+    if (!try_deque_probe(list, 1)) return false;
     op->ov = nullptr;
     op->sync_listed = true;
     op->sync_list = &list;
     op->sync_refs = 2;   /* 1 for list + 1 for waiter/undo */
     list.push_back(op);
     undo.held(op);
+    return true;
 }
 
-void complete_op_locked(PendingOp *op, ULONG win_err, DWORD nt_status, ULONG bytes, std::vector<AsyncDone> &done)
+void complete_op_locked(PendingOp *op, ULONG win_err, DWORD nt_status, ULONG bytes, AsyncDoneList &done)
 {
     if (op->ov) {
-        done.push_back({ op->queue_obj, op->ov, nt_status, bytes, false });
-        delete op;
+        op->done_status = nt_status;
+        op->done_bytes = bytes;
+        done.push(op);
     } else {
         op->sync_listed = false;
         op->sync_list = nullptr;
@@ -1651,6 +1702,7 @@ void complete_op_locked(PendingOp *op, ULONG win_err, DWORD nt_status, ULONG byt
 /* Wait for a synchronous PendingOp under g_mu (released before return), waking on CancelSynchronousIo. */
 ULONG wait_sync_op_unlock(PendingOp *op, tt::UnwindUndo &undo, tt::ScopedLock &lk, ULONG *bytes_out = nullptr)
 {
+    tt::KeepErrno ke;
     std::optional<tt::ScopedLock> rlk;
     auto unlock_cur = [&]() {
         if (rlk) rlk.reset();
@@ -2127,7 +2179,7 @@ void ensure_ssl_ctx_for_port(uint16_t port)
                     break;
                 }
             }
-            if (!fresh) todo.push_back(std::move(rb));
+            if (!fresh && tt::try_vec_grow(todo, todo.size() + 1)) todo.push_back(std::move(rb));
         }
     }
     for (auto &n : todo) {
@@ -2143,7 +2195,8 @@ void ensure_ssl_ctx_for_port(uint16_t port)
                 break;
             }
         }
-        if (!updated) g_ssl_certs.push_back(std::move(n));
+        if (!updated && tt::try_vec_grow(g_ssl_certs, g_ssl_certs.size() + 1))
+            g_ssl_certs.push_back(std::move(n));
     }
 }
 
@@ -2201,6 +2254,7 @@ HttpListener *find_reusable_listener_ep_locked(const BindEndpoint &ep, bool http
 
 ULONG acquire_listener_ep_locked(const BindEndpoint &ep, bool https, HttpListener **out)
 {
+    tt::KeepErrno ke;
     bool conflict = false;
     if (HttpListener *l = find_reusable_listener_ep_locked(ep, https, conflict)) {
         l->refs++;
@@ -2269,6 +2323,11 @@ ULONG acquire_listener_ep_locked(const BindEndpoint &ep, bool https, HttpListene
     l->ep = ep;
     l->https = https;
     l->refs = 1;
+    if (!tt::try_vec_grow(g_listeners, g_listeners.size() + 1)) {
+        delete l;
+        close(fd);
+        return ERR_OUTOFMEMORY;
+    }
     g_listeners.push_back(l);
     wake_io_locked();
     *out = l;
@@ -2582,7 +2641,7 @@ ULONG pack_http_request_locked(HttpConn *conn, ULONG flags, void *out_buf, ULONG
     if (take > 0) {
         conn->decoded_consume(take);
         /* Decode any remaining bytes sitting in rx_buf now that decoded_body has space (H2) */
-        std::vector<AsyncDone> no_ops;
+        AsyncDoneList no_ops;
         feed_body_from_rx_locked(conn, no_ops);
         wake_io_locked();
         bool final_more = conn->has_entity_body && (!conn->body_eof || conn->decoded_avail() > 0);
@@ -2591,7 +2650,17 @@ ULONG pack_http_request_locked(HttpConn *conn, ULONG flags, void *out_buf, ULONG
             else req.v1.Flags &= ~HTTP_REQ_FLAG_MORE_ENTITY_BODY_EXISTS;
             req.v1.BytesReceived = conn->req_bytes_received;
             if (!tt_poke_copy(out_buf, &req, sizeof req)) {
-                conn->decoded_body.insert(conn->decoded_off, reinterpret_cast<const char *>(dst + data_off), take);
+                if (conn->decoded_off >= take) {
+                    conn->decoded_off -= take;
+                    memcpy(&conn->decoded_body[conn->decoded_off], dst + data_off, take);
+                } else {
+                    size_t want_sz = 0;
+                    if (tt::checked_add(conn->decoded_body.size(), take, &want_sz) &&
+                        tt::try_str_reserve(conn->decoded_body, want_sz))
+                        conn->decoded_body.insert(conn->decoded_off, reinterpret_cast<const char *>(dst + data_off), take);
+                    else
+                        conn->body_error = true;
+                }
                 return ERR_NOACCESS;
             }
         }
@@ -2605,7 +2674,7 @@ ULONG pack_http_request_locked(HttpConn *conn, ULONG flags, void *out_buf, ULONG
 /* ================================================================== HTTP/1.1 protocol engine */
 
 /* Finalize TX completions/teardown after a flush loop under g_mu. */
-FlushRes finish_flush_tx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
+FlushRes finish_flush_tx_locked(HttpConn *conn, AsyncDoneList &done)
 {
     if (conn->tx_error) {
         while (!conn->tx_ops.empty()) {
@@ -2635,8 +2704,9 @@ FlushRes finish_flush_tx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
 
 /* Flush pending tx_segs bytes via non-blocking send(); file segments pause when their 64 KiB buffer empties
  * so io_thread_main refills the next 64 KiB chunk outside g_mu. */
-FlushRes flush_tx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
+FlushRes flush_tx_locked(HttpConn *conn, AsyncDoneList &done)
 {
+    tt::KeepErrno ke;
     while (!conn->tx_segs.empty() && !conn->closing && !conn->tx_error && !conn->io_busy) {
         if (conn->ssl && conn->tls_handshaking) break;
         TxSegment &seg = conn->tx_segs.front();
@@ -2697,7 +2767,7 @@ FlushRes flush_tx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
     return finish_flush_tx_locked(conn, done);
 }
 
-void send_simple_error_and_close_locked(HttpConn *conn, int code, const char *reason, std::vector<AsyncDone> &done)
+void send_simple_error_and_close_locked(HttpConn *conn, int code, const char *reason, AsyncDoneList &done)
 {
     char head[256];
     snprintf(head, sizeof head, "HTTP/1.1 %d %s\r\n", code, reason);
@@ -2845,7 +2915,7 @@ void decode_body_step_locked(HttpConn *conn)
     }
 }
 
-void feed_body_from_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
+void feed_body_from_rx_locked(HttpConn *conn, AsyncDoneList &done)
 {
     for (;;) {
         size_t prev_rx = conn->rx_avail();
@@ -2964,7 +3034,7 @@ HttpUrlReg *route_request_locked(const HttpConn *conn, bool &matched_inactive)
     return best;
 }
 
-void deliver_to_queue_locked(HttpConn *conn, HttpQueue *q, std::vector<AsyncDone> &done)
+void deliver_to_queue_locked(HttpConn *conn, HttpQueue *q, AsyncDoneList &done)
 {
     conn->queue = q;
     conn->req_state = ReqState::Queued;
@@ -2990,6 +3060,10 @@ void deliver_to_queue_locked(HttpConn *conn, HttpQueue *q, std::vector<AsyncDone
         }
         DWORD nt = (err == ERR_MORE_DATA) ? ST_BUFFER_OVERFLOW : (err ? ST_CONNECTION_INVALID : 0);
         complete_op_locked(op, err, nt, bytes, done);
+        return;
+    }
+    if (!try_deque_probe(q->queued_conns, 1)) {
+        send_simple_error_and_close_locked(conn, 503, "Service Unavailable", done);
         return;
     }
     q->queued_conns.push_back(conn);
@@ -3051,7 +3125,7 @@ int try_parse_headers_locked(HttpConn *conn)
     size_t pos = line_end + 2;
     struct RawHdr { size_t n_off, n_len, v_off, v_len; };
     std::vector<RawHdr> hdrs;
-    hdrs.reserve(16);
+    if (!tt::try_vec_grow(hdrs, 16)) return -1;
 
     for (;;) {
         size_t eol = buf.find("\r\n", pos);
@@ -3244,7 +3318,8 @@ int try_parse_headers_locked(HttpConn *conn)
         if (seen_cl) return -1;
         const std::string &te = conn->req_known_headers[HdrTransferEncoding];
         /* Split comma-separated codings; only sole coding "chunked" is supported */
-        std::vector<std::string> codings;
+        size_t count = 0;
+        bool any_chunked = false, last_chunked = false;
         size_t i = 0, n = te.size();
         while (i <= n) {
             size_t comma = te.find(',', i);
@@ -3253,18 +3328,16 @@ int try_parse_headers_locked(HttpConn *conn)
             while (a < b && (te[a] == ' ' || te[a] == '\t')) a++;
             while (b > a && (te[b - 1] == ' ' || te[b - 1] == '\t')) b--;
             if (a == b) return -1;
-            codings.push_back(to_lower_ascii(te.substr(a, b - a)));
+            bool is_ch = iequals_lit(te.data() + a, b - a, "chunked");
+            if (is_ch) any_chunked = true;
+            last_chunked = is_ch;
+            count++;
             if (comma == std::string::npos) break;
             i = comma + 1;
         }
-        if (codings.empty()) return -1;
-        if (codings.back() != "chunked") {
-            /* Non-final chunked (e.g. "chunked, gzip") -> 400; unsupported single coding -> 501 */
-            for (const auto &c : codings)
-                if (c == "chunked") return -1;
-            return -3;
-        }
-        if (codings.size() != 1) return -3;
+        if (!count) return -1;
+        if (!last_chunked) return any_chunked ? -1 : -3;
+        if (count != 1) return -3;
         conn->body_mode = BodyMode::Chunked;
         conn->has_entity_body = true;
         conn->chunk_state = ChunkState::SizeLine;
@@ -3318,7 +3391,7 @@ int64_t wait_left_locked(HttpConn *c, bool want_in, int64_t now)
     return std::max<int64_t>(0, c->wait_since_ms + (int64_t)c->limit_s[wait] * 1000 - now);
 }
 
-void process_conn_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
+void process_conn_rx_locked(HttpConn *conn, AsyncDoneList &done)
 {
     if (conn->closing) return;
 
@@ -3385,7 +3458,7 @@ void process_conn_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
 }
 
 /* Returns true if conn was destroyed, false if kept alive for the next request. */
-bool finish_response_locked(HttpConn *conn, std::vector<AsyncDone> &done)
+bool finish_response_locked(HttpConn *conn, AsyncDoneList &done)
 {
     /* Fail any leftover RecvBody waiters on this finished request */
     while (!conn->body_ops.empty()) {
@@ -3402,12 +3475,21 @@ bool finish_response_locked(HttpConn *conn, std::vector<AsyncDone> &done)
             return true;
         }
         if (conn->fd >= 0) {
-            shutdown(conn->fd, SHUT_WR);
+            { tt::KeepErrno ke; shutdown(conn->fd, SHUT_WR); }
             if (!conn->peer_eof && g_io_running && !g_io_stopping && g_draining_fds.size() < 256) {
-                /* Drain peer bytes after FIN until peer closes (or 2s) so Linux won't RST on late writes. */
-                g_draining_fds[conn->fd] = { mono_ms() + 2000, 0 };
-                conn->fd = -1;
-                wake_io_locked();
+                size_t map_probe = 128;
+                bool probe_ok = true;
+                if (g_draining_fds.size() + 1 >= g_draining_fds.bucket_count()) {
+                    size_t nb = g_draining_fds.bucket_count() ? g_draining_fds.bucket_count() * 2 + 16 : 32;
+                    size_t bbytes = 0;
+                    probe_ok = tt::checked_mul(nb, sizeof(void *), &bbytes) && tt::checked_add(map_probe, bbytes, &map_probe);
+                }
+                if (probe_ok && tt::try_alloc_probe(map_probe)) {
+                    /* Drain peer bytes after FIN until peer closes (or 2s) so Linux won't RST on late writes. */
+                    g_draining_fds[conn->fd] = { mono_ms() + 2000, 0 };
+                    conn->fd = -1;
+                    wake_io_locked();
+                }
             }
         }
         destroy_conn_locked(conn, done);
@@ -3425,6 +3507,7 @@ bool finish_response_locked(HttpConn *conn, std::vector<AsyncDone> &done)
 
 void finish_conn_teardown_locked(HttpConn *conn)
 {
+    tt::KeepErrno ke;
     if (conn->ssl) {
         ERR_clear_error();
         SSL_shutdown(conn->ssl);
@@ -3442,7 +3525,7 @@ void conn_unref_locked(HttpConn *conn)
     if (--conn->refs == 0) delete conn;
 }
 
-void destroy_conn_locked(HttpConn *conn, std::vector<AsyncDone> &done)
+void destroy_conn_locked(HttpConn *conn, AsyncDoneList &done)
 {
     if (conn->closing) return;
     conn->closing = true;
@@ -3481,7 +3564,7 @@ void destroy_conn_locked(HttpConn *conn, std::vector<AsyncDone> &done)
 }
 
 /* Flush pending TX on the I/O thread, executing TLS SSL_write off g_mu so crypto never stalls workers. */
-FlushRes flush_tx_io(HttpConn *conn, std::optional<tt::ScopedLock> &lk, char *io_buf, size_t io_buf_sz, std::vector<AsyncDone> &done)
+FlushRes flush_tx_io(HttpConn *conn, std::optional<tt::ScopedLock> &lk, char *io_buf, size_t io_buf_sz, AsyncDoneList &done)
 {
     if (!conn->ssl) return flush_tx_locked(conn, done);
     conn->refs++;
@@ -3601,6 +3684,23 @@ void accept_on_listener_locked(HttpListener *l)
             conn->tls_hs_want_read = true;
             conn->tls_hs_want_write = false;
         }
+        size_t map_probe = 128;
+        if (g_conns.size() + 1 >= g_conns.bucket_count()) {
+            size_t nb = g_conns.bucket_count() ? g_conns.bucket_count() * 2 + 16 : 32;
+            size_t bbytes = 0;
+            if (!tt::checked_mul(nb, sizeof(void *), &bbytes) || !tt::checked_add(map_probe, bbytes, &map_probe)) {
+                if (conn->ssl) SSL_free(conn->ssl);
+                delete conn;
+                close(cfd);
+                continue;
+            }
+        }
+        if (!tt::try_alloc_probe(map_probe)) {
+            if (conn->ssl) SSL_free(conn->ssl);
+            delete conn;
+            close(cfd);
+            continue;
+        }
         g_conns[conn->conn_id] = conn;
     }
 }
@@ -3623,7 +3723,7 @@ void *io_thread_main(void *)
     std::vector<pollfd> pfds;
     std::vector<int> pfd_kind;       /* 0 = wake, 1 = listener, 2 = conn */
     std::vector<uint64_t> pfd_id;    /* monotonic listener->id / conn->conn_id (H6) */
-    std::vector<AsyncDone> done;
+    AsyncDoneList done;
     /* Reusable heap I/O buffer keeps io_thread_main() stack frame < 4 KiB (H20-S5-01). */
     std::unique_ptr<char[]> io_heap(new (std::nothrow) char[FILE_STREAM_CHUNK]);
     char io_fallback[2048];
@@ -3667,7 +3767,10 @@ void *io_thread_main(void *)
                 if (!c->tx_error && !c->closing && c->tx_needs_file_refill()) {
                     const TxSegment &seg = c->tx_segs.front();
                     size_t want = (size_t)std::min<uint64_t>(seg.file_rem, io_buf_sz);
-                    refills.push_back({ c->conn_id, c->fd, seg.fd, seg.file_off, want });
+                    if (tt::try_vec_grow(refills, refills.size() + 1))
+                        refills.push_back({ c->conn_id, c->fd, seg.fd, seg.file_off, want });
+                    else
+                        has_more_refills = true;
                 }
             }
             if (!refills.empty()) {
@@ -3676,8 +3779,9 @@ void *io_thread_main(void *)
                     lk.reset();
                     struct RefillRes { uint64_t cid; int cfd, ffd; uint64_t off; ssize_t got; tt::TryBuf data; };
                     std::vector<RefillRes> results;
-                    results.reserve(refills.size());
+                    (void)tt::try_vec_grow(results, refills.size());
                     for (const auto &rf : refills) {
+                        if (!tt::try_vec_grow(results, results.size() + 1)) break;
                         RefillRes res{ rf.cid, rf.cfd, rf.ffd, rf.off, -1, tt::TryBuf() };
                         ssize_t got = tt_pread_some(rf.ffd, io_buf, rf.want, rf.off);
                         if (got > 0 && res.data.append(io_buf, (size_t)got)) res.got = got;
@@ -3704,7 +3808,10 @@ void *io_thread_main(void *)
                         if (fr == FlushRes::Pending && c->tx_needs_file_refill()) {
                             const TxSegment &ns = c->tx_segs.front();
                             size_t want = (size_t)std::min<uint64_t>(ns.file_rem, io_buf_sz);
-                            refills.push_back({ c->conn_id, c->fd, ns.fd, ns.file_off, want });
+                            if (tt::try_vec_grow(refills, refills.size() + 1))
+                                refills.push_back({ c->conn_id, c->fd, ns.fd, ns.file_off, want });
+                            else
+                                has_more_refills = true;
                         }
                     }
                     if (!done.empty()) {
@@ -3714,15 +3821,25 @@ void *io_thread_main(void *)
                     }
                 }
                 if (flushed_done) continue;
-                has_more_refills = !refills.empty();
+                has_more_refills = has_more_refills || !refills.empty();
             }
         }
 
-        pfds.push_back({ g_wake_fd, POLLIN, 0 });
-        pfd_kind.push_back(0);
-        pfd_id.push_back(0);
+        auto push_pfd = [&](int fd, short ev, int kind, uint64_t id) -> bool {
+            if (!tt::try_vec_grow(pfds, pfds.size() + 1) ||
+                !tt::try_vec_grow(pfd_kind, pfd_kind.size() + 1) ||
+                !tt::try_vec_grow(pfd_id, pfd_id.size() + 1))
+                return false;
+            pfds.push_back({ fd, ev, 0 });
+            pfd_kind.push_back(kind);
+            pfd_id.push_back(id);
+            return true;
+        };
 
         int poll_ms = has_more_refills ? 0 : -1;
+        if (!push_pfd(g_wake_fd, POLLIN, 0, 0)) {
+            if (poll_ms < 0 || poll_ms > 50) poll_ms = 50;
+        }
         if (g_accept_resume_ms) {
             int64_t left = g_accept_resume_ms - mono_ms();
             if (left > 0) {
@@ -3742,62 +3859,80 @@ void *io_thread_main(void *)
                 } else {
                     int lim = left > INT_MAX ? INT_MAX : (int)left;
                     if (poll_ms < 0 || lim < poll_ms) poll_ms = lim;
-                    pfds.push_back({ it->first, POLLIN, 0 });
-                    pfd_kind.push_back(3);
-                    pfd_id.push_back((uint64_t)(uint32_t)it->first);
+                    if (!push_pfd(it->first, POLLIN, 3, (uint64_t)(uint32_t)it->first)) {
+                        if (poll_ms < 0 || poll_ms > 50) poll_ms = 50;
+                    }
                     ++it;
                 }
             }
         }
         for (HttpListener *l : g_listeners) {
             if (g_accept_resume_ms) break;
-            pfds.push_back({ l->fd, POLLIN, 0 });
-            pfd_kind.push_back(1);
-            pfd_id.push_back(l->id);
+            if (!push_pfd(l->fd, POLLIN, 1, l->id)) {
+                if (poll_ms < 0 || poll_ms > 50) poll_ms = 50;
+                break;
+            }
         }
+        auto conn_want_in = [](const HttpConn *c) -> bool {
+            if (c->peer_eof || c->closing) return false;
+            bool reading_line = (c->req_state == ReqState::ReadingHeaders) ||
+                (c->body_mode == BodyMode::Chunked && !c->body_eof && !c->body_error &&
+                 (c->chunk_state == ChunkState::SizeLine || c->chunk_state == ChunkState::Trailers));
+            if (reading_line) return true;
+            if (!c->body_eof && !c->body_error)
+                return (c->decoded_avail() < BODY_FLOW_HIGH_WATER) && (c->rx_avail() < BODY_FLOW_HIGH_WATER);
+            return c->rx_avail() < BODY_FLOW_HIGH_WATER;
+        };
         std::vector<HttpConn *> expired;
+        bool expired_oom = false;
         const int64_t now_ms = g_conns.empty() ? 0 : mono_ms();
         for (const auto &kv : g_conns) {
             HttpConn *c = kv.second;
             short ev = 0;
-            bool want_in = false;
-            if (!c->peer_eof && !c->closing) {
-                bool reading_line = (c->req_state == ReqState::ReadingHeaders) ||
-                    (c->body_mode == BodyMode::Chunked && !c->body_eof && !c->body_error &&
-                     (c->chunk_state == ChunkState::SizeLine || c->chunk_state == ChunkState::Trailers));
-                if (reading_line) {
-                    want_in = true;
-                } else if (!c->body_eof && !c->body_error) {
-                    want_in = (c->decoded_avail() < BODY_FLOW_HIGH_WATER) && (c->rx_avail() < BODY_FLOW_HIGH_WATER);
-                } else {
-                    /* Keep watching for peer close on idle/active connection without over-buffering */
-                    want_in = (c->rx_avail() < BODY_FLOW_HIGH_WATER);
-                }
-            }
+            bool want_in = conn_want_in(c);
             if (c->ssl && c->tls_handshaking) {
                 want_in = c->tls_hs_want_read || !c->tls_hs_want_write;
                 int64_t left = wait_left_locked(c, true, now_ms);
-                if (left == 0) { expired.push_back(c); continue; }
+                if (left == 0) {
+                    if (tt::try_vec_grow(expired, expired.size() + 1)) expired.push_back(c);
+                    else expired_oom = true;
+                    continue;
+                }
                 if (left > 0 && (poll_ms < 0 || left < poll_ms)) poll_ms = (int)left;
                 if (want_in) ev |= POLLIN;
                 if (c->tls_hs_want_write) ev |= POLLOUT;
             } else {
                 int64_t left = wait_left_locked(c, want_in, now_ms);
-                if (left == 0) { expired.push_back(c); continue; }
+                if (left == 0) {
+                    if (tt::try_vec_grow(expired, expired.size() + 1)) expired.push_back(c);
+                    else expired_oom = true;
+                    continue;
+                }
                 if (left > 0 && (poll_ms < 0 || left < poll_ms)) poll_ms = (int)left;
                 if (want_in && c->ssl && SSL_pending(c->ssl) > 0) poll_ms = 0;
                 bool want_out = c->tx_has_pending() && !c->tx_needs_file_refill() && !c->tx_error && !c->closing;
                 if (want_in || (c->ssl && c->tls_wr_want_rd)) ev |= POLLIN;
                 if ((want_out && !(c->ssl && c->tls_wr_want_rd)) || (c->ssl && c->tls_rd_want_wr)) ev |= POLLOUT;
             }
-            if (ev != 0) {
-                pfds.push_back({ c->fd, ev, 0 });
-                pfd_kind.push_back(2);
-                pfd_id.push_back(c->conn_id);
+            if (ev != 0 && !push_pfd(c->fd, ev, 2, c->conn_id)) {
+                if (poll_ms < 0 || poll_ms > 50) poll_ms = 50;
             }
         }
-        if (!expired.empty()) {
+        if (!expired.empty() || expired_oom) {
             for (HttpConn *c : expired) destroy_conn_locked(c, done);
+            if (expired_oom) {
+                for (;;) {
+                    HttpConn *victim = nullptr;
+                    for (const auto &kv : g_conns) {
+                        HttpConn *c = kv.second;
+                        if (c->closing) continue;
+                        bool wi = (c->ssl && c->tls_handshaking) ? true : conn_want_in(c);
+                        if (wait_left_locked(c, wi, now_ms) == 0) { victim = c; break; }
+                    }
+                    if (!victim) break;
+                    destroy_conn_locked(victim, done);
+                }
+            }
             unlock_and_flush_done(*lk, done);
             continue;
         }
@@ -4125,7 +4260,7 @@ HttpConn *find_conn_by_req_locked(HttpQueue *q, uint64_t req_id)
     return nullptr;
 }
 
-void cancel_queue_ops_locked(HttpQueue *q, void *ov, uint64_t only_issuer, std::vector<AsyncDone> &done, bool &any, bool thread_exit = false)
+void cancel_queue_ops_locked(HttpQueue *q, void *ov, uint64_t only_issuer, AsyncDoneList &done, bool &any, bool thread_exit = false)
 {
     auto sweep = [&](std::deque<PendingOp *> &list, bool check_queue) {
         for (auto it = list.begin(); it != list.end();) {
@@ -4147,6 +4282,7 @@ void cancel_queue_ops_locked(HttpQueue *q, void *ov, uint64_t only_issuer, std::
                     op->sync_list = nullptr;
                     op->sync_done = true;
                     if (op->sync_efd >= 0) {
+                        tt::KeepErrno ke;
                         close(op->sync_efd);
                         op->sync_efd = -1;
                     }
@@ -4173,18 +4309,32 @@ void cancel_queue_ops_locked(HttpQueue *q, void *ov, uint64_t only_issuer, std::
 
 void remove_url_reg_locked(HttpUrlReg *reg, std::vector<int> &fds_to_close)
 {
+    tt::KeepErrno ke;
     g_all_urls.erase(std::remove(g_all_urls.begin(), g_all_urls.end(), reg), g_all_urls.end());
     int lfd = release_listener_locked(reg->listener);
-    if (lfd >= 0) fds_to_close.push_back(lfd);
+    if (lfd >= 0) {
+        if (tt::try_vec_grow(fds_to_close, fds_to_close.size() + 1)) fds_to_close.push_back(lfd);
+        else close(lfd);
+    }
     int lfd6 = release_listener_locked(reg->listener6);
-    if (lfd6 >= 0) fds_to_close.push_back(lfd6);
+    if (lfd6 >= 0) {
+        if (tt::try_vec_grow(fds_to_close, fds_to_close.size() + 1)) fds_to_close.push_back(lfd6);
+        else close(lfd6);
+    }
     delete reg;
 }
 
 void close_fds_sync_locked(const std::vector<int> &fds)
 {
     if (fds.empty()) return;
+    tt::KeepErrno ke;
     if (!g_io_running || pthread_equal(pthread_self(), g_io_thread)) {
+        for (int fd : fds) close(fd);
+        return;
+    }
+    size_t want_fds = 0;
+    if (!tt::checked_add(g_fds_to_close.size(), fds.size(), &want_fds) ||
+        !tt::try_vec_grow(g_fds_to_close, want_fds)) {
         for (int fd : fds) close(fd);
         return;
     }
@@ -4203,7 +4353,7 @@ void maybe_stop_io_thread_locked(std::optional<tt::ScopedLock> &lk);
 void http_queue_last_close(void *data)
 {
     auto *q = (HttpQueue *)data;
-    std::vector<AsyncDone> done;
+    AsyncDoneList done;
     std::vector<int> fds_to_close;
 
     std::optional<tt::ScopedLock> lk(std::in_place, g_mu);
@@ -4220,10 +4370,24 @@ void http_queue_last_close(void *data)
     q->v1_urls.clear();
 
     std::vector<HttpConn *> owned;
-    for (const auto &kv : g_conns)
-        if (kv.second->queue == q) owned.push_back(kv.second);
+    bool owned_oom = false;
+    for (const auto &kv : g_conns) {
+        if (kv.second->queue == q) {
+            if (tt::try_vec_grow(owned, owned.size() + 1)) owned.push_back(kv.second);
+            else { owned_oom = true; break; }
+        }
+    }
     for (HttpConn *c : owned)
         destroy_conn_locked(c, done);
+    if (owned_oom) {
+        for (;;) {
+            HttpConn *victim = nullptr;
+            for (const auto &kv : g_conns)
+                if (kv.second->queue == q) { victim = kv.second; break; }
+            if (!victim) break;
+            destroy_conn_locked(victim, done);
+        }
+    }
 
     q->queued_conns.clear();
     size_t before_q = g_queues.size();
@@ -4258,6 +4422,7 @@ void close_url_group_locked(HttpUrlGroup *g, std::vector<int> &fds_to_close)
  * file-handle chunks streamed in 64 KiB increments via a dup'd fd (no 128 MiB cap or full-file RAM slurp). */
 ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std::deque<TxSegment> &out_segs, uint64_t &out_total)
 {
+    tt::KeepErrno ke;
     out_total = 0;
     if (count > 0 && !chunks_raw) return ERR_INVALID_PARAMETER;
     if (count > 0 && !tt_mem_readable(chunks_raw, (size_t)count * sizeof(HTTP_DATA_CHUNK_)))
@@ -4280,7 +4445,8 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
                         return ERR_NOT_ENOUGH_MEMORY;
                 } else {
                     TxSegment seg;
-                    if (!seg.mem.append(ch.FromMemory.pBuffer, ch.FromMemory.BufferLength))
+                    if (!seg.mem.append(ch.FromMemory.pBuffer, ch.FromMemory.BufferLength) ||
+                        !try_deque_probe(out_segs, 1))
                         return ERR_NOT_ENOUGH_MEMORY;
                     out_segs.push_back(std::move(seg));
                 }
@@ -4326,6 +4492,7 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
                     seg.file_off = off + (uint64_t)got;
                     seg.file_rem = len - (uint64_t)got;
                 }
+                if (!try_deque_probe(out_segs, 1)) return ERR_NOT_ENOUGH_MEMORY;
                 out_segs.push_back(std::move(seg));
             }
         } else if (ch.DataChunkType == ChunkFromFragmentCache || ch.DataChunkType == ChunkFromFragmentCacheEx) {
@@ -4356,6 +4523,8 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
             key = to_lower_ascii(key);
             if (key.empty()) return ERR_INVALID_PARAMETER;
             ULONG ferr = NO_ERROR;
+            TxSegment cached_seg;
+            bool have_cached_seg = false;
             {
                 tt::ScopedLock lk(g_mu);
                 if (q->closed) {
@@ -4379,11 +4548,10 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
                                     if (!out_segs.back().mem.append(it->second.data() + off, (size_t)len))
                                         ferr = ERR_NOT_ENOUGH_MEMORY;
                                 } else {
-                                    TxSegment seg;
-                                    if (!seg.mem.append(it->second.data() + off, (size_t)len))
+                                    if (!cached_seg.mem.append(it->second.data() + off, (size_t)len))
                                         ferr = ERR_NOT_ENOUGH_MEMORY;
                                     else
-                                        out_segs.push_back(std::move(seg));
+                                        have_cached_seg = true;
                                 }
                             }
                         }
@@ -4391,6 +4559,10 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
                 }
             }
             if (ferr != NO_ERROR) return ferr;
+            if (have_cached_seg) {
+                if (!try_deque_probe(out_segs, 1)) return ERR_NOT_ENOUGH_MEMORY;
+                out_segs.push_back(std::move(cached_seg));
+            }
         } else {
             return ERR_NOT_SUPPORTED;
         }
@@ -4401,6 +4573,7 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
 /* Read chunks (FromMemory and FromFileHandle) into fallible TryBuf OUTSIDE g_mu for fragment cache (64 KiB file loop). */
 ULONG gather_data_chunks(USHORT count, const void *chunks_raw, tt::TryBuf &out_body)
 {
+    tt::KeepErrno ke;
     if (count > 0 && !chunks_raw) return ERR_INVALID_PARAMETER;
     if (count > 0 && !tt_mem_readable(chunks_raw, (size_t)count * sizeof(HTTP_DATA_CHUNK_)))
         return ERR_NOACCESS;
@@ -4507,7 +4680,7 @@ bool tt_http_queue_cancel(tt_object *o, void *ov, tt_thread *only)
 {
     HttpQueue *q = queue_of(o);
     if (!q) return false;
-    std::vector<AsyncDone> done;
+    AsyncDoneList done;
     bool any = false;
     uint64_t only_issuer = only ? only->serial : 0;
     tt::ScopedLock lk(g_mu);
@@ -4521,7 +4694,7 @@ void tt_http_thread_gone(tt_thread *t)
 {
     if (!t || !t->serial) return;
     if (__atomic_load_n(&g_http_queue_count, __ATOMIC_ACQUIRE) == 0) return;
-    std::vector<AsyncDone> done;
+    AsyncDoneList done;
     bool any = false;
     tt::ScopedLock lk(g_mu);
     for (HttpQueue *q : g_queues)
@@ -4580,36 +4753,42 @@ static ULONG pack_ssl_binding(const SslCertBinding &b, void *out, ULONG outlen, 
     size_t cid_off = off; if (!tt::checked_add(off, ctl_id_bytes, &off)) return ERR_OUTOFMEMORY;
     size_t cst_off = off; if (!tt::checked_add(off, ctl_st_bytes, &off)) return ERR_OUTOFMEMORY;
     if (off > UINT32_MAX) return ERR_OUTOFMEMORY;
-    if (ret) *ret = (ULONG)off;
-    if (!out || outlen < off) return ERR_INSUFFICIENT_BUFFER;
+    ULONG need = (ULONG)off;
+    if (!out || outlen < off) {
+        if (ret && !tt_poke_copy(ret, &need, sizeof need)) return ERR_NOACCESS;
+        return ERR_INSUFFICIENT_BUFFER;
+    }
+    if (!tt_mem_writable(out, off)) return ERR_NOACCESS;
+    if (ret && !tt_mem_writable(ret, sizeof *ret)) return ERR_NOACCESS;
     BYTE *base = (BYTE *)out;
-    memset(base, 0, off);
+    if (!tt_poke_zero(base, off)) return ERR_NOACCESS;
     SSL_SET_ s = {};
     s.KeyDesc.pIpPort = base + sa_off;
-    memcpy(base + sa_off, sa_raw, sa_len);
+    if (!tt_poke_copy(base + sa_off, sa_raw, sa_len)) return ERR_NOACCESS;
     s.ParamDesc.SslHashLength = (ULONG)b.hash.size();
     if (!b.hash.empty()) {
         s.ParamDesc.pSslHash = base + hash_off;
-        memcpy(base + hash_off, b.hash.data(), b.hash.size());
+        if (!tt_poke_copy(base + hash_off, b.hash.data(), b.hash.size())) return ERR_NOACCESS;
     }
     s.ParamDesc.AppId = b.app_id;
     if (store_bytes) {
         s.ParamDesc.pSslCertStoreName = (WCHAR *)(base + store_off);
-        memcpy(base + store_off, b.store_name.c_str(), store_bytes);
+        if (!tt_poke_copy(base + store_off, b.store_name.c_str(), store_bytes)) return ERR_NOACCESS;
     }
     s.ParamDesc.DefaultCertCheckMode = b.cert_check_mode;
     s.ParamDesc.DefaultRevocationFreshnessTime = b.rev_fresh;
     s.ParamDesc.DefaultRevocationUrlRetrievalTimeout = b.rev_timeout;
     if (ctl_id_bytes) {
         s.ParamDesc.pDefaultSslCtlIdentifier = (WCHAR *)(base + cid_off);
-        memcpy(base + cid_off, b.ctl_id.c_str(), ctl_id_bytes);
+        if (!tt_poke_copy(base + cid_off, b.ctl_id.c_str(), ctl_id_bytes)) return ERR_NOACCESS;
     }
     if (ctl_st_bytes) {
         s.ParamDesc.pDefaultSslCtlStoreName = (WCHAR *)(base + cst_off);
-        memcpy(base + cst_off, b.ctl_store.c_str(), ctl_st_bytes);
+        if (!tt_poke_copy(base + cst_off, b.ctl_store.c_str(), ctl_st_bytes)) return ERR_NOACCESS;
     }
     s.ParamDesc.DefaultFlags = b.default_flags;
-    memcpy(base, &s, sizeof s);
+    if (!tt_poke_copy(base, &s, sizeof s)) return ERR_NOACCESS;
+    if (ret && !tt_poke_copy(ret, &need, sizeof need)) return ERR_NOACCESS;
     return NO_ERROR;
 }
 
@@ -4633,6 +4812,7 @@ static ULONG set_or_update_service_config(HANDLE h, ULONG id, void *info, ULONG 
         for (const auto &e : g_ip_listen_list) {
             if (e == ep) return ERR_ALREADY_EXISTS;
         }
+        if (!tt::try_vec_grow(g_ip_listen_list, g_ip_listen_list.size() + 1)) return ERR_OUTOFMEMORY;
         g_ip_listen_list.push_back(ep);
         return NO_ERROR;
     }
@@ -4676,7 +4856,10 @@ static ULONG set_or_update_service_config(HANDLE h, ULONG id, void *info, ULONG 
             if (g_ssl_certs[i].ep == b.ep) { found_idx = i; break; }
         }
         if (found_idx < g_ssl_certs.size()) g_ssl_certs[found_idx] = std::move(b);
-        else g_ssl_certs.push_back(std::move(b));
+        else {
+            if (!tt::try_vec_grow(g_ssl_certs, g_ssl_certs.size() + 1)) return ERR_OUTOFMEMORY;
+            g_ssl_certs.push_back(std::move(b));
+        }
         return NO_ERROR;
     }
     if (id != HttpServiceConfigUrlAclInfo) return ERR_INVALID_PARAMETER;
@@ -4789,7 +4972,11 @@ static WINAPI ULONG tt_HttpQueryServiceConfiguration(HANDLE h, ULONG id, void *i
     if (ret && !tt_mem_writable(ret, sizeof *ret)) return ERR_NOACCESS;
     if (id == HttpServiceConfigIPListenList) {
         std::vector<BindEndpoint> snap;
-        { tt::ScopedLock lk(g_mu); snap = g_ip_listen_list; }
+        {
+            tt::ScopedLock lk(g_mu);
+            if (!tt::try_vec_grow(snap, g_ip_listen_list.size())) return ERR_OUTOFMEMORY;
+            snap.assign(g_ip_listen_list.begin(), g_ip_listen_list.end());
+        }
         size_t count = snap.size();
         size_t need = 8;
         if (count > 0) {
@@ -4800,16 +4987,22 @@ static WINAPI ULONG tt_HttpQueryServiceConfiguration(HANDLE h, ULONG id, void *i
         } else {
             need = sizeof(IP_LISTEN_QUERY_HDR_);
         }
-        if (ret) *ret = (ULONG)need;
-        if (!out || outlen < need) return ERR_INSUFFICIENT_BUFFER;
-        memset(out, 0, need);
+        ULONG need32 = (ULONG)need;
+        if (!out || outlen < need) {
+            if (ret && !tt_poke_copy(ret, &need32, sizeof need32)) return ERR_NOACCESS;
+            return ERR_INSUFFICIENT_BUFFER;
+        }
+        if (ret && !tt_mem_writable(ret, sizeof *ret)) return ERR_NOACCESS;
+        if (!tt_poke_zero(out, need)) return ERR_NOACCESS;
         ULONG cnt32 = (ULONG)count;
-        memcpy(out, &cnt32, sizeof cnt32);
+        if (!tt_poke_copy(out, &cnt32, sizeof cnt32)) return ERR_NOACCESS;
         for (size_t i = 0; i < count; ++i) {
             uint8_t sa_raw[28];
             size_t slen = pack_ep_win_sockaddr(snap[i], sa_raw);
-            memcpy((BYTE *)out + 8 + i * sizeof(WIN_SOCKADDR_STORAGE_), sa_raw, slen);
+            if (!tt_poke_copy((BYTE *)out + 8 + i * sizeof(WIN_SOCKADDR_STORAGE_), sa_raw, slen))
+                return ERR_NOACCESS;
         }
+        if (ret && !tt_poke_copy(ret, &need32, sizeof need32)) return ERR_NOACCESS;
         return NO_ERROR;
     }
     if (!in || !inlen) return ERR_INVALID_PARAMETER;
@@ -4894,6 +5087,7 @@ static WINAPI ULONG tt_HttpCreateHttpHandle(HANDLE *out_handle, ULONG reserved)
     {
         tt::ScopedLock lk(g_mu);
         if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
+        if (!tt::try_vec_grow(g_queues, g_queues.size() + 1)) return ERR_OUTOFMEMORY;
         o = tt_object_new(TT_OBJ_CUSTOM);
         if (!o) return ERR_OUTOFMEMORY;
         auto *q = new (std::nothrow) HttpQueue();
@@ -4945,6 +5139,9 @@ static WINAPI ULONG tt_HttpAddUrl(HANDLE queue, const WCHAR *url, void *reserved
     if (!q || q->closed) return ERR_INVALID_HANDLE;
     if (q->v2) return ERR_INVALID_PARAMETER;
     if (url_exists_locked(pu.canonical_key)) return ERR_ALREADY_EXISTS;
+    if (!tt::try_vec_grow(q->v1_urls, q->v1_urls.size() + 1) ||
+        !tt::try_vec_grow(g_all_urls, g_all_urls.size() + 1))
+        return ERR_OUTOFMEMORY;
     auto *reg = new (std::nothrow) HttpUrlReg();
     if (!reg) return ERR_OUTOFMEMORY;
     HttpListener *l = nullptr, *l6 = nullptr;
@@ -5004,13 +5201,25 @@ static WINAPI ULONG tt_HttpCreateServerSession(HTTPAPI_VERSION_ v, uint64_t *out
     {
         tt::ScopedLock lk(g_mu);
         if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
+        if (!tt::try_vec_grow(g_sessions, g_sessions.size() + 1)) return ERR_OUTOFMEMORY;
         auto *s = new (std::nothrow) HttpServerSession();
         if (!s) return ERR_OUTOFMEMORY;
         s->id = g_next_id++;
         g_sessions.push_back(s);
         id = s->id;
     }
-    memcpy(out_id, &id, sizeof id);
+    if (!tt_poke_copy(out_id, &id, sizeof id)) {
+        std::optional<tt::ScopedLock> lk(std::in_place, g_mu);
+        if (HttpServerSession *s = find_session_locked(id)) {
+            std::vector<int> fds;
+            while (!s->groups.empty()) close_url_group_locked(s->groups.back(), fds);
+            g_sessions.erase(std::remove(g_sessions.begin(), g_sessions.end(), s), g_sessions.end());
+            delete s;
+            close_fds_sync_locked(fds);
+            maybe_stop_io_thread_locked(lk);
+        }
+        return ERR_NOACCESS;
+    }
     return NO_ERROR;
 }
 
@@ -5128,9 +5337,13 @@ static WINAPI ULONG tt_HttpQueryServerSessionProperty(uint64_t session_id, ULONG
     } else {
         return ERR_INVALID_PARAMETER;
     }
-    if (ret_len) *ret_len = need;
-    if (!info || len < need) return ERR_MORE_DATA;
-    memcpy(info, tmp, need);
+    if (!info || len < need) {
+        if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) return ERR_NOACCESS;
+        return ERR_MORE_DATA;
+    }
+    if (ret_len && !tt_mem_writable(ret_len, sizeof *ret_len)) return ERR_NOACCESS;
+    if (!tt_poke_copy(info, tmp, need)) return ERR_NOACCESS;
+    if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) return ERR_NOACCESS;
     return NO_ERROR;
 }
 
@@ -5152,6 +5365,9 @@ static WINAPI ULONG tt_HttpCreateUrlGroup(uint64_t session_id, uint64_t *out_gro
             tt_set_last_error(0);
             return ERR_INVALID_PARAMETER;
         }
+        if (!tt::try_vec_grow(s->groups, s->groups.size() + 1) ||
+            !tt::try_vec_grow(g_groups, g_groups.size() + 1))
+            return ERR_OUTOFMEMORY;
         auto *g = new (std::nothrow) HttpUrlGroup();
         if (!g) return ERR_OUTOFMEMORY;
         g->id = g_next_id++;
@@ -5160,7 +5376,16 @@ static WINAPI ULONG tt_HttpCreateUrlGroup(uint64_t session_id, uint64_t *out_gro
         g_groups.push_back(g);
         id = g->id;
     }
-    memcpy(out_group_id, &id, sizeof id);
+    if (!tt_poke_copy(out_group_id, &id, sizeof id)) {
+        std::optional<tt::ScopedLock> lk(std::in_place, g_mu);
+        if (HttpUrlGroup *g = find_group_locked(id)) {
+            std::vector<int> fds;
+            close_url_group_locked(g, fds);
+            close_fds_sync_locked(fds);
+            maybe_stop_io_thread_locked(lk);
+        }
+        return ERR_NOACCESS;
+    }
     return NO_ERROR;
 }
 
@@ -5210,6 +5435,9 @@ static WINAPI ULONG tt_HttpAddUrlToUrlGroup(uint64_t group_id, const WCHAR *url,
         return ERR_INVALID_PARAMETER;
     }
     if (url_exists_locked(pu.canonical_key)) return ERR_ALREADY_EXISTS;
+    if (!tt::try_vec_grow(g->urls, g->urls.size() + 1) ||
+        !tt::try_vec_grow(g_all_urls, g_all_urls.size() + 1))
+        return ERR_OUTOFMEMORY;
     auto *reg = new (std::nothrow) HttpUrlReg();
     if (!reg) return ERR_OUTOFMEMORY;
     HttpListener *l = nullptr, *l6 = nullptr;
@@ -5407,9 +5635,13 @@ static WINAPI ULONG tt_HttpQueryUrlGroupProperty(uint64_t group_id, ULONG prop, 
     } else {
         return ERR_INVALID_PARAMETER;   /* incl. Binding: not a documented query property; Win11 -> 87 */
     }
-    if (ret_len) *ret_len = need;
-    if (!info || len < need) return ERR_MORE_DATA;
-    memcpy(info, tmp, need);
+    if (!info || len < need) {
+        if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) return ERR_NOACCESS;
+        return ERR_MORE_DATA;
+    }
+    if (ret_len && !tt_mem_writable(ret_len, sizeof *ret_len)) return ERR_NOACCESS;
+    if (!tt_poke_copy(info, tmp, need)) return ERR_NOACCESS;
+    if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) return ERR_NOACCESS;
     return NO_ERROR;
 }
 
@@ -5496,6 +5728,7 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
             }
         }
 
+        if (!tt::try_vec_grow(g_queues, g_queues.size() + 1)) return ERR_OUTOFMEMORY;
         o = tt_object_new(TT_OBJ_CUSTOM);
         if (!o) return ERR_OUTOFMEMORY;
         auto *q = new (std::nothrow) HttpQueue();
@@ -5541,7 +5774,7 @@ static WINAPI ULONG tt_HttpShutdownRequestQueue(HANDLE queue)
 {
     tt::Ref qobj = get_queue_obj(queue);
     if (!qobj) return ERR_INVALID_HANDLE;
-    std::vector<AsyncDone> done;
+    AsyncDoneList done;
     tt::ScopedLock lk(g_mu);
     HttpQueue *q = queue_of(qobj.get());
     if (!q || q->closed) return ERR_INVALID_HANDLE;
@@ -5649,9 +5882,13 @@ static WINAPI ULONG tt_HttpQueryRequestQueueProperty(HANDLE queue, ULONG prop, v
     } else {
         return ERR_INVALID_PARAMETER;
     }
-    if (ret_len) *ret_len = need;
-    if (!info || len < need) return ERR_MORE_DATA;
-    memcpy(info, tmp, need);
+    if (!info || len < need) {
+        if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) return ERR_NOACCESS;
+        return ERR_MORE_DATA;
+    }
+    if (ret_len && !tt_mem_writable(ret_len, sizeof *ret_len)) return ERR_NOACCESS;
+    if (!tt_poke_copy(info, tmp, need)) return ERR_NOACCESS;
+    if (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)) return ERR_NOACCESS;
     return NO_ERROR;
 }
 
@@ -5662,14 +5899,14 @@ static WINAPI ULONG tt_HttpCancelHttpRequest(HANDLE queue, uint64_t req_id, void
     if (!qobj) return ERR_INVALID_HANDLE;
     if (req_id == HTTP_NULL_ID_) return ERR_CONNECTION_INVALID;
 
-    std::vector<AsyncDone> done;
+    AsyncDoneList done;
     {
         tt::ScopedLock lk(g_mu);
         HttpQueue *q = queue_of(qobj.get());
         if (!q || q->closed) return ERR_INVALID_HANDLE;
         HttpConn *conn = find_conn_by_req_locked(q, req_id);
         if (!conn) return ERR_CONNECTION_INVALID;
-        if (conn->fd >= 0) shutdown(conn->fd, SHUT_RDWR);
+        if (conn->fd >= 0) { tt::KeepErrno ke; shutdown(conn->fd, SHUT_RDWR); }
         destroy_conn_locked(conn, done);
         wait_flush_barrier_locked();
         unlock_and_flush_done(lk, done);
@@ -5717,7 +5954,7 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
         ULONG err = pack_http_request_locked(conn, flags, req_buf, req_buf_len, bytes);
         lk.unlock();
         if (err == ERR_NOACCESS) return ERR_NOACCESS;
-        if (bytes_returned) memcpy(bytes_returned, &bytes, sizeof bytes);
+        if (bytes_returned && !tt_poke_copy(bytes_returned, &bytes, sizeof bytes)) return ERR_NOACCESS;
         if (ov) {
             if (err == NO_ERROR) {
                 tt_overlapped_start(ov);
@@ -5741,7 +5978,7 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
             return ERR_NOACCESS;
         }
         lk.unlock();
-        if (bytes_returned) memcpy(bytes_returned, &bytes, sizeof bytes);
+        if (bytes_returned && !tt_poke_copy(bytes_returned, &bytes, sizeof bytes)) return ERR_NOACCESS;
         if (ov) {
             if (err == NO_ERROR) {
                 tt_overlapped_start(ov);
@@ -5756,6 +5993,7 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
 
     /* Nothing ready yet: pend (async) or block (sync) */
     if (ov) {
+        if (!try_deque_probe(q->recv_ops, 1)) return ERR_OUTOFMEMORY;
         auto *op = new (std::nothrow) PendingOp();
         if (!op) return ERR_OUTOFMEMORY;
         if (!init_pending_ov_locked(ov)) {
@@ -5786,7 +6024,10 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
     op->buf = req_buf;
     op->buf_len = req_buf_len;
     op->issuer = tt_issuer();
-    enqueue_sync_op_locked(op, q->recv_ops, sync_undo);
+    if (!enqueue_sync_op_locked(op, q->recv_ops, sync_undo)) {
+        delete op;
+        return ERR_OUTOFMEMORY;
+    }
     ULONG out_bytes = 0;
     ULONG err = wait_sync_op_unlock(op, sync_undo, lk, &out_bytes);
     if (bytes_returned && (err == NO_ERROR || err == ERR_MORE_DATA))
@@ -5817,7 +6058,7 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
     if (!pending_op) return ERR_OUTOFMEMORY;
     tt::UnwindUndo sync_undo(nullptr, sync_op_undo, true);
 
-    std::vector<AsyncDone> done;
+    AsyncDoneList done;
     std::optional<tt::ScopedLock> lk(std::in_place, g_mu);
     if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
     HttpQueue *q = queue_of(qobj.get());
@@ -5846,7 +6087,12 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
                 conn->decoded_off -= taken_copy.size();
                 memcpy(&conn->decoded_body[conn->decoded_off], taken_copy.data(), taken_copy.size());
             } else {
-                conn->decoded_body.insert(conn->decoded_off, taken_copy.data(), taken_copy.size());
+                size_t want_sz = 0;
+                if (tt::checked_add(conn->decoded_body.size(), taken_copy.size(), &want_sz) &&
+                    tt::try_str_reserve(conn->decoded_body, want_sz))
+                    conn->decoded_body.insert(conn->decoded_off, taken_copy.data(), taken_copy.size());
+                else
+                    conn->body_error = true;
             }
         }
     };
@@ -5878,7 +6124,7 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
             wake_io_locked();
             unlock_and_flush_done(*lk, done);
             ULONG got = (ULONG)pre_written;
-            if (bytes_returned) memcpy(bytes_returned, &got, sizeof got);
+            if (bytes_returned && !tt_poke_copy(bytes_returned, &got, sizeof got)) return ERR_NOACCESS;
             if (ov) {
                 tt_overlapped_start(ov);
                 tt_overlapped_complete(qobj.get(), ov, 0, got, true);
@@ -5895,7 +6141,7 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
             unlock_and_flush_done(*lk, done);
             if (bytes_returned) {
                 ULONG z = 0;
-                memcpy(bytes_returned, &z, sizeof z);
+                if (!tt_poke_copy(bytes_returned, &z, sizeof z)) return ERR_NOACCESS;
             }
             return ERR_HANDLE_EOF;
         }
@@ -5903,6 +6149,12 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
 
     /* Wait for more body bytes from the client socket (incremental FILL_BUFFER keeps pre_written, H2) */
     if (ov) {
+        if (!try_deque_probe(conn->body_ops, 1)) {
+            restore_consumed();
+            wake_io_locked();
+            unlock_and_flush_done(*lk, done);
+            return ERR_OUTOFMEMORY;
+        }
         if (!init_pending_ov_locked(ov)) {
             restore_consumed();
             wake_io_locked();
@@ -5937,7 +6189,13 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
     op->buf_len = buf_len;
     op->buf_written = pre_written;
     op->issuer = tt_issuer();
-    enqueue_sync_op_locked(op, conn->body_ops, sync_undo);
+    if (!enqueue_sync_op_locked(op, conn->body_ops, sync_undo)) {
+        delete op;
+        restore_consumed();
+        wake_io_locked();
+        unlock_and_flush_done(*lk, done);
+        return ERR_OUTOFMEMORY;
+    }
     wake_io_locked();
     if (!done.empty()) {
         unlock_and_flush_done(*lk, done);
@@ -6102,7 +6360,7 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     if (!pending_op) return ERR_OUTOFMEMORY;
     tt::UnwindUndo sync_undo(nullptr, sync_op_undo, true);
 
-    std::vector<AsyncDone> done;
+    AsyncDoneList done;
     std::optional<tt::ScopedLock> lk(std::in_place, g_mu);
     if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
     HttpQueue *q = queue_of(qobj.get());
@@ -6112,22 +6370,28 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     if (!conn || conn->req_state != ReqState::Active) return ERR_CONNECTION_INVALID;
 
     bool early_close = !more_data && !conn->body_eof;
-    if (disconnect || caller_close || close_for_framing || early_close)
-        conn->close_after_response = true;
     if (early_close && !force_close) {
         /* Early response before request body EOF closes the socket; replace any Connection headers with Connection: close (SIB-H14C-4). */
+        static const char kConnClose[] = "Connection: close\r\n";
+        size_t need_wire = 0;
+        if (!tt::checked_add(wire.size(), sizeof(kConnClose) - 1, &need_wire) ||
+            !tt::try_str_reserve(wire, need_wire))
+            return ERR_NOT_ENOUGH_MEMORY;
         for (auto it = conn_hdr_spans.rbegin(); it != conn_hdr_spans.rend(); ++it) {
             wire.erase(it->first, it->second);
             hdr_end -= it->second;
         }
-        static const char kConnClose[] = "Connection: close\r\n";
         wire.insert(hdr_end, kConnClose, sizeof(kConnClose) - 1);
         if (!tt::checked_add((uint64_t)wire.size(), body_total, &total_wire64))
             return ERR_NOT_ENOUGH_MEMORY;
         total_wire = (ULONG)std::min<uint64_t>(total_wire64, UINT32_MAX);
     }
+    if (!try_deque_probe(conn->tx_segs, body_segs.size() + 1))
+        return ERR_NOT_ENOUGH_MEMORY;
     if (!conn->tx_append_mem(wire.data(), wire.size()))
         return ERR_NOT_ENOUGH_MEMORY;
+    if (disconnect || caller_close || close_for_framing || early_close)
+        conn->close_after_response = true;
     for (auto &seg : body_segs) conn->tx_segs.push_back(std::move(seg));
     body_segs.clear();
     conn->disconnect_after_tx = disconnect || conn->close_after_response;
@@ -6143,7 +6407,7 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
 
     if (fr == FlushRes::DestroyedOk || fr == FlushRes::Drained || conn->tx_flushed >= end_seq) {
         unlock_and_flush_done(*lk, done);
-        if (bytes_sent) memcpy(bytes_sent, &total_wire, sizeof total_wire);
+        if (bytes_sent && !tt_poke_copy(bytes_sent, &total_wire, sizeof total_wire)) return ERR_NOACCESS;
         if (ov) {
             tt_overlapped_start(ov);
             tt_overlapped_complete(qobj.get(), ov, 0, total_wire, true);
@@ -6153,6 +6417,11 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
 
     /* Remaining bytes queued for POLLOUT on I/O thread */
     if (ov) {
+        if (!try_deque_probe(conn->tx_ops, 1)) {
+            wake_io_locked();
+            unlock_and_flush_done(*lk, done);
+            return ERR_OUTOFMEMORY;
+        }
         if (!init_pending_ov_locked(ov)) {
             wake_io_locked();
             unlock_and_flush_done(*lk, done);
@@ -6182,7 +6451,12 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     op->tx_target_bytes = total_wire;
     op->tx_end_seq = end_seq;
     op->issuer = tt_issuer();
-    enqueue_sync_op_locked(op, conn->tx_ops, sync_undo);
+    if (!enqueue_sync_op_locked(op, conn->tx_ops, sync_undo)) {
+        delete op;
+        wake_io_locked();
+        unlock_and_flush_done(*lk, done);
+        return ERR_OUTOFMEMORY;
+    }
     wake_io_locked();
     /* Flush any prior async completions BEFORE blocking (M2) */
     if (!done.empty()) {
@@ -6231,7 +6505,7 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     if (!pending_op) return ERR_OUTOFMEMORY;
     tt::UnwindUndo sync_undo(nullptr, sync_op_undo, true);
 
-    std::vector<AsyncDone> done;
+    AsyncDoneList done;
     std::optional<tt::ScopedLock> lk(std::in_place, g_mu);
     if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
     HttpQueue *q = queue_of(qobj.get());
@@ -6241,6 +6515,8 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     if (!conn || conn->req_state != ReqState::SendingMore)
         return conn ? ERR_INVALID_PARAMETER : ERR_CONNECTION_INVALID;
 
+    if (!try_deque_probe(conn->tx_segs, body_segs.size()))
+        return ERR_NOT_ENOUGH_MEMORY;
     if (disconnect) conn->disconnect_after_tx = true;
     if (!more_data) conn->req_state = ReqState::Finishing;
     for (auto &seg : body_segs) conn->tx_segs.push_back(std::move(seg));
@@ -6256,7 +6532,7 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
 
     if (fr == FlushRes::DestroyedOk || fr == FlushRes::Drained || conn->tx_flushed >= end_seq) {
         unlock_and_flush_done(*lk, done);
-        if (bytes_sent) memcpy(bytes_sent, &total_body, sizeof total_body);
+        if (bytes_sent && !tt_poke_copy(bytes_sent, &total_body, sizeof total_body)) return ERR_NOACCESS;
         if (ov) {
             tt_overlapped_start(ov);
             tt_overlapped_complete(qobj.get(), ov, 0, total_body, true);
@@ -6265,6 +6541,11 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     }
 
     if (ov) {
+        if (!try_deque_probe(conn->tx_ops, 1)) {
+            wake_io_locked();
+            unlock_and_flush_done(*lk, done);
+            return ERR_OUTOFMEMORY;
+        }
         if (!init_pending_ov_locked(ov)) {
             wake_io_locked();
             unlock_and_flush_done(*lk, done);
@@ -6294,7 +6575,12 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     op->tx_target_bytes = total_body;
     op->tx_end_seq = end_seq;
     op->issuer = tt_issuer();
-    enqueue_sync_op_locked(op, conn->tx_ops, sync_undo);
+    if (!enqueue_sync_op_locked(op, conn->tx_ops, sync_undo)) {
+        delete op;
+        wake_io_locked();
+        unlock_and_flush_done(*lk, done);
+        return ERR_OUTOFMEMORY;
+    }
     wake_io_locked();
     if (!done.empty()) {
         unlock_and_flush_done(*lk, done);
@@ -6331,9 +6617,22 @@ static WINAPI ULONG tt_HttpAddFragmentToCache(HANDLE queue, const WCHAR *url_pre
         HttpQueue *q = queue_of(qobj.get());
         if (!q || q->closed) return ERR_INVALID_HANDLE;
         auto existing = q->fragment_cache.find(key);
-        size_t old_sz = (existing != q->fragment_cache.end()) ? existing->second.size() : 0;
-        q->fragment_cache_bytes = (q->fragment_cache_bytes - old_sz) + body.size();
-        q->fragment_cache[key] = std::move(body);
+        if (existing == q->fragment_cache.end()) {
+            size_t map_probe = 128;
+            size_t nb = q->fragment_cache.bucket_count() ? q->fragment_cache.bucket_count() * 2 + 16 : 32;
+            size_t bbytes = 0;
+            if (!tt::checked_add(map_probe, key.size() + 1, &map_probe) ||
+                !tt::checked_mul(nb, sizeof(void *), &bbytes) ||
+                !tt::checked_add(map_probe, bbytes, &map_probe) ||
+                !tt::try_alloc_probe(map_probe))
+                return ERR_OUTOFMEMORY;
+            q->fragment_cache_bytes += body.size();
+            q->fragment_cache.emplace(std::move(key), std::move(body));
+        } else {
+            size_t old_sz = existing->second.size();
+            q->fragment_cache_bytes = (q->fragment_cache_bytes - old_sz) + body.size();
+            existing->second = std::move(body);
+        }
     }
 
     if (ov) {
@@ -6357,10 +6656,7 @@ static WINAPI ULONG tt_HttpReadFragmentFromCache(HANDLE queue, const WCHAR *url_
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
 
     HTTP_BYTE_RANGE_ br{ 0, HTTP_BYTE_RANGE_TO_EOF_ };
-    if (byte_range) {
-        if (!tt_mem_readable(byte_range, sizeof br)) return ERR_NOACCESS;
-        memcpy(&br, byte_range, sizeof br);
-    }
+    if (byte_range && !tt_peek_copy(&br, byte_range, sizeof br)) return ERR_NOACCESS;
 
     key = to_lower_ascii(key);
 
@@ -6390,20 +6686,23 @@ static WINAPI ULONG tt_HttpReadFragmentFromCache(HANDLE queue, const WCHAR *url_
     }
 
     if (eof) {
-        if (bytes_read) *bytes_read = 0;
+        ULONG z = 0;
+        if (bytes_read && !tt_poke_copy(bytes_read, &z, sizeof z)) return ERR_NOACCESS;
         return ERR_HANDLE_EOF;
     }
     if (oom) return ERR_NOT_ENOUGH_MEMORY;
     if (more_data) {
-        if (bytes_read) *bytes_read = need;
+        if (bytes_read && !tt_poke_copy(bytes_read, &need, sizeof need)) return ERR_NOACCESS;
         if (ov) {
             tt_overlapped_start(ov);
             tt_overlapped_complete(qobj.get(), ov, ST_BUFFER_OVERFLOW, need, false);
         }
         return ERR_MORE_DATA;
     }
-    if (need > 0) memcpy(buf, slice.data(), need);
-    if (bytes_read) *bytes_read = need;
+    if (need > 0 && !tt_mem_writable(buf, need)) return ERR_NOACCESS;
+    if (bytes_read && !tt_mem_writable(bytes_read, sizeof *bytes_read)) return ERR_NOACCESS;
+    if (need > 0 && !tt_poke_copy(buf, slice.data(), need)) return ERR_NOACCESS;
+    if (bytes_read && !tt_poke_copy(bytes_read, &need, sizeof need)) return ERR_NOACCESS;
     if (ov) {
         tt_overlapped_start(ov);
         tt_overlapped_complete(qobj.get(), ov, 0, need, true);
@@ -6475,7 +6774,7 @@ static WINAPI ULONG tt_HttpReceiveClientCertificate(HANDLE queue, uint64_t conn_
     if (cert_info && cert_info_size && !tt_mem_writable(cert_info, cert_info_size)) return ERR_NOACCESS;
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
 
-    bool found = false, has_cert = false;
+    bool found = false, has_cert = false, oom = false;
     ULONG cert_flags = 0;
     std::vector<uint8_t> cert_der;
     {
@@ -6488,25 +6787,34 @@ static WINAPI ULONG tt_HttpReceiveClientCertificate(HANDLE queue, uint64_t conn_
             found = true;
             HttpConn *c = it->second;
             if (c->is_https && c->has_client_cert && !c->client_cert_der.empty()) {
-                has_cert = true;
-                cert_flags = c->client_cert_flags;
-                cert_der = c->client_cert_der;
+                if (!tt::try_vec_grow(cert_der, c->client_cert_der.size())) {
+                    oom = true;
+                } else {
+                    has_cert = true;
+                    cert_flags = c->client_cert_flags;
+                    cert_der.assign(c->client_cert_der.begin(), c->client_cert_der.end());
+                }
             }
         }
     }
+    if (oom) return ERR_OUTOFMEMORY;
     if (!found) return ERR_CONNECTION_INVALID;
     if (!has_cert) {
-        if (bytes_received) *bytes_received = 0;
+        ULONG z = 0;
+        if (bytes_received && !tt_poke_copy(bytes_received, &z, sizeof z)) return ERR_NOACCESS;
         return ERR_FILE_NOT_FOUND;
     }
 
     size_t need = 0;
     if (!tt::checked_add(sizeof(HTTP_SSL_CLIENT_CERT_INFO_), cert_der.size(), &need) || need > UINT32_MAX)
         return ERR_OUTOFMEMORY;
+    ULONG need32 = (ULONG)need;
     if (!cert_info || cert_info_size < need) {
-        if (bytes_received) *bytes_received = (ULONG)need;
+        if (bytes_received && !tt_poke_copy(bytes_received, &need32, sizeof need32)) return ERR_NOACCESS;
         return ERR_MORE_DATA;
     }
+    if (!tt_mem_writable(cert_info, need)) return ERR_NOACCESS;
+    if (bytes_received && !tt_mem_writable(bytes_received, sizeof *bytes_received)) return ERR_NOACCESS;
 
     HTTP_SSL_CLIENT_CERT_INFO_ info{};
     info.CertFlags = cert_flags;
@@ -6514,9 +6822,10 @@ static WINAPI ULONG tt_HttpReceiveClientCertificate(HANDLE queue, uint64_t conn_
     info.pCertEncoded = (BYTE *)cert_info + sizeof(HTTP_SSL_CLIENT_CERT_INFO_);
     info.Token = nullptr;
     info.CertDeniedByMapper = FALSE;
-    memcpy(cert_info, &info, sizeof info);
-    memcpy((BYTE *)cert_info + sizeof(HTTP_SSL_CLIENT_CERT_INFO_), cert_der.data(), cert_der.size());
-    if (bytes_received) *bytes_received = (ULONG)need;
+    if (!tt_poke_copy(cert_info, &info, sizeof info)) return ERR_NOACCESS;
+    if (!tt_poke_copy((BYTE *)cert_info + sizeof(HTTP_SSL_CLIENT_CERT_INFO_), cert_der.data(), cert_der.size()))
+        return ERR_NOACCESS;
+    if (bytes_received && !tt_poke_copy(bytes_received, &need32, sizeof need32)) return ERR_NOACCESS;
     if (ov) {
         tt_overlapped_start(ov);
         tt_overlapped_complete(qobj.get(), ov, 0, (DWORD)need, true);
@@ -6547,6 +6856,7 @@ static WINAPI ULONG tt_HttpWaitForDemandStart(HANDLE queue, void *ov)
         return NO_ERROR;
     }
     if (ov) {
+        if (!try_deque_probe(q->demand_ops, 1)) return ERR_OUTOFMEMORY;
         auto *op = new (std::nothrow) PendingOp();
         if (!op) return ERR_OUTOFMEMORY;
         if (!init_pending_ov_locked(ov)) {
@@ -6568,7 +6878,10 @@ static WINAPI ULONG tt_HttpWaitForDemandStart(HANDLE queue, void *ov)
     op->queue_obj = qobj.get();
     op->queue = q;
     op->issuer = tt_issuer();
-    enqueue_sync_op_locked(op, q->demand_ops, sync_undo);
+    if (!enqueue_sync_op_locked(op, q->demand_ops, sync_undo)) {
+        delete op;
+        return ERR_OUTOFMEMORY;
+    }
     return wait_sync_op_unlock(op, sync_undo, lk);
 }
 
@@ -6590,6 +6903,7 @@ static WINAPI ULONG tt_HttpWaitForDisconnectEx(HANDLE queue, uint64_t conn_id, U
     HttpConn *conn = (cit != g_conns.end() && cit->second && !cit->second->closing) ? cit->second : nullptr;
     if (!conn) return ERR_CONNECTION_INVALID;
     if (ov) {
+        if (!try_deque_probe(conn->disc_ops, 1)) return ERR_OUTOFMEMORY;
         auto *op = new (std::nothrow) PendingOp();
         if (!op) return ERR_OUTOFMEMORY;
         if (!init_pending_ov_locked(ov)) {
@@ -6611,7 +6925,10 @@ static WINAPI ULONG tt_HttpWaitForDisconnectEx(HANDLE queue, uint64_t conn_id, U
     op->queue_obj = qobj.get();
     op->queue = q;
     op->issuer = tt_issuer();
-    enqueue_sync_op_locked(op, conn->disc_ops, sync_undo);
+    if (!enqueue_sync_op_locked(op, conn->disc_ops, sync_undo)) {
+        delete op;
+        return ERR_OUTOFMEMORY;
+    }
     return wait_sync_op_unlock(op, sync_undo, lk);
 }
 
@@ -6673,7 +6990,7 @@ static ULONG delegate_request_impl(HANDLE src_queue, HANDLE dst_queue, uint64_t 
     if (req_id == HTTP_NULL_ID_) return ERR_CONNECTION_INVALID;
     if (flags != 0) return ERR_INVALID_PARAMETER;
 
-    std::vector<AsyncDone> done;
+    AsyncDoneList done;
     tt::ScopedLock lk(g_mu);
     if (!g_server_init_count) return ERR_DLL_INIT_FAILED;
     HttpQueue *src_q = queue_of(src_obj.get());
@@ -6747,7 +7064,8 @@ static WINAPI ULONG tt_HttpFindUrlGroupId(const WCHAR *url, HANDLE queue, uint64
 {
     if (!out_group_id) return ERR_INVALID_PARAMETER;
     if (!tt_mem_writable(out_group_id, sizeof *out_group_id)) return ERR_NOACCESS;
-    *out_group_id = 0;
+    uint64_t zero = 0;
+    if (!tt_poke_copy(out_group_id, &zero, sizeof zero)) return ERR_NOACCESS;
     if (!url || !queue) return ERR_INVALID_PARAMETER;
     ParsedUrl parsed;
     ULONG pe = parse_url_prefix(url, parsed, true);
@@ -6770,7 +7088,7 @@ static WINAPI ULONG tt_HttpFindUrlGroupId(const WCHAR *url, HANDLE queue, uint64
         }
     }
     if (!found) return ERR_FILE_NOT_FOUND;
-    *out_group_id = found;
+    if (!tt_poke_copy(out_group_id, &found, sizeof found)) return ERR_NOACCESS;
     return NO_ERROR;
 }
 
