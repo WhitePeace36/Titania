@@ -394,31 +394,38 @@ struct nosuspend_region {
 static inline nosuspend_region region_save(void)
 {
     nosuspend_region r = { tt_nosuspend, tt_ns_blocked, tt_blocked_futex, tt_srw_writer, tt_srw_writer_lock };
-    tt_nosuspend = tt_ns_blocked = 0;
-    tt_blocked_futex = 0;
-    tt_srw_writer = NULL;
-    tt_srw_writer_lock = NULL;
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (r.futex)
-        syscall(SYS_futex, (uint32_t *)(r.futex & ~(uintptr_t)1u), (r.futex & 1u) ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
     if (r.srw_writer) {
         __atomic_add_fetch(r.srw_writer, 1u, __ATOMIC_SEQ_CST);
         if (r.srw_lock &&
             syscall(SYS_futex, r.srw_lock, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, 1u /* SRW_BIT_EXCL */) == 0)
             syscall(SYS_futex, r.srw_lock, FUTEX_WAKE_BITSET_PRIVATE, 0x7FFFFFFF, NULL, NULL, 2u /* SRW_BIT_SHARED */);
     }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_srw_writer = NULL;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_srw_writer_lock = NULL;
+    tt_blocked_futex = 0;
+    tt_ns_blocked = 0;
+    if (r.futex)
+        syscall(SYS_futex, (uint32_t *)(r.futex & ~(uintptr_t)1u), (r.futex & 1u) ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_nosuspend = 0;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     return r;
 }
 static inline void region_restore(const nosuspend_region &r, bool same_frame)
 {
+    tt_nosuspend = r.count;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (same_frame) {
-        if (r.srw_writer) __atomic_sub_fetch(r.srw_writer, 1u, __ATOMIC_SEQ_CST);
         tt_srw_writer_lock = r.srw_lock;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_srw_writer = r.srw_writer;
         tt_blocked_futex = r.futex;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (r.srw_writer) __atomic_sub_fetch(r.srw_writer, 1u, __ATOMIC_SEQ_CST);
     }
-    tt_nosuspend = r.count;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_ns_blocked = r.blocked;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
 }
@@ -1310,11 +1317,13 @@ static void **program_return_slot(tt_thread *t, uintptr_t sp, uintptr_t after = 
      * jumps back here). */
     if (sigsetjmp(jb, 1) == 0) {
         tt_unwind_guard = &jb;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         ret_walk w = { NULL, 0, after, false };
         _Unwind_Backtrace(ret_frame, &w);
         if (w.slot && (uintptr_t)w.slot >= sp && (uintptr_t)w.slot < bound_hi && !((uintptr_t)w.slot & 3)
             && (program_code((uintptr_t)*w.slot) || (on_sys && tt_addr_in_builtin_stub32(*w.slot)) || (after && tt_code_is_titania(*w.slot)) || *w.slot == (void *)tt_pe_ret_tramp || (*w.slot && *w.slot == (void *)tt_stack_overflow_magic()))) found = w.slot;
     }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_unwind_guard = outer;
     return found;
 }

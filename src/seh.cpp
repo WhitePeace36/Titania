@@ -2097,31 +2097,38 @@ struct nosuspend_region {
 static inline nosuspend_region region_save(void)
 {
     nosuspend_region r = { tt_nosuspend, tt_ns_blocked, tt_blocked_futex, tt_srw_writer, tt_srw_writer_lock };
-    tt_nosuspend = tt_ns_blocked = 0;
-    tt_blocked_futex = 0;
-    tt_srw_writer = NULL;
-    tt_srw_writer_lock = NULL;
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (r.futex)
-        syscall(SYS_futex, (uint32_t *)(r.futex & ~(uintptr_t)1u), (r.futex & 1u) ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
     if (r.srw_writer) {
         __atomic_add_fetch(r.srw_writer, 1u, __ATOMIC_SEQ_CST);
         if (r.srw_lock &&
             syscall(SYS_futex, r.srw_lock, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, 1u /* SRW_BIT_EXCL */) == 0)
             syscall(SYS_futex, r.srw_lock, FUTEX_WAKE_BITSET_PRIVATE, 0x7FFFFFFF, NULL, NULL, 2u /* SRW_BIT_SHARED */);
     }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_srw_writer = NULL;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_srw_writer_lock = NULL;
+    tt_blocked_futex = 0;
+    tt_ns_blocked = 0;
+    if (r.futex)
+        syscall(SYS_futex, (uint32_t *)(r.futex & ~(uintptr_t)1u), (r.futex & 1u) ? FUTEX_WAKE : FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_nosuspend = 0;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     return r;
 }
 static inline void region_restore(const nosuspend_region &r, bool same_frame)
 {
+    tt_nosuspend = r.count;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (same_frame) {
-        if (r.srw_writer) __atomic_sub_fetch(r.srw_writer, 1u, __ATOMIC_SEQ_CST);
         tt_srw_writer_lock = r.srw_lock;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_srw_writer = r.srw_writer;
         tt_blocked_futex = r.futex;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (r.srw_writer) __atomic_sub_fetch(r.srw_writer, 1u, __ATOMIC_SEQ_CST);
     }
-    tt_nosuspend = r.count;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_ns_blocked = r.blocked;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
 }
@@ -3561,6 +3568,7 @@ static void **program_return_slot(tt_thread *t, DWORD64 sp, uintptr_t after = 0)
      * jumps back here). */
     if (sigsetjmp(jb, 1) == 0) {
         tt_unwind_guard = &jb;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         ret_walk w = { NULL, 0, after };
         _Unwind_Backtrace(ret_frame, &w);
         /* on this thread's stack, above the interrupted code's frames, and what it holds is a return into the program */
@@ -3568,6 +3576,7 @@ static void **program_return_slot(tt_thread *t, DWORD64 sp, uintptr_t after = 0)
             if (program_code_addr((DWORD64)*w.slot) || (after && tt_code_is_titania(*w.slot)) || *w.slot == (void *)tt_pe_ret_tramp || (*w.slot && *w.slot == (void *)tt_stack_overflow_magic())) found = w.slot;
         }
     }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_unwind_guard = outer;
     return found;
 }
@@ -5046,7 +5055,15 @@ void tt_fault_gp(void *ucv, uint16_t err)
     if (!gs) return;
     DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP];
     bool known = is_known_code_signal(pc, false);
-    if (!known && tt_vm_program_prot((const void *)pc) < 0) return;
+    if (!known) {
+        extern __thread int tt_in_fault_handler;
+        tt_in_fault_handler++;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        int prot = tt_vm_program_prot((const void *)pc);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_in_fault_handler--;
+        if (prot < 0) return;
+    }
     siginfo_t si;
     memset(&si, 0, sizeof si);
     si.si_signo = SIGSEGV; si.si_code = SI_KERNEL;
@@ -5330,9 +5347,11 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
     sigjmp_buf jb; sigjmp_buf *prev = tt_unwind_guard;
     if (!sigsetjmp(jb, 1)) {
         tt_unwind_guard = &jb;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         _Unwind_Backtrace(host_frame, &w);
         if (pe_thread && w.found) pe_frames(ctx, line, &len, (int)sizeof line, true);
     }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_unwind_guard = prev;
     tt_log("%s\n", line);
     alarm(0);

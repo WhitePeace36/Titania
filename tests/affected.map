@@ -21396,3 +21396,8 @@ src/d3d10.cpp                         ^test_h38_p1_d3d10_cmp_1440\b
 src/d3dcompiler.cpp                   ^test_h38_p1_d3d10_cmp_1440\b
 src/d3d10_effect_ifaces.h             ^(test_h38_p1_d3d10_cmp_1440|d3d10|d3dcompiler)\b
 tests/test_h38_p1_d3d10_cmp_1440.c    ^test_h38_p1_d3d10_cmp_1440\b
+
+# test_p0_sigfence_seh_1440: SIB-SIGFENCE-2 region_save/restore, SIB-SIGFENCE-8 tt_unwind_guard, H34-DLK-01 tt_fault_gp
+src/seh.cpp                           ^test_p0_sigfence_seh_1440\b
+src/seh32.cpp                         ^test_p0_sigfence_seh_1440\b
+tests/test_p0_sigfence_seh_1440.c     ^test_p0_sigfence_seh_1440\b
