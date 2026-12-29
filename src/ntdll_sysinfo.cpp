@@ -34,6 +34,7 @@
 #include "util/guest_copy.h"
 #include "util/fd_io.h"
 #include "util/guid.h"
+#include "util/keep_errno.h"
 #include "util/pe_view.h"
 #include "util/proc_numbers.h"
 #include "util/secureboot.h"
@@ -139,6 +140,65 @@ NTSTATUS processor_info(void *buf, ULONG len, ULONG *ret, USHORT arch)
     return ST_SUCCESS;
 }
 
+static void read_vmstat_faults(unsigned long long *pgfault_out, unsigned long long *pgmajfault_out)
+{
+    tt::KeepErrno keep_err;
+    alignas(8) static uint64_t vmstat_fd;
+    int fd = tt_proc_kept_fd(&vmstat_fd, "/proc/vmstat");
+    if (fd < 0) return;
+    char buf[8192];
+    size_t have = 0;
+    off_t off = 0;
+    unsigned got = 0;
+    for (bool eof = false; got != 3u && !eof; ) {
+        ssize_t r;
+        do { r = pread(fd, buf + have, sizeof buf - 1 - have, off); } while (r < 0 && errno == EINTR);
+        if (r > 0) { have += (size_t)r; off += r; }
+        else {
+            if (!have) return;
+            buf[have++] = '\n';
+            eof = true;
+        }
+        char *s = buf, *e;
+        while (got != 3u && (e = (char *)memchr(s, '\n', (size_t)(buf + have - s)))) {
+            size_t len = (size_t)(e - s);
+            if (!(got & 1u) && len > 8 && !memcmp(s, "pgfault ", 8)) {
+                const char *d = s + 8;
+                while (d < e && (*d == ' ' || *d == '\t')) d++;
+                unsigned long long x = 0;
+                for (; d < e && *d >= '0' && *d <= '9'; d++) x = x * 10 + (unsigned)(*d - '0');
+                *pgfault_out = x;
+                got |= 1u;
+            } else if (!(got & 2u) && len > 11 && !memcmp(s, "pgmajfault ", 11)) {
+                const char *d = s + 11;
+                while (d < e && (*d == ' ' || *d == '\t')) d++;
+                unsigned long long x = 0;
+                for (; d < e && *d >= '0' && *d <= '9'; d++) x = x * 10 + (unsigned)(*d - '0');
+                *pgmajfault_out = x;
+                got |= 2u;
+            }
+            s = e + 1;
+        }
+        have = (size_t)(buf + have - s);
+        if (have >= sizeof buf - 1) {
+            have = 0;
+            while (!eof) {
+                ssize_t sr;
+                do { sr = pread(fd, buf, sizeof buf - 1, off); } while (sr < 0 && errno == EINTR);
+                if (sr <= 0) { eof = true; break; }
+                off += sr;
+                if (char *nl = (char *)memchr(buf, '\n', (size_t)sr)) {
+                    have = (size_t)(buf + sr - (nl + 1));
+                    memmove(buf, nl + 1, have);
+                    break;
+                }
+            }
+            continue;
+        }
+        memmove(buf, s, have);
+    }
+}
+
 /* SYSTEM_PERFORMANCE_INFORMATION: 312 bytes (Win7) .. 376 bytes (0x178, Win10/11); report 0x178 on short buffer, what
  * was written (up to 0x178) on success (Win11 26100: not 312 for a 328-byte buffer) */
 NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
@@ -173,15 +233,7 @@ NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
     while (commit > p && !__atomic_compare_exchange_n(&peak, &p, commit, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
     tt_wr32_le(b + 32 + 6 * 4, commit > p ? commit : p);                           /* PeakCommitment */
     unsigned long long pgfault = 0, pgmajfault = 0;
-    if (FILE *f = fopen("/proc/vmstat", "re")) {
-        char line[128];
-        int got = 0;
-        while (got < 2 && fgets(line, sizeof line, f)) {
-            if (!strncmp(line, "pgfault ", 8)) { pgfault = strtoull(line + 8, NULL, 10); got++; }
-            else if (!strncmp(line, "pgmajfault ", 11)) { pgmajfault = strtoull(line + 11, NULL, 10); got++; }
-        }
-        fclose(f);
-    }
+    read_vmstat_faults(&pgfault, &pgmajfault);
     tt_wr32_le(b + 32 + 7 * 4, (ULONG)pgfault);                                    /* PageFaults */
     ULONG maj = (ULONG)pgmajfault;
     tt_wr32_le(b + 32 + 12 * 4, maj);                                              /* PagesRead */

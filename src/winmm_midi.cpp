@@ -65,6 +65,8 @@ using namespace tt_wmm;
 
 namespace {
 
+#define TT_NOSP __attribute__((no_stack_protector))
+
 typedef UINT MMRESULT;
 constexpr MMRESULT MMSYSERR_NOERROR = 0, MMSYSERR_BADDEVICEID = 2, MMSYSERR_NOMEM = 7, MMSYSERR_INVALHANDLE = 5, MMSYSERR_NODRIVER = 6,
     MMSYSERR_NOTSUPPORTED = 8, MMSYSERR_INVALFLAG = 10, MMSYSERR_INVALPARAM = 11, MIDIERR_UNPREPARED = 64, MIDIERR_STILLPLAYING = 65, MIDIERR_NOTREADY = 67;
@@ -791,13 +793,13 @@ void ensure_ports_locked()
     }
 }
 
-UINT num_out_devs()
+WINAPI __attribute__((noinline)) UINT num_out_devs()
 {
     tt::ScopedLock l(ports_lock);
     ensure_ports_locked();
     return (UINT)out_ports.size();
 }
-UINT num_in_devs()
+WINAPI __attribute__((noinline)) UINT num_in_devs()
 {
     tt::ScopedLock l(ports_lock);
     ensure_ports_locked();
@@ -908,7 +910,7 @@ void callback(MidiOut *o, UINT msg, DWORD_PTR p1)
 void alsa_send_bytes(MidiOut *o, const uint8_t *buf, size_t len);
 void deliver_virtual_short(DWORD msg, int depth = 0);
 void deliver_virtual_long(const uint8_t *data, DWORD len);
-MMRESULT midi_out_short_impl(HANDLE h, DWORD msg, int depth = 0);
+WINAPI __attribute__((noinline)) MMRESULT midi_out_short_impl(HANDLE h, DWORD msg, int depth = 0);
 struct MidiIn;
 
 /* a short message with running status resolved; system common/realtime messages do nothing on a synth. Called with g.lock held. */
@@ -988,7 +990,7 @@ bool check_callback(DWORD_PTR cb, DWORD flags)
 }
 
 /* the device a handle or device ID stands for; false: neither */
-bool resolve(HANDLE h, UINT *dev)
+WINAPI __attribute__((noinline)) bool resolve(HANDLE h, UINT *dev)
 {
     {
         tt::ScopedLock l(g.lock);
@@ -1293,7 +1295,7 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
 static pthread_mutex_t g_midi_conn_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::pair<HANDLE, HANDLE>> g_midi_conns;
 
-MMRESULT close_handle(HANDLE h, bool is_stream = false)
+WINAPI __attribute__((noinline)) MMRESULT close_handle(HANDLE h, bool is_stream = false)
 {
     /* Fast path for midiOutClose on a busy stream: avoid transiently setting closing=true
      * while buffers remain queued. */
@@ -1708,7 +1710,7 @@ void fill_in_caps(UINT dev, MIDIINCAPSW_ *c)
     }
 }
 
-bool resolve_in(HANDLE h, UINT *dev)
+WINAPI __attribute__((noinline)) bool resolve_in(HANDLE h, UINT *dev)
 {
     {
         tt::ScopedLock l(in_lock);
@@ -1719,10 +1721,23 @@ bool resolve_in(HANDLE h, UINT *dev)
     return false;
 }
 
-MMRESULT midi_out_short_impl(HANDLE h, DWORD msg, int depth)
+WINAPI __attribute__((noinline)) bool midi_out_handle_valid(HANDLE h)
+{
+    tt::ScopedLock l(g.lock);
+    return find_locked(h) != nullptr;
+}
+
+WINAPI __attribute__((noinline)) MMRESULT midi_out_short_impl(HANDLE h, DWORD msg, int depth)
 {
     DWORD resolved = msg;
     bool is_virtual = false;
+    {
+        tt::ScopedLock l(g.lock);
+        MidiOut *o = find_locked(h);
+        if (!o) return MMSYSERR_INVALHANDLE;
+        if (o->kind == PORT_SYNTH)
+            return send_short(o, &o->running, msg);
+    }
     {
         MidiOutUse u(h);
         MidiOut *o = u.get();
@@ -1762,7 +1777,7 @@ MMRESULT midi_out_short_impl(HANDLE h, DWORD msg, int depth)
 
 /* ================================================================ midiOut */
 
-static WINAPI UINT tt_midiOutGetNumDevs(void) { return num_out_devs(); }
+static WINAPI TT_NOSP UINT tt_midiOutGetNumDevs(void) { return num_out_devs(); }
 static WINAPI MMRESULT tt_midiOutGetDevCapsW(UINT_PTR id, MIDIOUTCAPSW_ *caps, UINT size)
 {
     if (!size) return MMSYSERR_NOERROR;
@@ -1800,9 +1815,10 @@ static WINAPI MMRESULT tt_midiOutOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_
     if (!check_callback(cb, flags)) return MMSYSERR_INVALPARAM;
     return open_handle(out, id, cb, inst, flags, false);
 }
-static WINAPI MMRESULT tt_midiOutClose(HANDLE h) { return close_handle(h); }
-static WINAPI MMRESULT tt_midiOutShortMsg(HANDLE h, DWORD msg)
+static WINAPI TT_NOSP MMRESULT tt_midiOutClose(HANDLE h) { return close_handle(h); }
+static WINAPI TT_NOSP MMRESULT tt_midiOutShortMsg(HANDLE h, DWORD msg)
 {
+    if (__builtin_expect(!h, 0)) return MMSYSERR_INVALHANDLE;
     return midi_out_short_impl(h, msg);
 }
 static WINAPI MMRESULT tt_midiOutPrepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT size)
@@ -1948,26 +1964,27 @@ static WINAPI MMRESULT tt_midiOutGetID(HANDLE h, UINT *id)
     *id = o->dev;
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_midiOutMessage(HANDLE h, UINT msg, DWORD_PTR a, DWORD_PTR b)
+static WINAPI TT_NOSP MMRESULT tt_midiOutMessage(HANDLE h, UINT msg, DWORD_PTR a, DWORD_PTR b)
 {
+    (void)msg; (void)a; (void)b;
     UINT dev;
     if (!resolve(h, &dev)) return MMSYSERR_INVALHANDLE;
     return MMSYSERR_NOTSUPPORTED;   /* no driver-specific messages */
 }
 /* the synth keeps every patch loaded: no MIDICAPS_CACHE, so caching is not supported (Windows) */
-static WINAPI MMRESULT tt_midiOutCachePatches(HANDLE h, UINT bank, WORD *patches, UINT flags)
+static WINAPI TT_NOSP MMRESULT tt_midiOutCachePatches(HANDLE h, UINT bank, WORD *patches, UINT flags)
 {
     (void)bank;
     if (flags > 4 /* MIDI_CACHE_QUERY */) return MMSYSERR_INVALFLAG;
     if (!patches) return MMSYSERR_INVALPARAM;
-    return MidiOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
+    return h && midi_out_handle_valid(h) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
 }
-static WINAPI MMRESULT tt_midiOutCacheDrumPatches(HANDLE h, UINT patch, WORD *keys, UINT flags)
+static WINAPI TT_NOSP MMRESULT tt_midiOutCacheDrumPatches(HANDLE h, UINT patch, WORD *keys, UINT flags)
 {
     (void)patch;
     if (flags > 4 /* MIDI_CACHE_QUERY */) return MMSYSERR_INVALFLAG;
     if (!keys) return MMSYSERR_INVALPARAM;
-    return MidiOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
+    return h && midi_out_handle_valid(h) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
 }
 /* MIDI through connections: supports HMIDIIN -> HMIDIOUT and HMIDIOUT -> HMIDIOUT */
 static WINAPI MMRESULT tt_midiConnect(HANDLE in, HANDLE out, void *reserved)
@@ -2004,7 +2021,7 @@ static WINAPI MMRESULT tt_midiDisconnect(HANDLE in, HANDLE out, void *reserved)
 
 /* ================================================================ midiIn */
 
-static WINAPI UINT tt_midiInGetNumDevs(void) { return num_in_devs(); }
+static WINAPI TT_NOSP UINT tt_midiInGetNumDevs(void) { return num_in_devs(); }
 static WINAPI MMRESULT tt_midiInGetDevCapsW(UINT_PTR id, MIDIINCAPSW_ *caps, UINT size)
 {
     if (!size) return MMSYSERR_NOERROR;
@@ -2287,7 +2304,7 @@ static WINAPI MMRESULT tt_midiInGetID(HANDLE h, UINT *id)
     *id = m->dev;
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_midiInMessage(HANDLE h, UINT msg, DWORD_PTR a, DWORD_PTR b)
+static WINAPI TT_NOSP MMRESULT tt_midiInMessage(HANDLE h, UINT msg, DWORD_PTR a, DWORD_PTR b)
 {
     (void)msg; (void)a; (void)b;
     UINT dev = 0;
@@ -2309,7 +2326,7 @@ static WINAPI MMRESULT tt_midiStreamOpen(HANDLE *out, UINT *id, DWORD n, DWORD_P
     if (!check_callback(cb, flags)) return MMSYSERR_INVALPARAM;
     return open_handle(out, *id, cb, inst, flags, true);
 }
-static WINAPI MMRESULT tt_midiStreamClose(HANDLE h)
+static WINAPI TT_NOSP MMRESULT tt_midiStreamClose(HANDLE h)
 {
     return close_handle(h, true);
 }

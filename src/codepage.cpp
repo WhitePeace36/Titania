@@ -1433,7 +1433,7 @@ static WINAPI BOOL tt_SetConsoleOutputCP(UINT cp)
     tt_console_cp_io(true, nullptr, &cp);
     return TRUE;
 }
-unsigned tt_console_cp(bool output)
+__attribute__((no_stack_protector)) unsigned tt_console_cp(bool output)
 {
     UINT cp = 0;
     if (tt_console_cp_io(output, &cp, nullptr) && cp) return cp;

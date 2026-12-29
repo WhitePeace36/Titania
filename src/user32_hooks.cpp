@@ -25,6 +25,8 @@
 #include <new>
 #include <optional>
 
+#define TT_NOSP __attribute__((no_stack_protector))
+
 typedef LRESULT (WINAPI *HOOKPROC_)(int, WPARAM, LPARAM);
 struct KBDLLHOOKSTRUCT_ { DWORD vkCode, scanCode, flags, time; ULONG_PTR dwExtraInfo; };
 struct MSLLHOOKSTRUCT_ { POINT pt; DWORD mouseData, flags, time; ULONG_PTR dwExtraInfo; };
@@ -137,7 +139,8 @@ static void hooks_reap(void)
                 changed = true;
             }
             if (st == HOOK_DEAD) {
-                *p = h->next; h->next = gone; gone = h;
+                __atomic_store_n(p, h->next, __ATOMIC_RELEASE);
+                h->next = gone; gone = h;
                 changed = true;
             } else {
                 p = &h->next;
@@ -195,10 +198,14 @@ static hook_frame *ensure_frames(void)
     return f;
 }
 /* (or in the room below it, where an overflow leaves hooks: bug, SKV-2) */
-static bool on_stack(uintptr_t sp)
+static WINAPI __attribute__((noinline, cold)) uintptr_t stack_room_low_cold(uintptr_t lo, uintptr_t sp)
+{
+    return tt_stack_room_low(lo, sp);
+}
+static inline bool on_stack(uintptr_t sp)
 {
     const uintptr_t lo = tt_stack_low(tt_teb());
-    return sp < TEB_FIELD(uintptr_t, TEB_StackBase) && (sp >= lo || sp >= tt_stack_room_low(lo, sp));
+    return sp < TEB_FIELD(uintptr_t, TEB_StackBase) && (__builtin_expect(sp >= lo, 1) || sp >= stack_room_low_cold(lo, sp));
 }
 static void frame_drop(int i)   /* and the hook's hold */
 {
@@ -207,16 +214,24 @@ static void frame_drop(int i)   /* and the hook's hold */
     memmove(&frames[i], &frames[i + 1], (size_t)(nframes - i) * sizeof frames[0]);
     hook_put(h);
 }
-static void frames_unwound(uintptr_t sp)
+static WINAPI __attribute__((noinline, cold)) void frame_drop_cold(int i)
+{
+    frame_drop(i);
+}
+static WINAPI TT_NOSP void frames_unwound(uintptr_t sp)
 {
     if (!frames || !on_stack(sp)) return;
     for (int i = nframes - 1; i >= 0; i--)
-        if (on_stack(frames[i].sp) && (frames[i].sp <= sp || *frames[i].mark != frames[i].serial)) { frame_drop(i); i = nframes; }   /* (a DllMain may have called hooks) */
+        if (on_stack(frames[i].sp) && __builtin_expect(frames[i].sp <= sp || *frames[i].mark != frames[i].serial, 0)) {
+            frame_drop_cold(i);
+            i = nframes;   /* (a DllMain may have called hooks) */
+        }
 }
-static const hook_frame *current_frame(uintptr_t sp)
+static inline const hook_frame *current_frame(uintptr_t sp)
 {
     if (!frames) return NULL;
-    for (int i = nframes - 1; i >= 0; i--) if (!on_stack(sp) || on_stack(frames[i].sp)) return &frames[i];
+    const bool sp_on = on_stack(sp);
+    for (int i = nframes - 1; i >= 0; i--) if (!sp_on || on_stack(frames[i].sp)) return &frames[i];
     return NULL;
 }
 /* HCBT_CREATEWND for a hook of the other kind (SetWindowsHookExA / W): the create structure's strings in its kind. What a
@@ -416,24 +431,24 @@ static bool ll_call(int id, UINT msg, const void *data)
     }
     return h && ll_invoke(h, 0 /* HC_ACTION */, msg, data) != 0;
 }
-__attribute__((noinline)) bool tt_user32::ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt)
+__attribute__((noinline)) TT_NOSP bool tt_user32::ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt)
 {
     KBDLLHOOKSTRUCT_ k = { vk, scan, (ext ? 0x1u : 0) | (in_send_input ? 0x10u /* LLKHF_INJECTED */ : 0) | (alt ? 0x20u : 0) | (down ? 0 : 0x80u),
                            msg_time(), in_send_input ? injected_extra : 0 };
     return ll_call(WH_KEYBOARD_LL_, down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP), &k);
 }
-__attribute__((noinline)) bool tt_user32::ll_mouse_eaten(UINT msg, POINT pt, WORD data)
+__attribute__((noinline)) TT_NOSP bool tt_user32::ll_mouse_eaten(UINT msg, POINT pt, WORD data)
 {
     MSLLHOOKSTRUCT_ m = { pt, (DWORD)data << 16, in_send_input ? 1u /* LLMHF_INJECTED */ : 0, msg_time(), in_send_input ? injected_extra : 0 };
     return ll_call(WH_MOUSE_LL_, msg, &m);
 }
-extern "C" bool tt_user_remote_ll_key(UINT msg, DWORD vk, DWORD scan, DWORD flags, DWORD time_ms, uint64_t extra)
+extern "C" TT_NOSP bool tt_user_remote_ll_key(UINT msg, DWORD vk, DWORD scan, DWORD flags, DWORD time_ms, uint64_t extra)
 {
     if (!hooked(WH_KEYBOARD_LL_)) return false;
     KBDLLHOOKSTRUCT_ k = { vk, scan, flags, time_ms ? time_ms : msg_time(), (ULONG_PTR)extra };
     return ll_call(WH_KEYBOARD_LL_, msg, &k);
 }
-extern "C" bool tt_user_remote_ll_mouse(UINT msg, LONG x, LONG y, DWORD mouse_data, DWORD flags, DWORD time_ms, uint64_t extra)
+extern "C" TT_NOSP bool tt_user_remote_ll_mouse(UINT msg, LONG x, LONG y, DWORD mouse_data, DWORD flags, DWORD time_ms, uint64_t extra)
 {
     if (!hooked(WH_MOUSE_LL_)) return false;
     MSLLHOOKSTRUCT_ m = { { x, y }, mouse_data, flags, time_ms ? time_ms : msg_time(), (ULONG_PTR)extra };
@@ -511,7 +526,7 @@ static tt_thread *thread_by_id(DWORD tid, bool pin = true)
     return t;
 }
 static HANDLE hook_fail(DWORD err) { tt_set_last_error(err); return NULL; }
-static HANDLE set_hook(int id, void *fn, HINSTANCE mod, DWORD tid, bool unicode)
+static WINAPI __attribute__((noinline)) HANDLE set_hook(int id, void *fn, HINSTANCE mod, DWORD tid, bool unicode)
 {
     /* Windows' order: the module, the hook type, journal hooks, the procedure, the thread, then the type's scope */
     auto gmhe = TT_BUILTIN_FN("kernel32", GetModuleHandleExW, BOOL, DWORD, LPCWSTR, HMODULE *);
@@ -549,16 +564,17 @@ static HANDLE set_hook(int id, void *fn, HINSTANCE mod, DWORD tid, bool unicode)
         handle = h->handle = (HANDLE)(uintptr_t)(0x10000000u | (++hook_serial & 0x0FFFFFFF));   /* not reused soon: a stale handle finds nothing */
         tt_hook **p = &hook_list;
         if (!target) while (*p && (*p)->target) p = &(*p)->next;
-        h->next = *p; *p = h;
+        __atomic_store_n(&h->next, *p, __ATOMIC_RELAXED);
+        __atomic_store_n(p, h, __ATOMIC_RELEASE);
         mask_update_locked();
     }
     TT_TRACE("SetWindowsHookEx(%d, %p, tid %u) -> %p\n", id, fn, tid, handle);
     if (mod) tt_set_last_error(0);   /* as Windows: only with a module */
     return handle;
 }
-static WINAPI HANDLE tt_SetWindowsHookExW(int id, void *fn, HINSTANCE m, DWORD tid) { return set_hook(id, fn, m, tid, true); }
-static WINAPI HANDLE tt_SetWindowsHookExA(int id, void *fn, HINSTANCE m, DWORD tid) { return set_hook(id, fn, m, tid, false); }
-static WINAPI HANDLE tt_SetWindowsHookExAW(int id, void *fn, HINSTANCE m, DWORD tid, DWORD flags) { return set_hook(id, fn, m, tid, !(flags & 2 /* HF_ANSI */)); }
+static WINAPI TT_NOSP HANDLE tt_SetWindowsHookExW(int id, void *fn, HINSTANCE m, DWORD tid) { return set_hook(id, fn, m, tid, true); }
+static WINAPI TT_NOSP HANDLE tt_SetWindowsHookExA(int id, void *fn, HINSTANCE m, DWORD tid) { return set_hook(id, fn, m, tid, false); }
+static WINAPI TT_NOSP HANDLE tt_SetWindowsHookExAW(int id, void *fn, HINSTANCE m, DWORD tid, DWORD flags) { return set_hook(id, fn, m, tid, !(flags & 2 /* HF_ANSI */)); }
 static WINAPI BOOL tt_UnhookWindowsHookEx(HANDLE hh)
 {
     hooks_reap();   /* (a hook whose thread ended is gone already) */
@@ -617,13 +633,8 @@ static __attribute__((noinline)) LRESULT call_next_cwp(tt_hook *n, int code, WPA
     c.lParam = (LPARAM)next_buf;
     return hook_invoke(n, code, wp, (LPARAM)&c, unicode, src, sz, is_copydata);
 }
-static WINAPI LRESULT tt_CallNextHookEx(HANDLE hh, int code, WPARAM wp, LPARAM lp)
+static WINAPI __attribute__((noinline)) LRESULT call_next_hook_chain(const hook_frame *f, int code, WPARAM wp, LPARAM lp)
 {
-    (void)hh;
-    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
-    frames_unwound(sp);
-    const hook_frame *f = current_frame(sp);
-    if (!f) { tt_set_last_error(1404 /* ERROR_INVALID_HOOK_HANDLE */); return 0; }
     tt_hook *cur = f->hook;
     tt_thread *me = tt_ensure_thread();
     tt_hook *n;
@@ -640,6 +651,16 @@ static WINAPI LRESULT tt_CallNextHookEx(HANDLE hh, int code, WPARAM wp, LPARAM l
     }
     if (n->owner != me && !tt_mem_readable((const void *)lp, n->id == WH_KEYBOARD_LL_ ? sizeof(KBDLLHOOKSTRUCT_) : sizeof(MSLLHOOKSTRUCT_))) { hook_put(n); return 0; }
     return ll_invoke(n, code, wp, (const void *)lp);
+}
+static WINAPI TT_NOSP LRESULT tt_CallNextHookEx(HANDLE hh, int code, WPARAM wp, LPARAM lp)
+{
+    (void)hh;
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    frames_unwound(sp);
+    const hook_frame *f = current_frame(sp);
+    if (__builtin_expect(!f, 0)) { tt_set_last_error(1404 /* ERROR_INVALID_HOOK_HANDLE */); return 0; }
+    if (__builtin_expect(!__atomic_load_n(&f->hook->next, __ATOMIC_ACQUIRE), 1)) return 0;
+    return call_next_hook_chain(f, code, wp, lp);
 }
 
 /* ------------------------------------------------------------------ the callers' helpers */
@@ -944,7 +965,7 @@ __attribute__((noinline)) bool tt_user32::input_hook_eats(const MSG *m, bool rem
     call_hooks(WH_CBT_, HCBT_KEYSKIPPED_, vk, lp);
     return true;
 }
-__attribute__((noinline)) bool tt_user32::cbt_refuses_activation(HWND h, bool mouse)
+__attribute__((noinline)) TT_NOSP bool tt_user32::cbt_refuses_activation(HWND h, bool mouse)
 {
     CBTACTIVATESTRUCT_ a = { mouse, active_hwnd };
     return call_hooks(WH_CBT_, HCBT_ACTIVATE_, (WPARAM)h, (LPARAM)&a) != 0;
@@ -959,7 +980,6 @@ static bool have_hook(int id)
     tt_thread *me = tt_ensure_thread();
     return (thread_mask_for_self(me) & HOOK_BIT(id)) != 0;
 }
-#define TT_NOSP __attribute__((no_stack_protector))
 static WINAPI __attribute__((noinline, cold)) BOOL call_msg_filter_slow(MSG *msg, int code, bool write_back)
 {
     if (!have_hook(WH_SYSMSGFILTER_) && !have_hook(WH_MSGFILTER_)) return FALSE;
