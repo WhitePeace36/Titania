@@ -23,6 +23,7 @@
 #include "util/sid.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "security_internal.h"
 #include <pthread.h>
 #include <stdarg.h>
@@ -39,32 +40,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-
-namespace {
-template <class U>
-struct TrySharedAlloc {
-    using value_type = U;
-    void *buf;
-    explicit TrySharedAlloc(void *b) noexcept : buf(b) {}
-    template <class V> TrySharedAlloc(const TrySharedAlloc<V> &o) noexcept : buf(o.buf) {}
-    U *allocate(size_t n) noexcept {
-        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64 bytes");
-        static_assert(alignof(U) <= alignof(void *), "shared_ptr control block over-aligned");
-        return n == 1 ? static_cast<U *>(buf) : nullptr;
-    }
-    void deallocate(U *p, size_t) noexcept { free(p); }
-    template <class V> bool operator==(const TrySharedAlloc<V> &o) const noexcept { return buf == o.buf; }
-    template <class V> bool operator!=(const TrySharedAlloc<V> &o) const noexcept { return buf != o.buf; }
-};
-template <class T, class... Args>
-std::shared_ptr<T> try_shared(Args &&...args) noexcept {
-    void *cb = malloc(64);
-    if (!cb) return nullptr;
-    T *p = new (std::nothrow) T(std::forward<Args>(args)...);
-    if (!p) { free(cb); return nullptr; }
-    return std::shared_ptr<T>(p, std::default_delete<T>(), TrySharedAlloc<char>(cb));
-}
-}
 
 extern int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args);
 
@@ -2455,7 +2430,7 @@ static WINAPI HRESULT tt_LdapOpenObject2(const WCHAR *szDomainName, const WCHAR 
     (void)szDn; (void)pCredentials;
     if (!ppLdapHandle || !tt_mem_writable(ppLdapHandle, sizeof(*ppLdapHandle))) return E_POINTER_;
     *ppLdapHandle = nullptr;
-    auto sp = try_shared<AdsLdpSession>();
+    auto sp = tt::try_make_shared<AdsLdpSession>();
     if (!sp) return E_OUTOFMEMORY_;
     if (szServerName) read_wstr(szServerName, sp->server, 512);
     if (szDomainName) read_wstr(szDomainName, sp->domain, 512);
@@ -3520,7 +3495,7 @@ static std::shared_ptr<SchemaCacheObj> get_or_create_schema(const std::u16string
         pthread_mutex_unlock(&g_schema_mu);
         return sp;
     }
-    auto sp = try_shared<SchemaCacheObj>();
+    auto sp = tt::try_make_shared<SchemaCacheObj>();
     if (!sp) { pthread_mutex_unlock(&g_schema_mu); return nullptr; }
     sp->server = key;
     g_schemas_by_server[key] = sp;
@@ -4179,7 +4154,7 @@ static WINAPI HRESULT tt_ADSIOpenDSObject(const WCHAR *pszDNName, const WCHAR *p
 
     std::unique_ptr<AdsiObjectHandle> obj(new (std::nothrow) AdsiObjectHandle());
     if (!obj) return E_OUTOFMEMORY_;
-    obj->sess = try_shared<AdsLdpSession>();
+    obj->sess = tt::try_make_shared<AdsLdpSession>();
     if (!obj->sess) return E_OUTOFMEMORY_;
     obj->sess->server = srv.empty() ? local_computer_dns() : srv;
     obj->sess->port = port;

@@ -26,6 +26,7 @@
 #include "cab.h"
 #include "util/endian.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include <algorithm>
 #include <errno.h>
 #include <fcntl.h>
@@ -40,34 +41,6 @@
 #include <unordered_map>
 
 namespace msi {
-
-template <class T>
-struct MsiPatchCtrlAlloc {
-    using value_type = T;
-    void *buf = nullptr;
-    MsiPatchCtrlAlloc() noexcept = default;
-    explicit MsiPatchCtrlAlloc(void *p) noexcept : buf(p) {}
-    template <class U>
-    MsiPatchCtrlAlloc(const MsiPatchCtrlAlloc<U> &o) noexcept : buf(o.buf) {}
-    T *allocate(size_t n) noexcept {
-        static_assert(sizeof(T) <= 64 && alignof(T) <= 8, "shared_ptr control block exceeds 64B");
-        (void)n;
-        return static_cast<T *>(buf);
-    }
-    void deallocate(T *p, size_t) noexcept { free(p); }
-    template <class U> bool operator==(const MsiPatchCtrlAlloc<U> &o) const noexcept { return buf == o.buf; }
-    template <class U> bool operator!=(const MsiPatchCtrlAlloc<U> &o) const noexcept { return buf != o.buf; }
-};
-
-template <class T, class... Args>
-static std::shared_ptr<T> patch_make_shared(Args &&...args)
-{
-    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
-    if (!raw) return {};
-    void *cb = malloc(64);
-    if (!cb) { delete raw; return {}; }
-    return std::shared_ptr<T>(raw, std::default_delete<T>{}, MsiPatchCtrlAlloc<T>(cb));
-}
 
 static inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
 static inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
@@ -264,7 +237,7 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
                     for (size_t k = 0; k < cols.size(); k++) if (cols[k].type & T_KEY) { sn += u'.'; sn += rec[k].str(); }
                     auto it = ss.streams.find(sn);
                     if (it != ss.streams.end()) {
-                        auto b = patch_make_shared<Blob>();
+                        auto b = tt::try_make_shared<Blob>();
                         if (!b) return ERROR_NOT_ENOUGH_MEMORY;
                         if (stg.read_stream(it->second, b->data)) { rec[i] = Field::of(sn); blobs.push_back({ sn, b }); }
                     }
@@ -379,7 +352,7 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
                 else for (size_t c = 0; c < cols.size(); c++) if (present[c] && !(cols[c].type & T_KEY)) row->v[at[c]] = rec[c];
             } else {
                 if (!(mask & 1)) met |= XE_UPDATEMISSINGROW;
-                auto r = patch_make_shared<Row>();
+                auto r = tt::try_make_shared<Row>();
                 if (!r) return ERROR_NOT_ENOUGH_MEMORY;
                 r->v.resize(t->cols.size());
                 for (size_t c = 0; c < cols.size(); c++) r->v[at[c]] = rec[c];
@@ -424,7 +397,7 @@ static UINT transform_view_apply(Database *db, const Storage &stg, uint32_t sidx
     std::vector<std::shared_ptr<Row>> emitted;
     bool emit_oom = false;
     auto emit = [&](const ustr &tab, const ustr &col, const ustr &row, const ustr &data, const ustr &cur) {
-        auto r = patch_make_shared<Row>();
+        auto r = tt::try_make_shared<Row>();
         if (!r) { emit_oom = true; return; }
         r->temporary = true;
         r->v = { Field::of(tab), Field::of(col), Field::of(row), Field::of(data), Field::of(cur) };
@@ -840,7 +813,7 @@ static bool build_stored_cab_blob(const std::vector<PatchedFileData> &items, std
         cab_sz > UINT32_MAX || !tt::try_alloc_probe(cab_sz))
         return false;
 
-    auto blob = patch_make_shared<Blob>();
+    auto blob = tt::try_make_shared<Blob>();
     if (!blob) return false;
     blob->data.assign(cab_sz, 0);
     uint8_t *b = blob->data.data();
@@ -1339,7 +1312,7 @@ static UINT apply_patch(Package *p, const PatchFile &pf, const ustr &path, bool 
                 db->run_locked(u"UPDATE `File` SET `Sequence` = ? WHERE `File` = ?", prm.get(), nullptr);
                 dseq++;
             }
-            auto mrow = patch_make_shared<Row>();
+            auto mrow = tt::try_make_shared<Row>();
             if (!mrow) return 14 /* ERROR_OUTOFMEMORY */;
             mrow->v.resize(m->cols.size());
             mrow->v[cd] = Field::of(next_disk++);
@@ -1519,7 +1492,7 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
                 std::vector<Field> keys;
                 for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) keys.push_back(a.second[c]);
                 if (keys.empty() || t->find(keys)) continue;
-                auto row = patch_make_shared<Row>();
+                auto row = tt::try_make_shared<Row>();
                 if (!row) return ERROR_NOT_ENOUGH_MEMORY;
                 row->v = a.second;
                 t->add_row(row);

@@ -19,6 +19,7 @@
 #include "util/xattr_copy.h"
 #include "util/home_dir.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include <cstddef>
 #include <cstdlib>
 #include <list>
@@ -224,32 +225,6 @@ static bool looks_like_short_comp(const char *comp, size_t cl)
     if (!tilde || tilde == comp || tilde + 1 >= comp + cl) return false;
     return isdigit((unsigned char)tilde[1]) != 0;
 }
-template <class U>
-struct PreallocCbAlloc {
-    using value_type = U;
-    void *cb = nullptr;
-    explicit PreallocCbAlloc(void *p) noexcept : cb(p) {}
-    template <class V> PreallocCbAlloc(const PreallocCbAlloc<V> &o) noexcept : cb(o.cb) {}
-    U *allocate(size_t n) noexcept
-    {
-        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64B");
-        static_assert(alignof(U) <= alignof(std::max_align_t), "shared_ptr control block exceeds max_align_t");
-        if (n != 1) return nullptr;
-        return static_cast<U *>(cb);
-    }
-    void deallocate(U *p, size_t) noexcept { std::free(p); }
-    template <class V> bool operator==(const PreallocCbAlloc<V> &o) const noexcept { return cb == o.cb; }
-    template <class V> bool operator!=(const PreallocCbAlloc<V> &o) const noexcept { return cb != o.cb; }
-};
-template <class T, class... Args>
-static std::shared_ptr<T> try_shared(Args &&...args)
-{
-    void *cb = std::malloc(64);
-    if (!cb) return {};
-    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
-    if (!raw) { std::free(cb); return {}; }
-    return std::shared_ptr<T>(raw, std::default_delete<T>{}, PreallocCbAlloc<char>(cb));
-}
 /* The numbers go by the sorted names, so they are the same in every process; a number is left out where a file has that name. */
 static std::shared_ptr<const CiShortNames> ci_short_names(const CiNames &names)
 {
@@ -264,7 +239,7 @@ static std::shared_ptr<const CiShortNames> ci_short_names(const CiNames &names)
         if (dos_short_parts(name.c_str(), c.b6, c.e3)) cands.push_back(c);
     }
     std::sort(cands.begin(), cands.end(), [](const cand &a, const cand &b) { return *a.fold != *b.fold ? *a.fold < *b.fold : *a.name < *b.name; });
-    auto r = try_shared<CiShortNames>();
+    auto r = tt::try_make_shared<CiShortNames>();
     if (!r) return {};
     std::unordered_map<std::string, unsigned> last;
     for (const cand &c : cands) {

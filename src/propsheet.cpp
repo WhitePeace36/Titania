@@ -26,6 +26,7 @@
 #include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <memory>
@@ -43,29 +44,6 @@ template <class T> struct BoxObj {
     BoxObj(const BoxObj &) = delete;
     BoxObj &operator=(const BoxObj &) = delete;
 };
-template <class U>
-struct TrySharedAlloc {
-    using value_type = U;
-    void *buf;
-    explicit TrySharedAlloc(void *b) noexcept : buf(b) {}
-    template <class V> TrySharedAlloc(const TrySharedAlloc<V> &o) noexcept : buf(o.buf) {}
-    U *allocate(size_t n) noexcept {
-        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64 bytes");
-        static_assert(alignof(U) <= alignof(void *), "shared_ptr control block over-aligned");
-        return n == 1 ? static_cast<U *>(buf) : nullptr;
-    }
-    void deallocate(U *p, size_t) noexcept { free(p); }
-    template <class V> bool operator==(const TrySharedAlloc<V> &o) const noexcept { return buf == o.buf; }
-    template <class V> bool operator!=(const TrySharedAlloc<V> &o) const noexcept { return buf != o.buf; }
-};
-template <class T, class... Args>
-std::shared_ptr<T> try_shared(Args &&...args) noexcept {
-    void *cb = malloc(64);
-    if (!cb) return nullptr;
-    T *p = new (std::nothrow) T(std::forward<Args>(args)...);
-    if (!p) { free(cb); return nullptr; }
-    return std::shared_ptr<T>(p, std::default_delete<T>(), TrySharedAlloc<char>(cb));
-}
 }
 #include <unordered_map>
 #include <unordered_set>
@@ -361,7 +339,7 @@ std::shared_ptr<page> create_page(const PROPSHEETPAGE_ *src, bool ansi)
     DWORD sz = 0;
     memcpy(&sz, src, sizeof sz);
     if (sz < PSP_V1_SIZE_ || !tt_mem_readable(src, sz)) return nullptr;
-    BoxObj<std::shared_ptr<page>> pg_b(try_shared<page>());
+    BoxObj<std::shared_ptr<page>> pg_b(tt::try_make_shared<page>());
     if (!pg_b.p || !*pg_b.p) return nullptr;
     page *pg = pg_b.p->get();
     size_t alloc_sz = std::max<size_t>(sz, sizeof(PROPSHEETPAGE_));

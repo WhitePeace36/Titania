@@ -34,6 +34,7 @@
 #include "util/apc_due.h"
 #include "util/win_id.h"
 #include "util/named_object.h"
+#include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "nt_internal.h"
@@ -975,32 +976,6 @@ static void dyn_ns_clear_permanent(int id, bool is_dir)
             break;
         }
     }
-}
-template <class U>
-struct PreallocCbAlloc {
-    using value_type = U;
-    void *cb = nullptr;
-    explicit PreallocCbAlloc(void *p) noexcept : cb(p) {}
-    template <class V> PreallocCbAlloc(const PreallocCbAlloc<V> &o) noexcept : cb(o.cb) {}
-    U *allocate(size_t n) noexcept
-    {
-        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64B");
-        static_assert(alignof(U) <= alignof(std::max_align_t), "shared_ptr control block exceeds max_align_t");
-        if (n != 1) return nullptr;
-        return static_cast<U *>(cb);
-    }
-    void deallocate(U *p, size_t) noexcept { std::free(p); }
-    template <class V> bool operator==(const PreallocCbAlloc<V> &o) const noexcept { return cb == o.cb; }
-    template <class V> bool operator!=(const PreallocCbAlloc<V> &o) const noexcept { return cb != o.cb; }
-};
-template <class T, class... Args>
-static std::shared_ptr<T> try_shared(Args &&...args)
-{
-    void *cb = std::malloc(64);
-    if (!cb) return {};
-    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
-    if (!raw) { std::free(cb); return {}; }
-    return std::shared_ptr<T>(raw, std::default_delete<T>{}, PreallocCbAlloc<char>(cb));
 }
 struct dir_obj {
     int id;
@@ -1965,7 +1940,7 @@ static WINAPI NTSTATUS tt_NtQueryDirectoryObject(HANDLE dir_handle, void *buffer
         snap = d->snap;
     }
     if (!snap) {
-        auto fresh = try_shared<std::vector<ns_entry>>(dir_entries(d->id));
+        auto fresh = tt::try_make_shared<std::vector<ns_entry>>(dir_entries(d->id));
         if (!fresh) return ST_NO_MEMORY;
         tt::ScopedLock l(d->snap_lock);
         d->snap = fresh;

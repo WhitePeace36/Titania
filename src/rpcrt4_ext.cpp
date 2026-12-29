@@ -20,6 +20,7 @@
 #include "util/peek_len.h"
 #include "util/stack_room.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include <arpa/inet.h>
 #include <atomic>
@@ -1557,37 +1558,11 @@ struct RpcSsThreadState {
     ~RpcSsThreadState() { pthread_mutex_destroy(&mu); }
 };
 static std::unordered_map<void *, std::weak_ptr<RpcSsThreadState>> g_live_rpcss;
-template <class U>
-struct PreallocCbAlloc {
-    using value_type = U;
-    void *cb = nullptr;
-    explicit PreallocCbAlloc(void *p) noexcept : cb(p) {}
-    template <class V> PreallocCbAlloc(const PreallocCbAlloc<V> &o) noexcept : cb(o.cb) {}
-    U *allocate(size_t n) noexcept
-    {
-        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64B");
-        static_assert(alignof(U) <= alignof(std::max_align_t), "shared_ptr control block exceeds max_align_t");
-        if (n != 1) return nullptr;
-        return static_cast<U *>(cb);
-    }
-    void deallocate(U *p, size_t) noexcept { std::free(p); }
-    template <class V> bool operator==(const PreallocCbAlloc<V> &o) const noexcept { return cb == o.cb; }
-    template <class V> bool operator!=(const PreallocCbAlloc<V> &o) const noexcept { return cb != o.cb; }
-};
-template <class T, class... Args>
-static std::shared_ptr<T> try_shared(Args &&...args)
-{
-    void *cb = std::malloc(64);
-    if (!cb) return {};
-    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
-    if (!raw) { std::free(cb); return {}; }
-    return std::shared_ptr<T>(raw, std::default_delete<T>{}, PreallocCbAlloc<char>(cb));
-}
 
 struct RpcSsThreadSlot {
     std::shared_ptr<RpcSsThreadState> own;
     std::weak_ptr<RpcSsThreadState> active;
-    RpcSsThreadSlot() : own(try_shared<RpcSsThreadState>()) {
+    RpcSsThreadSlot() : own(tt::try_make_shared<RpcSsThreadState>()) {
         if (own) {
             tt::ScopedLock l(g_rpc_ext_lock);
             g_live_rpcss[own.get()] = own;
@@ -1606,7 +1581,7 @@ static std::shared_ptr<RpcSsThreadState> rpcss_cur(void)
     if (auto sp = t_rpcss.active.lock()) return sp;
     t_rpcss.active.reset();
     if (!t_rpcss.own) {
-        if (auto sp = try_shared<RpcSsThreadState>()) {
+        if (auto sp = tt::try_make_shared<RpcSsThreadState>()) {
             tt::ScopedLock l(g_rpc_ext_lock);
             g_live_rpcss[sp.get()] = sp;
             t_rpcss.own = std::move(sp);
@@ -3109,7 +3084,7 @@ static WINAPI void tt_I_RpcRequestMutex(void **m)
         void *cur = nullptr;
         if (!tt_peek_ptr(m, &cur)) return;
         if (!cur) {
-            obj = try_shared<RpcMutexObj>();
+            obj = tt::try_make_shared<RpcMutexObj>();
             if (!obj) return;
             void *key = obj.get();
             if (!tt_poke(m, key)) return;

@@ -62,14 +62,28 @@ template <typename T, typename... Args,
 std::shared_ptr<T> try_make_shared(Args &&...args) noexcept
 {
     using MutT = std::remove_const_t<T>;
-    return try_wrap_shared<T>(new (std::nothrow) MutT(std::forward<Args>(args)...));
+    void *ctrl = ::operator new(detail::kTrySharedCtrlSize, std::nothrow);
+    if (!ctrl) return {};
+    MutT *raw = new (std::nothrow) MutT(std::forward<Args>(args)...);
+    if (!raw) {
+        ::operator delete(ctrl);
+        return {};
+    }
+    return std::shared_ptr<T>(raw, std::default_delete<T>{}, detail::TrySharedCtrlAlloc<char>{ ctrl });
 }
 
 template <typename T, std::enable_if_t<std::is_unbounded_array_v<T>, int> = 0>
 std::shared_ptr<T> try_make_shared(size_t n) noexcept
 {
     using MutElem = std::remove_const_t<std::remove_extent_t<T>>;
-    return try_wrap_shared<T>(new (std::nothrow) MutElem[n]());
+    void *ctrl = ::operator new(detail::kTrySharedCtrlSize, std::nothrow);
+    if (!ctrl) return {};
+    MutElem *raw = new (std::nothrow) MutElem[n]();
+    if (!raw) {
+        ::operator delete(ctrl);
+        return {};
+    }
+    return std::shared_ptr<T>(raw, std::default_delete<T>{}, detail::TrySharedCtrlAlloc<char>{ ctrl });
 }
 
 template <typename T, typename... Args,

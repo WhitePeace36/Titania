@@ -14,6 +14,7 @@
 #include "msi.h"
 #include "com_server.h"
 #include "util/code_ptr.h"
+#include "util/try_shared.h"
 #include <algorithm>
 #include <new>
 #include <poll.h>
@@ -22,33 +23,6 @@
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 namespace msi {
-
-template <class T>
-struct MsiRemoteCtrlAlloc {
-    using value_type = T;
-    void *buf = nullptr;
-    MsiRemoteCtrlAlloc() noexcept = default;
-    explicit MsiRemoteCtrlAlloc(void *p) noexcept : buf(p) {}
-    template <class U>
-    MsiRemoteCtrlAlloc(const MsiRemoteCtrlAlloc<U> &o) noexcept : buf(o.buf) {}
-    T *allocate(size_t n) noexcept {
-        static_assert(sizeof(T) <= 64 && alignof(T) <= 8, "shared_ptr control block exceeds 64B");
-        (void)n;
-        return static_cast<T *>(buf);
-    }
-    void deallocate(T *p, size_t) noexcept { free(p); }
-    template <class U> bool operator==(const MsiRemoteCtrlAlloc<U> &o) const noexcept { return buf == o.buf; }
-    template <class U> bool operator!=(const MsiRemoteCtrlAlloc<U> &o) const noexcept { return buf != o.buf; }
-};
-
-static std::shared_ptr<Blob> remote_make_blob()
-{
-    Blob *raw = new (std::nothrow) Blob();
-    if (!raw) return {};
-    void *cb = malloc(64);
-    if (!cb) { delete raw; return {}; }
-    return std::shared_ptr<Blob>(raw, std::default_delete<Blob>{}, MsiRemoteCtrlAlloc<Blob>(cb));
-}
 
 template <class F> static F k32(const char *n) { return api<F>("kernel32", n); }
 template <class F> static F mapi(const char *n) { return api<F>("msi", n); }
@@ -117,7 +91,7 @@ struct Wire {
                 uint32_t len = gu(), rpos = gu();
                 if (!need(len)) return Ptr<Record>();
                 f.k = Field::STREAM;
-                f.blob = remote_make_blob();
+                f.blob = tt::try_make_shared<Blob>();
                 if (!f.blob) { bad = true; return Ptr<Record>(); }
                 f.blob->data.assign(b.begin() + pos, b.begin() + pos + len);
                 f.rpos = rpos;

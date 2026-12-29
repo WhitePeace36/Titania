@@ -22,6 +22,7 @@
 #include "util/sid.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 
@@ -408,33 +409,6 @@ static std::u16string get_system_packages_base()
     return tt_utf8_to_u16(base);
 }
 
-template <class U>
-struct PreallocCbAlloc {
-    using value_type = U;
-    void *cb = nullptr;
-    explicit PreallocCbAlloc(void *p) noexcept : cb(p) {}
-    template <class V> PreallocCbAlloc(const PreallocCbAlloc<V> &o) noexcept : cb(o.cb) {}
-    U *allocate(size_t n) noexcept
-    {
-        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64B");
-        static_assert(alignof(U) <= alignof(std::max_align_t), "shared_ptr control block exceeds max_align_t");
-        if (n != 1) return nullptr;
-        return static_cast<U *>(cb);
-    }
-    void deallocate(U *p, size_t) noexcept { std::free(p); }
-    template <class V> bool operator==(const PreallocCbAlloc<V> &o) const noexcept { return cb == o.cb; }
-    template <class V> bool operator!=(const PreallocCbAlloc<V> &o) const noexcept { return cb != o.cb; }
-};
-template <class T, class... Args>
-static std::shared_ptr<T> try_shared(Args &&...args)
-{
-    void *cb = std::malloc(64);
-    if (!cb) return {};
-    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
-    if (!raw) { std::free(cb); return {}; }
-    return std::shared_ptr<T>(raw, std::default_delete<T>{}, PreallocCbAlloc<char>(cb));
-}
-
 static std::shared_ptr<StateRepo> get_or_create_repo_locked(const std::u16string &user_sid,
                                                             const std::u16string &pkg_family)
 {
@@ -442,7 +416,7 @@ static std::shared_ptr<StateRepo> get_or_create_repo_locked(const std::u16string
     auto it = g_state_repos.find(key);
     if (it != g_state_repos.end()) return it->second;
 
-    auto repo = try_shared<StateRepo>();
+    auto repo = tt::try_make_shared<StateRepo>();
     if (!repo) return nullptr;
     repo->repo_key = key;
     repo->user_sid = user_sid;
@@ -519,7 +493,7 @@ static std::shared_ptr<StateContainerNode> get_root_container_locked(StateRepo &
         return it->second;
     }
     if (!create) return nullptr;
-    auto node = try_shared<StateContainerNode>();
+    auto node = tt::try_make_shared<StateContainerNode>();
     if (!node) return nullptr;
     node->orig_name = u"";
     node->depth = 0;
@@ -1040,7 +1014,7 @@ static HANDLE open_or_create_subpath_locked(std::shared_ptr<StateRepo> repo,
                 *err_out = ERR_INVALID_PARAMETER_KB3;
                 return nullptr;
             }
-            auto child = try_shared<StateContainerNode>();
+            auto child = tt::try_make_shared<StateContainerNode>();
             if (!child) {
                 *err_out = ERR_OUTOFMEMORY_KB3;
                 return nullptr;
@@ -1300,7 +1274,7 @@ static WINAPI BOOL tt_WriteStateContainerValue(HANDLE container, const WCHAR *na
             tt_set_last_error(ERR_NOACCESS_KB3);
             return FALSE;
         }
-        bytes = try_shared<tt::TryBuf>();
+        bytes = tt::try_make_shared<tt::TryBuf>();
         if (!bytes || !bytes->append(data, data_size)) {
             tt_set_last_error(ERR_OUTOFMEMORY_KB3);
             return FALSE;
@@ -1629,7 +1603,7 @@ static WINAPI BOOL tt_WriteStateAtomValue(HANDLE atom, const WCHAR *name,
             tt_set_last_error(ERR_NOACCESS_KB3);
             return FALSE;
         }
-        bytes = try_shared<tt::TryBuf>();
+        bytes = tt::try_make_shared<tt::TryBuf>();
         if (!bytes || !bytes->append(data, data_size)) {
             tt_set_last_error(ERR_OUTOFMEMORY_KB3);
             return FALSE;
@@ -2334,7 +2308,7 @@ static WINAPI HRESULT tt_BemCreateReference(const GUID *iid, void *interface_ins
     if (!tt_probe_read_val(iid, &gid)) return HR_E_POINTER_KB3;
     if (free_callback && !tt_code_callable((const void *)free_callback)) return HR_E_POINTER_KB3;
 
-    auto target = try_shared<BemRefTarget>();
+    auto target = tt::try_make_shared<BemRefTarget>();
     if (!target) return HR_E_OUTOFMEM_KB3;
     target->iid = gid;
     target->iface = interface_instance;

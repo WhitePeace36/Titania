@@ -20,6 +20,7 @@
 #include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "nls.h"
 #include "com.h"
 #include "com_server.h"
@@ -45,32 +46,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-
-namespace {
-template <class U>
-struct TrySharedAlloc {
-    using value_type = U;
-    void *buf;
-    explicit TrySharedAlloc(void *b) noexcept : buf(b) {}
-    template <class V> TrySharedAlloc(const TrySharedAlloc<V> &o) noexcept : buf(o.buf) {}
-    U *allocate(size_t n) noexcept {
-        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64 bytes");
-        static_assert(alignof(U) <= alignof(void *), "shared_ptr control block over-aligned");
-        return n == 1 ? static_cast<U *>(buf) : nullptr;
-    }
-    void deallocate(U *p, size_t) noexcept { free(p); }
-    template <class V> bool operator==(const TrySharedAlloc<V> &o) const noexcept { return buf == o.buf; }
-    template <class V> bool operator!=(const TrySharedAlloc<V> &o) const noexcept { return buf != o.buf; }
-};
-template <class T, class... Args>
-std::shared_ptr<T> try_shared(Args &&...args) noexcept {
-    void *cb = malloc(64);
-    if (!cb) return nullptr;
-    T *p = new (std::nothrow) T(std::forward<Args>(args)...);
-    if (!p) { free(cb); return nullptr; }
-    return std::shared_ptr<T>(p, std::default_delete<T>(), TrySharedAlloc<char>(cb));
-}
-}
 
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -399,7 +374,7 @@ struct ScKeyObj {
 
     std::shared_ptr<ScKeyObj> clone() const
     {
-        auto c = try_shared<ScKeyObj>();
+        auto c = tt::try_make_shared<ScKeyObj>();
         if (!c) return nullptr;
         c->prov_handle = prov_handle;
         c->algid = algid;
@@ -723,7 +698,7 @@ static BOOL sc_acquire_common(const ScProvSpec *spec, ULONG_PTR *phProv,
         return TRUE;
     }
 
-    auto prov = try_shared<ScProvObj>();
+    auto prov = tt::try_make_shared<ScProvObj>();
     if (!prov) return sc_fail(ERROR_OUTOFMEMORY_);
     prov->spec = spec;
     prov->container = is_verify && !cont_opt ? std::string() : cname;
@@ -733,19 +708,19 @@ static BOOL sc_acquire_common(const ScProvSpec *spec, ULONG_PTR *phProv,
     {
         tt::ScopedLock lk(g_sc_lock);
         if (is_verify) {
-            prov->ephemeral_cont = try_shared<ScContainer>();
+            prov->ephemeral_cont = tt::try_make_shared<ScContainer>();
             if (!prov->ephemeral_cont) return sc_fail(ERROR_OUTOFMEMORY_);
         } else {
             auto it = g_sc_containers.find(key);
             if (is_new) {
                 if (it != g_sc_containers.end()) return sc_fail(SC_NTE_EXISTS);
-                auto c = try_shared<ScContainer>();
+                auto c = tt::try_make_shared<ScContainer>();
                 if (!c) return sc_fail(ERROR_OUTOFMEMORY_);
                 g_sc_containers[key] = c;
             } else if (it == g_sc_containers.end()) {
                 if (cont_opt && !cont_opt->empty())
                     return sc_fail(SC_NTE_BAD_KEYSET);
-                auto c = try_shared<ScContainer>();
+                auto c = tt::try_make_shared<ScContainer>();
                 if (!c) return sc_fail(ERROR_OUTOFMEMORY_);
                 g_sc_containers[key] = c;
             }
@@ -1025,7 +1000,7 @@ static WINAPI BOOL tt_sc_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, U
     if (!phKey || !tt_mem_writable(phKey, sizeof(ULONG_PTR)))
         return sc_fail(ERROR_INVALID_PARAM_);
 
-    auto k = try_shared<ScKeyObj>();
+    auto k = tt::try_make_shared<ScKeyObj>();
     if (!k) return sc_fail(ERROR_OUTOFMEMORY_);
     k->prov_handle = hProv;
     k->flags = dwFlags;
@@ -1193,7 +1168,7 @@ static WINAPI BOOL tt_sc_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hHa
         if (!ok) return sc_fail(SC_NTE_FAIL);
     }
 
-    auto k = try_shared<ScKeyObj>();
+    auto k = tt::try_make_shared<ScKeyObj>();
     if (!k) return sc_fail(ERROR_OUTOFMEMORY_);
     k->prov_handle = hProv;
     k->algid = Algid;
@@ -1493,7 +1468,7 @@ static WINAPI BOOL tt_sc_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD 
     memcpy(&hdr, buf.p, sizeof(hdr));
     if (hdr.bVersion != SC_CUR_BLOB_VER) return sc_fail(SC_NTE_BAD_DATA);
 
-    auto k = try_shared<ScKeyObj>();
+    auto k = tt::try_make_shared<ScKeyObj>();
     if (!k) return sc_fail(ERROR_OUTOFMEMORY_);
     k->prov_handle = hProv;
     k->algid = hdr.aiKeyAlg;
@@ -1900,7 +1875,7 @@ static WINAPI BOOL tt_sc_CPCreateHash(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hK
     if (!phHash || !tt_mem_writable(phHash, sizeof(ULONG_PTR)))
         return sc_fail(ERROR_INVALID_PARAM_);
 
-    auto h = try_shared<ScHashObj>();
+    auto h = tt::try_make_shared<ScHashObj>();
     if (!h) return sc_fail(ERROR_OUTOFMEMORY_);
     h->prov_handle = hProv;
     h->algid = Algid;
@@ -2044,7 +2019,7 @@ static WINAPI BOOL tt_sc_CPDuplicateHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD
         auto it = g_sc_hashes.find(hHash);
         if (it == g_sc_hashes.end() || it->second->prov_handle != hProv) return sc_fail(SC_NTE_BAD_HASH);
         auto &h = it->second;
-        auto dup = try_shared<ScHashObj>();
+        auto dup = tt::try_make_shared<ScHashObj>();
         if (!dup) return sc_fail(ERROR_OUTOFMEMORY_);
         dup->prov_handle = hProv;
         dup->algid = h->algid;

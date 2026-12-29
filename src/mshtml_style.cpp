@@ -8,6 +8,7 @@
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 
 #include <pthread.h>
@@ -44,29 +45,6 @@ static int css_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
     va_end(ap);
     if (c && prev) uselocale(prev);
     return n;
-}
-template <class U>
-struct TrySharedAlloc {
-    using value_type = U;
-    void *buf;
-    explicit TrySharedAlloc(void *b) noexcept : buf(b) {}
-    template <class V> TrySharedAlloc(const TrySharedAlloc<V> &o) noexcept : buf(o.buf) {}
-    U *allocate(size_t n) noexcept {
-        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64 bytes");
-        static_assert(alignof(U) <= alignof(void *), "shared_ptr control block over-aligned");
-        return n == 1 ? static_cast<U *>(buf) : nullptr;
-    }
-    void deallocate(U *p, size_t) noexcept { free(p); }
-    template <class V> bool operator==(const TrySharedAlloc<V> &o) const noexcept { return buf == o.buf; }
-    template <class V> bool operator!=(const TrySharedAlloc<V> &o) const noexcept { return buf != o.buf; }
-};
-template <class T, class... Args>
-std::shared_ptr<T> try_shared(Args &&...args) noexcept {
-    void *cb = malloc(64);
-    if (!cb) return nullptr;
-    T *p = new (std::nothrow) T(std::forward<Args>(args)...);
-    if (!p) { free(cb); return nullptr; }
-    return std::shared_ptr<T>(p, std::default_delete<T>(), TrySharedAlloc<char>(cb));
 }
 }
 
@@ -1226,7 +1204,7 @@ struct CssStyleStore {
 
 std::shared_ptr<CssStyleStore> tt_mshtml_create_style_store()
 {
-    return try_shared<CssStyleStore>();
+    return tt::try_make_shared<CssStyleStore>();
 }
 
 void tt_mshtml_style_store_sync_from_attr(const std::shared_ptr<CssStyleStore> &store,

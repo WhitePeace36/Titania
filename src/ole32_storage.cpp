@@ -26,6 +26,7 @@
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "util/stream_copy.h"
+#include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include <linux/futex.h>
 #include <pthread.h>
@@ -754,33 +755,6 @@ void *storage_vtbl;
 pthread_mutex_t live_storage_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<const void *, Storage *> live_storages;
 
-template <class U>
-struct PreallocCbAlloc {
-    using value_type = U;
-    void *cb = nullptr;
-    explicit PreallocCbAlloc(void *p) noexcept : cb(p) {}
-    template <class V> PreallocCbAlloc(const PreallocCbAlloc<V> &o) noexcept : cb(o.cb) {}
-    U *allocate(size_t n) noexcept
-    {
-        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64B");
-        static_assert(alignof(U) <= alignof(std::max_align_t), "shared_ptr control block exceeds max_align_t");
-        if (n != 1) return nullptr;
-        return static_cast<U *>(cb);
-    }
-    void deallocate(U *p, size_t) noexcept { std::free(p); }
-    template <class V> bool operator==(const PreallocCbAlloc<V> &o) const noexcept { return cb == o.cb; }
-    template <class V> bool operator!=(const PreallocCbAlloc<V> &o) const noexcept { return cb != o.cb; }
-};
-template <class T, class... Args>
-static std::shared_ptr<T> try_shared(Args &&...args)
-{
-    void *cb = std::malloc(64);
-    if (!cb) return {};
-    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
-    if (!raw) { std::free(cb); return {}; }
-    return std::shared_ptr<T>(raw, std::default_delete<T>{}, PreallocCbAlloc<char>(cb));
-}
-
 class Storage final : public IStorage {
     LONG refs_ = 1;
 public:
@@ -806,7 +780,7 @@ public:
     }
     static Storage *create(Doc *d, const ElemRef &r, DWORD m, bool is_root)
     {
-        auto sc = try_shared<Scope>();
+        auto sc = tt::try_make_shared<Scope>();
         if (!sc) return nullptr;
         std::unique_ptr<cfb::Overlay> ov;
         if (m & STGM_TRANSACTED) {
@@ -1514,7 +1488,7 @@ public:
         if (!valid()) return cfb::STG_E_REVERTED;
         if (!(mode & STGM_TRANSACTED)) return S_OK;
         /* objects opened below are reverted: a new scope for the new view */
-        std::shared_ptr<Scope> fresh = try_shared<Scope>();
+        std::shared_ptr<Scope> fresh = tt::try_make_shared<Scope>();
         if (!fresh) return cfb::STG_E_INSUFFICIENTMEMORY;
         std::unique_ptr<cfb::Overlay> ov = std::move(me->ov);
         me->alive = false;
