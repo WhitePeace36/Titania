@@ -31,7 +31,7 @@ class Pipe:
                 except FileNotFoundError: continue   # that of the round before
                 if os.fstat(fd).st_size >= 400:
                     m = mmap.mmap(fd, 400)
-                    if m[32:288].split(b'\0')[0].lower().endswith(name.encode()) and struct.unpack_from('<I', m, 0)[0] == 0x54504E37:
+                    if m[32:288].split(b'\0')[0].lower().endswith(name.encode()) and struct.unpack_from('<I', m, 0)[0] == 0x54504E38:
                         self.f, self.fd, self.m = f, fd, m
                         return True
                     m.close()

@@ -4146,11 +4146,15 @@ public:
     }
     HRESULT WINAPI Item(LONG idx, tt::IUnknown **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke(out, (tt::IUnknown *)nullptr)) return E_POINTER;
         if (idx < 0 || (size_t)idx >= items_.size()) return E_INVALIDARG;
-        *out = items_[(size_t)idx];
-        if (*out) (*out)->AddRef();
+        tt::IUnknown *item = items_[(size_t)idx];
+        if (!item) return tt_poke(out, item) ? S_OK : E_POINTER;
+        tt::CallRefs self;
+        AddRef();
+        self.hold(this);
+        if (!tt::com_addref_safe(item)) return E_FAIL;
+        if (!tt_poke(out, item)) { tt::com_release_safe(item); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override

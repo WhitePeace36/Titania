@@ -1677,7 +1677,12 @@ DWORD wah_open_helper(HANDLE *out, uint32_t kind)
     g_wah_next_id += 4u;
     (*g_wah_helpers)[id] = kind;
     pthread_mutex_unlock(&g_wah_mu);
-    *out = (HANDLE)id;
+    if (!tt_poke(out, (HANDLE)id)) {
+        pthread_mutex_lock(&g_wah_mu);
+        if (g_wah_helpers) g_wah_helpers->erase(id);
+        pthread_mutex_unlock(&g_wah_mu);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 DWORD wah_close_helper(HANDLE h, uint32_t kind)
@@ -1707,7 +1712,14 @@ static WINAPI DWORD tt_WahCreateHandleContextTable(void **table)
     if (!g_wah_tables) { pthread_mutex_unlock(&g_wah_mu); delete wt; return ERROR_NOT_ENOUGH_MEMORY; }
     g_wah_tables->insert(wt);
     pthread_mutex_unlock(&g_wah_mu);
-    *table = wt;
+    if (!tt_poke(table, (void *)wt)) {
+        bool erased = false;
+        pthread_mutex_lock(&g_wah_mu);
+        if (g_wah_tables) erased = g_wah_tables->erase(wt) > 0;
+        pthread_mutex_unlock(&g_wah_mu);
+        if (erased) wah_table_release(wt);
+        return WSAEINVAL;
+    }
     return 0;
 }
 static WINAPI DWORD tt_WahDestroyHandleContextTable(void *table)
@@ -1812,11 +1824,16 @@ static WINAPI DWORD tt_WahCloseApcHelper(HANDLE h) { return wah_close_helper(h, 
 static WINAPI DWORD tt_WahOpenCurrentThread(HANDLE helper, WahThreadId_ *tid)
 {
     if (!wah_helper_valid(helper, 1) || !tid || !user_writable(tid, sizeof *tid)) return ERROR_INVALID_PARAMETER;
+    tt::Ref cur = tt::handle((HANDLE)(LONG_PTR)-2, TT_OBJ_THREAD);
     HANDLE out = nullptr;
     if (!tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, (HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-1, &out, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */))
         return tt_get_last_error() ? tt_get_last_error() : ERROR_INVALID_HANDLE;
-    tid->ThreadHandle = out;
-    tid->Reserved = tt_win_id((uint32_t)syscall(SYS_gettid));
+    WahThreadId_ res = { out, tt_win_id((uint32_t)syscall(SYS_gettid)) };
+    if (!tt_poke_copy(tid, &res, sizeof res)) {
+        if (cur) tt_handle_close_if(out, cur.get());
+        else tt_handle_close(out);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 static WINAPI DWORD tt_WahCloseThread(HANDLE helper, WahThreadId_ *tid)
@@ -1840,17 +1857,17 @@ static WINAPI DWORD tt_WahOpenHandleHelper(HANDLE *out) { return wah_open_helper
 static WINAPI DWORD tt_WahCloseHandleHelper(HANDLE h) { return wah_close_helper(h, 2); }
 static WINAPI DWORD tt_WahCreateSocketHandle(HANDLE helper, SOCKET *out)
 {
-    if (!wah_helper_valid(helper, 2) || !out || !user_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
-    *out = INVALID_SOCKET;
+    if (!wah_helper_valid(helper, 2) || !out || !tt_poke(out, INVALID_SOCKET)) return ERROR_INVALID_PARAMETER;
     int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (efd < 0) return ERROR_NOT_ENOUGH_MEMORY;
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) { close(efd); return ERROR_NOT_ENOUGH_MEMORY; }
     o->u.file.fd = efd;
     o->u.file.overlapped = true;
+    tt::Ref hold(tt_object_try_ref(o) ? o : nullptr);
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); return ERROR_NOT_ENOUGH_MEMORY; }
-    *out = (SOCKET)h;
+    if (!tt_poke(out, (SOCKET)h)) { tt_handle_close_if(h, hold.get()); return ERROR_INVALID_PARAMETER; }
     return 0;
 }
 static WINAPI DWORD tt_WahCloseSocketHandle(HANDLE helper, SOCKET s)
@@ -1934,6 +1951,7 @@ static WINAPI DWORD tt_WahCloseNotificationHandleHelper(HANDLE h)
     }
     const uint32_t n = (uint32_t)cancel.size();
     if (n) g_wah_notify_completing.begin();
+    else if (ok) g_wah_notify_completing.wait(&g_wah_cv, &g_wah_mu);
     pthread_mutex_unlock(&g_wah_mu);
     if (n) {
         for (auto &w : cancel) wah_complete_waiter(w, S_CANCELLED, WSA_OPERATION_ABORTED);
@@ -1941,6 +1959,7 @@ static WINAPI DWORD tt_WahCloseNotificationHandleHelper(HANDLE h)
         pthread_mutex_lock(&g_wah_mu);
         g_wah_notify_completing.end(&g_wah_cv);
         __atomic_sub_fetch(&tt_wah_notify_waiter_count, n, __ATOMIC_SEQ_CST);
+        g_wah_notify_completing.wait(&g_wah_cv, &g_wah_mu);
         pthread_mutex_unlock(&g_wah_mu);
     }
     return ok ? 0 : ERROR_INVALID_PARAMETER;
@@ -1955,9 +1974,10 @@ static WINAPI DWORD tt_WahCreateNotificationHandle(HANDLE helper, HANDLE *out)
     o->u.file.fd = efd;
     o->u.file.overlapped = true;
     o->nt_busy = 1;
+    tt::Ref hold(tt_object_try_ref(o) ? o : nullptr);
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); return ERROR_NOT_ENOUGH_MEMORY; }
-    *out = h;
+    if (!tt_poke(out, h)) { tt_handle_close_if(h, hold.get()); return ERROR_INVALID_PARAMETER; }
     return 0;
 }
 static WINAPI DWORD tt_WahWaitForNotification(HANDLE helper, HANDLE h, WSAOV *ov, void *apc)

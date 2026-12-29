@@ -3418,9 +3418,19 @@ struct PATCHSEQA_ { const char *data; int type; DWORD order; UINT status; };
 
 static ustr win_full_path(const ustr &p)
 {
+    auto gfp = api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
     WCHAR b[1024];
-    DWORD n = api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW")(wc(p), 1024, b, nullptr);
-    return n && n < 1024 ? wz(b) : p;
+    DWORD n = gfp(wc(p), 1024, b, nullptr);
+    if (n && n < 1024) return wz(b);
+    if (n >= 1024) {
+        std::vector<WCHAR> dyn;
+        if (tt::try_vec_grow(dyn, (size_t)n + 1)) {
+            dyn.resize((size_t)n + 1);
+            DWORD n2 = gfp(wc(p), n + 1, dyn.data(), nullptr);
+            if (n2 && n2 <= n) return wz(dyn.data());
+        }
+    }
+    return p;
 }
 static bool win_file_exists(const ustr &p)
 {

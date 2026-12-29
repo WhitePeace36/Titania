@@ -965,10 +965,21 @@ GpStatus read_file(const WCHAR *name, wic_buf &v)
     HANDLE h = g.CreateFileW(name, 0x80000000, 1, nullptr, 3, 0, nullptr);
     if (h == (HANDLE)(intptr_t)-1) return GenericError;
     int64_t size = 0;
-    DWORD got = 0;
-    GpStatus st = g.GetFileSizeEx(h, &size) && size > 0 && size < 0x40000000 ? Ok : GenericError;
+    GpStatus st = g.GetFileSizeEx(h, &size) && size > 0 &&
+                  (uint64_t)size <= (uint64_t)UINT32_MAX && (uint64_t)size <= (uint64_t)SIZE_MAX
+                  ? Ok : GenericError;
+    if (st == Ok && !tt::try_alloc_probe((size_t)size)) st = OutOfMemory;
     if (st == Ok && !v.alloc((size_t)size)) st = OutOfMemory;
-    if (st == Ok && !(g.ReadFile(h, v.p, (DWORD)size, &got, nullptr) && got == (DWORD)size)) st = GenericError;
+    if (st == Ok) {
+        size_t rem = (size_t)size, off = 0;
+        while (rem > 0) {
+            DWORD want = (DWORD)std::min<size_t>(rem, 64u << 20);
+            DWORD got = 0;
+            if (!g.ReadFile(h, v.p + off, want, &got, nullptr) || !got || got > want) { st = GenericError; break; }
+            off += got;
+            rem -= got;
+        }
+    }
     g.CloseHandle(h);
     return st;
 }
@@ -978,12 +989,10 @@ GpStatus read_stream(IStream_ *s, wic_buf &v)
     STATSTG_ st{};
     HRESULT hr;
     { tt::AppCall app; hr = s->Stat(&st, 1); }
-    if (hr < 0 || st.cbSize < 18 || st.cbSize > 0x40000000) return GenericError;
+    if (hr < 0 || st.cbSize < 18 || st.cbSize > (uint64_t)UINT32_MAX || st.cbSize > (uint64_t)SIZE_MAX) return GenericError;
     { tt::AppCall app; hr = s->Seek(0, 0, nullptr); }
     if (hr < 0) return GenericError;
     size_t n = (size_t)st.cbSize, head = std::min<size_t>(n, 44);
-    if (!v.alloc(n)) return OutOfMemory;
-    tt::UnwindUndo buf_undo(v.p, [](void *p) { free(p); });
     size_t chunk_sz = std::min<size_t>(n, 64u << 10);
     BYTE *chunk = (BYTE *)tt_heap_alloc(chunk_sz, false);
     if (!chunk) return OutOfMemory;
@@ -991,12 +1000,13 @@ GpStatus read_stream(IStream_ *s, wic_buf &v)
     ULONG got = 0;
     { tt::AppCall app; hr = s->Read(chunk, (ULONG)head, &got); }
     if (hr < 0 || got != head) { chunk_undo.end(); tt_heap_free(chunk); return GenericError; }
-    memcpy(v.p, chunk, head);
-    const BYTE *p = v.p;
-    bool emf = n >= 88 && p[0] == 1 && !p[1] && !p[2] && !p[3] && !memcmp(p + 40, " EMF", 4);
-    bool apm = p[0] == 0xd7 && p[1] == 0xcd && p[2] == 0xc6 && p[3] == 0x9a;
-    bool wmf = (p[0] == 1 || p[0] == 2) && !p[1] && p[2] == 9 && !p[3];
+    bool emf = n >= 88 && chunk[0] == 1 && !chunk[1] && !chunk[2] && !chunk[3] && !memcmp(chunk + 40, " EMF", 4);
+    bool apm = chunk[0] == 0xd7 && chunk[1] == 0xcd && chunk[2] == 0xc6 && chunk[3] == 0x9a;
+    bool wmf = (chunk[0] == 1 || chunk[0] == 2) && !chunk[1] && chunk[2] == 9 && !chunk[3];
     if (!emf && !apm && !wmf) { chunk_undo.end(); tt_heap_free(chunk); return GenericError; }
+    if (!tt::try_alloc_probe(n) || !v.alloc(n)) { chunk_undo.end(); tt_heap_free(chunk); return OutOfMemory; }
+    tt::UnwindUndo buf_undo(v.p, [](void *p) { free(p); });
+    memcpy(v.p, chunk, head);
     for (size_t o = head; o < n;) {
         ULONG want = (ULONG)std::min<size_t>(n - o, chunk_sz);
         got = 0;

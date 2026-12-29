@@ -15,10 +15,10 @@ EXE = 'test_pipe_crs1_tpn7_1440.exe'
 NSLOTS = 256
 SLOT_OFF, SLOT_SZ = 288, 112
 NS_PAGE_SZ = SLOT_OFF + NSLOTS * SLOT_SZ          # 28960
-QW_OFF = NS_PAGE_SZ                                # 28960
-DS_OFF = QW_OFF + NSLOTS * 8                       # 31008
-DS_SZ = 296                                        # sizeof(dir_stream)
-NS_EXT_SZ = DS_OFF + NSLOTS * 2 * DS_SZ            # 182560
+DS_OFF = NS_PAGE_SZ + 32                           # 28992 (64B-aligned)
+DS_SZ = 320                                        # sizeof(dir_stream)
+QW_IN_DS = 296                                     # offsetof(dir_stream, qw_bytes)
+NS_EXT_SZ = DS_OFF + NSLOTS * 2 * DS_SZ            # 192832
 LISTENING, CONNECTED = 1, 2
 
 fails = 0
@@ -45,7 +45,7 @@ def find_ns(run, name):
             st = os.fstat(fd)
             if st.st_size >= NS_EXT_SZ:
                 m = mmap.mmap(fd, NS_EXT_SZ)
-                if m[32:288].split(b'\0')[0].lower().endswith(want) and struct.unpack_from('<I', m, 0)[0] == 0x54504E37:
+                if m[32:288].split(b'\0')[0].lower().endswith(want) and struct.unpack_from('<I', m, 0)[0] == 0x54504E38:
                     return (f, fd, m)
                 m.close()
             os.close(fd)
@@ -73,18 +73,16 @@ def tpn7_connect(f, fd, m, slot=0):
     return s
 
 def plant_ext(m, slot):
-    q = QW_OFF + slot * 8
     d = DS_OFF + slot * 2 * DS_SZ
-    struct.pack_into('<II', m, q, 4096, 2048)
-    # Plant stale wr_lock=0, void_n=1, voids[0]={0, 1024} in both directions
-    for dir_i in (0, 1):
+    # Plant stale qw_bytes + wr_lock=0, void_n=1, voids[0]={0, 1024} in both directions
+    for dir_i, qv in ((0, 4096), (1, 2048)):
         off = d + dir_i * DS_SZ
         struct.pack_into('<IIQQQIIQQ', m, off, 0, 0, 0, 0, 0, 1, 0, 0, 1024)
+        struct.pack_into('<I', m, off + QW_IN_DS, qv)
 
 def check_ext_zero(m, slot, what):
-    q = QW_OFF + slot * 8
     d = DS_OFF + slot * 2 * DS_SZ
-    qw = struct.unpack_from('<II', m, q)
+    qw = (struct.unpack_from('<I', m, d + QW_IN_DS)[0], struct.unpack_from('<I', m, d + DS_SZ + QW_IN_DS)[0])
     ds_bytes = m[d:d + 2 * DS_SZ]
     check(qw == (0, 0), '%s: stale qw_bytes=%r' % (what, qw))
     check(ds_bytes == bytes(2 * DS_SZ), '%s: stale dir_stream non-zero (first non-zero at +%d)' %

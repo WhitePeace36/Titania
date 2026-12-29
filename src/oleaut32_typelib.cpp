@@ -2543,12 +2543,24 @@ std::vector<ActiveCtlEntry> g_active_ctls;
 std::basic_string<WCHAR> ctl_norm_path_key(const WCHAR *path)
 {
     WCHAR full[1024];
-    DWORD k = 0;
+    std::basic_string<WCHAR> dyn;
+    const WCHAR *use = path ? path : (const WCHAR *)u"";
     if (path && path[0]) {
         auto gfp = fn<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
-        if (gfp) k = gfp(path, 1024, full, nullptr);
+        if (gfp) {
+            DWORD k = gfp(path, 1024, full, nullptr);
+            if (k > 0 && k < 1024) {
+                use = full;
+            } else if (k >= 1024) {
+                size_t bytes = 0;
+                if (tt::checked_mul((size_t)k + 1, sizeof(WCHAR), &bytes) && tt::try_alloc_probe(bytes)) {
+                    dyn.resize((size_t)k + 1);
+                    DWORD k2 = gfp(path, k + 1, dyn.data(), nullptr);
+                    if (k2 > 0 && k2 <= k) { dyn.resize(k2); use = dyn.c_str(); }
+                }
+            }
+        }
     }
-    const WCHAR *use = (k > 0 && k < 1024) ? full : (path ? path : (const WCHAR *)u"");
     std::basic_string<WCHAR> key;
     for (const WCHAR *c = use; *c; c++)
         key.push_back(*c >= 'a' && *c <= 'z' ? (WCHAR)(*c - 32) : *c);
@@ -2970,15 +2982,27 @@ static HRESULT typelib_path_actctx(const GUID *g, WORD ma, WORD mi, BSTR *p)
     std::u16string name(wlen, 0);
     memcpy(name.data(), (const BYTE *)kd.lpSectionBase + rec.name_offset, rec.name_len);
     WCHAR full[1024] = {};
+    std::basic_string<WCHAR> dyn;
     typedef DWORD (WINAPI *search_t)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
     auto sp = fn<search_t>("kernel32", "SearchPathW");
     const WCHAR *use = (const WCHAR *)name.c_str();
     if (sp) {
         DWORD n = sp(nullptr, use, nullptr, 1024, full, nullptr);
-        if (n > 0 && n < 1024) use = full;
+        if (n > 0 && n < 1024) {
+            use = full;
+        } else if (n >= 1024) {
+            size_t bytes = 0;
+            if (tt::checked_mul((size_t)n + 1, sizeof(WCHAR), &bytes) && tt::try_alloc_probe(bytes)) {
+                dyn.resize((size_t)n + 1);
+                DWORD n2 = sp(nullptr, use, nullptr, n + 1, dyn.data(), nullptr);
+                if (n2 > 0 && n2 <= n) { dyn.resize(n2); use = dyn.c_str(); }
+            }
+        }
     }
-    *p = tt_SysAllocString(use);
-    return *p ? S_OK : E_OUTOFMEMORY;
+    BSTR res = tt_SysAllocString(use);
+    if (!res) return E_OUTOFMEMORY;
+    if (!tt_poke(p, res)) { tt_SysFreeString(res); return E_POINTER; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_QueryPathOfRegTypeLib(const GUID *g, WORD ma, WORD mi, LCID l, BSTR *p)
 {

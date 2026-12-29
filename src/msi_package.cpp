@@ -306,7 +306,44 @@ static ustr full_path(const ustr &p)
 }
 static ustr folder(int csidl)
 {
-    WCHAR b[1024] = {};
+    static const struct { int csidl; GUID id; } kmap[] = {
+        { 0x1A, { 0x3EB685DB, 0x65F9, 0x4CF6, { 0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D } } },
+        { 0x1C, { 0xF1B32785, 0x6FBA, 0x4FCF, { 0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91 } } },
+        { 0x23, { 0x62AB5D82, 0xFDC1, 0x4DC3, { 0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97 } } },
+        { 0x05, { 0xFDD39AD0, 0x238F, 0x46AF, { 0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7 } } },
+        { 0x06, { 0x1777F761, 0x68AD, 0x4D8A, { 0x87, 0xBD, 0x30, 0xB7, 0x59, 0xFA, 0x33, 0xDD } } },
+        { 0x14, { 0xFD228CB7, 0xAE11, 0x4AE3, { 0x86, 0x4C, 0x16, 0xF3, 0x91, 0x0A, 0xB8, 0xFE } } },
+        { 0x09, { 0x8983036C, 0x27C0, 0x404B, { 0x8F, 0x08, 0x10, 0x2D, 0x10, 0xDC, 0xFD, 0x74 } } },
+        { 0x08, { 0xAE50C081, 0xEBD2, 0x438A, { 0x86, 0x55, 0x8A, 0x09, 0x2E, 0x34, 0x98, 0x7A } } },
+        { 0x13, { 0xC5ABBF53, 0xE17F, 0x4121, { 0x89, 0x00, 0x86, 0x62, 0x6F, 0xC2, 0xC9, 0x73 } } },
+        { 0x1B, { 0x9274BD8D, 0xCFD1, 0x41C3, { 0xB3, 0x5E, 0xB1, 0x3F, 0x55, 0xA7, 0x58, 0xF4 } } },
+        { 0x27, { 0x33E28130, 0x4E1E, 0x4676, { 0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB } } },
+        { 0x19, { 0xC4AA340D, 0xF20F, 0x4863, { 0xAF, 0xEF, 0xF8, 0x7E, 0xF2, 0xE6, 0xBA, 0x25 } } },
+        { 0x10, { 0xB4BFCC3A, 0xDB2C, 0x424C, { 0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41 } } },
+        { 0x17, { 0x0139D44E, 0x6AFE, 0x49F2, { 0x86, 0x90, 0x3D, 0xAF, 0xCA, 0xE6, 0xFF, 0xB8 } } },
+        { 0x02, { 0xA77F5D77, 0x2E2B, 0x44C3, { 0xA6, 0xA2, 0xAB, 0xA6, 0x01, 0x05, 0x4A, 0x51 } } },
+        { 0x16, { 0xA4115719, 0xD62E, 0x491D, { 0xAA, 0x7C, 0xE7, 0x4B, 0x8B, 0xE3, 0xB0, 0x67 } } },
+        { 0x0B, { 0x625B53C3, 0xAB48, 0x4EC1, { 0xBA, 0x1F, 0xA1, 0xEF, 0x41, 0x46, 0xFC, 0x19 } } },
+        { 0x18, { 0x82A5EA35, 0xD9CD, 0x47C5, { 0x96, 0x29, 0xE1, 0x5D, 0x2F, 0x71, 0x4E, 0x6E } } },
+        { 0x07, { 0xB97D20BB, 0xF46A, 0x4C97, { 0xBA, 0x10, 0x5E, 0x36, 0x08, 0x43, 0x08, 0x54 } } },
+        { 0x2D, { 0xB94237E7, 0x57AC, 0x4347, { 0x91, 0x51, 0xB0, 0x8C, 0x6C, 0x32, 0xD1, 0xF7 } } },
+        { 0x15, { 0xA63293E8, 0x664E, 0x48DB, { 0xA0, 0x79, 0xDF, 0x75, 0x9E, 0x05, 0x09, 0xF7 } } },
+        { 0x2F, { 0xD0384E7D, 0xBAC3, 0x4797, { 0x8F, 0x14, 0xCB, 0xA2, 0x29, 0xB3, 0x92, 0xB5 } } },
+        { 0x30, { 0x724EF170, 0xA42D, 0x4FEF, { 0x9F, 0x26, 0xB6, 0x0E, 0x84, 0x6F, 0xBA, 0x4F } } },
+    };
+    int base = csidl & 0xFF;
+    for (const auto &k : kmap) {
+        if (k.csidl != base) continue;
+        WCHAR *p = nullptr;
+        auto gkf = api<LONG (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **)>("shell32", "SHGetKnownFolderPath");
+        if (gkf && gkf(&k.id, 0x8000u /* KF_FLAG_CREATE */, nullptr, &p) == 0 && p) {
+            ustr r = with_bs(wz(p));
+            api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(p);
+            return r;
+        }
+        break;
+    }
+    WCHAR b[MAX_PATH] = {};
     api<LONG (WINAPI *)(void *, int, void *, DWORD, WCHAR *)>("shell32", "SHGetFolderPathW")(nullptr, csidl | 0x8000, nullptr, 0, b);
     return with_bs(wz(b));
 }
@@ -519,12 +556,21 @@ static void log_stamp(char *out, size_t n)
 static void log_begin()
 {
     if (log_depth++) return;
-    WCHAR me[1024] = { 0 };
-    k32<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD)>("GetModuleFileNameW")(nullptr, me, 1023);
-    char st[64], b[1400];
+    auto gmf = k32<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD)>("GetModuleFileNameW");
+    std::vector<WCHAR> me;
+    ustr me_str;
+    for (size_t cap = 1024; cap <= (size_t)UINT32_MAX / 2u; cap *= 2) {
+        if (!tt::try_vec_grow(me, cap)) break;
+        me.resize(cap);
+        DWORD n = gmf(nullptr, me.data(), (DWORD)cap);
+        if (!n) break;
+        if (n < (DWORD)cap) { me[n] = 0; me_str = wz(me.data()); break; }
+    }
+    char st[64];
     log_stamp(st, sizeof st);
-    snprintf(b, sizeof b, "=== Verbose logging started: %s  Build type: SHIP UNICODE 5.00.10011.00  Calling process: %s ===", st, u8(wz(me)).c_str());
-    log_write(true, b);
+    std::string line = std::string("=== Verbose logging started: ") + st +
+        "  Build type: SHIP UNICODE 5.00.10011.00  Calling process: " + u8(me_str) + " ===";
+    log_write(true, line.c_str());
 }
 static void log_end(UINT r)
 {
@@ -1336,6 +1382,20 @@ UINT Package::costing()
     split_list(prop_locked(u"ADDDEFAULT"), adddefault);
     auto listed = [](const std::vector<ustr> &l, const ustr &f) { for (auto &x : l) if (x == u"ALL" || x == f) return true; return false; };
     bool explicit_sel = !addlocal.empty() || !remove.empty() || !reinstall.empty() || !addsource.empty() || !adddefault.empty();
+    struct FeatCompFlags { bool has_comp = false, any_sourceable = false, any_localable = false; };
+    std::unordered_map<ustr, FeatCompFlags> feat_flags;
+    feat_flags.reserve(features.size() * 2 + 8);
+    for (const auto &ckv : comps) {
+        bool compressed = comp_compressed.count(ckv.first) != 0;
+        bool sourceable = !compressed;
+        bool localable = ((ckv.second.attrs & 0x03) != 1) || compressed;
+        for (const auto &fn : ckv.second.features) {
+            FeatCompFlags &fl = feat_flags[fn];
+            fl.has_comp = true;
+            if (sourceable) fl.any_sourceable = true;
+            if (localable) fl.any_localable = true;
+        }
+    }
     for (auto &n : feature_order) {
         Feature &f = features[n];
         f.action = IS_UNKNOWN;
@@ -1353,25 +1413,11 @@ UINT Package::costing()
         else if (!installed && explicit_sel && remove.empty() && addlocal.empty() && !reinstall.empty()) f.action = IS_UNKNOWN;
         if (f.level <= 0 && (f.action == IS_LOCAL || f.action == IS_SOURCE)) f.action = IS_UNKNOWN;
         if (f.action == IS_SOURCE) {
-            bool has_comp = false, any_sourceable = false;
-            for (const auto &ckv : comps) {
-                for (const auto &fn : ckv.second.features) {
-                    if (fn != n) continue;
-                    has_comp = true;
-                    if (!comp_compressed.count(ckv.first)) any_sourceable = true;
-                }
-            }
-            if (has_comp && !any_sourceable) f.action = IS_LOCAL;
+            auto fit = feat_flags.find(n);
+            if (fit != feat_flags.end() && fit->second.has_comp && !fit->second.any_sourceable) f.action = IS_LOCAL;
         } else if (f.action == IS_LOCAL) {
-            bool has_comp = false, any_localable = false;
-            for (const auto &ckv : comps) {
-                for (const auto &fn : ckv.second.features) {
-                    if (fn != n) continue;
-                    has_comp = true;
-                    if ((ckv.second.attrs & 0x03) != 1 || comp_compressed.count(ckv.first)) any_localable = true;
-                }
-            }
-            if (has_comp && !any_localable) f.action = IS_SOURCE;
+            auto fit = feat_flags.find(n);
+            if (fit != feat_flags.end() && fit->second.has_comp && !fit->second.any_localable) f.action = IS_SOURCE;
         }
     }
     /* children follow parents that go away or are not installed */
@@ -5416,9 +5462,13 @@ UINT Package::do_action(const ustr &a)
                 if (sl != ustr::npos) sd = fp.substr(0, sl + 1);
             }
             if (sd.empty()) {
-                WCHAR cwd[1024];
-                DWORD n = k32<DWORD (WINAPI *)(DWORD, WCHAR *)>("GetCurrentDirectoryW")(1024, cwd);
-                if (n && n < 1024) sd = with_bs(wz(cwd));
+                auto gcd = k32<DWORD (WINAPI *)(DWORD, WCHAR *)>("GetCurrentDirectoryW");
+                DWORD need = gcd(0, nullptr);
+                if (need) {
+                    auto cwd = tt::try_make_unique<WCHAR[]>((size_t)need + 1);
+                    DWORD n = cwd ? gcd(need + 1, cwd.get()) : 0;
+                    if (n && n <= need) sd = with_bs(wz(cwd.get()));
+                }
             }
         }
         if (!sd.empty()) { props[u"SourceDir"] = sd; props[u"SOURCEDIR"] = sd; }

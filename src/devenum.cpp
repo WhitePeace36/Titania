@@ -5320,14 +5320,44 @@ static WINAPI BOOL tt_SetupDiGetClassInstallParamsA(HANDLE h, SP_DEVINFO_DATA *d
 { return tt_SetupDiGetClassInstallParamsW(h, dev, out, size, req); }
 static WINAPI BOOL tt_SetupDiSetClassInstallParamsW(HANDLE h, SP_DEVINFO_DATA *dev, const SP_CLASSINSTALL_HEADER *in, DWORD size)
 {
+    if ((!in && size) || (in && size < sizeof(SP_CLASSINSTALL_HEADER))) {
+        SetRef ref(h);
+        if (!ref) return FALSE;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::vector<uint8_t> snap;
+    if (in) {
+        DWORD cb = 0;
+        if (!tt_mem_readable(in, size) || !tt_peek_copy(&cb, in, 4) || cb != sizeof(SP_CLASSINSTALL_HEADER)) {
+            SetRef ref(h);
+            if (!ref) return FALSE;
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (!tt::try_vec_grow(snap, size)) {
+            SetRef ref(h);
+            if (!ref) return FALSE;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        snap.resize(size);
+        if (!tt_peek_copy(snap.data(), in, size)) {
+            SetRef ref(h);
+            if (!ref) return FALSE;
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        memcpy(&cb, snap.data(), 4);
+        if (cb != sizeof(SP_CLASSINSTALL_HEADER)) {
+            SetRef ref(h);
+            if (!ref) return FALSE;
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
     SetRef ref(h);
     if (!ref) return FALSE;
-    if ((!in && size) || (in && size < sizeof(SP_CLASSINSTALL_HEADER))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (in) {
-        if (size > (16u << 20) || !tt_mem_readable(in, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        DWORD cb = 0; memcpy(&cb, in, 4);
-        if (cb != sizeof(SP_CLASSINSTALL_HEADER)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    }
     int ni = -1;
     if (dev && (ni = devinfo_node(ref.get(), dev)) < 0) return FALSE;
     std::vector<uint8_t> *slot = dev ? &ref->dev_cls_params[ni] : &ref->set_cls_params;
@@ -5338,7 +5368,7 @@ static WINAPI BOOL tt_SetupDiSetClassInstallParamsW(HANDLE h, SP_DEVINFO_DATA *d
         else if (auto it = ref->dev_params.find(ni); it != ref->dev_params.end()) it->second.Flags &= ~DI_CLASSINSTALLPARAMS_;
         return TRUE;
     }
-    slot->assign((const uint8_t *)in, (const uint8_t *)in + size);
+    *slot = std::move(snap);
     InstallParams &ip = dev ? ref->dev_params[ni] : ref->set_params;
     ip.Flags |= DI_CLASSINSTALLPARAMS_;
     return TRUE;

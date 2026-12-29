@@ -120,6 +120,8 @@ struct dir_stream {
     uint32_t void_n;      /* active void ranges in voids[0..void_n-1] (sorted, disjoint) */
     uint32_t void_lock;   /* spin/futex lock (owner Linux tid) protecting voids[] & void_n */
     stream_void voids[STREAM_VOIDS_MAX];
+    uint32_t qw_bytes;    /* atomic: cross-process quota-waiting write bytes for this direction */
+    uint8_t pad_[20];     /* cache-line pad to 320 bytes so full-duplex directions & adjacent slots never false-share */
 };
 struct ns_slot { uint32_t state, server_pid, client_pid, open_mode; uint64_t gen, disc_gen; uint32_t out_size, in_size, sock_id, accepting /* atomic: the server's overlapped ConnectNamedPipe operations not completed yet */; uint64_t s_wr, c_rd, c_wr, s_rd;
                  uint32_t c_sqos /* the client's SECURITY_QUALITY_OF_SERVICE: level | SQOS_STATIC | SQOS_EFFECTIVE_ONLY */,
@@ -129,29 +131,36 @@ struct ns_slot { uint32_t state, server_pid, client_pid, open_mode; uint64_t gen
 struct ns_page { uint32_t magic, seq, max_inst, pipe_mode, timeout, nslots /* slots ever used */; uint64_t next_gen; char name[256]; ns_slot slots[NSLOTS]; };
 struct ns_page_ext {
     ns_page base;
-    uint32_t qw_bytes[NSLOTS][2];           /* atomic: cross-process quota-waiting write bytes (0=s->c, 1=c->s) */
+    uint8_t pad_ext[32];                    /* align ds[0][0] to a 64-byte cache line boundary */
     dir_stream ds[NSLOTS][2];               /* 0 = server->client, 1 = client->server (PIB-3 in-socket serialization & void ranges) */
     alignas(8) uint64_t rd_pend_bytes[NSLOTS][2]; /* atomic SEQ_CST: pending reader buffer bytes (0=server, 1=client) */
 };
 /* Overflow slab (<base>.ns.<chunk>, chunk >= 1) for PIPE_UNLIMITED_INSTANCES beyond NSLOTS. */
 struct ns_slab {
     ns_slot slots[NSLOTS];
-    uint32_t qw_bytes[NSLOTS][2];
     dir_stream ds[NSLOTS][2];
     alignas(8) uint64_t rd_pend_bytes[NSLOTS][2];
 };
-static_assert(sizeof(dir_stream) == 296 && sizeof(ns_slot) == 112 && offsetof(ns_slot, gen) == 16 && offsetof(ns_slot, out_size) == 32 &&
+static_assert(sizeof(dir_stream) == 320 && (sizeof(dir_stream) % 64) == 0 &&
+              sizeof(ns_slot) == 112 && offsetof(ns_slot, gen) == 16 && offsetof(ns_slot, out_size) == 32 &&
               offsetof(ns_slot, s_wr) == 48 && offsetof(ns_slot, c_sqos) == 80 && offsetof(ns_slot, pw_pid) == 88 &&
               offsetof(ns_page, next_gen) == 24 && offsetof(ns_page, name) == 32 &&
               offsetof(ns_page, slots) == 288 && sizeof(ns_page) == 288 + NSLOTS * 112 &&
-              offsetof(ns_page_ext, rd_pend_bytes) == sizeof(ns_page) + NSLOTS * 8 + NSLOTS * 2 * sizeof(dir_stream) &&
-              sizeof(ns_page_ext) == sizeof(ns_page) + NSLOTS * 8 + NSLOTS * 2 * sizeof(dir_stream) + NSLOTS * 16 &&
-              offsetof(ns_slab, qw_bytes) == NSLOTS * 112 &&
-              offsetof(ns_slab, ds) == NSLOTS * 112 + NSLOTS * 8 &&
-              offsetof(ns_slab, rd_pend_bytes) == NSLOTS * 112 + NSLOTS * 8 + NSLOTS * 2 * sizeof(dir_stream) &&
-              sizeof(ns_slab) == NSLOTS * 112 + NSLOTS * 8 + NSLOTS * 2 * sizeof(dir_stream) + NSLOTS * 16,
+              (offsetof(ns_page_ext, ds) % 64) == 0 &&
+              offsetof(ns_page_ext, rd_pend_bytes) == sizeof(ns_page) + 32 + NSLOTS * 2 * sizeof(dir_stream) &&
+              sizeof(ns_page_ext) == sizeof(ns_page) + 32 + NSLOTS * 2 * sizeof(dir_stream) + NSLOTS * 16 &&
+              (offsetof(ns_slab, ds) % 64) == 0 &&
+              offsetof(ns_slab, ds) == NSLOTS * 112 &&
+              offsetof(ns_slab, rd_pend_bytes) == NSLOTS * 112 + NSLOTS * 2 * sizeof(dir_stream) &&
+              sizeof(ns_slab) == NSLOTS * 112 + NSLOTS * 2 * sizeof(dir_stream) + NSLOTS * 16,
               "one layout for 32- and 64-bit processes");
-constexpr uint32_t NS_MAGIC = 0x54504E37;   /* "TPN7" (compatible base prefix; ext tail holds qw_bytes + ds) */
+constexpr uint32_t NS_MAGIC = 0x54504E38;   /* "TPN8" (64B-aligned dir_stream with per-dir qw_bytes) */
+static inline int ftruncate_eintr(int fd, off_t len)
+{
+    int r;
+    do r = ftruncate(fd, len); while (r < 0 && errno == EINTR);
+    return r;
+}
 constexpr uint32_t SQOS_STATIC = 0x100;   /* c_sqos: static context tracking, captured at open */
 constexpr uint32_t SQOS_EFFECTIVE_ONLY = 0x200;   /* c_sqos: strip disabled privileges */
 /* c_sqos: two bits each, the server's end and (<< 1) the client's (end_bit). A new client clears all but SHARED_END of the server */
@@ -756,7 +765,7 @@ ns *ns_open(const std::string &base, bool create)
             continue;
         }
         if ((!create && (size_t)a.st_size < sizeof(ns_page)) || !tt_fd_fill(fd, sizeof(ns_page_ext))) {   /* (the size alone: its maker was killed) */
-            if ((size_t)a.st_size < sizeof(ns_page)) (void)!ftruncate(fd, a.st_size);   /* (nobody has it mapped. Bug: tt_pipe_enum did, by the size, and died) */
+            if ((size_t)a.st_size < sizeof(ns_page)) (void)!ftruncate_eintr(fd, a.st_size);   /* (nobody has it mapped. Bug: tt_pipe_enum did, by the size, and died) */
             lk(fd, F_OFD_SETLK, F_UNLCK, 0);
             tt_nosuspend_leave();
             close(fd);
@@ -975,19 +984,6 @@ ns_slot *slot_of(tt_pipe *p)
     if (p->slot < NSLOTS) return &p->n->pg->slots[p->slot];
     return p->slab ? &p->slab->slots[p->slot % NSLOTS] : NULL;
 }
-static inline uint32_t *slot_qw_bytes(ns *n, int slot, int dir)
-{
-    if (!n || slot < 0) return nullptr;
-    if (slot < NSLOTS) return &((ns_page_ext *)n->pg)->qw_bytes[slot][dir];
-    ns_slab *sb = ns_slab_get(n, slot / NSLOTS, false);
-    return sb ? &sb->qw_bytes[slot % NSLOTS][dir] : nullptr;
-}
-static inline uint32_t *slot_qw_bytes(tt_pipe *p, int dir)
-{
-    if (!p->n || p->slot < 0) return nullptr;
-    if (p->slot < NSLOTS) return &((ns_page_ext *)p->n->pg)->qw_bytes[p->slot][dir];
-    return p->slab ? &p->slab->qw_bytes[p->slot % NSLOTS][dir] : nullptr;
-}
 static inline dir_stream *slot_ds(ns *n, int slot, int dir)
 {
     if (!n || slot < 0) return nullptr;
@@ -1000,6 +996,16 @@ static inline dir_stream *slot_ds(tt_pipe *p, int dir)
     if (!p->n || p->slot < 0) return nullptr;
     if (p->slot < NSLOTS) return &((ns_page_ext *)p->n->pg)->ds[p->slot][dir];
     return p->slab ? &p->slab->ds[p->slot % NSLOTS][dir] : nullptr;
+}
+static inline uint32_t *slot_qw_bytes(ns *n, int slot, int dir)
+{
+    dir_stream *d = slot_ds(n, slot, dir);
+    return d ? &d->qw_bytes : nullptr;
+}
+static inline uint32_t *slot_qw_bytes(tt_pipe *p, int dir)
+{
+    dir_stream *d = slot_ds(p, dir);
+    return d ? &d->qw_bytes : nullptr;
 }
 static inline uint64_t *slot_rd_pend_bytes(ns *n, int slot, int end)
 {
@@ -1581,7 +1587,7 @@ template <class F> ssize_t spill_put(tt_pipe *p, const void *buf, size_t n, bool
         ok = tt_pwrite_all(sfd, &h, sizeof h, 0);
         if (!ok) we = errno;
     }
-    if (!ok && !fresh) (void)!ftruncate(sfd, st.st_size);
+    if (!ok && !fresh) (void)!ftruncate_eintr(sfd, st.st_size);
     close(sfd);
     if (!ok && fresh) unlink(path.c_str());
     if (ok) __atomic_or_fetch(&sl->c_sqos, sp_bit, __ATOMIC_SEQ_CST);
@@ -1692,7 +1698,7 @@ NTSTATUS spill_read(tt_pipe *p, char *buf, DWORD n, DWORD *got, bool msg_mode)
                 h.head = sizeof(spill_hdr);
                 h.tail = sizeof(spill_hdr) + rem;
                 (void)tt_pwrite_all(sfd, &h, sizeof h, 0);
-                (void)!ftruncate(sfd, (off_t)h.tail);
+                (void)!ftruncate_eintr(sfd, (off_t)h.tail);
             } else {
                 (void)tt_pwrite_all(sfd, &h, sizeof h, 0);
             }
@@ -1848,7 +1854,7 @@ struct long_msg {
     bool take_back(tt_pipe *p)
     {
         if (!sent) return true;
-        if (told < 0 || ftruncate(mem, 0)) return false;
+        if (told < 0 || ftruncate_eintr(mem, 0)) return false;
         const uint64_t unread = n - (uint64_t)lseek(mem, 0, SEEK_CUR);
         ns_slot *sl = slot_of(p);
         if (!sl || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != gen) return true;
@@ -1923,7 +1929,10 @@ int64_t long_recv(tt_pipe *p, int fd, bool peek, int *mem, int *told)
     const ssize_t r = tt_recv_fds(fd, &iov, 1, fds, 2, &n, MSG_DONTWAIT | MSG_PEEK | MSG_TRUNC);
     if (r < 0) return -1;
     if (!n) { errno = r >= (ssize_t)sizeof hdr && hdr > (size_t)r - sizeof hdr ? EBADMSG : EAGAIN; return -1; }
-    if (!peek && !__atomic_load_n(&p->shared, __ATOMIC_ACQUIRE)) recv(fd, &taken, sizeof taken, MSG_DONTWAIT);   /* the same one: its descriptors are here */
+    if (!peek && !__atomic_load_n(&p->shared, __ATOMIC_ACQUIRE)) {
+        ssize_t dr;
+        do dr = recv(fd, &taken, sizeof taken, MSG_DONTWAIT); while (dr < 0 && errno == EINTR);
+    }   /* the same one: its descriptors are here */
     else if (!peek) {   /* another process that has this end may have taken that one: what comes now counts */
         struct iovec tiov[2] = { { &taken, sizeof taken }, { over_buf(p), PIPE_MSG_CHUNK } };
         const ssize_t t = tiov[1].iov_base ? tt_recv_fds(fd, tiov, 2, tfds, 2, &n, MSG_DONTWAIT) : (errno = ENOMEM, -1);
@@ -2002,7 +2011,8 @@ int unread_bytes(tt_pipe *p, int fd)
         uint32_t hdr = 0;
         int mem, told;
         if (!q || !p->message || p->left_size()) return q;
-        const ssize_t sz = recv(fd, &hdr, sizeof hdr, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
+        ssize_t sz;
+        do sz = recv(fd, &hdr, sizeof hdr, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (sz < 0 && errno == EINTR);
         if (sz < (ssize_t)sizeof hdr || hdr <= (size_t)sz - sizeof hdr) return q;
         if (long_recv(p, fd, true, &mem, &told) < 0) {
             if (errno != EBADMSG) return q;
@@ -2151,7 +2161,8 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
             continue;
         }
         if (pkt_pay == 0) {
-            recv(fd, &hdr, sizeof hdr, MSG_DONTWAIT);
+            ssize_t dr;
+            do dr = recv(fd, &hdr, sizeof hdr, MSG_DONTWAIT); while (dr < 0 && errno == EINTR);
             return 0;
         }
         if (pkt_pay <= n - *got) {
@@ -5602,7 +5613,11 @@ static void end_disconnect(tt_object *o, tt_pipe *p, bool writes_wait)
              * one go: a read of another thread could take such a message in between, and its rest would stay here */
             char gone[1024];
             tt::ScopedLock l(p->rl);
-            while (fd >= 0 && recv(fd, gone, sizeof gone, MSG_DONTWAIT) > 0) {}
+            while (fd >= 0) {
+                ssize_t dr = recv(fd, gone, sizeof gone, MSG_DONTWAIT);
+                if (dr > 0 || (dr < 0 && errno == EINTR)) continue;
+                break;
+            }
             p->left_drop();
         }
         fchmod(p->n->fd, 0600);   /* a sidecar of the other end, a flush */
@@ -7166,8 +7181,11 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
             if (lft) msg = lft;
             else if (q) {
                 uint32_t hdr = 0;
-                ssize_t sz = recv(fd, &hdr, sizeof hdr, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
-                if (sz < 0 && errno == ECONNRESET) sz = recv(fd, &hdr, sizeof hdr, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
+                ssize_t sz;
+                do sz = recv(fd, &hdr, sizeof hdr, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (sz < 0 && errno == EINTR);
+                if (sz < 0 && errno == ECONNRESET) {
+                    do sz = recv(fd, &hdr, sizeof hdr, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (sz < 0 && errno == EINTR);
+                }
                 if (sz >= (ssize_t)sizeof hdr) {
                     msg = (DWORD)((size_t)sz - sizeof hdr);
                     if (hdr > msg) { msg = hdr; if (buf && n) full = long_recv(p, fd, true, &mem, &told) < 0 && errno == EMFILE; }
@@ -7278,8 +7296,15 @@ static BOOL peek_fd(tt_object *o, void *buf, DWORD n, DWORD *read, DWORD *avail,
         if (!pipe2(t, O_CLOEXEC | O_NONBLOCK)) {
             DWORD want = n < (DWORD)a ? n : (DWORD)a;
             fcntl(t[1], F_SETPIPE_SZ, (int)(want < (1u << 20) ? want : (1u << 20)));   /* best effort: room for all of it */
-            ssize_t c = tee(fd, t[1], want, SPLICE_F_NONBLOCK);
-            if (c > 0) { tt_vm_cow_materialize(buf, (size_t)c); ssize_t k = ::read(t[0], buf, (size_t)c); got = k > 0 ? (DWORD)k : 0; if (k < 0 && errno == EFAULT) bad = true; }
+            ssize_t c;
+            do c = tee(fd, t[1], want, SPLICE_F_NONBLOCK); while (c < 0 && errno == EINTR);
+            if (c > 0) {
+                tt_vm_cow_materialize(buf, (size_t)c);
+                ssize_t k;
+                do k = ::read(t[0], buf, (size_t)c); while (k < 0 && errno == EINTR);
+                got = k > 0 ? (DWORD)k : 0;
+                if (k < 0 && errno == EFAULT) bad = true;
+            }
             close(t[0]); close(t[1]);
         }
     }

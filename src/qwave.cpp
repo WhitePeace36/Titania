@@ -17,6 +17,7 @@
  */
 #include "titania.h"
 #include "nt_io.h"
+#include "util/completing.h"
 #include "util/guest_copy.h"
 #include "util/read_once.h"
 #include "util/svc_main.h"
@@ -92,6 +93,8 @@ struct qos {
     std::vector<pending_notify> pending;
 };
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+tt_completing completing;
 std::vector<qos *> handles;
 uintptr_t handle_seq;   /* lock: handles are counted, never reused (review 117 L9: the heap pointer was the handle, so a
                          * closed one could name a later handle allocated at the same address) */
@@ -196,14 +199,23 @@ static WINAPI BOOL tt_QOSCreateHandle(QOS_VERSION *v, HANDLE *out)
 static WINAPI BOOL tt_QOSCloseHandle(HANDLE h)
 {
     qos *q;
+    std::vector<pending_notify> pend;
     {
         tt::ScopedLock g(lock);
         q = find(h);
         if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         handles.erase(std::find(handles.begin(), handles.end(), q));
+        pend.swap(q->pending);
+        if (!pend.empty()) completing.begin();
+        else completing.wait(&cv, &lock);
     }
-    for (pending_notify &pn : q->pending)
-        tt_overlapped_complete(nullptr, pn.ov, 0xC0000120u /* STATUS_CANCELLED */, 0, false);
+    if (!pend.empty()) {
+        for (pending_notify &pn : pend)
+            tt_overlapped_complete(nullptr, pn.ov, 0xC0000120u /* STATUS_CANCELLED */, 0, false);
+        tt::ScopedLock g(lock);
+        completing.end(&cv);
+        completing.wait(&cv, &lock);
+    }
     for (flow &f : q->flows) for (member &m : f.socks) restore(m);
     delete q;
     return TRUE;
@@ -286,10 +298,17 @@ static WINAPI BOOL tt_QOSRemoveSocketFromFlow(HANDLE h, SOCKET s, DWORD flow_id,
             }
             if (removed) break;
         }
+        if (removed && !cancel_ovs.empty()) completing.begin();
+        else if (removed) completing.wait(&cv, &lock);
     }
     if (!removed) { tt_set_last_error(ERROR_NOT_FOUND); return FALSE; }
-    for (void *ov : cancel_ovs)
-        tt_overlapped_complete(nullptr, ov, 0xC0000120u /* STATUS_CANCELLED */, 0, false);
+    if (!cancel_ovs.empty()) {
+        for (void *ov : cancel_ovs)
+            tt_overlapped_complete(nullptr, ov, 0xC0000120u /* STATUS_CANCELLED */, 0, false);
+        tt::ScopedLock g(lock);
+        completing.end(&cv);
+        completing.wait(&cv, &lock);
+    }
     return TRUE;
 }
 
@@ -531,7 +550,11 @@ static WINAPI BOOL tt_QOSCancel(HANDLE h, void *ov)
     {
         tt::ScopedLock g(lock);
         qos *q = find(h);
-        if (!q) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (!q) {
+            if (ov) completing.wait(&cv, &lock);
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
         if (!ov) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         for (size_t i = 0; i < q->pending.size(); i++) {
             if (q->pending[i].ov == ov) {
@@ -540,9 +563,16 @@ static WINAPI BOOL tt_QOSCancel(HANDLE h, void *ov)
                 break;
             }
         }
+        if (found) completing.begin();
+        else completing.wait(&cv, &lock);
     }
     if (!found) { tt_set_last_error(ERROR_NOT_FOUND); return FALSE; }
     tt_overlapped_complete(nullptr, ov, 0xC0000120u /* STATUS_CANCELLED */, 0, false);
+    {
+        tt::ScopedLock g(lock);
+        completing.end(&cv);
+        completing.wait(&cv, &lock);
+    }
     return TRUE;
 }
 

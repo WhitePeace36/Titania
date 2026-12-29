@@ -20611,3 +20611,17 @@ src/process.cpp                       ^test_h32_sib_proc_ui_1440\b
 src/win32u_ext.cpp                    ^test_h32_sib_proc_ui_1440\b
 src/orpc.cpp                          ^test_h32_sib_proc_ui_1440\b
 tests/test_h32_sib_proc_ui_1440.c     ^test_h32_sib_proc_ui_1440\b
+# test_h32_p281_unblk_1440: Bug Hunt 32 P1/P2 unblocked wave
+src/oleaut32.cpp                      ^test_h32_p281_unblk_1440\b
+src/quartz.cpp                        ^test_h32_p281_unblk_1440\b
+src/qwave.cpp                         ^test_h32_p281_unblk_1440\b
+src/msi_package.cpp                   ^test_h32_p281_unblk_1440\b
+src/msi_product.cpp                   ^test_h32_p281_unblk_1440\b
+src/ws2_32_ext.cpp                    ^test_h32_p281_unblk_1440\b
+src/pipe.cpp                          ^test_h32_p281_unblk_1440\b
+src/clipboard.cpp                     ^test_h32_p281_unblk_1440\b
+src/gdiplus_metafile.cpp              ^test_h32_p281_unblk_1440\b
+src/devenum.cpp                       ^test_h32_p281_unblk_1440\b
+src/oleaut32_typelib.cpp              ^test_h32_p281_unblk_1440\b
+src/cfgmgr32_ext.cpp                  ^test_h32_p281_unblk_1440\b
+tests/test_h32_p281_unblk_1440.c      ^test_h32_p281_unblk_1440\b

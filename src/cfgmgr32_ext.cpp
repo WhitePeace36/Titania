@@ -824,7 +824,26 @@ static WINAPI CONFIGRET tt_CM_Add_Empty_Log_Conf_Ex(LOG_CONF *plcLogConf, DEVINS
     vec.insert(pos, obj);
     LOG_CONF out_lc = alloc_lc_handle_locked(obj);
     l.unlock();
-    *plcLogConf = out_lc;
+    if (!tt_poke(plcLogConf, out_lc)) {
+        tt::ScopedLock rl(g_lc_lock);
+        auto hit = g_lc_handles.find(out_lc);
+        if (hit != g_lc_handles.end()) {
+            LogConfObj *o = hit->second;
+            g_lc_handles.erase(hit);
+            o->handles--;
+            if (!o->removed) {
+                o->removed = true;
+                auto dit = g_dev_logconfs.find({ o->devinst, o->type });
+                if (dit != g_dev_logconfs.end()) {
+                    auto &v = dit->second;
+                    v.erase(std::remove(v.begin(), v.end(), o), v.end());
+                    if (v.empty()) g_dev_logconfs.erase(dit);
+                }
+            }
+            maybe_destroy_lc_locked(o);
+        }
+        return CR_INVALID_POINTER;
+    }
     return CR_SUCCESS;
 }
 
@@ -888,7 +907,10 @@ static WINAPI CONFIGRET tt_CM_Get_First_Log_Conf_Ex(LOG_CONF *plcLogConf, DEVINS
     if (dit == g_dev_logconfs.end() || dit->second.empty()) return CR_NO_MORE_LOG_CONF;
     LOG_CONF out_lc = plcLogConf ? alloc_lc_handle_locked(dit->second[0]) : 0;
     l.unlock();
-    if (plcLogConf) *plcLogConf = out_lc;
+    if (plcLogConf && !tt_poke(plcLogConf, out_lc)) {
+        tt_CM_Free_Log_Conf_Handle(out_lc);
+        return CR_INVALID_POINTER;
+    }
     return CR_SUCCESS;
 }
 
@@ -915,7 +937,10 @@ static WINAPI CONFIGRET tt_CM_Get_Next_Log_Conf_Ex(LOG_CONF *plcLogConf, LOG_CON
             if (i + 1 >= vec.size()) return CR_NO_MORE_LOG_CONF;
             LOG_CONF out_lc = plcLogConf ? alloc_lc_handle_locked(vec[i + 1]) : 0;
             l.unlock();
-            if (plcLogConf) *plcLogConf = out_lc;
+            if (plcLogConf && !tt_poke(plcLogConf, out_lc)) {
+                tt_CM_Free_Log_Conf_Handle(out_lc);
+                return CR_INVALID_POINTER;
+            }
             return CR_SUCCESS;
         }
     }
@@ -974,7 +999,23 @@ static WINAPI CONFIGRET tt_CM_Add_Res_Des_Ex(RES_DES *prdResDes, LOG_CONF lcLogC
     lc->res_list.push_back(rd);
     RES_DES out_rd = prdResDes ? alloc_rd_handle_locked(rd) : 0;
     l.unlock();
-    if (prdResDes) *prdResDes = out_rd;
+    if (prdResDes && !tt_poke(prdResDes, out_rd)) {
+        tt::ScopedLock rl(g_lc_lock);
+        auto hit = g_rd_handles.find(out_rd);
+        if (hit != g_rd_handles.end()) {
+            ResDesObj *r = hit->second;
+            g_rd_handles.erase(hit);
+            r->handles--;
+            if (!r->removed && r->parent) {
+                auto &rl_list = r->parent->res_list;
+                rl_list.erase(std::remove(rl_list.begin(), rl_list.end(), r), rl_list.end());
+                r->removed = true;
+                r->parent = nullptr;
+            }
+            maybe_destroy_rd_locked(r);
+        }
+        return CR_INVALID_POINTER;
+    }
     return CR_SUCCESS;
 }
 
@@ -1006,7 +1047,17 @@ static WINAPI CONFIGRET tt_CM_Modify_Res_Des_Ex(RES_DES *prdResDes, RES_DES rdRe
     rd->data = std::move(data);
     RES_DES out_rd = alloc_rd_handle_locked(rd);
     l.unlock();
-    *prdResDes = out_rd;
+    if (!tt_poke(prdResDes, out_rd)) {
+        tt::ScopedLock rl(g_lc_lock);
+        auto hit = g_rd_handles.find(out_rd);
+        if (hit != g_rd_handles.end()) {
+            ResDesObj *r = hit->second;
+            g_rd_handles.erase(hit);
+            r->handles--;
+            maybe_destroy_rd_locked(r);
+        }
+        return CR_INVALID_POINTER;
+    }
     return CR_SUCCESS;
 }
 
@@ -1039,7 +1090,25 @@ static WINAPI CONFIGRET tt_CM_Free_Res_Des_Ex(RES_DES *prdResDes, RES_DES rdResD
     RES_DES out_rd = (idx > 0) ? alloc_rd_handle_locked(list[idx - 1])
                                : (RES_DES)alloc_lc_handle_locked(lc);
     l.unlock();
-    *prdResDes = out_rd;
+    if (!tt_poke(prdResDes, out_rd)) {
+        tt::ScopedLock rl(g_lc_lock);
+        auto rit = g_rd_handles.find(out_rd);
+        if (rit != g_rd_handles.end()) {
+            ResDesObj *r = rit->second;
+            g_rd_handles.erase(rit);
+            r->handles--;
+            maybe_destroy_rd_locked(r);
+        } else {
+            auto lit = g_lc_handles.find((LOG_CONF)out_rd);
+            if (lit != g_lc_handles.end()) {
+                LogConfObj *o = lit->second;
+                g_lc_handles.erase(lit);
+                o->handles--;
+                maybe_destroy_lc_locked(o);
+            }
+        }
+        return CR_INVALID_POINTER;
+    }
     return CR_SUCCESS;
 }
 
@@ -1106,8 +1175,10 @@ static WINAPI CONFIGRET tt_CM_Get_Next_Res_Des_Ex(RES_DES *prdResDes, RES_DES rd
             RESOURCEID out_id = cand->res_id;
             RES_DES out_rd = prdResDes ? alloc_rd_handle_locked(cand) : 0;
             l.unlock();
-            if (pResourceID) *pResourceID = out_id;
-            if (prdResDes) *prdResDes = out_rd;
+            if ((pResourceID && !tt_poke(pResourceID, out_id)) || (prdResDes && !tt_poke(prdResDes, out_rd))) {
+                if (out_rd) tt_CM_Free_Res_Des_Handle(out_rd);
+                return CR_INVALID_POINTER;
+            }
             return CR_SUCCESS;
         }
     }

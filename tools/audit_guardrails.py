@@ -6061,7 +6061,7 @@ SHARED_LAYOUTS: Tuple[str, ...] = (
     'jobs, messages | src/spawn.cpp | JOB_WIRE_MAGIC=0x31424F4Au | job_wire_state JOB_IN JOB_SERVE_* | 941cda8f23b0',
     'handle broker | src/hbroker.cpp | - | hb_msg hb_tt hb_apc hb_vm hb_vm_map tt_vm_region tt_rthread_info HB_* TTX_* TT_VM_* VM_TOKEN JOB_LIFELINE addr_of | b9b799329ba6',
     'debugger channel | src/debugapi.cpp | - | dbg_msg DBGM_* HD_* | 097c6d6db22a',
-    'named pipes | src/pipe.cpp | NS_MAGIC=0x54504E37 | ns_page S_FREE SQOS_* rioc_msg PIPE_SD_OFF_ | e567d40cb172',
+    'named pipes | src/pipe.cpp | NS_MAGIC=0x54504E38 | ns_page S_FREE SQOS_* rioc_msg PIPE_SD_OFF_ | 91906423747f',
     'RPC | src/rpc_rt.cpp | - | T_HELLO Hello ReqHdr RepHdr | 93803709c592',
     'COM servers of other processes | src/orpc.cpp | - | M_CALL Hdr | 8f2024645bb3',
     'share modes, delete pending, image marks | src/share.cpp | SHARE_SCHEME=2 | share_hint HINT_MAGIC B_GUARD B_ACC B_DENY OBJ_DEV LNK_DEV PEND_NORMAL LOCK_FILES open_lock_file lock_place | 413bc33aa03f',

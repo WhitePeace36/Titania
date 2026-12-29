@@ -1325,15 +1325,22 @@ static bool sa_probe_desc(SAFEARRAY *psa, bool writable, USHORT *dims_out)
     if (dims_out) *dims_out = dims;
     return true;
 }
+static SAFEARRAY *sa_alloc_desc_raw(UINT dims, bool tail)
+{
+    size_t sz = 16 + sizeof(SAFEARRAY) + sizeof(SAFEARRAYBOUND) * (dims - 1) + (tail ? sizeof(SaTail) : 0);
+    uint8_t *p = (uint8_t *)tt_heap_alloc(sz, true);
+    if (!p) return nullptr;
+    SAFEARRAY *sa = (SAFEARRAY *)(p + 16);
+    sa->cDims = (USHORT)dims;
+    if (SaTail *t = tail ? (SaTail *)(sa->rgsabound + dims) : nullptr) t->key = sa_key(t);
+    return sa;
+}
 static HRESULT sa_alloc_descriptor(UINT dims, SAFEARRAY **out, bool tail = true)
 {
     if (!out || !dims || dims > 65535 || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    size_t sz = 16 + sizeof(SAFEARRAY) + sizeof(SAFEARRAYBOUND) * (dims - 1) + (tail ? sizeof(SaTail) : 0);
-    uint8_t *p = (uint8_t *)tt_heap_alloc(sz, true);
-    if (!p) return E_OUTOFMEMORY;
-    *out = (SAFEARRAY *)(p + 16);
-    (*out)->cDims = (USHORT)dims;
-    if (SaTail *t = tail ? (SaTail *)((*out)->rgsabound + dims) : nullptr) t->key = sa_key(t);
+    SAFEARRAY *sa = sa_alloc_desc_raw(dims, tail);
+    if (!sa) return E_OUTOFMEMORY;
+    if (!tt_poke(out, sa)) { tt_heap_free((uint8_t *)sa - 16); return E_INVALIDARG; }
     tt_set_last_error(0);
     return S_OK;
 }
@@ -1342,16 +1349,18 @@ static HRESULT sa_alloc_descriptor_ex(VARTYPE vt, UINT dims, SAFEARRAY **out)
 {
     if (!dims || dims > 65535) return E_INVALIDARG;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    HRESULT hr = sa_alloc_descriptor(dims, out, vt_features(vt) & FADF_CALLS_);
-    if (hr < 0) return hr;
-    if (vt == VT_RECORD) (*out)->fFeatures = FADF_RECORD;
+    SAFEARRAY *sa = sa_alloc_desc_raw(dims, (vt_features(vt) & FADF_CALLS_) != 0);
+    if (!sa) return E_OUTOFMEMORY;
+    if (vt == VT_RECORD) sa->fFeatures = FADF_RECORD;
     else if (vt == VT_UNKNOWN || vt == VT_DISPATCH) {
-        (*out)->fFeatures = FADF_HAVEIID;
-        memcpy((uint8_t *)*out - 16, vt == VT_DISPATCH ? (const void *)&IID_IDispatch_ : (const void *)&IID_IUnknown_, 16);
+        sa->fFeatures = FADF_HAVEIID;
+        memcpy((uint8_t *)sa - 16, vt == VT_DISPATCH ? (const void *)&IID_IDispatch_ : (const void *)&IID_IUnknown_, 16);
     } else {
-        (*out)->fFeatures = FADF_HAVEVARTYPE;
-        ((DWORD *)*out)[-1] = vt;
+        sa->fFeatures = FADF_HAVEVARTYPE;
+        ((DWORD *)sa)[-1] = vt;
     }
+    if (!tt_poke(out, sa)) { tt_heap_free((uint8_t *)sa - 16); return E_POINTER; }
+    tt_set_last_error(0);
     /* Win11/MSDN: SafeArrayAllocDescriptorEx leaves cbElements == 0; caller (or SafeArrayCreateEx) sets it. */
     return S_OK;
 }
