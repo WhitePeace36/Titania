@@ -8873,6 +8873,7 @@ check_bg(True)
 print(\"CO2B PTY OK\")
 "'
 run "test_h33_p3_meta_sec_gp_1440 (Bug Hunt 33 P3 RF-1 EMF reversed/empty rects, SEC-4 deleted key SD 1018/0xC000017C, H33-CONT-16 gdiplus rwlock)" "TEST_H33_P3_META_SEC_GP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h33_p3_meta_sec_gp_1440.exe
+run "test_p3_time10_gdidraw_1440 (P3 gdi_draw RF-1 sibling MM_LOMETRIC/negative-extent/zoom/RTL/GM_ADVANCED shape_box + TIME-10 TZ sanity)" "TEST_P3_TIME10_GDIDRAW_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_time10_gdidraw_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

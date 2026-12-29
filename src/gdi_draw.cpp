@@ -377,16 +377,16 @@ void bezier(std::vector<double> &X, std::vector<double> &Y, double x0, double y0
     bezier(X, Y, x0, y0, ax, ay, dx, dy, fx, fy, depth + 1);
     bezier(X, Y, fx, fy, ex, ey, cx, cy, x3, y3, depth + 1);
 }
-/* points on an ellipse (logical box), from angle a0 sweeping by 'sweep' (radians, counter-clockwise with y up) */
-void ellipse_points(gdi_dc *dc, double l, double t, double r, double b, double a0, double sweep, std::vector<double> &X, std::vector<double> &Y)
+/* points on an ellipse (logical or device box), from angle a0 sweeping by 'sweep' (radians, counter-clockwise with y up) */
+void ellipse_points(gdi_dc *dc, double l, double t, double r, double b, double a0, double sweep, std::vector<double> &X, std::vector<double> &Y, bool dev_coords = false)
 {
     double cx = (l + r) / 2, cy = (t + b) / 2, rx = (r - l) / 2, ry = (b - t) / 2;
-    double dr = std::max(fabs(rx * gdi_scale_x(dc)), fabs(ry * gdi_scale_y(dc)));
+    double dr = dev_coords ? std::max(fabs(rx), fabs(ry)) : std::max(fabs(rx * gdi_scale_x(dc)), fabs(ry * gdi_scale_y(dc)));
     double raw = fabs(sweep) * std::max(dr, 1.0) / 2.0;
     int n = !(raw > 8.0) ? 8 : (raw >= 720.0 ? 720 : (int)raw);
     for (int i = 0; i <= n; i++) {
-        double a = a0 + sweep * i / n, x, y;
-        dev(dc, cx + rx * cos(a), cy - ry * sin(a), &x, &y);
+        double a = a0 + sweep * i / n, x = cx + rx * cos(a), y = cy - ry * sin(a);
+        if (!dev_coords) dev(dc, x, y, &x, &y);
         X.push_back(x); Y.push_back(y);
     }
 }
@@ -538,31 +538,60 @@ BOOL emit(gdi_dc *dc, const figures &figs, bool filled, bool winding = false, bo
     draw_figures(dc, filled ? &figs : nullptr, winding, lattice, &figs, need);
     return TRUE;
 }
-figure rect_figure(gdi_dc *dc, double l, double t, double r, double b)
+figure rect_figure(gdi_dc *dc, double l, double t, double r, double b, bool dev_coords = false)
 {
     figure f;
     bool cw = dc->s.arcdir == 2;
     double xs[4] = { r, l, l, r };
     double ys[4] = { cw ? b : t, cw ? b : t, cw ? t : b, cw ? t : b };
-    for (int i = 0; i < 4; i++) { double x, y; dev(dc, xs[i], ys[i], &x, &y); f.x.push_back(x); f.y.push_back(y); }
+    for (int i = 0; i < 4; i++) {
+        double x = xs[i], y = ys[i];
+        if (!dev_coords) dev(dc, x, y, &x, &y);
+        f.x.push_back(x); f.y.push_back(y);
+    }
     f.closed = true;
     return f;
 }
-/* GDI's box conventions: a one-pixel pen outlines [l, r-1] x [t, b-1]; PS_INSIDEFRAME keeps wide pens inside */
-void normalize(gdi_dc *dc, int *l, int *t, int *r, int *b, bool for_path)
+/* GDI's box conventions: in GM_COMPATIBLE (axis-aligned), map and sort in device space and exclude right/bottom by one
+ * device pixel (matching FillRect under MM_LOMETRIC, negative extents, and non-1:1 scaling); in GM_ADVANCED keep
+ * logical corners so world rotations apply and right/bottom stay inclusive. PS_INSIDEFRAME keeps wide pens inside. */
+bool shape_box(gdi_dc *dc, int l, int t, int r, int b, double *dl, double *dt, double *dr, double *db, bool *dev_coords)
 {
-    if (*l > *r) std::swap(*l, *r);
-    if (*t > *b) std::swap(*t, *b);
-    if (for_path) return;
     pen_info pi = pen_of(dc);
+    if (dc->s.graphics == 1 && gdi_axis_aligned(dc)) {
+        if (l == r || t == b) return false;
+        double x0, y0, x1, y1;
+        dev(dc, l, t, &x0, &y0);
+        dev(dc, r, b, &x1, &y1);
+        if (dc->s.layout & 1 /* LAYOUT_RTL */) { x0 += 1.0; x1 += 1.0; }
+        long long il = std::min(llrnd(x0), llrnd(x1)), ir = std::max(llrnd(x0), llrnd(x1));
+        long long it = std::min(llrnd(y0), llrnd(y1)), ib = std::max(llrnd(y0), llrnd(y1));
+        if (il == ir || it == ib) return false;
+        *dl = (double)il; *dt = (double)it; *dr = (double)(ir - 1); *db = (double)(ib - 1);
+        if (!pi.null && pi.inside && !pi.cosmetic) {
+            double inset = floor(pi.width / 2.0);
+            *dl += inset; *dt += inset; *dr -= inset; *db -= inset;
+            if (*dl > *dr) *dl = *dr = (*dl + *dr) * 0.5;
+            if (*dt > *db) *dt = *db = (*dt + *db) * 0.5;
+        }
+        *dev_coords = true;
+        return true;
+    }
+    if (l > r) std::swap(l, r);
+    if (t > b) std::swap(t, b);
+    *dl = (double)l; *dt = (double)t; *dr = (double)r; *db = (double)b;
     if (!pi.null && pi.inside && !pi.cosmetic) {
-        int inset = (int)(pi.width / 2 / std::max(gdi_scale_x(dc), 1e-9));
-        *l += inset; *t += inset; *r -= inset; *b -= inset;
+        double inset = floor(pi.width / 2.0 / std::max(gdi_scale_x(dc), 1e-9));
+        *dl += inset; *dt += inset; *dr -= inset; *db -= inset;
+        if (*dl > *dr) *dl = *dr = (*dl + *dr) * 0.5;
+        if (*dt > *db) *dt = *db = (*dt + *db) * 0.5;
     }
     if (dc->s.graphics == 1) {
-        if (*r > *l) (*r)--;
-        if (*b > *t) (*b)--;
+        if (*dr > *dl) *dr -= 1.0;
+        if (*db > *dt) *db -= 1.0;
     }
+    *dev_coords = false;
+    return true;
 }
 }
 
@@ -1066,10 +1095,13 @@ static WINAPI BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
                          (LONG)rnd(std::max(x0, x1)), (LONG)rnd(std::max(y0, y1)) });
     }
     if (l == r || t == b) return TRUE;
-    normalize(dc, &l, &t, &r, &b, false);
-    if (l == r && t == b) {
+    double dl, dt, dr, db; bool dev_coords = false;
+    if (!shape_box(dc, l, t, r, b, &dl, &dt, &dr, &db, &dev_coords)) return TRUE;
+    pen_info pi = pen_of(dc);
+    if (dl == dr && dt == db && (pi.null || pi.cosmetic)) {
         /* 1x1 rectangle in GM_COMPATIBLE: draw a single pixel with the pen (or brush if null pen) */
-        double dx, dy; dev(dc, l, t, &dx, &dy);
+        double dx = dl, dy = dt;
+        if (!dev_coords) dev(dc, dl, dt, &dx, &dy);
         auto clampi = [](long long v) { return (int)std::max<long long>(INT_MIN / 2, std::min<long long>(INT_MAX / 2, v)); };
         int px = clampi(llrnd(dx) + dc->origin.x), py = clampi(llrnd(dy) + dc->origin.y);
         RECT need = { px, py, px + 1, py + 1 };
@@ -1082,10 +1114,9 @@ static WINAPI BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
         }
         return TRUE;
     }
-    figure f = rect_figure(dc, l, t, r, b), in = f;
+    figure f = rect_figure(dc, dl, dt, dr, db, dev_coords), in = f;
     /* Windows paints each pixel once: under a one-pixel pen the brush stays inside the outline (a non-copy ROP2 shows
      * it, Win11 26100); an axis-aligned box only, the outline already covers its right and bottom edge */
-    pen_info pi = pen_of(dc);
     if (!pi.null && pi.cosmetic && f.y[0] == f.y[1] && f.x[1] == f.x[2]) {
         double x0 = std::min(f.x[0], f.x[1]), x1 = std::max(f.x[0], f.x[1]);
         double y0 = std::min(f.y[0], f.y[2]), y1 = std::max(f.y[0], f.y[2]);
@@ -1119,9 +1150,10 @@ static WINAPI BOOL tt_Ellipse(HDC h, int l, int t, int r, int b)
         dc->path.use_fig_start = false;
         return TRUE;
     }
-    normalize(dc, &l, &t, &r, &b, false);
+    double dl, dt, dr, db; bool dev_coords = false;
+    if (!shape_box(dc, l, t, r, b, &dl, &dt, &dr, &db, &dev_coords)) return TRUE;
     figure f; f.closed = true;
-    ellipse_points(dc, l, t, r, b, 0, 2 * M_PI, f.x, f.y);
+    ellipse_points(dc, dl, dt, dr, db, 0, 2 * M_PI, f.x, f.y, dev_coords);
     f.x.pop_back(); f.y.pop_back();
     return emit(dc, { f }, true);
 }
@@ -1176,23 +1208,24 @@ static WINAPI BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int e
         dc->path.use_fig_start = false;
         return TRUE;
     }
-    normalize(dc, &l, &t, &r, &b, false);
-    int64_t aew = ew < 0 ? -(int64_t)ew : (int64_t)ew;
-    int64_t aeh = eh < 0 ? -(int64_t)eh : (int64_t)eh;
-    double rx = (double)std::min<int64_t>(aew, (int64_t)r - l) / 2.0;
-    double ry = (double)std::min<int64_t>(aeh, (int64_t)b - t) / 2.0;
+    double dl, dt, dr, db; bool dev_coords = false;
+    if (!shape_box(dc, l, t, r, b, &dl, &dt, &dr, &db, &dev_coords)) return TRUE;
+    double aew = ew < 0 ? -(double)ew : (double)ew;
+    double aeh = eh < 0 ? -(double)eh : (double)eh;
+    double rx = std::min(dev_coords ? aew * gdi_scale_x(dc) : aew, dr - dl) / 2.0;
+    double ry = std::min(dev_coords ? aeh * gdi_scale_y(dc) : aeh, db - dt) / 2.0;
     if (rx < 1 || ry < 1) {
-        figures fs = { rect_figure(dc, l, t, r, b) };
+        figures fs = { rect_figure(dc, dl, dt, dr, db, dev_coords) };
         RECT need = figs_need(dc, fs);
         draw_figures(dc, &fs, false, false, &fs, need);
         return TRUE;
     }
     figure f; f.closed = true;
     /* four quarter ellipses, counter-clockwise from the top right */
-    ellipse_points(dc, r - 2 * rx, t, r, t + 2 * ry, 0, M_PI / 2, f.x, f.y);
-    ellipse_points(dc, l, t, l + 2 * rx, t + 2 * ry, M_PI / 2, M_PI / 2, f.x, f.y);
-    ellipse_points(dc, l, b - 2 * ry, l + 2 * rx, b, M_PI, M_PI / 2, f.x, f.y);
-    ellipse_points(dc, r - 2 * rx, b - 2 * ry, r, b, 3 * M_PI / 2, M_PI / 2, f.x, f.y);
+    ellipse_points(dc, dr - 2 * rx, dt, dr, dt + 2 * ry, 0, M_PI / 2, f.x, f.y, dev_coords);
+    ellipse_points(dc, dl, dt, dl + 2 * rx, dt + 2 * ry, M_PI / 2, M_PI / 2, f.x, f.y, dev_coords);
+    ellipse_points(dc, dl, db - 2 * ry, dl + 2 * rx, db, M_PI, M_PI / 2, f.x, f.y, dev_coords);
+    ellipse_points(dc, dr - 2 * rx, db - 2 * ry, dr, db, 3 * M_PI / 2, M_PI / 2, f.x, f.y, dev_coords);
     return emit(dc, { f }, true);
 }
 /* kind: 0 Arc, 1 Chord, 2 Pie, 3 ArcTo */
