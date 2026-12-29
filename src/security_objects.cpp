@@ -14,6 +14,7 @@
 #include "util/token_serial.h"
 #include "util/named_object.h"
 #include "util/try_alloc.h"
+#include "util/keep_errno.h"
 #include <fcntl.h>
 #include <limits.h>
 #include <new>
@@ -1076,17 +1077,31 @@ DWORD tt_file_own_dacl_denies(const char *upath, DWORD desired)
     for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2)) if (!(p[1] & 0x10 /* INHERITED_ACE */)) return e;
     return 0;
 }
-/* a Windows path's file: the Unix path, or the error */
-static DWORD file_path(const char *path, char **u, int *is_dir = nullptr)
+/* Resolve a Windows file path via tt_ads_resolve_unix (enforcing verbatim '..' checks) and open a pinned
+ * O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK fd so subsequent access checks, xattr reads/writes, and fchmod operate on
+ * the same inode without following symlinks. Returns 0 or a Win32 error. */
+extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);
+static DWORD file_open_sec(const char *path, char **u, int *fd_out, int *is_dir = nullptr)
 {
     *u = nullptr;
+    *fd_out = -1;
     if (!path) return ERROR_INVALID_PARAMETER;
     if (!*path) return 3 /* ERROR_PATH_NOT_FOUND */;
-    char *p = tt_win_to_unix(path);
-    struct stat st;
-    if (!p || stat(p, &st)) {
-        DWORD e = !p || errno == ENOTDIR ? 3 : errno == ENOENT ? 2 /* ERROR_FILE_NOT_FOUND */ : tt_errno_to_win(errno);
-        if (p && e == 2) {   /* a missing directory on the way: ERROR_PATH_NOT_FOUND */
+    tt::KeepErrno ke;
+    char *p = nullptr;
+    if (DWORD ae = tt_ads_resolve_unix(path, &p, nullptr, nullptr)) return ae;
+    if (!p) return 3 /* ERROR_PATH_NOT_FOUND */;
+    int fd = -1;
+    do { fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+    if (fd < 0 && errno == ELOOP && drive_root(p)) {
+        do { fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+    }
+    struct stat st{};
+    if (fd < 0 || fstat(fd, &st) != 0) {
+        int oe = errno;
+        if (fd >= 0) close(fd);
+        DWORD e = oe == ENOTDIR ? 3 : oe == ENOENT ? 2 /* ERROR_FILE_NOT_FOUND */ : oe == ELOOP ? ERROR_ACCESS_DENIED : tt_errno_to_win(oe);
+        if (e == 2) {   /* a missing directory on the way: ERROR_PATH_NOT_FOUND */
             char *slash = strrchr(p, '/');
             if (slash && slash != p) { *slash = 0; if (stat(p, &st)) e = 3; }
         }
@@ -1094,7 +1109,70 @@ static DWORD file_path(const char *path, char **u, int *is_dir = nullptr)
         return e;
     }
     *u = p;
+    *fd_out = fd;
     if (is_dir) *is_dir = S_ISDIR(st.st_mode);
+    return 0;
+}
+/* Enforce file DACL + Mandatory Integrity Level for Get/SetFileSecurity and Get/SetNamedSecurityInfo(SE_FILE_OBJECT).
+ * Evaluates the full effective SD (including inherited parent DACL and default Medium IL when no xattr is stored)
+ * and honors SeSecurityPrivilege, SeTakeOwnershipPrivilege, SeRestorePrivilege (Set*), and SeBackupPrivilege (Get*). */
+DWORD tt_sec_info_rights(DWORD what, bool set);
+static DWORD file_sec_access_check(int fd, const char *upath, const stored_t &st, bool is_dir, DWORD what, bool set)
+{
+    const DWORD need = tt_sec_info_rights(what, set);
+    if (!need) return 0;
+    if ((need & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return ERROR_PRIVILEGE_NOT_HELD;
+
+    DWORD err = 0;
+    std::vector<BYTE> sd = file_sd_from_stored(fd, upath, st, 0x17 /* OWNER | GROUP | DACL | LABEL */, &err, is_dir ? 1 : 0);
+    if (err) return err;
+    if (sd.size() < 20) return ERROR_ACCESS_DENIED;
+    sd_view v{};
+    if (!view_sd((const SD_ *)sd.data(), sd.size(), v)) return ERROR_ACCESS_DENIED;
+
+    DWORD dacl_need = need;
+    if (set && priv_enabled(18 /* SeRestorePrivilege */))
+        dacl_need &= ~(0x00040000u /* WRITE_DAC */ | 0x00080000u /* WRITE_OWNER */);
+    if (!set && priv_enabled(17 /* SeBackupPrivilege */))
+        dacl_need &= ~0x00020000u /* READ_CONTROL */;
+    if (dacl_need) {
+        DWORD g = 0;
+        const DWORD wr_only = is_dir ? 0 : 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */;
+        if (DWORD e = object_access_tok(v, dacl_need, &file_mapping, &g, -6, true, wr_only))
+            return e;
+    }
+
+    /* Enforce NO_WRITE_UP explicitly for WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY
+     * (tt_mic_denied only masks file_mapping.GenericWrite = 0x116). */
+    if (need & 0x010C0000u) {
+        DWORD label = 8192u /* Medium */, policy = 1u /* SYSTEM_MANDATORY_LABEL_NO_WRITE_UP */;
+        if (const ACL_ *s = (const ACL_ *)v.part[2]) {
+            const BYTE *p = (const BYTE *)(s + 1);
+            for (WORD i = 0; i < s->AceCount; i++) {
+                WORD sz = tt_rd16_le(p + 2);
+                if (p[0] == 0x11 && !(p[1] & 0x08) && p[9] >= 1) {
+                    policy = tt_rd32_le(p + 4);
+                    label = tt_rd32_le(p + 8 + 8 + 4 * (p[9] - 1));
+                    break;
+                }
+                p += sz;
+            }
+        }
+        DWORD level = caller_il_rid();
+        bool appcontainer = false;
+        {
+            TokRef t((HANDLE)(LONG_PTR)-6);
+            if (!t) return ERROR_ACCESS_DENIED;
+            tt::ScopedLock l(t->lock);
+            if (t->kind & IMP_ANONYMOUS) level = 0;
+            appcontainer = t->appcontainer;
+        }
+        if (appcontainer && level < 8192u && label <= 8192u)
+            level = 8192u;
+        if (label > level && (policy & 1u))
+            return ERROR_ACCESS_DENIED;
+    }
     return 0;
 }
 /* ---- registry keys (registry.cpp keeps each key's stored descriptor in the hive) */
@@ -1307,11 +1385,18 @@ static DWORD return_sd(const std::vector<BYTE> &k, DWORD what, void **owner, voi
     void *v_group = off[1] ? b + off[1] : NULL;
     void *v_dacl  = off[3] ? b + off[3] : NULL;
     void *v_sacl  = off[2] ? b + off[2] : NULL;
-    if (((what & 1) && owner && !tt_poke(owner, v_owner)) ||
-        ((what & 2) && group && !tt_poke(group, v_group)) ||
-        ((what & 4) && dacl && !tt_poke(dacl, v_dacl)) ||
-        ((what & 0x18) && sacl && !tt_poke(sacl, v_sacl)) ||
-        (sd && !tt_poke(sd, (void *)b))) {
+    bool p_o = false, p_g = false, p_d = false, p_s = false;
+    bool ok = true;
+    if (ok && (what & 1) && owner) { ok = tt_poke(owner, v_owner); p_o = ok; }
+    if (ok && (what & 2) && group) { ok = tt_poke(group, v_group); p_g = ok; }
+    if (ok && (what & 4) && dacl)  { ok = tt_poke(dacl, v_dacl);   p_d = ok; }
+    if (ok && (what & 0x18) && sacl) { ok = tt_poke(sacl, v_sacl); p_s = ok; }
+    if (ok && sd) { ok = tt_poke(sd, (void *)b); }
+    if (!ok) {
+        if (p_o) tt_poke(owner, (void *)nullptr);
+        if (p_g) tt_poke(group, (void *)nullptr);
+        if (p_d) tt_poke(dacl, (void *)nullptr);
+        if (p_s) tt_poke(sacl, (void *)nullptr);
         tt_LocalFree(b);
         return 998 /* ERROR_NOACCESS */;
     }
@@ -1481,11 +1566,14 @@ static DWORD named_security(const char *n, int type, DWORD what, void **o, void 
         ((close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(key);
         if (e) return e;
     } else if (type == 1 /* SE_FILE_OBJECT */) {
+        tt::KeepErrno ke;
         char *u = nullptr;
-        int dir = -1;
-        if (DWORD e = file_path(n, &u, &dir)) return e;
-        DWORD e = 0;
-        k = file_sd(-1, u, what & 0x1F, &e, dir);
+        int fd = -1, dir = -1;
+        if (DWORD e = file_open_sec(n, &u, &fd, &dir)) return e;
+        stored_t st = stored_sd(fd, u);
+        DWORD e = file_sec_access_check(fd, u, st, dir != 0, what, false);
+        if (!e) k = file_sd_from_stored(fd, u, st, what & 0x1F, &e, dir);
+        close(fd);
         free(u);
         if (e) return e;
     } else if (type == 6 /* SE_KERNEL_OBJECT */) {
@@ -1544,15 +1632,52 @@ static DWORD set_handle_sd(HANDLE h, int type, DWORD what, const SD_ *sd, bool a
     }
     return kobj_store(r.get(), what, sd, h, false);
 }
+static bool peek_sid_valid(sid_buf &out, const void *sid)
+{
+    if (!sid) return false;
+    BYTE hdr[8];
+    if (!tt_peek_copy(hdr, sid, sizeof hdr)) return false;
+    if (hdr[0] != 1 || hdr[1] > 15) return false;
+    const size_t len = 8u + 4u * (size_t)hdr[1];
+    if (!tt_peek_copy(out.b, sid, len)) return false;
+    out.b[0] = 1;
+    out.b[1] = hdr[1];
+    return true;
+}
+static bool peek_acl_valid(std::vector<BYTE> &out, const ACL_ *acl)
+{
+    if (!acl) return false;
+    ACL_ h{};
+    if (!tt_peek_copy(&h, acl, sizeof h)) return false;
+    if (h.AclSize < sizeof h) return false;
+    if (!tt::try_vec_grow(out, h.AclSize)) return false;
+    out.resize(h.AclSize);
+    if (!tt_peek_copy(out.data(), acl, h.AclSize)) return false;
+    memcpy(out.data(), &h, sizeof h);
+    return acl_ok((const ACL_ *)out.data(), h);
+}
+struct sd_parts_snap {
+    sid_buf o, g;
+    std::vector<BYTE> d, s;
+    SD_ sd{};
+};
+static bool snap_sd_parts(DWORD what, void *o, void *g, void *d, void *s, sd_parts_snap &out)
+{
+    void *po = nullptr, *pg = nullptr, *pd = nullptr, *ps = nullptr;
+    if ((what & 1) && o) { if (!peek_sid_valid(out.o, o)) return false; po = out.o.b; }
+    if ((what & 2) && g) { if (!peek_sid_valid(out.g, g)) return false; pg = out.g.b; }
+    if ((what & 4) && d) { if (!peek_acl_valid(out.d, (const ACL_ *)d)) return false; pd = out.d.data(); }
+    if ((what & 0x18) && s) { if (!peek_acl_valid(out.s, (const ACL_ *)s)) return false; ps = out.s.data(); }
+    out.sd = sd_from_parts(what, po, pg, pd, ps);
+    return true;
+}
 static WINAPI DWORD tt_SetSecurityInfo(HANDLE h, int type, DWORD what, void *o, void *g, void *d, void *s)
 {
     if (!h) return ERROR_INVALID_HANDLE;
     if (!handle_type_ok(type)) return ERROR_INVALID_PARAMETER;
-    if (((what & 1) && o && !sid_readable_valid(o)) || ((what & 2) && g && !sid_readable_valid(g)) ||
-        ((what & 4) && d && !acl_readable_ok((const ACL_ *)d)) || ((what & 0x18) && s && !acl_readable_ok((const ACL_ *)s)))
-        return ERROR_INVALID_PARAMETER;
-    SD_ sd = sd_from_parts(what, o, g, d, s);
-    DWORD e = set_handle_sd(h, type, what, &sd, true);
+    sd_parts_snap parts;
+    if (!snap_sd_parts(what, o, g, d, s, parts)) return ERROR_INVALID_PARAMETER;
+    DWORD e = set_handle_sd(h, type, what, &parts.sd, true);
     if (e == ERROR_INVALID_HANDLE) tt_set_last_error(e);
     return e;
 }
@@ -1561,11 +1686,10 @@ static DWORD set_named_security(const char *n, int type, DWORD what, void *o, vo
     if (!n) return ERROR_INVALID_PARAMETER;
     if (type <= 0 || type > 13) return ERROR_INVALID_PARAMETER;
     if (type == 3 /* SE_PRINTER */) { tt_set_last_error(1801u /* ERROR_INVALID_PRINTER_NAME */); return 1801u; }
-    if (((what & 1) && o && !sid_readable_valid(o)) || ((what & 2) && g && !sid_readable_valid(g)) ||
-        ((what & 4) && d && !acl_readable_ok((const ACL_ *)d)) || ((what & 0x18) && s && !acl_readable_ok((const ACL_ *)s)))
-        return ERROR_INVALID_PARAMETER;
+    sd_parts_snap parts;
+    if (!snap_sd_parts(what, o, g, d, s, parts)) return ERROR_INVALID_PARAMETER;
     if ((what & 8) && !priv_enabled(8)) return ERROR_PRIVILEGE_NOT_HELD;
-    SD_ sd = sd_from_parts(what, o, g, d, s);
+    SD_ &sd = parts.sd;
     if (is_registry_type(type)) {
         DWORD e = 0;
         HANDLE key = open_named_key(n, type, tt_sec_info_rights(what, true), &e);
@@ -1584,9 +1708,14 @@ static DWORD set_named_security(const char *n, int type, DWORD what, void *o, vo
         return e;
     }
     if (type != 1) { sd_snap v; return check_set_sd(&sd, what & 0x1F, v, true); }
-    char *u;
-    if (DWORD e = file_path(n, &u)) return e;
-    DWORD e = store_sd(-1, u, what, &sd, true, true);
+    tt::KeepErrno ke;
+    char *u = nullptr;
+    int fd = -1, dir = -1;
+    if (DWORD e = file_open_sec(n, &u, &fd, &dir)) return e;
+    stored_t st = stored_sd(fd, u);
+    DWORD e = file_sec_access_check(fd, u, st, dir != 0, what, true);
+    if (!e) e = store_sd(fd, u, what, &sd, true, true);
+    close(fd);
     free(u);
     return e;
 }
@@ -1594,27 +1723,34 @@ static WINAPI DWORD tt_SetNamedSecurityInfoW(WCHAR *n, int type, DWORD what, voi
 {
     TT_REG_CALL;
     if (type <= 0 || type > 13) return ERROR_INVALID_PARAMETER;
-    size_t nlen = 0;
-    if (!n || !tt_safe_cwcsnlen(n, 32768, &nlen)) return ERROR_INVALID_PARAMETER;
-    char *a = tt_w2u(n, -1);
-    DWORD r = set_named_security(a, type, what, o, g, d, s);
-    free(a);
-    return r;
+    if (!n) return ERROR_INVALID_PARAMETER;
+    std::string u; bool has = false; DWORD pe = 0;
+    if (!read_w_u8(n, u, has, &pe)) return pe == 998 ? ERROR_INVALID_PARAMETER : pe;
+    return set_named_security(has ? u.c_str() : nullptr, type, what, o, g, d, s);
 }
 static WINAPI DWORD tt_SetNamedSecurityInfoA(char *n, int type, DWORD what, void *o, void *g, void *d, void *s)
 {
     TT_REG_CALL;
     if (type <= 0 || type > 13) return ERROR_INVALID_PARAMETER;
-    size_t nlen = 0;
-    if (!n || !tt_safe_cstrnlen(n, 32768, &nlen)) return ERROR_INVALID_PARAMETER;
-    return set_named_security(tt::AU(n), type, what, o, g, d, s);
+    if (!n) return ERROR_INVALID_PARAMETER;
+    std::string u; bool has = false; DWORD pe = 0;
+    if (!read_a_u8(n, u, has, &pe)) return pe == 998 ? ERROR_INVALID_PARAMETER : pe;
+    return set_named_security(has ? u.c_str() : nullptr, type, what, o, g, d, s);
 }
 /* SetFileSecurity/SetKernelObjectSecurity: BOOL with the error in GetLastError */
 static BOOL set_file_security(const char *f, DWORD what, const SD_ *sd)
 {
-    char *u;
-    DWORD e = file_path(f, &u);
-    if (!e) { e = store_sd(-1, u, what, sd, false); free(u); }
+    tt::KeepErrno ke;
+    char *u = nullptr;
+    int fd = -1, dir = -1;
+    DWORD e = file_open_sec(f, &u, &fd, &dir);
+    if (!e) {
+        stored_t st = stored_sd(fd, u);
+        e = file_sec_access_check(fd, u, st, dir != 0, what, true);
+        if (!e) e = store_sd(fd, u, what, sd, false);
+        close(fd);
+        free(u);
+    }
     if (e) { tt_set_last_error(e); return FALSE; }
     return TRUE;
 }
@@ -1672,6 +1808,7 @@ WINAPI NTSTATUS_S tt_sec::tt_NtQuerySecurityObject(HANDLE h, DWORD what, BYTE *s
     std::vector<BYTE> k = sd_for_handle(h, 6, what & 0x1F, &err);
     if (err) return win_to_nt(err);
     ULONG sz = (ULONG)k.size();
+    if (sd && len >= sz && sz && !tt_mem_writable(sd, sz)) return (NTSTATUS_S)0xC0000005;
     if (!tt_poke(need, sz)) return (NTSTATUS_S)0xC0000005;
     if (!sd || len < sz) return (NTSTATUS_S)0xC0000023;
     if (sz && !tt_poke_copy(sd, k.data(), sz)) return (NTSTATUS_S)0xC0000005;
@@ -1691,12 +1828,15 @@ static BOOL copy_sd(const std::vector<BYTE> &k, BYTE *sd, DWORD len, DWORD *need
 static BOOL file_security(const char *path, DWORD what, BYTE *sd, DWORD len, DWORD *need)
 {
     if (!path || !path[0]) { tt_set_last_error(123u /* ERROR_INVALID_NAME */); return FALSE; }
-    char *u;
-    int dir = -1;
-    if (DWORD e = file_path(path, &u, &dir)) { tt_set_last_error(e); return FALSE; }
-    if ((what & 8) && !priv_enabled(8)) { free(u); tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD); return FALSE; }
-    DWORD e = 0;
-    std::vector<BYTE> k = file_sd(-1, u, what & 0x1F, &e, dir);
+    tt::KeepErrno ke;
+    char *u = nullptr;
+    int fd = -1, dir = -1;
+    if (DWORD e = file_open_sec(path, &u, &fd, &dir)) { tt_set_last_error(e); return FALSE; }
+    stored_t st = stored_sd(fd, u);
+    DWORD e = file_sec_access_check(fd, u, st, dir != 0, what, false);
+    std::vector<BYTE> k;
+    if (!e) k = file_sd_from_stored(fd, u, st, what & 0x1F, &e, dir);
+    close(fd);
     free(u);
     if (e) { tt_set_last_error(e); return FALSE; }
     return copy_sd(k, sd, len, need);

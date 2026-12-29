@@ -138,7 +138,7 @@ static void nothing_kept(void)
         CloseHandle(h);
     }
     /* a directory whose descriptor gives nobody the right to write */
-    SECURITY_ATTRIBUTES sa = { sizeof sa, with(2, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | DELETE | WRITE_DAC), FALSE };
+    SECURITY_ATTRIBUTES sa = { sizeof sa, with(2, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | DELETE | WRITE_DAC | WRITE_OWNER), FALSE };
     ((ACE_HEADER *)((ACL *)acl + 1))->AceType = ACCESS_DENIED_ACE_TYPE;
     ((ACE_HEADER *)((BYTE *)((ACL *)acl + 1) + 36))->AceType = ACCESS_DENIED_ACE_TYPE;
     CHECK(CreateDirectoryW(L"closed", &sa) && entries(L"closed") == 3, "a closed directory");

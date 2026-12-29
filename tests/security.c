@@ -912,9 +912,13 @@ static void test_object_security(void)
     CHECK(!strcmp(file_sd_str(path, DACL_SECURITY_INFORMATION), "D:P(A;OICI;FA;;;SY)(D;;FW;;;WD)"));
     sprintf(want, "O:%sD:P(A;OICI;FA;;;SY)(D;;FW;;;WD)", me);   /* the owner was not part of the call */
     CHECK(!strcmp(file_sd_str(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), want));
-    /* Administrators as owner: what an elevated administrator may give; UAC's filtered token may not */
+    /* Administrators as owner: what an elevated administrator may give; UAC's filtered token may not.
+     * Win11 DACL enforcement requires WRITE_OWNER (not implicit to owner), so temporarily clear the
+     * SY-only DACL via owner's implicit WRITE_DAC before testing OWNER_SECURITY_INFORMATION, then restore it. */
+    CHECK(SetNamedSecurityInfoA(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
     if (uac) { SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, OWNER_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_INVALID_OWNER); }
     else CHECK(SetFileSecurityA(path, OWNER_SECURITY_INFORMATION, sd));
+    CHECK(SetFileSecurityA(path, DACL_SECURITY_INFORMATION, sd));
     sprintf(want, "O:%sD:P(A;OICI;FA;;;SY)(D;;FW;;;WD)", uac ? me : "BA");
     CHECK(!strcmp(file_sd_str(path, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION), want));
     LocalFree(sd);
@@ -1940,15 +1944,15 @@ static void test_creation_sd_r2(void)
         /* a NULL DACL stays NULL */
         CHECK(SetNamedSecurityInfoA(f, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
         CHECK(SDDL_IS(file_sd_str(f, DACL_SECURITY_INFORMATION), "D:NO_ACCESS_CONTROL"));
+        /* the owner: the user, else ERROR_INVALID_OWNER (SetFileSecurity and SetNamedSecurityInfo; tested while WRITE_OWNER is granted) */
+        BYTE sys[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof sys; CHECK(CreateWellKnownSid(WinLocalSystemSid, NULL, sys, &sl));
+        CHECK(SetNamedSecurityInfoA(f, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, sys, NULL, NULL, NULL) == ERROR_INVALID_OWNER);
         CHECK(SetNamedSecurityInfoA(f, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, acl, NULL) == ERROR_SUCCESS);
         /* a change of the directory reaches the file's live inherited part */
         PSECURITY_DESCRIPTOR dsd = sddl_sd("D:(A;OI;FR;;;RD)"); PACL dacl = NULL;
         CHECK(GetSecurityDescriptorDacl(dsd, &p, &dacl, &d));
         CHECK(SetNamedSecurityInfoA(sub, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, dacl, NULL) == ERROR_SUCCESS);
         CHECK(SDDL_IS(file_sd_str(f, DACL_SECURITY_INFORMATION), "D:AI(A;;FA;;;BG)(A;ID;FR;;;RD)"));
-        /* the owner: the user, else ERROR_INVALID_OWNER (SetFileSecurity and SetNamedSecurityInfo) */
-        BYTE sys[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof sys; CHECK(CreateWellKnownSid(WinLocalSystemSid, NULL, sys, &sl));
-        CHECK(SetNamedSecurityInfoA(f, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, sys, NULL, NULL, NULL) == ERROR_INVALID_OWNER);
         LocalFree(dsd); LocalFree(sd);
     }
     /* W19-98: after sub is restricted to RD-only, f lacks DELETE and sub lacks FILE_DELETE_CHILD -> ERROR_ACCESS_DENIED */
