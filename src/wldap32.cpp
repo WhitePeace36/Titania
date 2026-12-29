@@ -1088,8 +1088,11 @@ static bool sasl_wrap_pdu_locked(LdapSession *s, const uint8_t *buf, size_t len,
     ULONG tok_cap = s->sasl_wrap_encrypt ? (s->sasl_sec_trailer ? s->sasl_sec_trailer : 16u)
                                          : (s->sasl_max_sig ? s->sasl_max_sig : 16u);
     if (len > UINT32_MAX - tok_cap) return false;
-    std::vector<uint8_t> tok(tok_cap);
-    std::vector<uint8_t> payload(buf, buf + len);
+    std::vector<uint8_t> tok, payload;
+    tt_wipe_on_exit wipe_payload{payload};
+    if (!tt::try_vec_grow(tok, tok_cap) || !tt::try_vec_grow(payload, len)) return false;
+    tok.resize(tok_cap);
+    payload.assign(buf, buf + len);
     LdapSecBuffer bufs[2] = {
         { tok_cap, 2u /* SECBUFFER_TOKEN */, tok.data() },
         { (ULONG)payload.size(), 1u /* SECBUFFER_DATA */, payload.empty() ? nullptr : payload.data() },
@@ -1128,9 +1131,13 @@ static bool sasl_unwrap_in_locked(LdapSession *s)
         uint32_t frame_len = ntohl(be_len);
         if (frame_len < tok_len || !tt::can_alloc_hw((size_t)frame_len)) return false;
         if (s->sasl_raw_in.size() < 4u + (size_t)frame_len) break;
-        std::vector<uint8_t> tok(s->sasl_raw_in.begin() + 4, s->sasl_raw_in.begin() + 4 + (ptrdiff_t)tok_len);
-        std::vector<uint8_t> payload(s->sasl_raw_in.begin() + 4 + (ptrdiff_t)tok_len,
-                                     s->sasl_raw_in.begin() + 4 + (ptrdiff_t)frame_len);
+        size_t pay_len = (size_t)frame_len - (size_t)tok_len;
+        std::vector<uint8_t> tok, payload;
+        tt_wipe_on_exit wipe_payload{payload};
+        if (!tt::try_vec_grow(tok, tok_len) || !tt::try_vec_grow(payload, pay_len)) return false;
+        tok.assign(s->sasl_raw_in.begin() + 4, s->sasl_raw_in.begin() + 4 + (ptrdiff_t)tok_len);
+        payload.assign(s->sasl_raw_in.begin() + 4 + (ptrdiff_t)tok_len,
+                       s->sasl_raw_in.begin() + 4 + (ptrdiff_t)frame_len);
         LdapSecBuffer bufs[2] = {
             { tok_len, 2u /* SECBUFFER_TOKEN */, tok.data() },
             { (ULONG)payload.size(), 1u /* SECBUFFER_DATA */, payload.empty() ? nullptr : payload.data() },
@@ -2471,12 +2478,13 @@ static void session_abandon_locked(LdapSession *s, ULONG msgid)
         do { n = send(s->sock, wire.data(), wire.size(), MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
         return;
     }
-    if (s->out.size() > 65536) return;   /* (a server that has stopped reading) */
     if (s->has_sspi_ctx && (s->sasl_wrap_sign || s->sasl_wrap_encrypt)) {
         std::vector<uint8_t> framed;
         if (!sasl_wrap_pdu_locked(s, wire.data(), wire.size(), framed)) return;
         wire.swap(framed);
     }
+    size_t total = 0;
+    if (!tt::checked_add(s->out.size(), wire.size(), &total) || !tt::try_vec_grow(s->out, total)) return;
     s->out.insert(s->out.end(), wire.begin(), wire.end());
     if (!s->writer && !s->exclusive && session_flush_out_locked(s) < 0) session_close_transport_locked(s);
 }
@@ -4585,7 +4593,7 @@ static bool probe_auth_identity(const void *cred, LdapAuthId &id_out, std::u16st
         LdapAuthIdEx2 h{};
         memcpy(&h, cred, sizeof h);
         if (h.cbHeaderLength < sizeof(LdapAuthIdEx2) || h.cbStructureLength < h.cbHeaderLength ||
-            h.cbStructureLength > 1024u * 1024u || !probe_read(cred, h.cbStructureLength))
+            !probe_read(cred, h.cbStructureLength))
             return false;
         auto ok_slice = [&](ULONG off, USHORT len) -> bool {
             if (off == 0) return len == 0;

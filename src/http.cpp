@@ -1191,9 +1191,58 @@ bool ae_has_token(std::string_view val, const char *tok, bool check_q)
 }
 /* Per-origin active transfer limiter for INTERNET_OPTION_MAX_CONNS_PER_SERVER (SNU-16). */
 struct HostSlots {
+    struct Waiter {
+        tt_http_req *req;
+        DWORD limit;
+        pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+        Waiter *oprev = nullptr, *onext = nullptr;
+        Waiter *gprev = nullptr, *gnext = nullptr;
+        bool signaled = false;
+    };
+    struct Origin {
+        DWORD active = 0;
+        Waiter *head = nullptr, *tail = nullptr;
+    };
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    std::unordered_map<std::string, DWORD> active;
+    std::unordered_map<std::string, Origin> origins;
+    Waiter *all_head = nullptr, *all_tail = nullptr;
+
+    void link_locked(Origin &o, Waiter *w)
+    {
+        w->oprev = o.tail; w->onext = nullptr;
+        if (o.tail) o.tail->onext = w; else o.head = w;
+        o.tail = w;
+        w->gprev = all_tail; w->gnext = nullptr;
+        if (all_tail) all_tail->gnext = w; else all_head = w;
+        all_tail = w;
+    }
+    void unlink_locked(Origin &o, Waiter *w)
+    {
+        if (w->oprev) w->oprev->onext = w->onext; else o.head = w->onext;
+        if (w->onext) w->onext->oprev = w->oprev; else o.tail = w->oprev;
+        if (w->gprev) w->gprev->gnext = w->gnext; else all_head = w->gnext;
+        if (w->gnext) w->gnext->gprev = w->gprev; else all_tail = w->gprev;
+        w->oprev = w->onext = w->gprev = w->gnext = nullptr;
+    }
+    static void signal_one_locked(Origin &o)
+    {
+        for (Waiter *w = o.head; w; w = w->onext) {
+            if (!w->signaled && o.active < w->limit) {
+                w->signaled = true;
+                pthread_cond_signal(&w->cv);
+                break;
+            }
+        }
+    }
+    void wake_req_locked(tt_http_req *r)
+    {
+        for (Waiter *w = all_head; w; w = w->gnext) {
+            if (!r || w->req == r) {
+                pthread_cond_signal(&w->cv);
+                if (r) break;
+            }
+        }
+    }
     /* returns 1: acquired, 0: cancelled, -1: timed out */
     int acquire(const std::string &origin, DWORD limit, tt_http_req *r, long wait_ms)
     {
@@ -1205,43 +1254,66 @@ struct HostSlots {
             if (now_ns >= 0 && add_ns <= (uint64_t)(INT64_MAX - now_ns))
                 deadline_ns = now_ns + (int64_t)add_ns;
         }
-        tt::ScopedLock lk(mu);
-        for (;;) {
-            bool c;
-            { tt::ScopedLock rl(r->mu); c = r->cancel; }
-            if (c || tt_process_only_exiter()) return 0;
-            DWORD &cnt = active[origin];
-            if (cnt < limit) { cnt++; return 1; }
-            if (!tt_cond_wait_look(&cv, &mu, deadline_ns)) {
+        Waiter w{ r, limit };
+        bool linked = false;
+        int rc = 0;
+        {
+            tt::ScopedLock lk(mu);
+            Origin &o = origins[origin];
+            for (;;) {
+                bool c;
                 { tt::ScopedLock rl(r->mu); c = r->cancel; }
-                if (c || tt_process_only_exiter()) return 0;
-                DWORD &cnt_now = active[origin];
-                if (cnt_now < limit) { cnt_now++; return 1; }
-                lk.unlock();
-                tt::ScopedLock rl(r->mu);
-                r->timed_out = true;
-                return -1;
+                if (c || tt_process_only_exiter()) { rc = 0; break; }
+                if (o.active < limit) { o.active++; rc = 1; break; }
+                if (!linked) {
+                    link_locked(o, &w);
+                    linked = true;
+                    { tt::ScopedLock rl(r->mu); c = r->cancel; }
+                    if (c || tt_process_only_exiter()) { rc = 0; break; }
+                }
+                bool waited = tt_cond_wait_look(&w.cv, &mu, deadline_ns);
+                w.signaled = false;
+                if (!waited) {
+                    { tt::ScopedLock rl(r->mu); c = r->cancel; }
+                    if (c || tt_process_only_exiter()) { rc = 0; break; }
+                    if (o.active < limit) { o.active++; rc = 1; break; }
+                    rc = -1;
+                    break;
+                }
             }
+            if (linked) unlink_locked(o, &w);
+            if (rc <= 0) signal_one_locked(o);
+            if (o.active == 0 && !o.head) origins.erase(origin);
         }
+        pthread_cond_destroy(&w.cv);
+        if (rc < 0) {
+            tt::ScopedLock rl(r->mu);
+            r->timed_out = true;
+        }
+        return rc;
     }
     void release(const std::string &origin)
     {
         pthread_mutex_lock(&mu);
-        auto it = active.find(origin);
-        if (it != active.end() && --it->second == 0) active.erase(it);
-        pthread_cond_broadcast(&cv);
+        auto it = origins.find(origin);
+        if (it != origins.end()) {
+            Origin &o = it->second;
+            if (o.active > 0) o.active--;
+            if (o.head) signal_one_locked(o);
+            else if (o.active == 0) origins.erase(it);
+        }
         pthread_mutex_unlock(&mu);
     }
-    void wake()
+    void wake(tt_http_req *r = nullptr)
     {
         pthread_mutex_lock(&mu);
-        pthread_cond_broadcast(&cv);
+        wake_req_locked(r);
         pthread_mutex_unlock(&mu);
     }
-    void wake_plain()
+    void wake_plain(tt_http_req *r = nullptr)
     {
         tt::PlainLock l(mu);
-        pthread_cond_broadcast(&cv);
+        wake_req_locked(r);
     }
 };
 HostSlots *g_host_slots = nullptr;
@@ -3389,7 +3461,7 @@ void tt_http_cancel(tt_http_req *r)
     if (r->started && !r->done) cancel_locked(r);
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
-    host_slots().wake();
+    host_slots().wake(r);
 }
 void tt_http_cancel_plain(tt_http_req *r)
 {
@@ -3398,7 +3470,7 @@ void tt_http_cancel_plain(tt_http_req *r)
         if (r->started && !r->done) cancel_locked(r);
         pthread_cond_broadcast(&r->cv);
     }
-    if (HostSlots *hs = __atomic_load_n(&g_host_slots, __ATOMIC_ACQUIRE)) hs->wake_plain();
+    if (HostSlots *hs = __atomic_load_n(&g_host_slots, __ATOMIC_ACQUIRE)) hs->wake_plain(r);
 }
 void tt_http_stop(tt_http_req *r)
 {
@@ -3408,7 +3480,7 @@ void tt_http_stop(tt_http_req *r)
         if (!r->done) cancel_locked(r);
         pthread_cond_broadcast(&r->cv);
     }
-    host_slots().wake();
+    host_slots().wake(r);
     tt::ScopedLock lk(r->mu);
     while (!r->joined && !tt_process_only_exiter()) tt_cond_wait_look(&r->cv, &r->mu);
 }

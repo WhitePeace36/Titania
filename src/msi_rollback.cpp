@@ -917,14 +917,7 @@ static void replay_meta_undo(int dir_fd)
                         std::string dir = u.substr(0, sl);
                         mkdir(dir.c_str(), 0755);
                     }
-                    std::string tmp = u + ".tt-sc-rb";
-                    unlink(tmp.c_str());
-                    int wfd = open_eintr(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-                    if (wfd >= 0) {
-                        bool wok = data.empty() || tt_write_all_fd(wfd, data.data(), data.size());
-                        if (close(wfd) != 0) wok = false;
-                        if (!wok || rename(tmp.c_str(), u.c_str())) unlink(tmp.c_str());
-                    }
+                    (void)tt_write_file_atomic(u.c_str(), data.empty() ? "" : (const void *)data.data(), data.size(), 0644, true);
                 }
             }
             break;

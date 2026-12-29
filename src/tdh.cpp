@@ -1285,19 +1285,26 @@ static bool crim_valid(const BYTE *d, ULONG cb)
 /* Win11 takes only binary manifests (XML text or a broken one: ERROR_XML_PARSE_ERROR) */
 static WINAPI ULONG tt_TdhLoadManifestFromMemory(const void *data, ULONG cb)
 {
-    std::string key;
-    if (!memory_manifest_key(data, cb, key)) return ERROR_INVALID_PARAMETER;
-    if (!crim_valid((const BYTE *)data, cb)) return 1465 /* ERROR_XML_PARSE_ERROR */;
-    tt::ScopedLock lock(tdh_lock);
-    for (const std::string &existing : loaded_manifests)
-        if (existing == key) return ERROR_SUCCESS;
+    if (!data || !cb || !tt_mem_readable(data, cb)) return ERROR_INVALID_PARAMETER;
     ManifestBlob *mb = new (std::nothrow) ManifestBlob();
     if (!mb) return ERROR_OUTOFMEMORY;
     if (!tt::try_vec_grow(mb->data, cb)) { mb->release(); return ERROR_OUTOFMEMORY; }
     mb->data.resize(cb);
-    memcpy(mb->data.data(), data, cb);
-    mem_manifest_blobs[key] = mb;
-    loaded_manifests.push_back(std::move(key));
+    if (!tt_peek_copy(mb->data.data(), data, cb)) { mb->release(); return ERROR_INVALID_PARAMETER; }
+    std::string key;
+    if (!memory_manifest_key(mb->data.data(), cb, key)) { mb->release(); return ERROR_INVALID_PARAMETER; }
+    if (!crim_valid(mb->data.data(), cb)) { mb->release(); return 1465 /* ERROR_XML_PARSE_ERROR */; }
+    bool dup = false;
+    {
+        tt::ScopedLock lock(tdh_lock);
+        for (const std::string &existing : loaded_manifests)
+            if (existing == key) { dup = true; break; }
+        if (!dup) {
+            mem_manifest_blobs[key] = mb;
+            loaded_manifests.push_back(std::move(key));
+        }
+    }
+    if (dup) mb->release();
     return ERROR_SUCCESS;
 }
 

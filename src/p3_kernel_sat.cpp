@@ -19,6 +19,7 @@
 #include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/endian.h"
 #include "util/poll_eintr.h"
 #include "util/str_conv.h"
@@ -4174,7 +4175,10 @@ static WINAPI DWORD tt_CompactVirtualDisk(HANDLE h, DWORD flags, void *params, v
                 off += chunk;
             }
         }
-        (void)fsync(fd);
+        if (int se = tt_fd_sync(fd, false)) {
+            close(fd);
+            return tt_errno_to_win(se);
+        }
     }
     close(fd);
     return ERROR_SUCCESS;

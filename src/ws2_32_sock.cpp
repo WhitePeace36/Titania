@@ -2586,25 +2586,25 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
         *arg = (ULONG)n; set_wsa(0); return 0;
     }
     case SIOCATMARK_W: {   /* TRUE: no OOB data waiting (bug: it returned Linux's "at the mark", FALSE without any OOB data) */
-        if (r.s->type != SOCK_STREAM) { *arg = 1; set_wsa(0); return 0; }
-        __atomic_store_n(&r.s->oob_used, true, __ATOMIC_RELAXED);
-        tt::ScopedLock lk(r.s->m);
-        if (!__atomic_load_n(&r.s->oob_inline, __ATOMIC_ACQUIRE)) {
-            oob_drain_kernel_locked(r.s, r.fd);
-            *arg = r.s->oob_q.empty() ? 1 : 0;
-        } else {
-            if (!r.s->oob_q.empty()) *arg = 0;
-            else {
+        ULONG val = 1;
+        if (r.s->type == SOCK_STREAM) {
+            __atomic_store_n(&r.s->oob_used, true, __ATOMIC_RELAXED);
+            tt::ScopedLock lk(r.s->m);
+            if (!__atomic_load_n(&r.s->oob_inline, __ATOMIC_ACQUIRE)) {
+                oob_drain_kernel_locked(r.s, r.fd);
+                val = r.s->oob_q.empty() ? 1 : 0;
+            } else if (!r.s->oob_q.empty()) {
+                val = 0;
+            } else {
                 pollfd pf = { r.fd, POLLPRI, 0 };
                 if (poll(&pf, 1, 0) > 0 && (pf.revents & POLLPRI)) {
                     int at = 1;
                     if (ioctl(r.fd, SIOCATMARK, &at) < 0) at = 1;
-                    *arg = at ? 1 : 0;
-                } else {
-                    *arg = 1;
+                    val = at ? 1 : 0;
                 }
             }
         }
+        if (!tt_poke_copy(arg, &val, sizeof val)) return fault();
         set_wsa(0);
         return 0;
     }
@@ -3193,6 +3193,15 @@ static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWO
 { return __builtin_expect(tt_debug >= 2, 0) ? traced_WSASendTo(h, bufs, n, sent, flags, to, tolen, ov, cb) : wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, false); }
 static WINAPI int tt_WSASend(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, WSAOV *ov, void *cb)
 { return tt_WSASendTo(h, bufs, n, sent, flags, nullptr, 0, ov, cb); }
+static TT_COLD_FN void trace_wsa_recv(SOCKET h, int fd, DWORD n, ssize_t k)
+{
+    static unsigned wsa_recv_n[64];
+    int e = errno;
+    if ((tt_debug >= 3 || k >= 0 || e != EAGAIN) &&
+        ::tt_trace_budget(&wsa_recv_n[k < 0 ? (unsigned)e % 64 : 0], "WSARecv"))
+        TT_TRACE("WSARecv/WSARecvFrom(%p fd %d, %u bufs) -> %zd%s%s\n", (void *)h, fd, (unsigned)n, k, k < 0 ? " " : "", k < 0 ? strerror(e) : "");
+    errno = e;
+}
 static int wsa_recv_from_impl(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWORD *flags, void *from, int *fromlen, WSAOV *ov, void *cb, bool is_from)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
@@ -3253,13 +3262,7 @@ static int wsa_recv_from_impl(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWO
         }
         off += adv;
     }
-    if (__builtin_expect(tt_debug > 1, 0) && (tt_debug >= 3 || k >= 0 || errno != EAGAIN)) {
-        static unsigned wsa_recv_n[64];
-        int e = errno;
-        if (::tt_trace_budget(&wsa_recv_n[k < 0 ? (unsigned)e % 64 : 0], "WSARecv"))
-            TT_TRACE("WSARecv/WSARecvFrom(%p fd %d, %u bufs) -> %zd%s%s\n", (void *)h, r.fd, (unsigned)n, k, k < 0 ? " " : "", k < 0 ? strerror(e) : "");
-        errno = e;
-    }
+    if (__builtin_expect(tt_debug > 1, 0)) trace_wsa_recv(h, r.fd, n, k);
     if (k < 0) {
         int e = errno;
         if (e == ETIMEDOUT && r.until) {

@@ -1149,7 +1149,9 @@ static bool wim_flush_archive_locked(WimArchive &a)
             }
         }
     }
-    (void)ftruncate(a.fd, (off_t)a.data_end);
+    int trc;
+    do { trc = ftruncate(a.fd, (off_t)a.data_end); } while (trc < 0 && errno == EINTR);
+    (void)trc;
     /* Write updated 208-byte WIM_HEADER_ at offset 0 */
     if (!tt_pwrite_all(a.fd, &a.hdr, sizeof(a.hdr), 0)) return false;
     /* Rewind data_end to before lookup table so future captures overwrite the old trailer cleanly */
@@ -3054,18 +3056,37 @@ static WINAPI BOOL tt_WIMReadImageFile(HANDLE file, void *buf, DWORD to_read, DW
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *read_out = 0;
-    tt::ScopedLock l(wim_lock);
-    auto it = wim_handles.find((uintptr_t)file);
-    if (it == wim_handles.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (it->second->kind != WimHandleObj::IMGFILE_H) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    size_t avail = it->second->file_data.size() - it->second->file_pos;
-    size_t take = std::min<size_t>(avail, to_read);
-    if (take) {
-        memcpy(buf, reinterpret_cast<const uint8_t *>(it->second->file_data.data()) + it->second->file_pos, take);
-        it->second->file_pos += take;
+    DWORD zero = 0;
+    if (!tt_poke_copy(read_out, &zero, sizeof zero)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
     }
-    *read_out = (DWORD)take;
+    tt::TryBuf chunk;
+    size_t take = 0;
+    {
+        tt::ScopedLock l(wim_lock);
+        auto it = wim_handles.find((uintptr_t)file);
+        if (it == wim_handles.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (it->second->kind != WimHandleObj::IMGFILE_H) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        size_t avail = it->second->file_data.size() - it->second->file_pos;
+        take = std::min<size_t>(avail, to_read);
+        if (take) {
+            if (!chunk.append(reinterpret_cast<const uint8_t *>(it->second->file_data.data()) + it->second->file_pos, take)) {
+                tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+                return FALSE;
+            }
+            it->second->file_pos += take;
+        }
+    }
+    if (take && !tt_poke_copy(buf, chunk.data(), take)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    DWORD got = (DWORD)take;
+    if (!tt_poke_copy(read_out, &got, sizeof got)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     tt_set_last_error(0);
     return TRUE;
 }

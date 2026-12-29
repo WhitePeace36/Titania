@@ -3855,7 +3855,7 @@ static WINAPI HRESULT tt_EdpDplUpgradeVerifyUser(const void *pSid, BOOL *pbVerif
 static WINAPI HRESULT tt_EdpDplUserCredentialsSet(const void *pSid, const void *pCreds, DWORD cbCreds, DWORD dwFlags)
 {
     (void)dwFlags;
-    if (!pCreds || cbCreds == 0 || cbCreds > 65536u || !tt_mem_readable(pCreds, cbCreds))
+    if (!pCreds || cbCreds == 0 || !tt_mem_readable(pCreds, cbCreds))
         return E_INVALIDARG;
     if (pSid && !tt_mem_readable(pSid, 8)) return E_INVALIDARG;
     tt::ScopedLock lk(g_fe_lock);
@@ -3867,8 +3867,7 @@ static WINAPI HRESULT tt_EdpDplUserUnlockStart(const void *pSid, void **ppCtx, D
                                                 void *pReserved1, void *pReserved2)
 {
     (void)dwFlags; (void)pReserved1; (void)pReserved2;
-    if (!ppCtx || !tt_mem_writable(ppCtx, sizeof(void *))) return E_INVALIDARG;
-    *ppCtx = nullptr;
+    if (!tt_probe_out_ptr(ppCtx)) return E_INVALIDARG;
     if (pSid && !tt_mem_readable(pSid, 8)) return E_INVALIDARG;
     auto *ctx = new (std::nothrow) DWORD(1);
     if (!ctx) return E_OUTOFMEMORY;
@@ -3876,7 +3875,12 @@ static WINAPI HRESULT tt_EdpDplUserUnlockStart(const void *pSid, void **ppCtx, D
         tt::ScopedLock lk(g_fe_lock);
         g_fe_unlock_ctxs.insert(ctx);
     }
-    *ppCtx = ctx;
+    void *val = ctx;
+    if (!tt_poke_copy(ppCtx, &val, sizeof val)) {
+        tt::ScopedLock lk(g_fe_lock);
+        if (g_fe_unlock_ctxs.erase(ctx)) delete ctx;
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -3948,8 +3952,9 @@ static WINAPI HRESULT tt_EdpWriteLogSiteLearningEvents(const WCHAR *pwszSite, co
     if (!read_wstr(pwszSite, 1024, &site) || site.empty()) return E_INVALIDARG;
     if (pwszIdentity && !read_wstr(pwszIdentity, 512, &id)) return E_INVALIDARG;
     tt::ScopedLock lk(g_fe_lock);
-    if (g_edp_learning_events.size() < 1024)
-        g_edp_learning_events.push_back({ std::move(site), dwFlags });
+    if (!tt::try_vec_grow(g_edp_learning_events, g_edp_learning_events.size() + 1))
+        return E_OUTOFMEMORY;
+    g_edp_learning_events.push_back({ std::move(site), dwFlags });
     return S_OK;
 }
 
@@ -4313,8 +4318,7 @@ static WINAPI HRESULT tt_CanDecrypt(const char *pszKeyId, BOOL *pfCanDecrypt)
 
 static WINAPI HRESULT tt_BindEx(const char *pszKeyId, DWORD dwRights, HANDLE *phBind)
 {
-    if (!phBind || !tt_mem_writable(phBind, sizeof(HANDLE))) return E_INVALIDARG;
-    *phBind = nullptr;
+    if (!tt_probe_out_ptr(phBind)) return E_INVALIDARG;
     std::string kid;
     if (!read_cstr(pszKeyId, 256, &kid) || kid.empty()) return E_INVALIDARG;
     uint32_t seed = 0;
@@ -4337,7 +4341,10 @@ static WINAPI HRESULT tt_BindEx(const char *pszKeyId, DWORD dwRights, HANDLE *ph
         tt_object_release(o);
         return E_OUTOFMEMORY;
     }
-    *phBind = h;
+    if (!tt_poke_copy(phBind, &h, sizeof h)) {
+        tt_handle_close_if(h, o);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 

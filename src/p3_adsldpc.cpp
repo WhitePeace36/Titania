@@ -2316,36 +2316,42 @@ static std::shared_ptr<AdsLdpSession> find_session(void *h)
     return sp;
 }
 
-static bool entry_matches_filter(const DirEntry &e, const std::u16string &raw_filter, int rec_depth = 0)
+static bool entry_matches_filter(const DirEntry &e, std::u16string_view raw_filter, int rec_depth = 0)
 {
     if (rec_depth >= 64) return false;
-    std::u16string f = raw_filter;
-    while (!f.empty() && f.front() == ' ') f.erase(f.begin());
-    while (!f.empty() && f.back() == ' ') f.pop_back();
+    size_t lo = 0, hi = raw_filter.size();
+    while (lo < hi && raw_filter[lo] == u' ') lo++;
+    while (hi > lo && raw_filter[hi - 1] == u' ') hi--;
+    std::u16string_view f = raw_filter.substr(lo, hi - lo);
     if (f.empty() || f == u"*" || f == u"(objectClass=*)" || f == u"(objectclass=*)") return true;
-    while (f.size() >= 2 && f.front() == '(' && f.back() == ')') {
-        int depth = 0;
-        bool wraps = true;
-        for (size_t i = 0; i + 1 < f.size(); i++) {
-            if (f[i] == '(') depth++;
-            else if (f[i] == ')') depth--;
-            if (depth == 0) { wraps = false; break; }
+    size_t max_strip = 0;
+    while (max_strip + 1 < f.size() - max_strip && f[max_strip] == u'(' && f[f.size() - 1 - max_strip] == u')')
+        max_strip++;
+    if (max_strip > 0) {
+        size_t depth = max_strip, min_depth = max_strip;
+        for (size_t i = max_strip; i < f.size() - max_strip; i++) {
+            if (f[i] == u'(') depth++;
+            else if (f[i] == u')') {
+                if (depth == 0) { min_depth = 0; break; }
+                depth--;
+                if (depth < min_depth) min_depth = depth;
+            }
         }
-        if (!wraps) break;
-        f = f.substr(1, f.size() - 2);
+        size_t strip = (depth >= max_strip && min_depth > 0) ? std::min(max_strip, min_depth) : 0;
+        f = f.substr(strip, f.size() - 2 * strip);
     }
     if (f.empty()) return true;
-    if (f[0] == '&' || f[0] == '|' || f[0] == '!') {
+    if (f[0] == u'&' || f[0] == u'|' || f[0] == u'!') {
         char16_t op = f[0];
-        std::vector<std::u16string> subs;
+        std::vector<std::u16string_view> subs;
         size_t i = 1;
         while (i < f.size()) {
-            if (f[i] == '(') {
+            if (f[i] == u'(') {
                 int depth = 1;
                 size_t start = i++;
                 while (i < f.size() && depth > 0) {
-                    if (f[i] == '(') depth++;
-                    else if (f[i] == ')') depth--;
+                    if (f[i] == u'(') depth++;
+                    else if (f[i] == u')') depth--;
                     i++;
                 }
                 subs.push_back(f.substr(start, i - start));
@@ -2353,8 +2359,8 @@ static bool entry_matches_filter(const DirEntry &e, const std::u16string &raw_fi
                 i++;
             }
         }
-        if (op == '!') return subs.empty() ? true : !entry_matches_filter(e, subs[0], rec_depth + 1);
-        if (op == '&') {
+        if (op == u'!') return subs.empty() ? true : !entry_matches_filter(e, subs[0], rec_depth + 1);
+        if (op == u'&') {
             for (const auto &sub : subs) if (!entry_matches_filter(e, sub, rec_depth + 1)) return false;
             return true;
         }
@@ -2362,9 +2368,9 @@ static bool entry_matches_filter(const DirEntry &e, const std::u16string &raw_fi
         return false;
     }
     size_t eq = f.find(u'=');
-    if (eq == std::u16string::npos) return true;
-    std::u16string attr = u16_lower(f.substr(0, eq));
-    std::u16string val = u16_lower(f.substr(eq + 1));
+    if (eq == std::u16string_view::npos) return true;
+    std::u16string attr = u16_lower(std::u16string(f.substr(0, eq)));
+    std::u16string val = u16_lower(std::u16string(f.substr(eq + 1)));
     auto it = e.attrs.find(attr);
     if (it == e.attrs.end()) return false;
     if (val == u"*") return !it->second.second.empty();

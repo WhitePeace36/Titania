@@ -6035,14 +6035,20 @@ struct JsonU16Parser {
 
 static HRESULT parse_json_u16(const std::u16string &s, IJsonValue_ **out)
 {
+    *out = nullptr;
     JsonU16Parser p{ s, 0, 0 };
-    HRESULT hr = p.parse_value(out);
-    if (hr < 0) return hr;
+    IJsonValue_ *val = nullptr;
+    HRESULT hr = p.parse_value(&val);
+    if (hr < 0) {
+        if (val) val->Release();
+        return hr;
+    }
     p.skip_ws();
     if (p.pos != s.size()) {
-        if (*out) { (*out)->Release(); *out = nullptr; }
+        if (val) val->Release();
         return WEB_E_INVALID_JSON_STRING_;
     }
+    *out = val;
     return S_OK;
 }
 
@@ -6061,16 +6067,36 @@ class JsonValueFactory final : public tt::IActivationFactory {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             std::u16string s;
             if (!read_hstring_u16(input, s)) return E_INVALIDARG;
-            return parse_json_u16(s, v);
+            IJsonValue_ *val = nullptr;
+            HRESULT hr = parse_json_u16(s, &val);
+            if (hr < 0) return hr;
+            if (!tt_probe_poke_copy(v, &val, sizeof val)) {
+                if (val) val->Release();
+                return E_POINTER;
+            }
+            return S_OK;
         }
         HRESULT WINAPI TryParse(HSTRING input, IJsonValue_ **res, uint8_t *ok) override
         {
             if (!tt_probe_out_ptr((void **)res) || !tt_probe_write_obj(ok)) return E_POINTER;
-            *ok = 0;
+            uint8_t zero = 0;
+            if (!tt_probe_poke_copy(ok, &zero, sizeof zero)) return E_POINTER;
             std::u16string s;
             if (!read_hstring_u16(input, s)) return E_INVALIDARG;
-            HRESULT hr = parse_json_u16(s, res);
-            *ok = (hr == S_OK) ? 1 : 0;
+            IJsonValue_ *val = nullptr;
+            HRESULT hr = parse_json_u16(s, &val);
+            if (hr == S_OK) {
+                uint8_t one = 1;
+                if (!tt_probe_poke_copy(ok, &one, sizeof one)) {
+                    if (val) val->Release();
+                    return E_POINTER;
+                }
+                if (!tt_probe_poke_copy(res, &val, sizeof val)) {
+                    (void)tt_probe_poke_copy(ok, &zero, sizeof zero);
+                    if (val) val->Release();
+                    return E_POINTER;
+                }
+            }
             return S_OK;
         }
         HRESULT WINAPI CreateBooleanValue(uint8_t input, IJsonValue_ **v) override
