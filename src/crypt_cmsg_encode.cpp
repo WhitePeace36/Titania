@@ -324,10 +324,13 @@ bool data_stream_update(msg_t *m, const BYTE *d, DWORD n, BOOL final)
 /* a signer of CMSG_SIGNER_ENCODE_INFO, checked as Windows checks it (the order of the errors included) */
 bool make_signer(const SIGNER_ENCODE_INFO_ &e_raw, signer_t &s, DWORD *err)
 {
+    DWORD cb = 0;
+    if (!tt_peek_copy(&cb, &e_raw, sizeof cb)) { *err = E_INVALIDARG_; return false; }
+    bool cms = cb == sizeof(SIGNER_ENCODE_INFO_);
+    if (cb != SIGNER_V1_SIZE && !cms) { *err = E_INVALIDARG_; return false; }
     SIGNER_ENCODE_INFO_ e = {};
-    if (!tt_peek_copy(&e, &e_raw, sizeof e)) { *err = E_INVALIDARG_; return false; }
-    bool cms = e.cbSize == sizeof e;
-    if (e.cbSize != SIGNER_V1_SIZE && !cms) { *err = E_INVALIDARG_; return false; }
+    if (!tt_peek_copy(&e, &e_raw, cb)) { *err = E_INVALIDARG_; return false; }
+    e.cbSize = cb;
     CERT_INFO cis = {};
     bool have_ci = false;
     if (e.pCertInfo) {
@@ -476,16 +479,29 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
             size_t tot = 0;
             return p && tt::checked_mul((size_t)cnt, esz, &tot) && tt_mem_readable(p, tot);
         };
-        if (!arr_ok(sis.rgSigners, sis.cSigners, sizeof(sis.rgSigners[0])) ||
+        if (!arr_ok(sis.rgSigners, sis.cSigners, SIGNER_V1_SIZE) ||
             !arr_ok(sis.rgCertEncoded, sis.cCertEncoded, sizeof(BLOB)) ||
             !arr_ok(sis.rgCrlEncoded, sis.cCrlEncoded, sizeof(BLOB)) ||
             (sis.cbSize == sizeof sis && !arr_ok(sis.rgAttrCertEncoded, sis.cAttrCertEncoded, sizeof(BLOB)))) {
             tt_set_last_error(E_INVALIDARG_); return nullptr;
         }
+        const BYTE *sp = (const BYTE *)sis.rgSigners;
         for (DWORD i = 0; i < sis.cSigners; i++) {
+            DWORD scb = 0;
+            if (!tt_peek_copy(&scb, sp, sizeof scb) ||
+                (scb != SIGNER_V1_SIZE && scb != sizeof(SIGNER_ENCODE_INFO_))) {
+                tt_set_last_error(E_INVALIDARG_); return nullptr;
+            }
             signer_t s; DWORD err = 0;
-            if (!make_signer(sis.rgSigners[i], s, &err)) { tt_set_last_error(err); return nullptr; }
+            if (!make_signer(*(const SIGNER_ENCODE_INFO_ *)sp, s, &err)) { tt_set_last_error(err); return nullptr; }
             m->signers.push_back(std::move(s));
+            if (i + 1 < sis.cSigners) {
+                uintptr_t next_sp = 0;
+                if (__builtin_add_overflow((uintptr_t)sp, (uintptr_t)scb, &next_sp)) {
+                    tt_set_last_error(E_INVALIDARG_); return nullptr;
+                }
+                sp = (const BYTE *)next_sp;
+            }
         }
         for (DWORD i = 0; i < sis.cCertEncoded; i++) {
             BLOB b = {};

@@ -6,6 +6,7 @@
 #include "crypt_int.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -106,7 +107,7 @@ BOOL verify_signer(const VERIFY_MESSAGE_PARA_ *para, DWORD index, void *h, const
     struct { DWORD cbSize; ULONG_PTR hCryptProv; DWORD dwSignerIndex, dwSignerType; void *pvSigner; } ve = { sizeof ve, para->hCryptProv, index, 2 /* CMSG_VERIFY_SIGNER_CERT */, (void *)c };
     BOOL ok = control(h, 19 /* CMSG_CTRL_VERIFY_SIGNATURE_EX */, &ve);
     if (ok && signer) {
-        if (!tt_poke(signer, c)) { cert_free(c); return fail(E_ACCESS_VIOLATION); }
+        if (!tt_probe_poke_copy(signer, &c, sizeof c)) { cert_free(c); return fail(E_ACCESS_VIOLATION); }
     } else {
         DWORD e = tt_get_last_error(); cert_free(c); tt_set_last_error(e);
     }
@@ -117,22 +118,27 @@ BOOL verify_signer(const VERIFY_MESSAGE_PARA_ *para, DWORD index, void *h, const
 /* CryptVerifyMessageSignature: verifies signer index and returns the content */
 static WINAPI BOOL tt_CryptVerifyMessageSignature(VERIFY_MESSAGE_PARA_ *para, DWORD index, const BYTE *blob, DWORD n, BYTE *decoded, DWORD *dlen, const CERT_CONTEXT **signer)
 {
-    if (signer && !tt_mem_writable(signer, sizeof *signer)) return fail(E_ACCESS_VIOLATION);
+    const CERT_CONTEXT *null_cert = nullptr;
+    DWORD zero = 0;
+    if (signer && (!tt_mem_writable(signer, sizeof *signer) || !tt_probe_poke_copy(signer, &null_cert, sizeof null_cert)))
+        return fail(E_ACCESS_VIOLATION);
     if (dlen && !tt_mem_writable(dlen, sizeof *dlen)) return fail(E_ACCESS_VIOLATION);
-    if (signer) *signer = nullptr;
     VERIFY_MESSAGE_PARA_ vp{};
-    if (!verify_para_ok(para, &vp)) { if (dlen) *dlen = 0; return fail(E_INVALIDARG_); }
-    if (n && (!blob || !tt_mem_readable(blob, n))) { if (dlen) *dlen = 0; return fail(E_ACCESS_VIOLATION); }
+    if (!verify_para_ok(para, &vp)) { if (dlen) tt_probe_poke_copy(dlen, &zero, sizeof zero); return fail(E_INVALIDARG_); }
+    if (n && (!blob || !tt_mem_readable(blob, n))) { if (dlen) tt_probe_poke_copy(dlen, &zero, sizeof zero); return fail(E_ACCESS_VIOLATION); }
     void *h = dec_open(vp.dwMsgAndCertEncodingType, 0, vp.hCryptProv);
-    if (!h) { if (dlen) *dlen = 0; return FALSE; }
+    if (!h) { if (dlen) tt_probe_poke_copy(dlen, &zero, sizeof zero); return FALSE; }
     tt::UnwindUndo h_undo(h, close_keep_error);
     BOOL ok = upd(h, blob, n, TRUE);
-    if (ok) ok = verify_signer(&vp, index, h, signer);
+    const CERT_CONTEXT *local_signer = nullptr;
+    if (ok) ok = verify_signer(&vp, index, h, signer ? &local_signer : nullptr);
     if (ok) {   /* Windows fails without pcbDecoded, after the verification */
         ok = dlen ? param(h, 2 /* CMSG_CONTENT_PARAM */, 0, decoded, dlen) : fail(ERROR_INVALID_PARAMETER);
-        if (!ok && signer && *signer) { DWORD e = tt_get_last_error(); cert_free(*signer); *signer = nullptr; tt_set_last_error(e); }
+        if (ok && signer && !tt_probe_poke_copy(signer, &local_signer, sizeof local_signer))
+            ok = fail(E_ACCESS_VIOLATION);
+        if (!ok && local_signer) { DWORD e = tt_get_last_error(); cert_free(local_signer); tt_set_last_error(e); }
     }
-    if (!ok && dlen && tt_get_last_error() != ERROR_MORE_DATA) *dlen = 0;
+    if (!ok && dlen && tt_get_last_error() != ERROR_MORE_DATA) tt_probe_poke_copy(dlen, &zero, sizeof zero);
     h_undo.end();
     close_keep_error(h);
     return ok;
@@ -141,8 +147,9 @@ static WINAPI BOOL tt_CryptVerifyMessageSignature(VERIFY_MESSAGE_PARA_ *para, DW
 static WINAPI BOOL tt_CryptVerifyDetachedMessageSignature(VERIFY_MESSAGE_PARA_ *para, DWORD index, const BYTE *blob, DWORD n, DWORD count,
                                                           const BYTE **items, DWORD *sizes, const CERT_CONTEXT **signer)
 {
-    if (signer && !tt_mem_writable(signer, sizeof *signer)) return fail(E_ACCESS_VIOLATION);
-    if (signer) *signer = nullptr;
+    const CERT_CONTEXT *null_cert = nullptr;
+    if (signer && (!tt_mem_writable(signer, sizeof *signer) || !tt_probe_poke_copy(signer, &null_cert, sizeof null_cert)))
+        return fail(E_ACCESS_VIOLATION);
     VERIFY_MESSAGE_PARA_ vp{};
     if (!verify_para_ok(para, &vp) || (count && (!items || !sizes))) return fail(E_INVALIDARG_);
     if (n && (!blob || !tt_mem_readable(blob, n))) return fail(E_ACCESS_VIOLATION);
@@ -474,18 +481,24 @@ static WINAPI BOOL tt_CryptEncryptMessage(ENCRYPT_MESSAGE_PARA_ *para, DWORD n, 
 }
 static WINAPI BOOL tt_CryptDecryptMessage(DECRYPT_MESSAGE_PARA_ *para, const BYTE *blob, DWORD n, BYTE *out, DWORD *len, const CERT_CONTEXT **xchg)
 {
-    if (xchg && !tt_mem_writable(xchg, sizeof *xchg)) return fail(E_ACCESS_VIOLATION);
+    const CERT_CONTEXT *null_cert = nullptr;
+    DWORD zero = 0;
+    if (xchg && (!tt_mem_writable(xchg, sizeof *xchg) || !tt_probe_poke_copy(xchg, &null_cert, sizeof null_cert)))
+        return fail(E_ACCESS_VIOLATION);
     if (len && !tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
-    if (xchg) *xchg = nullptr;
     std::vector<BYTE> c;
-    if (!decrypt_message(para, blob, n, c, xchg)) { if (len) *len = 0; return FALSE; }
-    if (!len) { OPENSSL_cleanse(c.data(), c.size()); return TRUE; }
-    BOOL ok = put_bytes(c.data(), c.size(), out, len);
-    OPENSSL_cleanse(c.data(), c.size());
-    if (!ok && xchg && *xchg) {
+    const CERT_CONTEXT *local_xchg = nullptr;
+    if (!decrypt_message(para, blob, n, c, xchg ? &local_xchg : nullptr)) {
+        if (len) tt_probe_poke_copy(len, &zero, sizeof zero);
+        return FALSE;
+    }
+    BOOL ok = len ? put_bytes(c.data(), c.size(), out, len) : TRUE;
+    if (!c.empty()) OPENSSL_cleanse(c.data(), c.size());
+    if (ok && xchg && !tt_probe_poke_copy(xchg, &local_xchg, sizeof local_xchg))
+        ok = fail(E_ACCESS_VIOLATION);
+    if (!ok && local_xchg) {
         DWORD err = tt_get_last_error();
-        cert_free(*xchg);
-        *xchg = nullptr;
+        cert_free(local_xchg);
         tt_set_last_error(err);
     }
     return ok;
@@ -520,25 +533,32 @@ static WINAPI BOOL tt_CryptSignAndEncryptMessage(SIGN_MESSAGE_PARA_ *sp, ENCRYPT
 static WINAPI BOOL tt_CryptDecryptAndVerifyMessageSignature(DECRYPT_MESSAGE_PARA_ *dp, VERIFY_MESSAGE_PARA_ *vp, DWORD index, const BYTE *blob, DWORD n,
                                                             BYTE *out, DWORD *len, const CERT_CONTEXT **xchg, const CERT_CONTEXT **signer)
 {
-    if (xchg && !tt_mem_writable(xchg, sizeof *xchg)) return fail(E_ACCESS_VIOLATION);
-    if (signer && !tt_mem_writable(signer, sizeof *signer)) return fail(E_ACCESS_VIOLATION);
+    const CERT_CONTEXT *null_cert = nullptr;
+    DWORD zero = 0;
+    if (xchg && (!tt_mem_writable(xchg, sizeof *xchg) || !tt_probe_poke_copy(xchg, &null_cert, sizeof null_cert)))
+        return fail(E_ACCESS_VIOLATION);
+    if (signer && (!tt_mem_writable(signer, sizeof *signer) || !tt_probe_poke_copy(signer, &null_cert, sizeof null_cert)))
+        return fail(E_ACCESS_VIOLATION);
     if (len && !tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
-    if (xchg) *xchg = nullptr;
-    if (signer) *signer = nullptr;
     VERIFY_MESSAGE_PARA_ vp_snap{};
-    if (!verify_para_ok(vp, &vp_snap)) { if (len) *len = 0; return fail(E_INVALIDARG_); }
+    if (!verify_para_ok(vp, &vp_snap)) { if (len) tt_probe_poke_copy(len, &zero, sizeof zero); return fail(E_INVALIDARG_); }
     auto *c = new (std::nothrow) std::vector<BYTE>();
-    if (!c) { if (len) *len = 0; return fail(0x8007000Eu /* E_OUTOFMEMORY */); }
+    if (!c) { if (len) tt_probe_poke_copy(len, &zero, sizeof zero); return fail(0x8007000Eu /* E_OUTOFMEMORY */); }
     auto cleanse_plain = [](void *p) {
         auto *v = (std::vector<BYTE> *)p;
         if (!v->empty()) OPENSSL_cleanse(v->data(), v->size());
     };
     const CERT_CONTEXT *x = nullptr;
-    if (!decrypt_message(dp, blob, n, *c, &x)) { cleanse_plain(c); delete c; if (len) *len = 0; return FALSE; }
+    if (!decrypt_message(dp, blob, n, *c, xchg ? &x : nullptr)) {
+        cleanse_plain(c); delete c;
+        if (len) tt_probe_poke_copy(len, &zero, sizeof zero);
+        return FALSE;
+    }
     tt::UnwindUndo c_del(c, [](void *p) { delete (std::vector<BYTE> *)p; });
     tt::UnwindUndo c_undo(c, cleanse_plain, true);
-    tt::UnwindUndo x_undo((void *)x, [](void *p) { cert_free((const CERT_CONTEXT *)p); });
-    BOOL ok = tt_CryptVerifyMessageSignature(&vp_snap, index, c->data(), (DWORD)c->size(), out, len, signer);
+    tt::UnwindUndo x_undo((void *)x, [](void *p) { if (p) cert_free((const CERT_CONTEXT *)p); });
+    const CERT_CONTEXT *local_signer = nullptr;
+    BOOL ok = tt_CryptVerifyMessageSignature(&vp_snap, index, c->data(), (DWORD)c->size(), out, len, signer ? &local_signer : nullptr);
     DWORD e0 = tt_get_last_error();
     c_undo.end();
     c_del.end();
@@ -546,14 +566,31 @@ static WINAPI BOOL tt_CryptDecryptAndVerifyMessageSignature(DECRYPT_MESSAGE_PARA
     delete c;
     tt_set_last_error(e0);
     x_undo.end();
-    if (ok && xchg) {
-        if (!tt_poke(xchg, x)) {
-            cert_free(x);
-            if (signer && *signer) { cert_free(*signer); tt_poke(signer, (const CERT_CONTEXT *)nullptr); }
+    if (ok) {
+        if ((xchg && !tt_mem_writable(xchg, sizeof *xchg)) ||
+            (signer && !tt_mem_writable(signer, sizeof *signer))) {
+            if (x) cert_free(x);
+            if (local_signer) cert_free(local_signer);
+            return fail(E_ACCESS_VIOLATION);
+        }
+        if (xchg && !tt_probe_poke_copy(xchg, &x, sizeof x)) {
+            if (x) cert_free(x);
+            if (local_signer) cert_free(local_signer);
+            return fail(E_ACCESS_VIOLATION);
+        }
+        if (signer && !tt_probe_poke_copy(signer, &local_signer, sizeof local_signer)) {
+            if (xchg) {
+                tt_probe_poke_copy(xchg, &null_cert, sizeof null_cert);
+                if (x) cert_free(x);
+            }
+            if (local_signer) cert_free(local_signer);
             return fail(E_ACCESS_VIOLATION);
         }
     } else {
-        DWORD e = tt_get_last_error(); cert_free(x); tt_set_last_error(e);
+        DWORD e = tt_get_last_error();
+        if (x) cert_free(x);
+        if (local_signer) cert_free(local_signer);
+        tt_set_last_error(e);
     }
     return ok;
 }

@@ -1207,9 +1207,32 @@ uintptr_t g_next_handle = 0x43580004u;
 
 HCRYPTXML_ alloc_handle_locked(const HandleEntry &entry)
 {
-    uintptr_t id = g_next_handle;
-    g_next_handle += 4u;
-    if (g_next_handle == 0) g_next_handle = 0x43580004u;
+    size_t need = sizeof(std::unordered_map<uintptr_t, HandleEntry>::value_type) + 64u;
+    size_t next_sz = 0;
+    if (!tt::checked_add(g_handles.size(), (size_t)1u, &next_sz)) return nullptr;
+    size_t bc = g_handles.bucket_count();
+    if (next_sz >= bc) {
+        size_t base = std::max<size_t>(bc, (size_t)16u);
+        size_t rehash_bytes = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
+            !tt::checked_add(need, rehash_bytes, &need))
+            return nullptr;
+    }
+    if (!tt::try_alloc_probe(need)) return nullptr;
+
+    uintptr_t id = 0;
+    const size_t max_tries = g_handles.size() + 2u;
+    for (size_t tries = 0; tries < max_tries; tries++) {
+        uintptr_t cand = g_next_handle;
+        g_next_handle += 4u;
+        if (g_next_handle < 0x43580004u) g_next_handle = 0x43580004u;
+        if (cand == 0 || cand == (uintptr_t)-1) continue;
+        if (g_handles.find(cand) == g_handles.end()) {
+            id = cand;
+            break;
+        }
+    }
+    if (!id) return nullptr;
     g_handles.emplace(id, entry);
     return (HCRYPTXML_)id;
 }
@@ -2231,20 +2254,41 @@ static WINAPI HRESULT tt_CryptXmlOpenToDecode(
     state->pub.rgpSignature = state->pub_sig_ptrs.empty() ? nullptr : state->pub_sig_ptrs.data();
 
     /* Register document handle and child signature/reference handles atomically */
+    bool reg_ok = true;
     {
         tt::ScopedLock lk(g_handle_lock);
-        state->handle = alloc_handle_locked({ HandleKind::Doc, state, 0, 0 });
-        state->pub.hDocCtxt = state->handle;
-        for (size_t si = 0; si < state->sigs.size(); si++) {
-            SigState &ss = *state->sigs[si];
-            ss.handle = alloc_handle_locked({ HandleKind::Sig, state, si, 0 });
-            ss.pub.hSignature = ss.handle;
-            for (size_t ri = 0; ri < ss.refs.size(); ri++) {
-                RefState &rs = *ss.refs[ri];
-                rs.handle = alloc_handle_locked({ HandleKind::Ref, state, si, ri });
-                rs.pub.hReference = rs.handle;
+        auto rollback_handles = [&]() {
+            if (state->handle) { g_handles.erase((uintptr_t)state->handle); state->handle = nullptr; state->pub.hDocCtxt = nullptr; }
+            for (auto &sp : state->sigs) {
+                if (sp->handle) { g_handles.erase((uintptr_t)sp->handle); sp->handle = nullptr; sp->pub.hSignature = nullptr; }
+                for (auto &rp : sp->refs) {
+                    if (rp->handle) { g_handles.erase((uintptr_t)rp->handle); rp->handle = nullptr; rp->pub.hReference = nullptr; }
+                }
             }
+        };
+        state->handle = alloc_handle_locked({ HandleKind::Doc, state, 0, 0 });
+        if (!state->handle) {
+            reg_ok = false;
+        } else {
+            state->pub.hDocCtxt = state->handle;
+            for (size_t si = 0; reg_ok && si < state->sigs.size(); si++) {
+                SigState &ss = *state->sigs[si];
+                ss.handle = alloc_handle_locked({ HandleKind::Sig, state, si, 0 });
+                if (!ss.handle) { reg_ok = false; break; }
+                ss.pub.hSignature = ss.handle;
+                for (size_t ri = 0; ri < ss.refs.size(); ri++) {
+                    RefState &rs = *ss.refs[ri];
+                    rs.handle = alloc_handle_locked({ HandleKind::Ref, state, si, ri });
+                    if (!rs.handle) { reg_ok = false; break; }
+                    rs.pub.hReference = rs.handle;
+                }
+            }
+            if (!reg_ok) rollback_handles();
         }
+    }
+    if (!reg_ok) {
+        *phCryptXml = nullptr;
+        return HR_E_OUTOFMEMORY;
     }
 
     *phCryptXml = state->handle;
@@ -2736,11 +2780,20 @@ static WINAPI HRESULT tt_CryptXmlOpenToEncode(const CRYPT_XML_TRANSFORM_CHAIN_CO
     {
         tt::ScopedLock lk(g_handle_lock);
         state->handle = alloc_handle_locked({ HandleKind::Doc, state, 0, 0 });
-        state->pub.hDocCtxt = state->handle;
-        hsig = alloc_handle_locked({ HandleKind::Sig, state, 0, 0 });
-        state->sigs[0]->handle = hsig;
-        state->sigs[0]->pub.hSignature = hsig;
+        if (state->handle) {
+            state->pub.hDocCtxt = state->handle;
+            hsig = alloc_handle_locked({ HandleKind::Sig, state, 0, 0 });
+            if (!hsig) {
+                g_handles.erase((uintptr_t)state->handle);
+                state->handle = nullptr;
+                state->pub.hDocCtxt = nullptr;
+            } else {
+                state->sigs[0]->handle = hsig;
+                state->sigs[0]->pub.hSignature = hsig;
+            }
+        }
     }
+    if (!hsig) return HR_E_OUTOFMEMORY;
     *phSignature = hsig;
     return HR_S_OK;
 }
@@ -2908,11 +2961,15 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
         rs->pub.rgTransform = rs->pub_transforms.empty() ? nullptr : rs->pub_transforms.data();
         rs->status = { sizeof(CRYPT_XML_STATUS_), STATUS_NO_ERROR, STATUS_OPENED_TO_ENCODE };
 
+        if (!tt::try_vec_grow(ss.pub_ref_ptrs, ss.pub_ref_ptrs.size() + 1) ||
+            !tt::try_vec_grow(ss.refs, ss.refs.size() + 1))
+            return HR_E_OUTOFMEMORY;
         size_t ref_idx = ss.refs.size();
         {
             tt::ScopedLock hlk(g_handle_lock);
             href = alloc_handle_locked({ HandleKind::Ref, e.doc, e.sig_idx, ref_idx });
         }
+        if (!href) return HR_E_OUTOFMEMORY;
         rs->handle = href;
         rs->pub.hReference = href;
         ss.pub_ref_ptrs.push_back(&rs->pub);

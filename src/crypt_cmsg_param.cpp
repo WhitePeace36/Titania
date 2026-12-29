@@ -1164,18 +1164,31 @@ namespace tt_cmsg {
 bool countersigners(const signer_t &target, DWORD n, const SIGNER_ENCODE_INFO_ *infos, std::vector<bytes> &out, DWORD *err)
 {
     size_t ibytes = 0;
-    if (!n || !infos || !tt::checked_mul((size_t)n, sizeof(SIGNER_ENCODE_INFO_), &ibytes) ||
+    if (!n || !infos || !tt::checked_mul((size_t)n, SIGNER_V1_SIZE, &ibytes) ||
         !tt_mem_readable(infos, ibytes)) { *err = E_INVALIDARG_; return false; }
     msg_t dummy;
+    const BYTE *sp = (const BYTE *)infos;
     for (DWORD i = 0; i < n; i++) {
+        DWORD scb = 0;
+        if (!tt_peek_copy(&scb, sp, sizeof scb) ||
+            (scb != SIGNER_V1_SIZE && scb != sizeof(SIGNER_ENCODE_INFO_))) {
+            *err = E_INVALIDARG_; return false;
+        }
         signer_t s;
-        if (!make_signer(infos[i], s, err)) return false;
+        if (!make_signer(*(const SIGNER_ENCODE_INFO_ *)sp, s, err)) return false;
         s.h->update(target.sig.data(), target.sig.size());
         bool ok = sign_signer(&dummy, s, true);
         if (!ok) *err = tt_get_last_error();
         delete s.h;
         if (!ok) return false;
         out.push_back(signer_der(s));
+        if (i + 1 < n) {
+            uintptr_t next_sp = 0;
+            if (__builtin_add_overflow((uintptr_t)sp, (uintptr_t)scb, &next_sp)) {
+                *err = E_INVALIDARG_; return false;
+            }
+            sp = (const BYTE *)next_sp;
+        }
     }
     return true;
 }

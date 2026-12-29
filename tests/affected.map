@@ -21258,3 +21258,9 @@ src/vblank.cpp                        ^test_h35_p1_dlk_dns_1440\b
 src/ole32_ole.cpp                     ^test_h35_p1_dlk_dns_1440\b
 src/rpcrt4.cpp                        ^test_h35_p1_dlk_dns_1440\b
 tests/test_h35_p1_dlk_dns_1440.c      ^test_h35_p1_dlk_dns_1440\b
+# test_h37_p0_crypt_msg_1440: Hunt 37 P0+P1 Crypto Batch (H37-CS-01, H37-CS-06, H37-UNIFY-05)
+src/crypt_message.cpp                 ^test_h37_p0_crypt_msg_1440\b
+src/crypt_cmsg_encode.cpp             ^test_h37_p0_crypt_msg_1440\b
+src/crypt_cmsg_param.cpp              ^test_h37_p0_crypt_msg_1440\b
+src/cryptxml.cpp                      ^test_h37_p0_crypt_msg_1440\b
+tests/test_h37_p0_crypt_msg_1440.c    ^test_h37_p0_crypt_msg_1440\b
