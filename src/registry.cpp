@@ -2684,18 +2684,6 @@ int ensure_log(int hive)
     bump(hive);
     return 0;
 }
-bool write_all(int fd, const std::string &s)
-{
-    size_t done = 0;
-    while (done < s.size()) {
-        ssize_t n = write(fd, s.data() + done, s.size() - done);
-        if (n < 0 && errno == EINTR) continue;
-        if (!n) errno = EIO;
-        if (n <= 0) return false;
-        done += (size_t)n;
-    }
-    return true;
-}
 /* what a registry call returns when its change could not be saved: 112 is recorded (Windows 11 26100, RegSetValueEx and
  * RegSaveKeyEx on a full volume), the others are inferred */
 LONG save_error(int e)
@@ -2726,7 +2714,7 @@ LONG flush_pending(int hive)
         if (!err) {
             at = h.log_off;
             if (!recs.empty()) {
-                if (!write_all(h.log_fd, recs)) err = errno;
+                if (!tt_write_all_fd(h.log_fd, recs.data(), recs.size())) err = errno;
                 else total_written += (off_t)recs.size();
             }
             for (const auto &ps : sets) {
@@ -2734,7 +2722,7 @@ LONG flush_pending(int hive)
                 char head[48];
                 snprintf(head, sizeof head, "S %llu \"", (unsigned long long)ps.time);
                 std::string pre = head + escape(ps.path) + "\" \"" + escape(ps.val->name) + "\"=";
-                if (!write_all(h.log_fd, pre)) { err = errno; break; }
+                if (!tt_write_all_fd(h.log_fd, pre.data(), pre.size())) { err = errno; break; }
                 total_written += (off_t)pre.size();
                 int werr = 0;
                 bool wok = write_value_text_chunked(*ps.val, false, [&](const char *p, size_t n) {

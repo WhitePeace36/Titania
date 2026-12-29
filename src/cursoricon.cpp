@@ -257,30 +257,6 @@ static int cur_open_blob_dir(bool create)
     }
     return fd;
 }
-static bool cur_write_all(int fd, const void *buf, size_t len)
-{
-    const uint8_t *p = (const uint8_t *)buf;
-    while (len > 0) {
-        ssize_t r = write(fd, p, len);
-        if (r < 0) { if (errno == EINTR) continue; return false; }
-        if (r == 0) return false;
-        p += (size_t)r;
-        len -= (size_t)r;
-    }
-    return true;
-}
-static bool cur_read_all(int fd, void *buf, size_t len)
-{
-    uint8_t *p = (uint8_t *)buf;
-    while (len > 0) {
-        ssize_t r = read(fd, p, len);
-        if (r < 0) { if (errno == EINTR) continue; return false; }
-        if (r == 0) return false;
-        p += (size_t)r;
-        len -= (size_t)r;
-    }
-    return true;
-}
 static void cur_sweep_stale_blobs_locked(void)
 {
     int dfd = cur_open_blob_dir(false);
@@ -304,7 +280,7 @@ static void cur_sweep_stale_blobs_locked(void)
             while (bfd < 0 && errno == EINTR);
             if (bfd >= 0) {
                 shm_cursor_blob_hdr hdr = {};
-                bool dead = !cur_read_all(bfd, &hdr, sizeof hdr) ||
+                bool dead = !tt_read_all_fd(bfd, &hdr, sizeof hdr) ||
                             hdr.magic != SHM_CUR_BLOB_MAGIC ||
                             cur_owner_dead(hdr.owner_pid, hdr.owner_start);
                 close(bfd);
@@ -519,10 +495,10 @@ static int shm_publish_blob(HICON h, const icon_obj *o, uint32_t pid, uint64_t s
     hdr.argb_bytes = (uint32_t)argb_bytes;
     hdr.and_bytes = (uint32_t)and_bytes;
     hdr.xor_bytes = (uint32_t)xor_bytes;
-    bool ok = cur_write_all(fd, &hdr, sizeof hdr) &&
-              (!argb_bytes || cur_write_all(fd, o->argb.data(), argb_bytes)) &&
-              (!and_bytes || cur_write_all(fd, o->and_mask.data(), and_bytes)) &&
-              (!xor_bytes || cur_write_all(fd, o->xor_mono.data(), xor_bytes));
+    bool ok = tt_write_all_fd(fd, &hdr, sizeof hdr) &&
+              (!argb_bytes || tt_write_all_fd(fd, o->argb.data(), argb_bytes)) &&
+              (!and_bytes || tt_write_all_fd(fd, o->and_mask.data(), and_bytes)) &&
+              (!xor_bytes || tt_write_all_fd(fd, o->xor_mono.data(), xor_bytes));
     close(fd);
     if (!ok || renameat(dfd, tmp, dfd, dst) != 0) {
         unlinkat(dfd, tmp, 0);
@@ -606,7 +582,7 @@ static bool shm_read_blob(HICON h, shm_foreign_icon *out)
     struct stat st = {};
     shm_cursor_blob_hdr hdr = {};
     bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 077) == 0 &&
-              cur_read_all(fd, &hdr, sizeof hdr) &&
+              tt_read_all_fd(fd, &hdr, sizeof hdr) &&
               hdr.magic == SHM_CUR_BLOB_MAGIC && hdr.handle == hv && hdr.owner_pid != 0;
     if (!ok) { close(fd); close(dfd); return false; }
     uint32_t me = tt_self_pid();
@@ -634,12 +610,12 @@ static bool shm_read_blob(HICON h, shm_foreign_icon *out)
     out->alpha = hdr.alpha != 0;
     bool read_ok = true;
     if (out->has_color) {
-        read_ok = out->argb.assign_zero(px) && (!hdr.argb_bytes || cur_read_all(fd, out->argb.data(), hdr.argb_bytes));
+        read_ok = out->argb.assign_zero(px) && (!hdr.argb_bytes || tt_read_all_fd(fd, out->argb.data(), hdr.argb_bytes));
     } else if (hdr.argb_bytes) {
         read_ok = lseek(fd, (off_t)hdr.argb_bytes, SEEK_CUR) >= 0;
     }
-    if (read_ok) read_ok = out->and_mask.assign_zero(px) && (!hdr.and_bytes || cur_read_all(fd, out->and_mask.data(), hdr.and_bytes));
-    if (read_ok && !out->has_color) read_ok = out->xor_mono.assign_zero(px) && (!hdr.xor_bytes || cur_read_all(fd, out->xor_mono.data(), hdr.xor_bytes));
+    if (read_ok) read_ok = out->and_mask.assign_zero(px) && (!hdr.and_bytes || tt_read_all_fd(fd, out->and_mask.data(), hdr.and_bytes));
+    if (read_ok && !out->has_color) read_ok = out->xor_mono.assign_zero(px) && (!hdr.xor_bytes || tt_read_all_fd(fd, out->xor_mono.data(), hdr.xor_bytes));
     close(fd);
     close(dfd);
     return read_ok;

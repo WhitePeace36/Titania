@@ -11,6 +11,7 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/locked_copy.h"
+#include "util/try_shared.h"
 
 #include <pthread.h>
 #include <time.h>
@@ -1341,34 +1342,6 @@ public:
 };
 
 /* ---- EventTargetStore ---- */
-template <class T>
-struct EvPreallocAlloc {
-    using value_type = T;
-    void *mem;
-    explicit EvPreallocAlloc(void *m) noexcept : mem(m) {}
-    template <class U> EvPreallocAlloc(const EvPreallocAlloc<U> &o) noexcept : mem(o.mem) {}
-    T *allocate(size_t) noexcept
-    {
-        static_assert(sizeof(T) <= 64 && alignof(T) <= alignof(max_align_t), "control block exceeds 64B");
-        void *p = mem;
-        mem = nullptr;
-        return static_cast<T *>(p);
-    }
-    void deallocate(T *p, size_t) noexcept { free(p); }
-    template <class U> bool operator==(const EvPreallocAlloc<U> &) const noexcept { return true; }
-    template <class U> bool operator!=(const EvPreallocAlloc<U> &) const noexcept { return false; }
-};
-
-template <class T, class... Args>
-static std::shared_ptr<T> ev_make_shared_nothrow(Args &&...args)
-{
-    void *cb = malloc(64);
-    if (!cb) return {};
-    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
-    if (!raw) { free(cb); return {}; }
-    return std::shared_ptr<T>(raw, std::default_delete<T>(), EvPreallocAlloc<char>(cb));
-}
-
 struct EvRemovedFlag {
     std::atomic<uint32_t> refs{1};
     std::atomic<bool> flag{false};
@@ -1439,7 +1412,7 @@ struct EventTargetStore {
 
 std::shared_ptr<EventTargetStore> tt_mshtml_create_event_store()
 {
-    return ev_make_shared_nothrow<EventTargetStore>();
+    return tt::try_make_shared<EventTargetStore>();
 }
 
 /* Drop only script-engine handlers from an EventTargetStore, keeping all program-owned handlers intact. */
@@ -1833,7 +1806,7 @@ HRESULT tt_mshtml_create_dom_event(const std::u16string &iface_name, void **ppv)
     else
         return (HRESULT)0x80700009u /* DOM NOT_SUPPORTED_ERR */;
 
-    auto d = ev_make_shared_nothrow<EventData>();
+    auto d = tt::try_make_shared<EventData>();
     if (!d) return E_OUTOFMEMORY;
     d->kind = k;
     d->client_x = d->client_y = d->screen_x = d->screen_y = 0;
@@ -1851,7 +1824,7 @@ HRESULT tt_mshtml_create_event_object(VARIANT *pvarTemplate, void **ppv)
     if (pvarTemplate && tt_mem_readable(pvarTemplate, sizeof(VARIANT)) &&
         pvarTemplate->vt == VT_DISPATCH && pvarTemplate->pdispVal) {
         if (auto src = tt_mshtml_extract_event_data(pvarTemplate->pdispVal)) {
-            d = ev_make_shared_nothrow<EventData>();
+            d = tt::try_make_shared<EventData>();
             if (!d) return E_OUTOFMEMORY;
             pthread_mutex_lock(&src->mu_);
             d->kind = src->kind; d->type = src->type; d->has_type = src->has_type;
@@ -1866,7 +1839,7 @@ HRESULT tt_mshtml_create_event_object(VARIANT *pvarTemplate, void **ppv)
         }
     }
     if (!d) {
-        d = ev_make_shared_nothrow<EventData>();
+        d = tt::try_make_shared<EventData>();
         if (!d) return E_OUTOFMEMORY;
     }
     d->from_create_event_object = true;
@@ -1883,7 +1856,7 @@ HRESULT tt_mshtml_create_event_object(VARIANT *pvarTemplate, void **ppv)
 std::shared_ptr<EventData> tt_mshtml_make_event_data(const std::u16string &type, EventKind kind,
                                                      bool bubbles, bool cancelable, bool trusted)
 {
-    auto d = ev_make_shared_nothrow<EventData>();
+    auto d = tt::try_make_shared<EventData>();
     if (!d) return nullptr;
     d->kind = kind;
     d->type = normalize_ev_name(type, true);

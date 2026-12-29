@@ -20748,3 +20748,15 @@ src/advapi32_ext.cpp                  ^test_h32_unify_dup_a_1440\b
 src/kernelbase_p3_ext.cpp             ^test_h32_unify_dup_a_1440\b
 src/taskschd_engine.cpp               ^test_h32_unify_dup_a_1440\b
 tests/test_h32_unify_dup_a_1440.c     ^test_h32_unify_dup_a_1440\b
+src/mshtml_script.cpp                 ^test_h32_unify_fd2_1440\b
+src/mshtml_events.cpp                 ^test_h32_unify_fd2_1440\b
+src/msi_rollback.cpp                  ^test_h32_unify_fd2_1440\b
+src/rasapi32_pbk.cpp                  ^test_h32_unify_fd2_1440\b
+src/redist.cpp                        ^test_h32_unify_fd2_1440\b
+src/share.cpp                         ^test_h32_unify_fd2_1440\b
+src/registry.cpp                      ^test_h32_unify_fd2_1440\b
+src/cursoricon.cpp                    ^test_h32_unify_fd2_1440\b
+src/p3_nobuiltin_a.cpp                ^test_h32_unify_fd2_1440\b
+src/webservices_internal.h            ^test_h32_unify_fd2_1440\b
+src/webservices_xml.cpp               ^test_h32_unify_fd2_1440\b
+tests/test_h32_unify_fd2_1440.c       ^test_h32_unify_fd2_1440\b

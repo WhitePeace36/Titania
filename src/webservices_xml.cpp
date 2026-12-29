@@ -1439,22 +1439,6 @@ static HRESULT parse_text_xml_to_tree(std::string_view src, XmlNode *bof,
  * MC-NBFX Binary XML Parser & Serializer
  * ========================================================================= */
 
-static bool read_mbint31(const BYTE *buf, size_t len, size_t &pos, uint32_t *out) {
-    uint32_t val = 0;
-    for (int shift = 0; shift < 35; shift += 7) {
-        if (pos >= len) return false;
-        BYTE b = buf[pos++];
-        if (shift == 28 && (b & 0xF8u) != 0) return false;
-        val |= (uint32_t)(b & 0x7Fu) << shift;
-        if (!(b & 0x80u)) {
-            if (val > 0x7FFFFFFFu) return false;
-            *out = val;
-            return true;
-        }
-    }
-    return false;
-}
-
 static void write_mbint31(std::vector<uint8_t> &out, uint32_t v) {
     while (v >= 0x80u) {
         out.push_back((uint8_t)((v & 0x7Fu) | 0x80u));
@@ -1523,7 +1507,7 @@ static bool resolve_dict_id(uint32_t rawId, const WS_XML_DICTIONARY *staticDict,
 
 static bool read_bin_str(const BYTE *buf, size_t len, size_t &pos, std::string &out) {
     uint32_t slen = 0;
-    if (!read_mbint31(buf, len, pos, &slen)) return false;
+    if (!ws_parse_mbint31_buf(buf, len, pos, &slen)) return false;
     if (slen > len - pos) return false;
     if (slen > out.max_size()) return false;
     if (slen > out.capacity()) {
@@ -1639,7 +1623,7 @@ static bool read_bin_text_record(BYTE rec, const BYTE *buf, size_t len, size_t &
         case 0xA8: store_utf8(""); return true;
         case 0xAA: {
             uint32_t id = 0;
-            if (!read_mbint31(buf, len, pos, &id)) return false;
+            if (!ws_parse_mbint31_buf(buf, len, pos, &id)) return false;
             std::string s;
             if (!resolve_dict_id(id, staticDict, dynDict, s)) return false;
             store_utf8(std::move(s));
@@ -1687,7 +1671,7 @@ static bool read_bin_text_record(BYTE rec, const BYTE *buf, size_t len, size_t &
             if (pos + 1 > len) return false;
             BYTE pIdx = buf[pos++];
             uint32_t id = 0;
-            if (!read_mbint31(buf, len, pos, &id)) return false;
+            if (!ws_parse_mbint31_buf(buf, len, pos, &id)) return false;
             std::string local;
             if (!resolve_dict_id(id, staticDict, dynDict, local)) return false;
             std::string pfx(1, (char)('a' + (pIdx % 26)));
@@ -1773,17 +1757,17 @@ static HRESULT parse_binary_xml_to_tree(const BYTE *buf, size_t len, XmlNode *bo
                     return defer_bin_err(WS_E_INVALID_FORMAT);
             } else if (rec == 0x42) {
                 uint32_t id = 0;
-                if (!read_mbint31(buf, len, pos, &id) || !resolve_dict_id(id, staticDict, dynDict, local, &locDict, &locId, true))
+                if (!ws_parse_mbint31_buf(buf, len, pos, &id) || !resolve_dict_id(id, staticDict, dynDict, local, &locDict, &locId, true))
                     return defer_bin_err(WS_E_INVALID_FORMAT);
             } else if (rec == 0x43) {
                 uint32_t id = 0;
-                if (!read_bin_str(buf, len, pos, prefix) || !read_mbint31(buf, len, pos, &id) ||
+                if (!read_bin_str(buf, len, pos, prefix) || !ws_parse_mbint31_buf(buf, len, pos, &id) ||
                     !resolve_dict_id(id, staticDict, dynDict, local, &locDict, &locId, true))
                     return defer_bin_err(WS_E_INVALID_FORMAT);
             } else if (rec >= 0x44 && rec <= 0x5D) {
                 prefix.assign(1, (char)('a' + (rec - 0x44)));
                 uint32_t id = 0;
-                if (!read_mbint31(buf, len, pos, &id) || !resolve_dict_id(id, staticDict, dynDict, local, &locDict, &locId, true))
+                if (!ws_parse_mbint31_buf(buf, len, pos, &id) || !resolve_dict_id(id, staticDict, dynDict, local, &locDict, &locId, true))
                     return defer_bin_err(WS_E_INVALID_FORMAT);
             } else {
                 prefix.assign(1, (char)('a' + (rec - 0x5E)));
@@ -1818,7 +1802,7 @@ static HRESULT parse_binary_xml_to_tree(const BYTE *buf, size_t len, XmlNode *bo
                         if (arec == 0x08 || arec == 0x09) ok = read_bin_str(buf, len, pos, a->valStr);
                         else {
                             uint32_t id = 0;
-                            ok = read_mbint31(buf, len, pos, &id) &&
+                            ok = ws_parse_mbint31_buf(buf, len, pos, &id) &&
                                  resolve_dict_id(id, staticDict, dynDict, a->valStr, &a->nsDict, &a->nsId);
                         }
                     }
@@ -1829,12 +1813,12 @@ static HRESULT parse_binary_xml_to_tree(const BYTE *buf, size_t len, XmlNode *bo
                 } else {
                     if (arec == 0x04) ok = read_bin_str(buf, len, pos, a->localNameStr);
                     else if (arec == 0x05) ok = read_bin_str(buf, len, pos, a->prefixStr) && read_bin_str(buf, len, pos, a->localNameStr);
-                    else if (arec == 0x06) { uint32_t id = 0; ok = read_mbint31(buf, len, pos, &id) && resolve_dict_id(id, staticDict, dynDict, a->localNameStr, &a->localNameDict, &a->localNameId, true); }
-                    else if (arec == 0x07) { uint32_t id = 0; ok = read_bin_str(buf, len, pos, a->prefixStr) && read_mbint31(buf, len, pos, &id) && resolve_dict_id(id, staticDict, dynDict, a->localNameStr, &a->localNameDict, &a->localNameId, true); }
+                    else if (arec == 0x06) { uint32_t id = 0; ok = ws_parse_mbint31_buf(buf, len, pos, &id) && resolve_dict_id(id, staticDict, dynDict, a->localNameStr, &a->localNameDict, &a->localNameId, true); }
+                    else if (arec == 0x07) { uint32_t id = 0; ok = read_bin_str(buf, len, pos, a->prefixStr) && ws_parse_mbint31_buf(buf, len, pos, &id) && resolve_dict_id(id, staticDict, dynDict, a->localNameStr, &a->localNameDict, &a->localNameId, true); }
                     else if (arec >= 0x0C && arec <= 0x25) {
                         a->prefixStr.assign(1, (char)('a' + (arec - 0x0C)));
                         uint32_t id = 0;
-                        ok = read_mbint31(buf, len, pos, &id) && resolve_dict_id(id, staticDict, dynDict, a->localNameStr, &a->localNameDict, &a->localNameId, true);
+                        ok = ws_parse_mbint31_buf(buf, len, pos, &id) && resolve_dict_id(id, staticDict, dynDict, a->localNameStr, &a->localNameDict, &a->localNameId, true);
                     } else if (arec >= 0x26 && arec <= 0x3F) {
                         a->prefixStr.assign(1, (char)('a' + (arec - 0x26)));
                         ok = read_bin_str(buf, len, pos, a->localNameStr);

@@ -10,6 +10,7 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
@@ -3287,18 +3288,6 @@ static void fe_raw_cleanup(FeRawCallState *st)
     fe_raw_cleanup_host(st);
 }
 
-static bool fe_write_all_fd(int fd, const BYTE *p, size_t len)
-{
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = write(fd, p + off, len - off);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) return false;
-        off += (size_t)w;
-    }
-    return true;
-}
-
 static WINAPI DWORD tt_EfsClientReadFileRaw(fe_export_cb_t pfnExport, void *pvCbCtx, void *pvCtx)
 {
     fe_drain_retired();
@@ -3388,7 +3377,7 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
                 fe_raw_cleanup(st);
                 return kErrInvalidParameter;
             }
-            if (!fe_write_all_fd(st->fd, chunk, n)) { ok = false; break; }
+            if (!tt_write_all_fd(st->fd, chunk, n)) { ok = false; break; }
             off += n;
         }
         explicit_bzero(chunk, sizeof(chunk));
@@ -3412,7 +3401,7 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
         if (rc != kErrSuccess) { res = rc; break; }
         if (len == 0) break;
         if (len > st->buf_sz) { res = kErrInvalidParameter; break; }
-        if (!is_dir && !fe_write_all_fd(st->fd, st->buf, len)) { res = kErrWriteFault; break; }
+        if (!is_dir && !tt_write_all_fd(st->fd, st->buf, len)) { res = kErrWriteFault; break; }
     }
     undo_buf.end();
     undo_host.end();

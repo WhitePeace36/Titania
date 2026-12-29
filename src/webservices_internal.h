@@ -2000,7 +2000,22 @@ bool xml_str_eq(const WS_XML_STRING *a, const WS_XML_STRING *b);
 bool xml_str_eq_lit(const WS_XML_STRING *a, const char *lit);
 WS_XML_STRING make_xml_string_view(const std::string &s);
 
-/* Built-in MC-NBFX Static Dictionary */
+/* Built-in MC-NBFX Static Dictionary & MultiByteInt31 */
+static inline bool ws_parse_mbint31_buf(const BYTE *buf, size_t len, size_t &pos, uint32_t *out) {
+    uint32_t val = 0;
+    for (int shift = 0; shift < 35; shift += 7) {
+        if (pos >= len) return false;
+        BYTE b = buf[pos++];
+        if (shift == 28 && (b & 0xF8u) != 0) return false;
+        val |= (uint32_t)(b & 0x7Fu) << shift;
+        if (!(b & 0x80u)) {
+            if (val > 0x7FFFFFFFu) return false;
+            *out = val;
+            return true;
+        }
+    }
+    return false;
+}
 WS_XML_DICTIONARY *get_static_dictionary();
 bool lookup_static_dict(const BYTE *bytes, ULONG len, ULONG *idOut);
 const WS_XML_STRING *lookup_static_dict_by_id(ULONG id);

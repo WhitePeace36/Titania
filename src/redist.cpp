@@ -114,8 +114,6 @@ void mkdirs(const std::string &p)
     for (size_t i = 1; i < p.size(); i++) if (p[i] == '/') mkdir(p.substr(0, i).c_str(), 0755);
     mkdir(p.c_str(), 0755);
 }
-int open_eintr(const char *p, int fl, mode_t m = 0) { return tt_open_eintr(p, fl | O_CLOEXEC, m); }
-int openat_eintr(int d, const char *p, int fl, mode_t m = 0) { return tt_openat_eintr(d, p, fl | O_CLOEXEC, m); }
 int flock_eintr(int fd, int op) { int r; do { r = flock(fd, op); } while (r < 0 && errno == EINTR); return r; }
 /* a directory tree Titania made inside a prefix (an unpacked installer): unlinkat without following
  * symbolic links; a file or a link in its place goes as such */
@@ -134,7 +132,7 @@ void remove_tree_at(int dfd, const char *name)
  * where missing; -1 when any of them is not a plain directory */
 int open_prefix_temp(const std::string &prefix)
 {
-    int fd = open_eintr(prefix.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd = tt_open_eintr(prefix.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     for (const char *c : { "drive_c", "windows", "temp" }) {
         if (fd < 0) return -1;
         std::string name = c;   /* in the case the prefix has it (Windows: Temp), never a second one beside it */
@@ -146,7 +144,7 @@ int open_prefix_temp(const std::string &prefix)
             } else close(dfd);
         }
         mkdirat(fd, name.c_str(), 0755);   /* EEXIST for whatever is there, a link too: the open decides */
-        int n = openat_eintr(fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int n = tt_openat_eintr(fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         close(fd);
         fd = n;
     }
@@ -237,7 +235,7 @@ std::string sha256_hex(const std::string &data)
 }
 bool write_file_excl(const std::string &path, const std::string &data)
 {
-    int fd = open_eintr(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0700);
+    int fd = tt_open_eintr(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0700);
     if (fd < 0) return false;
     bool ok = write_all(fd, data.data(), data.size());
     return !close(fd) && ok;
@@ -489,7 +487,7 @@ int run(const std::vector<std::string> &argv, const RunOpts &o)
     ev.push_back(nullptr);
     int pfd[2] = { -1, -1 };
     if (o.capture && pipe2(pfd, O_CLOEXEC)) return -1;
-    int devnull = open_eintr("/dev/null", O_RDWR | O_CLOEXEC);
+    int devnull = tt_open_eintr("/dev/null", O_RDWR | O_CLOEXEC);
     pid_t pid = fork();
     if (pid < 0) { if (pfd[0] >= 0) { close(pfd[0]); close(pfd[1]); } close(devnull); return -1; }
     if (pid == 0) {
@@ -1462,7 +1460,7 @@ void sweep_copies(const std::string &prefix, Out &out)
 {
     std::string tdir = temp_dir(prefix);
     if (tdir.empty()) return;
-    int tfd = open_eintr(tdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int tfd = tt_open_eintr(tdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (tfd < 0) return;
     int dfd = fcntl(tfd, F_DUPFD_CLOEXEC, 0);
     DIR *dp = dfd >= 0 ? fdopendir(dfd) : nullptr;
@@ -1474,7 +1472,7 @@ void sweep_copies(const std::string &prefix, Out &out)
     for (const std::string &n : names) {
         struct stat st;
         if (fstatat(tfd, n.c_str(), &st, AT_SYMLINK_NOFOLLOW) || !S_ISDIR(st.st_mode)) continue;
-        int dfd = openat_eintr(tfd, n.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int dfd = tt_openat_eintr(tfd, n.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (dfd < 0) continue;
         if (DIR *sd = fdopendir(dfd)) {
             std::vector<std::string> files;
@@ -1498,7 +1496,7 @@ void sweep_copies(const std::string &prefix, Out &out)
  * (as 73a's threat model accepts for the prefix's own files). */
 std::string verify_tree(const Entry &e, const std::string &dir, const std::string &rel, const std::vector<std::string> &done, std::string &why, int depth = 0)
 {
-    int dfd = open_eintr(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int dfd = tt_open_eintr(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd < 0 || depth > 16) { if (dfd >= 0) close(dfd); why = "not a plain directory"; return rel.empty() ? "." : rel; }
     DIR *d = fdopendir(dfd);
     if (!d) { close(dfd); why = "unreadable"; return rel.empty() ? "." : rel; }
@@ -1513,7 +1511,7 @@ std::string verify_tree(const Entry &e, const std::string &dir, const std::strin
         if (std::find(done.begin(), done.end(), r) != done.end()) continue;   /* checked already */
         if (!S_ISREG(st.st_mode)) { why = "not a plain file"; bad = r; break; }
         unsigned char m[8] = {};
-        int fd = openat_eintr(dirfd(d), n.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        int fd = tt_openat_eintr(dirfd(d), n.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         ssize_t got = fd >= 0 ? pread_all(fd, m, sizeof m, 0) : -1;
         if (fd >= 0) close(fd);
         bool code = (got >= 2 && m[0] == 'M' && m[1] == 'Z') || (got == 8 && !memcmp(m, "\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", 8)) ||
@@ -1827,7 +1825,7 @@ int wait_lock(int lk, const Entry &e, const std::string &prefix, bool fg)
     uint64_t off = 0;
     while ((lr = flock(lk, LOCK_EX | LOCK_NB))) {
         if (errno != EWOULDBLOCK && errno != EINTR) break;
-        if (fd < 0 && (fd = open_eintr(path.c_str(), O_RDONLY | O_CLOEXEC)) >= 0) {
+        if (fd < 0 && (fd = tt_open_eintr(path.c_str(), O_RDONLY | O_CLOEXEC)) >= 0) {
             off = 0; part.clear();
             if (!flock_eintr(fd, LOCK_EX | LOCK_NB)) { close(fd); fd = -1; }   /* no job holds it: a killed job's stale file */
         }
@@ -1861,14 +1859,14 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
     }
     if (fg) {
         if (fg_logfd >= 0) close(fg_logfd);
-        fg_logfd = open_eintr(log_path(e, prefix).c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        fg_logfd = tt_open_eintr(log_path(e, prefix).c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
         struct sigaction sa = {};
         sa.sa_handler = fg_detach;
         sa.sa_flags = SA_RESTART;   /* review 73b N1: the detach must not end a wait (flock, read) half-way */
         sigaction(SIGUSR1, &sa, nullptr);
     }
     progress_id = e.id;
-    int lk = open_eintr(lock_path(prefix).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    int lk = tt_open_eintr(lock_path(prefix).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lk < 0) {
         std::string why = "cannot write to the prefix " + prefix + ": " + strerror(errno);
         fprintf(stderr, "titania: %s\n", why.c_str());
@@ -1905,7 +1903,7 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
     }
     if (!fg) {   /* this job's events for a program that waits for it (wait_lock); a new file: the old job's are stale */
         if (job_events_fd >= 0) close(job_events_fd);
-        job_events_fd = open_eintr(job_progress_path(e, prefix).c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+        job_events_fd = tt_open_eintr(job_progress_path(e, prefix).c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
         if (job_events_fd >= 0) tt_flock_eintr_blocked(job_events_fd, LOCK_SH);   /* unlocked: waiters see a stale file */
     }
     Out out; out.fg = fg;
@@ -2004,9 +2002,9 @@ void spawn_job(const Entry &e, const std::string &prefix, const char *notice)
     std::string self = self_exe();
     if (self.empty()) return;
     std::string logp = log_path(e, prefix);
-    int nullfd = open_eintr("/dev/null", O_RDWR | O_CLOEXEC);
+    int nullfd = tt_open_eintr("/dev/null", O_RDWR | O_CLOEXEC);
     if (nullfd < 0) return;
-    int logfd = open_eintr(logp.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    int logfd = tt_open_eintr(logp.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (logfd < 0) logfd = nullfd;   /* an unwritable prefix: the job fails there anyway */
     /* vc2015 keeps the two-argument form (tools look for "--vcredist-job PREFIX" at the end) */
     const char *argv[] = { self.c_str(), "--vcredist-job", prefix.c_str(), strcmp(e.id, "vc2015") ? e.id : nullptr, nullptr };
@@ -2142,7 +2140,7 @@ void tt_vcredist_prefix_hook(const char *prefix, bool fresh)
     for (const Entry &e : ENTRIES) {
         if (!e.new_prefix) continue;
         if (fresh) {
-            int fd = open_eintr(state_path(e, p).c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            int fd = tt_open_eintr(state_path(e, p).c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
             if (fd < 0) continue;   /* another process of this new prefix got there first */
             std::string s = "state=pending\ntime=" + std::to_string((long long)time(nullptr)) + "\nattempts=0\n";
             (void)write_all(fd, s.data(), s.size());

@@ -16,6 +16,7 @@
 #include "util/close_error.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
+#include "util/open_eintr.h"
 #include "util/random.h"
 #include "util/readdir.h"
 #include "util/xattr_copy.h"
@@ -38,18 +39,6 @@
 
 namespace msi {
 
-static inline int open_eintr(const char *p, int flags, mode_t mode = 0)
-{
-    int fd;
-    do { fd = open(p, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
-    return fd;
-}
-static inline int openat_eintr(int dirfd, const char *p, int flags, mode_t mode = 0)
-{
-    int fd;
-    do { fd = openat(dirfd, p, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
-    return fd;
-}
 static inline void ftruncate_eintr(int fd, off_t len)
 {
     int rc;
@@ -417,10 +406,10 @@ static std::string backup_dir(Journal *j)   /* j: the outermost one */
     std::string c_root = unix_path(u"C:\\");
     if (c_root.empty()) return std::string();
     ExecuteLock x;
-    int c_fd = open_eintr(c_root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int c_fd = tt_open_eintr(c_root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (c_fd < 0) return std::string();
     std::string cfg_name = "Config.Msi";
-    int cfg_fd = openat_eintr(c_fd, cfg_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int cfg_fd = tt_openat_eintr(c_fd, cfg_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (cfg_fd < 0 && errno == ENOENT) {
         int dup_fd = fcntl(c_fd, F_DUPFD_CLOEXEC, 0);
         if (dup_fd >= 0) {
@@ -431,10 +420,10 @@ static std::string backup_dir(Journal *j)   /* j: the outermost one */
                 closedir(cd);
             } else close(dup_fd);
         }
-        cfg_fd = openat_eintr(c_fd, cfg_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        cfg_fd = tt_openat_eintr(c_fd, cfg_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (cfg_fd < 0 && errno == ENOENT) {
             if (mkdirat(c_fd, cfg_name.c_str(), 0755) == 0 || errno == EEXIST)
-                cfg_fd = openat_eintr(c_fd, cfg_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                cfg_fd = tt_openat_eintr(c_fd, cfg_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         }
     }
     close(c_fd);
@@ -449,7 +438,7 @@ static std::string backup_dir(Journal *j)   /* j: the outermost one */
         for (int i = 0; i < 6; i++) nm[2 + i] = kAlpha[rnd[i] % (sizeof(kAlpha) - 1)];
         nm[8] = '\0';
         if (mkdirat(cfg_fd, nm, 0700) == 0) {
-            fd = openat_eintr(cfg_fd, nm, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            fd = tt_openat_eintr(cfg_fd, nm, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (fd >= 0) { sub = nm; break; }
             unlinkat(cfg_fd, nm, AT_REMOVEDIR);
             break;
@@ -467,7 +456,7 @@ static std::string backup_dir(Journal *j)   /* j: the outermost one */
     }
     close(cfg_fd);
     j->lock = fd;
-    j->list = openat_eintr(fd, "list", O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0600);
+    j->list = tt_openat_eintr(fd, "list", O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0600);
     while (!c_root.empty() && c_root.back() == '/') c_root.pop_back();
     return j->dir = c_root + "/" + cfg_name + "/" + sub;
 }
@@ -590,7 +579,7 @@ static void meta_record(Journal *j, uint8_t tag, const std::vector<uint8_t> &pay
         auto it = g_meta_fds.find(o);
         if (it != g_meta_fds.end()) fd = it->second;
         else {
-            fd = openat_eintr(o->lock, "meta-undo", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+            fd = tt_openat_eintr(o->lock, "meta-undo", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
             if (fd >= 0) {
                 struct stat st;
                 if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); fd = -1; }
@@ -613,7 +602,7 @@ void rb_note_registered(Journal *j)
 {
     if (!j) j = journal;
     if (!j || j->parent || j->lock < 0) return;
-    int fd = openat_eintr(j->lock, "reg", O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    int fd = tt_openat_eintr(j->lock, "reg", O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     if (fd >= 0) close(fd);
 }
 
@@ -742,7 +731,7 @@ static bool valid_predef_root(uint32_t r, HKEY_ &out)
 
 static void replay_meta_undo(int dir_fd)
 {
-    int fd = openat_eintr(dir_fd, "meta-undo", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int fd = tt_openat_eintr(dir_fd, "meta-undo", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
@@ -959,14 +948,14 @@ void rb_sweep(Package *log)
     std::string root = unix_path(u"C:\\Config.Msi");
     if (root.empty()) return;
     ExecuteLock x;
-    const int rfd = open_eintr(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const int rfd = tt_open_eintr(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     DIR *d = rfd < 0 ? nullptr : fdopendir(rfd);
     if (!d) { if (rfd >= 0) close(rfd); return; }
     Package *prev_log = replaying;
     replaying = log;
     while (struct dirent *e = tt_readdir(d)) {
         if (strncmp(e->d_name, "tt", 2)) continue;
-        int fd = openat_eintr(rfd, e->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        int fd = tt_openat_eintr(rfd, e->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) continue;
         if (tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB) == 0) {
             keep_backups(fd, root + "/" + e->d_name);

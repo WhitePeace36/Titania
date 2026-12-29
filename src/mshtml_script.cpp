@@ -13,6 +13,7 @@
 #include "util/ascii.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
+#include "util/try_shared.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -23,34 +24,6 @@
 #include <vector>
 
 namespace tt_mshtml {
-
-template <class T>
-struct ScrPreallocAlloc {
-    using value_type = T;
-    void *mem;
-    explicit ScrPreallocAlloc(void *m) noexcept : mem(m) {}
-    template <class U> ScrPreallocAlloc(const ScrPreallocAlloc<U> &o) noexcept : mem(o.mem) {}
-    T *allocate(size_t) noexcept
-    {
-        static_assert(sizeof(T) <= 64 && alignof(T) <= alignof(max_align_t), "control block exceeds 64B");
-        void *p = mem;
-        mem = nullptr;
-        return static_cast<T *>(p);
-    }
-    void deallocate(T *p, size_t) noexcept { free(p); }
-    template <class U> bool operator==(const ScrPreallocAlloc<U> &) const noexcept { return true; }
-    template <class U> bool operator!=(const ScrPreallocAlloc<U> &) const noexcept { return false; }
-};
-
-template <class T, class... Args>
-static std::shared_ptr<T> scr_make_shared_nothrow(Args &&...args)
-{
-    void *cb = malloc(64);
-    if (!cb) return {};
-    T *raw = new (std::nothrow) T(std::forward<Args>(args)...);
-    if (!raw) { free(cb); return {}; }
-    return std::shared_ptr<T>(raw, std::default_delete<T>(), ScrPreallocAlloc<char>(cb));
-}
 
 /* ================================================================== GUIDs & COM Interfaces */
 
@@ -669,7 +642,7 @@ class ScriptHostImpl final : public IScriptHost {
             return (hr < 0) ? hr : E_FAIL;
         }
 
-        auto entry = scr_make_shared_nothrow<EngineEntry>();
+        auto entry = tt::try_make_shared<EngineEntry>();
         if (!entry) {
             safe_release_com(as);
             return E_OUTOFMEMORY;
@@ -877,7 +850,7 @@ class ScriptHostImpl final : public IScriptHost {
         if (sd) {
             refs.hold(sd, safe_rel);
             if (tt_probe_com_iface(sd, 7, true)) {
-                auto box = scr_make_shared_nothrow<ScriptDispBox>();
+                auto box = tt::try_make_shared<ScriptDispBox>();
                 if (box) {
                     box->disp = sd;
                     refs.give(sd);
@@ -991,7 +964,7 @@ class ScriptHostImpl final : public IScriptHost {
                         sdx = nullptr;
                     }
                 }
-                auto box = scr_make_shared_nothrow<ScriptDispBox>();
+                auto box = tt::try_make_shared<ScriptDispBox>();
                 if (box) {
                     box->disp = sd;
                     refs.give(sd);
@@ -1432,7 +1405,7 @@ public:
 std::shared_ptr<IScriptHost> tt_mshtml_create_script_host(IMshtmlDocumentHost *host)
 {
     if (!host) return nullptr;
-    return scr_make_shared_nothrow<ScriptHostImpl>(host);
+    return tt::try_make_shared<ScriptHostImpl>(host);
 }
 
 } // namespace tt_mshtml

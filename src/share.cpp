@@ -40,24 +40,13 @@
 #include "loader_internal.h"
 #include "util/rwlock.h"
 #include "util/host_move.h"
+#include "util/open_eintr.h"
 #include "util/readdir.h"
 #include "util/share_hold.h"
 #include "util/share_map.h"
 #include <new>
 #include <stdarg.h>
 
-static inline int open_eintr(const char *p, int fl, mode_t m = 0)
-{
-    int fd;
-    do { fd = open(p, fl | O_CLOEXEC, m); } while (fd < 0 && errno == EINTR);
-    return fd;
-}
-static inline int openat_eintr(int dfd, const char *p, int fl, mode_t m = 0)
-{
-    int fd;
-    do { fd = openat(dfd, p, fl | O_CLOEXEC, m); } while (fd < 0 && errno == EINTR);
-    return fd;
-}
 static inline int ftruncate_eintr(int fd, off_t len)
 {
     int r;
@@ -347,7 +336,7 @@ bool other_schemes(int hint)
         unsigned long long a, b;
         int end = 0;
         if (sscanf(e->d_name, "%llx-%llx%n", &a, &b, &end) != 2 || e->d_name[end]) continue;
-        const int fd = openat_eintr(dirfd(d), e->d_name, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        const int fd = tt_openat_eintr(dirfd(d), e->d_name, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
         r = fd >= 0 && others_range(fd, 0, 0 /* whole file */);
         if (fd >= 0) close(fd);
     }
@@ -364,7 +353,7 @@ void init_lock_dir(void)
         SharePathBuf sub;
         if (sub.fmt("%s/doc", lock_dir)) (void)mkdir(sub.c_str(), 0700);
         if (sub.fmt("%s/lnk", lock_dir)) (void)mkdir(sub.c_str(), 0700);
-        int fd = open_eintr(hp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        int fd = tt_open_eintr(hp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd >= 0) {
             struct stat hst;
             if (tt_fd_fill(fd, 4096) && !fstat(fd, &hst) && S_ISREG(hst.st_mode) &&
@@ -535,7 +524,7 @@ bool file_statx(int dirfd, const char *path, int flags, struct statx *x, uint64_
 }
 bool canon_path_of(const char *p, std::string *out)
 {
-    const int f = open_eintr(p, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    const int f = tt_open_eintr(p, O_PATH | O_NOFOLLOW | O_CLOEXEC);
     if (f < 0) return false;
     const bool ok = tt_fd_path(f, out);
     close(f);
@@ -545,14 +534,14 @@ bool canon_path_matching(const char *p, dev_t dev, ino_t ino, std::string *out)
 {
     if (!p || !*p) return false;
     struct stat st;
-    int f = open_eintr(p, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    int f = tt_open_eintr(p, O_PATH | O_NOFOLLOW | O_CLOEXEC);
     if (f >= 0 && !fstat(f, &st) && st.st_dev == dev && st.st_ino == ino) {
         const bool ok = tt_fd_path(f, out);
         close(f);
         return ok;
     }
     if (f >= 0) close(f);
-    f = open_eintr(p, O_PATH | O_CLOEXEC);
+    f = tt_open_eintr(p, O_PATH | O_CLOEXEC);
     if (f < 0) return false;
     const bool ok = !fstat(f, &st) && st.st_dev == dev && st.st_ino == ino && tt_fd_path(f, out);
     close(f);
@@ -567,7 +556,7 @@ bool doc_same(dev_t dev, ino_t ino, const std::string &path, uint64_t birth, uin
     if (leaf == std::string::npos || (!birth && !allow_no_birth)) return false;
     if (check_ctime && !changed) return false;
     const std::string in = leaf ? path.substr(0, leaf) : "/";
-    const int folder = open_eintr(in.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    const int folder = tt_open_eintr(in.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
     if (folder < 0) return false;
     std::string dir;
     struct statx x;
