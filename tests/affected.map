@@ -22141,3 +22141,11 @@ src/kuser.cpp                         ^test_h45_p1_file_kuser_ev_1440\b
 src/kernel32_sysinfo.cpp              ^test_h45_p1_file_kuser_ev_1440\b
 src/eventlog.cpp                      ^test_h45_p1_file_kuser_ev_1440\b
 tests/test_h45_p1_file_kuser_ev_1440.c ^test_h45_p1_file_kuser_ev_1440\b
+
+
+# test_h45_p1_siw07_dmus_vm_1440: Bug Hunt 45 P1 H45-SIW-07 (dmusic, mfsinks, d3drm, kernel32_vm)
+src/dmusic.cpp                        ^test_h45_p1_siw07_dmus_vm_1440\b
+src/mfsinks.cpp                       ^test_h45_p1_siw07_dmus_vm_1440\b
+src/d3drm.cpp                         ^test_h45_p1_siw07_dmus_vm_1440\b
+src/kernel32_vm.cpp                   ^test_h45_p1_siw07_dmus_vm_1440\b
+tests/test_h45_p1_siw07_dmus_vm_1440.c ^test_h45_p1_siw07_dmus_vm_1440\b

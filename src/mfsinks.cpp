@@ -124,6 +124,32 @@ template <class T> static ComBox<T> *hold_comref(tt::CallRefs &refs, ComRef<T> &
     if (b) refs.hold(b, [](void *p) { static_cast<ComBox<T> *>(p)->drop(); });
     return b;
 }
+template <class D>
+static inline bool mf_deque_can_push(const D &d) noexcept
+{
+    using T = typename D::value_type;
+    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
+    const size_t chunks = d.size() / per_chunk + 2u;
+    size_t map_bytes = 0, need = 0;
+    if (!tt::checked_mul(chunks + 8u, 2u * sizeof(void *), &map_bytes) ||
+        !tt::checked_add(chunk_bytes, map_bytes, &need))
+        return false;
+    return tt::try_alloc_probe(need);
+}
+template <class S>
+static inline bool mf_uset_can_insert(const S &s, size_t node_bytes = 64u) noexcept
+{
+    size_t need = node_bytes;
+    if (s.size() + 1 >= s.bucket_count()) {
+        size_t bc = s.bucket_count() < 16u ? 16u : s.bucket_count();
+        size_t rb = 0;
+        if (!tt::checked_mul(bc, 3u * sizeof(void *), &rb) ||
+            !tt::checked_add(need, rb, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
 }   /* namespace */
 
 TT_GUID(IID_IMFFinalizableMediaSink, 0xeaecb74a, 0x9a50, 0x42ce, 0x95, 0x41, 0x6a, 0x7f, 0x57, 0xaa, 0x4a, 0xd7);
@@ -142,10 +168,13 @@ struct SinkTimerState final : tt::Com<SinkTimerState, tt::IUnknown> {
     LONG own_refs_ = 1;
     uint64_t gen;
     bool fired = false; /* guarded by sink->lock_ */
-    explicit SinkTimerState(uint64_t g) : gen(g)
+    explicit SinkTimerState(uint64_t g) : gen(g) {}
+    bool reg()
     {
         tt::ScopedLock l(sink_timer_live_lock);
+        if (!mf_uset_can_insert(live_sink_timers)) return false;
         live_sink_timers.insert(static_cast<tt::IUnknown *>(this));
+        return true;
     }
     void unreg()
     {
@@ -658,6 +687,7 @@ public:
             auto *tbox = t.take_box();
             if (tbox) refs.hold(tbox, [](void *p) { static_cast<ComBox<IMFTimer_> *>(p)->drop(); });
             SinkTimerState *st = new (std::nothrow) SinkTimerState(gen);
+            if (st && !st->reg()) { delete st; st = nullptr; }
             if (!st) {
                 tt::ScopedLock l(lock_);
                 if (gen == timer_gen_) timer_active_ = false;
@@ -796,6 +826,10 @@ public:
                 }
                 if (d == Renderer::WAIT) {
                     wait_cond_ms(wait_ms);
+                    continue;
+                }
+                if (d == Renderer::RENDER && !tt::try_vec_grow(render_tids_, render_tids_.size() + 1)) {
+                    wait_cond_ms(5);
                     continue;
                 }
                 items_.pop_front();
@@ -1404,31 +1438,35 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
             else hr = MF_E_INVALIDREQUEST;
         }
         else if (sink->state_ == Sink::PREROLLING || sink->state_ == Sink::PREROLLED) {
-            if (sink->outstanding_) sink->outstanding_--;
-            refs.give(sample);
-            sink->items_.push_back({ sample, {}, 0, due_t });
-            if (sink->state_ == Sink::PREROLLING) {
-                if (sample_has_dur) {
-                    sink->preroll_has_dur_ = true;
-                    sink->preroll_dur_ = (sample_dur >= 2000000LL - sink->preroll_dur_)
-                                             ? 2000000LL
-                                             : sink->preroll_dur_ + sample_dur;
-                }
-                sink->preroll_samples_++;
-                if (!sink->preroll_has_dur_) {
-                    if (sink->preroll_samples_ >= 2) {
-                        sink->outstanding_++;
-                        sink->stream_.event(MEStreamSinkRequestSample);
-                        sink->stream_.event(MEStreamSinkPrerolled);
-                        sink->state_ = Sink::PREROLLED;
+            if (!mf_deque_can_push(sink->items_)) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                if (sink->outstanding_) sink->outstanding_--;
+                refs.give(sample);
+                sink->items_.push_back({ sample, {}, 0, due_t });
+                if (sink->state_ == Sink::PREROLLING) {
+                    if (sample_has_dur) {
+                        sink->preroll_has_dur_ = true;
+                        sink->preroll_dur_ = (sample_dur >= 2000000LL - sink->preroll_dur_)
+                                                 ? 2000000LL
+                                                 : sink->preroll_dur_ + sample_dur;
                     }
-                } else if (sink->preroll_samples_ >= 2) {
-                    if (sink->preroll_dur_ >= 2000000LL) {
-                        sink->stream_.event(MEStreamSinkPrerolled);
-                        sink->state_ = Sink::PREROLLED;
-                    } else {
-                        sink->outstanding_++;
-                        sink->stream_.event(MEStreamSinkRequestSample);
+                    sink->preroll_samples_++;
+                    if (!sink->preroll_has_dur_) {
+                        if (sink->preroll_samples_ >= 2) {
+                            sink->outstanding_++;
+                            sink->stream_.event(MEStreamSinkRequestSample);
+                            sink->stream_.event(MEStreamSinkPrerolled);
+                            sink->state_ = Sink::PREROLLED;
+                        }
+                    } else if (sink->preroll_samples_ >= 2) {
+                        if (sink->preroll_dur_ >= 2000000LL) {
+                            sink->stream_.event(MEStreamSinkPrerolled);
+                            sink->state_ = Sink::PREROLLED;
+                        } else {
+                            sink->outstanding_++;
+                            sink->stream_.event(MEStreamSinkRequestSample);
+                        }
                     }
                 }
             }
@@ -1436,25 +1474,33 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
             /* Rateless sinks (e.g. SampleGrabber with ignore_clock) render synchronously in both
              * RUNNING and PAUSED states (verified: Wine mf.c:6060-6068), while deferring request_more()
              * until RUNNING. Track render_tids_ so Shutdown() waits for any in-flight sync render. */
-            if (sink->outstanding_) sink->outstanding_--;
-            {
-                tt::NoStop ns;
-                sink->render_tids_.push_back(pthread_self());
-                render_u.held(sink);
-            }
-            render_sync = true;
-        } else {
-            if (sink->outstanding_) sink->outstanding_--;
-            refs.give(sample);
-            sink->items_.push_back({ sample, {}, 0, due_t });
-            if (sink->r_->time_source() && sink->clock_rate_ == 0.0f) {
-                sink->scrub_samples_++;
-                if (sink->scrub_samples_ >= 2) {
-                    sink->outstanding_++;
-                    sink->stream_.event(MEStreamSinkRequestSample);
+            if (!tt::try_vec_grow(sink->render_tids_, sink->render_tids_.size() + 1)) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                if (sink->outstanding_) sink->outstanding_--;
+                {
+                    tt::NoStop ns;
+                    sink->render_tids_.push_back(pthread_self());
+                    render_u.held(sink);
                 }
+                render_sync = true;
             }
-            sink->wake();
+        } else {
+            if (!mf_deque_can_push(sink->items_)) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                if (sink->outstanding_) sink->outstanding_--;
+                refs.give(sample);
+                sink->items_.push_back({ sample, {}, 0, due_t });
+                if (sink->r_->time_source() && sink->clock_rate_ == 0.0f) {
+                    sink->scrub_samples_++;
+                    if (sink->scrub_samples_ >= 2) {
+                        sink->outstanding_++;
+                        sink->stream_.event(MEStreamSinkRequestSample);
+                    }
+                }
+                sink->wake();
+            }
         }
     }
     if (hr < 0 || drop_stopped) refs.undo(sample);
@@ -1495,6 +1541,8 @@ HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, con
     {
         tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) { prop_clear(&i.context); return MF_E_STREAMSINK_REMOVED; }
+        bool immediate = (sink->state_ == Sink::STOPPED || sink->r_->rateless());
+        if (!immediate && !mf_deque_can_push(sink->items_)) { prop_clear(&i.context); return E_OUTOFMEMORY; }
         if (type == 1 /* MFSTREAMSINK_MARKER_ENDOFSEGMENT */) {
             sink->eos_pending_ = true;
             if (sink->state_ == Sink::PREROLLING) {
@@ -1502,7 +1550,7 @@ HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, con
                 sink->stream_.event(MEStreamSinkPrerolled);
             }
         }
-        if (sink->state_ == Sink::STOPPED || sink->r_->rateless()) {
+        if (immediate) {
             if (type == 1) sink->r_->on_eos_marker();
             sink->marker_done(i, S_OK);   /* nothing to wait for */
         } else { sink->items_.push_back(i); sink->wake(); need_sched = true; }
@@ -1821,7 +1869,7 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
                     sink->items_.pop_front();
                     sink->marker_done(m, S_OK);
                 }
-                if (!sink->items_.empty()) {
+                if (!sink->items_.empty() && tt::try_vec_grow(sink->render_tids_, sink->render_tids_.size() + 1)) {
                     smp = sink->items_.front().sample;
                     sink->items_.pop_front();
                     tt::NoStop ns;
@@ -3953,9 +4001,10 @@ public:
     std::vector<ComRef<IMFMediaEventQueue_>> snapshot_queues_locked()
     {
         std::vector<ComRef<IMFMediaEventQueue_>> qs;
-        qs.reserve(streams_.size());
-        for (auto *s : streams_) {
-            if (s->qref_) qs.push_back(s->qref_);
+        if (tt::try_vec_grow(qs, streams_.size())) {
+            for (auto *s : streams_) {
+                if (s->qref_) qs.push_back(s->qref_);
+            }
         }
         return qs;
     }
@@ -4193,13 +4242,16 @@ public:
             if (finalized_ || state_ == STOPPED) return MF_E_INVALIDREQUEST;
             if (!s->current_) return MF_E_INVALIDMEDIATYPE;
             if (!bs_) return MF_E_STREAMSINK_REMOVED;
+            if (!tt::try_vec_grow(io_streams_, streams_.size()) ||
+                !tt::try_vec_grow(io_types_, streams_.size()))
+                return E_OUTOFMEMORY;
             io_busy_ = true;
             io_tid_ = pthread_self();
             io_bs_ = bs_;
             io_data_.swap(data.bytes);
             AddRef();
-            io_streams_ = streams_;
-            io_types_.reserve(streams_.size());
+            io_streams_.assign(streams_.begin(), streams_.end());
+            io_types_.clear();
             for (auto *st : streams_) io_types_.push_back(st->current_);
             u.held(this);
         }
@@ -4332,6 +4384,9 @@ public:
 #endif
             ) return MF_E_INVALIDREQUEST;
             for (auto *cur : streams_) if (cur->id_ == id) return (HRESULT)0xC00D4A3Cu /* MF_E_STREAMSINK_EXISTS */;
+            if (!tt::try_vec_grow(streams_, streams_.size() + 1) ||
+                (out && !tt::try_vec_grow(removed_streams_, removed_streams_.size() + 1)))
+                return E_OUTOFMEMORY;
             size_t idx = streams_.size();
             s = new (std::nothrow) ArchiveStreamSink(this, idx, id, major, std::move(cloned));
             if (!s) return E_OUTOFMEMORY;
@@ -4348,7 +4403,8 @@ public:
                         q = s->qref_;
                         streams_.erase(streams_.begin() + (ptrdiff_t)i);
                         for (size_t j = i; j < streams_.size(); j++) streams_[j]->idx_ = j;
-                        removed_streams_.push_back(s);
+                        if (tt::try_vec_grow(removed_streams_, removed_streams_.size() + 1))
+                            removed_streams_.push_back(s);
                         break;
                     }
                 }
@@ -4379,6 +4435,7 @@ public:
                 if (streams_[i]->id_ == id) { pos = i; break; }
             }
             if (pos == streams_.size()) return MF_E_INVALIDSTREAMNUMBER;
+            if (!tt::try_vec_grow(removed_streams_, removed_streams_.size() + 1)) return E_OUTOFMEMORY;
             ArchiveStreamSink *s = streams_[pos];
             s->removed_ = true;
             q = s->qref_;
@@ -4560,12 +4617,13 @@ public:
             if (io_busy_) return MF_E_SHUTDOWN;
             if (shutdown_) return MF_E_SHUTDOWN;
             if (finalized_) return MF_E_INVALIDREQUEST;
+            if (kind_ == ARCHIVE_WAVE && !tt::try_vec_grow(io_types_, streams_.size())) return E_OUTOFMEMORY;
             finalized_ = true;
             io_busy_ = true;
             io_tid_ = pthread_self();
             io_bs_ = bs_;
             if (kind_ == ARCHIVE_WAVE) {
-                io_types_.reserve(streams_.size());
+                io_types_.clear();
                 for (auto *st : streams_) io_types_.push_back(st->current_);
             }
             AddRef();

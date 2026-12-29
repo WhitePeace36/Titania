@@ -32,6 +32,7 @@ extern "C" { extern __attribute__((visibility("hidden"))) uint8_t tt_syscall_rec
 #include "util/page_writes.h"
 #include "util/guest_copy.h"
 #include "util/mem_block.h"
+#include "util/try_alloc.h"
 
 #ifndef PR_SET_VMA
 #define PR_SET_VMA 0x53564d41
@@ -5363,86 +5364,94 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
         tt::ScopedRdLock l(mapped_files_lock);
         if (!vm_mapped_views_n) return false;
         if (vm_mapped_unresolved == 0) return vm_mapped_has_ref_locked(dev, ino);
-        pending.reserve(vm_mapped_unresolved);
+        if (!tt::try_vec_grow(pending, vm_mapped_unresolved))
+            return vm_mapped_has_ref_locked(dev, ino);
         for (size_t i = 0; i < vm_mapped_views_n; i++) {
             const auto &v = vm_mapped_views[i];
-            if (!v.resolved) pending.push_back({ v.base, v.size, 0, 0, v.gen, false, false });
+            if (!v.resolved) {
+                if (!tt::try_vec_grow(pending, pending.size() + 1))
+                    return vm_mapped_has_ref_locked(dev, ino);
+                pending.push_back({ v.base, v.size, 0, 0, v.gen, false, false });
+            }
         }
     }
     if (!pending.empty()) {
         tt::KeepErrno keep_errno;
         std::sort(pending.begin(), pending.end(), [](const pending_view &a, const pending_view &b) { return a.base < b.base; });
-        std::vector<uintptr_t> max_end(pending.size());
-        uintptr_t cur_max = 0;
-        for (size_t i = 0; i < pending.size(); i++) {
-            uintptr_t pe = (uintptr_t)pending[i].base + pending[i].size;
-            if (pe > cur_max) cur_max = pe;
-            max_end[i] = cur_max;
-        }
-        size_t rem = pending.size();
-        if (FILE *f = fopen("/proc/self/maps", "re")) {
-            char line[512];
-            while (rem > 0 && fgets(line, sizeof line, f)) {
-                unsigned long long s, e, off, mino;
-                unsigned maj, min;
-                char perms[8];
-                int npos = 0;
-                if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu%n", &s, &e, perms, &off, &maj, &min, &mino, &npos) == 7 && mino) {
-                    auto it = std::upper_bound(max_end.begin(), max_end.end(), (uintptr_t)s);
-                    size_t k = (size_t)(it - max_end.begin());
-                    if (k >= pending.size() || (uintptr_t)pending[k].base >= (uintptr_t)e) continue;
-                    bool stat_done = false;
-                    dev_t mdev = makedev(maj, min);
-                    bool approx = (maj == 0);   /* btrfs/overlayfs /proc/self/maps reports superblock s_dev instead of subvol st_dev */
-                    for (; k < pending.size() && (uintptr_t)pending[k].base < (uintptr_t)e; k++) {
-                        auto &p = pending[k];
-                        if (p.found) continue;
-                        uintptr_t lo = (uintptr_t)p.base, hi = lo + p.size;
-                        if ((uintptr_t)s < hi && (uintptr_t)e > lo) {
-                            if (!stat_done) {
-                                stat_done = true;
-                                const char *path = line + npos;
-                                while (*path == ' ' || *path == '\t') path++;
-                                size_t plen = strlen(path);
-                                while (plen && (path[plen - 1] == '\n' || path[plen - 1] == '\r')) plen--;
-                                if (plen > 0 && path[0] == '/' && plen < 512) {
-                                    char pbuf[512];
-                                    memcpy(pbuf, path, plen); pbuf[plen] = '\0';
-                                    struct stat pst;
-                                    if (!stat(pbuf, &pst) && pst.st_ino == (ino_t)mino) {
-                                        mdev = pst.st_dev;
-                                        approx = false;
+        std::vector<uintptr_t> max_end;
+        if (tt::try_vec_grow(max_end, pending.size())) {
+            max_end.resize(pending.size());
+            uintptr_t cur_max = 0;
+            for (size_t i = 0; i < pending.size(); i++) {
+                uintptr_t pe = (uintptr_t)pending[i].base + pending[i].size;
+                if (pe > cur_max) cur_max = pe;
+                max_end[i] = cur_max;
+            }
+            size_t rem = pending.size();
+            if (FILE *f = fopen("/proc/self/maps", "re")) {
+                char line[512];
+                while (rem > 0 && fgets(line, sizeof line, f)) {
+                    unsigned long long s, e, off, mino;
+                    unsigned maj, min;
+                    char perms[8];
+                    int npos = 0;
+                    if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu%n", &s, &e, perms, &off, &maj, &min, &mino, &npos) == 7 && mino) {
+                        auto it = std::upper_bound(max_end.begin(), max_end.end(), (uintptr_t)s);
+                        size_t k = (size_t)(it - max_end.begin());
+                        if (k >= pending.size() || (uintptr_t)pending[k].base >= (uintptr_t)e) continue;
+                        bool stat_done = false;
+                        dev_t mdev = makedev(maj, min);
+                        bool approx = (maj == 0);   /* btrfs/overlayfs /proc/self/maps reports superblock s_dev instead of subvol st_dev */
+                        for (; k < pending.size() && (uintptr_t)pending[k].base < (uintptr_t)e; k++) {
+                            auto &p = pending[k];
+                            if (p.found) continue;
+                            uintptr_t lo = (uintptr_t)p.base, hi = lo + p.size;
+                            if ((uintptr_t)s < hi && (uintptr_t)e > lo) {
+                                if (!stat_done) {
+                                    stat_done = true;
+                                    const char *path = line + npos;
+                                    while (*path == ' ' || *path == '\t') path++;
+                                    size_t plen = strlen(path);
+                                    while (plen && (path[plen - 1] == '\n' || path[plen - 1] == '\r')) plen--;
+                                    if (plen > 0 && path[0] == '/' && plen < 512) {
+                                        char pbuf[512];
+                                        memcpy(pbuf, path, plen); pbuf[plen] = '\0';
+                                        struct stat pst;
+                                        if (!stat(pbuf, &pst) && pst.st_ino == (ino_t)mino) {
+                                            mdev = pst.st_dev;
+                                            approx = false;
+                                        }
                                     }
                                 }
+                                p.dev = mdev;
+                                p.ino = (ino_t)mino;
+                                p.found = true;
+                                p.approx = approx;
+                                rem--;
                             }
-                            p.dev = mdev;
-                            p.ino = (ino_t)mino;
-                            p.found = true;
-                            p.approx = approx;
-                            rem--;
                         }
                     }
                 }
-            }
-            fclose(f);
-            tt::ScopedWrLock l(mapped_files_lock);
-            for (const auto &p : pending) {
-                size_t idx = vm_view_ht_find_locked(p.base);
-                if (idx != SIZE_MAX) {
-                    auto &v = vm_mapped_views[idx];
-                    if (v.gen == p.gen && !v.resolved) {
-                        v.resolved = true;
-                        if (vm_mapped_unresolved) vm_mapped_unresolved--;
-                        if (p.found) {
-                            v.dev = p.dev;
-                            v.ino = p.ino;
-                            v.approx_dev = p.approx;
-                            vm_mapped_ref_inc_locked(v.dev, v.ino, v.approx_dev);
+                fclose(f);
+                tt::ScopedWrLock l(mapped_files_lock);
+                for (const auto &p : pending) {
+                    size_t idx = vm_view_ht_find_locked(p.base);
+                    if (idx != SIZE_MAX) {
+                        auto &v = vm_mapped_views[idx];
+                        if (v.gen == p.gen && !v.resolved) {
+                            v.resolved = true;
+                            if (vm_mapped_unresolved) vm_mapped_unresolved--;
+                            if (p.found) {
+                                v.dev = p.dev;
+                                v.ino = p.ino;
+                                v.approx_dev = p.approx;
+                                vm_mapped_ref_inc_locked(v.dev, v.ino, v.approx_dev);
+                            }
                         }
                     }
                 }
+                return vm_mapped_has_ref_locked(dev, ino);
             }
-            return vm_mapped_has_ref_locked(dev, ino);
         }
     }
     tt::ScopedRdLock l(mapped_files_lock);
@@ -9866,8 +9875,15 @@ static void preload_host_libraries(void)
         uintptr_t base = (uintptr_t)info->dlpi_addr;
         for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++)
             if (info->dlpi_phdr[i].p_type == PT_LOAD) { base += (uintptr_t)info->dlpi_phdr[i].p_vaddr; break; }
-        if (base >= 0x7FFF0000u)
-            ((std::vector<std::string> *)ctx)->emplace_back(info->dlpi_name);
+        if (base >= 0x7FFF0000u) {
+            auto *v = static_cast<std::vector<std::string> *>(ctx);
+            std::string s;
+            size_t len = strlen(info->dlpi_name);
+            if (tt::try_str_reserve(s, len) && tt::try_vec_grow(*v, v->size() + 1)) {
+                s.assign(info->dlpi_name, len);
+                v->push_back(std::move(s));
+            }
+        }
         return 0;
     }, &high_dsos);
     for (const auto &name : high_dsos)

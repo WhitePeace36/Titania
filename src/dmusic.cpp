@@ -37,7 +37,6 @@
 #include "util/com_slots.h"
 #include "util/io_threads.h"
 #include "util/live_com.h"
-#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/plain_lock.h"
 #include "util/unwind_undo.h"
@@ -77,6 +76,28 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 #include <vector>
 
 namespace tt_dmusic {
+
+template <class M>
+static inline bool dm_map_can_insert(const M & /*m*/, size_t extra = 0) noexcept
+{
+    size_t need = 0;
+    return tt::checked_add(sizeof(typename M::value_type) + 64u, extra, &need) &&
+           tt::try_alloc_probe(need);
+}
+
+template <class D>
+static inline bool dm_deque_can_push(const D &d) noexcept
+{
+    using T = typename D::value_type;
+    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
+    const size_t chunks = d.size() / per_chunk + 2u;
+    size_t map_bytes = 0, need = 0;
+    if (!tt::checked_mul(chunks + 8u, 2u * sizeof(void *), &map_bytes) ||
+        !tt::checked_add(chunk_bytes, map_bytes, &need))
+        return false;
+    return tt::try_alloc_probe(need);
+}
 
 /* ================================================================== Constants & HRESULTs */
 
@@ -2199,8 +2220,11 @@ public:
     HRESULT WINAPI SetChannelPriority(DWORD dwChannelGroup, DWORD dwChannel, DWORD dwPriority) override
     {
         if (dwChannel >= 16) return E_INVALIDARG;
+        const uint64_t key = ((uint64_t)dwChannelGroup << 4) | dwChannel;
         tt::ScopedLock l(mtx_);
-        chan_priority_[((uint64_t)dwChannelGroup << 4) | dwChannel] = dwPriority;
+        if (chan_priority_.find(key) == chan_priority_.end() && !dm_map_can_insert(chan_priority_))
+            return E_OUTOFMEMORY;
+        chan_priority_[key] = dwPriority;
         return S_OK;
     }
 
@@ -2258,6 +2282,8 @@ public:
     {
         tt::ScopedLock l(mtx_);
         if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
+        if (active_voices_map_.find(dwVoiceId) == active_voices_map_.end() && !dm_map_can_insert(active_voices_map_))
+            return E_OUTOFMEMORY;
         active_voices_map_[dwVoiceId] = stStart;
         return S_OK;
     }
@@ -2964,7 +2990,8 @@ public:
             tt::ScopedLock l(inst_mtx_);
             if (dwIndex >= instruments_.size()) return S_FALSE;
             patch = instruments_[dwIndex].patch;
-            nm = instruments_[dwIndex].name;
+            if (!tt::try_str_reserve(nm, instruments_[dwIndex].name.size())) return E_OUTOFMEMORY;
+            nm.assign(instruments_[dwIndex].name);
         }
         *pdwPatch = patch;
         if (pwszName && dwNameLen > 0) {
@@ -3030,6 +3057,7 @@ class DirectMusicPortObj final : public DMComBase<DirectMusicPortObj, IDirectMus
     DWORD channel_groups_ = 1;
     bool active_ = false;
     bool port_ds_set_ = false;
+    bool reg_ok_ = true;
     ComRef<DMUnknown> port_dsound_;
     ComRef<DMUnknown> act_ds1_;
     ComRef<DMUnknown> act_ds2_;
@@ -3046,6 +3074,7 @@ public:
 
     HRESULT init(DMUS_PORTPARAMS8_ *params)
     {
+        if (!reg_ok_) return E_OUTOFMEMORY;
         synth_ = new (std::nothrow) DirectMusicSynthObj();
         if (!synth_) return E_OUTOFMEMORY;
         if (clock_) synth_->SetMasterClock(clock_.get());
@@ -3148,6 +3177,7 @@ public:
             for (const auto &kv : downloaded_buffers_) {
                 if (kv.second.get() == p) return DMUS_E_ALREADY_DOWNLOADED_;
             }
+            if (!dm_map_can_insert(downloaded_buffers_)) return E_OUTOFMEMORY;
             if ((uint64_t)info.dwDLId >= next_dlid_) next_dlid_ = (uint64_t)info.dwDLId + 1u;
             downloaded_buffers_[info.dwDLId] = std::move(ref);
         }
@@ -3204,9 +3234,11 @@ public:
                 it->second.count++;
                 ret = it->second.obj;
             } else {
+                if (!dm_map_can_insert(downloaded_insts_)) return E_OUTOFMEMORY;
                 auto *di = new (std::nothrow) DirectMusicDownloadedInstObj();
                 if (!di) return E_OUTOFMEMORY;
                 ret = ComRef<DirectMusicDownloadedInstObj>::adopt(di);
+                if (!ret) return E_OUTOFMEMORY;
                 downloaded_insts_[pInst] = { ret, 1 };
             }
         }
@@ -3374,7 +3406,12 @@ public:
         pthread_mutex_destroy(&mtx_);
     }
 
-    void register_port_locked(DirectMusicPortObj *p) { ports_.push_back(p); }
+    bool register_port_locked(DirectMusicPortObj *p)
+    {
+        if (!tt::try_vec_grow(ports_, ports_.size() + 1)) return false;
+        ports_.push_back(p);
+        return true;
+    }
     void unregister_port_locked(DirectMusicPortObj *p)
     {
         for (auto it = ports_.begin(); it != ports_.end(); ++it) {
@@ -3586,7 +3623,10 @@ DirectMusicPortObj::DirectMusicPortObj(const DMUS_PORTCAPS_ &caps, ComRef<DMRefe
 {
     if (parent_) {
         tt::ScopedLock l(g_dm_parent_mtx);
-        parent_->register_port_locked(this);
+        if (!parent_->register_port_locked(this)) {
+            parent_ = nullptr;
+            reg_ok_ = false;
+        }
     }
 }
 
@@ -4002,7 +4042,8 @@ public:
           persist_(this, &core_, &on_track_loaded, this, track_unimpl_save(k), false, true)
     {
         tt::ScopedLock l(g_dm_track_mu);
-        g_dm_tracks[static_cast<IDirectMusicTrack8_ *>(this)] = this;
+        if (dm_map_can_insert(g_dm_tracks))
+            g_dm_tracks[static_cast<IDirectMusicTrack8_ *>(this)] = this;
     }
     ~DirectMusicTrackObj()
     {
@@ -4021,6 +4062,10 @@ public:
         auto it = g_dm_tracks.find(trk);
         if (it == g_dm_tracks.end()) return;
         tt::ScopedLock sl(it->second->mtx_);
+        size_t want = 0;
+        if (!tt::checked_add(out.size(), it->second->seq_events_.size(), &want) ||
+            !tt::try_vec_grow(out, want))
+            return;
         out.insert(out.end(), it->second->seq_events_.begin(), it->second->seq_events_.end());
     }
 
@@ -4212,6 +4257,7 @@ public:
             if (!tt_probe_com_iface(bp.pBand, 3, true)) return E_POINTER;
             ComRef<IDirectMusicBand_> ref = ComRef<IDirectMusicBand_>::retain(bp.pBand);
             tt::ScopedLock l(mtx_);
+            if (!tt::try_vec_grow(bands_, bands_.size() + 1)) return E_OUTOFMEMORY;
             auto pos = bands_.begin();
             while (pos != bands_.end() && pos->mtTime <= mtTime) ++pos;
             bands_.insert(pos, { mtTime, bp.mtTimePhysical, std::move(ref) });
@@ -4222,6 +4268,7 @@ public:
             IDirectMusicBand_ *b = (IDirectMusicBand_ *)pParam;
             ComRef<IDirectMusicBand_> ref = ComRef<IDirectMusicBand_>::retain(b);
             tt::ScopedLock l(mtx_);
+            if (!tt::try_vec_grow(bands_, bands_.size() + 1)) return E_OUTOFMEMORY;
             auto pos = bands_.begin();
             while (pos != bands_.end() && pos->mtTime <= mtTime) ++pos;
             bands_.insert(pos, { mtTime, mtTime, std::move(ref) });
@@ -4258,6 +4305,7 @@ public:
         if (!read_guid(rguid, g)) return E_POINTER;
         tt::ScopedLock l(mtx_);
         for (const auto &x : notif_types_) if (tt_guid_eq(x, g)) return S_FALSE;
+        if (!tt::try_vec_grow(notif_types_, notif_types_.size() + 1)) return E_OUTOFMEMORY;
         notif_types_.push_back(g);
         return S_OK;
     }
@@ -4288,21 +4336,16 @@ public:
         bool oom = false;
         {
             tt::ScopedLock l(mtx_);
-            size_t sbytes = 0;
-            if (!seq_events_.empty() &&
-                (!tt::checked_mul(seq_events_.size(), sizeof(MidiSegEvent), &sbytes) ||
-                 !tt::try_alloc_probe(sbytes))) {
+            if ((!bands_.empty() && !tt::try_vec_grow(c->bands_, bands_.size())) ||
+                (!seq_events_.empty() && !tt::try_vec_grow(c->seq_events_, seq_events_.size()))) {
                 oom = true;
             } else {
                 c->tempo_ = tempo_;
                 c->timesig_ = timesig_;
                 c->auto_download_ = auto_download_;
-                c->bands_ = bands_;
+                c->bands_.assign(bands_.begin(), bands_.end());
                 c->chordmap_ = chordmap_;
-                if (!seq_events_.empty()) {
-                    c->seq_events_.reserve(seq_events_.size());
-                    c->seq_events_.assign(seq_events_.begin(), seq_events_.end());
-                }
+                c->seq_events_.assign(seq_events_.begin(), seq_events_.end());
             }
         }
         if (oom) { delete c; return E_OUTOFMEMORY; }
@@ -4425,21 +4468,25 @@ public:
         ComRef<IDirectMusicTool8_> ref(node);
         node->pin();
         tt::UnwindUndo drop_node(node, [](void *p) { static_cast<tt::ComBoxNode<IDirectMusicTool8_> *>(p)->release(); });
-        bool dup = false;
+        bool dup = false, oom = false;
         {
             tt::ScopedLock l(mtx_);
             for (const auto &te : tools_) {
                 if (te.tool.get() == pTool) { dup = true; break; }
             }
             if (!dup) {
-                size_t pos = (lIndex < 0) ? 0u : ((size_t)lIndex < tools_.size() ? (size_t)lIndex : tools_.size());
-                tools_.insert(tools_.begin() + (ptrdiff_t)pos, { std::move(ref), std::move(pch) });
+                if (!tt::try_vec_grow(tools_, tools_.size() + 1)) {
+                    oom = true;
+                } else {
+                    size_t pos = (lIndex < 0) ? 0u : ((size_t)lIndex < tools_.size() ? (size_t)lIndex : tools_.size());
+                    tools_.insert(tools_.begin() + (ptrdiff_t)pos, { std::move(ref), std::move(pch) });
+                }
             }
         }
-        if (dup) {
+        if (dup || oom) {
             drop_node.end();
             node->release();
-            return DMUS_E_ALREADY_EXISTS_;
+            return oom ? E_OUTOFMEMORY : DMUS_E_ALREADY_EXISTS_;
         }
         if (tt_probe_com_slots(node->ptr, { 3 })) {
             tt::AppCall app;
@@ -4963,7 +5010,8 @@ public:
         : core_(clsid), dmobj_(this, &core_), persist_(this, &core_, &on_segment_loaded, this, true, false, true, true)
     {
         tt::ScopedLock l(g_dm_seg_mu);
-        g_dm_segs[static_cast<IDirectMusicSegment8_ *>(this)] = this;
+        if (dm_map_can_insert(g_dm_segs))
+            g_dm_segs[static_cast<IDirectMusicSegment8_ *>(this)] = this;
     }
     ~DirectMusicSegmentObj()
     {
@@ -4983,10 +5031,13 @@ public:
             auto it = g_dm_segs.find(seg);
             if (it != g_dm_segs.end()) {
                 tt::ScopedLock sl(it->second->mtx_);
-                out = it->second->midi_events_;
+                if (tt::try_vec_grow(out, it->second->midi_events_.size()))
+                    out.assign(it->second->midi_events_.begin(), it->second->midi_events_.end());
                 if (std_midi) *std_midi = it->second->std_midi_file_;
-                for (const auto &te : it->second->tracks_)
-                    if (te.track) raw_trks.push_back(te.track.get());
+                if (tt::try_vec_grow(raw_trks, it->second->tracks_.size())) {
+                    for (const auto &te : it->second->tracks_)
+                        if (te.track) raw_trks.push_back(te.track.get());
+                }
             }
         }
         bool added_track = false;
@@ -5142,9 +5193,16 @@ public:
         ComRef<IDirectMusicTrack8_> ref(node);
         node->pin();
         tt::UnwindUndo drop_node(node, [](void *p) { static_cast<tt::ComBoxNode<IDirectMusicTrack8_> *>(p)->release(); });
+        bool oom = false;
         {
             tt::ScopedLock l(mtx_);
-            tracks_.push_back({ std::move(ref), dwGroupBits, 0x38u /* DEFAULT */ });
+            if (!tt::try_vec_grow(tracks_, tracks_.size() + 1)) oom = true;
+            else tracks_.push_back({ std::move(ref), dwGroupBits, 0x38u /* DEFAULT */ });
+        }
+        if (oom) {
+            drop_node.end();
+            node->release();
+            return E_OUTOFMEMORY;
         }
         if (tt_probe_com_slots(node->ptr, { 3 })) {
             tt::AppCall app;
@@ -5204,6 +5262,7 @@ public:
         if (!read_guid(rguid, g)) return E_POINTER;
         tt::ScopedLock l(mtx_);
         for (const auto &x : notifs_) if (tt_guid_eq(x, g)) return S_FALSE;
+        if (!tt::try_vec_grow(notifs_, notifs_.size() + 1)) return E_OUTOFMEMORY;
         notifs_.push_back(g);
         return S_OK;
     }
@@ -5583,7 +5642,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
                 if (should_stop()) break;
 
                 if (!pending_msgs_.empty()) {
-                    batch.insert(batch.end(), pending_msgs_.begin(), pending_msgs_.end());
+                    batch.swap(pending_msgs_);
                     pending_msgs_.clear();
                 }
 
@@ -5625,9 +5684,11 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
                         double limit = std::min<double>(p.cur_mt, (double)pass_end);
                         while (p.next_ev < p.events.size() && (double)p.events[p.next_ev].mt <= limit) {
                             const TimedMidi &ev = p.events[p.next_ev++];
-                            batch.push_back(ev.msg);
+                            if (tt::try_vec_grow(batch, batch.size() + 1))
+                                batch.push_back(ev.msg);
                             if (ev.kind == 1) {
-                                p.sounding.push_back(ev.note_key);
+                                if (tt::try_vec_grow(p.sounding, p.sounding.size() + 1))
+                                    p.sounding.push_back(ev.note_key);
                             } else if (ev.kind == 2) {
                                 auto nit = std::find(p.sounding.begin(), p.sounding.end(), ev.note_key);
                                 if (nit != p.sounding.end()) p.sounding.erase(nit);
@@ -5637,7 +5698,8 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
                             if (p.repeats_left > 0) {
                                 if (p.repeats_left != 0xFFFFFFFFu) p.repeats_left--;
                                 for (uint16_t nk : p.sounding)
-                                    batch.push_back(0x80u | ((nk >> 8) & 0x0Fu) | ((uint32_t)(nk & 0x7Fu) << 8));
+                                    if (tt::try_vec_grow(batch, batch.size() + 1))
+                                        batch.push_back(0x80u | ((nk >> 8) & 0x0Fu) | ((uint32_t)(nk & 0x7Fu) << 8));
                                 p.sounding.clear();
                                 double over = p.cur_mt - (double)pass_end;
                                 p.cur_mt = (double)p.loop_start + over;
@@ -5646,7 +5708,8 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
                                     p.next_ev++;
                             } else if (p.finite_auto_end) {
                                 for (uint16_t nk : p.sounding)
-                                    batch.push_back(0x80u | ((nk >> 8) & 0x0Fu) | ((uint32_t)(nk & 0x7Fu) << 8));
+                                    if (tt::try_vec_grow(batch, batch.size() + 1))
+                                        batch.push_back(0x80u | ((nk >> 8) & 0x0Fu) | ((uint32_t)(nk & 0x7Fu) << 8));
                                 p.sounding.clear();
                                 p.state.get()->set_seek(p.length);
                                 p.state.get()->mark_finished();
@@ -5660,7 +5723,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
                         }
                     }
 
-                    if (done_seg) {
+                    if (done_seg && tt::try_vec_grow(finished_plays, finished_plays.size() + 1)) {
                         DirectMusicSegmentStateObj *raw = p.state.get();
                         for (auto pit = playing_.begin(); pit != playing_.end(); ++pit) {
                             if (pit->get() == raw) { playing_.erase(pit); break; }
@@ -5745,6 +5808,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         play.finite_auto_end = (len > 1) || !raw_evs.empty();
 
         for (const auto &ev : raw_evs) {
+            if (!tt::try_vec_grow(play.events, play.events.size() + 3)) break;
             uint8_t ch = (uint8_t)(ev.pchannel & 0x0Fu);
             if (ev.kind == MidiSegEvent::Patch) {
                 play.events.push_back({ ev.mt, (uint32_t)(0xB0u | ch | ((uint32_t)ev.msb << 16)), 0, 0 });
@@ -5774,7 +5838,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         tt::UnwindUndo spawn_undo(nullptr, undo_player_spawn, /*at_end=*/true);
         {
             tt::ScopedLock l(mtx_);
-            if (!inited_ || st->is_finished()) return;
+            if (!inited_ || st->is_finished() || !tt::try_vec_grow(active_plays_, active_plays_.size() + 1)) return;
             active_plays_.push_back(std::move(play));
             if (!player_thr_ && !player_spawning_ && !player_stop_) {
                 player_spawning_ = true;
@@ -6248,7 +6312,7 @@ public:
                 bool queued = false;
                 {
                     tt::ScopedLock l(mtx_);
-                    if (notif_queue_.size() < 4096) {
+                    if (dm_deque_can_push(notif_queue_)) {
                         notif_queue_.push_back(n);
                         queued = true;
                         ev = notif_event_;
@@ -6406,10 +6470,13 @@ public:
         st->AddRef();
         ComRef<DirectMusicSegmentStateObj> ref = ComRef<DirectMusicSegmentStateObj>::adopt(st);
         if (!ref) return E_OUTOFMEMORY;
+        bool oom = false;
         {
             tt::ScopedLock l(mtx_);
-            playing_.push_back(std::move(ref));
+            if (!tt::try_vec_grow(playing_, playing_.size() + 1)) oom = true;
+            else playing_.push_back(std::move(ref));
         }
+        if (oom) return E_OUTOFMEMORY;
         enqueue_segment_playback(pSegment, st, ap.get());
         dispatch_segment_events(pSegment, (MUSIC_TIME_)i64StartTime, st);
         if (ppSegmentState) {
@@ -6461,10 +6528,13 @@ public:
         st->AddRef();
         ComRef<DirectMusicSegmentStateObj> ref = ComRef<DirectMusicSegmentStateObj>::adopt(st);
         if (!ref) return E_OUTOFMEMORY;
+        bool oom = false;
         {
             tt::ScopedLock l(mtx_);
-            playing_.push_back(std::move(ref));
+            if (!tt::try_vec_grow(playing_, playing_.size() + 1)) oom = true;
+            else playing_.push_back(std::move(ref));
         }
+        if (oom) return E_OUTOFMEMORY;
         enqueue_segment_playback(raw_seg, st, use_ap);
         dispatch_segment_events(raw_seg, (MUSIC_TIME_)i64StartTime, st);
         if (ppSegmentState) {
@@ -6482,6 +6552,9 @@ public:
         std::vector<ActivePlay> stopped_plays;
         {
             tt::ScopedLock l(mtx_);
+            if (!tt::try_vec_grow(to_rel, playing_.size()) ||
+                !tt::try_vec_grow(stopped_plays, active_plays_.size()))
+                return E_OUTOFMEMORY;
             for (auto it = playing_.begin(); it != playing_.end(); ) {
                 bool match = (!pSegment && !pSegmentState) ||
                              (pSegmentState && static_cast<IDirectMusicSegmentState8_ *>(it->get()) == pSegmentState) ||
@@ -6498,7 +6571,8 @@ public:
                              (pSegment && it->state.get()->raw_segment() == pSegment);
                 if (match) {
                     for (uint16_t nk : it->sounding)
-                        pending_msgs_.push_back(0x80u | ((nk >> 8) & 0x0Fu) | ((uint32_t)(nk & 0x7Fu) << 8));
+                        if (tt::try_vec_grow(pending_msgs_, pending_msgs_.size() + 1))
+                            pending_msgs_.push_back(0x80u | ((nk >> 8) & 0x0Fu) | ((uint32_t)(nk & 0x7Fu) << 8));
                     stopped_plays.push_back(std::move(*it));
                     it = active_plays_.erase(it);
                 } else ++it;
@@ -6829,6 +6903,7 @@ public:
         tt::ScopedLock l(mtx_);
         for (const GUID &x : notif_types_)
             if (tt_guid_eq(x, g)) return S_FALSE;
+        if (!tt::try_vec_grow(notif_types_, notif_types_.size() + 1)) return E_OUTOFMEMORY;
         notif_types_.push_back(g);
         return S_OK;
     }
@@ -6863,18 +6938,28 @@ public:
             refs.give(defp);
             ComRef<IDirectMusicPort_> ref = ComRef<IDirectMusicPort_>::adopt(defp);
             if (!ref) return E_OUTOFMEMORY;
+            bool oom = false;
             {
                 tt::ScopedLock l(mtx_);
-                ports_.push_back(ref);
-                for (DWORD ch = 0; ch < 16; ++ch) {
-                    if (pchannels_.find(ch) == pchannels_.end())
-                        pchannels_[ch] = { ref, 1, ch };
+                size_t need_ch = 0;
+                for (DWORD ch = 0; ch < 16; ++ch)
+                    if (pchannels_.find(ch) == pchannels_.end()) need_ch++;
+                if (!tt::try_vec_grow(ports_, ports_.size() + 1) ||
+                    (need_ch && !tt::try_alloc_probe(need_ch * (sizeof(decltype(pchannels_)::value_type) + 64u)))) {
+                    oom = true;
+                } else {
+                    ports_.push_back(ref);
+                    for (DWORD ch = 0; ch < 16; ++ch) {
+                        if (pchannels_.find(ch) == pchannels_.end())
+                            pchannels_[ch] = { ref, 1, ch };
+                    }
                 }
             }
-            return S_OK;
+            return oom ? E_OUTOFMEMORY : S_OK;
         }
         ComRef<IDirectMusicPort_> ref = ComRef<IDirectMusicPort_>::retain(pPort);
         tt::ScopedLock l(mtx_);
+        if (!tt::try_vec_grow(ports_, ports_.size() + 1)) return E_OUTOFMEMORY;
         ports_.push_back(std::move(ref));
         return S_OK;
     }
@@ -6913,18 +6998,24 @@ public:
         {
             tt::ScopedLock l(mtx_);
             if (audiopaths_in_use_) return DMUS_E_AUDIOPATHS_IN_USE_;
+            bool need_block = false;
+            DWORD base = dwPChannel & ~15u;
             if (next && dwPChannel < 0xFFFFFFF0u) {
-                DWORD base = dwPChannel & ~15u;
                 bool block_init = false;
                 for (DWORD i = 0; i < 16; i++) {
                     if (pchannels_.find(base + i) != pchannels_.end()) { block_init = true; break; }
                 }
-                if (!block_init) {
-                    for (DWORD i = 0; i < 16; i++)
-                        pchannels_[base + i] = { next, 0, i };
-                }
+                need_block = !block_init;
             }
             auto it = pchannels_.find(dwPChannel);
+            size_t need_nodes = need_block ? 16u : ((next && it == pchannels_.end()) ? 1u : 0u);
+            if (need_nodes && !tt::try_alloc_probe(need_nodes * (sizeof(decltype(pchannels_)::value_type) + 64u)))
+                return E_OUTOFMEMORY;
+            if (need_block) {
+                for (DWORD i = 0; i < 16; i++)
+                    pchannels_[base + i] = { next, 0, i };
+                it = pchannels_.find(dwPChannel);
+            }
             if (it != pchannels_.end()) old = std::move(it->second.port);
             if (next) pchannels_[dwPChannel] = { std::move(next), dwGroup, dwMChannel };
             else if (it != pchannels_.end()) pchannels_.erase(it);
@@ -7899,7 +7990,10 @@ public:
             tt::ScopedLock l(mtx_);
             auto it = vars_.find(key);
             if (it != vars_.end()) { old = std::move(it->second); it->second = std::move(next); }
-            else vars_.emplace(std::move(key), std::move(next));
+            else {
+                if (!dm_map_can_insert(vars_)) return E_OUTOFMEMORY;
+                vars_.emplace(std::move(key), std::move(next));
+            }
         }
         return S_OK;
     }
@@ -7959,7 +8053,10 @@ public:
             tt::ScopedLock l(mtx_);
             auto it = vars_.find(key);
             if (it != vars_.end()) { old = std::move(it->second); it->second = std::move(holder); }
-            else vars_.emplace(std::move(key), std::move(holder));
+            else {
+                if (!dm_map_can_insert(vars_)) return E_OUTOFMEMORY;
+                vars_.emplace(std::move(key), std::move(holder));
+            }
         }
         return S_OK;
     }
@@ -8005,7 +8102,10 @@ public:
             tt::ScopedLock l(mtx_);
             auto it = vars_.find(key);
             if (it != vars_.end()) { old = std::move(it->second); it->second = std::move(next); }
-            else vars_.emplace(std::move(key), std::move(next));
+            else {
+                if (!dm_map_can_insert(vars_)) return E_OUTOFMEMORY;
+                vars_.emplace(std::move(key), std::move(next));
+            }
         }
         return S_OK;
     }
@@ -8470,7 +8570,8 @@ public:
                         break;
                     }
                 }
-                if (!updated) cache_.push_back({ final_desc, dmobj });
+                if (!updated && tt::try_vec_grow(cache_, cache_.size() + 1))
+                    cache_.push_back({ final_desc, dmobj });
             }
         }
         dmobj.reset();
@@ -8501,6 +8602,7 @@ public:
         for (auto &e : cache_) {
             if (desc_matches(e.desc, d)) { e.desc = d; return S_OK; }
         }
+        if (!tt::try_vec_grow(cache_, cache_.size() + 1)) return E_OUTOFMEMORY;
         cache_.push_back({ d, {} });
         return S_OK;
     }
@@ -8519,20 +8621,31 @@ public:
             free(unix_dir);
             if (!ok) return DMUS_E_LOADER_BADPATH_;
         }
+        std::u16string path_low = to_lower_u16(path);
         std::vector<ComRef<IDirectMusicObject_>> to_rel;
         bool same = false;
         {
             tt::ScopedLock l(mtx_);
             auto it = search_dirs_.find(cls);
-            same = (it != search_dirs_.end() && to_lower_u16(it->second) == to_lower_u16(path));
-            search_dirs_[cls] = path;
+            if (it != search_dirs_.end()) {
+                same = (it->second.size() == path_low.size());
+                for (size_t i = 0; same && i < path_low.size(); i++) {
+                    char16_t c = it->second[i];
+                    if (c >= 'A' && c <= 'Z') c = (char16_t)(c - 'A' + 'a');
+                    if (c != path_low[i]) same = false;
+                }
+            }
+            if (it == search_dirs_.end() && !dm_map_can_insert(search_dirs_)) return E_OUTOFMEMORY;
+            if (fClear && !tt::try_vec_grow(to_rel, cache_.size())) return E_OUTOFMEMORY;
+            if (it != search_dirs_.end()) it->second.swap(path);
+            else search_dirs_.emplace(cls, std::move(path));
             if (fClear) {
                 bool all = tt_guid_eq(cls, GUID_DirectMusicAllTypes_);
-                for (auto it = cache_.begin(); it != cache_.end(); ) {
-                    if (all || tt_guid_eq(it->desc.guidClass, cls)) {
-                        if (it->obj) to_rel.push_back(std::move(it->obj));
-                        it = cache_.erase(it);
-                    } else ++it;
+                for (auto cit = cache_.begin(); cit != cache_.end(); ) {
+                    if (all || tt_guid_eq(cit->desc.guidClass, cls)) {
+                        if (cit->obj) to_rel.push_back(std::move(cit->obj));
+                        cit = cache_.erase(cit);
+                    } else ++cit;
                 }
             }
         }
@@ -8551,10 +8664,10 @@ public:
         {
             tt::ScopedLock l(mtx_);
             auto it = search_dirs_.find(cls);
-            if (it != search_dirs_.end()) dir = it->second;
-            else {
-                auto all = search_dirs_.find(GUID_DirectMusicAllTypes_);
-                if (all != search_dirs_.end()) dir = all->second;
+            if (it == search_dirs_.end()) it = search_dirs_.find(GUID_DirectMusicAllTypes_);
+            if (it != search_dirs_.end()) {
+                if (!tt::try_str_reserve(dir, it->second.size())) return E_OUTOFMEMORY;
+                dir.assign(it->second);
             }
         }
         if (dir.empty()) return S_FALSE;
@@ -8593,7 +8706,10 @@ public:
             for (const auto &e : cache_) {
                 if (desc_matches(e.desc, d)) { exists = true; break; }
             }
-            if (!exists) cache_.push_back({ d, {} });
+            if (!exists) {
+                if (!tt::try_vec_grow(cache_, cache_.size() + 1)) { closedir(dp); return E_OUTOFMEMORY; }
+                cache_.push_back({ d, {} });
+            }
             found++;
         }
         closedir(dp);
@@ -8612,14 +8728,18 @@ public:
         sanitize_desc(d);
         d.dwValidData |= DMUS_OBJ_LOADED_;
         ComRef<IDirectMusicObject_> ref = ComRef<IDirectMusicObject_>::retain(pObject);
-        bool dup = false;
+        bool dup = false, oom = false;
         {
             tt::ScopedLock l(mtx_);
             for (auto &e : cache_) {
                 if (e.obj.get() == pObject) { dup = true; break; }
             }
-            if (!dup) cache_.push_back({ d, std::move(ref) });
+            if (!dup) {
+                if (!tt::try_vec_grow(cache_, cache_.size() + 1)) oom = true;
+                else cache_.push_back({ d, std::move(ref) });
+            }
         }
+        if (oom) return E_OUTOFMEMORY;
         return dup ? S_FALSE : S_OK;
     }
 
@@ -8644,6 +8764,7 @@ public:
         std::vector<ComRef<IDirectMusicObject_>> to_rel;
         {
             tt::ScopedLock l(mtx_);
+            if (!tt::try_vec_grow(to_rel, cache_.size())) return E_OUTOFMEMORY;
             for (auto &e : cache_) {
                 if ((all || tt_guid_eq(e.desc.guidClass, cls)) && e.obj) {
                     to_rel.push_back(std::move(e.obj));
@@ -8662,6 +8783,8 @@ public:
         {
             tt::ScopedLock l(mtx_);
             already = (is_cache_enabled_locked(cls) == want);
+            if (cache_enabled_.find(cls) == cache_enabled_.end() && !dm_map_can_insert(cache_enabled_))
+                return E_OUTOFMEMORY;
             cache_enabled_[cls] = want;
             if (tt_guid_eq(cls, GUID_DirectMusicAllTypes_)) {
                 for (auto &kv : cache_enabled_) {

@@ -508,6 +508,7 @@ struct ObjState {
     {
         if (!cb) return D3DRMERR_BADVALUE_;
         tt::ScopedLock l(mu);
+        if (!tt::try_vec_grow(destroy_cbs, destroy_cbs.size() + 1)) return E_OUTOFMEMORY;
         destroy_cbs.insert(destroy_cbs.begin(), { cb, ctx });
         return D3DRM_OK_;
     }
@@ -547,7 +548,11 @@ struct ObjState {
         if (!sz || !tt_mem_writable(sz, sizeof(DWORD))) return E_INVALIDARG;
         DWORD cap = *sz;
         std::string snap;
-        { tt::ScopedLock l(mu); snap = name; }
+        {
+            tt::ScopedLock l(mu);
+            if (!tt::try_str_reserve(snap, name.size())) return E_OUTOFMEMORY;
+            snap.assign(name);
+        }
         DWORD req = snap.empty() ? 0u : (DWORD)(snap.size() + 1);
         if (out) {
             if (cap < req) return E_INVALIDARG;
@@ -1548,7 +1553,21 @@ public:
         *out = nullptr;
         auto *f = new (std::nothrow) D3DRMFace();
         if (!f) return E_OUTOFMEMORY;
-        { tt::ScopedLock l(st_.mu); f->verts_ = verts_; f->norms_ = norms_; f->uvs_ = uvs_; f->color_ = color_; }
+        bool oom = false;
+        {
+            tt::ScopedLock l(st_.mu);
+            if (!tt::try_vec_grow(f->verts_, verts_.size()) ||
+                !tt::try_vec_grow(f->norms_, norms_.size()) ||
+                !tt::try_vec_grow(f->uvs_, uvs_.size())) {
+                oom = true;
+            } else {
+                f->verts_.assign(verts_.begin(), verts_.end());
+                f->norms_.assign(norms_.begin(), norms_.end());
+                f->uvs_.assign(uvs_.begin(), uvs_.end());
+                f->color_ = color_;
+            }
+        }
+        if (oom) { f->Release(); return E_OUTOFMEMORY; }
         HRESULT hr = f->QueryInterface(iid, out);
         f->Release();
         return hr;
@@ -1566,12 +1585,17 @@ public:
         uvs_.push_back({ 0.0f, 0.0f });
         return D3DRM_OK_;
     }
-    void add_vert_norm(const D3DVECTOR_ &v, const D3DVECTOR_ &n, D3DVALUE tu, D3DVALUE tv)
+    bool add_vert_norm(const D3DVECTOR_ &v, const D3DVECTOR_ &n, D3DVALUE tu, D3DVALUE tv)
     {
         tt::ScopedLock l(st_.mu);
+        if (!tt::try_vec_grow(verts_, verts_.size() + 1) ||
+            !tt::try_vec_grow(norms_, norms_.size() + 1) ||
+            !tt::try_vec_grow(uvs_, uvs_.size() + 1))
+            return false;
         verts_.push_back(v);
         norms_.push_back(n);
         uvs_.push_back({ tu, tv });
+        return true;
     }
     HRESULT WINAPI AddVertexAndNormalIndexed(DWORD, DWORD) override { return D3DRM_OK_; }
     HRESULT WINAPI SetColorRGB(D3DVALUE r, D3DVALUE g, D3DVALUE b) override { tt::ScopedLock l(st_.mu); color_ = make_rgba(r, g, b, 1.0f); return D3DRM_OK_; }
@@ -1620,14 +1644,21 @@ public:
         DWORD cap = *cnt;
         std::vector<D3DVECTOR_> vs, ns;
         DWORD k = 0;
+        bool oom = false;
         {
             tt::ScopedLock l(st_.mu);
             k = (DWORD)verts_.size();
             if ((v || n) && cap >= k) {
-                if (v) vs = verts_;
-                if (n) ns = norms_;
+                if ((v && !tt::try_vec_grow(vs, verts_.size())) ||
+                    (n && !tt::try_vec_grow(ns, norms_.size()))) {
+                    oom = true;
+                } else {
+                    if (v) vs.assign(verts_.begin(), verts_.end());
+                    if (n) ns.assign(norms_.begin(), norms_.end());
+                }
             }
         }
+        if (oom) return E_OUTOFMEMORY;
         if (v || n) {
             if (cap < k) { *cnt = k; return D3DRMERR_BADVALUE_; }
             if (v && k) { if (!tt_probe_write_array(v, k, sizeof(D3DVECTOR_))) return E_INVALIDARG; memcpy(v, vs.data(), (size_t)k * sizeof(D3DVECTOR_)); }
@@ -1767,13 +1798,16 @@ public:
         bool oom = false;
         {
             tt::ScopedLock l(st_.mu);
-            m->groups_.reserve(groups_.size());
-            for (const auto &src : groups_) {
-                Group dst;
-                if (!dst.verts.try_copy_from(src.verts) || !dst.face_data.try_copy_from(src.face_data)) { oom = true; break; }
-                dst.fcount = src.fcount; dst.vpf = src.vpf; dst.color = src.color;
-                dst.mapping = src.mapping; dst.quality = src.quality; dst.mat = src.mat; dst.tex = src.tex;
-                m->groups_.push_back(std::move(dst));
+            if (!tt::try_vec_grow(m->groups_, groups_.size())) {
+                oom = true;
+            } else {
+                for (const auto &src : groups_) {
+                    Group dst;
+                    if (!dst.verts.try_copy_from(src.verts) || !dst.face_data.try_copy_from(src.face_data)) { oom = true; break; }
+                    dst.fcount = src.fcount; dst.vpf = src.vpf; dst.color = src.color;
+                    dst.mapping = src.mapping; dst.quality = src.quality; dst.mat = src.mat; dst.tex = src.tex;
+                    m->groups_.push_back(std::move(dst));
+                }
             }
         }
         if (oom) { m->Release(); return E_OUTOFMEMORY; }
@@ -1915,13 +1949,17 @@ public:
         {
             tt::ScopedLock l(st_.mu);
             if (id == -1) {
+                if (!tt::try_vec_grow(olds, groups_.size())) return E_OUTOFMEMORY;
                 for (auto &g : groups_) {
                     if (g.mat) olds.push_back(std::move(g.mat));
                     g.mat = next;
                 }
             } else {
                 if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
-                if (groups_[(size_t)id].mat) olds.push_back(std::move(groups_[(size_t)id].mat));
+                if (groups_[(size_t)id].mat) {
+                    if (!tt::try_vec_grow(olds, olds.size() + 1)) return E_OUTOFMEMORY;
+                    olds.push_back(std::move(groups_[(size_t)id].mat));
+                }
                 groups_[(size_t)id].mat = next;
             }
         }
@@ -1936,13 +1974,17 @@ public:
         {
             tt::ScopedLock l(st_.mu);
             if (id == -1) {
+                if (!tt::try_vec_grow(olds, groups_.size())) return E_OUTOFMEMORY;
                 for (auto &g : groups_) {
                     if (g.tex) olds.push_back(std::move(g.tex));
                     g.tex = next;
                 }
             } else {
                 if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
-                if (groups_[(size_t)id].tex) olds.push_back(std::move(groups_[(size_t)id].tex));
+                if (groups_[(size_t)id].tex) {
+                    if (!tt::try_vec_grow(olds, olds.size() + 1)) return E_OUTOFMEMORY;
+                    olds.push_back(std::move(groups_[(size_t)id].tex));
+                }
                 groups_[(size_t)id].tex = next;
             }
         }
@@ -2745,14 +2787,34 @@ public:
         for (auto &v : verts_) { v.x += tx; v.y += ty; v.z += tz; }
         return D3DRM_OK_;
     }
+    static bool try_copy_loaded_faces(std::vector<LoadedFace> &dst, const std::vector<LoadedFace> &src)
+    {
+        dst.clear();
+        if (!tt::try_vec_grow(dst, src.size())) return false;
+        for (const auto &lf : src) {
+            LoadedFace c;
+            if (!tt::try_vec_grow(c.vidx, lf.vidx.size()) || !tt::try_vec_grow(c.nidx, lf.nidx.size()))
+                return false;
+            c.vidx.assign(lf.vidx.begin(), lf.vidx.end());
+            c.nidx.assign(lf.nidx.begin(), lf.nidx.end());
+            c.mat_idx = lf.mat_idx;
+            dst.push_back(std::move(c));
+        }
+        return true;
+    }
     HRESULT generate_normals_impl(D3DVALUE crease, DWORD flags)
     {
         tt::ScopedLock l(st_.mu);
         if (verts_.empty()) return D3DRM_OK_;
         std::vector<std::vector<DWORD>> polys;
         if (!loaded_faces_.empty()) {
-            polys.reserve(loaded_faces_.size());
-            for (const auto &lf : loaded_faces_) polys.push_back(lf.vidx);
+            if (!tt::try_vec_grow(polys, loaded_faces_.size())) return E_OUTOFMEMORY;
+            for (const auto &lf : loaded_faces_) {
+                std::vector<DWORD> poly;
+                if (!tt::try_vec_grow(poly, lf.vidx.size())) return E_OUTOFMEMORY;
+                poly.assign(lf.vidx.begin(), lf.vidx.end());
+                polys.push_back(std::move(poly));
+            }
         } else if (!face_data_.empty()) {
             bool had_norms = !norms_.empty();
             size_t pos = 0;
@@ -2762,14 +2824,17 @@ public:
                 size_t step = had_norms ? 2u : 1u;
                 if ((size_t)nv > (face_data_.size() - pos) / step) break;
                 std::vector<DWORD> poly;
-                poly.reserve(nv);
+                if (!tt::try_vec_grow(poly, (size_t)nv) || !tt::try_vec_grow(polys, polys.size() + 1))
+                    return E_OUTOFMEMORY;
                 for (DWORD k = 0; k < nv; k++) poly.push_back(face_data_[pos + (size_t)k * step]);
                 polys.push_back(std::move(poly));
                 pos += (size_t)nv * step;
             }
         }
         if (polys.empty()) return D3DRM_OK_;
-        std::vector<D3DVECTOR_> fnorms(polys.size(), { 0.0f, 0.0f, 1.0f });
+        std::vector<D3DVECTOR_> fnorms;
+        if (!tt::try_vec_grow(fnorms, polys.size())) return E_OUTOFMEMORY;
+        fnorms.assign(polys.size(), { 0.0f, 0.0f, 1.0f });
         for (size_t fi = 0; fi < polys.size(); fi++) {
             const auto &p = polys[fi];
             if (p.size() < 3) continue;
@@ -2787,13 +2852,22 @@ public:
         }
         bool use_crease = (flags & 2u /* D3DRMGENERATENORMALS_USECREASE */) != 0;
         float cos_c = use_crease ? cosf(crease) : -2.0f;
-        std::vector<std::vector<size_t>> v_faces(verts_.size());
+        std::vector<std::vector<size_t>> v_faces;
+        if (!tt::try_vec_grow(v_faces, verts_.size())) return E_OUTOFMEMORY;
+        v_faces.resize(verts_.size());
         for (size_t fi = 0; fi < polys.size(); fi++) {
-            for (DWORD vi : polys[fi]) if (vi < verts_.size()) v_faces[vi].push_back(fi);
+            for (DWORD vi : polys[fi]) {
+                if (vi < verts_.size()) {
+                    if (!tt::try_vec_grow(v_faces[vi], v_faces[vi].size() + 1)) return E_OUTOFMEMORY;
+                    v_faces[vi].push_back(fi);
+                }
+            }
         }
         TryVec<D3DVECTOR_> new_norms;
         TryVec<DWORD> new_fd;
-        std::vector<std::vector<DWORD>> new_loaded_nidx(loaded_faces_.size());
+        std::vector<std::vector<DWORD>> new_loaded_nidx;
+        if (!tt::try_vec_grow(new_loaded_nidx, loaded_faces_.size())) return E_OUTOFMEMORY;
+        new_loaded_nidx.resize(loaded_faces_.size());
         if (!use_crease) {
             if (!new_norms.try_resize(verts_.size(), { 0.0f, 0.0f, 1.0f })) return E_OUTOFMEMORY;
             for (size_t vi = 0; vi < verts_.size(); vi++) {
@@ -2809,7 +2883,10 @@ public:
                 for (DWORD vi : polys[fi]) {
                     if (!new_fd.try_push_back(vi) || !new_fd.try_push_back(vi)) return E_OUTOFMEMORY;
                 }
-                if (fi < loaded_faces_.size()) new_loaded_nidx[fi] = loaded_faces_[fi].vidx;
+                if (fi < loaded_faces_.size()) {
+                    if (!tt::try_vec_grow(new_loaded_nidx[fi], loaded_faces_[fi].vidx.size())) return E_OUTOFMEMORY;
+                    new_loaded_nidx[fi].assign(loaded_faces_[fi].vidx.begin(), loaded_faces_[fi].vidx.end());
+                }
             }
         } else {
             for (size_t fi = 0; fi < polys.size(); fi++) {
@@ -2830,7 +2907,10 @@ public:
                     DWORD ni = (DWORD)new_norms.size();
                     if (!new_norms.try_push_back(nn)) return E_OUTOFMEMORY;
                     if (!new_fd.try_push_back(vi) || !new_fd.try_push_back(ni)) return E_OUTOFMEMORY;
-                    if (fi < loaded_faces_.size()) new_loaded_nidx[fi].push_back(ni);
+                    if (fi < loaded_faces_.size()) {
+                        if (!tt::try_vec_grow(new_loaded_nidx[fi], new_loaded_nidx[fi].size() + 1)) return E_OUTOFMEMORY;
+                        new_loaded_nidx[fi].push_back(ni);
+                    }
                 }
             }
         }
@@ -2853,7 +2933,7 @@ public:
             if (i0 >= verts_.size()) return;
             for (size_t k = 1; k + 1 < poly.size(); k++) {
                 DWORD i1 = poly[k], i2 = poly[k + 1];
-                if (i1 < verts_.size() && i2 < verts_.size())
+                if (i1 < verts_.size() && i2 < verts_.size() && tt::try_vec_grow(out, out.size() + 1))
                     out.push_back({ verts_[i0], verts_[i1], verts_[i2], col, fidx });
             }
         };
@@ -2869,13 +2949,14 @@ public:
         bool had_norms = !norms_.empty();
         size_t pos = 0;
         ULONG fidx = 0;
+        std::vector<DWORD> poly;
         while (pos < face_data_.size()) {
             DWORD nv = face_data_[pos++];
             if (nv == 0) break;
             size_t step = had_norms ? 2u : 1u;
             if ((size_t)nv > (face_data_.size() - pos) / step) break;
-            std::vector<DWORD> poly;
-            poly.reserve(nv);
+            poly.clear();
+            if (!tt::try_vec_grow(poly, (size_t)nv)) break;
             for (DWORD k = 0; k < nv; k++) poly.push_back(face_data_[pos + (size_t)k * step]);
             emit_poly(poly, fidx++, color_);
             pos += (size_t)nv * step;
@@ -3276,7 +3357,11 @@ public:
                 D3DVECTOR_ np = ni < norms.size() ? norms[ni] : D3DVECTOR_{ 0.0f, 0.0f, 0.0f };
                 D3DVALUE tu = vi < uvs.size() ? uvs[vi].first : 0.0f;
                 D3DVALUE tv = vi < uvs.size() ? uvs[vi].second : 0.0f;
-                face->add_vert_norm(vp, np, tu, tv);
+                if (!face->add_vert_norm(vp, np, tu, tv)) {
+                    face->Release();
+                    for (auto *f : new_faces) f->Release();
+                    return finish(E_OUTOFMEMORY);
+                }
             }
             if (lf.mat_idx >= 0 && (size_t)lf.mat_idx < lmats.size()) {
                 face->SetColor(lmats[(size_t)lf.mat_idx].color);
@@ -3427,11 +3512,12 @@ public:
         {
             tt::ScopedLock l(st_.mu);
             if (!verts.try_copy_from(verts_) || !norms.try_copy_from(norms_) ||
-                !uvs.try_copy_from(uvs_) || !vcolors.try_copy_from(vcolors_)) {
+                !uvs.try_copy_from(uvs_) || !vcolors.try_copy_from(vcolors_) ||
+                !try_copy_loaded_faces(lfaces, loaded_faces_) ||
+                !tt::try_vec_grow(lmats, loaded_mats_.size())) {
                 oom = true;
             } else {
-                lfaces = loaded_faces_;
-                lmats = loaded_mats_;
+                lmats.assign(loaded_mats_.begin(), loaded_mats_.end());
                 for (auto &lm : lmats) { if (lm.mat) lm.mat->inc_ref(); if (lm.tex) lm.tex->inc(); }
                 def_color = color_; qual = quality_;
                 def_mat = mat_; if (def_mat) def_mat->inc();
@@ -3440,15 +3526,18 @@ public:
         }
         if (oom) { m->Release(); return E_OUTOFMEMORY; }
         auto emit_group = [&](const std::vector<const LoadedFace *> &gfaces, D3DCOLOR gcolor,
-                              tt::IUnknown *gmat, tt::IUnknown *gtex) {
-            if (gfaces.empty()) return;
+                              tt::IUnknown *gmat, tt::IUnknown *gtex) -> bool {
+            if (gfaces.empty()) return true;
             std::vector<D3DRMVERTEX_> gverts;
             std::unordered_map<uint64_t, unsigned> vmap;
             unsigned vpf = (unsigned)gfaces[0]->vidx.size();
             for (const auto *lf : gfaces) if (lf->vidx.size() != vpf) { vpf = 0; break; }
             std::vector<unsigned> fdata;
             for (const auto *lf : gfaces) {
-                if (vpf == 0) fdata.push_back((unsigned)lf->vidx.size());
+                if (vpf == 0) {
+                    if (!tt::try_vec_grow(fdata, fdata.size() + 1)) return false;
+                    fdata.push_back((unsigned)lf->vidx.size());
+                }
                 for (size_t k = 0; k < lf->vidx.size(); k++) {
                     DWORD vi = lf->vidx[k], ni = k < lf->nidx.size() ? lf->nidx[k] : vi;
                     uint64_t key = ((uint64_t)vi << 32) | ni;
@@ -3457,6 +3546,16 @@ public:
                     if (it != vmap.end()) {
                         local = it->second;
                     } else {
+                        size_t need_map = 64u;
+                        if (vmap.size() + 1 >= vmap.bucket_count()) {
+                            size_t bc = vmap.bucket_count() < 16u ? 16u : vmap.bucket_count();
+                            size_t rb = 0;
+                            if (!tt::checked_mul(bc, 3u * sizeof(void *), &rb) ||
+                                !tt::checked_add(need_map, rb, &need_map))
+                                return false;
+                        }
+                        if (!tt::try_alloc_probe(need_map) || !tt::try_vec_grow(gverts, gverts.size() + 1))
+                            return false;
                         local = (unsigned)gverts.size();
                         vmap.emplace(key, local);
                         D3DRMVERTEX_ vx = {};
@@ -3467,6 +3566,7 @@ public:
                         vx.color = vi < vcolors.size() ? vcolors[vi] : gcolor;
                         gverts.push_back(vx);
                     }
+                    if (!tt::try_vec_grow(fdata, fdata.size() + 1)) return false;
                     fdata.push_back(local);
                 }
             }
@@ -3479,21 +3579,47 @@ public:
                 if (gmat) m->SetGroupMaterial(gid, gmat);
                 if (gtex) m->SetGroupTexture(gid, gtex);
             }
+            return true;
         };
         if (!lfaces.empty()) {
             if (!lmats.empty()) {
-                for (int mi = (int)lmats.size() - 1; mi >= 0; mi--) {
+                for (int mi = (int)lmats.size() - 1; !oom && mi >= 0; mi--) {
                     std::vector<const LoadedFace *> gf;
-                    for (const auto &lf : lfaces) if (lf.mat_idx == mi) gf.push_back(&lf);
-                    emit_group(gf, lmats[(size_t)mi].color, lmats[(size_t)mi].mat, lmats[(size_t)mi].tex ? lmats[(size_t)mi].tex->obj : nullptr);
+                    for (const auto &lf : lfaces) {
+                        if (lf.mat_idx == mi) {
+                            if (!tt::try_vec_grow(gf, gf.size() + 1)) { oom = true; break; }
+                            gf.push_back(&lf);
+                        }
+                    }
+                    if (!oom && !emit_group(gf, lmats[(size_t)mi].color, lmats[(size_t)mi].mat, lmats[(size_t)mi].tex ? lmats[(size_t)mi].tex->obj : nullptr))
+                        oom = true;
                 }
-                std::vector<const LoadedFace *> unmat;
-                for (const auto &lf : lfaces) if (lf.mat_idx < 0 || (size_t)lf.mat_idx >= lmats.size()) unmat.push_back(&lf);
-                emit_group(unmat, def_color, def_mat ? def_mat->obj : nullptr, def_tex ? def_tex->obj : nullptr);
+                if (!oom) {
+                    std::vector<const LoadedFace *> unmat;
+                    for (const auto &lf : lfaces) {
+                        if (lf.mat_idx < 0 || (size_t)lf.mat_idx >= lmats.size()) {
+                            if (!tt::try_vec_grow(unmat, unmat.size() + 1)) { oom = true; break; }
+                            unmat.push_back(&lf);
+                        }
+                    }
+                    if (!oom && !emit_group(unmat, def_color, def_mat ? def_mat->obj : nullptr, def_tex ? def_tex->obj : nullptr))
+                        oom = true;
+                }
             } else {
                 std::vector<const LoadedFace *> gf;
-                for (const auto &lf : lfaces) gf.push_back(&lf);
-                emit_group(gf, def_color, def_mat ? def_mat->obj : nullptr, def_tex ? def_tex->obj : nullptr);
+                if (!tt::try_vec_grow(gf, lfaces.size())) oom = true;
+                else {
+                    for (const auto &lf : lfaces) gf.push_back(&lf);
+                    if (!emit_group(gf, def_color, def_mat ? def_mat->obj : nullptr, def_tex ? def_tex->obj : nullptr))
+                        oom = true;
+                }
+            }
+            if (oom) {
+                for (auto &lm : lmats) { if (lm.mat) lm.mat->Release(); if (lm.tex) lm.tex->dec(); }
+                if (def_mat) def_mat->dec();
+                if (def_tex) def_tex->dec();
+                m->Release();
+                return E_OUTOFMEMORY;
             }
         } else if (!verts.empty()) {
             D3DRMGROUPINDEX gid = 0;
@@ -3542,11 +3668,12 @@ public:
                 tt::ScopedLock l(b->st_.mu);
                 if (!c->verts_.try_copy_from(b->verts_) || !c->norms_.try_copy_from(b->norms_) ||
                     !c->uvs_.try_copy_from(b->uvs_) || !c->vcolors_.try_copy_from(b->vcolors_) ||
-                    !c->face_data_.try_copy_from(b->face_data_)) {
+                    !c->face_data_.try_copy_from(b->face_data_) ||
+                    !try_copy_loaded_faces(c->loaded_faces_, b->loaded_faces_) ||
+                    !tt::try_vec_grow(c->loaded_mats_, b->loaded_mats_.size())) {
                     oom = true;
                 } else {
-                    c->loaded_faces_ = b->loaded_faces_;
-                    c->loaded_mats_ = b->loaded_mats_;
+                    c->loaded_mats_.assign(b->loaded_mats_.begin(), b->loaded_mats_.end());
                     for (auto &lm : c->loaded_mats_) { if (lm.mat) lm.mat->inc_ref(); if (lm.tex) lm.tex->inc(); }
                     c->tex_ = b->tex_; if (c->tex_) c->tex_->inc();
                     c->mat_ = b->mat_; if (c->mat_) c->mat_->inc();
@@ -3563,7 +3690,7 @@ public:
                     D3DVECTOR_ np = ni < c->norms_.size() ? c->norms_[ni] : D3DVECTOR_{ 0.0f, 0.0f, 0.0f };
                     D3DVALUE tu = vi < c->uvs_.size() ? c->uvs_[vi].first : 0.0f;
                     D3DVALUE tv = vi < c->uvs_.size() ? c->uvs_[vi].second : 0.0f;
-                    face->add_vert_norm(vp, np, tu, tv);
+                    if (!face->add_vert_norm(vp, np, tu, tv)) { face->Release(); c->release(); return E_OUTOFMEMORY; }
                 }
                 if (lf.mat_idx >= 0 && (size_t)lf.mat_idx < c->loaded_mats_.size()) {
                     face->SetColor(c->loaded_mats_[(size_t)lf.mat_idx].color);
@@ -3571,7 +3698,7 @@ public:
                     if (c->loaded_mats_[(size_t)lf.mat_idx].tex) face->SetTexture(c->loaded_mats_[(size_t)lf.mat_idx].tex->obj);
                 }
                 ComBox<ID3DRMFace2> fb = adopt_com(static_cast<ID3DRMFace2 *>(face));
-                if (!fb) { c->release(); return E_OUTOFMEMORY; }
+                if (!fb || !tt::try_vec_grow(c->faces_, c->faces_.size() + 1)) { c->release(); return E_OUTOFMEMORY; }
                 c->faces_.push_back(std::move(fb));
             }
             HRESULT hr = c->qi(iid, out); c->release(); return hr;
@@ -3635,6 +3762,7 @@ public:
             ComBox<ID3DRMFace2> box = retain_com(f);
             if (!box) return E_OUTOFMEMORY;
             tt::ScopedLock l(b->st_.mu);
+            if (!tt::try_vec_grow(b->faces_, b->faces_.size() + 1)) return E_OUTOFMEMORY;
             b->faces_.push_back(std::move(box));
             return D3DRM_OK_;
         }
@@ -3707,7 +3835,11 @@ public:
             if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
             HeapVecPin<ComBox<ID3DRMFace2>> snap;
             if (!snap) return E_OUTOFMEMORY;
-            { tt::ScopedLock l(b->st_.mu); snap.vec() = b->faces_; }
+            {
+                tt::ScopedLock l(b->st_.mu);
+                if (!tt::try_vec_grow(snap.vec(), b->faces_.size())) return E_OUTOFMEMORY;
+                snap.vec().assign(b->faces_.begin(), b->faces_.end());
+            }
             return d3drm_make_array(IID_IDirect3DRMFaceArray_, snap.vec(), out);
         }
         HRESULT WINAPI GetVertices(DWORD *vc, D3DVECTOR_ *v, DWORD *nc, D3DVECTOR_ *n, DWORD *fdsz, DWORD *fd) override { return b->get_geom_impl(vc, v, nc, n, fdsz, fd); }
@@ -3747,7 +3879,13 @@ public:
             if (!f) return E_OUTOFMEMORY;
             ComBox<ID3DRMFace2> box = retain_com(static_cast<ID3DRMFace2 *>(f));
             if (!box) { f->Release(); return E_OUTOFMEMORY; }
-            { tt::ScopedLock l(b->st_.mu); b->faces_.push_back(std::move(box)); }
+            bool oom = false;
+            {
+                tt::ScopedLock l(b->st_.mu);
+                if (!tt::try_vec_grow(b->faces_, b->faces_.size() + 1)) oom = true;
+                else b->faces_.push_back(std::move(box));
+            }
+            if (oom) { box.reset(); f->Release(); return E_OUTOFMEMORY; }
             *out = f;
             return D3DRM_OK_;
         }
@@ -4122,7 +4260,12 @@ public:
 };
 
 static std::vector<D3DRMMeshBuilder *> g_live_builders;
-void D3DRMMeshBuilder::track_builder(D3DRMMeshBuilder *b) { tt::ScopedLock l(g_d3drm_lock); g_live_builders.push_back(b); }
+void D3DRMMeshBuilder::track_builder(D3DRMMeshBuilder *b)
+{
+    tt::ScopedLock l(g_d3drm_lock);
+    if (tt::try_vec_grow(g_live_builders, g_live_builders.size() + 1))
+        g_live_builders.push_back(b);
+}
 void D3DRMMeshBuilder::untrack_builder(D3DRMMeshBuilder *b)
 {
     g_live_builders.erase(std::remove(g_live_builders.begin(), g_live_builders.end(), b), g_live_builders.end());
@@ -4409,7 +4552,10 @@ public:
         tt::ScopedLock l(st_.mu);
         bool exists = false;
         for (auto &e : lights_) if (e && e.get() == lt) { exists = true; break; }
-        if (!exists) lights_.push_back(std::move(box));
+        if (!exists) {
+            if (!tt::try_vec_grow(lights_, lights_.size() + 1)) return E_OUTOFMEMORY;
+            lights_.push_back(std::move(box));
+        }
         return D3DRM_OK_;
     }
     HRESULT del_light(ID3DRMLight *lt)
@@ -4434,7 +4580,10 @@ public:
         tt::ScopedLock l(st_.mu);
         bool exists = false;
         for (auto &e : visuals_) if (e && e.get() == vis) { exists = true; break; }
-        if (!exists) visuals_.push_back(std::move(box));
+        if (!exists) {
+            if (!tt::try_vec_grow(visuals_, visuals_.size() + 1)) return E_OUTOFMEMORY;
+            visuals_.push_back(std::move(box));
+        }
         return D3DRM_OK_;
     }
     HRESULT del_visual(tt::IUnknown *vis)
@@ -4494,6 +4643,7 @@ public:
         std::vector<tt::IUnknown *> items;
         {
             tt::ScopedLock l(g_d3drm_lock);
+            if (!tt::try_vec_grow(items, children_.size())) return E_OUTOFMEMORY;
             for (auto *c : children_) {
                 if (c->st_.try_addref()) items.push_back(&c->i2);
             }
@@ -4508,7 +4658,11 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
         HeapVecPin<ComBox<ID3DRMLight>> snap;
         if (!snap) return E_OUTOFMEMORY;
-        { tt::ScopedLock l(st_.mu); snap.vec() = lights_; }
+        {
+            tt::ScopedLock l(st_.mu);
+            if (!tt::try_vec_grow(snap.vec(), lights_.size())) return E_OUTOFMEMORY;
+            snap.vec().assign(lights_.begin(), lights_.end());
+        }
         return d3drm_make_array(IID_IDirect3DRMLightArray_, snap.vec(), out);
     }
     HRESULT get_parent(tt::IUnknown **out, bool v3)
@@ -4645,7 +4799,8 @@ public:
                     for (int c = 0; c < 3; c++)
                         xform_[r][c] = cur[r][0] * rm[0][c] + cur[r][1] * rm[1][c] + cur[r][2] * rm[2][c];
             }
-            *cbs = move_cbs_;
+            if (tt::try_vec_grow(*cbs, move_cbs_.size()))
+                cbs->assign(move_cbs_.begin(), move_cbs_.end());
         }
         tt::UnwindUndo cbs_undo(cbs, [](void *p) { delete static_cast<std::vector<MoveCb> *>(p); });
         tt::UnwindUndo kids_undo(kids, [](void *p) {
@@ -4658,8 +4813,10 @@ public:
         delete cbs;
         {
             tt::ScopedLock l(g_d3drm_lock);
-            for (auto *k : children_) {
-                if (k->st_.try_addref()) kids->push_back(k);
+            if (tt::try_vec_grow(*kids, children_.size())) {
+                for (auto *k : children_) {
+                    if (k->st_.try_addref()) kids->push_back(k);
+                }
             }
         }
         for (size_t i = 0; i < kids->size(); i++) {
@@ -4876,7 +5033,11 @@ public:
             if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
             HeapVecPin<ComBox<tt::IUnknown>> snap;
             if (!snap) return E_OUTOFMEMORY;
-            { tt::ScopedLock l(f->st_.mu); snap.vec() = f->visuals_; }
+            {
+                tt::ScopedLock l(f->st_.mu);
+                if (!tt::try_vec_grow(snap.vec(), f->visuals_.size())) return E_OUTOFMEMORY;
+                snap.vec().assign(f->visuals_.begin(), f->visuals_.end());
+            }
             return d3drm_make_array(IID_IDirect3DRMVisualArray_, snap.vec(), out);
         }
         HRESULT WINAPI GetTextureTopology(BOOL *wu, BOOL *wv) override
@@ -4981,7 +5142,10 @@ public:
         HRESULT WINAPI AddMoveCallback2(D3DRMFRAMEMOVECALLBACK_ cb, void *ctx, DWORD flags) override
         {
             if (!cb) return D3DRMERR_BADVALUE_;
-            tt::ScopedLock l(f->st_.mu); f->move_cbs_.push_back({ cb, ctx, flags, false }); return D3DRM_OK_;
+            tt::ScopedLock l(f->st_.mu);
+            if (!tt::try_vec_grow(f->move_cbs_, f->move_cbs_.size() + 1)) return E_OUTOFMEMORY;
+            f->move_cbs_.push_back({ cb, ctx, flags, false });
+            return D3DRM_OK_;
         }
         HRESULT WINAPI GetBox(D3DRMBOX_ *box) override
         {
@@ -5053,7 +5217,8 @@ public:
             if (!snap) return E_OUTOFMEMORY;
             {
                 tt::ScopedLock l(f->st_.mu);
-                snap.vec() = f->visuals_;
+                if (!tt::try_vec_grow(snap.vec(), f->visuals_.size())) return E_OUTOFMEMORY;
+                snap.vec().assign(f->visuals_.begin(), f->visuals_.end());
             }
             tt::CallRefs refs;
             HeapVecPin<D3DRMPickEntry> hits;
@@ -5089,7 +5254,8 @@ public:
             {
                 tt::ScopedLock l(f->st_.mu);
                 memcpy(m, f->xform_, sizeof(m));
-                fname = f->st_.name;
+                if (!tt::try_str_reserve(fname, f->st_.name.size())) return E_OUTOFMEMORY;
+                fname.assign(f->st_.name);
             }
             std::string text;
             text.reserve(fname.size() + 320);
@@ -5121,7 +5287,10 @@ public:
         HRESULT WINAPI AddMoveCallback(D3DRMFRAMEMOVECALLBACK_ cb, void *ctx, DWORD fl) override
         {
             if (!cb) return D3DRMERR_BADVALUE_;
-            tt::ScopedLock l(f->st_.mu); f->move_cbs_.push_back({ cb, ctx, fl, true }); return D3DRM_OK_;
+            tt::ScopedLock l(f->st_.mu);
+            if (!tt::try_vec_grow(f->move_cbs_, f->move_cbs_.size() + 1)) return E_OUTOFMEMORY;
+            f->move_cbs_.push_back({ cb, ctx, fl, true });
+            return D3DRM_OK_;
         }
         HRESULT WINAPI AddTransform(DWORD c, D3DRMMATRIX4D_ m) override { return f->add_xform(c, m); }
         HRESULT WINAPI AddTranslation(DWORD c, D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return f->add_translation(c, x, y, z); }
@@ -5146,7 +5315,11 @@ public:
             if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG;
             HeapVecPin<ComBox<tt::IUnknown>> snap;
             if (!snap) return E_OUTOFMEMORY;
-            { tt::ScopedLock l(f->st_.mu); snap.vec() = f->visuals_; }
+            {
+                tt::ScopedLock l(f->st_.mu);
+                if (!tt::try_vec_grow(snap.vec(), f->visuals_.size())) return E_OUTOFMEMORY;
+                snap.vec().assign(f->visuals_.begin(), f->visuals_.end());
+            }
             DWORD k = (DWORD)snap.vec().size();
             if (vis) {
                 DWORD avail = 0;
@@ -5288,7 +5461,12 @@ public:
 };
 
 static std::vector<D3DRMFrame *> g_live_frames;
-void D3DRMFrame::track_frame(D3DRMFrame *f) { tt::ScopedLock l(g_d3drm_lock); g_live_frames.push_back(f); }
+void D3DRMFrame::track_frame(D3DRMFrame *f)
+{
+    tt::ScopedLock l(g_d3drm_lock);
+    if (tt::try_vec_grow(g_live_frames, g_live_frames.size() + 1))
+        g_live_frames.push_back(f);
+}
 void D3DRMFrame::untrack_frame(D3DRMFrame *f)
 {
     /* Caller holds g_d3drm_lock. */
@@ -5671,6 +5849,7 @@ class D3DRM_D3DDevice1 final {
         if (!b) return E_OUTOFMEMORY;
         tt::ScopedLock l(mu_);
         for (const auto &e : vps_) if (e && e.get() == u) return S_OK;
+        if (!tt::try_vec_grow(vps_, vps_.size() + 1)) return E_OUTOFMEMORY;
         vps_.push_back(std::move(b));
         return S_OK;
     }
@@ -6581,6 +6760,7 @@ public:
         if (!b) return E_OUTOFMEMORY;
         tt::ScopedLock l(mu_);
         for (const auto &e : lights_) if (e && e.get() == lt) return S_OK;
+        if (!tt::try_vec_grow(lights_, lights_.size() + 1)) return E_OUTOFMEMORY;
         lights_.push_back(std::move(b));
         return S_OK;
     }
@@ -6825,7 +7005,8 @@ public:
         {
             tt::ScopedLock l(f->st_.mu);
             memcpy(local, f->xform_, sizeof local);
-            vis_snap = f->visuals_;
+            if (tt::try_vec_grow(vis_snap, f->visuals_.size()))
+                vis_snap.assign(f->visuals_.begin(), f->visuals_.end());
         }
         mat_mul(world, local, parent_m);
         for (const auto &v : vis_snap) {
@@ -6835,6 +7016,7 @@ public:
             std::vector<D3DRMMeshBuilder::RawTri> rts;
             mb->collect_triangles(rts);
             for (const auto &t : rts) {
+                if (!tt::try_vec_grow(out, out.size() + 1)) break;
                 mb->addref();
                 f->addref();
                 out.push_back({ vec_transform(world, t.v0), vec_transform(world, t.v1), vec_transform(world, t.v2),
@@ -6845,7 +7027,9 @@ public:
         std::vector<D3DRMFrame *> kids;
         {
             tt::ScopedLock l(g_d3drm_lock);
-            for (auto *c : f->children_) if (c->st_.try_addref()) kids.push_back(c);
+            if (tt::try_vec_grow(kids, f->children_.size())) {
+                for (auto *c : f->children_) if (c->st_.try_addref()) kids.push_back(c);
+            }
         }
         for (auto *c : kids) {
             collect_scene_tris(c, world, out);
@@ -7130,6 +7314,7 @@ public:
                 dev_obj_ = nullptr;
             }
             if (st_.ref.load(std::memory_order_acquire) > 0 && d) {
+                if (!tt::try_vec_grow(d->viewports_, d->viewports_.size() + 1)) return E_OUTOFMEMORY;
                 dev_obj_ = d;
                 d->viewports_.push_back(this);
                 attached_dev = true;
@@ -7389,7 +7574,12 @@ public:
 };
 
 static std::vector<D3DRMDevice *> g_live_devices;
-void D3DRMDevice::track_device(D3DRMDevice *d) { tt::ScopedLock l(g_d3drm_lock); g_live_devices.push_back(d); }
+void D3DRMDevice::track_device(D3DRMDevice *d)
+{
+    tt::ScopedLock l(g_d3drm_lock);
+    if (tt::try_vec_grow(g_live_devices, g_live_devices.size() + 1))
+        g_live_devices.push_back(d);
+}
 void D3DRMDevice::untrack_device(D3DRMDevice *d)
 {
     /* Caller holds g_d3drm_lock. */
@@ -7421,6 +7611,7 @@ HRESULT D3DRMDevice::get_viewports_impl(ID3DRMArray **out)
     std::vector<tt::IUnknown *> items;
     {
         tt::ScopedLock l(g_d3drm_lock);
+        if (!tt::try_vec_grow(items, viewports_.size())) return E_OUTOFMEMORY;
         for (auto *vp : viewports_) {
             if (vp->st_.try_addref()) items.push_back(&vp->i1);
         }
@@ -7534,7 +7725,17 @@ public:
         *out = nullptr;
         auto *a = new (std::nothrow) D3DRMAnimation();
         if (!a) return E_OUTOFMEMORY;
-        { tt::ScopedLock l(st_.mu); a->opts_ = opts_; a->keys_ = keys_; }
+        bool oom = false;
+        {
+            tt::ScopedLock l(st_.mu);
+            if (!tt::try_vec_grow(a->keys_, keys_.size())) {
+                oom = true;
+            } else {
+                a->opts_ = opts_;
+                a->keys_.assign(keys_.begin(), keys_.end());
+            }
+        }
+        if (oom) { a->Release(); return E_OUTOFMEMORY; }
         HRESULT hr = a->QueryInterface(iid, out); a->Release(); return hr;
     }
     D3DRM_OBJ_METHODS(st_, this)
@@ -7543,17 +7744,23 @@ public:
     {
         if (!q || !tt_mem_readable(q, sizeof *q)) return E_INVALIDARG;
         D3DRMANIMATIONKEY_ k = {}; k.dwSize = sizeof k; k.dwKeyType = D3DRMANIMATION_ROTATEKEY_; k.dvTime = t; k.dqRotateKey = *q;
-        tt::ScopedLock l(st_.mu); k.dwID = next_id_++; keys_.push_back(k); return D3DRM_OK_;
+        tt::ScopedLock l(st_.mu);
+        if (!tt::try_vec_grow(keys_, keys_.size() + 1)) return E_OUTOFMEMORY;
+        k.dwID = next_id_++; keys_.push_back(k); return D3DRM_OK_;
     }
     HRESULT WINAPI AddPositionKey(D3DVALUE t, D3DVALUE x, D3DVALUE y, D3DVALUE z) override
     {
         D3DRMANIMATIONKEY_ k = {}; k.dwSize = sizeof k; k.dwKeyType = D3DRMANIMATION_POSITIONKEY_; k.dvTime = t; k.dvPositionKey = { x, y, z };
-        tt::ScopedLock l(st_.mu); k.dwID = next_id_++; keys_.push_back(k); return D3DRM_OK_;
+        tt::ScopedLock l(st_.mu);
+        if (!tt::try_vec_grow(keys_, keys_.size() + 1)) return E_OUTOFMEMORY;
+        k.dwID = next_id_++; keys_.push_back(k); return D3DRM_OK_;
     }
     HRESULT WINAPI AddScaleKey(D3DVALUE t, D3DVALUE x, D3DVALUE y, D3DVALUE z) override
     {
         D3DRMANIMATIONKEY_ k = {}; k.dwSize = sizeof k; k.dwKeyType = D3DRMANIMATION_SCALEKEY_; k.dvTime = t; k.dvScaleKey = { x, y, z };
-        tt::ScopedLock l(st_.mu); k.dwID = next_id_++; keys_.push_back(k); return D3DRM_OK_;
+        tt::ScopedLock l(st_.mu);
+        if (!tt::try_vec_grow(keys_, keys_.size() + 1)) return E_OUTOFMEMORY;
+        k.dwID = next_id_++; keys_.push_back(k); return D3DRM_OK_;
     }
     HRESULT WINAPI DeleteKey(D3DVALUE t) override
     {
@@ -7595,6 +7802,7 @@ public:
         if (!k || !tt_mem_readable(k, sizeof *k) || k->dwSize != sizeof *k) return D3DRMERR_BADVALUE_;
         D3DRMANIMATIONKEY_ kv = *k;
         tt::ScopedLock l(st_.mu);
+        if (!tt::try_vec_grow(keys_, keys_.size() + 1)) return E_OUTOFMEMORY;
         if (!kv.dwID) kv.dwID = next_id_++;
         keys_.push_back(kv);
         return D3DRM_OK_;
@@ -7614,7 +7822,12 @@ public:
         std::vector<D3DRMANIMATIONKEY_> hit;
         {
             tt::ScopedLock l(st_.mu);
-            for (const auto &k : keys_) if (k.dvTime >= tmin && k.dvTime <= tmax) hit.push_back(k);
+            for (const auto &k : keys_) {
+                if (k.dvTime >= tmin && k.dvTime <= tmax) {
+                    if (!tt::try_vec_grow(hit, hit.size() + 1)) return E_OUTOFMEMORY;
+                    hit.push_back(k);
+                }
+            }
         }
         if (out) {
             DWORD n = std::min((DWORD)hit.size(), want);
@@ -7680,7 +7893,10 @@ public:
         tt::ScopedLock l(st_.mu);
         bool exists = false;
         for (auto &e : anims_) if (e && e.get() == a) { exists = true; break; }
-        if (!exists) anims_.push_back(std::move(box));
+        if (!exists) {
+            if (!tt::try_vec_grow(anims_, anims_.size() + 1)) return E_OUTOFMEMORY;
+            anims_.push_back(std::move(box));
+        }
         return D3DRM_OK_;
     }
     HRESULT WINAPI Load(void *src, void *oid, D3DRMLOADOPTIONS fl, void *, void *, tt::IUnknown *) override
@@ -7726,7 +7942,11 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
         HeapVecPin<ComBox<tt::IUnknown>> snap;
         if (!snap) return E_OUTOFMEMORY;
-        { tt::ScopedLock l(st_.mu); snap.vec() = anims_; }
+        {
+            tt::ScopedLock l(st_.mu);
+            if (!tt::try_vec_grow(snap.vec(), anims_.size())) return E_OUTOFMEMORY;
+            snap.vec().assign(anims_.begin(), anims_.end());
+        }
         return d3drm_make_array(IID_IDirect3DRMAnimationArray_, snap.vec(), out);
     }
 };
@@ -7970,7 +8190,18 @@ public:
         *out = nullptr;
         auto *c = new (std::nothrow) D3DRMClippedVisual();
         if (!c) return E_OUTOFMEMORY;
-        { tt::ScopedLock l(st_.mu); c->visual_ = visual_; c->planes_ = planes_; c->next_id_ = next_id_; }
+        bool oom = false;
+        {
+            tt::ScopedLock l(st_.mu);
+            if (!tt::try_vec_grow(c->planes_, planes_.size())) {
+                oom = true;
+            } else {
+                c->visual_ = visual_;
+                c->planes_.assign(planes_.begin(), planes_.end());
+                c->next_id_ = next_id_;
+            }
+        }
+        if (oom) { c->Release(); return E_OUTOFMEMORY; }
         HRESULT hr = c->QueryInterface(iid, out); c->Release(); return hr;
     }
     D3DRM_OBJ_METHODS(st_, this)
@@ -7991,6 +8222,7 @@ public:
         DWORD pid = 0;
         {
             tt::ScopedLock l(st_.mu);
+            if (!tt::try_vec_grow(planes_, planes_.size() + 1)) return E_OUTOFMEMORY;
             pid = next_id_++;
             planes_.push_back({ pid, p, n });
         }
@@ -8016,7 +8248,7 @@ public:
             total = (DWORD)planes_.size();
             if (ids) {
                 DWORD n = std::min(want, total);
-                snap.reserve(n);
+                if (!tt::try_vec_grow(snap, (size_t)n)) return E_OUTOFMEMORY;
                 for (DWORD i = 0; i < n; ++i) snap.push_back(planes_[i].id);
             }
         }
@@ -8248,15 +8480,19 @@ public:
     {
         tt::ScopedLock l(g_d3drm_lock);
         if (d->owner_) d->detach_owner_locked();
-        d->owner_ = this;
-        devices_.push_back(d);
+        if (tt::try_vec_grow(devices_, devices_.size() + 1)) {
+            d->owner_ = this;
+            devices_.push_back(d);
+        }
     }
     void attach_texture(D3DRMTexture *t)
     {
         tt::ScopedLock l(g_d3drm_lock);
         if (t->creator_) t->detach_creator_locked();
-        t->creator_ = this;
-        textures_.push_back(t);
+        if (tt::try_vec_grow(textures_, textures_.size() + 1)) {
+            t->creator_ = this;
+            textures_.push_back(t);
+        }
     }
     bool try_addref_i1()
     {
@@ -8608,7 +8844,11 @@ public:
         if (!sz || !tt_mem_writable(sz, 4)) return E_INVALIDARG;
         DWORD cap = *sz;
         std::string snap;
-        { tt::ScopedLock l(mu_); snap = search_path_; }
+        {
+            tt::ScopedLock l(mu_);
+            if (!tt::try_str_reserve(snap, search_path_.size())) return E_OUTOFMEMORY;
+            snap.assign(search_path_);
+        }
         DWORD req = (DWORD)(snap.size() + 1);
         if (out) {
             if (cap < req || !tt_mem_writable(out, req)) return E_INVALIDARG;
@@ -8624,6 +8864,7 @@ public:
         std::vector<tt::IUnknown *> items;
         {
             tt::ScopedLock l(g_d3drm_lock);
+            if (!tt::try_vec_grow(items, devices_.size())) return E_OUTOFMEMORY;
             for (auto *d : devices_) {
                 if (d->st_.try_addref()) items.push_back(&d->i3);
             }
@@ -8643,6 +8884,7 @@ public:
             bool found = false;
             for (auto &c : clients_) if (tt_guid_eq(c.first, g)) { cid = c.second; found = true; break; }
             if (!found) {
+                if (!tt::try_vec_grow(clients_, clients_.size() + 1)) return E_OUTOFMEMORY;
                 cid = next_client_id_++;
                 clients_.push_back({ g, cid });
             }
