@@ -261,6 +261,9 @@ static void *(*v_real_dlopen)(const char *, int);
 static int (*v_real_prctl)(int, unsigned long, unsigned long, unsigned long, unsigned long);
 static int v19_armed, v19_pre_pe, v19_prctl3, v19_ntdll_hdr, v19_k32_hdr;
 static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi;
+static uintptr_t v19_res_addr;
+static size_t v19_res_len;
+static int v19_res_orig, v19_res_p3;
 static __thread int v19_in_hook;
 
 __attribute__((constructor)) static void v19_init(void)
@@ -386,21 +389,23 @@ void *dlopen(const char *path, int flags)
         if (pl >= 21 && !strcmp(path + pl - 21, "/x86_64-unix/ntdll.so")) {
             int wine_main = dlsym(h, "__wine_main") != NULL;
             int has_ntmmap = dlsym(h, "__tt_ntdll_mmap") != NULL;
+            int has_wsc = dlsym(h, "wine_server_call") != NULL;
             struct v19_phdr_res pr = { 0, 0, 0, 0, 0, 0, 0, 0 };
             dl_iterate_phdr(v19_check_ntdll_phdr, &pr);
             int pre_pe = __atomic_load_n(&v19_pre_pe, __ATOMIC_ACQUIRE);
             int strict_p5 = getenv("TT_V19_STRICT_P5") != NULL;
-            int ok_p5 = !strict_p5 || (pr.is_libwine && pr.rx_lo >= 0x80000000000ULL && has_ntmmap);
+            int strict_p6 = getenv("TT_V19_STRICT_P6") != NULL;
+            int ok_p5 = (!strict_p5 && !strict_p6) || (pr.is_libwine && pr.rx_lo >= 0x80000000000ULL && has_ntmmap && (!strict_p6 || has_wsc));
             char line[256];
             if (pr.found && pr.has_pfx && wine_main && pr.has_libc && !pr.has_stdcxx && pr.has_textrel == 0 && pre_pe == 0 && ok_p5) {
                 __atomic_store_n(&v19_ntso_rx_lo, pr.rx_lo, __ATOMIC_RELEASE);
                 __atomic_store_n(&v19_ntso_rx_hi, pr.rx_hi, __ATOMIC_RELEASE);
                 __atomic_store_n(&v19_armed, 1, __ATOMIC_RELEASE);
-                snprintf(line, sizeof line, "V19_ARMED ntdll.so pfx=1 wine_main=1 libc=1 stdcxx=0 pre_pe=0 libwine=%d ntmmap=%d rx_lo=0x%lx\n",
-                         pr.is_libwine, has_ntmmap, (unsigned long)pr.rx_lo);
+                snprintf(line, sizeof line, "V19_ARMED ntdll.so pfx=1 wine_main=1 libc=1 stdcxx=0 pre_pe=0 libwine=%d ntmmap=%d wsc=%d rx_lo=0x%lx\n",
+                         pr.is_libwine, has_ntmmap, has_wsc, (unsigned long)pr.rx_lo);
             } else {
-                snprintf(line, sizeof line, "V19_REJECT ntdll.so found=%d pfx=%d wine_main=%d libc=%d stdcxx=%d textrel=%d pre_pe=%d libwine=%d ntmmap=%d\n",
-                         pr.found, pr.has_pfx, wine_main, pr.has_libc, pr.has_stdcxx, pr.has_textrel, pre_pe, pr.is_libwine, has_ntmmap);
+                snprintf(line, sizeof line, "V19_REJECT ntdll.so found=%d pfx=%d wine_main=%d libc=%d stdcxx=%d textrel=%d pre_pe=%d libwine=%d ntmmap=%d wsc=%d\n",
+                         pr.found, pr.has_pfx, wine_main, pr.has_libc, pr.has_stdcxx, pr.has_textrel, pre_pe, pr.is_libwine, has_ntmmap, has_wsc);
             }
             v19_log_line(logp, line);
         }
@@ -451,9 +456,32 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
     void *ret = v_real_mmap
         ? v_real_mmap(addr, len, prot, flags, fd, off)
         : (void *)syscall(SYS_mmap, addr, len, prot, flags, fd, off);
-    if (ret == MAP_FAILED || fd < 0 || v19_in_hook) return ret;
+    if (ret == MAP_FAILED || v19_in_hook) return ret;
     const char *logp = getenv("TT_V19_LOG");
     if (!logp) return ret;
+    if (fd < 0) {
+        if (prot == PROT_NONE &&
+            (flags & (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED)) == (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) &&
+            __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE)) {
+            uintptr_t rx_lo = __atomic_load_n(&v19_ntso_rx_lo, __ATOMIC_ACQUIRE);
+            uintptr_t rx_hi = __atomic_load_n(&v19_ntso_rx_hi, __ATOMIC_ACQUIRE);
+            if (rx_lo && retaddr >= rx_lo && retaddr < rx_hi) {
+                v19_in_hook = 1;
+                int orig = syscall(SYS_gettid) == getpid();
+                int p3 = __atomic_load_n(&v19_prctl3, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&v19_res_addr, (uintptr_t)ret, __ATOMIC_RELEASE);
+                __atomic_store_n(&v19_res_len, len, __ATOMIC_RELEASE);
+                __atomic_store_n(&v19_res_orig, orig, __ATOMIC_RELEASE);
+                __atomic_store_n(&v19_res_p3, p3, __ATOMIC_RELEASE);
+                char rline[192];
+                snprintf(rline, sizeof rline, "V19_RESERVE addr=0x%lx len=0x%lx caller_ntso=1 prot=%d fixed=1 orig=%d p3=%d\n",
+                         (unsigned long)(uintptr_t)ret, (unsigned long)len, prot, orig, p3);
+                v19_log_line(logp, rline);
+                v19_in_hook = 0;
+            }
+        }
+        return ret;
+    }
     v19_in_hook = 1;
     char fdpath[64], linkbuf[512];
     snprintf(fdpath, sizeof fdpath, "/proc/self/fd/%d", fd);
@@ -492,20 +520,40 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                 snprintf(want_lw, sizeof want_lw, "/lib/wine/x86_64-windows/%s", dll);
                 size_t wlen = strlen(want_lw);
                 int libwine = ((size_t)rl >= wlen && strncasecmp(linkbuf + (size_t)rl - wlen, want_lw, wlen) == 0) ? 1 : 0;
-                snprintf(line, sizeof line, "V19_MMAP %s off=0x%lx len=0x%lx caller_ntso=%d libwine=%d prot=%d fixed=%d orig=%d p3=%d pidfile=%d gs=%d\n",
-                         dll, (unsigned long)off, (unsigned long)len, caller_ntso, libwine, prot, fixed, orig, p3, pidfile, gs_ok);
+                uintptr_t res_addr = __atomic_load_n(&v19_res_addr, __ATOMIC_ACQUIRE);
+                size_t res_len = __atomic_load_n(&v19_res_len, __ATOMIC_ACQUIRE);
+                int res_ok = 0;
+                if (res_addr && __atomic_load_n(&v19_res_orig, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&v19_res_p3, __ATOMIC_ACQUIRE)) {
+                    if (off == 0 && (uintptr_t)ret == res_addr && len >= 0x1000 && (prot & PROT_READ)) {
+                        uint32_t pe_off = *(const uint32_t *)((const uint8_t *)ret + 0x3c);
+                        if (pe_off + 0x54u <= len) {
+                            uint32_t soi = *(const uint32_t *)((const uint8_t *)ret + pe_off + 0x50);
+                            if (soi && res_len == (size_t)soi) res_ok = 1;
+                        }
+                    } else if (off > 0 && (uintptr_t)ret >= res_addr &&
+                               (uintptr_t)ret - res_addr <= res_len &&
+                               len <= res_len - ((uintptr_t)ret - res_addr)) {
+                        res_ok = 1;
+                    }
+                }
+                snprintf(line, sizeof line, "V19_MMAP %s off=0x%lx len=0x%lx res=%d caller_ntso=%d libwine=%d prot=%d fixed=%d orig=%d p3=%d pidfile=%d gs=%d\n",
+                         dll, (unsigned long)off, (unsigned long)len, res_ok, caller_ntso, libwine, prot, fixed, orig, p3, pidfile, gs_ok);
                 v19_log_line(logp, line);
                 int strict_p5 = getenv("TT_V19_STRICT_P5") != NULL;
-                int p5_gate = !strict_p5 || (caller_ntso && libwine);
-                int hdr_rw = (off == 0 && fixed &&
-                              (prot & (PROT_READ | PROT_WRITE)) == (PROT_READ | PROT_WRITE) && (prot & PROT_EXEC) == 0);
-                if (hdr_rw && orig && p3 && pidfile && gs_ok && p5_gate) {
+                int strict_p6 = getenv("TT_V19_STRICT_P6") != NULL;
+                int p5_gate = (!strict_p5 && !strict_p6) || (caller_ntso && libwine);
+                int p6_gate = !strict_p6 || (res_ok && (prot & PROT_EXEC) != 0);
+                int rwx_ok = (prot & (PROT_READ | PROT_WRITE)) == (PROT_READ | PROT_WRITE) &&
+                             (!strict_p6 || (prot & PROT_EXEC) != 0);
+                int hdr_ok = (off == 0 && fixed && rwx_ok);
+                if (hdr_ok && orig && p3 && pidfile && gs_ok && p5_gate && p6_gate) {
                     if (!strcmp(dll, "ntdll.dll")) __atomic_store_n(&v19_ntdll_hdr, 1, __ATOMIC_RELEASE);
                     else if (!strcmp(dll, "kernel32.dll")) __atomic_store_n(&v19_k32_hdr, 1, __ATOMIC_RELEASE);
                 }
                 const char *target = getenv("TT_V19_TARGET");
-                if (target && orig && p3 && pidfile && gs_ok && p5_gate) {
-                    if (!strcmp(target, "proton") && hdr_rw) {
+                if (target && orig && p3 && pidfile && gs_ok && p5_gate && p6_gate) {
+                    if (!strcmp(target, "proton") && hdr_ok) {
                         /* Real GE-Proton EAC v1.9.0 trigger order: patch ntdll inside kernel32.dll header mmap,
                          * then patch kernel32!GetProcAddress inside kernelbase.dll header mmap. */
                         if (!strcmp(dll, "kernel32.dll") && __atomic_load_n(&v19_ntdll_hdr, __ATOMIC_ACQUIRE)) {
@@ -525,8 +573,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                                 v19_log_line(logp, line);
                             }
                         }
-                    } else if (off == 0x1000 && fixed &&
-                               (prot & (PROT_READ | PROT_WRITE)) == (PROT_READ | PROT_WRITE) && (prot & PROT_EXEC) == 0) {
+                    } else if (off == 0x1000 && fixed && rwx_ok) {
                         const char *want_sym = NULL;
                         void *dst_fn = NULL;
                         void **tail_out = NULL;

@@ -5697,15 +5697,16 @@ void tt_builtin_log_core_file_back_paths(void)
         if (r.path[0]) tt_log("file-back: %s.dll -> %s\n", r.name, r.path);
 }
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);   /* unixlib.cpp */
-/* Map [0, map_len) from fd per section with PROT_READ|PROT_WRITE (matching Wine virtual.c map_pe_header +
- * map_file_into_view), restore live header/IAT/saved .text pages, then tighten to RO / RX via mprotect(). */
+/* When ntdll.so is preloaded (EOS EAC), reserve [0, SizeOfImage) with PROT_NONE (preserving live .data); map
+ * [0, map_len) from fd per section with PROT_READ|PROT_WRITE|PROT_EXEC (matching Wine virtual.c map_view +
+ * map_pe_header + map_file_into_view), restore live header/IAT/saved .text pages, then tighten via mprotect(). */
 static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_t map_len, int fd,
                                    const uint8_t hdr[0x1000], uint32_t iat_lo, const uint64_t *iat_vals,
                                    const std::vector<saved_text_page> &saved_text, int *err_out)
 {
     if ((LAZY_TEXT_AT & 0xFFFu) != 0 || (L.text_end & 0xFFFu) != 0 ||
-        (L.dir_rva & 0xFFFu) != 0 || (map_len & 0xFFFu) != 0 ||
-        L.text_end <= LAZY_TEXT_AT || L.dir_rva != L.text_end || map_len <= L.dir_rva) {
+        (L.dir_rva & 0xFFFu) != 0 || (map_len & 0xFFFu) != 0 || (L.size & 0xFFFu) != 0 ||
+        L.text_end <= LAZY_TEXT_AT || L.dir_rva != L.text_end || map_len <= L.dir_rva || L.size < map_len) {
         if (err_out) *err_out = EINVAL;
         return false;
     }
@@ -5714,26 +5715,112 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
     uint8_t *const p_ro  = base + L.dir_rva;
     const size_t txt_len = (size_t)(L.text_end - LAZY_TEXT_AT);
     const size_t ro_len  = map_len - L.dir_rva;
+    const size_t data_len = L.size - map_len;
     /* Route through ntdll.so's __tt_ntdll_mmap when preloaded so libc!mmap return address stays inside ntdll.so (EOS EAC). */
-    auto map_fn = tt_unixlib_ntdll_mmap();
-    if (!map_fn) map_fn = mmap;
+    auto nt_mmap = tt_unixlib_ntdll_mmap();
+    auto map_fn = nt_mmap ? nt_mmap : mmap;
+    const bool do_reserve = (nt_mmap != nullptr);
 
-    if (map_fn(p_hdr, 0x1000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0) != p_hdr) {
+    if (do_reserve) {
+        /* Match Wine map_view() PROT_NONE reservation before map_pe_header(); snapshot live .data across full L.size. */
+        std::unique_ptr<uint8_t[]> saved_data;
+        size_t res_len = map_len;
+        if (data_len) {
+            saved_data.reset(new (std::nothrow) uint8_t[data_len]);
+            if (saved_data) {
+                memcpy(saved_data.get(), base + map_len, data_len);
+                res_len = L.size;
+            }
+        }
+        if (map_fn(base, res_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != base) {
+            if (err_out) *err_out = errno;
+            return false;
+        }
+        if (saved_data) {
+            bool data_ok = mprotect(base + map_len, data_len, PROT_READ | PROT_WRITE) == 0 ||
+                           (void *)syscall(SYS_mmap, base + map_len, data_len, PROT_READ | PROT_WRITE,
+                                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0) == (void *)(base + map_len);
+            if (data_ok) memcpy(base + map_len, saved_data.get(), data_len);
+            saved_data.reset();
+        }
+    }
+
+    int map_prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+    auto map_sec = [&](uint8_t *dst, size_t len, off_t off) -> bool {
+        if (map_fn(dst, len, map_prot, MAP_PRIVATE | MAP_FIXED, fd, off) == dst) return true;
+        if ((map_prot & PROT_EXEC) && (errno == EACCES || errno == EPERM)) {
+            map_prot = PROT_READ | PROT_WRITE;
+            if (map_fn(dst, len, map_prot, MAP_PRIVATE | MAP_FIXED, fd, off) == dst) return true;
+        }
+        return false;
+    };
+    auto restore_anon = [&](size_t rva, size_t len, bool force_anon) -> bool {
+        if (!len) return false;
+        uint8_t *dst = base + rva;
+        bool rw_ok = !force_anon && mprotect(dst, len, PROT_READ | PROT_WRITE) == 0;
+        if (!rw_ok)
+            rw_ok = (void *)syscall(SYS_mmap, dst, len, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0) == (void *)dst;
+        if (!rw_ok) return false;
+        size_t done = 0;
+        while (done < len) {
+            ssize_t r = pread_eintr(fd, dst + done, len - done, (off_t)(rva + done));
+            if (r <= 0) break;
+            done += (size_t)r;
+        }
+        return done == len;
+    };
+    auto tighten_or_rollback_txt = [&](bool set_err) -> bool {
+        if (mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC) == 0) return true;
+        if (set_err && err_out) *err_out = errno;
+        if (restore_anon(LAZY_TEXT_AT, txt_len, /*force_anon=*/true)) {
+            if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
+            mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
+        }
+        return false;
+    };
+
+    if (!map_sec(p_hdr, 0x1000u, 0)) {
         if (err_out) *err_out = errno;
+        if (do_reserve) {
+            bool hdr_ok = mprotect(p_hdr, 0x1000u, PROT_READ | PROT_WRITE) == 0 ||
+                          (void *)syscall(SYS_mmap, p_hdr, 0x1000u, PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0) == (void *)p_hdr;
+            if (hdr_ok) {
+                memcpy(p_hdr, hdr, 0x1000u);
+                mprotect(p_hdr, 0x1000u, PROT_READ);
+            }
+            if (restore_anon(LAZY_TEXT_AT, map_len - LAZY_TEXT_AT, /*force_anon=*/false)) {
+                if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
+                if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
+                mprotect(p_ro, ro_len, PROT_READ);
+                mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
+            }
+        }
         return false;
     }
-    if (map_fn(p_txt, txt_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t)LAZY_TEXT_AT) != p_txt) {
+    if (!map_sec(p_txt, txt_len, (off_t)LAZY_TEXT_AT)) {
         if (err_out) *err_out = errno;
         memcpy(p_hdr, hdr, 0x1000u);
         mprotect(p_hdr, 0x1000u, PROT_READ);
+        if (do_reserve && restore_anon(LAZY_TEXT_AT, map_len - LAZY_TEXT_AT, /*force_anon=*/false)) {
+            if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
+            if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
+            mprotect(p_ro, ro_len, PROT_READ);
+            mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
+        }
         return false;
     }
-    if (map_fn(p_ro, ro_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, (off_t)L.dir_rva) != p_ro) {
+    if (!map_sec(p_ro, ro_len, (off_t)L.dir_rva)) {
         if (err_out) *err_out = errno;
         memcpy(p_hdr, hdr, 0x1000u);
         mprotect(p_hdr, 0x1000u, PROT_READ);
+        if (do_reserve && restore_anon(L.dir_rva, ro_len, /*force_anon=*/false)) {
+            if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
+            mprotect(p_ro, ro_len, PROT_READ);
+        }
         if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
-        mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
+        (void)tighten_or_rollback_txt(/*set_err=*/false);
         return false;
     }
     if (iat_lo && iat_vals) memcpy(base + iat_lo, iat_vals, (KB_NT_SLOTS + 1u) * sizeof(uint64_t));
@@ -5741,11 +5828,7 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
     if (!saved_text.empty()) restore_saved_text_pages(base, saved_text);
     mprotect(p_hdr, 0x1000u, PROT_READ);
     mprotect(p_ro, ro_len, PROT_READ);
-    if (mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC) != 0) {
-        if (err_out) *err_out = errno;
-        return false;
-    }
-    return true;
+    return tighten_or_rollback_txt(/*set_err=*/true);
 }
 static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size, bool published)
 {
