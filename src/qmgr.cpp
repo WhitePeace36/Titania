@@ -1267,7 +1267,7 @@ public:
         if (!entries) return E_OUTOFMEMORY;
         for (ULONG i = 0; i < cFileCount; i++) {
             BG_FILE_INFO_ info{};
-            if (!tt_peek_copy(&info, &pFileSet[i], sizeof(info))) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(&info, &pFileSet[i], sizeof(info))) return E_INVALIDARG;
             if (!probe_u16(info.RemoteName, entries[i].remote) || entries[i].remote.empty() ||
                 !probe_u16(info.LocalName, entries[i].local) || !full_path(entries[i].local))
                 return E_INVALIDARG;
@@ -1621,7 +1621,7 @@ public:
             tt::UnwindUndo sp_u(sph, [](void *x) { delete static_cast<std::shared_ptr<NotifyRef> *>(x); });
             if (!tt::com_addref_safe(ni)) {
                 hr = E_FAIL;
-            } else if (!tt_poke_copy(pVal, &ni, sizeof(ni))) {
+            } else if (!tt_probe_poke_copy(pVal, &ni, sizeof(ni))) {
                 tt::com_release_safe(ni);
                 hr = E_POINTER;
             }
@@ -1980,6 +1980,7 @@ public:
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
         bits_sync_job_from_disk(*data_);
         BITS_JOB_PROPERTY_VALUE_ out = {};
+        HRESULT hr = S_OK;
         {
             tt::ScopedLock l(data_->mu);
             switch (id) {
@@ -1991,11 +1992,11 @@ public:
             case 7:  out.Target = data_->use_stored_credentials; break;
             case 9:  out.Dword = data_->min_notification_interval_ms; break;
             case 10: out.Enable = data_->on_demand_mode; break;
-            default: *value = out; return E_INVALIDARG;
+            default: hr = E_INVALIDARG; break;
             }
         }
-        *value = out;
-        return S_OK;
+        if (!tt_probe_poke_copy(value, &out, sizeof(out))) return E_POINTER;
+        return hr;
     }
 };
 

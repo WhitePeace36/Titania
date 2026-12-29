@@ -29,6 +29,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include "util/plain_lock.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
@@ -3499,7 +3500,9 @@ static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst
     if (dyDst == -1) dyDst = dySrc;
     if (dxSrc < 0 || dySrc < 0 || dxDst < 0 || dyDst < 0) return FALSE;
 
-    std::vector<uint8_t> new_bi_out;
+    tt::BoxVec<uint8_t> new_bi_out_box;
+    if (!new_bi_out_box.v) return FALSE;
+    std::vector<uint8_t> &new_bi_out = *new_bi_out_box.v;
     HANDLE new_hic = nullptr;
     bool new_hic_begun = false;
     HANDLE new_pal = nullptr;
@@ -3507,6 +3510,7 @@ static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst
     if (lpbi->biCompression == BI_RGB_ || lpbi->biCompression == BI_BITFIELDS_) {
         size_t img_bytes = 0;
         if (!dib_image_bytes(lpbi, &img_bytes)) return FALSE;
+        if (!tt::try_vec_grow(new_bi_out, in_hdr_sz)) return FALSE;
         new_bi_out.assign(bi_snap.begin(), bi_snap.begin() + (ptrdiff_t)in_hdr_sz);
         if (lpbi->biBitCount <= 8) new_pal = create_palette_from_dib(lpbi);
     } else {
@@ -3531,6 +3535,7 @@ static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst
         new_hic_begun = true;
         const size_t n = dib_header_bytes(out_bi);
         size_t copy_n = (n && n <= out_cap) ? n : out_cap;
+        if (!tt::try_vec_grow(new_bi_out, copy_n)) return FALSE;
         new_bi_out.assign(out_raw, out_raw + copy_n);
         hic_refs.give(new_hic);
     }
@@ -3567,8 +3572,8 @@ static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst
 static WINAPI BOOL tt_DrawDibBegin(HANDLE hdd, HDC hdc, int dxDst, int dyDst, BITMAPINFOHEADER_ *lpbi,
                                    int dxSrc, int dySrc, UINT wFlags)
 {
-    std::vector<uint8_t> bi_snap;
-    if (!copy_guest_dib_header(lpbi, bi_snap)) return FALSE;
+    tt::BoxVec<uint8_t> bi_snap_box;
+    if (!bi_snap_box.v || !copy_guest_dib_header(lpbi, *bi_snap_box.v)) return FALSE;
     DdRef ref(hdd);
     if (!ref.ptr) return FALSE;
     HANDLE old_hic = nullptr;
@@ -3577,7 +3582,7 @@ static WINAPI BOOL tt_DrawDibBegin(HANDLE hdd, HDC hdc, int dxDst, int dyDst, BI
     BOOL ok = FALSE;
     {
         tt::UnwindLock op(ref.ptr->op_mtx);   /* (a codec of the program can fail in it) */
-        ok = drawdib_begin_locked(ref.ptr, hdc, dxDst, dyDst, bi_snap, dxSrc, dySrc, wFlags,
+        ok = drawdib_begin_locked(ref.ptr, hdc, dxDst, dyDst, *bi_snap_box.v, dxSrc, dySrc, wFlags,
                                   &old_hic, &old_hic_begun, &old_pal);
     }
     close_dd_hic(old_hic, old_hic_begun);
@@ -3601,7 +3606,9 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
                                   BITMAPINFOHEADER_ *lpbi, void *lpBits, int xSrc, int ySrc,
                                   int dxSrc, int dySrc, UINT wFlags)
 {
-    std::vector<uint8_t> bi_snap;
+    tt::BoxVec<uint8_t> bi_snap_box;
+    if (!bi_snap_box.v) return FALSE;
+    std::vector<uint8_t> &bi_snap = *bi_snap_box.v;
     if (!(wFlags & DDF_UPDATE_) && lpbi) {
         if (!copy_guest_dib_header(lpbi, bi_snap)) return FALSE;
     }
@@ -3655,7 +3662,9 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
         if (!hdc && (wFlags & DDF_SAME_HDC_)) hdc = dd->hdc;
 
         bool need_begin = false;
-        std::vector<uint8_t> in_hdr, out_hdr;   /* copies: the codec can call DrawDibBegin or DrawDibEnd with the same handle */
+        tt::BoxVec<uint8_t> in_hdr_box, out_hdr_box;   /* copies: the codec can call DrawDibBegin or DrawDibEnd with the same handle */
+        if (!in_hdr_box.v || !out_hdr_box.v) return FALSE;
+        std::vector<uint8_t> &in_hdr = *in_hdr_box.v, &out_hdr = *out_hdr_box.v;
         BITMAPINFOHEADER_ *eff_bi = !bi_snap.empty() ? (BITMAPINFOHEADER_ *)bi_snap.data() : nullptr;
         if (!eff_bi) {
             if (!dd->begun || dd->bi_in_buf.size() < sizeof(BITMAPINFOHEADER_)) return FALSE;

@@ -860,7 +860,7 @@ public:
                 }
                 if (!got) break;
                 rd64 += got;
-                if (!tt_poke_copy(gbuf, chunk, got)) { hr = E_FAIL; break; }
+                if (!tt_probe_poke_copy(gbuf, chunk, got)) { hr = E_FAIL; break; }
                 ULONG wr = 0;
                 { tt::AppCall app; hr = dst->Write(gbuf, got, &wr); }
                 wr64 += wr;
@@ -869,8 +869,8 @@ public:
             gbuf_undo.end();
             tt_heap_free(gbuf);
         }
-        if (pcbRead) tt_poke_copy(pcbRead, &rd64, sizeof rd64);
-        if (pcbWritten) tt_poke_copy(pcbWritten, &wr64, sizeof wr64);
+        if (pcbRead) tt_probe_poke_copy(pcbRead, &rd64, sizeof rd64);
+        if (pcbWritten) tt_probe_poke_copy(pcbWritten, &wr64, sizeof wr64);
         return hr;
     }
 
@@ -882,11 +882,13 @@ public:
     HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override
     {
         if (!st || !tt_mem_writable(st, sizeof *st)) return E_POINTER;
-        memset(st, 0, sizeof *st);
-        st->type = 2; /* STGTY_STREAM */
-        tt::ScopedLock l(buf_->lock);
-        st->cbSize = buf_->sz;
-        return S_OK;
+        STATSTG_ tmp = {};
+        tmp.type = 2; /* STGTY_STREAM */
+        {
+            tt::ScopedLock l(buf_->lock);
+            tmp.cbSize = buf_->sz;
+        }
+        return tt_probe_poke_copy(st, &tmp, sizeof tmp) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI Clone(IStream_ **out) override
@@ -966,7 +968,7 @@ public:
             }
             if (!ok) return hr_from_win32(err);
             if (!got) break;
-            if (!tt_poke_copy((uint8_t *)pv + total, chunk.data(), got)) return E_POINTER;
+            if (!tt_probe_poke_copy((uint8_t *)pv + total, chunk.data(), got)) return E_POINTER;
             total += got;
             if (got < want) break;
         }
@@ -988,7 +990,7 @@ public:
         ULONG total = 0;
         while (total < cb) {
             DWORD want = (DWORD)((cb - total) < chunk.size() ? (cb - total) : chunk.size());
-            if (!tt_peek_copy(chunk.data(), (const uint8_t *)pv + total, want)) return E_POINTER;
+            if (!tt_probe_peek_copy(chunk.data(), (const uint8_t *)pv + total, want)) return E_POINTER;
             DWORD wr = 0;
             BOOL ok = FALSE;
             DWORD err = 0;
@@ -1081,8 +1083,8 @@ public:
             tt_heap_free(gbuf);
             if (hr < 0) return hr;
         }
-        if (pcbRead) tt_poke_copy(pcbRead, &tot_r, sizeof tot_r);
-        if (pcbWritten) tt_poke_copy(pcbWritten, &tot_w, sizeof tot_w);
+        if (pcbRead) tt_probe_poke_copy(pcbRead, &tot_r, sizeof tot_r);
+        if (pcbWritten) tt_probe_poke_copy(pcbWritten, &tot_w, sizeof tot_w);
         return S_OK;
     }
 
@@ -1228,7 +1230,7 @@ public:
         if (!probe_out(target)) return E_POINTER;
         IUri *t = target_;
         if (!t || !tt::com_addref_safe(t)) return E_INVALIDARG;
-        if (!tt_poke_copy(target, &t, sizeof t)) {
+        if (!tt_probe_poke_copy(target, &t, sizeof t)) {
             tt::com_release_safe(t);
             return E_POINTER;
         }
@@ -1390,7 +1392,7 @@ public:
             }
             if (relationship) {
                 IOpcRelationship *out_rel = obj;
-                if (!tt_poke_copy(relationship, &out_rel, sizeof out_rel)) {
+                if (!tt_probe_poke_copy(relationship, &out_rel, sizeof out_rel)) {
                     bool erased = false;
                     {
                         tt::ScopedLock l(lock_);
@@ -1435,12 +1437,14 @@ public:
         if (!id) return E_POINTER;
         std::u16string sid;
         if (!tt_read_guest_wstr(id, sid)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        for (auto *r : rels_) {
-            if (r->id() == sid) { *exists = TRUE; return S_OK; }
+        BOOL found = FALSE;
+        {
+            tt::ScopedLock l(lock_);
+            for (auto *r : rels_) {
+                if (r->id() == sid) { found = TRUE; break; }
+            }
         }
-        *exists = FALSE;
-        return S_OK;
+        return tt_probe_poke_copy(exists, &found, sizeof found) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI GetEnumerator(IOpcRelationshipEnumerator **enumerator) override
@@ -1792,12 +1796,14 @@ public:
         if (!name) return E_POINTER;
         std::u16string key;
         if (!uri_lower(name, key)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        for (auto *p : parts_) {
-            if (p->name_lower() == key) { *exists = TRUE; return S_OK; }
+        BOOL found = FALSE;
+        {
+            tt::ScopedLock l(lock_);
+            for (auto *p : parts_) {
+                if (p->name_lower() == key) { found = TRUE; break; }
+            }
         }
-        *exists = FALSE;
-        return S_OK;
+        return tt_probe_poke_copy(exists, &found, sizeof found) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI GetEnumerator(IOpcPartEnumerator **enumerator) override
@@ -1992,7 +1998,7 @@ public:
         if (hr < 0) return hr;
         parts_->AddRef();
         IOpcPartSet *out = parts_;
-        if (!tt_poke_copy(part_set, &out, sizeof out)) {
+        if (!tt_probe_poke_copy(part_set, &out, sizeof out)) {
             parts_->Release();
             return E_POINTER;
         }
@@ -2009,7 +2015,7 @@ public:
         if (hr < 0) return hr;
         rels_->AddRef();
         IOpcRelationshipSet *out = rels_;
-        if (!tt_poke_copy(relationship_set, &out, sizeof out)) {
+        if (!tt_probe_poke_copy(relationship_set, &out, sizeof out)) {
             rels_->Release();
             return E_POINTER;
         }
@@ -2556,7 +2562,7 @@ public:
             hr = pkg->load_eager(stream);
             if (hr < 0) return hr;
             IOpcPackage *out_pkg = pkg;
-            if (!tt_poke_copy(package, &out_pkg, sizeof out_pkg)) return E_POINTER;
+            if (!tt_probe_poke_copy(package, &out_pkg, sizeof out_pkg)) return E_POINTER;
             refs.give(pkg);
             return S_OK;
         }
@@ -2568,7 +2574,7 @@ public:
         HRESULT hr = OpcPackageObj::create(&pkg, snode);
         if (hr < 0) return hr;
         IOpcPackage *out_pkg = pkg;
-        if (!tt_poke_copy(package, &out_pkg, sizeof out_pkg)) {
+        if (!tt_probe_poke_copy(package, &out_pkg, sizeof out_pkg)) {
             pkg->Release();
             return E_POINTER;
         }
@@ -2862,7 +2868,7 @@ public:
         tt::UnwindUndo self_u(this, [](void *p) { static_cast<OpcDigitalSignatureObj *>(p)->Release(); });
         HRESULT hr = E_FAIL;
         if (tt::com_addref_safe(u)) {
-            if (tt_poke(signaturePartName, u)) {
+            if (tt_probe_poke_copy(signaturePartName, &u, sizeof u)) {
                 hr = S_OK;
             } else {
                 tt::com_release_safe(u);
@@ -3663,7 +3669,7 @@ public:
         if (!xml) return E_OUTOFMEMORY;
         if (count) {
             if (!tt::try_str_reset_resize(*xml, count)) return E_OUTOFMEMORY;
-            if (!tt_peek_copy(&(*xml)[0], newSignatureXml, count)) return E_POINTER;
+            if (!tt_probe_peek_copy(&(*xml)[0], newSignatureXml, count)) return E_POINTER;
         }
         IOpcPartSet *ps = nullptr;
         { tt::AppCall app; hr = pkg_->GetPartSet(&ps); }
@@ -3688,7 +3694,7 @@ public:
             auto *so = OpcDigitalSignatureObj::create(signaturePartName, *xml);
             if (!so) return E_OUTOFMEMORY;
             IOpcDigitalSignature *out = so;
-            if (!tt_poke_copy(digitalSignature, &out, sizeof out)) {
+            if (!tt_probe_poke_copy(digitalSignature, &out, sizeof out)) {
                 so->Release();
                 return E_POINTER;
             }

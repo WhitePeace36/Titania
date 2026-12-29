@@ -1938,11 +1938,19 @@ static WINAPI BOOL tt_InjectTouchInput(UINT32 count, const void *contacts)
         return FALSE;
     }
 
-    std::vector<POINTER_TYPE_INFO_> items(count);
+    std::vector<POINTER_TYPE_INFO_> items;
+    if (!tt::try_vec_grow(items, count)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    items.resize(count);
     for (UINT32 i = 0; i < count; i++) {
         memset(&items[i], 0, sizeof items[i]);
         items[i].type = PT_TOUCH_;
-        memcpy(&items[i].touchInfo, (const uint8_t *)contacts + i * sizeof(POINTER_TOUCH_INFO_), sizeof(POINTER_TOUCH_INFO_));
+        if (!tt_peek_copy(&items[i].touchInfo, (const uint8_t *)contacts + i * sizeof(POINTER_TOUCH_INFO_), sizeof(POINTER_TOUCH_INFO_))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
         if (items[i].touchInfo.pointerInfo.pointerType != PT_TOUCH_) return no_pointer();
     }
     return inject_frame(snap, items);
@@ -2050,9 +2058,17 @@ static WINAPI BOOL tt_InjectSyntheticPointerInput(HANDLE device, const void *poi
         return FALSE;
     }
 
-    std::vector<POINTER_TYPE_INFO_> items(count);
+    std::vector<POINTER_TYPE_INFO_> items;
+    if (!tt::try_vec_grow(items, count)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    items.resize(count);
     for (UINT32 i = 0; i < count; i++) {
-        memcpy(&items[i], (const uint8_t *)pointerInfo + i * sizeof(POINTER_TYPE_INFO_), sizeof(POINTER_TYPE_INFO_));
+        if (!tt_peek_copy(&items[i], (const uint8_t *)pointerInfo + i * sizeof(POINTER_TYPE_INFO_), sizeof(POINTER_TYPE_INFO_))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
         if (items[i].type != snap.pointerType) return no_pointer();
         POINTER_INFO_ &pi = items[i].type == PT_PEN_ ? items[i].penInfo.pointerInfo : items[i].touchInfo.pointerInfo;
         if (pi.pointerType && pi.pointerType != snap.pointerType) return no_pointer();

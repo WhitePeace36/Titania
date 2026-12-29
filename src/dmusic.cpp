@@ -30,6 +30,8 @@
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/box_vec.h"
+#include "util/try_alloc.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -689,7 +691,7 @@ static bool read_wstr_safe(const WCHAR *ws, size_t max_chars, std::u16string &ou
 template <class T, class V> static inline bool put_guest(T *p, const V &v)
 {
     const T t = (T)v;
-    return tt_poke_copy(p, &t, sizeof t);
+    return tt_probe_poke_copy(p, &t, sizeof t);
 }
 
 static bool write_wstr_safe(WCHAR *dst, size_t cap, const std::u16string &src, bool *truncated = nullptr)
@@ -703,7 +705,7 @@ static bool write_wstr_safe(WCHAR *dst, size_t cap, const std::u16string &src, b
         n = cap - 1;
         if (truncated) *truncated = true;
     }
-    return tt_poke_copy(dst, src.data(), n * sizeof(WCHAR)) && put_guest(dst + n, 0);
+    return tt_probe_poke_copy(dst, src.data(), n * sizeof(WCHAR)) && put_guest(dst + n, 0);
 }
 
 static std::u16string to_lower_u16(const std::u16string &s) { return tt_u16_ascii_lower(s); }
@@ -1949,12 +1951,12 @@ public:
         bool modified = false;
         if (pPortParams) {
             DWORD sz = 0;
-            if (!tt_peek_copy(&sz, pPortParams, sizeof(DWORD))) return E_POINTER;
+            if (!tt_probe_peek_copy(&sz, pPortParams, sizeof(DWORD))) return E_POINTER;
             if (sz < sizeof(DMUS_PORTPARAMS7_)) return E_INVALIDARG;
             size_t copy_sz = sz >= sizeof(DMUS_PORTPARAMS8_) ? sizeof(DMUS_PORTPARAMS8_) : sizeof(DMUS_PORTPARAMS7_);
             if (!tt_mem_writable(pPortParams, copy_sz)) return E_POINTER;
             DMUS_PORTPARAMS8_ p = {};
-            if (!tt_peek_copy(&p, pPortParams, copy_sz)) return E_POINTER;
+            if (!tt_probe_peek_copy(&p, pPortParams, copy_sz)) return E_POINTER;
             if (p.dwValidParams & DMUS_PORTPARAMS_VOICES_) {
                 if (p.dwVoices == 0 || p.dwVoices > 1000) { voices = 64; modified = true; }
                 else voices = p.dwVoices;
@@ -1981,7 +1983,7 @@ public:
             p.dwValidParams = DMUS_PORTPARAMS_VOICES_ | DMUS_PORTPARAMS_CHANNELGROUPS_ |
                               DMUS_PORTPARAMS_AUDIOCHANNELS_ | DMUS_PORTPARAMS_SAMPLERATE_ | DMUS_PORTPARAMS_EFFECTS_;
             if (copy_sz >= sizeof(DMUS_PORTPARAMS8_)) p.dwValidParams |= DMUS_PORTPARAMS_FEATURES_;
-            if (!tt_poke_copy(pPortParams, &p, copy_sz)) return E_POINTER;
+            if (!tt_probe_poke_copy(pPortParams, &p, copy_sz)) return E_POINTER;
         }
         voices_ = voices;
         channel_groups_ = cgroups;
@@ -2052,7 +2054,7 @@ public:
         if (!pbBuffer || !tt_mem_readable(pbBuffer, cbBuffer)) return E_POINTER;
         std::unique_ptr<BYTE, decltype(&free)> copy((BYTE *)malloc(cbBuffer), &free);
         if (!copy) return E_OUTOFMEMORY;
-        if (!tt_peek_copy(copy.get(), pbBuffer, cbBuffer)) return E_POINTER;
+        if (!tt_probe_peek_copy(copy.get(), pbBuffer, cbBuffer)) return E_POINTER;
 
         tt::ScopedLock l(mtx_);
         if (!open_) return DMUS_E_SYNTHNOTCONFIGURED_;
@@ -2236,7 +2238,7 @@ public:
                     out[i] = (int16_t)(s * 32767.0f);
                 }
             }
-            if (!tt_poke_copy(pBuffer + (size_t)done * audio_channels_, out, (size_t)chunk * audio_channels_ * sizeof *out)) return E_POINTER;
+            if (!tt_probe_poke_copy(pBuffer + (size_t)done * audio_channels_, out, (size_t)chunk * audio_channels_ * sizeof *out)) return E_POINTER;
             done += chunk;
         }
         return S_OK;
@@ -2327,7 +2329,7 @@ public:
         tt::ScopedLock l(mtx_);
         for (DWORD i = 0; i < cbVoice; i++) {
             uint32_t voice;
-            if (!tt_peek_u32(&dwVoice[i], &voice)) return E_POINTER;
+            if (!tt_probe_peek_copy(&voice, &dwVoice[i], sizeof(voice))) return E_POINTER;
             auto it = active_voices_map_.find(voice);
             DMUS_VOICE_STATE_ vs = {};
             if (it != active_voices_map_.end()) { vs.bExists = TRUE; vs.spPosition = it->second; }
@@ -2469,7 +2471,7 @@ public:
         }
         if (clk) {
             if (!tt::com_addref_safe(clk.get())) return E_POINTER;
-            if (!tt_poke(ppClock, clk.get())) { dm_callref_release(clk.get()); return E_POINTER; }
+            if (!put_guest(ppClock, clk.get())) { dm_callref_release(clk.get()); return E_POINTER; }
             return S_OK;
         }
         auto *mc = new (std::nothrow) DmMasterClock();
@@ -2640,7 +2642,7 @@ public:
         h.dwFlags = 0;
         memset(data_ + used_, 0, need);
         memcpy(data_ + used_, &h, sizeof(h));
-        if (!tt_poke_copy(data_ + used_ + sizeof(h), lpb, cb)) return E_POINTER;
+        if (!tt_probe_poke_copy(data_ + used_ + sizeof(h), lpb, cb)) return E_POINTER;
         used_ += (DWORD)need;
         return S_OK;
     }
@@ -3161,7 +3163,7 @@ public:
             found = it->second;
         }
         if (!tt::com_addref_safe(found.get())) return E_POINTER;
-        if (!tt_poke(pp, found.get())) { dm_guest_release(found.get()); return E_POINTER; }
+        if (!put_guest(pp, found.get())) { dm_guest_release(found.get()); return E_POINTER; }
         return S_OK;
     }
 
@@ -3183,7 +3185,7 @@ public:
         if (!raw || sz < sizeof(DMUS_DOWNLOADINFO_) || !tt_mem_readable(raw, sizeof(DMUS_DOWNLOADINFO_)))
             return E_INVALIDARG;
         DMUS_DOWNLOADINFO_ info = {};
-        if (!tt_peek_copy(&info, raw, sizeof(info))) return E_INVALIDARG;
+        if (!tt_probe_peek_copy(&info, raw, sizeof(info))) return E_INVALIDARG;
         if (info.dwDLType < 1 || info.dwDLType > 6) return DMUS_E_UNKNOWNDOWNLOAD_;
         ComRef<IDirectMusicDownload_> ref = ComRef<IDirectMusicDownload_>::retain(p);
         if (!ref) return E_OUTOFMEMORY;
@@ -3295,12 +3297,12 @@ public:
         if (clk) {
             DMReferenceClock *raw = clk.get();
             if (!tt::com_addref_safe(raw)) return E_POINTER;
-            if (!tt_poke(ppClock, raw)) { dm_callref_release(raw); return E_POINTER; }
+            if (!put_guest(ppClock, raw)) { dm_callref_release(raw); return E_POINTER; }
             return S_OK;
         }
         auto *mc = new (std::nothrow) DmMasterClock();
         if (!mc) return E_OUTOFMEMORY;
-        if (!tt_poke(ppClock, static_cast<DMReferenceClock *>(mc))) { mc->Release(); return E_POINTER; }
+        if (!put_guest(ppClock, static_cast<DMReferenceClock *>(mc))) { mc->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetRunningStats(DMUS_SYNTHSTATS_ *pStats) override
@@ -3565,7 +3567,7 @@ public:
         if (pguidClock) memcpy(pguidClock, &cg, sizeof(GUID));
         if (ppReferenceClock && clk) {
             if (!tt::com_addref_safe(clk.get())) return E_POINTER;
-            if (!tt_poke(ppReferenceClock, clk.get())) { dm_callref_release(clk.get()); return E_POINTER; }
+            if (!put_guest(ppReferenceClock, clk.get())) { dm_callref_release(clk.get()); return E_POINTER; }
         }
         return S_OK;
     }
@@ -4180,7 +4182,7 @@ public:
             }
             if (!tt::com_addref_safe(cm.get())) return E_POINTER;
             IDirectMusicChordMap_ *raw = cm.get();
-            if (!tt_poke_copy(pParam, &raw, sizeof(raw))) { dm_guest_release(raw); return E_POINTER; }
+            if (!tt_probe_poke_copy(pParam, &raw, sizeof(raw))) { dm_guest_release(raw); return E_POINTER; }
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_BandParam_)) {
@@ -4211,8 +4213,8 @@ public:
             }
             if (!tt::com_addref_safe(found.get())) return E_POINTER;
             DMUS_BAND_PARAM_ bp = { phys, found.get() };
-            if (!tt_poke_copy(pParam, &bp, sizeof(bp))) { dm_guest_release(found.get()); return E_POINTER; }
-            if (pmtNext) (void)tt_poke(pmtNext, next);
+            if (!tt_probe_poke_copy(pParam, &bp, sizeof(bp))) { dm_guest_release(found.get()); return E_POINTER; }
+            if (pmtNext) (void)put_guest(pmtNext, next);
             return S_OK;
         }
         return DMUS_E_GET_UNSUPPORTED_;
@@ -4463,7 +4465,7 @@ public:
             if (!tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
             pch.reserve(cPChannels);
             pch.resize(cPChannels);
-            if (!tt_peek_copy(pch.data(), pdwPChannels, bytes)) return E_POINTER;
+            if (!tt_probe_peek_copy(pch.data(), pdwPChannels, bytes)) return E_POINTER;
         }
         DmSelfPin self_pin(this);
         auto *node = tt::ComBoxNode<IDirectMusicTool8_>::retain(pTool);
@@ -4507,7 +4509,7 @@ public:
         }
         if (t) {
             if (!tt::com_addref_safe(t.get())) return E_POINTER;
-            if (!tt_poke(ppTool, t.get())) { dm_callref_release(t.get()); return E_POINTER; }
+            if (!put_guest(ppTool, t.get())) { dm_callref_release(t.get()); return E_POINTER; }
         }
         return S_OK;
     }
@@ -4742,7 +4744,7 @@ public:
         { tt::ScopedLock l(mtx_); s = segment_; }
         if (!s) return DMUS_E_NOT_FOUND_;
         if (!tt::com_addref_safe(s.get())) return E_POINTER;
-        if (!tt_poke(ppSegment, s.get())) { dm_callref_release(s.get()); return E_POINTER; }
+        if (!put_guest(ppSegment, s.get())) { dm_callref_release(s.get()); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetStartTime(MUSIC_TIME_ *pmtStart) override
@@ -5149,7 +5151,7 @@ public:
         HRESULT hr = S_OK;
         if (!found) hr = DMUS_E_NOT_FOUND_;
         else if (!tt::com_addref_safe(found)) hr = E_POINTER;
-        else if (!tt_poke(ppTrack, found)) { dm_callref_release(found); hr = E_POINTER; }
+        else if (!put_guest(ppTrack, found)) { dm_callref_release(found); hr = E_POINTER; }
         snap_undo.end();
         delete snap;
         return hr;
@@ -5206,7 +5208,7 @@ public:
         tt::CallRefs st_refs;
         st_refs.hold(st, dm_callref_release);
         st->init(this, nullptr);
-        if (!tt_poke(ppSegState, static_cast<IDirectMusicSegmentState8_ *>(st))) return E_POINTER;
+        if (!put_guest(ppSegState, static_cast<IDirectMusicSegmentState8_ *>(st))) return E_POINTER;
         st_refs.give(st);
         return S_OK;
     }
@@ -5217,7 +5219,7 @@ public:
         { tt::ScopedLock l(mtx_); g = graph_; }
         if (!g) return DMUS_E_NOT_FOUND_;
         if (!tt::com_addref_safe(g.get())) return E_POINTER;
-        if (!tt_poke(ppGraph, g.get())) { dm_callref_release(g.get()); return E_POINTER; }
+        if (!put_guest(ppGraph, g.get())) { dm_callref_release(g.get()); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetGraph(IDirectMusicGraph_ *pGraph) override
@@ -5253,14 +5255,16 @@ public:
         GUID g = {};
         if (!read_guid(rguidType, g)) return E_POINTER;
         if (pmtNext && !tt_mem_writable(pmtNext, sizeof(MUSIC_TIME_))) return E_POINTER;
-        std::vector<TrackEntry> snap;
+        tt::BoxVec<TrackEntry> snap;
+        if (!snap.v) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(mtx_);
-            snap = tracks_;
+            if (!tt::try_vec_grow(*snap.v, tracks_.size())) return E_OUTOFMEMORY;
+            *snap.v = tracks_;
         }
         HRESULT hr = DMUS_E_TRACK_NOT_FOUND_;
         DWORD matched = 0;
-        for (auto &t : snap) {
+        for (auto &t : *snap.v) {
             if (!t.track || !(t.group & dwGroupBits)) continue;
             if (!tt_probe_com_slots(t.track.get(), { 9 })) continue;
             HRESULT sup = E_FAIL;
@@ -5280,16 +5284,18 @@ public:
     {
         GUID g = {};
         if (!read_guid(rguidType, g)) return E_POINTER;
-        std::vector<TrackEntry> snap;
+        tt::BoxVec<TrackEntry> snap;
+        if (!snap.v) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(mtx_);
-            snap = tracks_;
+            if (!tt::try_vec_grow(*snap.v, tracks_.size())) return E_OUTOFMEMORY;
+            *snap.v = tracks_;
             if (tt_guid_eq(g, GUID_StandardMIDIFile_)) std_midi_file_ = true;
         }
         HRESULT hr = DMUS_E_TRACK_NOT_FOUND_;
         DWORD matched = 0;
         const bool all_tracks = (dwIndex == 0x80000000u || dwIndex == 0xFFFFFFFFu);
-        for (auto &t : snap) {
+        for (auto &t : *snap.v) {
             if (!t.track || !(t.group & dwGroupBits)) continue;
             if (!tt_probe_com_slots(t.track.get(), { 9 })) continue;
             HRESULT sup = E_FAIL;
@@ -5363,7 +5369,7 @@ public:
             if (!tt::try_alloc_probe(bytes)) return E_OUTOFMEMORY;
             v.reserve(dwNumPChannels);
             v.resize(dwNumPChannels);
-            if (!tt_peek_copy(v.data(), paPChannels, bytes)) return E_POINTER;
+            if (!tt_probe_peek_copy(v.data(), paPChannels, bytes)) return E_POINTER;
         }
         tt::ScopedLock l(mtx_);
         pchannels_.swap(v);
@@ -5968,12 +5974,12 @@ public:
             hr = gr.get()->StampPMsg(pPMSG);
         }
         DMUS_PMSG_ post = {};
-        if (!tt_peek_copy(&post, pPMSG, sizeof(post))) return E_POINTER;
+        if (!tt_probe_peek_copy(&post, pPMSG, sizeof(post))) return E_POINTER;
         if (hr == S_OK && post.pGraph != static_cast<IDirectMusicGraph_ *>(&graph_tearoff_)) {
             IDirectMusicGraph_ *old_g = (IDirectMusicGraph_ *)post.pGraph;
             AddRef();
             void *ng = static_cast<IDirectMusicGraph_ *>(&graph_tearoff_);
-            if (!tt_poke(&pPMSG->pGraph, ng)) { Release(); return E_POINTER; }
+            if (!put_guest(&pPMSG->pGraph, ng)) { Release(); return E_POINTER; }
             dm_guest_release(old_g);
         } else if (hr == DMUS_S_LAST_TOOL_ && from_perf) {
             IDirectMusicTool8_ *old_t = (IDirectMusicTool8_ *)post.pTool;
@@ -5981,7 +5987,7 @@ public:
             AddRef();
             void *nt = static_cast<IDirectMusicTool8_ *>(&output_tool_);
             void *ng = nullptr;
-            if (!tt_poke(&pPMSG->pTool, nt) || !tt_poke(&pPMSG->pGraph, ng)) { Release(); return E_POINTER; }
+            if (!put_guest(&pPMSG->pTool, nt) || !put_guest(&pPMSG->pGraph, ng)) { Release(); return E_POINTER; }
             dm_guest_release(old_t);
             dm_guest_release(old_g);
             return S_OK;
@@ -6046,7 +6052,7 @@ public:
         if (!won) return DMUS_E_ALREADY_INITED_;
         if (ppDirectMusic && created_dm) {
             if (!tt::com_addref_safe(dm.get())) return E_POINTER;
-            if (!tt_poke(ppDirectMusic, dm.get())) { dm_callref_release(dm.get()); return E_POINTER; }
+            if (!put_guest(ppDirectMusic, dm.get())) { dm_callref_release(dm.get()); return E_POINTER; }
         }
         return S_OK;
     }
@@ -6093,7 +6099,7 @@ public:
 
         if (ppDirectSound && created_ds) {
             created_ds.get()->AddRef();
-            if (!tt_poke(ppDirectSound, static_cast<void *>(created_ds.get()))) {
+            if (!put_guest(ppDirectSound, static_cast<void *>(created_ds.get()))) {
                 created_ds.get()->Release();
                 return E_POINTER;
             }
@@ -6106,7 +6112,7 @@ public:
             ap_copy.clsidDefaultSynth = CLSID_DirectMusicSynth_;
             req_voices = ap_copy.dwVoices;
             req_rate = ap_copy.dwSampleRate;
-            if (!tt_poke_copy(pParams, &ap_copy, sizeof(ap_copy))) return E_POINTER;
+            if (!tt_probe_poke_copy(pParams, &ap_copy, sizeof(ap_copy))) return E_POINTER;
         }
 
         /* Attach default software synth port */
@@ -6164,7 +6170,7 @@ public:
         }
         for (int hops = 0; hops < 64; hops++) {
             void *cur_tool = nullptr;
-            if (!tt_peek_copy(&cur_tool, &msg->pTool, sizeof(cur_tool)) || !cur_tool) break;
+            if (!tt_probe_peek_copy(&cur_tool, &msg->pTool, sizeof(cur_tool)) || !cur_tool) break;
             IDirectMusicTool8_ *tool = (IDirectMusicTool8_ *)cur_tool;
             if (!tt_probe_com_slots(tool, { 7 })) break;
             HRESULT thr = S_OK;
@@ -6177,7 +6183,7 @@ public:
             if (thr == DMUS_S_FREE_) break;
             if (thr == DMUS_S_REQUEUE_) {
                 void *after_tool = nullptr;
-                if (!tt_peek_copy(&after_tool, &msg->pTool, sizeof(after_tool))) break;
+                if (!tt_probe_peek_copy(&after_tool, &msg->pTool, sizeof(after_tool))) break;
                 if (after_tool == static_cast<void *>(tool)) {
                     if (perf_graph_stamp(msg) != S_OK) break;
                 }
@@ -6410,7 +6416,7 @@ public:
         enqueue_segment_playback(pSegment, st, ap.get());
         dispatch_segment_events(pSegment, (MUSIC_TIME_)i64StartTime, st);
         if (ppSegmentState) {
-            if (!tt_poke(ppSegmentState, static_cast<IDirectMusicSegmentState8_ *>(st)))
+            if (!put_guest(ppSegmentState, static_cast<IDirectMusicSegmentState8_ *>(st)))
                 return E_POINTER;
             st_refs.give(st);
         }
@@ -6466,7 +6472,7 @@ public:
         enqueue_segment_playback(raw_seg, st, use_ap);
         dispatch_segment_events(raw_seg, (MUSIC_TIME_)i64StartTime, st);
         if (ppSegmentState) {
-            if (!tt_poke(ppSegmentState, static_cast<IDirectMusicSegmentState8_ *>(st)))
+            if (!put_guest(ppSegmentState, static_cast<IDirectMusicSegmentState8_ *>(st)))
                 return E_POINTER;
             refs.give(st);
         }
@@ -6612,7 +6618,7 @@ public:
         }
         for (int hops = 0; hops < 64; hops++) {
             void *cur_tool = nullptr;
-            if (!tt_peek_copy(&cur_tool, &pPMSG->pTool, sizeof(cur_tool)) || !cur_tool) break;
+            if (!tt_probe_peek_copy(&cur_tool, &pPMSG->pTool, sizeof(cur_tool)) || !cur_tool) break;
             IDirectMusicTool8_ *tool = (IDirectMusicTool8_ *)cur_tool;
             if (!tt_probe_com_slots(tool, { 7 })) break;
             HRESULT thr = S_OK;
@@ -6628,7 +6634,7 @@ public:
             }
             if (thr == DMUS_S_REQUEUE_) {
                 void *after_tool = nullptr;
-                if (!tt_peek_copy(&after_tool, &pPMSG->pTool, sizeof(after_tool))) break;
+                if (!tt_probe_peek_copy(&after_tool, &pPMSG->pTool, sizeof(after_tool))) break;
                 if (after_tool == static_cast<void *>(tool)) {
                     if (perf_graph_stamp(pPMSG) != S_OK) { (void)FreePMsg(pPMSG); break; }
                 }
@@ -6702,8 +6708,8 @@ public:
         clk.reset();
         now = (REFERENCE_TIME)((uint64_t)now + (uint64_t)off);
         MUSIC_TIME_ mt = (MUSIC_TIME_)mul_div_i64(now - base, (int64_t)DMUS_PPQ_, 5000000);
-        if (prtNow && !tt_poke_copy(prtNow, &now, sizeof(now))) return E_POINTER;
-        if (pmtNow && !tt_poke_copy(pmtNow, &mt, sizeof(mt))) return E_POINTER;
+        if (prtNow && !tt_probe_poke_copy(prtNow, &now, sizeof(now))) return E_POINTER;
+        if (pmtNow && !tt_probe_poke_copy(pmtNow, &mt, sizeof(mt))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI AllocPMsg(ULONG cb, DMUS_PMSG_ **ppPMSG) override
@@ -6772,12 +6778,12 @@ public:
         DMUS_PMSG_ *dst = nullptr;
         HRESULT hr = AllocPMsg(sz, &dst);
         if (hr < 0) return hr;
-        if (!tt_peek_copy(dst, pSrc, sz)) { (void)FreePMsg(dst); return E_POINTER; }
+        if (!tt_probe_peek_copy(dst, pSrc, sz)) { (void)FreePMsg(dst); return E_POINTER; }
         dst->dwSize = sz; /* restore against concurrent guest dwSize tampering */
         dst->pTool = kept_tool;
         dst->pGraph = kept_graph;
         dst->punkUser = kept_user;
-        if (!tt_poke(ppCopy, dst)) {
+        if (!put_guest(ppCopy, dst)) {
             dst->pTool = nullptr; dst->pGraph = nullptr; dst->punkUser = nullptr;
             (void)FreePMsg(dst);
             return E_POINTER;
@@ -6794,7 +6800,7 @@ public:
         { tt::ScopedLock l(mtx_); g = graph_; }
         if (!g) return DMUS_E_NOT_FOUND_;
         if (!tt::com_addref_safe(g.get())) return E_POINTER;
-        if (!tt_poke(ppGraph, g.get())) { dm_callref_release(g.get()); return E_POINTER; }
+        if (!put_guest(ppGraph, g.get())) { dm_callref_release(g.get()); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetGraph(IDirectMusicGraph_ *pGraph) override
@@ -6953,10 +6959,10 @@ public:
             out_p = p.get();
             refs.hold(out_p, dm_callref_release);
         }
-        if (pdwGroup && !tt_poke(pdwGroup, grp)) return E_POINTER;
-        if (pdwMChannel && !tt_poke(pdwMChannel, mc)) return E_POINTER;
+        if (pdwGroup && !put_guest(pdwGroup, grp)) return E_POINTER;
+        if (pdwMChannel && !put_guest(pdwMChannel, mc)) return E_POINTER;
         if (out_p) {
-            if (!tt_poke(ppPort, out_p)) return E_POINTER;
+            if (!put_guest(ppPort, out_p)) return E_POINTER;
             refs.give(out_p);
         }
         return S_OK;
@@ -6975,7 +6981,7 @@ public:
         if (!tt_probe_com_slots(port, { 6 })) return E_POINTER;
         { tt::AppCall app; hr = port->DownloadInstrument(pInst, ppDown, pNoteRanges, dwNumNoteRanges); }
         if (hr >= 0 && ppPort) {
-            if (!tt_poke(ppPort, port)) return E_POINTER;
+            if (!put_guest(ppPort, port)) return E_POINTER;
             refs.give(port);
         }
         return hr;
@@ -7010,22 +7016,22 @@ public:
         tt::ScopedLock l(mtx_);
         if (tt_guid_eq(g, GUID_PerfMasterTempo_)) {
             if (dwSize < sizeof(float)) return E_INVALIDARG;
-            if (!tt_poke_copy(pParam, &master_tempo_, sizeof(float))) return E_POINTER;
+            if (!tt_probe_poke_copy(pParam, &master_tempo_, sizeof(float))) return E_POINTER;
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_PerfMasterVolume_)) {
             if (dwSize < sizeof(LONG)) return E_INVALIDARG;
-            if (!tt_poke_copy(pParam, &master_volume_, sizeof(LONG))) return E_POINTER;
+            if (!tt_probe_poke_copy(pParam, &master_volume_, sizeof(LONG))) return E_POINTER;
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_PerfMasterGrooveLevel_)) {
             if (dwSize < 1) return E_INVALIDARG;
-            if (!tt_poke_copy(pParam, &master_groove_, 1)) return E_POINTER;
+            if (!tt_probe_poke_copy(pParam, &master_groove_, 1)) return E_POINTER;
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_PerfAutoDownload_)) {
             if (dwSize < sizeof(BOOL)) return E_INVALIDARG;
-            if (!tt_poke_copy(pParam, &auto_download_, sizeof(BOOL))) return E_POINTER;
+            if (!tt_probe_poke_copy(pParam, &auto_download_, sizeof(BOOL))) return E_POINTER;
             return S_OK;
         }
         return E_INVALIDARG;
@@ -7038,7 +7044,7 @@ public:
         tt::ScopedLock l(mtx_);
         if (tt_guid_eq(g, GUID_PerfMasterTempo_)) {
             if (dwSize < sizeof(float)) return E_INVALIDARG;
-            float t = 1.0f; if (!tt_peek_copy(&t, pParam, sizeof(float))) return E_POINTER;
+            float t = 1.0f; if (!tt_probe_peek_copy(&t, pParam, sizeof(float))) return E_POINTER;
             if (t < 0.01f || t > 100.0f) return E_INVALIDARG;
             master_tempo_ = t;
             pthread_cond_signal(&player_cv_);
@@ -7046,18 +7052,18 @@ public:
         }
         if (tt_guid_eq(g, GUID_PerfMasterVolume_)) {
             if (dwSize < sizeof(LONG)) return E_INVALIDARG;
-            if (!tt_poke_copy(&master_volume_, pParam, sizeof(LONG))) return E_POINTER;
+            if (!tt_probe_peek_copy(&master_volume_, pParam, sizeof(LONG))) return E_POINTER;
             pthread_cond_signal(&player_cv_);
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_PerfMasterGrooveLevel_)) {
             if (dwSize < 1) return E_INVALIDARG;
-            if (!tt_poke_copy(&master_groove_, pParam, 1)) return E_POINTER;
+            if (!tt_probe_peek_copy(&master_groove_, pParam, 1)) return E_POINTER;
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_PerfAutoDownload_)) {
             if (dwSize < sizeof(BOOL)) return E_INVALIDARG;
-            if (!tt_poke_copy(&auto_download_, pParam, sizeof(BOOL))) return E_POINTER;
+            if (!tt_probe_peek_copy(&auto_download_, pParam, sizeof(BOOL))) return E_POINTER;
             return S_OK;
         }
         return E_INVALIDARG;
@@ -7209,7 +7215,7 @@ public:
                 }
             }
         }
-        if (!tt_poke(ppNewPath, static_cast<IDirectMusicAudioPath_ *>(ap))) return E_POINTER;
+        if (!put_guest(ppNewPath, static_cast<IDirectMusicAudioPath_ *>(ap))) return E_POINTER;
         ap_refs.give(ap);
         return S_OK;
     }
@@ -7229,7 +7235,7 @@ public:
         { tt::ScopedLock l(mtx_); ap = default_ap_; }
         if (!ap) return S_FALSE;
         if (!tt::com_addref_safe(ap.get())) return E_POINTER;
-        if (!tt_poke(ppAudioPath, ap.get())) { dm_callref_release(ap.get()); return E_POINTER; }
+        if (!put_guest(ppAudioPath, ap.get())) { dm_callref_release(ap.get()); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetParamEx(const GUID *rguidType, DWORD, DWORD dwGroupBits, DWORD dwIndex, MUSIC_TIME_ mtTime, MUSIC_TIME_ *pmtNext, void *pParam) override
@@ -7446,7 +7452,7 @@ public:
         if (ppTransSegState) { tt::AppCall app; (void)pPerf->PlaySegment(trans, 0, 0, ppTransSegState); }
         if (pToSeg && ppToSegState) { tt::AppCall app; (void)pPerf->PlaySegment(pToSeg, 0, 0, ppToSegState); }
         if (ppTransSeg) {
-            if (!tt_poke(ppTransSeg, static_cast<IDirectMusicSegment8_ *>(trans))) return E_POINTER;
+            if (!put_guest(ppTransSeg, static_cast<IDirectMusicSegment8_ *>(trans))) return E_POINTER;
             refs.give(trans);
         }
         return S_OK;
@@ -7935,7 +7941,7 @@ public:
         VARIANT out_v = {};
         out_v.vt = VT_UNKNOWN;
         out_v.punkVal = (tt::IUnknown *)holder.p->obj.get();
-        if (!tt_poke_copy(pvarValue, &out_v, sizeof(out_v))) {
+        if (!tt_probe_poke_copy(pvarValue, &out_v, sizeof(out_v))) {
             if (holder.p->obj) dm_callref_release(holder.p->obj.get());
             return E_POINTER;
         }

@@ -324,7 +324,7 @@ struct XpsPrintJobStreamObj final : tt::Com<XpsPrintJobStreamObj, IXpsPrintJobSt
         if (is_ticket_) {
             tt::Malloc<BYTE> host_buf(cb ? (BYTE *)malloc(cb) : nullptr);
             if (cb && !host_buf) return E_OUTOFMEMORY;
-            if (cb && !tt_peek_copy(host_buf.get(), pv, cb)) return STG_E_INVALIDPOINTER_;
+            if (cb && !tt_probe_peek_copy(host_buf.get(), pv, cb)) return STG_E_INVALIDPOINTER_;
             {
                 tt::ScopedLock g(st_->mu);
                 if (st_->status.completion == XPS_JOB_CANCELLED_) return HR_CANCELLED_;
@@ -527,8 +527,10 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         bool resize(size_t n)
         {
             if (n > cap) {
+                if (!tt::can_alloc_hw(n)) return false;
                 size_t c = n;
-                if (cap && cap <= SIZE_MAX - cap / 2 && n < cap + cap / 2) c = cap + cap / 2;
+                if (cap && cap <= SIZE_MAX - cap / 2 && n < cap + cap / 2 && tt::can_alloc_hw(cap + cap / 2))
+                    c = cap + cap / 2;
                 BYTE *q = (BYTE *)realloc(p, c);
                 if (!q && c > n) q = (BYTE *)realloc(p, c = n);
                 if (!q) return false;
@@ -542,6 +544,7 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         bool copy_from(const FallibleBuf &o)
         {
             if (!o.len) { len = 0; return true; }
+            if (!tt::can_alloc_hw(o.len)) return false;
             BYTE *q = (BYTE *)malloc(o.len);
             if (!q) return false;
             memcpy(q, o.p, o.len);
@@ -592,7 +595,7 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
             }
         }
         tt::Malloc<BYTE> tmp(raw);
-        if (got && !tt_poke_copy(pv, tmp.get(), got)) return STG_E_INVALIDPOINTER_;
+        if (got && !tt_probe_poke_copy(pv, tmp.get(), got)) return STG_E_INVALIDPOINTER_;
         if (pcbRead) *pcbRead = got;
         return got == cb ? S_OK : S_FALSE;
     }
@@ -606,7 +609,7 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         if (cb > 0 && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
         tt::Malloc<BYTE> tmp(cb ? (BYTE *)malloc(cb) : nullptr);
         if (cb && !tmp) return E_OUTOFMEMORY;
-        if (cb && !tt_peek_copy(tmp.get(), pv, cb)) return STG_E_INVALIDPOINTER_;
+        if (cb && !tt_probe_peek_copy(tmp.get(), pv, cb)) return STG_E_INVALIDPOINTER_;
         {
             tt::ScopedLock g(mu_);
             ULONGLONG end = 0;
@@ -682,9 +685,9 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
             tt_heap_free(chunk);
         }
         ULONGLONG nr = (ULONGLONG)n, nw = (ULONGLONG)wr;
-        if (pcbRead && !tt_poke_copy(pcbRead, &nr, sizeof(nr))) return STG_E_INVALIDPOINTER_;
-        if (pcbWritten && !tt_poke_copy(pcbWritten, &nw, sizeof(nw))) {
-            if (pcbRead) { ULONGLONG z = 0; (void)tt_poke_copy(pcbRead, &z, sizeof(z)); }
+        if (pcbRead && !tt_probe_poke_copy(pcbRead, &nr, sizeof(nr))) return STG_E_INVALIDPOINTER_;
+        if (pcbWritten && !tt_probe_poke_copy(pcbWritten, &nw, sizeof(nw))) {
+            if (pcbRead) { ULONGLONG z = 0; (void)tt_probe_poke_copy(pcbRead, &z, sizeof(z)); }
             return STG_E_INVALIDPOINTER_;
         }
         return hr;
@@ -849,7 +852,7 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
                 return io_hr;
             }
             if (rd == 0) break;
-            if (!tt_poke_copy((uint8_t *)pv + total, tmp.get(), rd)) {
+            if (!tt_probe_poke_copy((uint8_t *)pv + total, tmp.get(), rd)) {
                 if (pcbRead) *pcbRead = total;
                 return STG_E_INVALIDPOINTER_;
             }
@@ -880,7 +883,7 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
         const bool is_seek = __atomic_load_n(&seekable_, __ATOMIC_ACQUIRE);
         while (total < cb) {
             ULONG want = (cb - total) < bufsz ? (cb - total) : bufsz;
-            if (!tt_peek_copy(tmp.get(), (const uint8_t *)pv + total, want)) {
+            if (!tt_probe_peek_copy(tmp.get(), (const uint8_t *)pv + total, want)) {
                 if (pcbWritten) *pcbWritten = total;
                 return STG_E_INVALIDPOINTER_;
             }
@@ -988,6 +991,8 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
         ULONG bufsz = cb < kChunk ? (ULONG)cb : kChunk;
         BYTE *buf = (BYTE *)tt_heap_alloc(bufsz, false);
         if (!buf) return E_OUTOFMEMORY;
+        AddRef();
+        tt::UnwindUndo pin_self(this, [](void *p) { static_cast<FileHandleStream *>(p)->Release(); });
         tt::UnwindUndo undo_buf(buf, tt_heap_free);
 
         ULONGLONG rem = cb, total_rd = 0, total_wr = 0;
@@ -1028,8 +1033,10 @@ struct FileHandleStream final : tt::Com<FileHandleStream, IStream_> {
         }
         undo_buf.end();
         tt_heap_free(buf);
-        if (pcbRead && !tt_poke_copy(pcbRead, &total_rd, sizeof(total_rd))) return STG_E_INVALIDPOINTER_;
-        if (pcbWritten && !tt_poke_copy(pcbWritten, &total_wr, sizeof(total_wr))) return STG_E_INVALIDPOINTER_;
+        pin_self.end();
+        Release();
+        if (pcbRead && !tt_probe_poke_copy(pcbRead, &total_rd, sizeof(total_rd))) return STG_E_INVALIDPOINTER_;
+        if (pcbWritten && !tt_probe_poke_copy(pcbWritten, &total_wr, sizeof(total_wr))) return STG_E_INVALIDPOINTER_;
         return hr;
     }
 
@@ -1159,6 +1166,16 @@ struct IXpsOMObjectFactory1_ : IXpsOMObjectFactory_ {
     virtual HRESULT WINAPI CreateRemoteDictionaryResourceFromStream1(IStream_ *stream, void *partUri, void *resources, void **out) = 0;
 };
 
+static HRESULT copy_guest_filename(const WCHAR *filename, std::basic_string<WCHAR> &path)
+{
+    size_t flen = 0;
+    if (!tt_peek_len(filename, &flen)) return E_POINTER;
+    if (flen == 0) return E_INVALIDARG;
+    if (!tt_probe_try_resize_str(path, flen)) return E_OUTOFMEMORY;
+    if (!tt_probe_peek_copy(path.data(), filename, flen * sizeof(WCHAR))) return E_POINTER;
+    return S_OK;
+}
+
 struct XpsOMObjectFactoryObj final : tt::Com<XpsOMObjectFactoryObj, IXpsOMObjectFactory1_> {
     static HRESULT notimpl_out(void **out)
     {
@@ -1238,12 +1255,9 @@ struct XpsOMObjectFactoryObj final : tt::Com<XpsOMObjectFactoryObj, IXpsOMObject
         if (!stream || !tt_mem_writable(stream, sizeof(*stream))) return E_POINTER;
         *stream = nullptr;
         if (!filename) return E_POINTER;
-        size_t flen = 0;
-        if (!tt_peek_len(filename, &flen)) return E_POINTER;
-        if (flen == 0) return E_INVALIDARG;
         std::basic_string<WCHAR> path;
-        if (!tt_probe_try_resize_str(path, flen)) return E_OUTOFMEMORY;
-        if (!tt_peek_copy(path.data(), filename, flen * sizeof(WCHAR))) return E_POINTER;
+        HRESULT chr = copy_guest_filename(filename, path);
+        if (chr < 0) return chr;
         auto cfw = XPS_API("kernel32", CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         if (!cfw) return E_FAIL;
         HANDLE hf = cfw(path.c_str(), 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */,
@@ -1262,12 +1276,9 @@ struct XpsOMObjectFactoryObj final : tt::Com<XpsOMObjectFactoryObj, IXpsOMObject
         if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
         *t = 0;
         if (!filename) return E_POINTER;
-        size_t flen = 0;
-        if (!tt_peek_len(filename, &flen)) return E_POINTER;
-        if (flen == 0) return E_INVALIDARG;
         std::basic_string<WCHAR> path;
-        if (!tt_probe_try_resize_str(path, flen)) return E_OUTOFMEMORY;
-        if (!tt_peek_copy(path.data(), filename, flen * sizeof(WCHAR))) return E_POINTER;
+        HRESULT chr = copy_guest_filename(filename, path);
+        if (chr < 0) return chr;
         auto cfw = XPS_API("kernel32", CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         if (!cfw) return E_FAIL;
         HANDLE hf = cfw(path.c_str(), 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */,

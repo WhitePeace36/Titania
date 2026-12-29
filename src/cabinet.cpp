@@ -616,6 +616,10 @@ static void fci_finish_destroy(FCIState *st)
         tt::UnwindUndo free_undo(fc, fci_unwind_free);
         CabGuestBuf g_del, g_err;
         int *p_err = (int *)g_err.reserve(sizeof(int), true);
+        char *g_tmp = (!temp_path.empty() && tt_code_callable((const void *)fn_del))
+                      ? g_del.copy_a(temp_path) : nullptr;
+        /* Release stack std::string buffer before guest AppCalls so SEH unwind cannot leak it. */
+        std::string().swap(temp_path);
         if (temp_hf != -1 && tt_code_callable((const void *)fn_close)) {
             int io_err = 0;
             int *ep = p_err ? p_err : &io_err;
@@ -623,15 +627,12 @@ static void fci_finish_destroy(FCIState *st)
             tt::AppCall ac;
             fn_close(temp_hf, ep, pv);
         }
-        if (!temp_path.empty() && tt_code_callable((const void *)fn_del)) {
-            char *g_tmp = g_del.copy_a(temp_path);
-            if (g_tmp) {
-                int io_err = 0;
-                int *ep = p_err ? p_err : &io_err;
-                *ep = 0;
-                tt::AppCall ac;
-                fn_del(g_tmp, ep, pv);
-            }
+        if (g_tmp) {
+            int io_err = 0;
+            int *ep = p_err ? p_err : &io_err;
+            *ep = 0;
+            tt::AppCall ac;
+            fn_del(g_tmp, ep, pv);
         }
         free_undo.end();
     }
@@ -2773,14 +2774,18 @@ void comp_unwind_work(void *p)
     auto *w = (CompWorkUnwind *)p;
     if (!w) return;
     void *ptr = w->ptr;
+    w->ptr = nullptr;
     PFN_COMPRESS_FREE_ ffn = w->obj ? w->obj->free_fn : nullptr;
     void *ctx = w->obj ? w->obj->alloc_ctx : nullptr;
-    std::shared_ptr<CompObj> obj = std::move(w->obj);
-    delete w;
     if (ptr && tt_code_callable((const void *)ffn)) {
-        tt::AppCall ac;
-        ffn(ctx, ptr);
+        tt::UnwindUndo drop_w(w, [](void *q) { delete static_cast<CompWorkUnwind *>(q); });
+        {
+            tt::AppCall ac;
+            ffn(ctx, ptr);
+        }
+        drop_w.end();
     }
+    delete w;
 }
 struct CompWorkDone {
     CompWorkUnwind *cw = nullptr;

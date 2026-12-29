@@ -799,7 +799,7 @@ public:
         IWSDUdpAddressObj *p = cur->ptr;
         { tt::AppCall ac; p->AddRef(); }
         HRESULT hr = HR_OK_;
-        if (!tt_poke(ppAddr, p)) {
+        if (!tt_probe_poke_copy(ppAddr, &p, sizeof(p))) {
             tt::com_release_safe(p);
             hr = HR_E_POINTER_;
         }
@@ -842,7 +842,7 @@ public:
         IWSDUdpAddressObj *p = cur->ptr;
         { tt::AppCall ac; p->AddRef(); }
         HRESULT hr = HR_OK_;
-        if (!tt_poke(ppAddr, p)) {
+        if (!tt_probe_poke_copy(ppAddr, &p, sizeof(p))) {
             tt::com_release_safe(p);
             hr = HR_E_POINTER_;
         }
@@ -1048,7 +1048,7 @@ public:
         IWSDUnknown *p = cur->ptr;
         addref_unk(p);
         HRESULT hr = HR_OK_;
-        if (!tt_poke(ppAddr, p)) {
+        if (!tt_probe_poke_copy(ppAddr, &p, sizeof(p))) {
             tt::com_release_safe(p);
             hr = HR_E_POINTER_;
         }
@@ -1083,7 +1083,7 @@ public:
         IWSDUnknown *p = cur->ptr;
         addref_unk(p);
         HRESULT hr = HR_OK_;
-        if (!tt_poke(ppAddr, p)) {
+        if (!tt_probe_poke_copy(ppAddr, &p, sizeof(p))) {
             tt::com_release_safe(p);
             hr = HR_E_POINTER_;
         }
@@ -1182,7 +1182,7 @@ public:
         IWSDUnknown *p = cur->ptr;
         addref_unk(p);
         HRESULT hr = HR_OK_;
-        if (!tt_poke(ppContext, p)) {
+        if (!tt_probe_poke_copy(ppContext, &p, sizeof(p))) {
             tt::com_release_safe(p);
             hr = HR_E_POINTER_;
         }
@@ -2423,40 +2423,68 @@ static void wsd_linked_detach(void *child)
     wsd_detach_locked(pool, child);
 }
 
-struct WsdComBox {
-    LONG refs = 1;
-    IWSDUnknown *p = nullptr;
-    explicit WsdComBox(IWSDUnknown *x) : p(x) { if (p) p->AddRef(); }
-    void grab() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void drop()
-    {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            IWSDUnknown *q = p;
-            delete this;
-            if (q) q->Release();
-        }
+static void release_wsd_unk_node(void *p)
+{
+    if (p) static_cast<tt::ComBoxNode<IWSDUnknown> *>(p)->release();
+}
+
+static void release_wsd_ctx_node(void *p)
+{
+    if (p) static_cast<tt::ComBoxNode<IWSDXMLContextObj> *>(p)->release();
+}
+
+static void drain_wsd_nodes(void *p)
+{
+    auto *v = static_cast<std::vector<tt::ComBoxNode<IWSDUnknown> *> *>(p);
+    if (!v) return;
+    tt::UnwindUndo re_guard(v, drain_wsd_nodes);
+    while (!v->empty()) {
+        tt::ComBoxNode<IWSDUnknown> *n = v->back();
+        v->pop_back();
+        if (n) n->release();
     }
-};
+    re_guard.end();
+    delete v;
+}
 
 class WsdDeviceHostImpl final : public IWSDDeviceHostObj {
     std::atomic<ULONG> ref_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string local_id_;
-    IWSDXMLContextObj *ctx_ = nullptr;
+    tt::ComBoxNode<IWSDXMLContextObj> *ctx_ = nullptr;
     bool running_ = false;
     ULONGLONG inst_id_ = 0;
-    std::unordered_map<std::u16string, WsdComBox *> services_;
+    std::unordered_map<std::u16string, tt::ComBoxNode<IWSDUnknown> *> services_;
     std::unordered_map<std::u16string, bool> discoverable_;
 public:
-    WsdDeviceHostImpl(std::u16string id, IWSDXMLContextObj *ctx) : local_id_(std::move(id)), ctx_(ctx)
-    {
-        if (ctx_) ctx_->AddRef();
-    }
+    WsdDeviceHostImpl(std::u16string id, IWSDXMLContextObj *ctx)
+        : local_id_(std::move(id)), ctx_(ctx ? tt::ComBoxNode<IWSDXMLContextObj>::retain(ctx) : nullptr)
+    {}
     ~WsdDeviceHostImpl()
     {
-        for (auto &kv : services_) if (kv.second) kv.second->drop();
-        if (ctx_) ctx_->Release();
+        auto *v = new (std::nothrow) std::vector<tt::ComBoxNode<IWSDUnknown> *>();
+        if (v && tt::try_vec_grow(*v, services_.size())) {
+            for (auto &kv : services_) if (kv.second) v->push_back(kv.second);
+            services_.clear();
+        } else {
+            delete v;
+            v = nullptr;
+        }
+        tt::ComBoxNode<IWSDXMLContextObj> *c = ctx_;
+        ctx_ = nullptr;
         pthread_mutex_destroy(&mu_);
+        tt::UnwindUndo u_v(v, drain_wsd_nodes);
+        if (c) c->release();
+        u_v.end();
+        if (v) drain_wsd_nodes(v);
+        else {
+            while (!services_.empty()) {
+                auto it = services_.begin();
+                tt::ComBoxNode<IWSDUnknown> *n = it->second;
+                services_.erase(it);
+                if (n) n->release();
+            }
+        }
     }
     HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override
     {
@@ -2469,7 +2497,28 @@ public:
         return HR_E_NOINTF_;
     }
     ULONG WINAPI AddRef() override { return ++ref_; }
-    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override
+    {
+        ULONG r = --ref_;
+        if (!r) {
+            auto *v = new (std::nothrow) std::vector<tt::ComBoxNode<IWSDUnknown> *>();
+            if (v && tt::try_vec_grow(*v, services_.size())) {
+                for (auto &kv : services_) if (kv.second) v->push_back(kv.second);
+                services_.clear();
+            } else {
+                delete v;
+                v = nullptr;
+            }
+            tt::ComBoxNode<IWSDXMLContextObj> *c = ctx_;
+            ctx_ = nullptr;
+            delete this;
+            tt::UnwindUndo u_v(v, drain_wsd_nodes);
+            if (c) c->release();
+            u_v.end();
+            if (v) drain_wsd_nodes(v);
+        }
+        return r;
+    }
     HRESULT WINAPI Init(const WCHAR *pszLocalId, IWSDXMLContextObj *pContext,
                         IWSDUnknown **ppHostAddresses, DWORD dwHostAddressCount) override
     {
@@ -2482,17 +2531,22 @@ public:
                 !tt_mem_readable(ppHostAddresses, abytes))
                 return HR_E_INVALIDARG_;
         }
-        if (pContext) pContext->AddRef();
-        IWSDXMLContextObj *old_ctx = nullptr;
+        AddRef();
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<WsdDeviceHostImpl *>(x)->Release(); });
+        tt::ComBoxNode<IWSDXMLContextObj> *next_ctx = pContext ? tt::ComBoxNode<IWSDXMLContextObj>::retain(pContext) : nullptr;
+        if (pContext && !next_ctx) { self_u.end(); Release(); return HR_E_OUTOFMEM_; }
+        tt::ComBoxNode<IWSDXMLContextObj> *old_ctx = nullptr;
         {
             tt::ScopedLock lk(mu_);
             local_id_ = std::move(s);
-            if (pContext) {
+            if (next_ctx) {
                 old_ctx = ctx_;
-                ctx_ = pContext;
+                ctx_ = next_ctx;
             }
         }
-        if (old_ctx) old_ctx->Release();
+        if (old_ctx) old_ctx->release();
+        self_u.end();
+        Release();
         return HR_OK_;
     }
     HRESULT WINAPI Start(ULONGLONG ullInstanceId, const void *, void *) override
@@ -2505,9 +2559,34 @@ public:
     HRESULT WINAPI Stop() override { tt::ScopedLock lk(mu_); running_ = false; return HR_OK_; }
     HRESULT WINAPI Terminate() override
     {
-        std::unordered_map<std::u16string, WsdComBox *> doomed;
-        { tt::ScopedLock lk(mu_); running_ = false; doomed.swap(services_); discoverable_.clear(); }
-        for (auto &kv : doomed) if (kv.second) kv.second->drop();
+        auto *v = new (std::nothrow) std::vector<tt::ComBoxNode<IWSDUnknown> *>();
+        {
+            tt::ScopedLock lk(mu_);
+            running_ = false;
+            discoverable_.clear();
+            if (v && tt::try_vec_grow(*v, services_.size())) {
+                for (auto &kv : services_) if (kv.second) v->push_back(kv.second);
+                services_.clear();
+            } else {
+                delete v;
+                v = nullptr;
+            }
+        }
+        if (v) {
+            drain_wsd_nodes(v);
+        } else {
+            for (;;) {
+                tt::ComBoxNode<IWSDUnknown> *n = nullptr;
+                {
+                    tt::ScopedLock lk(mu_);
+                    if (services_.empty()) break;
+                    auto it = services_.begin();
+                    n = it->second;
+                    services_.erase(it);
+                }
+                if (n) n->release();
+            }
+        }
         return HR_OK_;
     }
     HRESULT WINAPI RegisterPortType(const void *p) override { return p ? HR_OK_ : HR_E_INVALIDARG_; }
@@ -2517,9 +2596,11 @@ public:
         std::u16string id;
         if (!pszServiceId || !read_wstr_wsd(pszServiceId, id) || id.empty()) return HR_E_INVALIDARG_;
         if (pService && !com_ptr_readable(pService)) return HR_E_INVALIDARG_;
-        WsdComBox *box = pService ? new (std::nothrow) WsdComBox(pService) : nullptr;
-        if (pService && !box) return HR_E_OUTOFMEM_;
-        WsdComBox *old = nullptr;
+        AddRef();
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<WsdDeviceHostImpl *>(x)->Release(); });
+        tt::ComBoxNode<IWSDUnknown> *box = pService ? tt::ComBoxNode<IWSDUnknown>::retain(pService) : nullptr;
+        if (pService && !box) { self_u.end(); Release(); return HR_E_OUTOFMEM_; }
+        tt::ComBoxNode<IWSDUnknown> *old = nullptr;
         {
             tt::ScopedLock lk(mu_);
             auto it = services_.find(id);
@@ -2527,14 +2608,16 @@ public:
             services_[id] = box;
             discoverable_[id] = true;
         }
-        if (old) old->drop();
+        if (old) old->release();
+        self_u.end();
+        Release();
         return HR_OK_;
     }
     HRESULT WINAPI RetireService(const WCHAR *pszServiceId) override
     {
         std::u16string id;
         if (!pszServiceId || !read_wstr_wsd(pszServiceId, id) || id.empty()) return HR_E_INVALIDARG_;
-        WsdComBox *old = nullptr;
+        tt::ComBoxNode<IWSDUnknown> *old = nullptr;
         {
             tt::ScopedLock lk(mu_);
             auto it = services_.find(id);
@@ -2543,7 +2626,7 @@ public:
             services_.erase(it);
             discoverable_.erase(id);
         }
-        if (old) old->drop();
+        if (old) old->release();
         return HR_OK_;
     }
     HRESULT WINAPI AddDynamicService(const WCHAR *pszServiceId, const WCHAR *, const void *, const WSDXML_NAME_T *,
@@ -2582,21 +2665,30 @@ public:
         *ppService = nullptr;
         std::u16string id;
         if (!pszServiceId || !read_wstr_wsd(pszServiceId, id) || id.empty()) return HR_E_INVALIDARG_;
-        WsdComBox *box = nullptr;
+        tt::ComBoxNode<IWSDUnknown> *box = nullptr;
         {
             tt::ScopedLock lk(mu_);
             auto it = services_.find(id);
             if (it == services_.end()) return HR_E_FAIL_;
             box = it->second;
-            if (box) box->grab();
+            if (box) box->pin();
         }
+        HRESULT hr = HR_OK_;
         if (box) {
-            IWSDUnknown *svc = box->p;
-            if (svc) svc->AddRef();
-            box->drop();
-            *ppService = svc;
+            tt::UnwindUndo undo(box, release_wsd_unk_node);
+            IWSDUnknown *svc = box->ptr;
+            if (svc) {
+                if (!tt::com_addref_safe(svc)) {
+                    hr = HR_E_FAIL_;
+                } else if (!tt_probe_poke_copy(ppService, &svc, sizeof(svc))) {
+                    tt::com_release_safe(svc);
+                    hr = HR_E_POINTER_;
+                }
+            }
+            undo.end();
+            box->release();
         }
-        return HR_OK_;
+        return hr;
     }
     HRESULT WINAPI SetPostRegisterCallback(void *) override { return HR_OK_; }
 };
@@ -2606,20 +2698,25 @@ class WsdDeviceProxyImpl final : public IWSDDeviceProxyObj {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string device_id_;
     std::u16string local_id_;
-    IWSDUnknown *addr_ = nullptr;
-    IWSDXMLContextObj *ctx_ = nullptr;
+    tt::ComBoxNode<IWSDUnknown> *addr_ = nullptr;
+    tt::ComBoxNode<IWSDXMLContextObj> *ctx_ = nullptr;
 public:
     WsdDeviceProxyImpl(std::u16string did, std::u16string lid, IWSDUnknown *addr, IWSDXMLContextObj *ctx)
-        : device_id_(std::move(did)), local_id_(std::move(lid)), addr_(addr), ctx_(ctx)
-    {
-        if (addr_) addr_->AddRef();
-        if (ctx_) ctx_->AddRef();
-    }
+        : device_id_(std::move(did)), local_id_(std::move(lid)),
+          addr_(addr ? tt::ComBoxNode<IWSDUnknown>::retain(addr) : nullptr),
+          ctx_(ctx ? tt::ComBoxNode<IWSDXMLContextObj>::retain(ctx) : nullptr)
+    {}
     ~WsdDeviceProxyImpl()
     {
-        if (addr_) addr_->Release();
-        if (ctx_) ctx_->Release();
+        tt::ComBoxNode<IWSDUnknown> *a = addr_;
+        tt::ComBoxNode<IWSDXMLContextObj> *c = ctx_;
+        addr_ = nullptr;
+        ctx_ = nullptr;
         pthread_mutex_destroy(&mu_);
+        tt::UnwindUndo u_c(c, release_wsd_ctx_node);
+        if (a) a->release();
+        u_c.end();
+        if (c) c->release();
     }
     HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override
     {
@@ -2632,7 +2729,22 @@ public:
         return HR_E_NOINTF_;
     }
     ULONG WINAPI AddRef() override { return ++ref_; }
-    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override
+    {
+        ULONG r = --ref_;
+        if (!r) {
+            tt::ComBoxNode<IWSDUnknown> *a = addr_;
+            tt::ComBoxNode<IWSDXMLContextObj> *c = ctx_;
+            addr_ = nullptr;
+            ctx_ = nullptr;
+            delete this;
+            tt::UnwindUndo u_c(c, release_wsd_ctx_node);
+            if (a) a->release();
+            u_c.end();
+            if (c) c->release();
+        }
+        return r;
+    }
     HRESULT WINAPI Init(const WCHAR *pszDeviceId, IWSDUnknown *pDeviceAddress, const WCHAR *pszLocalId,
                         IWSDXMLContextObj *pContext, IWSDDeviceProxyObj *) override
     {
@@ -2641,19 +2753,35 @@ public:
         if (pszLocalId && !read_wstr_wsd(pszLocalId, lid)) return HR_E_INVALIDARG_;
         if (pDeviceAddress && !com_ptr_readable(pDeviceAddress)) return HR_E_INVALIDARG_;
         if (pContext && !com_ptr_readable(pContext)) return HR_E_INVALIDARG_;
-        if (pDeviceAddress) pDeviceAddress->AddRef();
-        if (pContext) pContext->AddRef();
-        IWSDUnknown *old_a = nullptr;
-        IWSDXMLContextObj *old_c = nullptr;
+        AddRef();
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<WsdDeviceProxyImpl *>(x)->Release(); });
+        tt::ComBoxNode<IWSDUnknown> *next_a = pDeviceAddress ? tt::ComBoxNode<IWSDUnknown>::retain(pDeviceAddress) : nullptr;
+        if (pDeviceAddress && !next_a) { self_u.end(); Release(); return HR_E_OUTOFMEM_; }
+        tt::UnwindUndo u_na(next_a, release_wsd_unk_node);
+        tt::ComBoxNode<IWSDXMLContextObj> *next_c = pContext ? tt::ComBoxNode<IWSDXMLContextObj>::retain(pContext) : nullptr;
+        if (pContext && !next_c) {
+            u_na.end();
+            if (next_a) next_a->release();
+            self_u.end();
+            Release();
+            return HR_E_OUTOFMEM_;
+        }
+        u_na.end();
+        tt::ComBoxNode<IWSDUnknown> *old_a = nullptr;
+        tt::ComBoxNode<IWSDXMLContextObj> *old_c = nullptr;
         {
             tt::ScopedLock lk(mu_);
             device_id_ = std::move(did);
             local_id_ = std::move(lid);
-            old_a = addr_; addr_ = pDeviceAddress;
-            old_c = ctx_; ctx_ = pContext;
+            old_a = addr_; addr_ = next_a;
+            old_c = ctx_; ctx_ = next_c;
         }
-        if (old_a) old_a->Release();
-        if (old_c) old_c->Release();
+        tt::UnwindUndo u_oc(old_c, release_wsd_ctx_node);
+        if (old_a) old_a->release();
+        u_oc.end();
+        if (old_c) old_c->release();
+        self_u.end();
+        Release();
         return HR_OK_;
     }
     HRESULT WINAPI BeginGetMetadata(void **ppResult) override
@@ -2760,10 +2888,17 @@ public:
 class WsdHttpTransportImpl final : public IWSDHttpTransportObj {
     std::atomic<ULONG> ref_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    WsdComBox *addr_ = nullptr;
+    tt::ComBoxNode<IWSDUnknown> *addr_ = nullptr;
 public:
-    explicit WsdHttpTransportImpl(IWSDUnknown *addr) : addr_(addr ? new (std::nothrow) WsdComBox(addr) : nullptr) {}
-    ~WsdHttpTransportImpl() { if (addr_) addr_->drop(); pthread_mutex_destroy(&mu_); }
+    explicit WsdHttpTransportImpl(IWSDUnknown *addr)
+        : addr_(addr ? tt::ComBoxNode<IWSDUnknown>::retain(addr) : nullptr) {}
+    ~WsdHttpTransportImpl()
+    {
+        tt::ComBoxNode<IWSDUnknown> *a = addr_;
+        addr_ = nullptr;
+        pthread_mutex_destroy(&mu_);
+        if (a) a->release();
+    }
     HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
@@ -2775,32 +2910,57 @@ public:
         return HR_E_NOINTF_;
     }
     ULONG WINAPI AddRef() override { return ++ref_; }
-    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override
+    {
+        ULONG r = --ref_;
+        if (!r) {
+            tt::ComBoxNode<IWSDUnknown> *a = addr_;
+            addr_ = nullptr;
+            delete this;
+            if (a) a->release();
+        }
+        return r;
+    }
     HRESULT WINAPI GetAddress(IWSDUnknown **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
         *pp = nullptr;
-        WsdComBox *box = nullptr;
+        tt::ComBoxNode<IWSDUnknown> *box = nullptr;
         {
             tt::ScopedLock lk(mu_);
             box = addr_;
-            if (box) box->grab();
+            if (box) box->pin();
         }
         if (!box) return HR_E_FAIL_;
-        IWSDUnknown *a = box->p;
-        if (a) a->AddRef();
-        box->drop();
-        *pp = a;
-        return a ? HR_OK_ : HR_E_FAIL_;
+        tt::UnwindUndo undo(box, release_wsd_unk_node);
+        IWSDUnknown *a = box->ptr;
+        HRESULT hr = HR_E_FAIL_;
+        if (a) {
+            if (tt::com_addref_safe(a)) {
+                if (tt_probe_poke_copy(pp, &a, sizeof(a))) {
+                    hr = HR_OK_;
+                } else {
+                    tt::com_release_safe(a);
+                    hr = HR_E_POINTER_;
+                }
+            }
+        }
+        undo.end();
+        box->release();
+        return hr;
     }
     HRESULT WINAPI SetAddress(IWSDUnknown *p) override
     {
         if (p && !com_ptr_readable(p)) return HR_E_INVALIDARG_;
-        WsdComBox *box = p ? new (std::nothrow) WsdComBox(p) : nullptr;
-        if (p && !box) return HR_E_OUTOFMEM_;
-        WsdComBox *old = nullptr;
+        AddRef();
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<WsdHttpTransportImpl *>(x)->Release(); });
+        tt::ComBoxNode<IWSDUnknown> *box = p ? tt::ComBoxNode<IWSDUnknown>::retain(p) : nullptr;
+        if (p && !box) { self_u.end(); Release(); return HR_E_OUTOFMEM_; }
+        tt::ComBoxNode<IWSDUnknown> *old = nullptr;
         { tt::ScopedLock lk(mu_); old = addr_; addr_ = box; }
-        if (old) old->drop();
+        if (old) old->release();
+        self_u.end();
+        Release();
         return HR_OK_;
     }
     HRESULT WINAPI Stop() override { return HR_OK_; }
@@ -2809,14 +2969,16 @@ public:
 class WsdUdpTransportImpl final : public IWSDUdpTransportObj {
     std::atomic<ULONG> ref_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    WsdComBox *addr_ = nullptr;
+    tt::ComBoxNode<IWSDUnknown> *addr_ = nullptr;
     int sock_ = -1;
 public:
     ~WsdUdpTransportImpl()
     {
         if (sock_ >= 0) close(sock_);
-        if (addr_) addr_->drop();
+        tt::ComBoxNode<IWSDUnknown> *a = addr_;
+        addr_ = nullptr;
         pthread_mutex_destroy(&mu_);
+        if (a) a->release();
     }
     HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override
     {
@@ -2829,32 +2991,57 @@ public:
         return HR_E_NOINTF_;
     }
     ULONG WINAPI AddRef() override { return ++ref_; }
-    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override
+    {
+        ULONG r = --ref_;
+        if (!r) {
+            tt::ComBoxNode<IWSDUnknown> *a = addr_;
+            addr_ = nullptr;
+            delete this;
+            if (a) a->release();
+        }
+        return r;
+    }
     HRESULT WINAPI GetAddress(IWSDUnknown **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return HR_E_POINTER_;
         *pp = nullptr;
-        WsdComBox *box = nullptr;
+        tt::ComBoxNode<IWSDUnknown> *box = nullptr;
         {
             tt::ScopedLock lk(mu_);
             box = addr_;
-            if (box) box->grab();
+            if (box) box->pin();
         }
         if (!box) return HR_E_FAIL_;
-        IWSDUnknown *a = box->p;
-        if (a) a->AddRef();
-        box->drop();
-        *pp = a;
-        return a ? HR_OK_ : HR_E_FAIL_;
+        tt::UnwindUndo undo(box, release_wsd_unk_node);
+        IWSDUnknown *a = box->ptr;
+        HRESULT hr = HR_E_FAIL_;
+        if (a) {
+            if (tt::com_addref_safe(a)) {
+                if (tt_probe_poke_copy(pp, &a, sizeof(a))) {
+                    hr = HR_OK_;
+                } else {
+                    tt::com_release_safe(a);
+                    hr = HR_E_POINTER_;
+                }
+            }
+        }
+        undo.end();
+        box->release();
+        return hr;
     }
     HRESULT WINAPI SetAddress(IWSDUnknown *p) override
     {
         if (p && !com_ptr_readable(p)) return HR_E_INVALIDARG_;
-        WsdComBox *box = p ? new (std::nothrow) WsdComBox(p) : nullptr;
-        if (p && !box) return HR_E_OUTOFMEM_;
-        WsdComBox *old = nullptr;
+        AddRef();
+        tt::UnwindUndo self_u(this, [](void *x) { static_cast<WsdUdpTransportImpl *>(x)->Release(); });
+        tt::ComBoxNode<IWSDUnknown> *box = p ? tt::ComBoxNode<IWSDUnknown>::retain(p) : nullptr;
+        if (p && !box) { self_u.end(); Release(); return HR_E_OUTOFMEM_; }
+        tt::ComBoxNode<IWSDUnknown> *old = nullptr;
         { tt::ScopedLock lk(mu_); old = addr_; addr_ = box; }
-        if (old) old->drop();
+        if (old) old->release();
+        self_u.end();
+        Release();
         return HR_OK_;
     }
     HRESULT WINAPI Bind(IWSDUnknown *p) override
@@ -2881,10 +3068,16 @@ public:
 
 class WsdMetadataAgentImpl final : public IWSDMetadataAgentObj {
     std::atomic<ULONG> ref_{1};
-    IWSDXMLContextObj *ctx_ = nullptr;
+    tt::ComBoxNode<IWSDXMLContextObj> *ctx_ = nullptr;
 public:
-    explicit WsdMetadataAgentImpl(IWSDXMLContextObj *ctx) : ctx_(ctx) { if (ctx_) ctx_->AddRef(); }
-    ~WsdMetadataAgentImpl() { if (ctx_) ctx_->Release(); }
+    explicit WsdMetadataAgentImpl(IWSDXMLContextObj *ctx)
+        : ctx_(ctx ? tt::ComBoxNode<IWSDXMLContextObj>::retain(ctx) : nullptr) {}
+    ~WsdMetadataAgentImpl()
+    {
+        tt::ComBoxNode<IWSDXMLContextObj> *c = ctx_;
+        ctx_ = nullptr;
+        if (c) c->release();
+    }
     HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return HR_E_POINTER_;
@@ -2896,13 +3089,38 @@ public:
         return HR_E_NOINTF_;
     }
     ULONG WINAPI AddRef() override { return ++ref_; }
-    ULONG WINAPI Release() override { ULONG r = --ref_; if (!r) delete this; return r; }
+    ULONG WINAPI Release() override
+    {
+        ULONG r = --ref_;
+        if (!r) {
+            tt::ComBoxNode<IWSDXMLContextObj> *c = ctx_;
+            ctx_ = nullptr;
+            delete this;
+            if (c) c->release();
+        }
+        return r;
+    }
     HRESULT WINAPI GetXMLContext(IWSDXMLContextObj **ppCtx) override
     {
         if (!ppCtx || !tt_mem_writable(ppCtx, sizeof(*ppCtx))) return HR_E_POINTER_;
-        if (ctx_) ctx_->AddRef();
-        *ppCtx = ctx_;
-        return ctx_ ? HR_OK_ : HR_E_FAIL_;
+        *ppCtx = nullptr;
+        if (!ctx_ || !ctx_->ptr) return HR_E_FAIL_;
+        tt::ComBoxNode<IWSDXMLContextObj> *c = ctx_;
+        c->pin();
+        tt::UnwindUndo undo(c, release_wsd_ctx_node);
+        IWSDXMLContextObj *p = c->ptr;
+        HRESULT hr = HR_E_FAIL_;
+        if (tt::com_addref_safe(p)) {
+            if (tt_probe_poke_copy(ppCtx, &p, sizeof(p))) {
+                hr = HR_OK_;
+            } else {
+                tt::com_release_safe(p);
+                hr = HR_E_POINTER_;
+            }
+        }
+        undo.end();
+        c->release();
+        return hr;
     }
 };
 
@@ -4611,13 +4829,20 @@ static WINAPI DWORD tt_SnmpStartup(DWORD *nMajor, DWORD *nMinor, DWORD *nLevel, 
         (nTranslate && !tt_mem_writable(nTranslate, 4)) ||
         (nRetransmit && !tt_mem_writable(nRetransmit, 4)))
         return SNMPAPI_FAILURE_;
-    auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
-    if (nMajor) *nMajor = 2;
-    if (nMinor) *nMinor = 0;
-    if (nLevel) *nLevel = 2;
-    if (nTranslate) *nTranslate = st.translate_mode;
-    if (nRetransmit) *nRetransmit = st.retransmit_mode;
+    DWORD tr = 0, ret = 0;
+    {
+        auto &st = wsnmp_state();
+        tt::ScopedLock lk(st.mu);
+        tr = st.translate_mode;
+        ret = st.retransmit_mode;
+    }
+    DWORD maj = 2, min = 0, lvl = 2;
+    if ((nMajor && !tt_probe_poke_copy(nMajor, &maj, sizeof(maj))) ||
+        (nMinor && !tt_probe_poke_copy(nMinor, &min, sizeof(min))) ||
+        (nLevel && !tt_probe_poke_copy(nLevel, &lvl, sizeof(lvl))) ||
+        (nTranslate && !tt_probe_poke_copy(nTranslate, &tr, sizeof(tr))) ||
+        (nRetransmit && !tt_probe_poke_copy(nRetransmit, &ret, sizeof(ret))))
+        return SNMPAPI_FAILURE_;
     return SNMPAPI_SUCCESS_;
 }
 
@@ -4636,10 +4861,13 @@ static WINAPI DWORD tt_SnmpCleanup(void)
 static WINAPI DWORD tt_SnmpGetTranslateMode(DWORD *mode)
 {
     if (!mode || !tt_mem_writable(mode, 4)) return SNMPAPI_FAILURE_;
-    auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
-    *mode = st.translate_mode;
-    return SNMPAPI_SUCCESS_;
+    DWORD v = 0;
+    {
+        auto &st = wsnmp_state();
+        tt::ScopedLock lk(st.mu);
+        v = st.translate_mode;
+    }
+    return tt_probe_poke_copy(mode, &v, sizeof(v)) ? SNMPAPI_SUCCESS_ : SNMPAPI_FAILURE_;
 }
 
 static WINAPI DWORD tt_SnmpSetTranslateMode(DWORD mode)
@@ -4654,10 +4882,13 @@ static WINAPI DWORD tt_SnmpSetTranslateMode(DWORD mode)
 static WINAPI DWORD tt_SnmpGetRetransmitMode(DWORD *mode)
 {
     if (!mode || !tt_mem_writable(mode, 4)) return SNMPAPI_FAILURE_;
-    auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
-    *mode = st.retransmit_mode;
-    return SNMPAPI_SUCCESS_;
+    DWORD v = 0;
+    {
+        auto &st = wsnmp_state();
+        tt::ScopedLock lk(st.mu);
+        v = st.retransmit_mode;
+    }
+    return tt_probe_poke_copy(mode, &v, sizeof(v)) ? SNMPAPI_SUCCESS_ : SNMPAPI_FAILURE_;
 }
 
 static WINAPI DWORD tt_SnmpSetRetransmitMode(DWORD mode)

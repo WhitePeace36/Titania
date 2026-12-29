@@ -23,6 +23,7 @@
 #include "util/live_com.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -633,11 +634,11 @@ public:
 
         if (!data) {
             dml_release_com_node(copy_node);
-            return tt_poke(dataSize, need) ? S_OK : E_POINTER;
+            return tt_probe_poke_copy(dataSize, &need, sizeof(need)) ? S_OK : E_POINTER;
         }
         if (cap < need) {
             dml_release_com_node(copy_node);
-            return tt_poke(dataSize, need) ? DXGI_ERROR_MORE_DATA_ : E_POINTER;
+            return tt_probe_poke_copy(dataSize, &need, sizeof(need)) ? DXGI_ERROR_MORE_DATA_ : E_POINTER;
         }
         if (need > 0 && !tt_mem_writable(data, need)) {
             dml_release_com_node(copy_node);
@@ -651,7 +652,7 @@ public:
                 dml_release_com_node(copy_node);
                 return E_FAIL;
             }
-            if (!tt_poke_copy(data, &p, sizeof(p)) || !tt_poke(dataSize, need)) {
+            if (!tt_probe_poke_copy(data, &p, sizeof(p)) || !tt_probe_poke_copy(dataSize, &need, sizeof(need))) {
                 if (p) tt::com_release_safe(p);
                 node_undo.end();
                 dml_release_com_node(copy_node);
@@ -661,9 +662,9 @@ public:
             dml_release_com_node(copy_node);
             return S_OK;
         } else if (need > 0) {
-            if (!tt_poke_copy(data, copy_bytes.data(), need)) return E_POINTER;
+            if (!tt_probe_poke_copy(data, copy_bytes.data(), need)) return E_POINTER;
         }
-        return tt_poke(dataSize, need) ? S_OK : E_POINTER;
+        return tt_probe_poke_copy(dataSize, &need, sizeof(need)) ? S_OK : E_POINTER;
     }
 
     HRESULT set(const GUID &guid_ref, UINT32 dataSize, const void *data)
@@ -677,7 +678,7 @@ public:
         if (data && dataSize > 0) {
             if (!tt::try_alloc_probe(dataSize)) return E_OUTOFMEMORY;
             buf.resize(dataSize);
-            if (!tt_peek_copy(buf.data(), data, dataSize)) return E_POINTER;
+            if (!tt_probe_peek_copy(buf.data(), data, dataSize)) return E_POINTER;
         }
         {
             tt::ScopedLock lk(lock_);
@@ -1111,7 +1112,7 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
                 return false;
             if (!tt::try_alloc_probe(cb)) return false;
             spec->channel_bias.resize(c.ChannelCount);
-            if (!tt_peek_copy(spec->channel_bias.data(), c.Bias, cb)) { spec->channel_bias.clear(); return false; }
+            if (!tt_probe_peek_copy(spec->channel_bias.data(), c.Bias, cb)) { spec->channel_bias.clear(); return false; }
         }
         spec->scale = c.Scale;
         spec->inputs.push_back(std::move(in));
@@ -1974,7 +1975,7 @@ public:
             return E_OUTOFMEMORY;
         std::unique_ptr<IDMLCompiledOperator *[]> snap(operatorCount ? new (std::nothrow) IDMLCompiledOperator *[operatorCount] : nullptr);
         if (operatorCount > 0 && !snap) return E_OUTOFMEMORY;
-        if (operatorCount > 0 && !tt_peek_copy(snap.get(), operators, ptr_cb)) return E_INVALIDARG;
+        if (operatorCount > 0 && !tt_probe_peek_copy(snap.get(), operators, ptr_cb)) return E_INVALIDARG;
         std::vector<tt::ComPtr<DmlCompiledOperator>> next;
         if (operatorCount > 0) {
             size_t vec_cb = 0;
@@ -2056,11 +2057,11 @@ class DmlBindingTable final : public tt::LiveCom<DmlBindingTable, IDMLBindingTab
         if (!tt::try_alloc_probe(ins_cb)) { delete[] raw; delete st; return nullptr; }
         for (UINT32 i = 0; i < count; ++i) {
             DML_BINDING_DESC d = {};
-            if (!tt_peek_copy(&d, descs + i, sizeof(d))) { delete[] raw; delete st; return nullptr; }
+            if (!tt_probe_peek_copy(&d, descs + i, sizeof(d))) { delete[] raw; delete st; return nullptr; }
             RawBind rb = { nullptr, 0, 0 };
             if (d.Type == DML_BINDING_TYPE_BUFFER && d.Desc) {
                 DML_BUFFER_BINDING bb = {};
-                if (tt_peek_copy(&bb, d.Desc, sizeof(bb)) && bb.Buffer) {
+                if (tt_probe_peek_copy(&bb, d.Desc, sizeof(bb)) && bb.Buffer) {
                     rb.buf = bb.Buffer; rb.off = bb.Offset; rb.sz = bb.SizeInBytes;
                 }
             }
@@ -2235,6 +2236,7 @@ public:
         tt::ComPtr<DmlCompiledOperator> co;
         std::vector<BoundSlot>          ins, outs;
         std::vector<MappedBinding>      m_ins, m_outs;
+        std::vector<size_t>             staged_ins, staged_outs;
         bool                            executed = false;
     };
     static void dispatch_cleanup(void *p);
@@ -2552,7 +2554,7 @@ public:
 
         for (UINT32 i = 0; i < gd.NodeCount; ++i) {
             DML_GRAPH_NODE_DESC nd = {};
-            if (!tt_peek_copy(&nd, gd.Nodes + i, sizeof(nd))) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(&nd, gd.Nodes + i, sizeof(nd))) return E_INVALIDARG;
             if (nd.Type == DML_GRAPH_NODE_TYPE_OPERATOR) {
                 if (!nd.Desc || !tt_probe_read_obj(static_cast<const DML_OPERATOR_GRAPH_NODE_DESC *>(nd.Desc)))
                     return E_INVALIDARG;
@@ -2574,7 +2576,7 @@ public:
                     if (cnd.DataSize > plan.nodes[i].const_data.max_size() || !tt::try_alloc_probe(cnd.DataSize))
                         return E_OUTOFMEMORY;
                     plan.nodes[i].const_data.resize(cnd.DataSize);
-                    if (!tt_peek_copy(plan.nodes[i].const_data.data(), cnd.Data, cnd.DataSize))
+                    if (!tt_probe_peek_copy(plan.nodes[i].const_data.data(), cnd.Data, cnd.DataSize))
                         return E_INVALIDARG;
                 }
             } else {
@@ -2616,7 +2618,7 @@ public:
         /* Parse InputEdges */
         for (UINT32 i = 0; i < gd.InputEdgeCount; ++i) {
             DML_GRAPH_EDGE_DESC ed = {};
-            if (!tt_peek_copy(&ed, gd.InputEdges + i, sizeof(ed))) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(&ed, gd.InputEdges + i, sizeof(ed))) return E_INVALIDARG;
             if (ed.Type != DML_GRAPH_EDGE_TYPE_INPUT || !ed.Desc ||
                 !tt_probe_read_obj(static_cast<const DML_INPUT_GRAPH_EDGE_DESC *>(ed.Desc)))
                 return E_INVALIDARG;
@@ -2634,7 +2636,7 @@ public:
         std::vector<UINT32> indegree(n_cnt, 0);
         for (UINT32 i = 0; i < gd.IntermediateEdgeCount; ++i) {
             DML_GRAPH_EDGE_DESC ed = {};
-            if (!tt_peek_copy(&ed, gd.IntermediateEdges + i, sizeof(ed))) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(&ed, gd.IntermediateEdges + i, sizeof(ed))) return E_INVALIDARG;
             if (ed.Type != DML_GRAPH_EDGE_TYPE_INTERMEDIATE || !ed.Desc ||
                 !tt_probe_read_obj(static_cast<const DML_INTERMEDIATE_GRAPH_EDGE_DESC *>(ed.Desc)))
                 return E_INVALIDARG;
@@ -2673,7 +2675,7 @@ public:
         }
         for (UINT32 i = 0; i < gd.OutputEdgeCount; ++i) {
             DML_GRAPH_EDGE_DESC ed = {};
-            if (!tt_peek_copy(&ed, gd.OutputEdges + i, sizeof(ed))) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(&ed, gd.OutputEdges + i, sizeof(ed))) return E_INVALIDARG;
             if (ed.Type != DML_GRAPH_EDGE_TYPE_OUTPUT || !ed.Desc ||
                 !tt_probe_read_obj(static_cast<const DML_OUTPUT_GRAPH_EDGE_DESC *>(ed.Desc)))
                 return E_INVALIDARG;
@@ -2830,13 +2832,26 @@ void DmlCommandRecorder::dispatch_cleanup(void *p)
     delete st;
 }
 
+static void dml_unwind_unmap_empty(void *p)
+{
+    auto *res = static_cast<tt::IUnknown *>(p);
+    if (!res || !tt_probe_com_iface(res, D12R_Unmap + 1, true)) return;
+    auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(res, D12R_Unmap);
+    D3D12_RANGE r_empty = { 0, 0 };
+    tt::AppCall app;
+    fn_unmap(res, 0, &r_empty);
+}
+
 static bool stage_readback_inputs(DmlStaging *stg, tt::IUnknown *d3d12_dev,
                                   const std::vector<BoundSlot> &ins,
                                   std::vector<MappedBinding> &m_ins,
                                   const std::vector<size_t> &indices)
 {
     if (indices.empty()) return true;
-    std::vector<uint64_t> offs(indices.size(), 0);
+    tt::BoxVec<uint64_t> offs_box;
+    if (!offs_box.v || !tt::try_vec_grow(*offs_box.v, indices.size())) return false;
+    std::vector<uint64_t> &offs = *offs_box.v;
+    offs.assign(indices.size(), 0);
     UINT64 total = 0;
     for (size_t k = 0; k < indices.size(); ++k) {
         const BoundSlot &slot = ins[indices[k]];
@@ -2861,14 +2876,15 @@ static bool stage_readback_inputs(DmlStaging *stg, tt::IUnknown *d3d12_dev,
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = fn_map(stg->readback, 0, &r_read, &ptr); }
     if (hr < 0 || !ptr) return false;
+    tt::UnwindUndo unmap_undo(stg->readback, dml_unwind_unmap_empty);
     bool ok = tt_mem_readable(ptr, (size_t)total);
     if (ok) {
         for (size_t k = 0; k < indices.size(); ++k) {
             size_t idx = indices[k];
             const BoundSlot &slot = ins[idx];
-            if (!tt::try_alloc_probe((size_t)slot.size)) { ok = false; break; }
+            if (!tt::try_vec_grow(m_ins[idx].staging_buf, (size_t)slot.size)) { ok = false; break; }
             m_ins[idx].staging_buf.resize((size_t)slot.size);
-            if (!tt_peek_copy(m_ins[idx].staging_buf.data(), (const uint8_t *)ptr + (size_t)offs[k], (size_t)slot.size)) {
+            if (!tt_probe_peek_copy(m_ins[idx].staging_buf.data(), (const uint8_t *)ptr + (size_t)offs[k], (size_t)slot.size)) {
                 ok = false;
                 break;
             }
@@ -2880,6 +2896,7 @@ static bool stage_readback_inputs(DmlStaging *stg, tt::IUnknown *d3d12_dev,
             m_ins[idx].staged = true;
         }
     }
+    unmap_undo.end();
     D3D12_RANGE r_empty = { 0, 0 };
     { tt::AppCall app; fn_unmap(stg->readback, 0, &r_empty); }
     return ok;
@@ -2891,7 +2908,10 @@ static bool stage_upload_outputs(DmlStaging *stg, tt::IUnknown *d3d12_dev,
                                  const std::vector<size_t> &indices)
 {
     if (indices.empty()) return true;
-    std::vector<uint64_t> offs(indices.size(), 0);
+    tt::BoxVec<uint64_t> offs_box;
+    if (!offs_box.v || !tt::try_vec_grow(*offs_box.v, indices.size())) return false;
+    std::vector<uint64_t> &offs = *offs_box.v;
+    offs.assign(indices.size(), 0);
     UINT64 total = 0;
     for (size_t k = 0; k < indices.size(); ++k) {
         size_t idx = indices[k];
@@ -2911,16 +2931,18 @@ static bool stage_upload_outputs(DmlStaging *stg, tt::IUnknown *d3d12_dev,
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = fn_map(stg->upload, 0, &r_empty, &ptr); }
     if (hr < 0 || !ptr) return false;
+    tt::UnwindUndo unmap_undo(stg->upload, dml_unwind_unmap_empty);
     bool ok = tt_mem_writable(ptr, (size_t)total);
     if (ok) {
         for (size_t k = 0; k < indices.size(); ++k) {
             size_t idx = indices[k];
-            if (!tt_poke_copy((uint8_t *)ptr + (size_t)offs[k], m_outs[idx].staging_buf.data(), m_outs[idx].staging_buf.size())) {
+            if (!tt_probe_poke_copy((uint8_t *)ptr + (size_t)offs[k], m_outs[idx].staging_buf.data(), m_outs[idx].staging_buf.size())) {
                 ok = false;
                 break;
             }
         }
     }
+    unmap_undo.end();
     D3D12_RANGE r_written = { 0, ok ? (SIZE_T)total : 0 };
     { tt::AppCall app; fn_unmap(stg->upload, 0, &r_written); }
     if (!ok) return false;
@@ -2959,7 +2981,8 @@ void WINAPI DmlCommandRecorder::RecordDispatch(tt::IUnknown *commandList, IDMLDi
     st->bt->snapshot(st->ins, st->outs);
     st->m_ins.resize(st->ins.size());
     st->m_outs.resize(st->outs.size());
-    std::vector<size_t> staged_ins, staged_outs;
+    auto &staged_ins = st->staged_ins;
+    auto &staged_outs = st->staged_outs;
     for (size_t i = 0; i < st->ins.size(); ++i) {
         if (st->ins[i].res && st->ins[i].size > 0) {
             bool try_stage = false;

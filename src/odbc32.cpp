@@ -20,6 +20,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/reg_list.h"
 #include "util/try_alloc.h"
 #include "util/code_ptr.h"
 #include "util/unwind_undo.h"
@@ -539,40 +540,32 @@ static LONG reg_delete_tree_w(HKEY k, const char16_t *subkey)
 
 static void reg_enum_sz_values_w(HKEY k, std::vector<std::pair<std::u16string, std::u16string>> &out)
 {
-    auto fn = TT_BUILTIN_FN("advapi32", RegEnumValueW, LONG, HKEY, DWORD, LPWSTR, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
-    if (!fn) return;
-    for (DWORD idx = 0; ; ++idx) {
-        WCHAR name[512];
-        DWORD name_len = 512;
-        DWORD type = 0;
-        WCHAR val[1024];
-        DWORD val_cb = sizeof(val) - sizeof(WCHAR);
-        LONG rc = fn(k, idx, name, &name_len, nullptr, &type, reinterpret_cast<BYTE *>(val), &val_cb);
-        if (rc == ERROR_NO_MORE_ITEMS) break;
-        if (rc != ERROR_SUCCESS) { if (rc != ERROR_MORE_DATA) break; continue; }
-        name[std::min<DWORD>(name_len, 511)] = 0;
+    std::vector<tt_reg_item> items;
+    if (tt_reg_list_values(k, items) != ERROR_SUCCESS) return;
+    for (auto &it : items) {
+        tt_reg_counted_name(&it.name);
         std::u16string vstr;
-        if (type == REG_SZ_ || type == 2) {
-            size_t chars = val_cb / sizeof(WCHAR);
-            val[std::min<size_t>(chars, 1023)] = 0;
-            vstr.assign(reinterpret_cast<const char16_t *>(val));
+        if (it.type == REG_SZ_ || it.type == 2) {
+            size_t chars = it.data.size() / sizeof(WCHAR);
+            if (chars && tt::try_str_reset_resize(vstr, chars)) {
+                memcpy(vstr.data(), it.data.data(), chars * sizeof(WCHAR));
+                size_t nul = vstr.find(u'\0');
+                if (nul != std::u16string::npos) vstr.resize(nul);
+            }
         }
-        out.emplace_back(reinterpret_cast<const char16_t *>(name), vstr);
+        if (!tt::try_vec_grow(out, out.size() + 1)) break;
+        out.emplace_back(std::move(it.name), std::move(vstr));
     }
 }
 
 static void reg_enum_subkeys_w(HKEY k, std::vector<std::u16string> &out)
 {
-    auto fn = TT_BUILTIN_FN("advapi32", RegEnumKeyExW, LONG, HKEY, DWORD, LPWSTR, DWORD *, DWORD *, LPWSTR, DWORD *, void *);
-    if (!fn) return;
-    for (DWORD idx = 0; ; ++idx) {
-        WCHAR name[512];
-        DWORD name_len = 512;
-        LONG rc = fn(k, idx, name, &name_len, nullptr, nullptr, nullptr, nullptr);
-        if (rc == ERROR_NO_MORE_ITEMS) break;
-        if (rc != ERROR_SUCCESS) { if (rc != ERROR_MORE_DATA) break; continue; }
-        name[std::min<DWORD>(name_len, 511)] = 0;
-        out.emplace_back(reinterpret_cast<const char16_t *>(name));
+    std::vector<std::u16string> names;
+    if (tt_reg_list_keys(k, names) != ERROR_SUCCESS) return;
+    for (auto &n : names) {
+        tt_reg_counted_name(&n);
+        if (!tt::try_vec_grow(out, out.size() + 1)) break;
+        out.push_back(std::move(n));
     }
 }
 
@@ -5298,8 +5291,16 @@ static BOOL sql_get_installed_drivers_impl(LPWSTR lpszBuf, WORD cbBufMax, WORD *
         if (tmp.size() >= limit) break;
         size_t avail = static_cast<size_t>(limit) - tmp.size();
         size_t copy = std::min<size_t>(it.first.size(), avail > 0 ? avail - 1 : 0);
+        if (!tt::try_vec_grow(tmp, tmp.size() + copy + 2)) {
+            inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory");
+            return FALSE;
+        }
         tmp.insert(tmp.end(), it.first.begin(), it.first.begin() + copy);
         tmp.push_back(0);
+    }
+    if (!tt::try_vec_grow(tmp, tmp.size() + 1)) {
+        inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory");
+        return FALSE;
     }
     tmp.push_back(0);
     WORD written = static_cast<WORD>(tmp.size());
@@ -5307,8 +5308,16 @@ static BOOL sql_get_installed_drivers_impl(LPWSTR lpszBuf, WORD cbBufMax, WORD *
         inst_push_error(ODBC_ERROR_INVALID_BUFF_LEN_, u"Invalid buffer length");
         return FALSE;
     }
-    memcpy(lpszBuf, tmp.data(), static_cast<size_t>(written) * sizeof(WCHAR));
-    if (pcbBufOut && (!probe_guest || tt_probe_write(pcbBufOut, sizeof(WORD)))) *pcbBufOut = written;
+    if (probe_guest) {
+        if (!tt_poke_copy(lpszBuf, tmp.data(), static_cast<size_t>(written) * sizeof(WCHAR))) {
+            inst_push_error(ODBC_ERROR_INVALID_BUFF_LEN_, u"Invalid buffer length");
+            return FALSE;
+        }
+        if (pcbBufOut) (void)tt_poke_copy(pcbBufOut, &written, sizeof(WORD));
+    } else {
+        memcpy(lpszBuf, tmp.data(), static_cast<size_t>(written) * sizeof(WCHAR));
+        if (pcbBufOut) *pcbBufOut = written;
+    }
     return TRUE;
 }
 
@@ -5320,11 +5329,16 @@ static WINAPI BOOL tt_SQLGetInstalledDriversW(LPWSTR lpszBuf, WORD cbBufMax, WOR
 static WINAPI BOOL tt_SQLGetInstalledDrivers(LPSTR lpszBuf, WORD cbBufMax, WORD *pcbBufOut)
 {
     inst_clear_errors();
-    if (!lpszBuf || cbBufMax < 2) {
+    if (!lpszBuf || cbBufMax < 2 || !tt_mem_writable(lpszBuf, cbBufMax)) {
         inst_push_error(ODBC_ERROR_INVALID_BUFF_LEN_, u"Invalid buffer length");
         return FALSE;
     }
-    std::vector<WCHAR> wbuf(cbBufMax, 0);
+    std::vector<WCHAR> wbuf;
+    if (!tt::try_vec_grow(wbuf, cbBufMax)) {
+        inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory");
+        return FALSE;
+    }
+    wbuf.assign(cbBufMax, 0);
     WORD wout = 0;
     if (!sql_get_installed_drivers_impl(wbuf.data(), cbBufMax, &wout, false)) return FALSE;
     std::vector<char> abuf;
@@ -5337,18 +5351,25 @@ static WINAPI BOOL tt_SQLGetInstalledDrivers(LPSTR lpszBuf, WORD cbBufMax, WORD 
         if (abuf.size() >= limit) break;
         size_t avail = static_cast<size_t>(limit) - abuf.size();
         size_t copy = std::min<size_t>(a.size(), avail > 0 ? avail - 1 : 0);
+        if (!tt::try_vec_grow(abuf, abuf.size() + copy + 2)) {
+            inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory");
+            return FALSE;
+        }
         abuf.insert(abuf.end(), a.begin(), a.begin() + copy);
         abuf.push_back('\0');
         pos += len + 1;
     }
+    if (!tt::try_vec_grow(abuf, abuf.size() + 1)) {
+        inst_push_error(ODBC_ERROR_OUT_OF_MEM_, u"Out of memory");
+        return FALSE;
+    }
     abuf.push_back('\0');
     WORD written = static_cast<WORD>(abuf.size());
-    if (!tt_probe_write(lpszBuf, written)) {
+    if (!tt_poke_copy(lpszBuf, abuf.data(), written)) {
         inst_push_error(ODBC_ERROR_INVALID_BUFF_LEN_, u"Invalid buffer length");
         return FALSE;
     }
-    memcpy(lpszBuf, abuf.data(), written);
-    if (pcbBufOut && tt_probe_write(pcbBufOut, sizeof(WORD))) *pcbBufOut = written;
+    if (pcbBufOut) (void)tt_poke_copy(pcbBufOut, &written, sizeof(WORD));
     return TRUE;
 }
 

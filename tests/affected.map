@@ -20471,3 +20471,17 @@ src/prefix_tools.cpp                  ^test_h32_abi_crs1_1440\b
 src/dhcpcsvc.cpp                      ^test_h32_abi_crs1_1440\b
 src/p2_web_ifaces.cpp                 ^test_h32_abi_crs1_1440\b
 tests/test_h32_abi_crs1_1440.c        ^test_h32_abi_crs1_1440\b
+
+# test_h32_p0_av_uaf_1440: Bug Hunt 32 P0/P1 AV/UAF/Unwind wave w1440-h32-p0-av-uaf
+src/xps.cpp                           ^test_h32_p0_av_uaf_1440\b
+src/dbghelp.cpp                       ^test_h32_p0_av_uaf_1440\b
+src/opcservices.cpp                   ^test_h32_p0_av_uaf_1440\b
+src/qmgr.cpp                          ^test_h32_p0_av_uaf_1440\b
+src/snmp_net_ext.cpp                  ^test_h32_p0_av_uaf_1440\b
+src/dmusic.cpp                        ^test_h32_p0_av_uaf_1440\b
+src/cabinet.cpp                       ^test_h32_p0_av_uaf_1440\b
+src/directml.cpp                      ^test_h32_p0_av_uaf_1440\b
+src/msvfw32.cpp                       ^test_h32_p0_av_uaf_1440\b
+src/user32_pointer.cpp                ^test_h32_p0_av_uaf_1440\b
+src/odbc32.cpp                        ^test_h32_p0_av_uaf_1440\b
+tests/test_h32_p0_av_uaf_1440.c       ^test_h32_p0_av_uaf_1440\b

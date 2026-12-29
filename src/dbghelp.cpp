@@ -45,6 +45,7 @@
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <zlib.h>
@@ -202,6 +203,16 @@ struct IMAGEHLP_STACK_FRAME_ {
 };
 static_assert(sizeof(IMAGEHLP_STACK_FRAME_) == 128, "IMAGEHLP_STACK_FRAME");
 
+struct HomeDirBuf {
+    char *a = nullptr;
+    WCHAR *w = nullptr;
+    void reset() {
+        tt_heap_free(a);
+        tt_heap_free(w);
+        a = nullptr;
+        w = nullptr;
+    }
+};
 struct sym_process {
     HANDLE handle;
     DWORD options = 0x00000002;   /* SYMOPT_UNDNAME */
@@ -210,8 +221,7 @@ struct sym_process {
     std::basic_string<WCHAR> search;
     std::vector<module_info> mods;     /* kept sorted by base for O(log M) module_at */
     bool mods_overlap = false;
-    char home_dir_a[1024] = {};
-    WCHAR home_dir_w[1024] = {};
+    HomeDirBuf home_dir;
     IMAGEHLP_STACK_FRAME_ ctx_frame = {};
     bool has_ctx_frame = false;
     DWORD64 local_scope_pc = 0;
@@ -225,6 +235,7 @@ struct sym_process {
     std::unordered_map<std::string, void *> srcsrv_tok_a;
     std::unordered_map<std::string, void *> srcsrv_tok_w;
     ~sym_process() {
+        home_dir.reset();
         for (auto &kv : srcsrv_tok_a) tt_heap_free(kv.second);
         for (auto &kv : srcsrv_tok_w) tt_heap_free(kv.second);
     }
@@ -301,8 +312,7 @@ std::vector<sym_process *> procs;
 DWORD global_options = 0x00000002;   /* SYMOPT_UNDNAME: Windows' default before any SymSetOptions */
 bool extended_options[4] = {};         /* SYMOPT_EX_DISABLEACCESSTIMEUPDATE .. SYMOPT_EX_NEVERLOADSYMBOLS */
 void *sym_parent_hwnd = nullptr;
-char global_home_dir_a[1024] = {};
-WCHAR global_home_dir_w[1024] = {};
+HomeDirBuf global_home_dir;
 void *windbg_ext_apis = nullptr;
 WORD windbg_ext_major = 0, windbg_ext_minor = 0;
 
@@ -816,22 +826,48 @@ bool lookup(sym_process *p, DWORD64 addr, std::string *name, DWORD64 *start, DWO
 } // namespace
 
 /* ------------------------------------------------------------------ symbol handler */
-static std::basic_string<WCHAR> default_search_path(bool *had_env = nullptr)
+static bool get_env_w(const WCHAR *vn, std::basic_string<WCHAR> &val)
 {
+    val.clear();
     typedef DWORD (WINAPI *gev_t)(const WCHAR *, WCHAR *, DWORD);
     auto gev = api<gev_t>("kernel32", "GetEnvironmentVariableW");
+    if (!gev) return false;
+    WCHAR sbo[1024];
+    DWORD n = gev(vn, sbo, 1024);
+    if (n == 0) return false;
+    if (n < 1024) {
+        if (!tt::try_str_reset_resize(val, n)) return false;
+        memcpy(val.data(), sbo, (size_t)n * sizeof(WCHAR));
+        return true;
+    }
+    for (int tries = 0; tries < 4; ++tries) {
+        if (!tt::try_str_reset_resize(val, n)) return false;
+        DWORD got = gev(vn, val.data(), n);
+        if (got == 0) { val.clear(); return false; }
+        if (got < n) { val.resize(got); return true; }
+        n = got;
+    }
+    val.clear();
+    return false;
+}
+
+static std::basic_string<WCHAR> default_search_path(bool *had_env = nullptr)
+{
     std::basic_string<WCHAR> out(1, (WCHAR)'.');
     bool any = false;
     static const WCHAR v1[] = { '_','N','T','_','S','Y','M','B','O','L','_','P','A','T','H',0 };
     static const WCHAR v2[] = { '_','N','T','_','A','L','T','_','S','Y','M','B','O','L','_','P','A','T','H',0 };
     const WCHAR *vars[2] = { v1, v2 };
+    std::basic_string<WCHAR> val;
     for (const WCHAR *vn : vars) {
-        WCHAR buf[1024];
-        DWORD n = gev ? gev(vn, buf, 1024) : 0;
-        if (n && n < 1024) {
-            out.push_back((WCHAR)';');
-            out.append(buf, n);
-            any = true;
+        if (get_env_w(vn, val) && !val.empty()) {
+            size_t want = 0;
+            if (!__builtin_add_overflow(out.size(), val.size() + 1, &want) &&
+                tt::try_str_reserve(out, want)) {
+                out.push_back((WCHAR)';');
+                out.append(val);
+                any = true;
+            }
         }
     }
     if (had_env) *had_env = any;
@@ -1076,9 +1112,23 @@ static bool image_file_layout(const std::basic_string<WCHAR> &search, const WCHA
 static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCHAR *image, const WCHAR *modname, DWORD64 base, DWORD size, void *data, DWORD flags)
 {
     (void)file; (void)data;
-    size_t ilen = 0, mlen = 0;
-    if (image && (!tt_safe_wcsnlen(image, 32768, &ilen) || ilen >= 32768)) { tt_set_last_error(0xC0000005u); return 0; }
-    if (modname && (!tt_safe_wcsnlen(modname, 32768, &mlen) || mlen >= 32768)) { tt_set_last_error(0xC0000005u); return 0; }
+    const bool has_image = (image != nullptr);
+    const bool has_modname = (modname != nullptr);
+    std::basic_string<WCHAR> img_w, mod_w;
+    if (has_image) {
+        size_t ilen = 0;
+        if (!tt_peek_len(image, &ilen)) { tt_set_last_error(0xC0000005u); return 0; }
+        if (!tt::try_str_reset_resize(img_w, ilen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        if (ilen && !tt_peek_copy(img_w.data(), image, ilen * sizeof(WCHAR))) { tt_set_last_error(0xC0000005u); return 0; }
+    }
+    if (has_modname) {
+        size_t mlen = 0;
+        if (!tt_peek_len(modname, &mlen)) { tt_set_last_error(0xC0000005u); return 0; }
+        if (!tt::try_str_reset_resize(mod_w, mlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        if (mlen && !tt_peek_copy(mod_w.data(), modname, mlen * sizeof(WCHAR))) { tt_set_last_error(0xC0000005u); return 0; }
+    }
+    const WCHAR *img_p = has_image ? img_w.c_str() : nullptr;
+    const WCHAR *mod_p = has_modname ? mod_w.c_str() : nullptr;
     std::basic_string<WCHAR> search_snap;
     DWORD options_snap = 0;
     const DWORD64 orig_base = base;
@@ -1087,7 +1137,7 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
         sym_process *p = find_proc(process);
         if (!p) return 0;
         if (flags & ~0x1Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
-        if (!base && (!image || !*image)) { tt_set_last_error(0); return 0; }
+        if (!base && (!has_image || img_w.empty())) { tt_set_last_error(0); return 0; }
         /* already loaded at exact caller-supplied base: ERROR_SUCCESS, 0 for image, base for virtual */
         if (base && find_mod_by_base(p, base)) { tt_set_last_error(0); return flags & 1 ? base : 0; }
         search_snap = p->search;
@@ -1102,15 +1152,15 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
     DWORD missing_err = 0;
     bool is_deferred = (options_snap & 0x00000004u /* SYMOPT_DEFERRED_LOADS */) != 0;
     bool self_proc = is_self(process);
-    if (!base && image && self_proc) {                               /* a module already loaded in this process */
-        char *u = tt_w2u(image, -1);
+    if (!base && has_image && self_proc) {                               /* a module already loaded in this process */
+        char *u = tt_w2u(img_p, -1);
         base = tt::with_module_by_name(u, [](tt_module *m) -> uintptr_t { return m ? (uintptr_t)m->base : 0; });
         free(u);
     }
-    if (image && *image && !(flags & 1 /* SLMFLAG_VIRTUAL */)) {
+    if (has_image && !img_w.empty() && !(flags & 1 /* SLMFLAG_VIRTUAL */)) {
         if (!base || !size || !is_deferred) {
             DWORD64 fbase = 0;
-            have_file_layout = image_file_layout(search_snap, image, &fbase, &fsize, &ftstamp, &fcsum, &fmach, &resolved_img);
+            have_file_layout = image_file_layout(search_snap, img_p, &fbase, &fsize, &ftstamp, &fcsum, &fmach, &resolved_img);
             if (!base) {
                 if (!have_file_layout) return 0;
                 base = fbase;
@@ -1147,8 +1197,8 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
         mi.name = base_name(t->name);
         return true;
     });
-    if (is_live && modname && *modname) {
-        char *mn = tt_w2u(modname, -1);
+    if (is_live && has_modname && !mod_w.empty()) {
+        char *mn = tt_w2u(mod_p, -1);
         if (mn) { mi.alias = mn; free(mn); }
     }
     if (!is_live) {
@@ -1159,8 +1209,8 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
         mi.timestamp = (!is_deferred && have_file_layout) ? ftstamp : 0;
         mi.checksum = (!is_deferred && have_file_layout) ? fcsum : 0;
         mi.machine = (!is_deferred && have_file_layout) ? fmach : 0;
-        char *u = image ? tt_w2u(image, -1) : nullptr; mi.image = u ? u : ""; free(u);
-        char *mn = modname ? tt_w2u(modname, -1) : nullptr; mi.alias = mn ? mn : ""; free(mn);
+        char *u = has_image ? tt_w2u(img_p, -1) : nullptr; mi.image = u ? u : ""; free(u);
+        char *mn = has_modname ? tt_w2u(mod_p, -1) : nullptr; mi.alias = mn ? mn : ""; free(mn);
         /* Win11 derives ModuleName solely from image (empty when image == NULL; path.c:1827); modname is mi.alias */
         mi.name = mi.image.empty() ? "" : base_name(mi.image.c_str());
         if (is_deferred) {
@@ -1202,7 +1252,7 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
         }
         if (is_live) {
             if (!find_mod_by_base(p, mi.base)) insert_mod_sorted(p, std::move(mi));
-            else if (modname && *modname && mi.base == base) {
+            else if (has_modname && !mod_w.empty() && mi.base == base) {
                 if (module_info *am = find_mod_by_base(p, base)) am->alias = std::move(mi.alias);
             }
         } else {
@@ -5346,63 +5396,103 @@ static WINAPI BOOL tt_SymSetContext(HANDLE process, IMAGEHLP_STACK_FRAME_ *frame
     return TRUE;
 }
 
-static void ensure_home_dir(char a[1024], WCHAR w[1024], const std::string *new_dir)
+static bool read_guest_cstr_all(const char *p, std::string &out)
+{
+    out.clear();
+    if (!p) return false;
+    size_t n = 0;
+    if (!tt_peek_len(p, &n)) return false;
+    std::string raw;
+    if (!tt::try_str_reset_resize(raw, n)) return false;
+    if (n && !tt_peek_copy(raw.data(), p, n)) return false;
+    tt::AU u(raw.c_str(), tt_file_cp());
+    out.assign(u.c_str() ? u.c_str() : "");
+    return true;
+}
+
+static bool read_guest_wstr_all(const WCHAR *p, std::string &out)
+{
+    out.clear();
+    if (!p) return false;
+    size_t n = 0;
+    if (!tt_peek_len(p, &n)) return false;
+    std::basic_string<WCHAR> tmp;
+    if (!tt::try_str_reset_resize(tmp, n)) return false;
+    if (n && !tt_peek_copy(tmp.data(), p, n * sizeof(WCHAR))) return false;
+    char *u = tt_w2u(tmp.c_str(), (int)n);
+    if (!u) return false;
+    out.assign(u);
+    free(u);
+    return true;
+}
+
+static bool ensure_home_dir(HomeDirBuf &h, const std::string *new_dir)
 {
     std::string tmp_a;
     if (new_dir) {
         tmp_a = *new_dir;
-    } else if (a[0] == '\0') {
-        WCHAR buf[MAX_PATH] = {};
-        auto get_env = api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "GetEnvironmentVariableW");
-        DWORD n = get_env ? get_env((const WCHAR *)u"USERPROFILE", buf, MAX_PATH) : 0;
-        if (n > 0 && n < MAX_PATH) {
-            char *u = tt_w2u(buf, (int)n);
+    } else if (!h.a || h.a[0] == '\0' || !h.w || h.w[0] == 0) {
+        std::basic_string<WCHAR> env_u;
+        if (get_env_w((const WCHAR *)u"USERPROFILE", env_u) && !env_u.empty()) {
+            char *u = tt_w2u(env_u.c_str(), (int)env_u.size());
             if (u) { tmp_a.assign(u); free(u); }
         }
         if (tmp_a.empty()) tmp_a = "C:\\";
     } else {
-        return;
+        return true;
     }
     tt::UA a_str(tmp_a.c_str(), tt_file_cp());
     const char *as = a_str.c_str() ? a_str.c_str() : "";
-    size_t copy_a = std::min<size_t>(strlen(as), 1023u);
-    memcpy(a, as, copy_a);
-    a[copy_a] = '\0';
-    int wn = tt_utf8_to_utf16(tmp_a.c_str(), -1, w, 1024);
-    if (wn <= 0) w[0] = 0;
-    else w[std::min(wn - 1, 1023)] = 0;
+    size_t alen = strlen(as);
+    int wn = tt_utf8_to_utf16(tmp_a.c_str(), -1, nullptr, 0);
+    size_t wunits = wn > 0 ? (size_t)wn : 1u;
+    size_t wbytes = 0;
+    if (!tt::checked_mul(wunits, sizeof(WCHAR), &wbytes)) return false;
+    char *na = (char *)tt_heap_alloc(alen + 1, false);
+    WCHAR *nw = na ? (WCHAR *)tt_heap_alloc(wbytes, false) : nullptr;
+    if (!na || !nw) {
+        tt_heap_free(na);
+        tt_heap_free(nw);
+        return false;
+    }
+    memcpy(na, as, alen + 1);
+    if (wn > 0) {
+        int r = tt_utf8_to_utf16(tmp_a.c_str(), -1, nw, wn);
+        if (r <= 0) nw[0] = 0;
+        else nw[r - 1] = 0;
+    } else {
+        nw[0] = 0;
+    }
+    tt_heap_free(h.a);
+    tt_heap_free(h.w);
+    h.a = na;
+    h.w = nw;
+    return true;
 }
 
 static WINAPI char *tt_SymSetHomeDirectory(HANDLE process, const char *dir)
 {
     std::string da;
-    if (dir && !read_guest_cstr(dir, 1023, da)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    if (dir && !read_guest_cstr_all(dir, da)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
     tt::ScopedLock l(sym_lock);
     sym_process *p = nullptr;
     if (process) for (sym_process *q : procs) if (q->handle == process) { p = q; break; }
-    if (p) {
-        ensure_home_dir(p->home_dir_a, p->home_dir_w, dir ? &da : nullptr);
-        if (!dir || !da.empty()) tt_set_last_error(0);
-        return p->home_dir_a;
-    }
-    ensure_home_dir(global_home_dir_a, global_home_dir_w, dir ? &da : nullptr);
+    HomeDirBuf &h = p ? p->home_dir : global_home_dir;
+    if (!ensure_home_dir(h, dir ? &da : nullptr)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (!dir || !da.empty()) tt_set_last_error(0);
-    return global_home_dir_a;
+    return h.a;
 }
 
 static WINAPI WCHAR *tt_SymSetHomeDirectoryW(HANDLE process, const WCHAR *dir)
 {
     std::string da;
-    if (dir && !read_guest_wstr(dir, 1023, da)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    if (dir && !read_guest_wstr_all(dir, da)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
     tt::ScopedLock l(sym_lock);
     sym_process *p = nullptr;
     if (process) for (sym_process *q : procs) if (q->handle == process) { p = q; break; }
-    if (p) {
-        ensure_home_dir(p->home_dir_a, p->home_dir_w, dir ? &da : nullptr);
-        return p->home_dir_w;
-    }
-    ensure_home_dir(global_home_dir_a, global_home_dir_w, dir ? &da : nullptr);
-    return global_home_dir_w;
+    HomeDirBuf &h = p ? p->home_dir : global_home_dir;
+    if (!ensure_home_dir(h, dir ? &da : nullptr)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    return h.w;
 }
 
 static WINAPI BOOL tt_SymSetParentWindow(void *hwnd)
@@ -8314,25 +8404,53 @@ static WINAPI ULONG tt_SymGetFileLineOffsets64(HANDLE process, const char *mod_n
     std::string ma, fa;
     if (mod_name && !read_guest_cstr(mod_name, 1024, ma)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LINE_ERROR; }
     if (!read_guest_cstr(file_name, 1024, fa) || fa.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LINE_ERROR; }
+    size_t nbytes = 0;
     if (buf_lines > 0) {
-        size_t nbytes = 0;
         if (!buf || !tt::checked_mul((size_t)buf_lines, sizeof(DWORD64), &nbytes) || !tt_mem_writable(buf, nbytes)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER_);
             return LINE_ERROR;
         }
-        memset(buf, 0, nbytes);
     }
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return LINE_ERROR;
+    std::vector<std::pair<ULONG, DWORD64>> hits;
     ULONG max_line = 0;
-    for (auto &m : p->mods) {
-        if (!ma.empty() && strcasecmp(m.name.c_str(), ma.c_str()) != 0) continue;
-        load_pdb(p, m);
-        for (const auto &le : m.lines) {
-            if (!paths_match_srcsrv(le.file, fa)) continue;
-            if (le.line_num > 0 && le.line_num <= buf_lines && buf) buf[le.line_num - 1] = le.addr;
-            if (le.line_num > max_line) max_line = le.line_num;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return LINE_ERROR;
+        for (auto &m : p->mods) {
+            if (!ma.empty() && strcasecmp(m.name.c_str(), ma.c_str()) != 0) continue;
+            load_pdb(p, m);
+            for (const auto &le : m.lines) {
+                if (!paths_match_srcsrv(le.file, fa)) continue;
+                if (le.line_num > 0 && le.line_num <= buf_lines && buf) {
+                    if (!tt::try_vec_grow(hits, hits.size() + 1)) {
+                        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                        return LINE_ERROR;
+                    }
+                    hits.emplace_back(le.line_num - 1, le.addr);
+                }
+                if (le.line_num > max_line) max_line = le.line_num;
+            }
+        }
+    }
+    if (buf_lines > 0) {
+        static const DWORD64 zeros[512] = {};
+        uint8_t *dst = (uint8_t *)buf;
+        size_t rem = nbytes;
+        while (rem > 0) {
+            size_t chunk = rem < sizeof(zeros) ? rem : sizeof(zeros);
+            if (!tt_poke_copy(dst, zeros, chunk)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER_);
+                return LINE_ERROR;
+            }
+            dst += chunk;
+            rem -= chunk;
+        }
+        for (const auto &kv : hits) {
+            if (!tt_poke_copy(&buf[kv.first], &kv.second, sizeof(kv.second))) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER_);
+                return LINE_ERROR;
+            }
         }
     }
     return max_line;
@@ -8347,8 +8465,11 @@ static WINAPI char *tt_SymGetHomeDirectory(DWORD type, char *dir, size_t size)
     std::string out;
     {
         tt::ScopedLock l(sym_lock);
-        ensure_home_dir(global_home_dir_a, global_home_dir_w, nullptr);
-        out = global_home_dir_a;
+        if (!ensure_home_dir(global_home_dir, nullptr) || !global_home_dir.a) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        out = global_home_dir.a;
     }
     if (type == 1u /* hdSym */) { if (!out.empty() && out.back() != '\\') out += '\\'; out += "sym"; }
     else if (type == 2u /* hdSrc */) { if (!out.empty() && out.back() != '\\') out += '\\'; out += "src"; }
@@ -8356,7 +8477,10 @@ static WINAPI char *tt_SymGetHomeDirectory(DWORD type, char *dir, size_t size)
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
         return nullptr;
     }
-    memcpy(dir, out.c_str(), out.size() + 1);
+    if (!tt_poke_copy(dir, out.c_str(), out.size() + 1)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
     return dir;
 }
 
@@ -8370,13 +8494,19 @@ static WINAPI WCHAR *tt_SymGetHomeDirectoryW(DWORD type, WCHAR *dir, size_t size
     std::basic_string<WCHAR> out;
     {
         tt::ScopedLock l(sym_lock);
-        ensure_home_dir(global_home_dir_a, global_home_dir_w, nullptr);
-        out = global_home_dir_w;
+        if (!ensure_home_dir(global_home_dir, nullptr) || !global_home_dir.w) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        out = global_home_dir.w;
     }
     if (type == 1u /* hdSym */) { if (!out.empty() && out.back() != (WCHAR)'\\') out += (WCHAR)'\\'; out.append((const WCHAR *)u"sym"); }
     else if (type == 2u /* hdSrc */) { if (!out.empty() && out.back() != (WCHAR)'\\') out += (WCHAR)'\\'; out.append((const WCHAR *)u"src"); }
     if (out.size() + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return nullptr; }
-    memcpy(dir, out.c_str(), (out.size() + 1) * sizeof(WCHAR));
+    if (!tt_poke_copy(dir, out.c_str(), (out.size() + 1) * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
     return dir;
 }
 
@@ -8453,12 +8583,19 @@ static WINAPI BOOL tt_SymGetSourceVarFromToken(HANDLE process, void *token, cons
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
     std::string val;
-    if (!resolve_srcsrv_token_var(p, tok, vn, val)) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-    if (!write_guest_str_a(value, size, val)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        if (!resolve_srcsrv_token_var(p, tok, vn, val)) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    }
+    tt::UA a(val.c_str(), tt_file_cp());
+    const char *s = a.c_str();
+    if (!s) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    size_t al = strlen(s);
+    if (al + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (!tt_poke_copy(value, s, al + 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return TRUE;
 }
 
@@ -8474,15 +8611,17 @@ static WINAPI BOOL tt_SymGetSourceVarFromTokenW(HANDLE process, void *token, con
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
     std::string val;
-    if (!resolve_srcsrv_token_var(p, tok, vn, val)) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        if (!resolve_srcsrv_token_var(p, tok, vn, val)) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+    }
     tt::U16 w(val.c_str());
     size_t wl = tt_wcslen(w.c_str());
     if (wl + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
-    memcpy(value, w.c_str(), (wl + 1) * sizeof(WCHAR));
+    if (!tt_poke_copy(value, w.c_str(), (wl + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return TRUE;
 }
 
@@ -8494,12 +8633,19 @@ static WINAPI BOOL tt_SymGetSourceFileFromToken(HANDLE process, void *token, con
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    tt::ScopedLock l(sym_lock);
-    if (!find_proc(process)) return FALSE;
+    {
+        tt::ScopedLock l(sym_lock);
+        if (!find_proc(process)) return FALSE;
+    }
     size_t star = tok.find('*');
     std::string f = (star == std::string::npos) ? tok : tok.substr(0, star);
     if (f.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-    if (!write_guest_str_a(file_path, size, f)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    tt::UA a(f.c_str(), tt_file_cp());
+    const char *s = a.c_str();
+    if (!s) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    size_t al = strlen(s);
+    if (al + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (!tt_poke_copy(file_path, s, al + 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return TRUE;
 }
 
@@ -8513,15 +8659,17 @@ static WINAPI BOOL tt_SymGetSourceFileFromTokenW(HANDLE process, void *token, co
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    tt::ScopedLock l(sym_lock);
-    if (!find_proc(process)) return FALSE;
+    {
+        tt::ScopedLock l(sym_lock);
+        if (!find_proc(process)) return FALSE;
+    }
     size_t star = tok.find('*');
     std::string f = (star == std::string::npos) ? tok : tok.substr(0, star);
     if (f.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
     tt::U16 w(f.c_str());
     size_t wl = tt_wcslen(w.c_str());
     if (wl + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
-    memcpy(file_path, w.c_str(), (wl + 1) * sizeof(WCHAR));
+    if (!tt_poke_copy(file_path, w.c_str(), (wl + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return TRUE;
 }
 
