@@ -85,7 +85,20 @@ int win_priority(const Task &t, int avprio)
     }
 }
 
-pid_t gettid_() { return (pid_t)syscall(SYS_gettid); }
+static __thread pid_t g_avrt_tid;
+static void avrt_tid_forget(void) { g_avrt_tid = 0; }
+__attribute__((constructor)) static void avrt_tid_init(void) { pthread_atfork(nullptr, nullptr, avrt_tid_forget); }
+static WINAPI __attribute__((noinline, cold)) pid_t gettid_slow_()
+{
+    pid_t t = (pid_t)syscall(SYS_gettid);
+    g_avrt_tid = t;
+    return t;
+}
+static inline pid_t gettid_()
+{
+    pid_t t = g_avrt_tid;
+    return __builtin_expect(t != 0, 1) ? t : gettid_slow_();
+}
 
 pthread_mutex_t mm_lock = PTHREAD_MUTEX_INITIALIZER;   /* handles, task indexes */
 

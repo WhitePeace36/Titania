@@ -4361,22 +4361,41 @@ bool from_wrapper(void *ret)
 {
     uint8_t *mod_base = nullptr;
     std::string unix_path;
+    bool path_ok = true;
     bool is_native_ddraw = tt::with_module_by_addr(ret, [&](tt_module *m) {
         if (!m || m->builtin || strcasecmp(m->name, "ddraw.dll")) return false;
         mod_base = m->base;
-        if (m->unix_path) unix_path = m->unix_path;
+        if (m->unix_path) {
+            size_t n = strlen(m->unix_path);
+            if (tt::try_str_reserve(unix_path, n)) unix_path.assign(m->unix_path, n);
+            else path_ok = false;
+        }
         return true;
     });
-    if (!is_native_ddraw) return false;
+    if (!is_native_ddraw || !path_ok) return false;
     static uint8_t *known_base;   /* the last module asked about (under g_lock) and its answer */
-    static char known_path[512];
+    static char *known_path;
+    static size_t known_len, known_cap;
     static bool known_d7vk;
     Guard g;
-    if (known_base != mod_base || strncmp(known_path, unix_path.c_str(), sizeof known_path) != 0) {
+    if (known_base != mod_base || known_len != unix_path.size() ||
+        (known_len && memcmp(known_path, unix_path.data(), known_len) != 0)) {
         std::string product;
-        known_d7vk = !unix_path.empty() && tt_pe_version_string(unix_path.c_str(), u"ProductName", product) && product == "DXVK";
-        known_base = mod_base;
-        snprintf(known_path, sizeof known_path, "%s", unix_path.c_str());
+        bool is_d7vk = !unix_path.empty() && tt_pe_version_string(unix_path.c_str(), u"ProductName", product) && product == "DXVK";
+        known_d7vk = is_d7vk;
+        size_t need = unix_path.size() + 1;
+        if (need > known_cap) {
+            char *p = (char *)realloc(known_path, need);
+            if (p) { known_path = p; known_cap = need; }
+        }
+        if (need <= known_cap) {
+            memcpy(known_path, unix_path.c_str(), need);
+            known_len = unix_path.size();
+            known_base = mod_base;
+        } else {
+            known_base = nullptr;
+            known_len = 0;
+        }
     }
     return known_d7vk;
 }

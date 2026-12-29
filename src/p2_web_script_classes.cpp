@@ -10941,10 +10941,9 @@ public:
                     fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release();
                     return E_POINTER;
                 }
-                void *volatile pr = malloc(abytes);
-                if (!pr) { fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release(); return E_OUTOFMEMORY; }
-                free(pr);
-                fwd->v.reserve(pdp->cArgs);
+                if (!tt::try_vec_grow(fwd->v, pdp->cArgs)) {
+                    fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release(); return E_OUTOFMEMORY;
+                }
                 for (UINT k = pdp->cArgs; k > 1; k--) {
                     VARIANT v; tt_VariantInit(&v);
                     HRESULT chr = copy_disp_arg_ind(&pdp->rgvarg[k - 1], &v);
@@ -10983,13 +10982,12 @@ public:
                                 dsd_u.end(); dsd->Release();
                                 return E_INVALIDARG;
                             }
-                            void *volatile pr = malloc(abytes);
-                            if (!pr) { dsd_u.end(); dsd->Release(); return E_OUTOFMEMORY; }
-                            free(pr);
                             dargs = new (std::nothrow) OwnedVarVec();
                             if (!dargs) { dsd_u.end(); dsd->Release(); return E_OUTOFMEMORY; }
                             dargs_u.held(dargs);
-                            dargs->v.reserve(pdp->cArgs);
+                            if (!tt::try_vec_grow(dargs->v, pdp->cArgs)) {
+                                dargs_u.end(); OwnedVarVec::destroy(dargs); dsd_u.end(); dsd->Release(); return E_OUTOFMEMORY;
+                            }
                             for (UINT k = pdp->cArgs; k > 0; k--) {
                                 VARIANT v; tt_VariantInit(&v);
                                 HRESULT chr = copy_disp_arg_ind(&pdp->rgvarg[k - 1], &v);
@@ -11036,13 +11034,6 @@ public:
                             end_rev = 1;
                         }
                         if (start_rev > end_rev) {
-                            void *volatile pr = malloc((size_t)(start_rev - end_rev) * sizeof(VARIANT));
-                            if (!pr) {
-                                this_u.end();
-                                if (this_copy) { tt_VariantClear(this_copy); delete this_copy; }
-                                return E_OUTOFMEMORY;
-                            }
-                            free(pr);
                             args = new (std::nothrow) OwnedVarVec();
                             if (!args) {
                                 this_u.end();
@@ -11050,7 +11041,12 @@ public:
                                 return E_OUTOFMEMORY;
                             }
                             args_u.held(args);
-                            args->v.reserve(start_rev - end_rev);
+                            if (!tt::try_vec_grow(args->v, start_rev - end_rev)) {
+                                args_u.end(); OwnedVarVec::destroy(args);
+                                this_u.end();
+                                if (this_copy) { tt_VariantClear(this_copy); delete this_copy; }
+                                return E_OUTOFMEMORY;
+                            }
                             for (UINT k = start_rev; k > end_rev; k--) {
                                 VARIANT v; tt_VariantInit(&v);
                                 HRESULT chr = copy_disp_arg_ind(&pdp->rgvarg[k - 1], &v);
@@ -11144,10 +11140,9 @@ public:
                         fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release();
                         return E_POINTER;
                     }
-                    void *volatile pr = malloc(abytes);
-                    if (!pr) { fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release(); return E_OUTOFMEMORY; }
-                    free(pr);
-                    fwd->v.reserve(pdp->cArgs);
+                    if (!tt::try_vec_grow(fwd->v, pdp->cArgs)) {
+                        fwd_u.end(); OwnedVarVec::destroy(fwd); acc_u.end(); acc_raw->Release(); return E_OUTOFMEMORY;
+                    }
                     for (UINT k = pdp->cArgs; k > 1; k--) {
                         VARIANT v; tt_VariantInit(&v);
                         HRESULT chr = copy_disp_arg_ind(&pdp->rgvarg[k - 1], &v);
@@ -11173,10 +11168,9 @@ public:
                         size_t abytes = 0;
                         if (tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) && tt_mem_readable(pdp->rgvarg, abytes)) {
                             auto sape = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
-                            size_t ibytes = 0;
-                            if (!tt::checked_mul((size_t)(pdp->cArgs - 1), sizeof(LONG), &ibytes) || !tt::try_alloc_probe(ibytes))
-                                return E_OUTOFMEMORY;
-                            std::vector<LONG> idxs(pdp->cArgs - 1);
+                            std::vector<LONG> idxs;
+                            if (!tt::try_vec_grow(idxs, pdp->cArgs - 1)) return E_OUTOFMEMORY;
+                            idxs.resize(pdp->cArgs - 1);
                             for (UINT k = 0; k < pdp->cArgs - 1; k++) {
                                 VARIANT iv;
                                 HRESULT uhr = unwrap_byref_readonly(&pdp->rgvarg[pdp->cArgs - 1 - k], &iv);
@@ -11325,7 +11319,9 @@ public:
                 if (use_dp->rgvarg && tt::checked_mul((size_t)use_dp->cArgs, sizeof(VARIANT), &abytes) &&
                     tt_mem_readable(use_dp->rgvarg, abytes)) {
                     auto sage = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayGetElement");
-                    std::vector<LONG> idxs(use_dp->cArgs);
+                    std::vector<LONG> idxs;
+                    if (!tt::try_vec_grow(idxs, use_dp->cArgs)) return E_OUTOFMEMORY;
+                    idxs.resize(use_dp->cArgs);
                     for (UINT k = 0; k < use_dp->cArgs; k++) {
                         VARIANT iv;
                         HRESULT uhr = unwrap_byref_readonly(&use_dp->rgvarg[use_dp->cArgs - 1 - k], &iv);
@@ -11365,13 +11361,12 @@ public:
                                 !tt_mem_readable(use_dp->rgvarg, abytes)) {
                                 sd_u.end(); sd->Release(); return E_POINTER;
                             }
-                            void *volatile pr = malloc(abytes);
-                            if (!pr) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
-                            free(pr);
                             fwd = new (std::nothrow) OwnedVarVec();
                             if (!fwd) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
                             fwd_u.held(fwd);
-                            fwd->v.reserve(use_dp->cArgs);
+                            if (!tt::try_vec_grow(fwd->v, use_dp->cArgs)) {
+                                fwd_u.end(); OwnedVarVec::destroy(fwd); sd_u.end(); sd->Release(); return E_OUTOFMEMORY;
+                            }
                             for (UINT k = use_dp->cArgs; k > 0; k--) {
                                 VARIANT v; tt_VariantInit(&v);
                                 HRESULT chr = copy_disp_arg_ind(&use_dp->rgvarg[k - 1], &v);
@@ -11402,13 +11397,12 @@ public:
                                     !tt_mem_readable(use_dp->rgvarg, abytes)) {
                                     sd_u.end(); sd->Release(); return E_POINTER;
                                 }
-                                void *volatile pr = malloc(abytes);
-                                if (!pr) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
-                                free(pr);
                                 fwd = new (std::nothrow) OwnedVarVec();
                                 if (!fwd) { sd_u.end(); sd->Release(); return E_OUTOFMEMORY; }
                                 fwd_u.held(fwd);
-                                fwd->v.reserve(use_dp->cArgs);
+                                if (!tt::try_vec_grow(fwd->v, use_dp->cArgs)) {
+                                    fwd_u.end(); OwnedVarVec::destroy(fwd); sd_u.end(); sd->Release(); return E_OUTOFMEMORY;
+                                }
                                 for (UINT k = use_dp->cArgs; k > 0; k--) {
                                     VARIANT v; tt_VariantInit(&v);
                                     HRESULT chr = copy_disp_arg_ind(&use_dp->rgvarg[k - 1], &v);
@@ -11432,7 +11426,8 @@ public:
                 }
                 VarHolder *vh = vb.detach();
                 tt::UnwindUndo vh_u(vh, [](void *p) { if (p) static_cast<VarHolder *>(p)->release(); });
-                std::vector<VARIANT> fwd_args;
+                std::vector<VARIANT> *fwd_args = nullptr;
+                tt::UnwindUndo fwd_u(nullptr, [](void *p) { if (p) delete static_cast<std::vector<VARIANT> *>(p); });
                 VARIANT this_v;
                 tt_VariantInit(&this_v);
                 this_v.vt = VT_DISPATCH;
@@ -11443,22 +11438,35 @@ public:
                         !tt_mem_readable(use_dp->rgvarg, abytes)) {
                         vh_u.end(); vh->release(); return E_POINTER;
                     }
-                    void *volatile pr = malloc(abytes);
-                    if (!pr) { vh_u.end(); vh->release(); return E_OUTOFMEMORY; }
-                    free(pr);
-                    fwd_args.reserve(use_dp->cArgs);
+                    fwd_args = new (std::nothrow) std::vector<VARIANT>();
+                    if (!fwd_args) { vh_u.end(); vh->release(); return E_OUTOFMEMORY; }
+                    fwd_u.held(fwd_args);
+                    if (!tt::try_vec_grow(*fwd_args, use_dp->cArgs)) {
+                        fwd_u.end(); delete fwd_args; vh_u.end(); vh->release(); return E_OUTOFMEMORY;
+                    }
                     UINT end_rev = 0;
+                    DISPID named0 = 0;
                     if (use_dp->cNamedArgs > 0 && use_dp->rgdispidNamedArgs &&
-                        tt_mem_readable(use_dp->rgdispidNamedArgs, sizeof(DISPID)) &&
-                        use_dp->rgdispidNamedArgs[0] == -613 /* DISPID_THIS */) {
-                        this_v = use_dp->rgvarg[0];
+                        tt_probe_peek_copy(&named0, use_dp->rgdispidNamedArgs, sizeof(DISPID)) &&
+                        named0 == -613 /* DISPID_THIS */) {
+                        if (!tt_probe_peek_copy(&this_v, &use_dp->rgvarg[0], sizeof(VARIANT))) {
+                            fwd_u.end(); delete fwd_args; vh_u.end(); vh->release(); return E_POINTER;
+                        }
                         end_rev = 1;
                     }
-                    for (UINT k = use_dp->cArgs; k > end_rev; k--)
-                        fwd_args.push_back(use_dp->rgvarg[k - 1]);
+                    for (UINT k = use_dp->cArgs; k > end_rev; k--) {
+                        VARIANT tmp;
+                        if (!tt_probe_peek_copy(&tmp, &use_dp->rgvarg[k - 1], sizeof(VARIANT))) {
+                            fwd_u.end(); delete fwd_args; vh_u.end(); vh->release(); return E_POINTER;
+                        }
+                        fwd_args->push_back(tmp);
+                    }
                 }
-                HRESULT hr = script_call_external_disp(state_, vh->v.pdispVal, &this_v, fwd_args,
+                HRESULT hr = script_call_external_disp(state_, vh->v.pdispVal, &this_v,
+                                                       fwd_args ? *fwd_args : kScriptEmptyArgs,
                                                        DISPATCH_METHOD_, pvarRes, pspCaller, lcid, pei, true, false);
+                fwd_u.end();
+                delete fwd_args;
                 vh_u.end();
                 vh->release();
                 return hr;
@@ -24877,6 +24885,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                         }
                     }
                 } else {
+                    std::vector<std::u16string>().swap(hparts);
                     /* for ([var] k in obj) */
                     size_t in_p = std::u16string::npos;
                     {
@@ -24887,30 +24896,43 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                         }
                     }
                     if (in_p != std::u16string::npos) {
-                        std::u16string lhs = script_trim(hdr.substr(0, in_p));
-                        if (lhs.size() > 4 && lhs.compare(0, 4, u"var ") == 0) lhs = script_trim(lhs.substr(4));
-                        VARIANT obj; tt_VariantInit(&obj);
-                        HRESULT ohr = script_eval_expr(scope, st, hdr.substr(in_p + 2), &obj, depth + 1);
-                        if (FAILED(ohr)) { tt_VariantClear(&obj); return ohr; }
-                        std::vector<std::u16string> keys;
-                        if (obj.vt == VT_DISPATCH && obj.pdispVal) {
+                        struct ForInState {
+                            std::u16string lhs;
+                            std::u16string body_s;
+                            std::vector<std::u16string> keys;
+                            VARIANT obj;
+                            ForInState() { tt_VariantInit(&obj); }
+                            static void drop(ForInState *s) { tt_VariantClear(&s->obj); }
+                        };
+                        tt::Box<ForInState, ForInState::drop> fis;
+                        if (!fis) return E_OUTOFMEMORY;
+                        fis->lhs = script_trim(hdr.substr(0, in_p));
+                        if (fis->lhs.size() > 4 && fis->lhs.compare(0, 4, u"var ") == 0)
+                            fis->lhs = script_trim(fis->lhs.substr(4));
+                        fis->body_s = std::move(body_s);
+                        std::u16string rhs = hdr.substr(in_p + 2);
+                        std::u16string().swap(hdr);
+                        HRESULT ohr = script_eval_expr(scope, st, rhs, &fis->obj, depth + 1);
+                        std::u16string().swap(rhs);
+                        if (FAILED(ohr)) return ohr;
+                        if (fis->obj.vt == VT_DISPATCH && fis->obj.pdispVal) {
                             void *raw = nullptr;
-                            if ((raw = try_acquire_script_dispatch(obj.pdispVal)) != nullptr) {
+                            if ((raw = try_acquire_script_dispatch(fis->obj.pdispVal)) != nullptr) {
                                 auto *sd = static_cast<ScriptDispatchObj *>(raw);
                                 std::unordered_set<std::u16string> seen;
                                 auto own_k = sd->list_enumerable_keys();
-                                for (auto &k : own_k) if (seen.insert(k).second) keys.push_back(std::move(k));
+                                for (auto &k : own_k) if (seen.insert(k).second) fis->keys.push_back(std::move(k));
                                 ComBox<ScriptDispatchObj> cur = sd->get_proto();
                                 while (cur) {
                                     auto pk = cur->ptr->list_enumerable_keys();
-                                    for (auto &k : pk) if (seen.insert(k).second) keys.push_back(std::move(k));
+                                    for (auto &k : pk) if (seen.insert(k).second) fis->keys.push_back(std::move(k));
                                     cur = cur->ptr->get_proto();
                                 }
                                 sd->Release();
                             } else {
                                 tt::CallRefs refs;
                                 IDispatchEx_ *dex = nullptr;
-                                if (SUCCEEDED(guest_qi(obj.pdispVal, IID_IDispatchEx_, (void **)&dex)) && dex) {
+                                if (SUCCEEDED(guest_qi(fis->obj.pdispVal, IID_IDispatchEx_, (void **)&dex)) && dex) {
                                     refs.hold(dex, release_com_safe);
                                     if (probe_com_vtable(dex, 14)) {
                                         DISPID cur_id = -1 /* DISPID_STARTENUM */;
@@ -24925,8 +24947,12 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                                             { tt::AppCall app; mhr = dex->GetMemberName(next_id, &bname); }
                                             if (SUCCEEDED(mhr) && bname) {
                                                 std::u16string kn;
-                                                if (safe_read_wstr(bname, &kn, true)) keys.push_back(std::move(kn));
+                                                bool ok_k = safe_read_wstr(bname, &kn, true);
                                                 tt_SysFreeString(bname);
+                                                if (ok_k) {
+                                                    if (!tt::try_vec_grow(fis->keys, fis->keys.size() + 1)) return E_OUTOFMEMORY;
+                                                    fis->keys.push_back(std::move(kn));
+                                                }
                                             }
                                             cur_id = next_id;
                                         }
@@ -24934,14 +24960,14 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                                 }
                             }
                         }
-                        tt_VariantClear(&obj);
-                        for (const auto &k : keys) {
+                        tt_VariantClear(&fis->obj);
+                        for (const auto &k : fis->keys) {
                             if (HRESULT ihr; script_stopped(st, SCRIPT_NO_LINES, &ihr)) return ihr;
                             VARIANT kv; tt_VariantInit(&kv); kv.vt = VT_BSTR; kv.bstrVal = alloc_bstr(k);
-                            scope->set_member(lhs, kv, true);
+                            scope->set_member(fis->lhs, kv, true);
                             tt_VariantClear(&kv);
                             ScriptFlow lf;
-                            HRESULT hr = run(body_s, body_p, nullptr, &lf);
+                            HRESULT hr = run(fis->body_s, body_p, nullptr, &lf);
                             if (FAILED(hr)) return hr;
                             if (lf.kind == ScriptFlow::BREAK) {
                                 if (lf.label.empty() || label_matches(lf.label)) break;
@@ -30317,10 +30343,8 @@ static HRESULT script_extract_run_args(SAFEARRAY *sa, std::vector<VARIANT> &rev_
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)dim1_cnt, sizeof(VARIANT), &bytes))
         return E_INVALIDARG;
-    void *volatile pr = malloc(bytes);
-    if (!pr) return E_OUTOFMEMORY;
-    free(pr);
-    rev_args.reserve((size_t)dim1_cnt);
+    if (!tt::try_vec_grow(rev_args, (size_t)dim1_cnt))
+        return E_OUTOFMEMORY;
     auto saad = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, void **)>("oleaut32", "SafeArrayAccessData");
     auto sauad = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayUnaccessData");
     if (saad && sauad) {
@@ -36003,11 +36027,7 @@ public:
             }
             refs.undo(stm);
             if (raw->size()) {
-                size_t probe = 0;
-                if (!tt::checked_add(raw->size(), 65u, &probe)) return E_OUTOFMEMORY;
-                void *volatile pr = malloc(probe);
-                if (!pr) return E_OUTOFMEMORY;
-                free(pr);
+                if (!tt::try_str_reserve(bytes, raw->size())) return E_OUTOFMEMORY;
                 bytes.assign(reinterpret_cast<const char *>(raw->data()), raw->size());
             }
             refs.undo(raw);
@@ -36018,12 +36038,7 @@ public:
             ULONG n = sa->rgsabound[0].cElements;
             if (n > 0) {
                 if (!sa->pvData) return E_INVALIDARG;
-                size_t probe = 0;
-                if (!tt::checked_add((size_t)n, 65u, &probe)) return E_OUTOFMEMORY;
-                void *volatile pr = malloc(probe);
-                if (!pr) return E_OUTOFMEMORY;
-                free(pr);
-                bytes.resize(n);
+                if (!tt::try_str_reset_resize(bytes, n)) return E_OUTOFMEMORY;
                 if (!tt_probe_peek_copy(bytes.data(), sa->pvData, n)) return E_INVALIDARG;
             }
         } else {
@@ -36078,11 +36093,7 @@ public:
             }
             ch(h);
             if (raw.size()) {
-                size_t probe = 0;
-                if (!tt::checked_add(raw.size(), 65u, &probe)) return E_OUTOFMEMORY;
-                void *volatile pr = malloc(probe);
-                if (!pr) return E_OUTOFMEMORY;
-                free(pr);
+                if (!tt::try_str_reserve(bytes, raw.size())) return E_OUTOFMEMORY;
                 bytes.assign(reinterpret_cast<const char *>(raw.data()), raw.size());
             }
         }
@@ -38828,11 +38839,8 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
     if (!ent.found || ent.sz > SIZE_MAX) return false;
     if (ent.sec == 0) {
         if (ent.off > file.size() - content_off || ent.sz > file.size() - content_off - ent.off) return false;
-        if (ent.sz) {
-            void *volatile pr = malloc((size_t)ent.sz);
-            if (!pr) return false;
-            free(pr);
-        }
+        out->clear();
+        if (ent.sz && !tt::try_vec_grow(*out, (size_t)ent.sz)) return false;
         const uint8_t *src = reinterpret_cast<const uint8_t *>(file.data()) + content_off + ent.off;
         out->assign(src, src + ent.sz);
         return true;
@@ -38879,11 +38887,8 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
     uint64_t end_frame = (ent.off + ent.sz - 1) / frame_len;
     uint64_t aligned_start = start_frame - (start_frame % reset_frames);
     if (rt_cnt == 0 || end_frame >= rt_cnt || rt_off + (uint64_t)rt_cnt * 8 > rt_n) return false;
-    void *volatile pr_out = malloc((size_t)ent.sz);
-    if (!pr_out) return false;
-    free(pr_out);
     out->clear();
-    out->reserve((size_t)ent.sz);
+    if (!tt::try_vec_grow(*out, (size_t)ent.sz)) return false;
     std::unique_ptr<uint8_t[]> fbuf(new (std::nothrow) uint8_t[32768]);
     if (!fbuf) return false;
     tt_lzx lzx;
@@ -39230,15 +39235,9 @@ public:
         HRESULT hr;
         { tt::AppCall app; hr = stm->Read(&chars, sizeof chars, &got); }
         if (hr < 0 || got != sizeof chars) return E_FAIL;
-        size_t bytes = 0, probe = 0;
-        if (!tt::checked_mul((size_t)chars, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
-        if (bytes) {
-            if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe)) return E_OUTOFMEMORY;
-            void *volatile pr = malloc(probe);
-            if (!pr) return E_OUTOFMEMORY;
-            free(pr);
-        }
-        std::u16string disp(chars, 0);
+        tt::Box<std::u16string> disp_box;
+        if (!disp_box || !tt::try_str_reset_resize(*disp_box, chars)) return E_OUTOFMEMORY;
+        std::u16string &disp = *disp_box;
         if (chars > 0) {
             WCHAR tmp[1024];
             ULONG rem = chars, off = 0;
@@ -39285,8 +39284,14 @@ public:
     {
         if (!pStm || !probe_com_vtable(static_cast<IUnknown *>(pStm), 5)) return E_INVALIDARG;
         SelfPinS<MsitMonikerObj> self_pin(this);
-        std::u16string disp;
+        tt::Box<std::u16string> disp_box;
+        if (!disp_box) return E_OUTOFMEMORY;
+        std::u16string &disp = *disp_box;
         pthread_mutex_lock(&mu_);
+        if (!tt::try_str_reserve(disp, disp_name_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         disp = disp_name_;
         pthread_mutex_unlock(&mu_);
         auto *stm = static_cast<IStmRw_ITSS_ *>(pStm);
@@ -39419,8 +39424,13 @@ public:
     HRESULT WINAPI GetDisplayName(ttcom::IBindCtx *, ttcom::IMoniker *, WCHAR **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
         std::u16string disp;
         pthread_mutex_lock(&mu_);
+        if (!tt::try_str_reserve(disp, disp_name_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         disp = disp_name_;
         pthread_mutex_unlock(&mu_);
         size_t bytes = (disp.size() + 1) * sizeof(WCHAR);
@@ -40758,21 +40768,29 @@ public:
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
+        GUID want_iid;
+        if (!tt_probe_peek_copy(&want_iid, riid, sizeof(want_iid))) return E_INVALIDARG;
         if (outer) return CLASS_E_NOAGGREGATION_;
+        SelfPinS<ScriptletClassFactory> self_pin(this);
         hr = ensure_templates();
         if (hr < 0) return hr;
         /* templates_ is write-once after ensure_templates() and lives for the lifetime of this factory. */
-        std::vector<IActiveScript_ *> tmpls;
+        tt::BoxVec<IActiveScript_ *> tmpls;
+        if (!tmpls.v) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
-        tmpls = templates_;
+        if (!tt::try_vec_grow(*tmpls.v, templates_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
+        tmpls.v->assign(templates_.begin(), templates_.end());
         pthread_mutex_unlock(&mu_);
         auto *obj = new (std::nothrow) ScriptletObj(members_);
         if (!obj) return E_OUTOFMEMORY;
         tt::CallRefs refs;
         refs.hold(obj, release_com_safe);
-        hr = obj->init_scripts(scripts_, tmpls);
+        hr = obj->init_scripts(scripts_, *tmpls.v);
         if (hr < 0) return hr;
-        return obj->QueryInterface(*riid, out);
+        return obj->QueryInterface(want_iid, out);
     }
     HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
 };

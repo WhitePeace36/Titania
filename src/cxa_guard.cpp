@@ -35,11 +35,28 @@ static void guard_fatal_log(const char *msg, size_t n)
     (void)!write(fd >= 0 ? fd : 2, msg, n);
 }
 
+__attribute__((visibility("hidden"))) DWORD tt_self_pid_cache;
+
 namespace {
 constexpr uint32_t WAITERS = 0x80000000u;
+static __thread uint32_t g_guard_tid __attribute__((tls_model("local-exec")));
+static pthread_once_t cxa_atfork_once = PTHREAD_ONCE_INIT;
+static void cxa_atfork_child(void)
+{
+    __atomic_store_n(&tt_self_pid_cache, 0, __ATOMIC_RELAXED);
+    g_guard_tid = 0;
+}
+static void cxa_atfork_reg(void) { pthread_atfork(nullptr, nullptr, cxa_atfork_child); }
+__attribute__((constructor)) static void cxa_atfork_init(void) { pthread_once(&cxa_atfork_once, cxa_atfork_reg); }
+
 inline uint8_t *done_byte(void *g) { return (uint8_t *)g; }
 inline uint32_t *word(void *g) { return (uint32_t *)g + 1; }
-inline uint32_t self_tid() { return (uint32_t)syscall(SYS_gettid); }
+inline uint32_t self_tid()
+{
+    uint32_t t = g_guard_tid;
+    if (__builtin_expect(!t, 0)) g_guard_tid = t = (uint32_t)syscall(SYS_gettid);
+    return t;
+}
 inline void futex_wait(uint32_t *w, uint32_t v) { syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0); }
 inline void futex_wake_all(uint32_t *w) { syscall(SYS_futex, w, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0); }
 void unlock(void *g)
@@ -132,12 +149,9 @@ int tt_pthread_once_slow(pthread_once_t *o, void (*fn)(void))
     }
 }
 
-__attribute__((visibility("hidden"))) DWORD tt_self_pid_cache;
-static void self_pid_atfork_child(void) { __atomic_store_n(&tt_self_pid_cache, 0, __ATOMIC_RELAXED); }
 WINAPI __attribute__((noinline, cold)) DWORD tt_self_pid_slow(void)
 {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, [] { pthread_atfork(NULL, NULL, self_pid_atfork_child); });
+    pthread_once(&cxa_atfork_once, cxa_atfork_reg);
     DWORD p = (DWORD)getpid();
     __atomic_store_n(&tt_self_pid_cache, p, __ATOMIC_RELEASE);
     return p;
