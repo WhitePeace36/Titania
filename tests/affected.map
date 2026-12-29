@@ -22287,3 +22287,12 @@ src/ntdll_rtl_str_ext.cpp            ^test_h46_p0_rtl_sec_av_1440\b
 src/ntdll_sec_syscalls.cpp           ^test_h46_p0_rtl_sec_av_1440\b
 src/ntdll_sec_ext.cpp                ^test_h46_p0_rtl_sec_av_1440\b
 tests/test_h46_p0_rtl_sec_av_1440.c  ^test_h46_p0_rtl_sec_av_1440\b
+# test_h46_p1_uni02_istrm_1440: Bug Hunt 46 P1 H46-UNI-02 + H46-UNI-11 unified COM IStream read/write & opcservices zlib
+src/util/istream_read.h               ^test_h46_p1_uni02_istrm_1440\b
+src/d2d1_svg.cpp                      ^test_h46_p1_uni02_istrm_1440\b
+src/prntvpt.cpp                       ^test_h46_p1_uni02_istrm_1440\b
+src/ole32_ole.cpp                     ^test_h46_p1_uni02_istrm_1440\b
+src/opcservices.cpp                   ^test_h46_p1_uni02_istrm_1440\b
+src/p123_com_classes.cpp              ^test_h46_p1_uni02_istrm_1440\b
+src/gdiplus_metafile.cpp              ^test_h46_p1_uni02_istrm_1440\b
+tests/test_h46_p1_uni02_istrm_1440.c  ^test_h46_p1_uni02_istrm_1440\b

@@ -23,6 +23,7 @@
 #include "util/k32_alloc.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/peek_len.h"
 #include "util/reg_list.h"
 #include "util/try_alloc.h"
@@ -690,59 +691,52 @@ HRESULT read_stream(IStorage_ *stg, const WCHAR *name, OleBuf *out)
 {
     if (!tt_probe_com_iface(stg, 5, true)) return E_INVALIDARG_;
     if (!out || !out->ok()) return E_OUTOFMEMORY_;
-    WCHAR gname[16];
-    copy_stg_name(gname, name);
-    IStream_ *s = nullptr;
+    struct OpenStage { WCHAR name[16]; IStream_ *s; STATSTG_ st; };
+    auto *os = static_cast<OpenStage *>(tt_heap_alloc(sizeof(OpenStage), true));
+    if (!os) return E_OUTOFMEMORY_;
+    tt::UnwindUndo os_u(os, tt_heap_free);
+    copy_stg_name(os->name, name);
     HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = stg->OpenStream(gname, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &s); }
-    if (hr < 0 || !s) return hr < 0 ? hr : E_FAIL;
-    if (!tt_probe_com_iface(s, 13, true)) { if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); } return E_INVALIDARG_; }
-    tt::UnwindUndo s_u(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IStream_ *>(p)->Release(); } });
+    { tt::AppCall app; hr = stg->OpenStream(os->name, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &os->s); }
+    IStream_ *s = os->s;
+    if (hr < 0 || !s) { os_u.end(); tt_heap_free(os); return hr < 0 ? hr : E_FAIL; }
+    if (!tt_probe_com_iface(s, 13, true)) {
+        os_u.end(); tt_heap_free(os);
+        tt::com_release_safe(s);
+        return E_INVALIDARG_;
+    }
+    tt::UnwindUndo s_u(s, [](void *p) { tt::com_release_safe(static_cast<IStream_ *>(p)); });
     /* up to the stream's size (Stat): the storage may be the program's, whose streams must not be read at their end
      * (bug: 4 KiB reads until one returned nothing) */
-    STATSTG_ st = {};
     HRESULT shr = E_FAIL;
-    { tt::AppCall app; shr = s->Stat(&st, 1 /* STATFLAG_NONAME */); }
-    uint64_t left = shr >= 0 ? st.cbSize : ~0ull;
-    uint8_t buf[2048]; ULONG got = 0;
-    HRESULT res = S_OK;
-    while (left) {
-        ULONG want = left < sizeof buf ? (ULONG)left : (ULONG)sizeof buf;
-        got = 0;
-        HRESULT rhr = E_FAIL;
-        { tt::AppCall app; rhr = s->Read(buf, want, &got); }
-        if (rhr < 0 || !got) break;
-        if (got > want) got = want;
-        if (!out->append(buf, got)) { res = E_OUTOFMEMORY_; break; }
-        if (left != ~0ull) left -= got;
-    }
+    { tt::AppCall app; shr = s->Stat(&os->st, 1 /* STATFLAG_NONAME */); }
+    uint64_t left = shr >= 0 ? os->st.cbSize : ~0ull;
+    os_u.end();
+    tt_heap_free(os);
+    HRESULT res = tt_istream_read_all(s, *out->p, left);
     s_u.end();
-    { tt::AppCall app; s->Release(); }
+    tt::com_release_safe(s);
     return res;
 }
 HRESULT write_stream(IStorage_ *stg, const WCHAR *name, const uint8_t *data, size_t len)
 {
     if (!tt_probe_com_iface(stg, 4, true)) return E_INVALIDARG_;
-    WCHAR gname[16];
-    copy_stg_name(gname, name);
-    IStream_ *s = nullptr;
+    struct CreateStage { WCHAR name[16]; IStream_ *s; };
+    auto *cs = static_cast<CreateStage *>(tt_heap_alloc(sizeof(CreateStage), true));
+    if (!cs) return E_OUTOFMEMORY_;
+    tt::UnwindUndo cs_u(cs, tt_heap_free);
+    copy_stg_name(cs->name, name);
     HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = stg->CreateStream(gname, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &s); }
+    { tt::AppCall app; hr = stg->CreateStream(cs->name, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &cs->s); }
+    IStream_ *s = cs->s;
+    cs_u.end();
+    tt_heap_free(cs);
     if (hr < 0 || !s) return hr < 0 ? hr : E_FAIL;
-    if (!tt_probe_com_iface(s, 5, true)) { if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); } return E_INVALIDARG_; }
-    tt::UnwindUndo s_u(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IStream_ *>(p)->Release(); } });
-    uint8_t chunk[2048];
-    size_t off = 0;
-    do {
-        ULONG step = len - off < sizeof(chunk) ? (ULONG)(len - off) : (ULONG)sizeof(chunk);
-        if (step) memcpy(chunk, data + off, step);
-        ULONG w = 0;
-        { tt::AppCall app; hr = s->Write(chunk, step, &w); }
-        if (hr < 0) break;
-        off += step;
-    } while (off < len);
+    if (!tt_probe_com_iface(s, 5, true)) { tt::com_release_safe(s); return E_INVALIDARG_; }
+    tt::UnwindUndo s_u(s, [](void *p) { tt::com_release_safe(static_cast<IStream_ *>(p)); });
+    hr = tt_istream_write_all(s, data, len);
     s_u.end();
-    { tt::AppCall app; s->Release(); }
+    tt::com_release_safe(s);
     return hr < 0 ? hr : S_OK;
 }
 }

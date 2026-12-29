@@ -20,6 +20,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
+#include "util/istream_read.h"
 #include "util/live_com.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
@@ -2080,48 +2081,37 @@ struct ZipEntry {
     int32_t compression = OPC_COMPRESSION_NORMAL_;
 };
 
-static HRESULT read_stream_all(IStream_ *st, tt::TryBuf &out, size_t limit = SIZE_MAX)
+static HRESULT read_stream_all(IStream_ *st, tt::TryBuf &out)
 {
-    if (!tt_probe_com_iface(st, 4, true)) return E_INVALIDARG;
-    out = tt::TryBuf();
-    constexpr size_t kChunk = 4096u;
-    uint8_t *gbuf = (uint8_t *)tt_heap_alloc(kChunk, false);
-    if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gbuf_undo(gbuf, [](void *q) { tt_heap_free(q); });
-    HRESULT ret = S_OK;
-    for (;;) {
-        ULONG got = 0;
-        HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = st->Read(gbuf, (ULONG)kChunk, &got); }
-        if (hr < 0) { ret = hr; break; }
-        if (got > kChunk) { ret = E_FAIL; break; }
-        if (!got) break;
-        if (got > limit - out.size()) { ret = E_OUTOFMEMORY; break; }
-        if (!out.append(gbuf, got)) { ret = E_OUTOFMEMORY; break; }
-    }
-    gbuf_undo.end();
-    tt_heap_free(gbuf);
-    return ret;
+    if (!st || !tt_probe_com_slots(st, { 3 })) return E_INVALIDARG;
+    return tt_istream_read_all(st, out);
 }
 
 static bool deflate_raw(const uint8_t *in, size_t in_len, int level, tt::TryBuf &out)
 {
     out = tt::TryBuf();
-    if (in_len > 0xFFFFFFFFu) return false;
     z_stream zs = {};
     if (deflateInit2(&zs, level, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) return false;
     uint8_t dummy_in = 0;
-    zs.next_in = in_len ? const_cast<Bytef *>(in) : &dummy_in;
-    zs.avail_in = (uInt)in_len;
     uint8_t chunk[2048];
+    size_t off = 0;
     int r = Z_OK;
     do {
-        zs.next_out = chunk;
-        zs.avail_out = sizeof chunk;
-        r = deflate(&zs, Z_FINISH);
-        if (r != Z_OK && r != Z_STREAM_END) { deflateEnd(&zs); return false; }
-        size_t have = sizeof chunk - zs.avail_out;
-        if (have && !out.append(chunk, have)) { deflateEnd(&zs); return false; }
+        size_t rem = in_len - off;
+        uInt step = (uInt)(rem > 0x40000000u ? 0x40000000u : rem);
+        int flush = (off + step == in_len) ? Z_FINISH : Z_NO_FLUSH;
+        zs.next_in = step ? const_cast<Bytef *>(in + off) : &dummy_in;
+        zs.avail_in = step;
+        off += step;
+        do {
+            zs.next_out = chunk;
+            zs.avail_out = sizeof chunk;
+            r = deflate(&zs, flush);
+            if (r == Z_BUF_ERROR && flush == Z_NO_FLUSH && zs.avail_in == 0 && zs.avail_out == sizeof chunk) break;
+            if (r != Z_OK && r != Z_STREAM_END) { deflateEnd(&zs); return false; }
+            size_t have = sizeof chunk - zs.avail_out;
+            if (have && !out.append(chunk, have)) { deflateEnd(&zs); return false; }
+        } while (flush == Z_FINISH ? (r != Z_STREAM_END) : (zs.avail_in > 0 || zs.avail_out == 0));
     } while (r != Z_STREAM_END);
     deflateEnd(&zs);
     return true;
@@ -2130,15 +2120,20 @@ static bool deflate_raw(const uint8_t *in, size_t in_len, int level, tt::TryBuf 
 static bool inflate_raw(const uint8_t *in, size_t in_len, size_t expected_out, tt::TryBuf &out)
 {
     out = tt::TryBuf();
-    if (in_len > 0xFFFFFFFFu) return false;
     z_stream zs = {};
     if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
     uint8_t dummy = 0;
-    zs.next_in = in_len ? const_cast<Bytef *>(in) : &dummy;
-    zs.avail_in = (uInt)in_len;
     uint8_t chunk[2048];
+    size_t off = 0;
     int r = Z_OK;
     for (;;) {
+        if (zs.avail_in == 0) {
+            size_t rem = in_len - off;
+            uInt step = (uInt)(rem > 0x40000000u ? 0x40000000u : rem);
+            zs.next_in = step ? const_cast<Bytef *>(in + off) : &dummy;
+            zs.avail_in = step;
+            off += step;
+        }
         zs.next_out = chunk;
         zs.avail_out = sizeof chunk;
         r = inflate(&zs, Z_NO_FLUSH);
@@ -2148,7 +2143,7 @@ static bool inflate_raw(const uint8_t *in, size_t in_len, size_t expected_out, t
             if (have > expected_out - out.size() || !out.append(chunk, have)) { inflateEnd(&zs); return false; }
         }
         if (r == Z_STREAM_END) break;
-        if (zs.avail_in == 0 && have == 0) { inflateEnd(&zs); return false; }
+        if (zs.avail_in == 0 && off == in_len && have == 0) { inflateEnd(&zs); return false; }
     }
     inflateEnd(&zs);
     return out.size() == expected_out;
@@ -2157,29 +2152,7 @@ static bool inflate_raw(const uint8_t *in, size_t in_len, size_t expected_out, t
 static HRESULT stream_write_all(IStream_ *dst, const void *ptr, size_t len, uint64_t &written_off)
 {
     if (len > 0xFFFFFFFFu || written_off > 0xFFFFFFFFu - len) return E_FAIL;
-    if (len == 0) return S_OK;
-    const size_t cap = len < 65536u ? len : 65536u;
-    uint8_t *gbuf = (uint8_t *)tt_heap_alloc(cap, false);
-    if (!gbuf) return E_OUTOFMEMORY;
-    tt::UnwindUndo gbuf_undo(gbuf, [](void *q) { tt_heap_free(q); });
-    const uint8_t *p = (const uint8_t *)ptr;
-    size_t rem = len;
-    HRESULT ret = S_OK;
-    while (rem > 0) {
-        ULONG chunk = rem > cap ? (ULONG)cap : (ULONG)rem;
-        memcpy(gbuf, p, chunk);
-        ULONG wr = 0;
-        HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = dst->Write(gbuf, chunk, &wr); }
-        if (hr < 0) { ret = hr; break; }
-        if (wr != chunk) { ret = E_FAIL; break; }
-        p += wr;
-        rem -= wr;
-        written_off += wr;
-    }
-    gbuf_undo.end();
-    tt_heap_free(gbuf);
-    return ret;
+    return tt_istream_write_all(dst, ptr, len, &written_off);
 }
 
 static HRESULT write_zip_entries(IStream_ *dst, const std::vector<ZipEntry> &entries)

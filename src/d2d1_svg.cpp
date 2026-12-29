@@ -9,8 +9,10 @@
  * document safely (GetDocument then gives NULL). Everything runs under the factory lock. */
 #include "d2d1_internal.h"
 #include "util/base64.h"
+#include "util/com_box.h"
 #include "util/file_url.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -1531,15 +1533,25 @@ TT_GUID(IID_SvgIStream_, 0x0000000c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x0
 static SvgStream *qi_svg_stream(tt::IUnknown *u)
 {
     if (!u || !tt_probe_com_iface(u, 3, true)) return nullptr;
-    SvgStream *s = nullptr;
-    GUID iid_seq = IID_SvgSeqStream_, iid_stm = IID_SvgIStream_;
-    tt::AppCall ac;
-    if (FAILED(u->QueryInterface(iid_seq, (void **)&s)) || !s) {
-        s = nullptr;
-        if (FAILED(u->QueryInterface(iid_stm, (void **)&s)) || !s) return nullptr;
+    struct QiStage { GUID iid_seq, iid_stm; SvgStream *s; };
+    auto *qs = static_cast<QiStage *>(tt_heap_alloc(sizeof(QiStage), true));
+    if (!qs) return nullptr;
+    tt::UnwindUndo qs_undo(qs, tt_heap_free);
+    qs->iid_seq = IID_SvgSeqStream_;
+    qs->iid_stm = IID_SvgIStream_;
+    {
+        tt::AppCall ac;
+        if (FAILED(u->QueryInterface(qs->iid_seq, (void **)&qs->s)) || !qs->s) {
+            qs->s = nullptr;
+            if (FAILED(u->QueryInterface(qs->iid_stm, (void **)&qs->s))) qs->s = nullptr;
+        }
     }
+    SvgStream *s = qs->s;
+    qs_undo.end();
+    tt_heap_free(qs);
+    if (!s) return nullptr;
     if (!tt_probe_com_iface(s, 5, true)) {
-        if (tt_probe_com_iface(s, 3, true)) s->Release();
+        tt::com_release_safe(s);
         return nullptr;
     }
     return s;
@@ -1549,30 +1561,10 @@ static HRESULT read_stream(tt::IUnknown *u, tt::TryBuf &out)
 {
     SvgStream *s = qi_svg_stream(u);
     if (!s) return E_INVALIDARG;
-    tt::UnwindUndo s_undo(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((SvgStream *)p)->Release(); } });
-    char *chunk = (char *)tt_heap_alloc(4096, false);
-    if (!chunk) {
-        s_undo.end();
-        { tt::AppCall ac; s->Release(); }
-        return E_OUTOFMEMORY;
-    }
-    tt::UnwindUndo chunk_undo(chunk, tt_heap_free);
-    HRESULT hr = S_OK;
-    {
-        tt::AppCall ac;
-        for (;;) {
-            ULONG got = 0;
-            hr = s->Read(chunk, 4096, &got);
-            if (got > 4096) got = 0;
-            if (got && !out.append(chunk, got)) { hr = E_OUTOFMEMORY; break; }
-            if (FAILED(hr)) break;
-            if (hr != S_OK || !got) { hr = S_OK; break; }
-        }
-    }
-    chunk_undo.end();
-    tt_heap_free(chunk);
+    tt::UnwindUndo s_undo(s, [](void *p) { tt::com_release_safe(static_cast<SvgStream *>(p)); });
+    HRESULT hr = tt_istream_read_all(s, out);
     s_undo.end();
-    { tt::AppCall ac; s->Release(); }
+    tt::com_release_safe(s);
     return hr;
 }
 static const char SVG_NS[] = "http://www.w3.org/2000/svg", XLINK_NS[] = "http://www.w3.org/1999/xlink";
@@ -1665,35 +1657,8 @@ HRESULT WINAPI Doc::Serialize(tt::IUnknown *stream, ID2D1SvgElement *subtree)
         if (!e || e->life != life) hr = E_INVALIDARG;
         else serialize(e, *xml, true);
     }
-    if (SUCCEEDED(hr) && !xml->empty()) {
-        constexpr size_t kChunk = 65536u;
-        size_t cap = std::min(xml->size(), kChunk);
-        char *stage = (char *)tt_heap_alloc(cap, false);
-        if (!stage) {
-            hr = E_OUTOFMEMORY;
-        } else {
-            tt::UnwindUndo stage_undo(stage, tt_heap_free);
-            {
-                tt::AppCall ac;
-                for (size_t o = 0; o < xml->size();) {
-                    ULONG n = (ULONG)std::min(xml->size() - o, cap);
-                    memcpy(stage, xml->data() + o, n);
-                    ULONG off = 0;
-                    while (off < n) {
-                        ULONG put = 0;
-                        hr = s->Write(stage + off, n - off, &put);
-                        if (FAILED(hr)) break;
-                        if (!put || put > n - off) { hr = E_FAIL; break; }   /* a stream that takes nothing would loop forever */
-                        off += put;
-                    }
-                    if (FAILED(hr)) break;
-                    o += n;
-                }
-            }
-            stage_undo.end();
-            tt_heap_free(stage);
-        }
-    }
+    if (SUCCEEDED(hr) && !xml->empty())
+        hr = tt_istream_write_all(s, xml->data(), xml->size());
     xml_undo.end();
     delete xml;
     s_undo.end();

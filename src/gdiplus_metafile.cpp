@@ -16,6 +16,7 @@
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/istream_read.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
@@ -984,40 +985,36 @@ GpStatus read_file(const WCHAR *name, wic_buf &v)
     g.CloseHandle(h);
     return st;
 }
-GpStatus read_stream(IStream_ *s, wic_buf &v)
+GpStatus read_stream(IStream_ *s, tt::TryBuf &v)
 {
+    v.reset();
     if (!tt_probe_com_iface(s, 14, true)) return InvalidParameter;
-    STATSTG_ st{};
+    STATSTG_ *gst = static_cast<STATSTG_ *>(tt_heap_alloc(sizeof(STATSTG_), true));
+    if (!gst) return OutOfMemory;
+    tt::UnwindUndo gst_undo(gst, tt_heap_free);
     HRESULT hr;
-    { tt::AppCall app; hr = s->Stat(&st, 1); }
-    if (hr < 0 || st.cbSize < 18 || st.cbSize > (uint64_t)UINT32_MAX || st.cbSize > (uint64_t)SIZE_MAX) return GenericError;
+    { tt::AppCall app; hr = s->Stat(gst, 1); }
+    uint64_t cb = gst->cbSize;
+    gst_undo.end();
+    tt_heap_free(gst);
+    if (hr < 0 || cb < 18 || cb > (uint64_t)UINT32_MAX || cb > (uint64_t)SIZE_MAX) return GenericError;
     { tt::AppCall app; hr = s->Seek(0, 0, nullptr); }
     if (hr < 0) return GenericError;
-    size_t n = (size_t)st.cbSize, head = std::min<size_t>(n, 44);
-    size_t chunk_sz = std::min<size_t>(n, 64u << 10);
-    BYTE *chunk = (BYTE *)tt_heap_alloc(chunk_sz, false);
-    if (!chunk) return OutOfMemory;
-    tt::UnwindUndo chunk_undo(chunk, tt_heap_free);
-    ULONG got = 0;
-    { tt::AppCall app; hr = s->Read(chunk, (ULONG)head, &got); }
-    if (hr < 0 || got != head) { chunk_undo.end(); tt_heap_free(chunk); return GenericError; }
+    size_t n = (size_t)cb, head = std::min<size_t>(n, 44);
+    hr = tt_istream_read_all(s, v, head);
+    if (hr == E_OUTOFMEMORY) return OutOfMemory;
+    if (hr < 0 || v.size() != head) { v.reset(); return GenericError; }
+    const BYTE *chunk = v.bytes();
     bool emf = n >= 88 && chunk[0] == 1 && !chunk[1] && !chunk[2] && !chunk[3] && !memcmp(chunk + 40, " EMF", 4);
     bool apm = chunk[0] == 0xd7 && chunk[1] == 0xcd && chunk[2] == 0xc6 && chunk[3] == 0x9a;
     bool wmf = (chunk[0] == 1 || chunk[0] == 2) && !chunk[1] && chunk[2] == 9 && !chunk[3];
-    if (!emf && !apm && !wmf) { chunk_undo.end(); tt_heap_free(chunk); return GenericError; }
-    if (!tt::try_alloc_probe(n) || !v.alloc(n)) { chunk_undo.end(); tt_heap_free(chunk); return OutOfMemory; }
-    tt::UnwindUndo buf_undo(v.p, [](void *p) { free(p); });
-    memcpy(v.p, chunk, head);
-    for (size_t o = head; o < n;) {
-        ULONG want = (ULONG)std::min<size_t>(n - o, chunk_sz);
-        got = 0;
-        { tt::AppCall app; hr = s->Read(chunk, want, &got); }
-        if (hr < 0 || !got || got > want) { chunk_undo.end(); tt_heap_free(chunk); return GenericError; }
-        memcpy(v.p + o, chunk, got);
-        o += got;
+    if (!emf && !apm && !wmf) { v.reset(); return GenericError; }
+    if (n > head) {
+        if (!tt::can_alloc_hw(n)) { v.reset(); return OutOfMemory; }
+        hr = tt_istream_read_all(s, v, n - head, true);
+        if (hr == E_OUTOFMEMORY) return OutOfMemory;
+        if (hr < 0 || v.size() != n) { v.reset(); return GenericError; }
     }
-    chunk_undo.end();
-    tt_heap_free(chunk);
     return Ok;
 }
 
@@ -1962,10 +1959,10 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromStream(IStream_ *s, GpBitmap **o
     if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
     *out = nullptr;
     if (!s) return InvalidParameter;
-    wic_buf v;
+    tt::TryBuf v;
     if (GpStatus st = read_stream(s, v)) return st;
     GpBitmap *res = nullptr;
-    GpStatus st = from_bytes(v.p, v.n, &res);
+    GpStatus st = from_bytes(v.bytes(), v.size(), &res);
     if (st != Ok) return st;
     if (!tt_poke(out, res)) { delete res; return InvalidParameter; }
     return Ok;

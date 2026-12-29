@@ -25,6 +25,7 @@
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/istream_read.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -312,62 +313,6 @@ struct ISequentialStream_ : IUnknown {
     virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
 };
 
-/* Stream reader: probes vtables, enforces got <= chunk, uses fallible TryBuf (OOM-bounded) */
-static HRESULT read_stream_all(IUnknown *pStm, tt::TryBuf *out)
-{
-    *out = tt::TryBuf{};
-    if (!tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
-    constexpr size_t kChunk = 65536;
-    struct ReadStage {
-        uint8_t chunk[kChunk];
-        GUID iid_seq;
-        GUID iid_stm;
-        ISequentialStream_ *ss;
-        ULONG got;
-    };
-    auto *rs = (ReadStage *)tt_heap_alloc(sizeof(ReadStage), true);
-    if (!rs) return E_OUTOFMEMORY;
-    tt::UnwindUndo rs_undo(rs, tt_heap_free);
-    rs->iid_seq = IID_ISequentialStream_;
-    rs->iid_stm = IID_IStream_;
-    HRESULT hr = E_NOINTERFACE;
-    {
-        tt::AppCall app;
-        hr = pStm->QueryInterface(rs->iid_seq, (void **)&rs->ss);
-        if (hr < 0 || !rs->ss) hr = pStm->QueryInterface(rs->iid_stm, (void **)&rs->ss);
-    }
-    ISequentialStream_ *ss = rs->ss;
-    if (hr < 0 || !ss) { rs_undo.end(); tt_heap_free(rs); return hr < 0 ? hr : E_NOINTERFACE; }
-    if (!tt_probe_com_iface(ss, 5, true)) { rs_undo.end(); tt_heap_free(rs); tt::com_release_safe(ss); return E_INVALIDARG; }
-    tt::UnwindUndo ss_undo(static_cast<void *>(ss), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
-
-    for (;;) {
-        rs->got = 0;
-        { tt::AppCall app; hr = ss->Read(rs->chunk, (ULONG)kChunk, &rs->got); }
-        if (hr < 0) {
-            ss_undo.end(); tt::com_release_safe(ss);
-            rs_undo.end(); tt_heap_free(rs);
-            *out = tt::TryBuf{};
-            return hr;
-        }
-        ULONG got = rs->got;
-        if (got > (ULONG)kChunk) got = (ULONG)kChunk;
-        if (got == 0) break;
-        if (!out->append(rs->chunk, got)) {
-            ss_undo.end(); tt::com_release_safe(ss);
-            rs_undo.end(); tt_heap_free(rs);
-            *out = tt::TryBuf{};
-            return E_OUTOFMEMORY;
-        }
-        if (hr == S_FALSE) break;
-    }
-    ss_undo.end();
-    tt::com_release_safe(ss);
-    rs_undo.end();
-    tt_heap_free(rs);
-    return S_OK;
-}
-
 static bool probe_safearray(const SAFEARRAY *psa, bool require_1d_byte, size_t *out_bytes = nullptr)
 {
     if (!psa || !tt_mem_readable(psa, sizeof(SAFEARRAY))) return false;
@@ -446,6 +391,22 @@ static HRESULT p123_qi_guest(IUnknown *u, const GUID &iid, T **out)
     *out = static_cast<T *>(st->out);
     st_undo.end();
     tt_heap_free(st);
+    return hr;
+}
+
+static HRESULT read_stream_all(IUnknown *pStm, tt::TryBuf *out)
+{
+    out->reset();
+    if (!tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
+    ISequentialStream_ *ss = nullptr;
+    HRESULT hr = p123_qi_guest(pStm, IID_ISequentialStream_, &ss);
+    if (hr < 0 || !ss) hr = p123_qi_guest(pStm, IID_IStream_, &ss);
+    if (hr < 0 || !ss) return hr < 0 ? hr : E_NOINTERFACE;
+    if (!tt_probe_com_iface(ss, 5, true)) { tt::com_release_safe(ss); return E_INVALIDARG; }
+    tt::UnwindUndo ss_undo(static_cast<void *>(ss), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
+    hr = tt_istream_read_all(ss, *out);
+    ss_undo.end();
+    tt::com_release_safe(ss);
     return hr;
 }
 

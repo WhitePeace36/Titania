@@ -514,8 +514,8 @@ static HRESULT WINAPI bad_stm_qi(IStream *s, REFIID r, void **p) { (void)s; (voi
 static ULONG WINAPI bad_stm_ref(IStream *s) { (void)s; return 1; }
 static HRESULT WINAPI bad_stm_read(IStream *s, void *pv, ULONG cb, ULONG *pcbRead)
 {
-    (void)s; (void)pv; (void)cb;
-    if (pcbRead) *pcbRead = 8192; /* > 4096 caller buffer! */
+    (void)s; (void)pv;
+    if (pcbRead) *pcbRead = cb + 4096; /* genuinely > caller's cb regardless of chunk size */
     return S_OK;
 }
 static IStreamVtbl g_bad_stm_vtbl = { bad_stm_qi, bad_stm_ref, bad_stm_ref, bad_stm_read };
