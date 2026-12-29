@@ -1115,7 +1115,7 @@ static HANDLE async_start(async_req *q)
     {
         tt::NoSuspend ns;
         {
-            tt::PlainLock l(async_lock);
+            tt::ScopedLock l(async_lock);
             if (tt::try_vec_grow(async_pending, async_pending.size() + 1)) {
                 do q->handle = ++async_next & 0xFFFFFFFF; while (!q->handle);
                 async_pending.push_back(q);
@@ -1125,7 +1125,7 @@ static HANDLE async_start(async_req *q)
         if (h) {
             r = pthread_create(&t, &at, async_worker, q);
             if (r) {
-                tt::PlainLock l(async_lock);
+                tt::ScopedLock l(async_lock);
                 async_unlist(q);
             }
         }
@@ -1435,12 +1435,12 @@ static WINAPI DWORD gai_thread(void *p)
         if (ev) tt_event_set(ev.get());
         ev = tt::Ref();
         {
-            tt::PlainLock lk(q->m);
+            tt::ScopedLock lk(q->m);
             q->ov_done = true;
             pthread_cond_broadcast(&q->c);
         }
         {
-            tt::PlainLock l(gai_lock);
+            tt::ScopedLock l(gai_lock);
             gai_unlink_locked(q);
         }
         q_undo.end();
@@ -1542,7 +1542,7 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     tt_nosuspend_enter();
     int pr = pthread_create(&t, &a, gai_lookup, q);
-    if (!pr) { tt::PlainLock lk(q->m); q->lookup_started = true; }
+    if (!pr) { tt::ScopedLock lk(q->m); q->lookup_started = true; }
     tt_nosuspend_leave();
     pthread_attr_destroy(&a);
     if (!pr) { tt::ScopedLock lk(q->m); q->worker_creating = true; }
@@ -1552,14 +1552,14 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
         __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAENOBUFS, __ATOMIC_SEQ_CST);
         tt_ov_wake_if_needed(ov);
         {
-            tt::PlainLock lk(q->m);
+            tt::ScopedLock lk(q->m);
             q->abandoned = true;
             q->completing = true;
             q->ov_done = true;
             pthread_cond_broadcast(&q->c);
         }
         {
-            tt::PlainLock l(gai_lock);
+            tt::ScopedLock l(gai_lock);
             gai_unlink_locked(q);
         }
         spawn_undo.end();
@@ -1576,7 +1576,7 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
         tt_object *raw_tr = tr.get();
         if (raw_tr) tt_handle_close_if(th, raw_tr);
         {
-            tt::PlainLock lk(q->m);
+            tt::ScopedLock lk(q->m);
             q->worker = std::move(tr);
             pthread_cond_broadcast(&q->c);
             spawn_undo.end();

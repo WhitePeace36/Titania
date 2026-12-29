@@ -19,6 +19,7 @@
 #include "util/host_clock.h"
 #include "util/host_move.h"
 #include "util/host_stat.h"
+#include "util/keep_errno.h"
 #include "util/mb_tail.h"
 #include "util/overlapped.h"
 #include "util/read_once.h"
@@ -942,6 +943,8 @@ static DWORD attrs_of_new_contents(int fd, bool create, DWORD flags, uint64_t *c
 }
 /* what CREATE_ALWAYS with FILE_ATTRIBUTE_NORMAL does to a file besides emptying it, for savers that empty nothing first (tt_save_file). h is the open
  * file; *attrs 0: may it get new contents (0 or the Win32 error), and the attributes to store afterwards; else: they are stored */
+static void dir_mark_dosattrib_fd_dev(int fd, bool has_dev, dev_t dev);
+static void dir_mark_dosattrib_path_dev(const char *path, bool has_dev, dev_t dev);
 DWORD tt_file_anew(HANDLE h, DWORD *attrs)
 {
     extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
@@ -953,8 +956,7 @@ DWORD tt_file_anew(HANDLE h, DWORD *attrs)
         tt_dos_attrib_get(o->u.file.fd, &d);   /* the creation date a program has set stays */
         d.attrs = *attrs;
         tt_dos_attrib_set(o->u.file.fd, d);
-        extern void tt_dir_mark_dosattrib_fd(int fd);
-        tt_dir_mark_dosattrib_fd(o->u.file.fd);
+        dir_mark_dosattrib_fd_dev(o->u.file.fd, true, st.st_dev);
         return 0;
     }
     uint64_t created;
@@ -1590,8 +1592,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         bool is_dotfile = bn[0] == '.' && strcmp(bn, ".") != 0 && strcmp(bn, "..") != 0;
         if (dos || (is_dotfile && (flags & 0x80u /* FILE_ATTRIBUTE_NORMAL */))) {
             tt_dos_attrib_set(fd, { dos });
-            extern void tt_dir_mark_dosattrib(const char *path);
-            tt_dir_mark_dosattrib(up);
+            dir_mark_dosattrib_path_dev(up, have_fst, have_fst ? fst.st_dev : 0);
         }
         if (is_ads) {   /* ours (tt_ads_sidecar_ours); a rename or delete of the file takes it along */
             tt_set_mark(fd, "user.titania.ads");
@@ -1669,8 +1670,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     }
     if (dos) {
         tt_dos_attrib_set(fd, { dos, created });   /* (before the mode: user.* attributes need write permission) */
-        extern void tt_dir_mark_dosattrib_fd(int fd);
-        tt_dir_mark_dosattrib_fd(fd);
+        dir_mark_dosattrib_fd_dev(fd, have_fst, have_fst ? fst.st_dev : 0);
     }
     if (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY)) { fchmod(fd, 0444); tt_readonly_attr(fd, true); }
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
@@ -2711,7 +2711,8 @@ static BOOL file_write_obj(HANDLE h, tt::Ref o, DWORD ha, const void *buf, DWORD
     if (fd > 2 && !o->u.file.pipe) {   /* handle without write rights (metadata-only open or restricted duplicate) */
         if (ha && !(ha & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) { TT_TRACE("WriteFile(%p): handle without write access (%#x)\n", h, ha); if (written) *written = 0; set_file_win_err(ERROR_ACCESS_DENIED); return FALSE; }
     }
-    if (o->u.file.is_dir) { if (ov) tt_overlapped_start(ov); if (written) *written = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); return FALSE; }   /* as a read */
+    /* OVA-4 (Win11 26100 sweep379:2): WriteFile on a directory fails ERROR_INVALID_FUNCTION, resets hEvent, and leaves ov->Internal=STATUS_PENDING. */
+    if (o->u.file.is_dir) { if (ov) tt_overlapped_start(ov); if (written) *written = 0; set_file_err(ERROR_INVALID_FUNCTION, (NTSTATUS)0xC0000010); return FALSE; }
     if (!o->u.file.is_dir && o->u.file.link == TT_FILE_LINK) {
         if (__builtin_expect(!ov && o->u.file.overlapped, 0)) { set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }
         extern bool tt_reparse_link_write(tt_object *o, const void *buf, DWORD n, int64_t off, bool has_off, DWORD *done);
@@ -2730,7 +2731,14 @@ static BOOL file_write_obj(HANDLE h, tt::Ref o, DWORD ha, const void *buf, DWORD
     if (ov) tt_overlapped_start(ov);
     if (io_locked(o.get(), fd, ov, seek, n, true, key)) { if (written) *written = 0; set_file_win_err(ERROR_LOCK_VIOLATION); return FALSE; }
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, (void *)buf, n, true, written) == 1;
-    if (ov && seek && o->u.file.overlapped && !o->u.file.append && !to_end && !file_is_dyn_wt(o.get()) && !file_has_time_freeze(o.get())) { int u = tt_uring_file_io(h, o.get(), ov, (void *)buf, n, true, written, NULL); if (u != -2) return u == 1; }
+    if (ov && seek && o->u.file.overlapped && !o->u.file.append && !to_end && !file_is_dyn_wt(o.get()) && !file_has_time_freeze(o.get())) {
+        int u = tt_uring_file_io(h, o.get(), ov, (void *)buf, n, true, written, NULL);
+        if (u == 0) {
+            DWORD e = tt_get_last_error();
+            return read_refused(o.get(), written, ov, e, e == ERROR_NOT_ENOUGH_MEMORY ? (NTSTATUS)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */ : win32_to_file_ntstatus(e), false);
+        }
+        if (u != -2) return u == 1;
+    }
     int64_t r;
     DWORD first = n > 1 && fd > 2 && sync_wfail_hook() && regular_fd(fd) ? n / 2 : n;
     if (seek && !o->u.file.append && !to_end) {
@@ -4275,69 +4283,8 @@ void tt_dir_unmark_dosattrib(dev_t dev, ino_t ino)
     }
     if (erased) __atomic_add_fetch(&g_dosattrs_mark_gen, 1, __ATOMIC_RELEASE);
 }
-void tt_dir_mark_dosattrib_fd(int fd)
-{
-    if (fd < 0) return;
-    struct statfs fs;
-    if (fstatfs(fd, &fs) || !is_net_fs_type((unsigned long)fs.f_type)) return;
-    extern bool tt_fd_path(int fd, std::string *out);
-    std::string p;
-    if (tt_fd_path(fd, &p)) mark_parent_net_dir(p.c_str());
-}
-void tt_dir_mark_dosattrib(const char *path)
-{
-    if (!path || !*path) return;
-    if (!strncmp(path, "/proc/self/fd/", 14)) { tt_dir_mark_dosattrib_fd(atoi(path + 14)); return; }
-    struct statfs fs;
-    if (statfs(path, &fs) || !is_net_fs_type((unsigned long)fs.f_type)) return;
-    mark_parent_net_dir(path);
-}
-void tt_dir_mark_dosattrib_if_has(const char *path)
-{
-    if (!path || !*path) return;
-    struct statfs fs;
-    if (statfs(path, &fs) || !is_net_fs_type((unsigned long)fs.f_type)) return;
-    if (getxattr(path, TT_DOSATTRIB, nullptr, 0) >= 0) mark_parent_net_dir(path);
-}
-uint8_t tt_dir_dosattrib_mode(int dirfd)
-{
-    struct statfs fs;
-    if (dirfd < 0 || fstatfs(dirfd, &fs)) return 0;
-    const unsigned long t = (unsigned long)fs.f_type;
-    if (is_no_xattr_fs_type(t)) return 1;
-    if (is_net_fs_type(t)) return fgetxattr(dirfd, TT_DIR_DOSATTRS_XATTR, nullptr, 0) >= 0 ? 2 : 1;
-    return 0;
-}
-static bool read_dosattrib(const char *path, const struct stat *st, DWORD *out, tt_btime *birth, bool skip_dos_xattr = false, int *no_xattr_out = nullptr)
-{
-    if (!path) return false;
-    if (st) {
-        if (S_ISLNK(st->st_mode))
-            return tt_link_attrs_get(path, st, out);
-        /* tt_link_reparse / tt_file_link_stat rewrite symlink st_mode to S_IFREG|S_IFDIR with size=0, blocks=0, mode 0777 */
-        if ((st->st_mode & 0777) == 0777 && st->st_size == 0 && st->st_blocks == 0) {
-            struct stat ls;
-            if (!lstat(path, &ls) && S_ISLNK(ls.st_mode) && ls.st_dev == st->st_dev && ls.st_ino == st->st_ino)
-                return tt_link_attrs_get(path, &ls, out);
-        }
-    } else {
-        struct stat ls;
-        if (!lstat(path, &ls) && S_ISLNK(ls.st_mode))
-            return tt_link_attrs_get(path, &ls, out);
-    }
-    if (skip_dos_xattr) return false;
-    tt_dos_attrib d;
-    errno = 0;
-    if (!tt_dos_attrib_get(path, &d)) {
-        if (no_xattr_out && (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS)) *no_xattr_out = 1;
-        return false;
-    }
-    *out = d.attrs & DOSATTRIB_READ;
-    tt_dos_created(d, birth);
-    return true;
-}
-/* Lock-free st_dev -> fs_kind cache: eliminates per-call statfs(dir) thrashing across directories on local/no-xattr
- * filesystems and lets attrs_from_stat / attrs_from_stat_fd skip getxattr on mounts proven to lack user xattrs. */
+/* Lock-free st_dev -> fs_kind cache: eliminates per-call statfs/fstatfs thrashing across local/no-xattr
+ * filesystems and lets attrs_from_stat / attrs_from_stat_fd / dosattrib helpers skip redundant syscalls. */
 static constexpr uint8_t FS_KIND_UNKNOWN = 0, FS_KIND_LOCAL = 1, FS_KIND_NO_XATTR = 2, FS_KIND_NET = 3;
 alignas(8) static uint64_t g_dev_fs_cache[32];
 static_assert(alignof(g_dev_fs_cache) >= 8, "g_dev_fs_cache must be 8-byte aligned");
@@ -4363,11 +4310,113 @@ static inline void dev_fs_note_no_xattr(const struct stat *st)
 {
     if (st && (S_ISREG(st->st_mode) || S_ISDIR(st->st_mode))) dev_fs_put(st->st_dev, FS_KIND_NO_XATTR);
 }
+static inline uint8_t fs_type_to_kind(unsigned long t)
+{
+    return is_no_xattr_fs_type(t) ? FS_KIND_NO_XATTR : (is_net_fs_type(t) ? FS_KIND_NET : FS_KIND_LOCAL);
+}
+static uint8_t dev_fs_kind_fd(int fd, bool has_dev, dev_t dev)
+{
+    if (fd < 0) return FS_KIND_UNKNOWN;
+    tt::KeepErrno ke;
+    if (!has_dev) {
+        struct stat st;
+        if (fstat(fd, &st) == 0) { dev = st.st_dev; has_dev = true; }
+        else if (errno != EOVERFLOW) return FS_KIND_UNKNOWN;
+    }
+    if (has_dev) {
+        uint8_t k = dev_fs_get(dev);
+        if (k != FS_KIND_UNKNOWN) return k;
+    }
+    struct statfs fs;
+    if (fstatfs(fd, &fs)) return FS_KIND_UNKNOWN;
+    uint8_t k = fs_type_to_kind((unsigned long)fs.f_type);
+    if (has_dev) dev_fs_put(dev, k);
+    return k;
+}
+static uint8_t dev_fs_kind_path(const char *path, bool has_dev, dev_t dev)
+{
+    if (!path || !*path) return FS_KIND_UNKNOWN;
+    tt::KeepErrno ke;
+    if (!has_dev) {
+        struct stat st;
+        if (stat(path, &st) == 0) { dev = st.st_dev; has_dev = true; }
+        else if (errno != EOVERFLOW) return FS_KIND_UNKNOWN;
+    }
+    if (has_dev) {
+        uint8_t k = dev_fs_get(dev);
+        if (k != FS_KIND_UNKNOWN) return k;
+    }
+    struct statfs fs;
+    if (statfs(path, &fs)) return FS_KIND_UNKNOWN;
+    uint8_t k = fs_type_to_kind((unsigned long)fs.f_type);
+    if (has_dev) dev_fs_put(dev, k);
+    return k;
+}
 bool tt_dev_is_no_xattr(dev_t dev) { return dev_fs_get(dev) == FS_KIND_NO_XATTR; }
 void tt_dev_mark_no_xattr(dev_t dev) { dev_fs_put(dev, FS_KIND_NO_XATTR); }
+static void dir_mark_dosattrib_fd_dev(int fd, bool has_dev, dev_t dev)
+{
+    if (dev_fs_kind_fd(fd, has_dev, dev) != FS_KIND_NET) return;
+    extern bool tt_fd_path(int fd, std::string *out);
+    std::string p;
+    if (tt_fd_path(fd, &p)) mark_parent_net_dir(p.c_str());
+}
+void tt_dir_mark_dosattrib_fd(int fd) { dir_mark_dosattrib_fd_dev(fd, false, 0); }
+static void dir_mark_dosattrib_path_dev(const char *path, bool has_dev, dev_t dev)
+{
+    if (!path || !*path) return;
+    if (!strncmp(path, "/proc/self/fd/", 14)) { dir_mark_dosattrib_fd_dev(atoi(path + 14), has_dev, dev); return; }
+    if (dev_fs_kind_path(path, has_dev, dev) != FS_KIND_NET) return;
+    mark_parent_net_dir(path);
+}
+void tt_dir_mark_dosattrib(const char *path) { dir_mark_dosattrib_path_dev(path, false, 0); }
+void tt_dir_mark_dosattrib_if_has(const char *path)
+{
+    tt::KeepErrno ke;
+    if (dev_fs_kind_path(path, false, 0) != FS_KIND_NET) return;
+    if (getxattr(path, TT_DOSATTRIB, nullptr, 0) >= 0) mark_parent_net_dir(path);
+}
+uint8_t tt_dir_dosattrib_mode(int dirfd)
+{
+    tt::KeepErrno ke;
+    const uint8_t k = dev_fs_kind_fd(dirfd, false, 0);
+    if (k == FS_KIND_NO_XATTR) return 1;
+    if (k == FS_KIND_NET) return fgetxattr(dirfd, TT_DIR_DOSATTRS_XATTR, nullptr, 0) >= 0 ? 2 : 1;
+    return 0;
+}
+static bool read_dosattrib(const char *path, const struct stat *st, DWORD *out, tt_btime *birth, bool skip_dos_xattr = false, int *no_xattr_out = nullptr)
+{
+    if (!path) return false;
+    tt::KeepErrno ke;
+    if (st) {
+        if (S_ISLNK(st->st_mode))
+            return tt_link_attrs_get(path, st, out);
+        /* tt_link_reparse / tt_file_link_stat rewrite symlink st_mode to S_IFREG|S_IFDIR with size=0, blocks=0, mode 0777 */
+        if ((st->st_mode & 0777) == 0777 && st->st_size == 0 && st->st_blocks == 0) {
+            struct stat ls;
+            if (!lstat(path, &ls) && S_ISLNK(ls.st_mode) && ls.st_dev == st->st_dev && ls.st_ino == st->st_ino)
+                return tt_link_attrs_get(path, &ls, out);
+        }
+    } else {
+        struct stat ls;
+        if (!lstat(path, &ls) && S_ISLNK(ls.st_mode))
+            return tt_link_attrs_get(path, &ls, out);
+    }
+    if (skip_dos_xattr) return false;
+    tt_dos_attrib d;
+    errno = 0;
+    if (!tt_dos_attrib_get(path, &d)) {
+        if (no_xattr_out && (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS)) *no_xattr_out = 1;
+        return false;
+    }
+    *out = d.attrs & DOSATTRIB_READ;
+    tt_dos_created(d, birth);
+    return true;
+}
 /* birth: takes the creation time a program set */
 static DWORD attrs_from_stat_fd(int fd, tt_object *o, const struct stat *st, const char *fp_hint, tt_btime *birth = nullptr)
 {
+    tt::KeepErrno ke;
     bool dir = S_ISDIR(st->st_mode);
     DWORD a = dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE, stored = 0;
     bool has_dos = false;
@@ -4415,6 +4464,7 @@ __attribute__((no_stack_protector)) DWORD tt_file::attrs_from_stat(const struct 
 }
 static __attribute__((noinline)) uint8_t probe_net_dir_dosattrs(const char *path, size_t dlen)
 {
+    tt::KeepErrno ke;
     char sbuf[512];
     if (dlen < sizeof sbuf) {
         memcpy(sbuf, path, dlen);
@@ -4441,15 +4491,7 @@ extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path
             rewritten_lnk = lstat(path, &ls) != 0 || S_ISLNK(ls.st_mode);
         }
         if (!rewritten_lnk) {
-            uint8_t kind = dev_fs_get(st->st_dev);
-            if (kind == FS_KIND_UNKNOWN) {
-                struct statfs fs;
-                if (!statfs(path, &fs)) {
-                    const unsigned long t = (unsigned long)fs.f_type;
-                    kind = is_no_xattr_fs_type(t) ? FS_KIND_NO_XATTR : (is_net_fs_type(t) ? FS_KIND_NET : FS_KIND_LOCAL);
-                    dev_fs_put(st->st_dev, kind);
-                }
-            }
+            uint8_t kind = dev_fs_kind_path(path, true, st->st_dev);
             if (kind == FS_KIND_NO_XATTR) {
                 skip = true;
             } else if (kind == FS_KIND_NET) {

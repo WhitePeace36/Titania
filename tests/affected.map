@@ -21675,3 +21675,9 @@ tests/test_h42_p0_sec_safer_cat_1440.c ^test_h42_p0_sec_safer_cat_1440\b
 src/p123_com_classes.cpp              ^test_h41_p0_p123_cryptm_1440\b
 src/crypt_message.cpp                 ^test_h41_p0_p123_cryptm_1440\b
 tests/test_h41_p0_p123_cryptm_1440.c  ^test_h41_p0_p123_cryptm_1440\b
+# test_h41_p1_file_p3a_drs_1440: Bug Hunt 41 P1/P2 (H41-NIV-01, H41-PCA-03, H41-DRS-02/03/04)
+src/file.cpp                          ^test_h41_p1_file_p3a_drs_1440\b
+src/p3_nobuiltin_a.cpp                ^test_h41_p1_file_p3a_drs_1440\b
+src/process.cpp                       ^test_h41_p1_file_p3a_drs_1440\b
+src/ws2_32_dns.cpp                    ^test_h41_p1_file_p3a_drs_1440\b
+tests/test_h41_p1_file_p3a_drs_1440.c ^test_h41_p1_file_p3a_drs_1440\b

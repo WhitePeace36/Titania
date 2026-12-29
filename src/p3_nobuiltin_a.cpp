@@ -3293,10 +3293,12 @@ static void fe_raw_cleanup_host(void *p)
 {
     auto *st = static_cast<FeRawCallState *>(p);
     if (!st) return;
-    size_t sz = st->buf_sz;
-    BYTE *b = __atomic_exchange_n(&st->buf, (BYTE *)nullptr, __ATOMIC_ACQ_REL);
-    if (b) { size_t w = 0; tt_poke_zero(b, sz, &w); }
     const bool defer = tt_unwind_ending || tt_nosuspend;
+    if (!defer) {
+        size_t sz = st->buf_sz;
+        BYTE *b = __atomic_exchange_n(&st->buf, (BYTE *)nullptr, __ATOMIC_ACQ_REL);
+        if (b) { size_t w = 0; tt_poke_zero(b, sz, &w); }
+    }
     if (st->fd >= 0) { close(st->fd); st->fd = -1; }
     if (defer) {
         FeRawCallState *h = __atomic_load_n(&g_fe_retired, __ATOMIC_RELAXED);
@@ -3370,6 +3372,7 @@ static WINAPI DWORD tt_EfsClientReadFileRaw(fe_export_cb_t pfnExport, void *pvCb
 static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *pvCtx,
                                  const void *pvHdr, ULONG cbHdr)
 {
+    fe_drain_retired();
     if (!pfnImport || !tt_code_callable(reinterpret_cast<const void *>(pfnImport)) || !pvCtx)
         return kErrInvalidParameter;
     if (cbHdr > 0 && (!pvHdr || !tt_mem_readable(pvHdr, cbHdr)))
@@ -3437,7 +3440,6 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
 
 static WINAPI DWORD tt_EfsClientWriteFileRaw(fe_import_cb_t pfnImport, void *pvCbCtx, void *pvCtx)
 {
-    fe_drain_retired();
     return fe_write_raw_common(pfnImport, pvCbCtx, pvCtx, nullptr, 0);
 }
 

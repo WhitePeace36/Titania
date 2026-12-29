@@ -1898,7 +1898,9 @@ static void thread_bind(tt_thread *t, uintptr_t prog_sb)
  * thread runs: wait for that (a new thread binds before anything else, even CREATE_SUSPENDED) */
 DWORD tt_thread_id(tt_thread *t)
 {
-    pid_t id;
+    pid_t id = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(id != 0, 1)) return (DWORD)id;
+    tt_nosuspend_enter();
     while (!(id = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE))) {
         /* a thread whose host thread failed to start never gets one (CreateThread marks it finished before it
          * takes it off the list: a Toolhelp snapshot waits here holding the list lock). The timeout covers a
@@ -1906,10 +1908,18 @@ DWORD tt_thread_id(tt_thread *t)
         /* (the tid is read again: a thread that started and ended between the two loads has one. Bug: CreateThread
          * returned thread ID 0 for a short thread when the creator was preempted right there; process.exe
          * threadlife's OpenThread race hit it about once in 150000 threads.) */
-        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+            id = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+            break;
+        }
         struct timespec ts = { 0, 10000000 };
+        tt_ns_blocked++;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_futex_wait((uint32_t *)&t->tid, 0, &ts);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_ns_blocked--;
     }
+    tt_nosuspend_leave();
     return (DWORD)id;
 }
 
