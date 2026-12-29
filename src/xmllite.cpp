@@ -303,8 +303,8 @@ bool read_guest_wstr_xl(const WCHAR *p, std::u16string &out)
     size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
     if (len) {
-        out.resize(len);
-        if (!tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
+        if (!tt::try_str_reset_resize(out, len)) return false;
+        if (!tt_probe_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
     }
     return true;
 }

@@ -11,6 +11,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
 #include "util/poll_eintr.h"
@@ -4641,23 +4642,36 @@ static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE 
     struct WritePin {
         WS_CHANNEL *ch;
         bool held = false;
-        explicit WritePin(WS_CHANNEL *c) : ch(c) {}
+        tt::UnwindUndo undo;
+        static void unwind_release(void *p) {
+            if (!p) return;
+            WS_CHANNEL *c = (WS_CHANNEL *)p;
+            tt::PlainLock l(c->lock);
+            c->onWire[ChannelCall::WRITE] = false;
+            pthread_cond_broadcast(&c->cond);
+        }
+        __attribute__((always_inline)) explicit WritePin(WS_CHANNEL *c)
+            : ch(c), undo((void *)nullptr, unwind_release, /*at_end=*/true) {}
         bool acquire() {
             tt::ScopedLock l(ch->lock);
             if (ch->aborted || ch->closeWhenIdle || ch->state != WS_CHANNEL_STATE_OPEN ||
                 ch->onWire[ChannelCall::WRITE] || ch->sockFd < 0)
                 return false;
             ch->onWire[ChannelCall::WRITE] = true;
+            undo.held(ch);
             held = true;
             return true;
         }
         void release() {
             if (!std::exchange(held, false)) return;
             tt::ScopedLock l(ch->lock);
+            undo.end();
             ch->onWire[ChannelCall::WRITE] = false;
             pthread_cond_broadcast(&ch->cond);
         }
-        ~WritePin() { release(); }
+        __attribute__((always_inline)) ~WritePin() { release(); }
+        WritePin(const WritePin &) = delete;
+        WritePin &operator=(const WritePin &) = delete;
     };
     auto reconnect_locked_safe = [&](bool checkWrite) -> HRESULT {
         {

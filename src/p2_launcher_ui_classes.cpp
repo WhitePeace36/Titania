@@ -1196,11 +1196,14 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
             auto *snap = new (std::nothrow) CurveSnap();
             if (!snap) return E_OUTOFMEMORY;
             tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<CurveSnap *>(p); });
+            bool vals_ok = false;
             {
                 pthread_mutex_lock(&owner_->mu_);
-                snap->vals = owner_->values_;
+                vals_ok = tt::try_vec_grow(snap->vals, owner_->values_.size());
+                if (vals_ok) snap->vals = owner_->values_;
                 pthread_mutex_unlock(&owner_->mu_);
             }
+            if (!vals_ok) { snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
             if (cDimension != snap->vals.size()) { snap_undo.end(); delete snap; return E_INVALIDARG; }
             if (!tt::try_vec_grow(snap->ptrs, (size_t)cDimension)) {
                 snap_undo.end();
@@ -1324,6 +1327,7 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
         pthread_mutex_lock(&mu_);
         if (cDimension != (UINT)values_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
         const std::vector<double> &src = (which == 0) ? values_ : (which == 1 ? final_values_ : prev_values_);
+        if (!tt::try_vec_grow(tmp, src.size())) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
         tmp.resize(src.size());
         for (size_t i = 0; i < src.size(); i++) tmp[i] = clamp_idx_locked(src[i], i);
         pthread_mutex_unlock(&mu_);
@@ -1340,6 +1344,7 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
         pthread_mutex_lock(&mu_);
         if (cDimension != (UINT)values_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
         const std::vector<double> &src = (which == 0) ? values_ : (which == 1 ? final_values_ : prev_values_);
+        if (!tt::try_vec_grow(tmp, src.size())) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
         tmp.resize(src.size());
         for (size_t i = 0; i < src.size(); i++) tmp[i] = round_idx_locked(src[i], i);
         pthread_mutex_unlock(&mu_);
@@ -2102,14 +2107,23 @@ class UIAnimationManagerImpl final : public IUIAnimationManager_ {
             size_t bytes = 0;
             if (!dim || dim > 65536u || !init || !tt::checked_mul((size_t)dim, sizeof(double), &bytes) || !tt_mem_readable(init, bytes))
                 return E_INVALIDARG;
-            std::vector<double> copy(dim);
-            memcpy(copy.data(), init, bytes);
+            std::vector<double> copy;
+            if (!tt::try_vec_grow(copy, (size_t)dim)) return E_OUTOFMEMORY;
+            copy.resize(dim);
+            if (!tt_probe_peek_copy(copy.data(), init, bytes)) return E_INVALIDARG;
             for (double d : copy) {
                 if (!std::isfinite(d)) return E_INVALIDARG;
             }
+            size_t var_bytes = 0;
+            if (!tt::checked_mul(bytes, (size_t)5, &var_bytes) || !tt::try_alloc_probe(var_bytes))
+                return E_OUTOFMEMORY;
             owner_->prune_dead();
             pthread_mutex_lock(&owner_->mu_);
             if (owner_->shutdown_) { pthread_mutex_unlock(&owner_->mu_); return UI_E_SHUTDOWN_CALLED_; }
+            if (!tt::try_vec_grow(owner_->vars_, owner_->vars_.size() + 1)) {
+                pthread_mutex_unlock(&owner_->mu_);
+                return E_OUTOFMEMORY;
+            }
             auto *v = new (std::nothrow) UIAnimationVariableImpl(copy.data(), dim);
             if (!v) { pthread_mutex_unlock(&owner_->mu_); return E_OUTOFMEMORY; }
             v->addref_internal(); /* internal table ref */
@@ -3628,7 +3642,12 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
             pos_ += take;
             pthread_mutex_unlock(&mu_);
             std::vector<REGISTERWORDW_> out;
-            out.reserve(take);
+            if (!tt::try_vec_grow(out, take)) {
+                pthread_mutex_lock(&mu_);
+                if (pos_ == start + take) pos_ = start;
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
             for (size_t i = 0; i < take; i++) {
                 const auto &e = entries_[start + i];
                 WCHAR *pr = (WCHAR *)tt_CoTaskMemAlloc((e.reading.size() + 1) * sizeof(WCHAR));
@@ -6628,14 +6647,28 @@ public:
         SelfPin self_pin(this);
         int idx = find_node_index(psiRoot);
         if (idx < 0) return E_FAIL;
-        std::vector<ComBox *> drop;
+        tt::BoxVec<ComBox *> drop;
+        if (!drop.v) return E_OUTOFMEMORY;
         HANDLE del_hti = nullptr;
         HWND tv = nullptr;
         pthread_mutex_lock(&mu_);
         if (idx < (int)nodes_.size() && nodes_[idx].parent == -1) {
+            if (!tt::try_vec_grow(*drop.v, nodes_.size())) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
             del_hti = nodes_[idx].hti;
             tv = hwnd_tv_;
-            std::vector<uint8_t> rm(nodes_.size(), 0);
+            std::vector<uint8_t> rm;
+            std::vector<int> remap;
+            std::vector<TreeNode> keep;
+            if (!tt::try_vec_grow(rm, nodes_.size()) ||
+                !tt::try_vec_grow(remap, nodes_.size()) ||
+                !tt::try_vec_grow(keep, nodes_.size())) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            rm.assign(nodes_.size(), 0);
             rm[(size_t)idx] = 1;
             bool changed = true;
             while (changed) {
@@ -6647,13 +6680,11 @@ public:
                     }
                 }
             }
-            std::vector<int> remap(nodes_.size(), -1);
-            std::vector<TreeNode> keep;
-            keep.reserve(nodes_.size());
+            remap.assign(nodes_.size(), -1);
             for (size_t i = 0; i < nodes_.size(); i++) {
                 if (rm[i]) {
                     if (nodes_[i].hti && nodes_[i].hti == last_caret_hti_) last_caret_hti_ = nullptr;
-                    drop.push_back(nodes_[i].box);
+                    drop.v->push_back(nodes_[i].box);
                 } else {
                     remap[i] = (int)keep.size();
                     keep.push_back(nodes_[i]);
@@ -6666,36 +6697,39 @@ public:
         }
         pthread_mutex_unlock(&mu_);
         tt::CallRefs refs;
-        for (auto *b : drop) if (b) refs.hold(b, combox_unpin_cb);
+        for (auto *b : *drop.v) if (b) refs.hold(b, combox_unpin_cb);
         if (tv && del_hti) {
             if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW"))
                 sm(tv, 0x1101 /* TVM_DELETEITEM */, 0, (LPARAM)del_hti);
         }
         ComBoxPin ev_pin(acquire_events());
         auto *ev = ev_pin.ptr ? static_cast<INameSpaceTreeControlEvents_ *>(ev_pin.ptr->ptr) : nullptr;
-        for (size_t i = drop.size(); i-- > 0;) {
-            if (ev && drop[i] && drop[i]->ptr && guest_com_ok(ev, 17)) {
+        for (size_t i = drop.v->size(); i-- > 0;) {
+            ComBox *b = (*drop.v)[i];
+            if (ev && b && b->ptr && guest_com_ok(ev, 17)) {
                 tt::AppCall app;
-                ev->OnItemDeleted(static_cast<IShellItem_ *>(drop[i]->ptr), i == 0 ? TRUE : FALSE);
+                ev->OnItemDeleted(static_cast<IShellItem_ *>(b->ptr), i == 0 ? TRUE : FALSE);
             }
         }
-        return drop.empty() ? E_FAIL : S_OK;
+        return drop.v->empty() ? E_FAIL : S_OK;
     }
     HRESULT WINAPI RemoveAllRoots() override
     {
         if (!get_tv_hwnd()) return E_INVALIDARG;
-        std::vector<TreeNode> drop;
+        SelfPin self_pin(this);
+        tt::BoxVec<TreeNode> drop;
+        if (!drop.v) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
         if (nodes_.empty()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
-        drop.swap(nodes_);
+        drop.v->swap(nodes_);
         last_caret_hti_ = nullptr;
         pthread_mutex_unlock(&mu_);
         tt::CallRefs refs;
-        for (auto &n : drop) if (n.box) refs.hold(n.box, combox_unpin_cb);
+        for (auto &n : *drop.v) if (n.box) refs.hold(n.box, combox_unpin_cb);
         tv_clear();
         ComBoxPin ev_pin(acquire_events());
         auto *ev = ev_pin.ptr ? static_cast<INameSpaceTreeControlEvents_ *>(ev_pin.ptr->ptr) : nullptr;
-        for (auto &n : drop) {
+        for (auto &n : *drop.v) {
             if (ev && n.parent == -1 && n.box && n.box->ptr && guest_com_ok(ev, 17)) {
                 tt::AppCall app;
                 ev->OnItemDeleted(static_cast<IShellItem_ *>(n.box->ptr), TRUE);

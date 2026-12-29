@@ -251,6 +251,17 @@ typedef HRESULT (WINAPI *type_from_wfx_t)(IMFMediaType_ *, const void *, UINT);
 
 void unwind_release_own(void *p) { if (p && !tt_unwind_ending) ((tt::IUnknown *)p)->Release(); }
 void unwind_release_guest(void *p) { if (p && !tt_unwind_ending) tt::com_release_safe((tt::IUnknown *)p); }
+void unwind_unlock_buf(void *p) { if (p && !tt_unwind_ending) { tt::AppCall app; ((IMFMediaBuffer_ *)p)->Unlock(); } }
+
+struct SelfPin {
+    tt::IUnknown *p;
+    tt::UnwindUndo u;
+    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x)
+        : p((x->AddRef(), x)), u(x, unwind_release_own) {}
+    __attribute__((always_inline)) ~SelfPin() { u.end(); p->Release(); }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
 
 /* a copy of `src` (a fresh media type with the same attributes) */
 HRESULT clone_type(IMFMediaType_ *src, IMFMediaType_ **out)
@@ -1540,48 +1551,52 @@ public:
     /* ---- IMFASFContentInfo */
     HRESULT WINAPI GetHeaderSize(IMFMediaBuffer_ *buf, QWORD *size) override
     {
-        if (!buf || !size) return E_POINTER;
+        if (!buf || !size || !tt_mem_writable(size, sizeof *size)) return E_POINTER;
         if (!tt_probe_com_iface(buf, 5, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
         BYTE *data = nullptr;
         DWORD max = 0, cur = 0;
         HRESULT hr;
         { tt::AppCall app; hr = buf->Lock(&data, &max, &cur); }
         if (hr < 0) return hr;
-        if (cur < 24 || !data || !tt_mem_readable(data, 24)) { { tt::AppCall app; buf->Unlock(); } return MF_E_ASF_PARSINGINCOMPLETE_; }
+        refs.hold(buf, unwind_unlock_buf);
+        if (cur < 24 || !data || !tt_mem_readable(data, 24)) { refs.undo(buf); return MF_E_ASF_PARSINGINCOMPLETE_; }
         GUID g; uint64_t hsize;
-        memcpy(&g, data, 16);
-        memcpy(&hsize, data + 16, 8);
-        { tt::AppCall app; buf->Unlock(); }
+        if (!tt_peek_copy(&g, data, 16) || !tt_peek_copy(&hsize, data + 16, 8)) { refs.undo(buf); return MF_E_ASF_PARSINGINCOMPLETE_; }
+        refs.undo(buf);
         uint64_t total = 0;
         if (!guid_eq(g, ASF_Header_Object) || hsize < HEADER_OBJECT_FIXED ||
             !tt::checked_add(hsize, (uint64_t)DATA_OBJECT_HEADER, &total)) return MF_E_ASF_INVALIDDATA_;
-        *size = total;
+        if (!tt_poke_copy(size, &total, sizeof total)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI ParseHeader(IMFMediaBuffer_ *buf, QWORD offset) override
     {
         if (!buf) return E_POINTER;
         if (offset || !tt_probe_com_iface(buf, 5, true)) return E_INVALIDARG;   /* Titania parses whole header sections */
+        SelfPin self_pin(static_cast<tt::IUnknown *>(this));
+        tt::CallRefs refs;
         BYTE *data = nullptr;
         DWORD max = 0, cur = 0;
         HRESULT hr;
         { tt::AppCall app; hr = buf->Lock(&data, &max, &cur); }
         if (hr < 0) return hr;
+        refs.hold(buf, unwind_unlock_buf);
         std::unique_ptr<tt::TryBuf> copy(new (std::nothrow) tt::TryBuf());
         bool oom = !copy;
         tt::UnwindUndo copy_u(copy.get(), [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         size_t take = (size_t)cur;
         if (!oom && take && data && tt_mem_readable(data, take)) {
-            if (!copy->append(data, take)) oom = true;   /* parse a private copy, unlocked */
+            if (!tt::can_alloc_hw(take) || !copy->append(data, take)) oom = true;   /* parse a private copy, unlocked */
         }
-        { tt::AppCall app; buf->Unlock(); }
+        refs.undo(buf);
         if (oom) return E_OUTOFMEMORY;
         if (copy->size() == 0) return MF_E_ASF_PARSINGINCOMPLETE_;
         return parse_header((const uint8_t *)copy->data(), copy->size());
     }
     HRESULT WINAPI GenerateHeader(IMFMediaBuffer_ *buf, DWORD *size) override
     {
-        if (!size) return E_POINTER;
+        if (!size || !tt_mem_writable(size, sizeof *size)) return E_POINTER;
         std::unique_ptr<std::vector<uint8_t>> h(new (std::nothrow) std::vector<uint8_t>());
         if (!h) return E_OUTOFMEMORY;
         tt::UnwindUndo h_u(h.get(), [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
@@ -1590,22 +1605,22 @@ public:
         if (h->size() > 0xFFFFFFFFu) return E_OUTOFMEMORY;
         if (buf && !tt_probe_com_iface(buf, 7, true)) return E_INVALIDARG;
         const DWORD hsz = (DWORD)h->size();
-        *size = hsz;
+        if (!tt_poke(size, hsz)) return E_POINTER;
         if (!buf) return S_OK;
+        tt::CallRefs refs;
         BYTE *data = nullptr;
         DWORD max = 0, cur = 0;
         { tt::AppCall app; hr = buf->Lock(&data, &max, &cur); }
         if (hr < 0) return hr;
-        if (max < hsz) { h_u.end(); h.reset(); { tt::AppCall app; buf->Unlock(); } return MF_E_BUFFERTOOSMALL; }
-        if (!data || !tt_mem_writable(data, hsz)) { h_u.end(); h.reset(); { tt::AppCall app; buf->Unlock(); } return E_INVALIDARG; }
-        memcpy(data, h->data(), hsz);
+        refs.hold(buf, unwind_unlock_buf);
+        if (max < hsz) { h_u.end(); h.reset(); refs.undo(buf); return MF_E_BUFFERTOOSMALL; }
+        if (!data || !tt_mem_writable(data, hsz) || !tt_poke_copy(data, h->data(), hsz)) {
+            h_u.end(); h.reset(); refs.undo(buf); return E_INVALIDARG;
+        }
         h_u.end();
         h.reset();
-        {
-            tt::AppCall app;
-            buf->Unlock();
-            return buf->SetCurrentLength(hsz);
-        }
+        refs.undo(buf);
+        { tt::AppCall app; return buf->SetCurrentLength(hsz); }
     }
     HRESULT WINAPI GetProfile(IMFASFProfile_ **out) override
     {
@@ -1857,15 +1872,17 @@ HRESULT sample_bytes(IMFSample_ *s, tt::TryBuf *out, size_t max)
     if (hr < 0) return hr;
     if (!b || !tt_probe_com_iface(b, 5, true)) { tt::com_release_safe(b); return E_UNEXPECTED_; }
     tt::UnwindUndo b_undo(static_cast<tt::IUnknown *>(b), unwind_release_guest);
+    tt::CallRefs refs;
     BYTE *data = nullptr;
     DWORD maxlen = 0, cur = 0;
     { tt::AppCall app; hr = b->Lock(&data, &maxlen, &cur); }
     if (hr >= 0) {
+        refs.hold(b, unwind_unlock_buf);
         *out = tt::TryBuf();
         if (cur > max) hr = MF_E_BUFFERTOOSMALL;
         else if (cur && (!data || !tt_mem_readable(data, cur))) hr = E_INVALIDARG;
-        else if (cur && !out->append(data, cur)) hr = E_OUTOFMEMORY;
-        { tt::AppCall app; b->Unlock(); }
+        else if (cur && (!tt::can_alloc_hw(cur) || !out->append(data, cur))) hr = E_OUTOFMEMORY;
+        refs.undo(b);
     }
     b_undo.end();
     tt::com_release_safe(b);
@@ -1903,34 +1920,59 @@ HRESULT extract_sample(IMFSample_ *s, WORD stream, LONGLONG adjust, const std::v
     out->key = audio || (chr >= 0 && clean);
     HRESULT hr = sample_bytes(s, &out->data, SIZE_MAX);
     if (hr < 0) return hr;
-    Out o;
+    /* Write directly into heap-boxed out->ext so no stack STL container lives across guest AppCalls. */
+    out->ext.clear();
+    auto append_ext = [&](const void *p, size_t n) -> bool {
+        if (!n) return true;
+        size_t need = 0;
+        if (!tt::checked_add(out->ext.size(), n, &need) || !tt::try_vec_grow(out->ext, need)) return false;
+        out->ext.insert(out->ext.end(), (const uint8_t *)p, (const uint8_t *)p + n);
+        return true;
+    };
+    auto append_zeros = [&](size_t n) -> bool {
+        if (!n) return true;
+        size_t need = 0;
+        if (!tt::checked_add(out->ext.size(), n, &need) || !tt::try_vec_grow(out->ext, need)) return false;
+        out->ext.resize(need, 0);
+        return true;
+    };
     for (const PayloadExt &e : exts) {
         UINT size = 0;
-        std::vector<uint8_t> blob;
         GUID gid = e.id;
         asm volatile("" : "+m"(gid));
         HRESULT bshr;
         { tt::AppCall app; bshr = s->GetBlobSize(gid, &size); }
+        BYTE *gbuf = nullptr;
+        UINT copy_sz = 0;
+        tt::UnwindUndo gbuf_undo((void *)nullptr, tt_heap_free, false);
         if (bshr >= 0 && size && size <= 0xFFFF) {
             UINT alloc_sz = size;
-            BYTE *gbuf = (BYTE *)tt_heap_alloc(alloc_sz, false);
+            gbuf = (BYTE *)tt_heap_alloc(alloc_sz, false);
             if (!gbuf) return E_OUTOFMEMORY;
-            tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, false);
+            gbuf_undo.held(gbuf);
             HRESULT bhr;
             { tt::AppCall app; bhr = s->GetBlob(gid, gbuf, alloc_sz, &size); }
-            if (bhr >= 0) {
-                UINT copy_sz = size <= alloc_sz ? size : alloc_sz;
-                blob.assign(gbuf, gbuf + copy_sz);
-            }
-            gbuf_undo.end();
-            tt_heap_free(gbuf);
+            if (bhr >= 0) copy_sz = size <= alloc_sz ? size : alloc_sz;
         }
-        if (e.data_size == 0xFFFF) { o.u16((uint16_t)blob.size()); o.bytes(blob.data(), blob.size()); }
-        else { blob.resize(e.data_size); o.bytes(blob.data(), blob.size()); }
+        bool ok = true;
+        if (e.data_size == 0xFFFF) {
+            uint16_t len16 = (uint16_t)copy_sz;
+            ok = append_ext(&len16, 2) && append_ext(gbuf, copy_sz);
+        } else {
+            size_t take = copy_sz < e.data_size ? copy_sz : e.data_size;
+            ok = append_ext(gbuf, take) && append_zeros(e.data_size - take);
+        }
+        gbuf_undo.end();
+        if (gbuf) tt_heap_free(gbuf);
+        if (!ok) return E_OUTOFMEMORY;
     }
-    out->ext = std::move(o.v);
     return S_OK;
 }
+struct ExtractWork {
+    std::vector<PayloadExt> exts;
+    MuxSample s;
+};
+void unwind_delete_extract_work(void *p) { delete static_cast<ExtractWork *>(p); }
 
 /* samples -> fixed-size data packets (multiple payloads, WORD padding length, BYTE replicated data length,
  * DWORD offsets, BYTE object numbers); no program calls */
@@ -2314,21 +2356,24 @@ public:
     HRESULT WINAPI ProcessSample(WORD num, IMFSample_ *sample, LONGLONG adjust) override
     {
         if (!sample) return E_POINTER;
-        std::vector<PayloadExt> exts;
+        SelfPin self_pin(static_cast<tt::IUnknown *>(this));
+        std::unique_ptr<ExtractWork> work(new (std::nothrow) ExtractWork());
+        if (!work) return E_OUTOFMEMORY;
+        tt::UnwindUndo work_u(work.get(), unwind_delete_extract_work);
         bool audio = false;
         {
             tt::ScopedLock l(lock_);
             if (!init_) return MF_E_NOT_INITIALIZED;
             MuxCore::Stream *st = mux_.find(num);
             if (!st) return MF_E_INVALIDSTREAMNUMBER;
-            exts = st->exts;
+            if (!tt::try_vec_grow(work->exts, st->exts.size())) return E_OUTOFMEMORY;
+            work->exts = st->exts;
             audio = st->audio;
         }
-        MuxSample s;
-        HRESULT hr = extract_sample(sample, num, adjust, exts, audio, &s);   /* program calls, unlocked */
+        HRESULT hr = extract_sample(sample, num, adjust, work->exts, audio, &work->s);   /* program calls, unlocked */
         if (hr < 0) return hr;
         tt::ScopedLock l(lock_);
-        return mux_.add(s);
+        return mux_.add(work->s);
     }
     HRESULT WINAPI GetNextPacket(DWORD *status, IMFSample_ **out) override
     {
@@ -3753,30 +3798,34 @@ public:
     {
         AddRef();   /* pin `this` across unlocked guest COM calls and drain() */
         tt::UnwindUndo self_undo(this, [](void *p) { if (p && !tt_unwind_ending) ((AsfSink *)p)->Release(); });
-        std::vector<PayloadExt> exts;
+        std::unique_ptr<ExtractWork> work(new (std::nothrow) ExtractWork());
+        if (!work) { self_undo.end(); Release(); return E_OUTOFMEMORY; }
+        tt::UnwindUndo work_u(work.get(), unwind_delete_extract_work);
         bool audio;
         {
             tt::ScopedLock l(lock_);
-            if (shut_) { l.unlock(); self_undo.end(); Release(); return MF_E_SHUTDOWN; }
-            if (finalized_) { l.unlock(); self_undo.end(); Release(); return MF_E_INVALIDREQUEST; }
+            if (shut_) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return MF_E_SHUTDOWN; }
+            if (finalized_) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return MF_E_INVALIDREQUEST; }
             HRESULT hr = ensure_locked();
-            if (hr < 0) { l.unlock(); self_undo.end(); Release(); return hr; }
+            if (hr < 0) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return hr; }
             MuxCore::Stream *st = mux_.find(number);
-            if (!st) { l.unlock(); self_undo.end(); Release(); return MF_E_INVALIDSTREAMNUMBER; }
-            exts = st->exts;
+            if (!st) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return MF_E_INVALIDSTREAMNUMBER; }
+            if (!tt::try_vec_grow(work->exts, st->exts.size())) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return E_OUTOFMEMORY; }
+            work->exts = st->exts;
             audio = st->audio;
         }
-        MuxSample s;
-        HRESULT hr = extract_sample(sample, number, 0, exts, audio, &s);   /* the program's sample, unlocked */
-        if (hr < 0) { self_undo.end(); Release(); return hr; }
+        HRESULT hr = extract_sample(sample, number, 0, work->exts, audio, &work->s);   /* the program's sample, unlocked */
+        if (hr < 0) { work_u.end(); work.reset(); self_undo.end(); Release(); return hr; }
         {
             tt::ScopedLock l(lock_);
-            if (shut_) { l.unlock(); self_undo.end(); Release(); return MF_E_SHUTDOWN; }
-            if (finalized_) { l.unlock(); self_undo.end(); Release(); return MF_E_INVALIDREQUEST; }
-            hr = mux_.add(s);
+            if (shut_) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return MF_E_SHUTDOWN; }
+            if (finalized_) { l.unlock(); work_u.end(); work.reset(); self_undo.end(); Release(); return MF_E_INVALIDREQUEST; }
+            hr = mux_.add(work->s);
             if (hr >= 0) take_packets_locked();
             if (hr >= 0 && write_hr_ < 0) hr = write_hr_;
         }
+        work_u.end();
+        work.reset();
         if (hr >= 0) drain();
         self_undo.end();
         Release();

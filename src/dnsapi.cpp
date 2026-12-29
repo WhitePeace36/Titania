@@ -2207,20 +2207,16 @@ bool safe_read_wstr(const WCHAR *p, size_t max_chars, std::u16string &out)
 {
     out.clear();
     if (!p) return false;
+    size_t n = 0, bytes = 0;
     if (max_chars == 0) {
-        size_t n = 0, bytes = 0;
-        if (!tt_peek_len(p, &n) || !tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
-        out.resize(n);
-        if (bytes && !tt_peek_copy(out.data(), p, bytes)) { out.clear(); return false; }
-        return true;
+        if (!tt_peek_len(p, &n)) return false;
+    } else {
+        if (!tt_safe_cwcsnlen(p, max_chars, &n)) return false;
     }
-    for (size_t i = 0; i < max_chars; i++) {
-        uint16_t ch = 0;
-        if (!tt_peek_u16((const BYTE *)p + i * 2, &ch)) return false;
-        if (ch == 0) return true;
-        out.push_back((char16_t)ch);
-    }
-    return false;
+    if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
+    if (!tt::try_str_reset_resize(out, n)) return false;
+    if (bytes && !tt_probe_peek_copy(out.data(), p, bytes)) { out.clear(); return false; }
+    return true;
 }
 
 bool safe_read_u8(const WCHAR *p, size_t max_chars, std::string &out)

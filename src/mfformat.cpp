@@ -901,6 +901,7 @@ static WINAPI HRESULT tt_MFCreateVideoMediaType(const MFVIDEOFORMAT_ *f, IMFMedi
     memcpy(&sz, f, sizeof(sz));
     asm volatile("" : "+r"(sz));   /* prevent GCC from reloading live guest f->size */
     if (sz < sizeof(DWORD) || !tt_mem_readable(f, sz)) return E_INVALIDARG;
+    if (!tt::can_alloc_hw(sz)) return E_OUTOFMEMORY;
     tt::TryBuf snap;
     if (!snap.append(f, sz)) return E_OUTOFMEMORY;
     IMFMediaType_ *t = nullptr;
@@ -1735,10 +1736,12 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromAMMediaType(IMFMediaType_ *t, const 
         else return MF_E_INVALIDMEDIATYPE;   /* a format block this major type does not take */
     } else if (snap.majortype == MFMediaType_Audio) {
         if (ft == FORMAT_WaveFormatEx && n >= 16 /* PCMWAVEFORMAT */) {
-            if (n > (16u << 20) || !tt_mem_readable(f, n)) return E_INVALIDARG;
+            if (!tt_mem_readable(f, n)) return E_INVALIDARG;
+            if (!tt::can_alloc_hw(n)) return E_OUTOFMEMORY;
             std::unique_ptr<tt::TryBuf> fsnap(new (std::nothrow) tt::TryBuf());
-            if (!fsnap || !fsnap->append(f, n)) return E_OUTOFMEMORY;
+            if (!fsnap) return E_OUTOFMEMORY;
             tt::UnwindUndo fsnap_u(fsnap.get(), delete_trybuf);
+            if (!fsnap->append(f, n)) return E_OUTOFMEMORY;
             hr = init_from_wfx(t, fsnap->data(), n);
         } else if (ft == GUID{}) {   /* no format block: the types alone */
             { tt::AppCall app; t->DeleteAllItems(); }
@@ -1845,8 +1848,10 @@ static WINAPI HRESULT tt_MFCreateMediaTypeFromRepresentation(GUID repr, void *da
         } else {
             memcpy(&sz, data, sizeof sz);
             asm volatile("" : "+r"(sz));
-            if (sz < sizeof(MFVIDEOFORMAT_) || sz > (64u << 20) || !tt_mem_readable(data, sz)) {
+            if (sz < sizeof(MFVIDEOFORMAT_) || !tt_mem_readable(data, sz)) {
                 hr = E_INVALIDARG;
+            } else if (!tt::can_alloc_hw(sz)) {
+                hr = E_OUTOFMEMORY;
             } else {
                 tt::TryBuf snap;
                 if (!snap.append(data, sz)) hr = E_OUTOFMEMORY;

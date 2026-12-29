@@ -237,6 +237,7 @@ struct Inf {
     ustr path;                       /* full Windows path */
     UINT style = INF_STYLE_WIN4;
     SetupRefPtr<Inf> next;           /* appended files (protected by head_owner->mu or mu) */
+    Inf *tail = nullptr;             /* last node in appended list (protected by mu; nullptr == this) */
     Inf *head_owner = nullptr;       /* head of appended list for child nodes */
     std::map<int, ustr> dirids;      /* SetupSetDirectoryId (protected by mu) */
     mutable pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -250,6 +251,7 @@ struct Inf {
 
     ~Inf()
     {
+        tail = nullptr;
         SetupRefPtr<Inf> cur = std::move(next);
         while (cur) {
             SetupRefPtr<Inf> nxt = std::move(cur->next);
@@ -951,8 +953,9 @@ BOOL append_inf(void *parent, const ustr *name, UINT *err_line)
         if (!c) { set_error(err); return FALSE; }
         c->head_owner = p.get();
         tt::ScopedLock l(p->mu);
-        Inf *t = p.get();
+        Inf *t = p->tail ? p->tail : p.get();
         while (t->next) t = t->next.get();
+        p->tail = c.get();
         t->next = std::move(c);
     }
     set_error(0);
@@ -9162,47 +9165,50 @@ WINAPI DWORD tt_ReadAsciiOrUnicodeTextFile(HANDLE hfile, TEXTFILE_READ_BUFFER_ *
     DWORD hi = 0;
     DWORD lo = gfs(hfile, &hi);
     if (lo == 0xFFFFFFFFu && last_error() != 0) return last_error();
-    if (hi != 0 || lo > 64u * 1024u * 1024u) return ERR_NOT_ENOUGH_MEMORY;
-    std::string raw(lo, '\0');
+    if (hi != 0 || !tt::can_alloc_hw((size_t)lo)) return ERR_NOT_ENOUGH_MEMORY;
+    std::unique_ptr<char, decltype(&free)> raw((char *)malloc(lo ? (size_t)lo : 1), &free);
+    if (!raw) return ERR_NOT_ENOUGH_MEMORY;
     DWORD total_read = 0;
     while (total_read < lo) {
         DWORD got = 0;
-        if (!rf(hfile, raw.data() + total_read, lo - total_read, &got, nullptr))
+        if (!rf(hfile, raw.get() + total_read, lo - total_read, &got, nullptr))
             return last_error() ? last_error() : ERR_INVALID_DATA;
         if (got == 0) break;
         total_read += got;
     }
-    raw.resize(total_read);
     WCHAR *buf = nullptr;
     DWORD wlen = 0;
-    if (raw.size() >= 2 && (BYTE)raw[0] == 0xFF && (BYTE)raw[1] == 0xFE) {
-        size_t n = (raw.size() - 2) / 2;
+    if (total_read >= 2 && (BYTE)raw.get()[0] == 0xFF && (BYTE)raw.get()[1] == 0xFE) {
+        size_t n = (total_read - 2) / 2;
         size_t wbytes = 0;
         if (!tt::checked_add(n, (size_t)1, &wbytes) ||
-            !tt::checked_mul(wbytes, sizeof(WCHAR), &wbytes) || wbytes > UINT32_MAX)
+            !tt::checked_mul(wbytes, sizeof(WCHAR), &wbytes) || wbytes > UINT32_MAX ||
+            !tt::can_alloc_hw(wbytes))
             return ERR_NOT_ENOUGH_MEMORY;
         buf = (WCHAR *)tt_MyMalloc((DWORD)wbytes);
         if (!buf) return ERR_NOT_ENOUGH_MEMORY;
-        if (n) memcpy(buf, raw.data() + 2, n * sizeof(WCHAR));
+        if (n) memcpy(buf, raw.get() + 2, n * sizeof(WCHAR));
         buf[n] = 0;
         wlen = (DWORD)n;
-    } else if (raw.empty()) {
+    } else if (total_read == 0) {
         buf = (WCHAR *)tt_MyMalloc(sizeof(WCHAR));
         if (!buf) return ERR_NOT_ENOUGH_MEMORY;
         buf[0] = 0;
         wlen = 0;
     } else {
+        if (total_read > (DWORD)INT_MAX) return ERR_NOT_ENOUGH_MEMORY;
         auto mb2wc = k32<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("MultiByteToWideChar");
         if (!mb2wc) return ERR_INVALID_FUNCTION;
-        int need = mb2wc(0 /* CP_ACP */, 0, raw.data(), (int)raw.size(), nullptr, 0);
+        int need = mb2wc(0 /* CP_ACP */, 0, raw.get(), (int)total_read, nullptr, 0);
         if (need < 0) return ERR_INVALID_DATA;
         size_t wbytes = 0;
         if (!tt::checked_add((size_t)need, (size_t)1, &wbytes) ||
-            !tt::checked_mul(wbytes, sizeof(WCHAR), &wbytes) || wbytes > UINT32_MAX)
+            !tt::checked_mul(wbytes, sizeof(WCHAR), &wbytes) || wbytes > UINT32_MAX ||
+            !tt::can_alloc_hw(wbytes))
             return ERR_NOT_ENOUGH_MEMORY;
         buf = (WCHAR *)tt_MyMalloc((DWORD)wbytes);
         if (!buf) return ERR_NOT_ENOUGH_MEMORY;
-        int conv = need > 0 ? mb2wc(0 /* CP_ACP */, 0, raw.data(), (int)raw.size(), buf, need) : 0;
+        int conv = need > 0 ? mb2wc(0 /* CP_ACP */, 0, raw.get(), (int)total_read, buf, need) : 0;
         if (need > 0 && conv <= 0) { tt_MyFree(buf); return ERR_INVALID_DATA; }
         buf[conv] = 0;
         wlen = (DWORD)conv;

@@ -671,6 +671,7 @@ struct MediaType {
         if (len && !tt_mem_readable(m.pbFormat, len)) return E_POINTER;
         Bytes next;
         if (len) {
+            if (!tt::can_alloc_hw(len)) return E_OUTOFMEMORY;
             next.p = (BYTE *)malloc(len);
             if (!next.p) return E_OUTOFMEMORY;
             if (!tt_peek_copy(next.p, m.pbFormat, len)) return E_POINTER;
@@ -1955,7 +1956,11 @@ public:
         asm volatile("" : "+r"(cap));
         if (arr && cap && !tt_mem_writable(arr, (size_t)cap * sizeof(*arr))) return E_POINTER;
         std::vector<WM_STREAM_PRIORITY_RECORD_> snap;
-        { tt::ScopedLock l(lock_); snap = recs_; }
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(snap, recs_.size())) return E_OUTOFMEMORY;
+            snap = recs_;
+        }
         if (arr && cap < snap.size()) { *count = (WORD)snap.size(); return ASF_E_BUFFERTOOSMALL; }
         *count = (WORD)snap.size();
         if (arr && !snap.empty()) memcpy(arr, snap.data(), snap.size() * sizeof(*arr));
@@ -1965,7 +1970,11 @@ public:
     {
         if (count && (!arr || !tt_mem_readable(arr, (size_t)count * sizeof(*arr)))) return E_INVALIDARG;
         std::vector<WM_STREAM_PRIORITY_RECORD_> tmp;
-        if (count) tmp.assign(arr, arr + count);
+        if (count) {
+            if (!tt::try_vec_grow(tmp, (size_t)count)) return E_OUTOFMEMORY;
+            tmp.resize(count);
+            if (!tt_peek_copy(tmp.data(), arr, (size_t)count * sizeof(*arr))) return E_INVALIDARG;
+        }
         tt::ScopedLock l(lock_);
         recs_.swap(tmp);
         return S_OK;
@@ -2921,7 +2930,8 @@ struct ReaderCommon {
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = props->GetMediaType(nullptr, &size); }
         if (hr < 0) return hr;
-        if (size < sizeof(WM_MEDIA_TYPE_) || size > (1u << 20)) return E_INVALIDARG;
+        if (size < sizeof(WM_MEDIA_TYPE_)) return E_INVALIDARG;
+        if (!tt::can_alloc_hw(size)) return E_OUTOFMEMORY;
         GuardedZeroBuf buf(size);
         if (!buf.p) return E_OUTOFMEMORY;
         DWORD size2 = size;
@@ -2929,7 +2939,7 @@ struct ReaderCommon {
         if (hr < 0) return hr;
         if (size2 < sizeof(WM_MEDIA_TYPE_) || size2 > size) return E_INVALIDARG;
         const WM_MEDIA_TYPE_ *m = (const WM_MEDIA_TYPE_ *)buf.p;
-        if (m->cbFormat > (1u << 20) || (m->cbFormat && (!m->pbFormat || !tt_mem_readable(m->pbFormat, m->cbFormat))))
+        if (m->cbFormat && (!m->pbFormat || !tt_mem_readable(m->pbFormat, m->cbFormat)))
             return E_INVALIDARG;
         MediaType t;
         HRESULT shr = t.set(*m);

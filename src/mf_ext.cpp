@@ -2289,8 +2289,13 @@ public:
         if (p) refs.hold(p, [](void *q) { static_cast<GuestObjRef<IMFTranscodeProfile_> *>(q)->drop(); });
         GuestObjRef<IMFActivate_> *bsa = take_ref(bs_activate_);
         if (bsa) refs.hold(bsa, [](void *q) { static_cast<GuestObjRef<IMFActivate_> *>(q)->drop(); });
-        std::vector<WCHAR> path;
-        { tt::ScopedLock l(cfg_lock_); path = path_; }
+        tt::BoxVec<WCHAR> path;
+        if (!path.v) return E_OUTOFMEMORY;
+        {
+            tt::ScopedLock l(cfg_lock_);
+            if (!tt::try_vec_grow(*path.v, path_.size())) return E_OUTOFMEMORY;
+            *path.v = path_;
+        }
         TranscodeTargets t;
         HRESULT hr = p ? read_targets(p->ptr, &t) : MF_E_TRANSCODE_INVALID_PROFILE_;
         if (t.video) { hold_c(t.video); }
@@ -2301,7 +2306,7 @@ public:
                 if (!tt_probe_com_iface(bsa->ptr, 34, true)) hr = E_INVALIDARG;
                 else { tt::AppCall app; hr = bsa->ptr->ActivateObject(StackGuid(IID_IMFByteStream), (void **)&bs); if (hr < 0) bs = nullptr; }
             }
-            else if (!path.empty()) hr = tt_mf_create_file(3 /* MF_ACCESSMODE_READWRITE */, 4 /* MF_OPENMODE_DELETE_IF_EXIST */, path.data(), &bs);
+            else if (!path.v->empty()) hr = tt_mf_create_file(3 /* MF_ACCESSMODE_READWRITE */, 4 /* MF_OPENMODE_DELETE_IF_EXIST */, path.v->data(), &bs);
             else hr = MF_E_NOT_INITIALIZED;
         }
         if (bs) hold_c(bs);
