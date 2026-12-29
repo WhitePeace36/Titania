@@ -22236,3 +22236,11 @@ src/ntdll.cpp                         ^test_h34_p1_perf06_13_1440\b
 src/user32_geom.cpp                   ^test_h34_p1_perf06_13_1440\b
 src/user32_input.cpp                  ^test_h34_p1_perf06_13_1440\b
 tests/test_h34_p1_perf06_13_1440.c    ^test_h34_p1_perf06_13_1440\b
+
+# test_h35_p2_cont06_a_1440: Bug Hunt 34+35 P2 global teardown lock contention & leak batch
+src/ntdll_vm.cpp                      ^test_h35_p2_cont06_a_1440\b
+src/imm.cpp                           ^test_h35_p2_cont06_a_1440\b
+src/clipboard.cpp                     ^test_h35_p2_cont06_a_1440\b
+src/oledrag.cpp                       ^test_h35_p2_cont06_a_1440\b
+src/user32_xlate.cpp                  ^test_h35_p2_cont06_a_1440\b
+tests/test_h35_p2_cont06_a_1440.c     ^test_h35_p2_cont06_a_1440\b

@@ -805,6 +805,7 @@ struct source_state {
     uint32_t action = 0; bool dropped = false, finished = false, cancelled = false;
 };
 source_state src;
+tt_thread *g_ole_src_thread;   /* atomic mirror of src.active ? src.thread : nullptr (under drop_lock) */
 
 /* ---- a Wayland drag over one of our targets (on the target window's thread) ---- */
 struct IncomingRefs {
@@ -1240,7 +1241,12 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect, DWORD drag_b
 void source_over(void *)
 {
     tt_thread *t = nullptr;
-    { tt::ScopedLock l(drop_lock); t = src.thread; src = source_state(); }
+    {
+        tt::ScopedLock l(drop_lock);
+        t = src.thread;
+        src = source_state();
+        __atomic_store_n(&g_ole_src_thread, (tt_thread *)nullptr, __ATOMIC_RELEASE);
+    }
     if (t) tt_thread_unref(t);
 }
 
@@ -1249,6 +1255,7 @@ void source_over(void *)
 /* a thread ends (its windows are gone): what is left in its queue is answered, and a drag it was in the middle of ends */
 void tt_ole_thread_exit(tt_thread *t)
 {
+    if (posted.empty() && src_posted.empty() && __atomic_load_n(&g_ole_src_thread, __ATOMIC_ACQUIRE) != t) return;
     bool drag = false;
     tt_thread *unpin_t = nullptr;
     for (;;) {
@@ -1257,7 +1264,12 @@ void tt_ole_thread_exit(tt_thread *t)
             tt::ScopedLock l(drop_lock);
             e = static_cast<dnd_event *>(posted.take_from(t));
             s = e ? nullptr : static_cast<src_event *>(src_posted.take_from(t));
-            if (!e && !s && src.active && src.thread == t) { drag = src.wayland; unpin_t = src.thread; src = source_state(); }
+            if (!e && !s && src.active && src.thread == t) {
+                drag = src.wayland;
+                unpin_t = src.thread;
+                src = source_state();
+                __atomic_store_n(&g_ole_src_thread, (tt_thread *)nullptr, __ATOMIC_RELEASE);
+            }
         }
         if (e) event_over(e);
         else if (s) src_event_over(s);
@@ -1342,6 +1354,7 @@ static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DW
         if (src.active) return E_UNEXPECTED_;   /* one drag at a time */
         src = source_state();
         src.active = true; src.data = data; src.tid = current_tid(); src.thread = tt_current(); if (src.thread) tt_thread_ref(src.thread);
+        __atomic_store_n(&g_ole_src_thread, src.thread, __ATOMIC_RELEASE);
     }
     tt::CallRefs refs;   /* the program's objects may raise an exception */
     refs.hold(&src, source_over);

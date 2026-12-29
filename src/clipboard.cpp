@@ -97,6 +97,59 @@ std::vector<HWND> clip_listeners;
 HWND clip_owner, clip_open_wnd, clip_viewer;
 tt_thread *clip_owner_thread;             /* renders delayed formats */
 DWORD clip_open_tid;
+struct clip_hwnd_bloom {
+    uint64_t bits = 0;
+    size_t count = 0;
+    size_t bit_cnt[64] = {};
+    static inline uint64_t hash_key(uintptr_t k)
+    {
+        uint64_t x = (uint64_t)k * 0x9e3779b97f4a7c15ull;
+        return x ^ (x >> 33);
+    }
+    bool may_match(uintptr_t k) const
+    {
+        if (!__atomic_load_n(&count, __ATOMIC_ACQUIRE)) return false;
+        uint64_t b = __atomic_load_n(&bits, __ATOMIC_ACQUIRE);
+        uint64_t x = hash_key(k);
+        uint64_t m = (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
+        return (b & m) == m;
+    }
+    void add_locked(uintptr_t k)
+    {
+        uint64_t x = hash_key(k);
+        unsigned b0 = (unsigned)(x & 63u), b1 = (unsigned)((x >> 6) & 63u);
+        uint64_t nb = bits;
+        if (++bit_cnt[b0] == 1) nb |= (1ull << b0);
+        if (b1 != b0 && ++bit_cnt[b1] == 1) nb |= (1ull << b1);
+        __atomic_store_n(&bits, nb, __ATOMIC_RELEASE);
+        __atomic_store_n(&count, count + 1, __ATOMIC_RELEASE);
+    }
+    void remove_locked(uintptr_t k)
+    {
+        uint64_t x = hash_key(k);
+        unsigned b0 = (unsigned)(x & 63u), b1 = (unsigned)((x >> 6) & 63u);
+        uint64_t nb = bits;
+        if (bit_cnt[b0] && --bit_cnt[b0] == 0) nb &= ~(1ull << b0);
+        if (b1 != b0 && bit_cnt[b1] && --bit_cnt[b1] == 0) nb &= ~(1ull << b1);
+        __atomic_store_n(&bits, nb, __ATOMIC_RELEASE);
+        if (count) __atomic_store_n(&count, count - 1, __ATOMIC_RELEASE);
+    }
+};
+clip_hwnd_bloom clip_listeners_bloom;
+static inline void set_clip_owner_locked(HWND h, tt_thread *t)
+{
+    __atomic_store_n(&clip_owner, h, __ATOMIC_RELEASE);
+    __atomic_store_n(&clip_owner_thread, t, __ATOMIC_RELEASE);
+}
+static inline void set_clip_viewer_locked(HWND h)
+{
+    __atomic_store_n(&clip_viewer, h, __ATOMIC_RELEASE);
+}
+static inline void set_clip_open_locked(DWORD tid, HWND h)
+{
+    __atomic_store_n(&clip_open_wnd, h, __ATOMIC_RELEASE);
+    __atomic_store_n(&clip_open_tid, tid, __ATOMIC_RELEASE);
+}
 DWORD clip_seq = 1;
 bool clip_changed;
 bool clip_synth_ready = true;
@@ -1401,9 +1454,9 @@ void sync_shm_clip(bool allow_open = false, bool force_reload = false)
         flush_deferred_free();
     }
     clip = std::move(imported);
-    clip_owner = hwnd_from32(hdr.owner_hwnd);
-    tt_window *ow = clip_owner ? tt_window_get(clip_owner) : nullptr;
-    clip_owner_thread = ow ? ow->thread : nullptr;
+    HWND new_owner = hwnd_from32(hdr.owner_hwnd);
+    tt_window *ow = new_owner ? tt_window_get(new_owner) : nullptr;
+    set_clip_owner_locked(new_owner, ow ? ow->thread : nullptr);
     clip_synth_ready = (hdr.flags & CLIP_SHM_F_SYNTH) != 0;
     local_shm_seq = hdr.seq;
     clip_seq = hdr.seq;
@@ -1456,22 +1509,22 @@ uint64_t begin_foreign_read_locked(uint64_t offer_id, const std::string &mime, p
 {
     tt::ScopedLock fl(foreign_read_lock);
     uint64_t tok = ++foreign_read_next_tok;
-    foreign_read_active = true;
     foreign_read_id = offer_id;
     foreign_read_token = tok;
     foreign_read_mime = mime;
-    foreign_read_tid = tid;
+    __atomic_store_n(&foreign_read_tid, tid, __ATOMIC_RELEASE);
+    __atomic_store_n(&foreign_read_active, true, __ATOMIC_RELEASE);
     return tok;
 }
 void end_foreign_read_locked(uint64_t tok)
 {
     tt::ScopedLock fl(foreign_read_lock);
     if (foreign_read_active && foreign_read_token == tok) {
-        foreign_read_active = false;
+        __atomic_store_n(&foreign_read_active, false, __ATOMIC_RELEASE);
         foreign_read_id = 0;
         foreign_read_token = 0;
         foreign_read_mime.clear();
-        foreign_read_tid = 0;
+        __atomic_store_n(&foreign_read_tid, (pid_t)0, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&foreign_read_cv);
     }
 }
@@ -1493,10 +1546,10 @@ void wait_foreign_read_locked(uint64_t offer_id, const std::string &mime, int ma
             while (foreign_read_active && foreign_read_id == offer_id &&
                    (mime.empty() || foreign_read_mime == mime) && !tt_process_only_exiter()) {
                 if (foreign_read_tid && tt_thread_tid_stopped(foreign_read_tid, false)) {
-                    foreign_read_active = false;
+                    __atomic_store_n(&foreign_read_active, false, __ATOMIC_RELEASE);
                     foreign_read_id = 0;
                     foreign_read_mime.clear();
-                    foreign_read_tid = 0;
+                    __atomic_store_n(&foreign_read_tid, (pid_t)0, __ATOMIC_RELEASE);
                     pthread_cond_broadcast(&foreign_read_cv);
                     break;
                 }
@@ -1784,7 +1837,7 @@ void apply_foreign()
         applied_foreign_mimes = foreign_mimes;
         for (clip_entry &e : clip) free_entry(e);
         clip.clear();
-        clip_owner = nullptr; clip_owner_thread = nullptr;
+        set_clip_owner_locked(nullptr, nullptr);
         for (auto &f : foreign_formats(applied_foreign_mimes, false)) clip.push_back({ f.first, nullptr, false, false, f.second });
         add_synth_slots();
         pthread_mutex_unlock(&clip_lock);
@@ -2617,7 +2670,7 @@ HWND offer_locked(const std::vector<std::string> &mimes, bool *remote_defer)
     /* the owner learns at once that someone else emptied the clipboard (OleIsCurrentClipboard, editors that
      * drop their delayed data); it stayed the owner until the next clipboard call in this process */
     HWND old = clip_owner;
-    clip_owner = nullptr; clip_owner_thread = nullptr;
+    set_clip_owner_locked(nullptr, nullptr);
     if (peer_src && old && !tt_window_get(old)) old = nullptr;
     return old;
 }
@@ -2694,7 +2747,7 @@ void tt_user_on_clip_lost(void) { tt_user_on_clip_offer(std::vector<std::string>
  * until after WM_NCDESTROY (tt_clip_window_destroyed). */
 void tt_clip_owner_destroying(HWND h)
 {
-    if (!h) return;
+    if (!h || __atomic_load_n(&clip_owner, __ATOMIC_ACQUIRE) != h) return;
     bool delayed = false, is_owner = false;
     {
         tt::ScopedLock l(clip_lock);
@@ -2740,7 +2793,7 @@ void tt_clip_owner_destroying(HWND h)
             x.raw = raw_of(e->fmt, &as); x.fmt = as; x.delayed = false;
         }
         if (dropped_delayed) clip_seq++;
-        clip_owner = nullptr; clip_owner_thread = nullptr;
+        set_clip_owner_locked(nullptr, nullptr);
         if (dropped_delayed || clip_changed) {
             clip_changed = false;
             notify = true;
@@ -2760,17 +2813,25 @@ extern "C" {
 void tt_clip_window_destroyed(HWND h)
 {
     if (!h) return;
+    if (__atomic_load_n(&clip_viewer, __ATOMIC_ACQUIRE) != h &&
+        __atomic_load_n(&clip_open_wnd, __ATOMIC_ACQUIRE) != h &&
+        __atomic_load_n(&clip_owner, __ATOMIC_ACQUIRE) != h &&
+        !clip_listeners_bloom.may_match((uintptr_t)h))
+        return;
     bool upd_shm = false;
     uint32_t h32 = hwnd32(h);
     {
         tt::ScopedLock l(clip_lock);
-        if (clip_viewer == h) { clip_viewer = nullptr; upd_shm = true; }
+        if (clip_viewer == h) { set_clip_viewer_locked(nullptr); upd_shm = true; }
         for (size_t k = 0; k < clip_listeners.size();) {
-            if (clip_listeners[k] == h) { clip_listeners.erase(clip_listeners.begin() + (long)k); upd_shm = true; }
-            else k++;
+            if (clip_listeners[k] == h) {
+                clip_listeners.erase(clip_listeners.begin() + (long)k);
+                clip_listeners_bloom.remove_locked((uintptr_t)h);
+                upd_shm = true;
+            } else k++;
         }
-        if (clip_open_wnd == h) { clip_open_wnd = nullptr; clip_open_tid = 0; clip_changed = false; upd_shm = true; }
-        if (clip_owner == h) { clip_owner = nullptr; clip_owner_thread = nullptr; upd_shm = true; }
+        if (clip_open_wnd == h) { set_clip_open_locked(0, nullptr); clip_changed = false; upd_shm = true; }
+        if (clip_owner == h) { set_clip_owner_locked(nullptr, nullptr); upd_shm = true; }
     }
     if (upd_shm) {
         shm_update_hdr([&](ShmClipHdr &hdr) {
@@ -2887,7 +2948,7 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
             }
         }
     }
-    clip_open_tid = me; clip_open_wnd = h;
+    set_clip_open_locked(me, h);
     pthread_mutex_unlock(&clip_lock);
     if (again) {
         gap();
@@ -2918,7 +2979,7 @@ static WINAPI BOOL tt_CloseClipboard(void)
         sync_shm_clip(true, false);
         if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418 /* ERROR_CLIPBOARD_NOT_OPEN */); return FALSE; }
         if (local_shm_seq != pre_shm_seq) clip_changed = true;
-        clip_open_tid = 0; clip_open_wnd = nullptr;
+        set_clip_open_locked(0, nullptr);
         flush_deferred_free();
         changed = clip_changed; clip_changed = false;
         added = add_synth_slots();
@@ -2926,8 +2987,9 @@ static WINAPI BOOL tt_CloseClipboard(void)
         if (changed || added > 0) {
             if (changed) {
                 tt_window *ow = clip_owner ? tt_window_get(clip_owner) : nullptr;
-                clip_owner_thread = (ow && ow->thread) ? ow->thread : tt_ensure_thread();
-                tt_thread_pin(clip_owner_thread);
+                tt_thread *ot = (ow && ow->thread) ? ow->thread : tt_ensure_thread();
+                __atomic_store_n(&clip_owner_thread, ot, __ATOMIC_RELEASE);
+                tt_thread_pin(ot);
                 prepare_exports();
                 for (export_item &x : exports) mimes.push_back(x.mime);
                 if (foreign_text_hash) queued_foreign_hash = foreign_text_hash;
@@ -2969,20 +3031,21 @@ void tt_clip_thread_exit(tt_thread *t)
     tt_ole_thread_exit(t);
     /* (what is this thread's changes on this thread only; the lock may be held while a clipboard is read) */
     if (t->tid && __atomic_load_n(&clip_open_tid, __ATOMIC_ACQUIRE) == tt_win_id(t->tid)) tt_CloseClipboard();
-    if (t->tid) {
+    if (t->tid && __atomic_load_n(&foreign_read_active, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&foreign_read_tid, __ATOMIC_ACQUIRE) == t->tid) {
         tt::ScopedLock fl(foreign_read_lock);
         if (foreign_read_active && foreign_read_tid == t->tid) {
-            foreign_read_active = false;
+            __atomic_store_n(&foreign_read_active, false, __ATOMIC_RELEASE);
             foreign_read_id = 0;
             foreign_read_mime.clear();
-            foreign_read_tid = 0;
+            __atomic_store_n(&foreign_read_tid, (pid_t)0, __ATOMIC_RELEASE);
             pthread_cond_broadcast(&foreign_read_cv);
         }
     }
     if (!__atomic_load_n(&clip_owner, __ATOMIC_ACQUIRE) && __atomic_load_n(&clip_owner_thread, __ATOMIC_ACQUIRE) != t && delayed_jobs.empty()) return;
     tt::ScopedLock l(clip_lock);
-    if (clip_owner_thread == t) clip_owner_thread = nullptr;
-    if (clip_owner && !is_valid_wnd(clip_owner)) { clip_owner = nullptr; clip_owner_thread = nullptr; }
+    if (clip_owner_thread == t) __atomic_store_n(&clip_owner_thread, (tt_thread *)nullptr, __ATOMIC_RELEASE);
+    if (clip_owner && !is_valid_wnd(clip_owner)) set_clip_owner_locked(nullptr, nullptr);
     while (delayed_job *j = static_cast<delayed_job *>(delayed_jobs.take_from(t))) {   /* asked for in its queue: what was rendered at the window's end, else nothing */
         if (j->gen == export_gen) tt_user_on_clip_send(j->mime.c_str(), j->fd);
         else close(j->fd);
@@ -3010,9 +3073,9 @@ static WINAPI BOOL tt_EmptyClipboard(void)
         for (clip_entry &e : clip) free_entry(e);
         clip.clear();
         flush_deferred_free();
-        clip_owner = clip_open_wnd;
-        tt_window *ow = clip_owner ? tt_window_get(clip_owner) : nullptr;
-        clip_owner_thread = ow ? ow->thread : nullptr;
+        HWND new_owner = clip_open_wnd;
+        tt_window *ow = new_owner ? tt_window_get(new_owner) : nullptr;
+        set_clip_owner_locked(new_owner, ow ? ow->thread : nullptr);
         clip_seq++; clip_changed = true; clip_synth_ready = false;
         applied_foreign_id = 0; applied_foreign_mimes.clear(); clear_foreign_cache_locked();
         pub_gen = __atomic_add_fetch(&local_pub_gen, 1, __ATOMIC_ACQ_REL);
@@ -3356,6 +3419,7 @@ static WINAPI BOOL tt_AddClipboardFormatListener(HWND h)
         tt::ScopedLock l(clip_lock);
         for (HWND x : clip_listeners) if (x == h) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return FALSE; }
         clip_listeners.push_back(h);
+        clip_listeners_bloom.add_locked((uintptr_t)h);
     }
     uint32_t h32 = hwnd32(h);
     shm_update_listeners([&](std::vector<uint32_t> &lst) {
@@ -3372,7 +3436,12 @@ static WINAPI BOOL tt_RemoveClipboardFormatListener(HWND h)
     {
         tt::ScopedLock l(clip_lock);
         for (size_t k = 0; k < clip_listeners.size(); k++) {
-            if (clip_listeners[k] == h) { clip_listeners.erase(clip_listeners.begin() + (long)k); found = true; break; }
+            if (clip_listeners[k] == h) {
+                clip_listeners.erase(clip_listeners.begin() + (long)k);
+                clip_listeners_bloom.remove_locked((uintptr_t)h);
+                found = true;
+                break;
+            }
         }
     }
     if (!found) { tt_set_last_error(87); return FALSE; }
@@ -3387,7 +3456,7 @@ static WINAPI HWND tt_SetClipboardViewer(HWND h)
 {
     if (!is_valid_wnd(h)) { tt_set_last_error(1400); return nullptr; }
     HWND prev = nullptr, owner = nullptr;
-    { tt::ScopedLock l(clip_lock); prev = clip_viewer; clip_viewer = h; owner = clip_owner; }
+    { tt::ScopedLock l(clip_lock); prev = clip_viewer; set_clip_viewer_locked(h); owner = clip_owner; }
     uint32_t h32 = hwnd32(h), prev32 = 0;
     shm_update_hdr([&](ShmClipHdr &hdr) {
         prev32 = hdr.viewer_hwnd;
@@ -3421,7 +3490,7 @@ static WINAPI BOOL tt_ChangeClipboardChain(HWND remove, HWND next)
     {
         tt::ScopedLock l(clip_lock);
         first = clip_viewer;
-        if (remove == clip_viewer) clip_viewer = next;
+        if (remove == clip_viewer) set_clip_viewer_locked(next);
     }
     uint32_t r32 = hwnd32(remove), n32 = hwnd32(next), sf32 = 0;
     shm_update_hdr([&](ShmClipHdr &hdr) {

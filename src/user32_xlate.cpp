@@ -312,6 +312,45 @@ static struct { WNDPROC proc; bool unicode; uint8_t gen; } proc_slot[PROC_SLOTS]
 static int proc_slots, proc_next;
 static pthread_mutex_t proc_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, std::vector<std::pair<WNDPROC, bool>>> subproc_map;
+struct subproc_bloom_t {
+    uint64_t bits = 0;
+    size_t count = 0;
+    size_t bit_cnt[64] = {};
+    static inline uint64_t hash_key(uintptr_t k)
+    {
+        uint64_t x = (uint64_t)k * 0x9e3779b97f4a7c15ull;
+        return x ^ (x >> 33);
+    }
+    bool may_match(uintptr_t k) const
+    {
+        if (!__atomic_load_n(&count, __ATOMIC_ACQUIRE)) return false;
+        uint64_t b = __atomic_load_n(&bits, __ATOMIC_ACQUIRE);
+        uint64_t x = hash_key(k);
+        uint64_t m = (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
+        return (b & m) == m;
+    }
+    void add_locked(uintptr_t k)
+    {
+        uint64_t x = hash_key(k);
+        unsigned b0 = (unsigned)(x & 63u), b1 = (unsigned)((x >> 6) & 63u);
+        uint64_t nb = bits;
+        if (++bit_cnt[b0] == 1) nb |= (1ull << b0);
+        if (b1 != b0 && ++bit_cnt[b1] == 1) nb |= (1ull << b1);
+        __atomic_store_n(&bits, nb, __ATOMIC_RELEASE);
+        __atomic_store_n(&count, count + 1, __ATOMIC_RELEASE);
+    }
+    void remove_locked(uintptr_t k)
+    {
+        uint64_t x = hash_key(k);
+        unsigned b0 = (unsigned)(x & 63u), b1 = (unsigned)((x >> 6) & 63u);
+        uint64_t nb = bits;
+        if (bit_cnt[b0] && --bit_cnt[b0] == 0) nb &= ~(1ull << b0);
+        if (b1 != b0 && bit_cnt[b1] && --bit_cnt[b1] == 0) nb &= ~(1ull << b1);
+        __atomic_store_n(&bits, nb, __ATOMIC_RELEASE);
+        if (count) __atomic_store_n(&count, count - 1, __ATOMIC_RELEASE);
+    }
+};
+static subproc_bloom_t subproc_bloom;
 bool tt_user32::proc_from_handle(const void *h, WNDPROC *p, bool *unicode)
 {
     unsigned raw = (unsigned)((uintptr_t)h & 0xFFFFu);
@@ -328,17 +367,22 @@ void proc_subclass_note(HWND h, WNDPROC p, bool unicode)
 {
     if (!h || !p) return;
     pthread_mutex_lock(&proc_lock);
-    auto &v = subproc_map[h];
+    auto [it, ins] = subproc_map.emplace(h, std::vector<std::pair<WNDPROC, bool>>{});
+    auto &v = it->second;
     bool dup = false;
     for (const auto &e : v) if (e.first == p && e.second == unicode) { dup = true; break; }
     if (!dup && tt::try_vec_grow(v, v.size() + 1u)) v.push_back({ p, unicode });
+    if (ins) {
+        if (v.empty()) subproc_map.erase(it);
+        else subproc_bloom.add_locked((uintptr_t)h);
+    }
     pthread_mutex_unlock(&proc_lock);
 }
 void proc_subclass_clear(HWND h)
 {
-    if (!h) return;
+    if (!h || !subproc_bloom.may_match((uintptr_t)h)) return;
     pthread_mutex_lock(&proc_lock);
-    subproc_map.erase(h);
+    if (subproc_map.erase(h)) subproc_bloom.remove_locked((uintptr_t)h);
     pthread_mutex_unlock(&proc_lock);
 }
 void proc_handle_invalidate(WNDPROC p, bool unicode)

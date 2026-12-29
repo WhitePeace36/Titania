@@ -250,6 +250,45 @@ std::unordered_map<HWND, BOOL> g_winnls_enabled;
 std::unordered_map<HWND, BOOL> g_console_ime_active;
 uint32_t g_ime_windows_live = 0;      /* atomic non-empty flag for ime_windows (under imm_lock) */
 uint32_t g_imm_hwnd_state_live = 0;   /* atomic flag for assoc|g_winnls_enabled|g_console_ime_active|ti_wanted_top */
+struct imm_thr_bloom_t {
+    uint64_t bits = 0;
+    size_t count = 0;
+    size_t bit_cnt[64] = {};
+    static inline uint64_t hash_key(DWORD tid)
+    {
+        uint64_t x = (uint64_t)tid * 0x9e3779b97f4a7c15ull;
+        return x ^ (x >> 33);
+    }
+    bool may_match(DWORD tid) const
+    {
+        if (!__atomic_load_n(&count, __ATOMIC_ACQUIRE)) return false;
+        uint64_t b = __atomic_load_n(&bits, __ATOMIC_ACQUIRE);
+        uint64_t x = hash_key(tid);
+        uint64_t m = (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
+        return (b & m) == m;
+    }
+    void add_locked(DWORD tid)
+    {
+        uint64_t x = hash_key(tid);
+        unsigned b0 = (unsigned)(x & 63u), b1 = (unsigned)((x >> 6) & 63u);
+        uint64_t nb = bits;
+        if (++bit_cnt[b0] == 1) nb |= (1ull << b0);
+        if (b1 != b0 && ++bit_cnt[b1] == 1) nb |= (1ull << b1);
+        __atomic_store_n(&bits, nb, __ATOMIC_RELEASE);
+        __atomic_store_n(&count, count + 1, __ATOMIC_RELEASE);
+    }
+    void remove_locked(DWORD tid)
+    {
+        uint64_t x = hash_key(tid);
+        unsigned b0 = (unsigned)(x & 63u), b1 = (unsigned)((x >> 6) & 63u);
+        uint64_t nb = bits;
+        if (bit_cnt[b0] && --bit_cnt[b0] == 0) nb &= ~(1ull << b0);
+        if (b1 != b0 && bit_cnt[b1] && --bit_cnt[b1] == 0) nb &= ~(1ull << b1);
+        __atomic_store_n(&bits, nb, __ATOMIC_RELEASE);
+        if (count) __atomic_store_n(&count, count - 1, __ATOMIC_RELEASE);
+    }
+};
+imm_thr_bloom_t g_imm_thr_bloom;
 
 static inline void imm_sync_ime_windows_locked()
 {
@@ -263,11 +302,13 @@ static inline void imm_sync_hwnd_state_locked()
 }
 static inline void active_ime_layout_put_locked(DWORD tid, void *hkl)
 {
-    active_ime_layouts[tid] = hkl;
+    auto [it, ins] = active_ime_layouts.emplace(tid, hkl);
+    if (ins) g_imm_thr_bloom.add_locked(tid);
+    else it->second = hkl;
 }
 static inline void active_ime_layout_erase_locked(DWORD tid)
 {
-    active_ime_layouts.erase(tid);
+    if (active_ime_layouts.erase(tid)) g_imm_thr_bloom.remove_locked(tid);
 }
 static inline void console_ime_erase_locked(HWND h)
 {
@@ -308,12 +349,18 @@ static inline bool creating_ime_tid_has_locked(DWORD tid)
     for (DWORD t : creating_ime_tids) if (t == tid) return true;
     return false;
 }
+static inline void creating_ime_tid_push_locked(DWORD tid)
+{
+    creating_ime_tids.push_back(tid);
+    g_imm_thr_bloom.add_locked(tid);
+}
 static inline void creating_ime_tid_erase_one_locked(DWORD tid)
 {
     for (size_t i = 0; i < creating_ime_tids.size(); i++) {
         if (creating_ime_tids[i] == tid) {
             creating_ime_tids[i] = creating_ime_tids.back();
             creating_ime_tids.pop_back();
+            g_imm_thr_bloom.remove_locked(tid);
             return;
         }
     }
@@ -324,6 +371,7 @@ static inline void creating_ime_tid_erase_all_locked(DWORD tid)
         if (creating_ime_tids[i] == tid) {
             creating_ime_tids[i] = creating_ime_tids.back();
             creating_ime_tids.pop_back();
+            g_imm_thr_bloom.remove_locked(tid);
         } else {
             i++;
         }
@@ -373,6 +421,7 @@ imc *default_imc_for_locked(DWORD tid)
     ensure_imc_imccs_locked(c);
     tt_set_last_error(saved_err);
     thread_default_imcs[tid] = c;
+    g_imm_thr_bloom.add_locked(tid);
     return c;
 }
 bool is_live_imc_locked(imc *c)
@@ -1096,7 +1145,7 @@ static HWND create_default_ime_wnd_for_current_thread(void)
         auto it = ime_windows.find(tid);
         if (it != ime_windows.end() && it->second.def_wnd && tt_window_get(it->second.def_wnd))
             return it->second.def_wnd;
-        creating_ime_tids.push_back(tid);
+        creating_ime_tid_push_locked(tid);
         create_undo.held((void *)(uintptr_t)tid);
     }
     DWORD saved_err = tt_get_last_error();
@@ -1123,7 +1172,9 @@ static HWND create_default_ime_wnd_for_current_thread(void)
         void *cur_hkl = tt_user_thread_hkl();
         {
             tt::ScopedLock l(imm_lock);
-            auto &st = ime_windows[tid];
+            auto [it, ins] = ime_windows.emplace(tid, ime_wnd_state{});
+            if (ins) g_imm_thr_bloom.add_locked(tid);
+            auto &st = it->second;
             st.def_wnd = ime;
             def_h = default_imc_for_locked(tid);
             st.ui_himc = def_h;
@@ -1144,6 +1195,7 @@ static void destroy_thread_ime_wnd(DWORD tid)
             def = it->second.def_wnd;
             ui = it->second.ui_wnd;
             ime_windows.erase(it);
+            g_imm_thr_bloom.remove_locked(tid);
             imm_sync_ime_windows_locked();
         }
     }
@@ -1206,7 +1258,7 @@ void tt_imm_window_destroyed(bool on_thread_exit)
     if (ime && !tt_thread_has_window(ime)) {
         if (on_thread_exit) {
             tt::ScopedLock l(imm_lock);
-            ime_windows.erase(tid);
+            if (ime_windows.erase(tid)) g_imm_thr_bloom.remove_locked(tid);
             imm_sync_ime_windows_locked();
         } else {
             destroy_thread_ime_wnd(tid);
@@ -1356,7 +1408,7 @@ static WINAPI void *tt_ImmCreateContext(void)
     {
         tt::ScopedLock l(imm_lock);
         ensure_imc_imccs_locked(c);
-        live_imcs.insert(c);
+        if (live_imcs.insert(c).second) g_imm_thr_bloom.add_locked(c->tid);
     }
     tt_set_last_error(saved_err);
     return c;
@@ -1392,6 +1444,7 @@ static WINAPI BOOL tt_ImmDestroyContext(void *himc)
         ref_undo.end();
         c->refs--;
         if (live_imcs.erase(c)) {
+            g_imm_thr_bloom.remove_locked(c->tid);
             imc *def = default_imc_for_locked(cur_tid);
             for (auto &a : assoc) if (a.second == c) { a.second = def; reassoc = true; }
             for (auto &kv : ime_windows) {
@@ -1584,7 +1637,10 @@ static WINAPI BOOL tt_ImmDisableIME(DWORD tid)
         } else {
             bool seen = false;
             for (DWORD d : disabled_threads) if (d == cur) { seen = true; break; }
-            if (!seen) disabled_threads.push_back(cur);
+            if (!seen) {
+                disabled_threads.push_back(cur);
+                g_imm_thr_bloom.add_locked(cur);
+            }
         }
     }
     destroy_thread_ime_wnd(cur);
@@ -1602,7 +1658,10 @@ static WINAPI BOOL tt_ImmDisableTextFrameService(DWORD tid)
     if (!valid_own_tid(tid)) return FALSE;
     tt::ScopedLock l(imm_lock);
     if (tid == (DWORD)-1) tsf_disabled_process = true;
-    else tsf_disabled_threads.insert(tid ? tid : current_tid());
+    else {
+        DWORD target = tid ? tid : current_tid();
+        if (tsf_disabled_threads.insert(target).second) g_imm_thr_bloom.add_locked(target);
+    }
     return TRUE;
 }
 /* ImmIsIME: an IME keyboard layout (high word 0xE000..0xEFFF, e.g. 0xE0010411) or a registered IME HKL; any other
@@ -2636,7 +2695,7 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
                 tt::UnwindUndo create_undo(nullptr, clear_creating_ime_tid_unwind, /*at_end=*/true);
                 {
                     tt::ScopedLock l(imm_lock);
-                    creating_ime_tids.push_back(tid);
+                    creating_ime_tid_push_locked(tid);
                     create_undo.held((void *)(uintptr_t)tid);
                 }
                 HWND ui = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
@@ -4907,7 +4966,6 @@ struct IMEDPI_ {
 };
 static_assert(sizeof(IMEDPI_) >= 160, "IMEDPI_ full layout size");
 static std::unordered_map<void *, IMEDPI_ *> g_ime_dpis;
-static std::unordered_set<HINSTANCE> g_imm_clients;
 static void *g_ctf_remote_hkl = nullptr;
 
 extern "C" {
@@ -4925,6 +4983,7 @@ void tt_imm_thread_exit(DWORD tid)
 {
     if (!tid) return;
     tid = tt_win_id(tid);   /* (all of this file keeps the ids programs see) */
+    if (!g_imm_thr_bloom.may_match(tid)) return;
     std::vector<imc *> to_del;
     {
         tt::ScopedLock l(imm_lock);
@@ -4932,6 +4991,7 @@ void tt_imm_thread_exit(DWORD tid)
         if (it != thread_default_imcs.end()) {
             imc *c = it->second;
             thread_default_imcs.erase(it);
+            g_imm_thr_bloom.remove_locked(tid);
             for (auto ait = assoc.begin(); ait != assoc.end(); ) {
                 if (ait->second == c) ait = assoc.erase(ait);
                 else ++ait;
@@ -4942,6 +5002,7 @@ void tt_imm_thread_exit(DWORD tid)
             imc *c = *lit;
             if (c && c->tid == tid) {
                 lit = live_imcs.erase(lit);
+                g_imm_thr_bloom.remove_locked(tid);
                 for (auto ait = assoc.begin(); ait != assoc.end(); ) {
                     if (ait->second == c) ait = assoc.erase(ait);
                     else ++ait;
@@ -4951,15 +5012,20 @@ void tt_imm_thread_exit(DWORD tid)
                 ++lit;
             }
         }
-        tsf_disabled_threads.erase(tid);
-        ime_windows.erase(tid);
+        if (tsf_disabled_threads.erase(tid)) g_imm_thr_bloom.remove_locked(tid);
+        if (ime_windows.erase(tid)) g_imm_thr_bloom.remove_locked(tid);
         imm_sync_ime_windows_locked();
         active_ime_layout_erase_locked(tid);
         creating_ime_tid_erase_all_locked(tid);
         imm_sync_hwnd_state_locked();
         for (size_t i = 0; i < disabled_threads.size(); ) {
-            if (disabled_threads[i] == tid) disabled_threads.erase(disabled_threads.begin() + (long)i);
-            else i++;
+            if (disabled_threads[i] == tid) {
+                disabled_threads[i] = disabled_threads.back();
+                disabled_threads.pop_back();
+                g_imm_thr_bloom.remove_locked(tid);
+            } else {
+                i++;
+            }
         }
     }
     for (imc *d : to_del) delete_imc(d);
@@ -5261,14 +5327,6 @@ static WINAPI BOOL tt_ImmRegisterClient(void *pSharedInfo, HINSTANCE hDll)
     if (!pSharedInfo || !tt_mem_readable(pSharedInfo, sizeof(void *)) || !hDll) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
-    }
-    tt::ScopedLock l(imm_lock);
-    if (g_imm_clients.find(hDll) == g_imm_clients.end()) {
-        if (!imm_hash_insert_oom_ok(g_imm_clients)) {
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return FALSE;
-        }
-        g_imm_clients.insert(hDll);
     }
     return TRUE;
 }

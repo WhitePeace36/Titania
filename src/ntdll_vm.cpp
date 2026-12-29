@@ -457,9 +457,50 @@ NTSTATUS view_access(ULONG prot, ULONG sec, DWORD *access)
 }
 struct known_sec_meta { dev_t dev; ino_t ino; std::u16string win_path; };
 struct image_view_meta { void *base; size_t size; std::u16string win_path; dev_t dev; ino_t ino; bool has_file; };
+struct vm_meta_bloom {
+    uint64_t bits = 0;
+    size_t count = 0;
+    size_t bit_cnt[64] = {};
+    static inline uint64_t hash_key(uintptr_t k)
+    {
+        uint64_t x = (uint64_t)k * 0x9e3779b97f4a7c15ull;
+        return x ^ (x >> 33);
+    }
+    bool has_any() const { return __atomic_load_n(&count, __ATOMIC_ACQUIRE) != 0; }
+    bool may_match(uintptr_t k) const
+    {
+        if (!__atomic_load_n(&count, __ATOMIC_ACQUIRE)) return false;
+        uint64_t b = __atomic_load_n(&bits, __ATOMIC_ACQUIRE);
+        uint64_t x = hash_key(k);
+        uint64_t m = (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
+        return (b & m) == m;
+    }
+    void add_locked(uintptr_t k)
+    {
+        uint64_t x = hash_key(k);
+        unsigned b0 = (unsigned)(x & 63u), b1 = (unsigned)((x >> 6) & 63u);
+        uint64_t nb = bits;
+        if (++bit_cnt[b0] == 1) nb |= (1ull << b0);
+        if (b1 != b0 && ++bit_cnt[b1] == 1) nb |= (1ull << b1);
+        __atomic_store_n(&bits, nb, __ATOMIC_RELEASE);
+        __atomic_store_n(&count, count + 1, __ATOMIC_RELEASE);
+    }
+    void remove_locked(uintptr_t k)
+    {
+        uint64_t x = hash_key(k);
+        unsigned b0 = (unsigned)(x & 63u), b1 = (unsigned)((x >> 6) & 63u);
+        uint64_t nb = bits;
+        if (bit_cnt[b0] && --bit_cnt[b0] == 0) nb &= ~(1ull << b0);
+        if (b1 != b0 && bit_cnt[b1] && --bit_cnt[b1] == 0) nb &= ~(1ull << b1);
+        __atomic_store_n(&bits, nb, __ATOMIC_RELEASE);
+        if (count) __atomic_store_n(&count, count - 1, __ATOMIC_RELEASE);
+    }
+};
 pthread_rwlock_t image_view_meta_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<tt_object *, known_sec_meta> *known_secs_map;
 std::map<uintptr_t, image_view_meta> *image_views_meta;
+vm_meta_bloom known_secs_bloom;
+vm_meta_bloom image_views_meta_bloom;
 
 std::u16string known_dll_win_path(const std::string &dll, bool wow64)
 {
@@ -493,8 +534,10 @@ bool eq_u16_ci(const std::u16string &a, const std::u16string &b)
 }
 void forget_known_sec(tt_object *obj)
 {
+    if (!obj || !known_secs_bloom.may_match((uintptr_t)obj)) return;
     tt::ScopedWrLock lk(image_view_meta_lock);
-    if (known_secs_map) known_secs_map->erase(obj);
+    if (known_secs_map && known_secs_map->erase(obj))
+        known_secs_bloom.remove_locked((uintptr_t)obj);
 }
 void remember_known_sec(tt_object *obj, const std::string &dll, bool wow64)
 {
@@ -522,7 +565,8 @@ void remember_known_sec(tt_object *obj, const std::string &dll, bool wow64)
     if (!tt::checked_add(sizeof(std::pair<tt_object *const, known_sec_meta>) + 64u, bbytes, &probe) ||
         !tt::try_alloc_probe(probe))
         return;
-    known_secs_map->emplace(obj, known_sec_meta{ st.st_dev, st.st_ino, std::move(wp) });
+    if (known_secs_map->emplace(obj, known_sec_meta{ st.st_dev, st.st_ino, std::move(wp) }).second)
+        known_secs_bloom.add_locked((uintptr_t)obj);
 }
 void record_image_view_meta_impl(tt_object *sec_obj, int fd, void *base, size_t size)
 {
@@ -531,7 +575,7 @@ void record_image_view_meta_impl(tt_object *sec_obj, int fd, void *base, size_t 
     bool fst_ok = fstat(fd, &fst) == 0;
     std::u16string wp;
     bool from_known = false;
-    if (sec_obj && fst_ok) {
+    if (sec_obj && fst_ok && known_secs_bloom.may_match((uintptr_t)sec_obj)) {
         tt::ScopedRdLock lk(image_view_meta_lock);
         if (known_secs_map) {
             auto it = known_secs_map->find(sec_obj);
@@ -566,11 +610,18 @@ void record_image_view_meta_impl(tt_object *sec_obj, int fd, void *base, size_t 
     auto it = image_views_meta->lower_bound(lo);
     if (it != image_views_meta->begin()) {
         auto prev = std::prev(it);
-        if (prev->first + prev->second.size > lo) image_views_meta->erase(prev);
+        if (prev->first + prev->second.size > lo) {
+            image_views_meta_bloom.remove_locked(prev->first);
+            image_views_meta->erase(prev);
+        }
     }
-    while (it != image_views_meta->end() && it->first < hi) it = image_views_meta->erase(it);
+    while (it != image_views_meta->end() && it->first < hi) {
+        image_views_meta_bloom.remove_locked(it->first);
+        it = image_views_meta->erase(it);
+    }
     if (!tt::try_alloc_probe(sizeof(std::pair<const uintptr_t, image_view_meta>) + 64u)) return;
-    image_views_meta->emplace(lo, image_view_meta{ base, size, std::move(wp), dev, ino, has_file });
+    if (image_views_meta->emplace(lo, image_view_meta{ base, size, std::move(wp), dev, ino, has_file }).second)
+        image_views_meta_bloom.add_locked(lo);
 }
 void record_image_view_meta(tt_object *sec_obj, void *base, size_t size)
 {
@@ -579,9 +630,10 @@ void record_image_view_meta(tt_object *sec_obj, void *base, size_t size)
 }
 void forget_image_view_meta(const void *base)
 {
+    if (!base || !image_views_meta_bloom.may_match((uintptr_t)base)) return;
     tt::ScopedWrLock lk(image_view_meta_lock);
-    if (!image_views_meta) return;
-    image_views_meta->erase((uintptr_t)base);
+    if (image_views_meta && image_views_meta->erase((uintptr_t)base))
+        image_views_meta_bloom.remove_locked((uintptr_t)base);
 }
 
 NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE_T *size, ULONG alloc_type, ULONG prot, uintptr_t hi_limit = 0, SIZE_T commit = 0, const void *caller = nullptr)
@@ -775,7 +827,7 @@ bool resolve_image_id(const void *addr, const MBI &mbi, const mod_snap &ms, imag
         return id->has_file || !id->win_path.empty();
     }
     bool found = false;
-    {
+    if (image_views_meta_bloom.may_match((uintptr_t)mbi.AllocationBase)) {
         tt::ScopedRdLock lk(image_view_meta_lock);
         if (image_views_meta) {
             auto it = image_views_meta->find((uintptr_t)mbi.AllocationBase);
@@ -1308,6 +1360,7 @@ void tt_image_view_meta_forget(const void *base) { forget_image_view_meta(base);
  * verifying the region is still a live MEM_IMAGE view at the recorded AllocationBase. */
 bool tt_image_view_win_path(const void *addr, std::u16string *out)
 {
+    if (!image_views_meta_bloom.has_any()) return false;
     void *ebase = nullptr;
     std::u16string wp;
     {
@@ -1331,8 +1384,10 @@ bool tt_image_view_win_path(const void *addr, std::u16string *out)
     tt::ScopedWrLock lk(image_view_meta_lock);
     if (image_views_meta) {
         auto it = image_views_meta->find((uintptr_t)ebase);
-        if (it != image_views_meta->end() && it->second.win_path == wp)
+        if (it != image_views_meta->end() && it->second.win_path == wp) {
             image_views_meta->erase(it);
+            image_views_meta_bloom.remove_locked((uintptr_t)ebase);
+        }
     }
     return false;
 }
