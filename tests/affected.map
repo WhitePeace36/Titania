@@ -21081,3 +21081,9 @@ src/wmi.cpp                           ^test_h33_p1_d2e_mft_wmi_1440\b
 src/p4_doc_satellites.cpp             ^test_h33_p1_d2e_mft_wmi_1440\b
 src/webservices_xml.cpp               ^test_h33_p1_d2e_mft_wmi_1440\b
 tests/test_h33_p1_d2e_mft_wmi_1440.c  ^test_h33_p1_d2e_mft_wmi_1440\b
+src/util/oa_probe.h                   ^test_h33_p1_nt_env_ws2_1440\b
+src/ntdll_obj.cpp                     ^test_h33_p1_nt_env_ws2_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_h33_p1_nt_env_ws2_1440\b
+src/process_env.cpp                   ^test_h33_p1_nt_env_ws2_1440\b
+src/ws2_32_ext.cpp                    ^test_h33_p1_nt_env_ws2_1440\b
+tests/test_h33_p1_nt_env_ws2_1440.c   ^test_h33_p1_nt_env_ws2_1440\b

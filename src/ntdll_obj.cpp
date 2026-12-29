@@ -34,6 +34,9 @@
 #include "util/apc_due.h"
 #include "util/win_id.h"
 #include "util/named_object.h"
+#include "util/known_wait.h"
+#include "util/oa_probe.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -344,16 +347,37 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
     else if (dir < 0) out = u"Global\\";
     else { out = u"Session\\"; for (char c : std::to_string(dir)) out += (char16_t)c; out += u'\\'; }
     size_t from = out.size();
-    out += sub;
-    out.append((const char16_t *)s, n);
     /* A NUL is a character like any other in an NT object name: "name" and "name\0" (a Length that counts the
      * terminator) are two objects, "wine\0test" is a valid name. The namespace below keeps C strings, so a NUL
      * travels as U+FFFF U+0001 and a real U+FFFF as U+FFFF U+FFFF (NtQueryObject turns both back). Bug: the name
      * ended at the first NUL; then: NUL was a bare U+FFFF, one object with a real U+FFFF in that place.
      * (kernel32's Create*W pass a U+FFFF through unescaped: such a name is not the Nt call's object of that name.) */
-    for (size_t i = from; i < out.size(); i++)
-        if (!out[i]) { out[i] = 0xFFFF; out.insert(++i, 1, (char16_t)1); }
-        else if (out[i] == 0xFFFF) out.insert(++i, 1, (char16_t)0xFFFF);
+    size_t extra = 0;
+    for (char16_t c : sub)
+        if (!c || c == (char16_t)0xFFFF) extra++;
+    for (size_t i = 0; i < n; i++)
+        if (!s[i] || s[i] == 0xFFFF) extra++;
+    size_t need = 0;
+    if (__builtin_add_overflow(from, sub.size(), &need) ||
+        __builtin_add_overflow(need, n, &need) ||
+        __builtin_add_overflow(need, extra, &need) ||
+        !tt::try_str_reserve(out, need))
+        return ST_NO_MEMORY;
+    if (!extra) {
+        out += sub;
+        out.append((const char16_t *)s, n);
+    } else {
+        auto append_esc = [&](const char16_t *p, size_t len) {
+            for (size_t i = 0; i < len; i++) {
+                char16_t c = p[i];
+                if (!c) { out.push_back((char16_t)0xFFFF); out.push_back((char16_t)1); }
+                else if (c == (char16_t)0xFFFF) { out.push_back((char16_t)0xFFFF); out.push_back((char16_t)0xFFFF); }
+                else out.push_back(c);
+            }
+        };
+        append_esc(sub.data(), sub.size());
+        append_esc((const char16_t *)s, n);
+    }
     if (ci) ci_resolve_named(out, from);
     if (parent) *parent = at;
     return ST_SUCCESS;
@@ -1242,24 +1266,14 @@ static NTSTATUS probe_oa_open(const OA *oa, OA &oa_copy, std::u16string &name_ou
     has_name = false;
     name_out.clear();
     if (!oa) return ST_INVALID_PARAMETER;
-    if (create && tt_oa_misaligned(oa)) return (NTSTATUS)0x80000002;
-    NTSTATUS pst = 0;
-    if (!tt_probe_read_range(oa, sizeof(OA), &pst)) return pst;
-    memcpy(&oa_copy, oa, sizeof(OA));
-    if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return ST_INVALID_PARAMETER;
-    if (oa_copy.ObjectName) {
-        if (!tt_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return pst;
-        UNICODE_STRING us;
-        memcpy(&us, oa_copy.ObjectName, sizeof us);
-        if (us.Length && ((uintptr_t)us.Buffer & 1)) return (NTSTATUS)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
-        if ((us.Length & 1) || us.Length >= 0xFFFE) return ST_OBJECT_NAME_INVALID;
-        has_name = true;
-        if (us.Length > 0) {
-            if (!tt_probe_read_range(us.Buffer, us.Length, &pst)) return pst;
-            if (!create && us.Length > us.MaximumLength) return ST_OBJECT_NAME_INVALID;
-            name_out.resize(us.Length / 2);
-            memcpy(name_out.data(), us.Buffer, us.Length);
-        }
+    tt_probed_oa poa;
+    if (NTSTATUS st = tt_probe_oa_copy(oa, &poa, create)) return st;
+    static_assert(sizeof(OA) == sizeof(tt_oa_raw));
+    memcpy(&oa_copy, &poa.oa, sizeof(OA));
+    has_name = (poa.oa.ObjectName != nullptr);
+    if (!poa.buf.empty()) {
+        if (!tt::try_str_reset_resize(name_out, poa.buf.size())) return ST_NO_MEMORY;
+        memcpy(name_out.data(), poa.buf.data(), poa.buf.size() * 2);
     }
     return ST_SUCCESS;
 }
@@ -3240,16 +3254,8 @@ static WINAPI TT_NOSP NTSTATUS tt_NtReleaseKeyedEvent(HANDLE h, const void *key,
  * Alerter pins target thread via tt_thread_ref, drops tt_threads_lock BEFORE alerting, and only
  * issues FUTEX_WAKE(1) when transitioning 2 -> 1 (zero wake-under-lock, zero wasted syscalls). */
 tt_object *tt_thread_object_by_id(DWORD tid);   /* process.cpp: also a thread that ended while its object lives */
-static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS alert_thread_by_tid_slow(pid_t want)
 {
-    pid_t want = tt_linux_id((DWORD)(ULONG_PTR)tid);
-    if (tt_thread_has_teb()) {
-        tt_thread *me = tt_current();
-        if (me->tid == want) {
-            __atomic_exchange_n(&me->alert_word, 1, __ATOMIC_ACQ_REL);
-            return ST_SUCCESS;
-        }
-    }
     tt_thread *target = nullptr;
     {
         tt::ScopedRdLock rlk(tt_threads_lock);
@@ -3271,6 +3277,16 @@ static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
     tt_thread_unref(target);
     tt_nosuspend_leave();
     return ST_SUCCESS;
+}
+static WINAPI TT_NOSP NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
+{
+    pid_t want = tt_linux_id((DWORD)(ULONG_PTR)tid);
+    tt_thread *me = tt_process::bound_thread;
+    if (__builtin_expect(me && me->tid == want, 1)) {
+        __atomic_exchange_n(&me->alert_word, 1, __ATOMIC_ACQ_REL);
+        return ST_SUCCESS;
+    }
+    return alert_thread_by_tid_slow(want);
 }
 static WINAPI __attribute__((noinline, cold)) NTSTATUS wait_alert_by_tid_slow(tt_thread *me, const LONGLONG *timeout, int64_t tv)
 {

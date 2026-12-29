@@ -37,6 +37,7 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include "util/open_eintr.h"
 #include "util/filetime.h"
 #include "util/guid.h"
+#include "util/oa_probe.h"
 #include "util/sd_tail.h"
 #include "util/secureboot.h"
 #include "util/driver_diag.h"
@@ -226,27 +227,31 @@ bool read_us(const UNICODE_STRING *us_ptr, std::u16string &out, NTSTATUS *st)
     out.clear();
     if (!tt_probe_read_range(us_ptr, sizeof *us_ptr, st)) return false;
     UNICODE_STRING us;
-    memcpy(&us, us_ptr, sizeof us);
-    if ((us.Length & 1) || us.Length >= 0xFFFE || us.Length > us.MaximumLength) { *st = ST_OBJECT_NAME_INVALID; return false; }
+    tt_read_once(us, us_ptr);
+    if (us.Length && ((uintptr_t)us.Buffer & 1u)) { *st = (NTSTATUS)0x80000002u /* STATUS_DATATYPE_MISALIGNMENT */; return false; }
+    if ((us.Length & 1u) || us.Length >= 0xFFFEu || us.Length > us.MaximumLength) { *st = ST_OBJECT_NAME_INVALID; return false; }
     if (us.Length) {
         if (!tt_probe_read_range(us.Buffer, us.Length, st)) return false;
-        out.resize(us.Length / 2);
+        if (!tt::try_str_reset_resize(out, us.Length / 2)) { *st = ST_NO_MEMORY; return false; }
         memcpy(out.data(), us.Buffer, us.Length);
     }
     return true;
 }
 
-bool read_oa_name(const OA_ *oa, OA_ &oa_copy, std::u16string &name, bool &has_name, NTSTATUS *st, bool check_header)
+static bool read_oa_name_impl(const OA_ *oa, OA_ &oa_copy, std::u16string &name, bool &has_name, NTSTATUS *st, bool create, bool check_header)
 {
     has_name = false;
     name.clear();
     if (!oa) return true;
-    if (!tt_probe_read_range(oa, sizeof oa_copy, st)) return false;
-    memcpy(&oa_copy, oa, sizeof oa_copy);
-    if (check_header && !tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) { *st = ST_INVALID_PARAMETER; return false; }
-    if (oa_copy.ObjectName) {
-        if (!read_us(oa_copy.ObjectName, name, st)) return false;
-        has_name = !name.empty();
+    tt_probed_oa poa;
+    NTSTATUS pst = tt_probe_oa_copy(oa, &poa, create, false, check_header);
+    if (pst) { *st = pst; return false; }
+    static_assert(sizeof(OA_) == sizeof(tt_oa_raw));
+    memcpy(&oa_copy, &poa.oa, sizeof oa_copy);
+    if (!poa.buf.empty()) {
+        if (!tt::try_str_reset_resize(name, poa.buf.size())) { *st = ST_NO_MEMORY; return false; }
+        memcpy(name.data(), poa.buf.data(), poa.buf.size() * 2);
+        has_name = true;
     }
     if (oa_copy.RootDirectory) {
         std::u16string dpath;
@@ -260,6 +265,11 @@ bool read_oa_name(const OA_ *oa, OA_ &oa_copy, std::u16string &name, bool &has_n
         }
     }
     return true;
+}
+
+bool read_oa_name(const OA_ *oa, OA_ &oa_copy, std::u16string &name, bool &has_name, NTSTATUS *st, bool check_header)
+{
+    return read_oa_name_impl(oa, oa_copy, name, has_name, st, false, check_header);
 }
 
 std::u16string fold_ci(const std::u16string &s)
@@ -648,7 +658,7 @@ NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, SIZE_T 
     OA_ oa_copy{};
     std::u16string name;
     bool has_name = false;
-    if (!read_oa_name(oa, oa_copy, name, has_name, &st)) return st;
+    if (!read_oa_name_impl(oa, oa_copy, name, has_name, &st, true, true)) return st;
     std::vector<BYTE> sd;
     if ((st = tt_sd_for_new(oa_copy.SecurityDescriptor, TT_OBJ_CUSTOM, KIND_PORT_CONN, &sd))) return st;
 
@@ -708,8 +718,7 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
     port_drain_retired();
     NTSTATUS st = 0;
     OA_ oa_copy{}; std::u16string unused; bool has_unused = false;
-    if (!read_oa_name(client_oa, oa_copy, unused, has_unused, &st)) return st;
-    if (oa_copy.SecurityDescriptor && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SecurityDescriptor, &st)) return st;
+    if (!read_oa_name_impl(client_oa, oa_copy, unused, has_unused, &st, true, true)) return st;
     ALPC_PORT_ATTRIBUTES_ pa{};
     if (port_attr) {
         if (!probe_rd(port_attr, sizeof *port_attr, &st)) return st;
@@ -1435,7 +1444,7 @@ static WINAPI NTSTATUS tt_NtAlpcAcceptConnectPort(HANDLE *out, HANDLE conn_port,
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
     OA_ oa_copy{}; std::u16string unused; bool has_unused = false;
-    if (!read_oa_name(oa, oa_copy, unused, has_unused, &st)) return st;
+    if (!tt_alpc::read_oa_name_impl(oa, oa_copy, unused, has_unused, &st, true, true)) return st;
     if (port_attr && !probe_rd(port_attr, sizeof *port_attr, &st)) return st;
     std::shared_ptr<PortChannel> srv;
     if ((st = get_port_chan(conn_port, true, false, srv))) return st;
@@ -1779,8 +1788,7 @@ static NTSTATUS private_namespace(HANDLE *out, DWORD access, const OA_ *oa, cons
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
     OA_ oa_copy{}; std::u16string name; bool has_name = false;
-    if (!read_oa_name(oa, oa_copy, name, has_name, &st)) return st;
-    if (create && oa && oa_copy.SecurityDescriptor && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SecurityDescriptor, &st)) return st;
+    if (!tt_alpc::read_oa_name_impl(oa, oa_copy, name, has_name, &st, create, true)) return st;
     if (!bd) return ST_INVALID_PARAMETER;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
@@ -1925,7 +1933,7 @@ static WINAPI NTSTATUS tt_NtCreateMailslotFile(HANDLE *out, ULONG access, const 
     }
     OA_ oa_copy{}; std::u16string name; bool has_name = false;
     if (!oa) return ST_INVALID_PARAMETER;
-    if (!read_oa_name(oa, oa_copy, name, has_name, &st)) return st;
+    if (!tt_alpc::read_oa_name_impl(oa, oa_copy, name, has_name, &st, true, true)) return st;
     if (!oa_copy.ObjectName) return oa_copy.RootDirectory ? ST_OBJECT_NAME_INVALID : (NTSTATUS)0xC000003B /* STATUS_OBJECT_PATH_SYNTAX_BAD */;
     if (oa_copy.RootDirectory) {
         if (is_pseudo_handle(oa_copy.RootDirectory)) return ST_OBJECT_TYPE_MISMATCH;
@@ -2406,7 +2414,7 @@ static void *map_nls_section(ULONG type, ULONG id, size_t *sz_out)
     struct nls_fd_entry { int fd; size_t sz; };
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static std::unordered_map<uint64_t, nls_fd_entry> cache;
-    uint64_t key = ((uint64_t)type << 32) | (uint32_t)id;
+    uint64_t key = (type == 14u) ? ((uint64_t)14u << 32) : (((uint64_t)type << 32) | (uint32_t)id);
     int fd = -1;
     size_t sz = 0;
     {
@@ -2637,7 +2645,7 @@ static WINAPI NTSTATUS tt_NtCreateThread(HANDLE *out, DWORD access, const OA_ *o
     if (!ctx || !probe_rd(ctx, 256, &st)) return ctx ? st : ST_INVALID_PARAMETER;
     if (!init_teb || !probe_rd(init_teb, 5 * sizeof(void *), &st)) return init_teb ? st : ST_INVALID_PARAMETER;
     OA_ oa_copy{}; std::u16string nm; bool has_nm = false;
-    if (!read_oa_name(oa, oa_copy, nm, has_nm, &st)) return st;
+    if (!tt_alpc::read_oa_name_impl(oa, oa_copy, nm, has_nm, &st, true, true)) return st;
 
     /* Extract entry point & arg from CONTEXT (x64: Rcx=start, Rdx=arg or Rip; i386: Eax=start, Ebx=arg or Eip) */
     void *start = nullptr, *arg = nullptr;
@@ -2744,10 +2752,11 @@ static bool parse_driver_reg_path(const std::u16string &s, std::u16string &subke
         *st_out = ST_OBJECT_NAME_NOT_FOUND;
         return false;
     }
-    subkey = orig.substr(kPrefix.size());
-    while (!subkey.empty() && subkey.front() == u'\\') subkey.erase(subkey.begin());
-    while (!subkey.empty() && subkey.back() == u'\\') subkey.pop_back();
-    if (subkey.empty()) { *st_out = ST_OBJECT_NAME_NOT_FOUND; return false; }
+    size_t lead = orig.find_first_not_of(u'\\', kPrefix.size());
+    if (lead == std::u16string::npos) { *st_out = ST_OBJECT_NAME_NOT_FOUND; return false; }
+    size_t tail = orig.size();
+    while (tail > lead && orig[tail - 1] == u'\\') tail--;
+    subkey = orig.substr(lead, tail - lead);
     size_t sl = subkey.find_last_of(u'\\');
     std::u16string leaf = (sl == std::u16string::npos) ? subkey : subkey.substr(sl + 1);
     svc_name = tt_u16_to_utf8(leaf.c_str(), leaf.size());

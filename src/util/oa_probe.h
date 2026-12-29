@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "read_once.h"
 #include "sd_probe.h"
+#include "try_alloc.h"
 #include "wow64_out.h"
 #include <string.h>
 #include <vector>
@@ -21,16 +22,18 @@ struct tt_probed_oa {
 };
 
 static inline NTSTATUS tt_probe_oa_copy(const void *oa, tt_probed_oa *out,
-                                        bool capture_sd, bool reject_root_pseudo = false)
+                                        bool capture_sd, bool reject_root_pseudo = false,
+                                        bool check_header = true)
 {
     out->present = false;
+    out->buf.clear();
     if (!oa) return 0 /* STATUS_SUCCESS */;
     if (capture_sd && tt_oa_misaligned(oa))
         return (NTSTATUS)0x80000002u /* STATUS_DATATYPE_MISALIGNMENT */;
     NTSTATUS st = STATUS_ACCESS_VIOLATION;
     if (!tt_probe_read_range(oa, sizeof(tt_oa_raw), &st)) return st;
     tt_read_once(out->oa, oa);
-    if (!tt_oa_header_ok(out->oa.Length, out->oa.Attributes))
+    if (check_header && !tt_oa_header_ok(out->oa.Length, out->oa.Attributes))
         return (NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */;
     out->local_oa = out->oa;
     if (!capture_sd) out->local_oa.SecurityDescriptor = NULL;
@@ -46,6 +49,8 @@ static inline NTSTATUS tt_probe_oa_copy(const void *oa, tt_probed_oa *out,
             /* Open calls reject Length > MaximumLength; creations do not (sweep272). */
             if (!capture_sd && out->us.Length > out->us.MaximumLength)
                 return (NTSTATUS)0xC0000033u /* STATUS_OBJECT_NAME_INVALID */;
+            if (!tt::try_vec_grow(out->buf, out->us.Length / 2))
+                return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
             out->buf.resize(out->us.Length / 2);
             memcpy(out->buf.data(), out->us.Buffer, out->us.Length);
             out->us.Buffer = out->buf.data();
