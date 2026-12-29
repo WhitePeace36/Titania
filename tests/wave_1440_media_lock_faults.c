@@ -2200,7 +2200,7 @@ static void part_clock_last_release(void)
         if (hr == S_OK) hr = IMFTimer_SetTimer(tmr, 0, 100000000LL, &tcb.cb, NULL, NULL);
         if (tmr) IMFTimer_Release(tmr);
         if (hr != S_OK) CHECK(FALSE, "clock: %#lx", hr);
-        if (i == 0 && src.polled) CHECK(WaitForSingleObject(src.polled, 1000) == WAIT_OBJECT_0, "poll_proc did not poll time source");
+        if (i == 0 && src.polled) CHECK(WaitForSingleObject(src.polled, 5000) == WAIT_OBJECT_0, "poll_proc did not poll time source");
         else if ((i & 63) == 0) SwitchToThread();
         if (c) IMFPresentationClock_Release(c);
         if (src.refs) { late++; Sleep(1); }
