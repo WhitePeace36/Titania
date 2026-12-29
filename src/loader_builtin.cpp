@@ -7,7 +7,9 @@
 #include "util/fd_io.h"
 #include "util/fnv1a.h"
 #include "util/guest_probe.h"
+#include "util/keep_errno.h"
 #include "util/str_is.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <array>
 #include <new>
@@ -75,6 +77,10 @@ static const BuiltinSymIndex *builtin_sym_index_get()
     if (idx && idx->head == head) return idx;
     auto *ni = new (std::nothrow) BuiltinSymIndex{ head, {} };
     if (!ni) return idx;
+    size_t cap = 0;
+    for (tt_export_table *t = head; t; t = t->next)
+        if (strcmp(t->dll, "win32u")) cap += t->count;
+    if (cap && !tt::try_vec_grow(ni->entries, cap)) { delete ni; return idx; }
     uint32_t order = 0;
     for (tt_export_table *t = head; t; t = t->next) {
         if (!strcmp(t->dll, "win32u")) continue;   /* its exports stand for user32's and gdi32's functions: their names */
@@ -82,8 +88,13 @@ static const BuiltinSymIndex *builtin_sym_index_get()
         for (size_t i = 0; i < t->count; i++, order++) {
             const void *fn = t->exports[i].fn;
             const char *name = t->exports[i].name;
-            if (fn && name && name[0] != '#' && !hidden_export(name))
+            if (fn && name && name[0] != '#' && !hidden_export(name)) {
+                if (ni->entries.size() == ni->entries.capacity() && !tt::try_vec_grow(ni->entries, ni->entries.size() + 1)) {
+                    delete ni;
+                    return idx;
+                }
                 ni->entries.push_back({ fn, name, t->dll, core, order });
+            }
         }
     }
     std::sort(ni->entries.begin(), ni->entries.end(), [](const BuiltinSymEntry &a, const BuiltinSymEntry &b) {
@@ -1872,6 +1883,42 @@ static bool stub_fallback_allowed(const char *lname, bool *is_apiset)
     if (group && !strcmp(group, "msvcrt")) return false;
     return apiset || group != NULL;
 }
+struct stub_return_byname { const char *func; uint8_t kind; };
+static const auto &stub_returns_byname_table(void)
+{
+    constexpr size_t N = sizeof stub_returns / sizeof *stub_returns;
+    struct Table {
+        std::array<stub_return_byname, N> entries{};
+        size_t count = 0;
+    };
+    static const Table tbl = [] {
+        Table t;
+        size_t n = 0;
+        for (const auto &e : stub_returns) {
+            const char *bang = strchr(e.name, '!');
+            if (bang) t.entries[n++] = { bang + 1, e.kind };
+        }
+        std::sort(t.entries.begin(), t.entries.begin() + n,
+                  [](const stub_return_byname &a, const stub_return_byname &b) {
+                      return strcmp(a.func, b.func) < 0;
+                  });
+        size_t w = 0;
+        for (size_t r = 0; r < n; ) {
+            const char *fn = t.entries[r].func;
+            uint8_t k = t.entries[r].kind;
+            size_t j = r + 1;
+            while (j < n && !strcmp(t.entries[j].func, fn)) {
+                if (t.entries[j].kind != k) k = STUB_UNKNOWN;
+                j++;
+            }
+            t.entries[w++] = { fn, k };
+            r = j;
+        }
+        t.count = w;
+        return t;
+    }();
+    return tbl;
+}
 /* the stub kind of dll!func; an API set or forwarded builtin takes the kind every DLL exporting the name agrees on */
 static stub_kind stub_return_kind(const char *dll, const char *func)
 {
@@ -1881,13 +1928,15 @@ static stub_kind stub_return_kind(const char *dll, const char *func)
     int k = stub_return_find(key);
     if (k >= 0) return (stub_kind)k;
     if (!stub_fallback_allowed(lname, nullptr)) return STUB_UNKNOWN;
-    for (const auto &e : stub_returns) {   /* (once per stub, at load) */
-        const char *bang = strchr(e.name, '!');
-        if (strcmp(bang + 1, func)) continue;
-        if (k >= 0 && k != e.kind) return STUB_UNKNOWN;
-        k = e.kind;
+    const auto &tbl = stub_returns_byname_table();
+    size_t lo = 0, hi = tbl.count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int c = strcmp(func, tbl.entries[mid].func);
+        if (!c) return (stub_kind)tbl.entries[mid].kind;
+        if (c < 0) hi = mid; else lo = mid + 1;
     }
-    return k >= 0 ? (stub_kind)k : STUB_UNKNOWN;
+    return STUB_UNKNOWN;
 }
 
 #ifndef __x86_64__
@@ -1944,6 +1993,7 @@ static pthread_mutex_t stub_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 /* a stub of dll!func that calls target(stub_info *): tt_unimplemented, or the delay-load failure function (stub_pool_lock held) */
 static void *stub_build_locked(const char *dll, const char *func, void *target)
 {
+    tt::KeepErrno keep_errno;
     static uint8_t *pool; static size_t used, cap;
     static int pool_fd = -1;
     static bool no_memfd;

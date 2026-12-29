@@ -28,7 +28,9 @@ static TT_COLD_FN HMODULE ldr_load_dll_via_hook(LPCWSTR name, HANDLE f, DWORD fl
 #include "util/unwind_undo.h"
 #include "util/fd_io.h"
 #include "util/handle_rights.h"
+#include "util/keep_errno.h"
 #include "util/share_map.h"
+#include "util/try_alloc.h"
 #include <memory>
 #include <new>
 #include <unordered_map>
@@ -68,6 +70,7 @@ static std::vector<tt_module *> hooked_builtin_attached;
 static bool hooked_builtin_claim(tt_module *m)
 {
     for (tt_module *x : hooked_builtin_attached) if (x == m) return false;
+    if (!tt::try_vec_grow(hooked_builtin_attached, hooked_builtin_attached.size() + 1)) return false;
     hooked_builtin_attached.push_back(m);
     return true;
 }
@@ -93,7 +96,7 @@ static __attribute__((noinline, cold)) bool closed_page(void)
     return true;
 }
 static void builtin_release_deps(tt_module *m);
-static void unload_unit(std::vector<tt_module *> &unit, bool detach = true);
+static void unload_unit(tt_module *const *unit, size_t nunit, bool detach = true);
 /* FreeLibrary took the last reference of a module inside its own load (its DllMain, a notification): it goes when the load is
  * over, without DLL_PROCESS_DETACH (Windows 26100, RUN24 u.dll.free_in_*, RUN26 IK 4) */
 static bool freed_in_load;   /* loader lock */
@@ -103,8 +106,7 @@ static void unload_freed_in_load(void)
     for (tt_module *x = tt_modules; x; ) {
         if (x->builtin || x->refcount > 0 || x->unloading) { x = x->next; continue; }
         if (!x->initialized && !x->init_failed) { freed_in_load = true; x = x->next; continue; }   /* (the load around this one) */
-        std::vector<tt_module *> unit{ x };
-        unload_unit(unit, false);
+        unload_unit(&x, 1, false);
         x = tt_modules;
     }
 }
@@ -289,6 +291,7 @@ extern __thread DWORD tt_wow64_fsredir_off;
  * PE32+ (AMD64) header so RtlImageNtHeader sees IMAGE_FILE_MACHINE_AMD64 as on Win11 WoW64. */
 static HMODULE load_wow64_system32_datafile(const char *path, DWORD flags)
 {
+    tt::KeepErrno keep_errno;
     if (!tt_wow64_fsredir_off || !tt_prefix || !*tt_prefix || !path) return NULL;
     size_t pl = strlen(tt_prefix);
     while (pl > 0 && tt_prefix[pl - 1] == '/') pl--;
@@ -351,31 +354,138 @@ static HMODULE load_wow64_system32_datafile(const char *path, DWORD flags)
     return (HMODULE)((uintptr_t)img | (imgres ? 2u : 1u));
 }
 #endif
+static bool module_has_resources(const tt_module *m)
+{
+    if (!m || !m->base || m->size < sizeof(IMAGE_DOS_HEADER)) return false;
+    uint32_t pe = 0;
+    if (!tt_peek_u32(m->base + offsetof(IMAGE_DOS_HEADER, e_lfanew), &pe)) return false;
+    if ((uint64_t)pe + sizeof(IMAGE_NT_HEADERS_N) > m->size) return false;
+    const IMAGE_OPTIONAL_HEADER_N *oh = &((const IMAGE_NT_HEADERS_N *)(const void *)(m->base + pe))->OptionalHeader;
+    uint32_t nrva = 0, rsz = 0;
+    if (!tt_peek_u32(&oh->NumberOfRvaAndSizes, &nrva) || nrva <= DIR_RESOURCE) return false;
+    if (!tt_peek_u32(&oh->DataDirectory[DIR_RESOURCE].Size, &rsz)) return false;
+    return rsz != 0;
+}
+extern bool tt_resolve_comp_in_dir(const char *dir_path, const char *comp, size_t cl, char out[NAME_MAX + 1]);
+extern std::vector<std::string> tt_dll_dirs_copy(void);
+extern DWORD tt_default_dll_dirs(void);
+static bool datafile_probe_dir(const char *dir, const char *fname, size_t flen, char *out, size_t outsz)
+{
+    if (!dir || !*dir) return false;
+    char real[NAME_MAX + 1];
+    const bool listed = tt_resolve_comp_in_dir(dir, fname, flen, real);
+    int n = snprintf(out, outsz, "%s/%s", dir, listed ? real : fname);
+    if (n < 0 || (size_t)n >= outsz) return false;
+    if (listed) return true;
+    struct stat st;
+    return lstat(out, &st) == 0;
+}
+static bool search_datafile_unlocked(const char *name, DWORD flags, char *out, size_t outsz)
+{
+    char fbuf[512];
+    std::string fheap;
+    const char *fname = name;
+    size_t flen = strlen(name);
+    if (!strchr(name, '.')) {
+        if (flen + 5 <= sizeof fbuf) {
+            memcpy(fbuf, name, flen);
+            memcpy(fbuf + flen, ".dll", 5);
+            fname = fbuf;
+            flen += 4;
+        } else {
+            if (!tt::try_str_reserve(fheap, flen + 4)) return false;
+            fheap.assign(name, flen);
+            fheap.append(".dll", 4);
+            fname = fheap.c_str();
+            flen = fheap.size();
+        }
+    }
+    DWORD eff_lf = flags & 0x1f00u;
+    if (!eff_lf) eff_lf = tt_default_dll_dirs() & 0x1e00u;
+    if (eff_lf & 0x1000u) eff_lf |= 0xe00u;
+    const bool app_dir = !eff_lf || (eff_lf & 0x200u);
+    const bool user_dirs = (eff_lf & 0x400u) != 0;
+    const bool set_dir = !eff_lf || user_dirs;
+    const bool sys_dirs = !eff_lf || (eff_lf & 0x800u);
+    if (app_dir && tt_main_module && tt_main_module->unix_path) {
+        const char *up = tt_main_module->unix_path;
+        const char *sl = strrchr(up, '/');
+        if (sl && sl != up) {
+            std::string adir;
+            size_t alen = (size_t)(sl - up);
+            if (tt::try_str_reserve(adir, alen)) {
+                adir.assign(up, alen);
+                if (datafile_probe_dir(adir.c_str(), fname, flen, out, outsz)) return true;
+            }
+        }
+    }
+    if (user_dirs) {
+        for (const std::string &d : tt_dll_dirs_copy())
+            if (datafile_probe_dir(d.c_str(), fname, flen, out, outsz)) return true;
+    }
+    bool have_set_dir = false;
+    if (set_dir) {
+        static auto get_dll_dir = (DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetDllDirectoryW");
+        if (get_dll_dir) {
+            DWORD saved_le = tt_get_last_error();
+            WCHAR wbuf[520];
+            DWORD need = get_dll_dir((DWORD)(sizeof wbuf / sizeof wbuf[0]), wbuf);
+            tt_set_last_error(saved_le);
+            if (need > 0) {
+                have_set_dir = true;
+                WCHAR *wp = wbuf;
+                std::vector<WCHAR> wdyn;
+                if (need >= sizeof wbuf / sizeof wbuf[0]) {
+                    if (tt::try_vec_grow(wdyn, (size_t)need + 1)) {
+                        wdyn.resize((size_t)need + 1);
+                        DWORD n2 = get_dll_dir((DWORD)wdyn.size(), wdyn.data());
+                        tt_set_last_error(saved_le);
+                        if (n2 > 0 && n2 < wdyn.size()) wp = wdyn.data();
+                        else wp = nullptr;
+                    } else wp = nullptr;
+                }
+                if (wp && wp[0]) {
+                    char *u8 = tt_w2u(wp, -1);
+                    char *ud = u8 ? tt_win_to_unix(u8) : nullptr;
+                    free(u8);
+                    bool hit = ud && datafile_probe_dir(ud, fname, flen, out, outsz);
+                    free(ud);
+                    if (hit) return true;
+                }
+            }
+        }
+    }
+    if (sys_dirs && search_dll(fname, out, outsz, true, false)) return true;
+    if (!eff_lf) {
+        if (!have_set_dir && datafile_probe_dir(".", fname, flen, out, outsz)) return true;
+        if (char *path_env = tt_env_get("PATH")) {
+            char *save = nullptr;
+            for (char *d = strtok_r(path_env, ";", &save); d; d = strtok_r(nullptr, ";", &save)) {
+                if (!*d) continue;
+                char *u = tt_win_to_unix(d);
+                bool hit = u && datafile_probe_dir(u, fname, flen, out, outsz);
+                free(u);
+                if (hit) { free(path_env); return true; }
+            }
+            free(path_env);
+        }
+    }
+    return false;
+}
 static HMODULE load_datafile(LPCSTR name, DWORD flags)
 {
+    tt::KeepErrno keep_errno;
     bool bare = !strchr(name, '\\') && !strchr(name, '/') && !(name[0] && name[1] == ':');
     if (bare) {
         tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
         tt_module *loaded = find_live_module_by_name_locked(name);
-        if (loaded && loaded->refcount > 0 && (!loaded->builtin || nt_headers(loaded->base)->OptionalHeader.DataDirectory[2].Size /* a builtin without resources: the file's */)) { module_ref(loaded); ldr_sync_refs(loaded); return loaded->base; }   /* already mapped as an image */
+        if (loaded && loaded->refcount > 0 && (!loaded->builtin || module_has_resources(loaded) /* a builtin without resources: the file's */)) { module_ref(loaded); ldr_sync_refs(loaded); return loaded->base; }   /* already mapped as an image */
     }
     char *path = NULL;
     if (bare) {
         std::unique_ptr<char[]> found(new (std::nothrow) char[4096]);
         if (!found) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-        bool ok = false;
-        {
-            tt::ScopedLock l(tt_loader_lock);   /* search_dll reads user_dll_dirs under tt_loader_lock */
-            DWORD prev_flags = load_flags;
-            load_flags = flags & 0x1f00u;
-            ok = search_dll(name, found.get(), 4096, false, false);
-            if (!ok && !strchr(name, '.')) {
-                std::string with_ext = std::string(name) + ".dll";
-                ok = search_dll(with_ext.c_str(), found.get(), 4096, false, false);
-            }
-            load_flags = prev_flags;
-        }
-        if (ok) path = strdup(found.get());
+        if (search_datafile_unlocked(name, flags, found.get(), 4096)) path = strdup(found.get());
     } else {
         /* a file without extension as it is named, else with ".dll"; a name that begins with a dot is one in the current folder only (RUN23 FW 5) */
         struct stat st;
@@ -396,7 +506,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
             TT_FOR_EACH_MODULE(b) {
                 if (!b->builtin || b->refcount <= 0 || (tt_module_ldr_flags(b) & LDRP_REDIRECTED)) continue;
                 base_name_lower(b->name, have, sizeof have, true);
-                if (!strcmp(have, lname) && nt_headers(b->base)->OptionalHeader.DataDirectory[2].Size) { loaded = b; break; }
+                if (!strcmp(have, lname) && module_has_resources(b)) { loaded = b; break; }
             }
         }
         free(rp);
@@ -525,6 +635,7 @@ extern "C" void tt_alt_res_unload(HMODULE h);
 /* whether h was a datafile handle (and is unmapped now) */
 static bool free_datafile(HMODULE h)
 {
+    tt::KeepErrno keep_errno;
     uint8_t *base = (uint8_t *)((uintptr_t)h & ~(uintptr_t)3);
     datafile *d = nullptr;
     pthread_mutex_lock(&datafile_lock);
@@ -566,6 +677,7 @@ static HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *
         (((flags & 8) && (flags & 0x1f00)) || (flags & 0x100))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     char *dir = nullptr;
     if (qualified && (flags & 0x108)) {
+        tt::KeepErrno keep_errno;
         dir = tt_win_to_unix(name);
         char *sl = dir ? strrchr(dir, '/') : nullptr;
         if (sl && sl != dir) *sl = 0;
@@ -583,6 +695,19 @@ HMODULE tt_load_library_ex_w_internal(LPCWSTR name, HANDLE f, DWORD flags, const
     return h;
 }
 static void heap_free_if_nonnull(void *p) { if (p) tt_heap_free(p); }
+template <typename T>
+struct UnwindGuestScratch {
+    tt::GuestScratch<T> sc;
+    tt::UnwindUndo undo;
+    [[gnu::always_inline]] UnwindGuestScratch() noexcept
+        : sc(), undo(sc.heap ? (void *)sc.get() : nullptr, heap_free_if_nonnull) {}
+    [[gnu::always_inline]] ~UnwindGuestScratch() noexcept { undo.end(); }
+    UnwindGuestScratch(const UnwindGuestScratch &) = delete;
+    UnwindGuestScratch &operator=(const UnwindGuestScratch &) = delete;
+    T *operator->() noexcept { return sc.get(); }
+    T *get() noexcept { return sc.get(); }
+    explicit operator bool() const noexcept { return (bool)sc; }
+};
 static WCHAR *a2w_guest(LPCSTR name, size_t alen, size_t *out_wlen = nullptr)
 {
     WCHAR *tmp = tt_a2w(name, (int)alen, tt_acp);
@@ -605,7 +730,7 @@ static TT_COLD_FN HMODULE ldr_load_dll_via_hook(LPCWSTR name, HANDLE f, DWORD fl
     if (!tt_safe_cwcsnlen(name, 0x7FFEu, &wlen) || wlen == 0) return NULL;
     *handled = true;
     struct sc_t { UNICODE_STRING us; ULONG ch; HMODULE out; };
-    tt::GuestScratch<sc_t> sc;
+    UnwindGuestScratch<sc_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     sc->us.Length = (USHORT)(wlen * 2u);
     sc->us.MaximumLength = (USHORT)((wlen + 1u) * 2u);
@@ -761,6 +886,7 @@ static unload_trace_mem *unload_trace_mem_get(void)
 {
     unload_trace_mem *p = __atomic_load_n(&g_unload_trace, __ATOMIC_ACQUIRE);
     if (__builtin_expect(p != NULL, 1)) return p;
+    tt::KeepErrno keep_errno;
     void *m = tt_vm_mmap_user(UNLOAD_TRACE_MAP_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (!m || m == MAP_FAILED) return NULL;
     unload_trace_mem *cand = (unload_trace_mem *)m;
@@ -865,12 +991,6 @@ static void detach_module(tt_module *m)
         loader_mirror_leave();
     }
 }
-/* every reference unloading m gives back: its imports and its forwarders' targets */
-static void module_refs(const tt_module *m, std::vector<tt_module *> &out)
-{
-    out.insert(out.end(), m->import_deps, m->import_deps + m->nimport_deps);
-    out.insert(out.end(), m->fwd_deps, m->fwd_deps + m->nfwd_deps);
-}
 /* m is unlinked and about to be freed: no live module may keep a pointer to it. Only a program that called FreeLibrary
  * once too often frees a DLL another still imports; its entries go, so a later unload or collect never touches it. */
 void tt_loader::drop_refs_to(tt_module *m)
@@ -898,7 +1018,7 @@ void tt_loader::module_free(tt_module *m)
  * outside its unit (the members are going too, possibly freed already) */
 extern "C" void tt_sxs_module_unloaded(const void *base);
 void tt_actctx_release(void *h);   /* src/actctx.cpp */
-static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
+static void finish_unload(tt_module *m, tt_module *const *unit, size_t nunit)
 {
     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
     module_unlink(m);
@@ -909,22 +1029,40 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
     record_unload(m, pe);
     drop_refs_to(m);
     struct dep_ref { tt_module *m; void *base; };
-    std::vector<dep_ref> deps;
-    std::vector<tt_module *> held;   /* not the unit's members: they are going too, possibly freed already */
-    module_refs(m, held);
+    auto in_unit = [&](tt_module *d) {
+        for (size_t i = 0; i < nunit; i++) if (unit[i] == d) return true;
+        return false;
+    };
+    const size_t max_deps = (size_t)m->nimport_deps + (size_t)m->nfwd_deps;
+    dep_ref small_deps[32];
+    std::vector<dep_ref> dyn_deps;
+    dep_ref *deps_buf = small_deps;
+    size_t deps_cap = 32;
+    if (max_deps > 32 && tt::try_vec_grow(dyn_deps, max_deps)) {
+        dyn_deps.resize(max_deps);
+        deps_buf = dyn_deps.data();
+        deps_cap = max_deps;
+    }
+    size_t ndeps = 0;
     /* the program's own DLLs leave right after the one that held them, builtins behind them (the order in the unload ring:
      * tests/unload.c:263 holds on Windows, where user32 is not between the two) */
-    std::stable_partition(held.begin(), held.end(), [](const tt_module *d) { return !d->builtin; });
-    for (tt_module *d : held) if (std::find(unit.begin(), unit.end(), d) == unit.end()) deps.push_back({ d, d->base });
+    for (int pass = 0; pass < 2; pass++) {
+        auto collect = [&](tt_module *d) {
+            if ((d->builtin ? 1 : 0) != pass || in_unit(d) || ndeps >= deps_cap) return;
+            deps_buf[ndeps++] = { d, d->base };
+        };
+        for (int i = 0; i < m->nimport_deps; i++) collect(m->import_deps[i]);
+        for (int i = 0; i < m->nfwd_deps; i++) collect(m->fwd_deps[i]);
+    }
     modlist_synchronize();   /* no lookup can still see m */
     /* Synchronize TLS slot teardown under tls_lock BEFORE freeing m or unmapping its .tls section,
      * so concurrent tt_tls_alloc_for_thread cannot read freed m or unmapped image memory. */
     if (m->tls_index > 0) tt_tls_unregister_module(m);
     tt_module c = *m;   /* the struct goes now; the rest works on a copy */
     module_free(m);
-    for (const dep_ref &dep : deps) {
-        if (tt::find_module_by_addr_locked(dep.base) == dep.m)
-            release_and_collect(dep.m);
+    for (size_t i = 0; i < ndeps; i++) {
+        if (tt::find_module_by_addr_locked(deps_buf[i].base) == deps_buf[i].m)
+            release_and_collect(deps_buf[i].m);
     }
     free(c.import_deps);
     free(c.fwd_deps);
@@ -935,7 +1073,7 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
     extern bool tt_unmap_view_local(const void *p, bool exact_base);
     tt_sxs_module_unloaded(c.base);
     tt_alt_res_unload((HMODULE)c.base);
-    tt_unmap_view_local(c.base, true);
+    { tt::KeepErrno keep_errno; tt_unmap_view_local(c.base, true); }
     if (c.ldr) {
         tt_actctx_release(c.ldr->EntryPointActivationContext);   /* (NULL: it has none) */
         ddag_unlink_and_free(c.ldr->DdagNode);
@@ -947,20 +1085,19 @@ static void finish_unload(tt_module *m, const std::vector<tt_module *> &unit)
 /* the last references are gone: one module, or a cycle of DLLs that import each other (Windows condenses it into one
  * DDAG node). As for a node: every member's DLL_PROCESS_DETACH, dependents first, before any of them is unmapped;
  * each then sends LDR_DLL_NOTIFICATION_REASON_UNLOADED (after its DETACH, before the unmap). Loader lock held. */
-static void unload_unit(std::vector<tt_module *> &unit, bool detach)
+static void unload_unit(tt_module *const *unit, size_t nunit, bool detach)
 {
-    for (tt_module *m : unit) {
+    for (size_t i = 0; i < nunit; i++) {
+        tt_module *m = unit[i];
         __atomic_store_n(&m->unloading, true, __ATOMIC_RELEASE);
         if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesUnloading, __ATOMIC_RELEASE);
     }
-    if (unit.size() > 1) reverse_init_order(unit);
-    if (detach) for (tt_module *m : unit) detach_module(m);
-    for (tt_module *m : unit) finish_unload(m, unit);
+    if (detach) for (size_t i = 0; i < nunit; i++) detach_module(unit[i]);
+    for (size_t i = 0; i < nunit; i++) finish_unload(unit[i], unit, nunit);
 }
 static void unload_module(tt_module *m)
 {
-    std::vector<tt_module *> unit{ m };
-    unload_unit(unit);
+    unload_unit(&m, 1);
 }
 /* m may be referenced only by DLLs it imports itself, directly or not: a.dll and b.dll importing each other keep
  * each other's count above 0 forever (bug: FreeLibrary leaked both). Trial deletion over the native modules m
@@ -985,18 +1122,22 @@ static uint32_t collecting_state;   /* 0=idle, 1=collecting, 2=collecting with f
 static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
 {
     if (!collectable(m)) return false;
-    std::vector<tt_module *> set{ m };
+    std::vector<tt_module *> set;
+    std::vector<int> inner;
+    if (!tt::try_vec_grow(set, 1) || !tt::try_vec_grow(inner, 1)) return false;
+    set.push_back(m);
+    inner.push_back(0);
     std::unordered_map<tt_module *, size_t> idx;
     bool use_idx = ldr_set_insert_oom_ok(idx);
     if (use_idx) idx.emplace(m, 0u);
     std::vector<std::vector<int>> edges;   /* edges[i]: indexes in set of the references set[i] holds */
-    std::vector<int> inner{ 0 };           /* references each member gets from inside the set */
     for (size_t i = 0; i < set.size(); i++) {
-        std::vector<tt_module *> deps;
-        module_refs(set[i], deps);
+        if (!tt::try_vec_grow(edges, edges.size() + 1)) return false;
         edges.emplace_back();
-        for (tt_module *d : deps) {
-            if (!collectable(d)) continue;
+        tt_module *cur = set[i];
+        bool oom = false;
+        auto visit_dep = [&](tt_module *d) {
+            if (oom || !collectable(d)) return;
             size_t j = set.size();
             if (use_idx) {
                 auto it = idx.find(d);
@@ -1010,21 +1151,34 @@ static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
                 }
             }
             if (!use_idx) j = (size_t)(std::find(set.begin(), set.end(), d) - set.begin());
-            if (j == set.size()) { set.push_back(d); inner.push_back(0); }
+            if (j == set.size()) {
+                if (!tt::try_vec_grow(set, set.size() + 1) || !tt::try_vec_grow(inner, inner.size() + 1)) { oom = true; return; }
+                set.push_back(d);
+                inner.push_back(0);
+            }
             inner[j]++;
+            if (!tt::try_vec_grow(edges[i], edges[i].size() + 1)) { oom = true; return; }
             edges[i].push_back((int)j);
-        }
+        };
+        for (int k = 0; k < cur->nimport_deps; k++) visit_dep(cur->import_deps[k]);
+        for (int k = 0; k < cur->nfwd_deps; k++) visit_dep(cur->fwd_deps[k]);
+        if (oom) return false;
     }
     if (!inner[0]) return false;   /* nothing m reaches holds m: no cycle through it */
     if (m->refcount != inner[0]) return false;   /* held from outside as well */
+    /* Pre-allocate work buffers off tt_nosuspend so OOM never aborts inside the collecting_state window. */
+    std::vector<char> live;
+    std::vector<int> work;
+    std::vector<tt_module *> unit;
+    if (!tt::try_vec_grow(live, set.size()) || !tt::try_vec_grow(work, set.size()) || !tt::try_vec_grow(unit, set.size()))
+        return false;
+    live.assign(set.size(), 0);
     /* a DLL the cycle alone holds goes with it, and that one's count can change without the lock: not from here on */
     __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
     tt::UnwindUndo ru_undo(nullptr, [](void *) { __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST); });
     tt_nosuspend_enter();   /* tt_module_hold waits for the end of it */
     __atomic_store_n(&collecting_state, 1u, __ATOMIC_SEQ_CST);
     modlist_synchronize();
-    std::vector<char> live(set.size(), 0);
-    std::vector<int> work;
     for (size_t i = 0; i < set.size(); i++)   /* != rather than >: a count below the inner references is not ours to judge */
         if (set[i]->refcount != inner[i]) { live[i] = 1; work.push_back((int)i); }
     while (!work.empty()) {
@@ -1032,17 +1186,19 @@ static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
         work.pop_back();
         for (int j : edges[i]) if (!live[j]) { live[j] = 1; work.push_back(j); }
     }
-    std::vector<tt_module *> unit;
     if (!live[0]) for (size_t i = 0; i < set.size(); i++) if (!live[i]) {
         unit.push_back(set[i]);
         __atomic_store_n(&set[i]->unloading, true, __ATOMIC_RELEASE);
     }
-    if (__atomic_exchange_n(&collecting_state, 0u, __ATOMIC_RELEASE) == 2u)
+    if (__atomic_exchange_n(&collecting_state, 0u, __ATOMIC_RELEASE) == 2u) {
+        tt::KeepErrno keep_errno;
         tt_futex_wake(&collecting_state, INT_MAX);
+    }
     tt_nosuspend_leave();
     if (!unit.empty()) {
         TT_TRACE("%s: %zu modules hold only each other, unloading them\n", m->name, unit.size());
-        unload_unit(unit);
+        if (unit.size() > 1) reverse_init_order(unit);
+        unload_unit(unit.data(), unit.size());
     }
     ru_undo.end();
     __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
@@ -1057,11 +1213,21 @@ void tt_loader::release_and_collect(tt_module *m)
 static void builtin_release_deps(tt_module *m)
 {
     if (!m->nimport_deps || m->refcount > 0) return;   /* (a callback of the unload loaded it again) */
-    std::vector<void *> held;
-    for (int i = 0; i < m->nimport_deps; i++) held.push_back(m->import_deps[i]->base);
+    const size_t n = (size_t)m->nimport_deps;
+    void *small_held[32];
+    std::vector<void *> dyn_held;
+    void **held = small_held;
+    size_t cap = 32;
+    if (n > 32 && tt::try_vec_grow(dyn_held, n)) {
+        dyn_held.resize(n);
+        held = dyn_held.data();
+        cap = n;
+    }
+    const size_t take = n < cap ? n : cap;
+    for (size_t i = 0; i < take; i++) held[i] = m->import_deps[i]->base;
     free(m->import_deps);
     m->import_deps = NULL; m->nimport_deps = 0;
-    for (void *base : held) if (tt_module *d = tt::find_module_by_addr_locked(base)) release_and_collect(d);
+    for (size_t i = 0; i < take; i++) if (tt_module *d = tt::find_module_by_addr_locked(held[i])) release_and_collect(d);
 }
 unsigned tt_loader::module_releases;
 /* a snapshot's temporary references: only when a callback gave a reference back meanwhile can they be all that still
@@ -1074,10 +1240,21 @@ void tt_loader::release_snapshot(const std::vector<tt_module *> &snap, unsigned 
         __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
         return;
     }
-    std::vector<void *> bases;
-    bases.reserve(snap.size());
-    for (tt_module *m : snap) bases.push_back(m->base);
-    for (size_t i = 0; i < snap.size(); i++) {
+    const size_t n = snap.size();
+    void *small_bases[64];
+    std::vector<void *> dyn_bases;
+    void **bases = small_bases;
+    if (n > 64) {
+        if (!tt::try_vec_grow(dyn_bases, n)) {
+            for (tt_module *m : snap) release_module(m);
+            __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+            return;
+        }
+        dyn_bases.resize(n);
+        bases = dyn_bases.data();
+    }
+    for (size_t i = 0; i < n; i++) bases[i] = snap[i]->base;
+    for (size_t i = 0; i < n; i++) {
         if (tt::find_module_by_addr_locked(bases[i]) == snap[i])
             release_and_collect(snap[i]);
     }
@@ -1145,29 +1322,37 @@ bool tt_loader::import_cycles;
 void tt_loader::forwarder_edge(const tt_module *owner, tt_module *t)
 {
     if (owner->builtin || owner == tt_main_module) return;
-    std::vector<tt_module *> seen{ t };
+    auto mark_cycles = [] {
+        __atomic_store_n(&import_cycles, true, __ATOMIC_SEQ_CST);
+        modlist_synchronize();   /* a FreeLibrary that saw it false is over before the cycle is one: nobody would look again */
+    };
+    std::vector<tt_module *> seen;
+    if (!tt::try_vec_grow(seen, 1)) { mark_cycles(); return; }
+    seen.push_back(t);
     std::unordered_set<tt_module *> seen_set;
     bool use_set = ldr_set_insert_oom_ok(seen_set);
     if (use_set) seen_set.insert(t);
     for (size_t i = 0; i < seen.size(); i++) {
-        if (seen[i] == owner) {
-            __atomic_store_n(&import_cycles, true, __ATOMIC_SEQ_CST);
-            modlist_synchronize();   /* a FreeLibrary that saw it false is over before the cycle is one: nobody would look again */
-            return;
-        }
-        std::vector<tt_module *> deps;
-        module_refs(seen[i], deps);
-        for (tt_module *d : deps) {
-            if (d->builtin || d == tt_main_module) continue;
+        if (seen[i] == owner) { mark_cycles(); return; }
+        tt_module *cur = seen[i];
+        bool oom = false;
+        auto visit_dep = [&](tt_module *d) {
+            if (oom || d->builtin || d == tt_main_module) return;
             bool is_new = false;
             if (use_set) {
-                if (seen_set.find(d) != seen_set.end()) continue;
+                if (seen_set.find(d) != seen_set.end()) return;
                 if (ldr_set_insert_oom_ok(seen_set)) { seen_set.insert(d); is_new = true; }
                 else { use_set = false; seen_set.clear(); }
             }
             if (!use_set) is_new = (std::find(seen.begin(), seen.end(), d) == seen.end());
-            if (is_new) seen.push_back(d);
-        }
+            if (is_new) {
+                if (!tt::try_vec_grow(seen, seen.size() + 1)) { oom = true; return; }
+                seen.push_back(d);
+            }
+        };
+        for (int k = 0; k < cur->nimport_deps; k++) visit_dep(cur->import_deps[k]);
+        for (int k = 0; k < cur->nfwd_deps; k++) visit_dep(cur->fwd_deps[k]);
+        if (oom) { mark_cycles(); return; }
     }
 }
 static bool count_unlocked(tt_module *m, int d)
@@ -1240,6 +1425,7 @@ int tt_module_hold(HMODULE h, int d)
                 if (st == 1u && __atomic_compare_exchange_n(&collecting_state, &st, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                     st = 2u;
                 if (st == 2u) {
+                    tt::KeepErrno keep_errno;
                     tt_nosuspend_enter();
                     tt_ns_blocked++;
                     __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -1255,9 +1441,12 @@ int tt_module_hold(HMODULE h, int d)
     tt_module *m = find();
     int r = m != nullptr;
     if (m) {
-        std::vector<tt_module *> refs;
-        TT_FOR_EACH_MODULE(x) module_refs(x, refs);
-        if (__atomic_load_n(&m->refcount, __ATOMIC_ACQUIRE) - 1 <= std::count(refs.begin(), refs.end(), m)) r = -1;
+        int internal_refs = 0;
+        TT_FOR_EACH_MODULE(x) {
+            for (int i = 0; i < x->nimport_deps; i++) if (x->import_deps[i] == m) internal_refs++;
+            for (int i = 0; i < x->nfwd_deps; i++) if (x->fwd_deps[i] == m) internal_refs++;
+        }
+        if (__atomic_load_n(&m->refcount, __ATOMIC_ACQUIRE) - 1 <= internal_refs) r = -1;
     }
     if (r > 0) { __atomic_fetch_add(&m->refcount, d, __ATOMIC_SEQ_CST); ldr_sync_refs(m); }
     pthread_mutex_unlock(&tt_loader_lock);
@@ -1364,6 +1553,7 @@ static bool same_win_path(const char *name, const WCHAR *path)   /* letters beyo
 }
 static void *module_base_by_path(const char *name, bool current_only = false)
 {
+    tt::KeepErrno keep_errno;
     if (name[0] && name[1] == ':') {   /* as Windows: the full names of the loaded modules; the files only when none is it */
         tt::ModListRead rd;
         void *b = NULL;
@@ -1448,6 +1638,7 @@ extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name, bool *mi
  * active, as LoadLibrary finds it (tt_load_library): the module mapped from the file the context names */
 static __attribute__((noinline, cold)) void *sxs_module_base(const char *name)
 {
+    tt::KeepErrno keep_errno;
     char *p = tt_sxs_dll_path(nullptr, name, nullptr);
     void *b = p ? module_base_by_path(p) : NULL;
     free(p);
@@ -1456,6 +1647,7 @@ static __attribute__((noinline, cold)) void *sxs_module_base(const char *name)
 /* the file the context names is not at `path` (sweep442 res): NULL, but one loaded from there before, one of the system or beside the program is found as before (not recorded) */
 static __attribute__((noinline, cold)) void *sxs_gone_base(const char *name, const char *lname, const char *path)
 {
+    tt::KeepErrno keep_errno;
     if (tt_module *m = module_of_gone_file(path)) return m->base;
     bool redirected = false;
     if (void *b = module_base_by_name(lname, &redirected, true)) return b;
@@ -1510,7 +1702,9 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
     if (!by_path && !from_apiset) {
         /* (no buffer of a path's size: this runs on the program's stack, of which Windows commits 12 KB at the start) */
         bool missing = false;
-        if (char *sxs_p = tt_sxs_dll_path(nullptr, name, &missing)) {
+        char *sxs_p = nullptr;
+        { tt::KeepErrno keep_errno; sxs_p = tt_sxs_dll_path(nullptr, name, &missing); }
+        if (sxs_p) {
             h = (HMODULE)(missing ? sxs_gone_base(name, lname, sxs_p) : module_base_by_path(sxs_p));
             free(sxs_p);
             if (!h && !(missing && is_builtin_only(lname))) {   /* (a built-in one is there all the same, as for LoadLibrary) */
@@ -1560,7 +1754,7 @@ static TT_COLD_FN HMODULE gmh_w_via_hooked_ldr(LPCWSTR name, bool *handled)
         return NULL;
     }
     struct sc_t { UNICODE_STRING us; HMODULE h; };
-    tt::GuestScratch<sc_t> sc;
+    UnwindGuestScratch<sc_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     sc->us.Length = (USHORT)(wlen * 2u);
     sc->us.MaximumLength = (USHORT)((wlen + 1u) * 2u);
@@ -1590,82 +1784,117 @@ static WINAPI __attribute__((noinline, no_stack_protector)) HMODULE tt_GetModule
     return __builtin_expect(!name, 1) ? peb_image_base() : gmh_w_named(name);
 }
 void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller);   /* loader.cpp (TITANIA_DEBUG=1) */
+/* Validate, reference/pin, and publish `h` into guest `*out` without refcount/pin leaks on tt_poke fault.
+ * allow_unlisted_any: NULL-name PEB->ImageBaseAddress canary (always allowed even if no live tt_module).
+ * allow_unlisted_missing: hooked RtlPcToFileHeader synthetic base (allowed when !m, rejected if m exists and is invalid). */
+static bool module_handle_ex_ref_and_publish(HMODULE h, DWORD flags, bool allow_unlisted_any, bool allow_unlisted_missing, HMODULE *out, DWORD *err_out)
+{
+    if ((flags & 3) == 2 /* UNCHANGED_REFCOUNT */) {
+        if (!allow_unlisted_any) {
+            bool ok = false;
+            {
+                tt::ModListRead rd;
+                tt_module *m = tt::find_module_by_addr_locked(h);
+                if (m) ok = (m->base == (uint8_t *)h && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0));
+                else ok = allow_unlisted_missing;
+            }
+            if (!ok) { *err_out = ERROR_MOD_NOT_FOUND; return false; }
+        }
+        if (!tt_poke(out, h)) { *err_out = 998 /* ERROR_NOACCESS */; return false; }
+        return true;
+    }
+    if (!(flags & 1 /* PIN */) && handle_ref_unlocked(h, 1)) {
+        if (!tt_poke(out, h)) {
+            tt_free_library(h);
+            *err_out = 998 /* ERROR_NOACCESS */;
+            return false;
+        }
+        return true;
+    }
+    tt::ScopedLock l(tt_loader_lock);
+    tt_module *m = tt::find_module_by_addr_locked(h);
+    if (m && m->base == (uint8_t *)h && !module_dying(m) && !(m->builtin && m->refcount <= 0)) {
+        if (!tt_poke(out, h)) { *err_out = 998 /* ERROR_NOACCESS */; return false; }
+        if (flags & 1 /* PIN */) m->pinned = true;
+        else module_ref(m);
+        ldr_sync_refs(m);
+        return true;
+    }
+    if (allow_unlisted_any || (allow_unlisted_missing && !m)) {
+        if (!tt_poke(out, h)) { *err_out = 998 /* ERROR_NOACCESS */; return false; }
+        return true;
+    }
+    *err_out = ERROR_MOD_NOT_FOUND;
+    return false;
+}
 /* GetModuleHandleEx takes a reference (released with FreeLibrary) unless UNCHANGED_REFCOUNT; PIN keeps
  * the module for good */
 static WINAPI __attribute__((noinline)) BOOL module_handle_ex_slow(DWORD flags, const void *name, bool wide, HMODULE *out, const void *caller)
 {
     caller = tt_ntb_caller(caller);
     if (!out || (flags & ~7u) || (flags & 3) == 3 || ((flags & 4) && !name)) {
-        if (out && tt_mem_writable(out, sizeof *out)) *out = NULL;
+        if (out) (void)tt_poke(out, (HMODULE)NULL);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_mem_writable(out, sizeof *out)) {
+    if (!tt_poke(out, (HMODULE)NULL)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    *out = NULL;
     char sbuf[520], *u8 = NULL;
     if (!(flags & 4) && name) {
         size_t unit = wide ? sizeof(WCHAR) : 1, slen = 0;
-        if (!tt_mem_readable(name, unit) || !tt_safe_strnlen(name, unit, 32768, &slen)) {
+        if (!tt_safe_strnlen(name, unit, 32768, &slen)) {
             tt_set_last_error(998 /* ERROR_NOACCESS */);
             return FALSE;
         }
         if (wide) {
-            int n = tt_utf16_to_utf8((const WCHAR *)name, (int)slen, sbuf, (int)sizeof sbuf - 1);
+            tt::guest_array<WCHAR, 260> wsnap(slen + 1);
+            if (!wsnap.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            if (!tt_peek_copy(wsnap.p, name, slen * sizeof(WCHAR))) {
+                tt_set_last_error(998 /* ERROR_NOACCESS */);
+                return FALSE;
+            }
+            wsnap.p[slen] = 0;
+            int n = tt_utf16_to_utf8(wsnap.p, (int)slen, sbuf, (int)sizeof sbuf - 1);
             if (n >= 0) { sbuf[n] = 0; u8 = sbuf; }
-            else u8 = tt_w2u((const WCHAR *)name, (int)slen);
+            else u8 = tt_w2u(wsnap.p, (int)slen);
         } else {
+            tt::guest_array<char, 520> asnap(slen + 1);
+            if (!asnap.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            if (!tt_peek_copy(asnap.p, name, slen)) {
+                tt_set_last_error(998 /* ERROR_NOACCESS */);
+                return FALSE;
+            }
+            asnap.p[slen] = 0;
             if (slen < sizeof sbuf) {
                 bool ascii = true;
-                const char *src = (const char *)name;
                 for (size_t i = 0; i < slen; i++) {
-                    unsigned char ch = (unsigned char)src[i];
+                    unsigned char ch = (unsigned char)asnap.p[i];
                     if (ch >= 0x80) { ascii = false; break; }
                     sbuf[i] = (char)ch;
                 }
                 if (ascii) { sbuf[slen] = 0; u8 = sbuf; }
             }
-            if (!u8) u8 = tt_a2u((const char *)name, (int)slen, tt_acp);
+            if (!u8) u8 = tt_a2u(asnap.p, (int)slen, tt_acp);
         }
         if (!u8) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
     bool null_name = !(flags & 4 /* FROM_ADDRESS */) && !name;
     HMODULE h = (flags & 4 /* FROM_ADDRESS */) ? (HMODULE)module_base_by_addr(name)
                                                : u8_GetModuleHandle(u8);
-    /* checked again where FreeLibrary cannot unload it in between: a plain lookup (UNCHANGED_REFCOUNT) in a module
-     * list read section, so it never waits for a DllMain running on another thread; a reference as well while the count
-     * is above 0, else it and a pin under the loader lock, which orders them with FreeLibrary's last one. For NULL module name, Win11 reads live
-     * PEB->ImageBaseAddress directly even if guest code wrote a canary there. */
-    if (h && (flags & 3) == 2 /* UNCHANGED_REFCOUNT */) {
-        if (!null_name) {
-            tt::ModListRead rd;
-            tt_module *m = tt::find_module_by_addr_locked(h);
-            if (!m || m->base != (uint8_t *)h || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) h = NULL;
-        }
-    } else if (h && ((flags & 1) || !handle_ref_unlocked(h, 1))) {
-        tt::ScopedLock l(tt_loader_lock);
-        tt_module *m = tt::find_module_by_addr_locked(h);
-        if (m && m->base == (uint8_t *)h && !module_dying(m) && !(m->builtin && m->refcount <= 0)) {
-            if (flags & 1 /* PIN */) m->pinned = true;
-            else module_ref(m);
-            ldr_sync_refs(m);
-        } else if (!null_name) {
-            h = NULL;
-        }
-    }
+    DWORD err = ERROR_MOD_NOT_FOUND;
+    bool ok = h && module_handle_ex_ref_and_publish(h, flags, null_name, false, out, &err);
     if (__builtin_expect(tt_syscall_record, 0)) {
         const char *api = wide ? "GetModuleHandleExW" : "GetModuleHandleExA";
-        if (!(flags & 4)) trace_gmh(api, u8, h, caller);
-        else if (!h) tt_trace_builtin_probe(api, name, caller);
+        if (!(flags & 4)) trace_gmh(api, u8, ok ? h : NULL, caller);
+        else if (!ok) tt_trace_builtin_probe(api, name, caller);
     }
     if (u8 && u8 != sbuf) free(u8);
-    if (!h) {
-        tt_set_last_error(ERROR_MOD_NOT_FOUND);
+    if (!ok) {
+        tt_set_last_error(err);
         return FALSE;
     }
-    *out = h;
     return TRUE;
 }
 BOOL tt_gmh_ex_w_internal(DWORD flags, LPCWSTR name, HMODULE *out)
@@ -1730,7 +1959,7 @@ static TT_COLD_FN BOOL module_handle_ex_chained(DWORD flags, const void *name, b
                     wname = w_alloc;
                 }
                 tt::UnwindUndo uw(w_alloc, heap_free_if_nonnull);
-                tt::GuestScratch<UNICODE_STRING> us;
+                UnwindGuestScratch<UNICODE_STRING> us;
                 if (!us) { uw.end(); if (w_alloc) tt_heap_free(w_alloc); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 us->Length = (USHORT)(wlen * 2u);
                 us->MaximumLength = (USHORT)((wlen + 1u) * 2u);
@@ -1751,7 +1980,7 @@ static TT_COLD_FN BOOL module_handle_ex_chained(DWORD flags, const void *name, b
             static void *s_pcfh = nullptr;
             if (void *fn = tt_ntdll_hooked(&s_pcfh, "RtlPcToFileHeader")) {
                 if (!tt_poke(out, (HMODULE)NULL)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-                tt::GuestScratch<PVOID> base;
+                UnwindGuestScratch<PVOID> base;
                 if (!base) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
                 *base.get() = nullptr;
                 (void)tt_hooked_nt(fn, (PVOID)name, base.get());
@@ -1760,31 +1989,9 @@ static TT_COLD_FN BOOL module_handle_ex_chained(DWORD flags, const void *name, b
                     return FALSE;
                 }
                 HMODULE h = (HMODULE)*base.get();
-                if (!tt_mem_writable(out, sizeof *out)) {
-                    tt_set_last_error(998 /* ERROR_NOACCESS */);
-                    return FALSE;
-                }
-                if ((flags & 3) == 2 /* UNCHANGED_REFCOUNT */) {
-                    tt::ModListRead rd;
-                    tt_module *m = tt::find_module_by_addr_locked(h);
-                    if (m && (m->base != (uint8_t *)h || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0))) {
-                        tt_set_last_error(ERROR_MOD_NOT_FOUND);
-                        return FALSE;
-                    }
-                } else if ((flags & 1) || !handle_ref_unlocked(h, 1)) {
-                    tt::ScopedLock l(tt_loader_lock);
-                    tt_module *m = tt::find_module_by_addr_locked(h);
-                    if (m && m->base == (uint8_t *)h && !module_dying(m) && !(m->builtin && m->refcount <= 0)) {
-                        if (flags & 1) m->pinned = true;
-                        else module_ref(m);
-                        ldr_sync_refs(m);
-                    } else if (m) {
-                        tt_set_last_error(ERROR_MOD_NOT_FOUND);
-                        return FALSE;
-                    }
-                }
-                if (!tt_poke(out, h)) {
-                    tt_set_last_error(998 /* ERROR_NOACCESS */);
+                DWORD err = ERROR_MOD_NOT_FOUND;
+                if (!module_handle_ex_ref_and_publish(h, flags, false, true, out, &err)) {
+                    tt_set_last_error(err);
                     return FALSE;
                 }
                 return TRUE;
@@ -2102,6 +2309,7 @@ static __attribute__((noinline)) FARPROC manual_pe_get_proc_address(HMODULE h, L
             uint8_t ch = 0;
             if (!tt_peek_u8(base + f_rva + flen, &ch)) return NULL;
             if (!ch) break;
+            if (!tt::try_str_reserve(fwd, flen + 1u)) return NULL;
             fwd.push_back((char)ch);
         }
         size_t dot_pos = fwd.rfind('.');
@@ -2295,6 +2503,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
 bool tt_steam_client_file(const char *p)
 {
     static const char *const dir = [] {
+        tt::KeepErrno keep_errno;
         const char *e = getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH");
         return e && e[0] == '/' ? (const char *)realpath(e, NULL) : (const char *)NULL;   /* relative: cwd is arbitrary */
     }();
@@ -2630,7 +2839,7 @@ FARPROC tt_gpa_via_hooked_ldr(HMODULE h, LPCSTR lpProcName, const void *caller, 
     HMODULE target_h = h ? h : peb_image_base();
     struct ANSI_STRING_ { USHORT Length, MaximumLength; TT_PAD64(pad) char *Buffer; };
     struct sc_t { ANSI_STRING_ as; void *proc; };
-    tt::GuestScratch<sc_t> sc;
+    UnwindGuestScratch<sc_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     const ANSI_STRING_ *p_as = nullptr;
     ULONG ord = 0;
@@ -2715,6 +2924,7 @@ static WINAPI void *tt_DelayLoadFailureHook(LPCSTR dll, LPCSTR proc)
 static pthread_mutex_t delay_iat_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool write_delay_thunk(void **thunk, void *val)
 {
+    tt::KeepErrno keep_errno;
     tt::ScopedLock l(delay_iat_lock);
     if (tt_mem_writable(thunk, sizeof(*thunk)))
         return tt_poke<true>(thunk, val);
@@ -2734,6 +2944,27 @@ static void *delay_failed(delay_info *info, LPCSTR proc, DWORD error, DWORD old_
     void *r = dll_hook ? dll_hook(4 /* dliFailGetProc */, info) : nullptr;
     return r || !sys_hook ? r : sys_hook(info->dll, proc);
 }
+static bool cmpxchg_ptr_safe(void **p, void **expected, void *desired, bool *exchanged)
+{
+    void *exp = *expected;
+    int ok = 1;
+    uint8_t zf = 0;
+    __asm__ volatile(
+        "1: lock cmpxchg %3, (%2)\n\t"
+        "sete %1\n\t"
+        "movl $1, %0\n\t"
+        "jmp 3f\n"
+        "2: xorl %0, %0\n"
+        "3:\n"
+        ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long 2b - .\n.popsection\n"
+        : "=&r"(ok), "=&q"(zf), "+r"(p), "+r"(desired), "+a"(exp)
+        :
+        : "memory", "cc");
+    if (!ok) return false;
+    *expected = exp;
+    *exchanged = zf != 0;
+    return true;
+}
 static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, delay_hook_t dll_hook, delay_sys_hook_t sys_hook, void **thunk, ULONG flags)
 {
     if (!base || !d || !thunk || flags) return nullptr;
@@ -2744,7 +2975,10 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
     if (!tt_mem_readable(base, 2)) return nullptr;
     const DWORD old_err = tt_get_last_error();
     /* an entry that leads out of the image is resolved already (recorded); 0 was not recorded */
-    if (void *now = __atomic_load_n(thunk, __ATOMIC_ACQUIRE)) {
+    void *now = nullptr;
+    if (!tt_peek_ptr(thunk, &now)) return nullptr;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (now) {
         tt::module_loc self = tt::locate_module_by_addr(base);
         if (self.base == (uint8_t *)base && (uintptr_t)now - (uintptr_t)base >= self.size) return now;
     }
@@ -2760,17 +2994,25 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
     ULONG_PTR n = 0;
     if (!tt_probe_read_val((const ULONG_PTR *)(int_addr + idx * sizeof(ULONG_PTR)), &n, &pst))
         return nullptr;
-    size_t slen = 0;
+    size_t dll_len = 0;
     const char *dll_name = (const char *)dll_addr;
-    if (!tt_safe_cstrnlen(dll_name, 4096, &slen)) return nullptr;
+    if (!tt_safe_cstrnlen(dll_name, 4096, &dll_len)) return nullptr;
+    tt::guest_array<char, 256> dll_snap(dll_len + 1);
+    if (!dll_snap.p || !tt_peek_copy(dll_snap.p, dll_name, dll_len)) return nullptr;
+    dll_snap.p[dll_len] = '\0';
     delay_info info = {};
     info.size = sizeof info; info.desc = d; info.thunk = thunk; info.dll = dll_name;
+    bool proc_is_wine = false;
     if (n & ((ULONG_PTR)1 << (sizeof(ULONG_PTR) * 8 - 1))) { info.proc.by_name = FALSE; info.proc.ordinal = (DWORD)(n & 0xFFFF); }
     else {
+        size_t plen = 0;
         uintptr_t name_off = (uintptr_t)(DWORD)n + 2;
         uintptr_t name_addr = b + name_off;
-        if (name_off < 2 || name_addr < b || !tt_safe_cstrnlen((const char *)name_addr, 4096, &slen))
+        if (name_off < 2 || name_addr < b || !tt_safe_cstrnlen((const char *)name_addr, 4096, &plen))
             return nullptr;
+        char head[8] = {};
+        if (!tt_peek_copy(head, (const void *)name_addr, plen < 7 ? plen : 7)) return nullptr;
+        proc_is_wine = wine_name(head);
         info.proc.by_name = TRUE; info.proc.name = (LPCSTR)name_addr;
     }   /* IMAGE_IMPORT_BY_NAME: Hint, Name */
     LPCSTR proc = info.proc.by_name ? info.proc.name : (LPCSTR)(uintptr_t)info.proc.ordinal;
@@ -2781,20 +3023,31 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
             return nullptr;
         slot = (HMODULE *)slot_addr;
     }
-    HMODULE m = slot ? __atomic_load_n(slot, __ATOMIC_ACQUIRE) : nullptr;
+    HMODULE m = nullptr;
+    if (slot) {
+        void *sv = nullptr;
+        if (!tt_peek_ptr(slot, &sv)) return nullptr;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        m = (HMODULE)sv;
+    }
     if (!m) {
         bool from_load = false;
-        m = u8_LoadLibrary(info.dll);
+        m = u8_LoadLibrary(dll_snap.p);
         if (m) {
             from_load = true;
         } else {
             return delay_failed(&info, proc, ERROR_MOD_NOT_FOUND, old_err, dll_hook, sys_hook);
         }
         if (slot) {
-            HMODULE expected = nullptr;
-            if (!__atomic_compare_exchange_n(slot, &expected, m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            void *expected = nullptr;
+            bool exchanged = false;
+            if (!cmpxchg_ptr_safe((void **)slot, &expected, (void *)m, &exchanged)) {
                 if (from_load) tt_FreeLibrary(m);
-                m = expected;
+                return nullptr;
+            }
+            if (!exchanged) {
+                if (from_load) tt_FreeLibrary(m);
+                m = (HMODULE)expected;
             }
         }
     }
@@ -2803,7 +3056,7 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
      * GetProcAddress itself; this code is Titania's and would always be allowed (DECISIONS 46).
      * Never bounce upward to kernelbase!GetProcAddressForCaller (also exported as ntdll!LdrResolveDelayLoadedAPI). */
     void *p = nullptr;
-    if (tt_is_wine_name(proc) && wine_name_denied(m, base, nullptr)) {
+    if (proc_is_wine && wine_name_denied(m, base, nullptr)) {
         tt_set_last_nt_error((NTSTATUS)0xC0000139);
     } else {
         bool handled = false;
@@ -2874,6 +3127,7 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
  * from, is gone (STATUS_UNSUCCESSFUL, ERROR_GEN_FAILURE) */
 static WCHAR *image_of(HANDLE process, DWORD *err, bool native)
 {
+    tt::KeepErrno keep_errno;
     DWORD pid;
     tt::Ref proc_obj;
     if (process == (HANDLE)(LONG_PTR)-1) {
@@ -2912,7 +3166,7 @@ static bool query_process_image(HANDLE process, DWORD flags, std::u16string &out
 }
 static __attribute__((noinline)) bool query_process_image_via_nt(void *fn, HANDLE process, DWORD flags, std::u16string &out)
 {
-    tt::GuestScratch<ULONG> ret_len;
+    UnwindGuestScratch<ULONG> ret_len;
     if (!ret_len) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     ULONG cap = (ULONG)sizeof(UNICODE_STRING) + 1024u;
     uint8_t *qbuf = (uint8_t *)tt_heap_alloc(cap, true);
@@ -3005,6 +3259,7 @@ static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
     DWORD n = tt_GetModuleFileNameW(h, w, wcap);
     while (n >= wcap && wcap < 65536u) {
         wcap *= 2u;
+        if (!tt::try_vec_grow(wdyn, wcap)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         wdyn.resize(wcap);
         w = wdyn.data();
         n = tt_GetModuleFileNameW(h, w, wcap);
@@ -3560,14 +3815,20 @@ static BOOL enum_langs_impl(HMODULE h, LPCWSTR type, LPCWSTR name, bool filter_l
     bool faulted = false;
     RES_ENTRY *t = res_find(c, 0, type, &faulted);
     if (faulted) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (!t || !(t->OffsetToData & 0x80000000) || !res_dir(c, t->OffsetToData & 0x7FFFFFFF, &n)) { tt_set_last_error(1813); return FALSE; }
-    RES_ENTRY *ne = res_find(c, t->OffsetToData & 0x7FFFFFFF, name, &faulted);
+    RES_ENTRY te = {};
+    if (!t || !tt_peek_copy(&te, t, sizeof te)) { tt_set_last_error(t ? 998 : 1813); return FALSE; }
+    if (!(te.OffsetToData & 0x80000000) || !res_dir(c, te.OffsetToData & 0x7FFFFFFF, &n)) { tt_set_last_error(1813); return FALSE; }
+    RES_ENTRY *ne = res_find(c, te.OffsetToData & 0x7FFFFFFF, name, &faulted);
     if (faulted) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    RES_DIR *d = ne && (ne->OffsetToData & 0x80000000) ? res_dir(c, ne->OffsetToData & 0x7FFFFFFF, &n) : NULL;
+    RES_ENTRY nee = {};
+    if (!ne || !tt_peek_copy(&nee, ne, sizeof nee)) { tt_set_last_error(ne ? 998 : 1814); return FALSE; }
+    RES_DIR *d = (nee.OffsetToData & 0x80000000) ? res_dir(c, nee.OffsetToData & 0x7FFFFFFF, &n) : NULL;
     if (!d) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return FALSE; }
     RES_ENTRY *e = (RES_ENTRY *)(d + 1);
     for (int i = 0; i < n; i++) {
-        WORD l = (WORD)(e[i].Name & 0xFFFF);
+        RES_ENTRY ent = {};
+        if (!tt_peek_copy(&ent, &e[i], sizeof ent)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        WORD l = (WORD)(ent.Name & 0xFFFF);
         if (filter_lang && l != lang) continue;
         if (!tt_code_callable(fn)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         BOOL cont = FALSE;

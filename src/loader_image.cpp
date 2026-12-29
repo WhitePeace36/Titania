@@ -8,10 +8,12 @@
 #include "util/pe_view.h"
 #include "util/pe_image.h"
 #include "util/try_alloc.h"
+#include "util/keep_errno.h"
 #include <memory>
 #include <new>
 
 extern WCHAR *tt_ldr_dup_win_path(const char *utf8);
+bool tt_loader_lock_held(void);   /* loader.cpp */
 
 /* ------------------------------------------------------------------ PE mapping */
 /* why a file is no module. The program itself: always. A DLL: with TITANIA_DEBUG, as its caller gets the error code and may try the
@@ -335,6 +337,7 @@ struct img_sec { size_t va, off, len; };
 static const char *image_cache_dir(void)
 {
     static const char *const dir = []() -> const char * {   /* once: images are mapped with and without the loader lock */
+        tt::KeepErrno keep_errno;
         std::string d;
         const char *x = getenv("XDG_CACHE_HOME"), *h = getenv("HOME");
         if (x && *x) { mkdir(x, 0700); d = std::string(x) + "/titania"; }
@@ -352,6 +355,9 @@ static const char *image_cache_dir(void)
 
 static void image_cache_trim(const char *dir, uint64_t cap)
 {
+    static bool trim_running;
+    if (__atomic_exchange_n(&trim_running, true, __ATOMIC_ACQ_REL)) return;
+    struct Clear { ~Clear() { __atomic_store_n(&trim_running, false, __ATOMIC_RELEASE); } } clear;
     DIR *dp = opendir(dir);
     if (!dp) return;
     struct ent { std::string name; time_t at; uint64_t sz; };
@@ -361,6 +367,7 @@ static void image_cache_trim(const char *dir, uint64_t cap)
         struct stat st;
         if (fstatat(dirfd(dp), de->d_name, &st, 0) || !S_ISREG(st.st_mode)) continue;
         uint64_t sz = (uint64_t)st.st_blocks * 512;
+        if (!tt::try_vec_grow(v, v.size() + 1) || !tt::try_alloc_probe(strlen(de->d_name) + 1)) { total += sz; continue; }
         v.push_back({ de->d_name, st.st_atime > st.st_mtime ? st.st_atime : st.st_mtime, sz });
         total += sz;
     }
@@ -415,12 +422,13 @@ static int image_cache_open(const char *name, size_t size)
     return fd;
 }
 
-struct img_job { const char *dir; uint64_t fresh, kept; };
-/* a thread of its own: the sync may take seconds, and the program's start does not wait for it */
+struct img_job { const char *dir; uint64_t fresh, kept, trim_cap; bool do_trim; };
+/* a thread of its own: the sync and cache trim may take seconds, and neither program start nor tt_loader_lock waits */
 static void *image_cache_keep(void *arg)
 {
     const img_job j = *(img_job *)arg;
     free(arg);
+    if (j.do_trim) image_cache_trim(j.dir, j.trim_cap);
     char suf_f[32], suf_k[32];
     snprintf(suf_f, sizeof suf_f, "/%016llx.new", (unsigned long long)j.fresh);
     snprintf(suf_k, sizeof suf_k, "/%016llx.img", (unsigned long long)j.kept);
@@ -469,6 +477,8 @@ static int image_cache_map(const char *path, int src, const struct stat *st, con
         name = std::string(dir) + suf;
         fd = image_cache_open(name.c_str(), size);
     }
+    bool created = false;
+    uint64_t trim_cap = 0;
     if (fd < 0) {
         /* lay the image out: headers at 0, every section at its address, holes read as zeros */
         int t;
@@ -505,19 +515,25 @@ static int image_cache_map(const char *path, int src, const struct stat *st, con
         }
         fd = t;   /* the same contents, whichever name won */
         const char *cm = getenv("TITANIA_IMAGE_CACHE_MB");
-        image_cache_trim(dir, (cm ? strtoull(cm, NULL, 0) : 4096ull) << 20);
+        trim_cap = (cm ? strtoull(cm, NULL, 0) : 4096ull) << 20;
+        created = true;
         TT_TRACE("image cache: %s laid out as %s\n", path, name.c_str());
     }
     struct statvfs vs;
     if (fstatvfs(fd, &vs) || (vs.f_flag & ST_NOEXEC)) { close(fd); return 0; }
-    if (!kept)
+    if (!kept) {
+        bool spawned = false;
         if (img_job *job = (img_job *)malloc(sizeof *job)) {
-            *job = { dir, h, kept_hash };
+            *job = { dir, h, kept_hash, trim_cap, created };
             pthread_t t; pthread_attr_t a; pthread_attr_init(&a);
             pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
             if (pthread_create(&t, &a, image_cache_keep, job)) free(job);
+            else spawned = true;
             pthread_attr_destroy(&a);
         }
+        if (created && !spawned && !tt_loader_lock_held())
+            image_cache_trim(dir, trim_cap);
+    }
     static const bool test_mapfail = [] {
         const char *th = getenv("TITANIA_TEST_HOOKS"), *tf = getenv("TITANIA_TEST_IMGCACHE_MAPFAIL");
         return th && !strcmp(th, "1") && tf && !strcmp(tf, "1");
@@ -757,6 +773,7 @@ bool tt_loader_lock_held(void);   /* loader.cpp */
 static DWORD map_errno(int e) { return e == ENOENT || e == ENOTDIR ? (DWORD)ERROR_MOD_NOT_FOUND : tt_errno_to_win(e); }
 tt_module *tt_loader::map_pe(const char *path, DWORD *err)
 {
+    tt::KeepErrno keep_errno;
     image_status = 0;
     int fd;
     do { fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
@@ -839,7 +856,10 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
         size_t off, len = tt_pe_section_bytes(oh->SectionAlignment, sec[i].VirtualSize, sec[i].VirtualAddress, sec[i].SizeOfRawData,
                                               sec[i].PointerToRawData, size, (size_t)st.st_size, &off);
-        if (len) secs.push_back({ sec[i].VirtualAddress, off, len });
+        if (len) {
+            if (!tt::try_vec_grow(secs, secs.size() + 1)) { tt_vm_unmap(base, size); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+            secs.push_back({ sec[i].VirtualAddress, off, len });
+        }
     }
     size_t hdr_len = std::min<size_t>(oh->SizeOfHeaders, (size_t)st.st_size);   /* the rest of SizeOfHeaders: zeros */
     int cached = image_cache_map(path, fd, &st, file, base, size, hdr_len, secs.data(), (int)secs.size());
@@ -892,6 +912,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
 void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags);   /* kernel32_vm.cpp */
 void tt_loader::protect_sections(tt_module *m)
 {
+    tt::KeepErrno keep_errno;
     if (!m->size) return;
     IMAGE_NT_HEADERS_N *nt = nt_headers(m->base);
     IMAGE_SECTION_HEADER *sec = ((IMAGE_SECTION_HEADER*)(void *)((uint8_t *)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader));
