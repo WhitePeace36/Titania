@@ -3493,12 +3493,13 @@ static WINAPI BOOL tt_ImageList_SetImageCount(void *h, UINT n)
     p->atlas_dirty = true;
     return TRUE;
 }
+static inline uint32_t il_div255(uint32_t x) { return (x + 1u + (x >> 8)) >> 8; }
 static uint32_t il_premul(uint32_t px)
 {
     uint32_t a = px >> 24;
-    uint32_t r = (((px >> 16) & 0xFFu) * a) / 255u;
-    uint32_t g = (((px >> 8) & 0xFFu) * a) / 255u;
-    uint32_t b = ((px & 0xFFu) * a) / 255u;
+    uint32_t r = il_div255(((px >> 16) & 0xFFu) * a);
+    uint32_t g = il_div255(((px >> 8) & 0xFFu) * a);
+    uint32_t b = il_div255((px & 0xFFu) * a);
     return (a << 24) | (r << 16) | (g << 8) | b;
 }
 static HANDLE il_create_topdown_dib32(int w, int h, uint32_t **out_bits)
@@ -3989,15 +3990,16 @@ static bool draw_one_dib32(imagelist *p, const image &im, HDC dc, int x, int y, 
                 uint32_t a = sp >> 24, r = (sp >> 16) & 0xFFu, g = (sp >> 8) & 0xFFu, b = sp & 0xFFu;
                 uint32_t gray = (r * 299u + g * 587u + b * 114u + 500u) / 1000u;
                 if (im.has_alpha) {
-                    uint32_t g2 = gray * a / 255u;
+                    uint32_t g2 = il_div255(gray * a);
                     if (style & 0x1000u /* ILD_PRESERVEALPHA */) {
                         drow[col] = (a << 24) | (g2 << 16) | (g2 << 8) | g2;
                     } else {
                         uint32_t da = dp >> 24, dr = (dp >> 16) & 0xFFu, dg = (dp >> 8) & 0xFFu, db = dp & 0xFFu;
-                        uint32_t oa = std::min(255u, a + da * (255u - a) / 255u);
-                        uint32_t or_ = std::min(255u, g2 + dr * (255u - a) / 255u);
-                        uint32_t og = std::min(255u, g2 + dg * (255u - a) / 255u);
-                        uint32_t ob = std::min(255u, g2 + db * (255u - a) / 255u);
+                        uint32_t inv_a = 255u - a;
+                        uint32_t oa = std::min(255u, a + il_div255(da * inv_a));
+                        uint32_t or_ = std::min(255u, g2 + il_div255(dr * inv_a));
+                        uint32_t og = std::min(255u, g2 + il_div255(dg * inv_a));
+                        uint32_t ob = std::min(255u, g2 + il_div255(db * inv_a));
                         drow[col] = (oa << 24) | (or_ << 16) | (og << 8) | ob;
                     }
                 } else {
@@ -4007,15 +4009,16 @@ static bool draw_one_dib32(imagelist *p, const image &im, HDC dc, int x, int y, 
             }
             if (fState & 0x8u /* ILS_ALPHA */) {
                 uint32_t scale = 255u - (frame & 0xFFu);
-                uint32_t a = im.has_alpha ? ((sp >> 24) * scale / 255u) : scale;
-                uint32_t sr = ((sp >> 16) & 0xFFu) * scale / 255u;
-                uint32_t sg = ((sp >> 8) & 0xFFu) * scale / 255u;
-                uint32_t sb_ = (sp & 0xFFu) * scale / 255u;
+                uint32_t a = im.has_alpha ? il_div255((sp >> 24) * scale) : scale;
+                uint32_t sr = il_div255(((sp >> 16) & 0xFFu) * scale);
+                uint32_t sg = il_div255(((sp >> 8) & 0xFFu) * scale);
+                uint32_t sb_ = il_div255((sp & 0xFFu) * scale);
                 uint32_t da = dp >> 24, dr = (dp >> 16) & 0xFFu, dg = (dp >> 8) & 0xFFu, db = dp & 0xFFu;
-                uint32_t oa = std::min(255u, a + da * (255u - a) / 255u);
-                uint32_t or_ = std::min(255u, sr + dr * (255u - a) / 255u);
-                uint32_t og = std::min(255u, sg + dg * (255u - a) / 255u);
-                uint32_t ob = std::min(255u, sb_ + db * (255u - a) / 255u);
+                uint32_t inv_a = 255u - a;
+                uint32_t oa = std::min(255u, a + il_div255(da * inv_a));
+                uint32_t or_ = std::min(255u, sr + il_div255(dr * inv_a));
+                uint32_t og = std::min(255u, sg + il_div255(dg * inv_a));
+                uint32_t ob = std::min(255u, sb_ + il_div255(db * inv_a));
                 drow[col] = (oa << 24) | (or_ << 16) | (og << 8) | ob;
                 continue;
             }
@@ -4025,10 +4028,11 @@ static bool draw_one_dib32(imagelist *p, const image &im, HDC dc, int x, int y, 
                 } else {
                     uint32_t a = sp >> 24, sr = (sp >> 16) & 0xFFu, sg = (sp >> 8) & 0xFFu, sb_ = sp & 0xFFu;
                     uint32_t da = dp >> 24, dr = (dp >> 16) & 0xFFu, dg = (dp >> 8) & 0xFFu, db = dp & 0xFFu;
-                    uint32_t oa = std::min(255u, a + da * (255u - a) / 255u);
-                    uint32_t or_ = std::min(255u, sr + dr * (255u - a) / 255u);
-                    uint32_t og = std::min(255u, sg + dg * (255u - a) / 255u);
-                    uint32_t ob = std::min(255u, sb_ + db * (255u - a) / 255u);
+                    uint32_t inv_a = 255u - a;
+                    uint32_t oa = std::min(255u, a + il_div255(da * inv_a));
+                    uint32_t or_ = std::min(255u, sr + il_div255(dr * inv_a));
+                    uint32_t og = std::min(255u, sg + il_div255(dg * inv_a));
+                    uint32_t ob = std::min(255u, sb_ + il_div255(db * inv_a));
                     if (style & (0x02u /* ILD_BLEND25 */ | 0x04u /* ILD_BLEND50 */)) {
                         or_ = (or_ + dr) / 2u; og = (og + dg) / 2u; ob = (ob + db) / 2u;
                     }
@@ -6841,9 +6845,10 @@ static WINAPI int tt_DrawShadowText(HDC hdc, LPCWSTR pszText, UINT cch, RECT *pr
                         } else {
                             uint32_t a = (acc * 200u + 2550u) / 5100u;
                             if (a > 255u) a = 255u;
-                            uint32_t pr = (sr * a + 127u) / 255u;
-                            uint32_t pg = (sg * a + 127u) / 255u;
-                            uint32_t pb = (sb * a + 127u) / 255u;
+                            uint32_t tr = sr * a + 128u, tg = sg * a + 128u, tb = sb * a + 128u;
+                            uint32_t pr = (tr + (tr >> 8)) >> 8;
+                            uint32_t pg = (tg + (tg >> 8)) >> 8;
+                            uint32_t pb = (tb + (tb >> 8)) >> 8;
                             bits[(size_t)y * (size_t)dw + (size_t)x] = (a << 24) | (pr << 16) | (pg << 8) | pb;
                         }
                     }

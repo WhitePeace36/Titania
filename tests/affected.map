@@ -21827,3 +21827,14 @@ src/mfsinks.cpp                       ^test_h44_p1_dlk_dmus_wl_1440\b
 src/d3drm.cpp                         ^test_h44_p1_dlk_dmus_wl_1440\b
 src/wayland_surface.cpp               ^test_h44_p1_dlk_dmus_wl_1440\b
 tests/test_h44_p1_dlk_dmus_wl_1440.c  ^test_h44_p1_dlk_dmus_wl_1440\b
+# test_h35_p2_perf_abi_mix_1440: Bug Hunt 35 P2 perf/unify/scaling/ABI mix
+src/rtl_tree.cpp                      ^test_h35_p2_perf_abi_mix_1440\b
+src/writewatch.cpp                    ^test_h35_p2_perf_abi_mix_1440\b
+src/user32_pointer.cpp                ^test_h35_p2_perf_abi_mix_1440\b
+src/comctl32.cpp                      ^test_h35_p2_perf_abi_mix_1440\b
+src/gdiplus_text.cpp                  ^test_h35_p2_perf_abi_mix_1440\b
+src/kernel32.cpp                      ^test_h35_p2_perf_abi_mix_1440\b
+src/hbroker.cpp                       ^test_h35_p2_perf_abi_mix_1440\b
+src/ninput.cpp                        ^test_h35_p2_perf_abi_mix_1440\b
+src/url_dll.cpp                       ^test_h35_p2_perf_abi_mix_1440\b
+tests/test_h35_p2_perf_abi_mix_1440.c ^test_h35_p2_perf_abi_mix_1440\b

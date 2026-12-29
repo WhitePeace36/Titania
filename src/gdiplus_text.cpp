@@ -764,27 +764,38 @@ static WINAPI GpStatus tt_GdipMeasureDriverString(GpGraphics *g, const WORD *tex
 /* ================================================================== text outlines */
 namespace {
 /* a glyph's outline (GGO_NATIVE at the reference size) appended to the path at (ox, baseline oy), scaled by k */
-void glyph_path(HDC dc, UINT ch, REAL ox, REAL oy, REAL k, GpPath &p)
+bool glyph_path(HDC dc, UINT ch, REAL ox, REAL oy, REAL k, GpPath &p)
 {
+    const Gdi &f = gdi();
+    if (!f.GetGlyphOutlineW) return true;
     MAT2_ id = { 0x10000, 0, 0, 0x10000 };
-    GLYPHMETRICS_ gm;
-    DWORD sz = gdi().GetGlyphOutlineW(dc, ch, 2 /* GGO_NATIVE */ | 0x100 /* GGO_UNHINTED */, &gm, 0, nullptr, &id);
-    if (sz == 0xffffffff || !sz) return;
-    std::vector<BYTE> buf(sz);
-    if (gdi().GetGlyphOutlineW(dc, ch, 2 | 0x100, &gm, sz, buf.data(), &id) == 0xffffffff) return;
+    GLYPHMETRICS_ gm = {};
+    DWORD sz = f.GetGlyphOutlineW(dc, ch, 2u /* GGO_NATIVE */ | 0x100u /* GGO_UNHINTED */, &gm, 0, nullptr, &id);
+    if (sz == 0xffffffffu || !sz) return true;
+    std::unique_ptr<BYTE[], decltype(&free)> buf((BYTE *)malloc(sz), &free);
+    if (!buf) return false;
+    if (f.GetGlyphOutlineW(dc, ch, 2u | 0x100u, &gm, sz, buf.get(), &id) == 0xffffffffu) return true;
     auto fx = [](const BYTE *q) { int32_t v; memcpy(&v, q, 4); return v / 65536.f; };
     auto pt = [&](const BYTE *q) { return GpPointF{ ox + fx(q) * k, oy - fx(q + 4) * k }; };
+    size_t max_pts = (size_t)(sz / 8u + 2u) * 3u;
+    size_t need_p = 0, need_t = 0;
+    if (!tt::checked_add(p.pts.size(), max_pts, &need_t) ||
+        !tt::checked_mul(need_t, sizeof(GpPointF) + sizeof(BYTE), &need_p) ||
+        !tt::try_alloc_probe(need_p))
+        return false;
+    p.pts.reserve(need_t);
+    p.types.reserve(need_t);
     size_t o = 0;
     while (o + 16 <= sz) {   /* TTPOLYGONHEADER: cb, dwType, pfxStart */
-        DWORD cb; memcpy(&cb, &buf[o], 4);
+        DWORD cb; memcpy(&cb, buf.get() + o, 4);
         if (cb < 16 || o + cb > sz) break;
-        GpPointF start = pt(&buf[o + 8]);
+        GpPointF start = pt(buf.get() + o + 8);
         p.pts.push_back(start); p.types.push_back(PathPointTypeStart);
         GpPointF cur = start;
         size_t c = o + 16;
         while (c + 4 <= o + cb) {
-            WORD type, cpfx; memcpy(&type, buf.data() + c, 2); memcpy(&cpfx, buf.data() + c + 2, 2);
-            const BYTE *q = buf.data() + c + 4;
+            WORD type, cpfx; memcpy(&type, buf.get() + c, 2); memcpy(&cpfx, buf.get() + c + 2, 2);
+            const BYTE *q = buf.get() + c + 4;
             if (c + 4 + 8 * (size_t)cpfx > o + cb) break;
             if (type == 1 /* TT_PRIM_LINE */) {
                 for (WORD i = 0; i < cpfx; i++) { cur = pt(q + 8 * i); p.pts.push_back(cur); p.types.push_back(PathPointTypeLine); }
@@ -810,6 +821,7 @@ void glyph_path(HDC dc, UINT ch, REAL ox, REAL oy, REAL k, GpPath &p)
         p.types.back() |= PathPointTypeCloseSubpath;
         o += cb;
     }
+    return true;
 }
 }
 static WINAPI GpStatus tt_GdipAddPathString(GpPath *path, const WCHAR *s, INT n, const GpFontFamily *fam, INT style, REAL em,
@@ -839,6 +851,8 @@ static WINAPI GpStatus tt_GdipAddPathString(GpPath *path, const WCHAR *s, INT n,
     REAL lineh = tm.tmHeight * k, total = lineh * lines.size();
     INT la = fmt ? fmt->line_align : 0, al = fmt ? fmt->align : 0;
     REAL y0 = rect->Height > 0 ? rect->Y + (la == 1 ? (rect->Height - total) / 2 : la == 2 ? rect->Height - total : 0) : rect->Y;
+    const size_t orig_pts = path->pts.size(), orig_types = path->types.size();
+    const bool orig_newfig = path->newfig;
     path->newfig = true;
     for (size_t li = 0; li < lines.size(); li++) {
         const Line &L = lines[li];
@@ -847,7 +861,12 @@ static WINAPI GpStatus tt_GdipAddPathString(GpPath *path, const WCHAR *s, INT n,
         REAL base = y0 + lineh * li + tm.tmAscent * k;
         for (INT i = L.start; i < L.start + L.len; i++) {
             REAL cx = x + (i > L.start ? adv.p[i - 1] : 0) * k;
-            if (s[i] != ' ' && s[i] != '\t' && s[i] != '\n') glyph_path(fd.dc, s[i], cx, base, k, *path);
+            if (s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && !glyph_path(fd.dc, s[i], cx, base, k, *path)) {
+                path->pts.resize(orig_pts);
+                path->types.resize(orig_types);
+                path->newfig = orig_newfig;
+                return OutOfMemory;
+            }
         }
     }
     path->newfig = true;

@@ -21,6 +21,7 @@
 #include "com.h"
 #include "user.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <float.h>
@@ -30,6 +31,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <algorithm>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 #include <new>
@@ -142,9 +144,6 @@ constexpr DWORD PT_TOUCH_ = 2u;
 constexpr DWORD PT_MOUSE_ = 4u;
 
 constexpr float INVALID_PARAM_FLOAT = FLT_MAX;
-constexpr size_t MAX_ACTIVE_POINTERS   = 256;
-constexpr size_t MAX_BUFFERED_PACKETS  = 4096;
-constexpr size_t MAX_FRAME_ENTRIES     = 4096;
 
 /* ---- Exact Windows ABI structs (pinned for x64 and i386) ---- */
 
@@ -504,7 +503,7 @@ void process_single_packet_locked(InteractionContext *ctx, const POINTER_INFO_ &
             ctx->active_interaction = INTERACTION_ID_NONE_;
         }
         if (!pt) {
-            if (ctx->pointers.size() >= MAX_ACTIVE_POINTERS) return;
+            if (!tt::try_vec_grow(ctx->pointers, ctx->pointers.size() + 1u)) return;
             ctx->pointers.push_back({});
             pt = &ctx->pointers.back();
             pt->id = pi.pointerId;
@@ -534,7 +533,7 @@ void process_single_packet_locked(InteractionContext *ctx, const POINTER_INFO_ &
     if (!pt) {
         /* Tolerate UPDATE without prior DOWN if caller used AddPointerInteractionContext or jumped straight in */
         if (!(flags & POINTER_FLAG_UPDATE_)) return;
-        if (ctx->pointers.size() >= MAX_ACTIVE_POINTERS) return;
+        if (!tt::try_vec_grow(ctx->pointers, ctx->pointers.size() + 1u)) return;
         ctx->pointers.push_back({});
         pt = &ctx->pointers.back();
         pt->id = pi.pointerId;
@@ -1289,7 +1288,7 @@ static WINAPI HRESULT tt_AddPointerInteractionContext(HANDLE interactionContext,
     pthread_mutex_lock(&ctx->lock);
     if (find_pointer(ctx, pointerId)) {
         hr = E_INVALIDARG_;
-    } else if (ctx->pointers.size() >= MAX_ACTIVE_POINTERS) {
+    } else if (!tt::try_vec_grow(ctx->pointers, ctx->pointers.size() + 1u)) {
         hr = E_OUTOFMEMORY_;
     } else {
         PointerTrack pt = {};
@@ -1332,15 +1331,15 @@ static WINAPI HRESULT tt_BufferPointerPacketsInteractionContext(
     if (!interactionContext) return E_HANDLE_;
     if (entriesCount == 0) return E_INVALIDARG_;
     if (!pointerInfo) return E_POINTER_;
-    if (entriesCount > MAX_FRAME_ENTRIES) return (HRESULT)0x80400005u;
 
     size_t bytes = 0;
     if (__builtin_mul_overflow((size_t)entriesCount, sizeof(POINTER_INFO_), &bytes) ||
         !tt_mem_readable(pointerInfo, bytes))
         return E_POINTER_;
 
-    std::vector<POINTER_INFO_> copy(entriesCount);
-    memcpy(copy.data(), pointerInfo, bytes);
+    std::unique_ptr<POINTER_INFO_[]> copy(new (std::nothrow) POINTER_INFO_[entriesCount]);
+    if (!copy) return E_OUTOFMEMORY_;
+    if (!tt_peek_copy(copy.get(), pointerInfo, bytes)) return E_POINTER_;
     for (UINT32 i = 0; i < entriesCount; ++i) {
         if (copy[i].pointerType > 5u) return (HRESULT)0x80400005u;
     }
@@ -1350,7 +1349,9 @@ static WINAPI HRESULT tt_BufferPointerPacketsInteractionContext(
 
     HRESULT hr = S_OK_;
     pthread_mutex_lock(&ctx->lock);
-    if (ctx->buffered.size() + entriesCount > MAX_BUFFERED_PACKETS) {
+    size_t new_n = 0;
+    if (!tt::checked_add(ctx->buffered.size(), (size_t)entriesCount, &new_n) ||
+        !tt::try_vec_grow(ctx->buffered, new_n)) {
         hr = E_OUTOFMEMORY_;
     } else {
         /* Windows BufferPointerPacketsInteractionContext takes newest-first history; append oldest-first */
@@ -1402,13 +1403,14 @@ static WINAPI HRESULT tt_ProcessPointerFramesInteractionContext(
     if (entriesCount == 0 || pointerCount == 0) { ctx->release(); return E_INVALIDARG_; }
     if (!pointerInfo) { ctx->release(); return E_POINTER_; }
 
-    size_t total = 0, bytes = 0;
-    if (__builtin_mul_overflow((size_t)entriesCount, (size_t)pointerCount, &total) ||
-        total > MAX_FRAME_ENTRIES ||
-        __builtin_mul_overflow(total, sizeof(POINTER_INFO_), &bytes)) {
+    UINT32 total32 = 0;
+    size_t bytes = 0;
+    if (__builtin_mul_overflow(entriesCount, pointerCount, &total32) ||
+        __builtin_mul_overflow((size_t)total32, sizeof(POINTER_INFO_), &bytes)) {
         ctx->release();
         return E_INVALIDARG_;
     }
+    size_t total = (size_t)total32;
     if (!tt_mem_readable(pointerInfo, bytes)) {
         ctx->release();
         return E_POINTER_;
@@ -1419,8 +1421,15 @@ static WINAPI HRESULT tt_ProcessPointerFramesInteractionContext(
     void *client_data = nullptr;
 
     {
-        std::vector<POINTER_INFO_> copy(total);
-        memcpy(copy.data(), pointerInfo, bytes);
+        std::unique_ptr<POINTER_INFO_[]> copy(new (std::nothrow) POINTER_INFO_[total]);
+        if (!copy) {
+            ctx->release();
+            return E_OUTOFMEMORY_;
+        }
+        if (!tt_peek_copy(copy.get(), pointerInfo, bytes)) {
+            ctx->release();
+            return E_POINTER_;
+        }
         for (size_t i = 0; i < total; ++i) {
             if (!copy[i].sourceDevice || copy[i].pointerId == 0 || copy[i].pointerType == 0 || copy[i].pointerType > 5u) {
                 ctx->release();

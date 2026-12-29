@@ -31,6 +31,7 @@
 #include "util/runtime_exe.h"
 #include "util/proc_id.h"
 #include "util/open_eintr.h"
+#include "util/keep_errno.h"
 extern bool tt_vm_page_is_private(const void *va);
 extern int tt_console_current_shm_fd(void);
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
@@ -1239,48 +1240,60 @@ bool wait_readable(int s, pid_t pid, uint64_t start)
         if (now_ms() >= until || !peer_runs(pid, start)) return false;
     }
 }
-/* false: errno, 0 when the peer had taken the request and closed without an answer */
-bool recv_answer(int s, pid_t pid, uint64_t start, hb_msg *r, int *fd, void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL)
+/* false: *io_err (0 when the peer had taken the request and closed without an answer); preserves caller errno */
+bool recv_answer(int s, pid_t pid, uint64_t start, hb_msg *r, int *fd, int *io_err = NULL, void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL)
 {
+    tt::KeepErrno keep_errno;
     if (!wait_readable(s, pid, start)) {
         /* given up: from here on it cannot answer (it undoes what it did: thread_op, undo); what it had answered counts */
         shutdown(s, SHUT_RDWR);
         const bool ok = recv_msg(s, r, fd, NULL, NULL, NULL, MSG_DONTWAIT, extra, extra_len, extra_got);
-        errno = EAGAIN;
+        if (io_err) *io_err = ok ? 0 : EAGAIN;
         return ok;
     }
     errno = 0;
-    if (recv_msg(s, r, fd, NULL, NULL, NULL, MSG_DONTWAIT, extra, extra_len, extra_got)) return true;
+    if (recv_msg(s, r, fd, NULL, NULL, NULL, MSG_DONTWAIT, extra, extra_len, extra_got)) {
+        if (io_err) *io_err = 0;
+        return true;
+    }
     /* closed with the request unread is ECONNRESET, but the kernel shows the end a moment before that error */
-    if (int e = 0; !errno) { socklen_t l = sizeof e; if (!getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &l)) errno = e; }
+    int err = errno;
+    if (!err) { int e = 0; socklen_t l = sizeof e; if (!getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &l)) err = e; }
+    if (io_err) *io_err = err;
     return false;
 }
 /* RB6-3 & MULTI-9: fixed CLOCK_MONOTONIC deadline across EINTR (signals never restart the timeout)
  * and 250 ms peer_runs checks so a SIGSTOPped owner fails promptly instead of stalling 5 s. */
-bool recv_win(int s, int timeout_ms, pid_t pid, uint64_t start, hb_msg *r, int *fd, void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL)
+bool recv_win(int s, int timeout_ms, pid_t pid, uint64_t start, hb_msg *r, int *fd, int *io_err = NULL, void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL)
 {
+    tt::KeepErrno keep_errno;
     const uint64_t until = now_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0);
     int step_cap = 25;   /* catch a peer SIGSTOPped mid-connect in 25 ms instead of stalling 250 ms */
     for (;;) {
         const uint64_t now = now_ms();
-        if (now >= until) { errno = EAGAIN; return false; }
+        if (now >= until) { if (io_err) *io_err = EAGAIN; return false; }
         const uint64_t rem = until - now;
         const int step = rem > (uint64_t)step_cap ? step_cap : (int)rem;
         const int k = tt_poll_fd_eintr(s, POLLIN, step);
-        if (k < 0) return false;
+        if (k < 0) { if (io_err) *io_err = errno; return false; }
         if (k > 0) break;
-        if (now_ms() >= until || !peer_runs(pid, start)) { errno = EAGAIN; return false; }
+        if (now_ms() >= until || !peer_runs(pid, start)) { if (io_err) *io_err = EAGAIN; return false; }
         step_cap = WAIT_STEP_MS;
     }
     errno = 0;
-    if (recv_msg(s, r, fd, NULL, NULL, NULL, MSG_DONTWAIT, extra, extra_len, extra_got)) return true;
-    if (int e = 0; !errno) { socklen_t l = sizeof e; if (!getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &l)) errno = e; }
+    if (recv_msg(s, r, fd, NULL, NULL, NULL, MSG_DONTWAIT, extra, extra_len, extra_got)) {
+        if (io_err) *io_err = 0;
+        return true;
+    }
+    int err = errno;
+    if (!err) { int e = 0; socklen_t l = sizeof e; if (!getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &l)) err = e; }
+    if (io_err) *io_err = err;
     return false;
 }
-/* A thread call that failed (errno of recv_answer) because its process ended after it had taken the request: the call may be
+/* A thread call that failed (io_err of recv_answer) because its process ended after it had taken the request: the call may be
  * what ended it, so it has worked. Bug: CreateRemoteThread of a thread that calls ExitProcess failed when the end was faster
  * than the answer */
-bool ended_by_it(int op) { return !errno && (op == TT_MT_RESUME || op == TT_MT_TERMINATE || op == TTX_RESUME_ALL || op == TTX_APC || ttx_anyway((uint32_t)op)); }
+bool ended_by_it(int op, int err) { return !err && (op == TT_MT_RESUME || op == TT_MT_TERMINATE || op == TTX_RESUME_ALL || op == TTX_APC || ttx_anyway((uint32_t)op)); }
 /* After the answer: the other side still holds what it handed over, until it closes the connection. For those calls whose
  * caller may rely on the last close (limits as in recv_answer). Bug: a file taken out of a process with
  * DUPLICATE_CLOSE_SOURCE and closed could not be opened with share mode 0 for a moment. */
@@ -1342,9 +1355,11 @@ bool connect_thread_op(int s, pid_t pid, uint64_t start, bool once, int step = 1
     }
 }
 /* a call on a thread of process pid (HB_THREAD, HB_TTHREAD), its CONTEXT in ctx, for TT_MT_GETCTX the answer's too. 0 or, without an
- * answer, a Win32 error (errno: recv_answer; a process that cannot be reached is ending or gone: ERROR_ACCESS_DENIED) */
-DWORD thread_call(pid_t pid, hb_msg &m, void *ctx, size_t len, bool once, hb_msg *r)
+ * answer, a Win32 error (*io_err: recv_answer; a process that cannot be reached is ending or gone: ERROR_ACCESS_DENIED) */
+DWORD thread_call(pid_t pid, hb_msg &m, void *ctx, size_t len, bool once, hb_msg *r, int *io_err = NULL)
 {
+    tt::KeepErrno keep_errno;
+    if (io_err) *io_err = 0;
     m.status = HB_KEEP;
     for (;;) {
         uint64_t start = 0;
@@ -1352,14 +1367,16 @@ DWORD thread_call(pid_t pid, hb_msg &m, void *ctx, size_t len, bool once, hb_msg
         const bool kept = s >= 0;
         if (!kept) {
             s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-            if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
+            if (s < 0) { if (io_err) *io_err = errno ? errno : ENOMEM; return ERROR_NOT_ENOUGH_MEMORY; }
             start = tt_proc_start(pid);
-            if (!connect_thread_op(s, pid, start, once)) { close(s); errno = ENOTCONN; return ERROR_ACCESS_DENIED; }
+            if (!connect_thread_op(s, pid, start, once)) { close(s); if (io_err) *io_err = ENOTCONN; return ERROR_ACCESS_DENIED; }
         }
         int fd = -1;
         /* R2: the request and its CONTEXT in one record (two records failed when we were preempted between them) */
-        bool ok = send_msg(s, m, -1, ctx, len, once ? WAIT_STEP_MS : 5000) && recv_answer(s, pid, start, r, &fd);
-        const int e = errno;
+        int e = 0;
+        bool ok = send_msg(s, m, -1, ctx, len, once ? WAIT_STEP_MS : 5000);
+        if (!ok) e = errno;
+        else ok = recv_answer(s, pid, start, r, &fd, &e);
         if (fd >= 0) close(fd);
         bool cut = false;
         if (ok && !r->status && m.handle == TT_MT_GETCTX) {
@@ -1372,26 +1389,30 @@ DWORD thread_call(pid_t pid, hb_msg &m, void *ctx, size_t len, bool once, hb_msg
         if (ok && !cut) { idle_put(pid, start, s); return 0; }
         close(s);
         if (kept && (e == ECONNRESET || e == EPIPE)) continue;   /* it had closed this one: not carried out */
-        errno = cut ? EIO : e;
+        if (io_err) *io_err = cut ? EIO : e;
         return ERROR_ACCESS_DENIED;
     }
 }
 int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *keep = NULL, bool *transport_err = NULL,
-         void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL, const void *req = NULL, size_t req_len = 0, int again = 0)
+         void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL, const void *req = NULL, size_t req_len = 0, int again = 0, int *io_err_out = NULL)
 {
+    tt::KeepErrno keep_errno;
     *reply_fd = -1;   /* callers close it on every path, also when no reply came */
     if (transport_err) *transport_err = false;
+    if (io_err_out) *io_err_out = 0;
     const bool win = m.op == HB_WININFO || m.op == HB_WINPRESENT || m.op == HB_WINMSG || m.op == HB_WINEMBED || m.op == HB_WINASK;
     const bool ask = (m.op == HB_VM || m.op == HB_WININFO) && (m.flags & HB_KEEP);
     const int win_to = (win && (m.flags & 1)) ? 200 : 5000;
     uint64_t start = 0;
     if (int s = ask ? idle_take(pid, &start) : -1; s >= 0) {
-        const bool ok = send_msg(s, m, fd, NULL, 0, win ? win_to : 5000) && (win ? recv_win(s, win_to, pid, start, reply, reply_fd, extra, extra_len, extra_got)
-                                                   : recv_answer(s, pid, start, reply, reply_fd, extra, extra_len, extra_got));
-        const int e = errno;
+        int e = 0;
+        bool ok = send_msg(s, m, fd, NULL, 0, win ? win_to : 5000);
+        if (!ok) e = errno;
+        else ok = win ? recv_win(s, win_to, pid, start, reply, reply_fd, &e, extra, extra_len, extra_got)
+                      : recv_answer(s, pid, start, reply, reply_fd, &e, extra, extra_len, extra_got);
         if (ok) { idle_put(pid, start, s); return reply->status; }
         close(s);
-        if (e == EAGAIN) { if (transport_err) *transport_err = true; return win ? 1460 : 109; }   /* no answer; else: it had closed this one */
+        if (e == EAGAIN) { if (transport_err) *transport_err = true; if (io_err_out) *io_err_out = e; return win ? 1460 : 109; }   /* no answer; else: it had closed this one */
     }
     start = tt_proc_start(pid);
     sockaddr_un a; socklen_t al = addr_of(pid, start, &a);
@@ -1453,13 +1474,15 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     if (send_delay) usleep((useconds_t)send_delay * 1000);
     int send_to = conn_to, recv_to = win_to;
     if (brief) { long l = left_ms(); if (l <= 0) { close(s); if (transport_err) *transport_err = true; return 1460; } send_to = recv_to = (int)l; }
+    int io_err = 0;
     bool ok = send_msg(s, m, fd, req, req_len, send_to);
-    if (ok) {
+    if (!ok) {
+        io_err = errno;
+    } else {
         if (brief) { long l = left_ms(); recv_to = l > 0 ? (int)l : 0; }
-        ok = win ? recv_win(s, recv_to, pid, start, reply, reply_fd, extra, extra_len, extra_got)
-                 : recv_answer(s, pid, start, reply, reply_fd, extra, extra_len, extra_got);
+        ok = win ? recv_win(s, recv_to, pid, start, reply, reply_fd, &io_err, extra, extra_len, extra_got)
+                 : recv_answer(s, pid, start, reply, reply_fd, &io_err, extra, extra_len, extra_got);
     }
-    int io_err = ok ? 0 : errno;
     if (ok && (m.op == HB_PUT || m.op == HB_GET || m.op == HB_KMT || m.op == HB_DEBUG || m.op == HB_USEROBJ)) wait_end(s, pid, start);
     if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; }
     else if (ask && ok) idle_put(pid, start, s);
@@ -1469,9 +1492,9 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     if (!win && (io_err == ECONNRESET || io_err == EPIPE) && again < 50 && peer_runs(pid, start) &&
         exe_matches_runtime(pid) == 1) {
         usleep(1000);
-        return call(pid, m, fd, reply, reply_fd, keep, transport_err, extra, extra_len, extra_got, req, req_len, again + 1);
+        return call(pid, m, fd, reply, reply_fd, keep, transport_err, extra, extra_len, extra_got, req, req_len, again + 1, io_err_out);
     }
-    if (!ok) { if (transport_err) *transport_err = true; errno = io_err; return win && (io_err == EAGAIN || io_err == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */; }
+    if (!ok) { if (transport_err) *transport_err = true; if (io_err_out) *io_err_out = io_err; return win && (io_err == EAGAIN || io_err == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */; }
     return reply->status;
 }
 }
@@ -1776,6 +1799,7 @@ static bool peer_dead_on_err(pid_t pid, bool transport_err)
  * with 0x08 (HB_PUT_MAX_ALLOWED), access carries source have|have_sacl and max_imp_cap carries caller imp cap. */
 uint32_t tt_hbroker_put_checked(pid_t pid, HANDLE h, DWORD access, uint8_t hflags, DWORD check_desired, DWORD max_imp_cap, DWORD *err)
 {
+    tt::KeepErrno keep_errno;
     tt_hb_peer_dead = false;
     hb_msg m = {}; int fd; std::string path;
     if (!tt_object_export(h, &m.e, &fd, &path)) {
@@ -1821,6 +1845,7 @@ uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *
 /* another process's handle as a new object here (with its granted access & flags), or NULL with *err */
 tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *access, DWORD *err, uint8_t *hflags)
 {
+    tt::KeepErrno keep_errno;
     tt_hb_peer_dead = false;
     hb_msg m = {}; m.op = HB_GET; m.handle = handle; m.flags = close_source ? 2 : 0;
     hb_msg r; int fd; bool terr = false;
@@ -1852,6 +1877,7 @@ tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *
 }
 static bool hbroker_close_impl(pid_t pid, uint32_t handle, uint8_t flags, DWORD *err)
 {
+    tt::KeepErrno keep_errno;
     tt_hb_peer_dead = false;
     hb_msg m = {}; m.op = HB_CLOSE; m.handle = handle; m.flags = flags;
     hb_msg r; int fd; bool terr = false;
@@ -1872,6 +1898,7 @@ bool tt_hbroker_close_force(pid_t pid, uint32_t handle, DWORD *err) { return hbr
 bool tt_hbroker_userobj_put(pid_t pid, uint32_t access, uint32_t hflags, const void *wire, size_t wire_len,
                             int sd_fd, uint32_t *out_handle, DWORD *err)
 {
+    tt::KeepErrno keep_errno;
     tt_hb_peer_dead = false;
     if (wire_len > sizeof(hb_msg::path)) { *err = ERROR_INVALID_PARAMETER; return false; }
     hb_msg m = {};
@@ -1891,6 +1918,7 @@ bool tt_hbroker_userobj_put(pid_t pid, uint32_t access, uint32_t hflags, const v
 bool tt_hbroker_userobj_get(pid_t pid, uint32_t handle, bool close_source, void *wire_out, size_t wire_cap,
                             int *sd_fd_out, uint32_t *out_access, uint32_t *out_hflags, DWORD *err)
 {
+    tt::KeepErrno keep_errno;
     tt_hb_peer_dead = false;
     if (sd_fd_out) *sd_fd_out = -1;
     hb_msg m = {};
@@ -1918,6 +1946,7 @@ bool tt_hbroker_userobj_get(pid_t pid, uint32_t handle, bool close_source, void 
  * present into it (the connected socket, -1 on failure); the answer is copied to out in both cases */
 int tt_hbroker_console_fd(pid_t pid, DWORD *err_out)
 {
+    tt::KeepErrno keep_errno;
     hb_msg m = {}; m.op = HB_CONSOLE;
     hb_msg r; int fd = -1;
     int err = call(pid, m, -1, &r, &fd);
@@ -1985,6 +2014,7 @@ int tt_hbroker_window_messages(pid_t pid, bool enumerate, int *err)
 /* a call on the primary thread of process pid (our child): 0 or a Win32 error; c: in for SETCTX, in (flags) and out for GETCTX */
 DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out)
 {
+    tt::KeepErrno keep_errno;
     hb_msg m = {}; m.op = HB_THREAD; m.handle = (uint32_t)op; m.flags = arg;
     bool has_ctx = op == TT_MT_GETCTX || op == TT_MT_SETCTX;
     if (has_ctx) m.access = TT_64 ? 0x8664u : 0x14Cu;
@@ -1992,8 +2022,9 @@ DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out)
     const size_t len = has_ctx ? tt_ctx_len(c) : 0;
     if (has_ctx) memcpy(tmp, c, len);
     hb_msg r = {};
-    DWORD err = thread_call(pid, m, tmp, len, false, &r);
-    if (err && op == TT_MT_TERMINATE && ended_by_it(op)) err = 0;   /* (TT_MT_RESUME: tt_rthread_suspend) */
+    int io_err = 0;
+    DWORD err = thread_call(pid, m, tmp, len, false, &r, &io_err);
+    if (err && op == TT_MT_TERMINATE && ended_by_it(op, io_err)) err = 0;   /* (TT_MT_RESUME: tt_rthread_suspend) */
     if (err || (err = (DWORD)r.status)) return err;
     if (op == TT_MT_GETCTX) { DWORD f = c->ContextFlags; memcpy(c, tmp, len); c->ContextFlags = f; }
     *out = r.handle;
@@ -2002,6 +2033,7 @@ DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out)
 /* the embed channel for our window child, a child of another process's window parent (xembed.cpp), -1 on failure */
 static int window_embed(pid_t pid, uint32_t child, uint32_t parent, uint32_t via)
 {
+    tt::KeepErrno keep_errno;
     hb_msg m = {}; m.op = HB_WINEMBED; m.handle = child; m.access = parent;
     if (via) { m.flags = 2; memcpy(m.path, &via, sizeof via); }
     hb_msg r; int fd, s = -1;
@@ -2022,6 +2054,7 @@ static int window_embed(pid_t pid, uint32_t child, uint32_t parent, uint32_t via
 DWORD tt_hbroker_tthread(pid_t pid, DWORD tid, int op, DWORD arg, void *ctx, uint32_t ctx_size, uint32_t machine, DWORD *out,
                          tt_rthread_info *info, tt_rthread_ent *list, uint32_t *n)
 {
+    tt::KeepErrno keep_errno;
     bool has_ctx = op == TT_MT_GETCTX || op == TT_MT_SETCTX;
     if (has_ctx && (!ctx || ctx_size > 2048)) return ERROR_INVALID_PARAMETER;
     bool brief = (op == TT_MT_INFO && arg == 1);
@@ -2036,8 +2069,9 @@ DWORD tt_hbroker_tthread(pid_t pid, DWORD tid, int op, DWORD arg, void *ctx, uin
     tt::Malloc<uint8_t> tmp(has_ctx ? (uint8_t *)malloc(ctx_size ? ctx_size : 1) : nullptr);
     if (has_ctx && !tmp) return ERROR_NOT_ENOUGH_MEMORY;
     if (has_ctx) memcpy(tmp.get(), ctx, ctx_size);
-    DWORD err = thread_call(pid, m, tmp.get(), has_ctx ? ctx_size : 0, brief, &r);
-    if (err && ended_by_it(op)) { err = 0; r = {}; r.handle = op == TT_MT_RESUME; }   /* (a thread that did it was suspended once) */
+    int io_err = 0;
+    DWORD err = thread_call(pid, m, tmp.get(), has_ctx ? ctx_size : 0, brief, &r, &io_err);
+    if (err && ended_by_it(op, io_err)) { err = 0; r = {}; r.handle = op == TT_MT_RESUME; }   /* (a thread that did it was suspended once) */
     if (err || (err = (DWORD)r.status)) return err;
     if (op == TT_MT_GETCTX) { DWORD f; memcpy(&f, (uint8_t *)ctx + (machine == 0x8664u ? 0x30 : 0), 4); memcpy(ctx, tmp.get(), ctx_size); memcpy((uint8_t *)ctx + (machine == 0x8664u ? 0x30 : 0), &f, 4); }
     if (out) *out = r.handle;
@@ -2054,6 +2088,7 @@ DWORD tt_hbroker_tthread(pid_t pid, DWORD tid, int op, DWORD arg, void *ctx, uin
 /* a value of thread tid of process pid (remote_thread.h): 0 or an NTSTATUS */
 LONG tt_hbroker_thread_value(pid_t pid, DWORD tid, bool set, uint32_t what, std::string &data)
 {
+    tt::KeepErrno keep_errno;
     hb_msg m = {}; m.op = HB_TTHREAD; m.handle = set ? TTX_THREAD_SET : TTX_THREAD_GET; m.flags = tid;
     hb_tt q = { tt_process_il(), what };
     memcpy(m.path, &q, sizeof q);
@@ -2069,15 +2104,17 @@ LONG tt_hbroker_thread_value(pid_t pid, DWORD tid, bool set, uint32_t what, std:
 /* a TTX_* call: 0 or a Win32 error; *asked: it has the request, but we gave up waiting for the answer (recv_answer) */
 static DWORD tthread_ext(pid_t pid, int op, DWORD tid, const hb_apc *apc, bool *asked = NULL)
 {
+    tt::KeepErrno keep_errno;
     hb_msg m = {}; m.op = HB_TTHREAD; m.handle = (uint32_t)op; m.flags = tid; m.access = TT_64 ? 0x8664u : 0x14Cu;
     hb_tt q = { tt_process_il(), 0 };
     memcpy(m.path, &q, sizeof q);
     if (apc) memcpy(m.path + sizeof q, apc, sizeof *apc);
     hb_msg r; int fd;
     bool lost = false;
-    DWORD err = (DWORD)call(pid, m, -1, &r, &fd, NULL, &lost);
-    if (asked) *asked = lost && err == 109 && errno == EAGAIN;
-    if (lost && err == 109 && ended_by_it(op)) { lost = false; err = 0; }
+    int io_err = 0;
+    DWORD err = (DWORD)call(pid, m, -1, &r, &fd, NULL, &lost, NULL, 0, NULL, NULL, 0, 0, &io_err);
+    if (asked) *asked = lost && err == 109 && io_err == EAGAIN;
+    if (lost && err == 109 && ended_by_it(op, io_err)) { lost = false; err = 0; }
     if (fd >= 0) close(fd);
     return lost ? ERROR_ACCESS_DENIED : err;
 }
@@ -2098,6 +2135,7 @@ DWORD tt_hbroker_queue_apc(pid_t pid, DWORD tid, void *fn, ULONG_PTR a1, ULONG_P
 /* a debugger's request to process pid (debugapi.cpp): op, arg, the port in fd (-1: none); *out: the answer */
 DWORD tt_hbroker_debug(pid_t pid, int op, uint32_t arg, int fd, uint32_t *out)
 {
+    tt::KeepErrno keep_errno;
     hb_msg m = {}; m.op = HB_DEBUG; m.handle = (uint32_t)op; m.flags = arg;
     uint32_t il = tt_process_il(); memcpy(m.path, &il, sizeof il);
     hb_msg r; int rfd;
@@ -2111,6 +2149,7 @@ DWORD tt_hbroker_debug(pid_t pid, int op, uint32_t arg, int fd, uint32_t *out)
  * *out 0 (in it) or 1 (broke away), else a Win32 error. life (-1 before): the child's lifeline of that job, to be passed on */
 DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uint32_t *out, int *life)
 {
+    tt::KeepErrno keep_errno;
     hb_msg m = {}; m.op = HB_JOB; m.handle = id; m.flags = flags; m.access = (uint32_t)child;
     hb_msg r; int rfd;
     DWORD err = (DWORD)call(holder, m, -1, &r, &rfd);
@@ -2124,6 +2163,7 @@ DWORD tt_hbroker_job(pid_t holder, uint32_t id, pid_t child, uint32_t flags, uin
  * answer; false: it is gone, or does not know the job or us */
 bool tt_hbroker_job_ask(pid_t holder, uint32_t id, uint32_t op, uint32_t arg, int fd, void *io, size_t n, uint32_t *st, int *life)
 {
+    tt::KeepErrno keep_errno;
     hb_msg m = {}; m.op = HB_JOB; m.handle = id; m.flags = op; m.access = arg;
     if (n > sizeof m.path) return false;
     if (n) memcpy(m.path, io, n);
@@ -2140,6 +2180,7 @@ bool tt_hbroker_job_ask(pid_t holder, uint32_t id, uint32_t op, uint32_t arg, in
  * the flag ended at once, and the members lived on). One that is stopped has it in its queue, where it counts as open too */
 bool tt_hbroker_job_lifeline(pid_t pid, int fd)
 {
+    tt::KeepErrno keep_errno;
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (s < 0) return false;
     hb_msg m = {}; m.op = HB_JOB; m.flags = JOB_LIFELINE;
@@ -2174,6 +2215,7 @@ void tt_hbroker_forget(pid_t pid)
 /* a memory call in process pid (TT_VM_*, include/titania.h) */
 DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type, DWORD prot, uint64_t hi, uint64_t *out, tt_vm_mbi *mbi, NTSTATUS *ntst_out, uint64_t *out_size)
 {
+    tt::KeepErrno keep_errno;
     static_assert(sizeof(hb_vm) <= sizeof(((hb_msg *)0)->path), "HB_VM in the message");
     DWORD il = tt_process_il();
     /* test hook: a sender that claims a level it does not have (the receiver caps a child's claim at what it recorded) */
@@ -2338,6 +2380,7 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
 /* remote MemoryMappedFilenameInformation (TT_VM_MAPPED_NAME): returns 0 + UTF-8 NT path, or exact NTSTATUS */
 NTSTATUS tt_hbroker_vm_mapped_name(pid_t pid, uint64_t addr, std::string *out_utf8)
 {
+    tt::KeepErrno keep_errno;
     hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_MAPPED_NAME; m.flags = 4u /* fast connect */ | HB_KEEP;
     m.access = TT_64 ? 0x8664u : 0x14Cu;
     hb_vm q = {}; q.addr = addr; q.il = tt_process_il();
@@ -2365,6 +2408,7 @@ NTSTATUS tt_hbroker_vm_mapped_name(pid_t pid, uint64_t addr, std::string *out_ut
 /* remote MemoryRegionInformation (TT_VM_REGION): returns 0 + 64-bit region info, or exact NTSTATUS */
 NTSTATUS tt_hbroker_vm_region(pid_t pid, uint64_t addr, tt_vm_region *out_region)
 {
+    tt::KeepErrno keep_errno;
     hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_REGION; m.flags = 4u /* fast connect */ | HB_KEEP;
     m.access = TT_64 ? 0x8664u : 0x14Cu;
     hb_vm q = {}; q.addr = addr; q.il = tt_process_il();
@@ -2391,6 +2435,7 @@ NTSTATUS tt_hbroker_vm_map_view(pid_t pid, int fd, uint64_t sec_size, DWORD sec_
                                 uint64_t *base, uint64_t *size, uint64_t commit, uint64_t hi,
                                 DWORD alloc_type, DWORD view_prot, DWORD access)
 {
+    tt::KeepErrno keep_errno;
     if (fd < 0) return (NTSTATUS)0xC0000008;
     hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_MAP_VIEW; m.access = TT_64 ? 0x8664u : 0x14Cu;
     hb_vm q = {}; q.addr = base ? *base : 0; q.size = size ? *size : 0; q.hi = hi; q.il = tt_process_il();
@@ -2423,6 +2468,7 @@ NTSTATUS tt_hbroker_vm_map_view(pid_t pid, int fd, uint64_t sec_size, DWORD sec_
 /* Remote NtUnmapViewOfSection via handle broker. */
 NTSTATUS tt_hbroker_vm_unmap_view(pid_t pid, uint64_t addr)
 {
+    tt::KeepErrno keep_errno;
     hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_UNMAP_VIEW; m.access = TT_64 ? 0x8664u : 0x14Cu;
     hb_vm q = {}; q.addr = addr; q.il = tt_process_il();
     static const int claim = test_delay("TITANIA_TEST_HB_CLAIM_IL");
@@ -2444,6 +2490,7 @@ NTSTATUS tt_hbroker_vm_unmap_view(pid_t pid, uint64_t addr)
 /* the primary token of process pid, a copy (spawn.cpp: PROC_THREAD_ATTRIBUTE_PARENT_PROCESS; security.cpp: OpenProcessToken), or NULL */
 tt_object *tt_hbroker_process_token(pid_t pid, bool query_only)
 {
+    tt::KeepErrno keep_errno;
     extern tt_object *tt_token_import_fd(int fd, uint32_t size);
     hb_msg m = {}; m.op = HB_VM; m.handle = VM_TOKEN; m.flags = 4u /* fast connect */ | HB_KEEP; m.access = TT_64 ? 0x8664u : 0x14Cu;
     hb_vm q = {}; q.il = tt_process_il(); q.prot = query_only ? 1u : 0u;
@@ -2460,6 +2507,7 @@ DWORD tt_hbroker_note_write(pid_t pid, uint64_t addr, uint64_t size)
 /* a process setting in process pid (TT_VM_PINFO) */
 LONG tt_hbroker_pinfo(pid_t pid, bool set, int cls, uint8_t d[24], bool *reached)
 {
+    tt::KeepErrno keep_errno;
     hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_PINFO; m.flags = 4u /* fast connect */ | (set ? 0u : HB_KEEP); m.access = TT_64 ? 0x8664u : 0x14Cu;
     /* stopped as a whole (from Linux, SIGSTOP): its broker cannot answer, not asked (review 248 R-M1; a stop that
      * comes after this costs one wait) */
@@ -2479,6 +2527,7 @@ LONG tt_hbroker_pinfo(pid_t pid, bool set, int cls, uint8_t d[24], bool *reached
 __thread bool tt_hb_vm_noanswer;
 const uint64_t *tt_hbroker_vm_gen(pid_t pid)
 {
+    tt::KeepErrno keep_errno;
     hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_GEN; m.flags = 4u /* fast connect */ | HB_KEEP; m.access = TT_64 ? 0x8664u : 0x14Cu;
     hb_vm q = {}; q.il = tt_process_il();
     memcpy(m.path, &q, sizeof q);
@@ -2497,6 +2546,7 @@ int tt_hbroker_window_embed(pid_t pid, uint32_t child, uint32_t parent) { return
  * under parent, and is child a child of parent there? (1 s at most: asked on our listener thread) */
 bool tt_hbroker_embed_asked(pid_t pid, uint64_t start, uint32_t child, uint32_t parent)
 {
+    tt::KeepErrno keep_errno;
     if (tt_proc_start(pid) != start) return false;
     hb_msg m = {}; m.op = HB_WINASK; m.handle = child; m.access = parent;
     hb_msg r; int fd;
@@ -2509,6 +2559,7 @@ int tt_hbroker_window_embed_via(pid_t pid, uint32_t child, uint32_t parent, uint
 tt_object *tt_hbroker_kmt_fetch(pid_t pid, uint64_t expected_start, uint32_t is_global, uint32_t handle,
                                 uint32_t want_kind, uint64_t prefix_hash, const char *canon_name)
 {
+    tt::KeepErrno keep_errno;
     if (pid <= 0 || pid == getpid() || !expected_start || tt_proc_start(pid) != expected_start) return nullptr;
     hb_msg m = {};
     m.op = HB_KMT;

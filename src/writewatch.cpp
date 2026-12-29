@@ -21,6 +21,9 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#define TT_NOSP __attribute__((no_stack_protector))
+extern "C" WINAPI DWORD tt_ntstatus_to_dos_error_ms(NTSTATUS s);
+
 namespace {
 pthread_mutex_t ww_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Canonical lock order: mem_lock -> ww_op_stripes[0..63] (ascending) -> ww_lock.
@@ -321,7 +324,7 @@ void tt_write_watch_on_protect(void *addr, size_t size)
     });
 }
 
-static NTSTATUS ww_check_process(HANDLE process)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS ww_check_process_slow(HANDLE process)
 {
     tt::Ref r; DWORD rights = 0;
     if (NTSTATUS st = tt_nt_ref_rights(process, TT_OBJ_PROCESS, r, &rights)) return st;
@@ -330,7 +333,7 @@ static NTSTATUS ww_check_process(HANDLE process)
     return 0;
 }
 
-static bool ww_page_bounds(void *base, SIZE_T size, uintptr_t *lo, uintptr_t *hi)
+static inline bool ww_page_bounds(void *base, SIZE_T size, uintptr_t *lo, uintptr_t *hi)
 {
     if (!size) return false;
     uintptr_t raw = (uintptr_t)base;
@@ -548,23 +551,10 @@ bool tt_write_watch_copy_no_trigger(void *dst, const void *src, size_t len)
     }
 }
 
-static WINAPI NTSTATUS tt_NtGetWriteWatch(HANDLE process, ULONG flags, void *base, SIZE_T size,
-                                          void **addrs, ULONG_PTR *count, ULONG *gran)
+static WINAPI __attribute__((noinline)) NTSTATUS nt_get_write_watch_body(ULONG flags, uintptr_t a, uintptr_t e, size_t max_out,
+                                                                         void **addrs, ULONG_PTR *count, ULONG *gran)
 {
     constexpr NTSTATUS ST_ACC_VIOL = (NTSTATUS)0xC0000005, ST_BAD_PARAM = (NTSTATUS)0xC000000D;
-    NTSTATUS pst = ST_ACC_VIOL;
-    if (!tt_probe_write_range(count, sizeof(ULONG_PTR), &pst)) return pst;
-    if (!tt_probe_write_range(gran, sizeof(ULONG), &pst)) return pst;
-    if (NTSTATUS st = ww_check_process(process)) return st;
-    ULONG_PTR want = 0;
-    if (!tt_poke_copy(&want, count, sizeof want)) return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACC_VIOL;
-    if ((flags & ~1u /* WRITE_WATCH_FLAG_RESET */) || !size || !want) return ST_BAD_PARAM;
-    if (want > SIZE_MAX / sizeof(void *)) return ST_ACC_VIOL;
-    if (!tt_probe_write_range(addrs, want * sizeof(void *), &pst)) return pst;
-    uintptr_t a = 0, e = 0;
-    if (!ww_page_bounds(base, size, &a, &e)) return ST_BAD_PARAM;
-    size_t max_out = (size_t)((e - a) >> 12);
-    if (want < max_out) max_out = (size_t)want;
     void *sbuf[128];
     void **staged = max_out <= 128 ? sbuf : (void **)malloc(max_out * sizeof(void *));
     if (!staged) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
@@ -662,12 +652,32 @@ done_scan_unlocked:
     return 0;
 }
 
-static WINAPI NTSTATUS tt_NtResetWriteWatch(HANDLE process, void *base, SIZE_T size)
+static WINAPI TT_NOSP NTSTATUS tt_NtGetWriteWatch(HANDLE process, ULONG flags, void *base, SIZE_T size,
+                                                  void **addrs, ULONG_PTR *count, ULONG *gran)
 {
-    constexpr NTSTATUS ST_BAD_PARAM = (NTSTATUS)0xC000000D;
-    if (NTSTATUS st = ww_check_process(process)) return st;
+    constexpr NTSTATUS ST_ACC_VIOL = (NTSTATUS)0xC0000005, ST_BAD_PARAM = (NTSTATUS)0xC000000D;
+    NTSTATUS pst = ST_ACC_VIOL;
+    if (!tt_probe_write_range(count, sizeof(ULONG_PTR), &pst)) return pst;
+    if (!tt_probe_write_range(gran, sizeof(ULONG), &pst)) return pst;
+    if (process != (HANDLE)(LONG_PTR)-1) {
+        if (NTSTATUS st = ww_check_process_slow(process)) return st;
+    }
+    ULONG_PTR want = 0;
+    if (!tt_poke_copy(&want, count, sizeof want)) return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACC_VIOL;
+    if ((flags & ~1u /* WRITE_WATCH_FLAG_RESET */) || !size || !want) return ST_BAD_PARAM;
+    if (want > SIZE_MAX / sizeof(void *)) return ST_ACC_VIOL;
+    if (!tt_probe_write_range(addrs, want * sizeof(void *), &pst)) return pst;
     uintptr_t a = 0, e = 0;
     if (!ww_page_bounds(base, size, &a, &e)) return ST_BAD_PARAM;
+    if (!ww_bounds_may_overlap(a, e)) return ST_BAD_PARAM;
+    size_t max_out = (size_t)((e - a) >> 12);
+    if (want < max_out) max_out = (size_t)want;
+    return nt_get_write_watch_body(flags, a, e, max_out, addrs, count, gran);
+}
+
+static WINAPI __attribute__((noinline)) NTSTATUS nt_reset_write_watch_body(uintptr_t a, uintptr_t e)
+{
+    constexpr NTSTATUS ST_BAD_PARAM = (NTSTATUS)0xC000000D;
     ww_pretouch_stack();
     for (;;) {
         uint64_t wgen = 0;
@@ -695,18 +705,30 @@ static WINAPI NTSTATUS tt_NtResetWriteWatch(HANDLE process, void *base, SIZE_T s
     }
 }
 
-static WINAPI UINT tt_GetWriteWatch(DWORD flags, void *base, SIZE_T size, void **addrs, ULONG_PTR *count, ULONG *gran)
+static WINAPI TT_NOSP NTSTATUS tt_NtResetWriteWatch(HANDLE process, void *base, SIZE_T size)
+{
+    constexpr NTSTATUS ST_BAD_PARAM = (NTSTATUS)0xC000000D;
+    if (process != (HANDLE)(LONG_PTR)-1) {
+        if (NTSTATUS st = ww_check_process_slow(process)) return st;
+    }
+    uintptr_t a = 0, e = 0;
+    if (!ww_page_bounds(base, size, &a, &e)) return ST_BAD_PARAM;
+    if (!ww_bounds_may_overlap(a, e)) return ST_BAD_PARAM;
+    return nt_reset_write_watch_body(a, e);
+}
+
+static WINAPI TT_NOSP UINT tt_GetWriteWatch(DWORD flags, void *base, SIZE_T size, void **addrs, ULONG_PTR *count, ULONG *gran)
 {
     NTSTATUS st = tt_NtGetWriteWatch((HANDLE)(LONG_PTR)-1, flags, base, size, addrs, count, gran);
     if (!st) return 0;
-    tt_set_last_nt_error(st);
+    tt_set_last_error(tt_ntstatus_to_dos_error_ms(st));
     return ~0u;
 }
-static WINAPI UINT tt_ResetWriteWatch(void *base, SIZE_T size)
+static WINAPI TT_NOSP UINT tt_ResetWriteWatch(void *base, SIZE_T size)
 {
     NTSTATUS st = tt_NtResetWriteWatch((HANDLE)(LONG_PTR)-1, base, size);
     if (!st) return 0;
-    tt_set_last_nt_error(st);
+    tt_set_last_error(tt_ntstatus_to_dos_error_ms(st));
     return ~0u;
 }
 

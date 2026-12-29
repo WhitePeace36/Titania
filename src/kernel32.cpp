@@ -20,6 +20,7 @@
 #include "timezones.h"
 #include "nt_io.h"   /* tt_poke */
 #include "util/guest_copy.h"
+#include "util/keep_errno.h"
 #include <algorithm>
 #include <memory>
 #include <new>
@@ -47,7 +48,7 @@ static WINAPI void tt_RestoreLastError(DWORD e) { TT_LEAF(); tt_set_last_error(e
 static UINT process_error_mode;
 UINT tt_error_mode_get(void) { return __atomic_load_n(&process_error_mode, __ATOMIC_RELAXED); }
 UINT tt_error_mode_set(UINT m) { return __atomic_exchange_n(&process_error_mode, m, __ATOMIC_RELAXED); }
-static __attribute__((noinline)) UINT set_error_mode_via_nt(UINT m)
+static WINAPI __attribute__((noinline, cold)) UINT set_error_mode_via_nt(UINT m)
 {
     static void *s_qip, *s_sip;
     void *qip = tt_ntdll_export_in_image(&s_qip, "NtQueryInformationProcess");
@@ -74,12 +75,15 @@ static WINAPI __attribute__((noinline, cold)) UINT get_error_mode_via_nt(void *f
         return (UINT)(*sc.get() ^ 1u);
     return tt_error_mode_get();
 }
-static WINAPI UINT tt_SetErrorMode(UINT m)
+static WINAPI __attribute__((no_stack_protector)) UINT tt_SetErrorMode(UINT m)
 {
     static void *s_qip, *s_sip;
-    if (tt_ntdll_hooked(&s_sip, "NtSetInformationProcess") || tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess"))
-        return set_error_mode_via_nt(m);
-    return tt_error_mode_set(m);
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) != 0, 0)) {
+        if (tt_ntdll_hooked_slow(&s_sip, "NtSetInformationProcess") ||
+            tt_ntdll_hooked_slow(&s_qip, "NtQueryInformationProcess"))
+            return set_error_mode_via_nt(m);
+    }
+    return __atomic_exchange_n(&process_error_mode, m, __ATOMIC_RELAXED);
 }
 static WINAPI __attribute__((no_stack_protector)) UINT tt_GetErrorMode(void)
 {
@@ -922,6 +926,7 @@ static bool zone_page_lock_for(int fd, unsigned ms)
 /* timezones.h. The PC's own zone set again: the zone follows the PC's from then on */
 void tt_zone_set(uint32_t kind, const void *zone)
 {
+    tt::KeepErrno keep_errno;
     tt_set_zone z = {}; DYNAMIC_TIME_ZONE_INFORMATION d = {}; TIME_ZONE_INFORMATION host; WCHAR key[128];
     memcpy(&d, zone, kind == 2 ? sizeof z.zone : sizeof d.tz);
     d.tz.StandardName[31] = d.tz.DaylightName[31] = d.TimeZoneKeyName[127] = 0;
@@ -938,7 +943,14 @@ void tt_zone_set(uint32_t kind, const void *zone)
         std::unique_ptr<char[]> path(new (std::nothrow) char[plen]);
         if (path) {
             snprintf(path.get(), plen, "%s/registry.gen", tt_prefix);
-            do { fd = open(path.get(), O_RDWR | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+            do { fd = open(path.get(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+            if (fd >= 0) {
+                struct stat st;
+                if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                    close(fd);
+                    fd = -1;
+                }
+            }
         }
     }
     bool shared_ok = false;
