@@ -21283,3 +21283,6 @@ src/user32_shell_legacy_ext.cpp       ^test_p3_stack_bytes_w6_1440\b
 src/user32_ui_ext.cpp                 ^test_p3_stack_bytes_w6_1440\b
 tools/stack_bytes_known.tsv           ^test_p3_stack_bytes_w6_1440\b
 tests/test_p3_stack_bytes_w6_1440.c   ^test_p3_stack_bytes_w6_1440\b
+# test_p3_ll2_ws1b_ld1_1440: P3 WS-1b ShowWindow/redraw_rgn/upd_add/redraw_locked/g_startup_flags + LD-1 DefWindowProc identity
+src/user32_window.cpp                 ^test_p3_ll2_ws1b_ld1_1440\b
+tests/test_p3_ll2_ws1b_ld1_1440.c     ^test_p3_ll2_ws1b_ld1_1440\b

@@ -1343,17 +1343,8 @@ void tt_user32::upd_changed(tt_window *w)
 static void upd_add(tt_window *w, const pixman_region32_t *r, bool erase)
 {
     if (w->destroying || w->destroyed) return;
-    if (!w->update) {
-        w->update = new (std::nothrow) pixman_region32_t;
-        if (!w->update) return;
-        pixman_region32_init(w->update);
-    }
     RECT vis = visible_client_bounds(w);
-    pixman_region32_t c;
-    if (vis.right > vis.left && vis.bottom > vis.top)
-        pixman_region32_init_rect(&c, vis.left, vis.top, (unsigned)(vis.right - vis.left), (unsigned)(vis.bottom - vis.top));
-    else
-        pixman_region32_init(&c);
+    const bool has_vis = vis.right > vis.left && vis.bottom > vis.top;
     auto clip_erase_region = [&](pixman_region32_t *reg) {
         if (!(w->style & 0x02000000u /* WS_CLIPCHILDREN */) || !w->first_child) return;
         const pixman_box32_t *ext = pixman_region32_extents(reg);
@@ -1377,32 +1368,62 @@ static void upd_add(tt_window *w, const pixman_region32_t *r, bool erase)
         for (int i = 0; i < nh && pixman_region32_not_empty(reg); i++) sub_one(hits[i]);
         for (const RECT &krc : extra) { if (!pixman_region32_not_empty(reg)) break; sub_one(krc); }
     };
-    if (r) {
-        if (tt_is_child(w)) {
-            pixman_region32_intersect(&c, &c, (pixman_region32_t *)r);
-            if (pixman_region32_not_empty(&c)) {
+    if (!r) {
+        w->update_full = true;
+        if (has_vis) {
+            if (!w->update) {
+                w->update = new (std::nothrow) pixman_region32_t;
+                if (!w->update) return;
+                pixman_region32_init_rect(w->update, vis.left, vis.top, (unsigned)(vis.right - vis.left), (unsigned)(vis.bottom - vis.top));
+            } else if (!pixman_region32_not_empty(w->update)) {
+                pixman_region32_fini(w->update);
+                pixman_region32_init_rect(w->update, vis.left, vis.top, (unsigned)(vis.right - vis.left), (unsigned)(vis.bottom - vis.top));
+            } else {
+                pixman_region32_t c;
+                pixman_region32_init_rect(&c, vis.left, vis.top, (unsigned)(vis.right - vis.left), (unsigned)(vis.bottom - vis.top));
                 pixman_region32_union(w->update, w->update, &c);
-                if (erase) {
+                pixman_region32_fini(&c);
+            }
+            if (erase) {
+                if (!(w->style & 0x02000000u /* WS_CLIPCHILDREN */) || !w->first_child) {
+                    __atomic_store_n(&w->erase_pending, true, __ATOMIC_RELEASE);
+                } else {
+                    pixman_region32_t c;
+                    pixman_region32_init_rect(&c, vis.left, vis.top, (unsigned)(vis.right - vis.left), (unsigned)(vis.bottom - vis.top));
                     clip_erase_region(&c);
                     if (pixman_region32_not_empty(&c)) __atomic_store_n(&w->erase_pending, true, __ATOMIC_RELEASE);
+                    pixman_region32_fini(&c);
                 }
             }
-        } else {
-            pixman_region32_union(w->update, w->update, (pixman_region32_t *)r);
-            if (erase && pixman_region32_not_empty(&c)) {
-                pixman_region32_intersect(&c, &c, (pixman_region32_t *)r);
-                clip_erase_region(&c);
-                if (pixman_region32_not_empty(&c)) __atomic_store_n(&w->erase_pending, true, __ATOMIC_RELEASE);
-            }
         }
-    } else {
-        w->update_full = true;
+        upd_changed(w);
+        return;
+    }
+    if (!w->update) {
+        w->update = new (std::nothrow) pixman_region32_t;
+        if (!w->update) return;
+        pixman_region32_init(w->update);
+    }
+    pixman_region32_t c;
+    if (has_vis)
+        pixman_region32_init_rect(&c, vis.left, vis.top, (unsigned)(vis.right - vis.left), (unsigned)(vis.bottom - vis.top));
+    else
+        pixman_region32_init(&c);
+    if (tt_is_child(w)) {
+        pixman_region32_intersect(&c, &c, (pixman_region32_t *)r);
         if (pixman_region32_not_empty(&c)) {
             pixman_region32_union(w->update, w->update, &c);
             if (erase) {
                 clip_erase_region(&c);
                 if (pixman_region32_not_empty(&c)) __atomic_store_n(&w->erase_pending, true, __ATOMIC_RELEASE);
             }
+        }
+    } else {
+        pixman_region32_union(w->update, w->update, (pixman_region32_t *)r);
+        if (erase && pixman_region32_not_empty(&c)) {
+            pixman_region32_intersect(&c, &c, (pixman_region32_t *)r);
+            clip_erase_region(&c);
+            if (pixman_region32_not_empty(&c)) __atomic_store_n(&w->erase_pending, true, __ATOMIC_RELEASE);
         }
     }
     pixman_region32_fini(&c);
@@ -1441,11 +1462,12 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
         !tt_window_is_unredirected_layered(w)) return;
     RECT wr = tt_rect_load(&w->rect), wc = tt_rect_load(&w->client);
     int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
-    /* the window rectangle in client coordinates: does rgn touch the frame? */
-    pixman_region32_t win, cl;
-    pixman_region32_init_rect(&win, -wc.left, -wc.top, (unsigned)std::max(0, ww), (unsigned)std::max(0, wh));
-    pixman_region32_init_rect(&cl, 0, 0, (unsigned)std::max(0, wc.right - wc.left), (unsigned)std::max(0, wc.bottom - wc.top));
-    if (rgn) pixman_region32_intersect(&win, &win, (pixman_region32_t *)rgn);
+    /* the window rectangle in client coordinates: only needed when rgn != nullptr */
+    pixman_region32_t win = {};
+    if (rgn) {
+        pixman_region32_init_rect(&win, -wc.left, -wc.top, (unsigned)std::max(0, ww), (unsigned)std::max(0, wh));
+        pixman_region32_intersect(&win, &win, (pixman_region32_t *)rgn);
+    }
     if (f & RDW_INVALIDATE_) {
         if (f & RDW_FRAME_) __atomic_store_n(&w->needs_ncpaint, true, __ATOMIC_RELEASE);
         if (f & RDW_INTERNALPAINT_) {
@@ -1472,6 +1494,8 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
     }
     bool children = (f & RDW_ALLCHILDREN_) || (!(f & RDW_NOCHILDREN_) && !(w->style & 0x02000000 /* WS_CLIPCHILDREN */));
     if (children && (f & (RDW_INVALIDATE_ | RDW_VALIDATE_)) && w->first_child) {
+        pixman_region32_t cl = {};
+        if (!rgn) pixman_region32_init_rect(&cl, 0, 0, (unsigned)std::max(0, wc.right - wc.left), (unsigned)std::max(0, wc.bottom - wc.top));
         pixman_region32_t *src = rgn ? &win : &cl;
         const pixman_box32_t *ext = pixman_region32_extents(src);
         if (ext->x1 < ext->x2 && ext->y1 < ext->y2) {
@@ -1505,20 +1529,23 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
             for (int i = 0; i < nh; i++) do_child(hits[i]);
             for (tt_window *c : extra) do_child(c);
         }
+        if (!rgn) pixman_region32_fini(&cl);
     } else if (children && (f & (RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_))) {
         for (tt_window *c : visible_children(w)) {
             if ((f & RDW_INTERNALPAINT_) && tt_window_is_unredirected_layered(c)) continue;
             redraw_rgn(c, nullptr, f, depth + 1);
         }
     }
-    pixman_region32_fini(&win); pixman_region32_fini(&cl);
+    if (rgn) pixman_region32_fini(&win);
 }
 void tt_user32::redraw_locked(tt_window *w, const pixman_region32_t *rgn, UINT f)
 {
     pthread_mutex_lock(&upd_lock);
     redraw_rgn(w, rgn, f);
     pthread_mutex_unlock(&upd_lock);
-    if (w->thread) tt_thread_wake(w->thread);
+    if (w->thread && (!tt_thread_has_teb() || w->thread != tt_current() ||
+                      __builtin_expect(__atomic_load_n(&w->thread->msg_wake_fd1, __ATOMIC_RELAXED) != 0, 0)))
+        tt_thread_wake(w->thread);
 }
 /* invalidate the whole window as InvalidateRect(w, NULL, TRUE) does (children without WS_CLIPCHILDREN) */
 void tt_user32::mark_needs_paint(tt_window *w) { redraw_locked(w, nullptr, RDW_INVALIDATE_ | RDW_ERASE_); }
@@ -2452,13 +2479,16 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                 }
             }
         }
-        if (cmd == 10 /* SW_SHOWDEFAULT */ || cmd == SW_SHOWNORMAL || cmd == 5 /* SW_SHOW */) {
-            if (__atomic_fetch_and(&g_startup_flags, ~1u, __ATOMIC_ACQ_REL) & 1u /* STARTF_USESHOWWINDOW */)
-                cmd = (int)__atomic_load_n(&g_startup_show, __ATOMIC_ACQUIRE);
-            else if (cmd == 10 /* SW_SHOWDEFAULT */)
-                cmd = SW_SHOWNORMAL;
-        } else {
-            __atomic_fetch_and(&g_startup_flags, ~1u, __ATOMIC_ACQ_REL);
+        if (__builtin_expect((__atomic_load_n(&g_startup_flags, __ATOMIC_ACQUIRE) & 1u /* STARTF_USESHOWWINDOW */) != 0, 0)) {
+            DWORD prev = __atomic_fetch_and(&g_startup_flags, ~1u, __ATOMIC_ACQ_REL);
+            if (cmd == 10 /* SW_SHOWDEFAULT */ || cmd == SW_SHOWNORMAL || cmd == 5 /* SW_SHOW */) {
+                if (prev & 1u)
+                    cmd = (int)__atomic_load_n(&g_startup_show, __ATOMIC_ACQUIRE);
+                else if (cmd == 10 /* SW_SHOWDEFAULT */)
+                    cmd = SW_SHOWNORMAL;
+            }
+        } else if (cmd == 10 /* SW_SHOWDEFAULT */) {
+            cmd = SW_SHOWNORMAL;
         }
     }
     if (__builtin_expect(tt_debug > 1, 0)) trace_show_window(h, cmd, w);
