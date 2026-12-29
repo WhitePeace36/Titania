@@ -10,12 +10,13 @@
  * Shapes follow GDI's conventions: Rectangle/Ellipse/RoundRect fill one pixel less on the right
  * and bottom, which the outline then covers.
  */
-#include "gdi.h"
+#include "gdi_internal.h"
 #include "util/guest_array.h"
 #include <limits.h>
 #include <math.h>
 #include <algorithm>
 #include <new>
+using namespace tt_gdi;
 
 extern "C" int tt_gdi_lock_depth(void);
 #define ERROR_CAN_NOT_COMPLETE 1003
@@ -180,7 +181,6 @@ void cosmetic_segment(painter &pt, const gdi_paint &pen, const gdi_paint *gap, c
     auto clampi = [](long long v) { return (int)std::max<long long>(INT_MIN / 2, std::min<long long>(INT_MAX / 2, v)); };
     pt.touch(clampi(std::min(x0, x1) + ox), clampi(std::min(y0, y1) + oy), clampi(std::max(x0, x1) + ox + 1), clampi(std::max(y0, y1) + oy + 1));
 }
-static inline long rnd(double v) { return gdi_rnd(v); }
 /* a coordinate for the line walker: rounded, within 2^40 (doubles from extreme transforms stay finite) */
 long long llrnd(double v) { if (!(v == v)) return 0; return (long long)floor(std::max(-1099511627776.0, std::min(1099511627776.0, v)) + 0.5); }
 
@@ -568,7 +568,7 @@ void normalize(gdi_dc *dc, int *l, int *t, int *r, int *b, bool for_path)
 
 /* ------------------------------------------------------------------ lines */
 
-static WINAPI BOOL tt_MoveToEx(HDC h, int x, int y, POINT *old)
+static WINAPI __attribute__((noinline, cold)) BOOL move_to_ex_slow(HDC h, int x, int y, POINT *old)
 {
     if (old && !tt_mem_writable(old, sizeof *old)) return FALSE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
@@ -589,13 +589,36 @@ static WINAPI BOOL tt_MoveToEx(HDC h, int x, int y, POINT *old)
     }
     return TRUE;
 }
+static WINAPI TT_NOSP BOOL tt_MoveToEx(HDC h, int x, int y, POINT *old)
+{
+    if (__builtin_expect(old && (((uintptr_t)old & 0xFFFu) > 0xFF8u), 0))
+        return move_to_ex_slow(h, x, y, old);
+    {
+        gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
+        if (!dc) return FALSE;
+        if (__builtin_expect(dc->mf != nullptr, 0)) goto slow;
+        if (old) {
+            double cx = dc->s.cur_x, cy = dc->s.cur_y;
+            LONG ix = (LONG)cx, iy = (LONG)cy;
+            if (__builtin_expect((double)ix != cx || (double)iy != cy, 0)) goto slow;
+            if (__builtin_expect(!tt_poke(&old->x, ix) || !tt_poke(&old->y, iy), 0)) return FALSE;
+        }
+        dc->s.cur_x = x; dc->s.cur_y = y;
+        if (__builtin_expect(recording(dc), 0)) {
+            dc->path.new_fig = true; dc->path.use_fig_start = false;
+        }
+        return TRUE;
+    }
+slow:
+    return move_to_ex_slow(h, x, y, old);
+}
 static void path_lineto(gdi_dc *dc, double x, double y)
 {
     path_ensure_fig(dc);
     double dx, dy; dev(dc, x, y, &dx, &dy);
     path_push(dc->path, dx, dy, 2);
 }
-static WINAPI BOOL tt_LineTo(HDC h, int x, int y)
+static WINAPI __attribute__((noinline, cold)) BOOL line_to_slow(HDC h, int x, int y)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
@@ -624,6 +647,92 @@ static WINAPI BOOL tt_LineTo(HDC h, int x, int y)
                          (LONG)std::max(rnd(ax), rnd(bx)) + 1, (LONG)std::max(rnd(ay), rnd(by)) + 1 });
     }
     return emit(dc, { f }, false);
+}
+static WINAPI TT_NOSP BOOL tt_LineTo(HDC h, int x, int y)
+{
+    {
+        gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
+        if (__builtin_expect(!dc, 0)) return FALSE;
+        const gdi_bitmap *b = dc->surface;
+        if (__builtin_expect(dc->kind == 0 && dc->type == G_MEMDC && !dc->mf && !recording(dc) &&
+                             !dc->track_bounds && !dc->visrgn && !dc->s.meta &&
+                             (!dc->s.clip || !dc->s.clip->r.data) &&
+                             dc->origin.x == 0 && dc->origin.y == 0 &&
+                             !(dc->s.layout & 1u) && dc->s.mapmode == 1 &&
+                             dc->s.wnd_ext.cx == 1 && dc->s.wnd_ext.cy == 1 &&
+                             dc->s.vp_ext.cx == 1 && dc->s.vp_ext.cy == 1 &&
+                             dc->s.world.m11 == 1.0 && dc->s.world.m22 == 1.0 &&
+                             dc->s.world.m12 == 0.0 && dc->s.world.m21 == 0.0 &&
+                             dc->s.world.dx == 0.0 && dc->s.world.dy == 0.0 &&
+                             dc->s.rop2 == 13 &&
+                             b && b->top && !b->window_surface && !b->view && b->argb(), 1)) {
+            double cx = dc->s.cur_x, cy = dc->s.cur_y;
+            int ix0 = (int)cx, iy0 = (int)cy;
+            if (__builtin_expect((double)ix0 == cx && (double)iy0 == cy, 1)) {
+                gdi_pen *pen = static_cast<gdi_pen *>(gdi_get_locked_raw(dc->s.pen, G_PEN));
+                if (__builtin_expect(pen && !pen->ext && pen->style == 0 /* PS_SOLID */ && pen->width <= 1, 1)) {
+                    COLORREF col = (pen->handle == stock[19]) ? dc->s.dc_pen : pen->color;
+                    if (__builtin_expect((col >> 24) == 0u || (col >> 24) == 2u, 1)) {
+                        int64_t ox = (int64_t)dc->s.vp_org.x - (int64_t)dc->s.wnd_org.x;
+                        int64_t oy = (int64_t)dc->s.vp_org.y - (int64_t)dc->s.wnd_org.y;
+                        int64_t ax = (int64_t)ix0 + ox, ay = (int64_t)iy0 + oy;
+                        int64_t bx = (int64_t)x + ox, by = (int64_t)y + oy;
+                        if (__builtin_expect((ax >= 0x7FFFFFF || ax <= -0x7FFFFFF ||
+                                              ay >= 0x7FFFFFF || ay <= -0x7FFFFFF ||
+                                              bx >= 0x7FFFFFF || bx <= -0x7FFFFFF ||
+                                              by >= 0x7FFFFFF || by <= -0x7FFFFFF), 0)) {
+                            if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER);
+                            return FALSE;
+                        }
+                        int64_t dx = bx - ax, dy = by - ay;
+                        int64_t adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+                        if (__builtin_expect(adx <= 4096 && ady <= 4096, 1)) {
+                            dc->s.cur_x = x; dc->s.cur_y = y;
+                            if (adx == 0 && ady == 0) return TRUE;
+                            int cx0 = dc->vis.left > 0 ? dc->vis.left : 0;
+                            int cy0 = dc->vis.top > 0 ? dc->vis.top : 0;
+                            int cx1 = dc->vis.right < b->w ? dc->vis.right : b->w;
+                            int cy1 = dc->vis.bottom < b->h ? dc->vis.bottom : b->h;
+                            if (dc->s.clip) {
+                                const pixman_box32_t &ce = dc->s.clip->r.extents;
+                                if (ce.x1 > cx0) cx0 = ce.x1;
+                                if (ce.y1 > cy0) cy0 = ce.y1;
+                                if (ce.x2 < cx1) cx1 = ce.x2;
+                                if (ce.y2 < cy1) cy1 = ce.y2;
+                            }
+                            if (cx0 >= cx1 || cy0 >= cy1) return TRUE;
+                            uint32_t px = ((col & 0xFFu) << 16) | (col & 0xFF00u) | ((col >> 16) & 0xFFu);
+                            uint8_t *base = b->top;
+                            ptrdiff_t pitch = b->pitch;
+                            int sx = dx >= 0 ? 1 : -1, sy = dy >= 0 ? 1 : -1;
+                            int px0 = (int)ax, py0 = (int)ay;
+                            if (adx >= ady) {
+                                int64_t err = 2 * ady - adx + (sy > 0 ? -1 : 0);
+                                for (int64_t i = 0; i < adx; i++) {
+                                    if (px0 >= cx0 && px0 < cx1 && py0 >= cy0 && py0 < cy1)
+                                        ((uint32_t *)(base + (ptrdiff_t)py0 * pitch))[px0] = px;
+                                    px0 += sx;
+                                    if (err >= 0) { py0 += sy; err -= 2 * adx; }
+                                    err += 2 * ady;
+                                }
+                            } else {
+                                int64_t err = 2 * adx - ady + (sx > 0 ? -1 : 0);
+                                for (int64_t i = 0; i < ady; i++) {
+                                    if (px0 >= cx0 && px0 < cx1 && py0 >= cy0 && py0 < cy1)
+                                        ((uint32_t *)(base + (ptrdiff_t)py0 * pitch))[px0] = px;
+                                    py0 += sy;
+                                    if (err >= 0) { px0 += sx; err -= 2 * ady; }
+                                    err += 2 * adx;
+                                }
+                            }
+                            return TRUE;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return line_to_slow(h, x, y);
 }
 static figure points_figure(gdi_dc *dc, const POINT *pts, size_t n)
 {

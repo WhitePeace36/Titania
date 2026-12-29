@@ -24,6 +24,7 @@
 #include "util/cjk_break.h"
 #include "util/east_asian_fonts.h"
 #include "util/fnv1a.h"
+#include "util/open_eintr.h"
 #include "util/try_alloc.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -50,6 +51,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <new>
 
 std::string tt_bundled_path(const char *sub);   /* proton.cpp: Titania's own copy next to the runtime, or "" */
@@ -499,6 +501,8 @@ struct gdi_face {
     std::map<uint32_t, gdi_face_impl *> fallback;   /* by codepoint block (owned; nullptr: none) */
     face_key key;
     int refs = 0;
+    int16_t ascii_adv[128];                         /* -1 = uncached; atomic release-stored under exclusive gdi_lock */
+    gdi_face() { for (int16_t &a : ascii_adv) a = -1; }
 };
 namespace {
 typedef struct {
@@ -586,16 +590,37 @@ const char *canonical_core_family(const std::string &lface)
     return nullptr;
 }
 /* fontconfig knows a family by exactly this name (or the program added it) */
-std::unordered_map<std::string, bool> installed_names;
+GenCache<std::string, bool, 1024> installed_names;
 unsigned installed_generation;
+std::unordered_set<std::string> private_family_set;   /* lower(p.family) for installed_family() */
+std::unordered_set<std::string> private_known_set;    /* lower_u(family/sec_family/full) for known_family() */
+unsigned private_sets_generation;
+static void sync_private_sets_locked()
+{
+    if (private_sets_generation == font_generation) return;
+    private_family_set.clear();
+    private_known_set.clear();
+    for (const private_font &p : private_fonts) {
+        if (!p.family.empty()) {
+            private_family_set.insert(lower(p.family));
+            private_known_set.insert(lower_u(p.family));
+        }
+        if (!p.sec_family.empty()) private_known_set.insert(lower_u(p.sec_family));
+        if (!p.full.empty()) {
+            std::string lf = lower_u(p.full);
+            private_known_set.insert(trunc_utf8_wchars(lf, 31));
+            private_known_set.insert(std::move(lf));
+        }
+    }
+    private_sets_generation = font_generation;
+}
 bool installed_family(const std::string &family, bool allow_unlock = false)
 {
     if (installed_generation != font_generation) { installed_names.clear(); installed_generation = font_generation; }
     std::string l = lower(family);
-    auto it = installed_names.find(l);
-    if (it != installed_names.end()) return it->second;
-    bool found = false;
-    for (const private_font &p : private_fonts) if (lower(p.family) == l) found = true;
+    if (bool *hit = installed_names.find(l)) return *hit;
+    sync_private_sets_locked();
+    bool found = private_family_set.count(l) != 0;
     unsigned gen = font_generation;
     if (!found) {
         std::string fam_copy = family;
@@ -611,10 +636,7 @@ bool installed_family(const std::string &family, bool allow_unlock = false)
         pthread_mutex_unlock(&font_io_mu);
     }
     if (installed_generation != font_generation) { installed_names.clear(); installed_generation = font_generation; }
-    if (gen == font_generation) {
-        if (installed_names.size() >= 1024) installed_names.clear();
-        installed_names[l] = found;
-    }
+    if (gen == font_generation) installed_names.emplace(l, found);
     return found;
 }
 /* an East Asian font asked for by the name it has in its own language: the English one ('@' stays), which the lists here and the
@@ -1849,20 +1871,41 @@ static bool dc_font(HDC h, gdi_dc **dc, gdi_font **font, gdi_face **face, bool s
  * needed: this thread has it already, the DC is in use, the font is not realized yet or is a raster font. The scope must
  * not touch program memory that can fault (the DC's lock is not given back by an unwind) nor call anything that takes
  * the exclusive lock (gdi_get). */
+static void fast_mu_unwind(void *p) { if (p) gdi_obj_fast_unlock(static_cast<gdi_obj *>(p)); }
+struct dc_fast_hold {
+    gdi_dc *dc = nullptr;
+    __attribute__((always_inline)) ~dc_fast_hold() { if (dc) gdi_obj_fast_unlock(dc); }
+};
+struct fast_mu_unwind_entry : tt_unwind_entry {
+    __attribute__((always_inline)) fast_mu_unwind_entry(void *obj) : tt_unwind_entry(obj, fast_mu_unwind) {}
+    __attribute__((always_inline)) void disarm()
+    {
+        if (at < tt_unwind_locks.n) tt_unwind_locks.e[at].obj = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    }
+};
 struct text_shared {
     gdi_shared_guard_ms sg;
+    dc_fast_hold hold;
+    fast_mu_unwind_entry mu_unwind;
     gdi_dc *dc = nullptr; gdi_font *font = nullptr; const font_cache *fc = nullptr;
-    __attribute__((always_inline)) explicit text_shared(HDC h)
+    static __attribute__((always_inline)) gdi_dc *try_take(gdi_shared_guard_ms &sg, HDC h)
     {
         gdi_dc *d = sg ? static_cast<gdi_dc *>(gdi_get_shared(h, G_DC)) : nullptr;
-        if (!d || !gdi_obj_fast_trylock(d)) return;
+        return (d && gdi_obj_fast_trylock(d)) ? d : nullptr;
+    }
+    __attribute__((always_inline)) explicit text_shared(HDC h)
+        : hold{ try_take(sg, h) }, mu_unwind(hold.dc)
+    {
+        gdi_dc *d = hold.dc;
+        if (!d) return;
         if (gdi_get_shared(h, G_DC) == d) {   /* not deleted before its lock was taken */
             font = static_cast<gdi_font *>(gdi_get_shared(d->s.font, G_FONT));
             if (font && !raster_font(font)) fc = realized_at(font, d);
         }
-        if (fc) dc = d; else gdi_obj_fast_unlock(d);
+        if (fc) dc = d;
+        else { mu_unwind.disarm(); hold.dc = nullptr; gdi_obj_fast_unlock(d); }
     }
-    __attribute__((always_inline)) ~text_shared() { if (dc) gdi_obj_fast_unlock(dc); }
     text_shared(const text_shared &) = delete;
     text_shared &operator=(const text_shared &) = delete;
 };
@@ -1999,6 +2042,8 @@ static bool measure(gdi_dc *dc, gdi_font *font, gdi_face *f, const WCHAR *s, int
         const glyph *gl = next_glyph(f, s, n, &i, gi, rcp, mode);
         if (!gl) return false;
         int adv = gl->adv;
+        if (!mode.shared && !gi && !is_raster && i == at + 1 && s[at] >= 0x20 && s[at] < 0x7F && adv >= 0 && adv <= 32767)
+            __atomic_store_n(&f->ascii_adv[s[at]], (int16_t)adv, __ATOMIC_RELEASE);
         for (int k = at; k < i; k++) {
             if (k == at) total_dev += adv;
             int ex = charextra;
@@ -2049,7 +2094,7 @@ static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *f
     return TRUE;
 }
 /* 64-bit Windows measures a TrueType font without a system call: a bad size is the program's fault and the last error stays */
-static WINAPI BOOL tt_GetTextExtentPoint32W(HDC h, LPCWSTR s, int n, SIZE *sz)
+static WINAPI __attribute__((noinline, cold)) BOOL get_text_extent_32w_slow(HDC h, LPCWSTR s, int n, SIZE *sz)
 {
     SIZE got; bool raster;
     if (!extent(h, s, n, false, -1, nullptr, nullptr, &got, true, &raster)) return FALSE;
@@ -2059,6 +2104,50 @@ static WINAPI BOOL tt_GetTextExtentPoint32W(HDC h, LPCWSTR s, int n, SIZE *sz)
         if (!tt_mem_writable(sz, sizeof *sz)) return FALSE;
     } else if (!tt_mem_writable(sz, sizeof *sz)) { tt_raise_av(true, sz); return FALSE; }
     *sz = got;
+    return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_GetTextExtentPoint32W(HDC h, LPCWSTR s, int n, SIZE *sz)
+{
+    if (__builtin_expect(!h || !sz || n < 0 || n > max_shared_text || (n > 0 && !s) ||
+                         (((uintptr_t)sz & 0xFFFu) > 0xFF8u), 0))
+        return get_text_extent_32w_slow(h, s, n, sz);
+    LONG cx = 0, cy = 0;
+    bool hit = false;
+    {
+        text_shared t(h);
+        if (__builtin_expect(t.dc != nullptr, 1)) {
+            const gdi_dcstate &st = t.dc->s;
+            bool unit_scale = ((st.wnd_ext.cx == st.vp_ext.cx && st.wnd_ext.cy == st.vp_ext.cy) ||
+                               (!st.wnd_ext.cx && !st.wnd_ext.cy)) &&
+                              st.world.m11 == 1.0 && st.world.m22 == 1.0 &&
+                              st.world.m12 == 0.0 && st.world.m21 == 0.0;
+            if (__builtin_expect(unit_scale && st.charextra == 0 && (st.break_count <= 0 || st.break_extra == 0), 1)) {
+                const gdi_face *f = t.fc->face;
+                int total = 0;
+                bool ok = true;
+                for (int i = 0; i < n; i++) {
+                    uint16_t ch;
+                    if (__builtin_expect(!tt_peek_u16(s + i, &ch) || ch < 0x20u || ch >= 0x7Fu, 0)) { ok = false; break; }
+                    int16_t a = __atomic_load_n(&f->ascii_adv[ch], __ATOMIC_ACQUIRE);
+                    if (__builtin_expect(a < 0, 0)) { ok = false; break; }
+                    total += a;
+                }
+                if (__builtin_expect(ok, 1)) {
+                    cx = total;
+                    cy = n ? (f->main.ascent + f->main.descent) : 0;
+                    hit = true;
+                }
+            }
+        }
+    }
+    if (__builtin_expect(!hit, 0)) return get_text_extent_32w_slow(h, s, n, sz);
+    if constexpr (sizeof(void *) != 8) {
+        tt_set_last_error(0);
+        if (__builtin_expect(!tt_poke(&sz->cx, cx) || !tt_poke(&sz->cy, cy), 0)) return FALSE;
+    } else {
+        if (__builtin_expect(!tt_poke(&sz->cx, cx) || !tt_poke(&sz->cy, cy), 0))
+            return get_text_extent_32w_slow(h, s, n, sz);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_GetTextExtentPoint32A(HDC h, LPCSTR s, int n, SIZE *sz)
@@ -3296,7 +3385,7 @@ static int text_out_shared(HDC h, int x, int y, UINT opts, const RECT *rc, const
     gdi_dc *dc = t.dc;
     if (!dc || dc->kind != 0 || dc->type != G_MEMDC || dc->mf || dc->path.open || (gi && dc->s.break_extra)) return -1;
     const gdi_bitmap *b = dc->surface;
-    if (!mem_bitmap_pinnable(b) || !b->top || !b->argb() || (dc->s.textalign & 1 /* TA_UPDATECP */) ||
+    if (!mem_bitmap_pinnable(b) || b->view || !b->top || !b->argb() || (dc->s.textalign & 1 /* TA_UPDATECP */) ||
         ((dc->s.text | dc->s.bk) >> 24) /* a palette index */ || t.font->lf.lfUnderline || t.font->lf.lfStrikeOut) return -1;
     const text_mode shared = { true, nullptr };
     if (!text_advances(dc, t.fc->face, s, n, gi, 0, dx, pdy, adv, advy, shared)) return -1;
@@ -3791,7 +3880,7 @@ struct enum_list {
 enum_list enums;
 std::unordered_map<std::string, std::vector<enum_face>> core_faces;   /* core Windows names without such a family: the faces realized for them */
 unsigned enum_generation;
-std::unordered_map<std::string, bool> known_names;   /* GetTextFace: is a name a family (lowercase) */
+GenCache<std::string, bool, 1024> known_names;   /* GetTextFace: is a name a family (lowercase) */
 unsigned known_generation;
 
 uint64_t record_id(const std::string &path, int index) { return tt_fnv1a_64_update(tt_fnv1a_64(path.data(), path.size()), &index, sizeof index); }
@@ -4344,15 +4433,9 @@ static bool known_family(const WCHAR *face)
     if (is_core_font(l)) return true;
     gdi_guard g;
     if (known_generation != font_generation) { known_names.clear(); known_generation = font_generation; }
-    auto it = known_names.find(l);
-    if (it != known_names.end()) return it->second;
-    bool found = false;
-    for (private_font &p : private_fonts) {
-        if (lower_u(p.family) == l || (!p.sec_family.empty() && lower_u(p.sec_family) == l) ||
-            (!p.full.empty() && (lower_u(p.full) == l || trunc_utf8_wchars(lower_u(p.full), 31) == l))) {
-            found = true; break;
-        }
-    }
+    if (bool *hit = known_names.find(l)) return *hit;
+    sync_private_sets_locked();
+    bool found = private_known_set.count(l) != 0;
     unsigned gen = font_generation;
     if (!found) {
         std::string fam_copy = u.c_str();
@@ -4368,10 +4451,7 @@ static bool known_family(const WCHAR *face)
         pthread_mutex_unlock(&font_io_mu);
     }
     if (known_generation != font_generation) { known_names.clear(); known_generation = font_generation; }
-    if (gen == font_generation) {
-        if (known_names.size() >= 1024) known_names.clear();
-        known_names[l] = found;
-    }
+    if (gen == font_generation) known_names.emplace(l, found);
     return found;
 }
 /* EnumFontFamilies(Ex)/EnumFonts. With a face name: every style of that family (or the face with that
@@ -4679,7 +4759,7 @@ static int add_faces(const char *unix_path, mem_font *mem, bool enumerable, bool
     FT_Library lib;
     std::string load_path = unix_path ? unix_path : "";
     if (!mem && unix_path) {
-        int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        int fd = tt_open_eintr(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (fd >= 0) {
             struct stat st{};
             if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {

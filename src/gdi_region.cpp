@@ -77,6 +77,7 @@ static bool gdi_region_from_spans_raw(pixman_region32_t *r, const pixman_box32_t
 {
     pixman_region32_fini(r);
     if (!n) { pixman_region32_init(r); return true; }
+    if (n > (size_t)INT_MAX) { pixman_region32_init(r); return false; }
     if (pixman_region32_init_rects(r, spans, (int)n)) return true;
     pixman_region32_fini(r); pixman_region32_init(r);   /* out of memory: empty, not pixman's broken region */
     return false;
@@ -282,7 +283,26 @@ static WINAPI int tt_OffsetRgn(HGDIOBJ h, int x, int y)
     pixman_region32_translate(&r->r, x, y);
     return region_type(&r->r);
 }
-static WINAPI int tt_GetRgnBox(HGDIOBJ h, RECT *out)
+static inline __attribute__((always_inline)) long rgn_n_rects_fast(const pixman_region32_t *r)
+{
+    return r->data ? r->data->numRects : 1;
+}
+static inline __attribute__((always_inline)) int rgn_type_fast(const pixman_region32_t *r)
+{
+    long n = rgn_n_rects_fast(r);
+    return n == 0 ? 1 /* NULLREGION */ : n == 1 ? 2 /* SIMPLEREGION */ : 3 /* COMPLEXREGION */;
+}
+static inline __attribute__((always_inline)) bool rgn_dc_identity(const gdi_dc *dc)
+{
+    const gdi_dcstate &s = dc->s;
+    return !(s.layout & 1u) && s.mapmode == 1 &&
+           s.wnd_ext.cx == 1 && s.wnd_ext.cy == 1 &&
+           s.vp_ext.cx == 1 && s.vp_ext.cy == 1 &&
+           s.world.m11 == 1.0 && s.world.m22 == 1.0 &&
+           s.world.m12 == 0.0 && s.world.m21 == 0.0 &&
+           s.world.dx == 0.0 && s.world.dy == 0.0;
+}
+static WINAPI __attribute__((noinline, cold)) int get_rgn_box_slow(HGDIOBJ h, RECT *out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return 0;
     gdi_guard g; gdi_region *r = get_region(h);
@@ -291,18 +311,67 @@ static WINAPI int tt_GetRgnBox(HGDIOBJ h, RECT *out)
     bool some = pixman_region32_not_empty(&r->r);
     return tt_poke_struct(out, some ? RECT{ e->x1, e->y1, e->x2, e->y2 } : RECT{}) ? region_type(&r->r) : 0;
 }
-static WINAPI BOOL tt_PtInRegion(HGDIOBJ h, int x, int y) { gdi_guard g; gdi_region *r = get_region(h); if (!r) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return pixman_region32_contains_point(&r->r, x, y, nullptr); }
-static WINAPI BOOL tt_RectInRegion(HGDIOBJ h, const RECT *prc)
+static WINAPI TT_NOSP int tt_GetRgnBox(HGDIOBJ h, RECT *out)
 {
-    RECT box, *rc = &box;   /* the program's, read once */
-    if (!prc || !tt_peek_copy(rc, prc, sizeof box)) return FALSE;
-    gdi_guard g; gdi_region *r = get_region(h);
-    if (!r) return FALSE;
-    pixman_box32_t b = { std::min(rc->left, rc->right), std::min(rc->top, rc->bottom), std::max(rc->left, rc->right), std::max(rc->top, rc->bottom) };
-    /* Win32 RectInRegion treats zero-width/height rects as 1px so degenerate points inside the region match */
-    if (b.x1 == b.x2 && b.x2 < INT_MAX) b.x2++;
-    if (b.y1 == b.y2 && b.y2 < INT_MAX) b.y2++;
+    if (__builtin_expect(!out || (((uintptr_t)out & 0xFFFu) > 0xFF0u), 0))
+        return get_rgn_box_slow(h, out);
+    gdi_guard_ms g;
+    gdi_region *r = static_cast<gdi_region *>(gdi_get_locked_raw(h, G_REGION));
+    if (!r) return 0;
+    int t = rgn_type_fast(&r->r);
+    LONG x1 = t == 1 ? 0 : r->r.extents.x1;
+    LONG y1 = t == 1 ? 0 : r->r.extents.y1;
+    LONG x2 = t == 1 ? 0 : r->r.extents.x2;
+    LONG y2 = t == 1 ? 0 : r->r.extents.y2;
+    if (__builtin_expect(!tt_poke(&out->left, x1) || !tt_poke(&out->top, y1) ||
+                         !tt_poke(&out->right, x2) || !tt_poke(&out->bottom, y2), 0)) return 0;
+    return t;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL pt_in_region_complex_cold(gdi_region *r, int x, int y)
+{
+    return pixman_region32_contains_point(&r->r, x, y, nullptr);
+}
+static WINAPI TT_NOSP BOOL tt_PtInRegion(HGDIOBJ h, int x, int y)
+{
+    gdi_guard_ms g;
+    gdi_region *r = static_cast<gdi_region *>(gdi_get_locked_raw(h, G_REGION));
+    if (__builtin_expect(!r, 0)) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    long nr = rgn_n_rects_fast(&r->r);
+    if (nr == 0) return FALSE;
+    const pixman_box32_t &e = r->r.extents;
+    if (x < e.x1 || x >= e.x2 || y < e.y1 || y >= e.y2) return FALSE;
+    if (nr == 1) return TRUE;
+    return pt_in_region_complex_cold(r, x, y);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL rect_in_region_complex_cold(gdi_region *r, int x1, int y1, int x2, int y2)
+{
+    pixman_box32_t b = { x1, y1, x2, y2 };
     return pixman_region32_contains_rectangle(&r->r, &b) != PIXMAN_REGION_OUT;
+}
+static WINAPI TT_NOSP BOOL tt_RectInRegion(HGDIOBJ h, const RECT *prc)
+{
+    if (__builtin_expect(!prc, 0)) return FALSE;
+    uintptr_t a = (uintptr_t)prc;
+    if (__builtin_expect(a + sizeof(RECT) - 1u < a, 0)) return FALSE;
+    uint32_t ul, ut, ur, ub;
+    if (__builtin_expect(!tt_peek_u32(&prc->left, &ul) || !tt_peek_u32(&prc->top, &ut) ||
+                         !tt_peek_u32(&prc->right, &ur) || !tt_peek_u32(&prc->bottom, &ub), 0))
+        return FALSE;
+    int32_t rl = (int32_t)ul, rt = (int32_t)ut, rr = (int32_t)ur, rb = (int32_t)ub;
+    int32_t x1 = rl < rr ? rl : rr, x2 = rl < rr ? rr : rl;
+    int32_t y1 = rt < rb ? rt : rb, y2 = rt < rb ? rb : rt;
+    /* Win32 RectInRegion treats zero-width/height rects as 1px so degenerate points inside the region match */
+    if (x1 == x2 && x2 < INT_MAX) x2++;
+    if (y1 == y2 && y2 < INT_MAX) y2++;
+    gdi_guard_ms g;
+    gdi_region *r = static_cast<gdi_region *>(gdi_get_locked_raw(h, G_REGION));
+    if (__builtin_expect(!r, 0)) return FALSE;
+    long nr = rgn_n_rects_fast(&r->r);
+    if (nr == 0) return FALSE;
+    const pixman_box32_t &e = r->r.extents;
+    if (x2 <= e.x1 || x1 >= e.x2 || y2 <= e.y1 || y1 >= e.y2) return FALSE;
+    if (nr == 1) return TRUE;
+    return rect_in_region_complex_cold(r, x1, y1, x2, y2);
 }
 static WINAPI BOOL tt_EqualRgn(HGDIOBJ a, HGDIOBJ b)
 {
@@ -324,7 +393,7 @@ static WINAPI DWORD tt_GetRegionData(HGDIOBJ h, DWORD size, void *out)
     pixman_box32_t *e = pixman_region32_extents(&r->r);
     const RGNDATAHEADER_ hd = { sizeof hd, 1, (DWORD)n, (DWORD)(n * sizeof(RECT)), n ? RECT{ e->x1, e->y1, e->x2, e->y2 } : RECT{} };
     static_assert(sizeof(pixman_box32_t) == sizeof(RECT) && offsetof(pixman_box32_t, y1) == offsetof(RECT, top) && offsetof(pixman_box32_t, x2) == offsetof(RECT, right));
-    if (!tt_mem_writable(out, need) || !tt_poke_copy(out, &hd, sizeof hd) || !tt_poke_copy((RGNDATAHEADER_ *)out + 1, b, (size_t)n * sizeof(RECT))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (!tt_mem_writable(out, need) || !tt_poke_copy(out, &hd, sizeof hd) || (n && !tt_poke_copy((RGNDATAHEADER_ *)out + 1, b, (size_t)n * sizeof(RECT)))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return need;
 }
 /* a transformed coordinate in Windows' 27-bit space (NaN from a hostile XFORM becomes 0) */
@@ -346,20 +415,30 @@ static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void
     if (hdr.dwSize < sizeof hdr || hdr.dwSize > size || hdr.nCount > (size - hdr.dwSize) / sizeof(RECT)) return nullptr;
     const RECT *rc = (const RECT *)((const uint8_t *)hd + hdr.dwSize);
     DWORD n = hdr.nCount;
-    if (n > (1u << 22)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    if (n && !tt_mem_readable(rc, (size_t)n * sizeof(RECT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    size_t rbytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(RECT), &rbytes) || n > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (n && !tt_mem_readable(rc, rbytes)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (n > 64 && !tt::can_alloc_hw(rbytes)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     tt::guest_array<RECT, 64> rects(n);
     if (!rects.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    if (n) memcpy(rects.p, rc, (size_t)n * sizeof(RECT));
+    if (n) memcpy(rects.p, rc, rbytes);
     gdi_region *g = new_region();
     if (!g) return nullptr;
     bool ok = false;
     if (x && (xf.eM12 != 0 || xf.eM21 != 0)) {
         /* rotation or shear: every rectangle becomes a parallelogram, rasterised on its own;
-         * pixman unions the overlapping spans in one pass below */
-        std::vector<pixman_box32_t> boxes;
-        long long rows = 0;   /* one box per row: all parallelograms together stay within the single-shape limit */
-        for (DWORD i = 0; i < n; i++) {
+         * pixman unions the overlapping spans in one pass below (OOM-guarded, no arbitrary row cap) */
+        struct span_sink { std::vector<pixman_box32_t> boxes; bool oom = false; } sink;
+        auto push_checked = [](void *ctx, int y, int x0, int x1) {
+            auto *s = static_cast<span_sink *>(ctx);
+            if (s->oom) return;
+            if (s->boxes.size() == s->boxes.capacity() && !tt::try_vec_grow(s->boxes, s->boxes.size() + 1)) {
+                s->oom = true;
+                return;
+            }
+            s->boxes.push_back({ x0, y, x1, y + 1 });
+        };
+        for (DWORD i = 0; i < n && !sink.oom; i++) {
             const RECT &r = rects.p[i];
             if (r.left == r.right || r.top == r.bottom) continue;
             double px[4] = { (double)r.left, (double)r.right, (double)r.right, (double)r.left }, py[4] = { (double)r.top, (double)r.top, (double)r.bottom, (double)r.bottom };
@@ -368,13 +447,12 @@ static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void
                 tx[k] = (double)rnd(xf_coord(px[k] * xf.eM11 + py[k] * xf.eM21 + xf.eDx));
                 ty[k] = (double)rnd(xf_coord(px[k] * xf.eM12 + py[k] * xf.eM22 + xf.eDy));
             }
-            rows += (long long)(std::max(std::max(ty[0], ty[1]), std::max(ty[2], ty[3])) - std::min(std::min(ty[0], ty[1]), std::min(ty[2], ty[3])));
-            if (rows > (1 << 22)) { delete g; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
             int four = 4;
-            gdi_rasterize(tx, ty, &four, 1, true, push_span, &boxes, -1e300, 1e300, true);
+            gdi_rasterize(tx, ty, &four, 1, true, push_checked, &sink, -1e300, 1e300, true);
         }
-        ok = gdi_region_from_spans(&g->r, boxes);
+        ok = !sink.oom && gdi_region_from_spans(&g->r, sink.boxes);
     } else {
+        if (n > 64 && !tt::can_alloc_hw(rbytes)) { delete g; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         tt::guest_array<pixman_box32_t, 64> boxes(n);
         if (!boxes.p) { delete g; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         size_t nboxes = 0;
@@ -517,7 +595,37 @@ static int clip_rect_op(HDC h, int l, int t, int r, int b, bool exclude)
     if (type == 1 && !exclude && axis && was_rect) return 3;
     return type == 2 ? 3 : type;   /* Windows reports one rectangle as complex here */
 }
-static WINAPI int tt_IntersectClipRect(HDC h, int l, int t, int r, int b) { return clip_rect_op(h, l, t, r, b, false); }
+static WINAPI __attribute__((noinline, cold)) int clip_rect_op_slow(HDC h, int l, int t, int r, int b, bool exclude)
+{
+    return clip_rect_op(h, l, t, r, b, exclude);
+}
+static WINAPI TT_NOSP int tt_IntersectClipRect(HDC h, int l, int t, int r, int b)
+{
+    {
+        gdi_guard_ms g;
+        gdi_dc *dc = gdi_get_dc_locked(h);
+        if (__builtin_expect(!dc, 0)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+        if (__builtin_expect(!dc->mf && rgn_dc_identity(dc) && dc->s.clip && !dc->s.clip->r.data, 1)) {
+            int64_t ox = (int64_t)dc->s.vp_org.x - (int64_t)dc->s.wnd_org.x;
+            int64_t oy = (int64_t)dc->s.vp_org.y - (int64_t)dc->s.wnd_org.y;
+            int64_t x0 = (int64_t)(l < r ? l : r) + ox, x1 = (int64_t)(l < r ? r : l) + ox;
+            int64_t y0 = (int64_t)(t < b ? t : b) + oy, y1 = (int64_t)(t < b ? b : t) + oy;
+            if (x0 >= INT_MIN && x1 <= INT_MAX && y0 >= INT_MIN && y1 <= INT_MAX) {
+                pixman_box32_t &e = dc->s.clip->r.extents;
+                int32_t nx1 = e.x1 > (int32_t)x0 ? e.x1 : (int32_t)x0;
+                int32_t ny1 = e.y1 > (int32_t)y0 ? e.y1 : (int32_t)y0;
+                int32_t nx2 = e.x2 < (int32_t)x1 ? e.x2 : (int32_t)x1;
+                int32_t ny2 = e.y2 < (int32_t)y1 ? e.y2 : (int32_t)y1;
+                if (nx1 < nx2 && ny1 < ny2) {
+                    e.x1 = nx1; e.y1 = ny1; e.x2 = nx2; e.y2 = ny2;
+                    dc_fast_publish(dc);
+                    return 3;   /* Win11 reports 1-rect clip as COMPLEXREGION here */
+                }
+            }
+        }
+    }
+    return clip_rect_op_slow(h, l, t, r, b, false);
+}
 static WINAPI int tt_ExcludeClipRect(HDC h, int l, int t, int r, int b) { return clip_rect_op(h, l, t, r, b, true); }
 static WINAPI int tt_OffsetClipRgn(HDC h, int x, int y)
 {
@@ -533,7 +641,7 @@ static WINAPI int tt_OffsetClipRgn(HDC h, int x, int y)
     }
     return clip_type(dc);
 }
-static WINAPI int tt_GetClipBox(HDC h, RECT *out)
+static WINAPI __attribute__((noinline, cold)) int get_clip_box_slow(HDC h, RECT *out)
 {
     if (out && !tt_mem_writable(out, sizeof *out)) return 0;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
@@ -562,6 +670,64 @@ static WINAPI int tt_GetClipBox(HDC h, RECT *out)
     }
     pixman_region32_fini(&c);
     return tt_poke_struct(out, box) ? t : 0;
+}
+static WINAPI TT_NOSP int tt_GetClipBox(HDC h, RECT *out)
+{
+    if (__builtin_expect(!out || (((uintptr_t)out & 0xFFFu) > 0xFF0u), 0))
+        return get_clip_box_slow(h, out);
+    {
+        gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
+        if (__builtin_expect(!dc, 0)) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+        if (__builtin_expect(dc->type == G_METADC, 0)) return 0;
+        if (__builtin_expect(!dc->s.meta && rgn_dc_identity(dc) &&
+                             (!dc->visrgn || rgn_n_rects_fast(dc->visrgn) <= 1) &&
+                             (!dc->s.clip || rgn_n_rects_fast(&dc->s.clip->r) <= 1), 1)) {
+            bool virtual_vis = dc->whole_window || dc->kind == 4 || (dc->kind == 6 && dc->print && !dc->print->in_page);
+            int sw = virtual_vis ? dc->origin.x + dc->vis.right : (dc->surface ? dc->surface->w : 0);
+            int sh = virtual_vis ? dc->origin.y + dc->vis.bottom : (dc->surface ? dc->surface->h : 0);
+            int x0 = virtual_vis ? dc->origin.x + dc->vis.left : (dc->origin.x + dc->vis.left > 0 ? dc->origin.x + dc->vis.left : 0);
+            int y0 = virtual_vis ? dc->origin.y + dc->vis.top : (dc->origin.y + dc->vis.top > 0 ? dc->origin.y + dc->vis.top : 0);
+            int x1 = sw < dc->origin.x + dc->vis.right ? sw : dc->origin.x + dc->vis.right;
+            int y1 = sh < dc->origin.y + dc->vis.bottom ? sh : dc->origin.y + dc->vis.bottom;
+            bool empty = (x0 >= x1 || y0 >= y1);
+            if (!empty && dc->visrgn) {
+                if (rgn_n_rects_fast(dc->visrgn) == 0) empty = true;
+                else {
+                    const pixman_box32_t &ve = dc->visrgn->extents;
+                    if (ve.x1 > x0) x0 = ve.x1;
+                    if (ve.y1 > y0) y0 = ve.y1;
+                    if (ve.x2 < x1) x1 = ve.x2;
+                    if (ve.y2 < y1) y1 = ve.y2;
+                    if (x0 >= x1 || y0 >= y1) empty = true;
+                }
+            }
+            int64_t lx0 = (int64_t)x0 - dc->origin.x, ly0 = (int64_t)y0 - dc->origin.y;
+            int64_t lx1 = (int64_t)x1 - dc->origin.x, ly1 = (int64_t)y1 - dc->origin.y;
+            if (!empty && dc->s.clip) {
+                if (rgn_n_rects_fast(&dc->s.clip->r) == 0) empty = true;
+                else {
+                    const pixman_box32_t &ce = dc->s.clip->r.extents;
+                    if (ce.x1 > lx0) lx0 = ce.x1;
+                    if (ce.y1 > ly0) ly0 = ce.y1;
+                    if (ce.x2 < lx1) lx1 = ce.x2;
+                    if (ce.y2 < ly1) ly1 = ce.y2;
+                    if (lx0 >= lx1 || ly0 >= ly1) empty = true;
+                }
+            }
+            int t = empty ? 1 : 2;
+            LONG bl = 0, bt = 0, br = 0, bb = 0;
+            if (!empty) {
+                int64_t dx = (int64_t)dc->s.wnd_org.x - (int64_t)dc->s.vp_org.x;
+                int64_t dy = (int64_t)dc->s.wnd_org.y - (int64_t)dc->s.vp_org.y;
+                bl = (LONG)(lx0 + dx); bt = (LONG)(ly0 + dy);
+                br = (LONG)(lx1 + dx); bb = (LONG)(ly1 + dy);
+            }
+            if (__builtin_expect(!tt_poke(&out->left, bl) || !tt_poke(&out->top, bt) ||
+                                 !tt_poke(&out->right, br) || !tt_poke(&out->bottom, bb), 0)) return 0;
+            return t;
+        }
+    }
+    return get_clip_box_slow(h, out);
 }
 static tt_window *toplevel_of(tt_window *w);
 static WINAPI int tt_GetRandomRgn(HDC h, HGDIOBJ rgn, INT which)

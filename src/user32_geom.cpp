@@ -565,38 +565,87 @@ static WINAPI TT_NOSP int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UIN
     return (int)((((uint32_t)(fy - ty)) << 16) | ((uint32_t)(fx - tx) & 0xFFFFu));
 }
 
-static WINAPI BOOL tt_AdjustWindowRectEx(RECT *r, DWORD style, BOOL menu, DWORD ex)
+/* Inline frame inset helpers for AdjustWindowRectEx* (0 SysV calls / 0 XMM6-15 spills; reads live PEB). */
+static inline __attribute__((always_inline)) int geom_padded_border()
 {
-    if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
-    RECT ins; frame_insets(style, ex, &ins);
+    uint8_t *peb = TEB_FIELD(uint8_t *, TEB_Peb);
+    uint32_t sub = 0;
+    if (__builtin_expect(!peb || !tt_peek_u32(peb + PEB_OSMajorVersion + 0x14, &sub), 0)) {
+        peb = tt_peb;
+        if (!peb || !tt_peek_u32(peb + PEB_OSMajorVersion + 0x14, &sub)) return 0;
+    }
+    return sub >= 6 ? 4 : 0;
+}
+static inline __attribute__((always_inline)) int geom_toplevel_border(DWORD style, DWORD ex, int border, int pad, int peb_pad)
+{
+    int b = 0;
+    if ((ex & (0x20000 /* WS_EX_STATICEDGE */ | 0x1 /* WS_EX_DLGMODALFRAME */)) == 0x20000) b = 1;
+    else if ((ex & 0x1) || (style & (WS_THICKFRAME | WS_DLGFRAME))) b = 2;
+    if ((style & WS_THICKFRAME) || ((style & WS_CAPTION) == WS_CAPTION && peb_pad)) b += border + pad;
+    if ((style & (WS_BORDER | WS_DLGFRAME)) || (ex & 0x1)) b++;
+    return b;
+}
+static inline __attribute__((always_inline)) void geom_frame_insets(DWORD style, DWORD exstyle, RECT *ins, int peb_pad)
+{
+    int b = 0, cap = 0;
+    if (tt_is_child_style(style)) {
+        if (style & WS_THICKFRAME) b = 4 + peb_pad;
+        else if (peb_pad && (style & WS_CAPTION) == WS_CAPTION) b = 4 + peb_pad;
+        else if ((exstyle & 0x1 /* WS_EX_DLGMODALFRAME */) || (style & WS_DLGFRAME)) b = 3;
+        else if (style & WS_BORDER) b = 1;
+        if (exstyle & 0x20000 /* WS_EX_STATICEDGE */) b += 1;
+        if ((style & WS_CAPTION) == WS_CAPTION) cap = (exstyle & 0x80 /* WS_EX_TOOLWINDOW */) ? 17 : 23;
+    } else {
+        if ((style & WS_CAPTION) == WS_CAPTION) cap = 23;
+        b = geom_toplevel_border(style, exstyle, 1 /* SM_CXBORDER */, 4, peb_pad);
+    }
+    ins->left = b; ins->right = b; ins->top = b + cap; ins->bottom = b;
+}
+static inline __attribute__((always_inline)) int geom_muldiv96(int a, int d)
+{
+    uint64_t num = (uint64_t)(uint32_t)a * (uint64_t)(uint32_t)d + 48u;
+    if (__builtin_expect((uint32_t)(num >> 32) >= 96u, 0)) return -1;
+#ifdef __x86_64__
+    uint32_t q = (uint32_t)(num / 96u);
+#else
+    uint32_t q, rem;
+    __asm__("divl %4" : "=a"(q), "=d"(rem) : "a"((uint32_t)num), "d"((uint32_t)(num >> 32)), "r"(96u));
+#endif
+    return __builtin_expect(q > (uint32_t)INT32_MAX, 0) ? -1 : (int)q;
+}
+static WINAPI TT_NOSP BOOL tt_AdjustWindowRectEx(RECT *r, DWORD style, BOOL menu, DWORD ex)
+{
+    if (__builtin_expect(!geom_writable_fast(r, sizeof *r), 0)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
+    RECT ins; geom_frame_insets(style, ex, &ins, geom_padded_border());
     if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; ins.right += 2; ins.bottom += 2; }
     r->left -= ins.left; r->top -= ins.top + (menu ? 20 : 0); r->right += ins.right; r->bottom += ins.bottom;
     return TRUE;
 }
-static WINAPI BOOL tt_AdjustWindowRect(RECT *r, DWORD style, BOOL menu) { return tt_AdjustWindowRectEx(r, style, menu, 0); }
+static WINAPI TT_NOSP BOOL tt_AdjustWindowRect(RECT *r, DWORD style, BOOL menu) { return tt_AdjustWindowRectEx(r, style, menu, 0); }
 /* the frame at another DPI: of the borders only the sizing one scales (SM_CXBORDER 1 + SM_CXPADDEDBORDER 4, each
  * rounded by itself; Win10+ AdjustWindowRectExForDpi always includes the padded border regardless of subsystem version),
  * the caption and menu bar keep their 1-pixel line, the client edge stays 2 (SM_CXEDGE) */
-static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, DWORD ex, UINT dpi)
+static WINAPI TT_NOSP BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, DWORD ex, UINT dpi)
 {
-    if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!dpi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    RECT ins; frame_insets(style, ex, &ins);
-    if ((int)dpi < 0) {
+    if (__builtin_expect(!geom_writable_fast(r, sizeof *r), 0)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
+    if (__builtin_expect(!dpi, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    int pad = geom_padded_border();
+    RECT ins; geom_frame_insets(style, ex, &ins, pad);
+    if (__builtin_expect((int)dpi < 0, 0)) {
         /* Win11: negative signed DPI fails internal GetSystemMetricsForDpi (GLE=87 -> 0 scaled border/caption/menu) */
         tt_set_last_error(ERROR_INVALID_PARAMETER);
-        int b = !tt_is_child_style(style) ? toplevel_border(style, ex, 0, 0) : ins.left;
+        int b = !tt_is_child_style(style) ? geom_toplevel_border(style, ex, 0, 0, pad) : ins.left;
         int top = b;
         if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { b += 2; top += 2; }
         r->left -= b; r->top -= top; r->right += b; r->bottom += b;
         return TRUE;
     }
-    int cap = ins.top - ins.bottom, d = (int)dpi, b = ins.left, pad = padded_border();
-    if (!tt_is_child_style(style)) b = toplevel_border(style, ex, MulDiv_(1, d, 96), MulDiv_(4, d, 96));
-    else if (b >= 4) b += MulDiv_(1, d, 96) + (pad ? MulDiv_(pad, d, 96) : 0) - (1 + pad);   /* a child's sizing border (frame_insets; below subsystem 6.0 not recorded) */
-    int top = b + (cap > 0 ? MulDiv_(cap - 1, d, 96) + 1 : 0);
+    int cap = ins.top - ins.bottom, d = (int)dpi, b = ins.left;
+    if (!tt_is_child_style(style)) b = geom_toplevel_border(style, ex, geom_muldiv96(1, d), geom_muldiv96(4, d), pad);
+    else if (b >= 4) b += geom_muldiv96(1, d) + (pad ? geom_muldiv96(pad, d) : 0) - (1 + pad);   /* a child's sizing border (frame_insets; below subsystem 6.0 not recorded) */
+    int top = b + (cap > 0 ? geom_muldiv96(cap - 1, d) + 1 : 0);
     if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { b += 2; top += 2; }
-    r->left -= b; r->top -= top + (menu ? MulDiv_(19, d, 96) + 1 : 0); r->right += b; r->bottom += b;
+    r->left -= b; r->top -= top + (menu ? geom_muldiv96(19, d) + 1 : 0); r->right += b; r->bottom += b;
     return TRUE;
 }
 

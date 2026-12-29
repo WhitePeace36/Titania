@@ -270,13 +270,19 @@ static WINAPI UINT tt_timeKillEvent(UINT id)
     return TIMERR_NOERROR;
 }
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 extern "C" WINAPI uint64_t tt_tick_fast_ms(void);
 /* MMTIME in milliseconds since system start (timeGetTime); a short size leaves it alone */
-static WINAPI UINT tt_timeGetSystemTime(UINT *mmt, UINT size)
+static WINAPI TT_NOSP UINT tt_timeGetSystemTime(UINT *mmt, UINT size)
 {
-    if (!mmt) return 129;   /* TIMERR_STRUCT (Win11 26100) */
-    if (size >= 12 /* sizeof(MMTIME) */) {
-        if (!tt_mem_writable(mmt, 12)) return 129;   /* TIMERR_STRUCT */
+    if (__builtin_expect(!mmt, 0)) return 129;   /* TIMERR_STRUCT (Win11 26100) */
+    if (__builtin_expect(size >= 12 /* sizeof(MMTIME) */, 1)) {
+        uintptr_t a = (uintptr_t)mmt, last = a + 11u;
+        if (__builtin_expect(last < a || !tt_touch_write_byte((void *)a), 0)) return 129;
+        if (__builtin_expect(((a ^ last) & ~(uintptr_t)4095u) != 0, 0))
+            if (!tt_touch_write_byte((void *)last)) return 129;
         mmt[0] = 1;   /* TIME_MS */
         mmt[1] = (DWORD)tt_tick_fast_ms();
     }

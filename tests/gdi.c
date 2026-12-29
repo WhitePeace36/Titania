@@ -1605,13 +1605,14 @@ static void test_ext_create_region(void)
         }
         CHECK(h && PtInRegion(h, 90, 150) && !PtInRegion(h, 10, 150) && !PtInRegion(h, 90, 50));
         DeleteObject(h);
-        {   /* sheared regions are one box per row: 8 parallelograms of 1M rows each exceed the 4M-row limit */
+        {   /* sheared regions have no artificial 4M-row cap: 8 parallelograms of 1M rows each succeed cleanly */
             RECT tall[8];
             for (int i = 0; i < 8; i++) SetRect(&tall[i], i * 20, 0, i * 20 + 10, 1000000);
             h = ecr(&shear, hs + 16, hs, RDH_RECTANGLES, 1, tall, 1);
             CHECK(h && PtInRegion(h, 5, 500000)); DeleteObject(h);
-            SetLastError(0xdeadbeef);
-            CHECK(!ecr(&shear, hs + 8 * 16, hs, RDH_RECTANGLES, 8, tall, 8) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+            h = ecr(&shear, hs + 8 * 16, hs, RDH_RECTANGLES, 8, tall, 8);
+            CHECK(h && PtInRegion(h, 5, 500000) && PtInRegion(h, 145, 500000));
+            if (h) DeleteObject(h);
         }
         SetLastError(0xdeadbeef);
         CHECK(!ecr(&xf, hs + 16, hs - 1, RDH_RECTANGLES, 1, &one, 1) && GetLastError() == 0xdeadbeef);   /* validation first */

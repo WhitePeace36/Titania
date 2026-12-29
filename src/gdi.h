@@ -165,6 +165,36 @@ struct gdi_dcstate {
     gdi_region *meta = nullptr;    /* meta region (SetMetaRgn/GetMetaRgn), device coordinates (owned copy) */
 };
 
+/* Plain POD growable stack for DC saved states (avoids libstdc++ vector assertion/realloc calls on hot SaveDC/RestoreDC). */
+struct gdi_saved_stack {
+    gdi_dcstate *buf = nullptr;
+    uint32_t n = 0, cap = 0;
+    gdi_saved_stack() = default;
+    ~gdi_saved_stack() { free(buf); }
+    gdi_saved_stack(const gdi_saved_stack &) = delete;
+    gdi_saved_stack &operator=(const gdi_saved_stack &) = delete;
+    bool empty() const { return n == 0; }
+    size_t size() const { return n; }
+    size_t capacity() const { return cap; }
+    gdi_dcstate &back() { return buf[n - 1]; }
+    const gdi_dcstate &back() const { return buf[n - 1]; }
+    gdi_dcstate *begin() { return buf; }
+    gdi_dcstate *end() { return buf + n; }
+    const gdi_dcstate *begin() const { return buf; }
+    const gdi_dcstate *end() const { return buf + n; }
+    void push_back_unchecked(const gdi_dcstate &s) { buf[n++] = s; }
+    void pop_back() { if (n) n--; }
+    bool reserve(size_t want)
+    {
+        if (want <= cap) return true;
+        if (want > (size_t)UINT32_MAX || want > SIZE_MAX / sizeof(gdi_dcstate)) return false;
+        gdi_dcstate *p = (gdi_dcstate *)realloc(buf, want * sizeof(gdi_dcstate));
+        if (!p) return false;
+        buf = p; cap = (uint32_t)want;
+        return true;
+    }
+};
+
 struct gdi_dc : gdi_obj {
     int kind = 0;              /* 0 memory, 1 window, 2 screen, 3 information, 4 enhanced metafile, 5 metafile, 6 printer */
     HWND hwnd = nullptr; bool whole_window = false;
@@ -174,7 +204,7 @@ struct gdi_dc : gdi_obj {
     POINT origin = {};         /* device (0,0) inside the surface */
     RECT vis = {};             /* visible device area, relative to origin */
     gdi_dcstate s;
-    std::vector<gdi_dcstate> saved;
+    gdi_saved_stack saved;
     gdi_path path;
     RECT bounds = {}; bool track_bounds = false;
     RECT dirty = {}; bool has_dirty = false;   /* window DCs: what changed, for presentation */

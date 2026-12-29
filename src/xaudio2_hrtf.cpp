@@ -9,6 +9,7 @@
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 
 namespace tt_xa2 {
 
@@ -34,8 +35,73 @@ struct IXAPOHrtfParameters : tt::IUnknown {
     virtual HRESULT WINAPI SetEnvironment(int environment) = 0;
 };
 
-static bool finite_(float v) { return v == v && v - v == 0; }
+static inline __attribute__((always_inline)) bool finite_(float v) { return v == v && v - v == 0; }
 static float clamp_db(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* Zero-SysV-call futex lock for per-frame HrtfParams updates (matches audio.cpp ClientLock; 0 XMM6-15 spills). */
+struct HrtfLock {
+    uint32_t w = 0;   /* 0=free, 1=held, 2=contended */
+    static WINAPI __attribute__((noinline, cold)) void lock_slow(uint32_t *lk)
+    {
+        for (int spin = 0; spin < 40; spin++) {
+            uint32_t v = __atomic_load_n(lk, __ATOMIC_RELAXED);
+            if (v == 0u && __atomic_compare_exchange_n(lk, &v, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return;
+            __builtin_ia32_pause();
+        }
+        for (;;) {
+            if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+                tt_ns_blocked--;
+                tt_nosuspend_leave(); tt_nosuspend_enter();
+                continue;
+            }
+            uintptr_t prev_futex = tt_blocked_futex;
+            tt_blocked_futex = (uintptr_t)lk;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_futex_wait(lk, 2u, NULL);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_blocked_futex = prev_futex;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        }
+    }
+    static WINAPI __attribute__((noinline, cold)) void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 1); }
+    static WINAPI __attribute__((noinline, cold)) void nosuspend_leave_slow(void) { tt_nosuspend_leave_slow(); }
+    __attribute__((always_inline)) void lock()
+    {
+        tt_nosuspend_enter();
+        uint32_t z = 0;
+        if (__builtin_expect(!__atomic_compare_exchange_n(&w, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
+            lock_slow(&w);
+    }
+    __attribute__((always_inline)) bool trylock()
+    {
+        tt_nosuspend_enter();
+        uint32_t z = 0;
+        if (__builtin_expect(__atomic_compare_exchange_n(&w, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1))
+            return true;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
+            nosuspend_leave_slow();
+        return false;
+    }
+    __attribute__((always_inline)) void unlock()
+    {
+        if (__builtin_expect(__atomic_exchange_n(&w, 0u, __ATOMIC_RELEASE) != 1u, 0))
+            unlock_wake(&w);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
+            nosuspend_leave_slow();
+    }
+};
+struct HrtfGuard {
+    HrtfLock &l;
+    __attribute__((always_inline)) explicit HrtfGuard(HrtfLock &m) : l(m) { l.lock(); }
+    __attribute__((always_inline)) ~HrtfGuard() { l.unlock(); }
+    HrtfGuard(const HrtfGuard &) = delete;
+    HrtfGuard &operator=(const HrtfGuard &) = delete;
+};
 
 class HrtfApo final : public tt::Com<HrtfApo, IXAPO> {
     struct Params { float pos[3] = { 0, 0, 0 }; float rot[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 }; float gain_db = 0; int env = HrtfEnvSmall; };
@@ -47,9 +113,9 @@ class HrtfApo final : public tt::Com<HrtfApo, IXAPO> {
     int dir_type_ = HrtfOmniDirectional;
     float dir_scale_ = 0, dir_order_ = 1, cone_in_ = 0, cone_out_ = 0;
     /* parameters: written under lock_ by the app, taken by Process with a trylock */
-    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    HrtfLock lock_;
 public:
-    ~HrtfApo() { pthread_mutex_destroy(&lock_); }
+    ~HrtfApo() = default;
 private:
     Params pending_, cur_;
     bool dirty_ = false;
@@ -144,9 +210,9 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     /* one parameter change, atomic against other setters */
-    template <class F> HRESULT update(F f)
+    template <class F> __attribute__((always_inline)) HRESULT update(F f)
     {
-        tt::ScopedLock l(lock_);
+        HrtfGuard l(lock_);
         f(pending_);
         __atomic_store_n(&dirty_, true, __ATOMIC_RELEASE);
         return S_OK;
@@ -213,7 +279,7 @@ public:
         rate_ = in_rate;
         for (int i = 0; i < COMBS; i++) comb_[i].assign((size_t)(16.7f * 3.0f * (float)rate_ / 1000.0f) + 2, 0.0f);   /* the Large room */
         {   /* not real time: the current parameters and the room for this rate, before the first Process */
-            tt::ScopedLock l(lock_);
+            HrtfGuard l(lock_);
             cur_ = pending_;
             __atomic_store_n(&dirty_, false, __ATOMIC_RELEASE);
         }
@@ -237,13 +303,13 @@ public:
     WINAPI __attribute__((noinline, cold)) void sync_params_slow()
     {
         /* never wait for the app on the RT audio thread: a busy lock keeps the last parameters */
-        if (pthread_mutex_trylock(&lock_) == 0) {
+        if (lock_.trylock()) {
             bool changed = __atomic_load_n(&dirty_, __ATOMIC_RELAXED);
             if (changed) {
                 cur_ = pending_;
                 __atomic_store_n(&dirty_, false, __ATOMIC_RELEASE);
             }
-            pthread_mutex_unlock(&lock_);
+            lock_.unlock();
             if (changed) {
                 tune_room(cur_.env);
                 targets(cur_, target_);
@@ -337,33 +403,52 @@ public:
         if (*piid == IID_IXAPOHrtfParameters) { AddRef(); *out = this; return S_OK; }
         return d_->QueryInterface(*piid, out);
     }
-    HRESULT WINAPI SetSourcePosition(const HrtfPosition *p) override
-    {
-        if (!p || !tt_mem_readable(p, sizeof(*p))) return E_POINTER;
-        HrtfPosition s;
-        memcpy(&s, p, sizeof(s));   /* update runs under the lock */
-        if (!finite_(s.x) || !finite_(s.y) || !finite_(s.z)) return E_INVALIDARG;
-        return d_->update([&](auto &v) { v.pos[0] = s.x; v.pos[1] = s.y; v.pos[2] = s.z; });
-    }
-    HRESULT WINAPI SetSourceOrientation(const HrtfOrientation *o) override
-    {
-        if (!o || !tt_mem_readable(o, sizeof(*o))) return E_POINTER;
-        HrtfOrientation s;
-        memcpy(&s, o, sizeof(s));   /* update runs under the lock */
-        for (float f : s.element) if (!finite_(f)) return E_INVALIDARG;
-        return d_->update([&](auto &v) { memcpy(v.rot, s.element, sizeof v.rot); });
-    }
-    HRESULT WINAPI SetSourceGain(float gain) override
-    {
-        if (!(gain >= HRTF_MIN_GAIN_LIMIT && gain <= HRTF_MAX_GAIN_LIMIT)) return E_INVALIDARG;
-        return d_->update([&](auto &v) { v.gain_db = gain; });
-    }
-    HRESULT WINAPI SetEnvironment(int env) override
-    {
-        if (env < HrtfEnvSmall || env > HrtfEnvOutdoors) return E_INVALIDARG;
-        return d_->update([&](auto &v) { v.env = env; });
-    }
+    HRESULT WINAPI SetSourcePosition(const HrtfPosition *p) override;
+    HRESULT WINAPI SetSourceOrientation(const HrtfOrientation *o) override;
+    HRESULT WINAPI SetSourceGain(float gain) override;
+    HRESULT WINAPI SetEnvironment(int env) override;
 };
+
+/* Out-of-line non-COMDAT definitions so tt_peek_table entries stay in regular .text (0 XMM6-15 spills, 0 canary). */
+HRESULT WINAPI TT_NOSP HrtfParams::SetSourcePosition(const HrtfPosition *p)
+{
+    if (__builtin_expect(!p, 0)) return E_POINTER;
+    uintptr_t a = (uintptr_t)p;
+    if (__builtin_expect(a + sizeof(*p) - 1u < a, 0)) return E_POINTER;
+    uint32_t u0, u1, u2;
+    if (__builtin_expect(!tt_peek_u32(p, &u0) || !tt_peek_u32((const uint32_t *)p + 1, &u1) ||
+                         !tt_peek_u32((const uint32_t *)p + 2, &u2), 0)) return E_POINTER;
+    float x, y, z;
+    memcpy(&x, &u0, 4); memcpy(&y, &u1, 4); memcpy(&z, &u2, 4);
+    if (__builtin_expect(!finite_(x) || !finite_(y) || !finite_(z), 0)) return E_INVALIDARG;
+    return d_->update([&](auto &v) { v.pos[0] = x; v.pos[1] = y; v.pos[2] = z; });
+}
+HRESULT WINAPI TT_NOSP HrtfParams::SetSourceOrientation(const HrtfOrientation *o)
+{
+    if (__builtin_expect(!o, 0)) return E_POINTER;
+    uintptr_t a = (uintptr_t)o;
+    if (__builtin_expect(a + sizeof(*o) - 1u < a, 0)) return E_POINTER;
+    float el[9];
+    const uint32_t *src = (const uint32_t *)o;
+    for (int i = 0; i < 9; i++) {
+        uint32_t u;
+        if (__builtin_expect(!tt_peek_u32(src + i, &u), 0)) return E_POINTER;
+        memcpy(&el[i], &u, 4);
+    }
+    for (int i = 0; i < 9; i++)
+        if (__builtin_expect(!finite_(el[i]), 0)) return E_INVALIDARG;
+    return d_->update([&](auto &v) { for (int i = 0; i < 9; i++) v.rot[i] = el[i]; });
+}
+HRESULT WINAPI TT_NOSP HrtfParams::SetSourceGain(float gain)
+{
+    if (__builtin_expect(!(gain >= HRTF_MIN_GAIN_LIMIT && gain <= HRTF_MAX_GAIN_LIMIT), 0)) return E_INVALIDARG;
+    return d_->update([&](auto &v) { v.gain_db = gain; });
+}
+HRESULT WINAPI TT_NOSP HrtfParams::SetEnvironment(int env)
+{
+    if (__builtin_expect(env < HrtfEnvSmall || env > HrtfEnvOutdoors, 0)) return E_INVALIDARG;
+    return d_->update([&](auto &v) { v.env = env; });
+}
 
 HRESULT WINAPI HrtfApo::QueryInterface(const GUID &iid, void **out)
 {

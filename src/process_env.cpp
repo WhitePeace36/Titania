@@ -1003,6 +1003,9 @@ static bool wow64_redirect(char *rest)
 static pthread_rwlock_t cwd_lock = PTHREAD_RWLOCK_INITIALIZER;
 static char *cwd_win, *cwd_host;
 static std::u16string cwd_published_w;   /* last CurrentDirectory.DosPath published by cwd_publish_impl (under cwd_lock) */
+static constexpr size_t CWD_PUB_FAST_CAP = 260;
+static size_t cwd_pub_fast_len;          /* mirrors cwd_published_w.size(); fenced by cwd_peb_seq */
+static WCHAR cwd_pub_fast_buf[CWD_PUB_FAST_CAP];
 void tt_cwd_set(const char *win, const char *host)
 {
     char *w = strdup(win), *h = strdup(host);
@@ -1200,6 +1203,12 @@ static void cwd_publish_impl(bool force_reopen)
                 cwd_peb_obj = hobj ? hobj.get() : NULL;
                 if (cwd_peb_obj) __atomic_add_fetch(&cwd_peb_obj->refs, 1, __ATOMIC_ACQ_REL);
                 cwd_published_w = std::move(name);
+                size_t pub_n = cwd_published_w.size();
+                if (pub_n <= CWD_PUB_FAST_CAP) {
+                    for (size_t i = 0; i < pub_n; i++)
+                        __atomic_store_n(&cwd_pub_fast_buf[i], (WCHAR)cwd_published_w[i], __ATOMIC_RELAXED);
+                }
+                __atomic_store_n(&cwd_pub_fast_len, pub_n, __ATOMIC_RELAXED);
             } else {
                 stale = h;   /* nobody took it */
                 stale_obj = hobj.release();
@@ -1436,41 +1445,63 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
         /* If guest directly edited PEB->ProcessParameters->CurrentDirectory.DosPath away from what we
          * published, resolve relative paths against that single fault-safe snapshot instead of Linux's host cwd. */
         static __thread int peb_rel_depth = 0;
+        WCHAR peb_sbuf[128], *peb_buf = NULL;
+        size_t peb_nch = 0;
+        bool have_peb_cwd = false;
+        auto free_peb_cwd = [&]() { if (peb_buf && peb_buf != peb_sbuf) free(peb_buf); peb_buf = NULL; };
         if (!verbatim && s[0] != '/' && *s && peb_rel_depth == 0) {
-            WCHAR sbuf[128], *buf = NULL;
-            size_t nch = 0;
-            if (tt_peb_cwd_snapshot(sbuf, 128, &buf, &nch)) {
-                bool diverged = false;
-                {
+            have_peb_cwd = tt_peb_cwd_snapshot(peb_sbuf, 128, &peb_buf, &peb_nch);
+            if (have_peb_cwd) {
+                bool diverged = false, checked = false;
+                uint32_t seq1 = __atomic_load_n(&cwd_peb_seq, __ATOMIC_ACQUIRE);
+                if (__builtin_expect(!(seq1 & 1u), 1)) {
+                    size_t plen = __atomic_load_n(&cwd_pub_fast_len, __ATOMIC_RELAXED);
+                    if (plen == 0) {
+                        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                        if (__builtin_expect(__atomic_load_n(&cwd_peb_seq, __ATOMIC_RELAXED) == seq1, 1))
+                            checked = true;
+                    } else if (plen == peb_nch && plen <= CWD_PUB_FAST_CAP) {
+                        bool eq = true;
+                        for (size_t i = 0; i < plen; i++) {
+                            if (peb_buf[i] != __atomic_load_n(&cwd_pub_fast_buf[i], __ATOMIC_RELAXED)) { eq = false; break; }
+                        }
+                        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                        if (__builtin_expect(__atomic_load_n(&cwd_peb_seq, __ATOMIC_RELAXED) == seq1 && eq, 1))
+                            checked = true;
+                    }
+                }
+                if (__builtin_expect(!checked, 0)) {
                     tt::ScopedRdLock rl(cwd_lock);
                     if (!cwd_published_w.empty() &&
-                        (nch != cwd_published_w.size() || memcmp(buf, cwd_published_w.data(), nch * sizeof(WCHAR)) != 0))
+                        (peb_nch != cwd_published_w.size() || memcmp(peb_buf, cwd_published_w.data(), peb_nch * sizeof(WCHAR)) != 0))
                         diverged = true;
                 }
-                char *cw = diverged ? cwd_snap_to_utf8(buf, nch) : NULL;
-                if (buf != sbuf) free(buf);
-                if (cw) {
-                    if (isalpha((unsigned char)cw[0]) && cw[1] == ':') {
-                        std::string full = cw;
-                        if (full.back() != '\\') full += '\\';
-                        full += s;
-                        for (char &c : full) if (c == '/') c = '\\';
-                        free(cw); free_tmp();
-                        peb_rel_depth++;
-                        char *r = tt_win_to_unix_ex(full.c_str(), sbo_buf, sbo_cap, out_st, out_state);
-                        peb_rel_depth--;
-                        return r;
+                if (__builtin_expect(diverged, 0)) {
+                    char *cw = cwd_snap_to_utf8(peb_buf, peb_nch);
+                    if (cw) {
+                        if (isalpha((unsigned char)cw[0]) && cw[1] == ':') {
+                            std::string full = cw;
+                            if (full.back() != '\\') full += '\\';
+                            full += s;
+                            for (char &c : full) if (c == '/') c = '\\';
+                            free(cw); free_peb_cwd(); free_tmp();
+                            peb_rel_depth++;
+                            char *r = tt_win_to_unix_ex(full.c_str(), sbo_buf, sbo_cap, out_st, out_state);
+                            peb_rel_depth--;
+                            return r;
+                        }
+                        free(cw);
                     }
-                    free(cw);
                 }
             }
         }
         /* Under --no-z-drive, ALWAYS resolve relative paths against the Windows CWD so map_drive clamps '..'
          * at the Windows drive root and never falls through to an outside Linux host CWD. */
         if (tt_no_z_drive() && !verbatim && s[0] != '/' && *s && peb_rel_depth == 0) {
-            char *cw = tt_cwd_get();
+            char *cw = have_peb_cwd ? cwd_snap_to_utf8(peb_buf, peb_nch) : NULL;
+            if (!cw) cw = tt_cwd_get();
             std::string full = (cw && isalpha((unsigned char)cw[0]) && cw[1] == ':') ? std::string(cw) : std::string("C:\\");
-            free(cw);
+            free(cw); free_peb_cwd();
             if (full.back() != '\\') full += '\\';
             full += s;
             for (char &c : full) if (c == '/') c = '\\';
@@ -1484,19 +1515,46 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
          * string completes into C:\windows\... is resolved as that full path (redirection applies,
          * with the thread's state now, as on Windows) */
         if (!TT_64 && !verbatim && s[0] != '/' && *s) {
-            char *cw = tt_cwd_get();
-            if (cw && (cw[0] == 'C' || cw[0] == 'c') && cw[1] == ':' && cw[2] == '\\') {
-                std::string full = cw;
-                if (full.back() != '\\') full += '\\';
-                full += s;
-                for (char &c : full) if (c == '/') c = '\\';
-                if (full.size() >= 10 && !strncasecmp(full.c_str() + 3, "windows", 7) && (full[10] == '\\' || !full[10])) {
-                    free(cw); free_tmp();
-                    return tt_win_to_unix_ex(full.c_str(), sbo_buf, sbo_cap, out_st, out_state);
+            bool maybe_win = false;
+            if (have_peb_cwd) {
+                size_t clen = peb_nch;
+                while (clen && peb_buf[clen - 1] == 0) clen--;
+                if (clen > 3 && peb_buf[clen - 1] == '\\') clen--;
+                if (clen == 0) {
+                    maybe_win = true;   /* all-NUL PEB DosPath: fall back to tt_cwd_get() -> cwd_get_host() */
+                } else if (clen >= 3 && (peb_buf[0] == 'C' || peb_buf[0] == 'c') && peb_buf[1] == ':' && peb_buf[2] == '\\') {
+                    if (clen == 3) {
+                        maybe_win = !strncasecmp(s, "windows", 7) && (s[7] == '\\' || s[7] == '/' || !s[7]);
+                    } else if (clen >= 10 && (clen == 10 || peb_buf[10] == '\\')) {
+                        static const char kWin[7] = { 'w', 'i', 'n', 'd', 'o', 'w', 's' };
+                        maybe_win = true;
+                        for (int i = 0; i < 7; i++) {
+                            WCHAR c = peb_buf[3 + i];
+                            if (c >= 'A' && c <= 'Z') c += 32;
+                            if (c != (WCHAR)(unsigned char)kWin[i]) { maybe_win = false; break; }
+                        }
+                    }
                 }
+            } else {
+                maybe_win = true;
             }
-            free(cw);
+            if (__builtin_expect(maybe_win, 0)) {
+                char *cw = have_peb_cwd ? cwd_snap_to_utf8(peb_buf, peb_nch) : NULL;
+                if (!cw) cw = tt_cwd_get();
+                if (cw && (cw[0] == 'C' || cw[0] == 'c') && cw[1] == ':' && cw[2] == '\\') {
+                    std::string full = cw;
+                    if (full.back() != '\\') full += '\\';
+                    full += s;
+                    for (char &c : full) if (c == '/') c = '\\';
+                    if (full.size() >= 10 && !strncasecmp(full.c_str() + 3, "windows", 7) && (full[10] == '\\' || !full[10])) {
+                        free(cw); free_peb_cwd(); free_tmp();
+                        return tt_win_to_unix_ex(full.c_str(), sbo_buf, sbo_cap, out_st, out_state);
+                    }
+                }
+                free(cw);
+            }
         }
+        free_peb_cwd();
         if (!verbatim && s[0] != '/' && *s) normalize_win_path(s, false);   /* relative to the current directory */
         if (!verbatim && s[0] == '.' && s[1] == '\0') {
             /* Preserve symlink CWD (e.g. SetCurrentDirectoryW to a directory symlink): "." resolves through the
@@ -3168,12 +3226,13 @@ static const WCHAR *peb_env_nul(const WCHAR *p, const WCHAR *end)
  * program wrote there itself counts at once (caller holds env_rwlock).
  * Returns true if PEB Environment exists (setting *val_out to malloc'd WCHAR value or NULL if absent). What the block
  * does not say up to where it gets unreadable is absent: tt_env may be out of date. */
-static bool peb_env_get_w_locked(const WCHAR *name, size_t nl, WCHAR **val_out)
+static bool peb_env_get_w_sbo_locked(const WCHAR *name, size_t nl, WCHAR **val_out, WCHAR *sbuf, size_t scap, size_t *len_out)
 {
     const WCHAR *p = peb_env_ptr_locked();
     if (!p) return false;
     const WCHAR *end = (const WCHAR *)(UINTPTR_MAX & ~(uintptr_t)7u);
     *val_out = NULL;
+    if (len_out) *len_out = 0;
     if (!nl) return true;
     for (size_t i = 1; i < nl; i++) if (name[i] == '=') return true;   /* (a name ends at the first '=' after its first character) */
     for (;;) {
@@ -3188,23 +3247,61 @@ static bool peb_env_get_w_locked(const WCHAR *name, size_t nl, WCHAR **val_out)
         if (hit) {
             const WCHAR *v = p + nl + 1;
             size_t vl = (size_t)(e - v);
-            WCHAR *out = (WCHAR *)malloc((vl + 1) * sizeof(WCHAR));
+            WCHAR *out = (sbuf && vl + 1 <= scap) ? sbuf : (WCHAR *)malloc((vl + 1) * sizeof(WCHAR));
             for (size_t k = 0; out && k < vl; k++) {
-                if (!tt_peek_u16(v + k, &ch)) { free(out); return true; }
+                if (!tt_peek_u16(v + k, &ch)) { if (out != sbuf) free(out); return true; }
                 out[k] = (WCHAR)ch;
             }
             if (out) out[vl] = 0;
             *val_out = out;
+            if (len_out) *len_out = vl;
             return true;
         }
         p = e + 1;
     }
 }
+static bool peb_env_get_w_locked(const WCHAR *name, size_t nl, WCHAR **val_out)
+{
+    return peb_env_get_w_sbo_locked(name, nl, val_out, NULL, 0, NULL);
+}
 /* ntdll's RtlQueryEnvironmentVariable(_U) on the process environment; false: no block in the PEB */
 bool tt_env_peb_get_w(const WCHAR *name, size_t nl, WCHAR **val_out)
 {
     tt::ScopedRdLock rl(env_rwlock);
-    return peb_env_get_w_locked(name, nl, val_out);
+    return peb_env_get_w_sbo_locked(name, nl, val_out, NULL, 0, NULL);
+}
+static bool env_peb_get_w_sbo(const WCHAR *name, size_t nl, WCHAR *sbuf, size_t scap, WCHAR **val_out, size_t *len_out)
+{
+    tt::ScopedRdLock rl(env_rwlock);
+    return peb_env_get_w_sbo_locked(name, nl, val_out, sbuf, scap, len_out);
+}
+static WINAPI __attribute__((noinline, cold)) void trace_env_a_cold(LPCSTR name, const void *caller, bool found)
+{
+    tt_trace_env("GetEnvironmentVariableA", tt::AU(name), caller, found);
+}
+static WINAPI __attribute__((noinline, cold)) void trace_env_w_cold(LPCWSTR name, const void *caller, bool found)
+{
+    char *n8 = tt_w2u(name, -1);
+    tt_trace_env("GetEnvironmentVariableW", n8, caller, found);
+    free(n8);
+}
+static WINAPI __attribute__((noinline, cold)) WCHAR *env_get_fallback_w_cold(LPCWSTR name, const void *caller, size_t *len_out)
+{
+    char *n8 = tt_w2u(name, -1), *v = tt_env_get(n8);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_env("GetEnvironmentVariableW", n8, caller, v != NULL);
+    free(n8);
+    if (!v) { *len_out = 0; return NULL; }
+    WCHAR *w = tt_u2w(v, -1);
+    free(v);
+    *len_out = w ? tt_wcslen(w) : 0;
+    return w;
+}
+static WINAPI __attribute__((noinline, cold)) char *env_get_fallback_a_cold(LPCSTR name, const void *caller)
+{
+    char *v = tt_env_get(tt::AU(name));
+    if (__builtin_expect(tt_debug, 0)) tt_trace_env("GetEnvironmentVariableA", tt::AU(name), caller, v != NULL);
+    if (v && !tt_au_same(v, tt_acp)) { char *a = tt_u2a(v, -1, tt_acp); free(v); v = a; }   /* ASCII needs no copy */
+    return v;
 }
 static WCHAR *peb_env_copy_w_locked(void)
 {
@@ -3221,23 +3318,59 @@ static WCHAR *peb_env_copy_w_locked(void)
     return w;
 }
 /* the A functions: names and values in the ANSI code page (the environment itself is UTF-8) */
-static WINAPI DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD size)
+static WINAPI __attribute__((noipa)) DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD size)
 {
     if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }   /* not the "=C:" entries either */
-    WCHAR *nw = tt_acp2w(name, -1), *vw = NULL;
+    WCHAR kstack[128], vstack[256];
+    WCHAR *nw_heap = NULL, *nw = NULL, *vw = NULL;
+    size_t nlen = 0, vlen = 0;
+    /* ASCII fast path for name conversion (avoids malloc/free on typical env names) */
+    bool ascii_name = true;
+    for (; name[nlen]; nlen++) {
+        unsigned char c = (unsigned char)name[nlen];
+        if (c >= 0x80 || nlen >= 128) { ascii_name = false; break; }
+        kstack[nlen] = (WCHAR)c;
+    }
+    if (ascii_name) {
+        nw = kstack;
+    } else {
+        nw_heap = tt_acp2w(name, -1);
+        nw = nw_heap;
+        if (nw) nlen = tt_wcslen(nw);
+    }
     bool from_peb = false;
     if (nw) {
-        from_peb = tt_env_peb_get_w(nw, tt_wcslen(nw), &vw);
-        free(nw);
+        from_peb = env_peb_get_w_sbo(nw, nlen, vstack, 256, &vw, &vlen);
+        free(nw_heap);
     }
     char *v = NULL;
-    if (from_peb) {
-        if (vw) { v = tt_w2a(vw, -1, tt_acp); free(vw); }
-        if (tt_debug) tt_trace_env("GetEnvironmentVariableA", tt::AU(name), __builtin_return_address(0), v);
+    if (__builtin_expect(from_peb, 1)) {
+        if (vw) {
+            /* Fast ASCII value copy directly to caller buffer without heap allocation */
+            if (vlen < 256) {
+                char astack[256];
+                bool ascii_val = true;
+                for (size_t i = 0; i < vlen; i++) {
+                    if (vw[i] >= 0x80) { ascii_val = false; break; }
+                    astack[i] = (char)vw[i];
+                }
+                if (ascii_val) {
+                    astack[vlen] = '\0';
+                    if (vw != vstack) free(vw);
+                    if (__builtin_expect(tt_debug, 0)) trace_env_a_cold(name, __builtin_return_address(0), true);
+                    DWORD n = (DWORD)vlen;
+                    if (n + 1 > size) return n + 1;
+                    if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+                    memcpy(buf, astack, n + 1);
+                    return n;
+                }
+            }
+            v = tt_w2a(vw, -1, tt_acp);
+            if (vw != vstack) free(vw);
+        }
+        if (__builtin_expect(tt_debug, 0)) trace_env_a_cold(name, __builtin_return_address(0), v != NULL);
     } else {
-        v = tt_env_get(tt::AU(name));
-        if (tt_debug) tt_trace_env("GetEnvironmentVariableA", tt::AU(name), __builtin_return_address(0), v);
-        if (v && !tt_au_same(v, tt_acp)) { char *a = tt_u2a(v, -1, tt_acp); free(v); v = a; }   /* ASCII needs no copy */
+        v = env_get_fallback_a_cold(name, __builtin_return_address(0));
     }
     if (!v) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
     DWORD n = (DWORD)strlen(v);
@@ -3246,25 +3379,31 @@ static WINAPI DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD siz
     memcpy(buf, v, n + 1); free(v);
     return n;
 }
-static WINAPI DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD size)
+static WINAPI __attribute__((noipa)) DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD size)
 {
     if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
+    WCHAR kstack[128], vstack[256];
+    /* Snapshot key before env_rwlock (guest memory may fault): stack fast buffer, dynamic spill for long names. */
+    size_t nlen = tt_wcslen(name);
+    WCHAR *kheap = nlen > 128 ? (WCHAR *)malloc(nlen * sizeof(WCHAR)) : NULL;
+    if (__builtin_expect(nlen > 128 && !kheap, 0)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    WCHAR *kptr = kheap ? kheap : kstack;
+    memcpy(kptr, name, nlen * sizeof(WCHAR));
     WCHAR *w = NULL;
-    const std::vector<WCHAR> key(name, name + tt_wcslen(name));   /* before the lock: the program's memory may fault */
-    const bool from_peb = tt_env_peb_get_w(key.data(), key.size(), &w);
-    if (from_peb) {
-        if (tt_debug) { char *n8 = tt_w2u(name, -1); tt_trace_env("GetEnvironmentVariableW", n8, __builtin_return_address(0), w); free(n8); }
+    size_t vlen = 0;
+    const bool from_peb = env_peb_get_w_sbo(kptr, nlen, vstack, 256, &w, &vlen);
+    free(kheap);
+    if (__builtin_expect(from_peb, 1)) {
+        if (__builtin_expect(tt_debug, 0)) trace_env_w_cold(name, __builtin_return_address(0), w != NULL);
     } else {
-        char *n8 = tt_w2u(name, -1), *v = tt_env_get(n8);
-        if (tt_debug) tt_trace_env("GetEnvironmentVariableW", n8, __builtin_return_address(0), v);
-        free(n8);
-        if (v) { w = tt_u2w(v, -1); free(v); }
+        w = env_get_fallback_w_cold(name, __builtin_return_address(0), &vlen);
     }
     if (!w) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
-    DWORD n = (DWORD)tt_wcslen(w);
-    if (n + 1 > size) { free(w); if (buf && size) buf[0] = 0; return n + 1; }   /* too small: an empty string (Vista on) */
-    if (!buf) { free(w); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    memcpy(buf, w, (n + 1) * 2); free(w);
+    DWORD n = (DWORD)vlen;
+    if (n + 1 > size) { if (w != vstack) free(w); if (buf && size) buf[0] = 0; return n + 1; }   /* too small: an empty string (Vista on) */
+    if (!buf) { if (w != vstack) free(w); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    memcpy(buf, w, (n + 1) * sizeof(WCHAR));
+    if (w != vstack) free(w);
     return n;
 }
 static WINAPI BOOL tt_SetEnvironmentVariableA(LPCSTR n, LPCSTR v)
