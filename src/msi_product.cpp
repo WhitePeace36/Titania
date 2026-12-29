@@ -15,6 +15,8 @@
 #include "lnk.h"
 #include "util/close_error.h"
 #include "util/code_ptr.h"
+#include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/file_save.h"
 #include "util/file_url.h"
 #include "util/guest_copy.h"
@@ -871,7 +873,7 @@ void publish_product(Package *p)
                     if (!blob) continue;
                     std::string up = unix_path(base + iname);
                     if (up.empty()) continue;
-                    tt_write_file_atomic(up.c_str(), blob->data.data(), blob->data.size(), 0644, false);
+                    tt_write_file_atomic(up.c_str(), blob->data.data(), blob->data.size(), 0644, true);
                 }
             }
         }
@@ -4087,11 +4089,20 @@ static UINT read_patches_multi_sz(HKEY_ root, const ustr &pkey, std::vector<ustr
     DWORD type = 0, size = 0;
     LONG e = api<q_t>("advapi32", "RegQueryValueExW")(h, wc(u"Patches"), nullptr, &type, nullptr, &size);
     if (e) { close_key(h); return ERROR_SUCCESS; }
-    if (type != 7 /* REG_MULTI_SZ */ || size > 16u * 1024u * 1024u) { close_key(h); return E_BAD_CONFIGURATION; }
+    if (type != 7 /* REG_MULTI_SZ */) { close_key(h); return E_BAD_CONFIGURATION; }
     std::vector<uint8_t> d;
-    e = tt_sized_read(size, ERROR_MORE_DATA, [&](DWORD &n) { d.assign((size_t)n + 4, 0); return api<q_t>("advapi32", "RegQueryValueExW")(h, wc(u"Patches"), nullptr, &type, d.data(), &n); });
+    e = tt_sized_read(size, ERROR_MORE_DATA, [&](DWORD &n) {
+        size_t need = 0;
+        if (!tt::checked_add((size_t)n, (size_t)4, &need) || !tt::try_vec_grow(d, need)) return (LONG)ERROR_NOT_ENOUGH_MEMORY;
+        d.assign(need, 0);
+        return api<q_t>("advapi32", "RegQueryValueExW")(h, wc(u"Patches"), nullptr, &type, d.data(), &n);
+    });
+    if (e == (LONG)ERROR_NOT_ENOUGH_MEMORY) { close_key(h); return 14 /* ERROR_OUTOFMEMORY */; }
     if (e) { close_key(h); return ERROR_SUCCESS; }
-    ustr raw((const char16_t *)d.data(), size / 2);
+    if (type != 7 /* REG_MULTI_SZ */) { close_key(h); return E_BAD_CONFIGURATION; }
+    ustr raw;
+    if (!tt::try_str_reserve(raw, size / 2)) { close_key(h); return 14 /* ERROR_OUTOFMEMORY */; }
+    raw.assign((const char16_t *)d.data(), size / 2);
     bool any_bad = false;
     for (auto &x : multi_sz(raw)) {
         if (x.size() != 32 || unsquash_guid(x).empty()) { any_bad = true; continue; }
@@ -4661,9 +4672,10 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
                     }
                     if (!is_last) return true;
                     int cfd = ao.fd; ao.fd = -1;
+                    int se = tt_fd_sync(cfd, false);
                     int ce = tt_fd_close_error(cfd);
-                    close(cfd);
-                    if (ce) return false;
+                    int cl = close(cfd);
+                    if (se || ce || cl != 0) return false;
                     staged.push_back({ std::move(ao.tmp), std::move(ao.dst) });
                     ao.tmp.clear();
                     active.erase(it);
@@ -4702,9 +4714,21 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
     }
     UINT cr = db->commit();
     if (cr) return cr;
+    std::unordered_set<std::string> synced_dirs;
     for (auto &s : staged) {
         if (rename(s.tmp.c_str(), s.dst.c_str()) != 0) return E_INSTALL_FAILURE;
         s.tmp.clear();
+        const char *sl = strrchr(s.dst.c_str(), '/');
+        synced_dirs.insert(sl ? std::string(s.dst.c_str(), (size_t)(sl - s.dst.c_str() + 1)) : std::string("."));
+    }
+    for (const auto &dir : synced_dirs) {
+        int dfd;
+        do { dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (dfd < 0 && errno == EINTR);
+        if (dfd >= 0) {
+            int de = tt_fd_sync(dfd, false);
+            close(dfd);
+            if (de && de != EROFS) return E_INSTALL_FAILURE;
+        }
     }
     return ERROR_SUCCESS;
 }
@@ -4837,26 +4861,9 @@ static UINT get_shortcut_target_impl(const ustr &lnk_path, ustr &prod, ustr &fea
     if (lnk_path.empty()) return ERROR_INVALID_PARAMETER;
     std::string u = unix_path(lnk_path);
     if (u.empty()) return E_FUNCTION_FAILED;
-    int fd;
-    do { fd = open(u.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return E_FUNCTION_FAILED;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > 4u * 1024u * 1024u) {
-        close(fd);
-        return E_FUNCTION_FAILED;
-    }
     std::vector<uint8_t> data;
-    data.reserve((size_t)st.st_size);
-    uint8_t buf[2048];
-    for (;;) {
-        ssize_t n;
-        do { n = read(fd, buf, sizeof buf); } while (n < 0 && errno == EINTR);
-        if (n < 0) { close(fd); return E_FUNCTION_FAILED; }
-        if (n == 0) break;
-        if (data.size() > 4u * 1024u * 1024u - (size_t)n) { close(fd); return E_FUNCTION_FAILED; }
-        data.insert(data.end(), buf, buf + n);
-    }
-    close(fd);
+    if (!tt_read_regular_file(u.c_str(), data, SIZE_MAX, /*nofollow=*/true))
+        return E_FUNCTION_FAILED;
     tt_lnk lnk;
     if (!tt_lnk_parse(data.data(), data.size(), lnk) || lnk.darwin.empty())
         return E_FUNCTION_FAILED;
@@ -5692,25 +5699,9 @@ static UINT advertise_script_impl(const ustr &script_path, DWORD flags, HKEY_ *p
     if (script_path.empty()) return ERROR_INVALID_PARAMETER;
     std::string u = unix_path(script_path);
     if (u.empty()) return ERROR_FILE_NOT_FOUND;
-    int fd;
-    do { fd = open(u.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return ERROR_FILE_NOT_FOUND;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 8 || (uint64_t)st.st_size > 4u * 1024u * 1024u) {
-        close(fd);
-        return E_INSTALL_PACKAGE_INVALID;
-    }
-    std::string raw((size_t)st.st_size, '\0');
-    size_t got = 0;
-    while (got < raw.size()) {
-        ssize_t n;
-        do { n = read(fd, &raw[got], raw.size() - got); } while (n < 0 && errno == EINTR);
-        if (n < 0) { close(fd); return E_INSTALL_PACKAGE_INVALID; }
-        if (n == 0) break;
-        got += (size_t)n;
-    }
-    close(fd);
-    raw.resize(got);
+    std::string raw;
+    if (!tt_read_regular_file(u.c_str(), raw, SIZE_MAX, /*nofollow=*/true))
+        return (errno == ENOENT || errno == ENOTDIR || errno == EACCES || errno == ELOOP || errno == ENAMETOOLONG) ? ERROR_FILE_NOT_FOUND : E_INSTALL_PACKAGE_INVALID;
     if (raw.size() < 8 || memcmp(raw.data(), ADV_SCRIPT_MAGIC, 8) != 0)
         return E_INSTALL_PACKAGE_INVALID;
 

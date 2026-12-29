@@ -21782,3 +21782,10 @@ tests/test_h34_p1_kmt_etw_vk_1440.c   ^test_h34_p1_kmt_etw_vk_1440\b
 src/ws2_32_ext.cpp                    ^test_h37_p1_ws2ext_rpc_1440\b
 src/rpcrt4_ext.cpp                    ^test_h37_p1_ws2ext_rpc_1440\b
 tests/test_h37_p1_ws2ext_rpc_1440.c   ^test_h37_p1_ws2ext_rpc_1440\b
+# test_h34_p2_cio06_sc08_1440: Bug Hunt 34 P2 H34-CIO-06 & H34-SC-08 (msi_product, prefix_tools, proton, winspool, wmvcore)
+src/msi_product.cpp                   ^test_h34_p2_cio06_sc08_1440\b
+src/prefix_tools.cpp                  ^test_h34_p2_cio06_sc08_1440\b
+src/proton.cpp                        ^test_h34_p2_cio06_sc08_1440\b
+src/winspool.cpp                      ^test_h34_p2_cio06_sc08_1440\b
+src/wmvcore.cpp                       ^test_h34_p2_cio06_sc08_1440\b
+tests/test_h34_p2_cio06_sc08_1440.c   ^test_h34_p2_cio06_sc08_1440\b

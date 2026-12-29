@@ -5624,7 +5624,8 @@ static HRESULT asf_flush_file(const std::string &path, const std::vector<Attr> &
     uint64_t seq = s_asf_tmp_seq.fetch_add(1, std::memory_order_relaxed);
     std::string tmp_path = path + ".ttasf." + std::to_string((unsigned long)getpid()) + "." +
                            std::to_string((unsigned long long)seq) + "." + std::to_string((unsigned long long)tt_monotonic_100ns());
-    int out_fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, sb.st_mode & 0777);
+    int out_fd;
+    do { out_fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, sb.st_mode & 0777); } while (out_fd < 0 && errno == EINTR);
     if (out_fd < 0) { ::close(fd); return (HRESULT)0x80070005u /* E_ACCESSDENIED */; }
 
     bool ok = tt_write_all_fd(out_fd, new_hdr.data(), new_hdr.size());
@@ -5641,12 +5642,23 @@ static HRESULT asf_flush_file(const std::string &path, const std::vector<Attr> &
         }
     }
     ::close(fd);
-    if (ok) (void)tt_fd_sync(out_fd, false);
+    if (ok && tt_fd_sync(out_fd, false) != 0) ok = false;
     int cerr = tt_fd_close_error(out_fd);
     if (::close(out_fd) != 0 || cerr != 0) ok = false;
     if (!ok || ::rename(tmp_path.c_str(), path.c_str()) != 0) {
         ::unlink(tmp_path.c_str());
         return E_FAIL;
+    }
+    {
+        const char *sl = strrchr(path.c_str(), '/');
+        std::string dir = sl ? std::string(path.c_str(), (size_t)(sl - path.c_str() + 1)) : std::string(".");
+        int dfd;
+        do { dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (dfd < 0 && errno == EINTR);
+        if (dfd >= 0) {
+            int de = tt_fd_sync(dfd, false);
+            ::close(dfd);
+            if (de && de != EROFS) return E_FAIL;
+        }
     }
     return S_OK;
 }

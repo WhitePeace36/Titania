@@ -869,6 +869,17 @@ static bool cups_submit(tt_print_job *j)
     }
     return true;
 }
+static int print_sync_parent_dir(const char *path)
+{
+    const char *sl = strrchr(path, '/');
+    std::string dir = sl ? std::string(path, (size_t)(sl - path + 1)) : std::string(".");
+    int dfd;
+    do { dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (dfd < 0 && errno == EINTR);
+    if (dfd < 0) return 0;
+    int e = tt_fd_sync(dfd, false);
+    close(dfd);
+    return (e && e != EROFS) ? e : 0;
+}
 bool tt_print_job_end(tt_print_job *j)
 {
     bool ok = true;
@@ -884,12 +895,18 @@ bool tt_print_job_end(tt_print_job *j)
     }
     int r = fclose(j->f); j->f = nullptr;
     if (r) { ok = false; e = errno_error(errno); }
+    bool need_dir_sync = j->created_target;
     if (ok && !j->stage_path.empty()) {
         if (rename(j->stage_path.c_str(), j->path.c_str()) != 0) {
             ok = false; e = errno_error(errno);
         } else {
             j->stage_path.clear();
+            need_dir_sync = true;
         }
+    }
+    if (ok && need_dir_sync) {
+        int de = print_sync_parent_dir(j->path.c_str());
+        if (de) { ok = false; e = errno_error(de); }
     }
     if (ok && j->to_cups) ok = cups_submit(j), e = ok ? 0 : tt_get_last_error();
     job_free(j, !ok || j->to_cups);

@@ -421,8 +421,8 @@ std::string proc_prefix_of(pid_t pid)
         ssize_t r;
         do r = read(fd, buf, sizeof buf); while (r < 0 && errno == EINTR);
         if (r <= 0) break;
+        if (!tt::try_str_reserve(raw, raw.size() + (size_t)r)) break;
         raw.append(buf, (size_t)r);
-        if (raw.size() >= (1u << 20)) break;
     }
     close(fd);
     std::string pfx, home;
@@ -801,7 +801,10 @@ int cmd_reset_prefix(int argc, char **argv, int ai)
     /* Re-initialize fresh prefix skeleton cleanly. */
     tt_prefix_init_for(canon.c_str());
     static const char tag[] = "titania prefix\n";
-    (void)tt_write_file_atomic((canon + "/.titania-prefix").c_str(), tag, sizeof tag - 1, 0644, false);
+    if (!tt_write_file_atomic((canon + "/.titania-prefix").c_str(), tag, sizeof tag - 1, 0644, true)) {
+        fprintf(stderr, "titania: --reset-prefix: failed to write %s/.titania-prefix: %s\n", canon.c_str(), strerror(errno));
+        return 1;
+    }
     return 0;
 }
 

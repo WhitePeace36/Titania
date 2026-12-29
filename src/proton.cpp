@@ -463,7 +463,7 @@ static bool write_manifest(const std::string &path, const std::vector<StageRec> 
         body += r.src;
         body.append(nums, (size_t)n);
     }
-    return tt_write_file_atomic(path.c_str(), body.data(), body.size(), 0644, false);
+    return tt_write_file_atomic(path.c_str(), body.data(), body.size(), 0644, true);
 }
 /* the end of a round that changed something, under the StageLock */
 static void stage_done(int dirfd, const std::string &mp, const std::vector<StageRec> &recs)
@@ -635,6 +635,10 @@ static bool stage_reconcile_one(int dirfd, const char *dir_path, const std::stri
     }
     std::erase_if(recs, named);
     recs.push_back(std::move(nr));
+    if (int se = tt_fd_sync(dirfd, false); se && se != EROFS) {
+        if (copy_failed) *copy_failed = true;
+        return false;
+    }
     if (actual_out) *actual_out = actual;
     return true;
 }
@@ -741,7 +745,7 @@ static bool stage_sig_parse(const char *t, StageStatSig &s)
 }
 static void stage_stamp_write_file(const std::string &path, const std::string &body)
 {
-    (void)tt_write_file_atomic(path.c_str(), body.data(), body.size(), 0644, false);
+    (void)tt_write_file_atomic(path.c_str(), body.data(), body.size(), 0644, true);
 }
 static uint64_t stage_hash_str(uint64_t h, const char *s)
 {
