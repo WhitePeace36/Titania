@@ -1610,11 +1610,10 @@ static NTSTATUS_ derive(cng_secret *s, const WCHAR *kdf, const bc_buffer_desc *p
     if (!res) return ST_INVALID_PARAMETER;   /* flags: KDF_USE_SECRET_AS_HMAC_KEY_FLAG, others have no meaning */
     kdf_params k;
     if (wieq(kdf, "TRUNCATE")) {   /* parameters are ignored */
-        std::vector<unsigned char> r(s->z.rbegin(), s->z.rend());
-        if (!out) { *res = (ULONG)r.size(); return ST_OK; }
-        ULONG n = std::min(cb, (ULONG)r.size());
-        memcpy(out, r.data(), n); *res = n;
-        OPENSSL_cleanse(r.data(), r.size());
+        if (!out) { *res = (ULONG)s->z.size(); return ST_OK; }
+        ULONG n = std::min(cb, (ULONG)s->z.size());
+        for (ULONG i = 0; i < n; i++) out[i] = s->z[s->z.size() - 1 - i];
+        *res = n;
         return ST_OK;
     }
     if (NTSTATUS_ st = kdf_parse(params, &k)) return st;

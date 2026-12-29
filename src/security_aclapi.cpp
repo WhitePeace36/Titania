@@ -617,29 +617,29 @@ enum { NOT_USED_ACCESS, GRANT_ACCESS, SET_ACCESS, DENY_ACCESS, REVOKE_ACCESS, SE
 
 static WINAPI void tt_BuildTrusteeWithSidW(TRUSTEE_W_ *t, void *sid)
 {
-    if (!t) return;
+    if (!t || !tt_mem_writable(t, sizeof(*t))) return;
     t->pMultipleTrustee = NULL; t->MultipleTrusteeOperation = 0; t->TrusteeForm = TRUSTEE_IS_SID; t->TrusteeType = 0; t->ptstrName = (WCHAR *)sid;
 }
 static WINAPI void tt_BuildTrusteeWithNameW(TRUSTEE_W_ *t, WCHAR *name)
 {
-    if (!t) return;
+    if (!t || !tt_mem_writable(t, sizeof(*t))) return;
     t->pMultipleTrustee = NULL; t->MultipleTrusteeOperation = 0; t->TrusteeForm = TRUSTEE_IS_NAME; t->TrusteeType = 0; t->ptstrName = name;
 }
 static WINAPI void tt_BuildExplicitAccessWithNameW(EXPLICIT_ACCESS_W_ *e, WCHAR *name, DWORD perms, int mode, DWORD inherit)
 {
-    if (!e) return;
+    if (!e || !tt_mem_writable(e, sizeof(*e))) return;
     e->grfAccessPermissions = perms; e->grfAccessMode = mode; e->grfInheritance = inherit;
     tt_BuildTrusteeWithNameW(&e->Trustee, name);
 }
-static WINAPI int tt_GetTrusteeFormW(TRUSTEE_W_ *t) { return t ? t->TrusteeForm : 2 /* TRUSTEE_BAD_FORM */; }
-static WINAPI WCHAR *tt_GetTrusteeNameW(TRUSTEE_W_ *t) { return t ? t->ptstrName : NULL; }
+static WINAPI int tt_GetTrusteeFormW(TRUSTEE_W_ *t) { return (t && tt_mem_readable(t, sizeof(*t))) ? t->TrusteeForm : 2 /* TRUSTEE_BAD_FORM */; }
+static WINAPI WCHAR *tt_GetTrusteeNameW(TRUSTEE_W_ *t) { return (t && tt_mem_readable(t, sizeof(*t))) ? t->ptstrName : NULL; }
 /* the A forms: TRUSTEE_A has the same layout with a char * name */
 static WINAPI void tt_BuildTrusteeWithSidA(TRUSTEE_W_ *t, void *sid) { tt_BuildTrusteeWithSidW(t, sid); }
 static WINAPI void tt_BuildTrusteeWithNameA(TRUSTEE_W_ *t, char *name) { tt_BuildTrusteeWithNameW(t, (WCHAR *)name); }
 static WINAPI void tt_BuildExplicitAccessWithNameA(EXPLICIT_ACCESS_W_ *e, char *name, DWORD perms, int mode, DWORD inherit) { tt_BuildExplicitAccessWithNameW(e, (WCHAR *)name, perms, mode, inherit); }
 static WINAPI int tt_GetTrusteeFormA(TRUSTEE_W_ *t) { return tt_GetTrusteeFormW(t); }
 static WINAPI char *tt_GetTrusteeNameA(TRUSTEE_W_ *t) { return (char *)tt_GetTrusteeNameW(t); }
-static WINAPI int tt_GetTrusteeTypeW(TRUSTEE_W_ *t) { return t ? t->TrusteeType : 0 /* TRUSTEE_IS_UNKNOWN */; }
+static WINAPI int tt_GetTrusteeTypeW(TRUSTEE_W_ *t) { return (t && tt_mem_readable(t, sizeof(*t))) ? t->TrusteeType : 0 /* TRUSTEE_IS_UNKNOWN */; }
 static WINAPI int tt_GetTrusteeTypeA(TRUSTEE_W_ *t) { return tt_GetTrusteeTypeW(t); }
 /* the SID a trustee names: a SID, "CURRENT_USER", or an account name */
 static bool trustee_sid(const TRUSTEE_W_ *trustee, sid_buf &out)

@@ -1161,7 +1161,9 @@ static WINAPI BOOL tt_CryptUIWizExport(DWORD dwFlags, HWND hwndParent, const WCH
         if (!pSaveStore(store, X509_ASN_ENCODING_ | PKCS_7_ASN_ENCODING_, save_as,
                         CERT_STORE_SAVE_TO_MEMORY_, &out, 0) || out.cbData == 0)
             return FALSE;
-        std::vector<BYTE> buf(out.cbData);
+        std::vector<BYTE> buf;
+        if (!tt::try_vec_grow(buf, out.cbData)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        buf.resize(out.cbData);
         out.pbData = buf.data();
         if (!pSaveStore(store, X509_ASN_ENCODING_ | PKCS_7_ASN_ENCODING_, save_as,
                         CERT_STORE_SAVE_TO_MEMORY_, &out, 0))
@@ -1200,7 +1202,9 @@ static WINAPI BOOL tt_CryptUIWizExport(DWORD dwFlags, HWND hwndParent, const WCH
             DWORD cch = 0;
             if (!pB2S(cc->pbCertEncoded, cc->cbCertEncoded, CRYPT_STRING_BASE64HEADER_ | CRYPT_STRING_NOCR_, nullptr, &cch) || !cch)
                 return FALSE;
-            std::vector<char> pem(cch);
+            std::vector<char> pem;
+            if (!tt::try_vec_grow(pem, cch)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            pem.resize(cch);
             if (!pB2S(cc->pbCertEncoded, cc->cbCertEncoded, CRYPT_STRING_BASE64HEADER_ | CRYPT_STRING_NOCR_, pem.data(), &cch))
                 return FALSE;
             size_t slen = strnlen(pem.data(), cch);
@@ -1902,7 +1906,9 @@ static const cr::CERT_CONTEXT *create_local_self_signed_cert(const WCHAR *friend
         if (!pStrToName(X509_ASN_ENCODING_, (const WCHAR *)dn.c_str(), 3u, nullptr, nullptr, &cb, nullptr) || !cb)
             return nullptr;
     }
-    std::vector<BYTE> encoded(cb);
+    std::vector<BYTE> encoded;
+    if (!tt::try_vec_grow(encoded, cb)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    encoded.resize(cb);
     if (!pStrToName(X509_ASN_ENCODING_, (const WCHAR *)dn.c_str(), 3u, nullptr, encoded.data(), &cb, nullptr))
         return nullptr;
     cr::BLOB subj{ cb, encoded.data() };

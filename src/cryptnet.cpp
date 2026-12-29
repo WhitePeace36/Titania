@@ -1528,7 +1528,9 @@ static WINAPI BOOL tt_CryptFlushTimeValidObject(const char *pszFlushTimeValidOid
     }
     DWORD cb = 0;
     if (tt_CryptGetObjectUrl(url_oid, pvPara, CRYPT_GET_URL_FROM_EXTENSION_, nullptr, &cb, nullptr, nullptr, nullptr) && cb) {
-        std::vector<BYTE> buf(cb);
+        std::vector<BYTE> buf;
+        if (!tt::try_vec_grow(buf, cb)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        buf.resize(cb);
         CRYPT_URL_ARRAY_ *arr = (CRYPT_URL_ARRAY_ *)buf.data();
         if (tt_CryptGetObjectUrl(url_oid, pvPara, CRYPT_GET_URL_FROM_EXTENSION_, arr, &cb, nullptr, nullptr, nullptr)) {
             for (DWORD i = 0; i < arr->cUrl; i++) {

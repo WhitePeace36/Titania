@@ -4747,6 +4747,26 @@ static HRESULT writer_close_start_tag(WS_XML_WRITER *writer) {
     return S_OK;
 }
 
+struct WriterStrSnap {
+    std::string pfx, loc, ns;
+};
+struct BoxWriterStrSnap {
+    WriterStrSnap *p;
+    tt::UnwindUndo u;
+    __attribute__((always_inline)) BoxWriterStrSnap()
+        : p(new (std::nothrow) WriterStrSnap()),
+          u(p, [](void *x) { delete static_cast<WriterStrSnap *>(x); }) {}
+    __attribute__((always_inline)) ~BoxWriterStrSnap() { u.end(); delete p; }
+    BoxWriterStrSnap(const BoxWriterStrSnap &) = delete;
+    BoxWriterStrSnap &operator=(const BoxWriterStrSnap &) = delete;
+};
+static bool copy_ws_str_fallible(const WS_XML_STRING &s, std::string &dst, HRESULT &hr) {
+    if (!s.bytes || !s.length) { dst.clear(); return true; }
+    if (!tt::try_str_reset_resize(dst, s.length)) { hr = E_OUTOFMEMORY; return false; }
+    if (!tt_peek_copy(&dst[0], s.bytes, s.length)) { dst.clear(); hr = E_INVALIDARG; return false; }
+    return true;
+}
+
 HRESULT WINAPI WsWriteStartElement(WS_XML_WRITER *writer, const WS_XML_STRING *prefix,
                                    const WS_XML_STRING *localName, const WS_XML_STRING *ns,
                                    WS_ERROR *error) {
@@ -4759,7 +4779,7 @@ HRESULT WINAPI WsWriteStartElement(WS_XML_WRITER *writer, const WS_XML_STRING *p
     if (prefix && !take_xml_string(prefix, prefixCopy)) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || writer->inAttribute || writer->inCData) return WS_E_INVALID_OPERATION;
-    if (localName->length == 0) return E_INVALIDARG;
+    if (localNameCopy.length == 0) return E_INVALIDARG;
     if (writer->curDepth >= writer->maxDepth) return WS_E_QUOTA_EXCEEDED;
 
     if (writer->outputToBuffer && writer->attachedBuffer && !writer->allowFragment && writer->curDepth == 0) {
@@ -4770,12 +4790,16 @@ HRESULT WINAPI WsWriteStartElement(WS_XML_WRITER *writer, const WS_XML_STRING *p
             return WS_E_INVALID_FORMAT;
     }
 
-    /* Snapshot guest string bytes BEFORE any dynStringCb AppCall can unmap/protect them */
-    std::string pfxStr = (prefix && prefixCopy.bytes) ? std::string((const char *)prefixCopy.bytes, prefixCopy.length) : std::string();
-    std::string locStr(localNameCopy.bytes ? (const char *)localNameCopy.bytes : "", localNameCopy.length);
-    std::string nsStr = (nsCopy.bytes && nsCopy.length) ? std::string((const char *)nsCopy.bytes, nsCopy.length) : std::string();
-    localNameCopy.bytes = locStr.empty() ? nullptr : (BYTE *)locStr.data();
-    nsCopy.bytes = nsStr.empty() ? nullptr : (BYTE *)nsStr.data();
+    /* Snapshot guest string bytes into a heap-boxed UnwindUndo-guarded struct BEFORE any dynStringCb AppCall */
+    BoxWriterStrSnap snap;
+    if (!snap.p) return E_OUTOFMEMORY;
+    HRESULT shr = S_OK;
+    if ((prefix && !copy_ws_str_fallible(prefixCopy, snap.p->pfx, shr)) ||
+        !copy_ws_str_fallible(localNameCopy, snap.p->loc, shr) ||
+        !copy_ws_str_fallible(nsCopy, snap.p->ns, shr))
+        return shr;
+    localNameCopy.bytes = snap.p->loc.empty() ? nullptr : (BYTE *)snap.p->loc.data();
+    nsCopy.bytes = snap.p->ns.empty() ? nullptr : (BYTE *)snap.p->ns.data();
 
     HRESULT closeHr = writer_close_start_tag(writer);
     if (FAILED(closeHr)) return closeHr;
@@ -4790,9 +4814,9 @@ HRESULT WINAPI WsWriteStartElement(WS_XML_WRITER *writer, const WS_XML_STRING *p
 
     XmlNode *elem = xmlnode_create(WS_XML_NODE_TYPE_ELEMENT);
     if (!elem) return E_OUTOFMEMORY;
-    elem->prefixStr = std::move(pfxStr);
-    elem->localNameStr = std::move(locStr);
-    elem->nsStr = std::move(nsStr);
+    elem->prefixStr = std::move(snap.p->pfx);
+    elem->localNameStr = std::move(snap.p->loc);
+    elem->nsStr = std::move(snap.p->ns);
     elem->hasLocalDictRaw = hasLocalDictRaw;
     elem->localDictRaw = localDictRaw;
     elem->hasNsDictRaw = hasNsDictRaw;
@@ -4902,12 +4926,16 @@ HRESULT WINAPI WsWriteStartAttribute(WS_XML_WRITER *writer, const WS_XML_STRING 
         return WS_E_INVALID_OPERATION;
     if (writer->curElem->attrs.size() >= writer->maxAttributes) return WS_E_QUOTA_EXCEEDED;
 
-    /* Snapshot guest string bytes BEFORE any dynStringCb AppCall can unmap/protect them */
-    std::string pfxStr = (prefix && prefixCopy.bytes) ? std::string((const char *)prefixCopy.bytes, prefixCopy.length) : std::string();
-    std::string locStr(localNameCopy.bytes ? (const char *)localNameCopy.bytes : "", localNameCopy.length);
-    std::string nsStr = (nsCopy.bytes && nsCopy.length) ? std::string((const char *)nsCopy.bytes, nsCopy.length) : std::string();
-    localNameCopy.bytes = locStr.empty() ? nullptr : (BYTE *)locStr.data();
-    nsCopy.bytes = nsStr.empty() ? nullptr : (BYTE *)nsStr.data();
+    /* Snapshot guest string bytes into a heap-boxed UnwindUndo-guarded struct BEFORE any dynStringCb AppCall */
+    BoxWriterStrSnap snap;
+    if (!snap.p) return E_OUTOFMEMORY;
+    HRESULT shr = S_OK;
+    if ((prefix && !copy_ws_str_fallible(prefixCopy, snap.p->pfx, shr)) ||
+        !copy_ws_str_fallible(localNameCopy, snap.p->loc, shr) ||
+        !copy_ws_str_fallible(nsCopy, snap.p->ns, shr))
+        return shr;
+    localNameCopy.bytes = snap.p->loc.empty() ? nullptr : (BYTE *)snap.p->loc.data();
+    nsCopy.bytes = snap.p->ns.empty() ? nullptr : (BYTE *)snap.p->ns.data();
 
     bool hasLocalDictRaw = false, hasNsDictRaw = false;
     uint32_t localDictRaw = 0, nsDictRaw = 0;
@@ -4921,9 +4949,9 @@ HRESULT WINAPI WsWriteStartAttribute(WS_XML_WRITER *writer, const WS_XML_STRING 
     if (!a) return E_OUTOFMEMORY;
     a->pub.singleQuote = singleQuote ? 1 : 0;
     a->pub.isXmlNs = 0;
-    a->prefixStr = std::move(pfxStr);
-    a->localNameStr = std::move(locStr);
-    a->nsStr = std::move(nsStr);
+    a->prefixStr = std::move(snap.p->pfx);
+    a->localNameStr = std::move(snap.p->loc);
+    a->nsStr = std::move(snap.p->ns);
     a->hasLocalDictRaw = hasLocalDictRaw;
     a->localDictRaw = localDictRaw;
     a->hasNsDictRaw = hasNsDictRaw;
@@ -4960,11 +4988,16 @@ HRESULT WINAPI WsWriteXmlnsAttribute(WS_XML_WRITER *writer, const WS_XML_STRING 
     if (!writer->hasOutput || !writer->startTagOpen || writer->inAttribute || !writer->curElem)
         return WS_E_INVALID_OPERATION;
 
-    std::string pfx = (prefix && prefix->bytes) ? std::string((const char *)prefix->bytes, prefix->length) : "";
-    std::string uri = (ns->bytes && ns->length) ? std::string((const char *)ns->bytes, ns->length) : "";
+    BoxWriterStrSnap snap;
+    if (!snap.p) return E_OUTOFMEMORY;
+    HRESULT shr = S_OK;
+    if ((prefix && !copy_ws_str_fallible(prefixCopy, snap.p->pfx, shr)) ||
+        !copy_ws_str_fallible(nsCopy, snap.p->ns, shr))
+        return shr;
+    nsCopy.bytes = snap.p->ns.empty() ? nullptr : (BYTE *)snap.p->ns.data();
     /* Avoid duplicate identical xmlns declaration on same element; conflicting redefinition is caught at tag close */
     for (auto *existing : writer->curElem->attrs) {
-        if (existing->pub.isXmlNs && existing->prefixStr == pfx && existing->valStr == uri) {
+        if (existing->pub.isXmlNs && existing->prefixStr == snap.p->pfx && existing->valStr == snap.p->ns) {
             existing->pub.singleQuote = singleQuote ? 1 : 0;
             xmlnode_sync_pub(writer->curElem);
             writer->serializedDirty = true;
@@ -4973,18 +5006,23 @@ HRESULT WINAPI WsWriteXmlnsAttribute(WS_XML_WRITER *writer, const WS_XML_STRING 
     }
     bool hasNsDictRaw = false;
     uint32_t nsDictRaw = 0;
-    resolve_writer_xml_str_dict(writer, ns, ownNs, &hasNsDictRaw, &nsDictRaw);
+    resolve_writer_xml_str_dict(writer, &nsCopy, ownNs, &hasNsDictRaw, &nsDictRaw);
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || !writer->startTagOpen || writer->inAttribute || !writer->curElem)
         return WS_E_INVALID_OPERATION;
 
     auto *a = new (std::nothrow) XmlNode::OwnedAttr();
     if (!a) return E_OUTOFMEMORY;
+    if (!snap.p->pfx.empty()) {
+        if (!tt::try_str_reserve(a->localNameStr, snap.p->pfx.size())) { delete a; return E_OUTOFMEMORY; }
+        a->localNameStr = snap.p->pfx;
+    } else {
+        a->localNameStr = "xmlns";
+    }
     a->pub.isXmlNs = 1;
     a->pub.singleQuote = singleQuote ? 1 : 0;
-    a->prefixStr = pfx;
-    a->localNameStr = pfx.empty() ? "xmlns" : pfx;
-    a->valStr = uri;
+    a->prefixStr = std::move(snap.p->pfx);
+    a->valStr = std::move(snap.p->ns);
     a->hasNsDictRaw = hasNsDictRaw;
     a->nsDictRaw = nsDictRaw;
     xmlnode_add_attr(writer->curElem, a);

@@ -2953,6 +2953,8 @@ static WINAPI BOOL tt_IsCatalogFile(HANDLE hFile, WCHAR *pwszFileName)
     return is_catalog_bytes(data) ? TRUE : FALSE;
 }
 
+static bool cat_copy_guest_wstr_z(const WCHAR *src, size_t len, std::vector<WCHAR> &dst, DWORD &err);
+
 static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, ULONG_PTR hProv, DWORD dwPublicVersion, DWORD dwEncodingType)
 {
     (void)hProv;
@@ -2965,9 +2967,12 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
         tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return (HANDLE)(intptr_t)-1;
     }
-    std::vector<WCHAR> path_snap(wl + 1);
-    memcpy(path_snap.data(), pwszFileName, wl * sizeof(WCHAR));
-    path_snap[wl] = 0;
+    std::vector<WCHAR> path_snap;
+    DWORD cerr = 0;
+    if (!cat_copy_guest_wstr_z(pwszFileName, wl, path_snap, cerr)) {
+        tt_set_last_error(cerr);
+        return (HANDLE)(intptr_t)-1;
+    }
     DWORD mode = fdwOpenFlags & 0xFFFF;
     std::string w8 = w2u(path_snap.data());
     char *u = tt_win_to_unix(w8.c_str());
@@ -3270,8 +3275,11 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATGetMemberInfo(HANDLE hCatalog, WCHAR *
     if (!pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
-    std::vector<WCHAR> tag_copy(pwszReferenceTag, pwszReferenceTag + tl);
-    tag_copy.push_back(0);
+    std::vector<WCHAR> tag_copy;
+    DWORD cerr = 0;
+    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tl, tag_copy, cerr)) {
+        tt_set_last_error(cerr); return nullptr;
+    }
     tt::ScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
@@ -3305,8 +3313,11 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATGetAttrInfo(HANDLE hCatalog, CRYPTC
     if (!pCatMember || !pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
-    std::vector<WCHAR> tag_copy(pwszReferenceTag, pwszReferenceTag + tl);
-    tag_copy.push_back(0);
+    std::vector<WCHAR> tag_copy;
+    DWORD cerr = 0;
+    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tl, tag_copy, cerr)) {
+        tt_set_last_error(cerr); return nullptr;
+    }
     tt::ScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
@@ -3340,8 +3351,11 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATGetCatAttrInfo(HANDLE hCatalog, WCH
     if (!pwszReferenceTag || !tt_peek_len(pwszReferenceTag, &tl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
-    std::vector<WCHAR> tag_copy(pwszReferenceTag, pwszReferenceTag + tl);
-    tag_copy.push_back(0);
+    std::vector<WCHAR> tag_copy;
+    DWORD cerr = 0;
+    if (!cat_copy_guest_wstr_z(pwszReferenceTag, tl, tag_copy, cerr)) {
+        tt_set_last_error(cerr); return nullptr;
+    }
     tt::ScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
@@ -3645,8 +3659,12 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
         tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return nullptr;
     }
-    std::vector<WCHAR> path_copy(path_len + 1, 0);
-    memcpy(path_copy.data(), pwszFilePath, path_len * sizeof(WCHAR));
+    std::vector<WCHAR> path_copy;
+    DWORD cerr = 0;
+    if (!cat_copy_guest_wstr_z(pwszFilePath, path_len, path_copy, cerr)) {
+        tt_set_last_error(cerr);
+        return nullptr;
+    }
 
     typedef HANDLE (WINAPI *create_file_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *get_size_ex_t)(HANDLE, int64_t *);

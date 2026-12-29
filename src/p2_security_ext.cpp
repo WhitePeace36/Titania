@@ -36,23 +36,42 @@ namespace {
 using HRESULT = LONG;
 
 /* ---- Shared string & memory helpers ---- */
-static bool read_wstr_u16(const WCHAR *p, std::u16string &out, size_t max_chars = 4096)
+static bool read_wstr_u16(const WCHAR *p, std::u16string &out, size_t max_chars = SIZE_MAX, bool *oom = nullptr)
 {
     out.clear();
     if (!p) return true;
     size_t n = 0;
-    if (!tt_safe_wcsnlen(p, max_chars, &n) || n >= max_chars) return false;
-    out.assign((const char16_t *)p, n);
+    if (max_chars == SIZE_MAX) {
+        if (!tt_peek_len(p, &n)) return false;
+    } else {
+        if (!tt_safe_wcsnlen(p, max_chars, &n) || n >= max_chars) return false;
+    }
+    if (!n) return true;
+    size_t bytes = 0;
+    if (!tt::checked_mul(n, sizeof(WCHAR), &bytes) || !tt::try_str_reset_resize(out, n)) {
+        if (oom) *oom = true;
+        return false;
+    }
+    if (!tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
     return true;
 }
 
-static bool read_astr_std(const char *p, std::string &out, size_t max_chars = 4096)
+static bool read_astr_std(const char *p, std::string &out, size_t max_chars = SIZE_MAX, bool *oom = nullptr)
 {
     out.clear();
     if (!p) return true;
     size_t n = 0;
-    if (!tt_safe_strnlen(p, 1, max_chars, &n) || n >= max_chars) return false;
-    out.assign(p, n);
+    if (max_chars == SIZE_MAX) {
+        if (!tt_peek_len(p, &n)) return false;
+    } else {
+        if (!tt_safe_strnlen(p, 1, max_chars, &n) || n >= max_chars) return false;
+    }
+    if (!n) return true;
+    if (!tt::try_str_reset_resize(out, n)) {
+        if (oom) *oom = true;
+        return false;
+    }
+    if (!tt_peek_copy(&out[0], p, n)) { out.clear(); return false; }
     return true;
 }
 
@@ -1759,12 +1778,22 @@ static WINAPI DWORD tt_DsMakeSpnW(const WCHAR *svc_class, const WCHAR *svc_name,
     if (!svc_class || !svc_name || !spn_length || !tt_mem_writable(spn_length, sizeof(*spn_length)))
         return ERROR_INVALID_PARAMETER;
     std::u16string cls, sname, iname, ref;
-    if (!read_wstr_u16(svc_class, cls, 1024) || !read_wstr_u16(svc_name, sname, 1024) ||
-        !read_wstr_u16(inst_name, iname, 1024) || !read_wstr_u16(referrer, ref, 1024))
-        return ERROR_INVALID_PARAMETER;
+    bool oom = false;
+    if (!read_wstr_u16(svc_class, cls, SIZE_MAX, &oom) || !read_wstr_u16(svc_name, sname, SIZE_MAX, &oom) ||
+        !read_wstr_u16(inst_name, iname, SIZE_MAX, &oom) || !read_wstr_u16(referrer, ref, SIZE_MAX, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     if (has_slash_or_empty(cls) || sname.empty()) return ERROR_INVALID_PARAMETER;
 
-    std::u16string out = cls;
+    size_t est = 0;
+    if (!tt::checked_add(cls.size(), (size_t)1, &est) ||
+        !tt::checked_add(est, (!iname.empty() ? iname.size() : sname.size()), &est) ||
+        !tt::checked_add(est, (size_t)16, &est) ||
+        (!iname.empty() && !tt::checked_add(est, sname.size() + 1, &est)) ||
+        (!ref.empty() && !tt::checked_add(est, ref.size() + 1, &est)))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    std::u16string out;
+    if (!tt::try_str_reserve(out, est)) return ERROR_NOT_ENOUGH_MEMORY;
+    out = cls;
     out.push_back(u'/');
     out += !iname.empty() ? iname : sname;
     if (inst_port != 0) {
@@ -1801,29 +1830,42 @@ static WINAPI DWORD tt_DsMakeSpnA(const char *svc_class, const char *svc_name, c
     if (!svc_class || !svc_name || !spn_length || !tt_mem_writable(spn_length, sizeof(*spn_length)))
         return ERROR_INVALID_PARAMETER;
     std::string cls_a, sname_a, iname_a, ref_a;
-    if (!read_astr_std(svc_class, cls_a, 1024) || !read_astr_std(svc_name, sname_a, 1024) ||
-        !read_astr_std(inst_name, iname_a, 1024) || !read_astr_std(referrer, ref_a, 1024))
-        return ERROR_INVALID_PARAMETER;
-    std::u16string cls_w = tt_acp_to_u16(cls_a);
-    std::u16string sname_w = tt_acp_to_u16(sname_a);
-    std::u16string iname_w = tt_acp_to_u16(iname_a);
-    std::u16string ref_w = tt_acp_to_u16(ref_a);
+    bool oom = false;
+    if (!read_astr_std(svc_class, cls_a, SIZE_MAX, &oom) || !read_astr_std(svc_name, sname_a, SIZE_MAX, &oom) ||
+        !read_astr_std(inst_name, iname_a, SIZE_MAX, &oom) || !read_astr_std(referrer, ref_a, SIZE_MAX, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+    std::u16string cls_w, sname_w, iname_w, ref_w;
+    if (!tt_acp_to_u16(cls_a.data(), cls_a.size(), cls_w) ||
+        !tt_acp_to_u16(sname_a.data(), sname_a.size(), sname_w) ||
+        !tt_acp_to_u16(iname_a.data(), iname_a.size(), iname_w) ||
+        !tt_acp_to_u16(ref_a.data(), ref_a.size(), ref_w))
+        return ERROR_NOT_ENOUGH_MEMORY;
 
-    std::vector<WCHAR> cw(cls_w.begin(), cls_w.end());     cw.push_back(0);
-    std::vector<WCHAR> sw(sname_w.begin(), sname_w.end()); sw.push_back(0);
-    std::vector<WCHAR> iw(iname_w.begin(), iname_w.end()); iw.push_back(0);
-    std::vector<WCHAR> rw(ref_w.begin(), ref_w.end());     rw.push_back(0);
+    auto to_wvec = [](const std::u16string &src, std::vector<WCHAR> &dst) -> bool {
+        size_t n1 = 0;
+        if (!tt::checked_add(src.size(), (size_t)1, &n1) || !tt::try_vec_grow(dst, n1)) return false;
+        dst.assign(src.begin(), src.end());
+        dst.push_back(0);
+        return true;
+    };
+    std::vector<WCHAR> cw, sw, iw, rw;
+    if (!to_wvec(cls_w, cw) || !to_wvec(sname_w, sw) || !to_wvec(iname_w, iw) || !to_wvec(ref_w, rw))
+        return ERROR_NOT_ENOUGH_MEMORY;
 
     DWORD wlen = 0;
     DWORD rc = tt_DsMakeSpnW(cw.data(), sw.data(), inst_name ? iw.data() : nullptr,
                              inst_port, referrer ? rw.data() : nullptr, &wlen, nullptr);
     if (rc != ERR_BUFFER_OVERFLOW_) return rc;
-    std::vector<WCHAR> wout(wlen);
+    std::vector<WCHAR> wout;
+    if (!tt::try_vec_grow(wout, wlen)) return ERROR_NOT_ENOUGH_MEMORY;
+    wout.resize(wlen);
     rc = tt_DsMakeSpnW(cw.data(), sw.data(), inst_name ? iw.data() : nullptr,
                        inst_port, referrer ? rw.data() : nullptr, &wlen, wout.data());
     if (rc != ERROR_SUCCESS) return rc;
 
-    std::string aout = tt_u16_to_acp(std::u16string((const char16_t *)wout.data(), wlen > 0 ? wlen - 1 : 0));
+    std::string aout;
+    if (!tt_u16_to_acp((const char16_t *)wout.data(), wlen > 0 ? wlen - 1 : 0, aout))
+        return ERROR_NOT_ENOUGH_MEMORY;
     DWORD need = (DWORD)(aout.size() + 1);
     if (!spn || *spn_length < need) {
         *spn_length = need;
@@ -1843,9 +1885,10 @@ static WINAPI DWORD tt_DsClientMakeSpnForTargetServerW(const WCHAR *svc_class, c
         return ERROR_INVALID_PARAMETER;
     }
     std::u16string cls, name;
-    if (!read_wstr_u16(svc_class, cls, 1024) || !read_wstr_u16(svc_name, name, 1024)) {
+    bool oom = false;
+    if (!read_wstr_u16(svc_class, cls, SIZE_MAX, &oom) || !read_wstr_u16(svc_name, name, SIZE_MAX, &oom)) {
         tt_set_last_error(ERROR_SUCCESS);
-        return ERROR_INVALID_PARAMETER;
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     }
     if (name.empty() || name.find(u'\\') != std::u16string::npos || name.find(u':') != std::u16string::npos) {
         tt_set_last_error(ERROR_SUCCESS);
@@ -1856,7 +1899,14 @@ static WINAPI DWORD tt_DsClientMakeSpnForTargetServerW(const WCHAR *svc_class, c
         return ERROR_INVALID_PARAMETER;
     }
 
-    std::u16string out = cls + u"/" + name;
+    size_t out_len = 0;
+    if (!tt::checked_add(cls.size(), (size_t)1, &out_len) || !tt::checked_add(out_len, name.size(), &out_len))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    std::u16string out;
+    if (!tt::try_str_reserve(out, out_len)) return ERROR_NOT_ENOUGH_MEMORY;
+    out = cls;
+    out.push_back(u'/');
+    out += name;
     DWORD need = (DWORD)(out.size() + 1);
     if (!buf || *buflen < need) {
         *buflen = need;
@@ -1882,9 +1932,11 @@ static WINAPI DWORD tt_DsGetSpnA(DWORD svc_type, const char *svc_class, const ch
     *ppszSpn = nullptr;
     if (svc_type > 5) return ERROR_INVALID_PARAMETER;
     std::string cls, sname;
-    if (!read_astr_std(svc_class, cls, 512) || cls.empty() || cls.find('/') != std::string::npos)
-        return ERROR_INVALID_PARAMETER;
-    if (!read_astr_std(svc_name, sname, 512)) return ERROR_INVALID_PARAMETER;
+    bool oom = false;
+    if (!read_astr_std(svc_class, cls, SIZE_MAX, &oom) || cls.empty() || cls.find('/') != std::string::npos)
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+    if (!read_astr_std(svc_name, sname, SIZE_MAX, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
 
     /* Default host name when service/instance name omitted */
     std::string host = sname;
@@ -1903,7 +1955,9 @@ static WINAPI DWORD tt_DsGetSpnA(DWORD svc_type, const char *svc_class, const ch
         if (inst_ports && !tt_mem_readable(inst_ports, (size_t)n_inst * sizeof(USHORT))) return ERROR_INVALID_PARAMETER;
         for (USHORT i = 0; i < n_inst; i++) {
             std::string inst;
-            if (inst_names && (!inst_names[i] || !read_astr_std(inst_names[i], inst, 512))) {
+            bool inst_oom = false;
+            if (inst_names && (!inst_names[i] || !read_astr_std(inst_names[i], inst, SIZE_MAX, &inst_oom))) {
+                if (inst_oom) return ERROR_NOT_ENOUGH_MEMORY;
                 tt_set_last_error(203u /* ERROR_ENVVAR_NOT_FOUND */);
                 return ERROR_INVALID_PARAMETER;
             }
@@ -1911,9 +1965,11 @@ static WINAPI DWORD tt_DsGetSpnA(DWORD svc_type, const char *svc_class, const ch
             DWORD len = 0;
             tt_DsMakeSpnA(cls.c_str(), host.c_str(), inst.empty() ? nullptr : inst.c_str(), port, nullptr, &len, nullptr);
             if (len > 0) {
-                std::string s(len, '\0');
+                std::string s;
+                if (!tt::try_str_reset_resize(s, len)) return ERROR_NOT_ENOUGH_MEMORY;
                 if (tt_DsMakeSpnA(cls.c_str(), host.c_str(), inst.empty() ? nullptr : inst.c_str(), port, nullptr, &len, &s[0]) == ERROR_SUCCESS) {
                     s.resize(len - 1);
+                    if (!tt::try_vec_grow(spns, spns.size() + 1)) return ERROR_NOT_ENOUGH_MEMORY;
                     spns.push_back(std::move(s));
                 }
             }
@@ -1922,9 +1978,11 @@ static WINAPI DWORD tt_DsGetSpnA(DWORD svc_type, const char *svc_class, const ch
         DWORD len = 0;
         tt_DsMakeSpnA(cls.c_str(), host.c_str(), nullptr, inst_port, nullptr, &len, nullptr);
         if (len > 0) {
-            std::string s(len, '\0');
+            std::string s;
+            if (!tt::try_str_reset_resize(s, len)) return ERROR_NOT_ENOUGH_MEMORY;
             if (tt_DsMakeSpnA(cls.c_str(), host.c_str(), nullptr, inst_port, nullptr, &len, &s[0]) == ERROR_SUCCESS) {
                 s.resize(len - 1);
+                if (!tt::try_vec_grow(spns, spns.size() + 1)) return ERROR_NOT_ENOUGH_MEMORY;
                 spns.push_back(std::move(s));
             }
         }

@@ -91,6 +91,14 @@ struct CStdPSFactoryBuffer_ { const IPSFactoryBufferVtbl_ *lpVtbl; LONG RefCount
 
 namespace {
 const CInterfaceStubHeader_ *stub_header(const CStdStubBuffer_ *s) { return &((const CInterfaceStubVtbl_ *)((const char *)s->lpVtbl - offsetof(CInterfaceStubVtbl_, Vtbl)))->header; }
+const CInterfaceStubHeader_ *safe_stub_header(const CStdStubBuffer_ *s)
+{
+    if (!s || !tt_mem_readable(s, sizeof(*s))) return nullptr;
+    const void *vtbl = s->lpVtbl;
+    if (!vtbl || (uintptr_t)vtbl < offsetof(CInterfaceStubVtbl_, Vtbl)) return nullptr;
+    const CInterfaceStubHeader_ *h = &((const CInterfaceStubVtbl_ *)((const char *)vtbl - offsetof(CInterfaceStubVtbl_, Vtbl)))->header;
+    return tt_mem_readable(h, sizeof(*h)) ? h : nullptr;
+}
 
 bool find_interface(const ProxyFileInfo_ **list, const GUID &iid, const ProxyFileInfo_ **info, int *index)
 {
@@ -199,10 +207,12 @@ static void rpc_release_factory(void *p)
 extern "C" {
 WINAPI HRESULT tt_rpc_cstd_buf_QueryInterface(IRpcStubBuffer_ *This, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!This || !iid) return E_INVALIDARG;
-    if (*iid == IID_IUnknown || *iid == IID_IRpcStubBuffer_) {
+    if (!This || !iid || !tt_mem_readable(This, sizeof(CStdStubBuffer_))) return E_INVALIDARG;
+    GUID req_iid{};
+    if (!tt_peek_copy(&req_iid, iid, sizeof(req_iid))) return E_INVALIDARG;
+    if (req_iid == IID_IUnknown || req_iid == IID_IRpcStubBuffer_) {
         if (!rpc_probe_slot(This, 1)) return E_FAIL;
         *out = This;
         { tt::AppCall app; This->lpVtbl->AddRef(This); }
@@ -243,15 +253,23 @@ WINAPI void tt_rpc_cstd_buf_Disconnect(IRpcStubBuffer_ *This)
 WINAPI void tt_rpc_ndr_fwd_fn(IRpcStubBuffer_ *This, IRpcChannelBuffer_ *channel, void *msg, DWORD *phase);
 WINAPI HRESULT tt_rpc_cstd_buf_Invoke(IRpcStubBuffer_ *This, RPCOLEMESSAGE_ *msg, IRpcChannelBuffer_ *channel)
 {
-    if (!This || !msg) return E_INVALIDARG;
-    const CInterfaceStubHeader_ *h = stub_header((CStdStubBuffer_ *)This);
-    if (msg->ProcNum >= h->DispatchTableCount) return HR_PROCNUM_OUT_OF_RANGE;
+    if (!This || !msg || !tt_mem_readable(msg, sizeof(*msg))) return E_INVALIDARG;
+    const CInterfaceStubHeader_ *h = safe_stub_header((CStdStubBuffer_ *)This);
+    if (!h) return E_INVALIDARG;
+    ULONG proc = msg->ProcNum;
+    if (proc >= h->DispatchTableCount) return HR_PROCNUM_OUT_OF_RANGE;
     static void *interp, *interp3, *fwd;
-    stub_fn fn = h->pDispatchTable ? h->pDispatchTable[msg->ProcNum] : nullptr;
+    stub_fn fn = nullptr;
+    if (h->pDispatchTable) {
+        if (!tt_mem_readable(h->pDispatchTable + proc, sizeof(stub_fn))) return (HRESULT)0xC0000005u;
+        fn = h->pDispatchTable[proc];
+    }
     void *target = fn ? ndr::through_thunk((void *)fn) : nullptr;
     /* a base method of a delegating stub: forward directly without raising across C++ frames */
     if (fn && target == tt_cached_builtin(&fwd, "rpcrt4", "NdrStubForwardingFunction")) {
-        IRpcStubBuffer_ *base = delegating(This)->base_stub;
+        DelegatingStub *del = delegating(This);
+        if (!tt_mem_readable(del, sizeof(*del))) return HR_PROCNUM_OUT_OF_RANGE;
+        IRpcStubBuffer_ *base = del->base_stub;
         if (!base || !rpc_probe_slot(base, 5)) return HR_PROCNUM_OUT_OF_RANGE;
         struct FwdArg { IRpcStubBuffer_ *base; RPCOLEMESSAGE_ *msg; IRpcChannelBuffer_ *channel; HRESULT hr; };
         FwdArg fa = { base, msg, channel, S_OK };
@@ -282,8 +300,13 @@ WINAPI HRESULT tt_rpc_cstd_buf_Invoke(IRpcStubBuffer_ *This, RPCOLEMESSAGE_ *msg
 WINAPI IRpcStubBuffer_ *tt_rpc_cstd_buf_IsIIDSupported(IRpcStubBuffer_ *This, const GUID *iid)
 {
     if (!This || !iid) return nullptr;
-    CStdStubBuffer_ *s = (CStdStubBuffer_ *)This;
-    if (*stub_header(s)->piid != *iid) return nullptr;
+    GUID req_iid{};
+    if (!tt_peek_copy(&req_iid, iid, sizeof(req_iid))) return nullptr;
+    const CInterfaceStubHeader_ *h = safe_stub_header((CStdStubBuffer_ *)This);
+    if (!h || !h->piid) return nullptr;
+    GUID stub_iid{};
+    if (!tt_peek_copy(&stub_iid, h->piid, sizeof(stub_iid))) return nullptr;
+    if (stub_iid != req_iid) return nullptr;
     if (rpc_probe_slot(This, 1)) { tt::AppCall app; This->lpVtbl->AddRef(This); }
     return This;
 }

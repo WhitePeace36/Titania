@@ -3213,8 +3213,8 @@ static WINAPI LONG tt_I_RpcIfInqTransferSyntaxes(void *if_h, RPC_SYNTAX_IDENTIFI
 static WINAPI void tt_I_RpcLogEvent(unsigned char sub, unsigned char verb, void *obj, void *sub_obj, ULONG status, int ext, ULONG flags)
 {
     tt::ScopedLock l(g_rpc_ext_lock);
-    if (g_rpc_event_log.size() >= 64) g_rpc_event_log.erase(g_rpc_event_log.begin());
-    g_rpc_event_log.push_back(RpcLogEventRec{ sub, verb, obj, sub_obj, status, ext, flags });
+    if (tt::try_vec_grow(g_rpc_event_log, g_rpc_event_log.size() + 1))
+        g_rpc_event_log.push_back(RpcLogEventRec{ sub, verb, obj, sub_obj, status, ext, flags });
 }
 static WINAPI LONG tt_I_RpcNsBindingSetEntryNameW(void *binding, ULONG syntax, WCHAR *name)
 {

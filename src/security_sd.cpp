@@ -6,7 +6,9 @@
 #include "util/sid.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include <openssl/sha.h>
 
 /* ------------------------------------------------------------------ SDDL */
@@ -292,12 +294,17 @@ static WINAPI BOOL tt_ConvertStringSecurityDescriptorToSecurityDescriptorA(const
     if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
     size_t slen = 0;
-    if (!tt_safe_cstrnlen(s, 65536, &slen) || !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
+    if (!tt_peek_len(s, &slen) || !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    std::string snap(slen, '\0');
+    std::string snap;
+    if (!tt::try_str_reset_resize(snap, slen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (slen && !tt_peek_copy(&snap[0], s, slen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    std::string u8 = tt_u16_to_utf8(tt_acp_to_u16(snap));
+    std::u16string w;
+    std::string u8;
+    if (!tt_acp_to_u16(snap.data(), snap.size(), w) || !tt_u16_to_utf8(w, u8)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+    }
     return sddl_to_sd(u8.c_str(), rev, out, len);
 }
 static WINAPI BOOL tt_ConvertStringSecurityDescriptorToSecurityDescriptorW(const WCHAR *s, DWORD rev, void **out, ULONG *len)
@@ -305,13 +312,21 @@ static WINAPI BOOL tt_ConvertStringSecurityDescriptorToSecurityDescriptorW(const
     if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
     size_t slen = 0;
-    if (!tt_safe_cwcsnlen(s, 65536, &slen) || !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
+    if (!tt_peek_len(s, &slen) || !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    char *a = tt_w2u(s, -1);
-    BOOL r = sddl_to_sd(a, rev, out, len);
-    free(a);
-    return r;
+    size_t bytes = 0;
+    std::vector<WCHAR> snap;
+    if (!tt::checked_mul(slen, sizeof(WCHAR), &bytes) || !tt::try_vec_grow(snap, slen)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+    }
+    snap.resize(slen);
+    if (bytes && !tt_peek_copy(snap.data(), s, bytes)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    std::string u8;
+    if (!tt_u16_to_utf8(snap.data(), snap.size(), u8)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+    }
+    return sddl_to_sd(u8.c_str(), rev, out, len);
 }
 
 /* ------------------------------------------------------------------ account lookup */

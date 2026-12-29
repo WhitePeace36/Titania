@@ -4406,9 +4406,16 @@ template <class C> static int url_cmp_ascii(const C *a, const char *b) { for (; 
 /* shared with winhttp.cpp: 0 ok, else a Windows error */
 template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flags, tt_url_components<C> *uc, bool winhttp, DWORD *soft_gle)
 {
-    if (!url || !uc || ((winhttp || sizeof(C) == 1) && uc->dwStructSize != sizeof *uc)) return ERROR_INVALID_PARAMETER;
-    if (!n) n = (DWORD)clen(url);
-    else { DWORD a = 0; while (a < n && url[a]) a++; n = a; }
+    if (!url || !uc || !tt_mem_writable(uc, sizeof *uc) || ((winhttp || sizeof(C) == 1) && uc->dwStructSize != sizeof *uc))
+        return ERROR_INVALID_PARAMETER;
+    size_t ulen = 0;
+    if (!n) {
+        if (!tt_peek_len(url, &ulen)) return ERROR_INVALID_PARAMETER;
+        n = (DWORD)ulen;
+    } else {
+        if (!tt_safe_strnlen(url, sizeof(C), n, &ulen)) return ERROR_INVALID_PARAMETER;
+        n = (DWORD)ulen;
+    }
     if ((flags & 0x10000000 /* ICU_DECODE */) &&
         ((!uc->lpszScheme && !uc->lpszHostName && !uc->lpszUserName &&
           !uc->lpszPassword && !uc->lpszUrlPath && !uc->lpszExtraInfo) ||
@@ -4507,6 +4514,18 @@ template <class C> static DWORD crack_url_impl(const C *url, DWORD n, DWORD flag
             too_short(uc->lpszExtraInfo, uc->dwExtraInfoLength, (p.extra[1] - p.extra[0]) + 1))
             return ERROR_INSUFFICIENT_BUFFER;
     }
+    auto probe_out_buf = [](C *p, DWORD len) -> bool {
+        if (!p || !len) return true;
+        size_t bytes = 0;
+        return tt::checked_mul((size_t)len, sizeof(C), &bytes) && tt_mem_writable(p, bytes);
+    };
+    if (!probe_out_buf(uc->lpszScheme, uc->dwSchemeLength) ||
+        !probe_out_buf(uc->lpszHostName, uc->dwHostNameLength) ||
+        !probe_out_buf(uc->lpszUserName, uc->dwUserNameLength) ||
+        !probe_out_buf(uc->lpszPassword, uc->dwPasswordLength) ||
+        !probe_out_buf(uc->lpszUrlPath, uc->dwUrlPathLength) ||
+        !probe_out_buf(uc->lpszExtraInfo, uc->dwExtraInfoLength))
+        return ERROR_INVALID_PARAMETER;
     uc->nScheme = sid;
     bool decode = flags & (0x10000000 | 0x80000000);   /* ICU_DECODE, ICU_ESCAPE */
     bool shortbuf = false;
@@ -5029,32 +5048,61 @@ static WINAPI BOOL tt_InternetTimeFromSystemTimeA(const tt_systemtime *st, DWORD
 {
     char b[64];
     if (n < 30 /* INTERNET_RFC1123_BUFSIZE */) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!st || !out || rfc != 0 /* INTERNET_RFC1123_FORMAT */ || !http_time_ok(st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_http_format_date(st, b); snprintf(out, n, "%s", b); return TRUE;
+    tt_systemtime stv{};
+    if (!st || !out || rfc != 0 /* INTERNET_RFC1123_FORMAT */ || !tt_peek_copy(&stv, st, sizeof stv) || !http_time_ok(&stv)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    tt_http_format_date(&stv, b);
+    size_t len = strnlen(b, sizeof b - 1);
+    if (len + 1 > n) len = n - 1;
+    b[len] = 0;
+    if (!tt_poke_copy(out, b, len + 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
 }
 static WINAPI BOOL tt_InternetTimeFromSystemTime(const tt_systemtime *st, DWORD rfc, char *out, DWORD n) { return tt_InternetTimeFromSystemTimeA(st, rfc, out, n); }
 static WINAPI BOOL tt_InternetTimeFromSystemTimeW(const tt_systemtime *st, DWORD rfc, WCHAR *out, DWORD n)
 {
     char b[64];
+    WCHAR wb[64];
     /* Win11 26100: 60 bytes (INTERNET_RFC1123_BUFSIZE characters) is still too small, as WinHttp's 62-byte minimum */
     /* shortcut: 62 is the smallest probed size that works (61 never probed), re-probe 61 in a Win11 sweep to pin it */
     if (n < 31 * sizeof(WCHAR)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!st || !out || rfc != 0 /* INTERNET_RFC1123_FORMAT */ || !http_time_ok(st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_http_format_date(st, b); size_t i = 0; for (; b[i] && (i + 1) * 2 < n; i++) out[i] = (WCHAR)b[i]; out[i] = 0; return TRUE; }
+    tt_systemtime stv{};
+    if (!st || !out || rfc != 0 /* INTERNET_RFC1123_FORMAT */ || !tt_peek_copy(&stv, st, sizeof stv) || !http_time_ok(&stv)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    tt_http_format_date(&stv, b);
+    size_t i = 0;
+    for (; b[i] && i + 1 < sizeof(wb) / sizeof(wb[0]) && (i + 1) * sizeof(WCHAR) < n; i++) wb[i] = (WCHAR)b[i];
+    wb[i] = 0;
+    if (!tt_poke_copy(out, wb, (i + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
 static WINAPI BOOL tt_InternetTimeToSystemTimeA(const char *s, tt_systemtime *st, DWORD r)
 {
-    if (r != 0 || !s || !*s || !st) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (tt_http_parse_date(s, st)) return TRUE;
+    size_t slen = 0;
+    if (r != 0 || !s || !st || !tt_mem_writable(st, sizeof *st) || !tt_peek_len(s, &slen) || !slen) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    std::string snap;
+    if (!tt::try_str_reset_resize(snap, slen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!tt_peek_copy(&snap[0], s, slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_systemtime stv{};
+    if (tt_http_parse_date(snap.c_str(), &stv)) {
+        if (!tt_poke_copy(st, &stv, sizeof stv)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        return TRUE;
+    }
     /* Win11: a lone weekday prefix ("Fr") succeeds with the current UTC time and that weekday */
     size_t wl = 0;
-    if (tt_http_lone_word(s, &wl) && wl <= 9) {
-        const char *w = s;
+    if (tt_http_lone_word(snap.c_str(), &wl) && wl <= 9) {
+        const char *w = snap.c_str();
         while (*w == ' ' || *w == '\t') w++;
         static const char *const wd[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
         for (int i = 0; i < 7; i++) {
             if (!tt_ascii_strncasecmp(w, wd[i], wl)) {
-                tt_http_parse_time_api(s, st);
-                st->wDayOfWeek = (WORD)i;
+                tt_http_parse_time_api(snap.c_str(), &stv);
+                stv.wDayOfWeek = (WORD)i;
+                if (!tt_poke_copy(st, &stv, sizeof stv)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
                 return TRUE;
             }
         }
@@ -5065,12 +5113,21 @@ static WINAPI BOOL tt_InternetTimeToSystemTimeA(const char *s, tt_systemtime *st
 static WINAPI BOOL tt_InternetTimeToSystemTime(const char *s, tt_systemtime *st, DWORD r) { return tt_InternetTimeToSystemTimeA(s, st, r); }
 static WINAPI BOOL tt_InternetTimeToSystemTimeW(const WCHAR *s, tt_systemtime *st, DWORD r)
 {
-    if (r != 0 || !s || !*s || !st) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string a = u8(s);
+    size_t slen = 0;
+    if (r != 0 || !s || !st || !tt_mem_writable(st, sizeof *st) || !tt_peek_len(s, &slen) || !slen) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    std::string a;
+    bool oom = false;
+    if (!w_to_u8_fallible(s, slen, a, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE;
+    }
     /* Win11 26100: unlike the A form, the W form takes any lone word ("garbage") as the current time */
     if (tt_InternetTimeToSystemTimeA(a.c_str(), st, 0)) return TRUE;
     if (!tt_http_lone_word(a.c_str())) return FALSE;
-    tt_http_parse_time_api("", st);
+    tt_systemtime stv{};
+    tt_http_parse_time_api("", &stv);
+    if (!tt_poke_copy(st, &stv, sizeof stv)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -5193,24 +5250,59 @@ static std::string canonical_url(const std::string &in, DWORD f, bool wide = fal
 }
 static WINAPI BOOL tt_InternetCanonicalizeUrlA(const char *in, char *out, DWORD *len, DWORD f)
 {
-    if (!in || !out || !len || *len == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!*in && (f & 3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string s = canonical_url(in, f);
-    if (*len < s.size() + 1) { *len = (DWORD)s.size() + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(out, s.c_str(), s.size() + 1); *len = (DWORD)s.size();
+    DWORD cap = 0;
+    if (!in || !out || !len || !tt_mem_writable(len, sizeof *len) || !tt_peek_copy(&cap, len, sizeof cap) || cap == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    size_t inlen = 0;
+    if (!tt_peek_len(in, &inlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!inlen && (f & 3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string in_snap;
+    if (!tt::try_str_reset_resize(in_snap, inlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (inlen && !tt_peek_copy(&in_snap[0], in, inlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string s = canonical_url(in_snap, f);
+    if (cap < s.size() + 1) {
+        DWORD need = (DWORD)(s.size() + 1);
+        (void)tt_poke_copy(len, &need, sizeof need);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!tt_poke_copy(out, s.c_str(), s.size() + 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD written = (DWORD)s.size();
+    if (!tt_poke_copy(len, &written, sizeof written)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_InternetCanonicalizeUrlW(const WCHAR *in, WCHAR *out, DWORD *len, DWORD f)
 {
-    if (!in || !out || !len || *len == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string s = canonical_url(u8(in), f, true);
+    DWORD cap = 0;
+    if (!in || !out || !len || !tt_mem_writable(len, sizeof *len) || !tt_peek_copy(&cap, len, sizeof cap) || cap == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    size_t inlen = 0;
+    if (!tt_peek_len(in, &inlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string in_u8;
+    bool oom = false;
+    if (inlen && !w_to_u8_fallible(in, inlen, in_u8, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    std::string s = canonical_url(in_u8, f, true);
     tt::U16 w(s.c_str());
     size_t wl = w.c_str() ? tt_wcslen(w.c_str()) : 0;
-    if (*len < wl + 1) { *len = (DWORD)(wl + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (wl) memcpy(out, w.c_str(), wl * sizeof(WCHAR));
-    out[wl] = 0;
-    *len = (DWORD)wl;
+    if (cap < wl + 1) {
+        DWORD need = (DWORD)(wl + 1);
+        (void)tt_poke_copy(len, &need, sizeof need);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    size_t copy_bytes = 0;
+    WCHAR nul = 0;
+    const void *src = w.c_str() ? (const void *)w.c_str() : (const void *)&nul;
+    if (!tt::checked_mul(wl + 1, sizeof(WCHAR), &copy_bytes) || !tt_poke_copy(out, src, copy_bytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    DWORD written = (DWORD)wl;
+    if (!tt_poke_copy(len, &written, sizeof written)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -6287,7 +6379,13 @@ BOOL ftp_get_file_impl(HANDLE c, const std::string &remote, const std::string &l
         return FALSE;
     }
     struct stat lst;
-    if (fstat(gx->lfd, &lst) != 0 || !S_ISREG(lst.st_mode) || (!fail_if_exists && ftruncate(gx->lfd, 0) != 0)) {
+    bool ok_file = (fstat(gx->lfd, &lst) == 0 && S_ISREG(lst.st_mode));
+    if (ok_file && !fail_if_exists) {
+        int tr;
+        do { tr = ftruncate(gx->lfd, 0); } while (tr < 0 && errno == EINTR);
+        if (tr != 0) ok_file = false;
+    }
+    if (!ok_file) {
         close(gx->lfd); gx->lfd = -1;
         tt_InternetCloseHandle(fh);
         tt_set_last_error(ERROR_ACCESS_DENIED);

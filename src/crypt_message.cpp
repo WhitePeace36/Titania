@@ -416,7 +416,9 @@ BOOL decrypt_message(const DECRYPT_MESSAGE_PARA_ *para, const BYTE *blob, DWORD 
     for (DWORD r = 0; ok && !found && r < count; r++) {
         DWORD l = 0;
         if (!param(h, 19 /* CMSG_RECIPIENT_INFO_PARAM */, r, nullptr, &l)) continue;
-        std::vector<BYTE> ci(l);
+        std::vector<BYTE> ci;
+        if (!tt::try_vec_grow(ci, l)) { ok = fail(0x8007000Eu /* E_OUTOFMEMORY */); break; }
+        ci.resize(l);
         if (!param(h, 19, r, ci.data(), &l)) continue;
         for (DWORD s = 0; !found && s < dp.cCertStore; s++) {
             const CERT_CONTEXT *c = api<subj_t>("CertGetSubjectCertificateFromStore")(stores_p[s], 0x10001, ci.data());
@@ -451,9 +453,14 @@ BOOL decrypt_message(const DECRYPT_MESSAGE_PARA_ *para, const BYTE *blob, DWORD 
     if (ok) {
         DWORD l = 0;
         ok = param(h, 2 /* CMSG_CONTENT_PARAM */, 0, nullptr, &l);
-        content.resize(l);
-        if (ok) ok = param(h, 2, 0, content.data(), &l);
-        content.resize(ok ? l : 0);
+        if (ok) {
+            if (!tt::try_vec_grow(content, l)) ok = fail(0x8007000Eu /* E_OUTOFMEMORY */);
+            else {
+                content.resize(l);
+                ok = param(h, 2, 0, content.data(), &l);
+                content.resize(ok ? l : 0);
+            }
+        }
     }
     close_keep_error(h);
     if (ok && xchg) *xchg = found;
@@ -492,17 +499,20 @@ static WINAPI BOOL tt_CryptSignAndEncryptMessage(SIGN_MESSAGE_PARA_ *sp, ENCRYPT
     const BYTE *items[1] = { data }; DWORD sizes[1] = { dl };
     DWORD sl = 0;
     if (!tt_CryptSignMessage(sp, FALSE, 1, items, sizes, nullptr, &sl)) { *len = 0; return FALSE; }   /* an upper bound */
-    BYTE *sig = (BYTE *)calloc(1, sl ? sl : 1);
+    const size_t sig_cap = sl ? sl : 1;
+    BYTE *sig = (BYTE *)calloc(1, sig_cap);
     if (!sig) { *len = 0; return fail(0x8007000Eu /* E_OUTOFMEMORY */); }
     /* the size query: an envelope of the longest signed message; otherwise signed once, then enveloped */
     if (out && !tt_CryptSignMessage(sp, FALSE, 1, items, sizes, sig, &sl)) {
         DWORD err = tt_get_last_error();
+        OPENSSL_cleanse(sig, sig_cap);
         free(sig);
         *len = 0;
         return fail(err);
     }
     BOOL ok = encrypt_message(ep, n, certs, sig, sl, out, len, "1.2.840.113549.1.7.2");
     DWORD err = ok ? 0 : tt_get_last_error();
+    OPENSSL_cleanse(sig, sig_cap);
     free(sig);
     if (!ok) tt_set_last_error(err);
     return ok;

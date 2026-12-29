@@ -43,6 +43,7 @@ int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &h, 
 #include "util/tls_certs.h"
 #include "nt_io.h"
 #include "util/ascii.h"
+#include <openssl/crypto.h>
 #include "util/base64.h"
 #include "util/code_ptr.h"
 #include "util/guest_array.h"
@@ -1218,7 +1219,21 @@ static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHA
         tt_set_last_error(ERROR_WINHTTP(17) /* ERROR_WINHTTP_OPERATION_CANCELLED */);
         return nullptr;
     }
-    std::string v = verb ? u8(verb) : "";
+    std::string v, obj_in, ref_in, acc;
+    if (!safe_wstr_u8(verb, v) || !safe_wstr_u8(object, obj_in) || !safe_wstr_u8(referrer, ref_in)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    if (accept) {
+        for (size_t i = 0;; i++) {
+            void *ap_raw = nullptr;
+            if (!tt_peek_ptr(accept + i, &ap_raw)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+            const WCHAR *ap = (const WCHAR *)ap_raw;
+            if (!ap) break;
+            std::string t;
+            if (!safe_wstr_u8(ap, t)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+            if (!t.empty()) acc += (acc.empty() ? "" : ", ") + t;
+        }
+    }
     if (!tt_http_verb(v, true)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* (the referrer goes out as it is) */
     href h = create(K_REQUEST, ch.get());
     if (!h) return nullptr;
@@ -1226,7 +1241,7 @@ static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHA
     h->secure = flags & 0x00800000;   /* WINHTTP_FLAG_SECURE */
     WORD port = ch->port ? ch->port : h->secure ? 443 : 80;
     std::string host = ch->host.find(':') != std::string::npos ? "[" + ch->host + "]" : ch->host;
-    std::string obj = object && *object ? u8(object) : "/";
+    std::string obj = !obj_in.empty() ? std::move(obj_in) : "/";
     if (obj[0] != '/' && obj[0] != '*') obj = "/" + obj;
     bool def = port == (h->secure ? 443 : 80);
     std::string esc_obj;
@@ -1252,10 +1267,8 @@ static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHA
         }
     }
     h->url = std::string(h->secure ? "https://" : "http://") + host + (def ? "" : ":" + std::to_string(port)) + esc_obj;
-    if (referrer && *referrer) h->headers.emplace_back("Referer", u8(referrer));
-    std::string acc;
-    for (int i = 0; accept && accept[i]; i++) { std::string t = u8(accept[i]); if (!t.empty()) acc += (acc.empty() ? "" : ", ") + t; }
-    if (!acc.empty()) h->headers.emplace_back("Accept", acc);
+    if (!ref_in.empty()) h->headers.emplace_back("Referer", std::move(ref_in));
+    if (!acc.empty()) h->headers.emplace_back("Accept", std::move(acc));
     h->refresh = flags & 0x100;   /* Windows adds Pragma/Cache-Control when sending; WinHttpQueryHeaders does not show them before */
     void *ret = publish(h.get());
     if (!ret) return nullptr;
@@ -3682,7 +3695,12 @@ static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opt
 static bool winhttp_escape_u16(const std::u16string &in, std::u16string &out);
 static WINAPI BOOL tt_WinHttpCrackUrl(const WCHAR *url, DWORD n, DWORD flags, tt_url_components<WCHAR> *uc)
 {
-    if (!url || !uc || uc->dwStructSize != sizeof *uc) {
+    if (!url || !uc || !tt_mem_writable(uc, sizeof *uc) || uc->dwStructSize != sizeof *uc) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    size_t ulen = 0;
+    if (n == 0 ? !tt_peek_len(url, &ulen) : !tt_safe_wcsnlen(url, n, &ulen)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -4073,6 +4091,14 @@ void wh_local_free(void *p)
 {
     if (p) tt_LocalFree(p);
 }
+void wh_local_free_wstr_secret(WCHAR *p)
+{
+    if (!p) return;
+    size_t n = 0, bytes = 0;
+    if (tt_peek_len(p, &n) && tt::checked_mul(n + 1, sizeof(WCHAR), &bytes) && tt_mem_writable(p, bytes))
+        OPENSSL_cleanse(p, bytes);
+    wh_local_free(p);
+}
 void notify_proxy_change(uint64_t flags)
 {
     tt::BoxVec<ProxyChangeReg> snap;
@@ -4340,9 +4366,9 @@ static WINAPI void tt_WinHttpConnectionFreeProxyInfo(WinHttpConnProxyInfo_ *info
     if (!info || !tt_mem_writable(info, sizeof *info)) return;
     wh_local_free(info->friendly_name);
     if (info->sw == 1u) {
-        wh_local_free(info->script.script); wh_local_free(info->script.user); wh_local_free(info->script.pass);
+        wh_local_free(info->script.script); wh_local_free(info->script.user); wh_local_free_wstr_secret(info->script.pass);
     } else if (info->sw == 0u) {
-        wh_local_free(info->config.server); wh_local_free(info->config.user); wh_local_free(info->config.pass);
+        wh_local_free(info->config.server); wh_local_free(info->config.user); wh_local_free_wstr_secret(info->config.pass);
         wh_local_free(info->config.excep); wh_local_free(info->config.extra);
     }
     memset(info, 0, sizeof *info);

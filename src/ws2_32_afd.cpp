@@ -12,6 +12,7 @@
  */
 #include "ws2_32_internal.h"
 #include "util/filetime.h"
+#include "util/open_eintr.h"
 #include "nt_due.h"
 #include "nt_io.h"
 #include <poll.h>
@@ -511,7 +512,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
 /* NtOpenFile/NtCreateFile of \Device\Afd, \Device\Afd\anything */
 HANDLE tt_afd_open(bool inherit)
 {
-    int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    int fd = tt_open_eintr("/dev/null", O_RDWR | O_CLOEXEC);
     if (fd < 0) return nullptr;
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) { close(fd); return nullptr; }

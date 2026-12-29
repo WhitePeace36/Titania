@@ -5774,7 +5774,7 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     std::string reason;
     if (resp.ReasonLength > 0) {
         if (!resp.pReason) return ERR_INVALID_PARAMETER;
-        reason.resize(resp.ReasonLength);
+        if (!tt::try_str_reset_resize(reason, resp.ReasonLength)) return ERR_NOT_ENOUGH_MEMORY;
         if (!tt_peek_copy(reason.data(), resp.pReason, resp.ReasonLength)) return ERR_NOACCESS;
         if (has_crlf_or_nul(reason.data(), reason.size())) return ERR_INVALID_PARAMETER;
     }
@@ -5794,26 +5794,28 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
         const HTTP_KNOWN_HEADER_ &kh = resp.Headers.KnownHeaders[i];
         if (kh.RawValueLength > 0) {
             if (!kh.pRawValue) return ERR_INVALID_PARAMETER;
-            known_vals[i].resize(kh.RawValueLength);
+            if (!tt::try_str_reset_resize(known_vals[i], kh.RawValueLength)) return ERR_NOT_ENOUGH_MEMORY;
             if (!tt_peek_copy(known_vals[i].data(), kh.pRawValue, kh.RawValueLength)) return ERR_NOACCESS;
             if (has_crlf_or_nul(known_vals[i].data(), known_vals[i].size())) return ERR_INVALID_PARAMETER;
         }
     }
     std::vector<std::pair<std::string, std::string>> unk_hdrs;
-    unk_hdrs.reserve(resp.Headers.UnknownHeaderCount);
+    if (resp.Headers.UnknownHeaderCount > 0 && !tt::try_vec_grow(unk_hdrs, resp.Headers.UnknownHeaderCount))
+        return ERR_NOT_ENOUGH_MEMORY;
     const BYTE *up = (const BYTE *)resp.Headers.pUnknownHeaders;
     for (USHORT i = 0; i < resp.Headers.UnknownHeaderCount; i++) {
         HTTP_UNKNOWN_HEADER_ uh;
         if (!tt_peek_copy(&uh, up + (size_t)i * sizeof uh, sizeof uh)) return ERR_NOACCESS;
         if (uh.NameLength == 0 || !uh.pName) return ERR_INVALID_PARAMETER;
-        std::string nm(uh.NameLength, '\0');
+        std::string nm;
+        if (!tt::try_str_reset_resize(nm, uh.NameLength)) return ERR_NOT_ENOUGH_MEMORY;
         if (!tt_peek_copy(nm.data(), uh.pName, uh.NameLength)) return ERR_NOACCESS;
         for (unsigned char c : nm)
             if (!is_token_char(c)) return ERR_INVALID_PARAMETER;
         std::string vl;
         if (uh.RawValueLength > 0) {
             if (!uh.pRawValue) return ERR_INVALID_PARAMETER;
-            vl.resize(uh.RawValueLength);
+            if (!tt::try_str_reset_resize(vl, uh.RawValueLength)) return ERR_NOT_ENOUGH_MEMORY;
             if (!tt_peek_copy(vl.data(), uh.pRawValue, uh.RawValueLength)) return ERR_NOACCESS;
             if (has_crlf_or_nul(vl.data(), vl.size())) return ERR_INVALID_PARAMETER;
         }
