@@ -180,6 +180,7 @@ struct ClusterText {
 struct OpenFont {
     IDWriteFont *font = nullptr;
     IDWriteFontFace *face = nullptr;
+    bool native = false;
     OpenFont() = default;
     OpenFont(IDWriteFont *f, tt::CallRefs &refs)
     {
@@ -195,29 +196,60 @@ struct OpenFont {
         refs.hold(p, com_release_app);
         face = p;
         font = f;
+        native = dwrite_face_data(p, nullptr) != nullptr;
     }
 };
-bool shows(const OpenFont &f, const ClusterText &c, bool whole)
+/* Reusable <2 GiB guest buffer for custom guest IDWriteFontFace::GetGlyphIndices calls (owned by MapWork / wk_undo). */
+struct GuestGlyphScratch {
+    static constexpr size_t kChunk = 256;
+    uint8_t *buf = nullptr;
+    ~GuestGlyphScratch() { if (buf) tt_heap_free(buf); }
+    uint8_t *ensure()
+    {
+        if (!buf) buf = (uint8_t *)tt_heap_alloc(kChunk * (sizeof(UINT32) + sizeof(UINT16)), false);
+        return buf;
+    }
+};
+bool get_glyphs(const OpenFont &f, GuestGlyphScratch &scratch, const UINT32 *cps, size_t n, UINT16 *out)
+{
+    if (!f.face || !n) return false;
+    if (f.native) {
+        for (size_t off = 0; off < n;) {
+            UINT32 k = (UINT32)std::min(GuestGlyphScratch::kChunk, n - off);
+            if (f.face->GetGlyphIndices(cps + off, k, out + off) != S_OK) return false;
+            off += k;
+        }
+        return true;
+    }
+    uint8_t *gbuf = scratch.ensure();
+    if (!gbuf) return false;
+    auto *gcps = (UINT32 *)gbuf;
+    auto *gg = (UINT16 *)(gbuf + GuestGlyphScratch::kChunk * sizeof(UINT32));
+    for (size_t off = 0; off < n;) {
+        size_t k = std::min(GuestGlyphScratch::kChunk, n - off);
+        memcpy(gcps, cps + off, k * sizeof(UINT32));
+        memset(gg, 0, k * sizeof(UINT16));
+        HRESULT hr;
+        { tt::AppCall app; hr = f.face->GetGlyphIndices(gcps, (UINT32)k, gg); }
+        if (hr) return false;
+        memcpy(out + off, gg, k * sizeof(UINT16));
+        off += k;
+    }
+    return true;
+}
+bool shows(const OpenFont &f, GuestGlyphScratch &scratch, const ClusterText &c, bool whole)
 {
     if (!f.face) return false;
     size_t n = whole ? c.cps.size() : 1;
-    size_t cp_bytes = 0, g_bytes = 0, total = 0;
-    if (!n || !tt::checked_mul(n, sizeof(UINT32), &cp_bytes) ||
-        !tt::checked_mul(n, sizeof(UINT16), &g_bytes) ||
-        !tt::checked_add(cp_bytes, g_bytes, &total))
-        return false;
-    uint8_t *gbuf = (uint8_t *)tt_heap_alloc(total, true);
-    if (!gbuf) return false;
-    auto *gcps = (UINT32 *)gbuf;
-    auto *gg = (UINT16 *)(gbuf + cp_bytes);
-    memcpy(gcps, c.cps.data(), cp_bytes);
-    tt::UnwindUndo g_undo(gbuf, tt_heap_free);
-    HRESULT hr;
-    { tt::AppCall app; hr = f.face->GetGlyphIndices(gcps, (UINT32)n, gg); }
-    g_undo.end();
-    bool ok = !hr && std::find(gg, gg + n, (UINT16)0) == gg + n;
-    tt_heap_free(gbuf);
-    return ok;
+    if (!n) return false;
+    UINT16 gg[GuestGlyphScratch::kChunk];
+    for (size_t off = 0; off < n;) {
+        size_t k = std::min(GuestGlyphScratch::kChunk, n - off);
+        if (!get_glyphs(f, scratch, c.cps.data() + off, k, gg)) return false;
+        if (std::find(gg, gg + k, (UINT16)0) != gg + k) return false;
+        off += k;
+    }
+    return true;
 }
 
 /* which font a cluster goes to: the base font, family b of mapping a, or the system font a */
@@ -250,6 +282,7 @@ struct Mapper {
     ws base_family, locale;
     int weight, style, stretch;
     tt::CallRefs &refs;
+    GuestGlyphScratch &scratch;
     OpenFont base;
     std::vector<std::pair<Choice, OpenFont>> opened;   /* mapped and system fonts */
 
@@ -267,9 +300,13 @@ struct Mapper {
         return opened.back().second;
     }
     /* whole: fonts with every character of the cluster, else the ones with its first */
-    Choice choose(const ClusterText &c, bool whole)
+    Choice choose(const ClusterText &c, bool whole, bool base_known = false, bool base_has_first = false)
     {
-        if (shows(base, c, whole)) return { Choice::BASE };
+        if (!base_known) {
+            if (shows(base, scratch, c, whole)) return { Choice::BASE };
+        } else if (!whole && base_has_first) {
+            return { Choice::BASE };
+        }
         UINT32 cp = c.cps[0];
         for (size_t m = 0; m < maps.size(); m++) {
             const Mapping &map = *maps[m];
@@ -277,7 +314,7 @@ struct Mapper {
                 int i = dwrite_fallback_index((const WCHAR *)base_family.c_str(), (const WCHAR *)locale.c_str(), cp, weight, style);
                 if (i < 0) continue;
                 if (!whole || c.cps.size() == 1) return { Choice::SYSTEM, i };
-                if (shows(open({ Choice::SYSTEM, i }), c, true)) return { Choice::SYSTEM, i };
+                if (shows(open({ Choice::SYSTEM, i }), scratch, c, true)) return { Choice::SYSTEM, i };
                 continue;
             }
             if (!map.covers(cp) || (!map.locale.empty() && !locale_fits(map.locale.data(), map.locale.size(), locale)) ||
@@ -285,10 +322,10 @@ struct Mapper {
                 continue;
             for (UINT32 f = 0; f < map.family_count; f++) {
                 Choice now{ Choice::MAPPED, (int)m, (int)f };
-                if (shows(open(now), c, whole)) return now;
+                if (shows(open(now), scratch, c, whole)) return now;
             }
         }
-        return whole && c.cps.size() > 1 ? choose(c, false) : Choice{};
+        return whole && c.cps.size() > 1 ? choose(c, false, base_known, base_has_first) : Choice{};
     }
 };
 
@@ -317,13 +354,25 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
 
     SelfPin<FontFallback> self_pin(this);
     tt::CallRefs refs;
+    struct BatchCluster {
+        int32_t end;
+        uint16_t cp_off, cp_cnt;
+        UINT32 ignorable;
+        bool control;
+    };
     struct MapWork {
+        GuestGlyphScratch scratch;
         Mapper m;
         tt::TryBuf tb;
         std::vector<int32_t> ends;
         ClusterText c;
+        BatchCluster bc[GuestGlyphScratch::kChunk];
+        UINT32 batch_cps[GuestGlyphScratch::kChunk];
+        UINT16 batch_g[GuestGlyphScratch::kChunk];
+        MapWork(const Mappings &ms, ws bf, int w, int st, int str, tt::CallRefs &r)
+            : m{ ms, std::move(bf), {}, w, st, str, r, scratch, {}, {} } {}
     };
-    auto *wk = new (std::nothrow) MapWork{ { maps, std::move(base_fam), {}, weight, style, stretch, refs, {}, {} }, {}, {}, {} };
+    auto *wk = new (std::nothrow) MapWork(maps, std::move(base_fam), weight, style, stretch, refs);
     if (!wk) return E_OUTOFMEMORY;
     std::unique_ptr<MapWork> wk_own(wk);
     tt::UnwindUndo wk_undo(wk, [](void *p) { delete static_cast<MapWork *>(p); });
@@ -367,31 +416,86 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
         if (wk->ends.empty()) wk->ends.push_back((int32_t)tlen);
         if (cut && (wk->ends.size() > 1 || piece < MAX_CLUSTER)) wk->ends.pop_back();   /* the last cluster may go on after the piece */
         int32_t at = 0;
-        for (int32_t end : wk->ends) {
-            wk->c.reset(tdata + at, end - at);
-            if (!wk->c.cps.empty()) {
-                Choice now = m.choose(wk->c, true);
-                if (first) run = now;
-                else if (!(now == run)) { done = true; break; }
-            } else if (first && m.base.face) {
-                UINT16 g = 0;
-                HRESULT ghr = S_OK;
-                if (!wk->c.control && wk->c.ignorable) {
-                    struct IgnBuf { UINT32 cp; UINT16 g; };
-                    auto *ib = (IgnBuf *)tt_heap_alloc(sizeof(IgnBuf), true);
-                    if (ib) {
-                        ib->cp = wk->c.ignorable;
-                        tt::UnwindUndo ib_undo(ib, tt_heap_free);
-                        { tt::AppCall app; ghr = m.base.face->GetGlyphIndices(&ib->cp, 1, &ib->g); }
-                        g = ib->g;
-                        ib_undo.end();
-                        tt_heap_free(ib);
-                    } else ghr = E_OUTOFMEMORY;
+        for (size_t ei = 0, ne = wk->ends.size(); ei < ne && !done;) {
+            size_t b_clusters = 0, b_cps = 0;
+            int32_t scan_at = at;
+            while (ei + b_clusters < ne && b_clusters < GuestGlyphScratch::kChunk) {
+                int32_t end = wk->ends[ei + b_clusters];
+                int32_t clen = end - scan_at;
+                const char16_t *ct = tdata + scan_at;
+                size_t cp_start = b_cps;
+                bool control = false;
+                UINT32 ignorable = 0;
+                bool overflow = false;
+                for (int32_t k = 0; k < clen;) {
+                    UChar32 ch; U16_NEXT(ct, k, clen, ch);
+                    int type = u_charType(ch);
+                    if (type == U_CONTROL_CHAR || type == U_LINE_SEPARATOR || type == U_PARAGRAPH_SEPARATOR) control = true;
+                    else if (!u_hasBinaryProperty(ch, UCHAR_DEFAULT_IGNORABLE_CODE_POINT)) {
+                        if (b_cps >= GuestGlyphScratch::kChunk) { overflow = true; break; }
+                        wk->batch_cps[b_cps++] = (UINT32)ch;
+                    } else if (!ignorable && !u_hasBinaryProperty(ch, UCHAR_VARIATION_SELECTOR)) {
+                        ignorable = (UINT32)ch;
+                    }
                 }
-                if (wk->c.control || (wk->c.ignorable && !ghr && g)) run = { Choice::BASE };
+                if (overflow) {
+                    b_cps = cp_start;
+                    break;
+                }
+                wk->bc[b_clusters++] = { end, (uint16_t)cp_start, (uint16_t)(b_cps - cp_start), ignorable, control };
+                scan_at = end;
             }
-            first = false;
-            at = end;
+            if (!b_clusters) {
+                /* Single cluster with >256 non-ignorable codepoints: handle directly without artificial caps. */
+                int32_t end = wk->ends[ei++];
+                wk->c.reset(tdata + at, end - at);
+                if (!wk->c.cps.empty()) {
+                    Choice now = m.choose(wk->c, true);
+                    if (first) run = now;
+                    else if (!(now == run)) { done = true; break; }
+                } else if (first && m.base.face) {
+                    UINT16 g = 0;
+                    bool has_ign = !wk->c.control && wk->c.ignorable && get_glyphs(m.base, wk->scratch, &wk->c.ignorable, 1, &g) && g;
+                    if (wk->c.control || has_ign) run = { Choice::BASE };
+                }
+                first = false;
+                at = end;
+                continue;
+            }
+            bool base_batch_ok = b_cps > 0 && m.base.face && get_glyphs(m.base, wk->scratch, wk->batch_cps, b_cps, wk->batch_g);
+            for (size_t k = 0; k < b_clusters; k++) {
+                const BatchCluster &bc = wk->bc[k];
+                if (bc.cp_cnt) {
+                    Choice now;
+                    if (base_batch_ok) {
+                        const UINT16 *bg = wk->batch_g + bc.cp_off;
+                        bool all_hit = true;
+                        for (uint16_t j = 0; j < bc.cp_cnt; j++) {
+                            if (!bg[j]) { all_hit = false; break; }
+                        }
+                        if (all_hit) {
+                            now = { Choice::BASE };
+                        } else {
+                            if (!tt::try_vec_grow(wk->c.cps, bc.cp_cnt)) return E_OUTOFMEMORY;
+                            wk->c.cps.assign(wk->batch_cps + bc.cp_off, wk->batch_cps + bc.cp_off + bc.cp_cnt);
+                            now = m.choose(wk->c, true, true, bg[0] != 0);
+                        }
+                    } else {
+                        if (!tt::try_vec_grow(wk->c.cps, bc.cp_cnt)) return E_OUTOFMEMORY;
+                        wk->c.cps.assign(wk->batch_cps + bc.cp_off, wk->batch_cps + bc.cp_off + bc.cp_cnt);
+                        now = m.choose(wk->c, true);
+                    }
+                    if (first) run = now;
+                    else if (!(now == run)) { done = true; break; }
+                } else if (first && m.base.face) {
+                    UINT16 g = 0;
+                    bool has_ign = !bc.control && bc.ignorable && get_glyphs(m.base, wk->scratch, &bc.ignorable, 1, &g) && g;
+                    if (bc.control || has_ign) run = { Choice::BASE };
+                }
+                first = false;
+                at = bc.end;
+            }
+            ei += b_clusters;
         }
         start += (UINT32)at;
         piece = at ? std::min(piece * 2, PIECE) : piece * 2;

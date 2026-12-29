@@ -22172,3 +22172,8 @@ tests/test_h45_p0_aud_xa2_fx_1440.c  ^test_h45_p0_aud_xa2_fx_1440\b
 src/dshow_source.cpp                  ^test_h45_p0_dsh_comdlg_1440\b
 src/comdlg.cpp                        ^test_h45_p0_dsh_comdlg_1440\b
 tests/test_h45_p0_dsh_comdlg_1440.c   ^test_h45_p0_dsh_comdlg_1440\b
+# test_h46_p1_dwrite_perf_1440: Bug Hunt 46 P1 H46-PRF-02/03/04 (dwrite_fallback, dwrite_layout, dwrite_text)
+src/dwrite_fallback.cpp               ^test_h46_p1_dwrite_perf_1440\b
+src/dwrite_layout.cpp                 ^test_h46_p1_dwrite_perf_1440\b
+src/dwrite_text.cpp                   ^test_h46_p1_dwrite_perf_1440\b
+tests/test_h46_p1_dwrite_perf_1440.c  ^test_h46_p1_dwrite_perf_1440\b

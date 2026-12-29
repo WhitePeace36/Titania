@@ -306,7 +306,26 @@ public:
     explicit operator bool() const { return p_ != nullptr; }
 };
 template <class T> AppPtr<T> ref(T *p) { return AppPtr<T>(addref(p)); }
-UINT16 glyph_of(IDWriteFontFace *f, UINT32 cp) { if (!f || !tt_probe_com_slots(f, { 11 })) return 0; UINT16 g = 0; tt::CallOut app; return f->GetGlyphIndices(&cp, 1, &g) ? 0 : g; }
+UINT16 glyph_of(IDWriteFontFace *f, UINT32 cp)
+{
+    if (!f) return 0;
+    if (dwrite_face_data(f, nullptr)) {
+        UINT16 g = 0;
+        return f->GetGlyphIndices(&cp, 1, &g) ? 0 : g;
+    }
+    if (!tt_probe_com_slots(f, { 11 })) return 0;
+    struct OneGlyphBuf { UINT32 cp; UINT16 g; };
+    auto *gb = (OneGlyphBuf *)tt_heap_alloc(sizeof(OneGlyphBuf), true);
+    if (!gb) return 0;
+    gb->cp = cp;
+    tt::UnwindUndo gb_undo(gb, tt_heap_free);
+    HRESULT hr;
+    { tt::CallOut app; hr = f->GetGlyphIndices(&gb->cp, 1, &gb->g); }
+    UINT16 g = hr ? 0 : gb->g;
+    gb_undo.end();
+    tt_heap_free(gb);
+    return g;
+}
 
 bool valid_weight(int w) { return w >= 1 && w <= 999; }
 bool valid_style(int s) { return s >= 0 && s <= 2; }
@@ -2056,7 +2075,27 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             if (!nl) return E_OUTOFMEMORY;
             L.reset(nl);
         }
-        struct Pick { const Props *p; AppPtr<IDWriteFontFace> face; };
+        static constexpr UINT32 kGlyphBatch = 256;
+        struct GuestGlyphBuf {
+            UINT32 *cps = nullptr;
+            UINT16 *gids = nullptr;
+            ~GuestGlyphBuf() { if (cps) tt_heap_free(cps); }
+            bool ensure()
+            {
+                if (cps) return true;
+                auto *p = (uint8_t *)tt_heap_alloc(kGlyphBatch * (sizeof(UINT32) + sizeof(UINT16)), false);
+                if (!p) return false;
+                cps = (UINT32 *)p;
+                gids = (UINT16 *)(p + kGlyphBatch * sizeof(UINT32));
+                return true;
+            }
+        };
+        struct Pick {
+            const Props *p;
+            AppPtr<IDWriteFontFace> face;
+            bool native = false;
+            bool slot11 = false;
+        };
         struct AnalyzeWork {
             AppPtr<IDWriteFontFallback> own_fallback;
             Analysis a;
@@ -2064,6 +2103,30 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             std::vector<Pick> prim, mru;
             std::vector<UINT32> missing;
             AppPtr<IDWriteFontFace> primary, fb_face;
+            GuestGlyphBuf gb;
+            UINT32 chunk_pos[kGlyphBatch];
+            UINT32 chunk_cp[kGlyphBatch];
+            UINT8 chunk_step[kGlyphBatch];
+            UINT16 chunk_g[kGlyphBatch];
+            UINT16 mru_g[kGlyphBatch];
+        };
+        auto batch_glyphs = [](IDWriteFontFace *f, bool native, bool slot11, GuestGlyphBuf &gb, const UINT32 *cps, UINT32 cnt, UINT16 *out) -> bool {
+            if (!f || !cnt) return false;
+            if (native) return f->GetGlyphIndices(cps, cnt, out) == S_OK;
+            if (!slot11 || !gb.ensure()) return false;
+            memcpy(gb.cps, cps, (size_t)cnt * sizeof(UINT32));
+            memset(gb.gids, 0, (size_t)cnt * sizeof(UINT16));
+            HRESULT ghr;
+            { tt::CallOut app; ghr = f->GetGlyphIndices(gb.cps, cnt, gb.gids); }
+            if (ghr) return false;
+            memcpy(out, gb.gids, (size_t)cnt * sizeof(UINT16));
+            return true;
+        };
+        auto is_control_cp = [](UINT32 cp) -> bool {
+            return cp < 0x20 || (cp >= 0x7F && cp < 0xA0) || cp == 0x2028 || cp == 0x2029;
+        };
+        auto needs_fallback = [&](UINT16 g, UINT32 cp) -> bool {
+            return !g && !is_control_cp(cp) && !(cp >= 0x200B && cp <= 0x200F) && !(cp >= 0xFE00 && cp <= 0xFE0F);
         };
         auto *wk = new (std::nothrow) AnalyzeWork();
         if (!wk) return E_OUTOFMEMORY;
@@ -2140,103 +2203,166 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             IDWriteFontCollection *coll = p.coll ? p.coll.get() : dwrite_system_collection();
             auto &primary = wk->primary;
             primary = AppPtr<IDWriteFontFace>();
-            for (const Pick &k : prim) if (same_req(*k.p, p)) { primary = k.face; break; }
+            bool prim_native = false, prim_slot11 = false;
+            for (const Pick &k : prim) {
+                if (same_req(*k.p, p)) { primary = k.face; prim_native = k.native; prim_slot11 = k.slot11; break; }
+            }
             if (!primary) {
-                primary = AppPtr<IDWriteFontFace>(face_for(coll, p.family, p.weight, p.style, p.stretch, 0));
+                IDWriteFontFace *pf = face_for(coll, p.family, p.weight, p.style, p.stretch, 0);
+                prim_native = pf && dwrite_face_data(pf, nullptr) != nullptr;
+                prim_slot11 = prim_native || (pf && tt_probe_com_slots(pf, { 11 }));
+                primary = AppPtr<IDWriteFontFace>(pf);
                 if (!tt::try_vec_grow(prim, prim.size() + 1)) return E_OUTOFMEMORY;
-                prim.push_back({ &p, primary });
+                prim.push_back({ &p, primary, prim_native, prim_slot11 });
             }
             auto &fb_face = wk->fb_face;   /* the format fallback's last answer, good up to fb_end */
             fb_face = AppPtr<IDWriteFontFace>();
             FLOAT fb_em = 0; UINT32 fb_end = s0;
-            for (UINT32 i = s0; i < s1;) {
-                /* the face for the character at i (marks and joiners stay with their base) */
-                UINT32 cp = cp_at(text, i);
-                IDWriteFontFace *face = primary.get();
-                FLOAT em = p.size;
-                UINT16 g = face ? glyph_of(face, cp) : 0;
-                bool control = cp < 0x20 || (cp >= 0x7F && cp < 0xA0) || cp == 0x2028 || cp == 0x2029;
-                bool fallback = !g && !control && !(cp >= 0x200B && cp <= 0x200F) && !(cp >= 0xFE00 && cp <= 0xFE0F);
-                if (fallback && own_fallback && tt_probe_com_slots(own_fallback.get(), { 3 })) {   /* the format's fallback replaces the system's */
-                    fallback = false;
-                    if (i >= fb_end) {   /* each CreateFontFace makes a new face, and runs join only on the same face */
-                        a.ensure_guest_buffers();
-                        size_t fb_bytes = (p.family.size() + 1) * sizeof(WCHAR);
-                        auto *gfam = (WCHAR *)tt_heap_alloc(fb_bytes, false);
-                        if (!gfam) return E_OUTOFMEMORY;
-                        memcpy(gfam, p.family.c_str(), fb_bytes);
-                        tt::UnwindUndo gfam_undo(gfam, tt_heap_free);
-                        UINT32 mapped = 0; IDWriteFont *font = NULL; FLOAT scale = 1;
-                        { tt::CallOut app; own_fallback->MapCharacters(&a, i, s1 - i, coll, gfam, p.weight, p.style, p.stretch, &mapped, &font, &scale); }
-                        gfam_undo.end();
-                        tt_heap_free(gfam);
-                        fb_face = AppPtr<IDWriteFontFace>(); fb_em = p.size; fb_end = i + std::min(mapped, s1 - i);
-                        if (font) {
-                            if (tt_probe_com_slots(font, { 13 })) {
-                                IDWriteFontFace *ff = NULL;
-                                HRESULT fhr;
-                                {
-                                    tt::UnwindUndo font_undo(font, [](void *x) { release(static_cast<IDWriteFont *>(x)); });
-                                    { tt::CallOut app; fhr = font->CreateFontFace(&ff); }
-                                    font_undo.end();
-                                }
-                                if (!fhr && ff) {
-                                    if (tt_probe_com_slots(ff, { 8, 10, 11 })) {
-                                        fb_face = AppPtr<IDWriteFontFace>(ff);
-                                        if (scale > 0 && isfinite(scale)) fb_em = p.size * scale;
-                                    } else release(ff);
-                                }
-                            }
-                            release(font);
+            bool own_fb_ok = own_fallback && tt_probe_com_slots(own_fallback.get(), { 3 });
+            for (UINT32 chunk_start = s0; chunk_start < s1;) {
+                UINT32 cn = 0;
+                UINT32 scan = chunk_start;
+                while (scan < s1 && cn < kGlyphBatch) {
+                    UINT32 cp = cp_at(text, scan);
+                    UINT8 step = (cp > 0xFFFF && scan + 2 <= s1) ? 2 : 1;
+                    wk->chunk_pos[cn] = scan;
+                    wk->chunk_cp[cn] = cp;
+                    wk->chunk_step[cn] = step;
+                    cn++;
+                    scan += step;
+                }
+                if (primary) {
+                    if (!batch_glyphs(primary.get(), prim_native, prim_slot11, wk->gb, wk->chunk_cp, cn, wk->chunk_g)) {
+                        for (UINT32 ci = 0; ci < cn; ci++) {
+                            if (!batch_glyphs(primary.get(), prim_native, prim_slot11, wk->gb, &wk->chunk_cp[ci], 1, &wk->chunk_g[ci]))
+                                wk->chunk_g[ci] = 0;
                         }
                     }
-                    if (fb_face) { face = fb_face.get(); em = fb_em; }
+                } else {
+                    memset(wk->chunk_g, 0, cn * sizeof(UINT16));
                 }
-                if (fallback && std::find(missing.begin(), missing.end(), cp) == missing.end()) {
-                    face = NULL;
-                    for (size_t k = 0; k < mru.size(); k++) {   /* a fallback face this layout already uses */
-                        if (!same_req(*mru[k].p, p) || !glyph_of(mru[k].face.get(), cp)) continue;
-                        face = mru[k].face.get();
-                        std::rotate(mru.begin(), mru.begin() + (long)k, mru.begin() + (long)k + 1);
-                        break;
-                    }
-                    if (!face) {
-                        IDWriteFontFace *raw_f = face_for(coll, p.family, p.weight, p.style, p.stretch, cp, p.locale);
-                        if (raw_f) {
-                            tt::UnwindUndo raw_undo(raw_f, [](void *x) { release(static_cast<IDWriteFontFace *>(x)); });
-                            UINT16 fg = glyph_of(raw_f, cp);
-                            raw_undo.end();
-                            if (fg) {
-                                face = raw_f;   /* mru keeps it */
-                                if (!tt::try_vec_grow(mru, mru.size() + 1)) { release(raw_f); return E_OUTOFMEMORY; }
-                                mru.insert(mru.begin(), { &p, AppPtr<IDWriteFontFace>(raw_f) });
-                                if (mru.size() > 8) mru.pop_back();
-                            } else {
-                                release(raw_f);
-                                if (missing.size() < 64 && tt::try_vec_grow(missing, missing.size() + 1)) missing.push_back(cp);
+                IDWriteFontFace *mru_batch_face = nullptr;
+                UINT32 mru_batch_off = 0, mru_batch_end = 0;
+                for (UINT32 ci = 0; ci < cn; ci++) {
+                    /* the face for the character at i (marks and joiners stay with their base) */
+                    UINT32 i = wk->chunk_pos[ci];
+                    UINT32 cp = wk->chunk_cp[ci];
+                    UINT32 step = wk->chunk_step[ci];
+                    IDWriteFontFace *face = primary.get();
+                    FLOAT em = p.size;
+                    UINT16 g = wk->chunk_g[ci];
+                    bool control = is_control_cp(cp);
+                    bool fallback = needs_fallback(g, cp);
+                    if (fallback && own_fb_ok) {   /* the format's fallback replaces the system's */
+                        fallback = false;
+                        if (i >= fb_end) {   /* each CreateFontFace makes a new face, and runs join only on the same face */
+                            a.ensure_guest_buffers();
+                            size_t fb_bytes = (p.family.size() + 1) * sizeof(WCHAR);
+                            auto *gfam = (WCHAR *)tt_heap_alloc(fb_bytes, false);
+                            if (!gfam) return E_OUTOFMEMORY;
+                            memcpy(gfam, p.family.c_str(), fb_bytes);
+                            tt::UnwindUndo gfam_undo(gfam, tt_heap_free);
+                            UINT32 mapped = 0; IDWriteFont *font = NULL; FLOAT scale = 1;
+                            { tt::CallOut app; own_fallback->MapCharacters(&a, i, s1 - i, coll, gfam, p.weight, p.style, p.stretch, &mapped, &font, &scale); }
+                            gfam_undo.end();
+                            tt_heap_free(gfam);
+                            fb_face = AppPtr<IDWriteFontFace>(); fb_em = p.size; fb_end = i + std::min(mapped, s1 - i);
+                            if (font) {
+                                if (tt_probe_com_slots(font, { 13 })) {
+                                    IDWriteFontFace *ff = NULL;
+                                    HRESULT fhr;
+                                    {
+                                        tt::UnwindUndo font_undo(font, [](void *x) { release(static_cast<IDWriteFont *>(x)); });
+                                        { tt::CallOut app; fhr = font->CreateFontFace(&ff); }
+                                        font_undo.end();
+                                    }
+                                    if (!fhr && ff) {
+                                        if (tt_probe_com_slots(ff, { 8, 10, 11 })) {
+                                            fb_face = AppPtr<IDWriteFontFace>(ff);
+                                            if (scale > 0 && isfinite(scale)) fb_em = p.size * scale;
+                                        } else release(ff);
+                                    }
+                                }
+                                release(font);
                             }
-                        } else if (missing.size() < 64 && tt::try_vec_grow(missing, missing.size() + 1)) missing.push_back(cp);
+                        }
+                        if (fb_face) { face = fb_face.get(); em = fb_em; }
                     }
-                    if (!face) face = primary.get();
+                    if (fallback && std::find(missing.begin(), missing.end(), cp) == missing.end()) {
+                        face = NULL;
+                        size_t k_start = 0;
+                        if (!mru.empty() && same_req(*mru[0].p, p)) {
+                            if (mru_batch_face != mru[0].face.get() || ci < mru_batch_off || ci >= mru_batch_end) {
+                                UINT32 fb_run_end = ci + 1;
+                                while (fb_run_end < cn && needs_fallback(wk->chunk_g[fb_run_end], wk->chunk_cp[fb_run_end]))
+                                    fb_run_end++;
+                                if (fb_run_end - ci >= 2 &&
+                                    batch_glyphs(mru[0].face.get(), mru[0].native, mru[0].slot11, wk->gb, wk->chunk_cp + ci, fb_run_end - ci, wk->mru_g)) {
+                                    mru_batch_face = mru[0].face.get();
+                                    mru_batch_off = ci;
+                                    mru_batch_end = fb_run_end;
+                                } else {
+                                    mru_batch_face = nullptr;
+                                }
+                            }
+                            if (mru_batch_face == mru[0].face.get() && ci >= mru_batch_off && ci < mru_batch_end) {
+                                if (wk->mru_g[ci - mru_batch_off]) face = mru[0].face.get();
+                                k_start = 1;
+                            }
+                        }
+                        if (!face) {
+                            for (size_t k = k_start; k < mru.size(); k++) {   /* a fallback face this layout already uses */
+                                UINT16 mg = 0;
+                                if (!same_req(*mru[k].p, p) ||
+                                    !batch_glyphs(mru[k].face.get(), mru[k].native, mru[k].slot11, wk->gb, &cp, 1, &mg) || !mg)
+                                    continue;
+                                face = mru[k].face.get();
+                                std::rotate(mru.begin(), mru.begin() + (long)k, mru.begin() + (long)k + 1);
+                                mru_batch_face = nullptr;
+                                break;
+                            }
+                        }
+                        if (!face) {
+                            IDWriteFontFace *raw_f = face_for(coll, p.family, p.weight, p.style, p.stretch, cp, p.locale);
+                            if (raw_f) {
+                                bool rn = dwrite_face_data(raw_f, nullptr) != nullptr;
+                                bool rs11 = rn || tt_probe_com_slots(raw_f, { 11 });
+                                tt::UnwindUndo raw_undo(raw_f, [](void *x) { release(static_cast<IDWriteFontFace *>(x)); });
+                                UINT16 fg = 0;
+                                if (!batch_glyphs(raw_f, rn, rs11, wk->gb, &cp, 1, &fg)) fg = 0;
+                                raw_undo.end();
+                                if (fg) {
+                                    face = raw_f;   /* mru keeps it */
+                                    if (!tt::try_vec_grow(mru, mru.size() + 1)) { release(raw_f); return E_OUTOFMEMORY; }
+                                    mru.insert(mru.begin(), { &p, AppPtr<IDWriteFontFace>(raw_f), rn, rs11 });
+                                    if (mru.size() > 8) mru.pop_back();
+                                    mru_batch_face = nullptr;
+                                } else {
+                                    release(raw_f);
+                                    if (missing.size() < 64 && tt::try_vec_grow(missing, missing.size() + 1)) missing.push_back(cp);
+                                }
+                            } else if (missing.size() < 64 && tt::try_vec_grow(missing, missing.size() + 1)) missing.push_back(cp);
+                        }
+                        if (!face) face = primary.get();
+                    }
+                    /* a range that splits a surrogate pair takes its halves apart */
+                    Run *last = L->runs.empty() ? NULL : &L->runs.back();
+                    bool same = last && last->start + last->len == i && last->props == (int)si && last->sa.script == a.script[i].script &&
+                                last->sa.shapes == a.script[i].shapes && last->level == a.level[i] && last->rtl == (a.rtl[i] != 0) &&
+                                last->side == (a.side[i] != 0) && last->angle == a.angle[i];
+                    bool joins = same && ((last->face.get() == face && last->em == em) || (control && last->face));
+                    /* combining marks and joiners keep their base's face */
+                    if (!joins && same && (cp == 0x200D || cp == 0x200C || (cp >= 0x300 && cp < 0x370) || (cp >= 0xFE00 && cp <= 0xFE0F)))
+                        joins = true;
+                    if (joins) last->len += step;
+                    else {
+                        if (!tt::try_vec_grow(L->runs, L->runs.size() + 1)) return E_OUTOFMEMORY;
+                        Run r; r.start = i; r.len = step; r.props = (int)si; r.face = ref(face); r.sa = a.script[i]; r.level = a.level[i];
+                        r.rtl = a.rtl[i]; r.side = a.side[i]; r.angle = a.angle[i]; r.em = em;
+                        L->runs.push_back(std::move(r));
+                    }
                 }
-                /* a range that splits a surrogate pair takes its halves apart */
-                UINT32 step = cp > 0xFFFF && i + 2 <= s1 ? 2 : 1;
-                Run *last = L->runs.empty() ? NULL : &L->runs.back();
-                bool same = last && last->start + last->len == i && last->props == (int)si && last->sa.script == a.script[i].script &&
-                            last->sa.shapes == a.script[i].shapes && last->level == a.level[i] && last->rtl == (a.rtl[i] != 0) &&
-                            last->side == (a.side[i] != 0) && last->angle == a.angle[i];
-                bool joins = same && ((last->face.get() == face && last->em == em) || (control && last->face));
-                /* combining marks and joiners keep their base's face */
-                if (!joins && same && (cp == 0x200D || cp == 0x200C || (cp >= 0x300 && cp < 0x370) || (cp >= 0xFE00 && cp <= 0xFE0F)))
-                    joins = true;
-                if (joins) last->len += step;
-                else {
-                    if (!tt::try_vec_grow(L->runs, L->runs.size() + 1)) return E_OUTOFMEMORY;
-                    Run r; r.start = i; r.len = step; r.props = (int)si; r.face = ref(face); r.sa = a.script[i]; r.level = a.level[i];
-                    r.rtl = a.rtl[i]; r.side = a.side[i]; r.angle = a.angle[i]; r.em = em;
-                    L->runs.push_back(std::move(r));
-                }
-                i += step;
+                chunk_start = scan;
             }
         }
         if (HRESULT hr = split_long_runs(a.breaks)) return hr;
