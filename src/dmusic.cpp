@@ -5931,8 +5931,8 @@ public:
         if (!pPMSG || !tt_mem_writable(pPMSG, sizeof(DMUS_PMSG_))) return E_POINTER;
         tt::SelfPin<DMUnknown> self_pin(this);
         bool from_perf = (pPMSG->pGraph == static_cast<void *>(&graph_tearoff_));
-        ComRef<IDirectMusicGraph_> gr;
-        { tt::ScopedLock l(mtx_); gr = graph_; }
+        tt::ComBoxPin<IDirectMusicGraph_> gr;
+        { tt::ScopedLock l(mtx_); gr.set(ComRef<IDirectMusicGraph_>(graph_)); }
         if (!gr) {
             IDirectMusicTool8_ *old_t = (IDirectMusicTool8_ *)pPMSG->pTool;
             AddRef();
@@ -5986,18 +5986,19 @@ public:
             tt::ScopedLock l(mtx_);
             if (inited_) return DMUS_E_ALREADY_INITED_;
         }
-        ComRef<IDirectMusic8_> dm;
+        tt::ComBoxPin<IDirectMusic8_> dm;
         bool created_dm = false;
         if (ppDirectMusic && *ppDirectMusic) {
             if (!tt_probe_com_iface(*ppDirectMusic, 12, true)) return E_POINTER;
-            dm = ComRef<IDirectMusic8_>::retain(*ppDirectMusic);
+            dm.set(ComRef<IDirectMusic8_>::retain(*ppDirectMusic));
         } else {
             IDirectMusic8_ *raw = new (std::nothrow) DirectMusicObj();
             if (!raw) return E_OUTOFMEMORY;
-            dm = ComRef<IDirectMusic8_>::adopt(raw);
+            dm.set(ComRef<IDirectMusic8_>::adopt(raw));
+            if (!dm) return E_OUTOFMEMORY;
             created_dm = true;
         }
-        ComRef<DMUnknown> ds = ComRef<DMUnknown>::retain((DMUnknown *)pDirectSound);
+        tt::ComBoxPin<DMUnknown> ds(ComRef<DMUnknown>::retain((DMUnknown *)pDirectSound));
         if (dm && tt_probe_com_iface(dm.get(), 12, true)) {
             tt::AppCall app;
             (void)dm.get()->SetDirectSound(ds.get(), hWnd);
@@ -6008,7 +6009,7 @@ public:
             (void)dm.get()->GetMasterClock(nullptr, &raw_clk);
         }
         if (!raw_clk) raw_clk = new (std::nothrow) DmMasterClock();
-        ComRef<DMReferenceClock> clk = ComRef<DMReferenceClock>::adopt(raw_clk);
+        tt::ComBoxPin<DMReferenceClock> clk(ComRef<DMReferenceClock>::adopt(raw_clk));
 
         bool won = false;
         REFERENCE_TIME init_rt = 0;
@@ -6020,9 +6021,9 @@ public:
         {
             tt::ScopedLock l(mtx_);
             if (!inited_) {
-                dmusic_ = dm;
-                dsound_ = ds;
-                clock_ = clk;
+                if (auto *n = dm.node()) { n->pin(); dmusic_ = ComRef<IDirectMusic8_>(n); }
+                if (auto *n = ds.node()) { n->pin(); dsound_ = ComRef<DMUnknown>(n); }
+                if (auto *n = clk.node()) { n->pin(); clock_ = ComRef<DMReferenceClock>(n); }
                 start_rt_ = init_rt;
                 inited_ = true;
                 won = true;
@@ -6059,17 +6060,18 @@ public:
         }
 
         void *ds_in = (ppDirectSound && *ppDirectSound) ? *ppDirectSound : nullptr;
-        ComRef<IDirectSound_dm> created_ds;
+        tt::ComBoxPin<IDirectSound_dm> created_ds;
         if (!ds_in) {
             IDirectSound_dm *ds_raw = nullptr;
             if (tt_com_create(CLSID_DirectSound8_, IID_IDirectSound8_, (void **)&ds_raw) < 0 || !ds_raw) {
                 (void)tt_com_create(CLSID_DirectSound_, IID_IDirectSound_, (void **)&ds_raw);
             }
             if (ds_raw) {
-                created_ds = ComRef<IDirectSound_dm>::adopt(ds_raw);
-                (void)ds_raw->Initialize(nullptr);
-                if (hWnd) (void)ds_raw->SetCooperativeLevel(hWnd, 2 /* DSSCL_PRIORITY */);
-                ds_in = ds_raw;
+                created_ds.set(ComRef<IDirectSound_dm>::adopt(ds_raw));
+                if (!created_ds) return E_OUTOFMEMORY;
+                (void)created_ds.get()->Initialize(nullptr);
+                if (hWnd) (void)created_ds.get()->SetCooperativeLevel(hWnd, 2 /* DSSCL_PRIORITY */);
+                ds_in = created_ds.get();
             }
         }
 
@@ -6095,8 +6097,8 @@ public:
         }
 
         /* Attach default software synth port */
-        ComRef<IDirectMusic8_> dm;
-        { tt::ScopedLock l(mtx_); dm = dmusic_; }
+        tt::ComBoxPin<IDirectMusic8_> dm;
+        { tt::ScopedLock l(mtx_); dm.set(ComRef<IDirectMusic8_>(dmusic_)); }
         IDirectMusicPort_ *def_port = nullptr;
         tt::CallRefs port_refs;
         DWORD clamped_pc = std::min<DWORD>(dwPChannelCount, 16000u);
@@ -6183,8 +6185,8 @@ public:
 
     bool graph_has_tool()
     {
-        ComRef<IDirectMusicGraph_> gr;
-        { tt::ScopedLock l(mtx_); gr = graph_; }
+        tt::ComBoxPin<IDirectMusicGraph_> gr;
+        { tt::ScopedLock l(mtx_); gr.set(ComRef<IDirectMusicGraph_>(graph_)); }
         if (!gr || !tt_probe_com_slots(gr.get(), { 5 })) return false;
         IDirectMusicTool8_ *first_tool = nullptr;
         HRESULT hr = E_FAIL;
@@ -6829,8 +6831,8 @@ public:
         if (pPort && !tt_mem_readable(pPort, sizeof(void *))) return E_POINTER;
         if (!pPort) {
             /* NULL port means add default port */
-            ComRef<IDirectMusic8_> dm;
-            { tt::ScopedLock l(mtx_); dm = dmusic_; }
+            tt::ComBoxPin<IDirectMusic8_> dm;
+            { tt::ScopedLock l(mtx_); dm.set(ComRef<IDirectMusic8_>(dmusic_)); }
             if (!dm || !tt_probe_com_slots(dm.get(), { 5 })) return DMUS_E_NOT_INIT_;
             DMUS_PORTPARAMS8_ pp = {}; pp.dwSize = sizeof(pp);
             IDirectMusicPort_ *defp = nullptr;
@@ -6841,8 +6843,8 @@ public:
             tt::CallRefs refs;
             refs.hold(defp, dm_callref_release);
             if (tt_probe_com_slots(defp, { 15 })) { tt::AppCall app; (void)defp->Activate(TRUE); }
-            ComRef<IDirectMusicPort_> ref = ComRef<IDirectMusicPort_>::adopt(defp);
             refs.give(defp);
+            ComRef<IDirectMusicPort_> ref = ComRef<IDirectMusicPort_>::adopt(defp);
             if (!ref) return E_OUTOFMEMORY;
             {
                 tt::ScopedLock l(mtx_);
@@ -7147,11 +7149,11 @@ public:
     {
         tt::SelfPin<DMUnknown> self_pin(this);
         if (!tt_probe_out_ptr((void **)ppNewPath)) return E_POINTER;
-        ComRef<DMUnknown> ds_unk;
+        tt::ComBoxPin<DMUnknown> ds_unk;
         {
             tt::ScopedLock l(mtx_);
             if (!inited_) return DMUS_E_NOT_INIT_;
-            ds_unk = dsound_;
+            ds_unk.set(ComRef<DMUnknown>(dsound_));
         }
         auto *ap = new (std::nothrow) DirectMusicAudioPathObj(this, dwPChannelCount ? dwPChannelCount : 16, fActivate != FALSE);
         if (!ap) return E_OUTOFMEMORY;

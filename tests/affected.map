@@ -21405,3 +21405,9 @@ src/kernel32_ext.cpp                  ^test_h36_p1_k32ext_nls_1440\b
 src/nls.cpp                           ^test_h36_p1_k32ext_nls_1440\b
 src/ntdll_sec_syscalls.cpp            ^test_h36_p1_k32ext_nls_1440\b
 tests/test_h36_p1_k32ext_nls_1440.c   ^test_h36_p1_k32ext_nls_1440\b
+
+# test_h37_p1_dshow_dmus_1440: Bug Hunt 37 P1/P2 DShow/DMusic + Wayland HiDPI (H37-AM-06, H37-UNIFY-02, H37-AV-05, H37-WSI-04/05)
+src/dshow_render.cpp                  ^test_h37_p1_dshow_dmus_1440\b
+src/dmusic.cpp                        ^test_h37_p1_dshow_dmus_1440\b
+src/wayland_surface.cpp               ^test_h37_p1_dshow_dmus_1440\b
+tests/test_h37_p1_dshow_dmus_1440.c   ^test_h37_p1_dshow_dmus_1440\b

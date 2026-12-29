@@ -2,6 +2,7 @@
 #include "wayland_internal.h"
 #include "user_focus.h"
 #include "gamma.h"
+#include "util/try_alloc.h"
 #include <cmath>
 #include <new>
 
@@ -1523,14 +1524,28 @@ static void compute_placement(struct tt_wl_window *ww)
         sm = (mode && !strcmp(mode, "stretch")) ? 2 : (mode && !strcmp(mode, "integer")) ? 3 : 1;
         __atomic_store_n(&scaling_mode, sm, __ATOMIC_RELEASE);
     }
-    if (sm == 2) return;
-    /* aspect-preserving fit (the default GPU-scaling mode on Windows drivers) */
-    double sx = (double)ww->surf_w / ww->app_w, sy = (double)ww->surf_h / ww->app_h, s = sx < sy ? sx : sy;
-    if (sm == 3 && s >= 1.0) s = floor(s);
-    ww->vk_w = (int)lround(ww->app_w * s); ww->vk_h = (int)lround(ww->app_h * s);
-    if (ww->vk_w < 1) ww->vk_w = 1;
-    if (ww->vk_h < 1) ww->vk_h = 1;
-    ww->vk_x = (ww->surf_w - ww->vk_w) / 2; ww->vk_y = (ww->surf_h - ww->vk_h) / 2;
+    int fit_x = 0, fit_y = 0, fit_w = ww->surf_w, fit_h = ww->surf_h;
+    if (sm != 2) {
+        /* aspect-preserving fit (the default GPU-scaling mode on Windows drivers) */
+        double sx = (double)ww->surf_w / ww->app_w, sy = (double)ww->surf_h / ww->app_h, s = sx < sy ? sx : sy;
+        if (sm == 3 && s >= 1.0) s = floor(s);
+        fit_w = (int)lround(ww->app_w * s); fit_h = (int)lround(ww->app_h * s);
+        if (fit_w < 1) fit_w = 1;
+        if (fit_h < 1) fit_h = 1;
+        fit_x = (ww->surf_w - fit_w) / 2; fit_y = (ww->surf_h - fit_h) / 2;
+    }
+    int ox = 0, oy = 0;
+    if (ww->content_x > 0 || ww->content_y > 0) {
+        /* Preserve scaled non-client inset (menu bar / frame) on scaled surfaces. */
+        int cx = ww->content_x > 0 ? (ww->content_x < ww->app_w ? ww->content_x : ww->app_w - 1) : 0;
+        int cy = ww->content_y > 0 ? (ww->content_y < ww->app_h ? ww->content_y : ww->app_h - 1) : 0;
+        ox = (int)lround((double)cx * fit_w / ww->app_w);
+        oy = (int)lround((double)cy * fit_h / ww->app_h);
+        if (ox >= fit_w) ox = fit_w - 1;
+        if (oy >= fit_h) oy = fit_h - 1;
+    }
+    ww->vk_x = fit_x + ox; ww->vk_y = fit_y + oy;
+    ww->vk_w = fit_w - ox; ww->vk_h = fit_h - oy;
 }
 
 static void place_content(struct tt_wl_window *ww, struct wl_surface *surf, struct wl_subsurface *sub, struct wp_viewport *&vp)
@@ -2526,6 +2541,33 @@ static const struct xdg_toplevel_listener toplevel_listener = { top_configure, t
  * hidden the window (new role objects) or destroyed it. Under the Wayland lock the event's
  * xdg_surface must still be the window's current one, with its surface, else the proxy is dead and
  * acking it or committing the surface is a protocol error or a crash. tt_wl_destroy clears them. */
+/* under tt_wl_lock: track which wl_output a window's ww->scale belongs to so moving outputs invalidates stale scale */
+struct fscale_out_entry { struct tt_wl_window *ww; uint64_t serial; struct wl_output *out; };
+static std::vector<fscale_out_entry> fscale_outs;
+static fscale_out_entry *fscale_out_find_locked(struct tt_wl_window *ww)
+{
+    for (auto &e : fscale_outs)
+        if (e.ww == ww && e.serial == ww->surf_serial) return &e;
+    return NULL;
+}
+static void fscale_out_set_locked(struct tt_wl_window *ww, struct wl_output *out)
+{
+    if (!ww) return;
+    if (auto *e = fscale_out_find_locked(ww)) { e->out = out; return; }
+    if (fscale_outs.size() > 32) {
+        size_t w = 0;
+        for (size_t i = 0; i < fscale_outs.size(); i++) {
+            bool alive = false;
+            for (auto *tw : wl.toplevels)
+                if (tw == fscale_outs[i].ww && tw->surf_serial == fscale_outs[i].serial) { alive = true; break; }
+            if (alive) fscale_outs[w++] = fscale_outs[i];
+        }
+        fscale_outs.resize(w);
+    }
+    if (tt::try_vec_grow(fscale_outs, 1))
+        fscale_outs.push_back({ ww, ww->surf_serial, out });
+}
+
 /* under tt_wl_lock: DPI-aware processes work in physical pixels while Wayland surfaces use logical units */
 double tt_wl::dpi_scale_locked(struct tt_wl_window *ww)
 {
@@ -2538,6 +2580,20 @@ double tt_wl::dpi_scale_locked(struct tt_wl_window *ww)
     }
     if (!m && wl.nmonitors > 0) m = wl.monitors[0];
     if (m && m->scale > 1.0) mon_scale = m->scale;
+    if (ww->scale > 0.0 && ww->out_last) {
+        if (auto *e = fscale_out_find_locked(ww)) {
+            if (e->out && e->out != ww->out_last) {
+                /* Surface moved to a different output before wp_fractional_scale_v1 updated: drop stale scale. */
+                ww->scale = 0.0;
+                ww->scale120 = 0;
+                e->out = NULL;
+            } else if (!e->out) {
+                e->out = ww->out_last;
+            }
+        } else {
+            fscale_out_set_locked(ww, ww->out_last);
+        }
+    }
     return ww->scale > 0.0 ? (ww->scale > 1.0 ? ww->scale : 1.0) : mon_scale;
 }
 
@@ -2717,17 +2773,47 @@ static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *dc, uint
 }
 static const struct zxdg_toplevel_decoration_v1_listener deco_listener = { deco_configure };
 
-namespace tt_wl {
-bool resize_for_scale_locked(struct tt_wl_window *ww, double ds)
+struct pending_cfg_note { HWND hwnd; int w, h; bool fs, mx, act; };
+static void dispatch_cfg_note(void *p)
 {
-    if (ww->cfg_fullscreen || ww->cfg_maximized) return false;
+    auto *c = static_cast<pending_cfg_note *>(p);
+    if (!c) return;
+    if (tt_window *w = tt_window_get(c->hwnd); w && !w->destroyed)
+        tt_user_on_configure(w, c->w, c->h, c->fs, c->mx, c->act, true, 0);
+    delete c;
+}
+static bool resize_for_scale_impl(struct tt_wl_window *ww, double ds, bool allow_unlock, pending_cfg_note *cfg_out)
+{
+    if (ww->cfg_fullscreen) return false;
+    if (ww->cfg_maximized) {
+        if (!ww->configured || !ww->shown || !ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return false;
+        int rw = ds > 1.0 ? std::max(1, (int)lround(ww->surf_w * ds)) : ww->surf_w;
+        int rh = ds > 1.0 ? std::max(1, (int)lround(ww->surf_h * ds)) : ww->surf_h;
+        if (rw == ww->app_w && rh == ww->app_h) return false;
+        ww->app_w = rw; ww->app_h = rh;
+        if (allow_unlock) prepare_background_locked(ww);
+        if (!ww->win || !ww->configured || !ww->shown || !ww->surface) return false;
+        update_vk_viewport(ww);
+        attach_background(ww);
+        update_constraint(ww);
+        reposition_child_popups_locked(ww, false);
+        wl_surface_commit(ww->surface);
+        pending_cfg_note note = { ww->win->hwnd, rw, rh, ww->cfg_fullscreen, ww->cfg_maximized, ww->activated };
+        if (cfg_out) {
+            *cfg_out = note;
+        } else if (wl.ok) {
+            if (auto *heap_note = new (std::nothrow) pending_cfg_note(note))
+                tt_wl_defer_delete(dispatch_cfg_note, heap_note);
+        }
+        return true;
+    }
     int nw = ds > 1.0 ? std::max(1, (int)lround(ww->app_w / ds)) : ww->app_w;
     int nh = ds > 1.0 ? std::max(1, (int)lround(ww->app_h / ds)) : ww->app_h;
     if (nw == ww->surf_w && nh == ww->surf_h) return false;
     ww->surf_w = nw; ww->surf_h = nh;
     size_limits(ww);
     if (ww->configured && ww->shown && ww->surface) {
-        prepare_background_locked(ww);
+        if (allow_unlock) prepare_background_locked(ww);
         if (ww->configured && ww->shown && ww->surface) {
             update_vk_viewport(ww);
             attach_background(ww);
@@ -2738,6 +2824,13 @@ bool resize_for_scale_locked(struct tt_wl_window *ww, double ds)
         }
     }
     return false;
+}
+
+namespace tt_wl {
+bool resize_for_scale_locked(struct tt_wl_window *ww, double ds)
+{
+    /* Called from output_scale_changed_locked while holding oi into wl.monitors: never drop tt_wl_lock(). */
+    return resize_for_scale_impl(ww, ds, false, NULL);
 }
 } // namespace tt_wl
 
@@ -2751,7 +2844,6 @@ static int pending_dpi_count;
 void tt_wl::dpi_cb_after(void)
 {
     if (!__atomic_load_n(&pending_dpi_count, __ATOMIC_ACQUIRE)) return;
-    struct pending_cfg_note { tt_window *win; int w, h; bool fs, mx, act; };
     std::vector<pending_dpi_note> todo;
     std::vector<struct tt_wl_window *> resizes;
     std::vector<pending_cfg_note> cfgs;
@@ -2763,31 +2855,18 @@ void tt_wl::dpi_cb_after(void)
     for (struct tt_wl_window *ww : resizes) {
         if (!ww->win || ww->is_popup || ww->is_layer || !tt_user32::proc_dpi_aware()) continue;
         double ds = dpi_scale_locked(ww);
-        if (ww->cfg_maximized && !ww->cfg_fullscreen) {
-            if (ww->configured && ww->shown && ww->surface && ww->surf_w > 0 && ww->surf_h > 0) {
-                int rw = ds > 1.0 ? std::max(1, (int)lround(ww->surf_w * ds)) : ww->surf_w;
-                int rh = ds > 1.0 ? std::max(1, (int)lround(ww->surf_h * ds)) : ww->surf_h;
-                if (rw != ww->app_w || rh != ww->app_h) {
-                    ww->app_w = rw; ww->app_h = rh;
-                    prepare_background_locked(ww);
-                    if (ww->win && ww->configured && ww->shown && ww->surface) {
-                        update_vk_viewport(ww);
-                        attach_background(ww);
-                        update_constraint(ww);
-                        reposition_child_popups_locked(ww, false);
-                        wl_surface_commit(ww->surface);
-                        need_flush = true;
-                        cfgs.push_back({ ww->win, rw, rh, ww->cfg_fullscreen, ww->cfg_maximized, ww->activated });
-                    }
-                }
-            }
-        } else if (resize_for_scale_locked(ww, ds)) {
+        pending_cfg_note cfg = {};
+        if (resize_for_scale_impl(ww, ds, true, &cfg)) {
             need_flush = true;
+            if (cfg.hwnd && tt::try_vec_grow(cfgs, 1)) cfgs.push_back(cfg);
         }
     }
     tt_wl_unlock();
     if (need_flush) flush();
-    for (const auto &c : cfgs) tt_user_on_configure(c.win, c.w, c.h, c.fs, c.mx, c.act, true, 0);
+    for (const auto &c : cfgs) {
+        if (tt_window *w = tt_window_get(c.hwnd); w && !w->destroyed)
+            tt_user_on_configure(w, c.w, c.h, c.fs, c.mx, c.act, true, 0);
+    }
     for (const auto &n : todo) tt_user_on_dpi_changed(n.win, n.dpi);
 }
 
@@ -2797,6 +2876,7 @@ static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t
     if (!scale120) return;
     tt_wl_lock();
     if (f == ww->fscale) {
+        fscale_out_set_locked(ww, ww->out_last);
         double s = scale120 / 120.0;
         if (ww->scale120 != scale120 || ww->scale != s) {
             ww->scale120 = scale120;

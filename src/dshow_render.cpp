@@ -1385,18 +1385,15 @@ public:
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI GetClassID(GUID *clsid) override
         {
-            if (!clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_POINTER;
-            *clsid = owner_->clsid_;
-            return S_OK;
+            return (clsid && tt_mem_writable(clsid, sizeof(GUID)) && tt_probe_poke_copy(clsid, &owner_->clsid_, sizeof(GUID))) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI IsDirty() override { return S_FALSE; }
         HRESULT WINAPI Load(void *pStm) override { return pStm ? S_OK : E_INVALIDARG; }
         HRESULT WINAPI Save(void *pStm, BOOL) override { return pStm ? S_OK : E_INVALIDARG; }
         HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
         {
-            if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(ULONGLONG))) return E_POINTER;
-            *pcbSize = 0;
-            return S_OK;
+            ULONGLONG zero = 0;
+            return (pcbSize && tt_mem_writable(pcbSize, sizeof(ULONGLONG)) && tt_probe_poke_copy(pcbSize, &zero, sizeof(zero))) ? S_OK : E_POINTER;
         }
     };
     PersistStreamTearOff ps_{ this };
@@ -5364,7 +5361,10 @@ public:
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return r_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return r_->AddRef(); }
         ULONG WINAPI Release() override { return r_->Release(); }
-        HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = r_->clsid_; return S_OK; }
+        HRESULT WINAPI GetClassID(GUID *c) override
+        {
+            return (c && tt_mem_writable(c, sizeof(GUID)) && tt_probe_poke_copy(c, &r_->clsid_, sizeof(GUID))) ? S_OK : E_POINTER;
+        }
         HRESULT WINAPI InitNew() override { return S_OK; }
         /* the sound device, for the next connection: a device moniker's bag names it (bug: always the default one) */
         struct PropBagScratch { VARIANT v; WCHAR name[16]; };
@@ -5981,9 +5981,18 @@ public:
         while (n) {
             DWORD play = 0, wr = 0;
             buf_->GetCurrentPosition(&play, &wr);
+            play %= size_;
+            wr %= size_;
+            DWORD wr_rem = wr % wf_.nBlockAlign;
+            if (wr_rem) wr = (wr + (wf_.nBlockAlign - wr_rem)) % size_;
             played_ += (play + size_ - last_play_) % size_;
             last_play_ = play;
-            if (played_ > written_) { written_ = played_; write_ = play; }   /* ran dry: continue at the play cursor */
+            DWORD safe = (wr + size_ - play) % size_;
+            if (played_ > written_ || written_ - played_ < (LONGLONG)safe) {
+                /* ran dry or fell into DirectSound's premixed window: resume at safe write cursor */
+                written_ = played_ + (LONGLONG)safe;
+                write_ = wr;
+            }
             DWORD space = (DWORD)(size_ - (written_ - played_));
             space -= space % wf_.nBlockAlign;
             if (space < min_space) {
