@@ -1,5 +1,6 @@
 /* security_objects.cpp: the security of files and directories, kernel objects and registry keys (split from security.cpp) */
 #include "security_internal.h"
+#include "util/k32_alloc.h"
 #include "custom_kinds.h"
 #include "console_session.h"
 #include "util/base64.h"
@@ -1302,11 +1303,18 @@ static DWORD return_sd(const std::vector<BYTE> &k, DWORD what, void **owner, voi
     if (!b) return ERROR_NOT_ENOUGH_MEMORY;
     memcpy(b, k.data(), k.size());
     const DWORD *off = (const DWORD *)(b + 4);
-    if ((what & 1) && owner) *owner = off[0] ? b + off[0] : NULL;
-    if ((what & 2) && group) *group = off[1] ? b + off[1] : NULL;
-    if ((what & 4) && dacl) *dacl = off[3] ? b + off[3] : NULL;
-    if ((what & 0x18) && sacl) *sacl = off[2] ? b + off[2] : NULL;   /* SACL or LABEL_SECURITY_INFORMATION */
-    if (sd) *sd = b;   /* without sd the parts still point into b: native leaks it too */
+    void *v_owner = off[0] ? b + off[0] : NULL;
+    void *v_group = off[1] ? b + off[1] : NULL;
+    void *v_dacl  = off[3] ? b + off[3] : NULL;
+    void *v_sacl  = off[2] ? b + off[2] : NULL;
+    if (((what & 1) && owner && !tt_poke(owner, v_owner)) ||
+        ((what & 2) && group && !tt_poke(group, v_group)) ||
+        ((what & 4) && dacl && !tt_poke(dacl, v_dacl)) ||
+        ((what & 0x18) && sacl && !tt_poke(sacl, v_sacl)) ||
+        (sd && !tt_poke(sd, (void *)b))) {
+        tt_LocalFree(b);
+        return 998 /* ERROR_NOACCESS */;
+    }
     return 0;
 }
 static bool read_w_u8(const WCHAR *s, std::string &out, bool &present, DWORD *err)
@@ -1316,8 +1324,10 @@ static bool read_w_u8(const WCHAR *s, std::string &out, bool &present, DWORD *er
     size_t len = 0;
     if (!tt_safe_wcsnlen(s, 32768, &len)) { *err = 998 /* ERROR_NOACCESS */; return false; }
     if (len >= 32768) { *err = ERROR_INVALID_PARAMETER; return false; }
-    std::vector<WCHAR> w(len + 1);
-    if (len) memcpy(w.data(), s, len * sizeof(WCHAR));
+    std::vector<WCHAR> w;
+    if (!tt::try_vec_grow(w, len + 1)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    w.resize(len + 1);
+    if (len && !tt_peek_copy(w.data(), s, len * sizeof(WCHAR))) { *err = 998 /* ERROR_NOACCESS */; return false; }
     w[len] = 0;
     char *u = tt_w2u(w.data(), -1);
     if (!u) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
@@ -1331,7 +1341,9 @@ static bool read_a_u8(const char *s, std::string &out, bool &present, DWORD *err
     size_t len = 0;
     if (!tt_safe_strnlen(s, 1, 32768, &len)) { *err = 998 /* ERROR_NOACCESS */; return false; }
     if (len >= 32768) { *err = ERROR_INVALID_PARAMETER; return false; }
-    std::string raw(s, len);
+    std::string raw;
+    if (!tt::try_str_reset_resize(raw, len)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    if (len && !tt_peek_copy(&raw[0], s, len)) { *err = 998 /* ERROR_NOACCESS */; return false; }
     tt::AU au(raw.c_str(), cp);
     if (!au.c_str()) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
     out = au.c_str(); present = true;
@@ -1660,19 +1672,20 @@ WINAPI NTSTATUS_S tt_sec::tt_NtQuerySecurityObject(HANDLE h, DWORD what, BYTE *s
     std::vector<BYTE> k = sd_for_handle(h, 6, what & 0x1F, &err);
     if (err) return win_to_nt(err);
     ULONG sz = (ULONG)k.size();
-    memcpy(need, &sz, sizeof sz);
+    if (!tt_poke(need, sz)) return (NTSTATUS_S)0xC0000005;
     if (!sd || len < sz) return (NTSTATUS_S)0xC0000023;
-    memcpy(sd, k.data(), sz);
+    if (sz && !tt_poke_copy(sd, k.data(), sz)) return (NTSTATUS_S)0xC0000005;
     return 0;
 }
 /* GetFileSecurity/GetKernelObjectSecurity: copy into the caller's buffer, *need the size */
 static BOOL copy_sd(const std::vector<BYTE> &k, BYTE *sd, DWORD len, DWORD *need)
 {
     if (!need || !tt_mem_writable(need, sizeof *need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    *need = (DWORD)k.size();
+    /* Probe sd writability BEFORE writing *need so an RW need + RO sd never leaves *need clobbered. */
+    if (sd && len >= k.size() && k.size() && !tt_mem_writable(sd, k.size())) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!tt_poke(need, (DWORD)k.size())) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!sd || len < k.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_mem_writable(sd, k.size())) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    memcpy(sd, k.data(), k.size());
+    if (k.size() && !tt_poke_copy(sd, k.data(), k.size())) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 static BOOL file_security(const char *path, DWORD what, BYTE *sd, DWORD len, DWORD *need)
@@ -1792,7 +1805,9 @@ static WINAPI BOOL tt_DestroyPrivateObjectSecurity(void **sd)
 {
     if (!sd) return TRUE;
     if (!tt_mem_writable(sd, sizeof *sd)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (*sd) { tt_heap_free(*sd); *sd = NULL; }
+    void *old = nullptr;
+    if (!tt_peek_copy(&old, sd, sizeof old) || !tt_poke(sd, (void *)nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (old) tt_heap_free(old);
     return TRUE;
 }
 static WINAPI BOOL tt_GetPrivateObjectSecurity(SD_ *obj, DWORD what, BYTE *out, DWORD len, DWORD *need)
@@ -1879,7 +1894,9 @@ WINAPI NTSTATUS_S tt_sec::tt_RtlDeleteSecurityObject(void **sd)
 {
     if (!sd) return 0;
     if (!tt_mem_writable(sd, sizeof *sd)) return (NTSTATUS_S)0xC0000005;
-    if (*sd) { tt_heap_free(*sd); *sd = NULL; }
+    void *old = nullptr;
+    if (!tt_peek_copy(&old, sd, sizeof old) || !tt_poke(sd, (void *)nullptr)) return (NTSTATUS_S)0xC0000005;
+    if (old) tt_heap_free(old);
     return 0;
 }
 /* EFS: Titania's drives are Linux directories without the Encrypting File System, so no file is ever
@@ -1910,7 +1927,7 @@ static BOOL encryption_status(const char *f, DWORD *status)   /* f: UTF-8 */
     if (!status) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(status, sizeof *status)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!efs_target(f)) return FALSE;
-    *status = 0;   /* FILE_ENCRYPTABLE: match Windows NTFS C: drive parity */
+    if (!tt_poke(status, (DWORD)0)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }   /* FILE_ENCRYPTABLE: match Windows NTFS C: drive parity */
     tt_set_last_error(234 /* ERROR_MORE_DATA */);   /* Win11 26100 internal probe LastError parity */
     return TRUE;
 }

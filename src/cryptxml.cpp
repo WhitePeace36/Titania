@@ -2138,7 +2138,28 @@ bool sign_with_ncrypt_or_capi(ULONG_PTR hKey, DWORD dwKeySpec, const SigAlgSpec 
 
 } // namespace
 
+/* Snapshot raw guest bytes into a host buffer via tt_peek_copy (zero live guest TOCTOU into libxml2/OpenSSL). */
+static HRESULT snapshot_guest_bytes(const BYTE *src, ULONG len, std::vector<BYTE> &out)
+{
+    out.clear();
+    if (!len) return HR_S_OK;
+    if (!src) return HR_E_INVALIDARG;
+    if (!tt::try_alloc_probe((size_t)len)) return HR_E_OUTOFMEMORY;
+    out.resize((size_t)len);
+    for (size_t off = 0; off < (size_t)len; ) {
+        size_t take = (size_t)len - off < 65536u ? (size_t)len - off : 65536u;
+        if (!tt_peek_copy(out.data() + off, src + off, take)) {
+            out.clear();
+            return HR_E_INVALIDARG;
+        }
+        off += take;
+    }
+    return HR_S_OK;
+}
+
 /* ================================================================== exports */
+
+static WINAPI HRESULT tt_CryptXmlClose(HCRYPTXML_ hCryptXml);
 
 static WINAPI HRESULT tt_CryptXmlOpenToDecode(
     const CRYPT_XML_TRANSFORM_CHAIN_CONFIG_ *pConfig,
@@ -2159,9 +2180,9 @@ static WINAPI HRESULT tt_CryptXmlOpenToDecode(
     if (!tt_probe_write_range(phCryptXml, sizeof(*phCryptXml), &pst)) return HR_E_INVALIDARG;
 
     CRYPT_XML_BLOB_ blob{};
-    memcpy(&blob, pEncoded, sizeof(blob));
+    if (!tt_peek_copy(&blob, pEncoded, sizeof(blob))) return HR_E_INVALIDARG;
     if (!blob.pbData || blob.cbData == 0) {
-        *phCryptXml = nullptr;
+        tt_poke(phCryptXml, (HCRYPTXML_)nullptr);
         return HR_E_INVALIDARG;
     }
 
@@ -2190,30 +2211,38 @@ static WINAPI HRESULT tt_CryptXmlOpenToDecode(
     }
 
     if ((max_bytes && blob.cbData > max_bytes) || blob.cbData > (ULONG)INT_MAX) {
-        *phCryptXml = nullptr;
+        tt_poke(phCryptXml, (HCRYPTXML_)nullptr);
         return HR_CRYPT_XML_E_LARGE;
     }
     if (!tt_probe_read_range(blob.pbData, blob.cbData, &pst)) {
-        *phCryptXml = nullptr;
+        tt_poke(phCryptXml, (HCRYPTXML_)nullptr);
         return HR_E_INVALIDARG;
     }
 
+    std::vector<BYTE> xml_snap;
+    HRESULT sh = snapshot_guest_bytes(blob.pbData, blob.cbData, xml_snap);
+    if (sh != HR_S_OK) {
+        tt_poke(phCryptXml, (HCRYPTXML_)nullptr);
+        return sh;
+    }
+    CRYPT_XML_BLOB_ host_blob = { blob.dwCharset, blob.cbData, xml_snap.data() };
+
     const char *enc = nullptr;
-    if (!select_xml_encoding(blob, enc)) {
-        *phCryptXml = nullptr;
+    if (!select_xml_encoding(host_blob, enc)) {
+        tt_poke(phCryptXml, (HCRYPTXML_)nullptr);
         return HR_CRYPT_XML_E_ENCODING;
     }
 
     /* Strictly prohibit network access, external entities, DTD loading, and entity expansion! */
     int parse_opts = XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_HUGE;
-    xmlDocPtr doc = xmlReadMemory((const char *)blob.pbData, (int)blob.cbData, nullptr, enc, parse_opts);
+    xmlDocPtr doc = xmlReadMemory((const char *)xml_snap.data(), (int)xml_snap.size(), nullptr, enc, parse_opts);
     if (!doc) {
-        *phCryptXml = nullptr;
+        tt_poke(phCryptXml, (HCRYPTXML_)nullptr);
         return HR_WS_E_INVALID_FORMAT;
     }
     if (has_dtd_node(doc)) {
         xmlFreeDoc(doc);
-        *phCryptXml = nullptr;
+        tt_poke(phCryptXml, (HCRYPTXML_)nullptr);
         return HR_WS_E_INVALID_FORMAT;
     }
 
@@ -2222,14 +2251,14 @@ static WINAPI HRESULT tt_CryptXmlOpenToDecode(
     collect_signatures(xmlDocGetRootElement(doc), sig_nodes, max_sigs, sig_overflow);
     if (sig_overflow) {
         xmlFreeDoc(doc);
-        *phCryptXml = nullptr;
+        tt_poke(phCryptXml, (HCRYPTXML_)nullptr);
         return HR_CRYPT_XML_E_TOO_MANY_SIGNATURES;
     }
 
     auto state = tt::try_make_shared<DocState>();
     if (!state) {
         xmlFreeDoc(doc);
-        *phCryptXml = nullptr;
+        tt_poke(phCryptXml, (HCRYPTXML_)nullptr);
         return HR_E_OUTOFMEMORY;
     }
     state->doc = doc;
@@ -2238,12 +2267,12 @@ static WINAPI HRESULT tt_CryptXmlOpenToDecode(
     for (xmlNodePtr sn : sig_nodes) {
         auto ss = tt::try_make_unique<SigState>();
         if (!ss) {
-            *phCryptXml = nullptr;
+            tt_poke(phCryptXml, (HCRYPTXML_)nullptr);
             return HR_E_OUTOFMEMORY;
         }
         HRESULT hr = parse_signature_node(sn, *ss, state->arena);
         if (hr != HR_S_OK) {
-            *phCryptXml = nullptr;
+            tt_poke(phCryptXml, (HCRYPTXML_)nullptr);
             return hr;
         }
         state->pub_sig_ptrs.push_back(&ss->pub);
@@ -2287,11 +2316,14 @@ static WINAPI HRESULT tt_CryptXmlOpenToDecode(
         }
     }
     if (!reg_ok) {
-        *phCryptXml = nullptr;
+        tt_poke(phCryptXml, (HCRYPTXML_)nullptr);
         return HR_E_OUTOFMEMORY;
     }
 
-    *phCryptXml = state->handle;
+    if (!tt_poke(phCryptXml, state->handle)) {
+        tt_CryptXmlClose(state->handle);
+        return HR_E_INVALIDARG;
+    }
     return HR_S_OK;
 }
 
@@ -2303,12 +2335,11 @@ static WINAPI HRESULT tt_CryptXmlGetDocContext(HCRYPTXML_ hCryptXml, const CRYPT
 
     HandleEntry e;
     if (!lookup_handle(hCryptXml, e) || e.kind != HandleKind::Doc) {
-        *ppStruct = nullptr;
+        tt_poke(ppStruct, (const CRYPT_XML_DOC_CTXT_ *)nullptr);
         return HR_CRYPT_XML_E_HANDLE;
     }
 
-    *ppStruct = &e.doc->pub;
-    return HR_S_OK;
+    return tt_poke(ppStruct, (const CRYPT_XML_DOC_CTXT_ *)&e.doc->pub) ? HR_S_OK : HR_E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_CryptXmlGetSignature(HCRYPTXML_ hCryptXml, const CRYPT_XML_SIGNATURE_ **ppStruct)
@@ -2319,7 +2350,7 @@ static WINAPI HRESULT tt_CryptXmlGetSignature(HCRYPTXML_ hCryptXml, const CRYPT_
 
     HandleEntry e;
     if (!lookup_handle(hCryptXml, e) || e.kind != HandleKind::Sig) {
-        *ppStruct = nullptr;
+        tt_poke(ppStruct, (const CRYPT_XML_SIGNATURE_ *)nullptr);
         return HR_CRYPT_XML_E_HANDLE;
     }
     const CRYPT_XML_SIGNATURE_ *pub = nullptr;
@@ -2328,7 +2359,7 @@ static WINAPI HRESULT tt_CryptXmlGetSignature(HCRYPTXML_ hCryptXml, const CRYPT_
         if (e.sig_idx < e.doc->sigs.size())
             pub = &e.doc->sigs[e.sig_idx]->pub;
     }
-    *ppStruct = pub;
+    if (!tt_poke(ppStruct, pub)) return HR_E_INVALIDARG;
     return pub ? HR_S_OK : HR_CRYPT_XML_E_HANDLE;
 }
 
@@ -2359,8 +2390,7 @@ static WINAPI HRESULT tt_CryptXmlGetStatus(HCRYPTXML_ hCryptXml, CRYPT_XML_STATU
     }
     if (!ok) return HR_CRYPT_XML_E_HANDLE;
     st.cbSize = sizeof(CRYPT_XML_STATUS_);
-    *pStatus = st;
-    return HR_S_OK;
+    return tt_poke_copy(pStatus, &st, sizeof(st)) ? HR_S_OK : HR_E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_CryptXmlVerifySignature(HCRYPTXML_ hSignature, BCRYPT_KEY_HANDLE_ hKey, DWORD dwFlags)
@@ -2552,7 +2582,7 @@ static WINAPI HRESULT tt_CryptXmlGetReference(HCRYPTXML_ hCryptXml, const CRYPT_
 
     HandleEntry e;
     if (!lookup_handle(hCryptXml, e) || e.kind != HandleKind::Ref) {
-        *ppStruct = nullptr;
+        tt_poke(ppStruct, (const CRYPT_XML_REFERENCE_ *)nullptr);
         return HR_CRYPT_XML_E_HANDLE;
     }
     const CRYPT_XML_REFERENCE_ *pub = nullptr;
@@ -2561,7 +2591,7 @@ static WINAPI HRESULT tt_CryptXmlGetReference(HCRYPTXML_ hCryptXml, const CRYPT_
         if (e.sig_idx < e.doc->sigs.size() && e.ref_idx < e.doc->sigs[e.sig_idx]->refs.size())
             pub = &e.doc->sigs[e.sig_idx]->refs[e.ref_idx]->pub;
     }
-    *ppStruct = pub;
+    if (!tt_poke(ppStruct, pub)) return HR_E_INVALIDARG;
     return pub ? HR_S_OK : HR_CRYPT_XML_E_HANDLE;
 }
 
@@ -2572,8 +2602,7 @@ static WINAPI HRESULT tt_CryptXmlGetTransforms(const CRYPT_XML_TRANSFORM_CHAIN_C
     if (!tt_probe_write_range(ppConfig, sizeof(*ppConfig), &pst)) return HR_E_INVALIDARG;
     const CRYPT_XML_TRANSFORM_CHAIN_CONFIG_ *cfg = guest_transforms_config();
     if (!cfg) return HR_E_OUTOFMEMORY;
-    *ppConfig = cfg;
-    return HR_S_OK;
+    return tt_poke(ppConfig, cfg) ? HR_S_OK : HR_E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_CryptXmlEnumAlgorithmInfo(DWORD dwGroupId, DWORD dwFlags, void *pvArg,
@@ -2600,9 +2629,11 @@ static WINAPI const CRYPT_XML_ALGORITHM_INFO_ *tt_CryptXmlFindAlgorithmInfo(DWOR
     if (!pvFindBy) return nullptr;
     size_t slen = 0;
     if (!tt_safe_wcsnlen((const WCHAR *)pvFindBy, 512, &slen) || slen >= 512) return nullptr;
+    WCHAR needle[512];
+    if (slen && !tt_peek_copy(needle, pvFindBy, slen * sizeof(WCHAR))) return nullptr;
+    needle[slen] = 0;
     const CRYPT_XML_ALGORITHM_INFO_ *tbl = guest_alg_info_table();
     if (!tbl) return nullptr;
-    const WCHAR *needle = (const WCHAR *)pvFindBy;
     size_t count = sizeof(kAlgorithmInfoTable) / sizeof(kAlgorithmInfoTable[0]);
     for (size_t i = 0; i < count; i++) {
         const auto &a = tbl[i];
@@ -2626,10 +2657,9 @@ static WINAPI HRESULT tt_CryptXmlGetAlgorithmInfo(const CRYPT_XML_ALGORITHM_ *pX
         !tt_probe_write_range(ppAlgInfo, sizeof(*ppAlgInfo), &pst)) {
         return HR_E_INVALIDARG;
     }
-    *ppAlgInfo = nullptr;
+    if (!tt_poke(ppAlgInfo, (CRYPT_XML_ALGORITHM_INFO_ *)nullptr)) return HR_E_INVALIDARG;
     CRYPT_XML_ALGORITHM_ alg{};
-    memcpy(&alg, pXmlAlgorithm, sizeof(alg));
-    if (!alg.wszAlgorithm) return HR_E_INVALIDARG;
+    if (!tt_peek_copy(&alg, pXmlAlgorithm, sizeof(alg)) || !alg.wszAlgorithm) return HR_E_INVALIDARG;
 
     const CRYPT_XML_ALGORITHM_INFO_ *found = tt_CryptXmlFindAlgorithmInfo(CRYPT_XML_FIND_BY_URI_, alg.wszAlgorithm, 0, dwFlags);
     if (!found) return HR_CRYPT_XML_E_ALGORITHM;
@@ -2637,7 +2667,10 @@ static WINAPI HRESULT tt_CryptXmlGetAlgorithmInfo(const CRYPT_XML_ALGORITHM_ *pX
     CRYPT_XML_ALGORITHM_INFO_ *copy = (CRYPT_XML_ALGORITHM_INFO_ *)tt_LocalAlloc(0x40 /* LPTR */, sizeof(CRYPT_XML_ALGORITHM_INFO_));
     if (!copy) return HR_E_OUTOFMEMORY;
     memcpy(copy, found, sizeof(CRYPT_XML_ALGORITHM_INFO_));
-    *ppAlgInfo = copy;
+    if (!tt_poke(ppAlgInfo, copy)) {
+        tt_LocalFree(copy);
+        return HR_E_INVALIDARG;
+    }
     return HR_S_OK;
 }
 
@@ -2651,22 +2684,26 @@ static WINAPI HRESULT tt_CryptXmlImportPublicKey(DWORD dwFlags, const CRYPT_XML_
         !tt_probe_write_range(phKey, sizeof(*phKey), &pst)) {
         return HR_E_INVALIDARG;
     }
-    *phKey = nullptr;
+    if (!tt_poke(phKey, (BCRYPT_KEY_HANDLE_)nullptr)) return HR_E_INVALIDARG;
     CRYPT_XML_KEY_VALUE_ kv{};
-    memcpy(&kv, pKeyValue, sizeof(kv));
+    if (!tt_peek_copy(&kv, pKeyValue, sizeof(kv))) return HR_E_INVALIDARG;
 
     EVP_PKEY *pk = nullptr;
     if (kv.dwType == KEY_VALUE_TYPE_RSA) {
         const auto &r = kv.RSAKeyValue;
+        std::vector<BYTE> mod, exp;
         if (!r.Modulus.pbData || !r.Modulus.cbData || r.Modulus.cbData > 2048 ||
             !r.Exponent.pbData || !r.Exponent.cbData || r.Exponent.cbData > 256 ||
             !tt_probe_read_range(r.Modulus.pbData, r.Modulus.cbData, &pst) ||
-            !tt_probe_read_range(r.Exponent.pbData, r.Exponent.cbData, &pst)) {
+            !tt_probe_read_range(r.Exponent.pbData, r.Exponent.cbData, &pst) ||
+            snapshot_guest_bytes(r.Modulus.pbData, r.Modulus.cbData, mod) != HR_S_OK ||
+            snapshot_guest_bytes(r.Exponent.pbData, r.Exponent.cbData, exp) != HR_S_OK) {
             return HR_CRYPT_XML_E_INVALID_KEYVALUE;
         }
-        pk = make_rsa_pubkey(r.Modulus.pbData, r.Modulus.cbData, r.Exponent.pbData, r.Exponent.cbData);
+        pk = make_rsa_pubkey(mod.data(), mod.size(), exp.data(), exp.size());
     } else if (kv.dwType == KEY_VALUE_TYPE_DSA) {
         const auto &d = kv.DSAKeyValue;
+        std::vector<BYTE> bp, bq, bg, by;
         if (!d.P.pbData || !d.P.cbData || d.P.cbData > 2048 ||
             !d.Q.pbData || !d.Q.cbData || d.Q.cbData > 256 ||
             !d.G.pbData || !d.G.cbData || d.G.cbData > 2048 ||
@@ -2674,25 +2711,32 @@ static WINAPI HRESULT tt_CryptXmlImportPublicKey(DWORD dwFlags, const CRYPT_XML_
             !tt_probe_read_range(d.P.pbData, d.P.cbData, &pst) ||
             !tt_probe_read_range(d.Q.pbData, d.Q.cbData, &pst) ||
             !tt_probe_read_range(d.G.pbData, d.G.cbData, &pst) ||
-            !tt_probe_read_range(d.Y.pbData, d.Y.cbData, &pst)) {
+            !tt_probe_read_range(d.Y.pbData, d.Y.cbData, &pst) ||
+            snapshot_guest_bytes(d.P.pbData, d.P.cbData, bp) != HR_S_OK ||
+            snapshot_guest_bytes(d.Q.pbData, d.Q.cbData, bq) != HR_S_OK ||
+            snapshot_guest_bytes(d.G.pbData, d.G.cbData, bg) != HR_S_OK ||
+            snapshot_guest_bytes(d.Y.pbData, d.Y.cbData, by) != HR_S_OK) {
             return HR_CRYPT_XML_E_INVALID_KEYVALUE;
         }
-        pk = make_dsa_pubkey(d.P.pbData, d.P.cbData, d.Q.pbData, d.Q.cbData,
-                             d.G.pbData, d.G.cbData, d.Y.pbData, d.Y.cbData);
+        pk = make_dsa_pubkey(bp.data(), bp.size(), bq.data(), bq.size(),
+                             bg.data(), bg.size(), by.data(), by.size());
     } else if (kv.dwType == KEY_VALUE_TYPE_ECDSA) {
         const auto &ec = kv.ECDSAKeyValue;
         std::string uri;
+        std::vector<BYTE> bx, by;
         if (!ec.wszNamedCurve || !read_wstr_u8(ec.wszNamedCurve, uri) ||
             !ec.X.pbData || !ec.X.cbData || ec.X.cbData > 128 ||
             !ec.Y.pbData || !ec.Y.cbData || ec.Y.cbData > 128 ||
             !tt_probe_read_range(ec.X.pbData, ec.X.cbData, &pst) ||
-            !tt_probe_read_range(ec.Y.pbData, ec.Y.cbData, &pst)) {
+            !tt_probe_read_range(ec.Y.pbData, ec.Y.cbData, &pst) ||
+            snapshot_guest_bytes(ec.X.pbData, ec.X.cbData, bx) != HR_S_OK ||
+            snapshot_guest_bytes(ec.Y.pbData, ec.Y.cbData, by) != HR_S_OK) {
             return HR_CRYPT_XML_E_INVALID_KEYVALUE;
         }
         const CurveMap *cm = nullptr;
         for (const auto &c : kCurves) if (uri == c.oid_uri) { cm = &c; break; }
         if (!cm) return HR_CRYPT_XML_E_ALGORITHM;
-        pk = make_ec_pubkey(cm->ossl, ec.X.pbData, ec.X.cbData, ec.Y.pbData, ec.Y.cbData, cm->coord_bytes);
+        pk = make_ec_pubkey(cm->ossl, bx.data(), bx.size(), by.data(), by.size(), cm->coord_bytes);
     } else {
         return HR_CRYPT_XML_E_INVALID_KEYVALUE;
     }
@@ -2705,7 +2749,10 @@ static WINAPI HRESULT tt_CryptXmlImportPublicKey(DWORD dwFlags, const CRYPT_XML_
     /* BCryptImportKeyPair holds its own reference on alg, so close temporary alg handle now */
     if (alg && bc.close_alg) bc.close_alg(alg, 0);
     if (!ok || !bkey) return HR_CRYPT_XML_E_INVALID_KEYVALUE;
-    *phKey = bkey;
+    if (!tt_poke(phKey, bkey)) {
+        if (bc.destroy_key) bc.destroy_key(bkey);
+        return HR_E_INVALIDARG;
+    }
     return HR_S_OK;
 }
 
@@ -2719,12 +2766,12 @@ static WINAPI HRESULT tt_CryptXmlOpenToEncode(const CRYPT_XML_TRANSFORM_CHAIN_CO
     if (cProperty > 0 && !rgProperty) return HR_E_INVALIDARG;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(phSignature, sizeof(*phSignature), &pst)) return HR_E_INVALIDARG;
-    *phSignature = nullptr;
+    if (!tt_poke(phSignature, (HCRYPTXML_)nullptr)) return HR_E_INVALIDARG;
 
     if (pEncoded) {
         if (!tt_probe_read_range(pEncoded, sizeof(*pEncoded), &pst)) return HR_E_INVALIDARG;
         CRYPT_XML_BLOB_ eb{};
-        memcpy(&eb, pEncoded, sizeof(eb));
+        if (!tt_peek_copy(&eb, pEncoded, sizeof(eb))) return HR_E_INVALIDARG;
         if (eb.cbData > 0 && (!eb.pbData || !tt_probe_read_range(eb.pbData, eb.cbData, &pst)))
             return HR_E_INVALIDARG;
     }
@@ -2794,7 +2841,10 @@ static WINAPI HRESULT tt_CryptXmlOpenToEncode(const CRYPT_XML_TRANSFORM_CHAIN_CO
         }
     }
     if (!hsig) return HR_E_OUTOFMEMORY;
-    *phSignature = hsig;
+    if (!tt_poke(phSignature, hsig)) {
+        tt_CryptXmlClose(hsig);
+        return HR_E_INVALIDARG;
+    }
     return HR_S_OK;
 }
 
@@ -2822,7 +2872,7 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
     if (ppObject && !tt_probe_write_range(ppObject, sizeof(*ppObject), &pst)) return HR_E_INVALIDARG;
 
     CRYPT_XML_BLOB_ blob{};
-    memcpy(&blob, pEncoded, sizeof(blob));
+    if (!tt_peek_copy(&blob, pEncoded, sizeof(blob))) return HR_E_INVALIDARG;
     if (!blob.pbData || blob.cbData == 0 || blob.cbData > (ULONG)INT_MAX) return HR_E_INVALIDARG;
     if (!tt_probe_read_range(blob.pbData, blob.cbData, &pst)) return HR_E_INVALIDARG;
 
@@ -2830,10 +2880,15 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
     if (!lookup_handle(hSignatureOrObject, e) || e.kind != HandleKind::Sig)
         return HR_CRYPT_XML_E_HANDLE;
 
+    std::vector<BYTE> obj_snap;
+    HRESULT sh = snapshot_guest_bytes(blob.pbData, blob.cbData, obj_snap);
+    if (sh != HR_S_OK) return sh;
+    CRYPT_XML_BLOB_ host_blob = { blob.dwCharset, blob.cbData, obj_snap.data() };
+
     const char *enc = nullptr;
-    if (!select_xml_encoding(blob, enc)) return HR_CRYPT_XML_E_ENCODING;
+    if (!select_xml_encoding(host_blob, enc)) return HR_CRYPT_XML_E_ENCODING;
     int parse_opts = XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_HUGE;
-    xmlDocPtr odoc = xmlReadMemory((const char *)blob.pbData, (int)blob.cbData, nullptr, enc, parse_opts);
+    xmlDocPtr odoc = xmlReadMemory((const char *)obj_snap.data(), (int)obj_snap.size(), nullptr, enc, parse_opts);
     if (!odoc || has_dtd_node(odoc)) {
         if (odoc) xmlFreeDoc(odoc);
         return HR_WS_E_INVALID_FORMAT;
@@ -2878,7 +2933,7 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
         ss.pub.cObject = (ULONG)ss.pub_obj_ptrs.size();
         ss.pub.rgpObject = ss.pub_obj_ptrs.data();
     }
-    if (ppObject) *ppObject = ret_ptr;
+    if (ppObject && !tt_poke(ppObject, ret_ptr)) return HR_E_INVALIDARG;
     return HR_S_OK;
 }
 
@@ -2895,10 +2950,10 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
         !tt_probe_write_range(phReference, sizeof(*phReference), &pst)) {
         return HR_E_INVALIDARG;
     }
-    *phReference = nullptr;
+    if (!tt_poke(phReference, (HCRYPTXML_)nullptr)) return HR_E_INVALIDARG;
 
     CRYPT_XML_ALGORITHM_ dm{};
-    memcpy(&dm, pDigestMethod, sizeof(dm));
+    if (!tt_peek_copy(&dm, pDigestMethod, sizeof(dm))) return HR_E_INVALIDARG;
     std::string digest_uri;
     if (!dm.wszAlgorithm || !read_wstr_u8(dm.wszAlgorithm, digest_uri) || !parse_digest_uri(digest_uri))
         return HR_CRYPT_XML_E_ALGORITHM;
@@ -2916,7 +2971,7 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
             return HR_E_INVALIDARG;
         for (ULONG i = 0; i < cTransform; i++) {
             CRYPT_XML_ALGORITHM_ ta{};
-            memcpy(&ta, rgTransform + i, sizeof(ta));
+            if (!tt_peek_copy(&ta, rgTransform + i, sizeof(ta))) return HR_E_INVALIDARG;
             std::string tu;
             if (!ta.wszAlgorithm || !read_wstr_u8(ta.wszAlgorithm, tu) || tu.empty())
                 return HR_CRYPT_XML_E_TRANSFORM;
@@ -2978,8 +3033,7 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
         ss.pub.SignedInfo.rgpReference = ss.pub_ref_ptrs.data();
     }
 
-    *phReference = href;
-    return HR_S_OK;
+    return tt_poke(phReference, href) ? HR_S_OK : HR_E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dwFlags,
@@ -2990,7 +3044,7 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(pDataProviderIn, sizeof(*pDataProviderIn), &pst)) return HR_E_INVALIDARG;
     CRYPT_XML_DATA_PROVIDER_ dp{};
-    memcpy(&dp, pDataProviderIn, sizeof(dp));
+    if (!tt_peek_copy(&dp, pDataProviderIn, sizeof(dp))) return HR_E_INVALIDARG;
     if (!dp.pfnRead || !tt_code_callable((const void *)dp.pfnRead)) return HR_E_INVALIDARG;
     if (dp.pfnClose && !tt_code_callable((const void *)dp.pfnClose)) return HR_E_INVALIDARG;
 
@@ -3242,8 +3296,10 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
     }
 
     CRYPT_XML_ALGORITHM_ sm{}, cm{};
-    memcpy(&sm, pSignatureMethod, sizeof(sm));
-    memcpy(&cm, pCanonicalization, sizeof(cm));
+    if (!tt_peek_copy(&sm, pSignatureMethod, sizeof(sm)) ||
+        !tt_peek_copy(&cm, pCanonicalization, sizeof(cm))) {
+        return HR_E_INVALIDARG;
+    }
     std::string sig_uri, c14n_uri;
     if (!sm.wszAlgorithm || !read_wstr_u8(sm.wszAlgorithm, sig_uri)) return HR_E_INVALIDARG;
     if (!cm.wszAlgorithm || !read_wstr_u8(cm.wszAlgorithm, c14n_uri)) return HR_E_INVALIDARG;
@@ -3257,12 +3313,16 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
     if (dwKeyInfoSpec == CRYPT_XML_KEYINFO_SPEC_ENCODED_ && pvKeyInfoSpec) {
         if (!tt_probe_read_range(pvKeyInfoSpec, sizeof(CRYPT_XML_BLOB_), &pst)) return HR_E_INVALIDARG;
         CRYPT_XML_BLOB_ kb{};
-        memcpy(&kb, pvKeyInfoSpec, sizeof(kb));
+        if (!tt_peek_copy(&kb, pvKeyInfoSpec, sizeof(kb))) return HR_E_INVALIDARG;
         if (!kb.pbData || kb.cbData == 0 || kb.cbData > (ULONG)INT_MAX) return HR_E_INVALIDARG;
         if (!tt_probe_read_range(kb.pbData, kb.cbData, &pst)) return HR_E_INVALIDARG;
+        std::vector<BYTE> ksnap;
+        HRESULT kh = snapshot_guest_bytes(kb.pbData, kb.cbData, ksnap);
+        if (kh != HR_S_OK) return kh;
+        CRYPT_XML_BLOB_ host_kb = { kb.dwCharset, kb.cbData, ksnap.data() };
         const char *kenc = nullptr;
-        if (!select_xml_encoding(kb, kenc)) return HR_CRYPT_XML_E_ENCODING;
-        xmlDocPtr kdoc = xmlReadMemory((const char *)kb.pbData, (int)kb.cbData, nullptr, kenc,
+        if (!select_xml_encoding(host_kb, kenc)) return HR_CRYPT_XML_E_ENCODING;
+        xmlDocPtr kdoc = xmlReadMemory((const char *)ksnap.data(), (int)ksnap.size(), nullptr, kenc,
                                        XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_HUGE);
         if (!kdoc || has_dtd_node(kdoc)) {
             if (kdoc) xmlFreeDoc(kdoc);
@@ -3282,7 +3342,7 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
     } else if (dwKeyInfoSpec == CRYPT_XML_KEYINFO_SPEC_PARAM_ && pvKeyInfoSpec) {
         if (!tt_probe_read_range(pvKeyInfoSpec, sizeof(CRYPT_XML_KEYINFO_PARAM_), &pst)) return HR_E_INVALIDARG;
         CRYPT_XML_KEYINFO_PARAM_ kp{};
-        memcpy(&kp, pvKeyInfoSpec, sizeof(kp));
+        if (!tt_peek_copy(&kp, pvKeyInfoSpec, sizeof(kp))) return HR_E_INVALIDARG;
         std::string inner;
         if (kp.wszKeyName) {
             std::string kn;

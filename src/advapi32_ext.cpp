@@ -3705,41 +3705,57 @@ static WINAPI BOOL tt_SaferComputeTokenFromLevel(void *handle, HANDLE in_tok, HA
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    *out_tok = nullptr;
+    if (!tt_poke(out_tok, (HANDLE)nullptr)) {
+        tt_set_last_error(ERR_NOACCESS_);
+        return FALSE;
+    }
     if (level == 0 /* SAFER_LEVELID_DISALLOWED */) {
         tt_set_last_error(1260 /* ERROR_ACCESS_DISABLED_BY_POLICY */);
         return FALSE;
     }
     if (level == 0x40000 /* SAFER_LEVELID_FULLYTRUSTED */ && (flags & 1u /* SAFER_TOKEN_NULL_IF_EQUAL */)) {
-        *out_tok = nullptr;
         return TRUE;
     }
-    HANDLE src = in_tok;
-    HANDLE owned = nullptr;
-    if (!src) {
-        auto opt = api<BOOL (WINAPI *)(HANDLE, DWORD, HANDLE *)>("advapi32", "OpenProcessToken");
-        if (!opt || !opt((HANDLE)(intptr_t)-1, 0x000Eu /* TOKEN_DUPLICATE|QUERY|IMPERSONATE */, &owned))
-            return FALSE;
-        src = owned;
+    TokRef src(in_tok ? in_tok : (HANDLE)(LONG_PTR)-4, 0x0002u /* TOKEN_DUPLICATE */);
+    if (src.fail()) return FALSE;
+
+    token *n = token_copy(src.t, level < 0x40000u ? src->kind : KIND_PRIMARY);
+    if (!n) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
+    struct Unref { token *k; ~Unref() { token_unref(k); } } u = { n };
+
+    if (level < 0x40000u) {
+        /* Strip Administrators (deny-only) and all privileges except SeChangeNotifyPrivilege (23). */
+        n->filtered = true;
+        n->lua = false;
+        token_deny_sid(n, make_sid(5, { 32, 544 }).b);
+        for (int k = n->nprivs; k-- > 0; ) {
+            if (n->p[k].luid != 23) {
+                memmove(&n->p[k], &n->p[k + 1], sizeof(n->p[0]) * (size_t)(n->nprivs - k - 1));
+                n->nprivs--;
+            }
+        }
+        /* H42-SEC-09: CONSTRAINED (0x10000) -> Low IL (0x1000) + RESTRICTED (S-1-5-12);
+         * UNTRUSTED (0x01000) -> Untrusted IL (0x0000) + RESTRICTED (S-1-5-12). */
+        if (level <= 0x10000u) {
+            std::vector<sid_buf> rsids = { make_sid(5, { 12 }) };
+            if (!token_restrict(n, 0, rsids)) {
+                tt_set_last_error(ERR_INVALID_PARAMETER_);
+                return FALSE;
+            }
+            DWORD target_il = (level <= 0x01000u) ? 0x0000u /* Untrusted */ : 0x1000u /* Low */;
+            if (token_il(n) > target_il) n->il = (int)target_il;
+            tt_sec_limited = true;
+        }
     }
-    BOOL ok = FALSE;
-    if (level < 0x40000) {
-        typedef BOOL (WINAPI *crt_t)(HANDLE, DWORD, DWORD, void *, DWORD, void *, DWORD, void *, HANDLE *);
-        auto crt = api<crt_t>("advapi32", "CreateRestrictedToken");
-        /* (sweep434, NORMALUSER: also Administrators for refusing only. Bug: it stayed on, and the "safer" child could do everything) */
-        static const BYTE admins[16] = { 1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2 };
-        struct { const void *sid; DWORD attrs; } off = { admins, 0 };
-        ok = crt ? crt(src, 1u /* DISABLE_MAX_PRIVILEGE */, 1, &off, 0, nullptr, 0, nullptr, out_tok) : FALSE;
-    } else {
-        typedef BOOL (WINAPI *dte_t)(HANDLE, DWORD, void *, int, int, HANDLE *);
-        auto dte = api<dte_t>("advapi32", "DuplicateTokenEx");
-        ok = dte ? dte(src, 0x02000000u /* MAXIMUM_ALLOWED */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, out_tok) : FALSE;
+
+    HANDLE h = token_handle(n, 0xF01FFu);
+    if (!h) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
+    if (!tt_poke(out_tok, h)) {
+        tt_handle_close(h);
+        tt_set_last_error(ERR_NOACCESS_);
+        return FALSE;
     }
-    if (owned) {
-        auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-        if (ch) ch(owned);
-    }
-    return ok;
+    return TRUE;
 }
 
 static WINAPI BOOL tt_SaferGetPolicyInformation(DWORD scope, DWORD info_class, DWORD bufsz, void *buf, DWORD *req, void *reserved)

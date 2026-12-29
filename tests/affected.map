@@ -21662,3 +21662,11 @@ src/mshtml_dom.cpp                    ^test_h38_p0_winrt_mshtml_1440\b
 src/taskschd.cpp                      ^test_h38_p0_winrt_mshtml_1440\b
 src/oleaut32_ext.cpp                  ^test_h38_p0_winrt_mshtml_1440\b
 tests/test_h38_p0_winrt_mshtml_1440.c ^test_h38_p0_winrt_mshtml_1440\b
+
+# test_h42_p0_sec_safer_cat_1440: Bug Hunt 40+42 P0/P1 (H40-SEC-01, H42-SEC-07, H42-SEC-09, H42-SEC-10)
+src/security_objects.cpp              ^test_h42_p0_sec_safer_cat_1440\b
+src/advapi32_ext.cpp                  ^test_h42_p0_sec_safer_cat_1440\b
+src/advapi32_lsa_efs_safer.cpp        ^test_h42_p0_sec_safer_cat_1440\b
+src/wintrust_cat.cpp                  ^test_h42_p0_sec_safer_cat_1440\b
+src/cryptxml.cpp                      ^test_h42_p0_sec_safer_cat_1440\b
+tests/test_h42_p0_sec_safer_cat_1440.c ^test_h42_p0_sec_safer_cat_1440\b

@@ -8,6 +8,7 @@
 #include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
@@ -27,6 +28,7 @@
 #include <fcntl.h>
 #include <memory>
 #include <new>
+#include <openssl/err.h>
 #include <openssl/pkcs7.h>
 #include <openssl/rand.h>
 #include <sys/stat.h>
@@ -681,16 +683,128 @@ bool is_safe_cat_filename(const WCHAR *name)
     return true;
 }
 
-std::string find_ci_entry_in_dir(const std::string &dir, const std::string &name)
+bool is_safe_cat_basename_u8(const std::string &name)
 {
-    DIR *d = opendir(dir.c_str());
-    if (!d) return name;
+    if (name.empty() || name == "." || name == ".." || name[0] == '.') return false;
+    for (unsigned char c : name) {
+        if (c < 0x20 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
+            c == '"' || c == '<' || c == '>' || c == '|') return false;
+    }
+    return name.find("..") == std::string::npos;
+}
+
+/* Open a prefix-relative CatRoot directory safely component-by-component with O_DIRECTORY | O_NOFOLLOW
+ * so symlinks anywhere inside the prefix cannot redirect catalog writes/unlinks outside CatRoot. */
+int open_catroot_dirfd(const std::string &unix_dir, bool create)
+{
+    if (unix_dir.empty() || !tt_prefix || !*tt_prefix) { errno = ENOENT; return -1; }
+    size_t pl = strlen(tt_prefix);
+    while (pl > 1 && tt_prefix[pl - 1] == '/') pl--;
+    if (unix_dir.size() <= pl || unix_dir.compare(0, pl, tt_prefix, pl) != 0 || unix_dir[pl] != '/') {
+        errno = EACCES;
+        return -1;
+    }
+    std::string root(tt_prefix, pl);
+    int cur = -1;
+    do { cur = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (cur < 0 && errno == EINTR);
+    if (cur < 0) return -1;
+    size_t pos = pl + 1;
+    while (pos < unix_dir.size()) {
+        size_t sl = unix_dir.find('/', pos);
+        std::string comp = (sl == std::string::npos) ? unix_dir.substr(pos) : unix_dir.substr(pos, sl - pos);
+        pos = (sl == std::string::npos) ? unix_dir.size() : sl + 1;
+        if (comp.empty() || comp == "." || comp == "..") { close(cur); errno = EINVAL; return -1; }
+        int next = -1;
+        do { next = openat(cur, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (next < 0 && errno == EINTR);
+        if (next < 0 && errno == ENOENT && create) {
+            if (mkdirat(cur, comp.c_str(), 0755) == 0 || errno == EEXIST) {
+                do { next = openat(cur, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (next < 0 && errno == EINTR);
+            }
+        }
+        close(cur);
+        if (next < 0) return -1;
+        cur = next;
+    }
+    return cur;
+}
+
+std::string find_ci_entry_in_dirfd(int dirfd, const std::string &name)
+{
+    int dfd = fcntl(dirfd, F_DUPFD_CLOEXEC, 0);
+    if (dfd < 0) return name;
+    DIR *d = fdopendir(dfd);
+    if (!d) { close(dfd); return name; }
+    rewinddir(d);
     std::string matched = name;
     while (struct dirent *de = readdir(d)) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 || strchr(de->d_name, '/')) continue;
         if (!strcasecmp(de->d_name, name.c_str())) { matched = de->d_name; break; }
     }
     closedir(d);
     return matched;
+}
+
+bool write_file_atomic_at(int dirfd, const char *name, const void *buf, size_t n, unsigned default_mode)
+{
+    if (dirfd < 0 || !name || !*name || strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || strchr(name, '/') || (n && !buf)) {
+        errno = EINVAL;
+        return false;
+    }
+    unsigned mode = default_mode & 0777u;
+    struct stat st{};
+    if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(st.st_mode)) { errno = S_ISDIR(st.st_mode) ? EISDIR : EPERM; return false; }
+        mode = (unsigned)(st.st_mode & 0777u);
+    } else if (errno != ENOENT) {
+        return false;
+    }
+    std::string tmp;
+    int fd = -1;
+    for (int tries = 0; tries < 16; tries++) {
+        BYTE rnd[8] = {};
+        if (RAND_bytes(rnd, sizeof rnd) != 1) { ERR_clear_error(); errno = EIO; return false; }
+        char sfx[40];
+        snprintf(sfx, sizeof sfx, ".tt-cat-%02x%02x%02x%02x%02x%02x%02x%02x",
+                 rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
+        tmp = sfx;
+        do {
+            fd = openat(dirfd, tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)mode);
+        } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return false;
+    }
+    if (fd < 0) { errno = EEXIST; return false; }
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t done = 0;
+    int saved_err = 0;
+    bool ok = true;
+    while (ok && done < n) {
+        ssize_t w = write(fd, p + done, n - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            saved_err = errno; ok = false; break;
+        }
+        if (w == 0) { saved_err = EIO; ok = false; break; }
+        done += (size_t)w;
+    }
+    if (ok) {
+        int e = tt_fd_sync(fd, false);
+        if (e) { saved_err = e; ok = false; }
+    }
+    if (close(fd) != 0 && ok) { saved_err = errno; ok = false; }
+    if (!ok) {
+        unlinkat(dirfd, tmp.c_str(), 0);
+        errno = saved_err ? saved_err : EIO;
+        return false;
+    }
+    if (renameat(dirfd, tmp.c_str(), dirfd, name) != 0) {
+        saved_err = errno;
+        unlinkat(dirfd, tmp.c_str(), 0);
+        errno = saved_err;
+        return false;
+    }
+    (void)tt_fd_sync(dirfd, true);
+    return true;
 }
 
 bool catroot_paths(const GUID_ &sub, std::string &unix_dir, std::string &win_dir)
@@ -2664,12 +2778,21 @@ static WINAPI BOOL tt_CryptCATAdminCalcHashFromFileHandle2(void *h, HANDLE file,
     return r;
 }
 
+static bool cat_copy_guest_wstr_z(const WCHAR *src, size_t len, std::vector<WCHAR> &dst, DWORD &err);
+
 static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHAR *selectBaseName, DWORD flags)
 {
-    if (!catalogFile || flags || !tt_safe_cwcsnlen(catalogFile, 32768, nullptr))
+    size_t cat_len = 0, base_len = 0;
+    if (!catalogFile || flags || !tt_safe_cwcsnlen(catalogFile, 32768, &cat_len))
         return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
-    if (selectBaseName && !tt_safe_cwcsnlen(selectBaseName, 32768, nullptr))
+    if (selectBaseName && !tt_safe_cwcsnlen(selectBaseName, 32768, &base_len))
         return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
+    std::vector<WCHAR> cat_snap, base_snap;
+    DWORD cerr = 0;
+    if (!cat_copy_guest_wstr_z(catalogFile, cat_len, cat_snap, cerr))
+        return (void *)(intptr_t)fail(cerr);
+    if (selectBaseName && !cat_copy_guest_wstr_z(selectBaseName, base_len, base_snap, cerr))
+        return (void *)(intptr_t)fail(cerr);
     GUID_ sub{};
     uint64_t admin_id = 0;
     {
@@ -2681,11 +2804,15 @@ static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHA
     }
     std::string base8;
     if (selectBaseName) {
-        if (!is_safe_cat_filename(selectBaseName)) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
-        base8 = w2u(selectBaseName);
+        if (!is_safe_cat_filename(base_snap.data())) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
+        base8 = w2u(base_snap.data());
+        if (!is_safe_cat_basename_u8(base8)) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
     } else {
         BYTE rnd[8] = {};
-        RAND_bytes(rnd, sizeof rnd);
+        if (RAND_bytes(rnd, sizeof rnd) != 1) {
+            ERR_clear_error();
+            return (void *)(intptr_t)fail(31 /* ERROR_GEN_FAILURE */);
+        }
         char b[32];
         snprintf(b, sizeof b, "cat_%02x%02x%02x%02x%02x%02x%02x%02x.cat",
                  rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
@@ -2693,22 +2820,27 @@ static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHA
     }
 
     FileView data;
-    if (!map_file_w(catalogFile, data)) return (void *)(intptr_t)fail(ERROR_FILE_NOT_FOUND_);
+    if (!map_file_w(cat_snap.data(), data)) return (void *)(intptr_t)fail(ERROR_FILE_NOT_FOUND_);
     if (data.empty() || !is_catalog_bytes(data))
         return (void *)(intptr_t)fail(11 /* ERROR_BAD_FORMAT */);
 
     std::string unix_dir, win_dir;
     if (!catroot_paths(sub, unix_dir, win_dir)) return (void *)(intptr_t)fail(ERROR_PATH_NOT_FOUND);
-    if (!ensure_dir_unix_nofollow(unix_dir, 0755)) return (void *)(intptr_t)fail(ERROR_ACCESS_DENIED);
+    int dirfd = open_catroot_dirfd(unix_dir, true);
+    if (dirfd < 0) return (void *)(intptr_t)fail(ERROR_ACCESS_DENIED);
 
-    std::string target_name = find_ci_entry_in_dir(unix_dir, base8);
+    std::string target_name = find_ci_entry_in_dirfd(dirfd, base8);
+    if (!is_safe_cat_basename_u8(target_name)) { close(dirfd); return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER); }
     std::string win_full = win_dir + "\\" + target_name;
     std::vector<WCHAR> win_full_w = u2w(win_full);
-    if (win_full_w.size() > MAX_PATH_) return (void *)(intptr_t)fail(ERROR_FILENAME_EXCED_RANGE_);
+    if (win_full_w.size() > MAX_PATH_) { close(dirfd); return (void *)(intptr_t)fail(ERROR_FILENAME_EXCED_RANGE_); }
 
-    std::string dst = unix_dir + "/" + target_name;
-    if (!write_file_atomic(dst, data.data(), data.size(), 0644))
-        return (void *)(intptr_t)fail(tt_errno_to_win(errno));
+    if (!write_file_atomic_at(dirfd, target_name.c_str(), data.data(), data.size(), 0644)) {
+        int e = errno;
+        close(dirfd);
+        return (void *)(intptr_t)fail(tt_errno_to_win(e));
+    }
+    close(dirfd);
     if (auto sfa = (BOOL (WINAPI *)(const WCHAR *, DWORD))tt_builtin_lookup("kernel32", "SetFileAttributesW"))
         sfa(win_full_w.data(), 4 /* FILE_ATTRIBUTE_SYSTEM */);
 
@@ -2734,6 +2866,9 @@ static WINAPI BOOL tt_CryptCATAdminRemoveCatalog(void *h, const WCHAR *catalogFi
     size_t clen = 0;
     if (!tt_safe_cwcsnlen(catalogFile, 32768, &clen)) return fail(0xC0000005u);
     if (!clen || flags) return fail(ERROR_INVALID_PARAMETER);
+    std::vector<WCHAR> cat_snap;
+    DWORD cerr = 0;
+    if (!cat_copy_guest_wstr_z(catalogFile, clen, cat_snap, cerr)) return fail(cerr);
     GUID_ sub{};
     {
         tt::ScopedLock l(cat_lock);
@@ -2741,30 +2876,51 @@ static WINAPI BOOL tt_CryptCATAdminRemoveCatalog(void *h, const WCHAR *catalogFi
         if (!c) return fail(ERROR_INVALID_PARAMETER);
         sub = c->subsystem;
     }
-    if (!is_safe_cat_filename(catalogFile)) {
+    if (!is_safe_cat_filename(cat_snap.data())) {
         /* Windows succeeds without deleting when given a full absolute path (e.g. C:\...);
          * still reject relative path traversal ('..') with ERROR_INVALID_PARAMETER */
-        std::string s = w2u(catalogFile);
+        std::string s = w2u(cat_snap.data());
         if (s.find("..") == std::string::npos && s.size() >= 3 && s[1] == ':' && (s[2] == '\\' || s[2] == '/'))
             return TRUE;
         return fail(ERROR_INVALID_PARAMETER);
     }
+    std::string base8 = w2u(cat_snap.data());
+    if (!is_safe_cat_basename_u8(base8)) return fail(ERROR_INVALID_PARAMETER);
     std::string unix_dir, win_dir;
     if (!catroot_paths(sub, unix_dir, win_dir)) return fail(ERROR_PATH_NOT_FOUND);
-    std::string target_name = find_ci_entry_in_dir(unix_dir, w2u(catalogFile));
-    std::string dst = unix_dir + "/" + target_name;
-    struct stat st;
-    if (lstat(dst.c_str(), &st) != 0) return fail(errno == ENOENT ? ERROR_FILE_NOT_FOUND_ : ERROR_ACCESS_DENIED);
-    if (!S_ISREG(st.st_mode)) return fail(ERROR_ACCESS_DENIED);
-    if (unlink(dst.c_str()) != 0) return fail(errno == ENOENT ? ERROR_FILE_NOT_FOUND_ : ERROR_ACCESS_DENIED);
+    int dirfd = open_catroot_dirfd(unix_dir, false);
+    if (dirfd < 0) return fail(errno == ENOENT ? ERROR_FILE_NOT_FOUND_ : ERROR_ACCESS_DENIED);
+    std::string target_name = find_ci_entry_in_dirfd(dirfd, base8);
+    if (!is_safe_cat_basename_u8(target_name)) { close(dirfd); return fail(ERROR_INVALID_PARAMETER); }
+    struct stat st{};
+    if (fstatat(dirfd, target_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        int e = errno;
+        close(dirfd);
+        return fail(e == ENOENT ? ERROR_FILE_NOT_FOUND_ : ERROR_ACCESS_DENIED);
+    }
+    if (!S_ISREG(st.st_mode)) { close(dirfd); return fail(ERROR_ACCESS_DENIED); }
+    if (unlinkat(dirfd, target_name.c_str(), 0) != 0) {
+        int e = errno;
+        close(dirfd);
+        return fail(e == ENOENT ? ERROR_FILE_NOT_FOUND_ : ERROR_ACCESS_DENIED);
+    }
+    close(dirfd);
     return TRUE;
 }
 
 static WINAPI BOOL tt_CryptCATAdminResolveCatalogPath(void *h, WCHAR *catalogFile, CATALOG_INFO_ *info, DWORD flags)
 {
-    if (!catalogFile || !info || flags || !tt_safe_cwcsnlen(catalogFile, 32768, nullptr) ||
-        !tt_mem_writable(info, sizeof *info) || info->cbStruct != sizeof *info || !is_safe_cat_filename(catalogFile))
+    size_t clen = 0;
+    DWORD cb = 0;
+    if (!catalogFile || !info || flags || !tt_safe_cwcsnlen(catalogFile, 32768, &clen) ||
+        !tt_mem_writable(info, sizeof *info) || !tt_peek_copy(&cb, &info->cbStruct, sizeof cb) || cb != sizeof *info)
         return fail(ERROR_INVALID_PARAMETER);
+    std::vector<WCHAR> cat_snap;
+    DWORD cerr = 0;
+    if (!cat_copy_guest_wstr_z(catalogFile, clen, cat_snap, cerr)) return fail(cerr);
+    if (!is_safe_cat_filename(cat_snap.data())) return fail(ERROR_INVALID_PARAMETER);
+    std::string base8 = w2u(cat_snap.data());
+    if (!is_safe_cat_basename_u8(base8)) return fail(ERROR_INVALID_PARAMETER);
     GUID_ sub{};
     {
         tt::ScopedLock l(cat_lock);
@@ -2774,9 +2930,10 @@ static WINAPI BOOL tt_CryptCATAdminResolveCatalogPath(void *h, WCHAR *catalogFil
     }
     std::string unix_dir, win_dir;
     if (!catroot_paths(sub, unix_dir, win_dir)) return fail(ERROR_PATH_NOT_FOUND);
-    std::vector<WCHAR> full = u2w(win_dir + "\\" + w2u(catalogFile));
+    std::vector<WCHAR> full = u2w(win_dir + "\\" + base8);
     if (full.size() > MAX_PATH_) return fail(ERROR_INSUFFICIENT_BUFFER_);
-    memcpy(info->wszCatalogFile, full.data(), full.size() * sizeof(WCHAR));
+    if (!tt_poke_copy(info->wszCatalogFile, full.data(), full.size() * sizeof(WCHAR)))
+        return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 
@@ -2948,7 +3105,9 @@ static WINAPI BOOL tt_CryptCATAdminReleaseCatalogContext(void *h, void *ctx, DWO
 
 static WINAPI BOOL tt_CryptCATCatalogInfoFromContext(void *ctx, CATALOG_INFO_ *info, DWORD flags)
 {
-    if (!ctx || !info || flags || !tt_mem_writable(info, sizeof *info) || info->cbStruct != sizeof *info)
+    DWORD cb = 0;
+    if (!ctx || !info || flags || !tt_mem_writable(info, sizeof *info) ||
+        !tt_peek_copy(&cb, &info->cbStruct, sizeof cb) || cb != sizeof *info)
         return fail(ERROR_INVALID_PARAMETER);
     std::vector<WCHAR> path;
     {
@@ -2958,7 +3117,8 @@ static WINAPI BOOL tt_CryptCATCatalogInfoFromContext(void *ctx, CATALOG_INFO_ *i
         path = ci->win_path;
     }
     if (path.size() > MAX_PATH_) return fail(ERROR_INSUFFICIENT_BUFFER_);
-    memcpy(info->wszCatalogFile, path.data(), path.size() * sizeof(WCHAR));
+    if (!tt_poke_copy(info->wszCatalogFile, path.data(), path.size() * sizeof(WCHAR)))
+        return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 
@@ -2969,15 +3129,17 @@ static WINAPI BOOL tt_IsCatalogFile(HANDLE hFile, WCHAR *pwszFileName)
     bool ok = false;
     if (hFile && hFile != (HANDLE)(intptr_t)-1) ok = map_handle(hFile, data);
     else if (pwszFileName) {
-        if (!tt_safe_cwcsnlen(pwszFileName, 32768, nullptr)) return fail(ERROR_INVALID_PARAMETER);
-        ok = map_file_w(pwszFileName, data);
+        size_t fl = 0;
+        if (!tt_safe_cwcsnlen(pwszFileName, 32768, &fl)) return fail(ERROR_INVALID_PARAMETER);
+        std::vector<WCHAR> fsnap;
+        DWORD cerr = 0;
+        if (!cat_copy_guest_wstr_z(pwszFileName, fl, fsnap, cerr)) return fail(cerr);
+        ok = map_file_w(fsnap.data(), data);
     }
     else return fail(ERROR_INVALID_PARAMETER);
     if (!ok) return FALSE;
     return is_catalog_bytes(data) ? TRUE : FALSE;
 }
-
-static bool cat_copy_guest_wstr_z(const WCHAR *src, size_t len, std::vector<WCHAR> &dst, DWORD &err);
 
 static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, ULONG_PTR hProv, DWORD dwPublicVersion, DWORD dwEncodingType)
 {
@@ -3603,7 +3765,11 @@ static BOOL persist_cat_store(HANDLE hCatalog, uint64_t expected_id = 0)
         char *usage_oid = (char *)OID_CAT_LIST;
         ci.SubjectUsage.cUsageIdentifier = 1;
         ci.SubjectUsage.rgpszUsageIdentifier = &usage_oid;
-        BYTE list_id[16]; RAND_bytes(list_id, sizeof list_id);
+        BYTE list_id[16] = {};
+        if (RAND_bytes(list_id, sizeof list_id) != 1) {
+            ERR_clear_error();
+            return fail(31 /* ERROR_GEN_FAILURE */);
+        }
         ci.ListIdentifier = { sizeof list_id, list_id };
         ci.ThisUpdate = ft_of(now_ft());
         ci.SubjectAlgorithm.pszObjId = (char *)(s->version >= 0x200 ? OID_CAT_LIST_MEMBER2 : OID_CAT_LIST_MEMBER);

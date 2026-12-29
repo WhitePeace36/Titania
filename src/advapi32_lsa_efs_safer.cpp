@@ -44,6 +44,7 @@
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/handle_rights.h"
 #include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -2264,18 +2265,107 @@ static WINAPI BOOL tt_SaferiPopulateDefaultsInRegistry(HANDLE hKeyBase, DWORD dw
     return TRUE;
 }
 
+namespace tt_sec { extern pthread_mutex_t imp_lock; }
+extern NTSTATUS tt_sec_set_process_token(HANDLE proc_h, HANDLE tok_h);
+extern DWORD tt_rthread_set_token(tt_object *t, const uint8_t *blob, uint32_t size);
+
+static bool serialize_token_blob(token *tk, std::vector<uint8_t> &blob)
+{
+    uint32_t cap = token_blob(tk, nullptr, 0);
+    for (;;) {
+        if (!tt::try_vec_grow(blob, cap)) return false;
+        blob.resize(cap);
+        uint32_t got = token_blob(tk, blob.data(), cap);
+        if (got <= cap) { blob.resize(got); return true; }
+        cap = got;
+    }
+}
+
 static WINAPI BOOL tt_SaferiReplaceProcessThreadTokens(HANDLE token_h, HANDLE proc_h, HANDLE thread_h)
 {
-    TokRef tok(token_h, 0x0001 /* TOKEN_ASSIGN_PRIMARY */);
+    TokRef tok(token_h, 0x0001u /* TOKEN_ASSIGN_PRIMARY */);
     if (tok.fail()) return FALSE;
     if (token_type_imp(tok.t)) { tt_set_last_error(ERROR_BAD_TOKEN_TYPE_); return FALSE; }
-    if (proc_h != (HANDLE)(LONG_PTR)-1) {
-        tt::Ref po = tt::handle(proc_h, TT_OBJ_PROCESS);
+
+    bool self_proc = (proc_h == (HANDLE)(LONG_PTR)-1);
+    tt::Ref po;
+    if (!self_proc) {
+        DWORD prights = 0;
+        po = tt_ref_rights(proc_h, TT_OBJ_PROCESS, &prights);
         if (!po) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+        if (!tt_rights_any(prights, 0x0200u /* PROCESS_SET_INFORMATION */)) {
+            tt_set_last_error(ERR_ACCESS_DENIED_);
+            return FALSE;
+        }
+        self_proc = ((pid_t)po->u.process.pid == getpid());
     }
-    if (thread_h != (HANDLE)(LONG_PTR)-2) {
-        tt::Ref to = tt::handle(thread_h, TT_OBJ_THREAD);
+
+    bool self_thr = (thread_h == (HANDLE)(LONG_PTR)-2);
+    tt::Ref to;
+    tt_thread *thr = self_thr ? tt_current() : nullptr;
+    if (!self_thr) {
+        DWORD trights = 0;
+        to = tt_ref_rights(thread_h, TT_OBJ_THREAD, &trights);
         if (!to) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+        if (!tt_rights_any(trights, 0x0080u /* THREAD_SET_THREAD_TOKEN */)) {
+            tt_set_last_error(ERR_ACCESS_DENIED_);
+            return FALSE;
+        }
+        thr = to->u.thread.t;
+    }
+
+    if (self_proc) {
+        std::vector<uint8_t> blob;
+        if (!serialize_token_blob(tok.t, blob)) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
+        tt_token_adopt(blob.data(), (uint32_t)blob.size(), false);
+        /* If target local thread already has an impersonation token, replace it so stale higher-privilege impersonation cannot bypass SAFER. */
+        if (thr) {
+            if (token *cur = thread_token(thr)) {
+                token_unref(cur);
+                token *imp = token_copy(tok.t, imp_kind(2 /* SecurityImpersonation */));
+                if (!imp) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
+                set_thread_token(thr, imp);
+            }
+        }
+        return TRUE;
+    }
+
+    /* Remote/child process: install primary token via tt_sec_set_process_token using a fresh primary duplicate so primary_in_use never collides. */
+    token *pdup = token_copy(tok.t, KIND_PRIMARY);
+    if (!pdup) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
+    HANDLE ph = token_handle(pdup, 0x0001u /* TOKEN_ASSIGN_PRIMARY */);
+    token_unref(pdup);
+    if (!ph) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
+    NTSTATUS st = tt_sec_set_process_token(proc_h, ph);
+    tt_handle_close(ph);
+    if (st != 0) {
+        DWORD we = (st == (NTSTATUS)0xC0000022u) ? ERR_ACCESS_DENIED_ :
+                   (st == (NTSTATUS)0xC0000008u) ? ERR_INVALID_HANDLE_ :
+                   (st == (NTSTATUS)0xC0000017u) ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_;
+        tt_set_last_error(we);
+        return FALSE;
+    }
+
+    /* Also push impersonation token to a suspended child's primary thread so ResumeThread executes under the SAFER token. */
+    if (thr) {
+        token *imp = token_copy(tok.t, imp_kind(2 /* SecurityImpersonation */));
+        if (!imp) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
+        set_thread_token(thr, imp);
+    } else if (to && to->u.thread.proc) {
+        token *imp = token_copy(tok.t, imp_kind(2 /* SecurityImpersonation */));
+        if (!imp) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
+        std::vector<uint8_t> imp_blob;
+        if (!serialize_token_blob(imp, imp_blob)) {
+            token_unref(imp);
+            tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+            return FALSE;
+        }
+        if (tt_rthread_set_token(to.get(), imp_blob.data(), (uint32_t)imp_blob.size()) == 0) {
+            token *old = nullptr;
+            { tt::ScopedLock l(tt_sec::imp_lock); old = (token *)to->u.thread.rtoken; to->u.thread.rtoken = imp; imp = nullptr; }
+            token_unref(old);
+        }
+        token_unref(imp);
     }
     return TRUE;
 }
