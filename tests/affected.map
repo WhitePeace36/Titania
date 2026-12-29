@@ -21913,3 +21913,7 @@ tests/test_h42_p0_orpc_alpc_1440.c    ^test_h42_p0_orpc_alpc_1440\b
 src/ntdll_ldr.cpp                     ^test_h43_p0_iwa02_ldr_sec_1440\b
 src/ntdll_sec_ext.cpp                 ^test_h43_p0_iwa02_ldr_sec_1440\b
 tests/test_h43_p0_iwa02_ldr_sec_1440.c ^test_h43_p0_iwa02_ldr_sec_1440\b
+# test_h42_p0_rpc_ldap_1440: Hunt 42/41 P0 rpcrt4_ext + wldap32 fixes
+src/rpcrt4_ext.cpp                    ^test_h42_p0_rpc_ldap_1440\b
+src/wldap32.cpp                       ^test_h42_p0_rpc_ldap_1440\b
+tests/test_h42_p0_rpc_ldap_1440.c     ^test_h42_p0_rpc_ldap_1440\b

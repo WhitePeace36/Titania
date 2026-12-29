@@ -17,6 +17,7 @@
 #include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
+#include "util/nosuspend.h"
 #include "util/peek_len.h"
 #include "util/plain_lock.h"
 #include "util/stack_room.h"
@@ -132,6 +133,7 @@ void async_notify_snap(RPC_ASYNC_STATE_ *as, int notif_type, const decltype(RPC_
     } else if (notif_type == 4 /* RpcNotificationTypeHwnd */ && u.Hwnd.hWnd) {
         api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")(u.Hwnd.hWnd, u.Hwnd.Msg, 0, (LPARAM)as);
     } else if (notif_type == 5 /* RpcNotificationTypeCallback */ && u.NotificationRoutine) {
+        if (!tt_code_callable(u.NotificationRoutine)) return;
         struct CbArg { void (WINAPI *fn)(RPC_ASYNC_STATE_ *, void *, int); RPC_ASYNC_STATE_ *as; int ev; };
         CbArg ca = { (void (WINAPI *)(RPC_ASYNC_STATE_ *, void *, int))u.NotificationRoutine, as, ev };
         DWORD code = 0;
@@ -140,10 +142,11 @@ void async_notify_snap(RPC_ASYNC_STATE_ *as, int notif_type, const decltype(RPC_
 }
 void async_notify(RPC_ASYNC_STATE_ *as, HANDLE apc_thread = nullptr)
 {
-    if (!as || !tt_mem_readable(as, sizeof(*as))) return;
-    int nt = as->NotificationType;
-    auto u = as->u;
-    int ev = as->Event;
+    int nt = 0, ev = 0;
+    decltype(RPC_ASYNC_STATE_::u) u = {};
+    if (!as || !tt_peek_copy(&nt, &as->NotificationType, sizeof(nt)) ||
+        !tt_peek_copy(&u, &as->u, sizeof(u)) || !tt_peek_copy(&ev, &as->Event, sizeof(ev)))
+        return;
     async_notify_snap(as, nt, u, ev, apc_thread);
 }
 
@@ -444,19 +447,30 @@ const char *rpc_status_fallback(ULONG st)
 
 /* ================================================================== DceErrorInqTextA/W */
 
+static size_t dce_error_text_w(ULONG status, WCHAR buf[256])
+{
+    constexpr DWORD MAX_LEN = 256; /* DCE_C_ERROR_STRING_LEN */
+    typedef DWORD (WINAPI *fmw_t)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *);
+    DWORD n = api<fmw_t>("kernel32", "FormatMessageW")(0x1200 /* FROM_SYSTEM | IGNORE_INSERTS */, nullptr, status, 0, buf, MAX_LEN - 1, nullptr);
+    if (n > 0) {
+        size_t len = n < MAX_LEN ? (size_t)n : (size_t)(MAX_LEN - 1);
+        buf[len] = 0;
+        return len;
+    }
+    const char *fb = rpc_status_fallback(status);
+    tt_utf8_to_utf16(fb ? fb : "Not an RPC error.\r\n", -1, buf, (int)MAX_LEN);
+    buf[MAX_LEN - 1] = 0;
+    size_t len = 0;
+    while (len < MAX_LEN - 1 && buf[len]) len++;
+    return len;
+}
+
 static WINAPI LONG tt_DceErrorInqTextW(ULONG status, WCHAR *out)
 {
     if (!out) return RPC_S_INVALID_ARG;
-    constexpr DWORD MAX_LEN = 256; /* DCE_C_ERROR_STRING_LEN */
-    typedef DWORD (WINAPI *fmw_t)(DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *);
-    DWORD n = api<fmw_t>("kernel32", "FormatMessageW")(0x1200 /* FROM_SYSTEM | IGNORE_INSERTS */, nullptr, status, 0, out, MAX_LEN - 1, nullptr);
-    if (n > 0) {
-        out[n < MAX_LEN ? n : MAX_LEN - 1] = 0;
-        return RPC_S_OK_LOCAL;
-    }
-    const char *fb = rpc_status_fallback(status);
-    tt_utf8_to_utf16(fb ? fb : "Not an RPC error.\r\n", -1, out, (int)MAX_LEN);
-    out[MAX_LEN - 1] = 0;
+    WCHAR buf[256] = {};
+    size_t len = dce_error_text_w(status, buf);
+    if (!tt_poke_copy(out, buf, (len + 1) * sizeof(WCHAR))) return RPC_S_INVALID_ARG;
     return RPC_S_OK_LOCAL;
 }
 
@@ -464,10 +478,13 @@ static WINAPI LONG tt_DceErrorInqTextA(ULONG status, unsigned char *out)
 {
     if (!out) return RPC_S_INVALID_ARG;
     WCHAR w[256] = {};
-    LONG st = tt_DceErrorInqTextW(status, w);
-    if (st) return st;
+    dce_error_text_w(status, w);
     tt::U8 u(w);
-    snprintf((char *)out, 256, "%s", u.c_str() ? u.c_str() : "");
+    char buf[256] = {};
+    int n = snprintf(buf, sizeof(buf), "%s", u.c_str() ? u.c_str() : "");
+    size_t len = n > 0 ? ((size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1) : 0;
+    buf[len] = '\0';
+    if (!tt_poke_copy(out, buf, len + 1)) return RPC_S_INVALID_ARG;
     return RPC_S_OK_LOCAL;
 }
 
@@ -478,26 +495,31 @@ void tt_rpc_async_notify(void *as) { async_notify((RPC_ASYNC_STATE_ *)as); }
 DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uint8_t *types, const uint8_t *f, uint8_t *frame, bool varargs)
 {
     RPC_ASYNC_STATE_ *as = (RPC_ASYNC_STATE_ *)as_raw;
-    if (!as || !desc || !f || !tt_mem_writable(as, sizeof(*as)) || !tt_mem_readable(f, 2)) return RPC_S_INVALID_ARG;
+    uint8_t oi_flags = 0;
+    if (!as || !desc || !f || !tt_mem_writable(as, sizeof(*as)) || !tt_peek_u8(f + 1, &oi_flags)) return RPC_S_INVALID_ARG;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
         if (g_async_calls.count(as)) return RPC_S_INVALID_ASYNC_HANDLE;
     }
-    if (f[1] & 4 /* OI_OBJECT */) {
+    if (oi_flags & 4 /* OI_OBJECT */) {
         uint64_t r = tt_ndr_client_entry(desc, types, f, frame, varargs);
-        as->Lock = 0;
-        as->Reserved[0] = (LONG_PTR)r;
-        as->Reserved[1] = RPC_S_OK_LOCAL;
-        as->Reserved[2] = (LONG_PTR)sizeof(DWORD);
-        as->RuntimeInfo = as;
+        if (!tt_poke(&as->Lock, (LONG)0) ||
+            !tt_poke(&as->Reserved[0], (LONG_PTR)r) ||
+            !tt_poke(&as->Reserved[1], (LONG_PTR)RPC_S_OK_LOCAL) ||
+            !tt_poke(&as->Reserved[2], (LONG_PTR)sizeof(DWORD)) ||
+            !tt_poke(&as->RuntimeInfo, (void *)as))
+            return RPC_S_INVALID_ARG;
         async_notify(as);
         return 0;
     }
     async_drain_retired();
     auto *ac = new (std::nothrow) AsyncCall;
     if (!ac) return RPC_S_OUT_OF_MEMORY_;
-    ac->notif_type = as->NotificationType;
-    ac->notif_u = as->u;
+    if (!tt_peek_copy(&ac->notif_type, &as->NotificationType, sizeof(ac->notif_type)) ||
+        !tt_peek_copy(&ac->notif_u, &as->u, sizeof(ac->notif_u))) {
+        delete ac;
+        return RPC_S_INVALID_ARG;
+    }
     if (pipe2(ac->cancel_fd, O_CLOEXEC | O_NONBLOCK) != 0) { delete ac; return RPC_S_OUT_OF_MEMORY_; }
     if (ac->notif_type == 2 /* RpcNotificationTypeApc */ && ac->notif_u.APC.NotificationRoutine) {
         HANDLE h_proc = (HANDLE)(LONG_PTR)-1;
@@ -510,16 +532,59 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
     DWORD st = ndr::tt_ndr_async_client_start(desc, types, f, frame, varargs, &ac->ndr_state, &ac->conn);
     if (st) { delete ac; return st; }
     ac->as = as;
+    /* Keep g_async_calls publish, guest RPC_ASYNC_STATE writes, and worker spawn atomic w.r.t.
+     * TerminateThread; on failure drop refs via async_call_unref (never raw delete ac). */
+    HANDLE th = nullptr;
     bool inserted = false;
     bool oom = false;
+    bool poke_ok = false;
+    bool rollback_erased = false;
     {
-        tt::ScopedLock l(g_rpc_ext_lock);
-        if (g_async_calls.find(as) != g_async_calls.end()) {
-            inserted = false;
-        } else if (!rpc_map_can_insert(g_async_calls, 64u)) {
-            oom = true;
-        } else {
-            inserted = g_async_calls.emplace(as, ac).second;
+        tt::NoSuspend ns;
+        {
+            tt::ScopedLock l(g_rpc_ext_lock);
+            if (g_async_calls.find(as) != g_async_calls.end()) {
+                inserted = false;
+            } else if (!rpc_map_can_insert(g_async_calls, 64u)) {
+                oom = true;
+            } else {
+                inserted = g_async_calls.emplace(as, ac).second;
+            }
+        }
+        if (inserted) {
+            poke_ok = tt_poke(&as->Lock, (LONG)0) &&
+                      tt_poke(&as->Event, 0) &&
+                      tt_poke(&as->Reserved[0], (LONG_PTR)0) &&
+                      tt_poke(&as->Reserved[1], ASYNC_ST_PENDING) &&
+                      tt_poke(&as->Reserved[2], (LONG_PTR)sizeof(DWORD)) &&
+                      tt_poke(&as->RuntimeInfo, (void *)ac);
+            if (poke_ok) {
+                DWORD err = 0;
+                th = tt_thread_create_internal(128 << 10, async_recv_worker, ac, 0, nullptr, &err);
+            }
+            if (th) {
+                tt_handle_close(th);
+            } else {
+                {
+                    tt::ScopedLock l(g_rpc_ext_lock);
+                    auto it = g_async_calls.find(as);
+                    if (it != g_async_calls.end() && it->second == ac) {
+                        g_async_calls.erase(it);
+                        rollback_erased = true;
+                    }
+                }
+                void *nul = nullptr;
+                tt_poke(&as->RuntimeInfo, nul);
+                tt_poke(&as->Reserved[1], (LONG_PTR)0);
+                {
+                    tt::ScopedLock al(ac->lock);
+                    ac->wire_st = poke_ok ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ARG;
+                    ac->fault = 0;
+                    ac->completing = true;
+                    ac->worker_done = true;
+                    pthread_cond_broadcast(&ac->cv);
+                }
+            }
         }
     }
     if (oom || !inserted) {
@@ -528,27 +593,17 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
         delete ac;
         return oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ASYNC_HANDLE;
     }
-    as->Lock = 0;
-    as->Event = 0;
-    as->RuntimeInfo = ac;
-    as->Reserved[0] = 0;
-    as->Reserved[1] = ASYNC_ST_PENDING;
-    as->Reserved[2] = (LONG_PTR)sizeof(DWORD);
-    DWORD err = 0;
-    HANDLE th = tt_thread_create_internal(128 << 10, async_recv_worker, ac, 0, nullptr, &err);
     if (!th) {
-        {
-            tt::ScopedLock l(g_rpc_ext_lock);
-            g_async_calls.erase(as);
+        DWORD fail_st = poke_ok ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ARG;
+        if (rollback_erased) {
+            void *ndr_st = ac->ndr_state;
+            ac->ndr_state = nullptr;
+            if (ndr_st) ndr::tt_ndr_async_client_finish(ndr_st, fail_st, 0, nullptr, 0, nullptr);
+            async_call_unref(ac); /* drop map's ref */
         }
-        as->RuntimeInfo = nullptr;
-        as->Reserved[1] = 0;
-        ndr::tt_ndr_async_client_finish(ac->ndr_state, RPC_S_OUT_OF_MEMORY_, 0, nullptr, 0, nullptr);
-        ac->ndr_state = nullptr;
-        delete ac;
-        return RPC_S_OUT_OF_MEMORY_;
+        async_call_unref(ac); /* drop worker's ref (worker never started) */
+        return fail_st;
     }
-    tt_handle_close(th);
     return 0;
 }
 
@@ -1181,45 +1236,40 @@ static WINAPI LONG tt_RpcNetworkInqProtseqsW(RPC_PROTSEQ_VECTORW_ **out)
     }
     return RPC_S_OK_LOCAL;
 }
-static WINAPI LONG tt_RpcProtseqVectorFreeA(RPC_PROTSEQ_VECTORA_ **vec)
+static LONG rpc_protseq_vector_free_impl(void **vec, size_t protseq_off)
 {
     if (!vec || !tt_mem_writable(vec, sizeof(*vec))) return RPC_S_INVALID_ARG;
-    RPC_PROTSEQ_VECTORA_ *v = nullptr;
-    if (!tt_peek_copy(&v, vec, sizeof(v))) return RPC_S_INVALID_ARG;
+    void *v = nullptr;
+    if (!tt_peek_ptr(vec, &v)) return RPC_S_INVALID_ARG;
     if (v) {
         ULONG cnt = 0;
         size_t pbytes = 0, total = 0;
-        if (!tt_peek_copy(&cnt, &v->Count, sizeof(cnt)) ||
-            !tt::checked_mul((size_t)cnt, sizeof(v->Protseq[0]), &pbytes) ||
-            !tt::checked_add(offsetof(RPC_PROTSEQ_VECTORA_, Protseq), pbytes, &total) ||
+        if (!tt_peek_u32(v, &cnt) ||
+            !tt::checked_mul((size_t)cnt, sizeof(void *), &pbytes) ||
+            !tt::checked_add(protseq_off, pbytes, &total) ||
             !tt_mem_readable(v, total))
             return RPC_S_INVALID_ARG;
-        RPC_PROTSEQ_VECTORA_ *nul = nullptr;
+        void *nul = nullptr;
         if (!tt_poke(vec, nul)) return RPC_S_INVALID_ARG;
-        for (ULONG i = 0; i < cnt; i++) if (v->Protseq[i]) tt_heap_free(v->Protseq[i]);
+        uint8_t *base = (uint8_t *)v + protseq_off;
+        for (ULONG i = 0; i < cnt; i++) {
+            void *p = nullptr;
+            if (!tt_peek_ptr(base + (size_t)i * sizeof(void *), &p)) break;
+            if (p) tt_heap_free(p);
+        }
         tt_heap_free(v);
     }
     return RPC_S_OK_LOCAL;
 }
+static WINAPI LONG tt_RpcProtseqVectorFreeA(RPC_PROTSEQ_VECTORA_ **vec)
+{
+    static_assert(offsetof(RPC_PROTSEQ_VECTORA_, Count) == 0);
+    return rpc_protseq_vector_free_impl((void **)vec, offsetof(RPC_PROTSEQ_VECTORA_, Protseq));
+}
 static WINAPI LONG tt_RpcProtseqVectorFreeW(RPC_PROTSEQ_VECTORW_ **vec)
 {
-    if (!vec || !tt_mem_writable(vec, sizeof(*vec))) return RPC_S_INVALID_ARG;
-    RPC_PROTSEQ_VECTORW_ *v = nullptr;
-    if (!tt_peek_copy(&v, vec, sizeof(v))) return RPC_S_INVALID_ARG;
-    if (v) {
-        ULONG cnt = 0;
-        size_t pbytes = 0, total = 0;
-        if (!tt_peek_copy(&cnt, &v->Count, sizeof(cnt)) ||
-            !tt::checked_mul((size_t)cnt, sizeof(v->Protseq[0]), &pbytes) ||
-            !tt::checked_add(offsetof(RPC_PROTSEQ_VECTORW_, Protseq), pbytes, &total) ||
-            !tt_mem_readable(v, total))
-            return RPC_S_INVALID_ARG;
-        RPC_PROTSEQ_VECTORW_ *nul = nullptr;
-        if (!tt_poke(vec, nul)) return RPC_S_INVALID_ARG;
-        for (ULONG i = 0; i < cnt; i++) if (v->Protseq[i]) tt_heap_free(v->Protseq[i]);
-        tt_heap_free(v);
-    }
-    return RPC_S_OK_LOCAL;
+    static_assert(offsetof(RPC_PROTSEQ_VECTORW_, Count) == 0);
+    return rpc_protseq_vector_free_impl((void **)vec, offsetof(RPC_PROTSEQ_VECTORW_, Protseq));
 }
 
 static WINAPI LONG tt_RpcObjectSetType(const GUID *obj, const GUID *type)
