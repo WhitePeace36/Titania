@@ -48,6 +48,7 @@
 #include "util/guest_copy.h"
 #include "util/poll_eintr.h"
 #include "util/io_threads.h"
+#include "stack_room.h"
 extern bool tt_process_is_terminating(void);
 extern bool tt_process_only_exiter(void);
 #include <errno.h>
@@ -1345,16 +1346,43 @@ void tt_wait_q_push(tt_wait_q_hook *h, void (*cancel)(void *), void *ctx)
     __atomic_store_n(&me->wait_q, (void *)((uintptr_t)h | 2u), __ATOMIC_RELEASE);
     tt_nosuspend_leave();
 }
+static void wait_q_unlink(tt_thread *me, void *tagged)
+{
+    if (!me) return;
+    auto next_of = [](void *tptr) -> void ** {
+        void *raw = (void *)((uintptr_t)tptr & ~(uintptr_t)3);
+        if (*(void **)raw == nullptr) return &((tt_wait_q_hook *)raw)->outer;
+        if (*(void **)raw == (void *)(uintptr_t)1) return (void **)&((tt_sio_on *)raw)->prev;
+        return nullptr;
+    };
+    tt_nosuspend_enter();
+    void *cur = __atomic_load_n(&me->wait_q, __ATOMIC_ACQUIRE);
+    if (cur == tagged) {
+        void **np = next_of(cur);
+        __atomic_store_n(&me->wait_q, np ? *np : nullptr, __ATOMIC_RELEASE);
+    } else {
+        /* Interleaved pop (e.g. file_lock.cpp pushes wait_hook before tt_sio_on and pops wait_hook first). */
+        void *p = cur;
+        while (p && ((uintptr_t)p & 3) == 2) {
+            void **np = next_of(p);
+            if (!np) break;
+            if (*np == tagged) {
+                void **tnp = next_of(tagged);
+                *np = tnp ? *tnp : nullptr;
+                break;
+            }
+            p = *np;
+        }
+    }
+    tt_nosuspend_leave();
+}
 void tt_wait_q_pop(tt_wait_q_hook *h)
 {
     tt_thread *me = tt_thread_has_teb() ? tt_current() : nullptr;
-    if (!me) return;
-    tt_nosuspend_enter();
-    if (__atomic_load_n(&me->wait_q, __ATOMIC_ACQUIRE) == (void *)((uintptr_t)h | 2u))
-        __atomic_store_n(&me->wait_q, h->outer, __ATOMIC_RELEASE);
-    tt_nosuspend_leave();
+    wait_q_unlink(me, (void *)((uintptr_t)h | 2u));
 }
 
+void tt_sio_on_unlink(tt_sio_on *s);
 /* sync.cpp (cancel_wait, tt_wait_unwound): the thread this wait block belongs to was ended, or left the wait in a way of its own.
  * Off the port before its stack goes; a packet it was handed and did not take goes to the next waiter or to the head of the queue.
  * (Bug: the entry stayed, the next packet went into the ended thread's stack and was lost.) */
@@ -1364,6 +1392,14 @@ void tt_iocp_wait_cancel(void *block, void **outer)
         tt_wait_q_hook *h = (tt_wait_q_hook *)block;
         *outer = h->outer;
         if (h->cancel) h->cancel(h->ctx);
+        return;
+    }
+    if (*(void **)block == (void *)(uintptr_t)1) {
+        tt_sio_on *s = (tt_sio_on *)block;
+        *outer = (void *)s->prev;
+        s->o = nullptr;
+        s->prev = nullptr;
+        tt_sio_on_unlink(s);
         return;
     }
     waiter *w = (waiter *)block;
@@ -2870,8 +2906,9 @@ static void cancel_wait(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, bool dra
         syscall(SYS_futex, &cancel_seq, FUTEX_WAIT_PRIVATE, seq, &ts, NULL, 0);
     }
 }
+struct SioNode;
 static bool sio_cancel_on(tt_object *o);
-static tt_sio_on *sio_on_head;
+static SioNode *sio_on_head;
 static void sio_close_wait(tt_object *o);
 extern uint32_t tt_wah_notify_waiter_count;
 extern bool tt_wah_notify_cancel(tt_object *o, void *ov, tt_thread *only);
@@ -3012,6 +3049,7 @@ void tt_io_thread_exit(tt_thread *t)
     extern void tt_hid_thread_gone(uint64_t);
     extern void tt_xusb_thread_gone(uint64_t);
     extern void tt_ktm_thread_gone(uint64_t);
+    extern void tt_qwave_thread_gone(uint64_t);
     extern void tt_sock_cancel_thread(tt_thread *);
     extern void tt_pipe_thread_gone(tt_thread *);
     extern void tt_dirwatch_thread_gone(tt_thread *);
@@ -3038,6 +3076,7 @@ void tt_io_thread_exit(tt_thread *t)
     tt_hid_thread_gone(t->serial);
     tt_xusb_thread_gone(t->serial);
     tt_ktm_thread_gone(t->serial);
+    tt_qwave_thread_gone(t->serial);
 }
 static __attribute__((noinline)) WINAPI BOOL cancel_io_via_nt(void *fn, HANDLE h, OVERLAPPED_ *ov, bool ex)
 {
@@ -3349,13 +3388,55 @@ static bool sio_cancel(tt_thread *t, void *iosb)
     }
     return true;
 }
-/* the synchronous transfers that may block (tt_sio_on, nt_io.h); a handful at a time */
+/* the synchronous transfers that may block (tt_sio_on, nt_io.h); heap-pooled nodes keep guest stack addresses off
+ * sio_on_head so SetThreadContext/SEH/TerminateThread stack clobber or unmap can never corrupt the global list. */
+struct SioNode {
+    tt_object *o;
+    tt_thread *t;
+    tt_sio_on *owner;
+    SioNode *prev, *next;
+    SioNode *free_next;
+};
+static_assert(alignof(tt_sio_on) >= 4);
 static pthread_mutex_t sio_on_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t sio_out_cv = PTHREAD_COND_INITIALIZER;
 static uint32_t sio_out_waiters;
+static SioNode *sio_free_head;
 static inline void sio_out_wake_locked()
 {
     if (sio_out_waiters) pthread_cond_broadcast(&sio_out_cv);
+}
+static inline void sio_node_unlink_locked(SioNode *w)
+{
+    if (w->prev) w->prev->next = w->next;
+    else __atomic_store_n(&sio_on_head, w->next, __ATOMIC_RELEASE);
+    if (w->next) w->next->prev = w->prev;
+    w->o = nullptr;
+    w->t = nullptr;
+    w->owner = nullptr;
+    w->prev = w->next = nullptr;
+    w->free_next = sio_free_head;
+    sio_free_head = w;
+}
+static inline bool sio_addr_on_thread_stack(const tt_thread *t, uintptr_t addr)
+{
+    uint8_t *teb = t ? __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE) : nullptr;
+    if (teb) {
+        uintptr_t hi = *(const uintptr_t *)(teb + TEB_StackBase);
+        uintptr_t lo = *(const uintptr_t *)(teb + TEB_DeallocationStack);
+        if (!lo) lo = *(const uintptr_t *)(teb + TEB_StackLimit);
+        if (lo && hi) {
+            lo = tt_low_in_room(lo);
+            if (addr >= lo && addr < hi) return true;
+        }
+    }
+    uintptr_t slo = 0, shi = 0;
+    if (tt_syscall_stack_bounds(&slo, &shi) && addr >= slo && addr < shi) return true;
+#ifdef __x86_64__
+    uintptr_t nlo = 0, nhi = 0;
+    if (tt_ntb_stack_bounds(&nlo, &nhi) && addr >= nlo && addr < nhi) return true;
+#endif
+    return false;
 }
 /* until no other live thread is inside a synchronous transfer on o. No lock is held in the sleep. */
 void tt_sio_wait_out(tt_object *o)
@@ -3364,7 +3445,7 @@ void tt_sio_wait_out(tt_object *o)
     pthread_mutex_lock(&sio_on_lock);
     while (!tt_process_exiting && !tt_process_is_terminating() && !tt_process_only_exiter()) {
         bool in = false;
-        for (tt_sio_on *w = sio_on_head; w; w = w->next) {
+        for (SioNode *w = sio_on_head; w; w = w->next) {
             if (w->o != o || w->t == tt_current()) continue;
             if (!w->t || __atomic_load_n(&w->t->finished, __ATOMIC_ACQUIRE) ||
                 (w->t->tid > 0 && tt_thread_tid_stopped(w->t->tid, false)))
@@ -3393,37 +3474,70 @@ static void sio_close_wait(tt_object *o)
     }
     tt_sio_wait_out(o);
 }
-tt_sio_on::tt_sio_on(tt_object *obj) : o(obj), t(obj && tt_thread_has_teb() ? tt_current() : nullptr), prev(nullptr), next(nullptr)
+tt_sio_on::tt_sio_on(tt_object *obj) : o(nullptr), t(obj && tt_thread_has_teb() ? tt_current() : nullptr), prev(nullptr), next(nullptr)
 {
     if (!t) return;
-    tt::ScopedLock l(sio_on_lock);
-    next = sio_on_head;
-    if (next) next->prev = this;
-    sio_on_head = this;
+    SioNode *n = nullptr;
+    {
+        tt::ScopedLock l(sio_on_lock);
+        if (sio_free_head) { n = sio_free_head; sio_free_head = n->free_next; }
+    }
+    if (!n) {
+        n = new (std::nothrow) SioNode{};
+        if (!n) { t = nullptr; return; }
+    }
+    n->o = obj;
+    n->t = t;
+    n->owner = this;
+    n->prev = nullptr;
+    n->free_next = nullptr;
+    const bool stack_node = sio_addr_on_thread_stack(t, (uintptr_t)this);
+    tt_nosuspend_enter();
+    {
+        tt::ScopedLock l(sio_on_lock);
+        n->next = sio_on_head;
+        if (n->next) n->next->prev = n;
+        __atomic_store_n(&sio_on_head, n, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&next, (tt_sio_on *)n, __ATOMIC_RELEASE);
+    }
+    if (stack_node) {
+        o = (tt_object *)(uintptr_t)1;
+        prev = (tt_sio_on *)__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED);
+        __atomic_store_n(&t->wait_q, (void *)((uintptr_t)this | 2u), __ATOMIC_RELEASE);
+    }
+    tt_nosuspend_leave();
 }
 tt_sio_on::~tt_sio_on()
 {
-    if (!t) return;
-    tt::ScopedLock l(sio_on_lock);
-    if (prev) prev->next = next; else sio_on_head = next;
-    if (next) next->prev = prev;
-    sio_out_wake_locked();
+    if (o == (tt_object *)(uintptr_t)1) {
+        tt_nosuspend_enter();
+        tt_thread *me = tt_thread_has_teb() ? tt_current() : nullptr;
+        wait_q_unlink(me, (void *)((uintptr_t)this | 2u));
+        o = nullptr;
+        prev = nullptr;
+        tt_sio_on_unlink(this);
+        tt_nosuspend_leave();
+        return;
+    }
+    tt_sio_on_unlink(this);
 }
 void tt_sio_on_unlink(tt_sio_on *s)
 {
-    if (!s || !s->t) return;
+    if (!s || !__atomic_load_n(&s->t, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(sio_on_lock);
+    SioNode *target = (SioNode *)__atomic_load_n(&s->next, __ATOMIC_ACQUIRE);
     bool found = false;
-    for (tt_sio_on *w = sio_on_head; w; w = w->next) {
-        if (w == s) {
-            if (w->prev) w->prev->next = w->next; else sio_on_head = w->next;
-            if (w->next) w->next->prev = w->prev;
-            w->prev = w->next = nullptr;
-            found = true;
-            break;
+    if (target) {
+        for (SioNode *w = sio_on_head; w; w = w->next) {
+            if (w == target && w->owner == s) {
+                sio_node_unlink_locked(w);
+                found = true;
+                break;
+            }
         }
     }
-    s->t = nullptr;
+    __atomic_store_n(&s->next, (tt_sio_on *)nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->t, (tt_thread *)nullptr, __ATOMIC_RELEASE);
     if (found) sio_out_wake_locked();
 }
 /* a terminated thread's transfer: its stack goes, and with it the entry (bug: CancelIoEx said that it ended the read) */
@@ -3431,23 +3545,22 @@ static void sio_on_thread_gone(tt_thread *t)
 {
     if (!__atomic_load_n(&sio_on_head, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(sio_on_lock);
-    for (tt_sio_on *w = sio_on_head, *next; w; w = next) {
-        next = w->next;
+    bool any = false;
+    for (SioNode *w = sio_on_head, *nx; w; w = nx) {
+        nx = w->next;
         if (w->t != t) continue;
-        if (w->prev) w->prev->next = next; else sio_on_head = next;
-        if (next) next->prev = w->prev;
-        w->prev = w->next = nullptr;
-        w->t = nullptr;
+        sio_node_unlink_locked(w);
+        any = true;
     }
-    sio_out_wake_locked();
+    if (any) sio_out_wake_locked();
 }
 /* under the lock the waiter is still inside its transfer (its tt::SyncIo, if marked, is this one) */
 static bool sio_cancel_on(tt_object *o)
 {
     bool any = false;
     tt::ScopedLock l(sio_on_lock);
-    for (tt_sio_on *w = sio_on_head; w; w = w->next)
-        if (w->o == o && sio_cancel(w->t, nullptr)) any = true;
+    for (SioNode *w = sio_on_head; w; w = w->next)
+        if (w->o == o && w->t && sio_cancel(w->t, nullptr)) any = true;
     return any;
 }
 /* STATUS_INVALID_HANDLE, STATUS_ACCESS_DENIED (no THREAD_TERMINATE), STATUS_NOT_FOUND (nothing synchronous pending), 0 */

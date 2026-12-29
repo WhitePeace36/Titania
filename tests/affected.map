@@ -20867,3 +20867,9 @@ tests/test_h32_p285_comdat_1440.c     ^test_h32_p285_comdat_1440\b
 src/util/readdir.h                    ^test_h32_p3_readdir_1440\b
 src/taskschd.cpp                      ^test_h32_p3_readdir_1440\b
 tests/test_h32_p3_readdir_1440.c      ^test_h32_p3_readdir_1440\b
+
+# test_p0_iocp_qwave_rgn_1440: P0 sio_on_head SioNode/wait_q unwind, H32-CIO-04 tt_qwave_thread_gone, ExtCreateRegion LastError parity
+src/iocp.cpp                          ^test_p0_iocp_qwave_rgn_1440\b
+src/qwave.cpp                         ^test_p0_iocp_qwave_rgn_1440\b
+src/gdi_region.cpp                    ^test_p0_iocp_qwave_rgn_1440\b
+tests/test_p0_iocp_qwave_rgn_1440.c   ^test_p0_iocp_qwave_rgn_1440\b

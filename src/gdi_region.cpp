@@ -417,7 +417,8 @@ static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void
     DWORD n = hdr.nCount;
     size_t rbytes = 0;
     if (!tt::checked_mul((size_t)n, sizeof(RECT), &rbytes) || n > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    if (n && !tt_mem_readable(rc, rbytes)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    /* Win11 26100 (own-tests/table.tsv:wave_980.c:136): unreadable rectangle array returns NULL leaving LastError unchanged */
+    if (n && !tt_mem_readable(rc, rbytes)) return nullptr;
     if (n > 64 && !tt::can_alloc_hw(rbytes)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     tt::guest_array<RECT, 64> rects(n);
     if (!rects.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }

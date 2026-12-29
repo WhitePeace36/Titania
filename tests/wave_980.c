@@ -135,10 +135,11 @@ static void test_poly_bounds(void)
 /* ---- 5. ExtCreateRegion huge count & unreadable rects ---- */
 static void test_extcreateregion_bounds(void)
 {
+    /* Win11 26100 (own-tests/table.tsv:wave_980.c:136): huge unreadable nCount returns NULL leaving LastError unchanged */
     RGNDATAHEADER hdr = { sizeof(RGNDATAHEADER), RDH_RECTANGLES, 0x02000000u, 0, { 0, 0, 10, 10 } };
     SetLastError(0);
     HRGN r = ExtCreateRegion(NULL, 0xFFFFFFFFu, (const RGNDATA *)&hdr);
-    CHECK(r == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY, "ExtCreateRegion huge nCount should fail OOM (le=%lu)", (unsigned long)GetLastError());
+    CHECK(r == NULL && GetLastError() == 0, "ExtCreateRegion huge unreadable nCount should fail leaving LastError=0 (le=%lu)", (unsigned long)GetLastError());
 
     /* Header right before a NOACCESS guard page with nCount=1000 */
     BYTE *mem = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

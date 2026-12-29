@@ -74,6 +74,7 @@ struct tracked_addr {
 struct pending_notify {
     DWORD flow_id;
     void *ov;
+    uint64_t issuer;
 };
 struct member { SOCKET s; uint64_t serial; int old; };
 struct flow {
@@ -95,6 +96,7 @@ struct qos {
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
 tt_completing completing;
+uint32_t pending_active;   /* atomic: pending or in-flight completing QOSNotifyFlow requests (fast path for tt_qwave_thread_gone) */
 std::vector<qos *> handles;
 uintptr_t handle_seq;   /* lock: handles are counted, never reused (review 117 L9: the heap pointer was the handle, so a
                          * closed one could name a later handle allocated at the same address) */
@@ -213,6 +215,7 @@ static WINAPI BOOL tt_QOSCloseHandle(HANDLE h)
         for (pending_notify &pn : pend)
             tt_overlapped_complete(nullptr, pn.ov, 0xC0000120u /* STATUS_CANCELLED */, 0, false);
         tt::ScopedLock g(lock);
+        __atomic_sub_fetch(&pending_active, (uint32_t)pend.size(), __ATOMIC_SEQ_CST);
         completing.end(&cv);
         completing.wait(&cv, &lock);
     }
@@ -299,13 +302,14 @@ static WINAPI BOOL tt_QOSRemoveSocketFromFlow(HANDLE h, SOCKET s, DWORD flow_id,
             if (removed) break;
         }
         if (removed && !cancel_ovs.empty()) completing.begin();
-        else if (removed) completing.wait(&cv, &lock);
+        else completing.wait(&cv, &lock);
     }
     if (!removed) { tt_set_last_error(ERROR_NOT_FOUND); return FALSE; }
     if (!cancel_ovs.empty()) {
         for (void *ov : cancel_ovs)
             tt_overlapped_complete(nullptr, ov, 0xC0000120u /* STATUS_CANCELLED */, 0, false);
         tt::ScopedLock g(lock);
+        __atomic_sub_fetch(&pending_active, (uint32_t)cancel_ovs.size(), __ATOMIC_SEQ_CST);
         completing.end(&cv);
         completing.wait(&cv, &lock);
     }
@@ -492,7 +496,8 @@ static WINAPI BOOL tt_QOSNotifyFlow(HANDLE h, DWORD flow_id, int op, ULONG *size
         if (!insuff && op == NTF_CONGESTED) {
             tt_overlapped_start(ov);
             tt_ov_store(ov, 0x103u /* STATUS_PENDING */, 0);
-            q->pending.push_back(pending_notify{ flow_id, ov });
+            q->pending.push_back(pending_notify{ flow_id, ov, tt_issuer() });
+            __atomic_add_fetch(&pending_active, 1u, __ATOMIC_SEQ_CST);
             tt_set_last_error(ERROR_IO_PENDING);
             return FALSE;
         }
@@ -570,10 +575,40 @@ static WINAPI BOOL tt_QOSCancel(HANDLE h, void *ov)
     tt_overlapped_complete(nullptr, ov, 0xC0000120u /* STATUS_CANCELLED */, 0, false);
     {
         tt::ScopedLock g(lock);
+        __atomic_sub_fetch(&pending_active, 1u, __ATOMIC_SEQ_CST);
         completing.end(&cv);
         completing.wait(&cv, &lock);
     }
     return TRUE;
+}
+
+/* H32-CIO-04: cancel and drain pending QOSNotifyFlow OVERLAPPED requests issued by a dying thread
+ * before its stack/OVERLAPPED can be freed (called from iocp.cpp tt_io_thread_exit). */
+void tt_qwave_thread_gone(uint64_t serial)
+{
+    if (!serial || !__atomic_load_n(&pending_active, __ATOMIC_SEQ_CST)) return;
+    std::vector<void *> cancel_ovs;
+    {
+        tt::ScopedLock g(lock);
+        for (qos *q : handles) {
+            for (size_t i = q->pending.size(); i-- > 0; ) {
+                if (q->pending[i].issuer == serial) {
+                    cancel_ovs.push_back(q->pending[i].ov);
+                    q->pending.erase(q->pending.begin() + (long)i);
+                }
+            }
+        }
+        if (!cancel_ovs.empty()) completing.begin();
+        else completing.wait(&cv, &lock);
+    }
+    if (!cancel_ovs.empty()) {
+        for (void *ov : cancel_ovs)
+            tt_overlapped_complete(nullptr, ov, 0xC0000120u /* STATUS_CANCELLED */, 0, false);
+        tt::ScopedLock g(lock);
+        __atomic_sub_fetch(&pending_active, (uint32_t)cancel_ovs.size(), __ATOMIC_SEQ_CST);
+        completing.end(&cv);
+        completing.wait(&cv, &lock);
+    }
 }
 
 static WINAPI DWORD tt_QDLHPathDiagnostics(HANDLE h, void *path_info, DWORD flags, void *diag_out, void *overlapped)
