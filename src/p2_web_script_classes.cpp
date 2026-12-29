@@ -785,6 +785,17 @@ struct SelfPinS {
     SelfPinS &operator=(const SelfPinS &) = delete;
 };
 
+struct BstrGuard {
+    BSTR b = nullptr;
+    tt::UnwindUndo u;
+    __attribute__((always_inline)) BstrGuard()
+        : u(nullptr, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); }) {}
+    __attribute__((always_inline)) void set(BSTR x) { b = x; u.held(x); }
+    __attribute__((always_inline)) ~BstrGuard() { u.end(); if (b) tt_SysFreeString(b); }
+    BstrGuard(const BstrGuard &) = delete;
+    BstrGuard &operator=(const BstrGuard &) = delete;
+};
+
 static inline void free_excepinfo_bstrs(EXCEPINFO &ei)
 {
     if (ei.bstrSource) { tt_SysFreeString(ei.bstrSource); ei.bstrSource = nullptr; }
@@ -1382,14 +1393,12 @@ public:
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
     {
         if (!rgVar) return E_POINTER;
-        if (pCeltFetched) {
-            if (!tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
-            *pCeltFetched = 0;
-        }
-        if (celt == 0) return S_OK;
+        if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgVar, bytes))
+        if (celt > 0 && (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgVar, bytes)))
             return E_POINTER;
+        if (pCeltFetched) *pCeltFetched = 0;
+        if (celt == 0) return S_OK;
 
         /* Snapshot raw VARIANTs under lock? No — items_ is immutable once constructed, only pos_ mutates! */
         SelfPinS<VariantEnum> self_pin(this);
@@ -1401,17 +1410,57 @@ public:
         pos_ += take;
         pthread_mutex_unlock(&mu_);
 
-        ULONG copied = 0;
+        if (take == 0) return S_FALSE;
+        auto rollback_pos = [&]() {
+            pthread_mutex_lock(&mu_);
+            if (pos_ == start + take) pos_ = start;
+            pthread_mutex_unlock(&mu_);
+        };
+        auto *staged = new (std::nothrow) OwnedVarVec();
+        if (!staged || !tt::try_vec_grow(staged->v, take)) {
+            delete staged;
+            rollback_pos();
+            return E_OUTOFMEMORY;
+        }
+        tt::UnwindUndo staged_u(staged, OwnedVarVec::destroy);
         for (ULONG i = 0; i < take; i++) {
-            tt_VariantInit(&rgVar[i]);
-            if (tt_VariantCopy(&rgVar[i], &items_[start + i]) < 0) {
-                for (ULONG j = 0; j < copied; j++) tt_VariantClear(&rgVar[j]);
+            VARIANT tmp;
+            tt_VariantInit(&tmp);
+            if (tt_VariantCopy(&tmp, &items_[start + i]) < 0) {
+                rollback_pos();
+                while (!staged->v.empty()) {
+                    VARIANT d = staged->v.back();
+                    staged->v.pop_back();
+                    tt_VariantClear(&d);
+                }
+                staged_u.end();
+                delete staged;
                 return E_OUTOFMEMORY;
             }
-            copied++;
+            staged->v.push_back(tmp);
         }
-        if (pCeltFetched) *pCeltFetched = copied;
-        return (copied == celt) ? S_OK : S_FALSE;
+        size_t copy_bytes = (size_t)take * sizeof(VARIANT);
+        bool ok = tt_mem_writable(rgVar, copy_bytes) &&
+                  (!pCeltFetched || tt_mem_writable(pCeltFetched, sizeof(ULONG)));
+        if (ok && pCeltFetched && !p2s_poke(pCeltFetched, take)) ok = false;
+        if (ok && !tt_probe_poke_copy(rgVar, staged->v.data(), copy_bytes)) {
+            if (pCeltFetched) p2s_poke(pCeltFetched, (ULONG)0);
+            ok = false;
+        }
+        if (!ok) {
+            rollback_pos();
+            while (!staged->v.empty()) {
+                VARIANT d = staged->v.back();
+                staged->v.pop_back();
+                tt_VariantClear(&d);
+            }
+            staged_u.end();
+            delete staged;
+            return E_POINTER;
+        }
+        staged_u.end();
+        delete staged;
+        return (take == celt) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {
@@ -1599,29 +1648,70 @@ static HRESULT disp_arg_bool(DISPPARAMS *p, UINT idx, VARIANT_BOOL *out_v)
     return (HRESULT)0x80020005u; /* DISP_E_TYPEMISMATCH */
 }
 
+static HRESULT disp_set_variant(VARIANT *res, const VARIANT &v, HRESULT hr)
+{
+    if (hr >= 0 && res) {
+        if (tt_probe_poke_copy(res, &v, sizeof(VARIANT))) return hr;
+        VARIANT tmp = v;
+        tt_VariantClear(&tmp);
+        return E_POINTER;
+    }
+    VARIANT tmp = v;
+    tt_VariantClear(&tmp);
+    return hr;
+}
+
 static HRESULT disp_set_bstr(VARIANT *res, BSTR b, HRESULT hr)
 {
-    if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = b; }
-    else if (b) tt_SysFreeString(b);
+    if (hr >= 0 && res) {
+        VARIANT rv;
+        tt_VariantInit(&rv);
+        rv.vt = VT_BSTR;
+        rv.bstrVal = b;
+        if (tt_probe_poke_copy(res, &rv, sizeof(rv))) return hr;
+        if (b) tt_SysFreeString(b);
+        return E_POINTER;
+    }
+    if (b) tt_SysFreeString(b);
     return hr;
 }
 
 static HRESULT disp_set_i4(VARIANT *res, LONG v, HRESULT hr)
 {
-    if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = v; }
+    if (hr >= 0 && res) {
+        VARIANT rv;
+        tt_VariantInit(&rv);
+        rv.vt = VT_I4;
+        rv.lVal = v;
+        return tt_probe_poke_copy(res, &rv, sizeof(rv)) ? hr : E_POINTER;
+    }
     return hr;
 }
 
 static HRESULT disp_set_bool(VARIANT *res, VARIANT_BOOL v, HRESULT hr)
 {
-    if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = v; }
+    if (hr >= 0 && res) {
+        VARIANT rv;
+        tt_VariantInit(&rv);
+        rv.vt = VT_BOOL;
+        rv.boolVal = v;
+        return tt_probe_poke_copy(res, &rv, sizeof(rv)) ? hr : E_POINTER;
+    }
     return hr;
 }
 
 static HRESULT disp_set_disp(VARIANT *res, IDispatch *d, HRESULT hr)
 {
-    if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = d; }
-    else if (d) d->Release();
+    if (hr >= 0 && res) {
+        VARIANT rv;
+        tt_VariantInit(&rv);
+        rv.vt = VT_DISPATCH;
+        rv.pdispVal = d;
+        if (tt_probe_poke_copy(res, &rv, sizeof(rv))) return hr;
+        if (d) d->Release();
+        return E_POINTER;
+    }
+    if (d) d->Release();
     return hr;
 }
 
@@ -1636,8 +1726,16 @@ static HRESULT disp_set_list(VARIANT *res, IDispatch *d, HRESULT hr, WORD flags,
 
 static HRESULT disp_set_unk(VARIANT *res, IUnknown *u, HRESULT hr)
 {
-    if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_UNKNOWN; res->punkVal = u; }
-    else if (u) u->Release();
+    if (hr >= 0 && res) {
+        VARIANT rv;
+        tt_VariantInit(&rv);
+        rv.vt = VT_UNKNOWN;
+        rv.punkVal = u;
+        if (tt_probe_poke_copy(res, &rv, sizeof(rv))) return hr;
+        if (u) u->Release();
+        return E_POINTER;
+    }
+    if (u) u->Release();
     return hr;
 }
 
@@ -1989,45 +2087,97 @@ class DictionaryObj final : public IDictionary_ {
         HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
         {
             if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
+            size_t need = 0;
+            if (celt > 0 && (!rgVar || !tt::checked_mul((size_t)celt, sizeof(VARIANT), &need) || !tt_mem_writable(rgVar, need)))
+                return E_POINTER;
             if (pCeltFetched) *pCeltFetched = 0;
             if (celt == 0) return S_OK;
-            size_t need = 0;
-            if (!rgVar || !tt::checked_mul((size_t)celt, sizeof(VARIANT), &need) || !tt_mem_writable(rgVar, need))
-                return E_POINTER;
-            std::vector<VarBox> batch;
-            batch.reserve(std::min<ULONG>(celt, 64));
+            auto *held = new (std::nothrow) std::vector<VarBox>();
+            if (!held) return E_OUTOFMEMORY;
+            uint64_t orig_seq = 0, new_seq = 0;
+            bool orig_end = false, new_end = false, oom = false;
             pthread_mutex_lock(&emu_);
+            orig_seq = last_seq_;
+            orig_end = at_end_;
             if (!at_end_) {
                 pthread_mutex_lock(&dict_->mu_);
                 for (const Entry &e : dict_->entries_) {
                     if (e.seq > last_seq_) {
-                        batch.push_back(e.key);
+                        if (!tt::try_vec_grow(*held, held->size() + 1)) { oom = true; break; }
+                        held->push_back(e.key);
                         last_seq_ = e.seq;
-                        if (batch.size() == celt) break;
+                        if (held->size() == celt) break;
                     }
                 }
-                if (batch.size() < celt) at_end_ = true;
+                if (!oom && held->size() < celt) at_end_ = true;
                 pthread_mutex_unlock(&dict_->mu_);
             }
+            if (oom) { last_seq_ = orig_seq; at_end_ = orig_end; }
+            new_seq = last_seq_;
+            new_end = at_end_;
             pthread_mutex_unlock(&emu_);
+            if (oom) { delete held; return E_OUTOFMEMORY; }
+
             SelfPinS<LiveEnum> self_pin(this);
             tt::CallRefs refs;
-            auto *held = new (std::nothrow) std::vector<VarBox>(std::move(batch));
-            if (!held) return E_OUTOFMEMORY;
             refs.hold(held, [](void *x) { delete static_cast<std::vector<VarBox> *>(x); });
-            ULONG copied = 0;
+            if (held->empty()) return S_FALSE;
+            auto rollback_cursor = [&]() {
+                pthread_mutex_lock(&emu_);
+                if (last_seq_ == new_seq && at_end_ == new_end) {
+                    last_seq_ = orig_seq;
+                    at_end_ = orig_end;
+                }
+                pthread_mutex_unlock(&emu_);
+            };
+            auto *staged = new (std::nothrow) OwnedVarVec();
+            if (!staged || !tt::try_vec_grow(staged->v, held->size())) {
+                delete staged;
+                rollback_cursor();
+                return E_OUTOFMEMORY;
+            }
+            tt::UnwindUndo staged_u(staged, OwnedVarVec::destroy);
             for (const VarBox &b : *held) {
-                tt_VariantInit(&rgVar[copied]);
+                VARIANT tmp;
+                tt_VariantInit(&tmp);
                 if (b) {
-                    HRESULT hr = tt_VariantCopy(&rgVar[copied], &b->v);
+                    HRESULT hr = tt_VariantCopy(&tmp, &b->v);
                     if (hr < 0) {
-                        for (ULONG j = 0; j < copied; ++j) tt_VariantClear(&rgVar[j]);
+                        rollback_cursor();
+                        while (!staged->v.empty()) {
+                            VARIANT d = staged->v.back();
+                            staged->v.pop_back();
+                            tt_VariantClear(&d);
+                        }
+                        staged_u.end();
+                        delete staged;
                         return hr;
                     }
                 }
-                ++copied;
+                staged->v.push_back(tmp);
             }
-            if (pCeltFetched) *pCeltFetched = copied;
+            ULONG copied = (ULONG)staged->v.size();
+            size_t copy_bytes = (size_t)copied * sizeof(VARIANT);
+            bool ok = tt_mem_writable(rgVar, copy_bytes) &&
+                      (!pCeltFetched || tt_mem_writable(pCeltFetched, sizeof(ULONG)));
+            if (ok && pCeltFetched && !p2s_poke(pCeltFetched, copied)) ok = false;
+            if (ok && !tt_probe_poke_copy(rgVar, staged->v.data(), copy_bytes)) {
+                if (pCeltFetched) p2s_poke(pCeltFetched, (ULONG)0);
+                ok = false;
+            }
+            if (!ok) {
+                rollback_cursor();
+                while (!staged->v.empty()) {
+                    VARIANT d = staged->v.back();
+                    staged->v.pop_back();
+                    tt_VariantClear(&d);
+                }
+                staged_u.end();
+                delete staged;
+                return E_POINTER;
+            }
+            staged_u.end();
+            delete staged;
             return (copied == celt) ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Skip(ULONG celt) override
@@ -2195,12 +2345,18 @@ public:
         DISPPARAMS one;
         disp_snapshot(p, one);
         if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
+        VARIANT args_snap[4];
         if (p->cArgs > 0) {
             size_t ab = 0;
             if (!p->rgvarg || !tt::checked_mul((size_t)p->cArgs, sizeof(VARIANT), &ab) || !tt_mem_readable(p->rgvarg, ab))
                 return E_INVALIDARG;
+            if (p->cArgs <= 4) {
+                if (!tt_probe_peek_copy(args_snap, p->rgvarg, ab)) return E_INVALIDARG;
+                one.rgvarg = args_snap;
+            }
         }
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        SelfPinS<DictionaryObj> self_pin(this);
         HRESULT hr = DISP_E_MEMBERNOTFOUND;
         switch (id) {
         case 0: /* Item */
@@ -2220,14 +2376,14 @@ public:
         case 2: /* Count */ {
             LONG c = 0;
             hr = get_Count(&c);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = c; }
+            hr = disp_set_i4(res, c, hr);
             break;
         }
         case 3: /* Exists */ {
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             VARIANT_BOOL exv = VARIANT_FALSE;
             hr = Exists(&p->rgvarg[0], &exv);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = exv; }
+            hr = disp_set_bool(res, exv, hr);
             break;
         }
         case 4: /* Items */
@@ -2258,7 +2414,7 @@ public:
             if (res) {
                 LONG m = 0;
                 hr = get_CompareMode(&m);
-                if (hr >= 0) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = m; }
+                hr = disp_set_i4(res, m, hr);
                 break;
             }
             return S_OK;
@@ -2270,7 +2426,7 @@ public:
             if (res) {
                 IUnknown *en = nullptr;
                 hr = _NewEnum(&en);
-                if (hr >= 0) { tt_VariantInit(res); res->vt = VT_UNKNOWN; res->punkVal = en; }
+                hr = disp_set_unk(res, en, hr);
                 break;
             }
             return S_OK;
@@ -2279,9 +2435,10 @@ public:
         }
         /* Windows IDispatch::Invoke wraps Scripting.Dictionary COM errors (0x800Axxxx) in DISP_E_EXCEPTION. */
         if (hr < 0 && ((DWORD)hr & 0xFFFF0000u) == 0x800A0000u) {
-            if (ex && tt_mem_writable(ex, sizeof(EXCEPINFO))) {
-                memset(ex, 0, sizeof(EXCEPINFO));
-                ex->scode = hr;
+            if (ex) {
+                EXCEPINFO ei{};
+                ei.scode = hr;
+                p2s_poke(ex, ei);
             }
             return (HRESULT)0x80020009 /* DISP_E_EXCEPTION */;
         }
@@ -4539,18 +4696,26 @@ public:
         DISPPARAMS one;
         disp_snapshot(p, one);
         if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
+        VARIANT args_snap[4];
         if (p->cArgs > 0) {
             size_t ab = 0;
             if (!p->rgvarg || !tt::checked_mul((size_t)p->cArgs, sizeof(VARIANT), &ab) || !tt_mem_readable(p->rgvarg, ab))
                 return E_INVALIDARG;
+            if (p->cArgs <= 4) {
+                if (!tt_probe_peek_copy(args_snap, p->rgvarg, ab)) return E_INVALIDARG;
+                one.rgvarg = args_snap;
+            }
         }
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        auto arg_bstr = [&](UINT idx, BSTR *out) -> HRESULT {
+        SelfPinS<FileSystemObjectObj> self_pin(this);
+        auto arg_bstr = [&](UINT idx, BstrGuard &out) -> HRESULT {
             std::u16string s;
             HRESULT hr = variant_to_u16(&p->rgvarg[idx], &s);
             if (hr < 0) return hr;
-            *out = alloc_bstr(s);
-            return *out ? S_OK : E_OUTOFMEMORY;
+            BSTR b = alloc_bstr(s);
+            if (!b) return E_OUTOFMEMORY;
+            out.set(b);
+            return S_OK;
         };
         auto arg_bool = [&](UINT idx, VARIANT_BOOL *out, bool optional = false) -> HRESULT {
             VARIANT src;
@@ -4578,55 +4743,39 @@ public:
         };
         auto ret_bstr_fn = [&](HRESULT (WINAPI FileSystemObjectObj::*fn)(BSTR, BSTR *)) -> HRESULT {
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            BSTR a0 = nullptr;
-            HRESULT hr = arg_bstr(0, &a0);
+            BstrGuard a0;
+            HRESULT hr = arg_bstr(0, a0);
             if (hr < 0) return hr;
             BSTR out = nullptr;
-            hr = (this->*fn)(a0, &out);
-            tt_SysFreeString(a0);
-            if (hr >= 0) {
-                if (res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = out; }
-                else tt_SysFreeString(out);
-            }
-            return hr;
+            hr = (this->*fn)(a0.b, &out);
+            return disp_set_bstr(res, out, hr);
         };
         auto ret_bool_fn = [&](HRESULT (WINAPI FileSystemObjectObj::*fn)(BSTR, VARIANT_BOOL *)) -> HRESULT {
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            BSTR a0 = nullptr;
-            HRESULT hr = arg_bstr(0, &a0);
+            BstrGuard a0;
+            HRESULT hr = arg_bstr(0, a0);
             if (hr < 0) return hr;
             VARIANT_BOOL b = VARIANT_FALSE;
-            hr = (this->*fn)(a0, &b);
-            tt_SysFreeString(a0);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = b; }
-            return hr;
+            hr = (this->*fn)(a0.b, &b);
+            return disp_set_bool(res, b, hr);
         };
         switch (id) {
         case 0x2710: /* BuildPath */ {
             if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-            BSTR a0 = nullptr, a1 = nullptr;
-            HRESULT hr = arg_bstr(1, &a0);
-            if (hr >= 0) hr = arg_bstr(0, &a1);
-            if (hr < 0) { tt_SysFreeString(a0); tt_SysFreeString(a1); return hr; }
+            BstrGuard a0, a1;
+            HRESULT hr = arg_bstr(1, a0);
+            if (hr >= 0) hr = arg_bstr(0, a1);
+            if (hr < 0) return hr;
             BSTR out = nullptr;
-            hr = BuildPath(a0, a1, &out);
-            tt_SysFreeString(a0); tt_SysFreeString(a1);
-            if (hr >= 0) {
-                if (res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = out; }
-                else tt_SysFreeString(out);
-            }
-            return hr;
+            hr = BuildPath(a0.b, a1.b, &out);
+            return disp_set_bstr(res, out, hr);
         }
         case 0x2712: return ret_bstr_fn(&FileSystemObjectObj::GetAbsolutePathName);
         case 0x2713: /* GetTempName */ {
             if (p->cArgs != 0) return DISP_E_BADPARAMCOUNT_;
             BSTR out = nullptr;
             HRESULT hr = GetTempName(&out);
-            if (hr >= 0) {
-                if (res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = out; }
-                else tt_SysFreeString(out);
-            }
-            return hr;
+            return disp_set_bstr(res, out, hr);
         }
         case 0x2714: return ret_bstr_fn(&FileSystemObjectObj::GetDriveName);
         case 0x2715: return ret_bstr_fn(&FileSystemObjectObj::GetParentFolderName);
@@ -4640,42 +4789,27 @@ public:
         }
         case 0x271b: /* GetDrive */ {
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            BSTR a0 = nullptr; HRESULT hr = arg_bstr(0, &a0);
+            BstrGuard a0; HRESULT hr = arg_bstr(0, a0);
             if (hr < 0) return hr;
             IDrive_ *d = nullptr;
-            hr = GetDrive(a0, &d);
-            tt_SysFreeString(a0);
-            if (hr >= 0) {
-                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = d; }
-                else if (d) d->Release();
-            }
-            return hr;
+            hr = GetDrive(a0.b, &d);
+            return disp_set_disp(res, d, hr);
         }
         case 0x271c: /* GetFile */ {
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            BSTR a0 = nullptr; HRESULT hr = arg_bstr(0, &a0);
+            BstrGuard a0; HRESULT hr = arg_bstr(0, a0);
             if (hr < 0) return hr;
             IFile_ *f = nullptr;
-            hr = GetFile(a0, &f);
-            tt_SysFreeString(a0);
-            if (hr >= 0) {
-                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = f; }
-                else if (f) f->Release();
-            }
-            return hr;
+            hr = GetFile(a0.b, &f);
+            return disp_set_disp(res, f, hr);
         }
         case 0x271d: /* GetFolder */ {
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            BSTR a0 = nullptr; HRESULT hr = arg_bstr(0, &a0);
+            BstrGuard a0; HRESULT hr = arg_bstr(0, a0);
             if (hr < 0) return hr;
             IFolder_ *f = nullptr;
-            hr = GetFolder(a0, &f);
-            tt_SysFreeString(a0);
-            if (hr >= 0) {
-                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = f; }
-                else if (f) f->Release();
-            }
-            return hr;
+            hr = GetFolder(a0.b, &f);
+            return disp_set_disp(res, f, hr);
         }
         case 0x271e: /* GetSpecialFolder */ {
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
@@ -4683,11 +4817,7 @@ public:
             if (hr < 0) return hr;
             IFolder_ *f = nullptr;
             hr = GetSpecialFolder(sf, &f);
-            if (hr >= 0) {
-                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = f; }
-                else if (f) f->Release();
-            }
-            return hr;
+            return disp_set_disp(res, f, hr);
         }
         case 0x271f: return ret_bool_fn(&FileSystemObjectObj::DriveExists);
         case 0x2720: return ret_bool_fn(&FileSystemObjectObj::FileExists);
@@ -4695,82 +4825,61 @@ public:
         case 0x4b0: /* DeleteFile */
         case 0x4b1: /* DeleteFolder */ {
             if (p->cArgs < 1 || p->cArgs > 2) return DISP_E_BADPARAMCOUNT_;
-            BSTR a0 = nullptr; VARIANT_BOOL force = VARIANT_FALSE;
-            HRESULT hr = arg_bstr(p->cArgs - 1, &a0);
+            BstrGuard a0; VARIANT_BOOL force = VARIANT_FALSE;
+            HRESULT hr = arg_bstr(p->cArgs - 1, a0);
             if (hr >= 0 && p->cArgs == 2) hr = arg_bool(0, &force, true);
-            if (hr < 0) { tt_SysFreeString(a0); return hr; }
-            hr = (id == 0x4b0) ? DeleteFile(a0, force) : DeleteFolder(a0, force);
-            tt_SysFreeString(a0);
-            return hr;
+            if (hr < 0) return hr;
+            return (id == 0x4b0) ? DeleteFile(a0.b, force) : DeleteFolder(a0.b, force);
         }
         case 0x4b2: /* CopyFile */
         case 0x4b3: /* CopyFolder */ {
             if (p->cArgs < 2 || p->cArgs > 3) return DISP_E_BADPARAMCOUNT_;
-            BSTR s = nullptr, d = nullptr; VARIANT_BOOL ov = VARIANT_TRUE;
-            HRESULT hr = arg_bstr(p->cArgs - 1, &s);
-            if (hr >= 0) hr = arg_bstr(p->cArgs - 2, &d);
+            BstrGuard s, d; VARIANT_BOOL ov = VARIANT_TRUE;
+            HRESULT hr = arg_bstr(p->cArgs - 1, s);
+            if (hr >= 0) hr = arg_bstr(p->cArgs - 2, d);
             if (hr >= 0 && p->cArgs == 3) hr = arg_bool(0, &ov, true);
-            if (hr < 0) { tt_SysFreeString(s); tt_SysFreeString(d); return hr; }
-            hr = (id == 0x4b2) ? CopyFile(s, d, ov) : CopyFolder(s, d, ov);
-            tt_SysFreeString(s); tt_SysFreeString(d);
-            return hr;
+            if (hr < 0) return hr;
+            return (id == 0x4b2) ? CopyFile(s.b, d.b, ov) : CopyFolder(s.b, d.b, ov);
         }
         case 0x4b4: /* MoveFile */
         case 0x4b5: /* MoveFolder */ {
             if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-            BSTR s = nullptr, d = nullptr;
-            HRESULT hr = arg_bstr(1, &s);
-            if (hr >= 0) hr = arg_bstr(0, &d);
-            if (hr < 0) { tt_SysFreeString(s); tt_SysFreeString(d); return hr; }
-            hr = (id == 0x4b4) ? MoveFile(s, d) : MoveFolder(s, d);
-            tt_SysFreeString(s); tt_SysFreeString(d);
-            return hr;
+            BstrGuard s, d;
+            HRESULT hr = arg_bstr(1, s);
+            if (hr >= 0) hr = arg_bstr(0, d);
+            if (hr < 0) return hr;
+            return (id == 0x4b4) ? MoveFile(s.b, d.b) : MoveFolder(s.b, d.b);
         }
         case 0x460: /* CreateFolder */ {
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            BSTR a0 = nullptr; HRESULT hr = arg_bstr(0, &a0);
+            BstrGuard a0; HRESULT hr = arg_bstr(0, a0);
             if (hr < 0) return hr;
             IFolder_ *f = nullptr;
-            hr = CreateFolder(a0, &f);
-            tt_SysFreeString(a0);
-            if (hr >= 0) {
-                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = f; }
-                else if (f) f->Release();
-            }
-            return hr;
+            hr = CreateFolder(a0.b, &f);
+            return disp_set_disp(res, f, hr);
         }
         case 0x44d: /* CreateTextFile */ {
             if (p->cArgs < 1 || p->cArgs > 3) return DISP_E_BADPARAMCOUNT_;
-            BSTR fn = nullptr; VARIANT_BOOL ov = VARIANT_TRUE, uni = VARIANT_FALSE;
-            HRESULT hr = arg_bstr(p->cArgs - 1, &fn);
+            BstrGuard fn; VARIANT_BOOL ov = VARIANT_TRUE, uni = VARIANT_FALSE;
+            HRESULT hr = arg_bstr(p->cArgs - 1, fn);
             if (hr >= 0 && p->cArgs >= 2) hr = arg_bool(p->cArgs - 2, &ov, true);
             if (hr >= 0 && p->cArgs >= 3) hr = arg_bool(0, &uni, true);
-            if (hr < 0) { tt_SysFreeString(fn); return hr; }
+            if (hr < 0) return hr;
             ITextStream_ *ts = nullptr;
-            hr = CreateTextFile(fn, ov, uni, &ts);
-            tt_SysFreeString(fn);
-            if (hr >= 0) {
-                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = ts; }
-                else if (ts) ts->Release();
-            }
-            return hr;
+            hr = CreateTextFile(fn.b, ov, uni, &ts);
+            return disp_set_disp(res, ts, hr);
         }
         case 0x44c: /* OpenTextFile */ {
             if (p->cArgs < 1 || p->cArgs > 4) return DISP_E_BADPARAMCOUNT_;
-            BSTR fn = nullptr; LONG mode = 1, fmt = 0; VARIANT_BOOL cr = VARIANT_FALSE;
-            HRESULT hr = arg_bstr(p->cArgs - 1, &fn);
+            BstrGuard fn; LONG mode = 1, fmt = 0; VARIANT_BOOL cr = VARIANT_FALSE;
+            HRESULT hr = arg_bstr(p->cArgs - 1, fn);
             if (hr >= 0 && p->cArgs >= 2) hr = arg_i4(p->cArgs - 2, &mode, true);
             if (hr >= 0 && p->cArgs >= 3) hr = arg_bool(p->cArgs - 3, &cr, true);
             if (hr >= 0 && p->cArgs >= 4) hr = arg_i4(0, &fmt, true);
-            if (hr < 0) { tt_SysFreeString(fn); return hr; }
+            if (hr < 0) return hr;
             ITextStream_ *ts = nullptr;
-            hr = OpenTextFile(fn, mode, cr, fmt, &ts);
-            tt_SysFreeString(fn);
-            if (hr >= 0) {
-                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = ts; }
-                else if (ts) ts->Release();
-            }
-            return hr;
+            hr = OpenTextFile(fn.b, mode, cr, fmt, &ts);
+            return disp_set_disp(res, ts, hr);
         }
         case 0x4e20: /* GetStandardStream */ {
             if (p->cArgs < 1 || p->cArgs > 2) return DISP_E_BADPARAMCOUNT_;
@@ -4780,11 +4889,7 @@ public:
             if (hr < 0) return hr;
             ITextStream_ *ts = nullptr;
             hr = GetStandardStream(st, uni, &ts);
-            if (hr >= 0) {
-                if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = ts; }
-                else if (ts) ts->Release();
-            }
-            return hr;
+            return disp_set_disp(res, ts, hr);
         }
         case 0x4e2a: return ret_bstr_fn(&FileSystemObjectObj::GetFileVersion);
         default: return DISP_E_MEMBERNOTFOUND;
@@ -5397,6 +5502,7 @@ public:
     {
         if (!out_Value || !tt_mem_writable(out_Value, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(out_Value);
+        SelfPinS<WshCollectionObj> self_pin(this);
         VARIANT v;
         if (deref_variant(Index, &v) < 0) return E_INVALIDARG;
         if (v.vt == VT_BSTR) {
@@ -5406,24 +5512,18 @@ public:
                 if (ascii_ieq(kv.first, nm)) {
                     BSTR b = alloc_bstr(kv.second);
                     if (!b) return E_OUTOFMEMORY;
-                    out_Value->vt = VT_BSTR;
-                    out_Value->bstrVal = b;
-                    return S_OK;
+                    return disp_set_bstr(out_Value, b, S_OK);
                 }
             }
             BSTR b = tt_SysAllocStringLen(nullptr, 0);
             if (!b) return E_OUTOFMEMORY;
-            out_Value->vt = VT_BSTR;
-            out_Value->bstrVal = b;
-            return S_OK;
+            return disp_set_bstr(out_Value, b, S_OK);
         }
         LONG idx = -1;
         if (variant_to_i4(&v, &idx) < 0 || idx < 0 || (size_t)idx >= items_.size()) return E_INVALIDARG;
         BSTR b = alloc_bstr(items_[(size_t)idx].second);
         if (!b) return E_OUTOFMEMORY;
-        out_Value->vt = VT_BSTR;
-        out_Value->bstrVal = b;
-        return S_OK;
+        return disp_set_bstr(out_Value, b, S_OK);
     }
     HRESULT WINAPI Count(LONG *out_Count) override
     {
@@ -6135,18 +6235,26 @@ public:
         DISPPARAMS one;
         disp_snapshot(p, one);
         if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
+        VARIANT args_snap[4];
         if (p->cArgs > 0) {
             size_t ab = 0;
             if (!p->rgvarg || !tt::checked_mul((size_t)p->cArgs, sizeof(VARIANT), &ab) || !tt_mem_readable(p->rgvarg, ab))
                 return E_INVALIDARG;
+            if (p->cArgs <= 4) {
+                if (!tt_probe_peek_copy(args_snap, p->rgvarg, ab)) return E_INVALIDARG;
+                one.rgvarg = args_snap;
+            }
         }
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        auto arg_bstr = [&](UINT idx, BSTR *out_b) -> HRESULT {
+        SelfPinS<WshShellObj> self_pin(this);
+        auto arg_bstr = [&](UINT idx, BstrGuard &out_b) -> HRESULT {
             std::u16string s;
             HRESULT h = variant_to_u16(&p->rgvarg[idx], &s);
             if (h < 0) return h;
-            *out_b = alloc_bstr(s);
-            return *out_b ? S_OK : E_OUTOFMEMORY;
+            BSTR b = alloc_bstr(s);
+            if (!b) return E_OUTOFMEMORY;
+            out_b.set(b);
+            return S_OK;
         };
         switch (id) {
         case 0x64: { /* SpecialFolders */
@@ -6158,106 +6266,84 @@ public:
             VARIANT *arg = (p->cArgs >= 1) ? &p->rgvarg[0] : nullptr;
             IWshEnvironment_ *env = nullptr;
             HRESULT hr = get_Environment(arg, &env);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = env; }
-            else if (env) env->Release();
-            return hr;
+            return disp_set_disp(res, env, hr);
         }
         case 0x3e8: { /* Run(cmd, [style], [wait]) */
             if (p->cArgs < 1 || p->cArgs > 3) return DISP_E_BADPARAMCOUNT_;
-            BSTR cmd = nullptr;
-            HRESULT hr = arg_bstr(p->cArgs - 1, &cmd);
+            BstrGuard cmd;
+            HRESULT hr = arg_bstr(p->cArgs - 1, cmd);
             if (hr < 0) return hr;
             VARIANT opt; tt_VariantInit(&opt); opt.vt = VT_ERROR; opt.scode = (LONG)0x80020004u;
             int32_t rc = 0;
-            hr = Run(cmd, p->cArgs >= 2 ? &p->rgvarg[p->cArgs - 2] : &opt,
+            hr = Run(cmd.b, p->cArgs >= 2 ? &p->rgvarg[p->cArgs - 2] : &opt,
                      p->cArgs >= 3 ? &p->rgvarg[0] : &opt, &rc);
-            tt_SysFreeString(cmd);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = rc; }
-            return hr;
+            return disp_set_i4(res, rc, hr);
         }
         case 0x3e9: { /* Popup(text, [seconds], [title], [type]) */
             if (p->cArgs < 1 || p->cArgs > 4) return DISP_E_BADPARAMCOUNT_;
-            BSTR txt = nullptr;
-            HRESULT hr = arg_bstr(p->cArgs - 1, &txt);
+            BstrGuard txt;
+            HRESULT hr = arg_bstr(p->cArgs - 1, txt);
             if (hr < 0) return hr;
             VARIANT opt; tt_VariantInit(&opt); opt.vt = VT_ERROR; opt.scode = (LONG)0x80020004u;
             int32_t btn = 0;
-            hr = Popup(txt, p->cArgs >= 2 ? &p->rgvarg[p->cArgs - 2] : &opt,
+            hr = Popup(txt.b, p->cArgs >= 2 ? &p->rgvarg[p->cArgs - 2] : &opt,
                        p->cArgs >= 3 ? &p->rgvarg[p->cArgs - 3] : &opt,
                        p->cArgs >= 4 ? &p->rgvarg[0] : &opt, &btn);
-            tt_SysFreeString(txt);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = btn; }
-            return hr;
+            return disp_set_i4(res, btn, hr);
         }
         case 0x3ea: { /* CreateShortcut(path) */
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            BSTR path = nullptr;
-            HRESULT hr = arg_bstr(0, &path);
+            BstrGuard path;
+            HRESULT hr = arg_bstr(0, path);
             if (hr < 0) return hr;
             IDispatch *sc = nullptr;
-            hr = CreateShortcut(path, &sc);
-            tt_SysFreeString(path);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = sc; }
-            else if (sc) sc->Release();
-            return hr;
+            hr = CreateShortcut(path.b, &sc);
+            return disp_set_disp(res, sc, hr);
         }
         case 0x3ee: { /* ExpandEnvironmentStrings(src) */
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            BSTR src = nullptr;
-            HRESULT hr = arg_bstr(0, &src);
+            BstrGuard src;
+            HRESULT hr = arg_bstr(0, src);
             if (hr < 0) return hr;
             BSTR dst = nullptr;
-            hr = ExpandEnvironmentStrings(src, &dst);
-            tt_SysFreeString(src);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = dst; }
-            else if (dst) tt_SysFreeString(dst);
-            return hr;
+            hr = ExpandEnvironmentStrings(src.b, &dst);
+            return disp_set_bstr(res, dst, hr);
         }
         case 0x7d0: { /* RegRead(name) */
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            BSTR nm = nullptr;
-            HRESULT hr = arg_bstr(0, &nm);
+            BstrGuard nm;
+            HRESULT hr = arg_bstr(0, nm);
             if (hr < 0) return hr;
             VARIANT tmp; tt_VariantInit(&tmp);
-            hr = RegRead(nm, res ? res : &tmp);
-            tt_SysFreeString(nm);
-            if (!res) tt_VariantClear(&tmp);
-            return hr;
+            hr = RegRead(nm.b, &tmp);
+            return disp_set_variant(res, tmp, hr);
         }
         case 0x7d1: { /* RegWrite(name, val, [type]) */
             if (p->cArgs < 2 || p->cArgs > 3) return DISP_E_BADPARAMCOUNT_;
-            BSTR nm = nullptr;
-            HRESULT hr = arg_bstr(p->cArgs - 1, &nm);
+            BstrGuard nm;
+            HRESULT hr = arg_bstr(p->cArgs - 1, nm);
             if (hr < 0) return hr;
             VARIANT opt; tt_VariantInit(&opt); opt.vt = VT_ERROR; opt.scode = (LONG)0x80020004u;
-            hr = RegWrite(nm, &p->rgvarg[p->cArgs - 2], p->cArgs == 3 ? &p->rgvarg[0] : &opt);
-            tt_SysFreeString(nm);
-            return hr;
+            return RegWrite(nm.b, &p->rgvarg[p->cArgs - 2], p->cArgs == 3 ? &p->rgvarg[0] : &opt);
         }
         case 0x7d2: { /* RegDelete(name) */
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            BSTR nm = nullptr;
-            HRESULT hr = arg_bstr(0, &nm);
+            BstrGuard nm;
+            HRESULT hr = arg_bstr(0, nm);
             if (hr < 0) return hr;
-            hr = RegDelete(nm);
-            tt_SysFreeString(nm);
-            return hr;
+            return RegDelete(nm.b);
         }
         case 0xbc5: { /* CurrentDirectory */
             if (flags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) {
                 if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-                BSTR d = nullptr;
-                HRESULT hr = arg_bstr(0, &d);
+                BstrGuard d;
+                HRESULT hr = arg_bstr(0, d);
                 if (hr < 0) return hr;
-                hr = put_CurrentDirectory(d);
-                tt_SysFreeString(d);
-                return hr;
+                return put_CurrentDirectory(d.b);
             }
             BSTR d = nullptr;
             HRESULT hr = get_CurrentDirectory(&d);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = d; }
-            else if (d) tt_SysFreeString(d);
-            return hr;
+            return disp_set_bstr(res, d, hr);
         }
         default:
             return DISP_E_MEMBERNOTFOUND;
@@ -6806,21 +6892,35 @@ public:
         DISPPARAMS one;
         disp_snapshot(p, one);
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        SelfPinS<WshNetworkObj> self_pin(this);
+        VARIANT args_snap[5];
         auto ret_bstr = [&](auto fn) -> HRESULT {
             BSTR b = nullptr;
             HRESULT hr = (this->*fn)(&b);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = b; }
-            else if (b) tt_SysFreeString(b);
-            return hr;
+            return disp_set_bstr(res, b, hr);
         };
         auto check_dp = [&](UINT min_a, UINT max_a) -> HRESULT {
             if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
             if (p->cArgs < min_a || p->cArgs > max_a) return DISP_E_BADPARAMCOUNT_;
             if (p->cArgs > 0) {
                 size_t ab = 0;
-                if (!p->rgvarg || !tt::checked_mul((size_t)p->cArgs, sizeof(VARIANT), &ab) || !tt_mem_readable(p->rgvarg, ab))
+                if (!p->rgvarg || !tt::checked_mul((size_t)p->cArgs, sizeof(VARIANT), &ab) ||
+                    !tt_probe_peek_copy(args_snap, p->rgvarg, ab))
                     return E_INVALIDARG;
+                one.rgvarg = args_snap;
             }
+            return S_OK;
+        };
+        auto arg_bstr = [&](UINT idx, BstrGuard &out_b, bool ignore_fail = false) -> HRESULT {
+            std::u16string s;
+            HRESULT h = variant_to_u16(&p->rgvarg[idx], &s);
+            if (h < 0) {
+                if (!ignore_fail) return DISP_E_TYPEMISMATCH;
+                s.clear();
+            }
+            BSTR b = alloc_bstr(s);
+            if (!b) return E_OUTOFMEMORY;
+            out_b.set(b);
             return S_OK;
         };
         switch (id) {
@@ -6832,78 +6932,69 @@ public:
         case 0x60020005: return ret_bstr(&WshNetworkObj::get_Site);
         case 0x3e8: {
             HRESULT hr = check_dp(2, 5); if (hr < 0) return hr;
-            std::u16string loc, rem;
-            if (variant_to_u16(&p->rgvarg[p->cArgs - 1], &loc) < 0 || variant_to_u16(&p->rgvarg[p->cArgs - 2], &rem) < 0) return DISP_E_TYPEMISMATCH;
-            BSTR bl = alloc_bstr(loc), br = alloc_bstr(rem);
-            if (!bl || !br) { if (bl) tt_SysFreeString(bl); if (br) tt_SysFreeString(br); return E_OUTOFMEMORY; }
-            hr = MapNetworkDrive(bl, br, p->cArgs >= 3 ? &p->rgvarg[p->cArgs - 3] : nullptr,
-                                 p->cArgs >= 4 ? &p->rgvarg[p->cArgs - 4] : nullptr,
-                                 p->cArgs >= 5 ? &p->rgvarg[p->cArgs - 5] : nullptr);
-            tt_SysFreeString(bl); tt_SysFreeString(br);
-            return hr;
+            BstrGuard bl, br;
+            hr = arg_bstr(p->cArgs - 1, bl);
+            if (hr >= 0) hr = arg_bstr(p->cArgs - 2, br);
+            if (hr < 0) return hr;
+            return MapNetworkDrive(bl.b, br.b, p->cArgs >= 3 ? &p->rgvarg[p->cArgs - 3] : nullptr,
+                                   p->cArgs >= 4 ? &p->rgvarg[p->cArgs - 4] : nullptr,
+                                   p->cArgs >= 5 ? &p->rgvarg[p->cArgs - 5] : nullptr);
         }
         case 0x3e9: {
             HRESULT hr = check_dp(1, 3); if (hr < 0) return hr;
-            std::u16string nm;
-            if (variant_to_u16(&p->rgvarg[p->cArgs - 1], &nm) < 0) return DISP_E_TYPEMISMATCH;
-            BSTR bn = alloc_bstr(nm); if (!bn) return E_OUTOFMEMORY;
-            hr = RemoveNetworkDrive(bn, p->cArgs >= 2 ? &p->rgvarg[p->cArgs - 2] : nullptr,
-                                    p->cArgs >= 3 ? &p->rgvarg[p->cArgs - 3] : nullptr);
-            tt_SysFreeString(bn);
-            return hr;
+            BstrGuard bn;
+            hr = arg_bstr(p->cArgs - 1, bn);
+            if (hr < 0) return hr;
+            return RemoveNetworkDrive(bn.b, p->cArgs >= 2 ? &p->rgvarg[p->cArgs - 2] : nullptr,
+                                      p->cArgs >= 3 ? &p->rgvarg[p->cArgs - 3] : nullptr);
         }
         case 0x3ea: {
             IWshCollection_ *c = nullptr; HRESULT hr = EnumNetworkDrives(&c);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = c; } else if (c) c->Release();
-            return hr;
+            return disp_set_disp(res, c, hr);
         }
         case 0x7d0: {
             HRESULT hr = check_dp(2, 5); if (hr < 0) return hr;
-            std::u16string loc, rem;
-            if (variant_to_u16(&p->rgvarg[p->cArgs - 1], &loc) < 0 || variant_to_u16(&p->rgvarg[p->cArgs - 2], &rem) < 0) return DISP_E_TYPEMISMATCH;
-            BSTR bl = alloc_bstr(loc), br = alloc_bstr(rem);
-            if (!bl || !br) { if (bl) tt_SysFreeString(bl); if (br) tt_SysFreeString(br); return E_OUTOFMEMORY; }
-            hr = AddPrinterConnection(bl, br, p->cArgs >= 3 ? &p->rgvarg[p->cArgs - 3] : nullptr,
-                                      p->cArgs >= 4 ? &p->rgvarg[p->cArgs - 4] : nullptr,
-                                      p->cArgs >= 5 ? &p->rgvarg[p->cArgs - 5] : nullptr);
-            tt_SysFreeString(bl); tt_SysFreeString(br);
-            return hr;
+            BstrGuard bl, br;
+            hr = arg_bstr(p->cArgs - 1, bl);
+            if (hr >= 0) hr = arg_bstr(p->cArgs - 2, br);
+            if (hr < 0) return hr;
+            return AddPrinterConnection(bl.b, br.b, p->cArgs >= 3 ? &p->rgvarg[p->cArgs - 3] : nullptr,
+                                        p->cArgs >= 4 ? &p->rgvarg[p->cArgs - 4] : nullptr,
+                                        p->cArgs >= 5 ? &p->rgvarg[p->cArgs - 5] : nullptr);
         }
         case 0x7d1: {
             HRESULT hr = check_dp(1, 3); if (hr < 0) return hr;
-            std::u16string nm;
-            if (variant_to_u16(&p->rgvarg[p->cArgs - 1], &nm) < 0) return DISP_E_TYPEMISMATCH;
-            BSTR bn = alloc_bstr(nm); if (!bn) return E_OUTOFMEMORY;
-            hr = RemovePrinterConnection(bn, p->cArgs >= 2 ? &p->rgvarg[p->cArgs - 2] : nullptr,
-                                         p->cArgs >= 3 ? &p->rgvarg[p->cArgs - 3] : nullptr);
-            tt_SysFreeString(bn);
-            return hr;
+            BstrGuard bn;
+            hr = arg_bstr(p->cArgs - 1, bn);
+            if (hr < 0) return hr;
+            return RemovePrinterConnection(bn.b, p->cArgs >= 2 ? &p->rgvarg[p->cArgs - 2] : nullptr,
+                                           p->cArgs >= 3 ? &p->rgvarg[p->cArgs - 3] : nullptr);
         }
         case 0x7d2: {
             IWshCollection_ *c = nullptr; HRESULT hr = EnumPrinterConnections(&c);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = c; } else if (c) c->Release();
-            return hr;
+            return disp_set_disp(res, c, hr);
         }
         case 0x7d3: {
             HRESULT hr = check_dp(1, 1); if (hr < 0) return hr;
-            std::u16string nm;
-            if (variant_to_u16(&p->rgvarg[0], &nm) < 0) return DISP_E_TYPEMISMATCH;
-            BSTR bn = alloc_bstr(nm); if (!bn) return E_OUTOFMEMORY;
-            hr = SetDefaultPrinter(bn);
-            tt_SysFreeString(bn);
-            return hr;
+            BstrGuard bn;
+            hr = arg_bstr(0, bn);
+            if (hr < 0) return hr;
+            return SetDefaultPrinter(bn.b);
         }
         case 0x7d4: {
             HRESULT hr = check_dp(1, 3); if (hr < 0) return hr;
-            std::u16string pr, dr, po;
-            if (variant_to_u16(&p->rgvarg[p->cArgs - 1], &pr) < 0) return DISP_E_TYPEMISMATCH;
-            if (p->cArgs >= 2) variant_to_u16(&p->rgvarg[p->cArgs - 2], &dr);
-            if (p->cArgs >= 3) variant_to_u16(&p->rgvarg[p->cArgs - 3], &po);
-            BSTR bp = alloc_bstr(pr), bd = alloc_bstr(dr), bpo = alloc_bstr(po);
-            if (!bp || !bd || !bpo) { if (bp) tt_SysFreeString(bp); if (bd) tt_SysFreeString(bd); if (bpo) tt_SysFreeString(bpo); return E_OUTOFMEMORY; }
-            hr = AddWindowsPrinterConnection(bp, bd, bpo);
-            tt_SysFreeString(bp); tt_SysFreeString(bd); tt_SysFreeString(bpo);
-            return hr;
+            BstrGuard bp, bd, bpo;
+            hr = arg_bstr(p->cArgs - 1, bp);
+            if (hr >= 0) {
+                if (p->cArgs >= 2) hr = arg_bstr(p->cArgs - 2, bd, true);
+                else { BSTR e = tt_SysAllocStringLen(nullptr, 0); if (!e) hr = E_OUTOFMEMORY; else bd.set(e); }
+            }
+            if (hr >= 0) {
+                if (p->cArgs >= 3) hr = arg_bstr(p->cArgs - 3, bpo, true);
+                else { BSTR e = tt_SysAllocStringLen(nullptr, 0); if (!e) hr = E_OUTOFMEMORY; else bpo.set(e); }
+            }
+            if (hr < 0) return hr;
+            return AddWindowsPrinterConnection(bp.b, bd.b, bpo.b);
         }
         default: return DISP_E_MEMBERNOTFOUND;
         }
@@ -7179,29 +7270,25 @@ public:
         DISPPARAMS one;
         disp_snapshot(pdp, one);
         if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
-        DispResult result(pvarRes);
+        SelfPinS<SubMatchesObj> self_pin(this);
         if (id == 0 /* Item */) {
-            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 || !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, sizeof(VARIANT)))
+            VARIANT arg0;
+            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 || !pdp->rgvarg ||
+                !tt_probe_peek_copy(&arg0, pdp->rgvarg, sizeof(VARIANT)))
                 return DISP_E_BADPARAMCOUNT_;
-            VARIANT idx_v; tt_VariantInit(&idx_v);
-            auto vct = lookup_fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>("oleaut32", "VariantChangeType");
-            if (!vct || vct(&idx_v, &pdp->rgvarg[0], 0, VT_I4) < 0) return DISP_E_TYPEMISMATCH;
+            LONG idx = 0;
+            if (variant_to_i4(&arg0, &idx) < 0) return DISP_E_TYPEMISMATCH;
             VARIANT out_v; tt_VariantInit(&out_v);
-            HRESULT hr = get_Item(idx_v.lVal, &out_v);
-            if (hr >= 0 && pvarRes) *pvarRes = out_v;
-            else tt_VariantClear(&out_v);
-            return hr;
+            HRESULT hr = get_Item(idx, &out_v);
+            return disp_set_variant(pvarRes, out_v, hr);
         }
         if (id == 1 /* Count */) {
             LONG c = 0; HRESULT hr = get_Count(&c);
-            if (hr >= 0 && pvarRes) { pvarRes->vt = VT_I4; pvarRes->lVal = c; }
-            return hr;
+            return disp_set_i4(pvarRes, c, hr);
         }
         if (id == -4 /* _NewEnum */) {
             IUnknown *en = nullptr; HRESULT hr = get__NewEnum(&en);
-            if (hr >= 0 && pvarRes) { pvarRes->vt = VT_UNKNOWN; pvarRes->punkVal = en; }
-            else if (en) en->Release();
-            return hr;
+            return disp_set_unk(pvarRes, en, hr);
         }
         (void)wFlags;
         return DISP_E_MEMBERNOTFOUND;
@@ -7381,29 +7468,25 @@ public:
         DISPPARAMS one;
         disp_snapshot(pdp, one);
         if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
-        DispResult result(pvarRes);
+        SelfPinS<MatchCollectionObj> self_pin(this);
         if (id == 0 /* Item */) {
-            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 || !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, sizeof(VARIANT)))
+            VARIANT arg0;
+            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 || !pdp->rgvarg ||
+                !tt_probe_peek_copy(&arg0, pdp->rgvarg, sizeof(VARIANT)))
                 return DISP_E_BADPARAMCOUNT_;
-            VARIANT idx_v; tt_VariantInit(&idx_v);
-            auto vct = lookup_fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>("oleaut32", "VariantChangeType");
-            if (!vct || vct(&idx_v, &pdp->rgvarg[0], 0, VT_I4) < 0) return DISP_E_TYPEMISMATCH;
+            LONG idx = 0;
+            if (variant_to_i4(&arg0, &idx) < 0) return DISP_E_TYPEMISMATCH;
             IDispatch *m = nullptr;
-            HRESULT hr = get_Item(idx_v.lVal, &m);
-            if (hr >= 0 && pvarRes) { pvarRes->vt = VT_DISPATCH; pvarRes->pdispVal = m; }
-            else if (m) m->Release();
-            return hr;
+            HRESULT hr = get_Item(idx, &m);
+            return disp_set_disp(pvarRes, m, hr);
         }
         if (id == 1 /* Count */) {
             LONG c = 0; HRESULT hr = get_Count(&c);
-            if (hr >= 0 && pvarRes) { pvarRes->vt = VT_I4; pvarRes->lVal = c; }
-            return hr;
+            return disp_set_i4(pvarRes, c, hr);
         }
         if (id == -4 /* _NewEnum */) {
             IUnknown *en = nullptr; HRESULT hr = get__NewEnum(&en);
-            if (hr >= 0 && pvarRes) { pvarRes->vt = VT_UNKNOWN; pvarRes->punkVal = en; }
-            else if (en) en->Release();
-            return hr;
+            return disp_set_unk(pvarRes, en, hr);
         }
         (void)wFlags;
         return DISP_E_MEMBERNOTFOUND;
@@ -7659,18 +7742,26 @@ public:
         DISPPARAMS one;
         disp_snapshot(p, one);
         if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
+        VARIANT args_snap[2];
         if (p->cArgs > 0) {
             size_t ab = 0;
             if (!p->rgvarg || !tt::checked_mul((size_t)p->cArgs, sizeof(VARIANT), &ab) || !tt_mem_readable(p->rgvarg, ab))
                 return E_INVALIDARG;
+            if (p->cArgs <= 2) {
+                if (!tt_probe_peek_copy(args_snap, p->rgvarg, ab)) return E_INVALIDARG;
+                one.rgvarg = args_snap;
+            }
         }
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        auto arg_bstr = [&](UINT idx, BSTR *out_b) -> HRESULT {
+        SelfPinS<RegExpObj> self_pin(this);
+        auto arg_bstr = [&](UINT idx, BstrGuard &out_b) -> HRESULT {
             std::u16string s;
             HRESULT h = variant_to_u16(&p->rgvarg[idx], &s);
             if (h < 0) return h;
-            *out_b = alloc_bstr(s);
-            return *out_b ? S_OK : E_OUTOFMEMORY;
+            BSTR b = alloc_bstr(s);
+            if (!b) return E_OUTOFMEMORY;
+            out_b.set(b);
+            return S_OK;
         };
         auto arg_bool = [&](UINT idx, VARIANT_BOOL *out_vb) -> HRESULT {
             VARIANT v;
@@ -7685,9 +7776,10 @@ public:
         };
         auto wrap_ex = [&](HRESULT hr) -> HRESULT {
             if (hr < 0 && ((DWORD)hr & 0xFFFF0000u) == 0x800A0000u) {
-                if (ex && tt_mem_writable(ex, sizeof(EXCEPINFO))) {
-                    memset(ex, 0, sizeof(EXCEPINFO));
-                    ex->scode = hr;
+                if (ex) {
+                    EXCEPINFO ei{};
+                    ei.scode = hr;
+                    p2s_poke(ex, ei);
                 }
                 return (HRESULT)0x80020009 /* DISP_E_EXCEPTION */;
             }
@@ -7698,18 +7790,14 @@ public:
         case 10001: { /* Pattern */
             if (is_put) {
                 if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-                BSTR pat = nullptr;
-                HRESULT hr = arg_bstr(0, &pat);
+                BstrGuard pat;
+                HRESULT hr = arg_bstr(0, pat);
                 if (hr < 0) return hr;
-                hr = put_Pattern(pat);
-                tt_SysFreeString(pat);
-                return hr;
+                return put_Pattern(pat.b);
             }
             BSTR pat = nullptr;
             HRESULT hr = get_Pattern(&pat);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = pat; }
-            else if (pat) tt_SysFreeString(pat);
-            return hr;
+            return disp_set_bstr(res, pat, hr);
         }
         case 10002: case 10003: case 10007: { /* IgnoreCase / Global / Multiline */
             if (is_put) {
@@ -7721,43 +7809,34 @@ public:
             }
             VARIANT_BOOL vb = VARIANT_FALSE;
             HRESULT hr = (id == 10002) ? get_IgnoreCase(&vb) : (id == 10003 ? get_Global(&vb) : get_Multiline(&vb));
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = vb; }
-            return hr;
+            return disp_set_bool(res, vb, hr);
         }
         case 10004: { /* Execute(src) */
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            BSTR src = nullptr;
-            HRESULT hr = arg_bstr(0, &src);
+            BstrGuard src;
+            HRESULT hr = arg_bstr(0, src);
             if (hr < 0) return hr;
             IDispatch *mc = nullptr;
-            hr = Execute(src, &mc);
-            tt_SysFreeString(src);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = mc; }
-            else if (mc) mc->Release();
-            return wrap_ex(hr);
+            hr = Execute(src.b, &mc);
+            return wrap_ex(disp_set_disp(res, mc, hr));
         }
         case 10005: { /* Test(src) */
             if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            BSTR src = nullptr;
-            HRESULT hr = arg_bstr(0, &src);
+            BstrGuard src;
+            HRESULT hr = arg_bstr(0, src);
             if (hr < 0) return hr;
             VARIANT_BOOL m = VARIANT_FALSE;
-            hr = Test(src, &m);
-            tt_SysFreeString(src);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BOOL; res->boolVal = m; }
-            return wrap_ex(hr);
+            hr = Test(src.b, &m);
+            return wrap_ex(disp_set_bool(res, m, hr));
         }
         case 10006: { /* Replace(src, repl) */
             if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-            BSTR src = nullptr;
-            HRESULT hr = arg_bstr(1, &src);
+            BstrGuard src;
+            HRESULT hr = arg_bstr(1, src);
             if (hr < 0) return hr;
             BSTR dst = nullptr;
-            hr = Replace(src, p->rgvarg[0], &dst);
-            tt_SysFreeString(src);
-            if (hr >= 0 && res) { tt_VariantInit(res); res->vt = VT_BSTR; res->bstrVal = dst; }
-            else if (dst) tt_SysFreeString(dst);
-            return wrap_ex(hr);
+            hr = Replace(src.b, p->rgvarg[0], &dst);
+            return wrap_ex(disp_set_bstr(res, dst, hr));
         }
         default:
             return DISP_E_MEMBERNOTFOUND;
@@ -7851,18 +7930,23 @@ public:
     {
         if (!pDestString || !tt_mem_writable(pDestString, sizeof(BSTR))) return E_POINTER;
         *pDestString = nullptr;
-        std::u16string src, repl;
-        if (!safe_read_wstr(sourceString, &src, true)) return E_INVALIDARG;
+        SelfPinS<RegExpObj> self_pin(this);
+        tt::Box<std::u16string> src;
+        if (!src) return E_OUTOFMEMORY;
+        if (!safe_read_wstr(sourceString, src.p, true)) return E_INVALIDARG;
+        std::u16string repl;
         HRESULT hr = variant_to_u16(&replaceVar, &repl);
         if (hr < 0) return hr;
         std::vector<MatchRecord> matches;
         std::vector<std::pair<size_t, size_t>> spans;
         std::string src_utf8;
-        hr = run_matches(src, &matches, &spans, &src_utf8);
+        hr = run_matches(*src, &matches, &spans, &src_utf8);
         if (hr < 0) return hr;
         if (matches.empty()) {
-            *pDestString = alloc_bstr(src);
-            return *pDestString ? S_OK : E_OUTOFMEMORY;
+            BSTR out_b = alloc_bstr(*src);
+            if (!out_b) return E_OUTOFMEMORY;
+            if (!p2s_poke(pDestString, out_b)) { tt_SysFreeString(out_b); return E_POINTER; }
+            return S_OK;
         }
         std::string repl_utf8 = tt_u16_to_utf8(repl);
         tt::TryBuf out;
@@ -7903,8 +7987,10 @@ public:
             last = me;
         }
         if (!append_buf(src_utf8.data() + last, src_utf8.size() - last)) return E_OUTOFMEMORY;
-        *pDestString = alloc_bstr_utf8_len(out.data(), out.size());
-        return *pDestString ? S_OK : E_OUTOFMEMORY;
+        BSTR out_b = alloc_bstr_utf8_len(out.data(), out.size());
+        if (!out_b) return E_OUTOFMEMORY;
+        if (!p2s_poke(pDestString, out_b)) { tt_SysFreeString(out_b); return E_POINTER; }
+        return S_OK;
     }
 };
 
@@ -10487,17 +10573,19 @@ public:
     {
         if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
         *pid = -1;
-        std::u16string nm;
-        if (!safe_read_wstr(bstrName, &nm, false)) return E_INVALIDARG;
+        SelfPinS<ScriptDispatchObj> self_pin(this);
+        tt::Box<std::u16string> nm;
+        if (!nm) return E_OUTOFMEMORY;
+        if (!safe_read_wstr(bstrName, nm.p, false)) return E_INVALIDARG;
         bool ci = ((grfdex & 0x8u /* fdexNameCaseInsensitive */) != 0) || is_vbs();
         bool ensure = (grfdex & 2u /* fdexNameEnsure */) != 0;
-        ComBox<ScriptDispatchObj> pr;
+        tt::Box<ComBox<ScriptDispatchObj>> pr;
+        if (!pr) return E_OUTOFMEMORY;
         bool is_vbs_cls = false;
-        bool found_id = false;
         DISPID out_id = -1;
         pthread_mutex_lock(&mu_);
         is_vbs_cls = is_vbs() && !custom_type_name_.empty();
-        int idx = find_prop_locked(nm, ci);
+        int idx = find_prop_locked(*nm, ci);
         if (idx >= 0) {
             if (is_vbs_cls && !props_[(size_t)idx].is_declared) {
                 pthread_mutex_unlock(&mu_);
@@ -10507,12 +10595,10 @@ public:
                 out_id = 0; /* DISPID_VALUE */
             else
                 out_id = props_[(size_t)idx].id;
-            found_id = true;
             pthread_mutex_unlock(&mu_);
-            *pid = out_id;
-            return S_OK;
+            return p2s_poke(pid, out_id) ? S_OK : E_POINTER;
         }
-        pr = proto_;
+        *pr = proto_;
         pthread_mutex_unlock(&mu_);
 
         if (!is_vbs() && state_) {
@@ -10522,34 +10608,46 @@ public:
             if (uninit) return E_UNEXPECTED_;
         }
 
-        if (pr) {
-            VARIANT tmp;
-            tt_VariantInit(&tmp);
-            if (pr->ptr->get_member(nm, &tmp, ci)) {
+        if (*pr) {
+            auto *tmp = new (std::nothrow) VARIANT();
+            if (!tmp) return E_OUTOFMEMORY;
+            tt_VariantInit(tmp);
+            tt::UnwindUndo tmp_u(tmp, [](void *p) {
+                auto *v = static_cast<VARIANT *>(p);
+                VARIANT copy = *v;
+                delete v;
+                tt_VariantClear(&copy);
+            });
+            bool got = (*pr)->ptr->get_member(*nm, tmp, ci);
+            if (got) {
                 /* Materialize inherited property id on demand so InvokeEx finds it. */
-                set_member(nm, tmp, false);
-                tt_VariantClear(&tmp);
+                set_member(*nm, *tmp, false);
+            }
+            VARIANT copy = *tmp;
+            tmp_u.end();
+            delete tmp;
+            tt_VariantClear(&copy);
+            if (got) {
                 out_id = -1;
                 pthread_mutex_lock(&mu_);
-                idx = find_prop_locked(nm, ci);
+                idx = find_prop_locked(*nm, ci);
                 if (idx >= 0) out_id = props_[(size_t)idx].id;
                 pthread_mutex_unlock(&mu_);
-                if (out_id != -1) { *pid = out_id; return S_OK; }
+                if (out_id != -1) return p2s_poke(pid, out_id) ? S_OK : E_POINTER;
             }
         }
         if (ensure && !is_vbs_cls) {
             VARIANT empty;
             tt_VariantInit(&empty);
-            set_member(nm, empty, false);
+            set_member(*nm, empty, false);
             out_id = -1;
             pthread_mutex_lock(&mu_);
-            idx = find_prop_locked(nm, ci);
+            idx = find_prop_locked(*nm, ci);
             if (idx >= 0) out_id = props_[(size_t)idx].id;
             pthread_mutex_unlock(&mu_);
-            if (out_id != -1) *pid = out_id;
+            if (out_id != -1 && !p2s_poke(pid, out_id)) return E_POINTER;
             return S_OK;
         }
-        (void)found_id;
         return DISP_E_UNKNOWNNAME;
     }
 
@@ -31256,6 +31354,7 @@ public:
         if (!ppmod || !tt_mem_writable(ppmod, sizeof(void *))) return E_POINTER;
         *ppmod = nullptr;
         if (host_ && !__atomic_load_n(&host_->has_lang, __ATOMIC_ACQUIRE)) return E_FAIL;
+        SelfPinS<ScriptModuleCollectionObj> self_pin(this);
         VARIANT v;
         if (deref_variant(&Index, &v) < 0) return E_INVALIDARG;
         ScriptModuleObj *found = nullptr;
@@ -31277,7 +31376,8 @@ public:
             pthread_mutex_unlock(&mu_);
         }
         if (!found) return is_str ? (HRESULT)0x800A0005u /* CTL_E_ILLEGALFUNCTIONCALL */ : CTL_E_SUBSCRIPT_RANGE_;
-        *ppmod = found;
+        IScriptModule_ *out_mod = found;
+        if (!p2s_poke(ppmod, out_mod)) { found->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_Count(LONG *plCount) override

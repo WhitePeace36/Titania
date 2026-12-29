@@ -729,11 +729,11 @@ void unref_queue(UserQueue *q)
         if (r && tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
     }
     DWORD target = (q->type == WQ_SERIAL) ? q->target_id : 0;
+    u.end();
     if (q->wake) w32().CloseHandle(q->wake);
     pthread_cond_destroy(&q->idle);
     pthread_mutex_destroy(&q->m);
     delete q;
-    u.end();
     if (target) tt_rtwq_unlock_work_queue(target);
 }
 void unref_queue_host_only(UserQueue *q)
