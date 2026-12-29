@@ -22207,3 +22207,6 @@ tests/test_h34_p2_abi_cont_rpc_1440.c ^test_h34_p2_abi_cont_rpc_1440\b
 src/dsound_internal.h                 ^test_h35_p1_cont_ds_ags_1440\b
 src/amd_ags.cpp                       ^test_h35_p1_cont_ds_ags_1440\b
 tests/test_h35_p1_cont_ds_ags_1440.c  ^test_h35_p1_cont_ds_ags_1440\b
+# test_h46_p1_iocp_uring_1440: Bug Hunt 46 P1 H46-PRF-01 & H45-SIB-11 (src/iocp.cpp)
+src/iocp.cpp                          ^test_h46_p1_iocp_uring_1440\b
+tests/test_h46_p1_iocp_uring_1440.c   ^test_h46_p1_iocp_uring_1440\b

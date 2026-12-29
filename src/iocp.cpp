@@ -57,6 +57,7 @@ extern bool tt_process_only_exiter(void);
 #include <limits.h>
 #include <poll.h>
 #include <sched.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -2141,13 +2142,14 @@ extern PipePeerSync tt_pipe_peer_sync_begin(tt_object *o);
 extern void tt_pipe_peer_sync_end(PipePeerSync &s, bool wrote_any);
 namespace {
 typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
+enum PendState : uint8_t { PS_QUEUED = 0, PS_REACTOR = 1, PS_WORKER = 2, PS_FINISHING = 3 };
 /* fd: for named pipes, borrowed from refcounted conn_fd (zero per-op fcntl/close, H8HP-8);
- * for other handles, the operation's own dup'd fd. DisconnectNamedPipe swaps conn_fd so
- * transfers on the old connection never read/write the next client's socket. */
-struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; int cancel; HANDLE h; int listen_fd = -1; int fd = -1; int accepted = -1;
+ * for non-pipe/non-sock files (> 2), borrowed from o->u.file.fd (kept open by o->refs until
+ * tt_file_object_destroy); only stdio (<= 2) / sockets dup with F_DUPFD_CLOEXEC (owns_fd = true). */
+struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; int worker_cancel_fd; HANDLE h; int listen_fd = -1; int fd = -1; int accepted = -1;
                  PipeConnFd *conn_fd = nullptr;
                  completion_t apc = nullptr; tt_thread *thread = nullptr; uint64_t issuer = 0 /* tt_issuer() */; bool cancelled = false;
-                 bool finishing = false; /* pend_lock: worker() completes it; it stays listed until the last use of o, ov and the thread */
+                 bool finishing = false; /* pend_lock: completes it; stays listed until the last use of o, ov and the thread */
                  DWORD cancel_status = ST_CANCELLED; /* set with cancelled (pend_lock): a pipe end's last close says PIPE_BROKEN */
                  DWORD done = 0; /* cumulative bytes transferred across EAGAIN resumptions (pipes) */
                  uint64_t pipe_rd_gen = 0;
@@ -2158,17 +2160,22 @@ struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; 
                  tt_thread *issuer_th = nullptr;
                  bool inflight_tracked = false;
                  bool busy = false;
-                 bool untried = false; /* worker(): an attempt before the first poll (tt_uring_poll) */
-                 pending *ahead = nullptr, *behind = nullptr; /* URR-5: per-(o, write) FIFO chain */
+                 bool owns_fd = false;
+                 bool no_reactor = false;
+                 bool untried = false; /* try nb_transfer/accept4 before first poll/epoll */
+                 bool wait_uring = false; /* an older op on (o, write) was in uring.cpp when this head queued */
+                 PendState state = PS_QUEUED;
+                 pending *ahead = nullptr, *behind = nullptr; /* URR-5: per-(o, write/listen) FIFO chain */
                  pending *shard_prev = nullptr, *shard_next = nullptr;
+                 pending *dispatch_next = nullptr; /* reactor inbox / worker pool queue / cancel_shard batch */
                  bool in_shard = false;
                  bool counted_queued = false; };
 enum { PEND_SHARDS = 64 };
 struct alignas(64) PendShard {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pending *head = nullptr;
-    alignas(64) uint32_t active = 0; /* atomic: worker() requests currently listed in this shard */
-    uint32_t finishing = 0;          /* atomic: finishing worker() requests in this shard */
+    alignas(64) uint32_t active = 0; /* atomic: requests currently listed in this shard */
+    uint32_t finishing = 0;          /* atomic: finishing requests in this shard */
     uint32_t queued[2] = { 0, 0 };   /* atomic: non-listen, non-cancelled requests per direction */
 };
 static_assert(alignof(PendShard) >= 64 && (sizeof(PendShard) % 64) == 0 && offsetof(PendShard, active) >= 64);
@@ -2179,16 +2186,22 @@ inline size_t pend_shard_idx(const tt_object *o)
     return (size_t)(((p >> 5) ^ (p >> 11) ^ (p >> 17)) & (PEND_SHARDS - 1u));
 }
 inline PendShard &pend_shard_for(const tt_object *o) { return pend_shards[pend_shard_idx(o)]; }
-inline void pend_push_locked(PendShard &S, pending *p)
+inline pending *pend_find_tail_locked(PendShard &S, const tt_object *o, bool write, bool is_listen)
 {
+    for (pending *q = S.head; q; q = q->shard_next) {
+        if (q->o != o || q->cancelled || q->behind) continue;
+        if (is_listen ? (q->listen_fd >= 0) : (q->listen_fd < 0 && q->write == write))
+            return q;
+    }
+    return nullptr;
+}
+inline void pend_push_with_tail_locked(PendShard &S, pending *p, pending *tail)
+{
+    if (tail) {
+        p->ahead = tail;
+        tail->behind = p;
+    }
     if (p->listen_fd < 0) {
-        for (pending *q = S.head; q; q = q->shard_next) {
-            if (q->o == p->o && q->write == p->write && q->listen_fd < 0 && !q->cancelled && !q->behind) {
-                p->ahead = q;
-                q->behind = p;
-                break;
-            }
-        }
         p->counted_queued = true;
         __atomic_add_fetch(&S.queued[p->write ? 1 : 0], 1u, __ATOMIC_RELEASE);
     }
@@ -2217,21 +2230,23 @@ static inline void iocp_drain_eventfd(int fd)
         break;
     }
 }
-inline void pend_unlink_chain_locked(pending *p)
+inline pending *pend_erase_and_promote_locked(PendShard &S, pending *p, PendState next_state, int next_cancel_fd)
 {
     pending *a = p->ahead, *b = p->behind;
     p->ahead = p->behind = nullptr;
     if (a) a->behind = b;
+    pending *promoted = nullptr;
     if (b) {
         b->ahead = a;
-        if (!a && !b->cancelled)
-            (void)iocp_signal_eventfd(b->cancel);
+        if (!a && !b->cancelled) {
+            if (p->wait_uring) b->wait_uring = true;
+            b->untried = true;
+            b->state = next_state;
+            b->worker_cancel_fd = (next_state == PS_WORKER) ? next_cancel_fd : -1;
+            promoted = b;
+        }
     }
-}
-inline void pend_erase_locked(PendShard &S, pending *p)
-{
-    pend_unlink_chain_locked(p);
-    if (!p->in_shard) return;
+    if (!p->in_shard) return promoted;
     p->in_shard = false;
     if (p->counted_queued) {
         p->counted_queued = false;
@@ -2242,6 +2257,11 @@ inline void pend_erase_locked(PendShard &S, pending *p)
     if (p->shard_next) p->shard_next->shard_prev = p->shard_prev;
     p->shard_prev = p->shard_next = nullptr;
     __atomic_sub_fetch(&S.active, 1u, __ATOMIC_SEQ_CST);
+    return promoted;
+}
+inline void pend_erase_locked(PendShard &S, pending *p)
+{
+    (void)pend_erase_and_promote_locked(S, p, PS_QUEUED, -1);
 }
 inline bool pend_queued(const tt_object *o, bool write)
 {
@@ -2440,12 +2460,17 @@ bool nb_transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
 }
 /* ConnectNamedPipe: wait for a client on the (non-blocking) listening socket; the end gets its socket
  * after the completion (tt_pipe_accept_done), so a transfer waiting for it finds the connect done */
-DWORD accept_client(pending *p)
+DWORD accept_client(pending *p, int cancel_fd)
 {
     for (;;) {
-        struct pollfd pf[2] = { { p->listen_fd, POLLIN, 0 }, { p->cancel, POLLIN, 0 } };
+        if (__atomic_load_n(&p->cancelled, __ATOMIC_ACQUIRE)) return __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
+        struct pollfd pf[2] = { { p->listen_fd, POLLIN, 0 }, { cancel_fd, POLLIN, 0 } };
         if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; return 0xC0000185; }
-        if (pf[1].revents) return __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
+        if (pf[1].revents) {
+            iocp_drain_eventfd(cancel_fd);
+            if (__atomic_load_n(&p->cancelled, __ATOMIC_ACQUIRE)) return __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
+            continue;
+        }
         int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
         if (c >= 0) { p->accepted = c; return 0; }
         if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) return 0xC0000185;
@@ -2511,9 +2536,13 @@ inline void release_pending_fd(pending *p)
         tt_pipe_conn_fd_release(p->conn_fd);
         p->conn_fd = nullptr;
         p->fd = -1;
-    } else if (p->fd >= 0) {
+        p->owns_fd = false;
+    } else if (p->owns_fd && p->fd >= 0) {
         tt::KeepErrno ke;
         close(p->fd);
+        p->fd = -1;
+        p->owns_fd = false;
+    } else {
         p->fd = -1;
     }
 }
@@ -2531,107 +2560,23 @@ void uring_done(void *ctx)
     release_pending_fd(p);
     delete p;
 }
-void *worker(void *arg)
+
+/* Complete a PendShard head op and atomically promote its next FIFO follower (if any).
+ * tt_object_release runs BEFORE S.finishing-- + tt_cancel_wake so CloseHandle sees the
+ * pipe instance destroyed as soon as cancel_wait returns. */
+pending *complete_and_promote(pending *p, DWORD status, DWORD bytes, PendState next_state, int next_cancel_fd)
 {
-    pending *p = (pending *)arg;
     PendShard &S = pend_shard_for(p->o);
-    int fd = p->fd;
-    DWORD status = ST_CANCELLED, bytes = 0;
-    if (p->listen_fd >= 0) status = accept_client(p);
-    else {
-        /* URR-5: wait until every older request on (p->o, p->write) has finished before polling fd */
-        bool pre_cancelled = false;
-        for (;;) {
-            {
-                tt::ScopedLock l(S.lock);
-                if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); pre_cancelled = true; break; }
-                if (!p->ahead) break;
-            }
-            struct pollfd cpf = { p->cancel, POLLIN, 0 };
-            if (poll(&cpf, 1, -1) < 0) { if (errno == EINTR) continue; status = 0xC0000185; pre_cancelled = true; break; }
-            iocp_drain_eventfd(p->cancel);
-            p->untried = true;
-        }
-        if (!pre_cancelled) {
-            /* Drain any ahead->0 wakeup left in p->cancel before entering tt_pipe_xpw_wait or poll(). */
-            iocp_drain_eventfd(p->cancel);
-            {
-                tt::ScopedLock l(S.lock);
-                if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); pre_cancelled = true; }
-            }
-        }
-        bool quota_retried = false;
-        if (!pre_cancelled) for (;;) {
-            if (p->untried) {
-                p->untried = false;
-                DWORD prev_done = p->done;
-                if (nb_transfer(fd, p, &status, &bytes)) break;
-                if (p->done > prev_done) {
-                    quota_retried = false;
-                    if (p->pipe_qw_bytes) {
-                        DWORD d = p->done - prev_done;
-                        if (d > p->pipe_qw_bytes) d = p->pipe_qw_bytes;
-                        tt_pipe_qw_sub(p->o, d, p->pipe_qw_gen);
-                        p->pipe_qw_bytes -= d;
-                    }
-                }
-            }
-            bool pipe_end = p->o->type == TT_OBJ_FILE && p->o->u.file.pipe;
-            if (pipe_end && p->write && tt_pipe_xpw_write_busy(p->o)) {
-                /* Do not busy-poll POLLOUT while an active xpw sidecar/queue holds FIFO order. */
-                if (tt_pipe_xpw_wait(p->o, p->cancel)) {
-                    iocp_drain_eventfd(p->cancel);
-                    tt::ScopedLock l(S.lock);
-                    if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
-                }
-                continue;
-            }
-            if (pipe_end && p->write) {
-                if (!p->pipe_qw_bytes && p->n > p->done && tt_pipe_quota_blocked(p->o, p->n - p->done)) {
-                    p->pipe_qw_bytes = p->n - p->done;
-                    p->pipe_qw_gen = tt_pipe_qw_add(p->o, p->pipe_qw_bytes);
-                }
-                if (tt_pipe_quota_wait(p->o, fd, p->n - p->done, p->cancel, !quota_retried)) {
-                    quota_retried = true;
-                    iocp_drain_eventfd(p->cancel);
-                    {
-                        tt::ScopedLock l(S.lock);
-                        if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
-                    }
-                    p->untried = true;
-                    continue;
-                }
-            }
-            quota_retried = false;
-            struct pollfd pf[2] = { { fd, (short)(p->write ? POLLOUT : POLLIN), 0 }, { p->cancel, POLLIN, 0 } };
-            if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; status = 0xC0000185; break; }
-            if (pf[1].revents) {
-                iocp_drain_eventfd(p->cancel);
-                tt::ScopedLock l(S.lock);
-                if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
-                continue;
-            }
-            /* a pipe end reads what is still queued first: AF_UNIX reports a peer that closed with data of its own unread
-             * as POLLERR (bug: the answer the server wrote before it disconnected was lost; pipe.cpp's recv_locked) */
-            if ((pf[0].revents & POLLNVAL) || ((pf[0].revents & POLLERR) && !pipe_end)) { status = p->write ? ST_PIPE_CLOSING : (p->done ? 0 : ST_PIPE_BROKEN); bytes = p->done; break; }
-            DWORD prev_done = p->done;
-            if (nb_transfer(fd, p, &status, &bytes)) break;   /* readiness can be stale when several readers share a pipe */
-            if (p->pipe_qw_bytes && p->done > prev_done) {
-                DWORD d = p->done - prev_done;
-                if (d > p->pipe_qw_bytes) d = p->pipe_qw_bytes;
-                tt_pipe_qw_sub(p->o, d, p->pipe_qw_gen);
-                p->pipe_qw_bytes -= d;
-            }
-            if (pf[0].revents & POLLERR) { status = p->write ? ST_PIPE_CLOSING : (p->done ? 0 : ST_PIPE_BROKEN); bytes = p->done; break; }
-        }
-    }
     if (p->pipe_qw_bytes) { tt_pipe_qw_sub(p->o, p->pipe_qw_bytes, p->pipe_qw_gen); p->pipe_qw_bytes = 0; }
     if (status == ST_PIPE_CLOSING) status = ST_PIPE_BROKEN;   /* it pended (q1440.broken.write.*.overlapped.other_end_closed: C000014B) */
     {
         tt::ScopedLock l(S.lock);
+        p->state = PS_FINISHING;
         p->finishing = true;
+        p->worker_cancel_fd = -1;
         __atomic_add_fetch(&S.finishing, 1u, __ATOMIC_SEQ_CST);
     }
+    if (next_cancel_fd >= 0) iocp_drain_eventfd(next_cancel_fd);
     tt_test_io_pause(0);
     complete_pending(p, status, bytes);
     clear_busy(p);
@@ -2642,19 +2587,614 @@ void *worker(void *arg)
         transfer_done(p->o, p->skip_pipe_done);
         if (p->pipe_rd_pend) tt_pipe_read_pend_end(p->o, p->n, p->pipe_rd_gen);
     }
-    close(p->cancel);
     release_pending_fd(p);
     inflight_end(p);
     tt_test_io_pause(1);
-    tt_object_release(p->o);
+    tt_object *rel_o = p->o;
+    pending *next = nullptr;
     {
         tt::ScopedLock l(S.lock);
-        pend_erase_locked(S, p);
-        __atomic_sub_fetch(&S.finishing, 1u, __ATOMIC_SEQ_CST);
+        next = pend_erase_and_promote_locked(S, p, next_state, next_cancel_fd);
+        tt_cancel_finishing(true);
     }
-    tt_cancel_wake();
+    tt_object_release(rel_o);
+    __atomic_sub_fetch(&S.finishing, 1u, __ATOMIC_SEQ_CST);
+    tt_cancel_finishing(false);
     delete p;
-    return NULL;
+    return next;
+}
+
+/* Shared fallback epoll reactor (used for non-quota/non-xpw readiness & ConnectNamedPipe when
+ * io_uring is unavailable, and for non-blocking heads promoted out of a quota-wait chain) plus
+ * a reusable idle-cached worker pool (used only for blocking pipe_quota_wait / xpw_write_busy /
+ * epoll-EPERM fds). Eliminates per-op pthread_create + 64 KiB mmap + eventfd explosion (H46-PRF-01). */
+struct EpollSlot {
+    int fd = -1;
+    pending *rd = nullptr, *wr = nullptr, *acc = nullptr;
+    uint32_t events = 0;
+    EpollSlot *next = nullptr;
+};
+struct AsyncReactor {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    int state = 0;        /* 0 = untried, 1 = ready, -1 = unavailable */
+    int epfd = -1;
+    int kick_fd = -1;
+    pending *inbox_head = nullptr, *inbox_tail = nullptr;
+    uint32_t kicked = 0;
+    uint32_t cancel_dirty = 0;
+};
+AsyncReactor g_reactor;
+
+struct AsyncPool {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pending *q_head = nullptr, *q_tail = nullptr;
+    uint32_t idle = 0;
+    uint32_t starting = 0;
+    uint32_t reserved = 0;
+    uint32_t total = 0;
+    uint32_t wake_seq = 0;
+};
+AsyncPool g_pool;
+
+bool reactor_ensure(void);
+void reactor_submit(pending *p);
+bool pool_reserve(void);
+void pool_unreserve(void);
+void pool_submit(pending *p);
+
+void reactor_kick(void)
+{
+    if (!__atomic_exchange_n(&g_reactor.kicked, 1u, __ATOMIC_SEQ_CST))
+        (void)iocp_signal_eventfd(g_reactor.kick_fd);
+}
+
+void reactor_submit(pending *p)
+{
+    p->dispatch_next = nullptr;
+    {
+        tt::ScopedLock l(g_reactor.lock);
+        if (g_reactor.inbox_tail) g_reactor.inbox_tail->dispatch_next = p;
+        else g_reactor.inbox_head = p;
+        g_reactor.inbox_tail = p;
+    }
+    reactor_kick();
+}
+
+void *reactor_main(void *)
+{
+    pthread_setname_np(pthread_self(), "tt-iocp-ep");
+    constexpr size_t BUCKETS = 256;
+    EpollSlot *buckets[BUCKETS] = {};
+    auto bucket_of = [](int fd) -> size_t { return ((size_t)(unsigned)fd * 2654435761u) & (BUCKETS - 1u); };
+    auto find_slot = [&](int fd) -> EpollSlot * {
+        for (EpollSlot *s = buckets[bucket_of(fd)]; s; s = s->next)
+            if (s->fd == fd) return s;
+        return nullptr;
+    };
+    auto erase_slot = [&](int fd) {
+        EpollSlot **pp = &buckets[bucket_of(fd)];
+        while (*pp) {
+            if ((*pp)->fd == fd) {
+                EpollSlot *s = *pp;
+                *pp = s->next;
+                delete s;
+                return;
+            }
+            pp = &(*pp)->next;
+        }
+    };
+    auto sync_slot = [&](EpollSlot *s) -> bool {
+        uint32_t want = ((s->rd || s->acc) ? (uint32_t)EPOLLIN : 0u) | (s->wr ? (uint32_t)EPOLLOUT : 0u);
+        if (want == s->events) return true;
+        if (!want) {
+            if (s->events) (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
+            erase_slot(s->fd);
+            return true;
+        }
+        struct epoll_event ev = {};
+        ev.events = want;
+        ev.data.fd = s->fd;
+        int op = s->events ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
+        if (epoll_ctl(g_reactor.epfd, op, s->fd, &ev) < 0) return false;
+        s->events = want;
+        return true;
+    };
+    auto arm_op = [&](pending *p) -> bool {
+        int fd = p->listen_fd >= 0 ? p->listen_fd : p->fd;
+        EpollSlot *s = find_slot(fd);
+        bool fresh = false;
+        if (!s) {
+            s = new (std::nothrow) EpollSlot();
+            if (!s) return false;
+            s->fd = fd;
+            size_t b = bucket_of(fd);
+            s->next = buckets[b];
+            buckets[b] = s;
+            fresh = true;
+        }
+        pending **dst = p->listen_fd >= 0 ? &s->acc : (p->write ? &s->wr : &s->rd);
+        if (*dst != nullptr) return false;   /* duplicate fd from a distinct tt_object: fall back to pool worker */
+        *dst = p;
+        if (!sync_slot(s)) {
+            *dst = nullptr;
+            if (fresh) erase_slot(fd);
+            return false;
+        }
+        return true;
+    };
+    auto process_chain = [&](pending *p) {
+        while (p) {
+            PendShard &S = pend_shard_for(p->o);
+            DWORD status = ST_CANCELLED, bytes = 0;
+            bool fin = false;
+            if (__atomic_load_n(&p->cancelled, __ATOMIC_ACQUIRE)) {
+                status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
+                fin = true;
+            } else if (p->listen_fd >= 0) {
+                if (p->untried) {
+                    p->untried = false;
+                    int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
+                    if (c >= 0) { p->accepted = c; status = 0; bytes = 0; fin = true; }
+                    else if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) { status = 0xC0000185; fin = true; }
+                }
+            } else if (p->untried) {
+                p->untried = false;
+                DWORD prev_done = p->done;
+                fin = nb_transfer(p->fd, p, &status, &bytes);
+                if (!fin && p->pipe_qw_bytes && p->done > prev_done) {
+                    DWORD d = p->done - prev_done;
+                    if (d > p->pipe_qw_bytes) d = p->pipe_qw_bytes;
+                    tt_pipe_qw_sub(p->o, d, p->pipe_qw_gen);
+                    p->pipe_qw_bytes -= d;
+                }
+            }
+            if (fin) {
+                p = complete_and_promote(p, status, bytes, PS_REACTOR, -1);
+                continue;
+            }
+            bool pipe_end = p->listen_fd < 0 && p->o->type == TT_OBJ_FILE && p->o->u.file.pipe;
+            bool need_worker = pipe_end && p->write &&
+                               (tt_pipe_xpw_write_busy(p->o) || tt_pipe_quota_blocked(p->o, p->n - p->done));
+            if (!need_worker && arm_op(p)) break;
+            if (!need_worker) p->no_reactor = true;
+            if (pool_reserve()) {
+                bool was_cancelled = false;
+                {
+                    tt::ScopedLock l(S.lock);
+                    if (p->cancelled) {
+                        status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
+                        was_cancelled = true;
+                    } else {
+                        p->state = PS_WORKER;
+                        p->worker_cancel_fd = -1;
+                    }
+                }
+                if (was_cancelled) {
+                    pool_unreserve();
+                    p = complete_and_promote(p, status, 0, PS_REACTOR, -1);
+                    continue;
+                }
+                pool_submit(p);
+                break;
+            }
+            p = complete_and_promote(p, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0, PS_REACTOR, -1);
+        }
+    };
+    auto handle_ready = [&](pending *p, uint32_t revents) {
+        DWORD status = ST_CANCELLED, bytes = 0;
+        bool fin = false;
+        if (__atomic_load_n(&p->cancelled, __ATOMIC_ACQUIRE)) {
+            status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
+            fin = true;
+        } else if (p->listen_fd >= 0) {
+            int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
+            if (c >= 0) { p->accepted = c; status = 0; bytes = 0; fin = true; }
+            else if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) { status = 0xC0000185; fin = true; }
+        } else {
+            bool pipe_end = p->o->type == TT_OBJ_FILE && p->o->u.file.pipe;
+            if ((revents & EPOLLERR) && !pipe_end) {
+                status = p->write ? ST_PIPE_CLOSING : (p->done ? 0 : ST_PIPE_BROKEN);
+                bytes = p->done;
+                fin = true;
+            } else {
+                DWORD prev_done = p->done;
+                fin = nb_transfer(p->fd, p, &status, &bytes);
+                if (!fin && p->pipe_qw_bytes && p->done > prev_done) {
+                    DWORD d = p->done - prev_done;
+                    if (d > p->pipe_qw_bytes) d = p->pipe_qw_bytes;
+                    tt_pipe_qw_sub(p->o, d, p->pipe_qw_gen);
+                    p->pipe_qw_bytes -= d;
+                }
+                if (!fin && (revents & EPOLLERR)) {
+                    status = p->write ? ST_PIPE_CLOSING : (p->done ? 0 : ST_PIPE_BROKEN);
+                    bytes = p->done;
+                    fin = true;
+                }
+                if (!fin && (revents & EPOLLHUP) && !p->write) {
+                    status = p->done ? 0 : ST_PIPE_BROKEN;
+                    bytes = p->done;
+                    fin = true;
+                }
+            }
+        }
+        if (fin) {
+            pending *next = complete_and_promote(p, status, bytes, PS_REACTOR, -1);
+            process_chain(next);
+        } else {
+            p->untried = false;
+            process_chain(p);
+        }
+    };
+    struct epoll_event evs[64];
+    for (;;) {
+        iocp_drain_eventfd(g_reactor.kick_fd);
+        __atomic_store_n(&g_reactor.kicked, 0u, __ATOMIC_SEQ_CST);
+        for (;;) {
+            pending *batch = nullptr;
+            {
+                tt::ScopedLock l(g_reactor.lock);
+                batch = g_reactor.inbox_head;
+                g_reactor.inbox_head = g_reactor.inbox_tail = nullptr;
+            }
+            bool do_cancel = __atomic_exchange_n(&g_reactor.cancel_dirty, 0u, __ATOMIC_SEQ_CST) != 0;
+            if (!batch && !do_cancel) break;
+            while (batch) {
+                pending *p = batch;
+                batch = p->dispatch_next;
+                p->dispatch_next = nullptr;
+                process_chain(p);
+            }
+            if (do_cancel) {
+                pending *clist = nullptr;
+                for (size_t b = 0; b < BUCKETS; b++) {
+                    for (EpollSlot **pp = &buckets[b]; *pp; ) {
+                        EpollSlot *s = *pp;
+                        auto take_if = [&](pending *&sp) {
+                            if (sp && __atomic_load_n(&sp->cancelled, __ATOMIC_ACQUIRE)) {
+                                sp->dispatch_next = clist;
+                                clist = sp;
+                                sp = nullptr;
+                            }
+                        };
+                        take_if(s->rd); take_if(s->wr); take_if(s->acc);
+                        uint32_t want = ((s->rd || s->acc) ? (uint32_t)EPOLLIN : 0u) | (s->wr ? (uint32_t)EPOLLOUT : 0u);
+                        if (!want) {
+                            if (s->events) (void)epoll_ctl(g_reactor.epfd, EPOLL_CTL_DEL, s->fd, nullptr);
+                            *pp = s->next;
+                            delete s;
+                        } else {
+                            if (want != s->events) {
+                                struct epoll_event ev = {};
+                                ev.events = want;
+                                ev.data.fd = s->fd;
+                                if (epoll_ctl(g_reactor.epfd, EPOLL_CTL_MOD, s->fd, &ev) == 0) s->events = want;
+                            }
+                            pp = &s->next;
+                        }
+                    }
+                }
+                while (clist) {
+                    pending *p = clist;
+                    clist = p->dispatch_next;
+                    p->dispatch_next = nullptr;
+                    DWORD st = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
+                    pending *next = complete_and_promote(p, st, 0, PS_REACTOR, -1);
+                    process_chain(next);
+                }
+            }
+        }
+        int n;
+        do { n = epoll_wait(g_reactor.epfd, evs, 64, -1); } while (n < 0 && errno == EINTR);
+        if (n <= 0) continue;
+        for (int i = 0; i < n; i++) {
+            int fd = evs[i].data.fd;
+            if (fd == g_reactor.kick_fd) continue;
+            EpollSlot *s = find_slot(fd);
+            if (!s) continue;
+            uint32_t rev = evs[i].events;
+            pending *acc = (rev & (EPOLLIN | EPOLLERR | EPOLLHUP)) ? s->acc : nullptr;
+            pending *rd = (rev & (EPOLLIN | EPOLLERR | EPOLLHUP)) ? s->rd : nullptr;
+            pending *wr = (rev & (EPOLLOUT | EPOLLERR | EPOLLHUP)) ? s->wr : nullptr;
+            if (acc) s->acc = nullptr;
+            if (rd) s->rd = nullptr;
+            if (wr) s->wr = nullptr;
+            (void)sync_slot(s);
+            if (acc) handle_ready(acc, rev);
+            if (rd) handle_ready(rd, rev);
+            if (wr) handle_ready(wr, rev);
+        }
+    }
+    return nullptr;
+}
+
+bool reactor_ensure(void)
+{
+    int st = __atomic_load_n(&g_reactor.state, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(st != 0, 1)) return st > 0;
+    tt::KeepErrno ke;
+    tt::ScopedLock l(g_reactor.lock);
+    st = __atomic_load_n(&g_reactor.state, __ATOMIC_RELAXED);
+    if (st != 0) return st > 0;
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    int kfd = ep >= 0 ? eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) : -1;
+    if (ep < 0 || kfd < 0) {
+        if (kfd >= 0) close(kfd);
+        if (ep >= 0) close(ep);
+        __atomic_store_n(&g_reactor.state, -1, __ATOMIC_RELEASE);
+        return false;
+    }
+    struct epoll_event ev = {};
+    ev.events = EPOLLIN;
+    ev.data.fd = kfd;
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, kfd, &ev) < 0) {
+        close(kfd); close(ep);
+        __atomic_store_n(&g_reactor.state, -1, __ATOMIC_RELEASE);
+        return false;
+    }
+    g_reactor.epfd = ep;
+    g_reactor.kick_fd = kfd;
+    pthread_t th; pthread_attr_t a; pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, 128 << 10);
+    int rc = pthread_create(&th, &a, reactor_main, nullptr);
+    pthread_attr_destroy(&a);
+    if (rc != 0) {
+        close(kfd); close(ep);
+        g_reactor.epfd = g_reactor.kick_fd = -1;
+        return false;
+    }
+    __atomic_store_n(&g_reactor.state, 1, __ATOMIC_RELEASE);
+    return true;
+}
+
+void worker_run_chain(pending *p, int cancel_fd)
+{
+    while (p) {
+        PendShard &S = pend_shard_for(p->o);
+        bool pre_cancelled = false;
+        DWORD status = ST_CANCELLED, bytes = 0;
+        {
+            tt::ScopedLock l(S.lock);
+            if (p->cancelled) {
+                status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
+                pre_cancelled = true;
+            } else {
+                p->worker_cancel_fd = cancel_fd;
+            }
+        }
+        if (pre_cancelled) {
+            p = complete_and_promote(p, status, 0, PS_WORKER, cancel_fd);
+            continue;
+        }
+        if (p->wait_uring) {
+            int spins = 0;
+            while (tt_async_behind(p->o, p->write)) {
+                if (__atomic_load_n(&p->cancelled, __ATOMIC_ACQUIRE)) {
+                    status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
+                    pre_cancelled = true;
+                    break;
+                }
+                if (spins < 32) { __builtin_ia32_pause(); spins++; continue; }
+                struct pollfd cpf = { cancel_fd, POLLIN, 0 };
+                if (poll(&cpf, 1, 1) > 0 && (cpf.revents & POLLIN)) {
+                    iocp_drain_eventfd(cancel_fd);
+                    if (__atomic_load_n(&p->cancelled, __ATOMIC_ACQUIRE)) {
+                        status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
+                        pre_cancelled = true;
+                        break;
+                    }
+                }
+            }
+            if (!pre_cancelled) {
+                p->wait_uring = false;
+                p->untried = true;
+            }
+        }
+        if (pre_cancelled) {
+            p = complete_and_promote(p, status, 0, PS_WORKER, cancel_fd);
+            continue;
+        }
+        int fd = p->fd;
+        bool handed_to_reactor = false;
+        if (p->listen_fd >= 0) {
+            status = accept_client(p, cancel_fd);
+        } else {
+            bool quota_retried = false;
+            for (;;) {
+                if (__atomic_load_n(&p->cancelled, __ATOMIC_ACQUIRE)) {
+                    status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
+                    break;
+                }
+                if (p->untried) {
+                    p->untried = false;
+                    DWORD prev_done = p->done;
+                    if (nb_transfer(fd, p, &status, &bytes)) break;
+                    if (p->done > prev_done) {
+                        quota_retried = false;
+                        if (p->pipe_qw_bytes) {
+                            DWORD d = p->done - prev_done;
+                            if (d > p->pipe_qw_bytes) d = p->pipe_qw_bytes;
+                            tt_pipe_qw_sub(p->o, d, p->pipe_qw_gen);
+                            p->pipe_qw_bytes -= d;
+                        }
+                    }
+                }
+                bool pipe_end = p->o->type == TT_OBJ_FILE && p->o->u.file.pipe;
+                if (pipe_end && p->write && tt_pipe_xpw_write_busy(p->o)) {
+                    /* Do not busy-poll POLLOUT while an active xpw sidecar/queue holds FIFO order. */
+                    if (tt_pipe_xpw_wait(p->o, cancel_fd)) {
+                        iocp_drain_eventfd(cancel_fd);
+                        tt::ScopedLock l(S.lock);
+                        if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
+                    }
+                    continue;
+                }
+                if (pipe_end && p->write) {
+                    if (!p->pipe_qw_bytes && p->n > p->done && tt_pipe_quota_blocked(p->o, p->n - p->done)) {
+                        p->pipe_qw_bytes = p->n - p->done;
+                        p->pipe_qw_gen = tt_pipe_qw_add(p->o, p->pipe_qw_bytes);
+                    }
+                    if (tt_pipe_quota_wait(p->o, fd, p->n - p->done, cancel_fd, !quota_retried)) {
+                        quota_retried = true;
+                        iocp_drain_eventfd(cancel_fd);
+                        {
+                            tt::ScopedLock l(S.lock);
+                            if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
+                        }
+                        p->untried = true;
+                        continue;
+                    }
+                }
+                quota_retried = false;
+                /* If no longer blocked on quota/xpw and reactor is up, hand off so idle waits don't pin a pool worker. */
+                if (pipe_end && !p->no_reactor && reactor_ensure()) {
+                    bool cancelled_now = false;
+                    {
+                        tt::ScopedLock l(S.lock);
+                        p->worker_cancel_fd = -1;
+                        if (p->cancelled) {
+                            status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
+                            cancelled_now = true;
+                        } else {
+                            p->state = PS_REACTOR;
+                        }
+                    }
+                    iocp_drain_eventfd(cancel_fd);
+                    if (cancelled_now) break;
+                    reactor_submit(p);
+                    handed_to_reactor = true;
+                    break;
+                }
+                struct pollfd pf[2] = { { fd, (short)(p->write ? POLLOUT : POLLIN), 0 }, { cancel_fd, POLLIN, 0 } };
+                if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; status = 0xC0000185; break; }
+                if (pf[1].revents) {
+                    iocp_drain_eventfd(cancel_fd);
+                    tt::ScopedLock l(S.lock);
+                    if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
+                    continue;
+                }
+                /* a pipe end reads what is still queued first: AF_UNIX reports a peer that closed with data of its own unread
+                 * as POLLERR (bug: the answer the server wrote before it disconnected was lost; pipe.cpp's recv_locked) */
+                if ((pf[0].revents & POLLNVAL) || ((pf[0].revents & POLLERR) && !pipe_end)) { status = p->write ? ST_PIPE_CLOSING : (p->done ? 0 : ST_PIPE_BROKEN); bytes = p->done; break; }
+                DWORD prev_done = p->done;
+                if (nb_transfer(fd, p, &status, &bytes)) break;   /* readiness can be stale when several readers share a pipe */
+                if (p->pipe_qw_bytes && p->done > prev_done) {
+                    DWORD d = p->done - prev_done;
+                    if (d > p->pipe_qw_bytes) d = p->pipe_qw_bytes;
+                    tt_pipe_qw_sub(p->o, d, p->pipe_qw_gen);
+                    p->pipe_qw_bytes -= d;
+                }
+                if (pf[0].revents & POLLERR) { status = p->write ? ST_PIPE_CLOSING : (p->done ? 0 : ST_PIPE_BROKEN); bytes = p->done; break; }
+            }
+        }
+        if (handed_to_reactor) break;
+        p = complete_and_promote(p, status, bytes, PS_WORKER, cancel_fd);
+    }
+}
+
+void *pool_worker_main(void *arg)
+{
+    pthread_setname_np(pthread_self(), "tt-iocp-wrk");
+    int cancel_fd = (int)(intptr_t)arg;
+    bool was_starting = true;
+    for (;;) {
+        pending *p = nullptr;
+        pthread_mutex_lock(&g_pool.lock);
+        if (was_starting) { g_pool.starting--; g_pool.total++; was_starting = false; }
+        for (;;) {
+            if (g_pool.q_head) {
+                p = g_pool.q_head;
+                g_pool.q_head = p->dispatch_next;
+                if (!g_pool.q_head) g_pool.q_tail = nullptr;
+                p->dispatch_next = nullptr;
+                if (g_pool.reserved) g_pool.reserved--;
+                pthread_mutex_unlock(&g_pool.lock);
+                break;
+            }
+            uint32_t seq = __atomic_load_n(&g_pool.wake_seq, __ATOMIC_ACQUIRE);
+            g_pool.idle++;
+            pthread_mutex_unlock(&g_pool.lock);
+            struct timespec end = {};
+            clock_gettime(CLOCK_MONOTONIC, &end);
+            end.tv_sec += 2;
+            bool timed_out = false;
+            for (;;) {
+                if (__atomic_load_n(&g_pool.wake_seq, __ATOMIC_ACQUIRE) != seq) break;
+                struct timespec now = {};
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                int64_t left = (int64_t)(end.tv_sec - now.tv_sec) * 1000000000LL + (end.tv_nsec - now.tv_nsec);
+                if (left <= 0) { timed_out = true; break; }
+                struct timespec rel = { (time_t)(left / 1000000000LL), (long)(left % 1000000000LL) };
+                long fr = syscall(SYS_futex, &g_pool.wake_seq, FUTEX_WAIT_PRIVATE, seq, &rel, NULL, 0);
+                if (fr == 0 || errno == EAGAIN) break;
+                if (errno == ETIMEDOUT) { timed_out = true; break; }
+            }
+            pthread_mutex_lock(&g_pool.lock);
+            g_pool.idle--;
+            if (!g_pool.q_head && timed_out && g_pool.idle + g_pool.starting >= g_pool.reserved) {
+                g_pool.total--;
+                pthread_mutex_unlock(&g_pool.lock);
+                close(cancel_fd);
+                return nullptr;
+            }
+        }
+        worker_run_chain(p, cancel_fd);
+        iocp_drain_eventfd(cancel_fd);
+    }
+    return nullptr;
+}
+
+bool pool_reserve(void)
+{
+    tt::KeepErrno ke;
+    {
+        tt::ScopedLock l(g_pool.lock);
+        if (g_pool.idle + g_pool.starting > g_pool.reserved) {
+            g_pool.reserved++;
+            return true;
+        }
+        g_pool.starting++;
+        g_pool.reserved++;
+    }
+    int efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    int pt_rc = -1;
+    if (efd >= 0) {
+        pthread_t th; pthread_attr_t a; pthread_attr_init(&a);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&a, 64 << 10);
+        pt_rc = pthread_create(&th, &a, pool_worker_main, (void *)(intptr_t)efd);
+        pthread_attr_destroy(&a);
+    }
+    if (efd < 0 || pt_rc != 0) {
+        if (efd >= 0) close(efd);
+        tt::ScopedLock l(g_pool.lock);
+        g_pool.starting--;
+        g_pool.reserved--;
+        return false;
+    }
+    return true;
+}
+
+void pool_unreserve(void)
+{
+    tt::ScopedLock l(g_pool.lock);
+    if (g_pool.reserved) g_pool.reserved--;
+}
+
+void pool_submit(pending *p)
+{
+    tt::KeepErrno ke;
+    p->dispatch_next = nullptr;
+    bool wake = false;
+    {
+        tt::ScopedLock l(g_pool.lock);
+        if (g_pool.q_tail) g_pool.q_tail->dispatch_next = p;
+        else g_pool.q_head = p;
+        g_pool.q_tail = p;
+        __atomic_add_fetch(&g_pool.wake_seq, 1u, __ATOMIC_RELEASE);
+        wake = g_pool.idle > 0;
+    }
+    if (wake) syscall(SYS_futex, &g_pool.wake_seq, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 }
 }
 
@@ -2678,15 +3218,53 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         if (err_out) *err_out = e;
         else if (tt_thread_has_teb()) tt_set_last_error(e);
     };
+    auto win_to_status = [](DWORD e) -> DWORD {
+        switch (e) {
+            case 536 /* ERROR_PIPE_LISTENING */: return 0xC00000B3u;     /* STATUS_PIPE_LISTENING */
+            case 233 /* ERROR_PIPE_NOT_CONNECTED */: return 0xC00000B0u; /* STATUS_PIPE_DISCONNECTED */
+            case 232 /* ERROR_NO_DATA */: return ST_PIPE_CLOSING;
+            case 109 /* ERROR_BROKEN_PIPE */: return ST_PIPE_BROKEN;
+            case ERROR_NOACCESS: return 0xC0000005u;                     /* STATUS_ACCESS_VIOLATION */
+            case ERROR_NOT_ENOUGH_MEMORY: return 0xC000009Au;            /* STATUS_INSUFFICIENT_RESOURCES */
+            default: return 0xC0000185u;                                 /* STATUS_IO_DEVICE_ERROR */
+        }
+    };
+    auto fail_ov = [&](DWORD st) {
+        if (ov && !already_pending && !tt_is_nt_req(ov)) {
+            tt_ov_store(ov, st, 0);
+            ov_wake_if_needed(ov);
+        }
+    };
     struct PipePin {
         PipeConnFd *cf = nullptr;
         ~PipePin() { if (cf) tt_pipe_conn_fd_release(cf); }
         PipeConnFd *take() { PipeConnFd *r = cf; cf = nullptr; return r; }
     } pipe_pin;
+    auto bind_pending_fd = [&](pending *dst, int raw_fd) -> bool {
+        if (pipe_pin.cf) {
+            dst->conn_fd = pipe_pin.take();
+            dst->fd = raw_fd;
+            dst->owns_fd = false;
+            return true;
+        }
+        if (o->type == TT_OBJ_FILE && !o->u.file.sock && raw_fd > 2) {
+            dst->fd = raw_fd;
+            dst->owns_fd = false;
+            return true;
+        }
+        tt::KeepErrno ke;
+        dst->fd = fcntl(raw_fd, F_DUPFD_CLOEXEC, 0);
+        dst->owns_fd = (dst->fd >= 0);
+        return dst->fd >= 0;
+    };
     int fd = -1;
     if (is_pipe) {
         pipe_pin.cf = tt_pipe_conn_fd_acquire(o, &fd, err_out);
-        if (!pipe_pin.cf) return 0;   /* error set: listening, disconnected */
+        if (!pipe_pin.cf) {
+            DWORD e = err_out ? *err_out : (tt_thread_has_teb() ? tt_get_last_error() : 0);
+            fail_ov(win_to_status(e));
+            return 0;   /* error set: listening, disconnected */
+        }
     } else {
         fd = o->u.file.fd;
     }
@@ -2698,7 +3276,8 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     probe.issuer_th = already_pending ? issuer_th_override : (tt_thread_has_teb() ? tt_current() : nullptr);
     bool direct_nb = fd >= 0 && (is_pipe || ((write || n > 0) && fd_is_socket(o, fd)));   /* (a pipe's rest of a message is not in the socket) */
     bool try_now = direct_nb;
-    const bool behind = tt_async_behind(o, write) || pend_queued(o, write);
+    const bool uring_behind = tt_async_behind(o, write);
+    const bool behind = uring_behind || pend_queued(o, write);
     if (__builtin_expect(behind, 0)) {
         try_now = false;
         probe.untried = true;
@@ -2732,6 +3311,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
             if (status) {
                 tt_pipe_peer_sync_end(psync, false);
                 bool pipe_nodata = write && (status == ST_PIPE_BROKEN || status == ST_PIPE_CLOSING);
+                fail_ov(pipe_nodata ? ST_PIPE_CLOSING : status);
                 if (err_out) *err_out = pipe_nodata ? 232 /* ERROR_NO_DATA */ : status_to_error(status);
                 else if (tt_thread_has_teb()) { tt_set_last_nt_error((NTSTATUS)status); if (pipe_nodata) tt_set_last_error(232 /* ERROR_NO_DATA */); }
                 return 0;
@@ -2745,10 +3325,11 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         tt_pipe_peer_sync_end(psync, false);
     }
     if (is_pipe && __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd) {
+        fail_ov(0xC00000B0u /* STATUS_PIPE_DISCONNECTED */);
         set_err(233 /* ERROR_PIPE_NOT_CONNECTED */);
         return 0;
     }
-    /* not ready: poll on io_uring (no thread), else a worker thread */
+    /* not ready: poll on io_uring (no thread), else shared epoll reactor / pooled worker */
     if (is_pipe && !write) {
         probe.pipe_rd_gen = tt_pipe_read_pend_begin(o, n);
         probe.pipe_rd_pend = true;
@@ -2770,8 +3351,9 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                     return 0;
                 }
                 if (status) {
+                    fail_ov(status);
                     if (err_out) *err_out = status_to_error(status);
-                    else tt_set_last_nt_error((NTSTATUS)status);
+                    else if (tt_thread_has_teb()) tt_set_last_nt_error((NTSTATUS)status);
                     return 0;
                 }
                 if (apc) complete_pending(&probe, 0, bytes);
@@ -2784,7 +3366,11 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     if (is_pipe && write && !apc && !behind && tt_pipe_xpw_write_busy(o)) {
         int xr = tt_pipe_xpw_defer_write(o, ov, buf, n, err_out);
         if (xr > 0) { if (done) *done = 0; set_err(997 /* ERROR_IO_PENDING */); return -1; }
-        if (xr < 0) return 0;
+        if (xr < 0) {
+            DWORD e = err_out ? *err_out : (tt_thread_has_teb() ? tt_get_last_error() : 0);
+            fail_ov(win_to_status(e));
+            return 0;
+        }
     }
     /* (already pending: tt_pipe_shared, in a no-suspend region; the program may have given the memory back meanwhile. Bug: an
      * access violation in CreateProcess, or the end of the process) */
@@ -2797,17 +3383,12 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     bool evless = !is_pipe && !tt_is_nt_req(ov) && !ov_has_event(ov) &&
                   !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2u /* FILE_SKIP_SET_EVENT_ON_HANDLE */);
     const bool pipe_quota_wait = is_pipe && write && tt_pipe_quota_blocked(o, n - probe.done);
-    if (!pipe_quota_wait && !pend_queued(o, write) && (behind || !(is_pipe && write && tt_pipe_xpw_write_busy(o)))) {
+    const bool pipe_xpw_busy = is_pipe && write && tt_pipe_xpw_write_busy(o);
+    const bool p_queued = pend_queued(o, write);
+    if (!pipe_quota_wait && !p_queued && (behind || !pipe_xpw_busy)) {
         pending *u = new (std::nothrow) pending(probe);
         if (u) {
-            if (pipe_pin.cf) {
-                u->conn_fd = pipe_pin.take();
-                u->fd = fd;
-            } else {
-                tt::KeepErrno ke;
-                u->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-            }
-            if (u->fd >= 0) {
+            if (bind_pending_fd(u, fd)) {
                 if (evless) {
                     __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
                     __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
@@ -2820,45 +3401,45 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                 }
                 clear_busy(u);
                 if (u->conn_fd) { pipe_pin.cf = u->conn_fd; u->conn_fd = nullptr; u->fd = -1; }
-                else { tt::KeepErrno ke; close(u->fd); }
+                else if (u->owns_fd && u->fd >= 0) { tt::KeepErrno ke; close(u->fd); u->fd = -1; u->owns_fd = false; }
             }
             delete u;
         }
     }
     pending *p = new (std::nothrow) pending(probe);
-    if (!p) {
+    if (!p || !bind_pending_fd(p, fd)) {
+        if (__builtin_expect(tt_debug >= 2 && p, 0))
+            TT_TRACE("iocp async io: bind fd failed fd=%d errno=%d -> STATUS_INSUFFICIENT_RESOURCES\n", fd, errno);
+        if (p) { release_pending_fd(p); delete p; }
         if (probe.pipe_rd_pend) tt_pipe_read_pend_end(o, probe.n, probe.pipe_rd_gen);
         transfer_done(o, skip_pipe_done);
-        tt_ov_store(ov, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0);
-        ov_wake_if_needed(ov);
+        fail_ov(0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */);
         set_err(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
-    {
-        tt::KeepErrno ke;
-        if (pipe_pin.cf) {
-            p->conn_fd = pipe_pin.take();
-            p->fd = fd;
-        } else {
-            p->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    bool use_worker = pipe_quota_wait || pipe_xpw_busy || uring_behind;
+    bool have_reactor = false, have_pool_res = false;
+    if (!p_queued) {
+        if (!use_worker) {
+            have_reactor = reactor_ensure();
+            if (!have_reactor) use_worker = true;
         }
-        p->cancel = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-        if (p->fd < 0 || p->cancel < 0) {
-            if (__builtin_expect(tt_debug >= 2, 0))
-                TT_TRACE("iocp async io: dup/eventfd failed fd=%d cancel=%d errno=%d -> STATUS_INSUFFICIENT_RESOURCES\n", p->fd, p->cancel, errno);
-            if (p->cancel >= 0) close(p->cancel);
-            release_pending_fd(p);
-            if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen);
-            delete p;
-            transfer_done(o, skip_pipe_done);
-            tt_ov_store(ov, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0);
-            ov_wake_if_needed(ov);
-            set_err(ERROR_NOT_ENOUGH_MEMORY);
-            return 0;
+        if (use_worker) {
+            have_pool_res = pool_reserve();
+            if (!have_pool_res) {
+                if (__builtin_expect(tt_debug >= 2, 0))
+                    TT_TRACE("iocp async io: pool_reserve failed -> STATUS_INSUFFICIENT_RESOURCES\n");
+                release_pending_fd(p);
+                if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen);
+                delete p;
+                transfer_done(o, skip_pipe_done);
+                fail_ov(0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */);
+                set_err(ERROR_NOT_ENOUGH_MEMORY);
+                return 0;
+            }
         }
     }
-    /* not stopped until the request has its thread: nobody else could complete or cancel it (bug: a caller suspended here
-     * left CancelIoEx without effect, a terminated one left the request pending for good) */
+    /* not stopped until the request is queued/dispatched: nobody else could complete or cancel it */
     tt_nosuspend_enter();
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     if (evless) {
@@ -2867,28 +3448,60 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         p->busy = true;
     }
     PendShard &S = pend_shard_for(o);
-    bool closed;
-    {
-        tt::ScopedLock l(S.lock);
-        inflight_begin(p);
-        closed = (__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) != 0 ||
-                 __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0;
-        if (!closed) {
-            if (is_pipe && write && (pipe_quota_wait || behind) && n > p->done) {
-                p->pipe_qw_bytes = n - p->done;
-                p->pipe_qw_gen = tt_pipe_qw_add(o, p->pipe_qw_bytes);
-                p->untried = true;
+    bool closed = false;
+    PendState assigned = PS_QUEUED;
+    for (;;) {
+        {
+            tt::ScopedLock l(S.lock);
+            closed = (__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) != 0 ||
+                     __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0;
+            if (closed) {
+                inflight_begin(p);
+                tt_cancel_finishing(true);
+                break;
             }
-            pend_push_locked(S, p);
+            pending *tail = pend_find_tail_locked(S, o, write, /*is_listen=*/false);
+            if (tail || have_reactor || have_pool_res) {
+                inflight_begin(p);
+                if (is_pipe && write && (pipe_quota_wait || behind || tail) && n > p->done) {
+                    p->pipe_qw_bytes = n - p->done;
+                    p->pipe_qw_gen = tt_pipe_qw_add(o, p->pipe_qw_bytes);
+                    p->untried = true;
+                }
+                assigned = tail ? PS_QUEUED : (use_worker ? PS_WORKER : PS_REACTOR);
+                p->state = assigned;
+                p->wait_uring = (!tail && uring_behind);
+                pend_push_with_tail_locked(S, p, tail);
+                break;
+            }
         }
-        else tt_cancel_finishing(true);
+        if (!use_worker) {
+            have_reactor = reactor_ensure();
+            if (!have_reactor) use_worker = true;
+        }
+        if (use_worker && !have_pool_res) {
+            have_pool_res = pool_reserve();
+            if (!have_pool_res) {
+                clear_busy(p);
+                release_pending_fd(p);
+                if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen);
+                transfer_done(o, skip_pipe_done);
+                fail_ov(0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */);
+                tt_object_release(o);
+                delete p;
+                tt_nosuspend_leave();
+                set_err(ERROR_NOT_ENOUGH_MEMORY);
+                return 0;
+            }
+        }
     }
     if (closed) {
+        if (have_pool_res) pool_unreserve();
         complete_pending(p, (is_pipe && !tt_pipe_is_shared(o)) ? ST_PIPE_BROKEN : ST_CANCELLED, 0);
         clear_busy(p);
         transfer_done(o, skip_pipe_done);
         if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen);
-        { tt::KeepErrno ke; close(p->cancel); } release_pending_fd(p);
+        release_pending_fd(p);
         inflight_end(p);
         tt_cancel_finishing(false);
         tt_object_release(o); delete p;
@@ -2897,29 +3510,16 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         set_err(997 /* ERROR_IO_PENDING */);
         return -1;
     }
-    tt_test_io_pause(2);
-    {
-        tt::KeepErrno ke;
-        pthread_t th; pthread_attr_t a; pthread_attr_init(&a);
-        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
-        int pt_rc = pthread_create(&th, &a, worker, p);
-        if (pt_rc) {
-            if (__builtin_expect(tt_debug >= 2, 0))
-                TT_TRACE("iocp async io: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
-            pthread_attr_destroy(&a);
-            { tt::ScopedLock l(S.lock); pend_erase_locked(S, p); }
-            tt_cancel_wake();
-            tt_ov_store(ov, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0);
-            ov_wake_if_needed(ov);
-            clear_busy(p);
-            if (p->pipe_qw_bytes) { tt_pipe_qw_sub(o, p->pipe_qw_bytes, p->pipe_qw_gen); p->pipe_qw_bytes = 0; }
-            close(p->cancel); release_pending_fd(p); transfer_done(o, skip_pipe_done); if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen); inflight_end(p); tt_object_release(o); delete p;
-            tt_nosuspend_leave();
-            set_err(ERROR_NOT_ENOUGH_MEMORY);
-            return 0;
-        }
-        pthread_attr_destroy(&a);
+    if (assigned == PS_QUEUED) {
+        if (have_pool_res) pool_unreserve();
+        tt_nosuspend_leave();
+        if (done) *done = 0;
+        set_err(997 /* ERROR_IO_PENDING */);
+        return -1;
     }
+    tt_test_io_pause(2);
+    if (assigned == PS_REACTOR) reactor_submit(p);
+    else pool_submit(p);
     tt_nosuspend_leave();
     if (done) *done = 0;
     set_err(997 /* ERROR_IO_PENDING */);
@@ -2946,25 +3546,12 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
             delete u;
         }
     }
-    int cfd;
-    {
-        tt::KeepErrno ke;
-        cfd = eventfd(0, EFD_CLOEXEC);
-        if (cfd < 0) {
-            if (__builtin_expect(tt_debug >= 2, 0))
-                TT_TRACE("iocp connect_pipe: eventfd failed errno=%d -> STATUS_INSUFFICIENT_RESOURCES\n", errno);
-            if (tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */))
-                ov_wake_if_needed(ov);
-            transfer_done(o, skip_pipe_done);
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return false;
-        }
-    }
-    pending *p = new (std::nothrow) pending{ o, ov, NULL, 0, false, cfd, h, listen_fd };
+    pending *p = new (std::nothrow) pending{ o, ov, NULL, 0, false, -1, h, listen_fd };
     if (!p) {
-        { tt::KeepErrno ke; close(cfd); }
-        if (tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */))
+        if (!tt_is_nt_req(ov)) {
+            tt_ov_store(ov, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0);
             ov_wake_if_needed(ov);
+        }
         transfer_done(o, skip_pipe_done);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return false;
@@ -2972,54 +3559,60 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     p->issuer = tt_issuer();
     p->issuer_th = tt_thread_has_teb() ? tt_current() : nullptr;
     p->skip_pipe_done = skip_pipe_done;
-    /* not stopped until the request has its thread: nobody else could complete or cancel it (bug: a caller suspended here
-     * left CancelIoEx without effect, a terminated one left the request pending for good) */
+    bool have_reactor = reactor_ensure();
+    bool have_pool_res = !have_reactor && pool_reserve();
+    if (!have_reactor && !have_pool_res) {
+        if (__builtin_expect(tt_debug >= 2, 0))
+            TT_TRACE("iocp connect_pipe: reactor/pool unavailable -> STATUS_INSUFFICIENT_RESOURCES\n");
+        delete p;
+        if (!tt_is_nt_req(ov)) {
+            tt_ov_store(ov, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0);
+            ov_wake_if_needed(ov);
+        }
+        transfer_done(o, skip_pipe_done);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
     tt_nosuspend_enter();
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     PendShard &S = pend_shard_for(o);
     bool closed;
+    PendState assigned = PS_QUEUED;
     {
         tt::ScopedLock l(S.lock);
         inflight_begin(p);
         closed = (__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) != 0 ||
                  __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0;
-        if (!closed) pend_push_locked(S, p);
-        else tt_cancel_finishing(true);
+        if (!closed) {
+            pending *tail = pend_find_tail_locked(S, o, false, /*is_listen=*/true);
+            assigned = tail ? PS_QUEUED : (have_reactor ? PS_REACTOR : PS_WORKER);
+            p->state = assigned;
+            pend_push_with_tail_locked(S, p, tail);
+        } else {
+            tt_cancel_finishing(true);
+        }
     }
     if (closed) {
+        if (have_pool_res) pool_unreserve();
         complete_pending(p, (o->type == TT_OBJ_FILE && o->u.file.pipe && !tt_pipe_is_shared(o)) ? ST_PIPE_BROKEN : ST_CANCELLED, 0);
         transfer_done(o, skip_pipe_done);
         tt_pipe_accept_done(o, -1);
-        { tt::KeepErrno ke; close(p->cancel); }
         inflight_end(p);
         tt_cancel_finishing(false);
         tt_object_release(o); delete p;
         tt_nosuspend_leave();
         return true;
     }
-    tt_test_io_pause(2);
-    bool ok;
-    {
-        tt::KeepErrno ke;
-        pthread_t th; pthread_attr_t a; pthread_attr_init(&a);
-        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
-        int pt_rc = pthread_create(&th, &a, worker, p);
-        ok = pt_rc == 0;
-        pthread_attr_destroy(&a);
-        if (!ok) {
-            if (__builtin_expect(tt_debug >= 2, 0))
-                TT_TRACE("iocp connect_pipe: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
-            { tt::ScopedLock l(S.lock); pend_erase_locked(S, p); }
-            tt_cancel_wake();
-            transfer_done(o, skip_pipe_done);
-            close(p->cancel); inflight_end(p); tt_object_release(o); delete p;
-            tt_ov_store(ov, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0);
-            ov_wake_if_needed(ov);
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        }
+    if (assigned == PS_QUEUED) {
+        if (have_pool_res) pool_unreserve();
+        tt_nosuspend_leave();
+        return true;
     }
+    tt_test_io_pause(2);
+    if (assigned == PS_REACTOR) reactor_submit(p);
+    else pool_submit(p);
     tt_nosuspend_leave();
-    return ok;
+    return true;
 }
 /* DisconnectNamedPipe: end the operations still waiting on a handle (with status: STATUS_PIPE_DISCONNECTED) */
 extern "C++" void tt_async_cancel_all(HANDLE h, tt_object *o, DWORD status);
@@ -3039,18 +3632,69 @@ extern bool tt_mailslot_cancel_sync(uint64_t serial);
 static bool cancel_shard(PendShard &S, tt_object *o, OVERLAPPED_ *ov, tt_thread *only, DWORD status)
 {
     bool any = false;
-    tt::ScopedLock l(S.lock);
-    for (pending *p = S.head; p; p = p->shard_next)
-        if ((!o || p->o == o) && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && !p->cancelled && !p->finishing && !(status == ST_PIPE_BROKEN && p->write)) {
-            p->cancelled = true;
-            if (p->counted_queued) {
-                p->counted_queued = false;
-                __atomic_sub_fetch(&S.queued[p->write ? 1 : 0], 1u, __ATOMIC_RELEASE);
+    bool kick_reactor = false;
+    pending *cancel_now = nullptr;
+    {
+        tt::ScopedLock l(S.lock);
+        for (pending *p = S.head; p; p = p->shard_next)
+            if ((!o || p->o == o) && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && !p->cancelled && !p->finishing && !(status == ST_PIPE_BROKEN && p->write)) {
+                __atomic_store_n(&p->cancel_status, status, __ATOMIC_RELAXED);
+                __atomic_store_n(&p->cancelled, true, __ATOMIC_SEQ_CST);
+                if (p->counted_queued) {
+                    p->counted_queued = false;
+                    __atomic_sub_fetch(&S.queued[p->write ? 1 : 0], 1u, __ATOMIC_RELEASE);
+                }
+                any = true;
+                if (p->state == PS_QUEUED) {
+                    /* Follower waiting in FIFO chain: unlink and claim directly (zero worker/eventfd needed). */
+                    pending *a = p->ahead, *b = p->behind;
+                    p->ahead = p->behind = nullptr;
+                    if (a) a->behind = b;
+                    if (b) b->ahead = a;
+                    p->state = PS_FINISHING;
+                    p->finishing = true;
+                    __atomic_add_fetch(&S.finishing, 1u, __ATOMIC_SEQ_CST);
+                    tt_cancel_finishing(true);
+                    p->dispatch_next = cancel_now;
+                    cancel_now = p;
+                } else if (p->state == PS_REACTOR) {
+                    kick_reactor = true;
+                } else if (p->state == PS_WORKER && p->worker_cancel_fd >= 0) {
+                    (void)iocp_signal_eventfd(p->worker_cancel_fd);
+                }
             }
-            __atomic_store_n(&p->cancel_status, status, __ATOMIC_RELEASE);
-            if (p->ahead) pend_unlink_chain_locked(p);
-            if (iocp_signal_eventfd(p->cancel)) any = true;
+    }
+    if (kick_reactor) {
+        __atomic_store_n(&g_reactor.cancel_dirty, 1u, __ATOMIC_SEQ_CST);
+        reactor_kick();
+    }
+    while (cancel_now) {
+        pending *p = cancel_now;
+        cancel_now = p->dispatch_next;
+        p->dispatch_next = nullptr;
+        DWORD st = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
+        if (p->pipe_qw_bytes) { tt_pipe_qw_sub(p->o, p->pipe_qw_bytes, p->pipe_qw_gen); p->pipe_qw_bytes = 0; }
+        complete_pending(p, st, 0);
+        clear_busy(p);
+        if (p->listen_fd >= 0) {
+            transfer_done(p->o, p->skip_pipe_done);
+            tt_pipe_accept_done(p->o, -1);
+        } else {
+            transfer_done(p->o, p->skip_pipe_done);
+            if (p->pipe_rd_pend) tt_pipe_read_pend_end(p->o, p->n, p->pipe_rd_gen);
         }
+        release_pending_fd(p);
+        inflight_end(p);
+        tt_object *rel_o = p->o;
+        {
+            tt::ScopedLock l(S.lock);
+            pend_erase_locked(S, p);
+        }
+        tt_object_release(rel_o);
+        __atomic_sub_fetch(&S.finishing, 1u, __ATOMIC_SEQ_CST);
+        tt_cancel_finishing(false);
+        delete p;
+    }
     return any;
 }
 static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, DWORD status = ST_CANCELLED)
