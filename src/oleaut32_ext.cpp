@@ -4302,7 +4302,7 @@ static HRESULT ctl_stage_cust(const GUID &g, VARIANT *v, GUID &key_out, std::sha
     entry_out = tt::try_wrap_shared<CtlCustVar>(raw);
     return entry_out ? S_OK : E_OUTOFMEMORY;
 }
-static bool ctl_put_cust_locked(CtlCustVec &vec, const GUID &key, std::shared_ptr<CtlCustVar> entry, std::shared_ptr<CtlCustVar> &old_out)
+static bool ctl_put_cust_locked(CtlCustVec &vec, const GUID &key, std::shared_ptr<CtlCustVar> &&entry, std::shared_ptr<CtlCustVar> &old_out)
 {
     for (auto &cd : vec) {
         if (cd.first == key) { old_out = std::move(cd.second); cd.second = std::move(entry); return true; }
@@ -6122,7 +6122,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
                 if (wci_eq_w(et->name.c_str(), ti->name.c_str())) { dup = true; break; }
             }
             if (!dup) {
-                if (types.size() >= 0xFFFFu) full = true;
+                if (types.size() >= 0xFFFFu || !tt::try_vec_grow(types, types.size() + 1)) full = true;
                 else {
                     AddRef();
                     types.push_back(ti);
