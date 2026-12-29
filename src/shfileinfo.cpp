@@ -12,7 +12,9 @@
  */
 #include "titania.h"
 #include "util/fd_io.h"
+#include "util/guest_probe.h"
 #include "util/pe_view.h"
+#include "util/try_alloc.h"
 #include "shell32_ns.h"
 #include "nls.h"
 #include <string>
@@ -42,8 +44,28 @@ bool reg_string(HKEY root, const ustr &key, const WCHAR *value, ustr *out)
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     FN("advapi32", RegGetValueW, LONG (WINAPI *)(HKEY, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
     WCHAR buf[520]; DWORD n = sizeof buf;
-    if (RegGetValueW_(root, W(key), value, 0x2 | 0x4 /* REG_SZ, REG_EXPAND_SZ */, nullptr, buf, &n)) return false;
-    *out = (const char16_t *)buf;
+    LONG rc = RegGetValueW_(root, W(key), value, 0x2 | 0x4 /* REG_SZ, REG_EXPAND_SZ */, nullptr, buf, &n);
+    if (rc == 0) {
+        size_t chars = n / sizeof(WCHAR);
+        if (chars > 520) chars = 520;
+        while (chars && buf[chars - 1] == 0) chars--;
+        *out = ustr((const char16_t *)buf, chars);
+        return true;
+    }
+    if (rc != 234 /* ERROR_MORE_DATA */) return false;
+    std::vector<WCHAR> big;
+    for (int tries = 0; tries < 4 && rc == 234; tries++) {
+        size_t want = ((size_t)n + sizeof(WCHAR) - 1) / sizeof(WCHAR) + 1;
+        if (want > UINT32_MAX / sizeof(WCHAR) || !tt::try_vec_grow(big, want)) return false;
+        big.assign(want, 0);
+        n = (DWORD)(big.size() * sizeof(WCHAR));
+        rc = RegGetValueW_(root, W(key), value, 0x2 | 0x4, nullptr, big.data(), &n);
+    }
+    if (rc != 0) return false;
+    size_t chars = n / sizeof(WCHAR);
+    if (chars > big.size()) chars = big.size();
+    while (chars && big[chars - 1] == 0) chars--;
+    *out = ustr((const char16_t *)big.data(), chars);
     return true;
 }
 bool reg_dword(HKEY root, const ustr &key, const WCHAR *value, DWORD *out)
@@ -59,7 +81,18 @@ ustr expand(const ustr &s)
     FN("kernel32", ExpandEnvironmentStringsW, DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD));
     WCHAR b[520];
     DWORD n = ExpandEnvironmentStringsW_(W(s), b, 520);
-    return n && n <= 520 ? ustr((const char16_t *)b) : s;
+    if (n && n <= 520) return ustr((const char16_t *)b);
+    if (n > 520) {
+        std::vector<WCHAR> big;
+        for (int tries = 0; tries < 4 && n > big.size(); tries++) {
+            size_t want = (size_t)n + 1;
+            if (want > UINT32_MAX || !tt::try_vec_grow(big, want)) return s;
+            big.assign(want, 0);
+            n = ExpandEnvironmentStringsW_(W(s), big.data(), (DWORD)big.size());
+            if (n && n <= big.size()) return ustr((const char16_t *)big.data());
+        }
+    }
+    return s;
 }
 /* the item: path, name part, extension (lower case, with the dot) */
 struct item { ustr path, name, ext; bool folder = false, drive = false, system = false /* not in the file system */; DWORD attrs = 0; };
@@ -317,11 +350,13 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
 {
     (void)cb;
     if (!path) return 0;
-    bool have_info = info && tt_mem_writable(info, sizeof(SHFILEINFOW_));
+    SHFILEINFOW_ local_info = {};
+    bool have_info = info && tt_mem_writable(info, sizeof(SHFILEINFOW_)) && tt_probe_peek_copy(&local_info, info, sizeof(local_info));
     if (have_info) {
-        info->hIcon = nullptr;
-        info->szDisplayName[0] = 0;
-        info->szTypeName[0] = 0;
+        local_info.hIcon = nullptr;
+        local_info.szDisplayName[0] = 0;
+        local_info.szTypeName[0] = 0;
+        if (!tt_probe_poke_copy(info, &local_info, sizeof(local_info))) have_info = false;
     }
     item it;
     tt_shell::Loc loc;   /* what the list names, or the path */
@@ -346,7 +381,8 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
             }
             tt_set_last_error(0);
         } else {
-            it.path.assign((const char16_t *)path, plen);
+            if (!tt::try_str_reset_resize(it.path, plen) || !tt_probe_peek_copy(&it.path[0], path, plen * sizeof(WCHAR)))
+                return 0;
         }
     }
     size_t slash = it.path.find_last_of(u"\\/");
@@ -377,7 +413,7 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
     if (flags & (SHGFI_ICON | SHGFI_ICONLOCATION | SHGFI_SYSICONINDEX)) icon_location(it, &ifile, &iidx, &mod);
     if (flags & SHGFI_SYSICONINDEX) {
         int i = sys_index(ifile, iidx, &mod);
-        if (have_info) info->iIcon = i;
+        if (have_info) local_info.iIcon = i;
         void *himl = nullptr;
         {
             tt::ScopedLock l(sys_lock);
@@ -392,13 +428,13 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
         HANDLE h = ifile.empty() ? nullptr : load_icon_mod(ifile, iidx, size, &mod);
         if (!h) { FN("user32", CopyImage, HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT)); FN("user32", LoadIconW, HANDLE (WINAPI *)(HMODULE, const WCHAR *));
                   h = CopyImage_(LoadIconW_(nullptr, (const WCHAR *)(uintptr_t)32512), 1, size, size, 0); }
-        info->hIcon = h;
-        info->iIcon = sys_index(ifile, iidx, &mod);
-        if (!(flags & SHGFI_ATTRIBUTES)) info->dwAttributes = 0;
+        local_info.hIcon = h;
+        local_info.iIcon = sys_index(ifile, iidx, &mod);
+        if (!(flags & SHGFI_ATTRIBUTES)) local_info.dwAttributes = 0;
     }
-    if (flags & SHGFI_DISPLAYNAME) put(info->szDisplayName, 260, (flags & SHGFI_PIDL) && !loc.file ? ustr((const char16_t *)tt_shell::last_name(loc, path, 0).c_str()) : display_name(it));
-    if (flags & SHGFI_TYPENAME) put(info->szTypeName, 80, type_name(it));
-    if (flags & SHGFI_ICONLOCATION) { put(info->szDisplayName, 260, ifile); info->iIcon = iidx; }
+    if (flags & SHGFI_DISPLAYNAME) put(local_info.szDisplayName, 260, (flags & SHGFI_PIDL) && !loc.file ? ustr((const char16_t *)tt_shell::last_name(loc, path, 0).c_str()) : display_name(it));
+    if (flags & SHGFI_TYPENAME) put(local_info.szTypeName, 80, type_name(it));
+    if (flags & SHGFI_ICONLOCATION) { put(local_info.szDisplayName, 260, ifile); local_info.iIcon = iidx; }
     if (flags & SHGFI_ATTRIBUTES) {
         if ((flags & SHGFI_USEFILEATTRIBUTES) && !(flags & SHGFI_PIDL)) {
             /* Win11 26100 (S132-WO-64 & S150-WO-40): map attrs only with SHGFI_ATTR_SPECIFIED; otherwise 0. */
@@ -409,9 +445,9 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
                 if (it.attrs & FILE_ATTRIBUTE_DIRECTORY_)  a |= 0x20000000u /* SFGAO_FOLDER */;
                 if (it.attrs & FILE_ATTRIBUTE_COMPRESSED_) a |= 0x04000000u /* SFGAO_COMPRESSED */;
                 if (it.attrs & FILE_ATTRIBUTE_ENCRYPTED_)  a |= 0x00002000u /* SFGAO_ENCRYPTED */;
-                info->dwAttributes = a & info->dwAttributes;
+                local_info.dwAttributes = a & local_info.dwAttributes;
             } else {
-                info->dwAttributes = 0;
+                local_info.dwAttributes = 0;
             }
             if (!(flags & (SHGFI_TYPENAME | SHGFI_DISPLAYNAME | SHGFI_ICON | SHGFI_ICONLOCATION | SHGFI_SYSICONINDEX)))
                 tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -425,11 +461,18 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
                 loc.dir = it.folder;
                 loc.file = !it.drive;
             }
-            DWORD a = tt_shell::attributes(loc, (flags & SHGFI_ATTR_SPECIFIED) ? info->dwAttributes : ~0u);
-            info->dwAttributes = (flags & SHGFI_ATTR_SPECIFIED) ? a & info->dwAttributes : a;
+            DWORD a = tt_shell::attributes(loc, (flags & SHGFI_ATTR_SPECIFIED) ? local_info.dwAttributes : ~0u);
+            local_info.dwAttributes = (flags & SHGFI_ATTR_SPECIFIED) ? a & local_info.dwAttributes : a;
         }
     } else if (flags & SHGFI_USEFILEATTRIBUTES) {
         tt_set_last_error(0);
+    }
+    if (!tt_probe_poke_copy(info, &local_info, sizeof(local_info))) {
+        if (local_info.hIcon) {
+            FN("user32", DestroyIcon, BOOL (WINAPI *)(HANDLE));
+            if (DestroyIcon_) DestroyIcon_(local_info.hIcon);
+        }
+        return (flags & SHGFI_SYSICONINDEX) ? ret : 0;
     }
     return ret;
 }
@@ -458,7 +501,11 @@ static WINAPI HANDLE tt_ExtractIconW(HINSTANCE inst, const WCHAR *file, UINT ind
     if (!file) return nullptr;
     size_t flen = 0;
     if (!tt_safe_wcsnlen(file, 32768, &flen) || flen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    ustr f((const char16_t *)file, flen);
+    ustr f;
+    if (!tt::try_str_reset_resize(f, flen) || !tt_probe_peek_copy(&f[0], file, flen * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
     LoadedMod mod;
     if ((int)index == -1) return (HANDLE)(uintptr_t)icon_count_mod(f, &mod);
     FN("user32", GetSystemMetrics, int (WINAPI *)(int));
@@ -480,7 +527,11 @@ static WINAPI UINT tt_ExtractIconExW(const WCHAR *file, int index, HANDLE *large
     if (!file) return 0;
     size_t flen = 0;
     if (!tt_safe_wcsnlen(file, 32768, &flen) || flen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFFu; }
-    ustr f((const char16_t *)file, flen);
+    ustr f;
+    if (!tt::try_str_reset_resize(f, flen) || !tt_probe_peek_copy(&f[0], file, flen * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0xFFFFFFFFu;
+    }
     LoadedMod mod;
     UINT total = icon_count_mod(f, &mod);
     if (index == -1 && !large && !small) return total;
@@ -512,8 +563,12 @@ static WINAPI UINT tt_ExtractIconExW(const WCHAR *file, int index, HANDLE *large
             if (s) DestroyIcon_(s);
             break;
         }
-        if (large) large[i] = l;
-        if (small) small[i] = s;
+        if ((large && !tt_probe_poke_copy(large + i, &l, sizeof(l))) ||
+            (small && !tt_probe_poke_copy(small + i, &s, sizeof(s)))) {
+            if (l) DestroyIcon_(l);
+            if (s) DestroyIcon_(s);
+            break;
+        }
         got++;
         if (index < 0) break;
     }
@@ -537,7 +592,8 @@ static WINAPI UINT tt_SHExtractIconsW(const WCHAR *file, int index, int cx, int 
     size_t flen = 0;
     if (!file || !tt_safe_wcsnlen(file, 32768, &flen)) return 0;
     if (flen == 0) return 0xFFFFFFFFu;
-    ustr f((const char16_t *)file, flen);
+    ustr f;
+    if (!tt::try_str_reset_resize(f, flen) || !tt_probe_peek_copy(&f[0], file, flen * sizeof(WCHAR))) return 0;
     LoadedMod mod;
     UINT total = icon_count_mod(f, &mod);
     if (!icons) {
@@ -571,6 +627,7 @@ static WINAPI UINT tt_SHExtractIconsW(const WCHAR *file, int index, int cx, int 
     int sz_lo = (int)(cx_lo ? cx_lo : (cy_lo ? cy_lo : 32u));
     int sz_hi = (int)(cx_hi ? cx_hi : (cy_hi ? cy_hi : 0u));
     if (sz_hi > 0 && (count & 1u)) return 0;
+    FN("user32", DestroyIcon, BOOL (WINAPI *)(HANDLE));
     UINT got = 0;
     if (sz_hi > 0 && count >= 2) {
         for (UINT i = 0; i + 1 < count; i += 2) {
@@ -582,12 +639,18 @@ static WINAPI UINT tt_SHExtractIconsW(const WCHAR *file, int index, int cx, int 
             HANDLE h1 = load_icon_mod(f, k, sz_lo, &mod);
             if (!h1) break;
             HANDLE h2 = load_icon_mod(f, k, sz_hi, &mod);
-            icons[i] = h1;
-            if (ids) ids[i] = (UINT)(index < 0 ? (int)i : k);
+            UINT id1 = (UINT)(index < 0 ? (int)i : k);
+            if (!tt_probe_poke_copy(icons + i, &h1, sizeof(h1)) || (ids && !tt_probe_poke_copy(ids + i, &id1, sizeof(id1)))) {
+                if (DestroyIcon_) { DestroyIcon_(h1); if (h2) DestroyIcon_(h2); }
+                break;
+            }
             got++;
             if (!h2) break;
-            icons[i + 1] = h2;
-            if (ids) ids[i + 1] = (UINT)(index < 0 ? (int)(i + 1) : k);
+            UINT id2 = (UINT)(index < 0 ? (int)(i + 1) : k);
+            if (!tt_probe_poke_copy(icons + i + 1, &h2, sizeof(h2)) || (ids && !tt_probe_poke_copy(ids + i + 1, &id2, sizeof(id2)))) {
+                if (DestroyIcon_) DestroyIcon_(h2);
+                break;
+            }
             got++;
             if (index < 0) break;
         }
@@ -599,8 +662,11 @@ static WINAPI UINT tt_SHExtractIconsW(const WCHAR *file, int index, int cx, int 
             }
             HANDLE h = load_icon_mod(f, k, sz_lo, &mod);
             if (!h) break;
-            icons[i] = h;
-            if (ids) ids[i] = (UINT)(index < 0 ? (int)i : k);
+            UINT id = (UINT)(index < 0 ? (int)i : k);
+            if (!tt_probe_poke_copy(icons + i, &h, sizeof(h)) || (ids && !tt_probe_poke_copy(ids + i, &id, sizeof(id)))) {
+                if (DestroyIcon_) DestroyIcon_(h);
+                break;
+            }
             got++;
             if (index < 0) break;
         }

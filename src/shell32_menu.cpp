@@ -283,8 +283,7 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **out) override
         {
-            if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
-            *out = nullptr;
+            if (!tt_probe_out_ptr(out)) return E_POINTER;
             GUID giid{};
             if (!tt_probe_guid_ref(riid, &giid)) return E_POINTER;
             SelfPin pin(o);
@@ -344,14 +343,20 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IShellExtInit_) { AddRef(); *out = &ext_init_; return S_OK; }
-        if (*piid == IID_IObjectWithSite_) { AddRef(); *out = &object_site_; return S_OK; }
-        if (*piid == IID_IContextMenuCB && cb_obj_) { AddRef(); *out = &cb_tearoff_; return S_OK; }
-        return qi(*piid, out, { &IID_IContextMenu_, &IID_IContextMenu2_, &IID_IContextMenu3_ });
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+        auto put = [&](void *iface) -> HRESULT {
+            AddRef();
+            if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { Release(); return E_POINTER; }
+            return S_OK;
+        };
+        if (g == IID_IShellExtInit_) return put(&ext_init_);
+        if (g == IID_IObjectWithSite_) return put(&object_site_);
+        if (g == IID_IContextMenuCB && cb_obj_) return put(&cb_tearoff_);
+        if (g == IID_IUnknown || g == IID_IContextMenu_ || g == IID_IContextMenu2_ || g == IID_IContextMenu3_)
+            return put(static_cast<IContextMenu3_ *>(this));
+        return E_NOINTERFACE;
     }
 
     HRESULT WINAPI QueryContextMenu(HANDLE menu, UINT index, UINT first, UINT last, UINT flags) override
@@ -518,8 +523,8 @@ public:
     HRESULT WINAPI HandleMenuMsg2(UINT msg, WPARAM wp, LPARAM lp, LRESULT *pres) override
     {
         if (pres) {
-            if (!tt_shell::can_write(pres, sizeof(*pres))) return E_POINTER;
-            *pres = 0;
+            LRESULT z = 0;
+            if (!tt_shell::can_write(pres, sizeof(*pres)) || !tt_probe_poke_copy(pres, &z, sizeof(z))) return E_POINTER;
         }
         if (msg != 0x0117u /* WM_INITMENUPOPUP */ && msg != 0x002Bu /* WM_DRAWITEM */ &&
             msg != 0x002Cu /* WM_MEASUREITEM */ && msg != 0x0120u /* WM_MENUCHAR */)
@@ -707,8 +712,10 @@ private:
         for (size_t i = 0; i < items_.size(); i++) {
             Loc l = item(i);
             if (l.kind != Ns::Fs || !l.file || !means_itself(l.path)) return wstr();
+            if (!sh_str_grow(all, l.path.size() + 1)) return wstr();
             all.append(l.path.c_str(), l.path.size() + 1);
         }
+        if (!sh_str_grow(all, 1)) return wstr();
         all += u'\0';
         return all;
     }
@@ -963,23 +970,23 @@ HRESULT make_menu(HWND hwnd, const void *folder, UINT n, const void **pidls, ISh
 static WINAPI HRESULT tt_CDefFolderMenu_Create2(const void *folder, HWND hwnd, UINT n, const void **pidls, IShellFolder_s32 *psf, LPFNDFMCALLBACK_ fn,
                                                 UINT, const HANDLE *, void **out)
 {
-    if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
     return make_menu(hwnd, folder, n, pidls, psf, fn, nullptr, IID_IContextMenu_, out);
 }
 static WINAPI HRESULT tt_SHCreateDefaultContextMenu(const DEFCONTEXTMENU_ *d, const GUID *riid, void **out)
 {
-    if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    if (!d || !riid || !tt_shell::can_read(d, sizeof(*d)) || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
-    return make_menu(d->hwnd, d->pidlFolder, d->cidl, d->apidl, d->psf, nullptr, (IContextMenuCB_ *)d->pcmcb, *riid, out);
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    DEFCONTEXTMENU_ snap{};
+    GUID g{};
+    if (!d || !tt_shell::can_read(d, sizeof(*d)) || !tt_probe_peek_copy(&snap, d, sizeof(snap)) || !tt_probe_read_guid(riid, &g))
+        return E_INVALIDARG;
+    return make_menu(snap.hwnd, snap.pidlFolder, snap.cidl, snap.apidl, snap.psf, nullptr, (IContextMenuCB_ *)snap.pcmcb, g, out);
 }
 
 static WINAPI HRESULT tt_SHELL32_CDefFolderMenu_Create2Ex(const void *folder, HWND hwnd, UINT n, const void **pidls,
     IShellFolder_s32 *psf, IContextMenuCB_ *cb, UINT, const HANDLE *, void **out)
 {
-    if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
     return make_menu(hwnd, folder, n, pidls, psf, nullptr, cb, IID_IContextMenu_, out);
 }
 static WINAPI UINT tt_SHELL32_CDefFolderMenu_MergeMenu(HINSTANCE hinst, UINT idMainMerge, UINT idPopupMerge, void *pqcm)
@@ -1021,10 +1028,10 @@ static WINAPI UINT tt_SHELL32_CDefFolderMenu_MergeMenu(HINSTANCE hinst, UINT idM
 static WINAPI HRESULT tt_SHELL32_CDrivesContextMenu_Create(HWND hwnd, IShellFolder_s32 *psf, const void *folder,
     UINT n, const void **pidls, const GUID *riid, void **out)
 {
-    if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    if (!riid || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
-    return make_menu(hwnd, folder, n, pidls, psf, nullptr, nullptr, *riid, out);
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    return make_menu(hwnd, folder, n, pidls, psf, nullptr, nullptr, g, out);
 }
 static WINAPI HRESULT tt_SHELL32_CLocationContextMenu_Create(HWND hwnd, IShellFolder_s32 *psf, const void *folder,
     UINT n, const void **pidls, const GUID *riid, void **out)
@@ -1033,11 +1040,11 @@ static WINAPI HRESULT tt_SHELL32_CLocationContextMenu_Create(HWND hwnd, IShellFo
 }
 static WINAPI HRESULT tt_SHELL32_CRecentDocsContextMenu_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **out)
 {
-    if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
     if (outer) return (HRESULT)0x80040110u; /* CLASS_E_NOAGGREGATION */
-    if (!riid || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
-    return make_menu(nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr, *riid, out);
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    return make_menu(nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr, g, out);
 }
 static WINAPI HRESULT tt_SHELL32_CreateFileFolderContextMenu(HWND hwnd, IShellFolder_s32 *psf, const void *folder,
     UINT n, const void **pidls, const GUID *riid, void **out)

@@ -36,6 +36,7 @@
 #include "util/com_slots.h"
 #include "util/fd_io.h"
 #include "util/open_eintr.h"
+#include "util/readdir.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
@@ -482,6 +483,27 @@ bool class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD bytes)
 {
     return class_value_view(clsid, sub, 0, out, bytes);
 }
+bool class_value_str(const GUID &clsid, const char *sub, std::u16string &out)
+{
+    out.clear();
+    WCHAR key[160];
+    guid_key(clsid, key, "CLSID\\", sub);
+    DWORD cb = 0;
+    if (tt_reg_internal_get_value((HANDLE)(ULONG_PTR)0x80000000 /* HKCR */, (const char16_t *)key, nullptr, 0x2u, nullptr, nullptr, &cb) || cb < sizeof(WCHAR))
+        return false;
+    size_t nchars = (cb + sizeof(WCHAR) - 1) / sizeof(WCHAR);
+    if (!tt::try_str_reset_resize(out, nchars)) return false;
+    DWORD cb2 = (DWORD)(nchars * sizeof(WCHAR));
+    if (tt_reg_internal_get_value((HANDLE)(ULONG_PTR)0x80000000 /* HKCR */, (const char16_t *)key, nullptr, 0x2u, nullptr, out.data(), &cb2)) {
+        out.clear();
+        return false;
+    }
+    size_t got = cb2 / sizeof(WCHAR);
+    if (got > out.size()) got = out.size();
+    while (got && out[got - 1] == 0) got--;
+    out.resize(got);
+    return !out.empty();
+}
 }
 static bool wcs_ieq_ascii(const WCHAR *w, const char *a);
 namespace {
@@ -545,20 +567,22 @@ struct DefaultHandlerFactory final : tt::Com<DefaultHandlerFactory, IClassFactor
     explicit DefaultHandlerFactory(const GUID &c) : clsid_(c) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        return qi(*piid, out, { &IID_IClassFactory });
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_IClassFactory) {
+            AddRef();
+            void *iface = static_cast<IClassFactory *>(this);
+            if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { Release(); return E_POINTER; }
+            return S_OK;
+        }
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID local_iid;
-        memcpy(&local_iid, piid, sizeof(local_iid));
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID local_iid{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &local_iid)) return E_POINTER;
         typedef HRESULT (WINAPI *f_t)(const GUID *, tt::IUnknown *, const GUID *, void **);
         f_t f = api<f_t>("ole32", "OleCreateDefaultHandler");
         return f ? f(&clsid_, outer, &local_iid, out) : (HRESULT)0x80040111;
@@ -584,18 +608,16 @@ static bool is_ole32_dll_path(const WCHAR *p)
 }
 HRESULT inproc_from_registry(const GUID &clsid, DWORD ctx, const GUID &iid, void **out)
 {
-    WCHAR path[1024];
+    std::u16string path;
     bool from_handler = false;
-    bool found = ((ctx & CLSCTX_INPROC_SERVER) && class_value(clsid, "\\InprocServer32", path, sizeof path));
-    if (!found && (ctx & CLSCTX_INPROC_HANDLER) && class_value(clsid, "\\InprocHandler32", path, sizeof path)) {
+    bool found = ((ctx & CLSCTX_INPROC_SERVER) && class_value_str(clsid, "\\InprocServer32", path));
+    if (!found && (ctx & CLSCTX_INPROC_HANDLER) && class_value_str(clsid, "\\InprocHandler32", path)) {
         found = true;
         from_handler = true;
     }
     if (!found && (ctx & CLSCTX_INPROC_SERVER)) {
         if (const char16_t *sys = system_class_server(clsid)) {
-            size_t i = 0;
-            for (; sys[i] && i + 1 < sizeof path / sizeof *path; i++) path[i] = (WCHAR)sys[i];
-            path[i] = 0;
+            path = sys;
             found = true;
         }
     }
@@ -615,8 +637,8 @@ HRESULT inproc_from_registry(const GUID &clsid, DWORD ctx, const GUID &iid, void
         return REGDB_E_CLASSNOTREG;
     }
     uint8_t model = from_handler ? (uint8_t)SRV_MOD_STA : class_threading_model(clsid);
-    HRESULT hr = server_class_object(path, clsid, iid, out, model);
-    if (hr == (HRESULT)0x80040111 && from_handler && is_ole32_dll_path(path)) {
+    HRESULT hr = server_class_object((WCHAR *)path.data(), clsid, iid, out, model);
+    if (hr == (HRESULT)0x80040111 && from_handler && is_ole32_dll_path((const WCHAR *)path.c_str())) {
         DefaultHandlerFactory *f = new (std::nothrow) DefaultHandlerFactory(clsid);
         if (!f) return E_OUTOFMEMORY;
         hr = f->QueryInterface(iid, out);
@@ -660,11 +682,17 @@ static __attribute__((noinline)) HRESULT sxs_class_object(const GUID &clsid, con
     tt_sxs_class c;
     if (clsid == CLSID_InProcFreeMarshaler || !tt_sxs_com_class(clsid, &c)) return REGDB_E_CLASSNOTREG;
     char *win = c.file[0] == '/' ? tt_unix_to_win(c.file.c_str()) : nullptr;
-    WCHAR path[1024];
-    int n = tt_utf8_to_utf16(win ? win : c.file.c_str(), -1, path, 1024);
-    TT_TRACE("COM: the activation context's server: %s\n", win ? win : c.file.c_str());
+    const char *src = win ? win : c.file.c_str();
+    int need = tt_utf8_to_utf16(src, -1, nullptr, 0);
+    std::u16string path;
+    int n = 0;
+    if (need > 0 && tt::try_str_reset_resize(path, (size_t)need)) {
+        n = tt_utf8_to_utf16(src, -1, (WCHAR *)path.data(), need);
+        if (n > 0) path.resize((size_t)n - 1);
+    }
+    TT_TRACE("COM: the activation context's server: %s\n", src);
     free(win);
-    return n > 0 ? server_class_object(path, c.clsid, iid, out) : REGDB_E_CLASSNOTREG;
+    return n > 0 ? server_class_object((WCHAR *)path.data(), c.clsid, iid, out) : REGDB_E_CLASSNOTREG;
 }
 
 static bool is_urlmon_builtin_clsid(const GUID &c)
@@ -2220,7 +2248,7 @@ bool rot_remote_find(const BYTE *comp_data, size_t comp_len, pid_t target_linux_
     DIR *d = opendir(dir.c_str());
     if (!d) return false;
     bool hit = false;
-    while (struct dirent *de = readdir(d)) {
+    while (struct dirent *de = tt_readdir(d)) {
         if (strncmp(de->d_name, pre, 18)) continue;
         unsigned pid = 0;
         DWORD ck = 0;
@@ -2267,7 +2295,7 @@ void rot_remote_enum_mks(std::vector<std::vector<BYTE>> *out)
     if (dir.empty()) return;
     DIR *d = opendir(dir.c_str());
     if (!d) return;
-    while (struct dirent *de = readdir(d)) {
+    while (struct dirent *de = tt_readdir(d)) {
         unsigned pid = 0;
         DWORD ck = 0;
         if (!rot_parse_fname_pid_cookie(de->d_name, &pid, &ck)) continue;
@@ -2424,11 +2452,13 @@ class RunningObjectTable final : public IRunningObjectTable {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IRunningObjectTable) { *out = this; return S_OK; }
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_IRunningObjectTable) {
+            void *self = this;
+            return tt_probe_poke_copy(out, &self, sizeof(self)) ? S_OK : E_POINTER;
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return 2; }            /* process-wide singleton */
@@ -2466,8 +2496,7 @@ public:
     }
     HRESULT WINAPI GetObject(IMoniker *name, tt::IUnknown **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!name || !tt_probe_com_iface(name, 23, true)) return E_INVALIDARG;
         IMoniker *reduced = nullptr;
         std::vector<BYTE> comp;
@@ -2475,13 +2504,18 @@ public:
         if (hr < 0) return hr;
         tt::CallRefs refs;
         if (reduced) refs.hold(reduced, safe_rel_unk);
-        return rot_get(reduced, &comp, out);
+        tt::IUnknown *got = nullptr;
+        hr = rot_get(reduced, &comp, &got);
+        if (hr >= 0 && !tt_probe_poke_copy(out, &got, sizeof(got))) {
+            if (got) tt::com_release_safe(got);
+            return E_POINTER;
+        }
+        return hr;
     }
     HRESULT WINAPI NoteChangeTime(DWORD cookie, FILETIME *t) override
     {
-        if (!t || !tt_mem_readable(t, sizeof(FILETIME))) return E_INVALIDARG;
-        FILETIME ft;
-        memcpy(&ft, t, sizeof(ft));
+        FILETIME ft{};
+        if (!t || !tt_mem_readable(t, sizeof(FILETIME)) || !tt_probe_peek_copy(&ft, t, sizeof(ft))) return E_INVALIDARG;
         return rot_note_change_time_impl(cookie, ft);
     }
     HRESULT WINAPI GetTimeOfLastChange(IMoniker *name, FILETIME *t) override
@@ -2511,8 +2545,7 @@ public:
             }
         }
         if (!ok) return MK_E_UNAVAILABLE;
-        memcpy(t, &ft, sizeof(ft));
-        return S_OK;
+        return tt_probe_poke_copy(t, &ft, sizeof(ft)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI EnumRunning(IEnumMoniker **out) override
     {
@@ -2663,6 +2696,14 @@ HRESULT tt_rot_irot_register(const BYTE *key, size_t key_len, const BYTE *obj, s
     FILETIME ch{};
     if (ft) { ch.dwLowDateTime = ft->dwLowDateTime; ch.dwHighDateTime = ft->dwHighDateTime; }
     else now_filetime(&ch);
+    std::vector<BYTE> comp_v, obj_v, mk_v, comp_copy, obj_copy, mk_copy;
+    if ((key_len && (!tt::try_vec_grow(comp_v, key_len) || !tt::try_vec_grow(comp_copy, key_len))) ||
+        (obj_len && (!tt::try_vec_grow(obj_v, obj_len) || !tt::try_vec_grow(obj_copy, obj_len))) ||
+        (mk_len && (!tt::try_vec_grow(mk_v, mk_len) || !tt::try_vec_grow(mk_copy, mk_len))))
+        return E_OUTOFMEMORY;
+    if (key_len) { comp_v.assign(key, key + key_len); comp_copy.assign(key, key + key_len); }
+    if (obj_len) { obj_v.assign(obj, obj + obj_len); obj_copy.assign(obj, obj + obj_len); }
+    if (mk_len) { mk_v.assign(mk, mk + mk_len); mk_copy.assign(mk, mk + mk_len); }
     rot_entry copy{};
     bool dup = false;
     DWORD k = 0;
@@ -2673,14 +2714,22 @@ HRESULT tt_rot_irot_register(const BYTE *key, size_t key_len, const BYTE *obj, s
         rot_entry e{};
         e.cookie = k;
         e.changed = ch;
-        if (key_len) e.comp.assign(key, key + key_len);
-        if (obj_len) e.raw_obj.assign(obj, obj + obj_len);
-        if (mk_len) e.raw_mk.assign(mk, mk + mk_len);
+        e.comp = std::move(comp_v);
+        e.raw_obj = std::move(obj_v);
+        e.raw_mk = std::move(mk_v);
         e.in_use = 1;
         e.irot_raw = true;
         e.apt_id = cur_apt_id;
         e.reg_apt = reg_apt;
-        copy = e;
+        copy.cookie = k;
+        copy.changed = ch;
+        copy.comp = std::move(comp_copy);
+        copy.raw_obj = std::move(obj_copy);
+        copy.raw_mk = std::move(mk_copy);
+        copy.in_use = 1;
+        copy.irot_raw = true;
+        copy.apt_id = cur_apt_id;
+        copy.reg_apt = reg_apt;
         if (!e.comp.empty()) rot_by_comp[bytes_hash(e.comp.data(), e.comp.size())].push_back(k);
         rot.emplace(k, std::move(e));
     }
@@ -2964,9 +3013,10 @@ static WINAPI HRESULT tt_RegisterActiveObject(tt::IUnknown *obj, const GUID *cls
     if (!obj || !clsid || !reg) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
     GUID local_clsid;
-    if (!tt_peek_copy(&local_clsid, clsid, sizeof(local_clsid)) || !tt_mem_writable(reg, sizeof(DWORD)) || !tt_probe_com_iface(obj, 3, true))
+    DWORD zreg = 0;
+    if (!tt_peek_copy(&local_clsid, clsid, sizeof(local_clsid)) || !tt_mem_writable(reg, sizeof(DWORD)) ||
+        !tt_probe_poke_copy(reg, &zreg, sizeof(zreg)) || !tt_probe_com_iface(obj, 3, true))
         return E_INVALIDARG;
-    *reg = 0;
     tt::IUnknown *u = nullptr;   /* the object's identity is registered, as Windows does */
     HRESULT qhr;
     GUID giid = IID_IUnknown;
@@ -2987,14 +3037,19 @@ static WINAPI HRESULT tt_RevokeActiveObject(DWORD reg, void *reserved)
 static WINAPI HRESULT tt_GetActiveObject(const GUID *clsid, void *reserved, tt::IUnknown **out)
 {
     (void)reserved;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
-    *out = nullptr;
-    if (!clsid || !tt_mem_readable(clsid, sizeof(*clsid))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    if (!tt_probe_out_ptr((void **)out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    GUID g{};
+    if (!clsid || !tt_mem_readable(clsid, sizeof(*clsid)) || !tt_probe_peek_copy(&g, clsid, sizeof(g))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
-    GUID g;
-    memcpy(&g, clsid, sizeof(g));
     std::vector<BYTE> c = active_comp(g);
-    return rot_get(nullptr, &c, out);
+    tt::IUnknown *got = nullptr;
+    HRESULT hr = rot_get(nullptr, &c, &got);
+    if (hr >= 0 && !tt_probe_poke_copy(out, &got, sizeof(got))) {
+        if (got) tt::com_release_safe(got);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return E_INVALIDARG;
+    }
+    return hr;
 }
 
 /* ------------------------------------------------------------------ bind contexts */
@@ -3007,7 +3062,7 @@ public:
     static StringEnum *create(const std::vector<WCHAR *> &v, size_t pos)
     {
         std::vector<WCHAR *> duped;
-        duped.reserve(v.size());
+        if (!v.empty() && !tt::try_vec_grow(duped, v.size())) return nullptr;
         for (WCHAR *s : v) {
             WCHAR *d = tt_co_wcsdup_alloc(s);
             if (!d) {

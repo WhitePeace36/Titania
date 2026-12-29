@@ -933,10 +933,20 @@ HRESULT parse_absolute(const wstr &name, void *pbc, Pidl &out)
     if (starts(name, u"shell:")) return parse_shell_url(name.substr(6), pbc, out);
     if (starts(name, u"file:")) {
         auto fn = TT_BUILTIN_FN("shlwapi", PathCreateFromUrlW, HRESULT, const WCHAR *, WCHAR *, DWORD *, DWORD);
-        std::vector<WCHAR> b(name.size() + 16);
-        DWORD n = (DWORD)b.size();
-        if (!fn || fn(name.c_str(), b.data(), &n, 0) != S_OK) return E_INVALIDARG;
-        return parse_path(b.data(), pbc, out);
+        if (!fn) return E_INVALIDARG;
+        size_t cap = 0;
+        if (!tt::checked_add(name.size(), (size_t)16u, &cap) || cap > UINT32_MAX) return E_OUTOFMEMORY;
+        std::vector<WCHAR> b;
+        for (int tries = 0; tries < 4; tries++) {
+            if (!tt::try_vec_grow(b, cap)) return E_OUTOFMEMORY;
+            b.resize(cap);
+            DWORD n = (DWORD)b.size();
+            HRESULT hr = fn(name.c_str(), b.data(), &n, 0);
+            if (hr == S_OK) return parse_path(b.data(), pbc, out);
+            if (hr != E_POINTER || n < cap || n >= UINT32_MAX) return E_INVALIDARG;
+            cap = (size_t)n + 1u;
+        }
+        return E_INVALIDARG;
     }
     wstr p = drive_root(name);
     if (is_url(p)) {
@@ -989,12 +999,24 @@ public:
     HRESULT WINAPI Reset() override { idx_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumIDList_s32 **out) override
     {
-        if (!out || !can_write(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        auto *c = new (std::nothrow) EnumIDListImpl(items_);
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        std::vector<Pidl> copy;
+        if (!items_.empty()) {
+            if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
+            for (const Pidl &it : items_) {
+                Pidl p;
+                if (!it.empty()) {
+                    if (!tt::try_vec_grow(p, it.size())) return E_OUTOFMEMORY;
+                    p.assign(it.begin(), it.end());
+                }
+                copy.push_back(std::move(p));
+            }
+        }
+        auto *c = new (std::nothrow) EnumIDListImpl(std::move(copy));
         if (!c) return E_OUTOFMEMORY;
         c->idx_ = idx_;
-        *out = c;
+        IEnumIDList_s32 *iface = c;
+        if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { c->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -1167,33 +1189,36 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !can_write(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IShellFolder_s32 || *piid == IID_IShellFolder2_s32) {
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_IShellFolder_s32 || g == IID_IShellFolder2_s32) {
             AddRef();
-            *out = static_cast<IShellFolder2_s32 *>(this);
+            void *iface = static_cast<IShellFolder2_s32 *>(this);
+            if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { Release(); return E_POINTER; }
             return S_OK;
         }
         /* Win11 26100 (S147-RP-19): Desktop root IShellFolder exposes IPersist/Folder/Folder2, not IPersistFolder3. */
-        if (*piid == IID_IPersist_s32 || *piid == IID_IPersistFolder_s32 || *piid == IID_IPersistFolder2_s32 ||
-            (*piid == IID_IPersistFolder3_s32 && loc().kind != Ns::Desktop)) {
+        if (g == IID_IPersist_s32 || g == IID_IPersistFolder_s32 || g == IID_IPersistFolder2_s32 ||
+            (g == IID_IPersistFolder3_s32 && loc().kind != Ns::Desktop)) {
             auto *p = new (std::nothrow) ShellFolderPersist(this);
             if (!p) return E_OUTOFMEMORY;
-            *out = static_cast<IPersistFolder3_s32 *>(p);
+            void *iface = static_cast<IPersistFolder3_s32 *>(p);
+            if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { p->Release(); return E_POINTER; }
             return S_OK;
         }
-        if (*piid == IID_IShellIcon) {
+        if (g == IID_IShellIcon) {
             auto *p = new (std::nothrow) ShellFolderIcon(this);
             if (!p) return E_OUTOFMEMORY;
-            *out = static_cast<IShellIcon *>(p);
+            void *iface = static_cast<IShellIcon *>(p);
+            if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { p->Release(); return E_POINTER; }
             return S_OK;
         }
-        if (*piid == IID_IItemNameLimits) {
+        if (g == IID_IItemNameLimits) {
             auto *p = new (std::nothrow) ShellFolderNameLimits(this);
             if (!p) return E_OUTOFMEMORY;
-            *out = static_cast<IItemNameLimits *>(p);
+            void *iface = static_cast<IItemNameLimits *>(p);
+            if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { p->Release(); return E_POINTER; }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -1201,11 +1226,12 @@ public:
 
     HRESULT WINAPI ParseDisplayName(HWND, void *pbc, WCHAR *text, ULONG *eaten, void **ppidl, ULONG *attrs) override
     {
-        if (!ppidl || !can_write(ppidl, sizeof(*ppidl))) return E_INVALIDARG;
-        *ppidl = nullptr;
+        if (!tt_probe_out_ptr(ppidl)) return E_INVALIDARG;
         size_t len = 0;
         if (!text || !tt_safe_wcsnlen(text, 32760, &len)) return E_INVALIDARG;
-        wstr name(text, len);
+        wstr name;
+        if (!tt::try_str_reset_resize(name, len)) return E_OUTOFMEMORY;
+        if (len && !tt_probe_peek_copy(&name[0], text, len * sizeof(WCHAR))) return E_INVALIDARG;
         Pidl rel;
         HRESULT hr;
         if (loc().kind == Ns::Desktop) hr = parse_absolute(name, pbc, rel);
@@ -1221,8 +1247,13 @@ public:
             else
                 *attrs = answer(l, *attrs) | (l.kind == Ns::Virtual ? attributes(l, 0) & SFGAO_CANLINK : 0);
         }
-        *ppidl = pidl_dup(rel);
-        return *ppidl ? S_OK : E_OUTOFMEMORY;
+        void *dup = pidl_dup(rel);
+        if (!dup) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(ppidl, &dup, sizeof(dup))) {
+            tt_CoTaskMemFree(dup);
+            return E_INVALIDARG;
+        }
+        return S_OK;
     }
 
     HRESULT WINAPI EnumObjects(HWND, DWORD flags, IEnumIDList_s32 **out) override
@@ -1435,11 +1466,13 @@ public:
 
     HRESULT WINAPI SetNameOf(HWND, const void *pidl, const WCHAR *name, DWORD, void **out) override
     {
-        if (out && can_write(out, sizeof(*out))) *out = nullptr;
+        if (out) tt_probe_out_ptr(out);
         size_t len = 0;
         Pidl snap = pidl_copy(pidl);
         if (snap.size() <= 2 || !name || !tt_safe_wcsnlen(name, 256, &len) || !len || len > 255) return E_INVALIDARG;
-        wstr nn(name, len);
+        wstr nn;
+        if (!tt::try_str_reset_resize(nn, len)) return E_OUTOFMEMORY;
+        if (!tt_probe_peek_copy(&nn[0], name, len * sizeof(WCHAR))) return E_INVALIDARG;
         Loc l = walk_buf(loc(), snap.data(), snap.size());
         /* only a file or folder by its own name: the Documents item's path is the folder of the user's data */
         if (l.kind != Ns::Fs || !l.file) return E_FAIL;
@@ -1463,7 +1496,12 @@ public:
             Pidl r(sb, last ? last : sb), leaf = pidl_for_path(to), f = last_of(leaf);
             if (f.empty()) return S_OK;
             r.insert(r.end(), f.begin(), f.end());
-            if (!(*out = pidl_dup(r))) return E_OUTOFMEMORY;
+            void *dup = pidl_dup(r);
+            if (!dup) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(out, &dup, sizeof(dup))) {
+                tt_CoTaskMemFree(dup);
+                return E_POINTER;
+            }
         }
         return S_OK;
     }
@@ -1780,13 +1818,12 @@ IShellFolder2_s32 *new_folder(const Pidl &abs) { return new (std::nothrow) Shell
 
 static HRESULT create_my_computer(const GUID &iid, void **out)
 {
-    if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_shell::can_read(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
     auto *sf = tt_shell::new_folder(tt_shell::pidl_for_virtual(CLSID_MyComputer_));
     if (!sf) return E_OUTOFMEMORY;
-    HRESULT hr = sf->QueryInterface(*piid, out);
+    HRESULT hr = sf->QueryInterface(g, out);
     sf->Release();
     return hr;
 }
