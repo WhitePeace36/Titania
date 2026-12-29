@@ -22371,3 +22371,11 @@ tests/test_h35_p1_svc_proc_rstrt_1440.c ^test_h35_p1_svc_proc_rstrt_1440\b
 src/p2_web_mshtml_classes.cpp         ^test_h35_p1_web_u32misc_1440\b
 src/user32_misc.cpp                   ^test_h35_p1_web_u32misc_1440\b
 tests/test_h35_p1_web_u32misc_1440.c  ^test_h35_p1_web_u32misc_1440\b
+
+# test_h35_p2_cont06_b_1440: Bug Hunt 35 P2 H35-CONT-06/15 (dialog, controls, combobox, scrollbar, menu)
+src/dialog.cpp                        ^test_h35_p2_cont06_b_1440\b
+src/controls.cpp                      ^test_h35_p2_cont06_b_1440\b
+src/combobox.cpp                      ^test_h35_p2_cont06_b_1440\b
+src/scrollbar.cpp                     ^test_h35_p2_cont06_b_1440\b
+src/menu.cpp                          ^test_h35_p2_cont06_b_1440\b
+tests/test_h35_p2_cont06_b_1440.c     ^test_h35_p2_cont06_b_1440\b

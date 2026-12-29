@@ -100,6 +100,31 @@ bool menu_has_retired = false;           /* atomic fast-path flag for menu_reap_
 std::vector<menu_slot> menu_slots;   /* 32-bit handle table: HMENU fits in positive 32-bit LONG */
 std::vector<uint32_t> menu_free_slots;
 void menu_reap_retired();
+alignas(64) uint64_t win_menus_bloom = 0;
+inline uint64_t menu_hwnd_bloom_bits(HWND h)
+{
+    uint64_t x = (uint64_t)(uintptr_t)h * 0x9e3779b97f4a7c15ull;
+    x ^= x >> 33;
+    return (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
+}
+inline bool menu_hwnd_bloom_may_match(uint64_t bloom, HWND h)
+{
+    if (!bloom) return false;
+    uint64_t bits = menu_hwnd_bloom_bits(h);
+    return (bloom & bits) == bits;
+}
+inline void win_menus_bloom_add_locked(HWND h)
+{
+    __atomic_store_n(&win_menus_bloom, __atomic_load_n(&win_menus_bloom, __ATOMIC_RELAXED) | menu_hwnd_bloom_bits(h), __ATOMIC_SEQ_CST);
+}
+void win_menus_bloom_sync_locked()
+{
+    if (win_menus.empty()) { __atomic_store_n(&win_menus_bloom, 0ull, __ATOMIC_RELEASE); return; }
+    if (win_menus.size() > 32) return;
+    uint64_t b = 0;
+    for (const auto &p : win_menus) b |= menu_hwnd_bloom_bits(p.first);
+    __atomic_store_n(&win_menus_bloom, b, __ATOMIC_RELEASE);
+}
 }
 #define MF_BYPOSITION_ 0x400
 #define MF_POPUP_ 0x10
@@ -290,27 +315,53 @@ static void free_menu_claimed(menu *m)
 }
 static void win_menu_set(HWND h, menu *m)
 {
+    if (!m && !menu_hwnd_bloom_may_match(__atomic_load_n(&win_menus_bloom, __ATOMIC_SEQ_CST), h)) return;
     menu *old = nullptr;
+    menu *rollback = nullptr;
     {
         tt::ScopedLock l(menu_lock);
         if (m) { m->pin_refs++; m->lock_refs++; }
+        bool found = false;
         for (size_t k = 0; k < win_menus.size(); k++) {
             if (win_menus[k].first == h) {
+                found = true;
                 old = win_menus[k].second;
-                if (m) win_menus[k].second = m;
-                else win_menus.erase(win_menus.begin() + (long)k);
-                goto done;
+                if (m) {
+                    win_menus[k].second = m;
+                    win_menus_bloom_add_locked(h);
+                } else {
+                    win_menus.erase(win_menus.begin() + (long)k);
+                    win_menus_bloom_sync_locked();
+                }
+                break;
             }
         }
-        if (m) win_menus.push_back({ h, m });
-    done:;
+        if (!found && m) {
+            win_menus.push_back({ h, m });
+            win_menus_bloom_add_locked(h);
+        }
+        if (m) {
+            /* Dekker pair with user32_window.cpp w->destroyed SEQ_CST exchange */
+            tt_window *tw = tt_window_get(h);
+            if (!tw || __atomic_load_n(&tw->destroyed, __ATOMIC_SEQ_CST)) {
+                for (size_t k = 0; k < win_menus.size(); k++) {
+                    if (win_menus[k].first == h) {
+                        win_menus.erase(win_menus.begin() + (long)k);
+                        win_menus_bloom_sync_locked();
+                        rollback = m;
+                        break;
+                    }
+                }
+            }
+        }
     }
     if (old) menu_release_pin(old);
+    if (rollback) menu_release_pin(rollback);
 }
 static MenuRef win_menu_get(HWND h, HMENU hm)
 {
     if (MenuRef m = get_menu(hm)) return m;
-    if (!hm) return {};
+    if (!hm || !menu_hwnd_bloom_may_match(__atomic_load_n(&win_menus_bloom, __ATOMIC_ACQUIRE), h)) return {};
     tt::ScopedLock l(menu_lock);
     for (const auto &p : win_menus)
         if (p.first == h && p.second && p.second->handle == hm) { p.second->lock_refs++; return MenuRef(p.second); }
@@ -1015,6 +1066,19 @@ static WINAPI BOOL tt_DrawMenuBar(HWND h)
 /* the window menus: created on first use, gone with their window */
 static pthread_mutex_t sys_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::pair<HWND, HMENU>> sys;
+alignas(64) static uint64_t sys_bloom = 0;
+static inline void sys_bloom_add_locked(HWND h)
+{
+    __atomic_store_n(&sys_bloom, __atomic_load_n(&sys_bloom, __ATOMIC_RELAXED) | menu_hwnd_bloom_bits(h), __ATOMIC_SEQ_CST);
+}
+static void sys_bloom_sync_locked()
+{
+    if (sys.empty()) { __atomic_store_n(&sys_bloom, 0ull, __ATOMIC_RELEASE); return; }
+    if (sys.size() > 32) return;
+    uint64_t b = 0;
+    for (const auto &p : sys) b |= menu_hwnd_bloom_bits(p.first);
+    __atomic_store_n(&sys_bloom, b, __ATOMIC_RELEASE);
+}
 void tt_menu_window_attach(HWND h, HMENU hm)
 {
     MenuRef mm = hm ? get_menu(hm) : MenuRef{};
@@ -1027,9 +1091,19 @@ void tt_menu_window_destroyed(HWND h, HMENU menu)
     win_menu_set(h, nullptr);
     extern void tt_menu_owner_destroyed(HWND h);
     tt_menu_owner_destroyed(h);
-    tt::ScopedLock lk(sys_lock);
-    for (size_t k = 0; k < sys.size(); k++)
-        if (sys[k].first == h) { tt_DestroyMenu(sys[k].second); sys.erase(sys.begin() + (long)k); break; }
+    if (!menu_hwnd_bloom_may_match(__atomic_load_n(&sys_bloom, __ATOMIC_SEQ_CST), h)) return;
+    HMENU sys_m = nullptr;
+    {
+        tt::ScopedLock lk(sys_lock);
+        for (size_t k = 0; k < sys.size(); k++)
+            if (sys[k].first == h) {
+                sys_m = sys[k].second;
+                sys.erase(sys.begin() + (long)k);
+                sys_bloom_sync_locked();
+                break;
+            }
+    }
+    if (sys_m) tt_DestroyMenu(sys_m);
 }
 static WINAPI HMENU tt_GetSystemMenu(HWND h, BOOL revert)
 {
@@ -1039,39 +1113,54 @@ static WINAPI HMENU tt_GetSystemMenu(HWND h, BOOL revert)
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return nullptr;
     }
-    tt::ScopedLock lk(sys_lock);
-    for (size_t k = 0; k < sys.size(); k++)
-        if (sys[k].first == h) {
-            if (!revert) return sys[k].second;
-            tt_DestroyMenu(sys[k].second); sys.erase(sys.begin() + (long)k);
-            return nullptr;
+    if (revert && !menu_hwnd_bloom_may_match(__atomic_load_n(&sys_bloom, __ATOMIC_SEQ_CST), h)) return nullptr;
+    HMENU rollback_m = nullptr;
+    {
+        tt::ScopedLock lk(sys_lock);
+        for (size_t k = 0; k < sys.size(); k++)
+            if (sys[k].first == h) {
+                if (!revert) return sys[k].second;
+                tt_DestroyMenu(sys[k].second); sys.erase(sys.begin() + (long)k); sys_bloom_sync_locked();
+                return nullptr;
+            }
+        if (revert || !(w->style & 0x00080000u /* WS_SYSMENU */)) return nullptr;
+        bool noclose = w->cls && (w->cls->style & 0x0200u /* CS_NOCLOSE */);
+        HMENU m = tt_CreatePopupMenu();
+        if (!m) return nullptr;
+        tt_AppendMenuW(m, 0, 0xF120, (LPCWSTR)u"&Restore");
+        tt_AppendMenuW(m, 0, 0xF010, (LPCWSTR)u"&Move");
+        tt_AppendMenuW(m, 0, 0xF000, (LPCWSTR)u"&Size");
+        tt_AppendMenuW(m, 0, 0xF020, (LPCWSTR)u"Mi&nimize");
+        tt_AppendMenuW(m, 0, 0xF030, (LPCWSTR)u"Ma&ximize");
+        if (!noclose) {
+            tt_AppendMenuW(m, MF_SEPARATOR_, 0, nullptr);
+            tt_AppendMenuW(m, 0, 0xF060, (LPCWSTR)u"&Close\tAlt+F4");
         }
-    if (revert || !(w->style & 0x00080000u /* WS_SYSMENU */)) return nullptr;
-    bool noclose = w->cls && (w->cls->style & 0x0200u /* CS_NOCLOSE */);
-    HMENU m = tt_CreatePopupMenu();
-    if (!m) return nullptr;
-    tt_AppendMenuW(m, 0, 0xF120, (LPCWSTR)u"&Restore");
-    tt_AppendMenuW(m, 0, 0xF010, (LPCWSTR)u"&Move");
-    tt_AppendMenuW(m, 0, 0xF000, (LPCWSTR)u"&Size");
-    tt_AppendMenuW(m, 0, 0xF020, (LPCWSTR)u"Mi&nimize");
-    tt_AppendMenuW(m, 0, 0xF030, (LPCWSTR)u"Ma&ximize");
-    if (!noclose) {
-        tt_AppendMenuW(m, MF_SEPARATOR_, 0, nullptr);
-        tt_AppendMenuW(m, 0, 0xF060, (LPCWSTR)u"&Close\tAlt+F4");
-    }
-    if (MenuRef mm = get_menu(m)) {
-        tt::ScopedLock l(menu_lock);
-        mm->style |= 0x04000000u /* MNS_CHECKORBMP */;
-        for (item &it : mm->items) {
-            if (it.id == 0xF120) it.bmp = (HANDLE)9;       /* HBMMENU_POPUP_RESTORE */
-            else if (it.id == 0xF020) it.bmp = (HANDLE)11; /* HBMMENU_POPUP_MINIMIZE */
-            else if (it.id == 0xF030) it.bmp = (HANDLE)10; /* HBMMENU_POPUP_MAXIMIZE */
-            else if (it.id == 0xF060) it.bmp = (HANDLE)8;  /* HBMMENU_POPUP_CLOSE */
+        if (MenuRef mm = get_menu(m)) {
+            tt::ScopedLock l(menu_lock);
+            mm->style |= 0x04000000u /* MNS_CHECKORBMP */;
+            for (item &it : mm->items) {
+                if (it.id == 0xF120) it.bmp = (HANDLE)9;       /* HBMMENU_POPUP_RESTORE */
+                else if (it.id == 0xF020) it.bmp = (HANDLE)11; /* HBMMENU_POPUP_MINIMIZE */
+                else if (it.id == 0xF030) it.bmp = (HANDLE)10; /* HBMMENU_POPUP_MAXIMIZE */
+                else if (it.id == 0xF060) it.bmp = (HANDLE)8;  /* HBMMENU_POPUP_CLOSE */
+            }
+        }
+        if (!noclose) tt_SetMenuDefaultItem(m, 0xF060, FALSE);
+        sys.push_back({ h, m });
+        sys_bloom_add_locked(h);
+        /* Dekker pair with user32_window.cpp w->destroyed SEQ_CST exchange */
+        tt_window *tw = tt_window_get(h);
+        if (!tw || __atomic_load_n(&tw->destroyed, __ATOMIC_SEQ_CST)) {
+            sys.pop_back();
+            sys_bloom_sync_locked();
+            rollback_m = m;
+        } else {
+            return m;
         }
     }
-    if (!noclose) tt_SetMenuDefaultItem(m, 0xF060, FALSE);
-    sys.push_back({ h, m });
-    return m;
+    if (rollback_m) tt_DestroyMenu(rollback_m);
+    return nullptr;
 }
 
 /* RT_MENU: the standard template (items: WORD flags [WORD id] string) and the extended one */

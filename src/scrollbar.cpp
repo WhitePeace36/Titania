@@ -20,6 +20,7 @@
 #include "xwindow.h"
 #include "util/box_vec.h"
 #include "util/guest_copy.h"
+#include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <mutex>
@@ -97,13 +98,50 @@ struct flat_sb {
     int winstyle = 0;
     INT_PTR palette = 0;
 };
-pthread_mutex_t sb_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_rwlock_t sb_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<HWND, sb_win> sb_map;
 std::unordered_map<HWND, flat_sb> flat_map;
 
 /* the bar being tracked (one mouse, one at a time) */
 struct tracking { HWND hwnd = nullptr; int bar = -1, hit = HIT_NOWHERE, val = 0; bool pressed = false; };
 tracking track;
+alignas(64) uint64_t sb_bloom = 0, flat_bloom = 0;
+inline uint64_t sb_bloom_bits(HWND h)
+{
+    uint64_t x = (uint64_t)(uintptr_t)h * 0x9e3779b97f4a7c15ull;
+    x ^= x >> 33;
+    return (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
+}
+inline bool sb_bloom_may_match(uint64_t bloom, HWND h)
+{
+    if (!bloom) return false;
+    uint64_t bits = sb_bloom_bits(h);
+    return (bloom & bits) == bits;
+}
+inline void sb_bloom_add_locked(HWND h)
+{
+    __atomic_store_n(&sb_bloom, __atomic_load_n(&sb_bloom, __ATOMIC_RELAXED) | sb_bloom_bits(h), __ATOMIC_SEQ_CST);
+}
+void sb_bloom_sync_locked()
+{
+    if (sb_map.empty()) { __atomic_store_n(&sb_bloom, 0ull, __ATOMIC_RELEASE); return; }
+    if (sb_map.size() > 32) return;
+    uint64_t b = 0;
+    for (const auto &kv : sb_map) b |= sb_bloom_bits(kv.first);
+    __atomic_store_n(&sb_bloom, b, __ATOMIC_RELEASE);
+}
+inline void flat_bloom_add_locked(HWND h)
+{
+    __atomic_store_n(&flat_bloom, __atomic_load_n(&flat_bloom, __ATOMIC_RELAXED) | sb_bloom_bits(h), __ATOMIC_SEQ_CST);
+}
+void flat_bloom_sync_locked()
+{
+    if (flat_map.empty()) { __atomic_store_n(&flat_bloom, 0ull, __ATOMIC_RELEASE); return; }
+    if (flat_map.size() > 32) return;
+    uint64_t b = 0;
+    for (const auto &kv : flat_map) b |= sb_bloom_bits(kv.first);
+    __atomic_store_n(&flat_bloom, b, __ATOMIC_RELEASE);
+}
 
 sb_info *info_of(HWND h, int bar, bool alloc)   /* sb_lock held */
 {
@@ -115,6 +153,14 @@ sb_info *info_of(HWND h, int bar, bool alloc)   /* sb_lock held */
     sb_win &w = sb_map[h];
     w.std = true;
     w.bar[SB_HORZ] = w.bar[SB_VERT] = sb_info();
+    sb_bloom_add_locked(h);
+    /* Dekker pair with user32_window.cpp w->destroyed SEQ_CST exchange */
+    tt_window *tw = tt_window_get(h);
+    if (!tw || __atomic_load_n(&tw->destroyed, __ATOMIC_SEQ_CST)) {
+        sb_map.erase(h);
+        sb_bloom_sync_locked();
+        return nullptr;
+    }
     return &w.bar[bar];
 }
 int max_pos(const sb_info &s) { int64_t hi = (int64_t)s.max - (s.page > 1 ? (int64_t)s.page - 1 : 0); return hi < s.min ? s.min : (int)hi; }
@@ -211,7 +257,7 @@ bool look_of(HWND h, int bar, sb_info *s, geom *g, look *k)
     bool en = bar_enabled(h, bar);
     tracking t;
     {
-        tt::ScopedLock l(sb_lock);
+        tt::ScopedRdLock l(sb_lock);
         sb_info *i = info_of(h, bar, false);
         *s = i ? *i : sb_info();
         if (!i) { s->max = bar == SB_CTL ? 0 : 100; }
@@ -268,7 +314,7 @@ void draw(HWND h, HDC dc, int bar, bool whole = true)
     }
     look before = {}; uint32_t mine = 0; bool alone = false;
     {
-        tt::ScopedLock l(sb_lock);
+        tt::ScopedWrLock l(sb_lock);
         if (auto it = sb_map.find(h); it != sb_map.end()) {
             sb_win &w = it->second;
             before = w.on_screen[bar]; w.on_screen[bar] = {};
@@ -277,7 +323,7 @@ void draw(HWND h, HDC dc, int bar, bool whole = true)
     }
     draw_parts(h, dc, bar, ge, k);
     if (!mine) return;
-    tt::ScopedLock l(sb_lock);
+    tt::ScopedWrLock l(sb_lock);
     auto it = sb_map.find(h);
     if (it == sb_map.end() || !it->second.busy[bar]) return;   /* another window with this handle */
     sb_win &w = it->second;
@@ -287,7 +333,7 @@ bool shows_already(HWND h, int bar)
 {
     sb_info s; geom ge; look k;
     if (bar == SB_CTL || !look_of(h, bar, &s, &ge, &k)) return false;
-    tt::ScopedLock l(sb_lock);
+    tt::ScopedRdLock l(sb_lock);
     auto it = sb_map.find(h);
     return it != sb_map.end() && it->second.on_screen[bar] == k;
 }
@@ -313,7 +359,7 @@ void sb_track_unwind(void *p)
     HWND h = (HWND)p;
     if (!h) return;
     {
-        tt::ScopedLock l(sb_lock);
+        tt::ScopedWrLock l(sb_lock);
         if (track.hwnd == h) track = tracking();
     }
     if (get_capture() == h) release_capture();
@@ -363,7 +409,7 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
         ctl_arrows = redraw_now && IsWindowVisible_(h);
     }
     {
-        tt::ScopedLock l(sb_lock);
+        tt::ScopedWrLock l(sb_lock);
         bool fresh = info_of(h, bar, false) == nullptr;
         sb_info *s = info_of(h, bar, true);
         if (!s) return 0;
@@ -417,7 +463,7 @@ bool current(HWND h, int bar, sb_info *s, geom *g)
 {
     RECT r; bool vert;
     if (!bar_rect(h, bar, &r, &vert)) return false;
-    tt::ScopedLock l(sb_lock);
+    tt::ScopedWrLock l(sb_lock);
     sb_info *i = info_of(h, bar, bar != SB_CTL);
     if (!i) return false;
     *s = *i;
@@ -440,7 +486,7 @@ void track_bar(HWND h, int bar, POINT pt)
     int grab = (g.vert ? pt.y - g.r.top : pt.x - g.r.left) - g.thumb_pos;
     tt::UnwindUndo track_undo(nullptr, sb_track_unwind);
     {
-        tt::ScopedLock l(sb_lock);
+        tt::ScopedWrLock l(sb_lock);
         track.hwnd = h; track.bar = bar; track.hit = hit; track.val = s.pos; track.pressed = true;
         track_undo.held(h);
     }
@@ -478,12 +524,12 @@ void track_bar(HWND h, int bar, POINT pt)
                     else { wide.top -= 8 * (g.r.bottom - g.r.top); wide.bottom += 8 * (g.r.bottom - g.r.top); }
                     if (!pt_in(wide, cur)) v = s.pos;
                     bool changed;
-                    { tt::ScopedLock l(sb_lock); changed = track.val != v; track.val = v; }
+                    { tt::ScopedWrLock l(sb_lock); changed = track.val != v; track.val = v; }
                     if (changed && mp->message == 0x0200) { scroll_msg(h, bar, SB_THUMBTRACK, v); redraw(h, bar); }
                 } else {
                     bool over = hit_test(g, cur) == hit;
                     bool changed;
-                    { tt::ScopedLock l(sb_lock); changed = track.pressed != over; track.pressed = over; }
+                    { tt::ScopedWrLock l(sb_lock); changed = track.pressed != over; track.pressed = over; }
                     if (changed) redraw(h, bar);
                 }
                 if (mp->message == 0x0202) done = true;
@@ -502,10 +548,10 @@ void track_bar(HWND h, int bar, POINT pt)
         wait_input(hit == HIT_THUMB ? 0xFFFFFFFF : (DWORD)(due - now));
     }
     int final_val;
-    { tt::ScopedLock l(sb_lock); final_val = track.val; }
+    { tt::ScopedRdLock l(sb_lock); final_val = track.val; }
     if (hit == HIT_THUMB) scroll_msg(h, bar, SB_THUMBPOSITION, final_val);
     scroll_msg(h, bar, SB_ENDSCROLL, 0);
-    { tt::ScopedLock l(sb_lock); track = tracking(); }
+    { tt::ScopedWrLock l(sb_lock); track = tracking(); }
     track_undo.end();
     if (get_capture() == h) release_capture();
     redraw(h, bar);
@@ -514,14 +560,28 @@ void track_bar(HWND h, int bar, POINT pt)
 
 /* ------------------------------------------------------------------ for user32 */
 
-void tt_scroll_forget(HWND h) { tt::ScopedLock l(sb_lock); sb_map.erase(h); flat_map.erase(h); }
+void tt_scroll_forget(HWND h)
+{
+    uint64_t sb = __atomic_load_n(&sb_bloom, __ATOMIC_SEQ_CST);
+    uint64_t fl = __atomic_load_n(&flat_bloom, __ATOMIC_SEQ_CST);
+    if (!sb_bloom_may_match(sb, h) && !sb_bloom_may_match(fl, h)) return;
+    tt::ScopedWrLock l(sb_lock);
+    if (sb_map.erase(h)) sb_bloom_sync_locked();
+    if (flat_map.erase(h)) flat_bloom_sync_locked();
+}
 /* a window created with WS_HSCROLL or WS_VSCROLL has its bars' state from the start */
 void tt_scroll_created(HWND h, DWORD style)
 {
-    tt::ScopedLock l(sb_lock);
-    sb_map.erase(h);   /* nothing left from an earlier window with this handle */
-    flat_map.erase(h);
+    if (!(style & (WS_HSCROLL_ | WS_VSCROLL_))) {
+        uint64_t sb = __atomic_load_n(&sb_bloom, __ATOMIC_SEQ_CST);
+        uint64_t fl = __atomic_load_n(&flat_bloom, __ATOMIC_SEQ_CST);
+        if (!sb_bloom_may_match(sb, h) && !sb_bloom_may_match(fl, h)) return;
+    }
+    tt::ScopedWrLock l(sb_lock);
+    bool sb_erased = sb_map.erase(h) != 0;   /* nothing left from an earlier window with this handle */
+    if (flat_map.erase(h)) flat_bloom_sync_locked();
     if (style & (WS_HSCROLL_ | WS_VSCROLL_)) info_of(h, SB_VERT, true);
+    else if (sb_erased) sb_bloom_sync_locked();
 }
 void tt_scroll_paint_nc(HWND h, HDC dc, bool whole) { draw(h, dc, SB_HORZ, whole); draw(h, dc, SB_VERT, whole); }
 void tt_scroll_track_nc(HWND h, int bar, POINT screen)
@@ -595,7 +655,7 @@ static BOOL get_info(HWND h, int bar, SCROLLINFO_ *si)
     sb_info now, *s = &now;
     int track_pos;
     {
-        tt::ScopedLock l(sb_lock);
+        tt::ScopedRdLock l(sb_lock);
         sb_info *i = info_of(h, bar, false);
         if (!i) { tt_set_last_error(1447 /* ERROR_NO_SCROLLBARS */); return FALSE; }
         now = *i;
@@ -633,7 +693,7 @@ static int get_pos(HWND h, int bar)
         return got.nPos;
     }
     flush_deferred_scroll(h);
-    tt::ScopedLock l(sb_lock);
+    tt::ScopedRdLock l(sb_lock);
     sb_info *s = info_of(h, bar, false);
     return s ? s->pos : 0;
 }
@@ -671,7 +731,7 @@ static BOOL get_range(HWND h, int bar, int *lo, int *hi)
     flush_deferred_scroll(h);
     int min = 0, max = 0;   /* no state yet: ERROR_NO_SCROLLBARS */
     {
-        tt::ScopedLock l(sb_lock);
+        tt::ScopedRdLock l(sb_lock);
         sb_info *s = info_of(h, bar, false);
         if (!s) {
             if (bar != SB_CTL) tt_set_last_error(1447 /* ERROR_NO_SCROLLBARS */);
@@ -717,12 +777,13 @@ static BOOL enable_bar(HWND h, UINT bar, UINT arrows)
     arrows &= ESB_DISABLE_BOTH;
     bool changed = false;
     {
-        tt::ScopedLock l(sb_lock);
+        tt::ScopedWrLock l(sb_lock);
         if (bar == SB_CTL && !info_of(h, SB_CTL, false)) return FALSE;
         if (bar > SB_BOTH) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         for (int b = 0; b < 3; b++) {
             if (!(bar == (UINT)b || (bar == SB_BOTH && b < 2))) continue;
             sb_info *s = info_of(h, b, true);
+            if (!s) continue;
             UINT cur = s->flags;
             if (b == SB_CTL && !w->enabled) cur = ESB_DISABLE_BOTH;
             if (cur != arrows) changed = true;
@@ -759,12 +820,12 @@ static WINAPI BOOL tt_GetScrollBarInfo(HWND h, LONG obj, SCROLLBARINFO_ *o)
     flush_deferred_scroll(h);
     int bar = obj == (LONG)0xFFFFFFFB /* OBJID_VSCROLL */ ? SB_VERT : obj == (LONG)0xFFFFFFFA /* OBJID_HSCROLL */ ? SB_HORZ : obj == (LONG)0xFFFFFFFC /* OBJID_CLIENT */ ? SB_CTL : -1;
     if (bar < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (bar == SB_CTL) { tt::ScopedLock l(sb_lock); if (!info_of(h, SB_CTL, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } }
+    if (bar == SB_CTL) { tt::ScopedRdLock l(sb_lock); if (!info_of(h, SB_CTL, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } }
     memset((char *)o + 4, 0, sizeof *o - 4);
     RECT r; bool vert;
     bool has = bar_rect(h, bar, &r, &vert);
     sb_info s; geom g; tracking tr;
-    { tt::ScopedLock l(sb_lock); sb_info *i = info_of(h, bar, false); s = i ? *i : sb_info(); tr = track; }
+    { tt::ScopedRdLock l(sb_lock); sb_info *i = info_of(h, bar, false); s = i ? *i : sb_info(); tr = track; }
     if (!has) { r = {}; vert = bar == SB_VERT; }
     g = layout(s, r, vert, bar_enabled(h, bar));
     RECT wr; window_rect(h, &wr);
@@ -802,7 +863,7 @@ extern "C" bool tt_scrollbar_xquery(HWND h, uint32_t kind, uint32_t bar_or_obj, 
         sb_info now;
         int track_pos;
         {
-            tt::ScopedLock l(sb_lock);
+            tt::ScopedRdLock l(sb_lock);
             sb_info *i = info_of(h, bar, false);
             if (!i) { *err = 1447 /* ERROR_NO_SCROLLBARS */; return false; }
             now = *i;
@@ -822,7 +883,7 @@ extern "C" bool tt_scrollbar_xquery(HWND h, uint32_t kind, uint32_t bar_or_obj, 
         if (bar < 0) { *err = ERROR_INVALID_PARAMETER; return false; }
         sb_info s;
         {
-            tt::ScopedLock l(sb_lock);
+            tt::ScopedRdLock l(sb_lock);
             sb_info *pi = info_of(h, bar, false);
             if (bar == SB_CTL && !pi) { *err = ERROR_INVALID_PARAMETER; return false; }
             s = pi ? *pi : sb_info();
@@ -1222,10 +1283,11 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         CREATESTRUCTW_ cs = {};
         bool has_cs = read_createstruct(lp, &cs);
         {
-            tt::ScopedLock l(sb_lock);
+            tt::ScopedWrLock l(sb_lock);
             sb_win &w = sb_map[h];
             w = sb_win(); w.ctl = true; w.bar[SB_CTL].max = 0;
             if (has_cs && (cs.style & 0x08000000 /* WS_DISABLED */)) w.bar[SB_CTL].flags = ESB_DISABLE_BOTH;
+            sb_bloom_add_locked(h);
         }
         return TRUE;
     }
@@ -1266,7 +1328,7 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0014: return 1;   /* WM_ERASEBKGND: the paint covers everything */
     case 0x0087: return 0x1; /* WM_GETDLGCODE: DLGC_WANTARROWS */
     case 0x000A: {           /* WM_ENABLE */
-        { tt::ScopedLock l(sb_lock); if (sb_info *s = info_of(h, SB_CTL, false)) s->flags = wp ? 0 : ESB_DISABLE_BOTH; }
+        { tt::ScopedWrLock l(sb_lock); if (sb_info *s = info_of(h, SB_CTL, false)) s->flags = wp ? 0 : ESB_DISABLE_BOTH; }
         redraw(h, SB_CTL);
         return 0;
     }
@@ -1330,8 +1392,8 @@ static WINAPI BOOL tt_InitializeFlatSB(HWND h)
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     DWORD st = w->style;
-    {
-        tt::ScopedLock l(sb_lock);
+    if (sb_bloom_may_match(__atomic_load_n(&flat_bloom, __ATOMIC_ACQUIRE), h)) {
+        tt::ScopedRdLock l(sb_lock);
         if (flat_map.find(h) != flat_map.end()) return TRUE;
     }
     flat_sb f;
@@ -1345,19 +1407,29 @@ static WINAPI BOOL tt_InitializeFlatSB(HWND h)
     f.vstyle = f.hstyle = 0;   /* FSB_REGULAR_MODE */
     f.winstyle = (int)(st & (WS_HSCROLL_ | WS_VSCROLL_));
     f.palette = 0;
-    tt::ScopedLock l(sb_lock);
-    if (!tt_window_get(h)) return FALSE;
-    flat_map.emplace(h, f);
+    tt::ScopedWrLock l(sb_lock);
+    tt_window *tw = tt_window_get(h);
+    if (!tw || __atomic_load_n(&tw->destroyed, __ATOMIC_ACQUIRE)) return FALSE;
+    auto [it, inserted] = flat_map.emplace(h, f);
+    (void)inserted;
+    flat_bloom_add_locked(h);
+    /* Dekker pair with user32_window.cpp w->destroyed SEQ_CST exchange */
+    if (__atomic_load_n(&tw->destroyed, __ATOMIC_SEQ_CST)) {
+        flat_map.erase(it);
+        flat_bloom_sync_locked();
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI LONG tt_UninitializeFlatSB(HWND h)
 {
     if (!tt_window_get(h)) return (LONG)0x80004005;   /* E_FAIL */
-    tt::ScopedLock l(sb_lock);
+    tt::ScopedWrLock l(sb_lock);
     if (track.hwnd == h) return (LONG)0x80004005;     /* E_FAIL: bar currently in use */
     auto it = flat_map.find(h);
     if (it == flat_map.end()) return 1;               /* S_FALSE: InitializeFlatSB not called */
     flat_map.erase(it);
+    flat_bloom_sync_locked();
     return 0;                                         /* S_OK */
 }
 static WINAPI int tt_FlatSB_SetScrollInfo(HWND h, int bar, const SCROLLINFO_ *si, BOOL r)
@@ -1393,7 +1465,7 @@ static WINAPI BOOL tt_FlatSB_SetScrollProp(HWND h, UINT p, INT_PTR v, BOOL r)
         if (p & WSB_PROP_CYVTHUMB)  def_cyvt = metric(9);
     }
     {
-        tt::ScopedLock l(sb_lock);
+        tt::ScopedWrLock l(sb_lock);
         auto it = flat_map.find(h);
         if (it == flat_map.end()) return FALSE;
         flat_sb &f = it->second;
@@ -1416,9 +1488,10 @@ static WINAPI BOOL tt_FlatSB_SetScrollProp(HWND h, UINT p, INT_PTR v, BOOL r)
 static WINAPI BOOL tt_FlatSB_GetScrollPropPtr(HWND h, UINT p, INT_PTR *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v)) || !tt_window_get(h)) return FALSE;
+    if (!sb_bloom_may_match(__atomic_load_n(&flat_bloom, __ATOMIC_ACQUIRE), h)) return FALSE;
     flat_sb f;
     {
-        tt::ScopedLock l(sb_lock);
+        tt::ScopedRdLock l(sb_lock);
         auto it = flat_map.find(h);
         if (it == flat_map.end()) return FALSE;
         f = it->second;
