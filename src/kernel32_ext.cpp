@@ -22,7 +22,9 @@
 #include "util/acp_cut.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "util/dos_device.h"
 #include "util/env_expand.h"
@@ -568,43 +570,69 @@ static WINAPI DWORD tt_SearchPathW(const WCHAR *path, const WCHAR *file, const W
     typedef DWORD (WINAPI *gev_fn)(const WCHAR *, WCHAR *, DWORD);
     K32(gfa, gfa_fn, "GetFileAttributesW"); K32(gfpn, gfpn_fn, "GetFullPathNameW"); K32(gmfn, gmfn_fn, "GetModuleFileNameW");
     K32(gsd, gsd_fn, "GetSystemDirectoryW"); K32(gwd, gsd_fn, "GetWindowsDirectoryW"); K32(gev, gev_fn, "GetEnvironmentVariableW");
-    if (!file || !*file) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    size_t fl = tt_wcslen(file);
+    if (!file) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    bool oom = false;
+    std::u16string file_s;
+    if (!tt_peek_guest_wstr(file, file_s, false, &oom))
+        return set_error_ret(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS, 0);
+    size_t fl = file_s.size();
+    if (!fl) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
     bool all_space = true;
-    for (size_t i = 0; i < fl; i++) if (file[i] != ' ') { all_space = false; break; }
+    for (size_t i = 0; i < fl; i++) if (file_s[i] != u' ') { all_space = false; break; }
     if (all_space) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
     bool has_ext = false;
-    for (size_t i = fl; i-- > 0 && file[i] != '\\' && file[i] != '/';) if (file[i] == '.') { has_ext = true; break; }
-    size_t el = (!has_ext && ext) ? tt_wcslen(ext) : 0;
+    for (size_t i = fl; i-- > 0 && file_s[i] != u'\\' && file_s[i] != u'/';) if (file_s[i] == u'.') { has_ext = true; break; }
+    std::u16string ext_s;
+    if (!has_ext && ext) {
+        if (!tt_peek_guest_wstr(ext, ext_s, false, &oom))
+            return set_error_ret(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS, 0);
+    }
+    size_t el = ext_s.size();
     std::u16string cand;
     DWORD err = tt_get_last_error();
+    bool oom_hit = false;
     auto try_one = [&](const WCHAR *dir, size_t dl) -> DWORD {
+        size_t need = 0;
+        if (!tt::checked_add(dl, (size_t)1, &need) || !tt::checked_add(need, fl, &need) ||
+            !tt::checked_add(need, el, &need) || !tt::try_str_reserve(cand, need)) {
+            oom_hit = true;
+            return 0;
+        }
         cand.clear();
         if (dl) {
             cand.append((const char16_t *)dir, dl);
             if (cand.back() != u'\\' && cand.back() != u'/') cand.push_back(u'\\');
         }
-        cand.append((const char16_t *)file, fl);
-        if (el) cand.append((const char16_t *)ext, el);
+        cand.append(file_s);
+        if (el) cand.append(ext_s);
         DWORD a = gfa ? gfa((const WCHAR *)cand.c_str()) : (DWORD)-1;
         if (a == (DWORD)-1) return 0;
         tt_set_last_error(err);   /* (not that of a directory searched before) */
         return gfpn ? gfpn((const WCHAR *)cand.c_str(), len, buf, part) : 0;
     };
     /* Only rooted or drive-qualified names skip lpPath; relative subpaths like "drivers\etc\hosts" join with lpPath (Win11 26100). */
-    bool qualified = file[0] == '\\' || file[0] == '/' || (fl >= 2 && file[1] == ':');
-    if (qualified) { DWORD r = try_one(NULL, 0); return r ? r : set_error_ret(ERROR_FILE_NOT_FOUND, 0); }
+    bool qualified = file_s[0] == u'\\' || file_s[0] == u'/' || (fl >= 2 && file_s[1] == u':');
+    if (qualified) {
+        DWORD r = try_one(NULL, 0);
+        return r ? r : set_error_ret(oom_hit ? ERROR_NOT_ENOUGH_MEMORY : ERROR_FILE_NOT_FOUND, 0);
+    }
     auto try_list = [&](const WCHAR *list) -> DWORD {
         for (const WCHAR *p = list; p && *p;) {
             const WCHAR *e = p; while (*e && *e != ';') e++;
-            if (e > p) { DWORD r = try_one(p, (size_t)(e - p)); if (r) return r; }
+            if (e > p) { DWORD r = try_one(p, (size_t)(e - p)); if (r || oom_hit) return r; }
             p = *e ? e + 1 : e;
         }
         return 0;
     };
-    if (path) { DWORD r = try_list(path); return r ? r : set_error_ret(ERROR_FILE_NOT_FOUND, 0); }
+    if (path) {
+        std::u16string path_s;
+        if (!tt_peek_guest_wstr(path, path_s, false, &oom))
+            return set_error_ret(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS, 0);
+        DWORD r = try_list((const WCHAR *)path_s.c_str());
+        return r ? r : set_error_ret(oom_hit ? ERROR_NOT_ENOUGH_MEMORY : ERROR_FILE_NOT_FOUND, 0);
+    }
     bool has_sep = false;
-    for (size_t i = 0; i < fl; i++) if (file[i] == '\\' || file[i] == '/' || file[i] == ':') { has_sep = true; break; }
+    for (size_t i = 0; i < fl; i++) if (file_s[i] == u'\\' || file_s[i] == u'/' || file_s[i] == u':') { has_sep = true; break; }
     if (!has_sep) {
         extern NTSTATUS tt_rtl_find_actctx_section_string_internal(ULONG, const void *, ULONG, const void *, void *);
         struct k32_asm_meta { void *lpInformation, *lpSectionBase; ULONG ulSectionLength; void *lpGlobalBase; ULONG ulGlobalLength; };
@@ -635,49 +663,72 @@ static WINAPI DWORD tt_SearchPathW(const WCHAR *path, const WCHAR *file, const W
             memcpy(&dir_len, info + 88, 4); memcpy(&dir_off, info + 92, 4);
             std::u16string rdir;
             if (dir_len >= 2 && !(dir_len & 1u) && dir_off <= slen && dir_len <= slen - dir_off) {
-                rdir.assign((const char16_t *)(base + dir_off), dir_len / 2);
+                if (!tt::try_str_reset_resize(rdir, dir_len / 2)) { oom_hit = true; return 0; }
+                memcpy(&rdir[0], base + dir_off, dir_len);
             } else if (man_len >= 2 && !(man_len & 1u) && man_off <= slen && man_len <= slen - man_off) {
-                std::u16string mp((const char16_t *)(base + man_off), man_len / 2);
+                std::u16string mp;
+                if (!tt::try_str_reset_resize(mp, man_len / 2)) { oom_hit = true; return 0; }
+                memcpy(&mp[0], base + man_off, man_len);
                 size_t sl = mp.find_last_of(u"\\/");
-                if (sl != std::u16string::npos) rdir = mp.substr(0, sl + 1);
+                if (sl != std::u16string::npos) {
+                    if (!tt::try_str_reset_resize(rdir, sl + 1)) { oom_hit = true; return 0; }
+                    memcpy(&rdir[0], mp.data(), (sl + 1) * sizeof(char16_t));
+                }
             }
             if (rdir.empty()) return 0;
+            size_t need = 0;
+            if (!tt::checked_add(rdir.size(), (size_t)1, &need) || !tt::checked_add(need, q.size(), &need) ||
+                !tt::try_str_reserve(rdir, need)) { oom_hit = true; return 0; }
             if (rdir.back() != u'\\' && rdir.back() != u'/') rdir.push_back(u'\\');
             rdir += q;
             tt_set_last_error(err);
             return gfpn ? gfpn((const WCHAR *)rdir.c_str(), len, buf, part) : 0;
         };
-        std::u16string q((const char16_t *)file, fl);
-        if (el) q.append((const char16_t *)ext, el);
+        std::u16string q;
+        size_t qneed = 0;
+        if (!tt::checked_add(fl, el, &qneed) || !tt::checked_add(qneed, (size_t)4, &qneed) ||
+            !tt::try_str_reserve(q, qneed))
+            return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+        q.assign(file_s);
+        if (el) q.append(ext_s);
         if (DWORD r = try_actctx(q)) return r;
+        if (oom_hit) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
         if (!has_ext && !ext) {
-            if (DWORD r = try_actctx(q + u".dll")) return r;
+            q.append(u".dll");
+            if (DWORD r = try_actctx(q)) return r;
+            if (oom_hit) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
         }
     }
-    std::vector<WCHAR> dir(1024);
+    std::vector<WCHAR> dir;
+    if (!tt::try_vec_grow(dir, 1024)) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+    dir.resize(1024);
     DWORD n;
     if (gmfn) {
         for (;;) {
             n = gmfn(NULL, dir.data(), (DWORD)dir.size());
             if (!n || n < dir.size()) break;
             if (dir.size() >= 32768) { n = 0; break; }
-            dir.resize(dir.size() * 2);
+            size_t next = dir.size() * 2;
+            if (!tt::try_vec_grow(dir, next)) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+            dir.resize(next);
         }
-        if (n) { while (n && dir[n - 1] != '\\') n--; DWORD r = n ? try_one(dir.data(), n) : 0; if (r) return r; }
+        if (n) { while (n && dir[n - 1] != '\\') n--; DWORD r = n ? try_one(dir.data(), n) : 0; if (r) return r; if (oom_hit) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0); }
     }
     extern bool tt_safe_search_mode(void);
     bool safe_mode = tt_safe_search_mode();
-    if (!safe_mode) { WCHAR dot[] = { '.', 0 }; DWORD r = try_one(dot, 1); if (r) return r; }
-    if (gsd && (n = gsd(dir.data(), (DWORD)dir.size())) && n < dir.size()) { DWORD r = try_one(dir.data(), n); if (r) return r; }
-    if (gwd && (n = gwd(dir.data(), (DWORD)dir.size())) && n < dir.size()) { DWORD r = try_one(dir.data(), n); if (r) return r; }
-    if (safe_mode) { WCHAR dot[] = { '.', 0 }; DWORD r = try_one(dot, 1); if (r) return r; }
+    if (!safe_mode) { WCHAR dot[] = { '.', 0 }; DWORD r = try_one(dot, 1); if (r) return r; if (oom_hit) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0); }
+    if (gsd && (n = gsd(dir.data(), (DWORD)dir.size())) && n < dir.size()) { DWORD r = try_one(dir.data(), n); if (r) return r; if (oom_hit) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0); }
+    if (gwd && (n = gwd(dir.data(), (DWORD)dir.size())) && n < dir.size()) { DWORD r = try_one(dir.data(), n); if (r) return r; if (oom_hit) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0); }
+    if (safe_mode) { WCHAR dot[] = { '.', 0 }; DWORD r = try_one(dot, 1); if (r) return r; if (oom_hit) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0); }
     static const WCHAR name[] = { 'P', 'A', 'T', 'H', 0 };
     if (gev) {
         DWORD pn = gev(name, nullptr, 0);
         if (pn > 0) {
-            std::vector<WCHAR> pathvar(pn + 1, 0);
+            std::vector<WCHAR> pathvar;
+            if (!tt::try_vec_grow(pathvar, (size_t)pn + 1)) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+            pathvar.assign((size_t)pn + 1, 0);
             DWORD got = gev(name, pathvar.data(), pn + 1);
-            if (got > 0 && got < pathvar.size()) { DWORD r = try_list(pathvar.data()); if (r) return r; }
+            if (got > 0 && got < pathvar.size()) { DWORD r = try_list(pathvar.data()); if (r) return r; if (oom_hit) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0); }
         }
     }
     return set_error_ret(ERROR_FILE_NOT_FOUND, 0);
@@ -1612,14 +1663,36 @@ static pss_snapshot *pss_snap(HANDLE h, tt::Ref &r, std::shared_ptr<pss_snapshot
     }
     pss_snapshot *s = pss_deserialize_from_fd(r->u.file.fd);
     if (!s) return nullptr;
-    std::shared_ptr<pss_snapshot> sp(s, pss_snapshot_destroy);
+    auto sp = tt::try_wrap_shared<pss_snapshot>(s, pss_snapshot_destroy);
+    if (!sp) return nullptr;
     tt::ScopedLock lk(pss_imp_lock);
     if (!pss_imp_map) pss_imp_map = new (std::nothrow) std::unordered_map<pss_imp_key, std::shared_ptr<pss_snapshot>, pss_imp_hash>;
     if (pss_imp_map) {
-        auto [it, ins] = pss_imp_map->emplace(key, sp);
-        /* If another thread published the winner first, clear va_clone on our losing copy so dropping sp does not close the winner's live handle. */
-        if (!ins) { s->va_clone = NULL; s->va_clone_obj = tt::Ref(); }
-        hold = it->second;
+        auto existing = pss_imp_map->find(key);
+        if (existing != pss_imp_map->end()) {
+            /* Another thread published the winner first; clear va_clone so dropping sp does not close the winner's live handle. */
+            s->va_clone = NULL;
+            s->va_clone_obj = tt::Ref();
+            hold = existing->second;
+            return hold.get();
+        }
+        size_t next_sz = 0, rehash_bytes = 0;
+        size_t bc = pss_imp_map->bucket_count();
+        bool oom_ok = tt::checked_add(pss_imp_map->size(), (size_t)1, &next_sz) &&
+                      tt::try_alloc_probe(sizeof(pss_imp_key) + sizeof(std::shared_ptr<pss_snapshot>) + 32u);
+        if (oom_ok && (bc == 0 || (float)next_sz >= (float)bc * pss_imp_map->max_load_factor())) {
+            size_t probe_bc = bc ? bc : 16u;
+            if (!tt::checked_mul(probe_bc, (size_t)3u * sizeof(void *), &rehash_bytes) ||
+                !tt::try_alloc_probe(rehash_bytes))
+                oom_ok = false;
+        }
+        if (oom_ok) {
+            auto [it, ins] = pss_imp_map->emplace(key, sp);
+            if (!ins) { s->va_clone = NULL; s->va_clone_obj = tt::Ref(); }
+            hold = it->second;
+        } else {
+            hold = sp;
+        }
     } else {
         hold = sp;
     }
@@ -2384,20 +2457,14 @@ static void snapshot_destroy(void *p) { snapshot *s = (snapshot *)p; free(s->pro
 static void copy_wstr(WCHAR *dst, const WCHAR *src, size_t cap) { size_t n = src ? tt_wcslen(src) : 0; if (n >= cap) n = cap - 1; if (n) memcpy(dst, src, n * 2); dst[n] = 0; }
 static bool peek_ldr_ustr(const UNICODE_STRING *us, std::u16string &out)
 {
+    out.clear();
     if (!us) return false;
-    uint16_t len = 0;
-    void *buf = nullptr;
-    if (!tt_peek_u16(&us->Length, &len) || !tt_peek_ptr(&us->Buffer, &buf)) return false;
-    size_t chars = len / sizeof(WCHAR);
-    if (!chars || !buf) return false;
-    if (!tt::try_alloc_probe(chars * sizeof(char16_t))) return false;
-    out.resize(chars);
-    const uint16_t *p = (const uint16_t *)buf;
-    for (size_t i = 0; i < chars; i++) {
-        uint16_t ch = 0;
-        if (!tt_peek_u16(p + i, &ch)) { out.clear(); return false; }
-        out[i] = (char16_t)ch;
-    }
+    UNICODE_STRING u{};
+    if (!tt_peek_copy(&u, us, sizeof u)) return false;
+    if ((u.Length & 1u) || !u.Length || !u.Buffer) return false;
+    size_t chars = u.Length / sizeof(WCHAR);
+    if (!tt::try_str_reset_resize(out, chars)) return false;
+    if (!tt_peek_copy(&out[0], u.Buffer, u.Length)) { out.clear(); return false; }
     return true;
 }
 static void *live_peb_image_base(void)
@@ -5829,6 +5896,7 @@ LONG wer_add(std::vector<wer_entry> *&list, size_t max, wer_entry e, bool (*same
     }
     for (auto &x : *list) if (same(x, e)) return 0;   /* already registered: S_OK (Windows' error here is undocumented) */
     if (list->size() >= max) return wer_full;
+    if (!tt::try_vec_grow(*list, list->size() + 1)) return (LONG)0x8007000E /* E_OUTOFMEMORY */;
     list->push_back(std::move(e));
     return 0;
 }
@@ -5850,15 +5918,17 @@ bool wer_same_module(const wer_entry &a, const wer_entry &b) { return a.ctx == b
 }
 static WINAPI LONG tt_WerRegisterRuntimeExceptionModule(const WCHAR *dll, void *ctx)
 {
-    size_t len = 0;
-    if (!dll || !tt_safe_cwcsnlen(dll, 32768, &len)) return wer_invalidarg;
-    return wer_add(wer_modules, 16 /* WER_MAX_REGISTERED_RUNTIME_EXCEPTION_MODULES */, { nullptr, 0, std::u16string((const char16_t *)dll, len), ctx }, wer_same_module);
+    bool oom = false;
+    std::u16string name;
+    if (!tt_peek_guest_wstr(dll, name, false, &oom)) return oom ? (LONG)0x8007000E : wer_invalidarg;
+    return wer_add(wer_modules, 16 /* WER_MAX_REGISTERED_RUNTIME_EXCEPTION_MODULES */, { nullptr, 0, std::move(name), ctx }, wer_same_module);
 }
 static WINAPI LONG tt_WerUnregisterRuntimeExceptionModule(const WCHAR *dll, void *ctx)
 {
-    size_t len = 0;
-    if (!dll || !tt_safe_cwcsnlen(dll, 32768, &len)) return wer_invalidarg;
-    return wer_remove(wer_modules, { nullptr, 0, std::u16string((const char16_t *)dll, len), ctx }, wer_same_module);
+    bool oom = false;
+    std::u16string name;
+    if (!tt_peek_guest_wstr(dll, name, false, &oom)) return oom ? (LONG)0x8007000E : wer_invalidarg;
+    return wer_remove(wer_modules, { nullptr, 0, std::move(name), ctx }, wer_same_module);
 }
 struct wer_shared_rec { uint64_t start_time; uint32_t flags, pad; };
 static bool wer_flags_file(pid_t pid, char *out, size_t n)
@@ -5930,13 +6000,19 @@ static WINAPI LONG tt_WerUnregisterMemoryBlock(void *p)
 /* type: WerRegFileTypeUserDocument 1, WerRegFileTypeOther 2; flags: WER_FILE_DELETE_WHEN_DONE 1, ANONYMOUS_DATA 2, COMPRESSED 4 */
 static WINAPI LONG tt_WerRegisterFile(const WCHAR *f, int t, DWORD fl)
 {
-    if (!f || tt_wcslen(f) >= MAX_PATH || t < 1 || t > 2 || (fl & ~7u)) return wer_invalidarg;   /* "" is taken (Win11) */
-    return wer_add(wer_regs, 512, { nullptr, 0, (const char16_t *)f, nullptr }, wer_same_file);
+    size_t len = 0;
+    if (!f || t < 1 || t > 2 || (fl & ~7u) || !tt_safe_cwcsnlen(f, MAX_PATH, &len)) return wer_invalidarg;   /* "" is taken (Win11) */
+    std::u16string name;
+    if (!tt::try_str_reset_resize(name, len)) return (LONG)0x8007000E;
+    if (len && !tt_probe_peek_copy(&name[0], f, len * sizeof(WCHAR))) return wer_invalidarg;
+    return wer_add(wer_regs, 512, { nullptr, 0, std::move(name), nullptr }, wer_same_file);
 }
 static WINAPI LONG tt_WerUnregisterFile(const WCHAR *f)
 {
-    if (!f) return wer_invalidarg;
-    return wer_remove(wer_regs, { nullptr, 0, (const char16_t *)f, nullptr }, wer_same_file);
+    bool oom = false;
+    std::u16string name;
+    if (!tt_peek_guest_wstr(f, name, false, &oom)) return oom ? (LONG)0x8007000E : wer_invalidarg;
+    return wer_remove(wer_regs, { nullptr, 0, std::move(name), nullptr }, wer_same_file);
 }
 /* WerRegisterCustomMetadata: key/value pairs a report would carry; kept (no report is ever made).
  * Keys are unique (a second registration replaces the value); removing an unknown key is ERROR_NOT_FOUND */
@@ -5944,22 +6020,28 @@ static pthread_mutex_t wer_meta_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::pair<std::u16string, std::u16string>> *wer_meta;
 static WINAPI LONG tt_WerRegisterCustomMetadata(const WCHAR *key, const WCHAR *value)
 {
-    if (!key || !*key || !value) return (LONG)0x80070057;   /* E_INVALIDARG */
-    std::u16string k((const char16_t *)key), v((const char16_t *)value);
+    if (!key || !value) return (LONG)0x80070057;   /* E_INVALIDARG */
+    bool oom = false;
+    std::u16string k, v;
+    if (!tt_peek_guest_wstr(key, k, false, &oom)) return oom ? (LONG)0x8007000E : (LONG)0x80070057;
+    if (k.empty()) return (LONG)0x80070057;
+    if (!tt_peek_guest_wstr(value, v, false, &oom)) return oom ? (LONG)0x8007000E : (LONG)0x80070057;
     tt::ScopedLock l(wer_meta_lock);
     if (!wer_meta) {
         wer_meta = new (std::nothrow) std::vector<std::pair<std::u16string, std::u16string>>;
         if (!wer_meta) return (LONG)0x8007000E;
     }
-    for (auto &e : *wer_meta) if (e.first == k) { e.second = v; return 0; }
+    for (auto &e : *wer_meta) if (e.first == k) { e.second = std::move(v); return 0; }
     if (wer_meta->size() >= 8) return (LONG)0x8007000E;   /* E_OUTOFMEMORY: Windows keeps at most 8 pairs */
-    wer_meta->emplace_back(k, v);
+    if (!tt::try_vec_grow(*wer_meta, wer_meta->size() + 1)) return (LONG)0x8007000E;
+    wer_meta->emplace_back(std::move(k), std::move(v));
     return 0;
 }
 static WINAPI LONG tt_WerUnregisterCustomMetadata(const WCHAR *key)
 {
-    if (!key) return (LONG)0x80070057;
-    std::u16string k((const char16_t *)key);
+    bool oom = false;
+    std::u16string k;
+    if (!tt_peek_guest_wstr(key, k, false, &oom)) return oom ? (LONG)0x8007000E : (LONG)0x80070057;
     tt::ScopedLock l(wer_meta_lock);
     if (wer_meta) for (size_t i = 0; i < wer_meta->size(); i++) if ((*wer_meta)[i].first == k) { wer_meta->erase(wer_meta->begin() + (long)i); return 0; }
     return (LONG)0x80070490;   /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
@@ -6862,14 +6944,33 @@ TT_EXPORTS("kernel32", kernel32_findstr, TT_X(FindStringOrdinal))
 static LONG app_policy_ok(HANDLE tok, int *p, int val)
 {
     if (!p || !tok) return 87; /* ERROR_INVALID_PARAMETER (Win11: NULL token fails without touching *p) */
-    if (tok != (HANDLE)(LONG_PTR)-4 && tok != (HANDLE)(LONG_PTR)-5 && tok != (HANDLE)(LONG_PTR)-6) {
-        tt::Ref o = tt::handle(tok, TT_OBJ_CUSTOM);
+    if (!tt_mem_writable(p, sizeof(*p))) return 998; /* ERROR_NOACCESS */
+    if (tok == (HANDLE)(LONG_PTR)-5) {
+        extern bool tt_token_pseudo_ref(HANDLE h, void **tok_out, DWORD *err);
+        extern void tt_token_release(void *t);
+        void *tk = nullptr;
+        DWORD err = 0;
+        if (!tt_token_pseudo_ref(tok, &tk, &err)) {
+            int z = 0;
+            (void)tt_probe_poke_copy(p, &z, sizeof z);
+            return err ? (LONG)err : 1008L; /* ERROR_NO_TOKEN */
+        }
+        tt_token_release(tk);
+    } else if (tok != (HANDLE)(LONG_PTR)-4 && tok != (HANDLE)(LONG_PTR)-6) {
+        DWORD granted = 0;
+        tt::Ref o = tt_ref_rights(tok, TT_OBJ_CUSTOM, &granted);
         if (!o || o->u.custom.kind != 'K') {
-            *p = 0;
+            int z = 0;
+            (void)tt_probe_poke_copy(p, &z, sizeof z);
             return (LONG)0xD0000008u; /* HRESULT_FROM_NT(STATUS_INVALID_HANDLE) */
         }
+        if (!tt_rights_all(granted, 0x0008u /* TOKEN_QUERY */)) {
+            int z = 0;
+            (void)tt_probe_poke_copy(p, &z, sizeof z);
+            return ERROR_ACCESS_DENIED;
+        }
     }
-    *p = val;
+    if (!tt_probe_poke_copy(p, &val, sizeof val)) return 998;
     return 0;
 }
 static WINAPI LONG tt_AppPolicyGetProcessTerminationMethod(HANDLE tok, int *p) { return app_policy_ok(tok, p, 0); }
@@ -7196,19 +7297,31 @@ static WINAPI BOOL tt_GetUserProfileDirectoryW(HANDLE token, WCHAR *buf, DWORD *
 extern bool tt_sha256(const void *data, size_t n, uint8_t out[32]);
 static WINAPI LONG tt_DeriveAppContainerSidFromAppContainerName(const WCHAR *name, void **sid)
 {
-    if (!name || !sid) return (LONG)0x80070057;
-    size_t n = tt_wcslen(name);
-    if (!n || n > 64) return (LONG)0x80070057;
-    std::vector<WCHAR> lower(name, name + n);
-    for (WCHAR &c : lower) if (c >= 0x41 && c <= 0x5A) c = (WCHAR)(c + 32);   /* app container names are ASCII */
+    if (!name || !sid || !tt_mem_writable(sid, sizeof(*sid))) return (LONG)0x80070057;
+    size_t n = 0;
+    if (!tt_safe_cwcsnlen(name, 65, &n) || !n) return (LONG)0x80070057;
+    WCHAR lower[64];
+    if (!tt_probe_peek_copy(lower, name, n * sizeof(WCHAR))) return (LONG)0x80070057;
+    for (size_t i = 0; i < n; i++) if (lower[i] >= 0x41 && lower[i] <= 0x5A) lower[i] = (WCHAR)(lower[i] + 32);   /* app container names are ASCII */
     uint8_t h[32];
-    if (!tt_sha256(lower.data(), n * 2, h)) return (LONG)0x80004005;
+    if (!tt_sha256(lower, n * 2, h)) return (LONG)0x80004005;
     DWORD sub[8] = { 2 };
     memcpy(&sub[1], h, 28);
     typedef BOOL (WINAPI *aais_t)(const BYTE *, BYTE, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, void **);
-    static void *aais_slot_; aais_t const aais = (aais_t)tt_cached_builtin(&aais_slot_, "advapi32", "AllocateAndInitializeSid");
+    typedef void *(WINAPI *fsid_t)(void *);
+    static void *aais_slot_, *fsid_slot_;
+    aais_t const aais = (aais_t)tt_cached_builtin(&aais_slot_, "advapi32", "AllocateAndInitializeSid");
+    if (!aais) return (LONG)0x80004005;
     static const BYTE app_package_authority[6] = { 0, 0, 0, 0, 0, 15 };
-    return aais(app_package_authority, 8, sub[0], sub[1], sub[2], sub[3], sub[4], sub[5], sub[6], sub[7], sid) ? 0 : (LONG)0x8007000E;
+    void *out_sid = nullptr;
+    if (!aais(app_package_authority, 8, sub[0], sub[1], sub[2], sub[3], sub[4], sub[5], sub[6], sub[7], &out_sid))
+        return (LONG)0x8007000E;
+    if (!tt_probe_poke_copy(sid, &out_sid, sizeof(out_sid))) {
+        fsid_t const fsid = (fsid_t)tt_cached_builtin(&fsid_slot_, "advapi32", "FreeSid");
+        if (fsid) fsid(out_sid);
+        return (LONG)0x80070057;
+    }
+    return 0;
 }
 
 static bool userenv_copy_wdir(const WCHAR *src, WCHAR *dst, DWORD *size)

@@ -21401,3 +21401,7 @@ tests/test_h38_p1_d3d10_cmp_1440.c    ^test_h38_p1_d3d10_cmp_1440\b
 src/seh.cpp                           ^test_p0_sigfence_seh_1440\b
 src/seh32.cpp                         ^test_p0_sigfence_seh_1440\b
 tests/test_p0_sigfence_seh_1440.c     ^test_p0_sigfence_seh_1440\b
+src/kernel32_ext.cpp                  ^test_h36_p1_k32ext_nls_1440\b
+src/nls.cpp                           ^test_h36_p1_k32ext_nls_1440\b
+src/ntdll_sec_syscalls.cpp            ^test_h36_p1_k32ext_nls_1440\b
+tests/test_h36_p1_k32ext_nls_1440.c   ^test_h36_p1_k32ext_nls_1440\b

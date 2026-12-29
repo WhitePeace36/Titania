@@ -821,45 +821,169 @@ static WINAPI NTSTATUS_S tt_RtlIsParentOfChildAppContainer(const void *parent_si
     return memcmp(p.data() + 8, c.data() + 8, 8u * 4u) == 0 ? ST_OK : (NTSTATUS_S)0xC0000001;
 }
 
-static WINAPI NTSTATUS_S tt_RtlGetAppContainerNamedObjectPath(HANDLE tok, const void *ac_sid,
-                                                              BOOLEAN relative, UNICODE_STRING *out_path)
+static ULONG live_peb_session_id(void)
 {
-    (void)tok; (void)ac_sid;
-    NTSTATUS pst = 0;
-    if (!out_path) return ST_INVALID_PARAMETER;
-    if (!tt_probe_write_range(out_path, sizeof *out_path, &pst)) return (NTSTATUS_S)pst;
-    std::u16string p = relative ? u"AppContainerNamedObjects" : u"\\Sessions\\1\\AppContainerNamedObjects";
+    extern uint8_t *tt_current_peb(void);
+    uint8_t *peb = tt_current_peb();
+    uint32_t sid = tt_session_id();
+    if (peb) (void)tt_peek_u32(peb + PEB_SessionId, &sid);
+    return sid;
+}
+
+static bool append_u32_u16(std::u16string &out, uint64_t v)
+{
+    char tmp[24];
+    int n = 0;
+    do { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; } while (v);
+    size_t need = 0;
+    if (!tt::checked_add(out.size(), (size_t)n, &need) || !tt::try_str_reserve(out, need)) return false;
+    while (n--) out.push_back((char16_t)tmp[n]);
+    return true;
+}
+
+static bool append_sid_u16(std::u16string &out, const BYTE *sid, size_t len)
+{
+    if (!sid || len < 8u || sid[0] != 1u) return false;
+    BYTE cnt = sid[1];
+    if (cnt > 15u || len < 8u + (size_t)cnt * 4u) return false;
+    uint64_t auth = 0;
+    for (int i = 0; i < 6; i++) auth = (auth << 8) | sid[2 + i];
+    size_t need = 0;
+    if (!tt::checked_add(out.size(), (size_t)4, &need) || !tt::try_str_reserve(out, need)) return false;
+    out.append(u"S-1-");
+    if (!append_u32_u16(out, auth)) return false;
+    for (BYTE i = 0; i < cnt; i++) {
+        uint32_t sub = tt_rd32_le(sid + 8u + (size_t)i * 4u);
+        if (!tt::checked_add(out.size(), (size_t)1, &need) || !tt::try_str_reserve(out, need)) return false;
+        out.push_back(u'-');
+        if (!append_u32_u16(out, sub)) return false;
+    }
+    return true;
+}
+
+static NTSTATUS_S write_named_obj_path(const std::u16string &p, UNICODE_STRING *out_path)
+{
+    if (p.size() > 0x7FFEu) return ST_INVALID_PARAMETER;
     size_t bytes = (p.size() + 1) * sizeof(WCHAR);
     WCHAR *buf = (WCHAR *)nt_heap_alloc(bytes);
     if (!buf) return ST_NO_MEMORY_S;
-    memcpy(buf, p.data(), p.size() * sizeof(WCHAR));
+    if (!p.empty()) memcpy(buf, p.data(), p.size() * sizeof(WCHAR));
     buf[p.size()] = 0;
     UNICODE_STRING u{};
     u.Length = (USHORT)(p.size() * sizeof(WCHAR));
     u.MaximumLength = (USHORT)bytes;
     u.Buffer = buf;
-    memcpy(out_path, &u, sizeof u);
+    if (!tt_poke_copy(out_path, &u, sizeof u)) {
+        tt_heap_free(buf);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_OK;
+}
+
+static WINAPI NTSTATUS_S tt_RtlGetAppContainerNamedObjectPath(HANDLE tok, const void *ac_sid,
+                                                              BOOLEAN relative, UNICODE_STRING *out_path)
+{
+    NTSTATUS pst = 0;
+    if (!out_path) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(out_path, sizeof *out_path, &pst)) return (NTSTATUS_S)pst;
+    if (tok && ac_sid) return ST_INVALID_PARAMETER;
+    std::vector<BYTE> sid_bytes;
+    sid_buf pkg{};
+    size_t pkg_len = 0;
+    bool has_ac_sid = false;
+    bool other_session = false;
+    if (ac_sid) {
+        if (!sid_read_checked(ac_sid, sid_bytes, &pst)) return (NTSTATUS_S)pst;
+        if (sid_auth(sid_bytes) != 15 || (sid_bytes[1] != 8 && sid_bytes[1] != 12) || sid_sub(sid_bytes, 0) != 2)
+            return ST_INVALID_PARAMETER;
+        has_ac_sid = true;
+    } else if (tok) {
+        DWORD err = 0;
+        token *k = token_of(tok, 0x8u /* TOKEN_QUERY */, &err);
+        if (!k) return token_err_to_nt_ext(tok, err);
+        {
+            tt::ScopedLock l(k->lock);
+            other_session = k->other_session;
+            if (k->appcontainer && sid_valid(k->pkg_sid.b)) {
+                pkg = k->pkg_sid;
+                pkg_len = sid_len(pkg.b);
+                has_ac_sid = true;
+            }
+        }
+        token_unref(k);
+    }
+    ULONG sess = other_session ? (ULONG)!tt_session_id() : live_peb_session_id();
+    std::u16string p;
+    if (relative) {
+        if (!tt::try_str_reserve(p, 32)) return ST_NO_MEMORY_S;
+        p = u"AppContainerNamedObjects";
+    } else {
+        if (!tt::try_str_reserve(p, 48)) return ST_NO_MEMORY_S;
+        p = u"\\Sessions\\";
+        if (!append_u32_u16(p, sess)) return ST_NO_MEMORY_S;
+        size_t need = 0;
+        if (!tt::checked_add(p.size(), (size_t)25, &need) || !tt::try_str_reserve(p, need)) return ST_NO_MEMORY_S;
+        p.append(u"\\AppContainerNamedObjects");
+    }
+    if (has_ac_sid) {
+        size_t need = 0;
+        if (!tt::checked_add(p.size(), (size_t)1, &need) || !tt::try_str_reserve(p, need)) return ST_NO_MEMORY_S;
+        p.push_back(u'\\');
+        const BYTE *sb = pkg_len ? pkg.b : sid_bytes.data();
+        size_t sl = pkg_len ? pkg_len : sid_bytes.size();
+        if (!append_sid_u16(p, sb, sl)) return ST_NO_MEMORY_S;
+    }
+    return write_named_obj_path(p, out_path);
 }
 
 static WINAPI NTSTATUS_S tt_RtlGetTokenNamedObjectPath(HANDLE tok, const void *sid, UNICODE_STRING *out_path)
 {
-    (void)tok; (void)sid;
     NTSTATUS pst = 0;
     if (!out_path) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(out_path, sizeof *out_path, &pst)) return (NTSTATUS_S)pst;
-    std::u16string p = u"\\Sessions\\1\\BaseNamedObjects";
-    size_t bytes = (p.size() + 1) * sizeof(WCHAR);
-    WCHAR *buf = (WCHAR *)nt_heap_alloc(bytes);
-    if (!buf) return ST_NO_MEMORY_S;
-    memcpy(buf, p.data(), p.size() * sizeof(WCHAR));
-    buf[p.size()] = 0;
-    UNICODE_STRING u{};
-    u.Length = (USHORT)(p.size() * sizeof(WCHAR));
-    u.MaximumLength = (USHORT)bytes;
-    u.Buffer = buf;
-    memcpy(out_path, &u, sizeof u);
-    return ST_OK;
+    std::vector<BYTE> sid_bytes;
+    sid_buf pkg{};
+    size_t pkg_len = 0;
+    bool has_ac_sid = false;
+    bool other_session = false;
+    if (sid) {
+        if (!sid_read_checked(sid, sid_bytes, &pst)) return (NTSTATUS_S)pst;
+        if (sid_auth(sid_bytes) == 15 && (sid_bytes[1] == 8 || sid_bytes[1] == 12) && sid_sub(sid_bytes, 0) == 2)
+            has_ac_sid = true;
+    }
+    if (tok) {
+        DWORD err = 0;
+        token *k = token_of(tok, 0x8u /* TOKEN_QUERY */, &err);
+        if (!k) return token_err_to_nt_ext(tok, err);
+        {
+            tt::ScopedLock l(k->lock);
+            other_session = k->other_session;
+            if (!has_ac_sid && k->appcontainer && sid_valid(k->pkg_sid.b)) {
+                pkg = k->pkg_sid;
+                pkg_len = sid_len(pkg.b);
+                has_ac_sid = true;
+            }
+        }
+        token_unref(k);
+    }
+    ULONG sess = other_session ? (ULONG)!tt_session_id() : live_peb_session_id();
+    std::u16string p;
+    if (!tt::try_str_reserve(p, 48)) return ST_NO_MEMORY_S;
+    p = u"\\Sessions\\";
+    if (!append_u32_u16(p, sess)) return ST_NO_MEMORY_S;
+    if (has_ac_sid) {
+        size_t need = 0;
+        if (!tt::checked_add(p.size(), (size_t)26, &need) || !tt::try_str_reserve(p, need)) return ST_NO_MEMORY_S;
+        p.append(u"\\AppContainerNamedObjects\\");
+        const BYTE *sb = pkg_len ? pkg.b : sid_bytes.data();
+        size_t sl = pkg_len ? pkg_len : sid_bytes.size();
+        if (!append_sid_u16(p, sb, sl)) return ST_NO_MEMORY_S;
+    } else {
+        size_t need = 0;
+        if (!tt::checked_add(p.size(), (size_t)17, &need) || !tt::try_str_reserve(p, need)) return ST_NO_MEMORY_S;
+        p.append(u"\\BaseNamedObjects");
+    }
+    return write_named_obj_path(p, out_path);
 }
 
 static WINAPI NTSTATUS_S tt_RtlSidDominates(const void *sid1, const void *sid2, BOOLEAN *dom)
@@ -1638,11 +1762,34 @@ static WINAPI NTSTATUS_S tt_RtlReplaceSidInSd(SD_ *sd, const void *old_sid, cons
 
 static WINAPI NTSTATUS_S tt_RtlIsUntrustedObject(HANDLE tok, HANDLE obj, BOOLEAN *untrusted)
 {
-    (void)tok; (void)obj;
     NTSTATUS pst = 0;
     if (!untrusted) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(untrusted, sizeof *untrusted, &pst)) return (NTSTATUS_S)pst;
-    *untrusted = FALSE;
+    BOOLEAN out = FALSE;
+    if (!tt_poke_copy(untrusted, &out, sizeof out)) return ST_ACCESS_VIOLATION;
+    if (tok) {
+        DWORD err = 0;
+        token *k = token_of(tok, 0x8u /* TOKEN_QUERY */, &err);
+        if (!k) return token_err_to_nt_ext(tok, err);
+        {
+            tt::ScopedLock l(k->lock);
+            if (token_il(k) < 0x1000u) out = TRUE;
+        }
+        token_unref(k);
+    }
+    if (obj) {
+        LONG_PTR ov = (LONG_PTR)obj;
+        if (ov == -4 || ov == -5 || ov == -6) {
+            DWORD err = 0;
+            token *ok = token_of(obj, 0, &err);
+            if (!ok) return token_err_to_nt_ext(obj, err);
+            token_unref(ok);
+        } else if (ov != -1 && ov != -2) {
+            tt::Ref r = tt::handle(obj, 0);
+            if (!r) return ST_INVALID_HANDLE;
+        }
+    }
+    if (out && !tt_poke_copy(untrusted, &out, sizeof out)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
