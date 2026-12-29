@@ -189,6 +189,7 @@ static bool owner_allowed(const void *sid, token *tok = nullptr)
         if (sid_eq(sid, make_sid(5, { 18 }).b) && tt_caller_is_system_service()) return true;
         TokRef t((HANDLE)(LONG_PTR)-6);
         if (!t) return false;
+        if ((t.t->kind & IMP_ANONYMOUS) || (token_type_imp(t.t) && (t.t->kind & 0xFFu) < 2u)) return false;
         sid_buf u = token_user_sid(t.t), ba = make_sid(5, { 32, 544 });
         if (sid_eq(sid, u.b) || (sid_eq(sid, ba.b) && token_has_sid(t.t, ba.b, false))) return true;
         return token_priv_enabled(t.t, 18 /* SeRestorePrivilege */);
@@ -952,13 +953,48 @@ void tt_self_thr_sd_adopt(const BYTE *data, size_t len)   /* of the calling thre
     for (auto &e : self_thr_sds) if (e.serial == t->serial) { e.sd = std::move(b); return; }
     self_thr_sds.push_back({ t->serial, std::move(b) });
 }
+/* Default unlabeled object (Medium IL 0x2000 or default_label, NO_WRITE_UP) + impersonation-level check. */
+static DWORD unlabeled_mic_access_check(const GENERIC_MAPPING_ *m, DWORD desired, DWORD eff, int tok_mode,
+                                        DWORD *granted_out, DWORD default_label = 8192u)
+{
+    TokRef tok((HANDLE)(LONG_PTR)tok_mode);
+    const bool max = (desired & 0x02000000u) != 0;
+    const DWORD want = eff | (desired & 0x01000000u);
+    DWORD g = max ? (m->GenericAll | want) : want;
+    if (!tok) {
+        if (tok_mode != -5) return ERROR_ACCESS_DENIED;
+        if (granted_out) *granted_out = g;
+        return 0;
+    }
+    if (token_type_imp(tok.t) && (tok.t->kind & 0xFFu) < 2u /* SecurityImpersonation */)
+        return ERROR_ACCESS_DENIED;
+    if ((desired & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) &&
+        ((tok.t->kind & IMP_ANONYMOUS) || !token_priv_enabled(tok.t, 8 /* SeSecurityPrivilege */)))
+        return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+    DWORD level;
+    {
+        tt::ScopedLock l(tok->lock);
+        level = (tok->kind & IMP_ANONYMOUS) ? 0u
+              : (tok->acct == TOK_ACCT_SYSTEM && tok->il < 0) ? 16384u
+              : token_il(tok.t);
+    }
+    if (default_label > level) {
+        g &= ~tt_mic_denied(1u /* NO_WRITE_UP */, m->GenericRead, m->GenericWrite, m->GenericExecute);
+        if ((want & ~g) || (max && !g)) return ERROR_ACCESS_DENIED;
+    }
+    if (granted_out) *granted_out = g;
+    return 0;
+}
 /* access check against a raw self-relative SD buffer; tok_mode: -6 effective, -5 thread imp only, -4 process primary */
-static DWORD sd_buf_access_check_tok(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, int tok_mode, DWORD *granted_out)
+static DWORD sd_buf_access_check_tok(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, int tok_mode,
+                                     DWORD *granted_out, DWORD default_label = 8192u)
 {
     if (granted_out) *granted_out = 0;
     if (desired & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
         TokRef t((HANDLE)(LONG_PTR)tok_mode);
-        if (t && !token_priv_enabled(t.t, 8 /* SeSecurityPrivilege */))
+        if (t && token_type_imp(t.t) && (t.t->kind & 0xFFu) < 2u /* SecurityImpersonation */)
+            return ERROR_ACCESS_DENIED;
+        if (t && ((t.t->kind & IMP_ANONYMOUS) || !token_priv_enabled(t.t, 8 /* SeSecurityPrivilege */)))
             return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
         if (!t && tok_mode != -5)
             return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
@@ -975,14 +1011,8 @@ static DWORD sd_buf_access_check_tok(const std::vector<BYTE> &st, int obj_type, 
     if (desired & 0x20000000u) eff |= m->GenericExecute;
     if (desired & 0x10000000u) eff |= m->GenericAll;
     if (eff & ~valid) return ERROR_ACCESS_DENIED;
-    if (st.size() < 20) {
-        if (desired & 0x02000000u) {
-            if (granted_out) *granted_out = m->GenericAll | eff | (desired & 0x01000000u);
-            return 0;
-        }
-        if (granted_out) *granted_out = eff | (desired & 0x01000000u);
-        return 0;
-    }
+    if (st.size() < 20)
+        return unlabeled_mic_access_check(m, desired, eff, tok_mode, granted_out, default_label);
     sd_view v;
     if (!view_sd((const SD_ *)st.data(), st.size(), v)) return ERROR_ACCESS_DENIED;   /* bug: a damaged descriptor allowed everything */
     DWORD granted = 0;
@@ -995,11 +1025,37 @@ DWORD tt_sd_buf_access_check(const std::vector<BYTE> &st, int obj_type, int cust
 {
     return sd_buf_access_check_tok(st, obj_type, custom_kind, desired, -6, granted_out);
 }
+/* Effective default mandatory integrity level for an unlabeled kernel object. */
+static DWORD default_obj_il(tt_object *o)
+{
+    if (!o) return 8192u;
+    if ((o->type == TT_OBJ_PROCESS && tt_process_is_self(o)) ||
+        (o->type == TT_OBJ_THREAD && o->u.thread.t))
+        return tt_process_il();
+    if (o->type == TT_OBJ_PROCESS || (o->type == TT_OBJ_THREAD && o->u.thread.proc)) {
+        const pid_t pid = o->type == TT_OBJ_PROCESS ? o->u.process.pid : o->u.thread.proc->u.process.pid;
+        if (pid == getpid()) return tt_process_il();
+        DWORD target = 0;
+        if (tt_spawn_child_il(pid, &target)) return target;
+        uint64_t il = 0;
+        return tt_hbroker_vm(pid, TT_VM_IL, 0, 0, 0, 0, 0, &il, NULL) ? 8192u : (DWORD)il;
+    }
+    if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'K' && o->u.custom.data) {
+        token *tk = (token *)o->u.custom.data;
+        tt::ScopedLock l(tk->lock);
+        return (tk->kind & IMP_ANONYMOUS) ? 0u
+             : (tk->acct == TOK_ACCT_SYSTEM && tk->il < 0) ? 16384u
+             : token_il(tk);
+    }
+    return 8192u;
+}
 /* access check against a kernel object's stored SD using explicit token selector (-6/-5/-4) */
 DWORD tt_object_access_check_tok(tt_object *o, DWORD desired, int tok_mode, DWORD *granted_out)
 {
     if (!o) { if (granted_out) *granted_out = 0; return 0; }
-    return sd_buf_access_check_tok(kobj_read_sd(o), o->type, o->type == TT_OBJ_CUSTOM ? o->u.custom.kind : 0, desired, tok_mode, granted_out);
+    std::vector<BYTE> sd = kobj_read_sd(o);
+    const DWORD def_il = sd.size() < 20 ? default_obj_il(o) : 8192u;
+    return sd_buf_access_check_tok(sd, o->type, o->type == TT_OBJ_CUSTOM ? o->u.custom.kind : 0, desired, tok_mode, granted_out, def_il);
 }
 /* access check against a kernel object's stored SD (0 if no custom SD or access allowed, else error) */
 DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out)
@@ -1012,11 +1068,12 @@ DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWOR
 DWORD tt_object_open_check(tt_object *o, DWORD desired, DWORD *granted_out)
 {
     std::vector<BYTE> sd = kobj_read_sd(o);
+    const DWORD def_il = sd.size() < 20 ? default_obj_il(o) : 8192u;
     if (sd.size() >= 20 && tt_privilege_enabled(20 /* SeDebugPrivilege */)) {
         sd_view v;
         if (!view_sd((const SD_ *)sd.data(), sd.size(), v)) return ERROR_ACCESS_DENIED;
         DWORD g = 0;
-        if (DWORD e = sd_buf_access_check_tok({}, o->type, 0, desired, -6, &g)) return e;
+        if (DWORD e = sd_buf_access_check_tok({}, o->type, 0, desired, -6, &g, def_il)) return e;
         if (dacl_has_owner_rights((const ACL_ *)v.part[3])) {
             DWORD dacl_g = 0;
             object_access_tok(v, 0x02000000u /* MAXIMUM_ALLOWED */, kobj_mapping(o), &dacl_g, -6);
@@ -1025,7 +1082,7 @@ DWORD tt_object_open_check(tt_object *o, DWORD desired, DWORD *granted_out)
         if (granted_out) *granted_out = g;
         return 0;
     }
-    return sd_buf_access_check_tok(sd, o->type, 0, desired, -6, granted_out);
+    return sd_buf_access_check_tok(sd, o->type, 0, desired, -6, granted_out, def_il);
 }
 /* a new handle to a thread of another process, whose rights are *rights so far (0: all): 0, or it does not grant the access */
 DWORD tt_rthread_open_check(HANDLE h, DWORD desired, DWORD *rights)
@@ -1054,7 +1111,12 @@ DWORD tt_file_dev_xattr_access_check(int fd, const char *upath, dev_t dev, bool 
 {
     if (granted_out) *granted_out = 0;
     if ((fd < 0 && !upath) || !desired) return 0;
-    if (dev && tt_dev_is_no_xattr(dev)) return 0;
+    auto unlabeled = [&]() -> DWORD {
+        if (!tt_access_limited() && !(desired & 0x01000000u)) return 0;
+        DWORD eff = map_generic(desired & ~0x02000000u, &file_mapping);
+        return unlabeled_mic_access_check(&file_mapping, desired, eff, -6, granted_out);
+    };
+    if (dev && tt_dev_is_no_xattr(dev)) return unlabeled();
     BYTE small[512];
     int use_fd = fd;
     ssize_t r = -1;
@@ -1074,10 +1136,10 @@ DWORD tt_file_dev_xattr_access_check(int fd, const char *upath, dev_t dev, bool 
         } else {
             if (dev && (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS))
                 tt_dev_mark_no_xattr(dev);
-            return 0;
+            return unlabeled();
         }
     } else if (r == 0) {
-        return 0;
+        return unlabeled();
     } else if (r == 36 /* LONG_SD_REF */ && !memcmp(small, "TSD\x01", 4)) {
         st = stored_sd(use_fd, upath);
     } else {
@@ -1085,7 +1147,7 @@ DWORD tt_file_dev_xattr_access_check(int fd, const char *upath, dev_t dev, bool 
     }
     DWORD err = 0;
     std::vector<BYTE> sd = file_sd_from_stored(use_fd, upath, st, 0x17 /* OWNER | GROUP | DACL | LABEL */, &err, is_dir ? 1 : 0);
-    if (err || sd.size() < 20) return 0;
+    if (err || sd.size() < 20) return unlabeled();
     DWORD g = 0;
     const DWORD wr_only = is_dir ? 0 : 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */;
     DWORD e = object_access((const SD_ *)sd.data(), desired, &file_mapping, &g, wr_only);
@@ -1189,7 +1251,7 @@ static DWORD file_sec_access_check(int fd, const char *upath, const stored_t &st
     }
 
     /* Enforce NO_WRITE_UP explicitly for WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY
-     * (tt_mic_denied only masks file_mapping.GenericWrite = 0x116). */
+     * (covers the SeRestorePrivilege path where dacl_need cleared WRITE_DAC/WRITE_OWNER). */
     if (need & 0x010C0000u) {
         DWORD label = 8192u /* Medium */, policy = 1u /* SYSTEM_MANDATORY_LABEL_NO_WRITE_UP */;
         if (const ACL_ *s = (const ACL_ *)v.part[2]; s && s->AclSize >= sizeof(ACL_)) {
@@ -1211,11 +1273,13 @@ static DWORD file_sec_access_check(int fd, const char *upath, const stored_t &st
         {
             TokRef t((HANDLE)(LONG_PTR)-6);
             if (!t) return ERROR_ACCESS_DENIED;
+            if (token_type_imp(t.t) && (t.t->kind & 0xFFu) < 2u /* SecurityImpersonation */)
+                return ERROR_ACCESS_DENIED;
             tt::ScopedLock l(t->lock);
             if (t->kind & IMP_ANONYMOUS) level = 0;
             appcontainer = t->appcontainer;
         }
-        if (appcontainer && level < 8192u && label <= 8192u)
+        if (appcontainer && level >= 4096u && level < 8192u && label <= 8192u)
             level = 8192u;
         if (label > level && (policy & 1u))
             return ERROR_ACCESS_DENIED;

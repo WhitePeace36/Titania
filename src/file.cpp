@@ -1396,7 +1396,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     const dev_t sd_dev = (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) ? st.st_dev : 0;
     const bool need_xattr_sd = existed && !created_dir && acc &&
         !(made && made->st_ino == st.st_ino && made->st_dev == st.st_dev) &&
-        !(sd_dev && tt_dev_is_no_xattr(sd_dev));
+        !(!tt_access_limited() && !(acc & 0x01000000u) && sd_dev && tt_dev_is_no_xattr(sd_dev));
     const bool defer_dir_sd = need_xattr_sd && S_ISDIR(st.st_mode) && !max_allow &&
         (flags & FILE_FLAG_BACKUP_SEMANTICS) && (disp == OPEN_EXISTING || disp == OPEN_ALWAYS) &&
         link == TT_LINK_NONE;
@@ -1852,7 +1852,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     {
         DWORD check_acc = acc | ((flags & FILE_FLAG_DELETE_ON_CLOSE) ? 0x00010000u : 0u);
         const dev_t id_sd_dev = (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) ? st.st_dev : 0;
-        if (check_acc && !(id_sd_dev && tt_dev_is_no_xattr(id_sd_dev))) {
+        if (check_acc && !(!tt_access_limited() && !(check_acc & 0x01000000u) && id_sd_dev && tt_dev_is_no_xattr(id_sd_dev))) {
             extern DWORD tt_file_dev_xattr_access_check(int fd, const char *upath, dev_t dev, bool is_dir, DWORD desired, DWORD *granted_out);
             DWORD sd_g = 0;
             if (DWORD se = tt_file_dev_xattr_access_check(-1, up, id_sd_dev, S_ISDIR(st.st_mode), check_acc, &sd_g)) {

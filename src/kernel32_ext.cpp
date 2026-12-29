@@ -3005,7 +3005,7 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
     extern tt_object *tt_thread_object_by_id(DWORD tid);   /* process.cpp: running threads, and ended ones whose object still exists */
     extern DWORD tt_object_open_check(tt_object *o, DWORD desired, DWORD *granted_out);
     extern DWORD tt_rthread_open_check(HANDLE h, DWORD desired, DWORD *rights);
-    extern bool tt_open_thread_mic(pid_t pid, DWORD *rights, bool max);
+    extern bool tt_open_thread_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights);
     extern bool tt_privilege_enabled(DWORD luid);
     tid = tt_linux_id(tid);
     tt_object *obj = tt_thread_object_by_id(tid);
@@ -3022,11 +3022,21 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
         }
         if (!access || (access & 0x0CE00000u)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return NULL; }
         DWORD rights = tt_thread_rights(access);
-        if (tt_access_limited() && !tt_open_thread_mic(owner, &rights, (access & 0x02000000u) != 0)) {
+        if (access & 0x01000000u) rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
+        const bool max = (access & 0x02000000u /* MAXIMUM_ALLOWED */) != 0;
+        DWORD exp_rights = 0;
+        if (max) {
+            DWORD non_max = access & ~0x02000000u;
+            exp_rights = non_max & 0x011FFFFFu;
+            if (non_max & 0x80000000u) exp_rights |= 0x00020048u;
+            if (non_max & 0x40000000u) exp_rights |= 0x00020437u;
+            if (non_max & 0x20000000u) exp_rights |= 0x00121800u;
+            if (non_max & 0x10000000u) exp_rights |= 0x001FFFFFu;
+        }
+        if (tt_access_limited() && !tt_open_thread_mic(owner, &rights, max, exp_rights)) {
             tt_set_last_nt_error((NTSTATUS)0xC0000022);
             return NULL;
         }
-        if (access & 0x01000000u) rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
         extern HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access, bool inherit = false, const void *sa = nullptr);
         HANDLE h = tt_rthread_open_access((DWORD)owner, tid, rights, inherit != 0, nullptr);
         if (!h) {

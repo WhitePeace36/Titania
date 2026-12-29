@@ -1746,10 +1746,11 @@ DWORD tt_thread_rights(DWORD access);        /* thread equivalent (kernel32_ext.
                                                     CREATE_PROCESS, SET_QUOTA, SET_INFORMATION, SUSPEND_RESUME */
 #define TT_PROCESS_GENERIC_EXECUTE 0x00121001u   /* SYNCHRONIZE, READ_CONTROL, QUERY_LIMITED_INFORMATION, TERMINATE */
 /* mandatory integrity (SeAccessCheck): the rights a label above the caller's level takes away under its policy
- * (1 NO_WRITE_UP, 2 NO_READ_UP, 4 NO_EXECUTE_UP): the mapping's generic rights; READ_CONTROL and SYNCHRONIZE stay */
+ * (1 NO_WRITE_UP, 2 NO_READ_UP, 4 NO_EXECUTE_UP): the mapping's generic rights plus standard write/SACL rights
+ * (DELETE | WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY) under NO_WRITE_UP; READ_CONTROL and SYNCHRONIZE stay */
 static inline DWORD tt_mic_denied(DWORD policy, DWORD gread, DWORD gwrite, DWORD gexec)
 {
-    DWORD no = (policy & 1 ? gwrite : 0) | (policy & 2 ? gread : 0) | (policy & 4 ? gexec : 0);
+    DWORD no = (policy & 1 ? (gwrite | 0x010D0000u) : 0) | (policy & 2 ? gread : 0) | (policy & 4 ? gexec : 0);
     return no & ~(DWORD)(0x00020000 | 0x00100000);
 }
 /* The low two bits of a handle value are tag bits the program may set: h, h|1, h|2, h|3 name one handle.

@@ -613,7 +613,7 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
     DWORD exp_rights = 0;
     if (max) {
         DWORD non_max = access & ~0x02000000u;
-        exp_rights = non_max & 0x001FFFFFu;
+        exp_rights = non_max & 0x011FFFFFu;
         if (non_max & 0x80000000u) exp_rights |= 0x00020048u;
         if (non_max & 0x40000000u) exp_rights |= 0x00020437u;
         if (non_max & 0x20000000u) exp_rights |= 0x00121800u;
@@ -708,7 +708,7 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
     DWORD exp_rights = 0;
     if (max) {
         DWORD non_max = access & ~0x02000000u;
-        exp_rights = non_max & 0x001FFFFFu;
+        exp_rights = non_max & 0x011FFFFFu;
         if (non_max & 0x80000000u) exp_rights |= TT_PROCESS_GENERIC_READ;
         if (non_max & 0x40000000u) exp_rights |= TT_PROCESS_GENERIC_WRITE;
         if (non_max & 0x20000000u) exp_rights |= TT_PROCESS_GENERIC_EXECUTE;

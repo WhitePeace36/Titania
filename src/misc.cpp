@@ -3449,7 +3449,11 @@ extern "C" __attribute__((visibility("hidden"))) BOOL tt_set_thread_context_c(HA
  * itself; asked only when the caller is not the full administrator (tt_access_limited). */
 static bool open_mic_common(pid_t pid, DWORD *rights, bool max, DWORD gr, DWORD gw, DWORD gx, DWORD explicit_rights = 0)
 {
-    if (!tt_access_limited() || pid == getpid()) return true;
+    if (!tt_access_limited()) return true;
+    extern int tt_thread_impersonation_level(void);
+    int imp_lv = tt_thread_impersonation_level();
+    if (imp_lv >= 0 && imp_lv < 2 /* SecurityImpersonation */) return false;
+    if (pid == getpid()) return true;
     DWORD me = tt_caller_il(), target = 0;
     if (me >= 16384) return true;
     if (!tt_spawn_child_il(pid, &target)) {
@@ -3457,13 +3461,13 @@ static bool open_mic_common(pid_t pid, DWORD *rights, bool max, DWORD gr, DWORD 
         target = tt_hbroker_vm(pid, TT_VM_IL, 0, 0, 0, 0, 0, &il, NULL) ? 8192u : (DWORD)il;
     }
     if (target <= me) return true;
-    const DWORD low_ok = 0x001FFFFF & ~tt_mic_denied(3 /* NO_WRITE_UP | NO_READ_UP */, gr, gw, gx);
+    const DWORD low_ok = 0x011FFFFFu & ~tt_mic_denied(3 /* NO_WRITE_UP | NO_READ_UP */, gr, gw, gx);
     if (max) {
-        if ((explicit_rights & 0x001FFFFFu) & ~low_ok) return false;
-        *rights = low_ok | (*rights & 0x01000000u) | TT_PROCESS_ACCESS_TRACKED;
+        if ((explicit_rights & 0x011FFFFFu) & ~low_ok) return false;
+        *rights = (low_ok & 0x001FFFFFu) | ((*rights & 0x01000000u) & low_ok) | TT_PROCESS_ACCESS_TRACKED;
         return true;   /* MAXIMUM_ALLOWED: what the label leaves, once explicit bits pass MIC */
     }
-    return *rights && !(*rights & ~(low_ok | 0x01000000u | TT_PROCESS_ACCESS_TRACKED));
+    return *rights && !(*rights & ~(low_ok | TT_PROCESS_ACCESS_TRACKED));
 }
 bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights)
 {
@@ -3507,7 +3511,7 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
     DWORD exp_rights = 0;
     if (max) {
         DWORD non_max = a & ~0x02000000u;
-        exp_rights = non_max & 0x001FFFFFu;
+        exp_rights = non_max & 0x011FFFFFu;
         if (non_max & 0x80000000u) exp_rights |= TT_PROCESS_GENERIC_READ;
         if (non_max & 0x40000000u) exp_rights |= TT_PROCESS_GENERIC_WRITE;
         if (non_max & 0x20000000u) exp_rights |= TT_PROCESS_GENERIC_EXECUTE;

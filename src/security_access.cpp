@@ -331,7 +331,7 @@ static void access_check(const sd_view &sd, const token *tk, DWORD desired, cons
     if (snap.kind & IMP_ANONYMOUS) level = 0;
     /* RUN23 FV #6 (DELR3-3) & RUN30 KZ #6: once the DACL authorizes an AppContainer token, Low/Medium labels
      * do not block writing (and absent label allows writes on non-process/thread/job/token objects); High still blocks. */
-    if (snap.appcontainer && level < 8192u && label <= 8192u) {
+    if (snap.appcontainer && level >= 4096u && level < 8192u && label <= 8192u) {
         const bool no_ac_med = !has_label && (map->GenericAll == 0x001FFFFFu ||
                                               map->GenericAll == 0x001F003Fu ||
                                               map->GenericAll == 0x001F001Fu ||
@@ -459,6 +459,8 @@ DWORD object_access_tok(const sd_view &sd, DWORD desired, const GENERIC_MAPPING_
         }
         return ERROR_ACCESS_DENIED;
     }
+    if (token_type_imp(t.t) && (t.t->kind & 0xFFu) < 2u /* SecurityImpersonation */)
+        return ERROR_ACCESS_DENIED;
     DWORD want = map_generic(desired & ~0x02000000u, map) | (desired & 0x02000000u);
     ac_out r;
     access_check(sd, t.t, want, map, NULL, NULL, 0, r, map_ace, wr_only);   /* (as nt_access_check: token_priv_enabled locks) */
@@ -479,7 +481,8 @@ DWORD tt_access_check_host(const void *sd, DWORD desired, const DWORD *map, DWOR
     *granted = 0;
     TokRef t((HANDLE)(LONG_PTR)-6);
     if (!t) return ERROR_ACCESS_DENIED;
-    if (token_type_imp(t.t) && (t.t->kind & 0xFF) < 1) return ERROR_ACCESS_DENIED;
+    if (token_type_imp(t.t) && (t.t->kind & 0xFFu) < 2u /* SecurityImpersonation */)
+        return ERROR_ACCESS_DENIED;
     sd_view v;
     if (!view_sd((const SD_ *)sd, (size_t)-1, v) || !v.part[0] || !v.part[1]) return 1338 /* ERROR_INVALID_SECURITY_DESCR */;
     const GENERIC_MAPPING_ *gm = (const GENERIC_MAPPING_ *)map;
@@ -1365,6 +1368,7 @@ DWORD tt_caller_il(void)
     TokRef t((HANDLE)(LONG_PTR)-6);
     if (!t) return 8192;
     tt::ScopedLock l(t->lock);
+    if ((t->kind & IMP_ANONYMOUS) || (token_type_imp(t.t) && (t->kind & 0xFFu) < 2u)) return 0;
     return token_il(t.t);
 }
 /* the child: its primary token, or (impersonation) its primary thread's token before the program starts */
@@ -2407,7 +2411,7 @@ static token *lowbox_make(token *src, const sid_buf &pkg, std::vector<group_def>
     n->owner_admins = false;
     n->filtered = true;
     n->lua = false;
-    n->il = 4096; /* SECURITY_MANDATORY_LOW_RID (TKS-5 + RUN30 KZ) */
+    if (n->il > 4096 || n->il < 0) n->il = 4096; /* SECURITY_MANDATORY_LOW_RID (TKS-5 + RUN30 KZ; never raise Untrusted IL) */
     n->nprivs = 0;
     if (n->acct == TOK_ACCT_SYSTEM) token_deny_sid(n, make_sid(5, { 32, 544 }).b);
     n->appcontainer = true;

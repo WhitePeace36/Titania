@@ -22426,3 +22426,14 @@ src/user32_msg.cpp                   ^test_h46_p1_sync_rmw_1440\b
 src/util/unwind_lock.h               ^test_h46_p1_sync_rmw_1440\b
 src/syscall.cpp                      ^test_h46_p1_sync_rmw_1440\b
 tests/test_h46_p1_sync_rmw_1440.c    ^test_h46_p1_sync_rmw_1440\b
+
+# test_h45_p0_siw01_sec_1440: Hunt 45/46 P0/P1 security (H45-SIW-01, H46-ABI-01, H46-ABI-02, H46-SIB-03, H46-SIB-04)
+include/titania.h                       ^test_h45_p0_siw01_sec_1440\b
+src/security_objects.cpp                ^test_h45_p0_siw01_sec_1440\b
+src/security_access.cpp                 ^test_h45_p0_siw01_sec_1440\b
+src/security.cpp                        ^test_h45_p0_siw01_sec_1440\b
+src/misc.cpp                            ^test_h45_p0_siw01_sec_1440\b
+src/file.cpp                            ^test_h45_p0_siw01_sec_1440\b
+src/kernel32_ext.cpp                    ^test_h45_p0_siw01_sec_1440\b
+src/ntdll_thread.cpp                    ^test_h45_p0_siw01_sec_1440\b
+tests/test_h45_p0_siw01_sec_1440.c      ^test_h45_p0_siw01_sec_1440\b

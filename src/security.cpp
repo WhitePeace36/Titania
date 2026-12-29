@@ -599,7 +599,8 @@ int tt_caller_rights(void)
     {
         tt::ScopedLock l(t->lock);
         DWORD il = token_il(t);
-        r = t->nrestrict || il < 8192 ? 0 : t->elevated && !t->filtered && il >= 12288 ? 2 : 1;
+        r = (t->kind & IMP_ANONYMOUS) || (token_type_imp(t) && (t->kind & 0xFFu) < 2u) || t->nrestrict || il < 8192
+            ? 0 : t->elevated && !t->filtered && il >= 12288 ? 2 : 1;
     }
     token_unref(t);
     return r;
@@ -780,12 +781,67 @@ static void prune_dead_proc_tokens_locked(std::vector<token *> &evict)
     proc_tok_prune_at = std::max<size_t>(64, sz <= SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
 }
 
+/* True if target is a subset of caller (same user, <= IL/elevation/privs, >= restrictions/AppContainer scope). */
+extern bool tt_caller_is_system_service(void);
+static bool primary_token_is_subset(token *caller, token *target)
+{
+    if (!caller || !target) return false;
+    if (caller == target) return true;
+    const bool caller_sys = (caller == process_token() && tt_caller_is_system_service());
+    token *lo = caller < target ? caller : target;
+    token *hi = caller < target ? target : caller;
+    tt::ScopedLock l1(lo->lock), l2(hi->lock);
+    if ((caller->kind & IMP_ANONYMOUS) && !(target->kind & IMP_ANONYMOUS)) return false;
+    DWORD cil = (caller->kind & IMP_ANONYMOUS) ? 0u : (caller_sys || (caller->acct == TOK_ACCT_SYSTEM && caller->il < 0)) ? 16384u : token_il(caller);
+    DWORD til = (target->kind & IMP_ANONYMOUS) ? 0u : (target->acct == TOK_ACCT_SYSTEM && target->il < 0) ? 16384u : token_il(target);
+    if (til > cil) return false;
+    if (!caller->elevated && target->elevated) return false;
+    if (caller->filtered && !target->filtered) return false;
+    if ((caller->deny_only & ~target->deny_only) != 0) return false;
+    if (caller->appcontainer) {
+        if (!target->appcontainer) return false;
+        bool pkg_ok = sid_eq(caller->pkg_sid.b, target->pkg_sid.b);
+        if (!pkg_ok) {
+            static const BYTE kAppAuth[6] = { 0, 0, 0, 0, 0, 15 };
+            const BYTE *cb = caller->pkg_sid.b, *tb = target->pkg_sid.b;
+            pkg_ok = (cb[0] == 1 && cb[1] == 8 && memcmp(cb + 2, kAppAuth, 6) == 0 && tt_rd32_le(cb + 8) == 2u &&
+                      tb[0] == 1 && tb[1] == 12 && memcmp(tb + 2, cb + 2, 6 + 8 * 4) == 0);
+        }
+        if (!pkg_ok) return false;
+        for (const group_def &tc : target->caps) {
+            bool have = false;
+            for (const group_def &cc : caller->caps)
+                if (sid_eq(cc.sid.b, tc.sid.b)) { have = true; break; }
+            if (!have) return false;
+        }
+    }
+    if (caller->write_restricted && caller->nrestrict <= 0 && (!target->write_restricted || target->nrestrict > 0)) return false;
+    if (caller->nrestrict > 0) {
+        if (target->nrestrict <= 0 || (!caller->write_restricted && target->write_restricted)) return false;
+        for (const sid_buf &ts : target->restrict_sids) {
+            bool in_caller = false;
+            for (const sid_buf &cs : caller->restrict_sids)
+                if (sid_eq(cs.b, ts.b)) { in_caller = true; break; }
+            if (!in_caller) return false;
+        }
+    }
+    if (!(caller_sys && target->acct == TOK_ACCT_SYSTEM) &&
+        !sid_eq(token_user_sid(caller).b, token_user_sid(target).b))
+        return false;
+    for (int i = 0; i < target->nprivs; i++)
+        if (priv_index(caller, target->p[i].luid) < 0) return false;
+    return true;
+}
+
 NTSTATUS tt_sec_set_process_token(HANDLE proc_h, HANDLE tok_h)
 {
     DWORD pid = (DWORD)getpid();
     if (proc_h != (HANDLE)(LONG_PTR)-1) {
-        tt::Ref pr = tt::handle(proc_h, TT_OBJ_PROCESS);
+        DWORD prights = 0;
+        tt::Ref pr = tt_ref_rights(proc_h, TT_OBJ_PROCESS, &prights);
         if (!pr) return (NTSTATUS)0xC0000008u;   /* STATUS_INVALID_HANDLE */
+        if (!tt_rights_any(prights, 0x0200u /* PROCESS_SET_INFORMATION */))
+            return (NTSTATUS)0xC0000022u;        /* STATUS_ACCESS_DENIED */
         pid = (DWORD)pr->u.process.pid;
     }
     if (!tok_h || (LONG_PTR)tok_h < 0) return (NTSTATUS)0xC0000008u;
@@ -795,14 +851,22 @@ NTSTATUS tt_sec_set_process_token(HANDLE proc_h, HANDLE tok_h)
     if (tr->type != TT_OBJ_CUSTOM || tr->u.custom.kind != 'K') return (NTSTATUS)0xC0000024u; /* STATUS_OBJECT_TYPE_MISMATCH */
     token *tk = (token *)tr->u.custom.data;
     if (!tk) return (NTSTATUS)0xC0000008u;
+    if ((tk->kind >> 8 & 0xFF) != 1) return (NTSTATUS)0xC00000A5u; /* STATUS_BAD_IMPERSONATION_LEVEL */
+    if (granted && !(granted & 0x0001u /* TOKEN_ASSIGN_PRIMARY */)) return (NTSTATUS)0xC0000022u;
+    TokRef caller((HANDLE)(LONG_PTR)-6);
+    if (!caller) return (NTSTATUS)0xC0000022u;
+    if (token_type_imp(caller.t) && (caller.t->kind & 0xFFu) < 2u /* SecurityImpersonation */)
+        return (NTSTATUS)0xC00000A5u;            /* STATUS_BAD_IMPERSONATION_LEVEL */
+    bool can_assign = !(caller.t->kind & IMP_ANONYMOUS) &&
+                      token_priv_enabled(caller.t, 3 /* SeAssignPrimaryTokenPrivilege */);
+    if (!can_assign && !primary_token_is_subset(caller.t, tk))
+        return (NTSTATUS)0xC0000061u;            /* STATUS_PRIVILEGE_NOT_HELD */
     std::vector<token *> evict;
     NTSTATUS st = 0;
     {
         tt::ScopedLock l(proc_tok_map_lock);
         prune_dead_proc_tokens_locked(evict);
         if (tk->primary_in_use) { st = (NTSTATUS)0xC000012Bu; }             /* STATUS_TOKEN_ALREADY_IN_USE */
-        else if ((tk->kind >> 8 & 0xFF) != 1) { st = (NTSTATUS)0xC00000A5u; } /* STATUS_BAD_IMPERSONATION_LEVEL */
-        else if (granted && !(granted & 0x0001u /* TOKEN_ASSIGN_PRIMARY */)) { st = (NTSTATUS)0xC0000022u; }
         else {
             token_ref(tk);
             tk->primary_in_use = true;
@@ -1037,10 +1101,19 @@ static bool impersonation_needs_downgrade(token *target)
     }
     if (token_il(target) > token_il(caller)) return true;
     if (!caller->elevated && target->elevated) return true;
-    if (caller->appcontainer && (!target->appcontainer || !sid_eq(caller->pkg_sid.b, target->pkg_sid.b)))
-        return true;
+    if (caller->appcontainer) {
+        if (!target->appcontainer || !sid_eq(caller->pkg_sid.b, target->pkg_sid.b))
+            return true;
+        for (const group_def &tc : target->caps) {
+            bool have = false;
+            for (const group_def &cc : caller->caps) {
+                if (sid_eq(cc.sid.b, tc.sid.b)) { have = true; break; }
+            }
+            if (!have) return true;
+        }
+    }
     if ((caller->deny_only & ~target->deny_only) != 0) return true;
-    if (caller->write_restricted && !target->write_restricted) return true;
+    if (caller->write_restricted && caller->nrestrict <= 0 && (!target->write_restricted || target->nrestrict > 0)) return true;
     if (caller->nrestrict > 0) {
         if (target->nrestrict <= 0 || (!caller->write_restricted && target->write_restricted))
             return true;
@@ -1763,8 +1836,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         DWORD rid = 0;
         memcpy(&rid, local_sid.b + 8, 4);
         if (rid > 0x7FFFFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        bool tcb;
-        { TokRef eff((HANDLE)(LONG_PTR)-6); tcb = token_priv_enabled(eff.t, 7 /* SeTcbPrivilege */); }
+        const bool tcb = tt_privilege_enabled(7 /* SeTcbPrivilege */);
         tt::ScopedLock l(tk->lock);
         if (rid > token_il(tk.t) && !tcb) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
         tk->il = (int)rid;
@@ -2005,6 +2077,7 @@ bool tt_admin_enabled(void)
     if (!t) return false;
     sid_buf ba = make_sid(5, { 32, 544 });
     tt::ScopedLock l(t.t->lock);
+    if ((t.t->kind & IMP_ANONYMOUS) || (token_type_imp(t.t) && (t.t->kind & 0xFFu) < 2u)) return false;
     if (!token_has_sid(t.t, ba.b, false)) return false;
     if (t.t->nrestrict > 0) {
         for (const sid_buf &rs : t.t->restrict_sids)
@@ -2024,7 +2097,9 @@ std::string tt_process_user_sid(void)
 bool tt_privilege_enabled(DWORD luid)
 {
     TokRef t((HANDLE)(LONG_PTR)-6);
-    return t && token_priv_enabled(t.t, luid);
+    if (!t) return false;
+    if ((t.t->kind & IMP_ANONYMOUS) || (token_type_imp(t.t) && (t.t->kind & 0xFFu) < 2u)) return false;
+    return token_priv_enabled(t.t, luid);
 }
 /* is a privilege held at all (enabled or not) in the effective token: kernel32 enables such a privilege for a
  * call that needs it (SetPriorityClass(REALTIME_PRIORITY_CLASS)) */
@@ -2033,6 +2108,7 @@ bool tt_privilege_held(DWORD luid)
     TokRef t((HANDLE)(LONG_PTR)-6);
     if (!t) return false;
     tt::ScopedLock l(t.t->lock);
+    if ((t.t->kind & IMP_ANONYMOUS) || (token_type_imp(t.t) && (t.t->kind & 0xFFu) < 2u)) return false;
     return priv_index(t.t, luid) >= 0;
 }
 bool tt_sec::priv_enabled(DWORD luid) { return tt_privilege_enabled(luid); }
