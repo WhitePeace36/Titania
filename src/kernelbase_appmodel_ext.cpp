@@ -1622,8 +1622,7 @@ static WINAPI BOOL tt_GetAppContainerNamedObjectPath(HANDLE Token, void *AppCont
 static HRESULT derive_ac_sid_alloc(const WCHAR *moniker_ptr, void **sid_out)
 {
     if (!sid_out) return E_INVALIDARG;
-    if (!tt_probe_write(sid_out, sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
-    *sid_out = nullptr;
+    if (!tt_poke(sid_out, (void *)nullptr)) return hr_from_win32(ERROR_NOACCESS);
 
     DWORD err = 0;
     std::u16string moniker;
@@ -1638,7 +1637,7 @@ static HRESULT derive_ac_sid_alloc(const WCHAR *moniker_ptr, void **sid_out)
     void *mem = tt_heap_alloc(sizeof(raw), false);
     if (!mem) return E_OUTOFMEMORY;
     memcpy(mem, raw, sizeof(raw));
-    *sid_out = mem;
+    if (!tt_poke(sid_out, mem)) { tt_heap_free(mem); return hr_from_win32(ERROR_NOACCESS); }
     return S_OK;
 }
 
@@ -1697,8 +1696,7 @@ static WINAPI HRESULT tt_AppContainerUnregisterSid(void *sid)
 static HRESULT ac_lookup_string(void *sid, WCHAR **out, bool want_display)
 {
     if (!out) return E_INVALIDARG;
-    if (!tt_probe_write(out, sizeof(WCHAR *))) return hr_from_win32(ERROR_NOACCESS);
-    *out = nullptr;
+    if (!tt_poke(out, (WCHAR *)nullptr)) return hr_from_win32(ERROR_NOACCESS);
 
     DWORD err = 0;
     std::vector<BYTE> sid_bytes;
@@ -1717,7 +1715,7 @@ static HRESULT ac_lookup_string(void *sid, WCHAR **out, bool want_display)
     WCHAR *mem = (WCHAR *)tt_heap_alloc(nbytes, false);
     if (!mem) return E_OUTOFMEMORY;
     memcpy(mem, val.c_str(), nbytes);
-    *out = mem;
+    if (!tt_poke(out, mem)) { tt_heap_free(mem); return hr_from_win32(ERROR_NOACCESS); }
     return S_OK;
 }
 
@@ -1922,8 +1920,7 @@ static WINAPI HRESULT tt_AppXGetPackageSid(const WCHAR *packageMoniker, void **s
 {
     SaveLastError save_le;
     if (!sid) return E_INVALIDARG;
-    if (!tt_probe_write(sid, sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
-    *sid = nullptr;
+    if (!tt_poke(sid, (void *)nullptr)) return hr_from_win32(ERROR_NOACCESS);
 
     DWORD err = 0;
     std::u16string mon;
@@ -1940,7 +1937,7 @@ static WINAPI HRESULT tt_AppXGetPackageSid(const WCHAR *packageMoniker, void **s
     void *mem = tt_heap_alloc(sizeof(raw), false);
     if (!mem) return E_OUTOFMEMORY;
     memcpy(mem, raw, sizeof(raw));
-    *sid = mem;
+    if (!tt_poke(sid, mem)) { tt_heap_free(mem); return hr_from_win32(ERROR_NOACCESS); }
     return S_OK;
 }
 

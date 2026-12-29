@@ -341,10 +341,29 @@ static bool push_item_ref(std::vector<ItemRef *> &dst, const wic_item &it)
     return true;
 }
 
+[[gnu::noinline]] static bool wic_meta_read_guid(const GUID *p, GUID *out) { return tt_probe_read_guid(p, out); }
+[[gnu::noinline]] static bool wic_meta_poke_ptr(void **out, void *val) { return tt_poke(out, val); }
+
+template <class D, class I> struct WicMetaCom : tt::Com<D, I> {
+    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!wic_meta_poke_ptr(out, nullptr)) return E_POINTER;
+        GUID g{};
+        if (!wic_meta_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+        bool match = g == IID_IUnknown;
+        for (const GUID *x : iids) match = match || g == *x;
+        if (!match) return E_NOINTERFACE;
+        this->AddRef();
+        if (!wic_meta_poke_ptr(out, static_cast<I *>(this))) { this->Release(); return E_POINTER; }
+        return S_OK;
+    }
+};
+
 class MetaReader;
 class EnumItems;
 
-class MetaReader final : public tt::Com<MetaReader, IWICMetadataWriter_> {
+class MetaReader final : public WicMetaCom<MetaReader, IWICMetadataWriter_> {
 public:
     struct PersistSub final : IWICPersistStream_ {
         MetaReader *outer;
@@ -1255,24 +1274,28 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
-        if (!o) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *o = nullptr; return E_INVALIDARG; }
-        if (*piid == IID_WicIPersist || *piid == IID_WicIPersistStream || *piid == IID_IWICPersistStream) {
-            AddRef(); *o = static_cast<IWICPersistStream_ *>(&persist); return S_OK;
-        }
-        if (*piid == IID_IWICStreamProvider) {
-            AddRef(); *o = static_cast<IWICStreamProvider_ *>(&stream_prov); return S_OK;
-        }
-        if (is_writer && *piid == IID_IWICMetadataWriter) {
-            AddRef(); *o = static_cast<IWICMetadataWriter_ *>(this); return S_OK;
-        }
-        return qi(iid, o, { &IID_IWICMetadataReader });
+        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+        *o = nullptr;
+        GUID g{};
+        if (!wic_meta_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+        void *res = nullptr;
+        if (g == IID_WicIPersist || g == IID_WicIPersistStream || g == IID_IWICPersistStream)
+            res = static_cast<IWICPersistStream_ *>(&persist);
+        else if (g == IID_IWICStreamProvider)
+            res = static_cast<IWICStreamProvider_ *>(&stream_prov);
+        else if (is_writer && g == IID_IWICMetadataWriter)
+            res = static_cast<IWICMetadataWriter_ *>(this);
+        else if (g == IID_IUnknown || g == IID_IWICMetadataReader)
+            res = static_cast<IWICMetadataWriter_ *>(this);
+        if (!res) return E_NOINTERFACE;
+        AddRef();
+        if (!wic_meta_poke_ptr(o, res)) { Release(); return E_POINTER; }
+        return S_OK;
     }
-    HRESULT WINAPI GetMetadataFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = fmt; return S_OK; }
+    HRESULT WINAPI GetMetadataFormat(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof(*g))) return E_INVALIDARG; *g = fmt; return S_OK; }
     HRESULT WINAPI GetMetadataHandlerInfo(void **info) override
     {
-        if (!info) return E_INVALIDARG;
+        if (!info || !tt_mem_writable(info, sizeof(*info))) return E_INVALIDARG;
         *info = nullptr;
         if (!has_clsid || !wic_component_cache_warm()) return WINCODEC_ERR_COMPONENTNOTFOUND;
         return wic_create_component_info(clsid, (IWICComponentInfo_ **)info);
@@ -1665,7 +1688,7 @@ public:
     uint64_t items_gen = 0;
 };
 
-class EnumItems final : public tt::Com<EnumItems, IWICEnumMetadataItem_> {
+class EnumItems final : public WicMetaCom<EnumItems, IWICEnumMetadataItem_> {
 public:
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     MetaReader *owner; size_t pos = 0;
@@ -1741,12 +1764,14 @@ public:
     HRESULT WINAPI Reset() override { tt::ScopedLock el(mu); pos = 0; return S_OK; }
     HRESULT WINAPI Clone(IWICEnumMetadataItem_ **out) override
     {
-        if (!out) return E_INVALIDARG;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        *out = nullptr;
         size_t cur;
         { tt::ScopedLock el(mu); cur = pos; }
         EnumItems *e = new (std::nothrow) EnumItems(owner);
-        if (!e) { *out = nullptr; return E_OUTOFMEMORY; }
-        e->pos = cur; *out = e;
+        if (!e) return E_OUTOFMEMORY;
+        e->pos = cur;
+        if (!wic_meta_poke_ptr((void **)out, e)) { e->Release(); return E_INVALIDARG; }
         return S_OK;
     }
 };
@@ -1754,19 +1779,22 @@ public:
 HRESULT WINAPI MetaReader::GetEnumerator(IWICEnumMetadataItem_ **e)
 {
     if (!e || !tt_mem_writable(e, sizeof(*e))) return E_INVALIDARG;
+    *e = nullptr;
     EnumItems *en = new (std::nothrow) EnumItems(this);
-    if (!en) { *e = nullptr; return E_OUTOFMEMORY; }
-    *e = en;
+    if (!en) return E_OUTOFMEMORY;
+    if (!wic_meta_poke_ptr((void **)e, en)) { en->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
-class EnumStrings final : public tt::Com<EnumStrings, IEnumString_> {
+class EnumStrings final : public WicMetaCom<EnumStrings, IEnumString_> {
 public:
     std::vector<std::u16string> s; size_t pos = 0;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IEnumString_ }); }
     HRESULT WINAPI Next(ULONG n, WCHAR **out, ULONG *fetched) override
     {
-        if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
+        if (!out || (n > 1 && !fetched) || !tt_probe_write_array(out, n, sizeof(WCHAR *)) ||
+            (fetched && !tt_mem_writable(fetched, sizeof(*fetched))))
+            return E_INVALIDARG;
         ULONG k = 0;
         for (; k < n && pos < s.size(); k++, pos++) out[k] = dup_wstr((const WCHAR *)s[pos].c_str());
         if (fetched) *fetched = k;
@@ -1781,10 +1809,12 @@ public:
     HRESULT WINAPI Reset() override { pos = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumString_ **out) override
     {
-        if (!out) return E_INVALIDARG;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        *out = nullptr;
         EnumStrings *e = new (std::nothrow) EnumStrings();
-        if (!e) { *out = nullptr; return E_OUTOFMEMORY; }
-        e->s = s; e->pos = pos; *out = e;
+        if (!e) return E_OUTOFMEMORY;
+        e->s = s; e->pos = pos;
+        if (!wic_meta_poke_ptr((void **)out, e)) { e->Release(); return E_INVALIDARG; }
         return S_OK;
     }
 };
@@ -2006,11 +2036,12 @@ static HRESULT parse_elem(const char16_t *&p, QElem &e)
 
 static HRESULT copy_location(const std::u16string &loc, UINT cch, WCHAR *s, UINT *actual)
 {
-    if (!actual) return E_INVALIDARG;
+    if (!actual || (cch && !s) || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
     UINT len = (UINT)loc.size() + 1;
     if (!s) { *actual = len; return S_OK; }
     if (cch < len) return WINCODEC_ERR_INSUFFICIENTBUFFER;
-    memcpy(s, loc.c_str(), len * sizeof(WCHAR));
+    if (!tt_mem_writable(s, (size_t)len * sizeof(WCHAR))) return E_INVALIDARG;
+    memcpy(s, loc.c_str(), (size_t)len * sizeof(WCHAR));
     *actual = len;
     return S_OK;
 }
@@ -2035,7 +2066,7 @@ static bool wic_meta_count_fits_ram(UINT cnt, size_t elem_sz)
     return true;
 }
 
-class QueryReader final : public tt::Com<QueryReader, IWICMetadataQueryReader_> {
+class QueryReader final : public WicMetaCom<QueryReader, IWICMetadataQueryReader_> {
     LONG own_refs_ = 1;
 public:
     GUID container;
@@ -2087,10 +2118,9 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
-        if (!o) return E_POINTER;
         return qi(iid, o, { &IID_IWICMetadataQueryReader });
     }
-    HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = container; return S_OK; }
+    HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof(*g))) return E_INVALIDARG; *g = container; return S_OK; }
     HRESULT WINAPI GetLocation(UINT cch, WCHAR *s, UINT *actual) override { return copy_location(location, cch, s, actual); }
     static QueryReader *make_nested(IWICMetadataReader_ *r, const std::u16string &loc)
     {
@@ -2465,7 +2495,7 @@ public:
     }
 };
 
-class BlockReader final : public tt::Com<BlockReader, IWICMetadataBlockReader_> {
+class BlockReader final : public WicMetaCom<BlockReader, IWICMetadataBlockReader_> {
 public:
     tt::IUnknown *owner; GUID container; std::vector<IWICMetadataReader_ *> blocks;
     ~BlockReader() { for (auto *b : blocks) b->Release(); owner->Release(); }
@@ -2473,26 +2503,31 @@ public:
     {
         if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
         *o = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IWICMetadataBlockReader) { AddRef(); *o = this; return S_OK; }
-        return owner->QueryInterface(*piid, o);   /* a tear-off: the owner is the identity */
+        GUID g{};
+        if (!wic_meta_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+        if (g == IID_IWICMetadataBlockReader) {
+            AddRef();
+            if (!wic_meta_poke_ptr(o, this)) { Release(); return E_POINTER; }
+            return S_OK;
+        }
+        return owner->QueryInterface(g, o);   /* a tear-off: the owner is the identity */
     }
-    HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = container; return S_OK; }
-    HRESULT WINAPI GetCount(UINT *n) override { if (!n) return E_INVALIDARG; *n = (UINT)blocks.size(); return S_OK; }
+    HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof(*g))) return E_INVALIDARG; *g = container; return S_OK; }
+    HRESULT WINAPI GetCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG; *n = (UINT)blocks.size(); return S_OK; }
     HRESULT WINAPI GetReaderByIndex(UINT i, IWICMetadataReader_ **r) override
     {
-        if (!r) return E_INVALIDARG;
+        if (!r || !tt_mem_writable(r, sizeof(*r))) return E_INVALIDARG;
         if (i >= blocks.size()) {
             *r = nullptr;
             return container == GUID_ContainerFormatGif ? E_INVALIDARG : WINCODEC_ERR_VALUEOUTOFRANGE;
         }
-        blocks[i]->AddRef(); *r = blocks[i];
+        blocks[i]->AddRef();
+        if (!wic_meta_poke_ptr((void **)r, blocks[i])) { blocks[i]->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI GetEnumerator(IEnumUnknown_ **e) override
     {
-        if (!e) return E_INVALIDARG;
+        if (!e || !tt_mem_writable(e, sizeof(*e))) return E_INVALIDARG;
         std::vector<tt::IUnknown *> v;
         for (auto *b : blocks) { b->AddRef(); v.push_back(b); }
         return wic_create_enum_unknown(std::move(v), e);
@@ -2515,7 +2550,7 @@ struct QwItem {
     }
 };
 
-class QueryWriter final : public tt::Com<QueryWriter, IWICMetadataQueryWriter_> {
+class QueryWriter final : public WicMetaCom<QueryWriter, IWICMetadataQueryWriter_> {
     LONG own_refs_ = 1;
 public:
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2581,10 +2616,9 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
-        if (!o) return E_POINTER;
         return qi(iid, o, { &IID_IWICMetadataQueryWriter, &IID_IWICMetadataQueryReader });
     }
-    HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = container; return S_OK; }
+    HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof(*g))) return E_INVALIDARG; *g = container; return S_OK; }
     HRESULT WINAPI GetLocation(UINT cch, WCHAR *s, UINT *actual) override { return copy_location(location, cch, s, actual); }
     HRESULT WINAPI GetMetadataByName(const WCHAR *name, PROPVARIANT *v) override
     {
@@ -3253,33 +3287,34 @@ static MetaReader *make_handler(const MetaHandlerDef *h)
     return r;
 }
 
-template <class D, class I> class MetaInfoBase : public tt::Com<D, I> {
+template <class D, class I> class MetaInfoBase : public WicMetaCom<D, I> {
 public:
     const MetaHandlerDef *h;
     explicit MetaInfoBase(const MetaHandlerDef *hd) : h(hd) {}
-    HRESULT WINAPI GetComponentType(DWORD *t) override { if (!t) return E_INVALIDARG; *t = h->writer ? WICMetadataWriter : WICMetadataReader; return S_OK; }
-    HRESULT WINAPI GetCLSID(GUID *g) override { if (!g) return E_INVALIDARG; *g = *h->clsid; return S_OK; }
-    HRESULT WINAPI GetSigningStatus(DWORD *s) override { if (!s) return E_INVALIDARG; *s = 1; return S_OK; }
+    HRESULT WINAPI GetComponentType(DWORD *t) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_INVALIDARG; *t = h->writer ? WICMetadataWriter : WICMetadataReader; return S_OK; }
+    HRESULT WINAPI GetCLSID(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof(*g))) return E_INVALIDARG; *g = *h->clsid; return S_OK; }
+    HRESULT WINAPI GetSigningStatus(DWORD *s) override { if (!s || !tt_mem_writable(s, sizeof(*s))) return E_INVALIDARG; *s = 1; return S_OK; }
     HRESULT WINAPI GetAuthor(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii_meta("Microsoft", cch, s, a); }
-    HRESULT WINAPI GetVendorGUID(GUID *g) override { if (!g) return E_INVALIDARG; *g = GUID_VendorMicrosoft; return S_OK; }
+    HRESULT WINAPI GetVendorGUID(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof(*g))) return E_INVALIDARG; *g = GUID_VendorMicrosoft; return S_OK; }
     HRESULT WINAPI GetVersion(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii_meta("1.0.0.0", cch, s, a); }
     HRESULT WINAPI GetSpecVersion(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii_meta("1.0.0.0", cch, s, a); }
     HRESULT WINAPI GetFriendlyName(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii_meta(h->name, cch, s, a); }
-    HRESULT WINAPI GetMetadataFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = *h->fmt; return S_OK; }
+    HRESULT WINAPI GetMetadataFormat(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof(*g))) return E_INVALIDARG; *g = *h->fmt; return S_OK; }
     HRESULT WINAPI GetContainerFormats(UINT count, GUID *fmts, UINT *actual) override
     {
-        if (!actual || (count && !fmts)) return E_INVALIDARG;
+        if (!actual || !tt_mem_writable(actual, sizeof(*actual)) || (count && !fmts)) return E_INVALIDARG;
         if (!fmts) { *actual = h->ncontainers; return S_OK; }
         UINT k = std::min(count, h->ncontainers);
+        if (!tt_probe_write_array(fmts, k, sizeof(GUID))) return E_INVALIDARG;
         for (UINT i = 0; i < k; i++) fmts[i] = *h->containers[i];
         *actual = k;
         return S_OK;
     }
     HRESULT WINAPI GetDeviceManufacturer(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii_meta("", cch, s, a); }
     HRESULT WINAPI GetDeviceModels(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii_meta("", cch, s, a); }
-    HRESULT WINAPI DoesRequireFullStream(BOOL *r) override { if (!r) return E_INVALIDARG; *r = FALSE; return S_OK; }
-    HRESULT WINAPI DoesSupportPadding(BOOL *r) override { if (!r) return E_INVALIDARG; *r = FALSE; return S_OK; }
-    HRESULT WINAPI DoesRequireFixedSize(BOOL *r) override { if (!r) return E_INVALIDARG; *r = FALSE; return S_OK; }
+    HRESULT WINAPI DoesRequireFullStream(BOOL *r) override { if (!r || !tt_mem_writable(r, sizeof(*r))) return E_INVALIDARG; *r = FALSE; return S_OK; }
+    HRESULT WINAPI DoesSupportPadding(BOOL *r) override { if (!r || !tt_mem_writable(r, sizeof(*r))) return E_INVALIDARG; *r = FALSE; return S_OK; }
+    HRESULT WINAPI DoesRequireFixedSize(BOOL *r) override { if (!r || !tt_mem_writable(r, sizeof(*r))) return E_INVALIDARG; *r = FALSE; return S_OK; }
 };
 
 class MetadataReaderInfo final : public MetaInfoBase<MetadataReaderInfo, IWICMetadataReaderInfo_> {
@@ -3291,11 +3326,16 @@ public:
     }
     HRESULT WINAPI GetPatterns(const GUID *container, UINT size, WICMetadataPattern *p, UINT *count, UINT *actual) override
     {
-        if (!container || !count || !actual) return E_INVALIDARG;
+        if (!container || !tt_mem_readable(container, sizeof(*container)) ||
+            !count || !tt_mem_writable(count, sizeof(*count)) ||
+            !actual || !tt_mem_writable(actual, sizeof(*actual)))
+            return E_INVALIDARG;
+        GUID cg{};
+        memcpy(&cg, container, sizeof(cg));
         UINT cnt = 0;
         uint64_t total = 0;
         for (UINT i = 0; i < h->npats; i++) {
-            if (*h->pats[i].container != *container) continue;
+            if (*h->pats[i].container != cg) continue;
             cnt++;
             total += sizeof(WICMetadataPattern) + 2ull * h->pats[i].len;
         }
@@ -3305,10 +3345,11 @@ public:
         *actual = (UINT)total;
         if (!p) return S_OK;
         if (size < total) return WINCODEC_ERR_INSUFFICIENTBUFFER;
+        if (!tt_mem_writable(p, (size_t)total)) return E_INVALIDARG;
         BYTE *extra = (BYTE *)(p + cnt);
         UINT idx = 0;
         for (UINT i = 0; i < h->npats; i++) {
-            if (*h->pats[i].container != *container) continue;
+            if (*h->pats[i].container != cg) continue;
             p[idx].Position = h->pats[i].pos;
             p[idx].Length = h->pats[i].len;
             p[idx].Pattern = extra;
@@ -3355,11 +3396,11 @@ public:
     }
     HRESULT WINAPI CreateInstance(IWICMetadataReader_ **r) override
     {
-        if (!r) return E_INVALIDARG;
+        if (!r || !tt_mem_writable(r, sizeof(*r))) return E_INVALIDARG;
         *r = nullptr;
         MetaReader *m = make_handler(h);
         if (!m) return E_OUTOFMEMORY;
-        *r = m;
+        if (!wic_meta_poke_ptr((void **)r, static_cast<IWICMetadataReader_ *>(m))) { m->Release(); return E_INVALIDARG; }
         return S_OK;
     }
 };
@@ -3406,18 +3447,18 @@ public:
     }
     HRESULT WINAPI CreateInstance(IWICMetadataWriter_ **w) override
     {
-        if (!w) return E_INVALIDARG;
+        if (!w || !tt_mem_writable(w, sizeof(*w))) return E_INVALIDARG;
         *w = nullptr;
         MetaReader *m = make_handler(h);
         if (!m) return E_OUTOFMEMORY;
-        *w = m;
+        if (!wic_meta_poke_ptr((void **)w, static_cast<IWICMetadataWriter_ *>(m))) { m->Release(); return E_INVALIDARG; }
         return S_OK;
     }
 };
 
 template <size_t I> static HRESULT meta_handler_class(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     MetaReader *r = make_handler(&meta_handlers[I]);
     if (!r) return E_OUTOFMEMORY;
@@ -3477,13 +3518,16 @@ TT_COM_CLASS(wic_meta_app0_w,     CLSID_WICApp0MetadataWriter,       meta_handle
 
 HRESULT wic_create_metadata_handler_info(const GUID &clsid, IWICComponentInfo_ **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
     for (const auto &h : meta_handlers) {
         if (*h.clsid == clsid) {
-            if (h.writer) *out = new (std::nothrow) MetadataWriterInfo(&h);
-            else *out = new (std::nothrow) MetadataReaderInfo(&h);
-            return *out ? S_OK : E_OUTOFMEMORY;
+            IWICComponentInfo_ *info = h.writer
+                ? static_cast<IWICComponentInfo_ *>(new (std::nothrow) MetadataWriterInfo(&h))
+                : static_cast<IWICComponentInfo_ *>(new (std::nothrow) MetadataReaderInfo(&h));
+            if (!info) return E_OUTOFMEMORY;
+            if (!wic_meta_poke_ptr((void **)out, info)) { info->Release(); return E_INVALIDARG; }
+            return S_OK;
         }
     }
     return WINCODEC_ERR_COMPONENTNOTFOUND;
@@ -3573,10 +3617,13 @@ HRESULT wic_create_metadata_reader_from_container(const GUID *container, const G
 HRESULT wic_create_metadata_writer(const GUID *fmt, const GUID *vendor, DWORD opts, IWICMetadataWriter_ **out)
 {
     (void)vendor;
-    if (!fmt || !out || (opts & 0xffffu)) return E_INVALIDARG;
+    if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt)) || !out || !tt_mem_writable(out, sizeof(*out)) || (opts & 0xffffu)) return E_INVALIDARG;
+    *out = nullptr;
+    GUID fg{};
+    memcpy(&fg, fmt, sizeof(fg));
     const MetaHandlerDef *found = nullptr;
     for (const auto &h : meta_handlers)
-        if (h.writer && *h.fmt == *fmt) { found = &h; break; }
+        if (h.writer && *h.fmt == fg) { found = &h; break; }
     if (!found) {
         if (opts & WICMetadataCreationFailUnknown) return WINCODEC_ERR_COMPONENTNOTFOUND;
         for (const auto &h : meta_handlers)
@@ -3585,7 +3632,7 @@ HRESULT wic_create_metadata_writer(const GUID *fmt, const GUID *vendor, DWORD op
     if (!found) return WINCODEC_ERR_COMPONENTNOTFOUND;
     MetaReader *w = make_handler(found);
     if (!w) return E_OUTOFMEMORY;
-    *out = w;
+    if (!wic_meta_poke_ptr((void **)out, static_cast<IWICMetadataWriter_ *>(w))) { w->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -3767,7 +3814,7 @@ HRESULT wic_create_metadata_writer_from_reader(IWICMetadataReader_ *r, const GUI
 
 HRESULT wic_create_query_writer_for_format(const GUID *fmt, const GUID *vendor, IWICMetadataQueryWriter_ **out)
 {
-    if (!fmt || !out) return E_INVALIDARG;
+    if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt)) || !out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
     IWICMetadataWriter_ *mw = nullptr;
     HRESULT hr = wic_create_metadata_writer(fmt, vendor, 0, &mw);
@@ -3777,7 +3824,7 @@ HRESULT wic_create_query_writer_for_format(const GUID *fmt, const GUID *vendor, 
     QueryWriter *qw = QueryWriter::make_nested(mw, u"/" + short_name(actual_fmt));
     mw->Release();
     if (!qw) return E_OUTOFMEMORY;
-    *out = qw;
+    if (!wic_meta_poke_ptr((void **)out, static_cast<IWICMetadataQueryWriter_ *>(qw))) { qw->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -3805,7 +3852,7 @@ HRESULT wic_create_query_writer_from_reader(IWICMetadataQueryReader_ *r, const G
     QueryWriter *qw = QueryWriter::make_nested(mw, u"/" + short_name(actual_fmt));
     mw->Release();
     if (!qw) return E_OUTOFMEMORY;
-    *out = qw;
+    if (!wic_meta_poke_ptr((void **)out, static_cast<IWICMetadataQueryWriter_ *>(qw))) { qw->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 

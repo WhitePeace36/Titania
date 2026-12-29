@@ -317,6 +317,7 @@ void msg_start(Wr &w)
     if (w.b.size() > (1u << 20)) w.b = tt::TryBuf();
     else w.b.drop_front(w.b.size());
     w.err = S_OK;
+    w.exported = nullptr;
     Hdr z = {};
     if (!w.b.append(&z, sizeof z)) w.err = E_OUTOFMEMORY;
 }
@@ -580,17 +581,14 @@ std::vector<ExpPinner> exp_pinners;
 std::unordered_map<uint64_t, Export *> *exports;
 std::unordered_map<tt::IUnknown *, uint64_t> *by_identity;
 std::unordered_set<uint64_t> disc_oids;
-std::deque<uint64_t> disc_oids_q;
 uint64_t next_oid;   /* starts at a random value: a stale reference (pid reuse) does not find another process's object */
 void record_disc_oid_locked(uint64_t oid)
 {
-    if (disc_oids.insert(oid).second) {
-        disc_oids_q.push_back(oid);
-        while (disc_oids_q.size() > 4096) {
-            disc_oids.erase(disc_oids_q.front());
-            disc_oids_q.pop_front();
-        }
-    }
+    if (disc_oids.count(oid)) return;
+    size_t extra = 64;
+    if ((float)(disc_oids.size() + 1) > disc_oids.max_load_factor() * (float)disc_oids.bucket_count())
+        extra += std::max<size_t>(disc_oids.bucket_count() * 2, 16) * sizeof(void *);
+    if (tt::try_alloc_probe(extra)) disc_oids.insert(oid);
 }
 void free_export(Export *e) { for (ExportItf *x : e->itfs) delete x; delete e; }
 void pin_export_locked(Export *e, pthread_t self) { exp_pinners.push_back({ e, self, tt_thread_has_teb() ? tt_current()->tid : 0 }); }
@@ -1490,6 +1488,142 @@ __attribute__((cdecl, used)) uint32_t tt_orpc_proxy_call32(uint32_t idx, uint8_t
 namespace {
 struct CallJob { Export *e; const ExportItf *x; uint32_t idx; Rd *in; Wr *out; DWORD client; HRESULT st; int fd; uint64_t oid; GUID iid; bool replied; uint32_t reply_aux; bool send_ok; };
 void exec_ndr(CallJob &j);
+struct ExecCallState {
+    const Method *m = nullptr;
+    GUID iid{};
+    uint32_t idx = 0;
+    DWORD client = 0;
+    tt::IUnknown *call_itf = nullptr;
+    uint8_t *frame = nullptr;
+    std::vector<uint32_t> cnt;
+    std::vector<uint8_t> out_present;
+    std::vector<void *> indirect;
+    std::vector<ObjRef> exported;
+    tt::IUnknown *saved_ei = nullptr;
+    tt::IUnknown *call_ei = nullptr;
+    bool has_saved_ei = false;
+    bool call_ctx_active = false;
+    DWORD outer_client = 0;
+    bool outer_imp = false;
+    bool release_exported = true;
+    bool frame_populated = false;
+    uint16_t release_idx = 0;
+};
+struct CArrayReleaseState {
+    const Type *sub;
+    uint8_t *ptr;
+    uint32_t k, n;
+    static void run(void *x)
+    {
+        auto *a = (CArrayReleaseState *)x;
+        tt::UnwindUndo re(a, run);
+        while (a->k < a->n) {
+            uint32_t idx = a->k++;
+            release(a->sub, a->ptr + (size_t)idx * a->sub->mem);
+        }
+        re.end();
+        tt_heap_free(a->ptr);
+        delete a;
+    }
+};
+void exec_call_cleanup(void *arg)
+{
+    auto *st = (ExecCallState *)arg;
+    tt::UnwindUndo self_undo(st, exec_call_cleanup);
+    if (st->call_ctx_active) {
+        st->call_ctx_active = false;
+        tt_com_call_client = st->outer_client;
+        tt_com_call_impersonating = st->outer_imp;
+    }
+    if (st->has_saved_ei) {
+        st->has_saved_ei = false;
+        tt_com_ei_set(st->saved_ei);
+    }
+    if (st->saved_ei) {
+        tt::IUnknown *s = st->saved_ei;
+        st->saved_ei = nullptr;
+        safe_release(s);
+    }
+    if (st->call_ei) {
+        tt::IUnknown *ce = st->call_ei;
+        st->call_ei = nullptr;
+        safe_release(ce);
+    }
+    if (st->release_exported) {
+        while (!st->exported.empty()) {
+            ObjRef ref = st->exported.back();
+            st->exported.pop_back();
+            unexport_ref(ref, st->client);
+        }
+    }
+    if (st->frame_populated && st->frame && st->m) {
+        const Method &m = *st->m;
+        while (st->release_idx < m.n) {
+            uint16_t i = st->release_idx++;
+            const Param &p = m.p[i];
+            uint8_t *slot = st->frame + p.off;
+            if (p.indirect) {
+                void *sp = *(void **)slot;
+                *(void **)slot = nullptr;
+                if (sp) release(p.t, sp);
+                continue;
+            }
+            if (p.t->kind == K_PTR && !p.in) {
+                void *ptr = *(void **)slot;
+                *(void **)slot = nullptr;
+                if (st->iid == IID_ITypeInfo_orpc && st->idx == 3 && i == 0) {
+                    /* ITypeInfo::GetTypeAttr: release server's TYPEATTR via its own ReleaseTypeAttr (slot 19) */
+                    if (ptr) {
+                        void *ta_ptr = *(void **)ptr;
+                        tt_heap_free(ptr);
+                        if (ta_ptr && st->call_itf && tt_probe_com_slots(st->call_itf, { 19 }, false)) {
+                            auto rel_ta = (void (WINAPI *)(tt::IUnknown *, void *))(*(void ***)st->call_itf)[19];
+                            if (rel_ta) { tt::AppCall app; rel_ta(st->call_itf, ta_ptr); }
+                        }
+                    }
+                    continue;
+                }
+                if (ptr) {
+                    tt::UnwindUndo ptr_undo(ptr, [](void *x) { tt_heap_free(x); });
+                    release(p.t->sub, ptr);
+                    ptr_undo.end();
+                    tt_heap_free(ptr);
+                }
+                continue;
+            }
+            if (p.t->kind == K_CARRAY && !p.in) {
+                void *ptr = *(void **)slot;
+                *(void **)slot = nullptr;
+                if (ptr) {
+                    auto *au = new (std::nothrow) CArrayReleaseState{ p.t->sub, (uint8_t *)ptr, 0, st->cnt[i] };
+                    if (au) {
+                        CArrayReleaseState::run(au);
+                    } else {
+                        tt::UnwindUndo ptr_undo(ptr, [](void *x) { tt_heap_free(x); });
+                        for (uint32_t k = 0; k < st->cnt[i]; k++) release(p.t->sub, (uint8_t *)ptr + (size_t)k * p.t->sub->mem);
+                        ptr_undo.end();
+                        tt_heap_free(ptr);
+                    }
+                }
+                continue;
+            }
+            release(p.t, slot);
+        }
+    }
+    while (!st->indirect.empty()) {
+        void *s = st->indirect.back();
+        st->indirect.pop_back();
+        tt_heap_free(s);
+    }
+    if (st->frame) { tt_heap_free(st->frame); st->frame = nullptr; }
+    if (st->call_itf) {
+        tt::IUnknown *ci = st->call_itf;
+        st->call_itf = nullptr;
+        safe_release(ci);
+    }
+    self_undo.end();
+    delete st;
+}
 void exec_call(void *arg)
 {
     CallJob &j = *(CallJob *)arg;
@@ -1520,32 +1654,31 @@ void exec_call(void *arg)
     unpin_export(j.e, self_thr);
     const Method &m = d->m[j.idx];
     size_t fsize = ((size_t)m.stack + 15) & ~(size_t)7;
-    uint8_t stackbuf[512];
-    uint8_t *frame = fsize <= sizeof stackbuf ? stackbuf : (uint8_t *)tt_heap_alloc(fsize, true);
-    if (!frame) { safe_release(call_itf); j.st = E_OUTOFMEMORY; return; }
+    auto *st = new (std::nothrow) ExecCallState();
+    if (!st) { safe_release(call_itf); j.st = E_OUTOFMEMORY; return; }
+    st->m = &m;
+    st->iid = j.iid;
+    st->idx = j.idx;
+    st->client = j.client;
+    st->call_itf = call_itf;
+    tt::UnwindUndo st_undo(st, exec_call_cleanup);
+    st->frame = (uint8_t *)tt_heap_alloc(fsize, true);
+    if (!st->frame || !tt::try_vec_grow(st->cnt, m.n) || !tt::try_vec_grow(st->out_present, m.n)) {
+        st_undo.end();
+        exec_call_cleanup(st);
+        j.st = E_OUTOFMEMORY;
+        return;
+    }
+    st->cnt.assign(m.n, 0);
+    st->out_present.assign(m.n, 0);
+    uint8_t *frame = st->frame;
+    uint32_t *cnt = st->cnt.data();
     memset(frame, 0, fsize);
     *(tt::IUnknown **)frame = call_itf;
     Ctx c; c.frame = frame; c.m = &m;
     Rd &r = *j.in;
     r.peer = j.client;
-    std::vector<void *> indirect;
-    /* the element count each conformant array was allocated with (bug, review 103 F4: the callee and the
-     * reply used size_is while the allocation had the count the message claimed) */
-    uint32_t cbuf[32];
-    std::vector<uint32_t> cvec;
-    uint32_t *cnt = cbuf;
-    if (m.n > 32) {
-        size_t cbytes = 0;
-        if (!tt::checked_mul((size_t)m.n, sizeof(uint32_t), &cbytes) || !tt::try_alloc_probe(cbytes)) {
-            if (frame != stackbuf) tt_heap_free(frame);
-            safe_release(call_itf);
-            j.st = E_OUTOFMEMORY;
-            return;
-        }
-        cvec.resize(m.n);
-        cnt = cvec.data();
-    }
-    memset(cnt, 0, sizeof *cnt * m.n);
+    st->frame_populated = true;
     for (uint16_t i = 0; i < m.n && r.err >= 0; i++) {
         const Param &p = m.p[i];
         uint8_t *slot = frame + p.off;
@@ -1553,15 +1686,16 @@ void exec_call(void *arg)
             if (p.t->kind == K_CARRAY && r.e - r.p >= 5 && r.p[0]) memcpy(&cnt[i], r.p + 1, 4);   /* present, count */
             if (ptr_to_array(p.t) && r.e - r.p >= 6 && r.p[0] && r.p[1]) memcpy(&cnt[i], r.p + 2, 4);   /* T ** with size_is(, n) */
             if (p.indirect) {
+                if (!tt::try_vec_grow(st->indirect, st->indirect.size() + 1)) { r.err = E_OUTOFMEMORY; break; }
                 void *s = tt_heap_alloc(p.t->mem, true);
                 if (!s) { r.err = E_OUTOFMEMORY; break; }
-                *(void **)slot = s; indirect.push_back(s); get(r, p.t, s, c);
+                *(void **)slot = s; st->indirect.push_back(s); get(r, p.t, s, c);
             }
             else get(r, p.t, slot, c);
         } else if (p.t->kind == K_PTR) {
             if (r.v<uint8_t>() && !(*(void **)slot = tt_heap_alloc(p.t->sub->mem ? p.t->sub->mem : 1, true))) r.err = E_OUTOFMEMORY;
         } else if (p.t->kind == K_CARRAY) {
-            *(uint8_t *)slot = r.v<uint8_t>();   /* present: allocated below, once every count is known */
+            st->out_present[i] = r.v<uint8_t>();   /* present: allocated below, once every count is known */
         }
     }
     /* every [in] array holds exactly as many elements as its size_is says, now that all counts are known */
@@ -1572,13 +1706,12 @@ void exec_call(void *arg)
         void *pp = *(void **)(frame + p.off);
         if (p.in && ptr_to_array(p.t) && pp && *(void **)pp && cnt[i] != eval(p.t->sub->size_is, c)) r.err = (HRESULT)0x800706F7;
     }
-    for (uint16_t i = 0; i < m.n; i++) {   /* all of them: the presence byte must not stay in the slot on an error */
+    for (uint16_t i = 0; i < m.n; i++) {
         const Param &p = m.p[i];
         if (p.in || p.t->kind != K_CARRAY) continue;
         uint8_t *slot = frame + p.off;
-        bool present = *(uint8_t *)slot;
         *(void **)slot = nullptr;
-        if (!present || r.err < 0) continue;
+        if (!st->out_present[i] || r.err < 0) continue;
         uint32_t n = eval(p.t->size_is, c);
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)n, (size_t)p.t->sub->mem, &bytes) || !tt::checked_add(bytes, (size_t)1, &bytes)) { r.err = E_OUTOFMEMORY; continue; }
@@ -1594,26 +1727,33 @@ void exec_call(void *arg)
     }
     Wr &w = *j.out;
     w.peer = j.client;
-    std::vector<ObjRef> exported;
-    w.exported = &exported;
+    w.exported = &st->exported;
     if (r.err >= 0) {
         void *f = (*(void ***)call_itf)[j.idx];
-        DWORD outer = tt_com_call_client;
-        bool outer_imp = tt_com_call_impersonating;
+        st->outer_client = tt_com_call_client;
+        st->outer_imp = tt_com_call_impersonating;
+        st->call_ctx_active = true;
         tt_com_call_client = j.client;   /* CoGetCallContext in the callee (src/misc.cpp): the caller's process */
         tt_com_call_impersonating = false;
-        tt::IUnknown *saved_ei = tt_com_ei_take();
+        st->saved_ei = tt_com_ei_take();
+        st->has_saved_ei = true;
         struct OrpcInvokeArg { void *fn; uint8_t *frame; size_t nslots; HRESULT ret; };
         OrpcInvokeArg oia = { f, frame, TT_64 ? fsize / 8 : m.stack / 4, S_OK };
         DWORD code = 0;
         bool ok = tt_seh_guard([](void *arg) { OrpcInvokeArg *a = (OrpcInvokeArg *)arg; tt::AppCall app; a->ret = (HRESULT)tt_orpc_invoke(a->fn, a->frame, a->nslots); }, &oia, tt_com_seh_filter, nullptr, &code);
-        tt::IUnknown *call_ei = tt_com_ei_take();
-        tt_com_ei_set(saved_ei);
-        if (saved_ei) safe_release(saved_ei);
-        tt_com_call_client = outer;
-        tt_com_call_impersonating = outer_imp;   /* a callee that did not revert: reverted with the call's end, as on Windows */
+        st->call_ei = tt_com_ei_take();
+        st->has_saved_ei = false;
+        tt_com_ei_set(st->saved_ei);
+        if (st->saved_ei) {
+            tt::IUnknown *sei = st->saved_ei;
+            st->saved_ei = nullptr;
+            safe_release(sei);
+        }
+        st->call_ctx_active = false;
+        tt_com_call_client = st->outer_client;
+        tt_com_call_impersonating = st->outer_imp;   /* a callee that did not revert: reverted with the call's end, as on Windows */
         if (!ok) {
-            if (call_ei) safe_release(call_ei);
+            if (st->call_ei) { tt::IUnknown *ce = st->call_ei; st->call_ei = nullptr; safe_release(ce); }
             j.st = tt_com_seh_hresult(code);
         } else {
             HRESULT ret = oia.ret;
@@ -1632,49 +1772,16 @@ void exec_call(void *arg)
                     for (uint32_t k = 0; k < n; k++) put(w, p.t->sub, (uint8_t *)ptr + (size_t)k * p.t->sub->mem, c);
                 }
             }
-            if (w.err >= 0) ei_write_wire(w, call_ei);
-            if (call_ei) safe_release(call_ei);
+            if (w.err >= 0) ei_write_wire(w, st->call_ei);
+            if (st->call_ei) { tt::IUnknown *ce = st->call_ei; st->call_ei = nullptr; safe_release(ce); }
             j.st = w.err;
-            /* a reply that failed part way is not sent: the references it took go again (review 149) */
-            if (j.st < 0) for (const ObjRef &ref : exported) unexport_ref(ref, j.client);
+            /* a reply that succeeded owns exported refs; on failure cleanup unexports them (review 149) */
+            if (j.st >= 0) st->release_exported = false;
         }
     } else j.st = r.err;
     w.exported = nullptr;
-    /* what the call received and what the callee returned belongs to the stub now */
-    for (uint16_t i = 0; i < m.n; i++) {
-        const Param &p = m.p[i];
-        uint8_t *slot = frame + p.off;
-        if (p.indirect) { if (*(void **)slot) release(p.t, *(void **)slot); continue; }   /* NULL: the read stopped first */
-        if (p.t->kind == K_PTR && !p.in) {
-            void *ptr = *(void **)slot;
-            if (j.iid == IID_ITypeInfo_orpc && j.idx == 3 && i == 0) {
-                /* ITypeInfo::GetTypeAttr: release server's TYPEATTR via its own ReleaseTypeAttr (slot 19) */
-                if (ptr) {
-                    void *ta_ptr = *(void **)ptr;
-                    if (ta_ptr && tt_probe_com_slots(call_itf, { 19 }, false)) {
-                        auto rel_ta = (void (WINAPI *)(tt::IUnknown *, void *))(*(void ***)call_itf)[19];
-                        if (rel_ta) { tt::AppCall app; rel_ta(call_itf, ta_ptr); }
-                    }
-                    tt_heap_free(ptr);
-                }
-                continue;
-            }
-            if (ptr) { release(p.t->sub, ptr); tt_heap_free(ptr); }
-            continue;
-        }
-        if (p.t->kind == K_CARRAY && !p.in) {
-            void *ptr = *(void **)slot;
-            if (ptr) {
-                for (uint32_t k = 0; k < cnt[i]; k++) release(p.t->sub, (uint8_t *)ptr + (size_t)k * p.t->sub->mem);
-                tt_heap_free(ptr);
-            }
-            continue;
-        }
-        release(p.t, slot);
-    }
-    for (void *s : indirect) tt_heap_free(s);
-    if (frame != stackbuf) tt_heap_free(frame);
-    safe_release(call_itf);
+    st_undo.end();
+    exec_call_cleanup(st);
 }
 }
 

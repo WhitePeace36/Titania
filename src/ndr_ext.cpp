@@ -471,7 +471,7 @@ bool ctx_buf_advance_check(MIDL_STUB_MESSAGE_ *m, uint8_t **aligned_out)
     if (al < cur || al > (~(uintptr_t)0) - 20u) return false;
     uint8_t *end = m->BufferEnd;
     /* /Os stubs call I_RpcGetBuffer and overwrite m->Buffer without updating m->BufferEnd (still the request buffer) */
-    if (m->RpcMsg && m->RpcMsg->Buffer && m->RpcMsg->BufferLength) {
+    if (m->RpcMsg && tt_mem_readable(m->RpcMsg, sizeof(*m->RpcMsg)) && m->RpcMsg->Buffer && m->RpcMsg->BufferLength) {
         uintptr_t rb = (uintptr_t)m->RpcMsg->Buffer;
         uintptr_t re = rb + m->RpcMsg->BufferLength;
         if (re >= rb && cur >= rb && cur <= re) end = (uint8_t *)re;
@@ -1295,7 +1295,7 @@ int fp_free(void *tables, void *ptr) { return tt_NdrFullPointerFree(tables, ptr)
 static WINAPI void tt_NdrContextHandleSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f)
 {
     (void)mem; (void)f;
-    if (!m) { raise_rpc(RPC_S_INVALID_ARG); return; }
+    if (!m || !tt_mem_writable(m, sizeof(*m))) { raise_rpc(RPC_S_INVALID_ARG); return; }
     if (m->BufferLength > 0x7FFFFFFFu - 23u) { raise_rpc(RPC_S_OUT_OF_MEMORY); return; }
     m->BufferLength = (m->BufferLength + 3u) & ~3u;
     m->BufferLength += 20;
@@ -1315,13 +1315,13 @@ static WINAPI NDR_SCONTEXT_ *tt_NdrContextHandleInitialize(MIDL_STUB_MESSAGE_ *m
 }
 static WINAPI void tt_NDRCContextMarshall(void *cctx, void *buff)
 {
-    if (!buff) { raise_rpc(RPC_S_INVALID_ARG); return; }
+    if (!buff || !tt_mem_writable(buff, 20)) { raise_rpc(RPC_S_INVALID_ARG); return; }
     tt_rpc_cctx_marshal(cctx, (uint8_t *)buff);
 }
 static WINAPI void tt_NDRCContextUnmarshall(void **cctx, void *binding, void *buff, ULONG data_rep)
 {
     (void)data_rep;
-    if (!cctx || !buff) { raise_rpc(RPC_S_INVALID_ARG); return; }
+    if (!cctx || !buff || !tt_mem_writable(cctx, sizeof(*cctx)) || !tt_mem_readable(buff, 20)) { raise_rpc(RPC_S_INVALID_ARG); return; }
     DWORD st = tt_rpc_cctx_unmarshal(cctx, binding, (const uint8_t *)buff);
     if (st) raise_rpc(st);
 }
@@ -1364,28 +1364,28 @@ static WINAPI NDR_SCONTEXT_ *tt_NDRSContextUnmarshall(void *buff, ULONG data_rep
 }
 static WINAPI void tt_NdrClientContextMarshall(MIDL_STUB_MESSAGE_ *m, void *ctx, int fcheck)
 {
-    if (!m) { raise_rpc(RPC_S_INVALID_ARG); return; }
+    if (!m || !tt_mem_writable(m, sizeof(*m))) { raise_rpc(RPC_S_INVALID_ARG); return; }
     if (fcheck && !ctx) { raise_rpc(RPC_X_SS_IN_NULL_CONTEXT); return; }
     uint8_t *al = nullptr;
-    if (!ctx_buf_advance_check(m, &al)) { raise_rpc(RPC_X_BAD_STUB_DATA); return; }
+    if (!ctx_buf_advance_check(m, &al) || !tt_mem_writable(m->Buffer, (size_t)(al - m->Buffer) + 20u)) { raise_rpc(RPC_X_BAD_STUB_DATA); return; }
     if (al > m->Buffer) memset(m->Buffer, 0, (size_t)(al - m->Buffer));
     tt_rpc_cctx_marshal(ctx, al);
     m->Buffer = al + 20;
 }
 static WINAPI void tt_NdrClientContextUnmarshall(MIDL_STUB_MESSAGE_ *m, void **pctx, void *bind)
 {
-    if (!m || !pctx) { raise_rpc(RPC_S_INVALID_ARG); return; }
+    if (!m || !pctx || !tt_mem_writable(m, sizeof(*m)) || !tt_mem_writable(pctx, sizeof(*pctx))) { raise_rpc(RPC_S_INVALID_ARG); return; }
     uint8_t *al = nullptr;
-    if (!ctx_buf_advance_check(m, &al)) { raise_rpc(RPC_X_BAD_STUB_DATA); return; }
+    if (!ctx_buf_advance_check(m, &al) || !tt_mem_readable(al, 20)) { raise_rpc(RPC_X_BAD_STUB_DATA); return; }
     DWORD st = tt_rpc_cctx_unmarshal(pctx, bind, al);
     m->Buffer = al + 20;
     if (st) raise_rpc(st);
 }
 static WINAPI void tt_NdrServerContextMarshall(MIDL_STUB_MESSAGE_ *m, NDR_SCONTEXT_ *sctx, void (WINAPI *rundown)(void *))
 {
-    if (!m) { raise_rpc(RPC_S_INVALID_ARG); return; }
+    if (!m || !tt_mem_writable(m, sizeof(*m))) { raise_rpc(RPC_S_INVALID_ARG); return; }
     uint8_t *al = nullptr;
-    if (!ctx_buf_advance_check(m, &al)) { raise_rpc(RPC_X_BAD_STUB_DATA); return; }
+    if (!ctx_buf_advance_check(m, &al) || !tt_mem_writable(m->Buffer, (size_t)(al - m->Buffer) + 20u)) { raise_rpc(RPC_X_BAD_STUB_DATA); return; }
     if (al > m->Buffer) memset(m->Buffer, 0, (size_t)(al - m->Buffer));
     tt_NDRSContextMarshall(sctx, al, rundown);
     m->Buffer = al + 20;
@@ -1397,25 +1397,27 @@ static WINAPI void tt_NdrServerContextNewMarshall(MIDL_STUB_MESSAGE_ *m, NDR_SCO
 }
 static WINAPI NDR_SCONTEXT_ *tt_NdrServerContextUnmarshall(MIDL_STUB_MESSAGE_ *m)
 {
-    if (!m) { raise_rpc(RPC_S_INVALID_ARG); return nullptr; }
+    if (!m || !tt_mem_writable(m, sizeof(*m))) { raise_rpc(RPC_S_INVALID_ARG); return nullptr; }
     uint8_t *al = nullptr;
-    if (!ctx_buf_advance_check(m, &al)) { raise_rpc(RPC_X_BAD_STUB_DATA); return nullptr; }
-    NDR_SCONTEXT_ *s = tt_NDRSContextUnmarshall(al, m->RpcMsg ? m->RpcMsg->DataRepresentation : 0x10);
+    if (!ctx_buf_advance_check(m, &al) || !tt_mem_readable(al, 20)) { raise_rpc(RPC_X_BAD_STUB_DATA); return nullptr; }
+    ULONG data_rep = (m->RpcMsg && tt_mem_readable(m->RpcMsg, sizeof(*m->RpcMsg))) ? m->RpcMsg->DataRepresentation : 0x10;
+    NDR_SCONTEXT_ *s = tt_NDRSContextUnmarshall(al, data_rep);
     m->Buffer = al + 20;
     return s;
 }
 static WINAPI NDR_SCONTEXT_ *tt_NdrServerContextNewUnmarshall(MIDL_STUB_MESSAGE_ *m, const uint8_t *f)
 {
-    if (!m) { raise_rpc(RPC_S_INVALID_ARG); return nullptr; }
+    if (!m || !tt_mem_writable(m, sizeof(*m))) { raise_rpc(RPC_S_INVALID_ARG); return nullptr; }
     uint8_t *al = nullptr;
-    if (!ctx_buf_advance_check(m, &al)) { raise_rpc(RPC_X_BAD_STUB_DATA); return nullptr; }
+    if (!ctx_buf_advance_check(m, &al) || !tt_mem_readable(al, 20)) { raise_rpc(RPC_X_BAD_STUB_DATA); return nullptr; }
     ULONG uflags = 0;
     if (f && tt_mem_readable(f, 2)) {
         uint8_t cf = f[1];
         if (cf & 0x04u) uflags |= 0x20000000u;   /* NDR_CONTEXT_HANDLE_NOSERIALIZE */
         if (cf & 0x02u) uflags |= 0x10000000u;   /* NDR_CONTEXT_HANDLE_SERIALIZE */
     }
-    NDR_SCONTEXT_ *s = tt_NDRSContextUnmarshall2(nullptr, al, m->RpcMsg ? m->RpcMsg->DataRepresentation : 0x10, nullptr, uflags);
+    ULONG data_rep = (m->RpcMsg && tt_mem_readable(m->RpcMsg, sizeof(*m->RpcMsg))) ? m->RpcMsg->DataRepresentation : 0x10;
+    NDR_SCONTEXT_ *s = tt_NDRSContextUnmarshall2(nullptr, al, data_rep, nullptr, uflags);
     m->Buffer = al + 20;
     return s;
 }

@@ -2266,7 +2266,7 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
     if (!p) return FALSE;
     auto k = cp_key(p.get(), hKey);
     if (!k) return FALSE;
-    if (!pbData) return fail(ERROR_INVALID_PARAMETER);
+    if (!pbData && dwParam != 14 /* KP_X */) return fail(ERROR_INVALID_PARAMETER);
     obj_lock kl(k.get());
     if (k->pk || !k->raw_rsa_priv_blob.empty())
         return tt_CryptSetKeyParam(hKey, dwParam, pbData, dwFlags);
@@ -3829,7 +3829,8 @@ static WINAPI LONG tt_SslProtectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey, c
     if (!tt::checked_add(cbPlain, (DWORD)28u, &need)) { ssl_put(k); return NTE_INVALID_PARAMETER__; }
     *pcbResult = need;
     if (!pbProtected) { ssl_put(k); return 0; }
-    if (cbProtected < need || !tt_mem_writable(pbProtected, need)) { ssl_put(k); return NTE_BUFFER_TOO_SMALL__; }
+    if (cbProtected < need) { ssl_put(k); return NTE_BUFFER_TOO_SMALL__; }
+    if (!tt_mem_writable(pbProtected, need)) { ssl_put(k); return NTE_INVALID_PARAMETER__; }
     BYTE key32[32] = {};
     if (k->secret.size() >= 32u) memcpy(key32, k->secret.data(), 32u);
     else if (!k->secret.empty()) memcpy(key32, k->secret.data(), k->secret.size());
@@ -3908,7 +3909,8 @@ static WINAPI LONG tt_SslUnprotectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey,
     DWORD pt_len = cbProtected - 28u;
     *pcbResult = pt_len;
     if (!pbPlain) { ssl_put(k); return 0; }
-    if (cbPlain < pt_len || (pt_len && !tt_mem_writable(pbPlain, pt_len))) { ssl_put(k); return NTE_BUFFER_TOO_SMALL__; }
+    if (cbPlain < pt_len) { ssl_put(k); return NTE_BUFFER_TOO_SMALL__; }
+    if (pt_len && !tt_mem_writable(pbPlain, pt_len)) { ssl_put(k); return NTE_INVALID_PARAMETER__; }
     BYTE key32[32] = {};
     if (k->secret.size() >= 32u) memcpy(key32, k->secret.data(), 32u);
     else if (!k->secret.empty()) memcpy(key32, k->secret.data(), k->secret.size());

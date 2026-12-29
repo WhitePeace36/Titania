@@ -1275,18 +1275,25 @@ static bool cctx_destroy(void *p)
 }
 void tt_rpc_cctx_marshal(void *ctx, uint8_t *wire)
 {
-    memset(wire, 0, 20);
-    tt::ScopedRdLock l(g_bind_lock);
-    if (ctx && g_live_cctx.count(ctx)) { CCtx *c = (CCtx *)ctx; memcpy(wire, &c->attr, 4); memcpy(wire + 4, &c->uuid, 16); }
+    if (!wire) return;
+    uint8_t tmp[20] = {};
+    {
+        tt::ScopedRdLock l(g_bind_lock);
+        if (ctx && g_live_cctx.count(ctx)) { CCtx *c = (CCtx *)ctx; memcpy(tmp, &c->attr, 4); memcpy(tmp + 4, &c->uuid, 16); }
+    }
+    (void)tt_poke_copy(wire, tmp, 20);
 }
 DWORD tt_rpc_cctx_unmarshal(void **var, void *binding, const uint8_t *wire)
 {
+    uint8_t wbuf[20];
+    if (!var || !wire || !tt_peek_copy(wbuf, wire, 20)) return RPC_S_INVALID_ARG;
     GUID g; uint32_t attr;
-    memcpy(&attr, wire, 4); memcpy(&g, wire + 4, 16);
-    void *old = *var;
+    memcpy(&attr, wbuf, 4); memcpy(&g, wbuf + 4, 16);
+    void *old = nullptr;
+    if (!tt_peek_copy(&old, var, sizeof(old))) return RPC_S_INVALID_ARG;
     if (g == nil_uuid) {   /* the server closed it */
+        if (!tt_poke(var, (void *)nullptr)) return RPC_S_INVALID_ARG;
         cctx_destroy(old);
-        *var = nullptr;
         return 0;
     }
     {
@@ -1302,8 +1309,11 @@ DWORD tt_rpc_cctx_unmarshal(void **var, void *binding, const uint8_t *wire)
         __atomic_add_fetch(&b->refs, 1, __ATOMIC_RELAXED);   /* the context handle keeps the association */
         g_live_cctx.insert(c);
     }
+    if (!tt_poke(var, (void *)c)) {
+        cctx_destroy(c);
+        return RPC_S_INVALID_ARG;
+    }
     cctx_destroy(old);
-    *var = c;
     return 0;
 }
 void *tt_rpc_cctx_binding(void *ctx)

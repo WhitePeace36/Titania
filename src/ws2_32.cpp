@@ -16,6 +16,7 @@
 #include "util/code_ptr.h"
 #include "util/leaf.h"
 #include "util/guest_copy.h"
+#include "util/open_eintr.h"
 #include "util/poll_eintr.h"
 #include "util/vm_known.h"
 #include "nt_io.h"
@@ -364,7 +365,7 @@ static __attribute__((noinline, cold)) ssize_t recv_lost_pages(tt_sock *s, int f
             struct { void *base, *alloc; ULONG_PTR alloc_prot; SIZE_T size; DWORD state, protect, type; } mbi{};
             DWORD err = 0;
             if (!tt_virtual_query(to, &mbi, sizeof mbi, &err) || mbi.state != 0x1000u /* MEM_COMMIT */) continue;   /* freed: nobody can see it */
-            if (mem < 0) mem = open("/proc/self/mem", O_WRONLY | O_CLOEXEC);
+            if (mem < 0) mem = tt_open_eintr("/proc/self/mem", O_WRONLY | O_CLOEXEC);
             ssize_t w;
             do w = pwrite64(mem, own.get() + off, k, (off64_t)(uintptr_t)to); while (w < 0 && errno == EINTR);
             ok = w == (ssize_t)k;
@@ -697,7 +698,7 @@ int tt_ws2::un_path_in(sockaddr_storage &ss, socklen_t &n, un_host *h)
     else {   /* longer than sun_path: through a descriptor of its directory */
         char *slash = strrchr(u, '/');
         if (slash) *slash = 0;
-        h->dirfd = open(!slash ? "." : *u ? u : "/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        h->dirfd = tt_open_eintr(!slash ? "." : *u ? u : "/", O_PATH | O_DIRECTORY | O_CLOEXEC);
         int e = errno, k = h->dirfd < 0 ? -1 : snprintf(h->a.sun_path, sizeof h->a.sun_path, "/proc/self/fd/%d/%s", h->dirfd, slash ? slash + 1 : u);
         if (h->dirfd < 0) { free(u); return e == ENOENT ? WSAENETDOWN : errno_to_wsa(e); }
         if (k < 0 || (size_t)k >= sizeof h->a.sun_path) { free(u); return 10063; }   /* WSAENAMETOOLONG */

@@ -20,6 +20,7 @@
  * HKLM\SECURITY\Runtime\Ras, which the registry API does not open to programs (Windows keeps them as LSA secrets).
  */
 #include "rasapi32_pbk.h"
+#include "com.h"
 #include "fingerprint.h"
 #include "util/fd_sync.h"
 #include "util/file_save.h"
@@ -184,14 +185,18 @@ void make_dirs(const file &f)
     for (size_t i = 3; i < f.path.size(); i++)
         if (f.path[i] == u'\\') cd((const WCHAR *)f.path.substr(0, i).c_str(), nullptr);
 }
-bool folder(int csidl, std::u16string *out)
+bool folder(const GUID &rfid, std::u16string *out)
 {
-    typedef LONG (WINAPI *gfp_t)(HANDLE, int, HANDLE, DWORD, WCHAR *);
-    static const gfp_t gfp = (gfp_t)tt_builtin_lookup("shell32", "SHGetFolderPathW");
-    WCHAR p[MAX_PATH];
-    if (!gfp || gfp(nullptr, csidl, nullptr, 0, p) != 0 || !p[0]) return false;
-    *out = (const char16_t *)p;
-    return true;
+    typedef LONG (WINAPI *gkf_t)(const GUID *, DWORD, HANDLE, WCHAR **);
+    typedef void (WINAPI *ctmf_t)(void *);
+    static const gkf_t gkf = (gkf_t)tt_builtin_lookup("shell32", "SHGetKnownFolderPath");
+    static const ctmf_t ctmf = (ctmf_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
+    WCHAR *p = nullptr;
+    if (!gkf || !ctmf || gkf(&rfid, 0, nullptr, &p) != 0 || !p) return false;
+    bool ok = p[0] != 0;
+    if (ok) *out = (const char16_t *)p;
+    ctmf(p);
+    return ok;
 }
 bool set_unix(file &f)
 {
@@ -297,7 +302,9 @@ DWORD books(const WCHAR *path, std::vector<file> *out)
 {
     out->clear();
     std::u16string common, user;
-    bool have = folder(0x23 /* CSIDL_COMMON_APPDATA */, &common) && folder(0x1A /* CSIDL_APPDATA */, &user);
+    static const GUID kProgramData = { 0x62AB5D82, 0xFDC1, 0x4DC3, { 0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97 } };
+    static const GUID kRoamingAppData = { 0x3EB685DB, 0x65F9, 0x4CF6, { 0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D } };
+    bool have = folder(kProgramData, &common) && folder(kRoamingAppData, &user);
     common += pbk_sub;
     user += pbk_sub;
     size_t len = 0;

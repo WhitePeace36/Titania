@@ -357,7 +357,7 @@ static WINAPI NTSTATUS tt_RtlAllocateAndInitializeSid(const BYTE *auth, BYTE cou
     memcpy(b + 2, auth, 6);
     DWORD subs[8] = { s0, s1, s2, s3, s4, s5, s6, s7 };
     if (count) memcpy(b + 8, subs, (size_t)count * 4u);
-    *out = b;
+    if (!tt_poke(out, (void *)b)) { tt_heap_free(b); return ST_ACCESS_VIOLATION; }
     return ST_SUCCESS;
 }
 
@@ -444,7 +444,7 @@ static WINAPI NTSTATUS tt_RtlConvertSidToUnicodeString(UNICODE_STRING *str, cons
         cur.Length = (USHORT)bytes_no_nul;
         cur.MaximumLength = (USHORT)bytes_with_nul;
         cur.Buffer = buf;
-        memcpy(str, &cur, sizeof(cur));
+        if (!tt_poke_copy(str, &cur, sizeof(cur))) { tt_heap_free(buf); free(s); return ST_ACCESS_VIOLATION; }
     } else {
         cur.Length = (USHORT)bytes_no_nul;
         str->Length = cur.Length;
@@ -821,7 +821,7 @@ static WINAPI NTSTATUS tt_RtlDefaultNpAcl(ACL_ **out)
     add_ace(acl, 0, 0, 0x10000000u /* GENERIC_ALL */, s_adm.b, 2);
     add_ace(acl, 0, 0, 0x10000000u /* GENERIC_ALL */, s_usr.b, 2);
     add_ace(acl, 0, 0, 0x80000000u /* GENERIC_READ */, s_world.b, 2);
-    *out = acl;
+    if (!tt_poke(out, acl)) { tt_heap_free(acl); return ST_ACCESS_VIOLATION; }
     return ST_SUCCESS;
 }
 
@@ -907,7 +907,11 @@ static WINAPI NTSTATUS tt_RtlCopySecurityDescriptor(const SD_ *src, SD_ *dst)
         }
         memcpy(part[i], v.part[i], n);
     }
-    *dst = { v.rev, v.sbz1, v.ctrl, part[0], part[1], part[2], part[3] };
+    SD_ out_sd = { v.rev, v.sbz1, v.ctrl, part[0], part[1], part[2], part[3] };
+    if (!tt_poke_copy(dst, &out_sd, sizeof(out_sd))) {
+        for (void *p : part) if (p) tt_heap_free(p);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -1168,7 +1172,7 @@ static WINAPI NTSTATUS tt_RtlConvertToAutoInheritSecurityObject(SD_ *parent, SD_
     void *buf = tt_heap_alloc(blob.size(), false);
     if (!buf) return ST_NO_MEMORY;
     memcpy(buf, blob.data(), blob.size());
-    *new_sd = buf;
+    if (!tt_poke(new_sd, buf)) { tt_heap_free(buf); return ST_ACCESS_VIOLATION; }
     return ST_SUCCESS;
 }
 
@@ -1382,7 +1386,7 @@ static WINAPI NTSTATUS tt_RtlCreateAndSetSD(const RTL_ACE_DATA_ *ace_data, ULONG
     void *built = nullptr;
     st = create_and_set_sd_impl(ace_data, ace_count, owner_sid, group_sid, &built);
     if (st != ST_SUCCESS) return st;
-    *new_sd = built;
+    if (!tt_poke(new_sd, built)) { tt_heap_free(built); return ST_ACCESS_VIOLATION; }
     return ST_SUCCESS;
 }
 
@@ -1401,7 +1405,7 @@ static WINAPI NTSTATUS tt_RtlCreateUserSecurityObject(const RTL_ACE_DATA_ *ace_d
     void *result = nullptr;
     st = tt_RtlNewSecurityObjectEx(nullptr, (SD_ *)creator_sd, &result, nullptr, is_dir, 0x18u, nullptr, &gm);
     tt_heap_free(creator_sd);
-    if (st == ST_SUCCESS) *new_sd = result;
+    if (st == ST_SUCCESS && !tt_poke(new_sd, result)) { tt_heap_free(result); return ST_ACCESS_VIOLATION; }
     return st;
 }
 
@@ -1472,7 +1476,7 @@ static WINAPI NTSTATUS tt_RtlNewInstanceSecurityObject(BOOLEAN parent_changed, B
         tt::ScopedLock lk(t->lock);
         cur_mod = t->modified;
     }
-    *new_mod = cur_mod;
+    if (!tt_poke_copy(new_mod, &cur_mod, sizeof(cur_mod))) return ST_ACCESS_VIOLATION;
 
     if (!parent_changed && !creator_changed && old_mod &&
         old_val.lo == cur_mod.lo && old_val.hi == cur_mod.hi) {
@@ -1480,7 +1484,7 @@ static WINAPI NTSTATUS tt_RtlNewInstanceSecurityObject(BOOLEAN parent_changed, B
     }
     void *result = nullptr;
     st = tt_RtlNewSecurityObject(parent, creator, &result, is_dir, tok, &gm);
-    if (st == ST_SUCCESS) *new_sd = result;
+    if (st == ST_SUCCESS && !tt_poke(new_sd, result)) { tt_heap_free(result); return ST_ACCESS_VIOLATION; }
     return st;
 }
 
@@ -1727,8 +1731,8 @@ static WINAPI NTSTATUS tt_RtlSetSecurityObjectEx(DWORD info, const SD_ *mod_sd, 
     void *n = tt_heap_alloc(blob.size(), false);
     if (!n) return ST_NO_MEMORY;
     memcpy(n, blob.data(), blob.size());
+    if (!tt_poke(obj_sd_ptr, n)) { tt_heap_free(n); return ST_ACCESS_VIOLATION; }
     tt_heap_free(old_sd);
-    *obj_sd_ptr = n;
     return ST_SUCCESS;
 }
 

@@ -1130,19 +1130,19 @@ void Device::mix_pass(float *out, UINT32 frames)
 
 HRESULT WINAPI Buffer::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) return E_INVALIDARG;
+    GUID g{};
+    if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
     tt::IUnknown *r = nullptr;
-    if (*piid == IID_IUnknown || *piid == IID_IDirectSoundBuffer || (*piid == IID_IDirectSoundBuffer8 && !primary)) r = this;
-    else if (*piid == IID_IDirectSoundNotify && !primary && (flags & DSBCAPS_CTRLPOSITIONNOTIFY)) r = &notify_if;
-    else if (*piid == IID_IDirectSound3DBuffer && !primary && (flags & DSBCAPS_CTRL3D)) r = &b3d_if;
-    else if (*piid == IID_IDirectSound3DListener && primary && (flags & DSBCAPS_CTRL3D)) r = &lis_if;
-    else if (*piid == IID_IKsPropertySet) r = &ks_if;
+    if (g == IID_IUnknown || g == IID_IDirectSoundBuffer || (g == IID_IDirectSoundBuffer8 && !primary)) r = this;
+    else if (g == IID_IDirectSoundNotify && !primary && (flags & DSBCAPS_CTRLPOSITIONNOTIFY)) r = &notify_if;
+    else if (g == IID_IDirectSound3DBuffer && !primary && (flags & DSBCAPS_CTRL3D)) r = &b3d_if;
+    else if (g == IID_IDirectSound3DListener && primary && (flags & DSBCAPS_CTRL3D)) r = &lis_if;
+    else if (g == IID_IKsPropertySet) r = &ks_if;
     if (!r) return E_NOINTERFACE;
     r->AddRef();
-    *out = r;
+    if (!tt_poke(out, (void *)r)) { r->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -1732,11 +1732,12 @@ HRESULT WINAPI Buffer::AcquireResources(DWORD aflags, DWORD count, DWORD *result
 
 HRESULT WINAPI Buffer::GetObjectInPath(const GUID &obj, DWORD index, const GUID &iid, void **out)
 {
-    if (!out) return DSERR_INVALIDPARAM;
-    const GUID *pobj = tt_refiid_ptr(obj);
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!pobj || !piid) { *out = nullptr; return DSERR_INVALIDPARAM; }
-    const GUID want = *pobj;   /* the program's memory: read without the lock */
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return DSERR_INVALIDPARAM;
+    GUID want{}, giid{};
+    if (!tt_probe_read_guid(tt_refiid_ptr(obj), &want) || !tt_probe_read_guid(tt_refiid_ptr(iid), &giid)) {
+        *out = nullptr;
+        return DSERR_INVALIDPARAM;
+    }
     FxBox *raw = nullptr;
     {
         DsGuard l(dev->lock);
@@ -1756,9 +1757,9 @@ HRESULT WINAPI Buffer::GetObjectInPath(const GUID &obj, DWORD index, const GUID 
     if (!raw->core) {
         if (!tt_probe_com_slots(raw->obj, { 0 }, false)) { *out = nullptr; return E_NOINTERFACE; }
         tt::AppCall a;
-        return raw->obj->QueryInterface(*piid, out);
+        return raw->obj->QueryInterface(giid, out);
     }
-    return raw->obj->QueryInterface(*piid, out);
+    return raw->obj->QueryInterface(giid, out);
 }
 
 /* ------------------------------------------------------------------ DirectSoundBufferConfig */
@@ -1825,22 +1826,10 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
         desc.guidClass = CLSID_DirectSoundBufferConfig;
         desc.dwValidData = DMUS_OBJ_CLASS_;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IDirectMusicObject_ds) {
-            auto *dm = new (std::nothrow) BufferConfigDmObj(this);
-            if (!dm) { *out = nullptr; return E_OUTOFMEMORY; }
-            *out = static_cast<IDirectMusicObject_ds *>(dm);
-            return S_OK;
-        }
-        return qi(*piid, out, { &IID_IPersistStream_ds, &IID_IPersist_ds });
-    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     HRESULT WINAPI GetClassID(GUID *clsid) override
     {
-        if (!clsid) return E_POINTER;
+        if (!clsid || !tt_mem_writable(clsid, sizeof(*clsid))) return E_POINTER;
         *clsid = CLSID_DirectSoundBufferConfig;
         return S_OK;
     }
@@ -1971,15 +1960,38 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
     }
 };
 
+HRESULT WINAPI BufferConfig::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    GUID g{};
+    if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+    if (g == IID_IDirectMusicObject_ds) {
+        auto *dm = new (std::nothrow) BufferConfigDmObj(this);
+        if (!dm) return E_OUTOFMEMORY;
+        if (!tt_poke(out, (void *)static_cast<IDirectMusicObject_ds *>(dm))) { dm->Release(); return E_POINTER; }
+        return S_OK;
+    }
+    if (g != IID_IUnknown && g != IID_IPersistStream_ds && g != IID_IPersist_ds) return E_NOINTERFACE;
+    AddRef();
+    if (!tt_poke(out, (void *)static_cast<IPersistStream_ds *>(this))) { Release(); return E_POINTER; }
+    return S_OK;
+}
+
 BufferConfigDmObj::BufferConfigDmObj(BufferConfig *o) : outer(o) { outer->AddRef(); }
 BufferConfigDmObj::~BufferConfigDmObj() { outer->Release(); }
 HRESULT WINAPI BufferConfigDmObj::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) { *out = nullptr; return E_POINTER; }
-    if (*piid == IID_IDirectMusicObject_ds) { AddRef(); *out = this; return S_OK; }
-    return outer->QueryInterface(*piid, out);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    GUID g{};
+    if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+    if (g == IID_IDirectMusicObject_ds) {
+        AddRef();
+        if (!tt_poke(out, (void *)this)) { Release(); return E_POINTER; }
+        return S_OK;
+    }
+    return outer->QueryInterface(g, out);
 }
 HRESULT WINAPI BufferConfigDmObj::GetDescriptor(DMUS_OBJECTDESC_ds *d) { return outer->get_desc(d); }
 HRESULT WINAPI BufferConfigDmObj::SetDescriptor(DMUS_OBJECTDESC_ds *d) { return outer->set_desc(d); }
@@ -1987,7 +1999,7 @@ HRESULT WINAPI BufferConfigDmObj::ParseDescriptor(IStream_ds *s, DMUS_OBJECTDESC
 
 static HRESULT create_buf_cfg(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     BufferConfig *c = new (std::nothrow) BufferConfig();
     if (!c) return E_OUTOFMEMORY;
