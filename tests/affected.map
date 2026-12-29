@@ -22490,3 +22490,6 @@ src/registry.cpp                      ^test_h46_p1_iocp_spn_apc_1440\b
 src/xusb.cpp                          ^test_h46_p1_iocp_spn_apc_1440\b
 src/kernel32_vm.cpp                   ^test_h46_p1_iocp_spn_apc_1440\b
 tests/test_h46_p1_iocp_spn_apc_1440.c ^test_h46_p1_iocp_spn_apc_1440\b
+src/ntdll_obj.cpp                     ^test_h46_p1_ntobj_alpc_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_h46_p1_ntobj_alpc_1440\b
+tests/test_h46_p1_ntobj_alpc_1440.c   ^test_h46_p1_ntobj_alpc_1440\b

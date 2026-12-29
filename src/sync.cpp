@@ -2356,7 +2356,7 @@ static bool owner_gone(pid_t tid)
 }
 static WINAPI __attribute__((noinline)) void ms_check_owner(tt_mutex_state *m)
 {
-    if (owner_gone(m->owner)) { __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELAXED); m->recursion = 0; m->abandoned = true; }
+    if (owner_gone(m->owner)) { __atomic_store_n(&m->recursion, (DWORD)0, __ATOMIC_RELAXED); __atomic_store_n(&m->abandoned, true, __ATOMIC_RELEASE); __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELEASE); }
 }
 static WINAPI __attribute__((noinline, cold)) bool ms_rthread_ended(tt_object *o)
 {
@@ -2483,9 +2483,11 @@ static TT_AI void satisfy(tt_object *o, pid_t tid, tt_thread *t)
     case TT_OBJ_TIMER: if (!tt_tms(o)->manual) __atomic_store_n(&tt_tms(o)->signaled, false, __ATOMIC_RELAXED); break;   /* synchronization timer */
     case TT_OBJ_MUTEX: {
         tt_mutex_state *m = tt_mxs(o);
-        m->abandoned = false;
-        if (m->owner != tid) { __atomic_store_n(&m->owner, tid, __ATOMIC_RELAXED); m->recursion = 0; }
-        if (m->recursion++ == 0) own_link(t, o);
+        DWORD next_rec = (m->owner == tid) ? m->recursion + 1 : 1;
+        __atomic_store_n(&m->recursion, next_rec, __ATOMIC_RELAXED);
+        if (m->owner != tid) __atomic_store_n(&m->owner, tid, __ATOMIC_RELEASE);
+        __atomic_store_n(&m->abandoned, false, __ATOMIC_RELEASE);
+        if (next_rec == 1) own_link(t, o);
         break;
     }
     case TT_OBJ_SEMAPHORE: __atomic_store_n(&tt_sms(o)->count, tt_sms(o)->count - 1, __ATOMIC_RELAXED); break;
@@ -2783,7 +2785,9 @@ static WINAPI bool signal_apply_locked(tt_object *o, tt_thread *me, DWORD *err, 
     case TT_OBJ_MUTEX: {
         tt_mutex_state *m = tt_mxs(o);
         if (m->owner != me->tid) { *err = ERROR_NOT_OWNER; return false; }
-        if (--m->recursion == 0) { __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELAXED); *freed = own_unlink(me, o); }
+        DWORD next_rec = m->recursion - 1;
+        __atomic_store_n(&m->recursion, next_rec, __ATOMIC_RELAXED);
+        if (next_rec == 0) { __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELEASE); *freed = own_unlink(me, o); }
         return true;
     }
     default: *err = ERROR_INVALID_HANDLE; return false;
@@ -4176,6 +4180,77 @@ static WINAPI TT_NOSP DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD m
     return signal_and_wait(sig, w, ms, alertable, __builtin_return_address(0));
 }
 
+/* NtSignalAndWaitForSingleObject core (ntdll_obj.cpp): Win11 probe-before-handle order, single atomic ref+rights
+ * per handle (no cross-call ABA), exact 100ns timeout precision, single atomic wait_core, leaves LastError alone. */
+WINAPI TT_NOSP NTSTATUS tt_signal_and_wait_nt(HANDLE sig, HANDLE w, bool alertable, const LONGLONG *timeout)
+{
+    struct timespec ts;
+    const struct timespec *prel = NULL;
+    int64_t v = 0;
+    if (timeout) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_i64(timeout, &v, &pst)) return pst;
+        prel = nt_timeout_val_to_rel(v, &ts);
+        if (!prel) {
+            /* Non-NULL finite timeout past time_t/ktime_t cap stays finite (H10K-13). */
+            ts.tv_sec = (time_t)(sizeof(time_t) == 4 ? 0x3FFFFFFE : 0xFFFFFFFF);
+            ts.tv_nsec = 0;
+            prel = &ts;
+        }
+    }
+    LONG_PTR sv = (LONG_PTR)sig, wv = (LONG_PTR)w;
+    if (__builtin_expect(sv == -1 || sv == -2 || sv == -4 || sv == -5 || sv == -6, 0))
+        return (NTSTATUS)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
+    DWORD srights = 0;
+    tt_object *s = tt_handle_get_ms(sig, 0, &srights);
+    if (!s) return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
+    if (s->type != TT_OBJ_EVENT && s->type != TT_OBJ_SEMAPHORE && s->type != TT_OBJ_MUTEX) {
+        oref_drop(s);
+        return (NTSTATUS)0xC0000024;
+    }
+    if ((s->type == TT_OBJ_EVENT || s->type == TT_OBJ_SEMAPHORE) && srights && !(srights & 0x2u /* *_MODIFY_STATE */)) {
+        oref_drop(s);
+        return (NTSTATUS)0xC0000022;   /* STATUS_ACCESS_DENIED */
+    }
+    if (__builtin_expect(wv == -4 || wv == -5 || wv == -6, 0)) {
+        oref_drop(s);
+        return (NTSTATUS)0xC0000024;
+    }
+    DWORD wrights = 0;
+    tt_object *o = (wv == -1) ? NULL : tt_handle_get_ms(w, 0, &wrights);
+    if (!o && wv != -1) {
+        oref_drop(s);
+        return (NTSTATUS)0xC0000008;
+    }
+    if (o && wrights && !(wrights & 0x100000u /* SYNCHRONIZE */)) {
+        oref_drop(o);
+        oref_drop(s);
+        return (NTSTATUS)0xC0000022;
+    }
+    if (__builtin_expect(o && !obj_waitable(o), 0)) {
+        NTSTATUS st = o->type == TT_OBJ_FIND ? (NTSTATUS)0xC0000008 : (NTSTATUS)0xC0000024;
+        oref_drop(o);
+        oref_drop(s);
+        return st;
+    }
+    if (o && __builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_look_first(o);
+    if (o && __builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0))
+        ms_proc_sync(o);
+    DWORD err = 0;
+    DWORD r = wait_core(o ? &o : NULL, o ? 1 : 0, false, prel, alertable, NULL, s, &err);
+    if (o) oref_drop(o);
+    oref_drop(s);
+    if (r == WAIT_TIMEOUT && v > 0) tt_kuser_reach(v);
+    if (r != WAIT_FAILED) return (NTSTATUS)r;   /* 0, 0x80 abandoned, 0xC0 user APC, 0x101 alerted, 0x102 timeout */
+    switch (err) {
+    case ERROR_NOT_OWNER: return (NTSTATUS)0xC0000046;       /* STATUS_MUTANT_NOT_OWNED */
+    case ERROR_TOO_MANY_POSTS: return (NTSTATUS)0xC0000047;  /* STATUS_SEMAPHORE_LIMIT_EXCEEDED */
+    case ERROR_INVALID_PARAMETER: return (NTSTATUS)0xC0000024;
+    case 5 /* ERROR_ACCESS_DENIED */: return (NTSTATUS)0xC0000022;
+    default: return (NTSTATUS)0xC0000008;
+    }
+}
+
 static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULONG_PTR arg)
 {
     DWORD rights = 0;
@@ -4418,7 +4493,7 @@ static void abandon_mutexes(tt_thread *t)
         bool linked = own_unlink(t, m);
         tt_mutex_state *s = tt_mxs(m);
         bool mine = s->owner == t->tid;
-        if (mine) { __atomic_store_n(&s->owner, (pid_t)0, __ATOMIC_RELAXED); s->recursion = 0; s->abandoned = true; if (m->wait_head) wake_locked(m); }
+        if (mine) { __atomic_store_n(&s->recursion, (DWORD)0, __ATOMIC_RELAXED); __atomic_store_n(&s->abandoned, true, __ATOMIC_RELEASE); __atomic_store_n(&s->owner, (pid_t)0, __ATOMIC_RELEASE); if (m->wait_head) wake_locked(m); }
         punlock(m);
         if (mine && m->sh) tt_shobj_notify(m);
         ounlock(m);
@@ -5050,11 +5125,15 @@ static TT_AI BOOL tt_ReleaseMutex_any(HANDLE h)
     olock(o); plock(o);
     tt_mutex_state *m = tt_mxs(o);
     if (m->owner != me->tid) ok = false;
-    else if (--m->recursion == 0) {
-        __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELAXED);
-        freed = own_unlink(me, o);
-        if (o->wait_head) wake_locked(o);
-        notify = true;
+    else {
+        DWORD next_rec = m->recursion - 1;
+        __atomic_store_n(&m->recursion, next_rec, __ATOMIC_RELAXED);
+        if (next_rec == 0) {
+            __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELEASE);
+            freed = own_unlink(me, o);
+            if (o->wait_head) wake_locked(o);
+            notify = true;
+        }
     }
     bool is_shared = o->sh != nullptr;
     punlock(o);
@@ -5077,12 +5156,16 @@ void tt_mutex_give_back(tt_object *o, bool abandoned)
     bool freed = false, changed = false;
     olock(o); plock(o);
     tt_mutex_state *m = tt_mxs(o);
-    if (m->owner == me->tid && --m->recursion == 0) {
-        __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELAXED);
-        m->abandoned = abandoned;
-        freed = own_unlink(me, o);
-        if (o->wait_head) wake_locked(o);
-        changed = true;
+    if (m->owner == me->tid) {
+        DWORD next_rec = m->recursion - 1;
+        __atomic_store_n(&m->recursion, next_rec, __ATOMIC_RELAXED);
+        if (next_rec == 0) {
+            __atomic_store_n(&m->abandoned, abandoned, __ATOMIC_RELEASE);
+            __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELEASE);
+            freed = own_unlink(me, o);
+            if (o->wait_head) wake_locked(o);
+            changed = true;
+        }
     }
     bool is_shared = o->sh != nullptr;
     punlock(o);
@@ -5222,8 +5305,10 @@ static TT_AI NTSTATUS tt_nt_release_mutant_any(HANDLE h, LONG *prev)
         ok = false;
     } else {
         prev_count = 1 - (LONG)m->recursion;
-        if (--m->recursion == 0) {
-            __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELAXED);
+        DWORD next_rec = m->recursion - 1;
+        __atomic_store_n(&m->recursion, next_rec, __ATOMIC_RELAXED);
+        if (next_rec == 0) {
+            __atomic_store_n(&m->owner, (pid_t)0, __ATOMIC_RELEASE);
             freed = own_unlink(me, o);
             if (o->wait_head) wake_locked(o);
             notify = true;
@@ -5602,7 +5687,7 @@ static bool timer_ran_down_locked(tt_object *o)
     tt_timer_state *s = tt_tms(o);
     timer_set_apc_thread_locked(o, NULL); timer_apc_drop_locked(o);
     if (s->gen != o->u.timer.apc_gen || !s->armed) return false;   /* set again since (maybe elsewhere): not its timer */
-    s->armed = false;
+    __atomic_store_n(&s->armed, false, __ATOMIC_RELEASE);
     s->gen++;
     timer_sched_locked(o);
     return true;
@@ -5633,7 +5718,7 @@ void tt_timer_rundown(tt_thread *t)
             if (at && (!t || at == t)) {
                 tt_timer_state *s = tt_tms(o);
                 timer_set_apc_thread_locked(o, NULL); timer_apc_drop_locked(o);
-                if (s->gen == o->u.timer.apc_gen && s->armed) { s->armed = false; s->gen++; changed = true; }
+                if (s->gen == o->u.timer.apc_gen && s->armed) { __atomic_store_n(&s->armed, false, __ATOMIC_RELEASE); s->gen++; changed = true; }
                 timer_sched_locked(o);
             }
             tt_shobj_unlock(o);
@@ -5668,7 +5753,7 @@ static void timer_expire_locked(tt_object *o, int64_t now)
          * Windows re-queues it. Bug: due = now, which every holder (this one too) saw due at
          * once again: a burst of back-to-back expiries */
         if (s->due <= now) s->due = now > INT64_MAX - pns ? INT64_MAX : now + pns;
-    } else s->armed = false;
+    } else __atomic_store_n(&s->armed, false, __ATOMIC_RELEASE);
 }
 /* A timer that is not on the list (sock_ev_dirty): makes it expire when it is due. When it is due next; INT64_MAX: it does not
  * run, or from now on the timer thread watches it */
@@ -5910,8 +5995,8 @@ static WINAPI TT_NOSP BOOL set_waitable_timer_impl(HANDLE h, const LONGLONG *due
     }
     plock(o);
     tt_timer_state *s = tt_tms(o);
-    __atomic_store_n(&s->signaled, false, __ATOMIC_RELAXED);   /* setting a timer resets it */
-    s->armed = true;
+    __atomic_store_n(&s->armed, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->signaled, false, __ATOMIC_RELEASE);   /* setting a timer resets it */
     s->gen++;
     s->due = when;
     s->due_ft = due_ft;
@@ -5957,7 +6042,7 @@ static WINAPI TT_NOSP bool timer_cancel_ms(tt_object *o)
     olock(o); plock(o);
     tt_timer_state *s = tt_tms(o);
     bool state = s->signaled && !(s->armed && s->period > 0 && o->u.timer.apc);
-    s->armed = false;
+    __atomic_store_n(&s->armed, false, __ATOMIC_RELEASE);
     s->gen++;
     __atomic_store_n(&o->sock_ev_dirty, false, __ATOMIC_RELEASE);
     if (__builtin_expect(__atomic_load_n(&o->u.timer.listed, __ATOMIC_ACQUIRE), 0)) timer_sched_unlink_ms(o);
@@ -6019,8 +6104,8 @@ void tt_timer2_set(tt_object *o, int64_t due, int64_t period_100ns)
     timer_look(o);
     tt_obj_lock(o); tt_shobj_lock(o);
     tt_timer_state *s = tt_tms(o);
-    __atomic_store_n(&s->signaled, false, __ATOMIC_RELAXED);
-    s->armed = true;
+    __atomic_store_n(&s->armed, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->signaled, false, __ATOMIC_RELEASE);
     s->gen++;
     s->due = when;
     s->due_ft = due_ft;
@@ -6044,7 +6129,7 @@ void tt_timer2_cancel(tt_object *o)
     tt_obj_lock(o); tt_shobj_lock(o);
     if (timer_apc *k = (timer_apc *)o->u.timer.apc) timer_apc_dequeue(k);
     tt_timer_state *s = tt_tms(o);
-    s->armed = false;
+    __atomic_store_n(&s->armed, false, __ATOMIC_RELEASE);
     s->gen++;
     o->u.timer.period_ns = 0;
     if (o->sh) o->sh->p->tm_period_ns = 0;

@@ -91,6 +91,11 @@ extern bool tt_wl_available(void);
 extern void tt_wl_idle_inhibit(bool on);
 extern void tt_portal_idle_inhibit(bool display, bool system);
 extern bool tt_privilege_enabled(DWORD luid);
+extern void *tt_sec_capture_pipe_token(int level, bool effective_only);   /* security.cpp */
+extern void tt_sec_ref_pipe_token(void *tok);
+extern void tt_sec_release_pipe_token(void *tok);
+extern BOOL tt_sec_impersonate_token(void *tok);
+extern int tt_thread_impersonation_level(void);
 struct SD_;
 namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }   /* security.cpp: a descriptor, its SIDs and ACLs */
 /* sync.cpp: NtWaitForMultipleObjects' core (the handles already copied out of the caller's array) */
@@ -216,6 +221,212 @@ pthread_mutex_t g_port_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<std::u16string, std::weak_ptr<PortChannel>> g_port_registry;
 ULONG g_next_msg_id = 1;
 
+struct PortMsgTok {
+    void *tok = nullptr;
+    CLIENT_ID_ cid{};
+};
+struct PortSecState {
+    ULONG sqos_level = 2;
+    bool dynamic_tracking = true;
+    bool effective_only = false;
+    void *connect_tok = nullptr;
+    ULONG last_dgram_mid = 0;
+    std::unordered_map<ULONG, PortMsgTok> msg_toks;
+};
+static pthread_mutex_t g_port_sec_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<const PortChannel *, PortSecState> g_port_sec;
+
+template <class C>
+static bool port_umap_oom_ok(const C &c) noexcept
+{
+    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
+        size_t rehash_b = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_b) ||
+            !tt::checked_add(need, rehash_b, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
+static void *port_capture_client_token(ULONG sqos_level, bool effective_only)
+{
+    int cap = (int)(sqos_level <= 3u ? sqos_level : 2u);
+    int cur = tt_thread_impersonation_level();
+    if (cur >= 0 && cur < cap) cap = cur;
+    return tt_sec_capture_pipe_token(cap, effective_only);
+}
+
+static bool port_set_client_sqos(const PortChannel *cli, ULONG level, bool dynamic_tracking,
+                                 bool effective_only, void *connect_tok)
+{
+    void *old_tok = nullptr;
+    {
+        tt::ScopedLock l(g_port_sec_mu);
+        auto it = g_port_sec.find(cli);
+        if (it == g_port_sec.end()) {
+            if (!port_umap_oom_ok(g_port_sec)) {
+                l.unlock();
+                if (connect_tok) tt_sec_release_pipe_token(connect_tok);
+                return false;
+            }
+            it = g_port_sec.emplace(cli, PortSecState{}).first;
+        }
+        old_tok = it->second.connect_tok;
+        it->second.sqos_level = level;
+        it->second.dynamic_tracking = dynamic_tracking;
+        it->second.effective_only = effective_only;
+        it->second.connect_tok = connect_tok;
+    }
+    if (old_tok) tt_sec_release_pipe_token(old_tok);
+    return true;
+}
+
+static void *port_capture_for_channel(const PortChannel *cli)
+{
+    ULONG level = 2;
+    bool effective_only = false;
+    {
+        tt::ScopedLock l(g_port_sec_mu);
+        auto it = g_port_sec.find(cli);
+        if (it != g_port_sec.end()) {
+            if (!it->second.dynamic_tracking && it->second.connect_tok) {
+                void *tok = it->second.connect_tok;
+                tt_sec_ref_pipe_token(tok);
+                return tok;
+            }
+            level = it->second.sqos_level;
+            effective_only = it->second.effective_only;
+        }
+    }
+    return port_capture_client_token(level, effective_only);
+}
+
+static bool port_record_msg_token(const PortChannel *target, ULONG mid, CLIENT_ID_ cid, void *tok)
+{
+    if (!tok || !mid) {
+        if (tok) tt_sec_release_pipe_token(tok);
+        return true;
+    }
+    void *old_tok = nullptr;
+    {
+        tt::ScopedLock l(g_port_sec_mu);
+        auto it = g_port_sec.find(target);
+        if (it == g_port_sec.end()) {
+            if (!port_umap_oom_ok(g_port_sec)) {
+                l.unlock();
+                tt_sec_release_pipe_token(tok);
+                return false;
+            }
+            it = g_port_sec.emplace(target, PortSecState{}).first;
+        }
+        auto mit = it->second.msg_toks.find(mid);
+        if (mit != it->second.msg_toks.end()) {
+            old_tok = mit->second.tok;
+            mit->second = PortMsgTok{ tok, cid };
+        } else {
+            if (!port_umap_oom_ok(it->second.msg_toks)) {
+                l.unlock();
+                tt_sec_release_pipe_token(tok);
+                return false;
+            }
+            it->second.msg_toks.emplace(mid, PortMsgTok{ tok, cid });
+        }
+    }
+    if (old_tok) tt_sec_release_pipe_token(old_tok);
+    return true;
+}
+
+static void port_erase_msg_token(const PortChannel *target, ULONG mid)
+{
+    if (!target || !mid) return;
+    void *old_tok = nullptr;
+    {
+        tt::ScopedLock l(g_port_sec_mu);
+        auto it = g_port_sec.find(target);
+        if (it != g_port_sec.end()) {
+            if (it->second.last_dgram_mid == mid) it->second.last_dgram_mid = 0;
+            auto mit = it->second.msg_toks.find(mid);
+            if (mit != it->second.msg_toks.end()) {
+                old_tok = mit->second.tok;
+                it->second.msg_toks.erase(mit);
+            }
+        }
+    }
+    if (old_tok) tt_sec_release_pipe_token(old_tok);
+}
+
+static void port_on_msg_received(const PortChannel *ch, ULONG mid, bool is_dgram)
+{
+    if (!ch) return;
+    void *old_tok = nullptr;
+    {
+        tt::ScopedLock l(g_port_sec_mu);
+        auto it = g_port_sec.find(ch);
+        if (it != g_port_sec.end()) {
+            ULONG prev = it->second.last_dgram_mid;
+            if (prev && prev != mid) {
+                auto mit = it->second.msg_toks.find(prev);
+                if (mit != it->second.msg_toks.end()) {
+                    old_tok = mit->second.tok;
+                    it->second.msg_toks.erase(mit);
+                }
+            }
+            it->second.last_dgram_mid = is_dgram ? mid : 0;
+        }
+    }
+    if (old_tok) tt_sec_release_pipe_token(old_tok);
+}
+
+static void port_clear_channel_sec(const PortChannel *ch, bool destroy)
+{
+    void *conn_tok = nullptr;
+    std::unordered_map<ULONG, PortMsgTok> dead_msgs;
+    {
+        tt::ScopedLock l(g_port_sec_mu);
+        auto it = g_port_sec.find(ch);
+        if (it != g_port_sec.end()) {
+            dead_msgs.swap(it->second.msg_toks);
+            it->second.last_dgram_mid = 0;
+            if (destroy) {
+                conn_tok = it->second.connect_tok;
+                it->second.connect_tok = nullptr;
+                g_port_sec.erase(it);
+            }
+        }
+    }
+    if (conn_tok) tt_sec_release_pipe_token(conn_tok);
+    for (auto &kv : dead_msgs)
+        if (kv.second.tok) tt_sec_release_pipe_token(kv.second.tok);
+}
+
+static void *port_lookup_msg_token(const std::shared_ptr<PortChannel> &ch, ULONG mid, CLIENT_ID_ cid)
+{
+    if (!mid) return nullptr;
+    auto find_on = [&](const PortChannel *p) -> void * {
+        tt::ScopedLock l(g_port_sec_mu);
+        auto it = g_port_sec.find(p);
+        if (it == g_port_sec.end()) return nullptr;
+        auto mit = it->second.msg_toks.find(mid);
+        if (mit == it->second.msg_toks.end() || !mit->second.tok) return nullptr;
+        if (cid.UniqueProcess != mit->second.cid.UniqueProcess ||
+            cid.UniqueThread != mit->second.cid.UniqueThread)
+            return nullptr;
+        void *tok = mit->second.tok;
+        tt_sec_ref_pipe_token(tok);
+        return tok;
+    };
+    if (void *tok = find_on(ch.get())) return tok;
+    std::shared_ptr<PortChannel> srv;
+    pthread_mutex_lock(&ch->mu);
+    srv = ch->server.lock();
+    pthread_mutex_unlock(&ch->mu);
+    if (srv && srv.get() != ch.get()) return find_on(srv.get());
+    return nullptr;
+}
+
 bool is_pseudo_handle(HANDLE h)
 {
     LONG_PTR v = (LONG_PTR)h;
@@ -306,6 +517,7 @@ bool nt_timeout_to_mono(int64_t nt_val, struct timespec &ts)
 
 PortChannel::~PortChannel()
 {
+    port_clear_channel_sec(this, true);
     tt_alpc_cl_detach_channel(this);
     tt_alpc_zone_detach_channel(this);
     for (auto &kv : views) {
@@ -357,6 +569,7 @@ void port_disconnect_channel(const std::shared_ptr<PortChannel> &ch)
     ch->inbox.clear();
     pthread_cond_broadcast(&ch->cv);
     pthread_mutex_unlock(&ch->mu);
+    port_clear_channel_sec(ch.get(), false);
     if (peer) {
         pthread_mutex_lock(&peer->mu);
         peer->disconnected = true;
@@ -410,10 +623,13 @@ void port_drain_retired()
         PortWaitState *ws = list;
         list = ws->retire_next;
         if (ws->connect_mid && ws->peer) {
-            tt::ScopedLock slk(ws->peer->mu);
-            auto it = ws->peer->pending_connects.find(ws->connect_mid);
-            if (it != ws->peer->pending_connects.end() && it->second.lock().get() == ws->ch.get())
-                ws->peer->pending_connects.erase(it);
+            {
+                tt::ScopedLock slk(ws->peer->mu);
+                auto it = ws->peer->pending_connects.find(ws->connect_mid);
+                if (it != ws->peer->pending_connects.end() && it->second.lock().get() == ws->ch.get())
+                    ws->peer->pending_connects.erase(it);
+            }
+            port_erase_msg_token(ws->peer.get(), ws->connect_mid);
         }
         if (ws->reply_mid) {
             if (ws->ch) {
@@ -421,10 +637,13 @@ void port_drain_retired()
                 ws->ch->stop_waiting(ws->reply_mid);
             }
             if (ws->peer) {
-                tt::ScopedLock tlk(ws->peer->mu);
-                auto it = ws->peer->pending_replies.find(ws->reply_mid);
-                if (it != ws->peer->pending_replies.end() && it->second.lock().get() == ws->ch.get())
-                    ws->peer->pending_replies.erase(it);
+                {
+                    tt::ScopedLock tlk(ws->peer->mu);
+                    auto it = ws->peer->pending_replies.find(ws->reply_mid);
+                    if (it != ws->peer->pending_replies.end() && it->second.lock().get() == ws->ch.get())
+                        ws->peer->pending_replies.erase(it);
+                }
+                port_erase_msg_token(ws->peer.get(), ws->reply_mid);
             }
         }
         delete ws;
@@ -463,6 +682,16 @@ NTSTATUS get_port_chan(HANDLE h, bool allow_conn, bool allow_comm, std::shared_p
         return ST_OK;
     }
     return ST_OBJECT_TYPE_MISMATCH;
+}
+
+static NTSTATUS get_port_checked(HANDLE h, bool allow_conn, bool allow_comm, DWORD req_right,
+                                 std::shared_ptr<PortChannel> &out)
+{
+    DWORD granted = 0;
+    NTSTATUS st = get_port_chan(h, allow_conn, allow_comm, out, &granted);
+    if (st) return st;
+    if (!tt_rights_all(granted, req_right)) return ST_ACCESS_DENIED;
+    return ST_OK;
 }
 
 /* the object-manager path an LPC/ALPC connection port was created with (NtQueryObject's ObjectNameInformation) */
@@ -720,9 +949,19 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
     OA_ oa_copy{}; std::u16string unused; bool has_unused = false;
     if (!read_oa_name_impl(client_oa, oa_copy, unused, has_unused, &st, true, true)) return st;
     ALPC_PORT_ATTRIBUTES_ pa{};
+    ULONG sqos_level = 2;
+    bool sqos_dynamic = true;
+    bool sqos_eff_only = false;
     if (port_attr) {
         if (!probe_rd(port_attr, sizeof *port_attr, &st)) return st;
-        memcpy(&pa, port_attr, sizeof pa);
+        if (!tt_peek_copy(&pa, port_attr, sizeof pa)) return ST_ACCESS_VIOLATION;
+        if (pa.QosLength != 0) {
+            if (pa.QosLength != sizeof(ALPC_SECURITY_QOS_) || pa.QosImpersonationLevel > 3u)
+                return ST_INVALID_PARAMETER;
+            sqos_level = pa.QosImpersonationLevel;
+            sqos_dynamic = (pa.QosContextTrackingMode != 0);
+            sqos_eff_only = (pa.QosEffectiveOnly != 0);
+        }
     }
     struct timespec deadline{};
     bool has_deadline = false;
@@ -767,15 +1006,33 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
     req.hdr.MessageId = mid;
     req.reply_chan = client_ch;
 
+    void *ctok = port_capture_client_token(sqos_level, sqos_eff_only);
+    if (!ctok) { trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
+    tt_sec_ref_pipe_token(ctok);
+    if (!port_set_client_sqos(client_ch.get(), sqos_level, sqos_dynamic, sqos_eff_only, ctok)) {
+        tt_sec_release_pipe_token(ctok);
+        trace_port_fail(ST_NO_MEMORY);
+        return ST_NO_MEMORY;
+    }
+    if (!port_record_msg_token(srv.get(), mid, req.hdr.ClientId, ctok)) {
+        trace_port_fail(ST_NO_MEMORY);
+        return ST_NO_MEMORY;
+    }
+
     auto *ws = new (std::nothrow) PortWaitState();
-    if (!ws) { trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
+    if (!ws) { port_erase_msg_token(srv.get(), mid); trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
     ws->peer = std::move(srv);
     ws->ch = std::move(client_ch);
     PortWaitGuard wg(ws);
 
     {
         tt::ScopedLock slk(ws->peer->mu);
-        if (ws->peer->disconnected) { trace_port_fail(ST_PORT_DISCONNECTED); return ST_PORT_DISCONNECTED; }
+        if (ws->peer->disconnected) {
+            slk.unlock();
+            port_erase_msg_token(ws->peer.get(), mid);
+            trace_port_fail(ST_PORT_DISCONNECTED);
+            return ST_PORT_DISCONNECTED;
+        }
         ws->peer->pending_connects[mid] = ws->ch;
         ws->connect_mid = mid;
         ws->peer->queue(std::move(req));
@@ -793,6 +1050,7 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
                     ws->peer->pending_connects.erase(mid);
                     ws->connect_mid = 0;
                 }
+                port_erase_msg_token(ws->peer.get(), mid);
                 trace_port_fail(ST_PORT_DISCONNECTED);
                 return ST_PORT_DISCONNECTED;
             }
@@ -804,6 +1062,7 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
                     ws->peer->pending_connects.erase(mid);
                     ws->connect_mid = 0;
                 }
+                port_erase_msg_token(ws->peer.get(), mid);
                 trace_port_fail(ST_TIMEOUT);
                 return port_timed_out(tv);
             }
@@ -838,6 +1097,8 @@ using tt_alpc::g_port_registry;
 using tt_alpc::g_next_msg_id;
 using tt_alpc::port_disconnect_channel;
 using tt_alpc::get_port_chan;
+using tt_alpc::get_port_checked;
+using tt_alpc::PORT_CONNECT;
 using tt_alpc::alloc_port_handle;
 using tt_alpc::current_cid;
 using tt_alpc::cond_wait_deadline;
@@ -886,10 +1147,23 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
                                               void *client_view, void *server_sid, void *server_view,
                                               ULONG *max_msg_len, void *conn_info, ULONG *conn_info_len)
 {
-    (void)qos; (void)client_view; (void)server_sid; (void)server_view;
+    (void)client_view; (void)server_sid; (void)server_view;
     port_drain_retired();
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
+    ULONG sqos_level = 2;
+    bool sqos_dynamic = true;
+    bool sqos_eff_only = false;
+    if (qos) {
+        if (!probe_rd(qos, sizeof(tt_alpc::ALPC_SECURITY_QOS_), &st)) return st;
+        tt_alpc::ALPC_SECURITY_QOS_ sq{};
+        if (!tt_peek_copy(&sq, qos, sizeof sq)) return ST_ACCESS_VIOLATION;
+        if ((sq.Length != 0 && sq.Length != sizeof sq) || sq.ImpersonationLevel > 3u)
+            return ST_INVALID_PARAMETER;
+        sqos_level = sq.ImpersonationLevel;
+        sqos_dynamic = (sq.ContextTrackingMode != 0);
+        sqos_eff_only = (sq.EffectiveOnly != 0);
+    }
     if (max_msg_len && !probe_wr(max_msg_len, sizeof *max_msg_len, &st)) return st;
     ULONG clen = 0;
     if (conn_info_len) {
@@ -928,19 +1202,39 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
     req.hdr.ClientId = current_cid();
     req.hdr.MessageId = mid;
     if (req.hdr.u1.s1.DataLength && conn_info) {
-        req.payload.assign((const BYTE *)conn_info, (const BYTE *)conn_info + req.hdr.u1.s1.DataLength);
+        if (!tt::try_vec_grow(req.payload, req.hdr.u1.s1.DataLength)) { trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
+        req.payload.resize(req.hdr.u1.s1.DataLength);
+        if (!tt_peek_copy(req.payload.data(), conn_info, req.hdr.u1.s1.DataLength)) return ST_ACCESS_VIOLATION;
     }
     req.reply_chan = client_ch;
 
+    void *ctok = tt_alpc::port_capture_client_token(sqos_level, sqos_eff_only);
+    if (!ctok) { trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
+    tt_sec_ref_pipe_token(ctok);
+    if (!tt_alpc::port_set_client_sqos(client_ch.get(), sqos_level, sqos_dynamic, sqos_eff_only, ctok)) {
+        tt_sec_release_pipe_token(ctok);
+        trace_lpc_fail(ST_NO_MEMORY);
+        return ST_NO_MEMORY;
+    }
+    if (!tt_alpc::port_record_msg_token(srv.get(), mid, req.hdr.ClientId, ctok)) {
+        trace_lpc_fail(ST_NO_MEMORY);
+        return ST_NO_MEMORY;
+    }
+
     auto *ws = new (std::nothrow) PortWaitState();
-    if (!ws) { trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
+    if (!ws) { tt_alpc::port_erase_msg_token(srv.get(), mid); trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
     ws->peer = std::move(srv);
     ws->ch = std::move(client_ch);
     PortWaitGuard wg(ws);
 
     {
         tt::ScopedLock slk(ws->peer->mu);
-        if (ws->peer->disconnected) { trace_lpc_fail(ST_PORT_DISCONNECTED); return ST_PORT_DISCONNECTED; }
+        if (ws->peer->disconnected) {
+            slk.unlock();
+            tt_alpc::port_erase_msg_token(ws->peer.get(), mid);
+            trace_lpc_fail(ST_PORT_DISCONNECTED);
+            return ST_PORT_DISCONNECTED;
+        }
         ws->peer->pending_connects[mid] = ws->ch;
         ws->connect_mid = mid;
         ws->peer->queue(std::move(req));
@@ -959,6 +1253,7 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
                     ws->peer->pending_connects.erase(mid);
                     ws->connect_mid = 0;
                 }
+                tt_alpc::port_erase_msg_token(ws->peer.get(), mid);
                 trace_lpc_fail(ST_PORT_DISCONNECTED);
                 return ST_PORT_DISCONNECTED;
             }
@@ -1011,7 +1306,7 @@ static WINAPI NTSTATUS tt_NtListenPort(HANDLE port_h, PORT_MESSAGE_ *conn_req)
     bool want_msg64 = init_hdr.u1.s1.TotalLength >= sizeof(tt_alpc::PORT_MESSAGE64_);
 #endif
     std::shared_ptr<PortChannel> srv;
-    if (NTSTATUS st = get_port_chan(port_h, true, false, srv)) return st;
+    if (NTSTATUS st = get_port_checked(port_h, true, false, PORT_CONNECT, srv)) return st;
     auto *ws = new (std::nothrow) PortWaitState();
     if (!ws) return ST_NO_MEMORY;
     ws->ch = std::move(srv);
@@ -1066,6 +1361,7 @@ static WINAPI NTSTATUS tt_NtAcceptConnectPort(HANDLE *out, ULONG_PTR port_ctx, P
             pthread_mutex_unlock(&p->mu);
         }
     }
+    if (srv) tt_alpc::port_erase_msg_token(srv.get(), hdr.MessageId);
     if (!client_ch) return ST_INVALID_PARAMETER;
 
     auto reject_client = [&] {
@@ -1119,7 +1415,7 @@ static WINAPI NTSTATUS tt_NtCompleteConnectPort(HANDLE port_h)
 {
     port_drain_retired();
     std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_chan(port_h, false, true, ch)) return st;
+    if (NTSTATUS st = get_port_checked(port_h, false, true, PORT_CONNECT, ch)) return st;
     std::shared_ptr<PortChannel> peer;
     pthread_mutex_lock(&ch->mu);
     peer = ch->peer.lock();
@@ -1139,7 +1435,7 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
     if (!probe_rd(req_msg, sizeof *req_msg, &st)) return st;
     if (!probe_wr(reply_msg, sizeof *reply_msg, &st)) return st;
     std::shared_ptr<PortChannel> ch;
-    if ((st = get_port_chan(port_h, false, true, ch))) return st;
+    if ((st = get_port_checked(port_h, false, true, PORT_CONNECT, ch))) return st;
     PortMsg m;
     if ((st = copy_port_msg_in(req_msg, ch->max_msg_len, m))) return st;
     ULONG mid = __atomic_fetch_add(&g_next_msg_id, 1, __ATOMIC_RELAXED);
@@ -1162,8 +1458,12 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
         target = psrv ? psrv : peer;
     }
 
+    void *mtok = tt_alpc::port_capture_for_channel(ch.get());
+    if (!mtok) return ST_NO_MEMORY;
+    if (!tt_alpc::port_record_msg_token(target.get(), mid, m.hdr.ClientId, mtok)) return ST_NO_MEMORY;
+
     auto *ws = new (std::nothrow) PortWaitState();
-    if (!ws) return ST_NO_MEMORY;
+    if (!ws) { tt_alpc::port_erase_msg_token(target.get(), mid); return ST_NO_MEMORY; }
     ws->ch = std::move(ch);
     ws->peer = std::move(target);
     PortWaitGuard wg(ws);
@@ -1183,6 +1483,7 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
         }
     }
     if (gone) {
+        tt_alpc::port_erase_msg_token(ws->peer.get(), mid);
         tt::ScopedLock clk(ws->ch->mu);
         ws->ch->stop_waiting(mid);
         ws->reply_mid = 0;
@@ -1208,6 +1509,7 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
                 ws->peer->pending_replies.erase(mid);   /* (our own side went: the server's entry would stay) */
                 ws->reply_mid = 0;
             }
+            tt_alpc::port_erase_msg_token(ws->peer.get(), mid);
             return ST_PORT_DISCONNECTED;
         }
         tt_cond_wait_look(&ws->ch->cv, &ws->ch->mu);
@@ -1220,7 +1522,7 @@ static WINAPI NTSTATUS tt_NtReplyPort(HANDLE port_h, PORT_MESSAGE_ *reply_msg)
     NTSTATUS pst = 0;
     if (!probe_rd(reply_msg, sizeof *reply_msg, &pst)) return pst;
     std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_chan(port_h, true, true, ch)) return st;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
     PortMsg m;
     if (NTSTATUS st = copy_port_msg_in(reply_msg, ch->max_msg_len, m)) return st;
     m.hdr.u2.s2.Type = LPC_REPLY;
@@ -1240,6 +1542,8 @@ static WINAPI NTSTATUS tt_NtReplyPort(HANDLE port_h, PORT_MESSAGE_ *reply_msg)
         srv->pending_replies.erase(m.hdr.MessageId);
         pthread_mutex_unlock(&srv->mu);
     }
+    tt_alpc::port_erase_msg_token(ch.get(), m.hdr.MessageId);
+    if (srv) tt_alpc::port_erase_msg_token(srv.get(), m.hdr.MessageId);
     if (!target) return ST_PORT_DISCONNECTED;
     pthread_mutex_lock(&target->mu);
     if (target->disconnected) { pthread_mutex_unlock(&target->mu); return ST_PORT_DISCONNECTED; }
@@ -1266,7 +1570,7 @@ static WINAPI NTSTATUS tt_NtReplyWaitReceivePortEx(HANDLE port_h, ULONG_PTR *por
         has_deadline = nt_timeout_to_mono(tv, deadline);
     }
     std::shared_ptr<PortChannel> ch;
-    if ((st = get_port_chan(port_h, true, true, ch))) return st;
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     if (reply_msg) {
         if (NTSTATUS rst = tt_NtReplyPort(port_h, reply_msg)) return rst;
     }
@@ -1285,6 +1589,7 @@ static WINAPI NTSTATUS tt_NtReplyWaitReceivePortEx(HANDLE port_h, ULONG_PTR *por
         m = std::move(ws->ch->inbox.front());
         ws->ch->inbox.pop_front();
     }
+    tt_alpc::port_on_msg_received(ws->ch.get(), m.hdr.MessageId, m.hdr.u2.s2.Type == LPC_DATAGRAM);
 
     if (port_ctx_out && !tt_poke_copy(port_ctx_out, &m.port_context, sizeof m.port_context))
         return ST_ACCESS_VIOLATION;
@@ -1296,16 +1601,37 @@ static WINAPI NTSTATUS tt_NtReplyWaitReceivePort(HANDLE port_h, ULONG_PTR *port_
     return tt_NtReplyWaitReceivePortEx(port_h, port_ctx_out, reply_msg, recv_msg, nullptr);
 }
 
-static WINAPI NTSTATUS tt_NtImpersonateClientOfPort(HANDLE port_h, PORT_MESSAGE_ *msg)
+static NTSTATUS port_impersonate_client(HANDLE port_h, PORT_MESSAGE_ *msg, bool alpc)
 {
     NTSTATUS st = 0;
     if (!probe_rd(msg, sizeof *msg, &st)) return st;
+    PORT_MESSAGE_ mhdr{};
+    if (!tt_peek_copy(&mhdr, msg, sizeof mhdr)) return ST_ACCESS_VIOLATION;
+    ULONG mid = mhdr.MessageId;
+    CLIENT_ID_ cid = mhdr.ClientId;
+#if !TT_64
+    USHORT dlen = mhdr.u1.s1.DataLength, tlen = mhdr.u1.s1.TotalLength;
+    if (tlen >= sizeof(tt_alpc::PORT_MESSAGE64_) && tlen - sizeof(tt_alpc::PORT_MESSAGE64_) == dlen) {
+        if (!probe_rd(msg, sizeof(tt_alpc::PORT_MESSAGE64_), &st)) return st;
+        tt_alpc::PORT_MESSAGE64_ h64{};
+        if (!tt_peek_copy(&h64, msg, sizeof h64)) return ST_ACCESS_VIOLATION;
+        mid = h64.MessageId;
+        cid = { (HANDLE)(uintptr_t)h64.UniqueProcess, (HANDLE)(uintptr_t)h64.UniqueThread };
+    }
+#endif
     std::shared_ptr<PortChannel> ch;
-    if ((st = get_port_chan(port_h, true, true, ch))) return st;
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
+    void *tok = tt_alpc::port_lookup_msg_token(ch, mid, cid);
+    if (!tok) return (alpc || ch->is_alpc) ? ST_INVALID_MESSAGE : ST_REPLY_MESSAGE_MISMATCH;
     KeepLastError keep;
-    typedef BOOL (WINAPI *imp_t)(int);
-    auto fn = (imp_t)tt_builtin_lookup("advapi32", "ImpersonateSelf");
-    return (fn && fn(2 /* SecurityImpersonation */)) ? ST_OK : ST_ACCESS_DENIED;
+    BOOL ok = tt_sec_impersonate_token(tok);
+    tt_sec_release_pipe_token(tok);
+    return ok ? ST_OK : ST_NO_MEMORY;
+}
+
+static WINAPI NTSTATUS tt_NtImpersonateClientOfPort(HANDLE port_h, PORT_MESSAGE_ *msg)
+{
+    return port_impersonate_client(port_h, msg, false);
 }
 
 static WINAPI NTSTATUS tt_NtReadRequestData(HANDLE port_h, PORT_MESSAGE_ *msg, ULONG data_idx, void *buf, ULONG len, ULONG *ret_len)
@@ -1316,8 +1642,8 @@ static WINAPI NTSTATUS tt_NtReadRequestData(HANDLE port_h, PORT_MESSAGE_ *msg, U
     if (len && !probe_wr(buf, len, &st)) return st;
     if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
     std::shared_ptr<PortChannel> ch;
-    if ((st = get_port_chan(port_h, true, true, ch))) return st;
-    if (ret_len) { ULONG z = 0; memcpy(ret_len, &z, sizeof z); }
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
+    if (ret_len) { ULONG z = 0; if (!tt_poke_copy(ret_len, &z, sizeof z)) return ST_ACCESS_VIOLATION; }
     return ST_INVALID_PARAMETER;
 }
 
@@ -1329,8 +1655,8 @@ static WINAPI NTSTATUS tt_NtWriteRequestData(HANDLE port_h, PORT_MESSAGE_ *msg, 
     if (len && !probe_rd(buf, len, &st)) return st;
     if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
     std::shared_ptr<PortChannel> ch;
-    if ((st = get_port_chan(port_h, true, true, ch))) return st;
-    if (ret_len) { ULONG z = 0; memcpy(ret_len, &z, sizeof z); }
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
+    if (ret_len) { ULONG z = 0; if (!tt_poke_copy(ret_len, &z, sizeof z)) return ST_ACCESS_VIOLATION; }
     return ST_INVALID_PARAMETER;
 }
 
@@ -1344,7 +1670,7 @@ static uint32_t g_term_count;
 static WINAPI NTSTATUS tt_NtRegisterThreadTerminatePort(HANDLE port_h)
 {
     std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_chan(port_h, true, true, ch)) return st;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
     uint64_t created = 0, ft[3];   /* FILETIMEs */
     typedef WINAPI BOOL (*times_fn)(HANDLE, uint64_t *, uint64_t *, uint64_t *, uint64_t *);
     times_fn times = (times_fn)tt_builtin_lookup("kernel32", "GetThreadTimes");
@@ -1447,18 +1773,21 @@ static WINAPI NTSTATUS tt_NtAlpcAcceptConnectPort(HANDLE *out, HANDLE conn_port,
     if (!tt_alpc::read_oa_name_impl(oa, oa_copy, unused, has_unused, &st, true, true)) return st;
     if (port_attr && !probe_rd(port_attr, sizeof *port_attr, &st)) return st;
     std::shared_ptr<PortChannel> srv;
-    if ((st = get_port_chan(conn_port, true, false, srv))) return st;
+    if ((st = get_port_checked(conn_port, true, false, PORT_CONNECT, srv))) return st;
     PortMsg req{};
     if ((st = copy_port_msg_in(conn_req, srv->max_msg_len, req))) return st;
 
     std::shared_ptr<PortChannel> client_ch;
+    bool found_conn = false;
     pthread_mutex_lock(&srv->mu);
     auto it = srv->pending_connects.find(req.hdr.MessageId);
     if (it != srv->pending_connects.end()) {
+        found_conn = true;
         client_ch = it->second.lock();
         srv->pending_connects.erase(it);
     }
     pthread_mutex_unlock(&srv->mu);
+    if (found_conn) tt_alpc::port_erase_msg_token(srv.get(), req.hdr.MessageId);
     if (!client_ch) return ST_INVALID_PARAMETER;
 
     auto reject_client = [&] {
@@ -1472,8 +1801,7 @@ static WINAPI NTSTATUS tt_NtAlpcAcceptConnectPort(HANDLE *out, HANDLE conn_port,
     if (!accept) {
         reject_client();
         HANDLE nul = nullptr;
-        memcpy(out, &nul, sizeof nul);
-        return ST_OK;
+        return tt_poke_copy(out, &nul, sizeof nul) ? ST_OK : ST_ACCESS_VIOLATION;
     }
 
     auto server_comm = tt::try_make_shared<PortChannel>();
@@ -1517,7 +1845,7 @@ static WINAPI NTSTATUS tt_NtAlpcDisconnectPort(HANDLE port_h, ULONG flags)
     (void)flags;
     port_drain_retired();
     std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_chan(port_h, true, true, ch)) return st;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
     port_disconnect_channel(ch);
     return ST_OK;
 }
@@ -1546,7 +1874,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
         return st;
     }
     std::shared_ptr<PortChannel> ch;
-    if ((st = get_port_chan(port_h, true, true, ch))) return st;
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
     PortWaitState *ws = nullptr;
     PortWaitGuard wg;
     if (recv_msg) {
@@ -1581,6 +1909,8 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 srv->pending_replies.erase(m.hdr.MessageId);
                 pthread_mutex_unlock(&srv->mu);
             }
+            tt_alpc::port_erase_msg_token(chp, m.hdr.MessageId);
+            if (srv) tt_alpc::port_erase_msg_token(srv.get(), m.hdr.MessageId);
             if (!rtarget) return ST_PORT_DISCONNECTED;
             m.hdr.u2.s2.Type = LPC_REPLY;
             pthread_mutex_lock(&rtarget->mu);
@@ -1619,6 +1949,9 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
             m.hdr.ClientId = current_cid();
             m.hdr.MessageId = sent_mid;
             m.reply_chan = ws ? ws->ch : ch;
+            void *mtok = tt_alpc::port_capture_for_channel(chp);
+            if (!mtok) return ST_NO_MEMORY;
+            if (!tt_alpc::port_record_msg_token(tp, sent_mid, m.hdr.ClientId, mtok)) return ST_NO_MEMORY;
             bool wait = sync_req && recv_msg;   /* (no receive buffer: nobody reads the reply) */
             if (wait) {   /* before the request goes: the reply may come at once */
                 tt::ScopedLock clk(ws->ch->mu);
@@ -1629,6 +1962,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 tt::ScopedLock tlk(tp->mu);
                 if (tp->disconnected) {
                     tlk.unlock();
+                    tt_alpc::port_erase_msg_token(tp, sent_mid);
                     if (wait) {
                         tt::ScopedLock clk(ws->ch->mu);
                         ws->ch->stop_waiting(sent_mid);
@@ -1683,9 +2017,12 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 ws->ch->stop_waiting(sent_mid);
                 clk.unlock();
                 if (ws->peer) {
-                    tt::ScopedLock tlk(ws->peer->mu);
-                    ws->peer->pending_replies.erase(sent_mid);   /* (our own side went: the server's entry would stay) */
-                    ws->reply_mid = 0;
+                    {
+                        tt::ScopedLock tlk(ws->peer->mu);
+                        ws->peer->pending_replies.erase(sent_mid);   /* (our own side went: the server's entry would stay) */
+                        ws->reply_mid = 0;
+                    }
+                    tt_alpc::port_erase_msg_token(ws->peer.get(), sent_mid);
                 } else {
                     ws->reply_mid = 0;
                 }
@@ -1696,9 +2033,12 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                 ws->ch->stop_waiting(sent_mid);   /* a reply after this is refused, not kept */
                 clk.unlock();
                 if (ws->peer) {
-                    tt::ScopedLock tlk(ws->peer->mu);
-                    ws->peer->pending_replies.erase(sent_mid);
-                    ws->reply_mid = 0;
+                    {
+                        tt::ScopedLock tlk(ws->peer->mu);
+                        ws->peer->pending_replies.erase(sent_mid);
+                        ws->reply_mid = 0;
+                    }
+                    tt_alpc::port_erase_msg_token(ws->peer.get(), sent_mid);
                 } else {
                     ws->reply_mid = 0;
                 }
@@ -1731,6 +2071,8 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
             ws->ch->inbox.push_front(std::move(m));
             pthread_cond_broadcast(&ws->ch->cv);
         }
+    } else if (cst == ST_OK) {
+        tt_alpc::port_on_msg_received(ws->ch.get(), m.hdr.MessageId, m.hdr.u2.s2.Type == LPC_DATAGRAM);
     }
     return cst;
 }
@@ -1738,7 +2080,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
 static WINAPI NTSTATUS tt_NtAlpcImpersonateClientOfPort(HANDLE port_h, PORT_MESSAGE_ *msg, void *reserved)
 {
     (void)reserved;
-    return tt_NtImpersonateClientOfPort(port_h, msg);
+    return port_impersonate_client(port_h, msg, true);
 }
 
 /* ================================================================== Transactions / Object / PrivateNamespace */
@@ -1766,15 +2108,16 @@ static WINAPI NTSTATUS tt_NtSetInformationObject(HANDLE h, ULONG info_class, voi
     if (info_class != 4 /* ObjectHandleFlagInformation */) return ST_INVALID_INFO_CLASS;
     if (len != 2) return ST_INFO_LENGTH_MISMATCH;
     if (!probe_rd(info, 2, &st)) return st;
-    if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref r = tt::handle(h, 0);
-    /* Windows ObSetHandleAttributes returns STATUS_ACCESS_DENIED when ExChangeHandle fails to find the handle. */
-    if (!r) return ST_ACCESS_DENIED;
     BYTE flags[2] = {};
-    memcpy(flags, info, 2);
-    uint8_t val = (flags[0] ? 1u : 0u) | (flags[1] ? 2u : 0u);
-    tt_handle_set_flags(h, 3, val);
-    return ST_OK;
+    if (!tt_peek_copy(flags, info, 2)) return ST_ACCESS_VIOLATION;
+    if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
+    KeepLastError keep;
+    typedef BOOL (WINAPI *shi_t)(HANDLE, DWORD, DWORD);
+    static void *shi_slot = nullptr;
+    auto shi = (shi_t)tt_cached_builtin(&shi_slot, "kernel32", "SetHandleInformation");
+    DWORD val = (flags[0] ? 1u : 0u) | (flags[1] ? 2u : 0u);
+    /* Windows ObSetHandleAttributes returns STATUS_ACCESS_DENIED when ExChangeHandle fails to find the handle. */
+    return (shi && shi(h, 3u, val)) ? ST_OK : ST_ACCESS_DENIED;
 }
 
 /* private namespaces (shobj.cpp keeps them, kernel32's CreatePrivateNamespace too): the boundary descriptor is
