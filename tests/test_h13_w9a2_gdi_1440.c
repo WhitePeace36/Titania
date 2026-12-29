@@ -10,8 +10,8 @@
  *   - H13D-11: msctf.cpp SEH unwind COM refcount & BSTR leak guards in KeystrokeMgr::KeyDown,
  *              CompositionImpl::terminate_now, and PropertyStore::Load (Unserialize).
  *   - H13D-16: NtGdiMakeFontDir rejects len > W32_MAX_FONT_PATH_CHARS * 2 before allocating.
- *   - H13D-17: CategoryMgr::FindClosestCategory & FilterMapper2::EnumMatchingFilters reject excessive
- *              counts with E_INVALIDARG; AddFontMemResourceEx works without throwing std::vector.
+ *   - H13D-17: CategoryMgr::FindClosestCategory & FilterMapper2::EnumMatchingFilters handle >65536 / >4096
+ *              entries without artificial caps while rejecting overflow/unreadable arrays; AddFontMemResourceEx works without throwing std::vector.
  *   - H13D-18: Smoke test PullSplitterFilter, AviDestFilter, DVDNavigatorFilter creation with nothrow pins.
  *   - H13D-19: dshow_classes.cpp SEH unwind COM refcount leak guards in FileWriterPersistStream::Load/Save
  *              and MediaDetImpl::scan_filter_streams (put_Filter).
@@ -1178,7 +1178,7 @@ static void test_h13d_17_caps(void)
         ITfCategoryMgr_Release(cm);
     }
 
-    /* DirectShow IFilterMapper2::EnumMatchingFilters cap (> 4096) */
+    /* DirectShow IFilterMapper2::EnumMatchingFilters handles > 4096 without artificial cap while rejecting overflow / unreadable arrays */
     IFilterMapper2 *fm = NULL;
     hr = CoCreateInstance(&CLSID_FilterMapper2, NULL, CLSCTX_INPROC_SERVER, &IID_IFilterMapper2, (void **)&fm);
     CHECK(hr == S_OK && fm, "H13D-17: create IFilterMapper2 hr=%#lx", (unsigned long)hr);
@@ -1187,17 +1187,48 @@ static void test_h13d_17_caps(void)
         GUID *types = (GUID *)calloc((size_t)over * 2u, sizeof(GUID));
         CHECK(types != NULL, "H13D-17: alloc types array");
         if (types) {
-            IEnumMoniker *en = (IEnumMoniker *)(uintptr_t)0x1;
+            IEnumMoniker *en = NULL;
             hr = IFilterMapper2_EnumMatchingFilters(fm, &en, 0, FALSE, 0, FALSE, over, types, NULL, NULL,
                                                     FALSE, FALSE, 0, NULL, NULL, NULL);
-            CHECK(hr == E_INVALIDARG && en == NULL,
-                  "H13D-17: EnumMatchingFilters(cInputTypes=4097) expected E_INVALIDARG, got %#lx", (unsigned long)hr);
+            CHECK(hr == S_OK && en != NULL,
+                  "H13D-17: EnumMatchingFilters(cInputTypes=4097) expected S_OK, got %#lx", (unsigned long)hr);
+            if (en) IEnumMoniker_Release(en);
+
+            en = NULL;
+            hr = IFilterMapper2_EnumMatchingFilters(fm, &en, 0, FALSE, 0, FALSE, 0, NULL, NULL, NULL,
+                                                    FALSE, FALSE, over, types, NULL, NULL);
+            CHECK(hr == S_OK && en != NULL,
+                  "H13D-17: EnumMatchingFilters(cOutputTypes=4097) expected S_OK, got %#lx", (unsigned long)hr);
+            if (en) IEnumMoniker_Release(en);
+
+            en = (IEnumMoniker *)(uintptr_t)0x1;
+            hr = IFilterMapper2_EnumMatchingFilters(fm, &en, 0, FALSE, 0, FALSE, 0x20000000u, types, NULL, NULL,
+                                                    FALSE, FALSE, 0, NULL, NULL, NULL);
+            CHECK((hr == E_POINTER || hr == E_INVALIDARG) && en == NULL,
+                  "H13D-17: EnumMatchingFilters(cInputTypes=0x20000000) expected E_POINTER/E_INVALIDARG, got %#lx", (unsigned long)hr);
 
             en = (IEnumMoniker *)(uintptr_t)0x1;
             hr = IFilterMapper2_EnumMatchingFilters(fm, &en, 0, FALSE, 0, FALSE, 0, NULL, NULL, NULL,
-                                                    FALSE, FALSE, over, types, NULL, NULL);
-            CHECK(hr == E_INVALIDARG && en == NULL,
-                  "H13D-17: EnumMatchingFilters(cOutputTypes=4097) expected E_INVALIDARG, got %#lx", (unsigned long)hr);
+                                                    FALSE, FALSE, 0x20000000u, types, NULL, NULL);
+            CHECK((hr == E_POINTER || hr == E_INVALIDARG) && en == NULL,
+                  "H13D-17: EnumMatchingFilters(cOutputTypes=0x20000000) expected E_POINTER/E_INVALIDARG, got %#lx", (unsigned long)hr);
+
+            GUID *noacc = (GUID *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+            CHECK(noacc != NULL, "H13D-17: alloc PAGE_NOACCESS");
+            if (noacc) {
+                en = (IEnumMoniker *)(uintptr_t)0x1;
+                hr = IFilterMapper2_EnumMatchingFilters(fm, &en, 0, FALSE, 0, FALSE, 1, noacc, NULL, NULL,
+                                                        FALSE, FALSE, 0, NULL, NULL, NULL);
+                CHECK((hr == E_POINTER || hr == E_INVALIDARG) && en == NULL,
+                      "H13D-17: EnumMatchingFilters(cInputTypes=1, PAGE_NOACCESS) expected E_POINTER/E_INVALIDARG, got %#lx", (unsigned long)hr);
+
+                en = (IEnumMoniker *)(uintptr_t)0x1;
+                hr = IFilterMapper2_EnumMatchingFilters(fm, &en, 0, FALSE, 0, FALSE, 0, NULL, NULL, NULL,
+                                                        FALSE, FALSE, 1, noacc, NULL, NULL);
+                CHECK((hr == E_POINTER || hr == E_INVALIDARG) && en == NULL,
+                      "H13D-17: EnumMatchingFilters(cOutputTypes=1, PAGE_NOACCESS) expected E_POINTER/E_INVALIDARG, got %#lx", (unsigned long)hr);
+                VirtualFree(noacc, 0, MEM_RELEASE);
+            }
 
             en = NULL;
             hr = IFilterMapper2_EnumMatchingFilters(fm, &en, 0, FALSE, 0, FALSE, 1, types, NULL, NULL,

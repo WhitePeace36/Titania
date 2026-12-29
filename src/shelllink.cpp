@@ -17,12 +17,14 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/locked_copy.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/file_save.h"
 #include "util/unwind_undo.h"
+#include <climits>
 
 extern void tt_shortcuts_changed(const WCHAR *path);   /* shortcuts.cpp */
 extern void *tt_pidl_from_path(const WCHAR *path);      /* shell32_pidl.cpp: an item ID list for any path */
@@ -361,11 +363,10 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(*piid))) return E_INVALIDARG;
-        GUID id = *piid;
+        GUID id{};
+        if (!piid || !tt_probe_peek_copy(&id, piid, sizeof id)) return E_INVALIDARG;
         void *r = nullptr;
         if (id == IID_IUnknown || id == IID_IShellLinkW_) r = static_cast<IShellLinkW_ *>(this);
         else if (id == IID_IShellLinkA_) r = static_cast<IShellLinkA_ *>(&a);
@@ -374,9 +375,17 @@ public:
         else if (id == IID_IShellLinkDataList_) r = static_cast<IShellLinkDataList_ *>(&dl);
         else if (id == IID_IPropertyStore_) r = static_cast<IPropertyStore_sl *>(&props);
         else if (id == IID_IResolveShellLink) r = static_cast<IResolveShellLink *>(&rsl);
-        if (!r) return tt_com_qi_ftm(static_cast<IShellLinkW_ *>(this), id, out);
+        if (!r) {
+            void *ftm = nullptr;
+            HRESULT hr = tt_com_qi_ftm(static_cast<IShellLinkW_ *>(this), id, &ftm);
+            if (hr >= 0 && !tt_probe_poke_copy(out, &ftm, sizeof ftm)) {
+                static_cast<tt::IUnknown *>(ftm)->Release();
+                return E_POINTER;
+            }
+            return hr;
+        }
         AddRef();
-        *out = r;
+        if (!tt_probe_poke_copy(out, &r, sizeof r)) { Release(); return E_POINTER; }
         return S_OK;
     }
 
@@ -439,7 +448,9 @@ public:
         std::vector<uint8_t> idcopy;
         if (!fs) {
             if (!tt_mem_readable(pidl, sz)) return E_INVALIDARG;
-            idcopy.assign((const uint8_t *)pidl, (const uint8_t *)pidl + sz);
+            if (!tt::try_vec_grow(idcopy, sz)) return E_OUTOFMEMORY;
+            idcopy.resize(sz);
+            if (!tt_peek_copy(idcopy.data(), pidl, sz)) return E_INVALIDARG;
         }
         tt::ScopedLock g(lock);
         l.env_target.clear();
@@ -469,13 +480,25 @@ public:
     HRESULT WINAPI GetDescription(WCHAR *s, int cch) override { return str_get(l.desc, s, cch); }
     HRESULT WINAPI SetDescription(const WCHAR *s) override { return str_set(l.desc, s, INFOTIPSIZE - 1); }
     HRESULT WINAPI GetWorkingDirectory(WCHAR *s, int cch) override { return str_get(l.workdir, s, cch); }
-    HRESULT WINAPI SetWorkingDirectory(const WCHAR *s) override { return str_set(l.workdir, s, 1023); }
+    HRESULT WINAPI SetWorkingDirectory(const WCHAR *s) override { return str_set(l.workdir, s, 0xFFFF); }
     HRESULT WINAPI GetArguments(WCHAR *s, int cch) override { return str_get(l.args, s, cch); }
     HRESULT WINAPI SetArguments(const WCHAR *s) override { return str_set(l.args, s, 0xFFFF); }
-    HRESULT WINAPI GetHotkey(WORD *k) override { if (!k) return E_INVALIDARG; *k = l.hotkey; return S_OK; }
-    HRESULT WINAPI SetHotkey(WORD k) override { l.hotkey = k; dirty = true; return S_OK; }
-    HRESULT WINAPI GetShowCmd(int *c) override { if (!c) return E_INVALIDARG; *c = l.show; return S_OK; }
-    HRESULT WINAPI SetShowCmd(int c) override { l.show = c; dirty = true; return S_OK; }
+    HRESULT WINAPI GetHotkey(WORD *k) override
+    {
+        if (!k || !tt_mem_writable(k, sizeof *k)) return E_INVALIDARG;
+        WORD v;
+        { tt::ScopedLock g(lock); v = l.hotkey; }
+        return tt_poke_copy(k, &v, sizeof v) ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI SetHotkey(WORD k) override { tt::ScopedLock g(lock); l.hotkey = k; dirty = true; return S_OK; }
+    HRESULT WINAPI GetShowCmd(int *c) override
+    {
+        if (!c || !tt_mem_writable(c, sizeof *c)) return E_INVALIDARG;
+        int v;
+        { tt::ScopedLock g(lock); v = l.show; }
+        return tt_poke_copy(c, &v, sizeof v) ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI SetShowCmd(int c) override { tt::ScopedLock g(lock); l.show = c; dirty = true; return S_OK; }
     HRESULT WINAPI GetIconLocation(WCHAR *s, int cch, int *idx) override
     {
         if (!s || !idx || cch < 0 || (cch && !tt_mem_writable(s, (size_t)cch * sizeof(WCHAR))) || !tt_mem_writable(idx, sizeof *idx)) return E_INVALIDARG;
@@ -487,7 +510,7 @@ public:
             idx_copy = l.icon_index;
         }
         copy_out(s, cch, icon_copy);
-        *idx = idx_copy;
+        if (!tt_probe_poke_copy(idx, &idx_copy, sizeof idx_copy)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI SetIconLocation(const WCHAR *s, int idx) override
@@ -502,7 +525,7 @@ public:
         dirty = true;
         return S_OK;
     }
-    HRESULT WINAPI SetRelativePath(const WCHAR *s, DWORD) override { return str_set(l.relpath, s, 1023); }
+    HRESULT WINAPI SetRelativePath(const WCHAR *s, DWORD) override { return str_set(l.relpath, s, 0xFFFF); }
     HRESULT WINAPI Resolve(HWND, DWORD) override
     {
         tt::ScopedLock g(lock);
@@ -610,10 +633,12 @@ template <class I> HRESULT WINAPI TearOff<I>::QueryInterface(const GUID &iid, vo
 HRESULT WINAPI DataList::AddDataBlock(void *block)
 {
     DWORD n = 0;
-    if (!block || !tt_mem_readable(block, 8)) return E_INVALIDARG;
-    memcpy(&n, block, 4);
-    if (n < 8 || n > 0xFFFF || !tt_mem_readable(block, n)) return E_INVALIDARG;
-    std::vector<uint8_t> b((const uint8_t *)block, (const uint8_t *)block + n);   /* read before the lock: a page that goes away meanwhile is the program's fault */
+    if (!block || !tt_peek_copy(&n, block, 4)) return E_INVALIDARG;
+    if (n < 8 || !tt_mem_readable(block, n)) return E_INVALIDARG;
+    std::vector<uint8_t> b;
+    if (!tt::try_vec_grow(b, n)) return E_OUTOFMEMORY;
+    b.resize(n);
+    if (!tt_peek_copy(b.data(), block, n)) return E_INVALIDARG;
     memcpy(b.data(), &n, 4);
     tt::ScopedLock g(o->lock);
     if (!tt_lnk_set_block(o->l, b.data(), n)) return E_FAIL;
@@ -668,28 +693,44 @@ template <class I> ULONG WINAPI TearOff<I>::Release() { return o->Release(); }
 /* ---- IShellLinkA: the W methods with ANSI code page strings ---- */
 HRESULT WINAPI LinkA::GetPath(char *file, int cch, FIND_DATAA *fd, DWORD flags)
 {
-    if (!file || cch < 0) return E_INVALIDARG;
-    WCHAR w[1024];
+    if (!file || cch < 0 || (cch && !tt_mem_writable(file, (size_t)cch))) return E_INVALIDARG;
+    if (fd && !tt_mem_writable(fd, sizeof *fd)) return E_INVALIDARG;
+    size_t want = 1024;
+    {
+        tt::ScopedLock g(o->lock);
+        size_t p = (flags & SLGP_RAWPATH) && !o->l.env_target.empty() ? o->l.env_target.size() : o->l.path.size();
+        if (p + 1 > want) want = p + 1;
+    }
+    if (want > (size_t)INT_MAX) want = (size_t)INT_MAX;
+    std::vector<WCHAR> w;
+    if (!tt::try_vec_grow(w, want)) return E_OUTOFMEMORY;
+    w.resize(want, 0);
     FIND_DATAW fw;
-    HRESULT hr = o->GetPath(w, 1024, fd ? &fw : nullptr, flags);
-    to_a(file, cch, w);   /* cut short without an error, unlike the W method */
+    HRESULT hr = o->GetPath(w.data(), (int)w.size(), fd ? &fw : nullptr, flags);
+    to_a(file, cch, w.data());   /* cut short without an error, unlike the W method */
     if (fd) {
-        memset(fd, 0, sizeof *fd);
-        fd->attrs = fw.attrs; fd->ct = fw.ct; fd->at = fw.at; fd->wt = fw.wt; fd->size_hi = fw.size_hi; fd->size_lo = fw.size_lo;
-        to_a(fd->name, 260, fw.name);
+        FIND_DATAA fa{};
+        fa.attrs = fw.attrs; fa.ct = fw.ct; fa.at = fw.at; fa.wt = fw.wt; fa.size_hi = fw.size_hi; fa.size_lo = fw.size_lo;
+        to_a(fa.name, 260, fw.name);
+        if (!tt_probe_poke_copy(fd, &fa, sizeof fa)) return E_INVALIDARG;
     }
     return hr;
 }
 HRESULT WINAPI LinkA::GetIDList(void **pidl) { return o->GetIDList(pidl); }
 HRESULT WINAPI LinkA::SetIDList(const void *pidl) { return o->SetIDList(pidl); }
-#define A_GET(m) HRESULT WINAPI LinkA::m(char *s, int cch) { if (!s) return E_INVALIDARG; std::vector<WCHAR> w(INFOTIPSIZE * 2); HRESULT hr = o->m(w.data(), INFOTIPSIZE * 2); to_a(s, cch, w.data()); return hr; }
+#define A_GET(m, field) HRESULT WINAPI LinkA::m(char *s, int cch) { \
+    if (!s || cch < 0 || (cch && !tt_mem_writable(s, (size_t)cch))) return E_INVALIDARG; \
+    to_a(s, cch, tt::locked_copy(o->lock, o->l.field)); \
+    return S_OK; \
+}
 #define A_SET(m) HRESULT WINAPI LinkA::m(const char *s) { if (!s) return o->m(nullptr); tt_wstr w = from_a(s); return o->m(w.c_str()); }
-A_GET(GetDescription) A_SET(SetDescription)
-A_GET(GetWorkingDirectory) A_SET(SetWorkingDirectory)
+A_GET(GetDescription, desc) A_SET(SetDescription)
+A_GET(GetWorkingDirectory, workdir) A_SET(SetWorkingDirectory)
 A_SET(SetArguments)
 HRESULT WINAPI LinkA::GetArguments(char *s, int cch)
 {
-    if (!s) return E_INVALIDARG;
+    /* keep off-lock guest AV on unwritable s for Win11 parity (test_locked_reads_1440) */
+    if (!s || cch < 0) return E_INVALIDARG;
     to_a(s, cch, tt::locked_copy(o->lock, o->l.args));
     return S_OK;
 }
@@ -699,10 +740,21 @@ HRESULT WINAPI LinkA::GetShowCmd(int *c) { return o->GetShowCmd(c); }
 HRESULT WINAPI LinkA::SetShowCmd(int c) { return o->SetShowCmd(c); }
 HRESULT WINAPI LinkA::GetIconLocation(char *s, int cch, int *idx)
 {
-    if (!s || !idx) return E_INVALIDARG;
-    WCHAR w[1024];
-    HRESULT hr = o->GetIconLocation(w, 1024, idx);
-    to_a(s, cch, w);
+    if (!s || !idx || cch < 0 || (cch && !tt_mem_writable(s, (size_t)cch)) || !tt_mem_writable(idx, sizeof *idx)) return E_INVALIDARG;
+    size_t want = 1024;
+    {
+        tt::ScopedLock g(o->lock);
+        size_t n = o->l.icon_env.empty() ? o->l.icon.size() : o->l.icon_env.size();
+        if (n + 1 > want) want = n + 1;
+    }
+    if (want > (size_t)INT_MAX) want = (size_t)INT_MAX;
+    std::vector<WCHAR> w;
+    if (!tt::try_vec_grow(w, want)) return E_OUTOFMEMORY;
+    w.resize(want, 0);
+    int idx_local = 0;
+    HRESULT hr = o->GetIconLocation(w.data(), (int)w.size(), &idx_local);
+    to_a(s, cch, w.data());
+    if (hr >= 0 && !tt_probe_poke_copy(idx, &idx_local, sizeof idx_local)) return E_INVALIDARG;
     return hr;
 }
 HRESULT WINAPI LinkA::SetIconLocation(const char *s, int idx) { tt_wstr w = from_a(s); return o->SetIconLocation(s ? w.c_str() : nullptr, idx); }
@@ -737,8 +789,8 @@ HRESULT WINAPI ResolveLink::ResolveShellLink(tt::IUnknown *punk, HWND hwnd, DWOR
 }
 
 /* ---- IPersistFile ---- */
-HRESULT WINAPI PersistFile::GetClassID(GUID *c) { if (!c) return E_POINTER; *c = CLSID_ShellLink_; return S_OK; }
-HRESULT WINAPI PersistFile::IsDirty() { return o->dirty ? S_OK : S_FALSE; }
+HRESULT WINAPI PersistFile::GetClassID(GUID *c) { if (!c || !tt_poke_copy(c, &CLSID_ShellLink_, sizeof CLSID_ShellLink_)) return E_POINTER; return S_OK; }
+HRESULT WINAPI PersistFile::IsDirty() { tt::ScopedLock g(o->lock); return o->dirty ? S_OK : S_FALSE; }
 HRESULT WINAPI PersistFile::Load(const WCHAR *name, DWORD mode)
 {
     if (!name) return E_INVALIDARG;

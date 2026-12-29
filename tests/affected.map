@@ -21116,3 +21116,8 @@ src/iocp.cpp                              ^test_h33_p1_iocp_d3d10_p2l_1440\b
 src/d3d10.cpp                             ^test_h33_p1_iocp_d3d10_p2l_1440\b
 src/p2_launcher_ui_classes.cpp            ^test_h33_p1_iocp_d3d10_p2l_1440\b
 tests/test_h33_p1_iocp_d3d10_p2l_1440.c   ^test_h33_p1_iocp_d3d10_p2l_1440\b
+# test_h32_test13_gfx_1440: Hunt 32 shelllink/explorer/wbemdisp probes, rollback & uncapped buffers
+src/shelllink.cpp                     ^test_h32_test13_gfx_1440\b
+src/explorer.cpp                      ^test_h32_test13_gfx_1440\b
+src/wbemdisp.cpp                      ^test_h32_test13_gfx_1440\b
+tests/test_h32_test13_gfx_1440.c      ^test_h32_test13_gfx_1440\b
