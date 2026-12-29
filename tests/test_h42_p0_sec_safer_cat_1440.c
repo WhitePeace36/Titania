@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
 static int g_fails;
 #define CHECK(cond, ...) do { \
@@ -95,6 +96,7 @@ typedef HRESULT (WINAPI *pCryptXmlGetDocContext)(HCRYPTXML_, const void **);
 typedef HRESULT (WINAPI *pCryptXmlGetSignature)(HCRYPTXML_, const void **);
 typedef HRESULT (WINAPI *pCryptXmlGetStatus)(HCRYPTXML_, CRYPT_XML_STATUS_ *);
 typedef HRESULT (WINAPI *pCryptXmlGetAlgorithmInfo)(const CRYPT_XML_ALGORITHM_ *, DWORD, void **);
+typedef HRESULT (WINAPI *pCryptXmlCreateReference)(HCRYPTXML_, DWORD, const WCHAR *, const WCHAR *, const WCHAR *, const CRYPT_XML_ALGORITHM_ *, ULONG, const CRYPT_XML_ALGORITHM_ *, HCRYPTXML_ *);
 
 static DWORD token_il_rid(HANDLE tok)
 {
@@ -251,6 +253,17 @@ static void test_safer_sandboxing(void)
     CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi),
           "CreateProcessW suspended %lu", GetLastError());
     if (pi.hProcess) {
+        /* Mismatched process/thread ownership must be rejected without touching caller thread token */
+        SetLastError(0);
+        CHECK(!fn_repl(tCons, pi.hProcess, GetCurrentThread()) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "SaferiReplaceProcessThreadTokens (child proc, self thr) err=%lu", GetLastError());
+        HANDLE self_tt = NULL;
+        CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &self_tt) && GetLastError() == ERROR_NO_TOKEN,
+              "caller thread remained unimpersonated after rejected replace");
+        SetLastError(0);
+        CHECK(!fn_repl(tCons, GetCurrentProcess(), pi.hThread) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "SaferiReplaceProcessThreadTokens (self proc, child thr) err=%lu", GetLastError());
+
         CHECK(fn_repl(tCons, pi.hProcess, pi.hThread),
               "SaferiReplaceProcessThreadTokens suspended child err=%lu", GetLastError());
         HANDLE cpt = NULL, ctt = NULL;
@@ -372,11 +385,13 @@ static void test_wintrust_cat(void)
         CHECK(fnRelInfo(hAdmin, ci_auto, 0), "ReleaseCatalogContext auto");
     }
 
-    /* Named catalog add + resolve + remove */
+    /* Named catalog add + resolve + remove (also check CRT errno preservation via tt::KeepErrno) */
     WCHAR safe_name[64];
     swprintf(safe_name, 64, L"h42_safe_%lu.cat", GetCurrentProcessId());
+    errno = EDOM;
     HCATINFO_ ci_named = fnAdd(hAdmin, cat_path, safe_name, 0);
     CHECK(ci_named != NULL, "AddCatalog named %lu", GetLastError());
+    CHECK(errno == EDOM, "AddCatalog preserved CRT errno (got %d)", errno);
     if (ci_named) {
         CATALOG_INFO_ info;
         memset(&info, 0, sizeof(info));
@@ -384,7 +399,12 @@ static void test_wintrust_cat(void)
         CHECK(fnRes(hAdmin, safe_name, &info, 0), "ResolveCatalogPath %lu", GetLastError());
         CHECK(wcsstr(info.wszCatalogFile, safe_name) != NULL && wcsstr(info.wszCatalogFile, L"..") == NULL,
               "ResolveCatalogPath safe result");
+        errno = EDOM;
         CHECK(fnRem(hAdmin, safe_name, 0), "RemoveCatalog named %lu", GetLastError());
+        CHECK(errno == EDOM, "RemoveCatalog preserved CRT errno (got %d)", errno);
+        errno = EDOM;
+        CHECK(!fnRem(hAdmin, safe_name, 0), "RemoveCatalog missing returns FALSE");
+        CHECK(errno == EDOM, "RemoveCatalog missing preserved CRT errno (got %d)", errno);
         CHECK(fnRelInfo(hAdmin, ci_named, 0), "ReleaseCatalogContext named");
     }
 
@@ -442,7 +462,8 @@ static void test_cryptxml(void)
     pCryptXmlGetSignature fnSig = (pCryptXmlGetSignature)GetProcAddress(cx, "CryptXmlGetSignature");
     pCryptXmlGetStatus fnStat = (pCryptXmlGetStatus)GetProcAddress(cx, "CryptXmlGetStatus");
     pCryptXmlGetAlgorithmInfo fnAlg = (pCryptXmlGetAlgorithmInfo)GetProcAddress(cx, "CryptXmlGetAlgorithmInfo");
-    CHECK(fnDec && fnEnc && fnClose && fnAddObj && fnImpKey && fnDoc && fnSig && fnStat && fnAlg,
+    pCryptXmlCreateReference fnRef = (pCryptXmlCreateReference)GetProcAddress(cx, "CryptXmlCreateReference");
+    CHECK(fnDec && fnEnc && fnClose && fnAddObj && fnImpKey && fnDoc && fnSig && fnStat && fnAlg && fnRef,
           "cryptxml exports");
 
     /* Concurrent buffer mutation during CryptXmlOpenToDecode must never fault libxml2 */
@@ -505,6 +526,8 @@ static void test_cryptxml(void)
     CHECK(fnImpKey(0, &kv, (void **)ro_page) == E_INVALIDARG, "CryptXmlImportPublicKey RO out");
     CRYPT_XML_ALGORITHM_ alg = { sizeof(alg), L"http://www.w3.org/2001/04/xmlenc#sha256", { 0, 0, NULL } };
     CHECK(fnAlg(&alg, 0, (void **)ro_page) == E_INVALIDARG, "CryptXmlGetAlgorithmInfo RO out");
+    CHECK(fnRef(hSig, 0, L"r1", L"", NULL, &alg, 0, NULL, (HCRYPTXML_ *)ro_page) == E_INVALIDARG,
+          "CryptXmlCreateReference RO out");
     VirtualFree(ro_page, 0, MEM_RELEASE);
 
     fnClose(hSig);

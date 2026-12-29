@@ -2315,6 +2315,15 @@ static WINAPI BOOL tt_SaferiReplaceProcessThreadTokens(HANDLE token_h, HANDLE pr
     }
 
     if (self_proc) {
+        if (!thr) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+    } else {
+        if (!to || !to->u.thread.proc || (pid_t)to->u.thread.proc->u.process.pid != (pid_t)po->u.process.pid) {
+            tt_set_last_error(ERR_INVALID_PARAMETER_);
+            return FALSE;
+        }
+    }
+
+    if (self_proc) {
         std::vector<uint8_t> blob;
         if (!serialize_token_blob(tok.t, blob)) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
         tt_token_adopt(blob.data(), (uint32_t)blob.size(), false);
@@ -2347,11 +2356,7 @@ static WINAPI BOOL tt_SaferiReplaceProcessThreadTokens(HANDLE token_h, HANDLE pr
     }
 
     /* Also push impersonation token to a suspended child's primary thread so ResumeThread executes under the SAFER token. */
-    if (thr) {
-        token *imp = token_copy(tok.t, imp_kind(2 /* SecurityImpersonation */));
-        if (!imp) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
-        set_thread_token(thr, imp);
-    } else if (to && to->u.thread.proc) {
+    {
         token *imp = token_copy(tok.t, imp_kind(2 /* SecurityImpersonation */));
         if (!imp) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
         std::vector<uint8_t> imp_blob;

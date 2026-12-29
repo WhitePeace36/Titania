@@ -3033,7 +3033,24 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
         ss.pub.SignedInfo.rgpReference = ss.pub_ref_ptrs.data();
     }
 
-    return tt_poke(phReference, href) ? HR_S_OK : HR_E_INVALIDARG;
+    if (!tt_poke(phReference, href)) {
+        tt::ScopedLock dlk(e.doc->mtx);
+        {
+            tt::ScopedLock hlk(g_handle_lock);
+            g_handles.erase((uintptr_t)href);
+        }
+        if (!e.doc->closed && e.sig_idx < e.doc->sigs.size()) {
+            SigState &ss = *e.doc->sigs[e.sig_idx];
+            if (!ss.refs.empty() && ss.refs.back()->handle == href) {
+                ss.refs.pop_back();
+                ss.pub_ref_ptrs.pop_back();
+                ss.pub.SignedInfo.cReference = (ULONG)ss.pub_ref_ptrs.size();
+                ss.pub.SignedInfo.rgpReference = ss.pub_ref_ptrs.empty() ? nullptr : ss.pub_ref_ptrs.data();
+            }
+        }
+        return HR_E_INVALIDARG;
+    }
+    return HR_S_OK;
 }
 
 static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dwFlags,

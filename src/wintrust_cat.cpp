@@ -15,6 +15,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
+#include "util/keep_errno.h"
 #include "util/pe_view.h"
 #include "util/reg_set.h"
 #include "util/try_alloc.h"
@@ -2782,6 +2783,7 @@ static bool cat_copy_guest_wstr_z(const WCHAR *src, size_t len, std::vector<WCHA
 
 static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHAR *selectBaseName, DWORD flags)
 {
+    tt::KeepErrno keep_errno;
     size_t cat_len = 0, base_len = 0;
     if (!catalogFile || flags || !tt_safe_cwcsnlen(catalogFile, 32768, &cat_len))
         return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
@@ -2862,6 +2864,7 @@ static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHA
 
 static WINAPI BOOL tt_CryptCATAdminRemoveCatalog(void *h, const WCHAR *catalogFile, DWORD flags)
 {
+    tt::KeepErrno keep_errno;
     if (!catalogFile) return fail(ERROR_INVALID_PARAMETER);
     size_t clen = 0;
     if (!tt_safe_cwcsnlen(catalogFile, 32768, &clen)) return fail(0xC0000005u);
