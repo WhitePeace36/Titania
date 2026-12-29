@@ -2757,9 +2757,9 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int access, uintptr_t sp)
  * a view, an executable heap's segments), -1 when it is none of that. The positive test for "the program's
  * code" without a JIT table: Titania's thunk pools and host JITs (llvmpipe) are not in the table. -1 too when
  * this thread holds the table's lock (a fault inside VirtualAlloc & co.): that code is the runtime's. */
-struct vm_prot_cache_t { uint64_t gen; uintptr_t lo, hi; int prot; bool busy; };
+struct vm_prot_cache_t { uint64_t gen; uintptr_t lo, hi; int prot; uint16_t flags; bool busy; };
 static __thread vm_prot_cache_t vm_prot_cache;
-extern "C" int tt_vm_program_prot(const void *addr)
+static int vm_program_prot_impl(const void *addr, bool signal_safe)
 {
     if (mem_lock_held) return -1;
     const uintptr_t a = (uintptr_t)addr;
@@ -2769,11 +2769,13 @@ extern "C" int tt_vm_program_prot(const void *addr)
         __atomic_signal_fence(__ATOMIC_ACQ_REL);
         const bool hit = vm_prot_cache.gen == g0 && a >= vm_prot_cache.lo && a < vm_prot_cache.hi;
         const int p = vm_prot_cache.prot;
+        const uint16_t fl = vm_prot_cache.flags;
         __atomic_signal_fence(__ATOMIC_RELEASE);
         vm_prot_cache.busy = false;
-        if (__builtin_expect(hit, 1)) return p;
+        if (__builtin_expect(hit, 1)) return (signal_safe && (fl & 4u)) ? -1 : p;
     }
     int prot = -1;
+    uint16_t flags = 0;
     uintptr_t lo = 0, hi = 0;
     uint64_t g_snap = 0;
     auto look = [&] {
@@ -2782,15 +2784,30 @@ extern "C" int tt_vm_program_prot(const void *addr)
         if (n) {
             lo = (uintptr_t)rget(n->r.base);
             hi = lo + rget(n->r.size);
+            flags = rget(n->r.flags);
             prot = rget(n->r.state) == MEM_COMMIT ? (int)rget(n->r.prot) : 0x01;
         } else {
             lo = hi = 0;
+            flags = 0;
             prot = -1;
         }
         return true;
     };
     bool lockless = vm_read(look);
-    if (!lockless) { mem_lock_enter(); look(); mem_lock_leave(false); }
+    if (!lockless) {
+        if (signal_safe) {
+            /* Async-signal-safe path (SIG_SUSPEND): bounded retry via pause/sched_yield, never mem_lock_enter(). */
+            for (int y = 0; y < 4 && !lockless; y++) {
+                sched_yield();
+                lockless = vm_read(look);
+            }
+            if (!lockless) return -1;
+        } else {
+            mem_lock_enter();
+            look();
+            mem_lock_leave(false);
+        }
+    }
     if (lockless && !(g_snap & 1) && lo < hi && a >= lo && a < hi &&
         __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE) == g_snap && !vm_prot_cache.busy) {
         vm_prot_cache.busy = true;
@@ -2800,13 +2817,17 @@ extern "C" int tt_vm_program_prot(const void *addr)
         vm_prot_cache.lo = lo;
         vm_prot_cache.hi = hi;
         vm_prot_cache.prot = prot;
+        vm_prot_cache.flags = flags;
         __atomic_signal_fence(__ATOMIC_RELEASE);
         vm_prot_cache.gen = g_snap;
         __atomic_signal_fence(__ATOMIC_RELEASE);
         vm_prot_cache.busy = false;
     }
-    return prot;
+    return (signal_safe && (flags & 4u)) ? -1 : prot;
 }
+extern "C" int tt_vm_program_prot(const void *addr) { return vm_program_prot_impl(addr, false); }
+/* Lock-free async-signal-safe variant for SIG_SUSPEND: never takes mem_lock and excludes builtin synthetic PE images (flags & 4). */
+extern "C" int tt_vm_program_prot_signal(const void *addr) { return vm_program_prot_impl(addr, true); }
 /* The address lies in memory of the program's own or in its view of a section (MEM_PRIVATE, MEM_MAPPED): no image, thunk or code of the runtime */
 bool tt_vm_program_no_image(const void *addr)
 {

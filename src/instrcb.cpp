@@ -399,6 +399,7 @@ __asm__(".pushsection .text\n"
         "2:  movq %rbp, %rsp\n"
         "    popq %rbp\n"
         "    .cfi_def_cfa %rsp, 8\n"
+        "    .cfi_same_value %rbp\n"
         "    ret\n"
         "    .cfi_endproc\n"
         ".size tt_instr_kiuser_call, .-tt_instr_kiuser_call\n"
@@ -620,18 +621,43 @@ __asm__(".pushsection .text\n"
         "tt_instr_apc_resume:\n"
         "    leal -12(%ebp), %esp\n"
         "    popl %edi\n"
+        "    .cfi_same_value %edi\n"
         "    popl %esi\n"
+        "    .cfi_same_value %esi\n"
         "    popl %ebx\n"
+        "    .cfi_same_value %ebx\n"
         "    popl %ebp\n"
         "    .cfi_def_cfa %esp, 4\n"
+        "    .cfi_same_value %ebp\n"
         "    ret\n"
         "    .cfi_endproc\n"
         ".size tt_instr_apc_call, .-tt_instr_apc_call\n"
-        /* ntdll!KiUserApcDispatcher: a routine of one argument (QueueUserAPC's) leaves two of the three: edi finds the rest */
+        /* ntdll!KiUserApcDispatcher: a routine of one argument (QueueUserAPC's) leaves two of the three: edi finds the rest.
+         * Unwind info leads through apc_frame::ctx into tt_instr_apc_resume (mirror of x64 tt_KiUserApcDispatcher). */
         ".globl tt_KiUserApcDispatcher\n.hidden tt_KiUserApcDispatcher\n.type tt_KiUserApcDispatcher,@function\n"
         "tt_KiUserApcDispatcher:\n"
+        "    .cfi_startproc\n"
+        "    .cfi_signal_frame\n"
+        "    .cfi_escape 0x0f,0x04,0x74,0xd8,0x01,0x06\n"   /* CFA: [esp + 0x14 + 0xc4] (Esp) */
+        "    .cfi_escape 0x10,0x08,0x03,0x74,0xcc,0x01\n"   /* eip: esp + 0x14 + 0xb8 */
+        "    .cfi_escape 0x10,0x03,0x03,0x74,0xb8,0x01\n"   /* ebx */
+        "    .cfi_escape 0x10,0x05,0x03,0x74,0xc8,0x01\n"   /* ebp */
+        "    .cfi_escape 0x10,0x06,0x03,0x74,0xb4,0x01\n"   /* esi */
+        "    .cfi_escape 0x10,0x07,0x03,0x74,0xb0,0x01\n"   /* edi */
         "    popl %eax\n"
+        "    .cfi_escape 0x0f,0x04,0x74,0xd4,0x01,0x06\n"   /* CFA: [esp + 0x10 + 0xc4] (Esp) */
+        "    .cfi_escape 0x10,0x08,0x03,0x74,0xc8,0x01\n"   /* eip: esp + 0x10 + 0xb8 */
+        "    .cfi_escape 0x10,0x03,0x03,0x74,0xb4,0x01\n"   /* ebx */
+        "    .cfi_escape 0x10,0x05,0x03,0x74,0xc4,0x01\n"   /* ebp */
+        "    .cfi_escape 0x10,0x06,0x03,0x74,0xb0,0x01\n"   /* esi */
+        "    .cfi_escape 0x10,0x07,0x03,0x74,0xac,0x01\n"   /* edi */
         "    movl %esp, %edi\n"
+        "    .cfi_escape 0x0f,0x04,0x77,0xd4,0x01,0x06\n"   /* CFA: [edi + 0x10 + 0xc4] (Esp) */
+        "    .cfi_escape 0x10,0x08,0x03,0x77,0xc8,0x01\n"   /* eip: edi + 0x10 + 0xb8 */
+        "    .cfi_escape 0x10,0x03,0x03,0x77,0xb4,0x01\n"   /* ebx */
+        "    .cfi_escape 0x10,0x05,0x03,0x77,0xc4,0x01\n"   /* ebp */
+        "    .cfi_escape 0x10,0x06,0x03,0x77,0xb0,0x01\n"   /* esi */
+        "    .cfi_escape 0x10,0x07,0x03,0x77,0xac,0x01\n"   /* edi */
         "    cld\n"
         "    call *%eax\n"
         "    leal 0x10(%edi), %eax\n"       /* &ctx */
@@ -639,12 +665,14 @@ __asm__(".pushsection .text\n"
         "    pushl %eax\n"
         "    call tt_instr_apc_continue\n"
         "    ud2\n"
+        "    .cfi_endproc\n"
         ".size tt_KiUserApcDispatcher, .-tt_KiUserApcDispatcher\n"
         ".popsection\n");
 extern "C" {
 uintptr_t tt_syscall_stack_lower(uintptr_t below, uintptr_t *lowered_out);
 void tt_syscall_stack_restore(uintptr_t prev, uintptr_t expected);
 uintptr_t tt_wow64_active_guest_esp(void);
+extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_wow64_last_ebp __attribute__((tls_model("initial-exec")));
 }
 bool tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
 {
@@ -659,6 +687,7 @@ bool tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
     const bool data = flags & 0x00010000u;
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
     uintptr_t prev_cur = 0, lowered_cur = 0, guest_esp = 0;
+    const uintptr_t prev_wow_ebp = tt_wow64_last_ebp;
     if (tt_syscall_on_stack(sp)) {
         prev_cur = tt_syscall_stack_lower(sp - 0x400u, &lowered_cur);
         uintptr_t gsp = tt_wow64_active_guest_esp();
@@ -672,6 +701,7 @@ bool tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
         }
     }
     bool r = tt_instr_apc_call(kuad, real, a1, data ? (ULONG_PTR)&d : a2, a3, data ? &d : nullptr, guest_esp);
+    tt_wow64_last_ebp = prev_wow_ebp;
     if (prev_cur) tt_syscall_stack_restore(prev_cur, lowered_cur);
     return r;
 }

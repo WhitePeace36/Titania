@@ -1821,6 +1821,7 @@ void tt_freeze_others(void) { freeze_others(false); }
 void tt_freeze_for_event(void) { freeze_others(true); }
 void tt_unfreeze(void)
 {
+    bool wake_kuser = false;
     pthread_mutex_lock(&suspend_lock);
     {
         tt::ScopedRdLock rlk(tt_threads_lock);
@@ -1828,10 +1829,15 @@ void tt_unfreeze(void)
         for (tt_thread *t = tt_threads; t; t = t->next) {
             if (!t->dbg_frozen) continue;
             t->dbg_frozen = 0;
-            if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0 && __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+            int sc = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE);
+            if (sc > 0) {
+                if (sc == 1 && __atomic_load_n(&t->susp_dirty, __ATOMIC_ACQUIRE)) wake_kuser = true;
+                if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+            }
         }
     }
     pthread_mutex_unlock(&suspend_lock);
+    if (wake_kuser) { extern void tt_kuser_woke(void); tt_kuser_woke(); }
 }
 /* NtSuspendProcess / NtResumeProcess on this process, for another one (hbroker.cpp, a native thread): one more or one less on
  * the suspend count of every thread, as Windows counts them (Wine ntdll exception.c test_suspend_process, recorded on

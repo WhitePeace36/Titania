@@ -37,6 +37,9 @@ typedef struct {
     uint32_t nargs;
 } RawArgs;
 
+/* Tail-jump stub pushing a NOP-preceded return address so tt::call_before(ra) is false:
+ * pe_find() returns false while blocked in the syscall, forcing SetThreadContext to take the
+ * immediate (!at_pe) unwind path and exercise tt_wait_unwound() / tt_sio_on cleanup. */
 static LPTHREAD_START_ROUTINE make_trampoline(void)
 {
     BYTE *code = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
@@ -53,7 +56,12 @@ static LPTHREAD_START_ROUTINE make_trampoline(void)
         0x49, 0x8B, 0x52, 0x18,                         /* mov rdx, [r10+24] */
         0x4D, 0x8B, 0x42, 0x20,                         /* mov r8,  [r10+32] */
         0x4D, 0x8B, 0x4A, 0x28,                         /* mov r9,  [r10+40] */
-        0xFF, 0xD0,                                     /* call rax */
+        0x4C, 0x8D, 0x1D, 0x14, 0x00, 0x00, 0x00,       /* lea r11, [rip+20] -> after_nops */
+        0x41, 0x53,                                     /* push r11 */
+        0xFF, 0xE0,                                     /* jmp rax */
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        /* after_nops: */
         0x48, 0x83, 0xC4, 0x48,                         /* add rsp, 0x48 */
         0xC3                                            /* ret */
     };
@@ -68,10 +76,16 @@ static LPTHREAD_START_ROUTINE make_trampoline(void)
         0x49,                         /* dec ecx */
         0xFF, 0x74, 0x88, 0x08,       /* push dword ptr [eax+ecx*4+8] */
         0xEB, 0xF5,                   /* jmp -11 */
-        0xFF, 0x10,                   /* call dword ptr [eax] */
+        0x68, 0x00, 0x00, 0x00, 0x00, /* push imm32 (patched -> after_nops) */
+        0xFF, 0x20,                   /* jmp dword ptr [eax] */
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        /* after_nops: */
         0xC2, 0x04, 0x00              /* ret 4 */
     };
     memcpy(code, stub32, sizeof stub32);
+    uint32_t ret32 = (uint32_t)(uintptr_t)(code + sizeof stub32 - 3);
+    memcpy(code + 22, &ret32, 4);
 #endif
     return (LPTHREAD_START_ROUTINE)(void *)code;
 }

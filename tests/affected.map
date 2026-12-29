@@ -21241,3 +21241,14 @@ tests/test_p0_loader_eac_cod_1440.c   ^test_p0_loader_eac_cod_1440\b
 src/dwrite_text.cpp                   ^test_p1_baseline_2fix_1440\b
 src/p2_web_ifaces.cpp                 ^(test_p1_baseline_2fix_1440|wave_1387_conf_msi_shell)\b
 tests/test_p1_baseline_2fix_1440.c    ^test_p1_baseline_2fix_1440\b
+
+# test_p3_process_teb_sus_1440: P3 process/suspend/instrcb (H32-PERF-15, SPB-1, CRR-1b, SAV-7, H34-DLK-01/02, SIB-SIGFENCE-1/3/4/8)
+src/process.cpp                       ^test_p3_process_teb_sus_1440\b
+src/process_suspend.cpp               ^test_p3_process_teb_sus_1440\b
+src/process_thread.cpp                ^test_p3_process_teb_sus_1440\b
+src/kernel32_vm.cpp                   ^test_p3_process_teb_sus_1440\b
+src/instrcb.cpp                       ^test_p3_process_teb_sus_1440\b
+tests/test_p3_process_teb_sus_1440.c  ^test_p3_process_teb_sus_1440\b
+src/process_suspend.cpp               ^test_p0_iocp_qwave_rgn_1440\b
+src/process_suspend.cpp               ^test_h16f_pipe_1440\b
+src/process_suspend.cpp               ^test_h16_sib_core_1440\b

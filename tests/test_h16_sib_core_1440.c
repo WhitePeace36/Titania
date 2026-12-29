@@ -95,8 +95,8 @@ typedef struct {
 } JitApiCall;
 
 /* Tiny VirtualAlloc(PAGE_EXECUTE_READWRITE) fiber entry that calls SetEvent(ev_start) and then
- * invokes api_fn(a[0..nargs-1]) directly with ZERO PE frames between api_fn and tt_fiber_switch_fn,
- * so SetThreadContext redirects immediately out of the blocking wait (as with JIT/fiber runtimes). */
+ * tail-jumps to api_fn(a[0..nargs-1]) with a NOP-preceded return address (tt::call_before == false)
+ * so SetThreadContext takes the immediate (!at_pe) unwind path out of the blocking wait. */
 static void *make_jit_fiber_entry(void)
 {
     static void *s_stub = NULL;
@@ -112,19 +112,12 @@ static void *make_jit_fiber_entry(void)
      *   mov rcx, [rbx+8]         ; 48 8b 4b 08
      *   call qword ptr [rbx]     ; ff 13
      *   sub rsp, 32              ; 48 83 ec 20  (total 64: 32 shadow + 32 stack args, rsp % 16 == 0)
-     *   mov rax, [rbx+64]        ; 48 8b 43 40  (a[4])
-     *   mov [rsp+32], rax        ; 48 89 44 24 20
-     *   mov rax, [rbx+72]        ; 48 8b 43 48  (a[5])
-     *   mov [rsp+40], rax        ; 48 89 44 24 28
-     *   mov rax, [rbx+80]        ; 48 8b 43 50  (a[6])
-     *   mov [rsp+48], rax        ; 48 89 44 24 30
-     *   mov rax, [rbx+88]        ; 48 8b 43 58  (a[7])
-     *   mov [rsp+56], rax        ; 48 89 44 24 38
-     *   mov rcx, [rbx+32]        ; 48 8b 4b 20  (a[0])
-     *   mov rdx, [rbx+40]        ; 48 8b 53 28  (a[1])
-     *   mov r8,  [rbx+48]        ; 4c 8b 43 30  (a[2])
-     *   mov r9,  [rbx+56]        ; 4c 8b 4b 38  (a[3])
-     *   call qword ptr [rbx+16]  ; ff 53 10
+     *   ...
+     *   lea r10, [rip+21]        ; 4c 8d 15 15 00 00 00 -> after_nops
+     *   push r10                 ; 41 52
+     *   jmp qword ptr [rbx+16]   ; ff 63 10
+     *   <16x nop>
+     * after_nops:
      *   add rsp, 64              ; 48 83 c4 40
      *   pop rbx                  ; 5b
      *   ret                      ; c3
@@ -149,11 +142,16 @@ static void *make_jit_fiber_entry(void)
         0x48, 0x8b, 0x53, 0x28,
         0x4c, 0x8b, 0x43, 0x30,
         0x4c, 0x8b, 0x4b, 0x38,
-        0xff, 0x53, 0x10,
+        0x4c, 0x8d, 0x15, 0x15, 0x00, 0x00, 0x00,
+        0x41, 0x52,
+        0xff, 0x63, 0x10,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
         0x48, 0x83, 0xc4, 0x40,
         0x5b,
         0xc3
     };
+    memcpy(p, code, sizeof(code));
 #else
     /* __stdcall fiber entry: [esp+4] = JitApiCall *c:
      *   push ebx                 ; 53
@@ -164,12 +162,15 @@ static void *make_jit_fiber_entry(void)
      *   mov ecx, [ebx+12]        ; 8b 4b 0c  (nargs)
      * loop:
      *   test ecx, ecx            ; 85 c9
-     *   jz call_api              ; 74 08
+     *   jz call_api              ; 74 07
      *   dec ecx                  ; 49
      *   push dword ptr [ebx+ecx*4+16] ; ff 74 8b 10
      *   jmp loop                 ; eb f5
      * call_api:
-     *   call dword ptr [ebx+8]   ; ff 53 08
+     *   push imm32 (after_nops)  ; 68 <u32>
+     *   jmp dword ptr [ebx+8]    ; ff 63 08
+     *   <16x nop>
+     * after_nops:
      *   pop ebx                  ; 5b
      *   ret 4                    ; c2 04 00
      */
@@ -185,12 +186,17 @@ static void *make_jit_fiber_entry(void)
         0x49,
         0xff, 0x74, 0x8b, 0x10,
         0xeb, 0xf5,
-        0xff, 0x53, 0x08,
+        0x68, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0x63, 0x08,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
         0x5b,
         0xc2, 0x04, 0x00
     };
-#endif
     memcpy(p, code, sizeof(code));
+    uint32_t ret32 = (uint32_t)(uintptr_t)(p + sizeof(code) - 4);
+    memcpy(p + 28, &ret32, 4);
+#endif
     s_stub = p;
     return s_stub;
 }

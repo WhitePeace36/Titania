@@ -431,8 +431,8 @@ typedef struct {
     uint32_t nargs;
 } RawCallArgs;
 
-/* Tiny RWX trampoline with zero guest PE frames on the worker stack so SetThreadContext
- * takes the immediate (!at_pe) unwind path straight out of the blocking syscall. */
+/* Tiny RWX tail-jump trampoline pushing a NOP-preceded return address (tt::call_before == false)
+ * so SetThreadContext takes the immediate (!at_pe) unwind path straight out of the blocking syscall. */
 static LPTHREAD_START_ROUTINE make_rwx_trampoline(void)
 {
     BYTE *code = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
@@ -442,22 +442,12 @@ static LPTHREAD_START_ROUTINE make_rwx_trampoline(void)
      *   mov [rcx + 0x08], rsp   ; save top-of-frame SP before sub rsp
      *   sub rsp, 0x58           ; 32B shadow + 5 stack args (a[4]..a[8]) + 16B align
      *   mov r10, rcx
-     *   mov rax, [r10 + 0x30] ; a[4] -> [rsp+0x20]
-     *   mov [rsp+0x20], rax
-     *   mov rax, [r10 + 0x38] ; a[5] -> [rsp+0x28]
-     *   mov [rsp+0x28], rax
-     *   mov rax, [r10 + 0x40] ; a[6] -> [rsp+0x30]
-     *   mov [rsp+0x30], rax
-     *   mov rax, [r10 + 0x48] ; a[7] -> [rsp+0x38]
-     *   mov [rsp+0x38], rax
-     *   mov rax, [r10 + 0x50] ; a[8] -> [rsp+0x40]
-     *   mov [rsp+0x40], rax
-     *   mov rax, [r10 + 0x00] ; fn
-     *   mov rcx, [r10 + 0x10] ; a[0]
-     *   mov rdx, [r10 + 0x18] ; a[1]
-     *   mov r8,  [r10 + 0x20] ; a[2]
-     *   mov r9,  [r10 + 0x28] ; a[3]
-     *   call rax
+     *   ...
+     *   lea r11, [rip+20]       ; after_nops (preceded by 16 NOPs -> call_before == false)
+     *   push r11
+     *   jmp rax
+     *   <16x nop>
+     * after_nops:
      *   add rsp, 0x58
      *   ret
      */
@@ -475,7 +465,12 @@ static LPTHREAD_START_ROUTINE make_rwx_trampoline(void)
         0x49, 0x8B, 0x52, 0x18,                         /* mov rdx, [r10+24] */
         0x4D, 0x8B, 0x42, 0x20,                         /* mov r8,  [r10+32] */
         0x4D, 0x8B, 0x4A, 0x28,                         /* mov r9,  [r10+40] */
-        0xFF, 0xD0,                                     /* call rax */
+        0x4C, 0x8D, 0x1D, 0x14, 0x00, 0x00, 0x00,       /* lea r11, [rip+20] -> after_nops */
+        0x41, 0x53,                                     /* push r11 */
+        0xFF, 0xE0,                                     /* jmp rax */
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        /* after_nops: */
         0x48, 0x83, 0xC4, 0x58,                         /* add rsp, 0x58 */
         0xC3                                            /* ret */
     };
@@ -492,7 +487,10 @@ static LPTHREAD_START_ROUTINE make_rwx_trampoline(void)
      *   push dword ptr [eax + 8 + ecx*4]
      *   jmp loop
      * do_call:
-     *   call dword ptr [eax]
+     *   push after_nops
+     *   jmp dword ptr [eax]
+     *   <16x nop>
+     * after_nops:
      *   ret 4
      */
     static const BYTE stub32[] = {
@@ -504,10 +502,16 @@ static LPTHREAD_START_ROUTINE make_rwx_trampoline(void)
         0x49,                         /* dec ecx */
         0xFF, 0x74, 0x88, 0x08,       /* push dword ptr [eax+ecx*4+8] */
         0xEB, 0xF5,                   /* jmp -11 */
-        0xFF, 0x10,                   /* call dword ptr [eax] */
+        0x68, 0x00, 0x00, 0x00, 0x00, /* push imm32 (patched -> after_nops) */
+        0xFF, 0x20,                   /* jmp dword ptr [eax] */
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        /* after_nops: */
         0xC2, 0x04, 0x00              /* ret 4 */
     };
     memcpy(code, stub32, sizeof stub32);
+    uint32_t ret32 = (uint32_t)(uintptr_t)(code + sizeof stub32 - 3);
+    memcpy(code + 22, &ret32, 4);
 #endif
     return (LPTHREAD_START_ROUTINE)(void *)code;
 }
