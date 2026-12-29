@@ -8,6 +8,7 @@
 #include "wic.h"
 #include "util/dib.h"
 #include "util/endian.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include <zlib.h>
 #include <algorithm>
@@ -15,6 +16,7 @@
 
 static inline uint16_t le16(const BYTE *p) { return tt_rd16_le(p); }
 static inline uint32_t le32(const BYTE *p) { return tt_rd32_le(p); }
+static inline unsigned div255(unsigned x) { x += 128; return (x + (x >> 8)) >> 8; }   /* round(x / 255) for x <= 65025 */
 
 static wic_item named(const char *name, PROPVARIANT v)
 {
@@ -41,16 +43,17 @@ public:
         while (o < n && p[o]) o += 1 + p[o];
         return o < n ? o + 1 : n;
     }
-    static std::vector<WICColor> read_pal(const BYTE *p, size_t n, size_t o, unsigned count)
+    static bool read_pal(const BYTE *p, size_t n, size_t o, unsigned count, std::vector<WICColor> &c)
     {
-        std::vector<WICColor> c;
+        c.clear();
+        if (!tt::try_vec_grow(c, count)) return false;
         for (unsigned i = 0; i < count && o + 3 * i + 3 <= n; i++) c.push_back(0xff000000u | p[o + 3 * i] << 16 | p[o + 3 * i + 1] << 8 | p[o + 3 * i + 2]);
         while (c.size() < count) c.push_back(0xff000000u);
-        return c;
+        return true;
     }
     HRESULT parse() override
     {
-        gpal.clear(); has_gpal = false; dec_ext.clear(); fx.clear();
+        frames.clear(); gpal.clear(); has_gpal = false; dec_ext.clear(); fx.clear();
         const BYTE *p = data->p; size_t n = data->n;
         if (n < 6 || (memcmp(p, "GIF87a", 6) && memcmp(p, "GIF89a", 6))) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
         if (n < 13) return WINCODEC_ERR_STREAMREAD;   /* the screen descriptor cannot be read (Win11 26100) */
@@ -60,8 +63,9 @@ public:
         if (par) gdx = 96.0 * 64.0 / (double)(par + 15);
         size_t o = 13;
         unsigned gcnt = 2u << (packed & 7);
-        if (packed & 0x80) { gpal = read_pal(p, n, o, gcnt); has_gpal = true; o += 3 * gcnt; }
+        if (packed & 0x80) { if (!read_pal(p, n, o, gcnt, gpal)) return E_OUTOFMEMORY; has_gpal = true; o += 3 * gcnt; }
         else {
+            if (!tt::try_vec_grow(gpal, gcnt)) return E_OUTOFMEMORY;
             gpal.assign(gcnt, 0xff000000u);
             if (gcnt > 1) gpal[1] = 0xffffffffu;
             has_gpal = true;
@@ -73,24 +77,36 @@ public:
             if (b == 0x21 && o + 2 <= n) {
                 BYTE label = p[o + 1];
                 if (label == 0xf9) gce = o;
-                else { if (fx.empty()) dec_ext.push_back(o); else pending.push_back(o); }
+                else {
+                    auto &dst_ext = fx.empty() ? dec_ext : pending;
+                    if (!tt::try_vec_grow(dst_ext, dst_ext.size() + 1)) return E_OUTOFMEMORY;
+                    dst_ext.push_back(o);
+                }
                 o = skip_subblocks(p, n, o + 2);
                 continue;
             }
             if (b == 0x2c) {
                 if (o + 10 > n) break;
-                FrameExt e; e.imd = o; e.gce = gce; e.ext = pending; pending.clear(); gce = 0;
+                FrameExt e; e.imd = o; e.gce = gce; e.ext = std::move(pending); pending.clear(); gce = 0;
                 wic_frame_info f;
                 f.w = le16(p + o + 5); f.h = le16(p + o + 7);
                 f.dx = gdx; f.dy = gdy;
                 BYTE ip = p[o + 9];
                 size_t q = o + 10;
-                if (ip & 0x80) { unsigned cnt = 2u << (ip & 7); f.pal = read_pal(p, n, q, cnt); q += 3 * cnt; }
-                else if (has_gpal) f.pal = gpal;
-                else { bool ok; f.pal = wic_predefined_palette(WICBitmapPaletteTypeFixedGray256, false, &ok); }
+                if (ip & 0x80) {
+                    unsigned cnt = 2u << (ip & 7);
+                    if (!read_pal(p, n, q, cnt, f.pal)) return E_OUTOFMEMORY;
+                    q += 3 * cnt;
+                } else if (has_gpal) {
+                    if (!tt::try_vec_grow(f.pal, gpal.size())) return E_OUTOFMEMORY;
+                    f.pal.assign(gpal.begin(), gpal.end());
+                } else { bool ok; f.pal = wic_predefined_palette(WICBitmapPaletteTypeFixedGray256, false, &ok); }
                 if (e.gce && e.gce + 8 <= n && (p[e.gce + 3] & 1)) {
                     unsigned t = p[e.gce + 6];
-                    if (t >= f.pal.size()) f.pal.resize(t + 1, 0xff000000u);
+                    if (t >= f.pal.size()) {
+                        if (!tt::try_vec_grow(f.pal, (size_t)t + 1)) return E_OUTOFMEMORY;
+                        f.pal.resize((size_t)t + 1, 0xff000000u);
+                    }
                     f.pal[t] &= 0x00ffffff;
                 }
                 f.has_pal = true;
@@ -100,7 +116,9 @@ public:
                 if (q >= n) break;
                 o = skip_subblocks(p, n, q + 1);
                 if (!f.w || !f.h) continue;
-                frames.push_back(f); fx.push_back(e);
+                if (!tt::try_vec_grow(frames, frames.size() + 1) || !tt::try_vec_grow(fx, fx.size() + 1))
+                    return E_OUTOFMEMORY;
+                frames.push_back(std::move(f)); fx.push_back(std::move(e));
                 continue;
             }
             break;   /* garbage: stop like Windows' decoder */
@@ -162,9 +180,14 @@ public:
     {
         const BYTE *p = data->p; size_t n = data->n;
         std::vector<wic_item> items;
+        if (!tt::try_vec_grow(items, 2)) return nullptr;
         if (p[o + 1] == 0xfe) {
             std::string s;
-            for (size_t q = o + 2; q < n && p[q]; q += 1 + p[q]) s.append((const char *)p + q + 1, std::min<size_t>(p[q], n - q - 1));
+            for (size_t q = o + 2; q < n && p[q]; q += 1 + p[q]) {
+                size_t l = std::min<size_t>(p[q], n - q - 1), need = 0;
+                if (__builtin_add_overflow(s.size(), l, &need) || !tt::try_str_reserve(s, need)) return nullptr;
+                s.append((const char *)p + q + 1, l);
+            }
             items.push_back(named("TextEntry", wic_pv_str(s.c_str(), s.size())));
             return wic_meta_reader(GUID_MetadataFormatGifComment, std::move(items));
         }
@@ -174,7 +197,12 @@ public:
             if (q < n && p[q] == 11 && q + 12 <= n) memcpy(app, p + q + 1, 11);
             q += (q < n ? p[q] : 0) + 1;
             std::vector<BYTE> d;
-            for (; q < n && p[q]; q += 1 + p[q]) { size_t l = std::min<size_t>(p[q], n - q - 1); d.push_back(p[q]); d.insert(d.end(), p + q + 1, p + q + 1 + l); }
+            for (; q < n && p[q]; q += 1 + p[q]) {
+                size_t l = std::min<size_t>(p[q], n - q - 1), need = 0;
+                if (__builtin_add_overflow(d.size(), l + 1, &need) || !tt::try_vec_grow(d, need)) return nullptr;
+                d.push_back(p[q]);
+                d.insert(d.end(), p + q + 1, p + q + 1 + l);
+            }
             items.push_back(named("Application", wic_pv_blob(VT_VECTOR | VT_UI1, app, 11)));
             items.push_back(named("Data", wic_pv_blob(VT_VECTOR | VT_UI1, d.data(), d.size())));
             return wic_meta_reader(GUID_MetadataFormatAPE, std::move(items));
@@ -187,8 +215,11 @@ public:
     }
     bool decoder_meta(std::vector<IWICMetadataReader_ *> &out) override
     {
+        const size_t base = out.size();
+        auto fail = [&]() { while (out.size() > base) { out.back()->Release(); out.pop_back(); } return false; };
         const BYTE *p = data->p;
         std::vector<wic_item> items;
+        if (!tt::try_vec_grow(items, 9)) return fail();
         BYTE packed = p[10];
         items.push_back(named("Signature", wic_pv_blob(VT_VECTOR | VT_UI1, p, 6)));
         items.push_back(named("Width", wic_pv_ui(VT_UI2, le16(p + 6))));
@@ -199,15 +230,24 @@ public:
         items.push_back(named("GlobalColorTableSize", wic_pv_ui(VT_UI1, packed & 7)));
         items.push_back(named("BackgroundColorIndex", wic_pv_ui(VT_UI1, p[11])));
         items.push_back(named("PixelAspectRatio", wic_pv_ui(VT_UI1, p[12])));
-        if (auto *mr = wic_meta_reader(GUID_MetadataFormatLSD, std::move(items))) out.push_back(mr);
-        for (size_t o : dec_ext) if (auto *mr = ext_reader(o)) out.push_back(mr);
+        if (auto *mr = wic_meta_reader(GUID_MetadataFormatLSD, std::move(items))) {
+            if (!tt::try_vec_grow(out, out.size() + 1)) { mr->Release(); return fail(); }
+            out.push_back(mr);
+        }
+        for (size_t o : dec_ext) if (auto *mr = ext_reader(o)) {
+            if (!tt::try_vec_grow(out, out.size() + 1)) { mr->Release(); return fail(); }
+            out.push_back(mr);
+        }
         return true;
     }
     bool frame_meta(UINT i, std::vector<IWICMetadataReader_ *> &out) override
     {
+        const size_t base = out.size();
+        auto fail = [&]() { while (out.size() > base) { out.back()->Release(); out.pop_back(); } return false; };
         const BYTE *p = data->p;
         const FrameExt &e = fx[i];
         std::vector<wic_item> items;
+        if (!tt::try_vec_grow(items, 8)) return fail();
         const BYTE *d = p + e.imd;
         items.push_back(named("Left", wic_pv_ui(VT_UI2, le16(d + 1))));
         items.push_back(named("Top", wic_pv_ui(VT_UI2, le16(d + 3))));
@@ -217,24 +257,35 @@ public:
         items.push_back(named("InterlaceFlag", pv_bool(d[9] & 0x40)));
         items.push_back(named("SortFlag", pv_bool(d[9] & 0x20)));
         items.push_back(named("LocalColorTableSize", wic_pv_ui(VT_UI1, d[9] & 7)));
-        if (auto *mr = wic_meta_reader(GUID_MetadataFormatIMD, std::move(items))) out.push_back(mr);
+        if (auto *mr = wic_meta_reader(GUID_MetadataFormatIMD, std::move(items))) {
+            if (!tt::try_vec_grow(out, out.size() + 1)) { mr->Release(); return fail(); }
+            out.push_back(mr);
+        }
         if (e.gce && e.gce + 8 <= data->n) {
             const BYTE *g = p + e.gce + 3;
             std::vector<wic_item> gi;
+            if (!tt::try_vec_grow(gi, 5)) return fail();
             gi.push_back(named("Disposal", wic_pv_ui(VT_UI1, (g[0] >> 2) & 7)));
             gi.push_back(named("UserInputFlag", pv_bool(g[0] & 2)));
             gi.push_back(named("TransparencyFlag", pv_bool(g[0] & 1)));
             gi.push_back(named("Delay", wic_pv_ui(VT_UI2, le16(g + 1))));
             gi.push_back(named("TransparentColorIndex", wic_pv_ui(VT_UI1, g[3])));
-            if (auto *mr = wic_meta_reader(GUID_MetadataFormatGCE, std::move(gi))) out.push_back(mr);
+            if (auto *mr = wic_meta_reader(GUID_MetadataFormatGCE, std::move(gi))) {
+                if (!tt::try_vec_grow(out, out.size() + 1)) { mr->Release(); return fail(); }
+                out.push_back(mr);
+            }
         }
-        for (size_t o : e.ext) if (auto *mr = ext_reader(o)) out.push_back(mr);
+        for (size_t o : e.ext) if (auto *mr = ext_reader(o)) {
+            if (!tt::try_vec_grow(out, out.size() + 1)) { mr->Release(); return fail(); }
+            out.push_back(mr);
+        }
         return true;
     }
     bool global_palette(std::vector<WICColor> &out) override
     {
         if (!has_gpal) return false;
-        out = gpal;
+        if (!tt::try_vec_grow(out, gpal.size())) return false;
+        out.assign(gpal.begin(), gpal.end());
         UINT idx = active_frame < fx.size() ? active_frame : 0;
         if (idx < fx.size()) {
             const BYTE *p = data->p; size_t n = data->n;
@@ -256,11 +307,13 @@ class IcoBackend final : public wic_decoder_backend {
 public:
     HRESULT parse() override
     {
+        frames.clear();
         const BYTE *p = data->p; size_t n = data->n;
         if (n < 6) return WINCODEC_ERR_STREAMREAD;
         unsigned count = le16(p + 4);
         if (!count) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;   /* no images: not an icon (Win11 26100) */
         if (n < 6 + 16 * (size_t)count) return WINCODEC_ERR_BADIMAGE;
+        if (!tt::try_vec_grow(frames, count)) return E_OUTOFMEMORY;
         for (unsigned i = 0; i < count; i++) {
             const BYTE *e = p + 6 + 16 * i;
             wic_frame_info f;
@@ -278,7 +331,7 @@ public:
                 f.w = (UINT)bw; f.h = (UINT)(bh / 2);
             } else return WINCODEC_ERR_BADIMAGE;
             f.fmt = &GUID_WICPixelFormat32bppBGRA;
-            frames.push_back(f);
+            frames.push_back(std::move(f));
         }
         return S_OK;
     }
@@ -358,7 +411,7 @@ public:
     uint32_t g32(const BYTE *p) const { return le ? le32(p) : ((uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]); }
     HRESULT parse() override
     {
-        le = true; ifds.clear();
+        le = true; frames.clear(); ifds.clear();
         const BYTE *p = data->p; size_t n = data->n;
         if (n < 8 || !((p[0] == 'I' && p[1] == 'I' && p[2] == 42 && !p[3]) || (p[0] == 'M' && p[1] == 'M' && !p[2] && p[3] == 42))) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
         le = p[0] == 'I';
@@ -408,7 +461,11 @@ public:
                 case 284: d.planar = val(0); break;
                 case 296: unit = val(0); break;
                 case 317: d.predictor = val(0); break;
-                case 320: d.cmap.clear(); for (uint32_t k = 0; k < c; k++) d.cmap.push_back((uint16_t)val(k)); break;
+                case 320:
+                    d.cmap.clear();
+                    if (c && !tt::try_vec_grow(d.cmap, c)) return E_OUTOFMEMORY;
+                    for (uint32_t k = 0; k < c; k++) d.cmap.push_back((uint16_t)val(k));
+                    break;
                 case 322: d.tile_w = val(0); d.tiled = true; break;
                 case 323: d.tile_h = val(0); d.tiled = true; break;
                 case 324: {
@@ -441,7 +498,10 @@ public:
             else if (d.photo == 3 && d.spp == 1 && (d.bps == 1 || d.bps == 2 || d.bps == 4 || d.bps == 8)) {
                 fmt = d.bps == 1 ? &GUID_WICPixelFormat1bppIndexed : d.bps == 2 ? &GUID_WICPixelFormat2bppIndexed : d.bps == 4 ? &GUID_WICPixelFormat4bppIndexed : &GUID_WICPixelFormat8bppIndexed;
                 unsigned nc = 1u << d.bps;
-                if (d.cmap.size() >= 3 * nc) for (unsigned k = 0; k < nc; k++) f.pal.push_back(0xff000000u | (WICColor)(d.cmap[k] >> 8) << 16 | (WICColor)(d.cmap[nc + k] >> 8) << 8 | (d.cmap[2 * nc + k] >> 8));
+                if (d.cmap.size() >= 3 * nc) {
+                    if (!tt::try_vec_grow(f.pal, nc)) return E_OUTOFMEMORY;
+                    for (unsigned k = 0; k < nc; k++) f.pal.push_back(0xff000000u | (WICColor)(d.cmap[k] >> 8) << 16 | (WICColor)(d.cmap[nc + k] >> 8) << 8 | (d.cmap[2 * nc + k] >> 8));
+                }
                 else { bool ok; f.pal = wic_predefined_palette(d.bps == 1 ? WICBitmapPaletteTypeFixedBW : d.bps == 2 ? WICBitmapPaletteTypeFixedGray4 : d.bps == 4 ? WICBitmapPaletteTypeFixedGray16 : WICBitmapPaletteTypeFixedGray256, false, &ok); }
                 f.has_pal = true;
             } else if (d.photo == 5 && d.spp == 4) fmt = d.bps == 8 ? &GUID_WICPixelFormat32bppCMYK : d.bps == 16 ? &GUID_WICPixelFormat64bppCMYK : nullptr;
@@ -449,7 +509,11 @@ public:
             else if (d.tiled ? (!d.tile_w || !d.tile_h || d.tile_offs.empty() || d.tile_counts.empty())
                              : d.strips.empty()) {
                 return WINCODEC_ERR_BADHEADER;
-            } else { f.fmt = fmt; frames.push_back(f); ifds.push_back(d); }
+            } else {
+                if (!tt::try_vec_grow(frames, frames.size() + 1) || !tt::try_vec_grow(ifds, ifds.size() + 1))
+                    return E_OUTOFMEMORY;
+                f.fmt = fmt; frames.push_back(std::move(f)); ifds.push_back(std::move(d));
+            }
             if (next <= off) break;
             off = next;
         }
@@ -473,36 +537,33 @@ public:
         }
         return got;
     }
-    static bool unlzw(const BYTE *s, size_t n, BYTE *o, size_t want, size_t *out)
+    static HRESULT unlzw(const BYTE *s, size_t n, BYTE *o, size_t want, size_t *out)
     {
-        std::vector<std::vector<BYTE>> dict;
-        auto reset = [&]() { dict.assign(258, {}); for (int k = 0; k < 256; k++) dict[k] = { (BYTE)k }; };
-        reset();
-        int csize = 9; uint32_t bits = 0; int nb = 0; size_t i = 0, got = 0; int old = -1;
+        struct lzw_table { uint16_t prefix[4096]; BYTE suffix[4096], stack[4097]; };
+        std::unique_ptr<lzw_table> tab(new (std::nothrow) lzw_table);
+        if (!tab) return E_OUTOFMEMORY;
+        uint16_t *prefix = tab->prefix; BYTE *suffix = tab->suffix, *stack = tab->stack;
+        for (int k = 0; k < 256; k++) { prefix[k] = 0xffff; suffix[k] = (BYTE)k; }
+        int next = 258, csize = 9; uint32_t bits = 0; int nb = 0; size_t i = 0, got = 0; int old = -1; BYTE first = 0;
         *out = 0;
         while (got < want) {
-            while (nb < csize) { if (i >= n) { *out = got; return true; } bits = (bits << 8) | s[i++]; nb += 8; }
+            while (nb < csize) { if (i >= n) { *out = got; return S_OK; } bits = (bits << 8) | s[i++]; nb += 8; }
             int code = (int)((bits >> (nb - csize)) & ((1u << csize) - 1)); nb -= csize;
-            if (code == 256) { reset(); csize = 9; old = -1; continue; }
+            if (code == 256) { next = 258; csize = 9; old = -1; continue; }
             if (code == 257) break;
-            std::vector<BYTE> entry;
-            if (code < (int)dict.size()) entry = dict[code];
-            else if (old >= 0 && code == (int)dict.size()) { entry = dict[old]; entry.push_back(dict[old][0]); }
-            else return false;
-            size_t l = std::min(entry.size(), want - got);
-            memcpy(o + got, entry.data(), l); got += l;
-            if (old >= 0 && dict.size() < 4096) {
-                /* sized up front: GCC 13 flagged copy + push_back with a false -Wstringop-overflow */
-                std::vector<BYTE> ne(dict[old].size() + 1);
-                memcpy(ne.data(), dict[old].data(), dict[old].size()); ne.back() = entry[0];
-                dict.push_back(std::move(ne));
-            }
+            if (code > next || (old < 0 && code >= 256)) return WINCODEC_ERR_BADIMAGE;
+            int sp = 0, c = code;
+            if (code == next) { stack[sp++] = first; c = old; }
+            while (c >= 258 && sp < 4096) { stack[sp++] = suffix[c]; c = prefix[c]; }
+            stack[sp++] = suffix[c]; first = suffix[c];
+            while (sp && got < want) o[got++] = stack[--sp];
+            if (old >= 0 && next < 4096) { prefix[next] = (uint16_t)old; suffix[next] = first; next++; }
             old = code;
             /* TIFF LZW switches code width one code early */
-            if (dict.size() + 1 >= (1u << csize) && csize < 12) csize++;
+            if (next + 1 >= (1 << csize) && csize < 12) csize++;
         }
         *out = got;
-        return true;
+        return S_OK;
     }
     static void copy_bits_row(BYTE *dst, uint64_t dst_bit, const BYTE *src, uint64_t nbits)
     {
@@ -562,7 +623,7 @@ public:
             switch (d.comp) {
             case 1: memcpy(o, p + so, std::min(n - so, chunk_want)); return S_OK;
             case 32773: unpackbits(p + so, sc, o, chunk_want); return S_OK;
-            case 5: { size_t l; return unlzw(p + so, sc, o, chunk_want, &l) ? S_OK : WINCODEC_ERR_BADIMAGE; }
+            case 5: { size_t l; return unlzw(p + so, sc, o, chunk_want, &l); }
             case 8: case 32946: {
                 uLongf len = (uLongf)chunk_want;
                 int r = uncompress(o, &len, p + so, (uLong)sc);
@@ -761,7 +822,10 @@ public:
     }
     bool frame_meta(UINT i, std::vector<IWICMetadataReader_ *> &out) override
     {
-        if (auto *r = wic_parse_ifd(data->p, data->n, ifds[i].off, le, GUID_MetadataFormatIfd)) out.push_back(r);
+        if (auto *r = wic_parse_ifd(data->p, data->n, ifds[i].off, le, GUID_MetadataFormatIfd)) {
+            if (!tt::try_vec_grow(out, out.size() + 1)) { r->Release(); return false; }
+            out.push_back(r);
+        }
         return true;
     }
     DWORD caps() override { return 2 | 4 | 8; }
@@ -802,7 +866,7 @@ public:
     HRESULT parse() override
     {
         width = 0; height = 0; depth = 1; mips = 1; array = 1; faces = 1; dxgi = 0; dim = 1; alpha_mode = 0;
-        block_bytes = 0; block_w = 1; premul_src = false; data_off = 0; subs.clear();
+        block_bytes = 0; block_w = 1; premul_src = false; data_off = 0; subs.clear(); frames.clear();
         const BYTE *p = data->p; size_t n = data->n;
         if (n < 4) return WINCODEC_ERR_STREAMREAD;
         if (memcmp(p, "DDS ", 4)) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
@@ -852,10 +916,12 @@ public:
                     return WINCODEC_ERR_BADIMAGE;
                 for (UINT s = 0; s < dd; s++) {
                     if (sz > n - off) return WINCODEC_ERR_BADIMAGE;
+                    if (!tt::try_vec_grow(subs, subs.size() + 1) || !tt::try_vec_grow(frames, frames.size() + 1))
+                        return E_OUTOFMEMORY;
                     Sub sb = { (UINT)a, m, s, (size_t)off, w, h };
                     subs.push_back(sb);
                     wic_frame_info f; f.w = w; f.h = h; f.fmt = fmt; f.off = (size_t)off; f.len = (size_t)sz;
-                    frames.push_back(f);
+                    frames.push_back(std::move(f));
                     off += sz;
                 }
             }
@@ -909,7 +975,7 @@ public:
                     BYTE *o = dst + (size_t)y * stride + 4 * x;
                     BYTE a = px[k][3];
                     if (*f.fmt == GUID_WICPixelFormat32bppBGRA || premul_src || a == 255) { o[0] = px[k][0]; o[1] = px[k][1]; o[2] = px[k][2]; }
-                    else { o[0] = (BYTE)((px[k][0] * a + 127) / 255); o[1] = (BYTE)((px[k][1] * a + 127) / 255); o[2] = (BYTE)((px[k][2] * a + 127) / 255); }
+                    else { o[0] = (BYTE)div255(px[k][0] * a); o[1] = (BYTE)div255(px[k][1] * a); o[2] = (BYTE)div255(px[k][2] * a); }
                     o[3] = a;
                 }
             }
@@ -936,11 +1002,15 @@ public:
     }
     HRESULT dds_blocks(UINT i, const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
     {
-        if (rc && (rc->X < 0 || rc->Y < 0 || rc->Width <= 0 || rc->Height <= 0)) return E_INVALIDARG;
+        WICRect local_rc{};
+        if (rc) {
+            if (!tt_probe_peek_copy(&local_rc, rc, sizeof(local_rc))) return E_INVALIDARG;
+            if (local_rc.X < 0 || local_rc.Y < 0 || local_rc.Width <= 0 || local_rc.Height <= 0) return E_INVALIDARG;
+        }
         WICDdsFormatInfo info; UINT bw, bh;
         dds_format(i, &info, &bw, &bh);
         const wic_frame_info &f = frames[i];
-        HRESULT hr = wic_copy_rect(data->p + f.off, bw * block_bytes, bw, bh, block_bytes * 8, rc, stride, size, buf);
+        HRESULT hr = wic_copy_rect(data->p + f.off, bw * block_bytes, bw, bh, block_bytes * 8, rc ? &local_rc : nullptr, stride, size, buf);
         return hr == WINCODEC_ERR_INSUFFICIENTBUFFER ? E_INVALIDARG : hr;
     }
 };

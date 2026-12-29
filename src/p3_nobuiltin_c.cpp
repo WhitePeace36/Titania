@@ -6022,7 +6022,22 @@ static WINAPI DWORD tt_GetNPPBlobTable(HBLOB hFilterBlob, NppBlobTable **ppBlobT
             if (!npp_valid_blob_locked(s, hFilterBlob, &f)) { delete cand; return NMERR_INVALID_BLOB_; }
             matched = npp_blob_matches_filter_locked(cand, f);
         }
-        if (matched) s.blobs.insert(cand);
+        if (matched) {
+            size_t bc = s.blobs.bucket_count();
+            size_t need = sizeof(NppBlobObj *) * 3u;
+            if (s.blobs.size() + 1u >= bc) {
+                size_t nbc = bc < 16u ? 16u : bc, bb = 0;
+                if (__builtin_mul_overflow(nbc, 3u * sizeof(void *), &bb) || __builtin_add_overflow(need, bb, &need)) {
+                    delete cand;
+                    return NMERR_OUT_OF_MEMORY_;
+                }
+            }
+            if (!tt::try_alloc_probe(need)) {
+                delete cand;
+                return NMERR_OUT_OF_MEMORY_;
+            }
+            s.blobs.insert(cand);
+        }
     }
     if (!matched) {
         delete cand;
@@ -6041,14 +6056,25 @@ static WINAPI DWORD tt_GetNPPBlobTable(HBLOB hFilterBlob, NppBlobTable **ppBlobT
 
 static WINAPI DWORD tt_DestroyNPPBlobTable(NppBlobTable *pBlobTable)
 {
-    if (!pBlobTable || !tt_mem_readable(pBlobTable, sizeof(DWORD))) return NMERR_INVALID_PARAMETER_;
-    DWORD count = pBlobTable->dwNumBlobs;
+    DWORD count = 0;
+    if (!pBlobTable || !tt_probe_peek_copy(&count, &pBlobTable->dwNumBlobs, sizeof(count)))
+        return NMERR_INVALID_PARAMETER_;
     size_t arr_bytes = 0, sz = 0;
     if (!tt::checked_mul((size_t)count, sizeof(HBLOB), &arr_bytes) ||
         !tt::checked_add(sizeof(DWORD), arr_bytes, &sz) ||
         !tt_mem_readable(pBlobTable, sz)) return NMERR_INVALID_PARAMETER_;
+    HBLOB small_blobs[16];
+    std::vector<HBLOB> heap_blobs;
+    HBLOB *snapped = small_blobs;
+    if (count > 16u) {
+        if (!tt::try_vec_grow(heap_blobs, count)) return NMERR_OUT_OF_MEMORY_;
+        heap_blobs.resize(count);
+        snapped = heap_blobs.data();
+    }
+    if (arr_bytes && !tt_probe_peek_copy(snapped, pBlobTable->hBlobs, arr_bytes))
+        return NMERR_INVALID_PARAMETER_;
     for (DWORD i = 0; i < count; i++) {
-        if (pBlobTable->hBlobs[i]) tt_DestroyBlob(pBlobTable->hBlobs[i]);
+        if (snapped[i]) tt_DestroyBlob(snapped[i]);
     }
     tt_heap_free(pBlobTable);
     return NMERR_SUCCESS_;
@@ -6074,11 +6100,11 @@ static WINAPI DWORD tt_GetNPPBlobFromUI(HWND hwnd, HBLOB hFilterBlob, HBLOB *phB
 static WINAPI DWORD tt_SelectNPPBlobFromTable(HWND hwnd, NppBlobTable *pBlobTable, HBLOB *phBlob)
 {
     (void)hwnd;
-    if (!phBlob || !tt_mem_writable(phBlob, sizeof(*phBlob))) return NMERR_INVALID_PARAMETER_;
-    *phBlob = nullptr;
-    if (!pBlobTable || !tt_mem_readable(pBlobTable, sizeof(NppBlobTable))) return NMERR_INVALID_PARAMETER_;
-    if (pBlobTable->dwNumBlobs == 0) return NMERR_NO_NPP_SELECTED_;
-    return tt_DuplicateBlob(pBlobTable->hBlobs[0], phBlob);
+    if (!tt_probe_out_ptr((void **)phBlob)) return NMERR_INVALID_PARAMETER_;
+    NppBlobTable tbl{};
+    if (!pBlobTable || !tt_probe_peek_copy(&tbl, pBlobTable, sizeof(tbl))) return NMERR_INVALID_PARAMETER_;
+    if (tbl.dwNumBlobs == 0) return NMERR_NO_NPP_SELECTED_;
+    return tt_DuplicateBlob(tbl.hBlobs[0], phBlob);
 }
 
 /* ---- COM INPP Interface returned by CreateNPPInterface ---- */

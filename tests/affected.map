@@ -21354,3 +21354,11 @@ src/cabinet.cpp                       ^test_h38_p1_share_cab_ndr_1440\b
 src/cab.cpp                           ^test_h38_p1_share_cab_ndr_1440\b
 src/ndr_ext.cpp                       ^test_h38_p1_share_cab_ndr_1440\b
 tests/test_h38_p1_share_cab_ndr_1440.c ^test_h38_p1_share_cab_ndr_1440\b
+
+# test_h38_p1_wicf_ocl_sec_1440: Hunt 38 P1 WIC formats, OpenCL, RtlSetSecurityObjectEx, p3_nobuiltin_a/c
+src/wic_formats.cpp                   ^test_h38_p1_wicf_ocl_sec_1440\b
+src/opencl.cpp                        ^test_h38_p1_wicf_ocl_sec_1440\b
+src/ntdll_sec_ext.cpp                 ^test_h38_p1_wicf_ocl_sec_1440\b
+src/p3_nobuiltin_a.cpp                ^test_h38_p1_wicf_ocl_sec_1440\b
+src/p3_nobuiltin_c.cpp                ^test_h38_p1_wicf_ocl_sec_1440\b
+tests/test_h38_p1_wicf_ocl_sec_1440.c ^test_h38_p1_wicf_ocl_sec_1440\b

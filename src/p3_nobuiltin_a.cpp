@@ -97,7 +97,7 @@ static bool read_wstr(const WCHAR *p, size_t max_chars, std::u16string *out)
 static std::u16string to_lower_w(const std::u16string &s)
 {
     std::u16string out;
-    out.reserve(s.size());
+    if (!tt::try_str_reserve(out, s.size())) return out;
     for (char16_t ch : s) out.push_back((char16_t)tt_downcase16_hot((WCHAR)ch));
     return out;
 }
@@ -262,9 +262,8 @@ ULONG_PTR g_wds_next_cookie = 0x57440001u;
 
 static bool wds_read_guest_data(const void *pData, WdsDataStored *out)
 {
-    if (!pData || !tt_mem_readable(pData, sizeof(WdsDataGuest))) return false;
     WdsDataGuest g{};
-    memcpy(&g, pData, sizeof(g));
+    if (!pData || !tt_probe_peek_copy(&g, pData, sizeof(g))) return false;
     out->type = g.dwType;
     out->num = 0;
     out->bytes.clear();
@@ -280,11 +279,14 @@ static bool wds_read_guest_data(const void *pData, WdsDataStored *out)
     case WDS_DATA_BINARY:
     case WDS_DATA_STRINGA:
     case WDS_DATA_STRINGW:
-        if (g.cbSize > (16u << 20)) return false;
         if (g.cbSize > 0) {
             if (!g.pvData || !tt_mem_readable(g.pvData, g.cbSize)) return false;
+            if (!tt::try_vec_grow(out->bytes, g.cbSize)) return false;
             out->bytes.resize(g.cbSize);
-            memcpy(out->bytes.data(), g.pvData, g.cbSize);
+            if (!tt_probe_peek_copy(out->bytes.data(), g.pvData, g.cbSize)) {
+                out->bytes.clear();
+                return false;
+            }
         }
         return true;
     default:
@@ -297,6 +299,7 @@ static bool wds_write_guest_data(const WdsDataStored &src, void *pData)
     if (!pData || !tt_mem_writable(pData, sizeof(WdsDataGuest))) return false;
     WdsDataGuest g{};
     g.dwType = src.type;
+    void *dup = nullptr;
     switch (src.type) {
     case WDS_DATA_NONE:
         g.cbSize = 0;
@@ -314,11 +317,24 @@ static bool wds_write_guest_data(const WdsDataStored &src, void *pData)
     case WDS_DATA_STRINGW: {
         g.cbSize = (DWORD)src.bytes.size();
         if (!src.bytes.empty()) {
-            void *dup = tt_heap_alloc(src.bytes.size(), false);
+            dup = tt_heap_alloc(src.bytes.size(), false);
             if (!dup) return false;
             memcpy(dup, src.bytes.data(), src.bytes.size());
             {
                 tt::ScopedLock lk(g_wds_lock);
+                size_t bc = g_wds_data_allocs.bucket_count();
+                size_t need = sizeof(void *) * 3u;
+                if (g_wds_data_allocs.size() + 1u >= bc) {
+                    size_t nbc = bc < 16u ? 16u : bc, bb = 0;
+                    if (__builtin_mul_overflow(nbc, 3u * sizeof(void *), &bb) || __builtin_add_overflow(need, bb, &need)) {
+                        tt_heap_free(dup);
+                        return false;
+                    }
+                }
+                if (!tt::try_alloc_probe(need)) {
+                    tt_heap_free(dup);
+                    return false;
+                }
                 g_wds_data_allocs.insert(dup);
             }
             g.pvData = dup;
@@ -328,7 +344,16 @@ static bool wds_write_guest_data(const WdsDataStored &src, void *pData)
     default:
         return false;
     }
-    memcpy(pData, &g, sizeof(g));
+    if (!tt_probe_poke_copy(pData, &g, sizeof(g))) {
+        if (dup) {
+            {
+                tt::ScopedLock lk(g_wds_lock);
+                g_wds_data_allocs.erase(dup);
+            }
+            tt_heap_free(dup);
+        }
+        return false;
+    }
     return true;
 }
 

@@ -24,6 +24,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include <atomic>
 #include <dlfcn.h>
 #include <memory>
@@ -463,6 +464,9 @@ static cl_int filter_extension_string(const char *host_exts, size_t param_value_
         while (*end && *end != ' ') end++;
         size_t len = (size_t)(end - p);
         if (extension_is_supported(p, len)) {
+            size_t add = len + (!out.empty() ? 1u : 0u), need_cap = 0;
+            if (__builtin_add_overflow(out.size(), add, &need_cap) || !tt::try_str_reserve(out, need_cap))
+                return CL_OUT_OF_HOST_MEMORY;
             if (!out.empty()) out.push_back(' ');
             out.append(p, len);
         }
@@ -481,7 +485,8 @@ static cl_int filter_extensions_with_version(const cl_name_version *raw, size_t 
                                              size_t *param_value_size_ret)
 {
     std::vector<cl_name_version> kept;
-    kept.reserve(count);
+    if (count && !tt::try_vec_grow(kept, count))
+        return CL_OUT_OF_HOST_MEMORY;
     for (size_t i = 0; i < count; i++) {
         size_t nlen = strnlen(raw[i].name, sizeof(raw[i].name));
         if (extension_is_supported(raw[i].name, nlen))
@@ -861,9 +866,26 @@ static uintptr_t alloc_cb_id_locked(void)
     return 0;
 }
 
+template <typename Map>
+static bool try_map_insert_probe(const Map &m) noexcept
+{
+    size_t need = sizeof(typename Map::value_type) + 2u * sizeof(void *);
+    size_t bc = m.bucket_count();
+    if (m.size() + 1u >= bc) {
+        /* Empty libstdc++ unordered_map has bucket_count()==1; clamp >=16 to cover initial prime buckets. */
+        size_t next_bc = bc < 16u ? 16u : bc;
+        size_t buckets_bytes = 0;
+        if (__builtin_mul_overflow(next_bc, 3u * sizeof(void *), &buckets_bytes) ||
+            __builtin_add_overflow(need, buckets_bytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 static uintptr_t register_oneshot_cb(void *guest_fn, void *guest_user)
 {
     tt::ScopedLock lk(cl_cb_lock);
+    if (!try_map_insert_probe(cl_oneshot_cbs)) return 0;
     uintptr_t id = alloc_cb_id_locked();
     if (id) cl_oneshot_cbs.emplace(id, CallbackRecord{ guest_fn, guest_user });
     return id;
@@ -889,6 +911,7 @@ static bool take_oneshot_cb(uintptr_t id, CallbackRecord *out)
 static uintptr_t register_ctx_notify_cb(win_cl_context_notify_fn fn, void *user)
 {
     tt::ScopedLock lk(cl_cb_lock);
+    if (!try_map_insert_probe(cl_ctx_notify_cbs)) return 0;
     uintptr_t id = alloc_cb_id_locked();
     if (id) cl_ctx_notify_cbs.emplace(id, CallbackRecord{ (void *)fn, user });
     return id;
@@ -925,13 +948,13 @@ static void host_ctx_notify_cleanup_tramp(cl_context ctx, void *user_data)
     cl_ctx_notify_cbs.erase(id);
 }
 
-static void attach_ctx_notify_track(cl_context ctx, uintptr_t notify_id)
+static bool attach_ctx_notify_track(cl_context ctx, uintptr_t notify_id)
 {
-    if (!ctx || !notify_id) return;
+    if (!ctx || !notify_id) return true;
     pfn_clSetContextDestructorCallback fn = host_clSetContextDestructorCallback.load();
     if (fn && fn(ctx, host_ctx_notify_cleanup_tramp, (void *)notify_id) == CL_SUCCESS) {
         /* OpenCL 3.0 destructor callback owns cleanup of cl_ctx_notify_cbs[notify_id]. */
-        return;
+        return true;
     }
     /* Fallback for OpenCL < 3.0 drivers: track external refcount by (ctx, notify_id).
      * Note: external refcount drops to 0 when the guest releases its last handle (even if
@@ -939,9 +962,17 @@ static void attach_ctx_notify_track(cl_context ctx, uintptr_t notify_id)
      * Erase any stale record for a reused context address before overwriting. */
     tt::ScopedLock lk(cl_cb_lock);
     auto old_it = cl_ctx_tracks.find(ctx);
-    if (old_it != cl_ctx_tracks.end())
+    if (old_it != cl_ctx_tracks.end()) {
         cl_ctx_notify_cbs.erase(old_it->second.notify_id);
-    cl_ctx_tracks[ctx] = ContextNotifyTrack{ notify_id, 1 };
+        old_it->second = ContextNotifyTrack{ notify_id, 1 };
+        return true;
+    }
+    if (!try_map_insert_probe(cl_ctx_tracks)) {
+        cl_ctx_notify_cbs.erase(notify_id);
+        return false;
+    }
+    cl_ctx_tracks.emplace(ctx, ContextNotifyTrack{ notify_id, 1 });
+    return true;
 }
 
 static void host_program_notify_tramp(cl_program program, void *user_data)
@@ -1075,10 +1106,13 @@ static WINAPI cl_int tt_clGetPlatformInfo(cl_platform_id platform, cl_platform_i
     if (!host_clGetPlatformInfo || !valid_cl_obj(platform))
         return CL_INVALID_PLATFORM;
     if (param_name == CL_PLATFORM_EXTENSIONS) {
-        size_t unix_size = 0;
+        size_t unix_size = 0, alloc_sz = 0;
         cl_int r = host_clGetPlatformInfo(platform, param_name, 0, nullptr, &unix_size);
         if (r != CL_SUCCESS) return r;
-        std::vector<char> raw(unix_size + 1, 0);
+        if (__builtin_add_overflow(unix_size, (size_t)1u, &alloc_sz)) return CL_OUT_OF_HOST_MEMORY;
+        std::vector<char> raw;
+        if (!tt::try_vec_grow(raw, alloc_sz)) return CL_OUT_OF_HOST_MEMORY;
+        raw.assign(alloc_sz, 0);
         if (unix_size > 0) {
             r = host_clGetPlatformInfo(platform, param_name, unix_size, raw.data(), nullptr);
             if (r != CL_SUCCESS) return r;
@@ -1091,7 +1125,9 @@ static WINAPI cl_int tt_clGetPlatformInfo(cl_platform_id platform, cl_platform_i
         if (r != CL_SUCCESS) return r;
         if (unix_size % sizeof(cl_name_version) != 0) return CL_INVALID_VALUE;
         size_t count = unix_size / sizeof(cl_name_version);
-        std::vector<cl_name_version> raw(count);
+        std::vector<cl_name_version> raw;
+        if (count && !tt::try_vec_grow(raw, count)) return CL_OUT_OF_HOST_MEMORY;
+        raw.resize(count);
         if (unix_size > 0) {
             r = host_clGetPlatformInfo(platform, param_name, unix_size, raw.data(), nullptr);
             if (r != CL_SUCCESS) return r;
@@ -1149,10 +1185,13 @@ static WINAPI cl_int tt_clGetDeviceInfo(cl_device_id device, cl_device_info para
     if (!host_clGetDeviceInfo || !valid_cl_obj(device))
         return CL_INVALID_DEVICE;
     if (param_name == CL_DEVICE_EXTENSIONS) {
-        size_t unix_size = 0;
+        size_t unix_size = 0, alloc_sz = 0;
         cl_int r = host_clGetDeviceInfo(device, param_name, 0, nullptr, &unix_size);
         if (r != CL_SUCCESS) return r;
-        std::vector<char> raw(unix_size + 1, 0);
+        if (__builtin_add_overflow(unix_size, (size_t)1u, &alloc_sz)) return CL_OUT_OF_HOST_MEMORY;
+        std::vector<char> raw;
+        if (!tt::try_vec_grow(raw, alloc_sz)) return CL_OUT_OF_HOST_MEMORY;
+        raw.assign(alloc_sz, 0);
         if (unix_size > 0) {
             r = host_clGetDeviceInfo(device, param_name, unix_size, raw.data(), nullptr);
             if (r != CL_SUCCESS) return r;
@@ -1165,7 +1204,9 @@ static WINAPI cl_int tt_clGetDeviceInfo(cl_device_id device, cl_device_info para
         if (r != CL_SUCCESS) return r;
         if (unix_size % sizeof(cl_name_version) != 0) return CL_INVALID_VALUE;
         size_t count = unix_size / sizeof(cl_name_version);
-        std::vector<cl_name_version> raw(count);
+        std::vector<cl_name_version> raw;
+        if (count && !tt::try_vec_grow(raw, count)) return CL_OUT_OF_HOST_MEMORY;
+        raw.resize(count);
         if (unix_size > 0) {
             r = host_clGetDeviceInfo(device, param_name, unix_size, raw.data(), nullptr);
             if (r != CL_SUCCESS) return r;
@@ -1297,7 +1338,11 @@ static WINAPI cl_context tt_clCreateContext(const cl_context_properties *propert
                                           pfn_notify ? (void *)cb_id : nullptr,
                                           &err);
     if (ctx) {
-        if (cb_id) attach_ctx_notify_track(ctx, cb_id);
+        if (cb_id && !attach_ctx_notify_track(ctx, cb_id)) {
+            if (host_clReleaseContext) host_clReleaseContext(ctx);
+            set_err_safe(errcode_ret, CL_OUT_OF_HOST_MEMORY);
+            return nullptr;
+        }
     } else if (cb_id) {
         unregister_ctx_notify_cb(cb_id);
     }
@@ -1341,7 +1386,11 @@ static WINAPI cl_context tt_clCreateContextFromType(const cl_context_properties 
                                                   pfn_notify ? (void *)cb_id : nullptr,
                                                   &err);
     if (ctx) {
-        if (cb_id) attach_ctx_notify_track(ctx, cb_id);
+        if (cb_id && !attach_ctx_notify_track(ctx, cb_id)) {
+            if (host_clReleaseContext) host_clReleaseContext(ctx);
+            set_err_safe(errcode_ret, CL_OUT_OF_HOST_MEMORY);
+            return nullptr;
+        }
     } else if (cb_id) {
         unregister_ctx_notify_cb(cb_id);
     }
@@ -3394,10 +3443,18 @@ struct PlatExtHash {
 };
 std::unordered_map<PlatExtKey, void *, PlatExtHash> cl_plat_exts;
 
-static void record_plat_ext(cl_platform_id plat, uint8_t id, void *fn)
+static bool record_plat_ext(cl_platform_id plat, uint8_t id, void *fn)
 {
     tt::ScopedLock lk(cl_cb_lock);
-    cl_plat_exts[PlatExtKey{ plat, id }] = fn;
+    PlatExtKey k{ plat, id };
+    auto it = cl_plat_exts.find(k);
+    if (it != cl_plat_exts.end()) {
+        it->second = fn;
+        return true;
+    }
+    if (!try_map_insert_probe(cl_plat_exts)) return false;
+    cl_plat_exts.emplace(k, fn);
+    return true;
 }
 
 static void *lookup_plat_ext(cl_platform_id plat, uint8_t id)
@@ -3427,7 +3484,10 @@ static cl_platform_id platform_of_context(cl_context ctx)
         sz < sizeof(cl_device_id))
         return nullptr;
     cl_device_id dev = nullptr;
-    std::vector<cl_device_id> devs(sz / sizeof(cl_device_id), nullptr);
+    size_t count = sz / sizeof(cl_device_id);
+    std::vector<cl_device_id> devs;
+    if (!tt::try_vec_grow(devs, count)) return nullptr;
+    devs.assign(count, nullptr);
     if (host_clGetContextInfo(ctx, CL_CONTEXT_DEVICES_, devs.size() * sizeof(cl_device_id), devs.data(), nullptr) == CL_SUCCESS)
         dev = devs[0];
     return platform_of_device(dev);
@@ -3625,8 +3685,10 @@ static WINAPI void *tt_clGetExtensionFunctionAddress(const char *func_name)
     if (!func_name || !tt_safe_strnlen(func_name, 1, 256, &len) || len == 0 || len >= 256)
         return nullptr;
 
-    std::string name(func_name, len);
-    const ExtThunkEntry *entry = lookup_known_ext_entry(name.c_str());
+    char name[256];
+    if (!tt_probe_peek_copy(name, func_name, len)) return nullptr;
+    name[len] = '\0';
+    const ExtThunkEntry *entry = lookup_known_ext_entry(name);
     if (!entry) return nullptr; /* Never expose raw SysV host pointers to guest PE code */
 
     /* clIcdGetPlatformIDsKHR is always implemented by our ICD loader bridge. */
@@ -3636,9 +3698,9 @@ static WINAPI void *tt_clGetExtensionFunctionAddress(const char *func_name)
     if (!cl_lib) return nullptr;
     void *host_fn = entry->load_fn(entry->host_slot);
     if (!host_fn && host_clGetExtensionFunctionAddress)
-        host_fn = host_clGetExtensionFunctionAddress(name.c_str());
+        host_fn = host_clGetExtensionFunctionAddress(name);
     if (!host_fn)
-        host_fn = dlsym(cl_lib, name.c_str());
+        host_fn = dlsym(cl_lib, name);
     if (!host_fn) return nullptr;
     entry->bind_fn(entry->host_slot, host_fn);
     return entry->win_fn;
@@ -3652,8 +3714,10 @@ static WINAPI void *tt_clGetExtensionFunctionAddressForPlatform(cl_platform_id p
     if (!valid_cl_obj(platform))
         return nullptr;
 
-    std::string name(func_name, len);
-    const ExtThunkEntry *entry = lookup_known_ext_entry(name.c_str());
+    char name[256];
+    if (!tt_probe_peek_copy(name, func_name, len)) return nullptr;
+    name[len] = '\0';
+    const ExtThunkEntry *entry = lookup_known_ext_entry(name);
     if (!entry) return nullptr; /* Never expose raw SysV host pointers to guest PE code */
 
     /* clIcdGetPlatformIDsKHR is always implemented by our ICD loader bridge. */
@@ -3662,20 +3726,20 @@ static WINAPI void *tt_clGetExtensionFunctionAddressForPlatform(cl_platform_id p
     cl_ensure_host();
     if (!host_clGetExtensionFunctionAddressForPlatform)
         return nullptr;
-    void *plat_fn = host_clGetExtensionFunctionAddressForPlatform(platform, name.c_str());
+    void *plat_fn = host_clGetExtensionFunctionAddressForPlatform(platform, name);
     if (!plat_fn) return nullptr;
 
     /* Per-platform EXT/KHR thunks dispatch via per-platform table so multi-ICD loaders
      * never misdispatch Platform B into Platform A's vendor-private pointer. */
     if (entry->plat_ext_id != EXT_NONE) {
-        record_plat_ext(platform, entry->plat_ext_id, plat_fn);
+        if (!record_plat_ext(platform, entry->plat_ext_id, plat_fn)) return nullptr;
         return entry->win_fn;
     }
 
     /* Core/GL slots must hold only an ICD-loader-dispatched symbol from libOpenCL.so.1. */
     if (entry->load_fn(entry->host_slot))
         return entry->win_fn;
-    void *icd_fn = cl_lib ? dlsym(cl_lib, name.c_str()) : nullptr;
+    void *icd_fn = cl_lib ? dlsym(cl_lib, name) : nullptr;
     if (icd_fn) {
         entry->bind_fn(entry->host_slot, icd_fn);
         return entry->win_fn;

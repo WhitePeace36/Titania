@@ -9,6 +9,8 @@
 #include "util/try_alloc.h"
 #include <openssl/sha.h>
 
+extern bool tt_caller_is_system_service(void);   /* security_objects.cpp */
+
 namespace {
 
 constexpr NTSTATUS ST_SUCCESS                = 0;
@@ -1661,28 +1663,90 @@ static WINAPI NTSTATUS tt_RtlSetInformationAcl(ACL_ *acl, const void *info, ULON
     return ST_SUCCESS;
 }
 
+constexpr ULONG SEF_DACL_AUTO_INHERIT_     = 0x0001u;
+constexpr ULONG SEF_SACL_AUTO_INHERIT_     = 0x0002u;
+constexpr ULONG SEF_AVOID_PRIVILEGE_CHECK_ = 0x0008u;
+constexpr ULONG SEF_AVOID_OWNER_CHECK_     = 0x0010u;
+
+static bool rtl_owner_allowed(const void *sid, token *tok)
+{
+    if (!tok) {
+        if (sid_eq(sid, make_sid(5, { 18 }).b) && tt_caller_is_system_service()) return true;
+        TokRef t((HANDLE)(LONG_PTR)-6);
+        if (!t) return false;
+        sid_buf u = token_user_sid(t.t), ba = make_sid(5, { 32, 544 });
+        if (sid_eq(sid, u.b) || (sid_eq(sid, ba.b) && token_has_sid(t.t, ba.b, false))) return true;
+        return token_priv_enabled(t.t, 18 /* SeRestorePrivilege */);
+    }
+    if (sid_eq(sid, make_sid(5, { 18 }).b)) {
+        tt::ScopedLock l(tok->lock);
+        if (tok->acct == TOK_ACCT_SYSTEM) return true;
+    }
+    sid_buf u = token_user_sid(tok), ba = make_sid(5, { 32, 544 });
+    if (sid_eq(sid, u.b) || (sid_eq(sid, ba.b) && token_has_sid(tok, ba.b, false))) return true;
+    return token_priv_enabled(tok, 18 /* SeRestorePrivilege */);
+}
+
+static DWORD rtl_caller_il_rid(void)
+{
+    if (tt_caller_is_system_service()) return 16384u;
+    TokRef t((HANDLE)(LONG_PTR)-6);
+    if (!t) return 12288u;
+    tt::ScopedLock l(t->lock);
+    return t->acct == TOK_ACCT_SYSTEM && t->il < 0 ? 16384u : token_il(t.t);
+}
+
+static bool rtl_sacl_label_needs_relabel(const ACL_ *sacl, DWORD limit_il)
+{
+    if (!sacl) return false;
+    const BYTE *p = (const BYTE *)(sacl + 1);
+    for (WORD i = 0; i < sacl->AceCount; i++, p += tt_rd16_le(p + 2)) {
+        if (p[0] != 0x11) continue;
+        const BYTE *sid = p + 8;
+        if (sid[0] == 1 && sid[1] == 1 && memcmp(sid + 2, "\0\0\0\0\0\x10", 6) == 0 && tt_rd32_le(sid + 8) > limit_il)
+            return true;
+    }
+    return false;
+}
+
 static WINAPI NTSTATUS tt_RtlSetSecurityObjectEx(DWORD info, const SD_ *mod_sd, void **obj_sd_ptr,
     ULONG flags, const GENERIC_MAPPING_ *map, HANDLE tok)
 {
-    (void)flags; (void)tok;
     NTSTATUS st = ST_SUCCESS;
     if (!obj_sd_ptr || !mod_sd) return ST_INVALID_PARAMETER;
     void *old_sd = nullptr;
     if (!tt_probe_read_val(obj_sd_ptr, &old_sd, &st)) return st;
     if (!tt_probe_write_range(obj_sd_ptr, sizeof(*obj_sd_ptr), &st)) return st;
     if (!old_sd) return ST_INVALID_SECURITY_DESCR;
+    GENERIC_MAPPING_ gm = file_mapping;
+    if (map) {
+        if (!tt_probe_read_val(map, &gm, &st)) return st;
+    }
+    TokRef t(tok ? tok : (HANDLE)(LONG_PTR)-6, 0x8);
+    if (tok && !t) return token_err_to_nt_ext(tok, t.err ? t.err : ERROR_INVALID_HANDLE);
     sd_snap cur, in;
     if (!sd_copy(cur, (const SD_ *)old_sd, &st)) return st ? st : ST_INVALID_SECURITY_DESCR;
     const WORD old_ctrl = cur.ctrl;
     bool bad_acl = false;
     if (!sd_copy(in, mod_sd, &st, &bad_acl)) return st ? st : bad_acl ? ST_INVALID_ACL : ST_INVALID_SECURITY_DESCR;
-    GENERIC_MAPPING_ gm = file_mapping;
-    if (map) {
-        if (!tt_probe_read_val(map, &gm, &st)) return st;
-    }
     DWORD what = info & 0x1Fu;
     if ((what & 1u) && !in.part[0]) return ST_INVALID_OWNER;
     if ((what & 2u) && !in.part[1]) return ST_INVALID_PRIMARY_GROUP;
+    if (!(flags & SEF_AVOID_PRIVILEGE_CHECK_)) {
+        if ((what & 8u) && !(t && token_priv_enabled(t.t, 8 /* SeSecurityPrivilege */)))
+            return ST_PRIVILEGE_NOT_HELD;
+        if ((what & 0x18u) && (in.ctrl & SE_SACL_PRESENT_)) {
+            DWORD lim = t ? ([&]{ tt::ScopedLock l(t->lock); return t->acct == TOK_ACCT_SYSTEM && t->il < 0 ? 16384u : token_il(t.t); }()) : 12288u;
+            if (!tok) lim = std::max(rtl_caller_il_rid(), 12288u);
+            if (rtl_sacl_label_needs_relabel((const ACL_ *)in.part[2], lim) &&
+                !(t && token_priv_enabled(t.t, 32 /* SeRelabelPrivilege */)))
+                return ST_PRIVILEGE_NOT_HELD;
+        }
+    }
+    if ((what & 1u) && !(flags & SEF_AVOID_OWNER_CHECK_) &&
+        !(cur.part[0] && sid_eq(in.part[0], cur.part[0])) &&
+        !(tok ? (t && rtl_owner_allowed(in.part[0], t.t)) : rtl_owner_allowed(in.part[0], nullptr)))
+        return ST_INVALID_OWNER;
     std::vector<BYTE> mapped_sacl, mapped_dacl;
     if (what & 1u) {
         cur.part[0] = in.part[0];
@@ -1700,6 +1764,7 @@ static WINAPI NTSTATUS tt_RtlSetSecurityObjectEx(DWORD info, const SD_ *mod_sd, 
             cur.part[2] = nullptr;
         }
         cur.ctrl = (WORD)((cur.ctrl & ~part_ctrl[2]) | (in.ctrl & part_ctrl[2]));
+        if ((flags & SEF_SACL_AUTO_INHERIT_) && in.part[2]) cur.ctrl |= SE_SACL_AUTO_INHERITED_;
         if (info & 0x40000000u /* PROTECTED_SACL_SECURITY_INFORMATION */) cur.ctrl |= SE_SACL_PROTECTED_;
         else if (info & 0x10000000u /* UNPROTECTED_SACL_SECURITY_INFORMATION */) cur.ctrl &= (WORD)~SE_SACL_PROTECTED_;
     } else if (what & 16u) {
@@ -1712,13 +1777,17 @@ static WINAPI NTSTATUS tt_RtlSetSecurityObjectEx(DWORD info, const SD_ *mod_sd, 
         cur.ctrl |= SE_SACL_PRESENT_;
     }
     if (what & 4u) {
+        bool dacl_autoinh = (flags & SEF_DACL_AUTO_INHERIT_) != 0;
+        bool dacl_prot = (info & 0x80000000u) != 0 ||
+                         ((in.ctrl & SE_DACL_PROTECTED_) != 0 && !(info & 0x20000000u));
         if (in.part[3]) {
-            mapped_dacl = mapped_acl((const ACL_ *)in.part[3], &gm);
+            mapped_dacl = mapped_acl((const ACL_ *)in.part[3], &gm, dacl_autoinh && !dacl_prot, dacl_autoinh && dacl_prot);
             cur.part[3] = mapped_dacl.data();
         } else {
             cur.part[3] = nullptr;
         }
         cur.ctrl = (WORD)((cur.ctrl & ~part_ctrl[3]) | (in.ctrl & part_ctrl[3]));
+        if (dacl_autoinh && in.part[3]) cur.ctrl |= SE_DACL_AUTO_INHERITED_;
         if (info & 0x80000000u /* PROTECTED_DACL_SECURITY_INFORMATION */) cur.ctrl |= SE_DACL_PROTECTED_;
         else if (info & 0x20000000u /* UNPROTECTED_DACL_SECURITY_INFORMATION */) cur.ctrl &= (WORD)~SE_DACL_PROTECTED_;
     }
