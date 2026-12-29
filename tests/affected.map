@@ -21200,3 +21200,10 @@ src/gdi_region.cpp                    ^test_h35_p1_perf04_gdi_1440\b
 src/kernel32_sysinfo.cpp              ^test_h35_p1_perf04_gdi_1440\b
 src/gdi_misc.cpp                      ^test_h35_p1_perf04_gdi_1440\b
 tests/test_h35_p1_perf04_gdi_1440.c   ^test_h35_p1_perf04_gdi_1440\b
+
+# test_h34_p2_sc06_abi06_1440: Bug Hunt 34 P2 (redist, redist_ui, proclist, share)
+src/redist.cpp                        ^test_h34_p2_sc06_abi06_1440\b
+src/redist_ui.cpp                     ^test_h34_p2_sc06_abi06_1440\b
+src/proclist.cpp                      ^test_h34_p2_sc06_abi06_1440\b
+src/share.cpp                         ^test_h34_p2_sc06_abi06_1440\b
+tests/test_h34_p2_sc06_abi06_1440.c   ^test_h34_p2_sc06_abi06_1440\b

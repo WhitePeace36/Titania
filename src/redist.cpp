@@ -114,7 +114,17 @@ void mkdirs(const std::string &p)
     for (size_t i = 1; i < p.size(); i++) if (p[i] == '/') mkdir(p.substr(0, i).c_str(), 0755);
     mkdir(p.c_str(), 0755);
 }
-int flock_eintr(int fd, int op) { int r; do { r = flock(fd, op); } while (r < 0 && errno == EINTR); return r; }
+int open_reg_prefix(const std::string &path, int flags, mode_t mode = 0644)
+{
+    int fd = tt_open_eintr(path.c_str(), flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, mode);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { int e = errno; close(fd); errno = e; return -1; }
+    if (!S_ISREG(st.st_mode)) { close(fd); errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL; return -1; }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    return fd;
+}
 /* a directory tree Titania made inside a prefix (an unpacked installer): unlinkat without following
  * symbolic links; a file or a link in its place goes as such */
 void remove_tree_at(int dfd, const char *name)
@@ -1823,21 +1833,26 @@ int wait_lock(int lk, const Entry &e, const std::string &prefix, bool fg)
     std::string path = job_progress_path(e, prefix), part;
     int fd = -1;
     uint64_t off = 0;
-    while ((lr = flock(lk, LOCK_EX | LOCK_NB))) {
-        if (errno != EWOULDBLOCK && errno != EINTR) break;
-        if (fd < 0 && (fd = tt_open_eintr(path.c_str(), O_RDONLY | O_CLOEXEC)) >= 0) {
+    while ((lr = tt_flock_eintr_blocked(lk, LOCK_EX | LOCK_NB))) {
+        if (errno != EWOULDBLOCK) break;
+        if (fd < 0 && (fd = tt_open_regular_ro(path.c_str(), nullptr, true)) >= 0) {
             off = 0; part.clear();
-            if (!flock_eintr(fd, LOCK_EX | LOCK_NB)) { close(fd); fd = -1; }   /* no job holds it: a killed job's stale file */
+            if (!tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB)) { close(fd); fd = -1; }   /* no job holds it: a killed job's stale file */
         }
         struct stat st, now;
         /* removed (the job ended) or replaced by a new job's file: read the new one from its start next time */
-        if (fd >= 0 && (fstat(fd, &st) || stat(path.c_str(), &now) || st.st_ino != now.st_ino || st.st_size < 0 || (uint64_t)st.st_size < off)) { close(fd); fd = -1; }
+        if (fd >= 0 && (fstat(fd, &st) || lstat(path.c_str(), &now) || !S_ISREG(now.st_mode) || st.st_ino != now.st_ino || st.st_size < 0 || (uint64_t)st.st_size < off)) { close(fd); fd = -1; }
         char b[4096];
         ssize_t n;
         while (fd >= 0 && (n = tt_pread_some(fd, b, sizeof b, off)) > 0) {
             off += (uint64_t)n;
             part.append(b, (size_t)n);
-            for (size_t nl; (nl = part.find('\n')) != std::string::npos; part.erase(0, nl + 1)) forward_job_event(e, part.substr(0, nl));
+            size_t pos = 0, nl;
+            while ((nl = part.find('\n', pos)) != std::string::npos) {
+                forward_job_event(e, part.substr(pos, nl - pos));
+                pos = nl + 1;
+            }
+            if (pos) part.erase(0, pos);
             if (part.size() > 8192) part.clear();   /* no line is that long (event() cuts them at 4000) */
         }
         struct timespec ts = { 0, 200 * 1000 * 1000 };
@@ -1859,21 +1874,21 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
     }
     if (fg) {
         if (fg_logfd >= 0) close(fg_logfd);
-        fg_logfd = tt_open_eintr(log_path(e, prefix).c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        fg_logfd = open_reg_prefix(log_path(e, prefix), O_WRONLY | O_CREAT | O_APPEND);
         struct sigaction sa = {};
         sa.sa_handler = fg_detach;
         sa.sa_flags = SA_RESTART;   /* review 73b N1: the detach must not end a wait (flock, read) half-way */
         sigaction(SIGUSR1, &sa, nullptr);
     }
     progress_id = e.id;
-    int lk = tt_open_eintr(lock_path(prefix).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    int lk = open_reg_prefix(lock_path(prefix), O_RDWR | O_CREAT);
     if (lk < 0) {
         std::string why = "cannot write to the prefix " + prefix + ": " + strerror(errno);
         fprintf(stderr, "titania: %s\n", why.c_str());
         event({ "fail", e.id, why, std::string(e.retry) + " " + prefix });
         return 1;
     }
-    if (flock_eintr(lk, LOCK_EX | LOCK_NB)) {
+    if (tt_flock_eintr_blocked(lk, LOCK_EX | LOCK_NB)) {
         time_t since = time(nullptr);
         if (fg) fprintf(stderr, "titania: %s waits for the runtime install that is running in %s\n", e.name, prefix.c_str());
         event({ "step", e.id, "-", "wait", "waiting for another install in this prefix" });
@@ -1903,13 +1918,16 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
     }
     if (!fg) {   /* this job's events for a program that waits for it (wait_lock); a new file: the old job's are stale */
         if (job_events_fd >= 0) close(job_events_fd);
-        job_events_fd = tt_open_eintr(job_progress_path(e, prefix).c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+        job_events_fd = open_reg_prefix(job_progress_path(e, prefix), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND);
         if (job_events_fd >= 0) tt_flock_eintr_blocked(job_events_fd, LOCK_SH);   /* unlocked: waiters see a stale file */
     }
     Out out; out.fg = fg;
     std::string logp = log_path(e, prefix);
     struct stat ls;
-    out.log = fopen(logp.c_str(), !stat(logp.c_str(), &ls) && ls.st_size > (1 << 20) ? "we" : "ae");
+    bool trunc_log = !lstat(logp.c_str(), &ls) && S_ISREG(ls.st_mode) && ls.st_size > (1 << 20);
+    int log_fd = open_reg_prefix(logp, O_WRONLY | O_CREAT | (trunc_log ? O_TRUNC : O_APPEND));
+    out.log = log_fd >= 0 ? fdopen(log_fd, trunc_log ? "w" : "a") : nullptr;
+    if (!out.log && log_fd >= 0) close(log_fd);
     if (fg) fprintf(stderr, "titania: %s for %s\n", e.label, prefix.c_str());
     if (out.log) { out.fg = false; out.say("---- %s install into %s", fg ? "foreground" : "background", prefix.c_str()); out.fg = fg; }
     { bool f = out.fg; out.fg = false; sweep_copies(prefix, out); out.fg = f; }
@@ -1981,11 +1999,9 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
 
 int try_lock_prefix(const std::string &prefix)
 {
-    int lk = tt_open_eintr(lock_path(prefix).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    int lk = open_reg_prefix(lock_path(prefix), O_RDWR | O_CREAT);
     if (lk < 0) return -1;
-    int r;
-    do { r = flock(lk, LOCK_EX | LOCK_NB); } while (r < 0 && errno == EINTR);
-    if (r != 0) { close(lk); return -1; }
+    if (tt_flock_eintr_blocked(lk, LOCK_EX | LOCK_NB) != 0) { close(lk); return -1; }
     return lk;
 }
 
@@ -2004,7 +2020,7 @@ void spawn_job(const Entry &e, const std::string &prefix, const char *notice)
     std::string logp = log_path(e, prefix);
     int nullfd = tt_open_eintr("/dev/null", O_RDWR | O_CLOEXEC);
     if (nullfd < 0) return;
-    int logfd = tt_open_eintr(logp.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    int logfd = open_reg_prefix(logp, O_WRONLY | O_CREAT | O_APPEND);
     if (logfd < 0) logfd = nullfd;   /* an unwritable prefix: the job fails there anyway */
     /* vc2015 keeps the two-argument form (tools look for "--vcredist-job PREFIX" at the end) */
     const char *argv[] = { self.c_str(), "--vcredist-job", prefix.c_str(), strcmp(e.id, "vc2015") ? e.id : nullptr, nullptr };
@@ -2140,7 +2156,7 @@ void tt_vcredist_prefix_hook(const char *prefix, bool fresh)
     for (const Entry &e : ENTRIES) {
         if (!e.new_prefix) continue;
         if (fresh) {
-            int fd = tt_open_eintr(state_path(e, p).c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            int fd = tt_open_eintr(state_path(e, p).c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
             if (fd < 0) continue;   /* another process of this new prefix got there first */
             std::string s = "state=pending\ntime=" + std::to_string((long long)time(nullptr)) + "\nattempts=0\n";
             (void)write_all(fd, s.data(), s.size());

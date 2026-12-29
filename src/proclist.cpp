@@ -17,6 +17,7 @@
 #include "util/clock_sync.h"
 #include "util/exit_code.h"
 #include "util/fd_io.h"
+#include "util/keep_errno.h"
 #include "util/open_eintr.h"
 #include "util/readdir.h"
 #include "util/filetime.h"
@@ -131,6 +132,7 @@ static std::string extra_tids_path(DWORD pid, uint64_t start)
 
 static void sync_own_extra_tids_locked(tt_proc_page *p)
 {
+    tt::KeepErrno keep_errno;
     if (p == &first_page) return;
     std::string path = extra_tids_path(0, 0);
     if (path.empty()) return;
@@ -177,6 +179,7 @@ static void extra_tids_remove(tt_proc_page *p, uint32_t tid)
 
 static void read_extra_tids(DWORD pid, uint64_t start, const tt_proc_page *pg, std::vector<DWORD> &out)
 {
+    tt::KeepErrno keep_errno;
     if (!(__atomic_load_n(&pg->sds, __ATOMIC_ACQUIRE) & SDS_EXTRA_TIDS)) return;
     if (pg == __atomic_load_n(&own_page, __ATOMIC_ACQUIRE)) {
         tt::ScopedLock lk(extra_tids_lock);
@@ -252,6 +255,7 @@ static int page_file(DWORD pid, uint64_t start);
 static pthread_mutex_t tid_sd_lock = PTHREAD_MUTEX_INITIALIZER;
 static __attribute__((noinline, cold)) void page_add_clear_sd(tt_proc_page *p, uint32_t tid)
 {
+    tt::KeepErrno keep_errno;
     tt::ScopedLock lk(tid_sd_lock);
     if (page_has(p, tid) || extra_tids_has(0, 0, p, tid)) return;
     const int fd = p == &first_page ? -1 : page_file(0, 0);
@@ -307,7 +311,12 @@ static int page_file(DWORD pid, uint64_t start)
     if (!start) { static const uint64_t own = tt_proc_start(getpid()); pid = (DWORD)getpid(); start = own; }
     std::string d = proc_dir();
     if (d.empty() || !start) { errno = ENOENT; return -1; }
-    return tt_open_eintr((d + "/" + entry_name(pid, tt_pidns_id(), start) + ".t").c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    int fd = tt_open_eintr((d + "/" + entry_name(pid, tt_pidns_id(), start) + ".t").c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { int e = errno; close(fd); errno = e; return -1; }
+    if (!S_ISREG(st.st_mode)) { close(fd); errno = EINVAL; return -1; }
+    return fd;
 }
 /* a Windows thread of ours starts; is on its way out (no list shows it any more); has ended: its handles are signalled, here and in
  * other processes. No lock, no allocation: an ending thread may be a stopped one */
@@ -339,7 +348,7 @@ void tt_proclist_thread_ended(DWORD tid, DWORD code)
     if (__atomic_load_n(&p->watch, __ATOMIC_RELAXED) & 2u) page_told(p);
 }
 uint32_t tt_proclist_watch(const tt_exit_ref &exit) { return __atomic_fetch_or(&page_of(exit)->watch, 1u, __ATOMIC_SEQ_CST) | 1u; }
-void tt_proclist_watch_wait(const tt_exit_ref &exit, uint32_t seen, const struct timespec *limit) { syscall(SYS_futex, &page_of(exit)->watch, FUTEX_WAIT, seen, limit, NULL, 0); }
+void tt_proclist_watch_wait(const tt_exit_ref &exit, uint32_t seen, const struct timespec *limit) { tt::KeepErrno keep_errno; syscall(SYS_futex, &page_of(exit)->watch, FUTEX_WAIT, seen, limit, NULL, 0); }
 void tt_proclist_watch_wake(const tt_exit_ref &exit) { page_told(page_of(exit)); }
 bool tt_proclist_thread_runs(const tt_exit_ref &exit, DWORD tid)
 {
@@ -359,6 +368,7 @@ bool tt_proclist_ended_thread(const tt_exit_ref &exit, DWORD tid, DWORD *code)
 }
 bool tt_proclist_sd_get(const tt_exit_ref &page, DWORD pid, uint64_t start, DWORD tid, std::vector<uint8_t> *out)
 {
+    tt::KeepErrno keep_errno;
     const tt_proc_page *p = page_of(page);
     if (!(__atomic_load_n(&p->sds, __ATOMIC_ACQUIRE) & (tid ? SDS_THREADS : SDS_PROCESS))) return false;
     const off_t at = sd_at(p, tid);
@@ -375,6 +385,7 @@ bool tt_proclist_sd_get(const tt_exit_ref &page, DWORD pid, uint64_t start, DWOR
 }
 int tt_proclist_sd_put(const tt_exit_ref &page, DWORD pid, uint64_t start, DWORD tid, const std::vector<uint8_t> &sd)
 {
+    tt::KeepErrno keep_errno;
     tt_proc_page *p = page_of(page);
     if (p == &first_page) return 0;
     const off_t at = sd_at(p, tid);
@@ -449,7 +460,7 @@ void tt_exit_by_job(const tt_exit_ref &exit)
 int tt_own_page_fd(void)
 {
     const std::string f = entry_file((DWORD)getpid());
-    return f.empty() ? -1 : tt_open_eintr((f + ".t").c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);   /* (as map_page) */
+    return f.empty() ? -1 : tt_open_regular_ro((f + ".t").c_str(), nullptr, true);   /* (as map_page) */
 }
 bool tt_page_by_job(int fd, uint32_t *code)
 {
@@ -472,6 +483,7 @@ void tt_proclist_publish(void)
 static uint64_t host_boot_ft(void)
 {
     static const uint64_t boot = [] {
+        tt::KeepErrno keep_errno;
         unsigned long long bt = 0;
         char line[256];
         FILE *f = fopen("/proc/stat", "re");
@@ -488,6 +500,7 @@ static uint64_t host_boot_ft(void)
  * asked (an entry keeps it) */
 static uint64_t creation_time(pid_t pid)
 {
+    tt::KeepErrno keep_errno;
     extern uint64_t tt_spawn_created_ft(DWORD pid);
     if (uint64_t c = tt_spawn_created_ft((DWORD)pid)) return c;
     static const long hz = sysconf(_SC_CLK_TCK);
@@ -534,6 +547,7 @@ static uint64_t own_created_time(bool host)   /* host: a session-0 service host 
  * could name another image) */
 static bool write_entry(const std::string &f, const char *suffix, const tt_procinfo &p, bool replace)
 {
+    tt::KeepErrno keep_errno;
     std::string data = "parent=" + std::to_string(p.ppid) + "\npeb=" + std::to_string(p.peb) + "\nsession=" + std::to_string(p.session) +
                        "\ntid=" + std::to_string(p.main_tid) + "\nwow64=" + std::to_string(p.wow64) + "\ncreated=" + std::to_string(p.create_time) + "\nimage=" + p.image + "\ncmd=" + p.cmd;
     std::string tmp = f + suffix;   /* only ever ours: the name is the process's identity, the suffix says who writes it */
@@ -652,9 +666,10 @@ void tt_proclist_unregister(void)
 /* the entry of the process that has pid now (start: its start time), read through no symlink */
 static bool read_entry(DWORD pid, uint64_t start, tt_procinfo &out, int *err)
 {
+    tt::KeepErrno keep_errno;
     std::string d = proc_dir();
     if (d.empty()) return false;
-    int fd = tt_open_eintr((d + "/" + entry_name(pid, tt_pidns_id(), start)).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = tt_open_eintr((d + "/" + entry_name(pid, tt_pidns_id(), start)).c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) { if (err) *err = errno; return false; }
     struct stat st;
     std::string data;
@@ -695,6 +710,7 @@ pthread_mutex_t members_lock = PTHREAD_MUTEX_INITIALIZER;
 
 page_ref map_page(DWORD pid, uint64_t start, int *err = nullptr)
 {
+    tt::KeepErrno keep_errno;
     int fd = page_file(pid, start);
     if (fd < 0) { if (err) *err = errno; return nullptr; }
     struct stat st;
@@ -727,6 +743,7 @@ tt_exit_ref exit_of(const page_ref &p) { return p ? tt_exit_ref(p, &p->exit) : n
 tt_exit_ref tt_proclist_exit_code(DWORD pid, uint64_t start) { return start ? exit_of(map_page(pid, start)) : nullptr; }
 static bool live_member(DWORD pid, tt_procinfo &out, tt_exit_ref *exit = nullptr, int *err = nullptr)
 {
+    tt::KeepErrno keep_errno;
     tt::ScopedLock l(members_lock);
     if (member *m = kept(pid)) { out = m->info; if (exit) *exit = exit_of(m->page); return true; }
     errno = 0;
@@ -742,6 +759,7 @@ static bool live_member(DWORD pid, tt_procinfo &out, tt_exit_ref *exit = nullptr
 /* f(page, start time) for the page of the running process pid, also of one that is still starting. false: there is none */
 template <class F> static bool with_page(DWORD pid, F f, int *err = nullptr)
 {
+    tt::KeepErrno keep_errno;
     for (bool again = true;; again = false) {
         {
             tt::ScopedLock l(members_lock);
@@ -765,6 +783,7 @@ template <class F> static bool with_page(DWORD pid, F f, int *err = nullptr)
 /* the running processes of the directory; clears away what dead ones left. false: it cannot be opened */
 template <class F> static bool each_member(F f)
 {
+    tt::KeepErrno keep_errno;
     std::string d = proc_dir();
     DIR *dir = d.empty() ? nullptr : opendir(d.c_str());
     if (!dir) return false;
@@ -789,6 +808,7 @@ template <class F> static bool each_member(F f)
 }
 std::vector<tt_procinfo> tt_proclist(void)
 {
+    tt::KeepErrno keep_errno;
     std::vector<tt_procinfo> r;
     tt_procinfo pi;
     bool read = each_member([&](DWORD pid) { if (live_member(pid, pi)) r.push_back(pi); });
@@ -948,6 +968,7 @@ constexpr bool SHOW_HOST_PARENT = false;
 /* the process has an entry (no symlink followed, nothing parsed) and is proven to be the one that wrote it (util/proc_id.h) */
 static bool has_entry(DWORD pid)
 {
+    tt::KeepErrno keep_errno;
     { tt::ScopedLock l(members_lock); if (const member *m = kept(pid)) return tt_proc_proven(m->start); }
     const std::string d = proc_dir();
     const uint64_t start = d.empty() ? 0 : tt_proc_start((pid_t)pid);
@@ -977,12 +998,14 @@ static bool host_parent(DWORD pid, tt_procinfo *out)
 }
 static bool host_process(DWORD pid, tt_procinfo *out)
 {
+    tt::KeepErrno keep_errno;
     if (!tt_steam_presented_pid(pid)) return host_parent(pid, out);
     if (out) { *out = tt_procinfo{ pid, 0, TT_STEAM_EXE, "" }; out->host = true; out->create_time = creation_time((pid_t)pid); }
     return true;
 }
 tt_scope tt_process_scope(DWORD pid)
 {
+    tt::KeepErrno keep_errno;
     if (!pid || (int32_t)pid < 0) return TT_SCOPE_NONE;
     /* (children and the parent: also without a runtime directory, where nobody has an entry) */
     if (pid == tt_self_pid() || has_entry(pid) || tt_spawn_is_relative(pid)) return TT_SCOPE_PREFIX;
@@ -1010,6 +1033,7 @@ static void add_kernel_processes(std::vector<tt_procinfo> &r)
 /* the process a thread id belongs to (its Tgid), 0: none */
 static pid_t thread_group(DWORD tid)
 {
+    tt::KeepErrno keep_errno;
     char path[64], buf[512];
     snprintf(path, sizeof path, "/proc/%u/status", (unsigned)tid);
     int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
@@ -1024,6 +1048,7 @@ static pid_t thread_group(DWORD tid)
 }
 tt_scope tt_thread_scope(DWORD tid, pid_t *owner)
 {
+    tt::KeepErrno keep_errno;
     *owner = 0;
     if (!tid || (int32_t)tid < 0) return TT_SCOPE_NONE;
     if (system_tid(tid)) { *owner = SYSTEM_PID; return TT_SCOPE_HOST; }   /* (seen, never opened) */
@@ -1067,6 +1092,7 @@ bool tt_thread_foreign(DWORD tid)
 }
 std::vector<tt_procinfo> tt_visible_processes(void)
 {
+    tt::KeepErrno keep_errno;
     std::vector<tt_procinfo> r = tt_proclist();
     if (std::none_of(r.begin(), r.end(), [](const tt_procinfo &p) { return p.pid == tt_self_pid(); })) r.push_back(own_info());   /* (not registered yet) */
     uint64_t start;
@@ -1089,6 +1115,7 @@ std::vector<DWORD> tt_visible_pids(void)
 }
 std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles, uint64_t until)
 {
+    tt::KeepErrno keep_errno;
     std::vector<DWORD> r;
     *handles = p.host;
     if (p.kernel) {
@@ -1112,6 +1139,7 @@ std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles, uint
 }
 bool tt_process_handle_table(DWORD pid, uint64_t *start, tt_handle_table *t, DWORD *open, uint64_t until)
 {
+    tt::KeepErrno keep_errno;
     bool ready = false;
     auto look = [&](const tt_proc_page *pg, uint64_t st) { ready = __atomic_load_n(&pg->table.ptr, __ATOMIC_ACQUIRE); *start = st; *open = pg->handles(); if (t) *t = pg->table; };
     int err = 0;
@@ -1125,6 +1153,7 @@ bool tt_process_handle_table(DWORD pid, uint64_t *start, tt_handle_table *t, DWO
 }
 bool tt_listed_handle_table(const tt_procinfo &p, uint64_t *start, tt_handle_table *t, DWORD *open, uint64_t until)
 {
+    tt::KeepErrno keep_errno;
     /* one that has none after 10 s, or after a wait of ours, gets none (PCR-8: a list each second took 2 s) */
     if (tt_process_handle_table(p.pid, start, t, open)) return true;
     if (tt_monotonic_100ns() >= until) return false;
@@ -1166,6 +1195,7 @@ void tt_proclist_set_base_priority(DWORD pid, LONG bp)
 }
 LONG tt_proclist_base_priority(const tt_procinfo &p)
 {
+    tt::KeepErrno keep_errno;
     if (p.kernel) return p.pid ? 8 : 0;
     if (p.host) return 8;
     if (p.pid == (DWORD)getpid()) {
@@ -1208,6 +1238,7 @@ std::string tt_process_image_name(DWORD pid)
 /* Shared creation FILETIME for NtQuerySystemInformation(5), GetProcessTimes, and WMI Win32_Process. */
 uint64_t tt_proclist_create_time_ft(DWORD pid)
 {
+    tt::KeepErrno keep_errno;
     if (!pid) return 0;
     if (pid == tt_self_pid()) return own_create_time();   /* (not own_info: GetProcessTimes asks for it, and needs no names) */
     tt_procinfo pi;

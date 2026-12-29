@@ -46,13 +46,6 @@
 #include "util/share_map.h"
 #include <new>
 #include <stdarg.h>
-
-static inline int ftruncate_eintr(int fd, off_t len)
-{
-    int r;
-    do { r = ftruncate(fd, len); } while (r < 0 && errno == EINTR);
-    return r;
-}
 #include "util/keep_errno.h"
 #include "util/run_dir.h"
 #include "util/fnv1a.h"
@@ -336,8 +329,9 @@ bool other_schemes(int hint)
         unsigned long long a, b;
         int end = 0;
         if (sscanf(e->d_name, "%llx-%llx%n", &a, &b, &end) != 2 || e->d_name[end]) continue;
-        const int fd = tt_openat_eintr(dirfd(d), e->d_name, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-        r = fd >= 0 && others_range(fd, 0, 0 /* whole file */);
+        const int fd = tt_openat_eintr(dirfd(d), e->d_name, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        struct stat st;
+        r = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && others_range(fd, 0, 0 /* whole file */);
         if (fd >= 0) close(fd);
     }
     if (d) closedir(d);
@@ -345,6 +339,7 @@ bool other_schemes(int hint)
 }
 void init_lock_dir(void)
 {
+    tt::KeepErrno keep_errno;
     if (!tt_shared_run_dir("titania-share", lock_dir, sizeof lock_dir))
         snprintf(lock_dir, sizeof lock_dir, "/nonexistent/titania-share");
     SharePathBuf hp;
@@ -353,11 +348,12 @@ void init_lock_dir(void)
         SharePathBuf sub;
         if (sub.fmt("%s/doc", lock_dir)) (void)mkdir(sub.c_str(), 0700);
         if (sub.fmt("%s/lnk", lock_dir)) (void)mkdir(sub.c_str(), 0700);
-        int fd = tt_open_eintr(hp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        int fd = tt_open_eintr(hp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
         if (fd >= 0) {
             struct stat hst;
-            if (tt_fd_fill(fd, 4096) && !fstat(fd, &hst) && S_ISREG(hst.st_mode) &&
-                hst.st_uid == geteuid() && !(hst.st_mode & 077) && hst.st_size >= 4096) {
+            if (!fstat(fd, &hst) && S_ISREG(hst.st_mode) &&
+                hst.st_uid == geteuid() && !(hst.st_mode & 077) &&
+                tt_fd_fill(fd, 4096) && !fstat(fd, &hst) && hst.st_size >= 4096) {
                 void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
                 if (m != MAP_FAILED) {
                     auto *h = (share_hint *)m;
@@ -411,6 +407,14 @@ int open_lock_file_eintr(dev_t dev, ino_t ino)
 {
     int fd;
     do { fd = open_lock_file(dev, ino); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { int e = errno; close(fd); errno = e; return -1; }
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) {
+        close(fd);
+        errno = EINVAL;
+        return -1;
+    }
     return fd;
 }
 off_t lock_place(ino_t ino) { return (off_t)((uint64_t)ino / LOCK_FILES * SLOT); }
@@ -1502,7 +1506,7 @@ DWORD tt_share_cut(int fd, const struct stat &st, off_t size)
         lock_wait(e, B_CUT, F_WRLCK);
         mapped = refused(B_MAPPED, 1);
     }
-    const DWORD err = mapped ? 1224 /* ERROR_USER_MAPPED_FILE */ : size >= 0 && ftruncate_eintr(fd, size) ? tt_errno_to_win(errno) : 0;
+    const DWORD err = mapped ? 1224 /* ERROR_USER_MAPPED_FILE */ : size >= 0 && tt_ftruncate_eintr(fd, size) ? tt_errno_to_win(errno) : 0;
     if (ask) lk(e->fd, F_OFD_SETLK, F_UNLCK, e->at + B_MAPPED, 2);
     if (e) leave(e);
     return err;

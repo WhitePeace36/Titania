@@ -29,6 +29,7 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -217,7 +218,7 @@ struct Ui {
     std::string buf;
     bool marquee = false, asking = false, trace = false;
     int result = 1;
-    std::vector<std::string> answers;
+    std::deque<std::string> answers;
     std::vector<std::string> shown;   /* the trace's last texts, per line */
 
     void text(HWND h, const std::string &s, int trace_slot)
@@ -420,8 +421,8 @@ struct Ui {
         w.beep(0x10);
         if (trace) fprintf(stderr, "ui: asking: Retry or Cancel\n");
         if (!answers.empty()) {
-            std::string a = answers.front();
-            answers.erase(answers.begin());
+            std::string a = std::move(answers.front());
+            answers.pop_front();
             api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")(wnd, WM_COMMAND, a == "retry" ? ID_RETRY : ID_CANCEL, 0);
         }
     }
@@ -458,12 +459,13 @@ struct Ui {
                 if (n <= 0) break;
                 buf.append(b, (size_t)n);
             }
-            size_t nl;
-            while ((nl = buf.find('\n')) != std::string::npos) {
-                model.feed(buf.substr(0, nl));
-                buf.erase(0, nl + 1);
+            size_t pos = 0, nl;
+            while ((nl = buf.find('\n', pos)) != std::string::npos) {
+                model.feed(buf.substr(pos, nl - pos));
+                pos = nl + 1;
                 if (trace) refresh();   /* every state in the trace, not only the last of a batch */
             }
+            if (pos) buf.erase(0, pos);
             if (n == 0) { close(fd); fd = -1; }
         }
         refresh();
@@ -479,8 +481,9 @@ struct Ui {
                         if (n <= 0) break;
                         buf.append(b, (size_t)n);
                     }
-                    size_t nl;
-                    while ((nl = buf.find('\n')) != std::string::npos) { model.feed(buf.substr(0, nl)); buf.erase(0, nl + 1); }
+                    size_t pos = 0, nl;
+                    while ((nl = buf.find('\n', pos)) != std::string::npos) { model.feed(buf.substr(pos, nl - pos)); pos = nl + 1; }
+                    if (pos) buf.erase(0, pos);
                 }
                 finish_run(st);
             } else if (r < 0 && errno == ECHILD) finish_run(255 << 8);   /* not ours to wait for any more: it is gone */
