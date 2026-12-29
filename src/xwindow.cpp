@@ -40,6 +40,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <deque>
+#include <unordered_map>
 #include <vector>
 #include <algorithm>
 #include <climits>
@@ -1208,8 +1209,8 @@ struct embed {
     struct tt_wl_embed *over = NULL;
     struct tt_wl_embed *front() const { return over ? over : surf; }
     uint64_t turn = 0;           /* of relayout_one's reading that was written last */
-    /* windows of this embed's process under its child that host nested children: XE_SUBCLIENT as it came */
-    std::vector<tt_xp_msg> subs;
+    /* windows of this embed's process under its child that host nested children: XE_SUBCLIENT as it came, keyed by HWND id */
+    std::unordered_map<uint32_t, tt_xp_msg> subs;
 };
 /* live ones (dead records leave the list, the structs stay: channels name them) */
 std::vector<embed *> embeds;
@@ -1280,8 +1281,8 @@ bool nested_geometry(embed *e, HWND *top, RECT *pos, RECT *vis, POINT *origin, b
 {
     embed *o = e->outer;
     if (!o || o->dead || !o->placed_once) return false;
-    const tt_xp_msg *sub = NULL;
-    for (const tt_xp_msg &m : o->subs) if (m.id == (uint32_t)(uintptr_t)e->parent) sub = &m;
+    auto sub_it = o->subs.find((uint32_t)(uintptr_t)e->parent);
+    const tt_xp_msg *sub = sub_it != o->subs.end() ? &sub_it->second : NULL;
     *top = o->top; *input = o->input;
     *shown = o->parent_shown && o->visible && sub && sub->flags;
     LONG ox = o->pos.left, oy = o->pos.top;   /* the outer child's window origin on the toplevel's surface */
@@ -1407,9 +1408,11 @@ void reapply_cursor(void)
 }
 void embed_end(embed *e)
 {
+    std::unordered_map<uint32_t, tt_xp_msg> dead_subs;
     tt_wl_lock();
     if (e->dead) { tt_wl_unlock(); return; }
     e->dead = true;
+    dead_subs = std::move(e->subs);
     __atomic_sub_fetch(&nembeds, 1, __ATOMIC_RELAXED);
     if (hover == e) hover = NULL;
     if (grab == e) grab = NULL;
@@ -1573,16 +1576,29 @@ bool embed_message(channel *c, const tt_xp_msg &m)
         n.flags = m.flags ? 1 : 0;
         bool gone = !m.flags && !m.w && !m.h;   /* the window is gone */
         tt_wl_lock();
-        bool known = false;
-        for (size_t i = 0; i < e->subs.size(); i++) {
-            if (e->subs[i].id != n.id) continue;
-            known = true;
-            if (gone) e->subs.erase(e->subs.begin() + (long)i); else e->subs[i] = n;
-            break;
+        if (gone) {
+            e->subs.erase(n.id);
+        } else {
+            auto it = e->subs.find(n.id);
+            if (it != e->subs.end()) {
+                it->second = n;
+            } else {
+                size_t cur_sz = e->subs.size(), bc = e->subs.bucket_count();
+                size_t probe_bytes = 64u + sizeof(tt_xp_msg);
+                bool rehash = !bc || (float)(cur_sz + 1) > (float)bc * e->subs.max_load_factor();
+                size_t bbytes = 0;
+                bool ok = true;
+                if (rehash) {
+                    size_t next_b = bc ? (bc <= SIZE_MAX / 3 ? bc * 3 : SIZE_MAX) : 32u;
+                    if (next_b < cur_sz + 1) next_b = cur_sz + 1;
+                    ok = !__builtin_mul_overflow(next_b, sizeof(void *), &bbytes) &&
+                         !__builtin_add_overflow(probe_bytes, bbytes, &probe_bytes);
+                }
+                if (ok && tt::try_alloc_probe(probe_bytes)) e->subs.emplace(n.id, n);
+            }
         }
-        if (!known && !gone && e->subs.size() < XEMBED_MAX_SUBS) e->subs.push_back(n);
         std::vector<embed *> inner;
-        for (embed *x : embeds) if (x->outer == e && !x->dead) inner.push_back(x);
+        for (embed *x : embeds) if (x->outer == e && !x->dead && tt::try_vec_grow(inner, inner.size() + 1)) inner.push_back(x);
         tt_wl_unlock();
         for (embed *x : inner) relayout_one(x, e->depth + 1);
         return true;
@@ -2237,6 +2253,82 @@ int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4])
     int64_t px = -1;
     out[0] = out[1] = out[2] = out[3] = 0;
     if (x == -12) { extern int tt_wl_test_embed_steam(HWND, int, uint64_t[4]); return tt_wl_test_embed_steam(top, y, out); }
+    if (x == -14) {
+        /* H35-SC-08 regression hook: verify unbounded XE_SUBCLIENT storage (>64), O(1) lookup, update, and erase. */
+        const uint32_t want = y > 64 && y <= 1024 ? (uint32_t)y : 100u;
+        embed outer = {}, child = {};
+        channel ctl = {};
+        ctl.e = &outer;
+        outer.top = top;
+        outer.placed_once = true;
+        outer.shows = true;
+        outer.visible = true;
+        outer.parent_shown = true;
+        outer.input = true;
+        outer.pos = { 10, 20, 4106, 4116 };
+        outer.vis = { 0, 0, 4096, 4096 };
+        outer.origin = { 100, 200 };
+        outer.rel = { 0, 0, 4096, 4096 };
+        int64_t mask = 0;
+        for (uint32_t i = 0; i < want; i++) {
+            tt_xp_msg m = {};
+            m.op = XE_SUBCLIENT;
+            m.id = 0x60000001u + i;
+            m.flags = 1;
+            m.offset = i;
+            m.stride = i * 2u;
+            m.w = 80;
+            m.h = 40;
+            m.modifier = 0;
+            m.point = 4096u | ((uint64_t)4096u << 32);
+            embed_message(&ctl, m);
+        }
+        out[0] = (uint64_t)outer.subs.size();
+        if (outer.subs.size() == want) mask |= 1;
+
+        uint32_t last_id = 0x60000001u + (want - 1u);
+        child.outer = &outer;
+        child.parent = (HWND)(uintptr_t)last_id;
+        child.visible = true;
+        child.rel = { 5, 6, 35, 26 };
+        HWND gt = NULL; RECT gpos = {}, gvis = {}; POINT gorg = {}; bool gin = false, gshown = false;
+        tt_wl_lock();
+        bool ok1 = nested_geometry(&child, &gt, &gpos, &gvis, &gorg, &gin, &gshown);
+        tt_wl_unlock();
+        LONG lx = (LONG)(want - 1u), ly = (LONG)((want - 1u) * 2u);
+        if (ok1 && gshown && gin && gpos.left == 10 + lx + 5 && gpos.top == 20 + ly + 6 &&
+            gpos.right == gpos.left + 30 && gpos.bottom == gpos.top + 20 &&
+            gorg.x == 100 + lx && gorg.y == 200 + ly &&
+            gvis.right == 30 && gvis.bottom == 20)
+            mask |= 2;
+
+        tt_xp_msg upd = {};
+        upd.op = XE_SUBCLIENT; upd.id = last_id; upd.flags = 1;
+        upd.offset = 7; upd.stride = 9; upd.w = 80; upd.h = 40;
+        upd.modifier = 0; upd.point = 4096u | ((uint64_t)4096u << 32);
+        embed_message(&ctl, upd);
+        tt_wl_lock();
+        bool ok2 = nested_geometry(&child, &gt, &gpos, &gvis, &gorg, &gin, &gshown);
+        tt_wl_unlock();
+        if (ok2 && gshown && gpos.left == 10 + 7 + 5 && gpos.top == 20 + 9 + 6) mask |= 4;
+
+        tt_xp_msg gone = {};
+        gone.op = XE_SUBCLIENT; gone.id = last_id;
+        embed_message(&ctl, gone);
+        out[1] = (uint64_t)outer.subs.size();
+        tt_wl_lock();
+        bool ok3 = nested_geometry(&child, &gt, &gpos, &gvis, &gorg, &gin, &gshown);
+        tt_wl_unlock();
+        if (ok3 && !gshown && gvis.right == 0 && gvis.bottom == 0 && outer.subs.size() == want - 1u) mask |= 8;
+
+        for (uint32_t i = 0; i < want - 1u; i++) {
+            tt_xp_msg g = {}; g.op = XE_SUBCLIENT; g.id = 0x60000001u + i;
+            embed_message(&ctl, g);
+        }
+        out[2] = (uint64_t)outer.subs.size();
+        if (outer.subs.empty()) mask |= 16;
+        return mask;
+    }
     if (x == -13) {
         /* Symptom 1A/1B regression hook: test show_embed parking on !placed, hide draining dead
          * in_flight + FIFO backlog, and immediate parked-frame flush in relayout_one (0ms wait). */

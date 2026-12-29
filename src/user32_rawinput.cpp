@@ -534,13 +534,18 @@ static void free_queue(struct tt_msgq *q)
 }
 static void reap_retired(void)
 {
+    if (!__atomic_load_n(&retired, __ATOMIC_ACQUIRE)) return;
     struct retired_q *gone = nullptr;
     pthread_mutex_lock(&retired_lock);
     /* no lookup in progress: whoever loaded a retired queue's pointer counts in its users */
     if (__atomic_load_n(&q_lookups, __ATOMIC_SEQ_CST) == 0)
         for (struct retired_q **pp = &retired; *pp; ) {
-            if (__atomic_load_n(&(*pp)->q->users, __ATOMIC_ACQUIRE) == 0) { struct retired_q *r = *pp; *pp = r->next; r->next = gone; gone = r; }
-            else pp = &(*pp)->next;
+            if (__atomic_load_n(&(*pp)->q->users, __ATOMIC_ACQUIRE) == 0) {
+                struct retired_q *r = *pp;
+                if (pp == &retired) __atomic_store_n(&retired, r->next, __ATOMIC_RELEASE);
+                else *pp = r->next;
+                r->next = gone; gone = r;
+            } else pp = &(*pp)->next;
         }
     pthread_mutex_unlock(&retired_lock);
     while (gone) { struct retired_q *r = gone; gone = r->next; free_queue(r->q); free(r); }
@@ -587,7 +592,8 @@ static __attribute__((noinline)) void user_thread_exit(tt_thread *t)
         if (!r) return;   /* (no memory: the queue stays) */
         r->q = q;
         pthread_mutex_lock(&retired_lock);
-        r->next = retired; retired = r;
+        r->next = __atomic_load_n(&retired, __ATOMIC_RELAXED);
+        __atomic_store_n(&retired, r, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&retired_lock);
         reap_retired();
         return;

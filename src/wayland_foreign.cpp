@@ -1,6 +1,7 @@
 /* wayland_foreign.cpp: dmabufs from other processes, child windows of other processes (split from wayland.cpp) */
 #include "wayland_internal.h"
 #include "util/fnv1a.h"
+#include "util/keep_errno.h"
 #include <sys/vfs.h>
 #include <linux/magic.h>
 
@@ -287,16 +288,25 @@ void tt_wl_syncobj_timeline_destroy(struct wp_linux_drm_syncobj_timeline_v1 *t)
 /* wp_presentation feedback for one such commit (tt_wl_frame.shown) */
 struct remote_shown { void (*cb)(void *, int64_t, uint32_t); void *data; };
 static void remote_shown_output(void *d, struct wp_presentation_feedback *f, struct wl_output *o) { (void)d; (void)f; (void)o; }
+static int64_t remote_shown_shift_ns(int64_t ns)
+{
+    clockid_t clk = __atomic_load_n(&wl.pres_clock, __ATOMIC_ACQUIRE);
+    if (clk != CLOCK_MONOTONIC) {   /* as fb_presented: shift by bracketed offset */
+        tt::KeepErrno keep_errno;
+        struct timespec chk;
+        if (clock_gettime(clk, &chk) == 0) {
+            extern int64_t tt_wl_pres_clock_mono_offset_ns(clockid_t clk);
+            ns += tt_wl_pres_clock_mono_offset_ns(clk);
+        }
+    }
+    return ns;
+}
 static void remote_shown_presented(void *d, struct wp_presentation_feedback *f, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
                                    uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
 {
     (void)seq_hi; (void)seq_lo; (void)flags;
     remote_shown *r = (remote_shown *)d;
-    int64_t ns = (int64_t)(((uint64_t)sec_hi << 32) | sec_lo) * 1000000000 + nsec;
-    if (wl.pres_clock != CLOCK_MONOTONIC) {   /* as fb_presented: shift by bracketed offset */
-        extern int64_t tt_wl_pres_clock_mono_offset_ns(clockid_t clk);
-        ns += tt_wl_pres_clock_mono_offset_ns(wl.pres_clock);
-    }
+    int64_t ns = remote_shown_shift_ns((int64_t)(((uint64_t)sec_hi << 32) | sec_lo) * 1000000000 + nsec);
     wp_presentation_feedback_destroy(f);
     r->cb(r->data, ns > 0 ? ns : 1, refresh);
     delete r;
@@ -927,6 +937,40 @@ int tt_wl_test_embed_steam(HWND h, int op, uint64_t out[4])
 {
     int cmd = op & 0xF;
     int idx = (op >> 4) & 1;
+    if (cmd == 7) {
+        /* H35-CIO-09 regression hook: atomic wl.pres_clock read + invalid clock_id rejection without uninit stack read. */
+        clockid_t saved = __atomic_load_n(&wl.pres_clock, __ATOMIC_ACQUIRE);
+        int bits = 0;
+        const int64_t base = 123456789012345LL;
+        __atomic_store_n(&wl.pres_clock, CLOCK_MONOTONIC, __ATOMIC_RELEASE);
+        if (remote_shown_shift_ns(base) == base) bits |= 1;
+
+        errno = ENOENT;
+        __atomic_store_n(&wl.pres_clock, (clockid_t)-1, __ATOMIC_RELEASE);
+        int64_t r1 = remote_shown_shift_ns(base);
+        if (r1 == base && errno == ENOENT) bits |= 2;
+
+        errno = EACCES;
+        __atomic_store_n(&wl.pres_clock, (clockid_t)999999, __ATOMIC_RELEASE);
+        int64_t r2 = remote_shown_shift_ns(base);
+        if (r2 == base && errno == EACCES) bits |= 4;
+
+        struct timespec raw = {}, mono = {};
+        if (clock_gettime(CLOCK_MONOTONIC_RAW, &raw) == 0 && clock_gettime(CLOCK_MONOTONIC, &mono) == 0) {
+            int64_t raw_ns = (int64_t)raw.tv_sec * 1000000000LL + raw.tv_nsec;
+            int64_t mono_ns_now = (int64_t)mono.tv_sec * 1000000000LL + mono.tv_nsec;
+            __atomic_store_n(&wl.pres_clock, CLOCK_MONOTONIC_RAW, __ATOMIC_RELEASE);
+            int64_t shifted = remote_shown_shift_ns(raw_ns);
+            int64_t diff = shifted - mono_ns_now;
+            if (diff < 0) diff = -diff;
+            out[0] = (uint64_t)diff;
+            if (diff < 500000000LL) bits |= 8;
+        } else {
+            bits |= 8;
+        }
+        __atomic_store_n(&wl.pres_clock, saved, __ATOMIC_RELEASE);
+        return bits;
+    }
     tt_window *w = tt_window_get(h);
     struct tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
     if (cmd == 1) {

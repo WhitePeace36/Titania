@@ -22356,3 +22356,8 @@ src/ws2_32.cpp                        ^test_h34_p1_cont_vk_ws2_1440\b
 src/gdi.cpp                           ^test_h34_p1_cont_vk_ws2_1440\b
 src/user32.cpp                        ^test_h34_p1_cont_vk_ws2_1440\b
 tests/test_h34_p1_cont_vk_ws2_1440.c  ^test_h34_p1_cont_vk_ws2_1440\b
+src/user32_rawinput.cpp               ^test_h35_p1_rawinput_wl_1440\b
+include/xwindow.h                     ^test_h35_p1_rawinput_wl_1440\b
+src/xwindow.cpp                       ^test_h35_p1_rawinput_wl_1440\b
+src/wayland_foreign.cpp               ^test_h35_p1_rawinput_wl_1440\b
+tests/test_h35_p1_rawinput_wl_1440.c  ^test_h35_p1_rawinput_wl_1440\b

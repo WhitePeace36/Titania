@@ -213,7 +213,9 @@ enum { XPB_SHM = 1u << 31 };   /* XP_BUFFER.flags */
 enum { XE_GEOM_NO_INPUT = 1u };   /* XE_GEOM.flags: child is disabled or click-through (WS_DISABLED / WS_EX_TRANSPARENT) */
 enum { XE_GEOM = 16, XE_CURSOR = 17, XE_FOCUS = 18, XE_CAPTURE = 19, XE_ORIGIN = 20, XE_MOUSE = 21, XE_LEAVE = 22, XE_KEY = 23, XE_KILLFOCUS = 24, XE_EXPOSE = 25,
        XE_SHMBUF = 26, XE_FOCUSIN = 27, XE_SUBCLIENT = 28, XE_PARENT = 29 };
-enum { XEMBED_DEPTH = 8, XEMBED_MAX_SUBS = 64 };   /* nesting levels below a root embed; XE_SUBCLIENT windows per embed */
+enum { XEMBED_DEPTH = 8 };   /* nesting levels below a root embed */
+/* Legacy compat constant for pre-H35-SC-08 src/xembed.cpp; xwindow.cpp subhost table is unbounded. */
+enum { XEMBED_MAX_SUBS = 64 };
 /* E's process (user32.cpp, gdi.cpp): E's parent, place or visibility changed (parent: a window of another
  * process, else the channel closes); E's GDI frame (false: E is not embedded); the screen origin of a
  * foreign parent's client area (false: unknown); the pointer/keyboard state to pass on */
