@@ -438,12 +438,20 @@ static void attach_background_buf(struct tt_wl_window *ww, bool allow_unlock)
             bg_stage.fd = -1;
         } else if (allow_unlock) {
             struct wl_surface *orig_surf = ww->surface;
+            struct xdg_surface *orig_xdg = ww->xdg;
+            struct zwlr_layer_surface_v1 *orig_layer = ww->layer_surf;
+            struct wl_subsurface *orig_sub = ww->sub;
+            bool orig_shown = ww->shown;
+            bool orig_cfg = ww->configured;
             for (int tries = 0; tries < 2; tries++) {
                 tt_wl_unlock();
                 int tmp_fd = solid_buffer_make_fd(fill, bw, bh, &stride, &size);
                 tt_wl_lock();
                 if (tmp_fd < 0) return;
-                if (!ww->surface || ww->surface != orig_surf || !wl.shm || ww->surf_w <= 0 || ww->surf_h <= 0) {
+                if (!ww->surface || ww->surface != orig_surf || ww->xdg != orig_xdg ||
+                    ww->layer_surf != orig_layer || ww->sub != orig_sub ||
+                    ww->shown != orig_shown || ww->configured != orig_cfg ||
+                    !wl.shm || ww->surf_w <= 0 || ww->surf_h <= 0) {
                     tt::KeepErrno ke;
                     close(tmp_fd);
                     return;
@@ -792,7 +800,7 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
     /* DGR-3: fullscreen aspect-fit bars beside a content subsurface stay opaque black rather than attaching an alpha GDI glass buffer */
     if (fullscreen_content_bars(ww) && g->alpha) {
         attach_background_impl(ww, true);
-        if (ww->surface) wl_surface_commit(ww->surface);
+        if (ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
         return;
     }
     bool prev_gdi = false;
@@ -1264,7 +1272,7 @@ void tt_wl_set_compose(struct tt_wl_window *ww, int const_alpha, uint32_t key, c
     }
     /* nothing drawn yet: no frame will bring the new state, the background follows it now */
     bool bg = ww->surface && ww->configured && ww->shown && ww->bg && ww->attached_buf == ww->bg->b && (ca_changed || ww->bg_fill != background_fill(ww));
-    if (bg) { attach_background_impl(ww, true); if (ww->surface) wl_surface_commit(ww->surface); else bg = false; }
+    if (bg) { attach_background_impl(ww, true); if (ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface); else bg = false; }
     tt_wl_unlock();
     if (bg) flush();
 }
@@ -2922,7 +2930,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     size_limits(ww);   /* fullscreen left: the fixed size is back now, not with some later set_app_size */
     update_vk_viewport(ww);
     attach_background_impl(ww, true);
-    if (!ww->surface) { tt_wl_unlock(); return; }
+    if (!configure_current(ww, x)) { tt_wl_unlock(); return; }
     pres_request(ww, false);
     if ((ww->vk_surface || ww->vk_extras) && !ww->fb_content && !ww->pres_next_ns) pres_request(ww, true);
     update_constraint(ww);   /* clip region in surface units follows the new size/scale; committed right below */
@@ -2999,7 +3007,7 @@ static bool resize_for_scale_impl(struct tt_wl_window *ww, double ds, bool allow
         if (!ww->win || !ww->configured || !ww->shown || !ww->surface) return false;
         update_vk_viewport(ww);
         attach_background_impl(ww, allow_unlock);
-        if (!ww->surface) return false;
+        if (!ww->win || !ww->configured || !ww->shown || !ww->surface) return false;
         update_constraint(ww);
         wl_surface_commit(ww->surface);
         return true;
@@ -3014,7 +3022,7 @@ static bool resize_for_scale_impl(struct tt_wl_window *ww, double ds, bool allow
         if (!ww->win || !ww->configured || !ww->shown || !ww->surface) return false;
         update_vk_viewport(ww);
         attach_background_impl(ww, allow_unlock);
-        if (!ww->surface) return false;
+        if (!ww->win || !ww->configured || !ww->shown || !ww->surface) return false;
         update_constraint(ww);
         reposition_child_popups_locked(ww, false);
         wl_surface_commit(ww->surface);
@@ -3037,7 +3045,7 @@ static bool resize_for_scale_impl(struct tt_wl_window *ww, double ds, bool allow
         if (ww->configured && ww->shown && ww->surface) {
             update_vk_viewport(ww);
             attach_background_impl(ww, allow_unlock);
-            if (!ww->surface) return false;
+            if (!ww->win || !ww->configured || !ww->shown || !ww->surface) return false;
             update_constraint(ww);
             reposition_child_popups_locked(ww, false);   /* the scale changed: so did the children's place in surface units */
             wl_surface_commit(ww->surface);
