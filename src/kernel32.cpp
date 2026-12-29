@@ -19,6 +19,7 @@
 #include "nls.h"
 #include "timezones.h"
 #include "nt_io.h"   /* tt_poke */
+#include "util/guest_copy.h"
 #include <algorithm>
 #include <memory>
 #include <new>
@@ -969,13 +970,18 @@ static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATI
 {
     if (!dtz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
     if (!tt_mem_writable(dtz, sizeof *dtz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
-    memset(dtz, 0, sizeof *dtz);
+    DYNAMIC_TIME_ZONE_INFORMATION local = {};
     tt_zone_look();
-    if (tt_get_dtz_override(dtz)) return dtz->DynamicDaylightTimeDisabled ? 0 /* TIME_ZONE_ID_UNKNOWN */ : set_zone_id(dtz->tz);
-    if (tt_get_tz_override(&dtz->tz)) return set_zone_id(dtz->tz);
-    const char *tz_env = host_zone_look();
-    int64_t now = tt_host_clock(CLOCK_REALTIME).sec; struct tm tm = {}; tt_localtime64(now, &tm);
-    return zone_for_year(tm.tm_year + 1900, &dtz->tz, dtz->TimeZoneKeyName, &now, &tm.tm_gmtoff, tz_env);
+    DWORD res;
+    if (tt_get_dtz_override(&local)) res = local.DynamicDaylightTimeDisabled ? 0 /* TIME_ZONE_ID_UNKNOWN */ : set_zone_id(local.tz);
+    else if (tt_get_tz_override(&local.tz)) res = set_zone_id(local.tz);
+    else {
+        const char *tz_env = host_zone_look();
+        int64_t now = tt_host_clock(CLOCK_REALTIME).sec; struct tm tm = {}; tt_localtime64(now, &tm);
+        res = zone_for_year(tm.tm_year + 1900, &local.tz, local.TimeZoneKeyName, &now, &tm.tm_gmtoff, tz_env);
+    }
+    if (!tt_poke_copy(dtz, &local, sizeof local)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
+    return res;
 }
 /* the rules for one year: the host zone's (dtz NULL, or its key name) from the host's tz database; another
  * zone's from its Time Zones key (Dynamic DST, src/timezones.cpp); a key the registry lacks keeps the rules

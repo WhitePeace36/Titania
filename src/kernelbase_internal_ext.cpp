@@ -557,7 +557,8 @@ static WINAPI NTSTATUS tt_PcwRegisterCounterSet(HANDLE *ph_reg, const UNICODE_ST
     if (!ph_reg) return ST_INVALID_PARAMETER_;
     NTSTATUS st = ST_SUCCESS_;
     if (!tt_probe_write_range(ph_reg, sizeof(*ph_reg), &st)) return st;
-    *ph_reg = nullptr;
+    HANDLE nil = nullptr;
+    if (!tt_poke_copy(ph_reg, &nil, sizeof nil)) return ST_ACCESS_VIOLATION_;
 
     std::u16string cs_name;
     if (!probe_unicode_str(name, cs_name, &st)) return st;
@@ -597,12 +598,23 @@ static WINAPI NTSTATUS tt_PcwRegisterCounterSet(HANDLE *ph_reg, const UNICODE_ST
     o->u.custom.kind = KIND_PCW_REG_;
     o->u.custom.data = reg;
     o->u.custom.destroy = pcw_reg_destroy;
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    tt::Ref hold(o);
     HANDLE h = tt_handle_alloc(o);
     if (!h) {
         tt_object_release(o);
         return ST_INSUFFICIENT_RESOURCES_;
     }
-    *ph_reg = h;
+    if (!tt_poke_copy(ph_reg, &h, sizeof h)) {
+        {
+            tt::ScopedLock lk(g_pcw_mu);
+            auto it = g_pcw_regs_by_name.find(key);
+            if (it != g_pcw_regs_by_name.end() && it->second == reg)
+                g_pcw_regs_by_name.erase(it);
+        }
+        tt_handle_close_if(h, hold.get());
+        return ST_ACCESS_VIOLATION_;
+    }
     return ST_SUCCESS_;
 }
 
@@ -629,7 +641,8 @@ static WINAPI NTSTATUS tt_PcwCreateQuery(HANDLE *ph_query, const void *reserved)
     if (!ph_query) return ST_INVALID_PARAMETER_;
     NTSTATUS st = ST_SUCCESS_;
     if (!tt_probe_write_range(ph_query, sizeof(*ph_query), &st)) return st;
-    *ph_query = nullptr;
+    HANDLE nil = nullptr;
+    if (!tt_poke_copy(ph_query, &nil, sizeof nil)) return ST_ACCESS_VIOLATION_;
 
     auto *q = new (std::nothrow) PcwQueryObj();
     if (!q) return ST_INSUFFICIENT_RESOURCES_;
@@ -641,12 +654,17 @@ static WINAPI NTSTATUS tt_PcwCreateQuery(HANDLE *ph_query, const void *reserved)
     o->u.custom.kind = KIND_PCW_QUERY_;
     o->u.custom.data = q;
     o->u.custom.destroy = pcw_query_destroy;
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    tt::Ref hold(o);
     HANDLE h = tt_handle_alloc(o);
     if (!h) {
         tt_object_release(o);
         return ST_INSUFFICIENT_RESOURCES_;
     }
-    *ph_query = h;
+    if (!tt_poke_copy(ph_query, &h, sizeof h)) {
+        tt_handle_close_if(h, hold.get());
+        return ST_ACCESS_VIOLATION_;
+    }
     return ST_SUCCESS_;
 }
 
@@ -808,7 +826,8 @@ static WINAPI NTSTATUS tt_PcwCreateNotifier(HANDLE *ph_notifier, const UNICODE_S
     if (!ph_notifier) return ST_INVALID_PARAMETER_;
     NTSTATUS st = ST_SUCCESS_;
     if (!tt_probe_write_range(ph_notifier, sizeof(*ph_notifier), &st)) return st;
-    *ph_notifier = nullptr;
+    HANDLE nil = nullptr;
+    if (!tt_poke_copy(ph_notifier, &nil, sizeof nil)) return ST_ACCESS_VIOLATION_;
 
     std::u16string n_name;
     if (name && !probe_unicode_str(name, n_name, &st)) return st;
@@ -827,12 +846,17 @@ static WINAPI NTSTATUS tt_PcwCreateNotifier(HANDLE *ph_notifier, const UNICODE_S
     o->u.custom.kind = KIND_PCW_NOTIFIER_;
     o->u.custom.data = n;
     o->u.custom.destroy = pcw_notifier_destroy;
+    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    tt::Ref hold(o);
     HANDLE h = tt_handle_alloc(o);
     if (!h) {
         tt_object_release(o);
         return ST_INSUFFICIENT_RESOURCES_;
     }
-    *ph_notifier = h;
+    if (!tt_poke_copy(ph_notifier, &h, sizeof h)) {
+        tt_handle_close_if(h, hold.get());
+        return ST_ACCESS_VIOLATION_;
+    }
     return ST_SUCCESS_;
 }
 

@@ -2381,14 +2381,22 @@ static WINAPI int tt_CompareStringW(DWORD lcid, DWORD flags, const WCHAR *a, int
 }
 /* an A function's string in code page cp (the locale's, see locale_acp) */
 struct wide_tmp {
-    WCHAR sbuf[256]; std::vector<WCHAR> heap; WCHAR *p = nullptr; int n = 0;
+    WCHAR sbuf[256]; std::vector<WCHAR> heap; WCHAR *p = nullptr; int n = 0; bool oom = false;
     bool set(const char *s, int len, unsigned cp, bool include_nul = false) {
+        oom = false;
         int r = nls_probe_a(s, len < 0 ? -1 : len);
         if (r < 0) return false;
         len = (len < 0 && include_nul) ? r + 1 : r;
         int need = tt_mb_to_utf16(cp, s, len, nullptr, 0);
         if (need < 0) return false;
-        p = need <= 256 ? sbuf : (heap.resize((size_t)need + 1), heap.data());
+        if (need <= 256) {
+            p = sbuf;
+        } else {
+            size_t want = (size_t)need + 1;
+            if (!tt::try_vec_grow(heap, want)) { oom = true; return false; }
+            heap.resize(want);
+            p = heap.data();
+        }
         n = len ? tt_mb_to_utf16(cp, s, len, p, need) : 0;
         return n >= 0;
     }
@@ -2404,7 +2412,7 @@ static WINAPI int tt_CompareStringA(DWORD lcid, DWORD flags, const char *a, int 
     if (!l) return 0;
     wide_tmp wa, wb;
     unsigned cp = locale_acp(l, flags);
-    if (!wa.set(a, la, cp) || !wb.set(b, lb, cp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!wa.set(a, la, cp) || !wb.set(b, lb, cp)) { tt_set_last_error((wa.oom || wb.oom) ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0; }
     return tt_nls_compare(l, flags, wa.p, wa.n, wb.p, wb.n);
 }
 static WINAPI int tt_LCMapStringEx(const WCHAR *loc, DWORD flags, const WCHAR *s, int sl, WCHAR *d, int dl, void *v, void *r, LPARAM p)
@@ -2439,11 +2447,13 @@ static WINAPI int tt_LCMapStringA(DWORD lcid, DWORD flags, const char *s, int sl
     if (dl && s == d && (flags & LCMAP_SORTKEY)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     wide_tmp w;
     unsigned cp = locale_acp(l, flags);
-    if (!w.set(s, sl, cp, true)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!w.set(s, sl, cp, true)) { tt_set_last_error(w.oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return 0; }
     if (flags & LCMAP_SORTKEY) return lcmap(l, flags, w.p, w.n, (WCHAR *)d, dl);
     int n = lcmap(l, flags, w.p, w.n, nullptr, 0);
     if (!n) return 0;
-    std::vector<WCHAR> o((size_t)n);
+    std::vector<WCHAR> o;
+    if (!tt::try_vec_grow(o, (size_t)n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    o.resize((size_t)n);
     lcmap(l, flags, w.p, w.n, o.data(), n);
     int an = tt_utf16_to_mb(cp, o.data(), n, nullptr, 0);
     if (!dl) return an;
@@ -2990,7 +3000,11 @@ static WINAPI BOOL tt_GetStringTypeExA(DWORD lcid, DWORD type, const char *s, in
     WCHAR wstack[256];
     std::vector<WCHAR> wheap;
     WCHAR *wbuf = wstack;
-    if (wn > 256) { wheap.resize((size_t)wn); wbuf = wheap.data(); }
+    if (wn > 256) {
+        if (!tt::try_vec_grow(wheap, (size_t)wn)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        wheap.resize((size_t)wn);
+        wbuf = wheap.data();
+    }
     int got = tt_mb_to_utf16(cp, s, n, wbuf, wn);
     if (got <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return tt_GetStringTypeW(type, wbuf, got, out);

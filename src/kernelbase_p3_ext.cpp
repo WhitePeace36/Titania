@@ -688,24 +688,32 @@ static WINAPI BOOL tt_DeriveCapabilitySidsFromName(const WCHAR *cap_name, void *
     std::u16string wcap;
     if (cap_name) {
         DWORD perr = 0;
-        if (!tt_probe_copy_wstr_err(cap_name, wcap, 1024, &perr)) {
+        if (!tt_probe_copy_wstr_err(cap_name, wcap, SIZE_MAX, &perr)) {
             tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
             return FALSE;
         }
     }
 
     /* Uppercase UTF-16LE for deterministic Windows capability SHA-256 derivation. */
-    std::vector<uint8_t> upper_le(wcap.size() * 2u);
+    size_t upper_bytes = 0;
+    std::vector<uint8_t> upper_le;
+    if (__builtin_mul_overflow(wcap.size(), (size_t)2u, &upper_bytes) ||
+        !tt::try_vec_grow(upper_le, upper_bytes)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    upper_le.resize(upper_bytes);
     std::string ascii_lower;
-    bool all_ascii = true;
-    ascii_lower.reserve(wcap.size());
+    bool all_ascii = wcap.size() <= 32u;
     for (size_t i = 0; i < wcap.size(); i++) {
         WCHAR ch = (WCHAR)wcap[i];
         WCHAR up = (ch >= 'a' && ch <= 'z') ? (WCHAR)(ch - 32) : ch;
         upper_le[i * 2] = (uint8_t)(up & 0xFFu);
         upper_le[i * 2 + 1] = (uint8_t)((up >> 8) & 0xFFu);
-        if (ch < 128) ascii_lower.push_back((char)tolower((unsigned char)ch));
-        else all_ascii = false; /* M7: never match legacy ASCII names when non-ASCII chars present */
+        if (all_ascii) {
+            if (ch < 128) ascii_lower.push_back((char)tolower((unsigned char)ch));
+            else all_ascii = false; /* M7: never match legacy ASCII names when non-ASCII chars present */
+        }
     }
 
     uint8_t digest[SHA256_DIGEST_LENGTH];
@@ -770,10 +778,18 @@ static WINAPI BOOL tt_DeriveCapabilitySidsFromName(const WCHAR *cap_name, void *
     grp_arr[0] = grp_sid;
     cap_arr[0] = cap_sid;
 
-    *cap_group_sids = grp_arr;
-    *cap_group_sid_count = 1;
-    *cap_sids = cap_arr;
-    *cap_sid_count = 1;
+    DWORD one = 1;
+    if (!tt_poke_copy(cap_group_sids, &grp_arr, sizeof grp_arr) ||
+        !tt_poke_copy(cap_group_sid_count, &one, sizeof one) ||
+        !tt_poke_copy(cap_sids, &cap_arr, sizeof cap_arr) ||
+        !tt_poke_copy(cap_sid_count, &one, sizeof one)) {
+        local_free_ptr(grp_sid);
+        local_free_ptr(cap_sid);
+        local_free_ptr(grp_arr);
+        local_free_ptr(cap_arr);
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 

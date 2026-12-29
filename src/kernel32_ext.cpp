@@ -5179,6 +5179,7 @@ static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
             if (tt_mb_to_utf16(cp, fmt, -1, wf, 512) <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
             fp = wf;
         } else {
+            if (!tt::try_vec_grow(wf_dyn, (size_t)need)) return (int)set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
             wf_dyn.resize((size_t)need);
             if (tt_mb_to_utf16(cp, fmt, -1, wf_dyn.data(), need) <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
             fp = wf_dyn.data();
@@ -5208,6 +5209,7 @@ static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
             if (tt_mb_to_utf16(cp, fmt, -1, wf, 512) <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
             fp = wf;
         } else {
+            if (!tt::try_vec_grow(wf_dyn, (size_t)need)) return (int)set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
             wf_dyn.resize((size_t)need);
             if (tt_mb_to_utf16(cp, fmt, -1, wf_dyn.data(), need) <= 0) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
             fp = wf_dyn.data();

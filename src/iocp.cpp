@@ -40,6 +40,8 @@
 #include "util/sig_entry.h"
 #include "util/known_wait.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
+#include "util/try_alloc.h"
 #include "util/apc_due.h"
 #include "util/sleep_flag.h"
 #include "util/apc_hold.h"
@@ -250,10 +252,47 @@ struct alignas(64) port {
     tt_iocp_sink_fn sink = nullptr;      /* a thread pool's port: packets go to it, not to the queue */
     tt_iocp_unbind_fn unbind = nullptr;  /* (a thread pool's port, always) a bound file was destroyed */
     shared_port *sh = nullptr;           /* another process has a handle too; then obj is NULL */
+    port *retired_next = nullptr;        /* g_iocp_retire_lock: intrusive retired-ref list */
+    tt_object *retired_obj = nullptr;    /* g_iocp_retire_lock: owning tt_object* (avoids p->sh/p->obj race with port_share) */
+    uint32_t retired_refs = 0;           /* g_iocp_retire_lock: deferred tt_object refs to drop off-tt_nosuspend */
+    uint32_t wait_q_pins = 0;            /* atomic count of live waiter nodes on thread wait_q pointing at this port */
     ~port() { free(ring); }
 };
+static pthread_mutex_t g_iocp_retire_lock = PTHREAD_MUTEX_INITIALIZER;
+static port *g_retired_ports = nullptr;
+static void *g_retired_pks = nullptr;
+static uint32_t g_iocp_retired_pending = 0;
 enum : uint8_t { PORT_ENDED = 1, PORT_SHARED = 2 };
 TT_AI port *port_of(tt_object *o) { return o && o->type == TT_OBJ_IOCP ? (port *)o->u.iocp.port : NULL; }
+static void iocp_retire_obj(void *vp)
+{
+    tt_object *o = (tt_object *)vp;
+    if (!o) return;
+    port *p = port_of(o);
+    if (!p) return;
+    tt::PlainLock lk(g_iocp_retire_lock);
+    p->retired_obj = o;
+    if (p->retired_refs++ == 0) {
+        p->retired_next = g_retired_ports;
+        g_retired_ports = p;
+    }
+    __atomic_store_n(&g_iocp_retired_pending, 1u, __ATOMIC_RELEASE);
+}
+static void iocp_retire_pk(void *vp)
+{
+    if (!vp) return;
+    void *head = __atomic_load_n(&g_retired_pks, __ATOMIC_RELAXED);
+    do {
+        *(void **)vp = head;
+    } while (!__atomic_compare_exchange_n(&g_retired_pks, &head, vp, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+static WINAPI __attribute__((noinline, cold)) void iocp_drain_retired(void);
+static TT_AI void iocp_maybe_drain(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_iocp_retired_pending, __ATOMIC_ACQUIRE) != 0 ||
+                         __atomic_load_n(&g_retired_pks, __ATOMIC_ACQUIRE) != nullptr, 0))
+        iocp_drain_retired();
+}
 WINAPI __attribute__((noinline, cold)) DWORD status_to_error(DWORD st)
 {
     return tt_ntstatus_to_dos_error((NTSTATUS)st);
@@ -578,6 +617,57 @@ struct shared_port {
     bool parked, end, waiting, theirs;   /* parked: packets, but no waiter: the thread looks at `kick` only; theirs: they are for waiting threads of another process */
     int rounds;                          /* ... which have not taken them for so long (it may be stopped) */
 };
+static WINAPI __attribute__((noinline, cold)) void iocp_drain_retired(void)
+{
+    void *pks = __atomic_exchange_n(&g_retired_pks, (void *)nullptr, __ATOMIC_ACQ_REL);
+    while (pks) {
+        void *next = *(void **)pks;
+        free(pks);
+        pks = next;
+    }
+    if (!__atomic_load_n(&g_iocp_retired_pending, __ATOMIC_ACQUIRE)) return;
+    struct drop_item { tt_object *o; uint32_t refs; };
+    drop_item stack_drops[16];
+    size_t n_drops = 0;
+    std::vector<drop_item> heap_drops;
+    {
+        tt::ScopedLock lk(g_iocp_retire_lock);
+        port **pp = &g_retired_ports;
+        while (*pp) {
+            port *p = *pp;
+            if (__atomic_load_n(&p->wait_q_pins, __ATOMIC_ACQUIRE) != 0) {
+                pp = &p->retired_next;
+                continue;
+            }
+            *pp = p->retired_next;
+            p->retired_next = nullptr;
+            uint32_t n = p->retired_refs;
+            p->retired_refs = 0;
+            tt_object *o = p->retired_obj;
+            p->retired_obj = nullptr;
+            if (o && n) {
+                if (n_drops < 16) stack_drops[n_drops++] = { o, n };
+                else if (tt::try_vec_grow(heap_drops, heap_drops.size() + 1)) heap_drops.push_back({ o, n });
+                else {
+                    p->retired_obj = o;
+                    p->retired_refs = n;
+                    p->retired_next = g_retired_ports;
+                    g_retired_ports = p;
+                    break;
+                }
+            }
+        }
+        __atomic_store_n(&g_iocp_retired_pending, g_retired_ports ? 1u : 0u, __ATOMIC_RELEASE);
+    }
+    for (size_t i = 0; i < n_drops; i++) {
+        uint32_t rem = stack_drops[i].refs;
+        while (rem--) tt_object_release(stack_drops[i].o);
+    }
+    for (const auto &d : heap_drops) {
+        uint32_t rem = d.refs;
+        while (rem--) tt_object_release(d.o);
+    }
+}
 struct wire { uint64_t key, ov, bytes; uint32_t status, pad; };
 static_assert(sizeof(wire) == 32 && PIPE_BUF % sizeof(wire) == 0, "one layout for 32- and 64-bit processes, written whole");
 bool pipe_put(const port *p, const packet &pk)
@@ -762,6 +852,7 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
     waiter w;   /* (pk: written by the post that hands it over) */
     w.t = me; w.state = W_WAITING; w.next = p->waiters; w.cancel_flag = cancel_flag; w.outer = me->wait_q; w.p = p; w.looking = 0;
     p->waiters = &w;
+    __atomic_add_fetch(&p->wait_q_pins, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&me->wait_q, (void *)((uintptr_t)&w | 2u), __ATOMIC_RELEASE);
     uint32_t stops = __atomic_load_n(&tt_stops, __ATOMIC_ACQUIRE);
     port_unlock(p);
@@ -786,8 +877,9 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
                         w.state = W_GONE;
                         *got = ring_take(p, out, max);
                         publish_count(p);
-                        port_unlock(p);
                         __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);
+                        __atomic_sub_fetch(&p->wait_q_pins, 1u, __ATOMIC_RELEASE);
+                        port_unlock(p);
                         for (size_t i = 0; i < *got; i++)
                             if (__builtin_expect(out[i].deferred_iosb != nullptr, 0))
                                 ms_write_deferred_iosb(out[i].deferred_iosb, out[i].status, out[i].bytes);
@@ -801,8 +893,9 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
                             *got = n;
                             shared_waiting(p, has_runnable_waiter(p));
                             if (!shared_publish(p) && p->sh->parked) port_kick(p);
-                            port_unlock(p);
                             __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);
+                            __atomic_sub_fetch(&p->wait_q_pins, 1u, __ATOMIC_RELEASE);
+                            port_unlock(p);
                             return PR_OK;
                         }
                         for (size_t i = n; i > 0; i--) ring_push<true>(&p->sh->more, out[i - 1]);
@@ -888,7 +981,10 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
     }
     uint32_t st = __atomic_load_n(&w.state, __ATOMIC_ACQUIRE);
     if (st == W_PACKET) out[0] = w.pk;
+    tt_nosuspend_enter();
     __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);   /* (after the copy: until here the packet goes back if the thread is ended) */
+    __atomic_sub_fetch(&p->wait_q_pins, 1u, __ATOMIC_RELEASE);
+    port_region_leave();
     if (st == W_ABANDONED) return PR_ABANDONED;
     if (st == W_CANCELLED) return PR_TIMEOUT;
     if (st != W_PACKET) return r;
@@ -973,6 +1069,7 @@ again_lim:
     w.t = me; w.state = W_WAITING; w.next = p->waiters; w.cancel_flag = cancel_flag; w.outer = me->wait_q; w.p = p;
     w.looking = p->count != 0 ? 1 : 0;
     p->waiters = &w;
+    __atomic_add_fetch(&p->wait_q_pins, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&me->wait_q, (void *)((uintptr_t)&w | 2u), __ATOMIC_RELEASE);
     uint32_t stops = __atomic_load_n(&tt_stops, __ATOMIC_ACQUIRE);
     port_unlock(p);
@@ -1097,8 +1194,9 @@ again_lim:
         }
         if (p->count != 0 && !full && unlink_waiter(p, &w)) {
             w.state = W_GONE;
-            finish_take();
             __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);
+            __atomic_sub_fetch(&p->wait_q_pins, 1u, __ATOMIC_RELEASE);
+            finish_take();
             return PR_OK;
         }
         __atomic_store_n(&w.looking, (uint8_t)(p->count != 0 ? 1 : 0), __ATOMIC_RELEASE);
@@ -1107,7 +1205,10 @@ again_lim:
     }
     uint32_t st = __atomic_load_n(&w.state, __ATOMIC_ACQUIRE);
     if (st == W_PACKET) out[0] = w.pk;
+    tt_nosuspend_enter();
     __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);
+    __atomic_sub_fetch(&p->wait_q_pins, 1u, __ATOMIC_RELEASE);
+    port_region_leave();
     if (st == W_ABANDONED) return PR_ABANDONED;
     if (st == W_CANCELLED) { restore_running(); return PR_TIMEOUT; }
     if (st == W_PACKET) {
@@ -1288,6 +1389,7 @@ void tt_iocp_wait_cancel(void *block, void **outer)
     }
     if (st == W_PACKET)
         iocp_post_wcp_ms<false, true>(obj, w->pk.key, w->pk.ov, w->pk.status, w->pk.bytes, w->pk.wcp_tag, w->pk.deferred_iosb);
+    __atomic_sub_fetch(&p->wait_q_pins, 1u, __ATOMIC_RELEASE);
     tt_nosuspend_leave();
 }
 
@@ -1490,6 +1592,7 @@ void tt_iocp_last_close(tt_object *o)
     tt_obj_wake_locked(o);
     tt_obj_unlock(o);
     tt_nosuspend_leave();
+    iocp_maybe_drain();
 }
 
 void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR bytes, bool sync_success)
@@ -1571,6 +1674,7 @@ tt_object *tt_iocp_import(int fd)   /* takes fd */
 
 static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULONG_PTR key, DWORD threads)
 {
+    iocp_maybe_drain();
     if (file == (HANDLE)(LONG_PTR)-1) {
         if (existing) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
         tt_object *o = tt_object_new(TT_OBJ_IOCP);
@@ -1648,8 +1752,17 @@ static WINAPI __attribute__((noinline, cold)) void ms_psn_on_dequeue(tt_object *
     tt_ws2_psn_on_dequeue(o, e, n);
 }
 
+static TT_AI void iocp_oref_drop_unguard(tt_object *o, tt::UnwindUndo &undo)
+{
+    tt_nosuspend_enter();
+    undo.end();
+    bool last = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0;
+    port_region_leave();
+    if (__builtin_expect(last, 0)) tt_object_destroy_ms(o);
+}
 static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, ULONG_PTR *key, OVERLAPPED_ **ov, DWORD ms)
 {
+    iocp_maybe_drain();
     NTSTATUS pst = 0;
     if (ov) {
         if (!tt_probe_write_range(ov, sizeof *ov, &pst)) {
@@ -1675,13 +1788,14 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, 
         iocp_oref_drop(o);
         return FALSE;
     }
+    tt::UnwindUndo o_undo(o, iocp_retire_obj, /*at_end=*/true);
     if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_pre_dequeue(o);
     packet pk; size_t n;
     int r = port_remove(port_of(o), &pk, 1, &n, ms, false);
     if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_on_dequeue(o, &pk, n);
-    iocp_oref_drop(o);
+    iocp_oref_drop_unguard(o, o_undo);
     if (__builtin_expect(r != PR_OK, 0)) {
         tt_set_last_error(r == PR_ABANDONED ? 735 /* ERROR_ABANDONED_WAIT_0 */ : WAIT_TIMEOUT);
         return FALSE;
@@ -1706,11 +1820,21 @@ static WINAPI __attribute__((noinline)) packet *iocp_alloc_packets(size_t count)
     return (packet *)malloc(bytes);
 }
 static WINAPI __attribute__((noinline)) void iocp_free_packets(packet *p) { free(p); }
+static TT_AI void iocp_free_packets_unguard(packet *pk, packet *pk_buf, tt::UnwindUndo &undo)
+{
+    if (__builtin_expect(pk != pk_buf, 0)) {
+        tt_nosuspend_enter();
+        undo.end();
+        port_region_leave();
+        iocp_free_packets(pk);
+    }
+}
 /* alertable: no packet but an APC: the APCs run and it fails with WAIT_IO_COMPLETION; queued packets
  * come first (bug: the port waited on a condition variable, so APCs never ran and
  * WAIT_IO_COMPLETION never came) */
 static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_ENTRY_ *e, ULONG count, ULONG *removed, DWORD ms, BOOL alertable)
 {
+    iocp_maybe_drain();
     size_t ebytes = 0;
     NTSTATUS pst = 0;
     if (__builtin_expect((removed && !tt_probe_write_range(removed, sizeof *removed, &pst)) ||
@@ -1732,25 +1856,30 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
         iocp_oref_drop(o);
         return FALSE;
     }
+    tt::UnwindUndo o_undo(o, iocp_retire_obj, /*at_end=*/true);
     if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_pre_dequeue(o);
     packet pk_buf[64];
     packet *pk = pk_buf;
+    tt::UnwindUndo pk_undo(nullptr, iocp_retire_pk, /*at_end=*/true);
     if (__builtin_expect(count > 64, 0)) {
         pk = iocp_alloc_packets(count);
         if (!pk) {
-            iocp_oref_drop(o);
+            iocp_oref_drop_unguard(o, o_undo);
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
+        tt_nosuspend_enter();
+        pk_undo.held(pk);
+        port_region_leave();
     }
     size_t n = 0;
     int r = port_remove(port_of(o), pk, count, &n, ms, alertable);
     if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_on_dequeue(o, pk, n);
-    iocp_oref_drop(o);
+    iocp_oref_drop_unguard(o, o_undo);
     if (__builtin_expect(r != PR_OK, 0)) {
-        if (__builtin_expect(pk != pk_buf, 0)) iocp_free_packets(pk);
+        iocp_free_packets_unguard(pk, pk_buf, pk_undo);
         ULONG zero = 0;
         if (__builtin_expect(!tt_poke_copy(removed, &zero, sizeof zero), 0)) {
             tt_set_last_error(998 /* ERROR_NOACCESS */);
@@ -1769,7 +1898,7 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
         oe.dwNumberOfBytesTransferred = (DWORD)pk[i].bytes;
         if (__builtin_expect(!tt_poke_copy(e + i, &oe, sizeof oe), 0)) { copy_ok = false; break; }
     }
-    if (__builtin_expect(pk != pk_buf, 0)) iocp_free_packets(pk);
+    iocp_free_packets_unguard(pk, pk_buf, pk_undo);
     if (__builtin_expect(!copy_ok, 0)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
@@ -3888,7 +4017,7 @@ static LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG threads)
     return 0;
 }
 
-static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, ULONG threads) { return tt_wow64_out(create_iocp(out, access, oa, threads), out, oa); }
+static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, ULONG threads) { iocp_maybe_drain(); return tt_wow64_out(create_iocp(out, access, oa, threads), out, oa); }
 
 static LONG open_iocp(HANDLE *out, DWORD access, const void *oa)
 {
@@ -4049,6 +4178,7 @@ static WINAPI TT_NOSP LONG tt_NtSetIoCompletionEx(HANDLE h, HANDLE reserve_h, UL
 }
 static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, void **ctx, IOSB_ *io, LONGLONG *timeout)
 {
+    iocp_maybe_drain();
     /* I/O Manager handle-before-probe (matches Windows / Wine / all Group B file syscalls):
      * validate IoCompletionHandle BEFORE probing output/timeout pointers so invalid/wrong-type
      * handles (e.g. (HANDLE)-1 with NULL/misaligned out pointers) return STATUS_OBJECT_TYPE_MISMATCH
@@ -4070,13 +4200,14 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, voi
         if (__builtin_expect(!tt_probe_read_i64(timeout, &tv, &st), 0)) { iocp_oref_drop(o); return (LONG)st; }
         ms = ms_nt_timeout_val_ms(tv);
     }
+    tt::UnwindUndo o_undo(o, iocp_retire_obj, /*at_end=*/true);
     if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_pre_dequeue(o);
     packet pk; size_t n;
     int r = port_remove(port_of(o), &pk, 1, &n, ms, false);
     if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_on_dequeue(o, &pk, n);
-    iocp_oref_drop(o);
+    iocp_oref_drop_unguard(o, o_undo);
     if (__builtin_expect(r != PR_OK, 0)) {
         if (r == PR_ABANDONED) return 0x80;   /* STATUS_ABANDONED_WAIT_0 */
         if (tv > 0) tt_kuser_reach(tv);
@@ -4095,6 +4226,7 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, voi
 struct FIOCI_ { ULONG_PTR CompletionKey; ULONG_PTR CompletionValue; IOSB_ IoStatusBlock; };
 static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULONG count, ULONG *written, LONGLONG *timeout, BOOLEAN alertable)
 {
+    iocp_maybe_drain();
     if (__builtin_expect(!count, 0)) return (LONG)0xC000000D;
     tt_object *o = NULL;
     if (LONG err = iocp_ref_ms(h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, &o)) return err;
@@ -4111,34 +4243,39 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
         if (__builtin_expect(!tt_probe_read_i64(timeout, &tv, &st), 0)) { iocp_oref_drop(o); return (LONG)st; }
         ms = ms_nt_timeout_val_ms(tv);
     }
+    tt::UnwindUndo o_undo(o, iocp_retire_obj, /*at_end=*/true);
     if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_pre_dequeue(o);
     packet pk_buf[64];
     packet *pk = pk_buf;
+    tt::UnwindUndo pk_undo(nullptr, iocp_retire_pk, /*at_end=*/true);
     if (__builtin_expect(count > 64, 0)) {
         pk = iocp_alloc_packets(count);
         if (!pk) {
-            iocp_oref_drop(o);
+            iocp_oref_drop_unguard(o, o_undo);
             return (LONG)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
         }
+        tt_nosuspend_enter();
+        pk_undo.held(pk);
+        port_region_leave();
     }
     size_t n = 0;
     int r = port_remove(port_of(o), pk, count, &n, ms, alertable);
     if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_on_dequeue(o, pk, n);
-    iocp_oref_drop(o);
+    iocp_oref_drop_unguard(o, o_undo);
     ULONG w = (ULONG)n;
     if (__builtin_expect(!tt_poke_copy(written, &w, sizeof w), 0)) {
-        if (__builtin_expect(pk != pk_buf, 0)) iocp_free_packets(pk);
+        iocp_free_packets_unguard(pk, pk_buf, pk_undo);
         return (LONG)0xC0000005;
     }
     if (__builtin_expect(r == PR_ALERTED, 0)) {
-        if (__builtin_expect(pk != pk_buf, 0)) iocp_free_packets(pk);
+        iocp_free_packets_unguard(pk, pk_buf, pk_undo);
         run_apcs_now();
         return 0xC0; /* STATUS_USER_APC */
     }
     if (__builtin_expect(r != PR_OK, 0)) {
-        if (__builtin_expect(pk != pk_buf, 0)) iocp_free_packets(pk);
+        iocp_free_packets_unguard(pk, pk_buf, pk_undo);
         if (r == PR_ABANDONED) return 0x80;
         if (tv > 0) tt_kuser_reach(tv);
         return 0x102;
@@ -4152,7 +4289,7 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
         fi.IoStatusBlock.Information = pk[i].bytes;
         if (__builtin_expect(!tt_poke_copy(info + i, &fi, sizeof fi), 0)) { copy_ok = false; break; }
     }
-    if (__builtin_expect(pk != pk_buf, 0)) iocp_free_packets(pk);
+    iocp_free_packets_unguard(pk, pk_buf, pk_undo);
     return copy_ok ? 0 : (LONG)0xC0000005;
 }
 
@@ -4160,6 +4297,7 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
  * TT_OBJ_IOCP object into a caller-validated buffer of FILE_IO_COMPLETION_INFORMATION entries. */
 LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *got, DWORD ms, bool alertable, const uint32_t *cancel_flag)
 {
+    iocp_maybe_drain();
     if (got) *got = 0;
     port *p = port_of(o);
     if (!p || !max) return (LONG)0xC000000D;
@@ -4167,17 +4305,21 @@ LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *go
         ms_psn_pre_dequeue(o);
     packet pk_buf[64];
     packet *pk = pk_buf;
+    tt::UnwindUndo pk_undo(nullptr, iocp_retire_pk, /*at_end=*/true);
     if (__builtin_expect(max > 64, 0)) {
         pk = iocp_alloc_packets(max);
         if (!pk) return (LONG)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
+        tt_nosuspend_enter();
+        pk_undo.held(pk);
+        port_region_leave();
     }
     size_t n = 0;
     int r = port_remove(p, pk, max, &n, ms, alertable, cancel_flag);
     if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_on_dequeue(o, pk, n);
     if (got) *got = n;
-    if (r == PR_ALERTED) { if (pk != pk_buf) iocp_free_packets(pk); run_apcs_now(); return 0xC0; /* STATUS_USER_APC */ }
-    if (r != PR_OK) { if (pk != pk_buf) iocp_free_packets(pk); return r == PR_ABANDONED ? 0x80 : 0x102; }
+    if (r == PR_ALERTED) { iocp_free_packets_unguard(pk, pk_buf, pk_undo); run_apcs_now(); return 0xC0; /* STATUS_USER_APC */ }
+    if (r != PR_OK) { iocp_free_packets_unguard(pk, pk_buf, pk_undo); return r == PR_ABANDONED ? 0x80 : 0x102; }
     FIOCI_ *out = (FIOCI_ *)fioci_buf;
     for (size_t i = 0; i < n; i++) {
         FIOCI_ fi = {};
@@ -4186,12 +4328,12 @@ LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *go
         fi.IoStatusBlock.Status = (LONG)pk[i].status;
         fi.IoStatusBlock.Information = pk[i].bytes;
         if (__builtin_expect(!tt_poke_copy(out + i, &fi, sizeof fi), 0)) {
-            if (pk != pk_buf) iocp_free_packets(pk);
+            iocp_free_packets_unguard(pk, pk_buf, pk_undo);
             if (got) *got = i;
             return (LONG)0xC0000005;
         }
     }
-    if (pk != pk_buf) iocp_free_packets(pk);
+    iocp_free_packets_unguard(pk, pk_buf, pk_undo);
     return 0;
 }
 

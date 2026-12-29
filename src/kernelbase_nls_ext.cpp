@@ -689,7 +689,7 @@ static WINAPI int tt_GetDurationFormatEx(const WCHAR *lpLocaleName, DWORD dwFlag
     std::u16string fmt;
     if (lpFormat) {
         DWORD perr = 0;
-        if (!probe_copy_wstr(lpFormat, fmt, 2048, &perr)) {
+        if (!probe_copy_wstr(lpFormat, fmt, SIZE_MAX, &perr)) {
             tt_set_last_error(perr);
             return 0;
         }
@@ -747,13 +747,22 @@ static WINAPI int tt_GetDurationFormatEx(const WCHAR *lpLocaleName, DWORD dwFlag
 
     /* Pass 2: render output string */
     std::u16string out;
-    out.reserve(fmt.size() + 32);
+    size_t init_cap = fmt.size() <= SIZE_MAX - 32u ? fmt.size() + 32u : fmt.size();
+    if (!tt::try_str_reserve(out, init_cap)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    auto push_ch = [&](char16_t ch) -> bool {
+        if (!tt::try_str_reserve(out, out.size() + 1u)) return false;
+        out.push_back(ch);
+        return true;
+    };
     for (size_t i = 0; i < fmt.size(); ) {
         char16_t c = fmt[i];
         if (c == u'\'') {
             i++;
             if (i < fmt.size() && fmt[i] == u'\'') {
-                out.push_back(u'\'');
+                if (!push_ch(u'\'')) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
                 i++;
                 continue;
             }
@@ -761,13 +770,13 @@ static WINAPI int tt_GetDurationFormatEx(const WCHAR *lpLocaleName, DWORD dwFlag
                 if (fmt[i] == u'\'') {
                     i++;
                     if (i < fmt.size() && fmt[i] == u'\'') {
-                        out.push_back(u'\'');
+                        if (!push_ch(u'\'')) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
                         i++;
                         continue;
                     }
                     break;
                 }
-                out.push_back(fmt[i++]);
+                if (!push_ch(fmt[i++])) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
             }
             continue;
         }
@@ -775,20 +784,30 @@ static WINAPI int tt_GetDurationFormatEx(const WCHAR *lpLocaleName, DWORD dwFlag
             size_t run = 1;
             while (i + run < fmt.size() && fmt[i + run] == c) run++;
             if (c == u'd') {
-                append_u64_padded(out, days, (int)run);
+                size_t pad = run > 24u ? run : 24u;
+                size_t need_cap = 0;
+                if (__builtin_add_overflow(out.size(), pad, &need_cap) || !tt::try_str_reserve(out, need_cap)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return 0;
+                }
+                append_u64_padded(out, days, run > (size_t)INT_MAX ? INT_MAX : (int)run);
             } else if (c == u'h' || c == u'H') {
                 int w = (run >= 2) ? (int)std::min<size_t>(run, 2) : 1;
+                if (!tt::try_str_reserve(out, out.size() + 24u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
                 append_u64_padded(out, hours, w);
             } else if (c == u'm') {
                 int w = (run >= 2) ? (int)std::min<size_t>(run, 2) : 1;
+                if (!tt::try_str_reserve(out, out.size() + 24u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
                 append_u64_padded(out, mins, w);
             } else if (c == u's') {
                 int w = (run >= 2) ? (int)std::min<size_t>(run, 2) : 1;
+                if (!tt::try_str_reserve(out, out.size() + 24u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
                 append_u64_padded(out, secs, w);
             } else if (c == u'f') {
                 char fbuf[16];
                 snprintf(fbuf, sizeof(fbuf), "%07llu", (unsigned long long)frac_100ns);
                 size_t digits = std::min<size_t>(run, 9);
+                if (!tt::try_str_reserve(out, out.size() + digits)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
                 for (size_t k = 0; k < digits; k++) {
                     out.push_back(k < 7 ? (char16_t)fbuf[k] : u'0');
                 }
@@ -796,7 +815,7 @@ static WINAPI int tt_GetDurationFormatEx(const WCHAR *lpLocaleName, DWORD dwFlag
             i += run;
             continue;
         }
-        out.push_back(c);
+        if (!push_ch(c)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         i++;
     }
 
@@ -815,8 +834,12 @@ static WINAPI int tt_GetDurationFormatEx(const WCHAR *lpLocaleName, DWORD dwFlag
         tt_set_last_error(ERROR_NOACCESS);
         return 0;
     }
-    if (!out.empty()) memcpy(lpDurationStr, out.c_str(), out.size() * sizeof(WCHAR));
-    lpDurationStr[out.size()] = 0;
+    WCHAR nul = 0;
+    if ((!out.empty() && !tt_poke_copy(lpDurationStr, out.c_str(), out.size() * sizeof(WCHAR))) ||
+        !tt_poke_copy(lpDurationStr + out.size(), &nul, sizeof nul)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     return need;
 }
 
@@ -2393,11 +2416,11 @@ static WINAPI BOOL tt_NlsDispatchAnsiEnumProc(DWORD lcid, void *lpEnumProc, DWOR
     {
         std::u16string s1, s2;
         DWORD perr = 0;
-        if (!probe_copy_wstr(lpString1, s1, 1024, &perr)) {
+        if (!probe_copy_wstr(lpString1, s1, SIZE_MAX, &perr)) {
             tt_set_last_error(perr);
             return FALSE;
         }
-        if (lpString2 && !probe_copy_wstr(lpString2, s2, 1024, &perr)) {
+        if (lpString2 && !probe_copy_wstr(lpString2, s2, SIZE_MAX, &perr)) {
             tt_set_last_error(perr);
             return FALSE;
         }
@@ -2412,12 +2435,17 @@ static WINAPI BOOL tt_NlsDispatchAnsiEnumProc(DWORD lcid, void *lpEnumProc, DWOR
         }
         size_t n1 = a1.size() + 1;
         size_t n2 = lpString2 ? (a2.size() + 1) : 1;
-        sc.ptr = (BYTE *)tt_heap_alloc(n1 + n2 + 8, true);
+        size_t total = 0;
+        if (__builtin_add_overflow(n1, n2, &total) || __builtin_add_overflow(total, (size_t)8, &total)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        sc.ptr = (BYTE *)tt_heap_alloc(total, true);
         if (!sc.ptr) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
-        sc.cap = n1 + n2 + 8;
+        sc.cap = total;
         g1 = (char *)sc.ptr;
         g2 = (char *)(sc.ptr + n1);
         memcpy(g1, a1.c_str(), n1);
@@ -2692,16 +2720,23 @@ static WINAPI BOOL tt__GetMUIStringFromCache(HANDLE hCache, const WCHAR *pszKey,
 
 bool tt_get_dtz_override(void *dtzi_out)
 {
-    tt::ScopedLock lk(g_dtz_lock);
-    if (!g_dtz_has_override) return false;
-    if (dtzi_out) memcpy(dtzi_out, &g_dtz_override, sizeof(g_dtz_override));
+    DYNAMIC_TIME_ZONE_INFORMATION_KB4 copy{};
+    {
+        tt::ScopedLock lk(g_dtz_lock);
+        if (!g_dtz_has_override) return false;
+        copy = g_dtz_override;
+    }
+    if (dtzi_out && !tt_poke_copy(dtzi_out, &copy, sizeof(copy))) return false;
     return true;
 }
 
 void tt_set_dtz_override(const void *dtzi)
 {
+    if (!dtzi) return;
+    DYNAMIC_TIME_ZONE_INFORMATION_KB4 copy{};
+    memcpy(&copy, dtzi, sizeof copy);
     tt::ScopedLock lk(g_dtz_lock);
-    memcpy(&g_dtz_override, dtzi, sizeof g_dtz_override);
+    g_dtz_override = copy;
     g_dtz_has_override = true;
 }
 

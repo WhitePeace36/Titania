@@ -2772,13 +2772,20 @@ static WINAPI NTSTATUS tt_RtlCreateUserStack(SIZE_T commit, SIZE_T reserve, ULON
     }
     void *base = nullptr;
     if (NTSTATUS ret = tt_vm_stack_alloc(&base, reserve, commit, zero_bits, 0)) return ret;
+    INITIAL_TEB_ out = {};
     BYTE *top = (BYTE *)base + reserve;
     BYTE *limit = top - commit;
-    stack->OldStackBase = nullptr;
-    stack->OldStackLimit = nullptr;
-    stack->DeallocationStack = base;
-    stack->StackBase = top;
-    stack->StackLimit = limit;
+    out.OldStackBase = nullptr;
+    out.OldStackLimit = nullptr;
+    out.DeallocationStack = base;
+    out.StackBase = top;
+    out.StackLimit = limit;
+    if (!tt_poke_copy(stack, &out, sizeof out)) {
+        void *fbase = base;
+        SIZE_T fsz = 0;
+        tt_nt_free_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &fbase, &fsz, 0x8000 /* MEM_RELEASE */);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
