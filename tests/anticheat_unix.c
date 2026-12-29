@@ -257,13 +257,16 @@ void *dlopen(const char *path, int flags)
 }
 #else /* ROLE == 5 */
 #if defined(__x86_64__)
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
 static void *(*v_real_dlopen)(const char *, int);
 static int (*v_real_prctl)(int, unsigned long, unsigned long, unsigned long, unsigned long);
-static int v19_armed, v19_pre_pe, v19_prctl3, v19_ntdll_hdr, v19_k32_hdr;
+static int v19_armed, v19_pre_pe, v19_prctl3, v19_ntdll_hdr, v19_k32_hdr, v19_main_exe_hdr;
 static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi;
 static uintptr_t v19_res_addr;
 static size_t v19_res_len;
-static int v19_res_orig, v19_res_p3;
+static int v19_res_orig, v19_res_p3, v19_res_noreplace;
 static __thread int v19_in_hook;
 
 __attribute__((constructor)) static void v19_init(void)
@@ -460,8 +463,11 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
     const char *logp = getenv("TT_V19_LOG");
     if (!logp) return ret;
     if (fd < 0) {
-        if (prot == PROT_NONE &&
-            (flags & (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED)) == (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED) &&
+        int is_noreplace = (flags & MAP_FIXED_NOREPLACE) != 0;
+        int is_fixed = (flags & MAP_FIXED) != 0;
+        if (prot == (PROT_READ | PROT_WRITE) &&
+            (flags & (MAP_PRIVATE | MAP_ANONYMOUS)) == (MAP_PRIVATE | MAP_ANONYMOUS) &&
+            (is_noreplace || is_fixed) &&
             __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE)) {
             uintptr_t rx_lo = __atomic_load_n(&v19_ntso_rx_lo, __ATOMIC_ACQUIRE);
             uintptr_t rx_hi = __atomic_load_n(&v19_ntso_rx_hi, __ATOMIC_ACQUIRE);
@@ -473,9 +479,10 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                 __atomic_store_n(&v19_res_len, len, __ATOMIC_RELEASE);
                 __atomic_store_n(&v19_res_orig, orig, __ATOMIC_RELEASE);
                 __atomic_store_n(&v19_res_p3, p3, __ATOMIC_RELEASE);
+                __atomic_store_n(&v19_res_noreplace, is_noreplace, __ATOMIC_RELEASE);
                 char rline[192];
-                snprintf(rline, sizeof rline, "V19_RESERVE addr=0x%lx len=0x%lx caller_ntso=1 prot=%d fixed=1 orig=%d p3=%d\n",
-                         (unsigned long)(uintptr_t)ret, (unsigned long)len, prot, orig, p3);
+                snprintf(rline, sizeof rline, "V19_RESERVE addr=0x%lx len=0x%lx caller_ntso=1 prot=%d noreplace=%d fixed=%d orig=%d p3=%d\n",
+                         (unsigned long)(uintptr_t)ret, (unsigned long)len, prot, is_noreplace, is_fixed, orig, p3);
                 v19_log_line(logp, rline);
                 v19_in_hook = 0;
             }
@@ -543,10 +550,10 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                 int strict_p5 = getenv("TT_V19_STRICT_P5") != NULL;
                 int strict_p6 = getenv("TT_V19_STRICT_P6") != NULL;
                 int p5_gate = (!strict_p5 && !strict_p6) || (caller_ntso && libwine);
-                int p6_gate = !strict_p6 || (res_ok && (prot & PROT_EXEC) != 0);
-                int rwx_ok = (prot & (PROT_READ | PROT_WRITE)) == (PROT_READ | PROT_WRITE) &&
-                             (!strict_p6 || (prot & PROT_EXEC) != 0);
-                int hdr_ok = (off == 0 && fixed && rwx_ok);
+                int rw_ok = (prot == (PROT_READ | PROT_WRITE));
+                int p6_gate = !strict_p6 || (res_ok && __atomic_load_n(&v19_res_noreplace, __ATOMIC_ACQUIRE) &&
+                                             rw_ok && __atomic_load_n(&v19_main_exe_hdr, __ATOMIC_ACQUIRE));
+                int hdr_ok = (off == 0 && fixed && rw_ok);
                 if (hdr_ok && orig && p3 && pidfile && gs_ok && p5_gate && p6_gate) {
                     if (!strcmp(dll, "ntdll.dll")) __atomic_store_n(&v19_ntdll_hdr, 1, __ATOMIC_RELEASE);
                     else if (!strcmp(dll, "kernel32.dll")) __atomic_store_n(&v19_k32_hdr, 1, __ATOMIC_RELEASE);
@@ -573,7 +580,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                                 v19_log_line(logp, line);
                             }
                         }
-                    } else if (off == 0x1000 && fixed && rwx_ok) {
+                    } else if (off == 0x1000 && fixed && rw_ok) {
                         const char *want_sym = NULL;
                         void *dst_fn = NULL;
                         void **tail_out = NULL;
@@ -598,6 +605,31 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                         }
                     }
                 }
+            }
+        } else if ((size_t)rl >= 4 && strncasecmp(linkbuf + (size_t)rl - 4, ".exe", 4) == 0 &&
+                   off == 0 && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE)) {
+            int fixed = (flags & (MAP_PRIVATE | MAP_FIXED)) == (MAP_PRIVATE | MAP_FIXED);
+            int orig = syscall(SYS_gettid) == getpid();
+            int p3 = __atomic_load_n(&v19_prctl3, __ATOMIC_ACQUIRE);
+            uintptr_t rx_lo = __atomic_load_n(&v19_ntso_rx_lo, __ATOMIC_ACQUIRE);
+            uintptr_t rx_hi = __atomic_load_n(&v19_ntso_rx_hi, __ATOMIC_ACQUIRE);
+            int caller_ntso = (rx_lo && retaddr >= rx_lo && retaddr < rx_hi) ? 1 : 0;
+            unsigned long gs = 0;
+            int gs_ok = 0;
+            if (syscall(SYS_arch_prctl, ARCH_GET_GS, &gs) == 0 && gs) {
+                uint64_t want_wid = (uint64_t)(4u * (uint32_t)syscall(SYS_gettid) + 4u);
+                if (*(unsigned long *)(gs + 0x30) == gs && *(unsigned long *)(gs + 0x60) != 0 &&
+                    *(const uint64_t *)(gs + 0x48) == want_wid &&
+                    *(const uint64_t *)(gs + 0x7E0) == want_wid &&
+                    *(const uint32_t *)(gs + 0x7F4) == (uint32_t)want_wid)
+                    gs_ok = 1;
+            }
+            if (fixed && orig && !p3 && caller_ntso && prot == (PROT_READ | PROT_WRITE)) {
+                __atomic_store_n(&v19_main_exe_hdr, 1, __ATOMIC_RELEASE);
+                char line[192];
+                snprintf(line, sizeof line, "V19_MAIN_EXE off=0x%lx len=0x%lx caller_ntso=%d prot=%d fixed=%d orig=%d p3=%d gs=%d\n",
+                         (unsigned long)off, (unsigned long)len, caller_ntso, prot, fixed, orig, p3, gs_ok);
+                v19_log_line(logp, line);
             }
         }
     }

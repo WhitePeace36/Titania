@@ -587,6 +587,7 @@ static off_t pe_mapped_length(int fd, off_t size)
  * layout has it), so the pages are the process's own copies and a later change of the file does not show
  * through; the area keeps naming the file. Only when no section starts inside those pages (SectionAlignment
  * below the page size), nor from a noexec mount. A failure leaves the laid-out copy. */
+extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);   /* unixlib.cpp */
 static void map_headers_from_file(int fd, const uint8_t *file, uint8_t *base, size_t size_of_headers, const IMAGE_SECTION_HEADER *sec, int nsec)
 {
     size_t hdr = (size_of_headers + 0xFFF) & ~(size_t)0xFFF;
@@ -596,7 +597,9 @@ static void map_headers_from_file(int fd, const uint8_t *file, uint8_t *base, si
      * whole image (packers, hook libraries) would fail on the header pages (review 102 F3): keep the copy there */
     struct statvfs vs;
     if (fstatvfs(fd, &vs) || (vs.f_flag & ST_NOEXEC)) return;
-    void *p = mmap(base, hdr, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
+    auto nt_mmap = tt_unixlib_ntdll_mmap();
+    auto map_fn = nt_mmap ? nt_mmap : mmap;
+    void *p = map_fn(base, hdr, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
     if (p != base) {   /* a failed MAP_FIXED may have unmapped the range already: the laid-out copy again */
         if (p != MAP_FAILED) munmap(p, hdr);
         if (mmap(base, hdr, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == base) memcpy(base, file, size_of_headers);

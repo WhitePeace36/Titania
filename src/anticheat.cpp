@@ -56,6 +56,8 @@
 #include <sys/stat.h>
 #ifdef __x86_64__
 #include <asm/prctl.h>
+#include <sys/mman.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #endif
 #include <unistd.h>
@@ -586,6 +588,58 @@ void tt_anticheat_image_ready(bool mapped)   /* the main thread, the image loade
     while (!__atomic_load_n(&game_named, __ATOMIC_ACQUIRE)) tt_futex_wait(&game_named, 0, NULL);
     tt_lazy_dir_plans_end();
 }
+#ifdef __x86_64__
+extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);   /* unixlib.cpp */
+/* Replay main EXE PE header mmap via ntdll.so on TID==PID before PRCTL #3 (matching Proton's virtual_map_image). */
+static void replay_main_exe_header_via_ntdll(void)
+{
+    auto nt_mmap = tt_unixlib_ntdll_mmap();
+    if (!nt_mmap || !tt_main_module || !tt_main_module->base || tt_main_module->size < 0x1000u || !tt_main_module->unix_path)
+        return;
+    uint8_t *main_base = tt_main_module->base;
+    uint8_t saved_hdr[0x1000];
+    memcpy(saved_hdr, main_base, sizeof saved_hdr);
+    uint32_t pe_off = 0;
+    memcpy(&pe_off, saved_hdr + 0x3C, sizeof pe_off);
+    if (saved_hdr[0] != 'M' || saved_hdr[1] != 'Z' || pe_off > 0x1000u - 24u) return;
+    uint32_t sig = 0;
+    uint16_t nsec = 0, optsz = 0;
+    memcpy(&sig, saved_hdr + pe_off, sizeof sig);
+    memcpy(&nsec, saved_hdr + pe_off + 6, sizeof nsec);
+    memcpy(&optsz, saved_hdr + pe_off + 20, sizeof optsz);
+    uint64_t sec_off = (uint64_t)pe_off + 24u + optsz;
+    if (sig != 0x4550u || optsz < 64u || (uint64_t)pe_off + 24u + 64u > sizeof saved_hdr) return;
+    uint32_t hdr_size = 0;
+    memcpy(&hdr_size, saved_hdr + pe_off + 24u + 60u, sizeof hdr_size);
+    size_t hdr_bound = std::min<size_t>(hdr_size, tt_main_module->size);
+    if (!hdr_size || sec_off + 40ull * nsec > hdr_bound) return;
+    for (uint16_t i = 0; i < nsec; i++) {
+        uint32_t va = 0;
+        memcpy(&va, main_base + sec_off + 40u * i + 12u, sizeof va);
+        if (va < 0x1000u) return;
+    }
+    int exe_fd = tt_open_eintr(tt_main_module->unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (exe_fd < 0) return;
+    struct stat st = {};
+    struct statvfs vs = {};
+    if (fstat(exe_fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0x40 &&
+        fstatvfs(exe_fd, &vs) == 0 && !(vs.f_flag & ST_NOEXEC)) {
+        void *p = nt_mmap(main_base, 0x1000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, exe_fd, 0);
+        if (p == main_base) {
+            memcpy(main_base, saved_hdr, sizeof saved_hdr);
+            mprotect(main_base, 0x1000u, PROT_READ);
+        } else {
+            if (p != MAP_FAILED) munmap(p, 0x1000u);
+            if ((void *)syscall(SYS_mmap, main_base, 0x1000u, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0) == (void *)main_base) {
+                memcpy(main_base, saved_hdr, sizeof saved_hdr);
+                mprotect(main_base, 0x1000u, PROT_READ);
+            }
+        }
+    }
+    close(exe_fd);
+}
+#endif
 void tt_anticheat_name_process(const char *exe)   /* the original thread, once the main thread runs */
 {
     if (!eos_game()) return;
@@ -640,6 +694,7 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 *(DWORD *)(teb + 0x7F4) = orig_tid;
                 extern void tt_unixlib_preload_shim();
                 tt_unixlib_preload_shim();
+                replay_main_exe_header_via_ntdll();
             } else {
                 pthread_sigmask(SIG_SETMASK, &mask, NULL);
             }

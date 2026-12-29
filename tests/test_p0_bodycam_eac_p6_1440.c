@@ -1,21 +1,22 @@
 /*
- * Dual-arch regression test for BODYCAM-EAC-P6 (w1440-p0-bodycam-eac-p6):
+ * Dual-arch regression test for BODYCAM-EAC-P6/P7 (w1440-p0-bodycam-eac-p6/p7):
  *  1. --normal (no EAC_LAUNCHERDIR):
  *     - x64: ntdll/kernel32/kernelbase are file-backed from .../lib/wine/x86_64-windows/<dll> with
  *            tightened final section protections (hdr=r--, .text=r-x, .rdata=r--, .data=rw-),
- *            live .data intact after PROT_NONE SizeOfImage reservation, GetProcAddress(0xe08,"")==NULL,
- *            and ntdll.so not preloaded.
+ *            live .data intact, GetProcAddress(0xe08,"")==NULL, and ntdll.so not preloaded.
  *     - i386: clean smoke pass.
  *  2. --eos-p6 (EAC_LAUNCHERDIR=/nowhere + ROLE=5 eac_v19_hook.so with TT_V19_STRICT_P6=1):
  *     - x64:
- *       (a) /proc/self/maps maps .../lib/wine/x86_64-unix/ntdll.so (r-x) in 47-bit ELF space.
+ *       (a) /proc/self/maps maps .../lib/wine/x86_64-unix/ntdll.so (r-x) in 47-bit ELF space and
+ *           the main EXE header page (r--) backed by test_p0_bodycam_eac_p6_1440.exe.
  *       (b) ntdll.dll, kernel32.dll, kernelbase.dll are file-backed from .../lib/wine/x86_64-windows/
  *           with final tightened protections (hdr=r--, .text=r-x, .rdata=r--, .data=rw-).
- *       (c) Strict-P6 hooked libc!mmap (requiring preceding PROT_NONE SizeOfImage reservation from
- *           ntdll.so + PROT_READ|PROT_WRITE|PROT_EXEC on section mmaps + retaddr in ntdll.so +
- *           /lib/wine/x86_64-windows/<dll> readlink + wine_server_call export) armed and installed
- *           live detours: GetProcAddress(0xe08, "") == 0x1440e08 and NtYieldExecution() == 0x1440E081,
- *           while PEB->Ldr, FastPebLock, and normal Win32 APIs remain intact.
+ *       (c) Strict-P6/P7 hooked libc!mmap (matching Proton 11.0 ntdll.so disassembly: main EXE header
+ *           RW|MAP_FIXED from ntdll.so on TID==PID before PRCTL #3, preceding RW|MAP_FIXED_NOREPLACE
+ *           SizeOfImage reservation from ntdll.so, RW|MAP_FIXED on header/section mmaps, retaddr in
+ *           ntdll.so, /lib/wine/x86_64-windows/<dll> readlink, and wine_server_call export) armed and
+ *           installed live detours: GetProcAddress(0xe08, "") == 0x1440e08 and
+ *           NtYieldExecution() == 0x1440E081, while PEB->Ldr, FastPebLock, and normal Win32 APIs remain intact.
  *     - i386: clean smoke pass + ntdll.so not preloaded.
  */
 #define WIN32_LEAN_AND_MEAN
@@ -158,7 +159,7 @@ static void check_smoke(const char *tag)
         DWORD (WINAPI *gcpid)(void) = (DWORD (WINAPI *)(void))GetProcAddress(k32, "GetCurrentProcessId");
         CHECK(gcpid != NULL && gcpid() == GetCurrentProcessId(), "%s: GetProcAddress(GetCurrentProcessId) broken", tag);
     }
-    /* Exercise PEB->Ldr + FastPebLock after PROT_NONE SizeOfImage reservation + .data restore */
+    /* Exercise PEB->Ldr + FastPebLock after RW|MAP_FIXED_NOREPLACE SizeOfImage reservation + .data restore */
     HMODULE adv = LoadLibraryA("advapi32.dll");
     CHECK(adv != NULL, "%s: LoadLibraryA(advapi32.dll) failed", tag);
     if (adv) FreeLibrary(adv);
@@ -187,6 +188,7 @@ int main(int argc, char **argv)
         if (maps) {
 #ifdef _WIN64
             check_ntdll_so_libwine(maps, "eos-p6");
+            check_vma(maps, (uintptr_t)GetModuleHandleA(NULL), "r--", "/test_p0_bodycam_eac_p6_1440.exe", "eos-p6 main exe hdr");
             check_core_dlls_tightened(maps, "eos-p6");
 #else
             CHECK(strstr(maps, "/ntdll.so") == NULL, "eos-p6 i386: ntdll.so unexpectedly preloaded");

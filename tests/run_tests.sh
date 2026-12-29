@@ -8128,7 +8128,7 @@ for r_pre, r_ldr, mode, xargs in v19_runs:
             parts = lines8[i].split()
             dll = parts[1]
             kv = dict(p.split("=", 1) for p in parts[2:])
-            if kv.get("prot") != "7" or kv.get("fixed") != "1" or kv.get("orig") != "1" or kv.get("p3") != "1" or kv.get("pidfile") != "1" or kv.get("gs") != "1":
+            if kv.get("prot") != "3" or kv.get("fixed") != "1" or kv.get("orig") != "1" or kv.get("p3") != "1" or kv.get("pidfile") != "1" or kv.get("gs") != "1":
                 fail("EAC v1.9.0 (%s, %s) bad mmap attrs: %r" % (mode, r_pre, lines8[i]))
             if not seq or seq[-1] != dll: seq.append(dll)
             by_dll.setdefault(dll, []).append(int(kv["off"], 16))
@@ -8489,7 +8489,7 @@ try:
                 dll = parts[1]
                 kv = dict(p.split("=", 1) for p in parts[2:])
                 off, prot, fixed = int(kv["off"], 16), int(kv["prot"]), int(kv["fixed"])
-                if fixed != 1 or prot != 7 or kv.get("orig") != "1" or kv.get("p3") != "1" or kv.get("pidfile") != "1" or kv.get("gs") != "1":
+                if fixed != 1 or prot != 3 or kv.get("orig") != "1" or kv.get("p3") != "1" or kv.get("pidfile") != "1" or kv.get("gs") != "1":
                     fail("%s spurious/bad mmap on %s: %r" % (phase, dll, line))
                 if not seq or seq[-1] != dll: seq.append(dll)
                 by_dll.setdefault(dll, []).append((off, prot, fixed))
@@ -9400,7 +9400,7 @@ try:
     if len(mm) != 9: fail("expected 9 V19_MMAP lines, got %d: %r" % (len(mm), mm))
     for l in mm:
         kv = dict(p.split("=", 1) for p in l.split()[2:])
-        if kv.get("caller_ntso") != "1" or kv.get("libwine") != "1" or kv.get("prot") != "7" or kv.get("fixed") != "1" or kv.get("orig") != "1" or kv.get("p3") != "1" or kv.get("pidfile") != "1" or kv.get("gs") != "1":
+        if kv.get("caller_ntso") != "1" or kv.get("libwine") != "1" or kv.get("prot") != "3" or kv.get("fixed") != "1" or kv.get("orig") != "1" or kv.get("p3") != "1" or kv.get("pidfile") != "1" or kv.get("gs") != "1":
             fail("bad V19_MMAP attrs: %r" % l)
 finally:
     os.unlink(lg.name)
@@ -9428,7 +9428,7 @@ run "test_h37_p1_dinput_aud_1440 (Hunt 37 P1 DirectInput + Audio: H37-PERF-03 di
 run "test_h35_p2_perf_wf_usp_1440 (Bug Hunt 35 P2 Perf: workerfactory drain+0-XMM, gdiplus Gaussian blur/sharpen L1 tile, d2d1 hoisted effects+4-sample Emboss, wic median-cut+32->64 premul, usp10 ASCII ScriptIsComplex+0-XMM)" "TEST_H35_P2_PERF_WF_USP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h35_p2_perf_wf_usp_1440.exe
 run "test_h34_p2_perf08_gdip_1440 (Bug Hunt 34 P2 H34-PERF-08: gdiplus_brush/draw/path BB0 XMM6-15 spill & canary elimination, gp_mem_writable/readable probes, ScopedGpPath-free draw/fill)" "TEST_H34_P2_PERF08_GDIP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h34_p2_perf08_gdip_1440.exe
 run "test_h34_p2_sc08_caps_1440 (Bug Hunt 34 P2 H34-SC-08: remove artificial caps in credman, crypt_asn1, dx8vb, ktm, licensing, msdmo, msi_remote, msi_rollback, tapi32, toolbar, urlmon, webauthn)" "TEST_H34_P2_SC08_CAPS_1440 OK" env TITANIA_CREDENTIALS=file WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h34_p2_sc08_caps_1440.exe
-run "test_p0_bodycam_eac_p6_1440 (BODYCAM-EAC-P6: Wine map_view PROT_NONE SizeOfImage reservation + PROT_READ|PROT_WRITE|PROT_EXEC per-section mmap + mprotect tightening + ntdll.so wine_server_call + strict P6 EAC v1.9.0 hook)" "TEST_P0_BODYCAM_EAC_P6_1440 OK" python3 -I -c '
+run "test_p0_bodycam_eac_p6_1440 (BODYCAM-EAC-P6/P7: Proton 11.0 ntdll.so RW|MAP_FIXED_NOREPLACE SizeOfImage reservation + RW|MAP_FIXED header/sections + TID==PID main EXE header before PRCTL #3 + mprotect tightening + ntdll.so wine_server_call + strict EAC v1.9.0 hook)" "TEST_P0_BODYCAM_EAC_P6_1440 OK" python3 -I -c '
 import os, re, subprocess, sys, tempfile
 x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
 def fail(m): print("FAIL: " + m); sys.exit(1)
@@ -9467,14 +9467,22 @@ try:
         fail("bad V19_ARMED log: %r" % ltxt)
     if "V19_HOOKED ntdll_on_k32 " not in ltxt or "V19_HOOKED kernel32_on_kb " not in ltxt:
         fail("missing strict-P6 hooks: %r" % ltxt)
-    res_lines = [l for l in ltxt.splitlines() if l.startswith("V19_RESERVE ")]
+    lines = ltxt.splitlines()
+    exe_idx = [i for i, l in enumerate(lines) if l.startswith("V19_MAIN_EXE ")]
+    p3_idx = [i for i, l in enumerate(lines) if l.startswith("V19_PRCTL3 orig=1 ")]
+    if not exe_idx or not p3_idx or exe_idx[0] > p3_idx[0]:
+        fail("expected V19_MAIN_EXE before V19_PRCTL3: %r" % lines)
+    ekv = dict(p.split("=", 1) for p in lines[exe_idx[0]].split()[1:])
+    if ekv.get("off") != "0x0" or ekv.get("caller_ntso") != "1" or ekv.get("prot") != "3" or ekv.get("fixed") != "1" or ekv.get("orig") != "1" or ekv.get("p3") != "0" or ekv.get("gs") != "1":
+        fail("bad V19_MAIN_EXE attrs: %r" % lines[exe_idx[0]])
+    res_lines = [l for l in lines if l.startswith("V19_RESERVE ")]
     if len(res_lines) < 3:
         fail("expected >=3 V19_RESERVE lines, got %d: %r" % (len(res_lines), res_lines))
     for l in res_lines:
         kv = dict(p.split("=", 1) for p in l.split()[1:])
-        if kv.get("caller_ntso") != "1" or kv.get("prot") != "0" or kv.get("fixed") != "1" or kv.get("orig") != "1" or kv.get("p3") != "1":
+        if kv.get("caller_ntso") != "1" or kv.get("prot") != "3" or kv.get("noreplace") != "1" or kv.get("orig") != "1" or kv.get("p3") != "1":
             fail("bad V19_RESERVE attrs: %r" % l)
-    mm = [l for l in ltxt.splitlines() if l.startswith("V19_MMAP ")]
+    mm = [l for l in lines if l.startswith("V19_MMAP ")]
     if len(mm) != 9: fail("expected 9 V19_MMAP lines, got %d: %r" % (len(mm), mm))
     seq = []
     for l in mm:
@@ -9482,7 +9490,7 @@ try:
         dll = parts[1]
         if not seq or seq[-1] != dll: seq.append(dll)
         kv = dict(p.split("=", 1) for p in parts[2:])
-        if kv.get("res") != "1" or kv.get("caller_ntso") != "1" or kv.get("libwine") != "1" or kv.get("prot") != "7" or kv.get("fixed") != "1" or kv.get("orig") != "1" or kv.get("p3") != "1" or kv.get("pidfile") != "1" or kv.get("gs") != "1":
+        if kv.get("res") != "1" or kv.get("caller_ntso") != "1" or kv.get("libwine") != "1" or kv.get("prot") != "3" or kv.get("fixed") != "1" or kv.get("orig") != "1" or kv.get("p3") != "1" or kv.get("pidfile") != "1" or kv.get("gs") != "1":
             fail("bad V19_MMAP attrs: %r" % l)
     if seq != ["ntdll.dll", "kernel32.dll", "kernelbase.dll"]:
         fail("wrong DLL order: %r" % seq)
@@ -9492,7 +9500,7 @@ try:
     rneg = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--normal"],
                           env=eneg, capture_output=True, text=True)
     lneg = open(lg_neg.name).read()
-    if rneg.returncode != 0 or "V19_ARMED" in lneg or "V19_HOOKED" in lneg:
+    if rneg.returncode != 0 or "V19_ARMED" in lneg or "V19_MAIN_EXE" in lneg or "V19_HOOKED" in lneg:
         fail("negative non-EOS check failed rc=%d out=%r err=%r log=%r" % (rneg.returncode, rneg.stdout, rneg.stderr, lneg))
 finally:
     os.unlink(lg.name)
