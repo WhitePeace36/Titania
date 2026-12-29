@@ -21628,3 +21628,8 @@ src/ws2_32_sock.cpp                   ^test_h42_p1_csp_sync_ws2_1440\b
 src/seh.cpp                           ^test_h42_p1_csp_sync_ws2_1440\b
 src/seh32.cpp                         ^test_h42_p1_csp_sync_ws2_1440\b
 tests/test_h42_p1_csp_sync_ws2_1440.c ^test_h42_p1_csp_sync_ws2_1440\b
+
+# test_h42_p0_propsys_wmi_1440: Hunt 38-41 P0+P1 propsys + wmi staging, probes, SelfPin, guest-low pv, OOM guards
+src/propsys.cpp                       ^test_h42_p0_propsys_wmi_1440\b
+src/wmi.cpp                           ^test_h42_p0_propsys_wmi_1440\b
+tests/test_h42_p0_propsys_wmi_1440.c  ^test_h42_p0_propsys_wmi_1440\b
