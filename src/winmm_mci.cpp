@@ -179,7 +179,7 @@ bool peek_guest_str_u8(const void *p, bool wide, str &out, bool *oom = nullptr)
 }
 static __attribute__((noinline, cold)) void raise_guest_fault_at(bool write, const void *p)
 {
-    if (!p) tt_raise_av(write, nullptr);
+    if (!p) { tt_raise_av(write, nullptr); return; }
     tt_raise_guest_fault(write);
 }
 /* copies s into an A or W buffer of 'size' characters; false (buffer untouched) when it does not fit or faults */
@@ -1883,9 +1883,9 @@ MCIERROR do_sysinfo(UINT id, DWORD flags, SYSINFO_PARMS *p, Ctx &cx)
     } else return MCIERR_MISSING_PARAMETER;
     if (cx.ret) { *cx.ret = result; return 0; }
     bool fault = false;
-    if (!put_str(result, sp.lpstrReturn, sp.dwRetSize, cx.wide, &fault)) {
-        if (fault) tt_raise_guest_fault(true);
-        return MCIERR_PARAM_OVERFLOW;
+    while (!put_str(result, sp.lpstrReturn, sp.dwRetSize, cx.wide, &fault)) {
+        if (!fault) return MCIERR_PARAM_OVERFLOW;
+        tt_raise_guest_fault(true);
     }
     return 0;
 }
@@ -2330,13 +2330,16 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
             tt_guest_read(&ip, p, sizeof ip);
             if (d->devtype == MCI_DEVTYPE_SEQUENCER) tt_guest_touch(&p->dwRetSize, sizeof p->dwRetSize);   /* Win11 (sweep123): mciseq writes p */
             bool fault = false;
-            if (!put_str(s, ip.lpstrReturn, ip.dwRetSize, cx.wide, &fault)) {
-                if (fault) tt_raise_guest_fault(true);
+            while (!put_str(s, ip.lpstrReturn, ip.dwRetSize, cx.wide, &fault)) {
+                if (fault) { tt_raise_guest_fault(true); continue; }
                 /* a short buffer gets what fits (Windows) */
                 if (!ip.lpstrReturn || !ip.dwRetSize) return MCIERR_PARAM_OVERFLOW;
                 str cut = s.substr(0, ip.dwRetSize - 1);
-                if (!put_str(cut, ip.lpstrReturn, ip.dwRetSize, cx.wide, &fault) && fault)
+                while (!put_str(cut, ip.lpstrReturn, ip.dwRetSize, cx.wide, &fault)) {
+                    if (!fault) break;
                     tt_raise_guest_fault(true);
+                }
+                break;
             }
         }
         break;

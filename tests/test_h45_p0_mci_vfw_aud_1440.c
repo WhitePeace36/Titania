@@ -25,17 +25,24 @@
 static int g_fails = 0, g_checks = 0;
 #define CHECK(c, ...) do { g_checks++; if (!(c)) { g_fails++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fflush(stdout); } } while (0)
 
-/* ------------------------------------------------------------------ SEH AV trap */
+/* ------------------------------------------------------------------ SEH AV & PAGE_GUARD trap */
 static jmp_buf g_jb;
 static volatile LONG g_armed = 0;
+static volatile LONG g_guard_armed = 0;
+static volatile LONG g_guard_hits = 0;
 static DWORD g_main_tid = 0;
 static DWORD g_last_exc = 0;
 
 static LONG CALLBACK veh_handler(EXCEPTION_POINTERS *ep)
 {
-    if (GetCurrentThreadId() != g_main_tid || !g_armed) return EXCEPTION_CONTINUE_SEARCH;
-    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
-    g_last_exc = ep->ExceptionRecord->ExceptionCode;
+    if (GetCurrentThreadId() != g_main_tid) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (g_guard_armed && code == STATUS_GUARD_PAGE_VIOLATION) {
+        g_guard_hits++;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (!g_armed || code != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    g_last_exc = code;
     g_armed = 0;
     longjmp(g_jb, 1);
 }
@@ -146,6 +153,50 @@ static void test_mci(BYTE *ro, BYTE *noacc)
     EXPECT_AV(pSendCmdA(0, MCI_OPEN, MCI_OPEN_TYPE, (DWORD_PTR)&bad_op), "MCI_OPEN noacc devtype AV");
     EXPECT_AV(pSendCmdW(id, MCI_STATUS, MCI_STATUS_ITEM, (DWORD_PTR)noacc), "MCI_STATUS noacc AV");
     EXPECT_AV(pSendCmdW(id, MCI_STATUS, MCI_STATUS_ITEM, (DWORD_PTR)ro), "MCI_STATUS ro AV");
+
+    /* 7. PAGE_GUARD + VEH EXCEPTION_CONTINUE_EXECUTION on MCI_SYSINFO & MCI_INFO */
+    BYTE *gp = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(gp != NULL, "VirtualAlloc(gp)");
+    if (gp) {
+        DWORD oldp = 0;
+        memset(gp, 0, 128);
+        VirtualProtect(gp, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+        MCI_SYSINFO_PARMSA sys = { 0 };
+        sys.lpstrReturn = (LPSTR)gp;
+        sys.dwRetSize = 64;
+        sys.dwNumber = 1;
+        g_guard_hits = 0;
+        g_guard_armed = 1;
+        MCIERROR se = pSendCmdA(MCI_ALL_DEVICE_ID, MCI_SYSINFO, MCI_SYSINFO_NAME, (DWORD_PTR)&sys);
+        g_guard_armed = 0;
+        CHECK(se == 0 && g_guard_hits >= 1 && ((char *)gp)[0] != 0,
+              "MCI_SYSINFO PAGE_GUARD continue: err=%lu hits=%ld str='%s'", (unsigned long)se, g_guard_hits, (char *)gp);
+
+        memset(gp, 0, 128);
+        VirtualProtect(gp, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+        MCI_INFO_PARMSA inf = { 0 };
+        inf.lpstrReturn = (LPSTR)gp;
+        inf.dwRetSize = 64;
+        g_guard_hits = 0;
+        g_guard_armed = 1;
+        MCIERROR ie = pSendCmdA(id, MCI_INFO, MCI_INFO_PRODUCT, (DWORD_PTR)&inf);
+        g_guard_armed = 0;
+        CHECK(ie == 0 && g_guard_hits >= 1 && strcmp((char *)gp, "WAVE Audio") == 0,
+              "MCI_INFO PAGE_GUARD continue: err=%lu hits=%ld str='%s'", (unsigned long)ie, g_guard_hits, (char *)gp);
+
+        /* Short buffer on PAGE_GUARD must still truncate cleanly after continue */
+        memset(gp, 0, 128);
+        VirtualProtect(gp, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+        inf.dwRetSize = 5;
+        g_guard_hits = 0;
+        g_guard_armed = 1;
+        ie = pSendCmdA(id, MCI_INFO, MCI_INFO_PRODUCT, (DWORD_PTR)&inf);
+        g_guard_armed = 0;
+        CHECK(ie == 0 && g_guard_hits >= 1 && strcmp((char *)gp, "WAVE") == 0,
+              "MCI_INFO short PAGE_GUARD continue: err=%lu hits=%ld str='%s'", (unsigned long)ie, g_guard_hits, (char *)gp);
+
+        VirtualFree(gp, 0, MEM_RELEASE);
+    }
 
     /* Verify cmd_lock is clean after all AVs */
     CHECK(pSendStrA("close h45_mci_dev", NULL, 0, NULL) == 0, "close waveaudio after AVs");
